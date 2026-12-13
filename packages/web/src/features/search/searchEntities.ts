@@ -8,16 +8,18 @@ import type { CatalogChannel, CatalogDmChannel } from "./searchEntityCatalogSour
 import type { ServerMember } from "../../store/serverStore";
 import {
   rankComposerSuggestions,
-} from "../../utils/composerSuggestionSearch";
+} from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import { buildSearchSnippet } from "@botiverse/raft-shared";
+import { SEARCH_ENTITY_SELF_ALIASES, searchEntityMatcherFields } from "@botiverse/raft-shared/src/searchEntityRanking";
 import type { ChannelSearchHit, PersonSearchHit, WebSearchCoreGroupId, WebSearchRequiredAction } from "@botiverse/raft-shared";
 import { findSearchHit, searchHighlightTokens } from "./searchHighlightParts";
 import type {
   ComposerSuggestionSearchEntry,
   ComposerSuggestionSearchField,
-} from "../../utils/composerSuggestionSearch";
+} from "@botiverse/raft-shared/src/composerSuggestionSearch";
 
-export type SearchEntityType = "channel" | "computer" | "agentDm" | "humanDm";
+/** `agentLounge`: an agent's Lounge, placed right after the agent's row (withAgentLounges), never in the local catalog. */
+export type SearchEntityType = "channel" | "computer" | "agentDm" | "agentLounge" | "humanDm";
 
 // Typed subtitle descriptor: fallback labels carry a `kind` the render layer
 // localizes with the active locale; real data (handles, descriptions) rides in
@@ -28,6 +30,8 @@ export type SearchEntitySubtitle =
   | { kind: "computer"; hostname: string | null }
   | { kind: "agentDm" }
   | { kind: "selfDm" }
+  /** An agent's Lounge: who sees it ("Visible to everyone"). */
+  | { kind: "lounge" }
   | { kind: "text"; text: string };
 
 export interface SearchEntityResult {
@@ -107,7 +111,8 @@ const SEARCH_ENTITY_TYPE_ORDER: Record<SearchEntityType, number> = {
   channel: 0,
   computer: 1,
   agentDm: 2,
-  humanDm: 3,
+  agentLounge: 3,
+  humanDm: 4,
 };
 
 // One collator pair per UI locale, built once: `a.localeCompare(b, locales,
@@ -179,10 +184,8 @@ export function buildSearchEntityEntries(
         archivedAt: channel.archivedAt ?? null,
         description: channel.description ?? null,
       },
-      fields: dedupeFields([
-        { raw: channel.name, priority: 0 },
-        { raw: channel.description, priority: 3 },
-      ]),
+      // The server's channels group matches the same fields (shared searchEntityRanking.ts).
+      fields: searchEntityMatcherFields({ names: [channel.name], description: channel.description }),
     });
   }
 
@@ -211,7 +214,7 @@ export function buildSearchEntityEntries(
   }
 
   for (const agent of params.agents) {
-    if (!isSearchableAgent(agent, params.currentUser?.id)) continue;
+    if (!isSearchableAgent(agent)) continue;
     const dmChannel = dmByPeer.get(`agent:${agent.id}`);
     const visibleName = agent.displayName || agent.name;
     candidates.push({
@@ -227,11 +230,8 @@ export function buildSearchEntityEntries(
         userId: null,
         archivedAt: null,
       },
-      fields: dedupeFields([
-        { raw: visibleName, priority: 0 },
-        { raw: agent.name, priority: 1 },
-        { raw: agent.description, priority: 3 },
-      ]),
+      // The server's people group matches the same fields (shared searchEntityRanking.ts).
+      fields: searchEntityMatcherFields({ names: [visibleName, agent.name], description: agent.description }),
     });
   }
 
@@ -254,19 +254,11 @@ export function buildSearchEntityEntries(
         userId: member.userId,
         archivedAt: null,
       },
-      fields: dedupeFields([
-        { raw: visibleName, priority: 0 },
-        { raw: member.name, priority: 1 },
-        { raw: member.description, priority: 3 },
-        ...(isSelf
-          ? [
-              { raw: "self", priority: 4 },
-              { raw: "me", priority: 4 },
-              { raw: "myself", priority: 4 },
-              { raw: "self dm", priority: 4 },
-            ]
-          : []),
-      ]),
+      fields: searchEntityMatcherFields({
+        names: [visibleName, member.name],
+        description: member.description,
+        aliases: isSelf ? SEARCH_ENTITY_SELF_ALIASES : [],
+      }),
     });
   }
 
@@ -351,6 +343,44 @@ export function findExactDestination(query: string, entities: readonly SearchEnt
     if (entity.subtitle.kind === "text" && normalize(entity.subtitle.text.replace(/^\s*@/, "")) === wanted) return entity;
   }
   return null;
+}
+
+/** An agent's Lounge as a destination row: `channelId` when known, else it is opened (made the first time) on pick. */
+export function agentLoungeEntity(agentId: string, title: string, channelId: string | null): SearchEntityResult {
+  return {
+    key: `lounge:${agentId}`,
+    type: "agentLounge",
+    title,
+    subtitle: { kind: "lounge" },
+    channelId,
+    channelType: channelId ? "channel" : null,
+    machineId: null,
+    agentId,
+    userId: null,
+    archivedAt: null,
+  };
+}
+
+/**
+ * Each agent row followed by its Lounge (the private chat first, then the
+ * Lounge), wherever the agent was found, whether this client holds the Lounge
+ * or not. `loungeOf` answers an agent's Lounge row, or null where it has none
+ * to offer. A group's total counts the rows added, so Show all still reaches them.
+ */
+export function withAgentLounges(
+  groups: SearchEntityGroupView[],
+  loungeOf: (agentId: string) => SearchEntityResult | null,
+): SearchEntityGroupView[] {
+  return groups.map((group) => {
+    let added = 0;
+    const results = group.results.flatMap((result) => {
+      const lounge = result.type === "agentDm" && result.agentId ? loungeOf(result.agentId) : null;
+      if (!lounge) return [result];
+      added += 1;
+      return [result, lounge];
+    });
+    return added === 0 ? group : { ...group, results, total: group.total + added };
+  });
 }
 
 // ---- core's search groups (GET /api/search channels / people) ----

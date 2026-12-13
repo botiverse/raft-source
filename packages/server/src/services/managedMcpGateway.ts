@@ -1,7 +1,7 @@
 import dns from "node:dns";
 import { BlockList, isIP } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { auth, UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { auth, discoverOAuthServerInfo, UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { OAuthError, ServerError, TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { Agent, fetch as undiciFetch } from "undici";
@@ -16,6 +16,8 @@ import {
   type ManagedMcpResultContent,
   type ManagedMcpToolCatalogEntry,
 } from "@botiverse/raft-shared";
+import { mcpStoredServerInfo, type McpStoredServerInfo } from "./managedMcpServerSuggestion";
+import { ManagedMcpOAuthProvider } from "./managedMcpOAuthProvider";
 
 const MCP_TIMEOUT_MS = 20_000;
 const MCP_MAX_HTTP_RESPONSE_BYTES = 1024 * 1024;
@@ -76,6 +78,12 @@ export type ManagedMcpOAuthRefreshOutcome = {
    * never the body.
    */
   transientError?: true;
+  /**
+   * On a 4xx: the body's OAuth `error` code when it is a short token (`REFRESH_ERROR_CODE`), else
+   * `unparsed` (not JSON, too large, or an `error` that is not such a token) or `absent` (an empty
+   * body, or JSON without `error`). Never `error_description` or any other provider text.
+   */
+  errorCode?: string;
 };
 
 // Answers to a refresh that are about this attempt, not the grant: a timeout, "too early" and rate
@@ -254,14 +262,14 @@ async function safeLookup(
 
 export function createSafeFetch(
   // Non-MCP callers keep their existing fetch error contract.
-  opts: { timeoutMs?: number; reportPolicyRefusal?: boolean } = {},
+  opts: { timeoutMs?: number; reportPolicyRefusal?: boolean; maxResponseBytes?: number } = {},
 ): { fetch: typeof globalThis.fetch; close: () => Promise<void> } {
   const timeoutMs = opts.timeoutMs ?? MCP_TIMEOUT_MS;
   const dispatcher = new Agent({
     connect: { lookup: safeLookup as never },
     headersTimeout: timeoutMs,
     bodyTimeout: timeoutMs,
-    maxResponseSize: MCP_MAX_HTTP_RESPONSE_BYTES,
+    maxResponseSize: opts.maxResponseBytes ?? MCP_MAX_HTTP_RESPONSE_BYTES,
   });
   const fetch = ((input: URL | RequestInfo, init?: RequestInit) => {
     const rawUrl = input instanceof URL ? input.toString() : typeof input === "string" ? input : input.url;
@@ -325,6 +333,19 @@ export function normalizeManagedMcpToolCatalog(tools: unknown[]): ManagedMcpTool
     throw new ManagedMcpGatewayError("MCP tool catalog exceeds the size limit", "managed_mcp_catalog_invalid");
   }
   return normalized;
+}
+
+/**
+ * A catalogued tool as a person reads it: its name, and its title and description only when the
+ * server sent non-empty ones (already length-bounded by normalizeManagedMcpToolCatalog). The App
+ * view's `server.tools` and the URL probe's `tools.items` both show tools this way.
+ */
+export function managedMcpToolSummary(tool: ManagedMcpToolCatalogEntry): { name: string; title?: string; description?: string } {
+  return {
+    name: tool.name,
+    ...(tool.title ? { title: tool.title } : {}),
+    ...(tool.description ? { description: tool.description } : {}),
+  };
 }
 
 function normalizeCallResult(raw: unknown): ManagedMcpCallResult {
@@ -523,7 +544,7 @@ function plainErrorReason(error: unknown): string | null {
   return "other";
 }
 
-function networkErrorCode(error: unknown): string | null {
+export function networkErrorCode(error: unknown): string | null {
   let current: unknown = error;
   for (let depth = 0; depth < 5 && current instanceof Error; depth += 1) {
     const code = (current as { code?: unknown }).code;
@@ -586,27 +607,35 @@ function oauthRefreshTraceAttrs(error: ManagedMcpGatewayError): Record<string, s
   };
 }
 
-function isRefreshTokenRequest(init: RequestInit | undefined): boolean {
+export function isRefreshTokenRequest(init: RequestInit | undefined): boolean {
   return init?.method === "POST" && init.body instanceof URLSearchParams && init.body.get("grant_type") === "refresh_token";
 }
 
 const MAX_REFRESH_ERROR_BODY_BYTES = 16 * 1024;
 
-/** Whether a token endpoint's error body is a standard OAuth "try again later". Reads a copy; keeps nothing of it. */
-async function saysTransientOAuthError(response: Response): Promise<boolean> {
+/** An OAuth `error` code kept as written: a short token, so no free text can come through. */
+const REFRESH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/;
+
+/** The OAuth `error` code of a token endpoint's error body, read from a copy (see `errorCode`). */
+export async function refreshErrorCode(response: Response): Promise<string> {
   try {
     const text = await response.clone().text();
-    if (text.length > MAX_REFRESH_ERROR_BODY_BYTES) return false;
-    const code = (JSON.parse(text) as { error?: unknown } | null)?.error;
-    return typeof code === "string" && TRANSIENT_OAUTH_ERROR_CODES.has(code);
+    if (text.length > MAX_REFRESH_ERROR_BODY_BYTES) return "unparsed";
+    if (!text.trim()) return "absent";
+    const body = JSON.parse(text) as unknown;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return "unparsed";
+    const code = (body as { error?: unknown }).error;
+    if (code === undefined || code === null) return "absent";
+    return typeof code === "string" && REFRESH_ERROR_CODE.test(code) ? code : "unparsed";
   } catch {
-    return false;
+    return "unparsed";
   }
 }
 
 /**
- * Wraps a fetch to note the outcome of a `grant_type=refresh_token` token request: its HTTP status,
- * or the network code when it never got an answer. Every request passes through unchanged.
+ * Wraps a fetch to note the outcome of a `grant_type=refresh_token` token request: its HTTP status
+ * (and on a 4xx the body's OAuth `error` code, when it is a short token), or the network code when
+ * it never got an answer. Every request passes through unchanged.
  */
 export function observeOAuthRefresh(fetchFn: typeof globalThis.fetch): {
   fetch: typeof globalThis.fetch;
@@ -618,7 +647,11 @@ export function observeOAuthRefresh(fetchFn: typeof globalThis.fetch): {
     try {
       const response = await fetchFn(input, init);
       outcome = { status: response.status };
-      if (response.status >= 400 && response.status <= 499 && await saysTransientOAuthError(response)) outcome.transientError = true;
+      if (response.status >= 400 && response.status <= 499) {
+        const errorCode = await refreshErrorCode(response);
+        outcome.errorCode = errorCode;
+        if (TRANSIENT_OAUTH_ERROR_CODES.has(errorCode)) outcome.transientError = true;
+      }
       return response;
     } catch (error) {
       const code = networkErrorCode(error);
@@ -629,19 +662,49 @@ export function observeOAuthRefresh(fetchFn: typeof globalThis.fetch): {
   return { fetch, outcome: () => outcome };
 }
 
+/**
+ * An OAuth provider that sends its refresh-token requests through a gate of its own: a tool call's
+ * provider (managedMcpOAuthService.ts) lets only one refresh per Connection run at a time, across
+ * server instances, and answers a caller that waited with the grant the first one stored.
+ */
+export interface ManagedMcpRefreshGatedProvider {
+  gateRefreshFetch(fetchFn: typeof globalThis.fetch): typeof globalThis.fetch;
+}
+
+function hasRefreshGate(provider: OAuthClientProvider | undefined): provider is OAuthClientProvider & ManagedMcpRefreshGatedProvider {
+  return typeof (provider as Partial<ManagedMcpRefreshGatedProvider> | undefined)?.gateRefreshFetch === "function";
+}
+
+/**
+ * The fetch a Connection's MCP client and its OAuth flow use: the refresh observer around the
+ * network fetch, and outside it the provider's refresh gate when it has one, so the observer (and
+ * the failure it describes) sees only refresh requests that really went to the provider.
+ */
+export function managedMcpClientFetch(
+  fetchFn: typeof globalThis.fetch,
+  authProvider?: OAuthClientProvider,
+): { fetch: typeof globalThis.fetch; refreshOutcome: () => ManagedMcpOAuthRefreshOutcome | undefined } {
+  const refresh = observeOAuthRefresh(fetchFn);
+  return {
+    fetch: hasRefreshGate(authProvider) ? authProvider.gateRefreshFetch(refresh.fetch) : refresh.fetch,
+    refreshOutcome: refresh.outcome,
+  };
+}
+
 async function withClient<T>(
   endpoint: string,
   headers: Record<string, string>,
   operation: (client: Client, signal: AbortSignal) => Promise<T>,
   authProvider?: OAuthClientProvider,
   authKind: ManagedMcpAuthKind = "none",
+  onServerInfo?: McpServerInfoObserver,
 ): Promise<T> {
   const url = validateManagedMcpEndpoint(endpoint);
   const controller = new AbortController();
   const timeout = setClockTimeout(() => controller.abort(), MCP_TIMEOUT_MS);
   const client = new Client({ name: "raft-managed-mcp", version: "1.0.0" });
   const safeFetch = createSafeFetch({ reportPolicyRefusal: true });
-  const refresh = observeOAuthRefresh(safeFetch.fetch);
+  const refresh = managedMcpClientFetch(safeFetch.fetch, authProvider);
   try {
     const transport = new StreamableHTTPClientTransport(url, {
       fetch: refresh.fetch,
@@ -650,9 +713,10 @@ async function withClient<T>(
       reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1_000, maxReconnectionDelay: 1_000, reconnectionDelayGrowFactor: 1 },
     });
     await client.connect(transport, { signal: controller.signal, timeout: MCP_TIMEOUT_MS });
+    onServerInfo?.(mcpStoredServerInfo(transport.protocolVersion, client.getServerVersion(), client.getInstructions()));
     return await operation(client, controller.signal);
   } catch (error) {
-    throw managedMcpRequestFailure(error, controller.signal.aborted, headers, authProvider, authKind, refresh.outcome());
+    throw managedMcpRequestFailure(error, controller.signal.aborted, headers, authProvider, authKind, refresh.refreshOutcome());
   } finally {
     clearClockTimeout(timeout);
     await client.close().catch(() => undefined);
@@ -680,10 +744,21 @@ export async function collectManagedMcpTools(client: Pick<Client, "listTools">, 
   return tools;
 }
 
-export async function listManagedMcpTools(endpoint: string, headers: Record<string, string>): Promise<ManagedMcpToolCatalogEntry[]> {
+/**
+ * Told what the server said about itself in `initialize` (sanitized), once the handshake succeeds.
+ * The catalogue writers store it with the tools (`server_info`), so the add flow can pre-fill the
+ * App's profile from a signed-in handshake (list-02).
+ */
+export type McpServerInfoObserver = (info: McpStoredServerInfo) => void;
+
+export async function listManagedMcpTools(
+  endpoint: string,
+  headers: Record<string, string>,
+  onServerInfo?: McpServerInfoObserver,
+): Promise<ManagedMcpToolCatalogEntry[]> {
   return withClient(endpoint, headers, async (client, signal) => {
     return collectManagedMcpTools(client, signal);
-  });
+  }, undefined, "none", onServerInfo);
 }
 
 /** The sign-in step an OAuth request belongs to, from its URL and method only. */
@@ -1024,9 +1099,14 @@ export async function startManagedMcpOAuth(
   const safeFetch = createSafeFetch({ reportPolicyRefusal: true });
   const observed = observeOAuthStart(fetchFn ?? safeFetch.fetch);
   try {
-    // The client's scope, when set, is the whole request; the SDK falls back to the server's
-    // full scopes_supported only when it is not.
-    return await auth(provider, { serverUrl: url, scope: provider.clientMetadata.scope, fetchFn: observed.fetch });
+    // The client's scope, when set, is the whole request. Raft's provider decides it for a
+    // registered client (its fixed scope) and for dynamic registration or CIMD (the server's
+    // scopes, with `offline_access` when the authorization server offers it); without a scope the
+    // SDK falls back to the server's full scopes_supported.
+    const scope = provider instanceof ManagedMcpOAuthProvider
+      ? await provider.signInScope(() => discoverOAuthServerInfo(url, { fetchFn: observed.fetch }))
+      : provider.clientMetadata.scope;
+    return await auth(provider, { serverUrl: url, scope, fetchFn: observed.fetch });
   } catch (error) {
     if (isRaftRefusal(error)) throw error;
     throw managedMcpOAuthStartError(error, observed.requests());
@@ -1035,20 +1115,66 @@ export async function startManagedMcpOAuth(
   }
 }
 
+/**
+ * What a sign-in's token response said besides the tokens, for the account's label. The SDK parses
+ * the response with a stripping schema (only `access_token`, `id_token`, `scope` and the like
+ * survive into `saveTokens`), so a provider field such as Notion's `workspace_name` is read here
+ * from a copy of the raw answer. Only named display fields are kept, never a token.
+ */
+export type ManagedMcpOAuthTokenResponseFields = {
+  workspaceName?: string;
+};
+
+const MAX_TOKEN_RESPONSE_COPY_BYTES = 64 * 1024;
+
+function isAuthorizationCodeRequest(init: RequestInit | undefined): boolean {
+  return init?.method === "POST" && init.body instanceof URLSearchParams && init.body.get("grant_type") === "authorization_code";
+}
+
+/**
+ * Wraps a fetch to read the display fields of a successful `grant_type=authorization_code` token
+ * answer from a copy of it. Every request and response passes through unchanged; a copy that can't
+ * be read leaves the fields empty.
+ */
+export function observeOAuthTokenResponse(fetchFn: typeof globalThis.fetch): {
+  fetch: typeof globalThis.fetch;
+  fields: () => ManagedMcpOAuthTokenResponseFields;
+} {
+  let fields: ManagedMcpOAuthTokenResponseFields = {};
+  const fetch = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const response = await fetchFn(input, init);
+    if (!isAuthorizationCodeRequest(init) || !response.ok) return response;
+    try {
+      const text = await response.clone().text();
+      if (Buffer.byteLength(text, "utf8") <= MAX_TOKEN_RESPONSE_COPY_BYTES) {
+        const parsed = JSON.parse(text) as unknown;
+        const workspaceName = parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>).workspace_name : undefined;
+        fields = typeof workspaceName === "string" ? { workspaceName } : {};
+      }
+    } catch {
+      fields = {};
+    }
+    return response;
+  }) as typeof globalThis.fetch;
+  return { fetch, fields: () => fields };
+}
+
 export async function completeManagedMcpOAuth(
   endpoint: string,
   provider: OAuthClientProvider,
   authorizationCode: string,
   /** Tests only: answers discovery and the token endpoint in place of the network. */
   fetchFn?: typeof fetch,
-): Promise<void> {
+): Promise<ManagedMcpOAuthTokenResponseFields | void> {
   const url = validateManagedMcpEndpoint(endpoint);
   const safeFetch = createSafeFetch({ reportPolicyRefusal: true });
+  const observed = observeOAuthTokenResponse(fetchFn ?? safeFetch.fetch);
   try {
-    const result = await auth(provider, { serverUrl: url, authorizationCode, fetchFn: fetchFn ?? safeFetch.fetch });
+    const result = await auth(provider, { serverUrl: url, authorizationCode, fetchFn: observed.fetch });
     if (result !== "AUTHORIZED") {
       throw new ManagedMcpGatewayError("MCP OAuth did not complete", "managed_mcp_oauth_required");
     }
+    return observed.fields();
   } catch (error) {
     if (error instanceof ManagedMcpGatewayError) throw error;
     throw new ManagedMcpGatewayError(
@@ -1061,13 +1187,62 @@ export async function completeManagedMcpOAuth(
   }
 }
 
+const USERINFO_TIMEOUT_MS = 5_000;
+const USERINFO_MAX_RESPONSE_BYTES = 64 * 1024;
+
+/**
+ * One OIDC userinfo request after a sign-in, for the account's label only: GET with the new access
+ * token, through the SSRF-safe fetch (https, public addresses only, no redirects), 5 s overall,
+ * 64 KiB. Null on any failure or a non-JSON answer (a signed `application/jwt` one included):
+ * the label is optional, so this never fails the sign-in. The answer's claims are display text,
+ * never authentication.
+ */
+export async function fetchManagedMcpOAuthUserinfo(
+  userinfoEndpoint: string,
+  accessToken: string,
+  /** Tests only: answers in place of the network. */
+  fetchFn?: typeof fetch,
+): Promise<Record<string, unknown> | null> {
+  const safeFetch = createSafeFetch({ timeoutMs: USERINFO_TIMEOUT_MS, maxResponseBytes: USERINFO_MAX_RESPONSE_BYTES });
+  const controller = new AbortController();
+  const timeout = setClockTimeout(() => controller.abort(), USERINFO_TIMEOUT_MS);
+  try {
+    // Checked here too, so a test fetch gets the same refusal as the real one.
+    validateManagedMcpEndpoint(userinfoEndpoint);
+    const response = await (fetchFn ?? safeFetch.fetch)(userinfoEndpoint, {
+      method: "GET",
+      headers: { authorization: `Bearer ${accessToken}`, accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!/^application\/(?:[\w.+-]+\+)?json\b/iu.test(contentType)) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > USERINFO_MAX_RESPONSE_BYTES) return null;
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
+  } catch {
+    return null;
+  } finally {
+    clearClockTimeout(timeout);
+    await safeFetch.close().catch(() => undefined);
+  }
+}
+
 export async function listManagedMcpOAuthTools(
   endpoint: string,
   provider: OAuthClientProvider,
+  onServerInfo?: McpServerInfoObserver,
 ): Promise<ManagedMcpToolCatalogEntry[]> {
   return withClient(endpoint, {}, async (client, signal) => {
     return collectManagedMcpTools(client, signal);
-  }, provider);
+  }, provider, "none", onServerInfo);
 }
 
 export async function callManagedMcpTool(input: {

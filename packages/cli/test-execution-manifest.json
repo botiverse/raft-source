@@ -3,8 +3,8 @@
   "package": "@botiverse/raft",
   "runner": "vitest run",
   "testFileGlob": "src/**/*.test.ts",
-  "fileCount": 182,
-  "total": 2026,
+  "fileCount": 196,
+  "total": 2473,
   "files": [
     {
       "file": "src/agentApiNoBypass.test.ts",
@@ -137,34 +137,19 @@
     },
     {
       "file": "src/agentLogin/deviceAuthClient.test.ts",
-      "count": 9,
+      "count": 4,
       "cases": [
-        {
-          "name": "runDeviceCodeLogin drives authorize → onUserAction → token poll"
-        },
-        {
-          "name": "runDeviceCodeLogin throws DeviceCodeLoginError on access_denied"
-        },
-        {
-          "name": "runDeviceCodeLogin throws on device_login_disabled (authorize-side 404)"
-        },
         {
           "name": "authorizeDeviceCode returns the handle + absolutized verificationUri, never a link with the code in it"
         },
         {
-          "name": "runDeviceCodeLogin hands onUserAction the approval page and the code to type, not a pre-filled link"
-        },
-        {
-          "name": "pollDeviceToken resumes polling with a device_code and returns the session"
-        },
-        {
-          "name": "pollDeviceToken throws expired_token once the deadline passes"
-        },
-        {
-          "name": "authorizeDeviceCode sends an agent_key grant only when asked for one"
+          "name": "authorizeDeviceCode always sends the agent_key grant (with or without an agent id): never a plain device session"
         },
         {
           "name": "pollAgentKey returns the agent key, reads a session only from an older server's non-grant answer, and refuses anything else"
+        },
+        {
+          "name": "authorizeDeviceCode and pollAgentKey throw DeviceCodeLoginError with the server's code (device_login_disabled, access_denied)"
         }
       ]
     },
@@ -187,8 +172,62 @@
       ]
     },
     {
+      "file": "src/argumentLines.test.ts",
+      "count": 4,
+      "cases": [
+        {
+          "name": "an argument on one line: each command's own sentence, as it was"
+        },
+        {
+          "name": "a one-line argument that holds a line break: refused at parsing, and the value is not repeated"
+        },
+        {
+          "name": "an argument that may hold lines, written back by the CLI: the value is left out of a command, folded in a sentence"
+        },
+        {
+          "name": "the parser's suggestion for a word it does not know stays on its own line; the word itself is folded"
+        }
+      ]
+    },
+    {
+      "file": "src/argumentLinesGuard.test.ts",
+      "count": 10,
+      "cases": [
+        {
+          "name": "every positional and every option that takes a value is marked one line or may hold lines"
+        },
+        {
+          "name": "the arguments that may hold lines are exactly the pinned list"
+        },
+        {
+          "name": "a one-line argument that holds a line break is refused before the command runs, with the fixed sentence"
+        },
+        {
+          "name": "the refusal as it is printed, for a flag, a positional, a repeated value and the root's own option"
+        },
+        {
+          "name": "every argument that may hold lines has a row for where it is written back, or stands in the never-written-back table"
+        },
+        {
+          "name": "an argument that is never written back: the real command, hostile values, five Server answers, and nothing of the value starts a line"
+        },
+        {
+          "name": "a word past a command's positionals that holds a line break is refused before the command runs, for every command"
+        },
+        {
+          "name": "an extra word: one line is left to the command as before; the refusal in --json; a command that names its extra words folds them"
+        },
+        {
+          "name": "--json for the refusal: only the flag of the command the line names, never another option's value"
+        },
+        {
+          "name": "values on one line parse as they did: a repeated option, a repeated positional, an option with its own parser"
+        }
+      ]
+    },
+    {
       "file": "src/auth/env.test.ts",
-      "count": 23,
+      "count": 26,
       "cases": [
         {
           "name": "env: rejects legacy literal machine token"
@@ -216,6 +255,15 @@
         },
         {
           "name": "env: SLOCK_SERVER_ID is optional in v0"
+        },
+        {
+          "name": "env: managed runner falls back to the daemon's SLOCK_CURRENT_SERVER_ID"
+        },
+        {
+          "name": "env: managed runner prefers SLOCK_SERVER_ID over SLOCK_CURRENT_SERVER_ID"
+        },
+        {
+          "name": "env: managed runner treats empty server id variables as absent"
         },
         {
           "name": "env: RAFT_PROFILE reads credential file and produces self-hosted-runner ctx"
@@ -394,6 +442,39 @@
       ]
     },
     {
+      "file": "src/childOutputPassthrough.structure.test.ts",
+      "count": 1,
+      "cases": [
+        {
+          "name": "a child program's output reaches the terminal unframed only from the commands named for it"
+        }
+      ]
+    },
+    {
+      "file": "src/client.credentialRefusalMemory.test.ts",
+      "count": 6,
+      "cases": [
+        {
+          "name": "each refusal code is remembered by a hash of the key (mode 0600, never the key), and the next process sends nothing"
+        },
+        {
+          "name": "body and binary routes are answered locally too"
+        },
+        {
+          "name": "once the wait is over one request checks again; concurrent processes stay local; still refused is remembered again"
+        },
+        {
+          "name": "a check the Server accepts forgets the refusal"
+        },
+        {
+          "name": "another key (a new login), a corrupt record, an expired key and a managed runner are sent as before"
+        },
+        {
+          "name": "a record further ahead than a day (written under a wrong clock) is checked again at once"
+        }
+      ]
+    },
+    {
       "file": "src/client.launchLifecycle.test.ts",
       "count": 4,
       "cases": [
@@ -412,8 +493,71 @@
       ]
     },
     {
+      "file": "src/client.primaryUnavailable.test.ts",
+      "count": 10,
+      "cases": [
+        {
+          "name": "a read refused with 503 primary_unavailable is sent again after Retry-After and succeeds"
+        },
+        {
+          "name": "a read still refused after 3 retries is one retryable sentence; nothing changed"
+        },
+        {
+          "name": "the waits stay within the budget: a long Retry-After is capped at 30 s and stops after 60 s in all"
+        },
+        {
+          "name": "the jitter adds up to half the Server's wait"
+        },
+        {
+          "name": "a consuming read (unread=true) is not sent again and says the read position may have moved"
+        },
+        {
+          "name": "inbox read (a POST that consumes a page) is not sent again and says the read position may have moved"
+        },
+        {
+          "name": "a write with no idempotency key is sent once and its result is unknown, never 'failed'"
+        },
+        {
+          "name": "a keyed send that carries its key is sent again with the same key and succeeds"
+        },
+        {
+          "name": "a keyed send still refused after its retries is not thrown: its result is unknown and the command reconciles"
+        },
+        {
+          "name": "a 503 with another code is left as it is"
+        }
+      ]
+    },
+    {
+      "file": "src/client.readRateLimited.test.ts",
+      "count": 7,
+      "cases": [
+        {
+          "name": "a read command over its read budget fails RATE_LIMITED, retryable, with the Server's sentence and the wait"
+        },
+        {
+          "name": "a read's refusal with no one-line sentence names reads, never writes"
+        },
+        {
+          "name": "a non-GET's 429 stays the command's to word (a write's wait names what it left behind)"
+        },
+        {
+          "name": "after this process sent anything but a GET, a read's 429 is the command's own: running it again could repeat a write"
+        },
+        {
+          "name": "an unrelated 429 (no RATE_LIMITED body) is left to the command"
+        },
+        {
+          "name": "a managed runner's read refused by the budget (relayed by its Computer's proxy) is RATE_LIMITED too"
+        },
+        {
+          "name": "a binary download refused by the read budget is RATE_LIMITED, retryable, with the wait"
+        }
+      ]
+    },
+    {
       "file": "src/client.test.ts",
-      "count": 34,
+      "count": 35,
       "cases": [
         {
           "name": "ApiClient marks requests as slock CLI traffic"
@@ -438,6 +582,9 @@
         },
         {
           "name": "ApiClient fails closed on expired or unapproved attachment redirects without exposing the signed URL"
+        },
+        {
+          "name": "ApiClient reads a refused answer's sentence and next step from the fields the shared readRefusal reads, in its order"
         },
         {
           "name": "ApiClient keeps a binary route's JSON refusal body and its step, as the JSON path does"
@@ -538,6 +685,18 @@
       ]
     },
     {
+      "file": "src/clientMessageFramesOff.test.ts",
+      "count": 2,
+      "cases": [
+        {
+          "name": "with the frames writing off, the CLI declares no message-frames on JSON or multipart requests, and keeps its other tokens"
+        },
+        {
+          "name": "with the frames writing off, raft task view prints the writing the CLI declared: no frames=1 on a discussion row, a system row's parts not printed"
+        }
+      ]
+    },
+    {
       "file": "src/clientRawBody.test.ts",
       "count": 2,
       "cases": [
@@ -546,6 +705,546 @@
         },
         {
           "name": "a refusal keeps its code and its whole body (details) as errorBody"
+        }
+      ]
+    },
+    {
+      "file": "src/columnZeroGuard.test.ts",
+      "count": 178,
+      "cases": [
+        {
+          "name": "app action failure, typed nested error: the App's message: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, typed nested error: the App's code: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, typed nested error: a detail: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, typed nested error: the request id: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, typed nested error: another field: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, flat error: the App's sentence: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, flat error: the App's next step: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, flat error: another field: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, reply text: the App's text: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, reply text on a refused session: the App's text: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, a body that is not JSON: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, an untyped JSON body: no hostile text starts a line"
+        },
+        {
+          "name": "app action failure, a refused session: the body: no hostile text starts a line"
+        },
+        {
+          "name": "v1 action error: the sentence (it may name a path from the App's manifest or answer): no hostile text starts a line"
+        },
+        {
+          "name": "v1 action error: the schema path: no hostile text starts a line"
+        },
+        {
+          "name": "v1 action error: the request id: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: the App's name: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: the App's description: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: the data access summary: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: an example: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: homepageUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: privacyPolicyUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: supportUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: callbackUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: agentManifestUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: logoUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: setupUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app status: a further redirect URL: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: the App's name: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: the setup instructions: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: homepageUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: returnUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: agentManifestUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration app prepare: setupUrl: no hostile text starts a line"
+        },
+        {
+          "name": "integration login on an MCP App: the Server's sentence with the App's name: no hostile text starts a line"
+        },
+        {
+          "name": "integration login, install required: the server's name: no hostile text starts a line"
+        },
+        {
+          "name": "integration login, install required: the App's name: no hostile text starts a line"
+        },
+        {
+          "name": "integration env: the manifest's command: no hostile text starts a line"
+        },
+        {
+          "name": "server update: the server's name: no hostile text starts a line"
+        },
+        {
+          "name": "agent login: the agent's name: no hostile text starts a line"
+        },
+        {
+          "name": "agent bridge, transient failure: the error's sentence: no hostile text starts a line"
+        },
+        {
+          "name": "reminder row: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder row, moved to the Reminder app: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder scheduled: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder canceled: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder snoozed: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder updated: the title: no hostile text starts a line"
+        },
+        {
+          "name": "reminder row: how it recurs: no hostile text starts a line"
+        },
+        {
+          "name": "reminder scheduled: the Server's warning: no hostile text starts a line"
+        },
+        {
+          "name": "reminder updated: the Server's warning: no hostile text starts a line"
+        },
+        {
+          "name": "message forward: a failed target's reason: no hostile text starts a line"
+        },
+        {
+          "name": "message forward, continuation outcome: a failed target's reason: no hostile text starts a line"
+        },
+        {
+          "name": "v1 action error: a value inside the next step: no hostile text starts a line"
+        },
+        {
+          "name": "continuation refusal (typed text, not the envelope): the id as typed: no hostile text starts a line"
+        },
+        {
+          "name": "continuation refusal (typed text, not the envelope): the option as typed: no hostile text starts a line"
+        },
+        {
+          "name": "continuation refusal (typed text, not the envelope): the earlier answer's option: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, an error nobody expected (InternalBugError): the exception's text: no hostile text starts a line"
+        },
+        {
+          "name": "an error that is not a CliError (handleRaftCliError): the exception's text: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, artifact pull refuses a file's path (unsafeArtifactPath): the path: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, integration approval required (approvalRequiredNextAction): the request's id in the next step: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, integration approval required (approvalRequiredNextAction): the card's id in the next step: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (message read, --peer-kind on a channel): the --target it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (task claim): the ref it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (task claim): the --number it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (attachment upload): the --path it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (artifact push): the directory it was given: no hostile text starts a line"
+        },
+        {
+          "name": "the parser's own sentence: an option it does not know: no hostile text starts a line"
+        },
+        {
+          "name": "the parser's own sentence: a command it does not know: no hostile text starts a line"
+        },
+        {
+          "name": "message search, query too broad (formatQueryTooBroadNextAction): the --query in the next step: no hostile text starts a line"
+        },
+        {
+          "name": "server info, the next page's command: the --query it was given: no hostile text starts a line"
+        },
+        {
+          "name": "manual search with no answer from the Server (the offline page's error): the keywords it was given: no hostile text starts a line"
+        },
+        {
+          "name": "the same command again, after a rate limit (commandLineOf; artifact resolve): the --note it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of task create (taskWriteFlags): the --description it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of task amend (taskWriteFlags): the --description it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of task assign (taskWriteFlags): the --reason it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of task update (taskWriteFlags): the --reason it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of an artifact push (pushRerunLine): the --description it was given: no hostile text starts a line"
+        },
+        {
+          "name": "a refused `cont`, the rerun line of an artifact push (pushRerunLine): the --note it was given: no hostile text starts a line"
+        },
+        {
+          "name": "integration invoke, a --param the action does not declare: the key it was given: no hostile text starts a line"
+        },
+        {
+          "name": "integration invoke, a --param of the wrong type: the value it was given: no hostile text starts a line"
+        },
+        {
+          "name": "integration invoke, --data-json that does not parse: the JSON parser's quote of it: no hostile text starts a line"
+        },
+        {
+          "name": "integration marketplace, nothing matched: the query, as the Server says it back: no hostile text starts a line"
+        },
+        {
+          "name": "action prepare, card JSON on stdin that does not parse: the JSON parser's quote of it: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (artifact push, nothing to push): the name of a file on disk that was left out: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (artifact push --target into a pulled directory): the artifact id in the directory's state file: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (task claim refused): the holder's name, as the Server says it: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (task claim refused): the reason, as the Server says it: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (mention notify, not every target done): the Server's reason: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (a sealed reminder, assertReminderNotSealed): the seal's owner, from the daemon's seal file: no hostile text starts a line"
+        },
+        {
+          "name": "a command's own sentence (a sealed reminder, assertReminderNotSealed): the seal's condition, from the daemon's seal file: no hostile text starts a line"
+        },
+        {
+          "name": "agent logout, the key could not be revoked (describeLogoutRevokeFailure): the credential path built from RAFT_PROFILE_DIR: no hostile text starts a line"
+        },
+        {
+          "name": "agent logout, the key could not be revoked (describeLogoutRevokeFailure): the credential id in the credential file: no hostile text starts a line"
+        },
+        {
+          "name": "bridge started for another agent (BRIDGE_IDENTITY_MISMATCH's sentence shape): an id from the credential file, through a journal and a copy: no hostile text starts a line"
+        },
+        {
+          "name": "a journal entry someone else wrote (cliErrorFromJournal): what it says a value is shown as: no hostile text starts a line"
+        },
+        {
+          "name": "message send --send-draft, the draft expired (outsideBlock): the saved body, on lines of its own: no hostile text starts a line"
+        },
+        {
+          "name": "the card file is not a valid card (cardInvalid): a key the card file holds: no hostile text starts a line"
+        },
+        {
+          "name": "task convert refused in two parts (the Server's next step): the caller's handle: no hostile text starts a line"
+        },
+        {
+          "name": "task convert refused in two parts (the Server's next step), the writing from before: the message's text: no hostile text starts a line"
+        },
+        {
+          "name": "task claim --message-id refused in two parts (the Server's next step): the caller's handle: no hostile text starts a line"
+        },
+        {
+          "name": "task claim --message-id refused in two parts (the Server's next step): an id that was not found: no hostile text starts a line"
+        },
+        {
+          "name": "artifact push from a pulled directory (INVALID_ARTIFACT_REF, an old version link): the artifact the state file names: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (formatArtifactError INVALID_ARTIFACT_REF, an old version link): the artifact as named: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (BASE_REQUIRED): the artifact and the directory: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (BASE_MOVED): the path someone else changed: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (BASE_MOVED): the name of who changed it: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (TITLE_REQUIRED): the entry page: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (SETTLED): the name of who settled it: no hostile text starts a line"
+        },
+        {
+          "name": "artifact error text (CHANNEL_ANNOUNCEMENT_PUSH_FORBIDDEN_ELSEWHERE): the artifact's title in the command: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: the conversation, which leads the row: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: worker: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: doing: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: rule: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: also posts in: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: who it waits for: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: what it follows: no hostile text starts a line"
+        },
+        {
+          "name": "worker list: what it runs on: no hostile text starts a line"
+        },
+        {
+          "name": "worker start receipt: the conversation and the Worker: no hostile text starts a line"
+        },
+        {
+          "name": "worker start receipt: the source thread: no hostile text starts a line"
+        },
+        {
+          "name": "worker start receipt: where it starts (--cwd): no hostile text starts a line"
+        },
+        {
+          "name": "worker start --cwd on an older daemon: the Worker and its conversation: no hostile text starts a line"
+        },
+        {
+          "name": "worker start receipt and list row: its name (--name): no hostile text starts a line"
+        },
+        {
+          "name": "worker start receipt: the Workers that share the thread, and where else it may post: no hostile text starts a line"
+        },
+        {
+          "name": "worker send receipt: the Worker and the conversation: no hostile text starts a line"
+        },
+        {
+          "name": "worker send --all / --to answer: the conversation and the Worker, the recipient as typed when no Worker matched: no hostile text starts a line"
+        },
+        {
+          "name": "worker send --to, reached none (the answer is the error's sentence): the recipient as typed and the conversation: no hostile text starts a line"
+        },
+        {
+          "name": "worker stop, one conversation: the Worker and the conversation: no hostile text starts a line"
+        },
+        {
+          "name": "worker stop, one conversation: the daemon's kept lines: no hostile text starts a line"
+        },
+        {
+          "name": "worker stop, several conversations: the daemon's kept lines: no hostile text starts a line"
+        },
+        {
+          "name": "worker stop: where the handed-back messages are read: no hostile text starts a line"
+        },
+        {
+          "name": "worker delegate: the Worker, the conversation and a refusal's code: no hostile text starts a line"
+        },
+        {
+          "name": "worker delegate: a linked conversation and its holder: no hostile text starts a line"
+        },
+        {
+          "name": "worker undelegate: the Worker, the conversation, a refusal's code, what it keeps: no hostile text starts a line"
+        },
+        {
+          "name": "mention pending: the target's handle, the reason, the ids: no hostile text starts a line"
+        },
+        {
+          "name": "message send, mentions not delivered: the target's handle and an unresolved handle: no hostile text starts a line"
+        },
+        {
+          "name": "mention notify results: the id, the handle, the status, the message: no hostile text starts a line"
+        },
+        {
+          "name": "mention deliveries: the target's handle: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: layer: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: faultDomain: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: correlationId: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: proxyFailureClass: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: proxyCauseCode: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: proxyRouteFamily: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, a label's value: proxyUpstreamLayer: no hostile text starts a line"
+        },
+        {
+          "name": "error envelope, Effect state: a path of the file system: no hostile text starts a line"
+        },
+        {
+          "name": "a wrapper that reworded the wrapped sentence (envelopeText): the wrapped error's outside value: no hostile text starts a line"
+        },
+        {
+          "name": "proc logs: a line of the job's log: no hostile text starts a line"
+        },
+        {
+          "name": "proc logs --follow: a line of the log that arrives in pieces: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --exec: what the receiving program prints: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --exec, stdout left mid-line, a break on stderr, then stdout: what stdout prints next: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --exec, stderr left mid-line, a break on stdout, then stderr: what stderr prints next: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --exec, stdout left mid-line, then stderr: what stderr prints: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --exec, stderr left mid-line, then stdout: what stdout prints: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --stdout-file: the line naming the file the child's stdout went to: no hostile text starts a line"
+        },
+        {
+          "name": "integration token --stdout-file, refused before the child runs: the path: no hostile text starts a line"
+        },
+        {
+          "name": "integration exec, the command itself, a --param the action does not declare: the key it was given: no hostile text starts a line"
+        },
+        {
+          "name": "integration exec, the command itself, --data-json that does not parse: the JSON parser's quote of it: no hostile text starts a line"
+        },
+        {
+          "name": "integration exec, the command itself, the App refuses: the App's answer text: no hostile text starts a line"
+        },
+        {
+          "name": "integration exec, the command itself, an App manifest that is not valid: a field name the App wrote: no hostile text starts a line"
+        },
+        {
+          "name": "integration exec, the command itself, an App manifest that is not valid: an action's parameter name: no hostile text starts a line"
+        },
+        {
+          "name": "reviewer isolation switched by the env (RAFT_REVIEWER_ISOLATION): the value it holds: no hostile text starts a line"
+        },
+        {
+          "name": "a profile that cannot be read (RAFT_PROFILE in the env): the profile's name and path: no hostile text starts a line"
+        },
+        {
+          "name": "the CLI does not declare column-zero, at any version: declaring it is a change of its own"
+        },
+        {
+          "name": "the CLI keeps the Computer's two lines and adds no break: a refusal is printed as it comes, after `Error: `"
+        },
+        {
+          "name": "a pointer, not a proof: the guards a failed answer's sentence relies on are still in the other packages"
+        },
+        {
+          "name": "the envelope keeps a one-line sentence and Raft's own several-line sentence as they are"
+        },
+        {
+          "name": "an exception's text in an error: one line as it is, later lines behind the gutter, whatever it says"
+        },
+        {
+          "name": "--json and the error itself keep the raw text: the gutter and the folds are the text envelope's only"
+        },
+        {
+          "name": "an outside value is shown safely where the sentence's builder put it, and nowhere else"
+        },
+        {
+          "name": "the gutter written out in index.ts splits on the same characters as the shared one"
+        },
+        {
+          "name": "the values folded here print as before when they hold no break"
+        },
+        {
+          "name": "the outside values of step 1e (a file's name, a state file's, the Server's, an App's, a path from the env) print as before when they hold no break"
+        },
+        {
+          "name": "task convert and task claim --message-id print the Server's two-part refusal: the sentence, then each command on a line of its own"
+        },
+        {
+          "name": "JSON the CLI writes holds no bare break character, and parses to the same value"
+        },
+        {
+          "name": "proc logs: the header and the next step stay at the left, the log stands behind the gutter, whatever a line of it says"
+        },
+        {
+          "name": "integration exec: Raft's text comes before the launch only; after it both streams hold the program's bytes alone, and the outcome is the exit status"
+        },
+        {
+          "name": "integration token --exec, the two streams in turn: read as one, and each alone, no piece of the program's stands at the left"
+        },
+        {
+          "name": "integration token --exec, a real program that writes stdout mid-line, a break on stderr, then a fake notice on stdout"
+        },
+        {
+          "name": "integration token --exec: the receiving program's output stands behind the gutter on both streams, and the receipt is Raft's own line after it"
         }
       ]
     },
@@ -566,7 +1265,7 @@
     },
     {
       "file": "src/commands/action/prepare.test.ts",
-      "count": 37,
+      "count": 43,
       "cases": [
         {
           "name": "raft action prepare sends a card type this CLI does not know to the Server as written"
@@ -662,6 +1361,12 @@
           "name": "raft action prepare --help: its question:ask example is a valid card of two options, piped through a heredoc; no confirm card, no card-over-message rule"
         },
         {
+          "name": "raft action prepare --help: its agent:migrate_batch example is a valid card, and it says the draftHint is shown to everyone"
+        },
+        {
+          "name": "raft action prepare --help: its agent:create_external example is a valid card, and it names the claim command, its 24 hours and the 3-card limit"
+        },
+        {
           "name": "question:ask: a question of one option is a valid card; none, or one with Other…, is not"
         },
         {
@@ -674,16 +1379,58 @@
           "name": "raft action prepare: a request card echoes the summary the person sees, whom it is for, where the result arrives and how to withdraw it"
         },
         {
+          "name": "raft action prepare: a plan card goes to the Server as written, and its receipt names every step the person sees"
+        },
+        {
+          "name": "raft action prepare --help: its plan card example is a plan the shared schema takes"
+        },
+        {
           "name": "raft action prepare --help points at --list for request cards"
         },
         {
           "name": "actionCardActionSchema keeps agent:create's suggestedRuntime; it is not for a cloud agent"
+        },
+        {
+          "name": "raft action prepare: a batch migration card prints its batch, when it expires, each move's checks now, where the results arrive and how to withdraw it (#wg-agent-migration:#31 B2)"
+        },
+        {
+          "name": "raft action prepare: a batch card's prepare refusal is the Server's sentence under PREPARE_FAILED (no program acts on its code; #wg-agent-migration:#31 B3)"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/action/prepareContinuation.test.ts",
+      "count": 8,
+      "cases": [
+        {
+          "name": "on: a card with 4 questions, or with a label too wide, is asked about before anything is sent"
+        },
+        {
+          "name": "on: the question names every reason, the ones the agent chose too, when one of them can be avoided"
+        },
+        {
+          "name": "on: a posts nothing"
+        },
+        {
+          "name": "on: c posts the card once, as given; the receipt keeps the reasons and drops the advice; the same answer again posts nothing"
+        },
+        {
+          "name": "on: c, and the Server refuses the card: its refusal as the command prints it, the same again"
+        },
+        {
+          "name": "on: no question for a card answered on the card, for one that goes to the form by the agent's own choice (pages, a text question), or for another card type"
+        },
+        {
+          "name": "on: a question card that can't be read here is sent as before, for the Server to refuse"
+        },
+        {
+          "name": "pilot off, an older Server, another runtime: posted as today, and the receipt says why it went to the form and what to do next time"
         }
       ]
     },
     {
       "file": "src/commands/action/withdraw.test.ts",
-      "count": 11,
+      "count": 12,
       "cases": [
         {
           "name": "raft action withdraw: withdrawn — the receipt names the card and who can no longer answer it; the id goes as given"
@@ -707,6 +1454,9 @@
           "name": "raft action withdraw: closed by the person first — says who closed it and to carry on, QUESTION_CLOSED, exit 1"
         },
         {
+          "name": "raft action withdraw: a plain card closed by a person first — a no naming who closed it, CARD_CLOSED with the card, exit 1"
+        },
+        {
           "name": "raft action withdraw: expired — says it expired unanswered, WITHDRAW_FAILED, exit 1"
         },
         {
@@ -722,16 +1472,13 @@
     },
     {
       "file": "src/commands/agent/_format.test.ts",
-      "count": 5,
+      "count": 4,
       "cases": [
         {
           "name": "formatLoginStateMissing matches pre-move login.ts bytes"
         },
         {
           "name": "formatAlreadyLoggedIn matches pre-move login.ts bytes"
-        },
-        {
-          "name": "formatVerificationHandoff matches the pre-move inline list.ts bytes (both variants)"
         },
         {
           "name": "login report names what became of the previous key in one line before the Next lines"
@@ -824,22 +1571,19 @@
     },
     {
       "file": "src/commands/agent/list.test.ts",
-      "count": 3,
+      "count": 2,
       "cases": [
         {
-          "name": "describeListResult: ok includes the next CLI command with serverUrl interpolated"
+          "name": "describeAgentListRetired names the exact login start step for the server"
         },
         {
-          "name": "describeListResult: no_manageable_server points at credential authority recovery"
-        },
-        {
-          "name": "describeListResult: every reason returns non-empty copy (contract — CLI must always have a next step)"
+          "name": "raft agent list --server sends no request (no device login) and fails with the login start step"
         }
       ]
     },
     {
       "file": "src/commands/agent/login.test.ts",
-      "count": 35,
+      "count": 45,
       "cases": [
         {
           "name": "authorized login report gives both audiences an executable Manual next step"
@@ -945,6 +1689,111 @@
         },
         {
           "name": "login wait says the previous key was already not active when self-revoke answers 401"
+        },
+        {
+          "name": "login start without --agent asks for an agent_key grant with no agent, and the wait command has no --agent"
+        },
+        {
+          "name": "login wait without --agent saves the picked agent's key under a profile named after it"
+        },
+        {
+          "name": "login wait without --agent never overwrites a profile held by another agent: the new key revokes itself and the login fails"
+        },
+        {
+          "name": "login wait without --agent: when the new key cannot revoke itself, the error asks the user to revoke it"
+        },
+        {
+          "name": "login wait without --agent on a server older than agent-key approval saves nothing and asks for --agent"
+        },
+        {
+          "name": "a token login and login status still need --agent, and say how to pick it on the approval page instead"
+        },
+        {
+          "name": "login wait with --agent also never overwrites a profile held by another agent (the refusal's own next step)"
+        },
+        {
+          "name": "login wait with --agent: a key for a different agent revokes itself and is not saved"
+        },
+        {
+          "name": "login wait without --agent: an agent id that is not an id is never used as a profile slug; the key revokes itself"
+        },
+        {
+          "name": "login wait without --agent and without a fixed profile directory suggests a new --profile-slug"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/agent/loginClaim.test.ts",
+      "count": 23,
+      "cases": [
+        {
+          "name": "claim: saves the new agent's profile (0600) as login wait does, prints where and how to use it, never the key"
+        },
+        {
+          "name": "claim --profile-slug: saved under that slug"
+        },
+        {
+          "name": "claim from a hosted agent: the call goes through its proxy; the profile names the Server (SLOCK_SERVER_URL) and its directory"
+        },
+        {
+          "name": "claim from a hosted agent without SLOCK_SERVER_URL: nothing is claimed"
+        },
+        {
+          "name": "claim refused (handoff_not_found): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (ambiguous_card_id): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (feature_disabled): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (handoff_claimed): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (handoff_cancelled): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (handoff_expired): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (proposer_not_on_server): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (agent_deleted): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (confirmer_lost_access): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (confirmer_signed_out): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (mint_rate_limited): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim refused (agent_key_limit_reached): the Server's sentence and next step, nothing saved"
+        },
+        {
+          "name": "claim: a 5xx says the login may be used up and how to tell"
+        },
+        {
+          "name": "claim --profile-slug naming an existing profile: refused before the claim, so the login is not used up"
+        },
+        {
+          "name": "claim: a profile that appears at the default slug after the claim is not overwritten; the key revokes itself and is never shown"
+        },
+        {
+          "name": "claim: an answer that is not a valid login is not saved, and its key revokes itself"
+        },
+        {
+          "name": "claim --card: required, and at least 8 characters, before anything is sent"
+        },
+        {
+          "name": "claim --help: how it runs, that the key is saved and never printed"
+        },
+        {
+          "name": "claim over the real HTTP client: the key lands only in the profile; no output, trace file or state file holds it"
         }
       ]
     },
@@ -975,6 +1824,27 @@
         },
         {
           "name": "logout without a selected profile refuses and names the profile flag"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/agent/stateHistory.test.ts",
+      "count": 5,
+      "cases": [
+        {
+          "name": "raft agent state-history: one line per state, oldest first; --since 6h goes as an ISO time; the name without @"
+        },
+        {
+          "name": "raft agent state-history: an empty window says so; a truncated one prints the command that reads on"
+        },
+        {
+          "name": "raft agent state-history --json: the Server's answer as JSON"
+        },
+        {
+          "name": "raft agent state-history: not found and a refused window show the Server's sentence; a bad --since is refused before anything is sent"
+        },
+        {
+          "name": "raft agent state-history, the frames writing: a name that is no handle, a time or a state that is not one is `?`, and no command is built from it"
         }
       ]
     },
@@ -1148,7 +2018,7 @@
     },
     {
       "file": "src/commands/artifact/publish.test.ts",
-      "count": 36,
+      "count": 39,
       "cases": [
         {
           "name": "pull: writes every file, records the base and each file's sha256, says how to push"
@@ -1250,6 +2120,9 @@
           "name": "push --announcement into a DM: pushes into dm:@peer and sets the DM's announcement"
         },
         {
+          "name": "push --announcement into a DM: an inventory read over its read budget does not stop the push (the check is best effort)"
+        },
+        {
           "name": "push --announcement: a set the Server refuses after the push says the artifact was pushed and how to set it later"
         },
         {
@@ -1257,6 +2130,12 @@
         },
         {
           "name": "push to an artifact that is a channel's announcement, without the right to set it: the Server's reason and the copy to push instead"
+        },
+        {
+          "name": "push --announcement: a --target that holds a line break is refused at parsing, so a channel whose stored name holds one cannot be named and nothing is pushed"
+        },
+        {
+          "name": "a push resumed from its record on disk: a channel whose stored name holds a line break is ? in the sentences, and the refusal names no command"
         }
       ]
     },
@@ -1528,6 +2407,48 @@
       ]
     },
     {
+      "file": "src/commands/attachment/uploadIndex.test.ts",
+      "count": 12,
+      "cases": [
+        {
+          "name": "a multipart upload of a workspace file records path, size, mtime (ns), sha256, attachment id and time"
+        },
+        {
+          "name": "a direct upload hashes the body as the PUT reads it"
+        },
+        {
+          "name": "a direct upload whose body was not read (412 already there) still records the file's sha256"
+        },
+        {
+          "name": "files outside the workspace, and symlinks out of it, are not recorded; a link inside records the real path"
+        },
+        {
+          "name": "no workspace on this machine: the upload succeeds and nothing is written"
+        },
+        {
+          "name": "an index that cannot be written never fails the upload"
+        },
+        {
+          "name": "a corrupt index is read as its valid lines and rewritten"
+        },
+        {
+          "name": "one entry per path (the newest), capped by dropping the oldest"
+        },
+        {
+          "name": "a held lock is waited for; a lock left by a dead call is broken; one held too long skips the entry"
+        },
+        {
+          "name": "concurrent raft processes each land their entry"
+        },
+        {
+          "name": "a file changed after it was read for the upload is not recorded"
+        },
+        {
+          "name": "a direct PUT body that fails to read fails the request instead of hanging (the hashing tap passes the error on)"
+        }
+      ]
+    },
+    {
       "file": "src/commands/attachment/view.test.ts",
       "count": 11,
       "cases": [
@@ -1709,7 +2630,7 @@
     },
     {
       "file": "src/commands/channel/members.test.ts",
-      "count": 4,
+      "count": 6,
       "cases": [
         {
           "name": "channel members command uses injected ApiClient and encodes target"
@@ -1722,6 +2643,12 @@
         },
         {
           "name": "channel members takes the target as --target too (agents reach for it by habit); both forms must agree"
+        },
+        {
+          "name": "channel members pages a bridged channel's Slack/Feishu members: --im-query / --im-offset / --im-limit go to the Server as im_* (#85)"
+        },
+        {
+          "name": "channel members refuses a bad Slack/Feishu page before asking the Server"
         }
       ]
     },
@@ -1817,7 +2744,7 @@
     },
     {
       "file": "src/commands/context/context.test.ts",
-      "count": 11,
+      "count": 12,
       "cases": [
         {
           "name": "search posts the message id, query and paging, and lists matches with the next commands"
@@ -1851,6 +2778,9 @@
         },
         {
           "name": "read refuses an id that isn't an entry id before asking the Server"
+        },
+        {
+          "name": "the frames writing (switch on): a hit's line under its own line, and this command's next-step lines with their shell quoting"
         }
       ]
     },
@@ -2051,7 +2981,7 @@
     },
     {
       "file": "src/commands/inbox/check.test.ts",
-      "count": 37,
+      "count": 40,
       "cases": [
         {
           "name": "formatter: empty inbox says so and prints no Next line"
@@ -2163,12 +3093,21 @@
         },
         {
           "name": "[conversations] a Server without inbox items: a task conversation's hold reaches its row too"
+        },
+        {
+          "name": "formatter: a row whose target holds a line break (LF) is `?`, names no read command, and `Next:` names the next row's"
+        },
+        {
+          "name": "formatter: a row whose target holds a line break (CRLF) is `?`, names no read command, and `Next:` names the next row's"
+        },
+        {
+          "name": "formatter: a row whose target holds a line break (U+2028) is `?`, names no read command, and `Next:` names the next row's"
         }
       ]
     },
     {
       "file": "src/commands/inbox/dismiss.test.ts",
-      "count": 7,
+      "count": 8,
       "cases": [
         {
           "name": "[D12] --target dismisses one item without reading it"
@@ -2190,6 +3129,9 @@
         },
         {
           "name": "a 429 (dismiss is in the write budget) says how long to wait and the command to run again"
+        },
+        {
+          "name": "NOT_FOUND prints ? for a target that holds a line break"
         }
       ]
     },
@@ -2231,7 +3173,7 @@
     },
     {
       "file": "src/commands/inbox/read.test.ts",
-      "count": 19,
+      "count": 20,
       "cases": [
         {
           "name": "[D4] a conversation page says how many are left, prints the entries as message lines, and points at the rest"
@@ -2289,6 +3231,9 @@
         },
         {
           "name": "inbox read --target worker:w1 prints each item as the Computer wrote it, the Worker's own words indented under it"
+        },
+        {
+          "name": "NOT_FOUND and EXPIRED print ? for a target that holds a line break"
         }
       ]
     },
@@ -2384,7 +3329,7 @@
     },
     {
       "file": "src/commands/integration/app.test.ts",
-      "count": 31,
+      "count": 33,
       "cases": [
         {
           "name": "integration app list/status reconstruct pending and committed state without secret-shaped fields"
@@ -2477,7 +3422,13 @@
           "name": "integration app logo uploads multipart bytes to the dedicated route"
         },
         {
+          "name": "#proj-apps:#152: integration app logo --monochrome uploads to the monochrome icon route; clear-logo --monochrome removes it"
+        },
+        {
           "name": "integration app prepare recover-owner creates an admin-only recovery card"
+        },
+        {
+          "name": "integration app update --redirect-url: once changes the first URL, repeated (or with --replace-redirect-urls) sends the whole list"
         }
       ]
     },
@@ -2627,7 +3578,7 @@
     },
     {
       "file": "src/commands/integration/invoke.test.ts",
-      "count": 133,
+      "count": 136,
       "cases": [
         {
           "name": "integration invoke sends feedback-admin id in URL and param content in POST JSON body"
@@ -2664,6 +3615,15 @@
         },
         {
           "name": "integration invoke preserves typed v0 arrays and objects from --data-json"
+        },
+        {
+          "name": "integration invoke sends a required v0 JSON null from --data-json as null"
+        },
+        {
+          "name": "integration invoke refuses a required v0 null on a GET before login, since a query cannot carry it"
+        },
+        {
+          "name": "integration invoke refuses a required v0 null path parameter before login"
         },
         {
           "name": "integration invoke file response rejects non-POSIX platform for default temp"
@@ -3032,7 +3992,7 @@
     },
     {
       "file": "src/commands/integration/invokeV1.test.ts",
-      "count": 26,
+      "count": 27,
       "cases": [
         {
           "name": "v1 mutation receipt is verified only after an independent readback receipt"
@@ -3111,6 +4071,9 @@
         },
         {
           "name": "missing canonical server context fails before dispatch"
+        },
+        {
+          "name": "v1 preflight passes for a managed runner whose server id comes from SLOCK_CURRENT_SERVER_ID"
         }
       ]
     },
@@ -3173,7 +4136,7 @@
     },
     {
       "file": "src/commands/integration/manifest.test.ts",
-      "count": 28,
+      "count": 36,
       "cases": [
         {
           "name": "manifest fetch accepts v0 and v1 bodies above 64 KiB through the inclusive 1 MiB limit"
@@ -3251,6 +4214,9 @@
           "name": "buildLocalCliProfileEnv keeps integration profiles under the canonical Raft home"
         },
         {
+          "name": "buildLocalCliProfileEnv keeps a managed runner's profile from before it knew its server id"
+        },
+        {
           "name": "buildLocalCliProfileEnv fails closed unless manifest explicitly forbids user HOME"
         },
         {
@@ -3258,6 +4224,27 @@
         },
         {
           "name": "manifest fetch: a wrong content type or a body that is not JSON is reported in a one-line message"
+        },
+        {
+          "name": "manifest fetch refuses a host that resolves to a private, link-local, metadata, mapped or other special-use address, before any request"
+        },
+        {
+          "name": "manifest fetch refuses a special-use address written in the URL without a lookup, unless it is a local demo"
+        },
+        {
+          "name": "a local demo: localhost or a loopback/private address written in the URL is fetched from that address only"
+        },
+        {
+          "name": "manifest fetch pins a public host to an address it checked, preferring IPv4"
+        },
+        {
+          "name": "the manifest connection goes to the pinned address, not to a second lookup"
+        },
+        {
+          "name": "manifest fetch never follows a redirect and names only the origin it pointed to"
+        },
+        {
+          "name": "through a proxy the CLI checks the host written in the URL and never looks the name up itself"
         }
       ]
     },
@@ -3419,10 +4406,13 @@
     },
     {
       "file": "src/commands/integration/token.test.ts",
-      "count": 6,
+      "count": 12,
       "cases": [
         {
           "name": "JWT process delivery uses FD 3, strips credential environment and redacts split child output"
+        },
+        {
+          "name": "a JWT split across two pieces after a line break is still redacted, and the finished line before it is written at once"
         },
         {
           "name": "JWT process launch failure does not issue a token"
@@ -3438,6 +4428,21 @@
         },
         {
           "name": "JWT timeout aborts an in-flight issuance request and terminates the receiver"
+        },
+        {
+          "name": "a JSON child's stdout round-trips byte for byte into a new 0600 file; raft's stdout says only where it went"
+        },
+        {
+          "name": "the JWT the child echoes, whole or split across writes, comes out redacted in the file"
+        },
+        {
+          "name": "an existing file, a symlink (to a file or to nothing) and a missing directory are refused before the child runs"
+        },
+        {
+          "name": "a path created while the child runs is not replaced"
+        },
+        {
+          "name": "a child that fails after it got the token still leaves its stdout in the file; the failure stays raft's exit and stderr"
         }
       ]
     },
@@ -3638,7 +4643,7 @@
     },
     {
       "file": "src/commands/message/_format.test.ts",
-      "count": 82,
+      "count": 83,
       "cases": [
         {
           "name": "formatInboxHint: points at raft inbox check with the conversation count"
@@ -3681,6 +4686,9 @@
         },
         {
           "name": "formatHistory: one app event reads as that event, with no thread to reply in"
+        },
+        {
+          "name": "formatHistory: an app event read by its address prints its content whole, its marks unread"
         },
         {
           "name": "formatHistory: the whole conversation on screen prints no window lines (no Read window, cursor or End of window)"
@@ -3890,7 +4898,7 @@
     },
     {
       "file": "src/commands/message/_inbox.test.ts",
-      "count": 10,
+      "count": 11,
       "cases": [
         {
           "name": "drainInbox: uses agent-api events without a separate ack call"
@@ -3915,6 +4923,9 @@
         },
         {
           "name": "drainInbox: cursor acks pass the previous last_seen_seq until a request returns nothing"
+        },
+        {
+          "name": "drainInbox: a later round over the read budget prints what the rounds before it acknowledged (#triage:#707)"
         },
         {
           "name": "drainInbox: a server without cursor acks keeps since=latest"
@@ -3992,16 +5003,13 @@
     },
     {
       "file": "src/commands/message/check.test.ts",
-      "count": 18,
+      "count": 17,
       "cases": [
         {
           "name": "message check command drains inbox through injected ApiClient and writes canonical text"
         },
         {
           "name": "message check is gone where the server lists inbox items: it points to the inbox and drains nothing (RFC 081 D10)"
-        },
-        {
-          "name": "message check keeps draining for a personal assistant, whose inbox lists app rows only (appRowsOnly)"
         },
         {
           "name": "message check reads as before whenever the inbox probe isn't a positive answer: 400, 403, 404, 500, 503 INBOX_UNAVAILABLE"
@@ -4102,6 +5110,63 @@
       ]
     },
     {
+      "file": "src/commands/message/editDelete.test.ts",
+      "count": 17,
+      "cases": [
+        {
+          "name": "edit: reads the version itself, sends it with the new text under one request id, and says who is told"
+        },
+        {
+          "name": "edit: with no agent known to have read it, one sentence that holds either way"
+        },
+        {
+          "name": "edit: an answer lost to a 5xx is sent once more under the same request id"
+        },
+        {
+          "name": "a request the Server never answers is sent twice, then fails as any command's request does"
+        },
+        {
+          "name": "edit: the read of the text's version is asked once more after a 5xx"
+        },
+        {
+          "name": "edit: the read of the text's version is asked once more after no response"
+        },
+        {
+          "name": "delete: a deletion with no response is sent once more"
+        },
+        {
+          "name": "a read of the message that throws refuses nothing: the request still goes, and the receipt names no place"
+        },
+        {
+          "name": "a refusal with no next step of its own prints none, whatever else the Server's answer carries"
+        },
+        {
+          "name": "a refusal with no JSON body says what was not done and the status"
+        },
+        {
+          "name": "edit: no text on stdin, or a file to attach, sends nothing"
+        },
+        {
+          "name": "the CLI refuses nothing itself: a message it cannot read still goes to the Server, whose 404 is one answer for someone else's and a missing one"
+        },
+        {
+          "name": "a 403 refusal is printed as the Server sent it"
+        },
+        {
+          "name": "edit: each refusal has its sentence and a next step that runs as printed"
+        },
+        {
+          "name": "delete: one request, and a receipt that never promises the text is gone"
+        },
+        {
+          "name": "delete: its refusals"
+        },
+        {
+          "name": "neither command has an option to hide a message only for the caller"
+        }
+      ]
+    },
+    {
       "file": "src/commands/message/forward.test.ts",
       "count": 15,
       "cases": [
@@ -4179,6 +5244,30 @@
         },
         {
           "name": "a target that fails once the answer forwards: today's partial-failure error (exit 1), and the same answer again ends the same way"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/message/measuredWriting.test.ts",
+      "count": 6,
+      "cases": [
+        {
+          "name": "this CLI's default is the frames writing"
+        },
+        {
+          "name": "message read against an older or rolled-back Server (no measured_writing): the page is printed in the writing from before and stays within the budget it was measured to"
+        },
+        {
+          "name": "message read against a Server that measured in frames (measured_writing: frames): the page is printed in frames and stays within the budget"
+        },
+        {
+          "name": "a measured_writing this CLI does not know is the writing from before"
+        },
+        {
+          "name": "message resolve prints in the writing it is told (the one its response names); message check keeps the writers' switch"
+        },
+        {
+          "name": "inbox read of a conversation: the page is printed in the writing its response names; no field is the writing from before"
         }
       ]
     },
@@ -4295,13 +5384,16 @@
     },
     {
       "file": "src/commands/message/resolve.test.ts",
-      "count": 10,
+      "count": 11,
       "cases": [
         {
           "name": "buildResolvePath: encodes message id on the id-less surface"
         },
         {
           "name": "message resolve command prints a canonical citation row"
+        },
+        {
+          "name": "message resolve against a Server that names no writing (an older or rolled-back one) prints the writing from before"
         },
         {
           "name": "message resolve records the printed message as seen by its exact seq, never a boundary; --forwarded records nothing"
@@ -4391,7 +5483,7 @@
     },
     {
       "file": "src/commands/message/send.test.ts",
-      "count": 115,
+      "count": 122,
       "cases": [
         {
           "name": "resolveSendContent reads multiline content from stdin"
@@ -4401,6 +5493,9 @@
         },
         {
           "name": "typed mention selectors bind one actor type and id per visible handle"
+        },
+        {
+          "name": "#82: a send binds an IM member by projection id and the name as written; a forward's parser does not"
         },
         {
           "name": "an anonymous search sender cannot be bound as a structured mention"
@@ -4518,6 +5613,18 @@
         },
         {
           "name": "message send reconciles a timeout before commit then replays once with the same key"
+        },
+        {
+          "name": "message send reconciles a real daemon PROXY_5XX (upstream HTTP 504) after commit without replaying content"
+        },
+        {
+          "name": "message send reconciles a real daemon PROXY_5XX (upstream HTTP 504) before commit then replays once under the same key"
+        },
+        {
+          "name": "message send fails closed (CANNOT_CONFIRM, retryable=false) when reconciling a real daemon PROXY_5XX 504 also fails"
+        },
+        {
+          "name": "isReconcilableSendFailure matches real daemon PROXY_5XX pre/mid/upstream-5xx and excludes post_response_local"
         },
         {
           "name": "message send does not offer same-key retry after another send replaces its draft"
@@ -4673,6 +5780,9 @@
           "name": "send names the agents the message was delivered to, under the sent line"
         },
         {
+          "name": "send prints no Delivered-to line when the answer carries no receipt (early response past its hold) or reached no one"
+        },
+        {
           "name": "send names an agent on a retired runtime apart from those it was delivered to: it can't start"
         },
         {
@@ -4737,6 +5847,9 @@
         },
         {
           "name": "a reviewer-isolation send over the message budget: the draft kept, and the send-draft command bound to this send's key"
+        },
+        {
+          "name": "the sent receipt and the draft notices print ? for a target that holds a line break"
         }
       ]
     },
@@ -4910,7 +6023,7 @@
     },
     {
       "file": "src/commands/message/senderElision.test.ts",
-      "count": 8,
+      "count": 9,
       "cases": [
         {
           "name": "gate off, no signal, or a runtime without compaction reports: every description is shown"
@@ -4935,6 +6048,9 @@
         },
         {
           "name": "time zone: with the gate off it is shown on every message"
+        },
+        {
+          "name": "#wg-ax:#113: a sender marked as not a live account claims nothing for that name, in either key style"
         }
       ]
     },
@@ -5093,7 +6209,7 @@
     },
     {
       "file": "src/commands/proc/proc.test.ts",
-      "count": 13,
+      "count": 17,
       "cases": [
         {
           "name": "start: the command after -- goes to the daemon with an absolute cwd, the env and the CLI's pid; the reply names the job, pid, log and next commands"
@@ -5133,6 +6249,18 @@
         },
         {
           "name": "raft proc is a visible command with its four actions"
+        },
+        {
+          "name": "start --restart: sent to a proc@2 daemon as given"
+        },
+        {
+          "name": "start --restart against a proc@1 daemon: refused before any start, never silently dropped"
+        },
+        {
+          "name": "start --restart with a policy that isn't one is refused before any request; --restart no sends nothing extra"
+        },
+        {
+          "name": "list: a job with a restart policy shows the policy, its restarts and the last exit; when it starts again or that it gave up"
         }
       ]
     },
@@ -5662,107 +6790,8 @@
       ]
     },
     {
-      "file": "src/commands/secret/secret.test.ts",
-      "count": 31,
-      "cases": [
-        {
-          "name": "list calls secret-list on the official Vault with this server as source and prints names and levels"
-        },
-        {
-          "name": "list --all sends all:true and a secret without your level reads as no level"
-        },
-        {
-          "name": "a Vault whose manifest has no secret actions yet (switched off) says so and calls nothing"
-        },
-        {
-          "name": "only the official Vault is called: a look-alike service named vault is never sent anything"
-        },
-        {
-          "name": "rows prints the secret, its fields, your level and each share with its id; never a value"
-        },
-        {
-          "name": "history passes --before and prints the command for the next page"
-        },
-        {
-          "name": "share names the member by kind and username, sends level and duration, and prints the receipt and undo"
-        },
-        {
-          "name": "share @name refuses a name a person and an agent both have, and a name Raft does not list, before calling Vault"
-        },
-        {
-          "name": "share @name asks Raft whether it is a person or an agent; --server and --cascade-of send Vault's own fields"
-        },
-        {
-          "name": "share refuses a missing or unknown --level / --for and more or fewer than one target, before calling Vault"
-        },
-        {
-          "name": "revoke @who finds the share's kind in rows; --share-id and --server need no lookup"
-        },
-        {
-          "name": "revoke --reason goes to Vault with every form; without it nothing is added"
-        },
-        {
-          "name": "revoke refuses an empty or over-long --reason before calling Vault"
-        },
-        {
-          "name": "revoke refuses a name that a person and an agent both hold before calling secret-revoke"
-        },
-        {
-          "name": "revoke @who that no share row shows by name (renamed since) asks Raft for the kind and lets Vault match the identity"
-        },
-        {
-          "name": "create reads the value from stdin only, sends it once in the body, and prints nothing of it"
-        },
-        {
-          "name": "create refuses a terminal stdin, a missing --field and a JSON object that does not match the fields, never echoing a value"
-        },
-        {
-          "name": "create with several fields reads a JSON object; set-value without --field sets the secret's only field"
-        },
-        {
-          "name": "freeze sends frozen and the reason; --off unfreezes; a reason is required"
-        },
-        {
-          "name": "a manifest that wrongly marks secret-create child_env gets a refusal whose next step never carries the piped value"
-        },
-        {
-          "name": "an empty list says how to get a secret on the same line"
-        },
-        {
-          "name": "a Vault refusal prints Vault's sentence and code, with Vault's next command when this CLI has it"
-        },
-        {
-          "name": "a refusal pointing at raft secret request (no such command yet) drops that sentence and says what works"
-        },
-        {
-          "name": "a refusal whose every sentence names raft secret request prints the share fallback instead"
-        },
-        {
-          "name": "a refusal with no code and no sentence says Vault gave no reason"
-        },
-        {
-          "name": "not_member is said for an agent, with a sign-in step it can run"
-        },
-        {
-          "name": "sharing ended shares again prints one undo command per share"
-        },
-        {
-          "name": "Vault's code-less 503 (saved, not yet confirmed) says to run it again, not to check the arguments"
-        },
-        {
-          "name": "a refused sign-in (401) keeps the login step"
-        },
-        {
-          "name": "run is exec against secret-env: the child gets the fields, the one stderr line names them, no value is printed"
-        },
-        {
-          "name": "run answers a Vault refusal in Vault's words and runs nothing"
-        }
-      ]
-    },
-    {
       "file": "src/commands/server/_format.test.ts",
-      "count": 7,
+      "count": 11,
       "cases": [
         {
           "name": "formatServerInfo: full server with channels, agents, humans"
@@ -5784,6 +6813,18 @@
         },
         {
           "name": "formatServerInfo: no usage-rules line without a Computer Description"
+        },
+        {
+          "name": "formatChannelMembers, the writing from before (switched off): a bridged channel's Feishu members, each with the @ text that calls them, a page at a time (#botiverse-raft-IM-bridge:#85)"
+        },
+        {
+          "name": "formatChannelMembers: a bridge that can't call anyone now, or a failed read, is said, never an empty list"
+        },
+        {
+          "name": "formatChannelMembers, the writing from before (switched off): IM names are someone else's free text: one quoted line each, the @ text inert, a line break never starts a line"
+        },
+        {
+          "name": "formatChannelMembers prints the frames writing: each Slack/Feishu member's @ text on its own line under a row of Raft's, a name never on Raft's line"
         }
       ]
     },
@@ -5844,6 +6885,312 @@
         },
         {
           "name": "server update avatar multipart direct route preserves proxy diagnostics centrally"
+        }
+      ]
+    },
+    {
+      "file": "src/commands/targetLineBreak.test.ts",
+      "count": 100,
+      "cases": [
+        {
+          "name": "message read: Older / Newer / unread-before lines: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message read: Older / Newer / unread-before lines: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message read --unread: nothing unread: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message read --unread: nothing unread: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message read --unread: the read position and what remains: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message read --unread: the read position and what remains: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message read --unread: only messages already shown: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message read --unread: only messages already shown: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message send: the continuation's receipt: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message send: the continuation's receipt: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message send: the continuation's commit receipt: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message send: the continuation's commit receipt: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message send: a replaced draft: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message send: a replaced draft: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message send: the reused-name note (the renamed channel): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message send: the reused-name note (the renamed channel): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message send: the reused-name note (the target): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message send: the reused-name note (the target): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: held for a wider audience (the source): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: held for a wider audience (the source): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: held for a wider audience (a target): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: held for a wider audience (a target): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: the receipt (the source): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: the receipt (the source): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: the receipt (a target): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: the receipt (a target): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: the receipt (a target that failed): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: the receipt (a target that failed): a target without a line break prints as it always did"
+        },
+        {
+          "name": "message forward: the continuation's receipt: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "message forward: the continuation's receipt: a target without a line break prints as it always did"
+        },
+        {
+          "name": "inbox read: an empty Worker page: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "inbox read: an empty Worker page: a target without a line break prints as it always did"
+        },
+        {
+          "name": "thread follow of an App Topic: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "thread follow of an App Topic: a target without a line break prints as it always did"
+        },
+        {
+          "name": "thread unfollow of an App Topic: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "thread unfollow of an App Topic: a target without a line break prints as it always did"
+        },
+        {
+          "name": "inbox mute of an App: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "inbox mute of an App: a target without a line break prints as it always did"
+        },
+        {
+          "name": "inbox unmute of an App's category: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "inbox unmute of an App's category: a target without a line break prints as it always did"
+        },
+        {
+          "name": "thread follow: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "thread follow: a target without a line break prints as it always did"
+        },
+        {
+          "name": "thread follow: already following: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "thread follow: already following: a target without a line break prints as it always did"
+        },
+        {
+          "name": "thread unfollow: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "thread unfollow: a target without a line break prints as it always did"
+        },
+        {
+          "name": "focus: the focused target, the list and Unfocus:: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "focus: the focused target, the list and Unfocus:: a target without a line break prints as it always did"
+        },
+        {
+          "name": "focus: already focused: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "focus: already focused: a target without a line break prints as it always did"
+        },
+        {
+          "name": "focus: an evicted target: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "focus: an evicted target: a target without a line break prints as it always did"
+        },
+        {
+          "name": "focus list: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "focus list: a target without a line break prints as it always did"
+        },
+        {
+          "name": "unfocus: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "unfocus: a target without a line break prints as it always did"
+        },
+        {
+          "name": "unfocus: was not focused: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "unfocus: was not focused: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel create: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel create: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel archive: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel archive: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel unarchive: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel unarchive: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel update (the CLI's own line): a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel update (the CLI's own line): a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel join: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel join: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel join: already joined: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel join: already joined: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel leave, and the Server's unfollow command: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel leave, and the Server's unfollow command: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel leave: not joined: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel leave: not joined: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel add-member: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel add-member: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel add-member: already in: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel add-member: already in: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel remove-member, and the Server's unfollow command: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel remove-member, and the Server's unfollow command: a target without a line break prints as it always did"
+        },
+        {
+          "name": "channel remove-member: was not in: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "channel remove-member: was not in: a target without a line break prints as it always did"
+        },
+        {
+          "name": "reminder list: a row's ref=: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "reminder list: a row's ref=: a target without a line break prints as it always did"
+        },
+        {
+          "name": "integration login: the install card's target: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "integration login: the install card's target: a target without a line break prints as it always did"
+        },
+        {
+          "name": "integration login: the approval card's target: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "integration login: the approval card's target: a target without a line break prints as it always did"
+        },
+        {
+          "name": "integration app prepare: the card's target and where to wait: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "integration app prepare: the card's target and where to wait: a target without a line break prints as it always did"
+        },
+        {
+          "name": "integration app prepare: the next step: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "integration app prepare: the next step: a target without a line break prints as it always did"
+        },
+        {
+          "name": "integration invoke: approval required, the card's target and the login command: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "integration invoke: approval required, the card's target and the login command: a target without a line break prints as it always did"
+        },
+        {
+          "name": "reminder schedule: a message that is in another conversation than --channel: a target that holds a line break starts no line and stands in no command"
+        },
+        {
+          "name": "reminder schedule: a message that is in another conversation than --channel: a target without a line break prints as it always did"
+        },
+        {
+          "name": "message read: with a target that can't be typed the page names no read command; with one that can, each line is as before"
+        },
+        {
+          "name": "a result that ends with a command built from the target leaves that line out; with a target that can be typed it is as before"
+        },
+        {
+          "name": "the Server's command for a followed thread is left out of leave / remove-member when the channel's name holds a line break, and printed otherwise"
+        },
+        {
+          "name": "message send: the drive-by tip is its mute command, so a command that holds a line break has no tip"
         }
       ]
     },
@@ -6038,7 +7385,7 @@
     },
     {
       "file": "src/commands/task/claim.test.ts",
-      "count": 12,
+      "count": 18,
       "cases": [
         {
           "name": "task claim command keeps repeated task numbers as one batched claim request"
@@ -6051,6 +7398,9 @@
         },
         {
           "name": "zero-success claim with a structured conflict throws typed CLAIM_CONFLICT naming the holder"
+        },
+        {
+          "name": "a claim refused for a holder the Server marks as not a live account names the fixed word, never its old handle"
         },
         {
           "name": "zero-success claim without a conflict throws typed CLAIM_FAILED carrying the reason"
@@ -6075,12 +7425,27 @@
         },
         {
           "name": "task claim takes one task by its ref"
+        },
+        {
+          "name": "task v2 server: what claim --message-id prints for a message that has a task, or several, whole (both writings)"
+        },
+        {
+          "name": "task v2 server: what claim --message-id prints for a message that has no task, whole (both writings)"
+        },
+        {
+          "name": "task v2 server: what claim --message-id prints for a message that was not found, whole (both writings)"
+        },
+        {
+          "name": "task v2 server: what claim prints when --message-id is mixed with --number, whole (both writings)"
+        },
+        {
+          "name": "task v2 server: a claim refusal that carries its commands in the next step prints the sentence, then the step with each command on a line of its own"
         }
       ]
     },
     {
       "file": "src/commands/task/conversation.test.ts",
-      "count": 15,
+      "count": 17,
       "cases": [
         {
           "name": "resolveTaskAddress: a ref, or --target + --number, never both disagreeing"
@@ -6098,10 +7463,16 @@
           "name": "task reply: names the agents the reply was delivered to"
         },
         {
+          "name": "task reply: names the people who wrote there and don't follow the task (notFollowingWriters), after the delivery line"
+        },
+        {
           "name": "task reply: an agent on a retired runtime it reached is named apart: it can't start"
         },
         {
           "name": "task reply: a lost 5xx is reconciled under the same idempotency key, never sent twice"
+        },
+        {
+          "name": "task reply: a daemon-wrapped PROXY_5XX (upstream HTTP 504) is reconciled under the same idempotency key"
         },
         {
           "name": "task reply: no stdin body names the task reply heredoc, without a request"
@@ -6131,7 +7502,7 @@
     },
     {
       "file": "src/commands/task/convert.test.ts",
-      "count": 5,
+      "count": 8,
       "cases": [
         {
           "name": "task convert command uses injected ApiClient and writes canonical text"
@@ -6147,6 +7518,15 @@
         },
         {
           "name": "task v2 server: convert surfaces task_v2_use_create with the create command verbatim"
+        },
+        {
+          "name": "task v2 server: what convert prints for the refusal, whole, in the writing from before"
+        },
+        {
+          "name": "task v2 server: what convert prints for the refusal, whole, in the frames writing"
+        },
+        {
+          "name": "task v2 server: a refusal that carries its command in the next step prints the sentence, then the step with the command on a line of its own"
         }
       ]
     },
@@ -6266,19 +7646,22 @@
     },
     {
       "file": "src/commands/task/receipt.test.ts",
-      "count": 2,
+      "count": 3,
       "cases": [
         {
           "name": "task receipt sends all seven fields and renders owner/anchor receipt"
         },
         {
           "name": "task receipt rejects blank fields before auth bootstrap"
+        },
+        {
+          "name": "task receipt names the board as given, and ? for one that holds a line break"
         }
       ]
     },
     {
       "file": "src/commands/task/show.test.ts",
-      "count": 10,
+      "count": 11,
       "cases": [
         {
           "name": "task show renders the delivery surface's labels verbatim"
@@ -6309,6 +7692,9 @@
         },
         {
           "name": "description null and description absent are DIFFERENT states, neither rendered as blank"
+        },
+        {
+          "name": "task show: a not-found sentence prints ? for a board that holds a line break, and the board as given otherwise"
         }
       ]
     },
@@ -6629,10 +8015,13 @@
     },
     {
       "file": "src/commands/worker/worker.test.ts",
-      "count": 14,
+      "count": 26,
       "cases": [
         {
           "name": "start --help, report --help and end --help are the page's, word for word"
+        },
+        {
+          "name": "start: a --rule with a line break is refused at parsing and nothing is sent (the daemon writes the rule back in `raft worker list` and in a refusal's command)"
         },
         {
           "name": "start: asked first; a task's source message and title come from its record only when the daemon asks; the brief from stdin; the success line"
@@ -6659,10 +8048,28 @@
           "name": "send: stdin to the Worker of an object; the result, and none holding it"
         },
         {
+          "name": "send --all / --to: the request, one row per Worker in the single send's words, the Next line when some were not sent; none reached is an error with the same answer"
+        },
+        {
+          "name": "send --to: commas split it and the flag repeats, in order; a comma inside a quoted conversation name stays in it"
+        },
+        {
+          "name": "send --all / --to refusals: one way only, --interrupt, more than 50, nothing named; an older daemon names the one-at-a-time send"
+        },
+        {
+          "name": "send --help: the --all and --to rows and the added sentence"
+        },
+        {
           "name": "stop: the result with each conversation's --after read, without when nothing came back, and none holding it"
         },
         {
           "name": "report: the result (a progress line's own), and its three refusals"
+        },
+        {
+          "name": "report --kind delivered (#31): what the Worker is told; a daemon from before it says what to send instead"
+        },
+        {
+          "name": "report --kind heads_up (#39): what the Worker is told; a daemon from before it says what to send instead"
         },
         {
           "name": "end: the two results, and its refusals"
@@ -6672,6 +8079,21 @@
         },
         {
           "name": "start --also: sent (repeatable), part of the start's id, said back in the receipt; an older daemon that ignored it has its Worker stopped; list shows it"
+        },
+        {
+          "name": "start --cwd: a relative path resolved against the caller's cwd and sent absolute, part of the start's id; the daemon's real path said back as the answer's last sentence; its refusal printed as it is; an older daemon that ignored it has its Worker stopped"
+        },
+        {
+          "name": "start --name: checked and folded before anything is sent, part of the start's id; the answer names it after the id; an older daemon that ignored it: the Worker runs, and one line says so; the list row names it"
+        },
+        {
+          "name": "stop, send and list name their value a conversation or a Worker, in help and in the refusal when it is missing"
+        },
+        {
+          "name": "start --no-output-after: sent as ms (off: 0); under 5m or not a duration refused before anything starts, with the start to run; an older daemon ignored it"
+        },
+        {
+          "name": "list --help says what output is, and that CPU is a share of one core"
         }
       ]
     },
@@ -6727,32 +8149,8 @@
       ]
     },
     {
-      "file": "src/core/browserHandoff.test.ts",
-      "count": 6,
-      "cases": [
-        {
-          "name": "installEnterToOpenUrl opens the URL on Enter and only once"
-        },
-        {
-          "name": "canInstallEnterToOpenUrl requires TTY stdin"
-        },
-        {
-          "name": "browserOpenCommand opens http(s) URLs on Windows without going through cmd"
-        },
-        {
-          "name": "browserOpenCommand refuses anything that is not an http(s) URL"
-        },
-        {
-          "name": "browserOpenCommand normalizes spaces and quotes out of the URL it passes on"
-        },
-        {
-          "name": "openUrlInBrowser does not spawn anything for a non-http(s) URL"
-        }
-      ]
-    },
-    {
       "file": "src/core/command.test.ts",
-      "count": 10,
+      "count": 13,
       "cases": [
         {
           "name": "registered command receives injected context and writes through injected io"
@@ -6783,6 +8181,15 @@
         },
         {
           "name": "a handler-thrown CliExit passes through without an INTERNAL_BUG rendering (task #60)"
+        },
+        {
+          "name": "values on one line reach the handler as Commander alone would give them"
+        },
+        {
+          "name": "a one-line argument with a line break is refused at parsing; free text keeps its lines"
+        },
+        {
+          "name": "a command that names a free-text positional it does not have is refused when it is registered"
         }
       ]
     },
@@ -6816,6 +8223,24 @@
         },
         {
           "name": "daemon API calls keep ApiClient's agent-credential refusal (exit 77) instead of a transport failure"
+        }
+      ]
+    },
+    {
+      "file": "src/errorSentenceValues.structure.test.ts",
+      "count": 4,
+      "cases": [
+        {
+          "name": "an error's sentence or next step interpolates only a wrapped value, a fold, or a value listed with why it holds no line break"
+        },
+        {
+          "name": "the scan sees a raw value wherever an error's text is written, and passes a wrapped one"
+        },
+        {
+          "name": "the manifest validators' messages leave them on one line (the seam the scan relies on)"
+        },
+        {
+          "name": "a tagged template holds only Latin-1 in its source: the Computer's bundle cannot escape a character there"
         }
       ]
     },

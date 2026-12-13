@@ -952,3 +952,152 @@ test("15m stall without an open tool emits daemon.runtime.stall.detected through
     await rm(machineDir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// #proj-raft-computer:#183 step 3: open tool cap on OAR host
+// ---------------------------------------------------------------------------
+
+const capInterrupts = (h: Harness) => h.events
+  .filter((event) => event.name === "daemon.runtime.stall.cap_interrupt")
+  .map((event) => event.attrs);
+
+test("#183 step 3: open tool silent past cap with openToolCap on aborts the turn in place, keeps the session, and prepends the cap notice to the next turn", async () => {
+  const h = await stallHarness(
+    [
+      async (turn) => { await turn.tool("shell", "sleep 99999", () => hang(turn)); },
+      (turn) => { turn.say("handled queued message"); },
+    ],
+    { openToolCapMs: 320, openToolCapAbortGraceMs: 500 },
+  );
+  try {
+    await h.host.start(request({ config: makeConfig({ openToolCap: true }) }));
+    await firstTurnRunning(h);
+    await h.host.deliverMessage("agent-1", message("m-behind-tool", { channel_name: "cap-inbox-1" }), {});
+
+    await until(() => capInterrupts(h).length === 1 && h.inputs.length >= 2, "open tool cap abort and queued turn delivery");
+    assert.equal(h.sessions.length, 1, "session is kept alive (turn aborted, never replaced)");
+    assert.deepEqual(recoveries(h), [], "not a stall replacement");
+    assert.equal(capInterrupts(h).length, 1);
+    assert.equal(capInterrupts(h)[0]!.host, "oar");
+    assert.equal(capInterrupts(h)[0]!.method, "abort");
+    assert.equal(capInterrupts(h)[0]!.tool_kind, "shell");
+    assert.equal(capInterrupts(h)[0]!.queued_count, 1);
+    assert.equal(typeof capInterrupts(h)[0]!.silent_ms_bucket, "string");
+    assert.equal(JSON.stringify(capInterrupts(h)).includes("sleep 99999"), false, "never log tool arguments");
+
+    const nextInput = h.inputs[1]!;
+    assert.ok(nextInput.startsWith("Your previous turn was stopped by Raft: tool call shell ("), `expected cap notice prefix, got: ${nextInput}`);
+    assert.ok(nextInput.includes("cap-inbox-1"), `queued message delivered in the next turn, got: ${nextInput}`);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("#183 step 3: when abort() is accepted but the wedged turn ignores it past the grace window, host replaces the session resuming session id (method: replace)", async () => {
+  let releaseWedgedTool: () => void = () => undefined;
+  const h = await stallHarness(
+    [
+      async (turn) => {
+        // Ignores turn.signal so session.abort() is accepted but the turn never ends on its own.
+        await turn.tool("shell", "sleep 99999", () => new Promise<void>((resolve) => { releaseWedgedTool = resolve; }));
+      },
+      (turn) => { turn.say("resumed cleanly"); },
+    ],
+    { openToolCapMs: 300, openToolCapAbortGraceMs: 120 },
+  );
+  try {
+    await h.host.start(request({ config: makeConfig({ openToolCap: true }) }));
+    await firstTurnRunning(h);
+    const originalSessionId = h.sessions[0]!.id;
+    // Simulate a wedged runtime where abort() is accepted but never transitions the turn to idle.
+    let abortCalls = 0;
+    (h.sessions[0] as unknown as { abort: () => Promise<unknown> }).abort = async () => {
+      abortCalls += 1;
+      return { kind: "accepted" };
+    };
+    await h.host.deliverMessage("agent-1", message("m-after-grace", { channel_name: "cap-grace-inbox" }), {});
+
+    await until(() => capInterrupts(h).length === 1 && h.sessions.length >= 2 && h.inputs.length >= 2, "grace expiry replaces session");
+    assert.equal(abortCalls, 1, "abort called once before grace expiry replaced the session");
+    assert.equal(capInterrupts(h).length, 1);
+    assert.equal(capInterrupts(h)[0]!.host, "oar");
+    assert.equal(capInterrupts(h)[0]!.method, "replace");
+    assert.equal(capInterrupts(h)[0]!.tool_kind, "shell");
+    assert.equal(capInterrupts(h)[0]!.queued_count, 1);
+    assert.equal(h.sessions[1]!.id, originalSessionId, "replacement session resumes the original session id");
+
+    const replacementFirstInput = h.inputs[1]!;
+    assert.ok(replacementFirstInput.startsWith("Your previous turn was stopped by Raft: tool call shell ("), `expected cap notice prefix, got: ${replacementFirstInput}`);
+    assert.ok(replacementFirstInput.includes("cap-grace-inbox"), `queued message carried into replacement first input, got: ${replacementFirstInput}`);
+  } finally {
+    releaseWedgedTool();
+    await h.cleanup();
+  }
+});
+
+test("#183 step 3: when session.abort() is refused while the turn is still running, host immediately replaces the session resuming session id (method: replace)", async () => {
+  let releaseWedgedTool: () => void = () => undefined;
+  const h = await stallHarness(
+    [
+      async (turn) => {
+        await turn.tool("shell", "sleep 99999", () => new Promise<void>((resolve) => { releaseWedgedTool = resolve; }));
+      },
+      (turn) => { turn.say("resumed after refused abort"); },
+    ],
+    { openToolCapMs: 300, openToolCapAbortGraceMs: 60_000 },
+  );
+  try {
+    await h.host.start(request({ config: makeConfig({ openToolCap: true }) }));
+    await firstTurnRunning(h);
+    const originalSessionId = h.sessions[0]!.id;
+    // Simulate runtime refusing abort().
+    (h.sessions[0] as unknown as { abort: () => Promise<unknown> }).abort = async () => ({
+      kind: "rejected",
+      code: "error",
+      reason: "abort refused",
+    });
+    await h.host.deliverMessage("agent-1", message("m-refused-abort", { channel_name: "cap-refused-inbox" }), {});
+
+    await until(() => capInterrupts(h).length === 1 && h.sessions.length >= 2 && h.inputs.length >= 2, "refused abort immediately replaces session");
+    assert.equal(capInterrupts(h)[0]!.method, "replace");
+    assert.equal(h.sessions[1]!.id, originalSessionId, "replacement session resumes the original session id");
+    assert.ok(h.inputs[1]!.startsWith("Your previous turn was stopped by Raft: tool call shell ("));
+    assert.ok(h.inputs[1]!.includes("cap-refused-inbox"));
+  } finally {
+    releaseWedgedTool();
+    await h.cleanup();
+  }
+});
+
+test("#183 step 3: openToolCap off or no queued messages never interrupts an open tool", async () => {
+  const h = await stallHarness(
+    [async (turn) => { await turn.tool("shell", "sleep 99999", () => hang(turn)); }],
+    { openToolCapMs: 280, openToolCapAbortGraceMs: 100 },
+  );
+  try {
+    // openToolCap off with message queued -> nothing
+    await h.host.start(request({ config: makeConfig({ openToolCap: false }) }));
+    await firstTurnRunning(h);
+    await h.host.deliverMessage("agent-1", message("m-flag-off"), {});
+    await sleep(450);
+    assert.deepEqual(capInterrupts(h), []);
+    assert.equal(h.sessions.length, 1);
+  } finally {
+    await h.cleanup();
+  }
+
+  const h2 = await stallHarness(
+    [async (turn) => { await turn.tool("shell", "sleep 99999", () => hang(turn)); }],
+    { openToolCapMs: 280, openToolCapAbortGraceMs: 100 },
+  );
+  try {
+    // openToolCap on with no queued message -> nothing
+    await h2.host.start(request({ config: makeConfig({ openToolCap: true }) }));
+    await firstTurnRunning(h2);
+    await sleep(450);
+    assert.deepEqual(capInterrupts(h2), []);
+    assert.equal(h2.sessions.length, 1);
+  } finally {
+    await h2.cleanup();
+  }
+});

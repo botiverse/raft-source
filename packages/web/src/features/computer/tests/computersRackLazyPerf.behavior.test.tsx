@@ -6,8 +6,10 @@ import { MemoryRouter } from "react-router-dom";
 import { vi } from "vitest";
 import type { RuntimeAccountUsageProvider, RuntimeAccountUsageSnapshot } from "@botiverse/raft-shared";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
+import { loadLocaleMessages } from "../../../i18n/messages";
 import { AgentRackSlot } from "../../../components/machine/rack/AgentRackSlot";
 import { RackUsageCell, useRackRuntimeUsages } from "../../../components/machine/rack/RackRuntimeUsage";
+import { rackRuntimeCell } from "../../../components/machine/rack/rackRuntimeColumns";
 import { RackSlotStrip } from "../../../components/machine/rack/RackSlotStrip";
 import { TruncatedTooltip } from "../../../components/message/TruncatedTooltip";
 import { useDeferredTooltip } from "../../../components/ui/DeferredTooltip";
@@ -22,8 +24,17 @@ import { useServerStore } from "../../../store/serverStore";
 import type { Server } from "../../../store/serverStore";
 import { runtimeAccountUsageClient } from "../../../utils/runtimeAccountUsageClient";
 import { runtimeAuthClient } from "../../../utils/runtimeAuthClient";
+import { ComputersAttentionSummary } from "../ComputersAttentionSummary";
 import { ComputersRackList } from "../ComputersRackList";
+import { ComputersRackCounts } from "../ComputersRackCounts";
+import { ComputerRowVersionFact } from "../../../components/machine/ComputerRowVersionFact";
+import { filterRackMachines } from "../computersRackFilter";
+import { useProfileStore } from "../../../store/profileStore";
+import { TooltipProvider } from "@botiverse/raft-ui";
+import { currentTimeMs, trimReadinessAttentionForViewer } from "@botiverse/raft-shared";
+import type { ReadinessAttention, ReadinessAttentionItem, ReadinessWaitingGroup } from "@botiverse/raft-shared";
 import { RackRowMenu } from "../RackRowMenu";
+import { computersRackRememberedKey } from "../computersRackRemembered";
 
 const initialAgentState = useAgentStore.getState();
 const initialAuthState = useAuthStore.getState();
@@ -560,4 +571,379 @@ test("ComputersRackList renders first 12 rows on initial frame and commits remai
 
   assert.equal(screen.queryByTestId("rack-row-b0") !== null, true, "below-the-fold group mounts after post-paint transition");
   assert.equal(screen.queryByTestId("rack-row-b1") !== null, true);
+});
+
+// #710 group E: the notice above the Computers list says each thing to do on its own line, the step an outline
+// Button right after it, never a dotted run of grey links; past three, one line that shows them.
+function attentionMachine(id: string, item: ReadinessAttentionItem): Machine {
+  return makeMachine(id, ["claude"], { attention: { count: 1, items: [item], waitingAgents: 0 } } as Partial<Machine>);
+}
+const VERIFY_ITEM: ReadinessAttentionItem = { code: "verification_required", resource: { kind: "login", key: "shared:claude" }, actor: "computer_owner", action: "verify_account", agentCount: 2 };
+const UPDATE_ITEM: ReadinessAttentionItem = { code: "computer_update_available", resource: { kind: "computer" }, actor: "computer_owner", action: "update_computer", agentCount: 1 };
+const RUNTIME_ITEM: ReadinessAttentionItem = { code: "runtime_missing", resource: { kind: "runtime", runtime: "codex" }, actor: "computer_owner", action: "fix", agentCount: 1 };
+
+function mountSummary(machines: Machine[], locale?: "zh-cn") {
+  useMachineStore.setState({ machines, loading: false, loadStatus: "loaded" } as never);
+  return render(<TestIntlProvider locale={locale}><TooltipProvider><ComputersAttentionSummary /></TooltipProvider></TestIntlProvider>);
+}
+
+test("Computers notice: each thing to do is its own line, its step an outline Button right after it; no dots", () => {
+  const opened: string[] = [];
+  const initialOpenProfile = useProfileStore.getState().openProfile;
+  useProfileStore.setState({ openProfile: ((_kind: string, id: string) => { opened.push(id); }) as never });
+  try {
+    const view = mountSummary([attentionMachine("elm", VERIFY_ITEM), attentionMachine("oak", RUNTIME_ITEM)]);
+    const lines = screen.getAllByTestId("computers-attention-line");
+    assert.equal(lines.length, 2);
+    assert.deepEqual(lines.map((line) => line.querySelector("[data-testid='computers-attention-what']")?.textContent), [
+      "Claude Code: Account needs verification on machine-elm · 2 agents",
+      "Codex CLI not installed on machine-oak · 1 agent",
+    ]);
+    const actions = screen.getAllByTestId("computers-attention-action");
+    assert.deepEqual(actions.map((action) => action.textContent), ["Verify account", "Open"]);
+    for (const [index, action] of actions.entries()) {
+      assert.ok(action.tagName === "BUTTON" && action.getAttribute("data-slot") !== "text-link", "the step is a Button, not a text link");
+      assert.ok(action.parentElement === lines[index], "the step sits on its own thing's line");
+      assert.ok(action.previousElementSibling?.getAttribute("data-testid") === "computers-attention-what", "after the words");
+      assert.ok(action === lines[index].lastElementChild, "at the line's end");
+      assert.ok(action.previousElementSibling?.className.split(" ").includes("flex-1"), "the words take the rest, so the steps line up on the right");
+      assert.ok(action.className.split(" ").includes("shrink-0"), "the step never shrinks");
+    }
+    assert.ok(lines.every((line) => line.className.split(" ").includes("gap-2")), "8px between the words and the step");
+    // A dot only inside one thing's phrase (its agent count), never between separate things.
+    const outsidePhrases = lines.map((line) => Array.from(line.childNodes).filter((node) => (node as Element).getAttribute?.("data-testid") !== "computers-attention-what").map((node) => node.textContent).join("")).join("");
+    assert.equal(outsidePhrases.includes("·"), false, "no dot-joined run");
+    assert.equal(view.container.querySelectorAll("[data-testid='computers-attention-what']").length, lines.length, "one phrase per line");
+    assert.ok(screen.queryByTestId("computers-attention-filter") === null);
+    fireEvent.click(actions[1]!);
+    assert.deepEqual(opened, ["oak"], "the step opens that Computer");
+  } finally {
+    useProfileStore.setState({ openProfile: initialOpenProfile });
+  }
+});
+
+test("Computers notice: more than three things to do is one line that applies the Needs attention filter", () => {
+  mountSummary(["a", "b", "c", "d"].map((id) => attentionMachine(id, RUNTIME_ITEM)));
+  assert.equal(screen.getAllByTestId("computers-attention-line").length, 1);
+  assert.ok(screen.queryByTestId("computers-attention-action") === null);
+  const filter = screen.getByTestId("computers-attention-filter");
+  assert.equal(filter.textContent, "4 computers need attention");
+  fireEvent.click(filter);
+  assert.equal(useComputersRackFilters.getState().status, "attention");
+});
+
+test("Computers notice: a viewer who may not see the reason reads who acts and the agents held up in one phrase, no Button", async () => {
+  await loadLocaleMessages("zh-cn");
+  const attention: ReadinessAttention = { count: 1, items: [{ ...VERIFY_ITEM, actorName: "Olive" }], waitingAgents: 0 };
+  mountSummary([makeMachine("oak", ["claude"], { attention: trimReadinessAttentionForViewer(attention, false) } as Partial<Machine>)]);
+  const lines = screen.getAllByTestId("computers-attention-line");
+  assert.equal(lines.length, 1);
+  const phrases = screen.getAllByTestId("computers-attention-what");
+  assert.equal(phrases.length, 1, "who acts is inside the one shrinking phrase, not a second span");
+  assert.equal(phrases[0]!.textContent, "2 agents can't run on machine-oak · Olive can fix it");
+  assert.ok(screen.queryByTestId("computers-attention-action") === null, "no step for a viewer who may not see the reason");
+  cleanup();
+  // zh: one 处理, not "上：需要处理 · … · 可以处理" (Kirby, #triage:#748).
+  mountSummary([makeMachine("oak", ["claude"], { attention: trimReadinessAttentionForViewer(attention, false) } as Partial<Machine>)], "zh-cn");
+  assert.equal(screen.getByTestId("computers-attention-what").textContent, "machine-oak 上 2 个 Agent 无法运行 · Olive 可以处理");
+});
+
+test("Computers notice: three things to do are three lines with their steps; four are one line", () => {
+  mountSummary(["a", "b", "c"].map((id) => attentionMachine(id, RUNTIME_ITEM)));
+  assert.equal(screen.getAllByTestId("computers-attention-line").length, 3);
+  assert.equal(screen.getAllByTestId("computers-attention-action").length, 3);
+  assert.ok(screen.queryByTestId("computers-attention-filter") === null);
+  assert.deepEqual(screen.getAllByTestId("computers-attention-what").map((what) => what.textContent), [
+    "Codex CLI not installed on machine-a · 1 agent",
+    "Codex CLI not installed on machine-b · 1 agent",
+    "Codex CLI not installed on machine-c · 1 agent",
+  ]);
+  cleanup();
+  mountSummary(["a", "b", "c", "d"].map((id) => attentionMachine(id, RUNTIME_ITEM)));
+  assert.equal(screen.getAllByTestId("computers-attention-line").length, 1);
+  assert.ok(screen.queryByTestId("computers-attention-action") === null);
+  assert.equal(screen.getByTestId("computers-attention-filter").textContent, "4 computers need attention");
+});
+
+// #triage:#748 (Kirby 13c0d710): each thing to do appears once, where it is acted on. The notice keeps only what the
+// Computer's own row does not show: an offline Computer (its row says Offline, whose it is, the restart command) and an
+// update its row shows ("→ v…" / "Update required", Upgrade or the owner line) are left to the row.
+const OFFLINE_ITEM: ReadinessAttentionItem = { code: "computer_offline", resource: { kind: "computer" }, actor: "computer_owner", action: "fix", agentCount: 2 };
+const REQUIRED_ITEM: ReadinessAttentionItem = { code: "computer_update_required", resource: { kind: "computer" }, actor: "computer_owner", action: "update_computer", agentCount: 0 };
+const TOO_OLD_ITEM: ReadinessAttentionItem = { code: "computer_too_old", resource: { kind: "computer" }, actor: "computer_owner", action: "update_computer", agentCount: 2 };
+const OWN_LOGIN_ITEM: ReadinessAttentionItem = { code: "verification_required", resource: { kind: "login", key: "agent:a1" }, actor: "agent_owner", action: "verify_account", agentCount: 1 };
+const MODEL_ITEM: ReadinessAttentionItem = { code: "model_unavailable", resource: { kind: "model", key: "shared:claude", model: "m" }, actor: "agent_owner", action: "change_model", agentCount: 1 };
+const ENFORCED_GATE = { reason: "computer_version_unsupported", minVersion: "1.0.80", enforcedAt: "2026-11-01T00:00:00.000Z", enforced: true } as const;
+const PENDING_GATE = { reason: "computer_version_unsupported", minVersion: "1.0.80", enforcedAt: "2026-12-09T12:00:00.000Z", enforced: false } as const;
+
+function flaggedMachine(id: string, items: ReadinessAttentionItem[], extra: Partial<Machine> = {}, canSeeReason = true): Machine {
+  const attention: ReadinessAttention = { count: items.length, items: items.map((item) => ({ ...item, actorName: "Olive" })), waitingAgents: 0 };
+  return makeMachine(id, ["claude"], { attention: trimReadinessAttentionForViewer(attention, canSeeReason), ...extra } as Partial<Machine>);
+}
+const noticeLines = () => screen.queryAllByTestId("computers-attention-what").map((what) => what.textContent);
+
+test("Computers notice: what the row shows is left to the row, for a manager and for anyone else", () => {
+  // A manager (who may see the reasons): offline, updates (available, required not yet enforced) are on the rows.
+  mountSummary([
+    flaggedMachine("off", [OFFLINE_ITEM], { status: "offline", controlledByCurrentUser: true }),
+    flaggedMachine("off2", [OFFLINE_ITEM, UPDATE_ITEM], { status: "offline", controlledByCurrentUser: true }),
+    flaggedMachine("avail", [UPDATE_ITEM], { controlledByCurrentUser: true }),
+    flaggedMachine("req", [REQUIRED_ITEM], { controlledByCurrentUser: true, versionGate: PENDING_GATE, computerVersion: "1.0.70" }),
+  ]);
+  assert.ok(screen.queryByTestId("computers-attention-summary") === null, "nothing the rows do not already show");
+  cleanup();
+  // Anyone else (the reasons trimmed away): the same Computers, the row shows each with whose it is.
+  mountSummary([
+    flaggedMachine("off", [OFFLINE_ITEM], { status: "offline" }, false),
+    flaggedMachine("avail", [UPDATE_ITEM], {}, false),
+    flaggedMachine("req", [REQUIRED_ITEM], { versionGate: PENDING_GATE, computerVersion: "1.0.70" }, false),
+  ]);
+  assert.ok(screen.queryByTestId("computers-attention-summary") === null, "nor for a viewer who may not manage them");
+});
+
+test("Computers notice: keeps what the row can't show or act on", () => {
+  mountSummary([
+    flaggedMachine("old", [TOO_OLD_ITEM], { controlledByCurrentUser: true, versionGate: ENFORCED_GATE, computerVersion: "1.0.70" }),
+    flaggedMachine("elm", [VERIFY_ITEM], { controlledByCurrentUser: true }),
+    flaggedMachine("own", [OWN_LOGIN_ITEM], { controlledByCurrentUser: true }),
+  ]);
+  assert.deepEqual(noticeLines(), [
+    "Computer update required on machine-old · 2 agents",
+    "Claude Code: Account needs verification on machine-elm · 2 agents",
+    "Account needs verification on machine-own · 1 agent",
+  ], "too old (enforced); a shared login's Verify (its usage card has no Verify account button); an agent's own login");
+  cleanup();
+  mountSummary([flaggedMachine("mod", [MODEL_ITEM], { controlledByCurrentUser: true }), flaggedMachine("unk", [{ ...RUNTIME_ITEM, code: "something_new" }], { controlledByCurrentUser: true })]);
+  assert.deepEqual(noticeLines(), ["Claude Code: Model unavailable on machine-mod · 1 agent", "Needs attention on machine-unk · 1 agent"], "a model unavailable, an unknown code");
+  cleanup();
+  // A viewer who may not see the reasons: too old (enforced) and a runtime missing stay as "can't run · who fixes it".
+  mountSummary([
+    flaggedMachine("old", [TOO_OLD_ITEM], { versionGate: ENFORCED_GATE, computerVersion: "1.0.70" }, false),
+    flaggedMachine("rt", [RUNTIME_ITEM], {}, false),
+  ]);
+  assert.deepEqual(noticeLines(), [
+    "2 agents can't run on machine-old · Olive can update this computer",
+    "1 agent can't run on machine-rt · Olive can fix it",
+  ]);
+  cleanup();
+  // Refused at connect for its version: offline, but its row has no reinstall step, so it stays.
+  mountSummary([flaggedMachine("refused", [OFFLINE_ITEM], { status: "offline", controlledByCurrentUser: true, computerVersion: null, versionRefusedAt: new Date(currentTimeMs() - 60_000).toISOString() })]);
+  assert.deepEqual(noticeLines(), ["Computer offline on machine-refused · 2 agents"]);
+  cleanup();
+  // Offline but only reconnecting: an agent's login block is not what the row's Offline says, so it stays.
+  mountSummary([flaggedMachine("blip", [VERIFY_ITEM], { status: "offline", controlledByCurrentUser: true })]);
+  assert.deepEqual(noticeLines(), ["Claude Code: Account needs verification on machine-blip · 2 agents"]);
+  cleanup();
+  // A raw daemon's row shows no version: its update stays here.
+  mountSummary([flaggedMachine("raw", [REQUIRED_ITEM], { isComputer: false, controlledByCurrentUser: true })]);
+  assert.equal(noticeLines().length, 1);
+  cleanup();
+  // Past three lines, the one line counts every Computer needing attention, as the header and the filter it opens do.
+  mountSummary([...["e", "f", "g", "h"].map((id) => attentionMachine(id, VERIFY_ITEM)), flaggedMachine("a", [UPDATE_ITEM]), flaggedMachine("b", [OFFLINE_ITEM], { status: "offline" })]);
+  assert.equal(screen.getByTestId("computers-attention-filter").textContent, "6 computers need attention");
+});
+
+test("Computers notice: with no lines, the header count and the Needs attention filter still find an offline Computer", () => {
+  const machines = [
+    flaggedMachine("off", [OFFLINE_ITEM], { status: "offline", controlledByCurrentUser: true }),
+    makeMachine("fine", ["claude"], { attention: { count: 0, items: [], waitingAgents: 0 } } as Partial<Machine>),
+  ];
+  useMachineStore.setState({ machines, loading: false, loadStatus: "loaded" } as never);
+  render(<TestIntlProvider><MemoryRouter><TooltipProvider><ComputersRackCounts /><ComputersAttentionSummary /></TooltipProvider></MemoryRouter></TestIntlProvider>);
+  assert.ok(screen.queryByTestId("computers-attention-summary") === null, "no notice line");
+  assert.ok(screen.getByTestId("computers-rack-counts").textContent?.endsWith("1 need attention"), "the header still counts it");
+  assert.deepEqual(filterRackMachines(machines, { query: "", status: "attention", runtimes: [] }).map((machine) => machine.id), ["off"], "the Needs attention filter shows it");
+});
+
+// #triage:#752: each Computer's waits (waitingByRuntime) are their own lines, naming the runtime and the Computer,
+// each with its own end; past three groups one line across the Computers; an older server keeps the one total line.
+const HOUR = 3_600_000;
+function waitingMachine(id: string, waitingByRuntime: ReadinessWaitingGroup[] | undefined, extra: Partial<Machine> = {}): Machine {
+  const waitingAgents = waitingByRuntime?.reduce((sum, group) => sum + group.agentCount, 0) ?? 0;
+  const ends = (waitingByRuntime ?? []).flatMap((group) => (group.waitingUntil === undefined ? [] : [group.waitingUntil]));
+  const attention: ReadinessAttention = { count: 0, items: [], waitingAgents, ...(ends.length > 0 ? { waitingUntil: Math.min(...ends) } : {}), ...(waitingByRuntime ? { waitingByRuntime } : {}) };
+  return makeMachine(id, ["claude", "codex"], { attention, ...extra } as Partial<Machine>);
+}
+const waitingLineTexts = () => screen.queryAllByTestId("computers-waiting-line").map((line) => line.textContent);
+
+test("Computers notice: one waiting line per Computer and runtime, each with its own end; a whole-Computer wait names only the Computer", async () => {
+  await loadLocaleMessages("zh-cn");
+  const now = currentTimeMs();
+  const machines = () => [
+    waitingMachine("elm", [{ runtime: "claude", agentCount: 1, waitingUntil: now + 6.5 * 24 * HOUR }, { runtime: "codex", agentCount: 2 }]),
+    waitingMachine("oak", [{ agentCount: 1, waitingUntil: now + 2.5 * HOUR }]),
+  ];
+  mountSummary(machines());
+  assert.deepEqual(waitingLineTexts(), [
+    "Claude Code: 1 agent waiting on machine-elm·back in 6d",
+    "Codex CLI: 2 agents waiting on machine-elm",
+    "1 agent waiting on machine-oak·back in 2h",
+  ], "the runtime's display name and the Computer's name; no back-in part without an end");
+  cleanup();
+  mountSummary(machines(), "zh-cn");
+  assert.deepEqual(waitingLineTexts(), [
+    "Claude Code：machine-elm 上 1 个 Agent 在等待·6 天后恢复",
+    "Codex CLI：machine-elm 上 2 个 Agent 在等待",
+    "machine-oak 上 1 个 Agent 在等待·2 小时后恢复",
+  ]);
+});
+
+test("Computers notice: more than three waiting groups are one line across the Computers, back at the earliest end", () => {
+  const now = currentTimeMs();
+  mountSummary([
+    waitingMachine("elm", [{ runtime: "claude", agentCount: 1, waitingUntil: now + 6.5 * 24 * HOUR }, { runtime: "codex", agentCount: 2 }]),
+    waitingMachine("oak", [{ runtime: "codex", agentCount: 1 }, { agentCount: 1, waitingUntil: now + 2.5 * HOUR }]),
+  ]);
+  assert.deepEqual(waitingLineTexts(), ["5 agents waiting on 2 computers·back in 2h"]);
+});
+
+test("Computers notice: an older server's total stays one line; a Computer without groups beside grouped ones is a whole-Computer line", () => {
+  const now = currentTimeMs();
+  const legacy = (id: string, waitingAgents: number, waitingUntil?: number) =>
+    makeMachine(id, ["claude"], { attention: { count: 0, items: [], waitingAgents, ...(waitingUntil ? { waitingUntil } : {}) } } as Partial<Machine>);
+  mountSummary([legacy("elm", 3, now + 6.5 * 24 * HOUR), legacy("oak", 1)]);
+  assert.deepEqual(waitingLineTexts(), ["4 agents waiting·back in 6d"], "no groups anywhere: today's total line");
+  cleanup();
+  mountSummary([waitingMachine("elm", [{ runtime: "codex", agentCount: 2 }]), legacy("oak", 3, now + 2.5 * HOUR)]);
+  assert.deepEqual(waitingLineTexts(), ["Codex CLI: 2 agents waiting on machine-elm", "3 agents waiting on machine-oak·back in 2h"]);
+});
+
+test("Computers notice: waiting lines follow the rack's order, and the remembered line count is the lines drawn", () => {
+  useServerStore.setState({ current: { id: "srv-wait" } } as never);
+  useAuthStore.setState({ user: { id: "user-wait" } as never });
+  const remembered = () => window.localStorage.getItem(computersRackRememberedKey("user-wait", "srv-wait", "attentionLines"));
+  try {
+    // A Computer needing attention first (the rack's attentionFirst), whatever the server's order.
+    const flaggedWaiting = makeMachine("flagged", ["claude"], { attention: { count: 1, items: [RUNTIME_ITEM], waitingAgents: 1, waitingByRuntime: [{ runtime: "claude", agentCount: 1 }] } } as Partial<Machine>);
+    mountSummary([waitingMachine("theirs", [{ runtime: "codex", agentCount: 1 }]), flaggedWaiting]);
+    assert.deepEqual(waitingLineTexts(), ["Claude Code: 1 agent waiting on machine-flagged", "Codex CLI: 1 agent waiting on machine-theirs"]);
+    cleanup();
+    // The viewer's own Computer first (the rack's "Mine first"), whatever the server's order; an offline one in the
+    // rack's Offline section at the end.
+    mountSummary([
+      waitingMachine("mine-off", [{ agentCount: 2 }], { ownerUserId: "user-wait", status: "offline" }),
+      attentionMachine("a", RUNTIME_ITEM),
+      waitingMachine("theirs", [{ runtime: "codex", agentCount: 1 }]),
+      waitingMachine("mine", [{ runtime: "claude", agentCount: 1 }], { ownerUserId: "user-wait" }),
+    ]);
+    assert.deepEqual(waitingLineTexts(), ["Claude Code: 1 agent waiting on machine-mine", "Codex CLI: 1 agent waiting on machine-theirs", "2 agents waiting on machine-mine-off"]);
+    const drawn = screen.getAllByTestId("computers-attention-line").length + screen.getAllByTestId("computers-waiting-line").length;
+    assert.equal(drawn, 4);
+    assert.equal(remembered(), String(drawn), "one thing to do and three waiting lines");
+    cleanup();
+    mountSummary([attentionMachine("a", RUNTIME_ITEM), ...["b", "c"].map((id) => waitingMachine(id, [{ runtime: "codex", agentCount: 1 }, { runtime: "claude", agentCount: 1 }]))]);
+    assert.equal(screen.getAllByTestId("computers-waiting-line").length, 1);
+    assert.equal(remembered(), "2", "past three groups the waits are one line");
+    cleanup();
+    // While the computers load again, a bar in each line it drew.
+    useMachineStore.setState({ loading: true } as never);
+    render(<TestIntlProvider><TooltipProvider><ComputersAttentionSummary /></TooltipProvider></TestIntlProvider>);
+    assert.equal(screen.getByTestId("computers-attention-summary-loading").children.length, 2);
+  } finally {
+    window.localStorage.removeItem(computersRackRememberedKey("user-wait", "srv-wait", "attentionLines"));
+  }
+});
+
+test("the row's version chip says the deadline the notice no longer shows: Update by <date>, the full sentence in its tooltip", async () => {
+  await loadLocaleMessages("zh-cn");
+  const chip = (gate: Machine["versionGate"], locale?: "zh-cn") => {
+    cleanup();
+    render(<TestIntlProvider locale={locale}><ComputerRowVersionFact machine={makeMachine("req", ["claude"], { versionGate: gate, computerVersion: "1.0.70" })} availableVersion={null} arrowClassName="" chipClassName="" /></TestIntlProvider>);
+    return screen.getByTestId("computer-version-chip-req");
+  };
+  const scheduled = chip(PENDING_GATE);
+  assert.equal(scheduled.textContent, "Update by Dec 9");
+  assert.match(scheduled.getAttribute("title") ?? "", /^Upgrade soon: from Dec 9, 2026, agents on this computer stop running$/);
+  assert.equal(chip(PENDING_GATE, "zh-cn").textContent, "12月9日前更新");
+  const undated = chip({ ...PENDING_GATE, enforcedAt: null });
+  assert.equal(undated.textContent, "Update required", "no deadline: no date");
+  assert.equal(undated.getAttribute("title"), "Upgrade soon");
+  assert.equal(chip({ ...PENDING_GATE, enforcedAt: null }, "zh-cn").textContent, "需要更新");
+  const enforced = chip(ENFORCED_GATE);
+  assert.equal(enforced.textContent, "Update required", "enforced: past its date");
+  assert.equal(enforced.getAttribute("title"), "Update required: agents on this Computer have stopped");
+});
+
+// #oar-raft:#93: Antigravity participates in background usage polling just like
+// other providers, so the Computers list reads its cached usage without
+// special-casing manual-only empty cells.
+
+test("an Antigravity cell with nothing read behaves like other background-read providers, and an unsupported Computer stays absent", () => {
+  const machine = makeMachine("m1", ["claude", "antigravity"]);
+  const missing = { state: "missing", snapshot: null } as const;
+  assert.equal(rackRuntimeCell(machine, "antigravity", { antigravity: missing }).kind, "unavailable");
+  assert.equal(rackRuntimeCell(machine, "claude", { claude: missing }).kind, "unavailable");
+  assert.equal(rackRuntimeCell(machine, "antigravity", null).kind, "unavailable");
+  // An older Computer that cannot read Antigravity usage at all: still no cell.
+  assert.equal(rackRuntimeCell(machine, "antigravity", { antigravity: { state: "unsupported", snapshot: null } }).kind, "absent");
+});
+
+test("the Computers list reads Antigravity's cached usage without refreshing on list mount", async () => {
+  const readSpy = vi.spyOn(runtimeAccountUsageClient, "read").mockResolvedValue({ state: "missing", snapshot: null });
+  const refreshSpy = vi.spyOn(runtimeAccountUsageClient, "refresh");
+  const machines = [makeMachine("m1", ["antigravity", "claude"])];
+  function Probe() {
+    const map = useRackRuntimeUsages(machines, "s1", () => true);
+    return <span data-testid="probe">{JSON.stringify(Object.keys(map.get("m1") ?? {}).sort())}</span>;
+  }
+  render(<Probe />);
+  await waitFor(() => assert.equal(screen.getByTestId("probe").textContent, JSON.stringify(["antigravity", "claude"])));
+  assert.deepEqual(readSpy.mock.calls.map((call) => call[2]).sort(), ["antigravity", "claude"]);
+  assert.equal(refreshSpy.mock.calls.length, 0, "the list itself never refreshes usage");
+});
+
+test("Antigravity and Claude rack cells with nothing read stay plain \"—\" that open no card", () => {
+  render(
+    <TestIntlProvider>
+      <RackUsageCell
+        machine={makeMachine("m1", ["antigravity", "claude"])}
+        column={{ provider: "antigravity", runtimeId: "antigravity" }}
+        results={{ antigravity: { state: "missing", snapshot: null } }}
+        serverId="s1"
+        className="w-24"
+      />
+      <RackUsageCell
+        machine={makeMachine("m1", ["antigravity", "claude"])}
+        column={{ provider: "claude", runtimeId: "claude" }}
+        results={{ claude: { state: "missing", snapshot: null } }}
+        serverId="s1"
+        className="w-24"
+      />
+    </TestIntlProvider>,
+  );
+  for (const id of ["rack-usage-m1-antigravity", "rack-usage-m1-claude"]) {
+    const trigger = screen.getByTestId(id);
+    assert.equal(trigger.getAttribute("data-usage"), "unavailable");
+    assert.equal(trigger.getAttribute("aria-haspopup"), null);
+  }
+});
+
+test("the toolbar's Runtime is a TagFilter: disabled while the computers load, then a tag per runtime, named all together", async () => {
+  await import("../../../../tests/helpers/installResizeObserver");
+  const { ComputersRackToolbar } = await import("../ComputersRackToolbar");
+  useServerStore.setState({ current: { id: "srv-1", slug: "acme", name: "Acme", role: "owner" }, members: [], loadBilling: async () => {} } as never);
+  useAuthStore.setState({ user: { id: "user-1" } as never });
+  useAgentStore.setState({ agents: [] });
+  useMachineStore.setState({ machines: [], loading: true, loadStatus: "loading", computerOperationProgress: {}, loadMachines: async () => {} } as never);
+  useComputersRackFilters.setState({ query: "", status: "all", runtimes: ["claude", "codex"], groupBy: "none" });
+  render(
+    <MemoryRouter>
+      <TestIntlProvider>
+        <TooltipProvider>
+          <ComputersRackToolbar variant="desktop" />
+        </TooltipProvider>
+      </TestIntlProvider>
+    </MemoryRouter>,
+  );
+  const trigger = () => screen.getByTestId("computers-rack-runtime-trigger");
+  // Its runtimes come with the computers: until then it holds its place and can't be opened.
+  assert.ok(trigger().hasAttribute("disabled") || trigger().getAttribute("aria-disabled") === "true", "disabled while loading");
+
+  act(() => {
+    useMachineStore.setState({ machines: [makeMachine("m1", ["claude", "codex"])], loading: false, loadStatus: "loaded" } as never);
+  });
+  await waitFor(() => assert.ok(!trigger().hasAttribute("disabled") && trigger().getAttribute("aria-disabled") !== "true", "enabled once loaded"));
+  assert.equal(trigger().getAttribute("aria-label"), "Runtime: Claude Code, Codex");
+  assert.ok(screen.getByRole("button", { name: "Remove Claude Code" }));
+  assert.ok(screen.getByTestId("computers-rack-runtime").hasAttribute("data-active"), "applied: kept in view in the strip");
 });

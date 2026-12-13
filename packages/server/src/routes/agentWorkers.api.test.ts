@@ -119,6 +119,21 @@ test("read: worker_v1 off is 404 worker_v1_off; on: unknown until the Computer r
   assert.equal(((await (await routes.read(s.tokens.owner)).json()) as { stale: boolean }).stale, true);
 });
 
+test("#38 read: omitted is how many of the agent's rows the snapshot's caps dropped (0 normally), and the digest covers it", async ({ app }) => {
+  const s = await seed("wk-omit", { workers: true });
+  const routes = api(app.baseUrl, s.server.id, s.agent.id);
+  await write(s.machine.id, [row(s.agent.id, s.target)]);
+  const plain = (await (await routes.read(s.tokens.owner)).json()) as { omitted: number; digest: string; workers: unknown[] };
+  assert.equal(plain.omitted, 0);
+  assert.equal(plain.digest, workersRowsDigest(plain.workers as never));
+  const snapshotValue = { protocolVersion: 1, reportedAt: "2026-11-23T10:05:00.000Z", workers: [row(s.agent.id, s.target)] };
+  await workersCacheService.write(s.machine.id, snapshotValue, new Date(Date.now() - 1_000).toISOString(), { [s.agent.id]: 7, "someone-else": 2 });
+  const cut = (await (await routes.read(s.tokens.owner)).json()) as { omitted: number; digest: string; workers: unknown[] };
+  assert.equal(cut.omitted, 7, "its own count only");
+  assert.equal(cut.digest, workersRowsDigest(cut.workers as never, 7));
+  assert.notEqual(cut.digest, plain.digest);
+});
+
 test("read: a row of a conversation the viewer does not read is left out; its Worker may still be stopped by name, and the answer names no conversation", async ({ app }) => {
   const s = await seed("wk-hidden", { workers: true });
   await write(s.machine.id, [row(s.agent.id, s.target), row(s.agent.id, "#nowhere:deadbeef", { worker: "w2" })]);
@@ -219,6 +234,33 @@ test("recent and timeline: worker_v1 off is 404; activity-log readers only; a la
   assert.equal((await routes.timeline(peer.tokens.owner, seen, peer.server.id)).status, 404);
 });
 
+test("#40 label: a row's label goes where its rule goes (a viewer who reads the row), never to anyone else; a handed_out's label stays on the timeline for its readers", async ({ app }) => {
+  const s = await seed("wk-label", { workers: true });
+  const routes = api(app.baseUrl, s.server.id, s.agent.id);
+  await write(s.machine.id, [row(s.agent.id, s.target, { label: "reviewer" }), row(s.agent.id, "#nowhere:deadbeef", { worker: "w2", label: "hidden-one" })]);
+  const owner = await routes.read(s.tokens.owner);
+  const ownerText = await owner.text();
+  const read = JSON.parse(ownerText) as { workers: Array<Record<string, unknown>> };
+  assert.deepEqual(read.workers, [row(s.agent.id, s.target, { label: "reviewer" })], "with its rule, the label as stored");
+  assert.equal(ownerText.includes("hidden-one"), false, "a row the viewer does not read: neither its rule nor its label");
+  // A member who may not read the agent's activity log sees no rule, and no label.
+  const member = await routes.read(s.tokens.member);
+  assert.equal(member.status, 403);
+  assert.equal((await member.text()).includes("reviewer"), false);
+  // An older daemon (or a privacy-mode one) sends none: absent.
+  await write(s.machine.id, [row(s.agent.id, s.target)]);
+  assert.equal("label" in ((await (await routes.read(s.tokens.owner)).json()) as { workers: Array<Record<string, unknown>> }).workers[0]!, false);
+
+  const launchId = "worker-w1-5f0c1d2e-0000-4000-8000-0000000000c1";
+  const base = { serverId: s.server.id, agentId: s.agent.id, launchId, worker: "w1", channelId: s.threadId, parentMessageId: null, taskId: null, occurredAt: new Date() };
+  await getDb().insert(agentWorkerEvents).values([{ ...base, seq: 1, kind: "handed_out", data: { object: s.target, objectKind: "thread", rule: "threads with work go out", label: "reviewer" } }]);
+  const events = ((await (await routes.timeline(s.tokens.owner, launchId)).json()) as { events: Array<{ kind: string; data: Record<string, unknown> }> }).events;
+  assert.deepEqual(events[0]!.data, { object: s.target, objectKind: "thread", rule: "threads with work go out", label: "reviewer" });
+  const memberTimeline = await routes.timeline(s.tokens.member, launchId);
+  assert.equal(memberTimeline.status, 403);
+  assert.equal((await memberTimeline.text()).includes("reviewer"), false);
+});
+
 test("read: a row's stall and time in a tool are the server's, shifted by the Computer's clock offset", async ({ app }) => {
   const s = await seed("wk-live", { workers: true });
   const routes = api(app.baseUrl, s.server.id, s.agent.id);
@@ -245,6 +287,58 @@ test("read: a row's stall and time in a tool are the server's, shifted by the Co
   const stale = (await (await routes.read(s.tokens.owner)).json()) as { stale: boolean; workers: Array<Record<string, unknown>> };
   assert.equal(stale.stale, true);
   assert.ok(stale.workers.every((each) => !("stalled" in each) && !("inToolForMs" in each)), JSON.stringify(stale.workers));
+});
+
+test("read: noOutputForMs is the server's, from lastOutputAt shifted by the Computer's clock offset; none without lastOutputAt or from a stale snapshot", async ({ app }) => {
+  const s = await seed("wk-noout", { workers: true });
+  const routes = api(app.baseUrl, s.server.id, s.agent.id);
+  const nowMs = Date.now();
+  // The Computer's clock runs an hour ahead: its reportedAt and lastOutputAt are an hour late.
+  const skew = -60 * 60_000;
+  const reportedAt = new Date(nowMs - 1_000 - skew).toISOString();
+  const rows = [
+    row(s.agent.id, s.target, { worker: "w1", doing: "tool", tool: "Bash", lastEventAt: new Date(nowMs - 30_000 - skew).toISOString(), lastOutputAt: new Date(nowMs - 24 * 60_000 - skew).toISOString(), outputKind: "files" }),
+    row(s.agent.id, s.target, { worker: "w2", doing: "idle", lastOutputAt: new Date(nowMs - 5 * 60_000 - skew).toISOString(), outputKind: "commit" }),
+    // An older daemon's row, or nothing observed: no lastOutputAt, so no noOutputForMs (never "no output").
+    row(s.agent.id, s.target, { worker: "w3", doing: "model", lastEventAt: new Date(nowMs - 60_000 - skew).toISOString() }),
+  ];
+  await workersCacheService.write(s.machine.id, { protocolVersion: 1, reportedAt, workers: rows }, new Date(nowMs - 1_000).toISOString());
+  const read = (await (await routes.read(s.tokens.owner)).json()) as { workers: Array<{ worker: string; noOutputForMs?: number; inToolForMs?: number; outputKind?: string }> };
+  const by = new Map(read.workers.map((each) => [each.worker, each]));
+  const near = (value: number | undefined, expected: number) => value !== undefined && value >= expected - 5_000 && value < expected + 60_000;
+  assert.ok(near(by.get("w1")!.noOutputForMs, 24 * 60_000), String(by.get("w1")!.noOutputForMs));
+  assert.ok(near(by.get("w1")!.inToolForMs, 30_000), "the liveness fields stay");
+  assert.equal(by.get("w1")!.outputKind, "files", "kept in the cache as sent");
+  assert.ok(near(by.get("w2")!.noOutputForMs, 5 * 60_000), "between turns too");
+  assert.equal("noOutputForMs" in by.get("w3")!, false);
+  await workersCacheService.write(s.machine.id, { protocolVersion: 1, reportedAt, workers: rows }, new Date(nowMs - 45_000).toISOString());
+  const stale = (await (await routes.read(s.tokens.owner)).json()) as { stale: boolean; workers: Array<Record<string, unknown>> };
+  assert.equal(stale.stale, true);
+  assert.ok(stale.workers.every((each) => !("noOutputForMs" in each)), JSON.stringify(stale.workers));
+});
+
+test("read: the snapshot's computer only to a viewer who may see Computers (viewMachines); a Guest never reads it", async ({ app }) => {
+  const s = await seed("wk-computer", { workers: true });
+  const routes = api(app.baseUrl, s.server.id, s.agent.id);
+  const db = getDb();
+  // The member made the agent (a creator passes the panel's gate) and is later made a Guest (no viewMachines).
+  const [member] = await db.select().from(serverMembers).where(and(eq(serverMembers.serverId, s.server.id), eq(serverMembers.role, "member")));
+  await db.update(agents).set({ creatorId: member!.userId }).where(eq(agents.id, s.agent.id));
+  const nowMs = Date.now();
+  const snapshotOf = (extra: Record<string, unknown>) => ({ protocolVersion: 1, reportedAt: new Date(nowMs - 1_000).toISOString(), workers: [row(s.agent.id, s.target)], ...extra });
+  await workersCacheService.write(s.machine.id, snapshotOf({ computer: { cores: 4, load1: 7.8 } }), new Date(nowMs - 1_000).toISOString());
+  const owner = (await (await routes.read(s.tokens.owner)).json()) as { computer?: unknown };
+  assert.deepEqual(owner.computer, { cores: 4, load1: 7.8 });
+  const asMember = (await (await routes.read(s.tokens.member)).json()) as { status: string; computer?: unknown };
+  assert.deepEqual([asMember.status, asMember.computer], ["known", { cores: 4, load1: 7.8 }], "a member sees the server's Computers");
+  // A Guest (no viewMachines) is refused the panel before the read; nothing of the Computer goes either way.
+  await db.update(serverMembers).set({ role: "guest", guestChannelId: s.channelId }).where(and(eq(serverMembers.serverId, s.server.id), eq(serverMembers.userId, member!.userId)));
+  const guest = await routes.read(s.tokens.member);
+  assert.notEqual(guest.status, 200);
+  assert.equal((await guest.text()).includes("load1"), false);
+  // An older daemon (or server) sent none: absent for everyone.
+  await workersCacheService.write(s.machine.id, snapshotOf({}), new Date(nowMs - 1_000).toISOString());
+  assert.equal("computer" in ((await (await routes.read(s.tokens.owner)).json()) as object), false);
 });
 
 // Step 3b: GET /api/conversations/worker-state (docs/contracts/worker-events.md).

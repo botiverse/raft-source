@@ -4,6 +4,7 @@
 // the agent can do (Sage, AX). Codes are unchanged; the admin Settings routes
 // keep their own messages.
 
+import { oneLineValue } from "../lib/refusal";
 import {
   flattenManagedMcpPromptText,
   formatManagedMcpPromptName,
@@ -23,6 +24,15 @@ const UNAVAILABLE_CODES = new Set(["managed_mcp_unreachable", "managed_mcp_oauth
 const GONE_CODES = new Set(["managed_mcp_server_not_found", "managed_mcp_server_disabled"]);
 
 const HANDOFF = "Tell the person who asked; retrying will not help until then.";
+
+/**
+ * What an agent reads when the App needs an account that wasn't shared with
+ * it and no new request was sent. The App's name on one line (every break
+ * character, then runs of whitespace), capped.
+ */
+export function managedMcpAccountRequestHeldMessage(serverName: string | null | undefined): string {
+  return `${serverName ? `"${oneLineValue(serverName).replace(/\s+/g, " ").slice(0, 80)}"` : "This MCP App"} needs an account that wasn't shared with you, and no new request was sent. Don't retry it or ask for it again now; continue without it, and tell the person who asked that you can't use it here.`;
+}
 
 /** The agent-facing message for `code`, or null to keep the original one. */
 export function managedMcpAgentErrorMessage(code: string, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null; membersCanConnect?: boolean }): string | null {

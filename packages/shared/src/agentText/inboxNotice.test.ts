@@ -44,7 +44,7 @@ test("a row the Server gave no number for prints no count; without the mark a ro
   const options = { inboxRead: true };
   assert.deepEqual(formatAgentInboxItemRow({ ...BOB_ROW, unread: 0, unreadUnknown: true }, options), [
     "dm:@bob · latest @bob",
-    "  \"hi\" (preview)",
+    "  │ hi",
     "  read: raft inbox read --target \"dm:@bob\"",
   ]);
   assert.deepEqual(
@@ -106,6 +106,21 @@ test("the notice: header, rows, the older unread line, the bracket and nothing a
     text: [
       "[Raft inbox notice: new since your last notice, in 2 targets",
       "#proj-x · 3 unread · mentions you · latest @alice",
+      "  │ @Sage can you check section 3?",
+      "  read: raft inbox read --target \"#proj-x\"",
+      "dm:@bob · latest @bob",
+      "  │ hi",
+      "  read: raft inbox read --target \"dm:@bob\"",
+      "Older unread: 4 messages in 2 targets. List everything: raft inbox check",
+      "]",
+    ].join("\n"),
+    olderMessages: 4,
+  });
+  // Switched off: the writing from before, each preview quoted on a line of Raft's.
+  assert.deepEqual(notice({ rows, older: other(2, 4), rowOptions: { ...ROW_OPTIONS, frames: false } }), {
+    text: [
+      "[Raft inbox notice: new since your last notice, in 2 targets",
+      "#proj-x · 3 unread · mentions you · latest @alice",
       "  \"@Sage can you check section 3?\" (preview)",
       "  read: raft inbox read --target \"#proj-x\"",
       "dm:@bob · latest @bob",
@@ -153,7 +168,7 @@ test("the local section sits after the rows, a blank line before it, and before 
   assert.equal(notice({ rows: [BOB_ROW], localSection: LOCAL_SECTION, extraTargets: 1, older: other(1, 2) }).text, [
     "[Raft inbox notice: new since your last notice, in 2 targets",
     "dm:@bob · 1 unread · latest @bob",
-    "  \"hi\" (preview)",
+    "  │ hi",
     "  read: raft inbox read --target \"dm:@bob\"",
     "",
     LOCAL_SECTION,
@@ -192,8 +207,20 @@ test("the notice parses back: the same targets, counts (none for a numberless ro
     { target: "#proj-x", pending: 3, latestSender: "alice", preview: "@Sage can you check section 3?", mentioned: true },
     { target: "dm:@bob", pending: null, latestSender: "bob", preview: "hi", mentioned: false },
     { target: "#ops", pending: null, latestSender: null, preview: null, mentioned: false },
+    // The task's title stands under its row (`  title:`), not on the row's line.
+    { target: "#proj-x:#7", pending: 2, latestSender: null, preview: null, mentioned: false },
+    // The local section's line reads as it does in the notice of the writing from before.
+    { target: "idle task reminder", pending: null, latestSender: null, preview: null, mentioned: false },
+  ]);
+  // A notice in the writing from before (switched off) still parses back, as it did.
+  const before = inboxSegment(notice({ rows, older: other(2, 4), localSection: LOCAL_SECTION, extraTargets: 1, rowOptions: { ...ROW_OPTIONS, frames: false } }).text);
+  assert.equal(before.reason, "new");
+  assert.deepEqual(before.older, { messages: 4, targets: 2 });
+  assert.deepEqual(before.targets, [
+    { target: "#proj-x", pending: 3, latestSender: "alice", preview: "@Sage can you check section 3?", mentioned: true },
+    { target: "dm:@bob", pending: null, latestSender: "bob", preview: "hi", mentioned: false },
+    { target: "#ops", pending: null, latestSender: null, preview: null, mentioned: false },
     { target: "#proj-x:#7 \"Ship it\"", pending: 2, latestSender: null, preview: null, mentioned: false },
-    // The local section's line reads as it does in today's notice.
     { target: "idle task reminder", pending: null, latestSender: null, preview: null, mentioned: false },
   ]);
 
@@ -205,7 +232,7 @@ test("the notice parses back: the same targets, counts (none for a numberless ro
 
 test("merge with rows that may be behind: the Server's number plus what the Computer holds after the row's activitySeq", () => {
   const adds = (rows: ServerRow[]): AgentApiInboxRowsResponse => ({ ...answer(rows), withBehind: true });
-  const localProj = row({ target: "#proj-x:local", unread: 2, mentions: 1, latestSender: { name: "carol", type: "user" }, preview: "newest, held here" });
+  const localProj = row({ target: "#proj-x:local", unread: 2, mentions: 1, latestSender: { name: "carol", type: "user" }, preview: "newest, held here", previewMessageId: PROJ });
   const localBob = row({ target: "dm:@bob-local", unread: 1, latestSender: { name: "bob", type: "user" }, preview: "hello" });
   const localOps = row({ target: "#ops-local", unread: 3 });
   const merged = mergeAgentInboxNoticeRows([
@@ -215,15 +242,15 @@ test("merge with rows that may be behind: the Server's number plus what the Comp
     { channelId: BOB, row: localBob, heldSeqs: [50] },
     // Not asked about: no row says nothing.
     { channelId: OPS, row: localOps, heldSeqs: [60, 61, 62], asked: false },
-  ], adds([serverRow(PROJ, { ...PROJ_ROW, activitySeq: 40 })]));
+  ], adds([serverRow(PROJ, { ...PROJ_ROW, activitySeq: 40, previewMessageId: BOB })]));
   assert.deepEqual(merged, [
-    { ...PROJ_ROW, channelId: PROJ, activitySeq: 40, unread: 5, mentions: 1, latestSender: localProj.latestSender, preview: "newest, held here", previewTruncated: false, latestAt: null },
+    { ...PROJ_ROW, channelId: PROJ, activitySeq: 40, unread: 5, mentions: 1, latestSender: localProj.latestSender, preview: "newest, held here", previewMessageId: PROJ, previewTruncated: false, latestAt: null },
     localBob,
     { ...localOps, unread: 0, unreadUnknown: true },
   ]);
 
   // A row that already includes everything held is the Server's row untouched; a held message with no seq counts as newer.
-  const caughtUp = serverRow(PROJ, { ...PROJ_ROW, activitySeq: 42 });
+  const caughtUp = serverRow(PROJ, { ...PROJ_ROW, activitySeq: 42, previewMessageId: BOB });
   assert.deepEqual(mergeAgentInboxNoticeRows([{ channelId: PROJ, row: localProj, heldSeqs: [41, 42] }], adds([caughtUp])), [caughtUp]);
   assert.equal(mergeAgentInboxNoticeRows([{ channelId: PROJ, row: localProj, heldSeqs: [42, Number.NaN] }], adds([caughtUp]))[0]!.unread, 4);
 
@@ -264,10 +291,10 @@ test("a backlog lists the people waiting first, the longest wait first, then eve
     "[Raft inbox notice: new since your last notice, in 50 targets; people are waiting on you in 2 conversations",
     "Waiting on you, longest first:",
     "dm:@amida · waiting 1h 10m · 2 unread · latest @amida",
-    "  \"can you look at the release note?\" (preview)",
+    "  │ can you look at the release note?",
     "  read: raft inbox read --target \"dm:@amida\"",
     "#proj-x:3f4b1fd4 · waiting 16m · 1 unread · mentions you · latest @artea",
-    "  \"@Tenny is #16334 safe to ship?\" (preview)",
+    "  │ @Tenny is #16334 safe to ship?",
     "  read: raft inbox read --target \"#proj-x:3f4b1fd4\"",
     "Everything else, newest first:",
     "#raft-airwing-1:aaaaaaa1 · 4 unread · latest @builder (agent)",
@@ -311,5 +338,14 @@ test("a Server row's task hold (`waiting`) reaches the notice row as the Server 
   const task = row({ target: "#proj-x:#7", conversationKind: "task", title: "Fix login", unread: 1 });
   const merged = mergeAgentInboxNoticeRows([{ channelId: PROJ, row: task }], answer([serverRow(PROJ, { ...task, waiting })]));
   assert.deepEqual(merged[0]?.waiting, waiting);
-  assert.equal(formatAgentInboxItemRow(merged[0]!, ROW_OPTIONS)[0], "task #proj-x:#7 \"Fix login\" · assigned to you by @alice · reason: \"review the retry change\" · 1 unread");
+  assert.deepEqual(formatAgentInboxItemRow(merged[0]!, ROW_OPTIONS), [
+    "task #proj-x:#7 · assigned to you by @alice · 1 unread",
+    "  title:",
+    "  │ Fix login",
+    "  reason:",
+    "  │ review the retry change",
+    "  read: raft inbox read --target \"#proj-x:#7\"",
+  ]);
+  // Switched off: the writing from before, the title and the reason on the row's line.
+  assert.equal(formatAgentInboxItemRow(merged[0]!, { ...ROW_OPTIONS, frames: false })[0], "task #proj-x:#7 \"Fix login\" · assigned to you by @alice · reason: \"review the retry change\" · 1 unread");
 });

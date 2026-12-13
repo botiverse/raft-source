@@ -4,6 +4,8 @@
 // Test data only; nothing in a product path imports it (a `.testkit.ts`
 // file, so the command text in it is outside the formatHint lint).
 
+import { emptyRaftAttached } from "./attachedFrames";
+
 /** One message as it is written today: the description on the header line, the suffixes on the last body line. */
 export const ATTACHED_OLD_EXAMPLE = [
   "[target=#c msg=abcd1234 time=2026-11-27 11:39:29Z type=human] @bob — Bob's own description: first body line",
@@ -25,6 +27,7 @@ export const ATTACHED_NEW_EXAMPLE = [
 
 /** What the new example's frames say. */
 export const ATTACHED_NEW_EXAMPLE_READ = {
+  ...emptyRaftAttached(),
   about: { who: "@bob", description: "Bob's own description" },
   attachments: [{ id: "ab12cd34", filename: "report.pdf" }],
   tasks: [{ ref: "#c:#7", status: "todo", assignee: "@x" }],

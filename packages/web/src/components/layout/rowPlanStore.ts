@@ -2,7 +2,7 @@ import { createContext } from "react";
 import { create } from "zustand";
 import type { ChannelSideDrop, ChannelSideLayout, ChannelSideSection } from "@botiverse/raft-shared";
 
-import { CONVERSATION, sideColumnKey, sideColumnOf, TASKS_PAGE_TASK, THREAD, unitOf } from "./rowPlan";
+import { CONVERSATION, isMergedShellUnit, sideColumnKey, sideColumnOf, TASKS_PAGE_TASK, THREAD, unitOf, WORKSPACE_SHELL_COLUMNS } from "./rowPlan";
 import type { RowPlan } from "./rowPlan";
 
 /**
@@ -33,10 +33,20 @@ interface RowPlanState {
   artifactsPageOpen: boolean;
   /** The Apps page's open App standing in the row beside its list (features/apps ConnectedAppDetail's). */
   appsPageOpen: boolean;
+  /** The workspace tabs shell's columns standing in the row, left to right, each its key and saved width (workspace/shell WorkspaceShell's); none while it shows nothing. */
+  workspaceShellColumns: readonly WorkspaceShellPlanColumn[];
   /** The side layout as the side area places it, and its move (ChannelSideArea's). */
   layout: ChannelSideLayout | null;
   moveSection: ((section: ChannelSideSection, drop: ChannelSideDrop) => void) | null;
 }
+
+/** One of the workspace tabs shell's columns, for the plan (rowPlan WORKSPACE_SHELL_COLUMNS). */
+export interface WorkspaceShellPlanColumn {
+  key: string;
+  saved: number;
+}
+
+const NO_SHELL_COLUMNS: readonly WorkspaceShellPlanColumn[] = [];
 
 /** The Tasks page's task as a column of the row (rowPlan TASKS_PAGE_TASK). */
 export interface TaskColumn {
@@ -46,7 +56,7 @@ export interface TaskColumn {
   focus: (focused: boolean) => void;
 }
 
-export const useRowPlanStore = create<RowPlanState>(() => ({ plan: null, expanded: null, expandFold: false, active: {}, threadExpand: null, taskColumn: null, artifactsPageOpen: false, appsPageOpen: false, layout: null, moveSection: null }));
+export const useRowPlanStore = create<RowPlanState>(() => ({ plan: null, expanded: null, expandFold: false, active: {}, threadExpand: null, taskColumn: null, artifactsPageOpen: false, appsPageOpen: false, workspaceShellColumns: NO_SHELL_COLUMNS, layout: null, moveSection: null }));
 
 /** The thread's Focus Mode as the row applies it (MainLayout's `data-thread-maximized`). */
 export function threadExpandedNow(): boolean {
@@ -214,12 +224,19 @@ export function isRestoreEscape(event: KeyboardEvent): boolean {
   return isEscape(event) && !somethingOver() && !inShortcutHelp(event);
 }
 
+/** A maximized pane of the workspace tabs shell holds the row (its column is the expanded region): its own Escape restores it. */
+export function isWorkspaceShellRegion(region: string | null): boolean {
+  return region !== null && (WORKSPACE_SHELL_COLUMNS as readonly string[]).includes(region);
+}
+
 /**
  * Escape restores an expanded row (rule 5), before the panel under the focus hears it (a thread's Escape closes the
- * thread): listened for from the app's start, in the capture phase, so it runs before any panel's own listener.
+ * thread): listened for from the app's start, in the capture phase, so it runs before any panel's own listener. Not
+ * a maximized pane's: the shell restores it last, after the tab's own layers (tabs-and-panes.md, Escape).
  */
 function onEscape(event: KeyboardEvent) {
-  if (useRowPlanStore.getState().plan === null || expandedRegion() === null || !isRestoreEscape(event)) return;
+  const region = expandedRegion();
+  if (useRowPlanStore.getState().plan === null || region === null || isWorkspaceShellRegion(region) || !isRestoreEscape(event)) return;
   event.preventDefault();
   event.stopPropagation();
   restoreRowExpand();
@@ -239,7 +256,10 @@ export function useRowTabs(region: string): { group: string; units: Array<{ key:
 export function rowTabsOf(plan: RowPlan | null, active: Record<string, string>, region: string): { group: string; units: Array<{ key: string; regions: string[] }>; active: string } | null {
   if (!plan) return null;
   const unit = unitOf(plan.units, region);
-  const group = plan.groups.find((g) => g.includes(unit));
+  const found = plan.groups.find((g) => g.includes(unit));
+  // A workspace shell column merged into the shell column left of it is no tab of its own: its tabs are in that
+  // column's top pane (rowPlan `workspaceShellHosts`).
+  const group = found?.filter((index) => !isMergedShellUnit(plan.units, found, index));
   if (!group || group.length < 2) return null;
   const base = plan.units[group[0]!]!.key;
   const units = group.map((index) => plan.units[index]!);

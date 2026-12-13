@@ -262,22 +262,6 @@ test("every refusal is the unknown-agent 404, body for body", async ({ app }) =>
   assert.equal((await attemptRows(f.agent.id)).length, 0, "a refusal records no attempt");
 });
 
-test("a personal assistant: 404 for an admin and the server owner; its owner may view", async ({ app }) => {
-  const f = await seed();
-  // An assistant is on no Computer (agents_assistant_not_on_machine).
-  await getDb().update(agents).set({ assistantOwnerUserId: f.creator.id, machineId: null }).where(eq(agents.id, f.agent.id));
-  fakeComputers(app, { capable: [f.computer.machineId] });
-  const unknown = await view(app, randomUUID(), f.message.id, f.admin.email, f.server.id);
-  for (const viewer of [f.admin, f.owner]) {
-    const res = await view(app, f.agent.id, f.message.id, viewer.email, f.server.id);
-    assert.equal(res.status, 404);
-    assert.equal(res.raw, unknown.raw);
-  }
-  const own = await view(app, f.agent.id, f.message.id, f.creator.email, f.server.id);
-  assert.equal(own.status, 200);
-  assert.equal(own.body.reason, "no_computer", "the owner passed; an assistant is on no Computer");
-});
-
 test("a deleted agent is the same 404", async ({ app }) => {
   const f = await seed();
   onlineCapable(app, f);
@@ -750,18 +734,6 @@ test("viewers list: a malformed messageId is the same 404 as every refusal, whoe
   }
 });
 
-test("viewers list of a personal assistant: its owner only", async ({ app }) => {
-  const f = await seed();
-  await getDb().update(agents).set({ assistantOwnerUserId: f.creator.id, machineId: null }).where(eq(agents.id, f.agent.id));
-  const unknown = await listViews(app, randomUUID(), f.owner.email, f.server.id);
-  for (const viewer of [f.owner, f.admin]) {
-    const res = await listViews(app, f.agent.id, viewer.email, f.server.id);
-    assert.equal(res.status, 404);
-    assert.equal(res.raw, unknown.raw);
-  }
-  assert.equal((await listViews(app, f.agent.id, f.creator.email, f.server.id)).status, 200);
-});
-
 // --- Joint channels and joint threads ---------------------------------------
 
 test("joint channel and joint thread: participant agent's messages are viewable on its home server only", async ({ app }) => {
@@ -804,7 +776,9 @@ test("joint channel and joint thread: participant agent's messages are viewable 
 
   // Permission stays strictly on the agent's home server:
   // - host-server owner/admin (even in the same joint channel) gets the unknown-agent 404;
-  // - even a user who owns BOTH servers gets 404 when calling under the host server's header;
+  // - even a user who owns BOTH servers gets 404 when calling under the host server's header
+  //   (the agent is in a joint conversation, so serverFromResource keeps the header: the host
+  //   server shows it only as a joint peer);
   // - a participant-server regular member without access gets 404.
   await getDb().insert(serverMembers).values({ serverId: h.server.id, userId: p.owner.id, role: "admin" });
   const unknownOnHost = await view(app, randomUUID(), jointThreadMsg.id, h.owner.email, h.server.id);

@@ -61,7 +61,9 @@ export async function getAgentUsageRoute(req: Request, res: Response): Promise<v
       assistantOwnerUserId: agents.assistantOwnerUserId,
     })
       .from(agents)
-      .where(and(eq(agents.serverId, serverId), isNull(agents.deletedAt)));
+      // A legacy personal assistant row is nobody's to inspect, an admin's
+      // included (agentFindableBy), until P5 drops the column (#proj-assistant:#41 P5).
+      .where(and(eq(agents.serverId, serverId), isNull(agents.deletedAt), isNull(agents.assistantOwnerUserId)));
     const visible = serverAgents.filter((agent) => roleCanInspectAgentPrivateSurfaces(callerRole, req.userId!, agent));
     const selected = requested ? visible.filter((agent) => requested.has(agent.id)) : visible;
 

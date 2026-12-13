@@ -56,6 +56,7 @@ import {
 } from "./attachments";
 import { getAttachmentsForMessagesWithExecutor } from "../services/attachmentLinkingService";
 import { getStorage, isStorageNotFoundError } from "../services/storageService";
+import { resolveAttachmentReadSignedUrl } from "../services/mediaSignedUrlService";
 import { streamStorageResponse } from "../services/storageResponseStream";
 import { requestIngress } from "../lib/requestIngress";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
@@ -508,6 +509,7 @@ async function listPublicMessages(channelId: string, serverId: string, limit: nu
       messageId: reply.messageId,
       seq: reply.seq,
       preview: reply.preview,
+      bodyRevision: reply.bodyRevision,
       ...(reply.truncated ? { truncated: true as const } : {}),
       senderType: reply.senderType,
       senderName: reply.senderDisplayName,
@@ -517,6 +519,7 @@ async function listPublicMessages(channelId: string, serverId: string, limit: nu
           ? publicAgentAvatarUrl(reply.senderAvatarUrl, serverId)
           : null,
       createdAt: reply.createdAt,
+      ...(reply.attachmentCount ? { attachmentCount: reply.attachmentCount } : {}),
     })),
   }));
 }
@@ -770,13 +773,44 @@ publicServerRouter.get("/servers/:slug/attachments/:attachmentId", async (req, r
     // opts out; the bytes are anonymously readable by construction.
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
 
+    const wantsUrlJson = req.query.format === "url";
     if (storage.getPresignedUrl && !shouldStreamAttachmentThroughServerForRequest(req)) {
+      // Phase 2b (Design v6 §3.2 Row 8): when MEDIA_CDN_ORIGINAL_ATTACHMENTS_ENABLED=1,
+      // public server reads use the 30-60m bucketed media CDN URL (<=1h residual on
+      // disabling public visibility, approved by Tenny & Warden).
+      const mediaSigned = resolveAttachmentReadSignedUrl({
+        storageKey: attachment.storageKey,
+        filename: attachment.filename,
+        mimeType: attachment.mimeType,
+        disposition: inlinePdf || inlineImage ? "inline" : "attachment",
+      });
+      if (mediaSigned) {
+        if (wantsUrlJson) {
+          res.setHeader("Cache-Control", "private, no-store");
+          res.json({ kind: "public_attachment_url", url: mediaSigned.url, expiresAt: mediaSigned.expiresAt });
+          return;
+        }
+        res.redirect(302, mediaSigned.url);
+        return;
+      }
+      const expiresAt = new Date(Date.now() + PUBLIC_ATTACHMENT_PRESIGNED_URL_TTL_SECONDS * 1000).toISOString();
       const presignedUrl = await storage.getPresignedUrl(attachment.storageKey, {
         expiresIn: PUBLIC_ATTACHMENT_PRESIGNED_URL_TTL_SECONDS,
         responseContentDisposition: contentDisposition,
         responseContentType: contentType,
       });
+      if (wantsUrlJson) {
+        res.setHeader("Cache-Control", "private, no-store");
+        res.json({ kind: "public_attachment_url", url: presignedUrl, expiresAt });
+        return;
+      }
       res.redirect(302, presignedUrl);
+      return;
+    }
+
+    if (wantsUrlJson) {
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({ kind: "public_attachment_url", url: null, expiresAt: null });
       return;
     }
 

@@ -248,7 +248,7 @@ const TODAY_ITEMS_NOTICE = [
   "[Raft inbox notice:",
   "Inbox update: 1 message pending your read across all conversations; 1 changed target",
   "#general · 1 unread · latest @someone",
-  "  \"hello 1\" (preview)",
+  "  │ hello 1",
   "  read: raft inbox read --target \"#general\"",
   "]",
 ].join("\n");
@@ -307,7 +307,7 @@ test("idle, flag on: the delivery is held (the agent stays idle) until the ask s
       text: [
         "[Raft inbox notice: new since your last notice, in 1 target",
         "#general · 7 unread · latest @someone",
-        "  \"the Server's preview\" (preview)",
+        "  │ the Server's preview",
         "  read: raft inbox read --target \"#general\"",
         "Older unread: 9 messages in 2 targets. List everything: raft inbox check",
         "]",
@@ -332,7 +332,7 @@ test("idle, flag on, the ask fails: the row prints without a number and there is
     assert.deepEqual(writes(child, written).map((write) => write.text), [[
       "[Raft inbox notice: new since your last notice, in 1 target",
       "#general · latest @someone",
-      "  \"hello 1\" (preview)",
+      "  │ hello 1",
       "  read: raft inbox read --target \"#general\"",
       "]",
     ].join("\n")]);

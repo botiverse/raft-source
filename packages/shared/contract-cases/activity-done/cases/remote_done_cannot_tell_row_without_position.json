@@ -1,0 +1,36 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_cannot_tell_row_without_position",
+  "rule": "remote_done",
+  "title": "A row without latestActivitySeq: read the lists",
+  "why": "The row cannot be placed against the frontier.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "channel"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": "41"
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

@@ -44,6 +44,13 @@ const INSTALLABLE_PREFIX = "slock:runtime-installable:v1";
 const UPDATES_PREFIX = "slock:runtime-updates:v1";
 /** Remembered last accounts on `logged_out`, kept apart from the status so older replicas' strict `logged_out` schema stays valid during rolling deploys. */
 const LAST_ACCOUNTS_PREFIX = "slock:runtime-auth-last-accounts:v1";
+/**
+ * #proj-runtime:#155: each runtime's last definite auth status kind
+ * (`logged_in` / `logged_out` / `unavailable`, ignoring `unknown` probe
+ * failures/timeouts), kept apart from `STATUS_PREFIX` so rolling deploys stay
+ * compatible with older replicas' strict status schema.
+ */
+const LAST_DEFINITE_STATUS_PREFIX = "slock:runtime-auth-last-definite:v1";
 const PROVIDER_REQUESTS_PREFIX = "slock:runtime-auth-provider-requests:v1";
 const CLAUDE_LIMIT_RESET_REQUESTS_PREFIX = "slock:claude-limit-reset-requests:v1";
 /**
@@ -327,6 +334,58 @@ export class RuntimeAuthService {
   }
 
   /**
+   * #proj-runtime:#155: update each runtime's last definite status kind
+   * (`logged_in` / `logged_out` / `unavailable`) and return the runtimes whose
+   * last definite status was `logged_out` and is now `logged_in`. `unknown`
+   * probes are ignored so they neither count as `logged_out` on their own nor
+   * erase an earlier `logged_out`.
+   */
+  async recordDefiniteStatusAndDetectSignInRecovery(
+    machineId: string,
+    report: RuntimeAuthStatusReport,
+  ): Promise<RuntimeAuthRuntime[]> {
+    const key = `${LAST_DEFINITE_STATUS_PREFIX}:${machineId}`;
+    const current = await this.readDefiniteStatusKinds(key);
+    const recovered: RuntimeAuthRuntime[] = [];
+    let changed = false;
+    for (const [runtime, status] of Object.entries(report.runtimes)) {
+      if (!isRuntimeAuthRuntime(runtime) || !status) continue;
+      if (status.kind === "unknown") continue;
+      const previous = current[runtime];
+      if (previous === "logged_out" && status.kind === "logged_in") {
+        recovered.push(runtime);
+      }
+      if (previous !== status.kind) {
+        current[runtime] = status.kind;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await this.backend.set(key, JSON.stringify(current), STATUS_TTL_SECONDS);
+    }
+    return recovered;
+  }
+
+  private async readDefiniteStatusKinds(key: string): Promise<Partial<Record<RuntimeAuthRuntime, "logged_in" | "logged_out" | "unavailable">>> {
+    const raw = await this.backend.get(key);
+    if (!raw) return {};
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+      const out: Partial<Record<RuntimeAuthRuntime, "logged_in" | "logged_out" | "unavailable">> = {};
+      for (const [runtime, kind] of Object.entries(parsed as Record<string, unknown>)) {
+        if (!isRuntimeAuthRuntime(runtime)) continue;
+        if (kind === "logged_in" || kind === "logged_out" || kind === "unavailable") {
+          out[runtime] = kind;
+        }
+      }
+      return out;
+    } catch {
+      return {};
+    }
+  }
+
+  /**
    * Reserves a login: within the start rate limit for this person and
    * Computer, and only when no other login for this runtime is running there.
    */
@@ -435,6 +494,7 @@ function machineStatusKeys(machineId: string): readonly string[] {
     `${INSTALLABLE_PREFIX}:${machineId}`,
     `${UPDATES_PREFIX}:${machineId}`,
     `${LAST_ACCOUNTS_PREFIX}:${machineId}`,
+    `${LAST_DEFINITE_STATUS_PREFIX}:${machineId}`,
   ];
 }
 

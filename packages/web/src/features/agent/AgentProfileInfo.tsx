@@ -12,6 +12,7 @@ import type { ServerRole } from "@botiverse/raft-shared";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { reasoningEffortDisplayLabel } from "../../utils/reasoningEffortOptions";
+import { deprecatedRuntimeWarningId } from "../../utils/runtimeCapabilityHint";
 import { RuntimeAccountUsageGateChip } from "../../components/machine/RuntimeAccountUsageChip";
 import { AgentRuntimeUsageRow } from "./AgentRuntimeUsageRow";
 import { useModelLabelCatalog } from "../../store/modelLabelCatalogStore";
@@ -27,8 +28,7 @@ import { useAuthStore } from "../../store/authStore";
 import { useProfileStore } from "../../store/profileStore";
 import { useThreadStore } from "../../store/threadStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
-import { hydrateRuntimeConfigForm, isDisplayedFastModeFallback, resolveDisplayedFastMode, runtimeConfigApiUrl, runtimeConfigCommand, supportsRuntimeFastMode } from "../../utils/runtimeConfigForm";
-import { useAssistantPause } from "../../assistant/AssistantPaused";
+import { hydrateRuntimeConfigForm, isDisplayedFastModeFallback, isDisplayedReasoningEffortFallback, resolveDisplayedFastMode, resolveDisplayedReasoningEffort, runtimeConfigApiUrl, runtimeConfigCommand, supportsRuntimeFastMode } from "../../utils/runtimeConfigForm";
 import { canViewMachineRuntimeAccountUsage } from "../../utils/machineRuntimeUsageVisibility";
 import StatusDot from "../../components/ui/StatusDot";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
@@ -43,8 +43,10 @@ import { describeHostedRuntime, HostedRuntimeStatus } from "../../components/age
 import { AgentConnections } from "../../components/agent/AgentConnections";
 import { AgentHostedRuntimeUsage } from "../../components/agent/AgentHostedRuntimeUsage";
 import { AgentHostedRuntimeModel } from "../../components/agent/AgentHostedRuntimeModel";
+import { ModelVendorIcon } from "../../components/icons/RuntimeBrandIcon";
 import { EnvVarsSection } from "./EnvVarsSection";
 import { ExternalAgentConnectionCard } from "./ExternalAgentConnectionCard";
+import { ExternalAgentCardOriginRow } from "./ExternalAgentCardOriginRow";
 import { InfoRow } from "./InfoRow";
 import { ManagedByAppValue } from "./ManagedAppIdentity";
 import { AgentModelLimitsWarning } from "./AgentModelLimitsWarning";
@@ -145,8 +147,16 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
   const currentRuntimeModelLabel = currentRuntimeModelPresentation.kind === "pending"
     ? formatMessage({ id: "common.loading" })
     : currentRuntimeModelPresentation.label;
-  // The Reasoning row's value, as the Members list and hover card write it; null where the runtime takes no effort.
-  const reasoningLabel = reasoningEffortDisplayLabel(currentRuntimeConfig, formatMessage);
+  // The Reasoning row's value, showing the live applied effort when reported; null where the runtime takes no effort.
+  const displayedReasoningEffort = resolveDisplayedReasoningEffort(currentRuntimeConfig, agentActivityState);
+  const reasoningLabel = reasoningEffortDisplayLabel(
+    { runtime: currentRuntimeConfig.runtime, reasoningEffort: displayedReasoningEffort },
+    formatMessage,
+  );
+  const reasoningFallback = isDisplayedReasoningEffortFallback(currentRuntimeConfig, agentActivityState);
+  const configuredReasoningLabel = reasoningFallback
+    ? reasoningEffortDisplayLabel(currentRuntimeConfig, formatMessage)
+    : null;
   const visibleDescription = agent.managedByAppInstallId
     ? (agent.managedByApp ? agent.managedByApp.description : agent.description)
     : agent.description;
@@ -233,8 +243,6 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
   // Hosted runtime (antiproton): the provisioning record replaces the manual setup steps.
   const hostedRuntime = externalStatus?.hostedRuntime ?? agent.hostedRuntime ?? null;
   const hostedRuntimeInProgress = hostedRuntime ? describeHostedRuntime(hostedRuntime).inProgress : false;
-  // A paused assistant's runtime reads Paused, not Running (#10654).
-  const hostedRuntimePaused = useAssistantPause(agent.id) !== null;
   useEffect(() => {
     if (!isExternalAgent || !canManageAgent || !hostedRuntimeInProgress) return;
     let canceled = false;
@@ -405,7 +413,7 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                     {formatMessage({ id: externalStatus?.setupState === "connected" ? "machine.detail.connected" : "agent.detail.waitingForLogin" })}
                   </Badge>
                 </div>
-                <HostedRuntimeStatus summary={hostedRuntime} onRetry={handleRetryHostedRuntime} paused={hostedRuntimePaused} />
+                <HostedRuntimeStatus summary={hostedRuntime} onRetry={handleRetryHostedRuntime} />
               </Card>
             </>
           ) : externalStatus ? (
@@ -568,6 +576,8 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                 )}
               </InfoRow>
               </>)}
+              {/* Made from an agent's card: who confirmed, proposed and runs it. */}
+              <ExternalAgentCardOriginRow key={agent.id} agent={agent} />
               {/* App-bot identity — the owning app IS this bot's identity:
                   logo + name + badge, not runtime/person metadata. */}
               {agent.managedByAppInstallId && (
@@ -630,15 +640,26 @@ export function AgentProfileInfo({ agent, canManageAgent, canChangeAgentRole, on
                   {/* A retired runtime no longer runs: the status chip says so, with Change runtime. */}
                   {currentRuntimeDeprecated && !isRuntimeRetired(currentRuntimeConfig.runtime) && (
                     <Banner intent="warning" density="sm" className="col-span-full my-1">
-                      {formatMessage({ id: "agent.detail.deprecatedRuntimeWarning" })}
+                      {formatMessage({ id: deprecatedRuntimeWarningId(currentRuntimeConfig.runtime) })}
                     </Banner>
                   )}
                   <InfoRow label={formatMessage({ id: "agent.runtimeConfig.model" })}>
-                    <span className="min-w-0 break-all font-mono">{currentRuntimeModelLabel}</span>
+                    <span className="inline-flex min-w-0 items-center gap-1.5 break-all font-mono">
+                      <ModelVendorIcon modelId={currentRuntimeModel} label={currentRuntimeModelLabel} className="size-3.5 text-foreground-muted" />
+                      <span>{currentRuntimeModelLabel}</span>
+                    </span>
                   </InfoRow>
                   {reasoningLabel !== null && (
                     <InfoRow label={formatMessage({ id: "agent.runtimeConfig.reasoning" })}>
                       <span>{reasoningLabel}</span>
+                      {reasoningFallback && configuredReasoningLabel && (
+                        <Text.Sans size="caption" variant="muted" className="mt-1">
+                          {helperText(
+                            formatMessage({ id: "agent.runtimeConfig.reasoningFallbackHint" }, { requested: configuredReasoningLabel }),
+                            { why: "consequence", about: "reasoning effort" },
+                          )}
+                        </Text.Sans>
+                      )}
                     </InfoRow>
                   )}
                   {supportsRuntimeFastMode(currentRuntimeConfig.runtime) && (

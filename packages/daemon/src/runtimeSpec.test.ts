@@ -218,3 +218,25 @@ test("task #113: Codex codexAccess is part of runtime_config: a change drifts (t
   assert.deepEqual(drift(codex("inherit"), codex()), ["runtime_config"]);
   assert.deepEqual(drift(codex("auto"), codex("auto")), []);
 });
+
+test("Bottega's context size is part of runtime_config: a change drifts (applied at the next start), bottega's default keeps the old hash", () => {
+  const bottega = (context?: number) => config({
+    runtime: "bottega",
+    model: "deepseek/deepseek-v4-pro",
+    runtimeConfig: {
+      version: RUNTIME_CONFIG_VERSION,
+      runtime: "bottega",
+      provider: { kind: "preset", providerId: "deepseek", apiKey: "k" },
+      model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+      mode: { kind: "default" },
+      ...(context !== undefined ? { context } : {}),
+    } as AgentConfig["runtimeConfig"],
+  });
+  const before = runtimeSpecOf(bottega());
+  assert.equal(before.hashes.runtime_config, runtimeSpecOf(bottega(undefined)).hashes.runtime_config);
+  assert.deepEqual(drift(bottega(), bottega(65_536)), ["runtime_config"]);
+  assert.deepEqual(drift(bottega(65_536), bottega(131_072)), ["runtime_config"]);
+  assert.deepEqual(drift(bottega(131_072), bottega()), ["runtime_config"]);
+  assert.deepEqual(drift(bottega(65_536), bottega(65_536)), []);
+  assert.equal(sessionDropReason(runtimeSpecOf(bottega()), runtimeSpecOf(bottega(65_536))), null, "the session is kept");
+});

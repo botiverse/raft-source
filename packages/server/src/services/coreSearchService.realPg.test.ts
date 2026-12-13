@@ -106,7 +106,7 @@ test(
 
       const report: string[] = [];
       for (const group of ["channels", "people"] as const) {
-        for (const q of ["s", "design", "growth-1", "nothing-matches"]) {
+        for (const q of ["s", "design", "growth-1", "dsgn", "nothing-matches"]) {
           const times: number[] = [];
           let total = 0;
           for (let run = 0; run < RUNS; run += 1) {
@@ -123,14 +123,16 @@ test(
           assert.ok(p95 < P95_TARGET_MS, `${group} q=${q}: p95 ${p95.toFixed(1)} ms`);
         }
       }
-      // The plans the match queries get (the server-scoped indexes, not a sequential scan of the table).
+      // The plans the candidate reads get (the server-scoped indexes, not a
+      // sequential scan of the table), and the ILIKE fallback's past the row cap.
       const plans: string[] = [];
       const planClient = new pg.Client({ connectionString: url.toString() });
       await planClient.connect();
       for (const statement of [
+        `EXPLAIN SELECT id, name, description FROM channels WHERE server_id = $1 AND type IN ('channel', 'private', 'joint') AND deleted_at IS NULL LIMIT 5001`,
+        `EXPLAIN SELECT person.id, person.name, person.display_name, person.description FROM server_members sm CROSS JOIN LATERAL (SELECT u.id, u.name, u.display_name, u.description, u.retired_at FROM users u WHERE u.id = sm.user_id OFFSET 0) person WHERE sm.server_id = $1 AND person.retired_at IS NULL LIMIT 5001`,
+        `EXPLAIN SELECT id, name, display_name, description FROM agents WHERE server_id = $1 AND deleted_at IS NULL LIMIT 5001`,
         `EXPLAIN SELECT id FROM channels WHERE server_id = $1 AND type IN ('channel', 'private', 'joint') AND deleted_at IS NULL AND (name ILIKE '%design%' OR description ILIKE '%design%')`,
-        `EXPLAIN SELECT person.id FROM server_members sm CROSS JOIN LATERAL (SELECT u.id, u.name, u.display_name, u.retired_at FROM users u WHERE u.id = sm.user_id OFFSET 0) person WHERE sm.server_id = $1 AND person.retired_at IS NULL AND (person.name ILIKE '%design%' OR person.display_name ILIKE '%design%')`,
-        `EXPLAIN SELECT id FROM agents WHERE server_id = $1 AND deleted_at IS NULL AND (name ILIKE '%design%' OR display_name ILIKE '%design%')`,
       ]) {
         const plan = await planClient.query(statement, [serverId]);
         plans.push(plan.rows.map((row: Record<string, string>) => row["QUERY PLAN"]).join("\n"));

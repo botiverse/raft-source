@@ -248,6 +248,25 @@ export const NON_BUILTIN_RUNTIME_MODELS: Record<string, RuntimeModelInfo[]> = {
       verified: "suggestion_only",
     },
   ],
+  // Bottega (OAR-only, flag-gated): live models come from the Computer's
+  // `bottega models --json` (OAR listModels, `provider/model`, each with its
+  // own levels). "default" passes no model, so bottega starts on its own
+  // configured route; no bundled models, as for Pi.
+  bottega: [
+    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
+  ],
+  // Meta Muse Code (OAR-only, flag-gated behind agent_runtime_oar_muse): live
+  // models and effort levels come from the Computer's `muse serve` (`model/list`).
+  // "default" passes no model so Muse starts on its own configured default.
+  muse: [
+    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
+  ],
+  // Devin CLI (OAR-only, flag-gated behind agent_runtime_oar_devin): live
+  // models and optional effort levels come from the Computer's `devin acp`.
+  // "default" passes no model so Devin starts on its own configured default.
+  devin: [
+    { id: "default", label: "Configured Default / Auto", verified: "suggestion_only" },
+  ],
 };
 
 /** Static display label for a non-Built-in runtime model, or null when not listed. */

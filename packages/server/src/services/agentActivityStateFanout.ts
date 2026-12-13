@@ -46,6 +46,7 @@ interface AgentEntry {
   sentDeliveryHold: DeliveryHoldActivityDiagnostic | undefined;
   /** The live service tier the last send carried: a tier fallback or change is a change too. */
   sentServiceTier: string | undefined;
+  sentAppliedReasoningEffort: string | undefined;
   /** The running-Worker count the last send carried (0: none): only a count change is a change. */
   sentRunningWorkers: number;
   sentAt: number | null;
@@ -71,7 +72,7 @@ export class AgentActivityStateFanout {
     timestamp: number,
     serverSeq: number,
     machineId: string | null = null,
-    options: { dedupe?: boolean; deliveryHold?: DeliveryHoldActivityDiagnostic; serviceTier?: string; runningWorkers?: number } = {},
+    options: { dedupe?: boolean; deliveryHold?: DeliveryHoldActivityDiagnostic; serviceTier?: string; appliedReasoningEffort?: string; runningWorkers?: number } = {},
   ): void {
     const dedupe = options.dedupe ?? true;
     const latest: AgentActivityStatePayload = {
@@ -82,11 +83,12 @@ export class AgentActivityStateFanout {
       serverSeq,
       ...(options.deliveryHold ? { deliveryHold: options.deliveryHold } : {}),
       ...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
+      ...(options.appliedReasoningEffort ? { appliedReasoningEffort: options.appliedReasoningEffort } : {}),
       ...(options.runningWorkers && options.runningWorkers > 0 ? { runningWorkers: options.runningWorkers } : {}),
     };
     let entry = this.agents.get(agentId);
     if (!entry) {
-      entry = { room, machineId, latest, sentState: null, sentDeliveryHold: undefined, sentServiceTier: undefined, sentRunningWorkers: 0, sentAt: null, timer: null, dedupe };
+      entry = { room, machineId, latest, sentState: null, sentDeliveryHold: undefined, sentServiceTier: undefined, sentAppliedReasoningEffort: undefined, sentRunningWorkers: 0, sentAt: null, timer: null, dedupe };
       this.agents.set(agentId, entry);
     } else {
       entry.room = room;
@@ -136,6 +138,7 @@ export class AgentActivityStateFanout {
       && this.trustedSentState(entry) === entry.latest.state
       && sameDeliveryHold(entry.sentDeliveryHold, entry.latest.deliveryHold)
       && entry.sentServiceTier === entry.latest.serviceTier
+      && entry.sentAppliedReasoningEffort === entry.latest.appliedReasoningEffort
       && entry.sentRunningWorkers === (entry.latest.runningWorkers ?? 0);
   }
 
@@ -144,6 +147,7 @@ export class AgentActivityStateFanout {
     entry.sentState = entry.latest.state;
     entry.sentDeliveryHold = entry.latest.deliveryHold;
     entry.sentServiceTier = entry.latest.serviceTier;
+    entry.sentAppliedReasoningEffort = entry.latest.appliedReasoningEffort;
     entry.sentRunningWorkers = entry.latest.runningWorkers ?? 0;
     entry.sentAt = this.clock.now();
     this.send(entry.room, entry.latest);

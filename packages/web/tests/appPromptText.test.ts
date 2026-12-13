@@ -5,8 +5,6 @@ import assert from "node:assert/strict";
 import {
   appTextChangedCurrent,
   expectedTextRevisionBody,
-  isPromptTextReviewGoneError,
-  isPromptTextReviewStaleError,
   readClientPromptTextState,
   readInstallCardPromptText,
   readInstalledAppPromptTextState,
@@ -51,18 +49,16 @@ test("installed app: prompt_text { confirmed, current, confirmation_required }; 
   assert.equal(state.confirmationRequired, true);
 });
 
-test("developer/reviewer state: a self-built app needs confirmation when the local confirmed revision isn't current", () => {
+test("developer state: a self-built app needs confirmation when the local confirmed revision isn't current", () => {
   const state = readClientPromptTextState({
     current: apiRevision("rev-2"),
     pending: apiRevision("rev-3", { state: "pending_review" }),
     rejected: apiRevision("rev-1", { state: "rejected", reject_reason: "Too vague" }),
     local_confirmed_revision_id: "rev-1",
-    can_review: true,
   });
   assert.ok(state);
   assert.equal(state.pending?.state, "pending_review");
   assert.equal(state.rejected?.rejectReason, "Too vague");
-  assert.equal(state.canReview, true);
   assert.equal(state.localConfirmationRequired, true);
   assert.equal(readClientPromptTextState({ current: apiRevision("rev-2"), local_confirmed_revision_id: "rev-2" })?.localConfirmationRequired, false);
   assert.equal(readClientPromptTextState({ current: null, local_confirmed_revision_id: null })?.localConfirmationRequired, false);
@@ -96,9 +92,3 @@ test("a 409 APP_PERMISSIONS_CHANGED naming a different text revision carries the
   assert.ok(appTextChangedCurrent(new Error("network"), "rev-1") === null);
 });
 
-test("review errors: 409 PROMPT_TEXT_REVIEW_STALE is stale, 404 is gone", () => {
-  assert.equal(isPromptTextReviewStaleError({ response: { status: 409, data: { code: "PROMPT_TEXT_REVIEW_STALE" } } }), true);
-  assert.equal(isPromptTextReviewStaleError({ response: { status: 409, data: { code: "OTHER" } } }), false);
-  assert.equal(isPromptTextReviewGoneError({ response: { status: 404, data: {} } }), true);
-  assert.equal(isPromptTextReviewGoneError({ response: { status: 409, data: {} } }), false);
-});

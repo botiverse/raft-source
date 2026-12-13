@@ -6,7 +6,10 @@ import type { NavigateFunction } from "react-router-dom";
 import api from "../src/api/client";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
+import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
+import { useChannelStore } from "../src/store/channelStore";
+import { useMessageStore } from "../src/store/messageStore";
 import { resetServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
@@ -45,9 +48,14 @@ function setViewer(role: Server["role"]) {
   useServerStore.setState({ servers: [current], current, members: [], loading: false } as never);
 }
 
+const originalStores = { createChannel: useChannelStore.getState().createChannel, sendMessage: useMessageStore.getState().sendMessage, agents: useAgentStore.getState().agents };
+
 afterEach(() => {
   cleanup();
   Object.assign(api, originalApi);
+  useChannelStore.setState({ createChannel: originalStores.createChannel });
+  useMessageStore.setState({ sendMessage: originalStores.sendMessage });
+  useAgentStore.setState({ agents: originalStores.agents });
   forgetMarketplaceRecords();
   resetServerFeatureFlagsForTests();
 });
@@ -147,7 +155,7 @@ const installState = (approvalRequired: boolean) => ({
  * (Draft tool), a listed service (Notion) and one connected by its URL (Team
  * wiki). The server marks what waits for App managers only.
  */
-function serveApps({ manager = true, draftMaker = "user-1", serviceConnection }: { manager?: boolean; draftMaker?: string; serviceConnection?: string } = {}) {
+function serveApps({ manager = true, draftMaker = "user-1", serviceConnection, serviceReason }: { manager?: boolean; draftMaker?: string; serviceConnection?: string; serviceReason?: string | null } = {}) {
   const gets: string[] = [];
   const deletes: string[] = [];
   api.get = (async (url: string) => {
@@ -169,7 +177,13 @@ function serveApps({ manager = true, draftMaker = "user-1", serviceConnection }:
     if (url === "/mcp/apps") {
       const notion = serviceItem("notion", "Notion", "template");
       // What only App managers are sent; a test may send it to anyone.
-      return { data: { apps: [serviceConnection ? { ...notion, status: { ...notion.status, defaultConnectionStatus: serviceConnection } } : notion, serviceItem("wiki", "Team wiki", "url")] } };
+      const status = {
+        ...notion.status,
+        ...(serviceConnection ? { defaultConnectionStatus: serviceConnection } : {}),
+        // Every viewer's (#wg-apps-ux:#51).
+        ...(serviceReason !== undefined ? { reason: serviceReason } : {}),
+      };
+      return { data: { apps: [{ ...notion, status }, serviceItem("wiki", "Team wiki", "url")] } };
     }
     if (url === "/integrations/link-preview-consents") return { data: { allowed: [], declined: [] } };
     if (url === "/integrations/marketplace/figma/install/app-notifications") return { data: installState(true) };
@@ -225,7 +239,7 @@ function memberWikiView() {
 }
 
 // The address the page is at: every search it has had since the render, and a way to change it.
-const address: { searches: string[]; navigate: NavigateFunction | null } = { searches: [], navigate: null };
+const address: { searches: string[]; pathname: string; navigate: NavigateFunction | null } = { searches: [], pathname: "", navigate: null };
 
 function AddressProbe() {
   const location = useLocation();
@@ -236,6 +250,9 @@ function AddressProbe() {
   useEffect(() => {
     address.searches.push(location.search);
   }, [location.search]);
+  useEffect(() => {
+    address.pathname = location.pathname;
+  }, [location.pathname]);
   return null;
 }
 
@@ -281,11 +298,11 @@ async function loadedYours(): Promise<HTMLElement> {
 }
 
 async function pickOrigin(current: string, next: string) {
-  fireEvent.click(screen.getByRole("combobox", { name: `Source: ${current}` }));
+  fireEvent.click(screen.getByRole("combobox", { name: `Filter: ${current}` }));
   const option = await screen.findByRole("option", { name: next });
   fireEvent.pointerDown(option, { pointerType: "mouse" });
   fireEvent.click(option);
-  await waitFor(() => assert.ok(screen.getByRole("combobox", { name: `Source: ${next}` })));
+  await waitFor(() => assert.ok(screen.getByRole("combobox", { name: `Filter: ${next}` })));
 }
 
 test("the page opens on Yours; a link's old tab name opens the scope that holds its list now", async () => {
@@ -372,26 +389,26 @@ test("an App built here names its maker from the Server's people; one whose make
   assert.equal(within(within(membersYours).getByTestId("connected-app-item-draft")).getByTestId("app-card-source").textContent, "Built in-house");
 });
 
-test("the origin filter shows Source with its value and keeps the Apps from that origin; nothing left says which filter is on", async () => {
+test("the origin filter shows Filter with its value and keeps the Apps from that origin; nothing left says which filter is on", async () => {
   setViewer("owner");
   serveApps();
   renderApps();
   const yours = await loadedYours();
   await within(yours).findByText("Notion");
   // One filter on Yours: its Source, no Category.
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: All");
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Filter: All");
   assert.ok(screen.queryByTestId("connected-apps-category-filter") === null);
   assert.ok(screen.queryByTestId("apps-filter-clear-all") === null);
 
-  await pickOrigin("All", "Built in-house");
+  await pickOrigin("All", "Internal");
   assert.deepEqual(cardIds(yours), ["deploys", "draft"]);
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: Built in-house");
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Filter: Internal");
   assert.ok(screen.getByTestId("apps-filter-origin").hasAttribute("data-has-value"));
-  await pickOrigin("Built in-house", "Shared");
+  await pickOrigin("Internal", "Shared with you");
   assert.deepEqual(cardIds(yours), ["ledger"]);
-  await pickOrigin("Shared", "Custom MCP");
+  await pickOrigin("Shared with you", "Added by URL");
   assert.deepEqual(cardIds(yours), ["wiki"]);
-  await pickOrigin("Custom MCP", "Marketplace");
+  await pickOrigin("Added by URL", "From marketplace");
   assert.deepEqual(cardIds(yours), ["figma", "tracker", "notion"]);
   // The scope's count is the whole list, not the filtered one.
   assert.equal(screen.getByTestId("connected-apps-tab-yours-count").textContent, "7");
@@ -400,11 +417,11 @@ test("the origin filter shows Source with its value and keeps the Apps from that
   fireEvent.change(screen.getByRole("searchbox", { name: "Search connected apps" }), { target: { value: "ledger" } });
   const noMatch = await screen.findByTestId("apps-no-match");
   assert.ok(within(noMatch).getByText("No apps match this view"));
-  assert.ok(noMatch.textContent?.includes("“ledger”") && noMatch.textContent.includes("Marketplace"), noMatch.textContent ?? "");
+  assert.ok(noMatch.textContent?.includes("“ledger”") && noMatch.textContent.includes("From marketplace"), noMatch.textContent ?? "");
   assert.ok(within(yours).queryByTestId("connected-apps-yours-collection") === null);
   fireEvent.click(within(noMatch).getByTestId("apps-no-match-clear-all"));
   await waitFor(() => assert.equal(cardIds(yours).length, 7));
-  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Source: All");
+  assert.equal(screen.getByTestId("apps-filter-origin").textContent, "Filter: All");
 
   // Discover has its own filter, its Category, and not this one.
   fireEvent.click(screen.getByTestId("connected-apps-tab-discover"));
@@ -438,7 +455,8 @@ test("a member reads Yours: no Add, no state button, and only what a member coul
   renderApps();
   const yours = await loadedYours();
   await within(yours).findByText("Notion");
-  assert.ok(screen.getByTestId("apps-admin-only-note"));
+  // No line about who changes the Apps (v33 A1 m-yours), and no Add.
+  assert.ok(screen.queryByTestId("apps-admin-only-note") === null);
   assert.ok(screen.queryByTestId("register-app-menu-trigger") === null);
   assert.ok(screen.queryByRole("button", { name: "Add app" }) === null);
   // Yours alone: a member has no Discover (R15), so there is no scope to switch.
@@ -491,7 +509,9 @@ test("with MCP App accounts on, a member's connected-service card opens its read
   assert.ok(screen.queryByTestId("mcp-app-editor") === null);
   assert.ok(await within(detail).findByTestId("mcp-member-accounts"));
   assert.ok(within(detail).queryByTestId("mcp-app-tabs") === null);
-  assert.ok(within(detail).getByText("Your agents"));
+  // A member with no agents of their own has no empty "Your agents" section (accounts-07).
+  assert.ok(within(detail).getByTestId("mcp-member-accounts-intro"));
+  assert.ok(within(detail).queryByText("Your agents") === null);
   // Nothing an admin manages: no Edit, who can use it, Sharing or Remove.
   for (const absent of ["mcp-app-edit", "mcp-app-save", "agent-access-card", "mcp-app-tab-sharing", "connected-app-publish-request-card", "mcp-accounts", "mcp-members-can-connect", "mcp-app-delete-card"]) {
     assert.ok(within(detail).queryByTestId(absent) === null, absent);
@@ -499,14 +519,14 @@ test("with MCP App accounts on, a member's connected-service card opens its read
   assert.ok(gets.includes("/mcp/apps/wiki"));
 });
 
-test("a connected service's connection state shows to App managers only, also when the read carries it for a member", async () => {
+test("on an older server (no reason), a connected service's connection state shows to App managers only, also when the read carries it for a member", async () => {
   setViewer("owner");
   serveApps({ serviceConnection: "expired" });
   renderApps();
   const yours = await loadedYours();
   await within(yours).findByText("Notion");
   const notion = within(yours).getByTestId("connected-app-item-notion");
-  assert.equal(notion.getAttribute("data-state"), "signInExpired");
+  assert.equal(notion.getAttribute("data-state"), "sign_in_expired");
   assert.ok(within(notion).getByTestId("app-card-status"));
   assert.deepEqual(cardIds(yours).slice(0, 2), ["figma", "notion"]);
 
@@ -522,6 +542,44 @@ test("a connected service's connection state shows to App managers only, also wh
   assert.ok(within(membersYours).queryByTestId("app-card-status") === null);
   assert.ok(within(membersYours).queryByTestId("app-card-action") === null);
   assert.deepEqual(cardIds(membersYours), ["tracker", "figma", "ledger", "deploys", "notion", "wiki", "draft"]);
+});
+
+test("a connected service's reason shows to every viewer; its step is an App manager's, and opens its details", async () => {
+  setViewer("owner");
+  const { gets } = serveApps({ serviceReason: "sign_in_expired" });
+  renderApps();
+  const yours = await loadedYours();
+  await within(yours).findByText("Notion");
+  const notion = within(yours).getByTestId("connected-app-item-notion");
+  assert.equal(notion.getAttribute("data-state"), "sign_in_expired");
+  assert.equal(within(notion).getByTestId("app-card-status").textContent, "Sign-in expired");
+  assert.equal(within(notion).getByTestId("app-card-attention-dot").getAttribute("data-mark"), "warning");
+  fireEvent.click(within(notion).getByRole("button", { name: "Sign in again Notion" }));
+  await waitFor(() => assert.ok(gets.includes("/mcp/apps/notion")));
+
+  // A member reads the same reason, with no button (the list doesn't say whether they may use their own account)
+  // and a grey mark; it still comes first.
+  cleanup();
+  forgetMarketplaceRecords();
+  setViewer("member");
+  serveApps({ manager: false, serviceReason: "sign_in_expired" });
+  renderApps();
+  const membersYours = await loadedYours();
+  await within(membersYours).findByText("Notion");
+  const membersNotion = within(membersYours).getByTestId("connected-app-item-notion");
+  assert.equal(within(membersNotion).getByTestId("app-card-status").textContent, "Sign-in expired · Waiting for an admin to sign in again");
+  assert.ok(within(membersNotion).queryByTestId("app-card-action") === null);
+  assert.equal(within(membersNotion).getByTestId("app-card-attention-dot").getAttribute("data-mark"), "muted");
+  assert.equal(cardIds(membersYours)[0], "notion");
+
+  // A reason this page has no words for reads as none.
+  cleanup();
+  forgetMarketplaceRecords();
+  serveApps({ manager: false, serviceReason: "quota_exceeded" });
+  renderApps();
+  const unknown = await loadedYours();
+  await within(unknown).findByText("Notion");
+  assert.equal(within(unknown).getByTestId("connected-app-item-notion").getAttribute("data-state"), "normal");
 });
 
 test("another Server's App: the card opens its detail, where its homepage, its bot, and Uninstall are", async () => {
@@ -574,9 +632,9 @@ test("an App built here: its installed detail has its editor on tabs, or the car
   assert.ok(await screen.findByTestId("connected-app-own-tabs"));
   assert.ok(screen.queryByTestId("connected-app-installed-edit") === null);
   assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null);
-  // Share links and Delete are on Sharing, the client secret on Login & permissions; no editor dialog opens.
+  // Who can install it (its share links) and Delete are on Sharing, the client secret on Sign-in and permissions; no editor dialog opens.
   const sharing = await openOwnAppTab("sharing");
-  assert.ok(await within(sharing).findByTestId("connected-app-private-share-card"));
+  assert.ok(await within(sharing).findByTestId("own-app-who-can-install"));
   assert.ok(within(sharing).getByTestId("connected-app-delete-card"));
   const access = await openOwnAppTab("access");
   assert.ok(within(access).getByTestId("connected-app-regenerate-secret-button"));
@@ -602,15 +660,198 @@ test("a connected service: the card opens its details in the side panel for an A
   assert.ok(screen.queryByTestId("mcp-app-editor") === null);
 });
 
-test("Add keeps its menu and its two flows", async () => {
+test("Add app lists the ways to add an App, each with what it is; Build your own replaces the developer form", async () => {
   setViewer("owner");
   serveApps();
   renderApps();
   await loadedYours();
   assert.equal(screen.getByTestId("register-app-menu-trigger").textContent, "Add app");
-  await chooseRegisterAppMenuItem("own-service");
-  const editor = await screen.findByTestId("connected-app-editor");
-  assert.ok(within(editor).getByText("Create Raft app"));
+  const trigger = screen.getByTestId("register-app-menu-trigger");
+  await act(async () => {
+    trigger.focus();
+    fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  });
+  const menu = await screen.findByTestId("register-app-menu");
+  // v33 A3 add-menu with v7 part 5 E1's Build your own (#wg-apps-ux:#54): four ways, the MCP URL one last under a
+  // line. No developer form (cindyz, AppFather).
+  assert.deepEqual(within(menu).getAllByRole("menuitem").map((item) => item.textContent), [
+    "Explore appsBrowse what other teams use",
+    "Install from a share linkAn app another server shared with you",
+    "Build your ownDescribe it and an agent builds it",
+    "Connect with an MCP URLAdvanced",
+  ]);
+  assert.equal(within(menu).getAllByRole("separator").length, 1);
+  fireEvent.keyDown(menu, { key: "Escape" });
+});
+
+const BUILDER = { id: "agent-builder", name: "builder", displayName: "Builder", avatarUrl: null, description: null, status: "active", serverRole: "member", deletedAt: null, inMemberLists: true, assistantOwnerUserId: null };
+const SCOUT = { ...BUILDER, id: "agent-scout", name: "scout", displayName: "Scout" };
+// Not offered: someone's personal assistant, a deleted agent and an App's own bot.
+const NOT_BUILDERS = [
+  { ...BUILDER, id: "agent-pa", name: "pa", displayName: "Assistant", assistantOwnerUserId: "user-1" },
+  { ...BUILDER, id: "agent-gone", name: "gone", displayName: "Gone", deletedAt: "2026-10-01T00:00:00.000Z" },
+  { ...BUILDER, id: "agent-appbot", name: "tracker", displayName: "Tracker bot", managedByAppInstallId: "tracker-install" },
+];
+
+/**
+ * Build your own's writes: `createChannel` answers each name with `answers` in turn (an error object is thrown),
+ * `sendMessage` with `posted` (an error object is thrown). Both record what they were called with.
+ */
+function serveBuild({ agents = [BUILDER, SCOUT, ...NOT_BUILDERS], answers = [], posted = [] }: { agents?: unknown[]; answers?: unknown[]; posted?: unknown[] } = {}) {
+  const creates: { name: string; description?: string; opts: unknown }[] = [];
+  const sends: { channelId: string; content: string; mentions: unknown }[] = [];
+  useAgentStore.setState({ agents, agentActivities: {}, loading: false, loadAgents: async () => {} } as never);
+  useChannelStore.setState({
+    createChannel: (async (name: string, description?: string, opts?: unknown) => {
+      creates.push({ name, description, opts });
+      const answer = answers[creates.length - 1];
+      if (answer instanceof Error || (answer && typeof answer === "object" && "response" in answer)) throw answer;
+      return { id: `channel-${creates.length}`, name };
+    }) as never,
+  });
+  useMessageStore.setState({
+    sendMessage: (async (channelId: string, content: string, _a?: unknown, _b?: unknown, _c?: unknown, _d?: unknown, mentions?: unknown) => {
+      sends.push({ channelId, content, mentions });
+      const answer = posted[sends.length - 1];
+      if (answer) throw answer;
+      return { messageId: `message-${sends.length}`, pendingMentionActions: [], unresolvedMentionHandles: [], deliveryWarnings: [] };
+    }) as never,
+  });
+  return { creates, sends };
+}
+
+async function openBuild(): Promise<HTMLElement> {
+  await chooseRegisterAppMenuItem("build");
+  return screen.findByTestId("apps-build-dialog");
+}
+
+async function pickBuilder(dialog: HTMLElement, id: string) {
+  fireEvent.click(within(dialog).getByTestId("apps-build-agent"));
+  const option = await screen.findByTestId(`apps-build-agent-${id}`);
+  fireEvent.pointerDown(option, { pointerType: "mouse" });
+  fireEvent.click(option);
+  await waitFor(() => assert.ok(within(dialog).getByTestId("apps-build-start").textContent?.startsWith("Start with")));
+}
+
+const startButton = (dialog: HTMLElement) => within(dialog).getByTestId("apps-build-start") as HTMLButtonElement;
+
+test("Add › Build your own: Start waits for what and who; it makes the private #build- channel with the agent, posts the request @mentioning it and opens the channel", async () => {
+  setViewer("owner");
+  serveApps();
+  const { creates, sends } = serveBuild();
+  renderApps();
+  await loadedYours();
+  const dialog = await openBuild();
+  assert.ok(within(dialog).getByText("Build your own app"));
+  assert.ok(screen.queryByTestId("connected-app-editor") === null, "no developer form");
+  assert.ok(within(dialog).queryByText("Set it up yourself") === null, "no link to the developer form");
+  assert.ok(within(dialog).getByText("Only this server can use it. You can share it later."));
+  assert.ok(within(dialog).getByText("The agent may change these while it builds. You approve the result once."));
+  assert.equal(startButton(dialog).textContent, "Start");
+  assert.ok(startButton(dialog).disabled, "Start is off with nothing filled");
+  fireEvent.change(within(dialog).getByTestId("apps-build-description"), { target: { value: "Deploy status for the team" } });
+  assert.ok(startButton(dialog).disabled, "Start is off until an agent is picked");
+  // Only the server's agents that can build are offered.
+  fireEvent.click(within(dialog).getByTestId("apps-build-agent"));
+  for (const id of ["agent-builder", "agent-scout"]) assert.ok(await screen.findByTestId(`apps-build-agent-${id}`));
+  for (const agent of NOT_BUILDERS) assert.ok(screen.queryByTestId(`apps-build-agent-${agent.id}`) === null, `${agent.id} is offered`);
+  const builder = screen.getByTestId("apps-build-agent-agent-builder");
+  fireEvent.pointerDown(builder, { pointerType: "mouse" });
+  fireEvent.click(builder);
+  await waitFor(() => assert.equal(startButton(dialog).textContent, "Start with Builder"));
+  assert.equal(startButton(dialog).textContent, "Start with Builder");
+  assert.ok(within(dialog).getByText("Builder may change these while it builds. You approve the result once."));
+  assert.ok(!startButton(dialog).disabled);
+  fireEvent.click(startButton(dialog));
+  await waitFor(() => assert.equal(address.pathname, "/s/launch/channel/channel-1"));
+  assert.deepEqual(creates, [{ name: "build-deploy-status-team", description: "Deploy status for the team", opts: { visibility: "private", agentIds: ["agent-builder"] } }]);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].channelId, "channel-1");
+  assert.ok(sends[0].content.startsWith("@builder please build a Raft App for this server: Deploy status for the team"), sends[0].content);
+  assert.match(sends[0].content, /Capabilities to start with: people sign in with Raft; agents can use it; it shows previews of its links\./u);
+  assert.match(sends[0].content, /prepare its registration with `raft integration app prepare` so I can approve it\.$/u);
+  assert.deepEqual(sends[0].mentions, [{ type: "agent", id: "agent-builder", name: "builder" }]);
+  await waitFor(() => assert.ok(screen.queryByTestId("apps-build-dialog") === null));
+});
+
+test("Add › Build your own: a taken name moves to -2; an agent that can't join, or a request that didn't post, says so and stays", async () => {
+  setViewer("owner");
+  serveApps();
+  const taken = { response: { status: 409, data: { error: 'Channel name "build-deploy-status" is already taken' } } };
+  const cantJoin = { response: { status: 400, data: { code: "agent_not_in_server", error: "Agent not found in this server" } } };
+  const { creates, sends } = serveBuild({ answers: [taken, cantJoin, undefined], posted: [{ response: { status: 500 } }] });
+  renderApps();
+  await loadedYours();
+  const dialog = await openBuild();
+  fireEvent.change(within(dialog).getByTestId("apps-build-description"), { target: { value: "Deploy status" } });
+  // Untick "Agents can use it"; tick "Posts cards with buttons in chat".
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Agents can use it" }));
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Posts cards with buttons in chat" }));
+  await pickBuilder(dialog, "agent-scout");
+  fireEvent.click(startButton(dialog));
+  // build-deploy-status was taken, so build-deploy-status-2; Scout can't join it.
+  const refused = await within(dialog).findByTestId("apps-build-error");
+  assert.equal(refused.textContent, "Scout can't be added to a channel on this server. Choose another agent.");
+  assert.deepEqual(creates.map((create) => create.name), ["build-deploy-status", "build-deploy-status-2"]);
+  assert.equal(sends.length, 0);
+  // Another agent: the channel is made, the request fails to post; Start posts it there again, no second channel.
+  await pickBuilder(dialog, "agent-builder");
+  await waitFor(() => assert.ok(within(dialog).queryByTestId("apps-build-error") === null));
+  fireEvent.click(startButton(dialog));
+  const notPosted = await within(dialog).findByTestId("apps-build-error");
+  assert.equal(notPosted.textContent, "#build-deploy-status was created, but the request wasn't posted. Start posts it there again.");
+  assert.match(sends[0].content, /Capabilities to start with: people sign in with Raft; it posts cards with buttons in chat; it shows previews of its links\./u);
+  fireEvent.click(startButton(dialog));
+  await waitFor(() => assert.equal(address.pathname, "/s/launch/channel/channel-3"));
+  assert.equal(creates.length, 3);
+  assert.deepEqual(sends.map((send) => send.channelId), ["channel-3", "channel-3"]);
+});
+
+test("Add › Build your own on a server with no agents says so, and Start stays off", async () => {
+  setViewer("owner");
+  serveApps();
+  serveBuild({ agents: NOT_BUILDERS });
+  renderApps();
+  await loadedYours();
+  const dialog = await openBuild();
+  assert.equal(within(dialog).getByTestId("apps-build-no-agents").textContent, "There are no agents on this server yet. Add one in Agents, then come back.");
+  fireEvent.change(within(dialog).getByTestId("apps-build-description"), { target: { value: "Deploy status" } });
+  assert.ok(startButton(dialog).disabled);
+});
+
+test("Add › Explore apps opens Discover", async () => {
+  setViewer("owner");
+  serveApps();
+  renderApps();
+  await loadedYours();
+  await chooseRegisterAppMenuItem("explore");
+  assert.ok(await screen.findByTestId("connected-apps-marketplace-tab"));
+  assert.equal(shownScope(), "discover");
+});
+
+test("Add › Install from a share link takes the pasted link to its page; anything else says so and stays", async () => {
+  setViewer("owner");
+  serveApps();
+  renderApps();
+  await loadedYours();
+  await chooseRegisterAppMenuItem("share-link");
+  const dialog = await screen.findByTestId("apps-share-link-dialog");
+  assert.ok(within(dialog).getByText("Paste the link the app's maker sent you."));
+  const input = within(dialog).getByTestId("apps-share-link-input");
+  // Focus starts in the field: the dialog is for pasting the link.
+  await waitFor(() => assert.ok(document.activeElement === input, "focus starts in the share-link field"));
+  const next = within(dialog).getByTestId("apps-share-link-continue");
+  assert.ok((next as HTMLButtonElement).disabled);
+  fireEvent.change(input, { target: { value: "https://example.com/s/launch/apps" } });
+  fireEvent.click(next);
+  assert.ok(await within(dialog).findByTestId("apps-share-link-invalid"));
+  assert.ok(screen.getByTestId("apps-share-link-dialog"));
+  // A link made on another Raft address works the same: only its token is read.
+  fireEvent.change(input, { target: { value: "  https://raft.example/integration-invites/tok%20en-1  " } });
+  assert.ok(within(dialog).queryByTestId("apps-share-link-invalid") === null);
+  fireEvent.click(next);
+  await waitFor(() => assert.equal(address.pathname, "/integration-invites/tok%20en-1"));
+  await waitFor(() => assert.ok(screen.queryByTestId("apps-share-link-dialog") === null));
 });
 
 test("the links that open an installed App's detail still do, on Yours", async () => {

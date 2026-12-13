@@ -1,3 +1,4 @@
+import { requestBadgeSnapshot } from "../services/notifications/badgeEvents";
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
@@ -12,6 +13,7 @@ import { ChannelConversionInProgressError } from "../services/channelConversionF
 import { ChannelConversionError, ChannelConversionUploadsInFlightError } from "../services/channelConversionService";
 import { JointChannelLimitError } from "../services/jointChannelLimitService";
 import { createServerAsOwner, ServerCreateInputError } from "../services/serverCreateService";
+import { refuse } from "../lib/refusal";
 import { DeploymentUserLimitError } from "../services/deploymentUserLimit";
 import { recordServerCreated } from "../services/onboardingProductEvents";
 import { likelyBotUserAgent, recordExternalInviteLinkOpened, recordExternalInvitePageViewed } from "../services/externalInviteProductEvents";
@@ -327,6 +329,7 @@ externalInviteRouter.post("/:token/accept-as-guest", requireAuth, requireVerifie
       // A Guest is outside #all and onboarding: no onboarding triggers here.
       const io = req.app.get("io") as SocketServer | undefined;
       io?.to(`server:${accepted.serverId}`).emit("server:member-added", { serverId: accepted.serverId, userId: req.userId! });
+      requestBadgeSnapshot(req.userId, "membership", io);
       io?.to(`server:${accepted.serverId}`).emit("channel:members-updated", { channelId: accepted.channelId });
       await announceGuestJoined(req, accepted.channelId, req.userId!).catch((err: unknown) => {
         console.error("[ExternalInvites] failed to post the guest-joined system message:", { channelId: accepted.channelId, err });
@@ -395,7 +398,8 @@ externalInviteRouter.post("/:token/connect-new-server", requireAuth, requireVeri
   } catch (err) {
     if (err instanceof ServerCreateInputError) {
       recordConnectFinished(req, [{ path: "new_server", outcome: refusedOutcome("invalid_input"), multi: false, server: null, host: { inviteToken: String(req.params.token) } }]);
-      res.status(err.status).json({ error: err.message });
+      if (err.code) refuse(res, err.status, { code: err.code, error: err.message });
+      else res.status(err.status).json({ error: err.message });
       return;
     }
     const refused = err instanceof externalInviteConnectService.NewServerNotConnectedError;

@@ -3,7 +3,7 @@ import api from "../src/api/client";
 import ImageLightbox from "../src/components/ImageLightbox";
 import { FileViewerHeader } from "../src/components/FileViewerShell";
 import { DocumentAttachmentPreviewModal } from "../src/components/message/attachmentPreviewSurfaces";
-import type { PreviewCommentsContext } from "../src/components/message/attachmentPreviewSurfaces";
+import type { PreviewCommentsContext } from "../src/components/message/attachmentPreviewChrome";
 import type { DocumentAttachmentPreview } from "../src/components/message/attachmentPreview";
 import type { AttachmentComment } from "../src/components/message/useAttachmentComments";
 import { useImageLightboxStore } from "../src/store/imageLightboxStore";

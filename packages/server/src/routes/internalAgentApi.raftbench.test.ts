@@ -2,7 +2,7 @@ import { expect } from "vitest";
 import { eq } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { createApiTest } from "../test/integration/apiTest";
-import { agentRuntimeProvisions, agentScopes, agents, channels, featureFlags, messages, raftbenchConfigs, raftbenchLatestRuns, raftbenchServiceAgents, serverAgentMembers, serverMembers, servers } from "../db/schema";
+import { agentCredentials, agentRuntimeProvisions, agentScopes, agents, channels, featureFlags, messages, raftbenchConfigs, raftbenchLatestRuns, raftbenchServiceAgents, serverAgentMembers, serverMembers, servers } from "../db/schema";
 import { updateAgentScopes } from "../services/agentScopesService";
 import { advanceServer } from "../raftbench/controls";
 import { mintAgentCredential } from "../services/agentCredentialService";
@@ -28,11 +28,20 @@ test("RaftBench credential is staging-bound, read-only, run-bound and idempotent
   await db.insert(messages).values(Array.from({ length: 101 }, (_, index) => ({ channelId: channel.id, senderId: owner.id, senderType: "user" as const, content: `Synthetic normal progress ${index}`, createdAt: new Date("2026-10-17T12:01:00Z") })));
   await db.insert(raftbenchConfigs).values({ serverId, configuredByUserId: administrator.id, enabled: true, agentId: agent.id, channelIds: [channel.id], revision: 1 });
   const [run] = await db.insert(raftbenchLatestRuns).values({ serverId, agentId: agent.id, revision: 1, status: "queued", from: new Date("2026-10-17T00:00:00Z"), to: new Date("2026-10-18T00:00:00Z") }).returning();
-  const credential = await mintAgentCredential({ agentId: agent.id, scopes: ["read", "raftbench"], name: "Synthetic analysis", issuedVia: "human", createdByUserId: owner.id });
+  // A `raftbench` key for an agent that isn't a registered service agent can no
+  // longer be issued (#o11y-alerts:#11). These stand for keys issued before
+  // that, which still exist (production had five); the auth layer must keep
+  // confining them.
+  const issuedBeforeScopeCheck = async (agentId: string, scopes: string[], name: string) => {
+    const minted = await mintAgentCredential({ agentId, scopes: ["read"], name, issuedVia: "human", createdByUserId: owner.id });
+    await db.update(agentCredentials).set({ scopes }).where(eq(agentCredentials.id, minted.credentialId));
+    return minted;
+  };
+  const credential = await issuedBeforeScopeCheck(agent.id, ["raftbench", "read"], "Synthetic analysis");
   const unlistedId = randomUUID();
   await db.insert(servers).values({ id: unlistedId, ownerId: owner.id, name: "Unlisted synthetic", slug: `unlisted-${unlistedId.slice(0, 8)}` });
   const [unlistedAgent] = await db.insert(agents).values({ serverId: unlistedId, name: "UnlistedService", runtime: "external" }).returning();
-  const unlistedKey = await mintAgentCredential({ agentId: unlistedAgent.id, scopes: ["raftbench"], name: "Unlisted synthetic", issuedVia: "human", createdByUserId: owner.id });
+  const unlistedKey = await issuedBeforeScopeCheck(unlistedAgent.id, ["raftbench"], "Unlisted synthetic");
   const notEnrolled = await fetch(`${app.baseUrl}/internal/agent-api/raftbench/context`, { headers: { Authorization: `Bearer ${unlistedKey.apiKey}` } });
   expect(notEnrolled.status).toBe(403);
   expect((await notEnrolled.json()).code).toBe("raftbench_server_not_allowed");

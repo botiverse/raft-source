@@ -841,8 +841,12 @@ function isValidState(value: unknown, agentId: string): value is AgentOutboxStat
 export interface RuntimeOutcomeOutboxOptions {
   dir: string;
   daemonInstanceId: string;
-  /** Raw send on the current connection. Outbox entries are sent only while the server acknowledges; the unreliable notice is best effort. */
-  send: (msg: MachineToServerMessage) => void;
+  /**
+   * Raw send on the current connection. Outbox entries are sent only while the server acknowledges; the unreliable notice is best effort.
+   * #185: a connection that holds the frame until its `ready` returns `held` and calls `onLeave` once the frame
+   * was written or dropped; the entry's resend timer starts then (any other return: at once).
+   */
+  send: (msg: MachineToServerMessage, onLeave?: () => void) => unknown;
   fs?: OutboxFs;
   trace?: (name: string, attrs: Record<string, unknown>, status?: "ok" | "error") => void;
   now?: () => number;
@@ -863,10 +867,14 @@ export class RuntimeOutcomeOutbox {
   private readonly retransmits = new Map<string, { timer: ReturnType<typeof setTimeout> | null; attempt: number }>();
   /** THIS connection's confirmed capability (`unknown` until its machine:context, and after a disconnect). */
   private capability: ServerCapability = "unknown";
+  /** Bumped whenever every resend timer is reset: a held frame's late `onLeave` from before then arms nothing. */
+  private sendGeneration = 0;
   /** Held starts waiting for this connection's capability: `true` confirmed, `false` cancelled. */
   private readonly capabilityWaiters = new Set<(confirmed: boolean) => void>();
   /** Per agent, the one live recovery grant (a newer admitted human start replaces it; the gate spends it). */
   private readonly recoveryGrants = new Map<string, RecoveryGrant>();
+  /** Latest human-admitted grant (or null once superseded/released); prevents restoring a superseded grant. */
+  private readonly latestRecoveryGrant = new Map<string, RecoveryGrant | null>();
   /** Per agent, the durable open-launch record (memory changes only after the write succeeded). */
   private readonly openLaunches = new Map<string, OpenLaunchRecord>();
   private readonly fs: OutboxFs;
@@ -1125,7 +1133,23 @@ export class RuntimeOutcomeOutbox {
 
   /** A start that ends before reaching the gate (failed, cancelled) spends its grant here. */
   releaseRecoveryGrant(grant: RecoveryGrant | null | undefined): void {
-    if (grant && this.recoveryGrants.get(grant.agentId) === grant) this.recoveryGrants.delete(grant.agentId);
+    if (!grant) return;
+    if (this.recoveryGrants.get(grant.agentId) === grant) this.recoveryGrants.delete(grant.agentId);
+    if (this.latestRecoveryGrant.get(grant.agentId) === grant) this.latestRecoveryGrant.set(grant.agentId, null);
+  }
+
+  /**
+   * Restore a grant spent by OAR's start gate when that exact launch hands
+   * back to the legacy host (or retries in-place) without starting. Never
+   * resurrects a grant superseded by a later human admission or explicitly
+   * released.
+   */
+  restoreRecoveryGrant(grant: RecoveryGrant | null | undefined): void {
+    if (!grant) return;
+    if (this.latestRecoveryGrant.get(grant.agentId) !== grant) return;
+    if (!this.recoveryGrants.has(grant.agentId)) {
+      this.recoveryGrants.set(grant.agentId, grant);
+    }
   }
 
   /**
@@ -1190,6 +1214,7 @@ export class RuntimeOutcomeOutbox {
     }
     if (start.launchId === undefined) {
       this.recoveryGrants.delete(agentId);
+      this.latestRecoveryGrant.set(agentId, null);
       return { refusal: null, recoveryGrant: null };
     }
     const recoveryGrant: RecoveryGrant = {
@@ -1201,6 +1226,7 @@ export class RuntimeOutcomeOutbox {
       knownMarkers: blockingMarkers(this.state(agentId)).map((entry) => markerFingerprint(agentId, entry)),
     };
     this.recoveryGrants.set(agentId, recoveryGrant);
+    this.latestRecoveryGrant.set(agentId, recoveryGrant);
     return { refusal: null, recoveryGrant };
   }
 
@@ -1514,6 +1540,7 @@ export class RuntimeOutcomeOutbox {
   }
 
   private resetAllRetransmits(): void {
+    this.sendGeneration += 1;
     for (const agentId of [...this.retransmits.keys()]) this.resetRetransmit(agentId);
   }
 
@@ -1559,8 +1586,15 @@ export class RuntimeOutcomeOutbox {
         return;
       }
     }
-    this.options.send(outboxEntryWireFrame(agentId, state.entries[0]!));
-    this.armRetransmit(agentId);
+    // #185: the resend timer measures the wait for an ack of a frame on the
+    // wire. A frame the connection holds until its ready starts it when it
+    // leaves the hold (written, or dropped: then the timer is the retry).
+    const generation = this.sendGeneration;
+    const result = this.options.send(outboxEntryWireFrame(agentId, state.entries[0]!), () => {
+      if (generation !== this.sendGeneration || this.capability !== "acks") return;
+      this.armRetransmit(agentId);
+    });
+    if (result !== "held") this.armRetransmit(agentId);
   }
 
   /**

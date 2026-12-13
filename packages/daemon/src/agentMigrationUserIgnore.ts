@@ -112,10 +112,11 @@ function ignoreLineKey(
   workspace: string,
   options: { strict?: boolean } = {},
 ): string | { rejected: AgentMigrationUserIgnoreRejectReason } {
-  if (options.strict && (CONTROL_CHAR.test(line) || isPortableAbsolutePath(line.trim()))) {
+  // Raft never writes a `[...]` class: a path holding `[` or `]` would read back as one and match other names.
+  if (options.strict && (CONTROL_CHAR.test(line) || isPortableAbsolutePath(line.trim()) || /[[\]]/.test(line))) {
     return { rejected: "invalid_line" };
   }
-  const parsed = parseAgentMigrationIgnoreLine(line, workspace, true);
+  const parsed = parseAgentMigrationIgnoreLine(line, workspace);
   switch (parsed.kind) {
     case "path":
       // Written as is, `#name` would read back as a comment (`./#name` is how a hand-edited file says it).

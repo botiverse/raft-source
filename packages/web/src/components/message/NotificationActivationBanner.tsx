@@ -270,9 +270,7 @@ export default function NotificationActivationBanner({
       className={`[&>div:last-child]:self-center ${placementClassName}`}
       data-testid={`notification-activation-banner-${placement}`}
     >
-      {isMobile
-        ? formatMessage({ id: "message.notificationActivation.mobileBody" })
-        : formatMessage({ id: "message.notificationActivation.desktopBody" })}
+      {formatMessage({ id: "message.notificationActivation.mobileBody" })}
       {errorId ? (
         // Recoverable (try again, or in Settings): warning, not danger.
         <div role="alert" className="mt-1 font-semibold text-warning-strong">

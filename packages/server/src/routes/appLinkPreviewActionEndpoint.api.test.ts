@@ -62,7 +62,7 @@ test("a published App's action endpoint waits for review; approval in App Admin 
   const shown = await state(owner);
   assert.equal(shown.status, 200, "the App's own Server admin reads it");
   assert.deepEqual({ ...(await shown.json()), requested_at: "x" }, {
-    origin, action_endpoint: null, pending_action_endpoint: `${origin}/actions`, requested_at: "x", reject_reason: null,
+    origin, additional_origins: [], paths: ["/requests"], action_endpoint: null, pending_action_endpoint: `${origin}/actions`, requested_at: "x", reject_reason: null,
     own_server_actions: null, // a published App (the own-Server default is for server_local ones)
     card_buttons: null, // not installed on its own Server: nothing acts here to switch or allow
   });
@@ -145,6 +145,33 @@ test("an unpublished App's action endpoint applies at once and must stay on the 
   assert.equal((await put({ ...base, action_endpoint: "https://elsewhere.example.test/actions" })).status, 400);
   const read = await fetch(`${app.baseUrl}/api/oauth/link-preview`, { headers: { Authorization: "Basic " + Buffer.from(`${client.clientId}:${clientSecret}`).toString("base64") } });
   assert.equal((await read.json()).registration.actionEndpoint, `${origin}/actions`);
+});
+
+test("the admin read gives the registration's paths as registered, read-only (#wg-apps-ux:#47); a member gets 404", async ({ app, db, seed }) => {
+  const owner = await seed.human();
+  const member = await seed.human();
+  const server = await seed.server({ owner, members: [member] });
+  const { client, clientSecret } = await createOAuthClient({ serverId: server.id, createdByUserId: owner.id, clientId: "cards-paths", name: "Cards paths" });
+  __setPreviewHttpForTests(async () => ({ client_id: client.clientId }));
+  const put = (body: unknown) => fetch(`${app.baseUrl}/api/oauth/link-preview`, {
+    method: "PUT",
+    headers: { Authorization: "Basic " + Buffer.from(`${client.clientId}:${clientSecret}`).toString("base64"), "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const read = async (user: { email: string }) => fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/action-endpoint`, {
+    headers: { Authorization: `Bearer ${await tokenForHuman(user.email)}`, "X-Server-Id": server.id },
+  });
+  assert.equal((await put({ ...base, paths: ["/requests", "/grants/*"] })).status, 200);
+  const answer = await read(owner);
+  assert.equal(answer.status, 200, await answer.clone().text());
+  const body = await answer.json() as { origin: string; paths: string[]; action_endpoint: string | null };
+  assert.equal(body.origin, origin);
+  assert.deepEqual(body.paths, ["/requests", "/grants/*"]);
+  assert.equal(body.action_endpoint, null);
+  assert.equal((await read(member)).status, 404, "the admins' read stays theirs");
+  // A new registration's paths are what the next read gives.
+  assert.equal((await put({ ...base, paths: ["/grants/*"] })).status, 200);
+  assert.deepEqual((await (await read(owner)).json() as { paths: string[] }).paths, ["/grants/*"]);
 });
 
 test("an unpublished App with an official registry entry, in any status, is reviewed like a published one (#proj-apps:#71)", async ({ app, db, seed }) => {

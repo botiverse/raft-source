@@ -44,9 +44,15 @@ function main(): number {
   }
   if (result.pageMatch === "unknown") process.stderr.write(`note: ${file.page ? "the values name no page" : "the watermark file does not say which page its lines were set on"}, so the lines were held without knowing they apply\n`);
   if (file.cohort && result.cohortMatch === "unknown") process.stderr.write(`note: the values name no cohort, so the cohort rules in the watermark file could not be verified\n`);
-  for (const b of result.breaches) process.stderr.write(`over: ${b.metric} = ${b.value} (line ${b.max}, over by ${b.overBy})\n`);
+  for (const b of result.breaches) {
+    if (b.min !== undefined) {
+      process.stderr.write(`under: ${b.metric} = ${b.value} (line >= ${b.min}, under by ${b.underBy})\n`);
+    } else {
+      process.stderr.write(`over: ${b.metric} = ${b.value} (line ${b.max}, over by ${b.overBy})\n`);
+    }
+  }
   for (const m of result.missing) process.stderr.write(`not measured: ${m}\n`);
-  process.stderr.write(`raft-perf check: ${result.ok ? "ok" : "FAILED"} (${result.checked} checked, ${result.breaches.length} over, ${result.missing.length} not measured)\n`);
+  process.stderr.write(`raft-perf check: ${result.ok ? "ok" : "FAILED"} (${result.checked} checked, ${result.breaches.length} breached, ${result.missing.length} not measured)\n`);
   return result.ok ? 0 : 1;
 }
 

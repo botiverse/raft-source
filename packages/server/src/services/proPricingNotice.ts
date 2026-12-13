@@ -11,9 +11,10 @@
  *   them to a person, but their owners still hear the new price (they may keep
  *   the subscription). Their change is worked out here with the same rules as
  *   the cutover (a seat at the seat_v1 price now, a person at the person_v2
- *   price after, at least one). A cheaper one is held: the cutover credits or
- *   refunds none of these by itself, so the letter's credit or refund would be
- *   a promise nobody keeps until the owners decide.
+ *   price after, at least one). A cheaper one set to end is mailed with its
+ *   refund (cindyz 11-30, card c9b1c5c1): the cutover moves and refunds it on
+ *   D like any cheaper one (a move marked `ending`), and it still ends. A cheaper one whose payment is
+ *   being retried is held: nobody has promised it a refund.
  * - Everything else the report left to a person (a date to cancel on, a
  *   discount, tax, not active, no Stripe subscription, ...) is listed as held,
  *   never mailed: someone decides first.
@@ -76,9 +77,7 @@ export interface NoticeValues {
   firstNewChargeAt: string | null;
   /** Dearer, moving at the second run: its renewal between D and then, still at today's price. */
   oldPriceRenewalAt: string | null;
-  /** Cheaper monthly: the invoice the difference is credited to. */
-  nextRenewalAt: string | null;
-  /** Cheaper annual: the refund for the rest of the year, estimated at D. */
+  /** Cheaper, monthly or annual: the refund for the rest of the period, estimated at D. */
   refundCents: number | null;
   /** Cancelling at period end: the day it ends. */
   endsAt: string | null;
@@ -117,7 +116,12 @@ export type NoticeHeldReason =
   | "prepaid_in_grace"
   | "server_missing"
   | "no_owner"
-  | "duplicate_server";
+  | "duplicate_server"
+  /**
+   * Mailed by an earlier send (a later batch for subscriptions started after
+   * the first notice, cindyz 12-01): never a second letter to the same server.
+   */
+  | "notified_before";
 
 export interface HeldNotice {
   serverId: string;
@@ -223,7 +227,10 @@ function changeOf(row: CutoverReportRow): Change | Held {
   if (decision.kind === "done") return { held: "done" };
   if (decision.kind === "finish_refund") return { held: "finish_refund" };
   // Mailed only when nothing else is true of it: a discount, tax or schedule beside cancelling changes what it pays.
-  const other = decision.reasons.find((reason) => !MAILED_MANUAL_REASONS.has(reason));
+  // Stripe also fills `cancel_at` (the period end) whenever `cancel_at_period_end` is set, so that pair is one
+  // "ending" (test mode, 11-30); `cancel_at` alone is a cancel on a chosen date and stays held.
+  const endingAtPeriodEnd = decision.reasons.includes("cancel_at_period_end");
+  const other = decision.reasons.find((reason) => !MAILED_MANUAL_REASONS.has(reason) && !(endingAtPeriodEnd && reason === "cancel_at"));
   if (other || decision.reasons.length === 0) return { held: other ?? decision.reason, reasons: decision.reasons };
   // The cutover's rules, for a subscription it leaves to a person.
   if (!row.interval) return { held: "unknown_price" };
@@ -247,7 +254,8 @@ export function planSubscriptionNotice(row: CutoverReportRow, server: NoticeServ
   });
   const change = changeOf(row);
   if ("held" in change) return { serverId: row.serverId, reason: change.held, ...(change.reasons ? { reasons: change.reasons } : {}) };
-  const ending = row.decision.kind === "manual" && row.decision.reasons.includes("cancel_at_period_end");
+  // Set to end: left to a person, or (a cheaper one) moved by the cutover and still ending.
+  const ending = (row.decision.kind === "manual" && row.decision.reasons.includes("cancel_at_period_end")) || (row.decision.kind === "move" && row.decision.ending === true);
   const renewsAt = row.renewsAt ? new Date(row.renewsAt) : null;
   const anchor = row.billingCycleAnchor ? new Date(row.billingCycleAnchor) : null;
   const switchAt = options.switchAt;
@@ -262,7 +270,6 @@ export function planSubscriptionNotice(row: CutoverReportRow, server: NoticeServ
     switchAt: switchAt.toISOString(),
     firstNewChargeAt: null,
     oldPriceRenewalAt: null,
-    nextRenewalAt: null,
     refundCents: null,
     endsAt: null,
     prepaidEndsAt: null,
@@ -275,7 +282,7 @@ export function planSubscriptionNotice(row: CutoverReportRow, server: NoticeServ
     values.endsAt = renewsAt.toISOString();
   }
   let secondRun = false;
-  if (change.letter === "cheaper" && row.decision.kind === "manual") return held("manual_cheaper");
+  if (change.letter === "cheaper" && row.decision.kind === "manual" && !(ending && !row.decision.reasons.includes("past_due"))) return held("manual_cheaper");
   if (change.letter !== "same") {
     if (!renewsAt || !row.interval) return held("no_renewal_date");
     if (!anchor) return held("no_billing_anchor");
@@ -292,8 +299,6 @@ export function planSubscriptionNotice(row: CutoverReportRow, server: NoticeServ
         values.oldPriceRenewalAt = period.end.toISOString();
         values.firstNewChargeAt = periodAt(anchor, period.end, row.interval).end.toISOString();
       }
-    } else if (row.interval === "monthly") {
-      values.nextRenewalAt = period.end.toISOString();
     } else {
       values.refundCents = remainingShareCents(change.currentCents - change.newCents, period.start, period.end, switchAt);
     }
@@ -323,7 +328,6 @@ export function planPrepaidNotice(grant: NoticePrepaidGrant, server: NoticeServe
       switchAt: at,
       firstNewChargeAt: null,
       oldPriceRenewalAt: null,
-      nextRenewalAt: null,
       refundCents: null,
       endsAt: null,
       prepaidEndsAt: grant.endsAt.toISOString(),
@@ -339,6 +343,14 @@ export function planProPricingNotices(input: {
   prepaid: readonly NoticePrepaidGrant[];
   servers: ReadonlyMap<string, NoticeServer>;
   options: NoticePlanOptions;
+  /**
+   * A later batch: the servers an earlier send mailed, each with the
+   * subscriptions its letters were about (null for prepaid time). They are
+   * held as `notified_before`. One the cutover would move under a
+   * subscription those letters weren't about is also named for the warning:
+   * it isn't on that send's notified list.
+   */
+  notifiedBefore?: ReadonlyMap<string, ReadonlySet<string | null>>;
 }): NoticePlan {
   const plan: NoticePlan = { notices: [], held: [], notNotified: [] };
   const seen = new Set<string>();
@@ -350,6 +362,7 @@ export function planProPricingNotices(input: {
     };
     if (seen.has(serverId)) return hold({ serverId, reason: "duplicate_server" });
     seen.add(serverId);
+    if (input.notifiedBefore?.has(serverId)) return hold({ serverId, reason: "notified_before" });
     const server = input.servers.get(serverId);
     if (!server) return hold({ serverId, reason: "server_missing" });
     const result = decide(server);
@@ -361,7 +374,8 @@ export function planProPricingNotices(input: {
   for (const row of input.rows) {
     const held = add(row.serverId, (server) => planSubscriptionNotice(row, server, input.options));
     // The cutover leaves manual, done and finish_refund rows alone anyway; anything it would move must have been mailed.
-    if (held && (row.decision.kind === "move" || row.decision.kind === "wait")) {
+    const toldBefore = held?.reason === "notified_before" && input.notifiedBefore?.get(row.serverId)?.has(row.stripeSubscriptionId) === true;
+    if (held && !toldBefore && (row.decision.kind === "move" || row.decision.kind === "wait")) {
       plan.notNotified.push({ stripeSubscriptionId: row.stripeSubscriptionId, serverId: row.serverId, reason: held.reason });
     }
   }

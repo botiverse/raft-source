@@ -7,6 +7,7 @@ import {
   dictationHaloOpacity,
   dictationHaloScale,
   formatDictationClock,
+  formatDictationFallbackDuration,
   formatDictationResetTime,
   HALO_OPACITY_MAX,
   HALO_OPACITY_MIN,
@@ -20,7 +21,9 @@ import {
   isVoiceDictationQuotaLow,
   normalizeDictationRms,
   smoothDictationAudioLevel,
+  voiceDictationDurationWarningMessage,
   voiceDictationErrorMessage,
+  voiceDictationFallbackFailedMessage,
   voiceDictationLowQuotaMessage,
   voiceDictationQuotaExhaustedTooltip,
 } from "../voiceDictationPresentation";
@@ -86,28 +89,21 @@ test("dictationHaloScale and dictationHaloOpacity expand 0-6 px and 0.25-0.60, s
   assert.equal(dictationHaloOpacity(1, true), HALO_OPACITY_REDUCED_MOTION);
 });
 
-test("isVoiceDictationQuotaLow triggers only when nearly exhausted, never at zero or high remaining", () => {
+test("isVoiceDictationQuotaLow follows server-authoritative quotaWarning and never triggers at zero or none (#raft-feature-flag:#36)", () => {
   const resetsAt = "2026-11-27T00:00:00Z";
-  assert.equal(isVoiceDictationQuotaLow(null), false);
-  // Exhausted (0) is surfaced as an error, not a low-quota warning.
-  assert.equal(isVoiceDictationQuotaLow({ used: 240, limit: 240, remaining: 0, resetsAt }), false);
-  // Free tier (240): threshold capped at 20 permits.
-  assert.equal(isVoiceDictationQuotaLow({ used: 219, limit: 240, remaining: 21, resetsAt }), false);
-  assert.equal(isVoiceDictationQuotaLow({ used: 220, limit: 240, remaining: 20, resetsAt }), true);
-  // Paid tier (1200): threshold also capped at 20 permits, not 120.
-  assert.equal(isVoiceDictationQuotaLow({ used: 1179, limit: 1200, remaining: 21, resetsAt }), false);
-  assert.equal(isVoiceDictationQuotaLow({ used: 1180, limit: 1200, remaining: 20, resetsAt }), true);
-  // Small test/custom limits (10): minimum floor of 5 permits.
-  assert.equal(isVoiceDictationQuotaLow({ used: 4, limit: 10, remaining: 6, resetsAt }), false);
-  assert.equal(isVoiceDictationQuotaLow({ used: 5, limit: 10, remaining: 5, resetsAt }), true);
-
-  // v2 seconds metering: Free (7200 s) & Paid (36000 s) both cap warning threshold at 600 s (10 min).
-  assert.equal(isVoiceDictationQuotaLow({ used: 6599, limit: 7200, remaining: 601, resetsAt, unit: "seconds" }), false);
-  assert.equal(isVoiceDictationQuotaLow({ used: 6600, limit: 7200, remaining: 600, resetsAt, unit: "seconds" }), true);
-  assert.equal(isVoiceDictationQuotaLow({ used: 35399, limit: 36000, remaining: 601, resetsAt, unit: "seconds" }), false);
-  assert.equal(isVoiceDictationQuotaLow({ used: 35400, limit: 36000, remaining: 600, resetsAt, unit: "seconds" }), true);
-  // Degraded fail-open placeholder (used: 0, remaining: 180) must NOT show false "almost used up" notice.
-  assert.equal(isVoiceDictationQuotaLow({ used: 0, limit: 7200, remaining: 180, resetsAt, unit: "seconds" }), false);
+  assert.equal(isVoiceDictationQuotaLow(null, "low"), false);
+  assert.equal(isVoiceDictationQuotaLow(null, "critical"), false);
+  // Exhausted (0) is surfaced as an error, not a low-quota warning, even if warning was critical.
+  assert.equal(isVoiceDictationQuotaLow({ used: 240, limit: 240, remaining: 0, resetsAt }, "critical"), false);
+  // Server-authoritative "none" suppresses warning regardless of remaining count (including fail-open degraded 180 s).
+  assert.equal(isVoiceDictationQuotaLow({ used: 220, limit: 240, remaining: 20, resetsAt }, "none"), false);
+  assert.equal(isVoiceDictationQuotaLow({ used: 220, limit: 240, remaining: 20, resetsAt }), false);
+  assert.equal(isVoiceDictationQuotaLow({ used: 0, limit: 7200, remaining: 180, resetsAt, unit: "seconds" }, "none"), false);
+  // Server-authoritative "low" / "critical" with positive remaining surfaces the low-quota banner.
+  assert.equal(isVoiceDictationQuotaLow({ used: 6600, limit: 7200, remaining: 600, resetsAt, unit: "seconds" }, "low"), true);
+  assert.equal(isVoiceDictationQuotaLow({ used: 7100, limit: 7200, remaining: 100, resetsAt, unit: "seconds" }, "critical"), true);
+  assert.equal(isVoiceDictationQuotaLow({ used: 220, limit: 240, remaining: 20, resetsAt }, "low"), true);
+  assert.equal(isVoiceDictationQuotaLow({ used: 237, limit: 240, remaining: 3, resetsAt }, "critical"), true);
 });
 
 test("voiceDictationErrorMessage produces localized non-empty copy for every error code", () => {
@@ -313,4 +309,60 @@ test("isVoiceDictationQuotaExhausted and tooltip disable mic until reset, never 
   );
   assert.equal(voiceDictationQuotaExhaustedTooltip(undefined, zhIntl), "明天再试");
   assert.equal(voiceDictationQuotaExhaustedTooltip(undefined, enIntl), "Try again tomorrow.");
+});
+
+test("formatDictationFallbackDuration and voiceDictationFallbackFailedMessage match Kirby sign-off in zh-CN and en", () => {
+  assert.equal(formatDictationFallbackDuration(0, zhIntl), "1 秒");
+  assert.equal(formatDictationFallbackDuration(400, enIntl), "1 s");
+  assert.equal(formatDictationFallbackDuration(12_000, zhIntl), "12 秒");
+  assert.equal(formatDictationFallbackDuration(11_200, enIntl), "12 s");
+  assert.equal(formatDictationFallbackDuration(60_000, zhIntl), "1 分");
+  assert.equal(formatDictationFallbackDuration(60_000, enIntl), "1 min");
+  assert.equal(formatDictationFallbackDuration(65_000, zhIntl), "1 分 5 秒");
+  assert.equal(formatDictationFallbackDuration(65_000, enIntl), "1 min 5 s");
+
+  assert.equal(
+    voiceDictationFallbackFailedMessage(12_000, zhIntl),
+    "刚才 12 秒的语音没转写出来，网络断了。3 分钟内可以重试。",
+  );
+  assert.equal(
+    voiceDictationFallbackFailedMessage(12_000, enIntl),
+    "Your recording (12 s) wasn't transcribed: the connection dropped. You can retry for 3 minutes.",
+  );
+});
+
+test("mic_silent error and final-60s duration countdown match Kirby spec in zh-CN and en (with ICU plural)", () => {
+  assert.equal(
+    voiceDictationErrorMessage({ code: "mic_silent" }, zhIntl),
+    "没有收到声音，听写已停止。请检查麦克风是否静音，或换一个输入设备。",
+  );
+  assert.equal(
+    voiceDictationErrorMessage({ code: "mic_silent" }, enIntl),
+    "No sound from your microphone, so dictation stopped. Check that it isn't muted, or try another input device.",
+  );
+
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 60, maxDurationSeconds: 600, capReason: "session_limit" }, zhIntl),
+    "本次听写还剩 60 秒",
+  );
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 60, maxDurationSeconds: 600, capReason: "session_limit" }, enIntl),
+    "60 seconds left in this recording",
+  );
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 1, maxDurationSeconds: 600, capReason: "session_limit" }, enIntl),
+    "1 second left in this recording",
+  );
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 10, maxDurationSeconds: 45, capReason: "quota" }, zhIntl),
+    "今日听写额度还剩 10 秒",
+  );
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 10, maxDurationSeconds: 45, capReason: "quota" }, enIntl),
+    "10 seconds of dictation left today",
+  );
+  assert.equal(
+    voiceDictationDurationWarningMessage({ remainingSeconds: 1, maxDurationSeconds: 45, capReason: "quota" }, enIntl),
+    "1 second of dictation left today",
+  );
 });

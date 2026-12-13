@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
 import "../../../../tests/helpers/domSetup";
+import type { DictationV2Permit, DictationWebSocketLike } from "@holtjs/live/dictation";
 import { VoiceDictationController } from "../voiceDictationController";
-import { createDirectVoiceDictationTransport } from "../voiceDictationDirectTransport";
-import type {
-  VoiceDictationV2PermitIssued,
-  VoiceDictationWebSocketLike,
-} from "../voiceDictationDirectTransport";
 import { VoiceDictationTextSession } from "../voiceDictationText";
 import { textareaComposerField } from "../composerField";
 import { createLiveMarkdownEditor } from "../liveMarkdownEditor";
 
-class FakeV2WebSocket implements VoiceDictationWebSocketLike {
+class FakeV2WebSocket implements DictationWebSocketLike {
   readyState = 0;
   binaryType = "blob";
   onopen: ((event: Event) => void) | null = null;
@@ -34,7 +30,7 @@ class FakeV2WebSocket implements VoiceDictationWebSocketLike {
   }
 }
 
-function makeV2Permit(overrides: Partial<VoiceDictationV2PermitIssued> = {}): VoiceDictationV2PermitIssued {
+function makeV2Permit(overrides: Partial<DictationV2Permit> = {}): DictationV2Permit {
   return {
     permit: "hv2.k.b.s",
     url: "wss://live.holt.botiverse.build/v1/stream",
@@ -149,16 +145,12 @@ test("end-to-end controller + direct v2 transport: retains post-stop provisional
   let value = "";
 
   let ws!: FakeV2WebSocket;
-  const transport = createDirectVoiceDictationTransport({
+  const controller = new VoiceDictationController({
     requestPermit: async () => makeV2Permit(),
     createWebSocket: () => {
       ws = new FakeV2WebSocket();
       return ws;
     },
-  });
-
-  const controller = new VoiceDictationController({
-    transport,
     composer: {
       getInput: () => textareaComposerField(textarea),
       getValue: () => value,
@@ -189,21 +181,27 @@ test("end-to-end controller + direct v2 transport: retains post-stop provisional
   assert.deepEqual(controller.getState().provisionalRange, { start: 0, end: 11 });
 
   const stopPromise = controller.stop("button");
-  assert.equal(controller.getState().phase, "idle");
+  assert.equal(controller.getState().phase, "finishing");
   assert.equal(controller.getState().audioLevel, 0);
   assert.deepEqual(controller.getState().provisionalRange, { start: 0, end: 11 }, "underline stays visible on release while refining");
-  assert.equal(controller.waitForPendingFinal(), null, "WYSIWYG submit does not block");
   await Promise.resolve();
 
-  // Post-stop partial (stable_len < text.length) expands both text and underline range.
+  // Post-stop partial (stable_len < text.length) expands both text and underline range while keeping finishing active.
   ws.receive({ deck: "text", text: "Please ship it", stable_len: 0 });
   assert.equal(textarea.value, "Please ship it");
+  assert.equal(controller.getState().phase, "finishing");
   assert.deepEqual(controller.getState().provisionalRange, { start: 0, end: 14 });
 
-  // Settled post-stop refined snapshot (stable_len === text.length) clears underline immediately.
+  // Settled post-stop refined snapshot (stable_len === text.length) clears BOTH underline AND finishing in the exact same state update.
+  const settledUpdates: Array<{ phase: string; provisionalRange: unknown }> = [];
+  const unsubSettled = controller.subscribe(() => {
+    const s = controller.getState();
+    settledUpdates.push({ phase: s.phase, provisionalRange: s.provisionalRange });
+  });
   ws.receive({ deck: "text", text: "Please ship it on Friday.", stable_len: 25, refined: true });
+  unsubSettled();
   assert.equal(textarea.value, "Please ship it on Friday.");
-  assert.equal(controller.getState().provisionalRange, null, "underline clears when final/refined settles");
+  assert.deepEqual(settledUpdates, [{ phase: "idle", provisionalRange: null }], "button finishing phase and dotted underline clear in the exact same state update");
   ws.receive({ deck: "done" });
   await stopPromise;
 
@@ -287,10 +285,11 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     let ws!: FakeV2WebSocket;
     let rejectPermit: ((err: unknown) => void) | null = null;
     let deferPermit = false;
-    const transport = createDirectVoiceDictationTransport({
+    const controller = new VoiceDictationController({
+      minRecordingMs: 0,
       requestPermit: async () => {
         if (deferPermit) {
-          return new Promise<VoiceDictationV2PermitIssued>((_resolve, reject) => { rejectPermit = reject; });
+          return new Promise<DictationV2Permit>((_resolve, reject) => { rejectPermit = reject; });
         }
         return makeV2Permit();
       },
@@ -298,9 +297,6 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
         ws = new FakeV2WebSocket();
         return ws;
       },
-    });
-    const controller = new VoiceDictationController({
-      transport,
       composer: {
         getInput: () => textareaComposerField(textarea),
         getValue: () => value,
@@ -333,14 +329,21 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     h.ws().receive({ deck: "ready" });
     h.ws().receive({ deck: "text", text: "unrefined draft", stable_len: 0 });
     const stopP = h.controller.stop("button");
+    assert.equal(h.controller.getState().phase, "finishing");
     assert.deepEqual(h.controller.getState().provisionalRange, { start: 0, end: 15 });
+    const updates: Array<{ phase: string; provisionalRange: unknown }> = [];
+    const unsubDone = h.controller.subscribe(() => {
+      const s = h.controller.getState();
+      updates.push({ phase: s.phase, provisionalRange: s.provisionalRange });
+    });
     h.ws().receive({ deck: "done" });
     await stopP;
-    assert.equal(h.controller.getState().provisionalRange, null);
+    unsubDone();
+    assert.deepEqual(updates, [{ phase: "idle", provisionalRange: null }]);
     h.cleanup();
   }
 
-  // 2. Manual textarea edit during background finishing immediately clears underline.
+  // 2. Manual textarea edit during background finishing immediately clears underline AND finishing in the same state update.
   {
     const h = createControllerForTextarea();
     await h.controller.start({ serverId: "srv-1", mode: "hold" });
@@ -350,16 +353,23 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     h.ws().receive({ deck: "ready" });
     h.ws().receive({ deck: "text", text: "draft text", stable_len: 0 });
     const stopP = h.controller.stop("button");
+    assert.equal(h.controller.getState().phase, "finishing");
     assert.deepEqual(h.controller.getState().provisionalRange, { start: 0, end: 10 });
+    const updates: Array<{ phase: string; provisionalRange: unknown }> = [];
+    const unsubEdit = h.controller.subscribe(() => {
+      const s = h.controller.getState();
+      updates.push({ phase: s.phase, provisionalRange: s.provisionalRange });
+    });
     h.setValue("draft text!");
     h.textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
-    assert.equal(h.controller.getState().provisionalRange, null);
+    unsubEdit();
+    assert.deepEqual(updates, [{ phase: "idle", provisionalRange: null }]);
     h.ws().receive({ deck: "done" });
     await stopP;
     h.cleanup();
   }
 
-  // 3. IME compositionStart during background finishing immediately clears underline.
+  // 3. IME compositionStart during background finishing immediately clears underline AND finishing in the same state update.
   {
     const h = createControllerForTextarea();
     await h.controller.start({ serverId: "srv-1", mode: "hold" });
@@ -369,9 +379,16 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     h.ws().receive({ deck: "ready" });
     h.ws().receive({ deck: "text", text: "中文草稿", stable_len: 0 });
     const stopP = h.controller.stop("button");
+    assert.equal(h.controller.getState().phase, "finishing");
     assert.deepEqual(h.controller.getState().provisionalRange, { start: 0, end: 4 });
+    const updates: Array<{ phase: string; provisionalRange: unknown }> = [];
+    const unsubIme = h.controller.subscribe(() => {
+      const s = h.controller.getState();
+      updates.push({ phase: s.phase, provisionalRange: s.provisionalRange });
+    });
     h.controller.onCompositionStart();
-    assert.equal(h.controller.getState().provisionalRange, null);
+    unsubIme();
+    assert.deepEqual(updates, [{ phase: "idle", provisionalRange: null }]);
     h.ws().receive({ deck: "done" });
     await stopP;
     h.cleanup();
@@ -416,8 +433,8 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     h.cleanup();
   }
 
-  // 6. Live Markdown editor: retains provisional decoration while phase is idle during background refine,
-  // clears on user key edit and on final snapshot.
+  // 6. Live Markdown editor: retains provisional decoration while phase is finishing during background refine,
+  // clears both on user key edit and on final snapshot in the same state update.
   {
     const parent = document.createElement("div");
     document.body.appendChild(parent);
@@ -437,15 +454,12 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
       onCompositionEnd: () => undefined,
     });
     let ws!: FakeV2WebSocket;
-    const transport = createDirectVoiceDictationTransport({
+    const controller = new VoiceDictationController({
       requestPermit: async () => makeV2Permit(),
       createWebSocket: () => {
         ws = new FakeV2WebSocket();
         return ws;
       },
-    });
-    const controller = new VoiceDictationController({
-      transport,
       composer: {
         getInput: () => editor.field,
         getValue: () => value,
@@ -468,17 +482,18 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     ws.receive({ deck: "ready" });
     ws.receive({ deck: "text", text: "hello markdown", stable_len: 0 });
     const stopP = controller.stop("button");
-    assert.equal(controller.getState().phase, "idle");
+    assert.equal(controller.getState().phase, "finishing");
     assert.deepEqual(controller.getState().provisionalRange, { start: 0, end: 14 });
-    assert.ok(parent.querySelector(".decoration-dotted"), "live Markdown editor keeps dotted underline while idle during refine");
+    assert.ok(parent.querySelector(".decoration-dotted"), "live Markdown editor keeps dotted underline while finishing");
 
     ws.receive({ deck: "text", text: "Hello markdown.", stable_len: 15, refined: true });
+    assert.equal(controller.getState().phase, "idle");
     assert.equal(controller.getState().provisionalRange, null);
     assert.ok(parent.querySelector(".decoration-dotted") === null, "live Markdown editor clears underline once refined settles");
     ws.receive({ deck: "done" });
     await stopP;
 
-    // Live Markdown editor user edit during background finishing also clears underline immediately.
+    // Live Markdown editor user edit during background finishing also clears underline and finishing immediately.
     await controller.start({ serverId: "srv-1", mode: "hold" });
     await Promise.resolve();
     await Promise.resolve();
@@ -486,9 +501,11 @@ test("post-stop provisionalRange clears cleanly on done, manual edit (textarea &
     ws.receive({ deck: "ready" });
     ws.receive({ deck: "text", text: "more", stable_len: 0 });
     const stopP2 = controller.stop("button");
+    assert.equal(controller.getState().phase, "finishing");
     assert.ok(controller.getState().provisionalRange !== null);
     editor.field.replaceRange({ from: editor.field.getValue().length, to: editor.field.getValue().length, text: "!", mode: "typing" });
     editor.field.element.dispatchEvent(new window.KeyboardEvent("keyup", { key: "!", bubbles: true }));
+    assert.equal(controller.getState().phase, "idle");
     assert.equal(controller.getState().provisionalRange, null);
     assert.ok(parent.querySelector(".decoration-dotted") === null);
     ws.receive({ deck: "done" });

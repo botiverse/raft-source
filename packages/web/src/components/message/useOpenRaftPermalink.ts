@@ -3,6 +3,7 @@ import { useIntl } from "react-intl";
 import { toast } from "@botiverse/raft-ui";
 import { reportMessageNotFound } from "../../utils/messageNotFoundTrace";
 import { parseRaftPermalink } from "@botiverse/raft-shared";
+import type { ParsedRaftPermalink } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
@@ -10,6 +11,40 @@ import { useServerStore } from "../../store/serverStore";
 import { resolveMessageLinkIds } from "../../store/threadLinkIds";
 import type { LinkLookupFailure } from "../../store/threadLinkIds";
 import type { OpenThreadRequest } from "../../store/threadStore";
+
+interface PermalinkContextAnswer {
+  channelId: string;
+  targetMessageId: string;
+  /** The server the ids belong to; absent from servers older than it. */
+  serverId?: string;
+  canonicalTarget?: { kind: string; channelId: string; threadParentMessageId: string };
+}
+
+/**
+ * A link naming another server, moved onto `current`'s copy of it from the
+ * current server's `/messages/context` answer (the endpoint authorizes the
+ * local projection and returns its canonical navigation target, including
+ * reply-to-thread projection). A person's message read takes its server from
+ * the message, not the header (server `serverFromResource.ts`), so an answer
+ * may be for another of their servers: one naming a server other than
+ * `current` gives null (not this server's). No `serverId` (an older server):
+ * the server asked, `current`.
+ */
+export function localPermalinkTarget(
+  permalink: ParsedRaftPermalink,
+  data: PermalinkContextAnswer,
+  current: { id: string | undefined; slug: string },
+): ParsedRaftPermalink | null {
+  if (data.serverId !== undefined && data.serverId !== current.id) return null;
+  const target = data.canonicalTarget;
+  return {
+    ...permalink,
+    serverSlug: current.slug,
+    channelId: target?.kind === "thread" ? target.channelId : data.channelId,
+    messageId: data.targetMessageId ?? permalink.messageId,
+    threadParentMessageId: target?.kind === "thread" ? target.threadParentMessageId : permalink.threadParentMessageId,
+  };
+}
 
 /**
  * Opening a Raft message permalink from a text the message renderer draws
@@ -37,25 +72,14 @@ export function useOpenRaftPermalink(
     if (serverSlug && permalink.serverSlug !== serverSlug && permalink.routeKind === "channel") {
       const { serverEpoch, current } = useServerStore.getState();
       try {
-        const { data } = await api.get<{
-          channelId: string;
-          targetMessageId: string;
-          canonicalTarget?: { kind: string; channelId: string; threadParentMessageId: string };
-        }>(`/messages/context/${encodeURIComponent(permalink.messageId)}`, {
+        const { data } = await api.get<PermalinkContextAnswer>(`/messages/context/${encodeURIComponent(permalink.messageId)}`, {
           params: { channelId: permalink.channelId },
           headers: { "X-Server-Id": current?.id },
         });
         if (useServerStore.getState().serverEpoch !== serverEpoch) return;
-        // The context endpoint authorizes the local projection and returns its
-        // canonical navigation target, including reply-to-thread projection.
-        const target = data.canonicalTarget;
-        permalink = {
-          ...permalink,
-          serverSlug,
-          channelId: target?.kind === "thread" ? target.channelId : data.channelId,
-          messageId: data.targetMessageId ?? permalink.messageId,
-          threadParentMessageId: target?.kind === "thread" ? target.threadParentMessageId : permalink.threadParentMessageId,
-        };
+        // Another server's message (a person in both servers): the link keeps
+        // its original destination, as when nothing local answers.
+        permalink = localPermalinkTarget(permalink, data, { id: current?.id, slug: serverSlug }) ?? permalink;
       } catch (error) {
         if (useServerStore.getState().serverEpoch !== serverEpoch) return;
         const status = (error as { response?: { status?: number } }).response?.status;

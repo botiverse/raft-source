@@ -35,7 +35,7 @@ export default function AnnouncementModal({ suppressed = false, preferSidebar = 
   const { pathname } = useLocation();
   // Sidebar-style announcements only appear in Home/chat, on every device.
   // Keep the pending row intact elsewhere so returning to chat can show it.
-  const chatPage = ["/s/:slug", "/s/:slug/channel/:id", "/s/:slug/dm/:id", "/s/:slug/assistant"]
+  const chatPage = ["/s/:slug", "/s/:slug/channel/:id", "/s/:slug/dm/:id"]
     .some((path) => matchPath(path, pathname) !== null);
   const deferSidebar = candidate?.displayMode === "sidebar" && !chatPage;
   const current = suppressed || deferSidebar || (candidate?.deliveryScope?.type === "server" && candidate.deliveryScope.serverId !== serverId) ? undefined : candidate;

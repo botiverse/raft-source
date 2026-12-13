@@ -32,6 +32,7 @@ const app = (id: string, name: string, host: string, iconUrl: string | null = nu
   clientId: id,
   name,
   iconUrl,
+  monochromeIconUrl: null,
   homepageUrl: `https://${host}/`,
 });
 
@@ -98,7 +99,7 @@ function seedApps(serverId: string, placeableApps: RailPlaceApp[], railApps: Rai
     ...railApps.map((each): RailPlace => ({ kind: "app", key: `app:${each.clientId}`, app: each })),
   ];
   useRailPlacesStore.setState({
-    snapshot: { serverId, places, placesVersion: 1, placeableApps, loadedAt: Date.now() },
+    snapshot: { serverId, places, placesVersion: 1, placeableApps, loadedAt: Date.now(), mobile: null },
   });
   useInstalledAppsStore.setState({
     serverId,

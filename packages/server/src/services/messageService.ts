@@ -1,10 +1,16 @@
-import { insertMessageBody } from "./messageBodyWriter";
-import { AssistantSendAsOwnerError, lockAssistantDelegatedMessageAuthority } from "./assistantDelegatedMessageAuthority";
+import { resolveAgentHandleAliases } from "./agentHandleAliases";
+import { hiddenUserRooms, visibleOnPersonalTimeline, visibleAfterPersonalHides } from "./personalMessageVisibility";
+import { plainSystemText, projectInlineQuoteContent, quoted, storedSystemTextParts, systemText, type SystemText, type StoredSystemTextPart } from "@botiverse/raft-shared";
+import { MESSAGE_MUTATION_WINDOW_MS } from "../config/messageMutationWindow";
+import { recordFeishuMentionFacts } from "./feishuBridgeMentionFacts";
+import { currentImMemberNameKeys, recordImMemberMentionsAtSend, type ImMemberMentionOutcome } from "./imMemberMentionService";
+import { isShadowControlFlow, withPreparedChat, type PreparedMessageEnvelope } from "./messageShadowWrite";
+import { insertChatBody, insertMessageBody } from "./messageBodyWriter";
 import { AGENT_LOUNGE_EXCLUDED_REASON, getLoungeAgentName, resolveAgentLounge } from "./agentLoungeService";
 import { privateMentionAddEnabled } from "./privateMentionAdd";
 import { toNotStartedAgent } from "./notStartedAgents";
 import { JointChannelAccessChangedError, lockJointPostingAuthority, lockComputedJointActor, resolveChannelActorContext, channelActorHasCapability } from "../lib/channelActorPermissions";
-import { getJointHumanDeliveryRows, resolveJointHumanEntrySql, jointMembershipRemovalPendingSql } from "./jointHumanMembershipAccess";
+import { getJointHumanDeliveryRows, resolveJointHumanEntryChannelIds, resolveJointHumanEntrySql, jointMembershipRemovalPendingSql } from "./jointHumanMembershipAccess";
 import { assertDmHumanPeersAreMembers, DmPeerNotMemberError } from "./dmSendPolicy";
 import {
   conversionReadChannelPredicate,
@@ -22,11 +28,11 @@ import { alias } from "drizzle-orm/pg-core";
 import { getDb, isDatabaseInitialized, registerDatabaseCloseHookForTests, withDbTraceAttributes, type DatabaseExecutor } from "../db/index";
 import { chunkForBindParameters } from "../db/bindParameterBudget";
 import { mapBounded } from "../lib/boundedConcurrency";
-import { createConcurrencyLimiter } from "../lib/mapWithConcurrency";
+import { createConcurrencyLimiter, mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { transientTransactionSqlState, withTransientTransactionRetry } from "../db/transientTransactionRetry";
 import { withLockOrderRecording } from "../db/lockOrderRecorder";
 import { isInTransaction } from "../db/ambientTransaction";
-import { actionCards, messages, messageReactions, agents, users, channels, threadFollows, servers, serverMembers, serverMembershipDepartures, userChannelInboxStates, channelHumans, channelAgents, messageMentions, mentionDeliveryOccurrences, jointChannels, jointChannelServers, attachmentCommentRefs, attachments, inboxNotificationFacts, inboxTargetMuteStates, tasks, externalReactionStates, externalActorProjections, externalAddressabilityProjections, externalAppInstalls, externalBindingAudienceSnapshots, externalChannelBindings, externalMentionFacts, externalMessageAuthorFacts, externalProjectionAvatarArtifacts } from "../db/schema";
+import { messageMutationStates, actionCards, messages, messageReactions, agents, users, channels, threadFollows, servers, serverMembers, serverMembershipDepartures, userChannelInboxStates, channelHumans, channelAgents, personalMessageHides, messageMentions, mentionDeliveryOccurrences, jointChannels, jointChannelServers, attachmentCommentRefs, attachments, inboxNotificationFacts, inboxTargetMuteStates, tasks, externalReactionStates, externalActorProjections, externalAddressabilityProjections, externalAppInstalls, externalAppRegistrations, externalBindingAudienceSnapshots, externalChannelBindings, externalMentionFacts, externalMessageAuthorFacts, externalProjectionAvatarArtifacts } from "../db/schema";
 import type { Server as SocketServer } from "socket.io";
 import type {
   AgentMessageDeliveryResult,
@@ -38,11 +44,17 @@ import { DEPRECATED_GRAVATAR_HASH,
   asServerId,
   isAgentApiExternalMessageForbiddenAuthorityField,
   isMessageCardMetadata,
-  isSlackBridgedExternalProvider,
+  externalProviderCapabilities,
   MESSAGE_REPLIES_SYNC_WINDOW_PRODUCER,
   currentDate,
   currentTimeMs,
   extractRaftMentionHandles,
+  imMemberMentionLabels,
+  mayHoldImMemberOldLabel,
+  imMemberLabelNameKey,
+  maskImMemberMentions,
+  type ImMemberMentionLabel,
+  structuredRaftMentionRanges,
   isSubConversationType,
   formatAgentTaskRefTail,
   formatRaftChannelTaskRef,
@@ -76,6 +88,7 @@ import {
   planChannelMuteHints,
   recordChannelMuteHintThreadPost,
 } from "./channelMuteHint";
+import { openCardHintEnabled, planOpenCardHints } from "./openCardHint";
 import { dmMainTimelineDeliveryNoteApplies, withDmMainTimelineDeliveryNote } from "./dmMainTimelineLab";
 import { sqlUuidOrNull } from "../db/sqlUuid";
 import { isShownUserAvatarUrl } from "./avatarService";
@@ -89,16 +102,16 @@ import {
   loadCanonicalTaskFactsByMessageId,
   projectTaskFactsOntoRows,
   toAgentTaskCurrentProjection,
-  withAgentTaskAssigneeMarks,
   withProjectedTaskFacts,
 } from "./messageTaskProjection";
+import { agentDelegatedByLabelField, agentDelegatedByOf, agentSenderMarkField, agentTaskAssigneeMarkOf, isLiveAgentRow, isLiveUserRow, withAgentAccountMarks, type AgentAccountMarks } from "./agentAccountMarks";
 import {
   getAttachmentsForMessages,
-  getThumbnailUrl,
   normalizeAttachmentFilename,
   resolveAttachmentMimeType,
 } from "../routes/attachments";
-import { updateMaxSeqRedis, getMaxSeqRedis } from "../replicaRouter";
+import { resolveAttachmentThumbnailUrl } from "./mediaSignedUrlService";
+import { updateMaxSeqRedis, getMaxSeqRedis, getChannelMaxSeqsRedis, seedChannelMaxSeqRedis } from "../replicaRouter";
 import { oncePushLagObserver, redisSyncDuration } from "../metrics";
 import { buildSearchText } from "./searchTokenizer";
 import * as agentPermalinkRenderService from "./agentPermalinkRenderService";
@@ -125,6 +138,8 @@ import { messageWithoutAgentHiddenActionCardSpec, withStoredActionCardSpec } fro
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { AgentSendIdempotencyConflictError, createOrReplayAgentSend, __hasAgentSendReplayDbOverrideForTests, type AgentSendInsertedTransactionInput } from "./agentSendReplayService";
 import { agentMessageCardFieldNamed, insertMessageCardRevision } from "./messageCardService";
+import { agentSystemPartsField, agentSystemPartsFields, agentSystemPartsFieldsAsStored } from "./agentSystemParts";
+import { agentMessageChangeFields, withMessageEditedAt, type AgentMessageChangeRow } from "./agentMessageChangeFields";
 export { AgentSendIdempotencyConflictError } from "./agentSendReplayService";
 import { messageFailureAttrs, traceQuerySpan } from "../tracing/queryTrace";
 import {
@@ -163,9 +178,10 @@ import {
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE, uuidShortIdRange } from "../lib/messageId";
 import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
+import { DetachedSendChain, holdsEarlyAnswer } from "./sendEarlyResponse";
 import { traceIdentityHash } from "../tracing/traceIdentity";
 import { sanitizeRouteErrorMessage } from "../tracing/routeFailure";
-import { readSyncHorizon, snapshotXidSpan, syncHorizonFromDatabase, syncLateCap, type SyncHorizon } from "./syncHorizon";
+import { readMessagesSeqLastValue, readSyncHorizon, snapshotXidSpan, syncHorizonFromDatabase, syncLateCap, syncSeqFromDatabase, type SyncHorizon } from "./syncHorizon";
 import { emitAgentInboxLateRowsTrace, readAgentInboxPullSnapshot, scanAgentInboxLateRows, type AgentInboxLateHanded, type AgentInboxPullSnapshot } from "./agentInboxLateRows";
 import { socketUserServerRoom } from "../socket/platformScope";
 import { insertExternalMentionFact, loadExternalMessageAuthors, resolveExternalMentionFromDurableAuthority } from "./externalProjectionService";
@@ -176,11 +192,12 @@ import {
 import {
   lockOrdinaryMessageExternalDeliveryAdmission,
   maybeEnqueueOrdinaryMessageExternalDelivery,
+  type OrdinaryMessageOutboundProviderSelection,
   runSlackBridgeOutboundAdmissionStage,
   runSlackBridgeOutboundPipelineStage,
+  selectOrdinaryMessageOutboundProvider,
   type SlackBridgeOutboundPipelineTopology,
 } from "./externalDeliveryOutboxService";
-import { resolveSlackOutboundMessageSurface } from "./slackBridgeDatabaseOutboundRuntime";
 import type { ResolvedAttachment } from "./attachmentRecord";
 const THREAD_JOIN_CONTEXT_WINDOW = 6;
 const AGENT_FORWARDED_ITEM_CONTENT_CHAR_LIMIT = 2_000;
@@ -303,6 +320,48 @@ async function traceMessageDbPhase<T>(
     });
     throw error;
   }
+}
+
+/**
+ * What Raft's own `@handle` reading sees of `content` (IM member mentions, #82,
+ * maskImMemberMentions): a one-word marked label, or one that
+ * names a current member of the channel's binding for the provider it names,
+ * is blanked (all of them when the members can't be read); a spaced marked
+ * stretch that names no one is Raft's to read (prose ending in `（飞书）` keeps
+ * its Raft `@`). `alsoMask`: labels an edited message already holds as IM
+ * mentions. `proseMarkedRanges`: the marked labels left to Raft.
+ */
+async function imMemberMentionMask(
+  content: string,
+  channel: { requestedChannelId: string; messageChannelId: string },
+  alsoMask: (label: ImMemberMentionLabel) => boolean = () => false,
+): Promise<{ masked: string; proseMarkedRanges: Array<{ start: number; end: number }> }> {
+  let members: { provider: string; keys: Set<string> } | null = null;
+  // Reading the members failed: every marked label is blanked, as if each named one (Tenny #82 review: rather
+  // no mention than a wrong one).
+  let unread = false;
+  if (imMemberMentionLabels(content).some((label) => label.provider !== null)) {
+    try {
+      members = await readInSavepoint(async () => {
+        const selection = await selectOrdinaryMessageOutboundProvider({ executor: getDb(), ...channel });
+        return selection.kind === "selected"
+          ? {
+            provider: selection.provider,
+            keys: await currentImMemberNameKeys(getDb(), selection.provider, selection.serverId, selection.bindingChannelId),
+          }
+          : null;
+      });
+    } catch (error) {
+      if (transientTransactionSqlState(error)) throw error;
+      unread = true;
+    }
+  }
+  const { masked, prose } = maskImMemberMentions(
+    content,
+    (label) => unread || (label.provider === members?.provider && members.keys.has(imMemberLabelNameKey(label.name) ?? "")),
+    alsoMask,
+  );
+  return { masked, proseMarkedRanges: prose.map(({ start, end }) => ({ start, end })) };
 }
 
 function getMentionHandles(content: string): string[] {
@@ -542,6 +601,8 @@ type MessageServiceDeps = {
   getJointThreadProjectionsForMember: typeof channelService.getJointThreadProjectionsForMember;
   renderAgentReadablePermalinks: typeof agentPermalinkRenderService.renderAgentReadablePermalinks;
   listAgents: typeof agentService.listAgents;
+  /** A server's App bots' earlier handles that still name them (agentHandleAliases.ts), by handle. */
+  listAgentHandleAliases: (serverId: string) => Promise<Map<string, string>>;
   getServerIdentity: (serverId: string) => Promise<{ slug: string } | null>;
   getServerMembers: typeof serverService.getServerMembers;
   shouldHideHumanDirectoryFromRequester: typeof serverService.shouldHideHumanDirectoryFromRequester;
@@ -697,6 +758,7 @@ const defaultMessageServiceDeps: MessageServiceDeps = {
   getJointThreadProjectionsForMember: channelService.getJointThreadProjectionsForMember,
   renderAgentReadablePermalinks: agentPermalinkRenderService.renderAgentReadablePermalinks,
   listAgents: agentService.listAgents,
+  listAgentHandleAliases: (serverId) => resolveAgentHandleAliases(getDb(), serverId),
   getServerIdentity: async (serverId) => {
     const server = await serverService.getServer(serverId);
     return server ? { slug: server.slug } : null;
@@ -732,6 +794,7 @@ function resolveMessageServiceDeps(): MessageServiceDeps {
       getActiveJointThreadProjectionsByCanonicalThread: async () => [],
       getJointThreadProjectionForMember: async () => null,
       ...(usesMockPersistence || persistenceUnavailable ? {
+        listAgentHandleAliases: async () => new Map<string, string>(),
         getServerIdentity: async () => null,
         shouldHideHumanDirectoryFromRequester: async () => false,
         shouldHideHumanDirectoryFromAgentRequester: async () => false,
@@ -1127,15 +1190,20 @@ function projectThreadLatestReplyPayload<T extends Record<string, unknown>>(
 ): Omit<T, StorageOnlyMessageSocketKey> & {
   senderDisplayName: string;
   senderAvatarUrl: string | null;
+  attachmentCount?: number;
 } {
   const projected = projectFrontendMessagePayload(payload);
   const externalAuthor = projected.externalAuthor && typeof projected.externalAuthor === "object"
     ? projected.externalAuthor as { avatarUrl?: unknown }
     : null;
+  // Same field as the page read's latestReplies[] (channelService
+  // getThreadSummaries): the inline preview labels the reply's attachments.
+  const attachmentCount = Array.isArray(projected.attachments) ? projected.attachments.length : 0;
   return {
     ...projected,
     senderDisplayName: typeof projected.senderName === "string" ? projected.senderName : "",
     senderAvatarUrl: typeof externalAuthor?.avatarUrl === "string" ? externalAuthor.avatarUrl : null,
+    ...(attachmentCount > 0 ? { attachmentCount } : {}),
   };
 }
 
@@ -1192,7 +1260,7 @@ export class UserRandomIdConflictError extends Error {
 }
 
 function isMessageRouteDomainError(error: unknown): boolean {
-  return error instanceof DmPeerNotMemberError
+  return isShadowControlFlow(error) || error instanceof DmPeerNotMemberError
     || error instanceof channelService.ChannelArchivedError
     || error instanceof MentionValidationError
     || error instanceof UserRandomIdConflictError
@@ -1240,6 +1308,8 @@ export type SystemMessageInboxFactProducer =
   | "task.deleted_summary"
   | "external_projection.inbound"
   | "slack_bridge.binding_paused"
+  | "im_bridge.feishu_pairing"
+  | "im_bridge.feishu_pair_state"
   | "server.admin_notice"
   | "worker.ended"
   | `test.${string}`;
@@ -1468,6 +1538,8 @@ async function recordInboxFactsForPersistedMessage(opts: {
   persistenceState?: PostPersistThreadReadPersistenceState;
   dedupeLogicalReceiverAcrossJointProjections?: boolean;
   suppressAgentDelivery?: boolean;
+  /** Only Agents the message mentions get a fact (they are the only ones it wakes); others still read the channel. */
+  agentFactsOnlyForMentioned?: boolean;
   /** System-message producer, forwarded to the notification outbox. */
   producer?: string | null;
 }) {
@@ -1488,6 +1560,7 @@ async function recordInboxFactsForPersistedMessage(opts: {
     receiverOpts: { suppressionReason?: InboxNotificationFactInput["suppressionReason"] } = {},
   ) => {
     if (receiverType === "agent" && opts.suppressAgentDelivery) return;
+    if (receiverType === "agent" && opts.agentFactsOnlyForMentioned && !mentionKeys.has(`agent:${receiverId}`)) return;
     const key = opts.dedupeLogicalReceiverAcrossJointProjections
       && (opts.jointProjections.length > 0 || opts.jointThreadProjection)
       ? `${receiverType}:${receiverId}`
@@ -1956,6 +2029,12 @@ export async function recordInboxFactsForPersistedMessages(
     targetVisibleMentionsByMessageId?: ReadonlyMap<string, readonly ResolvedMentionFact[]>;
     /** Unresolved external authors remain visible to humans without waking agents. */
     suppressAgentDelivery?: boolean;
+    /**
+     * Agent facts (and so delivery and wake) only for the Agents the message
+     * mentions: a provider whose messages wake only a named Agent (Feishu,
+     * design 4.3). The others still read it in the channel.
+     */
+    agentFactsOnlyForMentioned?: boolean;
     /** Collapse a joint member present on multiple projections to one global receipt. */
     dedupeLogicalReceiverAcrossJointProjections?: boolean;
   },
@@ -2070,6 +2149,7 @@ export async function recordInboxFactsForPersistedMessages(
       dedupeLogicalReceiverAcrossJointProjections:
         opts.dedupeLogicalReceiverAcrossJointProjections,
       suppressAgentDelivery: opts.suppressAgentDelivery,
+      agentFactsOnlyForMentioned: opts.agentFactsOnlyForMentioned,
       producer: opts.inboxFactPolicy.producer,
     });
     totalFacts += factCount;
@@ -2241,7 +2321,7 @@ async function addMemberWithMembershipSystemMessage(
     await assertChannelWritableInTransaction(tx, input.channel.id);
     // The type the storage and the capability checks above and below were
     // chosen for, read again under the writer lock: an online conversion's
-    // switch (channel_conversion_online_move_v1) may have made the channel
+    // switch may have made the channel
     // joint since. Then nothing is written; the request is refused as
     // "conversion in progress" (409) and a retry takes the joint path.
     const [current] = await tx.select({ type: channels.type }).from(channels).where(eq(channels.id, input.channel.id)).for("key share");
@@ -2484,7 +2564,7 @@ export function isSlackBridgedExternalMessage(message: {
   externalAuthor?: { provider: string; actorKind?: string } | null;
 }): boolean {
   return message.senderType === "external_projection"
-    && isSlackBridgedExternalProvider(message.externalAuthor?.provider)
+    && externalProviderCapabilities(message.externalAuthor?.provider).rendersAsOrdinaryMessage
     && message.externalAuthor?.actorKind !== "unknown";
 }
 
@@ -2533,6 +2613,11 @@ export function projectAgentVisibleHttpMessageResponse(
     && isAgentPersonallyMentioned(message.mentions, viewerAgentId);
   const envelope: Record<string, unknown> = {
     ...withoutWebOnlyMessageFields(messageWithoutAgentHiddenActionCardSpec(message)),
+    // The sender's name is the row's; its mark goes with it, and the assistant's on `delegatedBy`. A row that did not
+    // go through withAgentAccountMarks is marked.
+    ...agentSenderMarkField(message, "camel"),
+    ...agentDelegatedByLabelField(message),
+    ...(agentTaskAssigneeMarkOf(message, message.taskAssigneeName ?? null) && { taskAssigneeNoCurrentHandle: true as const }),
     senderType: toAgentVisibleSenderType(message.senderType, message.messageType),
     content: renderAgentVisibleMessageContent(message, ordinaryRenderedContent),
     ...(external ? toAgentVisibleExternalMessage(message, "camel") : {}),
@@ -2568,12 +2653,24 @@ function toAgentVisibleTaskAssigneeType(taskAssigneeType: InternalActorType | nu
   return taskAssigneeType === "user" ? "human" : "agent";
 }
 
-function getAgentVisibleTaskAssigneeName(message: {
+/**
+ * A message's own task assignee as an agent-facing envelope names it: the
+ * name and its mark, decided together (agentTaskAssigneeMarkOf). The name is
+ * a handle only when the agent-only step (withAgentAccountMarks) found the
+ * assignee live; a row that names one without having been through the step
+ * is marked.
+ */
+export function getAgentVisibleTaskAssigneeName(message: {
+  taskAssigneeType?: unknown;
   taskAssigneeId?: string | null;
   taskAssigneeName?: string | null;
   claimedByName?: string | null;
-}): string | null {
-  return message.taskAssigneeName ?? message.claimedByName ?? null;
+} & AgentAccountMarks): { task_assignee_name: string | null; task_assignee_no_current_handle?: true } {
+  const name = message.taskAssigneeName ?? message.claimedByName ?? null;
+  return {
+    task_assignee_name: name,
+    ...(agentTaskAssigneeMarkOf(message, name) && { task_assignee_no_current_handle: true as const }),
+  };
 }
 
 /**
@@ -2611,13 +2708,33 @@ export async function getLatestSenderTimezone(
  */
 export type SenderIdentity = {
   uniqueName: string;
+  /**
+   * Whether `uniqueName` is not a live account's own handle (isLiveUserRow /
+   * isLiveAgentRow, the test of platform liveActorNames): a deleted agent, one
+   * of a closed server, a retired or deleted person, one with no name, or no row. `false` only for
+   * an account found live, and for a sender that is not an account (Raft
+   * itself, someone outside Raft). agentSenderNameFields reads it.
+   */
+  noCurrentHandle: boolean;
   description: AttributedDescription | null;
   /** Absent for a system or external sender (no origin). */
   origin?: OriginSubject | null;
   postingServer?: OriginServer | null;
 };
 
-async function getSenderIdentity(
+/**
+ * `sender_name` and its mark as a delivery carries them: the one way a
+ * delivery names its sender, so the name never goes out without the mark.
+ * Marked unless the identity says the account was found live (or the sender
+ * is not an account): an identity built without the field is marked. A
+ * system message (`message.messageType`) is Raft's own, whoever it is stored
+ * under: never marked, as on a stored row (agentAccountMarks hasAccountSender).
+ */
+export function agentSenderNameFields(identity: Pick<SenderIdentity, "uniqueName"> & { noCurrentHandle?: boolean }, message: { messageType?: unknown }): { sender_name: string; sender_no_current_handle?: true } {
+  return { sender_name: identity.uniqueName, ...(message.messageType !== "system" && identity.noCurrentHandle !== false && { sender_no_current_handle: true as const }) };
+}
+
+export async function getSenderIdentity(
   senderType: "user" | "agent",
   senderId: string,
   fallbackName: string,
@@ -2628,6 +2745,7 @@ async function getSenderIdentity(
     const [user] = await db
       .select({
         name: users.name,
+        retiredAt: users.retiredAt,
         description: users.description,
         nonGuestServerIds: sql<string[]>`COALESCE((
           SELECT array_agg(${serverMembers.serverId}::text) FROM ${serverMembers}
@@ -2645,6 +2763,7 @@ async function getSenderIdentity(
       .where(eq(users.id, senderId));
     return {
       uniqueName: user?.name || fallbackName,
+      noCurrentHandle: !isLiveUserRow(user),
       description: user?.description
         ? { text: user.description, subject: { kind: "human", nonGuestServerIds: user.nonGuestServerIds } }
         : null,
@@ -2654,12 +2773,13 @@ async function getSenderIdentity(
   }
 
   const [agent] = await db
-    .select({ name: agents.name, description: agents.description, serverId: agents.serverId, serverSlug: servers.slug })
+    .select({ name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt, description: agents.description, serverId: agents.serverId, serverSlug: servers.slug })
     .from(agents)
     .leftJoin(servers, eq(servers.id, agents.serverId))
     .where(eq(agents.id, senderId));
   return {
     uniqueName: agent?.name || fallbackName,
+    noCurrentHandle: !isLiveAgentRow(agent),
     description: agent?.description
       ? { text: agent.description, subject: { kind: "agent", serverId: agent.serverId } }
       : null,
@@ -2749,8 +2869,9 @@ export async function createMessage(
   content: string,
   messageType: "chat" | "system" = "chat",
   taskFields?: { taskStatus: "todo"; taskNumber: number },
-  extraFields?: { threadId?: string | null; agentSendKey?: string | null; randomId?: string | null; actionMetadata?: unknown | null; causalActorType?: "user" | "agent" | null; causalActorId?: string | null; systemSubtype?: string | null; countsUnread?: boolean; quietForPeople?: boolean; senderTimezone?: string | null; delegatedByAgentId?: string | null; voiceCallId?: string | null; sentByWorkerLaunchId?: string | null },
+  extraFields?: { threadId?: string | null; agentSendKey?: string | null; randomId?: string | null; actionMetadata?: unknown | null; causalActorType?: "user" | "agent" | null; causalActorId?: string | null; systemSubtype?: string | null; countsUnread?: boolean; quietForPeople?: boolean; senderTimezone?: string | null; delegatedByAgentId?: string | null; voiceCallId?: string | null; sentByWorkerLaunchId?: string | null; /** A system message's quoted spans (storedSystemTextParts of the `systemText` that made `content`). */ systemParts?: StoredSystemTextPart[] | null },
   executor?: DatabaseExecutor,
+  envelope?: PreparedMessageEnvelope,
 ) {
   // #321: a line that is not people activity (history-only, agents-only,
   // noise) brings back no person's Done channel row where
@@ -2764,7 +2885,7 @@ export async function createMessage(
   });
   const skipsPeopleDone = !peopleKind && !quietForPeopleInput && await peopleActivityRowsEnabledForChannel(channelId, executor);
   const persist = async (db: DatabaseExecutor, storageChannelId: string = channelId) => {
-    const [message] = await insertMessageBody(db, {
+    const [message] = await insertChatBody(db, {
       channelId: storageChannelId,
       senderType,
       senderId,
@@ -2778,8 +2899,7 @@ export async function createMessage(
       // Written once, never updated: true only for a people-quiet kind whose
       // caller resolved the flag on (resolveSystemMessageQuietForPeople).
       quietForPeople: systemMessageQuietForPeople(messageType, extraFields?.systemSubtype, extraFields?.quietForPeople === true),
-    })
-      .returning();
+    }, envelope, false);
     // A line quiet for people (#319) brings back no one's Done channel row
     // (user_channel_inbox_states is people only), nor, where
     // people_activity_rows_v0 is on, a line that is not people activity
@@ -2811,8 +2931,8 @@ export async function createMessage(
   // row goes to where the face stores (lockAndResolveMessageStorage, under
   // the writer fence's lock). In particular, a notice for a channel an online
   // conversion's switch made joint after the caller looked at it is stored in
-  // canonical storage, not stranded on the face (channel_conversion_online_move_v1
-  // step 5). An ordinary channel (also one moving online: its mover takes
+  // canonical storage, not stranded on the face (the online
+  // move's step 5). An ordinary channel (also one moving online: its mover takes
   // what lands in the source) is stored in itself, as before.
   return withChannelWriterFence(channelId, async (tx) => persist(tx, await storageForLocalFaceWrite(tx, channelId)));
 }
@@ -2891,6 +3011,7 @@ export async function prepareSystemMessageForOrderedDelivery(
     causalActorType: provenance?.causalActor?.type ?? null,
     causalActorId: provenance?.causalActor?.id ?? null,
     systemSubtype: provenance?.systemSubtype ?? null,
+    systemParts: null,
     countsUnread: true,
     agentOnly: systemMessageAgentOnly("system", provenance?.systemSubtype),
     // The ordered-delivery path writes no people-quiet kind (app reminders).
@@ -2990,8 +3111,16 @@ export async function persistPreparedSystemMessage(
   });
 }
 
+type ImMemberMentionRequest = {
+  picks: ReadonlyArray<{ id: string; name: string }>;
+  /** Marked labels Raft's `@handle` reading did not skip (imMemberMentionMask). */
+  proseMarkedRanges: ReadonlyArray<{ start: number; end: number }>;
+};
+
 type NewChatMessageTransactionFacts = {
   targetVisibleMentions: ResolvedMentionFact[];
+  /** IM members named with `@` in the body (imMemberMentionService): told to the sender only. */
+  imMemberMentions?: { outcomes: ImMemberMentionOutcome[]; bareHandlesNotified: string[]; spans: ExternalMentionSpan[] };
   resolvedMentions: ResolvedMentionFact[];
   pendingMentionActions: PendingMentionAction[];
   outboundDeliveryId: string | null;
@@ -3004,6 +3133,126 @@ type NewChatMessageTransactionFacts = {
  * executor boundary deliberately exists before the additive outbox migration
  * so no producer has to grow a post-commit hook later.
  */
+/**
+ * External (provider-side) structured mentions: a picker-confirmed
+ * `@<handle>` becomes an `external_mention_facts` row so the outbound
+ * renderer can swap the visible text for the provider's mention. Never
+ * written into `message_mentions`, which is "wake a Raft human/agent";
+ * external projections are not Raft actors. Returns the mentions to show in
+ * the message payload.
+ *
+ * Resolved only for the provider `selection` picked for this message
+ * (selectOrdinaryMessageOutboundProvider: routing facts only, so it does not
+ * depend on a send runtime being installed in this process), and only on that
+ * provider's active bindings, on the server and local binding channel the
+ * selection was made on, with a matched, unexpired audience snapshot. With
+ * no provider or two (ambiguous), nothing is resolved and the message is
+ * committed as it is. Resolution is scoped to this channel's active binding's
+ * addressability (joint: the requested binding's own projection set, so a
+ * member of server A can't address a provider user only visible on server
+ * B's binding). Design "飞书 bridge MVP" 7.2, step 0-C.
+ */
+export async function recordOrdinaryMessageExternalMentionFacts(input: {
+  executor: DatabaseExecutor;
+  message: typeof messages.$inferSelect;
+  requestedChannelId: string;
+  mentions: readonly StructuredMentionInput[];
+  selection: OrdinaryMessageOutboundProviderSelection;
+}): Promise<ResolvedMentionFact[]> {
+  if (input.selection.kind !== "selected") return [];
+  const provider = input.selection.provider;
+  const externalMentions = input.mentions.filter((m) => m.type === "external");
+  const targetVisibleMentions: ResolvedMentionFact[] = [];
+  // The bindings of the selected provider on the local pair the selection was made on (a thread
+  // resolves through its parent, a Joint host projection through its local binding row), in that
+  // server: the same coordinates selectOrdinaryMessageOutboundProvider used.
+  const bindings = await input.executor.select({
+    id: externalChannelBindings.id,
+    connectionEpoch: externalChannelBindings.connectionEpoch,
+    bindingEpoch: externalChannelBindings.bindingEpoch,
+    providerConversationId: externalChannelBindings.providerConversationId,
+    registrationId: externalChannelBindings.registrationId,
+    installId: externalChannelBindings.installId,
+  }).from(externalChannelBindings)
+    .innerJoin(externalAppRegistrations, eq(externalAppRegistrations.id, externalChannelBindings.registrationId))
+    .where(and(
+      eq(externalChannelBindings.serverId, input.selection.serverId),
+      eq(externalChannelBindings.channelId, input.selection.bindingChannelId),
+      eq(externalChannelBindings.state, "active"),
+      sql`${externalAppRegistrations.provider} = ${provider}`,
+    ));
+  for (const binding of bindings) {
+    // Feishu has no pair-wide audience snapshot: each picked member is recorded against its own row
+    // (feishuBridgeMentionFacts.ts; peng #botiverse-raft-IM-bridge:#73).
+    if (provider === "feishu") {
+      targetVisibleMentions.push(...await recordFeishuMentionFacts({
+        executor: input.executor,
+        serverId: input.selection.serverId,
+        messageId: input.message.id,
+        content: input.message.content,
+        binding,
+        mentions: externalMentions.map((mention) => ({ id: mention.id, name: mention.name })),
+        now: new Date(),
+      }));
+      continue;
+    }
+    const [install] = await input.executor.select({
+      providerAuthorityId: externalAppInstalls.providerAuthorityId,
+    }).from(externalAppInstalls).where(
+      eq(externalAppInstalls.id, binding.installId),
+    ).limit(1);
+    if (!install) continue;
+    const snapshots = await input.executor.select({
+      audienceRevision: externalBindingAudienceSnapshots.audienceRevision,
+    }).from(externalBindingAudienceSnapshots).where(and(
+      eq(externalBindingAudienceSnapshots.bindingId, binding.id),
+      eq(externalBindingAudienceSnapshots.bindingEpoch, binding.bindingEpoch),
+      eq(externalBindingAudienceSnapshots.status, "matched"),
+      gt(externalBindingAudienceSnapshots.expiresAt, new Date()),
+    )).orderBy(desc(externalBindingAudienceSnapshots.audienceRevision)).limit(1);
+    const revision = snapshots[0]?.audienceRevision;
+    if (revision === undefined || !Number.isSafeInteger(revision) || revision <= 0) continue;
+    for (const mention of externalMentions) {
+      const resolution = await resolveExternalMentionFromDurableAuthority({
+        executor: input.executor,
+        rawHandle: mention.name.trim(),
+        explicitProjectionId: mention.id,
+        raftPrincipalCollision: false,
+        now: new Date(),
+        context: {
+          provider,
+          appRegistrationId: binding.registrationId,
+          installId: binding.installId,
+          workspaceId: install.providerAuthorityId,
+          connectionEpoch: binding.connectionEpoch,
+          bindingId: binding.id,
+          bindingEpoch: binding.bindingEpoch,
+          conversationId: binding.providerConversationId,
+          memberRevision: revision,
+          contextRevision: revision,
+        },
+      });
+      if (resolution.kind === "resolved") {
+        await insertExternalMentionFact({
+          executor: input.executor,
+          messageId: input.message.id,
+          fact: resolution.fact,
+        });
+        // Surface the external mention in the message payload so the Raft
+        // side renders it as styled text (not a plain `@handle`). Not a
+        // `message_mentions` row — inbox/notify consumers filter by
+        // `type === "user"` / `"agent"` and never see this entry.
+        targetVisibleMentions.push({
+          type: "external",
+          id: resolution.fact.projectionId,
+          name: resolution.fact.handleAtSendTime,
+        });
+      }
+    }
+  }
+  return targetVisibleMentions;
+}
+
 async function finalizeNewChatMessageInTransaction(opts: {
   executor: DatabaseExecutor;
   message: typeof messages.$inferSelect;
@@ -3021,6 +3270,8 @@ async function finalizeNewChatMessageInTransaction(opts: {
   jointProjections: channelService.JointChannelProjection[];
   jointThreadProjection: channelService.JointThreadProjection | null;
   ordinaryExternalProjectionDecision: OrdinaryMessageExternalProjectionDecision;
+  /** Set when the content can mention IM members (an `@`, or picks): the IM members bound by id. */
+  imMemberMentionRequest?: ImMemberMentionRequest | null;
   deps: MessageServiceDeps;
 }): Promise<NewChatMessageTransactionFacts> {
   const {
@@ -3139,93 +3390,80 @@ async function finalizeNewChatMessageInTransaction(opts: {
     });
   }
 
-  // External (Slack-side) structured mentions: a picker-confirmed
-  // `@<slack-handle>` becomes an `external_mention_facts` row so the outbound
-  // renderer can swap the visible text for `<@U…>`. Never written into
-  // `message_mentions` — that table is "wake a Raft human/agent" and external
-  // projections are not Raft actors. Resolution is scoped to this channel's
-  // active binding's addressability (joint: the requested binding's own
-  // projection set, so a member of server A can't address a Slack user only
-  // visible on server B's binding).
+  // External structured mentions, resolved for the provider this message would bridge to
+  // (recordOrdinaryMessageExternalMentionFacts). The selection is made once here and handed to
+  // the enqueue below, so both see the same provider.
   const externalMentions = (opts.mentions ?? []).filter((m) => m.type === "external");
+  let outboundProviderSelection: OrdinaryMessageOutboundProviderSelection | undefined;
   if (externalMentions.length > 0 && channel) {
-    // Bindings live on the authority channel — a thread resolves through its
-    // parent, a Joint projection through the local binding row.
-    const surface = await readInSavepoint(() => resolveSlackOutboundMessageSurface({
+    outboundProviderSelection = await readInSavepoint(() => selectOrdinaryMessageOutboundProvider({
       executor,
       requestedChannelId,
       messageChannelId: message.channelId,
     })).catch((error: unknown) => {
       console.warn(
-        "messageService external mention surface resolution failed",
+        "messageService external mention provider selection failed",
         { messageId: message.id, error: error instanceof Error ? error.name : "unknown" },
       );
-      return null;
+      return undefined;
     });
-    const bindings = surface ? await executor.select({
-      id: externalChannelBindings.id,
-      connectionEpoch: externalChannelBindings.connectionEpoch,
-      bindingEpoch: externalChannelBindings.bindingEpoch,
-      providerConversationId: externalChannelBindings.providerConversationId,
-      registrationId: externalChannelBindings.registrationId,
-      installId: externalChannelBindings.installId,
-    }).from(externalChannelBindings).where(and(
-      eq(externalChannelBindings.channelId, surface.bindingChannelId),
-      eq(externalChannelBindings.state, "active"),
-    )) : [];
-    for (const binding of bindings) {
-      const [install] = await executor.select({
-        providerAuthorityId: externalAppInstalls.providerAuthorityId,
-      }).from(externalAppInstalls).where(
-        eq(externalAppInstalls.id, binding.installId),
-      ).limit(1);
-      if (!install) continue;
-      const snapshots = await executor.select({
-        audienceRevision: externalBindingAudienceSnapshots.audienceRevision,
-      }).from(externalBindingAudienceSnapshots).where(and(
-        eq(externalBindingAudienceSnapshots.bindingId, binding.id),
-        eq(externalBindingAudienceSnapshots.bindingEpoch, binding.bindingEpoch),
-        eq(externalBindingAudienceSnapshots.status, "matched"),
-        gt(externalBindingAudienceSnapshots.expiresAt, new Date()),
-      )).orderBy(desc(externalBindingAudienceSnapshots.audienceRevision)).limit(1);
-      const revision = snapshots[0]?.audienceRevision;
-      if (revision === undefined || !Number.isSafeInteger(revision) || revision <= 0) continue;
-      for (const mention of externalMentions) {
-        const resolution = await resolveExternalMentionFromDurableAuthority({
-          executor,
-          rawHandle: mention.name.trim(),
-          explicitProjectionId: mention.id,
-          raftPrincipalCollision: false,
-          now: new Date(),
-          context: {
-            provider: "slack",
-            appRegistrationId: binding.registrationId,
-            installId: binding.installId,
-            workspaceId: install.providerAuthorityId,
-            connectionEpoch: binding.connectionEpoch,
-            bindingId: binding.id,
-            bindingEpoch: binding.bindingEpoch,
-            conversationId: binding.providerConversationId,
-            memberRevision: revision,
-            contextRevision: revision,
-          },
+    if (outboundProviderSelection) {
+      targetVisibleMentions.push(...await recordOrdinaryMessageExternalMentionFacts({
+        executor,
+        message,
+        requestedChannelId,
+        mentions: externalMentions,
+        selection: outboundProviderSelection,
+      }));
+    }
+  }
+
+  // IM members named with `@` in the body (imMemberMentionService, design #botiverse-raft-IM-bridge:#82):
+  // an ordinary chat message a Raft member or agent wrote, never a card, forward, system or bridged one.
+  let imMemberMentions: NewChatMessageTransactionFacts["imMemberMentions"];
+  if (
+    channel
+    && opts.imMemberMentionRequest
+    && message.messageType === "chat"
+    && message.actionMetadata == null
+    && opts.ordinaryExternalProjectionDecision.eligible
+    && (message.content.includes("@") || mayHoldImMemberOldLabel(message.content) || opts.imMemberMentionRequest.picks.length > 0)
+  ) {
+    const selection = outboundProviderSelection ?? await readInSavepoint(() => selectOrdinaryMessageOutboundProvider({
+      executor,
+      requestedChannelId,
+      messageChannelId: message.channelId,
+    })).catch(() => undefined);
+    outboundProviderSelection ??= selection;
+    const request = opts.imMemberMentionRequest;
+    if (selection?.kind === "selected") {
+      const picked = targetVisibleMentions.filter((mention) => mention.type === "external");
+      const work = () => recordImMemberMentionsAtSend({
+        executor,
+        serverId: selection.serverId,
+        messageId: message.id,
+        content: message.content,
+        provider: selection.provider,
+        bindingChannelId: selection.bindingChannelId,
+        raftResolvedHandles: new Set((opts.mentionResolution?.targets ?? []).map((target) => target.rawHandle.toLocaleLowerCase("en-US"))),
+        alreadyMentionedProjectionIds: new Set(picked.map((mention) => mention.id)),
+        takenRanges: picked.flatMap((mention) => structuredRaftMentionRanges(message.content, mention.name)),
+        proseMarkedRanges: request.proseMarkedRanges,
+        picks: request.picks,
+      });
+      const recorded = await (isInTransaction() ? getDb().transaction(work) : work()).catch((error: unknown) => {
+        // A transient conflict retries the whole send; anything else costs only the IM mentions.
+        if (transientTransactionSqlState(error)) throw error;
+        console.warn("messageService IM member mentions failed", {
+          messageId: message.id,
+          error: error instanceof Error ? error.name : "unknown",
         });
-        if (resolution.kind === "resolved") {
-          await insertExternalMentionFact({
-            executor,
-            messageId: message.id,
-            fact: resolution.fact,
-          });
-          // Surface the external mention in the message payload so the Raft
-          // side renders it as styled text (not a plain `@handle`). Not a
-          // `message_mentions` row — inbox/notify consumers filter by
-          // `type === "user"` / `"agent"` and never see this entry.
-          targetVisibleMentions.push({
-            type: "external",
-            id: resolution.fact.projectionId,
-            name: resolution.fact.handleAtSendTime,
-          });
-        }
+        return null;
+      });
+      if (recorded) {
+        // Not in `mentions`: a mention with a place is drawn from `externalMentionSpans` only, as on a re-read
+        // (getMentionFactsForMessages leaves facts with a span out).
+        imMemberMentions = { outcomes: recorded.outcomes, bareHandlesNotified: recorded.bareHandlesNotified, spans: recorded.spans };
       }
     }
   }
@@ -3239,6 +3477,7 @@ async function finalizeNewChatMessageInTransaction(opts: {
     authorName: opts.authorName,
     sourceText: message.content,
     decision: opts.ordinaryExternalProjectionDecision,
+    providerSelection: outboundProviderSelection,
   });
 
   await failpoints.hit(
@@ -3259,6 +3498,7 @@ async function finalizeNewChatMessageInTransaction(opts: {
 
   return {
     targetVisibleMentions,
+    ...(imMemberMentions ? { imMemberMentions } : {}),
     resolvedMentions,
     pendingMentionActions,
     outboundDeliveryId: outboundDelivery?.delivery.id ?? null,
@@ -3267,6 +3507,7 @@ async function finalizeNewChatMessageInTransaction(opts: {
 }
 
 async function createOrReplayUserRandomSend(opts: {
+  envelope?: PreparedMessageEnvelope;
   channelId: string;
   isDmSend: boolean;
   authorityChannelId: string;
@@ -3276,7 +3517,8 @@ async function createOrReplayUserRandomSend(opts: {
   content: string;
   randomId: string;
   senderTimezone: string | null;
-  delegatedByAgentId?: string | null;
+  /** A voice call's question, posted as its caller (agentVoiceCallService askThroughWorker). */
+  voiceCallId?: string | null;
   attachmentIds?: string[];
   actionMetadata?: unknown | null;
   channel: typeof channels.$inferSelect | null | undefined;
@@ -3290,6 +3532,7 @@ async function createOrReplayUserRandomSend(opts: {
   jointProjections: channelService.JointChannelProjection[];
   jointThreadProjection: channelService.JointThreadProjection | null;
   ordinaryExternalProjectionDecision: OrdinaryMessageExternalProjectionDecision;
+  imMemberMentionRequest?: ImMemberMentionRequest | null;
   deps: MessageServiceDeps;
 }, executor?: DatabaseExecutor) {
   const run = async (tx: DatabaseExecutor) => {
@@ -3304,20 +3547,19 @@ async function createOrReplayUserRandomSend(opts: {
       }),
       { preserveError: isMessageRouteDomainError },
     );
-    const insertAttempt = () => insertMessageBody(tx, {
+    const insertAttempt = () => insertChatBody(tx, {
       channelId: opts.channelId,
       senderType: "user",
       senderId: opts.senderId,
       randomId: opts.randomId,
       senderTimezone: opts.senderTimezone,
-      delegatedByAgentId: opts.delegatedByAgentId ?? null,
+      delegatedByAgentId: null,
+      voiceCallId: opts.voiceCallId ?? null,
       content: opts.content,
       messageType: "chat",
       searchText: buildSearchText(opts.content),
       actionMetadata: opts.actionMetadata ?? null,
-    })
-      .onConflictDoNothing()
-      .returning();
+    }, opts.envelope, true);
     const insertRows = await runSlackBridgeOutboundAdmissionStage(
       "source_insert",
       async () => failpoints.enabled
@@ -3455,6 +3697,7 @@ async function createOrReplayUserRandomSend(opts: {
       jointProjections: opts.jointProjections,
       jointThreadProjection: opts.jointThreadProjection,
       ordinaryExternalProjectionDecision: opts.ordinaryExternalProjectionDecision,
+      imMemberMentionRequest: opts.imMemberMentionRequest,
       deps: opts.deps,
     });
 
@@ -3660,10 +3903,15 @@ export function buildPersistedMessageFrontendPayload<
     mentions: ResolvedMentionFact[];
     /** RFC 077: the assistant that sent this for its owner (the label message lists carry). */
     delegatedBy?: DelegatedByLabel | null;
+    /** Where the body names IM members with `@` (imMemberMentionService); people's clients only. */
+    externalMentionSpans?: ExternalMentionSpan[];
   },
 ) {
   return {
-    ...omitSenderTimezone(message),
+    // Neither the agent-only zone nor the Server's own spans (messages.system_parts) are on what a person's client is sent or answered.
+    ...omitSystemParts(omitSenderTimezone(message)),
+    editedAt: null, deletedBy: null,
+    mutableUntil: new Date(message.createdAt.getTime() + MESSAGE_MUTATION_WINDOW_MS).toISOString(),
     delegatedBy: fields.delegatedBy ?? null,
     // Manifest v7 declares deletedAt present on message:new; set it explicitly so the key never
     // depends on the row shape. A brand-new row is never retracted, so this is null in practice.
@@ -3677,6 +3925,7 @@ export function buildPersistedMessageFrontendPayload<
     reactions: [] as MessageReactionSummary[],
     commentRef: null as EnrichedMessageRow["commentRef"],
     externalAuthor: null as EnrichedMessageRow["externalAuthor"],
+    ...(fields.externalMentionSpans?.length ? { externalMentionSpans: fields.externalMentionSpans } : {}),
   };
 }
 
@@ -3803,7 +4052,7 @@ async function emitPersistedMessageToFrontend(
       for (const projection of projections) {
         await runSlackBridgeOutboundPipelineStage(
           "frontend_max_seq",
-          () => updateMaxSeq(projection.serverId, message.seq),
+          () => updateMaxSeq(projection.serverId, message.seq, projection.localChannelId),
           { topology },
         );
         const payload = await runSlackBridgeOutboundPipelineStage(
@@ -3902,7 +4151,7 @@ async function emitPersistedMessageToFrontend(
       for (const projection of jointThreadProjections) {
         await runSlackBridgeOutboundPipelineStage(
           "frontend_max_seq",
-          () => updateMaxSeq(projection.localServerId, message.seq),
+          () => updateMaxSeq(projection.localServerId, message.seq, projection.localThreadChannelId),
           { topology },
         );
         // A line quiet for people (step 2c) brings back no one's Done row;
@@ -4071,7 +4320,7 @@ async function emitPersistedMessageToFrontend(
   if (channel) {
     await runSlackBridgeOutboundPipelineStage(
       "frontend_max_seq",
-      () => updateMaxSeq(channel.serverId, message.seq),
+      () => updateMaxSeq(channel.serverId, message.seq, channel.id),
       { topology },
     );
   }
@@ -4187,9 +4436,10 @@ export function normalizeUnfollowReason(reason: unknown): string | undefined {
 }
 
 /** The line an agent's unfollow posts: "@agent stopped following this thread", plus ": <reason>" when given. */
-export function buildUnfollowNotice(agentName: string, target: "thread" | "task", reason?: string): string {
+export function buildUnfollowNotice(agentName: string, target: "thread" | "task", reason?: string): SystemText {
   const line = `@${agentName} stopped following this ${target}`;
-  return reason ? `${line}: ${summarizeForSystemMessage(reason)}` : line;
+  // The reason is the agent's own text: a quoted value of the line (shared systemText.ts).
+  return reason ? systemText`${line}: ${quoted("reason", summarizeForSystemMessage(reason))}` : plainSystemText(line);
 }
 
 /**
@@ -4207,7 +4457,7 @@ export function buildTaskStatusChangeNotice(
   title: string,
   status: string,
   backlogReason?: string,
-): string {
+): SystemText {
   return formatTaskStatusLine(actorName, taskNumber, summarizeForSystemMessage(title), status, backlogReason);
 }
 
@@ -4360,7 +4610,13 @@ export async function broadcastSystemMessage(
   io: SocketServer,
   agentOrchestrator: AgentOrchestrator,
   channelId: string,
-  content: string,
+  /**
+   * The line. A `SystemText` (shared systemText.ts) when it holds values
+   * someone else wrote: its spans are stored with the row
+   * (`messages.system_parts`) and an agent reads those values apart from
+   * Raft's words. A plain string is stored with none.
+   */
+  text: string | SystemText,
   opts: {
     inboxFactPolicy: SystemMessageInboxFactPolicy;
     /**
@@ -4383,7 +4639,7 @@ export async function broadcastSystemMessage(
      * this row (its own line after the content). Not stored on the row: people
      * never see it, and history shows the row's content alone.
      */
-    agentDeliveryNote?: string;
+    agentDeliveryNote?: SystemText;
     /** Durable message + mention + inbox facts already committed by caller. */
     persistedMessage?: typeof messages.$inferSelect;
     /** Structured metadata stored on the new system row (ignored with `persistedMessage`). */
@@ -4403,6 +4659,7 @@ export async function broadcastSystemMessage(
   },
 ) {
   const deps = resolveMessageServiceDeps();
+  const content = typeof text === "string" ? text : text.content;
   if (
     opts.persistedMessage
     && (
@@ -4425,6 +4682,7 @@ export async function broadcastSystemMessage(
       countsUnread: await resolveSystemMessageCountsUnread(opts.inboxFactPolicy.producer, channel?.serverId),
       quietForPeople: await resolveSystemMessageQuietForPeople(opts.inboxFactPolicy.producer, channel?.serverId),
       ...(opts.actionMetadata != null ? { actionMetadata: opts.actionMetadata } : {}),
+      ...(typeof text === "string" ? {} : { systemParts: storedSystemTextParts(text) }),
     });
   const personalAttentionTargets = [
     ...(opts.personalAttentionTargets ?? []),
@@ -4434,7 +4692,8 @@ export async function broadcastSystemMessage(
   // (buildPersistedMessageFrontendPayload), with REST's values for a system
   // row: no sender description/membership, no attachments or reactions yet.
   const enriched = {
-    ...message,
+    // Without the row's spans: this object is what the sockets and the callers get; the agents' parts are built from `message`.
+    ...omitSystemParts(message),
     // Manifest v7: deletedAt is present on message:new (a system row is never retracted).
     deletedAt: message.deletedAt ?? null,
     senderName: "System",
@@ -4635,7 +4894,7 @@ export async function broadcastSystemMessage(
   if (!channel) return enriched;
 
   // Track max seq for heartbeat (P2)
-  updateMaxSeq(channel.serverId, message.seq);
+  updateMaxSeq(channel.serverId, message.seq, channel.id);
 
   const agentsInChannel: AgentDeliveryCandidate[] = isSubConversationType(channel.type)
     ? await withThreadPersonalAttentionAgents(
@@ -4690,6 +4949,10 @@ export async function broadcastSystemMessage(
   if (opts.awaitAgentDelivery && targetedAgents.length === 0) {
     throw new Error("SYSTEM_MESSAGE_AGENT_DELIVERY_TARGET_MISSING");
   }
+  // The row's quoted values, cut before the permalink render and the delivery note (agentSystemParts.ts).
+  const systemPartsField = targetedAgents.length > 0
+    ? await agentSystemPartsField(message, channel.serverId, { agentDeliveryNote: opts.agentDeliveryNote, renderPermalinks: systemPartsPermalinks(deps) })
+    : {};
   // Each recipient's payload (a DM resolves the agent-facing names, reads only
   // for a DM), then one channel batch: agent rows and access read once.
   const deliveries: Array<{ agentId: string; message: AgentMessage; options?: DeliverMessageOptions }> = [];
@@ -4705,6 +4968,7 @@ export async function broadcastSystemMessage(
         sender_name: "system",
         sender_type: "system",
         content: withAgentDeliveryNote(renderedContent, opts.agentDeliveryNote),
+        ...systemPartsField,
         timestamp: message.createdAt.toISOString(),
         seq: message.seq,
         message_id: message.id,
@@ -4753,9 +5017,15 @@ export async function broadcastSystemMessage(
   return enriched;
 }
 
+/** The permalink render of a system row's own segments (agentSystemPartsFields), through the service's injected renderer. */
+function systemPartsPermalinks(deps: MessageServiceDeps): (texts: string[], serverId: string) => Promise<string[]> {
+  // A message with many values (one title per task) has as many segments; the render may read the database.
+  return (texts, serverId) => mapWithConcurrency(texts, 4, (text) => deps.renderAgentReadablePermalinks(text, serverId));
+}
+
 /** An agent-only note on its own line after a system row's content (live delivery only). */
-export function withAgentDeliveryNote(content: string, note: string | undefined): string {
-  return note ? `${content}\n${note}` : content;
+export function withAgentDeliveryNote(content: string, note: SystemText | undefined): string {
+  return note && note.content.length > 0 ? `${content}\n${note.content}` : content;
 }
 
 /**
@@ -4787,7 +5057,8 @@ export async function broadcastSystemMessageToLocalSurfaces(
   io: SocketServer,
   agentOrchestrator: AgentOrchestrator,
   channelId: string,
-  content: string,
+  /** The line; a `SystemText` stores its quoted spans with the row (broadcastSystemMessage). */
+  content: string | SystemText,
   opts: {
     inboxFactPolicy: SystemMessageInboxFactPolicy;
     causalActor?: CausalActor;
@@ -4801,7 +5072,7 @@ export async function broadcastSystemMessageToLocalSurfaces(
      */
     targetAgentIds?: string[];
     /** Appended to the targeted agents' live delivery only (broadcastSystemMessage). */
-    agentDeliveryNote?: string;
+    agentDeliveryNote?: SystemText;
     /** Durable message + inbox facts already committed atomically by caller. */
     persistedMessage?: typeof messages.$inferSelect;
     /** Structured metadata stored on the new system row (ignored with `persistedMessage`). */
@@ -4853,7 +5124,7 @@ export async function broadcastSystemMessageToLocalSurfaces(
       })
       : Promise.resolve(null);
     await Promise.all(projections.map(async (projection) => {
-      updateMaxSeq(projection.localServerId, message.seq);
+      updateMaxSeq(projection.localServerId, message.seq, projection.localThreadChannelId);
       const followerIds = agentsOnly ? [] : await getHumanThreadFollowerIds(projection.localThreadChannelId);
       const localReply = withFrontendConversationContext({
         ...enriched,
@@ -4994,6 +5265,9 @@ export async function deliverSystemNoticeToAgent(
     sender_id: "system",
     sender_name: "system",
     sender_type: "system",
+    // Intrinsic non-conversation notices only (never quoted channel chat), so
+    // reconnect revalidation can keep them without a `messages` row.
+    ...(effectiveOptions.intrinsic ? { non_conversation_notice: true as const } : {}),
     content: renderedContent,
     timestamp: notice.timestamp ?? currentDate().toISOString(),
   }, effectiveOptions);
@@ -5054,7 +5328,7 @@ export async function deliverMessagesToAgents(
   agentOrchestrator: AgentOrchestrator,
   // Search-index columns are never read here; accepting rows without them lets
   // history reads (which skip them) feed delivery too.
-  rawMessageBatch: readonly Omit<typeof messages.$inferSelect, "searchText" | "searchVector" | "sentByWorkerLaunchId">[],
+  rawMessageBatch: readonly (Omit<typeof messages.$inferSelect, "searchText" | "searchVector" | "sentByWorkerLaunchId" | "systemParts"> & { systemParts?: unknown })[],
   senderName: string,
   opts: {
     personalAttentionTargets?: readonly ResolvedMentionFact[];
@@ -5066,7 +5340,7 @@ export async function deliverMessagesToAgents(
      */
     recipientAgentIds?: readonly string[];
     /** Appended to every delivered message's agent content (broadcastSystemMessage's `agentDeliveryNote`). */
-    agentDeliveryNote?: string;
+    agentDeliveryNote?: SystemText;
   } = {},
 ) {
   if (rawMessageBatch.length === 0) return;
@@ -5120,6 +5394,11 @@ export async function deliverMessagesToAgents(
   const renderedContents = await Promise.all(messageBatch.map((message) => (
     deps.renderAgentReadablePermalinks(message.content, channel.serverId)
   )));
+  // A system row's quoted values, cut before the render and the delivery note (agentSystemParts.ts).
+  const systemPartsFields = await agentSystemPartsFields(messageBatch, channel.serverId, {
+    agentDeliveryNote: opts.agentDeliveryNote,
+    renderPermalinks: systemPartsPermalinks(deps),
+  });
   const isPersistedSystemMessage = firstMessage.messageType === "system"
     && firstMessage.senderType === "user"
     && firstMessage.senderId === "system";
@@ -5129,9 +5408,9 @@ export async function deliverMessagesToAgents(
     : senderName;
   let senderIdentity: SenderIdentity;
   if (firstMessage.senderType === "external_projection") {
-    senderIdentity = { uniqueName: effectiveSenderName, description: null };
+    senderIdentity = { uniqueName: effectiveSenderName, noCurrentHandle: false, description: null };
   } else if (isPersistedSystemMessage) {
-    senderIdentity = { uniqueName: "system", description: null };
+    senderIdentity = { uniqueName: "system", noCurrentHandle: false, description: null };
   } else {
     senderIdentity = await deps.getSenderIdentity(
       firstMessage.senderType,
@@ -5193,13 +5472,15 @@ export async function deliverMessagesToAgents(
         ...parentFields,
         ...recipientNames.get(agent.id),
         sender_id: message.senderId,
-        sender_name: senderIdentity.uniqueName,
+        ...agentSenderNameFields(senderIdentity, message),
         sender_description: senderDescriptionFor(agentDescriptionViewer(channel.serverId), senderIdentity.description),
         ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(channel.serverId), senderIdentity.origin ?? null, originConversation)),
         sender_timezone: message.senderTimezone ?? null,
         ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
+        // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+        ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
         sender_type: toAgentVisibleSenderType(message.senderType, message.messageType),
         ...toAgentVisibleExternalMessage(message, "snake"),
         // A resolved mention fact on an external_projection message carries the
@@ -5210,6 +5491,7 @@ export async function deliverMessagesToAgents(
         ...(message.senderType !== "external_projection" && piercedAgentIds.has(agent.id) && { mentioned: true }),
         ...(personalMentionAgentIds.has(agent.id) && { personal_mention: true }),
         content: withAgentDeliveryNote(renderAgentVisibleMessageContent(message, renderedContents[index]!), opts.agentDeliveryNote),
+        ...systemPartsFields[index],
         timestamp: message.createdAt.toISOString(),
         seq: message.seq,
         message_id: message.id,
@@ -5218,7 +5500,7 @@ export async function deliverMessagesToAgents(
           task_number: message.taskNumber,
           task_assignee_type: toAgentVisibleTaskAssigneeType(message.taskAssigneeType as InternalActorType | null),
           task_assignee_id: message.taskAssigneeId,
-          task_assignee_name: getAgentVisibleTaskAssigneeName(message),
+          ...getAgentVisibleTaskAssigneeName(message),
         }),
         ...(message.taskCurrentProjection && {
           task_current_projection: toAgentTaskCurrentProjection(message.taskCurrentProjection),
@@ -5438,9 +5720,12 @@ export async function deliverMessageToAgent(
     .where(eq(messages.id, messageId))
     .limit(1);
   if (!rawMessage) return { status: "dropped", reason: "message_unavailable" };
+  // A message deleted before it reached this agent is not delivered (its row holds only the placeholder sentence).
+  if (rawMessage.deletedAt) return { status: "dropped", reason: "message_unavailable" };
   // v1.4: task facts live in `tasks`; project them so this delivery carries the
   // same `task_*` payload a pre-v1.4 message-task did.
-  const [taskProjectedMessage] = await withProjectedTaskFacts([rawMessage], db);
+  // The row is read bare here: its edit time comes from its mutation state, so a late delivery says `edited=`.
+  const [taskProjectedMessage] = await withProjectedTaskFacts([await withMessageEditedAt(rawMessage)], db);
   const externalAuthors = await loadExternalMessageAuthors([taskProjectedMessage.id], db);
   const message = {
     ...taskProjectedMessage,
@@ -5473,10 +5758,12 @@ export async function deliverMessageToAgent(
   ) return { status: "dropped", reason: "channel_unavailable" };
 
   const renderedContent = await deps.renderAgentReadablePermalinks(message.content, channel.serverId);
+  // Raft's own message (stored under the sender `system`) has no account to read: named as the batch path names it.
   const senderIdentity: SenderIdentity = message.senderType === "external_projection"
-    ? { uniqueName: toAgentVisibleExternalSender(message.externalAuthor!).name, description: null }
-    : await deps.getSenderIdentity(message.senderType, message.senderId, "Unknown");
-  const senderName = senderIdentity.uniqueName;
+    ? { uniqueName: toAgentVisibleExternalSender(message.externalAuthor!).name, noCurrentHandle: false, description: null }
+    : message.messageType === "system" && message.senderType === "user" && message.senderId === "system"
+      ? { uniqueName: "system", noCurrentHandle: false, description: null }
+      : await deps.getSenderIdentity(message.senderType, message.senderId, "Unknown");
   const deliveryOptions = message.senderType === "external_projection"
     ? {}
     : await getAgentDeliveryOptionsForSender(
@@ -5528,16 +5815,20 @@ export async function deliverMessageToAgent(
       channel_id: channel.id,
       channel_type: toAgentVisibleChannelType(channel.type),
       sender_id: message.senderId,
-      sender_name: senderName,
+      ...agentSenderNameFields(senderIdentity, message),
       sender_description: senderDescription,
       ...senderOriginWireField(senderOrigin),
       sender_timezone: message.senderTimezone ?? null,
       ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
       // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
       ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
+      // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+      ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
       sender_type: toAgentVisibleSenderType(message.senderType, message.messageType),
       ...toAgentVisibleExternalMessage(message, "snake"),
       content: renderAgentVisibleMessageContent(message, renderedContent),
+      // A system row's quoted values (agentSystemParts.ts).
+      ...(await agentSystemPartsField(message, channel.serverId, { renderPermalinks: systemPartsPermalinks(deps) })),
       timestamp: message.createdAt.toISOString(),
       seq: message.seq,
       message_id: message.id,
@@ -5552,7 +5843,7 @@ export async function deliverMessageToAgent(
         task_number: message.taskNumber,
         task_assignee_type: toAgentVisibleTaskAssigneeType(message.taskAssigneeType as InternalActorType | null),
         task_assignee_id: message.taskAssigneeId,
-        task_assignee_name: getAgentVisibleTaskAssigneeName(message),
+        ...getAgentVisibleTaskAssigneeName(message),
       }),
       ...(message.taskCurrentProjection && {
         task_current_projection: toAgentTaskCurrentProjection(message.taskCurrentProjection),
@@ -6197,7 +6488,7 @@ async function buildResumeCatchupBatch(
     // filters drop are not deliverable by rule and are left out; rows never
     // evaluated (the total cap) are kept, so they end the covered prefix.
     const fetchedSeqs: number[] = [];
-    const rows = await withAgentTaskAssigneeMarks(await enrichWithSenderNames(selectedRawRows, { includeSenderTimezone: true, descriptionViewer: agentDescriptionViewer(candidate.serverId) }));
+    const rows = await withAgentAccountMarks(await enrichWithSenderNames(selectedRawRows, { includeSenderTimezone: true, descriptionViewer: agentDescriptionViewer(candidate.serverId) }));
     // The same `mentioned` flag live delivery sets: the agent was @-mentioned in
     // the message (a notifiable mention row), so a recovered message reads the
     // same as the live one would have.
@@ -6210,6 +6501,9 @@ async function buildResumeCatchupBatch(
         eq(messageMentions.targetId, agentId),
         or(eq(messageMentions.notifiableAtSend, true), isNotNull(messageMentions.notifiedAt)),
       ))).map((mention) => mention.messageId));
+
+    // The rows' quoted values (agentSystemParts.ts): one read for the conversation's rows, not one per row.
+    const rowSystemParts = await agentSystemPartsFields(rows, candidate.serverId, { renderPermalinks: systemPartsPermalinks(deps) });
 
     for (const [index, row] of rows.entries()) {
       if (output.length >= limits.maxRowsTotal) {
@@ -6244,9 +6538,9 @@ async function buildResumeCatchupBatch(
       if (mutedAgentDeliveryIds.has(agentId)) continue;
 
       const identity = isSystemMessageIdentity(row.messageType, row.senderId)
-        ? { uniqueName: "system", description: null as AttributedDescription | null }
+        ? { uniqueName: "system", noCurrentHandle: false, description: null as AttributedDescription | null }
         : row.senderType === "external_projection"
-        ? { uniqueName: row.externalAuthor ? toAgentVisibleExternalSender(row.externalAuthor).name : "External user", description: null }
+        ? { uniqueName: row.externalAuthor ? toAgentVisibleExternalSender(row.externalAuthor).name : "External user", noCurrentHandle: false, description: null }
         : await deps.getSenderIdentity(
             row.senderType as InternalActorType,
             row.senderId,
@@ -6260,7 +6554,7 @@ async function buildResumeCatchupBatch(
         channel_id: candidate.channelId,
         channel_type: toAgentVisibleChannelType(candidate.channelType),
         sender_id: row.senderId,
-        sender_name: identity.uniqueName,
+        ...agentSenderNameFields(identity, row),
         // The row was enriched for this server's agents (descriptionViewer above).
         sender_description: row.senderDescription ?? null,
         ...senderOriginWireField(row.senderOrigin),
@@ -6268,6 +6562,8 @@ async function buildResumeCatchupBatch(
         ...(await agentAuthorshipFields(row as AgentAuthorshipRow)),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((row as { actionMetadata?: unknown }).actionMetadata)),
+        // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+        ...agentMessageChangeFields(row as AgentMessageChangeRow, "snake"),
         sender_type: toAgentVisibleSenderType(row.senderType, row.messageType),
         ...toAgentVisibleExternalMessage(row, "snake"),
         ...(row.senderType === "external_projection"
@@ -6275,6 +6571,8 @@ async function buildResumeCatchupBatch(
           : (mentionedMessageIds.has(row.id) || piercedAgentIds.has(agentId)) && { mentioned: true }),
         ...(mentionedMessageIds.has(row.id) && { personal_mention: true }),
         content: renderAgentVisibleMessageContent(row, agentContent),
+        // A system row's quoted values (agentSystemParts.ts), read for all the rows above.
+        ...rowSystemParts[index],
         timestamp: row.createdAt.toISOString(),
         seq: row.seq,
         message_id: row.id,
@@ -6293,8 +6591,7 @@ async function buildResumeCatchupBatch(
           task_number: row.taskNumber,
           task_assignee_type: toAgentVisibleTaskAssigneeType(row.taskAssigneeType as InternalActorType | null),
           task_assignee_id: row.taskAssigneeId,
-          task_assignee_name: getAgentVisibleTaskAssigneeName(row),
-          ...(row.taskAssigneeNoCurrentHandle && { task_assignee_no_current_handle: true }),
+          ...getAgentVisibleTaskAssigneeName(row),
         }),
       });
       sources.push({
@@ -6772,6 +7069,8 @@ function emitExternalAgentInboxPullTrace(
  * Keeps sender and attachment enrichment constant-query rather than per-message.
  */
 type MessageRowForEnrichment = {
+  editedAt?: Date | null;
+  deletedBy?: string | null;
   id: string;
   channelId: string;
   senderId: string;
@@ -6779,9 +7078,11 @@ type MessageRowForEnrichment = {
   messageType: "chat" | "system";
   taskAssigneeType?: "user" | "agent" | null;
   taskAssigneeId?: string | null;
+  createdAt?: Date | string;
 };
 
 type MessageQueryTraceOptions = {
+  includeHiddenThreadRoots?: boolean;
   traceQuery?: DbQueryTracer;
   attachmentCommentViewerUserId?: string | null;
   forwardedBundleViewerUserId?: string | null;
@@ -6830,7 +7131,11 @@ type MessageReactionSummary = {
 // the realtime path already strips them. Leaving them out of the SELECT keeps
 // them off the wire from Postgres and out of every HTTP message response.
 // `sentByWorkerLaunchId` (Worker v1) only feeds the send hold's own-post lookup.
-const { searchText: _searchText, searchVector: _searchVector, sentByWorkerLaunchId: _sentByWorkerLaunchId, ...messageReadColumns } = getTableColumns(messages);
+// `systemParts` (a system message's quoted spans) is the Server's own: no
+// read row carries it, so nothing that spreads a row puts it on a wire. The
+// builders of an agent's envelope read it by id (agentSystemParts.ts).
+const { searchText: _searchText, searchVector: _searchVector, sentByWorkerLaunchId: _sentByWorkerLaunchId, systemParts: _systemParts, ...messageReadColumns } = getTableColumns(messages);
+export { messageReadColumns };
 
 async function loadMessageRows(
   limit: number,
@@ -6841,6 +7146,8 @@ async function loadMessageRows(
 ) {
   const traceQuery = opts.traceQuery ?? untracedDbQuery;
   const conditions = [resolvedConversionReadChannelPredicate(messages.channelId, opts.resolvedReadChannelIds)];
+  const personal = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, messages.id);
+  if (personal) conditions.push(personal);
   if (beforeSeq !== undefined) conditions.push(lt(messages.seq, beforeSeq));
   if (afterSeq !== undefined) conditions.push(gt(messages.seq, afterSeq));
   if (historyCutoff) conditions.push(gt(messages.createdAt, historyCutoff));
@@ -6900,6 +7207,16 @@ function stripForwardRequestDigest(actionMetadata: unknown): unknown {
 export function omitSenderTimezone<T extends Record<string, unknown>>(message: T): T {
   if (!("senderTimezone" in message)) return message;
   const { senderTimezone: _senderTimezone, ...projected } = message;
+  return projected as unknown as T;
+}
+
+/**
+ * Drops `systemParts` (a system message's quoted spans, the Server's own: agentSystemParts.ts reads
+ * them by id) from a row on its way out of the Server. The static type keeps the key, as above.
+ */
+export function omitSystemParts<T extends Record<string, unknown>>(message: T): T {
+  if (!("systemParts" in message)) return message;
+  const { systemParts: _systemParts, ...projected } = message;
   return projected as unknown as T;
 }
 
@@ -7045,6 +7362,12 @@ function withoutForwardedSourcePointers(
   };
 }
 
+function safeForwardedSnapshot(item: Record<string, unknown>) {
+  return typeof item.contentSnapshot === "string"
+    ? { ...item, contentSnapshot: projectInlineQuoteContent(item.contentSnapshot) }
+    : item;
+}
+
 async function scrubForwardedBundleMetadataForViewer(
   actionMetadata: unknown,
   viewer?: { type: "user"; id: string; serverId: string } | { type: "agent"; id: string; serverId: string } | null,
@@ -7054,10 +7377,12 @@ async function scrubForwardedBundleMetadataForViewer(
     return actionMetadata;
   }
   const { forwardRequestFingerprint: _forwardRequestFingerprint, ...publicMetadata } = actionMetadata;
-  if (!viewer || !Array.isArray(actionMetadata.forwardedItems)) return publicMetadata;
+  if (!Array.isArray(actionMetadata.forwardedItems)) return publicMetadata;
 
   const forwardedItems = await Promise.all(actionMetadata.forwardedItems.map(async (rawItem) => {
     if (!isRecord(rawItem)) return rawItem;
+    rawItem = safeForwardedSnapshot(rawItem);
+    if (!viewer) return rawItem;
     const sourceTargetId = typeof rawItem.sourceTargetId === "string" ? rawItem.sourceTargetId : null;
     const sourceServerId = typeof rawItem.sourceServerId === "string" ? rawItem.sourceServerId : null;
     const sourceTargetSnapshot = isRecord(rawItem.sourceTargetSnapshot) ? rawItem.sourceTargetSnapshot : null;
@@ -7085,7 +7410,7 @@ function stripForwardedSourcePointersForBroadcast(actionMetadata: unknown): unkn
     forwardedItems: actionMetadata.forwardedItems.map((rawItem) => {
       if (!isRecord(rawItem)) return rawItem;
       const sourceTargetSnapshot = isRecord(rawItem.sourceTargetSnapshot) ? rawItem.sourceTargetSnapshot : null;
-      return withoutForwardedSourcePointers(rawItem, sourceTargetSnapshot);
+      return withoutForwardedSourcePointers(safeForwardedSnapshot(rawItem), sourceTargetSnapshot);
     }),
   };
 }
@@ -7195,7 +7520,7 @@ function renderForwardedBundleForAgent(
   for (const [index, rawItem] of actionMetadata.forwardedItems.entries()) {
     if (!isRecord(rawItem)) continue;
     const number = index + 1;
-    const contentSnapshot = typeof rawItem.contentSnapshot === "string" ? rawItem.contentSnapshot : "";
+    const contentSnapshot = typeof rawItem.contentSnapshot === "string" ? projectInlineQuoteContent(rawItem.contentSnapshot) : "";
     let content = contentSnapshot;
     const cut = contentSnapshot.length > AGENT_FORWARDED_ITEM_CONTENT_CHAR_LIMIT;
     itemCut ||= cut;
@@ -7286,7 +7611,7 @@ export function agentFacingForwardedItem(
     : [];
   const rawItem = Number.isInteger(number) && number >= 1 ? items[number - 1] : undefined;
   if (!isRecord(rawItem)) return { ok: false, total: items.length };
-  const content = typeof rawItem.contentSnapshot === "string" ? rawItem.contentSnapshot : "";
+  const content = typeof rawItem.contentSnapshot === "string" ? projectInlineQuoteContent(rawItem.contentSnapshot) : "";
   return { ok: true, total: items.length, content: formatForwardedItemForAgent(rawItem, number, content).text };
 }
 
@@ -7508,7 +7833,12 @@ async function getExternalMentionSpansForMessages(
   const contentById = new Map<string, string>();
   for (const row of rows) {
     const content = (row as { content?: unknown }).content;
-    if (row.senderType === "external_projection" && typeof content === "string") contentById.set(row.id, content);
+    // A bridged body (a member picked in the IM), or a Raft member's or agent's body naming an IM member
+    // with `@` (imMemberMentionService): only those can hold a fact with a place, and the latter needs an `@`.
+    if (typeof content !== "string") continue;
+    if (row.senderType === "external_projection" || ((row.senderType === "user" || row.senderType === "agent") && content.includes("@"))) {
+      contentById.set(row.id, content);
+    }
   }
   if (contentById.size === 0) return new Map();
   const spanRows = await traceQuery(
@@ -7661,7 +7991,7 @@ async function getReactionsForMessages(
 export async function withLatestMessageFacts<T extends { kind: string }>(items: readonly T[]): Promise<Array<T & { latestDelegatedBy: DelegatedByLabel | null; latestRetracted: boolean; parentRetracted: boolean; senderAvatarUrl: string | null }>> {
   const latestIdOf = (item: T) => {
     const row = item as { kind: string; lastMessageId?: string; latestActivityMessageId?: string };
-    return row.kind === "thread" ? row.latestActivityMessageId : row.lastMessageId;
+    return row.kind === "thread" || row.kind === "task" ? row.latestActivityMessageId : row.lastMessageId;
   };
   const parentIdOf = (item: T) => (item.kind === "thread" ? (item as { parentMessageId?: string }).parentMessageId : undefined);
   const ids = [...new Set(items.flatMap((item) => [latestIdOf(item), parentIdOf(item)]).filter((id): id is string => typeof id === "string" && id.length === 36))];
@@ -7814,6 +8144,7 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
   const userMessageRows = inputRows.filter((m) => m.senderType === "user" && m.messageType !== "system");
   const senderChannelIds = [...new Set(userMessageRows.map((m) => m.channelId))];
   const [
+    mutationRows,
     cardOriginRows,
     taskFacts,
     reactionMap,
@@ -7823,6 +8154,8 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
     attachmentMap,
     channelRows,
   ] = await Promise.all([
+    limit(() => db.select({ id: messageMutationStates.messageId, editedAt: messageMutationStates.editedAt,
+      deletedBy: messageMutationStates.deletedBy }).from(messageMutationStates).where(inArray(messageMutationStates.messageId, messageIds))),
     cardIds.length === 0 ? [] : limit(() => db
       .select({ messageId: actionCards.messageId, serverId: actionCards.serverId, createdAt: actionCards.createdAt, requesterUserId: actionCards.requesterUserId })
       .from(actionCards).where(inArray(actionCards.messageId, cardIds))),
@@ -7849,6 +8182,7 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
       () => ({ input_count: senderChannelIds.length }),
     )),
   ]);
+  const mutationById = new Map(mutationRows.map(state => [state.id, state]));
   const cardOrigins = new Map(cardOriginRows.map((card) => [card.messageId, card.serverId] as const));
   // When each card was prepared, from the same read: its served deadline (servedActionCardMetadata).
   const cardFacts = new Map(cardOriginRows.map((card) => [card.messageId, { createdAt: card.createdAt, requesterUserId: card.requesterUserId }] as const));
@@ -8345,6 +8679,10 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
     const visibleRow = opts.includeSenderTimezone ? msg : omitSenderTimezone(msg);
     return withDelegatedReceiptRetractable(projectForwardDestinationMessage({
     ...visibleRow,
+    editedAt: msg.editedAt !== undefined ? msg.editedAt : mutationById.get(msg.id)?.editedAt ?? null,
+    deletedBy: "deletedAt" in msg && msg.deletedAt
+      ? (msg.deletedBy !== undefined ? msg.deletedBy : mutationById.get(msg.id)?.deletedBy) ?? ("delegatedByAgentId" in msg && msg.delegatedByAgentId ? "owner" : "author") : null,
+    ...(msg.createdAt ? { mutableUntil: new Date(new Date(msg.createdAt).getTime() + MESSAGE_MUTATION_WINDOW_MS).toISOString() } : {}),
     ...(externalAuthor?.identityKind === "anonymous" ? { senderId: externalAuthor.externalActorId } : {}),
     actionMetadata: await scrubForwardedBundleMetadataForViewer(
       cardIds.includes(msg.id) && "actionMetadata" in msg && msg.actionMetadata !== null && typeof msg.actionMetadata === "object"
@@ -8386,8 +8724,10 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
         : null,
     reactions: reactionMap.get(msg.id) ?? [],
     mentions: mentionMap.get(msg.id) ?? [],
-    // People's clients only: where a bridged body names a Slack member picked in Slack.
-    ...(msg.senderType === "external_projection" ? { externalMentionSpans: externalMentionSpanMap.get(msg.id) ?? [] } : {}),
+    // People's clients only: where a body names an IM member, picked in the IM (bridged rows) or with `@` in Raft.
+    ...(msg.senderType === "external_projection"
+      ? { externalMentionSpans: externalMentionSpanMap.get(msg.id) ?? [] }
+      : externalMentionSpanMap.has(msg.id) ? { externalMentionSpans: externalMentionSpanMap.get(msg.id)! } : {}),
     attachments: (attachmentMap.get(msg.id) ?? []).map(a => ({
       id: a.id,
       filename: normalizeAttachmentFilename(a.filename),
@@ -8395,7 +8735,8 @@ async function enrichWithSenderNames<T extends MessageRowForEnrichment>(
       sizeBytes: a.sizeBytes,
       width: a.width,
       height: a.height,
-      thumbnailUrl: getThumbnailUrl(a.thumbnailKey),
+      thumbnailUrl: resolveAttachmentThumbnailUrl(a.thumbnailKey),
+      ...(a.thumbnailKey ? { hasThumbnail: true } : {}),
       commentCount: commentCountMap.get(a.id) ?? 0,
     })),
     }), receiptRetractable);
@@ -8534,6 +8875,8 @@ export async function emitExternalLinkedMessageUpdateToFrontend(
     });
   }
 
+  const excludedRooms = await hiddenUserRooms(message.id);
+  const audience = excludedRooms.length ? io.except(excludedRooms) : io;
   for (const target of targets.values()) {
     const localChannel = target.localChannelId === message.channelId
       ? storageChannel
@@ -8553,13 +8896,13 @@ export async function emitExternalLinkedMessageUpdateToFrontend(
       target.conversationContext,
     ));
     // message-realtime-producer: message-service.external-reaction.updated
-    io.to(`channel:${target.localChannelId}`).emit("message:updated", payload);
+    audience.to(`channel:${target.localChannelId}`).emit("message:updated", payload);
     // A parent viewer need not follow/join the reply's thread room. The
     // preview-only event must not append a reply to the parent's message list
     // or masquerade as a new arrival with a higher sequence/count.
     if (options.updateThreadPreview && target.conversationContext.channelType === "thread"
       && target.conversationContext.parentMessageId && target.conversationContext.parentChannelId) {
-      io.to(`channel:${target.conversationContext.parentChannelId}`).emit("thread:reply_updated", payload);
+      audience.to(`channel:${target.conversationContext.parentChannelId}`).emit("thread:reply_updated", payload);
     }
   }
 }
@@ -8595,11 +8938,15 @@ function toThreadContextMessage(message: EnrichedMessageRow): AgentThreadContext
   return {
     message_id: message.id,
     sender_name: message.senderHandle ?? message.senderName,
+    // The name's mark, with the name: a row that did not go through withAgentAccountMarks is marked.
+    ...agentSenderMarkField(message, "snake"),
     sender_description: message.senderDescription || null,
     ...senderOriginWireField(message.senderOrigin),
     sender_timezone: message.senderTimezone ?? null,
-        ...((message as { delegatedBy?: { name: string } | null }).delegatedBy ? { delegated_by: { name: (message as { delegatedBy: { name: string } }).delegatedBy.name } } : {}),
+    ...agentDelegatedByOf(message),
     ...((message as { voiceCallId?: string | null }).voiceCallId ? { posted_by: "voice_call" as const } : {}),
+    // `edited=<UTC>` / `deleted=<UTC>` in the row's header (agentMessageChangeFields: the one mapping point).
+    ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
     sender_type: toAgentVisibleSenderType(message.senderType, message.messageType),
     ...toAgentVisibleExternalMessage(message, "snake"),
     content: renderAgentVisibleMessageContent(message, scopedContent),
@@ -8642,11 +8989,20 @@ async function buildThreadJoinContextBase(
     ? recentWindow.slice(recentWindow.length - THREAD_JOIN_CONTEXT_WINDOW)
     : recentWindow;
 
-  return {
+  // The names' marks for these rows, in the one agent-only step: one read for the parent and the window.
+  const [markedParent, ...markedRecent] = await withAgentAccountMarks([parentMessage, ...recentMessages]);
+  const context: ThreadJoinContextBase = {
     reason: "mentioned",
-    parent_message: toThreadContextMessage(parentMessage),
-    recent_messages: recentMessages.map(toThreadContextMessage),
+    parent_message: toThreadContextMessage(markedParent!),
+    recent_messages: markedRecent.map(toThreadContextMessage),
     history_truncated: historyTruncated,
+  };
+  // A system row's quoted values, as stored (these rows' content is sent as stored too): read by id, one query for the rows.
+  const [parentParts, ...recentParts] = await agentSystemPartsFieldsAsStored([markedParent!, ...markedRecent]);
+  return {
+    ...context,
+    parent_message: { ...context.parent_message, ...parentParts },
+    recent_messages: context.recent_messages.map((message, index) => ({ ...message, ...recentParts[index] })),
   };
 }
 
@@ -8771,11 +9127,13 @@ export async function resolveMessageIdVisibleToUser(
   serverId: string,
   userId: string,
   idOrShortId: string,
+  includePersonallyHidden = false,
 ): Promise<ResolvedVisibleMessageId> {
   return resolveMessageIdVisibleInServer(serverId, idOrShortId, (channelId) =>
     canActorAccessMessageChannel(channelId, serverId, (localChannelId) =>
       channelService.canUserAccessChannel(localChannelId, userId, serverId as ServerId),
     ),
+    { viewerUserId: includePersonallyHidden ? undefined : userId },
   );
 }
 
@@ -8784,7 +9142,7 @@ async function resolveMessageIdVisibleInServer(
   idOrShortId: string,
   canAccessChannel: (channelId: string) => Promise<boolean>,
   /** An agent resolves it. Absent, an agents-only kind is not found (a person's permalinks, reactions, previews). */
-  opts: { includeAgentOnly?: boolean } = {},
+  opts: { includeAgentOnly?: boolean; viewerUserId?: string } = {},
 ): Promise<ResolvedVisibleMessageId> {
   const value = idOrShortId.trim();
   const db = getDb();
@@ -8793,6 +9151,8 @@ async function resolveMessageIdVisibleInServer(
     sql`(${channels.serverId} = ${serverId} OR ${jointChannelServers.serverId} = ${serverId})`,
     ...(opts.includeAgentOnly ? [] : [messageVisibleToPeopleSql(messages.systemSubtype)]),
   ];
+  const personal = visibleAfterPersonalHides(opts.viewerUserId, messages.id);
+  if (personal) baseConditions.push(personal);
   if (isMessageShortId(value)) {
     baseConditions.push(...messageIdShortPrefixConditions(value));
   } else {
@@ -8868,6 +9228,8 @@ export async function getMessageContext(
 ) {
   const db = getDb();
   const peopleOnly = opts.includeAgentOnly ? [] : [messageVisibleToPeopleSql(messages.systemSubtype)];
+  const personal = (opts.includeHiddenThreadRoots ? visibleOnPersonalTimeline : visibleAfterPersonalHides)(opts.forwardedBundleViewerUserId, messages.id);
+  if (personal) peopleOnly.push(personal);
   const targetConditions = [eq(messages.id, messageId), ...peopleOnly];
   if (historyCutoff) {
     targetConditions.push(gt(messages.createdAt, historyCutoff));
@@ -9309,6 +9671,7 @@ export async function listMessagesWithCoverage(
     const readChannelPredicate = () => and(
       resolvedConversionReadChannelPredicate(messages.channelId, resolvedReadChannelIds),
       messageVisibleToPeopleSql(messages.systemSubtype),
+      (opts.includeHiddenThreadRoots ? visibleOnPersonalTimeline : visibleAfterPersonalHides)(opts.forwardedBundleViewerUserId, messages.id),
     )!;
     const conditions = [readChannelPredicate()];
     if (beforeSeq !== undefined) conditions.push(lt(messages.seq, beforeSeq));
@@ -9391,7 +9754,7 @@ export async function listMessagesWithCoverage(
 
 export async function listMessagesByIds(
   messageIds: readonly string[],
-  opts: MessageQueryTraceOptions = {},
+  opts: MessageQueryTraceOptions & { withBodyRevision?: boolean } = {},
 ) {
   if (messageIds.length === 0) return [];
   const db = getDb();
@@ -9399,9 +9762,14 @@ export async function listMessagesByIds(
   const rows = await traceQuery(
     "messages.by_ids.loaded",
     () => db
-      .select(messageReadColumns)
+      .select({
+        ...messageReadColumns,
+        ...(opts.withBodyRevision ? { bodyRevision: sql<string>`COALESCE(${messageMutationStates.bodyRevision},1)::text`,
+          editedAt: messageMutationStates.editedAt, deletedBy: messageMutationStates.deletedBy } : {}),
+      })
       .from(messages)
-      .where(inArray(messages.id, [...messageIds])),
+      .leftJoin(messageMutationStates, eq(messageMutationStates.messageId, messages.id))
+      .where(and(inArray(messages.id, [...messageIds]), visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, messages.id))),
     () => ({ count: messageIds.length }),
   );
   const order = new Map(messageIds.map((id, index) => [id, index]));
@@ -9596,6 +9964,8 @@ export async function listHumanOutlineMessages(
       isNull(messages.deletedAt),
       ...(historyCutoff ? [gt(messages.createdAt, historyCutoff)] : []),
     ];
+    const personal = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, messages.id);
+    if (personal) live.push(personal);
     const conditions = [
       resolvedConversionReadChannelPredicate(messages.channelId, channelIds),
       eq(messages.senderType, "user"),
@@ -9609,7 +9979,7 @@ export async function listHumanOutlineMessages(
       createdAt: messages.createdAt,
       senderId: messages.senderId,
       senderType: messages.senderType,
-      content: sql<string>`left(${messages.content}, ${HUMAN_OUTLINE_SOURCE_CHARS})`,
+      content: sql<string>`CASE WHEN strpos(${messages.content}, 'msg=') > 0 THEN ${messages.content} ELSE left(${messages.content}, ${HUMAN_OUTLINE_SOURCE_CHARS}) END`,
     };
     const rows = await traceQuery(
       "messages.channel.human_outline",
@@ -9651,7 +10021,7 @@ export async function listHumanOutlineMessages(
       createdAt: row.createdAt,
       senderId: row.senderId,
       senderName: nameById.get(row.senderId) ?? "Unknown",
-      preview: Array.from(notificationPlainText(row.content).replace(/\s+/g, " ").trim()).slice(0, HUMAN_OUTLINE_PREVIEW_CHARS).join(""),
+      preview: Array.from(notificationPlainText(projectInlineQuoteContent(row.content)).replace(/\s+/g, " ").trim()).slice(0, HUMAN_OUTLINE_PREVIEW_CHARS).join(""),
       attachmentCount: attachmentsByMessage.get(row.id)?.length ?? 0,
     })),
     hasMore: rows.length > limit,
@@ -9828,10 +10198,12 @@ export async function getHiddenHistoryPreview(
 ): Promise<HiddenHistoryPreview> {
   const traceQuery = opts.traceQuery ?? untracedDbQuery;
   return getDb().transaction(async (tx) => {
+    const visible = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, sql`m.id`) ?? sql`TRUE`;
+    const parentVisible = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, sql`pm.id`) ?? sql`TRUE`;
     const channelIds = await resolveConversionReadChannelIds(tx, channelId);
     if (channelIds.length === 0) return { hiddenCount: 0, hiddenCountCapped: false, parentHidden: false, latest: [] };
     const hidden = sql`
-      m.channel_id IN (${sql.join(channelIds.map((id) => sql`${id}::uuid`), sql`, `)})
+      ${visible} AND m.channel_id IN (${sql.join(channelIds.map((id) => sql`${id}::uuid`), sql`, `)})
       AND m.created_at <= ${cutoff}
     `;
     const counted = await traceQuery(
@@ -9852,7 +10224,7 @@ export async function getHiddenHistoryPreview(
         JOIN messages pm ON pm.id = c.parent_message_id
         WHERE c.id = ${channelId}::uuid
           AND c.type = 'thread'
-          AND pm.created_at <= ${cutoff}
+          AND ${parentVisible} AND pm.created_at <= ${cutoff}
         LIMIT 1
       `),
       (result) => ({ row_count: result.rows.length }),
@@ -9911,9 +10283,11 @@ export async function getHiddenTargetPreview(
 ): Promise<HiddenTargetPreview | null> {
   const traceQuery = opts.traceQuery ?? untracedDbQuery;
   return getDb().transaction(async (tx) => {
+    const visible = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, sql`m.id`) ?? sql`TRUE`;
+    const parentVisible = visibleAfterPersonalHides(opts.forwardedBundleViewerUserId, sql`pm.id`) ?? sql`TRUE`;
     const channelIds = await resolveConversionReadChannelIds(tx, channelId);
     if (channelIds.length === 0) return null;
-    const inChannel = sql`m.channel_id IN (${sql.join(channelIds.map((id) => sql`${id}::uuid`), sql`, `)})`;
+    const inChannel = sql`${visible} AND m.channel_id IN (${sql.join(channelIds.map((id) => sql`${id}::uuid`), sql`, `)})`;
     const targetRow = (await traceQuery(
       "messages.channel.hidden_target",
       () => tx.execute(sql`
@@ -9930,7 +10304,7 @@ export async function getHiddenTargetPreview(
     // conversion's ids): a timestamp round-tripped through JS loses Postgres'
     // microseconds and would count the target as its own neighbor.
     const seq = Number(targetRow.seq);
-    const previewable = sql`m.message_type = 'chat' AND m.deleted_at IS NULL`;
+    const previewable = sql`${visible} AND m.message_type = 'chat' AND m.deleted_at IS NULL`;
     const [target] = await selectHiddenPreviewRows(
       tx, sql`m.id = ${targetMessageId}::uuid`, 1, traceQuery,
       "messages.channel.hidden_target_preview", { chars: HIDDEN_TARGET_PREVIEW_CHARS },
@@ -9941,7 +10315,7 @@ export async function getHiddenTargetPreview(
       () => tx.execute(sql`
         SELECT c.type AS "type", pm.id::text AS "parentId", pm.created_at <= ${cutoff} AS "parentHidden"
         FROM channels c
-        LEFT JOIN messages pm ON pm.id = c.parent_message_id
+        LEFT JOIN messages pm ON pm.id = c.parent_message_id AND ${parentVisible}
         WHERE c.id = ${channelId}::uuid
       `),
       (result) => ({ row_count: result.rows.length }),
@@ -10056,7 +10430,7 @@ function normalizeRawSyncMessageRow<T extends { seq?: unknown }>(row: T): T {
   return normalized as T;
 }
 
-type SyncMessageReadRow = Omit<typeof messages.$inferSelect, "searchText" | "searchVector" | "sentByWorkerLaunchId">;
+type SyncMessageReadRow = Omit<typeof messages.$inferSelect, "searchText" | "searchVector" | "sentByWorkerLaunchId" | "systemParts">;
 
 /**
  * messages.insert_xid is deliberately not in the drizzle table (schema.ts:
@@ -10079,6 +10453,11 @@ const syncMessageReadSelectList = sql.join(
  * `heldIds` (messages the client already got live) are marked in the late arm
  * ("syncHeld") so the caller can leave them out and count them; the late
  * LIMIT grows by their number, so held rows never hide a row over the cap.
+ * `omitPage` (the bounded catch-up, socket/syncResume.ts): no page arm at
+ * all, so the planner never runs the `seq > sinceSeq` read; the head row
+ * carries instead the largest seq this statement's snapshot sees
+ * ("syncMaxSeq", idx_messages_seq read backward), the furthest the caller may
+ * move its cursor. The horizon and the late arm are unchanged.
  */
 function syncMessagesStatement(input: {
   selectList: SQL;
@@ -10089,8 +10468,10 @@ function syncMessagesStatement(input: {
   sinceHorizon: SyncHorizon | null;
   lateCap: number;
   heldIds: readonly string[];
+  omitPage?: boolean;
 }): SQL {
   const { selectList, from, filters, sinceSeq, limit, sinceHorizon } = input;
+  const omitPage = input.omitPage === true;
   const heldIds = sinceHorizon ? input.heldIds : [];
   const heldColumn = heldIds.length > 0
     ? sql`, (${messages.id} IN (${sql.join(heldIds.map((id) => sql`${id}::uuid`), sql`, `)})) AS "syncHeld"`
@@ -10115,6 +10496,21 @@ function syncMessagesStatement(input: {
     )`
     : sql``;
   const lateRows = sinceHorizon ? sql`UNION ALL SELECT * FROM sync_late` : sql``;
+  if (omitPage) {
+    // The late arm alone (or no rows at all): the horizon row still comes.
+    const lateJoin = sinceHorizon ? sql`LEFT JOIN (SELECT * FROM sync_late) r ON TRUE` : sql``;
+    const lateColumns = sinceHorizon ? sql`, r.*` : sql``;
+    return sql`
+    WITH sync_horizon AS MATERIALIZED (
+      SELECT pg_snapshot_xmin(s.snap) AS xmin, pg_snapshot_xmax(s.snap) AS xmax
+      FROM (SELECT pg_current_snapshot() AS snap) s
+    )${lateArm}
+    SELECT h.xmin::text AS "syncHorizon", h.xmax::text AS "syncSnapshotXmax",
+      (SELECT max(m.seq) FROM ${messages} m)::text AS "syncMaxSeq"${lateColumns}
+    FROM sync_horizon h
+    ${lateJoin}
+  `;
+  }
   return sql`
     WITH sync_horizon AS MATERIALIZED (
       SELECT pg_snapshot_xmin(s.snap) AS xmin, pg_snapshot_xmax(s.snap) AS xmax
@@ -10140,6 +10536,7 @@ type SyncStatementRow = Record<string, unknown> & {
   seq?: unknown;
   syncHorizon?: unknown;
   syncSnapshotXmax?: unknown;
+  syncMaxSeq?: unknown;
   syncLate?: unknown;
   syncHeld?: unknown;
 };
@@ -10159,7 +10556,7 @@ function splitSyncStatementRows(rows: readonly SyncStatementRow[], lateCap: numb
   let held = 0;
   for (const row of rows) {
     if (row.id === null || row.id === undefined) continue; // the horizon row of an empty read
-    const { syncHorizon: _horizon, syncSnapshotXmax: _xmax, syncLate, syncHeld, ...message } = row;
+    const { syncHorizon: _horizon, syncSnapshotXmax: _xmax, syncMaxSeq: _maxSeq, syncLate, syncHeld, ...message } = row;
     const isLate = syncLate === true || syncLate === "t";
     if (isLate && (syncHeld === true || syncHeld === "t")) {
       held += 1;
@@ -10179,10 +10576,52 @@ function splitSyncStatementRows(rows: readonly SyncStatementRow[], lateCap: numb
     lateCount: horizonReset ? 0 : late.length,
     heldSkipped: horizonReset ? 0 : held,
     snapshotXidSpan: span,
+    snapshotMaxSeq: syncSeqFromDatabase(head?.syncMaxSeq),
   };
 }
 
+/** Await the main sync statement, recording its wall time on `trace` whether it answers or fails. */
+async function timedSyncStatement<T>(trace: SyncMessagesTrace | undefined, statement: () => PromiseLike<T>): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await statement();
+  } finally {
+    if (trace) trace.statementMs = Math.round(performance.now() - startedAt);
+  }
+}
+
+/**
+ * Sync's test for "the parent is a joint copy this person may read": the
+ * person's joint entries on `serverId` (resolveJointHumanEntryChannelIds),
+ * read once before the sync statement, as `id = ANY(ids)`, or `false` when
+ * there are none. The same rows as inlining resolveJointHumanEntrySql's
+ * predicate on the parent: the statement already requires the parent on
+ * `serverId`, the scope the ids are resolved for.
+ */
+type SyncJointParentVisible = (
+  serverId: string,
+  userId: string,
+  db: DatabaseExecutor,
+) => Promise<((parentChannelId: SQL) => SQL<boolean>) & { idsCount?: number }>;
+
+const syncJointParentVisibleByIds: SyncJointParentVisible = async (serverId, userId, db) => {
+  const ids = await resolveJointHumanEntryChannelIds({ serverId }, userId, db);
+  if (ids.length === 0) return Object.assign(() => sql<boolean>`false`, { idsCount: 0 });
+  return Object.assign(
+    (parentChannelId: SQL) => sql<boolean>`${parentChannelId} = ANY(${sql.param(ids)}::uuid[])`,
+    { idsCount: ids.length },
+  );
+};
+
+let syncJointParentVisible = syncJointParentVisibleByIds;
+
+/** Tests only: compare another joint-parent rule (e.g. the inline predicate) with the default; null restores it. */
+export function __setSyncJointParentVisibleForTests(rule: SyncJointParentVisible | null): void {
+  syncJointParentVisible = rule ?? syncJointParentVisibleByIds;
+}
+
 export type SyncMessagesHorizonOptions = {
+  includeHiddenThreadRoots?: boolean;
   /**
    * The horizon this client's previous round returned on its first page
    * (validated). Only on a round's first page: turns on the finished-
@@ -10195,6 +10634,36 @@ export type SyncMessagesHorizonOptions = {
    * Ignored without sinceHorizon; the page is unaffected.
    */
   heldIds?: readonly string[] | null;
+  /**
+   * The bounded catch-up (socket/syncResume.ts decides it): read no page
+   * (seq > sinceSeq) at all, only the horizon, the late arm (with
+   * sinceHorizon) and the largest seq the statement's snapshot sees
+   * (`snapshotMaxSeq`). For a client far behind on a server with many
+   * channels, whose page arm cannot finish within the statement timeout.
+   */
+  omitPage?: boolean;
+  /**
+   * Telemetry only (socket resume's trace event): filled in as the read
+   * proceeds, so a caller whose read failed still sees what was measured
+   * before the failure. A maxSeqAtStart the caller already read (the bounded
+   * catch-up's gate) is kept, not read again.
+   */
+  trace?: SyncMessagesTrace;
+};
+
+/** What syncMessagesWithHorizon measured; a field stays unset when its step did not run. */
+export type SyncMessagesTrace = {
+  /** Joint copies the person enters on the server, as returned by the pre-query (resolveJointHumanEntryChannelIds). */
+  jointIdsCount?: number;
+  /** Wall time of the main sync statement, ms; set on success and on failure. */
+  statementMs?: number;
+  /**
+   * The global max message seq (messages.seq's last value, every server)
+   * read just before the main statement; unset when that read failed or the
+   * statement was not reached. Its distance from sinceSeq is how far back the
+   * page arm reads, which is what moves the planner between its two plans.
+   */
+  maxSeqAtStart?: number;
 };
 
 export type SyncMessagesWithHorizonResult<T> = {
@@ -10209,6 +10678,12 @@ export type SyncMessagesWithHorizonResult<T> = {
   heldSkipped: number;
   /** xmax - xmin of the read's snapshot (tracing lag proxy). */
   snapshotXidSpan: number | null;
+  /**
+   * With `omitPage` only: the largest message seq (any server) the read's own
+   * snapshot sees, the furthest a bounded catch-up may move the cursor; null
+   * otherwise (and for a read that returned before its statement).
+   */
+  snapshotMaxSeq: number | null;
 };
 
 /**
@@ -10267,12 +10742,15 @@ export async function syncMessagesWithHorizon(
       lateCount: 0,
       heldSkipped: 0,
       snapshotXidSpan: snapshot.snapshotXidSpan,
+      snapshotMaxSeq: null as number | null,
     };
   };
 
   // Every filter except the seq bound (each arm has its own). A person's
   // sync (GET /sync, socket resume): no agents-only kinds.
   const conditions: SQL[] = [messageVisibleToPeopleSql(messages.systemSubtype)];
+  const personal = (options.includeHiddenThreadRoots ? visibleOnPersonalTimeline : visibleAfterPersonalHides)(userId, messages.id);
+  if (personal) conditions.push(personal);
   if (channelId) {
     conditions.push(conversionReadChannelPredicate(messages.channelId, channelId));
   }
@@ -10293,7 +10771,19 @@ export async function syncMessagesWithHorizon(
     // and tasks (#wg-rbac:#15).
     const guestIds = isGuest && userId ? await channelService.guestReadableConversationIds(serverId, userId, db) : null;
     if (isGuest && (!guestIds || guestIds.length === 0)) return emptyRead();
-    const jointEntry = userId && !channelId ? await resolveJointHumanEntrySql({ serverId }, db) : null;
+    // The joint copies whose threads and tasks this person may sync, resolved
+    // first (syncJointParentVisible): inlined per row, in both arms, the
+    // joint-entry EXISTS cost more to plan than the statement took to run.
+    // A statement of its own, like the role and Guest scope above (and the
+    // flag snapshot resolveJointHumanEntrySql always read first): a join or
+    // leave between it and the sync statement answers as if the request had
+    // come a moment earlier, and the next resume or live event catches up.
+    const jointParentVisible = userId && !channelId && !guestIds
+      ? await syncJointParentVisible(serverId, userId, db)
+      : null;
+    if (options.trace && jointParentVisible?.idsCount !== undefined) {
+      options.trace.jointIdsCount = jointParentVisible.idsCount;
+    }
     const visibilityCondition = userId && !channelId && guestIds
       ? sql`
         AND ${channels.id} IN (${sql.join(guestIds.map((id) => sql`${id}::uuid`), sql`, `)})
@@ -10363,7 +10853,7 @@ export async function syncMessagesWithHorizon(
                     )
                   )
                   OR (pc.type <> 'joint' AND pch.user_id IS NOT NULL)
-                  OR (pc.type = 'joint' AND ${jointEntry ? jointEntry(sql`pc.id`, sql`${userId}::uuid`) : sql`false`})
+                  OR (pc.type = 'joint' AND ${jointParentVisible ? jointParentVisible(sql`pc.id`) : sql`false`})
                 )
             )
           )
@@ -10371,7 +10861,13 @@ export async function syncMessagesWithHorizon(
       `
       : sql``;
 
-    const rows = await db.execute(syncMessagesStatement({
+    // Only for a caller that records it (socket resume): one sequence read,
+    // never an error of its own.
+    if (options.trace && options.trace.maxSeqAtStart === undefined) {
+      const maxSeq = await readMessagesSeqLastValue();
+      if (maxSeq !== null) options.trace.maxSeqAtStart = maxSeq;
+    }
+    const rows = await timedSyncStatement(options.trace, () => db.execute(syncMessagesStatement({
       selectList: sql`
         ${messages.id},
         ${messages.seq},
@@ -10411,7 +10907,8 @@ export async function syncMessagesWithHorizon(
       sinceHorizon,
       lateCap,
       heldIds,
-    }));
+      omitPage: options.omitPage,
+    })));
     const { rows: syncRows, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
 
     return {
@@ -10429,6 +10926,7 @@ export async function syncMessagesWithHorizon(
     sinceHorizon,
     lateCap,
     heldIds,
+    omitPage: options.omitPage,
   }));
   const { rows: syncRows, ...horizonFields } = splitSyncStatementRows(rows.rows as SyncStatementRow[], lateCap);
 
@@ -10515,15 +11013,96 @@ export async function withStorageConversationContexts<T extends { channelId: str
   ));
 }
 
-// In-memory tracking of max seq per server for heartbeat (P2).
+// In-memory tracking of max seq per server and per conversation scope for heartbeat (P2 + #proj-frontend:#138).
 // Updated on every message write — zero DB overhead for heartbeat reads.
 const serverMaxSeq = new Map<string, number>();
+const serverChannelMaxSeq = new Map<string, Map<string, number>>();
+const MAX_LOCAL_CHANNEL_SEQ_ENTRIES_PER_SERVER = 10_000;
 const serverMaxSeqSyncTimers = new Map<string, ReturnType<typeof setInterval>>();
 const serverMaxSeqSyncRefs = new Map<string, number>();
 const MAX_SEQ_REDIS_SYNC_INTERVAL_MS = 5_000;
 
+function recordLocalChannelMaxSeq(serverId: string, channelId: string, seq: number): boolean {
+  let byChannel = serverChannelMaxSeq.get(serverId);
+  if (!byChannel) {
+    byChannel = new Map<string, number>();
+    serverChannelMaxSeq.set(serverId, byChannel);
+  }
+  const current = byChannel.get(channelId);
+  if (current !== undefined && seq <= current) return false;
+  if (current === undefined && byChannel.size >= MAX_LOCAL_CHANNEL_SEQ_ENTRIES_PER_SERVER) {
+    const oldestKey = byChannel.keys().next().value;
+    if (oldestKey !== undefined) byChannel.delete(oldestKey);
+  }
+  byChannel.set(channelId, seq);
+  return true;
+}
+
 export function getMaxSeq(serverId: string): number {
   return serverMaxSeq.get(serverId) || 0;
+}
+
+/**
+ * Read per-scope max seqs for a socket's authorized visible scopes without touching Postgres.
+ * - Multi-replica (Redis available): reads Redis MGET; returns `null` on Redis error so the
+ *   client falls back to server-wide seq. Keys missing in Redis are omitted.
+ * - Single-node / tests (Redis unavailable): reads local in-memory channel cache (missing omitted).
+ */
+export async function getChannelMaxSeqs(
+  serverId: string,
+  channelIds: readonly string[],
+): Promise<Record<string, number> | null> {
+  if (channelIds.length === 0) return {};
+  const redisResult = await getChannelMaxSeqsRedis(serverId, channelIds);
+  if (redisResult.kind === "error") return null;
+  const localByChannel = serverChannelMaxSeq.get(serverId);
+  if (redisResult.kind === "ok") {
+    const out: Record<string, number> = {};
+    for (const channelId of channelIds) {
+      if (!Object.hasOwn(redisResult.seqs, channelId)) continue;
+      const redisSeq = redisResult.seqs[channelId]!;
+      const localSeq = localByChannel?.get(channelId);
+      out[channelId] = localSeq !== undefined && localSeq > redisSeq ? localSeq : redisSeq;
+    }
+    return out;
+  }
+  // Single-node / no-Redis fallback
+  const out: Record<string, number> = {};
+  if (localByChannel) {
+    for (const channelId of channelIds) {
+      const localSeq = localByChannel.get(channelId);
+      if (localSeq !== undefined) out[channelId] = localSeq;
+    }
+  }
+  return out;
+}
+
+/**
+ * Seed a conversation's max seq from an authoritative DB MAX(seq) read on cold cache miss.
+ */
+export function seedChannelMaxSeq(serverId: string, channelId: string, seq: number): void {
+  if (!Number.isInteger(seq) || seq < 0) return;
+  recordLocalChannelMaxSeq(serverId, channelId, seq);
+  seedChannelMaxSeqRedis(serverId, channelId, seq).catch(() => {});
+}
+
+/**
+ * Authoritative indexed MAX(seq) lookup for one conversation storage channel (uses idx_messages_channel_seq).
+ * Called ONLY on a cold Redis/cache miss when a socket registers visible scopes — never on heartbeat ticks.
+ */
+export async function readChannelMaxSeqFromDb(storageChannelId: string): Promise<number> {
+  const db = getDb();
+  const [row] = await db
+    .select({ maxSeq: sql<number>`COALESCE(MAX(${messages.seq}), 0)::bigint` })
+    .from(messages)
+    .where(eq(messages.channelId, storageChannelId));
+  const parsed = Number(row?.maxSeq ?? 0);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+/** Test-only helper to clear local per-channel max seq cache between cases. */
+export function __resetChannelMaxSeqForTests(): void {
+  serverChannelMaxSeq.clear();
 }
 
 /**
@@ -10587,12 +11166,14 @@ function traceSendTransactionRetry(senderType: "user" | "agent") {
   };
 }
 
-export function updateMaxSeq(serverId: string, seq: number) {
+export function updateMaxSeq(serverId: string, seq: number, channelId?: string) {
   const current = serverMaxSeq.get(serverId) || 0;
-  if (seq > current) {
-    serverMaxSeq.set(serverId, seq);
-    // Mirror to Redis for cross-replica heartbeat consistency (fire-and-forget)
-    updateMaxSeqRedis(serverId, seq).catch(() => {});
+  const serverAdvanced = seq > current;
+  if (serverAdvanced) serverMaxSeq.set(serverId, seq);
+  const channelAdvanced = channelId ? recordLocalChannelMaxSeq(serverId, channelId, seq) : false;
+  if (serverAdvanced || channelAdvanced) {
+    // Mirror server + conversation max seq to Redis in one atomic call (fire-and-forget)
+    updateMaxSeqRedis(serverId, seq, channelId).catch(() => {});
   }
 }
 
@@ -10606,7 +11187,8 @@ async function handleJointThreadPostBroadcastSideEffects(input: {
   parentTaskId?: string | null;
   senderType: "user" | "agent";
   senderId: string;
-  senderUniqueName: string;
+  /** The sender's name and its mark, as read once for the send (getSenderIdentity). */
+  senderIdentity: Pick<SenderIdentity, "uniqueName" | "noCurrentHandle">;
   senderDescription: AttributedDescription | null;
   /** Where the sender is from, read per receiving server (senderOriginFor), and the server they post from. */
   senderOrigin?: OriginSubject | null;
@@ -10630,7 +11212,7 @@ async function handleJointThreadPostBroadcastSideEffects(input: {
     parentTaskId = null,
     senderType,
     senderId,
-    senderUniqueName,
+    senderIdentity,
     senderDescription,
     senderOrigin = null,
     senderPostingServer = null,
@@ -10799,13 +11381,15 @@ async function handleJointThreadPostBroadcastSideEffects(input: {
           channel_name: taskConversationNumber ? formatAgentTaskRefTail(taskConversationNumber) : projection.threadChannel.name,
           channel_type: "thread",
           sender_id: senderId,
-          sender_name: senderUniqueName,
+          ...agentSenderNameFields(senderIdentity, message),
           sender_description: senderDescriptionFor(agentDescriptionViewer(projection.localServerId), senderDescription),
           ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(projection.localServerId), senderOrigin, originConversation)),
           sender_timezone: message.senderTimezone ?? null,
           ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
           // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
           ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
+          // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+          ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
           sender_type: toAgentVisibleSenderType(senderType, message.messageType),
           content: renderedContent,
           timestamp: message.createdAt.toISOString(),
@@ -10829,7 +11413,7 @@ async function handleJointThreadPostBroadcastSideEffects(input: {
             task_number: message.taskNumber,
             task_assignee_type: toAgentVisibleTaskAssigneeType(message.taskAssigneeType as InternalActorType | null),
             task_assignee_id: message.taskAssigneeId,
-            task_assignee_name: getAgentVisibleTaskAssigneeName(message),
+            ...getAgentVisibleTaskAssigneeName(message),
           }),
           ...(threadJoinContext && { thread_join_context: threadJoinContext }),
           ...(reactivatedThreadAgentIds.has(agent.id) && {
@@ -11065,6 +11649,15 @@ function attachSenderPendingMentionActions<T extends object>(message: T, pending
   return message;
 }
 
+const senderImMemberMentionOutcomesKey: unique symbol = Symbol("senderImMemberMentionOutcomes");
+
+/** Where each `@` of an IM member in the sender's own send landed (imMemberMentionService); empty when none. */
+export function getSenderImMemberMentionOutcomes(message: unknown): ImMemberMentionOutcome[] {
+  if (!message || typeof message !== "object") return [];
+  const value = (message as { [senderImMemberMentionOutcomesKey]?: ImMemberMentionOutcome[] })[senderImMemberMentionOutcomesKey];
+  return Array.isArray(value) ? value : [];
+}
+
 function attachSenderUnresolvedMentionHandles<T extends object>(message: T, unresolvedMentionHandles: string[]): T {
   if (unresolvedMentionHandles.length === 0) return message;
   Object.defineProperty(message, senderUnresolvedMentionHandlesKey, {
@@ -11141,6 +11734,7 @@ function agentStuckOnToolLookup(agentOrchestrator: AgentOrchestrator): ((agentId
 
 async function collectSenderDeliveryWarningOutcomes(
   deliveryOutcomePromises: readonly Promise<SenderDeliveryOutcome>[],
+  timeoutMs: number = senderDeliveryWarningTimeoutMs,
 ): Promise<SenderDeliveryOutcomeCollection> {
   if (deliveryOutcomePromises.length === 0) return { outcomes: [], timedOut: false };
 
@@ -11149,7 +11743,7 @@ async function collectSenderDeliveryWarningOutcomes(
     return await Promise.race<SenderDeliveryOutcomeCollection>([
       Promise.all(deliveryOutcomePromises).then((outcomes) => ({ outcomes, timedOut: false })),
       new Promise<SenderDeliveryOutcomeCollection>((resolve) => {
-        timeout = setTimeout(() => resolve({ outcomes: [], timedOut: true }), senderDeliveryWarningTimeoutMs);
+        timeout = setTimeout(() => resolve({ outcomes: [], timedOut: true }), timeoutMs);
       }),
     ]);
   } finally {
@@ -11180,6 +11774,7 @@ type LinkedMessageAttachment = {
   width: number | null;
   height: number | null;
   thumbnailUrl: string | null;
+  hasThumbnail?: boolean;
 };
 
 function toLinkedMessageAttachment(
@@ -11192,7 +11787,8 @@ function toLinkedMessageAttachment(
     sizeBytes: attachment.sizeBytes,
     width: attachment.width,
     height: attachment.height,
-    thumbnailUrl: getThumbnailUrl(attachment.thumbnailKey),
+    thumbnailUrl: resolveAttachmentThumbnailUrl(attachment.thumbnailKey),
+    ...(attachment.thumbnailKey ? { hasThumbnail: true } : {}),
   };
 }
 
@@ -11719,10 +12315,26 @@ async function resolveMentionTargets(
     addRow("user", candidate.userId, rawHandle, candidate.avatarUrl ?? null);
   }
 
-  const knownHandles = new Set([
-    ...candidateHumans.map((candidate) => candidate.name),
-    ...candidateAgents.map((candidate) => candidate.name),
-  ]);
+  // An App bot's earlier handle (agentHandleAliases.ts) names it where no one
+  // holds that name now, when the bot is a candidate here (its scope's rules
+  // unchanged). handleAtSendTime records the earlier handle as written.
+  const aliasAgents = new Map<string, (typeof candidateAgents)[number]>();
+  const candidateNames = new Set([...candidateHumans.map((candidate) => candidate.name), ...candidateAgents.map((candidate) => candidate.name)]);
+  // Only a typed token no candidate answers asks for the server's earlier handles (one query, a few rows).
+  const unanswered = [...rawByHandle.keys()].some((token) => (
+    !structuredHandleKeys.has(token) && !resolveRaftMentionHandle(token, (name) => candidateNames.has(name))
+  ));
+  if (unanswered) {
+    const aliases = await deps.listAgentHandleAliases(addServerId ?? serverId);
+    if (aliases.size > 0) {
+      const candidateAgentById = new Map(candidateAgents.map((candidate) => [candidate.id, candidate]));
+      for (const [handle, agentId] of aliases) {
+        const candidate = candidateAgentById.get(agentId);
+        if (candidate) aliasAgents.set(handle, candidate);
+      }
+    }
+  }
+  const knownHandles = new Set([...candidateNames, ...aliasAgents.keys()]);
   for (const token of rawByHandle.keys()) {
     if (structuredHandleKeys.has(token)) continue;
     // `@ops的` / `@ops와` mention `ops`; the CJK remainder stays body text.
@@ -11749,6 +12361,10 @@ async function resolveMentionTargets(
           avatarUrl: candidate.avatarUrl ?? null,
         })),
     ];
+    const aliasAgent = exactMatches.length === 0 ? aliasAgents.get(handle) : undefined;
+    if (aliasAgent) {
+      exactMatches.push({ type: "agent", id: aliasAgent.id, name: aliasAgent.name, avatarUrl: aliasAgent.avatarUrl ?? null });
+    }
     // Outsiders a private channel's adder may now name never take a handle
     // from a member: on a tie the member alone resolves, as it did before.
     if (privateMentionAdd && exactMatches.length > 1) {
@@ -12038,17 +12654,21 @@ export type AgentAuthorshipRow = { delegatedByAgentId?: string | null; voiceCall
  * Who wrote a message, when the sender alone doesn't say, as an agent reads it
  * in the message header. Empty for every other message, with no query.
  * - RFC 077 `delegated_by`: an assistant sent it as its owner: `{ name }` (the
- *   assistant's handle), rendered as `delegated_by=@name`.
+ *   assistant's handle), rendered as `delegated_by=@name`; with
+ *   `no_current_handle: true` when the assistant is not a live account.
  * - `posted_by: "voice_call"`: a Raft voice call posted it in the agent's name
  *   (`messages.voice_call_id`). The voice model wrote it, steered by the
  *   caller, so the agent must not take it as its own words or promises.
  */
-export async function agentAuthorshipFields(row: AgentAuthorshipRow): Promise<{ delegated_by?: { name: string }; posted_by?: "voice_call" }> {
+export async function agentAuthorshipFields(row: AgentAuthorshipRow): Promise<{ delegated_by?: { name: string; no_current_handle?: true }; posted_by?: "voice_call" }> {
   const postedBy = row.voiceCallId ? { posted_by: "voice_call" as const } : {};
   const agentId = row.delegatedByAgentId;
   if (!agentId) return postedBy;
-  const [agent] = await getDb().select({ name: agents.name }).from(agents).where(eq(agents.id, agentId)).limit(1);
-  return agent ? { ...postedBy, delegated_by: { name: agent.name } } : postedBy;
+  const [agent] = await getDb().select({ name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+    .innerJoin(servers, eq(servers.id, agents.serverId)).where(eq(agents.id, agentId)).limit(1);
+  // The name and its mark together: an assistant that is not a live account (deleted, or of a closed server) is named by text that is no
+  // account's handle now, so a reader prints `delegated_by=<unresolved>` for it, never the name. No row: no name, so no `delegated_by`.
+  return agent ? { ...postedBy, delegated_by: { name: agent.name, ...(!isLiveAgentRow(agent) && { no_current_handle: true as const }) } } : postedBy;
 }
 
 /**
@@ -12093,122 +12713,184 @@ export async function lockSendRouteAndResolveStorage(tx: DatabaseExecutor, input
   return channelService.lockAndResolveMessageStorage(tx, input.requestedChannelId);
 }
 
+/**
+ * A message sent as a task (not a task v2 task with its own conversation):
+ * the just-created task's facts projected onto the in-memory row, so socket
+ * payloads and agent delivery keep the pre-v1.4 shape without re-querying and
+ * without persisting them to messages.task_*. A task v2 task is not its
+ * message: the row is returned as it is.
+ */
+function withCreatedTaskFacts(message: typeof messages.$inferSelect, createdTask: TaskRow): typeof messages.$inferSelect {
+  if (createdTask.ownConversation) return message;
+  return {
+    ...message,
+    taskStatus: createdTask.status,
+    taskNumber: createdTask.taskNumber,
+    taskAssigneeType: createdTask.claimedByType,
+    taskAssigneeId: createdTask.claimedById,
+    taskClaimedAt: createdTask.claimedAt,
+    taskCompletedAt: createdTask.completedAt,
+  };
+}
+
+export type BroadcastAndDeliverOptions = {
+  channelId: string;
+  senderType: "user" | "agent";
+  senderId: string;
+  senderName: string; // displayName for UI (Socket.io broadcast)
+  content: string;
+  mentions?: StructuredMentionInput[];
+  /** Explicitly versioned authoring semantics. Omitted means the byte- and
+   * behavior-compatible v1 contract. */
+  mentionContract?: "v1" | "v2";
+  attachmentIds?: string[];
+  agentSendKey?: string;
+  /**
+   * With `agentSendKey`: refuse a replay whose target, content or attachments
+   * differ from the committed message (AgentSendIdempotencyConflictError,
+   * 409 `idempotency_key_reused`). Set by the agent-facing send routes.
+   */
+  rejectMismatchedAgentSendReplay?: boolean;
+  randomId?: string;
+  /**
+   * Stored on the message. RFC 082: a message card's metadata
+   * (`kind: "message-card"`, agent senders only) also writes the card's
+   * revision 1 in the send's transaction (message_card_revisions).
+   */
+  actionMetadata?: unknown | null;
+  /**
+   * RFC 082: false when `content` is the fallback Raft derived from a message
+   * card: it mentions no one, so neither an @handle in it nor a structured
+   * mention resolves, and an idempotent replay compares the card alone (the
+   * sender wrote no content to compare). Default true (the sender wrote the
+   * content).
+   */
+  contentMentions?: boolean;
+  /**
+   * IM members the sender bound by id (`--mention external:<id>:<name>`): checked by the IM member
+   * mention rules (imMemberMentionService), each against the label `name` in the content.
+   */
+  imMemberMentionPicks?: ReadonlyArray<{ id: string; name: string }>;
+  /**
+   * RFC 086: mentions Raft wrote into `content` itself (a card's `for`),
+   * bound by id and resolved whatever the sender's directory hides; they
+   * notify as any mention does, also in a fallback Raft derived.
+   */
+  raftMentions?: readonly RaftAuthoredMention[];
+  asTask?: boolean;
+  /**
+   * A message already committed by a dedicated transactional persistence
+   * boundary (currently Forward destination projections). The normal
+   * broadcast/inbox/agent pipeline still runs, but no second message insert
+   * is attempted.
+   */
+  prePersisted?: {
+    message: typeof messages.$inferSelect;
+    replayed: boolean;
+  };
+  /**
+   * Agent-projection-only scope line prepended to the content agents
+   * receive (task #37: scoped attachment comments deliver before their ref
+   * row exists, so the caller passes the scope directly). Never touches
+   * the stored message, the socket broadcast, or push bodies.
+   */
+  agentContentPrefix?: string;
+  /**
+   * IANA zone the human sender's browser reported (web sends only, already
+   * validated by the route). Stored on the message and exposed to agents
+   * only. Ignored (stored as null) for any non-human sender.
+   */
+  senderTimezone?: string | null;
+  /**
+   * Raft voice calls (agentVoiceCallService is the only caller): the call
+   * posting this in the agent's name (`senderType: "agent"` with an
+   * `agentSendKey`), or a question asked on a call through the agent's voice
+   * Worker, as its caller (`senderType: "user"` with a `randomId`; the voice
+   * model wrote it from what the caller said, so it never stands in for the
+   * person's own message). Agents read it as `posted_by=voice_call`.
+   */
+  voiceCallId?: string | null;
+  /**
+   * Worker v1: the Worker launch posting this with its parent's credential
+   * (`senderType: "agent"` only; the agent API send reads it from the
+   * daemon proxy's X-Agent-Launch-Id). Not a send-hold baseline for the parent.
+   */
+  sentByWorkerLaunchId?: string | null;
+  /**
+   * #154: an agent send a `raft proc` job made while the agent has no
+   * session: the agent's own read position does not move (not even past its
+   * own message), so nothing reads as seen by its next session.
+   */
+  noSession?: boolean;
+  /**
+   * #wg-call:#1: deliver a completed voice call record (`voice-call:<id>:record`)
+   * back to the sender agent's main session as a normal DM message so the
+   * agent reconciles what the voice model said in its name.
+   */
+  deliverVoiceCallRecordToSelf?: boolean;
+  /**
+   * An agent send only: checks that run inside the send's transaction after
+   * a NEW message is inserted (never for an idempotent replay, never on the
+   * non-transactional fixture path). RFC 086: a card's acting buttons are
+   * "checked in the send transaction". A throw rolls the whole send back;
+   * the caller answers it.
+   */
+  checkAgentInsertInTransaction?: (executor: DatabaseExecutor) => Promise<void>;
+  /**
+   * The first-party app posting this as the person
+   * (services/firstPartyAppMessages): told to the apps a message's object
+   * links go to (firstPartyAppMessageLinks), so an app can leave its own
+   * message to its own record (an Artifact's share).
+   */
+  postedByApp?: string;
+  /**
+   * #proj-deploy:#67 (services/sendEarlyResponse.ts; the send routes set it
+   * when SLOCK_SEND_EARLY_RESPONSE turns it on for the server): answer once
+   * the transaction commits, with what is known then, and run the rest of the
+   * pipeline (broadcast, agent delivery prep, delivery, the task-created
+   * line) as a detached chain in the conversation's lane. An agent sender
+   * (any conversation) still waits for its receipt, and a DM's sender for
+   * its delivery warnings, up to 1 s from the commit.
+   * Unset: the pipeline runs before the answer, as it always did.
+   */
+  earlyResponse?: boolean;
+  /**
+   * With `earlyResponse`: the caller's own post-send work (a send draft's
+   * continue event and Raft action), run after the detached chain, in its
+   * lane. Never fails the send.
+   */
+  afterPostCommit?: (answer: BroadcastAndDeliverResult) => Promise<void>;
+};
+
+type BroadcastMessageAttachment = {
+  id: string;
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  width: number | null;
+  height: number | null;
+  thumbnailUrl: string | null;
+};
+
+/** What a send answers: the message as people's clients see it, with the sender-only fields beside it. */
+export type BroadcastAndDeliverResult = ReturnType<typeof buildPersistedMessageFrontendPayload<typeof messages.$inferSelect, BroadcastMessageAttachment>>;
+
 export async function broadcastAndDeliver(
   io: SocketServer,
   agentOrchestrator: AgentOrchestrator,
-  opts: {
-    channelId: string;
-    senderType: "user" | "agent";
-    senderId: string;
-    senderName: string; // displayName for UI (Socket.io broadcast)
-    content: string;
-    mentions?: StructuredMentionInput[];
-    /** Explicitly versioned authoring semantics. Omitted means the byte- and
-     * behavior-compatible v1 contract. */
-    mentionContract?: "v1" | "v2";
-    attachmentIds?: string[];
-    agentSendKey?: string;
-    /**
-     * With `agentSendKey`: refuse a replay whose target, content or attachments
-     * differ from the committed message (AgentSendIdempotencyConflictError,
-     * 409 `idempotency_key_reused`). Set by the agent-facing send routes.
-     */
-    rejectMismatchedAgentSendReplay?: boolean;
-    randomId?: string;
-    /**
-     * Stored on the message. RFC 082: a message card's metadata
-     * (`kind: "message-card"`, agent senders only) also writes the card's
-     * revision 1 in the send's transaction (message_card_revisions).
-     */
-    actionMetadata?: unknown | null;
-    /**
-     * RFC 082: false when `content` is the fallback Raft derived from a message
-     * card: it mentions no one, so neither an @handle in it nor a structured
-     * mention resolves, and an idempotent replay compares the card alone (the
-     * sender wrote no content to compare). Default true (the sender wrote the
-     * content).
-     */
-    contentMentions?: boolean;
-    /**
-     * RFC 086: mentions Raft wrote into `content` itself (a card's `for`),
-     * bound by id and resolved whatever the sender's directory hides; they
-     * notify as any mention does, also in a fallback Raft derived.
-     */
-    raftMentions?: readonly RaftAuthoredMention[];
-    asTask?: boolean;
-    /**
-     * A message already committed by a dedicated transactional persistence
-     * boundary (currently Forward destination projections). The normal
-     * broadcast/inbox/agent pipeline still runs, but no second message insert
-     * is attempted.
-     */
-    prePersisted?: {
-      message: typeof messages.$inferSelect;
-      replayed: boolean;
-    };
-    /**
-     * Agent-projection-only scope line prepended to the content agents
-     * receive (task #37: scoped attachment comments deliver before their ref
-     * row exists, so the caller passes the scope directly). Never touches
-     * the stored message, the socket broadcast, or push bodies.
-     */
-    agentContentPrefix?: string;
-    /**
-     * IANA zone the human sender's browser reported (web sends only, already
-     * validated by the route). Stored on the message and exposed to agents
-     * only. Ignored (stored as null) for any non-human sender.
-     */
-    senderTimezone?: string | null;
-    /** RFC 077: the personal assistant sending this as its owner (`senderType: "user"`). */
-    delegatedByAgentId?: string | null;
-    /**
-     * Raft voice calls: the call posting this in the agent's name
-     * (`senderType: "agent"` with an `agentSendKey` only; agentVoiceCallService
-     * is the only caller). Agents read it as `posted_by=voice_call`.
-     */
-    voiceCallId?: string | null;
-    /**
-     * Worker v1: the Worker launch posting this with its parent's credential
-     * (`senderType: "agent"` only; the agent API send reads it from the
-     * daemon proxy's X-Agent-Launch-Id). Not a send-hold baseline for the parent.
-     */
-    sentByWorkerLaunchId?: string | null;
-    /**
-     * #154: an agent send a `raft proc` job made while the agent has no
-     * session: the agent's own read position does not move (not even past its
-     * own message), so nothing reads as seen by its next session.
-     */
-    noSession?: boolean;
-    /**
-     * #wg-call:#1: deliver a completed voice call record (`voice-call:<id>:record`)
-     * back to the sender agent's main session as a normal DM message so the
-     * agent reconciles what the voice model said in its name.
-     */
-    deliverVoiceCallRecordToSelf?: boolean;
-    /**
-     * An agent send only: runs inside the send's transaction right after a
-     * NEW message is inserted (never for an idempotent replay, never on the
-     * non-transactional fixture path). Must not throw (it would fail the send):
-     * the WeChat mirror mark (wechatMirrorDecision.ts) runs in its own savepoint.
-     */
-    afterAgentInsertInTransaction?: (executor: DatabaseExecutor, message: typeof messages.$inferSelect) => Promise<unknown>;
-    /**
-     * An agent send only: checks that run inside the send's transaction after
-     * a NEW message is inserted (never for an idempotent replay, never on the
-     * non-transactional fixture path). RFC 086: a card's acting buttons are
-     * "checked in the send transaction". A throw rolls the whole send back;
-     * the caller answers it.
-     */
-    checkAgentInsertInTransaction?: (executor: DatabaseExecutor) => Promise<void>;
-    /**
-     * The first-party app posting this as the person
-     * (services/firstPartyAppMessages): told to the apps a message's object
-     * links go to (firstPartyAppMessageLinks), so an app can leave its own
-     * message to its own record (an Artifact's share).
-     */
-    postedByApp?: string;
-  }
-) {
+  opts: BroadcastAndDeliverOptions,
+): Promise<BroadcastAndDeliverResult> {
+  if (!opts.earlyResponse) return runBroadcastAndDeliver(io, agentOrchestrator, opts, null);
+  const detached = new DetachedSendChain<BroadcastAndDeliverResult>();
+  return detached.run(() => runBroadcastAndDeliver(io, agentOrchestrator, opts, detached), opts.afterPostCommit);
+}
+
+async function runBroadcastAndDeliver(
+  io: SocketServer,
+  agentOrchestrator: AgentOrchestrator,
+  opts: BroadcastAndDeliverOptions,
+  detached: DetachedSendChain<BroadcastAndDeliverResult> | null,
+): Promise<BroadcastAndDeliverResult> {
   const deps = resolveMessageServiceDeps();
   // Explicit persistence replacement keeps the lightweight fixture seam; all
   // production calls (and calls without a replacement) use the atomic writer
@@ -12234,10 +12916,8 @@ export async function broadcastAndDeliver(
         senderAgentId: senderId,
       });
     }
-    await opts.afterAgentInsertInTransaction?.(executor, insertedMessage);
   };
   const senderTimezone = senderType === "user" ? opts.senderTimezone ?? null : null;
-  const delegatedByAgentId = senderType === "user" ? opts.delegatedByAgentId ?? null : null;
   const ordinaryExternalProjectionDecision = classifyOrdinaryMessageExternalProjection({
     senderType,
     messageType: "chat",
@@ -12313,7 +12993,20 @@ export async function broadcastAndDeliver(
 
   // A content Raft derived from a card mentions no one (RFC 082 §4.1).
   const contentMentions = opts.contentMentions !== false;
-  const strictMentionHandles = contentMentions ? getMentionHandles(content) : [];
+  // IM member mentions (imMemberMentionService, #botiverse-raft-IM-bridge:#82; always on since #84 retired
+  // `im_member_at_mentions_v0`): a marked `@名字（Slack）` is an IM member's and is never read as a Raft `@handle` too.
+  const imMemberMentionsServerId = requestedChannel?.serverId ?? channel?.serverId ?? null;
+  const imMemberMentionsEnabled = contentMentions && imMemberMentionsServerId !== null
+    && (content.includes("@") || mayHoldImMemberOldLabel(content) || (opts.imMemberMentionPicks?.length ?? 0) > 0);
+  const imMemberMask = imMemberMentionsEnabled && channel
+    ? await imMemberMentionMask(content, { requestedChannelId: channelId, messageChannelId: channel.id })
+    : null;
+  const imMemberMentionRequest = imMemberMentionsEnabled
+    ? { picks: opts.imMemberMentionPicks ?? [], proseMarkedRanges: imMemberMask?.proseMarkedRanges ?? [] }
+    : null;
+  const strictMentionHandles = contentMentions
+    ? getMentionHandles(imMemberMask?.masked ?? content)
+    : [];
   const structuredMentionsForContent = contentMentions ? mentions?.filter((mention) => (
     structuredRaftMentionStillAppears(content, mention.name.trim())
   )) : [];
@@ -12486,7 +13179,9 @@ export async function broadcastAndDeliver(
       replayed: result.replayed,
       attachment_count: result.attachments.length,
     }),
-  }, async () => {
+  }, async () => withPreparedChat(() => channelService.getMessageStorageChannelIdForWrite(getDb(), channelId), () => ({ content, search_text: buildSearchText(content),
+    action_metadata: actionMetadata == null ? null : JSON.stringify(actionMetadata),
+  }), async (envelope) => {
     if (opts.prePersisted) {
       return {
         replayed: opts.prePersisted.replayed,
@@ -12497,12 +13192,6 @@ export async function broadcastAndDeliver(
         targetVisibleMentions,
         mentionAndInboxFinalizedInPersistence,
       };
-    }
-    // A fresh delegated write needs the requested face's authority even if
-    // the storage channel still resolves. Already committed forwards returned
-    // above: a later lookup miss must not retroactively refuse their delivery.
-    if (delegatedByAgentId && !requestedChannel) {
-      throw new AssistantSendAsOwnerError(404, "channel_not_found", "Channel not found or not visible");
     }
     if (senderType === "agent" && agentSendKey
       && (useAtomicMessageTransaction || __hasAgentSendReplayDbOverrideForTests())) {
@@ -12519,6 +13208,7 @@ export async function broadcastAndDeliver(
           })
           : storageChannelId;
         const result = await createOrReplayAgentSend({
+          envelope,
           channelId: insertStorageChannelId,
           senderId,
           content,
@@ -12559,6 +13249,7 @@ export async function broadcastAndDeliver(
                 jointThreadProjection,
                 ordinaryExternalProjectionDecision,
                 mentionContract,
+                imMemberMentionRequest,
                 deps,
               });
               await recordAgentInsertInTransaction(executor, insertedMessage);
@@ -12616,12 +13307,8 @@ export async function broadcastAndDeliver(
           senderType,
           senderId,
         });
-        if (delegatedByAgentId && requestedChannel) {
-          await lockAssistantDelegatedMessageAuthority(tx, {
-            serverId: requestedChannel.serverId, ownerUserId: senderId, agentId: delegatedByAgentId,
-          });
-        }
         const result = await createOrReplayUserRandomSend({
+        envelope,
         channelId: insertStorageChannelId,
         isDmSend,
         authorityChannelId: externalDeliveryAuthorityChannelId,
@@ -12631,7 +13318,7 @@ export async function broadcastAndDeliver(
         content,
         randomId,
         senderTimezone,
-        delegatedByAgentId,
+        voiceCallId: opts.voiceCallId ?? null,
         attachmentIds,
         actionMetadata: actionMetadata ?? null,
         channel,
@@ -12645,6 +13332,7 @@ export async function broadcastAndDeliver(
         jointProjections,
         jointThreadProjection,
         ordinaryExternalProjectionDecision,
+        imMemberMentionRequest,
         deps,
       }, tx);
         if (asTask) createdTask = await ensureTaskForMessage(result.message.id, senderType, senderId, tx, requestedChannel?.serverId);
@@ -12666,11 +13354,6 @@ export async function broadcastAndDeliver(
     // (lockAndResolveMessageStorage); the fixture path without one keeps the
     // id resolved above.
     const persistDirectSend = async (executor?: DatabaseExecutor, insertStorageChannelId = storageChannelId) => {
-      if (executor && delegatedByAgentId && requestedChannel) {
-        await lockAssistantDelegatedMessageAuthority(executor, {
-          serverId: requestedChannel.serverId, ownerUserId: senderId, agentId: delegatedByAgentId,
-        });
-      }
       if (isDmSend && executor) await assertDmHumanPeersAreMembers(executor, insertStorageChannelId, senderType, senderId);
       const createdMessage = await deps.createMessage(
         insertStorageChannelId,
@@ -12684,11 +13367,11 @@ export async function broadcastAndDeliver(
           actionMetadata: actionMetadata ?? null,
           randomId: randomId ?? null,
           ...(senderTimezone ? { senderTimezone } : {}),
-          ...(delegatedByAgentId ? { delegatedByAgentId } : {}),
-          ...(senderType === "agent" && opts.voiceCallId ? { voiceCallId: opts.voiceCallId } : {}),
+          ...(opts.voiceCallId ? { voiceCallId: opts.voiceCallId } : {}),
           ...(senderType === "agent" && opts.sentByWorkerLaunchId ? { sentByWorkerLaunchId: opts.sentByWorkerLaunchId } : {}),
         },
         executor,
+        envelope,
       );
       const linked = executor && attachmentIds && attachmentIds.length > 0
         ? await linkAttachmentRowsToMessageWithExecutor(
@@ -12716,6 +13399,7 @@ export async function broadcastAndDeliver(
           jointThreadProjection,
           ordinaryExternalProjectionDecision,
           mentionContract,
+          imMemberMentionRequest,
           deps,
         })
         : {
@@ -12771,13 +13455,14 @@ export async function broadcastAndDeliver(
       queryName: "messages.direct_send_insert",
       dbOperation: "insert",
     }, () => persistDirectSend());
-  });
+  }));
   replayed = persistence.replayed;
   message = persistence.message;
   msgAttachments = persistence.attachments;
   resolvedMentions = persistence.resolvedMentions;
   pendingMentionActions = persistence.pendingMentionActions;
   targetVisibleMentions = persistence.targetVisibleMentions;
+  const imMemberMentionFacts = "imMemberMentions" in persistence ? persistence.imMemberMentions : undefined;
   mentionAndInboxFinalizedInPersistence = persistence.mentionAndInboxFinalizedInPersistence;
   threadAgentDeliveryCandidatesFromFacts = persistence.threadAgentDeliveryCandidates;
   // Where the insert stored the message: the id its transaction resolved
@@ -12801,6 +13486,81 @@ export async function broadcastAndDeliver(
     attachment_count: msgAttachments.length,
     as_task: asTask === true,
   });
+
+  // What the sender is answered: the message as people's clients see it, and
+  // beside it (non-enumerable) what only the sender reads. Built from the row
+  // and what the send already knows; the frontend broadcast below sends the
+  // same payload.
+  const buildSenderPayload = async (row: typeof messages.$inferSelect) => {
+    // The sender response and frontend broadcast are human-facing: keep the
+    // agent-only sender zone off them (agent payloads read it from `message`).
+    const payload = buildPersistedMessageFrontendPayload(row, {
+      channelId: jointThreadProjection?.localThreadChannelId
+        ?? jointProjection?.localChannelId
+        ?? (routedToOnlineMoveCanonical ? channelId : row.channelId),
+      senderName,
+      // Viewer-scoped (descriptionVisibility): a shared broadcast has no one
+      // viewer, so it carries none; each viewer's read carries theirs.
+      senderDescription: null,
+      senderMembershipStatus: senderType === "user" && row.messageType !== "system" ? "active" : null,
+      attachments: msgAttachments,
+      mentions: targetVisibleMentions,
+      // The live message:new carries the same "sent by {assistant}" label as a re-read list.
+      delegatedBy: row.delegatedByAgentId ? await delegatedByLabelOf(row.delegatedByAgentId) : null,
+      ...(imMemberMentionFacts?.spans.length ? { externalMentionSpans: imMemberMentionFacts.spans } : {}),
+    });
+    // Sender-side only (mention-AX M-4/N-6): outsider mentions that produced no
+    // target-side notification on this send. Keep this off enumerable message
+    // payloads so socket/list/recipient hydration cannot surface it by accident.
+    attachSenderPendingMentionActions(payload, pendingMentionActions);
+    // An exact authored token can resolve to no actor at all (unknown handle or
+    // not visible in the effective private/thread scope). That case creates no
+    // durable mention row, so expose it only on the original sender response.
+    // Replays intentionally surface neither this ephemeral warning nor pending
+    // actions; durable pending discovery remains `raft mention pending`.
+    if (mentionContract === "v2" && !replayed && mentionHandles && mentionHandles.length > 0) {
+      // A bare `@name` that reached an IM member is not an unknown handle (imMemberMentionService).
+      const imNotified = new Set((imMemberMentionFacts?.bareHandlesNotified ?? []).map((handle) => `@${handle}`));
+      attachSenderUnresolvedMentionHandles(
+        payload,
+        findUnresolvedMentionHandles(mentionHandles, resolvedMentions, structuredMentionsForContent)
+          .filter((handle) => !imNotified.has(handle)),
+      );
+    }
+    // Sender-side only, like the unresolved handles: where each IM `@` landed (Tenny #82). Replays say nothing.
+    if (!replayed && imMemberMentionFacts && imMemberMentionFacts.outcomes.length > 0) {
+      Object.defineProperty(payload, senderImMemberMentionOutcomesKey, {
+        value: imMemberMentionFacts.outcomes,
+        enumerable: false,
+      });
+    }
+    return payload;
+  };
+
+  // #proj-deploy:#67, early response: the sender is answered here, once the
+  // transaction has committed, and everything below runs after the answer as
+  // this send's detached chain, one at a time per conversation in seq order
+  // (DetachedSendChain). Every agent sender, and a person sending a DM, still
+  // waits up to 1 s from now for what only the pipeline knows: the receipt
+  // ("Delivered to", "could not start") and a DM's delivery warnings
+  // (holdsEarlyAnswer). Past it the answer goes without them.
+  if (detached) {
+    const committedRow = createdTask ? withCreatedTaskFacts(message, createdTask) : message;
+    await detached.committed({
+      laneKey: persistedStorageChannelId,
+      seq: message.seq,
+      buildResponse: async () => {
+        // A replay (or a path that did not finalize them in its transaction):
+        // the mention facts are read back, as the broadcast below does.
+        if (!mentionAndInboxFinalizedInPersistence && mentionHandles.length > 0 && (replayed || opts.prePersisted)) {
+          targetVisibleMentions = (await deps.getMentionFactsForMessages([message.id])).get(message.id) ?? [];
+        }
+        return buildSenderPayload(committedRow);
+      },
+      holdAnswerMs: holdsEarlyAnswer(senderType, channel?.type) ? senderDeliveryWarningTimeoutMs : 0,
+      attrs: { sender_type: senderType, target_type: channel?.type ?? "missing", replayed },
+    });
+  }
 
   // 1a. A chat message in a task's own conversation is activity on that task
   // (the Tasks page's activity sort). After the commit, never inside the
@@ -12866,17 +13626,7 @@ export async function broadcastAndDeliver(
     // without re-querying, and without persisting them to messages.task_*.
     // A task v2 task is not its message: it has its own conversation, and the
     // message stays an ordinary message (its "📌 created" line says so below).
-    if (createdTask && !createdTask.ownConversation) {
-      message = {
-        ...message,
-        taskStatus: createdTask.status,
-        taskNumber: createdTask.taskNumber,
-        taskAssigneeType: createdTask.claimedByType,
-        taskAssigneeId: createdTask.claimedById,
-        taskClaimedAt: createdTask.claimedAt,
-        taskCompletedAt: createdTask.completedAt,
-      };
-    }
+    if (createdTask) message = withCreatedTaskFacts(message, createdTask);
   }
 
   const mentionWriteStart = currentTimeMs();
@@ -12968,45 +13718,15 @@ export async function broadcastAndDeliver(
   // senderOriginFor). A joint post names the server it comes through, so the
   // same row carries that server's slug.
   const senderPostingServerId = jointThreadProjection?.localServerId ?? jointProjection?.serverId ?? null;
+  const senderIdentity = await deps.getSenderIdentity(senderType, senderId, senderName, senderPostingServerId);
   const {
-    uniqueName: senderUniqueName,
     description: senderDescription,
     origin: senderOrigin = null,
     postingServer: senderPostingServer = null,
-  } = await deps.getSenderIdentity(senderType, senderId, senderName, senderPostingServerId);
+  } = senderIdentity;
 
-  // The sender response and frontend broadcast are human-facing: keep the
-  // agent-only sender zone off them (agent payloads read it from `message`).
-  const enriched = buildPersistedMessageFrontendPayload(message, {
-    channelId: jointThreadProjection?.localThreadChannelId
-      ?? jointProjection?.localChannelId
-      ?? (routedToOnlineMoveCanonical ? channelId : message.channelId),
-    senderName,
-    // Viewer-scoped (descriptionVisibility): a shared broadcast has no one
-    // viewer, so it carries none; each viewer's read carries theirs.
-    senderDescription: null,
-    senderMembershipStatus: senderType === "user" && message.messageType !== "system" ? "active" : null,
-    attachments: msgAttachments,
-    mentions: targetVisibleMentions,
-    // The live message:new carries the same "sent by {assistant}" label as a re-read list.
-    delegatedBy: message.delegatedByAgentId ? await delegatedByLabelOf(message.delegatedByAgentId) : null,
-  });
+  const enriched = await buildSenderPayload(message);
   const targetVisibleMentionedAgentIds = new Set(targetVisibleMentions.filter((mention) => mention.type === "agent").map((mention) => mention.id));
-  // Sender-side only (mention-AX M-4/N-6): outsider mentions that produced no
-  // target-side notification on this send. Keep this off enumerable message
-  // payloads so socket/list/recipient hydration cannot surface it by accident.
-  attachSenderPendingMentionActions(enriched, pendingMentionActions);
-  // An exact authored token can resolve to no actor at all (unknown handle or
-  // not visible in the effective private/thread scope). That case creates no
-  // durable mention row, so expose it only on the original sender response.
-  // Replays intentionally surface neither this ephemeral warning nor pending
-  // actions; durable pending discovery remains `raft mention pending`.
-  if (mentionContract === "v2" && !replayed && mentionHandles && mentionHandles.length > 0) {
-    attachSenderUnresolvedMentionHandles(
-      enriched,
-      findUnresolvedMentionHandles(mentionHandles, resolvedMentions, structuredMentionsForContent),
-    );
-  }
 
   if (
     channel && isSubConversationType(channel.type) && jointThreadProjection
@@ -13021,7 +13741,7 @@ export async function broadcastAndDeliver(
       parentTaskId: channel.type === "task" ? channel.taskId : null,
       senderType,
       senderId,
-      senderUniqueName,
+      senderIdentity,
       senderDescription,
       senderOrigin,
       senderPostingServer,
@@ -13083,7 +13803,7 @@ export async function broadcastAndDeliver(
   // still delivered) instead of being marked read by the send.
   // A delegated send (an assistant sending as its owner) moves no read
   // position of the owner's: their cursor says only what they read themself.
-  const delegatedSend = senderType === "user" && Boolean(message.delegatedByAgentId ?? delegatedByAgentId);
+  const delegatedSend = senderType === "user" && Boolean(message.delegatedByAgentId);
   const senderReadMutation = delegatedSend || (senderType === "agent" && opts.noSession === true)
     ? null
     : senderType === "user"
@@ -13171,7 +13891,7 @@ export async function broadcastAndDeliver(
             channel_name: projection.channel.name,
             channel_type: "channel",
             sender_id: senderId,
-            sender_name: senderUniqueName,
+            ...agentSenderNameFields(senderIdentity, message),
             sender_type: toAgentVisibleSenderType(senderType),
             sender_description: senderDescriptionFor(agentDescriptionViewer(projection.serverId), senderDescription),
             ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(projection.serverId), senderOrigin, originConversation)),
@@ -13179,6 +13899,8 @@ export async function broadcastAndDeliver(
             ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
             // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
             ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
+            // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+            ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
             content: appendAgentForwardedSnapshot(renderedBaseContent, recipientForwardedSnapshot),
             timestamp: message.createdAt.toISOString(),
             seq: message.seq,
@@ -13455,13 +14177,15 @@ export async function broadcastAndDeliver(
         channel_name: channelNameForAgent,
         channel_type: isThread ? "thread" : isDM ? "dm" : channel?.type === "joint" ? "joint" : channel?.type === "private" ? "private" : "channel",
         sender_id: senderId,
-        sender_name: senderUniqueName,
+        ...agentSenderNameFields(senderIdentity, message),
         sender_description: senderDescriptionFor(agentDescriptionViewer(channel.serverId), senderDescription),
         ...senderOriginWireField(senderOriginFor(agentDescriptionViewer(channel.serverId), senderOrigin, LOCAL_ORIGIN_CONVERSATION)),
         sender_timezone: message.senderTimezone ?? null,
         ...(await agentAuthorshipFields(message as AgentAuthorshipRow)),
         // RFC 082: a card message reads `card=r<revision>` in the header; its content is the fallback.
         ...(await agentMessageCardFieldNamed((message as { actionMetadata?: unknown }).actionMetadata)),
+        // `edited=<UTC>` / `deleted=<UTC>` in the header (agentMessageChangeFields: the one mapping point).
+        ...agentMessageChangeFields(message as AgentMessageChangeRow, "snake"),
         sender_type: toAgentVisibleSenderType(senderType, message.messageType),
         content: renderedContent,
         timestamp: message.createdAt.toISOString(),
@@ -13485,7 +14209,7 @@ export async function broadcastAndDeliver(
           task_number: message.taskNumber,
           task_assignee_type: toAgentVisibleTaskAssigneeType(message.taskAssigneeType as InternalActorType | null),
           task_assignee_id: message.taskAssigneeId,
-          task_assignee_name: getAgentVisibleTaskAssigneeName(message),
+          ...getAgentVisibleTaskAssigneeName(message),
         }),
         ...(threadJoinContext && { thread_join_context: threadJoinContext }),
         ...(isThread && threadShortId && parentChannelType && parentNameForAgent && reactivatedThreadAgentIds.has(agent.id) && {
@@ -13502,7 +14226,7 @@ export async function broadcastAndDeliver(
   // with the Lab's line while the flag is on for them.
   const [dmPrepared] = preparedDeliveries;
   if (
-    isDM && !isThread && senderType === "user" && !delegatedByAgentId && message.messageType === "chat"
+    isDM && !isThread && senderType === "user" && message.messageType === "chat"
     && preparedDeliveries.length === 1 && dmPrepared
     && await dmMainTimelineDeliveryNoteApplies({ serverId: channel.serverId, dmChannelId: channelId, agentId: dmPrepared.agentId, senderUserId: senderId })
   ) {
@@ -13546,6 +14270,33 @@ export async function broadcastAndDeliver(
     && await channelMuteHintEnabled(channel.serverId)
   ) {
     await recordChannelMuteHintThreadPost({ agentId: senderId, parentChannelId });
+  }
+
+  // Open-card hint (flag open_card_hint_v0; services/openCardHint.ts): a person's own chat
+  // message, already being delivered to an agent that has an open question card asked of
+  // them here, carries Raft's line about that card (a field beside the body, never in it).
+  // Only the deliveries decided above: none is added. Flag off: nothing is read or written
+  // and every payload is as before.
+  // A voice call's question (posted_by=voice_call) is not the person's own message: no hint (#wg-rbac:#141).
+  if (
+    senderType === "user" && message.messageType === "chat" && !message.voiceCallId
+    && preparedDeliveries.length > 0 && await openCardHintEnabled(channel.serverId)
+  ) {
+    const openCardHints = await planOpenCardHints({
+      serverId: channel.serverId,
+      channelId,
+      threadParentMessageId: channel.type === "thread" ? channel.parentMessageId ?? null : null,
+      messageId: message.id,
+      messageSeq: message.seq,
+      senderUserId: senderId,
+      // The sender's handle from their own row; a person with no live handle is not named.
+      senderHandle: senderIdentity.noCurrentHandle === false ? senderIdentity.uniqueName : null,
+      recipientAgentIds: preparedDeliveries.map((prepared) => prepared.agentId),
+    });
+    for (const prepared of preparedDeliveries) {
+      const hint = openCardHints.get(prepared.agentId);
+      if (hint) prepared.deliveryPayload = { ...prepared.deliveryPayload, open_card_hint: hint };
+    }
   }
 
   // One batched resolve+persist for every target-visible mentioned agent, BEFORE any delivery is
@@ -13610,8 +14361,11 @@ export async function broadcastAndDeliver(
   // bounded wait, so a sender warning can never turn successful persistence into a slow send.
   trackSenderReadReceipt(Promise.all(deliveryOutcomePromises).then(() => undefined));
   let senderDeliveryWarningsTimedOut = false;
-  if (isDM && deliveryOutcomePromises.length > 0) {
-    const { outcomes: deliveryOutcomes, timedOut } = await collectSenderDeliveryWarningOutcomes(deliveryOutcomePromises);
+  // Early response: only while the sender still waits for them (within 1 s
+  // of the commit); nobody reads them afterwards.
+  const senderDeliveryWarningBudgetMs = detached ? detached.remainingHoldMs() : senderDeliveryWarningTimeoutMs;
+  if (isDM && deliveryOutcomePromises.length > 0 && senderDeliveryWarningBudgetMs > 0) {
+    const { outcomes: deliveryOutcomes, timedOut } = await collectSenderDeliveryWarningOutcomes(deliveryOutcomePromises, senderDeliveryWarningBudgetMs);
     senderDeliveryWarningsTimedOut = timedOut;
     attachSenderDeliveryWarnings(
       enriched,
@@ -13622,8 +14376,8 @@ export async function broadcastAndDeliver(
   // message send), and apart from them those that can't start (a retired
   // runtime: it waits unread until their owner switches it). The deliveries
   // are already started; a failed name lookup leaves it uncounted, never
-  // fails the send.
-  if (senderType === "agent") {
+  // fails the send. Early response: only while the sender still waits.
+  if (senderType === "agent" && (!detached || detached.awaitingAnswer())) {
     try {
       const names = preparedDeliveries.length > 0
         ? await deps.getAgentNamesByIds(preparedDeliveries.map(({ agentId }) => agentId))
@@ -13648,6 +14402,10 @@ export async function broadcastAndDeliver(
       console.error(`[MessageService] delivered-agent names unavailable for message ${message.id}:`, serializeErrorForLog(err));
     }
   }
+  // Early response, a sender still within its hold: answered with the
+  // delivery warnings and receipts. A no-op once answered (the hold ran out:
+  // the answer went without them, so no receipt rather than a wrong one).
+  detached?.answerWith(enriched);
   addTraceEvent("message_pipeline.agent_delivery.scheduled", {
     ...traceChannelAudienceAttrs(channel),
     duration_ms: currentTimeMs() - deliveryPrepStart,
@@ -13680,4 +14438,62 @@ export async function broadcastAndDeliver(
   }
 
   return enriched;
+}
+
+/** Text edits resolve mentions through the ordinary send policy. The message/target
+ * unique key preserves the original notification when a mention is removed and restored. */
+export async function recordEditedMessageMentions(
+  tx: DatabaseExecutor, message: typeof messages.$inferSelect, localChannelId: string,
+  serverId: string, actor: { type: "user" | "agent"; id: string }, content: string,
+) {
+  // #82: an edit never searches for IM members, and a label the message holds as one, or a marked label read as
+  // a name, is never read as a Raft `@handle` either (else fixing a typo would ping a same-named Raft account).
+  let mentionText = content;
+  if (content.includes("@")) {
+    const held = new Set((await tx.select({ label: externalMentionFacts.handleAtSendTime }).from(externalMentionFacts)
+      .where(and(eq(externalMentionFacts.messageId, message.id), isNotNull(externalMentionFacts.spanStart))))
+      .map((row) => row.label));
+    mentionText = (await imMemberMentionMask(
+      content,
+      { requestedChannelId: localChannelId, messageChannelId: message.channelId },
+      (label) => held.has(label.label),
+    )).masked;
+  }
+  const handles = getMentionHandles(mentionText);
+  if (!handles.length) return;
+  const deps = resolveMessageServiceDeps();
+  const channel = await deps.getChannel(localChannelId);
+  if (!channel) throw new Error("Edit conversation disappeared");
+  const thread = channel.type === "thread" ? await channelService.getJointThreadProjectionByLocalThread(localChannelId, serverId, tx) : null;
+  const scope = await resolveMentionScopeForChannel(channel, localChannelId, null, thread, deps, tx);
+  const inserted = new Set<string>();
+  const result = await writeMentionFacts(message.id, message.seq, serverId, localChannelId, actor.type, actor.id,
+    scope.scopeChannelId, scope.scopeType, handles, undefined, "v2", {
+      ...deps,
+      insertMentionRows: async rows => {
+        const humanIds = rows.filter(row => row.targetType === "user").map(row => row.targetId);
+        const hidden = humanIds.length ? await tx.select({ id: personalMessageHides.userId }).from(personalMessageHides)
+          .where(and(eq(personalMessageHides.messageId, message.id), inArray(personalMessageHides.userId, humanIds))) : [];
+        const skipped = new Set(hidden.map(row => row.id));
+        const eligible = rows.filter(row => row.targetType !== "user" || !skipped.has(row.targetId));
+        const added = eligible.length ? await insertMentionRowsWithExecutor(tx, eligible) : [];
+        for (const target of added) {
+          if (target.notifiableAtSend) inserted.add(`${target.targetType}:${target.targetId}`);
+        }
+        return added;
+      },
+    }, channel.type);
+  const added = result.resolvedFacts.filter(target => inserted.has(`${target.type}:${target.id}`));
+  if (!added.length) return;
+  await recordInboxFactsForPersistedMessage({
+    channel, message: { ...message, content }, senderId: actor.id, senderType: actor.type,
+    targetVisibleMentions: added,
+    jointThreadProjection: thread,
+    jointProjections: channel.type === "joint" ? await channelService.getActiveJointChannelProjectionsByLocalChannel(localChannelId) : [],
+    executor: tx, deps: {
+      ...deps,
+      recordInboxNotificationFacts: (facts, executor, notification) =>
+        deps.recordInboxNotificationFacts(facts.filter(fact => fact.personalMention && fact.unreadEligible !== false), executor, notification),
+    },
+  });
 }

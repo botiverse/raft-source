@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { and, eq } from "drizzle-orm";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import { agents, serverMembers, servers, users } from "../db/schema";
@@ -55,7 +54,7 @@ test(
 
       // Migrate the fresh DB, then point the global db (what the service functions use) at it.
       const migratePool = new pg.Pool({ connectionString: testUrl, max: 1 });
-      await migrate(drizzle(migratePool), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migratePool, MIGRATIONS_FOLDER);
       await migratePool.end();
       await initDatabase(testUrl);
       const db = getDb();

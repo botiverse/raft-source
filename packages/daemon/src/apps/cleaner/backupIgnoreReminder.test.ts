@@ -458,6 +458,8 @@ test("#27: folder name prefixes and the prefix wildcard suggestion", () => {
   assert.equal(prefixWildcardSuggestion(["wt-a/"], worktrees, ["wt-keep"]), null, "would leave a kept folder behind");
   assert.equal(prefixWildcardSuggestion(["repo/wt-a"], worktrees), null, "top-level names only");
   assert.equal(prefixWildcardSuggestion(["[x-a/"], ["[x-a", "[x-b", "[x-c"]), null, "only a line the reader applies");
+  // `a[1]-*/` would read as a class matching `a1-x`, not the folders named `a[1]-x`.
+  assert.equal(prefixWildcardSuggestion(["a[1]-x/"], ["a[1]-x", "a[1]-y", "a[1]-z"]), null, "no prefix holding pattern syntax");
   assert.deepEqual(prefixWildcardSuggestion(["run1/"], ["run1", "run2", "run30"]), { line: "run*/", count: 3 });
 });
 

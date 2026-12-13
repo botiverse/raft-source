@@ -20,17 +20,20 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { cliArgs } from "./args";
-import { type BuildGraph, analyze, lazyCandidates, why } from "./buildGraph";
+import { type BuildGraph, analyze, lazyCandidates, resolveEntryChunks, why, withBootEntries } from "./buildGraph";
 import { diffGraphs } from "./buildGraphDiff";
 import { buildGraphPlugin } from "./buildGraphPlugin";
+import { parseIndexHtml } from "./firstScreen";
 
-const HELP = `raft-perf graph (--file <build-graph.json> | --build <project dir> [--out <file>]) [--top <n>] [--why <package>] [--lazy [--min-kb <n>]] [--base <older graph> [--min-change-kb <n>]]
+const HELP = `raft-perf graph (--file <build-graph.json> | --build <project dir> [--out <file>]) [--entry <selector>] [--top <n>] [--why <package>] [--lazy [--min-kb <n>]] [--base <older graph> [--min-change-kb <n>]]
 
   --file   a graph written by the build plugin (src/buildGraphPlugin.ts) or by --build
   --build  a Vite project: build it now with the graph plugin added (a normal build into the project's output directory)
   --out    with --build: where to keep the graph (default: build-graph.json)
   --out-dir  with --build: write the build's files to this directory (emptied first) instead of the project's own output
              directory. A project's plugins that name their output directory themselves still act on that one
+  --entry  additional first-visit entry chunk selector (repeatable: chunk name, file path, stable name, or module path
+           suffix such as src/boot/fullAppEntry.tsx) for apps whose index.js dynamically branches to a boot entry
   --top    how many packages and source directories to list (default 15)
   --lazy   your own first-visit modules ranked by what would leave the first visit with them if they were loaded lazily
            (the module and everything that is there only through it); --min-kb sets the smallest listed (default 20)
@@ -46,7 +49,7 @@ const HELP = `raft-perf graph (--file <build-graph.json> | --build <project dir>
  * its node_modules/.cache (removed afterwards). A child process, because a project's config and
  * plugins expect Vite's own loader, not this command's.
  */
-async function buildGraph(dir: string, out: string, outDir?: string): Promise<void> {
+async function buildGraph(dir: string, out: string, outDir?: string, bootEntries?: readonly string[]): Promise<void> {
   const project = resolve(dir);
   const base = ["ts", "mts", "js", "mjs"].map((ext) => `vite.config.${ext}`).find((name) => existsSync(join(project, name)));
   if (!base) throw new Error(`--build ${dir}: no vite.config.* there`);
@@ -63,12 +66,13 @@ async function buildGraph(dir: string, out: string, outDir?: string): Promise<vo
       break;
     }
   }
+  const pluginOpts = { out: resolve(out), root, ...(bootEntries?.length ? { bootEntries } : {}) };
   writeFileSync(
     wrapper,
     `import { mergeConfig } from "vite";
 import base from ${JSON.stringify(join(project, base))};
 import { buildGraphPlugin } from ${JSON.stringify(plugin)};
-export default async (env: unknown) => mergeConfig(typeof base === "function" ? await (base as (e: unknown) => unknown)(env) : await base, { plugins: [buildGraphPlugin({ out: ${JSON.stringify(resolve(out))}, root: ${JSON.stringify(root)} })]${outDir ? `, build: { outDir: ${JSON.stringify(resolve(outDir))}, emptyOutDir: true }` : ""} });
+export default async (env: unknown) => mergeConfig(typeof base === "function" ? await (base as (e: unknown) => unknown)(env) : await base, { plugins: [buildGraphPlugin(${JSON.stringify(pluginOpts)})]${outDir ? `, build: { outDir: ${JSON.stringify(resolve(outDir))}, emptyOutDir: true }` : ""} });
 `,
   );
   let vite: string;
@@ -116,7 +120,7 @@ const signed = (bytes: number): string => `${bytes > 0 ? "+" : ""}${Math.abs(byt
 const kb = (bytes: number): string => `${(bytes / 1024).toFixed(1)} KB`;
 
 async function main(): Promise<number> {
-  const { values: args } = parseArgs({ args: cliArgs(), options: { file: { type: "string" }, build: { type: "string" }, out: { type: "string" }, "out-dir": { type: "string" }, top: { type: "string" }, why: { type: "string" }, lazy: { type: "boolean" }, "min-kb": { type: "string" }, base: { type: "string" }, "min-change-kb": { type: "string" }, help: { type: "boolean" } } });
+  const { values: args } = parseArgs({ args: cliArgs(), options: { file: { type: "string" }, build: { type: "string" }, out: { type: "string" }, "out-dir": { type: "string" }, entry: { type: "string", multiple: true }, top: { type: "string" }, why: { type: "string" }, lazy: { type: "boolean" }, "min-kb": { type: "string" }, base: { type: "string" }, "min-change-kb": { type: "string" }, help: { type: "boolean" } } });
   if (args.help || (!args.file && !args.build)) {
     process.stdout.write(HELP);
     return args.help ? 0 : 2;
@@ -125,17 +129,33 @@ async function main(): Promise<number> {
   if (args["out-dir"] && !args.build) throw new Error("--out-dir goes with --build");
   const top = Number(args.top ?? 15);
   if (!Number.isInteger(top) || top < 1) throw new Error("--top takes a whole number, 1 or more");
+  const entrySelectors = (args.entry ?? []).flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
   let file = args.file;
   if (args.build) {
     file = args.out ?? "build-graph.json";
-    await buildGraph(args.build, file, args["out-dir"]);
+    await buildGraph(args.build, file, args["out-dir"], entrySelectors);
   }
   const readGraph = (path: string): BuildGraph => {
     const read = JSON.parse(readFileSync(path, "utf8")) as BuildGraph;
     if (read.schema !== "raft-perf/build-graph@1" || !Array.isArray(read.chunks) || !Array.isArray(read.assets) || typeof read.importers !== "object") throw new Error(`${path}: not a raft-perf build graph (schema ${String(read.schema)})`);
     return read;
   };
-  const graph = readGraph(file!);
+  let graph = readGraph(file!);
+  // Post-build closeBundle plugins (e.g. Raft Web's bootShellPlugin) inject `<script id="raft-boot-entries">`
+  // into dist/index.html after writeBundle; pick up its `full` branch automatically when --entry was not given.
+  if (args.build && !entrySelectors.length && !graph.bootEntries?.length) {
+    const htmlPath = join(args["out-dir"] ? resolve(args["out-dir"]) : join(resolve(args.build), "dist"), "index.html");
+    if (existsSync(htmlPath)) {
+      const parsed = parseIndexHtml(readFileSync(htmlPath, "utf8"), "https://local.test");
+      const fullFiles = parsed.bootEntries?.full ?? [];
+      const resolved = resolveEntryChunks(graph, fullFiles);
+      if (resolved.length) {
+        graph = { ...graph, bootEntries: resolved };
+        writeFileSync(resolve(file!), `${JSON.stringify(graph)}\n`);
+      }
+    }
+  }
+  if (entrySelectors.length) graph = withBootEntries(graph, entrySelectors);
   const diff = args.base ? diffGraphs(readGraph(args.base), graph, minKbOf(args["min-change-kb"], "--min-change-kb", 1) * 1024) : undefined;
   if (args["min-change-kb"] !== undefined && !args.base) throw new Error("--min-change-kb goes with --base");
   const analysis = analyze(graph);

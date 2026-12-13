@@ -8,7 +8,9 @@ import {
   MOBILE_APP_EMAIL_LOCALES,
   MOBILE_APP_DOWNLOAD_URL,
   type EmailDelivery,
+  isEmailSuppressionAllowedEnvironment,
   parseAppReviewNotificationRecipients,
+  parseSuppressedEmailRecipients,
   renderAppReviewRequestEmailHtml,
   renderAppAdminReviewDigestEmail,
   renderDeviceLoginEmailHtml,
@@ -29,6 +31,7 @@ import {
   renderVerificationEmailHtml,
   verificationEmailUrl,
   sendAppReviewRequestEmail,
+  sendDeviceGrantEmail,
   sendMobileAppDownloadEmail,
   sendInviteEmail,
   sendOnboardingDayOneCheckInEmail,
@@ -36,6 +39,7 @@ import {
   sendPasswordResetEmail,
   sendVerificationEmail,
 } from "./emailService";
+import { emailSuppressedTotal } from "../metrics";
 
 const LOGO_URL = "http://localhost:5173/brand/raft-logo.png";
 const MOBILE_APP_UNSUBSCRIBE_URL =
@@ -898,4 +902,128 @@ test("cancelScheduledEmail: nothing left to cancel when Resend has no such email
   assert.ok(logged.some((line) => line.includes("emails.cancel failed name=validation_error statusCode=422")));
   assert.ok(logged.some((line) => line.includes("emails.get failed name=not_found statusCode=404")));
   assert.ok(logged.every((line) => !/email-\d/.test(line)), "no email id in the log");
+});
+
+async function suppressedCountFor(kind: string): Promise<number> {
+  const metric = await emailSuppressedTotal.get();
+  return metric.values.find((entry) => entry.labels.kind === kind)?.value ?? 0;
+}
+
+test("parseSuppressedEmailRecipients accepts only exact full addresses and activates only when DEPLOYMENT_ENV === 'staging'", () => {
+  const stagingEnv = { DEPLOYMENT_ENV: "staging", NODE_ENV: "production" };
+  assert.deepEqual(
+    [...parseSuppressedEmailRecipients(" LoadTest@Example.com , second@example.org ", stagingEnv)],
+    ["loadtest@example.com", "second@example.org"],
+  );
+  assert.equal(parseSuppressedEmailRecipients("", stagingEnv).size, 0);
+  assert.equal(parseSuppressedEmailRecipients(undefined, stagingEnv).size, 0);
+
+  for (const invalid of ["*@example.com", "load*@example.com", "@example.com", "example.com", "a@b.com,", "a?@example.com"]) {
+    assert.throws(
+      () => parseSuppressedEmailRecipients(invalid, stagingEnv),
+      /exact email addresses without wildcards/,
+      `must reject ${invalid}`,
+    );
+  }
+
+  assert.equal(isEmailSuppressionAllowedEnvironment(stagingEnv), true);
+  for (const disallowedEnv of [
+    { DEPLOYMENT_ENV: "production", NODE_ENV: "production" },
+    { DEPLOYMENT_ENV: "release-qa", NODE_ENV: "production" },
+    { DEPLOYMENT_ENV: "", NODE_ENV: "development" },
+    { NODE_ENV: "development" },
+    { DEPLOYMENT_ENV: "STAGING" },
+    { DEPLOYMENT_ENV: "stagin" },
+  ]) {
+    assert.equal(isEmailSuppressionAllowedEnvironment(disallowedEnv), false);
+    assert.equal(parseSuppressedEmailRecipients("loadtest@example.com", disallowedEnv).size, 0);
+    assert.equal(parseSuppressedEmailRecipients("*@example.com", disallowedEnv).size, 0);
+  }
+});
+
+test("SLOCK_SUPPRESS_EMAIL_RECIPIENTS suppresses exact matches only when DEPLOYMENT_ENV === 'staging' with kind-only log/counter", async () => {
+  const origDeploymentEnv = process.env.DEPLOYMENT_ENV;
+  const origSuppress = process.env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS;
+  const origInfo = console.info;
+
+  const infoLogs: string[] = [];
+  const providerCalls: EmailDelivery[] = [];
+  console.info = (...args: unknown[]) => {
+    infoLogs.push(args.map(String).join(" "));
+  };
+  __setResendEmailsForTests({
+    cancel: (async () => ({ data: null, error: null })) as never,
+    get: (async () => ({ data: null, error: null })) as never,
+    send: (async (payload: EmailDelivery) => {
+      providerCalls.push(payload);
+      return { data: { id: `msg-${providerCalls.length}` }, error: null };
+    }) as never,
+  });
+
+  const grantDetails = {
+    serverName: "LoadTest Server",
+    serverSlug: "loadtest-server",
+    machineName: "fakecomp-0001",
+    agentName: null,
+    requestedAt: new Date("2026-12-07T15:00:00Z"),
+    requester: { ip: "198.51.100.1", location: null },
+    computerRevokeToken: "dvcr_secret-revoke-token-must-not-log",
+  };
+
+  try {
+    process.env.DEPLOYMENT_ENV = "staging";
+    process.env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS = "loadtest@example.com";
+
+    const beforeSuppressed = await suppressedCountFor("device_grant:computer_attach");
+
+    // Exact match (case-insensitive) is suppressed before Resend send in staging.
+    await sendDeviceGrantEmail("LoadTest@Example.com", "Tester", "computer_attach", grantDetails);
+    assert.equal(providerCalls.length, 0, "suppressed staging recipient must not call Resend");
+    assert.equal(
+      await suppressedCountFor("device_grant:computer_attach"),
+      beforeSuppressed + 1,
+      "counter must increment for suppressed device_grant:computer_attach",
+    );
+    assert.equal(infoLogs.length, 1);
+    const parsedLog = JSON.parse(infoLogs[0]!) as Record<string, unknown>;
+    assert.equal(parsedLog.event, "email.suppressed");
+    assert.equal(parsedLog.kind, "device_grant:computer_attach");
+    assert.equal(parsedLog.suppressedCount, 1);
+    assert.equal(parsedLog.remainingCount, 0);
+    assert.ok(!infoLogs[0]!.includes("secret-revoke-token-must-not-log"), "must never log email body or token");
+    assert.ok(!infoLogs[0]!.toLowerCase().includes("loadtest@example.com"), "must not log recipient address");
+
+    // Different address on same domain still sends normally on staging.
+    await sendDeviceGrantEmail("other@example.com", "Other", "computer_attach", grantDetails);
+    assert.equal(providerCalls.length, 1);
+    assert.equal(providerCalls[0]!.to, "other@example.com");
+
+    // Production, unset, empty, release-qa, or any other value ignores SLOCK_SUPPRESS_EMAIL_RECIPIENTS and sends normally.
+    const beforeDisallowed = await suppressedCountFor("device_grant:computer_attach");
+    let expectedCalls = 1;
+    for (const envValue of ["production", "", undefined, "release-qa", "staging-typo"]) {
+      if (envValue === undefined) delete process.env.DEPLOYMENT_ENV;
+      else process.env.DEPLOYMENT_ENV = envValue;
+      expectedCalls += 1;
+      await sendDeviceGrantEmail("loadtest@example.com", "Tester", "computer_attach", grantDetails);
+      assert.equal(
+        providerCalls.length,
+        expectedCalls,
+        `DEPLOYMENT_ENV=${String(envValue)} must ignore SLOCK_SUPPRESS_EMAIL_RECIPIENTS and call Resend`,
+      );
+      assert.equal(providerCalls[providerCalls.length - 1]!.to, "loadtest@example.com");
+    }
+    assert.equal(
+      await suppressedCountFor("device_grant:computer_attach"),
+      beforeDisallowed,
+      "non-staging environments must never increment suppressed counter",
+    );
+  } finally {
+    __setResendEmailsForTests(null);
+    console.info = origInfo;
+    if (origDeploymentEnv === undefined) delete process.env.DEPLOYMENT_ENV;
+    else process.env.DEPLOYMENT_ENV = origDeploymentEnv;
+    if (origSuppress === undefined) delete process.env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS;
+    else process.env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS = origSuppress;
+  }
 });

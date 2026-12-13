@@ -189,6 +189,12 @@ function currentUpdateColumns(values: ReturnType<typeof currentValues>) {
   };
 }
 
+/** Whether the stored current columns already equal what this report would write. */
+function currentColumnsMatch(existing: RuntimeProfileRow, values: ReturnType<typeof currentValues>): boolean {
+  const row = existing as unknown as Record<string, unknown>;
+  return Object.entries(currentUpdateColumns(values)).every(([column, value]) => (row[column] ?? null) === (value ?? null));
+}
+
 function baselineColumns(values: ReturnType<typeof currentValues>) {
   return {
     baselineRuntimeProfileFingerprint: values.runtimeProfileFingerprint,
@@ -603,6 +609,18 @@ async function tryRecordAgentRuntimeProfile(
           values.daemonVersion,
           0,
         );
+        // #proj-deploy:#64: every reconnect re-reports each agent's profile,
+        // almost always unchanged. Writing it anyway only bumped revision and
+        // observedAt, one UPDATE per agent per reconnect wave. Nothing reads
+        // that bump, so an unchanged report writes nothing and observedAt
+        // means "last changed".
+        if (existing.baselineDaemonVersion === values.daemonVersion && currentColumnsMatch(existing, values)) {
+          return {
+            profile: existing,
+            pending: existing.pendingKind ? existing : null,
+            runtimeIdentityChanged: false,
+          };
+        }
         pendingUpdate = {
           baselineDaemonVersion: values.daemonVersion,
         };

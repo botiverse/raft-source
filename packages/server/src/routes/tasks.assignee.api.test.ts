@@ -28,7 +28,7 @@ import { getDb } from "../db/index";
 import { users, serverMembers, tasks, taskEvents, messages } from "../db/schema";
 import { createChannel, addHuman, addAgent } from "../services/channelService";
 import { createServer } from "../services/serverService";
-import { createAgent } from "../services/agentService";
+import { createAgent, deleteAgent } from "../services/agentService";
 import * as taskService from "../services/taskService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -310,6 +310,58 @@ test("a user of another server answers exactly like a user id that doesn't exist
   assert.deepEqual(await answer(elsewhere.id), missing, "another server's user reads like a missing id");
   assert.match((await answer(outsider.id)).body, /not a member of this channel/);
   assert.equal((await readTask(task.id)).revision, before.revision, "nothing was written");
+});
+
+// A retired person keeps their server and channel memberships, so only the
+// account's own state says they take no task (platform/actors.ts isLiveUserRow).
+test("a retired member, and a deleted agent, answer exactly like an id that doesn't exist; the same member assigned while live", async ({ app }) => {
+  const { owner, member, agent, server, task } = await setup("assign-retired");
+  const token = await login(app.baseUrl, owner.email);
+  const answer = async (assignee: { type: "user" | "agent"; id: string } | null) => {
+    const res = await setAssignee(app.baseUrl, token, server.id, task.id, { assignee });
+    return { status: res.status, body: await res.text() };
+  };
+
+  assert.equal((await answer({ type: "user", id: member.id })).status, 200, "a live member takes the task");
+  assert.equal((await answer(null)).status, 200);
+  const before = await readTask(task.id);
+
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, member.id));
+  const missing = await answer({ type: "user", id: randomUUID() });
+  assert.equal(missing.status, 409);
+  assert.equal(JSON.parse(missing.body).code, "assignee_not_found");
+  assert.deepEqual(await answer({ type: "user", id: member.id }), missing, "a retired member reads like a missing id");
+
+  await deleteAgent(agent.id);
+  assert.deepEqual(await answer({ type: "agent", id: agent.id }), missing, "a deleted agent reads like a missing id");
+
+  const after = await readTask(task.id);
+  assert.equal(after.claimedById, null);
+  assert.equal(after.revision, before.revision, "nothing was written");
+});
+
+test("a task a retired person already holds is left alone: it can still be edited, moved, and handed to a live account", async ({ app }) => {
+  const { owner, member, server, task } = await setup("held-retired");
+  const token = await login(app.baseUrl, owner.email);
+  assert.equal((await setAssignee(app.baseUrl, token, server.id, task.id, { assignee: { type: "user", id: member.id } })).status, 200);
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, member.id));
+
+  const amend = await fetch(`${app.baseUrl}/api/tasks/${task.id}`, {
+    method: "PATCH", headers: headers(token, server.id), body: JSON.stringify({ title: "held-retired task, renamed" }),
+  });
+  assert.equal(amend.status, 200, await amend.clone().text());
+  const status = await fetch(`${app.baseUrl}/api/tasks/${task.id}/status`, {
+    method: "PATCH", headers: headers(token, server.id), body: JSON.stringify({ status: "in_progress" }),
+  });
+  assert.equal(status.status, 200, await status.clone().text());
+  const held = await readTask(task.id);
+  assert.equal(held.title, "held-retired task, renamed");
+  assert.equal(held.status, "in_progress");
+  assert.equal(held.claimedById, member.id, "the retired holder is not unassigned by other writes");
+
+  const reassign = await setAssignee(app.baseUrl, token, server.id, task.id, { assignee: { type: "user", id: owner.id } });
+  assert.equal(reassign.status, 200, await reassign.clone().text());
+  assert.equal((await readTask(task.id)).claimedById, owner.id);
 });
 
 test("a stale expectedRevision loses, changes nothing, and reports the current revision", async ({ app }) => {

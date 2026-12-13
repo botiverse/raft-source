@@ -19,6 +19,12 @@
 //   - Decline: the card's close (POST /actions/:id/close), which the server
 //     runs for an invite card as its Decline, flag or not; nothing is sent.
 //
+// Since action-card.v1 schemaVersion 11 the spec can hold these buttons
+// itself: Invite people as an `open` of intent `invite_external` (the frame
+// runs `open` below for it) and Decline as a `close` (useActionCardSpecClose).
+// The frame draws each of its own only while the spec has none for it (today's
+// builder puts neither in the spec, so the frame still draws both).
+//
 // Everyone else reads the card (its title says how many people, or that it
 // asks to connect servers) with no button and never an address. Done, it
 // reads "Handled by <name> · <time>" whatever was sent or connected
@@ -32,7 +38,6 @@ import { isClosedActionCard } from "@botiverse/raft-shared";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { deferredDialog } from "../../boot/deferredUi";
-import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import type { MessageId } from "../../i18n/messages";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
@@ -41,7 +46,8 @@ import { apiErrorStatus } from "../externalInvite/externalInviteAccept";
 import { actionCardErrorText, readActionCardFormSubmitFailure } from "./actionCardCommon";
 import type { ActionCardMutationResponse } from "./actionCardCommon";
 import type { ActionCardDialogFunnel, MarkActionCardExecuted } from "./actionCardIntentFlows";
-import { closeQuestionCard } from "./questionCardClose";
+import { ActionCardClosedByLine } from "./ActionCardClosedByLine";
+import { closeActionCard } from "./questionCardClose";
 
 // Opened from a card on a click: out of the first download (boot/deferredUi).
 const AddExternalMemberDialog = deferredDialog(() => import("../channel/AddExternalMemberDialog"));
@@ -55,6 +61,10 @@ interface InviteCardFrame {
   needsReconfirmation: boolean;
   reconfirm: () => void;
   reconfirming: boolean;
+  /** The spec has its own Invite people (`open` invite_external): the frame draws none. */
+  specInvites: boolean;
+  /** The spec has its own close (Decline): the frame draws none. */
+  specCloses: boolean;
 }
 
 export interface InviteExternalCard {
@@ -64,6 +74,10 @@ export interface InviteExternalCard {
   declinedLine: ReactNode;
   /** The card's buttons, for a viewer who may act on it; null otherwise. */
   actions: (frame: InviteCardFrame) => ReactNode;
+  /** Whether the card is an invite card: the spec's `open` invite_external has something to open. */
+  available: boolean;
+  /** Invite people (Connect servers on a card with no addresses): reads the addresses and opens the dialog. */
+  open: () => Promise<void>;
   /** The invite dialog, while it is open. */
   dialog: ReactNode;
 }
@@ -123,11 +137,11 @@ export function useInviteExternalCard({ messageId, metadata, dialogFunnel, markE
     setError(null);
     setBusy("decline");
     try {
-      applyMutation(await closeQuestionCard(messageId));
+      applyMutation(await closeActionCard(messageId));
     } catch (err) {
       const failure = readActionCardFormSubmitFailure(err, formatMessage({ id: "actionCard.executeFailed" }));
       // Handled first: the card says by whom. Any other refusal in the server's words.
-      if (failure.kind === "already_executed") applyMutation({ messageId, metadata: failure.metadata });
+      if (failure.kind === "already_executed" || failure.kind === "ended") applyMutation({ messageId, metadata: failure.metadata });
       else if (failure.kind === "failed") setError(failure.message);
     } finally {
       setBusy(null);
@@ -137,8 +151,9 @@ export function useInviteExternalCard({ messageId, metadata, dialogFunnel, markE
   const openClick = useCallback(() => { void open(); }, [open]);
   const declineClick = useCallback(() => { void decline(); }, [decline]);
 
-  const actions = ({ show, canMutate, needsReconfirmation, reconfirm, reconfirming }: InviteCardFrame): ReactNode => {
-    if (!action || !show) return null;
+  const actions = ({ show, canMutate, needsReconfirmation, reconfirm, reconfirming, specInvites, specCloses }: InviteCardFrame): ReactNode => {
+    // The spec's own buttons say both; when the card is to be confirmed again, the spec's Invite people says Confirm Again.
+    if (!action || !show || (specInvites && (specCloses || needsReconfirmation))) return null;
     const disabled = !canMutate || busy !== null;
     const label = (id: MessageId, pressed: boolean) => formatMessage({ id: pressed ? "actionCard.busy.working" : id });
     return (
@@ -149,12 +164,16 @@ export function useInviteExternalCard({ messageId, metadata, dialogFunnel, markE
           </Button>
         ) : (
           <>
-            <Button type="button" size="md" variant="outline" className="max-w-full" disabled={disabled} loading={busy === "open"} onClick={openClick} data-action-card-frame-button="invite-external">
-              {label(action.addresses > 0 ? "actionCard.verb.inviteExternal" : "actionCard.verb.connectOwnServers", busy === "open")}
-            </Button>
-            <Button type="button" size="md" variant="outline" className="max-w-full" disabled={disabled} loading={busy === "decline"} onClick={declineClick} data-action-card-frame-button="decline">
-              {label("actionCard.verb.declineInvite", busy === "decline")}
-            </Button>
+            {specInvites ? null : (
+              <Button type="button" size="md" variant="outline" className="max-w-full" disabled={disabled} loading={busy === "open"} onClick={openClick} data-action-card-frame-button="invite-external">
+                {label(action.addresses > 0 ? "actionCard.verb.inviteExternal" : "actionCard.verb.connectOwnServers", busy === "open")}
+              </Button>
+            )}
+            {specCloses ? null : (
+              <Button type="button" size="md" variant="outline" className="max-w-full" disabled={disabled} loading={busy === "decline"} onClick={declineClick} data-action-card-frame-button="decline">
+                {label("actionCard.verb.declineInvite", busy === "decline")}
+              </Button>
+            )}
           </>
         )}
       </MessageActionCardActions>
@@ -177,31 +196,10 @@ export function useInviteExternalCard({ messageId, metadata, dialogFunnel, markE
 
   return {
     showsResult: !(action && metadata.result?.kind === "external-invites" && metadata.result.addresses === 0),
-    declinedLine: action && isClosedActionCard(metadata) ? <InviteCardDeclinedLine metadata={metadata} /> : null,
+    declinedLine: action && isClosedActionCard(metadata) ? <ActionCardClosedByLine metadata={metadata} declined /> : null,
     actions,
+    available: action !== null,
+    open,
     dialog,
   };
-}
-
-/** "Declined by <name> · <time>", drawn as the done line is (CommittedByLine): the name as this viewer knows them. */
-function InviteCardDeclinedLine({ metadata }: { metadata: ActionCardMetadata }) {
-  const { formatMessage } = useIntl();
-  const { formatMessageTime } = useTimeFormatter();
-  const closedById = metadata.closedBy?.userId.toLowerCase() ?? null;
-  const closer = useServerStore((state) => (closedById ? state.members.find((member) => member.userId.toLowerCase() === closedById) : undefined));
-  const name = closer?.displayName || closer?.name || metadata.closedBy?.handle || formatMessage({ id: "actionCard.person.someone" });
-  const closedTime = metadata.closedAt ? formatMessageTime(metadata.closedAt) : "";
-  return (
-    <>
-      {formatMessage(
-        { id: "actionCard.inviteExternal.declinedBy" },
-        { user: name, n: (c: ReactNode) => <span key="n" className="font-semibold text-foreground">{c}</span> },
-      )}
-      {closedTime ? (
-        <time dateTime={metadata.closedAt ?? undefined} className="font-mono text-mono-meta before:mx-1 before:content-['·']">
-          {closedTime}
-        </time>
-      ) : null}
-    </>
-  );
 }

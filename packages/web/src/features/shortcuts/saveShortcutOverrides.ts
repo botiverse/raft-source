@@ -15,8 +15,7 @@ function storedOf(combo: ShortcutCombo): StoredShortcutCombo {
 
 /**
  * Shows the change at once and saves it to the account (PATCH /auth/me, the whole map); a failed save puts the
- * previous state back (unless a later change replaced it) and rethrows. Saving the otter's change also clears its
- * Settings-era field, so this map alone holds it from then on.
+ * previous state back (unless a later change replaced it) and rethrows.
  */
 export async function saveShortcutOverrides(next: ShortcutOverrides): Promise<void> {
   const user = useAuthStore.getState().user;
@@ -24,11 +23,9 @@ export async function saveShortcutOverrides(next: ShortcutOverrides): Promise<vo
   const stored: StoredShortcutOverrides = {};
   for (const [id, combos] of Object.entries(next)) stored[id] = combos.map(storedOf);
   const body: Record<string, unknown> = { shortcutOverrides: Object.keys(stored).length > 0 ? stored : null };
-  const clearsOtter = user.assistantOtterShortcut != null;
-  if (clearsOtter) body.assistantOtterShortcut = null;
-  const previous = { shortcutOverrides: user.shortcutOverrides ?? null, assistantOtterShortcut: user.assistantOtterShortcut ?? null };
+  const previous = { shortcutOverrides: user.shortcutOverrides ?? null };
   const written = body.shortcutOverrides as StoredShortcutOverrides | null;
-  useAuthStore.setState({ user: { ...user, shortcutOverrides: written, ...(clearsOtter ? { assistantOtterShortcut: null } : {}) } });
+  useAuthStore.setState({ user: { ...user, shortcutOverrides: written } });
   const stillThis = () => {
     const current = useAuthStore.getState().user;
     return current && (current.shortcutOverrides ?? null) === written ? current : null;

@@ -54,7 +54,7 @@ function resolveErrorStatus(error: string): number {
 /**
  * A request's sentence, by the same split as its status: 409 and 410 come
  * only from a real request, so they say what happened; every 404 (an unknown
- * id, someone else's, a feature that is off) reads the same.
+ * id or someone else's) reads the same.
  */
 function requestSentence(error: string, what: "sign-in" | "verification"): string {
   if (error === "request_expired") return `This ${what} request has expired. Start again from the app.`;
@@ -71,8 +71,8 @@ const START_SENTENCES: Record<string, string> = {
 };
 
 /**
- * A code the app could not exchange. Every 404 (an unknown code, another
- * person's, a feature that is off) reads the same.
+ * A code the app could not exchange. Every 404 (an unknown code or another
+ * person's) reads the same.
  */
 function codeSentence(error: string): string {
   switch (error) {
@@ -253,7 +253,7 @@ appLoginRouter.post("/complete", async (req, res) => {
 
 /*
  * App step-up with a legacy passkey on the web (services/appStepUpService.ts,
- * docs/contracts/app-web-step-up.md; flag app_web_step_up_v1):
+ * docs/contracts/app-web-step-up.md):
  *
  * `POST /api/auth/app-login/step-up/start`               — the app's bearer: returnUri + PKCE challenge + action.
  * `GET  /api/auth/app-login/step-up/requests/:id`        — public: what the page shows (account, action, app).
@@ -315,13 +315,12 @@ appLoginRouter.post("/step-up/start", requireAuth, async (req, res) => {
       action: body.action,
     });
     if (!started.ok) {
-      const status: RefusalStatus = started.error === "not_enabled" || started.error === "passkey_not_found" ? 404
+      const status: RefusalStatus = started.error === "passkey_not_found" ? 404
         : started.error === "second_factor_not_enabled" ? 409
         : 400;
       refuse(res, status, {
         code: started.error,
-        error: started.error === "not_enabled" ? "Verifying in the browser isn't available for this account."
-          : started.error === "passkey_not_found" ? "This account has no passkey that can be used here. Go back to the app and verify there."
+        error: started.error === "passkey_not_found" ? "This account has no passkey that can be used here. Go back to the app and verify there."
           : started.error === "second_factor_not_enabled" ? "This account has no second sign-in step turned on, so there is nothing to verify here. Go back to the app."
           : START_SENTENCES[started.error] ?? "This app's verification request isn't valid.",
       });

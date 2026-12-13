@@ -83,6 +83,8 @@ export interface Dismissable {
   close: (by: DismissBy | "closed", event: Event | null) => void;
   /** One of the cards beside the page: one open at a time, and Raft's Esc closes the one on top. */
   card?: boolean;
+  /** Optional surface scope (e.g. one workspace tab pane) so Escape and card replacement never cross panes. */
+  scope?: symbol;
   /** The marker in the page it is open for (a thread's, a draft's), if any. */
   mark?: string | null;
   /** Whether presses outside reach it (default true). The find bar stays through them, as a browser's does. */
@@ -155,7 +157,7 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
       closedByExternalPress = null;
       closedByBlur = false;
       reportedJustClosed = false;
-      if (entry.card) for (const other of [...entries]) if (other.card) signal(other, "replaced");
+      if (entry.card) for (const other of [...entries]) if (other.card && other.scope === entry.scope) signal(other, "replaced");
       entries.push(entry);
       return () => {
         const index = entries.indexOf(entry);
@@ -206,14 +208,14 @@ export function createDismissLayer(now: () => number = currentTimeMs) {
       for (const entry of [...entries]) signal(entry, "externalPress", event);
       closedByBlur = closedByExternalPress !== null;
     },
-    /** Raft's own Esc that nothing under the focus took: the card on top. False: no card, or not its key. */
-    escape(event: Event): boolean {
-      const top = entries.filter((entry) => entry.card).at(-1);
+    /** Raft's own Esc that nothing under the focus took: the card on top (within `scope`, when given). False: no card, or not its key. */
+    escape(event: Event | null, scope?: symbol): boolean {
+      const top = entries.filter((entry) => entry.card && (scope === undefined || entry.scope === scope)).at(-1);
       return top ? signal(top, "escape", event) : false;
     },
-    /** An external Esc (in the Artifact's page): whatever opened last. False: nothing is open. */
-    externalEscape(): boolean {
-      const top = entries.at(-1);
+    /** An external Esc (in the Artifact's page): whatever opened last (within `scope`, when given). False: nothing is open. */
+    externalEscape(scope?: symbol): boolean {
+      const top = (scope === undefined ? entries : entries.filter((entry) => entry.scope === scope)).at(-1);
       return top ? signal(top, "externalEscape") : false;
     },
     /**

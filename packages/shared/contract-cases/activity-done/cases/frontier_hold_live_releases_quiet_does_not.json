@@ -1,0 +1,72 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_live_releases_quiet_does_not",
+  "rule": "done_frontier_hold",
+  "title": "A quiet line keeps the hold; a live message that would bring the row back ends it",
+  "why": "The hold yields to new activity instead of standing against it; a line quiet for people does not bring a Done row back.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "thread",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "parent-1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "liveMessage",
+      "atMs": 1000,
+      "quiet": true
+    },
+    {
+      "act": "answer",
+      "atMs": 1500,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "parent-1"
+      }
+    },
+    {
+      "act": "liveMessage",
+      "atMs": 2000,
+      "quiet": false
+    },
+    {
+      "act": "answer",
+      "atMs": 2500,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "parent-1"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 4,
+      "shown": false
+    }
+  ],
+  "expect": {
+    "shown": true
+  }
+}

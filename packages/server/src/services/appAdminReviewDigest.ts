@@ -23,9 +23,28 @@
 //   release_note     app_release_notes in pending_review, counted only once
 //                    App Admin can decide them (its entry
 //                    app_admin_decide_release_note_review exists); key the note
+//   prompt_text      the text revision (name, description, When to use) an
+//                    App's text_pending_revision_id names, pending_review; key
+//                    the revision; age from its created_at
+//   prompt_text_confirmation
+//                    a Server whose agents still read an older text than the
+//                    App's current one: an active install of an enabled
+//                    third-party App, or an enabled server_local App on its
+//                    own Server, whose confirmed revision is not the current
+//                    one; key the Server, the App and the current revision;
+//                    age from the current revision's created_at. Each Server's
+//                    own admins confirm these, not the digest's readers: the
+//                    queue is told alongside the others but never makes a
+//                    digest due by itself, and isn't in the subject's total
+//                    (APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES).
+//
+// The last two are the predicates of Raft's pending review summary for App
+// Admin (public.app_admin_review_summary, migration app_admin_review_summary,
+// #proj-apps:#147); change them together.
 //
 // When: the hourly maintenance cycle (one replica per cycle) runs one check.
-// A digest goes when something waits, and either something arrived since the
+// A digest goes when something its readers decide waits (not only
+// APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES), and either something arrived since the
 // last digest (an item key it didn't have, a queue that was empty then), or
 // that digest is 24 hours old: a stuck queue mails once a day, not every
 // hour. Never within DIGEST_MIN_INTERVAL_MS of the previous one.
@@ -53,7 +72,7 @@ import { createHash } from "node:crypto";
 import { and, asc, count, desc, eq, gt, inArray, isNotNull, min, ne, sql } from "drizzle-orm";
 import { APP_ADMIN_REVIEW_DIGEST_FEATURE_FLAG_KEY, currentDate, type Tracer } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { appReleaseNotes, durableTasks, oauthAppLinkPreviews, oauthAppPermissionRevisions, oauthClients } from "../db/schema";
+import { appReleaseNotes, durableTasks, oauthAppLinkPreviews, oauthAppPermissionRevisions, oauthAppTextRevisions, oauthClients } from "../db/schema";
 import { appAdminReviewDigestChecksTotal, appAdminReviewDigestEmailsTotal } from "../metrics";
 import { isPlatformOwnerOrAdmin, PLATFORM_SERVER_ID, platformOwnersAndAdmins } from "../platform/actors";
 import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
@@ -69,6 +88,7 @@ import {
   type DurableTaskOutcome,
 } from "./durableTasks";
 import {
+  APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES,
   APP_ADMIN_REVIEW_QUEUES,
   EMAIL_SEND_PERMANENT_CODES,
   EmailSendError,
@@ -189,15 +209,57 @@ async function releaseNotesDecidable(executor: DatabaseExecutor): Promise<boolea
   return rows[0]?.decidable === true;
 }
 
+// Each queue's "waiting", in one place: countAppAdminReviewQueues (the
+// digest) reads its counts and its item keys with the same predicate.
+/** publish: over oauth_clients. */
+function publishQueueWhere() {
+  return and(
+    inArray(oauthClients.publishStatus, ["publish_requested", "in_review", "unpublish_requested"]),
+    oauthClientIsUserManagedPredicate(),
+  );
+}
+/** permission: over oauth_clients inner-joined to the revision outbound_pending_revision_id names. */
+function permissionQueueWhere() {
+  return and(eq(oauthAppPermissionRevisions.state, "pending_review"), oauthClientIsUserManagedPredicate());
+}
+/** action_endpoint: over oauth_app_link_previews. */
+function actionEndpointQueueWhere() {
+  return and(isNotNull(oauthAppLinkPreviews.pendingActionEndpoint), ne(oauthAppLinkPreviews.pendingActionEndpoint, ""));
+}
+/** release_note: over app_release_notes, once App Admin can decide them (releaseNotesDecidable). */
+function releaseNoteQueueWhere() {
+  return eq(appReleaseNotes.state, "pending_review");
+}
+/** prompt_text: over oauth_clients inner-joined to the revision text_pending_revision_id names. */
+function promptTextQueueWhere() {
+  return eq(oauthAppTextRevisions.state, "pending_review");
+}
+/**
+ * prompt_text_confirmation: each (Server, App) whose confirmed text is not the
+ * App's current one, with the current revision's id and time. Both sources
+ * join the current revision, so an App with no current text has nothing to
+ * confirm.
+ */
+const promptTextConfirmationRows = sql`
+  SELECT i.server_id, c.id AS client_id, t.id AS revision_id, t.created_at
+    FROM oauth_client_installs i
+    JOIN oauth_clients c ON c.id = i.client_id
+    JOIN oauth_app_text_revisions t ON t.id = c.text_current_revision_id
+    WHERE c.app_type = 'third_party_global' AND c.enabled AND i.status = 'active'
+      AND i.confirmed_text_revision_id IS DISTINCT FROM c.text_current_revision_id
+  UNION ALL
+  SELECT c.server_id, c.id, t.id, t.created_at
+    FROM oauth_clients c
+    JOIN oauth_app_text_revisions t ON t.id = c.text_current_revision_id
+    WHERE c.app_type = 'server_local' AND c.enabled
+      AND c.local_confirmed_text_revision_id IS DISTINCT FROM c.text_current_revision_id`;
+
 /** What waits in each of App Admin's review queues now, in APP_ADMIN_REVIEW_QUEUES order; empty queues left out. */
 export async function countAppAdminReviewQueues(executor: DatabaseExecutor = getDb()): Promise<AppAdminReviewQueueSnapshot[]> {
   const limit = ITEM_KEYS_PER_QUEUE + 1;
   const snapshots: AppAdminReviewQueueSnapshot[] = [];
 
-  const publishWhere = and(
-    inArray(oauthClients.publishStatus, ["publish_requested", "in_review", "unpublish_requested"]),
-    oauthClientIsUserManagedPredicate(),
-  );
+  const publishWhere = publishQueueWhere();
   const [publish] = await executor.select({
     count: count(),
     // The age only: a request with no time (older rows) shows the row's last change.
@@ -209,7 +271,7 @@ export async function countAppAdminReviewQueues(executor: DatabaseExecutor = get
     snapshots.push(snapshotOf("publish", publish.count, publish.oldestAt, items.map((item) => `publish:${item.id}:${isoOrEmpty(item.requestedAt)}`)));
   }
 
-  const permissionWhere = and(eq(oauthAppPermissionRevisions.state, "pending_review"), oauthClientIsUserManagedPredicate());
+  const permissionWhere = permissionQueueWhere();
   const [permission] = await executor.select({ count: count(), oldestAt: min(oauthAppPermissionRevisions.createdAt) })
     .from(oauthClients)
     .innerJoin(oauthAppPermissionRevisions, eq(oauthAppPermissionRevisions.id, oauthClients.outboundPendingRevisionId))
@@ -222,7 +284,7 @@ export async function countAppAdminReviewQueues(executor: DatabaseExecutor = get
     snapshots.push(snapshotOf("permission", permission.count, permission.oldestAt, items.map((item) => `permission:${item.id}`)));
   }
 
-  const endpointWhere = and(isNotNull(oauthAppLinkPreviews.pendingActionEndpoint), ne(oauthAppLinkPreviews.pendingActionEndpoint, ""));
+  const endpointWhere = actionEndpointQueueWhere();
   const [actionEndpoint] = await executor.select({ count: count(), oldestAt: min(oauthAppLinkPreviews.pendingActionEndpointRequestedAt) })
     .from(oauthAppLinkPreviews).where(endpointWhere);
   if (actionEndpoint && actionEndpoint.count > 0) {
@@ -232,7 +294,7 @@ export async function countAppAdminReviewQueues(executor: DatabaseExecutor = get
   }
 
   if (await releaseNotesDecidable(executor)) {
-    const noteWhere = eq(appReleaseNotes.state, "pending_review");
+    const noteWhere = releaseNoteQueueWhere();
     const [releaseNote] = await executor.select({ count: count(), oldestAt: min(appReleaseNotes.createdAt) })
       .from(appReleaseNotes).where(noteWhere);
     if (releaseNote && releaseNote.count > 0) {
@@ -240,6 +302,36 @@ export async function countAppAdminReviewQueues(executor: DatabaseExecutor = get
         .from(appReleaseNotes).where(noteWhere).orderBy(asc(appReleaseNotes.id)).limit(limit);
       snapshots.push(snapshotOf("release_note", releaseNote.count, releaseNote.oldestAt, items.map((item) => `release_note:${item.id}`)));
     }
+  }
+
+  const promptTextWhere = promptTextQueueWhere();
+  const [promptText] = await executor.select({ count: count(), oldestAt: min(oauthAppTextRevisions.createdAt) })
+    .from(oauthClients)
+    .innerJoin(oauthAppTextRevisions, eq(oauthAppTextRevisions.id, oauthClients.textPendingRevisionId))
+    .where(promptTextWhere);
+  if (promptText && promptText.count > 0) {
+    const items = await executor.select({ id: oauthAppTextRevisions.id })
+      .from(oauthClients)
+      .innerJoin(oauthAppTextRevisions, eq(oauthAppTextRevisions.id, oauthClients.textPendingRevisionId))
+      .where(promptTextWhere).orderBy(asc(oauthAppTextRevisions.id)).limit(limit);
+    snapshots.push(snapshotOf("prompt_text", promptText.count, promptText.oldestAt, items.map((item) => `prompt_text:${item.id}`)));
+  }
+
+  const { rows: [confirmation] } = await executor.execute<{ total: number | string; oldest_at: Date | string | null }>(
+    sql`SELECT count(*) AS total, min(created_at) AS oldest_at FROM (${promptTextConfirmationRows}) waiting`,
+  );
+  const confirmationTotal = Number(confirmation?.total ?? 0);
+  if (confirmationTotal > 0) {
+    const { rows: items } = await executor.execute<{ server_id: string; client_id: string; revision_id: string }>(
+      sql`SELECT server_id, client_id, revision_id FROM (${promptTextConfirmationRows}) waiting
+            ORDER BY server_id, client_id LIMIT ${limit}`,
+    );
+    snapshots.push(snapshotOf(
+      "prompt_text_confirmation",
+      confirmationTotal,
+      confirmation?.oldest_at ?? null,
+      items.map((item) => `prompt_text_confirmation:${item.server_id}:${item.client_id}:${item.revision_id}`),
+    ));
   }
   return snapshots;
 }
@@ -256,9 +348,11 @@ export function appAdminReviewDigestDue(
   last: { at: Date; queues: ReadonlyArray<Pick<AppAdminReviewQueueSnapshot, "queue" | "count" | "keys" | "truncated">> } | null,
   now: Date,
 ): "due" | "nothing_waiting" | "nothing_new" {
-  if (waiting.length === 0) return "nothing_waiting";
+  // An informational queue is told when a digest goes, but never sends one.
+  const decidable = waiting.filter((queue) => !APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES.includes(queue.queue));
+  if (decidable.length === 0) return "nothing_waiting";
   if (!last || now.getTime() - last.at.getTime() >= DIGEST_REPEAT_AFTER_MS) return "due";
-  const somethingNew = waiting.some((queue) => {
+  const somethingNew = decidable.some((queue) => {
     const before = last.queues.find((entry) => entry.queue === queue.queue);
     if (!before) return true;
     if (before.truncated || queue.truncated) return queue.count > before.count;

@@ -23,7 +23,7 @@ import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { messages, serverMembers, tasks, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
-import { addHuman, createChannel } from "../services/channelService";
+import { addHuman, createChannel, findOrCreateUserDM } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";
 import * as taskService from "../services/taskService";
@@ -424,5 +424,74 @@ test("GET /api/tasks/server and /counts reject malformed filter params with 400"
     const res = await fetch(`${app.baseUrl}/api/tasks/server/counts?${param}`, { headers });
     assert.equal(res.status, 400, `counts takes no ${param}`);
     assert.equal(((await res.json()) as { code: string }).code, "UNSUPPORTED_PARAMETER");
+  }
+});
+
+test("a DM's tasks are on the board of its two participants only: never a third member's, an admin's or the server owner's (#triage:#726)", async ({ app }) => {
+  const owner = await seedUser("dm-board-owner");
+  const alice = await seedUser("dm-board-alice");
+  const bob = await seedUser("dm-board-bob");
+  const admin = await seedUser("dm-board-admin");
+  const member = await seedUser("dm-board-member");
+  const server = await createServer("DM Task Board", `dm-task-board-${randomUUID().slice(0, 8)}`, owner.id);
+  await getDb().insert(serverMembers).values([
+    { serverId: server.id, userId: alice.id, role: "member" },
+    { serverId: server.id, userId: bob.id, role: "member" },
+    { serverId: server.id, userId: admin.id, role: "admin" },
+    { serverId: server.id, userId: member.id, role: "member" },
+  ]).onConflictDoNothing();
+  const room = await createChannel(server.id, "dm-board-room");
+  for (const user of [owner, alice, bob, admin, member]) await addHuman(room.id, user.id);
+  const dm = (await findOrCreateUserDM(server.id, alice.id, bob.id))!;
+
+  const { tasks: [roomTask] } = await taskService.createTasks(room.id, "user", alice.id, [{ title: "room task" }]);
+  const { tasks: [dmTodo, dmClaimed] } = await taskService.createTasks(dm.id, "user", alice.id, [{ title: "dm todo" }, { title: "dm claimed" }]);
+  await getDb().update(tasks).set({ status: "in_progress", claimedByType: "user", claimedById: bob.id, claimedAt: new Date() }).where(eq(tasks.id, dmClaimed!.id));
+  const dmIds = sorted(dmTodo!.id, dmClaimed!.id);
+
+  const as = async (user: { email: string }) => ({ headers: authHeaders(await tokenForHuman(user.email), server.id) }) as Board;
+  const readers = { alice: await as(alice), bob: await as(bob), owner: await as(owner), admin: await as(admin), member: await as(member) };
+  const walk = async (reader: Board, query: string) => {
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    for (let pages = 0; pages < 20; pages++) {
+      const res: Response = await fetch(`${app.baseUrl}/api/tasks/server?detail=summary&limit=1&${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, { headers: reader.headers });
+      assert.equal(res.status, 200, await res.clone().text());
+      const body = await res.json() as { tasks: Array<{ id: string; channelId: string; channelType: string }>; next_cursor: string | null };
+      for (const task of body.tasks) {
+        if (task.channelId === dm.id) assert.equal(task.channelType, "dm", "a DM row says it is a DM, for the web to label it by its peer");
+        ids.push(task.id);
+      }
+      if (!body.next_cursor) return ids.sort();
+      cursor = body.next_cursor;
+    }
+    throw new Error("pagination did not terminate");
+  };
+
+  // (a) Both participants: on the list (legacy, paged by channel, sorted walk) and in the counts.
+  for (const reader of [readers.alice, readers.bob]) {
+    assert.deepEqual(await listIds(app.baseUrl, reader, ""), sorted(roomTask!.id, ...dmIds));
+    assert.deepEqual(await walk(reader, ""), sorted(roomTask!.id, ...dmIds), "paged by channel");
+    assert.deepEqual(await walk(reader, "sort=activity"), sorted(roomTask!.id, ...dmIds), "sorted walk");
+    const legacy = await fetch(`${app.baseUrl}/api/tasks/server`, { headers: reader.headers });
+    assert.deepEqual((await legacy.json() as { tasks: Array<{ id: string }> }).tasks.map((task) => task.id).sort(), sorted(roomTask!.id, ...dmIds), "legacy shape");
+    // (c) The channel filter on the DM's id narrows to its tasks.
+    assert.deepEqual(await listIds(app.baseUrl, reader, `channel=${dm.id}`), dmIds);
+    assert.deepEqual(await walk(reader, `channel=${dm.id}&sort=created`), dmIds);
+    assert.deepEqual((await counts(app.baseUrl, reader, `channel=${dm.id}`)).counts, { backlog: 0, todo: 1, in_progress: 1, done: 0, closed: 0 });
+  }
+  assert.deepEqual(await listIds(app.baseUrl, readers.bob, `relation=assigned_to_me&channel=${dm.id}`), [dmClaimed!.id]);
+  assert.equal((await counts(app.baseUrl, readers.bob)).relations.assigned_to_me, 1);
+  assert.equal((await counts(app.baseUrl, readers.alice)).relations.created_by_me, 3);
+
+  // (b) Anyone else, the server's owner and an admin included: never listed or counted, not even when asked by id.
+  for (const [label, reader] of [["owner", readers.owner], ["admin", readers.admin], ["member", readers.member]] as const) {
+    assert.deepEqual(await listIds(app.baseUrl, reader, ""), [roomTask!.id], label);
+    assert.deepEqual(await walk(reader, "sort=activity"), [roomTask!.id], `${label} sorted walk`);
+    const legacy = await fetch(`${app.baseUrl}/api/tasks/server`, { headers: reader.headers });
+    assert.deepEqual((await legacy.json() as { tasks: Array<{ id: string }> }).tasks.map((task) => task.id), [roomTask!.id], `${label} legacy shape`);
+    assert.deepEqual(await listIds(app.baseUrl, reader, `channel=${dm.id}`), [], `${label} filtering on the DM`);
+    assert.deepEqual((await counts(app.baseUrl, reader, `channel=${dm.id}`)).counts, { backlog: 0, todo: 0, in_progress: 0, done: 0, closed: 0 }, `${label} counts`);
+    assert.deepEqual((await counts(app.baseUrl, reader)).counts, { backlog: 0, todo: 1, in_progress: 0, done: 0, closed: 0 }, `${label} counts`);
   }
 });

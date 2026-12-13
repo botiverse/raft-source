@@ -6,12 +6,29 @@
 // `--rev 9`).
 
 import { Command } from "commander";
+import { raftTextHoldsBreak } from "@botiverse/raft-shared/src/agentCliSurface";
 
 const PLAIN_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
 
 /** One word for a POSIX shell: as it is when nothing in it is special, else in single quotes. */
 export function shellWord(word: string): string {
   return PLAIN_WORD.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * A value in a command line the CLI writes back (a next step that says to run
+ * the same command again, the line an expired question gives), as one word
+ * for a POSIX shell. Most arguments are one line (core/command.ts refuses any
+ * other at parsing). Free text that holds a line break (a note, a
+ * description, a reason) is not written back: `<the same note>` stands where
+ * it was, so the command stays one line and no line of the value starts a
+ * line of what the CLI prints. The placeholder is bare, as in the shared
+ * hints (agentOps/hint.ts placeholderOrQuoted): a shell that is given the
+ * line as it is fails on `<` instead of posting the placeholder as the text.
+ * `what` names the value: the flag without its dashes.
+ */
+export function shellWordOrSame(word: string, what: string): string {
+  return raftTextHoldsBreak(word) ? `<the same ${what}>` : shellWord(word);
 }
 
 /** The options of `command` given on the command line, as flags and quoted values. */
@@ -27,7 +44,7 @@ function givenOptions(command: Command): string[] {
       if (value !== option.negate) words.push(flag);
       continue;
     }
-    for (const item of Array.isArray(value) ? value : [value]) words.push(flag, shellWord(String(item)));
+    for (const item of Array.isArray(value) ? value : [value]) words.push(flag, shellWordOrSame(String(item), flag.replace(/^-+/, "")));
   }
   return words;
 }
@@ -47,7 +64,7 @@ export function commandLineOf(handlerArgs: readonly unknown[]): string | null {
   // The program's own (--profile) right after `raft`, as its help writes them.
   const head = ["raft", ...givenOptions(root!), ...subcommands.map((sub) => sub.name())];
   const options = subcommands.flatMap(givenOptions);
-  const operands = command.args.map(shellWord);
+  const operands = command.args.map((word) => shellWordOrSame(word, "text"));
   // An argument that starts with `-` would read as an option: options first, then `--`.
   return command.args.some((arg) => arg.startsWith("-"))
     ? [...head, ...options, "--", ...operands].join(" ")

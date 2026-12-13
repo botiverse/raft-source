@@ -14,6 +14,7 @@ import { apiFailureError } from "../../core/apiFailure";
 import type { CommandContext } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
+import { outside, outsideOneLine } from "../../core/outsideText";
 
 /**
  * Runs the Manual request. Returns the response unless the server gave no
@@ -57,7 +58,8 @@ function printOfflineRecovery(ctx: Pick<CommandContext, "io">, asked: string, fa
   writeText(ctx.io, adoptCliReplyText(MANUAL_RECOVERY_PAGE));
   const followPage = "follow the recovery page above to get a working connection, then run the same command again for what you asked.";
   return new CliError({
-    message: `Could not get ${asked} from the Raft server (${failureReason(failure)}). Printed the CLI's offline copy of the recovery page above instead.`,
+    // The reason is an exception's text or the Server's sentence.
+    message: outside`Could not get ${asked} from the Raft server (${outsideOneLine(failureReason(failure))}). Printed the CLI's offline copy of the recovery page above instead.`,
     suggestedNextAction: failure.suggestedNextAction
       ? `${failure.suggestedNextAction} If that does not help, ${followPage}`
       : `${followPage.charAt(0).toUpperCase()}${followPage.slice(1)}`,

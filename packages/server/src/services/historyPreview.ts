@@ -1,3 +1,4 @@
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
 import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 
 // Only imports pure shared helpers on purpose: list services (channels, saved)
@@ -13,7 +14,7 @@ import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
 export const HISTORY_PREVIEW_CHARS = 40;
 
 export function historyLimitedPreview(text: string | null | undefined, chars = HISTORY_PREVIEW_CHARS): string | null {
-  const cleaned = text ? extractQuoteReplyPreviewText(text) : "";
+  const cleaned = text ? extractQuoteReplyPreviewText(projectInlineQuoteContent(text)) : "";
   const line = cleaned.replace(/\s+/g, " ").trim();
   if (!line) return null;
   const codePoints = Array.from(line);

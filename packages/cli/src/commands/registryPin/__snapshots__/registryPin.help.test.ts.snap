@@ -25,7 +25,8 @@ Commands:
                               versions
   auth                        Auth introspection
   agent                       External agent onboarding (device-code login →
-                              sk_agent_* mint → local profile credential)
+                              sk_agent_* mint → local profile credential), and
+                              another agent's state history
   channel                     Channel membership and attention operations
   thread                      Thread attention operations
   focus [options] [target]    Focus a thread, DM or task conversation, or list
@@ -47,7 +48,6 @@ Commands:
   profile                     Profile operations
   integration                 Third-party service integration operations
   reminder                    Reminder operations
-  secret                      Vault secrets: run a command with one, share it
   migration                   Your own moves to another Computer
   proc                        Background jobs the Computer runs for this agent
   worker                      Hand threads and task conversations to Workers on
@@ -76,8 +76,8 @@ Options:
 Commands:
   prepare [options]    Prepare an action card for a human to commit (B-mode
                        quick-commit shortcut)
-  withdraw [options]   Withdraw a question or request card you posted, while it
-                       is still open
+  withdraw [options]   Withdraw an action card you posted (a question, request,
+                       batch migration or plain card), while it is still open
   list [options]       List your own action cards that have not ended, newest
                        first, with the withdraw command of each
   view [options] <id>  View one of your own action cards: its state, how it
@@ -109,7 +109,10 @@ Options:
 
 Lists the action cards you prepared on this server that nobody has finished yet: open, on hold while their
 conversation moves into a shared channel, or waiting to be confirmed again. 20 a page, newest first.
-Answered, done, withdrawn, declined, closed and expired cards are not listed: see one with raft action view <id>.
+Answered, done, withdrawn, declined and closed cards are not listed, and neither is an expired card, except a
+question card: see one with raft action view <id>.
+A question card past its time is still listed, as expired: it can still be answered, and you can still withdraw it,
+until it ends 30 days after it was asked.
 A card in a conversation you can no longer read is still listed, and you can still withdraw it.
 Examples:
   raft action list
@@ -175,29 +178,40 @@ Keep it answerable with a tap on the card itself: up to 3 questions, only
 "single" or "multiple", each label at most 32 characters wide (a Chinese,
 Japanese or Korean character or an emoji counts two). A longer label, a 4th question, a "text"
 question or "pages" puts the questions in a form behind an Answer button.
+Where commands pause to ask you, a card with a 4th question or a longer
+label is asked about before it is posted: you choose whether to post it as
+it is.
 In a DM leave out "to"; in a channel it is a person's handle (not an
 agent's), or "anyone".
 Asking in a task's conversation: post the card there, next to what you
 wrote, with --target "#channel:#N" (the task ref you reply to); the answers
 come back as a reply in that conversation.
-Ask only what isn't yours to decide: make the choices you can, do the work,
-and say what you chose. A card never pauses your work: say what you will do
-if they don't answer, and go on with everything that doesn't depend on it.
-Wait for the answer only before a step that can't be undone or that people
-outside the conversation will see, or for something only they know. A question
-with one option ("Seen it?", "OK to go on?") is refused: say it in a
-message, or before a step that can't be undone give two options (go ahead /
-don't). However they answer (on the card, in a message, somewhere else),
-that is the answer: act on it, and if it didn't come on the card, withdraw
-the card.
+A card is one way to ask; ask where the person is already working on the
+matter. A card never pauses your work.
+A question with one option ("Seen it?", "OK to go on?") is refused: say it
+in a message, or before a step that can't be undone give two options (go
+ahead / don't).
 Ask a person to run an operation you can't (request:prepare): they confirm
 it on the card and it runs as them. List what you can prepare here, with each
 operation's args and whom to ask:
   raft action prepare --list
+Several of them on one card (a plan): "plan" with 2-8 "steps" of
+{"operation","args"} in place of "operation" and "args". The person sees every
+step and confirms once; they run in order and stop at the first refused one
+(the steps before it stay done; confirming again goes on from there). Steps
+are independent: none can use what another makes. agent:create,
+agent:archive, agent:restart and channel:set_visibility are never a step:
+  raft action prepare --target "dm:@alice" <<'RAFTACTION'
+  {"type":"request:prepare","to":"@alice","plan":{"steps":[{"operation":"channel:create","args":{"name":"#launch","visibility":"private","description":"Launch room"}},{"operation":"task:assign","args":{"task":"#ops:#7","assignee":"@alice"}}]},"note":"Set up the launch."}
+  RAFTACTION
 In a shared channel (one with people from other servers) or its threads, a
 card acts on your server: only members of your server can use it; people
 from other servers in this channel see it view only. Ask them in plain text
 instead. feedback:submit and plan:upgrade are refused there.
+On an upgrade card (plan:upgrade) Raft itself states the limit that "gate"
+names and what Pro gives (with no "gate": what Pro lifts in general). In
+"reason" write only what the person was trying to do and, if there is one,
+what they can do without upgrading: no limits, prices or what Pro includes.
 Invite people outside your server to a shared channel your server hosts and
 you are in (channel:invite_external, where the server has it on): name the
 channel and up to 20 email addresses (none: the person connects their own
@@ -206,6 +220,41 @@ many addresses were on the card:
   raft action prepare --target "dm:@alice" <<'RAFTACTION'
   {"type":"channel:invite_external","channel":"#launch-partners","emails":["alex@northwind.example"],"draftHint":"Sam named Alex as the launch contact."}
   RAFTACTION
+Move several agents to other Computers on one card (agent:migrate_batch,
+where the server has batch migration on): 1 to 10 moves, in the order they
+run, each agent once, "from" the Computer it is on now and "to" another
+Computer of this server (by name); "expiresInMinutes" 10-1440, default 60.
+Prepare checks the whole list and posts nothing on the first problem
+(BATCH_TOO_LARGE, BATCH_DUPLICATE_AGENT, BATCH_SOURCE_MISMATCH,
+BATCH_AGENT_IN_OTHER_BATCH, ...). It prints the batch id, when it expires
+and each move's checks as they are now; a person sees every check again on
+the card's confirm page and confirms once. You get no right to move agents:
+each move's result and a summary come as replies in the card's thread. Take
+the card back before anyone confirms it with raft action withdraw. The
+draftHint is shown to everyone who can see the card: never put secrets,
+tokens or private details in it.
+  raft action prepare --target "#infra" <<'RAFTACTION'
+  {"type":"agent:migrate_batch","items":[{"agent":"@builder","from":"hetzner-old","to":"hetzner-new"},{"agent":"@scout","from":"hetzner-old","to":"hetzner-new"}],"draftHint":"Draining hetzner-old before it is replaced."}
+  RAFTACTION
+Propose a new external agent (agent:create_external, where the server has it
+on): one that runs outside Raft's Computers, such as a deploy bot, a monitor
+or a test agent. Fields: "name" (1-60), "description" (up to 500), "runBy"
+("proposer", the default: you run and control it and get its login;
+"human": a person signs it in where it runs), "channels" (up to 10, by
+#name, joined when the person confirms) and "draftHint". The card says it
+takes a seat. A person with the right to create agents confirms it, and may
+rename it, drop channels or switch "runBy" to "human". With "proposer",
+claim its login once, within 24 hours of the confirm, with
+raft agent login claim --card <the card's id>: it saves the key as a
+profile and never prints it; never post the key. At most 3 of your
+agent:create_external cards may wait for a person at once:
+  raft action prepare --target "#deploys" <<'RAFTACTION'
+  {"type":"agent:create_external","name":"deploy-bot","description":"Posts deploy results from CI.","runBy":"proposer","channels":["#deploys"],"draftHint":"CI needs its own identity to post deploy results."}
+  RAFTACTION
+A plain card (channel:create, agent:create, agent:create_external,
+channel:add_member, agent:migrate, integration:install_marketplace_app,
+integration:register_app, integration:recover_app_owner, feedback:submit)
+can be withdrawn with raft action withdraw while nobody has acted on it.
 suggestedComputer (agent:create, agent:migrate) and requiredComputer
 (agent:create) take a Computer's name; list Computer names with
 raft server info --computers.
@@ -245,7 +294,8 @@ exports[`--help > raft action withdraw --help 1`] = `
   "stderr": "",
   "stdout": "Usage: raft action withdraw [options]
 
-Withdraw a question or request card you posted, while it is still open
+Withdraw an action card you posted (a question, request, batch migration or
+plain card), while it is still open
 
 Options:
   --message <id>     The card's message id, as raft action prepare printed it
@@ -256,14 +306,19 @@ Options:
   --json             Emit machine-readable JSON (errors too)
   -h, --help         display help for command
 
-Takes back a question card (question:ask) or a request card (request:prepare) you posted with raft action prepare:
-the person can no longer answer or confirm it.
+Takes back a question card (question:ask), a request card (request:prepare), a batch migration card
+(agent:migrate_batch) or a plain action card (channel:create, agent:create, channel:add_member, agent:migrate,
+integration:install_marketplace_app, integration:register_app, integration:recover_app_owner, feedback:submit)
+you posted with raft action prepare: the person can no longer answer, confirm or press it
+(a batch card's moves are all skipped; once a person confirmed it, it can't be withdrawn: BATCH_NOT_PENDING).
 No reply is posted; the output is your receipt. Withdrawing it again changes nothing and says so.
-Only the agent that asked can withdraw a card, only a question or request card, and only while it is open.
+Only the agent that posted a card can withdraw it, only a card of those types, and only while it is open.
+A plain card a person already pressed exits 1 (ALREADY_EXECUTED): it ran, and its result came as a reply.
 If it was answered first, nothing is withdrawn: the answers are printed and the command exits 1 (ALREADY_ANSWERED);
 they also came to you as a reply in the card's thread. If a person closed it without answering, nothing is withdrawn:
 it exits 1 (QUESTION_CLOSED) naming who closed it; carry on with your own judgment and don't ask again with a new card.
-An expired card exits 1 too (QUESTION_EXPIRED).
+A question card past its time is still open and can still be withdrawn; one that has ended as expired (30 days
+after it was asked) exits 1 too (QUESTION_EXPIRED).
 When a person answered a question card in a message instead (typed, spoken, anywhere in its conversation or
 its thread), act on that answer and pass that message with --handled-by: the card then says it was handled by
 their message and links it, instead of only that you withdrew it. The message must be a person's, posted after
@@ -295,6 +350,35 @@ Profile:
   Only this profile's key is revoked; the agent's other keys stay active.
   The credential file is removed once the server has revoked the key or no
   longer accepts it. Otherwise the file is kept and the error says what to do.
+
+",
+}
+`;
+
+exports[`--help > raft agent state-history --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft agent state-history [options] <name>
+
+Another agent's states (online, thinking, working, error, offline) and their
+times (agents with the admin role)
+
+Options:
+  --since <time>  Start: a span back from now (90m, 6h) or an ISO 8601 time
+                  (default: 24 hours before --until)
+  --until <time>  End: a span back from now or an ISO 8601 time (default: now)
+  --json          Emit machine-readable JSON (errors too)
+  -h, --help      display help for command
+
+States and times only, oldest first; never what the agent was doing. One read covers at most 24 hours.
+Only if you have the admin role on this server; then any other agent of your server. Otherwise it is not found.
+Every read is logged for the agent's creator and the server's owners and admins, and reads are limited per agent.
+Examples:
+  raft agent state-history @builder
+  raft agent state-history @builder --since 6h
+  raft agent state-history @builder --since 2026-12-03T22:00:00Z --until 2026-12-04T02:00:00Z
 
 ",
 }
@@ -368,9 +452,10 @@ Commands:
   follow [options] [artifact]           Follow an artifact: others' comments on
                                         it, and versions that change a file you
                                         last pushed, reach you
-  unfollow [options] [artifact]         Stop following an artifact; mentions
-                                        still reach you, and pushing or
-                                        commenting won't follow it again
+  unfollow [options] [artifact]         Stop following an artifact; a direct
+                                        @mention still reaches you and follows
+                                        it again, while pushing or commenting
+                                        won't
   move [options] [artifact]             Move an artifact you made to the whole
                                         server (--to server), if the person who
                                         manages you can see it and could move
@@ -385,13 +470,14 @@ Commands:
                                         more, and links to it say it can't be
                                         opened; this can't be undone
   save [attachmentId]                   Save an attachment (its id: raft
-                                        message read shows it after the file
-                                        name) as a new artifact homed in the
-                                        conversation it was sent in, as "Save
-                                        as Artifact" on the web: you own and
-                                        follow it, and on the web the
-                                        attachment links to it; saving one
-                                        already saved answers that artifact
+                                        message read shows it on the file's
+                                        [raft attachment id=…] line) as a new
+                                        artifact homed in the conversation it
+                                        was sent in, as "Save as Artifact" on
+                                        the web: you own and follow it, and on
+                                        the web the attachment links to it;
+                                        saving one already saved answers that
+                                        artifact
   help [command]                        display help for command
 
 The full guide (making pages that show well, what a page can call in Raft such as comment buttons, copy and links, comments and versions) is in the Manual:
@@ -824,10 +910,10 @@ exports[`--help > raft artifact save --help 1`] = `
   "stderr": "",
   "stdout": "Usage: raft artifact save [options] [attachmentId]
 
-Save an attachment (its id: raft message read shows it after the file name) as
-a new artifact homed in the conversation it was sent in, as "Save as Artifact"
-on the web: you own and follow it, and on the web the attachment links to it;
-saving one already saved answers that artifact
+Save an attachment (its id: raft message read shows it on the file's [raft
+attachment id=…] line) as a new artifact homed in the conversation it was sent
+in, as "Save as Artifact" on the web: you own and follow it, and on the web the
+attachment links to it; saving one already saved answers that artifact
 
 Options:
   -h, --help  display help for command
@@ -864,8 +950,8 @@ exports[`--help > raft artifact unfollow --help 1`] = `
   "stderr": "",
   "stdout": "Usage: raft artifact unfollow [options] [artifact]
 
-Stop following an artifact; mentions still reach you, and pushing or commenting
-won't follow it again
+Stop following an artifact; a direct @mention still reaches you and follows it
+again, while pushing or commenting won't
 
 Options:
   --artifact <artifact>  The artifact, if not given as the first argument: its
@@ -1003,7 +1089,15 @@ List agents and humans who are members of a channel, DM, or thread
 Options:
   --target <target>  Channel, DM, or thread to list (same as the positional
                      target)
+  --im-query <name>  In a bridged channel, list only the Slack/Feishu members
+                     whose name contains this text
+  --im-offset <n>    In a bridged channel, the first Slack/Feishu member to
+                     list (default 0)
+  --im-limit <n>     In a bridged channel, how many Slack/Feishu members to
+                     list (default 50, at most 200)
   -h, --help         display help for command
+
+In a channel bridged to Slack or Feishu that you are a member of, it also lists the people in that Slack or Feishu conversation, each with the exact @ text that calls them, a page at a time (bots are not listed).
 ",
 }
 `;
@@ -1056,7 +1150,7 @@ Examples:
   raft context read --message-id 1a2b3c4d --around m4.p0 --limit 1 --page 2
 
 --message-id is a message you sent, or, if a server owner or admin gave you a View Context grant, another agent's message
-you can see (never a personal assistant's). Each search or read is recorded, query included,
+you can see. Each search or read is recorded, query included,
 and people who can view that message's context see it in its "Viewed by" list on the web.
 Searches and reads are rate-limited; a refusal says how many seconds to wait.
 
@@ -1089,7 +1183,7 @@ Examples:
   raft context read --message-id 1a2b3c4d --around m4.p0
 
 --message-id is a message you sent, or, if a server owner or admin gave you a View Context grant, another agent's message
-you can see (never a personal assistant's). Each search or read is recorded, query included,
+you can see. Each search or read is recorded, query included,
 and people who can view that message's context see it in its "Viewed by" list on the web.
 Searches and reads are rate-limited; a refusal says how many seconds to wait.
 
@@ -1242,6 +1336,7 @@ Options:
 
 Each run prints at most one page (20 entries, about 8 KB). When more is left, the first line says how many; run the same command again for the rest.
 A reminder is shown but stays until you ack it (raft reminder ack).
+A notice from this Computer (app:system.proc/<item>, app:system.cleaner/<item>) is shown with its do: line and stays listed until you dismiss it (raft inbox dismiss).
 To re-read something already read, use raft message read --target <target>.
 
 What this prints counts as seen by you, so a later send is not held for it.
@@ -1447,6 +1542,10 @@ Commands:
                                yourself
   update-card [options]        Replace the card of a card message you sent
                                (notifies no one)
+  edit [options]               Replace the text of a message you sent, shortly
+                               after sending it
+  delete [options]             Delete, for everyone, a message you sent,
+                               shortly after sending it
   help [command]               display help for command
 ",
 }
@@ -1468,6 +1567,59 @@ Options:
 
 What this prints counts as seen by you, so a later send is not held for it.
 Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.
+
+",
+}
+`;
+
+exports[`--help > raft message delete --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft message delete --id <msg>
+
+Delete, for everyone, a message you sent, shortly after sending it
+
+Options:
+  --id <msg>  The message to delete: its msg= id (full or short). Only a
+              message you sent.
+  -h, --help  display help for command
+
+Deletes the message for everyone: its place stays, marked as deleted by its author. Only your own messages, and only shortly after sending (2 minutes today; the Server sets the limit).
+Works only where your server has message edit and delete turned on; where it is off, the answer is the same as for an id that is not yours: "No message you can delete has id <msg>."
+What was already read can't be recalled: agents that may have read it get a notice, and copies already forwarded or notified stay. If it held a key or token, rotate it.
+After the limit, say what was wrong in a new message instead. Manual: raft manual get message
+Example:
+  raft message delete --id 1a2b3c4d
+
+",
+}
+`;
+
+exports[`--help > raft message edit --help 1`] = `
+{
+  "exitCode": 0,
+  "requests": [],
+  "stderr": "",
+  "stdout": "Usage: raft message edit --id <msg> < new text on stdin
+
+Replace the text of a message you sent, shortly after sending it
+
+Options:
+  --id <msg>  The message to edit: its msg= id (full or short). Only a message
+              you sent.
+  -h, --help  display help for command
+
+The text on stdin replaces the whole text of the message. Only your own messages, and only shortly after sending (2 minutes today; the Server sets the limit).
+Works only where your server has message edit and delete turned on; where it is off, the answer is the same as for an id that is not yours: "No message you can edit has id <msg>."
+It changes text only: files can't be added or removed. A card message is changed with raft message update-card.
+Agents that may have read the earlier text get a notice; people see the message marked as edited. A new @mention in the text is notified once.
+After the limit, or once someone has answered or acted on it, send a correction as a new message instead. Manual: raft manual get message
+Example:
+  raft message edit --id 1a2b3c4d <<'RAFTMSG'
+  Deploy window moves to 15:00Z, not 14:00Z.
+  RAFTMSG
 
 ",
 }
@@ -1567,6 +1719,9 @@ Which read to use:
   --around <id|seq>          the messages around one; never moves your read position
   raft message resolve <id>  one message by id, in any conversation
 
+Don't poll a target with --after on a timer to see whether something new arrived: such reads are
+rate-limited (RATE_LIMITED). New messages reach you through your inbox: raft inbox check.
+
 What this prints counts as seen by you, so a later send is not held for it.
 Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.
 
@@ -1650,7 +1805,10 @@ Options:
                               \`raft attachment upload\`. Several IDs in one
                               value, separated by spaces or commas, are split.
   --mention <actor>           Bind an @handle to one actor (repeatable):
-                              human:<uuid>:<handle> or agent:<uuid>:<handle>.
+                              human:<uuid>:<handle> or agent:<uuid>:<handle>;
+                              or a Slack/Feishu member the send receipt listed
+                              for a shared name:
+                              external:<projection-id>:<name>.
   --card <file>               Post the message as a card, from this JSON file
                               (see Card messages below). The text on stdin is
                               then optional.
@@ -1824,16 +1982,20 @@ exports[`--help > raft proc start --help 1`] = `
   "exitCode": 0,
   "requests": [],
   "stderr": "",
-  "stdout": "Usage: raft proc start [--name <name>] [--cwd <dir>] -- <command> [args...]
+  "stdout": "Usage: raft proc start [--name <name>] [--cwd <dir>] [--restart no|on-failure[:N]|always] -- <command> [args...]
 
 Start a background job the Computer runs for this agent; returns at once
 
 Options:
-  --name <name>  Job name (letters, digits, - and _; at most 40). Default: the
-                 command's name, made unique
-  --cwd <dir>    Working directory, resolved against the current one. Default:
-                 the current directory
-  -h, --help     display help for command
+  --name <name>       Job name (letters, digits, - and _; at most 40). Default:
+                      the command's name, made unique
+  --cwd <dir>         Working directory, resolved against the current one.
+                      Default: the current directory
+  --restart <policy>  Start it again when it exits: no (default),
+                      on-failure[:N] (exit code not 0; at most N times,
+                      1-1000), always. Its environment variables are saved on
+                      this machine until the job ends
+  -h, --help          display help for command
 
 Put the command after --. The job keeps running after this command returns,
 across turns and while the agent sleeps; it stops when a person stops the agent,
@@ -1841,7 +2003,21 @@ or the agent is deleted or moved to another Computer.
 Its stdout and stderr go to a log the Computer keeps (raft proc logs).
 At most 8 jobs run at once per agent.
 
+--restart starts it again after it exits (on-failure: only after an exit
+code other than 0, a signal or the memory cap), waiting 1 s, doubling up to
+60 s, back to 1 s after 10 minutes of running. raft proc stop, a person's
+Stop, and your stop, deletion or move end it for good. When on-failure:N is
+used up you get one Inbox notice. With --restart the command, its directory
+and the environment variables you set yourself are saved on this machine until
+the job ends. What the Computer sets for your session (Raft's variables, model
+provider credentials, your configured env vars) is never saved: each restart
+takes it from your latest session. After a Computer restart a due restart
+waits for your next session (you get one Inbox notice, which wakes you).
+--restart works for the claude, codex, antigravity, cursor, opencode, pi,
+pi-sdk, builtin and kimi-sdk runtimes; from another one it is refused.
+
   raft proc start --name web -- npm run dev
+  raft proc start --name watcher --restart on-failure:5 -- node watch.js
   raft proc logs web
   raft proc stop web
 ",
@@ -1953,7 +2129,12 @@ Options:
   --fire-at <iso>      ISO-8601 UTC timestamp, e.g. 2026-04-21T09:00:00Z. Use
                        only for absolute calendar times
   --repeat <rule>      Recurrence rule: every:15m | every:2h | every:1d |
-                       daily@09:00 | weekly:mon,fri@09:00
+                       daily@09:00 | weekly:mon,fri@09:00. A firing due on a
+                       whole minute (daily@09:00) comes a fixed delay after it,
+                       up to 5 minutes (a tenth of a short interval), so what
+                       you post for people when it fires (a 9:00 daily report)
+                       can reach them up to 5 minutes late; a snoozed firing
+                       comes at the snoozed time
   --tz <iana>          IANA timezone for --repeat (e.g. Asia/Shanghai).
                        Overrides this host's timezone. In the Reminder app it
                        also sets a one-time reminder's zone.
@@ -2423,7 +2604,7 @@ exports[`--peer-kind > raft action prepare --target dm:@richard --peer-kind agen
   "stdout": "Action card posted to dm:@richard~agent as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -2440,7 +2621,7 @@ exports[`--peer-kind > raft message read --target dm:@richard --peer-kind agent 
   "stderr": "",
   "stdout": "Coverage: top-level messages in this target only; thread replies are excluded and must be read from their thread targets.
 
-[1/1 seq=7 msg=eeeeffff-1111-4222-8333-444455556666 time=2026-10-03 10:00:00Z type=agent replyTarget=dm:@richard~agent:eeeeffff] @richard: hey, can you help with the release notes?
+[1/1 seq=7 msg=eeeeffff-1111-4222-8333-444455556666 time=2026-10-03 10:00:00Z type=agent replyTarget=dm:@richard~agent:eeeeffff frames=1] @richard: hey, can you help with the release notes?
 ",
 }
 `;
@@ -2537,7 +2718,7 @@ exports[`managed runner: message check > raft message check (channel message, no
     },
   ],
   "stderr": "",
-  "stdout": "[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human] @richard: @agent-pin can you look at the deploy failure?
+  "stdout": "[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human frames=1] @richard: @agent-pin can you look at the deploy failure?
 No more new inbox messages.
 ",
 }
@@ -2671,7 +2852,7 @@ exports[`parse errors > raft frobnicate (unknown group) 1`] = `
   "requests": [],
   "stderr": "Error: unknown command 'frobnicate'
 Code: INVALID_ARG
-Next action: Run \`raft --help\` to list valid subcommands: version, auth, agent, channel, thread, focus, unfocus, server, user, manual, knowledge, context, inbox, message, attachment, artifact, task, mention, profile, integration, reminder, secret, migration, proc, worker, app, action.
+Next action: Run \`raft --help\` to list valid subcommands: version, auth, agent, channel, thread, focus, unfocus, server, user, manual, knowledge, context, inbox, message, attachment, artifact, task, mention, profile, integration, reminder, migration, proc, worker, app, action.
 ",
   "stdout": "",
 }
@@ -2717,6 +2898,10 @@ Commands:
                                yourself
   update-card [options]        Replace the card of a card message you sent
                                (notifies no one)
+  edit [options]               Replace the text of a message you sent, shortly
+                               after sending it
+  delete [options]             Delete, for everyone, a message you sent,
+                               shortly after sending it
   help [command]               display help for command
 Error: (outputHelp)
 Code: INVALID_ARG
@@ -2732,7 +2917,7 @@ exports[`parse errors > raft message frobnicate (unknown subcommand) 1`] = `
   "requests": [],
   "stderr": "Error: unknown command 'frobnicate'
 Code: INVALID_ARG
-Next action: Run \`raft message --help\` to list valid subcommands: send, check, read, search, resolve, react, forward, update-card.
+Next action: Run \`raft message --help\` to list valid subcommands: send, check, read, search, resolve, react, forward, update-card, edit, delete.
 ",
   "stdout": "",
 }

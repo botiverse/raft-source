@@ -175,7 +175,7 @@ test("only top-level messages count, and thread or DM deliveries never carry the
   assert.deepEqual((await f.sendTopLevel(9, f.silent.id)).map((entry) => entry.index), [9]);
 });
 
-test("a delivery that @mentions the agent carries no hint; the next one does with its own count", async ({ app }) => {
+test("a delivery that @mentions the agent carries no hint and starts its count again", async ({ app }) => {
   const f = await fixture({ flag: true });
   await f.sendTopLevel(9, f.silent.id);
   const start = f.delivered.length;
@@ -183,8 +183,8 @@ test("a delivery that @mentions the agent carries no hint; the next one does wit
   const mention = f.delivered.slice(start).find((entry) => entry.agentId === f.silent.id)!;
   assert.equal(mention.message.mentioned, true);
   assert.equal(mention.message.attention_hint, undefined);
-  const [next] = await f.sendTopLevel(1, f.silent.id);
-  assert.deepEqual(next?.hint.channel_mute, { count: 11, threshold: 10, threshold_index: 0, next_in: 9 });
+  // Addressed at the 10th: the 10th message after the mention is the first hint, not the next one.
+  assert.deepEqual((await f.sendTopLevel(10, f.silent.id)).map((entry) => entry.index), [10]);
 });
 
 test("a muted member gets no hint; #all is counted like any channel", async ({ app }) => {

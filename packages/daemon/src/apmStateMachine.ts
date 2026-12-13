@@ -859,9 +859,21 @@ export function classifyOpenToolRecovery(
 export function projectRuntimeToolDiagnosticActivity(
   snapshots: readonly RuntimeToolDiagnosticActivityInput[],
   legacyFallback: string,
+  options?: { outstandingToolUses?: number },
 ): string {
   if (snapshots.length === 0) return legacyFallback;
-  return snapshots.map((snapshot) => {
+  // Tool execution observers (e.g. Pi's bash observer) only track wrapped shell
+  // executions. When APM still has open tool calls (subagents, MCP, or custom
+  // tools), a "no pending tool" snapshot from the bash observer must not claim
+  // no pending tool call exists (#proj-runtime:#142).
+  const outstandingToolUses = options?.outstandingToolUses ?? 0;
+  const effectiveSnapshots = outstandingToolUses > 0
+    ? snapshots.filter((snapshot) =>
+      snapshot.classification !== "runtime_inactive_without_pending_tool"
+      && snapshot.classification !== "not_pending")
+    : snapshots;
+  if (effectiveSnapshots.length === 0) return legacyFallback;
+  return effectiveSnapshots.map((snapshot) => {
     switch (snapshot.classification) {
       case "running_with_recent_progress":
         return `Bash tool has been running for ${formatDiagnosticAge(snapshot.toolAgeMs)}; process is alive; progress observed ${formatDiagnosticAge(snapshot.lastProgressAgeMs)} ago.`;

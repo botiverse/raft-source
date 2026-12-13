@@ -17,9 +17,7 @@ import type { MessageUpdatePatch } from "../../store/messageUpdatedApply";
 import { coerceWireMessageSeq } from "../../store/wireMessageSeq";
 import api from "../../api/client";
 import { clearHiddenTarget, readHistoryLimitedError, recordHiddenHistory, recordHiddenTarget, useHiddenTarget } from "../../store/hiddenHistoryStore";
-import { showToast } from "../../components/toastBridge";
-import { captureMessageNotFoundLocation, isReplayedMessageNotFound, reportMessageNotFound } from "../../utils/messageNotFoundTrace";
-import { traceIdFromError } from "../../utils/requestTraceId";
+import { captureMessageNotFoundLocation } from "../../utils/messageNotFoundTrace";
 import type { MessageTimelineHandle, MessageTimelineSource } from "../../components/message/MessageTimeline";
 import { createTimelinePageGuard } from "../../components/message/timelinePageGuard";
 import { useReadReceiptHydrate } from "../../hooks/useReadReceiptHydrate";
@@ -29,6 +27,8 @@ import { createThreadLiveReadBatcher, subscribeThreadLiveReplies } from "./threa
 import { useOpenThreadReadAgain } from "./useOpenThreadReadAgain";
 import { scrollThreadTimelineToTop } from "./threadPanelDom";
 import { useThreadViewSwitch } from "./useThreadViewSwitch";
+import { useTaskSurface } from "./taskSurface";
+import { tellThreadFocusNotFound } from "./threadFocusNotFound";
 
 /**
  * The replies' window: their first load (latest page, or the context of the
@@ -43,6 +43,7 @@ export function useThreadTimeline({
   explicitThreadChannelId,
   resolving,
   resolveFailed,
+  parentChannelId = null,
   parentMessageId,
   parentTaskId,
   focusedMessageId,
@@ -59,6 +60,8 @@ export function useThreadTimeline({
   explicitThreadChannelId?: string | null;
   resolving?: boolean;
   resolveFailed?: boolean;
+  /** The conversation the thread hangs off: a focus that is its own message is no missing reply (#triage:#713). */
+  parentChannelId?: string | null;
   parentMessageId: string | null;
   parentTaskId: string | null;
   focusedMessageId: string | null;
@@ -145,7 +148,7 @@ export function useThreadTimeline({
   // Stryker disable all: thread search/newer refs are unrelated to the forward
   // surface and mutate as equivalent initial UI states in this focused oracle.
   const hasNewerRef = useRef(false);
-  const { persistLiveRead, noteUnseenLiveReply, readAtBottom } = useOpenThreadReadAgain({ threadChannelId, parentMessageId, isNearBottomRef, hasNewerRef });
+  const { persistLiveRead, seesLiveReply, noteUnseenLiveReply, readAtBottom } = useOpenThreadReadAgain({ threadChannelId, parentMessageId, isNearBottomRef, hasNewerRef });
   // Stryker restore all
   // Stryker disable all: unchanged thread summary/latest-load logic falls into
   // the diff hunk after extracting task-metadata merge logic; task #486 coverage
@@ -161,16 +164,17 @@ export function useThreadTimeline({
   useLayoutEffect(() => {
     explicitThreadChannelIdRef.current = explicitThreadChannelId;
   }, [explicitThreadChannelId]);
+  const taskSurface = useTaskSurface();
   const isCurrentThread = useCallback((candidateThreadChannelId: string) => {
     if (explicitThreadChannelId !== undefined) {
       return explicitThreadChannelIdRef.current === candidateThreadChannelId;
     }
-    const state = useThreadStore.getState();
-    return state.openThreadChannelId === candidateThreadChannelId
-      // A task conversation's identity lives in the task dialog's slot, and so
-      // does a message thread opened in the task dialog (no task id).
-      || ((parentTaskId !== null || isTaskModalSurface) && state.taskModal?.threadChannelId === candidateThreadChannelId);
-  }, [explicitThreadChannelId, parentTaskId, isTaskModalSurface]);
+    return useThreadStore.getState().openThreadChannelId === candidateThreadChannelId
+      // A task conversation's identity lives in its task surface (the task
+      // dialog's slot by default), and so does a message thread opened in the
+      // task dialog (no task id).
+      || ((parentTaskId !== null || isTaskModalSurface) && taskSurface.getAnchor()?.threadChannelId === candidateThreadChannelId);
+  }, [explicitThreadChannelId, parentTaskId, isTaskModalSurface, taskSurface]);
 
   const loadLatestThreadMessages = useCallback(async (nextThreadChannelId: string) => {
     const ingressContext = captureReceiverPrivateIngressContext(
@@ -293,6 +297,7 @@ export function useThreadTimeline({
     };
     // A reply that lands in view is read; persist it (debounced) so Activity,
     // which reads the server cursor, agrees with the cleared channel badge.
+    // Not on a hidden task tab: its panel stays mounted at its bottom, unseen.
     const liveRead = createThreadLiveReadBatcher(persistLiveRead);
     const disposeLiveReplies = subscribeThreadLiveReplies({
       socket,
@@ -302,13 +307,16 @@ export function useThreadTimeline({
       getScroll: () => ({ hasNewer: hasNewerRef.current, isNearBottom: isNearBottomRef.current }),
       setMessages,
       bumpNewCount: () => { noteUnseenLiveReply(); setNewMessageCount((c) => c + 1); },
-      onReplyLandedInView: liveRead.add,
+      onReplyLandedInView: (seq) => {
+        if (seesLiveReply()) liveRead.add(seq);
+      },
       onReply: noteOutlineMessage,
     });
 
     // Clear unread count for this thread in the followed threads list only when
-    // this panel's window is actually visible and focused (and not held by Activity).
-    if (!isAutoReadHeld(threadChannelId)) {
+    // this panel's window is actually visible and focused (and not held by Activity),
+    // and its task surface is on screen (a hidden task tab's body is not seen: taskSurface.ts).
+    if (!isAutoReadHeld(threadChannelId) && (taskSurface.isShown?.() ?? true)) {
       if (!isObjectWindow || canAutoMarkDocumentRead(ownerDocument, "thread")) {
         useThreadStore.getState().clearThreadUnread(threadChannelId);
       } else {
@@ -346,25 +354,13 @@ export function useThreadTimeline({
     const fallbackToLatestThreadMessages = (error?: unknown) => {
       // Keeps the focus from waiting on a reply that will never load.
       setFocusTargetMissing(true);
-      // An address the app knows it replayed by itself (reload, restored tab,
-      // desktop resume, Back/Forward, server switch): nobody asked for this
-      // reply just now, so the thread opens at its latest replies without a
-      // word (bug #555). An open it can't tell (`other`) keeps the toast.
-      const replayed = isReplayedMessageNotFound(initialFocusId ?? null, requestLocation);
-      reportMessageNotFound({ surface: "thread_focus", messageId: initialFocusId ?? null, shown: !replayed, prefetched: !!prefetched, location: requestLocation, ...(error !== undefined ? { error } : {}) });
-      const traceId = error !== undefined ? traceIdFromError(error) : null;
-      // Not behind the window (the route says so with history_limited): the
-      // reply is not there, or not for this reader.
-      if (!replayed) {
-        showToast({
-          title: formatMessage({ id: "message.chatPanel.messageNotFound" }),
-          description: formatMessage({ id: "message.chatPanel.messageNotFoundHint" }),
-          type: "warning",
-          ...(traceId ? { data: { traceId } } : {}),
-        });
-      }
       void loadLatestThreadMessages(threadChannelId).catch((error: unknown) => {
         if (!cancelled) endRepliesLoad(error);
+      });
+      tellThreadFocusNotFound({
+        messageId: initialFocusId ?? null, parentChannelId, prefetched: !!prefetched, location: requestLocation, formatMessage,
+        isCurrent: () => !cancelled && isReceiverPrivateIngressContextCurrent(ingressContext),
+        ...(error !== undefined ? { error } : {}),
       });
     };
     // An answer for an earlier viewer or server state (the signed-in user or the
@@ -488,7 +484,7 @@ export function useThreadTimeline({
       // Out of the room, its scope_read events stop: the next open loads read receipts again.
       useReadReceiptStore.getState().forgetScopeFreshness(threadChannelId);
     };
-  }, [threadChannelId, parentMessageId, ownerDocument, isObjectWindow, coerceThreadIngress, focusedMessageId, formatMessage, loadLatestThreadMessages, resetPageGuards, persistLiveRead, noteUnseenLiveReply, setMessages]);
+  }, [threadChannelId, parentChannelId, parentMessageId, ownerDocument, isObjectWindow, coerceThreadIngress, focusedMessageId, formatMessage, loadLatestThreadMessages, resetPageGuards, persistLiveRead, seesLiveReply, noteUnseenLiveReply, setMessages, taskSurface]);
   // Effect deps stay narrow on purpose: the focused id is captured at thread-open
   // time and clearing it later must not restart the loader. useEffectEvent gives the effect
   // the latest closure without widening the dep list.

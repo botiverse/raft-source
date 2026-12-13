@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { cliError } from "../../core/errors";
+import { exceptionText, oneLineValue, outside, outsidePath } from "../../core/outsideText";
 
 export interface PreparedPrivateSecretSink {
   filePath: string;
@@ -32,7 +33,7 @@ function pathMatchesSink(sink: PreparedPrivateSecretSink): boolean {
 function assertSinkPathIdentity(sink: PreparedPrivateSecretSink): void {
   if (!pathMatchesSink(sink)) {
     throw new PrivateSecretSinkPathChangedError(
-      `private secret sink path changed after creation: ${sink.filePath}`,
+      `private secret sink path changed after creation: ${oneLineValue(sink.filePath)}`,
     );
   }
 }
@@ -80,7 +81,7 @@ export function preparePrivateSecretSink(
       : "; an empty private artifact may remain, so inspect and remove it before retrying";
     throw cliError(
       "LOCAL_WRITE_FAILED",
-      `could not prepare a new private secret sink at ${filePath}: ${error instanceof Error ? error.message : String(error)}${retention}`,
+      outside`could not prepare a new private secret sink at ${outsidePath(filePath)}: ${exceptionText(error)}${retention}`,
       { cause: error, faultDomain: "file_write:prepare" },
     );
   }
@@ -108,7 +109,7 @@ export function writePrivateSecretSink(
       "LOCAL_WRITE_FAILED",
       pathChanged
         ? `the app secret was rotated, but the agent-selected private sink path changed before commit; no pathname cleanup was attempted and a sensitive private artifact may remain`
-        : `the app secret was rotated but the local write or commit failed; no pathname cleanup was attempted and a sensitive private artifact may remain at ${sink.filePath}`,
+        : outside`the app secret was rotated but the local write or commit failed; no pathname cleanup was attempted and a sensitive private artifact may remain at ${outsidePath(sink.filePath)}`,
       { cause: error, faultDomain: "file_write:commit" },
     );
   }

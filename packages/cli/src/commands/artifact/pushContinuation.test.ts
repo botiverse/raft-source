@@ -234,6 +234,8 @@ test("on: UNSEEN_CHANGES asks (exit 10) with the hold's comments; c pushes the s
     `     cont ${id} a`,
     "  c) Push as is",
     `     cont ${id} c`,
+    // The reaction that fits neither option (change the files, push again) is named: leave the question.
+    "To change your files first, don't answer: nothing was pushed, and your next `raft artifact push` starts fresh.",
     "",
   ].join("\n"));
   assert.equal(server.pushes.length, 1);
@@ -244,7 +246,7 @@ test("on: UNSEEN_CHANGES asks (exit 10) with the hold's comments; c pushes the s
 
   const done = await cont(server, id, "c");
   assert.equal(done.exitCode, 0, done.stderr);
-  assert.ok(done.stdout.startsWith('Pushed v13 of "Proto" (pt_abc)'), done.stdout);
+  assert.ok(done.stdout.startsWith("Pushed v13 of pt_abc: changed index.html.\n  │ Proto\n"), done.stdout);
   assert.equal(server.pushes.length, 2);
   assert.deepEqual(server.pushes[1], server.pushes[0], "the identical request");
   assert.ok(!("seen" in (server.pushes[1] as object)), "no `seen`: the Server's read position is the gate");
@@ -274,7 +276,7 @@ test("on: a comment that arrives after the question holds \"push as is\" again (
 
   const done = await cont(server, again, "c");
   assert.equal(done.exitCode, 0, done.stderr);
-  assert.ok(done.stdout.startsWith('Pushed v13 of "Proto" (pt_abc)'), done.stdout);
+  assert.ok(done.stdout.startsWith("Pushed v13 of pt_abc: changed index.html.\n  │ Proto\n"), done.stdout);
   assert.equal(server.pushes.length, 3);
 });
 
@@ -299,9 +301,10 @@ test("on: SETTLED alone asks; a pushes nothing", async () => {
   const run = await runRaft(PUSH(), server);
   const id = continuationIdOf(run);
   assert.ok(run.stdout.startsWith('Held — not pushed. "Proto" was settled by @Ana on 2026-11-20 at v12. Pushing makes v13 and takes it back to Working.\nAnswer with one of these'), run.stdout);
+  assert.ok(run.stdout.endsWith("\nTo change your files first, don't answer: nothing was pushed, and your next `raft artifact push` starts fresh.\n"), run.stdout);
   const none = await cont(server, id, "a");
   assert.equal(none.exitCode, 0, none.stderr);
-  assert.equal(none.stdout, "Not pushed.\n");
+  assert.equal(none.stdout, "Not pushed: the artifact is unchanged.\n");
   assert.equal(server.pushes.length, 1);
   assert.equal(baseOf(), 12);
 });
@@ -350,11 +353,16 @@ test("on: a new artifact with no page asks instead of holding once; a prints the
   const id = continuationIdOf(run);
   assert.equal(run.stdout, [
     "Held — not pushed. Send report.pdf as an attachment instead. An artifact keeps versions, takes comments and holds several files together, and it costs more to make and to keep up; a finished file that won't be revised needs none of that.",
+    // The attachment commands the question tells the agent to run are in the ask, not only after answer a.
+    "  Upload it:",
+    `    raft attachment upload --path ${report}/report.pdf --target "#proj-workspace"`,
+    '  then send your message with the id it prints: raft message send --target "#proj-workspace" --attachment-id <id>',
     `Answer with one of these (continuation ${id}, expires at 10:10 UTC):`,
     "  a) Don't push",
     `     cont ${id} a`,
     "  c) Push it anyway",
     `     cont ${id} c`,
+    "If you run those instead, this question needs no answer: nothing was pushed.",
     "",
   ].join("\n"));
   assert.equal(server.pushes.length, 0, "nothing sent before the question");
@@ -362,7 +370,7 @@ test("on: a new artifact with no page asks instead of holding once; a prints the
   const none = await cont(server, id, "a");
   assert.equal(none.exitCode, 0, none.stderr);
   assert.equal(none.stdout, [
-    "Not pushed. Instead:",
+    "Not pushed: the artifact is unchanged. Instead:",
     "Upload it:",
     `  raft attachment upload --path ${report}/report.pdf --target "#proj-workspace"`,
     'then send your message with the id it prints: raft message send --target "#proj-workspace" --attachment-id <id>',
@@ -374,7 +382,7 @@ test("on: a new artifact with no page asks instead of holding once; a prints the
   const asked = continuationIdOf(await runRaft(argv, server));
   const done = await cont(server, asked, "c");
   assert.equal(done.exitCode, 0, done.stderr);
-  assert.ok(done.stdout.startsWith('Pushed v13 of "Proto" (pt_abc)'), done.stdout);
+  assert.ok(done.stdout.startsWith("Pushed v13 of pt_abc: changed index.html.\n  │ Proto\n"), done.stdout);
   assert.equal(server.pushes.length, 1);
   assert.equal((server.pushes[0] as { target?: string }).target, "#proj-workspace");
   assert.ok(fs.existsSync(path.join(report, ".raft-artifact.json")), "the directory now holds the artifact");

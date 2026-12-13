@@ -1,0 +1,87 @@
+{
+  "formatVersion": 1,
+  "id": "pull_excludes_keeps_joint_and_object_rows",
+  "rule": "sync_inbox_pull",
+  "title": "excludes [joint, object]: the pull says nothing about those rows, so they stay as the list read them, past the history cutoff too",
+  "why": "An answer speaks only for the rows it covers (#raft-architecture:#66). Joint and object rows stay list-read exceptions (Tenny 1577829c): the client keeps them from its list reads (activity:changed for objects, the joint triggers), and nothing in a pull removes them.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows.excludes on ok) and services/syncInboxRows.ts (no v2 change names a joint row; object rows are never sync rows); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "j",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "500",
+          "kind": "joint"
+        },
+        {
+          "id": "o",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": null,
+          "kind": "object"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok",
+        "excludes": [
+          "joint",
+          "object"
+        ]
+      },
+      "changes": [],
+      "historyCutoff": "2026-12-01T11:00:00.000Z"
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "rows": [
+        {
+          "id": "j",
+          "position": "500"
+        },
+        {
+          "id": "o",
+          "position": null
+        }
+      ],
+      "excludes": [
+        "joint",
+        "object"
+      ]
+    }
+  }
+}

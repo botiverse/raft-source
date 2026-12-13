@@ -2,13 +2,14 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { useShallow } from "zustand/react/shallow";
-import { Button, Popover, PopoverContent, PopoverTrigger, Spinner, Text, TextLink, Tooltip, TooltipContent, TooltipTrigger, messageCard, toast } from "@botiverse/raft-ui";
+import { Button, Popover, PopoverContent, PopoverTrigger, Spinner, Text, Tooltip, TooltipContent, TooltipTrigger, messageCard, toast } from "@botiverse/raft-ui";
 import { clearClockTimeout, currentTimeMs, setClockTimeout } from "@botiverse/raft-shared";
 import type { MessageCard, MessageCardActingButton } from "@botiverse/raft-shared";
 import { useAuthStore } from "../../store/authStore";
 import { linkPreviewAppKey, linkPreviewViewerKey, useLinkPreviewConsentStore } from "../../store/linkPreviewConsentStore";
 import type { LinkPreviewApp } from "../../store/linkPreviewConsentStore";
 import { useServerStore } from "../../store/serverStore";
+import { NameTruncatingLabel } from "../ui/NameTruncatingLabel";
 import { LinkCardConfirmDialog } from "./LinkCardActions";
 import { linkCardViewKey, pressLinkCardButton, useLinkCardActionStore } from "./linkCardExecute";
 import type { LinkCardButton } from "./linkCardExecute";
@@ -156,7 +157,7 @@ export function MessageCardActingButtons({ acting, buttons, read, link }: {
   return (
     <div ref={row} className={actionRow({ className: "min-w-0" })} data-message-card-buttons="" data-message-card-actions={status ?? states[0]?.kind} aria-busy={pending || undefined}>
       {status ? (
-        <Text.Sans id={statusId} role="status" size="small" variant="note" className="flex min-w-0 flex-wrap items-center gap-x-1.5" data-message-card-action-status={status}>
+        <Text.Sans id={statusId} role="status" size="small" variant="note" className={`flex min-w-0 flex-wrap items-center gap-y-1 ${status === "declined" ? "gap-x-2" : "gap-x-1.5"}`} data-message-card-action-status={status}>
           {status === "pending" ? <Spinner size="xs" aria-hidden="true" /> : null}
           <span className="min-w-0 break-words">
             {status === "holding" ? formatMessage({ id: "message.appLink.action.holding" }) : status === "pending" ? formatMessage({ id: "message.appLink.action.working" }) : reasonText}
@@ -200,14 +201,40 @@ function promptState(status: string | undefined): LinkPreviewPromptState {
   return status === "allowing" || status === "declining" || status === "failed" ? status : "idle";
 }
 
-/** "Allow {App}" after the declined reason: the call Settings › Applications makes for a declined App, which lifts the decline (RFC 086 §4.2). */
+/**
+ * "Allow {App}" after the declined reason, an action on that state: an outline
+ * Button (DS: a text link only inside a sentence) making the call Settings ›
+ * Applications makes for a declined App, which lifts the decline (RFC 086
+ * §4.2). At most the card's width, only the App's name gives up width
+ * (NameTruncatingLabel); the full label is its tooltip and its accessible name.
+ */
 function DeclinedAllow({ app, busy, onAllow }: { app: LinkPreviewApp; busy: boolean; onAllow: (app: LinkPreviewApp) => void }) {
   const { formatMessage } = useIntl();
   const allow = useCallback(() => onAllow(app), [app, onAllow]);
+  const messageId = "message.messageCard.action.allowApp";
+  const label = formatMessage({ id: messageId }, { app: app.name });
+  const parts = formatMessage({ id: messageId }, { app: <span className="min-w-0 truncate" data-message-card-action-allow-name="">{app.name}</span> });
   return (
-    <TextLink onClick={allow} disabled={busy} data-message-card-action-allow={app.id}>
-      {formatMessage({ id: "message.messageCard.action.allowApp" }, { app: app.name })}
-    </TextLink>
+    <Tooltip>
+      <TooltipTrigger
+        render={(
+          <Button
+            variant="outline"
+            size="sm"
+            type="button"
+            className="min-w-0 max-w-full"
+            aria-label={label}
+            disabled={busy}
+            focusableWhenDisabled
+            onClick={allow}
+            data-message-card-action-allow={app.id}
+          />
+        )}
+      >
+        <NameTruncatingLabel parts={parts} />
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
   );
 }
 

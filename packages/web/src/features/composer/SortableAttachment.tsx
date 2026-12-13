@@ -19,6 +19,7 @@ export function SortableAttachment({
   attachmentId,
   failedReason,
   onRemove,
+  onRecheck,
   onPreview,
   onPreviewError,
 }: {
@@ -32,6 +33,8 @@ export function SortableAttachment({
   /** Why a failed file isn't attached: the short line on its cover and the whole reason. */
   failedReason?: { label: string; detail: string };
   onRemove: (pendingId: string) => void;
+  /** Check a file whose ceiling couldn't be checked again. */
+  onRecheck?: (pendingId: string, retryHadFocus: boolean) => void;
   onPreview?: (attachmentId: string) => void;
   onPreviewError: (pendingId: string, src: string) => void;
 }) {
@@ -56,6 +59,7 @@ export function SortableAttachment({
         failedDetail={failedReason?.detail}
         listeners={listeners}
         onRemove={onRemove}
+        onRecheck={onRecheck}
         onPreview={onPreview}
         onPreviewError={onPreviewError}
       />

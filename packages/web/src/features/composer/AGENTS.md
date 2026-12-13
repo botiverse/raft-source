@@ -32,7 +32,7 @@ comments and the forward dialog. One component per file, named exports.
   copy in `packages/visual-testing/tests/composerLiveMarkdown.spec.ts`. To try
   it locally, allow it for your server:
   `INSERT INTO feature_flags (key, description, randomization_unit, default_enabled, salt) VALUES ('composer_live_markdown_v0', 'Composer live Markdown', 'server', false, 'composer_live_markdown_v0') ON CONFLICT (key) DO NOTHING;`
-  `INSERT INTO feature_flag_rules (flag_key, stage, decision, values) VALUES ('composer_live_markdown_v0', 'server', 'allow', '["<server id>"]'::jsonb);`
+  `INSERT INTO feature_flag_rules (id, flag_key, stage, decision, values) VALUES (gen_random_uuid(), 'composer_live_markdown_v0', 'server', 'allow', '["<server id>"]'::jsonb);`
 - Shared here:
   - `draftPendingFilesCache.ts`: attachments and failed-send mentions kept per
     channel draft across remounts, cleared when the signed-in user changes
@@ -41,8 +41,14 @@ comments and the forward dialog. One component per file, named exports.
     reach anyone, and the failed-send draft helpers.
   - `echoedSend.ts`: a send that rejects after its socket echo (same
     `randomId`) landed counts as sent, no draft restore (#triage:#482).
-  - `pendingFilePreview.ts`, `composerTypes.ts` (`PendingFile`,
-    `ComposerReference`), `composerPointerHandlers.ts`, `useTouchSend.ts`
+  - `useAttachmentSelectionValidation.ts`: picked files checked against the
+    server's upload ceiling (`GET /attachments/upload-capabilities`) in
+    selection order; a file whose ceiling couldn't be checked ("Not checked")
+    is checked again by Retry on its chip (like a fresh pick) or, all of them
+    in one batch, when the browser comes back online: silently, only what
+    attaches changes; the rest stay "Not checked" with Retry.
+  - `pendingFilePreview.ts`, `composerTypes.ts` (`PendingFile`),
+    `composerPointerHandlers.ts`, `useTouchSend.ts`
     (a finger's tap on Send submits on touchend, keeping focus).
   - `composerSendKey.ts`: how the box sends, the account's choice
     (`user.composerSendKey`, #triage:#210): `composerEnterAction` is the one
@@ -55,15 +61,29 @@ comments and the forward dialog. One component per file, named exports.
     `ComposerFormatBar.tsx` (the expanded top row: Markdown tools, Collapse) and
     `composerMarkdown.ts` (what each tool writes). Expanded, Enter is a new
     line and ⌘/Ctrl+Enter sends for every account.
-  - Voice dictation (`voice_dictation_v1`, #raft-feature-flag:#24):
+    `composerFormatShortcuts.ts`: the inline tools on the keyboard in both
+    fields, expanded or not (⌘B, ⌘I, ⌘⇧X, ⌘E, ⌘⇧U; not ⌘K, search's),
+    registry commands (`format-*`) called from MessageInput's keydown.
+    `composerFormatToggle.ts`: the inline tools (bar and keys, both fields)
+    toggle (Kirby): off where the text has the format, on and merged where it
+    has not, read from the renderer's parse (liveMarkdownSpans); its header
+    has the rules. `useComposerActiveFormats.ts`: the bar's pressed state.
+  - Voice dictation (`voice_dictation_v1`, #raft-feature-flag:#24, #wg-live:#50):
     `voiceDictationGate.ts` (flag + non-guest + capability gate),
-    `voiceDictationMic.ts` / `voiceDictationPcmMath.ts` /
-    `workers/voiceDictationPcm.worklet.ts` (same-origin 16 kHz PCM16 capture),
-    `voiceDictationText.ts` (streaming partial/final/refined insertion, IME
-    safety, one Undo per session start → stop), `voiceDictationDirectTransport.ts`
-    (direct permit + `wss://` stream with `refine: "both"` + 30 s renewal), `voiceDictationGesture.ts` (dual-mode
-    short-tap toggle + hold-to-talk), `voiceDictationController.ts` /
-    `voiceDictationRuntime.ts` / `useComposerVoiceDictation.ts`,
+    `voiceDictationMicPreferences.ts` (local-only preferred microphone storage,
+    `deviceId` rotation recovery by `groupId+label`/unique `label`, and
+    permission-restrained enumeration shared with Settings › Voice dictation),
+    `voiceDictationUsageMarker.ts` (local-only non-PII `raft:voice-dictation:used:v1`
+    marker gating idle reusable-permit prewarm so never-used pages warm only on
+    mic hover/focus/press, #wg-live:#69),
+    `voiceDictationEngine.ts` (lazy-loaded engine chunk wrapping
+    `@holtjs/live/dictation` + same-origin `@holtjs/live/dictation-worklet?url`),
+    `voiceDictationDirectPermit.ts` (thin Raft permit adapter for `mode: "ws"`
+    and `mode: "http"`), `voiceDictationText.ts` (streaming partial/final/refined
+    insertion, IME safety, exact-span HTTP fallback backfill, one Undo per
+    session start → stop), `voiceDictationGesture.ts` (dual-mode short-tap toggle
+    + hold-to-talk), `voiceDictationController.ts` / `voiceDictationSdkBridge.ts`
+    / `voiceDictationRuntime.ts` / `useComposerVoiceDictation.ts`,
     `voiceDictationPresentation.ts`, `ComposerVoiceDictationControls.tsx`, and
     `ComposerVoiceDictationNotice.tsx`.
     `voiceDictation.ts` is its public entry for a web app (`src/apps/*`, the
@@ -77,5 +97,5 @@ comments and the forward dialog. One component per file, named exports.
 - `MessageInput.tsx` is still one 2.6k-line component (module-shape baseline);
   splitting it is its own task, not a move.
 - Tests live in `packages/web/tests/` (`messageInput*`, `composer*`,
-  `assistantContextChip`, `senderNameMentionInsert`). Run named files with
+  `senderNameMentionInsert`). Run named files with
   `pnpm --filter @botiverse/raft-web test:dom <files>`.

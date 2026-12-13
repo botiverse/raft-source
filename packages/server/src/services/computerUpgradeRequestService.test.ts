@@ -273,6 +273,8 @@ test("upgradeRequestReasonCode maps every stored reason to a fixed code (#proj-o
     ["candidate_check_failed: Some future wording", "candidate_check_failed"],
     // raft-computer-installer#85.
     ["download_stalled: The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.", "download_stalled"],
+    // #proj-raft-computer:#151: a download that failed after the installer's retries.
+    ["download_failed: Could not download Raft Computer from hands.build: the connection was too slow to finish the download in time. Nothing was changed.", "download_failed"],
     // #140: the installer's disk_full code, and the Computer's own refusal before spawning.
     ["disk_full: UPGRADE_INSTALLER_FAILED: This computer is out of disk space. Free up some space, then try again. Nothing was changed.", "disk_full"],
     [`disk_full: ${formatComputerUpgradeDiskFullReason({ neededBytes: 800_000_000, freeBytes: 300_000_000 })}`, "disk_full"],
@@ -830,6 +832,8 @@ test("upgradeAutoRetryFailureCode: only the allow-listed download-step codes qua
     [{ via: "upgrade_done", code: "upgrade_installer_failed", reason: "UPGRADE_INSTALLER_FAILED: The requested Raft Computer release could not be resolved.", installer: { installerOutcome: "failed", installerCode: "release_resolution_failed" } }, "release_resolution_failed"],
     // raft-computer-installer#85: a stalled artifact download, its own receipt code.
     [{ via: "upgrade_done", code: "upgrade_installer_failed", reason: "UPGRADE_INSTALLER_FAILED: The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.", installer: { installerOutcome: "failed", installerCode: "download_stalled" } }, "download_stalled"],
+    // #proj-raft-computer:#151: an artifact download that failed after the installer's own retries.
+    [{ via: "upgrade_done", code: "upgrade_installer_failed", reason: "UPGRADE_INSTALLER_FAILED: Could not download Raft Computer from hands.build: the download timed out. Nothing was changed.", installer: { installerOutcome: "failed", installerCode: "download_failed" } }, "download_failed"],
   ];
   for (const [input, code] of qualifying) assert.equal(upgradeAutoRetryFailureCode(input), code, JSON.stringify(input));
   assert.deepEqual(new Set(qualifying.map(([, code]) => code)), new Set(UPGRADE_AUTO_RETRY_FAILURE_CODES));
@@ -892,6 +896,15 @@ test("upgradeAutoRetryFailureCode: the installer's fixed fields decide when pres
   }
   // An older Computer relays only the text: not retried, as before.
   assert.equal(upgradeAutoRetryFailureCode({ ...relayed(stalled), installer: null }), null);
+  // #proj-raft-computer:#151: a download that failed after the installer's own retries, with or without the engine's diagnostic.
+  const downloadFailed = "Could not download Raft Computer from hands.build: the download timed out. Nothing was changed.";
+  for (const installer of [
+    { installerOutcome: "failed", installerCode: "download_failed", installerDiagnosticCode: "DOWNLOAD_FAILED" },
+    { installerOutcome: "failed", installerCode: "download_failed" },
+  ] as const) {
+    assert.equal(upgradeAutoRetryFailureCode({ ...relayed(downloadFailed), installer }), "download_failed", JSON.stringify(installer));
+    assert.equal(upgradeAutoRetryFailureCode({ via: "receipt", outcome: "failed", reason: downloadFailed, installer }), "download_failed", JSON.stringify(installer));
+  }
 
   const none: Array<ComputerUpgradeInstallerReport> = [
     // Not `failed`: a rolled_back / held / unresolved receipt, whatever the codes.
@@ -1110,6 +1123,8 @@ test("ready receipt with the installer's code: the fields decide; without a code
     // raft-computer-installer#85: a stalled download, with or without the engine's diagnostic.
     { receipt: { targetVersion: "1.0.60", outcome: "failed", reason: "The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.", code: "download_stalled", diagnosticCode: "DOWNLOAD_FAILED" }, expect: "download_stalled" },
     { receipt: { targetVersion: "1.0.60", outcome: "failed", reason: "The Raft Computer download stopped receiving data. Check this computer's internet connection and try again.", code: "download_stalled" }, expect: "download_stalled" },
+    // #proj-raft-computer:#151: a download that failed after the installer's retries.
+    { receipt: { targetVersion: "1.0.60", outcome: "failed", reason: "Could not download Raft Computer from hands.build: the download timed out. Nothing was changed.", code: "download_failed", diagnosticCode: "DOWNLOAD_FAILED" }, expect: "download_failed" },
     // The code decides over a text that would have matched.
     { receipt: { targetVersion: "1.0.60", outcome: "failed", reason: "DOWNLOAD_FAILED: idle timeout", code: "install_failed" }, expect: null },
     { receipt: { targetVersion: "1.0.60", outcome: "rolled_back", reason: "DOWNLOAD_FAILED: idle timeout", code: "candidate_start_failed" }, expect: null },

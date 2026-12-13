@@ -97,8 +97,6 @@ export default function ShellSidebarColumn({
       className={ownBorder ? `${className} border-r border-line-seam` : className}
       style={inline ? undefined : { width: renderedWidth }}
       data-testid="shell-sidebar-column"
-      // An edge the assistant's otter can be dragged to (assistantOtterDock.ts).
-      data-otter-dock={column}
     >
       {children}
       {inline ? null : <ColumnResizeHandle column={column} edge="right" visibleFrom="md" maxWidth={shareCap} snap={snap} ownBorder={ownBorder} />}

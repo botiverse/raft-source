@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { MCP_MODEL_ACCOUNT_PARAM } from "../../components/settings/mcpApps/accountModel/mcpAccountModelView";
 import { APPS_SCOPE_PARAM } from "./appsScope";
 import { isMcpAppTab } from "./mcpAppTabs";
 import type { McpAppTab } from "./mcpAppTabs";
@@ -126,6 +127,8 @@ export function useAppDetailAddress() {
     if (!appDetailTargetOf(search, state)) return;
     const params = new URLSearchParams(search);
     for (const param of DETAIL_PARAMS) params.delete(param);
+    // The account row an Agent's 「›」 pointed at belongs to the details it opened.
+    params.delete(MCP_MODEL_ACCOUNT_PARAM);
     write(params, withEntry(state, null), true);
   }, [search, state, write]);
 

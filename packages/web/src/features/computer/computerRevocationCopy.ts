@@ -5,7 +5,7 @@ import type { IntlShape } from "react-intl";
 // (#603): when, and why, with the names the server sent this viewer
 // (`machine.revocation`; it leaves out the ones the viewer may not see).
 
-/** "Disconnected on Nov 20, 2026". */
+/** "Removed from server on Nov 20, 2026". */
 export function computerRevokedTitle(intl: Pick<IntlShape, "formatMessage" | "formatDate">, revocation: ComputerRevocation): string {
   const date = intl.formatDate(revocation.at, { year: "numeric", month: "short", day: "numeric" });
   return intl.formatMessage({ id: "machine.revoked.title" }, { date });

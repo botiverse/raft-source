@@ -58,10 +58,10 @@ test("the same price: moved now, nothing charged or credited (1 person, 6 agents
   });
 });
 
-test("cheaper monthly: moved now, Stripe credits the rest of the month (1 person, 15 agents: $30 -> $20)", () => {
+test("cheaper monthly: moved now without proration, the rest of the month's difference refunded (1 person, 15 agents: $30 -> $20, 18 of 31 days left: $5.81)", () => {
   const decision = decideProPricingCutover(sub({ seatQuantity: 3, people: 1 }), PRICES, OPTIONS);
   assert.equal(decision.kind, "move");
-  assert.deepEqual(decision.kind === "move" && [decision.change, decision.proration, decision.refundCents, decision.currentCents, decision.newCents], ["down", "create_prorations", 0, 3000, 2000]);
+  assert.deepEqual(decision.kind === "move" && [decision.change, decision.proration, decision.refundCents, decision.currentCents, decision.newCents], ["down", "none", 581, 3000, 2000]);
 });
 
 test("cheaper annual: moved now without proration, the rest of the year's difference refunded ($422.40 -> $211.20, 77 days left: $44.55)", () => {
@@ -156,6 +156,34 @@ test("with the notified list, a dearer subscription not on it is not_notified an
   assert.equal(decideProPricingCutover(sub({ seatQuantity: 6, people: 5 }), PRICES, OPTIONS).kind, "move");
 });
 
+test("set to end at period end and cheaper: moved and refunded like any cheaper one, marked ending; the same or dearer, or with anything else on it, left for a person", () => {
+  // As Stripe reports it: `cancel_at_period_end` comes with `cancel_at` set to the period end (cindyz 11-30, card c9b1c5c1).
+  const ending = { cancelAtPeriodEnd: true, cancelAt: true };
+  const annual = { interval: "annual" as const, priceId: "price_seat_annual", unitAmountCents: 10560, periodStart: new Date("2026-03-01T00:00:00Z"), periodEnd: new Date("2027-03-01T00:00:00Z") };
+  assert.deepEqual(decideProPricingCutover(sub({ ...ending, ...annual, seatQuantity: 4, people: 1 }), PRICES, OPTIONS), {
+    kind: "move", change: "down", proration: "none", refundCents: 4455, itemId: "si_1", newPriceId: "price_person_annual", newQuantity: 1, currentCents: 42240, newCents: 21120, held: false, ending: true,
+  });
+  const monthly = decideProPricingCutover(sub({ cancelAtPeriodEnd: true, seatQuantity: 3, people: 1 }), PRICES, OPTIONS);
+  assert.deepEqual(monthly.kind === "move" && [monthly.change, monthly.refundCents, monthly.ending], ["down", 581, true]);
+  // Annual still waits for --include-annual.
+  const held = decideProPricingCutover(sub({ ...ending, ...annual, seatQuantity: 4, people: 1 }), PRICES, { ...OPTIONS, includeAnnual: false });
+  assert.deepEqual(held.kind === "move" && [held.held, held.ending], [true, true]);
+  const reasons = (input: Partial<CutoverSubscription>) => {
+    const decision = decideProPricingCutover(sub(input), PRICES, OPTIONS);
+    return decision.kind === "manual" ? decision.reasons : decision.kind;
+  };
+  assert.deepEqual(reasons({ ...ending, seatQuantity: 2, people: 1 }), ["cancel_at_period_end", "cancel_at"], "the same");
+  assert.deepEqual(reasons({ ...ending, seatQuantity: 6, people: 5 }), ["cancel_at_period_end", "cancel_at"], "dearer");
+  const notified = decideProPricingCutover(sub({ ...ending, seatQuantity: 6, people: 5 }), PRICES, { ...OPTIONS, notified: new Set(["sub_1"]) });
+  assert.deepEqual(notified.kind === "manual" && notified.reasons, ["cancel_at_period_end", "cancel_at"], "dearer, even notified");
+  assert.deepEqual(reasons({ ...ending, seatQuantity: 3, people: 1, hasDiscount: true }), ["cancel_at_period_end", "cancel_at", "discount"]);
+  assert.deepEqual(reasons({ ...ending, seatQuantity: 3, people: 1, status: "past_due" }), ["past_due", "cancel_at_period_end", "cancel_at"], "a payment being retried was promised no refund");
+  assert.deepEqual(reasons({ cancelAt: true, seatQuantity: 3, people: 1 }), ["cancel_at"], "a cancel on a chosen date");
+  // Not set to end: no `ending` on the move.
+  const plain = decideProPricingCutover(sub({ seatQuantity: 3, people: 1 }), PRICES, OPTIONS);
+  assert.equal(plain.kind === "move" && "ending" in plain, false);
+});
+
 test("a manual decision lists every reason, in order, so a cancelling or retrying one never hides a discount or tax", () => {
   const reasons = (input: Partial<CutoverSubscription>) => {
     const decision = decideProPricingCutover(sub(input), PRICES, OPTIONS);
@@ -216,6 +244,9 @@ test("the apply run moves only what the approved dry run listed, as it listed it
   assert.equal(matchesApprovedRow(approved, row({ ...move, newPriceId: "price_other" })), false);
   assert.equal(matchesApprovedRow(approved, row({ ...move, proration: "create_prorations" })), false);
   assert.equal(matchesApprovedRow(approved, row({ ...move, refundCents: 0 })), false);
+  assert.equal(matchesApprovedRow(approved, row({ ...move, ending: true })), false, "set to end since the dry run");
+  assert.equal(matchesApprovedRow(row({ ...move, ending: true }), row(move)), false, "no longer set to end since the dry run");
+  assert.equal(matchesApprovedRow(row({ ...move, ending: true }), row({ ...move, ending: true, refundCents: 4400 })), true);
   assert.equal(matchesApprovedRow(undefined, row(move)), false, "not in the dry run");
   assert.equal(matchesApprovedRow(row({ kind: "wait", renewsAt: new Date(), currentCents: 1, newCents: 2 }), row(move)), false);
   assert.equal(matchesApprovedRow(row({ kind: "finish_refund", refundCents: 4455 }), row({ kind: "finish_refund", refundCents: 4455 })), true);

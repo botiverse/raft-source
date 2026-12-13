@@ -178,6 +178,10 @@ model-provider dialogs. One component per file, named exports.
   command ran more than once) drops any approve on screen, says so
   (`machine.add.pairing.conflict`) and shows a new command; expired or voided
   is replaced quietly; a failed create is today's command without `--pair`.
+  `already_attached` (#171: the command ran on a machine already attached to
+  this server, whose own key told the server; `computer_pairing:already_attached`
+  or the status read) ends the wait: "Already connected" with the machine's
+  name and Done (to its page), nothing to approve.
   Tests: `tests/computerAddPairing.behavior.test.tsx`.
 - Shared here: `machineDetailClassNames.ts`, `machineDetailTypes.ts`,
   `computersRackLayout.ts` (the rack's column widths), `computersRackTypes.ts`,

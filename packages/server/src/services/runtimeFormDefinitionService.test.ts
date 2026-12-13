@@ -313,7 +313,8 @@ test("protocol v2 form values point at the offending field", () => {
   assert.deepEqual(issue("builtin", { providerId: "deepseek", apiKey: "k", model: "m", envVars: { A: 1 } }), { code: "invalid_string_map", pointer: "/formValues/envVars" });
   assert.deepEqual(issue("kimi-sdk", {}), { code: "model_required", pointer: "/formValues/model" });
   assert.deepEqual(issue("codex", {}), { code: "model_required", pointer: "/formValues/model" });
-  assert.deepEqual(issue("pi", {}), { code: "select_valid_provider", pointer: "/formValues/provider" });
+  assert.deepEqual(issue("pi", {}), { code: "model_required", pointer: "/formValues/model" });
+  assert.deepEqual(issue("pi-sdk", {}), { code: "select_valid_provider", pointer: "/formValues/provider" });
   // Every catalog runtime has a v2 form since batch 4: an unknown id stands for "no v2 form".
   assert.deepEqual(issue("not-a-runtime", {}), { code: "unknown_form_runtime", pointer: "/formDefinitionRef/runtimeId" });
   assert.deepEqual(issue("builtin", null), { code: "form_values_required", pointer: "/formValues" });

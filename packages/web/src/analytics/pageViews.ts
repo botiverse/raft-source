@@ -53,7 +53,6 @@ const ROUTE_BY_SEGMENT: Readonly<Record<string, PageRoute>> = {
   artifacts: "artifacts",
   settings: "settings",
   "release-notes": "release_notes",
-  assistant: "assistant",
 };
 
 export function pageRouteFor(pathname: string): { route: PageRoute; settingsTab?: SettingsTab } | null {

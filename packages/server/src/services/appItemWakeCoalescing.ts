@@ -63,7 +63,8 @@ export async function inboxOnlyDeliveryUnavailable(
   objectRef: string | null,
   now: Date = new Date(),
 ): Promise<InboxOnlyDeliveryUnavailable | null> {
-  if (!await inboxItemsEnabled(serverId)) return "server";
+  // Decides whether an agent is woken: the flag uncached (an executor), as before the flag cache.
+  if (!await inboxItemsEnabled(serverId, getDb())) return "server";
   const launch = inboxItemsLaunch();
   if (!launch || appEventInboxItemTarget({ createdAt: now, systemApp: null, objectRef }, appKey, launch) === null) return "server";
   const cli = await agentCliInboxItemsState(agentId);
@@ -110,7 +111,8 @@ export async function coalesceWakeIntoUnreadItem(
   appKey: string,
   options: { now?: Date; executor?: DatabaseExecutor } = {},
 ): Promise<boolean> {
-  if (!await inboxItemsEnabled(event.serverId)) return false;
+  // Decides whether a wake is swallowed (and writes so): the flag uncached, in the caller's transaction when it has one.
+  if (!await inboxItemsEnabled(event.serverId, options.executor ?? getDb())) return false;
   const launch = inboxItemsLaunch();
   if (!launch || appEventInboxItemTarget(event, appKey, launch) === null) return false;
   const db = options.executor ?? getDb();

@@ -10,9 +10,10 @@ import { getDb } from "../db/index";
 import { managedMcpCredentials, managedMcpServers, mcpAppTemplates, users } from "../db/schema";
 import { addMember, createServer } from "./serverService";
 import { encryptManagedMcpHeaders } from "./managedMcpCredentialService";
-import { clearMcpAppLogo, createMcpApp, getMcpAppView, listMcpApps, refreshMcpApp, updateMcpApp } from "./managedMcpAppService";
+import { applyMcpAppServerIcon, clearMcpAppLogo, createMcpApp, getMcpAppView, listMcpApps, refreshMcpApp, updateMcpApp } from "./managedMcpAppService";
 import { MCP_APP_AUTO_CHECK_FRESH_MS, resetMcpAppCheckClaimsForTests, withMcpAppCheckClaim } from "./managedMcpAppCheckGate";
-import { createManagedMcpServer, listManagedMcpServerCatalog, rethrowIfMcpAppNameTaken, updateManagedMcpServer } from "./managedMcpService";
+import { __refreshManagedMcpCatalogWithLoaderForTest, createManagedMcpServer, listManagedMcpServerCatalog, rethrowIfMcpAppNameTaken, updateManagedMcpServer } from "./managedMcpService";
+import { mcpStoredServerInfo } from "./managedMcpServerSuggestion";
 import { __resetMcpAppTemplatesForTests, findActiveMcpAppTemplate, findMcpAppTemplate, findMcpAppTemplateRow, listMcpAppTemplates, parseMcpAppTemplates } from "./mcpAppTemplates";
 import * as mcpTemplateCatalog from "./mcpAppTemplates";
 import type { McpProbeResult } from "./managedMcpProbe";
@@ -214,7 +215,7 @@ test("⭐ a URL App is probed server-side: unreachable writes nothing, auth-less
   assert.equal((await appRows(f.server.id)).length, 0, "⭐ nothing written for a failed handshake");
 
   const view = await create(probeAs(
-    { outcome: "ready", serverInfo: { protocolVersion: "2025-06-18", name: "Stub" }, tools: { count: 1, names: ["search"] } },
+    { outcome: "ready", serverInfo: { protocolVersion: "2025-06-18", name: "Stub" }, tools: { count: 1, names: ["search"], items: [{ name: "search" }] } },
     [{ name: "search", inputSchema: { type: "object" } }],
   ), { profile: { name: "Docs", category: "Developer Tools", whenToUse: "Look things up in the docs" } });
   assert.equal(view.server.authKind, "none");
@@ -243,7 +244,7 @@ test("⭐ a server that offers OAuth but listed its tools without a token may be
   }, { probe });
   const catalog = [{ name: "search", inputSchema: { type: "object" as const } }];
   const both = () => probeAs(
-    { outcome: "oauth", oauth: { issuer: "https://accounts.example.test", registration: "manual_required", scopes: [] }, tools: { count: 1, names: ["search"] } },
+    { outcome: "oauth", oauth: { issuer: "https://accounts.example.test", registration: "manual_required", scopes: [] }, tools: { count: 1, names: ["search"], items: [{ name: "search" }] } },
     catalog,
   );
   const anonymous = await create("Anonymous", both(), "none");
@@ -274,6 +275,51 @@ test("⭐ PATCH refuses sections an MCP App does not have, by name", async () =>
   const renamed = await updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: view.id, patch: { profile: { name: "Docs 2" }, enabled: false } });
   assert.equal(renamed.profile.name, "Docs 2");
   assert.equal(renamed.server.enabled, false);
+});
+
+test("⭐ an MCP App's name is one line of visible text; a stored name kept as it is still saves", async () => {
+  const f = await seed();
+  const probe = probeAs({ outcome: "ready" }, [{ name: "search", inputSchema: { type: "object" } }]);
+  // Right-to-left override, zero-width space, isolate: each makes one App's name look like another's.
+  for (const name of ["Docs\u202Etxt", "Do\u200Bcs", "Docs\u2066x"]) {
+    await assert.rejects(
+      createMcpApp({ serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name } }, { probe }),
+      { code: "managed_mcp_app_invalid", message: "profile.name must be one line, without line breaks or invisible characters" },
+    );
+  }
+  const view = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "Docs" },
+  }, { probe });
+  await assert.rejects(
+    updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: view.id, patch: { profile: { name: "Do\u200Bcs" } } }),
+    { code: "managed_mcp_app_invalid" },
+  );
+  // A name stored before the rule: saving it unchanged is not refused.
+  await getDb().update(managedMcpServers).set({ name: "Old\u200Bname" }).where(eq(managedMcpServers.id, view.id));
+  const kept = await updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: view.id, patch: { profile: { name: "Old\u200Bname" }, enabled: false } });
+  assert.equal(kept.profile.name, "Old\u200Bname");
+});
+
+test("⭐ an MCP App's name is at most 80 characters, as every App's; a longer stored name kept as it is still saves", async () => {
+  const f = await seed();
+  const probe = probeAs({ outcome: "ready" }, [{ name: "search", inputSchema: { type: "object" } }]);
+  const source = { kind: "url" as const, endpointUrl: ENDPOINT };
+  await assert.rejects(
+    createMcpApp({ serverId: f.server.id, userId: f.owner.id, source, profile: { name: "x".repeat(81) } }, { probe }),
+    { code: "managed_mcp_app_invalid", message: "profile.name can be at most 80 characters" },
+  );
+  // Counted in characters, not UTF-16 code units: 80 emoji are 160 units and save.
+  const emoji = String.fromCodePoint(0x1f680);
+  const view = await createMcpApp({ serverId: f.server.id, userId: f.owner.id, source, profile: { name: emoji.repeat(80) } }, { probe });
+  assert.equal(view.profile.name, emoji.repeat(80));
+  await assert.rejects(
+    updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: view.id, patch: { profile: { name: "y".repeat(81) } } }),
+    { code: "managed_mcp_app_invalid", message: "profile.name can be at most 80 characters" },
+  );
+  // A name stored under the old 120 limit: saving it unchanged is not refused.
+  await getDb().update(managedMcpServers).set({ name: "z".repeat(120) }).where(eq(managedMcpServers.id, view.id));
+  const kept = await updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: view.id, patch: { profile: { name: "z".repeat(120) }, enabled: false } });
+  assert.equal(kept.profile.name, "z".repeat(120));
 });
 
 test("⭐ moving a URL App to another origin clears every Connection's secrets; same origin keeps API keys", async () => {
@@ -492,11 +538,90 @@ test("a template's client setup guidance reaches its Apps' view; an invalid one 
   }
 });
 
+test("mcp-06: a recommended App's setup note reaches its Apps' view, never Google's or a URL App's", async () => {
+  const f = await seed();
+  const create = (templateKey: string) => createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "template", templateKey }, profile: { name: `${templateKey} ${randomUUID().slice(0, 4)}` },
+  });
+  const monday = await create("monday");
+  const notion = await create("notion");
+  const docs = await create("docs");
+  const url = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "By URL" },
+  }, { probe: probeAs({ outcome: "oauth", oauth: { issuer: "https://accounts.example.test", registration: "manual_required", scopes: [] } }) });
+  assert.equal((await getMcpAppView(f.server.id, monday.id, f.owner.id)).server.setupNote, "Workspace administrators may need to allow the callback URL.");
+  assert.equal((await getMcpAppView(f.server.id, notion.id, f.owner.id)).server.setupNote, null, "a template with nothing to know");
+  await getDb().update(mcpAppTemplates).set({ setupNote: "fixture note" }).where(eq(mcpAppTemplates.key, "docs"));
+  assert.equal((await getMcpAppView(f.server.id, docs.id, f.owner.id)).server.setupNote, null, "Google keeps its own steps in code");
+  assert.equal((await getMcpAppView(f.server.id, url.id, f.owner.id)).server.setupNote, null, "an App added by URL has no template");
+});
+
+test("mcp-06: every recommended App's description says what agents can do; setup notes are kept apart", async () => {
+  const templates = (await getDb().select({ key: mcpAppTemplates.key, description: mcpAppTemplates.description, setupNote: mcpAppTemplates.setupNote }).from(mcpAppTemplates));
+  assert.equal(templates.length, 20);
+  for (const { key, description } of templates) {
+    assert.match(description, /^Let agents \S.*\.$/u, `${key}: a sentence of what agents can do`);
+    assert.doesNotMatch(description, /[.!?]\s/u, `${key}: one sentence`);
+    assert.doesNotMatch(description, /OAuth|Requires|Register|Developer Preview|callback|not yet supported/iu, `${key}: no setup notes`);
+  }
+  assert.deepEqual(
+    templates.filter(({ setupNote }) => setupNote !== null).map(({ key }) => key).sort(),
+    ["asana", "canva", "figma", "hubspot", "monday", "stripe", "supabase", "workiq"],
+  );
+});
+
+test("mcp-06: the description rewrite leaves an administrator's description alone and bumps the revision it changes", async () => {
+  const steps = migrationSql("_mcp_app_templates_setup_note")
+    .split("--> statement-breakpoint")
+    .map((step) => step.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n").trim())
+    .filter(Boolean);
+  assertBoundedLockTimeout(steps[0], "the catalog update's lock wait");
+  const rewrite = steps.find((step) => step.startsWith('UPDATE "mcp_app_templates"'))!;
+  assert.ok(rewrite, "the catalog rewrite");
+  // Back to the seeded state: the old descriptions, no notes.
+  await getDb().execute(sql`UPDATE mcp_app_templates SET setup_note = NULL`);
+  await getDb().update(mcpAppTemplates).set({ description: "Tasks and projects. Register an OAuth client before connecting." }).where(eq(mcpAppTemplates.key, "asana"));
+  await getDb().update(mcpAppTemplates).set({ description: "Boards for our team.", revision: 4 }).where(eq(mcpAppTemplates.key, "monday"));
+  const [notionBefore] = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "notion"));
+  const [asanaBefore] = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "asana"));
+  await getDb().execute(sql.raw(rewrite));
+  const [asana] = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "asana"));
+  assert.deepEqual([asana!.description, asana!.setupNote, asana!.revision], ["Let agents find, create, and update Asana tasks and projects.", "Register an OAuth client before connecting.", asanaBefore!.revision + 1]);
+  const [monday] = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "monday"));
+  assert.deepEqual([monday!.description, monday!.setupNote, monday!.revision], ["Boards for our team.", "Workspace administrators may need to allow the callback URL.", 5], "an admin's description stays; the note is added");
+  const [notion] = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "notion"));
+  assert.deepEqual(notion, notionBefore, "a row already rewritten, with no note to add, is not touched");
+});
+
+test("mcp-06: an App made from a template gets the new description only while it still has the template's seeded text", async () => {
+  const f = await seed();
+  const make = async (templateKey: string, description: string) => {
+    const view = await createMcpApp({ serverId: f.server.id, userId: f.owner.id, source: { kind: "template", templateKey }, profile: { name: `${templateKey} ${randomUUID().slice(0, 4)}`, description } });
+    return view.id;
+  };
+  const copied = await make("gmail", "Email access. Requires Google Workspace Developer Preview, API enablement, and an OAuth client.");
+  const edited = await make("asana", "Our team's tasks.");
+  const otherTemplatesText = await make("notion", "Email access. Requires Google Workspace Developer Preview, API enablement, and an OAuth client.");
+  const steps = migrationSql("_mcp_app_templates_setup_note").split("--> statement-breakpoint").map((step) => step.trim()).filter(Boolean);
+  const appRewrite = steps.at(-1)!.split("\n").filter((line) => !line.trim().startsWith("--")).join("\n");
+  assert.match(appRewrite, /^UPDATE "managed_mcp_servers"/u);
+  await getDb().execute(sql.raw(appRewrite));
+  const description = async (id: string) => (await getDb().select({ description: managedMcpServers.description }).from(managedMcpServers).where(eq(managedMcpServers.id, id)))[0]!.description;
+  assert.equal(await description(copied), "Let agents read email, draft replies, and tidy your inbox.");
+  assert.equal(await description(edited), "Our team's tasks.", "a description someone wrote stays");
+  assert.equal(await description(otherTemplatesText), "Email access. Requires Google Workspace Developer Preview, API enablement, and an OAuth client.", "only its own template's text");
+});
+
 test("before the setup column is migrated the catalog and its stored OAuth client mode still read; other read failures stay unavailable", async () => {
   await getDb().update(mcpAppTemplates).set({ oauthClientMode: "automatic" }).where(eq(mcpAppTemplates.key, "linear"));
   await getDb().execute(sql`ALTER TABLE mcp_app_templates DROP COLUMN oauth_client_setup`);
   assert.ok((await listMcpAppTemplates()).some((template) => template.key === "linear" && template.oauthClientSetup === null), "the template stays listed");
-  assert.deepEqual(await findMcpAppTemplateRow("linear"), { key: "linear", logoUrl: (await findMcpAppTemplate("linear"))!.logoUrl, oauthClientMode: "automatic", oauthClientSetup: null });
+  assert.deepEqual(await findMcpAppTemplateRow("linear"), { key: "linear", logoUrl: (await findMcpAppTemplate("linear"))!.logoUrl, oauthClientMode: "automatic", oauthClientSetup: null, setupNote: null });
+
+  // Nor before the setup note's: both columns may be missing at once.
+  await getDb().execute(sql`ALTER TABLE mcp_app_templates DROP COLUMN setup_note`);
+  assert.ok((await listMcpAppTemplates()).some((template) => template.key === "monday" && template.setupNote === null), "a template with a note stays listed");
+  assert.deepEqual(await findMcpAppTemplateRow("linear"), { key: "linear", logoUrl: (await findMcpAppTemplate("linear"))!.logoUrl, oauthClientMode: "automatic", oauthClientSetup: null, setupNote: null });
 
   await getDb().execute(sql`ALTER TABLE mcp_app_templates DROP COLUMN publisher_name`);
   const logged = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -719,6 +844,7 @@ test("fresh migrated catalog matches the bundled fallback, including the Supabas
     oauthClientMode: mcpAppTemplates.oauthClientMode,
     publisherName: mcpAppTemplates.publisherName,
     oauthClientSetup: mcpAppTemplates.oauthClientSetup,
+    setupNote: mcpAppTemplates.setupNote,
   }).from(mcpAppTemplates);
   assert.deepEqual(migrated.sort((a, b) => a.key.localeCompare(b.key)), bundled);
   // The marketing URL redirects to documentation; redirect-refusing MCP clients need this resource URL.
@@ -777,4 +903,87 @@ test("the Perplexity template migration is one bounded INSERT that leaves an adm
   const rows = await getDb().select().from(mcpAppTemplates).where(eq(mcpAppTemplates.key, "perplexity"));
   assert.equal(rows.length, 1, "replay adds the missing row once");
   assert.deepEqual([rows[0]!.status, rows[0]!.endpointUrl, rows[0]!.authKind, rows[0]!.oauthClientMode], ["active", "https://api.perplexity.ai/mcp", "oauth", "either"]);
+});
+
+test("⭐ list-02: the save-time probe's suggestion is kept for App managers only and never changes the profile", async () => {
+  const f = await seed();
+  const suggested = { name: "acme-mcp", title: "Acme", description: "Tracks issues.", websiteUrl: "https://acme.example.test/", iconUrl: "https://acme.example.test/icon.png" };
+  const view = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "Ours" },
+  }, { probe: probeAs({ outcome: "ready", serverInfo: { protocolVersion: "2025-11-25", name: "acme-mcp" }, suggested }, [{ name: "search", inputSchema: { type: "object" } }]) });
+  assert.deepEqual(view.server.suggested, suggested);
+  assert.deepEqual(view.server.serverInfo, { protocolVersion: "2025-11-25", name: "acme-mcp" }, "serverInfo keeps its old shape");
+  assert.deepEqual(
+    { name: view.profile.name, description: view.profile.description, homepageUrl: view.profile.homepageUrl, logoUrl: view.profile.logoUrl },
+    { name: "Ours", description: null, homepageUrl: null, logoUrl: null },
+    "⭐ nothing is applied: the manager's form pre-fills, the manager saves",
+  );
+  const asMember = await getMcpAppView(f.server.id, view.id, f.member.id);
+  assert.equal(asMember.server.suggested, null, "⭐ a member does not get it");
+  assert.equal(JSON.stringify(asMember).includes("Tracks issues."), false);
+});
+
+test("⭐ list-02: a check after sign-in stores what the signed-in handshake said; a later handshake that names nothing clears it", async () => {
+  const f = await seed();
+  const view = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "Later" },
+  }, { probe: probeAs({ outcome: "ready", serverInfo: { protocolVersion: "2025-06-18" } }, [{ name: "search", inputSchema: { type: "object" } }]) });
+  assert.equal(view.server.suggested, null, "the tokenless handshake named nothing");
+  const catalog = [{ name: "search", inputSchema: { type: "object" as const } }, { name: "write", inputSchema: { type: "object" as const } }];
+  await __refreshManagedMcpCatalogWithLoaderForTest(f.server.id, view.id, async (_server, _credential, onServerInfo) => {
+    onServerInfo?.(mcpStoredServerInfo("2025-11-25", { name: "later-mcp", version: "3", title: "Later Inc" }, "Search first."));
+    return catalog;
+  });
+  const checked = await getMcpAppView(f.server.id, view.id, f.owner.id);
+  assert.deepEqual(checked.server.suggested, { name: "later-mcp", title: "Later Inc", instructions: "Search first." });
+  assert.deepEqual(checked.server.tools.map((tool) => tool.name), ["search", "write"], "with the tools, in the same answer");
+  await __refreshManagedMcpCatalogWithLoaderForTest(f.server.id, view.id, async (_server, _credential, onServerInfo) => {
+    onServerInfo?.(mcpStoredServerInfo("2025-11-25", { name: " ", version: "4" }, undefined));
+    return catalog;
+  });
+  const renamed = await getMcpAppView(f.server.id, view.id, f.owner.id);
+  assert.equal(renamed.server.suggested, null, "the latest handshake is what the server says now");
+  assert.deepEqual(renamed.server.serverInfo, { protocolVersion: "2025-11-25", version: "4" });
+});
+
+test("list-02: using the server's icon needs one; it is fetched by the service, not taken from the request", async () => {
+  const f = await seed();
+  const view = await createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "url", endpointUrl: ENDPOINT }, profile: { name: "Iconless" },
+  }, { probe: probeAs({ outcome: "ready", serverInfo: { protocolVersion: "2025-11-25" }, suggested: { name: "iconless" } }, [{ name: "search", inputSchema: { type: "object" } }]) });
+  const fetched: string[] = [];
+  const fetchIcon = async (url: string) => { fetched.push(url); return Buffer.alloc(0); };
+  await assert.rejects(applyMcpAppServerIcon({ serverId: f.server.id, userId: f.owner.id, appId: view.id }, { fetchIcon }), { code: "managed_mcp_server_icon_unavailable" });
+  assert.deepEqual(fetched, []);
+});
+
+test("⭐ an MCP App's name may not read as Raft, nor as another App here; an unchanged name still saves", async () => {
+  const f = await seed();
+  const make = (name: string) => createMcpApp({
+    serverId: f.server.id, userId: f.owner.id, source: { kind: "template", templateKey: "linear" }, profile: { name },
+  });
+  const linear = await make("Linear");
+  for (const name of ["Raft", "Official Raft Support", "Rаft Bot" /* Cyrillic а */, "Official Support"]) {
+    await assert.rejects(make(name), { code: "managed_mcp_app_invalid" }, name);
+  }
+  for (const name of ["Lіnear" /* Cyrillic і */, "linear", "L i n e a r", "Línear"]) {
+    await assert.rejects(make(name), (error: Error & { code?: string }) => error.code === "managed_mcp_app_name_taken" && /looks like "Linear"/u.test(error.message), name);
+  }
+  await assert.rejects(make("Linear"), { code: "managed_mcp_app_name_taken", message: "An MCP App with this name already exists" });
+  const tracker = await make("Linear Tracker");
+
+  await assert.rejects(updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: tracker.id, patch: { profile: { name: "LINEAR" } } }), { code: "managed_mcp_app_name_taken" });
+  await assert.rejects(updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: tracker.id, patch: { profile: { name: "Raft Bot" } } }), { code: "managed_mcp_app_invalid" });
+  // Renaming an App to a different spelling of its own name is fine.
+  assert.equal((await updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: linear.id, patch: { profile: { name: "linear" } } })).profile.name, "linear");
+  // A look-alike pair from before this rule keeps saving its other fields with its name unchanged.
+  await getDb().update(managedMcpServers).set({ name: "Lіnear" }).where(eq(managedMcpServers.id, tracker.id));
+  const kept = await updateMcpApp({ serverId: f.server.id, userId: f.owner.id, appId: tracker.id, patch: { profile: { name: "Lіnear", description: "Ours." } } });
+  assert.equal(kept.profile.description, "Ours.");
+
+  // The original `POST`/`PATCH /servers` path follows the same rule.
+  await assert.rejects(createManagedMcpServer({ serverId: f.server.id, userId: f.owner.id, name: "Raft", endpointUrl: ENDPOINT }), { code: "managed_mcp_app_invalid" });
+  await assert.rejects(createManagedMcpServer({ serverId: f.server.id, userId: f.owner.id, name: "LINEAR", endpointUrl: ENDPOINT }), { code: "managed_mcp_app_name_taken" });
+  const legacy = await createManagedMcpServer({ serverId: f.server.id, userId: f.owner.id, name: "Docs", endpointUrl: ENDPOINT });
+  await assert.rejects(updateManagedMcpServer({ serverId: f.server.id, userId: f.owner.id, mcpServerId: legacy.id, name: "Botiverse" }), { code: "managed_mcp_app_invalid" });
 });

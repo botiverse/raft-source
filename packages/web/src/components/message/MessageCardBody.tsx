@@ -1,4 +1,4 @@
-import { useCallback, useId, useMemo } from "react";
+import { useCallback, useId, useMemo, useRef } from "react";
 import type { MouseEvent } from "react";
 import { PanelRight } from "lucide-react";
 import { useIntl } from "react-intl";
@@ -14,11 +14,11 @@ import type { MessageCardActionsRead } from "./messageCardActions";
 import { MessageCardElements, MessageCardHeaderView } from "./MessageCardElements";
 import { messageCardDrawsSomething } from "./messageCardTree";
 import { messageCardShowsUpdated } from "./messageCardRead";
-import { desktopBrowserTabs, desktopWebPreviewView, webPreviewOpensBeside } from "../../features/webPreview/useWebPreview";
-import { useInstalledAppFor } from "../../features/webPreview/installedApps";
-import { isPlainClick, openCardLinkBeside, openInstalledAppBeside } from "../../features/webPreview/webLinkOpen";
-import { webPreviewTarget } from "../../features/webPreview/webPreviewStore";
-import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
+import { desktopWebPreviewView, webPreviewOpensBeside } from "../../features/webPreview/useWebPreview";
+import "../../features/webPreview/pageLinkOpener";
+import { useOpensInRaft } from "../../features/webPreview/useOpensInRaft";
+import { besideLinkProps, webLinkProps } from "../../features/webPreview/webLinkRouting";
+import { openObject } from "../../workspace/openObject";
 import type { ReadMessageCard } from "./messageCardRead";
 
 /**
@@ -117,22 +117,21 @@ function repeatsLater(buttons: ReadonlyArray<[string, MessageCardButton]>, index
  * sender's reason for a disabled one is its tooltip and description; it opens
  * nothing. A URL Raft can't open is not drawn.
  *
- * `open: "beside"`: a plain click opens the page in the web preview panel
- * beside the conversation (the side area's Artifact place), and the button
- * ends in the panel icon instead of ↗. It stays a link to the page, so a
- * modified or middle click, and any page Raft doesn't frame or a conversation
- * with no side area, still open a new tab. On a server's page laid over a
- * Raft Desktop window (webPreviewOpensBeside) it is the new-tab button.
+ * In Raft Desktop (its web preview view, raftDesktop.webPreview) a button is a
+ * web link like a message's (`webLinkProps`, the one link decision,
+ * #proj-workspace:#506), whatever `open` says: a button to a Raft App
+ * installed on this Server, plainly clicked, opens in Raft as that App's; any
+ * other page in Raft or the system browser as How web links open says, asked
+ * until it is chosen. Where a plain click opens it in Raft (useOpensInRaft)
+ * the button ends in the panel icon instead of ↗.
  *
- * In Raft Desktop with its web preview view (raftDesktop.webPreview) beside
- * is the default: a button to a web page opens beside unless it says
- * `open: "tab"`, whatever the person chose for links in a message's text
- * (Settings › Appearance › How web links open is about those, not about
- * cards).
- *
- * In Raft Desktop a button to a Raft App installed on this Server opens as
- * that App's tab beside the conversation (openInstalledAppBeside), whatever
- * `open` says: the system browser could not sign the person in to it.
+ * In a browser, `open: "beside"`: a plain click opens the page in the web
+ * preview panel beside the conversation (the side area's Artifact place), and
+ * the button ends in the panel icon instead of ↗. It stays a link to the page,
+ * so a modified or middle click, and any page Raft doesn't frame or a
+ * conversation with no side area, still open a new tab. On a server's page
+ * laid over a Raft Desktop window (webPreviewOpensBeside) it is the new-tab
+ * button. Any other button opens a new browser tab.
  *
  * A button whose address is an Artifact is an Artifact opener like any other
  * (#proj-workspace:#104, #282): a plain click opens the Artifact in place, in
@@ -148,29 +147,23 @@ function MessageCardLink({ button, showDomain }: { button: MessageCardButton; sh
   const variant = button.variant === "ghost" ? "ghost" : "default";
   const href = appLinkOpenHref(button.action.url);
   const domain = appLinkDomain(button.action.url);
-  const besideEnabled = webPreviewOpensBeside();
-  const raftHostnames = useRaftPermalinkHostnames();
-  // Raft Desktop's native view shows http pages too.
-  const nativeView = desktopWebPreviewView() !== null;
+  // Raft Desktop: a web link, decided by the one link decision. A browser: the card's own `open: "beside"`.
+  const desktop = desktopWebPreviewView() !== null;
   const url = button.action.url;
   const urls = useMemo(() => [url], [url]);
   const artifact = useArtifactLinkTargets(urls).get(url) ?? null;
-  const installedApp = useInstalledAppFor(url);
-  // A shell that keeps the tab list opens it as the App's tab (openInstalledAppBeside).
-  const appTab = installedApp !== null && Boolean(desktopBrowserTabs()?.list);
-  const besideByDefault = nativeView && button.open !== "tab" && webPreviewTarget(url, raftHostnames) !== null;
-  const pageBeside = artifact !== null || besideByDefault || (besideEnabled && button.open === "beside");
-  const beside = pageBeside || appTab;
-  const openBeside = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
+  const frameBeside = !desktop && artifact === null && webPreviewOpensBeside() && button.open === "beside";
+  const linkRef = useRef<HTMLAnchorElement>(null);
+  const inRaft = useOpensInRaft(desktop && artifact === null ? href : null, linkRef);
+  const beside = artifact !== null || frameBeside || inRaft;
+  const openOwn = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
     if (artifact) {
       openArtifactOnPlainClick(event, artifact, "link");
       return;
     }
-    if (!isPlainClick(event)) return;
-    // Opened beside (as the App's tab, or as a page): the link's own new tab doesn't open too. Else the link opens its tab.
-    if (openInstalledAppBeside(url, event.currentTarget, raftHostnames)) event.preventDefault();
-    else if (pageBeside && openCardLinkBeside(url, event.currentTarget, raftHostnames, nativeView)) event.preventDefault();
-  }, [artifact, nativeView, pageBeside, raftHostnames, url]);
+    // The frame beside the conversation: openObject prevents the link's own new tab where it opens; else the link opens its tab.
+    openObject({ kind: "page", url }, { from: "conversation", trigger: event });
+  }, [artifact, url]);
   if (button.disabledReason) {
     return (
       <>
@@ -199,9 +192,17 @@ function MessageCardLink({ button, showDomain }: { button: MessageCardButton; sh
       variant={variant}
       nativeButton={false}
       role="link"
-      render={beside
-        ? <a href={href} target="_blank" rel="noopener noreferrer" onClick={openBeside} aria-label={formatMessage({ id: "webPreview.cardButtonLabel" }, { name: `${button.label} · ${domain}` })} />
-        : <a href={href} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, `${button.label} · ${domain}`)} />}
+      render={(
+        <a
+          ref={linkRef}
+          href={href}
+          target="_blank"
+          rel="noopener noreferrer"
+          {...(artifact || frameBeside ? { onClick: openOwn } : null)}
+          {...(frameBeside ? besideLinkProps : artifact ? null : webLinkProps)}
+          aria-label={beside ? formatMessage({ id: "webPreview.cardButtonLabel" }, { name: `${button.label} · ${domain}` }) : opensInNewTabAriaLabel(formatMessage, `${button.label} · ${domain}`)}
+        />
+      )}
       className="min-w-0 max-w-full"
       data-message-card-button={artifact ? "artifact" : beside ? "beside" : "navigate"}
     >

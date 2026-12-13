@@ -1,6 +1,9 @@
 import pg from "pg";
+import { sql } from "drizzle-orm";
+import { getBoundedAuthDb } from "./index";
 import {
   dbActivityCheckErrorsTotal,
+  pgActivityMonitorCoverage,
   dbLockWaitingBackends,
   dbOldestXactAgeSeconds,
 } from "../metrics";
@@ -68,32 +71,98 @@ export function resolvePgActivityMonitorTarget(env: NodeJS.ProcessEnv): string |
   const flag = (env.DB_ACTIVITY_MONITOR ?? "").trim().toLowerCase();
   if (flag === "0" || flag === "false" || flag === "off") return null;
   const forced = flag === "1" || flag === "true" || flag === "on";
-  if (!forced && env.DEPLOYMENT_ENV?.trim() !== "production") return null;
-  const url = env.DATABASE_URL?.trim();
+  if (!forced && !env.MONITOR_DATABASE_URL && env.DEPLOYMENT_ENV?.trim() !== "production") return null;
+  const url = (env.MONITOR_DATABASE_URL || env.DATABASE_URL)?.trim();
   if (!url || url.startsWith("pglite")) return null;
   return url;
 }
 
-function createPgActivityClient(connectionString: string, timeoutMs: number): PgActivityClient {
-  const pool = new pg.Pool({
-    connectionString,
-    max: 1,
-    connectionTimeoutMillis: timeoutMs,
-    query_timeout: timeoutMs,
-    // One query every 30 s: do not hold a pooler connection in between.
-    idleTimeoutMillis: 5_000,
-    ssl: connectionString.includes("neon.tech") ? { rejectUnauthorized: false } : undefined,
-  });
-  pool.on("error", () => {
-    // An idle connection dropped; the next check reconnects.
-  });
-  attachPoolClientErrorHandler(pool, "pg-activity-monitor");
-  return {
-    async query(sql) {
-      const result = await pool.query<PgActivityRow>(sql);
+const lockEdgesQuery = `SELECT w.pid AS "waiterPid", b.pid AS "blockerPid", b.state, b.usename AS "user",
+             b.wait_event_type AS "waitEventType", b.wait_event AS "waitEvent",
+             round(extract(epoch FROM now() - b.xact_start))::int AS "transactionAgeSeconds",
+             left(md5(coalesce(b.query, '')), 16) AS "queryHash"
+      FROM pg_stat_activity w
+      CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid)
+      JOIN pg_stat_activity b ON b.pid = bp.pid
+      WHERE w.datname = current_database() AND b.datname = current_database() AND w.wait_event_type = 'Lock' AND w.pid <> pg_backend_pid()
+      ORDER BY "transactionAgeSeconds" DESC NULLS LAST
+      LIMIT 10`;
+
+function coverage(scope: "all_sessions" | "own_sessions" | "degraded") {
+  for (const candidate of ["all_sessions", "own_sessions", "degraded"]) {
+    pgActivityMonitorCoverage.set({ scope: candidate }, candidate === scope ? 1 : 0);
+  }
+}
+
+function samePrimaryEndpoint(primary: string | undefined, monitor: string): boolean {
+  if (!primary) return false;
+  const a = new URL(primary), b = new URL(monitor);
+  const host = (u: URL) => (u.searchParams.get("host") || u.hostname).replace(/-pooler(?=\.)/, "");
+  return host(a) === host(b) && a.pathname === b.pathname && (a.port || "5432") === (b.port || "5432");
+}
+
+let sharedPool: pg.Pool | undefined;
+function statsPool(url: string, timeoutMs: number) {
+  if (!sharedPool) {
+    sharedPool = new pg.Pool({
+      connectionString: url,
+      // Existing Neon URLs may omit sslmode. Require TLS there as well.
+      ssl: new URL(url).hostname.endsWith(".neon.tech") && !new URL(url).searchParams.has("sslmode")
+        ? { rejectUnauthorized: true } : undefined,
+      max: 1, connectionTimeoutMillis: timeoutMs,
+      query_timeout: timeoutMs, idleTimeoutMillis: 5000,
+      allowExitOnIdle: true, application_name: "raft-session-stats",
+    });
+    sharedPool.on("error", () => coverage("degraded"));
+    attachPoolClientErrorHandler(sharedPool, "pg-activity-monitor");
+  }
+  return sharedPool;
+}
+
+async function readStats<Row extends pg.QueryResultRow>(url: string, timeoutMs: number, query: string): Promise<Row[]> {
+  const dedicated = Boolean(process.env.MONITOR_DATABASE_URL);
+  try {
+    if (dedicated && !samePrimaryEndpoint(process.env.DATABASE_URL, url)) throw new Error("Monitoring endpoint mismatch");
+    const client = await statsPool(url, timeoutMs).connect();
+    try {
+      if (dedicated) {
+        const check = await client.query<{ ok: boolean }>(`SELECT NOT pg_is_in_recovery()
+          AND current_user = 'slock_monitor' AND session_user = current_user
+          AND pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AS ok`);
+        if (!check.rows[0]?.ok) throw new Error("Monitoring login or primary verification failed");
+      }
+      const queryConfig = { text: query, query_timeout: timeoutMs };
+      const result = await client.query<Row>(queryConfig);
+      coverage(dedicated ? "all_sessions" : "own_sessions");
       return result.rows;
+    } finally { client.release(); }
+  } catch (error) {
+    coverage("degraded");
+    throw error;
+  }
+}
+
+// Both fixed queries use the same max-one pool. The caller cannot submit SQL
+// or use the monitoring login to read an application table.
+export async function readSequencerLockEdges(): Promise<Record<string, unknown>[]> {
+  const url = process.env.MONITOR_DATABASE_URL;
+  if (!url) {
+    coverage("own_sessions");
+    const side = getBoundedAuthDb(1000);
+    if (!side) return [];
+    return (await side.execute(sql.raw(lockEdgesQuery))).rows as Record<string, unknown>[];
+  }
+  return readStats(url, 1000, lockEdgesQuery);
+}
+
+function createPgActivityClient(connectionString: string, timeoutMs: number): PgActivityClient {
+  return {
+    query: () => readStats<PgActivityRow>(connectionString, timeoutMs, PG_ACTIVITY_QUERY),
+    async end() {
+      const pool = sharedPool;
+      sharedPool = undefined;
+      if (pool) await pool.end();
     },
-    end: () => pool.end(),
   };
 }
 

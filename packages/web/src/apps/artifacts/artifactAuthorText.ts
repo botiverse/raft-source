@@ -8,7 +8,7 @@ import { artifactActorName } from "./artifactFacts";
  * Who made an Artifact, in words (#proj-workspace:#133, design D17): the
  * reader's own as "You"; a personal assistant's as the assistant with whom it
  * worked for ("Ottie for you", "Friday for Remy", ArtifactActor `onBehalfOf`,
- * #12881); anyone else by name. ArtifactAuthor draws it.
+ * #12881); anyone else by name. ArtifactMetaLine says it.
  */
 
 /** The reader, for naming their own work "You": who is signed in (an author's `id` is a user id). */

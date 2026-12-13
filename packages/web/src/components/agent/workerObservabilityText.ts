@@ -1,6 +1,6 @@
 import type { IntlShape } from "react-intl";
 import { WORKER_HUMAN_WAITING_AFTER_MS, WORKER_QUIET_AFTER_MS } from "@botiverse/raft-shared";
-import type { WorkerEventEndReason } from "@botiverse/raft-shared";
+import type { WorkerEventEndReason, WorkerOutputKindWire, WorkersReadRow, WorkersSnapshotComputer } from "@botiverse/raft-shared";
 import type { HeldConversationWorkerState } from "../message/conversationWorkerState";
 
 /**
@@ -191,4 +191,100 @@ export function agoText(intl: IntlShape, ageMs: number): string {
   const hours = Math.round(minutes / 60);
   if (hours < 48) return intl.formatRelativeTime(-hours, "hour", { numeric: "always" });
   return intl.formatRelativeTime(-Math.round(hours / 24), "day", { numeric: "always" });
+}
+
+/** Under this, a last output is "just now" (as `raft worker list`). */
+const WORKER_OUTPUT_JUST_NOW_MS = 2 * 60_000;
+
+const OUTPUT_KIND_IDS = {
+  commit: "activity.workers.observed.kind.commit",
+  files: "activity.workers.observed.kind.files",
+  message: "activity.workers.observed.kind.message",
+  task: "activity.workers.observed.kind.task",
+} as const satisfies Record<WorkerOutputKindWire, string>;
+
+/** "40s" under a minute (as the list's last action), else the span. */
+function workerAgeText(formatMessage: FormatMessage, ms: number): string {
+  return ms < 60_000 ? formatMessage({ id: "workerObs.span.seconds" }, { seconds: Math.max(0, Math.round(ms / 1000)) }) : formatWorkerSpan(formatMessage, ms);
+}
+
+/** The row fields only a daemon that reports what it saw sends (machine:worker-observed-v1). */
+function rowIsObserved(row: WorkersReadRow): boolean {
+  return row.lastOutputAt !== undefined || row.cpuPct !== undefined || row.rssBytes !== undefined || row.steps !== undefined || row.noOutputAfterMs !== undefined;
+}
+
+/** A row's line of what the daemon saw: its output part (a warning past its notice threshold), then its last action. */
+export interface WorkerObservedLine {
+  output: { text: string; warning: boolean } | null;
+  action: string | null;
+}
+
+/**
+ * A live row's line of what the daemon saw (docs/contracts/worker-snapshot.md), in the words of `raft worker list`
+ * (Sage), its first word capitalised on the web (Kirby): `Last output 24m ago (files)` (`just now` under 2 minutes),
+ * or `No output this turn` when its last output came before its running turn; then `last action 1m ago (Bash)`, only
+ * between actions: while it is in a tool the row's mark already says "In Bash for 12m", and "last action 12m ago"
+ * would read as ended (Kirby). CPU and memory are in the Worker's detail (workerProcessText). A field that is absent
+ * means "not observed" and shows nothing, never a warning; a row from a daemon that sends none of the observed fields
+ * has no line (null).
+ *
+ * The output part is a warning only while a turn runs, when the stretch its no-output notice counts (since its last
+ * output, or its turn's start when that output came before it) reached its `noOutputAfterMs` (both known, and the
+ * threshold not 0: off). Ages are the server's (`noOutputForMs`, skew-corrected) plus the time since this tab read them;
+ * the turn's start and the last output are both the daemon's clock, so their gap needs no correction.
+ */
+export function workerObservedLine(formatMessage: FormatMessage, row: WorkersReadRow, nowMs: number, readAtMs: number): WorkerObservedLine | null {
+  if (!rowIsObserved(row)) return null;
+  const sinceRead = Math.max(0, nowMs - readAtMs);
+  const turnStartMs = row.turnStartedAt ? Date.parse(row.turnStartedAt) : Number.NaN;
+  const turnRunning = !Number.isNaN(turnStartMs);
+  let output: WorkerObservedLine["output"] = null;
+  const lastOutputMs = row.lastOutputAt ? Date.parse(row.lastOutputAt) : Number.NaN;
+  if (!Number.isNaN(lastOutputMs) && row.noOutputForMs !== undefined) {
+    const noOutputMs = row.noOutputForMs + sinceRead;
+    const beforeTurn = turnRunning && lastOutputMs < turnStartMs;
+    // The notice's stretch: from its last output, or from its turn's start if that output came before the turn.
+    const stretchMs = beforeTurn ? Math.max(0, noOutputMs - (turnStartMs - lastOutputMs)) : noOutputMs;
+    const kind = row.outputKind ? formatMessage({ id: OUTPUT_KIND_IDS[row.outputKind] }) : null;
+    const text = beforeTurn
+      ? formatMessage({ id: "activity.workers.observed.noOutputThisTurn" })
+      : noOutputMs < WORKER_OUTPUT_JUST_NOW_MS
+        ? kind ? formatMessage({ id: "activity.workers.observed.lastOutputJustNow" }, { kind }) : formatMessage({ id: "activity.workers.observed.lastOutputJustNowNoKind" })
+        : kind
+          ? formatMessage({ id: "activity.workers.observed.lastOutput" }, { span: formatWorkerSpan(formatMessage, noOutputMs), kind })
+          : formatMessage({ id: "activity.workers.observed.lastOutputNoKind" }, { span: formatWorkerSpan(formatMessage, noOutputMs) });
+    const threshold = row.noOutputAfterMs;
+    output = { text, warning: turnRunning && threshold !== undefined && threshold > 0 && stretchMs >= threshold };
+  }
+  let action: string | null = null;
+  const lastEventMs = row.lastEventAt ? Date.parse(row.lastEventAt) : Number.NaN;
+  if (row.doing !== "tool" && !Number.isNaN(lastEventMs)) {
+    const tool = row.steps?.[0]?.tool ?? row.tool;
+    const span = workerAgeText(formatMessage, Math.max(0, nowMs - lastEventMs));
+    // It starts the line when there is no output part: its first word capitalised (en).
+    action = output
+      ? tool ? formatMessage({ id: "activity.workers.observed.lastAction" }, { span, tool }) : formatMessage({ id: "activity.workers.observed.lastActionNoTool" }, { span })
+      : tool ? formatMessage({ id: "activity.workers.observed.lastActionStart" }, { span, tool }) : formatMessage({ id: "activity.workers.observed.lastActionNoToolStart" }, { span });
+  }
+  return output || action ? { output, action } : null;
+}
+
+/** A live Worker's process in its detail, as `raft worker list` words it: `CPU 95% · 1.4 GB`; null when the daemon gave neither. */
+export function workerProcessText(formatMessage: FormatMessage, row: WorkersReadRow): string | null {
+  const parts: string[] = [];
+  if (row.cpuPct !== undefined) parts.push(formatMessage({ id: "activity.workers.observed.cpu" }, { pct: Math.round(row.cpuPct) }));
+  if (row.rssBytes !== undefined && row.rssBytes > 0) {
+    const gb = row.rssBytes / 1024 ** 3;
+    parts.push(gb >= 1
+      ? formatMessage({ id: "activity.workers.observed.memoryGb" }, { gb: gb.toFixed(1) })
+      : formatMessage({ id: "activity.workers.observed.memoryMb" }, { mb: Math.max(1, Math.round(row.rssBytes / 1024 ** 2)) }));
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+/** The Computer's facts in a Worker's detail, as `raft worker list` words them: `load 7.8 on 4 cores`, or `4 cores` without a load (Windows). */
+export function formatWorkerComputer(formatMessage: FormatMessage, computer: WorkersSnapshotComputer): string {
+  return computer.load1 !== undefined
+    ? formatMessage({ id: "activity.workers.detail.computerLoad" }, { load: computer.load1.toFixed(1), cores: computer.cores })
+    : formatMessage({ id: "activity.workers.detail.computerCores" }, { cores: computer.cores });
 }

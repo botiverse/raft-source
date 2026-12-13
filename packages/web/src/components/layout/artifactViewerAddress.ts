@@ -2,10 +2,12 @@ import { useEffect, useRef } from "react";
 import type { MutableRefObject } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 import type { NavigationType } from "react-router-dom";
+import type { ChannelId } from "@botiverse/raft-shared";
 
-import { openArtifactOverDialog, useArtifactViewerStore } from "../../apps/artifacts";
+import { ensureArtifactLegacyOpener, openArtifactOverDialog, useArtifactViewerStore } from "../../apps/artifacts";
 import type { ArtifactAddressedPlaces } from "../../apps/artifacts";
 import { parseSearchOpenParam } from "../../store/searchContentStore";
+import { openObject } from "../../workspace/openObject";
 import {
   artifactAddressClosing,
   artifactAddressOpening,
@@ -178,10 +180,21 @@ export function useArtifactViewerAddress(): void {
     }
     const place = addressPlaceOf(entry, places);
     if (open && here === place && open.id === asked.id && shownVersion(store) === asked.version) return;
-    const target = { id: asked.id, version: asked.version, source: artifactAddressSource(entry, "link") };
-    if (place === "conversation") store.openArtifact({ ...target, conversationId: places.conversationId! });
-    else if (place === "shell") store.openArtifact({ ...target, conversationId: null, cover: null });
-    else waiting.current = openArtifactOverDialog(target);
+    const source = artifactAddressSource(entry, "link");
+    const ref = {
+      kind: "artifact" as const,
+      artifactId: asked.id,
+      ...(asked.version !== null ? { version: asked.version } : {}),
+    };
+    if (place === "conversation") {
+      ensureArtifactLegacyOpener();
+      openObject(ref, { from: "url", conversationId: places.conversationId as ChannelId, analyticsSource: source });
+    } else if (place === "shell") {
+      ensureArtifactLegacyOpener();
+      openObject(ref, { from: "url", analyticsSource: source });
+    } else {
+      waiting.current = openArtifactOverDialog({ id: asked.id, version: asked.version, source });
+    }
   }, [location.key, location.pathname, location.search, navigationType, navigate]);
 
   useEffect(() => () => {

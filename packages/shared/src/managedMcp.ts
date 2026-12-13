@@ -246,6 +246,88 @@ export function applyManagedMcpOAuthClientPolicy<T extends ManagedMcpOAuthClient
   } as T;
 }
 
+/**
+ * Desktop app sign-in (#proj-desktop:#63): the desktop opens the provider in the system browser and
+ * finishes the sign-in itself, because the start route's browser binding cookie is cross-site there
+ * and never stored. The start request carries `appCompletion`; the callback sends the browser to
+ * the desktop's loopback with a one-time completion code instead of exchanging the provider's code;
+ * the desktop then proves it started the sign-in (PKCE verifier, same person and session) at
+ * `POST /api/mcp/oauth/attempts/:attemptId/complete`, and only then are tokens obtained.
+ */
+export interface ManagedMcpOAuthAppCompletionInput {
+  /** BASE64URL(SHA-256(codeVerifier)), RFC 7636. */
+  codeChallenge: string;
+  codeChallengeMethod: "S256";
+  /** Where the desktop listens. Only 127.0.0.1: the loopback listens on nothing else. */
+  loopback: { host: "127.0.0.1"; port: number };
+}
+
+/** RFC 7636 §4.2 S256 challenge (43 characters for SHA-256; the RFC's upper bound for safety). */
+export const MANAGED_MCP_APP_CODE_CHALLENGE_PATTERN = /^[A-Za-z0-9_-]{43,128}$/;
+/** RFC 7636 §4.1 code verifier. */
+export const MANAGED_MCP_APP_CODE_VERIFIER_PATTERN = /^[A-Za-z0-9._~-]{43,128}$/;
+/** The path the server sends the browser to on the desktop's loopback. */
+export const MANAGED_MCP_APP_LOOPBACK_PATH = "/mcp/done";
+/**
+ * `error` on the loopback redirect when the sign-in ended at the provider or the callback (fixed
+ * vocabulary; the provider's own text never reaches the loopback): `denied` the person declined
+ * (`access_denied`), `failed` anything else.
+ */
+export const MANAGED_MCP_APP_LOOPBACK_ERRORS = ["denied", "failed"] as const;
+export type ManagedMcpAppLoopbackError = (typeof MANAGED_MCP_APP_LOOPBACK_ERRORS)[number];
+/** Start answers this while `mcp_desktop_app_completion` is off: the client falls back to Open in Browser. */
+export const MANAGED_MCP_APP_COMPLETION_UNAVAILABLE_CODE = "managed_mcp_app_completion_unavailable";
+
+/** `POST /api/mcp/apps/:appId/connections/oauth/start`'s answer to a browser sign-in. */
+export interface ManagedMcpOAuthWebStartResponse {
+  authorizationUrl: string;
+  attemptId: string;
+  connectionId: string;
+}
+
+/**
+ * The start's answer with `appCompletion`. No `authorizationUrl`: it carries the state, which the
+ * desktop's renderer never receives. `launchUrl` is the API's one-time redirect to it
+ * (`/api/mcp/oauth/launch/<token>`), the only URL the desktop opens in the system browser.
+ */
+export interface ManagedMcpOAuthAppStartResponse {
+  attemptId: string;
+  connectionId: string;
+  launchUrl: string;
+}
+
+export type ManagedMcpOAuthStartResponse = ManagedMcpOAuthWebStartResponse | ManagedMcpOAuthAppStartResponse;
+
+/** `POST /api/mcp/oauth/attempts/:attemptId/complete`. */
+export interface ManagedMcpOAuthAppCompleteRequest {
+  /** The one-time completion code the loopback received. */
+  code: string;
+  codeVerifier: string;
+}
+
+/**
+ * Why an Agent was not given a member's own account (#wg-apps-ux:#61): it is on another member's
+ * own account (never moved; taken back first), or the App is turned off for it (someone else's
+ * Agent: always; one's own: while the App doesn't let members connect their own account).
+ * `app_off_for_agent` is the old rule's switch (`enabled = false`); `excluded_by_admin` is the same
+ * stop under the account model (Server flag `mcp_account_model`): the Agent is excluded from the App.
+ */
+export type McpPersonalGrantRefusal = "uses_another_personal_account" | "app_off_for_agent" | "excluded_by_admin";
+
+/** An Agent asked for and not given a member's own account, with why. */
+export interface McpPersonalGrantNotGiven {
+  agentId: string;
+  reason: McpPersonalGrantRefusal;
+}
+
+export interface ManagedMcpOAuthAppCompleteResponse {
+  attemptId: string;
+  status: "connected";
+  connectionId: string;
+  /** A personal sign-in's Agents it was not given (#wg-apps-ux:#61); absent when none. */
+  notGiven?: McpPersonalGrantNotGiven[];
+}
+
 export interface ManagedMcpServerView {
   id: string;
   name: string;
@@ -322,8 +404,22 @@ export interface McpAppListItem {
     connectionCount: number;
     actionNeeded: number;
     defaultConnectionStatus: "ready" | "pending" | "needs_auth" | "expired" | "error" | null;
+    /** Why the App can't be used now, for every viewer (McpAppStatusReason); absent from an older server. */
+    reason?: McpAppStatusReason | null;
   };
 }
+
+/**
+ * Why an MCP App can't be used now, in words every member may see (no account, signer or error
+ * detail); `null` when it can be, or has not been checked yet.
+ * - `disabled`: the App is turned off on this Server.
+ * - When it needs an account and neither the App's shared default account nor the viewer's own
+ *   account for it is ready: `needs_api_key` (an API-key App), `sign_in_expired` (an OAuth App whose
+ *   default, or the viewer's own account, was signed in and stopped working), else `needs_sign_in`
+ *   (never signed in, or signed out).
+ * - `unreachable`: its last check failed for another reason.
+ */
+export type McpAppStatusReason = "disabled" | "needs_sign_in" | "sign_in_expired" | "needs_api_key" | "unreachable";
 
 export interface McpAppListResponse {
   apps: McpAppListItem[];

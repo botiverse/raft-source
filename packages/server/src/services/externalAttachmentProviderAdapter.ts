@@ -116,6 +116,11 @@ export interface ExternalInboundAttachmentProviderAdapter<TDownloadHandle> {
     authority: ExternalAttachmentAuthority;
     providerFileId: string;
     signal: AbortSignal;
+    /**
+     * The recipient plan's file limit, when known: an adapter that has to read a body to learn its size may stop
+     * past it (throwing `recipient_plan_file_limit_exceeded`). The kernel checks the declared size against it anyway.
+     */
+    maximumBytes?: number;
   }): Promise<{
     metadata: ExternalAttachmentMetadata;
     downloadHandle: TDownloadHandle;
@@ -128,8 +133,26 @@ export interface ExternalInboundAttachmentProviderAdapter<TDownloadHandle> {
     signal: AbortSignal;
   }): AsyncIterable<Uint8Array>;
 
-  classifyFailure(error: unknown): ExternalAttachmentProviderFailure;
+  /**
+   * `context` (given by the inbound worker): the transfer job of this occurrence, so an adapter can stop retrying a
+   * file whose message has waited long enough.
+   */
+  classifyFailure(error: unknown, context?: ExternalInboundAttachmentFailureContext): ExternalAttachmentProviderFailure;
 }
+
+/** The inbound transfer job a failure happened in. */
+export type ExternalInboundAttachmentFailureContext = Readonly<{
+  /** When the job was created: the message was handed off and started waiting for this file. */
+  jobCreatedAt: Date;
+  /**
+   * When a worker first claimed the job to work on it (the claim that failed included); null when not recorded.
+   * A paused bridge's claims restart it (the bridge's own wait is not the file's).
+   */
+  firstAttemptAt: Date | null;
+  /** Claims of the job so far, this one included. */
+  attempts: number;
+  now: Date;
+}>;
 
 export interface ExternalOutboundAttachmentProviderAdapter<TUploadHandle> {
   readonly provider: string;
@@ -180,7 +203,9 @@ export interface ExternalOutboundAttachmentProviderAdapter<TUploadHandle> {
 
 export interface ExternalAttachmentProviderAdapter<TDownloadHandle, TUploadHandle>
   extends ExternalInboundAttachmentProviderAdapter<TDownloadHandle>,
-    ExternalOutboundAttachmentProviderAdapter<TUploadHandle> {}
+    ExternalOutboundAttachmentProviderAdapter<TUploadHandle> {
+  classifyFailure(error: unknown, context?: ExternalInboundAttachmentFailureContext): ExternalAttachmentProviderFailure;
+}
 
 export function validateExternalAttachmentCapabilityManifest(
   raw: ExternalAttachmentCapabilityManifest,

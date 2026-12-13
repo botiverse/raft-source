@@ -3,7 +3,6 @@ import { Search } from "lucide-react";
 import {
   SearchEntityResult,
   SearchEntityResultContent,
-  SearchEntityResultSubtitle,
   SearchEntityResultHeader,
   SearchEntityResultIcon,
   SearchEntityResultLeading,
@@ -33,9 +32,6 @@ export function SearchEverywhereRow({ query, onClick }: { query: string; onClick
                 : formatMessage({ id: "search.scoped.everywhere" })}
             </SearchEntityResultTitle>
           </SearchEntityResultHeader>
-          <SearchEntityResultSubtitle>
-            {formatMessage({ id: "search.scoped.everywhereHint" })}
-          </SearchEntityResultSubtitle>
         </SearchEntityResultContent>
       </SearchEntityResult>
     </SearchResultsList>

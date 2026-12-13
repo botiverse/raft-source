@@ -137,7 +137,7 @@ test("a task row with `waiting`: its status chip says Waiting on you, in the sta
   const trigger = screen.getByTestId("inbox-row-open");
   const role = trigger.getAttribute("role") ?? (trigger.tagName === "A" ? "link" : "button");
   assert.ok(screen.getByRole(role, { name: /Waiting on you, In progress · Bugen assigned it to you · 2h ago/ }) === trigger, "the row's name says Waiting on you and the status");
-  // Under a 320px row the chip is its pixel: same words.
+  // Where its word would leave the message no room (or under a 360px row) the chip is its pixel: same words.
   const pixel = chip().parentElement?.querySelector("[data-slot='inbox-item-status-pixel']");
   assert.match(pixel?.getAttribute("aria-label") ?? "", /^Waiting on you, In progress · Bugen assigned it to you/);
 });
@@ -220,6 +220,16 @@ test("a muted channel's task row says it in the same chip, with nothing of its o
   assert.equal(chipLabel(), "Waiting on you");
   assert.equal(chip().getAttribute("data-status"), "in_progress");
   assert.ok(screen.getByTestId("conversation-card-muted"), "the row is the muted row it was");
+});
+
+test("a muted row with unread from before the mute shows that count in grey beside the bell, not the pink badge", () => {
+  useChannelStore.setState({ channels: [channel({ activityMuted: true } as Partial<Channel>)] });
+  const view = render(rowView({ ...taskRow(), unreadCount: 3 } as ConversationInboxItem));
+  assert.ok(screen.getByTestId("conversation-card-muted"));
+  assert.equal(screen.getByTestId("conversation-card-muted-count").textContent, "3", "the red dot's unread can be traced to this row (#triage:#807)");
+  assert.ok(screen.queryByTestId("conversation-card-new-badge") === null, "still quiet: no pink badge");
+  view.rerender(rowView(taskRow()));
+  assert.ok(screen.queryByTestId("conversation-card-muted-count") === null, "read: the bell alone");
 });
 
 test("a malformed `waiting` leaves the status name", () => {

@@ -29,6 +29,12 @@ export interface ToAnswerConversation {
   parent?: { id: string; type: string; name: string };
   /** A thread's parent message, to open it at. */
   parentMessageId?: string;
+  /**
+   * A Joint Channel's conversation: its canonical id, when it differs from
+   * the reader's local `id` (a task carries its canonical conversation id).
+   * Absent otherwise. Additive: older clients ignore it.
+   */
+  canonicalId?: string;
 }
 
 export interface ToAnswerItem {

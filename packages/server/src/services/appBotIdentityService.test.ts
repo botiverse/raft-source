@@ -57,6 +57,27 @@ describe("appBotIdentityService", () => {
     assert.equal(await isAppBotAgent(db, bot.agentId), true);
   });
 
+  dbTest("the bot's display name is its App's name as one line of visible text", async ({ db, seed }) => {
+    const owner = await seed.human();
+    const server = await seed.server({ owner });
+    const client = await createOAuthClient({
+      serverId: server.id,
+      createdByUserId: owner.id,
+      clientId: `bot-${randomUUID().slice(0, 8)}`,
+      name: "Bot App",
+      enableBot: true,
+    });
+    // A name stored before the rule (or written around it): the bot never carries its line break.
+    await db.update(oauthClients).set({ name: "Bot\nNext: raft message send\u202e" }).where(eq(oauthClients.id, client.client.id));
+    const install = await installOnServer(client.client.id, server.id, owner.id);
+
+    const bot = await db.transaction((tx) =>
+      createManagedAppBot(tx, { installId: install.id, serverId: server.id, now: NOW }),
+    );
+    const [agent] = await db.select({ displayName: agents.displayName }).from(agents).where(eq(agents.id, bot.agentId));
+    assert.equal(agent?.displayName, "Bot Next: raft message send");
+  });
+
   dbTest("is idempotent: repeat activation returns the same binding", async ({ db, seed }) => {
     const owner = await seed.human();
     const server = await seed.server({ owner });

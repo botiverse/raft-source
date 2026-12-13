@@ -4,20 +4,25 @@
 // in which order; clients only draw it (CTO, #proj-mobile:#177). Contract and
 // ranking: docs/contracts/web-search.md.
 //
-// Cost (product lead, same thread): query-driven only, never the whole
-// eligible set. Each group is a constant number of queries however many
-// matches there are:
-// - channels: 1 match query (server-scoped through idx_channels_server_name_type,
-//   whose predicate it repeats), the visibility batch
+// Matching is the clients' local ranker's (shared searchEntityRanking.ts:
+// pinyin, pinyin initials, letters in order, names without separators, a
+// person's description, the reader's own row by "me"), so the server finds
+// every row a client drew from local data (#triage:#774). It runs in memory
+// over the server's candidate rows, read narrow (id, names, description);
+// each source reads its candidates with LIMIT cap + 1, and only past
+// CORE_SEARCH_IN_MEMORY_MAX_ROWS reads again with the literal ILIKE filter in
+// SQL (literal matches only). Each group is a constant number of queries
+// however many rows match:
+// - channels: 1 candidate read (server-scoped through idx_channels_server_name_type,
+//   whose predicate it repeats), for the matches the visibility batch
 //   (filterUserAccessibleChannelIds, the one human rule visibilityService
 //   reuses), 1 membership read; then for the page only: the Guest-channel
 //   read (owners/admins), the joint metadata batch and one quota read.
-// - people: the viewer's role and directory switch, 1 human match query
-//   (server_members' primary key, each person by id), 1 agent match query (idx_agents_server),
+// - people: the viewer's role and directory switch, a candidate read for
+//   humans (server_members' primary key, each person by
+//   id) and for agents (idx_agents_server),
 //   then 1 DM-identity read for the page (idx_dm_channel_identities_peer) and,
 //   when the page has DMs, one quota read (DMs read-only by the plan).
-// Matching is a case-insensitive substring (ILIKE) filter inside one
-// server's rows; no trigram index (docs/contracts/web-search.md, Performance).
 import { createHash } from "node:crypto";
 import { and, asc, eq, ilike, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
@@ -31,6 +36,13 @@ import {
   type WebSearchCoreGroupId,
   type WebSearchItemsByCoreGroup,
 } from "@botiverse/raft-shared";
+import {
+  compareSearchEntities,
+  matchSearchEntity,
+  prepareSearchEntityQuery,
+  SEARCH_ENTITY_SELF_ALIASES,
+  type SearchEntityMatch,
+} from "@botiverse/raft-shared/src/searchEntityRanking";
 import { getDb } from "../db/index";
 import { agents, channelHumans, channels, dmChannelIdentities, serverAgentMembers, serverMembers, users } from "../db/schema";
 import { notAgentLoungeChannel } from "./agentLoungeService";
@@ -52,27 +64,21 @@ export type CoreSearchPage<T> =
   | { kind: "page"; items: T[]; nextCursor: SearchCursor | null; total: number }
   | { kind: "invalid_cursor" };
 
-// ---- matching and ranking (the one place; docs/contracts/web-search.md) ----
+// ---- matching and ranking: shared searchEntityRanking.ts (docs/contracts/web-search.md) ----
 
-/** How well `text` matches `q` (both lowercased): lower is stronger; null: no match. */
-export type MatchStrength = 0 | 1 | 2 | 3;
-const WORD_SEPARATOR = /[\s\-_./]/;
+/**
+ * A source (channels, humans, agents) with more candidate rows than this in
+ * one server is filtered in SQL by the literal words instead (ILIKE; no
+ * fuzzy matches), so a search never reads or scores an unbounded number of
+ * rows. Matching 5,000 rows with nothing cached costs ~35 ms of CPU, 10,000
+ * ~60 ms (#triage:#774).
+ */
+export const CORE_SEARCH_IN_MEMORY_MAX_ROWS = 5_000;
+let inMemoryMaxRows = CORE_SEARCH_IN_MEMORY_MAX_ROWS;
 
-export function matchStrength(text: string | null | undefined, q: string): MatchStrength | null {
-  if (!text) return null;
-  const value = text.toLowerCase();
-  if (value === q) return 0;
-  if (value.startsWith(q)) return 1;
-  for (let at = value.indexOf(q, 1); at !== -1; at = value.indexOf(q, at + 1)) {
-    if (WORD_SEPARATOR.test(value[at - 1]!)) return 2;
-  }
-  return value.includes(q) ? 3 : null;
-}
-
-/** The words as matched: trimmed, lowercased, inner whitespace collapsed, a leading `#`/`@` dropped. */
-export function normalizeCoreQuery(q: string, sigil: "#" | "@"): string {
-  const words = q.trim().toLowerCase().replace(/\s+/g, " ");
-  return (words.startsWith(sigil) ? words.slice(1) : words).trim();
+/** Tests only: a lower cap, to reach the ILIKE fallback; null restores it. */
+export function __setCoreSearchInMemoryMaxRowsForTests(max: number | null): void {
+  inMemoryMaxRows = max ?? CORE_SEARCH_IN_MEMORY_MAX_ROWS;
 }
 
 /** ILIKE '%q%' with the pattern characters escaped. */
@@ -81,21 +87,23 @@ function containsPattern(q: string): string {
 }
 
 /**
- * The sort key of a match: band (0 exact name, 1 other name match, 2 only the
- * description), then tier (channels: live joined 0, live not joined 1,
- * archived 2; people 0), then strength, then name, then id.
+ * Reads a source's candidates: with no pattern, all of them, at most `limit`
+ * rows; with a pattern, only those whose names or description contain it.
  */
-interface Ranked { band: number; tier: number; strength: number; name: string; id: string }
+type CandidateRead<T> = (filter: { pattern: null; limit: number } | { pattern: string; limit: null }) => Promise<T[]>;
 
-export function compareRanked(a: Ranked, b: Ranked): number {
-  return a.band - b.band || a.tier - b.tier || a.strength - b.strength
-    || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
-    || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+/**
+ * The source's candidate rows: all of them in one read (LIMIT cap + 1), or,
+ * past the cap, a second read of those matching the words literally. The
+ * common path is one query per source (Tenny, #triage:#774).
+ */
+async function readCandidates<T>(read: CandidateRead<T>, words: string): Promise<T[]> {
+  const all = await read({ pattern: null, limit: inMemoryMaxRows + 1 });
+  if (all.length <= inMemoryMaxRows) return all;
+  return read({ pattern: containsPattern(words), limit: null });
 }
 
-function bandOf(strength: number): number {
-  return strength === 0 ? 0 : strength <= 3 ? 1 : 2;
-}
+interface Ranked { match: SearchEntityMatch; tier: number; name: string; id: string }
 
 // ---- cursors: an offset into the ranked matches, bound to the group and the words ----
 
@@ -125,25 +133,32 @@ function pageOf<T extends Ranked>(group: WebSearchCoreGroupId, q: string, ranked
 
 export async function searchChannels(input: CoreSearchInput): Promise<CoreSearchPage<ChannelSearchHit>> {
   const { userId, serverId } = input.viewer;
-  const q = normalizeCoreQuery(input.q, "#");
+  const query = prepareSearchEntityQuery(input.q, "#");
+  const q = query.words;
   const offset = readCoreCursor("channels", q, input.cursor);
   if (offset === null) return { kind: "invalid_cursor" };
   if (q.length === 0) return { kind: "page", items: [], nextCursor: null, total: 0 };
   const db = getDb();
-  const pattern = containsPattern(q);
 
-  // 1. The matches in the reader's server. Same predicate as
+  // 1. The server's channels, matched in memory. Same predicate as
   // idx_channels_server_name_type (server_id, name; type in channel/private/joint, not deleted).
-  const matched = await db
-    .select({ id: channels.id, serverId: channels.serverId, name: channels.name, description: channels.description, type: channels.type, archivedAt: channels.archivedAt })
-    .from(channels)
-    .where(and(
-      eq(channels.serverId, serverId),
-      inArray(channels.type, ["channel", "private", "joint"]),
-      isNull(channels.deletedAt),
-      or(ilike(channels.name, pattern), ilike(channels.description, pattern)),
-      notAgentLoungeChannel(channels.id),
-    ));
+  const inServer = and(
+    eq(channels.serverId, serverId),
+    inArray(channels.type, ["channel", "private", "joint"]),
+    isNull(channels.deletedAt),
+    notAgentLoungeChannel(channels.id),
+  );
+  const candidates = await readCandidates(({ pattern, limit }) => {
+    const read = db
+      .select({ id: channels.id, serverId: channels.serverId, name: channels.name, description: channels.description, type: channels.type, archivedAt: channels.archivedAt })
+      .from(channels)
+      .where(pattern === null ? inServer : and(inServer, or(ilike(channels.name, pattern), ilike(channels.description, pattern))));
+    return limit === null ? read : read.limit(limit);
+  }, q);
+  const matched = candidates.flatMap((row) => {
+    const match = matchSearchEntity(query, { names: [row.name], description: row.description });
+    return match ? [{ ...row, match }] : [];
+  });
   if (matched.length === 0) return { kind: "page", items: [], nextCursor: null, total: 0 };
 
   // 2. Of those, what the reader can read (Guests, #all, private and joint membership): core's one rule.
@@ -166,10 +181,8 @@ export async function searchChannels(input: CoreSearchInput): Promise<CoreSearch
     const joined = type === "joint" ? true
       : isAllSystemChannel(row) ? !isGuest && (isEnabledAllChannel(row) || member.has(row.id))
       : member.has(row.id);
-    const nameStrength = matchStrength(row.name, q);
-    const strength = nameStrength ?? 4;
-    return [{ row, type, archived, joined, band: bandOf(strength), tier: archived ? 2 : joined ? 0 : 1, strength, name: row.name.toLowerCase(), id: row.id }];
-  }).sort(compareRanked);
+    return [{ row, type, archived, joined, match: row.match, tier: archived ? 2 : joined ? 0 : 1, name: row.name.toLowerCase(), id: row.id }];
+  }).sort(compareSearchEntities);
   const { page, nextCursor } = pageOf("channels", q, ranked, offset, input.limit);
   if (page.length === 0) return { kind: "page", items: [], nextCursor, total: ranked.length };
 
@@ -207,11 +220,12 @@ export async function searchChannels(input: CoreSearchInput): Promise<CoreSearch
 
 // ---- people ----
 
-interface PersonRow { kind: "human" | "agent"; id: string; name: string; displayName: string | null; avatarUrl: string | null; role: string | null }
+interface PersonRow { kind: "human" | "agent"; id: string; name: string; displayName: string | null; description: string | null; avatarUrl: string | null; role: string | null }
 
 export async function searchPeople(input: CoreSearchInput): Promise<CoreSearchPage<PersonSearchHit>> {
   const { userId, serverId } = input.viewer;
-  const q = normalizeCoreQuery(input.q, "@");
+  const query = prepareSearchEntityQuery(input.q, "@");
+  const q = query.words;
   const offset = readCoreCursor("people", q, input.cursor);
   if (offset === null) return { kind: "invalid_cursor" };
   const empty = { kind: "page" as const, items: [], nextCursor: null, total: 0 };
@@ -223,50 +237,56 @@ export async function searchPeople(input: CoreSearchInput): Promise<CoreSearchPa
   ]);
   // Guests have no member directory (GET /servers/:id/members is 403 to them) and no DMs.
   if (role === null || role === "guest") return empty;
-  const pattern = containsPattern(q);
-
   // The Members page's rule (serverService.listServerMemberDirectory): Guests
   // only for owners and admins; only yourself where the directory is hidden.
   const humanScope: SQL = hideHumans
     ? sql`AND sm.user_id = ${userId}`
     : isAdminOrOwner(role) ? sql`` : sql`AND (sm.role <> 'guest' OR sm.user_id = ${userId})`;
+  // Driven from the server's members (server_members' primary key), each
+  // person read by id (OFFSET 0 keeps the lookup per member): the cost is
+  // the server's size, never the deployment's users table.
+  const humansInServer = sql`
+    FROM ${serverMembers} sm
+    CROSS JOIN LATERAL (
+      SELECT u.id, u.name, u.display_name, u.description, u.avatar_url, u.retired_at FROM ${users} u WHERE u.id = sm.user_id OFFSET 0
+    ) person
+    WHERE sm.server_id = ${serverId} ${humanScope}
+      AND person.retired_at IS NULL`;
+  // Live agents the reader may find (never another person's assistant; an App's Bot only while bound): the web's isSearchableAgent.
+  const agentsInServer = and(
+    eq(agents.serverId, serverId),
+    isNull(agents.deletedAt),
+    agentFindableBy({ userId }),
+    activeAppBotOrOrdinaryAgent(),
+  );
   const [humans, agentRows] = await Promise.all([
-    // Driven from the server's members (server_members' primary key), each
-    // person read by id (OFFSET 0 keeps the lookup per member): the cost is
-    // the server's size, never the deployment's users table.
-    db.execute(sql`
-      SELECT person.id, person.name, person.display_name AS "displayName", person.avatar_url AS "avatarUrl", sm.role
-      FROM ${serverMembers} sm
-      CROSS JOIN LATERAL (
-        SELECT u.id, u.name, u.display_name, u.avatar_url, u.retired_at FROM ${users} u WHERE u.id = sm.user_id OFFSET 0
-      ) person
-      WHERE sm.server_id = ${serverId} ${humanScope}
-        AND person.retired_at IS NULL
-        AND (person.name ILIKE ${pattern} OR person.display_name ILIKE ${pattern})
-    `).then((result) => result.rows as Array<{ id: string; name: string; displayName: string | null; avatarUrl: string | null; role: string }>),
-    // Live agents the reader may find (never another person's assistant; an App's Bot only while bound): the web's isSearchableAgent.
-    db.select({ id: agents.id, name: agents.name, displayName: agents.displayName, avatarUrl: agents.avatarUrl, role: serverAgentMembers.role })
-      .from(agents)
-      .leftJoin(serverAgentMembers, and(eq(serverAgentMembers.agentId, agents.id), eq(serverAgentMembers.serverId, serverId)))
-      .where(and(
-        eq(agents.serverId, serverId),
-        isNull(agents.deletedAt),
-        agentFindableBy({ userId }),
-        activeAppBotOrOrdinaryAgent(),
-        or(ilike(agents.name, pattern), ilike(agents.displayName, pattern)),
-      ))
-      .orderBy(asc(agents.createdAt)),
+    // Past the cap the reader's own row is read too: it may match only by its aliases ("me").
+    readCandidates(({ pattern, limit }) => db.execute(sql`
+        SELECT person.id, person.name, person.display_name AS "displayName", person.description, person.avatar_url AS "avatarUrl", sm.role
+        ${humansInServer}
+        ${pattern === null ? sql`LIMIT ${limit}` : sql`AND (person.name ILIKE ${pattern} OR person.display_name ILIKE ${pattern} OR person.description ILIKE ${pattern} OR sm.user_id = ${userId})`}
+      `).then((result) => result.rows as Array<{ id: string; name: string; displayName: string | null; description: string | null; avatarUrl: string | null; role: string }>), q),
+    readCandidates(({ pattern, limit }) => {
+      const read = db.select({ id: agents.id, name: agents.name, displayName: agents.displayName, description: agents.description, avatarUrl: agents.avatarUrl, role: serverAgentMembers.role })
+        .from(agents)
+        .leftJoin(serverAgentMembers, and(eq(serverAgentMembers.agentId, agents.id), eq(serverAgentMembers.serverId, serverId)))
+        .where(pattern === null ? agentsInServer : and(agentsInServer, or(ilike(agents.name, pattern), ilike(agents.displayName, pattern), ilike(agents.description, pattern))));
+      return limit === null ? read : read.limit(limit);
+    }, q),
   ]);
   const rows: PersonRow[] = [
     ...humans.map((row) => ({ kind: "human" as const, ...row })),
     ...agentRows.map((row) => ({ kind: "agent" as const, ...row })),
   ];
   const ranked = rows.flatMap((row) => {
-    const strengths = [matchStrength(row.name, q), matchStrength(row.displayName, q)].filter((s): s is MatchStrength => s !== null);
-    if (strengths.length === 0) return [];
-    const strength = Math.min(...strengths);
-    return [{ row, band: bandOf(strength), tier: 0, strength, name: (row.displayName || row.name).toLowerCase(), id: `${row.kind}:${row.id}` }];
-  }).sort(compareRanked);
+    // The local ranker's fields (web searchEntities.ts): the shown name, the handle, the description; the reader's own row also by "me" etc.
+    const match = matchSearchEntity(query, {
+      names: [row.displayName || row.name, row.name],
+      description: row.description,
+      aliases: row.kind === "human" && row.id === userId ? SEARCH_ENTITY_SELF_ALIASES : [],
+    });
+    return match ? [{ row, match, tier: 0, name: (row.displayName || row.name).toLowerCase(), id: `${row.kind}:${row.id}` }] : [];
+  }).sort(compareSearchEntities);
   const { page, nextCursor } = pageOf("people", q, ranked, offset, input.limit);
 
   // The reader's DMs with the page's people, one indexed read.

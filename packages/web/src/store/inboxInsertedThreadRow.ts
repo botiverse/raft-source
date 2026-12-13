@@ -121,6 +121,8 @@ export function buildInsertedThreadRow(input: ThreadInsertInput): InsertedThread
     parentChannelName: followed.parentChannelName,
     parentChannelType: context.parentChannelType,
     parentMessagePreview: followed.parentMessagePreview,
+    // Delete for me (slock#18123): a root this person hid reads as the muted line, not as a thread without words.
+    ...(followed.hiddenForMe === true ? { hiddenForMe: true } : {}),
     parentMessageSenderType: followed.parentMessageSenderType as ThreadInboxItem["parentMessageSenderType"],
     parentMessageSenderId: followed.parentMessageSenderId,
     latestActivityPreview: message.content,

@@ -1,4 +1,5 @@
 import api from "../../api/client";
+import { fetchVideoFileFrameRate } from "./video/videoFrameRate";
 import { useMediaPreviewStore } from "../../store/mediaPreviewStore";
 import type { MediaPreviewCommentContext, MediaPreviewKind } from "../../store/mediaPreviewStore";
 import type { MessageAttachment } from "../../store/messageStore";
@@ -27,6 +28,8 @@ export async function openMediaPreview(
   const store = useMediaPreviewStore.getState();
   store.setLoadingId(attachment.id);
   try {
+    // The frame rate is read alongside the link, so a frame step is right from the first press.
+    if (kind === "video") void fetchVideoFileFrameRate(attachment.id);
     const { data } = await api.get<{ url: string }>(ENDPOINT[kind](attachment.id));
     useMediaPreviewStore.getState().open({ kind, attachment, url: data.url, commentContext: options?.commentContext });
   } catch (err) {

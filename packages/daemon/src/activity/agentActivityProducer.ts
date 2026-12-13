@@ -38,6 +38,8 @@ export type DaemonActivityInput = {
   waitNotice?: AgentWaitNoticeDiagnostic;
   /** The session's reported live service tier (e.g. `default`, `priority`, `fast`). */
   serviceTier?: string;
+  /** The session's reported live applied reasoning effort (e.g. `medium`, `high`). */
+  appliedReasoningEffort?: string;
 };
 
 export type DaemonActivityDrop = {
@@ -153,6 +155,7 @@ export function buildDaemonActivityMessage(input: DaemonActivityInput): DaemonAc
       ...(input.deliveryHold ? { deliveryHold: input.deliveryHold } : {}),
       ...(input.waitNotice ? { waitNotice: input.waitNotice } : {}),
       ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
+      ...(input.appliedReasoningEffort ? { appliedReasoningEffort: input.appliedReasoningEffort } : {}),
     },
   };
 }

@@ -39,10 +39,11 @@ const MSG_SENT = "12345678-9abc-4def-8123-456789abcdef";
 
 const SERVER_INFO = {
   runtimeContext: {
-    agentId: "agent-pin",
+    // Ids as the Server sends them (UUIDs): the overview prints an id on its label's line only when it is one.
+    agentId: "0a1b2c3d-1111-4222-8333-444455556666",
     runtime: "claude",
     model: "claude-opus",
-    serverId: "server-1",
+    serverId: "5e4d3c2b-1111-4222-8333-444455556666",
     machineName: "build-box",
     workspacePath: "/workspace/agent-pin",
   },
@@ -90,6 +91,8 @@ const historyGeneral = {
   ],
   has_more: false,
   has_older: false,
+  // A current Server answers this CLI (it declares message-frames) with the writing it measured the page in.
+  measured_writing: "frames",
   has_newer: false,
   last_read_seq: 40,
   model_seen_up_to_seq: 43,
@@ -109,6 +112,8 @@ const historyDm = {
   ],
   has_more: false,
   has_older: false,
+  // A current Server answers this CLI (it declares message-frames) with the writing it measured the page in.
+  measured_writing: "frames",
   has_newer: false,
   last_read_seq: 6,
   model_seen_up_to_seq: 7,
@@ -128,6 +133,8 @@ const historyThread = {
   ],
   has_more: false,
   has_older: false,
+  // A current Server answers this CLI (it declares message-frames) with the writing it measured the page in.
+  measured_writing: "frames",
   has_newer: false,
 };
 
@@ -220,7 +227,7 @@ const claimConflict = {
   kind: "claim_conflict",
   conflictScope: "implementation_execution",
   blockedActions: ["claim"],
-  unblockedActionExamples: ["comment in thread"],
+  unblockedActionExamples: ["read", "coordinate", "review"],
   currentAssignee: { type: "agent", name: "scout" },
   taskStatus: "in_progress",
   claimedAt: "2026-10-03T09:00:00.000Z",
@@ -427,6 +434,7 @@ test("inbox read / dismiss", async () => {
     data: {
       target: "#general",
       kind: "conversation",
+      measured_writing: "frames",
       entries: [
         { seq: 1201, message_id: MSG_PARENT, channel_type: "channel", channel_name: "general", timestamp: "2026-10-03T11:40:00.000Z", sender_type: "human", sender_name: "richard", content: "deploy is green" },
         { seq: 1202, message_id: MSG_REPLY, channel_type: "channel", channel_name: "general", timestamp: "2026-10-03T11:41:00.000Z", sender_type: "agent", sender_name: "scout", content: "thanks" },

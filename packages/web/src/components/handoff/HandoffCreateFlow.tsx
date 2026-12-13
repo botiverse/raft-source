@@ -3,6 +3,7 @@ import type { ChangeEvent } from "react";
 import { useIntl } from "react-intl";
 import { useNavigate } from "react-router-dom";
 import { FolderOpen, Search, TriangleAlert } from "lucide-react";
+import { suggestAgentName, validateAgentNameReason } from "@botiverse/raft-shared";
 
 import { useAgentStore } from "../../store/agentStore";
 import type { Agent } from "../../store/agentStore";
@@ -13,16 +14,22 @@ import { useServerStore } from "../../store/serverStore";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import { Badge, Banner, BannerDescription, Button, Card, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Input, InputGroup, InputGroupAddon, InputGroupInput, ScrollArea, SegmentedControl, Spinner, ListRow, ListRowBody, ListRowGroup, ListRowIcon, ListRowMeta, ListRowTitle, TextLink, helperText } from "@botiverse/raft-ui";
 import {
+  agentNameFromFolder,
   dirBasename,
+  freeAgentName,
   getHandoffBridge,
   pickLocalOnlineMachine,
   searchReducer,
   TOOL_LABEL,
+  withServerSentence,
 } from "./handoffSessions";
 import type { LocalSession, SessionExcerpt } from "./handoffSessions";
 import { useLocalComputerIdentity } from "../machine/localComputer/localComputerStore";
 import { HandoffToolTab } from "./HandoffToolTab";
 import { DialogCardFooter, DialogCommit } from "../ui/NarrowDialog";
+import StableField from "../agent/StableField";
+import { formatNameValidationError } from "../../i18n/nameValidation";
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 
 // Desktop-only Handoff flow (#kabi-desktop task #13; design: raft-artifacts
 // desktop-handoff-design v2). Since task #104 it is the "start from a local
@@ -46,6 +53,12 @@ export interface HandoffFlowState {
 }
 
 const HANDOFF_TOOLS = ["claude-code", "codex"] as const;
+
+/** Names already taken by agents or members, so a suggested fallback name does not collide (as in Create Agent). */
+function takenAgentNames(): string[] {
+  const agents = useAgentStore.getState().agents.filter((agent) => !agent.deletedAt).map((agent) => agent.name);
+  return [...agents, ...useServerStore.getState().members.map((member) => member.name)];
+}
 
 export default function HandoffCreateFlow({ onClose, onStateChange }: {
   /** Closes the hosting Create Agent dialog (Cancel, and after a successful handoff). */
@@ -86,6 +99,9 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
   const [excerptFailed, setExcerptFailed] = useState(false);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  // As in Create Agent: a name the user typed is only reported invalid once
+  // they try to submit; from then on it is checked live as they correct it.
+  const [nameValidationAttempted, setNameValidationAttempted] = useState(false);
   const [createdAgent, setCreatedAgent] = useState<Agent | null>(null);
   // Full-content search runs in the desktop main process (bodies live on disk).
   // A reducer keeps the scan effect to plain dispatches (one state machine).
@@ -225,7 +241,13 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
     setCreateError(null);
     setCreatedAgent(null);
     reportState({ creating: false, createdAgent: null });
-    setAgentName(dirBasename(session.cwd) ?? TOOL_LABEL[session.tool]);
+    setNameValidationAttempted(false);
+    // The folder name, made into a name the server accepts (`my.app` → `my-app`)
+    // and not already taken (a second take-over from the same folder: `my-app-2`);
+    // else a suggested name, as Create Agent defaults to.
+    const taken = takenAgentNames();
+    const folderName = agentNameFromFolder(dirBasename(session.cwd));
+    setAgentName((folderName && freeAgentName(folderName, taken)) ?? suggestAgentName(taken));
     briefingRandomIdRef.current = null;
     const generation = ++excerptGenRef.current;
     if (bridge) {
@@ -270,6 +292,12 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
 
   const confirm = useCallback(async () => {
     if (!selected || !localMachine || creating) return;
+    // Nothing the server would refuse for its name reaches it: the field says why.
+    // (A briefing retry does not resend the name — the agent already exists.)
+    if (!createdAgent && validateAgentNameReason(agentName) !== null) {
+      setNameValidationAttempted(true);
+      return;
+    }
     setCreating(true);
     reportState({ creating: true, createdAgent });
     setCreateError(null);
@@ -278,7 +306,7 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
     let agent = createdAgent;
     if (!agent) {
       try {
-        agent = await createAgent(agentName.trim() || (dirBasename(selected.cwd) ?? "handoff"), {
+        agent = await createAgent(agentName.trim(), {
           // The folder goes in the briefing below, not the description (#triage:#541).
           description: formatMessage({ id: "handoff.agent.description" }, { tool: TOOL_LABEL[selected.tool] }),
           // The agent must continue on the session's own runtime — a Codex
@@ -291,7 +319,9 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
         setCreatedAgent(agent);
       } catch (error) {
         if (!mountedRef.current) return;
-        setCreateError(error instanceof Error ? error.message : String(error));
+        // The server's sentence (a refused or taken name, a limit), not axios's
+        // "Request failed with status code 400"; else local copy, as in Create Agent.
+        setCreateError(refusalSentenceOf(error) ?? formatMessage({ id: "agent.create.failedCreate" }));
         setCreating(false);
         reportState({ creating: false, createdAgent: null });
         return;
@@ -317,10 +347,10 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
       if (serverSlug) navigate(`/s/${serverSlug}/dm/${dm.id}`);
     } catch (error) {
       if (!mountedRef.current) return;
-      const detail = error instanceof Error ? error.message : String(error);
-      setCreateError(
-        `${formatMessage({ id: "handoff.wizard.briefingFailed" }, { name: agent.displayName ?? agent.name })} ${detail}`,
-      );
+      setCreateError(withServerSentence(
+        formatMessage({ id: "handoff.wizard.briefingFailed" }, { name: agent.displayName ?? agent.name }),
+        error,
+      ));
       setCreating(false);
       reportState({ creating: false, createdAgent: agent });
     }
@@ -329,6 +359,13 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
   const handleConfirmClick = useCallback(() => {
     void confirm();
   }, [confirm]);
+
+  const nameValidationError = formatNameValidationError(
+    validateAgentNameReason(agentName),
+    "handoff.wizard.agentName",
+    formatMessage,
+  );
+  const inlineNameError = nameValidationAttempted && !createdAgent ? nameValidationError : null;
 
   const handleAgentNameChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
     setAgentName(event.target.value);
@@ -388,16 +425,22 @@ export default function HandoffCreateFlow({ onClose, onStateChange }: {
           </Banner>
         )}
 
-        <label className="mb-1 block text-footnote font-semibold text-foreground-muted" htmlFor="handoff-agent-name">
-          {formatMessage({ id: "handoff.wizard.agentName" })}
-        </label>
-        <Input
-          id="handoff-agent-name"
-          value={agentName}
-          onChange={handleAgentNameChange}
-          data-testid="handoff-agent-name-input"
-          className="mb-3 w-full"
-        />
+        <StableField
+          label={formatMessage({ id: "handoff.wizard.agentName" })}
+          required
+          error={inlineNameError}
+          reserveMessage={false}
+          htmlFor="handoff-agent-name"
+          className="mb-3"
+        >
+          <Input
+            id="handoff-agent-name"
+            value={agentName}
+            onChange={handleAgentNameChange}
+            data-testid="handoff-agent-name-input"
+            className="w-full"
+          />
+        </StableField>
 
         {/* DS PropertyList: what the session fixes (model, directory, Computer)
             is read-only; its machine values are Space Mono. */}

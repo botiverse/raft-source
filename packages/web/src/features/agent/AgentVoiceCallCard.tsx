@@ -1,14 +1,11 @@
-// Raft voice calls (#wg-runtime-form:#22): the call window, placed and wired.
+// Agent voice calls: the call window, placed and wired.
 // AgentVoiceCallPanel floats where notices go (16px above the composer or the
 // tab bar, the trailing corner from `sm` up; ReferralSourcePrompt's place), at
 // z-app: over the page, under every popup, dialog and toast. Its buttons act
 // on the call store; its timer ticks every second while the call is up.
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
-import type { AgentVoiceCallFeedbackRequest } from "@botiverse/raft-shared";
 import { toastViewportNoticeMoved, useToastViewportBottom, useToastViewportNotice } from "../../components/toastViewportBottom";
-import { usePrivacyModeState } from "../../store/usePrivacyModeState";
-import { submitAgentVoiceCallFeedback } from "./agentVoiceCallClient";
 import { setAgentVoiceCallWindow, useAgentVoiceCallStore } from "./agentVoiceCallStore";
 import type { AgentVoiceCall } from "./agentVoiceCallStore";
 import { AgentVoiceCallPanel } from "./AgentVoiceCallPanel";
@@ -34,11 +31,6 @@ export function AgentVoiceCallCard({ call }: { call: AgentVoiceCall }) {
   const toggleSpeaker = useAgentVoiceCallStore((s) => s.toggleSpeaker);
   const unlockPlayback = useAgentVoiceCallStore((s) => s.unlockPlayback);
   const now = useClock(call.phase === "live" || call.phase === "reconnecting");
-  const privacyMode = usePrivacyModeState();
-  const handleSubmitFeedback = useCallback(async (payload: AgentVoiceCallFeedbackRequest) => {
-    if (!call.callId) return;
-    await submitAgentVoiceCallFeedback(call.agent.id, call.callId, call.serverId, payload);
-  }, [call.agent.id, call.callId, call.serverId]);
 
   // Where notices go, as the referral prompt does: above the composer; a toast shown with it stacks above it.
   const noticeRef = useToastViewportNotice();
@@ -61,7 +53,6 @@ export function AgentVoiceCallCard({ call }: { call: AgentVoiceCall }) {
         onToggleMute={toggleMute}
         onToggleSound={toggleSpeaker}
         onUnlockPlayback={unlockPlayback}
-        onSubmitFeedback={call.callId && privacyMode === "off" ? handleSubmitFeedback : undefined}
       />
     </div>
   );

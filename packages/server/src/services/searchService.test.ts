@@ -206,7 +206,7 @@ test("search row-check visible set is one predicate from the channel side", () =
   assert.doesNotMatch(rendered, /\bmessages\b/);
 });
 
-test("relevance search collects text matches first, then keeps the visible ones before ranking", () => {
+test("relevance search collects text matches first, ranks the visible ones on the timeline, and reads messages for the page only", () => {
   const dialect = new PgDialect();
   const rendered = normalizeSql(dialect.sqlToQuery(buildSearchCandidateCtes({
     tsQuery: sql`plainto_tsquery('simple', ${"hehe"})`,
@@ -224,18 +224,23 @@ test("relevance search collects text matches first, then keeps the visible ones 
   })).sql);
 
   // A fixed shape, so the planner never chooses to run the GIN match once per
-  // visible channel: text_matches holds only ids, read from the searched
-  // servers' timeline (never every server's messages); content and rank read
-  // visible rows only, and the message's own vector is re-checked without
-  // becoming an index condition on idx_messages_search_vector_gin.
-  assert.match(rendered, /^text_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id FROM message_server_timeline t WHERE t\.server_id = ANY\(\$\d+::uuid\[\]\) AND t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)/);
-  assert.match(rendered, /\bAND m\.channel_id = tm\.channel_id AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE\b/);
+  // visible channel: text_matches holds only the timeline's own columns, read
+  // from the searched servers' timeline (never every server's messages).
+  // Visibility, rank and order are decided on those rows (rank from the
+  // timeline's copy of the vector, for visible matches only); messages is read
+  // only for the rows the page takes, in rank order, and the message's own
+  // vector is re-checked without becoming an index condition on
+  // idx_messages_search_vector_gin.
+  assert.match(rendered, /^text_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id, t\.created_at AS created_at, t\.search_vector AS search_vector FROM message_server_timeline t WHERE t\.server_id = ANY\(\$\d+::uuid\[\]\) AND t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)/);
+  assert.match(rendered, /\bvisible_matches AS \( SELECT vc\.id AS id, vc\.parent_channel_id AS parent_channel_id, tm\.id AS message_id, tm\.created_at AS created_at, ts_rank_cd\(tm\.search_vector, \(plainto_tsquery\('simple', \$\d+\)\)\) AS search_rank FROM text_matches tm JOIN visible_channels vc ON vc\.id = tm\.channel_id ORDER BY search_rank DESC, tm\.created_at DESC, tm\.id DESC OFFSET 0 \)/);
+  assert.match(rendered, /\bFROM visible_matches vc JOIN messages m ON m\.id = vc\.message_id WHERE\b/);
+  assert.match(rendered, /\bAND m\.channel_id = vc\.id AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE\b/);
+  assert.match(rendered, /\bORDER BY vc\.search_rank DESC, vc\.created_at DESC, vc\.message_id DESC LIMIT \$\d+ OFFSET \$\d+ \)$/);
+  assert.doesNotMatch(rendered, /\bts_rank_cd\(m\./);
   assert.doesNotMatch(rendered, /\bFROM messages m WHERE\b/);
   assert.doesNotMatch(rendered, /\bAND m\.search_vector @@/);
-  assert.match(rendered, /\bmatched_messages AS MATERIALIZED \(.*\bFROM text_matches tm JOIN visible_channels vc ON vc\.id = tm\.channel_id JOIN messages m ON m\.id = tm\.id WHERE\b/);
-  assert.match(rendered, /\bFROM matched_messages mm ORDER BY\b/);
   assert.doesNotMatch(rendered, /\bFROM visible_channels vc JOIN messages m\b/);
-  assert.doesNotMatch(rendered, /\bFROM matched_messages mm JOIN visible_channels vc\b/);
+  assert.doesNotMatch(rendered, /\bmatched_messages\b/);
 });
 
 test("relevance search narrows text matches to the filtered channel and keeps the exact filter after visibility", () => {
@@ -258,7 +263,7 @@ test("relevance search narrows text matches to the filtered channel and keeps th
 
   assert.match(
     rendered,
-    /^text_matches AS MATERIALIZED \(.*\bAND t\.channel_id = ANY\(ARRAY\(SELECT \$\d+::uuid\)\).*\), matched_messages AS MATERIALIZED \(.*\bAND \(m\.channel_id = \$\d+ OR vc\.parent_channel_id = \$\d+\).*\), search_candidates AS \(/,
+    /^text_matches AS MATERIALIZED \(.*\bAND t\.channel_id = ANY\(ARRAY\(SELECT \$\d+::uuid\)\).*\), visible_matches AS \(.*\), search_candidates AS \(.*\bFROM visible_matches vc JOIN messages m\b.*\bAND \(m\.channel_id = \$\d+ OR vc\.parent_channel_id = \$\d+\)/,
   );
 });
 
@@ -275,7 +280,7 @@ test("channel filter: text matches get the scope as a precomputed array, the wal
   // thread (3,241 rescans, 4.8s on a 3,240-thread channel); an InitPlan array
   // keeps it to one GIN scan.
   for (const rendered of [render("relevance"), render("recent", "text_matches_first")]) {
-    assert.match(rendered, /\bWITH visible_channels AS \(.*\), text_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id FROM message_server_timeline t WHERE t\.server_id = ANY\(\$\d+::uuid\[\]\) AND t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\) AND t\.channel_id = ANY\(ARRAY\( SELECT \$\d+::uuid UNION ALL SELECT scoped_thread\.id FROM channels scoped_thread/);
+    assert.match(rendered, /\bWITH visible_channels AS \(.*\), text_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id, t\.created_at AS created_at(?:, t\.search_vector AS search_vector)? FROM message_server_timeline t WHERE t\.server_id = ANY\(\$\d+::uuid\[\]\) AND t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\) AND t\.channel_id = ANY\(ARRAY\( SELECT \$\d+::uuid UNION ALL SELECT scoped_thread\.id FROM channels scoped_thread/);
     assert.doesNotMatch(rendered, /\bm\.channel_id IN \(/);
     assert.doesNotMatch(rendered, /\bAND m\.search_vector @@/, "the message re-check never reads idx_messages_search_vector_gin");
   }
@@ -356,6 +361,55 @@ test("server timeline walk with the joint lane: one budgeted lane per conversati
   assert.deepEqual(frontier.params.filter((param) => param === 3001 || param === 2999), [3001, 3001, 2999]);
 });
 
+test("joint walk lanes check visibility by key: the id lists once, a primary-key lookup inside each lane, never a shared visible_channels", async () => {
+  const { buildMessageSearchStatement, visibleConversationRowKeys } = await import("./searchService");
+  const dialect = new PgDialect();
+  const keys = visibleConversationRowKeys(VISIBLE_ROOTS);
+  // The storage root is a lane; ...15 is a lane outside the keys.
+  const conversationIds = ["00000000-0000-4000-8000-000000000014", "00000000-0000-4000-8000-000000000015"];
+  const statement = (walkWindow: { budget: number; jointConversationIds?: string[] }, withKeys: boolean) => dialect.sqlToQuery(buildMessageSearchStatement(
+    sql`SELECT NULL::uuid AS id, NULL::uuid AS parent_channel_id`,
+    {
+      serverId: "00000000-0000-4000-8000-000000000001",
+      sort: "recent",
+      recentPlan: "server_timeline_walk",
+      walkWindow,
+      ...(withKeys ? { walkVisibleRowKeys: keys } : {}),
+      limit: 20,
+      offset: 0,
+    },
+    sql`plainto_tsquery('simple', ${"means"})`,
+  ));
+  const query = statement({ budget: 3000, jointConversationIds: conversationIds }, true);
+  const rendered = normalizeSql(query.sql);
+
+  // No shared set for Postgres to materialize; each id list is one array parameter, once.
+  assert.doesNotMatch(rendered, /\bvisible_channels AS\b/);
+  assert.doesNotMatch(rendered, /\bJOIN visible_channels vc\b/);
+  assert.match(rendered, /\bWITH search_visible_root_ids AS MATERIALIZED \( SELECT root_id AS id FROM unnest\(\$1::uuid\[\]\) AS root_id \), search_storage_root_ids AS MATERIALIZED \( SELECT root_id AS id FROM unnest\(\$2::uuid\[\]\) AS root_id \), search_candidates AS \(/);
+  assert.equal(query.params[0], `{${keys.rootIds.join(",")}}`);
+  assert.equal(query.params[1], "{00000000-0000-4000-8000-000000000014}");
+  assert.equal(query.params.filter((param) => typeof param === "string" && param.startsWith("{")).length, 2, "no id list repeated per lane");
+
+  // Every lane looks its rows' channel up by primary key and checks it before its own LIMIT.
+  const byKeyLane = (laneFilter: string) => new RegExp(String.raw`\( SELECT t\.message_id AS "id"(?:(?!UNION ALL).)*\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id JOIN \( SELECT visible_channels\.id AS id, COALESCE\(visible_channels\.parent_channel_id, visible_channels\.id\) AS parent_channel_id FROM channels visible_channels WHERE visible_channels\.deleted_at IS NULL AND \((?:(?!UNION ALL).)*\) vc ON vc\.id = m\.channel_id WHERE ${laneFilter}(?:(?!UNION ALL).)*ORDER BY t\.created_at DESC, t\.message_id DESC LIMIT \$\d+\)`, "g");
+  assert.equal(rendered.match(byKeyLane(String.raw`t\.server_id = \$\d+`))?.length, 1, "the host lane");
+  assert.equal(rendered.match(byKeyLane(String.raw`t\.conversation_id = \$\d+::uuid`))?.length, 2, "one per joint conversation");
+  const lookup = String.raw`\(visible_channels\.id IN \(SELECT id FROM search_visible_root_ids\) OR visible_channels\.parent_channel_id IN \(SELECT id FROM search_visible_root_ids\)\) AND \( visible_channels\.server_id = \$\d+ OR COALESCE\(visible_channels\.parent_channel_id, visible_channels\.id\) IN \(SELECT id FROM search_storage_root_ids\) \)`;
+  // A lane whose conversation is a visible storage root passes that root's
+  // own rows first; any other row (and a lane outside the keys) takes the lookup.
+  assert.equal(rendered.match(new RegExp(String.raw`WHERE visible_channels\.deleted_at IS NULL AND \(${lookup}\) \) vc`, "g"))?.length, 2, "the host lane and the lane outside the keys");
+  assert.equal(rendered.match(new RegExp(String.raw`WHERE visible_channels\.deleted_at IS NULL AND \(COALESCE\(visible_channels\.parent_channel_id, visible_channels\.id\) = \$\d+::uuid OR \(${lookup}\)\) \) vc`, "g"))?.length, 1, "the storage root's lane");
+
+  // The flag-off walk (no joint lanes) and a caller without keys: the shared set, unchanged.
+  for (const [walkWindow, withKeys] of [[{ budget: 3000 }, true], [{ budget: 3000, jointConversationIds: conversationIds }, false]] as const) {
+    const shared = normalizeSql(statement(walkWindow, withKeys).sql);
+    assert.match(shared, /\bWITH visible_channels AS \(/);
+    assert.doesNotMatch(shared, /\bsearch_visible_root_ids\b/);
+  }
+  assert.deepEqual(statement({ budget: 3000 }, true), statement({ budget: 3000 }, false), "flag off: the keys change nothing");
+});
+
 test("filter-only search keeps the page-first visible-channel plan", () => {
   const dialect = new PgDialect();
   const rendered = normalizeSql(dialect.sqlToQuery(buildSearchCandidateCtes({
@@ -420,10 +474,14 @@ test("recent search on a bounded term takes text matches first and orders by tim
   })).sql);
 
   assert.match(rendered, /^text_matches AS MATERIALIZED \(/);
-  assert.match(rendered, /\bFROM text_matches tm JOIN visible_channels vc ON vc\.id = tm\.channel_id\b/);
-  // Same order as the walk (created_at, then id), and no ts_rank_cd over the matches.
-  assert.match(rendered, /\b0 AS "searchRank" FROM matched_messages mm ORDER BY mm\.created_at DESC, mm\.id DESC\b/);
+  assert.match(rendered, /\bFROM text_matches tm JOIN visible_channels vc ON vc\.id = tm\.channel_id ORDER BY tm\.created_at DESC, tm\.id DESC OFFSET 0\b/);
+  // Same order as the walk (created_at, then id), no ts_rank_cd over the
+  // matches, and no vector carried out of the timeline.
+  assert.match(rendered, /\bvc\.search_rank AS "searchRank" FROM visible_matches vc JOIN messages m ON m\.id = vc\.message_id\b/);
+  assert.match(rendered, /\bORDER BY vc\.created_at DESC, vc\.message_id DESC LIMIT\b/);
+  assert.match(rendered, /\b0 AS search_rank\b/);
   assert.doesNotMatch(rendered, /\bts_rank_cd\b/);
+  assert.doesNotMatch(rendered, /\bt\.search_vector AS\b/);
 });
 
 test("breadth probe uses non-executing EXPLAIN over the viewer-scoped filtered FTS query", () => {
@@ -490,7 +548,7 @@ test("olderHidden count reads the text match through the searched servers' timel
   assert.match(rendered, /\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id JOIN visible_channels vc ON vc\.id = m\.channel_id WHERE t\.server_id = ANY\(\$\d+::uuid\[\]\) AND t\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\) AND t\.channel_id = ANY\(ARRAY\(SELECT \$\d+::uuid\)\) AND t\.created_at >= \$\d+ AND m\.channel_id = t\.channel_id AND \(/);
   // The message is re-checked (a stale timeline row can only drop a match),
   // written so it can never be an index condition on idx_messages_search_vector_gin.
-  assert.match(rendered, /\bAND m\.sender_id = \$\d+ AND m\.created_at >= \$\d+ AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE AND m\.created_at < \$\d+ AND t\.created_at < \$\d+ LIMIT \$\d+\b/);
+  assert.match(rendered, /\bAND m\.sender_id = \$\d+ AND m\.created_at >= \$\d+ AND \(m\.search_vector @@ \(plainto_tsquery\('simple', \$\d+\)\)\) IS TRUE AND m\.created_at < \$\d+ AND strpos\(m\.content, 'msg='\) = 0 AND t\.created_at < \$\d+ LIMIT \$\d+\b/);
   assert.doesNotMatch(rendered, /\bAND m\.search_vector @@/);
   assert.doesNotMatch(rendered, /\bFROM visible_channels vc JOIN messages m\b/);
 });
@@ -529,6 +587,7 @@ test("a Free server's history cutoff narrows the results, never the breadth prob
     const probes: Array<{ sql: string; params: unknown[] }> = [];
     __setSearchServiceDepsForTests({
       visibleRootChannelIds: async () => VISIBLE_ROOTS,
+      isTextMatchCountGateEnabled: async () => false,
       executeSearchSql: (async (statement: SQL) => {
         const query = dialect.sqlToQuery(statement);
         const rendered = normalizeSql(query.sql);

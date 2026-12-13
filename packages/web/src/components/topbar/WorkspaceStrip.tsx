@@ -32,7 +32,7 @@ import AvatarSlot from "../ui/AvatarSlot";
 import { useServerStore } from "../../store/serverStore";
 import type { Server } from "../../store/serverStore";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
-import { switchOrNavigateServer } from "../../host/serverViews";
+import { prewarmServerView, switchOrNavigateServer } from "../../host/serverViews";
 import { getServerSwitcherTarget } from "../../utils/serverSwitcherNavigation";
 import { navigateToServerInPlace } from "../../navigation/serverSwitch";
 import { STRIP_DRAG_THRESHOLD_PX, reorderAfterDrag, stripItems } from "./workspaceStripLayout";
@@ -110,9 +110,14 @@ export function WorkspaceStrip({ count: n, shortcutModifier = null, otherUnread 
     switchOrNavigateServer({
       server,
       currentServerId: currentId,
+      initialRoute: getServerSwitcherTarget(server.slug),
       navigateInPlace: () => navigateToServerInPlace(server, getServerSwitcherTarget(server.slug), navigate),
     });
   }, [currentId, navigate]);
+  const onPrewarm = useCallback((server: Server) => {
+    if (dragging.current || justDragged.current || server.id === currentId) return;
+    prewarmServerView(server, currentId, getServerSwitcherTarget(server.slug), "intent");
+  }, [currentId]);
   const onDragStart = useCallback((event: DragStartEvent) => {
     dragging.current = true;
     setActiveId(String(event.active.id));
@@ -187,6 +192,7 @@ export function WorkspaceStrip({ count: n, shortcutModifier = null, otherUnread 
                   sortable={head.length > 1}
                   hideTooltip={activeId !== null}
                   onPick={onPick}
+                  onPrewarm={onPrewarm}
                 />
               ))}
             </div>

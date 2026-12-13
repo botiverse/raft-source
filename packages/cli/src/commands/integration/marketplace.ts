@@ -2,12 +2,14 @@
 
 import type { Command } from "commander";
 import type { AgentApiIntegrationMarketplaceResponse } from "@botiverse/raft-shared";
+import { quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { cliError } from "../../core/errors";
 import { writeJson, writeText, adoptCliReplyText } from "../../core/renderer";
+import { oneLineValue } from "../../core/outsideText";
 
 interface MarketplaceOptions {
   limit?: string;
@@ -21,16 +23,16 @@ function oneLine(value: string): string {
 export function formatMarketplaceApps(data: AgentApiIntegrationMarketplaceResponse): string {
   if (data.apps.length === 0) {
     return data.query
-      ? `No public Marketplace apps matched ${JSON.stringify(data.query)}.\n`
+      ? `No public Marketplace apps matched ${quoteAgentOneLineText(data.query)}.\n`
       : "No public Marketplace apps are currently available.\n";
   }
 
   const heading = data.query
-    ? `Public Marketplace apps matching ${JSON.stringify(data.query)} (${data.apps.length})`
+    ? `Public Marketplace apps matching ${quoteAgentOneLineText(data.query)} (${data.apps.length})`
     : `Public Marketplace apps (${data.apps.length})`;
   const rows = data.apps.map((app, index) => {
     const lines = [
-      `${index + 1}. ${oneLine(app.name)} (${app.clientId})`,
+      `${index + 1}. ${oneLine(app.name)} (${oneLineValue(app.clientId)})`,
       `   category: ${app.category}`,
       `   installed on this Server: ${app.installedOnServer ? "yes" : "no"}`,
       `   allowed scopes: ${app.allowedScopes.length > 0 ? app.allowedScopes.join(", ") : "none declared"}`,
@@ -39,9 +41,9 @@ export function formatMarketplaceApps(data: AgentApiIntegrationMarketplaceRespon
     if (app.setupDescription) lines.push(`   setup instructions: ${oneLine(app.setupDescription)}`);
     if (app.description) lines.push(`   description: ${oneLine(app.description)}`);
     if (app.dataAccessSummary) lines.push(`   data access: ${oneLine(app.dataAccessSummary)}`);
-    if (app.homepageUrl) lines.push(`   homepage: ${app.homepageUrl}`);
-    if (app.agentManifestUrl) lines.push(`   agent behavior manifest: ${app.agentManifestUrl}`);
-    lines.push(`   next: raft integration login --service ${JSON.stringify(app.clientId)}`);
+    if (app.homepageUrl) lines.push(`   homepage: ${oneLine(app.homepageUrl)}`);
+    if (app.agentManifestUrl) lines.push(`   agent behavior manifest: ${oneLine(app.agentManifestUrl)}`);
+    lines.push(`   next: raft integration login --service ${quoteAgentOneLineText(app.clientId)}`);
     return lines.join("\n");
   });
 

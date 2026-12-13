@@ -11,6 +11,32 @@ are read-only validation inputs. Server serving references remain on 078 until
 a separately reviewed switch. The build contract and rollout gates are in
 [the 081 procedure](../../../docs/operations/rw-computed-joint-members-081.md).
 
+`082-read-model-heartbeat/` mirrors `public.read_model_heartbeats` and exposes
+its latest row as `rw_read_model_heartbeat_latest`, which the inbox snapshot
+reads in the same statement as its rows and totals to hand out a sync cursor
+that is never ahead of the content (Activity `inbox_row.v2`,
+`#raft-architecture:#70`). That guarantee holds only because the heartbeat
+comes through the same CDC source as every inbox-state table. Order: the
+server migration, then `pg-source-prepare/` (grant, publication, with
+`preflight.sql` receipts before and after), then `01` and `02` on each
+cluster. Until that runs, the server answers `syncCursor: null`.
+
+**Initial load rule (Tenny, `#raft-architecture:#70`):** `01` first loads the
+table's existing rows by reading Postgres directly, while the shared source
+keeps streaming. Until the source passes the snapshot's point, the newest
+heartbeat can be a few seconds ahead of the other inbox views (longer during a
+Postgres stall), and the 15 s age bound does not catch that. A client that
+starts from a cursor ahead of its content never pulls the changes in that gap:
+those rows stay wrong until something else touches them. That is a
+correctness loss, not a delay, so create or re-create
+`rw_read_model_heartbeats` on a cluster only while no client requests
+`inbox_row.v2` from it. If v2 is already live there, stop v2 for that cluster
+first (the server has no per-cluster heartbeat switch today) and resume it only
+after `rw_ddl_progress` is empty, the source's CDC lag is under 1 s, and
+`rw_read_model_heartbeat_latest` shows a heartbeat created after the load
+finished. The same applies to the self-hosted cutover (`#411`) and to any
+rebuild of the source.
+
 The local bootstrap in `packages/server/scripts/bootstrap-risingwave-local.ts`
 (`./raftdev start`, which runs it by default, and the `risingwave-real` CI job) selects, statement by
 statement, the relations the server reads, their dependencies, and the staged
@@ -47,6 +73,31 @@ Then apply 024's CDC-table indexes, 061's mute-state index and
 `079-prod-only-indexes.sql`: a cluster without those indexes answers the same
 queries with full scans. Recreating the CDC tables does not bring them back. An
 index added by hand on a running cluster is recorded in 079 in the same change.
+
+**Rule (effective immediately):** The target contract for the Postgres CDC login
+role (staging `slock_rw_cdc`, production `slock_dist_rw_cdc`) is a pure-SQL
+least-privilege role (`LOGIN REPLICATION NOSUPERUSER NOBYPASSRLS`) with neither
+`neon_superuser` membership nor `ALTER DEFAULT PRIVILEGES` (so sensitive tables
+such as `message_keys` are never granted by default). Any Postgres change that
+adds a table to `slock_rw_publication` or alters a published column list must
+explicitly `GRANT SELECT` on that table—or on the exact published columns for
+column-filtered tables, verifying via `has_column_privilege` that published
+columns have effective `SELECT` and unpublished columns do not—to the
+environment's CDC login role in the same change.
+
+**Current rollout status (remove once `#raft-botiverse-deployment:#382`
+completes):** Staging's `slock_rw_cdc` already has neither `neon_superuser`
+membership nor `BYPASSRLS` (legacy write/grant-option privileges on
+`public.message_mentions` and legacy `SELECT` on `public.inbox_notification_facts`
+are queued for revocation in `#382`), so missing grants already fail RisingWave
+CDC validation and initial snapshot with `permission denied` on staging.
+Production's `slock_dist_rw_cdc` is still a Neon-Console-created role in
+`neon_superuser` (`BYPASSRLS`) until `#382`'s same-name SQL rebuild runs: before
+that rebuild completes, missing explicit `SELECT` grants on production are
+masked by `neon_superuser` and will **not** fail at runtime, so enforce this
+rule and the `has_column_privilege` check proactively rather than relying on
+runtime errors; once `#382` completes on production, missing grants will fail
+with `permission denied` there as well.
 
 `075-inbox-cursor-decouple.sql` and `076-cursor-decouple-consumers.sql` are the
 inbox arms with the read cursor as a join condition (a cursor move no longer

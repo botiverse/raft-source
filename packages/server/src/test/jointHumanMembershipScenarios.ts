@@ -77,7 +77,7 @@ export async function jointHumanMirrorOtherWriters(f: Fixture) {
   assert.equal((await db.select().from(jointChannelAdmissions).where(and(eq(jointChannelAdmissions.jointChannelId, j), eq(jointChannelAdmissions.serverId, x.a.id)))).length, 2, "soft-deleting a server retains both human admission records");
   assert.equal((await db.select().from(jointChannelMembers).where(eq(jointChannelMembers.jointChannelId, j))).length, 2, "both stay: each still has B's identity");
 
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: local.id, createdByUserId: x.owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: local.id, createdByUserId: x.owner.id, mode: "fenced" });
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "finalize" });
   assert.equal(failed.status, "failed");
   assert.equal((await db.select().from(jointChannelAdmissions).where(eq(jointChannelAdmissions.serverId, server.id))).length, 0, "unpublished conversion cannot admit people");

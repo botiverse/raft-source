@@ -1,10 +1,12 @@
 import { useMemo } from "react";
 import api from "../src/api/client";
-import type { McpAppView } from "../src/components/settings/mcpApps/mcpAppApi";
+import type { McpModelAccountsView } from "../src/components/settings/mcpApps/accountModel/mcpAccountModelApi";
+import type { McpAppView, McpServerSuggestionWire } from "../src/components/settings/mcpApps/mcpAppApi";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
 import type { MarketplaceOAuthClientRecord, OAuthClientRecord } from "../src/features/apps/connected-apps/oauthClientRecords";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
 import { useAgentStore } from "../src/store/agentStore";
+import { MCP_ACCOUNT_MODEL_FLAG_KEY, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import { AppsRowHarness } from "./AppsRowHarness";
 import fixtureData from "../../visual-testing/shared/fixtureData.json";
@@ -22,25 +24,32 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // `config`: Stamp, official (Raft decides its card buttons), setup to finish.
 // `member`: `ok` read by a member. `own`: an App made on this Server and
 // installed here (card buttons on by default, no Uninstall; D22: the notice and the tabs, Overview shown).
-// `own.tabs`, `own.access`, `own.cards`, `own.sharing`: `own` with its App info, Login & permissions, Cards & links
-// or Sharing tab pressed by the case's interaction (the editor's sections in the panel); `own.cards.none`: Cards &
-// links of an App that registered no link previews (its card-button read a 404: the one line); `own.access.phone`
+// `own.tabs`, `own.access`, `own.cards`, `own.sharing`: `own` with its Listing, Sign-in and permissions, Cards and links
+// or Sharing tab pressed by the case's interaction (the editor's sections in the panel; Listing with its one-line
+// description and Privacy's What it keeps, Cards and links with its link previews' domain and paths, read-only,
+// #wg-apps-ux:#42); `own.tabs.en`: the Listing tab in English, beside v33 E2 app-ff-listing; `own.cards.none`: Cards
+// and links of an App that registered no link previews (its card-button read a 404: the one line); `own.access.phone`
 // on a phone; `own.phone.en` the phone in English, keyboard focus moved onto an unselected tab (the case's
-// `press` steps). `own.settings`: `own` in Settings › Applications (no row): the centred dialog, its info Banner and tabs.
+// `press` steps); `own.phone.long-handle` the phone with its account's handle long (its row's title wraps and is
+// read whole; the state follows it inline). `own.access.redirects`: Sign-in and permissions' Redirect URLs (build-11), its second
+// URL typed as the first with its host in capitals: flagged on its box as a duplicate. `own.sharing.links`: Sharing of the
+// App shared by link (build-14): Who can install it, Only this server off (another server has it), and its Share links,
+// northwind used and installed (Remove app), contoso waiting (Revoke); `.phone` on a 390px phone (the table fits, no sideways
+// scroll). `own.settings`: `own` in Settings › Applications (no row): the centred dialog, its info Banner and tabs.
 // The details are a column of the row beside the list (the detail column's 400px, its seam on the left), in the
 // row MainLayout lays out (AppsRowHarness); `.expand`: its Expand pressed by the case's interaction in
 // sharedCases.json (the column fills the row, the list a 160px strip that fades at its edge; light only).
 // `.narrow` (ok only): a desktop window whose row is under 720px (700px here), where the details cover the list
 // with Back. `.phone`: a 390px window, where the details are the page. `.dark`: the dark theme.
 // `agents.*` (#wg-apps-ux:#20): `ok` on a server of thirty agents, where "Who can use it" keeps one card, Available
-// to with a summary and "Choose agents", instead of the list. `agents.many`: All agents, three turned off.
-// `agents.dialog`: its Choose agents pressed by the case's interaction (the list's dialog, with its search; on a
+// to with a summary and "Choose agents" (App detail v6 now: the card and Edit, the range in Edit's dialog), instead of the list. `agents.many`: All agents, three turned off.
+// `agents.dialog`: its Edit pressed by the case's interaction (the list's dialog, with its search; on a
 // phone the sheet).
 // `agents.pending`: Selected agents, six on, five asking to sign in: three wait on the detail, "2 more waiting".
 // `mcp.*` (#wg-apps-ux:#21): an MCP App's details in the same panel, opened by its own address
 // (`?mcp_app=visual-notion`, `&app_tab=sharing` for Sharing, the variant's props): Notion, added
 // from Raft's list, with two tools, a shared account (the default) and Bob's own, two agents of four on.
-// `mcp.overview`: Overview in v6's order (what it is, its Accounts, Who can use it with the vouch at its head, its
+// `mcp.overview`: Overview in v6's order (what it is, its Accounts, Who can use it, its vouch behind Edit, its
 // Tools, Basic information, Remove); `mcp.accounts`: the same Overview, its Accounts in view; `mcp.sharing`: that
 // tab; `mcp.member`: a member's Overview (one tab so no tab row, their own accounts, no Edit, Who can use it or
 // Remove); `mcp.phone`: the Overview as the page on a phone;
@@ -56,6 +65,18 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // team@acme.com. `.remove-default`: team@acme.com's ⋯ then Remove default: Cindy is left without an account,
 // Keep default beside the warning Remove default. `.make-default-expired`: ops@acme.com's sign-in ran out and its
 // ⋯ is open: Make default first, disabled, with "Sign in again first" as its second line (Kirby).
+// `mcp.signin`: Notion added and never signed in, no account and no default (staging's Notion, accounts-03), as an
+// owner: its Tools say to sign in first, not that the server is down, and the check's English isn't shown.
+// #wg-apps-ux:#51, the server's reason (`health.reason`, every viewer's): `mcp.signin.member` the same read by a member
+// ("Not signed in", who can fix it: an admin, or they with their own account); `mcp.expired`: the default team
+// account's sign-in ran out ("Sign-in expired" over the tools; its row "Signed in by Bob · needs Bob to sign in again",
+// "Signed in 3 days ago"), and a second team account, ops@acme.com, whose signer left ("The person who signed in has
+// left · an admin needs to sign in again"); `mcp.expired.member`: a member's view of it (the reason, no signer);
+// `mcp.apikey`: Docs (`?mcp_app=visual-docs`) with no key ("Needs an API key"). The `mcp.down*` cases carry
+// `unreachable`. Their job sets the window (1280, 390) and the language (en, zh-cn).
+// `mcp.signin.model*` (#proj-workspace:#507): `mcp.signin` with the account model on (Server flag
+// `mcp_account_model`): 账号 with no account yet; `.step`: the notice's 登录 pressed by the case's interaction, which opens
+// 账号's own 连接 Notion 账号 with 共享账号 chosen (not a jump to 账号). At 1440 and on a 390px phone (`.phone`, the sheet).
 
 const STATES = ["ok", "pending", "config", "member", "own"] as const;
 const MCP_PREFIX = "screens.apps.detail.mcp.";
@@ -64,14 +85,37 @@ const MCP_CASE_IDS = [
   // #wg-apps-ux:#23: the MCP server section's states (Notion's fourteen tools; its server unreachable; Docs' Edit).
   "tools", "tools.dark", "tools.phone", "tools.phone.dark", "tools.member", "tools.member.phone", "tools.expand",
   "down", "down.dark", "down.phone", "down.member", "down.member.phone", "url.edit", "url.phone",
+  // accounts-03: Notion added from Discover and never signed in (no account, no default): its check can't sign in.
+  "signin",
+  // #wg-apps-ux:#51: the server's reasons, as an owner and a member.
+  "signin.member", "expired", "expired.member", "apikey",
+  // #wg-apps-ux:#58 mcp-10: the notice at the top of Overview on a phone and in the dark theme.
+  "signin.phone", "signin.dark", "signin.member.phone", "expired.phone", "expired.dark",
+  // #proj-workspace:#507: the account model's 账号 under the notice, and the notice's 登录 pressed.
+  "signin.model", "signin.model.phone", "signin.model.step", "signin.model.step.phone",
+  // list-02 (zh-cn, as its neighbours): Docs, still named after its handshake ("Docs MCP") with no description, website
+  // or logo, whose server calls itself Acme Docs and suggested an icon: the notice under the head, what Use its details
+  // fills in (name, description, website and icon), its button on the notice's first line; `.edit`, Edit pressed: Use
+  // the server's icon beside the logo (no notice while editing).
+  "suggested", "suggested.edit",
 ].map((name) => `${MCP_PREFIX}${name}`);
 /** The `mcp.tools*` and `mcp.down*` cases: Notion's whole catalogue; `down`: its server not answering. */
 const MCP_TOOLS_PREFIX = `${MCP_PREFIX}tools`;
 const MCP_DOWN_PREFIX = `${MCP_PREFIX}down`;
+/** The `mcp.signin*` cases: no account at all, so the check answered "MCP OAuth is not connected". */
+const MCP_SIGNIN_PREFIX = `${MCP_PREFIX}signin`;
+/** The `mcp.signin.model*` cases: the account model on, 账号 with no account (#proj-workspace:#507). */
+const MCP_SIGNIN_MODEL_PREFIX = `${MCP_PREFIX}signin.model`;
 /** The `mcp.accounts.*` cases: a second team account, and the account-agents rows a default change names. */
 const MCP_ACCOUNTS_PREFIX = `${MCP_PREFIX}accounts`;
 /** The `mcp.accounts.*` case whose second team account's sign-in ran out. */
 const MCP_OPS_EXPIRED = `${MCP_PREFIX}accounts.make-default-expired`;
+/** The `mcp.expired*` cases: the default team account's sign-in ran out (#wg-apps-ux:#51). */
+const MCP_EXPIRED_PREFIX = `${MCP_PREFIX}expired`;
+/** `mcp.apikey`: Docs with no key. */
+const MCP_APIKEY = `${MCP_PREFIX}apikey`;
+/** The `mcp.suggested*` cases: Docs' server says what it is (list-02). */
+const MCP_SUGGESTED_PREFIX = `${MCP_PREFIX}suggested`;
 type DetailState = typeof STATES[number];
 const SIZES = ["", ".phone"] as const;
 const THEMES = ["", ".dark"] as const;
@@ -86,12 +130,18 @@ export const APP_DETAIL_CASE_IDS: readonly string[] = [
   "screens.apps.detail.pending.review.dark",
   "screens.apps.detail.ok.remove",
   "screens.apps.detail.own.tabs",
+  "screens.apps.detail.own.tabs.en",
+  "screens.apps.detail.own.navicon",
   "screens.apps.detail.own.access",
   "screens.apps.detail.own.access.phone",
+  "screens.apps.detail.own.access.redirects",
   "screens.apps.detail.own.phone.en",
+  "screens.apps.detail.own.phone.long-handle",
   "screens.apps.detail.own.cards",
   "screens.apps.detail.own.cards.none",
   "screens.apps.detail.own.sharing",
+  "screens.apps.detail.own.sharing.links",
+  "screens.apps.detail.own.sharing.links.phone",
   "screens.apps.detail.own.settings",
   "screens.apps.detail.agents.many",
   "screens.apps.detail.agents.many.phone",
@@ -103,8 +153,33 @@ export const APP_DETAIL_CASE_IDS: readonly string[] = [
 
 /** Cases where the App registered no link previews: its card-button read is a 404, as the server answers. */
 const NO_LINK_PREVIEWS = "screens.apps.detail.own.cards.none";
+/** Sharing of the App once shared by link: its used and waiting links (GET …/share-links, slock #17634). */
+const SHARED_BY_LINK = "screens.apps.detail.own.sharing.links";
+// Days before now, so the dates read as the design's ("Nov 10") whatever the year the shots are taken.
+const daysAgo = (days: number) => new Date(Date.now() - days * 24 * 60 * 60_000).toISOString();
+const SHARE_LINKS = {
+  links: [{
+    id: "visual-link-contoso", clientId: "visual-standup", targetServerSlug: "contoso", expiresAt: daysAgo(-27), revokedAt: null,
+    consumedAt: null, lastUsedAt: null, createdAt: daysAgo(3), updatedAt: daysAgo(3),
+  }],
+  usedLinks: [{ id: "visual-link-northwind", targetServerSlug: "northwind", consumedAt: daysAgo(6), installed: true, installedAt: daysAgo(6) }],
+  serverOnly: { available: false, blockedBy: ["installed_elsewhere"] },
+};
+
 /** Settings › Applications: the details as its dialog, no row. */
 const IN_SETTINGS = "screens.apps.detail.own.settings";
+
+/** `own.phone` whose account has a long handle (the audit's @vault-staging-rehearsal): its row's title wraps, never "Posts as …". */
+const LONG_HANDLE = "screens.apps.detail.own.phone.long-handle";
+/**
+ * #proj-apps:#152: the Listing tab (English) of an App with a logo and a navigation bar icon: under Logo, the
+ * Navigation bar icon slot, its preview what Raft draws on a light and a dark rail item (not the file), Change and
+ * Remove.
+ */
+const NAV_ICON = "screens.apps.detail.own.navicon";
+const NAV_ICON_LOGO = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><rect width="40" height="40" rx="9" fill="#3e63dd"/><path d="M12 14h16M12 20h16M12 26h10" stroke="#fff" stroke-width="3" stroke-linecap="round"/></svg>')}`;
+/** As the server stores one: white with the shape's alpha, 2 of 24 units clear a side. */
+const NAV_ICON_MONOCHROME = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M5 6h14M5 12h14M5 18h9"/></svg>')}`;
 
 /** The `agents.*` cases: Hands on a server of thirty agents. */
 const MANY_AGENTS = "screens.apps.detail.agents.";
@@ -288,11 +363,21 @@ function answers(state: DetailState) {
     installStatus: "active",
     bot: { offered: true, grant: "granted", handle: "standup", agentId: "visual-standup-bot" },
     whenToUse: "每天早上问进展，汇总发到 #standup。",
+    // v33 E2 app-ff-signin's two redirect URLs (#17632): the main one, then a local one.
+    returnUrl: "https://standup.acme.dev/auth/raft/callback",
+    returnUrls: ["https://standup.acme.dev/auth/raft/callback", "http://localhost:5173/auth/raft/callback"],
+    // v6 17-own-expand's one line under its name, on its card.
+    summary: "每天早上收集大家的进展，发到 #standup。",
     dataAccessSummary: "每天的进展和汇总。",
   });
   const appId = state === "config" ? "visual-stamp" : state === "own" ? "visual-standup" : "visual-hands";
   const cardButtons = state === "config" ? { card_buttons: null }
-    : state === "own" ? { card_buttons: { mode: "own_server", state: "on", action_endpoint: "https://standup.acme.dev/actions", changed_at: null, changed_by: null } }
+    : state === "own" ? {
+        // The registration's link previews, as the admin read gives them (slock #17622).
+        origin: "https://standup.acme.dev",
+        paths: ["/standups/", "/teams/"],
+        card_buttons: { mode: "own_server", state: "on", action_endpoint: "https://standup.acme.dev/actions", changed_at: null, changed_by: null },
+      }
     : {
         card_buttons: {
           mode: "allow",
@@ -397,6 +482,35 @@ const NOTION_TOOLS: McpAppView["server"]["tools"] = [
 
 /** Notion as `mcp.tools*` (all fourteen tools, checked 40 minutes ago) or `mcp.down*` (its server not answering) reads it. */
 function withNotionServerState(view: McpAppView, caseId: string): McpAppView {
+  if (caseId.startsWith(MCP_SIGNIN_PREFIX)) {
+    return {
+      ...view,
+      connections: [],
+      defaultConnectionId: null,
+      membersCanConnect: caseId.includes(".member"),
+      server: { ...view.server, toolCount: 0, tools: [], health: { status: "unreachable", checkedAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: "MCP OAuth is not connected", latencyMs: null, reason: "needs_sign_in" } },
+    };
+  }
+  if (caseId.startsWith(MCP_EXPIRED_PREFIX)) {
+    const checkedAt = new Date(Date.now() - 2 * 60_000).toISOString();
+    const signedInAt = new Date(Date.now() - 3 * 24 * 60 * 60_000).toISOString();
+    const member = caseId.includes(".member");
+    return {
+      ...view,
+      // A member's view has no team accounts (the server sends them to App managers only).
+      connections: member ? [] : [
+        mcpConnection("visual-notion-team", "team@acme.com", {
+          isServerDefault: true, status: "expired",
+          signedInBy: { userId: fixtureData.humans.designer.id, departed: false, displayName: "Bob", signedInAt },
+        }),
+        mcpConnection("visual-notion-ops", "ops@acme.com", {
+          name: "Ops", status: "expired", agents: [{ agentId: fixtureData.agents.builder.id, inExternalChannels: false }],
+          signedInBy: { userId: "visual-human-left", departed: true, displayName: null, signedInAt },
+        }),
+      ],
+      server: { ...view.server, toolCount: NOTION_TOOLS.length, tools: NOTION_TOOLS, health: { status: "unreachable", checkedAt, error: "MCP OAuth token expired", latencyMs: null, reason: "sign_in_expired" } },
+    };
+  }
   const down = caseId.startsWith(MCP_DOWN_PREFIX);
   if (!down && !caseId.startsWith(MCP_TOOLS_PREFIX)) return view;
   const checkedAt = new Date(Date.now() - 40 * 60_000).toISOString();
@@ -407,9 +521,25 @@ function withNotionServerState(view: McpAppView, caseId: string): McpAppView {
       toolCount: NOTION_TOOLS.length,
       tools: NOTION_TOOLS,
       health: down
-        ? { status: "unreachable", checkedAt, error: "connect ETIMEDOUT 208.103.161.1:443", latencyMs: null }
-        : { status: "reachable", checkedAt, error: null, latencyMs: 182 },
+        ? { status: "unreachable", checkedAt, error: "connect ETIMEDOUT 208.103.161.1:443", latencyMs: null, reason: "unreachable" }
+        : { status: "reachable", checkedAt, error: null, latencyMs: 182, reason: null },
     },
+  };
+}
+
+/** Notion in the account model as an owner reads it before anyone signed in: 连接账号, either kind. */
+function mcpNotionModelView(): McpModelAccountsView {
+  return {
+    appId: "visual-notion",
+    authMode: "oauth",
+    membersCanConnect: true,
+    can: { connectShared: true, connectPersonal: true, manageExclusions: true },
+    tools: { known: false },
+    excludedAgentIds: [],
+    shared: null,
+    sharedAccounts: [],
+    personal: [],
+    agents: MCP_AGENT_IDS.map((agentId) => ({ agentId, excluded: false, uses: { kind: "none", reason: "no_shared_account" }, status: "none" })),
   };
 }
 
@@ -423,7 +553,40 @@ function primeMcpDetail(caseId: string) {
     }
   }
   const accounts = caseId.startsWith(MCP_ACCOUNTS_PREFIX);
-  const views = [withNotionServerState(mcpNotionView(member, accounts, caseId === MCP_OPS_EXPIRED), caseId), mcpDocsView()];
+  const accountModel = caseId.startsWith(MCP_SIGNIN_MODEL_PREFIX);
+  const serverId = useServerStore.getState().current?.id;
+  if (accountModel && serverId) setServerFeatureFlagForTests(serverId, MCP_ACCOUNT_MODEL_FLAG_KEY, true);
+  const docs = mcpDocsView();
+  const views = [
+    withNotionServerState(mcpNotionView(member, accounts, caseId === MCP_OPS_EXPIRED), caseId),
+    caseId === MCP_APIKEY
+      // Docs with no key: its key account was never filled in, and the check can't sign in.
+      ? {
+        ...docs,
+        connections: docs.connections.map((connection) => ({ ...connection, status: "needs_auth" as const })),
+        server: { ...docs.server, health: { status: "unreachable" as const, checkedAt: new Date(Date.now() - 2 * 60_000).toISOString(), error: "401 Unauthorized", latencyMs: null, reason: "needs_api_key" as const } },
+      }
+      : caseId.startsWith(MCP_SUGGESTED_PREFIX)
+        ? {
+          ...docs,
+          // Added before list-02: named after its handshake's name, no description, website or logo of its own. All four
+          // are filled in from what its server now says (only what the manager hasn't set is offered).
+          profile: { ...docs.profile, name: "Docs MCP", description: null, homepageUrl: null, logoUrl: null },
+          server: {
+            ...docs.server,
+            // As the server sends it to an App manager; the web keeps neither the instructions nor the icon's address.
+            suggested: {
+              name: "acme-docs",
+              title: "Acme Docs",
+              description: "Search and read Acme's engineering docs, API references and runbooks.",
+              instructions: "Call search_docs before read_page.",
+              websiteUrl: "https://docs.acme.dev/",
+              iconUrl: "https://docs.acme.dev/icon.png",
+            } satisfies McpServerSuggestionWire,
+          },
+        }
+        : docs,
+  ];
   // Who a default change moves (`mcpDefaultFollowers`): Cindy follows the default; Bob's own account is given to
   // Product UX; the App is off for the other two.
   const accountAgents = accounts
@@ -440,13 +603,17 @@ function primeMcpDetail(caseId: string) {
     kind: "mcp", id: view.id, name: view.profile.name, description: view.profile.description, logoUrl: null, homepageUrl: view.profile.homepageUrl,
     category: view.profile.category, distribution: "server_local", source: { ...view.source, publisherName: view.source.publisherName ?? null },
     endpointHost: new URL(view.server.endpointUrl).host,
-    status: { health: view.server.health.status, toolCount: view.server.toolCount, connectionCount: view.connections.length, actionNeeded: 0, defaultConnectionStatus: member ? null : "ready" },
+    status: {
+      health: view.server.health.status, toolCount: view.server.toolCount, connectionCount: view.connections.length, actionNeeded: 0,
+      defaultConnectionStatus: member ? null : "ready", reason: view.server.health.reason ?? null,
+    },
   }));
   forgetMarketplaceRecords();
   api.get = (async (url: string) => {
     if (url === "/mcp/apps") return { data: { apps: listItems } };
     const view = views.find((candidate) => url === `/mcp/apps/${candidate.id}`);
     if (view) return { data: view };
+    if (accountModel && url === "/mcp/apps/visual-notion/accounts") return { data: mcpNotionModelView() };
     if (url.endsWith("/account-agents")) return { data: { appId: url.split("/")[3], personalAccounts: true, agents: url.startsWith("/mcp/apps/visual-notion/") ? accountAgents : [] } };
     if (url === "/integrations/marketplace/listings") return { data: { items: [], total: 24, nextCursor: null } };
     if (url === "/integrations/link-preview-consents") return { data: { allowed: [], declined: [] } };
@@ -454,7 +621,7 @@ function primeMcpDetail(caseId: string) {
   }) as typeof api.get;
   // MCP App accounts on: a member opens the App's details too (R15).
   api.post = (async (url: string) => (url === "/feature-flags/evaluate"
-    ? { data: { evaluations: [{ key: "mcp_personal_accounts", enabled: true }] } }
+    ? { data: { evaluations: [{ key: "mcp_personal_accounts", enabled: true }, ...(accountModel ? [{ key: MCP_ACCOUNT_MODEL_FLAG_KEY, enabled: true }] : [])] } }
     : { data: {} })) as typeof api.post;
 }
 
@@ -473,6 +640,11 @@ function primeAppDetail(caseId: string, primeShell: () => void) {
     fixture.marketplace = fixture.marketplace.map((app) => (app.id === "visual-hands" ? { ...app, agentAccess: access } : app));
     useAgentStore.setState({ agents: manyAgentRecords() } as never);
   }
+  if (caseId === LONG_HANDLE) {
+    fixture.clients = fixture.clients.map((app) => ({ ...app, bot: { offered: true, grant: "granted", handle: "standup-notes-staging-rehearsal", agentId: "visual-standup-bot" } }));
+  }
+  if (caseId.startsWith(SHARED_BY_LINK)) fixture.clients = fixture.clients.map((app) => ({ ...app, appType: "third_party_global" as const }));
+  if (caseId === NAV_ICON) fixture.clients = fixture.clients.map((app) => ({ ...app, logoUrl: NAV_ICON_LOGO, monochromeIconUrl: NAV_ICON_MONOCHROME }));
   if (fixture.member) {
     const { current, servers } = useServerStore.getState();
     if (current) {
@@ -497,6 +669,15 @@ function primeAppDetail(caseId: string, primeShell: () => void) {
     if (url.endsWith("/app-notifications")) {
       return { data: { request_revision: 0, current_revision_id: null, current_groups: [], current_events: [], pending_revision: null, webhook: null } };
     }
+    // Anyone's read of the installed App (#wg-apps-ux:#43): what a member's detail shows besides the record.
+    if (url.endsWith("/installed-detail")) {
+      const buttons = (fixture.cardButtons as { card_buttons: { mode: string; state: string } | null }).card_buttons;
+      return { data: {
+        card_buttons: buttons ? { mode: buttons.mode, state: buttons.state, in_force: buttons.state === "allowed" || buttons.state === "on" } : null,
+        link_previews: { origin: "https://hands.build", your_choice: "allowed" },
+        can_see: { approved_scopes: ["openid", "profile", "identity", "agent:read"], approved_groups: ["server", "agent", "computer"] },
+      } };
+    }
     if (url.endsWith("/action-endpoint")) {
       if (fixture.member || caseId === NO_LINK_PREVIEWS) throw { response: { status: 404, data: { error: "not found" } } };
       return { data: fixture.cardButtons };
@@ -506,7 +687,10 @@ function primeAppDetail(caseId: string, primeShell: () => void) {
       const description = state === "config" ? "去绑定要用的 GitHub 仓库。绑好之前，Agent 开不了 PR。" : "去连接你的 GitHub 组织。连好之前，Hands 开不了 PR。";
       return { data: { status: "pending", url: fixture.member ? null : site, description, revision: 1, completedAt: null, canConfigure: !fixture.member } };
     }
-    if (url.endsWith("/share-links")) throw { response: { status: 404, data: { error: "not found" } } };
+    if (url.endsWith("/share-links")) {
+      if (caseId.startsWith(SHARED_BY_LINK)) return { data: SHARE_LINKS };
+      throw { response: { status: 404, data: { error: "not found" } } };
+    }
     return { data: [] };
   }) as typeof api.get;
   // The agent-text consent flag reads as off, except for `pending`, whose update changes its agent text.

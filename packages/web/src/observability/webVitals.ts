@@ -16,8 +16,8 @@
  * URLs, element selectors/text, or any server/channel/message/user IDs.
  */
 
-import { bootLandingOf } from "../boot/bootTiming";
-import type { BootLanding } from "../boot/bootTiming";
+import { bootLandingOf, currentBootEntry, setBootLongTaskSnapshotProvider } from "../boot/bootTiming";
+import type { BootEntry, BootLanding } from "../boot/bootTiming";
 import { clientPlatformHint } from "../utils/clientPlatformHint";
 import { authBootBrowserBucketFromUserAgent, emitWebEventAndFlushBeforeUnload } from "../utils/webAuthTrace";
 
@@ -44,6 +44,7 @@ export interface WebVitalsAttrs extends Record<string, unknown> {
   long_task_total_ms: number | null;
   page_visible_ms: number;
   landing: BootLanding;
+  boot_entry: BootEntry;
   nav_type: string | null;
   started_hidden: boolean;
   browser_family: string;
@@ -68,6 +69,10 @@ interface EventTimingLike extends PerformanceEntry {
   interactionId?: number;
 }
 
+interface LongAnimationFrameLike extends PerformanceEntry {
+  blockingDuration?: number;
+}
+
 interface WorstInteraction {
   id: number;
   duration: number;
@@ -86,6 +91,7 @@ let started = false;
 let detach: () => void = () => {};
 
 let landing: BootLanding = "other";
+let bootEntry: BootEntry = "full";
 let startedHidden = false;
 let firstHiddenTimeMs = Infinity;
 let visibleSinceMs: number | null = null;
@@ -115,6 +121,16 @@ let longTaskSupported = false;
 let longTaskCount = 0;
 let longTaskMaxMs = 0;
 let longTaskTotalMs = 0;
+let longTaskTbtMs = 0;
+
+// Buffered Long Animation Frames (LoAF) for startup main-thread blocking snapshots.
+// Chromium's `longtask` entryType does not support `buffered: true`, so tasks that
+// ran before `startWebVitals()` (including initial bundle evaluation) are missed by
+// `longtask` alone but retained by buffered `long-animation-frame`.
+// Tracked separately from `long_task_*` so `slock.web.vitals` keeps its existing contract.
+let bootLoafCount = 0;
+let bootLoafMaxMs = 0;
+let bootLoafTbtMs = 0;
 
 const IMAGE_LCP_TAGS = new Set(["IMG", "IMAGE", "VIDEO", "SVG", "CANVAS", "PICTURE"]);
 const TEXT_LCP_TAGS = new Set([
@@ -253,7 +269,31 @@ function recordLongTaskEntry(entry: PerformanceEntry): void {
   longTaskCount += 1;
   if (entry.duration > longTaskMaxMs) longTaskMaxMs = entry.duration;
   longTaskTotalMs += entry.duration;
+  if (entry.duration > 50) longTaskTbtMs += entry.duration - 50;
   dirtySinceLastReport = true;
+}
+
+function recordBootLoafEntry(entry: LongAnimationFrameLike): void {
+  if (typeof entry.duration !== "number" || !Number.isFinite(entry.duration) || entry.duration <= 0) return;
+  bootLoafCount += 1;
+  if (entry.duration > bootLoafMaxMs) bootLoafMaxMs = entry.duration;
+  const blocking =
+    typeof entry.blockingDuration === "number" && Number.isFinite(entry.blockingDuration) && entry.blockingDuration >= 0
+      ? entry.blockingDuration
+      : entry.duration > 50
+        ? entry.duration - 50
+        : 0;
+  bootLoafTbtMs += blocking;
+}
+
+function drainObserver(obs: PerformanceObserver | null, onEntry: (entry: PerformanceEntry) => void): void {
+  if (!obs) return;
+  try {
+    const pending = obs.takeRecords?.() ?? [];
+    for (const entry of pending) onEntry(entry);
+  } catch {
+    // Ignore observer errors during snapshot drain.
+  }
 }
 
 function navType(): string | null {
@@ -303,6 +343,7 @@ function buildAttrs(trigger: WebVitalsTrigger, nowMs: number): WebVitalsAttrs {
     long_task_total_ms: longTaskSupported ? Math.round(longTaskTotalMs) : null,
     page_visible_ms: currentVisibleMs(nowMs),
     landing,
+    boot_entry: bootEntry,
     nav_type: navType(),
     started_hidden: startedHidden,
     browser_family: authBootBrowserBucketFromUserAgent(typeof navigator === "undefined" ? null : navigator.userAgent),
@@ -323,6 +364,7 @@ function emitSnapshot(trigger: WebVitalsTrigger, observers: PerformanceObserver[
           else if (entry.entryType === "layout-shift") recordLayoutShiftEntry(entry as LayoutShiftLike);
           else if (entry.entryType === "event" || entry.entryType === "first-input") recordEventTimingEntry(entry as EventTimingLike);
           else if (entry.entryType === "longtask") recordLongTaskEntry(entry);
+          else if (entry.entryType === "long-animation-frame") recordBootLoafEntry(entry as LongAnimationFrameLike);
         }
       } catch {
         // Ignore observer errors during teardown.
@@ -345,11 +387,11 @@ function observeType(
   options: PerformanceObserverInit & { durationThreshold?: number },
   onEntry: (entry: PerformanceEntry) => void,
   observers: PerformanceObserver[],
-): boolean {
+): PerformanceObserver | null {
   try {
     const supported = ObserverCtor.supportedEntryTypes;
     if (Array.isArray(supported) && options.type && !supported.includes(options.type)) {
-      return false;
+      return null;
     }
     const obs = new ObserverCtor((list) => {
       try {
@@ -360,9 +402,9 @@ function observeType(
     });
     obs.observe(options);
     observers.push(obs);
-    return true;
+    return obs;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -371,11 +413,15 @@ function observeType(
  * page load (called from main.tsx beside startBootTiming). Safe no-op in SSR
  * or browsers without PerformanceObserver.
  */
-export function startWebVitals(location: Pick<Location, "pathname" | "search"> = window.location): void {
+export function startWebVitals(
+  location: Pick<Location, "pathname" | "search"> = window.location,
+  options?: { bootEntry?: BootEntry },
+): void {
   if (started) return;
   if (typeof document === "undefined" || typeof window === "undefined") return;
   started = true;
   landing = bootLandingOf(location.pathname, location.search);
+  bootEntry = options?.bootEntry ?? currentBootEntry();
   startedHidden = document.visibilityState === "hidden";
   firstHiddenTimeMs = startedHidden ? 0 : Infinity;
   visibleSinceMs = startedHidden ? null : clock();
@@ -392,18 +438,33 @@ export function startWebVitals(location: Pick<Location, "pathname" | "search"> =
     }, observers);
     clsSupported = observeType(ObserverCtor, { type: "layout-shift", buffered: true }, (e) => {
       recordLayoutShiftEntry(e as LayoutShiftLike);
-    }, observers);
+    }, observers) !== null;
     inpSupported = observeType(ObserverCtor, { type: "event", buffered: true, durationThreshold: 40 }, (e) => {
       recordEventTimingEntry(e as EventTimingLike);
-    }, observers);
+    }, observers) !== null;
     if (inpSupported) {
       observeType(ObserverCtor, { type: "first-input", buffered: true }, (e) => {
         recordEventTimingEntry(e as EventTimingLike);
       }, observers);
     }
-    longTaskSupported = observeType(ObserverCtor, { type: "longtask", buffered: true }, (e) => {
+    const longTaskObs = observeType(ObserverCtor, { type: "longtask", buffered: true }, (e) => {
       recordLongTaskEntry(e);
     }, observers);
+    longTaskSupported = longTaskObs !== null;
+    const bootLoafObs = observeType(ObserverCtor, { type: "long-animation-frame", buffered: true }, (e) => {
+      recordBootLoafEntry(e as LongAnimationFrameLike);
+    }, observers);
+    if (longTaskObs || bootLoafObs) {
+      setBootLongTaskSnapshotProvider(() => {
+        drainObserver(longTaskObs, recordLongTaskEntry);
+        drainObserver(bootLoafObs, (e) => recordBootLoafEntry(e as LongAnimationFrameLike));
+        return {
+          maxLongTaskMs: Math.round(Math.max(longTaskMaxMs, bootLoafMaxMs)),
+          longTaskCount: Math.max(longTaskCount, bootLoafCount),
+          totalBlockingTimeMs: Math.round(Math.max(longTaskTbtMs, bootLoafTbtMs)),
+        };
+      });
+    }
   }
 
   const onVisibility = () => {
@@ -448,6 +509,7 @@ export function __resetWebVitalsForTest(options?: {
 
   started = false;
   landing = "other";
+  bootEntry = "full";
   startedHidden = false;
   firstHiddenTimeMs = Infinity;
   visibleSinceMs = null;
@@ -470,4 +532,9 @@ export function __resetWebVitalsForTest(options?: {
   longTaskCount = 0;
   longTaskMaxMs = 0;
   longTaskTotalMs = 0;
+  longTaskTbtMs = 0;
+  bootLoafCount = 0;
+  bootLoafMaxMs = 0;
+  bootLoafTbtMs = 0;
+  setBootLongTaskSnapshotProvider(null);
 }

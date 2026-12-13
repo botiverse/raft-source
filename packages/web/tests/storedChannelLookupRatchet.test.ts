@@ -33,7 +33,7 @@ const ALLOWED: Readonly<Record<string, readonly [count: number, reason: string]>
   "components/channel/useConversationSidebarSection.ts": [1, "the sidebar section of a channel row; a Lounge's sheet has no section select"],
   "components/layout/sidebarSort.ts": [1, "sorts the caller's channel list (#all first)"],
   "components/message/MessageItem.tsx": [1, "the joint-surface test: asks only whether the conversation is joint; a DM or Lounge never is"],
-  "components/task/TaskConversationDialog.tsx": [1, "asks only whether the task's channel is joint; a DM or Lounge never is"],
+  "components/task/useTaskConversationModel.ts": [1, "asks only whether the task's channel is joint; a DM or Lounge never is"],
   "components/thread/inboxChannelFilter.ts": [1, "a pure label helper over the caller's lists, finding a DM parent's peer; its callers (InboxRow, InboxContextMenu) name a Lounge before calling it"],
   "features/channel/EditChannelDialog.tsx": [1, "edits a regular channel; a Lounge can't be renamed or edited"],
   "features/search/SearchFilterBar.tsx": [1, "labels a channel filter picked from its own options (channels and DMs)"],

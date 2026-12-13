@@ -15,7 +15,7 @@ import type { ArtifactId } from "@botiverse/raft-shared";
 import LeavingRaftMark from "../../components/ui/LeavingRaftMark";
 import Tooltip from "../../components/ui/Tooltip";
 import { showToast } from "../../components/toastBridge";
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { useArtifactAskAi } from "./artifactAskAi";
 
 /**

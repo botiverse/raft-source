@@ -196,25 +196,35 @@ export const TICKET_SECONDS = 60;
 /**
  * A legacy Raft login's session (a subject without a session family, `…:-`):
  * Raft can't tell when it signs out, so its access lasts only as long as the
- * session, ten minutes. A tracked login keeps Porthole's default hour: its
- * sign-out is refused at the next request by `authorize`, and a shorter
- * session would only make long-open frames reload and lose their state.
+ * session, ten minutes. A tracked login gets a 48-hour session so Porthole's
+ * 24-hour UTC bucketed SIV sealed path (P083/P161) reuses browser HTTP cache
+ * across same-day re-opens AND guarantees >= 25 hours across UTC midnight
+ * (Beijing morning); sign-out and revocation are refused live on the next
+ * request by `authorize` (P050).
  */
 export const UNTRACKED_SESSION_SECONDS = 600;
-export const sessionSecondsOf = (subject: string): number | undefined =>
-  subject.endsWith(":-") ? UNTRACKED_SESSION_SECONDS : undefined;
+export const READER_SESSION_SECONDS = 2 * 86_400;
+export const sessionSecondsOf = (subject: string): number =>
+  subject.endsWith(":-") ? UNTRACKED_SESSION_SECONDS : READER_SESSION_SECONDS;
 /**
- * A signed-out visitor's session (an anonymous grant): ten minutes. Whether
- * the Artifact is still public is Raft's answer to `authorize`, asked on
- * every request as for anyone (the same 30 s reuse); the session only bounds
- * how long one ticket's sealed files address lasts.
+ * A signed-out visitor's session (an anonymous grant): 48 hours so Porthole's
+ * 24-hour UTC bucketed SIV sealed path (P083/P161) lets same-day re-opens reuse
+ * browser HTTP cache AND guarantees >= 25 hours across UTC midnight. Whether
+ * the Artifact is still public is Raft's live answer to `authorize`, asked on
+ * every request as for anyone (the same 30 s reuse).
  */
-export const ANONYMOUS_SESSION_SECONDS = 600;
+export const ANONYMOUS_SESSION_SECONDS = 2 * 86_400;
 
 /** How long an answer of Raft's authorize is reused for the same session and version. */
 export const AUTHORIZE_TTL_SECONDS = 30;
 /** How long Raft has to answer an internal call before it counts as a deny (or a 503). */
 export const RAFT_TIMEOUT_MS = 5_000;
+/**
+ * Maximum time a request waiting on another request's in-flight `authorize` call waits before
+ * issuing its own live `authorize` request. Bounds waiters against `workerd` cancelling or
+ * stalling a sibling request's subrequest when the initiating request aborts.
+ */
+export const IN_FLIGHT_WAIT_TIMEOUT_MS = 1_500;
 /** Frames per caller per minute, per isolate (RAFT_ISSUES_PER_MINUTE): Raft asks one for every mount, for every reader. */
 export const ISSUES_PER_MINUTE = 6_000;
 /**
@@ -308,14 +318,210 @@ const R2_KEY = /^servers\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
  */
 export const ARTIFACTS_R2_PREFIX = "apps/artifacts/";
 /**
- * A file's bytes in R2: its manifest key (checked by `artifactsKeyOk`) under Artifacts' prefix,
- * read with the bucket's read-only token. Null for NoSuchKey (a 404); any other answer of R2's is
- * logged (its status and S3 error code only) and thrown, which Porthole answers with its generic
- * error page: nothing of R2's answer reaches the visitor.
+ * How long a `openDoor` live `authorize` allow may be handed off once to the immediately following
+ * `/_raft/open` for the same Artifact, version, viewer, and subject (never stacked past
+ * `AUTHORIZE_TTL_SECONDS`).
  */
-async function blobOf(env: RaftContentEnv, key: string): Promise<Response | null> {
+export const DOOR_HANDOFF_TTL_SECONDS = 10;
+/**
+ * Retention bound for Worker-internal Cloudflare edge cache (`caches.default`) of immutable
+ * manifests and R2 file bytes (always checked behind `authorize`, never served with external
+ * `Cache-Control: public`). Keeps deleted Artifact bytes from lingering at the edge.
+ */
+export const INTERNAL_EDGE_CACHE_TTL_SECONDS = 3_600;
+/** Blobs up to 2 MiB are kept in the Worker-internal edge cache behind `authorize`; larger files stream from R2. */
+export const INTERNAL_BLOB_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+/** Named internal cache opened via `caches.open` (isolated from `caches.default` / zone CDN cache). */
+export const INTERNAL_CACHE_NAME = "raft-content-internal-v1";
+const INTERNAL_CACHE_ORIGIN = "https://raft-content-cache.internal";
+
+type AuthSource = "live" | "door-handoff" | "in-flight" | "embed-memo";
+type ManifestSource = "isolate" | "edge" | "in-flight" | "raft";
+type R2Source = "edge" | "r2";
+type RequestTrace = {
+  readonly kind: "door" | "open" | "check";
+  readonly skipCacheWrite: boolean;
+  readonly ctx?: ExecutionContext;
+  d1Ms?: number;
+  authMs?: number;
+  authSrc?: AuthSource;
+  manifestMs?: number;
+  manifestSrc?: ManifestSource;
+  r2Ms?: number;
+  r2Src?: R2Source;
+};
+
+/** Per-request trace bound to the `Request` Porthole hands back to `authorize` (never leaks across requests). */
+const REQUEST_TRACES = new WeakMap<Request, RequestTrace>();
+/** Per-request `ExecutionContext` so any request that initiates a shared in-flight `authorize` can keep it alive via `waitUntil`. */
+const REQUEST_CTX = new WeakMap<Request, ExecutionContext>();
+/** Active traces by `<artifact>/<version>` while `openDoor`/`openTicket` runs, for manifest/R2 timing & check-cache-skip. */
+const ACTIVE_VERSION_TRACES = new Map<string, Set<RequestTrace>>();
+
+async function withVersionTrace<T>(versionKey: string, trace: RequestTrace, run: () => Promise<T>): Promise<T> {
+  let set = ACTIVE_VERSION_TRACES.get(versionKey);
+  if (!set) {
+    set = new Set();
+    ACTIVE_VERSION_TRACES.set(versionKey, set);
+  }
+  set.add(trace);
   try {
-    return await r2Get(r2Settings(env), `${ARTIFACTS_R2_PREFIX}${key}`);
+    return await run();
+  } finally {
+    set.delete(trace);
+    if (set.size === 0) ACTIVE_VERSION_TRACES.delete(versionKey);
+  }
+}
+
+function activeTracesOf(versionKey: string): Set<RequestTrace> | undefined {
+  return ACTIVE_VERSION_TRACES.get(versionKey);
+}
+
+function shouldSkipCacheWrite(versionKey: string): boolean {
+  const traces = activeTracesOf(versionKey);
+  if (!traces) return false;
+  for (const trace of traces) if (trace.skipCacheWrite) return true;
+  return false;
+}
+
+function recordManifestTiming(versionKey: string, ms: number, src: ManifestSource): void {
+  const traces = activeTracesOf(versionKey);
+  if (!traces) return;
+  for (const trace of traces) {
+    if (trace.manifestMs === undefined) {
+      trace.manifestMs = ms;
+      trace.manifestSrc = src;
+    }
+  }
+}
+
+function recordR2Timing(versionKey: string, ms: number, src: R2Source): void {
+  const traces = activeTracesOf(versionKey);
+  if (!traces) return;
+  for (const trace of traces) {
+    trace.r2Ms = (trace.r2Ms ?? 0) + ms;
+    trace.r2Src = trace.r2Src === "r2" || src === "r2" ? "r2" : src;
+  }
+}
+
+/**
+ * Returns the single in-flight request's `ExecutionContext` when unambiguous, so `cache.put` can run
+ * via `ctx.waitUntil` without ever crossing workerd's per-request I/O isolation boundary.
+ */
+function exclusiveCtxOf(versionKey: string): ExecutionContext | undefined {
+  const traces = activeTracesOf(versionKey);
+  if (!traces || traces.size !== 1) return undefined;
+  for (const trace of traces) return trace.ctx;
+  return undefined;
+}
+
+async function edgeCacheOf(): Promise<Cache | null> {
+  try {
+    const storage = (globalThis as { caches?: CacheStorage }).caches;
+    if (typeof storage?.open === "function") return await storage.open(INTERNAL_CACHE_NAME);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function edgeCachePut(
+  cache: Cache,
+  request: Request,
+  response: Response,
+  ctx?: ExecutionContext,
+): Promise<void> {
+  const write = cache.put(request, response).catch(() => {});
+  if (ctx) ctx.waitUntil(write);
+  else await write;
+}
+
+function logTiming(response: Response, route: "door" | "open" | "check", trace: RequestTrace): Response {
+  if (response.status !== 200) return response;
+  if (
+    trace.d1Ms === undefined &&
+    trace.authMs === undefined &&
+    trace.manifestMs === undefined &&
+    trace.r2Ms === undefined
+  ) {
+    return response;
+  }
+  // Stage timings and coarse source labels in logs only (never in response headers, so sandboxed
+  // Artifact JS cannot read timing via PerformanceNavigationTiming.serverTiming; never IDs or secrets).
+  console.info(
+    JSON.stringify({
+      evt: "raft-content.timing",
+      route,
+      d1Ms: trace.d1Ms === undefined ? undefined : Math.round(trace.d1Ms),
+      authMs: trace.authMs === undefined ? undefined : Math.round(trace.authMs),
+      authSrc: trace.authSrc,
+      manifestMs: trace.manifestMs === undefined ? undefined : Math.round(trace.manifestMs),
+      manifestSrc: trace.manifestSrc,
+      r2Ms: trace.r2Ms === undefined ? undefined : Math.round(trace.r2Ms),
+      r2Src: trace.r2Src,
+    }),
+  );
+  return response;
+}
+
+/**
+ * A file's bytes in R2: its manifest key (checked by `artifactsKeyOk`) under Artifacts' prefix,
+ * read with the bucket's read-only token (and for immutable blobs up to INTERNAL_BLOB_CACHE_MAX_BYTES,
+ * cached in the Worker's named internal edge cache behind `authorize` with a bounded TTL). Null for
+ * NoSuchKey (a 404); any other answer of R2's is logged (its status and S3 error code only) and
+ * thrown, which Porthole answers with its generic error page: nothing of R2's answer reaches the visitor.
+ */
+async function blobOf(
+  env: RaftContentEnv,
+  key: string,
+  meta?: { readonly versionKey: string; readonly size: number },
+): Promise<Response | null> {
+  const settings = r2Settings(env);
+  const cache = await edgeCacheOf();
+  const cacheable = cache !== null && (meta === undefined || meta.size <= INTERNAL_BLOB_CACHE_MAX_BYTES);
+  const cacheRequest = cacheable
+    ? new Request(`${INTERNAL_CACHE_ORIGIN}/v1/blob/${encodeURIComponent(settings.bucket)}/${key}`, { method: "GET" })
+    : null;
+  const startedAt = Date.now();
+  if (cache && cacheRequest) {
+    try {
+      const hit = await cache.match(cacheRequest);
+      if (hit && hit.status === 200) {
+        if (meta) recordR2Timing(meta.versionKey, Date.now() - startedAt, "edge");
+        return hit;
+      }
+    } catch {
+      // Edge cache unavailable: fall through to R2.
+    }
+  }
+  try {
+    const response = await r2Get(settings, `${ARTIFACTS_R2_PREFIX}${key}`);
+    if (response === null) return null;
+    if (meta) recordR2Timing(meta.versionKey, Date.now() - startedAt, "r2");
+    if (cache && cacheRequest && !(meta && shouldSkipCacheWrite(meta.versionKey))) {
+      const declaredLength = response.headers.get("content-length");
+      const parsedLength = declaredLength === null ? Number.NaN : Number(declaredLength);
+      if (!Number.isFinite(parsedLength) || parsedLength <= INTERNAL_BLOB_CACHE_MAX_BYTES) {
+        const bytes = await response.arrayBuffer();
+        if (bytes.byteLength <= INTERNAL_BLOB_CACHE_MAX_BYTES) {
+          await edgeCachePut(
+            cache,
+            cacheRequest,
+            new Response(bytes, {
+              status: 200,
+              headers: {
+                "cache-control": `max-age=${INTERNAL_EDGE_CACHE_TTL_SECONDS}`,
+                "content-length": String(bytes.byteLength),
+                "content-type": "application/octet-stream",
+              },
+            }),
+            meta ? exclusiveCtxOf(meta.versionKey) : undefined,
+          );
+        }
+        return new Response(bytes, { status: 200, headers: { "content-length": String(bytes.byteLength) } });
+      }
+    }
+    return response;
   } catch (error) {
     console.error(
       JSON.stringify({
@@ -497,6 +703,96 @@ export function sweepEmbedAuthorized(env: RaftContentEnv, now = Date.now()): voi
 }
 
 /**
+ * Single-use handoff from `openDoor`'s live Raft `authorize` allow to the immediately following
+ * `/_raft/open` (`openTicket`) for the exact same Artifact, version, viewer, and subject.
+ *
+ * Security invariants:
+ * - `openDoor` ALWAYS asks Raft live (never reads this map), so a revoked reader opening a new
+ *   frame is refused immediately at the door. A deny/unavailable from `openDoor` deletes any entry
+ *   and forgets Porthole's copies of `subject`.
+ * - Only `openTicket` (never `openDoor`, `check`, `embed`, or a standalone open) consumes and
+ *   deletes the entry once, and only within `DOOR_HANDOFF_TTL_SECONDS` of `askedAt` (captured
+ *   before Raft was called).
+ * - No TTL stacking past `AUTHORIZE_TTL_SECONDS`: consuming a handoff bounds Porthole's cached
+ *   session copy of `subject` at `askedAt + AUTHORIZE_TTL_SECONDS` (`sweepReaderAuthorizedBounds`),
+ *   identical to `sweepEmbedAuthorized`.
+ */
+const DOOR_AUTHORIZED = new Map<string, { readonly handoffUntil: number; readonly sessionUntil: number }>();
+const DOOR_AUTHORIZED_MAX = 10_000;
+/**
+ * In-flight coalescing for concurrent `authorize` calls on the exact same
+ * `(artifact, version, viewer, subject)` (e.g. `openDoor` + `openTicket` under P125 parallel-mount).
+ * Strictly in-flight only: entries are deleted in `finally` the moment Raft answers, never cached.
+ * Both callers await Raft's real verdict; `openTicket` never proceeds before `authorize` answers.
+ */
+type InFlightAuthorize = {
+  readonly askedAt: number;
+  readonly promise: Promise<AuthorizeAnswer>;
+  consumedByOpen: boolean;
+};
+const IN_FLIGHT_AUTHORIZE = new Map<string, InFlightAuthorize>();
+const READER_SESSION_BOUNDS = new Map<string, number>();
+const READER_SESSION_BOUNDS_MAX = 10_000;
+let readerSessionBoundNext = Number.POSITIVE_INFINITY;
+
+function doorHandoffKey(
+  artifact: string,
+  version: string,
+  access: { readonly anonymous: boolean; readonly viewer: string; readonly subject: string },
+): string {
+  return `${artifact}\0${version}\0${access.anonymous ? "anon" : access.viewer}\0${access.subject}`;
+}
+
+function boundReaderSession(env: RaftContentEnv, subject: string, sessionUntil: number): void {
+  if (READER_SESSION_BOUNDS.size >= READER_SESSION_BOUNDS_MAX && !READER_SESSION_BOUNDS.has(subject)) {
+    for (const each of [...READER_SESSION_BOUNDS.keys()]) {
+      READER_SESSION_BOUNDS.delete(each);
+      raftContent.host(env).forget({ subject: each });
+    }
+    readerSessionBoundNext = Number.POSITIVE_INFINITY;
+  }
+  const existing = READER_SESSION_BOUNDS.get(subject);
+  const bound = existing === undefined ? sessionUntil : Math.min(existing, sessionUntil);
+  READER_SESSION_BOUNDS.set(subject, bound);
+  readerSessionBoundNext = Math.min(readerSessionBoundNext, bound);
+}
+
+/** Before every content request: drop Porthole's copies for any handoff-opened session past `askedAt + AUTHORIZE_TTL_SECONDS`. */
+export function sweepReaderAuthorizedBounds(env: RaftContentEnv, now = Date.now()): void {
+  if (now < readerSessionBoundNext) return;
+  let next = Number.POSITIVE_INFINITY;
+  for (const [subject, until] of [...READER_SESSION_BOUNDS]) {
+    if (until <= now) {
+      READER_SESSION_BOUNDS.delete(subject);
+      raftContent.host(env).forget({ subject });
+    } else {
+      next = Math.min(next, until);
+    }
+  }
+  readerSessionBoundNext = next;
+}
+
+const IN_FLIGHT_FALLBACK = Symbol("in-flight-fallback");
+
+/**
+ * Awaits a shared in-flight promise (`authorize` or `manifestOf`) with a bounded wait. If the
+ * shared promise rejects (e.g. cross-request I/O cancellation) or stalls past `timeoutMs`, returns
+ * `IN_FLIGHT_FALLBACK` so the caller issues its own independent upstream call.
+ */
+function waitForInFlight<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | typeof IN_FLIGHT_FALLBACK> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof IN_FLIGHT_FALLBACK>((resolve) => {
+    timer = setTimeout(() => resolve(IN_FLIGHT_FALLBACK), timeoutMs);
+  });
+  return Promise.race([promise.catch((): typeof IN_FLIGHT_FALLBACK => IN_FLIGHT_FALLBACK), timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+/**
  * On every request after the ticket (cached `AUTHORIZE_TTL_SECONDS` by
  * Porthole, per session and version): Raft's answer. Only a 200 that says
  * `{ allow: true }` lets it in; an error, a timeout or anything else is a deny.
@@ -510,13 +806,95 @@ export async function raftAuthorize(env: RaftContentEnv, request: AuthorizeReque
     logAuthorizeUnanswered("not-asked");
     return deny("bad-subject");
   }
-  if (request.embed !== true) return askAuthorize(env, String(document.id), String(document.version), subject);
+  const artifact = String(document.id);
+  const version = String(document.version);
+  const trace = REQUEST_TRACES.get(request.request);
+  if (request.embed !== true) {
+    const handoffKey = doorHandoffKey(artifact, version, { anonymous: request.anonymous, viewer: request.viewer, subject });
+    if (trace?.kind === "open") {
+      const handoff = DOOR_AUTHORIZED.get(handoffKey);
+      if (handoff !== undefined) {
+        DOOR_AUTHORIZED.delete(handoffKey);
+        const now = Date.now();
+        if (handoff.handoffUntil > now && handoff.sessionUntil > now) {
+          boundReaderSession(env, subject, handoff.sessionUntil);
+          trace.authMs = 0;
+          trace.authSrc = "door-handoff";
+          return allow;
+        }
+      }
+    }
+    const existing = IN_FLIGHT_AUTHORIZE.get(handoffKey);
+    if (existing !== undefined) {
+      if (trace?.kind === "open") {
+        existing.consumedByOpen = true;
+      }
+      const joinedAt = Date.now();
+      const waited = await waitForInFlight(existing.promise, IN_FLIGHT_WAIT_TIMEOUT_MS);
+      if (waited !== IN_FLIGHT_FALLBACK) {
+        if (trace) {
+          trace.authMs = Date.now() - joinedAt;
+          trace.authSrc = "in-flight";
+        }
+        if (waited.allow) {
+          boundReaderSession(env, subject, existing.askedAt + AUTHORIZE_TTL_SECONDS * 1_000);
+        } else if (trace?.kind === "door") {
+          DOOR_AUTHORIZED.delete(handoffKey);
+          raftContent.host(env).forget({ subject });
+        }
+        return waited;
+      }
+      // Shared promise stalled or failed across request contexts: evict it and ask Raft directly.
+      if (IN_FLIGHT_AUTHORIZE.get(handoffKey) === existing) {
+        IN_FLIGHT_AUTHORIZE.delete(handoffKey);
+      }
+    }
+    const askedAt = Date.now();
+    const entry: InFlightAuthorize = {
+      askedAt,
+      consumedByOpen: false,
+      promise: askAuthorize(env, artifact, version, subject).finally(() => {
+        if (IN_FLIGHT_AUTHORIZE.get(handoffKey) === entry) {
+          IN_FLIGHT_AUTHORIZE.delete(handoffKey);
+        }
+      }),
+    };
+    IN_FLIGHT_AUTHORIZE.set(handoffKey, entry);
+    // Keep the initiating request's subrequest alive if the initiator completes or disconnects while a waiter is joined.
+    const reqCtx = trace?.ctx ?? REQUEST_CTX.get(request.request);
+    reqCtx?.waitUntil(entry.promise);
+    const answer = await entry.promise;
+    if (trace) {
+      trace.authMs = Date.now() - askedAt;
+      trace.authSrc = "live";
+    }
+    if (trace?.kind === "door") {
+      if (answer.allow) {
+        if (!entry.consumedByOpen) {
+          if (DOOR_AUTHORIZED.size >= DOOR_AUTHORIZED_MAX) {
+            for (const [eachKey, each] of [...DOOR_AUTHORIZED]) {
+              if (each.handoffUntil <= askedAt) DOOR_AUTHORIZED.delete(eachKey);
+            }
+            if (DOOR_AUTHORIZED.size >= DOOR_AUTHORIZED_MAX) DOOR_AUTHORIZED.clear();
+          }
+          DOOR_AUTHORIZED.set(handoffKey, {
+            handoffUntil: askedAt + DOOR_HANDOFF_TTL_SECONDS * 1_000,
+            sessionUntil: askedAt + AUTHORIZE_TTL_SECONDS * 1_000,
+          });
+        }
+      } else {
+        DOOR_AUTHORIZED.delete(handoffKey);
+        raftContent.host(env).forget({ subject });
+      }
+    }
+    return answer;
+  }
   const now = Date.now();
   const memo = EMBED_AUTHORIZED.get(subject);
   if (memo !== undefined && memo.until > now) return memo.answer;
   // Expired before the sweep saw it: the sessions holding its answer ask again too.
   if (memo !== undefined) forgetEmbedSubject(env, subject);
-  const answer = await askAuthorize(env, String(document.id), String(document.version), subject);
+  const answer = await askAuthorize(env, artifact, version, subject);
   if (answer.allow || answer.code !== "unavailable") {
     if (EMBED_AUTHORIZED.size >= EMBED_AUTHORIZED_MAX) for (const each of [...EMBED_AUTHORIZED.keys()]) forgetEmbedSubject(env, each);
     // From before Raft was asked: the answer is never kept past the bound from what Raft said.
@@ -624,15 +1002,50 @@ function manifestFrom(body: unknown, artifact: string, version: string): RaftMan
 /** Versions are immutable: their manifests (weighed in files) and rendered pages (in bytes), per isolate. */
 const MANIFESTS = new BoundedCache<RaftManifest>(20_000, 500);
 const RENDERED = new BoundedCache<Uint8Array>(8 * 1024 * 1024, 1024 * 1024);
-
 /**
- * A version's manifest from Raft (cached once found): null where Raft says
- * 404; throws where Raft can't be asked or answers anything else.
+ * In-flight coalescing for concurrent `manifestOf` calls on the same immutable `(artifact, version)`
+ * (e.g. P125 parallel-mount `openDoor` + `openTicket` or P161 parallel preload subresources hitting
+ * a cold isolate simultaneously). Strictly in-flight only: deleted in `finally` on settlement.
  */
-export async function manifestOf(env: RaftContentEnv, artifact: string, version: string): Promise<RaftManifest | null> {
-  const key = `${artifact}/${version}`;
-  const cached = MANIFESTS.get(key);
-  if (cached) return cached;
+type InFlightManifest = {
+  readonly promise: Promise<RaftManifest | null>;
+};
+const IN_FLIGHT_MANIFEST = new Map<string, InFlightManifest>();
+
+/** Serializes a validated `RaftManifest` for the Worker's internal edge cache. */
+function serializeManifest(manifest: RaftManifest): string {
+  return JSON.stringify({
+    artifact: manifest.artifact,
+    version: manifest.version,
+    number: manifest.number,
+    kind: manifest.kind,
+    entry: manifest.entry,
+    spa: manifest.spa,
+    title: manifest.title,
+    files: [...manifest.files].map(([path, file]) => ({ path, size: file.size, sha256: file.sha256, key: file.key })),
+  });
+}
+
+async function fetchManifest(env: RaftContentEnv, artifact: string, version: string, key: string): Promise<RaftManifest | null> {
+  const cache = await edgeCacheOf();
+  const cacheRequest = cache
+    ? new Request(`${INTERNAL_CACHE_ORIGIN}/v1/manifest/${encodeURIComponent(artifact)}/${encodeURIComponent(version)}`, { method: "GET" })
+    : null;
+  const startedAt = Date.now();
+  if (cache && cacheRequest) {
+    try {
+      const hit = await cache.match(cacheRequest);
+      if (hit && hit.status === 200) {
+        const parsed = manifestFrom(await hit.json(), artifact, version);
+        if (parsed) {
+          recordManifestTiming(key, Date.now() - startedAt, "edge");
+          return MANIFESTS.set(key, parsed, parsed.files.size);
+        }
+      }
+    } catch {
+      // Edge cache unavailable or unreadable: fall through to Raft.
+    }
+  }
   const response = await callRaft(
     env,
     `/internal/artifacts-content/versions/${encodeURIComponent(version)}?artifact=${encodeURIComponent(artifact)}`,
@@ -651,7 +1064,67 @@ export async function manifestOf(env: RaftContentEnv, artifact: string, version:
     return null;
   const manifest = manifestFrom(body, artifact, version);
   if (!manifest) throw new Error("Raft's manifest isn't one");
-  return MANIFESTS.set(key, manifest, manifest.files.size);
+  recordManifestTiming(key, Date.now() - startedAt, "raft");
+  MANIFESTS.set(key, manifest, manifest.files.size);
+  if (cache && cacheRequest && !shouldSkipCacheWrite(key)) {
+    await edgeCachePut(
+      cache,
+      cacheRequest,
+      new Response(serializeManifest(manifest), {
+        status: 200,
+        headers: {
+          "cache-control": `max-age=${INTERNAL_EDGE_CACHE_TTL_SECONDS}`,
+          "content-type": "application/json; charset=utf-8",
+        },
+      }),
+      exclusiveCtxOf(key),
+    );
+  }
+  return manifest;
+}
+
+/**
+ * A version's manifest from Raft (cached per isolate and, behind `authorize`, in the Worker's
+ * internal edge cache with a bounded TTL, with in-flight coalescing across concurrent cold-isolate
+ * requests): null where Raft says 404; throws where Raft can't be asked or answers anything else.
+ */
+export async function manifestOf(env: RaftContentEnv, artifact: string, version: string): Promise<RaftManifest | null> {
+  const key = `${artifact}/${version}`;
+  const cached = MANIFESTS.get(key);
+  if (cached) {
+    recordManifestTiming(key, 0, "isolate");
+    return cached;
+  }
+  const existing = IN_FLIGHT_MANIFEST.get(key);
+  if (existing !== undefined) {
+    const joinedAt = Date.now();
+    const waited = await waitForInFlight(existing.promise, IN_FLIGHT_WAIT_TIMEOUT_MS);
+    if (waited !== IN_FLIGHT_FALLBACK) {
+      recordManifestTiming(key, Date.now() - joinedAt, "in-flight");
+      return waited;
+    }
+    // Shared promise stalled or failed across request contexts: evict it and fetch directly.
+    if (IN_FLIGHT_MANIFEST.get(key) === existing) {
+      IN_FLIGHT_MANIFEST.delete(key);
+    }
+    const nowCached = MANIFESTS.get(key);
+    if (nowCached) {
+      recordManifestTiming(key, Date.now() - joinedAt, "isolate");
+      return nowCached;
+    }
+  }
+  const entry: InFlightManifest = {
+    promise: fetchManifest(env, artifact, version, key).finally(() => {
+      if (IN_FLIGHT_MANIFEST.get(key) === entry) {
+        IN_FLIGHT_MANIFEST.delete(key);
+      }
+    }),
+  };
+  IN_FLIGHT_MANIFEST.set(key, entry);
+  // Keep the initiating request's fetch alive when its ExecutionContext is unambiguous so a
+  // disconnecting initiator does not cancel a joined waiter's subrequest.
+  exclusiveCtxOf(key)?.waitUntil(entry.promise.catch(() => {}));
+  return await entry.promise;
 }
 
 /** What Raft says of an Artifact that embeds: its current version, kind and title. */
@@ -736,10 +1209,11 @@ export function storedFilesOf(env: RaftContentEnv, manifest: RaftManifest): Stor
     });
   };
   /** A Markdown file's page at `page`, rendered when read. A page's ETag is Porthole's own (the shell it is served in); the source's stands in here. */
+  const versionKey = `${manifest.artifact}/${manifest.version}`;
   const markdownPage = (page: string, path: string, file: { size: number; sha256: string; key: string }, title: string) => {
     files[page] = { size: file.size, sha256: file.sha256 };
     rendered(page, async () => {
-      const object = await blobOf(env, file.key);
+      const object = await blobOf(env, file.key, { versionKey, size: file.size });
       return object ? utf8(renderMarkdownToHtml(await object.text(), title, path)) : null;
     });
   };
@@ -779,7 +1253,7 @@ export function storedFilesOf(env: RaftContentEnv, manifest: RaftManifest): Stor
       const make = made.get(path);
       if (make) return make();
       const file = manifest.files.get(path);
-      const object = file ? await blobOf(env, file.key) : null;
+      const object = file ? await blobOf(env, file.key, { versionKey, size: file.size }) : null;
       return object ? object.body : null;
     },
   };
@@ -863,7 +1337,7 @@ function grantOf(instance: InstanceRef, viewer: RaftViewer | null): Grant | null
     subject: viewer.subject,
     level: "view",
     ttlSeconds: TICKET_SECONDS,
-    ...(sessionSecondsOf(viewer.subject) === undefined ? {} : { sessionSeconds: sessionSecondsOf(viewer.subject) }),
+    sessionSeconds: sessionSecondsOf(viewer.subject),
   };
 }
 
@@ -1236,7 +1710,7 @@ function forCheck(response: Response): Response {
  * used-ticket page (`ticketRefused`), its reason logged. A door ticket is refused here
  * (`bad-claims`): it opens the door alone (`openDoor`).
  */
-export async function openTicket(request: Request, env: RaftContentEnv): Promise<Response> {
+export async function openTicket(request: Request, env: RaftContentEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method.toUpperCase() !== "GET") return ticketRefused(request, env, "method");
   const url = new URL(request.url);
   const verified = await verifyArtifactContentTicket(url.searchParams.get("ticket") ?? "", await ticketKeysOf(env), { origin: url.origin });
@@ -1248,7 +1722,14 @@ export async function openTicket(request: Request, env: RaftContentEnv): Promise
   if (!withinIssueRate(opened.rateKey, opened.perMinute)) return openRateLimited(request, env);
   const server = raftContent.host(env).server;
   if (server === null) return contentUnavailable();
+  const d1Start = Date.now();
   if (!(await firstOpen(env.TICKETS, claims.nonce, claims.expires))) return ticketRefused(request, env, "opened");
+  const trace: RequestTrace = {
+    kind: opened.check ? "check" : "open",
+    skipCacheWrite: opened.check,
+    ...(ctx ? { ctx } : {}),
+    d1Ms: Date.now() - d1Start,
+  };
   let issuing: ReturnType<typeof server.issue>;
   handingOff = true;
   try {
@@ -1259,9 +1740,13 @@ export async function openTicket(request: Request, env: RaftContentEnv): Promise
   const location = await issuing;
   // The document as Porthole answers its own ticket's address; the shell moves the frame to the
   // version's sealed address before anything loads, so the signed ticket leaves the address too.
-  const answered = (await raftContent.fetch(new Request(location.url, { method: "GET", headers: request.headers }), env)) ?? contentUnavailable();
+  const inner = new Request(location.url, { method: "GET", headers: request.headers });
+  REQUEST_TRACES.set(inner, trace);
+  const versionKey = `${claims.artifact}/${claims.version}`;
+  const answered = (await withVersionTrace(versionKey, trace, () => raftContent.fetch(inner, env))) ?? contentUnavailable();
   const withStatic = withStaticAssetCsp(answered, url.origin);
-  return opened.check ? forCheck(withStatic) : withStatic;
+  const finalResponse = opened.check ? forCheck(withStatic) : withStatic;
+  return logTiming(finalResponse, opened.check ? "check" : "open", trace);
 }
 
 /**
@@ -1288,7 +1773,7 @@ function doorRefused(request: Request, env: RaftContentEnv, reason: string): Res
  * takes its own ticket and asks again (P050). Refused: the door's `blocked: session` (401,
  * `doorRefused`); past the budget `blocked: error` (429).
  */
-export async function openDoor(request: Request, env: RaftContentEnv): Promise<Response> {
+export async function openDoor(request: Request, env: RaftContentEnv, ctx?: ExecutionContext): Promise<Response> {
   if (request.method.toUpperCase() !== "GET") return doorRefused(request, env, "method");
   const url = new URL(request.url);
   const verified = await verifyArtifactContentTicket(url.searchParams.get("ticket") ?? "", await ticketKeysOf(env), { origin: url.origin });
@@ -1303,9 +1788,19 @@ export async function openDoor(request: Request, env: RaftContentEnv): Promise<R
   }
   const server = raftContent.host(env).server;
   if (server === null) return contentUnavailable();
+  const d1Start = Date.now();
   if (!(await firstOpen(env.TICKETS, claims.nonce, claims.expires))) return doorRefused(request, env, "opened");
+  const trace: RequestTrace = {
+    kind: "door",
+    skipCacheWrite: false,
+    ...(ctx ? { ctx } : {}),
+    d1Ms: Date.now() - d1Start,
+  };
+  REQUEST_TRACES.set(request, trace);
+  const versionKey = `${claims.artifact}/${claims.version}`;
   try {
-    return await server.doorAnswer(opened.instance, opened.grant, request, opened.at);
+    const answered = await withVersionTrace(versionKey, trace, () => server.doorAnswer(opened.instance, opened.grant, request, opened.at));
+    return logTiming(answered, "door", trace);
   } catch {
     // An instance or grant Porthole's issue would refuse: never one `ticketOpenOf` makes.
     logTicketRefused("door-answer-failed", true);
@@ -1463,7 +1958,7 @@ export function onContentDomain(request: Request, env: RaftContentEnv): boolean 
  * (EMBED_DOMAIN) is Raft's outer page (`embedHost`); on any other host only the
  * issue route answers.
  */
-export async function handleRaftContent(request: Request, env: RaftContentEnv): Promise<Response> {
+export async function handleRaftContent(request: Request, env: RaftContentEnv, ctx?: ExecutionContext): Promise<Response> {
   const embedDomain = env.EMBED_DOMAIN?.trim().toLowerCase() ?? "";
   if (embedDomain !== "" && !onContentDomain(request, env) && onEmbedDomain(request, embedDomain)) return embedHost(request, env);
   if (!onContentDomain(request, env) && new URL(request.url).pathname === ISSUE_PATH) return issueFrame(request, env);
@@ -1475,14 +1970,16 @@ export async function handleRaftContent(request: Request, env: RaftContentEnv): 
     } catch {
       return contentUnavailable();
     }
-    // Expired embed authorize memos go, with Porthole's copies of them, before Porthole answers anything.
+    // Expired embed memos and door-handoff reader bounds go, with Porthole's copies of them, before Porthole answers anything.
     sweepEmbedAuthorized(env);
+    sweepReaderAuthorizedBounds(env);
     const url = new URL(request.url);
     const { pathname } = url;
-    if (pathname === ARTIFACT_CONTENT_OPEN_PATH) return openTicket(request, env);
-    if (pathname === ARTIFACT_CONTENT_DOOR_PATH) return openDoor(request, env);
+    if (pathname === ARTIFACT_CONTENT_OPEN_PATH) return openTicket(request, env, ctx);
+    if (pathname === ARTIFACT_CONTENT_DOOR_PATH) return openDoor(request, env, ctx);
     if (pathname === ARTIFACT_CONTENT_EMBED_PATH) return openEmbed(request, env);
     if (pathname.startsWith(STATIC_ASSET_PREFIX) && labelArtifactOf(request, env) !== null) return serveStaticContentAsset(request);
+    if (ctx) REQUEST_CTX.set(request, ctx);
     const answered = await raftContent.fetch(request, env);
     return answered ? withStaticAssetCsp(answered, url.origin) : refusal(404, "not-found", "Not found");
   }

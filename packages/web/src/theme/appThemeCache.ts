@@ -23,7 +23,11 @@ type ThemeStorage = Pick<Storage, "getItem" | "setItem" | "key" | "length">;
 export const DEVICE_THEME_STORAGE_KEY = APP_THEME_PREFERENCES_STORAGE_KEY;
 
 function browserStorage(): ThemeStorage | null {
-  return typeof window === "undefined" ? null : window.localStorage;
+  try {
+    return typeof window === "undefined" ? null : window.localStorage;
+  } catch {
+    return null;
+  }
 }
 
 function parseStoredPreferences(raw: string | null): AppThemePreferences | null {

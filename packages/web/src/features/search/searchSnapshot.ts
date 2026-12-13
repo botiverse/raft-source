@@ -34,6 +34,7 @@ export interface SearchResultsSnapshot {
  */
 export interface SearchContinuation {
   nextCursor: string | null;
+  nextOffset?: number;
   incomplete: boolean;
   searchedThrough: string | null;
   /**
@@ -51,10 +52,11 @@ export interface SearchContinuation {
 }
 export const NO_SEARCH_CONTINUATION: SearchContinuation = Object.freeze({ nextCursor: null, incomplete: false, searchedThrough: null, tooBroad: false, relevanceFallback: false });
 
-export function readSearchContinuation(data: { nextCursor?: unknown; incomplete?: unknown; searchedThrough?: unknown; relaxedSkipped?: unknown; relevanceFallback?: unknown }): SearchContinuation {
+export function readSearchContinuation(data: { nextOffset?: unknown; nextCursor?: unknown; incomplete?: unknown; searchedThrough?: unknown; relaxedSkipped?: unknown; relevanceFallback?: unknown }): SearchContinuation {
   const tooBroad = data.relaxedSkipped === "too_broad";
   const relevanceFallback = data.relevanceFallback === "too_broad";
   const nextCursor = typeof data.nextCursor === "string" && data.nextCursor ? data.nextCursor : null;
+  if (!nextCursor && typeof data.nextOffset === "number") return { ...NO_SEARCH_CONTINUATION, nextOffset: data.nextOffset, tooBroad, relevanceFallback };
   if (!nextCursor) return tooBroad || relevanceFallback ? { ...NO_SEARCH_CONTINUATION, tooBroad, relevanceFallback } : NO_SEARCH_CONTINUATION;
   return {
     nextCursor,

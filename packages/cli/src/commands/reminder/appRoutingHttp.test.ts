@@ -16,6 +16,7 @@ import { renderError } from "../../core/renderer";
 import { setCanonicalFetchImplForTests } from "../../proxy";
 import type { RegisteredIntegrationService } from "../integration/_format";
 import type { AgentManifestV0 } from "../integration/manifest";
+import { setManifestAddressLookupForTests } from "../integration/manifestRoute";
 import { reminderScheduleCommand } from "./schedule";
 import { reminderShowCommand } from "./show";
 
@@ -145,6 +146,11 @@ function harness() {
   });
   return { ctx, stdout, stderr };
 }
+
+// No real DNS for App hosts: each answers one public address (example.com's), which the
+// manifest's address rule accepts; the faked fetch never connects to it.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 test("real app path: schedule sends create-reminder's flat parameters and prints the app's text quoted", async () => {
   const text = "Scheduled 0191c135: 看发布清单, 11-20 10:00 Asia/Shanghai (02:00Z), in #launch:7c41e2a0.\nDetails: raft reminder show --id 0191c135";

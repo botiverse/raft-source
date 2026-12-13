@@ -54,7 +54,7 @@ function renderModelField(runtimeId: string | undefined, model: string, error?: 
 test("#oar-raft:#59: Antigravity Orchestrator model shows slower mid-task reply hint in place of generic model hint", () => {
   const { container } = renderModelField("antigravity", "gemini-pro-orchestrator-neon");
   const text = container.textContent ?? "";
-  assert.ok(text.includes("Mid-task messages hand back to the planner model before replying"));
+  assert.ok(text.includes("Replies to messages sent mid-task are slower."));
   assert.ok(!text.includes(DEFAULT_MODEL_HINT));
 });
 

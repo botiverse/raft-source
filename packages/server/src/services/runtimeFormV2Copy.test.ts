@@ -97,6 +97,8 @@ test("every copy string the server ships today has a zh-CN translation", () => {
   const missing = new Set<string>();
   for (const [, form] of forms) {
     for (const text of copyStrings(form)) {
+      // Bottega context sizes (32K, 1M, 1.05M) read the same in every language.
+      if (/^\d+(\.\d+)?[KM]$/u.test(text)) continue;
       if (!SAME_IN_ZH_CN.has(text) && !Object.hasOwn(RUNTIME_FORM_V2_ZH_CN_COPY, text)) missing.add(text);
     }
   }

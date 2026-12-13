@@ -19,6 +19,7 @@ import { useProfileStore } from "../../store/profileStore";
 import { resolveAgentDmProfileSource } from "../../components/layout/agentDmProfileSource";
 import { useLoungeTitle } from "../../components/agent/agentLounge";
 import { ThreadPanel } from "../thread/DeferredThreadPanel";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 /**
  * Caches each standalone Thread window's last resolved frame title, route
@@ -85,7 +86,7 @@ function ThreadWindowView({ name, payload, server }: ObjectWindowRenderProps<unk
     } else if (parentChannel.loungeAgentId) {
       placeLabel = loungeTitle ?? "";
     } else {
-      placeLabel = `#${parentChannel.name}`;
+      placeLabel = channelDisplayName(parentChannel, { formatMessage }).label;
     }
     return {
       frameTitle: formatMessage({ id: "objectWindow.thread.frameTitle" }, { place: placeLabel }),

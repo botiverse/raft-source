@@ -97,7 +97,10 @@ registerServerReset(() => {
  */
 export async function resolveAttachmentUploadLimits(
   source: AttachmentUploadLimitSource = api,
+  /** `fresh`: a request of its own, not joining one in flight (that may hang until its deadline). */
+  { fresh = false }: Readonly<{ fresh?: boolean }> = {},
 ): Promise<AttachmentUploadLimits | null> {
+  if (fresh) return fetchLimits(source);
   inFlight ??= fetchLimits(source).finally(() => {
     inFlight = null;
   });

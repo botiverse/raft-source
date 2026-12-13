@@ -12,19 +12,22 @@
 
 import { z } from "zod";
 
-import { actionCardActionSchema, isActionCardExpiryExempt, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_CLOSED_NEXT_STEP, QUESTION_CARD_ERROR_CODES } from "../actionCards";
+import { ACTION_CARD_ENDED_ERROR_CODES, actionCardActionSchema, isActionCardExpiryExempt, isPlainEndableCardType, PLAIN_CARD_CLOSE_BUTTON_ENABLED, PLAIN_CARD_CLOSED_NEXT_STEP, TARGET_RUNTIME_UNVERIFIED, looksLikeUuid, QUESTION_ASK_ANYONE, QUESTION_CARD_CLOSED_NEXT_STEP, QUESTION_CARD_ERROR_CODES } from "../actionCards";
 import { QUESTION_ASK_INLINE_LIMITS, questionAskSheetReasons, type QuestionAskSheetReason } from "../questionAskPlacement";
 import type { AgentApiClient, AgentApiClientResult } from "../agentApiClient";
-import { agentApiActionPrepareBodySchema, type AgentApiActionListResponse, type AgentApiActionOperationsResponse, type AgentApiActionPrepareBody, type AgentApiActionViewResponse, type AgentApiActionWithdrawResponse } from "../agentApiContract";
+import { agentApiActionPrepareBodySchema, type AgentApiActionListResponse, type AgentApiActionOperationsResponse, type AgentApiActionPrepareBody, type AgentApiActionPrepareResponse, type AgentApiActionViewResponse, type AgentApiActionWithdrawResponse } from "../agentApiContract";
 import { formatAgentInboxAgo } from "../agentInboxItemRow";
 import { foldAgentOneLineText, indentAgentBodyContinuationLines, quoteAgentOneLineText } from "../agentMessageText";
+import { raftOneLineValue } from "../agentText/attachedFramesWrite";
 import { parseAgentTaskRef } from "../agentText/taskRef";
 import { agentTaskThreadTarget } from "../agentText/tasks";
 import { lazySchema } from "../lazySchema";
+import type { preparedRequestAgentActionSchema, preparedRequestPlanAgentActionSchema } from "../preparedRequestCard";
 import { formatHint, formatHintName, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintStyle } from "./hint";
 import { failureFromClientResult, failureOutcome, formatOpErrorText, keyedWriteFailure, namesCliCommand, opError, validateOpRequest, type RaftFailure, type RaftNextStep, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
 import { getParentTargetForThread } from "./seenPolicy/consumedSeqs";
+import { replaceAgentLineBreaks } from "../agentMessageText";
 
 /**
  * `idempotencyKey`: one key per logical prepare. Generated with
@@ -36,6 +39,17 @@ import { getParentTargetForThread } from "./seenPolicy/consumedSeqs";
  * Server forgets it. Servers without keyed prepare ignore the key.
  */
 export type PrepareActionCardRequest = z.infer<typeof prepareActionCardRequestSchema>;
+
+/**
+ * A request card (RFC 085, `request:prepare`) as a caller types it: one
+ * operation (`operation`, `args`), or a plan of 2-8 independent ones
+ * confirmed once (`plan.steps`, rfcs/085-amendment-request-plan-card.md). Not in the agent
+ * card union (the Server takes it only where request cards are on); sent as
+ * written, and the Server checks it.
+ */
+export type PrepareRequestCardRequest = Omit<PrepareActionCardRequest, "action"> & {
+  action: z.input<typeof preparedRequestAgentActionSchema> | z.input<typeof preparedRequestPlanAgentActionSchema>;
+};
 
 /**
  * The operation's documented schema: the Agent API body with the card as
@@ -68,7 +82,16 @@ export interface RaftPreparedCard {
    * from other servers there see it view only. Absent elsewhere.
    */
   notice?: string;
+  /**
+   * An `agent:migrate_batch` card: the batch it is the card of, when it
+   * expires unconfirmed, and every move's checks as they were at prepare (a
+   * snapshot; confirm runs them all again). Absent for every other type.
+   */
+  migrationBatch?: RaftPreparedMigrationBatch;
 }
+
+/** The Server's echo of a prepared batch migration card (`migrationBatch`). */
+export type RaftPreparedMigrationBatch = NonNullable<AgentApiActionPrepareResponse["migrationBatch"]>;
 
 /** Who a question card asks, as the Server stored it: a person by handle, or anyone in the channel. */
 export type RaftQuestionAsked = { kind: "user"; handle: string } | { kind: "anyone" };
@@ -119,8 +142,14 @@ export interface AgentActionCardPostedOptions {
   /** The Server answered with a card already there instead of posting one. */
   existing?: boolean;
   /** A `question:ask` card: who it asks and when it expires, as the Server stored them (null when it did not say). */
-  question?: { asked: RaftQuestionAsked | null; expiresAt: string | null; sheet?: readonly QuestionAskSheetReason[] };
-  /** How the withdraw command of a question or request card is shown: the CLI's (default) or the tool call. */
+  question?: {
+    asked: RaftQuestionAsked | null;
+    expiresAt: string | null;
+    sheet?: readonly QuestionAskSheetReason[];
+    /** The agent was asked before posting and chose to post it as it is (questionCardFormAskReasons): no advice for the next card. */
+    askedFirst?: boolean;
+  };
+  /** How the withdraw command of a question, request or batch migration card is shown: the CLI's (default) or the tool call. */
   hints?: RaftHintStyle;
   /**
    * A `request:prepare` card: the Server's echo (RFC 085 §4.2 step 5), the
@@ -130,6 +159,8 @@ export interface AgentActionCardPostedOptions {
   request?: { summary: string; for: string };
   /** The Server's notice for a card in a shared channel (`RaftPreparedCard.notice`), printed on its own line after the receipt. */
   notice?: string;
+  /** An `agent:migrate_batch` card: the Server's echo, and the moves as sent (their names, in order). */
+  migrationBatch?: { echo: RaftPreparedMigrationBatch; moves: ReadonlyArray<{ agent: string; from: string; to: string } | null> };
 }
 
 /**
@@ -152,17 +183,30 @@ function formatAgentActionCardReceipt(
   card: AgentActionCardPostedOptions,
 ): string {
   const shortId = messageId ? messageId.slice(0, 8) : null;
-  const where = shortId ? `${target} as message ${messageId} (short ${shortId})` : target;
+  // Named mid-line: a target that holds a line break is `?` (raftOneLineValue).
+  const named = raftOneLineValue(target);
+  const where = shortId ? `${named} as message ${messageId} (short ${shortId})` : named;
   // Only plan:upgrade repeats this way: the same conversation and gate within a day.
   if (card.existing) return `This card is already in ${where}, posted in the last 24 hours; nothing new was posted.\n`;
   if (card.type === "plan:upgrade") {
     return `Upgrade card posted to ${where}. Its button only opens the upgrade dialog; no reply will follow, and you are not told whether they upgrade.\n`;
   }
   if (card.type === "question:ask" && shortId) return formatQuestionCardPosted(target, where, shortId, card);
-  if (!shortId) return `Action card posted to ${target}.\n`;
+  if (card.type === "agent:migrate_batch" && shortId && card.migrationBatch) return formatMigrationBatchCardPosted(target, where, shortId, card, card.migrationBatch);
+  if (!shortId) return `Action card posted to ${named}.\n`;
   const thread = cardReplyPlace(target);
   // One fact a line: where it went; whom it waits for, to do what; how the result comes back; how to withdraw it.
-  const withdraw = card.type === "request:prepare" ? `If you no longer need it, withdraw it with: ${formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli")}` : null;
+  // A batch migration card from a Server that sent no echo can still be withdrawn too.
+  const withdrawHint = formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli");
+  const withdraw = card.type === "request:prepare" || card.type === "agent:migrate_batch"
+    ? `If you no longer need it, withdraw it with: ${withdrawHint}`
+    // A plain card (PLAIN_ENDABLE_CARD_TYPES): withdrawable by its agent; closable by a person, which is a no, once
+    // clients show its Close (PLAIN_CARD_CLOSE_BUTTON_ENABLED). Until then the agent is told only of withdraw.
+    : isPlainEndableCardType(card.type)
+      ? PLAIN_CARD_CLOSE_BUTTON_ENABLED
+        ? `A person may close it instead of pressing it, which means no. While nobody has acted on it, you can withdraw it with: ${withdrawHint}`
+        : `While nobody has acted on it, you can withdraw it with: ${withdrawHint}`
+      : null;
   if (card.type === "request:prepare" && card.request) {
     return [
       `Request card posted to ${where} for ${foldAgentOneLineText(card.request.for)}.`,
@@ -171,14 +215,53 @@ function formatAgentActionCardReceipt(
       withdraw,
     ].join("\n") + "\n";
   }
-  const expiry = card.type !== undefined && isActionCardExpiryExempt(card.type) ? "" : ", or expires unused after 30 days";
+  // A batch migration card expires on its own clock (its echo says when), not after 30 days.
+  const expiry = card.type !== undefined && (isActionCardExpiryExempt(card.type) || card.type === "agent:migrate_batch") ? "" : ", or expires unused after 30 days";
   return [
     `Action card posted to ${where}.`,
     "It waits for a person to press its button; it then runs with their permissions.",
-    `When it runs or fails${expiry}, a reply in ${thread} @mentions you; you do not need to poll.`,
+    `When it runs${isPlainEndableCardType(card.type) && PLAIN_CARD_CLOSE_BUTTON_ENABLED ? ", fails or is closed" : " or fails"}${expiry}, a reply in ${thread} @mentions you; you do not need to poll.`,
     // A request card from a Server that sent no echo can still be withdrawn.
     withdraw ?? `It can't be withdrawn: if you no longer need it, say so in ${thread} so nobody acts on it.`,
   ].join("\n") + "\n";
+}
+
+
+/**
+ * A batch migration card's receipt (#wg-agent-migration:#31 B2): the batch,
+ * when it expires, each move's checks as they were at prepare, where the
+ * results arrive, and how to withdraw it before anyone confirms it.
+ */
+function formatMigrationBatchCardPosted(
+  target: string,
+  where: string,
+  shortId: string,
+  card: AgentActionCardPostedOptions,
+  batch: NonNullable<AgentActionCardPostedOptions["migrationBatch"]>,
+): string {
+  const { echo, moves } = batch;
+  const thread = cardReplyPlace(target);
+  const expiry = formatQuestionCardExpiry(echo.expiresAt);
+  const count = echo.prechecks.items.length;
+  const lines = [
+    `Batch migration card posted to ${where}: batch ${foldAgentOneLineText(echo.batchId)}, ${count} move${count === 1 ? "" : "s"}.`,
+    `A person checks every move again on its confirm page and confirms once; the moves then run one at a time, as them.${expiry ? ` If nobody confirms it by ${expiry}, it expires.` : ""}`,
+    "Each move's checks now (they run again at confirm):",
+  ];
+  for (const item of [...echo.prechecks.items].sort((a, b) => a.index - b.index)) {
+    const move = moves[item.index];
+    const name = move ? `${foldAgentOneLineText(move.agent)} ${foldAgentOneLineText(move.from)} → ${foldAgentOneLineText(move.to)}` : `move ${item.index + 1}`;
+    const failed = item.checks.filter((check) => check.status === "fail" && check.code !== TARGET_RUNTIME_UNVERIFIED);
+    const notChecked = item.checks.filter((check) => check.status === "unknown" || (check.status === "fail" && check.code === TARGET_RUNTIME_UNVERIFIED));
+    const parts = failed.map((check) => `fails ${foldAgentOneLineText(check.code ?? check.check)}${check.message ? `: ${foldAgentOneLineText(check.message)}` : ""}`);
+    if (notChecked.length > 0) parts.push(`not checked yet: ${notChecked.map((check) => foldAgentOneLineText(check.check)).join(", ")}`);
+    lines.push(`  ${item.index + 1}. ${name}: ${parts.length > 0 ? parts.join("; ") : "ok"}`);
+  }
+  lines.push(
+    `Each move's result and then a summary arrive as replies in ${thread}; the summary @mentions you. You do not need to poll.`,
+    `If you no longer need it, withdraw it before anyone confirms it with: ${formatHint(RAFT_HINTS.actionWithdraw(shortId), card.hints ?? "cli")}`,
+  );
+  return `${lines.join("\n")}\n`;
 }
 
 /**
@@ -202,19 +285,19 @@ function formatQuestionCardPosted(target: string, where: string, shortId: string
   // One fact a line: where and whom it asks; how the answers come back, and when it expires; how to withdraw it.
   return [
     `Question card posted to ${where}${askedPart}.`,
-    `${answer}, the answers arrive as a reply in ${thread} that @mentions you; you do not need to poll.${expiry ? ` It expires ${expiry}; if nobody answers by then, a reply tells you.` : ""}`,
+    `${answer}, the answers arrive as a reply in ${thread} that @mentions you; you do not need to poll.${expiry ? ` It expires ${expiry}; if nobody answers by then, a reply tells you, and an answer after that still reaches you.` : ""}`,
     `If you no longer need the answers, withdraw it with: ${withdraw}`,
   ].join("\n") + "\n"
-    + formatQuestionCardSheetLine(card.question?.sheet ?? []);
+    + formatQuestionCardSheetLine(card.question?.sheet ?? [], card.question?.askedFirst === true);
 }
 
-/**
- * Why the card is answered in a form behind its button rather than with a tap
- * on the card (questionAskPlacement), so the next card can be kept short; no
- * line when it is answered on the card. The card stands as posted.
- */
-function formatQuestionCardSheetLine(reasons: readonly QuestionAskSheetReason[]): string {
-  if (reasons.length === 0) return "";
+/** A reason the agent can avoid by shortening the card; "pages" and a text question are choices it made on purpose. */
+function isAvoidableSheetReason(reason: QuestionAskSheetReason): boolean {
+  return reason.kind === "label" || reason.kind === "questions";
+}
+
+/** Which limits the card passes (questionAskSheetReasons), as the words after "because"; one text for the question before posting and the receipt after. */
+function formatQuestionCardSheetReasons(reasons: readonly QuestionAskSheetReason[]): string {
   const limits = QUESTION_ASK_INLINE_LIMITS;
   const labels = reasons.filter((reason) => reason.kind === "label");
   const parts = reasons.flatMap((reason) => {
@@ -228,10 +311,39 @@ function formatQuestionCardSheetLine(reasons: readonly QuestionAskSheetReason[])
     const more = labels.length > 1 ? ` and ${labels.length - 1} more option${labels.length > 2 ? "s are" : " is"} too` : "";
     parts.push(`option ${quoteAgentOneLineText(first.label)} is ${first.columns} characters wide${more} (at most ${limits.optionLabelColumns}; a Chinese, Japanese or Korean character or an emoji counts two)`);
   }
+  return parts.join("; ");
+}
+
+/**
+ * Before a card is posted: why it would be answered in a form behind its
+ * Answer button, as the words after "because", when it is a `question:ask`
+ * card with a reason the agent can avoid (a 4th question, a label too wide).
+ * Null for any other card, for one answered on the card, for one that goes to
+ * the form only by the agent's own choice ("pages", a text question), and for
+ * one that can't be read here (the Server checks it and refuses it). The same
+ * rule the Server draws the card with (questionAskPlacement), so nothing is
+ * requested to decide it.
+ */
+export function questionCardFormAskReasons(action: unknown): string | null {
+  const parsed = actionCardActionSchema.safeParse(action);
+  if (!parsed.success || parsed.data.type !== "question:ask") return null;
+  const reasons = questionAskSheetReasons(parsed.data);
+  return reasons.some(isAvoidableSheetReason) ? formatQuestionCardSheetReasons(reasons) : null;
+}
+
+/**
+ * Why the card is answered in a form behind its button rather than with a tap
+ * on the card (questionAskPlacement), so the next card can be kept short; no
+ * line when it is answered on the card. The card stands as posted.
+ * `askedFirst`: the agent was asked this before posting and chose to post it
+ * as it is, so the line keeps the reasons and gives no advice.
+ */
+function formatQuestionCardSheetLine(reasons: readonly QuestionAskSheetReason[], askedFirst = false): string {
+  if (reasons.length === 0) return "";
   // "pages" and a text question are choices the agent made on purpose: no advice to drop them.
-  const avoidable = reasons.some((reason) => reason.kind === "label" || reason.kind === "questions");
-  return `They answer it in a form behind its Answer button, not with one tap on the card, because ${parts.join("; ")}. `
-    + (avoidable ? "The card is fine as posted; next time, keep within those limits so they can answer with one tap.\n" : "The card is fine as posted.\n");
+  const advise = !askedFirst && reasons.some(isAvoidableSheetReason);
+  return `They answer it in a form behind its Answer button, not with one tap on the card, because ${formatQuestionCardSheetReasons(reasons)}. `
+    + (advise ? "The card is fine as posted; next time, keep within those limits so they can answer with one tap.\n" : "The card is fine as posted.\n");
 }
 
 /**
@@ -300,12 +412,25 @@ function prepareFailure(result: Extract<AgentApiClientResult<"actionPrepare">, {
   const { error } = result;
   // refusal-ok: status classes only (a 4xx without a wait is not retryable); the sentence is the Server's.
   if (error.kind !== "http" || error.status < 400 || error.status >= 500 || failure.error.retryAfterSeconds !== undefined) return failure;
-  const sentence = error.message.trim();
+  // The Server's sentence, on one line.
+  const sentence = replaceAgentLineBreaks(error.message.trim(), " ");
   const retryAfterSeconds = error.errorCode === QUESTION_CARD_ERROR_CODES.rateLimited ? questionRetryAfterSeconds(error.response) : undefined;
   return failureOutcome({
     ...failure.error,
     ...(sentence ? { message: sentence } : {}),
     ...(retryAfterSeconds !== undefined ? { retryable: true, retryAfterSeconds } : {}),
+  });
+}
+
+/** A batch card's moves as sent (the agent's own names), by position; null for one that is not a move. */
+function migrationBatchMoves(action: unknown): Array<{ agent: string; from: string; to: string } | null> {
+  const items = action && typeof action === "object" ? (action as { items?: unknown }).items : undefined;
+  if (!Array.isArray(items)) return [];
+  return items.map((item) => {
+    const fields = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    return typeof fields.agent === "string" && typeof fields.from === "string" && typeof fields.to === "string"
+      ? { agent: fields.agent, from: fields.from, to: fields.to }
+      : null;
   });
 }
 
@@ -315,17 +440,25 @@ function questionRetryAfterSeconds(response: unknown): number | undefined {
   return typeof seconds === "number" && Number.isInteger(seconds) && seconds > 0 ? seconds : undefined;
 }
 
+/** `askedFirst`: the caller asked the agent before posting (questionCardFormAskReasons) and it chose to post the card as it is. */
+export interface PrepareActionCardOptions extends RaftHintOptions {
+  askedFirst?: boolean;
+}
+
 /**
- * Takes a typed card (`PrepareActionCardRequest`) or any card on the wire:
+ * Takes a typed card (`PrepareActionCardRequest`, or a request card:
+ * `PrepareRequestCardRequest`) or any card on the wire:
  * only the body's shape (a target, an action with a `type`) is checked here.
  * The Server checks the card, so a type or field this version doesn't know
  * yet still reaches it, and its refusal says what to fix.
  */
 export async function prepareActionCard(
   client: Pick<AgentApiClient, "actions">,
-  request: PrepareActionCardRequest | AgentApiActionPrepareBody,
-  options: RaftHintOptions = {},
+  sent: PrepareActionCardRequest | PrepareRequestCardRequest | AgentApiActionPrepareBody,
+  options: PrepareActionCardOptions = {},
 ): Promise<RaftOutcome<RaftPreparedCard, "prepared">> {
+  // A request card (one operation or a plan) is a card on the wire: its shape is checked below, the card by the Server.
+  const request = sent as PrepareActionCardRequest | AgentApiActionPrepareBody;
   if (typeof request?.target !== "string" || !request.target.trim() || !request.action) {
     return failureOutcome(opError("INVALID_REQUEST", { message: "A target and an action are required to prepare a card." }));
   }
@@ -343,7 +476,12 @@ export async function prepareActionCard(
   const existing = result.data.existing === true;
   // A card in a shared channel: who can use it, in the Server's words (an older Server sends none).
   const notice = typeof result.data.notice === "string" && result.data.notice.trim() ? result.data.notice.trim() : undefined;
-  const card: RaftPreparedCard = { target: request.target, messageId: result.data.messageId, idempotencyKey, existing, ...(notice ? { notice } : {}) };
+  const migrationBatch = request.action.type === "agent:migrate_batch" ? result.data.migrationBatch : undefined;
+  const card: RaftPreparedCard = {
+    target: request.target, messageId: result.data.messageId, idempotencyKey, existing,
+    ...(notice ? { notice } : {}),
+    ...(migrationBatch ? { migrationBatch } : {}),
+  };
   const style = options.hints ?? "cli";
   const type = request.action.type;
   // A question card's addressee and expiry are what the Server stored (it resolves `to` and sets `expiresAt`).
@@ -355,6 +493,7 @@ export async function prepareActionCard(
       expiresAt: typeof expiresAt === "string" ? expiresAt : null,
       // Where it is answered, by the rule the card is drawn with (an existing card is not this one: no line).
       ...(!existing ? { sheet: questionAskSheetReasons(questionAskDrawnFrom(stored, request.action)) } : {}),
+      ...(options.askedFirst ? { askedFirst: true } : {}),
     }
     : undefined;
   // A request card: the summary the person sees, as the Server echoed it (an older Server sends none: the generic line).
@@ -372,6 +511,7 @@ export async function prepareActionCard(
       existing,
       ...(question ? { question, hints: style } : {}),
       ...(preparedRequest ? { request: preparedRequest, hints: style } : {}),
+      ...(migrationBatch ? { migrationBatch: { echo: migrationBatch, moves: migrationBatchMoves(request.action) }, hints: style } : {}),
       ...(notice ? { notice } : {}),
     }),
   };
@@ -508,6 +648,20 @@ export function formatAgentQuestionWithdrawn(withdrawal: Pick<RaftQuestionWithdr
     return withdrawal.alreadyWithdrawn
       ? `Request card already withdrawn: ${card}; nothing changed. ${nobody}\n`
       : `Request card withdrawn: ${card}. ${nobody} No reply is posted for a withdrawal; this is your receipt.\n`;
+  }
+  // A batch migration card (#wg-agent-migration:#31): nobody can confirm it, its moves are all skipped.
+  if (action && typeof action === "object" && (action as { type?: unknown }).type === "agent:migrate_batch") {
+    const card = questionCardRef(withdrawal.messageId, null);
+    return withdrawal.alreadyWithdrawn
+      ? `Batch migration card already withdrawn: ${card}; nothing changed. No one can confirm it, and none of its moves will run.\n`
+      : `Batch migration card withdrawn: ${card}. No one can confirm it now, and none of its moves will run. No reply is posted for a withdrawal; this is your receipt.\n`;
+  }
+  // A plain card (PLAIN_ENDABLE_CARD_TYPES): nobody can press it now.
+  if (action && typeof action === "object" && isPlainEndableCardType((action as { type?: unknown }).type)) {
+    const card = questionCardRef(withdrawal.messageId, null);
+    return withdrawal.alreadyWithdrawn
+      ? `Action card already withdrawn: ${card}; nothing changed. Nobody can press it.\n`
+      : `Action card withdrawn: ${card}. Nobody can press it now, and nothing ran. No reply is posted for a withdrawal; this is your receipt.\n`;
   }
   const card = questionCardRef(withdrawal.messageId, questionRef(action));
   const asked = questionAsked(action);
@@ -650,6 +804,16 @@ function withdrawFailure(
     const metadata = error.response && typeof error.response === "object" ? (error.response as { metadata?: unknown }).metadata : undefined;
     return failureOutcome({ ...failure.error, message: questionClosedFirstMessage(messageId, metadata), nextAction: QUESTION_CARD_CLOSED_NEXT_STEP });
   }
+  // A plain card a person closed first (a no), or pressed first (it ran): nothing was withdrawn.
+  if (code === ACTION_CARD_ENDED_ERROR_CODES.closed) {
+    const metadata = error.response && typeof error.response === "object" ? (error.response as { metadata?: unknown }).metadata : undefined;
+    const closedBy = metadata && typeof metadata === "object" ? (metadata as { closedBy?: { handle?: unknown } }).closedBy : undefined;
+    const by = typeof closedBy?.handle === "string" && closedBy.handle.trim() ? ` by @${foldAgentOneLineText(closedBy.handle)}` : "";
+    return failureOutcome({ ...failure.error, message: `The action card (${questionCardRefInline(messageId, null)}) was closed${by} before it could be withdrawn: that is a no, and nothing ran or was withdrawn.`, nextAction: PLAIN_CARD_CLOSED_NEXT_STEP });
+  }
+  if (code === "ALREADY_EXECUTED") {
+    return failureOutcome({ ...failure.error, message: sentence, nextAction: step("Nothing was withdrawn: a person already pressed it and it ran. Its result came to you as a reply in the card's thread.") });
+  }
   if (code === QUESTION_CARD_ERROR_CODES.expired) {
     return failureOutcome({
       ...failure.error,
@@ -658,7 +822,7 @@ function withdrawFailure(
     });
   }
   const own: Record<string, string> = {
-    NOT_REQUESTER: `Check the message id: you can withdraw only a question or request card you posted, by the id ${prepare} ${style === "cli" ? "printed" : "returned"} for it.`,
+    NOT_REQUESTER: `Check the message id: you can withdraw only a card you posted yourself, by the id ${prepare} ${style === "cli" ? "printed" : "returned"} for it.`,
     NOT_FOUND: `Pass the card's message id, or its first 8 characters, as ${prepare} ${style === "cli" ? "printed" : "returned"} them.`,
     AMBIGUOUS_MESSAGE_ID: "Pass more of the card's message id, or all of it.",
   };

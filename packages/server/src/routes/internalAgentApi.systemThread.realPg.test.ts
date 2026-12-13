@@ -3,12 +3,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { threadFollows, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
@@ -66,7 +64,7 @@ test(
         application_name: "system-thread-send-real-pg-setup",
         max: 2,
       });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
 

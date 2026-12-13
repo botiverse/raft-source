@@ -19,11 +19,10 @@
  * connection; the worker then connects the Server and accepts the invite in
  * one transaction, retrying until it does or the invite ends (revoked,
  * expired). A conversion rolled back (cancelled, or failed and restored)
- * returns the invite to pending. The conversion is fenced unless both
- * channel_conversion_online_move_v1 and external_connect_online_move_v1 are
- * on for the host (read before the reservation's transaction): then it is
- * the online move, the channel keeps taking writes until the switch, and the
- * reservation's whole transaction runs under the online start's budget.
+ * returns the invite to pending. The conversion is the online move: the
+ * channel keeps taking writes until the switch, and the reservation's whole
+ * transaction runs under the online start's budget. A restored failed
+ * conversion is restarted by its retry, which is fenced.
  *
  * Statuses: pending -> awaiting_approval (request) -> pending (rejected,
  * cancelled) | connecting / accepted (approved); pending -> connecting /
@@ -96,7 +95,6 @@ import {
 import {
   beginCallerOnlineMoveBudget,
   getChannelConversionJob,
-  isExternalConnectOnlineMoveEnabled,
   onlineMoveStartBusyError,
   retryChannelConversionJob,
   revalidateExternalPrivacyBeforeConversion,
@@ -725,26 +723,20 @@ async function reserveConnection(input: ConnectInput): Promise<ExternalConnectRe
  */
 async function reserveInTransaction(input: ConnectInput, flow: InviteFlow, createdByUserId: string): Promise<string> {
   const { invite, channel, parties } = input;
-  // The conversion's mode, decided before the transaction: the flag reads use
-  // another pooled connection and must never wait under the locks it takes.
-  // Online only with both channel_conversion_online_move_v1 and
-  // external_connect_online_move_v1 on for the host (a failed read is off);
-  // otherwise today's fenced conversion.
-  const mode: "fenced" | "online" = await isExternalConnectOnlineMoveEnabled(channel.serverId) ? "online" : "fenced";
   let reserved: { jobId: string; madePrivate: Channel | null };
   try {
     reserved = await getDb().transaction(async (tx) => {
-      // Online: writers to the channel queue on the exclusive conversion lock
-      // this holds from the start on, so the whole transaction, not just the
+      // Writers to the channel queue on the exclusive conversion lock this
+      // holds from the start on, so the whole transaction, not just the
       // start, runs under the online start's budget (5 s; each step's lock
       // waits and statements capped at what is left, never restored): any
       // lock wait or statement given up, a deadlock or the budget spent rolls
       // everything back (nothing reserved) and answers the start's 409 by
       // cause (onlineMoveStartBusyError): channel_conversion_online_start_busy
       // for a lock wait or deadlock, channel_conversion_too_large for the
-      // budget or a statement's time spent. Fenced: unbounded, as before.
-      const budget = mode === "online" ? await beginCallerOnlineMoveBudget(tx) : null;
-      const step = <T>(name: string, work: () => Promise<T>): Promise<T> => budget ? budget.step(`reservation_${name}`, work) : work();
+      // budget or a statement's time spent.
+      const budget = await beginCallerOnlineMoveBudget(tx);
+      const step = <T>(name: string, work: () => Promise<T>): Promise<T> => budget.step(`reservation_${name}`, work);
       // Every users row this reservation names, first (lockJointUsersFirst):
       // the joiner (the actor, refused when retired or being deleted), the
       // authorizer, and the conversion job's creator.
@@ -777,14 +769,13 @@ async function reserveInTransaction(input: ConnectInput, flow: InviteFlow, creat
       // invite is no external relation): re-read under its row lock, at the
       // same point, and refuse as a public channel's connect is (#wg-rbac:#126 F5).
       if (!input.makePrivate) await step("channel_type", () => assertStillNotPublic(tx, channel, input));
-      // The connection rides the conversion to its end: fenced, the worker's
-      // phases (the finalize hands it off); online, the mover's batches (the
-      // switch hands it off, in its commit). A restored failed conversion is
-      // restarted by its retry, which is always fenced (and size-limited),
-      // whatever the mode.
+      // The connection rides the conversion to its end: online, the mover's
+      // batches (the switch hands it off, in its commit). A restored failed
+      // conversion is restarted by its retry, which is always fenced (and
+      // size-limited): the worker's phases (the finalize hands it off).
       let job = await startChannelToJointConversion({
         serverId: channel.serverId, sourceChannelId: channel.id, createdByUserId, transaction: tx,
-        mode, ...(budget ? { onlineBudget: budget } : {}),
+        mode: "online", onlineBudget: budget,
       });
       if (job.status === "failed") job = await step("retry", () => retryChannelConversionJob(job.id, tx));
       const generation = randomUUID();
@@ -840,9 +831,9 @@ async function reserveInTransaction(input: ConnectInput, flow: InviteFlow, creat
       return { jobId: job.id, madePrivate };
     });
   } catch (err) {
-    // Online: a lock wait or statement given up anywhere in the transaction,
-    // or its budget spent, is the start's busy 409 (everything rolled back).
-    throw mode === "online" ? onlineMoveStartBusyError(err, channel.id) : err;
+    // A lock wait or statement given up anywhere in the transaction, or its
+    // budget spent, is the start's busy 409 (everything rolled back).
+    throw onlineMoveStartBusyError(err, channel.id);
   }
   if (reserved.madePrivate && input.makePrivate) {
     input.makePrivate.madePrivate = reserved.madePrivate;

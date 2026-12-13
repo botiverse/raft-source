@@ -14,6 +14,7 @@
 // app's bridge still serves this one (apps/desktop/scripts/bridgeCompat.mjs).
 
 import type { DesktopNotificationKind } from "./desktopNotifications";
+import type { DesktopInstallSourceReason } from "./productEventConstants";
 
 /** The window's visibility and the user's presence, as the shell sees them. */
 export interface DesktopWindowActivity {
@@ -98,7 +99,18 @@ export type DesktopLaunchInfo = {
    * there: the web treats it like a reload, not a message-link landing.
    */
   resumedRoute: string | null;
+  /**
+   * What kind of launch this is (apps/desktop/src/main/launchHistory.ts), for
+   * boot_timing only: the first run of this install, the first of a new
+   * version, or a repeat. Absent on an older shell.
+   */
+  launchAfter?: DesktopLaunchAfter;
+  /** Roughly how long since the previous launch (none: unknown, or the clock went back). Absent on an older shell. */
+  sinceLastLaunch?: DesktopSinceLastLaunch;
 } & DesktopLaunchIds;
+
+export type DesktopLaunchAfter = "install" | "update" | "same_version";
+export type DesktopSinceLastLaunch = "lt_1m" | "lt_1h" | "lt_1d" | "ge_1d" | "none";
 
 /** Where this install was downloaded from, as far as Raft Desktop could read it (main/installSource.ts). */
 export interface DesktopInstallSource {
@@ -109,13 +121,15 @@ export interface DesktopInstallSource {
   /** Nobody signed in here yet and the download is recent: a sign-up now came from it. */
   signup: boolean;
   /**
-   * macOS, when no values were read: `dmg_not_mounted` (the Raft dmg was not
-   * mounted at the first launch), `name_no_token` (it was, its file name has no
-   * source token), `token_unknown` (the server does not know the token),
+   * macOS and Windows, when no values were read: `dmg_not_mounted` (macOS: the
+   * Raft dmg was not mounted at the first launch), `installer_path_unreadable`
+   * (Windows: the installer left no readable path of itself beside the app),
+   * `name_no_token` (the dmg's or the installer's file name has no source
+   * token), `token_unknown` (the server does not know the token),
    * `lookup_unanswered` (the server could not be asked before someone signed
    * in or the week was over).
    */
-  reason?: "dmg_not_mounted" | "name_no_token" | "token_unknown" | "lookup_unanswered";
+  reason?: DesktopInstallSourceReason;
   /** The download link's own values, unchecked: pass them through the campaign rules. */
   utm_source?: string;
   utm_medium?: string;
@@ -162,6 +176,8 @@ export type DesktopServerSwitchRequest = { serverId: string } | { delta: -1 | 1 
  * - history: the History menu (⌘[ ⌘] / Alt+← →), a macOS swipe, a Windows /
  *   Linux mouse side button or media key (`app-command`)
  * - open-settings: the app menu's Settings… (⌘,)
+ * - open-downloads: View › Downloads (⌘⇧J / Ctrl+Shift+J) and the quit
+ *   prompt's Wait for Downloads: the Downloads panel (#triage:#786)
  * - switch-server: the Server menu (⌘1…⌘9 by id, ⌘⇧[ ⌘⇧] by delta)
  * - open-route: a raft:// link or a notification click; main has already
  *   checked the path against DESKTOP_DEEP_LINK_ROUTE_PREFIXES (desktopRoutes.ts)
@@ -170,10 +186,16 @@ export type DesktopServerSwitchRequest = { serverId: string } | { delta: -1 | 1 
  *   document: Window › Open in Main Window ("open-in-main"), and View › Reload
  *   with that object window focused ("reload": remount its object; the main
  *   renderer is not reloaded)
+ * - close-tab: ⌘W / Ctrl+W pressed in the window's own page while its
+ *   workspace tabs take the tab keys (DesktopPaneFocusBridge.setTabKeys). The
+ *   shell keeps the key from the menu's Close (it would close the window) and
+ *   hands it back; the web runs it as that key pressed where the focus is: a
+ *   lightbox or dialog first, then the front tab, never the window
  */
 export type HostCommand =
   | { type: "history"; direction: "back" | "forward" }
   | { type: "open-settings" }
+  | { type: "open-downloads" }
   | ({ type: "switch-server" } & DesktopServerSwitchRequest)
   | { type: "open-route"; path: string }
   // The tray menu's Pause notifications ▸ (Windows / Linux): the web PATCHes
@@ -183,7 +205,8 @@ export type HostCommand =
   // Troubleshooting…" and a Computer notification's click: the web opens this
   // machine's Computer panel (on the current server), with that section open.
   | { type: "open-this-device"; section?: DesktopThisDeviceSection }
-  | { type: "object-window"; frameName: string; action: DesktopObjectWindowAction };
+  | { type: "object-window"; frameName: string; action: DesktopObjectWindowAction }
+  | { type: "close-tab" };
 
 /** What a host command asks of one object window. */
 export type DesktopObjectWindowAction = "open-in-main" | "reload";
@@ -527,7 +550,7 @@ export interface DesktopComputerBridge {
 /** The app's own update, as the shell reports it. */
 /** One update telemetry record on its way from main to the window that sends it. */
 export interface DesktopUpdateTraceRecord {
-  name: "desktop.update.check" | "desktop.update.download" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.window.recovery" | "desktop.memory";
+  name: "desktop.update.check" | "desktop.update.download" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.update.swap_stage" | "desktop.window.recovery" | "desktop.memory";
   attrs: Record<string, string | number | boolean | null>;
   /** A download's span (epoch ms) and whether it succeeded; absent on the others, which are events. */
   startMs?: number;
@@ -551,6 +574,12 @@ export type DesktopAppUpdateStatus = (
 ) & { required?: { minimum: string; running: string } };
 
 export type DesktopStartupMark = "renderer-mounted" | "session-authenticated" | "workspace-ready";
+
+export interface DesktopStartupMarkDetails {
+  maxLongTaskMs?: number;
+  longTaskCount?: number;
+  totalBlockingTimeMs?: number;
+}
 
 /**
  * The loopback for desktop sign-in and account linking (RFC 8252 §7.3). The web
@@ -600,6 +629,27 @@ export interface DesktopAuthBridge {
    * with `request=<requestId>` (and optionally `method=passkey`).
    */
   openAppLoginUrl?(attemptId: string, request: { requestId: string; loginUrl: string }): Promise<void>;
+  /**
+   * A managed MCP sign-in finished by the app (#proj-desktop:#63, server
+   * managedMcpOAuthAppCompletion.ts): bind 127.0.0.1 on a free port for one
+   * attempt; the server builds `http://127.0.0.1:<port>/mcp/done` from `port`
+   * (start's `appCompletion.loopback`). The browser comes back with a GET
+   * `/mcp/done?attempt=…&code=…` (or `&error=denied|failed`) and is sent on to
+   * a page with no query. Shares the one-attempt slot with beginLoopback;
+   * awaitCallback and cancel work on it, awaitCallback resolving `{ code,
+   * state }` with `state` = the MCP attempt id, and rejecting with
+   * `oauth_provider_error:denied|failed` on an error callback; it waits up to
+   * 10 minutes (the server attempt's lifetime). Absent on shells without it:
+   * the web then keeps Open in Browser.
+   */
+  beginMcpLoopback?(): Promise<{ attemptId: string; port: number }>;
+  /**
+   * Open the API's launch redirect for the MCP attempt in the system browser
+   * and accept the attempt's callback only for `mcpAttemptId`. Rejects (and
+   * ends the attempt) unless `launchUrl` is this build's API origin with the
+   * path `/api/mcp/oauth/launch/<token>` and nothing else.
+   */
+  openMcpLaunchUrl?(attemptId: string, request: { mcpAttemptId: string; launchUrl: string }): Promise<void>;
 }
 
 /**
@@ -748,7 +798,18 @@ export type DesktopWebPreviewTabRequest =
    * other two only while that tab's page has a search running; until then
    * the keys stay the page's own.
    */
-  | { type: "command"; command: "close-tab" | "new-tab" | "next-tab" | "previous-tab" | "focus-address" | "select-tab" | "find" | "find-next" | "find-previous"; index?: number; tabId: string };
+  | { type: "command"; command: "close-tab" | "new-tab" | "next-tab" | "previous-tab" | "focus-address" | "select-tab" | "find" | "find-next" | "find-previous"; index?: number; tabId: string }
+  /**
+   * A tab key pressed in the page of a browser whose tab is a workspace tab
+   * (a web page tab's own, `page:<tab id>`, or an App's, `rail:…`, while the
+   * web says it shows as an App tab), sent only while the web's workspace
+   * tabs take the tab keys (DesktopPaneFocusBridge.setTabKeys). The web acts on the
+   * workspace tab that shows `owner`'s page: close it, the tab after / before
+   * it in its pane, or reopen the last closed tab. The shell has already
+   * given the keyboard to the window's page. Where `owner`'s page shows in no
+   * tab by the time it arrives, the key does nothing.
+   */
+  | { type: "workspace-tab"; command: "close-tab" | "reopen-tab" | "next-tab" | "previous-tab"; owner: string };
 
 /** A search's result in a tab's page (find in page): how many matches, and which one is marked (1-based; 0: none). */
 export interface DesktopWebPreviewFound {
@@ -765,6 +826,13 @@ export interface DesktopWebPreviewListedTab {
   loading: boolean;
   /** As DesktopWebPreviewState.loadStart. */
   loadStart?: number;
+  /**
+   * The tab's page went to Sign in with Raft while the person could not see it (behind another tab, hidden, covered),
+   * and the shell holds that sign-in until the tab shows (#16962): the web marks the tab (a page tab's key mark,
+   * workspace tabs #478) meanwhile. It ends once the tab shows (the sign-in asks then), with the page's next
+   * navigation, or with its page. Absent: nothing held, or a shell from before it.
+   */
+  signInHeld?: true;
 }
 
 /** One conversation's browser in that list: its tabs in order and the one in front. */
@@ -862,8 +930,12 @@ export type DesktopWebPreviewTabIntent =
    * installed on the Server), so the tab the open lands on is that App's (DesktopWebPreviewAppTab). Absent: an
    * ordinary open, and the tab it lands on is no App's (any mark it had goes). Ignored on shells that predate it: the
    * tab opens as an ordinary one.
+   * `explicit`: the person asked for this address (a link to it, wherever it was clicked), not for the App or page as
+   * it was left (its rail icon). On a one-tab browser that is already there (a rail-owned App's, a web page tab's), its
+   * tab in front goes to `url` unless it shows it already; absent, it lands there and loads nothing. Only on a shell
+   * with `list.explicitOpen`; one before ignores it.
    */
-  | { type: "open"; owner: string; url: string; app?: DesktopWebPreviewAppTab }
+  | { type: "open"; owner: string; url: string; app?: DesktopWebPreviewAppTab; explicit?: true }
   | { type: "open-tab"; owner: string; url: string; background?: boolean; afterTabId?: string }
   | { type: "new-tab"; owner: string }
   | { type: "activate"; owner: string; tabId: string }
@@ -980,6 +1052,19 @@ export interface DesktopWebPreviewTabListBridge {
    * a shell from before: the web opens an App beside a conversation instead, as before.
    */
   railTabs?: true;
+  /**
+   * The shell keeps web page tabs' own browsers (workspace tabs, #proj-workspace:#478; pageTabOwner, `page:<tabId>`)
+   * by the rail-owned browsers' rules above: one page alone, the pinned tabs never lead it nor count it, an `open` on
+   * one that is there lands on its tab without loading it again, and `open-tab`, `new-tab`, `move` and the tab menu's
+   * intents are refused for it; its page's browser keys stay the page's own. Absent on a shell from before: it keeps
+   * such a browser as a conversation's (the pinned tabs lead its strip), and the web mirrors it so.
+   */
+  pageTabs?: true;
+  /**
+   * The shell reads `explicit` on an `open` (DesktopWebPreviewTabIntent): a link to an address sends a one-tab browser
+   * that is already there to that address. Absent on a shell from before: the web sends the tab there itself.
+   */
+  explicitOpen?: true;
   /** Recently opened side-browser pages per Server (#proj-workspace:#445). Absent on shells that predate it. */
   recent?: DesktopWebPreviewRecentBridge;
 }
@@ -1070,6 +1155,19 @@ export interface DesktopPaneFocus {
  */
 export interface DesktopPaneFocusBridge {
   set(focus: DesktopPaneFocus | null): void;
+  /**
+   * This page's workspace tabs take the tab keys (true) or no longer do (false). While they do, in this window:
+   * ⌘W / Ctrl+W never reaches the menu's Close Window (the shell keeps it and sends the host command `close-tab`,
+   * which the web runs as that key pressed where the focus is, an embedded frame included); and in the page of a
+   * browser whose tab is a workspace tab, ⌘W, ⌘⇧T / Ctrl+Shift+T, Ctrl+Tab, Ctrl+Shift+Tab (and on a Mac
+   * ⌘⌥→ / ⌘⌥←) come as `workspace-tab` requests instead of staying the page's. The shell forgets it when this page
+   * reloads or navigates. Absent on shells that predate it: ⌘W is the menu's there, as before.
+   *
+   * `appTabs`: the rail-owned browsers (`rail:…`) whose page shows as an App tab now, sent again whenever that
+   * changes: an App's page takes the tab keys only then (in the main area it has no tab, and keeps them). A page
+   * tab's own browser (`page:…`) only ever shows in its tab.
+   */
+  setTabKeys?(taken: boolean, appTabs?: readonly string[]): void;
 }
 
 /** A page of the built-in browser asked to sign in with Raft, and Raft's server accepted the request. */
@@ -1192,12 +1290,12 @@ export interface DesktopWebPreviewBridge {
   onState(handler: (state: DesktopWebPreviewState) => void): () => void;
   /**
    * Called from a link's `contextmenu` event, before the shell's native menu
-   * for that right-click: this http(s) link may open beside the conversation,
-   * so the menu offers Open Beside next to Open in Browser. One right-click
-   * only. Absent on shells that predate it: the menu has no such item.
+   * for that right-click: this http(s) link may open in Raft, so the menu
+   * offers Open in Raft (once Open Beside) next to Open in Browser. One
+   * right-click only. Absent on shells that predate it: the menu has no such item.
    */
   offerLinkMenu?(url: string): void;
-  /** The person picked Open Beside in that menu, for the address offered. Returns unsubscribe. */
+  /** The person picked Open in Raft in that menu, for the address offered. Returns unsubscribe. */
   onOpenLinkBeside?(handler: (url: string) => void): () => void;
   /**
    * The person pressed inside the showing native browser view (`mouseDown` or `gestureTapDown` on
@@ -1211,26 +1309,76 @@ export interface DesktopWebPreviewBridge {
 }
 
 /**
+ * In-memory account + server list snapshot shared across secondary server pages
+ * so a newly opened server view renders immediately without waiting for
+ * `/auth/me` and `/servers` first. Never persisted to disk or argv.
+ */
+export interface DesktopServerViewsBootstrapSnapshot {
+  readonly tokenSubject: string;
+  readonly user: unknown;
+  readonly servers: readonly unknown[];
+  readonly serverUnreadCounts?: Readonly<Record<string, unknown>>;
+  readonly cachedAt: number;
+}
+
+/**
+ * Steady macOS traffic-light start inset (`--raft-desktop-titlebar-start`)
+ * captured from a spanning titlebar measurement and forwarded to cold views so
+ * they render frame 0 with the exact titlebar offset.
+ */
+export interface DesktopServerViewsTitleBarStartInset {
+  readonly x: number;
+  readonly ratio: number;
+}
+
+/**
  * One page per server in the main window (#proj-desktop:#35). Present only
  * while the shell runs that way (on for this launch, see
  * DesktopServerViewsFlagBridge); absent otherwise, and the web then switches
  * servers the way it always has.
  */
 export interface DesktopServerViewsBridge {
+  /** After this server's destination content has painted. Older hosts switch immediately. */
+  contentReady?(): void;
   /** The server this page is fixed to, known from its first frame; null on the window's own page, which follows the web's current server. */
   readonly serverId: string | null;
+  /** True when main holds a live bootstrap snapshot for this secondary page to read synchronously at startup. */
+  readonly hasBootstrapSnapshot?: boolean;
+  /** Initial macOS steady titlebar start inset from the active view, when available. */
+  readonly initialTitleBarStart?: DesktopServerViewsTitleBarStartInset | null;
   /** The window's own page says which server it shows: at boot and whenever that changes (null: none yet). Closes nothing. */
   reportRootServer(serverId: string | null): void;
   /** The window's own page says the person signed out or switched account: every other server's page closes, with its small windows. Sent while the window's own page is loading, it is applied when that load ends, to the pages open at the call. */
   signedOut(): void;
   /**
    * Bring `serverId`'s page to the front, making it if needed; `route` (an
-   * in-app path) opens there. Resolves false when the shell did not take it
-   * over: the web then switches in place, as before.
+   * in-app path) opens there (even when already warm). `initialRoute` is used
+   * only when creating a cold view so an existing warm view keeps its route.
+   * Resolves false when the shell did not take it over: the web then switches
+   * in place, as before.
    */
-  activate(serverId: string, route?: string): Promise<boolean>;
-  /** A route for this page from the shell (an activation of a page that already exists). Returns an unsubscribe. */
+  activate(serverId: string, route?: string, initialRoute?: string): Promise<boolean>;
+  /** Speculatively create and warm `serverId` behind the active page without switching to it. */
+  prewarm?(serverId: string, initialRoute?: string, kind?: "intent" | "startup"): void;
+  /** Publish the signed-in session snapshot to main process memory for cold server views. */
+  publishBootstrapSnapshot?(snapshot: DesktopServerViewsBootstrapSnapshot | null): void;
+  /** Synchronously read the main-process bootstrap snapshot from a secondary server view. */
+  getBootstrapSnapshot?(): DesktopServerViewsBootstrapSnapshot | null;
+  /** Report the front view's steady macOS traffic-light start inset to main. */
+  reportTitleBarStartInset?(inset: DesktopServerViewsTitleBarStartInset): void;
+  /**
+   * A route for this page from the shell (an activation of a page that already exists). Returns an unsubscribe.
+   * Newer shells keep the last route that arrived before any handler subscribed and hand it to the first one.
+   */
   onNavigate(handler: (route: string) => void): () => void;
+  /**
+   * Whether this page is the one in front of the window. A page staged behind the front one (warming, or being
+   * repainted before a switch) is `visible` to Chromium, so the web must not treat it as read by the person.
+   * Absent on older shells: callers fall back to visibility and focus alone.
+   */
+  isForeground?(): boolean;
+  /** Called when `isForeground()` changes. Returns an unsubscribe. Absent on older shells. */
+  onForegroundChange?(handler: (foreground: boolean) => void): () => void;
 }
 
 /**
@@ -1276,6 +1424,31 @@ export interface DesktopServerViewsFlagBridge {
   clear(): void;
 }
 
+/**
+ * The key a page's cached first paint is encrypted with (#proj-desktop:#72, step 0: shadow mode). One per
+ * (environment, person), random, kept by main encrypted with the OS's safeStorage; the page imports it as a
+ * non-extractable AES-GCM CryptoKey and drops the bytes.
+ * - `ok`: the key's 32 bytes.
+ * - `none`: no key yet (asked without `create`): nothing was cached for this person here.
+ * - `no_key`: the OS offers no encryption for it (safeStorage unavailable, or Linux's `basic_text` backend):
+ *   nothing is cached, and any key file is removed.
+ */
+export type DesktopCachedFirstPaintKey = { status: "ok"; key: Uint8Array<ArrayBuffer> } | { status: "none" } | { status: "no_key" };
+
+/**
+ * The desktop's cached first paint (docs/frontend/local-tables.md, "The boot conversation's latest page").
+ * Present on every page of a shell that has it, whether or not this launch runs it (`enabled`), so a sign-out
+ * still destroys the key; absent on shells that predate it.
+ */
+export interface DesktopCachedFirstPaintBridge {
+  /** `desktop_cached_first_paint` for this launch (Canary default, the `cached-first-paint.json` override). */
+  enabled: boolean;
+  /** This person's key; `create` makes one where there is none. */
+  key(environmentId: string, principalId: string, create: boolean): Promise<DesktopCachedFirstPaintKey>;
+  /** Destroys this person's key: rows left on the device can no longer be read. */
+  destroyKey(environmentId: string, principalId: string): Promise<void>;
+}
+
 export interface RaftDesktopBridge {
   isDesktop: true;
   facts: DesktopHostFacts;
@@ -1306,6 +1479,8 @@ export interface RaftDesktopBridge {
   serverViews?: DesktopServerViewsBridge;
   /** The per-person switch for serverViews, applied at the next launch (DesktopServerViewsFlagBridge). Absent on shells that predate it. */
   serverViewsFlag?: DesktopServerViewsFlagBridge;
+  /** The cached first paint's key (DesktopCachedFirstPaintBridge). Absent on shells that predate it. */
+  cachedFirstPaint?: DesktopCachedFirstPaintBridge;
   isFocused(): Promise<boolean>;
   onFocusChange(handler: (focused: boolean) => void): () => void;
   isFullScreen(): Promise<boolean>;
@@ -1363,6 +1538,8 @@ export interface RaftDesktopBridge {
   /** The web reports its servers (switcher order) and the current one, for the native Server menu. */
   setServerList(state: DesktopServerMenuState): void;
   startupMark(label: DesktopStartupMark): void;
+  /** Report landed page content settled + optional startup long-task stats into local desktop.log. Absent on shells that predate it. */
+  startupContentReady?(details?: DesktopStartupMarkDetails): void;
   /** Desktop sign-in's native half: the RFC 8252 loopback (the web runs the flow). */
   auth: DesktopAuthBridge;
   computer: DesktopComputerBridge;
@@ -1387,6 +1564,27 @@ export interface RaftDesktopBridge {
   paneFocus?: DesktopPaneFocusBridge;
   /** Downloads saved by the app itself into the Downloads folder. Absent on shells that predate it. */
   downloads?: DesktopDownloadsBridge;
+  /** Optional system-output mute during voice dictation (#wg-live:#48). Absent on Windows and older shells. */
+  dictationAudio?: DesktopDictationAudioBridge;
+}
+
+/**
+ * Optional system-output mute while composer voice dictation is recording
+ * (#wg-live:#48). Present on macOS and Linux shells (absent on Windows and on
+ * shells that predate it); `available()` further checks whether an OS audio
+ * control backend is usable on this machine.
+ */
+export interface DesktopDictationAudioBridge {
+  /** Whether this machine has a working system-output mute backend (probed once). */
+  available(): Promise<boolean>;
+  /**
+   * Mute system output for one recording session. Resolves `{ token: null }`
+   * when unsupported, already muted by the user, unfocused, or the OS call
+   * fails — recording proceeds normally either way.
+   */
+  beginMute(): Promise<{ token: string | null }>;
+  /** Release one token from `beginMute()`; restores system output once the last token ends. */
+  endMute(token: string): Promise<void>;
 }
 
 /** One download the desktop app saves itself (main/appDownloads.ts mints it); opaque to the web. */
@@ -1433,7 +1631,7 @@ export interface DesktopDownloadsBridge {
    * Resolves with the download's id, or null when main refused the address: not one of Raft's own sources (the
    * configured API origin, Raft's attachment storage), or credentials in it. The page then uses `<a download>`.
    */
-  start(request: { url: string; filename: string }): Promise<DesktopDownloadId | null>;
+  start(request: { url: string; filename: string; key?: DesktopDownloadKey }): Promise<DesktopDownloadId | null>;
   onState(handler: (state: DesktopDownloadState) => void): () => void;
   /** Shows the finished file in Finder / Explorer / the file manager. */
   showInFolder(id: DesktopDownloadId): void;
@@ -1446,4 +1644,87 @@ export interface DesktopDownloadsBridge {
   cancel?(id: DesktopDownloadId): void;
   /** Hands a refused download (`inBrowser`) to the system browser; main keeps its address. Absent on older shells. */
   openInBrowser?(id: DesktopDownloadId): void;
+  /**
+   * The latest finished download this page started under `key` (start's `key`) whose file is still where main saved
+   * it, or null: none, or it was moved or deleted. Main checks the file itself; the page never sees its path. The
+   * card of what it saved then offers Open / Show in folder instead of Download (#triage:#786). Absent on older shells.
+   */
+  findSaved?(key: DesktopDownloadKey): Promise<DesktopSavedDownload | null>;
+  /**
+   * The Downloads panel (#triage:#786): every download main remembers (in progress, finished, failed, cancelled;
+   * kept across restarts, at most 200), newest first, from any of the app's pages. Absent on older shells.
+   */
+  list?(): Promise<DesktopDownloadEntry[]>;
+  /** Each change to what `list` answers, as it happens (a download starts, moves on, ends, or is cleared). */
+  onEntries?(handler: (change: DesktopDownloadEntriesChange) => void): () => void;
+  /** Takes a download that has ended off the list (`null`: every one that has ended). The file stays where it is. */
+  clear?(id: DesktopDownloadId | null): void;
+  /** Settings › Downloads (#triage:#786): where downloads go and whether each asks. Absent on older shells. */
+  settings?: DesktopDownloadSettingsBridge;
+}
+
+/** Where in-app downloads go (Settings › Downloads). */
+export interface DesktopDownloadSettings {
+  /** The folder downloads go to now, for showing: the chosen one, or the system Downloads folder. */
+  folder: string;
+  /** No folder chosen: the system Downloads folder, as before the setting. */
+  isDefault: boolean;
+  /** A folder was chosen but is gone or can't be written (an unplugged drive): downloads go to Downloads meanwhile. */
+  unavailable?: boolean;
+  /** Ask where to save each file (a Save dialog for each download); off by default. */
+  ask: boolean;
+}
+
+/**
+ * The page never names a folder: `chooseFolder` opens main's own folder picker (resolving with the settings, changed
+ * or not when the person cancels), `resetFolder` goes back to the system Downloads folder.
+ */
+export interface DesktopDownloadSettingsBridge {
+  get(): Promise<DesktopDownloadSettings>;
+  chooseFolder(): Promise<DesktopDownloadSettings>;
+  resetFolder(): Promise<DesktopDownloadSettings>;
+  setAsk(ask: boolean): Promise<DesktopDownloadSettings>;
+}
+
+/** One row of the Downloads panel (list): as DesktopDownloadState, with when it ran and whether its file is still there. */
+export interface DesktopDownloadEntry {
+  id: DesktopDownloadId;
+  /** As DesktopDownloadState's: the saved name, or the asked-for one once failed or cancelled. */
+  filename: string;
+  phase: DesktopDownloadPhase;
+  receivedBytes: number;
+  /** 0 while unknown. */
+  totalBytes: number;
+  openable: boolean;
+  /** "browser": the built-in browser's. Absent: the app's own. */
+  source?: "browser";
+  /** What it saves, as the page named it (start's `key`): the web can download it again (Retry). */
+  key?: DesktopDownloadKey;
+  /** Epoch ms. */
+  startedAt: number;
+  /** Epoch ms; absent while it runs. */
+  endedAt?: number;
+  /** Finished, but its file is no longer where main saved it (moved or deleted): no Open, no Show in folder. */
+  missing?: boolean;
+}
+
+/** What changed in the Downloads panel's list: rows new or changed, and rows gone (cleared, or the oldest dropped). */
+export interface DesktopDownloadEntriesChange {
+  entries: DesktopDownloadEntry[];
+  removed: DesktopDownloadId[];
+}
+
+/**
+ * What a download saves, as the page names it (`attachment:<id>`): at most 200 characters of letters, digits and
+ * `:._-` (main/appDownloads.ts downloadKey drops any other). Main only keeps it beside the download to find it again
+ * (findSaved); it is never a path.
+ */
+export type DesktopDownloadKey = string & { readonly __brand: "DesktopDownloadKey" };
+
+/** A finished download whose file is still there (findSaved): Open (when `openable`) and Show in folder act on `id`. */
+export interface DesktopSavedDownload {
+  id: DesktopDownloadId;
+  /** The name it was saved under (`clip (1).mp4`). */
+  filename: string;
+  openable: boolean;
 }

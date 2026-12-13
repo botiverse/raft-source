@@ -11,6 +11,7 @@ import {
   featureFlags,
   jointChannels,
   jointChannelServers,
+  messageMutationStates,
   messageTranslations,
   messages,
   serverMembers,
@@ -214,6 +215,31 @@ test("public translation generates anonymously only for messages still on the pu
       { messageId: reply.id, status: "translated" },
     ]);
 
+    const oldExcerpt = "旧摘录 stale-public";
+    const source = await createMessage(channel.id, "agent", agent.id, oldExcerpt);
+    const quoted = await createMessage(channel.id, "agent", agent.id,
+      `> ${oldExcerpt}\n> msg=${source.id}\n\n需要翻译这段回复`);
+    const translateQuote = async () => {
+      const response = await post([quoted.id]);
+      assert.equal(response.status, 200);
+      const { results } = await response.json() as { results: Array<{ status: string; translatedContent: string; contentHash: string }> };
+      assert.equal(results[0].status, "translated");
+      return results[0];
+    };
+    const original = await translateQuote();
+    assert.ok(original.translatedContent.includes(oldExcerpt));
+    await db.update(messages).set({ content: "新的内容" }).where(eq(messages.id, source.id));
+    await db.insert(messageMutationStates).values({ messageId: source.id, editedAt: new Date(), bodyRevision: 2n });
+    const edited = await translateQuote();
+    assert.notEqual(edited.contentHash, original.contentHash);
+    assert.ok(edited.translatedContent.includes("(quoted text was edited)"));
+    assert.ok(!edited.translatedContent.includes(oldExcerpt));
+    await db.update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, source.id));
+    const deleted = await translateQuote();
+    assert.notEqual(deleted.contentHash, edited.contentHash);
+    assert.ok(deleted.translatedContent.includes("(quoted message deleted)"));
+    assert.ok(!deleted.translatedContent.includes(oldExcerpt));
+
     const pageMessages = await Promise.all(Array.from({ length: 50 }, (_, index) =>
       createMessage(channel.id, "agent", agent.id, `你好 public page ${index}`)));
     const fullPage = await post(pageMessages.map((message) => message.id));
@@ -250,7 +276,7 @@ test("PATCH /api/auth/me stores the rail tab order complete, and null resets it"
   const saved = await patch({ railTabOrder: ["tasks", "wiki", "chat", "tasks"] });
   assert.equal(saved.status, 200);
   // artifacts is left out, so it goes right after tasks (INSERTED_AFTER).
-  const expected = ["tasks", "artifacts", "chat", "search", "activity", "members", "computers", "apps", "assistant"];
+  const expected = ["tasks", "artifacts", "chat", "search", "activity", "members", "computers", "apps"];
   assert.deepEqual((await saved.json() as { railTabOrder: string[] }).railTabOrder, expected);
   assert.deepEqual(await me(), expected);
   const [row] = await getDb().select({ railTabOrder: users.railTabOrder }).from(users).where(eq(users.id, user.id));

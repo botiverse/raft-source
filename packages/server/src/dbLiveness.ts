@@ -1,3 +1,6 @@
+import { historyProbeFinished } from "./db/historyProbeObserver";
+import { AsyncResource } from "node:async_hooks";
+import { primaryAvailability, PrimaryUnavailableError } from "./db/primaryAvailability";
 // Liveness for the ALB/ECS health check, kept apart from DB readiness.
 //
 // `/health` answers "is the database reachable right now" with a live
@@ -44,13 +47,15 @@ export interface LivenessVerdict {
 export interface DbLivenessTracker {
   /** Run one ping and record the outcome. Never throws. */
   probeOnce(): Promise<void>;
+  confirm(): void;
   verdict(now?: number): LivenessVerdict;
   start(): void;
   stop(): void;
 }
 
 export function createDbLivenessTracker(options: {
-  ping: () => Promise<unknown>;
+  ping: (onCheckout: () => void) => Promise<unknown>;
+  onProbe?: (success: boolean, error?: unknown) => void;
   now?: () => number;
   intervalMs?: number;
   staleMs?: number;
@@ -64,23 +69,43 @@ export function createDbLivenessTracker(options: {
   let lastSuccessAt: number | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let inFlight = false;
+  let checkedOut = false;
+  let reportedTimeout = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
 
   const probeOnce = async () => {
     monitored = true;
-    if (inFlight) return; // a hung ping must not stack up behind itself
+    if (inFlight) return;
     inFlight = true;
+    checkedOut = false;
+    reportedTimeout = false;
     try {
-      await options.ping();
+      await options.ping(() => { checkedOut = true; });
       lastSuccessAt = now();
-    } catch {
-      // The age of lastSuccessAt is the signal; nothing else to record.
+      if (!reportedTimeout) options.onProbe?.(true);
+    } catch (error) {
+      if (!reportedTimeout) options.onProbe?.(false, error);
     } finally {
+      clearTimeout(deadline);
+      deadline = undefined;
       inFlight = false;
     }
   };
 
   return {
     probeOnce,
+    confirm() {
+      if (deadline) return;
+      void probeOnce();
+      if (!inFlight) return;
+      deadline = setTimeout(() => {
+        // Queue pressure is inconclusive. An eventual real checkout error
+        // still counts. Only a query on an acquired connection can time out
+        // conclusively. Keep the physical slot and /livez result independent.
+        reportedTimeout = checkedOut;
+        options.onProbe?.(false, checkedOut ? new PrimaryUnavailableError() : undefined);
+      }, 1500);
+    },
     verdict(at = now()) {
       if (!monitored) return { ok: true, db: "unmonitored", msSinceDbSuccess: null };
       if (lastSuccessAt === null) return { ok: false, db: "starting", msSinceDbSuccess: null };
@@ -115,16 +140,26 @@ export function livezStatus(verdict: LivenessVerdict, nodeEnv = process.env.NODE
 }
 
 let processTracker: DbLivenessTracker | null = null;
+let cachedPingPrimaryAvailability: typeof import("./db/index").pingPrimaryAvailability | null = null;
 
 /** The process-wide tracker behind `/livez`. Started from server startup. */
 export function getDbLivenessTracker(): DbLivenessTracker {
   if (!processTracker) {
     processTracker = createDbLivenessTracker({
-      ping: async () => {
-        const { pingDatabase } = await import("./db/index");
-        await pingDatabase();
+      onProbe: (ok, error) => {
+        primaryAvailability.recordProbe(ok, error);
+        historyProbeFinished(ok, error);
+      },
+      ping: async (onCheckout) => {
+        if (!cachedPingPrimaryAvailability) {
+          ({ pingPrimaryAvailability: cachedPingPrimaryAvailability } = await import("./db/index"));
+        }
+        await cachedPingPrimaryAvailability(onCheckout);
       },
     });
+    // Bind at startup so request-triggered confirmations use the same context
+    // and single-flight guard as scheduled probes.
+    primaryAvailability.requestProbe = AsyncResource.bind(processTracker.confirm);
   }
   return processTracker;
 }

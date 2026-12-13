@@ -18,18 +18,22 @@ export function ComputerManualInstall({
   platform,
   commands,
   testId,
+  onAction,
 }: {
   platform: ComputerCommandPlatform;
   /** getComputerCommands for this machine's platform (what Add Computer shows). */
   commands: ComputerCommands | null;
   testId: string;
+  /** Told when the person copies a command or opens the install guide (the refused-Computer notice reports it). */
+  onAction?: (action: "copy_command" | "install_guide") => void;
 }) {
   const { formatMessage } = useIntl();
   const [copied, setCopied] = useState<CopyTarget | null>(null);
   const handleCopy = useCallback((target: CopyTarget) => {
     setCopied(target);
+    onAction?.("copy_command");
     setTimeout(() => setCopied((current) => (current === target ? null : current)), 2000);
-  }, []);
+  }, [onAction]);
 
   const steps = useMemo(() => {
     if (!commands) return [];
@@ -66,7 +70,7 @@ export function ComputerManualInstall({
         </div>
       )}
       <TextLink
-        render={<a href={COMPUTER_INSTALL_DOCS_URL} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, installGuideLabel)} />}
+        render={<a href={COMPUTER_INSTALL_DOCS_URL} target="_blank" rel="noopener noreferrer" aria-label={opensInNewTabAriaLabel(formatMessage, installGuideLabel)} onClick={() => onAction?.("install_guide")} onAuxClick={(event) => { if (event.button === 1) onAction?.("install_guide"); }} />}
         variant="strong"
         data-testid={`${testId}-docs`}
       >

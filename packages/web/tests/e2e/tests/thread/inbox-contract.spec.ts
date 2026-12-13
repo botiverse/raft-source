@@ -1067,6 +1067,7 @@ test.describe("Inbox contract", () => {
     return { channel, text, unread };
   }
 
+  // shortcut-test: sidebar
   test("a desktop window down to 768px keeps the Activity list beside the main area, and the list collapses like the sidebar", async ({ page, request }, testInfo) => {
     const seedState = await waitForSeedState();
     const ownerLogin = await loginViaApi(request, seedState);

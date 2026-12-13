@@ -4,10 +4,10 @@
  * (`not_listed`) re-read the whole list; one the row already shows
  * (`repeat`) did too. Together they were about half of the desktop full
  * reloads (AndyLok, #triage:7b10083e).
- * - `repeat` (flag on or off): nothing is read. The row already shows the
+ * - `repeat`: nothing is read. The row already shows the
  *   message, and the first delivery's own read (or its skipped one) stands
  *   for it (the two deliveries of a reply, `message:new` and `thread:updated`).
- * - `not_listed`, with `inbox_row_position_v1` on: that one row is asked for (`?ids=`, the same trigger) and
+ * - `not_listed`: that one row is asked for (`?ids=`, the same trigger) and
  *   inserted from the answer (inboxRowPosition.ts requestRowInsert,
  *   inboxRowInsert.ts); an answer without it is not this person's row (a
  *   channel or DM message is asked again first, for the view's lag; a thread
@@ -23,14 +23,14 @@ import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import type { LiveRowReceipt } from "./inboxInPlaceUnread";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
-import { ROW_INSERT_RETRIES, requestRowInsert, rowPositionOn } from "./inboxRowPosition";
+import { ROW_INSERT_RETRIES, requestRowInsert } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxBackgroundRefreshPending, inboxListSettled, useInboxStore } from "./inboxStore";
 import { isScopeMarkedUnread } from "./markedUnreadStore";
 import type { Message } from "./messageStore";
 import { useServerStore } from "./serverStore";
 
 /** Insert refusals a row read cannot change (the same guard would refuse the answer's row). */
-const LIST_REREAD_KEPT: ReadonlySet<InboxInsertRefusal> = new Set(["other_server", "flag_off", "not_settled", "read_pending", "row_held", "below_window"]);
+const LIST_REREAD_KEPT: ReadonlySet<InboxInsertRefusal> = new Set(["other_server", "not_settled", "read_pending", "row_held", "below_window"]);
 
 type UnlistedTrigger = "message_new" | "thread_reply";
 
@@ -48,7 +48,7 @@ export function askUnlistedRow(message: Message, trigger: UnlistedTrigger, recei
     return true;
   }
   const current = useServerStore.getState().current?.id ?? null;
-  if ((serverId !== null && serverId !== current) || !rowPositionOn(current)) return false;
+  if (current === null || (serverId !== null && serverId !== current)) return false;
   const context = message.conversationContext;
   if (context?.channelType === "joint" || context?.parentChannelType === "joint") return false;
   if (receipt.refused !== "not_listed" || (receipt.detail && LIST_REREAD_KEPT.has(receipt.detail))) return false;
@@ -85,14 +85,13 @@ export function askUnlistedThreadRow(frame: ThreadUpdatedFrame, receipt: LiveRow
  *   inserted from the answer (inboxRowPosition.ts requestRowInsert); an answer
  *   without it is asked again (ROW_INSERT_RETRIES), then it is not this
  *   person's row (a DM with no activity for them) and nothing more is read.
- * The list is re-read as before (`dm_new`) when the flag
- * (`inbox_row_position_v1`) is off for the server, or the list is not settled
- * for an in-place change (inboxListSettled plain). A list
+ * The list is re-read as before (`dm_new`) when no server is current, or the
+ * list is not settled for an in-place change (inboxListSettled plain). A list
  * never loaded is read as before too.
  */
 /** True when the DM's Activity row is handled without a list re-read. */
 export function askNewDmRow(channelId: string): boolean {
-  if (!rowPositionOn(useServerStore.getState().current?.id ?? null)) return false;
+  if (!useServerStore.getState().current?.id) return false;
   const inbox = useInboxStore.getState();
   const listed = inbox.items.some((item) => (item.kind === "dm" || item.kind === "channel") && item.channelId === channelId);
   if (!listed && !inboxListSettled(inbox, true)) return false;

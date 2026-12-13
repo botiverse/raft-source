@@ -95,7 +95,7 @@ export function McpConnectionRow({
           )}
           <div className="mt-1 flex flex-wrap items-center gap-1.5">
             {connection.isServerDefault ? (
-              <Badge variant="success" data-testid="mcp-connection-default-badge" title={formatMessage({ id: "settings.mcpApp.connections.defaultBadgeHint" })}>{formatMessage({ id: "settings.mcpApp.connections.defaultBadge" })}</Badge>
+              <Badge variant="success" data-testid="mcp-connection-default-badge">{formatMessage({ id: "settings.mcpApp.connections.defaultBadge" })}</Badge>
             ) : null}
             <Badge appearance="outline">{formatMessage({ id: MCP_AUTH_KIND_MESSAGE_ID[connection.authKind] })}</Badge>
             <Badge variant={statusVariant} data-testid="mcp-connection-status">{formatMessage({ id: STATUS_MESSAGE_ID[connection.status] })}</Badge>

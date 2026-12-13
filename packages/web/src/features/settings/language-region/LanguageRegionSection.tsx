@@ -17,7 +17,6 @@ import { useCallback, useEffect, useMemo } from "react";
 import { Clock, Languages } from "lucide-react";
 import type { TimeFormatPreference } from "@botiverse/raft-shared";
 import { useServerStore } from "../../../store/serverStore";
-import AssistantSettingChanges from "../../../components/settings/AssistantSettingChanges";
 import Banner from "../../../components/ui/Banner";
 import { useIntl } from "react-intl";
 import { useLocale } from "../../../i18n/LocaleProvider";
@@ -36,9 +35,6 @@ import type { PreferredTranslationMode } from "../../../store/translationStore";
 import { getSelectMenuOptions } from "../shared/selectOptions";
 import { renderSelectItems } from "../shared/renderSelectItems";
 import type { PublicTranslationSettingsContext } from "./publicTranslationSettingsContext";
-
-/** What a personal assistant may change on this page, listed under it. */
-const LANGUAGE_REGION_ASSISTANT_SETTINGS = ["displayLanguage", "preferredTimezone"] as const;
 
 export function LanguageRegionSection({ publicContext }: { publicContext?: PublicTranslationSettingsContext }) {
   const currentServer = useServerStore((s) => s.current);
@@ -358,7 +354,6 @@ export function LanguageRegionSection({ publicContext }: { publicContext?: Publi
           </Banner>
         )}
       </div>
-      {publicContext ? null : <AssistantSettingChanges settings={LANGUAGE_REGION_ASSISTANT_SETTINGS} />}
     </>
   );
 }

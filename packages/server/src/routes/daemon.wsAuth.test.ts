@@ -10,11 +10,14 @@ import { and, eq } from "drizzle-orm";
 import { WebSocket } from "ws";
 
 import { getDb } from "../db/index";
-import { computers, machines, serverMembers, servers, users } from "../db/schema";
+import { computers, featureFlags, machines, serverMembers, servers, users } from "../db/schema";
+import { COMPUTER_VERSION_STOP_REFUSED_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { register } from "../metrics";
 import { setupMachineWebSocket } from "./daemon";
 import { createServer as createRaftServer, addMember } from "../services/serverService";
 import { extractApiKeyFingerprint, registerMachine } from "../services/machineService";
 import {
+  computerApiKeyFingerprint,
   generateComputerApiKeyMaterial,
   extractComputerApiKeyPrefix,
 } from "../services/computerCredentialService";
@@ -29,6 +32,13 @@ import {
   rememberMachineConnectVersionRefusal,
 } from "../services/machineConnectRateLimit";
 import { __resetDrainStateForTests, markDraining } from "../services/drainState";
+import {
+  __resetReconnectAdmissionForTests,
+  type AdmissionRefusal,
+  configureReconnectAdmission,
+  daemonAdmissionGate,
+  setAdmissionRefusalSink,
+} from "../services/reconnectAdmission";
 
 
 // task #88 (#wg-raft-computer 2026-06-05): pins the /daemon/connect auth
@@ -50,6 +60,8 @@ let httpServer: Server;
 let port = 0;
 const spans: CapturedSpan[] = [];
 const registeredPrincipalKinds: string[] = [];
+/** registerMachine's computerKeyFingerprint argument, per registration. */
+const registeredKeyFingerprints: unknown[] = [];
 
 const capturingTracer = {
   startSpan(name: string, options: { attrs?: Record<string, unknown> }) {
@@ -79,9 +91,11 @@ const capturingTracer = {
 const noopOrchestrator = {
   registerMachine: async (...args: unknown[]) => {
     registeredPrincipalKinds.push(String(args[4] ?? "unknown"));
+    registeredKeyFingerprints.push(args[7]);
   },
   handleMachineMessage: async () => {},
   handleMachineDisconnect: async () => {},
+  isParkedRefusedSocket: () => false,
 } as unknown as AgentOrchestrator;
 
 async function seedUser(): Promise<string> {
@@ -103,7 +117,7 @@ type ConnectResult = { status?: number; reason?: string; refusalCode?: string; o
 
 function attemptConnect(
   key: string | null,
-  options: { host?: string; authMode?: "header" | "query"; captureFirstMessage?: boolean } | "header" | "query" = {},
+  options: { host?: string; authMode?: "header" | "query"; captureFirstMessage?: boolean; headers?: Record<string, string> } | "header" | "query" = {},
 ): Promise<ConnectResult> {
   return new Promise((resolve, reject) => {
     const host = typeof options === "string" ? undefined : options.host;
@@ -111,6 +125,7 @@ function attemptConnect(
     const captureFirstMessage = typeof options === "string" ? false : options.captureFirstMessage ?? false;
     const query = key === null || authMode !== "query" ? "" : `?key=${encodeURIComponent(key)}`;
     const headers = {
+      ...(typeof options === "string" ? {} : options.headers ?? {}),
       ...(host ? { host } : {}),
       ...(key !== null && authMode === "header" ? { Authorization: `Bearer ${key}` } : {}),
     };
@@ -500,6 +515,8 @@ test("valid computer attachment → 101 accepted; span carries ids, never the ke
   assert.equal(acceptEvent?.attrs?.server_id, server.id);
   assert.equal(acceptEvent?.attrs?.computer_id, row.id);
   assert.equal(registeredPrincipalKinds.at(-1), "computer");
+  // Which key opened it, for an in-place rotation to close it (computer_key_rotated).
+  assert.equal(registeredKeyFingerprints.at(-1), computerApiKeyFingerprint(mat.apiKey));
 
   // No-secret-leak: the entire captured span must not contain the raw key,
   // the sk_computer_ prefix, or the ?key= query string.
@@ -549,6 +566,51 @@ test("draining → 503 server_draining before any auth work, even for a valid ke
   }
   // The same key connects once the process is not draining (a fresh task).
   assert.equal((await attemptConnect(mat.apiKey)).open, true);
+});
+
+// Reconnect admission (#raft-botiverse-deployment:#304): while every ready
+// reconcile slot of this task is taken, /daemon/connect refuses before any
+// credential work and before the upgrade, so the daemon's socket never opens
+// (an open would reset its backoff).
+test("computer slots full → 429 server_busy (not a 5xx) before any auth work; a freed slot lets the same key connect", async () => {
+  const userId = await seedUser();
+  const server = await createRaftServer("Busy Co", `ws-busy-${randomUUID()}`, userId);
+  await addMember(server.id, userId, "owner");
+  const { machine } = await registerMachine(server.id, userId, "busy-m");
+  const mat = await generateComputerApiKeyMaterial();
+  await getDb().insert(computers).values({
+    serverId: server.id,
+    name: "busy-box",
+    apiKeyHash: mat.apiKeyHash,
+    apiKeyPrefix: mat.apiKeyPrefix,
+    attachedByUserId: userId,
+    machineId: machine.id,
+  });
+  const verify = vi.spyOn(argon2, "verify");
+  configureReconnectAdmission({ webSlots: 0, daemonSlots: 1, webTailMs: 0 });
+  const refusals: AdmissionRefusal[] = [];
+  setAdmissionRefusalSink((refusal) => { refusals.push(refusal); });
+  const held = daemonAdmissionGate().tryAcquire()!;
+  const registeredBefore = registeredPrincipalKinds.length;
+  try {
+    const res = await attemptConnect(mat.apiKey);
+    assert.equal(res.status, 429, "a refusal is not a 5xx: deploy alarms count target 5xx");
+    assert.equal(res.reason, "server_busy");
+    assert.equal(verify.mock.calls.length, 0, "no argon2 verify while busy");
+    assert.equal(registeredPrincipalKinds.length, registeredBefore, "nothing registered");
+    const span = lastSpan();
+    assert.equal(span.endAttrs?.outcome, "refused");
+    assert.equal(span.endAttrs?.reason, "server_busy");
+    assert.equal(span.endAttrs?.["slock.reason"], "server_busy");
+    assert.deepEqual(refusals, [{ reason: "server_busy", source: "computer", cause: "slots_full", slotsInUse: 1, slots: 1 }]);
+    assert.equal(daemonAdmissionGate().snapshot().refused, 1);
+
+    held.release("recovered");
+    assert.equal((await attemptConnect(mat.apiKey)).open, true, "a free slot admits the connect");
+  } finally {
+    verify.mockRestore();
+    __resetReconnectAdmissionForTests();
+  }
 });
 
 // A Computer refused on `ready` for its version: for a minute its key is
@@ -723,6 +785,173 @@ test("a key that verified before still connects from an address whose failure bu
   assert.equal((await attemptConnect(apiKey)).open, true, "the verified key passes it");
   const fresh = await seedLiveComputerKey("never-verified");
   assert.equal((await attemptConnect(fresh.apiKey)).status, 429, "a valid key that never verified from here waits like any other");
+});
+
+// #432: the handshake stop for machines refused below the version floor with
+// no accepted connection for N days (default 7), behind
+// computer_version_stop_refused_v1 (global, default off).
+describe("#432 handshake stop of long-refused Computers", () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  async function setStopFlag(on: boolean): Promise<void> {
+    await getDb().insert(featureFlags)
+      .values({ key: COMPUTER_VERSION_STOP_REFUSED_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "t432", defaultEnabled: on })
+      .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: on, enabled: true, killSwitch: false } });
+  }
+
+  afterEach(async () => {
+    await getDb().delete(featureFlags).where(eq(featureFlags.key, COMPUTER_VERSION_STOP_REFUSED_FEATURE_FLAG_KEY));
+  });
+
+  /** A machine refused below the floor, last heartbeat `lastAcceptedDaysAgo` days ago, created 30 days ago. */
+  async function seedRefused(opts: { lastAcceptedDaysAgo: number; legacy?: boolean; daemonVersion?: string | null }) {
+    const userId = await seedUser();
+    const server = await createRaftServer("Stop Co", `ws-stop-${randomUUID()}`, userId);
+    await addMember(server.id, userId, "owner");
+    const { machine, apiKey: legacyKey } = await registerMachine(server.id, userId, "stop-m");
+    const now = Date.now();
+    await getDb().update(machines).set({
+      versionRefusedAt: new Date(now - 60_000),
+      computerVersion: "1.0.40",
+      daemonVersion: opts.daemonVersion === undefined ? "1.0.40" : opts.daemonVersion,
+      lastHeartbeat: new Date(now - opts.lastAcceptedDaysAgo * DAY_MS),
+      createdAt: new Date(now - 30 * DAY_MS),
+    }).where(eq(machines.id, machine.id));
+    if (opts.legacy) return { key: legacyKey, machineId: machine.id };
+    const mat = await generateComputerApiKeyMaterial();
+    await getDb().insert(computers).values({
+      serverId: server.id, name: "stop-box", apiKeyHash: mat.apiKeyHash, apiKeyPrefix: mat.apiKeyPrefix,
+      attachedByUserId: userId, machineId: machine.id,
+    });
+    return { key: mat.apiKey, machineId: machine.id };
+  }
+
+  async function counter(name: string, outcome: string, mode: "shadow" | "enforced" = "enforced"): Promise<number> {
+    const metric = await register.getSingleMetric(name)?.get();
+    return metric?.values.find((value) => value.labels.outcome === outcome && value.labels.mode === mode)?.value ?? 0;
+  }
+
+  test("every handshake's auth span says whether the version header came, its value, and the entry it came through", async () => {
+    const { key } = await seedRefused({ lastAcceptedDaysAgo: 0 });
+    assert.equal((await attemptConnect(key, { host: "api.raft.build" })).open, true);
+    let start = lastSpan().startAttrs;
+    assert.equal(start["handshake.computer_version_header_present"], false);
+    assert.equal(start["handshake.computer_version"], undefined);
+    assert.equal(start.request_host_class, "api_raft_build");
+    assert.equal(start["handshake.ingress"], "direct");
+
+    assert.equal((await attemptConnect(key, { host: "api.slock.ai", headers: { "Raft-Computer-Version": " 1.54.0 " } })).open, true);
+    start = lastSpan().startAttrs;
+    assert.equal(start["handshake.computer_version_header_present"], true);
+    assert.equal(start["handshake.computer_version"], "1.54.0");
+    assert.equal(start.request_host_class, "api_slock_ai");
+
+    // Also on a refusal before any auth work, and capped in length.
+    __resetMachineConnectRateLimitForTests();
+    await rememberMachineConnectVersionRefusal(extractApiKeyFingerprint(key));
+    assert.equal((await attemptConnect(key, { headers: { "Raft-Computer-Version": "9".repeat(200) } })).status, 409);
+    start = lastSpan().startAttrs;
+    assert.equal(start["handshake.computer_version_header_present"], true);
+    assert.equal(String(start["handshake.computer_version"]).length, 64);
+  });
+
+  test("flag off (no row): a stopped machine connects as today; only counted and traced as a shadow stop, with its versions", async () => {
+    const { key } = await seedRefused({ lastAcceptedDaysAgo: 10 });
+    const shadowBefore = await counter("slock_computer_handshake_stops_total", "computer_key", "shadow");
+    const enforcedBefore = await counter("slock_computer_handshake_stops_total", "computer_key", "enforced");
+    const registeredBefore = registeredPrincipalKinds.length;
+    assert.equal((await attemptConnect(key)).open, true);
+    assert.equal(registeredPrincipalKinds.length, registeredBefore + 1, "registered (and so parked at ready) as today");
+    assert.equal(lastSpan().endAttrs?.outcome, "accepted");
+    assert.equal(await counter("slock_computer_handshake_stops_total", "computer_key", "shadow"), shadowBefore + 1);
+    assert.equal(await counter("slock_computer_handshake_stops_total", "computer_key", "enforced"), enforcedBefore);
+    const event = lastSpan().events.find((e) => e.name === "server.computer.version_refused");
+    assert.equal(event?.attrs?.surface, "handshake_stop");
+    assert.equal(event?.attrs?.mode, "shadow");
+    assert.equal(event?.attrs?.slock_reason, "computer_revoked", "the 401 it would have sent");
+    assert.equal(event?.attrs?.computer_version, "1.0.40");
+    assert.equal(event?.attrs?.daemon_version, "1.0.40");
+  });
+
+  test("flag on, Computer key, no version header → 401 computer_revoked, counted and traced as a stop", async () => {
+    const { key, machineId } = await seedRefused({ lastAcceptedDaysAgo: 10 });
+    await setStopFlag(true);
+    const before = await counter("slock_computer_handshake_stops_total", "computer_key");
+    const registeredBefore = registeredPrincipalKinds.length;
+    const res = await attemptConnect(key);
+    assert.equal(res.status, 401);
+    assert.equal(res.reason, "computer_revoked");
+    assert.notEqual(res.open, true);
+    assert.equal(registeredPrincipalKinds.length, registeredBefore, "nothing registered");
+    const end = lastSpan().endAttrs ?? {};
+    assert.equal(end.outcome, "refused");
+    assert.equal(end.reason, "computer_version_stopped", "never counted as a revoked key");
+    assert.equal(end["slock.reason"], "computer_revoked");
+    assert.equal(end.handshake_stop, "computer_key");
+    assert.equal(end.machine_id, machineId);
+    assert.equal(await counter("slock_computer_handshake_stops_total", "computer_key"), before + 1);
+    const event = lastSpan().events.find((e) => e.name === "server.computer.version_refused");
+    assert.equal(event?.attrs?.surface, "handshake_stop");
+    assert.equal(event?.attrs?.mode, "enforced");
+    assert.equal(event?.attrs?.computer_version, "1.0.40");
+    // Not remembered as a rejection: an upgraded Computer's header can still pass.
+    assert.equal((await attemptConnect(key, { headers: { "Raft-Computer-Version": "1.54.0" } })).open, true);
+  });
+
+  test("flag on, legacy key of a 1.x daemon → 401 legacy_machine_key_migrated", async () => {
+    const { key } = await seedRefused({ lastAcceptedDaysAgo: 10, legacy: true, daemonVersion: "1.0.17" });
+    await setStopFlag(true);
+    const before = await counter("slock_computer_handshake_stops_total", "legacy_daemon_1x");
+    const res = await attemptConnect(key);
+    assert.equal(res.status, 401);
+    assert.equal(res.reason, "legacy_machine_key_migrated");
+    assert.equal(lastSpan().endAttrs?.handshake_stop, "legacy_daemon_1x");
+    assert.equal(await counter("slock_computer_handshake_stops_total", "legacy_daemon_1x"), before + 1);
+  });
+
+  test("flag on, legacy key of a 0.x or unknown daemon → exempt: connects as today (parked at ready), only counted", async () => {
+    for (const [daemonVersion, outcome] of [["0.72.12", "exempt_daemon_0x"], [null, "exempt_daemon_unknown"]] as const) {
+      const { key } = await seedRefused({ lastAcceptedDaysAgo: 10, legacy: true, daemonVersion });
+      await setStopFlag(true);
+      const before = await counter("slock_computer_handshake_stops_total", outcome);
+      const res = await attemptConnect(key);
+      assert.equal(res.open, true, String(daemonVersion));
+      assert.equal(lastSpan().endAttrs?.outcome, "accepted");
+      assert.equal(lastSpan().events.find((e) => e.name === "handshake_stop.exempt")?.attrs?.handshake_stop, outcome);
+      assert.equal(await counter("slock_computer_handshake_stops_total", outcome), before + 1);
+    }
+  });
+
+  test("flag on: a version header at or above the floor proceeds (counted as unblocked); below it still 401", async () => {
+    const { key } = await seedRefused({ lastAcceptedDaysAgo: 10 });
+    await setStopFlag(true);
+    const before = await counter("slock_computer_handshake_stop_unblocked_total", "computer_key");
+    const ok = await attemptConnect(key, { headers: { "Raft-Computer-Version": "1.54.0" } });
+    assert.equal(ok.open, true);
+    assert.equal(lastSpan().endAttrs?.outcome, "accepted");
+    assert.equal(await counter("slock_computer_handshake_stop_unblocked_total", "computer_key"), before + 1);
+    assert.equal((await attemptConnect(key, { headers: { "Raft-Computer-Version": "1.0.53" } })).open, true, "the floor itself passes");
+    for (const version of ["1.0.52", "not-a-version"]) {
+      __resetMachineConnectRateLimitForTests(); // the key's connect budget, not what is tested here
+      const res = await attemptConnect(key, { headers: { "Raft-Computer-Version": version } });
+      assert.equal(res.status, 401, version);
+      assert.equal(res.reason, "computer_revoked", version);
+    }
+  });
+
+  test("flag on: refused, but accepted less than N days ago → connects (parked at ready as today)", async () => {
+    const { key } = await seedRefused({ lastAcceptedDaysAgo: 2 });
+    await setStopFlag(true);
+    assert.equal((await attemptConnect(key)).open, true);
+    assert.equal(lastSpan().endAttrs?.outcome, "accepted");
+  });
+
+  test("flag on: never heartbeat but created less than N days ago → connects", async () => {
+    const { key, machineId } = await seedRefused({ lastAcceptedDaysAgo: 10 });
+    await getDb().update(machines).set({ lastHeartbeat: null, createdAt: new Date(Date.now() - 2 * DAY_MS) }).where(eq(machines.id, machineId));
+    await setStopFlag(true);
+    assert.equal((await attemptConnect(key)).open, true);
+  });
 });
 
 // MUST be the last test: it closes the DB to force the auth lookup to throw,

@@ -205,7 +205,7 @@ test("a daemon start after a crash: a Worker left holding no conversation gets t
     assert.deepEqual(events.find((event) => event.name === "daemon.worker.leftover_without_conversation")?.attrs, { agentId: "agent-1", worker: "w1", item_written: true, has_end_report: false, repos_count: 0, work_kept: false });
     assert.equal(events.find((event) => event.name === "daemon.worker.delegations_ended_at_start")?.attrs.without_conversation_count, 1);
     assert.ok(events.some((event) => event.name === "daemon.worker.leftover_removed" && event.attrs.worker === "w1"));
-    assert.deepEqual(endItemOf(restarted), [{ head: "w1 ended: this Computer's daemon restarted. It held no conversation, so none comes back to you.", tail: "It ran git in no repo Raft could see." }]);
+    assert.deepEqual(endItemOf(restarted), [{ head: "w1 ended: this Computer's daemon restarted.", tail: "It ran git in no repo Raft could see." }]);
     await restarted.stopAll();
   } finally {
     f.release();
@@ -222,7 +222,7 @@ test("a live Worker that holds no conversation when it ends gets the end item th
     f.exitHeld(1);
     let items: ReturnType<typeof endItemOf> = [];
     await until(() => (items = endItemOf(f.workers)).length === 1, "its item");
-    assert.deepEqual(items, [{ head: "w1 ended: its process exited (code 1). It held no conversation, so none comes back to you.", tail: "It ran git in no repo Raft could see." }]);
+    assert.deepEqual(items, [{ head: "w1 ended: its process exited (code 1).", tail: "It made no output in its last turn.\nIt ran git in no repo Raft could see." }]);
   } finally {
     f.release();
     await f.cleanup();

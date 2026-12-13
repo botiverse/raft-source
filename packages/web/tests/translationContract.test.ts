@@ -309,3 +309,24 @@ test("leaving a public page for the same member server clears public translation
   assert.equal(useTranslationStore.getState().browserLocalPreferences, false);
   assert.equal(useTranslationStore.getState().settings.preferredLanguage, "ja");
 });
+
+test("an attachments-only message's stored placeholder is never sent for translation", async () => {
+  const posts: Array<{ url: string; body: { messageIds?: string[] } }> = [];
+  api.post = (async (url: string, body: { messageIds?: string[] }) => {
+    posts.push({ url, body });
+    return { data: { results: [] } };
+  }) as typeof api.post;
+  const base = {
+    channelId: "channel-1", senderType: "user", senderId: "sender-1", senderName: "Sender",
+    messageType: "chat", createdAt: "2026-08-22T00:00:00.000Z",
+  };
+  const attachment = { id: "att-1", filename: "a.png", mimeType: "image/png", sizeBytes: 1 };
+  await useTranslationStore.getState().requestTranslations([
+    { ...base, id: "placeholder-en", content: "[1 attachment]", attachments: [attachment] },
+    { ...base, id: "placeholder-zh", content: "[1 个附件]", attachments: [attachment] },
+    { ...base, id: "words-with-file", content: "Hola", attachments: [attachment] },
+    { ...base, id: "bracket-words", content: "[1 attachment]" },
+  ] as Message[], { targetLanguage: "en", viewerUserId: "viewer-1" });
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body.messageIds, ["words-with-file", "bracket-words"]);
+});

@@ -59,6 +59,7 @@ import { useAppPermissionUpdates } from "./useAppPermissionUpdates";
 import { useSecondFactorRecoveryNotification } from "../auth/useSecondFactorRecoveryNotification";
 import api from "../../api/client";
 import { showToast } from "../toastBridge";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /** A usage-limit notice's provider, as its title names it ("Claude used up"). */
 const USAGE_LIMIT_PROVIDER_NAMES: Record<RuntimeAccountUsageProvider, string> = {
@@ -326,7 +327,7 @@ export function useSystemNotifications(surface: SystemNotificationSurface = "des
         kind: "info",
         icon: <JoinJointChannelIcon width={16} height={16} className="text-foreground" />,
         dismissalKey: `joint-invite:${invite.id}`,
-        title: formatMessage({ id: "layout.systemNotifications.jointInviteTitle" }, { channel: invite.channelName }),
+        title: formatMessage({ id: "layout.systemNotifications.jointInviteTitle" }, { channel: channelDisplayName({ name: invite.channelName }, { formatMessage }).label }),
         body: (
           <span className="text-foreground-muted">
             {formatMessage({ id: "layout.systemNotifications.jointInviteBody" }, { server: invite.fromServerName })}

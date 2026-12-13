@@ -125,6 +125,7 @@ test.describe("Search Escape routing", () => {
     await expect(page).toHaveURL(querySourceUrl);
   });
 
+  // shortcut-test: search
   test("empty Search opened with Command/Ctrl+K exits to the exact source channel", async ({
     page,
   }) => {

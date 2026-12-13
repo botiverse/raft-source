@@ -14,6 +14,9 @@ import {
 } from "@botiverse/raft-ui";
 import type { Task, TaskStatus } from "../../store/taskStore";
 import { useTaskStore } from "../../store/taskStore";
+import { useChannelStore } from "../../store/channelStore";
+import { useChannelDisplayNameOf } from "../agent/channelDisplayName";
+import { taskConversationLabel, unknownTaskConversationLabel } from "../../utils/taskConversation";
 import { useAuthStore } from "../../store/authStore";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import InlineBadgeEditor from "../InlineBadgeEditor";
@@ -55,6 +58,14 @@ function TaskCard({ task, onOpen, showChannelName = true, footerEnd, titleEnd, c
   footerEnd?: ReactNode;
 }) {
   const updateTaskStatus = useTaskStore((s) => s.updateTaskStatus);
+  // A DM task names its peer (`@Martin`), as the DM's task refs do.
+  const dmPeerName = useChannelStore((s) => (showChannelName && task.channelType === "dm"
+    ? s.dmChannels.find((c) => c.id === task.channelId)?.peerName ?? null
+    : null));
+  // A channel task names its channel: `#name`, a Lounge by its agent (never its slug).
+  const channelPlace = useChannelDisplayNameOf(showChannelName && task.channelType !== "dm" && task.channelName
+    ? { id: task.channelId, name: task.channelName.replace(/^#/, "") }
+    : null);
   const currentUser = useAuthStore((s) => s.user);
   const { capabilities } = useServerPermissions();
   const [editingStatus, setEditingStatus] = useState(false);
@@ -118,7 +129,7 @@ function TaskCard({ task, onOpen, showChannelName = true, footerEnd, titleEnd, c
             <TaskCardMeta>
               {showChannelName && (
                 <TaskCardChannel>
-                  #{task.channelName || formatMessage({ id: "task.legacyPanel.unknownChannel" })}
+                  {channelPlace?.label ?? taskConversationLabel(task, dmPeerName) ?? unknownTaskConversationLabel(task.channelType, formatMessage({ id: "task.legacyPanel.unknownChannel" }))}
                 </TaskCardChannel>
               )}
               <TaskCardNumber>#{task.taskNumber}</TaskCardNumber>

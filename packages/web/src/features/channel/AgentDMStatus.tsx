@@ -10,6 +10,14 @@ import { useAgentRuntimeRetired } from "../../components/agent/useAgentRuntimeRe
 import { RuntimeSignInAction } from "../../components/machine/RuntimeSignInAction";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 
+/**
+ * The status dot and its words as one item of the head's name row, which lines its texts up on one baseline
+ * (cindyz, #proj-raft-ui:13b9cf50): the words give the group its baseline, and the dot, out of baseline
+ * alignment, is centered on the words' line (raft-design alignment.md, a mark that leads text). Its floor is the
+ * dot (`min-w-2.5`): on a squeezed head the words give way to nothing but the dot stays, and the name yields.
+ */
+const STATUS_GROUP = "flex min-w-2.5 max-w-fit flex-1 items-baseline gap-2";
+
 // Isolated component — subscribes to a single agent's activity to avoid
 // re-rendering the entire ChatPanel on any agent status change.
 export function AgentDMStatus({ agentId }: { agentId: string }) {
@@ -33,12 +41,14 @@ export function AgentDMStatus({ agentId }: { agentId: string }) {
   if (held) {
     return (
       <>
-        <StatusDot presence="error" title={held.detail} />
-        <Tooltip content={held.detail}>
-          <span className="min-w-0 flex-1 max-w-fit truncate font-mono text-mono-meta text-foreground-hint" data-testid={retired ? "agent-dm-status-runtime-retired" : "agent-dm-status-sign-in-needed"}>
-            {wide ? held.fullText : held.shortText}
-          </span>
-        </Tooltip>
+        <span className={STATUS_GROUP}>
+          <StatusDot presence="error" title={held.detail} className="shrink-0 self-center" />
+          <Tooltip content={held.detail}>
+            <span className="min-w-0 truncate font-mono text-mono-meta text-foreground-hint" data-testid={retired ? "agent-dm-status-runtime-retired" : "agent-dm-status-sign-in-needed"}>
+              {wide ? held.fullText : held.shortText}
+            </span>
+          </Tooltip>
+        </span>
         {/* The sentence for a screen reader and the keyboard (the tooltip is hover only). */}
         <span className="sr-only" data-testid={retired ? "agent-dm-status-runtime-retired-detail" : "agent-dm-status-sign-in-detail"}>{held.detail}</span>
         {!retired && signIn && <RuntimeSignInAction machineId={signIn.machineId} runtimeId={signIn.runtimeId} testId="agent-dm-status-sign-in" />}
@@ -47,22 +57,24 @@ export function AgentDMStatus({ agentId }: { agentId: string }) {
   }
   return (
     <>
-      <StatusDot activity={displayState.activity} runningWorkers={displayState.runningWorkers} external={displayState.isExternal && !displayState.isOnline} title={activityText} />
-      {/* Computer offline (#triage:#206) or Computer update required: the words open that Computer. */}
-      <Tooltip content={activityText}>
-      {!toolStuckText && (displayState.blocked === "computer_offline" || displayState.blocked === "computer_too_old") ? (
-        <AgentComputerOfflineStatusLink agentId={agentId} className="min-w-0 max-w-fit truncate font-mono text-mono-meta" testId={displayState.blocked === "computer_offline" ? "agent-dm-status-computer-offline" : "agent-dm-status-computer-too-old"}>
+      <span className={STATUS_GROUP}>
+        <StatusDot activity={displayState.activity} runningWorkers={displayState.runningWorkers} external={displayState.isExternal && !displayState.isOnline} title={activityText} className="shrink-0 self-center" />
+        {/* Computer offline (#triage:#206) or Computer update required: the words open that Computer. */}
+        <Tooltip content={activityText}>
+        {!toolStuckText && (displayState.blocked === "computer_offline" || displayState.blocked === "computer_too_old") ? (
+          <AgentComputerOfflineStatusLink agentId={agentId} className="min-w-0 truncate font-mono text-mono-meta" testId={displayState.blocked === "computer_offline" ? "agent-dm-status-computer-offline" : "agent-dm-status-computer-too-old"}>
+            {activityText}
+          </AgentComputerOfflineStatusLink>
+        ) : (
+        <span
+          className={`min-w-0 truncate font-mono text-mono-meta ${toolStuckText ? "text-warning-strong" : "text-foreground-hint"}`}
+          data-testid={toolStuckText ? "agent-dm-status-tool-stuck" : undefined}
+        >
           {activityText}
-        </AgentComputerOfflineStatusLink>
-      ) : (
-      <span
-        className={`min-w-0 flex-1 max-w-fit truncate font-mono text-mono-meta ${toolStuckText ? "text-warning-strong" : "text-foreground-hint"}`}
-        data-testid={toolStuckText ? "agent-dm-status-tool-stuck" : undefined}
-      >
-        {activityText}
+        </span>
+        )}
+        </Tooltip>
       </span>
-      )}
-      </Tooltip>
     </>
   );
 }

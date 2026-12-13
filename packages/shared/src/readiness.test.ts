@@ -236,7 +236,7 @@ test("a runtime login nobody on the Computer uses does not count", () => {
   assert.equal(attention([codexSignedOut], null, [{ id: "a3", chain: onCodex }]).count, 1);
 });
 
-test("quota and rate-limit waits are not counted; they are waiting agents with the earliest end", () => {
+test("quota and rate-limit waits are not counted; they are waiting agents with earliest end and per-runtime breakdown", () => {
   const quota = fact({ kind: "login", key: "shared:claude" }, "quota_exhausted", "waiting", { until: NOW + 5_000 });
   const limited = fact({ kind: "login", key: "agent:a2" }, "rate_limited", "waiting", { until: NOW + 2_000 });
   const summary = attention([quota, limited]);
@@ -244,6 +244,61 @@ test("quota and rate-limit waits are not counted; they are waiting agents with t
   assert.deepEqual(summary.items, []);
   assert.equal(summary.waitingAgents, 2);
   assert.equal(summary.waitingUntil, NOW + 2_000);
+  assert.deepEqual(summary.waitingByRuntime, [{ runtime: "claude", agentCount: 2, waitingUntil: NOW + 2_000 }]);
+
+  // Multi-runtime waits on one Computer stay separated per runtime (sorted by runtime id) with independent recovery times.
+  const codexQuota = fact({ kind: "login", key: "shared:codex" }, "quota_exhausted", "waiting", { until: NOW + 60_000 });
+  const multi = attention([quota, codexQuota], null, [
+    { id: "a3", chain: onCodex },
+    { id: "a4", chain: agentReadinessChain({ agentId: "a4", runtime: "codex", loginKey: "shared:codex" }) },
+    { id: "a1", chain: onMachineLogin },
+  ]);
+  assert.equal(multi.waitingAgents, 3);
+  assert.equal(multi.waitingUntil, NOW + 5_000);
+  assert.deepEqual(multi.waitingByRuntime, [
+    { runtime: "claude", agentCount: 1, waitingUntil: NOW + 5_000 },
+    { runtime: "codex", agentCount: 2, waitingUntil: NOW + 60_000 },
+  ]);
+
+  // Zero waiting agents omits waitingByRuntime.
+  assert.equal("waitingByRuntime" in attention([]), false);
+
+  // Duplicate agent IDs are deduplicated across waitingAgents and waitingByRuntime.
+  const dedup = attention([codexQuota], null, [{ id: "a3", chain: onCodex }, { id: "a3", chain: onCodex }]);
+  assert.equal(dedup.waitingAgents, 1);
+  assert.deepEqual(dedup.waitingByRuntime, [{ runtime: "codex", agentCount: 1, waitingUntil: NOW + 60_000 }]);
+
+  // login_window, model, agent, runtime, and server waits, plus mixed defined/undefined until, missing/empty runtime links, and undefined-last sort.
+  const windowWait = fact({ kind: "login_window", key: "shared:claude", window: "seven_day_opus" }, "quota_exhausted", "waiting", { until: NOW + 30_000 });
+  const modelWait = fact({ kind: "model", key: "shared:grok", model: "grok-4" }, "rate_limited", "waiting");
+  const agentWait = fact({ kind: "agent", agentId: "a-own" }, "backoff", "waiting", { until: NOW + 10_000 });
+  const runtimeWait = fact({ kind: "runtime", runtime: "pi" }, "runtime_warming", "waiting");
+  const edge = attention([windowWait, modelWait, agentWait, runtimeWait], null, [
+    { id: "a-win", chain: agentReadinessChain({ agentId: "a-win", runtime: "claude", loginKey: "shared:claude", modelWindows: { "*": ["seven_day_opus"] } }) },
+    { id: "a-mod", chain: agentReadinessChain({ agentId: "a-mod", runtime: "grok", loginKey: "shared:grok", model: "grok-4" }) },
+    { id: "a-own", chain: [{ kind: "computer" }, { kind: "agent", agentId: "a-own" }] },
+    { id: "a-empty-rt", chain: [{ kind: "computer" }, { kind: "runtime", runtime: "" }, { kind: "agent", agentId: "a-own" }] },
+    { id: "a-pi", chain: agentReadinessChain({ agentId: "a-pi", runtime: "pi", loginKey: "shared:pi" }) },
+  ]);
+  assert.equal(edge.waitingAgents, 5);
+  assert.deepEqual(edge.waitingByRuntime, [
+    { runtime: "claude", agentCount: 1, waitingUntil: NOW + 30_000 },
+    { runtime: "grok", agentCount: 1 },
+    { runtime: "pi", agentCount: 1 },
+    { agentCount: 2, waitingUntil: NOW + 10_000 },
+  ]);
+  assert.equal("waitingUntil" in edge.waitingByRuntime![1]!, false, "group without any until omits waitingUntil");
+
+  // Mixed defined and undefined until within the same runtime keeps the earliest defined until.
+  const mixedUntil = attention([
+    fact({ kind: "login", key: "shared:claude" }, "rate_limited", "waiting"),
+    fact({ kind: "login", key: "agent:a2" }, "rate_limited", "waiting", { until: NOW + 8_000 }),
+  ]);
+  assert.deepEqual(mixedUntil.waitingByRuntime, [{ runtime: "claude", agentCount: 2, waitingUntil: NOW + 8_000 }]);
+
+  // Server-wide wait omits runtime just like computer-wide wait.
+  const serverWait = attention([fact({ kind: "server" }, "server_maintenance", "waiting", { until: NOW + 15_000 })]);
+  assert.deepEqual(serverWait.waitingByRuntime, [{ agentCount: 2, waitingUntil: NOW + 15_000 }]);
 });
 
 test("a Computer offline counts once, with or without agents; a restart does not", () => {
@@ -254,6 +309,7 @@ test("a Computer offline counts once, with or without agents; a restart does not
   const restarting = attention([fact({ kind: "computer" }, "computer_restarting", "waiting")]);
   assert.equal(restarting.count, 0);
   assert.equal(restarting.waitingAgents, 2);
+  assert.deepEqual(restarting.waitingByRuntime, [{ agentCount: 2 }], "computer-wide waits omit runtime");
 });
 
 test("an update available and an update required both count; an enforced floor counts once", () => {
@@ -265,13 +321,26 @@ test("an update available and an update required both count; an enforced floor c
   assert.equal(tooOld.items[0]!.code, "computer_too_old");
 });
 
-test("a viewer who may not see the reasons keeps the count, who can fix each and how many agents", () => {
+test("a viewer who may not see the reasons keeps the count, who can fix each, how many agents, and per-runtime waiting breakdown", () => {
   const summary = attention([machineLoginVerify]);
   summary.items[0]!.actorName = "Ada";
   assert.deepEqual(trimReadinessAttentionForViewer(summary, false), { count: 1, items: [{ actor: "computer_owner", actorName: "Ada", action: "fix", agentCount: 1 }], waitingAgents: 0 });
   assert.equal(readinessActionOf("signed_out"), "sign_in");
   assert.equal(readinessActionOf("computer_offline"), "fix");
   assert.equal(trimReadinessAttentionForViewer(summary, true), summary);
+
+  const codexQuota = fact({ kind: "login", key: "shared:codex" }, "quota_exhausted", "waiting", { until: NOW + 60_000 });
+  const mixed = attention([machineLoginVerify, codexQuota], null, [{ id: "a1", chain: onMachineLogin }, { id: "a3", chain: onCodex }]);
+  mixed.items[0]!.actorName = "Ada";
+  const trimmed = trimReadinessAttentionForViewer(mixed, false);
+  assert.deepEqual(trimmed, {
+    count: 1,
+    items: [{ actor: "computer_owner", actorName: "Ada", action: "fix", agentCount: 1 }],
+    waitingAgents: 1,
+    waitingUntil: NOW + 60_000,
+    waitingByRuntime: [{ runtime: "codex", agentCount: 1, waitingUntil: NOW + 60_000 }],
+  });
+  assert.notEqual(trimmed.waitingByRuntime, mixed.waitingByRuntime, "trimmed view clones waitingByRuntime");
 });
 
 test("a report is bounded: the first 50 readable facts, at most 8 params each", () => {
@@ -282,4 +351,46 @@ test("a report is bounded: the first 50 readable facts, at most 8 params each", 
   const params = Object.fromEntries(Array.from({ length: 12 }, (_, index) => [`p${index}`, index]));
   const many = parseRuntimeReadinessReport({ seq: 2, facts: [{ ...machineLoginVerify, params }] });
   assert.deepEqual(Object.keys(many?.facts[0]?.params ?? {}), ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+});
+
+test("#proj-runtime:#150: computer_feature_too_old uses the model link, computer_owner actor, update_computer action, and yields to computer_too_old", () => {
+  assert.equal(READINESS_CODE_SPEC.computer_feature_too_old.resource, "model");
+  assert.equal(READINESS_CODE_SPEC.computer_feature_too_old.behaviour, "blocked");
+  assert.ok(READINESS_CODE_SPEC.computer_feature_too_old.exits.includes("computer_upgraded"));
+  assert.equal(readinessActionOf("computer_feature_too_old"), "update_computer");
+  assert.equal(readinessMemberActionOf("update_computer"), "update_computer");
+
+  const chain = agentReadinessChain({ agentId: "a1", runtime: "builtin", loginKey: "agent:a1", model: "minimax/MiniMax-M4" });
+  const featureBlocked = fact(
+    { kind: "model", key: "agent:a1", model: "minimax/MiniMax-M4" },
+    "computer_feature_too_old",
+    "blocked",
+    { params: { featureKind: "builtin_catalog_model", runtime: "builtin", model: "minimax/MiniMax-M4", minVersion: null, currentVersion: "1.52.0", managedByDesktop: false } },
+  );
+  const readiness = composeReadiness([featureBlocked], chain, NOW);
+  assert.equal(readiness.state, "blocked");
+  assert.equal(readiness.scope, "agent");
+  assert.equal(readiness.actor, "computer_owner");
+  assert.deepEqual(trimReadinessForViewer({ ...readiness, actorName: "Cindy" }, false), {
+    state: "blocked",
+    primary: null,
+    scope: null,
+    actor: "computer_owner",
+    actorName: "Cindy",
+    action: "update_computer",
+    also: [],
+  });
+
+  // Floor computer_too_old wins on the chain when both apply.
+  const floorTooOld = fact({ kind: "computer" }, "computer_too_old", "blocked", { params: { managedByDesktop: false } });
+  const both = composeReadiness([featureBlocked, floorTooOld], chain, NOW);
+  assert.equal(both.primary, floorTooOld);
+  assert.deepEqual(both.also, [featureBlocked]);
+
+  // Needs attention attributes blocked computer_feature_too_old to computer_owner.
+  const attn = attention([featureBlocked], null, [{ id: "a1", chain }]);
+  assert.equal(attn.count, 1);
+  assert.equal(attn.items[0]!.code, "computer_feature_too_old");
+  assert.equal(attn.items[0]!.actor, "computer_owner");
+  assert.equal(attn.items[0]!.action, "update_computer");
 });

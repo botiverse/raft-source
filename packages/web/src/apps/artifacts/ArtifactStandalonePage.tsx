@@ -376,6 +376,7 @@ function StandaloneShell({ switching, server, phone, talkBar, hostShell, hostHea
         commentsInMenu={false}
         shareWithLabel={!phone && !hostShell}
         copyLinkHere={!phone && !hostShell}
+        followersInMenu={phone || hostShell}
       />
     </PanelActions>
   );

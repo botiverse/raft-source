@@ -47,6 +47,12 @@ import { createLoungeMessageRefRegex } from "../../utils/messageReferencePattern
 import { mentionVisibleLabel } from "./mentionLabel";
 import { messageMarkdownSlotMatcher, writeMessageMarkdownSlotsAsText } from "./messageMarkdownSlots";
 import type { MessageMarkdownSlots } from "./messageMarkdownSlots";
+import { channelRefText } from "../../utils/channelSigil";
+
+export function getRaftRefProp(node: { properties?: Record<string, unknown> } | undefined, prop: string): string | undefined {
+  const value = node?.properties?.[prop] ?? node?.properties?.[`data-${prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`];
+  return typeof value === "string" ? value : undefined;
+}
 
 /** A name a message body may mention, and who it is. */
 export interface MentionEntry {
@@ -197,9 +203,7 @@ export function createMessageRefsPlugin({
       replace: (match) => {
         const [, channelName, threadParentShortId, messageId] = match;
         const target = parseRaftRefTarget(
-          threadParentShortId
-            ? `#${channelName}:${threadParentShortId} msg=${messageId}`
-            : `#${channelName} msg=${messageId}`,
+          `${channelRefText(channelName, threadParentShortId)} msg=${messageId}`,
         );
         return target ? raftRefAnchor(target, formatRaftRefTarget(target)) : false;
       },
@@ -248,7 +252,7 @@ export function createMessageRefsPlugin({
         if (threadRefAuthorityUnavailable) return plain(text);
         if (!channelNameSet.has(chanName.toLowerCase()) && !crossServerAuthority) return false;
         const chan = channels.find((c) => c.name.toLowerCase() === chanName.toLowerCase() && (c.type === "channel" || c.type === "private" || c.type === "joint"));
-        return messageTokenNode("a", `#${chanName}:${shortId}`, {
+        return messageTokenNode("a", channelRefText(chanName, shortId), {
           dataThreadRef: shortId,
           dataThreadParent: crossServerAuthority ? "" : chan?.id || "",
           dataThreadParentName: chanName,
@@ -363,7 +367,7 @@ export function createMessageRefsPlugin({
       replace: (match) => {
         const [, name] = match;
         if (!channelNameSet.has(name.toLowerCase())) return false;
-        return messageTokenNode("a", `#${name}`, { dataChannel: name });
+        return messageTokenNode("a", channelRefText(name), { dataChannel: name });
       },
     },
   ];
@@ -386,9 +390,14 @@ export function createMessageRefsPlugin({
       return raftRefAnchor(target, isLabelled ? plainTextOf(link) : formatRaftRefTarget(target), isLabelled);
     });
     replaceSourceSpansInTree(tree, file, externalMentionSpanTokens);
-    replaceTokensInTree(tree, matchers, file);
-    highlightThreadSearchInTree(tree, threadSearchHighlightQuery ?? "");
-    if (markedSearchHitQuery) highlightSearchHitInTree(tree, markedSearchHitQuery);
+    // Split soft breaks while text still has source positions. remark-breaks
+    // draws the same <br> but drops the positions of both adjacent pieces.
+    const withBreaks: TextTokenMatcher[] = /[\r\n]/.test(String(file.value))
+      ? [...matchers, { pattern: /\r\n?|\n/g, replace: () => ({ type: "break" }) }]
+      : matchers;
+    replaceTokensInTree(tree, withBreaks, file);
+    highlightThreadSearchInTree(tree, threadSearchHighlightQuery ?? "", file);
+    if (markedSearchHitQuery) highlightSearchHitInTree(tree, markedSearchHitQuery, file);
   };
 }
 

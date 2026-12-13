@@ -54,3 +54,36 @@ describe("link card badge colour", () => {
     }
   });
 });
+
+// The badge card messages, action cards and App link cards share (CardBadge) gives way on a line that runs out of
+// room, down to an ellipsis with its full text in a tooltip, so a button on that line stays on the card (Kirby, UI
+// audit #710 group D). raft-ui's Badge does not shrink by default (`shrink-0`).
+describe("a long state badge on a card's line", () => {
+  const LONG = "Waiting for the release managers' second approval to go on";
+  const row = {
+    root: "root",
+    elements: {
+      root: { type: "Stack", props: { direction: "row" }, children: ["state", "by"] },
+      state: { type: "Badge", props: { text: LONG, tone: "warning" } },
+      by: { type: "Text", props: { text: "Ava", tone: "muted", mono: false } },
+    },
+  } as unknown as LinkCardV2;
+  const badgeTag = (html: string) => /<[a-z]+[^>]*data-link-card-badge="warning"[^>]*>/.exec(html)?.[0] ?? "";
+
+  it("shrinks, plain or in the App's colour, and its text is one truncated line (raft-ui Ellipsis, the whole text its tooltip while cut)", () => {
+    const coloured = { ...row, elements: { ...row.elements, state: { type: "Badge", props: { text: LONG, tone: "warning", color: "#b45309" } } } } as unknown as LinkCardV2;
+    for (const card of [row, coloured]) {
+      const html = renderToStaticMarkup(createElement(LinkCardElements, { card, surface: "card" }));
+      const classes = /class="([^"]*)"/.exec(badgeTag(html))?.[1]?.split(/\s+/) ?? [];
+      expect(classes).toContain("shrink");
+      expect(classes).toContain("min-w-0");
+      expect(classes).not.toContain("shrink-0");
+      // cards-in-messages: in a row it keeps 8rem (or its own width) before it gives way, and grows to its text.
+      expect(classes).toEqual(expect.arrayContaining(["basis-32", "grow", "max-w-max"]));
+      // raft-ui Ellipsis: one truncated line, its tooltip (the whole text) only while the text is cut.
+      expect(html).toContain('data-card-badge-text=""');
+      expect(html).toMatch(/data-slot="ellipsis-text"[^>]*class="[^"]*\btruncate\b|class="[^"]*\btruncate\b[^"]*"[^>]*data-slot="ellipsis-text"/);
+      expect(html).toContain(LONG.replace("'", "&#x27;"));
+    }
+  });
+});

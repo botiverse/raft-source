@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import type http from "node:http";
 import { vi } from "vitest";
-import { GA_INGRESS_LOCAL_PORT_ENV, ORIGIN_VERIFY_HEADER_VALUES_ENV, TRUST_CLOUDFRONT_VIEWER_HEADERS_ENV } from "../lib/requestIngress";
+import { GA_INGRESS_LOCAL_PORT_ENV, ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 import { upgradeRequestAddress } from "./daemon";
 
 const SECRET = "0123456789abcdef0123456789abcdef";
@@ -37,11 +37,9 @@ test("without the secret, a spoofed viewer address is ignored: the right-most ho
   assert.equal(upgradeRequestAddress(upgrade({ "cloudfront-viewer-address": "203.0.113.7:51234" })), "10.0.0.5", "no forwarding header: the socket peer");
 });
 
-test("the kill switch and the GA port read no viewer header, even with the secret", () => {
+test("the GA port reads no viewer header, even with the secret", () => {
   vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, SECRET);
   const viaCloudFront = { "x-origin-verify": SECRET, "cloudfront-viewer-address": "203.0.113.7:51234", "x-forwarded-for": `203.0.113.7, ${EDGE}` };
   vi.stubEnv(GA_INGRESS_LOCAL_PORT_ENV, "8443");
   assert.equal(upgradeRequestAddress(upgrade(viaCloudFront, { remoteAddress: "10.0.0.5", localPort: 8443 })), EDGE, "ga: req.ip");
-  vi.stubEnv(TRUST_CLOUDFRONT_VIEWER_HEADERS_ENV, "false");
-  assert.equal(upgradeRequestAddress(upgrade(viaCloudFront)), EDGE, "switched off: the edge");
 });

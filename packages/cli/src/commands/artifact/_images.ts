@@ -20,6 +20,7 @@ import {
 import type { ApiClient, ApiResponse } from "../../client";
 import { CliError } from "../../core/errors";
 import { artifactCliError } from "./_shared";
+import { oneLineValue } from "../../core/outsideText";
 
 /**
  * What images uploaded for a comment or review that is known not to be
@@ -52,7 +53,8 @@ function unreadableReason(error: unknown): string {
   if (code === "ENOENT" || code === "ENOTDIR") return "no such file";
   if (code === "EACCES" || code === "EPERM") return "permission denied";
   if (code === "EISDIR") return "it is a directory";
-  return error instanceof Error ? error.message : String(error);
+  // The system's own message, a short line; kept to one line here, since this reason goes on through shared texts as a plain string.
+  return oneLineValue(error instanceof Error ? error.message : String(error));
 }
 
 /** A file's first `count` bytes (fewer when it is shorter). */

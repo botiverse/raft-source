@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * Re-delivery of pending third-party app events (`third_party_agent_events`)
  * to managed agents (agents run by a Raft Computer).
@@ -403,7 +404,10 @@ export function buildRedeliveredThirdPartyAgentMessage(input: {
   clientKey: string;
   clientName: string;
 }, summary: string | null = null, trigger: ThirdPartyEventRedeliveryTrigger = "machine_ready"): AgentMessage {
-  const message = buildThirdPartyAgentMessage(input);
+  // The marks of a system app's text (`system_parts`) are of the text as first sent: with the notes before it the message has none
+  // (none are computed, and the event is counted `redelivered`, not `marked`), and prints from its content as it always did (a reader
+  // checks the same: shared formatAgentSystemAppEventLine).
+  const message = buildThirdPartyAgentMessage({ ...input, redelivered: true });
   const prefix = [summary, formatThirdPartyEventLateNote(input.event.createdAt, trigger, input.event.systemApp)].filter(Boolean).join("\n\n");
   return { ...message, content: `${prefix}\n\n${message.content}` };
 }
@@ -950,7 +954,9 @@ export function startThirdPartyEventRedeliveryWorker(input: {
 }): { stop(): Promise<void>; kick(): void } {
   let current: Promise<void> | null = null;
   let stopped = false;
+  const ready = primaryJobReady();
   const kick = () => {
+    if (!ready()) return;
     if (current || stopped) return;
     if (!isThirdPartyEventRedeliverySweepEnabled(input.env)) return;
     current = input.agentOrchestrator.sweepPendingThirdPartyAgentEvents()

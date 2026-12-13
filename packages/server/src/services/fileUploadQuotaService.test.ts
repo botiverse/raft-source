@@ -13,7 +13,9 @@ import {
   FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
   FileUploadQuotaExceededError,
   buildFileUploadQuotaExceededResponse,
+  fileUploadQuotaExceededMessage,
   getFileUploadQuotaSummary,
+  type FileUploadQuotaSummary,
   withFileUploadQuota,
 } from "./fileUploadQuotaService";
 
@@ -128,6 +130,40 @@ test("Free upload accounting from the trial is enforced after the trial ends", a
   );
 });
 
+const MIB = 1024 * 1024;
+
+function freeSummary(month: string, remainingBytes: number, reservedBytes = 0): FileUploadQuotaSummary {
+  const limitBytes = FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES;
+  return { month, plan: "free", limited: true, enforced: true, limitBytes, usedBytes: limitBytes - remainingBytes - reservedBytes, reservedBytes, remainingBytes };
+}
+
+// #customer-support:#135: a CLI upload of a 24.8 MB file refused with 17.8 MiB
+// left, and the agent could only say "quota exceeded".
+test("the monthly quota refusal says the file's size, what is left and used, and the reset date", () => {
+  const summary = freeSummary("2026-11", Math.round(17.8 * MIB));
+  assert.equal(
+    fileUploadQuotaExceededMessage(summary, Math.round(24.8 * MIB), "this file"),
+    "Monthly file upload quota exceeded: this file is 24.8 MB, but only 17.8 MB of this server's 100 MB monthly quota is left (82.2 MB used). It resets on Dec 1, 2026 at 00:00 UTC. See usage in Settings > Plan & billing. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit, and single files can be up to 200 MB.",
+  );
+  // Without the request's size: what is left and used, and the reset.
+  assert.equal(
+    fileUploadQuotaExceededMessage(summary),
+    "Monthly file upload quota exceeded: 17.8 MB of this server's 100 MB monthly quota is left (82.2 MB used). It resets on Dec 1, 2026 at 00:00 UTC. See usage in Settings > Plan & billing. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit.",
+  );
+  // Several files (buffered uploads, Artifact publishes): "this upload".
+  assert.match(fileUploadQuotaExceededMessage(summary, 30 * MIB), /: this upload is 30 MB, but only 17\.8 MB /);
+});
+
+test("the monthly quota refusal resets on the first of the next UTC month, across the year", () => {
+  // December resets in January of the next year; uploads in flight count as used, as Settings shows.
+  const message = fileUploadQuotaExceededMessage(freeSummary("2026-12", 512 * 1024, 2 * MIB), 3 * MIB, "this file");
+  assert.equal(
+    message,
+    "Monthly file upload quota exceeded: this file is 3 MB, but only 512.0 KB of this server's 100 MB monthly quota is left (99.5 MB used). It resets on Jan 1, 2027 at 00:00 UTC. See usage in Settings > Plan & billing. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit, and single files can be up to 200 MB.",
+  );
+  assert.match(fileUploadQuotaExceededMessage(freeSummary("2027-01", 0)), /^Monthly file upload quota exceeded: 0 B of this server's 100 MB monthly quota is left \(100 MB used\)\. It resets on Feb 1, 2027 at 00:00 UTC\. See usage in Settings > Plan & billing\./);
+});
+
 test("Free upload quota exceeded response includes Billing URL and a next action for a person or an agent", async () => {
   const previousAppUrl = process.env.APP_URL;
   process.env.APP_URL = "https://app.example.test";
@@ -148,6 +184,7 @@ test("Free upload quota exceeded response includes Billing URL and a next action
     // A person (the web upload route) is told to ask an owner.
     const body = await buildFileUploadQuotaExceededResponse(server.id, err, "human");
     assert.equal(body.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
+    assert.equal(body.error, "Monthly file upload quota exceeded: this upload is 1 B, but only 0 B of this server's 100 MB monthly quota is left (100 MB used). It resets on Jul 1, 2026 at 00:00 UTC. See usage in Settings > Plan & billing. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit.");
     assert.equal(body.billingUrl, `https://app.example.test/s/${server.slug}/settings/billing`);
     assert.equal(body.suggestedNextAction, `Ask a server owner to open Settings > Plan & billing and upgrade to Pro: https://app.example.test/s/${server.slug}/settings/billing`);
     // An agent says why in the conversation, and may suggest Pro: Raft never requires payment (cindyz).

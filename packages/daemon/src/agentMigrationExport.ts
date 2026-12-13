@@ -4,15 +4,20 @@ import { lstat, open, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { isPortableAbsolutePath, normalizeAgentMigrationSymlinkTarget } from "@botiverse/raft-shared/src/agentMigrationBundleReader";
 import {
+  AGENT_UPLOAD_INDEX_FILE,
   agentMigrationTransferSummarySchema,
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
   MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT,
+  MAX_AGENT_MIGRATION_INCLUDED_LARGEST,
   MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
+  MAX_AGENT_MIGRATION_TRANSFER_BYTES,
+  MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT,
   type AgentMigrationIgnoreLineNotAppliedReason,
   type AgentMigrationTransferSummary,
 } from "@botiverse/raft-shared";
+import { WORKER_MOVED_HAND_BACK_FILE } from "./worker/workerMovedHandBack";
 
 export type AgentMigrationBundleEntrySource = "workspace" | "runtime";
 export type AgentMigrationBundleEntryKind = "file" | "symlink";
@@ -173,6 +178,26 @@ export function summarizeAgentMigrationTransfer(input: {
    * an older Server's strict schema rejects it.
    */
   ignoreLinesNotApplied?: AgentMigrationIgnoreLineNotApplied[];
+  /**
+   * The largest paths that moved (AgentMigrationIncludedPathTally.largest).
+   * Added as `includedLargest` only when both ends accept it
+   * (SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1); an older Server's
+   * strict schema rejects it.
+   */
+  includedLargest?: Array<{ path: string; bytes: number; fileCount: number }>;
+  /**
+   * The Phase 0 measures (agentMigrationPhase0Measure.ts), added as they are
+   * only when both ends accept them
+   * (SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1); an older Server's strict
+   * schema rejects them.
+   */
+  phase0Measure?: Pick<AgentMigrationTransferSummary, "changeMeasure" | "classBytes" | "hashMeasure">;
+  /**
+   * Two-pass move (#wg-agent-migration:#32 §C9): whether the bundle builds on
+   * a pass 1, or why pass 1 was given up. Added only when both ends accept it
+   * (the lease's `precopy` and SERVER_CAPABILITY_MIGRATION_PRECOPY_V1).
+   */
+  precopy?: AgentMigrationTransferSummary["precopy"];
 }): AgentMigrationTransferSummary {
   const excludedRegenerableByCategory = {
     thirdPartyDependencies: 0,
@@ -227,6 +252,19 @@ export function summarizeAgentMigrationTransfer(input: {
         },
       }
       : {}),
+    ...(input.includedLargest && input.includedLargest.length > 0
+      ? {
+        includedLargest: input.includedLargest.slice(0, MAX_AGENT_MIGRATION_INCLUDED_LARGEST).map((entry) => ({
+          path: entry.path,
+          bytes: Math.min(entry.bytes, MAX_AGENT_MIGRATION_TRANSFER_BYTES),
+          fileCount: Math.min(entry.fileCount, MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT),
+        })),
+      }
+      : {}),
+    ...(input.phase0Measure?.changeMeasure ? { changeMeasure: input.phase0Measure.changeMeasure } : {}),
+    ...(input.phase0Measure?.classBytes ? { classBytes: input.phase0Measure.classBytes } : {}),
+    ...(input.phase0Measure?.hashMeasure ? { hashMeasure: input.phase0Measure.hashMeasure } : {}),
+    ...(input.precopy ? { precopy: input.precopy } : {}),
   });
 }
 
@@ -310,24 +348,26 @@ const IGNORE_SOURCE_FILES: Record<AgentMigrationIgnoreSource, string> = {
   agentFile: AGENT_MIGRATION_BACKUP_IGNORE_FILE,
   legacyFile: AGENT_MIGRATION_IGNORE_FILE,
 };
-// Pattern lines (`**/<name>`, `**/a/b`, `wt-*/`, ...) are read only from the
-// new files. Computers before them read `.raftmigrateignore` alone and skip
-// such a line as a pattern, so it keeps meaning the same everywhere: exact
-// paths only (its pattern lines are reported as not applied).
-const IGNORE_SOURCE_ALLOWS_WILDCARDS: Record<AgentMigrationIgnoreSource, boolean> = {
-  userFile: true,
-  agentFile: true,
-  legacyFile: false,
-};
+// Every file reads pattern lines (`**/<name>`, `**/a/b`, `wt-*/`, `shots[0-9]*`)
+// by the same rule. `.raftmigrateignore` read exact paths only until an agent
+// wrote patterns there that silently did nothing (about 2 GB of screenshots
+// moved); older Computers still skip its pattern lines and report them as not
+// applied (`pattern`).
+
 // Never excluded by any ignore line (exact or wildcard): the agent's memory
-// (MEMORY.md here, notes/ below), and the ignore files themselves so the next migration applies the same lists
-// (and the user's choices travel with the agent). Everything else is the
+// (MEMORY.md here, notes/ below), its Workers' handed-back messages, and the ignore files themselves so the next migration applies the same lists
+// (and the user's choices travel with the agent), and the CLI's upload index
+// (`.raft/attachments-sent.jsonl`, a hint for which files are already on Raft;
+// design part 2 §B2, Q9). Everything else is the
 // agent's call; the source keeps an archived copy for up to 7 days.
 const ALWAYS_MOVED_ROOT_PATHS = [
   "MEMORY.md",
+  // What the agent's Workers handed back and it has not taken yet, packed by the move's stop (workerMovedHandBack.ts).
+  WORKER_MOVED_HAND_BACK_FILE,
   AGENT_MIGRATION_BACKUP_IGNORE_FILE,
   AGENT_MIGRATION_IGNORE_FILE,
   AGENT_MIGRATION_USER_IGNORE_FILE,
+  AGENT_UPLOAD_INDEX_FILE,
 ];
 // Directories that always move: the agent's `notes/` (its memory, with
 // MEMORY.md) and daemon-written activity detail (RFC 069 §5.5). An ignore line
@@ -344,11 +384,11 @@ const ALWAYS_MOVED_PATTERN_TARGETS: ReadonlyArray<readonly string[]> = [
 const ALWAYS_MOVED_DIRECTORY_SEGMENTS = ALWAYS_MOVED_DIRECTORIES.map((directory) => directory.split("/"));
 // Any of these makes a line a pattern rather than an exact path.
 const IGNORE_PATTERN_CHARS = /[*?[\]!]/;
-// Pattern syntax the reader does not support: classes, negation, escapes.
-const IGNORE_UNSUPPORTED_PATTERN_CHARS = /[[\]!\\]/;
-const IGNORE_GLOB_CHARS = /[*?]/;
-// A segment that matches nearly any name: wildcards and dots only (`*`, `*.*`, `?*.*`).
-const IGNORE_ONLY_WILDCARDS = /^(?=.*[*?])[*?.]+$/;
+// Pattern syntax the reader does not support anywhere: escapes. (`!` and `]`
+// outside a `[...]` class are refused per segment, in tokenizeSegmentGlob.)
+const IGNORE_UNSUPPORTED_PATTERN_CHARS = /\\/;
+// A segment with any of these is a glob (`*`, `?`, a `[...]` class); otherwise a literal name.
+const IGNORE_GLOB_CHARS = /[*?[]/;
 /** Longest pattern segment applied (a file name's usual limit); longer is `pattern`. */
 export const AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS = 255;
 /** Most `*` runs in one pattern segment; more is `pattern`. */
@@ -460,7 +500,7 @@ async function walkWorkspace(
   }
   if (relativeDir !== "") await state.onDirectory?.(relativeDir);
 
-  entries.sort((a, b) => a.name.localeCompare(b.name));
+  entries.sort((a, b) => compareAgentMigrationWalkNames(a.name, b.name));
   for (const entry of entries) {
     const relativePath = toPosixPath(path.join(relativeDir, entry.name));
     const ignored = matchIgnoreRules(state.ignoreRules, relativePath, entry.name, entry.isDirectory());
@@ -485,6 +525,20 @@ async function walkWorkspace(
   }
 }
 
+/**
+ * The walk's order of one directory's names: localeCompare, with names it
+ * calls equal (NFC and NFD forms of one name can coexist on Linux) ordered by
+ * code unit, so the order never follows readdir. Pass 2 merges against pass
+ * 1's manifest in this order (compareAgentMigrationWalkOrder); a tie left to
+ * readdir could read one path as new and deleted (Archer, #17755 2).
+ */
+export function compareAgentMigrationWalkNames(left: string, right: string): number {
+  if (left === right) return 0;
+  const order = left.localeCompare(right);
+  if (order !== 0) return order;
+  return left < right ? -1 : 1;
+}
+
 function reportScanProgress(state: BuildState, files: number, bytes: number): void {
   state.progress.files += files;
   state.progress.bytes += bytes;
@@ -506,17 +560,35 @@ export interface AgentMigrationIgnoreLineNotApplied {
 
 /**
  * One glob segment, compiled once: `*` any run of characters (consecutive `*`
- * collapsed), `?` one character, never across `/`. Matched by
- * matchSegmentGlob in linear time, no RegExp: a line such as `*a*a*a*b` must
- * not backtrack for seconds on a long name, as the walk is synchronous.
+ * collapsed), `?` one character, `[...]` one character of a class, never
+ * across `/`. Matched by matchSegmentGlob in linear time, no RegExp: a line
+ * such as `*a*a*a*b` must not backtrack for seconds on a long name, as the
+ * walk is synchronous.
  */
 interface SegmentGlob {
+  /** The segment as written, `*` runs collapsed: the key patterns sharing it are grouped by. */
   glob: string;
+  tokens: GlobToken[];
   /** The literal text before the first wildcard and after the last one, and its longest literal run (cheap rejects). */
   head: string;
   tail: string;
   longest: string;
 }
+
+/**
+ * A `[...]` class: one character (code point) in, or with `negated` not in,
+ * any of `ranges` (inclusive code point pairs, flattened: lo, hi, lo, hi, ...).
+ */
+interface GlobClass {
+  negated: boolean;
+  ranges: number[];
+}
+
+/** A literal UTF-16 code unit (>= 0), GLOB_TOKEN_STAR, GLOB_TOKEN_ANY, or a class. */
+type GlobToken = number | GlobClass;
+
+const GLOB_TOKEN_STAR = -1;
+const GLOB_TOKEN_ANY = -2;
 
 type CompiledIgnoreSegment = string | SegmentGlob;
 
@@ -573,12 +645,7 @@ async function readAgentMigrationIgnoreRules(workspace: string, maxBytes?: numbe
     notApplied: [],
   };
   for (const source of AGENT_MIGRATION_IGNORE_SOURCE_ORDER) {
-    const file = await readAgentMigrationIgnoreFile(
-      workspace,
-      IGNORE_SOURCE_FILES[source],
-      IGNORE_SOURCE_ALLOWS_WILDCARDS[source],
-      maxBytes,
-    );
+    const file = await readAgentMigrationIgnoreFile(workspace, IGNORE_SOURCE_FILES[source], maxBytes);
     for (const entry of file.paths) if (!rules.paths.has(entry)) rules.paths.set(entry, source);
     for (const name of file.directoryNames) if (!rules.directoryNames.has(name)) rules.directoryNames.set(name, source);
     for (const pattern of file.patterns) addIgnorePattern(rules, compileIgnorePattern(pattern, source));
@@ -628,47 +695,137 @@ function compileIgnorePattern(pattern: AgentMigrationIgnorePattern, source: Agen
 }
 
 function compileSegmentGlob(segment: string): SegmentGlob {
-  const glob = segment.replace(/\*{2,}/g, "*");
-  const first = glob.search(/[*?]/);
-  let last = glob.length - 1;
-  while (last >= 0 && glob[last] !== "*" && glob[last] !== "?") last -= 1;
-  const longest = glob.split(/[*?]/).reduce((best, run) => (run.length > best.length ? run : best), "");
-  return { glob, head: first === -1 ? glob : glob.slice(0, first), tail: glob.slice(last + 1), longest };
+  const tokens = tokenizeSegmentGlob(segment);
+  // The line parser accepts only segments that tokenize.
+  if (!tokens) throw new Error(`unsupported ignore pattern segment: ${segment}`);
+  const isLiteral = (token: GlobToken) => typeof token === "number" && token >= 0;
+  const literalText = (from: number, to: number) => String.fromCharCode(...(tokens.slice(from, to) as number[]));
+  let first = tokens.findIndex((token) => !isLiteral(token));
+  if (first === -1) first = tokens.length;
+  let last = tokens.length - 1;
+  while (last >= 0 && isLiteral(tokens[last]!)) last -= 1;
+  let longest = "";
+  for (let index = 0; index < tokens.length;) {
+    if (!isLiteral(tokens[index]!)) {
+      index += 1;
+      continue;
+    }
+    let runEnd = index;
+    while (runEnd < tokens.length && isLiteral(tokens[runEnd]!)) runEnd += 1;
+    if (runEnd - index > longest.length) longest = literalText(index, runEnd);
+    index = runEnd;
+  }
+  return {
+    glob: segment.replace(/\*{2,}/g, "*"),
+    tokens,
+    head: literalText(0, first),
+    tail: literalText(last + 1, tokens.length),
+    longest,
+  };
 }
 
-const GLOB_STAR = 0x2a; // *
-const GLOB_QUESTION = 0x3f; // ?
+/**
+ * One pattern segment as glob tokens, or null when the reader does not
+ * support it: `!` or `]` outside a class, a backslash, or a class that is
+ * unterminated, holds `[` (`[[:alpha:]]` and the like are not read), or has
+ * a range from high to low (`[z-a]`). A class is `[` then optionally `!` or
+ * `^` (negation), then members up to the next `]`; a `]` first is a member
+ * (`[]x]`, `[!]x]`); `a-z` is a range of code points, a `-` first or last a
+ * member. Segments never hold `/`, so a class never matches one.
+ */
+function tokenizeSegmentGlob(segment: string): GlobToken[] | null {
+  const tokens: GlobToken[] = [];
+  let index = 0;
+  while (index < segment.length) {
+    const char = segment[index]!;
+    if (char === "*") {
+      if (tokens[tokens.length - 1] !== GLOB_TOKEN_STAR) tokens.push(GLOB_TOKEN_STAR);
+      index += 1;
+    } else if (char === "?") {
+      tokens.push(GLOB_TOKEN_ANY);
+      index += 1;
+    } else if (char === "[") {
+      const parsed = tokenizeGlobClass(segment, index + 1);
+      if (!parsed) return null;
+      tokens.push(parsed.glob);
+      index = parsed.end;
+    } else if (char === "]" || char === "!" || char === "\\") {
+      return null;
+    } else {
+      tokens.push(segment.charCodeAt(index));
+      index += 1;
+    }
+  }
+  return tokens;
+}
+
+/** The class whose members start at `index` (just past its `[`), and the index past its `]`. */
+function tokenizeGlobClass(segment: string, start: number): { glob: GlobClass; end: number } | null {
+  let index = start;
+  const negated = segment[index] === "!" || segment[index] === "^";
+  if (negated) index += 1;
+  const ranges: number[] = [];
+  let first = true;
+  while (index < segment.length) {
+    const low = segment.codePointAt(index)!;
+    if (low === 0x5d /* ] */ && !first) return { glob: { negated, ranges }, end: index + 1 };
+    if (low === 0x5b /* [ */ || low === 0x5c /* \ */) return null;
+    first = false;
+    index += low > 0xffff ? 2 : 1;
+    if (segment[index] === "-" && index + 1 < segment.length && segment[index + 1] !== "]") {
+      const high = segment.codePointAt(index + 1)!;
+      if (high === 0x5b || high === 0x5c || high < low) return null;
+      ranges.push(low, high);
+      index += 1 + (high > 0xffff ? 2 : 1);
+    } else {
+      ranges.push(low, low);
+    }
+  }
+  return null;
+}
+
+function globClassMatches(glob: GlobClass, codePoint: number): boolean {
+  let member = false;
+  for (let index = 0; index < glob.ranges.length; index += 2) {
+    if (codePoint >= glob.ranges[index]! && codePoint <= glob.ranges[index + 1]!) {
+      member = true;
+      break;
+    }
+  }
+  return member !== glob.negated;
+}
 
 /**
  * Whether one name matches a segment glob. The classic two-pointer match:
  * on a mismatch, retry from the last `*` with it taking one more character.
- * O(name × glob) at worst, no backtracking past the last `*`. `?` and a `*`
- * retry step over a whole surrogate pair (one character), as `u` RegExps did.
+ * O(name × glob) at worst (a class costs its length), no backtracking past
+ * the last `*`. `?`, a class and a `*` retry step over a whole surrogate pair
+ * (one character), as `u` RegExps did.
  */
 function matchSegmentGlob(segmentGlob: SegmentGlob, name: string): boolean {
-  const { glob, head, tail, longest } = segmentGlob;
+  const { tokens, head, tail, longest } = segmentGlob;
   if (!name.startsWith(head) || !name.endsWith(tail) || !name.includes(longest)) return false;
   let g = 0;
   let n = 0;
   let starG = -1;
   let starN = 0;
   while (n < name.length) {
-    if (g < glob.length) {
-      const code = glob.charCodeAt(g);
-      if (code === GLOB_STAR) {
+    if (g < tokens.length) {
+      const token = tokens[g]!;
+      if (token === GLOB_TOKEN_STAR) {
         starG = g;
         g += 1;
         starN = n;
         continue;
       }
-      if (code === GLOB_QUESTION) {
+      if (token === GLOB_TOKEN_ANY) {
         g += 1;
         n += characterWidth(name, n);
         continue;
       }
-      if (code === name.charCodeAt(n)) {
+      if (typeof token === "number" ? token === name.charCodeAt(n) : globClassMatches(token, name.codePointAt(n)!)) {
         g += 1;
-        n += 1;
+        n += typeof token === "number" ? 1 : characterWidth(name, n);
         continue;
       }
     }
@@ -677,8 +834,8 @@ function matchSegmentGlob(segmentGlob: SegmentGlob, name: string): boolean {
     starN += characterWidth(name, starN);
     n = starN;
   }
-  while (g < glob.length && glob.charCodeAt(g) === GLOB_STAR) g += 1;
-  return g === glob.length;
+  while (g < tokens.length && tokens[g] === GLOB_TOKEN_STAR) g += 1;
+  return g === tokens.length;
 }
 
 /** UTF-16 units of the character at `index`: 2 for a surrogate pair, else 1. */
@@ -754,7 +911,7 @@ interface AgentMigrationIgnoreFileLines {
 /**
  * Reads one ignore file at the workspace root, line by line as
  * parseAgentMigrationIgnoreLine reads each: workspace-relative paths, `#`
- * comments, and (when `wildcards`) pattern lines. Only regenerable or
+ * comments, and pattern lines. Only regenerable or
  * re-downloadable content belongs there; exact paths that must always move
  * are not applied here (a pattern match is checked when it matches, in
  * matchIgnoreRules). A `**\/<name>` line naming a built-in regenerable
@@ -767,7 +924,6 @@ interface AgentMigrationIgnoreFileLines {
 async function readAgentMigrationIgnoreFile(
   workspace: string,
   fileName: string,
-  wildcards: boolean,
   maxBytes?: number,
 ): Promise<AgentMigrationIgnoreFileLines> {
   const result: AgentMigrationIgnoreFileLines = { paths: [], directoryNames: [], patterns: [], notApplied: [] };
@@ -784,7 +940,7 @@ async function readAgentMigrationIgnoreFile(
   const patterns = new Map<string, AgentMigrationIgnorePattern>();
   const notApplied = new Map<string, AgentMigrationIgnoreLineNotAppliedReason>();
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = parseAgentMigrationIgnoreLine(rawLine, workspace, wildcards);
+    const line = parseAgentMigrationIgnoreLine(rawLine, workspace);
     switch (line.kind) {
       case "path":
         paths.add(line.path);
@@ -856,8 +1012,9 @@ export async function readFileHead(filePath: string, maxBytes: number): Promise<
 
 /**
  * A pattern line as the reader applies it. Each segment is one path segment:
- * a literal name, or a glob in which `*` matches any run of characters and
- * `?` one character, never across `/`.
+ * a literal name, or a glob in which `*` matches any run of characters, `?`
+ * one character and `[...]` one character of a class (`[0-9]`, `[!x]`),
+ * never across `/`.
  */
 export interface AgentMigrationIgnorePattern {
   /** The line in the form the reader applies (what a writer puts in the file). */
@@ -892,25 +1049,21 @@ export type AgentMigrationIgnoreLine =
  * The per-line rule of readAgentMigrationIgnoreFile, for one line (no line
  * breaks). Also what Raft checks before it appends a line to
  * `.raftbackupignore.user` (agentMigrationUserIgnore.ts), so a written line
- * means exactly what the reader will apply. `wildcards` false (the legacy
- * `.raftmigrateignore`) reads exact paths only; every pattern line is then
- * `unsupported`.
+ * means exactly what the reader will apply. Every ignore file, the legacy
+ * `.raftmigrateignore` included, reads lines by this one rule.
  */
-export function parseAgentMigrationIgnoreLine(
-  rawLine: string,
-  workspace: string,
-  wildcards: boolean,
-): AgentMigrationIgnoreLine {
+export function parseAgentMigrationIgnoreLine(rawLine: string, workspace: string): AgentMigrationIgnoreLine {
   const line = rawLine.trim();
   if (!line || line.startsWith("#")) return { kind: "skipped" };
   const entry = line.replace(/^\.\//, "").replace(/\/+$/, "");
-  if (!entry.startsWith(WILDCARD_DIRECTORY_PREFIX) && !IGNORE_PATTERN_CHARS.test(entry)) {
-    const normalized = normalizeIgnorePath(entry, workspace);
-    if (normalized === null) return { kind: "unsupported", reason: "unsafe" };
-    return isAlwaysMovedPath(normalized) ? { kind: "forcedKeep" } : { kind: "path", path: normalized };
-  }
-  if (!wildcards) return { kind: "unsupported", reason: "pattern" };
+  if (!entry.startsWith(WILDCARD_DIRECTORY_PREFIX) && !IGNORE_PATTERN_CHARS.test(entry)) return parseExactPathLine(entry, workspace);
   return parseIgnorePatternLine(line, workspace);
+}
+
+function parseExactPathLine(entry: string, workspace: string): AgentMigrationIgnoreLine {
+  const normalized = normalizeIgnorePath(entry, workspace);
+  if (normalized === null) return { kind: "unsupported", reason: "unsafe" };
+  return isAlwaysMovedPath(normalized) ? { kind: "forcedKeep" } : { kind: "path", path: normalized };
 }
 
 function parseIgnorePatternLine(line: string, workspace: string): AgentMigrationIgnoreLine {
@@ -934,8 +1087,11 @@ function parseIgnorePatternLine(line: string, workspace: string): AgentMigration
   const segments = body.split("/").filter((segment) => segment !== "" && segment !== ".");
   if (segments.length === 0 || body === "**") return { kind: "unsupported", reason: "too_broad" };
   if (segments.includes("..")) return { kind: "unsupported", reason: "unsafe" };
-  // Every segment matches nearly any name (`*`, `***`, `**\/*.*`, `*\/?*.*`).
-  if (segments.every((segment) => IGNORE_ONLY_WILDCARDS.test(segment))) return { kind: "unsupported", reason: "too_broad" };
+  // `!` or `]` outside a class, an unterminated or unsupported class (`[ab`, `[[:alpha:]]`, `[z-a]`).
+  const tokenized = segments.map(tokenizeSegmentGlob);
+  if (tokenized.some((tokens) => tokens === null)) return { kind: "unsupported", reason: "pattern" };
+  // Every segment matches nearly any name (`*`, `***`, `**\/*.*`, `*\/?*.*`, `[a-z]*`).
+  if (tokenized.every((tokens) => isOnlyWildcards(tokens!))) return { kind: "unsupported", reason: "too_broad" };
   // `**` anywhere else (`a/**/b`, `a**`) is not supported.
   if (segments.some((segment) => segment.includes("**"))) return { kind: "unsupported", reason: "pattern" };
   const hasGlob = segments.some((segment) => IGNORE_GLOB_CHARS.test(segment));
@@ -947,7 +1103,7 @@ function parseIgnorePatternLine(line: string, workspace: string): AgentMigration
   }
   if (!hasGlob) {
     // `x/**` alone: the exact path x.
-    if (anchored) return parseAgentMigrationIgnoreLine(segments.join("/"), workspace, false);
+    if (anchored) return parseExactPathLine(segments.join("/"), workspace);
     // `**/<name>`: as before, directories only, never a built-in regenerable name.
     if (segments.length === 1) {
       const name = segments[0]!;
@@ -962,14 +1118,28 @@ function parseIgnorePatternLine(line: string, workspace: string): AgentMigration
 }
 
 /**
+ * A segment of wildcards and dots only (`*`, `*.*`, `?*.*`), which matches
+ * nearly any name. A class counts as a wildcard here, whatever it holds:
+ * `[a-z]*` matches nearly every name too, and telling a narrow class from a
+ * broad one is guesswork, so `[0-9]*` or `*.[ch]` alone is too broad as well
+ * (with a literal segment, `work/[0-9]*`, or a literal in the segment,
+ * `shots[0-9]*`, it applies).
+ */
+function isOnlyWildcards(tokens: readonly GlobToken[]): boolean {
+  const DOT = 0x2e;
+  return tokens.some((token) => token === GLOB_TOKEN_STAR || token === GLOB_TOKEN_ANY || typeof token !== "number")
+    && tokens.every((token) => typeof token !== "number" || token < 0 || token === DOT);
+}
+
+/**
  * Whether an anchored pattern can only name what always moves, so applying it
  * would do nothing: its literal leading segments already name an always-moved
  * directory or a path in it (`notes/*`, `.raft/activity/*`), or it has no `*`
  * where it is compared and matches an always-moved path, a parent of one, or
- * a path in an always-moved directory (`MEMORY.m?`, `.raftbackupignor?`,
- * `.raft/activit?`, `.raf?`, `note?/*`). Its `?` could also match a
- * name that does not always move; a line that close to a protected name is
- * reported rather than half applied.
+ * a path in an always-moved directory (`MEMORY.m?`, `MEMORY.[m]d`,
+ * `.raftbackupignor?`, `.raft/activit?`, `.raf?`, `note?/*`, `[n]otes/*`).
+ * Its `?` or class could also match a name that does not always move; a line
+ * that close to a protected name is reported rather than half applied.
  */
 function anchoredPatternOnlyNamesAlwaysMoved(segments: readonly string[]): boolean {
   const literal: string[] = [];
@@ -1091,7 +1261,8 @@ function ignoreSourceRank(source: AgentMigrationIgnoreSource): number {
 }
 
 function isAlwaysMovedPath(relativePath: string): boolean {
-  if (ALWAYS_MOVED_ROOT_PATHS.includes(relativePath)) return true;
+  // An always-moved file, or a directory it is in (`.raft` for the upload index).
+  if (ALWAYS_MOVED_ROOT_PATHS.some((entry) => entry === relativePath || entry.startsWith(`${relativePath}/`))) return true;
   return ALWAYS_MOVED_DIRECTORIES.some((directory) =>
     directory === relativePath
     || directory.startsWith(`${relativePath}/`)

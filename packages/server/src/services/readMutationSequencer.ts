@@ -1,10 +1,12 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { and, asc, eq, gt, inArray, isNotNull, lt, lte, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { currentDate, currentTimeMs, noopTracer, setClockInterval, setClockTimeout, type MarkUnreadOutcome, type Tracer } from "@botiverse/raft-shared";
 
-import { getBoundedAuthDb, getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
+import { readSequencerLockEdges } from "../db/pgActivityMonitor";
+import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { FencedAuthorizationDeniedError, lockActorMembershipRow, ServerMembershipRevokedError } from "../lib/actorMembershipFence";
 import { decideReadStateDelegation } from "../lib/actorPermissions";
 import { errorClassOf, getCurrentTraceContext, runWithTraceSpan, safeAddTraceEvent } from "../tracing/semanticTrace";
@@ -344,12 +346,14 @@ async function lockReadMutationAdmissionFence(
   if (agentMembership.rows.length !== 1) throw new FencedAuthorizationDeniedError("not_found");
   if (!input.actor) return;
   const agentRows = await tx.execute(sql`
-    SELECT a.creator_type AS "creatorType", a.creator_id AS "creatorId", a.assistant_owner_user_id AS "assistantOwnerUserId"
+    SELECT a.creator_type AS "creatorType", a.creator_id AS "creatorId"
     FROM agents a
     WHERE a.id = ${input.principalId}::uuid
       AND a.server_id = ${input.serverId}::uuid
+      -- A legacy personal assistant row is not found, by an admin either, until P5 (#proj-assistant:#41 P5).
+      AND a.assistant_owner_user_id IS NULL
   `);
-  const agent = agentRows.rows[0] as { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null } | undefined;
+  const agent = agentRows.rows[0] as { creatorType: string | null; creatorId: string | null } | undefined;
   if (!agent) throw new FencedAuthorizationDeniedError("not_found");
   const decision = decideReadStateDelegation({ callerServerRole: actorRole, userId: input.actor.userId, agent });
   if (!decision.allowed) throw new FencedAuthorizationDeniedError("forbidden");
@@ -411,21 +415,7 @@ async function logSequencerLockHolders(): Promise<void> {
   if (nowMs - lastLockHolderSampleAtMs < LOCK_HOLDER_SAMPLE_INTERVAL_MS) return;
   lastLockHolderSampleAtMs = nowMs;
   try {
-    const side = getBoundedAuthDb(1_000);
-    if (!side) return;
-    const result = await side.execute(sql`
-      SELECT w.pid AS "waiterPid", b.pid AS "blockerPid", b.state, b.usename AS "user",
-             b.wait_event_type AS "waitEventType", b.wait_event AS "waitEvent",
-             round(extract(epoch FROM now() - b.xact_start))::int AS "transactionAgeSeconds",
-             left(md5(coalesce(b.query, '')), 16) AS "queryHash"
-      FROM pg_stat_activity w
-      CROSS JOIN LATERAL unnest(pg_blocking_pids(w.pid)) AS bp(pid)
-      JOIN pg_stat_activity b ON b.pid = bp.pid
-      WHERE w.wait_event_type = 'Lock' AND w.pid <> pg_backend_pid()
-      ORDER BY "transactionAgeSeconds" DESC NULLS LAST
-      LIMIT 10
-    `);
-    const edges = result.rows as Array<Record<string, unknown>>;
+    const edges = await readSequencerLockEdges();
     // The front of the chain: blockers not themselves waiting on a lock.
     const roots = [...new Map(edges
       .filter((edge) => edge.waitEventType !== "Lock")
@@ -1690,7 +1680,7 @@ async function captureResidueBoundary(
 /**
  * The latest message seq (with `filter` on messages aliased `m`) of a storage
  * scope (a uuid SQL expression), or NULL when it has none. While the scope
- * takes part in an online move (channel_conversion_online_move_v1) its
+ * takes part in an online move its
  * messages are in two channels, the source (not yet moved) and the canonical
  * channel (moved, and every new one), and so are a thread's (local and
  * canonical thread) and a task conversation's (onlineMoveOtherConversationSql:
@@ -3672,7 +3662,9 @@ export function startReadMutationWorker(input: {
   const clock = input.clock ?? defaultWorkerClock;
   let running = false;
   let compacting = false;
+  const ready = primaryJobReady();
   const runDrain = () => {
+    if (!ready()) return;
     if (running) return;
     running = true;
     const startedAtMs = currentTimeMs();
@@ -3711,6 +3703,7 @@ export function startReadMutationWorker(input: {
       });
   };
   const runCompaction = () => {
+    if (!ready()) return;
     if (compacting) return;
     compacting = true;
     const startedAtMs = currentTimeMs();

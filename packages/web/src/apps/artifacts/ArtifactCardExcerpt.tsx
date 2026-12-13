@@ -111,10 +111,14 @@ function ExcerptBlock({ block }: { block: ArtifactExcerptBlock }) {
  * `excerpt`, #proj-workspace:#217, #220), on home tiles and in messages alike,
  * on the card's own surface, so it reads as the page's start. A tile keeps the
  * same 16:10 frame as a screenshot, so a row of tiles stays even (`fit="frame"`).
- * In a message the height follows the words (`fit="content"`, Kirby, #13472): at
- * least 96 px (four lines; about the smallest preview there is, a phone's tile),
- * at most 192 px (the picture's frame there). CSS alone decides it, so the height
- * is right on first paint and nothing moves. Its first blocks, small,
+ * In a message (`fit="content"`) it sits under the card's title, 12px in from
+ * the frame like the title, with no frame of its own, and its height follows the
+ * words (Kirby, #13472): at most 168 px on a desktop (the words the 192 px picture
+ * frame held, less its padding), and at most four lines (72 px) below the page
+ * shell's 768 px (#proj-mobile:#440: a card in a conversation is there to help
+ * decide whether to open it). CSS alone decides it, so the height is right on
+ * first paint and nothing moves. The caller leaves out the title it would repeat
+ * (excerptWithoutTitle). Its first blocks, small,
  * with their hierarchy (`blocks`), or its plain `text` for a version from before
  * them, or blocks this client can't read: parseArtifactExcerptBlocks is the
  * boundary, and either is agent-made words.
@@ -144,9 +148,12 @@ export function ArtifactCardExcerpt({ text, blocks, fit = "frame", corner, testI
   testId: string;
 }) {
   const drawn = useMemo(() => parseArtifactExcerptBlocks(blocks), [blocks]);
-  const height = fit === "frame" ? "aspect-[16/10]" : "min-h-24 max-h-48";
-  // A fixed frame fills up and always ends in the fade; one that follows its words fades only once they reach its max (index.css).
-  const box = fit === "frame" ? "mask-fade-b-edge h-full" : "mask-fade-b-edge-at-max";
+  const frame = fit === "frame" ? "aspect-[16/10] border-b border-line-hairline bg-layer-card p-3" : "";
+  // A fixed frame fills up and always ends in the fade; one that follows its words fades only once they reach its max
+  // (index.css, `--excerpt-max`): four lines of 18px below 768px.
+  // The mask starts a stacking context, painting the words over the title link's card-wide hit area: they take no
+  // pointer, so a click on them opens the card (as one on the cover does).
+  const box = fit === "frame" ? "pointer-events-none mask-fade-b-edge h-full" : "pointer-events-none mask-fade-b-edge-at-max max-h-(--excerpt-max) [--excerpt-max:168px] max-md:[--excerpt-max:72px]";
   // Beside the corner a word that doesn't fit goes down a line, whole: `break-words` would cut it there, as the line
   // the float shortens counts as the line it overflows. A word longer than the whole line is then cut by the frame.
   // Inline code too (raft-ui InlineCode wraps anywhere).
@@ -159,7 +166,7 @@ export function ArtifactCardExcerpt({ text, blocks, fit = "frame", corner, testI
     <p aria-hidden className={`${box} min-h-0 overflow-clip ${wrap} whitespace-pre-line text-foreground ${BODY_TYPE}`}>{text}</p>
   );
   return (
-    <div className={`flex ${height} w-full flex-col border-b border-line-hairline bg-layer-card p-3`} data-testid={testId}>
+    <div className={`flex ${frame} w-full flex-col`} data-testid={testId}>
       {fit === "frame" ? (
         // One flow for the corner and the words: `overflow: clip` and the mask start no formatting context of their
         // own, so the words' line boxes make room for the float before them; it is outside both, so it is neither cut

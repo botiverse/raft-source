@@ -17,7 +17,8 @@ import {
   workerEventsFrameSchema,
   type WorkerEvent,
 } from "./workerEvents";
-import { capWorkersSnapshotWaiting, safeParseWorkersSnapshot, WORKERS_SNAPSHOT_WAITING_MAX_PER_AGENT, type WorkersSnapshotWaiting } from "./workersSnapshot";
+import { SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_OBSERVED_V1 } from "./workerEvents";
+import { capWorkersSnapshotWaiting, safeParseWorkersSnapshot, serverReadsWorkerObserved, WORKERS_SNAPSHOT_WAITING_MAX_PER_AGENT, type WorkersSnapshotWaiting } from "./workersSnapshot";
 
 const LAUNCH = "worker-w1-5f0c1d2e-0000-4000-8000-000000000001";
 const event = (kind: string, data: Record<string, unknown>, overrides: Record<string, unknown> = {}) => ({
@@ -46,6 +47,8 @@ const EVERY_KIND: Array<[string, Record<string, unknown>]> = [
   ["human_settled", { messageId: "m-1", by: null, how: "expired_24h", waitedMs: 86400000 }],
   ["ended", { reason: "done", note: "PR opened.\nWaiting on @Warden.", handedBack: 0, durationMs: 60000, tokens: { input: 100, output: 50 } }],
   ["ended", { reason: "stopped_by_person", stoppedBy: "alice", handedBack: 2, durationMs: 1 }],
+  ["no_output", { sinceAt: "2026-11-25T09:36:00.000Z", lastActionAt: "2026-11-25T09:59:20.000Z", doing: "tool", tool: "Bash" }],
+  ["no_output", { sinceAt: "2026-11-25T09:36:00.000Z" }],
 ];
 
 test("every kind's event reads with its data", () => {
@@ -100,6 +103,7 @@ test("privacy mode: no rule, no reported text, no tool, no ending note", () => {
   assert.deepEqual(strip("reported", { reportKind: "needs_decision", text: "secret" }), { reportKind: "needs_decision" });
   assert.deepEqual(strip("quiet", { doing: "tool", tool: "Bash", quietSinceAt: "2026-11-25T09:50:00.000Z" }), { doing: "tool", quietSinceAt: "2026-11-25T09:50:00.000Z" });
   assert.deepEqual(strip("active", { doing: "tool", tool: "Bash", quietSinceAt: "2026-11-25T09:50:00.000Z" }), { doing: "tool", quietSinceAt: "2026-11-25T09:50:00.000Z" });
+  assert.deepEqual(strip("no_output", { sinceAt: "2026-11-25T09:36:00.000Z", doing: "tool", tool: "Bash" }), { sinceAt: "2026-11-25T09:36:00.000Z", doing: "tool" });
   // The note is free text for the parent (the Worker is not told it may be public): dropped until the ending-note capability ships.
   assert.deepEqual(strip("ended", { reason: "stopped_by", stoppedBy: "alice", note: "secret note", handedBack: 1, durationMs: 5 }), { reason: "stopped_by", stoppedBy: "alice", handedBack: 1, durationMs: 5 });
 });
@@ -180,7 +184,7 @@ test("the ended record's text, word for word (Sage): finished or stopped with it
   const { formatWorkerDuration } = await import("./agentText/workerCli");
   const record = (input: Partial<Parameters<typeof formatWorkerEndedRecord>[0]>) => formatWorkerEndedRecord({
     worker: "w3", parentHandle: "Sage", reason: "done", stoppedBy: null, durationMs: 47 * 60_000, note: null, handedBack: 0, formatDuration: formatWorkerDuration, ...input,
-  });
+  }).content;
   assert.equal(record({ note: "PR opened, waiting on @Warden." }), "Worker w3 of @Sage finished (ran 47m): PR opened, waiting on @Warden.");
   assert.equal(record({ reason: "expired", handedBack: 1 }), "Worker w3 of @Sage stopped (expired) after 47m: no note · 1 message handed back to @Sage");
   assert.equal(record({ reason: "stopped_by_person", stoppedBy: "alice", note: "Half done.", handedBack: 2, durationMs: 65 * 60_000 }), "Worker w3 of @Sage stopped (stopped by @alice) after 1h5m: Half done. · 2 messages handed back to @Sage");
@@ -203,14 +207,14 @@ test("the record's note: 500 characters as people count them (an emoji is one), 
   const suffix = "… (cut at 500 characters; the full note went to @Sage)";
   // 500 code points of emoji fit (1,000 UTF-16 units): not cut.
   const emoji = "😀".repeat(500);
-  assert.equal(workerEndedRecordNote(emoji, "Sage"), emoji);
+  assert.equal(workerEndedRecordNote(emoji, "Sage").content, emoji);
   // Exactly 500 characters of whole words, then a space: the last word stays.
   const words = `${"abcd ".repeat(99)}wxyz`;
   assert.equal(Array.from(words).length, 499);
-  const cutBeforeSpace = workerEndedRecordNote(`${words}! more words here`, "Sage");
+  const cutBeforeSpace = workerEndedRecordNote(`${words}! more words here`, "Sage").content;
   assert.equal(cutBeforeSpace, `${words}!${suffix}`);
   // A cut through a word drops it.
-  const cutInWord = workerEndedRecordNote(`${words}!longer tail`, "Sage");
+  const cutInWord = workerEndedRecordNote(`${words}!longer tail`, "Sage").content;
   assert.equal(cutInWord, `${"abcd ".repeat(99).trimEnd()}${suffix}`);
 });
 
@@ -262,4 +266,73 @@ test("end_report: a report alone (a daemon start's item after its ended went), s
   assert.equal(parsed.success, true);
   assert.equal(safeParseWorkerEvent({ ...base, kind: "end_report", data: { report: { counts }, reason: "exited" } }).success, false);
   assert.deepEqual(workerEventForPrivacy(parsed.success ? parsed.data : (null as never)).data, { report: { counts } });
+});
+
+// ── What the daemon saw (machine:worker-observed-v1) ──
+
+test("no_output: strict, no target, no Worker text, no duration; `doing` is model or tool only (as quiet's)", () => {
+  const base = { sinceAt: "2026-11-25T09:36:00.000Z", lastActionAt: "2026-11-25T09:59:20.000Z" };
+  assert.equal(safeParseWorkerEvent(event("no_output", { ...base, target: "src/bench.ts" })).success, false, "no target");
+  assert.equal(safeParseWorkerEvent(event("no_output", { ...base, doing: "running npm test" })).success, false, "no Worker text in doing");
+  assert.equal(safeParseWorkerEvent(event("no_output", { ...base, progress: "benchmark" })).success, false, "no progress line");
+  assert.equal(safeParseWorkerEvent(event("no_output", { ...base, noOutputMs: 1_440_000 })).success, false, "no duration: the server dates it");
+  assert.equal(safeParseWorkerEvent(event("no_output", { ...base, tool: "Bash npm test" })).success, false, "a tool's name, never its arguments");
+  assert.equal(safeParseWorkerEvent(event("no_output", { lastActionAt: base.lastActionAt })).success, false, "sinceAt is required");
+});
+
+test("the capability: one name for the rows' new fields, computer and no_output; only a server that says it reads them", () => {
+  assert.equal(SERVER_CAPABILITY_WORKER_OBSERVED_V1, "machine:worker-observed-v1");
+  assert.equal(serverReadsWorkerObserved([SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_OBSERVED_V1]), true);
+  assert.equal(serverReadsWorkerObserved([SERVER_CAPABILITY_WORKER_EVENTS_V1]), false, "an older server");
+  assert.equal(serverReadsWorkerObserved(null), false, "not known yet");
+});
+
+test("the snapshot's observed fields read, every one optional; steps carry a tool's name and a time only, never a target", () => {
+  const observed = {
+    ...row,
+    lastOutputAt: "2026-11-25T10:03:00.000Z",
+    outputKind: "files",
+    cpuPct: 195,
+    rssBytes: 1_400_000_000,
+    steps: [{ tool: "Bash", at: "2026-11-25T10:04:30.000Z" }, { tool: "mcp__raft__send", at: "2026-11-25T10:04:00.000Z" }],
+  };
+  const parsed = safeParseWorkersSnapshot(snapshot([observed], { computer: { cores: 4, load1: 7.8 } }));
+  assert.ok(parsed.success, JSON.stringify(parsed.error?.issues));
+  assert.deepEqual(parsed.data.workers[0], observed, "kept as sent");
+  assert.deepEqual(parsed.data.computer, { cores: 4, load1: 7.8 });
+  // Each alone, and none: an older daemon's row, or a fact not observed.
+  for (const field of ["lastOutputAt", "outputKind", "cpuPct", "rssBytes", "steps"] as const) {
+    assert.ok(safeParseWorkersSnapshot(snapshot([{ ...row, [field]: observed[field] }])).success, field);
+  }
+  assert.ok(safeParseWorkersSnapshot(snapshot([row])).success, "the old row shape");
+  assert.ok(safeParseWorkersSnapshot(snapshot([row], { computer: { cores: 8 } })).success, "no load (Windows)");
+  for (const kind of ["commit", "message", "task"]) assert.ok(safeParseWorkersSnapshot(snapshot([{ ...row, outputKind: kind }])).success, kind);
+  // Strict: a step's target (a path, a command) drops the snapshot whole; so does anything else not named.
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, steps: [{ tool: "Edit", at: "2026-11-25T10:04:30.000Z", target: "src/bench.ts" }] }])).success, false, "steps[].target");
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, steps: [{ tool: "Bash npm test", at: "2026-11-25T10:04:30.000Z" }] }])).success, false, "a step's tool is a name");
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, steps: Array.from({ length: 6 }, () => ({ tool: "Bash", at: "2026-11-25T10:04:30.000Z" })) }])).success, false, "at most 5 steps");
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, outputKind: "progress" }])).success, false, "a progress report is not output");
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, noOutputForMs: 60_000 }])).success, false, "no duration from the daemon: the server works it out");
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, cpuPct: -1 }])).success, false);
+  assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, rssBytes: 1.5 }])).success, false);
+  assert.equal(safeParseWorkersSnapshot(snapshot([row], { computer: { cores: 4, load1: 7.8, workers: 5 } })).success, false, "computer is strict");
+  assert.equal(safeParseWorkersSnapshot(snapshot([row], { computer: { cores: 0 } })).success, false);
+});
+
+test("a row's noOutputAfterMs: the notice's threshold, optional, 0 is off, a whole number of ms up to 24 h", () => {
+  for (const ms of [20 * 60_000, 0, 24 * 3_600_000]) {
+    const parsed = safeParseWorkersSnapshot(snapshot([{ ...row, noOutputAfterMs: ms }]));
+    assert.ok(parsed.success, String(ms));
+    assert.equal(parsed.data.workers[0]?.noOutputAfterMs, ms, "kept as sent");
+  }
+  assert.equal(safeParseWorkersSnapshot(snapshot([row])).data?.workers[0]?.noOutputAfterMs, undefined, "absent: not known");
+  for (const bad of [-1, 1.5, 24 * 3_600_000 + 1, "20m", null]) {
+    assert.equal(safeParseWorkersSnapshot(snapshot([{ ...row, noOutputAfterMs: bad }])).success, false, String(bad));
+  }
+});
+
+test("#40 handed_out's label: a name the CLI and the daemon take; reserved names and id-lookalikes are refused on the wire too (Tenny b5e7e338)", () => {
+  const handedOut = (label: string) => safeParseWorkerEvent(event("handed_out", { object: "#eng:#7", objectKind: "task", label }));
+  assert.ok(handedOut("reviewer").success);
+  for (const label of ["w9", "w1234", "all", "parent", "Reviewer", "two words", "#eng"]) assert.equal(handedOut(label).success, false, label);
 });

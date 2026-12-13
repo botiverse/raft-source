@@ -669,6 +669,155 @@ test("launch gate fail-closes new setup and OAuth while preserving removal and d
   }
 });
 
+test("the /api/im-bridges/slack alias runs the same handlers with the same authority; events, the OAuth callback and other providers are not aliased", async () => {
+  const PREFIXES = ["/api/slack-bridge", "/api/im-bridges/slack"] as const;
+  const calls: string[] = [];
+  const record = (operation: string, authority: { serverId: string; requestingUserId: string }) => {
+    calls.push(`${operation}:${authority.serverId}:${authority.requestingUserId}`);
+    return provisioningResponse("health");
+  };
+  const provisioning: SlackBridgeProvisioningControlPlane = {
+    async load(authority) { return record("load", authority); },
+    async connect(authority) { return record("connect", authority); },
+    async saveChannelPairs(input) { return record(`pairs:${input.pairs[0]?.slackChannelId}`, input); },
+    async removeChannelPairs(input) { return record(`remove:${input.pairs[0]?.expectedBindingEpoch}`, input); },
+    async disconnect(input) { return record(`disconnect:${input.expectedConnectionEpoch}`, input); },
+    async runPreflight(authority) { return record("preflight", authority); },
+    async retryDelivery(authority) { return record(`retry:${authority.bindingEpoch}`, authority); },
+    async replayInbound(authority) { return record(`replay:${authority.bindingEpoch}`, authority); },
+    async enable(authority) { return record("enable", authority); },
+  };
+  const counters = { leases: 0, captures: 0, exchanges: 0, ingress: 0 };
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, slackBridge: runtime({ provisioning, counters }) });
+  try {
+    const seeded = await seedControlPlane();
+    const token = await accessTokenForTest(seeded.owner.id);
+    const [outsider] = await getDb().insert(users).values({
+      email: `slack-route-outsider-${randomUUID()}@raft.test`,
+      name: `slack-outsider-${randomUUID().slice(0, 8)}`,
+      displayName: "Not a member",
+      passwordHash: "not-used",
+      emailVerified: true,
+      profileSetupCompletedAt: new Date(),
+    }).returning();
+    const outsiderToken = await accessTokenForTest(outsider.id);
+    const requests: Array<[string, string, unknown?]> = [
+      ["GET", "/provisioning"],
+      ["POST", "/provisioning/connect"],
+      ["PUT", "/provisioning/channel-pairs", { pairs: [{ raftChannelId: "raft-general", slackChannelId: "C_ROUTE_GENERAL" }] }],
+      ["DELETE", "/provisioning/channel-pairs", {
+        pairs: [{ raftChannelId: "raft-general", slackChannelId: "C_ROUTE_GENERAL", expectedBindingEpoch: 1 }],
+      }],
+      ["POST", "/provisioning/preflight"],
+      ["POST", "/provisioning/enable"],
+      ["POST", "/provisioning/retry-delivery", {
+        bindingId: "11111111-1111-4111-8111-111111111111", bindingEpoch: 7,
+        deliveryId: "22222222-2222-4222-8222-222222222222", expectedProviderAttempts: 3, duplicateRiskAcknowledged: true,
+      }],
+      // Refused by the handler's own validation: the same refusal on both prefixes.
+      ["POST", "/provisioning/retry-delivery", {
+        bindingId: "11111111-1111-4111-8111-111111111111", bindingEpoch: 7,
+        deliveryId: "22222222-2222-4222-8222-222222222222",
+      }],
+      ["POST", "/provisioning/replay-inbound", {
+        bindingId: "11111111-1111-4111-8111-111111111111", bindingEpoch: 7,
+        eventId: "22222222-2222-4222-8222-222222222222",
+      }],
+      ["POST", "/provisioning/disconnect", { expectedConnectionEpoch: 7 }],
+    ];
+    const send = (prefix: string, [method, suffix, body]: [string, string, unknown?], requestHeaders: Record<string, string>) =>
+      fetch(`${app.baseUrl}${prefix}${suffix}`, {
+        method,
+        headers: requestHeaders,
+        ...(body ? { body: JSON.stringify(body) } : {}),
+      }).then(async (response) => ({ status: response.status, body: await response.text() }));
+
+    // The member's requests: each answers the same on both prefixes and makes the same single call with the same
+    // authority (no second call from the alias, no fallback between prefixes).
+    const memberHeaders = headers({ token, serverId: seeded.server.id });
+    const answersBy = new Map<string, Array<{ status: number; body: string }>>();
+    const callsBy = new Map<string, string[]>();
+    for (const prefix of PREFIXES) {
+      calls.length = 0;
+      const answers: Array<{ status: number; body: string }> = [];
+      for (const request of requests) answers.push(await send(prefix, request, memberHeaders));
+      answersBy.set(prefix, answers);
+      callsBy.set(prefix, [...calls]);
+    }
+    assert.deepEqual(answersBy.get(PREFIXES[0])!.map((answer) => answer.status), [200, 200, 200, 200, 200, 200, 200, 400, 200, 200]);
+    assert.deepEqual(answersBy.get(PREFIXES[1]), answersBy.get(PREFIXES[0]));
+    const owner = `${seeded.server.id}:${seeded.owner.id}`;
+    assert.deepEqual(callsBy.get(PREFIXES[0]), [
+      `load:${owner}`, `connect:${owner}`, `pairs:C_ROUTE_GENERAL:${owner}`, `remove:1:${owner}`, `preflight:${owner}`,
+      `enable:${owner}`, `retry:7:${owner}`, `replay:7:${owner}`, `disconnect:7:${owner}`,
+    ]);
+    assert.deepEqual(callsBy.get(PREFIXES[1]), callsBy.get(PREFIXES[0]));
+
+    // Signed out, and signed in but not a member of the server: refused the same way on both prefixes, before the
+    // handler runs.
+    calls.length = 0;
+    for (const requestHeaders of [
+      { "Content-Type": "application/json", "X-Server-Id": seeded.server.id },
+      headers({ token: outsiderToken, serverId: seeded.server.id }),
+    ]) {
+      for (const request of requests) {
+        const [old, alias] = [await send(PREFIXES[0], request, requestHeaders), await send(PREFIXES[1], request, requestHeaders)];
+        assert.ok(old.status === 401 || old.status === 403, `${request[0]} ${request[1]}: ${old.status} ${old.body}`);
+        assert.deepEqual(alias, old, `${request[0]} ${request[1]}`);
+      }
+    }
+    assert.deepEqual(calls, []);
+
+    // OAuth started under the alias still names the registered callback, and its browser binding cookie is scoped
+    // to that path, so the callback at the original path completes it.
+    const start = await fetch(`${app.baseUrl}${PREFIXES[1]}/oauth/start`, {
+      method: "POST",
+      headers: memberHeaders,
+      body: JSON.stringify({ registrationId: seeded.registration.id, serverGrantId: seeded.grant.id, grantEpoch: 1 }),
+    });
+    const startText = await start.text();
+    assert.equal(start.status, 201, startText);
+    const authorizationUrl = new URL((JSON.parse(startText) as { authorizationUrl: string }).authorizationUrl);
+    assert.equal(authorizationUrl.searchParams.get("redirect_uri"), "https://slack-cell.raft.test/api/slack-bridge/oauth/callback");
+    const state = authorizationUrl.searchParams.get("state") ?? "";
+    const [binding] = start.headers.getSetCookie();
+    assert.equal(binding?.split(";")[0], bindingCookie(state));
+    assert.match(binding!, /; Path=\/api\/slack-bridge\/oauth\/callback; /u);
+    const callback = await startingBrowserFetch(
+      `${app.baseUrl}/api/slack-bridge/oauth/callback?state=${encodeURIComponent(state)}&code=provider-code`,
+      { redirect: "manual" },
+    );
+    assert.equal(callback.status, 302, await callback.clone().text());
+    assert.equal(callback.headers.get("location"), "https://app.raft.test/s/slack-route/settings/im-bridges");
+    assert.equal(counters.exchanges, 1);
+
+    // Not aliased: the URLs registered in the Slack app, and any provider other than Slack (Feishu has its
+    // own literal routes, routes/feishuBridge.ts, none of them Slack's oauth/start or provisioning/connect).
+    const ingressBefore = counters.ingress;
+    const notFound: Array<[string, string, Record<string, string>]> = [
+      ["POST", `${PREFIXES[1]}/events`, { "Content-Type": "application/json" }],
+      ["GET", `${PREFIXES[1]}/oauth/callback?state=${encodeURIComponent(state)}&code=provider-code`, {}],
+      ["GET", "/api/im-bridges/teams/provisioning", memberHeaders],
+      ["POST", "/api/im-bridges/feishu/oauth/start", memberHeaders],
+      ["POST", "/api/im-bridges/feishu/provisioning/connect", memberHeaders],
+    ];
+    for (const [method, path, requestHeaders] of notFound) {
+      const response = await fetch(`${app.baseUrl}${path}`, {
+        method,
+        headers: requestHeaders,
+        redirect: "manual",
+        ...(method === "POST" ? { body: "{}" } : {}),
+      });
+      assert.equal(response.status, 404, `${method} ${path}: ${await response.text()}`);
+    }
+    assert.equal(counters.ingress, ingressBefore);
+    assert.equal(counters.exchanges, 1);
+    assert.deepEqual(calls, []);
+  } finally {
+    await app.close();
+  }
+});
+
 test("provisioning rejects malformed pairs and invalid backend projections without advancing authority", async () => {
   let pairCalls = 0;
   const provisioning: SlackBridgeProvisioningControlPlane = {

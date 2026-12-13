@@ -36,8 +36,12 @@ const BASE: AppView = {
   reach: null,
   added: true,
   state: "normal",
+  step: null,
   needsAttention: false,
 };
+
+/** A connected service in one of its reasons (mcpAppStatusReason.ts), with the viewer's step. */
+const NOTION: AppView = { ...BASE, id: "notion", kind: "connectedService", name: "Notion", logoSeed: "notion", description: "Search and edit your team's pages.", publisherName: "Notion", listedByRaft: true, needsAttention: true };
 
 type CardFixture = readonly [state: string, app: AppView, props?: Pick<AppCardProps, "variant" | "creatorName"> & { member?: boolean }];
 
@@ -57,9 +61,17 @@ export const APP_CARD_STATES: readonly CardFixture[] = [
     publisherName: "Customer Relationship and Revenue Operations Software Incorporated",
     reach: "10_plus",
   }],
-  ["updateNeedsApproval", { ...BASE, id: "figma", name: "Figma", logoSeed: "figma", description: "Read files and comments, and post design updates.", publisherName: "Figma", state: "updateNeedsApproval", needsAttention: true }],
-  ["signInExpired", { ...BASE, id: "notion", kind: "connectedService", name: "Notion", logoSeed: "notion", description: "Search and edit your team's pages.", publisherName: "Notion", listedByRaft: true, state: "signInExpired", needsAttention: true }],
-  ["cannotConnect", { ...BASE, id: "wiki", kind: "connectedService", name: "Team wiki", logoSeed: "wiki", description: null, origin: "internal", publisherName: null, state: "cannotConnect", needsAttention: true }],
+  ["updateNeedsApproval", { ...BASE, id: "figma", name: "Figma", logoSeed: "figma", description: "Read files and comments, and post design updates.", publisherName: "Figma", state: "updateNeedsApproval", step: "review", needsAttention: true }],
+  // #wg-apps-ux:#51: each reason as an App manager reads it (its step), then as a member (text only: members act from
+  // the App's details).
+  ["sign_in_expired", { ...NOTION, state: "sign_in_expired", step: "signInAgain" }],
+  ["needs_sign_in", { ...NOTION, state: "needs_sign_in", step: "signIn" }],
+  ["needs_api_key", { ...NOTION, id: "docs", name: "Docs", logoSeed: "docs", description: "The team's docs search.", origin: "url", publisherName: null, listedByRaft: false, state: "needs_api_key", step: "addKey" }],
+  ["unreachable", { ...NOTION, id: "wiki", name: "Team wiki", logoSeed: "wiki", description: null, origin: "url", publisherName: null, listedByRaft: false, state: "unreachable" }],
+  ["disabled", { ...NOTION, id: "calendar", name: "Calendar Helper", logoSeed: "calendar", description: "Posts calendar cards in chat.", state: "disabled" }],
+  // #wg-apps-ux:#58 mcp-13: a member's card says who fixes it ("· Waiting for an admin to sign in again").
+  ["sign_in_expired.member", { ...NOTION, state: "sign_in_expired" }, { member: true }],
+  ["needs_sign_in.member", { ...NOTION, id: "notion-member", state: "needs_sign_in" }, { member: true }],
   ["discover-add", { ...BASE, id: "sentry", name: "Sentry", logoSeed: "sentry", description: "See errors and releases, and triage issues.", publisherName: "Sentry", reach: "100_plus", added: false }, { variant: "discover" }],
   ["discover-added", { ...BASE, reach: "100_plus", added: true }, { variant: "discover" }],
 ];

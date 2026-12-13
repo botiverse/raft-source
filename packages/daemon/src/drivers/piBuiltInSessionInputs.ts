@@ -127,3 +127,27 @@ export function createPiRuntimeSettingsManager(workingDirectory: string, agentDi
     },
   });
 }
+
+/**
+ * Settings for Pi model detection (#proj-runtime:#141 / cs36): reads ONLY the
+ * host agent dir's global `settings.json` with `BUILTIN_DROPPED_SETTINGS_KEYS`
+ * (`packages`, `extensions`, `npmCommand`) stripped and `projectTrusted: false`,
+ * and ignores any project `.pi/settings.json` completely. Already-installed
+ * host extensions are resolved separately via `DefaultPackageManager.resolve`
+ * with `onMissing: () => "skip"` and supplied via `additionalExtensionPaths`,
+ * so `createAgentSessionServices()` can never trigger `npm install`/`git clone`
+ * or scan workspace/ancestor `.pi`/`.agents` resources during model discovery.
+ */
+export function createPiModelDetectionSettingsManager(workingDirectory: string, agentDir: string): SettingsManager {
+  void workingDirectory;
+  const globalText = readBuiltInSettingsText(path.join(agentDir, "settings.json"));
+  return SettingsManager.fromStorage({
+    withLock(scope, fn) {
+      if (scope === "global") {
+        fn(globalText);
+        return;
+      }
+      fn(undefined);
+    },
+  }, { projectTrusted: false });
+}

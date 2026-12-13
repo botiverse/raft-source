@@ -306,14 +306,6 @@
   {
     "path": "src/components/task/LegacyTaskPanel.tsx",
     "rule": "formatjs/no-literal-string-in-jsx",
-    "source": "#",
-    "count": 1,
-    "classification": "protocol",
-    "reason": "Protocol # channel-ref prefix before the LegacyTaskPanel title channel name."
-  },
-  {
-    "path": "src/components/task/LegacyTaskPanel.tsx",
-    "rule": "formatjs/no-literal-string-in-jsx",
     "source": "`@${task.claimedByName}`",
     "count": 1,
     "classification": "protocol",
@@ -323,17 +315,9 @@
     "path": "src/components/task/TaskCard.tsx",
     "rule": "formatjs/no-literal-string-in-jsx",
     "source": "#",
-    "count": 2,
-    "classification": "protocol",
-    "reason": "Protocol # prefix before channel names and task numbers on TaskCard."
-  },
-  {
-    "path": "src/components/task/TasksPanel.tsx",
-    "rule": "formatjs/no-literal-string-in-object",
-    "source": "`#${channel.name}`",
     "count": 1,
     "classification": "protocol",
-    "reason": "Channel filter option labels use #channelName protocol form."
+    "reason": "Protocol # prefix before task numbers on TaskCard."
   },
   {
     "path": "src/components/ui/cards/QuotedMessageCard.tsx",
@@ -358,14 +342,6 @@
     "count": 1,
     "classification": "code_example",
     "reason": "Example well-known agent-manifest URL placeholder."
-  },
-  {
-    "path": "src/features/apps/IntegrationsSection.tsx",
-    "rule": "formatjs/no-literal-string-in-jsx",
-    "source": "placeholder=\"https://example.com/login/callback\"",
-    "count": 1,
-    "classification": "code_example",
-    "reason": "Example OAuth login-callback URL placeholder."
   },
   {
     "path": "src/features/settings/administration/OnboardingAgentSection.tsx",

@@ -1,9 +1,10 @@
 // `raft worker` output: the shared texts (agentText/workerCli.ts and
 // workers.ts, verbatim from the reviewed page) registered as AX surfaces.
-import type { WorkerDelegateRow, WorkerListRow, WorkerReportKind, WorkerRunsOn, WorkerRuntimeRow, WorkerSharingSource, WorkerUndelegateRow } from "@botiverse/raft-shared/src/agentText/workerCli";
+import type { WorkerBroadcastRow, WorkerDelegateRow, WorkerListComputer, WorkerListRow, WorkerReportKind, WorkerRunsOn, WorkerRuntimeRow, WorkerSharingSource, WorkerUndelegateRow } from "@botiverse/raft-shared/src/agentText/workerCli";
 import type { WorkerHandBackRead } from "@botiverse/raft-shared/src/agentText/workers";
 import {
   formatWorkerAlsoGranted,
+  formatWorkerBroadcast,
   formatWorkerDelegated as sharedDelegated,
   formatWorkerEndedHolding,
   formatWorkerGaveBack as sharedGaveBack,
@@ -18,9 +19,12 @@ import {
   formatWorkerReported as sharedReported,
   formatWorkerSent as sharedSent,
   formatWorkerStarted as sharedStarted,
+  formatWorkerStartsIn,
+  formatWorkerLabelIgnored as sharedLabelIgnored,
   NO_WORKERS,
   noWorkerHoldsText,
   WORKER_RUNTIMES_DAEMON_TOO_OLD,
+  WORKER_NO_OUTPUT_AFTER_IGNORED,
 } from "@botiverse/raft-shared/src/agentText/workerCli";
 import { formatWorkerStopResult } from "@botiverse/raft-shared/src/agentText/workers";
 import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -28,9 +32,9 @@ import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface
 import { axSurface } from "../../core/renderer";
 
 export const formatWorkerStarted = axSurface(
-  "`raft worker start` success: the object is with the new Worker now, on this runtime and model, and its messages go to it; a task's thread it was asked in stays with the caller, and which other Workers share that thread; the conversations it may also post in (--also).",
-  (object: string, worker: string, sourceThread?: string | null, runsOn?: WorkerRunsOn | null, sharedWith?: readonly WorkerSharingSource[] | null, also?: readonly string[]): string =>
-    `${sharedStarted(object, worker, sourceThread, runsOn, sharedWith)}${also?.length ? ` ${formatWorkerAlsoGranted(also)}` : ""}`,
+  "`raft worker start` success: the object is with the new Worker now, on this runtime and model, and its messages go to it; a task's thread it was asked in stays with the caller, and which other Workers share that thread; the conversations it may also post in (--also); the directory it starts in (--cwd).",
+  (object: string, worker: string, sourceThread?: string | null, runsOn?: WorkerRunsOn | null, sharedWith?: readonly WorkerSharingSource[] | null, also?: readonly string[] | null, cwd?: string | null, cwdNoCommit?: boolean, label?: string | null): string =>
+    `${sharedStarted(object, worker, sourceThread, runsOn, sharedWith, label)}${also?.length ? ` ${formatWorkerAlsoGranted(also)}` : ""}${cwd ? ` ${formatWorkerStartsIn(cwd, cwdNoCommit === true)}` : ""}`,
   {
     examples: [
       { title: "task conversation", args: ["#eng:#7", "w1", "#eng:aaaa1111", { runtime: "claude", model: "claude-opus-5-5", sameAsYours: true }] },
@@ -38,20 +42,37 @@ export const formatWorkerStarted = axSurface(
       { title: "thread", args: ["#eng:bbbb2222", "w1"] },
       { title: "another model and effort", args: ["#eng:bbbb2222", "w1", null, { runtime: "claude", model: "claude-sonnet-5-5", effort: "low" }] },
       { title: "may also post elsewhere (--also)", args: ["#eng:bbbb2222", "w1", null, null, null, ["#eng", "#ops:5be3e1aa"]] },
+      { title: "in another directory (--cwd)", args: ["#eng:#7", "w1", "#eng:aaaa1111", { runtime: "claude", model: "claude-opus-5-5", sameAsYours: true }, null, null, "/home/alice/work/wt-migration"] },
+      { title: "with a name (--name)", args: ["#eng:#7", "w3", null, null, null, null, null, false, "reviewer"] },
+      { title: "in another directory on Codex Auto (--cwd): it cannot commit there", args: ["#eng:#7", "w1", null, { runtime: "codex", model: "gpt-5.5" }, null, null, "/home/alice/work/wt-migration", true] },
     ],
   },
 );
 
 export const formatWorkerStartedWithoutConversation = axSurface(
-  "`raft worker start` without a target (#22) success: the new Worker runs its brief, on this runtime and model, and holds no conversation until it is handed one (the command); the conversations it may also post in (--also).",
-  (worker: string, runsOn?: WorkerRunsOn | null, also?: readonly string[]): string =>
-    `${sharedStartedEmpty(worker, runsOn)}${also?.length ? ` ${formatWorkerAlsoGranted(also)}` : ""}`,
+  "`raft worker start` without a target (#22) success: the new Worker runs its brief, on this runtime and model, and holds no conversation until it is handed one (the command); the conversations it may also post in (--also); the directory it starts in (--cwd).",
+  (worker: string, runsOn?: WorkerRunsOn | null, also?: readonly string[] | null, cwd?: string | null, cwdNoCommit?: boolean, label?: string | null): string =>
+    `${sharedStartedEmpty(worker, runsOn, label)}${also?.length ? ` ${formatWorkerAlsoGranted(also)}` : ""}${cwd ? ` ${formatWorkerStartsIn(cwd, cwdNoCommit === true)}` : ""}`,
   {
     examples: [
       { title: "no conversation", args: ["w1", { runtime: "claude", model: "claude-opus-5-5", sameAsYours: true }] },
       { title: "with --also", args: ["w1", null, ["#announcements"]] },
+      { title: "with --cwd", args: ["w1", null, null, "/home/alice/work/wt-migration"] },
+      { title: "with --name", args: ["w3", null, null, null, false, "reviewer"] },
     ],
   },
+);
+
+export const formatWorkerNoOutputAfterIgnored = axSurface(
+  "`raft worker start --no-output-after` against an older daemon, which did not say it back: the Worker runs, and no notice of a stretch without output will come.",
+  (): string => WORKER_NO_OUTPUT_AFTER_IGNORED,
+  { examples: [{ title: "an older daemon", args: [] }] },
+);
+
+export const formatWorkerLabelIgnored = axSurface(
+  "`raft worker start --name` against an older daemon, which did not say it back: the Worker runs without the name; use its id.",
+  (worker: string): string => sharedLabelIgnored(worker),
+  { examples: [{ title: "an older daemon", args: ["w3"] }] },
 );
 
 export const formatWorkerDelegateAnswer = axSurface(
@@ -91,8 +112,8 @@ export const formatWorkerUndelegateAnswer = axSurface(
 );
 
 export const formatWorkerListing = axSurface(
-  "`raft worker list`: one line per Worker (object, what it is doing, for how long, its rule, whom it waits for, the app items it follows, its latest progress line), or that there is none.",
-  (rows: readonly WorkerListRow[], filter: string | null): string => (rows.length > 0 ? formatWorkerList(rows).join("\n") : filter ? noWorkerHoldsText(filter) : NO_WORKERS),
+  "`raft worker list`: one line per Worker (object, what it is doing, for how long, what the daemon saw it do: its last output, its last action, CPU and memory; its rule, whom it waits for, the app items it follows, its latest progress line), or that there is none. Filtered to one Worker: its last steps and the Computer's load on lines under it.",
+  (rows: readonly WorkerListRow[], filter: string | null, detail?: { computer?: WorkerListComputer | null } | null): string => (rows.length > 0 ? formatWorkerList(rows, detail).join("\n") : filter ? noWorkerHoldsText(filter) : NO_WORKERS),
   {
     examples: [
       {
@@ -120,6 +141,35 @@ export const formatWorkerListing = axSurface(
           { object: "#eng:#7, #ops:5be3e1aa", worker: "w1", doing: "drafting the migration plan", forMs: 32 * 60_000 },
           { object: "no conversation", worker: "w2", doing: "running the benchmark", forMs: 7 * 60_000 },
         ], null],
+      },
+      {
+        title: "what the daemon saw",
+        args: [[
+          { object: "#eng:#7", worker: "w3", doing: "running npm test", forMs: 151 * 60_000, observed: { turn: true, lastOutputAgeMs: 24 * 60_000, outputKind: "files", lastActionAgeMs: 40_000, tool: "Bash", cpuPct: 95, rssBytes: Math.round(1.4 * 1024 ** 3) } },
+          { object: "#ops:5be3e1aa", worker: "w4", doing: "running git status", forMs: 9 * 60_000, observed: { turn: true, lastOutputAgeMs: 30_000, outputKind: "commit", unread: ["big-repo"], lastActionAgeMs: 5_000, tool: "Bash" } },
+          { object: "#eng:#9", worker: "w5", doing: "reading the spec", forMs: 31 * 60_000, observed: { turn: true, noOutputThisTurn: true, lastActionAgeMs: 75_000, tool: "Read" } },
+        ], null],
+      },
+      {
+        title: "filtered to one Worker: its last steps and the Computer",
+        args: [[
+          {
+            object: "#eng:#7",
+            worker: "w3",
+            doing: "running npm test",
+            forMs: 151 * 60_000,
+            observed: {
+              turn: true,
+              lastOutputAgeMs: 24 * 60_000,
+              outputKind: "files",
+              lastActionAgeMs: 40_000,
+              tool: "Bash",
+              cpuPct: 95,
+              rssBytes: Math.round(1.4 * 1024 ** 3),
+              steps: [{ tool: "Bash", target: "npm test" }, { tool: "Edit", target: "src/bench.ts" }, { tool: "Bash", target: "npm test" }, { tool: "Bash", target: "npm test" }, { tool: "Read", target: "src/bench.ts" }],
+            },
+          },
+        ], "w3", { computer: { cores: 4, load1: 7.8, workers: 5 } }],
       },
       { title: "none", args: [[], null] },
       { title: "none holds it", args: [[], "#eng:#7"] },
@@ -172,6 +222,28 @@ export const formatWorkerSent = axSurface(
   // `object` null (#22): the Worker holds no conversation.
   (worker: string, object: string | null, landed?: "into_turn" | "now" | "after_turn" | "interrupted"): string => (object ? sharedSent(worker, object, landed) : formatWorkerSentWithoutConversation(worker, landed)),
   { examples: [{ title: "into its turn", args: ["w1", "#eng:#7", "into_turn"] }, { title: "after its turn", args: ["w1", "#eng:#7", "after_turn"] }, { title: "interrupted", args: ["w1", "#eng:#7", "interrupted"] }, { title: "a Worker with no conversation", args: ["w1", null, "now"] }] },
+);
+
+export const formatWorkerBroadcastAnswer = axSurface(
+  "`raft worker send --all / --to` (#37): how many of the Workers it reached and that no reply is expected; one row per Worker in the order named, in the single send's words (into its turn, starts now, queued), or not sent (no such Worker of yours runs, it is ending); then, when some were not sent, where to see which Workers run.",
+  (rows: readonly WorkerBroadcastRow[]): string => formatWorkerBroadcast(rows),
+  {
+    examples: [
+      {
+        title: "some not sent",
+        args: [[
+          { to: "w3", worker: "w3", object: "#eng:#7", landed: "into_turn" },
+          { to: "#eng:#9", worker: "w5", object: "#eng:#9", landed: "now" },
+          { to: "w9", worker: "w9", object: "#eng:#12", landed: "after_turn" },
+          { to: "w12", worker: "w12", landed: "now" },
+          { to: "w11", refused: "no_worker" },
+          { to: "#eng:#4", refused: "no_worker" },
+          { to: "w14", worker: "w14", object: "#eng:#3", refused: "ending" },
+        ]],
+      },
+      { title: "every one sent", args: [[{ to: "w1", worker: "w1", object: "#eng:#7", landed: "now" }, { to: "w2", worker: "w2", object: "#ops:5be3e1aa", landed: "after_turn" }]] },
+    ],
+  },
 );
 
 export const formatWorkerStopped = axSurface(

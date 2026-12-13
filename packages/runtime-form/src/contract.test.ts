@@ -299,13 +299,13 @@ test("hand-written batch 3a samples are byte-locked (change them only with a cli
 const V3_FORMS = [
   "builtin.form.v3.json", "builtin.form.saved-connections.v3.json", "builtin.edit.connection-unavailable.v3.json",
   "codex.form.v3.json", "codex.edit.v3.json", "grok.form.v3.json", "claude.form.v3.json", "claude.edit.v3.json",
-  "copilot.edit.v3.json", "kimi-sdk.form.v3.json", "kimi-sdk.edit.v3.json", "pi.form.v3.json", "pi.edit.v3.json",
+  "copilot.edit.v3.json", "kimi-sdk.form.v3.json", "kimi-sdk.edit.v3.json", "pi.form.v3.json", "pi.edit.v3.json", "pi-sdk.edit.v3.json",
   "antigravity.edit.v3.json",
 ];
 const V3_SOURCES = [
   "builtin.option-source.provider.saved-connections.v3.json", "codex.option-source.reasoning-effort.v3.json",
   "claude.option-source.reasoning-effort.v3.json", "kimi-sdk.option-source.reasoning-effort.v3.json",
-  "pi.option-source.reasoning-effort.v3.json", "pi.option-source.provider-reasoning-effort.v3.json",
+  "pi.option-source.reasoning-effort.v3.json", "pi-sdk.option-source.provider-reasoning-effort.v3.json",
   "antigravity.option-source.reasoning-effort.v3.json", "codex.option-source.speed.v3.json",
 ];
 

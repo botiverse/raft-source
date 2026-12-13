@@ -5,6 +5,7 @@ import {
   type AgentInboxAppItem,
   type MachineToServerMessage,
   type ReminderJob,
+  type ReminderUnseenFire,
   type ServerToMachineMessage,
   type TraceContext,
   type Tracer,
@@ -130,6 +131,14 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
   };
   const clock = options.clock ?? systemClock;
   const pendingSnapshotRequests = new Set<string>();
+  /**
+   * Agents this Computer is moving away (between the move's stop and its
+   * end): the Server still names this Computer as theirs until the cutover,
+   * so its pushes (an upsert, the arm watchdog's re-push, a connect-time
+   * snapshot) would arm their reminders here again. Those are ignored until
+   * the move ends.
+   */
+  const departingOwners = new Set<string>();
   type OccurrencePhase =
     | "fired"
     | "app_item_materialized"
@@ -343,8 +352,8 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
     },
   });
 
-  const requestSnapshotOnce = (agentId: string, reason: "unsynchronized_upsert" | "agent_start") => {
-    if (cache.isSynchronized(agentId) || pendingSnapshotRequests.has(agentId)) return false;
+  const requestSnapshotOnce = (agentId: string, reason: "unsynchronized_upsert" | "agent_start" | "owner_stayed") => {
+    if (departingOwners.has(agentId) || cache.isSynchronized(agentId) || pendingSnapshotRequests.has(agentId)) return false;
     pendingSnapshotRequests.add(agentId);
     options.send({ type: "reminder.snapshot.request", agentId });
     trace("daemon.app_source.snapshot_request", {
@@ -524,6 +533,45 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
     }
   }
 
+  /**
+   * #triage:#778: accepted fires the agent has not acknowledged, re-sent in its
+   * snapshot. One this Computer already holds (its Inbox item, or a receipt
+   * still retrying or waiting for the read) is skipped, so a reconnect never
+   * makes a second item or an extra wake; any other becomes an accepted fire
+   * here and takes the ordinary present-and-retry path.
+   */
+  function presentUnseenFires(agentId: string, fires: readonly ReminderUnseenFire[]): void {
+    if (fires.length === 0) return;
+    const inbox = options.getInbox(agentId);
+    const held = new Set(inbox.list().map((item) => item.itemId));
+    // Acked here but not yet on the Server: a daemon before
+    // reminder-server-ack@1 acked only locally, and its backfill runs at the
+    // agent's start, after this snapshot. This store's record is the answer.
+    const acked = new Set(inbox.listAcknowledgedSources().map((entry) => entry.itemId));
+    for (const fire of fires) {
+      const job = fire.job;
+      const attrs = reminderTraceAttrs({ ownerAgentId: agentId, reminderId: job.reminderId, version: job.version });
+      if (job.ownerAgentId !== agentId) {
+        trace("daemon.app_source.receive", { ...attrs, message_type: "reminder.snapshot", outcome: "unseen_fire_owner_mismatch" }, "error");
+        continue;
+      }
+      const itemId = reminderItemId({ kind: "reminder", id: job.reminderId, revision: String(job.version) });
+      if (itemId !== null && held.has(itemId)) {
+        trace("daemon.app_source.receive", { ...attrs, message_type: "reminder.snapshot", outcome: "unseen_fire_item_present" });
+        continue;
+      }
+      if (itemId !== null && acked.has(itemId)) {
+        trace("daemon.app_source.receive", { ...attrs, message_type: "reminder.snapshot", outcome: "unseen_fire_acked_locally" });
+        continue;
+      }
+      const outcome = cache.adoptUnseenFire(job, { firedAt: fire.firedAt, catchup: fire.catchup });
+      trace("daemon.app_source.receive", { ...attrs, message_type: "reminder.snapshot", outcome: `unseen_fire_${outcome}` }, outcome === "persist_failed" ? "error" : "ok");
+      if (outcome === "adopted") {
+        logger.info(`[Daemon] Reminder ${job.reminderId} v${job.version} accepted but unseen: presenting it here (agent=${agentId})`);
+      }
+    }
+  }
+
   async function presentFire(job: ReminderJob, context: ReminderFireContext, fireOutcome: FireOutcome) {
     logger.info(`[Daemon] Reminder ${job.reminderId} fired locally (agent=${job.ownerAgentId})`);
     const inbox = options.getInbox(job.ownerAgentId);
@@ -608,6 +656,42 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
     };
   }
 
+  /** The agent left this Computer: drop its schedule and every fire still retrying here (ReminderCache.forgetOwner). */
+  const forgetOwner = (agentId: string, reason: "moving_away" | "deleted" | "migrated") => {
+    pendingSnapshotRequests.delete(agentId);
+    const dropped = cache.forgetOwner(agentId);
+    for (const requestId of dropped.requestIds) fireRequestTraces.delete(requestId);
+    for (const [key, occurrence] of [...occurrencesByDue]) {
+      if (occurrence.ownerAgentId !== agentId) continue;
+      if (occurrence.alertTimer !== null) clock.clearTimeout(occurrence.alertTimer);
+      occurrencesByDue.delete(key);
+    }
+    logger.info(
+      `[Reminder] agent ${agentId} left this Computer (${reason}): ${dropped.schedules} schedule(s) and ${dropped.receipts} pending fire(s) dropped`,
+    );
+    trace("daemon.app_source.owner_departed", {
+      ...appSnapshotTraceAttrs({ appId: "system.reminder", ownerAgentId: agentId, snapshotKind: "reminder" }),
+      outcome: "dropped",
+      reason,
+      schedules_dropped: dropped.schedules,
+      receipts_dropped: dropped.receipts,
+    });
+  };
+
+  /** True (and traced) when a Server push for an agent that is moving away is ignored. */
+  const ignoredForDepartingOwner = (
+    message: Extract<ReminderServerMessage, { type: "reminder.upsert" | "reminder.snapshot" }>,
+  ): boolean => {
+    if (!departingOwners.has(message.agentId)) return false;
+    pendingSnapshotRequests.delete(message.agentId);
+    trace("daemon.app_source.receive", {
+      ...appSnapshotTraceAttrs({ appId: "system.reminder", ownerAgentId: message.agentId, snapshotKind: "reminder" }),
+      message_type: message.type,
+      outcome: "owner_moving_away",
+    });
+    return true;
+  };
+
   return {
     bindStorageProvider(storageForAgent: (agentId: string) => ScopedAppStorage) {
       cache.bindStorageProvider(storageForAgent);
@@ -643,6 +727,7 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
             );
             return true;
           }
+          if (ignoredForDepartingOwner(message)) return true;
           const outcome = cache.upsert(message.reminder);
           if (outcome === "applied" || outcome === "stale") {
             requestSnapshotOnce(message.agentId, "unsynchronized_upsert");
@@ -685,6 +770,7 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
           return true;
         case "reminder.snapshot":
           void REMINDER_OWNER_FENCE_KINDS[message.type];
+          if (ignoredForDepartingOwner(message)) return true;
           pendingSnapshotRequests.delete(message.agentId);
           logger.info(`[Daemon] Reminder snapshot for agent ${message.agentId}: ${message.reminders.length} entries`);
           const ownedReminders: ReminderJob[] = [];
@@ -708,6 +794,7 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
             );
           }
           const outcomes = cache.snapshot(message.agentId, ownedReminders);
+          presentUnseenFires(message.agentId, message.unseenFires ?? []);
           if (ownedReminders.length === 0) {
             trace("daemon.app_source.receive", {
               ...appSnapshotTraceAttrs({
@@ -829,10 +916,51 @@ export function createReminderRuntime(options: ReminderRuntimeOptions) {
     replayPendingReceipts() {
       cache.replayPendingFireReceipts();
     },
+    /** The agent's Working -> Idle edge: retry its unwoken accepted fires now, not at the end of their backoff. */
+    onAgentWakeable(agentId: string) {
+      cache.retryAgentWakeNow(agentId);
+    },
+    /**
+     * agent:stop: an owner stop, a delete or a move ends the retries to wake
+     * the agent (a lifecycle stop doesn't). A delete or a move also takes the
+     * agent off this Computer: its schedule goes too (forgetOwner).
+     */
+    onAgentStopped(agentId: string, reason: unknown) {
+      if (reason === "owner_stop" || reason === "deleted" || reason === "migrated") {
+        cache.endAgentWakeRetries(agentId, reason);
+      }
+      if (reason === "deleted" || reason === "migrated") forgetOwner(agentId, reason);
+    },
+    /**
+     * The agent-migration transport stopped this agent to move it to another
+     * Computer: its reminders stop here at once, and the Server's pushes for
+     * it are ignored until onAgentMoveEnded.
+     */
+    onAgentMovingAway(agentId: string) {
+      departingOwners.add(agentId);
+      forgetOwner(agentId, "moving_away");
+    },
+    /**
+     * The move of an agent away from this Computer ended. `staysHere` (the
+     * move was cancelled or failed, or the agent started here again): its
+     * reminders are asked for again, as on a first sync. Otherwise (the
+     * cutover wait ran out: it moved) nothing is asked; a push from the
+     * Server, which names the agent's Computer, still arms them here if the
+     * move did not happen after all.
+     */
+    onAgentMoveEnded(agentId: string, staysHere: boolean) {
+      if (!departingOwners.delete(agentId)) return;
+      trace("daemon.app_source.owner_departed", {
+        ...appSnapshotTraceAttrs({ appId: "system.reminder", ownerAgentId: agentId, snapshotKind: "reminder" }),
+        outcome: staysHere ? "stayed" : "move_ended",
+      });
+      if (staysHere) requestSnapshotOnce(agentId, "owner_stayed");
+    },
     onConnect() {
       pendingSnapshotRequests.clear();
     },
     requestSnapshot(agentId: string) {
+      if (departingOwners.has(agentId)) return;
       pendingSnapshotRequests.add(agentId);
       options.send({ type: "reminder.snapshot.request", agentId });
     },

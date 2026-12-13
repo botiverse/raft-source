@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { seedPlaywrightScenario } from "../test/seedPlaywrightScenario";
 import { getDb } from "../db/index";
-import { announcements, users, serverMembers } from "./schema";
+import { announcementAuditEvents, announcements, users, serverMembers } from "./schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 
@@ -193,6 +193,8 @@ test("Playwright seed explicitly grandfathers post-migration fixtures past setup
   );
   assert.equal(undismissedActive.announcements[0]?.title, seed.announcement.title);
 
+  // announcement_audit_events.announcement_id is RESTRICT (production never deletes one): its records go first.
+  await db.delete(announcementAuditEvents).where(eq(announcementAuditEvents.announcementId, seed.announcement.id));
   await db.delete(announcements).where(eq(announcements.id, seed.announcement.id));
   const noAnnouncementResponse = await fetch(`${app.baseUrl}/api/announcements/active`, {
     headers: { Authorization: `Bearer ${extraHumanLogin.accessToken}` },

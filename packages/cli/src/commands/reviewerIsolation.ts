@@ -1,4 +1,5 @@
 import { cliError } from "../core/errors";
+import { outside, outsideOneLine } from "../core/outsideText";
 
 export const REVIEWER_ISOLATION_ENV = "RAFT_REVIEWER_ISOLATION";
 
@@ -24,6 +25,7 @@ export function reviewerIsolationEnabled(
   if (raw === "0" || raw === "false") return false;
   throw cliError(
     "INVALID_ARG",
-    `${REVIEWER_ISOLATION_ENV} must be one of: 1, true, 0, false; got ${env[REVIEWER_ISOLATION_ENV]}`,
+    // An env value never passed the one-line check of core/command.ts.
+    outside`${REVIEWER_ISOLATION_ENV} must be one of: 1, true, 0, false; got ${outsideOneLine(env[REVIEWER_ISOLATION_ENV] ?? "")}`,
   );
 }

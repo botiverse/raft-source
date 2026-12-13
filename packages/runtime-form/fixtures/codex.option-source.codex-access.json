@@ -8,7 +8,7 @@
   "options": [
     {
       "value": "full",
-      "label": "All Access (default)"
+      "label": "Full access (default)"
     },
     {
       "value": "auto",

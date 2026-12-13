@@ -1,24 +1,26 @@
-// Raft voice calls (#wg-runtime-form:#22): the one call this tab is on, for
-// the call window (AgentVoiceCallWindow, mounted once at the app root). A Call
-// button asks for a call; while one is on, the ask only brings its window
-// forward. The room (@holtjs/live-client, loaded on the first call) lives
-// beside the store, never in it.
+// Agent voice calls (experimental Codex Realtime WebRTC, #oar-raft:#97): the
+// one call this tab is on, for the call window (AgentVoiceCallWindow, mounted
+// once at the app root). A Call button asks for a call; while one is on, the
+// ask only brings its window forward. The WebRTC session handle lives beside
+// the store, never in it.
 //
-// starting (POST …/voice/calls) → connecting (joining the room) → live ⇄
-// reconnecting → ended (how long it lasted, and why: the person left, the
-// server closed it, the line was lost); or failed, with why. Hanging up before
-// the call is live just closes the window. The server hears the hang-up once,
-// unless it closed the room itself.
+// starting (POST …/codex-realtime/calls) → connecting → live ⇄ reconnecting →
+// ended (how long it lasted, and why: the person left, the server closed it,
+// the line was lost); or failed, with why. Hanging up before the call is live
+// just closes the window. The server hears the stop once, unless it closed the
+// session itself.
 import { create } from "zustand";
-import type { DataMessage, EndReason, LiveRoom, MicBlocked } from "@holtjs/live-client";
 import type { AgentVoiceCallId } from "@botiverse/raft-shared";
+import type { AgentVoiceCallProblem, EndReason, MicBlocked } from "./agentVoiceCallClient";
 import {
-  hangUpAgentVoiceCall,
-  renewAgentVoiceCallToken,
-  startAgentVoiceCall,
-  startProblemOf,
-} from "./agentVoiceCallClient";
-import type { AgentVoiceCallProblem } from "./agentVoiceCallClient";
+  CodexRealtimeMicError,
+  codexRealtimeProblemOf,
+  connectCodexRealtimeWebrtc,
+  stopCodexRealtimeCall,
+} from "./codexRealtimeCallClient";
+import type { CodexRealtimeSessionHandle } from "./codexRealtimeCallClient";
+
+export type AgentVoiceCallTransport = "codex_realtime";
 
 export type AgentVoiceCallPhase = "starting" | "connecting" | "live" | "reconnecting" | "ended" | "failed";
 
@@ -28,8 +30,10 @@ export type AgentVoiceCallee = { id: string; name: string; avatarUrl: string | n
 export type AgentVoiceCaption = { id: string; mine: boolean; text: string; final: boolean };
 
 export type AgentVoiceCall = {
-  /** Server-minted call id once placed; used for post-call feedback (#wg-call:#6). */
+  /** Optional call id for UI fixtures / future post-call feedback. */
   callId?: AgentVoiceCallId | null;
+  /** Transport backing this call: experimental Codex Realtime WebRTC (#oar-raft:#97). */
+  transport?: AgentVoiceCallTransport;
   agent: AgentVoiceCallee;
   serverId: string;
   phase: AgentVoiceCallPhase;
@@ -37,7 +41,7 @@ export type AgentVoiceCall = {
   liveSince: number | null;
   /** How long it lasted, once ended. */
   durationMs: number | null;
-  /** Why the room ended: the person left, the server closed it, or the line was lost. */
+  /** Why the call ended: the person left, the server closed it, or the line was lost. */
   endReason: EndReason | null;
   problem: AgentVoiceCallProblem | null;
   /** Why the microphone isn't sending, during the call. */
@@ -53,7 +57,7 @@ export type AgentVoiceCall = {
 
 type AgentVoiceCallState = {
   call: AgentVoiceCall | null;
-  startCall: (agent: AgentVoiceCallee, serverId: string) => void;
+  startCall: (agent: AgentVoiceCallee, serverId: string, options?: { transport?: AgentVoiceCallTransport }) => void;
   hangUp: () => void;
   /** Takes an ended or failed call's window down. */
   close: () => void;
@@ -66,22 +70,20 @@ type AgentVoiceCallState = {
 type Session = {
   agentId: string;
   serverId: string;
+  transport: AgentVoiceCallTransport;
   abort: AbortController;
-  callId: AgentVoiceCallId | null;
-  room: LiveRoom | null;
-  /** This participant's identity (from the peers event, before the join resolves), and who is speaking. */
-  self: string;
-  speaking: Set<string>;
+  codexCallId: string | null;
+  codexSession: CodexRealtimeSessionHandle | null;
   /** Caption ids already finished: a late unfinished message for one of them is ignored (bounded). */
   finishedCaptions: Set<string>;
-  /** The person's Mute and Sound choices, applied to the room once it is joined. */
+  /** The person's Mute and Sound choices, applied once connected. */
   muted: boolean;
   speakerOff: boolean;
   done: boolean;
   hungUp: boolean;
 };
 
-/** How a call ends: why the room ended, why it failed, and whether the window just goes (hung up before it was live). */
+/** How a call ends: why it ended, why it failed, and whether the window just goes (hung up before it was live). */
 type Ending = { reason?: EndReason; problem?: AgentVoiceCallProblem; dismiss?: boolean };
 
 let session: Session | null = null;
@@ -98,25 +100,6 @@ const FINISHED_CAPTIONS_KEPT = 200;
 
 function micProblem(blocked: MicBlocked): AgentVoiceCallProblem {
   return blocked === "permission" ? "mic_permission" : blocked === "busy" ? "mic_busy" : "mic_none";
-}
-
-/**
- * A caption from one of the room's data messages, or null for anything else.
- * holt-live's contract (raft-deck #1448): topic "caption", JSON `{ type:
- * "caption", role: "user" | "agent", text, final, id }`. An unfinished line
- * comes about every 300 ms with the whole text so far, over the unreliable
- * channel; the finished one, with the same id, over the reliable channel (so
- * an unfinished message can still arrive after it). A finished line with empty
- * text withdraws the line. Nothing else is read.
- */
-export function captionOf(message: DataMessage): AgentVoiceCaption | null {
-  if (message.topic !== "caption") return null;
-  const data = message.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const { type, role, text, final, id } = data as Record<string, unknown>;
-  if (type !== "caption" || (role !== "user" && role !== "agent")) return null;
-  if (typeof text !== "string" || typeof final !== "boolean" || typeof id !== "string") return null;
-  return { id, mine: role === "user", text, final };
 }
 
 /**
@@ -148,21 +131,21 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
   };
 
   const tellServer = (s: Session) => {
-    if (s.hungUp || !s.callId) return;
+    if (s.hungUp || !s.codexCallId) return;
     s.hungUp = true;
-    void hangUpAgentVoiceCall(s.agentId, s.callId, s.serverId).catch(() => undefined);
+    void stopCodexRealtimeCall(s.agentId, s.codexCallId, s.serverId).catch(() => undefined);
   };
 
   /**
-   * The one way out of a call: leave the room, tell the server (not when it
-   * closed the room itself: a hang-up racing its end would be recorded as the
-   * caller's), and say how it went, or take the window down.
+   * The one way out of a call: leave the session, tell the server (not when it
+   * closed the call itself: a stop racing its end would be redundant), and say
+   * how it went, or take the window down.
    */
   const finish = (s: Session, ending: Ending = {}) => {
     if (s.done) return;
     s.done = true;
     s.abort.abort();
-    void s.room?.leave().catch(() => undefined);
+    void s.codexSession?.leave().catch(() => undefined);
     if (ending.reason !== "closed") tellServer(s);
     if (ending.dismiss) {
       if (session === s) {
@@ -177,111 +160,78 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
       : { ...quiet, phase: "failed", problem: ending.problem ?? "failed" }));
   };
 
-  const run = async (s: Session) => {
-    let answer;
+  const runCodexRealtime = async (s: Session) => {
     try {
-      answer = await startAgentVoiceCall(s.agentId, s.serverId);
-    } catch (error) {
-      if (s.done) return;
-      s.done = true;
-      update(s, { phase: "failed", problem: startProblemOf(error) });
-      return;
-    }
-    s.callId = answer.callId;
-    if (s.done) {
-      tellServer(s); // hung up while the call was being placed
-      return;
-    }
-    const grant = answer.room;
-    const callId = answer.callId;
-    if (!grant || !callId) {
-      finish(s, { problem: "failed" }); // not a grant the browser can join with
-      return;
-    }
-    update(s, { phase: "connecting", callId });
-    try {
-      const { joinRoom } = await import("@holtjs/live-client");
-      const room = await joinRoom({
-        url: grant.url,
-        token: grant.token,
-        expiresAt: grant.expiresAt,
-        renew: async () => {
-          const renewed = (await renewAgentVoiceCallToken(s.agentId, callId, s.serverId)).room;
-          if (!renewed) throw new Error("The renewed room grant is incomplete.");
-          return { token: renewed.token, expiresAt: renewed.expiresAt };
-        },
-        // The server's `relay` is a region name, not the TURN relay joinRoom takes: no relay.
-        relay: null,
-        mic: { denoise: "soft" },
+      const handle = await connectCodexRealtimeWebrtc({
+        agentId: s.agentId,
+        serverId: s.serverId,
         signal: s.abort.signal,
-        on: {
-          state: (state, reason) => {
+        callbacks: {
+          onStarted: (callId) => {
+            s.codexCallId = callId;
+            if (s.done) {
+              tellServer(s);
+              return;
+            }
+            update(s, { phase: "connecting" });
+          },
+          onState: (state, reason) => {
             if (state === "ended") finish(s, { reason: reason ?? "lost" });
             else if (state === "live") update(s, (call) => ({ phase: "live", liveSince: call.liveSince ?? Date.now() }));
             else if (state === "reconnecting") update(s, { phase: "reconnecting" });
           },
-          peers: (peers) => {
-            s.self = peers.find((peer) => peer.local)?.identity ?? s.self;
-          },
-          speaking: (identity, on) => {
-            if (on) s.speaking.add(identity);
-            else s.speaking.delete(identity);
-            update(s, { agentSpeaking: [...s.speaking].some((who) => who !== s.self) });
-          },
-          mic: (status) => update(s, { micBlocked: status.blocked ?? null }),
-          playback: (blocked) => update(s, { playbackBlocked: blocked }),
-          data: (message) => {
-            const line = captionOf(message);
-            if (!line) return;
-            if (!line.final && s.finishedCaptions.has(line.id)) return; // late, over the unreliable channel
+          onSpeaking: (agentSpeaking) => update(s, { agentSpeaking }),
+          onMicBlocked: (micBlocked) => update(s, { micBlocked }),
+          onPlaybackBlocked: (playbackBlocked) => update(s, { playbackBlocked }),
+          onCaption: (line) => {
+            if (!line.final && s.finishedCaptions.has(line.id)) return;
             if (line.final) {
               s.finishedCaptions.add(line.id);
-              if (s.finishedCaptions.size > FINISHED_CAPTIONS_KEPT) s.finishedCaptions.delete(s.finishedCaptions.values().next().value as string);
+              if (s.finishedCaptions.size > FINISHED_CAPTIONS_KEPT) {
+                s.finishedCaptions.delete(s.finishedCaptions.values().next().value as string);
+              }
             }
             update(s, (call) => ({ captions: withCaption(call.captions, line) }));
           },
         },
       });
       if (s.done) {
-        void room.leave().catch(() => undefined);
+        void handle.leave().catch(() => undefined);
         return;
       }
-      s.room = room;
-      s.self = room.identity;
-      // A call the person can't speak in: end it now and say why.
-      if (room.mic?.blocked) {
-        finish(s, { problem: micProblem(room.mic.blocked) });
-        return;
-      }
-      // What the person chose while the room was still joining.
-      if (s.muted) room.mute(true);
-      if (s.speakerOff) room.speaker(false);
+      s.codexSession = handle;
+      if (s.muted) handle.mute(true);
+      if (s.speakerOff) handle.speaker(false);
       update(s, (call) => ({
-        phase: room.state === "reconnecting" ? "reconnecting" : "live",
+        phase: "live",
         liveSince: call.liveSince ?? Date.now(),
-        playbackBlocked: room.playbackBlocked,
+        playbackBlocked: handle.playbackBlocked,
       }));
-    } catch {
-      finish(s, { problem: "failed" }); // (a no-op when the person hung up meanwhile: the join was cancelled)
+    } catch (error) {
+      if (s.done) return;
+      const problem = error instanceof CodexRealtimeMicError
+        ? micProblem(error.blocked)
+        : codexRealtimeProblemOf(error);
+      finish(s, { problem });
     }
   };
 
   return {
     call: null,
-    startCall: (agent, serverId) => {
+    startCall: (agent, serverId, options) => {
       const current = get().call;
       if (current && current.phase !== "ended" && current.phase !== "failed") {
         windowElement?.focus();
         return;
       }
+      const transport: AgentVoiceCallTransport = options?.transport ?? "codex_realtime";
       const s: Session = {
         agentId: agent.id,
         serverId,
+        transport,
         abort: new AbortController(),
-        callId: null,
-        room: null,
-        self: "",
-        speaking: new Set(),
+        codexCallId: null,
+        codexSession: null,
         finishedCaptions: new Set(),
         muted: false,
         speakerOff: false,
@@ -292,6 +242,7 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
       set({
         call: {
           callId: null,
+          transport,
           agent,
           serverId,
           phase: "starting",
@@ -307,7 +258,7 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
           captions: [],
         },
       });
-      void run(s);
+      void runCodexRealtime(s);
     },
     hangUp: () => {
       const s = session;
@@ -326,18 +277,18 @@ export const useAgentVoiceCallStore = create<AgentVoiceCallState>((set, get) => 
       const s = session;
       if (!s || s.done) return;
       s.muted = !s.muted;
-      s.room?.mute(s.muted);
+      s.codexSession?.mute(s.muted);
       update(s, { muted: s.muted });
     },
     toggleSpeaker: () => {
       const s = session;
       if (!s || s.done) return;
       s.speakerOff = !s.speakerOff;
-      s.room?.speaker(!s.speakerOff);
+      s.codexSession?.speaker(!s.speakerOff);
       update(s, { speakerOff: s.speakerOff });
     },
     unlockPlayback: () => {
-      void session?.room?.unlockPlayback().catch(() => undefined);
+      void session?.codexSession?.unlockPlayback().catch(() => undefined);
     },
   };
 });

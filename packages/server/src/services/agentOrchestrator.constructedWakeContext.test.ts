@@ -26,9 +26,10 @@ import {
 } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { agents, featureFlagAudienceMembers, featureFlagAudiences, machines, oauthClientInstalls, oauthClients, reminderAppMigrations, serverMembers, servers, users } from "../db/schema";
+import { agents, channels, featureFlagAudienceMembers, featureFlagAudiences, machines, oauthClientInstalls, oauthClients, reminderAppMigrations, serverMembers, servers, users } from "../db/schema";
 import { FLOOR_READY_CAPABILITIES, seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
+import { seedExternalOutboundRoutingBinding } from "../test/externalOutboundRoutingBinding";
 import { createFeatureFlag, createFeatureFlagRule, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { __answerFlagForTests } from "../services/deploymentAnsweredFlags";
 
@@ -375,6 +376,19 @@ test("inbox notice server rows: a server rule turns it on for that server only",
   const otherConfig = await startSeededConfig(other);
   assert.equal(allowedConfig.inboxNoticeServerRows, true);
   assert.equal(otherConfig.inboxNoticeServerRows, undefined);
+});
+
+// #botiverse-raft-IM-bridge:#86 (yezizp): the prompt has no Slack/Feishu @ paragraph, so a server's bridge adds
+// nothing to an agent's config (the per-server read and its field are gone).
+test("IM member @: a Slack or Feishu bridge adds nothing to the agent config", async ({ db: _db }) => {
+  const bridged = await seed("immention-bridged");
+  const before = await startSeededConfig(bridged);
+  const db = getDb();
+  const [channel] = await db.insert(channels).values({ serverId: bridged.server.id, name: "bridged" }).returning();
+  await seedExternalOutboundRoutingBinding(db, { serverId: bridged.server.id, channelId: channel!.id, ownerId: bridged.server.ownerId });
+  const after = await startSeededConfig(bridged);
+  assert.equal("imMemberAtMentions" in after, false);
+  assert.deepEqual(pickAgentServerFeatures(after), pickAgentServerFeatures(before));
 });
 
 // #proj-runtime:#67: turn-end compaction is on only for a daemon that

@@ -13,7 +13,7 @@ import TaskCard from "../TaskCard";
 import { BoardColumn } from "../TasksPanel";
 import { TaskBacklogReasonPopover } from "../TaskBacklogReasonPopover";
 import { backlogColumnHeading, useTaskBoardDrag } from "../useTaskBoardDrag";
-import { TaskVirtualLayout } from "../VirtualizedTaskStack";
+import type { TaskBoardOwnMove } from "../useTaskBoardDrag";
 import type { TaskSelection } from "./useTaskSelection";
 import { BOARD_STATUSES } from "./tasksPageApi";
 import type { BoardStatus, ServerTaskSort } from "./tasksPageApi";
@@ -41,14 +41,13 @@ function isBoardStatus(value: unknown): value is TaskStatus {
  * something is selected, picks it; dragging a selected card moves every
  * selected task (`onMoveSelected`).
  */
-export function TasksBoardView({ tab, filters, sort, columns, countCurrent, scrollElementRef, openTask, currentTaskId, selection, onMoveSelected }: {
+export function TasksBoardView({ tab, filters, sort, columns, countCurrent, openTask, currentTaskId, selection, onMoveSelected }: {
   tab: TasksPageTab;
   filters: PageFilters;
   sort: ServerTaskSort;
   /** Each column's server total; null while searching (a search is not counted: a column shows what it has read). */
   columns: Record<BoardStatus, number> | null;
   countCurrent: boolean;
-  scrollElementRef: RefObject<HTMLDivElement | null>;
   openTask: (task: Task) => void;
   currentTaskId: string | null;
   selection: TaskSelection;
@@ -59,7 +58,7 @@ export function TasksBoardView({ tab, filters, sort, columns, countCurrent, scro
   const currentUserId = useAuthStore((s) => s.user?.id);
   const { capabilities } = useServerPermissions();
   const boardDrag = useTaskBoardDrag({ tasks: known, currentUserId, canManageServer: capabilities.deleteAnyTask });
-  const { activeTaskId, activeTask, blockedReasons, handleMove } = boardDrag;
+  const { previewTask, blockedReasons, handleMove } = boardDrag;
   const { selected, onSelect, selecting } = selection;
 
   const onMove = useCallback((details: TaskMoveDetails) => {
@@ -86,14 +85,16 @@ export function TasksBoardView({ tab, filters, sort, columns, countCurrent, scro
       <TaskDndProvider
         isDropAllowed={boardDrag.isDropAllowed}
         onDragStart={boardDrag.handleDragStart}
+        onDragOver={boardDrag.handleDragOver}
         onDragCancel={boardDrag.handleDragFinish}
         onDragEnd={boardDrag.handleDragFinish}
         onMove={onMove}
       >
-        {/* The drag surface: touches that start on the board stay cancelable for the touch sensor (utils/touchDragRegion). */}
-        <div ref={touchDragRegion}>
-          <TaskVirtualLayout scrollElementRef={scrollElementRef} data-testid="tasks-page-board">
-            <TaskBoardRoot>
+        {/* The drag surface: touches that start on the board stay cancelable for the touch sensor (utils/touchDragRegion).
+            As tall as the page leaves it: each column scrolls in that height on its own, the page only sideways. */}
+        <div ref={touchDragRegion} className="flex min-h-0 flex-1 flex-col" {...boardDrag.cancelRevealProps}>
+          <div className="flex min-h-0 flex-1 flex-col" data-testid="tasks-page-board">
+            <TaskBoardRoot className="min-h-0 flex-1">
               {boardColumns(filters).map((status) => (
                 <StatusColumn
                   key={status}
@@ -103,21 +104,21 @@ export function TasksBoardView({ tab, filters, sort, columns, countCurrent, scro
                   sort={sort}
                   count={columns ? columns[status] : null}
                   countCurrent={countCurrent}
-                  scrollElementRef={scrollElementRef}
                   openTask={onCardClick}
                   currentTaskId={currentTaskId}
-                  activeTaskId={activeTaskId}
                   blockedReason={blockedReasons[status]}
                   selectedTaskIds={selected}
+                  ownMoveRef={boardDrag.ownMoveRef}
                 />
               ))}
             </TaskBoardRoot>
-          </TaskVirtualLayout>
+          </div>
         </div>
-        {/* On the body, as the channel's board does: the board is its own stacking context. */}
+        {/* On the body, as the channel's board does: the board is its own stacking context. The card shows the
+            status of the column it is over, while that column takes it. */}
         <TaskDragOverlay container={document.body}>
-          {activeTask == null ? null : (
-            <TaskCard task={activeTask} onOpen={openTask} titleEnd={renderTitleEnd(activeTask)} footerEnd={renderFooterEnd(activeTask)} selected={selected.has(activeTask.id)} />
+          {previewTask == null ? null : (
+            <TaskCard task={previewTask} onOpen={openTask} titleEnd={renderTitleEnd(previewTask)} footerEnd={renderFooterEnd(previewTask)} selected={selected.has(previewTask.id)} />
           )}
         </TaskDragOverlay>
       </TaskDndProvider>
@@ -148,19 +149,18 @@ function useColumnCollapsed(status: BoardStatus, filters: PageFilters) {
   return { collapsed, toggle };
 }
 
-function StatusColumn({ tab, filters, status, sort, count, countCurrent, scrollElementRef, openTask, currentTaskId, activeTaskId, blockedReason, selectedTaskIds }: {
+function StatusColumn({ tab, filters, status, sort, count, countCurrent, openTask, currentTaskId, blockedReason, selectedTaskIds, ownMoveRef }: {
   tab: TasksPageTab;
   filters: PageFilters;
   status: BoardStatus;
   sort: ServerTaskSort;
   count: number | null;
   countCurrent: boolean;
-  scrollElementRef: RefObject<HTMLDivElement | null>;
   openTask: (task: Task, event?: MouseEvent) => void;
   currentTaskId: string | null;
-  activeTaskId: string | null;
   blockedReason: string | undefined;
   selectedTaskIds: ReadonlySet<string>;
+  ownMoveRef: RefObject<TaskBoardOwnMove | null>;
 }) {
   const { collapsed, toggle } = useColumnCollapsed(status, filters);
   // Cards show the description: full rows (a page is 20). 我的: one lane per relation, merged.
@@ -181,16 +181,15 @@ function StatusColumn({ tab, filters, status, sort, count, countCurrent, scrollE
       collapsed={collapsed}
       onToggleCollapsed={toggleColumn}
       statusTasks={view.tasks}
-      activeTaskId={activeTaskId}
       blockedReason={blockedReason}
       openTask={openTask}
       isChannelMode={false}
-      scrollElementRef={scrollElementRef}
       count={count}
       renderTitleEnd={renderTitleEnd}
       renderFooterEnd={renderFooterEnd}
       currentTaskId={currentTaskId}
       selectedTaskIds={selectedTaskIds}
+      ownMoveRef={ownMoveRef}
       hasMore={(count === null || count > 0) && view.hasMore}
       loadingPage={view.loading}
       pendingFirstPage={(count === null || count > 0) && !view.loaded && !view.failed}

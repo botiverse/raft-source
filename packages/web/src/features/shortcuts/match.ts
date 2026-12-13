@@ -68,15 +68,3 @@ export function matchComboEitherMod(event: KeyboardShortcutEvent, combo: Shortcu
   return matchCombo(event, combo, "mac") || matchCombo(event, combo, "other");
 }
 
-/**
- * `combo` by its physical key only (`code`, US-QWERTY placement): ⇧. is the same key whether a layout types `>` or
- * `:` with it, and a key that types `.` elsewhere isn't it. The assistant otter's shortcut matched this way before
- * the registry (#proj-assistant:#21).
- */
-export function matchComboPhysical(event: KeyboardShortcutEvent, combo: ShortcutCombo, platform: KeyboardPlatform): boolean {
-  const mac = platform === "mac";
-  const wantMeta = mac && !!combo.mod;
-  const wantCtrl = mac ? !!combo.ctrl : !!(combo.mod || combo.ctrl);
-  if (!!event.metaKey !== wantMeta || !!event.ctrlKey !== wantCtrl || !!event.altKey !== !!combo.alt) return false;
-  return !!event.shiftKey === !!combo.shift && isComboCode(event.code, combo);
-}

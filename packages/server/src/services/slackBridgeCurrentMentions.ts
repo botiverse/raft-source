@@ -71,7 +71,10 @@ export async function resolveCurrentSlackRenderMentions(
           result.externalMentions.push({ ...mention, externalActorId: mapping.userId });
         }
       } else if (fact?.slackBotMappingRevision === null && await currentSlackMember(mention.externalActorId)) {
-        result.externalMentions.push(mention);
+        // A fact with a place (an IM member's `@` read at send) renders there only (renderSlackBridgeText).
+        result.externalMentions.push(fact.spanStart !== null && fact.spanEnd !== null
+          ? { ...mention, span: { start: fact.spanStart, end: fact.spanEnd } }
+          : mention);
       }
     }
     if (!snapshot.raftMentionSubstitutions.length) return result;

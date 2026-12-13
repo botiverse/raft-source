@@ -29,6 +29,7 @@ import {
   useMemberConnectLimits,
 } from "./memberConnect";
 import type { MemberConnectLimit, MemberConnectRow, MemberConnectRowState } from "./memberConnect";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 type Refused = Extract<ServerConnectOutcome, { state: "refused" }>;
 
@@ -127,7 +128,7 @@ export function ConnectYourServersDialog({
 }) {
   const { formatMessage, formatList } = useIntl();
   const labelId = useId();
-  const channel = `#${channelName}`;
+  const channel = channelDisplayName({ name: channelName }, { formatMessage }).label;
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   /** Servers this dialog connected (or started connecting). */

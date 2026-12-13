@@ -20,6 +20,10 @@
  * - `approver_session_revoked`: the sign-in that approved its attach was
  *   revoked for security.
  * - `setup_reset`: the server's owner reset its setup.
+ * - `server_purged`: its server was closed and purged (the closed-server
+ *   purge revokes a purged server's Computer keys that have no machine; one
+ *   with a machine goes with it). Nobody can open a purged server, so no page
+ *   shows it; a client that does not know it says the key was revoked.
  *
  * Additive: a client that does not know a value says the key was revoked,
  * without a reason.
@@ -34,6 +38,7 @@ export const COMPUTER_REVOKED_VIAS = [
   "session_revoked",
   "approver_session_revoked",
   "setup_reset",
+  "server_purged",
 ] as const;
 
 export type ComputerRevokedVia = (typeof COMPUTER_REVOKED_VIAS)[number];

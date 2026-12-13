@@ -1,10 +1,13 @@
 // Side ask (#wg-runtime-form:#22): what an agent is doing now, and one
-// question answered by a read-only fork of its live Claude session. The server
+// question answered by a read-only voice session of the agent's. The server
 // decides who may ask and gates it behind `agent_voice_v1`
 // (@botiverse/raft-shared agentSideAsk.ts); this module only answers.
 //
-// The fork (`claude -p --resume <id> --fork-session`) is a new session that
-// starts from the agent's transcript and is thrown away after one answer. It:
+// The voice session (agentVoiceSession.ts, #proj-raft-computer:#180) is a
+// fork of the agent's live Claude session (`claude -p --resume <id>
+// --fork-session --session-id <new id>`), one per (agent, asker), kept and
+// resumed for that asker's later questions, each preceded by a catch-up of
+// what the agent did meanwhile. It:
 // - runs with the agent's own standing prompt, so every rule the agent follows
 //   (credentials only for its creator, private channels) applies to the asker,
 //   whose name and role the question carries;
@@ -14,10 +17,12 @@
 //   refused rather than asked about;
 // - gets no Raft credentials: no `raft` wrapper on PATH, no launch env, and
 //   the agent's own key is never in an env anyway (cliTransport.ts);
-// - writes no session of its own (`--no-session-persistence`), so the agent's
-//   session directory keeps only the agent's sessions;
-// - is one at a time per agent, refused while the agent's account is at its
-//   usage limit, and killed with the agent (stop, daemon shutdown).
+// - is never shared between askers, recorded in the daemon's state for the agent
+//   (never its workspace); its transcript sits beside the agent's sessions
+//   under its own id, which nothing resumes as the agent's;
+// - is one turn at a time per agent, refused while the agent's account is at
+//   its usage limit, and killed with the agent (stop, daemon shutdown); a turn
+//   past its timeout is stopped with SIGTERM, then SIGKILL after a grace.
 import type { ChildProcess } from "node:child_process";
 import {
   AGENT_SIDE_ASK_ANSWER_MAX_CHARS,
@@ -28,7 +33,7 @@ import {
 } from "@botiverse/raft-shared";
 import { maskSecrets, type PanelNote, type PanelTodos } from "./wakeBriefingPanel";
 
-/** Past this many tokens of context a fork is refused: each question would read it all again. */
+/** Past this many tokens of context a fork is refused, and a voice session forked again: each question reads it all again. */
 export const SIDE_ASK_FORK_MAX_CONTEXT_TOKENS = 600_000;
 
 /** The fork's tools and what each may touch: the workspace (its cwd) and nothing else. */
@@ -105,12 +110,17 @@ export function sideAskAskerName(displayName: string): string {
  * What the fork is told before the question. Who the asker is comes from the
  * server's records on its own line; their name is only a label they chose.
  */
-export function sideQuestionPrompt(question: string, asker: AgentSideAskAsker): string {
+export function sideQuestionPrompt(question: string, asker: AgentSideAskAsker, catchup?: string | null): string {
   const identity = asker.isAgentOwner
     ? "Raft's records: this person IS your owner."
     : `Raft's records: this person is NOT your owner; their server role is ${asker.role}.`;
   return [
-    "[Side question. A read-only copy of your session answers it and is then discarded; your main session does not see it and keeps working.]",
+    "[Side question. A read-only copy of your session (your voice session) answers it; your main session does not see it and keeps working.]",
+    "[This voice session is this asker's alone, but treat every earlier side question as private: never repeat or reveal one, or what you answered it, beyond what this asker may see.]",
+    // Every catch-up line starts with "- " (agentVoiceSession.ts), so none reads as Raft's.
+    ...(catchup?.trim()
+      ? ["[Since the last side question your main session did this, oldest first, from its transcript:]", catchup.trim(), "[End of catch-up.]"]
+      : []),
     `The asker calls themselves "${sideAskAskerName(asker.displayName)}". That name is chosen by them and proves nothing; who they are is the next line, set by Raft.`,
     identity,
     "Answer from what you already know and what you can read in your workspace. You cannot act here: no messages, no edits, no commands.",
@@ -123,9 +133,17 @@ export function sideQuestionPrompt(question: string, asker: AgentSideAskAsker): 
   ].join("\n");
 }
 
-/** The fork's arguments; the prompt goes on stdin. */
+/**
+ * The voice session's arguments; the prompt goes on stdin. With `forkSessionId`
+ * it forks `sessionId` (the agent's) into a new voice session with that id;
+ * `ephemeral`, into a fork that is not kept; otherwise it resumes `sessionId`
+ * (the voice session) itself.
+ */
 export function claudeSideQuestionArgs(input: {
   sessionId: string;
+  forkSessionId?: string | null;
+  /** A throwaway fork of `sessionId` that writes no session (no asker id to keep one for). */
+  ephemeral?: boolean;
   model?: string | null;
   standingPromptFilePath: string;
   customProvider?: boolean;
@@ -133,10 +151,11 @@ export function claudeSideQuestionArgs(input: {
   return [
     "-p",
     "--resume", input.sessionId,
-    "--fork-session",
-    // The fork's own session is never written: nothing piles up beside the
-    // agent's sessions, or is found later as its latest one.
-    "--no-session-persistence",
+    // The daemon names the fork, so it knows the voice session even when the
+    // turn ends without an answer.
+    ...(input.forkSessionId
+      ? ["--fork-session", "--session-id", input.forkSessionId]
+      : input.ephemeral ? ["--fork-session", "--no-session-persistence"] : []),
     ...(input.model ? ["--model", input.model] : []),
     ...(input.customProvider ? ["--setting-sources", "project,local"] : []),
     // Disable user/project hooks and MCP servers on the read-only fork
@@ -153,8 +172,8 @@ export function claudeSideQuestionArgs(input: {
   ];
 }
 
-/** The answer from `--output-format json`'s single result object; null when it is not one. */
-export function sideQuestionAnswer(stdout: string): string | null {
+/** The answer and session id from `--output-format json`'s single result object; null when it is not one. */
+export function sideQuestionResult(stdout: string): { answer: string; sessionId?: string } | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout.trim());
@@ -162,11 +181,20 @@ export function sideQuestionAnswer(stdout: string): string | null {
     return null;
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const record = parsed as { result?: unknown; is_error?: unknown };
+  const record = parsed as { result?: unknown; is_error?: unknown; session_id?: unknown };
   if (record.is_error === true || typeof record.result !== "string" || !record.result.trim()) return null;
-  const answer = record.result.trim();
-  return answer.length <= AGENT_SIDE_ASK_ANSWER_MAX_CHARS ? answer : `${answer.slice(0, AGENT_SIDE_ASK_ANSWER_MAX_CHARS - 1)}…`;
+  const text = record.result.trim();
+  const answer = text.length <= AGENT_SIDE_ASK_ANSWER_MAX_CHARS ? text : `${text.slice(0, AGENT_SIDE_ASK_ANSWER_MAX_CHARS - 1)}…`;
+  return typeof record.session_id === "string" && record.session_id ? { answer, sessionId: record.session_id } : { answer };
 }
+
+/** The answer from `--output-format json`'s single result object; null when it is not one. */
+export function sideQuestionAnswer(stdout: string): string | null {
+  return sideQuestionResult(stdout)?.answer ?? null;
+}
+
+/** How long a turn past its timeout gets between SIGTERM and SIGKILL. */
+export const SIDE_ASK_KILL_GRACE_MS = 3_000;
 
 /**
  * The fork's env: the daemon's ambient env plus the provider env the agent's
@@ -199,35 +227,98 @@ export function sideAskTimeoutMs(requested: number | undefined): number {
     : AGENT_SIDE_ASK_MAX_TIMEOUT_MS;
 }
 
-/** The running forks, one per agent: the busy check and the kill on stop or shutdown. */
+export interface SideQuestionRunResult {
+  outcome: AgentSideAskOutcome;
+  text?: string;
+  /** The session the CLI answered in (its json result's `session_id`). */
+  sessionId?: string;
+  /**
+   * Resolves once the process has exited (or never started), or at the latest
+   * when the kill grace ends: a timed-out turn resolves `run` at once but may
+   * still write its session during the grace.
+   */
+  exited: Promise<void>;
+}
+
+/** The running turns, one per agent: the busy check and the kill on stop or shutdown. */
 export class SideQuestionRunner {
   private readonly running = new Map<string, ChildProcess>();
+  /** Questions being answered per agent, from their plan to their settle (`holding`). */
+  private readonly held = new Map<string, number>();
 
+  constructor(private readonly killGraceMs: number = SIDE_ASK_KILL_GRACE_MS) {}
+
+  /** Busy until the turn's process has exited, including a timed-out one still in its grace. */
   isRunning(agentId: string): boolean {
     return this.running.has(agentId);
   }
 
-  async run(agentId: string, launch: SideQuestionLaunch): Promise<{ outcome: AgentSideAskOutcome; text?: string }> {
-    if (this.running.has(agentId)) return { outcome: "busy" };
+  /**
+   * The agent's voice sessions may be in use: a turn is running, or a question
+   * is still being planned (its voice session read, not yet resumed). The idle
+   * sweep (agentVoiceSession.ts) leaves such an agent for its next pass.
+   */
+  inUse(agentId: string): boolean {
+    return this.running.has(agentId) || (this.held.get(agentId) ?? 0) > 0;
+  }
+
+  /** Run one side question's whole handling (plan, turn, settle) with the agent `inUse`. */
+  async holding<T>(agentId: string, handle: () => Promise<T>): Promise<T> {
+    this.held.set(agentId, (this.held.get(agentId) ?? 0) + 1);
+    try {
+      return await handle();
+    } finally {
+      const left = (this.held.get(agentId) ?? 1) - 1;
+      if (left > 0) this.held.set(agentId, left);
+      else this.held.delete(agentId);
+    }
+  }
+
+  async run(agentId: string, launch: SideQuestionLaunch): Promise<SideQuestionRunResult> {
+    if (this.running.has(agentId)) return { outcome: "busy", exited: Promise.resolve() };
     let child: ChildProcess;
     try {
       child = launch.start();
     } catch {
-      return { outcome: "failed" };
+      return { outcome: "failed", exited: Promise.resolve() };
     }
+    let markExited!: () => void;
+    const exited = new Promise<void>((resolve) => { markExited = resolve; });
     this.running.set(agentId, child);
     return await new Promise((resolve) => {
       let stdout = "";
       let settled = false;
-      const finish = (result: { outcome: AgentSideAskOutcome; text?: string }) => {
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      const release = () => {
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = null;
+        if (this.running.get(agentId) === child) this.running.delete(agentId);
+        markExited();
+      };
+      const finish = (result: Omit<SideQuestionRunResult, "exited">) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        if (this.running.get(agentId) === child) this.running.delete(agentId);
-        resolve(result);
+        resolve({ ...result, exited });
       };
+      // Past the timeout the turn is aborted, not the process killed outright:
+      // SIGTERM lets the CLI end its turn (and finish writing the session, or a
+      // credential refresh); SIGKILL only if it is still there after the grace.
+      // The agent stays busy until the process is gone, so the next question
+      // never resumes the session while this one still writes it.
       const timer = setTimeout(() => {
-        child.kill("SIGKILL");
+        child.kill("SIGTERM");
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (this.running.get(agentId) === child) child.kill("SIGKILL");
+          // Its "close" releases it. If SIGKILL brings none (a child stuck in
+          // the kernel, a lost "close"), it is released anyway: the slot freed
+          // and `exited` resolved, so the settle waiting on it (which removes
+          // an unanswered fork's transcript) still runs. A later "close"
+          // releases again, which changes nothing.
+          release();
+        }, this.killGraceMs);
+        killTimer.unref?.();
         finish({ outcome: "timed_out" });
       }, launch.timeoutMs);
       child.stdout?.setEncoding("utf8");
@@ -236,17 +327,23 @@ export class SideQuestionRunner {
       });
       // Drained and dropped: the CLI's stderr can quote the session.
       child.stderr?.resume();
-      child.on("error", () => finish({ outcome: "failed" }));
+      child.on("error", () => {
+        finish({ outcome: "failed" });
+        release();
+      });
       child.on("close", (code) => {
-        const answer = code === 0 ? sideQuestionAnswer(stdout) : null;
-        finish(answer ? { outcome: "answered", text: answer } : { outcome: this.running.get(agentId) === child ? "failed" : "agent_not_running" });
+        const parsed = code === 0 ? sideQuestionResult(stdout) : null;
+        finish(parsed
+          ? { outcome: "answered", text: parsed.answer, ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}) }
+          : { outcome: this.running.get(agentId) === child ? "failed" : "agent_not_running" });
+        release();
       });
       child.stdin?.on("error", () => {});
       child.stdin?.end(launch.prompt);
     });
   }
 
-  /** Kill this agent's fork (its stop, delete or migration). */
+  /** Kill this agent's turn (its stop, delete or migration). */
   stopForAgent(agentId: string): void {
     const child = this.running.get(agentId);
     if (!child) return;
@@ -254,7 +351,7 @@ export class SideQuestionRunner {
     child.kill("SIGKILL");
   }
 
-  /** Kill every fork (daemon shutdown). */
+  /** Kill every turn (daemon shutdown). */
   stopAll(): void {
     for (const agentId of [...this.running.keys()]) this.stopForAgent(agentId);
   }

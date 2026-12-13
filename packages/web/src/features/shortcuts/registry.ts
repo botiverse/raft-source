@@ -6,6 +6,7 @@ import {
   SEND_AS_TASK_SHORTCUT,
   SHORTCUT_HELP_SHORTCUT,
   SIDEBAR_TOGGLE_SHORTCUT,
+  VOICE_DICTATION_SHORTCUT,
   isCommentOtherActionShortcut,
   isCommentShortcut,
   isDraftRedoShortcut,
@@ -16,7 +17,6 @@ import {
   isSidebarToggleShortcut,
 } from "../../utils/keyboardShortcuts";
 import type { KeyboardShortcutEvent, ShortcutCombo, ShortcutModifiers } from "../../utils/keyboardShortcuts";
-import { isThreadSearchShortcut } from "../../components/message/threadSearch";
 
 /**
  * Where a command works. A scope is active while focus is inside an element marked `data-shortcut-scope="<name>"`
@@ -35,13 +35,19 @@ export const SHORTCUT_SCOPES = {
   composer: { parents: ["conversation", "thread"] },
   threadSearch: { parents: ["thread"] },
   filePreview: { parents: ["global"] },
+  // A video: an inline one in a message (focus inside it), or the one an open preview shows (a layer it pushes).
+  video: { parents: ["messageList", "filePreview"] },
   artifact: { parents: ["global"] },
   artifactReview: { parents: ["artifact"] },
   commentBox: { parents: ["artifact"] },
+  // Active in both the message composer and an Artifact comment box: overlaps either box and their parents without making composer and commentBox overlap each other.
+  dictationBox: { parents: ["composer", "commentBox"] },
   settings: { parents: ["global"] },
   computerEditor: { parents: ["global"] },
   resizeHandle: { parents: ["global"] },
   migrationChord: { parents: ["global"] },
+  // A pane of the workspace tabs shell (workspace/shell ShellPane): its keys while focus is in it.
+  workspacePane: { parents: ["global"] },
   // Layers (pushShortcutLayer): Esc goes to the innermost one open.
   lightbox: { parents: ["global"], layer: true },
   dialog: { parents: ["global"], layer: true },
@@ -66,7 +72,7 @@ export type ShortcutKeys =
   | { from: ShortcutCombo; to: ShortcutCombo }
   | ShortcutEither;
 
-export type ShortcutGroupId = "global" | "message-box" | "channels-threads" | "previews-comments" | "artifacts" | "other" | "workspaces";
+export type ShortcutGroupId = "global" | "message-box" | "channels-threads" | "previews-comments" | "artifacts" | "tabs" | "other" | "workspaces";
 
 /** A command's default keys, alternatives in order: one list for every platform, or one per platform (none = not on it). */
 export type ShortcutDefaults = { all: readonly ShortcutCombo[] } | { mac?: readonly ShortcutCombo[]; other?: readonly ShortcutCombo[] };
@@ -99,8 +105,6 @@ export interface ShortcutCommand {
   textField?: "always" | "never";
   /** While at its defaults, ⌘ or Ctrl stands for `mod` on any platform (the handler took either before the registry). */
   eitherMod?: true;
-  /** Matched by the physical key alone (match.ts matchComboPhysical), as the otter's shortcut always was. */
-  physical?: true;
   /** Same-binding commands in overlapping scopes this one deliberately wins over (checked by the conflict test). */
   shadows?: readonly string[];
   /** Runs on auto-repeat too; by default a held key is taken (preventDefault) but runs once. */
@@ -109,8 +113,16 @@ export interface ShortcutCommand {
   ignoreDefaultPrevented?: true;
   /** The desktop app only: in a browser the key is the browser's. */
   desktopAppOnly?: true;
-  /** The assistant otter's own shortcut, set in Settings; the panel shows the person's binding (useOtterShortcutRowKeys). */
-  assistantOtter?: true;
+  /**
+   * The workspace tabs shell's (`workspace_tabs_v0`): handled in its chunk, and listed only while the shell is
+   * mounted (workspace/workspaceTabKeysShown.ts), so the panel is today's where the shell isn't on.
+   */
+  workspaceTabs?: true;
+  /**
+   * Composer voice dictation (`voice_dictation_v1`): listed and checked for conflicts only while voice dictation
+   * is available on the current server, so servers without the flag see no row and take no conflict from it.
+   */
+  voiceDictation?: true;
   /** The file that handles the key, from the repository root (the panel list's test checks it exists). */
   handler: string;
   /** The app's matcher, where the key goes through one (the panel list's test presses the keys through it). */
@@ -123,6 +135,8 @@ const MOD_ENTER: ShortcutCombo = { mod: true, key: "Enter" };
 const MOD_F: ShortcutCombo = { mod: true, key: "F" };
 const SHIFT_ARROWS: readonly ShortcutCombo[] = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].map((key) => ({ shift: true, key }));
 const MOD_DIGITS: readonly ShortcutCombo[] = Array.from({ length: 9 }, (_, index) => ({ mod: true, key: String(index + 1) }));
+const SHELL_KEYS = `${WEB}/workspace/shell/shellKeys.ts`;
+const COMPOSER_FORMAT_SHORTCUTS = `${WEB}/features/composer/composerFormatShortcuts.ts`;
 
 /**
  * Every shortcut with a modifier the web app handles, and the desktop app's own (its Settings, History and Server
@@ -138,25 +152,36 @@ export const SHORTCUT_COMMANDS: readonly ShortcutCommand[] = [
   // The desktop app's menu accelerators (apps/desktop appMenu.ts): Settings, and History's Back / Forward, the
   // platform's convention (historyNavigation.ts): ⌘[ / ⌘] on a Mac, Alt+← / Alt+→ elsewhere.
   { id: "open-settings", group: "global", scope: "global", defaults: { all: [{ mod: true, key: "," }] }, label: "keyboardShortcuts.openSettings", where: "keyboardShortcuts.desktopMenu.where", rebindable: false, desktopMenu: true, desktopAppOnly: true, handler: "apps/desktop/src/main/appMenu.ts" },
+  // View › Downloads (#triage:#786): Slack's and Chrome's key for their downloads list; the Downloads panel.
+  { id: "open-downloads", group: "global", scope: "global", defaults: { all: [{ mod: true, shift: true, key: "J" }] }, label: "keyboardShortcuts.openDownloads", where: "keyboardShortcuts.desktopMenu.where", rebindable: false, desktopMenu: true, desktopAppOnly: true, handler: "apps/desktop/src/main/appMenu.ts" },
   { id: "history", group: "global", scope: "global", defaults: { mac: [{ mod: true, key: "[" }, { mod: true, key: "]" }] }, label: "keyboardShortcuts.history", where: "keyboardShortcuts.desktopMenu.where", rebindable: false, desktopMenu: true, pair: true, desktopAppOnly: true, handler: "apps/desktop/src/main/historyNavigation.ts" },
   { id: "history-other", group: "global", scope: "global", defaults: { other: [{ alt: true, key: "ArrowLeft" }, { alt: true, key: "ArrowRight" }] }, label: "keyboardShortcuts.history", where: "keyboardShortcuts.desktopMenu.where", rebindable: false, desktopMenu: true, pair: true, desktopAppOnly: true, handler: "apps/desktop/src/main/historyNavigation.ts" },
-  // The assistant's otter (#proj-assistant:#21): ASSISTANT_OTTER_SHORTCUT_DEFAULT, changed in this panel (its
-  // Settings-era choice still counts, overridesState.ts); matched by KeyboardEvent.code.
-  { id: "assistant-otter", group: "global", scope: "global", defaults: { all: [{ mod: true, shift: true, key: "." }] }, label: "keyboardShortcuts.assistantOtter", where: "keyboardShortcuts.assistantOtter.where", rebindable: true, textField: "never", physical: true, assistantOtter: true, handler: `${WEB}/assistant/AssistantOtterShortcut.tsx` },
 
   { id: "new-line", group: "message-box", scope: "composer", defaults: { all: [SHIFT_ENTER] }, label: "keyboardShortcuts.newLine", where: "keyboardShortcuts.newLine.where", rebindable: false, handler: `${WEB}/features/composer/MessageInput.tsx` },
   { id: "send", group: "message-box", scope: "composer", defaults: { all: [MOD_ENTER] }, label: "keyboardShortcuts.send", where: "keyboardShortcuts.send.where", rebindable: false, handler: `${WEB}/features/composer/MessageInput.tsx` },
   { id: "send-as-task", group: "message-box", scope: "composer", defaults: { all: [SEND_AS_TASK_SHORTCUT] }, label: "keyboardShortcuts.sendAsTask", where: "keyboardShortcuts.sendAsTask.where", rebindable: true, eitherMod: true, handler: `${WEB}/features/composer/MessageInput.tsx` },
   { id: "undo-mention", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, key: "Z" }] }, label: "keyboardShortcuts.undoMention", where: "keyboardShortcuts.undoMention.where", rebindable: false, eitherMod: true, handler: `${WEB}/features/composer/MessageInput.tsx` },
+  // The format bar's inline tools (composerFormatShortcuts.ts), in both the textarea and the live Markdown editor.
+  // Link is ⌘⇧U (Slack's): ⌘K is search's, which takes it in a text field too (Kirby).
+  { id: "format-bold", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, key: "B" }] }, label: "message.composer.format.bold", where: "keyboardShortcuts.formatText.where", rebindable: true, handler: COMPOSER_FORMAT_SHORTCUTS },
+  { id: "format-italic", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, key: "I" }] }, label: "message.composer.format.italic", where: "keyboardShortcuts.formatText.where", rebindable: true, handler: COMPOSER_FORMAT_SHORTCUTS },
+  { id: "format-strikethrough", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, shift: true, key: "X" }] }, label: "message.composer.format.strikethrough", where: "keyboardShortcuts.formatText.where", rebindable: true, handler: COMPOSER_FORMAT_SHORTCUTS },
+  { id: "format-code", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, key: "E" }] }, label: "message.composer.format.code", where: "keyboardShortcuts.formatText.where", rebindable: true, handler: COMPOSER_FORMAT_SHORTCUTS },
+  { id: "format-link", group: "message-box", scope: "composer", defaults: { all: [{ mod: true, shift: true, key: "U" }] }, label: "message.composer.format.link", where: "keyboardShortcuts.formatText.where", rebindable: true, handler: COMPOSER_FORMAT_SHORTCUTS },
+  { id: "voice-dictation", group: "message-box", scope: "dictationBox", defaults: { all: [VOICE_DICTATION_SHORTCUT] }, label: "keyboardShortcuts.voiceDictation", where: "keyboardShortcuts.voiceDictation.where", rebindable: true, voiceDictation: true, handler: `${WEB}/features/composer/voiceDictationLazyHost.ts` },
 
-  { id: "search-channel", group: "channels-threads", scope: "conversation", defaults: { all: [MOD_F] }, label: "keyboardShortcuts.searchChannel", where: "keyboardShortcuts.searchChannel.where", rebindable: true, handler: `${WEB}/features/channel/ChatPanel.tsx`, matches: isThreadSearchShortcut },
-  { id: "search-thread", group: "channels-threads", scope: "thread", defaults: { all: [MOD_F] }, label: "keyboardShortcuts.searchThread", where: "keyboardShortcuts.searchThread.where", rebindable: true, handler: `${WEB}/features/thread/useThreadSearch.ts`, matches: isThreadSearchShortcut },
+  { id: "search-channel", group: "channels-threads", scope: "conversation", defaults: { all: [MOD_F] }, label: "keyboardShortcuts.searchChannel", where: "keyboardShortcuts.searchChannel.where", rebindable: true, handler: `${WEB}/features/channel/ChatPanel.tsx`, matches: isFindShortcut },
+  { id: "search-thread", group: "channels-threads", scope: "thread", defaults: { all: [MOD_F] }, label: "keyboardShortcuts.searchThread", where: "keyboardShortcuts.searchThread.where", rebindable: true, handler: `${WEB}/features/thread/useThreadSearch.ts`, matches: isFindShortcut },
   { id: "previous-match", group: "channels-threads", scope: "threadSearch", defaults: { all: [SHIFT_ENTER] }, label: "keyboardShortcuts.previousMatch", where: "keyboardShortcuts.previousMatch.where", rebindable: false, handler: `${WEB}/features/thread/ThreadSearchBar.tsx` },
   // raft-ui's message list handles it; VirtualMessageTimeline leaves Ctrl out.
   { id: "jump-ends", group: "channels-threads", scope: "messageList", defaults: { mac: [{ mod: true, key: "ArrowUp" }, { mod: true, key: "ArrowDown" }] }, label: "keyboardShortcuts.jumpEnds", where: "keyboardShortcuts.jumpEnds.where", rebindable: true, pair: true, handler: `${WEB}/components/message/VirtualMessageTimeline.tsx` },
 
   // Desktop app only (Artea): a browser keeps ⌘W / Ctrl+W for closing the tab.
-  { id: "close-preview", group: "previews-comments", scope: "lightbox", defaults: { all: [{ mod: true, key: "W" }] }, label: "keyboardShortcuts.closePreview", where: "keyboardShortcuts.closePreview.where", rebindable: false, eitherMod: true, desktopAppOnly: true, handler: `${WEB}/components/FileViewerShell.tsx` },
+  // A preview open over a tab closes first: the lightbox is a modal layer, so ⌘W never reaches "close-tab" under it.
+  { id: "close-preview", group: "previews-comments", scope: "lightbox", defaults: { all: [{ mod: true, key: "W" }] }, label: "keyboardShortcuts.closePreview", where: "keyboardShortcuts.closePreview.where", rebindable: false, eitherMod: true, desktopAppOnly: true, shadows: ["close-tab"], handler: `${WEB}/components/FileViewerShell.tsx` },
+  // A video's speed, through Raft's own player (raft-ui useVideoShortcuts, raft-design patterns/video.md), in a message
+  // and in its preview: by the character typed, so < and > on any layout; never from a text field (the comment box).
+  { id: "video-speed", group: "previews-comments", scope: "video", defaults: { all: [{ key: "<" }, { key: ">" }] }, display: [{ keys: ["<", ">"] }], label: "keyboardShortcuts.videoSpeed", where: "keyboardShortcuts.videoSpeed.where", rebindable: false, pair: true, repeat: true, handler: `${WEB}/components/message/video/VideoPreviewBody.tsx` },
   // Also apps/artifacts/ArtifactShellComments.tsx, through the same matcher.
   { id: "comment-selection", group: "previews-comments", scope: "filePreview", defaults: { all: [COMMENT_SHORTCUT] }, label: "keyboardShortcuts.commentSelection", rebindable: true, textField: "never", handler: `${WEB}/components/message/AttachmentCommentMargin.tsx`, matches: isCommentShortcut },
 
@@ -168,6 +193,22 @@ export const SHORTCUT_COMMANDS: readonly ShortcutCommand[] = [
   { id: "undo-draft", group: "artifacts", scope: "artifactReview", defaults: { all: [{ mod: true, key: "Z" }] }, label: "artifacts.review.undo", rebindable: false, textField: "never", eitherMod: true, handler: `${WEB}/apps/artifacts/ArtifactReviewParts.tsx`, matches: isDraftUndoShortcut },
   // ⌘Y works on a Mac too: the handler takes either modifier on every platform.
   { id: "redo-draft", group: "artifacts", scope: "artifactReview", defaults: { all: [{ mod: true, shift: true, key: "Z" }, { mod: true, key: "Y" }] }, label: "artifacts.review.redo", rebindable: false, textField: "never", eitherMod: true, handler: `${WEB}/apps/artifacts/ArtifactReviewParts.tsx`, matches: isDraftRedoShortcut },
+
+  // The workspace tabs shell's keys (raft-design tabs-and-panes.md, Keyboard; #1513): the browser's and the desktop
+  // app's tab keys only in the desktop app, where no browser owns them (⌘T and + wait for the New tab page); ⌘↩ on
+  // both, in a pane. They act on the pane the person last used. No key picks a tab by its place: ⌘1…⌘9 stay
+  // Switch workspace.
+  { id: "close-tab", group: "tabs", scope: "global", defaults: { all: [{ mod: true, key: "W" }] }, label: "keyboardShortcuts.closeTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "new-tab", group: "tabs", scope: "global", defaults: { all: [{ mod: true, key: "T" }] }, label: "keyboardShortcuts.newTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "reopen-tab", group: "tabs", scope: "global", defaults: { all: [{ mod: true, shift: true, key: "T" }] }, label: "keyboardShortcuts.reopenTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  // ⌃Tab is Ctrl on a Mac too; a Mac also has ⌘⌥→ / ⌘⌥←. One command per platform, as History's.
+  { id: "next-tab", group: "tabs", scope: "global", defaults: { mac: [{ ctrl: true, key: "Tab" }, { mod: true, alt: true, key: "ArrowRight" }] }, label: "keyboardShortcuts.nextTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "next-tab-other", group: "tabs", scope: "global", defaults: { other: [{ ctrl: true, key: "Tab" }] }, label: "keyboardShortcuts.nextTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "previous-tab", group: "tabs", scope: "global", defaults: { mac: [{ ctrl: true, shift: true, key: "Tab" }, { mod: true, alt: true, key: "ArrowLeft" }] }, label: "keyboardShortcuts.previousTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "previous-tab-other", group: "tabs", scope: "global", defaults: { other: [{ ctrl: true, shift: true, key: "Tab" }] }, label: "keyboardShortcuts.previousTab", where: "keyboardShortcuts.tabs.where", rebindable: false, desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "next-pane", group: "tabs", scope: "global", defaults: { all: [{ key: "F6" }] }, label: "keyboardShortcuts.nextPane", where: "keyboardShortcuts.tabs.where", rebindable: false, textField: "always", desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "previous-pane", group: "tabs", scope: "global", defaults: { all: [{ shift: true, key: "F6" }] }, label: "keyboardShortcuts.previousPane", where: "keyboardShortcuts.tabs.where", rebindable: false, textField: "always", desktopAppOnly: true, workspaceTabs: true, handler: SHELL_KEYS },
+  { id: "maximize-pane", group: "tabs", scope: "workspacePane", defaults: { all: [MOD_ENTER] }, label: "keyboardShortcuts.maximizePane", where: "keyboardShortcuts.maximizePane.where", rebindable: true, textField: "never", workspaceTabs: true, handler: SHELL_KEYS },
 
   { id: "save-computer-description", group: "other", scope: "computerEditor", defaults: { all: [MOD_ENTER] }, label: "keyboardShortcuts.saveComputerDescription", where: "keyboardShortcuts.saveComputerDescription.where", rebindable: true, eitherMod: true, handler: `${WEB}/features/computer/useMachineDetailEditors.ts` },
   // Also components/task/ChannelSideArea.tsx, for the side sections' divider.

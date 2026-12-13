@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "id": "left_out_row_read_omits_it_removed",
+  "rule": "left_out",
+  "title": "The row a lagging first window left out is re-read, and the row read leaves it out too: removed",
+  "why": "The row read's answer decides, \"not listed\" included: a single-row read answers for the row it was asked for, so leaving it out says the row is not in the viewer's Activity (Done, read away, access lost). The row goes, and no list is re-read for it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (activityRowLeftOut)",
+      "packages/web/src/store/inboxRowPosition.ts (mergeAnswerByPosition, applyRowAnswer)"
+    ],
+    "app": [
+      "botiverse/mobile#6621 (ActivityRowPosition.kt, SharedActivityStore.kt: mergeAnswerByPositionLocked, applyRowAnswerLocked)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "105", "counts": true, "mentionsViewer": false },
+    { "act": "leftOut", "by": "firstWindow" },
+    { "act": "leftOut", "by": "rowRead" }
+  ],
+  "checkpoints": [
+    { "afterStep": 2, "row": { "unreadCount": 1, "position": "105" }, "removed": false, "reread": true }
+  ],
+  "expect": { "removed": true, "reread": true }
+}

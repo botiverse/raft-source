@@ -48,9 +48,18 @@ export function clearSessionReadyDeliveryRetry(ap: PendingInboxDeliveryProcess):
 }
 
 export function samePendingDelivery(left: AgentMessage, right: AgentMessage): boolean {
+  if (left === right) return true;
   if (left.message_id && right.message_id) return left.message_id === right.message_id;
   if (typeof left.seq === "number" && left.seq > 0 && typeof right.seq === "number" && right.seq > 0) {
     return left.seq === right.seq;
+  }
+  if (left.seq === 0 && right.seq === 0 && !left.message_id && !right.message_id) {
+    return left.channel_id === right.channel_id
+      && left.sender_id === right.sender_id
+      && left.sender_name === right.sender_name
+      && left.timestamp === right.timestamp
+      && left.content === right.content
+      && (left.third_party_event?.id ?? null) === (right.third_party_event?.id ?? null);
   }
   return false;
 }

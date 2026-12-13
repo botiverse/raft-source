@@ -173,6 +173,49 @@ function providerIdSet(ids: unknown): ReadonlySet<string> {
   return new Set(Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : []);
 }
 
+/**
+ * Server-listed Built-in models that require Computer-side model metadata
+ * (for example mandatory adaptive thinking) even when a user stores the model
+ * as `kind: "custom"` solely to override `contextWindow` or `maxOutputTokens`.
+ * Narrowed to these models so existing agents on older Computers running other
+ * server-listed models with custom limits continue to start untouched.
+ */
+const CATALOG_REQUIRED_FOR_CUSTOM_LIMITS_MODEL_IDS: ReadonlySet<string> = new Set([
+  "minimax/MiniMax-M4",
+  "minimax-cn/MiniMax-M4",
+]);
+
+/**
+ * Returns the server-listed Built-in catalog model ID that `config` selects
+ * when the Computer's non-empty reported `builtin` model catalog does not offer
+ * it (meaning an older Computer cannot run this model until upgraded).
+ * Returns null when the model is supported, not in the server's Built-in
+ * catalog (so upgrading would not add it), or the catalog is empty.
+ */
+export function builtInCatalogModelNeedingNewerComputer(
+  config: RuntimeConfig,
+  supportedModelIds: ReadonlySet<string>,
+): string | null {
+  if (supportedModelIds.size === 0) return null;
+  const selection = builtInCatalogSelection(config);
+  if (!selection) return null;
+  const providerModels = PI_BUILTIN_PROVIDER_MODELS[selection.providerId] ?? [];
+  if (selection.model.kind === "preset") {
+    const catalogId = selection.model.id;
+    const isServerListed = providerModels.some((candidate) => candidate.id === catalogId);
+    if (isServerListed && !supportedModelIds.has(catalogId)) return catalogId;
+    return null;
+  }
+  const listedCatalogId = `${selection.providerId}/${selection.model.name}`;
+  if (
+    CATALOG_REQUIRED_FOR_CUSTOM_LIMITS_MODEL_IDS.has(listedCatalogId) &&
+    !supportedModelIds.has(listedCatalogId)
+  ) {
+    return listedCatalogId;
+  }
+  return null;
+}
+
 /** Validate only the closed Built-in preset namespace; gateways are intentionally out of scope. */
 export function assertBuiltInPresetSupportedByCatalog(
   config: RuntimeConfig,
@@ -190,6 +233,9 @@ export function assertBuiltInPresetSupportedByCatalog(
   );
   const { supportedModelIds } = catalog;
   if (selection.model.kind === "custom") {
+    const listedCatalogId = `${selection.providerId}/${requestedModel}`;
+    const listedWithLimits = (PI_BUILTIN_PROVIDER_MODELS[selection.providerId] ?? [])
+      .some((candidate) => candidate.id === listedCatalogId);
     // task #10: only a Computer that says it runs a typed id on this provider
     // may get one; an older one would refuse the config, or fail to resolve
     // the model, at start.
@@ -197,8 +243,6 @@ export function assertBuiltInPresetSupportedByCatalog(
       // A listed model is stored as custom only for its limits
       // (normalizeBuiltInPresetCustomModel): the user did pick from the
       // list, so the way out is the limits, not another model.
-      const listedWithLimits = (PI_BUILTIN_PROVIDER_MODELS[selection.providerId] ?? [])
-        .some((candidate) => candidate.id === `${selection.providerId}/${requestedModel}`);
       throw new BuiltInModelCatalogError(
         "builtin_custom_model_upgrade_required",
         listedWithLimits
@@ -206,6 +250,19 @@ export function assertBuiltInPresetSupportedByCatalog(
           : "This Computer is too old to run a model ID that is not in its list. Upgrade the Computer, or choose a model from the list.",
         {
           requestedModel,
+          daemonVersion: target.daemonVersion,
+          computerVersion: target.computerVersion,
+          catalogRuntimeVersion: catalog.catalogRuntimeVersion,
+          recovery: "upgrade_or_reselect",
+        },
+      );
+    }
+    if (CATALOG_REQUIRED_FOR_CUSTOM_LIMITS_MODEL_IDS.has(listedCatalogId) && !supportedModelIds.has(listedCatalogId)) {
+      throw new BuiltInModelCatalogError(
+        "builtin_model_unsupported_by_target",
+        "The selected model is not supported by the target Computer. Upgrade the Computer or explicitly choose a supported model.",
+        {
+          requestedModel: listedCatalogId,
           daemonVersion: target.daemonVersion,
           computerVersion: target.computerVersion,
           catalogRuntimeVersion: catalog.catalogRuntimeVersion,

@@ -1,6 +1,6 @@
 {
   "schema": "raft-sdk-operations.v1",
-  "version": "c6a701a3dfebb25b",
+  "version": "78daeae075433086",
   "operations": [
     {
       "name": "identity.whoami",
@@ -363,7 +363,8 @@
                   "type": "string",
                   "enum": [
                     "user",
-                    "agent"
+                    "agent",
+                    "external"
                   ]
                 },
                 "id": {
@@ -483,7 +484,8 @@
                   "type": "string",
                   "enum": [
                     "user",
-                    "agent"
+                    "agent",
+                    "external"
                   ]
                 },
                 "id": {
@@ -811,6 +813,86 @@
         "arg": "idempotencyKey"
       },
       "capability": [
+        "send"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": false,
+        "boundBy": []
+      }
+    },
+    {
+      "name": "messages.edit",
+      "toolName": "messages_edit",
+      "description": "Replace the text of a message you sent, shortly after sending it (the Server's window, 2 minutes today; later, send a correction instead). It changes text only, and a card message is changed with messages.updateCard. Agents that may have read the earlier text get a notice; people see it marked as edited.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "A message you sent: its id (full or short). Only your own, only shortly after sending it (the Server's window, 2 minutes today)."
+          },
+          "content": {
+            "type": "string",
+            "description": "The new text; it replaces the whole text. An edit changes text only: files cannot be added or removed."
+          },
+          "requestId": {
+            "type": "string",
+            "description": "One id per logical edit; generated when omitted. Reuse it to retry: the same edit with the same id answers the first result."
+          }
+        },
+        "required": [
+          "messageId",
+          "content"
+        ]
+      },
+      "sideEffect": "write",
+      "idempotency": {
+        "kind": "key",
+        "arg": "requestId"
+      },
+      "capability": [
+        "read",
+        "send"
+      ],
+      "modelOnly": false,
+      "mayInterrupt": false,
+      "consumes": {
+        "model": [],
+        "code": []
+      },
+      "output": {
+        "mayBeLarge": false,
+        "boundBy": []
+      }
+    },
+    {
+      "name": "messages.delete",
+      "toolName": "messages_delete",
+      "description": "Delete, for everyone, a message you sent, shortly after sending it (the Server's window, 2 minutes today). What was already read cannot be recalled: if it held a key or token, rotate it.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string",
+            "description": "A message you sent: its id (full or short). Only your own, only shortly after sending it (the Server's window, 2 minutes today). It is deleted for everyone; what was already read cannot be recalled."
+          }
+        },
+        "required": [
+          "messageId"
+        ]
+      },
+      "sideEffect": "write",
+      "idempotency": {
+        "kind": "natural"
+      },
+      "capability": [
+        "read",
         "send"
       ],
       "modelOnly": false,
@@ -1525,7 +1607,7 @@
     {
       "name": "artifacts.follow",
       "toolName": "artifacts_follow",
-      "description": "Follow an artifact: others' comments on it, and versions that change a file you last pushed, reach you. Pushing or commenting follows it already, unless you unfollowed it.",
+      "description": "Follow an artifact: others' comments on it, and versions that change a file you last pushed, reach you. Pushing or commenting follows it already, unless you unfollowed it; a direct @mention follows it too, even after you unfollowed it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1561,7 +1643,7 @@
     {
       "name": "artifacts.unfollow",
       "toolName": "artifacts_unfollow",
-      "description": "Stop following an artifact. Mentions still reach you, and pushing or commenting won't follow it again until you follow it.",
+      "description": "Stop following an artifact. A direct @mention still reaches you and follows it again; pushing or commenting won't.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -1678,13 +1760,13 @@
     {
       "name": "artifacts.saveAttachment",
       "toolName": "artifacts_save_attachment",
-      "description": "Save an attachment (attachmentId: the id a message shows after the file name) as a new artifact, as \"Save as Artifact\" on the web: homed in the conversation it was sent in, titled after the file; you own and follow it, and the attachment links to it on the web. Saving one already saved answers that artifact. Files up to 15 MiB (16 MiB for text); the copy counts against the server's monthly file upload quota.",
+      "description": "Save an attachment (attachmentId: the id a message shows on the file's `[raft attachment id=…]` line) as a new artifact, as \"Save as Artifact\" on the web: homed in the conversation it was sent in, titled after the file; you own and follow it, and the attachment links to it on the web. Saving one already saved answers that artifact. Files up to 15 MiB (16 MiB for text); the copy counts against the server's monthly file upload quota.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "attachmentId": {
             "type": "string",
-            "description": "The attachment's id, as a message shows it after the file name: (id:<id>).",
+            "description": "The attachment's id, as a message shows it on the file's line: [raft attachment id=<id>].",
             "minLength": 1
           }
         },
@@ -1918,6 +2000,7 @@
                 "enum": [
                   "channel:create",
                   "agent:create",
+                  "agent:create_external",
                   "channel:add_member",
                   "integration:approve_agent_login",
                   "integration:connect_mcp",
@@ -1929,7 +2012,8 @@
                   "plan:upgrade",
                   "channel:invite_external",
                   "agent:migrate",
-                  "question:ask"
+                  "question:ask",
+                  "agent:migrate_batch"
                 ],
                 "description": "Which variant this is; the other fields apply per type as their descriptions say."
               },
@@ -1937,7 +2021,7 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 120,
-                "description": "Only for type channel:create, agent:create, integration:register_app, integration:update_app_registration."
+                "description": "Only for type channel:create, agent:create, agent:create_external, integration:register_app, integration:update_app_registration."
               },
               "visibility": {
                 "type": "string",
@@ -1950,7 +2034,7 @@
               "description": {
                 "type": "string",
                 "maxLength": 1000,
-                "description": "Only for type channel:create, agent:create, integration:register_app, integration:update_app_registration."
+                "description": "Only for type channel:create, agent:create, agent:create_external, integration:register_app, integration:update_app_registration."
               },
               "initialHumans": {
                 "type": "array",
@@ -1973,7 +2057,7 @@
               "draftHint": {
                 "type": "string",
                 "maxLength": 2000,
-                "description": "Why the agent prepared this for you. Shows below the form on the card; not the action itself. Only for type channel:create, agent:create, channel:add_member, integration:approve_agent_login, integration:connect_mcp, integration:install_marketplace_app, integration:register_app, integration:update_app_registration, integration:recover_app_owner, feedback:submit, channel:invite_external, agent:migrate."
+                "description": "Why the agent prepared this for you. Shows below the form on the card; not the action itself. Only for type channel:create, agent:create, agent:create_external, channel:add_member, integration:approve_agent_login, integration:connect_mcp, integration:install_marketplace_app, integration:register_app, integration:update_app_registration, integration:recover_app_owner, feedback:submit, channel:invite_external, agent:migrate, agent:migrate_batch."
               },
               "suggestedComputer": {
                 "type": "string",
@@ -2010,6 +2094,23 @@
                 "minLength": 1,
                 "maxLength": 200,
                 "description": "Cloud agent model id, only with hosting: \"antiproton\"; omit for the default. An id the cloud runtime does not offer is refused, and the refusal lists the offered ids. Only for type agent:create."
+              },
+              "runBy": {
+                "type": "string",
+                "enum": [
+                  "proposer",
+                  "human"
+                ],
+                "description": "Who runs the new agent. \"proposer\" (default): you run and control it, and you get its login after the person confirms (claim it within 24 hours). \"human\": it runs somewhere else and a person signs it in there. Only for type agent:create_external."
+              },
+              "channels": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 120
+                },
+                "description": "Channels the new agent joins when the person confirms, by name (#name), at most 10. The person can drop any of them. Only for type agent:create_external."
               },
               "channel": {
                 "type": "string",
@@ -2080,11 +2181,34 @@
               },
               "reason": {
                 "type": "string",
-                "description": "For plan:upgrade: one plain sentence (up to 200 characters) saying why this person needs Pro, shown on the card as plain text (no markup; links are not clickable). Why you ask, in plain text (up to 300 characters); shown on the card as the reason. Only for type integration:connect_mcp, plan:upgrade, question:ask."
+                "description": "For plan:upgrade: one plain sentence (up to 200 characters) saying what this person was trying to do and what they can do without upgrading, shown on the card as plain text (no markup; links are not clickable). Why you ask, in plain text (up to 300 characters); shown on the card as the reason. Only for type integration:connect_mcp, plan:upgrade, question:ask."
               },
               "revision": {
                 "type": "integer",
                 "minimum": 0,
+                "description": "Only for type integration:connect_mcp."
+              },
+              "addressee": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "user"
+                    ]
+                  },
+                  "userId": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "userId"
+                ],
+                "description": "Only for type integration:connect_mcp."
+              },
+              "expiresAt": {
+                "type": "string",
                 "description": "Only for type integration:connect_mcp."
               },
               "setupUrl": {
@@ -2235,9 +2359,7 @@
               },
               "expiresInMinutes": {
                 "type": "integer",
-                "minimum": 5,
-                "maximum": 43200,
-                "description": "Only for type question:ask."
+                "description": "Only for type question:ask, agent:migrate_batch."
               },
               "questions": {
                 "type": "array",
@@ -2330,6 +2452,38 @@
                   }
                 },
                 "description": "Only for type question:ask."
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "agent": {
+                      "type": "string",
+                      "description": "The agent to move, by handle (@name).",
+                      "minLength": 1,
+                      "maxLength": 120
+                    },
+                    "from": {
+                      "type": "string",
+                      "description": "The Computer the agent is on now, by name.",
+                      "minLength": 1,
+                      "maxLength": 120
+                    },
+                    "to": {
+                      "type": "string",
+                      "description": "The Computer to move it to, by name.",
+                      "minLength": 1,
+                      "maxLength": 120
+                    }
+                  },
+                  "required": [
+                    "agent",
+                    "from",
+                    "to"
+                  ]
+                },
+                "description": "The moves, 1 to 10, in the order they run. Each agent once. Only for type agent:migrate_batch."
               }
             },
             "required": [
@@ -3121,7 +3275,8 @@
                   "type": "string",
                   "enum": [
                     "user",
-                    "agent"
+                    "agent",
+                    "external"
                   ]
                 },
                 "id": {
@@ -3479,6 +3634,23 @@
           "target": {
             "type": "string",
             "description": "A channel, DM, or thread target."
+          },
+          "imOffset": {
+            "type": "integer",
+            "description": "In a channel bridged to Slack or Feishu: the first of its Slack/Feishu members to list (0 by default).",
+            "minimum": 0
+          },
+          "imLimit": {
+            "type": "integer",
+            "description": "How many Slack/Feishu members to list (50 by default, at most 200).",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "imQuery": {
+            "type": "string",
+            "description": "List only the Slack/Feishu members whose name contains this text.",
+            "minLength": 1,
+            "maxLength": 80
           }
         },
         "required": [

@@ -10,7 +10,7 @@ import {
   ContextMenuTrigger,
 } from "@botiverse/raft-ui";
 import type { RailPlaceApp, RailPlaceKey } from "@botiverse/raft-shared";
-import { AppPlaceMenuItems } from "./RailAppPlace";
+import { AppPlaceMenuItems } from "./AppPlaceMenuItems";
 import { useCloseOnRailDrag } from "./railDrag";
 
 /**

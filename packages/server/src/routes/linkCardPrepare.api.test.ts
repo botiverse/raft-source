@@ -67,7 +67,7 @@ test("prepare: phase prepare within 2.5 s; the description parsed strictly and s
     "no operation_id and no update_token: prepare can't reach a write");
   assert.deepEqual(call.body, { version: 2, phase: "prepare", url: fx.url, action_id: "merge", card_revision: "cr-1", claimed: { business_revision: "br-1" },
     prepared_action_id: call.body.prepared_action_id, locale: "zh-CN" });
-  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500 });
+  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500, context: { appId: fx.client.id, serverId: fx.server.id } });
   assert.equal(call.header.typ, "raft-card-action+jwt");
   assert.equal(call.claims.phase, "prepare");
   assert.equal(call.claims.iss, oidcIssuer(undefined, fx.server.id));

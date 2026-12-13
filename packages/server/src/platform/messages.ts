@@ -42,8 +42,6 @@ export async function messageSource(viewer: ViewActor, messageId: string): Promi
     case "agent":
       actor = { type: viewer.type, id: viewer.id };
       break;
-    case "delegated":
-      return null;
     default:
       return assertNeverViewActor(viewer);
   }
@@ -96,8 +94,6 @@ export async function messageInvolvedHumans(viewer: ViewActor, messageId: string
     case "agent":
       actor = { type: viewer.type, id: viewer.id };
       break;
-    case "delegated":
-      return [];
     default:
       return assertNeverViewActor(viewer);
   }

@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import type { RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 
-import { RuntimeModelSourceCache, type RuntimeModelDetect } from "./modelSourceCache";
+import { ANTIGRAVITY_DEGRADED_MODEL_CACHE_FRESH_MS, RuntimeModelSourceCache, type RuntimeModelDetect } from "./modelSourceCache";
 
-function live(id: string): RuntimeModelSourceOutcome {
-  return { kind: "live", value: { models: [{ id, label: id, verified: "launchable" }] } };
+function live(...ids: string[]): RuntimeModelSourceOutcome {
+  return { kind: "live", value: { models: ids.map((id) => ({ id, label: id, verified: "launchable" })) } };
 }
 
 /** A detector that answers from a queue and records each call's mode. */
@@ -148,18 +148,35 @@ test("a confirmed absence (runtime_not_found: not_installed, or no reason) drops
 test("Antigravity's list (one agy session per listing) stays fresh for a day; other runtimes keep the short window", async () => {
   let now = 0;
   const cache = new RuntimeModelSourceCache(() => now);
-  const agy = scripted(live("a"), live("b"), live("e"));
+  const agy = scripted(live("a1", "a2"), live("b1", "b2"), live("e1", "e2"));
   const codex = scripted(live("c"), live("d"));
   await cache.read("antigravity", agy.detect);
   await cache.read("codex", codex.detect);
   now = 24 * 60 * 60_000 - 1;
-  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: live("a"), cache: "fresh" });
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: live("a1", "a2"), cache: "fresh" });
   assert.equal((await cache.read("codex", codex.detect)).cache, "stale");
   now = 24 * 60 * 60_000;
-  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: live("a"), cache: "stale" });
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: live("a1", "a2"), cache: "stale" });
   await settle();
   assert.deepEqual(agy.calls, ["foreground", "background"]);
-  assert.deepEqual(await cache.read("antigravity", agy.detect, { force: true }), { outcome: live("e"), cache: "forced" }, "the form's refresh still bypasses the window");
+  assert.deepEqual(await cache.read("antigravity", agy.detect, { force: true }), { outcome: live("e1", "e2"), cache: "forced" }, "the form's refresh still bypasses the window");
+});
+
+test("#proj-runtime:#154: a degraded 1-model Antigravity list uses the short 5m fresh window and returns to 24h once recovered", async () => {
+  let now = 0;
+  const cache = new RuntimeModelSourceCache(() => now);
+  const degraded = live("gemini-pro-orchestrator-neon");
+  const full = live("gemini-4-neon", "gemini-pro-orchestrator-neon");
+  const agy = scripted(degraded, full);
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: degraded, cache: "miss" });
+  now = ANTIGRAVITY_DEGRADED_MODEL_CACHE_FRESH_MS - 1;
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: degraded, cache: "fresh" });
+  now = ANTIGRAVITY_DEGRADED_MODEL_CACHE_FRESH_MS;
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: degraded, cache: "stale" });
+  await settle();
+  assert.deepEqual(agy.calls, ["foreground", "background"]);
+  now += 24 * 60 * 60_000 - 1;
+  assert.deepEqual(await cache.read("antigravity", agy.detect), { outcome: full, cache: "fresh" });
 });
 
 test("peek returns the last live list at any age without a detection, and nothing once it is dropped", async () => {
@@ -171,4 +188,24 @@ test("peek returns the last live list at any age without a detection, and nothin
   assert.deepEqual(cache.peek("antigravity"), (live("a") as Extract<RuntimeModelSourceOutcome, { kind: "live" }>).value);
   cache.store("antigravity", { kind: "unsupported" });
   assert.equal(cache.peek("antigravity"), null);
+});
+
+test("#proj-runtime:#157: a non-forced read arriving during an in-flight forced refresh joins it instead of returning the pre-refresh list", async () => {
+  const cache = new RuntimeModelSourceCache(() => 0, 60_000);
+  cache.store("antigravity", live("old-1", "old-2"));
+  let release!: (outcome: RuntimeModelSourceOutcome) => void;
+  let calls = 0;
+  const detect: RuntimeModelDetect = () => {
+    calls += 1;
+    return new Promise((resolve) => { release = resolve; });
+  };
+  const forced = cache.read("antigravity", detect, { force: true });
+  const retry = cache.read("antigravity", detect, { force: false });
+  assert.equal(calls, 1, "joined the in-flight forced refresh without starting a second probe");
+  release(live("new-1", "new-2"));
+  assert.deepEqual(await forced, { outcome: live("new-1", "new-2"), cache: "forced" });
+  assert.deepEqual(await retry, { outcome: live("new-1", "new-2"), cache: "forced" });
+  // Once finished, a non-forced read returns the new list immediately as fresh.
+  assert.deepEqual(await cache.read("antigravity", detect, { force: false }), { outcome: live("new-1", "new-2"), cache: "fresh" });
+  assert.equal(calls, 1);
 });

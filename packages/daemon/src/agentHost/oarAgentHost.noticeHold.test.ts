@@ -268,3 +268,97 @@ test("OAR notice hold: batches that arrive while a notice's steer is in flight s
     await h.cleanup();
   }
 });
+
+test("OAR notice hold: purging a deleted held message by messageIds prevents old text from reaching the model at turn_end", async () => {
+  const { h, gate } = await heldTurnHarness();
+  try {
+    await h.host.deliverMessage("agent-1", message("m-first", { seq: 8000, content: "first notice" }), { deliveryId: "d-first" });
+    await until(() => outcomes(h, "steered").length === 1, "first notice steered");
+    await h.host.deliverMessage("agent-1", message("m-deleted", { seq: 8001, content: "SECRET_BEFORE_DELETE" }), { deliveryId: "d-deleted" });
+    await until(() => outcomes(h, "held_notice_outstanding").length === 1, "second notice held");
+
+    const purged = h.host.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageIds: ["m-deleted"],
+      deletedAt: "2026-12-02T20:05:00.000Z",
+      reason: "message_deleted",
+    });
+    assert.deepEqual(purged, { removedCount: 1, updatedCount: 0 });
+
+    gate.resolve();
+    await until(() => h.events.some((event) => event.name === "daemon.agent.notice_hold.released"), "hold released at turn_end");
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.equal(h.inputs.length, 1, "no new turn started for the purged message");
+    assert.equal(h.inputs.join("\n").includes("SECRET_BEFORE_DELETE"), false, "deleted text never reached the model");
+  } finally {
+    gate.resolve();
+    await h.cleanup();
+  }
+});
+
+test("OAR notice hold: updating an edited held message by messageUpdates delivers the current edited text at turn_end without losing it", async () => {
+  const { h, gate } = await heldTurnHarness();
+  try {
+    await h.host.deliverMessage("agent-1", message("m-first", { seq: 8100, content: "first notice" }), { deliveryId: "d-first" });
+    await until(() => outcomes(h, "steered").length === 1, "first notice steered");
+    await h.host.deliverMessage("agent-1", message("m-edited", { seq: 8101, content: "OLD_UNEDITED_BODY" }), { deliveryId: "d-edited" });
+    await until(() => outcomes(h, "held_notice_outstanding").length === 1, "second notice held");
+
+    const updated = h.host.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageUpdates: [{ messageId: "m-edited", content: "NEW_EDITED_BODY", editedAt: "2026-12-02T20:06:00.000Z" }],
+      reason: "message_edited",
+    });
+    assert.deepEqual(updated, { removedCount: 0, updatedCount: 1 });
+
+    gate.resolve();
+    await until(() => h.inputs.length === 2, "edited message starts the next turn");
+    assert.equal(h.inputs[1]!.includes("NEW_EDITED_BODY"), true, "edited text delivered at turn_end");
+    assert.equal(h.inputs[1]!.includes("OLD_UNEDITED_BODY"), false, "pre-edit text never reached the model");
+  } finally {
+    gate.resolve();
+    await h.cleanup();
+  }
+});
+
+test("OAR busy_hold (non-steering runtime): messageIds delete drops and messageUpdates edit replaces before turn_end release", async () => {
+  const gate = deferred();
+  let turns = 0;
+  const h = await harness({
+    turn: async (turn) => { turns += 1; if (turns === 1) await gate.promise; turn.say("done"); },
+    deps: {
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "grok",
+        installation: { kind: "available", via: "bundled" },
+        options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+        busyDelivery: "after_turn",
+      }),
+    },
+  });
+  try {
+    await h.host.start(request({ config: makeConfig({ runtime: "grok" }) }));
+    await until(() => h.inputs.length === 1, "first turn running");
+
+    await h.host.deliverMessage("agent-1", message("m-drop", { seq: 8200, content: "DROP_ME_BUSY_HOLD" }), { deliveryId: "d-drop" });
+    await h.host.deliverMessage("agent-1", message("m-keep", { seq: 8201, content: "OLD_BUSY_HOLD_TEXT" }), { deliveryId: "d-keep" });
+    await until(() => outcomes(h, "held_until_turn_end").length >= 2, "both held until turn_end");
+
+    const res = h.host.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageIds: ["m-drop"],
+      messageUpdates: [{ messageId: "m-keep", content: "FRESH_BUSY_HOLD_TEXT", editedAt: "2026-12-02T20:07:00.000Z" }],
+      reason: "message_edited",
+    });
+    assert.deepEqual(res, { removedCount: 1, updatedCount: 1 });
+
+    gate.resolve();
+    await until(() => h.inputs.length === 2, "remaining edited message delivered at turn_end");
+    assert.equal(h.inputs[1]!.includes("FRESH_BUSY_HOLD_TEXT"), true);
+    assert.equal(h.inputs[1]!.includes("OLD_BUSY_HOLD_TEXT"), false);
+    assert.equal(h.inputs[1]!.includes("DROP_ME_BUSY_HOLD"), false);
+  } finally {
+    gate.resolve();
+    await h.cleanup();
+  }
+});

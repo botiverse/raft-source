@@ -44,6 +44,7 @@ const RELEASE_NOTE_RECORD = "public.app_release_note_review_record(uuid, uuid, u
 // App Admin's guard looks the marker up; it never executes it.
 const MARKER = MARKETPLACE_PERMISSION_REVIEW_MARKER_FUNCTION;
 const BOTIVERSE_SERVER_ID = "95f993fa-2a68-4797-b8ae-7beb7d984ada";
+const RAFT_SERVER_ID = "bccd5969-5c94-498c-9221-625f87d5ca12";
 
 async function migrated(): Promise<PGlite> {
   const pg = new PGlite();
@@ -180,7 +181,7 @@ test("app_admin_operator decides reviews through the gated entries but cannot ca
       "SELECT migration_tag, applied_by FROM public.app_admin_privilege_receipts WHERE contract_key = $1",
       [APP_ADMIN_PRIVILEGE_CONTRACT_KEY],
     );
-    assert.equal(APP_ADMIN_PRIVILEGE_CONTRACT_KEY, "app-admin-functions-v13");
+    assert.equal(APP_ADMIN_PRIVILEGE_CONTRACT_KEY, "app-admin-functions-v15");
     assert.deepEqual(receipt, { migration_tag: APP_ADMIN_PRIVILEGE_MIGRATION_TAG, applied_by: "postgres" });
 
     const first = await publishRequest(pg);
@@ -616,8 +617,16 @@ test("one column of an extension's view granted to the role, or to a role it bel
 
 test("an extension's view with the default ACL, read through membership in its owner, still fails verification", async () => {
   const pg = await withOperator();
-  await extensionView(pg, "fixture_stat_statements");
-  await pg.exec(`CREATE ROLE fixture_owner NOLOGIN; ALTER VIEW public.fixture_stat_statements OWNER TO fixture_owner; GRANT fixture_owner TO ${APP_ADMIN_OPERATOR_ROLE}`);
+  await pg.exec(`
+    CREATE ROLE fixture_owner NOLOGIN;
+    GRANT CREATE ON SCHEMA public TO fixture_owner;
+    SET ROLE fixture_owner;
+    CREATE VIEW public.fixture_stat_statements AS SELECT 1 AS calls;
+    RESET ROLE;
+    REVOKE CREATE ON SCHEMA public FROM fixture_owner;
+    ALTER EXTENSION plpgsql ADD VIEW public.fixture_stat_statements;
+    GRANT fixture_owner TO ${APP_ADMIN_OPERATOR_ROLE};
+  `);
   const acl = await pg.query<{ relacl: unknown }>("SELECT relacl FROM pg_class WHERE oid = 'public.fixture_stat_statements'::regclass");
   assert.equal(acl.rows[0]?.relacl, null, "the default ACL: no grant was written");
   await assert.rejects(verifyAppAdminPrivileges(query(pg)), (error: unknown) => error instanceof AppAdminPrivilegeError && error.reason === "unexpected:public.fixture_stat_statements");
@@ -639,7 +648,7 @@ test("verification refuses every privilege beyond the contract, and the reconcil
     const cases: Array<[string, string, string]> = [
       ["table read", `GRANT SELECT ON public.users TO ${role}`, "unexpected:public.users"],
       ["column write", `GRANT UPDATE (name) ON public.oauth_clients TO ${role}`, "unexpected:public.oauth_clients"],
-      ["a credential column", `GRANT SELECT (client_secret) ON public.oauth_clients TO ${role}`, "unexpected:public.oauth_clients.client_secret:SELECT"],
+      ["a credential column", `GRANT SELECT (client_secret_hash) ON public.oauth_clients TO ${role}`, "unexpected:public.oauth_clients.client_secret_hash:SELECT"],
       ["a person's email", `GRANT SELECT (email) ON public.users TO ${role}`, "unexpected:public.users.email:SELECT"],
       ["a table nothing lists", `GRANT SELECT (id) ON public.agents TO ${role}`, "unexpected:public.agents.id:SELECT"],
       ["a listed column taken away", `REVOKE SELECT (name) ON public.users FROM ${role}`, "missing:public.users.name:SELECT"],
@@ -1295,6 +1304,249 @@ test("app_admin_operator reviews release notes through the three entries only, a
     assert.deepEqual(outbox, [
       { kind: "release_note_decided", release_note_id: noteId, cause: "app.release_note_approved" },
       { kind: "release_note_decided", release_note_id: noteId, cause: "app.release_note_taken_down" },
+    ]);
+  } finally {
+    await pg.close();
+  }
+});
+
+test("app_admin_review_summary: Botiverse owners and admins (people and agents), and /raft agents, read counts, App names, Server slugs and times only; every call is audited", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    // 51 publish requests: one more than an answer lists.
+    const publishes = [];
+    for (let i = 0; i < 51; i += 1) publishes.push(await publishRequest(pg));
+    const permission = await publishRequest(pg, "published");
+    await permissionRequest(pg, permission.clientId, permission.userId);
+    const card = await publishRequest(pg, "published");
+    const endpoint = await cardUrlRequest(pg, card.clientId);
+    const noted = await publishRequest(pg, "published");
+    await pg.query(
+      "INSERT INTO app_release_notes (id, client_id, title, body, state, created_by_type, created_by_id) VALUES (gen_random_uuid(), $1, 'Faster sync', 'Sync runs every minute.', 'pending_review', 'human', $2)",
+      [noted.clientId, noted.userId],
+    );
+    // An App whose new text waits for review, installed on a Server that has not confirmed its current text.
+    const texted = await publishRequest(pg, "published");
+    const currentId = randomUUID();
+    const pendingId = randomUUID();
+    await pg.query(
+      `INSERT INTO oauth_app_text_revisions (id, client_id, revision, name, description, when_to_use, state, created_by_type)
+       VALUES ($1, $3, 1, 'Fixture', 'Current text.', 'Current usage.', 'active', 'system'),
+              ($2, $3, 2, 'Fixture', 'Proposed text.', 'Proposed usage.', 'pending_review', 'system')`,
+      [currentId, pendingId, texted.clientId],
+    );
+    await pg.query("UPDATE oauth_clients SET text_current_revision_id = $1, text_pending_revision_id = $2 WHERE id = $3", [currentId, pendingId, texted.clientId]);
+    const installer = await publishRequest(pg, "published");
+    const confirmed = await publishRequest(pg, "published");
+    const [installerServer, confirmedServer] = await Promise.all([installer, confirmed].map(async ({ clientId }) => (
+      await pg.query<{ server_id: string }>("SELECT server_id FROM oauth_clients WHERE id = $1", [clientId])
+    ).rows[0]!.server_id));
+    await pg.query(
+      `INSERT INTO oauth_client_installs (id, server_id, client_id, installed_by_user_id, confirmed_text_revision_id)
+       VALUES (gen_random_uuid(), $1, $3, $4, NULL), (gen_random_uuid(), $2, $3, $4, $5)`,
+      [installerServer, confirmedServer, texted.clientId, texted.userId, currentId],
+    );
+    const installerSlug = (await pg.query<{ slug: string }>("SELECT slug FROM servers WHERE id = $1", [installerServer])).rows[0]!.slug;
+
+    const adminId = randomUUID();
+    await pg.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'botiverse-admin', 'fixture-value-not-a-credential')", [adminId, `${adminId}@example.test`]);
+    await botiverseAdmin(pg, adminId);
+    const memberId = randomUUID();
+    await pg.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'botiverse-member', 'fixture-value-not-a-credential')", [memberId, `${memberId}@example.test`]);
+    await pg.query("INSERT INTO server_members (server_id, user_id, role) VALUES ($1, $2, 'member')", [BOTIVERSE_SERVER_ID, memberId]);
+    // A Botiverse admin agent and member agent, a /raft agent, an agent of another Server and a deleted /raft agent.
+    const adminAgent = randomUUID();
+    const memberAgent = randomUUID();
+    const raftAgent = randomUUID();
+    const foreignAgent = randomUUID();
+    const deletedAgent = randomUUID();
+    await pg.query("INSERT INTO servers (id, name, slug, owner_id) VALUES ($1, 'raft', 'raft-fixture', $2) ON CONFLICT (id) DO NOTHING", [RAFT_SERVER_ID, adminId]);
+    await pg.query(
+      `INSERT INTO agents (id, server_id, name, deleted_at) VALUES ($1, $5, 'admin-agent', NULL), ($2, $6, 'raft-agent', NULL), ($3, $7, 'foreign-agent', NULL), ($4, $6, 'gone-agent', now()), ($8, $5, 'member-agent', NULL)`,
+      [adminAgent, raftAgent, foreignAgent, deletedAgent, BOTIVERSE_SERVER_ID, RAFT_SERVER_ID, installerServer, memberAgent],
+    );
+    await pg.query("INSERT INTO server_agent_members (server_id, agent_id, role) VALUES ($1, $2, 'admin'), ($1, $3, 'member')", [BOTIVERSE_SERVER_ID, adminAgent, memberAgent]);
+
+    type Summary = {
+      refused?: string;
+      countedAt: string;
+      categories: Array<{ category: string; count: number; oldestAt: string | null; items: Array<Record<string, unknown>>; truncated: boolean }>;
+      promptTextConfirmationByServer: Array<{ serverSlug: string; count: number }>;
+    };
+    const summary = async (type: string, id: string) => (await pg.query<{ result: Summary }>(
+      "SELECT public.app_admin_review_summary($1, $2) AS result", [type, id],
+    )).rows[0]!.result;
+
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    let byAgent: Summary;
+    let byPerson: Summary;
+    try {
+      for (const table of ["oauth_clients", "oauth_app_text_revisions", "oauth_client_installs", "app_release_notes", "servers", "server_members", "server_agent_members", "users", "agents", "integration_audit_events"]) {
+        await pg.query(`CREATE TEMP TABLE ${table} (id uuid)`);
+      }
+      // The role reads no text revision, install state or note itself: only through the entry.
+      assert.equal(await sqlState(pg.query("SELECT state FROM public.oauth_app_text_revisions LIMIT 0")), "42501");
+      assert.equal(await sqlState(pg.query("SELECT status FROM public.oauth_client_installs LIMIT 0")), "42501");
+      byAgent = await summary("agent", raftAgent);
+      byPerson = await summary("human", adminId);
+      assert.deepEqual((await summary("agent", adminAgent)).categories.map((entry) => entry.count), byAgent.categories.map((entry) => entry.count));
+      assert.deepEqual(await summary("human", memberId), { refused: "not_allowed" });
+      assert.deepEqual(await summary("agent", memberAgent), { refused: "not_allowed" });
+      assert.deepEqual(await summary("agent", foreignAgent), { refused: "not_allowed" });
+      assert.deepEqual(await summary("agent", deletedAgent), { refused: "not_allowed" });
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_review_summary('system', $1)", [adminId])), "RVW01");
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    assert.equal((await pg.query("SELECT 1 FROM pg_temp.integration_audit_events")).rows.length, 0);
+
+    assert.deepEqual(byAgent.categories.map((entry) => [entry.category, entry.count, entry.items.length, entry.truncated]), [
+      ["publish", 51, 50, true],
+      ["permission", 1, 1, false],
+      ["action_endpoint", 1, 1, false],
+      ["release_note", 1, 1, false],
+      ["prompt_text", 1, 1, false],
+      ["prompt_text_confirmation", 1, 1, false],
+    ]);
+    assert.deepEqual(byPerson.categories.map((entry) => entry.count), byAgent.categories.map((entry) => entry.count));
+    for (const entry of byAgent.categories) {
+      assert.ok(entry.oldestAt, entry.category);
+      for (const item of entry.items) assert.deepEqual(Object.keys(item).sort(), ["appName", "serverSlug", "submittedAt"]);
+    }
+    const confirmation = byAgent.categories.find((entry) => entry.category === "prompt_text_confirmation")!;
+    assert.deepEqual(confirmation.items.map((item) => [item.appName, item.serverSlug]), [["Fixture", installerSlug]]);
+    assert.deepEqual(byAgent.promptTextConfirmationByServer, [{ serverSlug: installerSlug, count: 1 }]);
+    // Nothing an App wrote but its name, and no id.
+    const text = JSON.stringify(byAgent);
+    for (const absent of ["A listed App.", "Proposed text.", "Proposed usage.", "Current text.", "Sync runs every minute.", "Faster sync", endpoint, texted.clientId, currentId, pendingId]) {
+      assert.ok(!text.includes(absent), absent);
+    }
+
+    const { rows: audits } = await pg.query<{ server_id: string; outcome: string; actor_type: string; actor_id: string; event_category: string; source: string; target_type: string; metadata: Record<string, unknown> }>(
+      `SELECT server_id, outcome, actor_type, actor_id, event_category, source, target_type, metadata
+         FROM public.integration_audit_events WHERE event_type = 'app_admin.review_summary_read' ORDER BY created_at, outcome DESC`,
+    );
+    const counts = { publish: 51, permission: 1, action_endpoint: 1, release_note: 1, prompt_text: 1, prompt_text_confirmation: 1 };
+    const row = (outcome: string, actorType: string, actorId: string, metadata: Record<string, unknown>) => ({
+      server_id: BOTIVERSE_SERVER_ID, outcome, actor_type: actorType, actor_id: actorId, event_category: "runtime", source: "api", target_type: "app_review_summary", metadata,
+    });
+    assert.deepEqual(
+      [...audits].sort((a, b) => a.actor_id.localeCompare(b.actor_id)),
+      [
+        row("success", "agent", raftAgent, { counts }),
+        row("success", "human", adminId, { counts }),
+        row("success", "agent", adminAgent, { counts }),
+        row("failure", "human", memberId, { refusal: "not_allowed" }),
+        row("failure", "agent", memberAgent, { refusal: "not_allowed" }),
+        row("failure", "agent", foreignAgent, { refusal: "not_allowed" }),
+        row("failure", "agent", deletedAgent, { refusal: "not_allowed" }),
+      ].sort((a, b) => a.actor_id.localeCompare(b.actor_id)),
+    );
+  } finally {
+    await pg.close();
+  }
+});
+
+test("app_admin_operator reviews prompt text through the two entries only, a person's decision, as the Raft route decides it", async () => {
+  const pg = await migrated();
+  try {
+    await pg.query(`CREATE ROLE ${APP_ADMIN_OPERATOR_ROLE} NOLOGIN`);
+    assert.equal(await reconcileAndVerifyAppAdminPrivileges(query(pg)), "verified");
+    const { userId: developerId, clientId } = await publishRequest(pg, "published");
+    const sourceServer = (await pg.query<{ server_id: string }>("SELECT server_id FROM oauth_clients WHERE id = $1", [clientId])).rows[0]!.server_id;
+    const other = await publishRequest(pg, "published");
+    const otherServer = (await pg.query<{ server_id: string }>("SELECT server_id FROM oauth_clients WHERE id = $1", [other.clientId])).rows[0]!.server_id;
+    const adminId = randomUUID();
+    await pg.query("INSERT INTO users (id, email, name, password_hash) VALUES ($1, $2, 'botiverse-admin', 'fixture-value-not-a-credential')", [adminId, `${adminId}@example.test`]);
+    await botiverseAdmin(pg, adminId);
+    const agentId = randomUUID();
+    await pg.query("INSERT INTO agents (id, server_id, name) VALUES ($1, $2, 'botiverse-admin-agent')", [agentId, BOTIVERSE_SERVER_ID]);
+    await pg.query("INSERT INTO server_agent_members (server_id, agent_id, role) VALUES ($1, $2, 'admin')", [BOTIVERSE_SERVER_ID, agentId]);
+
+    // Live revision 1 (no When to use), a person's revision 2 waiting; installed on its own Server and another.
+    const [current, pending, next] = [randomUUID(), randomUUID(), randomUUID()];
+    await pg.query(
+      `INSERT INTO oauth_app_text_revisions (id, client_id, revision, name, description, when_to_use, state, created_by_type, created_by_id, created_at)
+       VALUES ($1, $3, 1, 'Fixture', 'A listed App.', NULL, 'active', 'system', NULL, now() - interval '2 days'),
+              ($2, $3, 2, 'Fixture Pro', 'A listed App.', NULL, 'pending_review', 'human', $4, now() - interval '1 day')`,
+      [current, pending, clientId, developerId],
+    );
+    await pg.query("UPDATE oauth_clients SET text_current_revision_id = $1, text_pending_revision_id = $2, local_confirmed_text_revision_id = $1 WHERE id = $3", [current, pending, clientId]);
+    await pg.query(
+      `INSERT INTO oauth_client_installs (id, server_id, client_id, installed_by_user_id, confirmed_text_revision_id)
+       VALUES (gen_random_uuid(), $1, $3, $4, NULL), (gen_random_uuid(), $2, $3, $4, $5)`,
+      [sourceServer, otherServer, clientId, developerId, current],
+    );
+
+    type Review = { clientId: string; appName: string; current: { id: string; revision: number } | null; pending: { id: string; name: string; createdByType: string }; lastRejected: unknown };
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    let listed: Review[] = [];
+    let approved: Record<string, unknown> | undefined;
+    let rejected: Record<string, unknown> | undefined;
+    try {
+      for (const table of ["oauth_clients", "oauth_app_text_revisions", "oauth_client_installs", "servers", "server_members", "users", "agents", "integration_audit_events", "marketplace_review_outbox"]) {
+        await pg.query(`CREATE TEMP TABLE ${table} (id uuid)`);
+      }
+      assert.equal(await sqlState(pg.query("UPDATE public.oauth_app_text_revisions SET state = 'active'")), "42501");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_list_prompt_text_reviews('agent', $1)", [agentId])), "RVW07");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'approve', $2, NULL, 'agent', $3)", [clientId, pending, agentId])), "RVW07");
+      listed = (await pg.query<{ result: { reviews: Review[] } }>("SELECT public.app_admin_list_prompt_text_reviews('human', $1) AS result", [adminId])).rows[0]!.result.reviews;
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'reject', $2, '  ', 'human', $3)", [clientId, pending, adminId])), "RVW01");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'publish', $2, NULL, 'human', $3)", [clientId, pending, adminId])), "RVW01");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'approve', $2, NULL, 'human', $3)", [clientId, current, adminId])), "RVW04");
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'approve', $2, NULL, 'human', $3)", [other.clientId, pending, adminId])), "RVW02");
+      approved = (await pg.query<{ result: Record<string, unknown> }>(
+        "SELECT public.app_admin_decide_prompt_text_review($1, 'approve', $2, 'ignored', 'human', $3) AS result", [clientId, pending, adminId],
+      )).rows[0]!.result;
+      assert.equal(await sqlState(pg.query("SELECT public.app_admin_decide_prompt_text_review($1, 'approve', $2, NULL, 'human', $3)", [clientId, pending, adminId])), "RVW02");
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    assert.deepEqual(listed.map((review) => [review.clientId, review.appName, review.current?.id, review.pending.id, review.pending.name, review.pending.createdByType, review.lastRejected]), [
+      [clientId, "Fixture", current, pending, "Fixture Pro", "human", null],
+    ]);
+    assert.deepEqual([approved?.revisionId, approved?.state], [pending, "active"]);
+    const app = (await pg.query("SELECT name, text_current_revision_id, text_pending_revision_id, local_confirmed_text_revision_id FROM public.oauth_clients WHERE id = $1", [clientId])).rows[0];
+    assert.deepEqual(app, { name: "Fixture Pro", text_current_revision_id: pending, text_pending_revision_id: null, local_confirmed_text_revision_id: pending });
+    const states = (await pg.query<{ id: string; state: string; reviewed_by_user_id: string | null }>("SELECT id, state, reviewed_by_user_id FROM public.oauth_app_text_revisions WHERE client_id = $1 ORDER BY revision", [clientId])).rows;
+    assert.deepEqual(states, [{ id: current, state: "superseded", reviewed_by_user_id: null }, { id: pending, state: "active", reviewed_by_user_id: adminId }]);
+    // The source Server confirmed by the writer; the other Server's confirmed text showed agents the same description and no When to use: it moves along.
+    const installs = (await pg.query<{ server_id: string; confirmed_text_revision_id: string; text_confirmed_by_user_id: string | null }>(
+      "SELECT server_id, confirmed_text_revision_id, text_confirmed_by_user_id FROM public.oauth_client_installs WHERE client_id = $1 ORDER BY server_id = $2 DESC", [clientId, sourceServer],
+    )).rows;
+    assert.deepEqual(installs, [
+      { server_id: sourceServer, confirmed_text_revision_id: pending, text_confirmed_by_user_id: developerId },
+      { server_id: otherServer, confirmed_text_revision_id: pending, text_confirmed_by_user_id: null },
+    ]);
+    const outbox = (await pg.query<{ kind: string; server_id: string; cause: string }>("SELECT kind, server_id, cause FROM public.marketplace_review_outbox WHERE client_id = $1 ORDER BY server_id", [clientId])).rows;
+    assert.deepEqual(outbox, [sourceServer, otherServer].sort().map((serverId) => ({ kind: "permission_updates_changed", server_id: serverId, cause: "app.prompt_text_reviewed" })));
+
+    // A rejection: the reason trimmed and kept, nothing else of the App changes, the next list shows it as the last rejection.
+    await pg.query(
+      `INSERT INTO public.oauth_app_text_revisions (id, client_id, revision, name, description, when_to_use, state, created_by_type)
+       VALUES ($1, $2, 3, 'Fixture Max', 'Better.', 'Use it always.', 'pending_review', 'agent')`,
+      [next, clientId],
+    );
+    await pg.query("UPDATE public.oauth_clients SET text_pending_revision_id = $1 WHERE id = $2", [next, clientId]);
+    await pg.query(`SET ROLE ${APP_ADMIN_OPERATOR_ROLE}`);
+    try {
+      rejected = (await pg.query<{ result: Record<string, unknown> }>(
+        "SELECT public.app_admin_decide_prompt_text_review($1, 'reject', $2, '  Says always.  ', 'human', $3) AS result", [clientId, next, adminId],
+      )).rows[0]!.result;
+    } finally {
+      await pg.query("RESET ROLE");
+    }
+    assert.deepEqual([rejected?.revisionId, rejected?.state], [next, "rejected"]);
+    assert.deepEqual((await pg.query("SELECT state, reject_reason FROM public.oauth_app_text_revisions WHERE id = $1", [next])).rows[0], { state: "rejected", reject_reason: "Says always." });
+    assert.deepEqual((await pg.query("SELECT name, text_pending_revision_id FROM public.oauth_clients WHERE id = $1", [clientId])).rows[0], { name: "Fixture Pro", text_pending_revision_id: null });
+    const audits = (await pg.query<{ server_id: string; event_category: string; source: string; actor_id: string; metadata: unknown }>(
+      "SELECT server_id, event_category, source, actor_id, metadata FROM public.integration_audit_events WHERE event_type = 'app.prompt_text_reviewed' AND client_id = $1 ORDER BY created_at", [clientId],
+    )).rows;
+    assert.deepEqual(audits, [
+      { server_id: sourceServer, event_category: "scope", source: "web", actor_id: adminId, metadata: { revision: 2, decision: "approve" } },
+      { server_id: sourceServer, event_category: "scope", source: "web", actor_id: adminId, metadata: { revision: 3, decision: "reject" } },
     ]);
   } finally {
     await pg.close();

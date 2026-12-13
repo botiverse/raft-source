@@ -4,6 +4,7 @@ import type { BadgeProps, Presence } from "@botiverse/raft-ui";
 import type { IntlShape } from "react-intl";
 import { useMachineStore } from "../store/machineStore";
 import { rackReset } from "../components/machine/rack/rackResetText";
+import { formatComputerFeatureTooOldDetail, parseComputerFeatureTooOldParams } from "../features/agent/computerFeatureUpgradeState";
 
 /**
  * #proj-raft-computer:#68: the words for a composed readiness, by code
@@ -23,6 +24,12 @@ export interface ReadinessCopy {
   /** Who fixes it; null without a reason. */
   actor: string | null;
   link: { href: string; text: string } | null;
+  /**
+   * The state's short form where a row has room only for a word or two (the
+   * sidebar's agent row): the step itself ("Verify account" for "Account
+   * needs verification", Kirby #triage:#710). Absent: the title is short already.
+   */
+  step?: string;
 }
 
 /** Whether the readiness says the agent can't work now (someone must act, or it clears by itself). */
@@ -118,6 +125,7 @@ export function formatReadiness(
         detail: formatMessage({ id: "readiness.verification_required.detail" }, { runtime }),
         actor,
         link: { href: ANTHROPIC_VERIFICATION_PORTAL_URL, text: formatMessage({ id: "readiness.verification_required.link" }) },
+        step: formatMessage({ id: "readiness.verification_required.step" }),
       };
     case "computer_offline":
       return { title: formatMessage({ id: "readiness.computer_offline.title" }), scope, detail: formatMessage({ id: "readiness.computer_offline.detail" }), actor, link: null };
@@ -133,6 +141,22 @@ export function formatReadiness(
         title: formatMessage({ id: "readiness.computer_too_old.title" }),
         scope,
         detail: formatMessage({ id: desktop ? "readiness.computer_too_old.desktopDetail" : "readiness.computer_too_old.detail" }),
+        actor,
+        link: null,
+      };
+    }
+    case "computer_feature_too_old": {
+      const params = parseComputerFeatureTooOldParams(primary, runtimeId);
+      const detail = formatComputerFeatureTooOldDetail(formatMessage, {
+        behaviour: primary.behaviour === "advisory" ? "advisory" : "blocked",
+        params,
+        computerName: null,
+        resolution: params.managedByDesktop ? { kind: "managedByDesktop" } : { kind: "openComputer" },
+      });
+      return {
+        title: formatMessage({ id: "readiness.computer_feature_too_old.title" }),
+        scope,
+        detail,
         actor,
         link: null,
       };

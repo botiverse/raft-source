@@ -16,6 +16,9 @@ import type {
   ArtifactReviewSubmitted,
   ArtifactVersionSummary,
   ArtifactViewerData,
+  ArtifactWebAgentFollowerRemoved,
+  ArtifactWebAgentFollowerRestored,
+  ArtifactWebAgentFollowers,
   ArtifactWebCommentCreated,
   ArtifactWebCommentInput,
   ArtifactWebCommentsPage,
@@ -35,10 +38,12 @@ import type {
   ArtifactWebMentionCandidates,
   ArtifactWebReviewDrafts,
   ArtifactWebReviewDraftSaved,
+  ArtifactWebReviewDraftSummaries,
   ArtifactWebAttachmentSaves,
   ArtifactWebBacklinks,
   ArtifactWebSaved,
   ArtifactWebSaveInput,
+  ArtifactWebSettleInput,
   ArtifactWebSettlement,
   ArtifactWebShareAudience,
   ArtifactWebShared,
@@ -151,6 +156,12 @@ export interface ArtifactSource {
   /** GET the viewer data; 404 NOT_VISIBLE → unavailable. */
   viewer(target: ArtifactLinkTarget): Promise<ArtifactViewerResult>;
   /**
+   * GET `artifactWebPaths.details(id, version)`: read-only ArtifactViewerData without `frame`
+   * (signs no ticket, moves no read position), used for viewport preloading. Optional: test
+   * doubles without it skip background preloading.
+   */
+  details?(target: ArtifactLinkTarget, options?: { signal?: AbortSignal }): Promise<ArtifactViewerResult>;
+  /**
    * GET `artifactWebPaths.details(id, version)` (the viewer's answer without a ticket, moving no read
    * position) → that version's summary (its note and changed files), or null when the answer doesn't
    * list it. Rejects with the server's refusal. Optional: a source without it says nothing more of a
@@ -194,12 +205,22 @@ export interface ArtifactSource {
   /** PUT / DELETE /api/artifacts/:id/subscription → {following}. */
   setFollowing(id: ArtifactId, following: boolean): Promise<{ following: boolean }>;
   /**
-   * Settled (#334): POST `artifactWebPaths.settle(id)` settles it at its current version, DELETE takes it back to
-   * Working → ArtifactWebSettlement (`changed: false` when it already stood so). FORBIDDEN (the reader may not comment
-   * on it), NOT_VISIBLE, RATE_LIMITED (and SETTLED_NOT_AVAILABLE from an older Server). Optional: a
-   * source without it offers no Settle (the fake source, whose cards say nothing of Settled).
+   * GET /api/artifacts/:id/followers/agents → agents currently following this Artifact
+   * (visible to readers of its home/joint server; each row carries `canRemove`).
+   * Optional: a source without it shows no agent followers control (the fake source).
    */
-  setSettled?(id: ArtifactId, settled: boolean): Promise<ArtifactWebSettlement>;
+  getAgentFollowers?(id: ArtifactId): Promise<ArtifactWebAgentFollowers>;
+  /** DELETE /api/artifacts/:id/followers/agents/:agentId → { removed, undoToken }. */
+  removeAgentFollower?(id: ArtifactId, agentId: string): Promise<ArtifactWebAgentFollowerRemoved>;
+  /** POST /api/artifacts/:id/followers/agents/:agentId/restore { undoToken } → { restored }. */
+  restoreAgentFollower?(id: ArtifactId, agentId: string, undoToken: string): Promise<ArtifactWebAgentFollowerRestored>;
+  /**
+   * Settled (#334, #516): POST `artifactWebPaths.settle(id)` settles it at its current version (optional
+   * `openComments`), DELETE takes it back to Working → ArtifactWebSettlement (`changed: false` when it already
+   * stood so). FORBIDDEN, NOT_VISIBLE, OPEN_COMMENTS, OPEN_COMMENTS_RESOLVE_FORBIDDEN, RATE_LIMITED (and
+   * SETTLED_NOT_AVAILABLE from an older Server). Optional: a source without it offers no Settle.
+   */
+  setSettled?(id: ArtifactId, settled: boolean, options?: ArtifactWebSettleInput): Promise<ArtifactWebSettlement>;
   /**
    * POST /api/artifacts/:id/home (ArtifactWebHomeInput) → the new viewer data:
    * a larger home, or a smaller one (`capabilities.narrowHome`; with the
@@ -273,6 +294,8 @@ export interface ArtifactSource {
   readCommentImage(id: ArtifactId, fileId: ObjectFileId): Promise<Blob>;
 
   // Batch comments (S8): the signed-in person's review drafts, seen by no one else.
+  /** GET /api/artifacts/review-drafts → their unexpired review drafts grouped per visible Artifact in this server (#proj-workspace:#508). Optional: test doubles without it report no server review drafts. */
+  reviewDraftSummaries?(): Promise<ArtifactWebReviewDraftSummaries>;
   /** GET /api/artifacts/:id/review/drafts → their drafts here, oldest first, expired ones left out. */
   reviewDrafts(id: ArtifactId): Promise<ArtifactWebReviewDrafts>;
   /**

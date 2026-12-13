@@ -1,7 +1,7 @@
 import { expect } from "vitest";
 import { eq } from "drizzle-orm";
 import { createApiTest } from "../test/integration/apiTest";
-import { agents, channels, featureFlags, messages, raftbenchConfigs, raftbenchMessageLabels, raftbenchTriageBatches, serverAgentMembers, serverMembers, servers } from "../db/schema";
+import { agents, channels, featureFlags, messages, raftbenchConfigs, raftbenchMessageLabels, raftbenchTriageBatches, serverAgentMembers, serverMembers, servers, raftbenchServiceAgents } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { abortServerTriage, claimTriage, dispatchTriage, prepareTriage, TRIAGE_FLAG, TRIAGE_RULE_VERSION, triageSummary, weighTokens } from "./triageRunner";
 import { TriageModelError, type TriageModelClient, type TriageModelRequest } from "./triageModel";
@@ -30,6 +30,8 @@ async function setUp({ db, seed, onTestFinished }: Ctx) {
   const [thread] = await db.insert(channels).values({ serverId, name: "synthetic-thread", type: "thread", parentChannelId: channel.id, parentMessageId: parent.id }).returning();
   const [reply] = await db.insert(messages).values({ channelId: thread.id, senderId: service.id, senderType: "agent", content: "Correction: my earlier cause was wrong", createdAt: at }).returning();
   await db.insert(raftbenchConfigs).values({ serverId, configuredByUserId: owner.id, enabled: true, agentId: service.id, channelIds: [channel.id], revision: 1 });
+  // A raftbench key is issued only to a registered service agent (raftbench/controls.ts registers it first).
+  await db.insert(raftbenchServiceAgents).values({ serverId, agentId: service.id });
   await mintAgentCredential({ agentId: service.id, scopes: ["read", "raftbench"], name: "Service", issuedVia: "human", createdByUserId: owner.id });
   return { owner, channel, thread, parent, other, reply };
 }

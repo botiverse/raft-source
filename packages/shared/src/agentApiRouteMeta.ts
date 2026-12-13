@@ -73,6 +73,11 @@ const CORE_AGENT_API_ROUTE_META = {
   // another update replaces it again), so not destructive; `idempotencyKey`
   // makes a retry answer the first result instead of a second revision.
   messageCardUpdate: keyedWrite,
+  messageEditRead: read,
+  // The author replaces its own text; `requestId` makes a retry answer the first result.
+  messageEdit: keyedWrite,
+  // Deleting again answers the same deletion; the text is gone for good.
+  messageDelete: naturalDestructive,
   channelJoin: naturalWrite,
   channelLeave: naturalDestructive,
   channelMute: naturalWrite,
@@ -106,30 +111,10 @@ const CORE_AGENT_API_ROUTE_META = {
   inboxAppMute: naturalWrite,
   // POST only for its body: the `inbox check` rows of the named conversations; moves no read position.
   inboxRows: read,
-  assistantOwnerInbox: read,
-  assistantOwnerArtifact: read,
-  assistantOwnerArtifactPublish: write,
-  assistantOwnerArtifactPublishAsOwner: write,
-  assistantOwnerMessages: read,
-  assistantSendAsOwner: write,
-  assistantForwardAsOwner: keyedWrite,
-  assistantSearchForwardTargets: read,
-  assistantOwnerActivity: read,
-  assistantOwnerResolve: read,
-  assistantCheckStateImport: naturalWrite,
-  assistantNotify: keyedWrite,
-  assistantContactRules: read,
-  assistantContactRuleAdd: naturalWrite,
-  assistantContactRuleRemove: naturalDestructive,
-  assistantContactSettings: naturalDestructive,
-  assistantOwnerSettings: read,
-  // Set-to-value: a replay converges.
-  assistantOwnerSettingsUpdate: naturalDestructive,
-  assistantContactRulesImport: naturalWrite,
-  assistantToldRecord: naturalWrite,
-  assistantToldList: read,
   agentContext: read,
   serverInfo: read,
+  // #wg-rbac:#142: a read; the Server logs it for the target's creator and the server's admins.
+  agentStateHistory: read,
   userChannels: read,
   serverUpdate: naturalDestructive,
   serverLabs: read,
@@ -182,6 +167,7 @@ const CORE_AGENT_API_ROUTE_META = {
   integrationAppUpdate: naturalDestructive,
   integrationAppManage: destructive,
   integrationAppLogoUpdate: naturalDestructive,
+  integrationAppMonochromeIconUpdate: naturalDestructive,
   integrationAppList: read,
   integrationAppCardButtons: write,
   integrationAppStatus: read,
@@ -193,6 +179,8 @@ const CORE_AGENT_API_ROUTE_META = {
   actionPrepare: keyedWrite,
   // Withdraw twice and it is withdrawn; asking again undoes it, so not destructive.
   actionWithdraw: naturalWrite,
+  // Mints a key once: a repeat is refused (handoff_claimed), never a second key.
+  actionClaimExternalAgentLogin: write,
   actionList: read,
   actionView: read,
   actionOperations: read,

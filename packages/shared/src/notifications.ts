@@ -310,6 +310,14 @@ export function parseNotificationEnvelopeFields(value: unknown): Partial<Notific
 /** Server -> desktop, web and mobile sockets of the reader: a conversation was read. */
 export const NOTIFICATION_RETRACT_EVENT = "notification:retract";
 
+/**
+ * Server -> every socket of the person (`user:<userId>`): the person's full
+ * badge snapshot, the body of `GET /api/me/badge`:
+ * `{ computedAt, total, byServer: [{ serverId, count, readSeq }] }`
+ * (docs/contracts/notifications.md §1.4).
+ */
+export const NOTIFICATION_BADGE_EVENT = "notification:badge";
+
 export interface NotificationRetractPayload {
   serverId: string;
   /** `<serverId>:<conversationId>` (desktopNotificationConversationGroupKey). */

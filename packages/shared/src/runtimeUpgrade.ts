@@ -21,11 +21,12 @@ export const RUNTIME_UPGRADE_TIMEOUT_MS = 5 * 60_000;
 /**
  * The server's relay budget for an upgrade round trip. Worst case on the
  * Computer: the check and the updater (2 × RUNTIME_UPGRADE_TIMEOUT_MS =
- * 10 min), OAR's version reads before and after (2 × 30 s), and the
- * installation probe (up to 30 s): about 11.5 min, inside a 12 min wait. The
- * rescan after it runs once the answer is sent.
+ * 10 min), OAR's version reads before and after (2 × 30 s), the initial
+ * installation probe (up to 30 s), and the post-failure installation probe
+ * (up to 30 s): about 12 min, inside a 13 min wait. The rescan after it runs
+ * once the answer is sent.
  */
-export const RUNTIME_UPGRADE_RELAY_BUDGET_MS = 12 * 60_000;
+export const RUNTIME_UPGRADE_RELAY_BUDGET_MS = 13 * 60_000;
 
 /**
  * Why the Computer could not try: `in_progress`, an upgrade of this runtime is
@@ -55,8 +56,10 @@ export const runtimeUpgradeResultSchema = lazySchema("runtimeUpgradeResultSchema
   z.strictObject({ kind: z.literal("current"), version: runtimeVersionSchema.optional() }),
   /** The updater ran and exited 0, yet the runtime reports the same version. */
   z.strictObject({ kind: z.literal("unchanged"), version: runtimeVersionSchema.optional() }),
-  /** The updater failed (non-zero exit, timeout) and the version did not move. */
+  /** The updater failed (non-zero exit, timeout) and the version did not move, yet the runtime still runs. */
   z.strictObject({ kind: z.literal("failed"), exitCode: z.number().int().nullable() }),
+  /** The updater failed (non-zero exit, timeout, or threw) and the post-failure check found the runtime can no longer run: reinstall it. */
+  z.strictObject({ kind: z.literal("broken"), exitCode: z.number().int().nullable() }),
   z.strictObject({ kind: z.literal("unsupported"), reason: z.enum(RUNTIME_UPGRADE_UNSUPPORTED_REASONS) }),
   z.strictObject({ kind: z.literal("not_installed") }),
   z.strictObject({ kind: z.literal("error"), code: z.enum(RUNTIME_UPGRADE_ERROR_CODES) }),

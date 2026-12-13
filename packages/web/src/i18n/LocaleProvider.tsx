@@ -49,10 +49,18 @@ function syncDocumentLocale(locale: Locale): void {
   document.documentElement.lang = htmlLangForLocale(locale);
 }
 
+function safeLocalStorage(): Storage | undefined {
+  try {
+    return typeof window === "undefined" ? undefined : window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
 function readInitialLocale(): Locale {
   if (typeof window === "undefined") return DEFAULT_LOCALE;
   const locale = resolveInitialLocale({
-    storage: window.localStorage,
+    storage: safeLocalStorage(),
     languages: window.navigator?.languages,
     search: window.location?.search,
   });
@@ -80,7 +88,7 @@ export function LocaleProvider({ children }: { children: ReactNode }) {
       setLocaleState(next);
       tellServiceWorkerLocale(next);
       if (typeof window !== "undefined") {
-        rememberLocale(next, window.localStorage);
+        rememberLocale(next, safeLocalStorage());
       }
     };
     if (isLocaleReadyToShow(next)) commit();

@@ -268,9 +268,11 @@ function DesktopDeviceCard() {
       <ListRowBody className="stack-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <ListRowTitle>{formatMessage({ id: "settings.notifications.desktop.title" })}</ListRowTitle>
-          <Badge appearance="soft" variant={available ? "default" : "muted"}>
-            {formatMessage({ id: available ? "settings.notifications.desktop.statusSystemManaged" : "settings.notifications.desktop.statusUnavailable" })}
-          </Badge>
+          {available ? null : (
+            <Badge appearance="soft" variant="muted">
+              {formatMessage({ id: "settings.notifications.desktop.statusUnavailable" })}
+            </Badge>
+          )}
         </div>
       <div className="text-footnote text-foreground-muted" data-testid="desktop-notifications-system-hint">
         {formatMessage({

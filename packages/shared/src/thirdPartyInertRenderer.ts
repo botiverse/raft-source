@@ -23,6 +23,7 @@ export type ThirdPartyInertTextField =
   | "developer_name"
   | "publisher_name"
   | "description"
+  | "summary"
   | "when_to_use"
   | "data_access"
   | "example"
@@ -44,7 +45,7 @@ const MAX_INERT_TEXT_LENGTH = 4_000;
  * refused with a line break in it). Folded here as well, so a value stored
  * before that rule, or by a path that missed it, still reads as one line.
  */
-const ONE_LINE_FIELDS: ReadonlySet<ThirdPartyInertTextField> = new Set(["app_name", "developer_name", "publisher_name", "when_to_use", "example"]);
+const ONE_LINE_FIELDS: ReadonlySet<ThirdPartyInertTextField> = new Set(["app_name", "developer_name", "publisher_name", "summary", "when_to_use", "example"]);
 
 function clampText(value: string): string {
   if (value.length <= MAX_INERT_TEXT_LENGTH) return value;

@@ -27,8 +27,6 @@ import { useMessageStore } from "../store/messageStore";
 import { heldIntentMessagePage, latestPageRequest, messageWindowRequest, prefetchMessagePage } from "../store/messagePagePrefetch";
 import { prefetchThreadReplies } from "../store/threadRepliesPrefetch";
 import { useThreadStore } from "../store/threadStore";
-import { isIdlePrefetchedPage } from "../store/idlePrefetchedPages";
-import { noteIdlePrefetchJoined, pauseIdleUnreadPrefetch } from "./idleUnreadPrefetch";
 import { addViewSwitchMatch, conversationView, joinViewSwitchIntentRead, threadView } from "../observability/viewSwitchSpan";
 
 const CONVERSATION_ROUTE = /\/(channel|dm)\/([^/]+)\/?$/;
@@ -53,8 +51,7 @@ function windowReads(channelId: string, choice: ChannelWindowChoice): boolean {
   if (choice.kind !== "message") return true;
   const state = useMessageStore.getState();
   const cached = state.channelMessages[channelId];
-  // A page the idle prefetch kept is only ever a cached page that its open refreshes.
-  const fetched = !!state.historyFetchedChannels[channelId] && !!cached && cached.length > 0 && !isIdlePrefetchedPage(channelId);
+  const fetched = !!state.historyFetchedChannels[channelId] && !!cached && cached.length > 0;
   return !(fetched && cached.some((message) => message.id === choice.messageId));
 }
 
@@ -89,8 +86,6 @@ export function prefetchConversationForPath(path: string, currentPathname: strin
 }
 
 function prefetchConversation(path: string, currentPathname: string, intent: boolean): void {
-  // A navigation or a hover: the idle prefetch waits for the next idle stretch.
-  pauseIdleUnreadPrefetch();
   try {
     const url = new URL(path, "http://raft.invalid");
     const route = CONVERSATION_ROUTE.exec(url.pathname);
@@ -111,8 +106,7 @@ function prefetchConversation(path: string, currentPathname: string, intent: boo
     const request = choice.kind === "latest" ? latestPageRequest(conversationId) : messageWindowRequest(conversationId, choice.messageId);
     // Already in flight from a hover (prefetchConversationOnIntent): the click joins it, and the switch counts it.
     const joined = intent ? null : heldIntentMessagePage(request, store.currentUserId);
-    if (joined) joinViewSwitchIntentRead(conversationView(conversationId), joined.ageMs, joined.answer, joined.idle ? "idle" : "hover");
-    if (joined?.idle) noteIdlePrefetchJoined(conversationId);
+    if (joined) joinViewSwitchIntentRead(conversationView(conversationId), joined.ageMs, joined.answer);
     prefetchMessagePage(request, store.currentUserId, store.channelMessages[conversationId], intent);
   } catch {
     // The view loads on mount, as before.

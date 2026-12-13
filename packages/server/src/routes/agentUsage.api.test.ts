@@ -67,3 +67,24 @@ test("agent-usage answers only the agents the reader may inspect, and nothing to
   assert.ok([403, 404].includes((await get(f.outsider.email)).status), "a non-member reads nothing");
   assert.equal((await get(f.owner.email, "&from=2026-13-01")).status, 400);
 });
+
+test("agent-usage never answers a legacy personal assistant row, not even to the server owner", async ({ app }) => {
+  const f = await fixture("agent-usage-assistant");
+  const assistant = randomUUID();
+  await getDb().insert(agents).values({
+    id: assistant, serverId: f.server.id, name: `pa-${f.server.slug}`, status: "active", model: "m", runtime: "claude",
+    creatorType: "user", creatorId: f.member.id, assistantOwnerUserId: f.member.id,
+  });
+  await upsertAgentTurnSummaries(assistant, [{ turnKey: "daemon:1", summary: turn({ input: 7, output: 1, model: "opus" }) }]);
+  const url = `${app.baseUrl}/api/servers/${f.server.id}/agent-usage?from=2026-11-12&to=2026-11-12`;
+  for (const email of [f.owner.email, f.member.email]) {
+    for (const suffix of ["", `&agents=${assistant}`]) {
+      const res = await fetch(url + suffix, { headers: { Authorization: `Bearer ${await tokenForHuman(email)}`, "X-Server-Id": f.server.id } });
+      assert.equal(res.status, 200);
+      const body = await res.json() as AgentUsageResponse;
+      assert.ok(!body.rows.some((row) => row.agent_id === assistant), `${email}${suffix}: no assistant usage`);
+    }
+  }
+  const asOwner = await (await fetch(url, { headers: { Authorization: `Bearer ${await tokenForHuman(f.owner.email)}`, "X-Server-Id": f.server.id } })).json() as AgentUsageResponse;
+  assert.equal(asOwner.visible_agents, 2, "the assistant is not counted");
+});

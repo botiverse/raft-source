@@ -1,8 +1,8 @@
 import { memo, useCallback } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useIntl } from "react-intl";
-import { X, FileText, Image as ImageIcon } from "lucide-react";
-import { ComposerAttachmentBody, ComposerAttachmentFailedOverlay, ComposerAttachmentFile, ComposerAttachmentImage, ComposerAttachmentMeta, ComposerAttachmentRemove, ComposerAttachmentTitle, ComposerAttachmentUploadingOverlay, ComposerAttachmentUploadProgressBar, Spinner } from "@botiverse/raft-ui";
+import { X, FileText, Image as ImageIcon, RefreshCw } from "lucide-react";
+import { Button, ComposerAttachmentBody, ComposerAttachmentFailedOverlay, ComposerAttachmentFile, ComposerAttachmentImage, ComposerAttachmentMeta, ComposerAttachmentRemove, ComposerAttachmentTitle, ComposerAttachmentUploadingOverlay, ComposerAttachmentUploadProgressBar, Spinner } from "@botiverse/raft-ui";
 import type { DraggableSyntheticListeners } from "@dnd-kit/core";
 import Tooltip from "../../components/ui/Tooltip";
 import { transparentImageBackgroundClass } from "../../utils/imagePreviewStyles";
@@ -10,12 +10,12 @@ import type { PendingFile } from "./composerTypes";
 import { longPressOwnerProps } from "../../lib/longPressOwner";
 
 /**
- * Pressing Remove with the mouse or a finger does not take the focus: the
- * button goes away with its chip, so focus taken by it would drop to the page
- * and the text box someone was typing in would lose it (#triage:db62c967).
- * Keyboard Remove is unchanged.
+ * Pressing Remove or Retry with the mouse or a finger does not take the focus:
+ * the button goes away (with its chip, or while the file is checked), so focus
+ * taken by it would drop to the page and the text box someone was typing in
+ * would lose it (#triage:db62c967). Keyboard Remove is unchanged.
  */
-function keepFocusOnRemovePress(event: MouseEvent) {
+function keepFocusOnPress(event: MouseEvent) {
   event.preventDefault();
 }
 
@@ -36,6 +36,7 @@ export const AttachmentChipBody = memo(function AttachmentChipBody({
   failedDetail,
   listeners,
   onRemove,
+  onRecheck,
   onPreview,
   onPreviewError,
 }: {
@@ -52,12 +53,20 @@ export const AttachmentChipBody = memo(function AttachmentChipBody({
   /** dnd-kit's listeners, for the drag handle (the same object through a drag). */
   listeners: DraggableSyntheticListeners;
   onRemove: (pendingId: string) => void;
+  /**
+   * Check a file whose ceiling couldn't be checked again: a Retry on its failed
+   * cover. `retryHadFocus`: pressed from the keyboard, focus on the Retry going away.
+   */
+  onRecheck?: (pendingId: string, retryHadFocus: boolean) => void;
   onPreview?: (attachmentId: string) => void;
   onPreviewError: (pendingId: string, src: string) => void;
 }) {
   const { formatMessage } = useIntl();
   const failedReason = failedLabel !== undefined && failedDetail !== undefined ? { label: failedLabel, detail: failedDetail } : undefined;
   const handleRemove = useCallback(() => onRemove(id), [onRemove, id]);
+  const handleRecheck = useCallback((event: MouseEvent<HTMLButtonElement>) => {
+    onRecheck?.(id, event.currentTarget === event.currentTarget.ownerDocument.activeElement);
+  }, [onRecheck, id]);
   const handlePreview = useCallback(() => {
     if (attachmentId && onPreview) onPreview(attachmentId);
   }, [onPreview, attachmentId]);
@@ -139,7 +148,26 @@ export const AttachmentChipBody = memo(function AttachmentChipBody({
           <ComposerAttachmentUploadProgressBar value={uploadProgress} />
         </>
       )}
-      {uploadStatus === "error" && (failedReason ? (
+      {uploadStatus === "error" && (failedReason && onRecheck ? (
+        // The ceiling couldn't be checked: why, and Retry (as the Artifact
+        // comment chips' failed cover), named by the file.
+        <ComposerAttachmentFailedOverlay aria-label={failedReason.detail} className="gap-0.5">
+          <Tooltip content={failedReason.detail}>
+            <span>{failedReason.label}</span>
+          </Tooltip>
+          <Tooltip content={formatMessage({ id: "message.composer.recheckAttachment" })}>
+            <Button
+              variant="ghost"
+              size="icon-md"
+              onMouseDown={keepFocusOnPress}
+              onClick={handleRecheck}
+              aria-label={formatMessage({ id: "message.composer.recheckAttachmentFile" }, { file: fileName })}
+            >
+              <RefreshCw />
+            </Button>
+          </Tooltip>
+        </ComposerAttachmentFailedOverlay>
+      ) : failedReason ? (
         // The cover lies over the file, so the whole reason is the tooltip of
         // what fills it (a trigger of its own: the cover keeps its data-slot).
         <ComposerAttachmentFailedOverlay aria-label={failedReason.detail}>
@@ -158,7 +186,7 @@ export const AttachmentChipBody = memo(function AttachmentChipBody({
           the phones/tablets where a hover-only ✕ disappears. It stays
           OUTSIDE the drag-handle body above so taps reach onRemove. */}
       <ComposerAttachmentRemove
-        onMouseDown={keepFocusOnRemovePress}
+        onMouseDown={keepFocusOnPress}
         onClick={handleRemove}
         aria-label={formatMessage({ id: "message.composer.removeAttachment" }, { file: fileName })}
       >

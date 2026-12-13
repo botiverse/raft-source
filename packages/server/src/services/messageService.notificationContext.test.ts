@@ -40,7 +40,7 @@ function captureNotificationContexts(): Array<InboxFactNotificationContext | und
   const captured: Array<InboxFactNotificationContext | undefined> = [];
   __setMessageServiceDepsForTests({
     renderAgentReadablePermalinks: async (content: string) => content,
-    getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({ uniqueName: fallbackName, description: null }),
+    getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({ uniqueName: fallbackName, noCurrentHandle: false, description: null }),
     recordInboxNotificationFacts: async (facts, _executor, notification) => {
       captured.push(notification);
       return facts.length;

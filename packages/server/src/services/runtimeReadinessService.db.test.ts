@@ -110,7 +110,7 @@ test("#68 F1: a frame with 1,000 made-up codes stores 50 facts and tells nobody"
   assert.equal((await loadRuntimeReadinessFacts([machine!.id], db)).get(machine!.id)?.length, 50);
 });
 
-test("#68: the needs-attention agents leave out another person's personal assistant, as the machine list's counts do", async ({ db, seed }) => {
+test("#68: the needs-attention agents leave out a legacy personal assistant, its owner's view included, as the machine list's counts do", async ({ db, seed }) => {
   const owner = await seed.human();
   const member = await seed.human();
   const server = await seed.server({ owner, members: [member] });
@@ -118,10 +118,10 @@ test("#68: the needs-attention agents leave out another person's personal assist
   // The table refuses an assistant on a Computer today (0656); without that rule this read is what keeps it hidden.
   await db.execute(sql`alter table agents drop constraint if exists agents_assistant_not_on_machine`);
   const [plain] = await db.insert(agents).values({ serverId: server.id, name: "plain", machineId: machine!.id }).returning({ id: agents.id });
-  const [assistant] = await db.insert(agents).values({ serverId: server.id, name: "owners-assistant", machineId: machine!.id, assistantOwnerUserId: owner.id }).returning({ id: agents.id });
+  await db.insert(agents).values({ serverId: server.id, name: "owners-assistant", machineId: machine!.id, assistantOwnerUserId: owner.id });
   const ids = async (userId: string) => ((await loadReadinessAgentsByMachine([machine!.id], { userId }, db)).get(machine!.id) ?? []).map((agent) => agent.id).sort();
   assert.deepEqual(await ids(member.id), [plain!.id], "a member does not find the owner's assistant");
-  assert.deepEqual(await ids(owner.id), [plain!.id, assistant!.id].sort(), "its owner does");
+  assert.deepEqual(await ids(owner.id), [plain!.id], "nor does its owner");
 });
 
 test("#proj-runtime:#121: live session advisory flips to blocked when session stops even after status write bumps agents.updatedAt, while a real model change clears stale catalog", async ({ db, seed }) => {

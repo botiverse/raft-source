@@ -62,7 +62,13 @@ export interface ArtifactOpened {
   viewer: ArtifactViewerData;
 }
 
-const personNow = () => accessTokenSubject(localStorage.getItem("slock_access_token"));
+const personNow = () => {
+  try {
+    return accessTokenSubject(localStorage.getItem("slock_access_token"));
+  } catch {
+    return null;
+  }
+};
 
 /**
  * One `open`. Its viewer's frame ticket is taken out as it arrives, as a

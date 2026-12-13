@@ -15,8 +15,11 @@
 // takes the message FOR SHARE, then the sync row, then the authority rows in
 // their writers' order (the master flag's shared lock, the installation, the
 // binding, the latest audience row, the sender agent, the sender's channel
-// membership rows); every transaction ends with the pair's notice refresh. No
-// delivery row is locked. A Joint Channel's card (stored in canonical storage)
+// membership rows); every transaction ends with the pair's notice refresh. The
+// provider I/O admission (an edit's attempt start, a read-back) also reads the
+// original delivery FOR SHARE right after the sync row, before the authority
+// rows, to see a retention clear committed meanwhile; no other delivery lock is
+// taken. A Joint Channel's card (stored in canonical storage)
 // is checked on the bridged host's own conversation: the "conversation" row
 // locked first is the host projection's channel row, a joint thread's too (its
 // local parent), resolved by plain reads just before it (no lock taken
@@ -52,7 +55,7 @@ import {
 } from "../db/schema";
 import { withTraceRoot } from "../tracing/semanticTrace";
 import { resolveExternalBindingAuthority } from "./externalAppControlPlaneService";
-import type { SlackBridgeRenderSnapshot } from "./externalDeliveryOutboxService";
+import { isSlackShapedRenderSnapshot, type SlackBridgeRenderSnapshot } from "./externalDeliveryOutboxService";
 import { parseExternalDeliveryFrozenSnapshot } from "./externalDeliveryWorkerService";
 import { acquireFeatureFlagReadLock } from "./featureFlagService";
 import { canAgentPostToChannel, getChannel, isChannelArchived } from "./channelService";
@@ -555,7 +558,12 @@ export async function processSlackCardEditSyncOnce(input: {
   // Once Raft sees the message deleted or retracted, no new edit starts. An
   // edit already sent stays not confirmed; nothing claims Slack withdrew it.
   if (!message || message.deletedAt) return end("source_deleted");
-  const frozen = parseExternalDeliveryFrozenSnapshot(delivery);
+  // Retention cleared the original's text (externalOutboundSnapshotRetention.ts): no longer editable. Nothing is
+  // read from the cleared snapshot and nothing is sent.
+  if (delivery.renderSnapshotClearedAt) return end("original_expired");
+  const parsed = parseExternalDeliveryFrozenSnapshot(delivery);
+  // Card edits are Slack's: a snapshot of any other shape reads as invalid below.
+  const frozen = parsed && isSlackShapedRenderSnapshot(parsed) ? parsed : null;
   const [file] = await db.select({ id: attachments.id }).from(attachments)
     .where(eq(attachments.messageId, claim.sync.sourceMessageId)).limit(1);
   // No card message carries files (§4.1): one stored with files anyway is never edited or re-sent.
@@ -616,6 +624,15 @@ export async function processSlackCardEditSyncOnce(input: {
     | { kind: "admitted"; admitAt: Date; audienceExpiresAt: Date }
   > => {
     if (beforeProviderIoAdmissionHookForTests) await beforeProviderIoAdmissionHookForTests();
+    // The original's text may have been cleared since the plain read above (retention,
+    // externalOutboundSnapshotRetention.ts; peng #75 c5b0c165): read it again under a share lock, which the
+    // retention sweep's FOR UPDATE SKIP LOCKED never waits on, so it cannot clear it before this commits.
+    const [original] = await tx.select({ clearedAt: externalOutboundDeliveries.renderSnapshotClearedAt })
+      .from(externalOutboundDeliveries).where(eq(externalOutboundDeliveries.id, delivery.id)).for("share").limit(1);
+    if (!original || original.clearedAt) {
+      await endWithin(tx, row, "original_expired", at);
+      return { kind: "ended", reason: "original_expired" };
+    }
     const authorityInput = { registrationId: dependencies.registrationId, delivery, link, frozen, conversationId };
     const locked = await checkSlackCardEditAuthority(tx, { ...authorityInput, now: at, lock: true });
     const admitAt = now();

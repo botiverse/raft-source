@@ -10,6 +10,7 @@
   "packageManager": "pnpm@12.15.0",
   "scripts": {
     "check:misc": "bash scripts/check-misc.sh",
+    "measure:runtime-session-env": "node --import @oxc-node/core/register packages/daemon/scripts/measure-runtime-session-env.ts",
     "perf:boot-profile": "node scripts/perf/boot-profile.cjs",
     "test:raftdev": "vitest run scripts/dev/",
     "test:computer-browser-upgrade": "vitest run scripts/e2e/computer-browser-upgrade/run-upgrade-e2e.test.mjs",
@@ -28,6 +29,6 @@
     "playwright": "^1.65.1",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   }
 }

@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { and, eq, gt, inArray, lt, or } from "drizzle-orm";
@@ -22,6 +23,7 @@ import {
 import {
   FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
   FileUploadQuotaExceededError,
+  fileUploadQuotaExceededMessage,
   getFileUploadQuotaSummary,
   reserveFileUploadQuotaForSession,
   withFileUploadQuotaReservationLock,
@@ -199,6 +201,7 @@ function uploadActor(context: AttachmentUploadSessionContext): Readonly<{
 export class DurableAttachmentUploadSessionService implements AttachmentUploadSessionService {
   private readonly directUploadEnabled: boolean;
   private readonly onThumbnailPending: (() => void) | undefined;
+  private readonly onContentHashPending: (() => void) | undefined;
 
   constructor(
     private readonly storage: StorageBackend,
@@ -208,10 +211,13 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
       directUploadEnabled?: boolean;
       /** Wakes the thumbnail worker after a completed image upload (it never blocks completion). */
       onThumbnailPending?: () => void;
+      /** Wakes the content-hash worker after a completed agent upload (it never blocks completion). */
+      onContentHashPending?: () => void;
     }> = {},
   ) {
     this.directUploadEnabled = options.directUploadEnabled ?? true;
     this.onThumbnailPending = options.onThumbnailPending;
+    this.onContentHashPending = options.onContentHashPending;
     if (this.directUploadEnabled && (!storage.head || !storage.getPresignedPutUrl)) {
       throw new Error("Direct attachment uploads require storage head and conditional presign support");
     }
@@ -359,7 +365,7 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
       );
     } catch (err) {
       if (err instanceof ChannelConversionInProgressError) return conversionBlocked("create");
-      if (err instanceof FileUploadQuotaExceededError) return forbidden(err.summary.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : "The monthly upload quota is exhausted.");
+      if (err instanceof FileUploadQuotaExceededError) return forbidden(err.summary.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : fileUploadQuotaExceededMessage(err.summary, err.requestedBytes, "this file"));
       if (isUniqueViolation(err)) {
         const raced = await this.findByRequest(context, input.clientRequestId);
         if (raced) return this.replayCreate(raced, normalizedInput);
@@ -506,7 +512,7 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
         sizeBytes: locked.declaredSizeBytes,
         storageKey: locked.storageKey,
         thumbnailKey: null,
-        contentHash: null,
+        contentHash: null, // the content-hash worker fills it in for agent uploads
         chargeMonth: locked.quotaMonth,
       }, this.now());
       await finalizeFileUploadQuotaReservationInTransaction(tx, quotaReservation(locked));
@@ -521,6 +527,10 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
         // The thumbnail worker picks a previewable image up after this commit
         // (task #57); anything else never gets one.
         thumbnailState: canGenerateImagePreview(locked.mimeType) ? "pending" : "skipped",
+        // The content-hash worker reads an agent's upload back and stores its
+        // sha256 on the object (#wg-agent-migration:#32); people's uploads
+        // have no reader for it yet.
+        contentHashState: locked.uploaderType === "agent" ? "pending" : "skipped",
         completedAt: this.now(),
         updatedAt: this.now(),
       }).where(eq(attachmentUploadSessions.id, locked.id)).returning();
@@ -532,6 +542,7 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
     }
     if (!completed) return forbidden("The member cannot complete this upload.");
     if (completed.state === "completed" && completed.thumbnailState === "pending") this.onThumbnailPending?.();
+    if (completed.state === "completed" && completed.contentHashState === "pending") this.onContentHashPending?.();
     if (completed.state !== "completed") {
       return {
         status: 409,
@@ -829,7 +840,7 @@ export class DurableAttachmentUploadSessionService implements AttachmentUploadSe
 }
 
 export function createDurableAttachmentUploadSessionService(
-  options: Readonly<{ onThumbnailPending?: () => void }> = {},
+  options: Readonly<{ onThumbnailPending?: () => void; onContentHashPending?: () => void }> = {},
 ): DurableAttachmentUploadSessionService | null {
   const attachmentStorage = getStorage();
   const storage = getDirectUploadStorage();
@@ -844,6 +855,7 @@ export function createDurableAttachmentUploadSessionService(
   return new DurableAttachmentUploadSessionService(recoveryStorage, currentDate, {}, {
     directUploadEnabled,
     onThumbnailPending: options.onThumbnailPending,
+    onContentHashPending: options.onContentHashPending,
   });
 }
 
@@ -853,7 +865,8 @@ export function startAttachmentUploadSessionCleanup(
 ): () => void {
   // Each sweep is a root span. A failure also records the
   // `server.attachment_upload_session_cleanup.error` event inside it.
-  const run = () => withTraceRoot(
+  const ready = primaryJobReady();
+  const run = () => ready() && withTraceRoot(
     tracer,
     "server.attachment_upload_session_cleanup.sweep",
     { surface: "server", kind: "internal" },

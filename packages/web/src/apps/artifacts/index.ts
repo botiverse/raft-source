@@ -2,8 +2,10 @@
 // of the web app imports only from here (scripts/ci/check-app-module-
 // boundaries.mjs); everything is behind workspace_artifacts_v0.
 export { default as ArtifactMessageRefs, artifactLinkOf, useArtifactLinkTargets } from "./ArtifactMessageRefs";
-/** The one way an Artifact clicked inside Raft opens: in the layout it was clicked in (#proj-workspace:#104). */
-export { openArtifactOnPlainClick } from "./openArtifactInPlace";
+/** The one way an Artifact clicked inside Raft opens: through workspace/openObject (#proj-workspace:#475). */
+export { artifactLinkDragSource, ensureArtifactLegacyOpener, openArtifactOnPlainClick } from "./artifactLegacyOpener";
+/** Registers the Artifact module with workspace/tabModule (#proj-workspace:#476). */
+export { ensureArtifactTabModule } from "./artifactTabModule";
 export type { ArtifactLink, ArtifactLinkState } from "./ArtifactMessageRefs";
 /** A message's Artifact links for core's per-message link-card hook: their one read, and what their chip shows. */
 export { useArtifactLinkSummaries } from "./artifactSource";
@@ -46,7 +48,7 @@ export { openConversationArtifact, useConversationArtifacts } from "./conversati
 /** A channel's announcement (its strip, its details row): opened beside the channel, whether it is open there, and its kind (the row's icon). */
 export { openChannelAnnouncement, useArtifactOpenBeside, useChannelAnnouncementKind } from "./conversationArtifacts";
 export type { ConversationArtifactsView } from "./conversationArtifacts";
-export type { ArtifactForwardDialogProps, ArtifactForwardTarget, ArtifactLinkSendDialogProps, ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "./artifactShareHost";
+export type { ArtifactAgentFollowerRowProps, ArtifactForwardDialogProps, ArtifactForwardTarget, ArtifactLinkSendDialogProps, ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "./artifactShareHost";
 /** The Artifacts home page (S7), loaded early on direct `/artifacts` visits and shared with ArtifactsRoute. */
 export { loadArtifactsDashboard, preloadArtifactsDashboardForRoute } from "./artifactDashboardChunk";
 export type { ArtifactsDashboardProps } from "./ArtifactsDashboard";
@@ -85,3 +87,6 @@ export { openActivityRowInAnotherWindow, useArtifactMiniWindows } from "./artifa
 export { useDismissable } from "./useArtifactDismiss";
 export { TYPED_ATTRIBUTE } from "./artifactDismissLayer";
 export { formatNameList } from "./artifactNameList";
+/** Per-server Artifact drafts (server review drafts + device-local typing) for the Drafts sidebar count and page (#proj-workspace:#508). */
+export { openArtifactDraft, useArtifactDraftsState } from "./artifactDraftsStore";
+export type { ArtifactDraftEntry } from "./artifactDraftsStore";

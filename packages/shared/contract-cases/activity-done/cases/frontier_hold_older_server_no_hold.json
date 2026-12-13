@@ -1,0 +1,52 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_older_server_no_hold",
+  "rule": "done_frontier_hold",
+  "title": "Neither marker nor frontier (an older server): no hold, a relist shows the row at once",
+  "why": "Nothing to hold on; the row is what the server lists.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "marker": null,
+      "latestMessageId": "m1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 1000,
+      "row": {
+        "marker": null,
+        "latestMessageId": "m1"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "hold": "none"
+    }
+  ],
+  "expect": {
+    "shown": true,
+    "hold": "none"
+  }
+}

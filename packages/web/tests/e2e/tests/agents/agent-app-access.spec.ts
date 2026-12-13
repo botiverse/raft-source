@@ -98,8 +98,10 @@ test("apps tab: events, revoke, deny, approve, grant on the agent's behalf", asy
   await page.goto(`/s/${seed.server.slug}/agent/${seed.agent.id}`);
   await openPanelTab(page, "integrations");
 
-  // Grant source and the newest events.
-  await expect(page.getByText("Granted automatically to the app")).toBeVisible();
+  // The app's row (v33 D2: which account it uses, no grant source) and the newest events.
+  const appRows = page.getByTestId(/^agent-app-row-/);
+  await expect(appRows).toHaveCount(1);
+  await expect(appRows.first().getByText("Signs in as itself")).toBeVisible();
   const events = page.getByTestId("agent-app-events");
   await expect(events.getByText("Stand-up reminder #55")).toBeVisible();
   await expect(events.getByText("Stand-up reminder #5", { exact: true })).toHaveCount(0);
@@ -114,12 +116,12 @@ test("apps tab: events, revoke, deny, approve, grant on the agent's behalf", asy
 
   // Revoke sticks: the app's next request waits for a person.
   // Revoking an App grant can't be undone (#12107), so it asks first.
-  await page.getByRole("button", { name: "Revoke" }).click();
-  const confirm = page.getByRole("dialog", { name: "Revoke app access?" });
+  await page.getByTestId(/^agent-app-revoke-/).click();
+  const confirm = page.getByRole("dialog", { name: /^Revoke .+\?$/ });
   await expect(confirm).toBeVisible();
   await page.getByTestId("agent-app-revoke-confirm").click();
   await expect(confirm).toHaveCount(0);
-  await expect(page.getByText("Granted automatically to the app")).toHaveCount(0);
+  await expect(appRows).toHaveCount(0);
   expect((await requestAgent(request, api, reminders, seed.server.slug, seed.agent.id)).status).toBe("pending");
   await openPanelTab(page, "profile");
   await openPanelTab(page, "integrations");
@@ -131,7 +133,8 @@ test("apps tab: events, revoke, deny, approve, grant on the agent's behalf", asy
   await openPanelTab(page, "profile");
   await openPanelTab(page, "integrations");
   await page.getByRole("button", { name: "Approve request" }).click();
-  await expect(page.getByText("Granted by a person")).toBeVisible();
+  // Approved: the app is back on the list (a row no longer says how access was granted, v33 D2).
+  await expect(appRows).toHaveCount(1);
 
   // Grant another app on the agent's behalf.
   await page.getByRole("button", { name: "Grant access" }).click();
@@ -140,6 +143,6 @@ test("apps tab: events, revoke, deny, approve, grant on the agent's behalf", asy
   await page.screenshot({ path: "test-results/agent-apps-grant.png", fullPage: true });
   await form.getByRole("button", { name: "Grant access" }).click();
   await expect(form).toHaveCount(0);
-  await expect(page.getByText("Granted by a person")).toHaveCount(2);
+  await expect(appRows).toHaveCount(2);
   await page.screenshot({ path: "test-results/agent-apps-after-grant.png", fullPage: true });
 });

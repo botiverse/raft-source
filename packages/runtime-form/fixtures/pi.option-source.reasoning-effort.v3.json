@@ -1,7 +1,7 @@
 {
   "protocolVersion": 1,
   "runtimeId": "pi",
-  "schemaVersion": "pi.create.v1",
+  "schemaVersion": "pi.create.v2",
   "sourceId": "reasoningEffort",
   "kind": "dependent_select",
   "pointer": "/reasoningEffort",

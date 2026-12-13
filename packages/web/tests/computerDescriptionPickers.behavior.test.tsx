@@ -57,7 +57,7 @@ afterEach(() => {
 test("Move agent: the owner's note is a line under the computer's name, plain text; none when empty", () => {
   api.get = (async () => ({ data: {} })) as never;
   useAgentStore.setState({ agents: [], loading: false } as never);
-  const agent = { id: "a1", name: "atlas", displayName: "Atlas", runtime: "custom", machineId: SOURCE_ID, executionMode: "byoc" } as unknown as Agent;
+  const agent = { id: "a1", name: "atlas", displayName: "Atlas", runtime: "cursor", machineId: SOURCE_ID, executionMode: "byoc" } as unknown as Agent;
   render(
     <MemoryRouter>
       <TestIntlProvider>
@@ -75,7 +75,8 @@ test("Move agent: the owner's note is a line under the computer's name, plain te
       </TestIntlProvider>
     </MemoryRouter>,
   );
-  const noted = screen.getByRole("radio", { name: "Air" });
+  // These computers have no owner: the row reads "Air, Public (no owner)" (#wg-agent-migration:#37).
+  const noted = screen.getByRole("radio", { name: /^Air\b/ });
   assert.equal(noted.getAttribute("aria-checked"), "true", "an agent:migrate card's suggested computer is chosen");
   const line = screen.getByTestId(`agent-migration-target-description-${NOTED_ID}`);
   assert.equal(line.textContent, NOTE, "the whole note, as text");
@@ -84,8 +85,9 @@ test("Move agent: the owner's note is a line under the computer's name, plain te
   // ChoiceList cuts each meta line to one; the note's own block wraps inside it.
   assert.match(line.className, /\bwhitespace-normal\b/);
   assert.equal(line.parentElement?.getAttribute("title") ?? null, null, "no hover title on its line");
-  // Its info line still shows beside it.
-  assert.ok(screen.getByTestId(`agent-migration-target-info-${NOTED_ID}`));
+  // Its facts line (ChoiceList meta groups) still shows under it.
+  const facts = noted.closest("label")?.querySelector('[data-slot="choice-list-meta"][data-grouped]');
+  assert.ok(facts?.contains(screen.getByTestId(`agent-migration-target-runtimes-${NOTED_ID}`)));
   assert.ok(screen.queryByTestId(`agent-migration-target-description-${PLAIN_ID}`) === null, "a blank note draws nothing");
 });
 

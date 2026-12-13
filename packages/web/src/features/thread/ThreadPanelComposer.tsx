@@ -1,16 +1,14 @@
-import { useId } from "react";
 import type { ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { Button, ThreadPanelFooter } from "@botiverse/raft-ui";
 import { JoinChannelIcon } from "@botiverse/ricons";
 import { OpenInAppRowSlot } from "../../components/deeplinks/OpenInAppRowSlot";
 import { COMPOSER_EXPAND_CHAIN_CLASS, composerHostClassName } from "../../components/message/composerHost";
-import { AssistantOtterAnchor } from "../../assistant/AssistantOtter";
 import type { Agent } from "../../store/agentStore";
 import type { Channel } from "../../store/channelStore";
 import type { Message } from "../../store/messageStore";
 import type { Server } from "../../store/serverStore";
-import { MessageInput } from "../composer/MessageInput";
+import { ConversationMessageInput } from "../composer/ConversationMessageInput";
 import ReadOnlyComposer from "../../components/message/ReadOnlyComposer";
 import RemovedAppBotDmNotice from "../../components/message/RemovedAppBotDmNotice";
 import { DeferredSelectModeToolbar as SelectModeToolbar } from "../../components/message/DeferredSelectModeToolbar";
@@ -62,8 +60,6 @@ export function ThreadPanelComposer({
   handleThreadChannelResolved,
   composerAutoFocus,
   messages,
-  parentMessageId,
-  parentMessage,
   handleJoinParentChannel,
   joiningParentChannel,
   readOnlyComposerNotice,
@@ -108,17 +104,12 @@ export function ThreadPanelComposer({
   handleThreadChannelResolved: (resolvedThreadChannelId: string) => void;
   composerAutoFocus: boolean;
   messages: Message[];
-  parentMessageId: string | null;
-  parentMessage: Message | null;
   handleJoinParentChannel: () => void;
   joiningParentChannel: boolean;
   /** The conversation is read-only here: the disabled composer with this notice, never the input (ThreadPanelProps). */
   readOnlyComposerNotice?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
-  // The assistant's otter on this composer's frame (AssistantOtter), at 80%:
-  // a thread's reply under a message; a task's own conversation has none.
-  const otterHostId = useId();
   // Stryker disable all: parent reply/join chrome is existing ThreadPanel
   // behavior; forward tests exercise the toolbar branch separately.
   // A Guest replies in its own channel's threads like a member (matrix §1). It
@@ -172,7 +163,7 @@ export function ThreadPanelComposer({
         <ReadOnlyComposer />
       ) : canReplyInParentThread ? (
         /* Thread message input — use parent channel members for @mention autocomplete */
-        <MessageInput
+        <ConversationMessageInput
           channelId={threadChannelId ?? pendingThreadComposerChannelId(conversationKey)}
           placeholder={formatMessage({ id: hideParentMessage ? "message.threadPanel.taskComposerPlaceholder" : "message.threadPanel.composerPlaceholder" })}
           channelName={formatMessage({ id: "message.composer.threadChannelName" })}
@@ -186,17 +177,6 @@ export function ThreadPanelComposer({
           threadMessages={messages}
           autoFocus={composerAutoFocus}
           expandable
-          frameEdge={parentMessageId && parentChannelId
-            ? (
-              <AssistantOtterAnchor
-                hostId={otterHostId}
-                channelId={parentChannelId}
-                threadParentMessageId={parentMessageId}
-                threadParentText={parentMessage && parentMessage.id === parentMessageId ? parentMessage.content : null}
-                scale={0.8}
-              />
-            )
-            : undefined}
         />
       ) : showJoinParentChannel ? (
         <div className="flex flex-col items-center gap-2 bg-layer-canvas p-3">

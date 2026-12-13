@@ -289,7 +289,7 @@ export function useMessageSearchQuery({
     if (loadingMore) return;
     // A cursor continues exactly below what was shown; an offset would restart
     // the server's scan from the newest message.
-    const base = buildMessageSearchParams(continuation.nextCursor ? 0 : results.length);
+    const base = buildMessageSearchParams(continuation.nextCursor ? 0 : continuation.nextOffset ?? results.length);
     if (!base) return;
     let params: Record<string, string | number> = base;
     if (continuation.nextCursor) {
@@ -315,7 +315,7 @@ export function useMessageSearchQuery({
     } finally {
       setLoadingMore(false);
     }
-  }, [buildMessageSearchParams, continuation.nextCursor, loadingMore, results.length]);
+  }, [buildMessageSearchParams, continuation.nextCursor, continuation.nextOffset, loadingMore, results.length]);
 
   // Pull to refresh on a phone once a search is showing (Raft DS › Navigation
   // › Refreshing): the same search again, whose first page replaces the list

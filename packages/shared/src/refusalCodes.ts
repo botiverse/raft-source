@@ -67,6 +67,14 @@
 // server_deleted, the /daemon/connect 401's Slock-Refusal-Code beside
 // Slock-Reason: server_not_found, on which the Computer stops the runner for
 // good (#wg-ax:#13 P4 S2; Tenny b411c6d3).
+// BATCH_PRECHECK_FAILED, BATCH_PERMISSION_DENIED, BATCH_MANIFEST_STALE,
+// BATCH_NOT_PENDING and BATCH_EXPIRED, on which the web's batch migration
+// confirm page marks moves, reloads or stops offering Confirm
+// (#wg-agent-migration:#31 PR 3, Tenny c906fcee).
+// CARD_WITHDRAWN and CARD_CLOSED, a press on a plain action card its agent
+// withdrew or a person closed (PLAIN_ENDABLE_CARD_TYPES), on which the web
+// redraws the card from the body's metadata (Tenny, action card withdraw and
+// close design).
 // Removed since: ACTION_ENDPOINT_REVIEW_STALE, with Raft's card URL review
 // route and its web panel (App Admin decides those reviews, #proj-apps task #19).
 
@@ -96,8 +104,6 @@ export const REFUSAL_CODES = {
   duplicate_machine_connection_held: { kind: "wait_retry", action: "Keep the long reconnect delay when this daemon was recently closed as the duplicate.", clients: ["daemon"] }, // daemon/src/connection.ts:556
   agent_connection_connector_disconnect_partial: { kind: "wait_retry", action: "Keep the disconnect retryable so the person can run it again.", clients: ["web"] }, // web/src/components/agent/AgentConnections.tsx:402
   agent_connection_disconnect_not_cleared: { kind: "wait_retry", action: "Keep the disconnect retryable so the person can run it again.", clients: ["web"] }, // web/src/components/agent/AgentConnections.tsx:650
-  wechat_poll_in_flight: { kind: "wait_retry", action: "Treat the WeChat poll as transient and keep the connect flow waiting to try again.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:88
-  wechat_upstream_unavailable: { kind: "wait_retry", action: "Treat the WeChat upstream failure as transient and keep the connect flow retryable.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:89
   runner_credential_renew_not_declared: { kind: "wait_retry", action: "Wait (5, 10, 20 s, then the backoff) and renew the runner credential again; never mint instead, which would get a key that never expires.", clients: ["daemon"] }, // daemon/src/runnerCredentialRenewal.ts runAttempt
   no_session_launch_live: { kind: "wait_retry", action: "Send the no-session call once more on the agent's live launch; without one, hand the refusal to the job.", clients: ["daemon"] }, // daemon/src/agentCredentialProxy.ts:1547
 
@@ -111,6 +117,7 @@ export const REFUSAL_CODES = {
   VIEW_PENDING: { kind: "poll", action: "Keep polling the link card's view until it is ready.", clients: ["web"] }, // web/src/components/message/linkCardExecute.tsx:1018
 
   // kind: stale
+  BATCH_MANIFEST_STALE: { kind: "stale", action: "Show the server's sentence; show details.precheck in place of the checks shown when sent (an agent left the Computer the card names), else read the batch migration card again; confirm only the list just read.", clients: ["web"] }, // web/src/components/actions/agentMigrationBatchApi.ts readAgentMigrationBatchRefusal
   source_random_id_reused: { kind: "stale", action: "Create the task from the message once more with a fresh source key (the key went with other text).", clients: ["web"] }, // web/src/components/task/CreateTaskMessageDialog.tsx
   card_revision_conflict: { kind: "stale", action: "Re-read the card and use its currentRevision: shared sets next retry_with_revision, the CLI treats an already-applied update as success.", clients: ["shared", "cli"] }, // shared/src/agentOps/messageCards.ts:175; cli/src/commands/message/updateCard.ts:289
   raftbench_revision_conflict: { kind: "stale", action: "Classify as reread: read the run context again from the first page, then redo the result.", clients: ["shared"] }, // shared/src/agentOps/raftbench.ts:381
@@ -126,10 +133,8 @@ export const REFUSAL_CODES = {
   MIGRATION_REVISION_STALE: { kind: "stale", action: "Re-read the migration and retry the cancel with its current revision (bounded attempts).", clients: ["web"] }, // web/src/components/agentMigration/AgentMigrationCancelDialog.tsx:54
   form_revision_stale: { kind: "stale", action: "Reload the runtime form and its revision before saving again.", clients: ["web"] }, // web/src/hooks/useRuntimeFormV2.ts:118
   APP_PERMISSIONS_CHANGED: { kind: "stale", action: "Re-read the app's permissions and ask for review again; the install card dialog disables install instead.", clients: ["web"] }, // web/src/lib/appPermissionExpectation.ts:28; web/src/lib/appPromptText.ts:197; web/src/components/actions/InstallAppCardDialog.tsx:57
-  PROMPT_TEXT_REVIEW_STALE: { kind: "stale", action: "Re-read the app's prompt text and ask for review again.", clients: ["web"] }, // web/src/lib/appPromptText.ts:206
   INVALID_CURSOR: { kind: "stale", action: "Start the marketplace listing over from the first page.", clients: ["web"] }, // web/src/components/apps/MarketplaceListingsTab.tsx:150
   login_mode_changed: { kind: "stale", action: "Reload the login setup to the server's current login mode.", clients: ["web"] }, // web/src/features/login-with-raft/loginErrors.ts:45; web/src/pages/HumanLoginSetupPage.tsx:352
-  wechat_binding_changed: { kind: "stale", action: "Re-read the WeChat binding before acting on it again.", clients: ["web"] }, // web/src/assistant/wechatClient.ts:261
   onboarding_agent_exists: { kind: "stale", action: "Reload the server setup projection to pick up the onboarding agent that already exists.", clients: ["web"] }, // web/src/components/onboarding/ServerSetupProjectionGate.tsx:443
   passkey_not_found: { kind: "stale", action: "Reload the passkey list.", clients: ["web"] }, // web/src/components/settings/PasskeysSection.tsx:461; web/src/components/settings/PasskeysSection.tsx:514; web/src/components/settings/PasskeysSection.tsx:547
   PASSWORD_CREDENTIAL_REQUIRED: { kind: "stale", action: "Reload the account's sign-in methods.", clients: ["web"] }, // web/src/features/settings/account/AccountSection.tsx:210
@@ -158,19 +163,19 @@ export const REFUSAL_CODES = {
   agent_connection_connector_forbidden: { kind: "stale", action: "Reload the agent's connection status, whose canManage then hides Reconnect, Switch and Disconnect for that connection, and say its creator or a server owner/admin can.", clients: ["web"] }, // web/src/components/agent/AgentConnections.tsx:258; web/src/pages/AgentConnectionCallbackPage.tsx:83; server: routes/agents.ts loadConnectorAction (Raft's own check) and sendAgentConnectionFailure (antiproton 403 not_creator, cf/src/provision/handlers.ts creatorRefused)
 
   // kind: already_done
+  BATCH_NOT_PENDING: { kind: "already_done", action: "Read the batch migration card again and show its state (confirmed, withdrawn or expired) instead of Confirm.", clients: ["web"] }, // web/src/components/actions/agentMigrationBatchApi.ts readAgentMigrationBatchRefusal
   context_view_grant_not_found: { kind: "already_done", action: "Treat the View Context grant as already revoked and reload the list.", clients: ["web"] }, // web/src/features/settings/administration/contextViewGrantsApi.ts revokeContextViewGrant
   ALREADY_ANSWERED: { kind: "already_done", action: "Use the person's answers from the body's metadata instead of withdrawing (next use_answers; the CLI prints them).", clients: ["shared", "cli"] }, // shared/src/agentOps/actions.ts:427; cli/src/commands/action/withdraw.ts:92
   QUESTION_CLOSED: { kind: "already_done", action: "Read who closed the question card from the body's metadata (closedBy) instead of withdrawing: the card has ended, so name them and carry on without an answer.", clients: ["shared", "cli"] }, // shared/src/agentOps/actions.ts withdrawFailure; cli/src/commands/action/withdraw.ts withdrawCliError
-  ALREADY_EXECUTED: { kind: "already_done", action: "Treat the action card as already executed.", clients: ["web"] }, // web/src/components/actions/actionCardCommon.tsx:212
+  CARD_WITHDRAWN: { kind: "already_done", action: "Redraw the action card from the body's metadata (its agent withdrew it); nothing ran.", clients: ["web"] }, // web/src/components/actions/actionCardCommon.tsx readActionCardFormSubmitFailure
+  CARD_CLOSED: { kind: "already_done", action: "Redraw the action card from the body's metadata (a person closed it, a no); a withdraw names who closed it and keeps the card.", clients: ["shared", "cli", "web"] }, // web/src/components/actions/actionCardCommon.tsx readActionCardFormSubmitFailure; shared/src/agentOps/actions.ts withdrawFailure; cli/src/commands/action/withdraw.ts withdrawCliError
+  ALREADY_EXECUTED: { kind: "already_done", action: "Treat the action card as already executed (a withdraw of a plain card keeps the card).", clients: ["shared", "cli", "web"] }, // web/src/components/actions/actionCardCommon.tsx:212; shared/src/agentOps/actions.ts withdrawFailure; cli/src/commands/action/withdraw.ts withdrawCliError
   ALREADY_SAVED: { kind: "already_done", action: "Treat the attachment as already saved to Artifacts.", clients: ["web"] }, // web/src/apps/artifacts/ArtifactAttachment.tsx:186
   CLIENT_KEY_REUSED: { kind: "already_done", action: "Treat the review as already submitted and read everything again.", clients: ["web"] }, // web/src/apps/artifacts/ArtifactReviewContext.tsx:530
   INTEGRATION_MCP_CONNECTION_REQUESTED: { kind: "already_done", action: "Report the MCP login as a success (status mcp_connection_requested).", clients: ["cli"] }, // cli/src/commands/integration/login.ts:15; cli/src/commands/integration/login.ts:81
   INTEGRATION_MCP_TARGET_REQUIRED: { kind: "already_done", action: "Report the MCP login as a success (status mcp_target_required).", clients: ["cli"] }, // cli/src/commands/integration/login.ts:16; cli/src/commands/integration/login.ts:81
   INTEGRATION_MCP_APP_READY: { kind: "already_done", action: "Report the MCP login as a success (status mcp_app_ready).", clients: ["cli"] }, // cli/src/commands/integration/login.ts:17; cli/src/commands/integration/login.ts:81
   THREAD_NOT_FOUND: { kind: "already_done", action: "Treat the thread as gone and drop it locally.", clients: ["web"] }, // web/src/store/threadStore.ts:183
-  assistant_exists: { kind: "already_done", action: "Treat the assistant as already created and use it.", clients: ["web"] }, // web/src/assistant/assistantClient.ts:210
-  wechat_already_connected: { kind: "already_done", action: "Treat WeChat as already connected.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:76
-  wechat_not_connected: { kind: "already_done", action: "Treat the WeChat disconnect as done.", clients: ["web"] }, // web/src/assistant/wechatClient.ts:265
   feedback_card_already_sent: { kind: "already_done", action: "Treat the feedback card as already sent.", clients: ["web"] }, // web/src/feedback/FeedbackCardForm.tsx:103
   already_connected: { kind: "already_done", action: "End the connect request as already connected.", clients: ["web"] }, // web/src/pages/ServerConnectRequestPage.tsx:76; web/src/pages/ServerConnectRequestPage.tsx:135
   second_factor_not_enabled: { kind: "already_done", action: "Treat two-step verification as already off and refresh its state.", clients: ["web"] }, // web/src/components/auth/SecondFactorCodeEntry.tsx StepUpBeforeApproval; web/src/components/settings/SecondFactorStepUpHost.tsx:43; web/src/components/settings/TwoStepVerificationSection.tsx:1152
@@ -223,6 +228,7 @@ export const REFUSAL_CODES = {
   hosted_runtime_not_offered: { kind: "unsupported", action: "Hide the cloud-agent panel: this agent or server has no cloud-agent feature, or not this part of it (a provider without account connections); on the spend card also when cloud agents are switched off.", clients: ["web"] }, // web/src/components/agent/hostedPanelRefusal.ts
   agent_runtime_provider_disabled: { kind: "unsupported", action: "On a cloud-agent panel's read, hide the panel: cloud agents are switched off here (create and provisioning send it for other refusals too; there, show the sentence).", clients: ["web"] }, // web/src/components/agent/hostedPanelRefusal.ts
   agent_runtime_provider_not_configured: { kind: "unsupported", action: "Hide the cloud-agent panel: cloud agents are not configured on this deployment.", clients: ["web"] }, // web/src/components/agent/hostedPanelRefusal.ts
+  managed_mcp_app_completion_unavailable: { kind: "unsupported", action: "Fall back to Open in Browser for the MCP sign-in: this server does not finish desktop app sign-ins (flag mcp_desktop_app_completion off).", clients: ["web"] }, // web/src/components/settings/mcpApps/desktopMcpOAuth.ts isMcpDesktopCompletionUnavailable (the desktop path, #proj-desktop:#63; useMcpOAuthSignIn falls back to Open in Browser); server: routes/managedMcp.ts start
   rw_unconfigured: { kind: "unsupported", action: "Keep the stale-counts notice away and word the inbox as unavailable, not stale, for that read.", clients: ["web"] }, // web/src/api/overloadRetry.ts; web/src/store/rwFreshness.ts isRwUnconfigured
   unsupported_capability: { kind: "unsupported", action: "Fall back to server.info for the user's facts and skip the channel rosters; on a 404, say the Server is older than the operation (isRouteMissing); from the trace-upload worker's create, a feedback attachment kind it doesn't take: not uploaded.", clients: ["shared", "cli", "computer", "daemon"] }, // shared/src/agentOps/server.ts:236; cli/src/commands/action/prepare.ts and artifact/_images.ts (isRouteMissing); computer/src/apiClient.ts attach and lib/adoptLegacyResponse.ts (isRouteMissing); daemon/src/feedbackAgentEventTail.ts (the worker's 400)
   reminders_unsupported_for_external_agents: { kind: "unsupported", action: "Classify as the SDK's UNSUPPORTED_FOR_EXTERNAL_AGENTS error, so the caller uses its own runtime instead.", clients: ["shared"] }, // shared/src/agentOps/outcome.ts:153
@@ -231,8 +237,6 @@ export const REFUSAL_CODES = {
   auth_policy_unregistered_path: { kind: "unsupported", action: "Treat the machine-key route as missing on an older Server and fall back (session route, or detach on the web).", clients: ["computer"] }, // computer/src/apiClient.ts:863
   passkeys_unavailable: { kind: "unsupported", action: "Hide or stop passkey sign-in on this server.", clients: ["web"] }, // web/src/components/auth/usePasskeySignIn.ts:89; web/src/components/auth/usePasskeySignIn.ts:109; web/src/components/auth/usePasskeySignIn.ts:138
   computer_managed_by_desktop: { kind: "unsupported", action: "Do not offer the remote upgrade: the desktop app manages that Computer.", clients: ["web"] }, // web/src/components/machine/useComputerUpgradeCard.ts:30
-  wechat_unavailable: { kind: "unsupported", action: "Stop the WeChat connect flow as unavailable here.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:78
-  assistant_not_found: { kind: "unsupported", action: "Stop the WeChat connect flow: there is no assistant to connect.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:79
   feedback_integration_unavailable: { kind: "unsupported", action: "Treat the feedback integration as off for this page.", clients: ["web"] }, // web/src/feedback/standalone/host.ts:129
   ARTIFACTS_NOT_ENABLED: { kind: "unsupported", action: "Show the conversation's or server's artifacts as empty instead of an error.", clients: ["web"] }, // web/src/apps/artifacts/conversationArtifacts.ts:29; web/src/apps/artifacts/ArtifactsDashboard.tsx:254
   TARGET_NOT_FOUND: { kind: "unsupported", action: "Show the conversation's artifacts as empty; forwarding stops for that target.", clients: ["web"] }, // web/src/apps/artifacts/conversationArtifacts.ts:30; web/src/apps/artifacts/ArtifactForward.tsx:64; web/src/apps/artifacts/ArtifactForward.tsx:238
@@ -240,6 +244,8 @@ export const REFUSAL_CODES = {
   user_not_found: { kind: "unsupported", action: "Answer user info as not found at once, instead of falling back to the server directory as a gated refusal does.", clients: ["shared"] }, // shared/src/agentOps/server.ts:197 (AGENT_API_USER_NOT_FOUND_CODE)
 
   // kind: terminal
+  APP_RETURN_URLS_INVALID: { kind: "terminal", action: "Mark the return URL at details.index (0-based, the position in the returnUrls sent) as the field in error and show the server's sentence there; without details.index the sentence is about the whole list.", clients: ["web"] }, // web own-App edit page, sign-in tab return URL list (Kirby slock#17774, #wg-apps-ux:#42); server: services/oauthClientReturnUrls.ts normalizeReturnUrlList
+  BATCH_EXPIRED: { kind: "terminal", action: "Show the batch migration card as expired and turn Confirm off for good.", clients: ["web"] }, // web/src/components/actions/agentMigrationBatchApi.ts readAgentMigrationBatchRefusal
   server_deleted: { kind: "terminal", action: "Stop the runner for good and advise `raft-computer detach`: the credential's server was deleted (the /daemon/connect 401's Slock-Refusal-Code).", clients: ["computer"] }, // computer/src/health.ts classifyTerminalHandshakeRejection
   MCP_CONNECTION_NOT_AUTHORIZED: { kind: "terminal", action: "Show the refused mark-executed in the dialog (nothing was created) instead of swallowing it.", clients: ["web"] }, // web/src/components/actions/actionCardIntentFlows.tsx
   MCP_CONNECTION_RESULT_MISMATCH: { kind: "terminal", action: "Show the refused mark-executed in the dialog (nothing was created) instead of swallowing it.", clients: ["web"] }, // web/src/components/actions/actionCardIntentFlows.tsx
@@ -306,7 +312,6 @@ export const REFUSAL_CODES = {
   request_expired: { kind: "terminal", action: "End the connect request for this approver.", clients: ["web"] }, // web/src/pages/ServerConnectRequestPage.tsx:75; web/src/pages/ServerConnectRequestPage.tsx:135
   channel_archived: { kind: "terminal", action: "End the connect request for this approver.", clients: ["web"] }, // web/src/pages/ServerConnectRequestPage.tsx:76; web/src/pages/ServerConnectRequestPage.tsx:135
   claim_expired: { kind: "terminal", action: "End the AppSumo redemption.", clients: ["web"] }, // web/src/pages/AppSumoRedemptionPage.tsx (redemptionError)
-  wechat_upstream_refused: { kind: "terminal", action: "Stop the WeChat connect flow.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:95
   STATE_MISMATCH: { kind: "terminal", action: "Stop the feedback card send: a retry can't succeed.", clients: ["web"] }, // web/src/feedback/FeedbackCardForm.tsx:36; web/src/feedback/FeedbackCardForm.tsx:109
   NOT_FEEDBACK_CARD: { kind: "terminal", action: "Stop the feedback card send: a retry can't succeed.", clients: ["web"] }, // web/src/feedback/FeedbackCardForm.tsx:38; web/src/feedback/FeedbackCardForm.tsx:109
   FEATURE_DISABLED: { kind: "terminal", action: "Stop the feedback card send: a retry can't succeed.", clients: ["web"] }, // web/src/feedback/FeedbackCardForm.tsx:39; web/src/feedback/FeedbackCardForm.tsx:109
@@ -322,6 +327,8 @@ export const REFUSAL_CODES = {
   VERSION_NOT_FOUND: { kind: "terminal", action: "Stop loading that artifact version.", clients: ["web"] }, // web/src/apps/artifacts/ArtifactFrame.tsx:701
 
   // kind: alternate
+  BATCH_PRECHECK_FAILED: { kind: "alternate", action: "Show the confirm page's checks from details.precheck and mark the moves that fail, keeping Confirm off.", clients: ["web"] }, // web/src/components/actions/agentMigrationBatchApi.ts readAgentMigrationBatchRefusal
+  BATCH_PERMISSION_DENIED: { kind: "alternate", action: "Mark the moves in details.items as ones this person may not make, keeping Confirm off.", clients: ["web"] }, // web/src/components/actions/agentMigrationBatchApi.ts readAgentMigrationBatchRefusal
   server_slug_taken: { kind: "alternate", action: "Show the slug as taken on the new server's slug field.", clients: ["web"] }, // web/src/components/externalInvite/externalInviteAccept.ts newServerInputRefusal
   last_member_deletes_channel: { kind: "alternate", action: "Build the same leave or remove command with delete-if-last as the next step.", clients: ["shared", "cli"] }, // shared/src/agentOps/channels.ts:122; shared/src/agentOps/channelAdmin.ts:284; cli/src/commands/channel/leave.ts:100; cli/src/commands/channel/remove-member.ts:122
   QUERY_TOO_BROAD: { kind: "alternate", action: "Build narrower search commands (sort by recent, or one target); the web drops its retry action.", clients: ["cli", "web"] }, // cli/src/commands/message/search.ts:329; web/src/features/search/searchFailure.ts:15
@@ -353,7 +360,6 @@ export const REFUSAL_CODES = {
   invalid_api_key: { kind: "alternate", action: "Put the error on the API key field of the runtime provider form.", clients: ["web"] }, // web/src/features/computer/RuntimeProviderConnectDialog.tsx:50
   invalid_base_url: { kind: "alternate", action: "Put the error on the base URL field of the runtime provider form.", clients: ["web"] }, // web/src/features/computer/RuntimeProviderConnectDialog.tsx:50
   invalid_model: { kind: "alternate", action: "Put the error on the model field of the runtime provider form.", clients: ["web"] }, // web/src/features/computer/RuntimeProviderConnectDialog.tsx:50
-  invalid_verify_code: { kind: "alternate", action: "Keep the WeChat connect on code entry so the person enters the code again.", clients: ["web"] }, // web/src/assistant/useWeChatConnect.ts:87
   feedback_diagnostics_invalid: { kind: "alternate", action: "Send the feedback again without diagnostics.", clients: ["web"] }, // web/src/feedback/standalone/diagnostics.ts:37
   feedback_diagnostics_rejected: { kind: "alternate", action: "Send the feedback again without diagnostics.", clients: ["web"] }, // web/src/feedback/standalone/diagnostics.ts:37
   NOT_FRAMED: { kind: "alternate", action: "Open the artifact outside the frame instead.", clients: ["web"] }, // web/src/apps/artifacts/ArtifactFrame.tsx:709

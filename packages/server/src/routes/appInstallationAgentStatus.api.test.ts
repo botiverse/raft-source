@@ -150,21 +150,21 @@ test("installation agent status reports witnessed liveness (including personal a
   const assistant = await createAgent(server.id, `pa-${suffix}`, {
     creatorType: "user",
     creatorId: assistantOwner.id,
-    kind: "personal_assistant",
+   
   });
   await db.update(agents).set({ assistantOwnerUserId: assistantOwner.id }).where(eq(agents.id, assistant.id));
 
   const unloggedAssistant = await createAgent(server.id, `pa-unlogged-${suffix}`, {
     creatorType: "user",
     creatorId: retiredOwner.id,
-    kind: "personal_assistant",
+   
   });
   await db.update(agents).set({ assistantOwnerUserId: retiredOwner.id }).where(eq(agents.id, unloggedAssistant.id));
 
   const driftedAssistant = await createAgent(server.id, `pa-drift-${suffix}`, {
     creatorType: "user",
     creatorId: driftedOwner.id,
-    kind: "personal_assistant",
+   
   });
   await db.update(agents).set({ assistantOwnerUserId: driftedOwner.id }).where(eq(agents.id, driftedAssistant.id));
 

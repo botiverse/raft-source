@@ -13,6 +13,8 @@ import { formatHint, RAFT_HINTS } from "./agentOps/hint";
 import { currentTimeMs } from "./clock";
 import { foldAgentOneLineText } from "./agentMessageText";
 import { renderThirdPartyInertText } from "./thirdPartyInertRenderer";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
+import { AGENT_ROW_UNPRINTABLE, formatAgentRowTexts, hasAgentRowText, type AgentRowText } from "./agentText/rowText";
 
 /** Closed set of primary action kinds. App payloads cannot invent shell commands. */
 export type AgentInboxPrimaryActionKind = "open_target" | "run_command" | "none";
@@ -193,6 +195,35 @@ export function agentInboxAppItemDismissTarget(item: AgentInboxAppItem): string 
 }
 
 /**
+ * The apps whose items live only on the agent's Computer (the daemon's
+ * app Inbox store), never on the Server: `raft inbox read` of one of their
+ * `app:` targets is answered by the Computer (agentInboxAppItemReadTarget),
+ * and a target of theirs the Computer does not hold is explained as such.
+ */
+export const COMPUTER_LOCAL_INBOX_APP_IDS: readonly string[] = ["system.proc", "system.cleaner"];
+
+/** The Computer-local app a target `app:<appId>/<item>` names (COMPUTER_LOCAL_INBOX_APP_IDS), or null. */
+export function computerLocalInboxAppOfTarget(target: string): string | null {
+  const match = /^app:([^/\s]+)\//.exec(target.trim());
+  return match && COMPUTER_LOCAL_INBOX_APP_IDS.includes(match[1]!) ? match[1]! : null;
+}
+
+/**
+ * The targets `raft inbox read` answers a Computer-local item by: the address
+ * its row starts with (`app:<appId>/<item>`, the first 8 characters of its
+ * id; sealed or not, whatever its retention), and `app:<appId>/<source id>`
+ * (a job's name for `system.proc`). Empty when its ids cannot stand in a target.
+ */
+export function agentInboxAppItemReadTargets(item: AgentInboxAppItem): string[] {
+  if (!DISMISS_TARGET_PART.test(item.appId)) return [];
+  const targets: string[] = [];
+  const printedId = shortId(item.itemId);
+  if (DISMISS_TARGET_PART.test(printedId)) targets.push(`app:${item.appId}/${printedId}`);
+  if (isSourceRefPart(item.sourceRef?.id) && item.sourceRef.id !== printedId) targets.push(`app:${item.appId}/${item.sourceRef.id}`);
+  return targets;
+}
+
+/**
  * One item as list lines, laid out as the other inbox rows are
  * (formatAgentInboxItemRow):
  *
@@ -207,7 +238,8 @@ export function agentInboxAppItemDismissTarget(item: AgentInboxAppItem): string 
  * item: its action already carries the ids it needs (a reminder's `ack` its
  * id and revision).
  */
-export function formatAgentInboxAppItemLines(item: AgentInboxAppItem): string[] {
+export function formatAgentInboxAppItemLines(item: AgentInboxAppItem, frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string[] {
+  if (frames) return formatFramedAppItemLines(item);
   const lines = [formatAgentInboxAppItem(item)];
   const summary = item.summary ? foldAgentOneLineText(item.summary) : "";
   if (summary && summary !== agentInboxAppItemRowText(item)) lines.push(`  ${JSON.stringify(summary)} (preview)`);
@@ -217,12 +249,89 @@ export function formatAgentInboxAppItemLines(item: AgentInboxAppItem): string[] 
   return lines;
 }
 
-export function formatAgentInboxAppItems(items: readonly AgentInboxAppItem[]): string {
+/** One part of a source ref (`kind`, `id`, `revision`) a row's line may print: the same alphabet as a dismiss target's parts, at most 128 characters. */
+function isSourceRefPart(part: unknown): part is string {
+  return typeof part === "string" && part.length <= 128 && DISMISS_TARGET_PART.test(part);
+}
+
+/**
+ * A command a row's `do:` line may print: `raft`, then words separated by
+ * single spaces, at most 300 characters. A word is bare (letters, digits and
+ * `_ . : / @ + = , -`) or one closed `"…"` argument (the same, plus space,
+ * `#` and `~`). So nothing a shell treats as a separator, an expansion or a
+ * redirect can stand in it (`;` `|` `&` `$` a backtick `<` `>` `\` `(` `)`
+ * `{` `}` `*` `?` `!`, a single quote, a quote left open, a bare `#` or `~`,
+ * a tab or a line break). The item's action is built by the Computer's own
+ * registry (materializeActionCli; its only definitions are the daemon's own
+ * apps: reminder, cleaner, proc), never from a title, a summary or a payload;
+ * this is the check at the moment it is printed, for a string that reached
+ * the writer some other way.
+ */
+const ACTION_COMMAND_RE = /^raft(?: (?:[A-Za-z0-9_.:/@+=,-]+|"[A-Za-z0-9 _.:/#@~+=,-]*"))+$/;
+const ACTION_COMMAND_MAX_CHARS = 300;
+
+/** Whether an item's action is a command its `do:` line may print (ACTION_COMMAND_RE). */
+export function isAgentInboxActionCommand(action: unknown): action is string {
+  return typeof action === "string" && action.length <= ACTION_COMMAND_MAX_CHARS && ACTION_COMMAND_RE.test(action);
+}
+
+/**
+ * One item as list lines in the frames writing (#wg-ax:#102, rowText.ts):
+ *
+ *   app:system.cleaner/714fbfc6
+ *     title:
+ *     │ Review .raftbackupignore
+ *     preview:
+ *     │ Over half the move size limit (60%).
+ *     do: raft manual get agent --intent "Keep your workspace migratable"
+ *     dismiss: raft inbox dismiss --target "app:system.cleaner/714fbfc6"
+ *
+ * The item's own line holds its address only when the app id and the printed
+ * item id can stand in a target (DISMISS_TARGET_PART), else `?` and the
+ * address as a text (`  item:`); for a sealed item `sealed` and its source
+ * (`source=kind:id[:revision]`) when each part is of that alphabet. The
+ * title and the summary are texts, unchanged; a summary that only repeats
+ * the title is not printed twice. A seal's "until" is a text (`  unseal
+ * when:`). Who sealed it is not printed: the label is free text and nothing
+ * here knows whether it names a live account. `do:` prints the action when
+ * it is a command the line may print (isAgentInboxActionCommand); any other action
+ * is quoted under `  do, as the App gives it:`.
+ */
+function formatFramedAppItemLines(item: AgentInboxAppItem): string[] {
+  const printedId = shortId(String(item.itemId));
+  const addressable = typeof item.appId === "string" && item.appId.length <= 128 && DISMISS_TARGET_PART.test(item.appId) && DISMISS_TARGET_PART.test(printedId);
+  const parts = [addressable ? `app:${item.appId}/${printedId}` : AGENT_ROW_UNPRINTABLE];
+  const texts: AgentRowText[] = addressable ? [] : [{ label: "item", text: `app:${String(item.appId)}/${printedId}` }];
+  if (hasAgentRowText(item.title)) texts.push({ label: "title", text: item.title });
+  if (hasAgentRowText(item.summary) && item.summary !== item.title) texts.push({ label: "preview", text: item.summary });
+  if (item.seal) {
+    parts.push("sealed");
+    const { kind, id, revision } = item.sourceRef;
+    const hasRevision = revision !== undefined && revision !== "";
+    if (isSourceRefPart(kind) && isSourceRefPart(id) && (!hasRevision || isSourceRefPart(revision))) parts.push(`source=${formatAgentInboxSourceRef(item.sourceRef)}`);
+    if (hasAgentRowText(item.seal.until)) texts.push({ label: "unseal when", text: item.seal.until });
+  }
+  const onlyPreview = texts.length === 1 && texts[0]!.label === "preview";
+  const lines = [parts.join(" · "), ...formatAgentRowTexts(texts, onlyPreview ? "several" : "always")];
+  if (!item.seal && hasAgentRowText(item.actionCli)) {
+    if (isAgentInboxActionCommand(item.actionCli)) lines.push(`  do: ${item.actionCli}`);
+    else lines.push(...formatAgentRowTexts([{ label: "do, as the App gives it", text: item.actionCli }]));
+  }
+  // No `dismiss:` for an address the item's own line refused.
+  const target = addressable ? agentInboxAppItemDismissTarget(item) : null;
+  if (target !== null) lines.push(`  dismiss: ${formatHint(RAFT_HINTS.inboxDismiss({ target }))}`);
+  return lines;
+}
+
+/** The items' section; `frames` (default: the writers' switch, RAFT_MESSAGE_FRAMES_WRITING) prints each item in the frames writing (formatFramedAppItemLines). */
+export function formatAgentInboxAppItems(items: readonly AgentInboxAppItem[], frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string {
   if (items.length === 0) return "";
+  // The frames writing: one empty line between items and none after the last; no trim, which would take the space from an empty quoted line.
+  if (frames) return [`App items: ${items.length}`, ...items.flatMap((item) => ["", ...formatFramedAppItemLines(item)])].join("\n");
   return [
     `App items: ${items.length}`,
     "",
-    ...items.flatMap((item) => [...formatAgentInboxAppItemLines(item), ""]),
+    ...items.flatMap((item) => [...formatAgentInboxAppItemLines(item, frames), ""]),
   ]
     .join("\n")
     .trimEnd();

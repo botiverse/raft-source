@@ -39,6 +39,8 @@ import {
   type ChannelAnnouncementForPerson,
   type ChannelAnnouncementUnavailableReason,
   type ServerId,
+  raftHoldsLineBreak,
+  raftOneLineValue,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channelAgents, channelHumans, channels } from "../db/schema";
@@ -322,6 +324,32 @@ export type ChannelAnnouncementChange =
 
 const refused = (status: RefusalStatus, refusal: RefusalInput): ChannelAnnouncementChange => ({ ok: false, status, refusal });
 
+/** The channel or DM a refusal is about, as the request named it or by the channel's stored name. */
+export function channelAnnouncementTargetWords(target: string | undefined, isDm: boolean, channelName: string): string {
+  return target ?? (isDm ? "this DM" : `#${channelName}`);
+}
+
+/**
+ * The next steps of the announcement refusals, for the target
+ * channelAnnouncementTargetWords gives. A next step is sent as composed, so
+ * the shared rule for a target holds here (packages/cli/AGENTS.md, "A target
+ * with a line break is `?`"): the sentence names it `?` (raftOneLineValue),
+ * and the commands that would be built from it are left out.
+ */
+export const CHANNEL_ANNOUNCEMENT_NEXT_STEPS = {
+  postInstead: (target: string): string => `Post the standing rules or links as a message in ${raftOneLineValue(target)} instead.`,
+  askOrPost: (target: string): string => `Ask one of them to set it, or post what you wanted to announce as a message in ${raftOneLineValue(target)}.`,
+  pickInDm: (target: string): string => raftHoldsLineBreak(target)
+    ? "Pick one in ?, or push it there."
+    : `Pick one in ${target} (raft artifact list --target "${target}"), or push it there: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+  pickInChannel: (target: string): string => raftHoldsLineBreak(target)
+    ? "Pick one homed in ?, or push a new one there."
+    : `Pick one homed in ${target} (raft artifact list --target "${target}"), or push a new one there with raft artifact push <dir> --target "${target}" --title "<title>" --announcement.`,
+  pushToDm: (target: string): string => raftHoldsLineBreak(target)
+    ? "Push it to this DM so both of you can open it."
+    : `Push it to this DM so both of you can open it: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+} as const;
+
 /**
  * Whether `actor` may set (`raw` an object id) or remove (`raw` null) this
  * channel's announcement, and the id to store. In order: the value, the
@@ -341,7 +369,9 @@ export async function channelAnnouncementChange(input: {
 }): Promise<ChannelAnnouncementChange> {
   const { actor, channel, raw } = input;
   const isDm = channel.type === "dm";
-  const target = input.target ?? (isDm ? "this DM" : `#${channel.name}`);
+  const named = channelAnnouncementTargetWords(input.target, isDm, channel.name);
+  // In a sentence, and in a hint built from it: `?` when it holds a line break.
+  const target = raftOneLineValue(named);
   if (raw !== null && (typeof raw !== "string" || raw.trim() === "")) {
     return refused(400, { code: "channel_announcement_invalid", error: "The announcement must be an Artifact's id, or null to remove it." });
   }
@@ -356,7 +386,7 @@ export async function channelAnnouncementChange(input: {
     return refused(403, {
       code: "channel_announcement_disabled",
       error: "Channel announcements are not turned on for this server, so nothing was changed.",
-      suggestedNextAction: `Post the standing rules or links as a message in ${target} instead.`,
+      suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.postInstead(named),
     });
   }
   // On a DM, the route's own read/404 and message-send gates already ran before reaching here.
@@ -364,7 +394,7 @@ export async function channelAnnouncementChange(input: {
     return refused(403, {
       code: "channel_announcement_forbidden",
       error: `Only a channel admin of ${target} or a server owner or admin can set or remove its announcement.`,
-      suggestedNextAction: `Ask one of them to set it, or post what you wanted to announce as a message in ${target}.`,
+      suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.askOrPost(named),
     });
   }
   // Removing stays possible: it only ever takes away what the other side can't see.
@@ -373,7 +403,7 @@ export async function channelAnnouncementChange(input: {
     return refused(403, {
       code: "channel_announcement_disabled",
       error: `Channel announcements are not turned on for every server that shares ${target}, so nothing was changed.`,
-      suggestedNextAction: `Post the standing rules or links as a message in ${target} instead.`,
+      suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.postInstead(named),
     });
   }
   const id = (raw as string).trim();
@@ -390,7 +420,7 @@ export async function channelAnnouncementChange(input: {
         `No Artifact you can see has that id, so ${target}'s announcement was not changed.`,
         "No Artifact you can see has that id, so the announcement was not changed.",
       ),
-      ...(isDm && !input.target ? {} : { next: RAFT_HINTS.artifactList({ target }) }),
+      ...((isDm && !input.target) || raftHoldsLineBreak(named) ? {} : { next: RAFT_HINTS.artifactList({ target }) }),
     });
   }
   const canonical = await canonicalOf(home.homeChannelId ? [channel.id, home.homeChannelId] : [channel.id]);
@@ -403,12 +433,12 @@ export async function channelAnnouncementChange(input: {
         "That Artifact is not homed in this DM: a DM's pinned content must be an Artifact pushed to that DM.",
       ),
       ...(input.target ? {
-        suggestedNextAction: `Pick one in ${target} (raft artifact list --target "${target}"), or push it there: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+        suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.pickInDm(named),
       } : {}),
     } : {
       code: "channel_announcement_not_in_channel",
       error: `That Artifact is not homed in ${target}: a channel's announcement must be an Artifact that lives in that channel, so its readers are the channel's.`,
-      suggestedNextAction: `Pick one homed in ${target} (raft artifact list --target "${target}"), or push a new one there with raft artifact push <dir> --target "${target}" --title "<title>" --announcement.`,
+      suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.pickInChannel(named),
     });
   }
   // Pinning gives no access: on a DM, every participant of the DM must already be able to open the Artifact.
@@ -440,7 +470,7 @@ export async function channelAnnouncementChange(input: {
             )
             : "The other participant in this DM can't open that Artifact, so nothing was changed.",
           ...(input.target ? {
-            suggestedNextAction: `Push it to this DM so both of you can open it: raft artifact push <dir> --target "${target}" --title "<title>" --announcement`,
+            suggestedNextAction: CHANNEL_ANNOUNCEMENT_NEXT_STEPS.pushToDm(named),
           } : {}),
         });
       }

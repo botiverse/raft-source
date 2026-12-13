@@ -8,7 +8,7 @@
  * so the app sends its own and its usual handling (refresh, sign-out) runs.
  */
 
-import { latestPagePath } from "../store/channelPageQuery";
+import { LATEST_PAGE_QUERY, latestPagePath } from "../store/channelPageQuery";
 import { DM_LIST_PATH } from "../store/dmListQuery";
 
 /** Where the boot script leaves its requests (window.__raftBootFetches). Here, not in bootInlineScript.ts, so the app's bundle doesn't carry the script's text. */
@@ -37,14 +37,31 @@ export interface BootFetchAnswer {
   data: string;
 }
 
+/**
+ * Raft Desktop's main-process proxy for the boot reads (apps/desktop src/main/bootReadProxy.ts
+ * BOOT_READ_PROXY_GLOBAL): the preload sets it to the API origin while the proxy is on; absent when off.
+ */
+export const BOOT_VIA_MAIN_GLOBAL = "__raftBootViaMain";
+
+/**
+ * Why the boot script sent no read for the landed conversation's window, as a
+ * property of its list (Raft Desktop's app-boot-prefetch.js sets it; the web's
+ * inline script does not).
+ */
+export const BOOT_WINDOW_SKIP_KEY = "skip";
+
 /** How long a landed answer may still be taken: it is then as old as one the app's own request could bring. */
 export const BOOT_FETCH_TAKE_WITHIN_MS = 10_000;
 
 /** Reads the server answers alike whichever server is current: X-Server-Id is not part of their match. */
 const SERVER_AGNOSTIC_PATH = /\/api\/(?:auth\/me|servers)$/;
-const HISTORY_READ_PATH = /\/api\/messages\/channel\/[^/?]+\?/;
+const HISTORY_READ_PATH = /\/api\/messages\/(?:channel\/[^/?]+\?|context\/)/;
 
 let sentHistoryRead = false;
+
+/** What happened to the boot script's requests, by URL, for boot timing's `prefetch_used` (bootWindowPrefetch). */
+const takenFetches = new Map<string, BootFetch>();
+const unusedFetches = new Map<string, { entry: BootFetch; why: "key" | "failed" | "expired" }>();
 
 function isBootFetch(value: unknown): value is BootFetch {
   if (!value || typeof value !== "object") return false;
@@ -62,7 +79,10 @@ function pending(now: number): BootFetch[] {
     if (!isBootFetch(entry)) list.splice(index, 1);
     else {
       if (HISTORY_READ_PATH.test(entry.u)) sentHistoryRead = true;
-      if (entry.d !== undefined && now - entry.d > BOOT_FETCH_TAKE_WITHIN_MS) list.splice(index, 1);
+      if (entry.d !== undefined && now - entry.d > BOOT_FETCH_TAKE_WITHIN_MS) {
+        list.splice(index, 1);
+        unusedFetches.set(entry.u, { entry, why: "expired" });
+      }
     }
   }
   return list as BootFetch[];
@@ -97,9 +117,25 @@ export function takeBootFetch(url: string, headers: Readonly<Record<string, unkn
   if (list.length === 0) return null;
   const wanted = comparableHeaders(headers, url);
   const index = list.findIndex((entry) => entry.u === url && sameHeaders(comparableHeaders(entry.h, url), wanted));
-  if (index < 0) return null;
+  if (index < 0) {
+    const sameUrl = list.find((entry) => entry.u === url);
+    if (sameUrl && !unusedFetches.has(url)) unusedFetches.set(url, { entry: sameUrl, why: "key" });
+    return null;
+  }
   const [entry] = list.splice(index, 1);
+  takenFetches.set(url, entry);
+  unusedFetches.delete(url);
   return entry;
+}
+
+/**
+ * Whether the boot script sent this GET (absolute URL) and its answer can
+ * still be taken (not taken yet, not expired). The app then leaves the read
+ * to the request that takes it (preloadServerRoute's thread links), rather
+ * than taking it earlier into a hold that keeps an answer for less time.
+ */
+export function bootFetchPending(url: string, now = Date.now()): boolean {
+  return pending(now).some((entry) => entry.u === url);
 }
 
 /** How long a server read waits for the boot script to send its own (bootServerWait); the app is waiting for the same server list meanwhile. */
@@ -121,18 +157,23 @@ function pageBootRoute(): PageBootRoute | null {
   return null;
 }
 
-/** Whether this URL is one of the server reads the boot script sends for `route` (bootInlineScript.ts, S). */
-function isBootServerRead(url: string, route: PageBootRoute): boolean {
+/** An absolute API URL's path and query after `/api` (`/channels?archived=include`); null when it is none. */
+function apiPathOf(url: string): string | null {
   let path: string;
   try {
     const parsed = new URL(url);
     path = parsed.pathname + parsed.search;
   } catch {
-    return false;
+    return null;
   }
   const at = path.indexOf("/api/");
-  if (at < 0) return false;
-  path = path.slice(at + "/api".length);
+  return at < 0 ? null : path.slice(at + "/api".length);
+}
+
+/** Whether this URL is one of the server reads the boot script sends for `route` (bootInlineScript.ts, S). */
+function isBootServerRead(url: string, route: PageBootRoute): boolean {
+  const path = apiPathOf(url);
+  if (path === null) return false;
   switch (route.kind) {
     case "conversation":
       return (
@@ -198,17 +239,84 @@ export function bootServerWait(url: string, headers: Readonly<Record<string, unk
 
 /** Its answer when it succeeded (2xx), as the browser gave it to the page; null for anything else. */
 export async function readBootFetch(entry: BootFetch): Promise<BootFetchAnswer | null> {
+  const failed = () => {
+    takenFetches.delete(entry.u);
+    unusedFetches.set(entry.u, { entry, why: "failed" });
+    return null;
+  };
   try {
     const response = await entry.p;
-    if (!response.ok) return null;
+    if (!response.ok) return failed();
     const headers: Record<string, string> = {};
     response.headers.forEach((value, name) => { headers[name] = value; });
     const data = await (entry.b ?? response.text());
-    if (typeof data !== "string") return null;
+    if (typeof data !== "string") return failed();
     return { status: response.status, statusText: response.statusText, headers, data };
   } catch {
-    return null;
+    return failed();
   }
+}
+
+/** A conversation window's first read: its latest page, or the window around one of its messages. */
+function isWindowRead(url: string): boolean {
+  return (/\/api\/messages\/channel\/[^/?]+\?/.test(url) && url.endsWith(LATEST_PAGE_QUERY))
+    || /\/api\/messages\/context\/[^/?]+\?channelId=[^&]+$/.test(url);
+}
+
+/**
+ * Whether the landed conversation's first window read (`url`, as the API
+ * client writes it) used the boot script's request (boot timing's
+ * `prefetch_used`), with when that request went out and answered (epoch ms).
+ * `hit`: taken. `miss_key`: one went out for this URL but its headers were not
+ * the app's (token, server, version...). `miss_failed`: it failed (error status,
+ * network). `miss_expired`: it answered more than BOOT_FETCH_TAKE_WITHIN_MS
+ * before the app asked. `miss_not_taken`: still in the list (the app read it
+ * another way, e.g. a cached page). `miss_other_window`: the script read
+ * another window or conversation than the one the app opened. `skipped_<why>`
+ * / `no_<what>` / `token_expired` / `refresh_failed`: the script sent none, its
+ * reason (Raft Desktop; the web's inline script states none: `skipped_thread`,
+ * `skipped_msg`, `skipped_scroll` are then read from the landing).
+ * `not_sent`: no boot request and no reason (no boot script ran, e.g. the web
+ * without a stored session's server id, or an older desktop shell).
+ */
+export function bootWindowPrefetch(url: string, fallbackSkip: string | null): { used: string; sentAt: number | null; answeredAt: number | null } {
+  const timesOf = (entry: BootFetch) => ({ sentAt: entry.t, answeredAt: entry.d ?? null });
+  const taken = takenFetches.get(url);
+  if (taken) return { used: "hit", ...timesOf(taken) };
+  const unused = unusedFetches.get(url);
+  if (unused) return { used: `miss_${unused.why}`, ...timesOf(unused.entry) };
+  const list = (globalThis as Record<string, unknown>)[BOOT_FETCHES_GLOBAL];
+  const entries = Array.isArray(list) ? list.filter(isBootFetch) : [];
+  const pendingEntry = entries.find((entry) => entry.u === url);
+  if (pendingEntry) return { used: "miss_not_taken", ...timesOf(pendingEntry) };
+  const none = { sentAt: null, answeredAt: null };
+  const skip = Array.isArray(list) ? (list as unknown as Record<string, unknown>)[BOOT_WINDOW_SKIP_KEY] : undefined;
+  if (typeof skip === "string" && /^[a-z_]{1,32}$/.test(skip)) return { used: skip, ...none };
+  if ([...takenFetches.keys(), ...unusedFetches.keys(), ...entries.map((entry) => entry.u)].some(isWindowRead)) return { used: "miss_other_window", ...none };
+  if ((Array.isArray(list) || takenFetches.size > 0) && fallbackSkip) return { used: fallbackSkip, ...none };
+  return { used: "not_sent", ...none };
+}
+
+/** The lists MainLayout reads at mount (channel list, DM list, sidebar order), as the boot scripts send them. */
+function isListRead(url: string): boolean {
+  const path = apiPathOf(url);
+  return path !== null && (path === "/channels?archived=include" || path === DM_LIST_PATH || /^\/servers\/[0-9a-f-]{36}\/sidebar-order$/i.test(path));
+}
+
+/**
+ * Whether the app took the boot script's list reads (boot timing's
+ * `prefetch_lists`): `hit` every one it sent, `partial` some, `miss` none
+ * (failed, expired, another server's or not asked yet), `not_sent` the script
+ * sent none (no boot script, no server id, or a Raft Desktop build from
+ * before it sent them).
+ */
+export function bootListPrefetch(): "hit" | "partial" | "miss" | "not_sent" {
+  const list = (globalThis as Record<string, unknown>)[BOOT_FETCHES_GLOBAL];
+  const pendingUrls = Array.isArray(list) ? list.filter(isBootFetch).map((entry) => entry.u) : [];
+  const taken = [...takenFetches.keys()].filter(isListRead).length;
+  const sent = new Set([...takenFetches.keys(), ...unusedFetches.keys(), ...pendingUrls].filter(isListRead)).size;
+  if (sent === 0) return "not_sent";
+  return taken === sent ? "hit" : taken === 0 ? "miss" : "partial";
 }
 
 /**
@@ -224,5 +332,7 @@ export function bootSentHistoryRead(): boolean {
 export function __resetBootFetchesForTest(): void {
   delete (globalThis as Record<string, unknown>)[BOOT_FETCHES_GLOBAL];
   sentHistoryRead = false;
+  takenFetches.clear();
+  unusedFetches.clear();
   serverWaitDone = false;
 }

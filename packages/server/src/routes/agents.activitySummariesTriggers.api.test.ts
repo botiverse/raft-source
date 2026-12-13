@@ -162,7 +162,7 @@ test("activity-summaries names a trigger in a channel converted to joint after t
   assert.deepEqual(before[0]?.display, { kind: "channel", channelName: "trigger-convert-room", senderName: "trigger-convert-owner" });
 
   // POST /channels/:id/convert-to-joint is retired (#wg-rbac:#50): the conversion engine itself.
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
   const [converted] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, channel.id));
   assert.equal(converted?.type, "joint", "the channel keeps its id and is joint now");

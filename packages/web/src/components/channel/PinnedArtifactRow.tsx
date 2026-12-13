@@ -50,8 +50,7 @@ export function PinnedArtifactRow({ channelId, announcement, onOpened, actions }
   // The payload doesn't say the kind: a document's icon until it is read.
   const kind = useChannelAnnouncementKind(announcement.artifactId) ?? "markdown";
   const handleOpen = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
-    if (openChannelAnnouncement(announcement.artifactId, event.currentTarget, channelId)) {
+    if (openChannelAnnouncement(announcement.artifactId, event.currentTarget, channelId, event)) {
       event.preventDefault();
       onOpened?.();
     }

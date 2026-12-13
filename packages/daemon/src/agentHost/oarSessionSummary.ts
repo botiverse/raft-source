@@ -26,7 +26,7 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ContextUsageCapability, RawEvent, ToolOutputPart } from "@botiverse/oar";
-import { isMutatingCommand, isRaftMessageReaderCommand, maskSecrets, messageChunkCutLength, parseMessageChunks, parseSentMessage, pathsIn, todoItems, type PanelTodoItem } from "../wakeBriefingPanel";
+import { RAFT_DELIVERED_SEND_RE, isMutatingCommand, isRaftMessageReaderCommand, maskSecrets, messageChunkCutLength, messageTargetOf, parseMessageChunks, parseSentMessage, parseTaskReplyMessage, pathsIn, raftMessageReaderTarget, todoItems, type PanelTodoItem } from "../wakeBriefingPanel";
 
 export const SESSION_SUMMARY_VERSION = 1;
 const MAX_MESSAGES = 25;
@@ -115,10 +115,7 @@ export interface SessionSummary {
 }
 
 const MESSAGE_SEND_RE = /^\s*raft\s+message\s+send\b/;
-const TASK_REPLY_RE = /^\s*raft\s+task\s+reply\s+(?:"([\w#:@.~-]+)"|'([\w#:@.~-]+)'|([\w#:@.~-]+))/;
-const HEREDOC_RE = /<<-?\s*['"]?([A-Za-z_]\w*)['"]?[^\n]*\n([\s\S]*?)\n\1(?:\s|$)/;
 const TARGET_FLAG_RE = /--target[=\s]+(?:"([^"]+)"|'([^']+)'|(\S+))/;
-const DELIVERED_RE = /\b(?:Message sent|Reply sent)\b/;
 const SENT_ID_RE = /Message ID: ([0-9a-f]{8})/;
 const HEREDOC_BODY_RE = /(<<-?\s*['"]?([A-Za-z_]\w*)['"]?[^\n]*)\n[\s\S]*?\n\2(?=\s|$)/g;
 const PATCH_FILE_RE = /^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm;
@@ -384,14 +381,14 @@ export class SessionSummaryRecorder {
     this.store.write(this.agentId, this.summary);
   }
 
-  private addReceived(text: string): void {
-    if (!text.includes("[target=")) return;
-    for (const message of parseMessageChunks(text)) {
+  private addReceived(text: string, defaultTarget?: string | null): void {
+    if (!text.includes("[target=") && !(defaultTarget && text.includes(" seq="))) return;
+    for (const message of parseMessageChunks(text, defaultTarget ? { defaultTarget } : undefined)) {
       this.pushMessage({
         sessionId: this.sessionId,
         direction: "received",
         at: message.ts,
-        target: /^\[target=(\S+)/.exec(message.raw)?.[1] ?? null,
+        target: messageTargetOf(message),
         msgId: message.msgId,
         raw: cutReceived(message.raw),
       });
@@ -462,7 +459,10 @@ export class SessionSummaryRecorder {
 
   private observeRaftCommand(command: string, output: string, at: string): void {
     if (isRaftMessageReaderCommand(command)) {
-      if (output.includes("[target=")) this.addReceived(output);
+      const defaultTarget = raftMessageReaderTarget(command);
+      if (output.includes("[target=") || (defaultTarget && output.includes(" seq="))) {
+        this.addReceived(output, defaultTarget);
+      }
       return;
     }
     const send = this.sentMessage(command, at);
@@ -471,7 +471,7 @@ export class SessionSummaryRecorder {
       if (send.target) this.heldByTarget.delete(send.target);
       return;
     }
-    const delivered = DELIVERED_RE.test(output);
+    const delivered = RAFT_DELIVERED_SEND_RE.test(output);
     const msgId = SENT_ID_RE.exec(output)?.[1] ?? null;
     if (send.message) {
       if (delivered) this.pushMessage({ ...send.message, msgId });
@@ -498,18 +498,12 @@ export class SessionSummaryRecorder {
         message: parsed ? { sessionId: this.sessionId, direction: "sent", at, target, msgId: null, raw: cut(parsed.raw, MESSAGE_MAX_CHARS) } : null,
       };
     }
-    const reply = TASK_REPLY_RE.exec(command);
+    const reply = parseTaskReplyMessage(command, at);
     if (!reply) return null;
-    const target = reply[1] ?? reply[2] ?? reply[3] ?? null;
-    if (!target) return null;
-    // The CLI reads a reply's body from stdin only: the heredoc is the body, never a quoted flag value.
-    const body = HEREDOC_RE.exec(command)?.[2]?.trim();
-    // Rendered as a send to the ref is (the ref's characters are plain), so both read the same.
-    const parsed = body ? parseSentMessage(`raft message send --target "${target}" <<'RAFTBODY'\n${body}\nRAFTBODY`, at) : null;
     return {
-      target,
-      message: parsed
-        ? { sessionId: this.sessionId, direction: "sent", at, target, msgId: null, raw: cut(parsed.raw, MESSAGE_MAX_CHARS) }
+      target: reply.target,
+      message: reply.message
+        ? { sessionId: this.sessionId, direction: "sent", at, target: reply.target, msgId: null, raw: cut(reply.message.raw, MESSAGE_MAX_CHARS) }
         : null,
     };
   }

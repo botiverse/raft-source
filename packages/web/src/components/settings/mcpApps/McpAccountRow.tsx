@@ -25,7 +25,7 @@ import AppTooltip from "../../ui/Tooltip";
 import AvatarSlot from "../../ui/AvatarSlot";
 import { FaceStack } from "../../layout/FaceStack";
 import { connectionDisplayName } from "./McpConnectionRow";
-import { MCP_ACCOUNT_GRID_CLASS, MCP_ACCOUNT_ROW_CLASS, mcpAccountKind, mcpAccountLabel, mcpAccountOwnerName } from "./mcpAccountView";
+import { MCP_ACCOUNT_GRID_CLASS, MCP_ACCOUNT_ROW_CLASS, mcpAccountKind, mcpAccountLabel, mcpAccountOwnerName, mcpLapsedSignerLines } from "./mcpAccountView";
 import type { McpConnectionView } from "./mcpAppApi";
 
 /** Faces on the Agents column's stack, then the count says the rest. */
@@ -175,7 +175,7 @@ export function McpAccountRow({
   onRemoveDefault?: (connection: McpConnectionView) => void;
   children?: ReactNode;
 }) {
-  const { formatMessage, formatList } = useIntl();
+  const { formatMessage, formatList, locale } = useIntl();
   const storeAgents = useAgentStore((state) => state.agents);
   const [renaming, setRenaming] = useState<string | null>(null);
   const kind = mcpAccountKind(connection);
@@ -233,6 +233,11 @@ export function McpAccountRow({
     : mine
       ? formatMessage({ id: "settings.mcpApp.accounts.youCanSignIn" })
       : formatMessage({ id: "settings.mcpApp.accounts.ownerCanSignIn" }, { owner: ownerName });
+
+  // A team account whose sign-in ran out names who signed it in, to ask them (#wg-apps-ux:#51).
+  const signer = shared ? mcpLapsedSignerLines(connection, viewerUserId, formatMessage, locale) : null;
+  // Beside the status badge: who can sign in again (the signer, when known), for a sign-in that ran out or failed.
+  const statusNote = expired ? signer?.who ?? whoCanSignIn : connection.status === "error" ? signer?.who ?? null : null;
 
   const names = agents.map((agent) => agent.name);
   const namesLine = names.length > MAX_NAMES
@@ -411,16 +416,19 @@ export function McpAccountRow({
             </div>
           )}
           <span className="block break-words text-caption text-foreground-muted" data-testid="mcp-account-who">{who}</span>
-          {expired ? (
-            <span className="mt-1 flex flex-wrap items-center gap-1.5">
-              <Badge variant="warning" data-testid="mcp-account-status">{formatMessage({ id: "settings.mcpApp.accounts.signInExpired" })}</Badge>
-              <span className="text-caption text-foreground-muted">{whoCanSignIn}</span>
-            </span>
-          ) : connection.status === "error" || connection.status === "pending" ? (
+          {expired || connection.status === "error" || connection.status === "pending" ? (
             <span className="mt-1 flex flex-wrap items-center gap-1.5">
               <Badge variant="warning" data-testid="mcp-account-status">
-                {formatMessage({ id: connection.status === "pending" ? "settings.mcpApp.connections.status.pending" : "settings.mcpApp.connections.status.error" })}
+                {formatMessage({ id: expired
+                  ? "settings.mcpApp.accounts.signInExpired"
+                  : connection.status === "pending" ? "settings.mcpApp.connections.status.pending" : "settings.mcpApp.connections.status.error" })}
               </Badge>
+              {statusNote ? (
+                <span className="text-caption text-foreground-muted">
+                  <span data-testid="mcp-account-who-can-sign-in">{statusNote}</span>
+                  {signer?.when ? <span className="block" data-testid="mcp-account-signed-in-at">{signer.when}</span> : null}
+                </span>
+              ) : null}
             </span>
           ) : null}
           {connection.lastError ? <span className="mt-1 block text-caption text-danger-strong">{connection.lastError}</span> : null}

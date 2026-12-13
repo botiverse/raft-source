@@ -410,11 +410,14 @@ test("task #374: a socket closed as the duplicate leaves no offline projection, 
     const { serverId, machineId } = await seedMachine(label);
     const { state, clock } = controlledClock();
     let foreignUpdatedAt = 100;
+    let foreignLeaseHeld = true;
     const unregistered: unknown[] = [];
     const metaCleared: unknown[] = [];
     const store = {
       ...makeStore(async () => "rejected_other_lease"),
-      getMachineReplicaLease: async () => ({ replicaId: "replica-other", generation: "gen-winner", updatedAtMs: foreignUpdatedAt }),
+      getMachineReplicaLease: async () => (foreignLeaseHeld
+        ? { replicaId: "replica-other", generation: "gen-winner", updatedAtMs: foreignUpdatedAt }
+        : null),
       setMachineDuplicateHold: async () => {},
       unregisterMachineReplica: async (...args: unknown[]) => { unregistered.push(args); },
       clearMachineMeta: async (...args: unknown[]) => { metaCleared.push(args); },
@@ -437,6 +440,9 @@ test("task #374: a socket closed as the duplicate leaves no offline projection, 
       assert.deepEqual(ws.closes, [[4003, "duplicate_machine_connection"]]);
     }
     const before = { unregistered: unregistered.length, metaCleared: metaCleared.length };
+    // The ordinary close: the foreign lease is gone by the time the projection
+    // runs (a lease still held elsewhere drops the projection as reowned).
+    if (!closeAsDuplicate) foreignLeaseHeld = false;
     await orchestrator.handleMachineDisconnect(machineId, ws as never, { cause: "socket_close", closeCode: closeAsDuplicate ? 4003 : 1006 });
     for (const fn of scheduled.splice(0)) fn();
     await settle();

@@ -9,6 +9,8 @@ import { trackConfirmDialogClosed } from "../analytics/confirmUndo";
 import type { ConfirmDialogName } from "../analytics/confirmUndo";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "./ui/NarrowDialog";
 import { isSecondFactorStepUpCancelled } from "./settings/secondFactorStepUp";
+import { primaryUnavailableMessageId } from "../api/primaryUnavailable";
+import type { PrimaryUnavailableCopy } from "../api/primaryUnavailable";
 import {
   Dialog,
   DialogBody,
@@ -100,6 +102,15 @@ interface ConfirmDialogProps {
    * `confirmed` when the person presses the confirm (once), else `cancelled` when they close it.
    */
   analyticsDialog?: ConfirmDialogName;
+  /**
+   * What the error says when the confirm's request met the database outage
+   * (`503 primary_unavailable`, api/primaryUnavailable.ts): the write may have
+   * landed, so it is unconfirmed, never "failed". `revoke` for a destructive
+   * security write (sign out, revoke, remove a member): "Couldn't confirm it
+   * was revoked"; `signOut` for signing out: "Couldn't confirm you were
+   * signed out". Default `write`.
+   */
+  outageCopy?: PrimaryUnavailableCopy;
 }
 
 /**
@@ -140,6 +151,7 @@ export default function ConfirmDialog({
   finalFocus,
   initialFocus,
   analyticsDialog,
+  outageCopy = "write",
 }: ConfirmDialogProps) {
   const confirmedRef = useRef(false);
   const cancelRef = useRef<HTMLButtonElement | null>(null);
@@ -201,13 +213,18 @@ export default function ConfirmDialog({
       setLoading(false);
       // "Verify it's you" closed: nothing happened, the dialog stays as it was.
       if (isSecondFactorStepUpCancelled(err)) return;
+      const outageId = primaryUnavailableMessageId(err, outageCopy);
+      if (outageId) {
+        setError(formatChromeMessage(outageId));
+        return;
+      }
       const axiosErr = err as { response?: { data?: { error?: string } } };
       setError(
         axiosErr.response?.data?.error ||
           (err instanceof Error ? err.message : formatChromeMessage("common.confirm.somethingWentWrong")),
       );
     }
-  }, [analyticsDialog, onConfirm, closeOnConfirm, onClose, formatChromeMessage]);
+  }, [analyticsDialog, onConfirm, closeOnConfirm, onClose, formatChromeMessage, outageCopy]);
 
   return (
     <Dialog

@@ -3,8 +3,70 @@
 // CLI reaches it through the agent credential proxy (`/internal/agent-api/proc*`,
 // daemonApiContract.ts). Shared so both sides name the same limits and codes.
 
-/** What a daemon that runs jobs declares (proxy responses, `runtime-version`, `X-Raft-Client-Capabilities`). */
+/**
+ * What a daemon that runs jobs declares (proxy responses, `runtime-version`,
+ * `X-Raft-Client-Capabilities`). Every proc response keeps `capability:
+ * "proc@1"`, so a CLI that knows only `proc@1` keeps working against a newer
+ * daemon; what the daemon adds is in the response's `capabilities` list.
+ */
 export const PROC_CAPABILITY = "proc@1";
+/** `raft proc start --restart` (#proj-raft-computer:#166): the daemon restarts a job by its policy. */
+export const PROC_RESTART_CAPABILITY = "proc@2";
+/** Every proc capability this build declares, oldest first. */
+export const PROC_CAPABILITIES = [PROC_CAPABILITY, PROC_RESTART_CAPABILITY] as const;
+
+/**
+ * A job's restart policy (`raft proc start --restart`), as Docker names them:
+ * `no` (the default: never), `on-failure[:N]` (after an exit other than code
+ * 0, at most N times when N is given), `always` (after any exit; Docker's
+ * `unless-stopped`: a stop by the agent, a person, the agent's stop, delete or
+ * move, or `raft-computer stop --jobs` ends it for good).
+ */
+export type ProcRestartPolicy =
+  | { mode: "no" }
+  | { mode: "on-failure"; maxRetries: number | null }
+  | { mode: "always" };
+
+/** The largest N `on-failure:N` takes. */
+export const PROC_RESTART_MAX_RETRIES = 1000;
+/** The wait before the first restart; it doubles with each restart in a row. */
+export const PROC_RESTART_BACKOFF_INITIAL_MS = 1_000;
+/** The longest wait between two restarts. */
+export const PROC_RESTART_BACKOFF_MAX_MS = 60_000;
+/** A run at least this long sets the wait back to the first one. */
+export const PROC_RESTART_BACKOFF_RESET_MS = 10 * 60_000;
+
+/** `no`, `on-failure`, `on-failure:5`, `always`; null for anything else. */
+export function parseProcRestartPolicy(text: unknown): ProcRestartPolicy | null {
+  if (typeof text !== "string") return null;
+  if (text === "no") return { mode: "no" };
+  if (text === "always") return { mode: "always" };
+  if (text === "on-failure") return { mode: "on-failure", maxRetries: null };
+  const match = /^on-failure:([1-9][0-9]{0,3})$/.exec(text);
+  if (!match) return null;
+  const maxRetries = Number(match[1]);
+  return maxRetries <= PROC_RESTART_MAX_RETRIES ? { mode: "on-failure", maxRetries } : null;
+}
+
+/** The policy as `--restart` takes it. */
+export function formatProcRestartPolicy(policy: ProcRestartPolicy): string {
+  if (policy.mode === "on-failure") return policy.maxRetries === null ? "on-failure" : `on-failure:${policy.maxRetries}`;
+  return policy.mode;
+}
+
+/** The wait before restart number `step` + 1 of a run of restarts in a row (0 for the first). */
+export function procRestartBackoffMs(step: number): number {
+  const safe = Math.max(0, Math.min(Math.floor(step), 30));
+  return Math.min(PROC_RESTART_BACKOFF_MAX_MS, PROC_RESTART_BACKOFF_INITIAL_MS * 2 ** safe);
+}
+
+/** `code 1`, `SIGKILL`, `memory_limit (4 GB)`, or `an unknown status`: how a run ended, for the list and the notice. */
+export function formatProcExitStatus(exit: { exitCode: number | null; exitSignal: string | null; exitReason?: ProcExitReason | null; memoryMaxBytes?: number | null }): string {
+  if (exit.exitReason === "memory_limit") return exit.memoryMaxBytes ? `memory_limit (${formatProcMemoryCap(exit.memoryMaxBytes)})` : "memory_limit";
+  if (exit.exitCode !== null) return `code ${exit.exitCode}`;
+  if (exit.exitSignal && /^SIG[A-Z0-9]{1,16}$/.test(exit.exitSignal)) return exit.exitSignal;
+  return "an unknown status";
+}
 
 /** A job name: what `--name` accepts and what an automatic name is made into. */
 export const PROC_NAME_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
@@ -29,6 +91,20 @@ export const PROC_MEMORY_MAX_DEFAULT_BYTES = 4 * 1024 * 1024 * 1024;
  */
 export const PROC_CONFIG_FILE = "proc.json";
 export const PROC_CONFIG_MEMORY_MAX_KEY = "memoryMaxMb";
+
+/**
+ * A restarting job's launch spec, `<machine dir>/proc/<agent>/<name>.spec.json`
+ * (mode 0600; only for a policy other than `no`): its argv, directory and
+ * environment without any variable Raft sets, so the daemon can start it
+ * again. Removed when the job ends for good. Never read into a trace, a log,
+ * `raft proc list` or a diagnostics bundle.
+ */
+export const PROC_JOB_SPEC_SUFFIX = ".spec.json";
+
+/** The spec file's path below the machine directory, as path segments (`proc`, the agent, the file). */
+export function procJobSpecPathSegments(agentId: string, name: string): [string, string, string] {
+  return ["proc", agentId.replace(/[^a-zA-Z0-9_.-]/g, "_"), `${name}${PROC_JOB_SPEC_SUFFIX}`];
+}
 
 /**
  * Why a job ended other than the agent's own stop or the job's own exit:
@@ -90,6 +166,10 @@ export const PROC_ERROR_CODES = [
   "proc_scope_unconfirmed",
   /** The agent's runtime isn't known to run with full access (a job would get more than the agent has). */
   "proc_runtime_restricted",
+  /** `--restart` is not `no`, `on-failure[:N]` or `always` (#166). */
+  "proc_invalid_restart",
+  /** #166: the daemon doesn't know what it set on the agent's launch, so it can't save a restart spec without it. */
+  "proc_restart_unavailable",
 ] as const;
 export type ProcErrorCode = (typeof PROC_ERROR_CODES)[number];
 
@@ -136,13 +216,46 @@ export interface ProcJobLedgerEntry {
   scopeUnit?: string;
   /** With `exitReason: "owner_stop"`: the handle of the person who stopped it (`PROC_STOPPED_BY_PATTERN`); null: not known. */
   stoppedBy?: string | null;
+  /** The restart policy (`formatProcRestartPolicy`) when other than `no`; absent: `no` (or an older daemon). */
+  restart?: string;
+  /** Times the daemon has started the job again under its policy. */
+  restartCount?: number;
+  /** Restarts in a row with less than `PROC_RESTART_BACKOFF_RESET_MS` of run between them (the backoff's step). */
+  restartStreak?: number;
+  /** With `state: "exited"`: when the daemon starts it again; absent when it won't. */
+  restartAtMs?: number;
+  /** The policy gave up (`on-failure:N` used up): it is not started again. */
+  restartGaveUp?: boolean;
+  /**
+   * With `restartAtMs`: the restart is due but waits for the agent's next
+   * session on this daemon (no launch environment known for it yet, #166);
+   * it starts as soon as that session launches.
+   */
+  restartWaiting?: boolean;
+  /** How the previous run ended, for a job the daemon started again. */
+  lastExitCode?: number | null;
+  lastExitSignal?: string | null;
 }
 
 /** The optional fields (memory, exit reason, stopper) as written, or none: a value that isn't one of them is read as absent. */
 function normalizeMemoryFields(job: ProcJobLedgerEntry): ProcJobLedgerEntry {
-  const { memoryMaxBytes, exitReason, memoryEnforcedBy, scopeUnit, stoppedBy, ...rest } = job;
+  const {
+    memoryMaxBytes, exitReason, memoryEnforcedBy, scopeUnit, stoppedBy,
+    restart, restartCount, restartStreak, restartAtMs, restartGaveUp, restartWaiting, lastExitCode, lastExitSignal,
+    ...rest
+  } = job;
+  const policy = parseProcRestartPolicy(restart);
+  const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
   return {
     ...rest,
+    ...(policy && policy.mode !== "no" ? { restart: formatProcRestartPolicy(policy) } : {}),
+    ...(count(restartCount) ? { restartCount } : {}),
+    ...(count(restartStreak) ? { restartStreak } : {}),
+    ...(policy && policy.mode !== "no" && count(restartAtMs) ? { restartAtMs } : {}),
+    ...(restartGaveUp === true ? { restartGaveUp } : {}),
+    ...(restartWaiting === true && policy && policy.mode !== "no" && count(restartAtMs) ? { restartWaiting } : {}),
+    ...(lastExitCode === null || Number.isSafeInteger(lastExitCode) ? { lastExitCode } : {}),
+    ...(lastExitSignal === null || (typeof lastExitSignal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(lastExitSignal)) ? { lastExitSignal } : {}),
     ...(Number.isSafeInteger(memoryMaxBytes) && memoryMaxBytes! > 0 ? { memoryMaxBytes } : {}),
     ...((PROC_EXIT_REASONS as readonly unknown[]).includes(exitReason) ? { exitReason } : {}),
     ...(memoryEnforcedBy === "kernel" || memoryEnforcedBy === "sampler" ? { memoryEnforcedBy } : {}),

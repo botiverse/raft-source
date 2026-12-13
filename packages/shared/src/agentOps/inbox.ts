@@ -17,7 +17,7 @@ import { z } from "zod";
 import { lazySchema } from "../lazySchema";
 
 import type { AgentApiClient } from "../agentApiClient";
-import { formatAgentInboxHint, formatAgentMessageTarget, formatAgentMessages } from "../agentMessageText";
+import { formatAgentFormerSender, formatAgentInboxHint, formatAgentMessageTarget, formatAgentMessages } from "../agentMessageText";
 import { AGENT_INBOX_READ_MAX_ENTRIES, type AgentApiInboxItemRow, type AgentApiInboxListResponse, type AgentApiInboxReadResponse } from "../agentApiContract";
 import { agentInboxReadCommand, formatAgentInboxItemRow } from "../agentInboxItemRow";
 import { formatAgentInboxPeopleWaitingShort, formatAgentInboxWaitSince, groupAgentInboxRows, layoutAgentInboxRowGroups, orderAgentInboxRows } from "../agentInboxWaiting";
@@ -26,6 +26,7 @@ import { projectRaftMessages, sortBySeq, toAgentMessageLike, type RaftMessage } 
 import { failureFromClientResult, failureOutcome, validateOpRequest, type RaftNextStep, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
 import type { SeenFrontier } from "./frontier";
+import { raftHoldsLineBreak, raftOneLineValue } from "../agentText/attachedFramesWrite";
 import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions, type RaftHintStyle } from "./hint";
 
 export type RaftAckMode = "cursor" | "immediate";
@@ -276,6 +277,10 @@ export interface RaftInboxConversation {
   lastReadSeq: number;
   activitySeq: number;
   latestSenderName: string | null;
+  /** Whose name `latestSenderName` is, whenever the Server names it (absent from an older Server, which sent it only with `latestSenderNoCurrentHandle` or never). */
+  latestSenderType?: "human" | "agent";
+  /** `latestSenderName` is not a live account's own handle (a deleted agent, a retired person): text, never a handle. Only ever `true`. */
+  latestSenderNoCurrentHandle?: true;
   latestAt: string | null;
   /** The exact command that opens this conversation from the agent's read position (the tool call with `hints: "tool"`). */
   openCommand: string;
@@ -378,7 +383,9 @@ function itemsListingText(listing: RaftInboxListing, listed: readonly RaftInboxI
     trailer.push(`More: ${formatHint(more, style)}`);
   }
   const first = items[0];
-  trailer.push(first ? `Next: read the first item above: ${first.readCommand}` : "Next: nothing to do.");
+  // A first row whose target holds a line break names no read command, and `Next:` names none either.
+  if (!first) trailer.push("Next: nothing to do.");
+  else if (!raftHoldsLineBreak(first.target)) trailer.push(`Next: read the first item above: ${first.readCommand}`);
   // The line only points at `inbox dismiss`. It has no SDK operation, so a
   // tool-style caller gets no line (the items are listed and readable);
   // `data.preLaunch` keeps the count.
@@ -405,7 +412,11 @@ function listingText(listing: RaftInboxListing, style: RaftHintStyle, nowMs: num
     : `Inbox: ${t.conversations} unread ${t.conversations === 1 ? "conversation" : "conversations"} (${t.dms} DMs, ${t.mentions} with mentions).${listing.conversations.length > 0 ? " Newest activity first." : ""}`;
   const rows = listing.conversations.map((c) => {
     const flags = [c.mentions > 0 ? "mentions you" : null, c.kind === "thread" ? "thread" : null].filter(Boolean).join(" · ");
-    return `${c.target} · ${c.unread} unread${flags ? ` · ${flags}` : ""}${c.latestSenderName ? ` · latest @${c.latestSenderName}` : ""}\n  open: ${c.openCommand}`;
+    // A latest sender the Server marked as not a live account reads as the fixed word, never `@name`.
+    const latest = c.latestSenderName ? formatAgentFormerSender(c.latestSenderNoCurrentHandle, c.latestSenderType) ?? `@${c.latestSenderName}` : null;
+    // The target is the Server's: one that holds a line break is `?` (raftOneLineValue), and the row has no `open:` command built from it.
+    const row = `${raftOneLineValue(c.target)} · ${c.unread} unread${flags ? ` · ${flags}` : ""}${latest ? ` · latest ${latest}` : ""}`;
+    return raftHoldsLineBreak(c.target) || raftHoldsLineBreak(c.openCommand) ? row : `${row}\n  open: ${c.openCommand}`;
   });
   const trailer: string[] = [];
   if (listing.hasMore && listing.nextBeforeSeq !== null) {
@@ -413,7 +424,10 @@ function listingText(listing: RaftInboxListing, style: RaftHintStyle, nowMs: num
     trailer.push(`More: ${formatHint(more, style)}`);
   }
   const next = listingNext(listing, style);
-  trailer.push(next?.command ? `Next: open the first conversation above: ${next.command}` : "Next: nothing to do.");
+  // The first row has no `open:` command when its target holds a line break, and `Next:` names none either.
+  const first = listing.conversations[0];
+  if (!next?.command) trailer.push("Next: nothing to do.");
+  else if (!first || !raftHoldsLineBreak(first.target)) trailer.push(`Next: open the first conversation above: ${next.command}`);
   return [head, ...rows, ...trailer].join("\n");
 }
 
@@ -447,6 +461,8 @@ export async function listInbox(
       lastReadSeq: item.lastReadSeq,
       activitySeq: item.activitySeq,
       latestSenderName: item.latestSenderName,
+      ...(item.latestSenderType ? { latestSenderType: item.latestSenderType } : {}),
+      ...(item.latestSenderNoCurrentHandle === true ? { latestSenderNoCurrentHandle: true as const } : {}),
       latestAt: item.latestAt,
       openCommand: formatHint(openHint(item), style),
     })),

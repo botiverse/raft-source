@@ -279,6 +279,45 @@ test("runtime profile daemon upgrades without agent-facing notes silently advanc
   assert.equal(row.pendingKind, null);
 });
 
+test("an unchanged runtime profile report (reconnect) writes nothing; a changed session ref still writes", async ({ db }) => {
+
+  const { server, machine, agent } = await seedRuntimeProfileAgent();
+
+  const facts = {
+    runtime: "codex",
+    model: "gpt-5.3-codex",
+    reasoningEffort: "high" as const,
+    executionMode: "byoc",
+    sessionRef: { label: "s1", path: "/sessions/s1" },
+  };
+  const report = { serverId: server.id, agentId: agent.id, machineId: machine.id, daemonVersion: "0.40.2", facts };
+  const readRow = async () => (await getDb().select()
+    .from(agentRuntimeProfiles)
+    .where(eq(agentRuntimeProfiles.agentId, agent.id))
+    .limit(1))[0];
+
+  await recordAgentRuntimeProfile(report);
+  const first = await readRow();
+
+  const again = await recordAgentRuntimeProfile(report);
+  const afterSame = await readRow();
+  assert.equal(afterSame.revision, first.revision);
+  assert.equal(afterSame.observedAt.getTime(), first.observedAt.getTime());
+  assert.equal(again.profile.revision, first.revision);
+  assert.equal(again.pending, null);
+  assert.equal(again.runtimeIdentityChanged, false);
+
+  await recordAgentRuntimeProfile({ ...report, facts: { ...facts, sessionRef: { label: "s2", path: "/sessions/s2" } } });
+  const afterSession = await readRow();
+  assert.equal(afterSession.revision, first.revision + 1);
+  assert.equal(afterSession.sessionRefLabel, "s2");
+
+  await recordAgentRuntimeProfile({ ...report, facts: { ...facts, sessionRef: { label: "s2", path: "/sessions/s2" } }, daemonVersion: "0.40.3" });
+  const afterUpgrade = await readRow();
+  assert.equal(afterUpgrade.revision, first.revision + 2);
+  assert.equal(afterUpgrade.daemonVersion, "0.40.3");
+});
+
 test("runtime profile changes reset the session without gating inbox delivery", async ({ db }) => {
 
   const { server, machine, agent } = await seedRuntimeProfileAgent();

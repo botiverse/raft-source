@@ -9,7 +9,6 @@ import type {
 import {
   applyV2Snapshot,
   beginV2SnapshotState,
-  canAcceptLateV2Snapshot,
   createEmptyV2SnapshotState,
   finishV2SnapshotState,
   flushBufferedV2OnCompositionEnd,
@@ -18,6 +17,7 @@ import {
 import {
   applyDictationEditToField,
   buildDiscardProvisionalEdit,
+  buildFallbackTranscriptEdit,
   clampOffset,
   computeSessionRefinedPlan,
   computeUtteranceRefinedEdit,
@@ -111,6 +111,38 @@ export class VoiceDictationTextSession {
   get hasDeferredLateFinal(): boolean { return this.deferredFinal !== null || this.v2.deferredSnapshot !== null; }
   clearDeferredLateFinal(): void { this.deferredFinal = null; this.v2.deferredSnapshot = null; }
 
+  /** Exact `[start, end)` span owned by this dictation session in `currentValue`. */
+  getDictatedSpan(currentValue: string, selStart?: number, selEnd?: number): DictationRange {
+    const untouchedBeforeFirstInsert = !this.v2.used && !this.anchor?.activated && this.provisional === null;
+    if (untouchedBeforeFirstInsert && this.sessionBaseValue !== null && currentValue !== this.sessionBaseValue && selStart !== undefined) {
+      const start = clampOffset(selStart, currentValue.length);
+      return { start, end: Math.max(start, clampOffset(selEnd ?? selStart, currentValue.length)) };
+    }
+    const rawStart = this.v2.used ? this.v2.spanStart : this.sessionBaseStart;
+    const rawEnd = this.v2.used
+      ? this.v2.spanEnd
+      : this.provisional
+        ? this.provisional.end
+        : this.anchor?.activated ? this.committedEnd : (this.anchor?.end ?? this.sessionBaseEnd);
+    const start = clampOffset(rawStart, currentValue.length);
+    return { start, end: Math.max(start, clampOffset(rawEnd, currentValue.length)) };
+  }
+
+  /** Replace exact original dictated span with HTTP fallback transcript (`POST /v1/dictate`). */
+  applyFallbackTranscript(text: string, currentValue: string, span: DictationRange, selStart: number, selEnd: number): DictationTextEdit | null {
+    const res = buildFallbackTranscriptEdit({ text, currentValue, spanStart: span.start, spanEnd: span.end, selectionStart: selStart, selectionEnd: selEnd, maxLength: this.maxLength });
+    if (!res) return null;
+    this.active = false; this.finishing = false; this.provisional = null; this.v2.active = false; this.v2.provisional = null;
+    let undo = res.undo;
+    if (this.sessionUndo === null && this.sessionBaseValue !== null
+      && currentValue.slice(0, span.start) === this.sessionBaseValue.slice(0, this.sessionBaseStart)
+      && currentValue.slice(span.end) === this.sessionBaseValue.slice(this.sessionBaseEnd)) {
+      undo = { ...res.undo, beforeValue: this.sessionBaseValue, beforeStart: this.sessionBaseStart, beforeEnd: this.sessionBaseEnd };
+    }
+    this.pushUndo(undo);
+    return res.edit;
+  }
+
   /** Begin a dictation session anchored at the composer's current selection. */
   begin(currentValue: string, selectionStart: number, selectionEnd: number): void {
     const start = clampOffset(selectionStart, currentValue.length);
@@ -144,15 +176,6 @@ export class VoiceDictationTextSession {
     this.finishingUserTouched = true;
     this.sessionContiguous = false;
     this.v2.finishingUserTouched = true;
-  }
-
-  /** True while a post-stop late `final` or v2 snapshot could still be written into `[0, replaceEnd)`. */
-  canAcceptLateFinal(currentValue: string): boolean {
-    if (this.v2.used) return canAcceptLateV2Snapshot(this.v2, currentValue);
-    if (!this.active || !this.finishing || this.finishingRangeModified || !this.anchor || this.lastAppliedValue === null) return false;
-    const { replaceEnd } = this.currentWriteSpan(this.anchor);
-    return replaceEnd <= this.lastAppliedValue.length && replaceEnd <= currentValue.length
-      && currentValue.slice(0, replaceEnd) === this.lastAppliedValue.slice(0, replaceEnd);
   }
 
   /** Mark CJK/dead-key IME composition active: defer DOM writes until compositionend. */
@@ -707,40 +730,25 @@ export class VoiceDictationTextSession {
 
   private commitLateFinalResult(result: LateFinalAfterEditResult): DictationTextEdit {
     if (this.active && this.anchor) {
-      this.anchor.activated = true;
-      this.provisional = null;
-      this.utteranceBaseline = null;
-      this.sessionContiguous = false;
-      this.committedEnd = result.newCommittedEnd;
-      this.lastAppliedValue = result.edit.nextValue;
-      this.lastAppliedCaret = result.edit.selectionEnd;
+      this.anchor.activated = true; this.provisional = null; this.utteranceBaseline = null; this.sessionContiguous = false;
+      this.committedEnd = result.newCommittedEnd; this.lastAppliedValue = result.edit.nextValue; this.lastAppliedCaret = result.edit.selectionEnd;
     }
     return result.edit;
   }
 
   private currentWriteSpan(anchor: AnchorState): { replaceStart: number; replaceEnd: number } {
-    if (this.provisional) {
-      return { replaceStart: this.provisional.start, replaceEnd: this.provisional.end };
-    }
-    if (!anchor.activated) {
-      return { replaceStart: anchor.start, replaceEnd: anchor.end };
-    }
+    if (this.provisional) return { replaceStart: this.provisional.start, replaceEnd: this.provisional.end };
+    if (!anchor.activated) return { replaceStart: anchor.start, replaceEnd: anchor.end };
     return { replaceStart: this.committedEnd, replaceEnd: this.committedEnd };
   }
 
   private syncExternalChanges(currentValue: string, selectionStart: number, selectionEnd: number): void {
     const start = clampOffset(selectionStart, currentValue.length);
     const end = Math.max(start, clampOffset(selectionEnd, currentValue.length));
-
     const valueChanged = this.lastAppliedValue !== null && currentValue !== this.lastAppliedValue;
-    const selectionMoved = this.lastAppliedCaret !== null
-      && (start !== this.lastAppliedCaret || end !== this.lastAppliedCaret);
-
+    const selectionMoved = this.lastAppliedCaret !== null && (start !== this.lastAppliedCaret || end !== this.lastAppliedCaret);
     if (valueChanged || selectionMoved) {
-      if (this.finishing && valueChanged) {
-        this.finishingUserTouched = true;
-        this.sessionContiguous = false;
-      }
+      if (this.finishing && valueChanged) { this.finishingUserTouched = true; this.sessionContiguous = false; }
       this.reanchor(currentValue, start, end);
     }
   }
@@ -749,25 +757,17 @@ export class VoiceDictationTextSession {
     const start = clampOffset(selectionStart, currentValue.length);
     const end = Math.max(start, clampOffset(selectionEnd, currentValue.length));
     if (this.sessionUtterances.length === 0) {
-      this.sessionBaseValue = currentValue;
-      this.sessionBaseStart = start;
-      this.sessionBaseEnd = end;
-      this.sessionBaseUndoLength = this.undoStack.length;
+      this.sessionBaseValue = currentValue; this.sessionBaseStart = start; this.sessionBaseEnd = end; this.sessionBaseUndoLength = this.undoStack.length;
     } else {
       this.sessionContiguous = false;
     }
-    this.anchor = { start, end, activated: false };
-    this.committedEnd = start;
-    this.provisional = null;
-    this.utteranceBaseline = null;
-    this.lastAppliedValue = currentValue;
-    this.lastAppliedCaret = end;
+    this.anchor = { start, end, activated: false }; this.committedEnd = start; this.provisional = null;
+    this.utteranceBaseline = null; this.lastAppliedValue = currentValue; this.lastAppliedCaret = end;
   }
 
   private fitToMaxLength(prefix: string, suffix: string, candidate: string): string {
     if (this.maxLength === undefined) return candidate;
-    const remaining = Math.max(0, this.maxLength - prefix.length - suffix.length);
-    return truncateCodeUnits(candidate, remaining);
+    return truncateCodeUnits(candidate, Math.max(0, this.maxLength - prefix.length - suffix.length));
   }
 
   /**

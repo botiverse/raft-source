@@ -1,4 +1,4 @@
-import { EllipsisVertical, Pause, Phone, Play, RotateCcw, Square } from "lucide-react";
+import { EllipsisVertical, Phone, Play, RotateCcw, Square } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,12 +31,6 @@ interface AgentProfileOverflowMenuProps {
   onMessage: () => void;
   onStartStop: () => void;
   onRestartReset: () => void;
-  /**
-   * Someone else's personal assistant, for a server owner/admin: their Stop
-   * pauses it until its owner starts it, so it says so ("Pause Assistant")
-   * and the caller confirms first.
-   */
-  onPauseAssistant?: () => void;
   /**
    * The head too narrow for Direct Message as a button (#189 rule 6, a column of the planned row): it goes first in
    * ⋯, which then shows at every width.
@@ -74,7 +68,6 @@ export default function AgentProfileOverflowMenu({
   onMessage,
   onStartStop,
   onRestartReset,
-  onPauseAssistant,
   onOpenLounge,
   onCall,
   messageInMenu = false,
@@ -82,7 +75,6 @@ export default function AgentProfileOverflowMenu({
   const { formatMessage } = useIntl();
   const menuLabel = formatMessage({ id: "agent.detail.moreActions" });
   const restartResetLabel = formatMessage({ id: "agent.detail.restartReset" });
-  const pauseAssistantLabel = formatMessage({ id: "assistant.pause.action" });
   const loungeLabel = formatMessage({ id: "agent.lounge.label" });
   const callLabel = formatMessage({ id: "agent.voice.call.action" });
   // Start when offline; Stop only for those who may stop the agent; neither Start nor Restart / Reset while the
@@ -95,7 +87,7 @@ export default function AgentProfileOverflowMenu({
   const canRestartReset = controls.restartReset;
 
   // What shows as buttons with room and in ⋯ without (Start/Stop needs runtime control too).
-  const hasFoldingCommands = Boolean(onCall) || Boolean(onOpenLounge) || controls.start || controls.stop || controls.restartReset || Boolean(onPauseAssistant);
+  const hasFoldingCommands = Boolean(onCall) || Boolean(onOpenLounge) || controls.start || controls.stop || controls.restartReset;
   // In the row's column: Move Left / Move Right in ⋯, and Direct Message there where the head is narrow (#189).
   const region = useContext(RowRegionContext);
   const moves = useColumnMoveItems(region);
@@ -104,7 +96,7 @@ export default function AgentProfileOverflowMenu({
   // The ⋯'s groups (menu order v4): reach the agent (Direct Message, Call, Lounge); Move Left / Right; its runtime.
   const hasReachItems = foldMessage || Boolean(onCall) || Boolean(onOpenLounge);
   const hasMoves = moves.length > 0;
-  const hasRuntimeItems = canStartStop || canRestartReset || Boolean(onPauseAssistant);
+  const hasRuntimeItems = canStartStop || canRestartReset;
   if (!canMessageAgent && !hasFoldingCommands && moves.length === 0) return null;
 
   // Header icon buttons are raft-ui PanelAction (44 on a phone, the DS small
@@ -167,17 +159,6 @@ export default function AgentProfileOverflowMenu({
             data-testid="agent-profile-inline-restart-reset"
           >
             <RotateCcw />
-          </PanelAction>
-        </Tooltip>
-      )}
-      {onPauseAssistant && (
-        <Tooltip content={pauseAssistantLabel} contentProps={PROFILE_TOOLTIP_CONTENT_PROPS}>
-          <PanelAction
-            aria-label={pauseAssistantLabel}
-            onClick={onPauseAssistant}
-            data-testid="agent-profile-inline-pause-assistant"
-          >
-            <Pause />
           </PanelAction>
         </Tooltip>
       )}
@@ -250,15 +231,6 @@ export default function AgentProfileOverflowMenu({
             >
               <RotateCcw />
               {formatMessage({ id: "agent.detail.restartReset" })}
-            </DropdownMenuItem>
-          )}
-          {onPauseAssistant && (
-            <DropdownMenuItem
-              onClick={onPauseAssistant}
-              data-testid="agent-profile-overflow-pause-assistant"
-            >
-              <Pause />
-              {pauseAssistantLabel}
             </DropdownMenuItem>
           )}
         </DropdownMenuContent>

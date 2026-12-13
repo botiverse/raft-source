@@ -9,7 +9,7 @@ import * as userService from "./userService";
 import { autoFocusOwnTask } from "./agentFocusAuto";
 import { ensureTaskConversationAndBroadcast } from "./taskMutationBroadcast";
 import { insertTaskConversationFollow, resolveFollowerLocalTaskConversation, type CreatedTaskConversation } from "./taskConversationService";
-import { formatRaftChannelTaskRef, TASK_ASSIGNMENT_NOTICE_KIND, type TaskAssignmentNoticeMetadata, type TaskAssignmentNoticeParty } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, joinSystemText, quoted, systemText, taskAmendFoldKey, TASK_AMEND_NOTICE_KIND, TASK_ASSIGNMENT_NOTICE_KIND, type SystemText, type TaskAmendNoticeMetadata, type TaskAssignmentNoticeMetadata, type TaskAssignmentNoticeParty } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 
 /**
@@ -100,6 +100,10 @@ async function describeTaskNoticeParty(party: TaskNoticeActor): Promise<TaskAssi
  * (`previousAttention`): the task no longer waits on them, and an agent must
  * stop working on it. Unassigning stays a line that notifies nobody (decided
  * 2026-10-21); its structure still records who held it.
+ *
+ * The result is the line itself (a `SystemText`: `content`, and `parts`, the
+ * spans of the title and the reason in it) with what goes with it; pass it
+ * whole as the notice's `content`.
  */
 export async function buildTaskAssignmentNotice(input: {
   actor: TaskNoticeActor;
@@ -110,8 +114,7 @@ export async function buildTaskAssignmentNotice(input: {
   title: string;
   /** Handing it to someone else: what it waits on them for, already normalized (`checkTaskAssignReason`). */
   reason?: string;
-}): Promise<{
-  content: string;
+}): Promise<SystemText & {
   attention: messageService.ResolvedMentionFact | null;
   /** The previous assignee, when someone else took the task from them: notified, not made to follow. */
   previousAttention: messageService.ResolvedMentionFact | null;
@@ -122,7 +125,7 @@ export async function buildTaskAssignmentNotice(input: {
   const actorParty = await describeTaskNoticeParty(input.actor);
   const actorName = actorParty.type === "agent" ? actorParty.displayName ?? "an agent" : actorParty.displayName ?? "someone";
   const summary = messageService.summarizeForSystemMessage(input.title);
-  const label = `#${input.taskNumber} "${summary}"`;
+  const label = systemText`#${input.taskNumber} "${quoted("title", summary)}"`;
   const same = (a: TaskNoticeActor | null | undefined, b: TaskNoticeActor | null | undefined) => Boolean(a && b && a.type === b.type && a.id === b.id);
   // Who held it, when the task changed hands (never the new assignee itself).
   const previous = input.previousAssignee && !same(input.previousAssignee, input.assignee) ? input.previousAssignee : null;
@@ -139,22 +142,22 @@ export async function buildTaskAssignmentNotice(input: {
     ...(reason && { reason }),
   });
   if (!input.assignee) {
-    return { content: `🔓 ${actorName} unassigned ${label}`, attention: null, previousAttention: null, follower: null, actionMetadata: metadata(null) };
+    return { ...systemText`🔓 ${actorName} unassigned ${label}`, attention: null, previousAttention: null, follower: null, actionMetadata: metadata(null) };
   }
   const follower = { type: input.assignee.type, id: input.assignee.id };
   if (same(input.assignee, input.actor)) {
-    return { content: `📌 ${actorName} took ${label}${fromTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(actorParty) };
+    return { ...systemText`📌 ${actorName} took ${label}${fromTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(actorParty) };
   }
-  const reasonTail = input.reason ? `: ${input.reason}` : "";
+  const reasonTail = input.reason ? systemText`: ${quoted("reason", input.reason)}` : "";
   const assigneeParty = await describeTaskNoticeParty(input.assignee);
   const attention = await resolveTaskAssigneeAttention(input.assignee);
   if (!attention) {
-    return { content: `📌 ${actorName} assigned ${label}${reasonTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(assigneeParty, input.reason) };
+    return { ...systemText`📌 ${actorName} assigned ${label}${reasonTail}`, attention: null, previousAttention, follower, actionMetadata: metadata(assigneeParty, input.reason) };
   }
   return {
-    content: previousAttention
-      ? `📌 ${actorName} reassigned ${label}${fromTail} to @${attention.name}${reasonTail}`
-      : `📌 ${actorName} assigned ${label} to @${attention.name}${reasonTail}`,
+    ...(previousAttention
+      ? systemText`📌 ${actorName} reassigned ${label}${fromTail} to @${attention.name}${reasonTail}`
+      : systemText`📌 ${actorName} assigned ${label} to @${attention.name}${reasonTail}`),
     attention,
     previousAttention,
     follower,
@@ -187,18 +190,22 @@ export async function buildTaskStatusNotice(input: {
   status: string;
   /** A move into backlog: what would bring it back. */
   backlogReason?: string;
-}): Promise<string> {
+}): Promise<SystemText> {
   const actorName = await describeTaskNoticeActor(input.actor);
   return messageService.buildTaskStatusChangeNotice(actorName, input.taskNumber, input.title, input.status, input.backlogReason);
 }
 
 /**
- * The line an edit of a task's wording writes in its conversation ("✏️ Cody
- * changed the title of #7 "…""), one wording for the web edit and `raft task
- * amend`. It names the task by its number and its title after the edit, as
- * every lifecycle line does; the old and new text live in History (the
+ * The line an edit of a task's wording writes in its conversation, one
+ * wording for the web edit and `raft task amend`. It says what the task is
+ * now called: a rename reads "✏️ Cody renamed #7 to "…"" (the new title, so
+ * a run of renames reads as the titles it went through); an edit of the
+ * description alone names the task as every lifecycle line does ("✏️ Cody
+ * edited the description of #7 "…""). The old text lives in History (the
  * `amended` event), not in the line. A change of wording notifies nobody:
- * the line is the ordinary lifecycle line, no mention, no follow.
+ * the line is the ordinary lifecycle line, no mention, no follow. The web
+ * folds runs of these lines (systemMessageGrouping.ts reads both this
+ * wording and the older "changed the title of #7" one).
  */
 export async function buildTaskAmendNotice(input: {
   actor: TaskNoticeActor;
@@ -206,17 +213,26 @@ export async function buildTaskAmendNotice(input: {
   /** The title after the edit. */
   title: string;
   changed: { title: boolean; description: boolean };
-}): Promise<string | null> {
-  const what = input.changed.title && input.changed.description
-    ? "the title and description"
-    : input.changed.title
-      ? "the title"
-      : input.changed.description
-        ? "the description"
-        : null;
-  if (!what) return null;
-  const actorName = await describeTaskNoticeActor(input.actor);
-  return `✏️ ${actorName} changed ${what} of #${input.taskNumber} "${messageService.summarizeForSystemMessage(input.title)}"`;
+}): Promise<{ content: SystemText; actionMetadata: TaskAmendNoticeMetadata } | null> {
+  if (!input.changed.title && !input.changed.description) return null;
+  const [actorName, actor] = await Promise.all([describeTaskNoticeActor(input.actor), describeTaskNoticeParty(input.actor)]);
+  const title = quoted("title", messageService.summarizeForSystemMessage(input.title));
+  const content = !input.changed.title
+    ? systemText`✏️ ${actorName} edited the description of #${input.taskNumber} "${title}"`
+    : input.changed.description
+      ? systemText`✏️ ${actorName} renamed #${input.taskNumber} to "${title}" and edited its description`
+      : systemText`✏️ ${actorName} renamed #${input.taskNumber} to "${title}"`;
+  return {
+    content,
+    actionMetadata: {
+      kind: TASK_AMEND_NOTICE_KIND,
+      taskNumber: input.taskNumber,
+      actor,
+      changed: { title: input.changed.title, description: input.changed.description },
+      title: input.title,
+      foldKey: taskAmendFoldKey(input.taskNumber, actor),
+    },
+  };
 }
 
 /**
@@ -232,7 +248,7 @@ export async function buildTaskClaimNotices(input: {
   title: string;
   before: { status: string; claimedByType: string | null; claimedById: string | null };
   afterStatus: string;
-}): Promise<string[]> {
+}): Promise<SystemText[]> {
   return (await buildTaskClaimNoticeLines(input)).map((line) => line.content);
 }
 
@@ -243,8 +259,8 @@ async function buildTaskClaimNoticeLines(input: {
   title: string;
   before: { status: string; claimedByType: string | null; claimedById: string | null };
   afterStatus: string;
-}): Promise<{ content: string; actionMetadata?: TaskAssignmentNoticeMetadata }[]> {
-  const lines: { content: string; actionMetadata?: TaskAssignmentNoticeMetadata }[] = [];
+}): Promise<{ content: SystemText; actionMetadata?: TaskAssignmentNoticeMetadata }[]> {
+  const lines: { content: SystemText; actionMetadata?: TaskAssignmentNoticeMetadata }[] = [];
   const alreadyHeld = input.before.claimedByType === input.actor.type && input.before.claimedById === input.actor.id;
   if (!alreadyHeld) {
     const took = await buildTaskAssignmentNotice({
@@ -253,7 +269,7 @@ async function buildTaskClaimNoticeLines(input: {
       taskNumber: input.taskNumber,
       title: input.title,
     });
-    lines.push({ content: took.content, actionMetadata: took.actionMetadata });
+    lines.push({ content: took, actionMetadata: took.actionMetadata });
   }
   if (input.before.status !== input.afterStatus) {
     lines.push({
@@ -287,7 +303,7 @@ export async function announceTaskClaim(
     actor: TaskNoticeActor;
     before: { status: string; claimedByType: string | null; claimedById: string | null };
     afterStatus: string;
-    legacyContent: string | null;
+    legacyContent: SystemText | null;
   },
 ): Promise<void> {
   try {
@@ -364,8 +380,12 @@ export async function postTaskConversationNotice(
     taskId: string;
     localChannel: { id: string; serverId?: string; deletedAt: Date | null };
     actor: TaskNoticeActor;
-    /** The line; null = post no line in the conversation (the follow still happens). */
-    content: string | null;
+    /**
+     * The line; null = post no line in the conversation (the follow still happens). A `SystemText`
+     * only (shared systemText.ts): every task line names a title, so each is built with its quoted
+     * spans, and a plain string does not compile here.
+     */
+    content: SystemText | null;
     /** The new assignee, when someone else handed them the task. */
     attention?: messageService.ResolvedMentionFact | null;
     /** The previous assignee, when someone else took the task from them. */
@@ -376,9 +396,9 @@ export async function postTaskConversationNotice(
      */
     follower?: TaskNoticeActor | null;
     /** Text for the host message's thread when there is no conversation; null = post nothing; undefined = `content`. */
-    legacyContent?: string | null;
-    /** The line's structure (an assignment line's `TaskAssignmentNoticeMetadata`); conversation line only. */
-    actionMetadata?: TaskAssignmentNoticeMetadata;
+    legacyContent?: SystemText | null;
+    /** The line's structure (an assignment or task-wording line's); conversation line only. */
+    actionMetadata?: TaskAssignmentNoticeMetadata | TaskAmendNoticeMetadata;
   },
 ) {
   const conversation = await ensureTaskConversationAndBroadcast(io, input.taskId, {
@@ -442,8 +462,8 @@ async function postLegacyHostThreadNotice(
     taskId: string;
     localChannel: { id: string; deletedAt: Date | null };
     actor: TaskNoticeActor;
-    content: string | null;
-    legacyContent?: string | null;
+    content: SystemText | null;
+    legacyContent?: SystemText | null;
   },
 ) {
   const content = input.legacyContent === undefined ? input.content : input.legacyContent;
@@ -484,14 +504,14 @@ export async function buildLegacyTaskAssignmentLine(input: {
   title: string;
   /** A hand-off's reason: ends the line, as in the conversation line. */
   reason?: string;
-}): Promise<string> {
+}): Promise<SystemText> {
   const actorName = await describeTaskNoticeActor(input.actor);
-  const summary = messageService.summarizeForSystemMessage(input.title);
-  if (!input.assignee) return `🔓 ${actorName} unassigned #${input.taskNumber} "${summary}"`;
+  const summary = quoted("title", messageService.summarizeForSystemMessage(input.title));
+  if (!input.assignee) return systemText`🔓 ${actorName} unassigned #${input.taskNumber} "${summary}"`;
   const assigneeName = input.assignee.type === "agent"
     ? (await agentService.getAgent(input.assignee.id))?.displayName || (await agentService.getAgent(input.assignee.id))?.name || "an agent"
     : (await userService.getUser(input.assignee.id))?.displayName || (await userService.getUser(input.assignee.id))?.name || "someone";
-  return `📌 ${actorName} assigned #${input.taskNumber} "${summary}" to ${assigneeName}${input.reason ? `: ${input.reason}` : ""}`;
+  return systemText`📌 ${actorName} assigned #${input.taskNumber} "${summary}" to ${assigneeName}${input.reason ? systemText`: ${quoted("reason", input.reason)}` : ""}`;
 }
 
 /**
@@ -524,7 +544,7 @@ export async function announceTaskCreationAssignment(
         taskId: task.id,
         localChannel: input.localChannel,
         actor: input.actor,
-        content: notice.content,
+        content: notice,
         attention: notice.attention,
         actionMetadata: notice.actionMetadata,
       });
@@ -608,10 +628,11 @@ export async function announceTasksCreatedFromSourceMessages(
     try {
       const source = await messageService.getMessage(sourceMessageId);
       if (!source || (source.senderType !== "user" && source.senderType !== "agent")) continue;
-      const list = created
-        .map((task) => `${ref(task.taskNumber)} "${messageService.summarizeForSystemMessage(task.title)}"`)
-        .join(", ");
-      const content = `📌 ${actorName} created ${list} from this message`;
+      const list = joinSystemText(
+        created.map((task) => systemText`${ref(task.taskNumber)} "${quoted("title", messageService.summarizeForSystemMessage(task.title))}"`),
+        ", ",
+      );
+      const content = systemText`📌 ${actorName} created ${list} from this message`;
       // A source message is always top-level (assertTaskSourceMessages); one
       // in a sub-conversation anyway gets no line: threads never nest.
       const thread = await (input.localChannel.deletedAt

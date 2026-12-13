@@ -3,15 +3,19 @@ import type { KeyboardEvent, MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { Globe, Laptop, X } from "lucide-react";
 import { ScrollArea, Text } from "@botiverse/raft-ui";
+import { asChannelId } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewRecentPage, RailPlaceApp } from "@botiverse/raft-shared";
 
-import AvatarSlot, { AvatarImageWithFallback } from "../../components/ui/AvatarSlot";
+import { AvatarImageWithFallback } from "../../components/ui/AvatarSlot";
 import Tooltip from "../../components/ui/Tooltip";
 import { removeRecentBrowserPage } from "./browserRecentStore";
 import { isLocalAddress } from "./browserTabIcons";
-import { useBrowserTabsStore } from "./browserTabsStore";
 import { installedAppFor, useInstalledAppsStore } from "./installedApps";
 import { originOf, RECENT_MAX } from "./newTabData";
+import { openerTabOf } from "./pageOpener";
+import { openObject } from "../../workspace/openObject";
+import { NewTabAppTile } from "./NewTabAppTile";
+import { NEW_TAB_CELL as CELL } from "./newTabCell";
 
 // Built-in browser New Tab page (#proj-workspace:#445):
 // - Recent: pages opened lately in the side browser (App pages and sites), newest first, single row (at most 5),
@@ -20,69 +24,6 @@ import { originOf, RECENT_MAX } from "./newTabData";
 // Either opens in place in the current tab, carrying `app: { origin }` when the target is an installed Raft App.
 
 const RECENT_MIN_WIDTH = 112;
-
-/** A bare App icon at 36px, a quarter of its side for its corner (raft-design shape.md, App icons); initials until it loads. */
-function TileIcon({ app }: { app: RailPlaceApp }) {
-  const [state, setState] = useState<"loading" | "loaded" | "failed">(app.iconUrl ? "loading" : "failed");
-  const imageRef = useCallback((image: HTMLImageElement | null) => {
-    if (image?.complete && image.naturalWidth > 0) setState("loaded");
-  }, []);
-  return (
-    <span className="relative inline-flex size-9 shrink-0" aria-hidden>
-      {state === "loaded" ? null : (
-        <AvatarSlot context="list-row" type="app" appAvatarUrl={null} appInitials={app.name.trim().slice(0, 2).toUpperCase() || "A"} className="!size-9 !rounded-[9px]" />
-      )}
-      {app.iconUrl && state !== "failed" ? (
-        <img
-          ref={imageRef}
-          src={app.iconUrl}
-          alt=""
-          draggable={false}
-          onLoad={() => setState("loaded")}
-          onError={() => setState("failed")}
-          className={state === "loaded" ? "block size-9 rounded-[9px] object-cover" : "absolute inset-0 size-9 opacity-0"}
-        />
-      ) : null}
-    </span>
-  );
-}
-
-const CELL = [
-  "group/cell relative isolate min-w-0 outline-none",
-  "before:pointer-events-none before:absolute before:inset-0 before:z-below before:rounded-(--radius-control) before:content-['']",
-  "hover:before:bg-fill-cell-hover active:before:bg-fill-cell-press",
-  "focus-visible:keyboard:before:inset-ring-2 focus-visible:keyboard:before:inset-ring-foreground",
-].join(" ");
-
-function AppTile({ app, tabIndex, onOpen }: { app: RailPlaceApp; tabIndex: number; onOpen: (app: RailPlaceApp) => void }) {
-  const nameRef = useRef<HTMLSpanElement | null>(null);
-  const [cut, setCut] = useState(false);
-  useLayoutEffect(() => {
-    const name = nameRef.current;
-    if (!name) return;
-    const measure = () => setCut(name.scrollWidth > name.clientWidth + 0.5);
-    measure();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(name);
-    return () => observer.disconnect();
-  }, [app.name]);
-  return (
-    <Tooltip content={app.name} disabled={!cut}>
-      <button
-        type="button"
-        tabIndex={tabIndex}
-        onClick={() => onOpen(app)}
-        className={`${CELL} flex flex-col items-center gap-1.5 px-1.5 pt-3 pb-2.5 text-center`}
-        data-testid="newtab-app"
-        data-app-name={app.name}
-      >
-        <TileIcon key={app.iconUrl ?? ""} app={app} />
-        <span ref={nameRef} className="block w-full truncate font-sans text-footnote font-medium text-foreground">{app.name}</span>
-      </button>
-    </Tooltip>
-  );
-}
 
 /** The page's icon at 20px: the App's registered icon (5px corner), else its favicon, else a globe or laptop. */
 function RecentIcon({ page, appIcon }: { page: DesktopWebPreviewRecentPage; appIcon: string | null }) {
@@ -244,15 +185,13 @@ export function NewTabPage({ apps, recent, conversationId, tabId }: {
   const recentLabelId = useId();
   const appsLabelId = useId();
 
+  // In place, in this tab (the page opener: an App as the App's; a recent page as the App's where it was one).
   const openApp = useCallback((app: RailPlaceApp) => {
-    const origin = originOf(app.homepageUrl);
-    useBrowserTabsStore.getState().navigate(conversationId, tabId, app.homepageUrl, origin ? { app: { origin } } : undefined);
+    openObject({ kind: "page", url: app.homepageUrl, app: { clientId: app.clientId } }, { from: "newTab", conversationId: asChannelId(conversationId), openerTab: openerTabOf(tabId) });
   }, [conversationId, tabId]);
 
   const openPage = useCallback((page: DesktopWebPreviewRecentPage) => {
-    const installed = page.appOrigin ? installedAppFor(page.url) : null;
-    const appOption = installed && installed.origin === page.appOrigin ? { app: { origin: installed.origin } } : undefined;
-    useBrowserTabsStore.getState().navigate(conversationId, tabId, page.url, appOption);
+    openObject({ kind: "page", url: page.url }, { from: "newTab", conversationId: asChannelId(conversationId), openerTab: openerTabOf(tabId) });
   }, [conversationId, tabId]);
 
   const [measureRow, room] = useRecentRoom();
@@ -343,7 +282,7 @@ export function NewTabPage({ apps, recent, conversationId, tabId }: {
             className="grid grid-cols-[repeat(auto-fill,minmax(80px,1fr))] gap-0.5 px-2"
           >
             {apps.map((app, index) => (
-              <AppTile key={app.clientId} app={app} tabIndex={index === Math.min(gridIndex, apps.length - 1) ? 0 : -1} onOpen={openApp} />
+              <NewTabAppTile key={app.clientId} app={app} tabIndex={index === Math.min(gridIndex, apps.length - 1) ? 0 : -1} onOpen={openApp} />
             ))}
           </div>
         </section>

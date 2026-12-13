@@ -428,9 +428,13 @@ test("happy path: lookup says account, authorize/account issues a code naming no
   assert.deepEqual(serverKeys.slice(-3), ["server_id", "server_slug", "server_role"], "witness: server mode carries them last");
   assert.deepEqual(Object.keys(account.payload), serverKeys.slice(0, -3));
   for (const key of Object.keys(account.payload)) {
-    if (key === "iat" || key === "exp" || key === "nonce") continue;
+    if (key === "iat" || key === "exp" || key === "nonce" || key === "jti") continue;
     assert.deepEqual(account.payload[key], server.payload[key], key);
   }
+  // #proj-apps:#132: each token gets its own random jti.
+  assert.match(String(account.payload.jti), /^[A-Za-z0-9_-]{22}$/);
+  assert.match(String(server.payload.jti), /^[A-Za-z0-9_-]{22}$/);
+  assert.notEqual(account.payload.jti, server.payload.jti);
   assert.equal(account.payload.iss, oidcIssuer());
   assert.equal(account.payload.iss, new URL(String(account.payload.iss)).origin, "the root issuer: an origin, no /oidc/ path");
   assert.equal(account.payload.nonce, login.nonce);

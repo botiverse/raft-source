@@ -4,10 +4,14 @@ import {
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
   MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
   MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
+  MAX_AGENT_MIGRATION_INCLUDED_LARGEST,
+  MAX_AGENT_MIGRATION_MEASURE_FILE_COUNT,
+  MAX_AGENT_MIGRATION_MEASURE_MS,
   MAX_AGENT_MIGRATION_TRANSPORT_BYTES,
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT,
   agentMigrationTransferSummarySchema,
+  agentMigrationMovedTotals,
 } from "./agentMigration";
 
 const VALID_SUMMARY = {
@@ -153,3 +157,116 @@ test("migration transfer summary: ignoreLinesNotApplied is bounded, strict, and 
   }
 });
 
+test("migration transfer summary: includedLargest is optional, bounded and strict", () => {
+  const entry = { path: "work/", bytes: 8 * 1024 ** 3, fileCount: 120_000 };
+  const withLargest = { ...VALID_SUMMARY, includedLargest: [entry, { path: "work/kirby-repo/", bytes: 5 * 1024 ** 3, fileCount: 90_000 }] };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(withLargest), withLargest);
+  assert.equal("includedLargest" in agentMigrationTransferSummarySchema.parse(VALID_SUMMARY), false, "an old daemon omits it");
+  for (const includedLargest of [
+    [],
+    Array.from({ length: MAX_AGENT_MIGRATION_INCLUDED_LARGEST + 1 }, () => entry),
+    [{ ...entry, path: "" }],
+    [{ ...entry, bytes: -1 }],
+    [{ ...entry, bytes: MAX_AGENT_MIGRATION_TRANSFER_BYTES + 1 }],
+    [{ ...entry, fileCount: MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT + 1 }],
+    [{ path: "work/", bytes: 1 }],
+    [{ ...entry, extra: true }],
+  ]) {
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, includedLargest }).success, false, JSON.stringify(includedLargest).slice(0, 200));
+  }
+});
+
+test("migration transfer summary: the Phase 0 measures are optional, bounded and strict", () => {
+  const lookback = [5, 10, 20, 30, 60].map((minutes) => ({ minutes, fileCount: minutes, bytes: minutes * 100 }));
+  const changeMeasure = {
+    windowMs: 12_000,
+    changedFileCount: 3,
+    changedBytes: 300,
+    newFileCount: 1,
+    newBytes: 10,
+    deletedFileCount: 2,
+    renamedLikelyFileCount: 1,
+    renamedLikelyBytes: 10,
+    changedLargest: [{ path: "work/", bytes: 310, fileCount: 4 }],
+    lookback,
+  };
+  const classBytes = {
+    regenerable: { fileCount: 90_000, bytes: 12 * 1024 ** 3, partial: true },
+    ignored: { fileCount: 0, bytes: 0 },
+    gitMetadata: { fileCount: 1, bytes: 100 },
+    unique: { fileCount: 1, bytes: 28 },
+  };
+  const hashMeasure = { bytes: 128, fileCount: 2, ms: 3 };
+  const measured = { ...VALID_SUMMARY, changeMeasure, classBytes, hashMeasure };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(measured), measured);
+  const parsedOld = agentMigrationTransferSummarySchema.parse(VALID_SUMMARY);
+  for (const key of ["changeMeasure", "classBytes", "hashMeasure"]) assert.equal(key in parsedOld, false, `an old daemon omits ${key}`);
+  assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, changeMeasure: { ...changeMeasure, changedLargest: [] } }).success, true, "nothing changed");
+  const withFinish = { ...VALID_SUMMARY, changeMeasure: { ...changeMeasure, finishMs: 37 } };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(withFinish), withFinish, "finishMs is optional");
+
+  for (const bad of [
+    { changeMeasure: { ...changeMeasure, extra: 1 } },
+    { changeMeasure: { ...changeMeasure, windowMs: -1 } },
+    { changeMeasure: { ...changeMeasure, windowMs: MAX_AGENT_MIGRATION_MEASURE_MS + 1 } },
+    { changeMeasure: { ...changeMeasure, finishMs: -1 } },
+    { changeMeasure: { ...changeMeasure, finishMs: 1.5 } },
+    { changeMeasure: { ...changeMeasure, finishMs: MAX_AGENT_MIGRATION_MEASURE_MS + 1 } },
+    { changeMeasure: { ...changeMeasure, newFileCount: MAX_AGENT_MIGRATION_MEASURE_FILE_COUNT + 1 } },
+    { changeMeasure: { ...changeMeasure, changedBytes: 1.5 } },
+    { changeMeasure: { ...changeMeasure, changedLargest: Array.from({ length: MAX_AGENT_MIGRATION_INCLUDED_LARGEST + 1 }, () => changeMeasure.changedLargest[0]) } },
+    { changeMeasure: { ...changeMeasure, changedLargest: [{ path: "", bytes: 1, fileCount: 1 }] } },
+    { changeMeasure: { ...changeMeasure, lookback: lookback.slice(1) } },
+    { changeMeasure: { ...changeMeasure, lookback: [...lookback].reverse() } },
+    { changeMeasure: { ...changeMeasure, lookback: lookback.map((window) => ({ ...window, minutes: 15 })) } },
+    { changeMeasure: { ...changeMeasure, lookback: [{ ...lookback[0], extra: true }, ...lookback.slice(1)] } },
+    { classBytes: { ...classBytes, attachments: { fileCount: 0, bytes: 0 } } },
+    { classBytes: { ...classBytes, unique: { fileCount: 1, bytes: 29 } } },
+    { classBytes: { ...classBytes, unique: { fileCount: 2, bytes: 28 } } },
+    { classBytes: { ...classBytes, gitMetadata: { fileCount: 1, bytes: 100, partial: true } } },
+    { classBytes: { ...classBytes, ignored: { fileCount: 0, bytes: 0, partial: false } } },
+    { hashMeasure: { ...hashMeasure, extra: 1 } },
+    { hashMeasure: { ...hashMeasure, ms: -1 } },
+    { hashMeasure: { bytes: 1, fileCount: 1 } },
+  ]) {
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, ...bad }).success, false, JSON.stringify(bad).slice(0, 200));
+  }
+});
+
+// Two-pass move (#wg-agent-migration:#32 §C9, PLAN-twopass PR 3): a source
+// that gave pass 1 up says so, with a reason from the fixed list.
+test("migration transfer summary carries a strict precopy outcome", () => {
+  const abandoned = { ...VALID_SUMMARY, precopy: { used: false, abandonedReason: "fs_unsupported" } };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(abandoned), abandoned);
+  const used = { ...VALID_SUMMARY, precopy: { used: true } };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(used), used);
+  for (const precopy of [
+    { used: false },
+    { used: true, abandonedReason: "deadline" },
+    { used: false, abandonedReason: "because" },
+    { used: false, abandonedReason: "error", path: "notes/x" },
+  ]) {
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, precopy }).success, false, JSON.stringify(precopy));
+  }
+});
+
+// PLAN-twopass PR 6: a move that used pass 1 also says what pass 2 came to,
+// all five counts or none, and never on a pass 1 that was given up.
+test("migration transfer summary carries pass 2's counts only with a used pass 1, all together", () => {
+  const counts = { keptFileCount: 454_000, keptBytes: 10_000_000_000, resentFileCount: 312, resentBytes: 180_000_000, deletedCount: 41 };
+  const used = { ...VALID_SUMMARY, precopy: { used: true, ...counts } };
+  assert.deepEqual(agentMigrationTransferSummarySchema.parse(used), used);
+  for (const precopy of [
+    { used: true, keptFileCount: 1 },
+    { used: true, ...counts, deletedCount: undefined },
+    { used: false, abandonedReason: "deadline", ...counts },
+    { used: true, ...counts, keptBytes: -1 },
+    { used: true, ...counts, resentFileCount: 1.5 },
+  ]) {
+    assert.equal(agentMigrationTransferSummarySchema.safeParse({ ...VALID_SUMMARY, precopy }).success, false, JSON.stringify(precopy));
+  }
+  // The workspace that moved: kept plus resent, not pass 2's bundle; else the bundle's own totals.
+  assert.deepEqual(agentMigrationMovedTotals(used), { fileCount: 454_312, bytes: 10_180_000_000 });
+  assert.deepEqual(agentMigrationMovedTotals({ ...VALID_SUMMARY, precopy: { used: true } }), { fileCount: VALID_SUMMARY.includedFileCount, bytes: VALID_SUMMARY.includedBytes });
+  assert.deepEqual(agentMigrationMovedTotals(VALID_SUMMARY), { fileCount: VALID_SUMMARY.includedFileCount, bytes: VALID_SUMMARY.includedBytes });
+});

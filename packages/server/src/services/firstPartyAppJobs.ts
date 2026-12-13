@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 // The jobs first-party apps register (FirstPartyApp.jobs, apps/firstPartyApps.ts),
 // run by server.ts on every replica: maintenance jobs in the hourly
 // maintenance, interval jobs on their own timers, one run at a time each.
@@ -21,9 +22,10 @@ export function startFirstPartyAppIntervalJobs(deliverer: SystemAppAgentEventDel
   const timers: ReturnType<typeof setInterval>[] = [];
   for (const app of firstPartyApps()) {
     for (const job of app.jobs?.every ?? []) {
+      const ready = primaryJobReady();
       let inFlight: Promise<void> | null = null;
       const timer = setInterval(() => {
-        if (inFlight) return;
+        if (!ready() || inFlight) return;
         const run: Promise<void> = job.run({ noticeOutbox: appNoticeOutbox(app, deliverer) }).then(() => {}, (err) => {
           console.error(`[Slock] ${app.id} ${job.name} failed:`, serializeErrorForLog(err));
         }).finally(() => {

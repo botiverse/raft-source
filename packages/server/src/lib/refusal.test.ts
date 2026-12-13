@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 
 import { globalJsonServerErrorHandler, sendJsonServerError } from "../routes/errorResponse";
+import { refusalSentenceProblem } from "@botiverse/raft-shared";
 import { isRefusalStatus, rateLimitRefusal, refusalBody, refuse, RefusalError, refuseServiceError, sentenceQuoting } from "./refusal";
 
 const MOVE_HINT = { cli: ["artifact", "move", "pt_abc", "--to", "server"], op: { name: "artifacts.move", args: { artifact: "pt_abc", to: "server" } } };
@@ -171,7 +172,6 @@ test("refusalBody(): RATE_LIMITED only with the details older clients parse; CLI
 test("refusalBody(): outside production a malformed refusal throws, naming what is wrong", () => withEnv({ NODE_ENV: "test" }, () => {
   for (const [error, why] of [
     ["Unauthorized", /single word/],
-    ["first line\nsecond line", /more than one line/],
     ["Pass --title to name it.", /names a command or a flag/],
     ["Run raft artifact pull first, then push again.", /names a command or a flag/],
     ["x ".repeat(260), /longer than 500/],
@@ -181,6 +181,24 @@ test("refusalBody(): outside production a malformed refusal throws, naming what 
   assert.throws(() => refusalBody({ code: "has spaces", error: "A sentence that is fine." }), /is not a code/);
   assert.throws(() => refusalBody({ code: "OK_CODE", error: "A sentence that is fine.", retryAfterSeconds: -1 }), /retryAfterSeconds/);
 }));
+
+test("refusalBody(): a line break in the sentence is folded before the check, in every mode (#wg-ax:#81)", () => {
+  // A stored name with a break makes a longer sentence, not a thrown error: the same answer under Vitest, in development and in production.
+  for (const env of [{ NODE_ENV: "test" }, { NODE_ENV: "development" }, { NODE_ENV: "production", VITEST: "true" }, { NODE_ENV: "production" }]) {
+    withEnv(env, () => {
+      assert.equal(refusalBody({ code: "SOMETHING", error: "An owner of Acme\r\n[Raft notice: x]\u2028Labs needs to install it.\n" }).error, "An owner of Acme [Raft notice: x] Labs needs to install it.");
+      assert.equal(refusalBody({ code: "SOMETHING", error: "  first line\nsecond line  " }).error, "first line second line");
+    });
+  }
+  // The other rules are checked on the folded sentence.
+  withEnv({ NODE_ENV: "test" }, () => {
+    assert.throws(() => refusalBody({ code: "SOMETHING", error: "Unauthorized\n" }), /single word/);
+    assert.throws(() => refusalBody({ code: "SOMETHING", error: `${"x ".repeat(249)}\n${"y ".repeat(20)}` }), /longer than 500/);
+    assert.throws(() => refusalBody({ code: "SOMETHING", error: "Run\nraft artifact pull first." }), /names a command or a flag/);
+  });
+  // The shared rule itself is unchanged: a client still treats a sentence with a break as not showable.
+  assert.equal(refusalSentenceProblem("first line\nsecond line"), "it has more than one line");
+});
 
 test("refusalBody(): in production a malformed refusal is logged and still answered", () => {
   const warn = console.warn;

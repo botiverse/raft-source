@@ -54,7 +54,7 @@ export interface ProcessTreeDeps {
    * "started during this turn" selection stays Linux-only.
    */
   psStartTimes?: boolean;
-  /** Runs `ps` for the `psStartTimes` listing (tests fake its output). */
+  /** Runs `ps` (for `psStartTimes`) or `powershell.exe` (for Windows child listing); tests fake its output. */
   runCommand?: (command: string, args: readonly string[], env?: NodeJS.ProcessEnv) => Promise<string>;
 }
 
@@ -567,16 +567,66 @@ export async function ancestorChain(pid: number, deps: ProcessTreeDeps = {}, max
 }
 
 /**
- * This process's live children that lead their own process group (POSIX):
- * the runtimes it spawned detached, OAR's included, whose pids OAR keeps to
- * itself. Empty on Windows.
+ * Windows: list direct child PIDs of `ownPid` via CIM (`Win32_Process`),
+ * excluding the query PowerShell process itself (`$PID`) and Windows console
+ * hosts (`conhost.exe` / `openconsole.exe`). `ownPid` must be a validated
+ * positive integer (never untrusted text).
+ */
+export function windowsChildPidsCommand(ownPid: number): string[] {
+  if (!Number.isInteger(ownPid) || ownPid <= 0) {
+    throw new RangeError(`invalid Windows parent pid: ${ownPid}`);
+  }
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-Command",
+    `Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=${ownPid}" -ErrorAction Stop | ` +
+      `Where-Object { $_.ProcessId -ne $PID -and $_.Name -notin @('conhost.exe','openconsole.exe') } | ` +
+      `ForEach-Object { $_.ProcessId }`,
+  ];
+}
+
+/** Parse newline-separated PIDs returned by `windowsChildPidsCommand`, skipping invalid or self entries. */
+export function parseWindowsChildPids(stdout: string, ownPid: number): number[] {
+  const seen = new Set<number>();
+  const pids: number[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!/^\d+$/.test(trimmed)) continue;
+    const pid = Number(trimmed);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid === ownPid || seen.has(pid)) continue;
+    seen.add(pid);
+    pids.push(pid);
+  }
+  return pids;
+}
+
+/**
+ * This process's live runtime-candidate children, so `RuntimeProcessLedger`
+ * can record OAR runtimes whose pids OAR keeps to itself:
+ * - POSIX: direct children that lead their own process group (detached
+ *   runtimes, OAR's included).
+ * - Windows: direct children of this process from CIM (`Win32_Process`),
+ *   excluding the query PowerShell process itself and Windows console hosts.
+ *   Windows has no POSIX process groups, so the ledger's existing `records`
+ *   and `isForeignChild` (`raft proc`) filters skip non-OAR children.
  */
 export async function listOwnGroupLeaderChildren(deps: ProcessTreeDeps = {}): Promise<number[]> {
   const platform = deps.platform ?? process.platform;
-  if (platform === "win32") return [];
-  const list = deps.listProcesses ?? (platform === "linux" ? listLinuxProcesses : listPsProcesses);
   const ownPid = deps.ownPid ?? process.pid;
+  if (!Number.isInteger(ownPid) || ownPid <= 0) return [];
   try {
+    if (platform === "win32") {
+      if (deps.listProcesses) {
+        return (await deps.listProcesses())
+          .filter((row) => row.ppid === ownPid && row.pid > 0 && row.pid !== ownPid)
+          .map((row) => row.pid);
+      }
+      const run = deps.runCommand ?? runCommandTextUnref;
+      const stdout = await run("powershell.exe", windowsChildPidsCommand(ownPid));
+      return parseWindowsChildPids(stdout, ownPid);
+    }
+    const list = deps.listProcesses ?? (platform === "linux" ? listLinuxProcesses : listPsProcesses);
     return (await list()).filter((row) => row.ppid === ownPid && row.pgid === row.pid).map((row) => row.pid);
   } catch {
     return [];

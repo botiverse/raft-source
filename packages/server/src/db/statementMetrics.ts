@@ -1,3 +1,4 @@
+import { observePrimaryError } from "./primaryAvailability";
 import { dbQueryDuration, dbQueryErrorsTotal } from "../metrics";
 
 // Statement metrics shared by the instrumented Postgres pools (index.ts) and the
@@ -55,5 +56,6 @@ export function observeStatement(label: string, statementKind: DbStatementKind, 
 
 /** A failure with no statement to time, e.g. the pool gave no connection. */
 export function recordStatementError(label: string, err: unknown): void {
+  if (label === "primary" || label === "auth") observePrimaryError(err);
   dbQueryErrorsTotal.inc({ pool: label, sqlstate: sqlstateLabel(err) });
 }

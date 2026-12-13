@@ -6,7 +6,7 @@ import { agents, integrationAuditEvents, oauthClients, oauthClientInstalls, oaut
 import { actionEndpointAllowState, isOwnServerOfLocalApp } from "./linkCardExecuteEligibility";
 import { isApprovedOfficialAppClient } from "./officialAppAutoInstallService";
 import { appHosts } from "../platform/links";
-import { appLinkPreviewRegistrationSchema, appLinkPreviewResponseSchema, appLinkReadUrls, matchesAppPreview, takeLinkCardObjectRef, DEFAULT_APP_LINK_PREVIEW_VERSIONS, type AppLinkPreview, type AppLinkPreviewPrompt, type AppLinkPreviewRevision, type AppLinkPreviewVersion, type LinkCardObjectKeySha256 } from "@botiverse/raft-shared/src/appLinkPreview";
+import { appLinkPreviewOrigins, appLinkPreviewRegistrationSchema, appLinkPreviewResponseSchema, appLinkReadUrls, matchesAppPreview, takeLinkCardObjectRef, DEFAULT_APP_LINK_PREVIEW_VERSIONS, type AppLinkPreview, type AppLinkPreviewPrompt, type AppLinkPreviewRevision, type AppLinkPreviewVersion, type LinkCardObjectKeySha256 } from "@botiverse/raft-shared/src/appLinkPreview";
 import { linkCardObjectKeySha256, recordLinkCardReaders } from "./linkCardReaders";
 import { previewHttp, type PreviewHttp } from "./appLinkPreviewHttp";
 import { validateOAuthScopesForClient } from "./oauthService";
@@ -60,9 +60,11 @@ type ProvenOrigin = { proof: "match"; provedClientKey: string } | { proof: "mism
  * no usable reply (DNS, TLS, status, content type, size, timeout, invalid JSON).
  * The file may name the App's current id or any alias (RFC 084 §4).
  */
-export async function proveOrigin(origin: string, client: { id: string; clientId: string }): Promise<ProvenOrigin> {
+export async function proveOrigin(origin: string, client: { id: string; clientId: string; serverId?: string | null }): Promise<ProvenOrigin> {
   let proof: unknown;
-  try { proof = await http(`${origin}/.well-known/raft-link-preview.json`); } catch { return { proof: "unavailable" }; }
+  try {
+    proof = await http(`${origin}/.well-known/raft-link-preview.json`, undefined, undefined, { context: { appId: client.id, serverId: client.serverId ?? null } });
+  } catch { return { proof: "unavailable" }; }
   if (!proof || typeof proof !== "object" || !("client_id" in proof) || typeof proof.client_id !== "string") return { proof: "mismatch" };
   const named = proof.client_id;
   return (await listOAuthClientKeys(client)).includes(named) ? { proof: "match", provedClientKey: named } : { proof: "mismatch" };
@@ -86,13 +88,26 @@ export async function registerAppLinkPreview(client: RegisteringClient, raw: unk
   // for a published App: unlike action_endpoint they never wait for
   // marketplace review (Tenny, #proj-apps), so they stay in `config` and never
   // go through nextActionEndpointState.
-  const { action_endpoint: rawActionEndpoint = null, preview_versions: previewVersions = DEFAULT_APP_LINK_PREVIEW_VERSIONS, ...rawConfig } = parsed.data;
-  const config = { ...rawConfig, endpoint: canonicalUrl(rawConfig.endpoint), previewVersions: [...previewVersions].sort((a, b) => a - b) };
+  // Additional origins are stored sorted (a set: their order means nothing).
+  const { action_endpoint: rawActionEndpoint = null, preview_versions: previewVersions = DEFAULT_APP_LINK_PREVIEW_VERSIONS, additional_origins: additionalOrigins = [], ...rawConfig } = parsed.data;
+  const config = {
+    ...rawConfig, endpoint: canonicalUrl(rawConfig.endpoint), previewVersions: [...previewVersions].sort((a, b) => a - b), additionalOrigins: [...additionalOrigins].sort(),
+  };
   const requestedActionEndpoint = rawActionEndpoint === null ? null : canonicalUrl(rawActionEndpoint);
   if (config.endpoint.length > 2000 || (requestedActionEndpoint?.length ?? 0) > 2000) throw new AppLinkPreviewConfigError("Invalid link preview registration");
-  // An App cannot claim arbitrary URLs merely by changing its metadata.
-  const proven = await proveOrigin(config.origin, client);
-  if (proven.proof !== "match") throw new AppLinkPreviewConfigError(proven.proof === "mismatch" ? "Domain ownership proof did not match this App" : "Domain ownership proof could not be fetched");
+  // An App cannot claim arbitrary URLs merely by changing its metadata. Every
+  // origin is proven, and one that does not prove refuses the whole PUT (it
+  // replaces the registration, so dropping an origin quietly would leave a
+  // deploy script believing it registered); the message names an additional
+  // origin that failed, the App's own.
+  // fanout-ok: at most four origins (`origin` and up to three additional ones), each one proof fetch and one key read.
+  const proofs = await Promise.all(appLinkPreviewOrigins(config).map((origin) => proveOrigin(origin, client)));
+  const proven = proofs[0]!;
+  if (proven.proof !== "match") throw new AppLinkPreviewConfigError(proofError(proven.proof));
+  for (const [i, origin] of config.additionalOrigins.entries()) {
+    const proof = proofs[i + 1]!;
+    if (proof.proof !== "match") throw new AppLinkPreviewConfigError(`${proofError(proof.proof)}: ${origin}`);
+  }
   for (let attempt = 0; ; attempt++) {
     try {
       return await saveRegistration(client, config, requestedActionEndpoint, proven.provedClientKey);
@@ -109,7 +124,11 @@ export async function registerAppLinkPreview(client: RegisteringClient, raw: unk
   }
 }
 
-type RegistrationConfig = Pick<RegisteredAppLinkPreview, "origin" | "endpoint" | "paths" | "previewVersions">;
+function proofError(proof: "mismatch" | "unavailable"): string {
+  return proof === "mismatch" ? "Domain ownership proof did not match this App" : "Domain ownership proof could not be fetched";
+}
+
+type RegistrationConfig = Pick<RegisteredAppLinkPreview, "origin" | "additionalOrigins" | "endpoint" | "paths" | "previewVersions">;
 
 async function saveRegistration(client: RegisteringClient, config: RegistrationConfig, requestedActionEndpoint: string | null, provedClientKey: string): Promise<RegisteredAppLinkPreview> {
   return getDb().transaction(async (tx) => {
@@ -126,11 +145,17 @@ async function saveRegistration(client: RegisteringClient, config: RegistrationC
     // Reviewed when published, or once the App has an official registry
     // entry: official no longer needs the App published (#proj-apps:#71).
     const reviewed = marketplaceReviewApplies(app) || await hasOfficialAppRegistryEntry(client.id, tx);
+    // An origin is held by one App, as `origin` or as an additional origin.
+    // The unique index covers `origin` alone, so each origin this registration
+    // names is locked (sorted, so two registrations never wait on each other
+    // in a cycle) before the takeover below looks for its holder.
+    const origins = appLinkPreviewOrigins(config);
+    for (const origin of [...origins].sort()) await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`link-preview-origin:${origin}`}, 0))`);
     let [existing] = await tx.select().from(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, client.id)).for("update");
     const now = currentDate();
-    // This request just proved the origin.
-    const proven = { verifiedAt: now, lastCheckedAt: now, provedClientKey };
-    const takeover = await takeOverOrigin(tx, client, config.origin);
+    // This request just proved every origin.
+    const proven = { verifiedAt: now, lastCheckedAt: now, provedClientKey, proofFailedOrigin: null };
+    const takeover = await takeOverOrigins(tx, client, origins);
     if (!existing) {
       // First registration. The lock above already serializes this App's
       // registrations; as a fallback, if a row for it appears anyway, the
@@ -174,11 +199,13 @@ async function saveRegistration(client: RegisteringClient, config: RegistrationC
     // an outstanding handle can execute, so a change is stored and audited
     // under the same revision. To have it move the revision, add
     // `&& samePreviewVersions(existing.previewVersions, config.previewVersions)`
-    // to sameInForce.
+    // to sameInForce. So are the additional origins (#proj-apps:#159): a
+    // handle's link is matched again live on every prepare, execute and
+    // status, so one on an origin removed here stops there.
     const suspended = existing.suspendedAt !== null;
     const sameInForce = !suspended && existing.origin === config.origin && canonicalUrl(existing.endpoint) === config.endpoint
       && samePaths(existing.paths, config.paths) && canonicalUrl(existing.actionEndpoint) === actionColumns.actionEndpoint;
-    if (sameInForce && samePreviewVersions(existing.previewVersions, config.previewVersions)
+    if (sameInForce && samePreviewVersions(existing.previewVersions, config.previewVersions) && sameOrigins(existing.additionalOrigins, config.additionalOrigins)
       && existing.endpoint === config.endpoint && existing.actionEndpoint === actionColumns.actionEndpoint
       && existing.pendingActionEndpoint === actionColumns.pendingActionEndpoint
       && existing.pendingActionEndpointRequestedAt?.getTime() === actionColumns.pendingActionEndpointRequestedAt?.getTime()
@@ -204,31 +231,71 @@ async function saveRegistration(client: RegisteringClient, config: RegistrationC
 }
 
 /**
- * The origin is held by another App, but this request's proof names this App:
+ * An origin is held by another App, but this request's proof names this App:
  * the well-known file holds one client_id, so the holder cannot prove it now.
- * Its registration is deleted (that voids its card handles; no revision move is
- * needed) and audited. The two audit events share a correlation id; neither
- * names the other App. Returns that id, or null when nothing was taken over.
+ * A holder's `origin` takes its registration with it: deleted (that voids its
+ * card handles; no revision move is needed) and audited `taken_over`. A
+ * holder's additional origin is only removed from its list (`origin_taken_over`):
+ * its own origin still proves, and the list is not in force. The audit events
+ * share one correlation id; none names the other App. Returns that id, or null
+ * when nothing was taken over. The caller holds each origin's advisory lock.
  */
-async function takeOverOrigin(tx: DatabaseExecutor, client: RegisteringClient, origin: string): Promise<string | null> {
-  const [holder] = await tx.select({ clientId: oauthAppLinkPreviews.clientId, serverId: oauthClients.serverId, clientKey: oauthClients.clientId })
-    .from(oauthAppLinkPreviews)
-    .innerJoin(oauthClients, eq(oauthClients.id, oauthAppLinkPreviews.clientId))
-    .where(and(eq(oauthAppLinkPreviews.origin, origin), ne(oauthAppLinkPreviews.clientId, client.id)))
-    .for("update", { of: oauthAppLinkPreviews });
-  if (!holder) return null;
+async function takeOverOrigins(tx: DatabaseExecutor, client: RegisteringClient, origins: readonly string[]): Promise<string | null> {
   const correlationId = randomUUID();
-  const [deleted] = await tx.delete(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, holder.clientId)).returning({ kid: oauthAppLinkPreviews.cardEncryptionKid });
-  // No endpoint left: nothing for Approve update to re-allow (RFC 076 §17).
-  await announcePermissionUpdatesForApp(tx, holder.clientId);
-  await recordIntegrationAuditEvent({ serverId: holder.serverId, clientId: holder.clientId, eventType: "app.updated", outcome: "success", source: "api",
-    actor: { type: "system" }, target: { type: "app", id: holder.clientId }, correlationId,
-    metadata: { changedFields: ["linkPreview"], clientKey: holder.clientKey, linkPreview: "taken_over" } }, tx);
-  // Its card encryption key (RFC 086 §5.2) went with the registration.
-  if (deleted?.kid) {
-    await auditCardEncryptionKeyRemoved(tx, { client: { id: holder.clientId, clientId: holder.clientKey, serverId: holder.serverId }, kid: deleted.kid, reason: "taken_over", byApp: false, correlationId });
+  let took = false;
+  for (const origin of origins) {
+    const [holder] = await tx.select({ clientId: oauthAppLinkPreviews.clientId, serverId: oauthClients.serverId, clientKey: oauthClients.clientId })
+      .from(oauthAppLinkPreviews)
+      .innerJoin(oauthClients, eq(oauthClients.id, oauthAppLinkPreviews.clientId))
+      .where(and(eq(oauthAppLinkPreviews.origin, origin), ne(oauthAppLinkPreviews.clientId, client.id)))
+      .for("update", { of: oauthAppLinkPreviews });
+    if (holder) {
+      took = true;
+      const [deleted] = await tx.delete(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, holder.clientId)).returning({ kid: oauthAppLinkPreviews.cardEncryptionKid });
+      // No endpoint left: nothing for Approve update to re-allow (RFC 076 §17).
+      await announcePermissionUpdatesForApp(tx, holder.clientId);
+      await auditLinkPreviewChange(tx, holder, "taken_over", { correlationId });
+      // Its card encryption key (RFC 086 §5.2) went with the registration.
+      if (deleted?.kid) {
+        await auditCardEncryptionKeyRemoved(tx, { client: { id: holder.clientId, clientId: holder.clientKey, serverId: holder.serverId }, kid: deleted.kid, reason: "taken_over", byApp: false, correlationId });
+      }
+    }
+    for (const holder of await removeAdditionalOrigin(tx, origin, { exceptClientId: client.id })) {
+      took = true;
+      await auditLinkPreviewChange(tx, holder, "origin_taken_over", { correlationId, metadata: { origin } });
+    }
   }
-  return correlationId;
+  return took ? correlationId : null;
+}
+
+/**
+ * Removes `origin` from the additional origins of every registration that
+ * lists it (but `exceptClientId`'s), keeping their revision. Returns those Apps.
+ */
+async function removeAdditionalOrigin(tx: DatabaseExecutor, origin: string, options: { exceptClientId?: string; clientId?: string }) {
+  const removed = await tx.update(oauthAppLinkPreviews)
+    .set({ additionalOrigins: sql`array_remove(${oauthAppLinkPreviews.additionalOrigins}, ${origin}::text)`, updatedAt: currentDate() })
+    .where(and(
+      sql`${oauthAppLinkPreviews.additionalOrigins} @> ARRAY[${origin}::text]`,
+      options.exceptClientId ? ne(oauthAppLinkPreviews.clientId, options.exceptClientId) : undefined,
+      options.clientId ? eq(oauthAppLinkPreviews.clientId, options.clientId) : undefined,
+    ))
+    .returning({ clientId: oauthAppLinkPreviews.clientId });
+  if (!removed.length) return [];
+  return tx.select({ clientId: oauthClients.id, serverId: oauthClients.serverId, clientKey: oauthClients.clientId })
+    .from(oauthClients).where(inArray(oauthClients.id, removed.map((row) => row.clientId)));
+}
+
+/** An `app.updated` audit of a change Raft made to an App's registration (not the App's own request). Never names an origin of another App. */
+async function auditLinkPreviewChange(
+  tx: DatabaseExecutor,
+  app: { clientId: string; serverId: string; clientKey: string },
+  linkPreview: "taken_over" | "origin_taken_over" | "origin_removed",
+  options: { correlationId?: string; metadata?: Record<string, string> } = {},
+) {
+  await recordIntegrationAuditEvent({ serverId: app.serverId, clientId: app.clientId, eventType: "app.updated", outcome: "success", source: "api",
+    actor: { type: "system" }, target: { type: "app", id: app.clientId }, correlationId: options.correlationId ?? null,
+    metadata: { changedFields: ["linkPreview"], clientKey: app.clientKey, linkPreview, ...options.metadata } }, tx);
 }
 
 /** The WHATWG serialization (`new URL(x).href`): default port dropped, host lowercased. */
@@ -241,6 +308,11 @@ function canonicalUrl(url: string | null): string | null {
 /** Both lists are stored sorted and without duplicates. */
 function samePreviewVersions(a: readonly AppLinkPreviewVersion[], b: readonly AppLinkPreviewVersion[]): boolean {
   return a.length === b.length && a.every((version, i) => version === b[i]);
+}
+
+/** Additional origins are stored sorted and without duplicates. */
+function sameOrigins(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((origin, i) => origin === b[i]);
 }
 
 /** Path lists compare as sets: matching does not depend on their order. */
@@ -316,6 +388,10 @@ export async function getActionEndpointState(clientId: string, serverId: string)
     appType: row.appType,
     official: await isApprovedOfficialAppClient(clientId),
     origin: row.preview.origin,
+    /** The registration's other origins (sorted), whose links it previews too. */
+    additionalOrigins: row.preview.additionalOrigins,
+    /** The paths under `origin` the App previews, as it registered them (read-only: the App's registration sets them). */
+    paths: row.preview.paths,
     live: row.preview.actionEndpoint,
     pending: row.preview.pendingActionEndpoint,
     requestedAt: row.preview.pendingActionEndpointRequestedAt,
@@ -599,10 +675,11 @@ async function recordCardButtonsAudit(
  * outstanding card handles and pending action status) and audit. Consent and
  * grants are untouched. Already suspended: writes nothing and returns false.
  * `provenBefore`: the proof time the failed check saw; a newer successful
- * proof (a re-registration, say) wins over it.
+ * proof (a re-registration, say) wins over it. `failedOrigin`: the origin whose
+ * proof failed, recorded (`proof_failed_origin`) and named in the audit.
  */
-export async function suspendAppLinkPreview(clientId: string, reason: AppLinkPreviewSuspendReason, options: { provenBefore?: Date } = {}): Promise<boolean> {
-  return changeSuspension(clientId, reason, options.provenBefore);
+export async function suspendAppLinkPreview(clientId: string, reason: AppLinkPreviewSuspendReason, options: { provenBefore?: Date; failedOrigin?: string } = {}): Promise<boolean> {
+  return changeSuspension(clientId, reason, options);
 }
 
 /** Lifts a suspension the same way (new revision, audit). Not suspended: writes nothing and returns false. */
@@ -610,7 +687,8 @@ export async function resumeAppLinkPreview(clientId: string): Promise<boolean> {
   return changeSuspension(clientId, null);
 }
 
-async function changeSuspension(clientId: string, reason: AppLinkPreviewSuspendReason | null, provenBefore?: Date): Promise<boolean> {
+async function changeSuspension(clientId: string, reason: AppLinkPreviewSuspendReason | null, options: { provenBefore?: Date; failedOrigin?: string } = {}): Promise<boolean> {
+  const { provenBefore, failedOrigin } = options;
   return getDb().transaction(async (tx) => {
     const [row] = await tx.select({
       suspendedAt: oauthAppLinkPreviews.suspendedAt, suspendedReason: oauthAppLinkPreviews.suspendedReason, verifiedAt: oauthAppLinkPreviews.verifiedAt,
@@ -623,45 +701,100 @@ async function changeSuspension(clientId: string, reason: AppLinkPreviewSuspendR
     if (reason && provenBefore && row.verifiedAt.getTime() > provenBefore.getTime()) return false;
     await tx.update(oauthAppLinkPreviews).set({
       suspendedAt: reason ? currentDate() : null, suspendedReason: reason, revision: randomUUID() as AppLinkPreviewRevision, updatedAt: currentDate(),
+      proofFailedOrigin: failedOrigin ?? sql`${oauthAppLinkPreviews.proofFailedOrigin}`,
     }).where(eq(oauthAppLinkPreviews.clientId, clientId));
     await recordIntegrationAuditEvent({ serverId: row.serverId, clientId, eventType: "app.updated", outcome: "success", source: "system",
       actor: { type: "system" }, target: { type: "app", id: clientId },
-      metadata: { changedFields: ["linkPreview"], clientKey: row.clientKey, linkPreview: reason ? "suspended" : "resumed", reason: reason ?? row.suspendedReason } }, tx);
+      metadata: { changedFields: ["linkPreview"], clientKey: row.clientKey, linkPreview: reason ? "suspended" : "resumed", reason: reason ?? row.suspendedReason,
+        ...(failedOrigin ? { origin: failedOrigin } : {}) } }, tx);
     return true;
+  });
+}
+
+/**
+ * Removes one of the App's additional origins whose proof says it is no
+ * longer the App's (`proof_mismatch`), or that another registration holds as
+ * its `origin` (`origin_elsewhere`: that one wins). The revision stays; audited
+ * `origin_removed`, naming the App's own origin. Only while the list still has it.
+ */
+async function dropAdditionalOrigin(clientId: string, origin: string, reason: "proof_mismatch" | "origin_elsewhere"): Promise<void> {
+  await getDb().transaction(async (tx) => {
+    for (const app of await removeAdditionalOrigin(tx, origin, { clientId })) {
+      await auditLinkPreviewChange(tx, app, "origin_removed", { metadata: { reason, origin } });
+    }
   });
 }
 
 export type AppLinkPreviewRecheck = { proof: OriginProof; suspensionChanged: boolean };
 
 /**
- * Rechecks one registration's domain proof. Only the caller that claims the
- * row (advances last_checked_at, at most once per RETRY across instances)
- * fetches; others get null. match: refresh verified_at and lift a suspension.
- * mismatch: suspend now. unavailable: keep serving until HARD_TTL, then suspend.
+ * Rechecks one registration's domain proof, every origin of it. Only the
+ * caller that claims the row (advances last_checked_at, at most once per
+ * RETRY across instances) fetches; others get null.
+ * - An additional origin another registration holds as its `origin` is
+ *   dropped first, unfetched: that registration wins (a row an older replica
+ *   wrote during a deploy, or a bug; matching already ignores it).
+ * - An additional origin whose file names another App is dropped (Tenny,
+ *   #proj-apps:#159): the rest keep serving.
+ * - The primary origin naming another App: suspend now (`proof_mismatch`).
+ * - Otherwise any origin with no usable reply: keep serving until HARD_TTL,
+ *   then suspend (`proof_unavailable`); the first such origin is recorded
+ *   (`proof_failed_origin`) for the App's readback.
+ * - Every origin left matches: refresh verified_at, clear the failed origin
+ *   and lift a suspension.
  */
 export async function recheckAppLinkPreview(clientId: string): Promise<AppLinkPreviewRecheck | null> {
   const now = currentDate();
   const [claimed] = await getDb().update(oauthAppLinkPreviews).set({ lastCheckedAt: now })
     .where(and(eq(oauthAppLinkPreviews.clientId, clientId), or(isNull(oauthAppLinkPreviews.lastCheckedAt),
       lt(oauthAppLinkPreviews.lastCheckedAt, new Date(now.getTime() - LINK_PREVIEW_PROOF_RETRY_MS)))))
-    .returning({ origin: oauthAppLinkPreviews.origin, verifiedAt: oauthAppLinkPreviews.verifiedAt });
+    .returning({ origin: oauthAppLinkPreviews.origin, additionalOrigins: oauthAppLinkPreviews.additionalOrigins, verifiedAt: oauthAppLinkPreviews.verifiedAt });
   if (!claimed) return null;
-  const [app] = await getDb().select({ id: oauthClients.id, clientId: oauthClients.clientId }).from(oauthClients).where(eq(oauthClients.id, clientId));
+  const [app] = await getDb().select({ id: oauthClients.id, clientId: oauthClients.clientId, serverId: oauthClients.serverId }).from(oauthClients).where(eq(oauthClients.id, clientId));
   if (!app) return null;
-  const result = await proveOrigin(claimed.origin, app);
-  const proof = result.proof;
-  if (result.proof === "match") {
-    // Only the origin that was fetched counts as proven.
-    const [proven] = await getDb().update(oauthAppLinkPreviews).set({ verifiedAt: currentDate(), provedClientKey: result.provedClientKey })
-      .where(and(eq(oauthAppLinkPreviews.clientId, clientId), eq(oauthAppLinkPreviews.origin, claimed.origin)))
+  const elsewhere = await originsHeldAsPrimary(claimed.additionalOrigins);
+  for (const origin of elsewhere) await dropAdditionalOrigin(clientId, origin, "origin_elsewhere");
+  const additional = claimed.additionalOrigins.filter((origin) => !elsewhere.has(origin));
+  // fanout-ok: at most four origins (`origin` and up to three additional ones), each one proof fetch and one key read.
+  const [primary, ...others] = await Promise.all([claimed.origin, ...additional].map((origin) => proveOrigin(origin, app)));
+  for (const [i, origin] of additional.entries()) if (others[i]!.proof === "mismatch") await dropAdditionalOrigin(clientId, origin, "proof_mismatch");
+  const kept = additional.filter((_, i) => others[i]!.proof !== "mismatch");
+  if (primary!.proof === "mismatch") {
+    return { proof: "mismatch", suspensionChanged: await suspendAppLinkPreview(clientId, "proof_mismatch", { provenBefore: claimed.verifiedAt, failedOrigin: claimed.origin }) };
+  }
+  const unavailable = primary!.proof === "unavailable" ? claimed.origin : additional.find((_, i) => others[i]!.proof === "unavailable");
+  if (primary!.proof === "match" && unavailable === undefined) {
+    // Only the origins that were fetched count as proven: a registration
+    // changed meanwhile to another origin, or to an additional one not
+    // fetched here, waits for its own proof.
+    const [proven] = await getDb().update(oauthAppLinkPreviews).set({ verifiedAt: currentDate(), provedClientKey: primary!.provedClientKey, proofFailedOrigin: null })
+      .where(and(eq(oauthAppLinkPreviews.clientId, clientId), eq(oauthAppLinkPreviews.origin, claimed.origin), containedIn(oauthAppLinkPreviews.additionalOrigins, kept)))
       .returning({ suspendedAt: oauthAppLinkPreviews.suspendedAt });
-    return { proof, suspensionChanged: proven?.suspendedAt ? await resumeAppLinkPreview(clientId) : false };
+    return { proof: "match", suspensionChanged: proven?.suspendedAt ? await resumeAppLinkPreview(clientId) : false };
   }
-  if (proof === "mismatch") return { proof, suspensionChanged: await suspendAppLinkPreview(clientId, "proof_mismatch", { provenBefore: claimed.verifiedAt }) };
+  const failedOrigin = unavailable ?? claimed.origin;
   if (!provenWithin(claimed.verifiedAt, LINK_PREVIEW_PROOF_HARD_TTL_MS, now)) {
-    return { proof, suspensionChanged: await suspendAppLinkPreview(clientId, "proof_unavailable", { provenBefore: claimed.verifiedAt }) };
+    return { proof: "unavailable", suspensionChanged: await suspendAppLinkPreview(clientId, "proof_unavailable", { provenBefore: claimed.verifiedAt, failedOrigin }) };
   }
-  return { proof, suspensionChanged: false };
+  // Still serving: the App's readback names the origin to fix or remove.
+  await getDb().update(oauthAppLinkPreviews).set({ proofFailedOrigin: failedOrigin })
+    .where(and(eq(oauthAppLinkPreviews.clientId, clientId), eq(oauthAppLinkPreviews.verifiedAt, claimed.verifiedAt)));
+  return { proof: "unavailable", suspensionChanged: false };
+}
+
+/** Which of these origins some registration holds as its `origin`. */
+async function originsHeldAsPrimary(origins: readonly string[]): Promise<Set<string>> {
+  if (!origins.length) return new Set();
+  const rows = await getDb().select({ origin: oauthAppLinkPreviews.origin }).from(oauthAppLinkPreviews).where(inArray(oauthAppLinkPreviews.origin, [...origins]));
+  return new Set(rows.map((row) => row.origin));
+}
+
+/** `column <@ origins`: every element of the text[] column is one of `origins`. */
+function containedIn(column: AnyColumn, origins: readonly string[]) {
+  return sql`${column} <@ ${textArray(origins)}`;
+}
+function textArray(values: readonly string[]) {
+  return values.length ? sql`ARRAY[${sql.join(values.map((value) => sql`${value}`), sql`, `)}]::text[]` : sql`'{}'::text[]`;
 }
 
 /**
@@ -816,6 +949,7 @@ export type RegisteredApp = {
 type OAuthClientRow = typeof oauthClients.$inferSelect;
 
 export async function registeredApps(serverId: string, userId: string, origins: string[]): Promise<RegisteredApp[]> {
+  if (!origins.length) return [];
   const rows = await getDb().select({
     config: oauthAppLinkPreviews,
     app: { id: oauthClients.id, name: oauthClients.name, key: oauthClients.clientId, icon: oauthClients.logoUrl, allowedScopes: oauthClients.allowedScopes,
@@ -839,7 +973,16 @@ export async function registeredApps(serverId: string, userId: string, origins: 
       eq(oauthLinkPreviewDeclines.clientId, oauthClients.id)))
     .leftJoin(accountDeclines, and(eq(oauthClients.loginMode, "account"), eq(accountDeclines.userId, userId), isNull(accountDeclines.serverId),
       eq(accountDeclines.clientId, oauthClients.id)))
-    .where(and(inArray(oauthAppLinkPreviews.origin, origins), isNull(oauthAppLinkPreviews.suspendedAt), notGuestOfAccountModeApp()));
+    .where(and(
+      or(inArray(oauthAppLinkPreviews.origin, origins), sql`${oauthAppLinkPreviews.additionalOrigins} && ${textArray(origins)}`),
+      isNull(oauthAppLinkPreviews.suspendedAt), notGuestOfAccountModeApp(),
+    ));
+  // An origin held as one registration's `origin` and another's additional
+  // origin (a row an older replica wrote during a deploy, or a bug) is the
+  // first one's (Tenny, #proj-apps:#159): never a coin flip between the two.
+  // The recheck drops it from the list; until then matching ignores it.
+  const elsewhere = await originsHeldAsPrimary(rows.flatMap((row) => row.config.additionalOrigins.filter((origin) => origins.includes(origin))));
+  if (elsewhere.size) for (const row of rows) row.config = { ...row.config, additionalOrigins: row.config.additionalOrigins.filter((origin) => !elsewhere.has(origin)) };
   const allowed = rows.filter((row) => validateOAuthScopesForClient(LINK_PREVIEW_SCOPES, { clientId: row.app.key, allowedScopes: row.app.allowedScopes }).allowed);
   // Global + per-App kill switch gate, evaluated through one function with the
   // global flag memoized once per call across all account-mode Apps.
@@ -955,16 +1098,18 @@ export async function resolveAppLinkPreviews(input: { serverId: string; userId: 
       const requestId = randomUUID();
       const assertion = signAppLinkPreviewAssertion({ issuer: oidcIssuer(undefined, entry.serverSlug), clientKey: linkPreviewAudienceKey(entry),
         userId: input.userId, serverId: input.serverId, serverRole: entry.serverRole, installationId: entry.installationId, url, requestId, now: currentDate() });
-      const result = await withCallbackSlot(input.userId, () => http(entry.config.endpoint, JSON.stringify({ version: 1, url, request_id: requestId }), assertion, { response: "preview" }));
+      const result = await withCallbackSlot(input.userId, () => http(entry.config.endpoint, JSON.stringify({ version: 1, url, request_id: requestId }), assertion,
+        { response: "preview", context: { appId: entry.config.clientId, serverId: input.serverId } }));
       // The App's object_ref is taken out before the strict schema reads the answer.
       const { answer, objectRef } = takeLinkCardObjectRef(result);
       const parsed = appLinkPreviewResponseSchema.safeParse(answer);
       if (!parsed.success) return null;
       // A slow callback must not revive disabled/uninstalled/revoked/declined
       // authority or return an old message's preview after an edit/delete/access change.
-      const current = await candidates(input.serverId, input.userId, [entry.config.origin]);
+      // Matched again by the link: an additional origin removed meanwhile keeps the revision.
+      const current = await candidates(input.serverId, input.userId, [new URL(url).origin]);
       if (!current.some((v) => v.app.id === entry.app.id && v.installationId === entry.installationId && v.config.revision === entry.config.revision
-        && provenWithin(v.config.verifiedAt, LINK_PREVIEW_PROOF_HARD_TTL_MS, currentDate()))
+        && matchesAppPreview(url, v.config) && provenWithin(v.config.verifiedAt, LINK_PREVIEW_PROOF_HARD_TTL_MS, currentDate()))
         || !await input.stillVisible()) return null;
       return { preview: { ...parsed.data, url, appName: entry.app.name }, icon: entry.app.icon, objectKey: objectRef ? linkCardObjectKeySha256(entry.app.id, objectRef) : null };
     } catch { return null; } // Never log callback URL, assertion, body or private response.

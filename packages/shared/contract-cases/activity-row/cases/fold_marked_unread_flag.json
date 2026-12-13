@@ -1,0 +1,64 @@
+{
+  "formatVersion": 1,
+  "id": "fold_marked_unread_flag",
+  "rule": "read_state_fold",
+  "title": "A read state marked unread folds to a Mark as Unread alone",
+  "why": "Marked unread with nothing countable: the read seq becomes the ceiling, and no read is applied.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 1,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "readState",
+      "readStateVersion": 1,
+      "maxReadSeq": "101"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 2,
+      "maxReadSeq": "101",
+      "markedUnread": true
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "101",
+        "mentionOnly": false
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "events": [
+        "markUnread"
+      ],
+      "row": {
+        "readSeq": null,
+        "readSeqCeiling": "101"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 1
+    }
+  }
+}

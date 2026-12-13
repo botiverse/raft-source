@@ -7,7 +7,8 @@ import { eq } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { computerPairings, deviceAuthorizations, integrationAuditEvents, serverMembers, users } from "../db/schema";
+import { computerPairings, deviceAuthorizations, integrationAuditEvents, machines, serverMembers, users } from "../db/schema";
+import { attachComputer } from "../services/computerCredentialService";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
 import { __resetLatestComputerVersionForTest } from "../services/computerVersionService";
 import { claimComputerPairing, COMPUTER_PAIRING_MAX_LIFETIME_MS, COMPUTER_PAIRING_MIN_COMPUTER_VERSION, hashComputerPairingId, MAX_ACTIVE_COMPUTER_PAIRINGS } from "../services/computerPairingService";
@@ -416,6 +417,138 @@ test("authorize links only a pairing for the server it names, a computer grant, 
 
     const migrate = await post(app, "/api/auth/device/authorize", { clientName: "raft-computer", grant: { kind: "computer_migrate" }, pairingId: pairing.pairingId, serverSlug: serverA.slug });
     assert.deepEqual([migrate.status, migrate.body.paired], [201, true], "computer_migrate pairs too");
+  });
+});
+
+// #171: the command run on a machine already attached to the pairing's
+// server. Its own Computer key reports it; the machine is the key's.
+const reportAttached = (app: TestApp, apiKey: string, body: unknown) => post(app, "/internal/computer/pairings/already-attached", body, apiKey);
+
+async function attachedComputer(userId: string, serverSlug: string, name: string) {
+  const attached = await attachComputer({ userId, serverSlug, name });
+  assert.ok(attached.ok, JSON.stringify(attached));
+  const [machine] = await getDb().select({ name: machines.name }).from(machines).where(eq(machines.id, attached.machineId));
+  return { apiKey: attached.apiKey, machineId: attached.machineId, serverId: attached.serverId, name: machine!.name };
+}
+
+test("already attached (#171): the machine's own key ends the pairing as already_attached, the window reads its name, and nothing is approvable", async () => {
+  await withApp(async (app, { emitted, sink }) => {
+    const owner = await seedUser();
+    const server = await createServer("Acme", `acme-${randomUUID()}`, owner.id);
+    const computer = await attachedComputer(owner.id, server.slug, "mac-mini");
+    const pairing = await createPairing(app, owner.bearer, server.id);
+
+    // A machineId or serverId in the body is never read: the key says which machine.
+    const reported = await reportAttached(app, computer.apiKey, { pairingId: pairing.pairingId, machineId: randomUUID(), serverId: randomUUID() });
+    assert.deepEqual([reported.status, reported.body], [200, { recorded: true }]);
+    assert.deepEqual(emitted.map((e) => [e.room, e.event, e.payload]), [
+      [`user:${owner.id}`, "computer_pairing:already_attached", { pairingRef: pairing.pairingRef }],
+    ]);
+    const row = await pairingRow(pairing.pairingRef);
+    assert.equal(row.alreadyAttachedMachineId, computer.machineId);
+    assert.ok(row.alreadyAttachedAt);
+    assert.equal(row.linkedDeviceAuthorizationId, null);
+    assert.equal(row.consumedAt, null);
+
+    const read = await status(app, owner.bearer, pairing.pairingId);
+    assert.equal(read.status, 200);
+    assert.equal(read.body.state, "already_attached");
+    assert.deepEqual(read.body.machine, { id: computer.machineId, name: computer.name });
+    assert.equal("request" in read.body, false);
+
+    // Ended: nothing to approve or renew; closing the window leaves it as it ended.
+    const refused = await post(app, "/api/computer-pairings/approve", { pairingId: pairing.pairingId, approvalTicket: "x" }, owner.bearer);
+    assert.deepEqual([refused.status, refused.body.code], [409, "computer_pairing_ended"]);
+    assert.equal((await post(app, "/api/computer-pairings/renew", { pairingId: pairing.pairingId }, owner.bearer)).status, 409);
+    assert.equal((await post(app, "/api/computer-pairings/cancel", { pairingId: pairing.pairingId }, owner.bearer)).status, 200);
+    assert.equal((await status(app, owner.bearer, pairing.pairingId)).body.state, "already_attached");
+
+    // The same machine again (setup run twice): still recorded, no new event.
+    assert.deepEqual((await reportAttached(app, computer.apiKey, { pairingId: pairing.pairingId })).body, { recorded: true });
+    assert.equal(emitted.length, 1);
+
+    // A device login that brings the id afterwards: a second machine used it, so it is voided.
+    const login = await authorize(app, { pairingId: pairing.pairingId, serverSlug: server.slug });
+    assert.equal(login.paired, false);
+    assert.equal((await status(app, owner.bearer, pairing.pairingId)).body.state, "conflict");
+    assert.equal((await approveByCode(app, owner.bearer, login.userCode, server.id)).status, 200, "the code still works");
+
+    // Hash-only: the raw id is in no span.
+    const spans = JSON.stringify(sink.getAllSpans());
+    assert.ok(spans.includes("computer_pairing.already_attached"), "the report is traced");
+    assert.ok(!spans.includes(pairing.pairingId), "never the raw id");
+  });
+});
+
+test("already attached (#171): another server's Computer, a person's session, an ended or unknown pairing record nothing", async () => {
+  await withApp(async (app, { emitted }) => {
+    const owner = await seedUser();
+    const server = await createServer("Acme", `acme-${randomUUID()}`, owner.id);
+    const other = await createServer("Other", `other-${randomUUID()}`, owner.id);
+    const elsewhere = await attachedComputer(owner.id, other.slug, "elsewhere");
+    const here = await attachedComputer(owner.id, server.slug, "here");
+    const pairing = await createPairing(app, owner.bearer, server.id);
+
+    // A Computer of another server: ignored, the pairing still waits.
+    assert.deepEqual((await reportAttached(app, elsewhere.apiKey, { pairingId: pairing.pairingId })).body, { recorded: false });
+    // Malformed and unknown ids.
+    assert.deepEqual((await reportAttached(app, here.apiKey, { pairingId: "nope" })).body, { recorded: false });
+    assert.deepEqual((await reportAttached(app, here.apiKey, { pairingId: randomBytes(32).toString("base64url") })).body, { recorded: false });
+    // A person's sign-in is not a Computer key.
+    const person = await reportAttached(app, owner.bearer, { pairingId: pairing.pairingId });
+    assert.ok(person.status === 401 || person.status === 403, JSON.stringify(person));
+    assert.equal((await status(app, owner.bearer, pairing.pairingId)).body.state, "waiting");
+    assert.equal(emitted.length, 0);
+
+    // Expired and cancelled pairings: nothing recorded.
+    const expired = await createPairing(app, owner.bearer, server.id);
+    await getDb().update(computerPairings).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(computerPairings.id, expired.pairingRef));
+    const cancelled = await createPairing(app, owner.bearer, server.id);
+    await post(app, "/api/computer-pairings/cancel", { pairingId: cancelled.pairingId }, owner.bearer);
+    for (const ended of [expired, cancelled]) {
+      assert.deepEqual((await reportAttached(app, here.apiKey, { pairingId: ended.pairingId })).body, { recorded: false });
+      assert.equal((await pairingRow(ended.pairingRef)).alreadyAttachedAt, null);
+    }
+    assert.equal(emitted.length, 0);
+  });
+});
+
+test("already attached (#171): a pairing a request already linked, or another machine reported, is voided as a conflict", async () => {
+  await withApp(async (app, { emitted }) => {
+    const owner = await seedUser();
+    const server = await createServer("Acme", `acme-${randomUUID()}`, owner.id);
+    const first = await attachedComputer(owner.id, server.slug, "first");
+    const second = await attachedComputer(owner.id, server.slug, "second");
+
+    // A request linked first, then an attached machine reports: two machines used the id.
+    const linked = await createPairing(app, owner.bearer, server.id);
+    const login = await authorize(app, { pairingId: linked.pairingId, serverSlug: server.slug });
+    assert.equal(login.paired, true);
+    assert.deepEqual((await reportAttached(app, first.apiKey, { pairingId: linked.pairingId })).body, { recorded: false });
+    assert.equal((await status(app, owner.bearer, linked.pairingId)).body.state, "conflict");
+    assert.equal((await pairingRow(linked.pairingRef)).alreadyAttachedAt, null);
+
+    // One machine reported, then another: voided too.
+    const reported = await createPairing(app, owner.bearer, server.id);
+    assert.deepEqual((await reportAttached(app, first.apiKey, { pairingId: reported.pairingId })).body, { recorded: true });
+    assert.deepEqual((await reportAttached(app, second.apiKey, { pairingId: reported.pairingId })).body, { recorded: false });
+    assert.equal((await status(app, owner.bearer, reported.pairingId)).body.state, "conflict");
+
+    assert.deepEqual(emitted.map((e) => [e.event, e.payload]), [
+      ["computer_pairing:requested", { pairingRef: linked.pairingRef }],
+      ["computer_pairing:voided", { pairingRef: linked.pairingRef, reason: "conflict" }],
+      ["computer_pairing:already_attached", { pairingRef: reported.pairingRef }],
+      ["computer_pairing:voided", { pairingRef: reported.pairingRef, reason: "conflict" }],
+    ]);
+
+    // A linked request already approved on the device page: the pairing ended
+    // as approved, and a later report leaves it so.
+    const resolved = await createPairing(app, owner.bearer, server.id);
+    const resolvedLogin = await authorize(app, { pairingId: resolved.pairingId, serverSlug: server.slug });
+    assert.equal((await approveByCode(app, owner.bearer, resolvedLogin.userCode, server.id)).status, 200);
+    assert.deepEqual((await reportAttached(app, first.apiKey, { pairingId: resolved.pairingId })).body, { recorded: false });
+    assert.equal((await status(app, owner.bearer, resolved.pairingId)).body.state, "approved");
+    assert.equal((await pairingRow(resolved.pairingRef)).voidedAt, null);
   });
 });
 

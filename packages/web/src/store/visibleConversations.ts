@@ -9,7 +9,8 @@ import { isShownReadIn, threadConversationsOnScreenIn } from "./threadUnreadLoca
  * Which thread-like conversations are in front of the person, and what a live
  * reply in one does to its unread (#triage:#157). Every place outside the
  * thread store that counts a live reply asks here, so they agree: "if I can
- * see it, it's read". Includes focused companion object-window thread panels (#377).
+ * see it, it's read". Includes focused companion object-window thread panels (#377)
+ * and the task tabs on screen (shownTaskConversations, through threadUnreadLocal).
  */
 export function threadConversationsOnScreen(): string[] {
   const base = threadConversationsOnScreenIn(useThreadStore.getState());

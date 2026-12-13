@@ -8,7 +8,7 @@
 
 import type { Server as SocketServer } from "socket.io";
 import { RAFT_HINTS, type AgentApiChannelMemberRoleBody, type AgentApiChannelMemberRoleResponse } from "@botiverse/raft-shared";
-import type { RefusalInput, RefusalStatus } from "../lib/refusal";
+import { oneLineValue, type RefusalInput, type RefusalStatus } from "../lib/refusal";
 import { actorHasChannelCapability } from "../lib/channelActorPermissions";
 import * as agentService from "../services/agentService";
 import * as channelService from "../services/channelService";
@@ -39,7 +39,9 @@ async function resolveMember(serverId: string, request: MemberRequest): Promise<
 }
 
 /** The web route's refusal for the same error: its status, code and sentence, and a next step for an agent. */
-function roleMutationRefusal(err: channelService.ChannelMembershipRoleMutationError, channelTarget: string, joint: boolean): { status: RefusalStatus; refusal: RefusalInput } {
+export function roleMutationRefusal(err: channelService.ChannelMembershipRoleMutationError, target: string, joint: boolean): { status: RefusalStatus; refusal: RefusalInput } {
+  // The channel is named in next steps, which are sent as they are composed.
+  const channelTarget = oneLineValue(target);
   // On a joint channel only the host server's owners and admins change roles.
   const whoChanges = joint ? `an owner or admin of the host server of ${channelTarget}` : null;
   const sameAsWeb = { code: err.code, error: err.message };

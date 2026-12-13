@@ -13,6 +13,7 @@ import {
   externalAppRegistrations,
   messages,
   oauthAccessRequests,
+  oauthAppLinkPreviews,
   oauthAppTextRevisions,
   oauthClientInstalls,
   oauthClientMaintainers,
@@ -324,6 +325,48 @@ test("agent-api integration login uses service-aware defaults and closes invalid
   assert.equal(rejectedClosed?.attrs?.app_type, "server_local");
   assert.equal(rejectedClosed?.attrs?.requested_scope_count, 1);
   assert.equal(rejectedClosed?.attrs?.default_scopes_used, false);
+});
+
+test("agent login refuses a resource-bound scope, alone or with sign-in scopes, on both login routes, before storing a request", async ({ app }) => {
+  // dm:@Edgar:#4: an agent's own login carried agent:notification:write, which
+  // only failed later, at the App's handoff exchange (resource is required).
+  const fixture = await seedAuthFixture();
+  const { client } = await createOAuthClient({
+    serverId: fixture.serverId,
+    createdByUserId: fixture.ownerId,
+    clientId: "notify-scope-demo",
+    name: "Notify Scope Demo",
+    allowedScopes: ["openid", "profile", "identity", "agent:notification:write"],
+  });
+  const sentence = "agent:notification:write isn't a sign-in scope: the app requests it itself, with its resource, so log in without it.";
+  const routes = [
+    { url: `${app.baseUrl}/internal/agent-api/integrations/login`, key: fixture.agentApiKey },
+    { url: `${app.baseUrl}/internal/agent/${fixture.agentId}/integrations/login`, key: fixture.machineApiKey },
+  ];
+  for (const scopes of [["identity", "openid", "profile", "agent:notification:write"], ["agent:notification:write"]]) {
+    for (const route of routes) {
+      const refused = await fetch(route.url, {
+        method: "POST",
+        headers: jsonHeaders(route.key),
+        body: JSON.stringify({ service: client.clientId, scopes }),
+      });
+      const text = await refused.text();
+      assert.equal(refused.status, 400, `${route.url} ${scopes.join(" ")}: ${text}`);
+      const body = JSON.parse(text) as { error?: string; code?: string };
+      assert.equal(body.code, "INTEGRATION_LOGIN_RESOURCE_SCOPE");
+      assert.equal(body.error, sentence);
+    }
+  }
+  assert.equal((await getDb().select().from(oauthAccessRequests)
+    .where(eq(oauthAccessRequests.clientId, client.id))).length, 0, "a refused login stores no request");
+
+  const signIn = await fetch(routes[0]!.url, {
+    method: "POST",
+    headers: jsonHeaders(fixture.agentApiKey),
+    body: JSON.stringify({ service: client.clientId, scopes: ["identity", "openid", "profile"] }),
+  });
+  assert.equal(signIn.status, 200);
+  assert.equal((await signIn.json() as { status?: string }).status, "logged_in");
 });
 
 test("agent-api inventory and login fail closed for retired built-in rows", async ({ app }) => {
@@ -929,6 +972,52 @@ test("agent-api integration app prepare requires unsafe override for private IPv
   assert.equal(override.status, 201, overrideText);
 });
 
+test("agent-api app update: the unsafe demo URL override is refused on a deployed server and kept for development", async ({ app }) => {
+  const fixture = await seedAuthFixture();
+  const { client } = await createOAuthClient({
+    serverId: fixture.serverId,
+    createdByUserId: fixture.ownerId,
+    clientId: "demo-override-update",
+    name: "Demo Override Update",
+    returnUrl: "https://demo-override.example.test/callback",
+  });
+  await getDb().insert(oauthClientMaintainers).values({
+    clientId: client.id,
+    principalType: "agent",
+    agentId: fixture.agentId,
+    role: "owner",
+    assignedByType: "system",
+  });
+  const update = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/internal/agent-api/integrations/app/update`, {
+    method: "POST",
+    headers: jsonHeaders(fixture.agentApiKey),
+    body: JSON.stringify({ clientKey: "demo-override-update", ...body }),
+  });
+  const storedManifestUrl = async () => (await getDb().select({ url: oauthClients.agentManifestUrl })
+    .from(oauthClients).where(eq(oauthClients.id, client.id)))[0]?.url ?? null;
+
+  const previousNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "production";
+  try {
+    const refused = await update({ agentManifestUrl: "https://127.0.0.1:8443/manifest.json", unsafeDemoUrlOverride: true });
+    assert.equal(refused.status, 403, await refused.clone().text());
+    assert.equal(((await refused.json()) as { errorCode?: string }).errorCode, "unsafe_demo_url_override_not_allowed");
+    assert.equal(await storedManifestUrl(), null, "a refused update writes nothing");
+    // Without the override the demo-host check still answers as before; a public URL is unaffected.
+    const withoutOverride = await update({ agentManifestUrl: "https://127.0.0.1:8443/manifest.json" });
+    assert.equal(withoutOverride.status, 400, await withoutOverride.clone().text());
+    assert.match(await withoutOverride.text(), /unsafeDemoUrlOverride/);
+    const publicUrl = await update({ agentManifestUrl: "https://demo-override.example.test/manifest.json" });
+    assert.equal(publicUrl.status, 200, await publicUrl.clone().text());
+  } finally {
+    process.env.NODE_ENV = previousNodeEnv;
+  }
+
+  const allowed = await update({ agentManifestUrl: "https://127.0.0.1:8443/manifest.json", unsafeDemoUrlOverride: true });
+  assert.equal(allowed.status, 200, await allowed.clone().text());
+  assert.equal(await storedManifestUrl(), "https://127.0.0.1:8443/manifest.json");
+});
+
 test("agent-api integration app prepare rejects invalid scopes and categories before creating a card", async ({ app }) => {
   const fixture = await seedAuthFixture();
   const prepare = (body: Record<string, unknown>) => fetch(
@@ -1517,7 +1606,7 @@ test("agent-api integration app prepare register without a client key: the card 
   assert.equal(client?.appType, "server_local");
 });
 
-test("agent-api integrations discovery falls back to the service Raft well-known manifest URL", async ({ app }) => {
+test("agent-api integrations discovery falls back to the Raft well-known manifest URL on an origin the service proved, never its homepage's alone", async ({ app }) => {
   const fixture = await seedAuthFixture();
   const { client } = await createOAuthClient({
     serverId: fixture.serverId,
@@ -1528,7 +1617,8 @@ test("agent-api integrations discovery falls back to the service Raft well-known
     returnUrl: "https://callback.example.test/oauth/callback",
   });
 
-  const expectedManifestUrl = "https://manifest-demo.example.test/.well-known/raft-agent-manifest.json";
+  // The homepage's host was never proven (no sign-in returns there, no domain verification): the return URL's is.
+  const expectedManifestUrl = "https://callback.example.test/.well-known/raft-agent-manifest.json";
 
   const list = await fetch(`${app.baseUrl}/internal/agent-api/integrations`, {
     headers: jsonHeaders(fixture.agentApiKey),
@@ -1568,6 +1658,43 @@ test("agent-api integrations discovery falls back to the service Raft well-known
   assert.deepEqual(afterLoginBody.activeLogins?.map((login) => login.clientId), ["well-known-demo"]);
   assert.deepEqual(afterLoginBody.activeLogins?.map((login) => login.agentManifestUrl), [expectedManifestUrl]);
   assert.deepEqual(afterLoginBody.activeLogins?.map((login) => login.agentManifestUrlSource), ["well_known"]);
+});
+
+test("agent-api integrations discovery derives the manifest from a verified origin, and from no origin another App on the Server proved too", async ({ app }) => {
+  const fixture = await seedAuthFixture();
+  const suffix = randomUUID().slice(0, 8);
+  const verified = `https://verified-${suffix}.example.test`;
+  // Agent-only: no sign-in, a doc homepage on a shared host, and the domain it verified for link previews.
+  const { client } = await createOAuthClient({
+    serverId: fixture.serverId,
+    createdByUserId: fixture.ownerId,
+    clientId: `verified-${suffix}`,
+    name: "Verified Demo",
+    homepageUrl: "https://github.com/org/verified-demo",
+  });
+  await getDb().insert(oauthAppLinkPreviews).values({ clientId: client.id, origin: verified, endpoint: `${verified}/preview`, paths: ["/s"] });
+  const listed = async () => {
+    const list = await fetch(`${app.baseUrl}/internal/agent-api/integrations`, { headers: jsonHeaders(fixture.agentApiKey) });
+    assert.equal(list.status, 200);
+    const body = await list.json() as { services?: Array<{ id: string; agentManifestUrl: string | null; agentManifestUrlSource: string | null }> };
+    return body.services?.find((service) => service.id === client.id);
+  };
+
+  const before = await listed();
+  assert.equal(before?.agentManifestUrl, `${verified}/.well-known/raft-agent-manifest.json`, "not github.com's");
+  assert.equal(before?.agentManifestUrlSource, "well_known");
+
+  // Another App on the Server whose sign-in returns to that origin: it is nobody's here, so no manifest is derived from it.
+  await createOAuthClient({
+    serverId: fixture.serverId,
+    createdByUserId: fixture.ownerId,
+    clientId: `claimer-${suffix}`,
+    name: "Claimer Demo",
+    returnUrl: `${verified}/callback`,
+  });
+  const after = await listed();
+  assert.equal(after?.agentManifestUrl, null);
+  assert.equal(after?.agentManifestUrlSource, null);
 });
 
 // task #319 — `whenToUse`: agent-facing "when to use this app" hint.

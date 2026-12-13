@@ -62,3 +62,13 @@ test("a status without download progress keeps the plain ready copy", () => {
   assert.equal(message(notice({})), "The workspace is uploaded. hetzner is downloading it.");
   assert.equal(message(notice({ transferProgress: null })), "The workspace is uploaded. hetzner is downloading it.");
 });
+
+// #wg-agent-migration:#32 PLAN-twopass PR 6: while pass 1 runs the agent keeps
+// working, so the line says the workspace is copied ahead, not that the agent
+// is waited for (its drain deadline is the far end of the pass-1 budget).
+test("a two-pass move's pass 1 says the workspace is copied ahead while the agent keeps working", () => {
+  const passOne = notice({ state: "provisioning", sourceDrainUntil: new Date(Date.now() + 70 * 60_000).toISOString(), precopyCopyingAhead: true });
+  assert.equal(message(passOne), "The agent keeps working on laptop while its workspace is copied ahead to hetzner. It stops only briefly at the end, for the last changes.");
+  assert.equal(message(passOne, zhIntl.formatMessage), "Agent 仍在 laptop 上工作，工作区正在预先复制到 hetzner。之后 Agent 只需短暂停下，补传最后的变化。");
+  assert.match(message({ ...passOne, precopyCopyingAhead: false }), /^Waiting for the agent to finish its current work on laptop/);
+});

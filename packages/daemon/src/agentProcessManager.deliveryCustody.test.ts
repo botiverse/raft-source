@@ -42,7 +42,7 @@ class FakeChild extends EventEmitter {
   }
 }
 
-type Frame = { type: string; agentId?: string; seq?: number; deliveryId?: string; reason?: string; state?: string; untilMs?: number; nextTrialAtMs?: number };
+type Frame = { type: string; agentId?: string; launchId?: string; seq?: number; deliveryId?: string; reason?: string; state?: string; releaseCause?: string; detailKind?: string; untilMs?: number; nextTrialAtMs?: number; runtimeError?: { errorClass?: string }; spawnFailure?: { reason?: string } };
 
 type Harness = {
   manager: AgentProcessManager;
@@ -64,7 +64,7 @@ function message(content: string): AgentMessage {
   };
 }
 
-async function withManager(run: (h: Harness) => Promise<void>, opts: { busyDeliveryMode?: RuntimeDriver["busyDeliveryMode"]; capable?: boolean } = {}): Promise<void> {
+async function withManager(run: (h: Harness) => Promise<void>, opts: { busyDeliveryMode?: RuntimeDriver["busyDeliveryMode"]; capable?: boolean; startupReadiness?: RuntimeDriver["startupReadiness"] } = {}): Promise<void> {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-legacy-custody-test-"));
   const children = new Map<string, FakeChild[]>();
   const parsed = new Map<string, ParsedEvent[]>();
@@ -74,6 +74,7 @@ async function withManager(run: (h: Harness) => Promise<void>, opts: { busyDeliv
     communication: { chat: "slock_cli", runtimeControl: "none" },
     session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "does_not_stick" } as const,
     model: { detectedModelsVerifiedAs: "suggestion_only" },
+    ...(opts.startupReadiness ? { startupReadiness: opts.startupReadiness } : {}),
     supportsStdinNotification: true,
     // Nothing reaches a busy runtime: a delivery waits for the turn end.
     busyDeliveryMode: opts.busyDeliveryMode ?? "none",
@@ -463,4 +464,86 @@ test("a transient delivery is acked once written; one dropped while the agent is
     await settle();
     expect(told(h, A, "notice while idle")).toBe(true);
   });
+}, 20_000);
+
+test("#proj-runtime:#133: BillingError then session/prompt Internal error on initial_turn keeps live session held and emits no agent:runtime:ready", async () => {
+  await withManager(async (h) => {
+    await h.manager.startAgent(A, promptConfig({ name: A, displayName: A, runtime: "grok", model: "grok-4.7" }), message("wake msg"), undefined, undefined, "launch-1");
+    await settle();
+    const child = h.children.get(A)?.[0];
+    expect(child).toBeDefined();
+
+    await h.emit(A, [
+      { kind: "session_init", sessionId: "sess-grok-1" },
+      { kind: "error", message: "HTTP 402: credit balance is too low" },
+      { kind: "error", message: "Internal error", startupRequestMethod: "session/prompt" },
+    ]);
+    await settle(() => holds(h, A).length > 0);
+
+    expect(h.frames.filter((frame) => frame.type === "agent:runtime:ready"), "error never reports startup readiness").toEqual([]);
+    expect(child!.exitCode, "live session stays alive in credential_invalid hold").toBeNull();
+    expect(h.frames.filter((frame) => frame.type === "agent:activity" && frame.detailKind === "runtime_unavailable"), "no runtime_spawn_failed emitted").toEqual([]);
+    expect(holds(h, A)).toHaveLength(1);
+    expect(holds(h, A)[0]).toMatchObject({ state: "held", reason: "credential_invalid" });
+    expect(holds(h, A).some((frame) => frame.state === "released" && frame.releaseCause === "left")).toBe(false);
+
+    // Advancing well past the startup timeout does not kill the held process.
+    await vi.advanceTimersByTimeAsync(15 * MINUTE_MS);
+    await settle();
+    expect(child!.exitCode, "startup timeout was disarmed by the error").toBeNull();
+    expect(h.frames.filter((frame) => frame.type === "agent:activity" && frame.detailKind === "runtime_unavailable")).toEqual([]);
+
+    // Once billing recovers and a later trial turn produces real model output, startup readiness and hold release both fire.
+    const nextTrialAtMs = holds(h, A).at(-1)?.nextTrialAtMs;
+    expect(typeof nextTrialAtMs).toBe("number");
+    await vi.advanceTimersByTimeAsync(Math.max(0, nextTrialAtMs! - Date.now()));
+    const trial = deliver(h, A, "trial after billing top-up");
+    await settle(() => told(h, A, "trial after billing top-up"));
+    await h.emit(A, [{ kind: "text", text: "back online" }, { kind: "turn_end", sessionId: "sess-grok-1" }]);
+    await settle(() => holds(h, A).at(-1)?.state === "released" && trial.result !== null);
+    expect(trial.result).toBe(true);
+    expect(h.frames.filter((frame) => frame.type === "agent:runtime:ready")).toEqual([
+      { type: "agent:runtime:ready", agentId: A, launchId: "launch-1" },
+    ]);
+    expect(holds(h, A).at(-1)).toMatchObject({ state: "released", reason: "credential_invalid" });
+    expect(["ledger", "trial_passed"]).toContain(holds(h, A).at(-1)?.releaseCause);
+  }, { startupReadiness: "initial_turn" });
+}, 20_000);
+
+test("#proj-runtime:#133: direct BillingError on initial session/prompt keeps live session held and records credential_invalid", async () => {
+  await withManager(async (h) => {
+    await h.manager.startAgent(A, promptConfig({ name: A, displayName: A, runtime: "grok", model: "grok-4.7" }), message("wake msg"), undefined, undefined, "launch-2");
+    await settle();
+    const child = h.children.get(A)?.[0];
+    expect(child).toBeDefined();
+
+    await h.emit(A, [
+      { kind: "session_init", sessionId: "sess-grok-2" },
+      { kind: "error", message: "HTTP 402: credit balance is too low", startupRequestMethod: "session/prompt" },
+    ]);
+    await settle(() => holds(h, A).length > 0);
+
+    expect(h.frames.filter((frame) => frame.type === "agent:runtime:ready")).toEqual([]);
+    expect(child!.exitCode, "live session stays alive").toBeNull();
+    expect(holds(h, A)).toHaveLength(1);
+    expect(holds(h, A)[0]).toMatchObject({ state: "held", reason: "credential_invalid" });
+    expect(h.frames.some((frame) => frame.type === "agent:activity" && frame.runtimeError?.errorClass === "BillingError")).toBe(true);
+    expect(h.frames.some((frame) => frame.type === "agent:activity" && frame.detailKind === "runtime_unavailable")).toBe(false);
+  }, { startupReadiness: "initial_turn" });
+}, 20_000);
+
+test("#proj-runtime:#133: error followed by bare turn_end with zero model output does not emit agent:runtime:ready", async () => {
+  await withManager(async (h) => {
+    await h.manager.startAgent(A, promptConfig({ name: A, displayName: A, runtime: "grok", model: "grok-4.7" }), message("wake msg"), undefined, undefined, "launch-3");
+    await settle();
+
+    await h.emit(A, [
+      { kind: "session_init", sessionId: "sess-grok-3" },
+      { kind: "error", message: "Grok Build turn was cancelled" },
+      { kind: "turn_end", sessionId: "sess-grok-3" },
+    ]);
+    await settle();
+
+    expect(h.frames.filter((frame) => frame.type === "agent:runtime:ready")).toEqual([]);
+  }, { startupReadiness: "initial_turn" });
 }, 20_000);

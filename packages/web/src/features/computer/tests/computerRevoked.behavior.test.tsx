@@ -100,13 +100,13 @@ function renderPage(target: Machine, agents: Agent[] = [], role: Server["role"] 
 test("Computer page: a revoked Computer says when, who and why, how many agents went offline, and both ways back", () => {
   renderPage(machine({ revocation: LEFT }), [agentOn("a1", "m1"), agentOn("a2", "m1")]);
   const banner = screen.getByTestId("computer-revoked-banner");
-  assert.match(banner.textContent ?? "", /Disconnected on Nov 20, 2026/);
-  assert.match(banner.textContent ?? "", /Jonathan left the server, so this Computer's key was revoked\./);
+  assert.match(banner.textContent ?? "", /Removed from server on Nov 20, 2026/);
+  assert.match(banner.textContent ?? "", /Jonathan left the server, so this Computer was removed from it\./);
   assert.match(banner.textContent ?? "", /2 agents on it are offline\./);
-  assert.equal(screen.getByTestId("machine-connection-status").textContent, "Key revoked", "not Offline");
+  assert.equal(screen.getByTestId("machine-connection-status").textContent, "Removed from server", "not Offline");
   const recovery = screen.getByTestId("computer-revoked-recovery");
   assert.match(recovery.textContent ?? "", /run this command and approve the sign-in with an owner or admin account/);
-  assert.match(recovery.textContent ?? "", /the person who approves becomes its Attached by/);
+  assert.match(recovery.textContent ?? "", /the person who approves is shown as the one who attached it/);
   assert.match(screen.getByTestId("computer-revoked-setup-command").textContent ?? "", /^raft-computer setup \/acme.* --machine m1$/);
   assert.match(recovery.textContent ?? "", /Or move its agents to another computer/);
   assert.ok(screen.queryByTestId("computer-migrate-block") === null, "not offered as a legacy row to migrate");
@@ -122,13 +122,13 @@ test("Computer page: a name the viewer may not see is not guessed; the cause sti
 
 test("Computer page: who removed whom, and a cause it does not know, read as such", () => {
   renderPage(machine({ revocation: { ...LEFT, via: "member_removed", byUserName: "Ada", departureReason: "removed" } }));
-  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /Ada removed Jonathan from the server, so this Computer's key was revoked\./);
+  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /Ada removed Jonathan from the server, so this Computer was removed too\./);
   cleanup();
   renderPage(machine({ revocation: { ...LEFT, via: null, subjectUserName: null, departureReason: null } }));
-  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /This Computer's key was revoked\./);
+  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /This Computer was removed from the server\./);
   cleanup();
   renderPage(machine({ revocation: { ...LEFT, via: "setup_reset", subjectUserName: null, departureReason: null } }));
-  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /This Computer's key was revoked when the server's setup was reset\./);
+  assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /This Computer was removed from the server when the server's setup was reset\./);
   cleanup();
   renderPage(machine({ revocation: { ...LEFT, via: "approver_session_revoked", subjectUserName: null, departureReason: null } }));
   assert.match(screen.getByTestId("computer-revoked-banner").textContent ?? "", /The sign-in that approved this Computer was signed out for security/);
@@ -149,9 +149,9 @@ test("agent page: the revoked chip gets when, who and why, and both ways back", 
   rtlRender(<TestIntlProvider><MemoryRouter><TooltipProvider><AgentStatusBadge agentId="a1" showDetail /></TooltipProvider></MemoryRouter></TestIntlProvider>);
   assert.match(screen.getByTestId("agent-status-chip").textContent ?? "", /Computer access revoked: reattach the computer or move the agent/);
   const note = screen.getByTestId("agent-computer-revoked-note");
-  assert.match(note.textContent ?? "", /Disconnected on Nov 20, 2026/);
-  assert.match(note.textContent ?? "", /Jonathan left the server, so this Computer's key was revoked\./);
-  assert.match(screen.getByTestId("agent-computer-revoked-reattach").textContent ?? "", /Reattach Build Box: on that machine, run raft-computer setup \/acme --machine m1 and approve the sign-in with an owner or admin account\. Whoever approves becomes its Attached by\./);
+  assert.match(note.textContent ?? "", /Removed from server on Nov 20, 2026/);
+  assert.match(note.textContent ?? "", /Jonathan left the server, so this Computer was removed from it\./);
+  assert.match(screen.getByTestId("agent-computer-revoked-reattach").textContent ?? "", /Reattach Build Box: on that machine, run raft-computer setup \/acme --machine m1 and approve the sign-in with an owner or admin account\. Whoever approves is shown as the person who attached it\./);
   assert.match(note.textContent ?? "", /Or move this agent to another computer\./);
 });
 

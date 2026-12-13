@@ -12,7 +12,7 @@ import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useJoinCommunityFlow } from "../../hooks/useJoinCommunityFlow";
 import { DEFAULT_COMMUNITY_SERVER_SLUG, hasJoinedCommunity } from "../../utils/communityServers";
 import { requestHostedOnboardingServerSwitch } from "../../embed/hostBridge";
-import { getServerViewsBridge, switchOrNavigateServer } from "../../host/serverViews";
+import { getServerViewsBridge, prewarmServerView, switchOrNavigateServer } from "../../host/serverViews";
 import { navigateToServerInPlace } from "../../navigation/serverSwitch";
 import { InviteHumanDialog } from "../member/DeferredInviteHumanDialog";
 
@@ -32,6 +32,7 @@ export interface ServerSwitcher {
    *  list mounts its own sensors (a mouse drags by 6px, a finger holds, then
    *  moves) beside the touchDragRegion of its drag surface. */
   handleServerDragEnd: (event: DragEndEvent) => void;
+  prewarmServer: (selected: Server, targetHref: string) => void;
   /** A hosted onboarding shell is switching for us: rows wait. */
   hostedSwitchPending: boolean;
   hostedSwitchError: string;
@@ -107,6 +108,7 @@ export function useServerSwitcher({ onClose, replace }: { onClose: () => void; r
       switchOrNavigateServer({
         server: selected,
         currentServerId: current?.id ?? null,
+        initialRoute: targetHref,
         navigateInPlace: () => navigateToServerInPlace(selected, targetHref, navigate, replace ? { replace: true } : undefined),
       });
     }
@@ -162,11 +164,16 @@ export function useServerSwitcher({ onClose, replace }: { onClose: () => void; r
     </>
   );
 
+  const prewarmServer = useCallback((selected: Server, targetHref: string) => {
+    prewarmServerView(selected, current?.id ?? null, targetHref, "intent");
+  }, [current?.id]);
+
   return {
     current,
     servers,
     sortableServerIds,
     handleServerDragEnd,
+    prewarmServer,
     hostedSwitchPending,
     hostedSwitchError,
     selectServer,

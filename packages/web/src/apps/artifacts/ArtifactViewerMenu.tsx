@@ -14,6 +14,7 @@ import {
   Share,
   SquareDashedMousePointer,
   Trash2,
+  Users,
 } from "lucide-react";
 import {
   DropdownMenu,
@@ -28,7 +29,6 @@ import {
   helperText,
   useToast,
 } from "@botiverse/raft-ui";
-import type { DialogContentProps } from "@botiverse/raft-ui";
 import {
   CommentIcon,
   FollowArtifactIcon,
@@ -36,11 +36,10 @@ import {
 } from "@botiverse/ricons";
 import type { ArtifactHome, ArtifactViewerData } from "@botiverse/raft-shared";
 
-import ConfirmDialog from "../../components/ConfirmDialog";
 import Tooltip from "../../components/ui/Tooltip";
 import { useArtifactPhoneLayout } from "./artifactPhoneLayout";
 import { useArtifactsEmbedOrigin } from "../../store/artifactsEmbedOrigin";
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { useOwnerWindow } from "../../utils/ownerDocument";
 import { trackArtifactViewerAction } from "./artifactAnalytics";
 import { artifactErrorCode } from "./artifactApi";
@@ -53,12 +52,11 @@ import { useCommentWritesOnArtifact } from "./artifactCommentWrites";
 import { useArtifactDownload } from "./artifactDownloads";
 import { artifactVisibility } from "./ArtifactScopeLabel";
 import type { ArtifactVisibility } from "./ArtifactScopeLabel";
-import { artifactShareHost, artifactShareNoteKey } from "./artifactShareHost";
+import { artifactShareNoteKey } from "./artifactShareHost";
 import { startArtifactForkNote } from "./artifactForkInRaft";
-import { ArtifactNarrowHomeDialogs, homeRefusalMessage, isStaleHomeRefusal } from "./ArtifactNarrowHome";
+import { homeRefusalMessage, isStaleHomeRefusal } from "./ArtifactNarrowHome";
 import type { ArtifactHomeConfirmation } from "./ArtifactNarrowHome";
 import { currentArtifactServerName } from "./artifactServerName";
-import { ArtifactRenameDialog } from "./ArtifactRenameDialog";
 import { ArtifactVersionHistoryMenuItem } from "./ArtifactVersionHistory";
 import { ArtifactOpenElsewhereItem } from "./ArtifactOpenElsewhereItem";
 import { useArtifactOpenElsewhereShown } from "./artifactWindowOpening";
@@ -69,7 +67,7 @@ import { artifactAbuseHref } from "./artifactAbuseReport";
 import { ArtifactHostMenuItems } from "./artifactHostMenu";
 import { artifactHostMenuShown } from "./artifactPageOpening";
 import { useArtifactSettle } from "./useArtifactSettle";
-import type { ArtifactSettle } from "./useArtifactSettle";
+import type { ArtifactSettle, ArtifactSettleCommentsBridge } from "./useArtifactSettle";
 import { ArtifactSettleMenuItem } from "./ArtifactSettledParts";
 import { POLITE_ERROR } from "./artifactToasts";
 
@@ -182,7 +180,12 @@ export interface ArtifactViewerActions {
  * another version loaded is dropped. `onDeleted`: where to go once it is deleted
  * (the side card closes; the page goes back to the server).
  */
-export function useArtifactViewerActions(data: ArtifactViewerData | null, shownKey: string, onDeleted: () => void): ArtifactViewerActions {
+export function useArtifactViewerActions(
+  data: ArtifactViewerData | null,
+  shownKey: string,
+  onDeleted: () => void,
+  commentsBridgeRef?: RefObject<ArtifactSettleCommentsBridge | null>,
+): ArtifactViewerActions {
   const { formatMessage } = useIntl();
   // The window the viewer is drawn in (an object window's own, #337 PR3): its toasts and its clipboard.
   const toast = useToast();
@@ -209,8 +212,8 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
       : data;
     return moved && retitled && retitled.on === data && retitled.shownKey === shownKey ? { ...moved, card: { ...moved.card, title: retitled.title } } : moved;
   }, [data, written, retitled, shownKey]);
-  // Settle or Unsettle (#334): its answer on the data shown too; settling follows it, so ⋯ says Unfollow then.
-  const { view, settle } = useArtifactSettle(data, edited, setFollowChange);
+  // Settle or Unsettle (#334, #516): its answer on the data shown too; settling follows it, so ⋯ says Unfollow then.
+  const { view, settle } = useArtifactSettle(data, edited, setFollowChange, commentsBridgeRef);
   const writeOn = useCallback((on: ArtifactViewerData | null, requestKey: string) => (change: Pick<WriteAnswer, "home" | "capabilities" | "originalHome">) => {
     if (on) setWritten({ on, shownKey: requestKey, ...change });
   }, []);
@@ -395,50 +398,6 @@ export function useArtifactViewerActions(data: ArtifactViewerData | null, shownK
   }), [view, visibility, following, toggleFollow, openShare, openFork, askDelete, readHomeAgain, rename, settle, embedInPanel, sharing, closeSharing, handleShared, narrowing, closeNarrowing, narrowed, unpublish, widenPublicNow, embedding, confirmDelete, cancelDelete, confirmDeleteNow]);
 }
 
-/** What Share and ⋯'s items open: Send to conversation, home confirmations, Rename Artifact, Delete's. */
-export function ArtifactViewerDialogs({ data, actions, finalFocus, menuFocus }: {
-  data: ArtifactViewerData;
-  actions: ArtifactViewerActions;
-  /** Where focus goes back when a home confirmation closes: the open Share panel's Who can open Select, else its header trigger. */
-  finalFocus: DialogContentProps["finalFocus"];
-  /** Where focus goes back when Rename Artifact closes: ⋯, which opened it. */
-  menuFocus: RefObject<HTMLElement | null>;
-}) {
-  const { formatMessage } = useIntl();
-  const { dialogs, readHomeAgain, rename } = actions;
-  // Core's Forward dialog, with this Artifact as what it forwards (#proj-workspace:#99).
-  const { ForwardDialog } = artifactShareHost();
-  return (
-    <>
-      {dialogs.sharing ? (
-        <ForwardDialog data={data} onClose={dialogs.closeSharing} onShared={dialogs.handleShared} onStale={readHomeAgain} />
-      ) : null}
-      <ArtifactNarrowHomeDialogs
-        to={dialogs.narrowing}
-        data={data}
-        finalFocus={finalFocus}
-        onClose={dialogs.closeNarrowing}
-        onMoved={dialogs.narrowed}
-        onStale={readHomeAgain}
-        onUnpublish={dialogs.unpublishNow}
-        onWidenPublic={dialogs.widenPublicNow}
-        embed={dialogs.embedding}
-      />
-      {/* Mounted per opening: its field starts from the title shown then. */}
-      {rename?.open ? <ArtifactRenameDialog title={data.card.title} rename={rename} finalFocus={menuFocus} /> : null}
-      {dialogs.confirmDelete ? (
-        <ConfirmDialog
-          title={formatMessage({ id: "artifacts.delete.title" })}
-          message={formatMessage({ id: "artifacts.delete.body" }, { title: data.card.title })}
-          confirmLabel={formatMessage({ id: "artifacts.menu.delete" })}
-          onConfirm={dialogs.confirmDeleteNow}
-          onClose={dialogs.cancelDelete}
-        />
-      ) : null}
-    </>
-  );
-}
-
 /** The side card's header pieces folded into ⋯ where it is narrow (the in-app viewer only). */
 export interface ArtifactMenuFold {
   comments: { open: boolean; label: string; onOpenChange: (open: boolean) => void } | null;
@@ -458,6 +417,8 @@ export interface ArtifactMenuFold {
   } | null;
   /** Fork in Raft (#proj-workspace:#140), where the header is compact: with the menu's sharing items, not a labelled button. */
   fork?: { label: string; onSelect: () => void } | null;
+  /** Following agents (#proj-workspace:#515), folded into ⋯ right after Follow/Unfollow on phone or narrow desktop heads. */
+  followers?: { onOpen: () => void } | null;
 }
 
 /**
@@ -503,6 +464,8 @@ export function ArtifactViewerMenu({
   onOpenFiles = null,
   onReportDisplay = null,
   fold = null,
+  hideColumnMoves = false,
+  onHandFocus,
   triggerRef,
   phone: phoneLayout,
 }: {
@@ -532,6 +495,10 @@ export function ArtifactViewerMenu({
    */
   onReportDisplay?: (() => void) | null;
   fold?: ArtifactMenuFold | null;
+  /** Omit legacy multi-column Move Left / Move Right in workspace tab panes (tabs move by dragging). */
+  hideColumnMoves?: boolean;
+  /** Called when a menu item hands focus to a dialog, panel, or comment box (`TabToolRowProps.handFocus`). */
+  onHandFocus?: () => void;
   triggerRef?: Ref<HTMLButtonElement>;
   /** Laid out as on a phone whatever the width (the App's WebView); unset: by the window's width. */
   phone?: boolean;
@@ -542,33 +509,48 @@ export function ArtifactViewerMenu({
   // Artifact, the comment list's box, the Share sheet), and Files to the panel it opens:
   // closing, the menu doesn't take it back to ⋯ (the dialog, or Esc in the panel, gives it back).
   const handsFocus = useRef(false);
+  const markHandFocus = useCallback(() => {
+    handsFocus.current = true;
+    onHandFocus?.();
+  }, [onHandFocus]);
   const rename = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     onRename?.();
-  }, [onRename]);
+  }, [markHandFocus, onRename]);
   const openFiles = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     onOpenFiles?.();
-  }, [onOpenFiles]);
+  }, [markHandFocus, onOpenFiles]);
   const openShare = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     onShare?.();
-  }, [onShare]);
+  }, [markHandFocus, onShare]);
+  const foldedFollowersOpen = fold?.followers?.onOpen;
+  const openFollowers = useCallback(() => {
+    markHandFocus();
+    foldedFollowersOpen?.();
+  }, [markHandFocus, foldedFollowersOpen]);
   const reportDisplay = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     onReportDisplay?.();
-  }, [onReportDisplay]);
+  }, [markHandFocus, onReportDisplay]);
   const foldedReport = fold?.review?.reportDisplay?.onSelect;
   const reportFolded = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     foldedReport?.();
-  }, [foldedReport]);
+  }, [markHandFocus, foldedReport]);
   // Where the page shown has no block to pick, Comment writes on the whole Artifact, as the head's (#proj-workspace:#323).
   const foldedWrite = useCommentWritesOnArtifact();
   const writeFolded = useCallback(() => {
-    handsFocus.current = true;
+    markHandFocus();
     foldedWrite?.();
-  }, [foldedWrite]);
+  }, [markHandFocus, foldedWrite]);
+  const askDelete = useCallback(() => {
+    // ConfirmDialog has no finalFocus prop: keep handsFocus false so closing the menu still returns focus to ⋯
+    // on cancel/Esc in today's viewer while still notifying tab-mode hosts via onHandFocus.
+    onHandFocus?.();
+    onDelete();
+  }, [onHandFocus, onDelete]);
   const finalFocus = useCallback(() => {
     const toTrigger = !handsFocus.current;
     handsFocus.current = false;
@@ -603,7 +585,7 @@ export function ArtifactViewerMenu({
   const filesShown = !!onOpenFiles && data.files.length > 0;
   const hostShown = surface === "page" && artifactHostMenuShown();
   const moves = useColumnMoveItems("artifact");
-  const shareGroup = onShare !== null || onCopyLink !== null || download !== null || follow || fold?.fork != null;
+  const shareGroup = onShare !== null || onCopyLink !== null || download !== null || follow || fold?.followers != null || fold?.fork != null;
   const historyFilesGroup = versionHistory || filesShown || review !== null || fold?.comments != null;
   const displayGroup = !!review?.reportDisplay || !!onReportDisplay || hostShown;
   const changeGroup = !!onRename || settle !== null || capabilities.delete;
@@ -633,6 +615,12 @@ export function ArtifactViewerMenu({
         <DropdownMenuItem onClick={onToggleFollow} data-testid="artifact-viewer-menu-follow">
           {following ? <UnfollowArtifactIcon /> : <FollowArtifactIcon />}
           {formatMessage({ id: following ? "artifacts.menu.unfollow" : "artifacts.menu.follow" })}
+        </DropdownMenuItem>
+      ) : null}
+      {fold?.followers ? (
+        <DropdownMenuItem onClick={openFollowers} data-testid="artifact-viewer-menu-followers">
+          <Users />
+          {formatMessage({ id: "thread.followers.title" })}
         </DropdownMenuItem>
       ) : null}
       {fold?.fork ? (
@@ -712,7 +700,7 @@ export function ArtifactViewerMenu({
     </>
   ) });
   // In the row's column: Move Left / Move Right where it can move (#189 rule 7), this reader's layout.
-  if (moves.length > 0) groups.push({ key: "moves", items: <ColumnMoveMenuItems region="artifact" /> });
+  if (!hideColumnMoves && moves.length > 0) groups.push({ key: "moves", items: <ColumnMoveMenuItems region="artifact" /> });
   if (changeGroup) groups.push({ key: "change", items: (
     <>
       {onRename ? (
@@ -723,7 +711,7 @@ export function ArtifactViewerMenu({
       ) : null}
       {settle ? <ArtifactSettleMenuItem settle={settle} testId={`${testId}-settle`} /> : null}
       {capabilities.delete ? (
-        <DropdownMenuItem onClick={onDelete} data-testid="artifact-viewer-menu-delete">
+        <DropdownMenuItem onClick={askDelete} data-testid="artifact-viewer-menu-delete">
           <Trash2 />
           {formatMessage({ id: "artifacts.menu.deleteAsk" })}
         </DropdownMenuItem>

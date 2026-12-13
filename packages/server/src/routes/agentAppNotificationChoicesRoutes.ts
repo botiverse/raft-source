@@ -12,6 +12,7 @@ import {
   RAFT_HINTS,
   type AgentApiInboxAppFollowResponse,
   type AgentApiInboxAppMuteResponse,
+  raftHoldsLineBreak,
 } from "@botiverse/raft-shared";
 import { firstPartyAppOfSystemApp } from "../apps/firstPartyApps";
 import { getDb } from "../db/index";
@@ -129,7 +130,7 @@ export async function handleInboxAppFollow(
     refuse(res, 400, {
       code: "APP_TOPIC_REQUIRED",
       error: `app:${app.appKey} is the App's catch-all item, not a Topic: only app:${app.appKey}/<ref> can be followed or unfollowed. To stop it waking you, mute the App.`,
-      suggestedNextAction: `raft inbox mute --target "app:${app.appKey}"`,
+      suggestedNextAction: appMuteStep("mute", app.appKey, null),
     });
     return;
   }
@@ -146,6 +147,24 @@ export async function handleInboxAppFollow(
   const { changed } = await setAppTopicChoice({ agentId, clientId: app.clientId, objectRef: app.objectRef, state, topicExpiresAt });
   const applied = await appNotificationWakeRulesEnabled(req.serverId!);
   answer({ ok: true, target: `app:${app.appKey}/${app.objectRef}`, following: body.following, changed, applied });
+}
+
+/**
+ * The mute command as a next step. The App's key and a category's id are the
+ * App's, and the step is sent as composed: when one holds a line break there
+ * is no command to give (the shared rule for a target, raftHoldsLineBreak),
+ * and the refusal goes without a next step.
+ */
+export function appMuteStep(verb: "mute" | "unmute", appKey: string, category: string | null): string | undefined {
+  if (raftHoldsLineBreak(appKey) || (category !== null && raftHoldsLineBreak(category))) return undefined;
+  const command = `raft inbox ${verb} --target "app:${appKey}"`;
+  return category === null ? command : `${command} --category ${category}`;
+}
+
+/** The unfollow command for a Topic as a next step; none when the App's key or the Topic's ref holds a line break. */
+export function appTopicUnfollowStep(appKey: string, objectRef: string): string | undefined {
+  if (raftHoldsLineBreak(appKey) || raftHoldsLineBreak(objectRef)) return undefined;
+  return `raft thread unfollow --target "app:${appKey}/${objectRef}"`;
 }
 
 export async function handleInboxAppMute(
@@ -170,7 +189,7 @@ export async function handleInboxAppMute(
       refuse(res, 400, {
         code: "APP_MUTE_WHOLE_APP",
         error: "A Topic isn't muted; unfollow the item instead to stop its notices.",
-        suggestedNextAction: `raft thread unfollow --target "app:${systemApp.systemApp}/${parsed.objectRef}"`,
+        suggestedNextAction: appTopicUnfollowStep(systemApp.systemApp, parsed.objectRef),
       });
       return;
     }
@@ -188,7 +207,7 @@ export async function handleInboxAppMute(
     refuse(res, 400, {
       code: "APP_MUTE_WHOLE_APP",
       error: `Mute takes a whole App, app:${app.appKey}, or one of its categories; a Topic is unfollowed instead.`,
-      suggestedNextAction: `raft thread unfollow --target "app:${app.appKey}/${app.objectRef}"`,
+      suggestedNextAction: appTopicUnfollowStep(app.appKey, app.objectRef),
     });
     return;
   }
@@ -202,9 +221,7 @@ export async function handleInboxAppMute(
       error: listed.length > 0
         ? `app:${app.appKey} has no category ${JSON.stringify(category)}; its categories are ${listed.join(", ")}.`
         : `app:${app.appKey} declares no notification categories; mute the whole App instead.`,
-      suggestedNextAction: listed.length > 0
-        ? `raft inbox ${verb} --target "app:${app.appKey}" --category ${listed[0]}`
-        : `raft inbox ${verb} --target "app:${app.appKey}"`,
+      suggestedNextAction: appMuteStep(verb, app.appKey, listed[0] ?? null),
     });
     return;
   }

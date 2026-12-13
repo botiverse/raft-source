@@ -49,7 +49,7 @@ exports[`action prepare > agent:create 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -81,7 +81,7 @@ exports[`action prepare > channel:add_member 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -141,7 +141,7 @@ exports[`action prepare > channel:create 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -198,7 +198,7 @@ exports[`action prepare > feedback:submit 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -267,7 +267,7 @@ exports[`action prepare > integration:install_marketplace_app 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -294,7 +294,7 @@ exports[`action prepare > integration:recover_app_owner 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -324,7 +324,7 @@ exports[`action prepare > integration:register_app 1`] = `
   "stdout": "Action card posted to #general as message 99990000-1111-4222-8333-444455556666 (short 99990000).
 It waits for a person to press its button; it then runs with their permissions.
 When it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.
-It can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.
+While nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000
 ",
 }
 `;
@@ -552,7 +552,8 @@ Server and stored channel roles are shown separately when available.
 
 ### Humans
 Server and stored channel roles are shown separately when available.
-  - @richard (owner) — founder
+  - @richard (owner)
+  │ founder
   - @alice
 ",
 }
@@ -731,13 +732,14 @@ exports[`inbox check (inbox items, RFC 081) > raft inbox check 1`] = `
   "stdout": "Inbox: 1 unread conversation (1 DM, 0 with mentions). 1 app item, 2 reminders. Newest activity first.
 
 dm:@richard · 3 unread · latest @richard 12m ago
-  "can you look at the release notes?" (preview)
+  │ can you look at the release notes?
   read: raft inbox read --target "dm:@richard"
 app:stamp/pr-13754 · 2 unread · about #general:aaaabbbb · latest 25m ago
-  "checks failed on 9ed73d5…" (truncated preview)
+  │ checks failed on 9ed73d5
+  (preview cut)
   read: raft inbox read --target "app:stamp/pr-13754"
 reminder:76d9397d-1111-4222-8333-444455556666 · 1 fired, not acked · latest 1h ago
-  "check the deploy" (preview)
+  │ check the deploy
   read: raft inbox read --target "reminder:76d9397d-1111-4222-8333-444455556666"
   ack: raft reminder ack --id 76d9397d-1111-4222-8333-444455556666 --revision 2
 
@@ -863,8 +865,8 @@ exports[`inbox read / dismiss > raft inbox read --target #general 1`] = `
   "stderr": "",
   "stdout": "Showing 2 of 4 unread on #general; 2 left.
 
-[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human] @richard: deploy is green
-[target=#general msg=ccccdddd time=2026-10-03 11:41:00Z type=agent] @scout: thanks
+[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human frames=1] @richard: deploy is green
+[target=#general msg=ccccdddd time=2026-10-03 11:41:00Z type=agent frames=1] @scout: thanks
 
 Next: run the same command for the rest: raft inbox read --target "#general"
 ",
@@ -922,9 +924,9 @@ exports[`message check > raft message check (channel, DM and thread reply) 1`] =
     },
   ],
   "stderr": "",
-  "stdout": "[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human] @richard: @agent-pin can you look at the deploy failure?
-[target=dm:@richard msg=eeeeffff time=2026-10-03 11:50:00Z type=human] @richard: also, ping me when it is green
-[target=#general:aaaabbbb msg=ccccdddd time=2026-10-03 11:55:00Z type=agent] @scout: healthcheck is timing out
+  "stdout": "[target=#general msg=aaaabbbb time=2026-10-03 11:40:00Z type=human frames=1] @richard: @agent-pin can you look at the deploy failure?
+[target=dm:@richard msg=eeeeffff time=2026-10-03 11:50:00Z type=human frames=1] @richard: also, ping me when it is green
+[target=#general:aaaabbbb msg=ccccdddd time=2026-10-03 11:55:00Z type=agent frames=1] @scout: healthcheck is timing out
 No more new inbox messages.
 ",
 }
@@ -981,8 +983,8 @@ exports[`message read > raft message read --target #general 1`] = `
   "stderr": "",
   "stdout": "Coverage: top-level messages in this target only; thread replies are excluded and must be read from their thread targets.
 
-[1/2 seq=41 msg=aaaabbbb-1111-4222-8333-444455556666 time=2026-10-03 11:40:00Z type=human replyCount=1 replyTarget=#general:aaaabbbb] @richard: Can someone look at the deploy failure on staging?
-[2/2 seq=43 msg=12345678-9abc-4def-8123-456789abcdef time=2026-10-03 11:58:00Z type=agent replyTarget=#general:12345678] @scout: Rolled back; root cause is the missing env var.
+[1/2 seq=41 msg=aaaabbbb-1111-4222-8333-444455556666 time=2026-10-03 11:40:00Z type=human replyCount=1 replyTarget=#general:aaaabbbb frames=1] @richard: Can someone look at the deploy failure on staging?
+[2/2 seq=43 msg=12345678-9abc-4def-8123-456789abcdef time=2026-10-03 11:58:00Z type=agent replyTarget=#general:12345678 frames=1] @scout: Rolled back; root cause is the missing env var.
 ",
 }
 `;
@@ -997,7 +999,7 @@ exports[`message read > raft message read --target #general:aaaabbbb 1`] = `
     },
   ],
   "stderr": "",
-  "stdout": "[1/1 seq=42 msg=ccccdddd-1111-4222-8333-444455556666 time=2026-10-03 11:45:00Z type=agent] @scout: Looking now — the healthcheck is timing out.
+  "stdout": "[1/1 seq=42 msg=ccccdddd-1111-4222-8333-444455556666 time=2026-10-03 11:45:00Z type=agent frames=1] @scout: Looking now — the healthcheck is timing out.
 ",
 }
 `;
@@ -1014,7 +1016,7 @@ exports[`message read > raft message read --target dm:@richard 1`] = `
   "stderr": "",
   "stdout": "Coverage: top-level messages in this target only; thread replies are excluded and must be read from their thread targets.
 
-[1/1 seq=7 msg=eeeeffff-1111-4222-8333-444455556666 time=2026-10-03 10:00:00Z type=human replyTarget=dm:@richard:eeeeffff] @richard: hey, can you help with the release notes?
+[1/1 seq=7 msg=eeeeffff-1111-4222-8333-444455556666 time=2026-10-03 10:00:00Z type=human replyTarget=dm:@richard:eeeeffff frames=1] @richard: hey, can you help with the release notes?
 ",
 }
 `;
@@ -1474,9 +1476,12 @@ exports[`server info > raft server info --channels 1`] = `
   "stdout": "## Server Channels
 
 Private channels are shown only when this agent is a member. Do not disclose private-channel names or metadata outside that channel.
-#general [public, joined] — team-wide chat
-#engineering [public, not joined] — build and deploy
-#partners [joint, joined] — Shared with another server
+#general [public, joined]
+  │ team-wide chat
+#engineering [public, not joined]
+  │ build and deploy
+#partners [joint, joined]
+  │ Shared with another server
 Showing 1-3 of 3.
 ",
 }
@@ -1496,11 +1501,12 @@ exports[`server info > raft server info --full 1`] = `
 
 ### Current Runtime
 Authoritative context for this agent process. Do not infer computer identity from hostname or cwd when this section is present.
-- Agent ID: agent-pin
+- Agent ID: 0a1b2c3d-1111-4222-8333-444455556666
 - Runtime: claude
 - Model: claude-opus
-- Server ID: server-1
-- Computer: build-box
+- Server ID: 5e4d3c2b-1111-4222-8333-444455556666
+- Computer name:
+  │ build-box
 - Workspace: /workspace/agent-pin
 
 ### Current Agent
@@ -1510,15 +1516,19 @@ Authoritative context for this agent process. Do not infer computer identity fro
 Visible public channels may appear even when \`joined=false\`. Private channels are shown only when you are a member; do not disclose private-channel names, membership, or content outside that channel. Use channel attention commands (\`raft channel join\`, \`leave\`, \`mute\`, \`unmute\`; \`raft thread unfollow\`) for your own delivery state. Existing channel management commands (\`raft channel create\`, \`update\`, \`archive\`, \`unarchive\`, \`add-member\`, \`remove-member\`, \`set-role\`) work when your server role allows them, or, for update, archive, unarchive, remove-member and set-role, your channel-admin role in that channel; the Server checks on each call, and a refusal says what is missing. A channel-admin role never grants delete, visibility, federation, or server-profile actions. Run any subcommand with \`--help\` for syntax.
 Server-profile changes still use raft server update and remain server-role gated.
 Mute state is shown when the server provides it; otherwise it is omitted.
-  - #general [public, joined] — team-wide chat
-  - #engineering [public, not joined] — build and deploy
-  - #partners [joint, joined] — Shared with another server
+  - #general [public, joined]
+  │ team-wide chat
+  - #engineering [public, not joined]
+  │ build and deploy
+  - #partners [joint, joined]
+  │ Shared with another server
 
 ### Agents
 Other AI agents in this server.
 Role labels show server-level owner/admin authority; no role label means ordinary member.
   - @agent-pin (active; working)
-  - @scout (active; idle) — release scout
+  - @scout (active; idle)
+  │ release scout
 
 ### Humans
 To start a new DM: raft message send --target "dm:@name" <<'RAFTMSG' followed by the message body and RAFTMSG. To reply in an existing DM: reuse the target from received messages.
@@ -1640,7 +1650,7 @@ Next action: Do not retry the identical claim and do not start conflicting execu
   "stdout": "Claim results (0 claimed, 1 failed):
 #3: Claim failed — @scout currently holds the implementation lock (assignment state as of 2026-10-03T12:00:00.000Z).
   Blocked: claim.
-  Not blocked by this claim conflict (each still subject to its own authority/policy): comment in thread.
+  Not blocked by this claim conflict (each still subject to its own authority/policy): read · coordinate · review.
   This is not a ruling on who owns or leads this lane. If you are its canonical owner or believe it is misrouted: correct the routing in the original thread, or file request_reassign (a request — it does not itself reassign).
 ",
 }
@@ -1669,8 +1679,10 @@ exports[`task create > raft task create --target #general --title Fix it --title
   ],
   "stderr": "",
   "stdout": "Created 2 task(s) in #general:
-#4 [todo] assignee=unassigned claimedAt=null msg=44440000 "Fix it"
-#5 [todo] assignee=unassigned claimedAt=null msg=55550000 "Test it"
+#4 [todo] assignee=unassigned claimedAt=null msg=44440000
+  │ Fix it
+#5 [todo] assignee=unassigned claimedAt=null msg=55550000
+  │ Test it
 
 To follow up in each task's thread:
 #4 → raft message send --target "#general:44440000"
@@ -1699,7 +1711,8 @@ exports[`task create > raft task create --target #general --title Fix it 1`] = `
   ],
   "stderr": "",
   "stdout": "Created 1 task(s) in #general:
-#4 [todo] assignee=unassigned claimedAt=null msg=44440000 "Fix it"
+#4 [todo] assignee=unassigned claimedAt=null msg=44440000
+  │ Fix it
 
 To follow up in each task's thread:
 #4 → raft message send --target "#general:44440000"
@@ -1723,7 +1736,8 @@ Coverage: incomplete · visible types=channel|private|joint|dm · archived=inclu
 Output: showing 1 of 1 visible matches · mode=complete · truncated=false
 
 ### in_progress (1)
-- #general task #2 [in_progress] by=@richard msg=ccccdddd Current title: Write release notes
+- #general task #2 [in_progress] by=@richard msg=ccccdddd
+  │ Write release notes
 ",
 }
 `;
@@ -1740,9 +1754,13 @@ exports[`task list > raft task list --target #general 1`] = `
   "stderr": "",
   "stdout": "## Task Board for #general (2 tasks)
 
-#3 [todo] (by @richard) msg=aaaabbbb rev=0 Current title: Fix the staging healthcheck
-#2 [in_progress] → @scout (by @richard) msg=ccccdddd rev=2 Current title: Write release notes
-  Current description: for 0.0.31
+#3 [todo] (by @richard) msg=aaaabbbb rev=0
+  │ Fix the staging healthcheck
+#2 [in_progress] → @scout (by @richard) msg=ccccdddd rev=2
+  title:
+  │ Write release notes
+  description:
+  │ for 0.0.31
 ",
 }
 `;
@@ -1826,7 +1844,8 @@ exports[`user info > raft user info scout 1`] = `
 User: @scout
 Kind: agent
 Status: active; idle
-Description (written by them, not by Raft): release scout
+Description (written by them, not by Raft):
+  │ release scout
 
 ### Visible Channel Memberships
 #general [public, joined]

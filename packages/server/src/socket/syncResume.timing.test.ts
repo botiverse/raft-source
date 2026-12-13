@@ -17,6 +17,7 @@ vi.mock("../services/messageService", () => ({
   syncMessagesWithHorizon: (...args: unknown[]) => sync(...args),
   withStorageConversationContexts: async (messages: unknown[]) => messages,
 }));
+vi.mock("../services/personalMessageVisibility", () => ({ personalTimelineWireRows: async (rows: unknown[]) => rows }));
 vi.mock("../services/quoteReplyService", () => ({ attachResolvedInlineQuotesForViewer: async (messages: unknown[]) => messages }));
 vi.mock("../services/planService", () => ({ getServerPlan: async () => "free", getHistoryCutoff: () => null }));
 vi.mock("../metrics", async (importOriginal) => ({
@@ -27,10 +28,10 @@ vi.mock("../metrics", async (importOriginal) => ({
 
 const { attachSyncHandlers } = await import("./syncResume");
 
-function resumeOnce(): Promise<void> {
+function resumeOnce(context: { clientKind?: unknown } = {}): Promise<void> {
   const handlers = new Map<string, (...args: unknown[]) => Promise<void>>();
   const socket = { connected: true, emit: () => true, on: (event: string, fn: (...args: unknown[]) => Promise<void>) => { handlers.set(event, fn); } };
-  attachSyncHandlers(socket as never, { userId: "u1", serverId: "s1" });
+  attachSyncHandlers(socket as never, { userId: "u1", serverId: "s1", ...context });
   return handlers.get("sync:resume")!({ lastSeq: 10 });
 }
 
@@ -88,4 +89,97 @@ test("a free-text code is not carried", async () => {
   await quietly(resumeOnce);
   assert.equal(lastEvent().error_code, "none");
   assert.equal(lastEvent().sqlstate, "none");
+});
+
+// To find who a slow resume concentrates on: who resumed (the exporting sinks
+// turn user_id into trace_user_id and server_id into server_id_hash), the
+// pre-query's joint-id count, the main statement's own time and the global max
+// seq read just before it (with its distance from last_seq), from the read.
+test("an answered resume carries who resumed, the joint-id count, the statement time and the seq gap", async () => {
+  sync.mockImplementationOnce(async (...args: unknown[]) => {
+    const options = args[7] as { trace?: { jointIdsCount?: number; statementMs?: number; maxSeqAtStart?: number } };
+    options.trace!.jointIdsCount = 42;
+    options.trace!.statementMs = 17;
+    options.trace!.maxSeqAtStart = 34_510;
+    return { messages: [], lateCount: 0, horizonReset: false, snapshotXidSpan: null, horizon: null };
+  });
+  await resumeOnce();
+  const attrs = lastEvent();
+  assert.equal(attrs.outcome, "ok");
+  assert.equal(attrs.user_id, "u1");
+  assert.equal(attrs.server_id, "s1");
+  assert.equal(attrs.last_seq, 10);
+  assert.equal(attrs.joint_ids_count, 42);
+  assert.equal(attrs.statement_ms, 17);
+  assert.equal(attrs.max_seq_at_start, 34_510);
+  assert.equal(attrs.seq_gap, 34_500);
+});
+
+test("a statement timeout still carries what the read measured before it failed", async () => {
+  sync.mockImplementationOnce(async (...args: unknown[]) => {
+    const options = args[7] as { trace?: { jointIdsCount?: number; statementMs?: number; maxSeqAtStart?: number } };
+    options.trace!.jointIdsCount = 3;
+    options.trace!.statementMs = 15_002;
+    options.trace!.maxSeqAtStart = 25_000;
+    throw new Error("Failed query", { cause: Object.assign(new Error("canceling statement"), { code: "57014" }) });
+  });
+  await quietly(resumeOnce);
+  const attrs = lastEvent();
+  assert.equal(attrs.outcome, "error");
+  assert.equal(attrs.sqlstate, "57014");
+  assert.equal(attrs.user_id, "u1");
+  assert.equal(attrs.server_id, "s1");
+  assert.equal(attrs.joint_ids_count, 3);
+  assert.equal(attrs.statement_ms, 15_002);
+  assert.equal(attrs.max_seq_at_start, 25_000);
+  assert.equal(attrs.seq_gap, 24_990);
+});
+
+test("a read that failed before its statement leaves the counts out", async () => {
+  sync.mockImplementationOnce(async () => { throw new Error("before the statement"); });
+  await quietly(resumeOnce);
+  const attrs = lastEvent();
+  assert.equal("joint_ids_count" in attrs, false);
+  assert.equal("statement_ms" in attrs, false);
+  assert.equal("max_seq_at_start" in attrs, false);
+  assert.equal("seq_gap" in attrs, false);
+  assert.equal(attrs.user_id, "u1");
+});
+
+test("a max seq the read could not get is left out, and the rest still rides", async () => {
+  sync.mockImplementationOnce(async (...args: unknown[]) => {
+    const options = args[7] as { trace?: { statementMs?: number } };
+    options.trace!.statementMs = 9;
+    return { messages: [], lateCount: 0, horizonReset: false, snapshotXidSpan: null, horizon: null };
+  });
+  await resumeOnce();
+  const attrs = lastEvent();
+  assert.equal(attrs.outcome, "ok");
+  assert.equal(attrs.statement_ms, 9);
+  assert.equal("max_seq_at_start" in attrs, false);
+  assert.equal("seq_gap" in attrs, false);
+});
+
+// #proj-o11y:#61: which client resumed (the socket's clientKind), on every
+// event, answered or failed; a kind the server does not know is "other".
+test("every resume event carries the socket's client kind; an unknown or missing one is other", async () => {
+  const answered = async () => ({ messages: [], lateCount: 0, horizonReset: false, snapshotXidSpan: null, snapshotMaxSeq: null, horizon: null });
+  for (const kind of ["web", "desktop", "mobile", "cli"]) {
+    sync.mockImplementationOnce(answered);
+    await resumeOnce({ clientKind: kind });
+    assert.equal(lastEvent().client_kind, kind);
+  }
+  sync.mockImplementationOnce(answered);
+  await resumeOnce({ clientKind: "toaster" });
+  assert.equal(lastEvent().client_kind, "other");
+  sync.mockImplementationOnce(answered);
+  await resumeOnce();
+  assert.equal(lastEvent().client_kind, "other");
+
+  sync.mockImplementationOnce(async () => { throw new Error("boom"); });
+  await quietly(() => resumeOnce({ clientKind: "desktop" }));
+  assert.equal(lastEvent().outcome, "error");
+  assert.equal(lastEvent().client_kind, "desktop");
+  assert.equal(lastEvent().bounded, false);
+  assert.equal("bounded_admit" in lastEvent(), false, "no catchUp, no sinceHorizon: not admitted");
 });

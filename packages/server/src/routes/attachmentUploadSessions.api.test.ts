@@ -517,7 +517,7 @@ test("enabled fake uses canonical admission and P1 response schemas for the life
     const quotaBody = await json(quotaDenied) as { code: string; message: string; retryable: boolean; monthlyUpload: unknown };
     assert.equal(quotaBody.code, "FILE_UPLOAD_QUOTA_EXCEEDED");
     assert.equal(quotaBody.retryable, false);
-    assert.match(quotaBody.message, /^Monthly file upload quota exceeded\./);
+    assert.match(quotaBody.message, /^Monthly file upload quota exceeded: this file is 1\.0 KB, but only 0 B of this server's 100 MB monthly quota is left \(100 MB used\)\. It resets on [A-Z][a-z]{2} 1, \d{4} at 00:00 UTC\. See usage in Settings > Plan & billing\./);
     assert.deepEqual(quotaBody.monthlyUpload, {
       month: billingUsageMonth(),
       limitBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES,
@@ -685,6 +685,44 @@ test("existing sessions are non-disclosing across actors and servers and malform
       );
       assert.equal(response.status, 404, `malformed UUID stays outside the ${operation.label} contract route`);
       assert.deepEqual(fake.calls, callsBefore, `malformed UUID never calls fake ${operation.label}`);
+    }
+
+    // A uuid-shaped id outside RFC 9562 (nil, max, version 0) matches the
+    // route; it answers as an unknown upload does, not a contract-violation 500.
+    const answer = async (id: string, operation: (typeof malformedOperations)[number]) => {
+      const response = await fetch(
+        `${app.baseUrl}/api/attachments/upload-sessions/${id}${operation.suffix}`,
+        { method: operation.method, headers: fixture.headers, body: operation.method === "POST" ? "{}" : undefined },
+      );
+      return { status: response.status, body: await json(response) };
+    };
+    for (const operation of malformedOperations) {
+      const unknown = await answer(randomUUID(), operation);
+      assert.notEqual(unknown.status, 500, operation.label);
+      for (const id of ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", "12345678-1234-0234-0234-123456789abc"]) {
+        assert.deepEqual(await answer(id, operation), unknown, `${operation.label} ${id}`);
+      }
+    }
+  } finally {
+    await app.close();
+  }
+});
+
+test("a NUL in a new session's filename or mimeType is the contract's 400 and never reaches the service", async () => {
+  const fake = new FakeAttachmentUploadSessionService();
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true, attachmentUploadSessionService: fake });
+  try {
+    const fixture = await seedMemberFixture();
+    for (const overrides of [{ filename: "evil\u0000.mp4" }, { mimeType: "video/mp4\u0000" }]) {
+      const callsBefore = { ...fake.calls };
+      const response = await fetch(`${app.baseUrl}/api/attachments/upload-sessions`, {
+        method: "POST",
+        headers: fixture.headers,
+        body: JSON.stringify(createInput(fixture.channel.id, overrides)),
+      });
+      assert.equal(response.status, 400, JSON.stringify(overrides));
+      assert.deepEqual(await json(response), { code: "UPLOAD_INVALID_REQUEST", message: "The upload request is invalid.", retryable: false });
+      assert.deepEqual(fake.calls, callsBefore);
     }
   } finally {
     await app.close();

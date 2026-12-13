@@ -1,0 +1,54 @@
+// Edge-verifying Cloudflare Worker for private Raft attachments and private
+// thumbnails (#raft-architecture:#56). Isolated from `raft-content`: holds no
+// D1 database, no Porthole secret, no Raft API token, and no writable R2
+// binding. Reads only the private attachment / private thumbnail R2 buckets
+// over R2's S3 API using an Object-Read-Only token (never covering the public
+// CDN bucket or the dedicated Quarantine R2 bucket).
+//
+// Custom route (`media.<domain>/*`) MUST be configured Fail Closed in
+// Terraform / Cloudflare (never declared here).
+{
+  "name": "raft-media",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-24",
+  // Never expose `*.workers.dev` or preview hosts: requests MUST arrive through
+  // the Fail-Closed custom route on MEDIA_ORIGIN alone.
+  "workers_dev": false,
+  "preview_urls": false,
+  // Workers Logs and Traces MUST stay off because signed media URLs carry
+  // short-lived HMAC query parameters and filenames (`slock#18303` rule).
+  "observability": {
+    "enabled": false,
+    "logs": {
+      "enabled": false
+    },
+    "traces": {
+      "enabled": false
+    }
+  },
+  // No "routes", no "r2_buckets", no "d1_databases", no "kv_namespaces".
+  "vars": {
+    // Exact https origin of this media host (e.g. `https://media.raftusercontent.com`); required.
+    "MEDIA_ORIGIN": "",
+    // Primary Raft web app origin allowed to frame inline PDFs; required.
+    "APP_ORIGIN": "",
+    // Optional comma-separated extra app origins (https origins or `app://raft`).
+    "EXTRA_APP_ORIGINS": "",
+    // Optional comma-separated origins that frame the Raft app itself (Deck).
+    "FRAMED_BY_ORIGINS": "",
+    // Account R2 S3 endpoint origin (`https://<accountId>.r2.cloudflarestorage.com`); required.
+    "R2_ENDPOINT": "",
+    // Private direct-upload attachments bucket (`d` tag); required.
+    "R2_DIRECT_BUCKET": "",
+    // Private legacy attachments bucket (`l` tag); required.
+    "R2_LEGACY_BUCKET": "",
+    // Private bucket holding migrated thumbnails & SVG raster previews (`t` tag).
+    // MUST be a private bucket (may equal R2_DIRECT_BUCKET); NEVER the public CDN bucket.
+    "R2_PRIVATE_THUMBS_BUCKET": ""
+  }
+  // Secrets (synced via deployment secret store, NEVER in vars):
+  //   MEDIA_SIGNING_KEYS — comma-separated >=32-byte signing secrets (supports rotation)
+  //   R2_READ_ACCESS_KEY_ID, R2_READ_SECRET_ACCESS_KEY — R2 API token with
+  //     "Object Read only" scoped strictly to R2_DIRECT_BUCKET, R2_LEGACY_BUCKET,
+  //     and R2_PRIVATE_THUMBS_BUCKET (NEVER the Quarantine bucket or public CDN bucket)
+}

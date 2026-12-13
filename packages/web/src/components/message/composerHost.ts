@@ -87,9 +87,10 @@ export const TIMELINE_START_ABOVE_ROW = "pt-timeline-start";
 
 // A notice's row in the timeline (HistoryTopState: "Beginning of replies"):
 // a row's lead above its one mono-meta line and the row inset below it
-// (raft-ui timeline rhythm). The thread's "Loading replies" line takes the
-// same box and the notice's line height, so the replies under it start where
-// the loaded ones do.
+// (raft-ui timeline rhythm). The thread's "Loading replies" line and the
+// history's "Loading older ..." line take the same box and the notice's line
+// height: the replies under the one start where the loaded ones do, and the
+// other turns into "Beginning of ..." without moving a row.
 export const TIMELINE_NOTICE_ROW = "pt-timeline-lead pb-timeline-row";
 export const TIMELINE_NOTICE_LINE_HEIGHT = "leading-(--text-mono-meta--line-height)";
 

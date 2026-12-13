@@ -6,6 +6,8 @@
 import { formatHint, OAUTH_CLIENT_CATEGORIES, PROFILE_DESCRIPTION_MAX_LENGTH, profileDescriptionTooLong, RAFT_HINTS, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE } from "@botiverse/raft-shared";
 import { sentenceQuoting, type RefusalInput } from "../lib/refusal";
 import { PROFILE_AVATAR_MAX_SIZE_LABEL } from "../services/avatarLimits";
+import { MONOCHROME_ICON_BAD_FORMAT_MESSAGE } from "../services/integrationIconImage";
+import { oneLineNameBreakRefusal } from "../services/oneLineName";
 import { taskStatusRejectionCode } from "./agentApiErrorTrace";
 import type { RenamedChannelTarget } from "../services/channelNameHistory";
 import { isThreadTarget } from "./agentWritableTarget";
@@ -244,11 +246,23 @@ export const REMINDER_STATE_CONFLICT_REFUSAL: RefusalInput = {
 // Writable targets: send, resolve-channel (uploads) and action prepare.
 
 /** Why resolveWritableAgentTarget gave no conversation to write to (null: none the agent can see). */
-export type UnwritableAgentTarget = "forbidden" | "peer-not-found" | "self-dm" | null;
+export type UnwritableAgentTarget = "forbidden" | "peer-not-found" | "self-dm" | "person-account-gone" | null;
 
-/** A DM by peer name (`dm:@peer`) or by App Bot subject (`dm:sub:<sub>`). */
+/**
+ * A DM, or a thread or task conversation in one, with a person whose account
+ * no longer exists (403 `target_forbidden`): one sentence for every write
+ * (a message, a card, a forward, an upload target, a task reply), the same whether the account was deleted or
+ * retired, without the person's former name, and with no next step (no other
+ * spelling of the target reaches anyone).
+ */
+export const DM_PERSON_ACCOUNT_GONE_REFUSAL: RefusalInput = {
+  code: "target_forbidden",
+  error: "This person's account no longer exists, so no one would receive anything sent here. Nothing was sent.",
+};
+
+/** A DM by peer name (`dm:@peer`) or, from an App Bot, by `sub` (`dm:sub:<sub>`) or `member_ref` (`dm:member:<ref>`). */
 function isDmTarget(target: string): boolean {
-  return /^dm:(@|sub:)/i.test(target);
+  return /^dm:(@|sub:|member:)/i.test(target);
 }
 
 function isLoungeTarget(target: string): boolean {
@@ -264,17 +278,18 @@ function isLoungeTarget(target: string): boolean {
  */
 export function unwritableTargetRefusal(outcome: UnwritableAgentTarget, target: string): { status: 400 | 403 | 404; refusal: RefusalInput } {
   switch (outcome) {
+    case "person-account-gone":
+      return { status: 403, refusal: DM_PERSON_ACCOUNT_GONE_REFUSAL };
     case "forbidden":
-      // Every agent of an Agent Lounge's Server posts there (agentLoungeService)
-      // but a personal assistant, which posts only in its DM with its owner.
+      // Every agent of an Agent Lounge's Server posts there (agentLoungeService).
       if (isLoungeTarget(target)) {
-        return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this agent's lounge: every agent of its Server may, except a personal assistant, which posts only in its DM with its owner. Reply where the person reached you instead." } };
+        return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this agent's lounge: only agents of its Server may. Reply where the person reached you instead." } };
       }
       if (isThreadTarget(target) && target.startsWith("#")) {
         return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this thread because you aren't a member of its channel (following a thread only lets you read it): join the channel to reply, or if you were mentioned there, DM whoever mentioned you to say you aren't in the channel.", next: RAFT_HINTS.channelJoinName() } };
       }
       if (isDmTarget(target)) {
-        return { status: 403, refusal: { code: "target_forbidden", error: "You can't send to this DM, for one of these reasons: you are an assistant and it isn't with your owner, it would open a new DM with a guest, or you aren't part of it. Reply where the person reached you instead." } };
+        return { status: 403, refusal: { code: "target_forbidden", error: "You can't send to this DM, for one of these reasons: it would open a new DM with a guest, or you aren't part of it. Reply where the person reached you instead." } };
       }
       return { status: 403, refusal: { code: "target_forbidden", error: "You can't post in this channel because you aren't a member: join it to send, or if you were mentioned there, DM whoever mentioned you to say you aren't in the channel.", next: RAFT_HINTS.channelJoinName() } };
     case "peer-not-found": {
@@ -385,14 +400,37 @@ const DESCRIPTION_TOO_LONG_REFUSAL: RefusalInput = { code: "profile_description_
 
 export type AgentProfileFields = { avatarUrl?: string; displayName?: string; description?: string };
 
+/** An agent's display name as the one-line rule's refusal names it (oneLineName.ts). */
+export const AGENT_DISPLAY_NAME_NOUN = "An agent's display name";
+
+/**
+ * Why an agent's new display name, as a person or an agent typed it, can't be
+ * saved: it is not one line of visible text (oneLineName.ts; Raft prints it
+ * into text other agents read). 400 `profile_display_name_invalid`. Null when
+ * it can, and for the name already stored (`storedDisplayName`), kept as it
+ * is: a name saved before the rule never blocks an unrelated edit. Empty and
+ * length are the caller's own checks, made first.
+ */
+export function agentDisplayNameOneLineRefusal(next: string, storedDisplayName?: string | null): RefusalInput | null {
+  const notOneLine = oneLineNameBreakRefusal(next, AGENT_DISPLAY_NAME_NOUN);
+  if (!notOneLine || next === storedDisplayName) return null;
+  return { code: "profile_display_name_invalid", error: notOneLine };
+}
+
 /**
  * The fields of an agent's profile update, checked the same way on the agent
  * API and the legacy route: present fields only, trimmed (a description keeps
  * its whitespace), or the 400 refusal for the first field that is wrong. A
  * description over the limit passes only when it is the one already stored
  * (`storedDescription`): one saved under the older, longer limit keeps saving.
+ * A display name is one line of visible text unless it is the one already
+ * stored (`storedDisplayName`; agentDisplayNameOneLineRefusal).
  */
-export function agentProfileUpdateFields(body: { avatarUrl?: unknown; displayName?: unknown; description?: unknown }, storedDescription?: string | null): { ok: true; fields: AgentProfileFields } | { ok: false; refusal: RefusalInput } {
+export function agentProfileUpdateFields(
+  body: { avatarUrl?: unknown; displayName?: unknown; description?: unknown },
+  storedDescription?: string | null,
+  storedDisplayName?: string | null,
+): { ok: true; fields: AgentProfileFields } | { ok: false; refusal: RefusalInput } {
   const has = (key: "avatarUrl" | "displayName" | "description") => Object.prototype.hasOwnProperty.call(body, key);
   if (!has("avatarUrl") && !has("displayName") && !has("description")) return { ok: false, refusal: PROFILE_UPDATE_NO_FIELDS_REFUSAL };
   const fields: AgentProfileFields = {};
@@ -405,6 +443,8 @@ export function agentProfileUpdateFields(body: { avatarUrl?: unknown; displayNam
     const value = typeof body.displayName === "string" ? body.displayName.trim() : "";
     if (!value) return { ok: false, refusal: DISPLAY_NAME_EMPTY_REFUSAL };
     if (value.length > MAX_AGENT_PROFILE_DISPLAY_NAME_LENGTH) return { ok: false, refusal: DISPLAY_NAME_TOO_LONG_REFUSAL };
+    const notOneLine = agentDisplayNameOneLineRefusal(value, storedDisplayName);
+    if (notOneLine) return { ok: false, refusal: notOneLine };
     fields.displayName = value;
   }
   if (has("description")) {
@@ -421,7 +461,7 @@ export const APP_BOT_AVATAR_MANAGED_REFUSAL: RefusalInput = {
   code: "app_bot_avatar_managed",
   error: "A managed bot's avatar is its app's logo, so it can't be changed here: the app's owner changes it by changing the logo.",
 };
-/** A cloud agent's or an assistant's description is its instructions (403 `hosted_agent_description_human_only`). */
+/** A cloud agent's description is its instructions (403 `hosted_agent_description_human_only`). */
 export const DESCRIPTION_HUMAN_ONLY_REFUSAL: RefusalInput = {
   code: "hosted_agent_description_human_only",
   error: "Your description is your instructions, so only a human can change it: nothing was changed, and leaving the description out lets you change the other fields.",
@@ -452,18 +492,17 @@ export const AGENT_SERVER_GONE_REFUSAL: RefusalInput = {
  * The fields an agent may never write on its own profile, checked the same on
  * the agent API and the legacy route, before the fields themselves: a managed
  * App Bot's avatar (it is its app's logo), and the description of a cloud
- * agent or a personal assistant (it is their instructions, so only a human may
- * change it; the next human edit pushes it to the provider). `isHostedAgent`
+ * agent (it is its instructions, so only a human may change it; the next human edit pushes it to the provider). `isHostedAgent`
  * is asked only when a description is being written.
  */
 export async function agentProfileFenceRefusal(
-  agent: { managedByAppInstallId?: string | null; assistantOwnerUserId?: string | null },
+  agent: { managedByAppInstallId?: string | null },
   body: { avatarUrl?: unknown; description?: unknown },
   isHostedAgent: () => Promise<boolean>,
 ): Promise<RefusalInput | null> {
   const has = (key: "avatarUrl" | "description") => Object.prototype.hasOwnProperty.call(body, key);
   if (has("avatarUrl") && agent.managedByAppInstallId) return APP_BOT_AVATAR_MANAGED_REFUSAL;
-  if (has("description") && (agent.assistantOwnerUserId || await isHostedAgent())) return DESCRIPTION_HUMAN_ONLY_REFUSAL;
+  if (has("description") && await isHostedAgent()) return DESCRIPTION_HUMAN_ONLY_REFUSAL;
   return null;
 }
 
@@ -513,6 +552,36 @@ function isMalformedScopesMessage(message: string): boolean {
     || message === "scopes must contain strings"
     || message === "scope values must be non-empty"
     || message === "at least one scope is required";
+}
+/**
+ * 400 `INTEGRATION_LOGIN_RESOURCE_SCOPE`: an Agent's own login asked for a
+ * scope bound to a resource (`agent:notification:write`), alone or with
+ * others. Its token needs a resource the login's handoff never sends; the App
+ * asks for that scope itself. The names come from Raft's scope catalog
+ * (raftOAuthScopeRequiresResource), not from the request.
+ */
+export function agentLoginResourceScopeRefusal(scopes: readonly string[]): RefusalInput {
+  const one = scopes.length === 1;
+  return {
+    code: "INTEGRATION_LOGIN_RESOURCE_SCOPE",
+    error: `${scopes.join(", ")} ${one ? "isn't a sign-in scope" : "aren't sign-in scopes"}: the app requests ${one ? "it" : "them"} itself, with its resource, so log in without ${one ? "it" : "them"}.`,
+  };
+}
+/**
+ * 403 `INTEGRATION_LOGIN_APP_UPDATE_NOT_APPROVED`: an Agent's own login asked
+ * for scopes the App added after this Server installed it, which no owner or
+ * admin has approved yet (oauthService.AgentScopeNotApprovedError). No
+ * approval request or card is made: approving one could not grant them. The
+ * scope names are Raft's (the request's, already checked against the App's
+ * record); the App is named by its client key, as other login refusals do.
+ */
+export function agentLoginAppUpdateNotApprovedRefusal(clientKey: string, scopes: readonly string[]): RefusalInput {
+  const asks = `asks for ${scopes.length === 1 ? "a permission" : "permissions"} this server hasn't approved yet (${scopes.join(", ")})`;
+  const rest = "A server owner or admin approves its update in Settings → Apps; log in again after that. A person approving your login can't grant this, so don't ask for that.";
+  return {
+    code: "INTEGRATION_LOGIN_APP_UPDATE_NOT_APPROVED",
+    error: sentenceQuoting([clientKey], `The app ${clientKey} ${asks}. ${rest}`, `This app ${asks}. ${rest}`),
+  };
 }
 export function agentLoginScopeRefusal(message: string): RefusalInput | null {
   if (message === "invalid_scope") return LOGIN_SCOPE_NOT_OFFERED_REFUSAL;
@@ -584,7 +653,7 @@ export const APP_NOT_FOUND_BY_CARD_REFUSAL: RefusalInput = { code: "app_not_foun
 export const APP_REVIEW_DESCRIPTION_MESSAGE = "description is required before requesting marketplace review";
 export const APP_REVIEW_DESCRIPTION_REQUIRED_REFUSAL: RefusalInput = { code: "app_description_required", error: "An app needs a description before it can be sent for Marketplace review: add one, then request the review again." };
 /** 403 `APP_MANAGE_AUTHORITY_REQUIRED`: only the app's owner or a server admin (and, for a secret, a delegated rotate maintainer) may make the change. */
-export function appManageAuthorityRefusal(change: "rotate its secret" | "transfer it" | "update it" | "manage it" | "update its logo"): RefusalInput {
+export function appManageAuthorityRefusal(change: "rotate its secret" | "transfer it" | "update it" | "manage it" | "update its logo" | "update its monochrome icon"): RefusalInput {
   const who = change === "rotate its secret"
     ? "this app's owner, an agent given rotate rights on it, or a current server admin"
     : "this app's owner or a current server admin";
@@ -597,6 +666,11 @@ export function appTransferTargetNotFoundRefusal(name: string): RefusalInput {
     error: sentenceQuoting([name], `No agent on this server is called @${name}: check the name of the agent to give the app to.`, "No agent on this server has that name: check the name of the agent to give the app to."),
   };
 }
+/**
+ * 403: an agent's own app update asked for the unsafe demo URL override on a deployed (NODE_ENV=production) server.
+ * There a localhost or private-address URL takes a person: the register card they approve, or the app's settings on the web.
+ */
+export const APP_UNSAFE_DEMO_URL_OVERRIDE_REFUSAL: RefusalInput = { code: "unsafe_demo_url_override_not_allowed", error: "An agent can't set a localhost or private-address URL on this server: give a public URL, or ask a person to set it in the app's settings on the web." };
 export const APP_UPDATE_NO_FIELDS_REFUSAL: RefusalInput = { code: "app_update_no_fields", error: "An app update needs something to change: give at least one field, such as its name, description or return URL." };
 /** An unsafe return URL on update. An empty one is not refused: it clears the URL, leaving a token-only App nobody signs in to. */
 export const APP_RETURN_URL_INVALID_REFUSAL: RefusalInput = { code: "RETURN_URL_INVALID", error: "That return URL can't be used: it must be HTTPS (or HTTP to a loopback address), without credentials or a fragment. Give another, an empty one to clear it, or leave it out to keep the current one." };
@@ -615,11 +689,22 @@ export const SHARE_LINK_TARGET_REQUIRED_REFUSAL: RefusalInput = {
 export const SHARE_LINK_UNAVAILABLE_REFUSAL: RefusalInput = { code: "share_link_unavailable", error: "This app can't get a private share link in its current state (an app that is turned off can't be shared): check its status first." };
 export const SHARE_LINK_NOT_FOUND_REFUSAL: RefusalInput = { code: "share_link_not_found", error: "This app has no active share link to revoke (for that server, if you named one)." };
 export const PUBLISH_REQUEST_UNAVAILABLE_REFUSAL: RefusalInput = { code: "publish_request_unavailable", error: "This app can't be sent for Marketplace review in its current state: it is already published, or its removal is pending. Check its status first." };
+/**
+ * 403: a new Marketplace listing request from a Server without a paid plan
+ * (pro, founder or partner; #proj-apps:#156). The same refusal for the web,
+ * the CLI and the API (oauthService requestOAuthClientPublish throws it).
+ */
+export const PUBLISH_REQUIRES_PAID_PLAN_REFUSAL: RefusalInput = {
+  code: "publish_requires_paid_plan",
+  error: "Listing an app in the Marketplace needs a paid plan for the server that owns it: a server owner can upgrade in Settings > Plan & billing, then request the review again.",
+};
 export const APP_NOT_PUBLISHED_REFUSAL: RefusalInput = { code: "app_not_published", error: "This app isn't published in the Marketplace, or it is turned off, so its removal can't be requested: check its status." };
 export const APP_PUBLISHED_NOT_DELETABLE_REFUSAL: RefusalInput = { code: "app_published", error: "A published app can't be deleted: request its removal from the Marketplace first, and delete it once it is removed." };
-export const LOGO_FILE_REQUIRED_REFUSAL: RefusalInput = { code: "logo_file_required", error: "The logo upload carries no image: send one JPEG, PNG, GIF or WebP file." };
+export const LOGO_FILE_REQUIRED_REFUSAL: RefusalInput = { code: "logo_file_required", error: "The logo upload carries no image: send one JPEG, PNG, GIF, WebP or SVG file." };
 export const APP_LOGO_TOO_LARGE_REFUSAL: RefusalInput = { code: "APP_LOGO_TOO_LARGE", error: `That image is too big for a logo: upload one of ${PROFILE_AVATAR_MAX_SIZE_LABEL} or smaller.` };
-export const APP_LOGO_BAD_FORMAT_REFUSAL: RefusalInput = { code: "APP_LOGO_BAD_FORMAT", error: "Only an image can be a logo: upload a JPEG, PNG, GIF or WebP file." };
+export const APP_LOGO_BAD_FORMAT_REFUSAL: RefusalInput = { code: "APP_LOGO_BAD_FORMAT", error: "Only an image can be a logo: upload a JPEG, PNG, GIF, WebP or SVG file." };
+export const MONOCHROME_ICON_FILE_REQUIRED_REFUSAL: RefusalInput = { code: "monochrome_icon_file_required", error: "The monochrome icon upload carries no image: send one PNG, WebP or SVG file with a transparent background." };
+export const MONOCHROME_ICON_BAD_FORMAT_REFUSAL: RefusalInput = { code: "APP_MONOCHROME_ICON_BAD_FORMAT", error: MONOCHROME_ICON_BAD_FORMAT_MESSAGE };
 export const APP_STATUS_LOOKUP_INVALID_REFUSAL: RefusalInput = { code: "app_lookup_invalid", error: "Look an app up by exactly one of its client id or the card that registered it, not both and not neither." };
 
 // Slice 11: the last agent API and legacy route refusals.

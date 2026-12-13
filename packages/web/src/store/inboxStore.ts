@@ -2,23 +2,23 @@ import { currentTimeMs, resolveMarkUnreadOutcome } from "@botiverse/raft-shared"
 import { foldInboxRefreshTrigger, listFetchReasonHeaders } from "./listFetchReason";
 import { compareActivitySeq, safeSeqToDecimalString } from "./activitySeq";
 import { inboxRefreshWaitsForShow } from "./hiddenOwedReads";
-import { decrementInboxGroupCounts, hasInboxGroup, incrementInboxGroupCounts, preserveSelectedInboxGroup, sortInboxGroupsByRecentActivity, touchInboxGroupActivity } from "./inboxGroups";
+import { decrementInboxGroupCounts, hasInboxGroup, incrementInboxGroupCounts, preserveSelectedInboxGroup, sortInboxGroupsByRecentActivity } from "./inboxGroups";
 import type { InboxGroupCount } from "./inboxGroups";
 import { keepUnreadOverReadBehind, servedReadBehindScopes } from "./inboxServedReadBehind";
-import { checkInPlaceDrift, inPlaceUnreadOf, LIVE_ROW_SKIPPED, liveMessageRepeatSkipsReread, liveMessageRereadOutcome, liveRereadRefusal, liveRowReceipt, liveRowRefused, liveUnreadFields, noteInPlaceRow, noteInPlaceRowAbsent, noteLiveApplied, skippedRereadFrontiers } from "./inboxInPlaceUnread";
+import { checkInPlaceDrift, inPlaceUnreadOf, LIVE_ROW_SKIPPED, liveRereadRefusal, liveRowReceipt, liveRowRefused, liveUnreadFields, noteInPlaceRow, noteInPlaceRowAbsent, noteLiveApplied } from "./inboxInPlaceUnread";
 import { quietLineLeavesRow } from "./quietLine";
 import { catchUpVerdict, keptChannelRowToRevive, keptThreadRowToRevive, NOT_BEHIND, reviveLive } from "./activityUnreadRevive";
 import type { InboxCatchUpTarget } from "./activityUnreadRevive";
 import { decideReadPersisted, registerReadPersistedPort, settleReadPersistedWaits } from "./inboxReadPersistedRow";
 import { INBOX_RESET_MIN_GAP_MS, gateInboxReset, inboxViewKey, resetInboxResetGate, runAfterInboxResetGap } from "./inboxResetGate";
-import { markUnreadByPosition, mergeAnswerByPosition, receiveLiveByPosition, registerInboxRowPositionStore, rowPositionOn } from "./inboxRowPosition";
+import { isLiveMovedRow, markUnreadByPosition, mergeAnswerByPosition, receiveLiveByPosition, registerInboxRowPositionStore } from "./inboxRowPosition";
 import { reportListRowsLowered } from "./inboxListRowLowered";
 import { noteServedInboxRows } from "./inboxCountedIds";
 import { inPlaceUnreadTotals, isUnreadInboxFilter, lateLivePatch } from "./inboxLivePatch";
 import { adjudicateServedUnreadAgainstLedger } from "./inboxLedgerAdjudication";
 import { projectInboxItem } from "./inboxReadProjection";
 export { isUnreadInboxFilter };
-import type { InboxLiveUnread, LiveRowReceipt, RereadOutcome } from "./inboxInPlaceUnread";
+import type { InboxLiveUnread, LiveRowReceipt } from "./inboxInPlaceUnread";
 import type { InboxRefreshTriggerCount, ListFetchReason } from "./listFetchReason";
 import { create } from "zustand";
 import type { StoreApi } from "zustand";
@@ -32,6 +32,8 @@ import { postReadAllCoalesced } from "./transport/inboxTransport";
 import { registerServerReset } from "./serverResetRegistry";
 import { conversationReadInboxItem, getInboxItemKey, inboxItemChannelId, inboxRowActivityAt, preserveLoadedInboxTail, readInboxItem, retractInboxItemPreview, savedThreadRowsOverServed, unreadInboxItem } from "./inboxItem";
 import { clearInboxDoneRows, forgetInboxDoneRow, inboxDoneMarkerOnlyCaughtUp, noteInboxDoneCommitted, noteInboxDoneRow, reportInboxDoneFailed } from "./inboxDoneRows";
+import type { ActivityDoneHoldKind } from "../utils/activityDoneTrace";
+import { clearInboxDoneFrontierHolds, forgetInboxDoneFrontierHold, holdInboxDoneFrontier, inboxDoneFrontierHoldKeepsOut, releaseInboxDoneFrontierHolds, restartInboxDoneFrontierHold } from "./inboxDoneFrontierHold";
 import { installInboxUnreadFlipTrace, withInboxUnreadSource } from "./inboxUnreadFlipTrace";
 import { isObjectActivityRow, parseObjectActivityRow } from "./objectActivityRow";
 import {
@@ -77,7 +79,7 @@ import type {
   ReadStateProjection,
 } from "./readStateSync";
 import { clearAllMarkedUnreadForRead, isScopeMarkedUnread } from "./markedUnreadStore";
-import type { InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger, InboxScopeReadFrontier, ObjectInboxFields, ObjectInboxItem, SummarizedObjectKind } from "@botiverse/raft-shared";
+import type { ChannelLoungeAgent, InboxInsertRefusal, InboxRefreshRefusal, InboxRefreshTrigger, InboxScopeReadFrontier, ObjectInboxFields, ObjectInboxItem, SummarizedObjectKind } from "@botiverse/raft-shared";
 import { isTaskConversationItem, normalizeTaskConversationRow } from "../utils/taskConversation";
 import type { TaskConversationRowFields } from "../utils/taskConversation";
 import { bootListKey, noteFreshLoad, useServerStore } from "./serverStore";
@@ -170,6 +172,8 @@ export type InboxItem =
       latestDelegatedBy?: DelegatedByWire | null;
       /** RFC 077: the latest message was retracted by its owner; absent from older servers. */
       latestRetracted?: boolean;
+      /** Delete for me (slock#18123): this person hid the latest message and nothing before it is visible; the preview and sender come empty. */
+      latestHiddenForMe?: boolean;
       /** The latest message's sender's avatar, for a sender in neither of this
        *  server's rosters (a joint channel's other server); absent from older servers. */
       senderAvatarUrl?: string | null;
@@ -180,6 +184,8 @@ export type InboxItem =
        * never enters the store, so the adapter stays its only interpreter. */
       readStateLatestActivitySeq?: string | null;
       doneAt?: string | null;
+      /** When the row's channel (`channelId`) is an Agent Lounge: whose (#triage:#789); absent for any other channel, a DM, and from older servers. */
+      loungeAgent?: ChannelLoungeAgent;
     }
   | {
       kind: "thread";
@@ -199,11 +205,15 @@ export type InboxItem =
       latestDelegatedBy?: DelegatedByWire | null;
       /** RFC 077: the latest reply was retracted by its owner; absent from older servers. */
       latestRetracted?: boolean;
+      /** Delete for me (slock#18123): this person hid the latest message and nothing before it is visible; the preview and sender come empty. */
+      latestHiddenForMe?: boolean;
       /** The latest reply's sender's avatar, for a sender in neither of this
        *  server's rosters (a joint channel's other server); absent from older servers. */
       senderAvatarUrl?: string | null;
       /** RFC 077: the thread's parent message was retracted by its owner; absent from older servers. */
       parentRetracted?: boolean;
+      /** Delete for me (slock#18123): this person hid the thread's root; its preview is empty. */
+      hiddenForMe?: boolean;
       latestActivityMessageId: string;
       /** Authoritative content-frontier message seq (DB bigint canonical decimal
        * string) — task #361 three-axis contract. This is the Done/read/reactivation
@@ -230,6 +240,8 @@ export type InboxItem =
       doneAt?: string | null;
       isFollowing?: boolean;
       unfollowedAt?: string | null;
+      /** When the parent channel (`parentChannelId`) is an Agent Lounge: whose (#triage:#789); absent for any other channel, under a DM, and from older servers. */
+      loungeAgent?: ChannelLoungeAgent;
     } & TaskConversationRowFields
   | ObjectActivityItem
   | {
@@ -411,7 +423,7 @@ export interface InboxState {
   conversationLatestReadableSeq: (channelId: string) => string | null;
   clearReadForChannel: (channelId: string) => void;
   applyReadStateProjection: (channelId: string, projection: ReadStateProjection) => void;
-  /** `live`: a live message's unread, patched in place on its existing row (#244). `skipped`: its re-read can be skipped (step 3b); else `refused` says why not. */
+  /** `live`: a live message's unread, patched in place on its existing row (#244). `skipped`: its re-read can be skipped (a quiet line, the per-row position rule); else `refused` says why not. */
   receiveThreadReply: (message: Message, live?: InboxLiveUnread) => LiveRowReceipt;
   /** A live channel or DM message: patch its existing row's preview, sender and time, and with `live` its unread (#244); never a new row. As receiveThreadReply. */
   receiveChannelMessage: (message: Message, live?: InboxLiveUnread) => LiveRowReceipt;
@@ -804,6 +816,7 @@ function clearInboxLocalDoneSuppressions() {
   inboxLocalDoneSuppressionUntil = 0;
   inboxLocalDoneSuppressedMarkers.clear();
   inboxLocalDoneSuppressedUntil.clear();
+  clearInboxDoneFrontierHolds();
   clearInboxDoneRows();
 }
 
@@ -977,7 +990,28 @@ function rememberInboxLocalReadSuppression(item: ActivityPersistedItem, nowMs = 
 export function forgetInboxLocalDoneSuppression(item: ActivityPersistedItem) {
   inboxLocalDoneSuppressedMarkers.delete(getInboxItemKey(item));
   inboxLocalDoneSuppressedUntil.delete(getInboxItemKey(item));
+  forgetInboxDoneFrontierHold(getInboxItemKey(item));
   forgetInboxDoneRow(getInboxItemKey(item));
+}
+
+/**
+ * markDone's hold for `item`: on its read-state marker when it has one, else
+ * (#triage:#694, inboxDoneFrontierHold) on its exact doneFrontierSeq. None
+ * for a row with neither (an older server's row has no frontier).
+ */
+function armInboxLocalDoneHold(item: ActivityPersistedItem, nowMs = currentTimeMs()): ActivityDoneHoldKind | null {
+  forgetInboxDoneFrontierHold(getInboxItemKey(item));
+  if (inboxItemLatestMarker(item) !== null) {
+    rememberInboxLocalDoneSuppression(item, nowMs);
+    return "marker";
+  }
+  return coverInboxDoneFrontierHold(holdInboxDoneFrontier(item, nowMs)) ? "frontier" : null;
+}
+
+/** A frontier hold's deadline (null: none) joins the Done holds' fast path; true when there is one. */
+function coverInboxDoneFrontierHold(until: number | null): boolean {
+  if (until !== null) inboxLocalDoneSuppressionUntil = Math.max(inboxLocalDoneSuppressionUntil, until);
+  return until !== null;
 }
 
 /** Claim the newest mark-done generation for this row (#5690 fence). */
@@ -1129,6 +1163,12 @@ function applyInboxLocalDoneSuppressions(
 
     const key = getInboxItemKey(item);
     const suppressedMarker = inboxLocalDoneSuppressedMarkers.get(key);
+    const frontierHeld = suppressedMarker === undefined ? inboxDoneFrontierHoldKeepsOut(key, item, nowMs) : undefined; // #triage:#694
+    if (frontierHeld !== undefined) {
+      if (!frontierHeld) nextItems.push(item);
+      else [suppressedCount, suppressedUnreadCount] = [suppressedCount + 1, suppressedUnreadCount + item.unreadCount];
+      continue;
+    }
     const marker = inboxItemLatestMarker(item);
     const expired = nowMs > (inboxLocalDoneSuppressedUntil.get(key) ?? 0);
     const newer = suppressedMarker !== undefined && inboxMarkerIsNewer(marker, suppressedMarker);
@@ -1866,7 +1906,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         // A revived row this current answer leaves out (catchUpVerdict): the list shows its copy, read, meanwhile.
         if (catchUp.keepShown) noteActivityUnreadRowsRead([catchUp.keepShown]);
         noteServedInboxRows(incomingItems, reset);
-        if (reset && allScope && requestSortDirection === "desc") checkInPlaceDrift(current.items, nextItems, readBehind, backend);
+        if (reset && allScope && requestSortDirection === "desc") checkInPlaceDrift(current.items, nextItems, readBehind, backend, isLiveMovedRow);
         // #244 step 2 (inbox_row_position_v1): then each answered row merges by the per-row position rule.
         const preserved = mergeAnswerByPosition(reset
           ? keepUnreadOverReadBehind((() => {
@@ -1904,7 +1944,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         const keptUnreadCount = keptUnread.fellOut.reduce((sum, row) => sum + row.unreadCount, 0);
         // Stryker disable all: total-count arithmetic combines pre-existing local suppressions with projection deltas; the focused read-state tests assert row/total outcomes, not each arithmetic mutant.
         const merged = applyKnownReadStateProjectionsToItems(keptUnread.items);
-        if (reset) reportListRowsLowered({ served: incomingItems, servedFrontiers, ledgerOf: (scopeId) => getAcceptedReadState(requestServerId, scopeId), before: current.items, reason: opts.reason, trigger: opts.trigger?.trigger, rowPosition: rowPositionOn(requestServerId),
+        if (reset) reportListRowsLowered({ served: incomingItems, servedFrontiers, ledgerOf: (scopeId) => getAcceptedReadState(requestServerId, scopeId), before: current.items, reason: opts.reason, trigger: opts.trigger?.trigger,
           projectionOf: (scopeId) => getAcceptedReadStateProjection(requestServerId, scopeId), loadedSeqOf: loadedMessageSeqIn,
           stages: [["ledger", ledgerAdjudicated.items], ["local_read", readSuppression.items], ["done", doneSuppression.items], ["read_hold", acceptedReadHold.items], ["merge", preserved.items], ["projection", merged]] });
         const projectionUnreadDelta = merged.reduce((sum, item) => sum + item.unreadCount, 0)
@@ -2324,8 +2364,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     // Done is still observable afterwards.
     const doneGeneration = issueInboxDoneGeneration(item);
     const [shownItem, clickedAtMs] = [options?.accepted ?? item, options?.clickedAtMs ?? currentTimeMs()];
-    rememberInboxLocalDoneSuppression(item);
-    noteInboxDoneRow(itemKey, item, shownItem, clickedAtMs, inboxItemLatestMarker(item) !== null);
+    noteInboxDoneRow(itemKey, item, shownItem, clickedAtMs, armInboxLocalDoneHold(item));
     if (listedItem) get().removeItem(item);
 
     useMessageStore.getState().clearUnread(channelId);
@@ -2344,7 +2383,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         // POST /read-all for the old thread against it — the generation fence
         // only stopped the later inbox GET. (@赵梓淇)
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
-        noteInboxDoneCommitted(itemKey, item); // trace only (#triage:#656)
+        noteInboxDoneCommitted(itemKey, item, coverInboxDoneFrontierHold(restartInboxDoneFrontierHold(itemKey, currentTimeMs()))); // trace only (#triage:#656); the frontier hold's cap from here (#triage:#694)
         // markDone owns the single awaited, generation-fenced authoritative
         // refresh below. Without this scope the read-all persisted notification
         // fires a SECOND background refreshInbox that is neither awaited nor
@@ -2378,7 +2417,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           ? { channelId: item.channelId }
           : { channelId: item.channelId, throughActivitySeq, frontierSpace: "storage" as const });
         if (!isCurrentInboxDoneGeneration(item, doneGeneration)) return;
-        noteInboxDoneCommitted(itemKey, item); // trace only (#triage:#656)
+        noteInboxDoneCommitted(itemKey, item, coverInboxDoneFrontierHold(restartInboxDoneFrontierHold(itemKey, currentTimeMs()))); // trace only (#triage:#656); the frontier hold's cap from here (#triage:#694)
         // Refresh while still suppressed and keep it — see the thread branch.
         await get().refreshInbox();
         releaseInboxDoneGeneration(item, doneGeneration);
@@ -2656,6 +2695,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
   // behavior tests; the version ledger branches above are
   // exercised through refreshInbox rather than mutation-testing store wiring.
   receiveThreadReply: (message, live) => {
+    // A quiet line does not bring a Done row back (quietLine.ts), so it keeps the hold.
+    if (!quietLineLeavesRow(message, message.conversationContext?.channelType === "task" ? "task" : "thread")) releaseInboxDoneFrontierHolds(message.channelId);
     if (receiveLiveByPosition(message, live, "thread")) return LIVE_ROW_SKIPPED;
     let traceInput: Parameters<typeof traceActivityInboxTransition>[0] | null = null;
     let kept = true;
@@ -2680,11 +2721,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         return counted?.patch ?? state;
       };
       if (existing.latestActivityMessageId === message.id) {
-        // #244 step 3b: the same reply again skips its re-read only if the first did and it counts nothing new.
-        const repeatSkips = !!live && liveMessageRepeatSkipsReread(existing, inboxListSettled(state, true));
         const patch = existing.latestActivitySeq == null ? state : late();
-        skipsReread = repeatSkips && patch === state;
-        return skipsReread ? patch : refuse(patch === state ? "repeat" : "repeat_counted", patch);
+        return refuse(patch === state ? "repeat" : "repeat_counted", patch);
       }
       // task #361 legacy socket recency guard: only advance the thread row when this
       // reply is strictly newer than the current content frontier. An old/duplicate
@@ -2706,11 +2744,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         if (compareActivitySeq(incomingSeq, currentSeq) <= 0) return refuse("not_newer", late());
       }
       const fromIndex = state.items.indexOf(existing);
-      // #244 step 3b: decided on the row as listed before the patch.
-      const listSettled = inboxListSettled(state, true) && hasInboxGroup(state.groups, existing);
-      const reread: RereadOutcome | null = liveMessageRereadOutcome(existing, message, live, listSettled);
-      skipsReread = reread === "skipped";
-      refused = liveRereadRefusal(reread, live, listSettled);
+      // #244: why it re-reads, decided on the row as listed before the patch.
+      refused = liveRereadRefusal(live, inboxListSettled(state, true) && hasInboxGroup(state.groups, existing));
       const next: ThreadInboxItem = {
         ...existing,
         latestActivityPreview: message.content,
@@ -2729,11 +2764,10 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         lastActivityAt: message.createdAt,
         lastReplyAt: message.createdAt,
         ...liveUnreadFields(existing, message, revived ? reviveLive(live) : live),
-        ...(skipsReread && incomingSeq != null ? skippedRereadFrontiers(existing, incomingSeq) : {}),
       };
       if (revived && incomingSeq != null) noteInboxCatchUpTarget(message.channelId, incomingSeq, true, getInboxItemKey(next));
       rememberLocalThreadActivity(next);
-      if (live) noteInPlaceRow(next, live, message, reread);
+      if (live) noteInPlaceRow(next, live, message);
       kept = noteLiveApplied(next, message, live);
 
       const nextItems = [
@@ -2752,7 +2786,6 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       return {
         items: nextItems,
         ...inPlaceUnreadTotals(state, next, next.unreadCount - existing.unreadCount, !!revived),
-        ...(skipsReread ? { groups: touchInboxGroupActivity(state.groups, next, message.createdAt) } : {}),
       };
     });
     if (traceInput) {
@@ -2773,6 +2806,7 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     if (conversationType === "thread" || conversationType === "task") return liveRowRefused("not_listed");
     // #319: a quiet line leaves this person's channel or DM row as it is, a Done one hidden. Nothing to re-read.
     if (quietLineLeavesRow(message, "channel")) return LIVE_ROW_SKIPPED;
+    releaseInboxDoneFrontierHolds(message.channelId);
     if (receiveLiveByPosition(message, live, "channel")) return LIVE_ROW_SKIPPED;
     const incomingSeq = safeSeqToDecimalString(message.seq);
     if (incomingSeq == null) return liveRowRefused("no_seq");
@@ -2783,7 +2817,6 @@ export const useInboxStore = create<InboxState>((set, get) => ({
     let patched = false;
     let reopened = false;
     let kept = true;
-    let skipsReread = false;
     let refused: InboxRefreshRefusal | undefined;
     set((state) => {
       const refuse = (why: InboxRefreshRefusal) => { refused = why; return state; };
@@ -2800,14 +2833,9 @@ export const useInboxStore = create<InboxState>((set, get) => ({
       // Same guard as thread rows: only a strictly newer seq moves a row that has one.
       if (!existing.latestActivitySeq) return refuse("patch_incomplete");
       if (compareActivitySeq(incomingSeq, existing.latestActivitySeq) <= 0) {
-        // #244 step 3b: the same message again skips its re-read only if the first did and it counts nothing new.
         refused = existing.lastMessageId === message.id ? "repeat" : "not_newer";
-        const repeatSkips = refused === "repeat" && !!live && liveMessageRepeatSkipsReread(existing, inboxListSettled(state, true));
         const counted = lateLivePatch(state, existing, message, live);
-        if (!counted) {
-          skipsReread = repeatSkips;
-          return state;
-        }
+        if (!counted) return state;
         kept = counted.kept;
         if (refused === "repeat") refused = "repeat_counted";
         // A lagging answer keeps the row's in-place count, this one included.
@@ -2815,11 +2843,8 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         if (local?.seq === existing.latestActivitySeq && counted.next.unreadCount > existing.unreadCount) local.counts = true;
         return counted.patch;
       }
-      // #244 step 3b: decided on the row as listed before the patch.
-      const listSettled = inboxListSettled(state, true) && hasInboxGroup(state.groups, existing);
-      const reread: RereadOutcome | null = liveMessageRereadOutcome(existing, message, live, listSettled);
-      skipsReread = reread === "skipped";
-      refused = liveRereadRefusal(reread, live, listSettled);
+      // #244: why it re-reads, decided on the row as listed before the patch.
+      refused = liveRereadRefusal(live, inboxListSettled(state, true) && hasInboxGroup(state.groups, existing));
       const next: ChannelInboxItem & { latestActivitySeq: string } = {
         ...existing,
         lastMessageId: message.id,
@@ -2835,12 +2860,11 @@ export const useInboxStore = create<InboxState>((set, get) => ({
         // until the next load (the client rosters still apply).
         senderAvatarUrl: message.senderId === existing.lastMessageSenderId ? existing.senderAvatarUrl : null,
         ...liveUnreadFields(existing, message, revived ? reviveLive(live) : live),
-        ...(skipsReread ? skippedRereadFrontiers(existing, incomingSeq) : {}),
       };
       // Before the catch-up below, which then keeps this target (same seq).
       if (revived) noteInboxCatchUpTarget(message.channelId, incomingSeq, true, getInboxItemKey(next));
       rememberLocalChannelActivity(next, !!live?.counts || inboxChannelActivityHighWater.get(next.channelId)?.counts === true);
-      if (live) noteInPlaceRow(next, live, message, reread);
+      if (live) noteInPlaceRow(next, live, message);
       kept = noteLiveApplied(next, message, live);
       patched = true;
       return {
@@ -2848,14 +2872,12 @@ export const useInboxStore = create<InboxState>((set, get) => ({
           ? [next, ...state.items.filter((item) => item !== existing)]
           : state.items.map((item) => item === existing ? next : item),
         ...inPlaceUnreadTotals(state, next, next.unreadCount - existing.unreadCount, !!revived),
-        ...(skipsReread ? { groups: touchInboxGroupActivity(state.groups, next, message.createdAt) } : {}),
       };
     });
-    // A skipped re-read has no answer to chase: the row is held (rememberLocalChannelActivity) until one catches up.
-    if (patched && !skipsReread) noteInboxCatchUpTarget(message.channelId, incomingSeq);
+    if (patched) noteInboxCatchUpTarget(message.channelId, incomingSeq);
     else if (reopened) noteInboxCatchUpTarget(message.channelId, incomingSeq, true);
     if (!kept) requestInboxBackgroundRefresh("counted_cap");
-    return liveRowReceipt(skipsReread, kept, refused);
+    return liveRowReceipt(false, kept, refused);
   },
 
   updateThreadActivityMeta: (threadChannelId, replyCount, lastReplyAt) => set((state) => {

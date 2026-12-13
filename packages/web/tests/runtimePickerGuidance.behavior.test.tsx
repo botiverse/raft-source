@@ -20,7 +20,7 @@ afterEach(() => cleanup());
 const intl = createIntl({ locale: "en", messages: mergedMessages("en") });
 const formatMessage = intl.formatMessage as Parameters<typeof runtimePickerGuidance>[2];
 
-const CURSOR_HINT = "May be harder to correct in Raft: it can't take new instructions mid-task or split work into parallel tasks.";
+const CURSOR_HINT = "Can't be redirected mid-task, and slower on complex tasks.";
 
 function row(value: string, label: string): RuntimePickerRow {
   return { value, label, disabled: false, capabilityStatus: "available", ...runtimePickerGuidance(value, false, formatMessage) };

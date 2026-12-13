@@ -4,6 +4,10 @@
  * checked against the patched rows (`activity:inplace_check`: noop when the
  * answer agrees, conflict when not, with the trigger and whether the row was
  * listed when the event came).
+ *
+ * The per-row position rule (inboxRowPosition.ts; flag inbox_row_position_v1
+ * retired, always on) takes every listed row but a joint one, so this legacy
+ * patch is driven here on joint rows, the rows it still serves.
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -36,7 +40,7 @@ function makeChannelItem(overrides: Partial<ChannelItem> = {}): ChannelItem {
     kind: "channel",
     channelId: "channel-244",
     channelName: "general",
-    channelType: "channel",
+    channelType: "joint",
     lastMessageId: "message-1",
     latestActivitySeq: "100",
     firstUnreadMessageId: null,
@@ -198,6 +202,7 @@ function makeThreadItem(overrides: Record<string, unknown> = {}): InboxItem {
     threadChannelId: "thread-244",
     parentMessageId: "parent-1",
     parentChannelId: "channel-244",
+    parentChannelType: "joint",
     latestActivityMessageId: "reply-1",
     latestActivitySeq: "50",
     replyCount: 1,
@@ -217,6 +222,7 @@ test("a thread reply adds one unread on its thread row; a lifecycle line does no
     threadChannelId: "thread-244",
     parentMessageId: "parent-1",
     parentChannelId: "channel-244",
+    parentChannelType: "joint",
     latestActivityMessageId: "reply-1",
     latestActivitySeq: "50",
     replyCount: 1,

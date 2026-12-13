@@ -1,0 +1,274 @@
+{
+  "protocolVersion": 2,
+  "runtimeId": "pi-sdk",
+  "schemaVersion": "pi-sdk.edit.v1",
+  "requiredClientCapabilities": [
+    "select.custom_value"
+  ],
+  "dataSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "provider",
+      "model",
+      "providerModel"
+    ],
+    "properties": {
+      "provider": {
+        "type": "string",
+        "title": "Provider",
+        "minLength": 1,
+        "x-optionSource": "provider"
+      },
+      "apiKey": {
+        "type": "string",
+        "title": "API Key",
+        "writeOnly": true
+      },
+      "model": {
+        "type": "string",
+        "title": "Model",
+        "minLength": 1,
+        "x-optionSource": "model"
+      },
+      "reasoningEffort": {
+        "type": "string",
+        "title": "Reasoning",
+        "x-optionsFrom": {
+          "field": "model",
+          "attribute": "supportedReasoningEfforts",
+          "defaultAttribute": "defaultReasoningEffort"
+        }
+      },
+      "providerModel": {
+        "type": "string",
+        "title": "Model",
+        "minLength": 1,
+        "x-optionSource": "providerModel"
+      },
+      "providerReasoningEffort": {
+        "type": "string",
+        "title": "Reasoning",
+        "x-optionsFrom": {
+          "field": "providerModel",
+          "attribute": "supportedReasoningEfforts",
+          "defaultAttribute": "defaultReasoningEffort"
+        }
+      },
+      "envVars": {
+        "type": "object",
+        "title": "Environment Variables",
+        "additionalProperties": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "uiSchema": {
+    "order": [
+      "provider",
+      "apiKey",
+      "model",
+      "reasoningEffort",
+      "providerModel",
+      "providerReasoningEffort",
+      "envVars"
+    ],
+    "layout": {
+      "advanced": [
+        "/envVars"
+      ]
+    },
+    "visibility": [
+      {
+        "pointer": "/apiKey",
+        "when": {
+          "pointer": "/provider",
+          "in": [
+            "deepseek"
+          ]
+        }
+      },
+      {
+        "pointer": "/model",
+        "when": {
+          "pointer": "/provider",
+          "in": [
+            "configured"
+          ]
+        }
+      },
+      {
+        "pointer": "/reasoningEffort",
+        "when": {
+          "pointer": "/provider",
+          "in": [
+            "configured"
+          ]
+        }
+      },
+      {
+        "pointer": "/providerModel",
+        "when": {
+          "pointer": "/provider",
+          "in": [
+            "deepseek"
+          ]
+        }
+      },
+      {
+        "pointer": "/providerReasoningEffort",
+        "when": {
+          "pointer": "/provider",
+          "in": [
+            "deepseek"
+          ]
+        }
+      }
+    ],
+    "localization": {
+      "provider": {
+        "label": "Provider",
+        "hint": "Configured uses this computer's Pi auth.json. Any other provider uses the API key you enter here."
+      },
+      "apiKey": {
+        "label": "API key",
+        "placeholder": "sk-..."
+      },
+      "model": {
+        "label": "Model",
+        "hint": "Models available from this computer's Pi configuration. You can also type a model ID."
+      },
+      "reasoningEffort": {
+        "label": "Reasoning",
+        "choices": {
+          "off": {
+            "label": "No reasoning",
+            "description": "Answers directly, without a thinking phase"
+          },
+          "minimal": {
+            "label": "Minimal",
+            "description": "Very light reasoning for the fastest responses"
+          },
+          "low": {
+            "label": "Low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          "medium": {
+            "label": "Medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          "high": {
+            "label": "High",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          "xhigh": {
+            "label": "Extra high",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          "max": {
+            "label": "Max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          "ultra": {
+            "label": "Ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        }
+      },
+      "providerModel": {
+        "label": "Model",
+        "hint": "Models the selected provider offers."
+      },
+      "providerReasoningEffort": {
+        "label": "Reasoning",
+        "choices": {
+          "off": {
+            "label": "No reasoning",
+            "description": "Answers directly, without a thinking phase"
+          },
+          "minimal": {
+            "label": "Minimal",
+            "description": "Very light reasoning for the fastest responses"
+          },
+          "low": {
+            "label": "Low",
+            "description": "Fast responses with lighter reasoning"
+          },
+          "medium": {
+            "label": "Medium",
+            "description": "Balances speed and reasoning depth for everyday tasks"
+          },
+          "high": {
+            "label": "High",
+            "description": "Greater reasoning depth for complex problems"
+          },
+          "xhigh": {
+            "label": "Extra high",
+            "description": "Extra high reasoning depth for complex problems"
+          },
+          "max": {
+            "label": "Max",
+            "description": "Maximum reasoning depth for the hardest problems"
+          },
+          "ultra": {
+            "label": "Ultra",
+            "description": "Maximum reasoning with automatic task delegation"
+          }
+        }
+      },
+      "envVars": {
+        "label": "Environment variables"
+      }
+    }
+  },
+  "capabilities": {
+    "providerKinds": [],
+    "writeOnlyPointers": [
+      "/apiKey"
+    ],
+    "forbiddenPointers": [
+      "/hostUserState"
+    ]
+  },
+  "optionSources": {
+    "provider": {
+      "protocolVersion": 1,
+      "runtimeId": "pi-sdk",
+      "schemaVersion": "pi-sdk.edit.v1",
+      "sourceId": "provider",
+      "kind": "select",
+      "pointer": "/provider"
+    },
+    "model": {
+      "protocolVersion": 1,
+      "runtimeId": "pi-sdk",
+      "schemaVersion": "pi-sdk.edit.v1",
+      "sourceId": "model",
+      "kind": "select",
+      "pointer": "/model"
+    },
+    "providerModel": {
+      "protocolVersion": 1,
+      "runtimeId": "pi-sdk",
+      "schemaVersion": "pi-sdk.edit.v1",
+      "sourceId": "providerModel",
+      "kind": "dependent_select",
+      "pointer": "/providerModel",
+      "dependsOn": "/provider"
+    }
+  },
+  "writeOnlyKeepRequiresUnchanged": {
+    "/apiKey": [
+      "/provider"
+    ]
+  },
+  "values": {
+    "provider": "deepseek",
+    "providerModel": "deepseek/deepseek-v4-pro",
+    "providerReasoningEffort": "high",
+    "envVars": {
+      "EXAMPLE_FLAG": "1"
+    }
+  }
+}

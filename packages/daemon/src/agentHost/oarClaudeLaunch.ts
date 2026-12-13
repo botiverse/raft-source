@@ -21,6 +21,7 @@ import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/ra
 import { CONTINUATION_ANSWER_TOOL_NAME, RAFT_CONTINUATION_TOOL_ENV } from "@botiverse/raft-shared/src/continuations/index";
 import { continuationAnswerRunnerForLaunch } from "../continuationAnswerTool";
 import {
+  applyClaudeWorkerLaunchEnv,
   assertClaudeStartupPayloadWithinBudget,
   CLAUDE_CODE_ENTRYPOINT,
   CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS,
@@ -28,16 +29,18 @@ import {
   isClaudeCustomProviderConfig,
   LEGACY_CLAUDE_PROVIDER_CONFIG_DIR,
   prepareClaudeCliTransport,
-  resolveClaudeLaunchCommandAsync,
+  resolveClaudeLaunchInstallationAsync,
   shouldWarnLegacyClaudeProviderConfigDir,
 } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import { logger } from "../logger";
 import { prepareManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { loadOarSessionRuntime, oarInstalledSessionCapabilities } from "../oarLoader";
+import { compareRuntimeCliVersions } from "../runtimeCliVersionTracker";
 import { launchEnvOverlay } from "./oarGrokLaunch";
 import { genericOarLaunch } from "./oarGenericLaunch";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 const CLAUDE_DISALLOWED_TOOLS_LIST = CLAUDE_DISALLOWED_TOOLS.split(",").filter(Boolean);
 
@@ -67,6 +70,26 @@ function isClaudeScopedCredentialVar(name: string): boolean {
     || name.startsWith("VERTEX_REGION_CLAUDE_")
     || name === "AWS_BEARER_TOKEN_BEDROCK"
     || name === "CLOUD_ML_REGION";
+}
+
+/**
+ * Minimum Claude Code CLI version supported by OAR's Claude adapter (#raft-feature-flag:#85).
+ * OAR confirms resumed and forked session IDs via the `get_status` control request
+ * (`packages/oar/src/runtimes/claude/fork-identity.ts`), which Claude Code introduced
+ * in 2.1.280 (verified on real binaries: 2.1.278 rejects `get_status` with
+ * `Unsupported control request subtype: get_status`; 2.1.280 answers with `Session ID`).
+ */
+export const OAR_CLAUDE_MIN_VERSION = "2.1.280";
+
+/**
+ * Whether `version` (e.g. `"2.1.280 (Claude Code)"`, `"2.1.326"`) is parseable
+ * and at or above `OAR_CLAUDE_MIN_VERSION`. Missing or unparseable versions
+ * return false.
+ */
+export function isOarClaudeVersion(version: string | null | undefined): boolean {
+  if (!version) return false;
+  const compared = compareRuntimeCliVersions(version, OAR_CLAUDE_MIN_VERSION);
+  return compared !== null && compared >= 0;
 }
 
 function nonEmpty(value: string | null | undefined): string | null {
@@ -144,15 +167,60 @@ export async function prepareClaudeOarLaunch(
   const platform = deps.platform ?? process.platform;
   const runtime = await (deps.loadRuntime ? deps.loadRuntime() : loadOarSessionRuntime("claude"));
   const launchFields = runtimeConfigToLaunchFields(hydrated);
-  let command = await (deps.resolveCommand
-    ? deps.resolveCommand(ctx)
-    : resolveClaudeLaunchCommandAsync(ctx.config, { signal: ctx.launchSignal }));
+  const configuredCommand = nonEmpty(launchFields.command);
+  let command: string | null = null;
   let version: string | undefined;
-  // On Windows, Claude Code's native installer places `claude.exe` under
-  // `%USERPROFILE%\.local\bin\claude.exe` which OAR's own probe checks even
-  // before PATH is refreshed. Only fall back when no explicit `command` was
+  if (deps.resolveCommand) {
+    command = await deps.resolveCommand(ctx);
+  } else {
+    const resolved = await resolveClaudeLaunchInstallationAsync(ctx.config, {
+      signal: ctx.launchSignal,
+      loadRuntime: async () => runtime,
+    });
+    if (resolved) {
+      command = resolved.command;
+      version = resolved.version;
+    }
+  }
+  // When an explicit `command` was configured (and no test `resolveCommand` override),
+  // probe its version via OAR's `OAR_CLAUDE_BIN` so an old configured binary is also
+  // routed cleanly to legacy without breaking custom wrapper scripts that do not
+  // identify as `(Claude Code)`.
+  if (!deps.resolveCommand && configuredCommand && (deps.readInstallation || runtime.installation)) {
+    if (ctx.launchSignal?.aborted) {
+      throw Object.assign(new Error("claude installation probe aborted"), { code: "ABORT_ERR" });
+    }
+    try {
+      const mergedEnv: NodeJS.ProcessEnv = { ...(deps.inheritedEnv ?? process.env), ...(launchFields.envVars ?? {}) };
+      for (const key of Object.keys(mergedEnv)) {
+        if (key.toUpperCase() === "OAR_CLAUDE_BIN") delete mergedEnv[key];
+      }
+      mergedEnv.OAR_CLAUDE_BIN = configuredCommand;
+      const probeEnv = launchEnvOverlay(mergedEnv, process.env, platform);
+      const probed = deps.readInstallation
+        ? await deps.readInstallation(probeEnv)
+        : await runtime.installation!({ env: probeEnv });
+      if (ctx.launchSignal?.aborted) {
+        throw Object.assign(new Error("claude installation probe aborted"), { code: "ABORT_ERR" });
+      }
+      if (probed?.kind === "available" && probed.via === "executable") {
+        const trimmedVersion = probed.version?.trim();
+        if (trimmedVersion) version = trimmedVersion;
+      } else if (probed?.kind === "unsupported" && probed.code === "version_unsupported") {
+        const trimmedVersion = probed.installedVersion?.trim();
+        if (trimmedVersion) version = trimmedVersion;
+      }
+    } catch (error) {
+      if ((error as { code?: unknown } | null)?.code === "ABORT_ERR") throw error;
+      // Custom wrapper scripts may not identify as Claude Code; keep version undefined.
+    }
+  }
+  // The command above is already OAR's installation, probed in the host's
+  // environment. When it found none, probe once more in the agent's own
+  // environment (its configured `envVars`, e.g. a PATH or HOME of its own),
+  // keeping the version. Only fall back when no explicit `command` was
   // configured and either `readInstallation` is injected or real lookup ran.
-  if (!command && !nonEmpty(launchFields.command) && (deps.readInstallation || (!deps.resolveCommand && runtime.installation))) {
+  if (!command && !configuredCommand && (deps.readInstallation || (!deps.resolveCommand && runtime.installation))) {
     try {
       const probeEnv = launchEnvOverlay(
         { ...(deps.inheritedEnv ?? process.env), ...(launchFields.envVars ?? {}) },
@@ -173,6 +241,13 @@ export async function prepareClaudeOarLaunch(
   }
   if (!command) {
     throw new OarLaunchDeclined("claude_not_found", "Claude Code CLI not found");
+  }
+  if (version !== undefined && !isOarClaudeVersion(version)) {
+    throw new OarLaunchDeclined(
+      "claude_version_unsupported",
+      `Claude Code CLI ${version} is older than ${OAR_CLAUDE_MIN_VERSION} (required by OAR for get_status session confirmation); routing to legacy ClaudeDriver`,
+      { prelaunchRoute: true },
+    );
   }
 
   const installation: AvailableInstallation = {
@@ -204,9 +279,29 @@ export async function prepareClaudeOarLaunch(
   }
 
   const explicitEnv = launchFields.envVars ?? {};
+  const effort = nonEmpty(launchFields.reasoningEffort);
   for (const marker of CLAUDE_INHERITED_PARENT_SESSION_MARKERS) {
     if (marker === "CLAUDECODE" || !Object.prototype.hasOwnProperty.call(explicitEnv, marker)) {
       delete spawnEnv[marker];
+    }
+  }
+  // #raft-feature-flag:#41: Claude Code gives `CLAUDE_CODE_EFFORT_LEVEL` higher
+  // precedence than `--effort`. When the agent explicitly configures
+  // `reasoningEffort`, drop an inherited host `CLAUDE_CODE_EFFORT_LEVEL` unless
+  // the agent's own `envVars` explicitly set it, so a shell default never
+  // overrides `--effort` (and trips OAR's applied-effort read-back).
+  if (
+    effort
+    && !Object.entries(explicitEnv).some(
+      ([key, value]) => (platform === "win32" ? key.toUpperCase() : key) === "CLAUDE_CODE_EFFORT_LEVEL"
+        && typeof value === "string"
+        && value.trim() !== "",
+    )
+  ) {
+    for (const key of Object.keys(spawnEnv)) {
+      if ((platform === "win32" ? key.toUpperCase() : key) === "CLAUDE_CODE_EFFORT_LEVEL") {
+        delete spawnEnv[key];
+      }
     }
   }
   // Name Raft as the client entrypoint (matches legacy ClaudeDriver; avoids
@@ -214,6 +309,8 @@ export async function prepareClaudeOarLaunch(
   spawnEnv.CLAUDE_CODE_ENTRYPOINT = CLAUDE_CODE_ENTRYPOINT;
   // Raft keeps agent memory in workspace MEMORY.md; disable Claude auto-memory.
   spawnEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+  // No silent-turn reminder in a Worker (matches legacy ClaudeDriver, #raft-airwing-1:#35).
+  applyClaudeWorkerLaunchEnv(ctx, spawnEnv);
 
   const raftBin = path.join(slockDir, platform === "win32" ? "raft.cmd" : "raft");
   let managedMcp: ManagedMcpRuntimeEndpoint | null = null;
@@ -228,7 +325,7 @@ export async function prepareClaudeOarLaunch(
       config: ctx.config,
       raftBin,
       env: spawnEnv,
-      cwd: ctx.workingDirectory,
+      cwd: launchSessionCwd(ctx),
       platform,
     });
     managedMcp = await prepareManagedMcpRuntimeProxy({
@@ -254,7 +351,8 @@ export async function prepareClaudeOarLaunch(
     managedMcp,
     standingPromptMode: "appendSystemPrompt",
     model,
-    effort: nonEmpty(launchFields.reasoningEffort),
+    effort,
+    ...(effort ? { effortFallback: "any" as const } : {}),
     serviceTier,
     ...(serviceTier === "fast" ? { serviceTierFallback: "default" as const } : {}),
     resume: nonEmpty(ctx.config.sessionId),

@@ -4,7 +4,7 @@ import { formatIntegrationErrorV1, formatIntegrationReceiptV1 } from "./_format"
 export { formatIntegrationErrorV1, formatIntegrationReceiptV1 } from "./_format";
 import { randomUUID } from "node:crypto";
 
-import { currentDate } from "@botiverse/raft-shared/src/agentCliSurface";
+import { currentDate, quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { AgentContext } from "../../auth/env";
 import { CliError, listedCliErrorCode } from "../../core/errors";
@@ -730,7 +730,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       faultDomain: "auth",
       retryable: false,
       auth: "not_ready",
-      nextAction: `Run \`raft integration login --service ${JSON.stringify(input.service.clientId)}\` and retry.`,
+      nextAction: `Run \`raft integration login --service ${quoteAgentOneLineText(input.service.clientId)}\` and retry.`,
     });
   }
 
@@ -864,7 +864,7 @@ export async function invokeManifestActionV1(input: ManifestActionPreflightV1Inp
       operation: "failed",
       retryable,
       nextAction: response.status === 401
-        ? `Run \`raft integration login --service ${JSON.stringify(input.service.clientId)}\` and retry with the same invocation only when permitted.`
+        ? `Run \`raft integration login --service ${quoteAgentOneLineText(input.service.clientId)}\` and retry with the same invocation only when permitted.`
         : response.status === 403
           ? "The service denied this actor/action/resource tuple; do not infer service-wide unavailability."
           : retryable

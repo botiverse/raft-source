@@ -1,7 +1,7 @@
 import { RefreshCw } from "lucide-react";
-import { Badge, Button, Card, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Input, Status, Text, TextLink, helperText } from "@botiverse/raft-ui";
-import { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
-import type { ChangeEvent, ReactNode } from "react";
+import { Badge, Button, Card, DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm, Input, Status, Text, helperText } from "@botiverse/raft-ui";
+import { useCallback, useId, useMemo, useState } from "react";
+import type { ChangeEvent, ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import { TruncatedTooltip } from "../../message/TruncatedTooltip";
@@ -10,70 +10,13 @@ import Tooltip from "../../ui/Tooltip";
 import FormField from "../../ui/FormField";
 import { McpAuthKindLabel } from "./McpAuthKindLabel";
 import { McpHeaderNameList } from "./McpHeaderNameList";
-import { McpServerUrlForm } from "./McpServerUrlForm";
-import type { McpAppView, McpProbeResult } from "./mcpAppApi";
+import { useRecheckFocusHandoff } from "./useRecheckFocusHandoff";
+import { mcpAppHealthReason, mcpAppHealthWordId } from "./mcpAppApi";
+import type { McpAppView } from "./mcpAppApi";
+import type { McpModelTools } from "./accountModel/mcpAccountModelApi";
+import { MCP_APP_REASON_COPY } from "../../../features/apps/mcpAppStatusReason";
 import type { MessageId } from "../../../i18n/messages";
 import { formatRelativeTime } from "../../../utils/relativeTime";
-
-/**
- * Create mode: a Custom MCP App is a server by its URL. The MCP Apps Raft maintains are installed
- * from the Marketplace; the line above the URL says so and links there.
- */
-export function McpAppServerCreate({
-  onBrowseMarketplace,
-  endpointUrl,
-  onEndpointUrlChange,
-  onValidate,
-  probing,
-  probe,
-  probeError,
-  headerNames,
-  onHeaderNamesChange,
-  useWithoutSignIn,
-  onUseWithoutSignInChange,
-}: {
-  onBrowseMarketplace: () => void;
-  endpointUrl: string;
-  onEndpointUrlChange: (value: string) => void;
-  onValidate: () => void;
-  probing: boolean;
-  probe: McpProbeResult | null;
-  probeError: string;
-  headerNames: string[];
-  onHeaderNamesChange: (names: string[]) => void;
-  useWithoutSignIn: boolean;
-  onUseWithoutSignInChange: (value: boolean) => void;
-}) {
-  const { formatMessage } = useIntl();
-  return (
-    <div className="stack-y-4">
-      {/* The way to Raft's own MCP Apps, as a link alone: no sentence naming them (HelperText step 1). */}
-      <p className="text-footnote" data-testid="mcp-app-marketplace-hint">
-        <TextLink onClick={onBrowseMarketplace} variant="strong" data-testid="mcp-app-browse-marketplace">
-          {formatMessage({ id: "apps.installed.browseMarketplace" })}
-        </TextLink>
-      </p>
-      <McpServerUrlForm
-        endpointUrl={endpointUrl}
-        onEndpointUrlChange={onEndpointUrlChange}
-        onValidate={onValidate}
-        probing={probing}
-        probe={probe}
-        probeError={probeError}
-        headerNames={headerNames}
-        onHeaderNamesChange={onHeaderNamesChange}
-        useWithoutSignIn={useWithoutSignIn}
-        onUseWithoutSignInChange={onUseWithoutSignInChange}
-      />
-    </div>
-  );
-}
-
-const HEALTH_MESSAGE_ID: Record<McpAppView["server"]["health"]["status"], MessageId> = {
-  reachable: "settings.mcpApp.server.healthReachable",
-  unreachable: "settings.mcpApp.server.healthUnreachable",
-  unknown: "settings.mcpApp.server.healthUnknown",
-};
 
 const CHECKED_AT_FORMAT = { dateStyle: "medium", timeStyle: "short" } as const;
 
@@ -81,27 +24,6 @@ const CHECKED_AT_FORMAT = { dateStyle: "medium", timeStyle: "short" } as const;
 function notInFuture(iso: string): string {
   const ms = Date.parse(iso);
   return Number.isNaN(ms) || ms <= currentTimeMs() ? iso : new Date(currentTimeMs()).toISOString();
-}
-
-/**
- * Check again goes away under focus when the server answers: focus moves to the status (which then reads the new
- * status), not the page.
- */
-function useRecheckFocusHandoff<T extends HTMLElement>(showsRecheck: boolean) {
-  const statusRef = useRef<T>(null);
-  const recheckFocusedRef = useRef(false);
-  useLayoutEffect(() => {
-    if (showsRecheck || !recheckFocusedRef.current) return;
-    recheckFocusedRef.current = false;
-    if (document.activeElement === null || document.activeElement === document.body) statusRef.current?.focus();
-  }, [showsRecheck]);
-  const noteRecheckFocused = useCallback(() => { recheckFocusedRef.current = true; }, []);
-  // Some browsers blur an element as it is removed: forget the focus only
-  // after the hand-off above has had its look.
-  const noteRecheckBlurred = useCallback(() => {
-    setTimeout(() => { recheckFocusedRef.current = false; }, 0);
-  }, []);
-  return { statusRef, noteRecheckFocused, noteRecheckBlurred };
 }
 
 function FactRow({ label, children }: { label: string; children: ReactNode }) {
@@ -203,7 +125,7 @@ export function McpAppServerFacts({
         </FactRow>
         <FactRow label={formatMessage({ id: "settings.mcpApp.server.health" })}>
           <span ref={healthRef} tabIndex={-1} className="flex flex-wrap items-center gap-x-2 outline-none" data-testid="mcp-app-health">
-            <span className="font-bold">{formatMessage({ id: HEALTH_MESSAGE_ID[health.status] })}</span>
+            <span className="font-bold">{formatMessage({ id: mcpAppHealthWordId(view) })}</span>
             {health.latencyMs !== null ? <span className="text-foreground-muted">{formatMessage({ id: "settings.mcpApp.probe.latency" }, { ms: health.latencyMs })}</span> : null}
             {/* How old the status is, as "checked 3 hours ago": the page checks by itself
                 only when it is over an hour old (#587 site 9); the exact time is the title. */}
@@ -237,7 +159,11 @@ export function McpAppServerFacts({
               </Button>
             ) : null}
           </span>
-          {health.error ? <span className="mt-1 block text-caption text-danger-strong">{health.error}</span> : null}
+          {/* The server's own words only when it doesn't answer, as data (#wg-apps-ux:#58 mcp-11): not signed in isn't an
+              error, and the status already says it. */}
+          {health.error && mcpAppHealthReason(view) === "unreachable" ? (
+            <span className="mt-1 block break-all font-mono text-mono-meta text-foreground" data-testid="mcp-app-health-facts-error">{health.error}</span>
+          ) : null}
         </FactRow>
         <FactRow label={formatMessage({ id: "settings.mcpApp.server.tools" })}>
           <span className="flex flex-wrap items-center gap-1">
@@ -295,11 +221,14 @@ function StatusDot() {
  * - The section's head: 工具, and App managers' Refresh tools at its end (not while the server is unreachable:
  *   Check again is the same refresh). Under it v6's line: listed as the server reports them, in its own words.
  * - Whether it answers (v6 is silent; AppFather, #23): one status line, the light, "Reachable · 14 tools · checked
- *   40 minutes ago"; when the server doesn't answer, an orange Banner in its place: what that means, the server's
- *   own error, and Check again for App managers; a member reads that an admin can check again (Status › Name who
- *   can act).
+ *   40 minutes ago". Why it can't be used (not signed in, a key missing, the server not answering) is the notice at
+ *   the top of the details instead (McpAppStatusNotice, #wg-apps-ux:#58 mcp-10); here, until it is signed in, only
+ *   that its tools show then.
  * - The tools in v6's groups (read-only, changes things, not marked), each a row: its name and its own description.
  *   The first eight, then Show all.
+ *
+ * In the account model (`modelTools`, spec §7) the list is the App's, whoever signed in first, as the server decides:
+ * not known yet, 「登录后会显示它的工具」; the viewer's own account's while there is no shared one, said above it.
  *
  * Where it connects (the address, sign-in, transport) is in Basic information (McpAppServerInformation). Edit keeps
  * McpAppServerFacts (its fields): this is the Overview only.
@@ -309,18 +238,27 @@ export function McpAppServerOverview({
   canManage,
   onRefresh,
   refreshing,
+  statusRef,
+  modelTools = null,
 }: {
+  /** The account model's tool list (`GET /mcp/apps/:id/accounts` `tools`); null: the App view's, as before. */
+  modelTools?: McpModelTools | null;
   view: McpAppView;
   canManage: boolean;
   onRefresh: () => void;
   refreshing: boolean;
+  /** The status line: where focus goes when the top notice's Check again goes away (the server answered). */
+  statusRef?: RefObject<HTMLDivElement | null>;
 }) {
   const { formatMessage, formatDate, locale } = useIntl();
   const titleId = useId();
   const { health } = view.server;
-  const unreachable = health.status === "unreachable";
-  const showsRecheck = canManage && unreachable;
-  const { statusRef, noteRecheckFocused, noteRecheckBlurred } = useRecheckFocusHandoff<HTMLDivElement>(showsRecheck);
+  // Why the App can't be used, from the server (`health.reason`, every viewer's; #wg-apps-ux:#51), is the details' top
+  // notice: no status line under it here.
+  const reason = mcpAppHealthReason(view);
+  const reasonCopy = reason ? MCP_APP_REASON_COPY[reason] : null;
+  const signInFirst = reasonCopy?.needsAccount === true;
+  const unreachable = reason === "unreachable";
   // How old the status is, as "checked 3 hours ago": the page checks by itself only when it is over an hour old
   // (#587 site 9); the exact time is the title.
   const checkedAt = health.checkedAt ? (
@@ -330,6 +268,13 @@ export function McpAppServerOverview({
     </time>
   ) : null;
   const serverName = view.source.publisherName || view.profile.name;
+  // An unknown list comes with no items (`{ known: false }`): no tools then, and the note below says why.
+  const tools = useMemo(() => (modelTools
+    ? (modelTools.known ? modelTools.items : []).map((tool) => (tool.description ? { name: tool.name, description: tool.description } : { name: tool.name }))
+    : view.server.tools), [modelTools, view.server.tools]);
+  const toolCount = modelTools ? tools.length : view.server.toolCount;
+  // The model knows no tools until someone has signed in, whoever the account belongs to (spec §7).
+  const toolsUnknown = modelTools !== null && !modelTools.known;
   return (
     <section aria-labelledby={titleId} className="@container stack-y-3" data-testid="mcp-app-server">
       <div className="flex items-start justify-between gap-3">
@@ -340,7 +285,7 @@ export function McpAppServerOverview({
           </Text.Sans>
         </div>
         {/* The catalogue doesn't update itself: Refresh tools, at the head of what it refreshes (#587 site 9). */}
-        {canManage && !unreachable ? (
+        {canManage && !unreachable && !signInFirst ? (
           <Button
             type="button"
             variant="outline"
@@ -356,54 +301,35 @@ export function McpAppServerOverview({
           </Button>
         ) : null}
       </div>
-      <div ref={statusRef} tabIndex={-1} className="outline-none" data-testid="mcp-app-health" data-status={health.status}>
-        {unreachable ? (
-          <Banner
-            intent="warning"
-            density="sm"
-            live={false}
-            title={formatMessage({ id: "settings.mcpApp.server.unreachableTitle" })}
-            actions={showsRecheck ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="md"
-                onClick={onRefresh}
-                onFocus={noteRecheckFocused}
-                onBlur={noteRecheckBlurred}
-                loading={refreshing}
-                loadingLabel={formatMessage({ id: "statusLine.checking" })}
-                data-testid="mcp-app-health-recheck"
-              >
-                {formatMessage({ id: "statusLine.recheck" })}
-              </Button>
-            ) : undefined}
-            data-testid="mcp-app-unreachable"
-          >
-            {helperText(
-              formatMessage({ id: canManage ? "settings.mcpApp.server.unreachableManager" : "settings.mcpApp.server.unreachableMember" }),
-              { why: "recovery", about: "mcp server" },
-            )}
-          </Banner>
-        ) : (
+      {/* Why it can't be used is the notice at the top of the details (McpAppStatusNotice, #wg-apps-ux:#58 mcp-10): here
+          only the tools, and that they show once it is signed in. */}
+      {toolsUnknown ? (
+        <Text.Sans size="small" variant="note" render={<p />} data-testid="mcp-app-tools-after-sign-in">
+          {formatMessage({ id: "settings.mcpApp.server.toolsAfterSignIn" })}
+        </Text.Sans>
+      ) : signInFirst || unreachable ? (
+        tools.length === 0 && signInFirst ? (
+          <Text.Sans size="small" variant="note" render={<p />} data-testid="mcp-app-tools-after-sign-in">
+            {formatMessage({ id: "settings.mcpApp.server.toolsAfterSignIn" })}
+          </Text.Sans>
+        ) : null
+      ) : (
+        <div ref={statusRef} tabIndex={-1} className="outline-none" data-testid="mcp-app-health" data-status={health.status}>
           <p className="flex flex-wrap items-center gap-x-2 text-callout text-foreground">
-            <Status presence={health.status === "reachable" ? "online" : "offline"} size="sm" aria-hidden="true" />
-            <span className="font-semibold">{formatMessage({ id: HEALTH_MESSAGE_ID[health.status] })}</span>
+            <Status presence={health.status === "reachable" && reason === null ? "online" : "offline"} size="sm" aria-hidden="true" />
+            <span className="font-semibold">{formatMessage({ id: mcpAppHealthWordId(view) })}</span>
             <StatusDot />
-            <span>{formatMessage({ id: "settings.connectedApps.mcp.toolCount" }, { count: view.server.toolCount })}</span>
+            <span>{formatMessage({ id: "settings.connectedApps.mcp.toolCount" }, { count: toolCount })}</span>
             {checkedAt ? <><StatusDot />{checkedAt}</> : null}
           </p>
-        )}
-        {unreachable && (health.error || checkedAt) ? (
-          // The server's own words (often a network error, in English) and when it was last tried: data, for whoever
-          // fixes it.
-          <Text.Sans size="small" variant="note" render={<p />} className="mt-2 flex flex-wrap gap-x-2 break-all" data-testid="mcp-app-health-error">
-            {health.error ? <span className="font-mono text-mono-meta">{health.error}</span> : null}
-            {checkedAt}
-          </Text.Sans>
-        ) : null}
-      </div>
-      <McpAppToolGroups tools={view.server.tools} />
+        </div>
+      )}
+      {modelTools?.known && modelTools.source === "own_account" && tools.length > 0 ? (
+        <Text.Sans size="small" variant="muted" render={<p />} data-testid="mcp-app-tools-own-account">
+          {helperText(formatMessage({ id: "mcpModel.tools.ownAccount" }), { why: "audience", about: "mcp tools" })}
+        </Text.Sans>
+      ) : null}
+      <McpAppToolGroups tools={tools} />
     </section>
   );
 }
@@ -475,7 +401,7 @@ function McpAppToolList({ tools }: { tools: McpAppView["server"]["tools"] }) {
   return (
     <span className="mt-1 flex flex-wrap items-center gap-1.5" data-testid="mcp-app-tools">
       {shown.map((tool) => (
-        <Badge key={tool.name} appearance="outline">{tool.title || tool.name}</Badge>
+        <Badge key={tool.name} appearance="outline" className="select-text">{tool.title || tool.name}</Badge>
       ))}
       {collapsible ? (
         <Button type="button" size="md" variant="ghost" onClick={toggle} aria-expanded={expanded} data-testid="mcp-app-tools-toggle">

@@ -5,6 +5,7 @@ import type { PendingMentionAction } from "../../store/messageStore";
 import { Button, Card, Separator } from "@botiverse/raft-ui";
 import { LOUNGE_AGENT_EXCLUDED_REASON, PendingMentionActionStripRow, pendingMentionCanAdd } from "./PendingMentionActionStripRow";
 import { pendingMentionTargetDisplayName } from "./mentionLabel";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 export type PendingMentionActionLocalState = "notified" | "added";
 
@@ -19,10 +20,6 @@ interface PendingMentionActionStripProps {
   onMarkAction: (resolutionId: string, state: PendingMentionActionLocalState) => void;
   onAddAllActions: (resolutionIds: string[]) => void;
   onDismissAction: (resolutionId: string) => void;
-}
-
-function channelMentionLabel(channelName: string): string {
-  return channelName.startsWith("#") ? channelName : `#${channelName}`;
 }
 
 export function PendingMentionActionStrip({
@@ -47,7 +44,7 @@ export function PendingMentionActionStrip({
     .map((action) => action.resolutionId), [actions, actionState, actionRemoving]);
   const showAddAll = addableResolutionIds.length > 1;
   const isAddingAll = addableResolutionIds.some((resolutionId) => Boolean(actionExecuting[resolutionId]));
-  const channelLabel = channelMentionLabel(channelName);
+  const channelLabel = channelDisplayName({ name: channelName.replace(/^#/, "") }, { formatMessage }).label;
   const handleAddAllActions = useCallback(() => {
     onAddAllActions(addableResolutionIds);
   }, [onAddAllActions, addableResolutionIds]);

@@ -14,6 +14,7 @@ import AvatarSlot from "../ui/AvatarSlot";
 import SectionEyebrow from "../ui/SectionEyebrow";
 
 import type { MessageId } from "../../i18n/messages";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 // The section labels reuse the REAL sidebar's ids rather than minting preview
 // copies. Six ids already read "Channels"; a seventh would be one more row for
@@ -279,7 +280,7 @@ export default function ServerCreatePreview({
           </div>
           <div className="p-3">
             <div className="rounded-container border-[1.5px] border-line-strong bg-layer-card px-3 py-2 text-callout text-foreground-hint">
-              {formatMessage({ id: "onboarding.serverPreview.composerPlaceholder" }, { channel: PREVIEW_CHANNEL })}
+              {formatMessage({ id: "message.composer.messagePlaceholder" }, { channel: channelDisplayName({ name: PREVIEW_CHANNEL }, { formatMessage }).label })}
             </div>
           </div>
         </section>

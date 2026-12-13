@@ -20,7 +20,7 @@ export const RAFT_UI = vendorPackages(["@botiverse/raft-ui", "@botiverse/ricons"
 // in a chunk when any module in it changes. v1.21.61 -> v1.21.62 changed only
 // lucide-react (+2.9 KB, new icons) and @base-ui/react (-1 KB, after a raft-ui
 // upgrade), yet all of vendor-startup got a new name (task #164).
-export const ICONS = vendorPackages(["lucide-react"]);
+export const ICONS = vendorPackages(["lucide-react", "@pika-lab/icons"]);
 export const BASE_UI = /[\\/]node_modules[\\/]@base-ui[\\/]/;
 // The two largest of the rest (zod 182 KB, axios 112 KB rendered). A chunk's
 // module order follows execution order, so when the app's import order moves
@@ -63,7 +63,6 @@ const REEXPORT_STATEMENT = /^export\s+(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s+from
 const NAMED_IMPORT = /import\s*(?:[\w$]+\s*,\s*)?\{([^}]*)\}\s*from\s*["']/g;
 const NAMESPACE_IMPORT = /import\s*(?:[\w$]+\s*,\s*)?\*\s*as\s/;
 
-const IMPORT_LIST_STATEMENT = /^import\s*\{([^}]*)\}\s*from\s*["'][^"']+["']$/;
 const SIDE_EFFECT_IMPORT_STATEMENT = /^import\s*["'](\.[^"']*)["']$/;
 const LOCAL_EXPORT_STATEMENT = /^export\s*\{([^}]*)\}$/;
 
@@ -78,8 +77,8 @@ function barrelStatements(code: string): string[] {
 }
 
 interface ImportExportBarrel {
-  /** Exported name -> the name its source module exports (`import { Dialog as X }; export { X }`). */
-  sources: Map<string, string>;
+  /** Exported name -> { spec: relative specifier, source: exported name in that module }. */
+  sources: Map<string, { spec: string; source: string }>;
   /** Relative specifiers of its side-effect imports (`import "./lib/drag-escape.mjs"`), always followed. */
   sideEffectImports: string[];
 }
@@ -87,30 +86,36 @@ interface ImportExportBarrel {
 /** An `import { ... } from; export { ... }` barrel (a bundler's output), or null for any other module. */
 function importExportBarrel(code: string | null): ImportExportBarrel | null {
   if (!code) return null;
-  const imported = new Map<string, string>();
+  const imported = new Map<string, { spec: string; source: string }>();
   const exported = new Map<string, string>();
   const sideEffectImports: string[] = [];
   for (const statement of barrelStatements(code)) {
-    const importList = IMPORT_LIST_STATEMENT.exec(statement);
+    const importList = /^import\s*\{([^}]*)\}\s*from\s*["']([^"']+)["']$/.exec(statement);
     const sideEffect = SIDE_EFFECT_IMPORT_STATEMENT.exec(statement);
     const exportList = LOCAL_EXPORT_STATEMENT.exec(statement);
-    const list = importList ?? exportList;
     if (sideEffect) {
       sideEffectImports.push(sideEffect[1]);
       continue;
     }
-    if (!list) return null;
-    for (const part of list[1].split(",")) {
+    if (importList) {
+      const spec = importList[2];
+      for (const part of importList[1].split(",")) {
+        const [name, alias = name] = part.trim().split(/\s+as\s+/);
+        if (name) imported.set(alias, { spec, source: name });
+      }
+      continue;
+    }
+    if (!exportList) return null;
+    for (const part of exportList[1].split(",")) {
       const [name, alias = name] = part.trim().split(/\s+as\s+/);
-      if (!name) continue;
-      (importList ? imported : exported).set(alias, name);
+      if (name) exported.set(alias, name);
     }
   }
   if (exported.size === 0) return null;
-  const sources = new Map<string, string>();
+  const sources = new Map<string, { spec: string; source: string }>();
   for (const [name, local] of exported) {
-    const source = imported.get(local);
-    if (source !== undefined) sources.set(name, source);
+    const entry = imported.get(local);
+    if (entry !== undefined) sources.set(name, entry);
   }
   return { sources, sideEffectImports };
 }
@@ -167,7 +172,7 @@ interface WorkspaceReexportInfo {
   reexports: PureReexportEdge[];
 }
 
-const HAS_REEXPORT_FROM = /\bexport\s*(?:\*|\{[^}]*\})\s*from\s*["']/;
+const HAS_REEXPORT_FROM = /\bexport\s*(?:\*(?:\s+as\s+[\w$]+)?|\{[^}]*\})\s*from\s*["']/;
 const STATIC_IMPORT_SPEC = /\bimport\s+(?!type\b)(?:\*\s*as\s+[\w$]+|\{[^}]*\}|[\w$]+(?:\s*,\s*(?:\*\s*as\s+[\w$]+|\{[^}]*\}))?)\s*from\s*["']([^"']+)["']/g;
 const SIDE_EFFECT_SPEC = /(?:^|[;\n])\s*import\s*["']([^"']+)["']/g;
 const REEXPORT_STAR_SPEC = /\bexport\s*\*\s*from\s*["']([^"']+)["']/g;
@@ -348,7 +353,7 @@ function computeStartupClosure(entry: string, ctx: Rolldown.ChunkingContext): Se
       const sideEffectImports = built?.sideEffectImports ?? reexportBarrelSideEffects(info.code) ?? [];
       if (built) {
         // A startup import of `X` from it needs the name X's source module exports.
-        for (const [name, source] of built.sources) {
+        for (const [name, { source }] of built.sources) {
           if (importedNames.has(name) || wholeBarrels.has(id)) importedNames.add(source);
         }
       }
@@ -388,6 +393,240 @@ export function entryModuleId(entry: string, ctx: Pick<Rolldown.ChunkingContext,
   if (ctx.getModuleInfo(entry)) return entry;
   const slashed = entry.replace(/\\/g, "/");
   return ctx.getModuleInfo(slashed) ? slashed : entry;
+}
+
+function specMatchesTarget(fromId: string, spec: string, targetId: string): boolean {
+  if (spec.startsWith(".")) return resolvesTo(fromId, spec, targetId);
+  if (spec === "@botiverse/raft-shared") {
+    return targetId.includes("/packages/shared/src/index.") || targetId.includes("/@botiverse/raft-shared/");
+  }
+  if (spec.startsWith("@botiverse/raft-shared/")) {
+    const sub = spec.slice("@botiverse/raft-shared/".length);
+    return targetId.includes(`/packages/shared/${sub}`) || targetId.includes(`/@botiverse/raft-shared/${sub}`);
+  }
+  const parts = spec.split("/");
+  const pkg = spec.startsWith("@") ? `${parts[0]}/${parts[1]}` : parts[0];
+  const subpath = parts.slice(spec.startsWith("@") ? 2 : 1).join("/");
+  const pkgNeedle = `/node_modules/${pkg}/`;
+  if (!targetId.includes(pkgNeedle)) return false;
+  if (!subpath) return true;
+  return targetId.includes(`/${subpath}`) || targetId.includes(`${subpath}.`);
+}
+
+const IMPORT_STATEMENT_WITH_SPEC = /\bimport\s*(?!type\b)(?:(\*\s*as\s+[\w$]+)|(?:([\w$]+)\s*,\s*)?\{([^}]*)\}|([\w$]+))\s*from\s*["']([^"']+)["']/g;
+
+/**
+ * Exact per-target closure for lightweight secondary entries (`publicArtifactEntry`).
+ * Tracks which specific exported names are imported from EACH target module using
+ * an O(V+E) worklist so giant barrels (`packages/shared/src/index.ts`,
+ * `@botiverse/raft-ui`, `lucide-react`) only traverse the exact leaf modules that
+ * `entry` actually imports — never pulling unrelated workspace libraries
+ * (`@dnd-kit`, `zod`, `mdast`, `vendor-markdown`).
+ */
+function computeExactClosure(entry: string, ctx: Rolldown.ChunkingContext): Set<string> {
+  const neededByModule = new Map<string, Set<string>>();
+  const wholeModules = new Set<string>([entry]);
+  const visited = new Set<string>();
+  const processedWhole = new Set<string>();
+  const processedNames = new Map<string, Set<string>>();
+  const worklist: string[] = [entry];
+  const inWorklist = new Set<string>([entry]);
+  const reexportCache = new Map<string, WorkspaceReexportInfo>();
+  const declaredCache = new Map<string, Set<string>>();
+  const builtBarrelCache = new Map<string, ImportExportBarrel | null>();
+  const pureBarrelCache = new Map<string, string[] | null>();
+  const enqueue = (id: string) => {
+    if (!inWorklist.has(id)) {
+      inWorklist.add(id);
+      worklist.push(id);
+    }
+  };
+  const reexportsOf = (id: string, code: string) => {
+    let cached = reexportCache.get(id);
+    if (!cached) {
+      cached = parseWorkspaceReexports(code);
+      reexportCache.set(id, cached);
+    }
+    return cached;
+  };
+  const declaredOf = (id: string, code: string) => {
+    let cached = declaredCache.get(id);
+    if (!cached) {
+      cached = declaredExports(code);
+      declaredCache.set(id, cached);
+    }
+    return cached;
+  };
+  const builtOf = (id: string, code: string) => {
+    if (!builtBarrelCache.has(id)) builtBarrelCache.set(id, importExportBarrel(code));
+    return builtBarrelCache.get(id)!;
+  };
+  const pureOf = (id: string, code: string) => {
+    if (!pureBarrelCache.has(id)) pureBarrelCache.set(id, reexportBarrelSideEffects(code));
+    return pureBarrelCache.get(id)!;
+  };
+  const addNeeded = (target: string, names: Iterable<string>) => {
+    if (wholeModules.has(target)) return;
+    let set = neededByModule.get(target);
+    if (!set) {
+      set = new Set();
+      neededByModule.set(target, set);
+    }
+    let grew = false;
+    for (const n of names) {
+      if (!set.has(n)) {
+        set.add(n);
+        grew = true;
+      }
+    }
+    if (grew) enqueue(target);
+  };
+  const markWhole = (target: string) => {
+    if (wholeModules.has(target)) return;
+    wholeModules.add(target);
+    enqueue(target);
+  };
+
+  while (worklist.length > 0) {
+    const id = worklist.pop()!;
+    inWorklist.delete(id);
+    const info = ctx.getModuleInfo(id);
+    if (!info) continue;
+    const isWhole = wholeModules.has(id);
+    if (isWhole && processedWhole.has(id)) continue;
+    const needed = neededByModule.get(id) ?? new Set<string>();
+    const doneNames = processedNames.get(id) ?? new Set<string>();
+    const newNames: string[] = [];
+    if (!isWhole) {
+      for (const n of needed) {
+        if (!doneNames.has(n)) {
+          doneNames.add(n);
+          newNames.push(n);
+        }
+      }
+      processedNames.set(id, doneNames);
+      if (newNames.length === 0) continue;
+    } else {
+      processedWhole.add(id);
+    }
+
+    const code = info.code ?? "";
+    const built = builtOf(id, code);
+    if (built) {
+      for (const sideSpec of built.sideEffectImports) {
+        for (const target of info.importedIds) {
+          if (resolvesTo(id, sideSpec, target)) markWhole(target);
+        }
+      }
+      const entriesToFollow = isWhole
+        ? [...built.sources.values()]
+        : newNames.map((name) => built.sources.get(name)).filter((v): v is { spec: string; source: string } => v !== undefined);
+      for (const { spec, source } of entriesToFollow) {
+        for (const target of info.importedIds) {
+          if (resolvesTo(id, spec, target)) addNeeded(target, [source]);
+        }
+      }
+      continue;
+    }
+    const pureSideEffects = pureOf(id, code);
+    if (pureSideEffects !== null) {
+      visited.add(id);
+      for (const sideSpec of pureSideEffects) {
+        for (const target of info.importedIds) {
+          if (resolvesTo(id, sideSpec, target)) markWhole(target);
+        }
+      }
+      const { reexports } = reexportsOf(id, code);
+      for (const edge of reexports) {
+        for (const target of info.importedIds) {
+          if (!specMatchesTarget(id, edge.spec, target)) continue;
+          if (isWhole) {
+            markWhole(target);
+          } else if (edge.kind === "named") {
+            for (const [local, exported] of edge.bindings) {
+              if (newNames.includes(exported)) addNeeded(target, [local]);
+            }
+          } else if (edge.kind === "namespace") {
+            if (newNames.includes(edge.alias)) markWhole(target);
+          } else {
+            addNeeded(target, newNames);
+          }
+        }
+      }
+      continue;
+    }
+
+    const workspaceEdges = !NODE_MODULES.test(id) ? reexportsOf(id, code) : NO_REEXPORTS;
+    if (!isWhole && workspaceEdges.reexports.length > 0) {
+      const localDecls = declaredOf(id, code);
+      let usesLocal = false;
+      for (const name of newNames) {
+        if (localDecls.has(name)) {
+          usesLocal = true;
+          break;
+        }
+      }
+      const newSet = new Set(newNames);
+      for (const edge of workspaceEdges.reexports) {
+        for (const target of info.importedIds) {
+          if (!specMatchesTarget(id, edge.spec, target)) continue;
+          if (edge.kind === "named") {
+            for (const [local, exported] of edge.bindings) {
+              if (newSet.has(exported)) addNeeded(target, [local]);
+            }
+          } else if (edge.kind === "namespace") {
+            if (newSet.has(edge.alias)) markWhole(target);
+          } else if (moduleExportsNeededName(target, new Set(newNames), ctx, new Set(), reexportsOf, declaredOf)) {
+            addNeeded(target, newNames);
+          }
+        }
+      }
+      if (!usesLocal) continue;
+    }
+
+    if (visited.has(id) && !isWhole) continue;
+    visited.add(id);
+    const clean = code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+    const matchedTargets = new Set<string>();
+    for (const match of clean.matchAll(IMPORT_STATEMENT_WITH_SPEC)) {
+      const [, ns, defWithNamed, namedList, defOnly, spec] = match;
+      const names = new Set<string>();
+      if (defWithNamed || defOnly) names.add("default");
+      if (namedList) {
+        for (const part of namedList.split(",")) {
+          const name = part.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0];
+          if (name) names.add(name);
+        }
+      }
+      for (const target of info.importedIds) {
+        if (!specMatchesTarget(id, spec, target)) continue;
+        matchedTargets.add(target);
+        if (ns) markWhole(target);
+        else if (names.size > 0) addNeeded(target, names);
+      }
+    }
+    for (const target of info.importedIds) {
+      if (matchedTargets.has(target)) continue;
+      const isPureReexportOnly = workspaceEdges.reexports.some((edge) => specMatchesTarget(id, edge.spec, target))
+        && ![...workspaceEdges.importedSpecs].some((spec) => specMatchesTarget(id, spec, target));
+      if (isPureReexportOnly) continue;
+      markWhole(target);
+    }
+  }
+  return visited;
+}
+
+/** `inExactClosure(moduleId, ctx)` for a lightweight entry, computed once per build. */
+function exactClosureOf(entry: string): (moduleId: string, ctx: Rolldown.ChunkingContext) => boolean {
+  let closure: Set<string> | null = null;
+  let entryId = entry;
+  return (moduleId, ctx) => {
+    if (!closure) {
+      entryId = entryModuleId(entry, ctx);
+      closure = computeExactClosure(entryId, ctx);
+    }
+    return moduleId !== entryId && closure.has(moduleId);
+  };
 }
 
 /** `inEntryStartupClosure(moduleId, ctx)` for one entry, its closure computed once per build. */
@@ -435,6 +674,15 @@ export interface StartupChunkOptions {
    * lazy chunks.
    */
   mergeVendor?: boolean;
+  /**
+   * Optional lightweight public Artifact boot entry (the web build only).
+   * Modules shared by both `entry` and `publicArtifactEntry` (outside
+   * `vendor-react`) land in `boot-shared`; modules exclusive to
+   * `publicArtifactEntry` land in `public-artifact` so anonymous `/artifacts/:id`
+   * loads never pull `app-shell` or workspace vendors and signed-in startup
+   * never pulls Porthole or `PublicArtifactPage`.
+   */
+  publicArtifactEntry?: string;
 }
 
 const WEB_SRC = /[\\/]packages[\\/]web[\\/]src[\\/]/;
@@ -461,9 +709,32 @@ export function pureWebBarrelsWithoutSideEffectsPlugin(): Plugin {
 
 export function startupCodeSplittingGroups(
   entry: string,
-  { appStable = false, mergeVendor = false }: StartupChunkOptions = {},
+  { appStable = false, mergeVendor = false, publicArtifactEntry }: StartupChunkOptions = {},
 ): CodeSplittingGroup[] {
-  const inEntryStartupClosure = startupClosureOf(entry);
+  const rawInEntryStartupClosure = startupClosureOf(entry);
+  const rawInPublicArtifactClosure = publicArtifactEntry ? exactClosureOf(publicArtifactEntry) : null;
+  // Keep main.tsx's tiny synchronous boot-route helper and Vite's virtual preload helper
+  // out of `boot-shared` and `app-shell` so `index.js` stays self-contained (~2 KB) and
+  // never pulls `boot-shared` or `app-shell` before branching.
+  const isEntryBootstrapHelper = (moduleId: string) =>
+    moduleId.startsWith("\0") || /[\\/]src[\\/]boot[\\/]bootRouteDecision\.ts$/.test(moduleId);
+  const inEntryStartupClosure = (moduleId: string, ctx: Rolldown.ChunkingContext) =>
+    !isEntryBootstrapHelper(moduleId) && rawInEntryStartupClosure(moduleId, ctx);
+  const inPublicArtifactClosure = rawInPublicArtifactClosure
+    ? (moduleId: string, ctx: Rolldown.ChunkingContext) =>
+        !isEntryBootstrapHelper(moduleId) && rawInPublicArtifactClosure(moduleId, ctx)
+    : null;
+  const PORTHOLE = vendorPackages(["@botiverse/porthole"]);
+  const inBootShared = inPublicArtifactClosure
+    ? (moduleId: string, ctx: Rolldown.ChunkingContext) =>
+        !PORTHOLE.test(moduleId)
+        && inPublicArtifactClosure(moduleId, ctx)
+        && (inEntryStartupClosure(moduleId, ctx) || NODE_MODULES.test(moduleId))
+    : null;
+  const inPublicArtifactOnly = inPublicArtifactClosure
+    ? (moduleId: string, ctx: Rolldown.ChunkingContext) =>
+        inPublicArtifactClosure(moduleId, ctx) && !inEntryStartupClosure(moduleId, ctx)
+    : null;
   // `mergeVendor` (Desktop): vendor-startup's rule under one name, so it also
   // takes what the web's first five vendor groups take from the first screen.
   const vendorGroups: CodeSplittingGroup[] = mergeVendor
@@ -481,6 +752,15 @@ export function startupCodeSplittingGroups(
         test: vendorPackages(["react-markdown", "remark-breaks", "remark-gfm", "rehype-raw", "rehype-sanitize"]),
       },
       { name: "vendor-socketio", test: vendorPackages(["socket.io-client"]) },
+      ...(inBootShared
+        ? [
+          {
+            name: (moduleId: string, ctx: Rolldown.ChunkingContext) => (inBootShared(moduleId, ctx) ? "boot-shared" : null),
+            debugName: "boot-shared",
+            includeDependenciesRecursively: false,
+          },
+        ]
+        : []),
       // What changes often: icons (added in many releases) and Base UI (which
       // parts the first paint uses shift with raft-ui upgrades). Alone, they
       // rename only this chunk.
@@ -526,5 +806,14 @@ export function startupCodeSplittingGroups(
       debugName: "app-shell",
       includeDependenciesRecursively: false,
     },
+    // Placed AFTER all full-app startup groups so no module reachable from `fullAppEntry`
+    // can ever land in `public-artifact`.
+    ...(inPublicArtifactOnly
+      ? [{
+          name: (moduleId: string, ctx: Rolldown.ChunkingContext) => (inPublicArtifactOnly(moduleId, ctx) ? "public-artifact" : null),
+          debugName: "public-artifact",
+          includeDependenciesRecursively: false,
+        }]
+      : []),
   ];
 }

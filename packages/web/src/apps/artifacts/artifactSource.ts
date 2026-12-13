@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { currentTimeMs } from "@botiverse/raft-shared";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { currentTimeMs, isArtifactFramedKind } from "@botiverse/raft-shared";
 
 import { invalidateObjectSummary, invalidateObjectSummaryRef, loadObjectSummaries, objectRefKey, peekObjectSummaries, subscribeObjectSummaryInvalidation } from "../../objects/objectSummaryLoader";
 import type { ObjectSummaryInvalidation, ObjectSummaryResult, ObjectSummaryResults } from "../../objects/objectSummaryLoader";
@@ -18,8 +18,12 @@ import { artifactReaderScope } from "./artifactReaderScope";
 import { clearDashboardPages } from "./artifactDashboardCache";
 import { withoutViewerFrame } from "./artifactViewerFrame";
 import type { ArtifactFileTarget, ArtifactSource, ArtifactViewerResult } from "./artifactApi";
+import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactLoadHelpers";
+import type { ArtifactFileReader } from "./artifactLoadHelpers";
 
 export type { ArtifactFileTarget, ArtifactSource, ArtifactViewerResult } from "./artifactApi";
+export { ArtifactFileReaderContext, useKeyedLoadWithError };
+export type { ArtifactFileReader };
 
 /**
  * What the fake data source answers besides an ArtifactSource, for core's
@@ -66,12 +70,16 @@ export async function installFakeArtifactSourceForDev(): Promise<void> {
   fake = fakeArtifactEntry;
   source = fakeArtifactEntry.source;
   viewerIntents.clear();
+  preloadedDetails.clear();
+  preloadedDetailsInFlight.clear();
 }
 
 /** Tests swap the source; null restores the fake. */
 export function setArtifactSourceForTests(next: ArtifactSource | null): void {
   source = next ?? fake?.source ?? apiArtifactSource;
   viewerIntents.clear();
+  preloadedDetails.clear();
+  preloadedDetailsInFlight.clear();
   clearDashboardPages();
 }
 
@@ -85,6 +93,7 @@ export function artifactSource(): ArtifactSource {
  */
 export async function deleteArtifactHere(id: ArtifactId): Promise<void> {
   await source.deleteArtifact(id);
+  forgetPreloadedArtifactDetails(id);
   invalidateObjectSummary("artifact", id);
 }
 
@@ -94,6 +103,7 @@ export async function deleteArtifactHere(id: ArtifactId): Promise<void> {
  */
 export async function renameArtifactHere(id: ArtifactId, title: string): Promise<ArtifactViewerData> {
   const next = await source.setTitle(id, title);
+  forgetPreloadedArtifactDetails(id);
   invalidateObjectSummary("artifact", id);
   return next;
 }
@@ -104,6 +114,7 @@ export async function renameArtifactHere(id: ArtifactId, title: string): Promise
  */
 export async function setArtifactFollowingHere(id: ArtifactId, following: boolean): Promise<{ following: boolean }> {
   const next = await source.setFollowing(id, following);
+  forgetPreloadedArtifactDetails(id);
   reportOwnFollow(id, next.following);
   invalidateObjectSummary("artifact", id);
   return next;
@@ -121,23 +132,6 @@ export function usingFakeArtifactSource(): boolean {
 /** The fake's stand-ins, while it is the source (usingFakeArtifactSource); null otherwise. */
 export function fakeArtifactStandIns(): FakeArtifactStandIns | null {
   return fake !== null && source === fake.source ? fake.standIns : null;
-}
-
-/** Loads `load()` for `key`; null while it loads (a failed load stays null). */
-function useKeyedLoad<T>(key: string | null, load: () => Promise<T>): T | null {
-  const [loaded, setLoaded] = useState<{ key: string; value: T } | null>(null);
-  // The loader for the current key; the key alone decides when to reload.
-  const loadRef = useRef(load);
-  loadRef.current = load;
-  useEffect(() => {
-    if (key === null) return;
-    let cancelled = false;
-    void loadRef.current().then((value) => {
-      if (!cancelled) setLoaded({ key, value });
-    }, () => {});
-    return () => { cancelled = true; };
-  }, [key]);
-  return loaded && loaded.key === key ? loaded.value : null;
 }
 
 /** A stand-in source's failed answer: each link `error`, as a failed summaries request is. */
@@ -195,8 +189,75 @@ export function useArtifactLinkSummaries(targets: readonly ArtifactLinkTarget[],
  */
 export type ArtifactViewerState =
   | { status: "loading" }
-  | { status: "unavailable" }
+  | { status: "unavailable"; transientError?: boolean }
   | { status: "ok"; data: ArtifactViewerData; switching: boolean; failed: boolean };
+
+/**
+ * Read-only details preloaded as Artifact cards pass through the viewport
+ * (`GET /api/artifacts/:id/details`: signs no ticket, moves no read position).
+ * Scoped by reader + source; expires after PRELOADED_DETAILS_TTL_MS and is
+ * cleared on local mutations (`forgetPreloadedDetails`).
+ */
+const PRELOADED_DETAILS_TTL_MS = 60_000;
+const PRELOADED_DETAILS_MAX = 20;
+
+const preloadedDetails = new Map<string, { source: ArtifactSource; scope: string | null; at: number; data: ArtifactViewerData }>();
+const preloadedDetailsInFlight = new Map<string, Promise<ArtifactViewerData | null>>();
+
+export function forgetPreloadedArtifactDetails(id: ArtifactId): void {
+  const prefix = `${id}@`;
+  for (const key of preloadedDetails.keys()) {
+    if (key.startsWith(prefix)) preloadedDetails.delete(key);
+  }
+}
+
+export function peekPreloadedArtifactDetails(target: ArtifactLinkTarget): ArtifactViewerData | null {
+  const key = viewerKey(target);
+  const kept = preloadedDetails.get(key);
+  const scope = artifactReaderScope();
+  if (!kept || kept.source !== source || scope === null || kept.scope !== scope) return null;
+  if (currentTimeMs() - kept.at >= PRELOADED_DETAILS_TTL_MS) {
+    preloadedDetails.delete(key);
+    return null;
+  }
+  return kept.data;
+}
+
+/**
+ * Fetches read-only details for `target` via `source.details` (no ticket signed, no read
+ * position moved) and caches an `ok` answer for `PRELOADED_DETAILS_TTL_MS`. Deduplicates
+ * concurrent and still-fresh reads for the same `(scope, target)`.
+ */
+export async function preloadArtifactDetails(target: ArtifactLinkTarget, signal?: AbortSignal): Promise<ArtifactViewerData | null> {
+  const existing = peekPreloadedArtifactDetails(target);
+  if (existing) return existing;
+  const activeSource = source;
+  const readDetails = activeSource.details;
+  if (!readDetails) return null;
+  const scope = artifactReaderScope();
+  const key = viewerKey(target);
+  const flightKey = `${scope ?? "none"}:${key}`;
+  const inFlight = preloadedDetailsInFlight.get(flightKey);
+  if (inFlight) return inFlight;
+  const task = readDetails(target, signal ? { signal } : undefined)
+    .then((result) => {
+      if (result.status !== "ok" || activeSource !== source) return null;
+      const data = withoutViewerFrame(result.data);
+      preloadedDetails.delete(key);
+      preloadedDetails.set(key, { source: activeSource, scope, at: currentTimeMs(), data });
+      for (const oldest of preloadedDetails.keys()) {
+        if (preloadedDetails.size <= PRELOADED_DETAILS_MAX) break;
+        preloadedDetails.delete(oldest);
+      }
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (preloadedDetailsInFlight.get(flightKey) === task) preloadedDetailsInFlight.delete(flightKey);
+    });
+  preloadedDetailsInFlight.set(flightKey, task);
+  return task;
+}
 
 /**
  * A viewer read started on intent (a mouse or pen pressing an opener, before
@@ -319,9 +380,15 @@ export function useArtifactViewer(target: ArtifactLinkTarget, attempt = 0, seed:
     const data = takeSeed(seed, target, attempt);
     return data ? { key, data } : null;
   });
-  const [answers, setAnswers] = useState<{ last: { key: string; ok: boolean } | null; good: ArtifactViewerData | null }>(() => (
-    seeded ? { last: { key: seeded.key, ok: true }, good: seeded.data } : { last: null, good: null }
-  ));
+  const [answers, setAnswers] = useState<{ last: { key: string; ok: boolean; transientError: boolean } | null; good: ArtifactViewerData | null }>(() => {
+    if (seeded) return { last: { key: seeded.key, ok: true, transientError: false }, good: seeded.data };
+    // Non-framed kinds (text, csv, image) can draw immediately from read-only preloaded details
+    // while `viewer` runs in parallel to advance read_position and refresh to the latest version.
+    // Framed kinds wait for `viewer` so their one-time frame ticket is minted once for the latest version.
+    const preloaded = attempt === 0 ? peekPreloadedArtifactDetails(target) : null;
+    if (preloaded && !isArtifactFramedKind(preloaded.card.kind)) return { last: null, good: preloaded };
+    return { last: null, good: null };
+  });
   // Whether the seeded key is still the one shown since mount; once another shows, it is read like any other.
   const seedShown = useRef(seeded !== null);
   const targetRef = useRef(target);
@@ -332,25 +399,28 @@ export function useArtifactViewer(target: ArtifactLinkTarget, attempt = 0, seed:
     if (seedShown.current && key === seeded?.key) return;
     seedShown.current = false;
     let cancelled = false;
-    const answer = (data: ArtifactViewerData | null) => {
+    const answer = (data: ArtifactViewerData | null, transientError = false) => {
       if (cancelled) return;
-      setAnswers((prev) => ({ last: { key, ok: data !== null }, good: data ?? prev.good }));
+      setAnswers((prev) => ({ last: { key, ok: data !== null, transientError }, good: data ?? prev.good }));
     };
     // Where content is already shown (a version switch, View latest, Retry), a read that hasn't
     // answered in VIEWER_READ_TIMEOUT_MS counts as failed: the shown content stays, with Retry,
     // instead of a loading line nothing ends (a stalled request has no timeout). A first read
     // keeps loading: failing it would say the Artifact can't be opened.
-    const timer = showingRef.current ? setTimeout(() => answer(null), VIEWER_READ_TIMEOUT_MS) : undefined;
-    const settle = (data: ArtifactViewerData | null) => {
+    const timer = showingRef.current ? setTimeout(() => answer(null, true), VIEWER_READ_TIMEOUT_MS) : undefined;
+    const settle = (data: ArtifactViewerData | null, transientError = false) => {
       clearTimeout(timer);
-      answer(data);
+      answer(data, transientError);
     };
     // The first attempt takes a read an intent started for it; Retry always reads again.
-    (attempt === 0 ? viewerReadFor(targetRef.current) : readViewer(targetRef.current)).then((result) => settle(result.status === "ok" ? result.data : null), () => settle(null));
+    (attempt === 0 ? viewerReadFor(targetRef.current) : readViewer(targetRef.current)).then(
+      (result) => settle(result.status === "ok" ? result.data : null, false),
+      () => settle(null, true),
+    );
     return () => { cancelled = true; clearTimeout(timer); };
   }, [key, attempt, seeded]);
   const { last, good } = answers;
-  if (!good) return last ? { status: "unavailable" } : { status: "loading" };
+  if (!good) return last ? { status: "unavailable", transientError: last.transientError } : { status: "loading" };
   const answered = last?.key === key;
   return { status: "ok", data: good, switching: !answered, failed: answered && !last.ok };
 }
@@ -529,28 +599,7 @@ export function useArtifactVersionSummary(id: ArtifactId, version: number): Arti
   return answer?.key === key ? answer.summary : undefined;
 }
 
-/**
- * Who reads a file's text and bytes for what Raft draws itself (text, a csv, an image): the
- * signed-in source, unless what is around it gives its own. The public page does
- * (PublicArtifactDrawn): a visitor reads the signed-out file route, where the signed-in one
- * answers no one.
- */
-export type ArtifactFileReader = Pick<ArtifactSource, "readText" | "readBytes">;
-export const ArtifactFileReaderContext = createContext<ArtifactFileReader | null>(null);
-
 export function useArtifactFileText(file: ArtifactFileTarget): string | null | undefined {
   const reader = useContext(ArtifactFileReaderContext);
   return useKeyedLoadWithError(`${file.id}@${file.version}/${file.path}`, () => (reader ?? source).readText(file));
 }
-
-/** Like useKeyedLoad, but a failure is `undefined` (null still means loading). */
-function useKeyedLoadWithError<T>(key: string, load: () => Promise<T>, enabled = true): T | null | undefined {
-  const value = useKeyedLoad<{ ok: true; value: T } | { ok: false }>(enabled ? key : null, () => load().then(
-    (v) => ({ ok: true as const, value: v }),
-    () => ({ ok: false as const }),
-  ));
-  if (!value) return null;
-  return value.ok ? value.value : undefined;
-}
-
-export { useKeyedLoadWithError };

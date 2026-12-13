@@ -49,6 +49,53 @@ export function resolveConnectTransportTimeoutMs(env: NodeJS.ProcessEnv): number
   return Math.floor(parsed);
 }
 
+// When the database restarts, every client of every task is dropped in the
+// same second, and when it is back every task refills its pool in the same
+// second. To spread that refill, a pool that loses a burst of connections opens
+// a reconnect window: for the next 30 s each new handshake first waits a random
+// delay in [0, jitter), so the fleet's reconnects are spread over the jitter
+// instead of landing together.
+//
+// The window opens only on a burst: at least PG_RECONNECT_BURST (default 3)
+// losses within 1 s. A loss is a connection the server dropped (idle or checked
+// out) or a failed handshake. Single losses happen in normal operation (the
+// proxy or pgbouncer closing an idle connection, idle_in_transaction timeouts,
+// "conflict with recovery" on the replica, one handshake timeout); they are
+// only counted and never delay anything. A restart drops at least the pool's
+// pre-warmed idle connections at once (prod: 20 per task), so 3 is well below
+// what a restart produces and above what single, unrelated drops produce.
+// A small pool that loses fewer than 3 connections has little to refill, so
+// leaving its window shut costs nothing.
+//
+// The delay counts toward the pool's connectionTimeoutMillis (10 s), so it is
+// capped well below it.
+export const DEFAULT_PG_RECONNECT_JITTER_MS = 2_000;
+export const MAX_PG_RECONNECT_JITTER_MS = 5_000;
+/** How long after the last burst new handshakes stay jittered. */
+export const RECONNECT_JITTER_WINDOW_MS = 30_000;
+/** Losses must fall within this span to count as one burst. */
+export const RECONNECT_BURST_SPAN_MS = 1_000;
+export const DEFAULT_PG_RECONNECT_BURST = 3;
+/** Never below 2: a single loss must not open the window. */
+export const MIN_PG_RECONNECT_BURST = 2;
+export const MAX_PG_RECONNECT_BURST = 1_000;
+
+/** `PG_RECONNECT_JITTER_MS` (default 2000, at most 5000). 0 disables the jitter. */
+export function resolveReconnectJitterMs(env: NodeJS.ProcessEnv): number {
+  const raw = env.PG_RECONNECT_JITTER_MS;
+  const parsed = raw === undefined || raw.trim() === "" ? DEFAULT_PG_RECONNECT_JITTER_MS : Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_PG_RECONNECT_JITTER_MS;
+  return Math.min(Math.floor(parsed), MAX_PG_RECONNECT_JITTER_MS);
+}
+
+/** `PG_RECONNECT_BURST` (default 3): losses within 1 s that open the reconnect window, clamped to [2, 1000]. */
+export function resolveReconnectBurst(env: NodeJS.ProcessEnv): number {
+  const raw = env.PG_RECONNECT_BURST;
+  const parsed = raw === undefined || raw.trim() === "" ? DEFAULT_PG_RECONNECT_BURST : Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_PG_RECONNECT_BURST;
+  return Math.min(Math.max(Math.floor(parsed), MIN_PG_RECONNECT_BURST), MAX_PG_RECONNECT_BURST);
+}
+
 /** Error code of a handshake given up at the transport deadline. */
 export const CONNECT_TRANSPORT_TIMEOUT = "CONNECT_TRANSPORT_TIMEOUT";
 
@@ -141,15 +188,71 @@ export interface ConnectPermit {
 
 export interface ConnectGate {
   readonly limit: number;
-  /** Rejects with `signal.reason` (and leaves the queue) if `signal` aborts before a permit is granted. */
+  /**
+   * Rejects with `signal.reason` (and leaves the queue) if `signal` aborts before a permit is granted.
+   * Within the reconnect window it first waits the random reconnect delay (not counted in `waitMs`).
+   */
   acquire(signal?: AbortSignal): Promise<ConnectPermit>;
   /** Handshakes holding a permit, and connects waiting for one. */
   state(): { connecting: number; queued: number };
+  /**
+   * The pool lost a connection (dropped by the server, or a failed handshake).
+   * Counted; opens (or extends) the reconnect window only once the losses
+   * within the burst span reach the burst threshold.
+   */
+  noteConnectionLost(): void;
+  /** Whether new handshakes are jittered right now. */
+  reconnecting(): boolean;
 }
 
-export function createConnectGate(limit: number, now: () => number = Date.now): ConnectGate {
+export interface ConnectGateOptions {
+  /** Upper bound of the random delay before each handshake in the reconnect window; 0 disables. */
+  reconnectJitterMs?: number;
+  reconnectWindowMs?: number;
+  /** Losses within `reconnectBurstSpanMs` that open the window (default 3, never below 2). */
+  reconnectBurst?: number;
+  reconnectBurstSpanMs?: number;
+  random?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** Told once each time a reconnect window opens, with the burst that opened it. */
+  onReconnectWindow?: (jitterMs: number, windowMs: number, losses: number, spanMs: number) => void;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export function createConnectGate(
+  limit: number,
+  now: () => number = Date.now,
+  options: ConnectGateOptions = {},
+): ConnectGate {
   let connecting = 0;
   const queue: Array<() => void> = [];
+  const jitterMs = Math.max(0, options.reconnectJitterMs ?? 0);
+  const windowMs = options.reconnectWindowMs ?? RECONNECT_JITTER_WINDOW_MS;
+  const random = options.random ?? Math.random;
+  const sleep = options.sleep ?? abortableSleep;
+  const burst = Math.max(MIN_PG_RECONNECT_BURST, Math.floor(options.reconnectBurst ?? DEFAULT_PG_RECONNECT_BURST));
+  const burstSpanMs = options.reconnectBurstSpanMs ?? RECONNECT_BURST_SPAN_MS;
+  /** Times of the most recent losses, oldest first, at most `burst` of them. */
+  const recentLosses: number[] = [];
+  let reconnectUntil = Number.NEGATIVE_INFINITY;
+  const reconnecting = () => jitterMs > 0 && now() < reconnectUntil;
 
   const grant = (startedAt: number): ConnectPermit => {
     connecting += 1;
@@ -166,27 +269,47 @@ export function createConnectGate(limit: number, now: () => number = Date.now): 
     };
   };
 
+  const enter = (signal?: AbortSignal): Promise<ConnectPermit> => {
+    const startedAt = now();
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (limit <= 0 || connecting < limit) return Promise.resolve(grant(startedAt));
+    return new Promise<ConnectPermit>((resolve, reject) => {
+      const onAbort = () => {
+        const index = queue.indexOf(waiter);
+        if (index >= 0) queue.splice(index, 1);
+        reject(signal!.reason);
+      };
+      const waiter = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(grant(startedAt));
+      };
+      queue.push(waiter);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  };
+
   return {
     limit,
     acquire(signal) {
-      const startedAt = now();
-      if (signal?.aborted) return Promise.reject(signal.reason);
-      if (limit <= 0 || connecting < limit) return Promise.resolve(grant(startedAt));
-      return new Promise<ConnectPermit>((resolve, reject) => {
-        const onAbort = () => {
-          const index = queue.indexOf(waiter);
-          if (index >= 0) queue.splice(index, 1);
-          reject(signal!.reason);
-        };
-        const waiter = () => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve(grant(startedAt));
-        };
-        queue.push(waiter);
-        signal?.addEventListener("abort", onAbort, { once: true });
-      });
+      if (!reconnecting()) return enter(signal);
+      const delayMs = Math.floor(random() * jitterMs);
+      if (delayMs <= 0) return enter(signal);
+      return sleep(delayMs, signal).then(() => enter(signal));
     },
     state: () => ({ connecting, queued: queue.length }),
+    noteConnectionLost() {
+      if (jitterMs <= 0) return;
+      const at = now();
+      recentLosses.push(at);
+      if (recentLosses.length > burst) recentLosses.shift();
+      while (recentLosses.length > 0 && at - recentLosses[0]! >= burstSpanMs) recentLosses.shift();
+      // A single loss, or a few spread out: counted only, nothing is delayed.
+      if (recentLosses.length < burst) return;
+      const opening = !reconnecting();
+      reconnectUntil = at + windowMs;
+      if (opening) options.onReconnectWindow?.(jitterMs, windowMs, recentLosses.length, burstSpanMs);
+    },
+    reconnecting,
   };
 }
 
@@ -295,6 +418,9 @@ export function gatedClientClass(
             return client;
           } catch (err) {
             const phases = watch.finish(false);
+            // A failed handshake (refused, reset, timed out, rejected) counts as a
+            // loss; several within 1 s (the database is down) open the window.
+            gate.noteConnectionLost();
             onAttemptFailed({
               stage: "handshake",
               permitWaitMs: permit.waitMs,

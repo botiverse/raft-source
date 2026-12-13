@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink, type ServerId } from "@botiverse/raft-shared";
-import { getDb } from "../db/index";
+import { getDb, type Database } from "../db/index";
 import {
   agentMigrationReceiptChannels,
   attachmentObjects,
@@ -324,4 +324,129 @@ test("one run per claim; a finished pass rests; a run out of budget resumes wher
   clock += 3_600_000;
   const rest = await runClosedServerPurge({ now: () => new Date(clock), state, apps: [] });
   assert.equal(rest.stoppedReason, "pass_resting");
+});
+
+test("a count that times out on one server records the step, backs that server off and goes on to the next; passed over within the backoff, tried again the next pass", async ({ seed }) => {
+  await flagOn();
+  const seeded = [await seedServer(seed), await seedServer(seed)].sort((x, y) => (x.server.id < y.server.id ? -1 : 1));
+  // The pass walks by id: the slow one first, so the run must go on past it.
+  const [slow, other] = seeded as [typeof seeded[number], typeof seeded[number]];
+  await close(slow.server.id, daysAgo(40));
+  await close(other.server.id, daysAgo(40));
+
+  // A statement timeout (57014, as pg reports it: PGlite enforces no statement_timeout) on one server only; a refused app on every server.
+  const slowCalls: string[] = [];
+  const slowApp = {
+    id: "slow-app",
+    purgeServer: async (serverId: ServerId) => {
+      slowCalls.push(serverId);
+      if (serverId === slow.serverId) throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      return { remaining: false, counts: { things: 1 } };
+    },
+  } as unknown as FirstPartyApp;
+
+  let clock = NOW.getTime();
+  const memory = memoryClosedServerPurgeState(() => new Date(clock));
+  const run = (state: ClosedServerPurgeState = memory) =>
+    withTracer(async (sink) => ({ result: await runClosedServerPurge({ now: () => new Date(clock), state, apps: [slowApp, writingApp] }), sink }));
+
+  const first = await run();
+  assert.equal(first.result.stoppedReason, "pass_done", "the timeout did not end the run");
+  const order = first.result.counted.map((entry) => entry.serverId);
+  assert.ok(order.indexOf(slow.serverId) < order.indexOf(other.serverId), "the slow server came first");
+  const slowEntry = first.result.counted.find((entry) => entry.serverId === slow.serverId)!;
+  assert.equal(slowEntry.complete, false);
+  assert.equal(slowEntry.timeoutStep, "app_slow_app");
+  const otherEntry = first.result.counted.find((entry) => entry.serverId === other.serverId)!;
+  assert.equal(otherEntry.complete, true, "the next server is counted in the same run");
+  assert.equal(otherEntry.counts.app_slow_app_things, 1);
+  // A caught app failure says which app.
+  assert.equal(otherEntry.counts.apps_failed, 1);
+  assert.equal(otherEntry.counts.apps_failed_writer, 1);
+
+  const slowEvents = eventsNamed(first.sink, CLOSED_SERVER_PURGE_SERVER_EVENT).filter((event) => event.attrs?.server_id === slow.serverId);
+  assert.equal(slowEvents.length, 1);
+  assert.equal(slowEvents[0]!.attrs?.complete, false);
+  assert.equal(slowEvents[0]!.attrs?.timeout_step, "app_slow_app");
+  assert.equal(slowEvents[0]!.attrs?.sqlstate, "57014");
+  const firstRun = eventsNamed(first.sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!;
+  assert.equal(firstRun.attrs?.stopped_reason, "pass_done");
+  assert.equal(firstRun.attrs?.servers_count_timeout, 1);
+  assert.equal(firstRun.attrs?.count_timeout_step, "app_slow_app");
+  assert.equal(firstRun.attrs?.sqlstate, undefined, "the run itself did not fail");
+
+  // An hour later, the pass reached again from its start (as a pass resumed from a cursor before the server would): passed over, not read.
+  clock += 3_600_000;
+  slowCalls.length = 0;
+  await memory.setCursor(null);
+  const again = await run({ ...memory, passResting: async () => false });
+  assert.ok(!again.result.counted.some((entry) => entry.serverId === slow.serverId), "backed off: not counted");
+  assert.ok(!slowCalls.includes(slow.serverId), "backed off: not read");
+  assert.ok(again.result.counted.some((entry) => entry.serverId === other.serverId && entry.complete));
+  const againRun = eventsNamed(again.sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!;
+  assert.equal(againRun.attrs?.servers_count_backed_off, 1);
+  assert.equal(againRun.attrs?.servers_count_timeout, 0);
+
+  // The next pass, after the 23-hour rest: the backoff (22 hours) is over, the server is tried again.
+  clock += 23 * 3_600_000;
+  slowCalls.length = 0;
+  const next = await run();
+  assert.notEqual(next.result.stoppedReason, "pass_resting");
+  assert.ok(slowCalls.includes(slow.serverId), "tried again the next pass");
+});
+
+test("count timeouts on three servers in a row end the run as a timeout: a slow replica, not one server", async ({ seed }) => {
+  await flagOn();
+  for (let i = 0; i < 4; i += 1) await close((await seedServer(seed)).server.id, daysAgo(40));
+  const timingOut = {
+    id: "slow-app",
+    purgeServer: async () => { throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }); },
+  } as unknown as FirstPartyApp;
+  const { result, sink } = await withTracer(async (sink) => ({
+    result: await runClosedServerPurge({ now: () => NOW, state: memoryClosedServerPurgeState(() => NOW), apps: [timingOut] }),
+    sink,
+  }));
+  assert.equal(result.stoppedReason, "timeout");
+  assert.equal(result.counted.length, 3);
+  assert.ok(result.counted.every((entry) => !entry.complete && entry.timeoutStep === "app_slow_app"));
+  const finished = eventsNamed(sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!;
+  assert.equal(finished.attrs?.sqlstate, "57014");
+  assert.equal(finished.attrs?.servers_count_timeout, 3);
+});
+
+test("a run that fails says the origin's code, its message redacted, and the step: never the SQL, its parameters or the error's detail", async ({ seed }) => {
+  await flagOn();
+  await close((await seedServer(seed)).server.id, daysAgo(40));
+  // As the driver reports it, wrapped by drizzle; on the reader's second transaction (the page read is the first): the count's `kept` read.
+  const origin = Object.assign(new Error(`invalid input syntax for type uuid: "secret-row-value" ${"x".repeat(300)}`), {
+    code: "22P02",
+    detail: "Key (email)=(someone@example.test)",
+    where: "SQL function secret_fn",
+    hint: "secret hint",
+  });
+  const failure = new Error("Failed query: SELECT id FROM channels WHERE server_id = $1\nparams: secret-param-value", { cause: origin });
+  let transactions = 0;
+  const db = getDb();
+  const reader = {
+    transaction: (work: Parameters<Database["transaction"]>[0]) => {
+      transactions += 1;
+      if (transactions === 2) return Promise.reject(failure);
+      return db.transaction(work);
+    },
+  } as unknown as Database;
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  try {
+    await assert.rejects(runClosedServerPurge({ now: () => NOW, state: memoryClosedServerPurgeState(() => NOW), reader, apps: [] }), (error) => error === failure);
+  } finally {
+    setDefaultTraceTracer(null);
+  }
+  const finished = eventsNamed(sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!;
+  assert.equal(finished.attrs?.stopped_reason, "error");
+  assert.equal(finished.attrs?.sqlstate, "22P02");
+  assert.equal(finished.attrs?.error_step, "count.kept");
+  assert.equal(finished.attrs?.error_code, undefined, "a SQLSTATE is in sqlstate");
+  assert.equal(finished.attrs?.error_message, "invalid input syntax for type uuid");
+  const all = JSON.stringify(finished.attrs);
+  for (const leak of ["secret", "someone@example.test", "SELECT", "params", "Failed query"]) assert.ok(!all.includes(leak), leak);
 });

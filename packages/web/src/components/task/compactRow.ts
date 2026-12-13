@@ -62,11 +62,21 @@ export const COMPACT_ROW_BUTTON = `group ${COMPACT_ROW} outline-none hover:overl
  */
 export const COMPACT_ROW_SELECTABLE = "group/select relative isolate flex w-full min-w-0 items-stretch [-webkit-touch-callout:none] [content-visibility:auto] [contain-intrinsic-block-size:auto_40px] hover:overlay-subtle active:overlay-medium before:pointer-events-none before:absolute before:top-0 before:inset-x-[var(--compact-row-divider-inset,var(--compact-row-inset,0.75rem))] before:z-raised before:border-t before:border-line-hairline before:content-[''] first:before:hidden data-[selected]:bg-fill-cell-selected data-[current]:bg-fill-cell-selected";
 
-/** The check box's gutter at the cell's inner start: 12px by touch, 8px with a mouse, a 20px slot. */
-export const COMPACT_ROW_SELECT_GUTTER = "flex shrink-0 items-center pl-3 md:pointer-fine:pl-2";
+/** The check box's gutter at the cell's inner start: 12px by touch, 8px with a mouse, a 20px slot.
+ *  With a mouse it is always there (the box shows on hover). On a touch screen
+ *  it is there only while selecting (a long press starts it) or for a selected
+ *  row, which carry `data-selecting` on the cell; otherwise it takes no room
+ *  and the row starts at the row's inset (COMPACT_ROW_SELECTABLE_START). A
+ *  loading row has no cell state, so it takes the idle row's shape. */
+export const COMPACT_ROW_SELECT_GUTTER = "flex shrink-0 items-center pl-3 md:pointer-fine:pl-2 pointer-coarse:hidden pointer-coarse:group-data-[selecting]/select:flex";
 
-/** The row button inside a selectable cell: the row's body, 8px after the box, no hover of its own. */
-export const COMPACT_ROW_SELECTABLE_BUTTON = `${COMPACT_ROW_BODY} min-w-0 flex-1 pl-2 outline-none focus-visible:inset-ring-2 focus-visible:inset-ring-ink`;
+/** The start padding of a selectable cell's body: 8px after the box; on a
+ *  touch screen outside selection, where the gutter takes no room, the row's
+ *  inset (12px on the Tasks page), as a row with no box. */
+export const COMPACT_ROW_SELECTABLE_START = "pl-2 pointer-coarse:pl-[var(--compact-row-inset,0.75rem)] pointer-coarse:group-data-[selecting]/select:pl-2";
+
+/** The row button inside a selectable cell: the row's body after the box, no hover of its own. */
+export const COMPACT_ROW_SELECTABLE_BUTTON = `${COMPACT_ROW_BODY} ${COMPACT_ROW_SELECTABLE_START} min-w-0 flex-1 outline-none focus-visible:inset-ring-2 focus-visible:inset-ring-ink`;
 
 /** The list of selectable rows on the Tasks page: a box with the rows edge to edge (raft-design patterns/tasks.md).
  *  The box holds only the rows, so its lines run full bleed to its border (foundations/comfort.md, Separators: a line

@@ -2,7 +2,15 @@ import assert from "node:assert/strict";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { listLegacyRaftStatePaths, resolveDefaultRaftHome, resolveRaftHome, resolveRaftHomePath } from "./raftHome";
+import {
+  OAR_FALLBACK_TEMP_DIR_ENV,
+  configureOarFallbackTempDirEnv,
+  listLegacyRaftStatePaths,
+  resolveDefaultRaftHome,
+  resolveOarFallbackTempDir,
+  resolveRaftHome,
+  resolveRaftHomePath,
+} from "./raftHome";
 
 function withTempHome(run: (home: string) => void): void {
   const home = path.join(os.tmpdir(), `raft-home-default-test-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -121,4 +129,23 @@ test("no package hard-codes the default Raft home directory", () => {
   };
   for (const root of roots) walk(path.join(packagesDir, root));
   assert.deepEqual(offenders, [], "resolve the Raft home through resolveRaftHome / defaultRaftHomeDirname instead");
+});
+
+test("configureOarFallbackTempDirEnv defaults to <raftHome>/tmp/oar, updates daemon-set homes, and respects explicit operator overrides (#raft-feature-flag:#82)", () => {
+  const homeA = path.resolve("/tmp/raft-home-a");
+  const homeB = path.resolve("/tmp/raft-home-b");
+  assert.equal(resolveOarFallbackTempDir(homeA), path.join(homeA, "tmp", "oar"));
+
+  const env: NodeJS.ProcessEnv = {};
+  assert.equal(configureOarFallbackTempDirEnv(homeA, env), path.join(homeA, "tmp", "oar"));
+  assert.equal(env[OAR_FALLBACK_TEMP_DIR_ENV], path.join(homeA, "tmp", "oar"));
+
+  // A subsequent daemon with a different Raft home replaces a daemon-set default.
+  assert.equal(configureOarFallbackTempDirEnv(homeB, env), path.join(homeB, "tmp", "oar"));
+  assert.equal(env[OAR_FALLBACK_TEMP_DIR_ENV], path.join(homeB, "tmp", "oar"));
+
+  // An explicit operator-configured OAR_FALLBACK_TEMP_DIR is preserved.
+  const operatorEnv: NodeJS.ProcessEnv = { [OAR_FALLBACK_TEMP_DIR_ENV]: "/var/tmp/custom-oar-fallback" };
+  assert.equal(configureOarFallbackTempDirEnv(homeA, operatorEnv), "/var/tmp/custom-oar-fallback");
+  assert.equal(operatorEnv[OAR_FALLBACK_TEMP_DIR_ENV], "/var/tmp/custom-oar-fallback");
 });

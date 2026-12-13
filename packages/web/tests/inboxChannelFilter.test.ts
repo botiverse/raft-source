@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import {
-  channelFilterOptionLabel,
   itemFilterChannelLabel,
 } from "../src/components/thread/inboxChannelFilter";
 import type {
   ChannelLike,
 } from "../src/components/thread/inboxChannelFilter";
 import type { InboxItem } from "../src/store/inboxStore";
+import { createIntl } from "react-intl";
+import { mergedMessages } from "../src/i18n/messages";
+
+const { formatMessage } = createIntl({ locale: "en", defaultLocale: "en", messages: mergedMessages("en") });
 
 function channelItem(channelId: string, channelName: string, kind: "channel" | "dm" = "channel"): InboxItem {
   return {
@@ -57,12 +60,8 @@ function threadItem(threadChannelId: string, parentChannelId: string, parentChan
 
 test("itemFilterChannelLabel resolves DM peer name and parent-channel prefixes", () => {
   const dmChannels: ChannelLike[] = [{ id: "dm-1", name: "fallback", type: "dm", peerDisplayName: "Alice", peerName: "alice" }];
-  assert.equal(itemFilterChannelLabel(channelItem("dm-1", "fallback", "dm"), [], dmChannels), "@Alice");
-  assert.equal(itemFilterChannelLabel(threadItem("t1", "eng", "engineering"), [], []), "#engineering");
-  assert.equal(itemFilterChannelLabel(channelItem("eng", "engineering"), [], []), "#engineering");
-});
-
-test("channelFilterOptionLabel uses peer labels for DMs", () => {
-  assert.equal(channelFilterOptionLabel({ id: "dm-1", name: "fallback", type: "dm", peerDisplayName: "Alice" }), "@Alice");
-  assert.equal(channelFilterOptionLabel({ id: "eng", name: "engineering", type: "channel" }), "#engineering");
+  assert.equal(itemFilterChannelLabel(channelItem("dm-1", "fallback", "dm"), [], dmChannels, formatMessage), "@Alice");
+  assert.equal(itemFilterChannelLabel(threadItem("t1", "eng", "engineering"), [], [], formatMessage), "#engineering");
+  assert.equal(itemFilterChannelLabel(channelItem("eng", "engineering"), [], [], formatMessage), "#engineering");
+  assert.equal(itemFilterChannelLabel(channelItem("lounge-1", "_lounge-kirby-ab12"), [], [], formatMessage), "Lounge", "a Lounge's slug is never shown");
 });

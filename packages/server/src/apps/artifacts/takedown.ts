@@ -100,9 +100,8 @@ async function moderatorOf(tx: DatabaseExecutor, by: ArtifactModerator, item: Ar
       if (via) return { actor: { type: "user", id: actor.id }, recorded: keptModerationAudit(via) };
       break;
     }
-    // Only a person moderates: an agent, or one acting for a person, never does.
+    // Only a person moderates: an agent never does.
     case "agent":
-    case "delegated":
       break;
     default:
       return assertNeverViewActor(actor);

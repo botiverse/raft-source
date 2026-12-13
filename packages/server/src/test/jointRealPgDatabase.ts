@@ -2,12 +2,11 @@
 // JOINT_SOURCE_PREVIEW_REAL_PG_URL is an ADMIN url: each test creates a random
 // database, migrates into it and drops it afterwards; the url's own database is
 // never written. JOINT_SOURCE_PREVIEW_REAL_PG_REQUIRED=1 fails instead of skipping.
+import { migrateRealPgTestDatabase } from "./integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { attachPoolClientErrorHandler } from "../db/pgPoolErrorHandler";
 
 export const JOINT_REAL_PG_URL_ENV = "JOINT_SOURCE_PREVIEW_REAL_PG_URL";
@@ -45,6 +44,8 @@ export function createJointRealPgClient(options: pg.ClientConfig, label = "joint
   return client;
 }
 
+// Each disposable database shares the cluster's roles. Coordinate migration DDL
+// through the common admin database while leaving the test bodies concurrent.
 /** Runs `body` against a freshly created and migrated random database, dropped afterwards. */
 export async function withJointRealPgDatabase(label: string, body: (databaseUrl: string) => Promise<void>): Promise<void> {
   assert.ok(adminUrl, `${JOINT_REAL_PG_URL_ENV} is required`);
@@ -58,7 +59,7 @@ export async function withJointRealPgDatabase(label: string, body: (databaseUrl:
   try {
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const pool = createJointRealPgPool({ connectionString: databaseUrl, max: 1 }, `${label}-migrate`);
-    try { await migrate(drizzle(pool), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) }); }
+    try { await migrateRealPgTestDatabase(pool, fileURLToPath(new URL("../../drizzle", import.meta.url))); }
     finally { await pool.end(); }
     await body(databaseUrl);
   } finally {

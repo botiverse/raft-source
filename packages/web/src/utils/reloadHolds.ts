@@ -48,3 +48,34 @@ export function runBeforeReload(): void {
     }
   }
 }
+
+type ReloadSafetyHooks = {
+  canReloadWithoutLosingWork: (doc?: Document) => boolean;
+  prepareReload: () => void;
+};
+
+let registeredSafety: ReloadSafetyHooks | null = null;
+
+/**
+ * Registers the full-app reload-safety implementation (`utils/reloadSafety.ts`) so
+ * `utils/webVersionCheck.ts` can run inside lightweight entries without pulling
+ * chat/draft stores into their bundle.
+ */
+export function registerReloadSafety(hooks: ReloadSafetyHooks): void {
+  registeredSafety = hooks;
+}
+
+export function checkCanReloadWithoutLosingWork(doc: Document = document): boolean {
+  if (registeredSafety) return registeredSafety.canReloadWithoutLosingWork(doc);
+  if (hasReloadHolds()) return false;
+  if (doc.fullscreenElement || doc.activeElement?.tagName === "IFRAME") return false;
+  return true;
+}
+
+export function runPrepareReload(): void {
+  if (registeredSafety) {
+    registeredSafety.prepareReload();
+    return;
+  }
+  runBeforeReload();
+}

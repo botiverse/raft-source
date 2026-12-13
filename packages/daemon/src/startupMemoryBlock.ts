@@ -1,8 +1,8 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import { APPROX_PROMPT_BYTES_PER_TOKEN, RECOMMENDED_MEMORY_MD_BYTES, STARTUP_MEMORY_BLOCK_BUDGET_TOKENS, type AxSurfaceText } from "@botiverse/raft-shared";
+import { APPROX_PROMPT_BYTES_PER_TOKEN, RAFT_MESSAGE_FRAMES_WRITING, RECOMMENDED_MEMORY_MD_BYTES, STARTUP_MEMORY_BLOCK_BUDGET_TOKENS, type AxSurfaceText } from "@botiverse/raft-shared";
 import { axSurface, axSurfaceLiteral, composeAxSurfaces } from "./agentRuntimeInput";
-import { escapePanelBlockTags } from "./wakeBriefingPanel";
+import { escapePanelBlockTags, quotePanelObjectBody } from "./wakeBriefingPanel";
 
 /**
  * Startup memory block (RFC 070 §6 follow-up): inject the head of the agent's
@@ -89,7 +89,7 @@ export const WAKE_SECTION_BREAK: AxSurfaceText = axSurfaceLiteral(
 
 export const formatStartupMemoryBlock = axSurface(
   "Startup memory block: the head of the agent's MEMORY.md injected into the first input of a fresh session as an XML-delimited section whose attributes carry the size facts",
-  (input: { content: string; sizeBytes: number; budgetTokens: number }): string => {
+  (input: { content: string; sizeBytes: number; budgetTokens: number }, /** The writing (default: the shared switch, RAFT_MESSAGE_FRAMES_WRITING). */ frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string => {
     const head = headOf(input.content, input.budgetTokens * APPROX_PROMPT_BYTES_PER_TOKEN);
     const shownBytes = Buffer.byteLength(head, "utf8");
     const truncated = shownBytes < input.sizeBytes;
@@ -100,8 +100,14 @@ export const formatStartupMemoryBlock = axSurface(
     const attrs = truncated
       ? `size="${kb(input.sizeBytes)}" tokens="~${approxTokens(input.content)}" shown="first ${kb(shownBytes)}" note="read the file for the rest"`
       : `size="${kb(input.sizeBytes)}" complete="true" note="no need to re-read MEMORY.md unless you change it"`;
-    // The body is the agent's file, shown as written except for Raft's own
-    // block tags: it can't close this block or open another one.
+    // The body is the agent's file, but free text all the same (copied
+    // messages, the description a person wrote under `## Role`). In the frames
+    // writing every line of it is a content line behind `  │ `, as the wake
+    // panel shows an object's content: none of it reaches column 0, where only
+    // the two tag lines stand, and it can't close the block.
+    if (frames) return [`<memory-index file="MEMORY.md" ${attrs}>`, quotePanelObjectBody(head.trimEnd()), "</memory-index>"].join("\n");
+    // Today's writing: shown as written except for Raft's own block tags: it
+    // can't close this block or open another one.
     return [`<memory-index file="MEMORY.md" ${attrs}>`, escapePanelBlockTags(head.trimEnd()), "</memory-index>"].join("\n");
   },
   {
@@ -119,6 +125,8 @@ export const formatStartupMemoryBlock = axSurface(
 export async function buildStartupMemoryBlock(args: {
   workspacePath: string;
   budgetTokens?: number;
+  /** The writing (tests only: hosts leave it to the shared switch). */
+  frames?: boolean;
 }): Promise<AxSurfaceText | null> {
   const budgetTokens = args.budgetTokens ?? DEFAULT_BLOCK_BUDGET_TOKENS;
   const filePath = path.join(args.workspacePath, "MEMORY.md");
@@ -133,7 +141,7 @@ export async function buildStartupMemoryBlock(args: {
     return null;
   }
   if (content.trim().length === 0) return null;
-  return formatStartupMemoryBlock({ content, sizeBytes, budgetTokens });
+  return formatStartupMemoryBlock({ content, sizeBytes, budgetTokens }, args.frames);
 }
 
 /** Prepend the block to the ladder-selected startup prompt, mirroring

@@ -41,6 +41,16 @@ export type ConnectedAppListing = {
   bot?: AppBotOffer;
   /** Which agents the App suggests an installation opens to: the install confirmation's preselection. */
   agentAccessDefault: AppAgentAccessMode;
+  /**
+   * Its profile as an installed App's detail reads it (App detail v6), for its details before it is added: the
+   * head's one line, what it keeps, its privacy policy and support, "Try it", and when it last changed.
+   */
+  whenToUse?: string | null;
+  dataAccessSummary?: string | null;
+  privacyPolicyUrl?: string | null;
+  supportUrl?: string | null;
+  examples?: readonly string[];
+  updatedAt?: string | null;
 };
 
 export type InstalledConnectedApp = {

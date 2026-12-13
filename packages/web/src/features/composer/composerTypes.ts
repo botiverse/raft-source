@@ -1,3 +1,4 @@
+import type { UploadLimitEntry } from "../../analytics/paywall";
 import type { NotAttachedReason } from "../../utils/attachmentLimitPresentation";
 import type { DirectAttachmentUploadSession } from "../../utils/directAttachmentUpload";
 
@@ -23,28 +24,18 @@ export interface PendingFile {
   /**
    * Picked but not attached, for a reason no plan changes (over every plan's
    * ceiling, too many, empty, the ceiling unknown): it stays in the row as a
-   * failed file that says why until it is removed. Never uploaded.
+   * failed file that says why until it is removed. Never uploaded. One whose
+   * ceiling couldn't be checked can be checked again (`entry`: how it was
+   * picked, for what that check records).
    */
-  notAttached?: { reason: NotAttachedReason; maxBytes: number | null };
+  notAttached?: { reason: NotAttachedReason; maxBytes: number | null; entry: UploadLimitEntry };
+  /**
+   * A "validating" file being checked again after its ceiling couldn't be
+   * checked (`entry`: how it was picked). A check cut short (channel switch,
+   * unmount) puts it back "Not checked", with Retry, not failed for good.
+   */
+  recheckOf?: UploadLimitEntry;
 }
 export interface AttachmentUploadResponse {
   attachments: Array<{ id: string; thumbnailUrl?: string | null }>;
-}
-/**
- * A reference that rides on the next message (the conversation the personal
- * assistant was opened from, assistant/AssistantContextChip.tsx). Its chip
- * shows above the input; it is never sent alone: when a message with text is
- * sent, `token` is appended to that text on a line of its own, and `onSent`
- * runs once the message went.
- */
-export interface ComposerReference {
-  chip: React.ReactNode;
-  /** A Raft reference token (raftRefs), rendered as a chip in the sent message. */
-  token: string;
-  onSent: () => void;
-}
-
-/** The text a message carries with a composer reference: its own text, then the token on a line of its own. */
-export function withComposerReference(content: string, reference: Pick<ComposerReference, "token"> | null | undefined): string {
-  return reference ? `${content.replace(/\s+$/, "")}\n\n${reference.token}` : content;
 }

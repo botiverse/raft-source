@@ -1,6 +1,6 @@
 import { StrictMode } from "react";
 import ReactDOM from "react-dom/client";
-import { AGENT_VOICE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import api from "../../src/api/client";
 import { phoneHeadActionStorageKey } from "../../src/components/layout/phoneHeadActionMemory";
 import { ChatPanel } from "../../src/features/channel/ChatPanel";
@@ -10,6 +10,7 @@ import type { Agent } from "../../src/store/agentStore";
 import { useAuthStore } from "../../src/store/authStore";
 import { useChannelStore } from "../../src/store/channelStore";
 import type { Channel } from "../../src/store/channelStore";
+import { useMachineStore } from "../../src/store/machineStore";
 import { AGENT_LOUNGE_FLAG_KEY, MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, setServerFeatureFlagForTests } from "../../src/store/serverFeatureFlags";
 import { useServerStore } from "../../src/store/serverStore";
 import { useTaskStore } from "../../src/store/taskStore";
@@ -59,7 +60,8 @@ const LOUNGE_ID = "lounge-tenny";
 
 const tenny = {
   id: TENNY, serverId: SERVER_ID, name: "tenny", displayName: "Tenny", avatarUrl: "pixel:chest", description: "",
-  status: "active", serverRole: "member", activity: "online", deletedAt: null, createdAt,
+  status: "active", runtime: "codex", machineId: "machine-visual", creatorType: "user", creatorId: "user-visual",
+  serverRole: "member", activity: "online", deletedAt: null, createdAt,
 } as unknown as Agent;
 const base = { serverId: SERVER_ID, createdAt, joined: true, activityMuteSupported: false };
 const CHANNELS: Record<Kind, Channel> = {
@@ -98,7 +100,10 @@ if (FLAG === "pending") {
   window.localStorage.removeItem(phoneHeadActionStorageKey("user-visual", SERVER_ID));
 } else {
   setServerFeatureFlagForTests(SERVER_ID, AGENT_LOUNGE_FLAG_KEY, true);
-  if (CALL) setServerFeatureFlagForTests(SERVER_ID, AGENT_VOICE_FEATURE_FLAG_KEY, true);
+  if (CALL) {
+    setServerFeatureFlagForTests(SERVER_ID, CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY, true);
+    useMachineStore.setState({ machines: [{ id: "machine-visual", status: "online", codexRealtimeVoice: true }] } as never);
+  }
   setServerFeatureFlagForTests(SERVER_ID, MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, FLAG !== null, FLAG ?? undefined);
 }
 useAgentStore.setState({ agents: [tenny], loading: false } as never);

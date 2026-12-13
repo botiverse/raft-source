@@ -21,6 +21,11 @@
 // consumes the code's row and issues the session; without that lock first, the poll would hold the code's row while
 // the session's issue waits on `users`, and the revoke would deadlock denying the code.
 //
+// A mobile push registration (POST /api/push/registrations) keeps the same order: it sets the family's revoke capability
+// (an update of the family row) and then upserts the registration, whose foreign key to `users` takes KEY SHARE. It
+// takes `users` FOR KEY SHARE first, so a refresh or revoke already holding `users` makes it wait instead of
+// deadlocking on the family row (prod 40P01: an app cold start sends refresh and push registration together).
+//
 // CI: `probe-concurrency-real-pg`, with ACTOR_MEMBERSHIP_FENCE_REAL_PG_URL (shared with the other fence teeth).
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -29,13 +34,14 @@ import { eq, sql } from "drizzle-orm";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
-import { agentCredentials, appLoginRequests, deviceAuthorizations, oauthAccessRequests, oauthAccessTokens, serverMembers, servers, sessionFamilies, users } from "../db/schema";
+import { agentCredentials, appLoginRequests, deviceAuthorizations, oauthAccessRequests, oauthAccessTokens, pushRegistrations, serverMembers, servers, sessionFamilies, users } from "../db/schema";
 import { createAgent } from "./agentService";
 import { mintAgentCredential } from "./agentCredentialService";
 import { approveAppLogin, exchangeAppLoginCode, startAppLogin } from "./appLoginService";
 import { approveDeviceAuthorization, consumeDeviceAuthorization, createDeviceAuthorization, describeDeviceAuthorization } from "./deviceAuthService";
 import { revokeKeysOfRevokedDeviceSessions } from "./deviceSessionKeys";
 import { createOAuthClient, exchangeAccessRequest } from "./oauthService";
+import { ensureFamilyRevokeCapability, upsertPushRegistration } from "./pushService";
 import { createSession, DeviceSessionRevokedError, lockLiveSessionFamily, revokeSessionFamilyInTransaction } from "./sessionService";
 import { proofForAppLogin, proofForDeviceLogin, proofForPasswordLogin } from "./sessionIssueGate";
 
@@ -307,5 +313,37 @@ test("real PG: a revoke holding users first: the device code poll waits on users
       if (oldPepper === undefined) delete process.env.AGENT_BOOTSTRAP_TOKEN_PEPPER;
       else process.env.AGENT_BOOTSTRAP_TOKEN_PEPPER = oldPepper;
     }
+  });
+}, TEST_TIMEOUT_MS);
+
+test("real PG: a revoke holding users first: the push registration waits on users, no deadlock, and registers nothing", async () => {
+  await withRealPg(async (observer) => {
+    const { userId, serverId, familyId } = await seedWebSignIn();
+    const installationId = `lock-order-${randomUUID().slice(0, 8)}`;
+
+    const revoke = revokeHoldingUsers(userId, familyId);
+    revoke.done.catch(() => undefined);
+    await revoke.held;
+    // As POST /api/push/registrations: capability, upsert, then the device-state update, in one transaction.
+    const register = getDb().transaction(async (tx) => {
+      const capability = await ensureFamilyRevokeCapability({ familyId, userId }, tx);
+      if (!capability) return null;
+      const upserted = await upsertPushRegistration({
+        installationId, provider: "apns", userId, serverId, sessionFamilyId: familyId,
+        deviceToken: "lock-order-token", topic: "build.raft.app", env: "production",
+      }, tx);
+      await tx.update(pushRegistrations).set({ lastRegisteredAt: sql`now()`, alertsEnabled: true }).where(eq(pushRegistrations.id, upserted.id));
+      return capability;
+    });
+    register.catch(() => undefined);
+    await waitForLockWaiter(observer, "%for key share%", revoke.pid());
+    revoke.proceed();
+    try {
+      await revoke.done;
+    } catch (error) {
+      assert.fail(isDeadlock(error) ? "the family revoke deadlocked with the push registration" : String(error));
+    }
+    assert.equal(await register, null, "no capability for the family revoked while the registration waited");
+    assert.deepEqual(await getDb().select({ id: pushRegistrations.id }).from(pushRegistrations).where(eq(pushRegistrations.installationId, installationId)), []);
   });
 }, TEST_TIMEOUT_MS);

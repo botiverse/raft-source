@@ -47,8 +47,17 @@ test("an agent gets commands with the real id and asks a person to make it publi
 test("an unavailable link is named by its link only; the warning text is one line per fix after its Warning line", () => {
   const problem = descriptionLinkProblem({ code: "unavailable", url, object });
   assert.equal(problem, `some readers of this description can't open the link ${url} (it doesn't exist, was deleted, or you can't open it either).`);
-  const text = formatDescriptionLinkWarnings([{ code: "unavailable", url, object, fixes: descriptionLinkFixTexts("unavailable", object, { writer: "agent", subject: "agent" }) }]);
-  assert.deepEqual(text.split("\n"), [`Warning: your description was saved, but ${problem}`, "  Fix: Check the link, or take it out of the description", DESCRIPTION_AUDIENCE_REMINDER]);
+  const warnings = [{ code: "unavailable" as const, url, object, fixes: descriptionLinkFixTexts("unavailable", object, { writer: "agent", subject: "agent" }) }];
+  // The link stands on its own line under the warning, behind `│`.
+  assert.deepEqual(formatDescriptionLinkWarnings(warnings).split("\n"), [
+    "Warning: your description was saved, but some readers of this description can't open the link below (it doesn't exist, was deleted, or you can't open it either).",
+    "  link:",
+    `  │ ${url}`,
+    "  Fix: Check the link, or take it out of the description",
+    DESCRIPTION_AUDIENCE_REMINDER,
+  ]);
+  // Switched off: the writing from before, the link in the sentence.
+  assert.deepEqual(formatDescriptionLinkWarnings(warnings, false).split("\n"), [`Warning: your description was saved, but ${problem}`, "  Fix: Check the link, or take it out of the description", DESCRIPTION_AUDIENCE_REMINDER]);
   assert.equal(formatDescriptionLinkWarnings([]), "");
   const named = descriptionLinkProblem({ code: "server_partial", url, object, server: { id: "s", name: "Acme" }, unreadable: ["guests", "other_servers"] });
   assert.match(named, /^Artifact pt_abc \(https:.*\) is open to the members of its server in Acme only, so its guests and people of other servers in its shared channels, who can see the description, can't open it\.$/);

@@ -35,11 +35,19 @@ export function liveHeldIdsForResume(): string[] | null {
 /** Telemetry on `sync:resume` (syncResumeOnJoin.ts says which). */
 export type SyncResumeCause = "load" | "reconnect";
 
+/**
+ * `catchUp: "refresh"` (#proj-o11y:#61): on `hasMore` this page re-reads its
+ * visible scopes and its Activity list (socketBridge's sync:resume:response),
+ * so a server may answer a resume far behind without its backlog (a bounded
+ * catch-up: no page rows, hasMore, the cursor moved ahead).
+ */
+export const SYNC_RESUME_CATCH_UP = "refresh";
+
 /** The `sync:resume` payload for this page, or null when it has nothing to resume from. */
 export function syncResumePayload({ lastSeq, syncHorizon }: { lastSeq: number; syncHorizon: string | null }, cause: SyncResumeCause) {
   if (lastSeq <= 0) return null;
-  if (syncHorizon === null) return { lastSeq, cause };
+  if (syncHorizon === null) return { lastSeq, cause, catchUp: SYNC_RESUME_CATCH_UP };
   // heldIds only with sinceHorizon: they are relative to it.
   const heldIds = liveHeldIdsForResume();
-  return { lastSeq, sinceHorizon: syncHorizon, ...(heldIds ? { heldIds } : {}), cause };
+  return { lastSeq, sinceHorizon: syncHorizon, ...(heldIds ? { heldIds } : {}), cause, catchUp: SYNC_RESUME_CATCH_UP };
 }

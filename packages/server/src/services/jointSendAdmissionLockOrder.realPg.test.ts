@@ -3,7 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, test } from "vitest";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import * as schema from "../db/schema";
 import {
@@ -74,7 +74,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       const setupPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName), max: 1 });
       pools.push(setupPool);
       setupPool.on("error", () => {}); // DROP DATABASE ... WITH (FORCE) terminates idle clients
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
 
       const ownerId = randomUUID();
       const serverA = randomUUID();

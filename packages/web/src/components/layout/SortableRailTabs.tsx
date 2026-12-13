@@ -1,5 +1,5 @@
 // The rail's navigation tabs (search, chat, activity, …) in the person's own
-// order: the rail of v1.38.3, drawn while rail_places_v0 is off for the server
+// order: the rail of v1.38.3, drawn while workspace_tabs_v0 is off for the server
 // (or still loading; RailPlacesNav otherwise). Drag one to reorder; the order
 // is saved on the account, one order for every server (users.rail_tab_order),
 // never in the person's places on a server, which stay as they are. Built

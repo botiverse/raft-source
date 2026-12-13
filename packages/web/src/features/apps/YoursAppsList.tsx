@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 import { AppCard } from "./AppCard";
 import { AppCardMenu } from "./AppNavigationBar";
-import { useRailPlacesOn } from "../../components/layout/railPlaces";
+import { useAppNavigationBarOn } from "./useAppNavigationBar";
 import { canEditSourceOwnedConnectedApp } from "./connected-apps/connectedAppStatus";
 import { CONNECTED_APPS_GRID_CLASS } from "./connected-apps/connectedAppCatalog";
 import type { InstalledConnectedApp, ServerRegisteredApp } from "./connected-apps/connectedAppTypes";
@@ -14,7 +14,7 @@ interface YoursAppActions {
   onReviewInstalled: (app: InstalledConnectedApp) => void;
   /** A connected service: its editor (App managers), or its read-only detail (members, `canOpenServices`). */
   onOpenService: (app: { id: string }) => void;
-  /** Its accounts, where a sign-in is renewed and a failure is read. */
+  /** Its accounts, where a sign-in is renewed or a key added (its card's Sign in again, Sign in, Add key). */
   onOpenServiceAccounts: (app: { id: string }) => void;
   /** A Raft App built here: its editor. */
   onEditBuilt: (app: ServerRegisteredApp) => void;
@@ -37,8 +37,9 @@ function YoursAppCard({ entry, canManage, canOpenServices, makerName, openAppKey
   makerName: string | null;
   openAppKey: string | null;
 } & YoursAppActions) {
-  // The ⋮ (Add to / Remove from navigation bar) is the person's places' (rail_places_v0): off, the card as before.
-  const railPlacesOn = useRailPlacesOn();
+  // The ⋮ (Add to / Remove from navigation bar) is the person's places' (workspace_tabs_v0; inside the mobile App the
+  // tab_bar_* flags, useAppNavigationBarOn): off, the card as before.
+  const navigationBarOn = useAppNavigationBarOn();
   const opens = entry.kind === "installed"
     || (entry.kind === "service" ? canOpenServices : canManage && canEditSourceOwnedConnectedApp(entry.app.status));
   const handleOpen = useCallback(() => {
@@ -57,12 +58,13 @@ function YoursAppCard({ entry, canManage, canOpenServices, makerName, openAppKey
       variant="yours"
       creatorName={makerName}
       onOpen={opens ? handleOpen : undefined}
-      onAction={canManage && opens ? handleAction : undefined}
+      // The state's step is already this viewer's (`AppView.step`: an App manager's, or none).
+      onAction={entry.view.step !== null && opens ? handleAction : undefined}
       // An installed App's and a connected service's details open beside the list (an App built here and not installed opens its editor).
       selected={entry.kind !== "built" && openAppKey === entry.app.id}
       appKey={entry.app.id}
       // A Raft App installed here may go on the person's navigation bar (Add / Remove from navigation bar).
-      menu={railPlacesOn && entry.kind === "installed" ? <AppCardMenu clientId={entry.app.id} name={entry.app.name} /> : null}
+      menu={navigationBarOn && entry.kind === "installed" ? <AppCardMenu clientId={entry.app.id} name={entry.app.name} /> : null}
       testId={`connected-app-item-${entry.app.id}`}
     />
   );

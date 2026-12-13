@@ -82,7 +82,7 @@ import { looksLikeComputerRevokeToken, revokeComputerByLink } from "../services/
 import { noticeOwnersOfDetachedComputer } from "../services/computerDetachedNotices";
 import { describeHandoverGrant, handoverBindable } from "../services/computerHandoverService";
 import { linkComputerPairing, type ComputerPairingLinkOutcome } from "../services/computerPairingService";
-import { recordComputerConnectRequested, recordComputerConnectResolved } from "../services/computerConnectProgressEvents";
+import { recordComputerConnectRequested, recordComputerConnectRequestViewed, recordComputerConnectResolved } from "../services/computerConnectProgressEvents";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { addTraceEvent } from "../tracing/semanticTrace";
@@ -334,6 +334,14 @@ deviceAuthRouter.post("/describe", requireAuth, async (req, res) => {
               : {}),
         }
       : null;
+    if (result.grant?.kind === "computer_attach") {
+      recordComputerConnectRequestViewed(req.app, {
+        grantId: result.grant.id,
+        userId,
+        clientName: result.clientName,
+        requestedAt: result.requestedAt,
+      });
+    }
     res.status(200).json({
       // Loopback: the approval link's id and mode, in place of a typed code.
       ...(result.mode === "loopback" ? { mode: result.mode, requestId: result.requestId } : { userCode: result.userCode }),

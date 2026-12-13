@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
-import { existsSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BasicTracer } from "@botiverse/raft-shared";
@@ -354,6 +354,189 @@ test("#421 one undeletable victim does not block the victims behind it", async (
     assert.equal(stats.total, 0, "a prune failure is still not a write failure");
     assert.ok(stats.pruneFailures > 0);
     assert.equal(stats.lastPruneCode, "EPERM");
+  } finally {
+    await rm(machineDir, { recursive: true, force: true });
+  }
+});
+
+test("#proj-o11y:#65 persistent fd reuses one openSync and skips redundant mkdirSync across writes", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "slock-trace-fd-reuse-"));
+  try {
+    let mkdirCalls = 0;
+    let openCalls = 0;
+    let writeCalls = 0;
+    let closeCalls = 0;
+    const sink = new LocalRotatingTraceSink({
+      machineDir,
+      maxFileBytes: 1024 * 1024,
+      maxFiles: 4,
+      fsOps: {
+        mkdirSync: ((...args: Parameters<typeof mkdirSync>) => {
+          mkdirCalls += 1;
+          return mkdirSync(...args);
+        }) as typeof mkdirSync,
+        openSync: ((...args: Parameters<typeof openSync>) => {
+          openCalls += 1;
+          return openSync(...args);
+        }) as typeof openSync,
+        writeSync: ((...args: Parameters<typeof writeSync>) => {
+          writeCalls += 1;
+          return (writeSync as (...a: unknown[]) => number)(...args);
+        }) as typeof writeSync,
+        closeSync: ((...args: Parameters<typeof closeSync>) => {
+          closeCalls += 1;
+          return closeSync(...args);
+        }) as typeof closeSync,
+      },
+    });
+
+    for (let i = 0; i < 50; i += 1) emit(sink, `daemon.fast.${i}`);
+    assert.equal(mkdirCalls, 1, "traceDir mkdirSync runs once, not per line");
+    assert.equal(openCalls, 1, "one persistent fd stays open across writes");
+    assert.equal(writeCalls, 50, "each line writes synchronously to the open fd");
+    assert.equal(closeCalls, 0, "fd remains open until rotation/rotateNow");
+
+    const rotated = sink.rotateNow();
+    assert.ok(rotated);
+    assert.equal(closeCalls, 1, "rotateNow closes the open fd");
+    assert.equal(statSync(rotated).mode & 0o777, 0o600);
+    const lines = (await readFile(rotated, "utf8")).split("\n").filter((l) => l.length > 0);
+    assert.equal(lines.length, 50);
+    for (const line of lines) JSON.parse(line);
+  } finally {
+    await rm(machineDir, { recursive: true, force: true });
+  }
+});
+
+test("#proj-o11y:#65 deleted trace directory is recreated on ENOENT and write succeeds", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "slock-trace-dir-deleted-"));
+  try {
+    let mkdirCalls = 0;
+    const sink = new LocalRotatingTraceSink({
+      machineDir,
+      maxFileBytes: 1024 * 1024,
+      maxFiles: 4,
+      fsOps: {
+        mkdirSync: ((...args: Parameters<typeof mkdirSync>) => {
+          mkdirCalls += 1;
+          return mkdirSync(...args);
+        }) as typeof mkdirSync,
+      },
+    });
+
+    emit(sink, "daemon.before_delete");
+    assert.equal(mkdirCalls, 1);
+    sink.rotateNow();
+
+    // Remove the traces directory underneath the sink.
+    const traceDir = path.join(machineDir, "traces");
+    rmSync(traceDir, { recursive: true, force: true });
+    assert.equal(existsSync(traceDir), false);
+
+    // Next write hits ENOENT on openSync, recreates traceDir, and retries cleanly.
+    emit(sink, "daemon.after_delete");
+    assert.equal(mkdirCalls, 2, "traceDir recreated after ENOENT");
+    assert.equal(existsSync(traceDir), true);
+    assert.equal(sink.getWriteFailureStats().total, 0);
+    const file = sink.rotateNow();
+    assert.ok(file);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const lines = (await readFile(file, "utf8")).split("\n").filter((l) => l.length > 0);
+    assert.equal(lines.length, 1);
+    assert.equal((JSON.parse(lines[0]!) as { name: string }).name, "daemon.after_delete");
+  } finally {
+    await rm(machineDir, { recursive: true, force: true });
+  }
+});
+
+test("#proj-o11y:#65 partial writeSync + throw truncates fragment and short writeSync loops to completion", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "slock-trace-writesync-"));
+  try {
+    let stage = 0;
+    const sink = new LocalRotatingTraceSink({
+      machineDir,
+      maxFileBytes: 1024 * 1024,
+      maxFiles: 4,
+      fsOps: {
+        writeSync: ((fd: number, data: string | NodeJS.ArrayBufferView, posOrOffset?: number | null, lenOrEnc?: number | BufferEncoding) => {
+          if (stage === 0 && typeof data === "string") {
+            // Write partial prefix then throw ENOSPC.
+            stage = 1;
+            writeSync(fd, data.slice(0, 32), null, "utf8");
+            const err = new Error("simulated disk full") as Error & { code?: string };
+            err.code = "ENOSPC";
+            throw err;
+          }
+          if (stage === 1 && typeof data === "string") {
+            // Simulate a short initial write (first 16 bytes only); sink must loop on remaining bytes.
+            stage = 2;
+            const buf = Buffer.from(data, "utf8");
+            return writeSync(fd, buf, 0, Math.min(16, buf.length));
+          }
+          return (writeSync as (...a: unknown[]) => number)(fd, data, posOrOffset, lenOrEnc);
+        }) as typeof writeSync,
+      },
+    });
+
+    emit(sink, "daemon.partial_fail");
+    emit(sink, "daemon.short_write_ok");
+
+    const stats = sink.getWriteFailureStats();
+    assert.equal(stats.total, 1);
+    assert.equal(stats.byOutcome.append_partial_truncated, 1);
+    assert.equal(stats.lastCode, "ENOSPC");
+
+    const file = sink.rotateNow();
+    assert.ok(file);
+    const text = await readFile(file, "utf8");
+    assert.ok(!text.includes(NUL));
+    const lines = text.split("\n").filter((l) => l.length > 0);
+    assert.equal(lines.length, 1);
+    assert.equal((JSON.parse(lines[0]!) as { name: string }).name, "daemon.short_write_ok");
+  } finally {
+    await rm(machineDir, { recursive: true, force: true });
+  }
+});
+
+test("#proj-o11y:#65 attrDropReason bounded cache preserves classification past 1024 unique keys", async () => {
+  const machineDir = await mkdtemp(path.join(os.tmpdir(), "slock-trace-attr-cache-"));
+  try {
+    const sink = new LocalRotatingTraceSink({
+      machineDir,
+      maxFileBytes: 5 * 1024 * 1024,
+      maxFiles: 4,
+    });
+    const tracer = new BasicTracer({ sink });
+
+    // Exceed the 1024-entry cache with unique benign and dropped keys.
+    for (let i = 0; i < 1200; i += 1) {
+      tracer.startSpan("daemon.cache_test", {
+        surface: "daemon",
+        kind: "internal",
+        attrs: {
+          [`custom_metric_${i}`]: i,
+          [`custom_secret_${i}`]: "redacted",
+          [`custom_${i}_id`]: "nope",
+          [`custom_count`]: i,
+        },
+      }).end("ok");
+    }
+
+    const stats = sink.getWriteFailureStats();
+    assert.equal(stats.droppedAttrsByReason.secret_like, 1200);
+    assert.equal(stats.droppedAttrsByReason.id_not_allowlisted, 1200);
+    assert.equal(stats.droppedAttrsByReason.path_like, 0);
+    assert.equal(stats.droppedAttrsByReason.content_like, 0);
+
+    const file = sink.rotateNow();
+    assert.ok(file);
+    const lines = (await readFile(file, "utf8")).split("\n").filter((l) => l.length > 0);
+    assert.equal(lines.length, 1200);
+    const last = JSON.parse(lines[lines.length - 1]!) as { attrs: Record<string, unknown> };
+    assert.equal(last.attrs.custom_metric_1199, 1199);
+    assert.equal(last.attrs.custom_count, 1199);
+    assert.equal(last.attrs.custom_secret_1199, undefined);
+    assert.equal(last.attrs.custom_1199_id, undefined);
   } finally {
     await rm(machineDir, { recursive: true, force: true });
   }

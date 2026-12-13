@@ -219,7 +219,7 @@ test("logs: the tail with a header and the next commands; --tail is bounded", as
     assert.equal(pathname, "/internal/agent-api/proc/logs?name=web&tail=2");
     return ok({ capability: "proc@1", job: job(), text: "two\nthree\n", offset: 14, rotated: false });
   });
-  assert.equal(result.stdout, `web (running, pid 4242): last 2 lines of ${LOG}\ntwo\nthree\nFollow: raft proc logs web --follow · Stop: raft proc stop web\n`);
+  assert.equal(result.stdout, `web (running, pid 4242): last 2 lines of ${LOG}\n  │ two\n  │ three\nFollow: raft proc logs web --follow · Stop: raft proc stop web\n`);
   const bad = await run(["proc", "logs", "web", "--tail", "0"], () => assert.fail("no request"));
   assert.match(bad.stderr, /--tail takes a number of lines from 1 to 2000/);
 });
@@ -243,13 +243,13 @@ test("logs --follow prints what arrives, stops at the time limit and points at -
   });
   const deps = { followMs: 1_000, pollMs: 250, now: () => clock, sleep: async (ms: number) => { clock += ms; } };
   await runProcLogs(ctx(null), "web", { follow: true }, deps);
-  assert.equal(stdout.join(""), `web (running, pid 4242): last 1 line of ${LOG}\na\np1\np2\np3\np4\nStopped following after 30 s. More: raft proc logs web --tail 100\n`);
+  assert.equal(stdout.join(""), `web (running, pid 4242): last 1 line of ${LOG}\n  │ a\n  │ p1\n  │ p2\n  │ p3\n  │ p4\nStopped following after 30 s. More: raft proc logs web --tail 100\n`);
 
   stdout.length = 0;
   clock = 0;
   polls = 0;
   await runProcLogs(ctx(2), "web", { follow: true }, deps);
-  assert.equal(stdout.join(""), `web (running, pid 4242): last 1 line of ${LOG}\na\np1\np2\nweb exited (code 0). More: raft proc logs web --tail 100\n`);
+  assert.equal(stdout.join(""), `web (running, pid 4242): last 1 line of ${LOG}\n  │ a\n  │ p1\n  │ p2\nweb exited (code 0). More: raft proc logs web --tail 100\n`);
 });
 
 test("raft proc is a visible command with its four actions", async () => {
@@ -257,4 +257,55 @@ test("raft proc is a visible command with its four actions", async () => {
   const proc = program.commands.find((command) => command.name() === "proc");
   assert.ok(proc);
   assert.deepEqual(proc.commands.map((command) => command.name()), ["start", "list", "logs", "stop"]);
+});
+
+// #proj-raft-computer:#166: --restart. RED proof (reverse-verified by reading):
+// drop the proc@2 check and the proc@1 case sends a start the daemon would
+// run without the policy.
+const listingV2 = (jobs: ProcJob[]) => ok({ capability: "proc@1", capabilities: ["proc@1", "proc@2"], jobs, maxJobs: 8 });
+
+test("start --restart: sent to a proc@2 daemon as given", async () => {
+  const result = await run(["proc", "start", "--name", "watcher", "--restart", "on-failure:5", "--", "node", "watch.js"], (method) => method === "GET"
+    ? listingV2([])
+    : ok({ capability: "proc@1", capabilities: ["proc@1", "proc@2"], job: job({ name: "watcher", restart: "on-failure:5", restartCount: 0 }), autoNamed: false }));
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal((result.requests[1]!.body as { restart?: string }).restart, "on-failure:5");
+});
+
+test("start --restart against a proc@1 daemon: refused before any start, never silently dropped", async () => {
+  const result = await run(["proc", "start", "--name", "watcher", "--restart", "always", "--", "node", "watch.js"], (method) => {
+    assert.equal(method, "GET", "no start is sent");
+    return listing([]);
+  });
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, /too old for --restart, so the job was not started\. Ask the Computer's owner to upgrade the Computer/);
+  assert.match(result.stderr, /Code: PROC_UNSUPPORTED/);
+  assert.deepEqual(result.requests.map((request) => request.method), ["GET"]);
+});
+
+test("start --restart with a policy that isn't one is refused before any request; --restart no sends nothing extra", async () => {
+  const bad = await run(["proc", "start", "--restart", "on-failure:0", "--", "sleep", "9"], () => assert.fail("no request for a bad policy"));
+  assert.equal(bad.exitCode, 1);
+  assert.match(bad.stderr, /--restart takes no, on-failure, on-failure:<N> \(N from 1 to 1000\) or always/);
+  const no = await run(["proc", "start", "--name", "web", "--restart", "no", "--", "sleep", "9"], (method) => method === "GET"
+    ? listing([])
+    : ok({ capability: "proc@1", job: job(), autoNamed: false }));
+  assert.equal(no.exitCode, 0, no.stderr);
+  assert.equal("restart" in (no.requests[1]!.body as object), false);
+});
+
+test("list: a job with a restart policy shows the policy, its restarts and the last exit; when it starts again or that it gave up", async () => {
+  const result = await run(["proc", "list"], () => listingV2([
+    job({ name: "web", restart: "always", restartCount: 3, lastExitCode: 1, lastExitSignal: null }),
+    job({ name: "bot", state: "exited", exitCode: 1, exitedAt: new Date(NOW - 2_000).toISOString(), restart: "on-failure:5", restartCount: 2, lastExitCode: null, lastExitSignal: "SIGKILL", restartAt: new Date(NOW + 4_000).toISOString() }),
+    job({ name: "cron", state: "exited", exitCode: 2, exitedAt: new Date(NOW - 300_000).toISOString(), restart: "on-failure:5", restartCount: 5, lastExitCode: 2, lastExitSignal: null, restartGaveUp: true }),
+    // Due after a Computer restart, waiting for the agent's next session.
+    job({ name: "feed", state: "exited", exitCode: 1, exitedAt: new Date(NOW - 60_000).toISOString(), restart: "always", restartCount: 1, lastExitCode: 0, lastExitSignal: null, restartAt: new Date(NOW - 59_000).toISOString(), restartWaiting: true }),
+  ]));
+  assert.equal(result.exitCode, 0, result.stderr);
+  const lines = result.stdout.split("\n");
+  assert.equal(lines[0], "web · running 2h · pid 4242 · node · restart always, 3 restarts, last code 1");
+  assert.match(lines[1]!, /^bot · exited \(code 1\) \d+s ago · restart on-failure:5, 2 restarts, last SIGKILL · restarting in \ds$/);
+  assert.equal(lines[2], "cron · exited (code 2) 5m ago · restart on-failure:5, 5 restarts, last code 2 · gave up, not restarted");
+  assert.equal(lines[3], "feed · exited (code 1) 1m ago · restart always, 1 restart, last code 0 · waiting for your next session");
 });

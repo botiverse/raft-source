@@ -96,7 +96,8 @@ export const PAGE_VIEW_ROUTES = [
   "channel", "dm", "activity", "tasks", "saved", "search", "members",
   "agent", "human", "computer", "computers", "settings", "release_notes",
   "home", "more", "thread", "task", "conversation_search",
-  // 2026-10-23: the personal assistant's page (/assistant).
+  // 2026-10-23: the personal assistant's page (/assistant). The feature was removed (#proj-assistant:#41);
+  // the value stays so historical events (and old clients') still validate.
   "assistant",
   // 2026-10-28: the Apps page (/apps).
   "apps",
@@ -116,7 +117,7 @@ export const RETIRED_SETTINGS_PAGE_TABS = ["mcp", "shared-links", "providers"] a
 
 /** Settings tab ids (web `SETTINGS_TABS`; a web test keeps the two in sync). */
 export const SETTINGS_PAGE_TABS = [
-  "account", "language-region", "appearance", "notifications", "theme", "server-notifications", "server", "billing", "administration",
+  "account", "language-region", "appearance", "notifications", "voice-dictation", "theme", "server-notifications", "server", "billing", "administration",
   "im-bridges", "authorized-accounts", "integrations", "labs", "about", "feedback",
   // Retired tabs: no current page sends them, but a bundle cached from before still may.
   ...RETIRED_SETTINGS_PAGE_TABS,
@@ -202,7 +203,8 @@ export type PublicVisitorIdMode = (typeof PUBLIC_VISITOR_ID_MODES)[number];
 // Settings sections, with Members and Computers on top. Since 2026-10-23 the
 // phone web's server tab takes its slot and sends it when its popover opens.
 // `assistant` (2026-10-23): the personal assistant, a rail tab on desktop and a
-// row at the top of the phone's Home.
+// row at the top of the phone's Home. The feature was removed
+// (#proj-assistant:#41); the value stays for historical events and old clients.
 // `apps` (2026-10-28): the Apps page, a rail tab on desktop and a button in the
 // phone server tab's popover.
 export const NAV_DESTINATIONS = ["home", "activity", "search", "saved", "tasks", "members", "computers", "settings", "more", "assistant", "apps", "artifacts", "code"] as const;
@@ -578,6 +580,7 @@ export const REQUESTED_SERVICE_COMMANDS = ["login", "lookup"] as const;
 export const PRODUCT_EVENT_ACTION_CARD_TYPES = [
   "channel:create",
   "agent:create",
+  "agent:create_external",
   "channel:add_member",
   "integration:approve_agent_login",
   "integration:connect_mcp",
@@ -589,6 +592,7 @@ export const PRODUCT_EVENT_ACTION_CARD_TYPES = [
   "plan:upgrade",
   "channel:invite_external",
   "agent:migrate",
+  "agent:migrate_batch",
   "question:ask",
   "request:prepare",
 ] as const;
@@ -828,8 +832,8 @@ export const DESKTOP_COMPUTER_MIGRATION_MAX_DURATION_MS = 3_600_000;
 export const DESKTOP_COMPUTER_MIGRATION_ENDED_AT_BUCKET_MS = 60_000;
 /** How many drafts the Drafts page listed when it opened. */
 export const DRAFT_COUNT_BUCKETS = ["0", "1", "2-5", "6+"] as const;
-/** Where a draft was started: a channel's or DM's composer, a thread's, a task's. */
-export const DRAFT_PLACES = ["channel", "dm", "thread", "task"] as const;
+/** Where a draft was started: a channel's or DM's composer, a thread's, a task's, or an Artifact's comments. */
+export const DRAFT_PLACES = ["channel", "dm", "thread", "task", "artifact"] as const;
 /** `app_setting_changed.setting`: one key per setting, the same names as `app_settings_snapshot`'s properties. */
 export const APP_SETTINGS = [
   "message_alignment", "link_open_mode", "compact_messages", "long_message_collapse", "new_message_menu",
@@ -877,6 +881,14 @@ export type DesktopDownloadTarget = (typeof DESKTOP_DOWNLOAD_TARGETS)[number];
 export const DESKTOP_DOWNLOAD_FROM_PARAM = "from";
 export const DESKTOP_DOWNLOAD_FROM_APP = "app";
 
+/**
+ * Why a Raft Desktop install has no download values
+ * (`app_install_source_read.reason`, `DesktopInstallSource.reason`).
+ * `installer_path_unreadable` is Windows only, `dmg_not_mounted` macOS only;
+ * the rest are either (#proj-analytics:#65).
+ */
+export const DESKTOP_INSTALL_SOURCE_REASONS = ["dmg_not_mounted", "installer_path_unreadable", "name_no_token", "token_unknown", "lookup_unanswered"] as const;
+export type DesktopInstallSourceReason = (typeof DESKTOP_INSTALL_SOURCE_REASONS)[number];
 /** The providers a social sign-up can use (`social_signup_refused.method`): `account_created.method` without `email`. */
 export const SOCIAL_SIGNUP_METHODS = ["google", "github", "apple"] as const;
 /**
@@ -892,11 +904,12 @@ export type SocialSignupRefusedReason = (typeof SOCIAL_SIGNUP_REFUSED_REASONS)[n
  * `computer_connect_progress.stage`: how far a Computer's one-time attach
  * approval (a `computer_attach` device-login grant) got. `requested`: the
  * Computer (the copied `raft-computer setup` command, or Raft Desktop adding
- * itself) asked to be approved; `sign_in_completed`: a signed-in person
+ * itself) asked to be approved; `request_viewed`: a signed-in person was shown
+ * the request (Nova, 2026-12-08); `sign_in_completed`: a signed-in person
  * approved it for a server; `denied`: they denied it; `attached`: the
  * Computer used the approval and is attached to that server.
  */
-export const COMPUTER_CONNECT_STAGES = ["requested", "sign_in_completed", "denied", "attached"] as const;
+export const COMPUTER_CONNECT_STAGES = ["requested", "request_viewed", "sign_in_completed", "denied", "attached"] as const;
 export type ComputerConnectStage = (typeof COMPUTER_CONNECT_STAGES)[number];
 /**
  * `computer_connect_progress.via`: what asked, read from the authorization's
@@ -912,6 +925,13 @@ export type ComputerConnectVia = (typeof COMPUTER_CONNECT_VIA)[number];
  */
 export const COMPUTER_CONNECT_ELAPSED_BUCKETS = ["under_30s", "30s_2m", "2m_5m", "5m_10m", "over_10m"] as const;
 export type ComputerConnectElapsedBucket = (typeof COMPUTER_CONNECT_ELAPSED_BUCKETS)[number];
+/**
+ * `device_login_page_viewed.entry`: how the device login page was opened:
+ * `code` to type the code a terminal shows, `loopback` from a program's own
+ * approval link (`?request=`).
+ */
+export const DEVICE_LOGIN_PAGE_ENTRIES = ["code", "loopback"] as const;
+export type DeviceLoginPageEntry = (typeof DEVICE_LOGIN_PAGE_ENTRIES)[number];
 /** The desktop page (the rack beside the rail) or the phone's page. */
 export const COMPUTERS_LIST_VARIANTS = ["desktop", "phone"] as const;
 export const COMPUTERS_LIST_VIEWS = ["cards", "list"] as const;

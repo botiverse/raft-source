@@ -58,22 +58,25 @@ import { SkeletonRow } from "../src/components/ui/Skeleton";
 import SlugInput from "../src/components/ui/SlugInput";
 import SurfaceListItem from "../src/components/ui/SurfaceListItem";
 import InlineBadgeEditor from "../src/components/InlineBadgeEditor";
-import TasksPanel from "../src/components/task/TasksPanel";
+import { TasksPage } from "../src/components/task/tasksPage/TasksPage";
+import { writeStoredTasksPageTab } from "../src/components/task/tasksPage/tasksPageModel";
 import FeedbackSdkTrial from "./FeedbackSdkTrial";
 import { VisualMessageRow } from "./VisualMessageRow";
 import SelectSharePreviewPrototype from "./SelectSharePreviewPrototype";
 import { FILE_VIEWER_CASE_IDS, FileViewerCase } from "./FileViewerCases";
 import { MESSAGE_CARD_CASE_IDS, MessageCardCase } from "./MessageCardCases";
 import { AppLinkInRaftCase, isAppLinkInRaftCase } from "./AppLinkInRaftCases";
-import { QUOTE_CHIPS_CASE_IDS, QuoteChipsCase } from "./QuoteChipsCases";
+import { WebLinkChoiceCase, isWebLinkChoiceCase } from "./WebLinkChoiceCases";
+import { QUOTE_CHIPS_CASE_IDS, QuoteChipsCase, SelectionRefsCase } from "./QuoteChipsCases";
 import { ACTION_CARD_CASE_IDS, ActionCardCase } from "./ActionCardCases";
+import { CARD_LONG_BADGE_CASE_IDS, CardLongBadgeCase } from "./CardLongBadgeCases";
 import { MCP_ACCOUNT_AGENT_PICKER_CASE_IDS, McpAccountAgentPickerCase } from "./McpAccountAgentPickerCases";
+import { MCP_ACCOUNT_MODEL_CASE_IDS, McpAccountModelCase } from "./McpAccountModelCases";
 import { MCP_APP_ACCOUNTS_CASE_IDS, McpAppAccountsCase } from "./McpAppAccountsCases";
 import { MCP_CONNECT_ACCOUNT_CASE_IDS, McpConnectAccountDialogCase } from "./McpConnectAccountDialogCases";
 import { MCP_APP_REMOVE_CASE_ID, McpAppRemoveCase } from "./McpAppRemoveCases";
-import { AGENT_MCP_APP_ROWS_CASE_IDS, AgentMcpAppRowsCase, MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS, McpAgentAccountDrawerCase } from "./McpAgentAccountDrawerCases";
+import { AGENT_APPS_TAB_CASE_IDS, AGENT_MCP_APP_ROWS_CASE_IDS, AgentAppsTabCase, AgentMcpAppRowsCase, MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS, McpAgentAccountDrawerCase } from "./McpAgentAccountDrawerCases";
 import { AUTHORIZED_ACCOUNTS_CASE_IDS, AuthorizedAccountsCase } from "./AuthorizedAccountsCases";
-import { ASSISTANT_OTTER_CASE_IDS, AssistantOtterCase } from "./AssistantOtterCases";
 import { EXTERNAL_AGENT_CREATE_CASE_IDS, ExternalAgentCreateCase } from "./ExternalAgentCreateCases";
 import { isRuntimePickerHintsCase, RuntimePickerHintsCase } from "./RuntimePickerHintCases";
 import { isRuntimeRetiredCase, RuntimeRetiredCase } from "./RuntimeRetiredCases";
@@ -82,6 +85,12 @@ import { EXTERNAL_AGENT_PAGE_CASE_IDS, ExternalAgentPageCase } from "./ExternalA
 import { AGENT_CONTEXT_VIEW_CASE_IDS, AgentContextViewCase } from "./AgentContextViewCases";
 import { AGENT_ACTIVITY_LOG_CASE_IDS, AgentActivityLogCase } from "./AgentActivityLogCases";
 import { AGENT_NOW_CARD_CASE_IDS, AgentNowCardCase } from "./AgentNowCardCases";
+import { AGENT_STATUS_ACTION_CASE_IDS, AgentStatusActionCase } from "./AgentStatusActionCases";
+import { COMPUTER_FEATURE_TOO_OLD_CASE_IDS, ComputerFeatureTooOldCase } from "./ComputerFeatureTooOldCases";
+import { AGENT_STATUS_LINE_CASE_IDS, AgentStatusLineCase } from "./AgentStatusLineCases";
+import { COMPUTERS_NOTICE_AND_LINKS_CASE_IDS, ComputersNoticeAndLinksCase } from "./ComputersNoticeAndLinksCases";
+import { STATUS_RETRY_RECHECK_CASE_IDS, StatusRetryRecheckCase } from "./StatusRetryRecheckCases";
+import { AGENT_NOTICE_LONG_TEXT_CASE_IDS, AgentNoticeLongTextCase } from "./AgentNoticeLongTextCases";
 import { APP_CARD_CASE_IDS, AppCardCase } from "./AppCardCases";
 import { CHANNEL_CONVERSION_STRIP_CASE_IDS, ChannelConversionStripCase } from "./ChannelConversionStripCases";
 import { APPS_YOURS_CASE_IDS, AppsYoursCase } from "./AppsYoursCases";
@@ -91,12 +100,27 @@ import { AGENT_ACCESS_CASE_IDS, AgentAccessCase } from "./AgentAccessCases";
 import { APPS_DISCOVER_CASE_IDS, APPS_DISCOVER_CASE_PATH, AppsDiscoverCase } from "./AppsDiscoverCases";
 import { ARTIFACT_FILTER_CASE_IDS, ArtifactFilterCase } from "./ArtifactFilterCases";
 import { ARTIFACT_TILE_CASE_IDS, ArtifactTileCase } from "./ArtifactTileCases";
+import { ARTIFACT_MESSAGE_CARD_CASE_IDS, ArtifactMessageCardCase, ARTIFACT_MESSAGE_CARD_LOADING_CASE_IDS, ArtifactMessageCardLoadingCase } from "./ArtifactMessageCardCases";
+import { ARTIFACT_SURFACE_CASE_IDS, ArtifactSurfaceCase } from "./ArtifactSurfaceCases";
 import { ARTIFACT_COMMENTS_SHEET_CASE_IDS, ArtifactCommentsSheetCase } from "./ArtifactCommentsSheetCases";
 import { ARTIFACT_COMMENT_VOICE_CASE_IDS, ArtifactCommentVoiceCase } from "./ArtifactCommentVoiceCases";
 import { ARTIFACT_SHARE_SHEET_CASE_IDS, ArtifactShareSheetCase } from "./ArtifactShareSheetCases";
+import { ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS, ArtifactSettleOpenCommentsCase } from "./ArtifactSettleOpenCommentsCases";
+import { ARTIFACT_AGENT_FOLLOWERS_CASE_IDS, ArtifactAgentFollowersCase } from "./ArtifactAgentFollowersCases";
 import { ARTIFACT_LONG_POPUP_CASE_IDS, ArtifactLongPopupCase } from "./ArtifactLongPopupCases";
 import { WARNING_BESIDE_DANGER_CASE_ID, WarningBesideDangerCase } from "./WarningBesideDangerCases";
 import { RUNTIME_USAGE_STALE_CASE_IDS, RuntimeUsageStaleCase } from "./RuntimeUsageStaleCases";
+import { AGENT_USAGE_TAB_CASE_IDS, AgentUsageTabCase } from "./AgentUsageTabCases";
+import type { AgentUsageTabCaseId } from "./AgentUsageTabCases";
+import { BRIDGED_CHANNEL_ROWS_CASE_IDS, BridgedChannelRowsCase } from "./BridgedChannelRowsCases";
+import { BRIDGED_CHANNEL_HEADER_CASE_IDS, BridgedChannelHeaderCase } from "./BridgedChannelHeaderCases";
+import { MEMBERS_STRIP_EXTERNAL_CASE_IDS, MembersStripExternalCase } from "./MembersStripExternalCases";
+import { FEISHU_BRIDGE_CARD_CASE_IDS, FeishuBridgeCardCase } from "./FeishuBridgeCardCases";
+import { IM_BRIDGES_SETTINGS_CASE_IDS, ImBridgesSettingsCase } from "./ImBridgesSettingsCases";
+import { CHANNEL_IM_BRIDGE_CASE_IDS, ChannelImBridgeCase } from "./ChannelImBridgeCases";
+import { isMessageDeleteCase, MessageDeleteCase } from "./MessageDeleteCases";
+import { isMessageEditCase, MessageEditCase } from "./MessageEditCases";
+import { isQuoteStatusCase, QuoteStatusCase } from "./QuoteStatusCases";
 import { ATTENTION_DOT_CASE_IDS, AttentionDotCase } from "./AttentionDotCases";
 import { SELECTION_BAR_SUBMENU_CASE_IDS, SelectionBarSubmenuCase } from "./SelectionBarSubmenuCases";
 import { DESKTOP_DOWNLOAD_TOAST_CASE_IDS, DesktopDownloadToastCase } from "./DesktopDownloadToastCases";
@@ -107,7 +131,7 @@ import {
   AgentVoiceCallCase,
   liveVoiceCallFixture,
 } from "./AgentVoiceCallCases";
-import { VOICE_DICTATION_CASE_ID, VoiceDictationCase } from "./VoiceDictationCases";
+import { VOICE_DICTATION_CASE_ID, VOICE_DICTATION_SHORTCUT_CASE_ID, VoiceDictationCase, VoiceDictationShortcutSettingsCase } from "./VoiceDictationCases";
 import { LIVE_MARKDOWN_CASE_ID, LiveMarkdownEditorCase } from "./LiveMarkdownEditorCases";
 import { RUNTIME_MODEL_UPGRADE_CASE_ID, RuntimeModelUpgradeCase } from "./RuntimeModelUpgradeCases";
 import { AgentVoiceCallCard } from "../src/features/agent/AgentVoiceCallCard";
@@ -118,8 +142,12 @@ import { AgentRunningWorkersCase, isAgentRunningWorkersCase } from "./AgentRunni
 import { TaskWaitingOnYouCase, isTaskWaitingOnYouCase } from "./TaskWaitingOnYouCases";
 import { ToAnswerCase, isToAnswerCase } from "./ToAnswerCases";
 import { ThreadOriginalPullDownCase, isThreadOriginalPullDownCase } from "./ThreadOriginalPullDownCases";
+import { TaskCreatedByAppCase, isTaskCreatedByAppCase } from "./TaskCreatedByAppCases";
 import { ComputerWorkerRuntimesCase, isComputerWorkerRuntimesCase } from "./ComputerWorkerRuntimesCases";
 import { AgentWorkerObservabilityCase, isAgentWorkerObservabilityCase } from "./AgentWorkerObservabilityCases";
+import { FailedTurnNoticeCase, isFailedTurnNoticeCase } from "./FailedTurnNoticeCases";
+import { isWorkspaceNewTabCase, WorkspaceNewTabCase } from "./WorkspaceNewTabCases";
+import { isPaneSeamsCase, PaneSeamsCase } from "./PaneSeamsCases";
 import { isOpenInAppOfferCase, OPEN_IN_APP_OFFER_CASE_PATH, OpenInAppOfferCase } from "./OpenInAppOfferCases";
 import { WideShellCase, isWideShellCase, wideShellCaseRoute } from "./WideShellCases";
 import { GuestSavedCase, guestSavedCaseRoute, isGuestSavedCase } from "./GuestSavedCases";
@@ -340,6 +368,9 @@ type CreateAgentVisualCase = {
   /** Seed zero machines so the dialog renders its "connect a computer first"
    *  branch — a distinct screen with its own button set, not a variant of the form. */
   noMachines?: boolean;
+  /** The onboarding step on a 360px phone (#onboarding-AAA-v3:#30): "screen" its first 640px, as the phone shows it;
+   *  "full" at its whole height, to show the step scrolls once and Create Cindy is at its end. */
+  onboardingPhone?: "screen" | "full" | "sheet";
   /** Seed billing at the agent cap so the dialog renders its capacity `Banner`.
    *
    *  Neither of this dialog's two Banners had ANY visual coverage: the capacity
@@ -444,7 +475,6 @@ type DirectVisualCase = {
     | "search"
     | "saved-results"
     | "activity-results"
-    | "tasks-panel"
     | "tasks-toolbar-row"
     | "tasks-status-menu"
     | "external-identity-detail";
@@ -520,6 +550,9 @@ const CREATE_AGENT_CASES: Record<string, CreateAgentVisualCase> = {
     runtime: "pi",
     machineRuntimes: ["pi", "claude", "codex"],
   },
+  "components.onboarding.meet-cindy.phone": { id: "components.onboarding.meet-cindy.phone", runtime: "claude", machineRuntimes: ["claude", "codex"], onboardingPhone: "screen" },
+  "components.onboarding.meet-cindy.phone-full": { id: "components.onboarding.meet-cindy.phone-full", runtime: "claude", machineRuntimes: ["claude", "codex"], onboardingPhone: "full" },
+  "components.onboarding.meet-cindy.phone-sheet": { id: "components.onboarding.meet-cindy.phone-sheet", runtime: "claude", machineRuntimes: ["claude", "codex"], onboardingPhone: "sheet" },
 };
 
 const AGENT_DETAIL_CASES: Record<string, AgentDetailVisualCase> = {
@@ -947,10 +980,6 @@ const DIRECT_CASES: Record<string, DirectVisualCase> = {
   "components.message.external-identity-detail": {
     id: "components.message.external-identity-detail",
     kind: "external-identity-detail",
-  },
-  "components.tasks.panel.states": {
-    id: "components.tasks.panel.states",
-    kind: "tasks-panel",
   },
   "components.tasks.status-menu": {
     id: "components.tasks.status-menu",
@@ -2298,20 +2327,19 @@ function primeDirectVisualStores(caseId?: string) {
   });
   useTaskStore.setState({
     // Same rows the playwright /api/tasks/server stub serves (shared
-    // tasksFixture.json) — TasksPanel's mount-time summary-lane loads
-    // (loadActiveTaskSummaries, task #8) then reconcile to identical data
-    // instead of wiping the cards (task #353). The stub answers every
-    // /api/tasks/server URL (query included) with the same rows and no
-    // next_cursor, so each lane commits the fixture rows and reports no
-    // further pages.
+    // tasksFixture.json) — the Tasks page's mount-time lane loads
+    // (tasksPageStore) then reconcile to identical data instead of wiping
+    // the rows (task #353). The stub answers every /api/tasks/server URL
+    // (query included) with the same rows and no next_cursor, so each lane
+    // commits the fixture rows and reports no further pages.
     serverTasks: tasksFixture.tasks as never,
     serverLoading: false,
     // Channel-scoped task numbers referenced (bare, without a `task #` prefix)
     // by the narrow markdown message-row wrap fixtures (md-wrap-slice1 /
     // md-wrap-clarify / md-wrap-task607). MessageItem's knownTaskNumbers is the
     // union of channel + server tasks, so these make #787 / #31 / #521 / #607
-    // chip. The server-mode TasksPanel visual case reads only serverTasks, so
-    // these channel tasks never appear in its baseline.
+    // chip. The Tasks page toolbar-row cases read only serverTasks, so these
+    // channel tasks never appear in their baselines.
     tasks: [
       { taskNumber: 787 },
       { taskNumber: 31 },
@@ -2442,6 +2470,8 @@ function visualRoutePathForCase(caseId: string): { path: string; params?: Record
   if (isComputersRackCase(caseId)) return { path: COMPUTERS_RACK_CASE_PATH };
   if (isMigrationLogCase(caseId)) return { path: MIGRATION_LOG_CASE_PATH, params: migrationLogCaseParams(caseId) };
   // The Apps page opens on Discover from its address, as a link names the scope.
+  // #24's member case follows an App's link instead (members have no Discover).
+  if (caseId === "screens.apps.discover.b24.member") return { path: APPS_DISCOVER_CASE_PATH, params: { marketplace_app: "visual-retro" } };
   if (APPS_DISCOVER_CASE_IDS.includes(caseId)) return { path: APPS_DISCOVER_CASE_PATH, params: { tab: "discover" } };
   if (isOpenInAppOfferCase(caseId)) return { path: OPEN_IN_APP_OFFER_CASE_PATH };
   if (isWideShellCase(caseId)) return wideShellCaseRoute(caseId);
@@ -2563,15 +2593,19 @@ export default function VisualTestingCases() {
   if ((FILE_VIEWER_CASE_IDS as readonly string[]).includes(caseId)) return <FileViewerCase caseId={caseId} />;
   if ((MESSAGE_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <MessageCardCase caseId={caseId} />;
   if (isAppLinkInRaftCase(caseId)) return <AppLinkInRaftCase caseId={caseId} />;
+  if (isWebLinkChoiceCase(caseId)) return <WebLinkChoiceCase caseId={caseId} />;
+  if (caseId === "components.message.selection-refs") return <SelectionRefsCase />;
   if ((QUOTE_CHIPS_CASE_IDS as readonly string[]).includes(caseId)) return <QuoteChipsCase caseId={caseId as (typeof QUOTE_CHIPS_CASE_IDS)[number]} />;
   if ((ACTION_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <ActionCardCase caseId={caseId as (typeof ACTION_CARD_CASE_IDS)[number]} />;
+  if ((CARD_LONG_BADGE_CASE_IDS as readonly string[]).includes(caseId)) return <CardLongBadgeCase caseId={caseId} />;
   if ((MCP_ACCOUNT_AGENT_PICKER_CASE_IDS as readonly string[]).includes(caseId)) return <McpAccountAgentPickerCase caseId={caseId as (typeof MCP_ACCOUNT_AGENT_PICKER_CASE_IDS)[number]} />;
+  if (MCP_ACCOUNT_MODEL_CASE_IDS.includes(caseId)) return <McpAccountModelCase caseId={caseId} />;
   if ((MCP_APP_ACCOUNTS_CASE_IDS as readonly string[]).includes(caseId)) return <McpAppAccountsCase caseId={caseId as (typeof MCP_APP_ACCOUNTS_CASE_IDS)[number]} />;
   if ((MCP_CONNECT_ACCOUNT_CASE_IDS as readonly string[]).includes(caseId)) return <McpConnectAccountDialogCase caseId={caseId as (typeof MCP_CONNECT_ACCOUNT_CASE_IDS)[number]} />;
   if ((MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS as readonly string[]).includes(caseId)) return <McpAgentAccountDrawerCase caseId={caseId as (typeof MCP_AGENT_ACCOUNT_DRAWER_CASE_IDS)[number]} />;
   if ((AGENT_MCP_APP_ROWS_CASE_IDS as readonly string[]).includes(caseId)) return <AgentMcpAppRowsCase caseId={caseId as (typeof AGENT_MCP_APP_ROWS_CASE_IDS)[number]} />;
+  if ((AGENT_APPS_TAB_CASE_IDS as readonly string[]).includes(caseId)) return <AgentAppsTabCase caseId={caseId as (typeof AGENT_APPS_TAB_CASE_IDS)[number]} />;
   if ((AUTHORIZED_ACCOUNTS_CASE_IDS as readonly string[]).includes(caseId)) return <AuthorizedAccountsCase caseId={caseId as (typeof AUTHORIZED_ACCOUNTS_CASE_IDS)[number]} />;
-  if ((ASSISTANT_OTTER_CASE_IDS as readonly string[]).includes(caseId)) return <AssistantOtterCase caseId={caseId} />;
   if ((EXTERNAL_AGENT_CREATE_CASE_IDS as readonly string[]).includes(caseId)) return <ExternalAgentCreateCase caseId={caseId} />;
   if (RUNTIME_FORM_CASE_IDS.includes(caseId)) return <RuntimeFormCase caseId={caseId} />;
   if (isRuntimePickerHintsCase(caseId)) return <RuntimePickerHintsCase caseId={caseId} />;
@@ -2580,14 +2614,35 @@ export default function VisualTestingCases() {
   if ((AGENT_CONTEXT_VIEW_CASE_IDS as readonly string[]).includes(caseId)) return <AgentContextViewCase caseId={caseId} />;
   if ((AGENT_ACTIVITY_LOG_CASE_IDS as readonly string[]).includes(caseId)) return <AgentActivityLogCase caseId={caseId} />;
   if ((AGENT_NOW_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <AgentNowCardCase caseId={caseId} />;
+  if ((AGENT_STATUS_ACTION_CASE_IDS as readonly string[]).includes(caseId)) return <AgentStatusActionCase caseId={caseId} />;
+  if ((COMPUTER_FEATURE_TOO_OLD_CASE_IDS as readonly string[]).includes(caseId)) return <ComputerFeatureTooOldCase caseId={caseId} />;
+  if ((AGENT_STATUS_LINE_CASE_IDS as readonly string[]).includes(caseId)) return <AgentStatusLineCase caseId={caseId} />;
+  if ((COMPUTERS_NOTICE_AND_LINKS_CASE_IDS as readonly string[]).includes(caseId)) return <ComputersNoticeAndLinksCase caseId={caseId} />;
+  if ((STATUS_RETRY_RECHECK_CASE_IDS as readonly string[]).includes(caseId)) return <StatusRetryRecheckCase caseId={caseId} />;
+  if ((AGENT_NOTICE_LONG_TEXT_CASE_IDS as readonly string[]).includes(caseId)) return <AgentNoticeLongTextCase caseId={caseId} />;
   if ((ARTIFACT_FILTER_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactFilterCase caseId={caseId} />;
   if ((ARTIFACT_TILE_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactTileCase caseId={caseId} />;
+  if ((ARTIFACT_MESSAGE_CARD_LOADING_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactMessageCardLoadingCase caseId={caseId} />;
+  if ((ARTIFACT_MESSAGE_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactMessageCardCase caseId={caseId} />;
+  if (ARTIFACT_SURFACE_CASE_IDS.includes(caseId)) return <ArtifactSurfaceCase caseId={caseId} />;
   if ((ARTIFACT_COMMENTS_SHEET_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactCommentsSheetCase caseId={caseId as (typeof ARTIFACT_COMMENTS_SHEET_CASE_IDS)[number]} />;
   if ((ARTIFACT_COMMENT_VOICE_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactCommentVoiceCase caseId={caseId as (typeof ARTIFACT_COMMENT_VOICE_CASE_IDS)[number]} />;
   if ((ARTIFACT_SHARE_SHEET_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactShareSheetCase caseId={caseId as (typeof ARTIFACT_SHARE_SHEET_CASE_IDS)[number]} />;
+  if ((ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactSettleOpenCommentsCase caseId={caseId as (typeof ARTIFACT_SETTLE_OPEN_COMMENTS_CASE_IDS)[number]} />;
+  if ((ARTIFACT_AGENT_FOLLOWERS_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactAgentFollowersCase caseId={caseId as (typeof ARTIFACT_AGENT_FOLLOWERS_CASE_IDS)[number]} />;
   if ((ARTIFACT_LONG_POPUP_CASE_IDS as readonly string[]).includes(caseId)) return <ArtifactLongPopupCase caseId={caseId as (typeof ARTIFACT_LONG_POPUP_CASE_IDS)[number]} />;
   if (caseId === WARNING_BESIDE_DANGER_CASE_ID) return <WarningBesideDangerCase />;
   if ((RUNTIME_USAGE_STALE_CASE_IDS as readonly string[]).includes(caseId)) return <RuntimeUsageStaleCase caseId={caseId} />;
+  if ((AGENT_USAGE_TAB_CASE_IDS as readonly string[]).includes(caseId)) return <AgentUsageTabCase caseId={caseId as AgentUsageTabCaseId} />;
+  if ((BRIDGED_CHANNEL_ROWS_CASE_IDS as readonly string[]).includes(caseId)) return <BridgedChannelRowsCase caseId={caseId as (typeof BRIDGED_CHANNEL_ROWS_CASE_IDS)[number]} />;
+  if ((BRIDGED_CHANNEL_HEADER_CASE_IDS as readonly string[]).includes(caseId)) return <BridgedChannelHeaderCase caseId={caseId as (typeof BRIDGED_CHANNEL_HEADER_CASE_IDS)[number]} />;
+  if ((MEMBERS_STRIP_EXTERNAL_CASE_IDS as readonly string[]).includes(caseId)) return <MembersStripExternalCase caseId={caseId as (typeof MEMBERS_STRIP_EXTERNAL_CASE_IDS)[number]} />;
+  if ((FEISHU_BRIDGE_CARD_CASE_IDS as readonly string[]).includes(caseId)) return <FeishuBridgeCardCase caseId={caseId as (typeof FEISHU_BRIDGE_CARD_CASE_IDS)[number]} />;
+  if ((IM_BRIDGES_SETTINGS_CASE_IDS as readonly string[]).includes(caseId)) return <ImBridgesSettingsCase caseId={caseId as (typeof IM_BRIDGES_SETTINGS_CASE_IDS)[number]} />;
+  if ((CHANNEL_IM_BRIDGE_CASE_IDS as readonly string[]).includes(caseId)) return <ChannelImBridgeCase caseId={caseId as (typeof CHANNEL_IM_BRIDGE_CASE_IDS)[number]} />;
+  if (isMessageDeleteCase(caseId)) return <MessageDeleteCase caseId={caseId} />;
+  if (isMessageEditCase(caseId)) return <MessageEditCase caseId={caseId} />;
+  if (isQuoteStatusCase(caseId)) return <QuoteStatusCase caseId={caseId} />;
   if ((ATTENTION_DOT_CASE_IDS as readonly string[]).includes(caseId)) return <AttentionDotCase caseId={caseId as (typeof ATTENTION_DOT_CASE_IDS)[number]} />;
   if ((SELECTION_BAR_SUBMENU_CASE_IDS as readonly string[]).includes(caseId)) return <SelectionBarSubmenuCase caseId={caseId as (typeof SELECTION_BAR_SUBMENU_CASE_IDS)[number]} />;
   if ((DESKTOP_DOWNLOAD_TOAST_CASE_IDS as readonly string[]).includes(caseId)) return <DesktopDownloadToastCase caseId={caseId as (typeof DESKTOP_DOWNLOAD_TOAST_CASE_IDS)[number]} />;
@@ -2603,6 +2658,7 @@ export default function VisualTestingCases() {
   if (caseId === AGENT_VOICE_CALL_PHONE_CASE_ID) return <AgentVoiceCallCase phone />;
   if (caseId === AGENT_VOICE_CALL_OVER_COMPOSER_CASE_ID) return <VoiceCallOverComposerCase />;
   if (caseId === VOICE_DICTATION_CASE_ID) return <VoiceDictationCase />;
+  if (caseId === VOICE_DICTATION_SHORTCUT_CASE_ID) return <VoiceDictationShortcutSettingsCase />;
   if (caseId === LIVE_MARKDOWN_CASE_ID) return <LiveMarkdownEditorCase />;
   if (caseId === RUNTIME_MODEL_UPGRADE_CASE_ID) return <RuntimeModelUpgradeCase />;
   if (isComputersRackCase(caseId)) return <ComputersRackCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
@@ -2612,8 +2668,12 @@ export default function VisualTestingCases() {
   if (isTaskWaitingOnYouCase(caseId)) return <TaskWaitingOnYouCase caseId={caseId} />;
   if (isToAnswerCase(caseId)) return <ToAnswerCase caseId={caseId} />;
   if (isThreadOriginalPullDownCase(caseId)) return <ThreadOriginalPullDownCase caseId={caseId} />;
+  if (isTaskCreatedByAppCase(caseId)) return <TaskCreatedByAppCase caseId={caseId} />;
   if (isComputerWorkerRuntimesCase(caseId)) return <ComputerWorkerRuntimesCase caseId={caseId} />;
   if (isAgentWorkerObservabilityCase(caseId)) return <AgentWorkerObservabilityCase caseId={caseId} />;
+  if (isFailedTurnNoticeCase(caseId)) return <FailedTurnNoticeCase caseId={caseId} />;
+  if (isWorkspaceNewTabCase(caseId)) return <WorkspaceNewTabCase caseId={caseId} />;
+  if (isPaneSeamsCase(caseId)) return <PaneSeamsCase caseId={caseId} />;
   if (isOpenInAppOfferCase(caseId)) return <OpenInAppOfferCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
   if (isWideShellCase(caseId)) return <WideShellCase caseId={caseId} primeShell={primeHomeChannelListStores} />;
   if (isGuestSavedCase(caseId)) return <GuestSavedCase caseId={caseId} primeShell={primeNavigationVisualStores} />;
@@ -2851,8 +2911,11 @@ function CreateAgentVisualCaseView({ caseConfig }: { caseConfig: CreateAgentVisu
   useMemo(() => primeCreateAgentStores(caseConfig), [caseConfig]);
   return (
     <main className="min-h-screen bg-layer-canvas p-0 font-display text-foreground">
-      <div data-visual-case={caseConfig.id} data-visual-runtime={caseConfig.runtime}>
+      <div data-visual-case={caseConfig.id} data-visual-runtime={caseConfig.runtime}
+        data-narrow={caseConfig.onboardingPhone === "sheet" ? "sheet" : undefined}
+        className={caseConfig.onboardingPhone ? `w-[360px] p-2 ${caseConfig.onboardingPhone === "screen" ? "h-[640px] overflow-hidden" : caseConfig.onboardingPhone === "sheet" ? "flex max-h-[576px] flex-col overflow-clip" : ""}` : undefined}>
         <CreateAgentDialog
+          {...(caseConfig.onboardingPhone ? { onboarding: true, onboardingShell: caseConfig.onboardingPhone === "sheet" ? "step" as const : "page" as const } : {})}
           defaultMachineId={VISUAL_MACHINE_ID}
           prefilledName={caseConfig.empty ? "" : (caseConfig.prefilledName ?? "Product-QA-Bot")}
           prefilledDescription={caseConfig.empty ? "" : "Watches release screenshots and reports visual regressions before merge."}
@@ -3519,6 +3582,14 @@ function ThreadForwardModalVisualCaseView({ caseConfig }: { caseConfig: DirectVi
   );
 }
 
+// The Tasks page on its 全部 tab (the person's stored choice; the address has
+// no `?tab=`): one flat list of the fixture rows. On 我的 every section's lane
+// would show all of them, as the /api/tasks/server stub ignores the filters.
+function VisualTasksPage() {
+  useMemo(() => writeStoredTasksPageTab(useServerStore.getState().current?.id ?? null, useAuthStore.getState().user?.id ?? null, "all"), []);
+  return <TasksPage />;
+}
+
 function DirectVisualCaseView({ caseConfig }: { caseConfig: DirectVisualCase }) {
   useMemo(() => primeDirectVisualStores(caseConfig.id), [caseConfig.id]);
 
@@ -3580,28 +3651,15 @@ function DirectVisualCaseView({ caseConfig }: { caseConfig: DirectVisualCase }) 
     );
   }
 
-  if (caseConfig.kind === "tasks-panel") {
-    // Server-mode TasksPanel (list view on this 390 viewport) in a
-    // content-sized wrapper — fixed heights clipped element crops before
-    // (tasks #351/#353). Task rows come from shared tasksFixture.json.
-    return (
-      <main className="min-h-screen bg-layer-canvas p-0 font-display text-foreground">
-        <div data-visual-case={caseConfig.id} style={{ width: 390, background: "var(--layer-canvas)" }}>
-          <TasksPanel />
-        </div>
-      </main>
-    );
-  }
-
   if (caseConfig.kind === "tasks-toolbar-row") {
-    // Server-mode TasksPanel at a desktop width, or as wide as the page's column
-    // in an 820px window (`.mid`) (#proj-workspace:dc3c9fc9), so
+    // The Tasks page at a desktop width, or as wide as the page's column in an
+    // 820px window (`.mid`) (#proj-workspace:dc3c9fc9), so
     // packages/visual-testing/tests/toolbarRowAlignment.spec.ts can measure its
     // toolbar row beside the Artifacts one (ArtifactFilterCases' toolbar-row cases).
     return (
       <main className="min-h-screen bg-layer-canvas p-0 font-display text-foreground">
         <div data-visual-case={caseConfig.id} style={{ width: caseConfig.id.endsWith(".mid") ? 771 : 1100, background: "var(--layer-canvas)" }}>
-          <TasksPanel />
+          <VisualTasksPage />
         </div>
       </main>
     );

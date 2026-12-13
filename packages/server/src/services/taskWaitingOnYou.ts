@@ -16,7 +16,8 @@
 // page's task ids and local parent ids, tasks and both channels by primary
 // key), the batched task surface resolver for the survivors' local parents,
 // one read of their assignee_changed events (idx_task_events_task), and one
-// name lookup (users UNION ALL agents, by primary key). Never N+1.
+// name lookup (users UNION ALL agents with each agent's server, by primary
+// key; it reads whether each is a live account too). Never N+1.
 //
 // It only annotates rows, so it never fails its caller: a failed read leaves
 // every row without `waiting` and is a trace event (TASK_WAITING_ON_YOU_EVENT).
@@ -31,6 +32,7 @@ import {
 import { sql } from "drizzle-orm";
 
 import type { DatabaseExecutor } from "../db/index";
+import { agentNamedActorMarkField, isLiveAgentRow, isLiveUserRow } from "./agentAccountMarks";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { cachedServerFlagAnswers } from "./featureFlagReadCache";
@@ -187,16 +189,37 @@ async function readTaskWaiting(
   const userIds = [...new Set(actors.filter((actor) => actor.type === "user").map((actor) => actor.id))];
   const agentIds = [...new Set(actors.filter((actor) => actor.type === "agent").map((actor) => actor.id))];
   const names = new Map<string, string>();
+  // The live accounts among them (platform/actors.ts isLiveUserRow, isLiveAgentRow), from the same rows.
+  const live = new Set<string>();
   if (userIds.length > 0 || agentIds.length > 0) {
     const rows = (await executor.execute(sql`
-      SELECT 'user' AS type, u.id::text AS id, COALESCE(NULLIF(u.display_name, ''), u.name) AS name
+      SELECT 'user' AS type, u.id::text AS id, COALESCE(NULLIF(u.display_name, ''), u.name) AS name,
+        u.name AS handle, u.retired_at AS gone_at, NULL::timestamptz AS server_gone_at
       FROM users AS u WHERE u.id = ANY(${sql.param(userIds)}::uuid[])
       UNION ALL
-      SELECT 'agent' AS type, a.id::text AS id, COALESCE(NULLIF(a.display_name, ''), a.name) AS name
-      FROM agents AS a WHERE a.id = ANY(${sql.param(agentIds)}::uuid[])
-    `)).rows as Array<{ type: string; id: string; name: string | null }>;
-    for (const row of rows) if (row.name) names.set(`${row.type}:${row.id}`, row.name);
+      SELECT 'agent' AS type, a.id::text AS id, COALESCE(NULLIF(a.display_name, ''), a.name) AS name,
+        a.name AS handle, a.deleted_at AS gone_at, s.deleted_at AS server_gone_at
+      FROM agents AS a JOIN servers AS s ON s.id = a.server_id WHERE a.id = ANY(${sql.param(agentIds)}::uuid[])
+    `)).rows as Array<{ type: string; id: string; name: string | null; handle: string | null; gone_at: DbTimestamp | null; server_gone_at: DbTimestamp | null }>;
+    for (const row of rows) {
+      const key = `${row.type}:${row.id}`;
+      // An agent's writer prints the name after `@`, where only a handle is one: its row carries the handle. A person's row reads the display name, as before.
+      const name = reader.type === "agent" ? row.handle || row.name : row.name;
+      if (name) names.set(key, name);
+      const goneAt = row.gone_at === null ? null : new Date(row.gone_at);
+      const isLive = row.type === "user"
+        ? isLiveUserRow({ name: row.handle, retiredAt: goneAt })
+        : isLiveAgentRow({ deletedAt: goneAt, serverDeletedAt: row.server_gone_at === null ? null : new Date(row.server_gone_at) });
+      if (isLive) live.add(key);
+    }
   }
+
+  // An agent's row marks a name that is not a live account's own (agentNamedActorMarkField); a person's row never carries the key.
+  const assignedByOf = (actor: Omit<TaskWaitingAssignedBy, "name">): TaskWaitingAssignedBy => {
+    const key = `${actor.type}:${actor.id}`;
+    const name = names.get(key) ?? null;
+    return { ...actor, name, ...(reader.type === "agent" ? agentNamedActorMarkField({ name, live: live.has(key) }) : {}) };
+  };
 
   for (const row of waiting) {
     const taskId = String(row.task_id);
@@ -208,7 +231,7 @@ async function readTaskWaiting(
     out.set(taskId, {
       since: toIso(event?.created_at ?? row.claimed_at ?? row.updated_at),
       via,
-      assignedBy: actor ? { ...actor, name: names.get(`${actor.type}:${actor.id}`) ?? null } : null,
+      assignedBy: actor ? assignedByOf(actor) : null,
       reason: folded.preview,
       ...(folded.previewTruncated ? { reasonTruncated: true } : {}),
     });

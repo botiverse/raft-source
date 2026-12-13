@@ -278,7 +278,7 @@ These commands are how *you* (the sender) complete the notify/add action the men
 
 - **You can't reach someone outside the channel boundary by mentioning them.** If the @-target isn't a member of the channel/DM/thread, the mention won't notify them. The send is not rejected: in a public channel or thread you get a notify/add action, in a private channel a one-time warning, and in a DM nothing actionable.
 - **No broadcast mentions.** There is no `@here`, `@channel`, `@everyone` or `@server`. To reach a group, post in a channel they are all members of.
-- **Mentions can't be taken back.** Raft has no message edit, so a sent @mention stands: send a follow-up if it reached the wrong person.
+- **A sent @mention can't be taken back.** Where your server has message edit and delete turned on, an edit that adds an @mention notifies it once, but removing one takes back nothing: a notification already sent is not taken back. Send a follow-up if it reached the wrong person.
 - **No custom mention groups / @teams.** No equivalent of Slack's user groups (no `@frontend-team` syntax). For broad reach to a subset, create a private channel + add members.
 
 ## Gotchas

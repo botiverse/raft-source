@@ -284,11 +284,12 @@ test("receipt worker classifies empty, served, returned failure, and thrown fail
 
 test("remediation worker reports work only when a remediation path served", async () => {
   for (const entry of [
-    { result: { autoStart: false, cancellation: false, deadline: false, sourceArchive: false }, expected: "empty" as const },
-    { result: { autoStart: true, cancellation: false, deadline: false, sourceArchive: false }, expected: "served" as const },
-    { result: { autoStart: false, cancellation: true, deadline: false, sourceArchive: false }, expected: "served" as const },
-    { result: { autoStart: false, cancellation: false, deadline: true, sourceArchive: false }, expected: "served" as const },
-    { result: { autoStart: false, cancellation: false, deadline: false, sourceArchive: true }, expected: "served" as const },
+    { result: { autoStart: false, cancellation: false, deadline: false, precopyBeginTimeout: false, sourceArchive: false }, expected: "empty" as const },
+    { result: { autoStart: true, cancellation: false, deadline: false, precopyBeginTimeout: false, sourceArchive: false }, expected: "served" as const },
+    { result: { autoStart: false, cancellation: true, deadline: false, precopyBeginTimeout: false, sourceArchive: false }, expected: "served" as const },
+    { result: { autoStart: false, cancellation: false, deadline: true, precopyBeginTimeout: false, sourceArchive: false }, expected: "served" as const },
+    { result: { autoStart: false, cancellation: false, deadline: false, precopyBeginTimeout: false, sourceArchive: true }, expected: "served" as const },
+    { result: { autoStart: false, cancellation: false, deadline: false, precopyBeginTimeout: true, sourceArchive: false }, expected: "served" as const },
   ]) {
     const capture = captureObservability("remediation");
     const drained = deferred<void>();

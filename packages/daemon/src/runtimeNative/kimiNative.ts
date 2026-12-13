@@ -428,7 +428,7 @@ async function installPinned(
 
     step = "download";
     await downloadPinned({
-      urls: [pin.url],
+      urls: pin.urls,
       destPath: zipPath,
       size: pin.zipSize,
       digest: { sha256: pin.zipSha256 },

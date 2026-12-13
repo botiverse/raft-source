@@ -2,6 +2,7 @@
 // reviewed surfaces page (v16) has them, against a fake daemon proxy. The
 // daemon side (WorkerHost, through core) is packages/daemon/src/core.workerCli.test.ts.
 import assert from "node:assert/strict";
+import path from "node:path";
 import { Readable } from "node:stream";
 
 import type { AgentContext } from "../../auth/env";
@@ -65,12 +66,12 @@ function jsonError(stderr: string): { ok: unknown; message: unknown; code: unkno
 const BRIEF = "Goal: get the migration window agreed with @bob and post the final plan.\n";
 
 test("start --help, report --help and end --help are the page's, word for word", async () => {
-  assert.equal((await run(["worker", "start", "--help"])).stdout, `Usage: raft worker start [--target <object>] [--brief-file <file>] [--rule <text>] [--expires-in <duration>] [--runtime <id>] [--model <id>] [--effort <level>] [--also <conversation>]...
+  assert.equal((await run(["worker", "start", "--help"])).stdout, `Usage: raft worker start [--target <conversation>] [--brief-file <file>] [--rule <text>] [--expires-in <duration>] [--no-output-after <dur>] [--runtime <id>] [--model <id>] [--effort <level>] [--also <conversation>]... [--cwd <dir>] [--name <label>]
 
 Start a Worker on this Computer with one thread or task conversation, or with none; returns at once
 
 Options:
-  --target <object>        A thread ('#eng:abcd1234', 'dm:@alice:abcd1234') or a task conversation ('#eng:#7').
+  --target <conversation>  A thread ('#eng:abcd1234', 'dm:@alice:abcd1234') or a task conversation ('#eng:#7').
                            Without it the Worker starts with no conversation and works on the brief;
                            hand it conversations with raft worker delegate
   --brief-file <file>      The brief: what to get done, what you already know, what not to touch,
@@ -79,6 +80,11 @@ Options:
                            Without this flag the brief is read from stdin
   --rule <text>            Which of your dispatch rules you followed (shown by raft worker list)
   --expires-in <duration>  When to take it back if the Worker has not finished, e.g. 90m or 4h. Default 8h, at most 24h
+  --no-output-after <dur>  Tell you once when, while its turn runs, the Worker has not committed, changed a file or posted
+                           for this long, e.g. 30m. Default 20m, at least 5m; off: never. Output is what the daemon saw
+                           the Worker produce: a commit, a file change, a post, or a task status change. The Worker's own
+                           progress line does not count. Nothing is stopped, and you are told again only after it makes
+                           output and then goes without output again
   --runtime <id>           Another runtime this Computer has turned on for Workers (raft worker runtimes), on this Computer's own
                            sign-in for it. Without it: your runtime
   --model <id>             Another model for the Worker (of --runtime when given). Without it: the model you run on (with --runtime: its default)
@@ -86,6 +92,10 @@ Options:
   --also <conversation>    Another conversation the Worker may post in ('#eng', '#eng:abcd1234', '#eng:#8', 'dm:@alice'); repeat, at most 5.
                            Posting only: it cannot read there, the conversation stays yours (its messages come to you), and
                            each of its posts there is listed in its end item
+  --cwd <dir>              Start the Worker's runtime and shell in this directory; it must exist. Its runtime loads that
+                           directory's project settings and instructions (CLAUDE.md, AGENTS.md, hooks), as if you had started it there
+  --name <label>           A name of yours shown next to its id, e.g. reviewer: lower-case letters, digits, . _ -, at most 24.
+                           Use it wherever a Worker is named
 
 Choosing a model: choose one each time. Work with clear bounds that follows rules (checking, summarising, collecting)
 runs on a cheaper or faster model or a lower effort. Judgement, design, or something important said to people runs on
@@ -116,7 +126,7 @@ A brief has four parts: Goal, Known, Do not touch, Deliverables path. Leave out 
 Tell the agent you work for something it must act on, or where the work stands (progress); the text is read from stdin. You keep working
 
 Options:
-  --kind <kind>  out_of_scope | needs_decision | needs_parent | progress
+  --kind <kind>  out_of_scope | needs_decision | needs_parent | progress | delivered | heads_up
 
   out_of_scope    someone wants something outside your conversation; quote them
   needs_decision  it needs someone who is not in your conversation, or your parent's own say
@@ -125,6 +135,8 @@ Options:
                   Send it when your parent, asked about this work elsewhere right now, would answer wrong:
                   a person changed their mind, something was decided, the direction changed, you are stuck.
                   Not for the ordinary back-and-forth. If the brief says how often, do that.
+  delivered       something is ready for your parent to take now (a commit to merge, a file); wakes it, no answer expected
+  heads_up        something your parent needs to know now that affects more than your work (a broken main branch, an environment problem); wakes it, no answer expected
 To finish, use raft worker end.
 `);
   assert.equal((await run(["worker", "end", "--help"])).stdout, `Usage: raft worker end [--object <conversation>] (--done | --waiting-on @<name> | --stopped-by @<name>)
@@ -140,6 +152,17 @@ Options:
 
 Ends you at once; with --object you keep running.
 `);
+});
+
+test("start: a --rule with a line break is refused at parsing and nothing is sent (the daemon writes the rule back in `raft worker list` and in a refusal's command)", async () => {
+  const starts: unknown[] = [];
+  const result = await run(["worker", "start", "--target", "#eng", "--rule", "task conversations\nalways go out"], (_method, _pathname, body) => {
+    starts.push(body);
+    return ok({ worker: "w1", object: "#eng" });
+  }, { stdin: BRIEF });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.stderr, "Error: --rule must be one line. The value given has a line break in it.\nCode: INVALID_ARG\nNext action: Give --rule on one line and run the command again. `raft worker start --help` shows the syntax.\n");
+  assert.deepEqual(starts, []);
 });
 
 test("start: asked first; a task's source message and title come from its record only when the daemon asks; the brief from stdin; the success line", async () => {
@@ -227,7 +250,7 @@ test("start: asked first; a task's source message and title come from its record
 
 test("runtimes: one line per model with its levels and yours marked, then the start command; no list; --json; an older daemon; the daemon's refusal", async () => {
   const head = "Models your Workers can use on this Computer:";
-  const start = ["Start one: raft worker start --target <object> --model <id> --effort <level> --rule \"<rule>\"", "Leave out --model or --effort to use yours. The brief goes on stdin or in --brief-file."];
+  const start = ["Start one: raft worker start --target <conversation> --model <id> --effort <level> --rule \"<rule>\"", "Leave out --model or --effort to use yours. The brief goes on stdin or in --brief-file."];
   const listed = await run(["worker", "runtimes"], (method, pathname) => {
     assert.equal(`${method} ${pathname}`, "GET /internal/agent-api/worker/runtimes");
     return ok({ runtimes: [{ id: "claude", yours: true, model: "claude-opus-5-5", effort: "high", models: [
@@ -329,7 +352,7 @@ test("runtimes and start --runtime (another runtime): the table with state, sign
     "grok / grok-4 (yours): effort low, high; without --effort: high",
     "codex / gpt-5.5: effort low, medium, high; without --effort: medium",
     // claude is not signed in: no model line for it (only ready runtimes).
-    "Start one: raft worker start --target <object> --runtime <id> --model <id> --effort <level> --rule \"<rule>\"",
+    "Start one: raft worker start --target <conversation> --runtime <id> --model <id> --effort <level> --rule \"<rule>\"",
     "Leave out --runtime to use your runtime. Leave out --model or --effort to use yours on your runtime, or the runtime's default on another.",
     "The brief goes on stdin or in --brief-file.",
     "",
@@ -455,6 +478,17 @@ test("list: the page's rows (padded per column, the rule and the wait last), one
     "#ops:5be3e1aa (w2)  asked about the maintenance window  for 7m   waiting for @alice since 10:12Z  follows: app:stamp/github/botiverse/slock#1, app:stamp/github/botiverse/slock#2, app:stamp/github/botiverse/slock#3 and 1 more",
     "",
   ].join("\n"));
+  // What the daemon saw (a newer daemon's `observed`): a part after how long; filtered to one Worker, its steps and the Computer under it.
+  const observed = { turn: true, lastOutputAgeMs: 24 * 60_000, outputKind: "files", lastActionAgeMs: 40_000, tool: "Bash", cpuPct: 95, rssBytes: Math.round(1.4 * 1024 ** 3) };
+  const computer = { cores: 4, load1: 7.8, workers: 5 };
+  assert.equal((await run(["worker", "list"], () => ok({ workers: [{ ...rows[0], rule: null, observed }], computer }))).stdout, "#eng:#7 (w1)  drafting the migration plan  for 32m  last output 24m ago (files), last action 40s ago (Bash), CPU 95%, 1.4 GB\n");
+  const filtered = await run(["worker", "list", "w1"], () => ok({ workers: [{ ...rows[0], rule: null, observed: { ...observed, steps: [{ tool: "Bash", target: "npm test", ageMs: 40_000 }, { tool: "Edit", target: "src/bench.ts", ageMs: 90_000 }] } }], computer }));
+  assert.equal(filtered.stdout, [
+    "#eng:#7 (w1)  drafting the migration plan  for 32m  last output 24m ago (files), last action 40s ago (Bash), CPU 95%, 1.4 GB",
+    "  Last 2 steps, newest first: Bash npm test · Edit src/bench.ts",
+    "  This Computer: 5 Workers, load 7.8 on 4 cores.",
+    "",
+  ].join("\n"));
   assert.equal((await run(["worker", "list"], () => ok({ workers: [] }))).stdout, "No Workers.\n");
   assert.equal((await run(["worker", "list", "--target", "#eng:#7"], () => ok({ workers: [] }))).stdout, "No Worker holds #eng:#7.\n");
 });
@@ -474,6 +508,74 @@ test("send: stdin to the Worker of an object; the result, and none holding it", 
   }, { stdin: text });
   assert.equal(interrupted.stdout, "Sent to w1 (#eng:#7): its current turn was stopped; it starts on this now.\n");
   assert.equal(errorText(await run(["worker", "send", "--target", "#eng:#7"], () => refused(404, "No Worker holds #eng:#7.\nNext: raft worker list"), { stdin: text })), "Error: No Worker holds #eng:#7.\nNext: raft worker list");
+});
+
+// #37 (Sage's wording): one message to several Workers.
+test("send --all / --to: the request, one row per Worker in the single send's words, the Next line when some were not sent; none reached is an error with the same answer", async () => {
+  const text = "The API moved to v2; use /v2/orders from now on.\n";
+  const all = await run(["worker", "send", "--all"], (method, pathname, body) => {
+    assert.deepEqual([method, pathname, body], ["POST", "/internal/agent-api/worker/broadcast", { all: true, text }]);
+    return ok({ results: [
+      { to: "w3", worker: "w3", object: "#eng:#7", landed: "into_turn" },
+      { to: "w5", worker: "w5", object: "#eng:#9", landed: "now" },
+      { to: "w9", worker: "w9", object: "#eng:#12", landed: "after_turn" },
+      { to: "w12", worker: "w12", landed: "now" },
+      { to: "w14", worker: "w14", object: "#eng:#3", refused: "ending" },
+    ] });
+  }, { stdin: text });
+  assert.equal(all.exitCode, 0);
+  assert.equal(all.stdout, [
+    "Sent to 4 of 5 Workers. No reply is expected from them.",
+    "w3 (#eng:#7): into its current turn, it sees it at its next step",
+    "w5 (#eng:#9): it starts on it now",
+    "w9 (#eng:#12): queued, it gets it when its current turn ends",
+    "w12: it starts on it now",
+    "w14 (#eng:#3): not sent: it is ending.",
+    "Next: raft worker list shows which of your Workers are running.",
+    "",
+  ].join("\n"));
+  // Reached none: exits non-zero, with the same answer.
+  const none = await run(["worker", "send", "--to", "w11"], () => ok({ results: [{ to: "w11", refused: "no_worker" }] }), { stdin: text });
+  assert.notEqual(none.exitCode, 0);
+  assert.equal(errorText(none), "Error: Sent to 0 of 1 Worker. No reply is expected from them.\nNot sent to w11: no Worker w11 of yours runs.\nNext: raft worker list shows which of your Workers are running.");
+  assert.equal(errorText(await run(["worker", "send", "--all"], () => refused(404, "No Workers. Nothing was sent."), { stdin: text })), "Error: No Workers. Nothing was sent.");
+});
+
+test("send --to: commas split it and the flag repeats, in order; a comma inside a quoted conversation name stays in it", async () => {
+  const sentTo = async (argv: string[]) => {
+    let to: unknown;
+    await run(["worker", "send", ...argv], (_method, _pathname, body) => {
+      to = (body as { to: unknown }).to;
+      return ok({ results: [{ to: "w3", worker: "w3", landed: "now" }] });
+    }, { stdin: "x" });
+    return to;
+  };
+  assert.deepEqual(await sentTo(["--to", "w3,w5,#eng:#7"]), ["w3", "w5", "#eng:#7"]);
+  assert.deepEqual(await sentTo(["--to", "w3", "--to", "#eng:#7"]), ["w3", "#eng:#7"]);
+  assert.deepEqual(await sentTo(["--to", "w3, ,w5,"]), ["w3", "w5"], "empty entries and spaces dropped");
+  assert.deepEqual(await sentTo(["--to", 'w3,"dm:@a,b:abcd1234"']), ["w3", "dm:@a,b:abcd1234"], "the quoted name whole");
+  assert.deepEqual(await sentTo(["--to", "dm:@a,b:abcd1234"]), ["dm:@a", "b:abcd1234"], "unquoted, it is split: quote it, or repeat the flag");
+});
+
+test("send --all / --to refusals: one way only, --interrupt, more than 50, nothing named; an older daemon names the one-at-a-time send", async () => {
+  const ONE_WAY = "Error: Name the Workers one way: a conversation or Worker, --to, or --all.";
+  for (const argv of [["w1", "--all"], ["--target", "w1", "--to", "w2"], ["--all", "--to", "w2"]]) {
+    const result = await run(["worker", "send", ...argv], never, { stdin: "x" });
+    assert.deepEqual([result.exitCode !== 0, errorText(result)], [true, ONE_WAY], argv.join(" "));
+  }
+  assert.equal(errorText(await run(["worker", "send", "--all", "--interrupt"], never, { stdin: "x" })), "Error: --interrupt stops one Worker's turn; it does not go with --all or --to.\nNext: raft worker send <worker> --interrupt");
+  assert.equal(errorText(await run(["worker", "send", "--to", Array.from({ length: 51 }, (_, i) => `w${i + 1}`).join(",")], never, { stdin: "x" })), "Error: --to names at most 50 Workers. Use --all, or split the list.");
+  assert.match(errorText(await run(["worker", "send", "--to", " , "], never, { stdin: "x" })), /^Error: Name the Worker's conversation or the Worker/);
+  assert.equal(errorText(await run(["worker", "send", "--all"], never, { stdin: " " })), "Error: The message is empty. Write it on stdin.");
+  assert.equal(errorText(await run(["worker", "send", "--to", "w1,w2"], () => refused(404, "No raft worker broadcast."), { stdin: "x" })),
+    "Error: Raft on this Computer can't send to several Workers at once yet.\nNext: send to each one at a time: raft worker send <worker> (text on stdin). An upgrade of Raft on this Computer, by its owner, lifts this limit.");
+});
+
+test("send --help: the --all and --to rows and the added sentence", async () => {
+  const help = (await run(["worker", "send", "--help"])).stdout;
+  assert.match(help.replace(/\s+/g, " "), / --all Send it to every Worker of yours at once; each is told no reply is needed --to /);
+  assert.match(help.replace(/\s+/g, " "), /--to <workers> Send it to these Workers at once: names or conversations, comma-separated \('w3,w5,#eng:#7'\); at most 50/);
+  assert.match(help.replace(/\s+/g, " "), /With --all or --to it goes to several Workers at once, and the answer says for each whether it was sent\./);
 });
 
 test("stop: the result with each conversation's --after read, without when nothing came back, and none holding it", async () => {
@@ -501,9 +603,41 @@ test("report: the result (a progress line's own), and its three refusals", async
     return ok({ parentHandle: "tenny" });
   }, { stdin: "I need the staging DB password.\n" });
   assert.equal(reported.stdout, "Reported to @tenny. Keep working on what does not need it; the answer comes as a message.\n");
-  assert.equal(errorText(await run(["worker", "report", "--kind", "finished"], never, { stdin: "x" })), "Error: --kind is one of out_of_scope, needs_decision, needs_parent, progress. You gave \"finished\".\nNext: if you are finished, run raft worker end --done.");
-  assert.equal(errorText(await run(["worker", "report"], never, { stdin: "x" })), "Error: --kind is missing. Give one of out_of_scope, needs_decision, needs_parent, progress.");
+  assert.equal(errorText(await run(["worker", "report", "--kind", "finished"], never, { stdin: "x" })), "Error: --kind is one of out_of_scope, needs_decision, needs_parent, progress, delivered, heads_up. You gave \"finished\".\nNext: if you are finished, run raft worker end --done.");
+  assert.equal(errorText(await run(["worker", "report"], never, { stdin: "x" })), "Error: --kind is missing. Give one of out_of_scope, needs_decision, needs_parent, progress, delivered, heads_up.");
   assert.equal(errorText(await run(["worker", "report", "--kind", "out_of_scope"], never, { stdin: "" })), "Error: The report is empty. Write it on stdin.");
+});
+
+test("report --kind delivered (#31): what the Worker is told; a daemon from before it says what to send instead", async () => {
+  const delivered = await run(["worker", "report", "--kind", "delivered"], (method, pathname, body) => {
+    assert.equal(pathname, "/internal/agent-api/worker/report");
+    assert.deepEqual(body, { kind: "delivered", text: "agent/fix @ 3f9c2ab ready to merge; tests pass\n" });
+    return ok({ parentHandle: "tenny" });
+  }, { stdin: "agent/fix @ 3f9c2ab ready to merge; tests pass\n" });
+  assert.equal(delivered.stdout, "Sent to @tenny, and it wakes them. No answer comes: keep working.\n");
+  // An older daemon refuses the kind with its own list of four.
+  const older = "--kind is one of out_of_scope, needs_decision, needs_parent, progress. You gave \"delivered\".\nNext: if you are finished, run raft worker end --done.";
+  assert.equal(errorText(await run(["worker", "report", "--kind", "delivered"], () => refused(400, older), { stdin: "x" })),
+    "Error: This Computer's daemon has no delivered report yet. Send it as needs_parent and say no answer is needed.");
+  // Any other refusal of a delivery is printed as it came.
+  assert.equal(errorText(await run(["worker", "report", "--kind", "delivered"], () => refused(400, "You have ended."), { stdin: "x" })), "Error: You have ended.");
+});
+
+test("report --kind heads_up (#39): what the Worker is told; a daemon from before it says what to send instead", async () => {
+  const sent = await run(["worker", "report", "--kind", "heads_up"], (method, pathname, body) => {
+    assert.equal(pathname, "/internal/agent-api/worker/report");
+    assert.deepEqual(body, { kind: "heads_up", text: "main is broken at 9e1f2a0: typecheck fails in shared\n" });
+    return ok({ parentHandle: "tenny" });
+  }, { stdin: "main is broken at 9e1f2a0: typecheck fails in shared\n" });
+  assert.equal(sent.stdout, "Sent to @tenny, and it wakes them. No answer comes: keep working.\n");
+  // An older daemon refuses the kind with its own list: five kinds (with delivered) or four (before it).
+  for (const kinds of ["out_of_scope, needs_decision, needs_parent, progress, delivered", "out_of_scope, needs_decision, needs_parent, progress"]) {
+    const older = `--kind is one of ${kinds}. You gave "heads_up".\nNext: if you are finished, run raft worker end --done.`;
+    assert.equal(errorText(await run(["worker", "report", "--kind", "heads_up"], () => refused(400, older), { stdin: "x" })),
+      "Error: This Computer's daemon has no heads_up report yet. Send it as needs_parent and say no answer is needed.");
+  }
+  // Any other refusal of a heads_up is printed as it came.
+  assert.equal(errorText(await run(["worker", "report", "--kind", "heads_up"], () => refused(400, "You have ended."), { stdin: "x" })), "Error: You have ended.");
 });
 
 test("end: the two results, and its refusals", async () => {
@@ -528,7 +662,7 @@ test("end: the two results, and its refusals", async () => {
   assert.equal(errorText(await run(["worker", "end"], never, { stdin: "x" })), "Error: Give exactly one of --done, --waiting-on @<name>, --stopped-by @<name>.");
   assert.equal(errorText(await run(["worker", "end", "--done", "--stopped-by", "@bob"], never, { stdin: "x" })), "Error: Give exactly one of --done, --waiting-on @<name>, --stopped-by @<name>.");
   assert.equal(errorText(await run(["worker", "end", "--done"], never, { stdin: "" })), "Error: The text is empty. Write on stdin what came of it, or where you stopped.");
-  assert.equal(errorText(await run(["worker", "end", "--done"], never, { stdin: "Plan agreed." })), "Error: --done needs a \"Worth remembering:\" section, even if it only says \"nothing\".");
+  assert.equal(errorText(await run(["worker", "end", "--done"], never, { stdin: "Plan agreed." })), "Error: --done needs a \"Worth remembering:\" section (in these English words, whatever language the rest is in), even if it only says \"nothing\".");
   assert.equal(errorText(await run(["worker", "end", "--waiting-on"], never, { stdin: "x" })), "Error: --waiting-on needs a name, e.g. --waiting-on @alice.");
 });
 
@@ -541,6 +675,9 @@ Have an app item's notices come to you, not to the agent you work for, while you
 Arguments:
   <app item>  One item of an app, as raft inbox check lists it: app:<app>/<ref>
 
+Options:
+  --target <app item>  The same as the argument
+
 After you open a pull request with Stamp, follow its item so its CI, review and merge notices come to you:
   raft worker follow "app:stamp/github/botiverse/slock#16909"
 Read them with raft inbox read --target "<app item>". When you end, they go to the agent you work for again.
@@ -552,7 +689,8 @@ Read them with raft inbox read --target "<app item>". When you end, they go to t
   assert.equal(followed.stdout, `You follow ${ITEM}. Its notices come to you while you hold #eng:abcd1234; read them with raft inbox read --target "${ITEM}".\n`);
   const again = await run(["worker", "follow", "--target", ITEM], () => ok({ target: ITEM, object: "#eng:abcd1234", already: true }));
   assert.equal(again.stdout, `You follow ${ITEM} already. Its notices come to you while you hold #eng:abcd1234.\n`);
-  assert.equal(errorText(await run(["worker", "follow"])), `Error: Name the app item to follow, as your inbox lists it.\nNext: raft worker follow "${ITEM}"`);
+  assert.equal(errorText(await run(["worker", "follow"])), // The Next: line is not runnable on a real item: the form with placeholders, and the concrete form as an example only.
+    'Error: Name the app item to follow, as your inbox lists it.\nNext: raft worker follow "app:<app>/<ref>" (e.g. app:stamp/github/<owner>/<repo>#<number>)');
   const held = `${ITEM} is followed by w2 (#eng:#7): its notices go there.\nNext: if you need them, tell @tenny: raft worker report --kind needs_parent.`;
   assert.equal(errorText(await run(["worker", "follow", ITEM], () => refused(409, held))), `Error: ${held}`);
 });
@@ -580,4 +718,122 @@ test("start --also: sent (repeatable), part of the start's id, said back in the 
     + "Next: start it again without --also, and post there yourself.");
   const listed = await run(["worker", "list"], () => ok({ workers: [{ object: "#eng:bbbb2222", worker: "w1", doing: "idle", forMs: 60_000, also: ["#eng"] }] }));
   assert.equal(listed.stdout, "#eng:bbbb2222 (w1)  idle  for 1m  also posts in: #eng\n");
+});
+
+test("start --cwd: a relative path resolved against the caller's cwd and sent absolute, part of the start's id; the daemon's real path said back as the answer's last sentence; its refusal printed as it is; an older daemon that ignored it has its Worker stopped", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const started = await run(["worker", "start", "--target", "#eng:#7", "--cwd", "wt-migration"], (method, pathname, body) => {
+    sent.push(body as Record<string, unknown>);
+    return ok({ worker: "w1", object: "#eng:#7", cwd: "/home/alice/work/wt-migration" });
+  }, { stdin: BRIEF });
+  assert.equal(started.exitCode, 0, started.stderr);
+  assert.equal(sent[0]!.cwd, path.resolve("wt-migration"));
+  assert.equal(started.stdout, "#eng:#7 is with w1 now. Its messages go to w1, not to you, until w1 ends or you stop it. It starts in /home/alice/work/wt-migration.\n");
+  // Another --cwd is another start (the id); none sends no `cwd`.
+  await run(["worker", "start", "--target", "#eng:#7", "--cwd", "/srv/other"], (method, pathname, body) => { sent.push(body as Record<string, unknown>); return ok({ worker: "w1", object: "#eng:#7", cwd: "/srv/other" }); }, { stdin: BRIEF });
+  await run(["worker", "start", "--target", "#eng:#7"], (method, pathname, body) => { sent.push(body as Record<string, unknown>); return ok({ worker: "w1", object: "#eng:#7" }); }, { stdin: BRIEF });
+  assert.notEqual(sent[0]!.workerId, sent[1]!.workerId);
+  assert.notEqual(sent[1]!.workerId, sent[2]!.workerId);
+  assert.equal("cwd" in sent[2]!, false);
+  // Codex Auto: one more sentence, that it cannot commit there (Tenny, bc8430d7).
+  const codexAuto = await run(["worker", "start", "--target", "#eng:#7", "--cwd", "/srv/other"], () => ok({ worker: "w1", object: "#eng:#7", cwd: "/srv/other", cwdNoCommit: true }), { stdin: BRIEF });
+  assert.match(codexAuto.stdout, / It starts in \/srv\/other\. On this runtime it can change files there but cannot commit: commit what it delivers yourself\.\n$/u);
+  // Without a conversation: the same sentence, last.
+  const empty = await run(["worker", "start", "--cwd", "/srv/other"], () => ok({ worker: "w2", objects: [], cwd: "/srv/other" }), { stdin: BRIEF });
+  assert.match(empty.stdout, /: it works on the brief\. Hand it one with raft worker delegate w2 <conversation>\. It starts in \/srv\/other\.\n$/u);
+  // The daemon's refusal, as it is (the path is the daemon's, through its one-line writer).
+  const refusal = "No directory at /srv/gone. No Worker was started.\nNext: create it (for a git worktree: git worktree add), then run the command again.";
+  const missing = await run(["worker", "start", "--target", "#eng:#7", "--cwd", "/srv/gone"], () => refused(400, refusal), { stdin: BRIEF });
+  assert.equal(errorText(missing), `Error: ${refusal}`);
+  // An older daemon: its answer has no `cwd`, so the Worker it started in the wrong place is stopped.
+  const older = await run(["worker", "start", "--target", "#eng:#7", "--cwd", "/srv/other"], (method, pathname) => (pathname.endsWith("/stop")
+    ? ok({ worker: "w3", object: "#eng:#7", handedBack: 0, reads: [] })
+    : ok({ worker: "w3", object: "#eng:#7" })), { stdin: BRIEF });
+  assert.equal(older.exitCode, 1);
+  assert.deepEqual(older.requests.at(-1), { method: "POST", path: "/internal/agent-api/worker/stop", body: { to: "w3" } });
+  assert.equal(errorText(older), "Error: w3 was stopped and #eng:#7 is yours again: Raft on this Computer is too old for --cwd, so the Worker would have started in the wrong place.\n"
+    + "Next: start it again without --cwd and name the directory in the brief. An upgrade of Raft on this Computer, by its owner, lifts this limit.");
+  const olderEmpty = await run(["worker", "start", "--cwd", "/srv/other"], (method, pathname) => (pathname.endsWith("/stop") ? ok({ worker: "w4", objects: [], handedBack: 0, reads: [] }) : ok({ worker: "w4", objects: [] })), { stdin: BRIEF });
+  assert.match(errorText(olderEmpty), /^Error: w4 was stopped: Raft on this Computer is too old for --cwd/u);
+});
+
+test("start --name: checked and folded before anything is sent, part of the start's id; the answer names it after the id; an older daemon that ignored it: the Worker runs, and one line says so; the list row names it", async () => {
+  const sent: Array<Record<string, unknown>> = [];
+  const started = await run(["worker", "start", "--target", "#eng:#7", "--name", "Reviewer"], (method, pathname, body) => {
+    sent.push(body as Record<string, unknown>);
+    return ok({ worker: "w3", object: "#eng:#7", label: "reviewer" });
+  }, { stdin: BRIEF });
+  assert.equal(started.exitCode, 0, started.stderr);
+  assert.equal(sent[0]!.label, "reviewer");
+  assert.equal(started.stdout, "#eng:#7 is with w3 reviewer now. Its messages go to w3, not to you, until w3 ends or you stop it.\n");
+  await run(["worker", "start", "--target", "#eng:#7"], (method, pathname, body) => { sent.push(body as Record<string, unknown>); return ok({ worker: "w3", object: "#eng:#7" }); }, { stdin: BRIEF });
+  assert.notEqual(sent[0]!.workerId, sent[1]!.workerId);
+  assert.equal("label" in sent[1]!, false);
+  // Refused here, before anything is sent: Sage's texts.
+  for (const [given, text] of [
+    ["two words", "--name takes lower-case letters, digits, \".\", \"_\" and \"-\", starts with a letter or a digit, and is at most 24 characters. No Worker was started."],
+    ["W7", "--name cannot be \"all\" or \"parent\", and cannot look like a Worker's id (w3). No Worker was started."],
+    ["parent", "--name cannot be \"all\" or \"parent\", and cannot look like a Worker's id (w3). No Worker was started."],
+  ] as const) {
+    const refused = await run(["worker", "start", "--target", "#eng:#7", "--name", given], () => { throw new Error("sent"); }, { stdin: BRIEF });
+    assert.equal(errorText(refused), `Error: ${text}`, given);
+    assert.equal(refused.requests.length, 0, given);
+  }
+  // An older daemon: no `label` back; the Worker runs, by its id.
+  const older = await run(["worker", "start", "--target", "#eng:#7", "--name", "reviewer"], () => ok({ worker: "w3", object: "#eng:#7" }), { stdin: BRIEF });
+  assert.equal(older.exitCode, 0);
+  assert.equal(older.stdout, "#eng:#7 is with w3 now. Its messages go to w3, not to you, until w3 ends or you stop it.\nIt has no name: Raft on this Computer is too old for --name. Use its id, w3.\n");
+  // The list row: its name after its id.
+  const listed = await run(["worker", "list"], () => ok({ workers: [{ object: "#eng:#7", worker: "w3", label: "reviewer", doing: "running the tests", forMs: 60_000, rule: null, waitingFor: null, progress: null }] }));
+  assert.match(listed.stdout, /\(w3 reviewer\)/u);
+});
+
+test("stop, send and list name their value a conversation or a Worker, in help and in the refusal when it is missing", async () => {
+  for (const verb of ["stop", "send", "list"]) {
+    const help = (await run(["worker", verb, "--help"])).stdout.replace(/\s+/g, " ");
+    assert.match(help, /\[conversation or worker\]/, verb);
+    assert.match(help, /--target <conversation or worker> The same as the argument: a conversation \('#eng:#7'\) or a Worker \('w1'\)/, verb);
+    assert.doesNotMatch(help, /object/, verb);
+  }
+  for (const verb of ["stop", "send"]) {
+    const missing = await run(["worker", verb], never, { stdin: "x" });
+    assert.notEqual(missing.exitCode, 0, verb);
+    assert.match(errorText(missing), new RegExp(`Name the Worker's conversation or the Worker, e\\.g\\. raft worker ${verb} "#eng:#7"\\.`), verb);
+  }
+});
+
+test("start --no-output-after: sent as ms (off: 0); under 5m or not a duration refused before anything starts, with the start to run; an older daemon ignored it", async () => {
+  const starts: Array<Record<string, unknown>> = [];
+  const started = await run(["worker", "start", "--target", "#eng:#7", "--no-output-after", "45m"], (method, pathname, body) => {
+    starts.push(body as Record<string, unknown>);
+    return ok({ worker: "w1", object: "#eng:#7", noOutputAfterMs: 45 * 60_000 });
+  }, { stdin: BRIEF });
+  assert.equal(started.exitCode, 0, started.stderr);
+  assert.equal(starts[0]!.noOutputAfterMs, 45 * 60_000);
+  assert.equal(started.stdout, "#eng:#7 is with w1 now. Its messages go to w1, not to you, until w1 ends or you stop it.\n");
+  await run(["worker", "start", "--target", "#eng:#7", "--no-output-after", "off"], (method, pathname, body) => {
+    starts.push(body as Record<string, unknown>);
+    return ok({ worker: "w2", object: "#eng:#7", noOutputAfterMs: 0 });
+  }, { stdin: BRIEF });
+  assert.equal(starts[1]!.noOutputAfterMs, 0);
+  const short = await run(["worker", "start", "--target", "#eng:#7", "--expires-in", "4h", "--no-output-after", "3m"], never, { stdin: BRIEF });
+  assert.equal(short.exitCode, 1);
+  assert.deepEqual(short.requests, [], "nothing is asked or started");
+  assert.equal(errorText(short), [
+    "Error: --no-output-after \"3m\" is under the minimum, 5m. Give minutes or hours from 5m to 24h (e.g. 30m or 1h), or off for no notice.",
+    "Next: raft worker start --target \"#eng:#7\" --expires-in 4h --no-output-after 5m, with the brief again on stdin or --brief-file",
+  ].join("\n"));
+  const invalid = await run(["worker", "start", "--brief-file", "brief.md", "--no-output-after", "soon"], never);
+  assert.equal(errorText(invalid), [
+    "Error: --no-output-after \"soon\" is not a duration this command takes. Give minutes or hours from 5m to 24h (e.g. 30m or 1h), or off for no notice.",
+    "Next: raft worker start --brief-file \"brief.md\" --no-output-after 5m",
+  ].join("\n"));
+  // A daemon that does not say it back ignored it: the Worker runs, and the caller is told it will hear nothing.
+  const older = await run(["worker", "start", "--target", "#eng:#7", "--no-output-after", "30m"], () => ok({ worker: "w3", object: "#eng:#7" }), { stdin: BRIEF });
+  assert.equal(older.stdout, "#eng:#7 is with w3 now. Its messages go to w3, not to you, until w3 ends or you stop it.\nThis Computer's daemon is older and ignored --no-output-after: it will not tell you when this Worker goes without output. This Computer needs upgrading for that; until then check it with raft worker list.\n");
+});
+
+test("list --help says what output is, and that CPU is a share of one core", async () => {
+  const help = (await run(["worker", "list", "--help"])).stdout;
+  assert.ok(help.includes("\nOutput is what the daemon saw the Worker produce: a commit, a file change, a post, or a task status change. The Worker's own progress line does not count. CPU is a percentage of one core, so it can exceed 100%.\n"), JSON.stringify(help));
 });

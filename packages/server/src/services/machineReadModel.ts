@@ -1,5 +1,5 @@
 import { isDeviceClass, isHostProvider, normalizeOsId, normalizeOsIdLike, normalizeOsRelease, type MachineDiskStatus, type MachineMemoryStatus } from "@botiverse/raft-shared";
-import type { AgentOrchestrator } from "./agentOrchestrator";
+import type { AgentOrchestrator, MachineRuntimeFlagReader } from "./agentOrchestrator";
 import type {
   ComputerSourceFactProvenance,
 } from "./computerBroadcastPolicyService";
@@ -114,7 +114,18 @@ export async function buildMachineReadModel(
     AgentOrchestrator,
     "getMachineStatus" | "getMachineStatusVersion" | "getMachineDaemonVersion"
   > & Partial<Pick<AgentOrchestrator, "getMachineComputerVersion" | "getMachineComputerVersionFact" | "getMachineRuntimeVersions" | "getMachineDiskStatus" | "getMachineMemoryStatus" | "getMachineRuntimeDetection" | "resolveEffectiveMachineRuntimes">>,
-  opts?: { isComputer?: boolean; computerAttachedByCurrentUser?: boolean; agentCount?: number; viewerUserId?: string | null },
+  opts?: {
+    isComputer?: boolean;
+    computerAttachedByCurrentUser?: boolean;
+    agentCount?: number;
+    viewerUserId?: string | null;
+    /**
+     * Callers building many machines in one request pass one reader
+     * (createMachineRuntimeFlagReader) so each flag is evaluated once per
+     * request, not once per machine (#proj-deploy:#64). Omitted: a fresh one.
+     */
+    runtimeFlags?: MachineRuntimeFlagReader;
+  },
 ): Promise<MachineReadModel> {
   const liveDaemonVersion = agentOrchestrator.getMachineDaemonVersion(machine.id);
   // Optional-chained so a caller whose orchestrator predates this method
@@ -135,7 +146,7 @@ export async function buildMachineReadModel(
     ? agentOrchestrator.getMachineRuntimeVersions(machine.id)
     : Promise.resolve({});
   const effectiveRuntimesPromise = agentOrchestrator.resolveEffectiveMachineRuntimes
-    ? agentOrchestrator.resolveEffectiveMachineRuntimes(machine.serverId, machine.id, machine.runtimes)
+    ? agentOrchestrator.resolveEffectiveMachineRuntimes(machine.serverId, machine.id, machine.runtimes, opts?.runtimeFlags)
     : Promise.resolve(machine.runtimes ?? null);
   const runtimeDetectionPromise = agentOrchestrator.getMachineRuntimeDetection
     ? agentOrchestrator.getMachineRuntimeDetection(machine.id)

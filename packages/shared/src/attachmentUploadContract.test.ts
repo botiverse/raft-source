@@ -40,7 +40,7 @@ const readFixtureFile = (filename: string) => {
 };
 
 test("central OpenAPI registry keeps the attachment module additive, unmounted, and explicit by status", () => {
-  assert.deepEqual(Object.keys(openApiContractModules), ["attachmentUploads", "readState"]);
+  assert.deepEqual(Object.keys(openApiContractModules), ["attachmentUploads", "readState", "voiceDictation", "agentCodexRealtime"]);
   assert.equal(openApiContractModules.attachmentUploads.operations, attachmentUploadContract);
   assert.deepEqual(Object.keys(attachmentUploadContract), ["capabilities", "list", "create", "complete", "cancel", "status"]);
   const operations = Object.values(attachmentUploadContract);
@@ -76,10 +76,15 @@ test("central OpenAPI registry keeps the attachment module additive, unmounted, 
 
   const document = buildOpenApiDocument();
   for (const pathItem of Object.values(document.paths ?? {})) {
-    for (const method of ["get", "post", "delete"] as const) {
+    for (const method of ["get", "post", "patch", "delete"] as const) {
       const operation = pathItem[method];
       if (!operation) continue;
-      assert.deepEqual(operation.security, [{ bearerAuth: [], serverScope: [] }]);
+      const isServerScoped = JSON.stringify(operation.security) === JSON.stringify([{ bearerAuth: [], serverScope: [] }]);
+      const isUserScoped = JSON.stringify(operation.security) === JSON.stringify([{ bearerAuth: [] }, { bearerAuth: [], serverScope: [] }]);
+      assert.ok(
+        isServerScoped || isUserScoped,
+        `${operation.operationId} must require bearerAuth (server-scoped or user-scoped)`,
+      );
       assert.ok(operation.responses, `${operation.operationId} declares responses`);
       assert.equal("default" in operation.responses, false, `${operation.operationId} must not use a default response`);
     }

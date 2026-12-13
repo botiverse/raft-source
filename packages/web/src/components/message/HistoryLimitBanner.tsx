@@ -9,8 +9,8 @@ import Banner from "../ui/Banner";
 import { TextLink } from "@botiverse/raft-ui";
 
 /**
- * Plan message-history cutoff notice ("Message history is limited to N days on
- * the Free plan") with an Upgrade link to the upgrade dialog. Shared by the channel list and the
+ * Plan message-history cutoff notice ("The Free plan shows the last N days of
+ * messages") with an Upgrade link to the upgrade dialog. Shared by the channel list and the
  * thread panel: a thread whose replies all sit behind the cutoff must show this
  * notice, never "No replies yet" (task #14).
  */

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import type { ReactNode } from "react";
 import { isArtifactFramedKind, keepArtifactCommentPlace } from "@botiverse/raft-shared";
@@ -25,17 +25,20 @@ import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 import { useDraftHistory } from "./artifactDraftHistory";
 import type { DraftHistoryStep, DraftWrites } from "./artifactDraftHistory";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
+import { useSignedInPersonId } from "../../store/signedInPerson";
+import { syncArtifactReviewDraftsForItem } from "./artifactDraftsStore";
 
+import { ArtifactReviewContext as Context, useArtifactReview } from "./artifactReviewContextRef";
+
+export { useArtifactReview };
 export type { ArtifactDraftView, ArtifactReviewProblem, ArtifactReviewSelection, ArtifactReviewStatus } from "./artifactReviewShapes";
 
 /** A touch screen: in comment mode an HTML page's blocks are held to comment on them, never tapped (P112's `"hold"`). */
 export const TOUCH_QUERY = "(pointer: coarse)";
 
-const Context = createContext<ArtifactReviewState | null>(null);
-
-/** Comment mode of the Artifact open in the viewer; null where it is off (the flags) or there is no viewer. */
-export function useArtifactReview(): ArtifactReviewState | null {
-  return useContext(Context);
+/** Replays a captured review context value into a workspace tab slot without remounting or portaling. */
+export function ArtifactReviewContextReplay({ value, children }: { value: ArtifactReviewState | null; children: ReactNode }) {
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 
 export function ArtifactReviewProvider({ children }: { children: ReactNode }) {
@@ -117,6 +120,12 @@ function ReviewProvider({ enabled, children }: { enabled: boolean; children: Rea
   useLayoutEffect(() => {
     draftsRef.current = drafts;
   }, [drafts]);
+  const signedInUserId = useSignedInPersonId();
+  const artifactTitle = data.card.title;
+  useEffect(() => {
+    if (!draftsOffered || drafts === null) return;
+    syncArtifactReviewDraftsForItem(signedInUserId, id, artifactTitle, drafts);
+  }, [draftsOffered, drafts, signedInUserId, id, artifactTitle]);
 
   const selectionOpen = selection !== null;
   useLayoutEffect(() => {

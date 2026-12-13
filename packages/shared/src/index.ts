@@ -1,9 +1,8 @@
 import { APPSUMO_PLAN_LIMITS, type AppSumoEntitlement } from "./appsumoPlans";
-import { isSingleScriptHandle } from "./handleScript";
-import { NAME_REGEX } from "./nameRegex";
-import { handleConfusableKeys } from "./handleSkeleton";
 export { isSingleScriptHandle } from "./handleScript";
+export { MEDIA_CAPABILITIES_HEADER, SIGNED_THUMBNAILS_CAPABILITY } from "./mediaSignedUrl";
 export { confusableSkeleton, handleConfusableKeys, handlesAreConfusable, type HandleConfusableKeys } from "./handleSkeleton";
+export { NAME_REGEX } from "./nameRegex";
 export { AI_TRAINING_CRAWLERS, aiTrainingCrawlerRobotsLines } from "./aiTrainingCrawlers";
 export { APPSUMO_PLAN_LIMITS, isAppSumoTier } from "./appsumoPlans";
 export type { AppSumoTier, AppSumoEntitlement, AppSumoPlanLimits } from "./appsumoPlans";
@@ -40,6 +39,7 @@ export * from "./runtimeConfigPrimitives";
 export { STATIC_RUNTIME_MODEL_SOURCE_IDS, STATIC_RUNTIME_MODEL_SOURCE_VERIFICATION, hasStaticRuntimeModelSource, getStaticNonBuiltinModelLabel } from "./staticRuntimeModels";
 export * from "./runtimeConfigEngine";
 import type { AttentionHint } from "./attentionDependencyOracle";
+import type { OpenCardHint } from "./openCardHint";
 import type { AgentExternalSender, AgentSenderOriginWire } from "./agentMessageText";
 import type { ReadinessCode, RuntimeReadinessReport } from "./readiness";
 import type { EXTERNAL_AGENT_ACTIVITY_LEGACY_STATUS_VALUES, RaftAgentStatus } from "./agentStatusStandard";
@@ -82,6 +82,10 @@ export {
   MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT,
   MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS,
   MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT,
+  MAX_AGENT_MIGRATION_INCLUDED_LARGEST,
+  MAX_AGENT_MIGRATION_MEASURE_FILE_COUNT,
+  MAX_AGENT_MIGRATION_MEASURE_MS,
+  AGENT_MIGRATION_CHANGE_LOOKBACK_MINUTES,
   MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED,
   MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS,
   AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS,
@@ -93,8 +97,21 @@ export {
   AGENT_MIGRATION_SOURCE_DRAIN_WAITING_FOR,
   agentMigrationSourceDrainProgressReportSchema,
   normalizeAgentMigrationSourceDrainWaitingFor,
+  AGENT_MIGRATION_PRECOPY_ABANDONED_REASONS,
+  AGENT_MIGRATION_PRECOPY_SUMMARY_COUNT_KEYS,
+  agentMigrationPrecopyBeginSchema,
+  agentMigrationPrecopyEndSchema,
+  agentMigrationPrecopyTargetStagedSchema,
+  AGENT_MIGRATION_PRECOPY_TARGET_FAILURE_REASONS,
+  agentMigrationPrecopyTargetFailedSchema,
+  agentMigrationPrecopyRetransmitRequestSchema,
+  type AgentMigrationPrecopyRetransmitRequest,
+  type AgentMigrationPrecopyTargetFailureReason,
+  type AgentMigrationPrecopyAbandonedReason,
+  type AgentMigrationPrecopyEnd,
   agentMigrationSupportRefSchema,
   agentMigrationTransferSummarySchema,
+  agentMigrationMovedTotals,
   agentMigrationUpdatedPayloadSchema,
   AGENT_MIGRATION_TARGET_KINDS,
   AGENT_MIGRATION_HOSTED_SKIP_REASONS,
@@ -129,6 +146,35 @@ export {
   type AgentMigrationLogOutcome,
   type AgentMigrationLogResponse,
 } from "./agentMigrationLog";
+export {
+  AGENT_MIGRATION_TARGET_CAPABILITY_DETAILS,
+  AGENT_MIGRATION_TARGET_NOT_READY_DETAILS,
+  AGENT_MIGRATION_TARGET_REASON_CODES,
+  agentMigrationTargetEligibilitySchema,
+  agentMigrationTargetReasonOwnerSchema,
+  agentMigrationTargetReasonSchema,
+  agentMigrationTargetSchema,
+  agentMigrationTargetsResponseSchema,
+  agentMigrationTargetUsageSchema,
+  type AgentMigrationTarget,
+  type AgentMigrationTargetEligibility,
+  type AgentMigrationTargetUsage,
+  type AgentMigrationTargetReason,
+  type AgentMigrationTargetReasonCode,
+  type AgentMigrationTargetReasonOwner,
+  type AgentMigrationTargetsResponse,
+} from "./agentMigrationTargets";
+export {
+  AGENT_MIGRATION_TARGET_DISK_FULL,
+  AGENT_MIGRATION_TARGET_DISK_HEADROOM,
+  agentMigrationTargetDiskFullWireMessage,
+  agentMigrationTargetDiskHeadroomBytes,
+  formatAgentMigrationDiskBytes,
+  agentMigrationTargetDiskShortfall,
+  parseAgentMigrationTargetDiskShortfall,
+  type AgentMigrationTargetDisk,
+  type AgentMigrationTargetDiskShortfall,
+} from "./agentMigrationTargetDisk";
 export {
   AGENT_MIGRATION_TERMINAL_FAILURE_CODES,
   AGENT_MIGRATION_USER_ERROR_CODES,
@@ -194,15 +240,32 @@ export interface AgentThreadContextMessage {
   external_sender?: AgentExternalSender;
   /** IANA zone the human sender's browser reported (web sends); null otherwise. */
   sender_timezone?: string | null;
-  /** RFC 077: the personal assistant that sent this as its owner (the sender). */
-  delegated_by?: { name: string } | null;
+  /**
+   * `true` when `sender_name` is not a live account's own name: a deleted agent's (its handle may be another agent's
+   * now), a deleted or retired person's, a nameless person's stand-in, or the account could not be read. Such a name
+   * is text, never a handle: a reader prints `former agent` or `former member` in its place and no description.
+   * Absent otherwise, and from a Server older than the field.
+   */
+  sender_no_current_handle?: boolean;
+  /**
+   * RFC 077: the personal assistant that sent this as its owner (the sender). `no_current_handle: true` when that
+   * assistant is not a live account (deleted): its name is text, never a handle, and a reader prints
+   * `delegated_by=<unresolved>` for it. Absent otherwise, and from a Server older than the field.
+   */
+  delegated_by?: { name: string; no_current_handle?: boolean } | null;
   /** Raft voice calls: a voice call posted this in the sender agent's name; the voice model wrote it, not the agent. */
   posted_by?: "voice_call" | null;
+  /** When the author last edited the message (ISO); `edited=<UTC>` in the row's header. Absent when it was not edited. */
+  edited_at?: string;
+  /** When the message was deleted (ISO); `deleted=<UTC>` in the row's header, and `content` is the Server's placeholder sentence. Absent otherwise. */
+  deleted_at?: string;
   sender_type: AgentMessageSenderType;
   content: string;
   timestamp: string;
   seq?: number;
   external_message?: AgentVisibleExternalMessageProvenance;
+  /** A system row's text cut into Raft's segments and its quoted values (AgentMessage.system_parts). */
+  system_parts?: import("./agentText/systemParts").AgentSystemPart[];
 }
 
 export interface AgentThreadJoinContext {
@@ -231,8 +294,6 @@ export type AgentMessageSourceTask = {
   assignee_name: string | null;
   /** `true` when the assignee's name is not a live account's own name (a deleted or retired person's, a nameless person's stand-in, a deleted agent's): text, never a handle. Absent otherwise, and from a Server older than the field. */
   assignee_no_current_handle?: boolean;
-  /** Owner-messages only: when the task last changed status (its newest created / status_changed / reopened / closed event), ISO. */
-  status_changed_at?: string | null;
 };
 
 /**
@@ -277,8 +338,19 @@ export interface AgentMessage {
   external_sender?: AgentExternalSender;
   /** IANA zone the human sender's browser reported (web sends); null otherwise. */
   sender_timezone?: string | null;
-  /** RFC 077: the personal assistant that sent this as its owner (the sender). */
-  delegated_by?: { name: string } | null;
+  /**
+   * `true` when `sender_name` is not a live account's own name: a deleted agent's (its handle may be another agent's
+   * now), a deleted or retired person's, a nameless person's stand-in, or the account could not be read. Such a name
+   * is text, never a handle: a reader prints `former agent` or `former member` in its place and no description.
+   * Absent otherwise, and from a Server older than the field.
+   */
+  sender_no_current_handle?: boolean;
+  /**
+   * RFC 077: the personal assistant that sent this as its owner (the sender). `no_current_handle: true` when that
+   * assistant is not a live account (deleted): its name is text, never a handle, and a reader prints
+   * `delegated_by=<unresolved>` for it. Absent otherwise, and from a Server older than the field.
+   */
+  delegated_by?: { name: string; no_current_handle?: boolean } | null;
   /** Raft voice calls: a voice call posted this in the sender agent's name; the voice model wrote it, not the agent. */
   posted_by?: "voice_call" | null;
   /**
@@ -288,6 +360,45 @@ export interface AgentMessage {
    * Absent on every other message; older daemons ignore it.
    */
   message_card?: AgentMessageCardMarker | null;
+  /**
+   * A system message whose text holds values someone else wrote (a task's
+   * title, a reason, a Worker's note): the text cut into Raft's own segments
+   * and those values, in order (systemText.ts, agentText/systemParts.ts).
+   * `content` is still the whole string. In the frames writing a renderer
+   * prints Raft's sentence with a placeholder per value and each value as a
+   * `[raft value of=msg key=…]` frame under it. Absent on every other
+   * message, on a row written before the field, and from an older Server;
+   * older daemons ignore it and print `content`.
+   *
+   * Also on an event of a Raft system app (`third_party_event.system_app`)
+   * whose text the Server could rebuild with its marks: the event's text up
+   * to the end of its summary, every later line of it a flagged line of
+   * Raft's. A reader prints the event from them only under that marker
+   * (agentMessageText.ts formatAgentSystemAppEventLine).
+   */
+  system_parts?: import("./agentText/systemParts").AgentSystemPart[];
+  /**
+   * When the author last edited the message through message edit (ISO):
+   * renderers add `edited=<UTC>` to the header line. Absent when it was not
+   * edited, and from a Server older than the field; older daemons ignore it.
+   * A card's replacement is `message_card.updated_at`, never this.
+   */
+  edited_at?: string;
+  /**
+   * When the message was deleted (ISO): renderers add `deleted=<UTC>` to the
+   * header line (and leave `edited=` out). `content` is then the Server's
+   * placeholder sentence, never any version of the message's text. Absent
+   * otherwise; older daemons ignore it.
+   */
+  deleted_at?: string;
+  /**
+   * `true` on intrinsic system notices that carry no conversation text
+   * (`deliverSystemNoticeToAgent`: channel removal notice, joint departure
+   * notice, one-time OAuth client secret handoff, member onboarding brief).
+   * Reconnect revalidation keeps these without a `messages` row; anything
+   * quoting conversation text must never set this flag.
+   */
+  non_conversation_notice?: true;
   sender_type: AgentMessageSenderType;
   content: string;
   timestamp: string;
@@ -380,6 +491,13 @@ export interface AgentMessage {
    */
   attention_hint?: AttentionHint;
   /**
+   * Open-card hint (flag `open_card_hint_v0`, openCardHint.ts): the receiving
+   * agent's open question cards asked of this message's sender here. Printed
+   * as Raft's own lines under the message, never in its body. Additive: a
+   * Computer that does not know it ignores it.
+   */
+  open_card_hint?: OpenCardHint;
+  /**
    * Focus (`agent_focus_v0`): this conversation is in the receiving agent's
    * focus set. A Computer that handles it writes such a message into the
    * model in full (docs/contracts/agent-focus.md, "What the Computer does").
@@ -402,6 +520,8 @@ export interface AgentMessage {
   worker_handed?: WorkerHandedNote;
   /** Worker v1, set by the daemon only: a person's message a Worker took and ended without answering, handed back (formatWorkerUnansweredLine). */
   worker_unanswered?: { worker: string };
+  /** #37, set by the daemon only: its parent sent this one message to `count` Workers at once (`raft worker send --all / --to`); a notice above it says so (formatWorkerBroadcastLine). */
+  worker_broadcast?: { count: number };
   /**
    * Focus: this delivery made Raft focus its conversation by itself. Only on
    * a message that is also `focused`. Advisory (see AgentFocusChange). Older
@@ -514,6 +634,7 @@ export * from "./agentNameGenerator";
 export * from "./agentEnvVarPolicy";
 export * from "./actionCardSuggestedEnvVars";
 export * from "./agentTyping";
+export * from "./failedTurnNotice";
 export * from "./agentLoungeSlug";
 export * from "./appNameReservation";
 export * from "./agentModelLimits";
@@ -534,17 +655,18 @@ export * from "./prefetchRequest";
 export * from "./railTabOrder";
 export * from "./railPlaces";
 export * from "./railBrowserOwner";
-export * from "./assistantOtterShortcut";
 export * from "./composerSendKey";
 export * from "./shortcutOverrides";
 export * from "./channelPermissions";
 export * from "./channelAnnouncement";
+export * from "./deliveryHoldNotice";
 export * from "./raftPermalinks";
 export * from "./notificationDisplay";
 export * from "./notificationCopy";
 export * from "./raftRefs";
 export { raftMath } from "./markdownMath";
-export { drawnQuoteEnd } from "./markdownRanges";
+export { drawnQuoteEnd, markdownStructure, parseRaftMarkdown } from "./markdownRanges";
+export type { RaftMarkdownNode, RaftMarkdownRoot } from "./markdownRanges";
 export { markdownHeadings } from "./markdownOutline";
 export type { MarkdownHeading } from "./markdownOutline";
 export * from "./subConversation";
@@ -575,6 +697,7 @@ export * from "./typeGuards";
 export type { JsonValue } from "./jsonValue";
 export * from "./brandedIds";
 export * from "./actionCards";
+export * from "./externalAgentLoginHandoff";
 export * from "./actionCardAuthority";
 export * from "./actionCardSpec";
 export * from "./actionCardMessages";
@@ -588,10 +711,14 @@ export * from "./featureFlags";
 export * from "./quoteReply";
 export * from "./traceSampling";
 export * from "./featuresChanged";
+export * from "./machineScopeAttestation";
 export * from "./toAnswer";
 export * from "./computerSettings";
 export * from "./agentContextView";
 export * from "./agentSideAsk";
+export * from "./agentVoiceWorker";
+export * from "./agentCodexRealtime";
+export * from "./agentCodexRealtimeContract";
 export * from "./agentContextEntries";
 export * from "./agentContextViewStatus";
 export * from "./agentContextViewGrant";
@@ -611,16 +738,19 @@ export type {
 } from "./productEvents";
 export * from "./integrationServiceCatalog";
 export * from "./externalProjection";
+export * from "./externalMemberMentions";
+export * from "./externalProviderCapabilities";
 export * from "./slackBridgeDelivery";
 export * from "./slackBridgeProvisioning";
+export * from "./slackBridgeHealth";
+export * from "./imBridges";
+export * from "./feishuBridgeProvisioning";
 export * from "./agentApiContract";
 export * from "./actorResolveContract";
 export * from "./readStateContract";
 export { lazySchemaStats, warmContractSchemas } from "./lazySchema";
 export * from "./thirdPartyEventId";
 export * from "./agentApiRouteMeta";
-export * from "./assistantDelegationPolicy";
-export { ASSISTANT_OWNER_NOTES_MAX_LENGTH } from "./assistantOwnerNotes";
 export {
   FORWARD_TOO_MANY_MESSAGES_CODE,
   FORWARDED_BUNDLE_ATTACHMENT_KEYS,
@@ -638,12 +768,15 @@ export {
 } from "./messageForward";
 export * from "./agentApiDescription";
 export * from "./agentMessageText";
+export * from "./agentText/systemParts";
+export * from "./systemText";
 export * from "./messageContentBom";
 export * from "./agentReadPage";
 export * from "./agentOps/index";
 export * from "./refusal";
 export * from "./refusalCodes";
 export * from "./agentText/index";
+export { formatAgentInboxReadText } from "./agentInboxReadText";
 export * from "./agentApiRawClient";
 export * from "./agentApiClient";
 export * from "./agentApiMessageClient";
@@ -664,12 +797,17 @@ export * from "./agentInboxItemRow";
 export * from "./agentInboxWaiting";
 export * from "./attentionDependencyOracle";
 export * from "./channelMuteHint";
+export * from "./openCardHint";
 export * from "./runtimeProviderDisplay";
 export * from "./runtimeAccountUsage";
 export * from "./machineOperation";
 export * from "./agentVoiceCall";
 export * from "./voiceDictation";
+export * from "./voiceDictationContract";
+export * from "./voiceDictationDictionary";
+export * from "./voiceDictationPolicy";
 export * from "./voiceFeedback";
+export * from "./voiceStreamUrlSource";
 export * from "./runtimeAuth";
 export * from "./runtimeUpgrade";
 export * from "./runtimeInstall";
@@ -680,6 +818,7 @@ export * from "./runtimeModelCatalog";
 export * from "./externalAgentIntegration";
 export * from "./translationLanguages";
 export * from "./displayLocales";
+export { attachmentsOnlyPlaceholdersFor, bridgedTextBesideFiles, isAttachmentsOnlyPlaceholder, messageTextBesideAttachments } from "./attachmentsOnlyPlaceholder";
 export * from "./externalLinkSchemes";
 export * from "./linkRouter";
 export * from "./computerReleaseNotes";
@@ -711,8 +850,10 @@ export * from "./cliStableEntry";
 export * from "./procJobs";
 export * from "./procJobsSnapshot";
 export * from "./workersSnapshot";
+export * from "./agentMigrationWorkers";
 export * from "./workerEvents";
 export * from "./workerHoldings";
+export * from "./agentScreen";
 export * from "./computerChecks";
 export * from "./processStartTime";
 export * from "./capabilityInventories";
@@ -758,6 +899,18 @@ export interface ReminderJob {
   /** Non-null when this reminder auto-reschedules after fire. */
   recurrence: ReminderRecurrence | null;
 }
+
+/** #triage:#778: an accepted, unacknowledged fire re-sent in a reminder snapshot. */
+export interface ReminderUnseenFire {
+  /** The reminder at the fired revision (version = the fired revision, fireAt = its slot). */
+  job: ReminderJob;
+  /** ISO-8601 UTC: when the Server accepted the fire. */
+  firedAt: string;
+  catchup: boolean;
+}
+
+/** How far back a reminder snapshot re-sends unacknowledged fires (#triage:#778). */
+export const REMINDER_UNSEEN_FIRE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
  * Server-authoritative summary shape for humans / UI. The sidebar pending
@@ -1069,6 +1222,12 @@ export const DAEMON_CAPABILITY_RUNTIME_AUTH_GROK = "machine:runtime-auth:grok";
  * offers an upgrade instead.
  */
 export const DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE = "machine:runtime-auth:opencode";
+/**
+ * The daemon signs Meta Muse Code (`muse`) in and out from the web through
+ * OAR 0.147+ (`muse login` OAuth device code, `muse logout`, status via
+ * `$XDG_CONFIG_HOME/muse/auth.json` + `muse usage --json`).
+ */
+export const DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE = "machine:runtime-auth:muse";
 
 /**
  * The daemon also logs Antigravity out (OAR 0.98 agy ACP `logout`, confirmed
@@ -1086,6 +1245,16 @@ export const DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT = "machine:runtim
  * `computer_upgrade_required` instead of waiting.
  */
 export const DAEMON_CAPABILITY_RUNTIME_UPGRADE = "machine:runtime-upgrade";
+
+/**
+ * The daemon re-probes `runtime.installation()` after a failed, timed-out, or
+ * throwing upgrade and answers `kind: "broken"` (and rescans) when the runtime
+ * binary can no longer run (#18017). The server requires this alongside
+ * `DAEMON_CAPABILITY_RUNTIME_UPGRADE` before offering Upgrade so older
+ * Computers (which cannot detect a silently broken CLI) are refused with
+ * `computer_upgrade_required` instead.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK = "machine:runtime-upgrade-broken-check";
 
 /**
  * The daemon installs a runtime that is not on it when a person asks: it
@@ -1131,6 +1300,7 @@ const RUNTIME_AUTH_OPTIONAL_CAPABILITIES: ReadonlyArray<readonly [RuntimeAuthRun
   ["pi", DAEMON_CAPABILITY_RUNTIME_AUTH_PI],
   ["grok", DAEMON_CAPABILITY_RUNTIME_AUTH_GROK],
   ["opencode", DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE],
+  ["muse", DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE],
 ];
 const runtimeAuthRuntimeLists = new Map<string, readonly RuntimeAuthRuntime[]>();
 
@@ -1179,6 +1349,15 @@ export const SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1 = "machine:runtime
  * refuse the whole report.
  */
 export const SERVER_CAPABILITY_RUNTIME_UPGRADE_V1 = "machine:runtime-upgrade-v1";
+/**
+ * Upgrade on the web (server capability, on `machine:context.capabilities`):
+ * the server's `runtimeUpgradeResultSchema` reads `kind: "broken"` (a failed
+ * or timed-out updater left the runtime binary unable to run, so the web
+ * tells the person to reinstall it). Without this capability, the Computer
+ * downgrades `broken` to `failed` so an older server's strict schema does not
+ * reject it as an internal error.
+ */
+export const SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1 = "machine:runtime-upgrade-broken-v1";
 /**
  * Install on the web (server capability, on `machine:context.capabilities`):
  * the server's status report schema reads `installable` (the runtimes not on
@@ -1351,12 +1530,12 @@ export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE = "runtime-host:oar:ope
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32 = "runtime-host:oar:opencode:win32";
 /**
- * #oar-raft:#48, #oar-raft:#64 (daemon capability, on `ready.capabilities`):
- * this daemon's OAR host can run Pi through OAR's subprocess RPC runtime
- * (`projectTrusted: false`). Advertised on Linux, macOS, and Windows outside
- * SEA and packaged Electron builds where Pi's `rpc-entry` resolves. The server
- * asks for the OAR host for Pi only with this and its `agent_runtime_oar_pi`
- * flag on, so older Computers keep the legacy driver.
+ * #proj-runtime:#124, #oar-raft:#48 (daemon capability, on `ready.capabilities`):
+ * this daemon's OAR host runs the external `pi` CLI (`@earendil-works/pi-coding-agent`,
+ * `execution: "subprocess"`, `projectTrusted: false`) on Linux, macOS, and Windows
+ * including SEA and packaged Electron builds. The server routes `runtime = "pi"`
+ * to the OAR host whenever the Computer advertises this capability (while
+ * `pi-sdk` and `builtin` continue on their in-process legacy drivers).
  */
 export const DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI = "runtime-host:oar:pi";
 /**
@@ -1478,6 +1657,16 @@ export const DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1 = "agent:runtime-config-ser
  * with full access.
  */
 export const DAEMON_CAPABILITY_CODEX_ACCESS_V1 = "codex-access:v1";
+
+/**
+ * #oar-raft:#82 (daemon capability, on `ready.capabilities`): the daemon reads
+ * `runtimeConfig.context` and writes it as the Bottega agent's
+ * `defaults.context`. An older daemon drops the field when it reads the
+ * config, and the agent runs at bottega's default size without saying so; the
+ * Server refuses saving a new or changed size for an agent on a Computer that
+ * does not advertise this (bottegaContextGate.ts).
+ */
+export const DAEMON_CAPABILITY_BOTTEGA_CONTEXT_V1 = "bottega-context:v1";
 
 /**
  * #proj-runtime:#124 (daemon capability, on `ready.capabilities`): the daemon
@@ -1613,6 +1802,23 @@ export const SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1 = "migration:skip
 export const SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1 = "migration:ignore-lines-not-applied-v1";
 /**
  * Server capability (on `machine:context.capabilities`): the server accepts
+ * `transferSummary.includedLargest` (shared agentMigration.ts) in a migration
+ * control manifest and names those paths in the completed receipt. A Computer
+ * includes that field only when the Server advertises this; an older
+ * Server's strict summary schema would reject the manifest.
+ */
+export const SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1 = "migration:included-largest-v1";
+/**
+ * Server capability (on `machine:context.capabilities`): the server accepts
+ * the Phase 0 measures `transferSummary.changeMeasure`, `classBytes` and
+ * `hashMeasure` (shared agentMigration.ts, #wg-agent-migration:#32) in a
+ * migration control manifest. A Computer measures and includes them only
+ * when the Server advertises this (and the target accepts them); an older
+ * Server's strict summary schema would reject the manifest.
+ */
+export const SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1 = "migration:phase0-measure-v1";
+/**
+ * Server capability (on `machine:context.capabilities`): the server accepts
  * `userIgnoreAdditions` (the receipt, ./agentMigrationUserIgnore) in a migration
  * source-progress report. A Computer includes it only when the Server
  * advertises this; an older Server's strict report schema would reject it.
@@ -1628,12 +1834,33 @@ export const SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1 = "migration:use
  */
 export const SERVER_CAPABILITY_MIGRATION_SOURCE_DRAIN_PROGRESS_V1 = "migration:source-drain-progress-v1";
 /**
+ * Server capability (on `machine:context.capabilities`): the server has the
+ * two-pass move's routes (#wg-agent-migration:#32 §C): /resumable/precopy/begin
+ * and /end, pass 1's own chunk set (/resumable/precopy/stream-chunks/:i,
+ * /precopy/chunks/:i/receipt, /precopy/control, /precopy/upload-complete,
+ * target /precopy/chunks and /precopy/target-staged), and a pass-2 control
+ * manifest's `precopy.controlSha256`. Always advertised, like every server
+ * capability (the context is sent before any per-server read): whether a move
+ * is two pass is decided at its start by agent_migration_precopy_v0 and both
+ * Computers' capabilities, and said in the lease's `precopy`.
+ */
+export const SERVER_CAPABILITY_MIGRATION_PRECOPY_V1 = "migration:precopy-v1";
+/**
  * task #1268: HTTP response header on the daemon WebSocket upgrade (101) carrying
  * the server's machine-context capabilities, space-separated. The daemon reads it
  * before its first `ready` (the `machine:context` frame arrives after `open`);
  * `machine:context.capabilities` stays authoritative and corrects a mismatch.
  */
 export const RAFT_SERVER_CAPABILITIES_HEADER = "raft-server-capabilities";
+/**
+ * task #432: HTTP request header on the daemon WebSocket upgrade
+ * (`/daemon/connect`) carrying the Computer's version, sent by Computer
+ * >= 1.54.0 when the daemon runs under a Computer (absent for a standalone
+ * daemon). The `ready` frame stays authoritative; the header only lets the
+ * Server judge the version before the connection is accepted. Older Servers
+ * ignore it.
+ */
+export const RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER = "Raft-Computer-Version";
 /**
  * task #1268: runtime detection state carried on `ready`. `pending` = detection
  * runs after this ready and the message carries NO inventory fields; `complete`
@@ -2028,6 +2255,8 @@ export type AgentWakeRefusedReason =
   | "terminal_failure_needs_manual"
   /** RFC 071 outbox: the daemon's outcome storage is blocked until acknowledgements drain. */
   | "terminal_failure_outcome_storage_blocked"
+  /** The agent is actively migrating off this Computer (`agentMovingAwayFrom`); source-machine wakes are refused until the move finishes. Older daemons log it as unknown. */
+  | "agent_migrating"
   | "agent_not_found"
   | "machine_mismatch"
   | "server_error";
@@ -2048,6 +2277,42 @@ export type AgentStartOpenTaskStatus = "todo" | "in_progress";
 export interface AgentStartOpenTasks {
   tasks: Array<{ ref: string; title: string; status: AgentStartOpenTaskStatus }>;
   more: number;
+}
+
+/**
+ * #proj-runtime:#128: live Raft workbench snapshot sent on `agent:start` so a
+ * recycled session's `<active-state>` block names the agent's current assigned
+ * open tasks, unanswered action cards, and upcoming reminders (due within 24h
+ * or overdue) without spending a round of status-checking tool calls.
+ * Additive and optional: older daemons ignore it; older servers omit it.
+ * Text fields are unsanitized on the wire and folded/masked/quoted by the
+ * daemon where rendered.
+ */
+export interface AgentStartActiveWorkbenchActionCard {
+  shortId: string;
+  type: string;
+  conversation: string | null;
+  waitsOn?: string;
+  createdAt: string;
+}
+
+export interface AgentStartActiveWorkbenchReminder {
+  shortId: string;
+  summary: string;
+  fireAt: string;
+  overdue?: boolean;
+}
+
+export interface AgentStartActiveWorkbench {
+  tasks?: AgentStartOpenTasks;
+  actionCards?: {
+    items: AgentStartActiveWorkbenchActionCard[];
+    hasMore: boolean;
+  };
+  reminders?: {
+    items: AgentStartActiveWorkbenchReminder[];
+    hasMore: boolean;
+  };
 }
 
 export type ServerToMachineMessage =
@@ -2085,7 +2350,7 @@ export type ServerToMachineMessage =
    *  - `humanStart`: an explicit human start (RFC 071 §5 E3). The daemon's
    *    local refusal of automatic starts does not apply to it.
    */
-  | { type: "agent:start"; agentId: string; config: AgentConfig; wakeMessage?: AgentMessage; wakeMessageTransient?: boolean; resumeMessages?: AgentMessage[]; unreadSummary?: Record<string, number>; resumePrompt?: string; launchId?: string; startDispatchId?: string; traceparent?: string; catchupBatchId?: string; breakerGeneration?: number; takeoverEpoch?: number; humanStart?: boolean; /** Additive (task #365): the connection the server claimed this automatic start against; the daemon refuses it on any other connection. */ connectionEpochId?: string; /** Additive (reconciler step 11): the server's revision of `config`; an `agent:config` at or below it is stale. Absent on older servers. */ configRevision?: number; /** Additive: the open tasks the agent holds, sent only on a start that resumes its session with no wake message and no resume prompt, so the daemon's resume input does not tell an agent with unfinished work to stop. Older daemons ignore it; absent = today's behaviour. */ openTasks?: AgentStartOpenTasks; /** Additive: a Worker's untaken end reports (workerEvents.ts AgentStartWorkerEndReport), only to a daemon with DAEMON_CAPABILITY_WORKER_END_REPORT. */ workerEndReports?: import("./workerEvents").AgentStartWorkerEndReport[] }
+  | { type: "agent:start"; agentId: string; config: AgentConfig; wakeMessage?: AgentMessage; wakeMessageTransient?: boolean; resumeMessages?: AgentMessage[]; unreadSummary?: Record<string, number>; resumePrompt?: string; launchId?: string; startDispatchId?: string; traceparent?: string; catchupBatchId?: string; breakerGeneration?: number; takeoverEpoch?: number; humanStart?: boolean; /** Additive (task #365): the connection the server claimed this automatic start against; the daemon refuses it on any other connection. */ connectionEpochId?: string; /** Additive (reconciler step 11): the server's revision of `config`; an `agent:config` at or below it is stale. Absent on older servers. */ configRevision?: number; /** Additive: the open tasks the agent holds, sent only on a start that resumes its session with no wake message and no resume prompt, so the daemon's resume input does not tell an agent with unfinished work to stop. Older daemons ignore it; absent = today's behaviour. */ openTasks?: AgentStartOpenTasks; /** Additive (#proj-runtime:#128): live Raft workbench index (assigned open tasks, unanswered action cards, upcoming/overdue reminders) for the recycle screen's `<active-state>` block. Older daemons ignore it. */ activeWorkbench?: AgentStartActiveWorkbench; /** Additive: a Worker's untaken end reports (workerEvents.ts AgentStartWorkerEndReport), only to a daemon with DAEMON_CAPABILITY_WORKER_END_REPORT. */ workerEndReports?: import("./workerEvents").AgentStartWorkerEndReport[] }
   /**
    * Reconciler step 11 (`DAEMON_CAPABILITY_AGENT_CONFIG_PUSH`): the agent's
    * current config, for a daemon that runs or starts it. `revision` grows
@@ -2113,8 +2378,16 @@ export type ServerToMachineMessage =
   | { type: "agent:interrupt-turn"; agentId: string; requestId: string }
   /** #wg-runtime-form:#22: what the agent is doing now, or one question to a read-only fork of its session (DAEMON_CAPABILITY_AGENT_SIDE_ASK). */
   | import("./agentSideAsk").AgentSideAskRequest
+  /** #proj-raft-computer:#180: a voice call's thread to the agent's voice Worker, and its end (DAEMON_CAPABILITY_AGENT_VOICE_WORKER). */
+  | import("./agentVoiceWorker").AgentVoiceWorkerStartRequest
+  | import("./agentVoiceWorker").AgentVoiceWorkerEndRequest
+  /** #oar-raft:#97: experimental Codex Realtime WebRTC voice call start/stop (DAEMON_CAPABILITY_CODEX_REALTIME_VOICE). */
+  | import("./agentCodexRealtime").AgentCodexRealtimeStartRequest
+  | import("./agentCodexRealtime").AgentCodexRealtimeStopRequest
   /** #proj-runtime:#41: stop one running sub-agent, by its `SubagentLineage.taskId` (DAEMON_CAPABILITY_INTERRUPT_SUBAGENT). */
   | { type: "agent:interrupt-subagent"; agentId: string; requestId: string; subagentTaskId: string }
+  /** #proj-runtime:#139: start a fresh retry turn after a failed turn notice (DAEMON_CAPABILITY_FAILED_TURN_NOTICE). */
+  | import("./failedTurnNotice").AgentRetryTurnFrame
   /**
    * A person stops one `raft proc` job from the Computer page
    * (DAEMON_CAPABILITY_PROC_STOP; docs/contracts/proc-jobs.md). The job is
@@ -2183,7 +2456,19 @@ export type ServerToMachineMessage =
   | { type: "computer:checks:refresh" }
   | { type: "agent:reset-workspace"; agentId: string }
   | { type: "agent:deliver"; agentId: string; message: AgentMessage; seq: number; traceparent?: string; deliveryId?: string; transient?: boolean; mentionDelivery?: MentionDeliveryIdentitySnapshot }
-  | { type: "agent:inbox:purge"; agentId: string; channelIds: string[]; reason?: string }
+  | {
+    type: "agent:inbox:purge";
+    agentId: string;
+    /** Always an array (may be empty when purging/updating by message id) for backward compatibility with older daemons. */
+    channelIds: string[];
+    /** Drop specific held/pending messages before release (e.g. deleted). Server-to-machine only. */
+    messageIds?: string[];
+    /** Replace specific held/pending messages in place with their current edited text before release. Server-to-machine only. */
+    messageUpdates?: AgentInboxMessageUpdate[];
+    /** ISO deletion timestamp for scrubbing matching deleted entries inside held `thread_join_context`. */
+    deletedAt?: string;
+    reason?: string;
+  }
   | { type: "agent:workspace:list"; agentId: string; dirPath?: string; includeHidden?: boolean }
   | { type: "agent:workspace:read"; agentId: string; path: string; requestId: string }
   | { type: "agent:skills:list"; agentId: string; runtime?: string; requestId?: string }
@@ -2222,8 +2507,11 @@ export type ServerToMachineMessage =
   /**
    * `requestId` (server 2026-11+): echoed on the result, so an answer meets its own request.
    * `refresh`: a person asked; the daemon skips its cached answer (daemons before it always scan).
+   * `agentIds` (2026-12, #wg-agent-migration:#41): only these agents' workspaces
+   * are measured (a migration precheck); the answer has the same shape. Daemons
+   * before it ignore it and answer every workspace.
    */
-  | { type: "machine:workspace:scan"; requestId?: string; refresh?: boolean }
+  | { type: "machine:workspace:scan"; requestId?: string; refresh?: boolean; agentIds?: string[] }
   | { type: "machine:workspace:delete"; directoryName: string }
   /**
    * `force`: bypass the daemon's model-list cache (a form's refresh action).
@@ -2443,6 +2731,19 @@ export type ServerToMachineMessage =
        */
       targetAcceptsIgnoreLinesNotApplied?: boolean;
       /**
+       * Source lease only: the target Computer accepts `includedLargest` in
+       * the transfer summary (AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY).
+       * Absent or false: the source sends the summary without it.
+       */
+      targetAcceptsIncludedLargest?: boolean;
+      /**
+       * Source lease only: the target Computer accepts the Phase 0 measures
+       * (`changeMeasure`, `classBytes`, `hashMeasure`) in the transfer summary
+       * (AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY). Absent or false:
+       * the source neither measures nor sends them.
+       */
+      targetAcceptsPhase0Measure?: boolean;
+      /**
        * Source lease only (Computer 1.0.63+, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY):
        * paths the user picked to leave behind. Read it with
        * readAgentMigrationUserIgnoreAdditions; a malformed value fails the migration.
@@ -2456,6 +2757,40 @@ export type ServerToMachineMessage =
        * stop at once (as before).
        */
       sourceDrainUntil?: string;
+      /**
+       * Both leases (#wg-agent-migration:#32 §C, two-pass move): this migration
+       * copies the workspace once while the agent runs. Sent only to a Computer
+       * that advertises its role's precopy capability
+       * (AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY / AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY).
+       * `deadlineAt`: the end of the pass-1 budget (ISO); `endedAt`: set once
+       * the source reported /resumable/precopy/end (the source drains next,
+       * until `sourceDrainUntil`). Absent: a single-pass move, as before.
+       */
+      precopy?: { deadlineAt: string; endedAt?: string };
+      /**
+       * Source lease only (#wg-agent-migration:#30): the target Computer's latest
+       * disk report when the lease was sent. After its early size walk the source
+       * fails the move with MIGRATION_TARGET_DISK_FULL, before it stops the agent,
+       * when the workspace plus the headroom does not fit
+       * (agentMigrationTargetDiskShortfall). Absent: not checked.
+       */
+      targetDisk?: import("./agentMigrationTargetDisk").AgentMigrationTargetDisk;
+      /**
+       * Both leases (#wg-agent-migration:#35, AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY):
+       * this transport generation's bundle is encrypted. The target makes a key
+       * pair and posts its public key (`/resumable/target-key`); the source
+       * waits for it before it stops the agent, seals every chunk and sends an
+       * `encryption` block. Absent (an older Server, the flag off, a hosted
+       * target, or an end without the capability): plaintext, as before.
+       */
+      bundleEncryption?: { scheme: typeof import("./agentMigrationResumable").AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME };
+      /**
+       * Both leases: whether the other Computer advertises
+       * AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY. Only for error text and
+       * counts ("the other Computer needs an update"); a daemon never decides
+       * to encrypt or not from it.
+       */
+      peerAcceptsBundleEncryption?: boolean;
     }
   | { type: "agent:runtime_profile:migration"; agentId: string; migrationKey: string; message: string; launchId?: string; traceparent?: string }
   | {
@@ -2480,7 +2815,19 @@ export type ServerToMachineMessage =
    * fire, a reminder moved to the Reminder App), the items stay.
    */
   | { type: "reminder.cancel"; agentId: string; reminderId: string; version: number; canceled?: true }
-  | { type: "reminder.snapshot"; agentId: string; reminders: ReminderJob[] }
+  | {
+      type: "reminder.snapshot";
+      agentId: string;
+      reminders: ReminderJob[];
+      /**
+       * #triage:#778: fires the Server accepted that the agent has not
+       * acknowledged (newest per reminder, last REMINDER_UNSEEN_FIRE_WINDOW_MS).
+       * A Computer without them locally (the agent moved here, or its local
+       * copy is gone) presents them without a new fire request. Optional:
+       * an older Computer ignores the field.
+       */
+      unseenFires?: ReminderUnseenFire[];
+    }
   | ComputerBoundDueReceiptMessage
   /**
    * Server→Computer app config transport (task #204). Typed envelope only —
@@ -2500,6 +2847,8 @@ export type ServerToMachineMessage =
   | import("./featuresChanged").ServerFeaturesChangedMachineMessage
   /** The answer to `server:features:request`: see `./featuresChanged`. Additive. */
   | import("./featuresChanged").ServerFeaturesMessage
+  /** The answer to `machine:scope_attestation:request`: see `./machineScopeAttestation`. Additive. */
+  | import("./machineScopeAttestation").MachineScopeAttestationResultMessage
   /** View Context: restore one message's model context; answered by a result POST, not a frame. See `./agentContextView`. Additive. */
   | import("./agentContextView").AgentContextViewRequestMessage
   /** Agents searching a context: answered by a result POST like a view. See `./agentContextEntries`. Additive. */
@@ -3253,6 +3602,26 @@ export function isAgentDeliveryRejectedReason(value: unknown): value is AgentDel
 }
 
 /**
+ * A delivery hold beginning (or naming another cause: `held`, with the hold
+ * as shown then) or ending (`released`), as the server writes it into the
+ * agent's activity log (docs/contracts/agent-delivery-hold.md, "Activity
+ * log"). Rides a `system` trajectory entry.
+ */
+export type DeliveryHoldLogEvent =
+  | { state: "held"; hold: DeliveryHoldActivityDiagnostic }
+  | { state: "released" };
+
+/** Read a stored `deliveryHold` of a log entry; null when it is not one (the entry's own words are shown). */
+export function readDeliveryHoldLogEvent(value: unknown): DeliveryHoldLogEvent | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (record.state === "released") return { state: "released" };
+  if (record.state !== "held") return null;
+  const hold = parseDeliveryHoldActivityDiagnostic(record.hold);
+  return hold ? { state: "held", hold } : null;
+}
+
+/**
  * Whether two holds are the same state (absent equals absent): reason,
  * detail, end, and a provider limit's model, window and reset. `since` is not compared: the same rejection recorded again
  * moves it without changing what holds the agent, and is no news.
@@ -3506,8 +3875,11 @@ export interface LegacyCredentialExposureReport {
  * C10): the session no longer fits the model, so a new one starts.
  * `runtime_host_migration` (#oar-raft:#10): the agent's runtime moved to
  * another host whose store cannot read the session (Cursor: a Cursor CLI
- * session on the Cursor SDK, or the reverse), so a new one starts. Older
- * servers read no reason.
+ * session on the Cursor SDK, or the reverse), so a new one starts.
+ * `session_in_use` (#proj-raft-computer:#151): the stored Codex thread remained
+ * locked by another writer (for example, the user's local Codex app or CLI)
+ * across backoff retries, so Raft detached the agent onto a fresh session and
+ * left that thread untouched. Older servers read no reason.
  */
 export type AgentSessionInvalidateReason =
   | "missing"
@@ -3515,7 +3887,8 @@ export type AgentSessionInvalidateReason =
   | "repeated_early_crash"
   | "input_too_large"
   | "compaction_failed"
-  | "runtime_host_migration";
+  | "runtime_host_migration"
+  | "session_in_use";
 
 export type MachineToServerMessage =
   /**
@@ -3600,15 +3973,23 @@ export type MachineToServerMessage =
   | { type: "agent:interrupt-turn:result"; agentId: string; requestId: string; outcome: AgentTurnInterruptOutcome; toolName?: string; stuckForMs?: number }
   /** #wg-runtime-form:#22: the answer to `agent:side-ask`. */
   | import("./agentSideAsk").AgentSideAskResult
+  /** #proj-raft-computer:#180: the answer to `agent:voice-worker:start`. */
+  | import("./agentVoiceWorker").AgentVoiceWorkerStartResult
+  /** #oar-raft:#97: experimental Codex Realtime WebRTC voice call start answer and live events. */
+  | import("./agentCodexRealtime").AgentCodexRealtimeStartResult
+  | import("./agentCodexRealtime").AgentCodexRealtimeEventMessage
   /** #proj-runtime:#41: the answer to `agent:interrupt-subagent`. */
   | { type: "agent:interrupt-subagent:result"; agentId: string; requestId: string; outcome: AgentSubagentInterruptOutcome }
   /** The answer to `machine:proc_job:stop`. */
   | { type: "machine:proc_job:stop:result"; requestId: string; agentId: string; name: string; outcome: ProcJobStopOutcome }
   /** The answer to `agent:worker:stop`. */
   | { type: "agent:worker:stop:result"; requestId: string; agentId: string; worker: string; outcome: import("./workersSnapshot").WorkerStopOutcome }
-  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic; deliveryHold?: DeliveryHoldActivityDiagnostic; /** Additive (#proj-runtime:#108): a wait the owner is told about (AgentWaitNoticeDiagnostic); older servers ignore it. */ waitNotice?: AgentWaitNoticeDiagnostic; /** Additive: the session's reported live service tier (e.g. `default`, `priority`, `fast`); older servers ignore it. */ serviceTier?: string }
+  | { type: "agent:activity"; agentId: string; activity?: string; activityKind?: AgentActivityKind; detail: string; detailKind?: AgentActivityDetailKind; entries?: DaemonTrajectoryEntry[]; launchId?: string; daemonInstanceId?: string; probeId?: string; clientSeq?: number; producerFactId?: string; observedAtMs?: number; isHeartbeat?: boolean; runtimeError?: RuntimeErrorActivityDiagnostic; deliveryConsumption?: DeliveryConsumptionActivityDiagnostic; spawnFailure?: SpawnFailureActivityDiagnostic; providerRequest?: import("./providerRequestActivity").ProviderRequestActivity; toolStuck?: ToolStuckActivityDiagnostic; credentialHold?: CredentialHoldActivityDiagnostic; deliveryHold?: DeliveryHoldActivityDiagnostic; /** Additive (#proj-runtime:#108): a wait the owner is told about (AgentWaitNoticeDiagnostic); older servers ignore it. */ waitNotice?: AgentWaitNoticeDiagnostic; /** Additive: the session's reported live service tier (e.g. `default`, `priority`, `fast`); older servers ignore it. */ serviceTier?: string; /** Additive (#raft-feature-flag:#41): the session's reported live applied reasoning effort (e.g. `medium`, `high`); older servers ignore it. */ appliedReasoningEffort?: string }
   /** Agent typing line: see `./agentTyping` (`AgentSendIntentFrame`). */
   | import("./agentTyping").AgentSendIntentFrame
+  /** Failed turn notice (#proj-runtime:#139): see `./failedTurnNotice` (`AgentTurnFailedFrame`, `AgentRetryTurnStartedFrame`). */
+  | import("./failedTurnNotice").AgentTurnFailedFrame
+  | import("./failedTurnNotice").AgentRetryTurnStartedFrame
   | { type: "agent:session"; agentId: string; sessionId: string; launchId?: string }
   | { type: "agent:session:invalidate"; agentId: string; sessionId: string; launchId?: string; reason: AgentSessionInvalidateReason }
   | { type: "agent:runtime_profile"; agentId: string; facts: AgentRuntimeProfileReport; launchId?: string; traceparent?: string; source?: RuntimeProfileReportSource }
@@ -3758,6 +4139,7 @@ export type MachineToServerMessage =
    * the terminal-failure breaker uses.
    */
   | { type: "agent:process_exited"; agentId: string; daemonInstanceId: string; processInstanceId: string; spawnLaunchId: string | null; launchId: string; clientSeq: number; code: number | null; signal: string | null; /** RFC 071 outbox: `breakerGeneration` of `launchId`'s agent:start, when it had one. */ generation?: number }
+  | { type: "agent:inbox:previews_shown"; agentId: string; messageIds: string[] }
   | { type: "agent:deliver:ack"; agentId: string; seq: number; traceparent?: string; deliveryId?: string; mentionDelivery?: MentionDeliveryIdentitySnapshot }
   /**
    * Message bodies the daemon itself put in front of the model (startup
@@ -4021,6 +4403,14 @@ export type MachineToServerMessage =
    */
   | { type: "agent:worker:events"; frame: import("./workerEvents").WorkerEventsFrame }
   /**
+   * An agent's latest screen (docs/contracts/agent-screen.md): a Bottega
+   * agent's windows, each with its lines, within AGENT_SCREEN_MAX_BYTES,
+   * the latest of a burst only, at most one per agent every 10 s. Sent only
+   * to a server with SERVER_CAPABILITY_AGENT_SCREEN_V2 and only while
+   * `AgentConfig.bottegaScreen` is on; never logged or traced (only its size).
+   */
+  | import("./agentScreen").AgentScreenMachineMessage
+  /**
    * "On this computer" checks (docs/contracts/computer-checks.md): one
    * round, only the checks this server enabled (`computer:checks:config`),
    * the owner's local switch applied. Sent only after a refresh from a
@@ -4052,6 +4442,8 @@ export type MachineToServerMessage =
   | { type: "app_config.snapshot.request"; agentId: string }
   /** Ask for the Server's current flag-derived agent config fields: see `./featuresChanged`. */
   | import("./featuresChanged").ServerFeaturesRequestMessage
+  /** A scope attestation over the socket, after ready only: see `./machineScopeAttestation`. Additive. */
+  | import("./machineScopeAttestation").MachineScopeAttestationRequestMessage
   /** View Context: whether a context view is possible for one agent on this Computer. See `./agentContextView`. Additive. */
   | import("./agentContextView").AgentContextViewAvailabilityMessage
   | { type: "ping" }
@@ -4119,6 +4511,9 @@ export type RuntimeId =
   | "qwen"
   | "qoder"
   | "dsh"
+  | "bottega"
+  | "muse"
+  | "devin"
   | "external";
 
 /**
@@ -4255,7 +4650,30 @@ export type CodexRuntimeConfig = RuntimeConfigBase & {
   codexAccess?: CodexAccess;
 };
 
-export type ProviderlessRuntimeId = Exclude<RuntimeId, "builtin" | "claude" | "pi" | "pi-sdk" | "codex">; // Providerless in v1.
+/**
+ * Bottega on OAR (#oar-raft:#79) takes the Built-in runtime's provider
+ * configuration: a preset provider and its key, or a gateway (base URL and
+ * key). The daemon hands it to bottega in a per-agent BOTTEGA_HOME and the
+ * child's environment only (agentHost/bottegaProviderHome.ts). Absent: an
+ * agent saved before bottega took one; bottega then reads its keys from the
+ * computer's own bottega configuration, as it did.
+ *
+ * `apiKey` is a plaintext persisted field, as on Built-in.
+ */
+export type BottegaRuntimeProviderConfig = Exclude<BuiltInRuntimeProviderConfig, { kind: "connection" }>;
+
+export type BottegaRuntimeConfig = RuntimeConfigBase & {
+  runtime: "bottega";
+  provider?: BottegaRuntimeProviderConfig;
+  command?: never;
+  /**
+   * The context size in tokens the agent works within (bottega
+   * `defaults.context`; isBottegaContext). Absent leaves it to bottega.
+   */
+  context?: number;
+};
+
+export type ProviderlessRuntimeId = Exclude<RuntimeId, "builtin" | "claude" | "pi" | "pi-sdk" | "codex" | "bottega">; // Providerless in v1.
 
 export type ProviderlessRuntimeConfig = RuntimeConfigBase & {
   runtime: ProviderlessRuntimeId;
@@ -4268,6 +4686,7 @@ export type RuntimeConfig = // Persisted source of truth; validate before derivi
   | ClaudeRuntimeConfig
   | PiRuntimeConfig
   | CodexRuntimeConfig
+  | BottegaRuntimeConfig
   | ProviderlessRuntimeConfig;
 
 export interface AgentConfig {
@@ -4508,6 +4927,22 @@ export interface AgentConfig {
    */
   silentTurnEnd?: boolean;
   /**
+   * Server-evaluated `transient_failure_auto_rewake` feature flag (#triage:#744).
+   * When true, both daemon hosts schedule at most one automatic re-wake with
+   * backoff after a turn fails on a live session with zero output and zero tool
+   * calls due to a strictly transient provider error. Absent or false means off;
+   * older servers never send it and older daemons ignore it. Read live without
+   * restarting the session.
+   */
+  transientFailureAutoRewake?: boolean;
+  /**
+   * Server-evaluated `failed_turn_notice` feature flag (#proj-runtime:#139).
+   * When true (and the Computer advertised `DAEMON_CAPABILITY_FAILED_TURN_NOTICE`),
+   * the daemon reports unrecovered failed turns via `agent:turn_failed` and
+   * handles `agent:retry_turn`. Read live without restarting the session.
+   */
+  failedTurnNotice?: boolean;
+  /**
    * Server-evaluated `wake_recycle_warm` feature flag (#proj-runtime:#54,
    * RFC 070 §6.5). When true, a session whose last model request carried more
    * than 250k tokens of context, on a model whose window is at least 400k, is
@@ -4629,12 +5064,29 @@ export interface AgentConfig {
    */
   heldCutPreviewUnseen?: boolean;
   /**
+   * Server-evaluated `open_tool_cap_v1` flag (#proj-raft-computer:#183): a
+   * turn whose open tool call has been silent for 3 hours while messages wait
+   * is stopped (the turn, not the session), once, and the agent's next turn
+   * says so. Read at each health check, so a change never restarts a
+   * session. Absent or false means off: an open tool holds the turn as
+   * before; older servers never send it and older daemons ignore it.
+   */
+  openToolCap?: boolean;
+  /**
    * Server-evaluated `worker_v1` flag: the daemon may start Workers (long-
    * running runtime processes a parent agent delegates one conversation to,
    * on its Computer). Off or absent: it refuses to start one. Older servers
    * never send it and older daemons ignore it.
    */
   workerV1?: boolean;
+  /**
+   * Server-evaluated `agent_runtime_oar_bottega` flag, for the agent page's
+   * Screen view (docs/contracts/agent-screen.md): the daemon sends a Bottega
+   * agent's screen (`agent:screen`) only while it is on. Read at each send,
+   * so a change never restarts a session. Older servers never send it and
+   * older daemons ignore it.
+   */
+  bottegaScreen?: boolean;
   /**
    * Worker v1 step 2, per (Server, Computer): the runtimes other than the
    * agent's own that its Workers here may run on (`WorkerRuntimesFeature`,
@@ -4960,6 +5412,7 @@ export const VALID_ACTIVITIES = new Set<AgentActivityKind>(AGENT_ACTIVITIES);
 // Runtime catalog (RuntimeInfo, RUNTIMES, display names, external runtime): its own
 // dependency-light module so SDK bundles can render runtime labels without this index.
 export * from "./runtimeCatalog";
+export { RUNTIME_INSTALL_COMMANDS } from "./runtimeInstallCommands";
 export * from "./runtimeSupportMatrix";
 
 // ── Agent Trajectory ──
@@ -5152,7 +5605,10 @@ export type TrajectoryEntry =
   // (send / claim / reminder / profile update, etc.). This is not a live-status
   // subtitle, and it must not carry agent-facing recovery instructions.
   | ({ kind: "slock_action"; title: string; text: string } & TrajectoryProducerLineage)
-  | ({ kind: "system"; title: string; text: string } & TrajectoryProducerLineage & SubagentLineage)
+  // `deliveryHold`: the server's row for a delivery hold beginning or ending
+  // (DeliveryHoldLogEvent); title and text are its English words for a reader
+  // that does not know the field.
+  | ({ kind: "system"; title: string; text: string; deliveryHold?: DeliveryHoldLogEvent } & TrajectoryProducerLineage & SubagentLineage)
   | ({ kind: "compaction_started" } & TrajectoryProducerLineage)
   | ({ kind: "compaction_finished" } & TrajectoryProducerLineage)
   | ({
@@ -5347,7 +5803,11 @@ export type ServerRuntimeCatalogForm =
    * Retired 2026-11-18: those routes answer 410 `runtime_form_v1_retired`.
    */
   | { kind: "v1"; schemaVersion: string }
-  /** The current v2 form: `.../runtime-forms/v2/:runtimeId`. */
+  /**
+   * The runtime-form endpoints (`.../runtime-forms/v2/:runtimeId`), serving v3
+   * to clients advertising `runtime_form.v3`. Requests omitting `runtime_form.v3`
+   * were retired 2026-12-02 and answer 410 `runtime_form_v2_retired`.
+   */
   | { kind: "v2" };
 
 export interface ServerRuntimeCatalog {
@@ -5896,6 +6356,7 @@ export * from "./taskCreateStatus";
 export * from "./taskStatusReason";
 export * from "./taskAssignReason";
 export * from "./taskAssignmentNotice";
+export * from "./taskAmendNotice";
 export * from "./taskWaitingOnYou";
 export const isTaskStatus = (s: string): s is TaskStatus =>
   (TASK_STATUSES as readonly string[]).includes(s);
@@ -5926,6 +6387,14 @@ export interface TaskInfo {
   sourceMessageId?: string | null;
   /** Task v2: messages in the task's own conversation thread (0 when none). */
   conversationReplyCount?: number;
+  /**
+   * Tasks board pages only (GET /api/tasks/server with `limit` set; never on
+   * a read without `limit`, nor on the legacy full list): the reader's unread in the task's conversation, by
+   * Activity's rule (chat messages from others after the reader's read cursor;
+   * lifecycle lines never count). Present only while the reader actively
+   * follows it (not unfollowed, not marked Done); 0 = read.
+   */
+  conversationUnreadCount?: number;
   /**
    * Task v2: true when the conversation is the thread of a hidden task anchor
    * (created as a task v2 task, or backfilled); false
@@ -6593,184 +7062,25 @@ export const DOWNGRADE_GRACE_PERIOD_DAYS = 7;
  */
 export const ALL_CHANNEL_TEAM_THRESHOLD = 3;
 
-// ── Name Validation ──
+// ── Name Validation (re-exported from ./handleValidation so cold-boot consumers
+// don't eagerly pull handleSkeleton.ts / confusables.ts into startup bundles) ──
 
-export { NAME_REGEX };
-export const NAME_MIN_LENGTH = 1;
-export const NAME_MAX_LENGTH = 32;
-/**
- * Who may not take a reserved handle: `everyone` (people and agents) or
- * `people` only.
- */
-export type ReservedHandleScope = "everyone" | "people";
-
-/**
- * Handles no NEW or RENAMED person or agent may take (an existing account
- * keeps its handle), compared by confusable key A (handleSkeleton.ts), so
- * `Adrnin` and `r00t` are refused as `admin` and `root` are. One list for
- * people and agents (#wg-rbac:#137 rule 2):
- * - everyone: mention keywords (`@all`, `@here`, ...), `dm:@reminders`, and
- *   platform names (`raft`, `system`, `official`, `staff`, `slack`, `external`).
- * - people only: role names. A person's handle is global and shown without
- *   context, so `@admin` reads as this server's administrator; an agent's is
- *   chosen in its server and shown with its kind and owner, so `security`
- *   describes its job.
- */
-export const RESERVED_HANDLES: Readonly<Record<string, ReservedHandleScope>> = {
-  all: "everyone",
-  human: "everyone",
-  humans: "everyone",
-  agent: "everyone",
-  agents: "everyone",
-  here: "everyone",
-  idle: "everyone",
-  busy: "everyone",
-  system: "everyone",
-  // `dm:@reminders` names each agent's private reminder conversation.
-  reminders: "everyone",
-  raft: "everyone",
-  official: "everyone",
-  staff: "everyone",
-  slack: "everyone",
-  external: "everyone",
-  admin: "people",
-  administrator: "people",
-  owner: "people",
-  root: "people",
-  support: "people",
-  security: "people",
-  moderator: "people",
-};
-
-/** Whose handle is being chosen: a person's (users.name) or an agent's (agents.name). */
-export type HandlePrincipal = "person" | "agent";
-
-let reservedHandleKeys: Map<string, ReservedHandleScope> | null = null;
-
-/**
- * True when a person (or an agent) may not choose this handle: it imitates a
- * reserved name in that principal's scope. Compared by key A, and by key B
- * lowercased (skeleton first, then case), so a capital I standing in for l
- * (`officiaI`, `SIack`) is caught as well; a reserved name has no case of its
- * own, so the I/L false positive key B avoids between two handles does not
- * apply here.
- */
-export function isReservedHandle(name: string, principal: HandlePrincipal): boolean {
-  reservedHandleKeys ??= new Map(
-    Object.entries(RESERVED_HANDLES).map(([reserved, scope]) => [handleConfusableKeys(reserved).a, scope]),
-  );
-  const keys = handleConfusableKeys(name);
-  const scopes = [reservedHandleKeys.get(keys.a), reservedHandleKeys.get(keys.b.toLowerCase())];
-  return scopes.some((scope) => scope === "everyone" || (scope === "people" && principal === "person"));
-}
-
-/** Validate a name and return an error message, or null if valid.
- *  Pass `minLength` to override the default minimum (e.g. 5 for user/server names). */
-/**
- * Why a name is invalid, as data rather than an English sentence.
- *
- * `validateName` interpolates a label into an English frame, so a UI that
- * localizes only the label produces a MIXED-LANGUAGE string ("频道名称 is
- * required") -- worse than leaving it English. Localized surfaces take the
- * reason and format the whole sentence from their own catalog.
- */
-export type NameValidationReason =
-  | { code: "required" }
-  | { code: "tooShort"; minLength: number }
-  | { code: "tooLong"; maxLength: number }
-  | { code: "pattern" }
-  /** Letters from more than one script (UTS #39 Highly Restrictive); only handles are checked, see validateHandleReason. */
-  | { code: "mixedScript" }
-  /** A reserved handle or one confusable with it (isReservedHandle); `handle` is the name as given, lowercased. */
-  | { code: "reserved"; handle: string }
-  /**
-   * Confusable with an existing handle in scope (handleSkeleton.ts): only the
-   * server can tell. Says nothing about which handle, so it reveals no account
-   * the chooser cannot see.
-   */
-  | { code: "confusable" };
-
-export function validateNameReason(
-  name: string,
-  minLength = NAME_MIN_LENGTH,
-): NameValidationReason | null {
-  const trimmed = name.trim();
-  if (trimmed.length === 0) return { code: "required" };
-  if (trimmed.length < minLength) return { code: "tooShort", minLength };
-  if (trimmed.length > NAME_MAX_LENGTH) return { code: "tooLong", maxLength: NAME_MAX_LENGTH };
-  if (!NAME_REGEX.test(trimmed)) return { code: "pattern" };
-  return null;
-}
-
-/** The English sentence for a name-validation reason, for server responses. */
-function nameReasonSentence(reason: NameValidationReason, label: string): string {
-  switch (reason.code) {
-    case "required":
-      return `${label} is required`;
-    case "tooShort":
-      return `${label} must be at least ${reason.minLength} characters`;
-    case "tooLong":
-      return `${label} must be at most ${reason.maxLength} characters`;
-    case "pattern":
-      return `${label} must start with a letter and can only contain letters, numbers, hyphens, and underscores`;
-    case "mixedScript":
-      return `${label} must use letters from one script only (Latin may be combined with Chinese, Japanese or Korean)`;
-    case "reserved":
-      return `${label} @${reason.handle} is reserved. Choose another name.`;
-    case "confusable":
-      return `${label} is too similar to an existing name. Choose another name.`;
-  }
-}
-
-/**
- * English-sentence form, for server responses and unmigrated callers. Built on
- * validateNameReason so the two can never disagree about what is valid.
- */
-export function validateName(name: string, label = "Name", minLength = NAME_MIN_LENGTH): string | null {
-  const reason = validateNameReason(name, minLength);
-  return reason ? nameReasonSentence(reason, label) : null;
-}
-
-/**
- * A NEW or RENAMED human or agent handle (users.name, agents.name): the name
- * rules plus one script per handle (handleScript.ts, UTS #39 Highly
- * Restrictive), so `@оwner` with a Cyrillic о cannot be registered beside
- * `@owner`. Channel and other names keep validateNameReason. Existing handles
- * are never rechecked: call this only where a handle is chosen.
- */
-export function validateHandleReason(
-  name: string,
-  minLength = NAME_MIN_LENGTH,
-): NameValidationReason | null {
-  const reason = validateNameReason(name, minLength);
-  if (reason) return reason;
-  if (!isSingleScriptHandle(name.trim())) return { code: "mixedScript" };
-  return null;
-}
-
-/** English-sentence form of validateHandleReason, for server responses. */
-export function validateHandle(name: string, label = "Name", minLength = NAME_MIN_LENGTH): string | null {
-  const reason = validateHandleReason(name, minLength);
-  return reason ? nameReasonSentence(reason, label) : null;
-}
-
-/** English sentence for a reason, e.g. a server-side confusable refusal. */
-export function nameValidationSentence(reason: NameValidationReason, label = "Name"): string {
-  return nameReasonSentence(reason, label);
-}
-
-export function validateAgentNameReason(name: string): NameValidationReason | null {
-  if (name.trim().length === 0) return { code: "required" };
-  if (isReservedHandle(name, "agent")) {
-    return { code: "reserved", handle: name.trim().replace(/^@/, "").toLowerCase() };
-  }
-  return validateHandleReason(name);
-}
-
-export function validateAgentName(name: string, label = "Agent name"): string | null {
-  const reason = validateAgentNameReason(name);
-  return reason ? nameReasonSentence(reason, label) : null;
-}
+export {
+  NAME_MIN_LENGTH,
+  NAME_MAX_LENGTH,
+  RESERVED_HANDLES,
+  isReservedHandle,
+  validateNameReason,
+  validateName,
+  validateHandleReason,
+  validateHandle,
+  nameValidationSentence,
+  validateAgentNameReason,
+  validateAgentName,
+  type ReservedHandleScope,
+  type HandlePrincipal,
+  type NameValidationReason,
+} from "./handleValidation";
 
 // ── Announcements ──
 
@@ -6837,6 +7147,20 @@ export function isDaemonOutdated(version: string | null | undefined, latestVersi
 
 // ── Computer Version ──
 
+import { compareComputerVersions, isComputerSemver, normalizeComputerReleaseVersion } from "./computerSemver";
+export { compareComputerVersions, isComputerSemver, normalizeComputerReleaseVersion };
+export {
+  STATIC_COMPUTER_FEATURE_FLOORS,
+  computerUpgradeTargetReachesMin,
+  computerVersionBelowMin,
+  isComputerFeatureTooOldKind,
+  staticComputerFeatureRequirementForAgent,
+  staticComputerModelOptionMinVersion,
+  type ComputerFeatureTooOldKind,
+  type StaticComputerFeatureGap,
+  type StaticComputerFeatureRequirement,
+} from "./computerFeatureFloor";
+
 /** Check if a managed-Computer (`@botiverse/raft-computer`) version is below
  *  the latest known. Same semantics as `isDaemonOutdated` (and the menu-bar
  *  app's `semverGreater` — Yingjun guardian note: don't fork "what counts as
@@ -6845,48 +7169,6 @@ export function isDaemonOutdated(version: string | null | undefined, latestVersi
  *  unparseable inputs (prefer-miss-over-mis-trigger). */
 export function isComputerOutdated(version: string | null | undefined, latestVersion: string | null | undefined): boolean {
   return isDaemonOutdated(version, latestVersion);
-}
-
-/** Full SemVer 2.0.0 (prerelease and build metadata allowed, no leading zeros
- *  in numeric parts). The form the server's upgrade policy accepts for a
- *  Computer's reported version and a published release; staging / rc / branch
- *  builds report prerelease versions such as `1.0.41-staging.<ts>.sha.<sha>`. */
-const COMPUTER_SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
-
-export function isComputerSemver(value: string): boolean {
-  if (!COMPUTER_SEMVER.test(value)) return false;
-  const pre = value.split("+", 1)[0]!.split("-").slice(1).join("-");
-  return !pre.split(".").some((part) => /^0\d+$/.test(part));
-}
-
-/** SemVer precedence of two Computer versions (-1 / 0 / 1); build metadata is
- *  ignored and a prerelease sorts below its release. The server's upgrade
- *  policy uses this for `already_current`; the web uses it for "is a newer
- *  version available". Both inputs must pass `isComputerSemver`. */
-export function compareComputerVersions(left: string, right: string): number {
-  const parse = (value: string) => {
-    const withoutBuild = value.split("+", 1)[0]!;
-    const separator = withoutBuild.indexOf("-");
-    return {
-      core: (separator < 0 ? withoutBuild : withoutBuild.slice(0, separator)).split(".").map(BigInt),
-      pre: separator < 0 ? null : withoutBuild.slice(separator + 1).split("."),
-    };
-  };
-  const a = parse(left), b = parse(right);
-  for (let i = 0; i < 3; i++) {
-    if (a.core[i] !== b.core[i]) return a.core[i]! < b.core[i]! ? -1 : 1;
-  }
-  if (a.pre === null || b.pre === null) return a.pre === b.pre ? 0 : a.pre === null ? 1 : -1;
-  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
-    const x = a.pre[i], y = b.pre[i];
-    if (x === y) continue;
-    if (x === undefined || y === undefined) return x === undefined ? -1 : 1;
-    const nx = /^\d+$/.test(x), ny = /^\d+$/.test(y);
-    if (nx && ny) return BigInt(x) < BigInt(y) ? -1 : 1;
-    if (nx !== ny) return nx ? -1 : 1;
-    return x < y ? -1 : 1;
-  }
-  return 0;
 }
 
 /** null when the version is unknown; otherwise whether the web may drive an
@@ -7081,7 +7363,15 @@ export function isValidMachineDiskStatus(value: unknown): value is MachineDiskSt
     && availableBytes >= 0 && totalBytes > 0 && availableBytes <= totalBytes;
 }
 
-/** Latest memory report of a connected machine; same shape and rules as the disk report. */
+/**
+ * Latest memory report of a connected machine; same shape and rules as the
+ * disk report. One contract on every platform: availableBytes is the memory
+ * a new process can get without the OS swapping or entering memory pressure.
+ * Linux: MemAvailable bounded by the Computer's cgroup limits. Windows:
+ * os.freemem() (ullAvailPhys). macOS: total - (app [anonymous - purgeable] +
+ * wired + compressed) from vm_stat, the figure Activity Monitor uses; not
+ * free pages, which leave out reclaimable file cache.
+ */
 export type MachineMemoryStatus = MachineDiskStatus;
 
 export function isValidMachineMemoryStatus(value: unknown): value is MachineMemoryStatus {
@@ -7369,6 +7659,7 @@ export function accountNeedsIdentitySetup(user: {
 export * from "./inboxScopeReadFrontier";
 export * from "./activityUnreadPredicate";
 export * from "./activityRowPosition";
+export * from "./inboxRowsPull";
 
 export * from "./channelConversionState";
 export * from "./providerRequestActivity";
@@ -7376,6 +7667,7 @@ export * from "./providerRequestActivity";
 export * from "./appWhenToUse";
 export * from "./appProfile";
 export * from "./appReleaseNotes";
+export * from "./agentStateHistory";
 
 export * from "./raftbenchContract";
 
@@ -7393,7 +7685,7 @@ export {
   parseArtifactExcerptBlocks,
 } from "./artifactExcerptBlocks";
 export type { ArtifactExcerptBlock, ArtifactExcerptListItem, ArtifactExcerptSpan } from "./artifactExcerptBlocks";
-export { ARTIFACT_CHECKED_KINDS, ARTIFACT_DRAFT_MAX_PER_ARTIFACT, ARTIFACT_DRAFT_TTL_DAYS, ARTIFACT_DRAFT_WARN_AFTER_DAYS, ARTIFACT_EXCERPT_MAX_CHARS, ARTIFACT_FRAMED_KINDS, ARTIFACT_INLINE_IMAGE_TYPES, ARTIFACT_PAGE_ANCHOR_MAX_LABEL, ARTIFACT_PAGE_ANCHOR_MAX_QUOTE, ARTIFACT_PAGE_ANCHOR_NAME, ARTIFACT_PAGE_DRAFT_MAX, ARTIFACT_PAGE_TEXT_UNSEEN, asArtifactCommentDraftId, asArtifactCommentId, asArtifactId, asArtifactReviewId, isArtifactCheckedKind, isArtifactFramedKind, isArtifactPageText } from "./workspaceArtifacts";
+export { ARTIFACT_CHECKED_KINDS, ARTIFACT_DRAFT_MAX_PER_ARTIFACT, ARTIFACT_DRAFT_TTL_DAYS, ARTIFACT_DRAFT_WARN_AFTER_DAYS, ARTIFACT_EXCERPT_MAX_CHARS, ARTIFACT_FRAMED_KINDS, ARTIFACT_INLINE_IMAGE_TYPES, ARTIFACT_PAGE_ANCHOR_MAX_LABEL, ARTIFACT_PAGE_ANCHOR_MAX_QUOTE, ARTIFACT_PAGE_ANCHOR_NAME, ARTIFACT_PAGE_DRAFT_MAX, ARTIFACT_PAGE_TEXT_UNSEEN, ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX, asArtifactCommentDraftId, asArtifactCommentId, asArtifactId, asArtifactReviewId, isArtifactCheckedKind, isArtifactFramedKind, isArtifactPageText } from "./workspaceArtifacts";
 export { ARTIFACT_COMMENT_PLACE_LIMITS, artifactCommentPagePath, artifactCommentPlaceHash, artifactCommentPlaceText, keepArtifactCommentPlace, readArtifactCommentPlace } from "./artifactCommentPlace";
 export { ARTIFACT_ANCHOR_CONTEXT_LIMITS, artifactAnchorContextSchema, artifactAnchorJsonBytes, cleanArtifactAnchorContextText, fitArtifactAnchorContext, keepArtifactAnchorContext } from "./artifactAnchorContext";
 export { ARTIFACT_LEGACY_HOSTS, ARTIFACT_LINK_FIXED_HOSTS, artifactLinkId, artifactPagePath, isArtifactName, parseArtifactId, parseArtifactRef, parseLegacyArtifactLink, type ParseArtifactRefOptions, type ParsedArtifactRef, type ParsedLegacyArtifactLink } from "./artifactRef";
@@ -7418,6 +7710,10 @@ export {
   messageIdOfReactionNoticeObjectRef,
   REACTION_NOTICE_WITHDRAWN_SENTENCE,
   reactionNoticeOfAppEvent,
+  reactionNoticeReactor,
+  isUnnamedReactionNoticeReactor,
+  REACTION_NOTICE_UNNAMED_AGENT,
+  REACTION_NOTICE_UNNAMED_PERSON,
   reactionAgentNoticeSchema,
   reactionNoticeExcerpt,
   reactionNoticeInboxTarget,
@@ -7497,8 +7793,6 @@ export type {
   ArtifactSettled,
   ArtifactVersionSummary,
   ArtifactViewerData,
-  ArtifactReadAsUser,
-  ArtifactReadAsUserFile,
   ArtifactReviewSubmitInput,
   ArtifactWebConversationArtifacts,
   ArtifactWillNotify,
@@ -7548,10 +7842,19 @@ export type {
   ArtifactWebLinks,
   ArtifactWebMentionCandidates,
   ArtifactWebResponses,
+  ArtifactReviewDraftSummary,
   ArtifactWebReview,
   ArtifactWebReviewDrafts,
+  ArtifactWebReviewDraftSummaries,
   ArtifactWebReviewDraftSaved,
+  ArtifactAgentFollower,
+  ArtifactWebAgentFollowerRemoved,
+  ArtifactWebAgentFollowerRestoreInput,
+  ArtifactWebAgentFollowerRestored,
+  ArtifactWebAgentFollowers,
   ArtifactWebResolveInput,
+  ArtifactWebSettleInput,
+  ArtifactWebSettleOpenComments,
   ArtifactWebSettlement,
   ArtifactWebThreadResolution,
   ArtifactWebImported,
@@ -7636,6 +7939,7 @@ export {
   JOINT_INVITES_CHANGED_EVENT,
   LIST_CHANGED_EVENTS,
   PERMISSION_UPDATES_CHANGED_EVENT,
+  RAIL_PLACE_APPS_CHANGED_EVENT,
   SEAT_JOIN_BLOCKS_CHANGED_EVENT,
 } from "./listChangedEvents";
 export type { ListChangedEvent, ListChangedEventName } from "./listChangedEvents";
@@ -7673,6 +7977,8 @@ export { MARKETPLACE_INSTALL_BUCKET_LABELS, MARKETPLACE_INSTALL_BUCKETS, marketp
 export type { MarketplaceInstallBadge, MarketplaceInstallBucket } from "./marketplaceInstalls";
 export { MARKETPLACE_LISTING_SORTS, MARKETPLACE_LISTING_TYPES, MARKETPLACE_LISTINGS_DEFAULT_LIMIT, MARKETPLACE_LISTINGS_ERROR_CODES, MARKETPLACE_LISTINGS_MAX_LIMIT, MARKETPLACE_LISTINGS_QUERY_MAX_CHARS } from "./marketplaceListingsContract";
 export type { MarketplaceAppListing, MarketplaceCursor, MarketplaceListing, MarketplaceListingId, MarketplaceListingSort, MarketplaceListingsErrorCode, MarketplaceListingsQuery, MarketplaceListingsResponse, MarketplaceListingType, MarketplaceMcpListing } from "./marketplaceListingsContract";
+export { INSTALLED_APP_CARD_BUTTON_MODES, INSTALLED_APP_CARD_BUTTON_STATES, INSTALLED_APP_LINK_PREVIEW_CHOICES } from "./installedAppDetailContract";
+export type { InstalledAppCardButtonsMode, InstalledAppCardButtonsState, InstalledAppDetailResponse, InstalledAppLinkPreviewChoice } from "./installedAppDetailContract";
 export * from "./channelSideLayout";
 export * from "./syncChanges";
 
@@ -7706,3 +8012,25 @@ export {
   type DescriptionLinkSubject,
   type DescriptionLinkWriter,
 } from "./descriptionLinkWarnings";
+import type { AgentInboxMessageUpdate } from "./agentInboxMessageMutations";
+export {
+  AGENT_INBOX_REVALIDATE_MAX_ITEMS,
+  DELETED_HELD_MESSAGE_PLACEHOLDER,
+  UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+  agentMessageReferencesMessageId,
+  applyInboxMessageMutation,
+  collectHeldInboxMessageRefs,
+  isNonConversationSystemNotice,
+  normalizeAgentInboxPurgeFilter,
+  type AgentInboxMessageUpdate,
+  type AgentInboxPurgeFilter,
+  type AgentInboxRevalidateItem,
+  type AgentInboxRevalidateItemKind,
+  type AgentInboxRevalidateRequest,
+  type AgentInboxRevalidateResponse,
+  type InboxMessageMutationOutcome,
+  type NormalizedAgentInboxPurgeFilter,
+} from "./agentInboxMessageMutations";
+export { AGENT_UPLOAD_INDEX_FILE, AGENT_UPLOAD_INDEX_MAX_BYTES, AGENT_UPLOAD_INDEX_MAX_ENTRIES, AGENT_UPLOAD_INDEX_VERSION, parseAgentUploadIndexEntry, type AgentUploadIndexEntry } from "./agentUploadIndex";
+export { MESSAGE_SYNC_TRIGGERS, normalizeMessageSyncTrigger, type MessageSyncTrigger, type RecordedMessageSyncTrigger } from "./messageSyncTrigger";
+export { HEARTBEAT_SCOPES_MAX_IDS, HEARTBEAT_SCOPES_SET_EVENT, parseHeartbeatScopeChannelIds, type HeartbeatPayload, type HeartbeatScopesPayload } from "./heartbeatScopes";

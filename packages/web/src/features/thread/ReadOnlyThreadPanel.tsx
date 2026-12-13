@@ -16,6 +16,7 @@ import MessageTimeline from "../../components/message/MessageTimeline";
 import type { MessageTimelineLeadingRow, MessageTimelineSource } from "../../components/message/MessageTimeline";
 import type { ReadOnlyThreadData, ThreadPanelProps } from "./threadPanelTypes";
 import { THREAD_HEADER_CONTAINER_CLASS_NAME, THREAD_HEADER_SUBTITLE_CLASS_NAME, THREAD_MOBILE_BACK_PROPS, THREAD_PANEL_PARENT_CLASS_NAME } from "./threadPanelChrome";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 // The read-only panel is framed with the same rui parts and the same surface,
 // chrome-layer and content-layer classes as AuthenticatedThreadPanel below
@@ -103,7 +104,7 @@ export function ReadOnlyThreadPanel({
               </PanelTitle>
               {readOnlyParentChannelName ? (
                 <PanelMeta render={<p />} className={THREAD_HEADER_SUBTITLE_CLASS_NAME}>
-                  {formatMessage({ id: "message.threadPanel.channelContext" }, { name: readOnlyParentChannelName })}
+                  {formatMessage({ id: "message.threadPanel.channelContext" }, { channel: channelDisplayName({ id: readOnlyData.parentChannelId, name: readOnlyParentChannelName }, { formatMessage }).label })}
                   {" · "}
                   {formatMessage({ id: "message.inlineThreadReplies.replyCount" }, { count: readOnlyData.replies.length })}
                 </PanelMeta>

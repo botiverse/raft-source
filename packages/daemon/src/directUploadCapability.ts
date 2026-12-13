@@ -1,5 +1,7 @@
 import { executeJsonRequest, executeResponseRequest, ChatBridgeToolTimeoutError, DEFAULT_CHAT_BRIDGE_TOOL_TIMEOUT_MS, HttpStatusError } from "./chatBridgeRequest";
+import { currentTimeMs } from "@botiverse/raft-shared";
 import { daemonFetch } from "./daemonFetch";
+import type { ScopeAttestationSocket } from "./scopeAttestationSocket";
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -149,6 +151,26 @@ function jsonHeaders(apiKey?: string): Record<string, string> {
   };
 }
 
+/**
+ * #431: the daemon's machine WebSocket, when this process has one (set by the
+ * daemon core for its connection's server and key). Every attestation asks
+ * there first and goes over HTTP whenever the socket does not answer. Held
+ * here rather than passed in: a daemon process runs one core (index.ts), and
+ * the callers (trace bundles, feedback uploads, Computer diagnostics) reach
+ * this function through several layers that only carry `serverUrl`/`apiKey`;
+ * a request for another server or key never uses it.
+ */
+let scopeAttestationSocket: ScopeAttestationSocket | null = null;
+
+export function setScopeAttestationSocket(socket: ScopeAttestationSocket | null): void {
+  scopeAttestationSocket = socket;
+}
+
+/** Unset the socket at its daemon's stop, unless another daemon in this process set its own since. */
+export function releaseScopeAttestationSocket(socket: ScopeAttestationSocket): void {
+  if (scopeAttestationSocket === socket) scopeAttestationSocket = null;
+}
+
 export async function requestDaemonScopeAttestation({
   serverUrl,
   apiKey,
@@ -158,6 +180,20 @@ export async function requestDaemonScopeAttestation({
   timeoutMs = DEFAULT_CHAT_BRIDGE_TOOL_TIMEOUT_MS,
   signal,
 }: RequestDaemonScopeAttestationOptions): Promise<DaemonScopeAttestation> {
+  const startedAtMs = currentTimeMs();
+  const viaSocket = await scopeAttestationSocket?.request({ serverUrl, apiKey, scope, metadata, signal, timeoutMs });
+  if (viaSocket?.outcome === "signed") return viaSocket.grant;
+  if (viaSocket?.outcome === "error") {
+    // The answer the HTTP route would have given, as that answer: callers
+    // classify it the same way (status, stage).
+    withStatus(
+      "Failed to request daemon scope attestation",
+      new HttpStatusError("daemon_direct_upload.scope_attestation", viaSocket.status, viaSocket.error.slice(0, 300), viaSocket.code),
+      "attestation",
+    );
+  }
+  // What the socket wait took comes off the HTTP request's own timeout (at most half of it).
+  const httpTimeoutMs = viaSocket ? Math.max(1, timeoutMs - (currentTimeMs() - startedAtMs)) : timeoutMs;
   const { data } = await executeJsonRequest<DaemonScopeAttestation>(
     joinUrl(serverUrl, "/internal/machine/scope-attestation"),
     {
@@ -172,7 +208,7 @@ export async function requestDaemonScopeAttestation({
     {
       toolName: "daemon_direct_upload.scope_attestation",
       target: scope,
-      timeoutMs,
+      timeoutMs: httpTimeoutMs,
       fetchImpl,
     },
   ).catch((err: unknown) => withStatus("Failed to request daemon scope attestation", err, "attestation"));

@@ -171,10 +171,12 @@ test("task realtime patch upserts idempotently, respects current channel, and re
       channelId: "dm-channel",
       task: fullTask({ id: "task-2", messageId: "message-2", channelId: "dm-channel", channelType: "dm" }),
     });
+    // A DM task stays on the server board (#triage:#726: the board lists the reader's own DM tasks).
     assert.deepEqual(useTaskStore.getState().serverTasks.map((task) => task.id), [
       "task-1",
       "task-existing-other",
       "task-3",
+      "task-2",
     ]);
     assert.equal(useTaskStore.getState().taskMetadataByMessageId["message-2"]?.status, "todo");
 

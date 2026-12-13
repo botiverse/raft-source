@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { and, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { thirdPartyAgentEvents } from "../db/schema";
@@ -23,7 +24,9 @@ export async function tickRaftbench(orchestrator: Pick<AgentOrchestrator, "deliv
 export function startRaftbenchWorker(orchestrator: Pick<AgentOrchestrator, "deliverMessage">) {
   let running = false;
   let stopped = false;
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running || stopped) return;
     running = true;
     try { await tickRaftbench(orchestrator); }

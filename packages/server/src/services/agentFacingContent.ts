@@ -19,6 +19,10 @@
 //   external app's (fail closed).
 // - A message an external system mirrored in (`external_message`) was rendered
 //   when it was queued and is passed through unchanged.
+import { attachResolvedInlineQuotesForViewer } from "./quoteReplyService";
+import { getAgentHistoryCutoff } from "./planService";
+import { messages as storedMessages } from "../db/schema";
+import { hasSameConversationQuoteRef, projectInlineQuoteContent } from "@botiverse/raft-shared";
 import { withInboxItemTargets } from "./inboxItemsLaunch";
 import { withRelatedTargets } from "./agentInboxItems";
 import { renderThirdPartyInertText, type AgentMessage } from "@botiverse/raft-shared";
@@ -30,6 +34,30 @@ import * as agentPermalinkRenderService from "./agentPermalinkRenderService";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type HandedMessage = Pick<AgentMessage, "content" | "sender_type" | "third_party_event"> & { external_message?: unknown; message_id?: unknown };
+
+async function projectHandedQuotes<M extends HandedMessage>(
+  batch: readonly M[], agentId: string, serverId: string | undefined, executor: DatabaseExecutor,
+): Promise<readonly M[]> {
+  const quoted = batch.filter(message => hasSameConversationQuoteRef(message.content ?? ""));
+  if (!quoted.length) return batch;
+  const ids = quoted.flatMap(message => typeof message.message_id === "string" && UUID.test(message.message_id) ? [message.message_id] : []);
+  const rows = serverId && ids.length ? await executor.select({
+    id: storedMessages.id, channelId: storedMessages.channelId,
+  }).from(storedMessages).where(inArray(storedMessages.id, ids)) : [];
+  const channels = new Map(rows.map(row => [row.id, row.channelId]));
+  const candidates = quoted.flatMap(message => {
+    const id = String(message.message_id);
+    const channelId = channels.get(id);
+    return channelId ? [{ id, channelId, content: message.content ?? "" }] : [];
+  });
+  const resolved = candidates.length && serverId ? await attachResolvedInlineQuotesForViewer(candidates, {
+    agentId, serverId, historyCutoff: await getAgentHistoryCutoff(agentId),
+  }) : [];
+  const byId = new Map(resolved.map(row => [row.id, row.content]));
+  return batch.map(message => hasSameConversationQuoteRef(message.content ?? "") ? {
+    ...message, content: byId.get(String(message.message_id)) ?? projectInlineQuoteContent(message.content ?? ""),
+  } : message);
+}
 
 /** A third-party app message's event id: its `third_party_event.id`, else (an event message) its message id. */
 function eventIdOf(message: HandedMessage): string | null {
@@ -82,6 +110,7 @@ export async function renderAgentFacingContents(
   serverId: string,
   executor: DatabaseExecutor = getDb(),
 ): Promise<string[]> {
+  messages = await projectHandedQuotes(messages, agentId, serverId, executor);
   const eventIds = messages.flatMap((message) => (message.external_message ? [] : [eventIdOf(message)].filter((id): id is string => id !== null)));
   const [rendered, raftAuthored] = await Promise.all([
     agentPermalinkRenderService.renderAgentReadablePermalinksInTexts(messages.map((message) => message.content ?? ""), serverId),
@@ -111,6 +140,9 @@ export async function renderPushedMessages<M extends HandedMessage>(
   serverId: string | undefined,
   executor?: DatabaseExecutor,
 ): Promise<M[]> {
+  if (messages.some(message => !isAppEvent(message) && hasSameConversationQuoteRef(message.content ?? ""))) {
+    messages = await projectHandedQuotes(messages, agentId, serverId, executor ?? getDb());
+  }
   if (!messages.some(isAppEvent)) return [...messages];
   const events = messages.filter(isAppEvent);
   let contents: string[];

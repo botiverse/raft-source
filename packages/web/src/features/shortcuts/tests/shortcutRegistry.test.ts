@@ -52,6 +52,15 @@ test("scopes overlap when one sits inside the other; siblings don't", () => {
   assert.equal(scopesOverlap("global", "thread"), true);
   assert.equal(scopesOverlap("composer", "conversation"), true);
   assert.equal(scopesOverlap("composer", "global"), true, "through its parents");
+  assert.equal(scopesOverlap("dictationBox", "composer"), true, "active in message composer");
+  assert.equal(scopesOverlap("dictationBox", "commentBox"), true, "active in Artifact comment box");
+  assert.equal(scopesOverlap("dictationBox", "conversation"), true);
+  assert.equal(scopesOverlap("dictationBox", "thread"), true);
+  assert.equal(scopesOverlap("dictationBox", "artifact"), true);
+  assert.equal(scopesOverlap("dictationBox", "global"), true);
+  assert.equal(scopesOverlap("dictationBox", "settings"), false);
+  assert.equal(scopesOverlap("dictationBox", "filePreview"), false);
+  assert.equal(scopesOverlap("composer", "commentBox"), false, "composer and commentBox stay disjoint");
   assert.equal(scopesOverlap("conversation", "thread"), false);
   assert.equal(scopesOverlap("artifact", "settings"), false);
 });
@@ -98,6 +107,15 @@ test("the display binding: KbdShortcut names, aria-keyshortcuts and the menu str
   assert.equal(search.ariaKeyShortcuts, "Control+K");
   assert.equal(shortcutBinding("redo-draft", undefined, "Linux x86_64").ariaKeyShortcuts, "Control+Shift+Z Control+Y", "alternatives space-separated");
   assert.deepEqual(shortcutBinding("jump-ends", undefined, "Win32").combos, [], "a Mac-only command has no keys elsewhere");
+  const macDictation = shortcutBinding("voice-dictation", undefined, "MacIntel", {});
+  assert.equal(macDictation.menuText, "⌘⇧S");
+  assert.equal(macDictation.ariaKeyShortcuts, "Meta+Shift+S");
+  const winDictation = shortcutBinding("voice-dictation", undefined, "Win32", {});
+  assert.equal(winDictation.menuText, "Ctrl+Shift+S");
+  assert.equal(winDictation.ariaKeyShortcuts, "Control+Shift+S");
+  const clearedDictation = shortcutBinding("voice-dictation", undefined, "MacIntel", { "voice-dictation": [] });
+  assert.deepEqual(clearedDictation.combos, []);
+  assert.equal(clearedDictation.ariaKeyShortcuts, "");
 });
 
 test("aria-keyshortcuts names the space bar and the plus key, which would break its space- and plus-joined list", () => {

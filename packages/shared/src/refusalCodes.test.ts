@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { AGENT_API_USER_NOT_FOUND_CODE } from "./agentApiContract";
+import { MANAGED_MCP_APP_COMPLETION_UNAVAILABLE_CODE } from "./managedMcp";
 import { REFUSAL_CODE_PATTERN } from "./refusal";
 import { isRefusalCode, isRouteMissing, REFUSAL_CODES, type RefusalClient, type RefusalKind } from "./refusalCodes";
 
@@ -43,6 +44,8 @@ test("isRefusalCode(): only listed codes, never an inherited property", () => {
 test("a code a contract constant names is listed under that same value", () => {
   // shared userInfo branches on AGENT_API_USER_NOT_FOUND_CODE (agentOps/server.ts).
   assert.equal(isRefusalCode(AGENT_API_USER_NOT_FOUND_CODE), true);
+  // The desktop's MCP sign-in falls back to Open in Browser on it (#proj-desktop:#63).
+  assert.equal(isRefusalCode(MANAGED_MCP_APP_COMPLETION_UNAVAILABLE_CODE), true);
 });
 
 test("isRouteMissing(): a 404 with no code or with unsupported_capability; any other 404 or status is the route's own refusal", () => {

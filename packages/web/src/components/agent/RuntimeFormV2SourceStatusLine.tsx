@@ -51,12 +51,19 @@ export function RuntimeFormV2SourceStatusLine({
   runtimeId?: string;
   sourceId: string;
   testId: string;
-  onRetrySource?: (sourceId: string) => void;
+  onRetrySource?: (sourceId: string, options?: { force?: boolean }) => void;
   retrying: boolean;
 }) {
   const { formatMessage } = useIntl();
   const upgradeTarget = useContext(RuntimeUpgradeTargetContext);
-  const handleRetry = useCallback(() => onRetrySource?.(sourceId), [onRetrySource, sourceId]);
+  // When the previous probe timed out at the server wait budget (`stale` or
+  // `probe_timeout`), the Computer kept running it: retrying without `?refresh=1`
+  // picks up the finished result or joins the in-flight probe instead of
+  // discarding it and looping (#proj-runtime:#157).
+  const handleRetry = useCallback(
+    () => onRetrySource?.(sourceId, { force: !(status?.stale || status?.reason === "probe_timeout") }),
+    [onRetrySource, sourceId, status?.reason, status?.stale],
+  );
 
   const effectiveHint: RuntimeModelUpgradeHint | null =
     upgradeHint ?? (status?.reason === "runtime_outdated" && !status.stale ? RUNTIME_OUTDATED_HINT : null);

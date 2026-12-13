@@ -479,7 +479,6 @@ export default function ServerSetupComputerRuntimeStep({
           {recovering && !recoveringThisDevice ? (
             <OfflineComputerRecovery
               computers={recoveryComputers}
-              serverSlug={serverSlug ?? null}
               setupCommand={setupCommand}
               computerInstallCommand={computerInstallCommand}
               windowsComputerSetupCommand={windowsComputerSetupCommand}
@@ -572,7 +571,7 @@ export default function ServerSetupComputerRuntimeStep({
           </CardHeader>
 
           <div>
-          <RuntimeGroupLabel note={formatMessage({ id: "onboarding.computerRuntime.recommendedNote" })}>
+          <RuntimeGroupLabel>
             {formatMessage({ id: "onboarding.computerRuntime.recommended" })}
           </RuntimeGroupLabel>
           {catalog.recommended.map((runtime) => (
@@ -666,7 +665,6 @@ export default function ServerSetupComputerRuntimeStep({
  */
 function OfflineComputerRecovery({
   computers,
-  serverSlug,
   setupCommand,
   computerInstallCommand,
   windowsComputerSetupCommand,
@@ -675,7 +673,6 @@ function OfflineComputerRecovery({
   onStartOver,
 }: {
   computers: ReadonlyArray<{ id: string; name: string; lastHeartbeat: string | null; isComputer?: boolean }>;
-  serverSlug: string | null;
   setupCommand: string | null;
   computerInstallCommand: string;
   windowsComputerSetupCommand: string | null;
@@ -757,12 +754,7 @@ function OfflineComputerRecovery({
         <>
           <div>
             <p className="mb-2 text-callout text-foreground-muted">
-              {many
-                ? formatMessage({ id: "onboarding.computerRuntime.recoverManyHint" })
-                : formatMessage(
-                    { id: "onboarding.computerRuntime.recoverOneHint" },
-                    { server: serverSlug ?? formatMessage({ id: "onboarding.computerRuntime.yourServer" }) },
-                  )}
+              {formatMessage({ id: many ? "onboarding.computerRuntime.recoverManyHint" : "onboarding.computerRuntime.recoverOneHint" })}
             </p>
             <RecoveryCommandRow command="raft-computer start" testId="onboarding-recovery-start-command" copied={copied} onCopy={copy} />
           </div>
@@ -918,11 +910,11 @@ function ConnectProgressLog({ listRef, ...props }: ConnectProgressInput & { list
         >
           <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center" aria-hidden="true">
             {line.done ? (
-              <span className="flex size-4 items-center justify-center rounded-sticker border-[1.5px] border-sticker-ink bg-success text-sticker-ink">
+              <span className="flex size-4 items-center justify-center rounded-sticker border border-sticker-ink bg-success text-sticker-ink">
                 <Check size={10} strokeWidth={3} />
               </span>
             ) : line.failed ? (
-              <span className="flex size-4 items-center justify-center rounded-sticker border-[1.5px] border-sticker-ink bg-warning text-sticker-ink">
+              <span className="flex size-4 items-center justify-center rounded-sticker border border-sticker-ink bg-warning text-sticker-ink">
                 <X size={10} strokeWidth={3} />
               </span>
             ) : line.attention ? (

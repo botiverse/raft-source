@@ -37,3 +37,20 @@ export function verifyStandardWebhook(payload: Buffer, headers: StandardWebhookH
 export function signStandardWebhook(payload: string, id: string, timestampSeconds: number, secret: string): string {
   return `v1,${createHmac("sha256", secretKey(secret)).update(`${id}.${timestampSeconds}.${payload}`).digest("base64")}`;
 }
+
+/**
+ * The Standard Webhooks headers of one POST, sent beside Raft's own. `secret`
+ * is the `whsec_` form of the webhook's secret (`standardWebhookSecret` from
+ * shared), so the key is the same bytes Raft's own headers are signed with.
+ */
+export function standardWebhookHeaders(payload: string, id: string, timestampSeconds: number, secret: string): {
+  "webhook-id": string;
+  "webhook-timestamp": string;
+  "webhook-signature": string;
+} {
+  return {
+    "webhook-id": id,
+    "webhook-timestamp": String(timestampSeconds),
+    "webhook-signature": signStandardWebhook(payload, id, timestampSeconds, secret),
+  };
+}

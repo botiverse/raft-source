@@ -10,7 +10,7 @@ import {
   useRecentConversationStore,
 } from "../../store/recentConversationStore";
 import { useServerStore } from "../../store/serverStore";
-import type { ComposerSuggestionSearchEntry } from "../../utils/composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import { selectRecentConversationEntities } from "./recentConversations";
 import { buildSearchEntityEntries } from "./searchEntities";
 import { selectCatalogChannels, selectCatalogDmChannels } from "./searchEntityCatalogSources";

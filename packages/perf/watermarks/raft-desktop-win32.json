@@ -1,0 +1,25 @@
+{
+  "runner": "Windows x64 reference host (TestBed / Samuel Windows machine) — initial 2026-12-03 lines, recalibrate after 3 consecutive daily runs",
+  "page": {
+    "project": "raft-desktop",
+    "platform": "win32"
+  },
+  "marks": {
+    "cold_routine.process_to_window_p50_ms": {
+      "max": 1800,
+      "note": "Routine cold start process_created/open -> window-visible median on Windows (excludes Defender post-update first launch)"
+    },
+    "cold_routine.process_to_window_p90_ms": {
+      "max": 2600,
+      "note": "Routine cold start process_created/open -> window-visible P90 on Windows"
+    },
+    "cold_routine.open_to_ready_p50_ms": {
+      "max": 2800,
+      "note": "Routine cold start open -> content (or workspace-ready on older builds) median on Windows"
+    },
+    "cold_routine.open_to_ready_p90_ms": {
+      "max": 3800,
+      "note": "Routine cold start open -> content/ready P90 tail guard on Windows"
+    }
+  }
+}

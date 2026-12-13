@@ -19,6 +19,8 @@ export type SidebarSectionCandidate = {
   icon: "channel" | "dm";
   /** A DM with an App bot: its row shows the App badge after the name. */
   appBot?: { appName: string | null } | null;
+  /** The section it is shown in now, at the row's end: adding it moves it from there (task #589). */
+  where?: string;
 };
 
 export type SidebarSectionConversationChange = {
@@ -56,6 +58,7 @@ function SectionCandidateRow({
   checked: boolean;
   onToggle: (key: string, checked: boolean) => void;
 }) {
+  const { formatMessage } = useIntl();
   const handleCheckedChange = useCallback((next: boolean) => onToggle(candidate.key, next === true), [candidate.key, onToggle]);
   return (
     <label
@@ -68,6 +71,11 @@ function SectionCandidateRow({
         : <User size={14} aria-hidden="true" className="shrink-0 text-foreground-muted" />}
       <span className="min-w-0 truncate font-sans text-subhead text-foreground">{candidate.label}</span>
       {candidate.appBot ? <AppBadge className="shrink-0" appName={candidate.appBot.appName} botName={candidate.label} /> : null}
+      {candidate.where ? (
+        <Text.Sans size="small" variant="note" className="ml-auto max-w-[45%] shrink-0 truncate pl-2" data-testid="sidebar-section-add-option-where">
+          {formatMessage({ id: "layout.sidebar.addToSectionWhere" }, { section: candidate.where })}
+        </Text.Sans>
+      ) : null}
     </label>
   );
 }
@@ -129,6 +137,11 @@ export function SectionConversationPicker({
  * exists, so this only picks conversations to move into it. Skip keeps the
  * section as it is. Raft Design System › Dialog: a ghost action on the left,
  * the pink primary on the right.
+ *
+ * `standalone`: the same picker opened from a custom section's + menu, its
+ * right-click menu or its empty line (task #589). Not a step, so no step line
+ * and Cancel instead of Skip; it says that what is in another section moves
+ * here, and each row says where it is now (the candidates' `where`).
  */
 export default function SidebarSectionAddConversationsDialog({
   sectionName,
@@ -136,7 +149,9 @@ export default function SidebarSectionAddConversationsDialog({
   initialSelectedKeys,
   onSubmit,
   onClose,
+  standalone = false,
 }: {
+  standalone?: boolean;
   sectionName: string;
   candidates: SidebarSectionCandidate[];
   initialSelectedKeys: string[];
@@ -164,12 +179,14 @@ export default function SidebarSectionAddConversationsDialog({
         className="flex flex-col gap-4"
         data-testid="sidebar-section-add-conversations"
       >
-        {/* Where the reader is in the two steps: data, not helper text. */}
-        <Text.Sans size="small" variant="note" className="-mt-2">{formatMessage({ id: "layout.sidebar.addToSectionStep" })}</Text.Sans>
+        {/* Where the reader is in the two steps: data, not helper text. On its own: what adding does. */}
+        <Text.Sans size="small" variant="note" className="-mt-2">
+          {formatMessage({ id: standalone ? "layout.sidebar.addToSectionMoves" : "layout.sidebar.addToSectionStep" })}
+        </Text.Sans>
         <SectionConversationPicker candidates={candidates} selected={selected} onToggle={toggle} autoFocus />
         <DialogCardFooter>
           <Button size="lg" variant="ghost" type="button" onClick={onClose} data-testid="sidebar-section-add-skip">
-            {formatMessage({ id: "layout.sidebar.addToSectionSkip" })}
+            {formatMessage({ id: standalone ? "settings.common.cancel" : "layout.sidebar.addToSectionSkip" })}
           </Button>
           <DialogCommit>
             {(inHead) => (

@@ -12,7 +12,9 @@
 import { z } from "zod";
 
 import { parseArtifactRef } from "./artifactRef";
+import { raftTextHoldsBreak } from "./agentText/raftLineText";
 import { lazySchema } from "./lazySchema";
+import { quoted, systemText, type SystemText } from "./systemText";
 import { asArtifactId, type ArtifactId } from "./workspaceArtifacts";
 
 /** What a channel payload carries as its announcement (`announcement`), only while the flag is on. */
@@ -91,9 +93,10 @@ export function channelAnnouncementChangeKind(before: string | null, after: stri
  * channel's other event lines name an actor (`@handle`), the Artifact's title
  * when it could be read.
  */
-export function channelAnnouncementChangeText(change: ChannelAnnouncementChangeKind, who: string, title: string | null, conversationType?: string): string {
+export function channelAnnouncementChangeText(change: ChannelAnnouncementChangeKind, who: string, title: string | null, conversationType?: string): SystemText {
   const subject = conversationType === "dm" ? "the announcement" : "the channel announcement";
-  return title === null ? `${who} ${change} ${subject}.` : `${who} ${change} ${subject}: ${title}`;
+  // The Artifact's title is its author's text: a quoted value of the line (systemText.ts).
+  return title === null ? systemText`${who} ${change} ${subject}.` : systemText`${who} ${change} ${subject}: ${quoted("title", title)}`;
 }
 
 /** The notice from a system message's `actionMetadata`; null for anything else. */
@@ -206,7 +209,8 @@ export function channelAnnouncementPushForbiddenText(
  * command can quote), and who can push this one.
  */
 export function channelAnnouncementElsewherePushForbiddenText(title?: string, style: "cli" | "tool" = "cli"): { message: string; nextAction: string } {
-  const quotedTitle = title && !/["\\`$\r\n]/.test(title) ? title : "<title>";
+  // A title a command can quote: none of the shell's own characters, and no line break of any kind (raftTextHoldsBreak).
+  const quotedTitle = title && !/["\\`$]/.test(title) && !raftTextHoldsBreak(title) ? title : "<title>";
   const who = "Only an admin of that shared channel on a server that still has a copy can push this one; tell whoever asked for the change.";
   return {
     message: "This artifact is the announcement of a shared channel your server has no copy of, so you can't push a new version. Nothing was pushed.",

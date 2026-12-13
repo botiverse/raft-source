@@ -19,14 +19,14 @@ import {
   ListRowTitle,
 } from "@botiverse/raft-ui";
 import { isRailKeptPlaceId } from "@botiverse/raft-shared";
-import type { RailBuiltInPlaceId, RailPlace, RailPlaceApp, RailPlaceKey } from "@botiverse/raft-shared";
-import AvatarSlot from "../ui/AvatarSlot";
+import type { RailBuiltInPlaceId, RailPlace, RailPlaceKey } from "@botiverse/raft-shared";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../ui/NarrowDialog";
 import { useServerStore } from "../../store/serverStore";
 import { railPlacesForKeys, saveRailPlaces, useRailPlacesStore } from "../../store/railPlacesStore";
 import { addPlace, appsNotOnList, builtInsNotOnList, movePlace, placeKeys, removePlace } from "./railPlaceList";
 import { useRailPlaces } from "./railPlaces";
 import { reportRailPlacesSave } from "./railPlaceActions";
+import { RailAppIcon } from "./RailAppPlace";
 import type { RailBuiltInTab } from "./RailPlacesNav";
 
 /**
@@ -225,7 +225,7 @@ export function EditNavigationBarDialog({ fixed, builtIns, onClose }: {
                   <AddRow key={key} placeKey={key} name={builtIns[key]!.label} icon={builtIns[key]!.icon} onAdd={add} />
                 ))}
                 {addApps.map((app) => (
-                  <AddRow key={app.clientId} placeKey={`app:${app.clientId}`} name={app.name} icon={<AppIcon app={app} />} onAdd={add} />
+                  <AddRow key={app.clientId} placeKey={`app:${app.clientId}`} name={app.name} icon={<RailAppIcon app={app} />} onAdd={add} />
                 ))}
               </ListRowGroup>
             </section>
@@ -253,19 +253,8 @@ function placeName(place: RailPlace, builtIns: Partial<Record<RailBuiltInPlaceId
 }
 
 function placeIcon(place: RailPlace, builtIns: Partial<Record<RailBuiltInPlaceId, RailBuiltInTab>>): ReactNode {
-  return place.kind === "app" ? <AppIcon app={place.app} /> : builtIns[place.key]?.icon ?? null;
-}
-
-function AppIcon({ app }: { app: RailPlaceApp }) {
-  return (
-    <AvatarSlot
-      context="menu-item"
-      type="app"
-      appAvatarUrl={app.iconUrl}
-      appInitials={app.name.trim().slice(0, 2).toUpperCase() || "A"}
-      className="!size-5 !rounded-[5px]"
-    />
-  );
+  // An App as on the rail: its monochrome icon at this list's icon size where it has one, else its logo.
+  return place.kind === "app" ? <RailAppIcon app={place.app} /> : builtIns[place.key]?.icon ?? null;
 }
 
 type RowAction = "up" | "down" | "remove";

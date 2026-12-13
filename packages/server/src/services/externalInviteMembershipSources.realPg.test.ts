@@ -1,10 +1,9 @@
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { test } from "vitest";
 import { isInTransaction } from "../db/ambientTransaction";
@@ -14,7 +13,7 @@ import { channelExternalInvites, channelServerConnectRequests, jointChannelAdmis
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { captureEmails, seedUser as seedFixtureUser, sha256 } from "../test/externalInviteFixture";
 import { acceptJointChannelInvite, createChannel, inviteServerToJointChannel, removeHuman } from "./channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "./channelConversionService";
+import { startChannelToJointConversion } from "./channelConversionService";
 import {
   __initializeInviteSourcesForTests,
   __setInviteSourcesSnapshotBarrierForTests,
@@ -24,6 +23,7 @@ import {
   ExternalConnectError,
 } from "./externalInviteConnectService";
 import { createServer } from "./serverService";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // Joint membership sources of one external invite (the operation, #12901)
 // against what races it on real PostgreSQL 17, on separate connections:
@@ -119,8 +119,8 @@ async function seedInvite(host: Host, channelId: string, email: string) {
 }
 
 async function convertToJoint(host: Host, channelId: string) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id });
-  assert.equal((await runChannelConversionJob(job.id)).status, "done");
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id, mode: "fenced" });
+  assert.equal((await runConversionJobToEnd(job.id)).status, "done");
 }
 
 async function inviteRow(id: string) {
@@ -200,7 +200,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "invite-sources-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
@@ -234,7 +234,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         const invite = await seedInvite(host, room.id, invitee.email);
         // A private channel: one reservation, A connected after the conversion, B queued.
         await connectServersWithInvite(invite.token, invitee.id, [{ serverId: a.id }, { serverId: b.id }]);
-        assert.equal((await runChannelConversionJob((await inviteRow(invite.id)).connectConversionJobId!)).status, "done");
+        assert.equal((await runConversionJobToEnd((await inviteRow(invite.id)).connectConversionJobId!)).status, "done");
         assert.equal((await advanceExternalConnect(invite.id))?.targetServerId, a.id, `${label}: A connects`);
         const jointId = await jointOf(room.id);
         const [member] = await membersOf(jointId, invitee.id);

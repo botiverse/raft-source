@@ -26,7 +26,8 @@ function server(replies: { history?: unknown[]; send?: unknown[] }) {
   };
   return { calls, fetch };
 }
-const page = (messages: unknown[], extra: Record<string, unknown> = {}) => ({ messages, has_more: false, has_older: false, has_newer: false, ...extra });
+/** A history page as a current Server answers this SDK (it declares message-frames): measured in the frames writing, and saying so. */
+const page = (messages: unknown[], extra: Record<string, unknown> = {}) => ({ messages, has_more: false, has_older: false, has_newer: false, measured_writing: "frames", ...extra });
 const sent = (extra: Record<string, unknown> = {}) => ({ ok: true, state: "sent", messageId: "00000099-0000-0000-0000-000000000000", messageSeq: 99, ...extra });
 
 test("off by default: no cards on reads, no card versions on sends", async () => {
@@ -46,7 +47,7 @@ test("with a context: the card on the first read only, and the send names its ve
   });
   const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch, conversationCards: true });
   const first = await raft.invoke("messages.read", { target: "#ops" }, { contextId: "ctx-1" });
-  assert.ok(first.ok && first.text.startsWith('Channel #ops (public): Release coordination. Post go/no-go here.\nEquivalent: raft channel info "#ops"\n\n'), first.ok ? first.text : "");
+  assert.ok(first.ok && first.text.startsWith('Channel #ops (public):\n  │ Release coordination. Post go/no-go here.\nEquivalent: raft channel info "#ops"\n\n[target=#ops '), first.ok ? first.text : "");
   const second = await raft.invoke("messages.read", { target: "#ops" }, { contextId: "ctx-1" });
   assert.ok(second.ok && !second.text.includes("Channel #ops"));
   await raft.invoke("messages.send", { target: "#ops:1a2b3c4d", content: "go" }, { contextId: "ctx-1" });
@@ -105,6 +106,22 @@ test("unread messages and an unseen card in one hold: the card before the window
   assert.equal(calls[1]!.body!.seenUpToSeq, 41);
 });
 
+test("a sender marked as not a live account claims nothing for its name: the live account of that name is still described", async () => {
+  const described = { sender_description: "Writer. Long profile description." };
+  for (const mark of [{ sender_no_current_handle: true }, { senderNoCurrentHandle: true }]) {
+    const { fetch } = server({ history: [page([msg(1, "atlas", "agent", "an old message", { ...described, ...mark })]), page([msg(2, "atlas", "agent", "a new message", described)]), page([msg(3, "atlas", "agent", "one more", described)])] });
+    const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch, conversationCards: true });
+    // The deleted agent that held the name: the fixed word, no description, and nothing claimed for the name.
+    const first = await raft.invoke("messages.read", { target: "#ops" }, { contextId: "ctx-1" });
+    assert.ok(first.ok && first.text.includes("] former agent: an old message") && !first.text.includes("atlas") && !first.text.includes("Writer."), first.ok ? first.text : "");
+    // The live agent of that name is described the first time it is shown, and only then.
+    const second = await raft.invoke("messages.read", { target: "#ops" }, { contextId: "ctx-1" });
+    assert.ok(second.ok && second.text.includes("] @atlas: a new message\n[raft about who=@atlas by=self]\n│ Writer. Long profile description."), second.ok ? second.text : "");
+    const third = await raft.invoke("messages.read", { target: "#ops" }, { contextId: "ctx-1" });
+    assert.ok(third.ok && third.text.includes("] @atlas: one more") && !third.text.includes("[raft about "), third.ok ? third.text : "");
+  }
+});
+
 test("a DM: the peer's card when nothing of them is in context; a message from them counts", async () => {
   const { calls, fetch } = server({
     history: [
@@ -116,7 +133,7 @@ test("a DM: the peer's card when nothing of them is in context; a message from t
   const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch, conversationCards: true });
   raft.frontier.setContext("ctx-1");
   const first = await raft.messages.read({ target: "dm:@sample-human" });
-  assert.ok(first.ok && first.text.startsWith("DM peer @sample-human (human, Asia/Shanghai): Founder. Prefers short updates.\n"), first.ok ? first.text : "");
+  assert.ok(first.ok && first.text.startsWith('DM peer @sample-human (human, Asia/Shanghai):\n  │ Founder. Prefers short updates.\nEquivalent: raft user info @sample-human\n\n[target=dm:@sample-human '), first.ok ? first.text : "");
   // The card booked the peer: the message's description is not repeated either.
   const second = await raft.messages.read({ target: "dm:@sample-human" });
   assert.ok(second.ok && !second.text.includes("DM peer") && !second.text.includes("Founder."), second.ok ? second.text : "");
@@ -208,7 +225,7 @@ test("a changed card after the receipt is shown, booked and saved to the state s
   const raft = createRaft({ serverUrl: "https://raft.example", credential, fetch, conversationCards: true, state: store });
   raft.frontier.setContext("ctx-1");
   const outcome = await raft.messages.send({ target: "#ops", content: "go" });
-  assert.ok(outcome.ok && /\n\nChannel #ops \(public\), changed since you last saw it: Release coordination only\./.test(outcome.text), outcome.ok ? outcome.text : "");
+  assert.ok(outcome.ok && outcome.text.endsWith('\n\nChannel #ops (public), changed since you last saw it:\n  │ Release coordination only.\nEquivalent: raft channel info "#ops"'), outcome.ok ? outcome.text : "");
   const last = saved.at(-1) as { frontier: { observations?: Array<{ id: string; rev: string }> } } | undefined;
   assert.ok(last?.frontier.observations?.some((o) => o.id === "#ops" && o.rev === channelCardRev(changedCard)), JSON.stringify(last));
 });
@@ -222,7 +239,7 @@ test("an unread read: a folded message claims no description, so the next one fr
   raft.frontier.setContext("ctx-1");
   raft.frontier.recordUpTo("#ops", 5);
   const read = await raft.messages.read({ target: "#ops", unread: true });
-  assert.ok(read.ok && /@bob — Reviewer\.: new/.test(read.text), read.ok ? read.text : "");
+  assert.ok(read.ok && /\] @bob: new\n\[raft about who=@bob by=self\]\n│ Reviewer\.(\n|$)/.test(read.text), read.ok ? read.text : "");
 });
 
 test("interleaved contexts keep their own card records", async () => {

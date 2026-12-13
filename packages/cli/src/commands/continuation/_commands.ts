@@ -7,7 +7,10 @@
 // messages (task/_taskWriteContinuation.ts), and their guidance question
 // first; `raft artifact push` held by the Server or for having no page
 // (artifact/_pushContinuation.ts), and `raft attachment upload` of an HTML or
-// Markdown file (attachment/_uploadContinuation.ts).
+// Markdown file (attachment/_uploadContinuation.ts); `raft action prepare`
+// of a question card that would be answered in a form
+// (action/_prepareContinuation.ts).
+import { actionPrepareContinuation } from "../action/_prepareContinuation";
 import { artifactPushContinuation } from "../artifact/_pushContinuation";
 import { attachmentUploadContinuation } from "../attachment/_uploadContinuation";
 import { messageForwardContinuation } from "../message/forward";
@@ -39,4 +42,5 @@ export const CLI_CONTINUATION_COMMANDS: readonly CliContinuationCommandSource[] 
   ...TASK_WRITES.map((command): CliContinuationCommandSource => (ctx, invocation) => taskWriteContinuation(ctx, invocation, command)),
   (ctx, invocation) => artifactPushContinuation(ctx, invocation),
   (ctx, invocation) => attachmentUploadContinuation(ctx, invocation),
+  (ctx, invocation) => actionPrepareContinuation(ctx, invocation),
 ];

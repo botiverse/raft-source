@@ -1,11 +1,11 @@
 // `raft integration exec --service <id> --action <name> -- <command> [args...]`:
 // run a command with the env a `result: child_env` action grants (childEnvContract.ts).
 
-import { spawn } from "node:child_process";
+import { spawn, type StdioOptions } from "node:child_process";
 import os from "node:os";
 import type { Command } from "commander";
 
-import { currentDate } from "@botiverse/raft-shared/src/agentCliSurface";
+import { currentDate, quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
@@ -14,6 +14,7 @@ import { NL, writeDiagnostic } from "../../core/renderer";
 import { formatIntegrationExecNotice } from "./_format";
 import { ChildEnvResultError, childEnvironment, parseChildEnvResult } from "./childEnvContract";
 import { invokeChildEnvAction } from "./invoke";
+import { oneLineValue } from "../../core/outsideText";
 
 interface ExecOptions {
   service?: string;
@@ -38,10 +39,17 @@ export function childExitStatus(code: number | null, signal: NodeJS.Signals | nu
  * Run `program` with stdio inherited, the current environment plus `env`,
  * and no shell. Signals sent to this process are passed on, so the child is
  * not orphaned. Resolves with the child's exit status.
+ *
+ * The program gets this CLI's own stdout and stderr (a named passthrough:
+ * childOutputPassthrough.ts). So once it has started, the CLI writes nothing
+ * on either stream, on any path: the outcome is the exit status alone. Only a
+ * failure to start, before the program ran, is an error of Raft's.
  */
-async function runChild(program: string, args: string[], env: NodeJS.ProcessEnv): Promise<number> {
+async function runChild(program: string, args: string[], env: NodeJS.ProcessEnv, stdio: StdioOptions = "inherit"): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
-    const child = spawn(program, args, { env, stdio: "inherit", shell: false });
+    const child = spawn(program, args, { env, stdio, shell: false });
+    let started = false;
+    child.once("spawn", () => { started = true; });
     const handlers = FORWARDED_SIGNALS.map((signal) => {
       const handler = () => { child.kill(signal); };
       process.on(signal, handler);
@@ -49,9 +57,11 @@ async function runChild(program: string, args: string[], env: NodeJS.ProcessEnv)
     });
     const cleanup = () => FORWARDED_SIGNALS.forEach((signal, i) => process.removeListener(signal, handlers[i]!));
     child.once("error", (error: NodeJS.ErrnoException) => {
+      // After the start an `error` (a signal that could not be sent) says nothing here: the exit status follows.
+      if (started) return;
       cleanup();
       const code = error.code ?? "unknown error";
-      reject(cliError(undefined, `could not start ${JSON.stringify(program)} (${code}); the env was not used`, {
+      reject(cliError(undefined, `could not start ${quoteAgentOneLineText(program)} (${code}); the env was not used`, {
         // As a shell answers: 127 not found, 126 found but not runnable.
         exitCode: code === "ENOENT" ? 127 : 126,
         suggestedNextAction: "Pass an executable on PATH or a path to one after --; no shell is used, so wrap shell syntax in `sh -c '...'`.",
@@ -67,7 +77,7 @@ async function runChild(program: string, args: string[], env: NodeJS.ProcessEnv)
 /**
  * exec after its arguments are checked: call the child_env action, check the
  * answer, print the one stderr notice and run the command; a non-zero status
- * is thrown as CliExit. `raft secret run` is this with Vault's secret-env.
+ * is thrown as CliExit.
  */
 export async function execWithChildEnv(
   ctx: CommandContext,
@@ -79,6 +89,8 @@ export async function execWithChildEnv(
     args: string[];
     /** Only the platform-marked official service counts (invokeAppAction's requireOfficial). */
     requireOfficial?: boolean;
+    /** Where the program's streams go. Tests only (to read what it printed); a command leaves it out: inherited. */
+    childStdio?: StdioOptions;
   },
 ): Promise<void> {
   const { action: actionName, opts, program, args } = input;
@@ -90,10 +102,10 @@ export async function execWithChildEnv(
   });
   if (status !== 200) {
     throw cliError(undefined, `${actionName} answered HTTP ${status}; a child_env action answers HTTP 200; nothing was run`, {
-      suggestedNextAction: `Ask the publisher of ${service.clientId} (its homepage is in \`raft integration list\`) to answer ${actionName} with HTTP 200 and { env, expires_at }.`,
+      suggestedNextAction: `Ask the publisher of ${oneLineValue(service.clientId)} (its homepage is in \`raft integration list\`) to answer ${actionName} with HTTP 200 and { env, expires_at }.`,
     });
   }
-  const publisher = `the publisher of ${service.clientId} (its homepage is in \`raft integration list\`)`;
+  const publisher = `the publisher of ${oneLineValue(service.clientId)} (its homepage is in \`raft integration list\`)`;
   const now = currentDate();
   let grant: ReturnType<typeof parseChildEnvResult>;
   try {
@@ -114,7 +126,8 @@ export async function execWithChildEnv(
     program,
     now,
   }), NL);
-  const exitStatus = await runChild(program, args, childEnvironment(ctx.env, grant.env));
+  // From here to the exit status the CLI prints nothing, on stdout or stderr.
+  const exitStatus = await runChild(program, args, childEnvironment(ctx.env, grant.env), input.childStdio);
   if (exitStatus !== 0) throw new CliExit(exitStatus);
 }
 
@@ -122,19 +135,20 @@ export const integrationExecCommand = defineCommand({
   name: "exec",
   description: "Run a command with the env an App's child_env action grants, keeping the values out of output and logs",
   arguments: ["[command...]"],
+  argumentsMayHoldLines: ["[command...]"],
   usage: "--service <id> --action <name> [--param <key=value> ...] -- <command> [args...]",
   options: [
     { flags: "--service <id>", description: "Registered service id, client id, or exact service name" },
     { flags: "--action <name>", description: "Manifest action that declares result: child_env" },
     {
-      flags: "--param <key=value>",
+      flags: "--param <key=value>", mayHoldLines: true,
       description: "Action parameter; repeatable; read exactly as by raft integration invoke (key=@file reads text)",
       parse: (value, previous: string[] = []) => {
         previous.push(value);
         return previous;
       },
     },
-    { flags: "--data-json <json>", description: "JSON object request body for the action" },
+    { flags: "--data-json <json>", mayHoldLines: true, description: "JSON object request body for the action" },
     { flags: "--data-file <path>", description: "JSON object request body file, or - for stdin" },
     {
       flags: "--scope <scope>",

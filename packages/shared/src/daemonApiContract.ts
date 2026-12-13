@@ -71,6 +71,8 @@ export const daemonApiInboxTargetRowSchema = lazySchema("daemonApiInboxTargetRow
   /** The latest sender is not a Raft account: its source and display name (shared AgentExternalSender). */
   latestExternalSender: agentApiExternalSenderSchema.optional(),
   latestSenderType: z.enum(["human", "agent", "system", "third_party_app"]).optional(),
+  /** The latest sender is not a live account (the delivered message's mark): printed as a fixed word, never `@name`. */
+  latestSenderNoCurrentHandle: z.boolean().optional(),
   /** A person is waiting on the agent here: the time of the oldest held message from a person in a DM or @mentioning the agent. */
   waitingSince: optionalStringSchema,
   flags: z.array(daemonApiInboxFlagSchema),
@@ -246,7 +248,23 @@ export const daemonApiProcJobSchema = lazySchema("daemonApiProcJobSchema", () =>
   exitReason: z.string().nullable().optional(),
   /** With `owner_stop`: the handle of the person who stopped it; absent from an older daemon, null: not known. */
   stoppedBy: z.string().nullable().optional(),
+  /** `proc@2`: the restart policy (`on-failure:5`, `always`); absent: `no`, or an older daemon. */
+  restart: z.string().optional(),
+  /** `proc@2`: times the daemon started the job again under its policy. */
+  restartCount: z.number().int().nonnegative().optional(),
+  /** `proc@2`, an exited job: when the daemon starts it again; absent when it won't. */
+  restartAt: z.string().optional(),
+  /** `proc@2`: the policy gave up (`on-failure:N` used up). */
+  restartGaveUp: z.boolean().optional(),
+  /** `proc@2`, with `restartAt`: the restart waits for the agent's next session on the Computer. */
+  restartWaiting: z.boolean().optional(),
+  /** `proc@2`: how the previous run ended, for a job started again. */
+  lastExitCode: z.number().int().nullable().optional(),
+  lastExitSignal: z.string().nullable().optional(),
 }));
+
+/** `proc@2` on: every proc capability the daemon declares (`PROC_CAPABILITIES`); absent from a `proc@1` daemon. */
+const daemonApiProcCapabilitiesSchema = lazySchema("daemonApiProcCapabilitiesSchema", () => z.array(z.string()).optional());
 
 // `raft worker` (Worker v1, phase 2c): answered by the daemon itself
 // (core.ts, worker/workerApi.ts), never forwarded. A refusal is a 4xx with
@@ -263,6 +281,11 @@ export const daemonApiWorkerStartBodySchema = lazySchema("daemonApiWorkerStartBo
   rule: z.string().nullable().optional(),
   /** Absent: 8h. At most 24h. */
   expiresInMs: z.number().int().positive().optional(),
+  /**
+   * `--no-output-after`: a running turn this long without output tells the parent once (0: never). Absent: 20 min.
+   * At least 5 min, at most 24h. An older daemon ignores it (its answer has no `noOutputAfterMs`).
+   */
+  noOutputAfterMs: z.number().int().nonnegative().optional(),
   /** A task target: its record's `sourceMessageId` (null: it has none); the CLI reads it. */
   taskSourceMessageId: z.string().nullable().optional(),
   /** A task target: its title, for the Worker's frame. */
@@ -294,6 +317,22 @@ export const daemonApiWorkerStartBodySchema = lazySchema("daemonApiWorkerStartBo
    * An older daemon ignores it (its answer has no `also`).
    */
   also: z.array(z.string().trim().min(1).max(300)).max(16).optional(),
+  /**
+   * #40 `--cwd`: the absolute directory its runtime and shell start in (the
+   * CLI resolves a relative one against its own cwd). The daemon checks it
+   * (exists, a directory it can enter, not Raft's state, a Worker's
+   * directory or another agent's workspace, nor one that contains them) and
+   * uses its real path. An older daemon ignores it (its answer has no `cwd`).
+   */
+  cwd: z.string().min(1).max(4096).optional(),
+  /**
+   * #40 `--name`: the parent's name for it, shown after its id (`w3
+   * reviewer`); lower case, at most 24 (WORKER_LABEL_PATTERN), not `all`,
+   * `parent` or an id; unique among the caller's live Workers. Display only:
+   * the id stays what commands name. An older daemon ignores it (its answer
+   * has no `label`), and the Worker runs without one.
+   */
+  label: z.string().min(1).max(64).optional(),
 }));
 
 export const daemonApiWorkerStartResponseSchema = lazySchema("daemonApiWorkerStartResponseSchema", () => passthroughObject({
@@ -314,8 +353,16 @@ export const daemonApiWorkerStartResponseSchema = lazySchema("daemonApiWorkerSta
   sameAsYours: z.boolean().optional(),
   /** Where else it may post (`--also`); absent from an older daemon, which ignored it. */
   also: z.array(z.string()).optional(),
+  /** `--no-output-after` as the daemon keeps it (0: off), said back when given; absent from an older daemon, which ignored it. */
+  noOutputAfterMs: z.number().int().nonnegative().optional(),
   /** #22: every conversation it holds now (full ones, in the order it took them), `object` first; absent from an older daemon (read `object`). */
   objects: z.array(z.string()).optional(),
+  /** #40 `--cwd`: the real path it starts in, said back when given; absent from an older daemon, which ignored it. */
+  cwd: z.string().optional(),
+  /** #40 `--cwd` on Codex Auto: true when it can change files there but not commit (its sandbox keeps git read-only). */
+  cwdNoCommit: z.boolean().optional(),
+  /** #40 `--name`: the name as kept, said back when given; absent from an older daemon, which ignored it. */
+  label: z.string().optional(),
 }));
 
 /** One model a Worker can run on, and the effort levels it takes (absent: the runtime did not say; empty: none). */
@@ -364,6 +411,12 @@ export const daemonApiWorkerRuntimesResponseSchema = lazySchema("daemonApiWorker
     defaultModel: z.string().optional(),
     /** The models this Computer last listed for it; null: none listed (or a custom provider's), so any is taken as given. */
     models: z.array(daemonApiWorkerRuntimeModelSchema).nullable(),
+    /**
+     * `models` is Raft's own suggestion (no live list was read here), not
+     * checked on this Computer: a --model outside it is still taken as given.
+     * Additive: absent when `models` is live or null.
+     */
+    modelsSuggested: z.literal(true).optional(),
   })),
   /**
    * Worker v1 step 2 (additive): who can turn a runtime on for Workers here:
@@ -398,12 +451,33 @@ export const daemonApiWorkerListRowSchema = lazySchema("daemonApiWorkerListRowSc
   follows: z.array(z.string()).optional(),
   /** Where else it may post (`--also`). */
   also: z.array(z.string()).optional(),
+  /** #40 `--name`: its parent's name for it, shown after its id; absent when none. */
+  label: z.string().optional(),
   /** #22: every conversation it holds (full ones, in the order it took them); `object` stays the first for an older CLI. Absent from an older daemon. */
   objects: z.array(z.string()).optional(),
+  /**
+   * What the daemon saw it do (Worker observability; absent from an older daemon): its last output's age and kind, whether the running turn
+   * has made none, repos it could not read, its last action's age and tool, CPU and memory (none on Windows), and its last steps (only when
+   * the list is filtered; targets left out in privacy mode). Every field optional.
+   */
+  observed: passthroughObject({
+    turn: z.boolean().optional(),
+    lastOutputAgeMs: z.number().int().nonnegative().optional(),
+    outputKind: z.string().optional(),
+    noOutputThisTurn: z.boolean().optional(),
+    unread: z.array(z.string()).optional(),
+    lastActionAgeMs: z.number().int().nonnegative().optional(),
+    tool: z.string().optional(),
+    cpuPct: z.number().nonnegative().optional(),
+    rssBytes: z.number().int().nonnegative().optional(),
+    steps: z.array(passthroughObject({ tool: z.string(), target: z.string().optional(), ageMs: z.number().int().nonnegative().optional() })).optional(),
+  }).optional(),
 }));
 
 export const daemonApiWorkerListResponseSchema = lazySchema("daemonApiWorkerListResponseSchema", () => passthroughObject({
   workers: z.array(daemonApiWorkerListRowSchema),
+  /** The Computer (Worker observability; absent from an older daemon): its cores, its 1-minute load (absent on Windows), its live Workers. */
+  computer: passthroughObject({ cores: z.number().int().positive(), load1: z.number().nonnegative().optional(), workers: z.number().int().nonnegative() }).optional(),
 }));
 
 export const daemonApiWorkerSendBodySchema = lazySchema("daemonApiWorkerSendBodySchema", () => passthroughObject({
@@ -420,6 +494,29 @@ export const daemonApiWorkerSendResponseSchema = lazySchema("daemonApiWorkerSend
   object: z.string().optional(),
   /** Where it lands: `into_turn` (put into the running turn), `now` (it was idle: its next turn), `after_turn` (its runtime cannot steer: when the turn ends). */
   landed: z.enum(["into_turn", "now", "after_turn", "interrupted"]).optional(),
+}));
+
+/** #37: one message to several of the caller's Workers: `all`, or `to` (names or conversations, at most 50). */
+export const daemonApiWorkerBroadcastBodySchema = lazySchema("daemonApiWorkerBroadcastBodySchema", () => passthroughObject({
+  all: z.boolean().optional(),
+  to: z.array(z.string().trim().min(1)).max(50).optional(),
+  text: z.string(),
+}));
+
+export const daemonApiWorkerBroadcastResultSchema = lazySchema("daemonApiWorkerBroadcastResultSchema", () => passthroughObject({
+  /** As named (`--all`: the Worker's name). */
+  to: z.string(),
+  worker: z.string().optional(),
+  object: z.string().optional(),
+  /** Sent: where it landed, as a single send says it. */
+  landed: z.enum(["into_turn", "now", "after_turn"]).optional(),
+  /** Not sent: `no_worker` (none of the caller's is named so), `ending`. */
+  refused: z.string().optional(),
+}));
+
+export const daemonApiWorkerBroadcastResponseSchema = lazySchema("daemonApiWorkerBroadcastResponseSchema", () => passthroughObject({
+  /** One per recipient, in the order named (`all`: in order of start); a Worker named twice, once. */
+  results: z.array(daemonApiWorkerBroadcastResultSchema),
 }));
 
 export const daemonApiWorkerStopBodySchema = lazySchema("daemonApiWorkerStopBodySchema", () => passthroughObject({
@@ -563,7 +660,7 @@ export const daemonApiWorkerUndelegateResponseSchema = lazySchema("daemonApiWork
 
 export const daemonApiWorkerReportBodySchema = lazySchema("daemonApiWorkerReportBodySchema", () => passthroughObject({
   /** `progress`: the Worker's latest line for its parent (replaces the one before, does not wake it). */
-  kind: z.enum(["out_of_scope", "needs_decision", "needs_parent", "progress"]),
+  kind: z.enum(["out_of_scope", "needs_decision", "needs_parent", "progress", "delivered", "heads_up"]),
   text: z.string(),
 }));
 
@@ -614,6 +711,7 @@ export const daemonApiWorkerFollowResponseSchema = lazySchema("daemonApiWorkerFo
 
 export const daemonApiProcListResponseSchema = lazySchema("daemonApiProcListResponseSchema", () => passthroughObject({
   capability: daemonApiProcCapabilitySchema,
+  capabilities: daemonApiProcCapabilitiesSchema,
   jobs: z.array(daemonApiProcJobSchema),
   maxJobs: z.number().int().positive(),
 }));
@@ -627,10 +725,17 @@ export const daemonApiProcStartBodySchema = lazySchema("daemonApiProcStartBodySc
   env: z.record(z.string(), z.string()),
   /** The CLI's pid: on Linux, the cgroup the agent's commands run in is read from it. */
   callerPid: z.number().int().positive().optional(),
+  /**
+   * `proc@2`: the restart policy (`no`, `on-failure[:N]`, `always`). A
+   * `proc@1` daemon ignores the field, so the CLI sends it only to a daemon
+   * that declares `proc@2`.
+   */
+  restart: z.string().optional(),
 }));
 
 export const daemonApiProcStartResponseSchema = lazySchema("daemonApiProcStartResponseSchema", () => passthroughObject({
   capability: daemonApiProcCapabilitySchema,
+  capabilities: daemonApiProcCapabilitiesSchema,
   job: daemonApiProcJobSchema,
   /** The name was made from the command (no `--name`). */
   autoNamed: z.boolean(),
@@ -649,6 +754,7 @@ export const daemonApiProcStopBodySchema = lazySchema("daemonApiProcStopBodySche
 
 export const daemonApiProcStopResponseSchema = lazySchema("daemonApiProcStopResponseSchema", () => passthroughObject({
   capability: daemonApiProcCapabilitySchema,
+  capabilities: daemonApiProcCapabilitiesSchema,
   job: daemonApiProcJobSchema,
   /** `exited` after SIGTERM, `killed` by the SIGKILL that ends the grace (or at once with --force), `already_exited`. */
   outcome: z.enum(["exited", "killed", "already_exited"]),
@@ -664,6 +770,7 @@ export const daemonApiProcLogsQuerySchema = lazySchema("daemonApiProcLogsQuerySc
 
 export const daemonApiProcLogsResponseSchema = lazySchema("daemonApiProcLogsResponseSchema", () => passthroughObject({
   capability: daemonApiProcCapabilitySchema,
+  capabilities: daemonApiProcCapabilitiesSchema,
   job: daemonApiProcJobSchema,
   text: z.string(),
   offset: z.number().int().nonnegative(),
@@ -835,7 +942,7 @@ export const daemonApiContract = {
     method: "POST",
     path: "/proc/start",
     client: { resource: "proc", method: "start" },
-    description: "Start a background job the daemon owns for the calling agent (proc@1).",
+    description: "Start a background job the daemon owns for the calling agent (proc@1; `restart`: proc@2).",
     request: { body: daemonApiProcStartBodySchema },
     response: { body: daemonApiProcStartResponseSchema },
   }),
@@ -892,6 +999,15 @@ export const daemonApiContract = {
     description: "Worker v1: tell one of the calling agent's Workers something (it arrives from worker:parent); answered by the daemon.",
     request: { body: daemonApiWorkerSendBodySchema },
     response: { body: daemonApiWorkerSendResponseSchema },
+  }),
+  workerBroadcast: route({
+    key: "workerBroadcast",
+    method: "POST",
+    path: "/worker/broadcast",
+    client: { resource: "worker", method: "broadcast" },
+    description: "#37: tell several of the calling agent's Workers the same thing at once (all, or to), each told no reply is needed; answered by the daemon, per Worker. A daemon without it answers 404.",
+    request: { body: daemonApiWorkerBroadcastBodySchema },
+    response: { body: daemonApiWorkerBroadcastResponseSchema },
   }),
   workerStop: route({
     key: "workerStop",

@@ -53,8 +53,7 @@ import {
   withChannelConversionResourceTryLock
 } from "./channelConversionFenceService";
 import { ChannelConversionBusyError, ChannelConversionError, conversionTraceAttrs, stableStringify, stateForLegacyPhase, type ChannelConversionJob, type ChannelConversionPhase } from "./channelConversionPhaseContext";
-import { assertNoActiveAttachmentTransfers, carryTaskNumberHighWater, ChannelConversionUploadsInFlightError, moveParentMessages, moveThreadMessages, prepare, prepareExternalBindingsForChannelConversion, onlineMoveAbortContext, OnlineMoveStartBudget, OnlineMoveStartBudgetExceededError, onlineMoveStatementCapMs, prepareOnlineMove, prepareTasks, prepareThreads, verify } from "./channelConversionPreparation";
-import { CHANNEL_CONVERSION_ONLINE_GATED_SWITCH_FEATURE_FLAG_KEY, CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "./featureFlagService";
+import { assertNoActiveAttachmentTransfers, carryTaskNumberHighWater, lockConversionCreatorFirst, ChannelConversionUploadsInFlightError, moveParentMessages, moveThreadMessages, prepare, prepareExternalBindingsForChannelConversion, onlineMoveAbortContext, OnlineMoveStartBudget, OnlineMoveStartBudgetExceededError, onlineMoveStatementCapMs, prepareOnlineMove, prepareTasks, prepareThreads, verify } from "./channelConversionPreparation";
 import { conversionResourceTable, restoreConversionResources } from "./channelConversionResources";
 import { countOnlineMoveRemaining, loadOnlineMoveMapping, moveOnlineMoveLateRows, onlineMoveCountsReset, runOnlineMoveBatch, ONLINE_MOVE_BATCH_THROTTLE_MS } from "./channelConversionOnlineMover";
 import { isOnlineMovePhase, type OnlineMoveRoutedPhase } from "./channelConversionReadScope";
@@ -371,13 +370,11 @@ export async function startChannelToJointConversion(input: {
   transaction?: DatabaseTransaction;
   revalidateExternalPrivacy?: ChannelConversionPrivacyRevalidator;
   /**
-   * How the conversion runs, decided by the caller. Omitted (an admin start,
-   * a command): channel_conversion_online_move_v1 for the server, read here
-   * before any lock. "fenced": today's fenced conversion, whatever the flag
-   * says. "online": the online move, whatever the flag says. A caller that
-   * starts inside its own transaction (an external invite's reservation,
-   * which holds locks already) decides before that transaction and passes
-   * it, so no flag read (a second pooled connection) runs under its locks.
+   * How the conversion runs. Omitted or "online" (an admin start, a command,
+   * an external invite's reservation): the online move. "fenced": the fenced
+   * conversion, which no production start asks for any more; it stays for
+   * the fixtures of the fenced phases a retry of a restored failed
+   * conversion still runs (retryChannelConversionJob).
    */
   mode?: "fenced" | "online";
   /**
@@ -389,8 +386,7 @@ export async function startChannelToJointConversion(input: {
   onlineBudget?: OnlineMoveStartBudget;
 }): Promise<ChannelConversionReceipt> {
   await revalidateExternalPrivacyBeforeConversion(input.revalidateExternalPrivacy, input.serverId, input.sourceChannelId);
-  // Decided before any lock: a flag read must not hold the conversion lock.
-  const onlineMove = input.mode ? input.mode === "online" : await isChannelConversionOnlineMoveEnabled(input.serverId);
+  const onlineMove = input.mode !== "fenced";
   return withChannelConversionResourceBoundedLock(input.serverId, input.sourceChannelId, conversionBusy, async (tx) => {
     if (!onlineMove) return startConversionInTransaction(tx, input);
     if (input.onlineBudget) {
@@ -477,7 +473,7 @@ export async function beginCallerOnlineMoveBudget(tx: DatabaseExecutor): Promise
 }
 
 /**
- * The online start's limits (channel_conversion_online_move_v1): a lock wait
+ * The online start's limits: a lock wait
  * longer than CHANNEL_CONVERSION_ONLINE_START_LOCK_TIMEOUT_MS (a writer or a
  * reader holding the source row or one of its threads), a statement longer
  * than CHANNEL_CONVERSION_ONLINE_START_STATEMENT_TIMEOUT_MS, a deadlock, or
@@ -520,32 +516,6 @@ export function isOnlineMoveStartAbort(error: unknown): boolean {
     current = (current as { cause?: unknown }).cause;
   }
   return false;
-}
-
-/** channel_conversion_online_move_v1, server-scoped; a failed read is off. */
-async function isChannelConversionOnlineMoveEnabled(serverId: string): Promise<boolean> {
-  try {
-    return (await evaluateFeatureFlag({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, serverId })).enabled === true;
-  } catch (error) {
-    console.warn("[ChannelConversion] online move flag read failed; starting a fenced conversion", { serverId, errorClass: errorClassOf(error) });
-    return false;
-  }
-}
-
-/**
- * Whether an external invite's connection of a private channel on `hostServerId`
- * rides the online move: both channel_conversion_online_move_v1 and
- * external_connect_online_move_v1 on for the host server. A failed read of
- * either is off (fenced). Read before the reservation's transaction.
- */
-export async function isExternalConnectOnlineMoveEnabled(hostServerId: string): Promise<boolean> {
-  if (!await isChannelConversionOnlineMoveEnabled(hostServerId)) return false;
-  try {
-    return (await evaluateFeatureFlag({ key: EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY, serverId: hostServerId })).enabled === true;
-  } catch (error) {
-    console.warn("[ChannelConversion] external connect online move flag read failed; the connection rides a fenced conversion", { serverId: hostServerId, errorClass: errorClassOf(error) });
-    return false;
-  }
 }
 
 /** The start's work in its transaction, which holds the conversion lock: fenced (today's), or online. */
@@ -1497,7 +1467,11 @@ function onlineMoveSwitchBusyCause(error: unknown): "lock" | "size" {
  * The online move's switch (step 5): one small transaction that makes the
  * source the host's joint projection once the mover moved everything
  * (`online_moved`). Shaped like the online cancel's final transaction, under
- * the same budget (5 s in all, 3 s a statement, 2 s a lock wait):
+ * the same budget (5 s in all, 3 s a statement, 2 s a lock wait). It runs
+ * behind the gated switch's writer gate and chunked verify
+ * (finishOnlineMoveSwitchGated), so its late-row recheck (4) looks at the
+ * source's own rows alone and the threads' audience (8) is left to the first
+ * cleanup batch:
  *
  *  1. the source's people read unlocked, then their users rows KEY SHARE in
  *     id order (lockJointUsersFirst), before every other lock;
@@ -1555,20 +1529,19 @@ export async function finishOnlineMoveSwitch(jobId: string): Promise<OnlineMoveS
   const [routing] = await getDb().select({ serverId: channelConversionJobs.serverId, sourceChannelId: channelConversionJobs.sourceChannelId, phase: channelConversionJobs.phase, status: channelConversionJobs.status })
     .from(channelConversionJobs).where(eq(channelConversionJobs.id, jobId)).limit(1);
   if (!routing || routing.status !== "running" || routing.phase !== "online_moved") return "idle";
-  if (await isOnlineGatedSwitchEnabled(routing.serverId)) return finishOnlineMoveSwitchGated(jobId, routing);
-  return onlineMoveSwitchTransaction(jobId, routing, null);
+  return finishOnlineMoveSwitchGated(jobId, routing);
 }
 
 type OnlineMoveSwitchOutcome = "switched" | "not_drained" | "busy" | "busy_size" | "idle";
 type OnlineMoveSwitchRouting = { serverId: string; sourceChannelId: string };
 
 /**
- * The switch's transaction (finishOnlineMoveSwitch's steps). `gate` null:
- * today's, in one transaction. A gate (the gated switch, its verify done):
- * the per-pair recheck is the verify's, so this one checks the gate and the
- * source alone, and records only the channel-level audience.
+ * The switch's transaction (finishOnlineMoveSwitch's steps), once the gated
+ * switch's verify is done: the per-pair recheck is the verify's, so this one
+ * checks the gate and the source alone, and records only the channel-level
+ * audience.
  */
-async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwitchRouting, gate: { epoch: string } | null): Promise<OnlineMoveSwitchOutcome> {
+async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwitchRouting, gate: { epoch: string }): Promise<OnlineMoveSwitchOutcome> {
   const guessedUserIds = await sourceChannelHumanIds(getDb(), routing.sourceChannelId);
   const lateRowsMax = switchLateRowsMaxForTest ?? ONLINE_MOVE_SWITCH_LATE_ROWS_MAX;
   const timing = { startedAt: performance.now(), lockStepsMs: 0 };
@@ -1593,14 +1566,12 @@ async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwi
       if (!job || job.status !== "running" || job.phase !== "online_moved" || !job.canonicalChannelId || !job.jointChannelId) return "idle";
       const canonicalChannelId = job.canonicalChannelId;
       const { onlineDrainGate, onlineDrainVerified, ...ungated } = normalizeProgress(job.progress);
-      if (gate && (!onlineDrainGateHolds(job) || onlineDrainGate?.epoch !== gate.epoch || onlineDrainVerified !== gate.epoch)) {
+      if (!onlineDrainGateHolds(job) || onlineDrainGate?.epoch !== gate.epoch || onlineDrainVerified !== gate.epoch) {
         throw new OnlineMoveSwitchBusy("gate_lost");
       }
-      // Gated: every pair was rechecked by the verify, under the gate; only
-      // the source's own rows are looked at again here (a fixed cost).
-      const mapping = gate
-        ? { local: [job.sourceChannelId], canonical: [canonicalChannelId] }
-        : await step("mapping", () => loadOnlineMoveMapping(tx, job, canonicalChannelId));
+      // Every pair was rechecked by the verify, under the gate; only the
+      // source's own rows are looked at again here (a fixed cost).
+      const mapping = { local: [job.sourceChannelId], canonical: [canonicalChannelId] };
       const late = await step("recheck", () => countOnlineMoveRemaining(tx, job, canonicalChannelId, "forward", lateRowsMax, { mapping }));
       if (late > lateRowsMax) {
         await tx.update(channelConversionJobs).set({
@@ -1608,7 +1579,7 @@ async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwi
           progress: { ...ungated, onlineSwitchReturns: (ungated.onlineSwitchReturns ?? 0) + 1, ...onlineMoveCountsReset(ungated) },
           updatedAt: currentDate(),
         }).where(eq(channelConversionJobs.id, job.id));
-        addTraceEvent("server.channel_conversion.online_move.switch_not_drained", { job_id: job.id, channel_id: job.sourceChannelId, late_rows: late, gated: gate !== null });
+        addTraceEvent("server.channel_conversion.online_move.switch_not_drained", { job_id: job.id, channel_id: job.sourceChannelId, late_rows: late, gated: true });
         return "not_drained" as const;
       }
       if (late > 0) {
@@ -1625,12 +1596,12 @@ async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwi
         await tx.select({ id: channels.id }).from(channels).where(eq(channels.id, job.sourceChannelId)).for("update");
       });
       const progress = ungated;
-      const gateLateRows = gate ? onlineDrainGate?.lateRows ?? 0 : 0;
+      const gateLateRows = onlineDrainGate?.lateRows ?? 0;
       // The off-server people and agents leave the channel, and the audience
       // (who keeps access, who is cut off) is recorded; the source becomes
-      // joint below, after the mirror's locks. Gated: the channel-level
-      // audience only; the threads are the first cleanup batch's to read.
-      const audience = await step("audience", () => audienceCutover({ tx, job, progress }, { advanceJob: false, discoverResidue: false, setJointType: false, deferThreads: gate !== null }));
+      // joint below, after the mirror's locks. The channel-level audience
+      // only; the threads are the first cleanup batch's to read.
+      const audience = await step("audience", () => audienceCutover({ tx, job, progress }, { advanceJob: false, discoverResidue: false, setJointType: false, deferThreads: true }));
       const mirror = await step("mirror_prepare", () => prepareJointHumanMembershipMirror(tx, { channelIds: [job.sourceChannelId] }, "join"));
       await step("type", async () => {
         const [updated] = await tx.update(channels).set({ type: "joint", guestVisible: false })
@@ -1668,7 +1639,7 @@ async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwi
             audienceCutoverLedger: ledger,
             onlineSwitchedAt: now.toISOString(),
             onlineSwitchLateRows: late + gateLateRows,
-            ...(gate ? { onlineSwitchGated: true } : {}),
+            onlineSwitchGated: true,
             ...onlineMoveCountsReset(progress),
             completionBroadcastAt: null,
           },
@@ -1680,14 +1651,14 @@ async function onlineMoveSwitchTransaction(jobId: string, routing: OnlineMoveSwi
         : null;
       await beforeSwitchCommitForTest?.(tx);
       addTraceEvent("server.channel_conversion.online_move.switched", {
-        job_id: job.id, channel_id: job.sourceChannelId, late_rows: late + gateLateRows, cards, gated: gate !== null,
+        job_id: job.id, channel_id: job.sourceChannelId, late_rows: late + gateLateRows, cards, gated: true,
         ...(handOff ? { external_connect_moved: handOff.moved, external_connect_refused_leavers: handOff.refusedLeavers } : {}),
         retained_users: audience.retainedUserIds.length, lost_users: audience.lostUserIds.length, lost_agents: audience.lostAgentIds.length,
       });
       return "switched" as const;
     });
   } catch (error) {
-    return onlineMoveSwitchBusyOutcome(error, jobId, routing, timing, gate ? "switch" : null);
+    return onlineMoveSwitchBusyOutcome(error, jobId, routing, timing, "switch");
   }
 }
 
@@ -1701,7 +1672,7 @@ function onlineMoveSwitchBusyOutcome(
   jobId: string,
   routing: OnlineMoveSwitchRouting,
   timing: { startedAt: number; lockStepsMs: number },
-  gatedStep: "gate" | "verify" | "switch" | null,
+  gatedStep: "gate" | "verify" | "switch",
 ): "busy" | "busy_size" {
   if (error instanceof OnlineMoveSwitchBusy || error instanceof ChannelConversionBusyError || isOnlineMoveStartAbort(error)) {
     const elapsedMs = performance.now() - timing.startedAt;
@@ -1711,7 +1682,7 @@ function onlineMoveSwitchBusyOutcome(
       elapsed_ms: Math.round(elapsedMs), lock_steps_ms: Math.round(timing.lockStepsMs),
       error_class: error instanceof OnlineMoveSwitchBusy ? error.reason
         : error instanceof OnlineMoveStartBudgetExceededError ? "OnlineMoveBudgetExceeded" : classifyConversionErrorClass(error),
-      ...(gatedStep ? { gated_step: gatedStep } : {}),
+      gated_step: gatedStep,
     });
     return cause === "size" ? "busy_size" : "busy";
   }
@@ -1740,13 +1711,6 @@ export function setOnlineDrainVerifyChunkForTest(chunk: typeof drainVerifyChunkF
   drainVerifyChunkForTest = chunk;
 }
 
-let gatedSwitchForTest: boolean | null = null;
-/** Test seam: the gated switch on (true) or off (false) whatever channel_conversion_online_gated_switch_v1 says; null reads the flag. */
-export function setOnlineGatedSwitchForTest(on: boolean | null): void {
-  if (process.env.NODE_ENV !== "test") throw new Error("online switch seams are test-only");
-  gatedSwitchForTest = on;
-}
-
 type OnlineDrainGateReport = { outcome: OnlineMoveSwitchOutcome | "error"; refusalMs: number; verifyTransactions: number; lateRows: number };
 let drainGateHooksForTest: {
   /** After the gate committed, before the first verify transaction. */
@@ -1762,21 +1726,10 @@ export function setOnlineDrainGateHooksForTest(hooks: typeof drainGateHooksForTe
   drainGateHooksForTest = hooks;
 }
 
-/** channel_conversion_online_gated_switch_v1, server-scoped; a failed read is off (today's switch). */
-async function isOnlineGatedSwitchEnabled(serverId: string): Promise<boolean> {
-  if (gatedSwitchForTest !== null) return gatedSwitchForTest;
-  try {
-    return (await evaluateFeatureFlag({ key: CHANNEL_CONVERSION_ONLINE_GATED_SWITCH_FEATURE_FLAG_KEY, serverId })).enabled === true;
-  } catch (error) {
-    console.warn("[ChannelConversion] gated switch flag read failed; switching in one transaction", { serverId, errorClass: errorClassOf(error) });
-    return false;
-  }
-}
-
 /**
- * The gated switch (channel_conversion_online_gated_switch_v1, #wg-rbac:#114
- * PR c): the switch's per-pair recheck taken out of its transaction, so the
- * switch does a fixed amount of work whatever the channel's thread count.
+ * The gated switch (#wg-rbac:#114 PR c): the switch's per-pair recheck
+ * taken out of its transaction, so the switch does a fixed amount of work
+ * whatever the channel's thread count.
  *
  *  1. The gate (setOnlineDrainGate): the conversion lock exclusively (it
  *     waits out the writers in flight, at most the switch's lock wait), the
@@ -1788,9 +1741,9 @@ async function isOnlineGatedSwitchEnabled(serverId: string): Promise<boolean> {
  *     ONLINE_DRAIN_VERIFY_CHUNK_PAIRS at a time, moving any row written before
  *     the gate (more than the switch moves: back to the mover), the gate's
  *     cursor committed with each; the last marks the gate verified.
- *  3. The switch (onlineMoveSwitchTransaction with the gate): as today's,
- *     less the per-pair recheck (the gate and the source alone) and the
- *     threads' audience (the first cleanup batch's).
+ *  3. The switch (onlineMoveSwitchTransaction): checks the gate and the
+ *     source alone (the per-pair recheck is the verify's) and leaves the
+ *     threads' audience to the first cleanup batch.
  *
  * Any outcome but switched clears the gate (clearOnlineDrainGate); a crash
  * leaves it to the next driver pass (runOnlineMoveJob) or the next gate,
@@ -1890,7 +1843,7 @@ async function setOnlineDrainGate(jobId: string, routing: OnlineMoveSwitchRoutin
  * ONLINE_DRAIN_VERIFY_TRANSACTION_MS is spent: in each chunk the rows the
  * move would still move (countOnlineMoveRemaining), moved here when there are
  * at most `lateRowsMax` and counted again (one held by someone: busy), or the
- * job sent back to the mover when there are more (not_drained, as today's
+ * job sent back to the mover when there are more (not_drained, as the
  * switch). The cursor, and once every pair is clean the verified mark,
  * commit with it. The gate gone or replaced: busy.
  */
@@ -2526,6 +2479,8 @@ const ONLINE_MOVE_CANCEL_SOURCE_LOCK_TIMEOUT = "500ms";
 
 /** The phases whose transaction writes the source channel's people into the joint (audienceCutover's run ends with the finalize). */
 const AUDIENCE_WRITING_PHASES: ReadonlySet<ChannelConversionPhase> = new Set(["audience_cutover", "finalize"]);
+/** The phases whose inserts name the job's creator and the host server (the joint, its threads' and task conversations' pairs): lockConversionCreatorFirst. */
+const CREATOR_NAMING_PHASES: ReadonlySet<ChannelConversionPhase> = new Set(["prepare", "prepare_threads"]);
 
 /** Everyone in the source channel, sorted. */
 async function sourceChannelHumanIds(executor: DatabaseExecutor, sourceChannelId: string): Promise<string[]> {
@@ -2596,6 +2551,11 @@ async function runOnePhase(job: ChannelConversionJob, tracer: Tracer, traceParen
         await lockJointUsersFirst(outer, { userIds: audienceUserIds });
         phaseUsersLockObserverForTest?.(job.id);
       }
+      // The joint and its pairs name the creator and the host server: their
+      // users row, then the host's servers row, first (before the conversion
+      // lock), as the audience's above. A job's creator and server never change.
+      const namesCreator = CREATOR_NAMING_PHASES.has(job.phase);
+      if (namesCreator) await lockConversionCreatorFirst(outer, job);
       const attempt = await withChannelConversionResourceTryLock(job.serverId, job.sourceChannelId, async (lockedTx) => {
         try {
           await lockedTx.transaction(async (tx) => {
@@ -2605,6 +2565,8 @@ async function runOnePhase(job: ChannelConversionJob, tracer: Tracer, traceParen
               .where(eq(channelConversionJobs.id, job.id))
               .limit(1);
             if (!current || current.status === "done" || current.phase === "done" || current.status === "canceled" || current.status === "failed") return;
+            // A phase that names the creator, not read as one above: the next pass takes its locks.
+            if (CREATOR_NAMING_PHASES.has(current.phase) && !namesCreator) return;
             if (AUDIENCE_WRITING_PHASES.has(current.phase)) {
               const locked = new Set(audienceUserIds ?? []);
               if (!audienceUserIds || (await sourceChannelHumanIds(tx, current.sourceChannelId)).some((id) => !locked.has(id))) return;
@@ -2703,7 +2665,7 @@ type RollbackStep = <T>(step: string, work: () => Promise<T>) => Promise<T>;
 const runRollbackStep: RollbackStep = (_step, work) => work();
 
 async function rollbackConversionToSource(tx: DatabaseExecutor, job: ChannelConversionJob, step: RollbackStep = runRollbackStep): Promise<void> {
-  // An online move (channel_conversion_online_move_v1) admits writers and
+  // An online move admits writers and
   // routes the source's new messages to the canonical channel: the route
   // goes back to the source only under the source row's FOR UPDATE (the
   // writers' storage resolution holds it FOR KEY SHARE), and the job leaves

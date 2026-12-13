@@ -57,7 +57,8 @@ interface InternalSlot {
 function sameRect(a: FrameHostRect | null, b: FrameHostRect | null): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height;
+  return a.left === b.left && a.top === b.top && a.width === b.width && a.height === b.height
+    && (a.clip?.left ?? 0) === (b.clip?.left ?? 0) && (a.clip?.right ?? 0) === (b.clip?.right ?? 0);
 }
 
 function sameVisibility(a: FrameHostVisibility, b: FrameHostVisibility): boolean {

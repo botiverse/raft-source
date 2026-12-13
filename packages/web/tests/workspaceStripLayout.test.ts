@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { NAME_MAX_PX, NAME_MIN_PX, STRIP_SLOT_PX, reorderAfterDrag, stripCapacity, stripFreePx, stripItems, stripNamePx } from "../src/components/topbar/workspaceStripLayout";
+import { NAME_MAX_PX, NAME_MIN_PX, STRIP_SLOT_PX, autospaceGapPx, reorderAfterDrag, stripCapacity, stripFreePx, stripItems, stripNamePx } from "../src/components/topbar/workspaceStripLayout";
 import { NAME_GLOBE_PX, switcherFloorPx } from "../src/components/topbar/useStripLayout";
 
 // Task #140: title-bar workspace strip — space decides the count, switcher order
@@ -108,4 +108,18 @@ test("the switcher's floor is everything but the name's text: box, avatar, globe
   // with that gap: NAME_GLOBE_PX more than a private one.
   assert.equal(switcherFloorPx({ boxPx: 22, partsPx: [27, 12, 13], gapsPx: 16 + 8 }), 77 + NAME_GLOBE_PX);
   assert.equal(switcherFloorPx({ boxPx: 22.5, partsPx: [27, 12], gapsPx: 16 }), 78, "rounds up: a floor a fraction short still overflows");
+});
+
+test("autospaceGapPx: 1/8 em where an ideograph meets a letter or digit", () => {
+  assert.equal(autospaceGapPx("Raft", 16), 0);
+  assert.equal(autospaceGapPx("中文", 16), 0);
+  assert.equal(autospaceGapPx("Raft团队2", 16), 4, "two boundaries at 16px");
+  assert.equal(autospaceGapPx("中文English中文123中", 16), 8, "4 boundaries, as Chrome 158 measures");
+  assert.equal(autospaceGapPx("中文 English", 16), 0, "a typed space already separates them");
+  assert.equal(autospaceGapPx("한국어Raft", 16), 2, "Hangul is spaced too");
+  assert.equal(autospaceGapPx("中文(abc)", 16), 0, "punctuation gets none");
+  assert.equal(autospaceGapPx("日本語のRaft", 13), 13 / 8);
+  assert.equal(autospaceGapPx("コーヒーRaft", 16), 2, "ー is kana");
+  assert.equal(autospaceGapPx("Cafe\u0301中", 16), 2, "a combining mark stays with its letter");
+  assert.equal(autospaceGapPx("中Ｒ１", 16), 0, "full-width letters and digits get none");
 });

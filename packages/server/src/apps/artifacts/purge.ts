@@ -5,6 +5,11 @@
 //
 // - `count` deletes nothing: how many Artifacts, versions and comments the
 //   server has, and its blobs and their bytes (the purge's count report).
+//   In production it runs on the read replica as raft_server_search_ro, which may read
+//   only the columns it uses (items id, server_id, home_kind,
+//   home_channel_id; versions and comments item_id; blobs server_id,
+//   size_bytes; migration search_ro_artifacts_purge_count): a new column
+//   here needs a grant, never a content column (Tenny, #proj-raft-computer:#55).
 // - Both leave an Artifact homed in one of `keepChannelIds` (a joint channel
 //   or projection, a joint's storage channel, a migration receipt channel,
 //   what is under them): other

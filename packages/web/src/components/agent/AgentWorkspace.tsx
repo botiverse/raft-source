@@ -1,6 +1,7 @@
 import { refusalSentenceOf } from "../../utils/apiErrorResponse";
-import { Button, InlineCode, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Separator, Spinner, MarkdownLink, ScrollArea, TableScroll } from "@botiverse/raft-ui";
+import { Button, InlineCode, SegmentedControl, SegmentedControlItem, SegmentedControlLabel, Separator, Spinner, ScrollArea, TableScroll } from "@botiverse/raft-ui";
 import { useEffect, useState, useCallback, useRef } from "react";
+import type { ReactNode } from "react";
 import {
   ChevronRight,
   FolderClosed,
@@ -27,7 +28,7 @@ import { useColumnWidth } from "../../store/columnWidthStore";
 import ColumnResizeHandle from "../ui/ColumnResizeHandle";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { transparentImageBackgroundClass } from "../../utils/imagePreviewStyles";
-import { MARKDOWN_BLOCKQUOTE_BASE_CLASS } from "../markdown/MarkdownContent";
+import { MARKDOWN_BLOCKQUOTE_BASE_CLASS, MarkdownLink } from "../markdown/MarkdownContent";
 import CodeBlock from "../markdown/CodeBlock";
 import CopyIconButton from "../ui/CopyIconButton";
 import { useAgentStore } from "../../store/agentStore";
@@ -77,12 +78,24 @@ function workspaceViewPreferenceKey(agentId: string) {
   return `slock:agentWorkspace:${agentId}:showHidden`;
 }
 
+/**
+ * A link in a file the agent wrote (the workspace's markdown preview): untrusted markdown's one link
+ * (MarkdownContent MarkdownLink), so a web link is content, decided like a message's (`webLinkProps`, the one link
+ * decision, #proj-workspace:#506), a link to Raft's own page keeps its own way, and another application's
+ * (obsidian://) asks first.
+ */
+export function WorkspaceMarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  return <MarkdownLink href={href}>{children}</MarkdownLink>;
+}
+
 // Stable plugin list / component map for the workspace markdown preview —
 // passing fresh literals would re-mount ReactMarkdown's AST on every render.
 const WORKSPACE_MARKDOWN_REMARK_PLUGINS: NonNullable<Options["remarkPlugins"]> = [remarkGfm, remarkCjkFriendly];
 const WORKSPACE_MARKDOWN_COMPONENTS: Components = {
   pre: ({ children }) => (
-    <CodeBlock className="text-foreground [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0">
+    // Fenced code in a Markdown preview has the wrap toggle, as in a message,
+    // and follows the same remembered choice.
+    <CodeBlock wrapToggle className="text-foreground [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0">
       {children}
     </CodeBlock>
   ),
@@ -96,15 +109,7 @@ const WORKSPACE_MARKDOWN_COMPONENTS: Components = {
     }
     return <code className={className}>{children}</code>;
   },
-  a: ({ href, children }) => (
-    <MarkdownLink
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-    >
-      {children}
-    </MarkdownLink>
-  ),
+  a: ({ href, children }) => <WorkspaceMarkdownLink href={href}>{children}</WorkspaceMarkdownLink>,
   p: ({ children }) => <p className="mb-2 last:mb-0">{children}</p>,
   ul: ({ children, className, ...props }) => (
     <ul

@@ -476,9 +476,8 @@ test("share-audience widenTo: offered to the author and an admin, never to a mem
   assert.deepEqual(await audience(world.who.owner, world.secret, world.team.id), ["server", "public"]);
   // Everyone in #team sees the page already: nothing to offer.
   assert.deepEqual(await audience(world.who.owner, world.page, world.team.id), []);
-  // The service, as share-audience asks it: a delegated actor gets nothing, the author both.
+  // The service, as share-audience asks it: the author both.
   const [page] = await getDb().select().from(artifactItems).where(eq(artifactItems.id, world.page.id));
-  assert.deepEqual(await widerHomesFor({ type: "delegated", id: world.owner.id, agentId: world.agentIn.id, serverId: world.serverId }, page!), []);
   assert.deepEqual(await widerHomesFor({ type: "user", id: world.owner.id, serverId: world.serverId }, page!), ["server", "public"]);
   // A name taken in the server: only public is left to offer, and it reaches them too.
   await getDb().insert(artifactItems).values({ id: `pt_${randomUUID()}`, serverId: world.serverId, urlKey: randomUUID(), name: world.page.name, title: "Same name", homeKind: "server", createdByType: "user", createdById: world.owner.id });
@@ -487,8 +486,6 @@ test("share-audience widenTo: offered to the author and an admin, never to a mem
   assert.deepEqual(await refused(world.who.owner, world.page, wide.id), [{ to: "server", reason: "name_taken", name: world.page.name }]);
   // One who may not move it still hears only "forbidden", never the name's holder.
   assert.deepEqual(await refused(world.who.reader, world.page, wide.id), [{ to: "server", reason: "forbidden" }]);
-  // The service: a delegated actor is refused each larger home.
-  assert.deepEqual((await widerHomeChoices({ type: "delegated", id: world.owner.id, agentId: world.agentIn.id, serverId: world.serverId }, page!)).map((choice) => [choice.to, choice.refusal?.kind]), [["server", "forbidden"], ["public", "forbidden"]]);
 });
 
 limitedTest("share is a write: limited with the other writes (429 RATE_LIMITED)", async ({ app, seed }) => {

@@ -341,7 +341,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         data-presentation={presentation}
         edge={containerEdge}
         className={containerClassName}
@@ -363,7 +362,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         data-presentation={presentation}
         data-profile-type="computer"
         edge={containerEdge}
@@ -382,7 +380,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         data-presentation={presentation}
         edge={containerEdge}
         className={containerClassName}
@@ -406,7 +403,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         edge="inset"
         className={framed ? "flex min-h-0 min-w-0 flex-1 flex-col bg-layer-canvas" : "absolute inset-0 z-cover flex min-h-0 min-w-0 flex-col bg-layer-canvas lg:relative lg:inset-auto lg:z-auto"}
         style={agentDetailStyle}
@@ -425,7 +421,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         data-presentation={presentation}
         edge={containerEdge}
         className={containerClassName}
@@ -456,7 +451,6 @@ export default function ConnectedProfilePanel({
     return (
       <ProfilePanel
         data-testid="profile-panel"
-        data-otter-dock="profile"
         data-presentation={presentation}
         edge={containerEdge}
         className={containerClassName}

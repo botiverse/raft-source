@@ -18,6 +18,7 @@ import type { ChannelAgent, ChannelExternalMember, ChannelHuman } from "../../ho
 import AvatarSlot from "../ui/AvatarSlot";
 import Tooltip from "../ui/Tooltip";
 import { MEMBERS_STRIP_TOOLTIP_DELAY_MS } from "./membersStripTooltipDelay";
+import { EXTERNAL_MEMBER_LABEL_ID, EXTERNAL_MEMBERS_SUMMARY_ID, externalMembersWording } from "./externalMemberWording";
 export { MemberAvatarPreloader } from "./MemberAvatarPreloader";
 
 /** v2 members strip (Artea 2026-08-06「重量随风险」): the channel IS its
@@ -136,7 +137,7 @@ export function MembersStrip({
 }: {
   channelAgents: ChannelAgent[];
   channelHumans: ChannelHuman[];
-  /** Slack participants of a bridged channel (display-only, never Raft members). */
+  /** Slack or Feishu participants of a bridged channel (display-only, never Raft members). */
   channelExternalMembers?: ChannelExternalMember[];
   loading: boolean;
   onOpen: () => void;
@@ -169,11 +170,12 @@ export function MembersStrip({
     ? formatMessage({ id: "message.chatPanel.overflow.membersLoading" })
     : channelExternalMembers.length > 0
       ? formatMessage(
-        { id: "message.chatPanel.overflow.membersSummaryWithSlack" },
+        { id: EXTERNAL_MEMBERS_SUMMARY_ID[externalMembersWording(channelExternalMembers)] },
         {
           humans: channelHumans.length,
           agents: channelAgents.length,
           slack: channelExternalMembers.length,
+          external: channelExternalMembers.length,
         },
       )
       : formatMessage(
@@ -275,7 +277,7 @@ export function MembersStrip({
           })}
           {!loading && externalMembers.map((member) => {
             const label = formatMessage(
-              { id: "message.chatPanel.overflow.slackMemberLabel" },
+              { id: EXTERNAL_MEMBER_LABEL_ID[member.provider] },
               { name: member.displayName },
             );
             return (

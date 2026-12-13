@@ -468,14 +468,14 @@ test("a failed token refresh the SDK swallows is still recorded on the failure, 
 test("a refresh the provider refused with a 4xx turns an OAuth failure into reconnect-required, keeping its trace reasons", async () => {
   // The SDK swallows a 4xx refresh whose body is not a standard OAuth error; the call then ends in
   // Raft's refresh guard. Pin that the SDK still raises a ServerError for both bodies seen in production.
-  for (const body of ["<html>Bad Request</html>", JSON.stringify({ error: "token_revoked_upstream" })]) {
+  for (const [body, errorCode] of [["<html>Bad Request</html>", "unparsed"], [JSON.stringify({ error: "token_revoked_upstream" }), "token_revoked_upstream"]]) {
     const observed = observeOAuthRefresh((async () => new Response(body, { status: 400 })) as typeof fetch);
     await assert.rejects(refreshAuthorization("https://auth.example.test", {
       clientInformation: { client_id: "c" },
       refreshToken: "synthetic-refresh",
       fetchFn: observed.fetch,
     }), ServerError);
-    assert.deepEqual(observed.outcome(), { status: 400 });
+    assert.deepEqual(observed.outcome(), { status: 400, errorCode });
   }
   // A standard "try again later" body is noted as a flag only, and keeps the failure transient.
   for (const code of ["temporarily_unavailable", "server_error"]) {
@@ -485,7 +485,7 @@ test("a refresh the provider refused with a 4xx turns an OAuth failure into reco
       refreshToken: "synthetic-refresh",
       fetchFn: observed.fetch,
     }));
-    assert.deepEqual(observed.outcome(), { status: 400, transientError: true });
+    assert.deepEqual(observed.outcome(), { status: 400, transientError: true, errorCode: code });
   }
   const guard = () => normalizeManagedMcpClientError(new Error("Managed MCP OAuth token refresh is temporarily unavailable"), false, "oauth");
 
@@ -514,4 +514,35 @@ test("a refresh the provider refused with a 4xx turns an OAuth failure into reco
   const provider = new ManagedMcpOAuthProvider({ redirectUrl: "https://raft.example.test/callback" }, async () => {});
   const viaRequest = managedMcpRequestFailure(new Error("Managed MCP OAuth token refresh is temporarily unavailable"), false, {}, provider, "none", { status: 400 });
   assert.equal(viaRequest.code, "managed_mcp_oauth_required");
+});
+
+test("a refused refresh keeps only the body's OAuth error code, when it is a short token (#proj-apps:#145)", async () => {
+  const outcomeOf = async (body: string, status = 400) => {
+    const observed = observeOAuthRefresh((async () => new Response(body, { status })) as typeof fetch);
+    await assert.rejects(refreshAuthorization("https://auth.example.test", {
+      clientInformation: { client_id: "c" },
+      refreshToken: "synthetic-refresh",
+      fetchFn: observed.fetch,
+    }));
+    return observed.outcome();
+  };
+  const secret = "alice.private@example.test pin 4821";
+  assert.deepEqual(await outcomeOf(JSON.stringify({ error: "invalid_request", error_description: secret })), { status: 400, errorCode: "invalid_request" });
+  assert.deepEqual(await outcomeOf(JSON.stringify({ error: "x.y-Z_9" }), 401), { status: 401, errorCode: "x.y-Z_9" });
+  for (const body of [
+    JSON.stringify({ error: secret }),
+    JSON.stringify({ error: "a".repeat(65) }),
+    JSON.stringify({ error: 42 }),
+    JSON.stringify(["invalid_grant"]),
+    `<html>${secret}</html>`,
+    JSON.stringify({ error: "invalid_grant", padding: "x".repeat(17 * 1024) }),
+  ]) {
+    const outcome = await outcomeOf(body);
+    assert.deepEqual(outcome, { status: 400, errorCode: "unparsed" }, body.slice(0, 60));
+  }
+  for (const body of ["", "  ", JSON.stringify({ message: secret }), JSON.stringify({ error: null })]) {
+    assert.deepEqual(await outcomeOf(body), { status: 400, errorCode: "absent" }, body.slice(0, 60));
+  }
+  // Only a 4xx body is read.
+  assert.deepEqual(await outcomeOf(JSON.stringify({ error: "invalid_grant" }), 503), { status: 503 });
 });

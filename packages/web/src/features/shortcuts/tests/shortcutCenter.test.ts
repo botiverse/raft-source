@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { matchCombo, matchComboEitherMod, matchComboPhysical } from "../match";
+import { matchCombo, matchComboEitherMod } from "../match";
 import { conflictKeysOf, findDefaultConflicts, getShortcutCommand, scopesOverlap } from "../registry";
 import type { ShortcutCommand } from "../registry";
 import { overridesOf, publishShortcutUser, currentShortcutOverrides } from "../overridesState";
@@ -21,16 +21,11 @@ test("⌃ on a Mac is its own modifier; elsewhere a stored ⌃ is Ctrl, as mod i
   assert.equal(matchCombo({ key: "j", ctrlKey: true }, J, "mac"), false, "unchanged: Ctrl isn't ⌘");
 });
 
-test("eitherMod takes ⌘ or Ctrl on any platform; physical matches the key's place only", () => {
+test("eitherMod takes ⌘ or Ctrl on any platform", () => {
   const z = { mod: true, key: "Z" };
   assert.equal(matchComboEitherMod({ key: "z", ctrlKey: true }, z), true);
   assert.equal(matchComboEitherMod({ key: "z", metaKey: true }, z), true);
   assert.equal(matchComboEitherMod({ key: "z", ctrlKey: true, shiftKey: true }, z), false);
-  const period = { mod: true, shift: true, key: "." };
-  assert.equal(matchComboPhysical({ key: ">", code: "Period", ctrlKey: true, shiftKey: true }, period, "other"), true, "US");
-  assert.equal(matchComboPhysical({ key: ":", code: "Period", ctrlKey: true, shiftKey: true }, period, "other"), true, "German");
-  assert.equal(matchComboPhysical({ key: ".", code: "Comma", ctrlKey: true, shiftKey: true }, period, "other"), false);
-  assert.equal(matchComboPhysical({ key: ">", code: "Period", metaKey: true, shiftKey: true }, period, "mac"), true);
 });
 
 test("conflicts: a layer overlaps every scope; ⌘/ and ⌘⇧/ are one key on the web, two in the desktop menus", () => {
@@ -48,15 +43,12 @@ test("conflicts: a layer overlaps every scope; ⌘/ and ⌘⇧/ are one key on t
   assert.ok(findDefaultConflicts([command("a", "lightbox", "J"), command("b", "conversation", "J")]).length > 0, "a layer's command collides with a focus scope's");
 });
 
-test("the person's changes: the map, the otter's Settings-era choice, and platform-only commands", () => {
+test("the person's changes: the map and platform-only commands", () => {
   assert.deepEqual(overridesOf(null), {});
-  const user = { shortcutOverrides: { search: [{ key: "J", mod: true as const }], nope: [] }, assistantOtterShortcut: "Mod+Alt+KeyO" };
+  const user = { shortcutOverrides: { search: [{ key: "J", mod: true as const }], nope: [] } };
   const overrides = overridesOf(user);
   assert.deepEqual(overrides.search, [{ key: "J", mod: true }]);
-  assert.deepEqual(overrides["assistant-otter"], [{ mod: true, alt: true, shift: false, key: "O" }]);
   assert.equal(overridesOf(user), overrides, "memoized per account object");
-  assert.deepEqual(overridesOf({ assistantOtterShortcut: "off" })["assistant-otter"], [], "turned off: no shortcut");
-  assert.deepEqual(overridesOf({ shortcutOverrides: { "assistant-otter": [J] }, assistantOtterShortcut: "off" })["assistant-otter"], [J], "the panel's map wins");
   const search = getShortcutCommand("search");
   assert.deepEqual(resolvedCombos(search, "other", overrides), [{ key: "J", mod: true }]);
   assert.deepEqual(resolvedCombos(search, "other", {}), [{ mod: true, key: "K" }]);
@@ -69,6 +61,11 @@ test("the person's changes: the map, the otter's Settings-era choice, and platfo
   assert.equal(currentShortcutOverrides(), overrides);
   publishShortcutUser(null);
   assert.deepEqual(currentShortcutOverrides(), {});
+});
+
+test("a retired command's change (the personal assistant's otter) is dropped when read, so the next save writes it out; an unknown id is kept", () => {
+  const user = { shortcutOverrides: { "assistant-otter": [{ key: "O", mod: true as const }], search: [J], "from-a-newer-build": [] } };
+  assert.deepEqual(Object.keys(overridesOf(user)).sort(), ["from-a-newer-build", "search"]);
 });
 
 test("nextOverrides: a change back to the default is stored as no change", () => {
@@ -100,7 +97,7 @@ test("checkRecordedBinding: single key, pair key, reserved, desktop menu, fixed 
   const taken = checkRecordedBinding("sidebar", { mod: true, key: "K" }, {}, "other");
   assert.deepEqual(taken?.kind === "conflict" && [taken.others.map((other) => other.id), taken.canSwap], [["search"], true]);
   assert.equal(checkRecordedBinding("sidebar", { mod: true, key: "K" }, { search: [J] }, "other"), null, "free once search moved");
-  assert.equal(checkRecordedBinding("search-thread", { mod: true, key: "E" }, { "search-channel": [{ mod: true, key: "E" }] }, "other"), null, "a channel and a thread never overlap");
+  assert.equal(checkRecordedBinding("search-thread", { mod: true, key: "G" }, { "search-channel": [{ mod: true, key: "G" }] }, "other"), null, "a channel and a thread never overlap");
   const unbound = checkRecordedBinding("sidebar", { mod: true, key: "K" }, { sidebar: [] }, "other");
   assert.equal(unbound?.kind === "conflict" && unbound.canSwap, false, "no keys to give: no Swap");
 });
@@ -130,4 +127,29 @@ test("every clashing command is reported; Swap only for one command, and only wh
   assert.deepEqual(unsafe?.kind === "conflict" && [unsafe.others.map((other) => other.id), unsafe.canSwap], [["search"], false], "Search taking ⌘F would clash with the thread's, an Artifact's and Settings' find");
   const safe = checkRecordedBinding("open-help", { mod: true, key: "K" }, {}, "other");
   assert.equal(safe?.kind === "conflict" && safe.canSwap, true, "Search can take ⌘/: nothing else has it");
+});
+
+test("voice-dictation conflicts are skipped while voice_dictation_v1 is off, and enforced across both composer and commentBox while on", () => {
+  const dictationDefault = { mod: true, shift: true, key: "S" };
+  // Flag off (default): binding another command to ⌘⇧S / Ctrl+Shift+S sees no phantom conflict.
+  assert.equal(checkRecordedBinding("search", dictationDefault, {}, "other"), null);
+  assert.equal(checkRecordedBinding("send-as-task", dictationDefault, {}, "mac"), null);
+  assert.equal(checkRecordedBinding("comment-other-action", dictationDefault, {}, "other"), null);
+
+  // Flag on (`voiceDictation: true`): catches collisions in composer, commentBox, and global scopes.
+  const onSearch = checkRecordedBinding("search", dictationDefault, {}, "other", { voiceDictation: true });
+  assert.deepEqual(onSearch?.kind === "conflict" && [onSearch.others.map((other) => other.id), onSearch.canSwap], [["voice-dictation"], true]);
+
+  const onSidebar = checkRecordedBinding("sidebar", dictationDefault, {}, "mac", { voiceDictation: true });
+  assert.deepEqual(onSidebar?.kind === "conflict" && [onSidebar.others.map((other) => other.id), onSidebar.canSwap], [["voice-dictation"], true]);
+
+  const onCommentOther = checkRecordedBinding("comment-other-action", dictationDefault, {}, "other", { voiceDictation: true });
+  assert.deepEqual(onCommentOther?.kind === "conflict" && [onCommentOther.others.map((other) => other.id), onCommentOther.canSwap], [["voice-dictation"], false], "voice-dictation cannot swap onto ⌘Enter (locked composer send)");
+
+  // Rebinding voice-dictation onto ⌘F clashes with channel search, thread search, and Artifact find.
+  const onFind = checkRecordedBinding("voice-dictation", { mod: true, key: "F" }, {}, "other", { voiceDictation: true });
+  assert.deepEqual(
+    onFind?.kind === "conflict" && [onFind.others.map((other) => other.id), onFind.canSwap],
+    [["search-channel", "search-thread", "artifact-find"], false],
+  );
 });

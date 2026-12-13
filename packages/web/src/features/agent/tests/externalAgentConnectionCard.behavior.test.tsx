@@ -7,6 +7,9 @@ import { MemoryRouter } from "react-router-dom";
 
 import { AgentDetailPanel } from "../AgentDetailPanel";
 import { ExternalAgentConnectionCard } from "../ExternalAgentConnectionCard";
+import { ExternalAgentCardOriginRow } from "../ExternalAgentCardOriginRow";
+import { ExternalAgentCredentialList } from "../ExternalAgentCredentialList";
+import { DescriptionList } from "@botiverse/raft-ui";
 import { externalConnectionState, PAGE_CREDENTIAL_NAME } from "../externalAgentSetup";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { useAgentStore } from "../../../store/agentStore";
@@ -170,6 +173,26 @@ test("Revoke asks with a danger confirm, then deletes that credential", async ()
   await waitFor(() => assert.equal(screen.getAllByTestId("external-agent-credential-row").length, 1));
 });
 
+// Warden's pre-flag item 3 (#raft-architecture:#64 ebd9838e): a person's key handed to an agent (an
+// agent:create_external card's login) says who issued it and which agent got it; any other key says neither.
+test("a key delivered to an agent says who issued it and to whom; a person's own key does not", () => {
+  useAgentStore.setState({ agents: [{ id: "agent-scout", name: "scout" }] } as never);
+  useServerStore.setState({ members: [{ userId: "user-a", name: "ann", displayName: "Ann" }] } as never);
+  const delivered = { ...CLI, id: "cred-card", name: "Card login", issuedVia: "human", issuedByUserId: "user-a", deliveredToAgentId: "agent-scout" };
+  const gone = { ...CLI, id: "cred-gone", name: "Gone", issuedVia: "human", issuedByUserId: "user-x", deliveredToAgentId: "agent-gone" };
+  const own = { ...CLI, issuedVia: "human", issuedByUserId: "user-a", deliveredToAgentId: null };
+  render(createElement(TestIntlProvider, null, createElement(ExternalAgentCredentialList, {
+    credentials: [delivered, gone, own, PAGE], loading: false, listError: false, disabled: false, onReplace: noop, onRevoke: noop,
+  })));
+  const rows = screen.getAllByTestId("external-agent-credential-row");
+  assert.equal(within(rows[0]!).getByTestId("external-agent-credential-delivered").textContent, fmt("agent.externalCard.credentialDelivered", { person: "Ann", agent: "@scout" }));
+  // Someone no longer on the server, an agent since removed: said without a name, never left blank.
+  assert.equal(within(rows[1]!).getByTestId("external-agent-credential-delivered").textContent,
+    fmt("agent.externalCard.credentialDelivered", { person: en["agent.externalCard.origin.someone"], agent: en["agent.externalCard.origin.removedAgent"] }));
+  assert.ok(within(rows[2]!).queryByTestId("external-agent-credential-delivered") === null, "a person's own key");
+  assert.ok(within(rows[3]!).queryByTestId("external-agent-credential-delivered") === null, "a row from an older server");
+});
+
 test("a member sees credentials for their own agent, never for somebody else's", async () => {
   const get = stubCredentials([CLI]);
   const own = renderAgent({ setupState: "credential_minted" }, { role: "member" });
@@ -285,4 +308,99 @@ test("the card records a revoke only after the server deleted the credential", a
   }
   await waitFor(() => assert.equal(screen.getAllByTestId("external-agent-credential-row").length, 1));
   assert.deepEqual(await events(), [["action", "credential_revoked", "profile_card", "existing_agent"]]);
+});
+
+// An agent made from an agent's agent:create_external card (#raft-architecture:#63): its page says who confirmed,
+// proposed and runs it, from the payload's `cardOrigin`; nothing for any other agent. Never "connected".
+test("the agent page's origin line: confirmed by a person, proposed by and run by the agent (or signed in by a person)", () => {
+  useAgentStore.setState({ agents: [{ id: "agent-scout", name: "scout" }] } as never);
+  useServerStore.setState({ members: [{ userId: "user-a", name: "ann", displayName: "Ann" }] } as never);
+  const origin = { proposedByAgentId: "agent-scout", runByAgentId: "agent-scout", confirmedByUserId: "user-a", cardMessageId: "card-1" };
+  const view = (cardOrigin: Record<string, unknown> | undefined) => render(createElement(TestIntlProvider, null,
+    createElement(DescriptionList, null, createElement(ExternalAgentCardOriginRow, { agent: { id: "agent-new", name: "deploy-bot", cardOrigin: cardOrigin as never } }))));
+  view(origin);
+  assert.equal(screen.getByTestId("agent-card-origin").textContent, "OriginConfirmed by Ann, proposed by @scout, run by @scout");
+  cleanup();
+  view({ ...origin, runByAgentId: null });
+  assert.match(screen.getByTestId("agent-card-origin").textContent ?? "", /proposed by @scout, signed in by a person/);
+  cleanup();
+  view(undefined);
+  assert.ok(screen.queryByTestId("agent-card-origin") === null, "no line for an agent no card made");
+  cleanup();
+  // Without the card's id (sent only to who may cancel: Tenny, #64 4a58f9be) the line is the same.
+  view({ proposedByAgentId: "agent-scout", runByAgentId: "agent-scout", confirmedByUserId: "user-a" });
+  assert.equal(screen.getByTestId("agent-card-origin").textContent, "OriginConfirmed by Ann, proposed by @scout, run by @scout");
+  cleanup();
+});
+
+// The store keeps agents from the list, which leaves `cardOrigin` out; an external agent's page reads it from
+// GET /agents/:id (staging walk-through, #raft-architecture:#64). A hosted agent, or a record that has it, reads nothing.
+test("the origin line loads cardOrigin from the agent's detail when the list record leaves it out", async () => {
+  useAgentStore.setState({ agents: [{ id: "agent-scout", name: "scout" }] } as never);
+  useServerStore.setState({ members: [{ userId: "user-a", name: "ann", displayName: "Ann" }] } as never);
+  const origin = { proposedByAgentId: "agent-scout", runByAgentId: "agent-scout", confirmedByUserId: "user-a" };
+  const gets: string[] = [];
+  const originalGet = api.get;
+  api.get = (async (url: string) => {
+    gets.push(url);
+    return { data: { id: "agent-new", cardOrigin: origin } };
+  }) as typeof api.get;
+  try {
+    const view = (agent: Record<string, unknown>) => render(createElement(TestIntlProvider, null,
+      createElement(DescriptionList, null, createElement(ExternalAgentCardOriginRow, { agent: agent as never }))));
+    view({ id: "agent-new", name: "deploy-bot", external: true });
+    await waitFor(() => assert.equal(screen.getByTestId("agent-card-origin").textContent, "OriginConfirmed by Ann, proposed by @scout, run by @scout"));
+    assert.deepEqual(gets, ["/agents/agent-new"]);
+    cleanup();
+    gets.length = 0;
+    view({ id: "agent-hosted", name: "helper", external: false });
+    view({ id: "agent-known", name: "known", external: true, cardOrigin: null });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(gets, [], "no read for a hosted agent or a record that already says");
+  } finally {
+    api.get = originalGet;
+    cleanup();
+  }
+});
+
+// Cancel a waiting login from the agent's page (Tenny cd557273): offered only when the server says this person may
+// (`canCancelLogin`) and the login waits; it asks, then POST /agents/:id/external-agent-login/cancel.
+test("the origin line's Cancel login: only for who may while it waits; asks, cancels by the agent, and says a refusal in words", async () => {
+  useAgentStore.setState({ agents: [{ id: "agent-scout", name: "scout" }] } as never);
+  useServerStore.setState({ members: [{ userId: "user-a", name: "ann", displayName: "Ann" }] } as never);
+  const waiting = { proposedByAgentId: "agent-scout", runByAgentId: "agent-scout", confirmedByUserId: "user-a", loginState: "waiting", loginClaimExpiresAt: "2026-12-09T10:00:00.000Z", canCancelLogin: true };
+  const view = (cardOrigin: Record<string, unknown>) => render(createElement(TestIntlProvider, null,
+    createElement(DescriptionList, null, createElement(ExternalAgentCardOriginRow, { agent: { id: "agent-new", name: "deploy-bot", cardOrigin: cardOrigin as never } }))));
+  try {
+    view({ ...waiting, canCancelLogin: false });
+    assert.match(screen.getByTestId("agent-card-origin-login").textContent ?? "", /waiting for @scout to claim it, until .*2026/);
+    assert.ok(screen.queryByTestId("agent-card-origin-cancel-login") === null, "not offered to who may not");
+    cleanup();
+    // Waiting with no deadline: the waiting line without a time, beside the Cancel login it offers.
+    view({ ...waiting, loginClaimExpiresAt: null });
+    assert.equal(screen.getByTestId("agent-card-origin-login").textContent, "Login waiting for @scout to claim it");
+    assert.ok(screen.queryByTestId("agent-card-origin-cancel-login") !== null);
+    cleanup();
+    view({ ...waiting, loginState: "claimed", canCancelLogin: true });
+    assert.ok(screen.queryByTestId("agent-card-origin-cancel-login") === null, "nothing to cancel once claimed");
+    cleanup();
+
+    const post = vi.spyOn(api, "post").mockResolvedValueOnce({ data: { login: "cancelled", alreadyCancelled: false } } as never);
+    view(waiting);
+    fireEvent.click(screen.getByTestId("agent-card-origin-cancel-login"));
+    fireEvent.click(await screen.findByTestId("agent-card-origin-cancel-login-confirm"));
+    await waitFor(() => assert.equal(screen.getByTestId("agent-card-origin-login").getAttribute("data-state"), "cancelled"));
+    assert.deepEqual(post.mock.calls.map((call) => call[0]), ["/agents/agent-new/external-agent-login/cancel"]);
+    assert.ok(screen.queryByTestId("agent-card-origin-cancel-login") === null);
+    cleanup();
+
+    post.mockRejectedValueOnce({ response: { status: 409, data: { code: "handoff_claimed", error: "This login was already claimed." } } });
+    view(waiting);
+    fireEvent.click(screen.getByTestId("agent-card-origin-cancel-login"));
+    fireEvent.click(await screen.findByTestId("agent-card-origin-cancel-login-confirm"));
+    assert.match((await screen.findByTestId("agent-card-origin-cancel-error")).textContent ?? "", /already claimed, so there’s nothing to cancel/);
+  } finally {
+    vi.restoreAllMocks();
+    cleanup();
+  }
 });

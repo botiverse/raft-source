@@ -1,11 +1,14 @@
 // Wake-up signals for External Agents.
 //
 // A push notice (`raft-agent-inbox-notice.v1`) is a content-free wake-up:
-// Raft POSTs it to the registered webhook, signed with HMAC-SHA256 over the
-// raw body. It carries no message bodies and acknowledges nothing; the agent
-// pulls its inbox itself. Notices are idempotent wake-ups by design: a replay
-// costs at most one extra pull, so verification checks the signature and the
-// schema, and deliberately applies no time window (clock skew would drop real
+// Raft POSTs it to the registered webhook, signed twice with the same key:
+// Standard Webhooks headers (`webhook-id`, `webhook-timestamp`,
+// `webhook-signature`, see ../standardWebhooks) and the older
+// `x-raft-signature-256` (HMAC-SHA256 over the raw body), still sent. It
+// carries no message bodies and acknowledges nothing; the agent pulls its
+// inbox itself. Notices are idempotent wake-ups by design: a replay costs at
+// most one extra pull, so verification checks the signature and the schema,
+// and deliberately applies no time window (clock skew would drop real
 // wake-ups, which costs far more than a replay).
 //
 // Runtime-neutral on purpose: WebCrypto only (Cloudflare Workers, Node ≥ 20,
@@ -13,6 +16,13 @@
 
 import type { AgentApiClient } from "../agentApiClient";
 import type { AgentApiPushWebhookStatusResponse } from "../agentApiContract";
+import {
+  STANDARD_WEBHOOK_ID_HEADER,
+  STANDARD_WEBHOOK_SECRET_PREFIX,
+  STANDARD_WEBHOOK_SIGNATURE_HEADER,
+  STANDARD_WEBHOOK_TIMESTAMP_HEADER,
+  standardWebhookBase64ToBytes,
+} from "../standardWebhooks";
 import { failureFromClientResult, type RaftOutcome } from "./outcome";
 
 export const RAFT_INBOX_NOTICE_SCHEMA = "raft-agent-inbox-notice.v1" as const;
@@ -36,6 +46,8 @@ export interface RaftNoticeTarget {
   latestSeq: string | null;
   latestSenderName: string | null;
   latestSenderType: "human" | "agent" | "system" | "third_party_app" | null;
+  /** `latestSenderName` is not a live account's own handle (a deleted agent, a retired person): text, never a handle. Only ever `true`; absent otherwise and from an older Server. */
+  latestSenderNoCurrentHandle?: true;
   flags: RaftNoticeFlag[];
   /** True when any flag is a personal mention. */
   mentionsYou: boolean;
@@ -67,7 +79,10 @@ export interface VerifyNoticeInput {
   headers: { get(name: string): string | null } | Record<string, string | string[] | undefined>;
   /** The raw request body bytes, exactly as received. */
   body: Uint8Array;
-  /** The secret given to `PUT /push-webhook`. */
+  /**
+   * The secret given to `PUT /push-webhook`, as given or in its Standard
+   * Webhooks form (`whsec_` + base64 of it); either verifies either header set.
+   */
   secret: string;
 }
 
@@ -95,12 +110,69 @@ function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
-async function hmacSha256(secret: string, body: Uint8Array): Promise<Uint8Array> {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  // Copy into a fresh ArrayBuffer: WebCrypto's BufferSource excludes views over SharedArrayBuffer.
-  const bytes = new Uint8Array(body.byteLength);
-  bytes.set(body);
-  return new Uint8Array(await crypto.subtle.sign("HMAC", key, bytes.buffer));
+async function hmacSha256(key: Uint8Array, ...parts: Uint8Array[]): Promise<Uint8Array> {
+  // Copy into fresh ArrayBuffers: WebCrypto's BufferSource excludes views over SharedArrayBuffer.
+  const keyBytes = new Uint8Array(key.byteLength);
+  keyBytes.set(key);
+  const imported = await crypto.subtle.importKey("raw", keyBytes.buffer, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const bytes = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+  let offset = 0;
+  for (const part of parts) {
+    bytes.set(part, offset);
+    offset += part.byteLength;
+  }
+  return new Uint8Array(await crypto.subtle.sign("HMAC", imported, bytes.buffer));
+}
+
+/**
+ * The HMAC keys a secret may stand for. The registered secret's own UTF-8
+ * bytes always; a `whsec_` secret also its base64-decoded bytes (the
+ * Standard Webhooks form of the registered secret), first.
+ */
+function noticeKeys(secret: string): Uint8Array[] {
+  const raw = new TextEncoder().encode(secret);
+  if (!secret.startsWith(STANDARD_WEBHOOK_SECRET_PREFIX)) return [raw];
+  const decoded = standardWebhookBase64ToBytes(secret.slice(STANDARD_WEBHOOK_SECRET_PREFIX.length));
+  return decoded && decoded.byteLength > 0 ? [decoded, raw] : [raw];
+}
+
+type SignatureCheck = { ok: true; deliveryId: string | null } | { ok: false; reason: "missing_signature" | "bad_signature"; message: string };
+
+/** `webhook-signature: v1,<base64>` (space-separated, any one may match) over `${id}.${timestamp}.${body}`. */
+async function checkStandardSignature(input: VerifyNoticeInput, header: string): Promise<SignatureCheck> {
+  const id = headerValue(input.headers, STANDARD_WEBHOOK_ID_HEADER)?.trim() ?? "";
+  const timestamp = headerValue(input.headers, STANDARD_WEBHOOK_TIMESTAMP_HEADER)?.trim() ?? "";
+  if (!id || !/^\d+$/.test(timestamp)) {
+    return { ok: false, reason: "bad_signature", message: `${STANDARD_WEBHOOK_SIGNATURE_HEADER} needs ${STANDARD_WEBHOOK_ID_HEADER} and a numeric ${STANDARD_WEBHOOK_TIMESTAMP_HEADER}.` };
+  }
+  const presented = header.split(" ").flatMap((part) => {
+    const [version, encoded] = part.split(",", 2);
+    const bytes = version === "v1" && encoded ? standardWebhookBase64ToBytes(encoded) : null;
+    return bytes ? [bytes] : [];
+  });
+  if (presented.length === 0) return { ok: false, reason: "bad_signature", message: "Signature header has no `v1,<base64>` entry." };
+  const signed = new TextEncoder().encode(`${id}.${timestamp}.`);
+  for (const key of noticeKeys(input.secret)) {
+    const expected = await hmacSha256(key, signed, input.body);
+    if (presented.some((given) => constantTimeEqual(given, expected))) return { ok: true, deliveryId: id };
+  }
+  return { ok: false, reason: "bad_signature", message: "Signature does not match the body." };
+}
+
+/** `x-raft-signature-256: sha256=<hex>` over the raw body. */
+async function checkRaftSignature(input: VerifyNoticeInput): Promise<SignatureCheck> {
+  const header = headerValue(input.headers, RAFT_NOTICE_SIGNATURE_HEADER)?.trim() ?? "";
+  if (!header) {
+    return { ok: false, reason: "missing_signature", message: `Missing ${STANDARD_WEBHOOK_SIGNATURE_HEADER} (or ${RAFT_NOTICE_SIGNATURE_HEADER}) header.` };
+  }
+  const presented = header.toLowerCase().startsWith("sha256=") ? hexToBytes(header.slice("sha256=".length)) : null;
+  if (!presented) return { ok: false, reason: "bad_signature", message: "Signature header is not `sha256=<hex>`." };
+  for (const key of noticeKeys(input.secret)) {
+    if (constantTimeEqual(presented, await hmacSha256(key, input.body))) {
+      return { ok: true, deliveryId: headerValue(input.headers, RAFT_NOTICE_DELIVERY_ID_HEADER) };
+    }
+  }
+  return { ok: false, reason: "bad_signature", message: "Signature does not match the body." };
 }
 
 const SENDER_TYPES = new Set(["human", "agent", "system", "third_party_app"]);
@@ -128,6 +200,7 @@ function parseNotice(value: unknown, deliveryId: string | null): RaftInboxNotice
       latestSenderType: typeof t.latestSenderType === "string" && SENDER_TYPES.has(t.latestSenderType)
         ? t.latestSenderType as RaftNoticeTarget["latestSenderType"]
         : null,
+      ...(t.latestSenderNoCurrentHandle === true ? { latestSenderNoCurrentHandle: true as const } : {}),
       flags,
       mentionsYou: flags.includes("mention") || flags.includes("non_member_mention"),
     });
@@ -143,16 +216,16 @@ function parseNotice(value: unknown, deliveryId: string | null): RaftInboxNotice
 }
 
 /**
- * Verify and parse a push notice. Async, WebCrypto, raw bytes. Never rejects
- * on time: treat every accepted notice as "pull your inbox now".
+ * Verify and parse a push notice. Async, WebCrypto, raw bytes. Checks the
+ * Standard Webhooks signature when the request has one (current Servers),
+ * else `x-raft-signature-256` (older Servers). Never rejects on time, not
+ * even on `webhook-timestamp`: treat every accepted notice as "pull your
+ * inbox now".
  */
 export async function verifyInboxNotice(input: VerifyNoticeInput): Promise<VerifyNoticeResult> {
-  const header = headerValue(input.headers, RAFT_NOTICE_SIGNATURE_HEADER)?.trim() ?? "";
-  if (!header) return { ok: false, reason: "missing_signature", message: `Missing ${RAFT_NOTICE_SIGNATURE_HEADER} header.` };
-  const presented = header.toLowerCase().startsWith("sha256=") ? hexToBytes(header.slice("sha256=".length)) : null;
-  if (!presented) return { ok: false, reason: "bad_signature", message: "Signature header is not `sha256=<hex>`." };
-  const expected = await hmacSha256(input.secret, input.body);
-  if (!constantTimeEqual(presented, expected)) return { ok: false, reason: "bad_signature", message: "Signature does not match the body." };
+  const standard = headerValue(input.headers, STANDARD_WEBHOOK_SIGNATURE_HEADER)?.trim() ?? "";
+  const signature = standard ? await checkStandardSignature(input, standard) : await checkRaftSignature(input);
+  if (!signature.ok) return { ok: false, reason: signature.reason, message: signature.message };
 
   let parsed: unknown;
   try {
@@ -164,7 +237,7 @@ export async function verifyInboxNotice(input: VerifyNoticeInput): Promise<Verif
   if (schema !== RAFT_INBOX_NOTICE_SCHEMA) {
     return { ok: false, reason: "unsupported_schema", message: `Expected schema ${RAFT_INBOX_NOTICE_SCHEMA}.` };
   }
-  const notice = parseNotice(parsed, headerValue(input.headers, RAFT_NOTICE_DELIVERY_ID_HEADER));
+  const notice = parseNotice(parsed, signature.deliveryId);
   if (!notice) return { ok: false, reason: "invalid_body", message: "Notice body does not match the contract." };
   return { ok: true, notice };
 }

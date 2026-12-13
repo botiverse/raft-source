@@ -5,6 +5,7 @@ import type { CommandContext } from "../../core/context";
 import { cliError } from "../../core/errors";
 import { NL, writeDiagnostic } from "../../core/renderer";
 import { formatReminderSealsUnchecked } from "../../commands/reminder/_format";
+import { outside, outsideOneLine } from "../../core/outsideText";
 
 const REMINDER_INBOX_APP_ID = "system.reminder";
 const REMINDER_DUE_NOTIFICATION_CLASS = "due";
@@ -84,7 +85,8 @@ export async function assertReminderNotSealed(
   if (!snapshot.ok) {
     throw cliError(
       snapshot.status >= 500 ? "SERVER_5XX" : "CHECK_FAILED",
-      `Cannot verify local reminder seals before ${operation}: ${snapshot.error ?? `HTTP ${snapshot.status}`}`,
+      // The daemon's sentence, inside this one.
+      outside`Cannot verify local reminder seals before ${operation}: ${outsideOneLine(snapshot.error ?? `HTTP ${snapshot.status}`)}`,
     );
   }
   const seals = (snapshot.data?.seals ?? []) as AgentInboxSourceSeal[];
@@ -97,10 +99,11 @@ export async function assertReminderNotSealed(
   if (sealed) {
     const revision = sealed.sourceRef.revision === undefined
       ? "(id-only)"
-      : `revision ${sealed.sourceRef.revision}`;
+      : outside`revision ${outsideOneLine(String(sealed.sourceRef.revision))}`;
     throw cliError(
       "UPDATE_FAILED",
-      `Reminder ${sealed.sourceRef.id} ${revision} is sealed by ${sealed.owner} until ${sealed.until}; run raft reminder unseal explicitly first`,
+      // A seal's values come from the daemon's store: whoever sealed it wrote the owner and the condition.
+      outside`Reminder ${outsideOneLine(sealed.sourceRef.id)} ${revision} is sealed by ${outsideOneLine(sealed.owner)} until ${outsideOneLine(sealed.until)}; run raft reminder unseal explicitly first`,
     );
   }
 }

@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
+  bridgedTextBesideFiles,
   currentDate,
   SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION,
 } from "@botiverse/raft-shared";
@@ -10,6 +11,8 @@ import {
   attachmentObjects,
   attachments,
   channels,
+  externalAppRegistrations,
+  externalChannelBindings,
   externalDeliveryPartitions,
   externalMentionFacts,
   externalOutboundDeliveries,
@@ -26,6 +29,16 @@ import { attachmentSha256OrNull, createOutboundExternalAttachmentTransferWithExe
 import { effectiveAgentSenderName, effectiveUserSenderName } from "./effectiveSenderName";
 import { isStoredServerScopedAvatarUrl, isStoredUserAvatarUrl } from "./avatarService";
 import { cdnPublicBaseUrl } from "./storageService";
+import { EXTERNAL_AVATAR_ALLOWED_HOSTS } from "./externalAvatarHosts";
+import { parseSlackBridgeFrozenSnapshot } from "./slackBridgeFrozenSnapshot";
+import {
+  FEISHU_BRIDGE_DELIVERY_CONTRACT_VERSION,
+  FEISHU_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
+  feishuMentionSpans,
+  parseFeishuBridgeFrozenSnapshot,
+  type FeishuBridgeRenderSnapshot,
+} from "./feishuBridgeFrozenSnapshot";
+import type { FeishuBridgeFrozenAttachment } from "./feishuBridgeOutboundAttachments";
 
 export const SLACK_BRIDGE_RENDER_SNAPSHOT_SCHEMA = "slack-bridge-render-snapshot.v5" as const;
 
@@ -105,6 +118,12 @@ export interface SlackBridgeFrozenExternalMention {
   freshnessExpiresAt: string;
   handleSnapshot: string;
   resolutionReason: "explicit_projection" | "unique_dangling_handle";
+  /**
+   * Where the body writes `handleSnapshot`, from the mention's fact (an IM member's `@` read at send,
+   * imMemberMentionService). Never frozen: only the current render (resolveCurrentSlackRenderMentions)
+   * sets it, from `external_mention_facts`.
+   */
+  span?: { start: number; end: number };
 }
 
 export interface SlackBridgeFrozenAuthorPresentation {
@@ -116,14 +135,6 @@ export interface SlackBridgeFrozenAuthorPresentation {
   } | null;
 }
 
-// Hosts whose public avatar URLs may be forwarded to Slack as-is, without
-// requiring the asset to be stored on our own CDN. Slack fetches icon_url
-// server-side, so the URL only needs to be publicly reachable over HTTPS.
-// Exported so the delivery worker can apply the same boundary when
-// validating snapshots; do not add a separate copy.
-export const EXTERNAL_AVATAR_ALLOWED_HOSTS = new Set([
-  "lh3.googleusercontent.com",
-]);
 
 function frozenAuthorAvatar(input: {
   senderType: "user" | "agent";
@@ -222,7 +233,7 @@ export async function runSlackBridgeOutboundAdmissionStage<T>(
   work: () => Promise<T>,
   options?: { preserveError?: (error: unknown) => boolean },
 ): Promise<T> {
-  if (!ordinaryAuthorizationResolver || !reconciliationMarkerMinter) return work();
+  if (!hasCompleteOutboundRuntime()) return work();
   try {
     return await work();
   } catch (error) {
@@ -282,7 +293,7 @@ export async function runSlackBridgeOutboundPipelineStage<T>(
     topology?: SlackBridgeOutboundPipelineTopology;
   },
 ): Promise<T> {
-  if (!ordinaryAuthorizationResolver || !reconciliationMarkerMinter) return work();
+  if (!hasCompleteOutboundRuntime()) return work();
   try {
     return await work();
   } catch (error) {
@@ -335,54 +346,265 @@ export type SlackBridgeReconciliationMarkerMinter = (input: {
   deliveryId: string;
 }) => Promise<string> | string;
 
-// Admission remains fail-closed until one process-owned runtime is installed.
-// Managed and local server compositions install this seam only while their
-// durable authority resolver and delivery worker lifecycle are active.
-let ordinaryAuthorizationResolver: OrdinaryMessageOutboundAuthorizationResolver | null = null;
-let reconciliationMarkerMinter: SlackBridgeReconciliationMarkerMinter | null = null;
+/** Frozen render snapshot shape per provider: the ones the database delivery
+ * contract (external_outbound_delivery_contract_valid) accepts. */
+export interface ExternalOutboundRenderSnapshotByProvider {
+  slack: SlackBridgeRenderSnapshot;
+  feishu: FeishuBridgeRenderSnapshot;
+}
+
+export type ExternalOutboundProvider = keyof ExternalOutboundRenderSnapshotByProvider;
+
+/** Any provider's frozen render snapshot: what the delivery worker reads from a queued row. */
+export type ExternalOutboundRenderSnapshot = ExternalOutboundRenderSnapshotByProvider[ExternalOutboundProvider];
+
+/** A Slack-shaped snapshot (Slack's schemas; test providers freeze this shape too): any but Feishu's. */
+export function isSlackShapedRenderSnapshot(snapshot: ExternalOutboundRenderSnapshot): snapshot is SlackBridgeRenderSnapshot {
+  return snapshot.schema !== FEISHU_BRIDGE_RENDER_SNAPSHOT_SCHEMA;
+}
+
+/** The Slack runtime only ever reads Slack rows: anything else is a wiring error. */
+export function slackShapedRenderSnapshot(snapshot: ExternalOutboundRenderSnapshot): SlackBridgeRenderSnapshot {
+  if (!isSlackShapedRenderSnapshot(snapshot)) throw new Error("A Slack Bridge path was handed another provider's snapshot");
+  return snapshot;
+}
+
+type ExternalOutboundDeliveryRow = typeof externalOutboundDeliveries.$inferSelect;
+
+type FrozenRenderSnapshotInput = {
+  executor: DatabaseExecutor;
+  message: typeof messages.$inferSelect;
+  activeRuntime: ProviderNeutralOutboundRuntimeFact;
+  canonicalConversationId: string;
+  canonicalRootMessageId?: string | null;
+  senderType: "user" | "agent";
+  senderId: string;
+  authorName: string;
+  sanitizedText: string;
+};
+
+/** The provider key, snapshot builder, snapshot reader, snapshot schema and
+ * delivery contract, grouped so a runtime cannot pair one provider's
+ * authority with another provider's snapshot. */
+interface ExternalOutboundProviderContract<P extends ExternalOutboundProvider> {
+  provider: P;
+  deliveryContractVersion: string;
+  renderSnapshotSchema: ExternalOutboundRenderSnapshotByProvider[P]["schema"];
+  freezeRenderSnapshot(input: FrozenRenderSnapshotInput): Promise<ExternalOutboundRenderSnapshotByProvider[P]>;
+  /** Reads a queued row's snapshot back, every schema version this contract has written; null when it is not one. */
+  parseFrozenSnapshot(delivery: ExternalOutboundDeliveryRow): ExternalOutboundRenderSnapshotByProvider[P] | null;
+}
+
+const EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS: {
+  [P in ExternalOutboundProvider]: ExternalOutboundProviderContract<P>;
+} = {
+  slack: {
+    provider: "slack",
+    deliveryContractVersion: SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION,
+    renderSnapshotSchema: SLACK_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
+    freezeRenderSnapshot: resolveFrozenRenderAuthority,
+    parseFrozenSnapshot: parseSlackBridgeFrozenSnapshot,
+  },
+  // Design "飞书 bridge MVP" 5.1-5.2 (F5a): behind feishu_bridge_v0 through its runtime's resolver.
+  feishu: {
+    provider: "feishu",
+    deliveryContractVersion: FEISHU_BRIDGE_DELIVERY_CONTRACT_VERSION,
+    renderSnapshotSchema: FEISHU_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
+    freezeRenderSnapshot: freezeFeishuRenderSnapshot,
+    parseFrozenSnapshot: parseFeishuBridgeFrozenSnapshot,
+  },
+};
+
+type AnyExternalOutboundProviderContract =
+  (typeof EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS)[ExternalOutboundProvider];
+
+const testOutboundProviderContracts = new Map<string, AnyExternalOutboundProviderContract>();
+
+function outboundProviderContract(provider: string): AnyExternalOutboundProviderContract | null {
+  if (Object.hasOwn(EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS, provider)) {
+    return EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS[provider as ExternalOutboundProvider];
+  }
+  return testOutboundProviderContracts.get(provider) ?? null;
+}
+
+/**
+ * The static contract a persisted delivery row was written under: the one
+ * named by its `delivery_contract_version` whose provider is the provider
+ * its snapshot says it was frozen for. Static on purpose: a queued row (and
+ * the card edit that reads it) stays readable whether or not a send runtime
+ * for its provider is installed in this process. Null when no contract
+ * matches both.
+ */
+function outboundProviderContractForDelivery(delivery: ExternalOutboundDeliveryRow): AnyExternalOutboundProviderContract | null {
+  const snapshot = delivery.renderSnapshot as { bindingAuthority?: { provider?: unknown } } | null;
+  const provider = snapshot?.bindingAuthority?.provider;
+  if (typeof provider !== "string") return null;
+  for (const contract of [...Object.values(EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS), ...testOutboundProviderContracts.values()]) {
+    if (contract.deliveryContractVersion === delivery.deliveryContractVersion && contract.provider === provider) return contract;
+  }
+  return null;
+}
+
+/** Every delivery contract version written for `provider` (a receipt lookup matches only these rows). */
+export function externalOutboundDeliveryContractVersions(provider: string): string[] {
+  const contract = outboundProviderContract(provider);
+  return contract ? [contract.deliveryContractVersion] : [];
+}
+
+/**
+ * A queued delivery's frozen render snapshot, read by the contract its row
+ * names (`delivery_contract_version`, for the snapshot's provider) and
+ * validated by that contract's reader. Null for an unknown contract version,
+ * a provider that contract is not for, or a snapshot the reader rejects.
+ */
+export function parseExternalOutboundFrozenSnapshot(delivery: ExternalOutboundDeliveryRow): ExternalOutboundRenderSnapshot | null {
+  const contract = outboundProviderContractForDelivery(delivery);
+  if (!contract) return null;
+  const snapshot = contract.parseFrozenSnapshot(delivery);
+  if (!snapshot || snapshot.bindingAuthority.provider !== contract.provider) return null;
+  return snapshot;
+}
+
+/** Registers a contract for a provider that is not in the table, so tests can
+ * install two runtimes side by side. Without a reader, its rows read as invalid. */
+export function __registerExternalOutboundProviderContractForTests(contract: {
+  provider: string;
+  deliveryContractVersion: string;
+  renderSnapshotSchema: string;
+  freezeRenderSnapshot(input: FrozenRenderSnapshotInput): Promise<SlackBridgeRenderSnapshot>;
+  parseFrozenSnapshot?(delivery: ExternalOutboundDeliveryRow): SlackBridgeRenderSnapshot | null;
+}): () => void {
+  const registered = { parseFrozenSnapshot: () => null, ...contract } as unknown as AnyExternalOutboundProviderContract;
+  testOutboundProviderContracts.set(contract.provider, registered);
+  return () => {
+    if (testOutboundProviderContracts.get(contract.provider) === registered) {
+      testOutboundProviderContracts.delete(contract.provider);
+    }
+  };
+}
+
+interface OrdinaryMessageOutboundRuntimeEntry {
+  authorizationResolver: OrdinaryMessageOutboundAuthorizationResolver | null;
+  reconciliationMarkerMinter: SlackBridgeReconciliationMarkerMinter | null;
+}
+
+// Admission remains fail-closed until a process-owned runtime is installed.
+// Managed and local server compositions install their provider's entry only
+// while its durable authority resolver and delivery worker lifecycle are
+// active. At most one entry per provider; different providers may coexist.
+const outboundRuntimes = new Map<string, OrdinaryMessageOutboundRuntimeEntry>();
+
+function testSlackRuntimeEntry(): OrdinaryMessageOutboundRuntimeEntry {
+  let entry = outboundRuntimes.get("slack");
+  if (!entry) {
+    entry = { authorizationResolver: null, reconciliationMarkerMinter: null };
+    outboundRuntimes.set("slack", entry);
+  }
+  return entry;
+}
+
+function hasCompleteOutboundRuntime(): boolean {
+  for (const entry of outboundRuntimes.values()) {
+    if (entry.authorizationResolver && entry.reconciliationMarkerMinter) return true;
+  }
+  return false;
+}
 
 export function __setOrdinaryMessageOutboundAuthorizationResolverForTests(
   resolver: OrdinaryMessageOutboundAuthorizationResolver,
 ): void {
-  ordinaryAuthorizationResolver = resolver;
+  testSlackRuntimeEntry().authorizationResolver = resolver;
 }
 
 export function __setSlackBridgeReconciliationMarkerMinterForTests(
   minter: SlackBridgeReconciliationMarkerMinter,
 ): void {
-  reconciliationMarkerMinter = minter;
+  testSlackRuntimeEntry().reconciliationMarkerMinter = minter;
 }
 
 export function __resetOrdinaryMessageOutboundAuthorizationResolverForTests(): void {
-  ordinaryAuthorizationResolver = null;
-  reconciliationMarkerMinter = null;
+  outboundRuntimes.clear();
+  testOutboundProviderContracts.clear();
 }
 
 /**
- * Installs the single process-local outbound admission runtime. The caller
- * owns lifecycle and must release it during shutdown; a second runtime cannot
- * replace an active authority implicitly.
+ * Installs the process-local outbound admission runtime for one provider. The
+ * caller owns lifecycle and must release it during shutdown; a second runtime
+ * for the same provider cannot replace an active authority implicitly. The
+ * returned release removes only this installation.
  */
 export function installOrdinaryMessageOutboundRuntime(input: {
+  provider: ExternalOutboundProvider;
   authorizationResolver: OrdinaryMessageOutboundAuthorizationResolver;
   reconciliationMarkerMinter: SlackBridgeReconciliationMarkerMinter;
 }): () => void {
-  if (ordinaryAuthorizationResolver || reconciliationMarkerMinter) {
+  if (!outboundProviderContract(input.provider)) {
+    throw new Error("External outbound provider has no delivery contract");
+  }
+  if (outboundRuntimes.has(input.provider)) {
     throw new Error("Slack Bridge outbound runtime is already installed");
   }
-  ordinaryAuthorizationResolver = input.authorizationResolver;
-  reconciliationMarkerMinter = input.reconciliationMarkerMinter;
-  let installed = true;
-  return () => {
-    if (!installed) return;
-    installed = false;
-    if (ordinaryAuthorizationResolver === input.authorizationResolver) {
-      ordinaryAuthorizationResolver = null;
-    }
-    if (reconciliationMarkerMinter === input.reconciliationMarkerMinter) {
-      reconciliationMarkerMinter = null;
-    }
+  const entry: OrdinaryMessageOutboundRuntimeEntry = {
+    authorizationResolver: input.authorizationResolver,
+    reconciliationMarkerMinter: input.reconciliationMarkerMinter,
   };
+  outboundRuntimes.set(input.provider, entry);
+  return () => {
+    if (outboundRuntimes.get(input.provider) === entry) outboundRuntimes.delete(input.provider);
+  };
+}
+
+export type OrdinaryMessageOutboundProviderSelection =
+  | { kind: "none" }
+  /** `serverId` and `bindingChannelId`: the local pair coordinates the provider was selected on. */
+  | { kind: "selected"; provider: string; serverId: string; bindingChannelId: string }
+  /** `unknownProvider`: one provider, but one with no delivery contract (design 5.1 logs it apart). */
+  | { kind: "ambiguous"; providers: string[]; unknownProvider?: true };
+
+/**
+ * Selects the one provider a message may bridge to, from routing facts only
+ * (no message text): the bindings on the pair's local channel (a thread's
+ * parent; a Joint host projection) in the message's server that can still
+ * admit a send. Zero bindings bridge nowhere. Bindings of two providers, or of
+ * a provider with no delivery contract, are ambiguous and bridge nowhere.
+ * `messageChannelId` (a message's storage row) is absent only when no message
+ * is being sent (`raft channel members` asking where a send would go).
+ */
+export async function selectOrdinaryMessageOutboundProvider(input: {
+  executor: DatabaseExecutor;
+  requestedChannelId: string;
+  messageChannelId?: string;
+}): Promise<OrdinaryMessageOutboundProviderSelection> {
+  const target = await resolveExternalConversationTarget({
+    executor: input.executor,
+    authorityChannelId: input.requestedChannelId,
+    expectedStorageChannelId: input.messageChannelId,
+  });
+  if (!target || (target.kind === "joint" && target.role !== "host")) return { kind: "none" };
+  const rows = await input.executor.selectDistinct({ provider: externalAppRegistrations.provider })
+    .from(externalChannelBindings)
+    .innerJoin(externalAppRegistrations, eq(externalAppRegistrations.id, externalChannelBindings.registrationId))
+    .where(and(
+      eq(externalChannelBindings.serverId, target.serverId),
+      eq(externalChannelBindings.channelId, target.bindingChannelId),
+      or(eq(externalChannelBindings.state, "active"), and(eq(externalChannelBindings.state, "paused"),
+        inArray(externalChannelBindings.stateReason, ["provider_channel_archived", "provider_bot_removed"]))),
+    ))
+    .orderBy(asc(externalAppRegistrations.provider))
+    .limit(2);
+  if (rows.length === 0) return { kind: "none" };
+  const provider = rows[0]!.provider;
+  if (rows.length > 1) return { kind: "ambiguous", providers: rows.map((row) => row.provider) };
+  if (!outboundProviderContract(provider)) return { kind: "ambiguous", providers: [provider], unknownProvider: true };
+  return { kind: "selected", provider, serverId: target.serverId, bindingChannelId: target.bindingChannelId };
+}
+
+function reportAmbiguousOutboundProvider(input: {
+  messageId: string;
+  reason: "multiple_providers" | "unknown_provider" | "resolver_provider_mismatch";
+  providers: string[];
+}): void {
+  console.warn("external outbound provider selection is ambiguous; not bridging", input);
 }
 
 /**
@@ -410,7 +632,10 @@ export async function lockOrdinaryMessageExternalDeliveryAdmission(input: {
   canonicalConversationId: string;
   decision: OrdinaryMessageExternalProjectionDecision;
 }): Promise<void> {
-  if (!input.decision.eligible || !ordinaryAuthorizationResolver) return;
+  if (
+    !input.decision.eligible
+    || ![...outboundRuntimes.values()].some((entry) => entry.authorizationResolver)
+  ) return;
   const lockedChannelIds = new Set<string>();
   for (const channelId of [
     input.authorityChannelId,
@@ -444,16 +669,38 @@ export async function maybeEnqueueOrdinaryMessageExternalDelivery(input: {
   authorName: string;
   sourceText: string;
   decision: OrdinaryMessageExternalProjectionDecision;
+  /** The provider selection already made for this message in this transaction (its external @), reused. */
+  providerSelection?: OrdinaryMessageOutboundProviderSelection;
 }): Promise<SlackBridgeEnqueueResult | null> {
-  if (
-    !input.decision.eligible
-    || !ordinaryAuthorizationResolver
-    || !reconciliationMarkerMinter
-  ) return null;
+  if (!input.decision.eligible || !hasCompleteOutboundRuntime()) return null;
+
+  const selection = input.providerSelection ?? await runSlackBridgeOutboundAdmissionStage(
+    "authorization_resolver",
+    () => selectOrdinaryMessageOutboundProvider({
+      executor: input.executor,
+      requestedChannelId: input.requestedChannelId,
+      messageChannelId: input.message.channelId,
+    }),
+  );
+  if (selection.kind === "none") return null;
+  if (selection.kind === "ambiguous") {
+    reportAmbiguousOutboundProvider({
+      messageId: input.message.id,
+      reason: selection.unknownProvider ? "unknown_provider" : "multiple_providers",
+      providers: selection.providers,
+    });
+    return null;
+  }
+  const provider = selection.provider;
+  const contract = outboundProviderContract(provider);
+  const runtime = outboundRuntimes.get(provider);
+  const authorizationResolver = runtime?.authorizationResolver;
+  const reconciliationMarkerMinter = runtime?.reconciliationMarkerMinter;
+  if (!contract || !authorizationResolver || !reconciliationMarkerMinter) return null;
 
   const authorization = await runSlackBridgeOutboundAdmissionStage(
     "authorization_resolver",
-    () => ordinaryAuthorizationResolver!({
+    () => authorizationResolver({
       executor: input.executor,
       message: input.message,
       requestedChannelId: input.requestedChannelId,
@@ -464,8 +711,16 @@ export async function maybeEnqueueOrdinaryMessageExternalDelivery(input: {
     }),
   );
   if (!authorization) return null;
+  if (authorization.activeRuntime.bindingAuthority.provider !== provider) {
+    reportAmbiguousOutboundProvider({
+      messageId: input.message.id,
+      reason: "resolver_provider_mismatch",
+      providers: [provider, authorization.activeRuntime.bindingAuthority.provider],
+    });
+    return null;
+  }
 
-  return enqueueSlackBridgeOutboundDelivery({
+  return enqueueExternalOutboundDelivery(contract, {
     executor: input.executor,
     message: input.message,
     activeRuntime: authorization.activeRuntime,
@@ -491,7 +746,9 @@ function canonicalize(value: unknown): unknown {
   return value;
 }
 
-export function digestSlackBridgeRenderSnapshot(snapshot: SlackBridgeRenderSnapshot): string {
+export function digestSlackBridgeRenderSnapshot(
+  snapshot: ExternalOutboundRenderSnapshotByProvider[ExternalOutboundProvider],
+): string {
   return createHash("sha256")
     .update(JSON.stringify(canonicalize(snapshot)), "utf8")
     .digest("hex");
@@ -549,6 +806,8 @@ function validateBindingAuthority(authority: ProviderNeutralOutboundBindingAutho
 function validateFrozenMentions(
   mentions: readonly SlackBridgeFrozenExternalMention[],
   authority: ProviderNeutralOutboundBindingAuthority,
+  /** False only for the Feishu contract: each fact keeps its member row's own revisions (peng #73). */
+  revisionsMatchAuthority = true,
 ): void {
   for (const mention of mentions) {
     assertNonEmpty(mention.projectionId, "mention projection ID");
@@ -580,23 +839,19 @@ function validateFrozenMentions(
       || mention.bindingId !== authority.bindingId
       || mention.bindingEpoch !== authority.bindingEpoch
       || mention.conversationId !== authority.providerConversationId
-      || mention.memberRevision !== authority.memberRevision
-      || mention.contextRevision !== authority.contextRevision
+      || (revisionsMatchAuthority && (mention.memberRevision !== authority.memberRevision
+        || mention.contextRevision !== authority.contextRevision))
     ) throw new Error("Slack Bridge mention authority does not match the outbound binding");
   }
 }
 
-async function resolveFrozenRenderAuthority(input: {
-  executor: DatabaseExecutor;
-  message: typeof messages.$inferSelect;
-  activeRuntime: ProviderNeutralOutboundRuntimeFact;
-  canonicalConversationId: string;
-  canonicalRootMessageId?: string | null;
-  senderType: "user" | "agent";
-  senderId: string;
-  authorName: string;
-  sanitizedText: string;
-}): Promise<SlackBridgeRenderSnapshot> {
+/**
+ * What every provider's snapshot freezes the same way, checked in the
+ * admission transaction: the binding authority, the canonical conversation and
+ * its local projection, the source message and its root, the permalink, and the
+ * current author's presentation (matching the source message's author name).
+ */
+async function freezeCommonRenderFacts(input: FrozenRenderSnapshotInput) {
   const authority = input.activeRuntime.bindingAuthority;
   validateBindingAuthority(authority);
   assertNonEmpty(input.canonicalConversationId, "canonical conversation ID");
@@ -711,8 +966,44 @@ async function resolveFrozenRenderAuthority(input: {
   if (displayName !== input.authorName) {
     throw new Error("Slack Bridge current author display does not match the source message");
   }
+  return { authority, conversation, server, sourcePermalink, displayName, presentation: presentation[0]! };
+}
+
+/** A message's external mention facts as a snapshot freezes them, checked against the binding authority. */
+async function freezeExternalMentions(
+  input: FrozenRenderSnapshotInput,
+  authority: ProviderNeutralOutboundBindingAuthority,
+  revisionsMatchAuthority = true,
+): Promise<SlackBridgeFrozenExternalMention[]> {
   const mentionRows = await input.executor.select().from(externalMentionFacts)
     .where(eq(externalMentionFacts.messageId, input.message.id));
+  const externalMentions: SlackBridgeFrozenExternalMention[] = mentionRows.map((mention) => ({
+    projectionId: mention.projectionId,
+    provider: mention.provider,
+    appRegistrationId: mention.appRegistrationId,
+    installId: mention.installId,
+    workspaceId: mention.workspaceId,
+    externalActorId: mention.externalActorId,
+    connectionEpoch: mention.connectionEpoch,
+    bindingId: mention.bindingId,
+    bindingEpoch: mention.bindingEpoch,
+    conversationId: mention.conversationId,
+    memberRevision: mention.memberRevision,
+    contextRevision: mention.contextRevision,
+    freshnessObservedAt: mention.freshnessObservedAt.toISOString(),
+    freshnessExpiresAt: mention.freshnessExpiresAt.toISOString(),
+    handleSnapshot: mention.handleAtSendTime,
+    resolutionReason: mention.resolutionReason,
+  }));
+  validateFrozenMentions(externalMentions, authority, revisionsMatchAuthority);
+  return externalMentions;
+}
+
+async function resolveFrozenRenderAuthority(
+  input: FrozenRenderSnapshotInput,
+): Promise<SlackBridgeRenderSnapshot> {
+  const { authority, conversation, server, sourcePermalink, displayName, presentation } = await freezeCommonRenderFacts(input);
+  const externalMentions = await freezeExternalMentions(input, authority);
   // Raft-principal mentions freeze to their Slack token here, inside the
   // admission transaction. Humans use the install's confirmed canonical
   // group; agents use the install/server usergroup mapping. A
@@ -791,26 +1082,6 @@ async function resolveFrozenRenderAuthority(input: {
     .leftJoin(attachmentObjects, eq(attachmentObjects.id, attachments.objectId))
     .where(eq(attachments.messageId, input.message.id))
     .orderBy(asc(attachments.messagePosition), asc(attachments.id));
-  const externalMentions: SlackBridgeFrozenExternalMention[] = mentionRows.map((mention) => ({
-    projectionId: mention.projectionId,
-    provider: mention.provider,
-    appRegistrationId: mention.appRegistrationId,
-    installId: mention.installId,
-    workspaceId: mention.workspaceId,
-    externalActorId: mention.externalActorId,
-    connectionEpoch: mention.connectionEpoch,
-    bindingId: mention.bindingId,
-    bindingEpoch: mention.bindingEpoch,
-    conversationId: mention.conversationId,
-    memberRevision: mention.memberRevision,
-    contextRevision: mention.contextRevision,
-    freshnessObservedAt: mention.freshnessObservedAt.toISOString(),
-    freshnessExpiresAt: mention.freshnessExpiresAt.toISOString(),
-    handleSnapshot: mention.handleAtSendTime,
-    resolutionReason: mention.resolutionReason,
-  }));
-  validateFrozenMentions(externalMentions, authority);
-
   const frozenAttachments: SlackBridgeFrozenAttachment[] = linkedAttachments.map(({ projection, object }, messagePosition) => {
     if (
       projection.revokedAt
@@ -837,10 +1108,15 @@ async function resolveFrozenRenderAuthority(input: {
     avatar: frozenAuthorAvatar({
       senderType: input.senderType,
       serverId: server.id,
-      avatarUrl: presentation[0]!.avatarUrl,
+      avatarUrl: presentation.avatarUrl,
     }),
   };
-  const sanitizedText = input.sanitizedText;
+  // The web composer's attachments-only placeholder ("[1 attachment]" beside one file; a person's message only, an
+  // Agent's text is what it wrote) is not words: the files go without it, so Slack gets no `initial_comment` (the
+  // snapshot allows "" beside files). #botiverse-raft-IM-bridge:#81, peng #18182.
+  const sanitizedText = input.senderType === "user"
+    ? bridgedTextBesideFiles(input.sanitizedText, frozenAttachments.length)
+    : input.sanitizedText;
 
   return {
     schema: SLACK_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
@@ -864,26 +1140,100 @@ async function resolveFrozenRenderAuthority(input: {
 }
 
 /**
- * Allocate one immutable FIFO position and persist its frozen delivery on the
- * caller's executor. Replays return the original logical row without minting
- * a marker or consuming another position.
+ * The Feishu snapshot (design "飞书 bridge MVP" 5.2): the common facts, the
+ * mention facts and where each picked member's `@label` is in the text, the
+ * message's live files frozen as Slack's are (②, #botiverse-raft-IM-bridge:#81;
+ * the Feishu runtime sends them itself, so no transfer job is built), and how
+ * many live files the source carries, for the notice line (5.3). A file whose
+ * stored object is not active is not frozen: it stays in the notice line.
  */
-export async function enqueueSlackBridgeOutboundDelivery(input: {
-  executor: DatabaseExecutor;
-  message: typeof messages.$inferSelect;
-  activeRuntime: ProviderNeutralOutboundRuntimeFact;
-  canonicalConversationId: string;
-  canonicalRootMessageId?: string | null;
-  senderType: "user" | "agent";
-  senderId: string;
-  authorName: string;
-  sanitizedText: string;
+/** The message's facts with a recorded place (an IM member's `@` read at send, imMemberMentionService). */
+async function placedMentionSpans(input: FrozenRenderSnapshotInput) {
+  const rows = await input.executor.select({
+    externalActorId: externalMentionFacts.externalActorId,
+    handle: externalMentionFacts.handleAtSendTime,
+    start: externalMentionFacts.spanStart,
+    end: externalMentionFacts.spanEnd,
+  }).from(externalMentionFacts).where(and(
+    eq(externalMentionFacts.messageId, input.message.id),
+    isNotNull(externalMentionFacts.spanStart),
+  ));
+  return rows.flatMap((row) => (row.start !== null && row.end !== null
+    ? [{ externalActorId: row.externalActorId, handle: row.handle, start: row.start, end: row.end }]
+    : []));
+}
+
+async function freezeFeishuRenderSnapshot(input: FrozenRenderSnapshotInput): Promise<FeishuBridgeRenderSnapshot> {
+  const { authority, sourcePermalink } = await freezeCommonRenderFacts(input);
+  const externalMentions = await freezeExternalMentions(input, authority, false);
+  const live = await input.executor.select({ projection: attachments, object: attachmentObjects }).from(attachments)
+    .leftJoin(attachmentObjects, eq(attachmentObjects.id, attachments.objectId))
+    .where(and(eq(attachments.messageId, input.message.id), isNull(attachments.revokedAt)))
+    .orderBy(asc(attachments.messagePosition), asc(attachments.id));
+  const frozenAttachments: FeishuBridgeFrozenAttachment[] = [];
+  for (const { projection, object } of live) {
+    if (!object || object.lifecycleState !== "active") continue;
+    frozenAttachments.push({
+      sourceAttachmentId: projection.id,
+      objectId: object.id,
+      originServerId: object.originServerId,
+      storageKey: object.storageKey,
+      filename: projection.filename,
+      mimeType: object.mimeType,
+      sizeBytes: object.sizeBytes,
+      contentDigest: attachmentSha256OrNull(object.contentHash),
+      messagePosition: frozenAttachments.length,
+    });
+  }
+  // The composer's attachments-only placeholder (a person's message only, as above) is not words: the body is the
+  // author line alone, then the files (or the notice line for files not frozen). #botiverse-raft-IM-bridge:#81.
+  const sanitizedText = input.senderType === "user" ? bridgedTextBesideFiles(input.sanitizedText, live.length) : input.sanitizedText;
+  return {
+    schema: FEISHU_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
+    sourceMessageId: input.message.id,
+    sourceMessageSeq: input.message.seq,
+    canonicalConversationId: input.canonicalConversationId,
+    level: input.activeRuntime.level,
+    canonicalRootMessageId: input.canonicalRootMessageId ?? null,
+    sourcePermalink,
+    senderType: input.senderType,
+    senderId: input.senderId,
+    authorName: input.authorName,
+    sanitizedText,
+    externalMentions,
+    feishuMentions: feishuMentionSpans(sanitizedText, externalMentions, await placedMentionSpans(input)),
+    attachments: frozenAttachments,
+    unsyncedAttachmentCount: live.length,
+    bindingAuthority: { ...authority },
+    enqueueRuntimeRevision: input.activeRuntime.runtimePredicateRevision,
+  };
+}
+
+type ExternalOutboundEnqueueInput = FrozenRenderSnapshotInput & {
   mintReconciliationMarker: SlackBridgeReconciliationMarkerMinter;
-}): Promise<SlackBridgeEnqueueResult> {
-  const snapshot = await runSlackBridgeOutboundAdmissionStage(
-    "render_authority",
-    () => resolveFrozenRenderAuthority(input),
-  );
+};
+
+/**
+ * Allocate one immutable FIFO position and persist its frozen Slack delivery
+ * on the caller's executor. Replays return the original logical row without
+ * minting a marker or consuming another position.
+ */
+export async function enqueueSlackBridgeOutboundDelivery(
+  input: ExternalOutboundEnqueueInput,
+): Promise<SlackBridgeEnqueueResult> {
+  return enqueueExternalOutboundDelivery(EXTERNAL_OUTBOUND_PROVIDER_CONTRACTS.slack, input);
+}
+
+async function enqueueExternalOutboundDelivery(
+  contract: AnyExternalOutboundProviderContract,
+  input: ExternalOutboundEnqueueInput,
+): Promise<SlackBridgeEnqueueResult> {
+  const snapshot: ExternalOutboundRenderSnapshot = await runSlackBridgeOutboundAdmissionStage("render_authority", () => {
+    if (input.activeRuntime.bindingAuthority.provider !== contract.provider) {
+      throw new Error("External outbound binding authority does not match the provider contract");
+    }
+    return contract.freezeRenderSnapshot(input) as Promise<ExternalOutboundRenderSnapshot>;
+  });
   const snapshotDigest = digestSlackBridgeRenderSnapshot(snapshot);
   const { bindingId, bindingEpoch } = snapshot.bindingAuthority;
 
@@ -960,10 +1310,10 @@ export async function enqueueSlackBridgeOutboundDelivery(input: {
         bindingId,
         bindingEpoch,
         partitionPosition: advancedPartition.position,
-        deliveryContractVersion: SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION,
+        deliveryContractVersion: contract.deliveryContractVersion,
         enqueueRuntimeRevision: snapshot.enqueueRuntimeRevision,
         state: "queued",
-        renderSnapshotSchema: SLACK_BRIDGE_RENDER_SNAPSHOT_SCHEMA,
+        renderSnapshotSchema: contract.renderSnapshotSchema,
         renderSnapshot: { ...snapshot },
         renderSnapshotDigest: snapshotDigest,
         reconciliationMarker,
@@ -972,7 +1322,8 @@ export async function enqueueSlackBridgeOutboundDelivery(input: {
     if (!inserted) throw new Error("Slack Bridge delivery insert returned no row");
     return inserted;
   });
-  for (const attachment of snapshot.attachments) {
+  // Only a Slack snapshot's files become transfer jobs: the Feishu runtime sends its own (②).
+  for (const attachment of isSlackShapedRenderSnapshot(snapshot) ? snapshot.attachments : []) {
     await createOutboundExternalAttachmentTransferWithExecutor(input.executor, {
       outboundDeliveryId: delivery.id,
       sourceAttachmentId: attachment.sourceAttachmentId,

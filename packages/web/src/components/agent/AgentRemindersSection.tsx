@@ -10,6 +10,7 @@ import { formatRelativeTimeParts } from "../../utils/relativeTime";
 import SurfaceListItem from "../ui/SurfaceListItem";
 import SectionHeader from "../ui/SectionHeader";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { openRaftLinkInSystemBrowser } from "../../features/webPreview/raftLinkInBrowser";
 
 function getRelativeTimeParts(value: string): { value: number; unit: Intl.RelativeTimeFormatUnit } {
   const date = new Date(value);
@@ -38,8 +39,10 @@ function ReminderCard({
   const { locale } = useIntl();
   const { formatShortDateTime } = useTimeFormatter();
   const handleMsgRefClick = (e: MouseEvent<HTMLAnchorElement>) => {
-    if (!reminder.msgPermalink || !onOpenMsgRef) return;
-    // Preserve default behavior for modifier clicks (new tab / new window / save).
+    if (!reminder.msgPermalink) return;
+    // Cmd/Ctrl/Alt-click: the system browser, as every link (#proj-workspace:#514).
+    if (openRaftLinkInSystemBrowser(e, reminder.msgPermalink) || !onOpenMsgRef) return;
+    // Preserve default behavior for other modifier clicks (a browser's new tab / new window / save).
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     onOpenMsgRef(reminder.msgPermalink);

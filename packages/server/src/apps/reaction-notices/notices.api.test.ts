@@ -19,7 +19,8 @@ import {
   type ReactionAgentAppEvent,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { messageReactions, messages, thirdPartyAgentEvents } from "../../db/schema";
+import { agents, messageReactions, messages, thirdPartyAgentEvents, users } from "../../db/schema";
+import { actorKey, liveActorNames } from "../../platform/actors";
 import { INBOX_ITEMS_LAUNCH_AT_ENV, listAgentAppItems, readAgentAppItemPage } from "../../services/agentInboxItems";
 import { mintAgentCredential } from "../../services/agentCredentialService";
 import { recordAgentCliInboxItems } from "../../services/agentCliInboxItems";
@@ -413,6 +414,24 @@ test("prepare, asked before every reaction's transaction: a write for someone el
   assert.equal(await prepareReactionNotice(asked(w, {}, { type: "user", id: w.owner.id }), prepareOutbox()), undefined, "a person's message");
   assert.equal(await prepareReactionNotice(asked(w, {}, null), prepareOutbox()), undefined, "a system or mirrored message");
   assert.equal(await prepareReactionNotice(asked(w, { reactor: { type: "agent", id: w.author.id } }), prepareOutbox()), undefined, "the author's own reaction");
+});
+
+test("a reactor that is not a live account is not named: the notice carries the stand-in word and `no_current_handle`, a live one its handle and no mark", async ({ app, seed }) => {
+  const w = await seedWorld(seed, app);
+  const person = { type: "user" as const, id: w.owner.id };
+  const agent = { type: "agent" as const, id: w.other.id };
+  assert.deepEqual([...(await liveActorNames([person, agent])).entries()].sort(), [[actorKey(agent), w.other.name], [actorKey(person), w.owner.name]].sort());
+
+  // A retired person and a deleted agent keep their rows and names, and are not live.
+  await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, w.owner.id));
+  await getDb().update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, w.other.id));
+  assert.deepEqual([...(await liveActorNames([person, agent])).entries()], []);
+
+  const write = await prepareReactionNotice(asked(w), prepareOutbox());
+  assert.equal(typeof write, "function");
+  await getDb().transaction(async (executor) => { await (write as Exclude<typeof write, void>)({ executor, at: new Date() } as never); });
+  const [event] = await notices(w);
+  assert.deepEqual((event!.payload.app_event as ReactionAgentAppEvent).reactor, { id: w.owner.id, kind: "human", name: "someone", no_current_handle: true });
 });
 
 test("prepare with agent_reaction_notices_v0 off: nothing to write, for an add or a removal", async ({ app, seed }) => {

@@ -785,7 +785,7 @@ export type ExternalBindingAuthorityDecision =
   | {
     active: true;
     fact: {
-      provider: "slack";
+      provider: "slack" | "feishu";
       environment: "test" | "production";
       registrationId: string;
       serverId: string;
@@ -1043,7 +1043,7 @@ export async function getExternalAppRegistrationMetadata(
   registrationId: string,
 ): Promise<{
   id: string;
-  provider: "slack";
+  provider: "slack" | "feishu";
   environment: "test" | "production";
   state: "active" | "disabled";
   capabilityManifestVersion: number;

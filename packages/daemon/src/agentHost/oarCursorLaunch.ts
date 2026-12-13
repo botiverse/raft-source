@@ -45,6 +45,7 @@ import { singleExecutableHost } from "../oarLoader";
 import { cursorSdkStatus } from "../runtimeNative/cursorSdk";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions, prepareOarManagedMcp } from "./oarManagedMcp";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 export interface CursorSdkModelSelection {
   model: string | null;
@@ -191,7 +192,7 @@ export function cursorOarLaunch(
     // The SDK beside the daemon, or a SEA's verified pinned install, run in OAR's child (oarLoader.ts cursorRuntimeOptions).
     installation: { kind: "available", via: "bundled" },
     options: {
-      cwd: ctx.workingDirectory,
+      cwd: launchSessionCwd(ctx),
       // The child's whole environment (envBase "clean"); OAR moves CURSOR_API_KEY to the SDK's apiKey.
       env: input.env,
       ...(model ? { model } : {}),

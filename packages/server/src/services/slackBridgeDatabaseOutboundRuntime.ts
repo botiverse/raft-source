@@ -39,6 +39,7 @@ import {
   digestSlackBridgeRenderSnapshot,
   installOrdinaryMessageOutboundRuntime,
   mintSlackBridgeReconciliationMarker,
+  slackShapedRenderSnapshot,
   type OrdinaryMessageOutboundAuthorizationResolver,
   type ProviderNeutralOutboundBindingAuthority,
 } from "./externalDeliveryOutboxService";
@@ -122,6 +123,8 @@ export interface SlackBridgeDatabaseOutboundRuntimeDependencies {
 
 export interface SlackBridgeDatabaseOutboundRuntime {
   start(): void;
+  /** Stop background polling ticks while keeping HTTP outbound admission installed until stop() (#proj-deploy:#71). */
+  stopWorkers(): Promise<void>;
   stop(): Promise<void>;
 }
 
@@ -447,9 +450,12 @@ export function createSlackBridgeDatabaseOutboundRuntime(
   const terminalAttemptBackoff = new Map<string, { signature: string; until: number }>();
   let started = false;
   let stopped = false;
+  let workersStopped = false;
+  let workersStopPromise: Promise<void> | null = null;
   let timer: unknown | null = null;
   let workerPromise: Promise<void> | null = null;
   let uninstallAdmission: (() => void) | null = null;
+  const isWorkersStopped = () => stopped || workersStopped;
   let deploymentConfigApplied = !dependencies.attachmentFallbackDeployment;
   const deploymentErrorReports = new Map<string, number>();
   // Hashing may wait on storage. Keep it outside both the serial delivery tick
@@ -509,7 +515,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
   const resolveCurrentRuntime: ExternalDeliveryWorkerDependencies["resolveCurrentRuntime"] = async ({
     frozenSnapshot,
   }) => db.transaction(async (tx) => {
-    if (stopped) return { blockedReason: "runtime_stopped" };
+    if (isWorkersStopped()) return { blockedReason: "runtime_stopped" };
     const frozen = frozenSnapshot.bindingAuthority;
     const candidates = await tx.select({ binding: externalChannelBindings }).from(externalChannelBindings)
       .innerJoin(externalAppInstalls, eq(externalAppInstalls.id, externalChannelBindings.installId))
@@ -536,7 +542,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
     });
     if (!current.current) return { blockedReason: current.reason };
     const authority = current.authority;
-    if (stopped) return { blockedReason: "runtime_stopped" };
+    if (isWorkersStopped()) return { blockedReason: "runtime_stopped" };
     if (!sameHardNeutralAuthority(authority.neutral, frozen)) {
       return { blockedReason: "hard_authority_mismatch" };
     }
@@ -550,7 +556,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
     runtime,
   }) => {
     const lease = await db.transaction(async (tx) => {
-      if (stopped) return null;
+      if (isWorkersStopped()) return null;
       const authority = runtime.bindingAuthority;
       const bindings = await tx.select({
         serverId: externalChannelBindings.serverId,
@@ -572,7 +578,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
         : { fact: null, serverId: bindings[0]!.serverId, reason: decision.reason };
     }, { isolationLevel: "repeatable read", accessMode: "read only" });
     const fact = lease?.fact ?? null;
-    if (!fact || stopped) return null;
+    if (!fact || isWorkersStopped()) return null;
     const handle = await dependencies.provider.credentialResolver.resolve({
       authority: providerFence(fact),
       now: now(),
@@ -597,7 +603,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
       canonicalRootMessageId: string;
       authority: SlackProviderAuthorityFence;
     }) {
-      const receipt = await resolveExternalThreadReceipt({ executor: db, canonicalRootMessageId: input.canonicalRootMessageId, authority: input.authority,
+      const receipt = await resolveExternalThreadReceipt({ executor: db, provider: "slack", canonicalRootMessageId: input.canonicalRootMessageId, authority: input.authority,
         allowArchivedForQueuedDelivery: true });
       if (receipt.kind !== "found") return { active: false as const,
         reason: receipt.kind === "absent" ? "missing" as const : receipt.kind };
@@ -662,7 +668,8 @@ export function createSlackBridgeDatabaseOutboundRuntime(
   const workerDependencies: ExternalDeliveryWorkerDependencies = {
     resolveCurrentRuntime,
     leaseCredential,
-    async prepareBeforeCredential(request) {
+    async prepareBeforeCredential(input) {
+      const request = { ...input, frozenSnapshot: slackShapedRenderSnapshot(input.frozenSnapshot) };
       const { deliveryId, frozenSnapshot } = request;
       if (!frozenSnapshot.attachments.length || frozenSnapshot.attachments.reduce((sum, item) => sum + item.sizeBytes, 0) > MAX_OUTBOUND_ATTACHMENT_BATCH_BYTES) return { ready: true };
       // An uncertain visible completion always reconciles the original persisted transport.
@@ -688,7 +695,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
         const lastIssue = activeJobs.find(job => job.lastErrorClass !== null)?.lastErrorClass;
         const preparationIssue = lastIssue && !lastIssue.startsWith("attachment_source_")
           ? "attachment_private_preparation_failed" : lastIssue;
-        if (activeJobs.some(job => job.nextAttemptAt > now()) || stopped
+        if (activeJobs.some(job => job.nextAttemptAt > now()) || isWorkersStopped()
           || sourcePreparations.has(deliveryId) || sourcePreparations.size >= 4) {
           return { ready: false, reason: preparationIssue ?? "attachment_source_preparing" };
         }
@@ -737,7 +744,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
       const waiting = jobs.find((job) => !job.frozenContentDigest && job.state === "retry_wait"
         && job.nextAttemptAt && job.nextAttemptAt > now());
       if (waiting) return { ready: false, reason: waiting.lastErrorClass ?? "attachment_source_not_ready" };
-      if (stopped || sourcePreparations.has(deliveryId) || sourcePreparations.size >= 4) {
+      if (isWorkersStopped() || sourcePreparations.has(deliveryId) || sourcePreparations.size >= 4) {
         return { ready: false, reason: "attachment_source_preparing" };
       }
       const storage = getStorage();
@@ -752,7 +759,8 @@ export function createSlackBridgeDatabaseOutboundRuntime(
       sourcePreparations.set(deliveryId, { controller, promise });
       return { ready: false, reason: "attachment_source_preparing" };
     },
-    async prepareProvider(request) {
+    async prepareProvider(input) {
+      const request = { ...input, frozenSnapshot: slackShapedRenderSnapshot(input.frozenSnapshot) };
       let handle = request.credentialHandle as SlackBridgeCredentialHandle;
       try {
         const operation = request.runtime.bindingAuthority;
@@ -950,14 +958,15 @@ export function createSlackBridgeDatabaseOutboundRuntime(
         credentialHandle as SlackBridgeCredentialHandle,
       );
     },
+    isStopped: isWorkersStopped,
     now,
   };
 
   const schedule = (delayMs: number) => {
-    if (stopped) return;
+    if (isWorkersStopped()) return;
     timer = setClockTimeout(() => {
       timer = null;
-      if (stopped || workerPromise) return;
+      if (isWorkersStopped() || workerPromise) return;
       // Each tick is a root span, so the onError report is tied to it.
       workerPromise = withTraceRoot(dependencies.tracer, "server.slack_bridge.outbound.tick", {
         surface: "server",
@@ -1031,7 +1040,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
         .map((binding) => ({ bindingId: binding.id, bindingEpoch: binding.bindingEpoch })) });
     }
     for (const binding of bindings) {
-      if (stopped) return;
+      if (isWorkersStopped()) return;
       const oldest = oldestByBinding.get(binding.id);
       if (!oldest) continue;
       if ((oldest.authorityBlockedReason === "destination_cleanup_custody_conflict"
@@ -1045,7 +1054,7 @@ export function createSlackBridgeDatabaseOutboundRuntime(
       if (masterGate.enabled && binding.hasDeletion) {
         terminalAttemptBackoff.delete(binding.id);
         let next: typeof oldest | undefined = oldest;
-        for (let processed = 0; next && processed < SLACK_DELETED_QUEUE_CLEANUP_BATCH_SIZE && !stopped; processed += 1) {
+        for (let processed = 0; next && processed < SLACK_DELETED_QUEUE_CLEANUP_BATCH_SIZE && !isWorkersStopped(); processed += 1) {
           const result = await cleanupDeletedSlackPairHead({ ...scope, bindingId: next.bindingId, bindingEpoch: next.bindingEpoch, db, now: now() });
           results.push(result);
           if (result.kind !== "skipped" && result.kind !== "cursor_recovered") break;
@@ -1091,28 +1100,38 @@ export function createSlackBridgeDatabaseOutboundRuntime(
     }
   };
 
-  return {
-    start() {
-      if (started || stopped) return;
-      started = true;
-      uninstallAdmission = installOrdinaryMessageOutboundRuntime({
-        authorizationResolver,
-        reconciliationMarkerMinter: ({ deliveryId }) =>
-          mintSlackBridgeReconciliationMarker(dependencies.reconciliationKey, deliveryId),
-      });
-      schedule(0);
-    },
-    async stop() {
-      if (stopped) return;
-      stopped = true;
-      uninstallAdmission?.();
-      uninstallAdmission = null;
+  const stopWorkers = (): Promise<void> => {
+    workersStopped = true;
+    workersStopPromise ??= (async () => {
       if (timer) clearClockTimeout(timer);
       timer = null;
       await workerPromise?.catch(() => undefined);
       for (const preparation of sourcePreparations.values()) preparation.controller.abort();
       // fanout-ok: at most four already-running preparations; this only awaits them, without starting I/O.
       await Promise.allSettled([...sourcePreparations.values()].map((preparation) => preparation.promise));
+    })();
+    return workersStopPromise;
+  };
+
+  return {
+    start() {
+      if (started || stopped) return;
+      started = true;
+      uninstallAdmission = installOrdinaryMessageOutboundRuntime({
+        provider: "slack",
+        authorizationResolver,
+        reconciliationMarkerMinter: ({ deliveryId }) =>
+          mintSlackBridgeReconciliationMarker(dependencies.reconciliationKey, deliveryId),
+      });
+      if (!workersStopped) schedule(0);
+    },
+    stopWorkers,
+    async stop() {
+      if (stopped) return;
+      stopped = true;
+      uninstallAdmission?.();
+      uninstallAdmission = null;
+      await stopWorkers();
     },
   };
 }

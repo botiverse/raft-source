@@ -162,7 +162,9 @@ async function withManager(
   const manager = new AgentProcessManager(
     (msg) => sent.push(msg),
     "sk_machine_test",
-    { dataDir, serverUrl: "https://daemon.example.com", driverResolver: () => driver, runtimeSessionHomeDir: dataDir, ...extra },
+    // A zero-length server features stop window by default: idle stops at once (the window has its own file,
+    // agentProcessManager.serverFeaturesStopWindow.test.ts).
+    { dataDir, serverUrl: "https://daemon.example.com", driverResolver: () => driver, runtimeSessionHomeDir: dataDir, serverFeaturesStopWindow: { maxDelayMs: 0 }, ...extra },
   );
   const events: Ctx["events"] = [];
   const recordDaemonEvent = (manager as any).recordDaemonEvent.bind(manager);

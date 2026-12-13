@@ -314,6 +314,52 @@ test("channel participants distinguish Slack projections from Raft members", asy
   assert.ok(screen.getByText("@taylor"));
 });
 
+test("a Feishu channel's participants are named Feishu, in the member list and the members strip; mixed or unknown is neutral (#74)", async () => {
+  const channel = makeChannel();
+  const feishuMember = {
+    id: "projection-2",
+    provider: "feishu" as const,
+    displayName: "李雷",
+    handles: [],
+    actorKind: "human" as const,
+    avatarUrl: null,
+    workspaceName: null,
+  };
+  api.get = (async (url: string) => (url === `/channels/${channel.id}/members`
+    ? { data: { agents: [], humans: [], externalMembers: [feishuMember] } }
+    : { data: {} })) as typeof api.get;
+  useServerStore.setState({ current: makeServer(), members: [] });
+  useAuthStore.setState({ user: { id: "owner-1" } as never });
+  useChannelStore.setState({
+    channels: [{ ...channel, bridge: { provider: "feishu", providerConversationId: "oc_design", state: "active" } }],
+    dmChannels: [],
+    channelActivity: { [channel.id]: null },
+  });
+  useAgentStore.setState({ agents: [], agentActivities: {} });
+  render(createElement(TestIntlProvider, null, createElement(ChannelMembers, { channelId: channel.id, presentation: "page" })));
+  await screen.findByText("李雷");
+  assert.ok(screen.getByText("Feishu participants"));
+  assert.ok(screen.queryByText("Slack participants") === null, "no Slack wording in a Feishu channel");
+  cleanup();
+
+  const { MembersStrip } = await import("../../../components/channel/MembersStrip");
+  const strip = (externalMembers: Array<typeof feishuMember | (Omit<typeof feishuMember, "provider"> & { provider: "slack" })>) => {
+    cleanup();
+    render(createElement(TestIntlProvider, null, createElement(MembersStrip, {
+      channelAgents: [], channelHumans: [], channelExternalMembers: externalMembers, loading: false, onOpen: () => {},
+    })));
+  };
+  strip([feishuMember]);
+  assert.ok(screen.getByText("0 humans · 0 agents · 1 Feishu"));
+  assert.ok(screen.getByRole("img", { name: "李雷 (Feishu)" }));
+  strip([{ ...feishuMember, id: "projection-3", provider: "slack", displayName: "Taylor" }]);
+  assert.ok(screen.getByText("0 humans · 0 agents · 1 Slack"), "Slack unchanged");
+  assert.ok(screen.getByRole("img", { name: "Taylor (Slack)" }));
+  strip([feishuMember, { ...feishuMember, id: "projection-3", provider: "slack", displayName: "Taylor" }]);
+  assert.ok(screen.getByText("0 humans · 0 agents · 2 external"));
+  assert.ok(screen.getByRole("img", { name: "李雷 (Feishu)" }), "each member still by its own chat app");
+});
+
 test("channel add-member: a member who can't create agents sees no Create agent row at all (#wg-rbac:#76)", async () => {
   const channel = seedAddMemberCandidates();
   useServerStore.setState({ current: { ...makeServer(), role: "member" } });

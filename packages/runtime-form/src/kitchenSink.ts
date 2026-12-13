@@ -555,11 +555,6 @@ export const REAL_FORM_HIDDEN_FIELDS: Record<string, Record<string, string>> = {
   "kimi-sdk": {
     reasoningEffort: "the bundled fallback list (the Computer's probe reports missing config) has one model and no efforts, so the effort source has no key",
   },
-  pi: {
-    apiKey: "the DeepSeek provider's fields: one provider branch per case, and the form starts on Configured",
-    providerModel: "the DeepSeek provider's fields: one provider branch per case, and the form starts on Configured",
-    providerReasoningEffort: "the DeepSeek provider's fields: one provider branch per case, and the form starts on Configured",
-  },
 };
 
 /** `<runtime>.visual-state.v3.json`: the values a real create form's case sets. */

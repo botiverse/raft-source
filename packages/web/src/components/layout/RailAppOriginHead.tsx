@@ -1,9 +1,7 @@
 import { useIntl } from "react-intl";
 import { ArrowLeft } from "lucide-react";
 import { Badge, Button, PanelHeader, PanelHeaderContent } from "@botiverse/raft-ui";
-import { PageLoadingLine } from "@botiverse/raft-ui/wip";
-
-import { SiteDomain } from "../../features/webPreview/SiteDomain";
+import { PageLoadingLine, SiteDomain } from "@botiverse/raft-ui/wip";
 
 /**
  * The head over an App's page in the main area while the page is on another origin than the App's (raft-design

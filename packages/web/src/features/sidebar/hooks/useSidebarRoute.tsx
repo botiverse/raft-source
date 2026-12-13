@@ -1,12 +1,13 @@
 import { SidebarItemIcon } from "@botiverse/raft-ui";
 import { FeedbackIcon } from "@botiverse/ricons";
 import { useCallback, useMemo } from "react";
-import { User, FileText, BookOpenText, Keyboard, ArrowLeftRight, Bell, Building2, Languages, Palette, Type, CreditCard, Shield, BadgeInfo, FlaskConical, BellDot, KeyRound } from "lucide-react";
+import { User, FileText, BookOpenText, Keyboard, ArrowLeftRight, Bell, Building2, Languages, Mic, Palette, Type, CreditCard, Shield, BadgeInfo, FlaskConical, BellDot, KeyRound } from "lucide-react";
 import { useServerStore } from "../../../store/serverStore";
 import { useRailPlaceUnavailableOn } from "../../../store/railPlacesStore";
 import { isComputerOpen } from "../../../utils/computerPanel";
 import { canViewAppAuthorizations, settingsRouteSlugForTab, settingsTabIdForRouteSlug } from "../../../components/settings/settingsNavigation";
 import type { SettingsSidebarGroup } from "../../../components/settings/SettingsSidebarList";
+import { canUseComposerVoiceDictation } from "../../composer/voiceDictationGate";
 import { canUseRaftBench } from "../../../raftbench/access";
 import { BenchIcon } from "../../../raftbench/BenchIcon";
 import type { SidebarData } from "./useSidebarData";
@@ -22,7 +23,7 @@ import type { SidebarRowHandlers } from "./useSidebarRowHandlers";
 export function useSidebarRoute(mobileInline: boolean | undefined, data: SidebarData, view: SidebarViewState, rowHandlers: SidebarRowHandlers) {
   const {
     formatMessage, navigate, location, raftBenchEnabled, labsUiEnabled,
-    slackBridgeEnabled,
+    voiceDictationEnabled, imBridgesEnabled,
   } = data;
   const {
     currentRole, canViewBillingSettings, canViewAdministrationSettings,
@@ -101,6 +102,9 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
             { id: "language-region", label: formatMessage({ id: "settings.tabs.languageRegion" }), icon: <SidebarItemIcon><Languages /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/language-region`) },
             { id: "appearance", label: formatMessage({ id: "settings.tabs.appearance" }), icon: <SidebarItemIcon><Type /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/appearance`) },
             { id: "notifications", label: formatMessage({ id: "settings.tabs.notifications" }), icon: <SidebarItemIcon><Bell /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/notifications`) },
+            ...(canUseComposerVoiceDictation({ flagEnabled: voiceDictationEnabled === true, serverRole: currentRole })
+              ? [{ id: "voice-dictation", label: formatMessage({ id: "settings.tabs.voiceDictation" }), icon: <SidebarItemIcon><Mic /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/voice-dictation`) }]
+              : []),
           ],
         },
         // The member's own settings in this server: only they see them.
@@ -150,7 +154,7 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
             ...(canViewAdministrationSettings
               ? [{ id: "administration", label: formatMessage({ id: "settings.tabs.administration" }), icon: <SidebarItemIcon><Shield /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/administration`) }]
               : []),
-            ...(slackBridgeEnabled
+            ...(imBridgesEnabled
               ? [{ id: "im-bridges", label: formatMessage({ id: "settings.tabs.imBridges" }), icon: <SidebarItemIcon><ArrowLeftRight /></SidebarItemIcon>, onClick: () => navigate(`${pathBase}/settings/im-bridges`) }]
               : []),
             // The server's Apps have their own page, the Rail's Apps (#proj-apps task #22), and are
@@ -186,7 +190,8 @@ export function useSidebarRoute(mobileInline: boolean | undefined, data: Sidebar
     pathBase,
     settingsServerMuted,
     settingsServerName,
-    slackBridgeEnabled,
+    voiceDictationEnabled,
+    imBridgesEnabled,
   ]);
   return {
     serverSlug, pathBase, isChannelSelected, isDmSelected, backToSettingsFromComputers, isMachineSelected,

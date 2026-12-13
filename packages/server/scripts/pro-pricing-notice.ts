@@ -27,10 +27,20 @@
  *     in it (no dearer move without a notice), and its apply refuses an
  *     incomplete one.
  *
+ * A later batch (cindyz, 12-01: subscriptions started after the notice went
+ * out): the plan run and the send also take `--earlier-sent-log <the earlier
+ * send's sent log> --earlier-sent-log-sha256 <its hash>`. Every server that
+ * log mailed is held (`notified_before`), and the send refuses to start if
+ * any server in the plan is in it. The batch has its own report (its own
+ * --notice-at), plan, sent log and notified file; the cutover refuses a
+ * notified file whose notice time isn't its --notice-at, so the earlier
+ * notice's runs never read this one.
+ *
  * Usage:
  *   DATABASE_URL=... pnpm --filter @botiverse/raft-server ops:pro-pricing-notice -- --report report.json --report-sha256 <hash> [--switch-at <ISO>] [--include-prepaid] [--time-zone Asia/Shanghai] --out plan.json [--samples dir]
  *   RESEND_API_KEY=... pnpm ... ops:pro-pricing-notice -- --plan plan.json --plan-sha256 <hash> --test-to someone@raft.build
  *   RESEND_API_KEY=... pnpm ... ops:pro-pricing-notice -- --plan plan.json --plan-sha256 <hash> --send --sent-log sent.jsonl --notified-out notified.json
+ *   A later batch: add --earlier-sent-log <file> --earlier-sent-log-sha256 <hash> to the plan run and to the send.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -64,15 +74,22 @@ const SEND_PAUSE_MS = 600;
 const SAMPLES_PER_VARIANT = 3;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/** An earlier send's sent log, by its hash: a later batch skips every server it mailed. */
+export interface EarlierSentLogArg {
+  file: string;
+  sha256: string;
+}
+
 export type NoticeArgs =
-  | { mode: "plan"; report: string; reportSha256: string; switchAt: Date; timeZone: string; includePrepaid: boolean; out: string; samples: string | null }
+  | { mode: "plan"; report: string; reportSha256: string; switchAt: Date; timeZone: string; includePrepaid: boolean; out: string; samples: string | null; earlierSentLog: EarlierSentLogArg | null }
   | { mode: "test"; plan: string; planSha256: string; testTo: string }
-  | { mode: "send"; plan: string; planSha256: string; sentLog: string; notifiedOut: string };
+  | { mode: "send"; plan: string; planSha256: string; sentLog: string; notifiedOut: string; earlierSentLog: EarlierSentLogArg | null };
 
 const USAGE = [
   "Usage: pro-pricing-notice --report <cutover dry-run report> --report-sha256 <its approved hash> [--switch-at <ISO>] [--include-prepaid] [--time-zone <IANA>] --out <plan file> [--samples <dir>]",
   "     | pro-pricing-notice --plan <plan file> --plan-sha256 <its approved hash> --test-to <address>",
   "     | pro-pricing-notice --plan <plan file> --plan-sha256 <its approved hash> --send --sent-log <file> --notified-out <file>",
+  "     A later batch: the plan run and the send also take --earlier-sent-log <file> --earlier-sent-log-sha256 <its hash>",
 ].join("\n");
 
 const hash = (flag: string, text: string) => {
@@ -90,7 +107,7 @@ export function parseNoticeArgs(argv: readonly string[]): NoticeArgs {
       given.set(arg, true);
       continue;
     }
-    if (!["--report", "--report-sha256", "--switch-at", "--time-zone", "--out", "--notified-out", "--samples", "--plan", "--plan-sha256", "--test-to", "--sent-log"].includes(arg)) {
+    if (!["--report", "--report-sha256", "--switch-at", "--time-zone", "--out", "--notified-out", "--samples", "--plan", "--plan-sha256", "--test-to", "--sent-log", "--earlier-sent-log", "--earlier-sent-log-sha256"].includes(arg)) {
       throw new Error(`Unknown argument: ${arg}\n${USAGE}`);
     }
     const next = args[++i];
@@ -101,6 +118,13 @@ export function parseNoticeArgs(argv: readonly string[]): NoticeArgs {
   const refuse = (flags: string[], why: string) => {
     const wrong = flags.filter((flag) => given.has(flag));
     if (wrong.length > 0) throw new Error(`${wrong.join(", ")}: ${why}\n${USAGE}`);
+  };
+  const earlier = (): EarlierSentLogArg | null => {
+    const file = text("--earlier-sent-log");
+    const sha = text("--earlier-sent-log-sha256");
+    if (!file && !sha) return null;
+    if (!file || !sha) throw new Error(`--earlier-sent-log and --earlier-sent-log-sha256 go together: the earlier send's log, by the hash its operator gave\n${USAGE}`);
+    return { file, sha256: hash("--earlier-sent-log-sha256", sha) };
   };
 
   if (given.has("--send") || given.has("--test-to")) {
@@ -115,9 +139,10 @@ export function parseNoticeArgs(argv: readonly string[]): NoticeArgs {
       if (!sentLog) throw new Error(`--send needs --sent-log <file>: it records each email sent, so a rerun never sends one twice\n${USAGE}`);
       const notifiedOut = text("--notified-out");
       if (!notifiedOut) throw new Error(`--send needs --notified-out <file>: written from the sent log at the end of every run, the only list of subscriptions the cutover may move dearer\n${USAGE}`);
-      return { mode: "send", plan, planSha256, sentLog, notifiedOut };
+      return { mode: "send", plan, planSha256, sentLog, notifiedOut, earlierSentLog: earlier() };
     }
     refuse(["--sent-log", "--notified-out"], "are for --send");
+    refuse(["--earlier-sent-log", "--earlier-sent-log-sha256"], "are for the plan run and --send");
     const testTo = text("--test-to")!;
     if (!/^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/.test(testTo)) throw new Error("--test-to must be one email address");
     return { mode: "test", plan, planSha256, testTo };
@@ -141,7 +166,7 @@ export function parseNoticeArgs(argv: readonly string[]): NoticeArgs {
   } catch {
     throw new Error(`--time-zone ${timeZone} is not a time zone, e.g. Asia/Shanghai`);
   }
-  return { mode: "plan", report, reportSha256: hash("--report-sha256", reportSha), switchAt, timeZone, includePrepaid: given.has("--include-prepaid"), out, samples: text("--samples") };
+  return { mode: "plan", report, reportSha256: hash("--report-sha256", reportSha), switchAt, timeZone, includePrepaid: given.has("--include-prepaid"), out, samples: text("--samples"), earlierSentLog: earlier() };
 }
 
 /** The cutover dry-run report, from the exact bytes hashed: the approved one, with every field the notice needs. */
@@ -170,6 +195,8 @@ export interface NoticePlanFile {
   held: HeldNotice[];
   /** Rows the cutover would move that get no letter (the warning). */
   notNotified: NotNotified[];
+  /** A later batch: the earlier send's log whose servers it holds (`notified_before`); absent or null for a first notice. */
+  earlierSentLog?: { file: string; sha256: string; servers: number } | null;
 }
 
 /** The plan file, from the exact bytes hashed: the approved one. */
@@ -216,12 +243,42 @@ export function readSentLog(text: string): SentLogEntry[] {
 }
 
 /**
- * The cutover's --notified file, from the whole sent log: every subscription
- * in the plan at least one of whose owners was mailed (prepaid time has none),
- * and `complete` only when every email in the plan went out. Rewritten at the
- * end of every send run, so it never names anyone not yet mailed.
+ * An earlier send's log, from the exact bytes hashed: each server it mailed,
+ * with the subscriptions its letters were about (null for prepaid time). Every
+ * line must name its subscription and its plan (logs written since 11-27 do).
  */
-export function notifiedFromSentLog(plan: Pick<NoticePlanFile, "report" | "reportSha256" | "noticeAt" | "notices">, planSha256: string, log: readonly SentLogEntry[], now: Date) {
+export function readEarlierSentLog(bytes: Buffer, arg: EarlierSentLogArg): Map<string, Set<string | null>> {
+  const actual = sha256Hex(bytes);
+  if (actual !== arg.sha256) throw new Error(`${arg.file} has SHA-256 ${actual}, not ${arg.sha256}: use the earlier send's log its operator named`);
+  const entries = readSentLog(bytes.toString("utf8"));
+  if (entries.length === 0) throw new Error(`${arg.file} names no email sent: it isn't the earlier send's log`);
+  const servers = new Map<string, Set<string | null>>();
+  for (const entry of entries) {
+    if (entry.stripeSubscriptionId === undefined || !entry.planSha256) throw new Error(`${arg.file}: a line for server ${entry.serverId} doesn't name its subscription and plan`);
+    const subscriptions = servers.get(entry.serverId) ?? new Set<string | null>();
+    subscriptions.add(entry.stripeSubscriptionId);
+    servers.set(entry.serverId, subscriptions);
+  }
+  return servers;
+}
+
+/**
+ * Before a send: a later batch's plan goes out only beside the same earlier
+ * log it was made from, and never to a server that log already mailed.
+ */
+export function checkEarlierSend(plan: Pick<NoticePlanFile, "notices" | "earlierSentLog">, given: { arg: EarlierSentLogArg; bytes: Buffer } | null): void {
+  const planned = plan.earlierSentLog ?? null;
+  if (!planned && !given) return;
+  if (!given) throw new Error(`this plan skips the servers of an earlier send: give the send --earlier-sent-log ${planned!.file} --earlier-sent-log-sha256 ${planned!.sha256} too`);
+  if (!planned) throw new Error("this plan was made without --earlier-sent-log: send it without one");
+  if (given.arg.sha256 !== planned.sha256) throw new Error(`the plan was made beside the earlier log with SHA-256 ${planned.sha256}, not ${given.arg.sha256}`);
+  const mailed = readEarlierSentLog(given.bytes, given.arg);
+  const again = plan.notices.filter((notice) => mailed.has(notice.serverId)).map((notice) => notice.serverId);
+  if (again.length > 0) throw new Error(`${again.length} server(s) in this plan were mailed by the earlier send (${again.join(", ")}): nothing sent`);
+}
+
+/** A sent log belongs to one plan: a line from another plan, or naming another subscription for a server, is refused. */
+export function checkSentLogForPlan(plan: Pick<NoticePlanFile, "notices">, planSha256: string, log: readonly SentLogEntry[]): void {
   const subscriptionOf = new Map(plan.notices.map((notice) => [notice.serverId, notice.stripeSubscriptionId]));
   for (const entry of log) {
     if (entry.planSha256 && entry.planSha256 !== planSha256) throw new Error(`the sent log has a line from another plan (SHA-256 ${entry.planSha256}): use the log of this plan's send`);
@@ -230,6 +287,16 @@ export function notifiedFromSentLog(plan: Pick<NoticePlanFile, "report" | "repor
       throw new Error(`the sent log names ${entry.stripeSubscriptionId} for server ${entry.serverId}, the plan ${planned}: use the log of this plan's send`);
     }
   }
+}
+
+/**
+ * The cutover's --notified file, from the whole sent log: every subscription
+ * in the plan at least one of whose owners was mailed (prepaid time has none),
+ * and `complete` only when every email in the plan went out. Rewritten at the
+ * end of every send run, so it never names anyone not yet mailed.
+ */
+export function notifiedFromSentLog(plan: Pick<NoticePlanFile, "report" | "reportSha256" | "noticeAt" | "notices">, planSha256: string, log: readonly SentLogEntry[], now: Date) {
+  checkSentLogForPlan(plan, planSha256, log);
   const sent = new Set(log.map((entry) => sentKey(entry.serverId, entry.userId)));
   let total = 0;
   let done = 0;
@@ -350,13 +417,14 @@ async function readPrepaidGrants(now: Date): Promise<NoticePrepaidGrant[]> {
 async function planRun(args: Extract<NoticeArgs, { mode: "plan" }>): Promise<void> {
   if (!process.env.DATABASE_URL) throw new Error("DATABASE_URL is required (a read replica is enough: this only reads)");
   const report = readNoticeReport(readFileSync(args.report), args);
+  const notifiedBefore = args.earlierSentLog ? readEarlierSentLog(readFileSync(args.earlierSentLog.file), args.earlierSentLog) : undefined;
   const now = new Date();
   await initDatabase(process.env.DATABASE_URL, undefined, { log: () => {} });
   let plan: NoticePlan;
   try {
     const prepaid = args.includePrepaid ? await readPrepaidGrants(now) : [];
     const known = await readNoticeServers([...report.rows.map((row) => row.serverId), ...prepaid.map((grant) => grant.serverId)]);
-    plan = planProPricingNotices({ rows: report.rows, prepaid, servers: known, options: { switchAt: args.switchAt, noticeAt: report.noticeAt } });
+    plan = planProPricingNotices({ rows: report.rows, prepaid, servers: known, options: { switchAt: args.switchAt, noticeAt: report.noticeAt }, notifiedBefore });
   } finally {
     await closeDatabase();
   }
@@ -374,6 +442,7 @@ async function planRun(args: Extract<NoticeArgs, { mode: "plan" }>): Promise<voi
     notices: plan.notices,
     held: plan.held,
     notNotified: plan.notNotified,
+    earlierSentLog: args.earlierSentLog && notifiedBefore ? { ...args.earlierSentLog, servers: notifiedBefore.size } : null,
   };
   const text = `${JSON.stringify(file, null, 2)}\n`;
   writeFileSync(args.out, text);
@@ -393,7 +462,11 @@ async function planRun(args: Extract<NoticeArgs, { mode: "plan" }>): Promise<voi
   if (summary.notNotified > 0) {
     const listed = plan.notNotified.map((n) => `${n.stripeSubscriptionId} (${n.reason})`).join(", ");
     console.error(`WARNING: ${summary.notNotified} subscription(s) the cutover would move get no notice email: ${listed}. They won't be in the notified file the send writes: a dearer one is never moved and keeps the old price until someone sends it a notice (cindyz); a cheaper or same one is moved without a letter.`);
+    if (plan.notNotified.some((n) => n.reason === "notified_before")) {
+      console.error("notified_before there: the earlier send mailed that server about another subscription, so this one is on neither notified list.");
+    }
   }
+  if (file.earlierSentLog) console.error(`later batch: ${summary.held.notified_before ?? 0} server(s) held because the earlier send (${file.earlierSentLog.servers} servers) mailed them`);
   // What the approval names, and what --test-to and --send must be given.
   console.error(`plan SHA-256: ${planSha256}`);
 }
@@ -411,7 +484,10 @@ async function testRun(args: Extract<NoticeArgs, { mode: "test" }>): Promise<voi
 async function sendRun(args: Extract<NoticeArgs, { mode: "send" }>): Promise<void> {
   const plan = readNoticePlan(readFileSync(args.plan), args);
   assertNoticeDateNotPassed(new Date(plan.noticeAt), new Date());
+  checkEarlierSend(plan, args.earlierSentLog ? { arg: args.earlierSentLog, bytes: readFileSync(args.earlierSentLog.file) } : null);
   const readLog = () => (existsSync(args.sentLog) ? readSentLog(readFileSync(args.sentLog, "utf8")) : []);
+  // Before anything goes out: an earlier send's log given as this one's would skip its owners and only fail at the end.
+  checkSentLogForPlan(plan, args.planSha256, readLog());
   try {
     const result = await runNoticeSend({
       plan,

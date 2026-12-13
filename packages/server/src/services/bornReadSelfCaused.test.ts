@@ -325,6 +325,7 @@ const CHANNEL_BORN_READ_PRODUCERS: readonly RequiresCausalActorProducer[] = [
   "channel.archive",
   "channel.joint_disconnect",
   "channel.joint_connect",
+  "im_bridge.feishu_pairing",
   "channel.unarchive",
   "task.created_summary",
   "task.assignment_receipt",

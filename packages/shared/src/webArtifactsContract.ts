@@ -81,10 +81,11 @@ export const artifactWebPaths = {
   viewer: (id: ArtifactId, version?: number) => `/api/artifacts/${enc(id)}${versionQuery(version)}`,
   /**
    * GET → ArtifactViewerData without `frame`, for a caller that draws no
-   * frame (the App's own bar: its counts, versions and following). Signs no
-   * ticket and moves no read position (opening the viewer does), so it is
-   * outside the frame route's budget. `?version=` and the refusals as the
-   * viewer's.
+   * frame (the App's own bar: its counts, versions and following) and for
+   * read-only preloading as Artifact cards enter view. Runs the same
+   * visibility checks as `viewer`, signs no ticket, and moves no read
+   * position (300 a minute per user, outside the frame route's budget).
+   * `?version=` and refusals match `viewer`.
    */
   details: (id: ArtifactId, version?: number) => `/api/artifacts/${enc(id)}/details${versionQuery(version)}`,
   /** GET → the file's exact bytes, as an attachment (draw only text, csv and ARTIFACT_INLINE_IMAGE_TYPES in the shell). */
@@ -211,16 +212,48 @@ export const artifactWebPaths = {
   /** PUT → `{ following: true }`; DELETE → `{ following: false }`. */
   subscription: (id: ArtifactId) => `/api/artifacts/${enc(id)}/subscription`,
   /**
-   * Settled (#334). POST (no body) → ArtifactWebSettlement: settle it at
-   * its current version; DELETE → ArtifactWebSettlement: take it back to
-   * Working. Who may: whoever may comment on it (else 403 FORBIDDEN);
-   * nothing is locked and no permission changes. Settling follows it (as
-   * commenting does), so its next version reaches the settler. Written to
-   * its Activity row as read (no unread, no push for anyone); its following
-   * agents get a notice that is queued, never pushed. Already so: `changed:
-   * false`, nothing written. In the writes' budget.
+   * Agent followers of an Artifact (#proj-workspace:#515).
+   * GET → ArtifactWebAgentFollowers (live agents currently following that can see it, with per-agent `canRemove`).
+   * Outsiders reading another server's public Artifact receive an empty list.
+   */
+  agentFollowers: (id: ArtifactId) => `/api/artifacts/${enc(id)}/followers/agents`,
+  /**
+   * Remove an agent follower from an Artifact (#proj-workspace:#515).
+   * DELETE → ArtifactWebAgentFollowerRemoved (`{ removed, undoToken }`). Sticky unfollow; withdraws unread follower
+   * notices while keeping @mention and resolve notices.
+   */
+  agentFollower: (id: ArtifactId, agentId: string) => `/api/artifacts/${enc(id)}/followers/agents/${enc(agentId)}`,
+  /**
+   * Undo a human removal of an agent follower (#proj-workspace:#515).
+   * POST ArtifactWebAgentFollowerRestoreInput → ArtifactWebAgentFollowerRestored (`{ restored }`).
+   * Re-checks authority at restore time and validates the exact removal token.
+   */
+  agentFollowerRestore: (id: ArtifactId, agentId: string) => `/api/artifacts/${enc(id)}/followers/agents/${enc(agentId)}/restore`,
+  /**
+   * Settled (#334, #516). POST (optional ArtifactWebSettleInput) →
+   * ArtifactWebSettlement: settle it at its current version; DELETE →
+   * ArtifactWebSettlement: take it back to Working. Who may: whoever may
+   * comment on it (else 403 FORBIDDEN); nothing is locked and no permission
+   * changes. With `openComments: "require_none"`, refuses with 409
+   * OPEN_COMMENTS (`{ openThreadCount, canResolveAll }`) if any comment thread
+   * is still open; with `"resolve_all"`, atomically resolves all open threads
+   * (requiring `mayResolve` on every open thread, else 403
+   * OPEN_COMMENTS_RESOLVE_FORBIDDEN with `{ openThreadCount,
+   * unresolvableCount }`) and settles. Settling follows it (as commenting
+   * does), so its next version reaches the settler. Written to its Activity
+   * row as read (no unread, no push for anyone); its following agents get a
+   * notice that is queued, never pushed. Already so: `changed: false`, nothing
+   * written. In the writes' budget.
    */
   settle: (id: ArtifactId) => `/api/artifacts/${enc(id)}/settle`,
+  /**
+   * The reader's own unexpired review drafts across live Artifacts visible in
+   * the current server, grouped one summary per Artifact, newest-edited first,
+   * capped at ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX (#proj-workspace:#508).
+   * Draft bodies appear only in their author's own authenticated response
+   * (`private, no-store`). GET → ArtifactWebReviewDraftSummaries.
+   */
+  reviewDraftSummaries: () => "/api/artifacts/review-drafts",
   /**
    * Batch comments (S8): the reader's own review drafts on this Artifact,
    * seen by no one else, oldest first, expired ones left out. GET →
@@ -1266,12 +1299,64 @@ export interface ArtifactWebResolveInput {
   note?: ArtifactWebCommentInput["body"] | null;
 }
 
+/** How settling an Artifact handles open comment threads (#proj-workspace:#516). */
+export type ArtifactWebSettleOpenComments = "require_none" | "resolve_all" | "ignore";
+
+/** Optional request body for `POST /api/artifacts/:id/settle` (#proj-workspace:#516). */
+export interface ArtifactWebSettleInput {
+  /**
+   * - `"require_none"`: settle if zero open comment threads exist, else 409 OPEN_COMMENTS.
+   * - `"resolve_all"`: atomically resolve all open comment threads (requires resolve permission on each) and settle.
+   * - `"ignore"` (default when omitted): settle while leaving open comment threads untouched.
+   */
+  openComments?: ArtifactWebSettleOpenComments;
+}
+
+/** A live agent currently following an Artifact, shaped for the followers popover (#proj-workspace:#515). */
+export interface ArtifactAgentFollower {
+  id: string;
+  name: string;
+  displayName: string | null;
+  status: string;
+  avatarUrl: string | null;
+  serverId: string;
+  serverName: string;
+  serverSlug: string;
+  isCurrentServer: boolean;
+  canRemove: boolean;
+}
+
+/** GET `/api/artifacts/:id/followers/agents` response (#proj-workspace:#515). */
+export interface ArtifactWebAgentFollowers {
+  agents: ArtifactAgentFollower[];
+  /** True when the reader may remove at least one listed agent (or holds Artifact/channel follower management authority). */
+  canManage: boolean;
+}
+
+/** DELETE `/api/artifacts/:id/followers/agents/:agentId` response (#proj-workspace:#515). */
+export interface ArtifactWebAgentFollowerRemoved {
+  removed: boolean;
+  undoToken: string | null;
+}
+
+/** POST `/api/artifacts/:id/followers/agents/:agentId/restore` request (#proj-workspace:#515). */
+export interface ArtifactWebAgentFollowerRestoreInput {
+  undoToken: string;
+}
+
+/** POST `/api/artifacts/:id/followers/agents/:agentId/restore` response (#proj-workspace:#515). */
+export interface ArtifactWebAgentFollowerRestored {
+  restored: boolean;
+}
+
 /** A settle's or unsettle's answer (`settle`): the Artifact's state as it stands now. */
 export interface ArtifactWebSettlement {
   /** Null: Working. */
   settled: ArtifactSettled | null;
   /** False when it already stood so: nothing written. */
   changed: boolean;
+  /** Number of open comment threads atomically resolved during this settle (present when `openComments: "resolve_all"`). */
+  resolvedCount?: number;
 }
 
 /** A resolve's or reopen's answer: the thread's root as it stands now. */
@@ -1285,6 +1370,26 @@ export interface ArtifactWebThreadResolution {
 
 export interface ArtifactWebReviewDrafts {
   drafts: ArtifactCommentDraft[];
+}
+
+/** One Artifact's pending review drafts for the signed-in reader, for the Drafts list (#proj-workspace:#508). */
+export interface ArtifactReviewDraftSummary {
+  artifactId: ArtifactId;
+  title: string;
+  /** Number of unexpired review drafts the reader holds on this Artifact (>= 1). */
+  draftCount: number;
+  /** Body parts of the reader's most recently updated review draft on this Artifact (mentions resolved). */
+  latestBody: ArtifactCommentPart[];
+  /** True when the most recently updated review draft carries one or more images. */
+  latestHasImages: boolean;
+  /** ISO timestamp of the reader's most recently updated review draft on this Artifact. */
+  updatedAt: string;
+}
+
+export interface ArtifactWebReviewDraftSummaries {
+  drafts: ArtifactReviewDraftSummary[];
+  /** True when the reader has unexpired review drafts on more than ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX visible Artifacts. */
+  hasMore: boolean;
 }
 
 export interface ArtifactWebReviewDraftSaved {
@@ -1609,6 +1714,12 @@ export const ARTIFACT_WEB_ERROR_CODES = [
   "COMMENT_IS_REPLY",
   // Kept for compatibility with older Servers before Settled was always on (404, #334).
   "SETTLED_NOT_AVAILABLE",
+  // `settle` with `openComments: "require_none"` when unresolved comment threads exist (409, #516).
+  "OPEN_COMMENTS",
+  // `settle` with `openComments: "resolve_all"` when at least one open thread cannot be resolved by the caller (403, #516).
+  "OPEN_COMMENTS_RESOLVE_FORBIDDEN",
+  // `agentFollower` / `agentFollowerRestore` (#515): no matching live agent follower on this Artifact (404 before cross-server checks).
+  "FOLLOWER_NOT_FOUND",
   "MENTION_NOT_VISIBLE",
   "FIELD_TOO_LONG",
   "ATTACHMENT_NOT_FOUND",
@@ -1678,6 +1789,10 @@ export interface ArtifactWebErrorDetails {
   MENTION_NOT_VISIBLE: { actors: Array<{ type: "user" | "agent"; id: string }> };
   /** The root comment of the reply's thread: resolve or reopen that one. */
   COMMENT_IS_REPLY: { thread: ArtifactCommentId };
+  /** Open comment threads blocking a `require_none` settle (#516). */
+  OPEN_COMMENTS: { openThreadCount: number; canResolveAll: boolean };
+  /** Open comment threads that prevented a `resolve_all` settle (#516). */
+  OPEN_COMMENTS_RESOLVE_FORBIDDEN: { openThreadCount: number; unresolvableCount: number };
   /** Left out by the frame route when either number is unknown (no current version). */
   VERSION_NOT_FOUND: { version: number; currentVersion: number };
   FILE_NOT_FOUND: { path: string; version: number };
@@ -1770,6 +1885,7 @@ export interface ArtifactWebResponses {
   backlinks: ArtifactWebBacklinks;
   conversationArtifacts: ArtifactWebConversationArtifacts;
   reviewDrafts: ArtifactWebReviewDrafts;
+  reviewDraftSummaries: ArtifactWebReviewDraftSummaries;
   reviewDraftSaved: ArtifactWebReviewDraftSaved;
   reviewDraftSent: ArtifactReviewDraftSent;
   reviewSubmitted: ArtifactReviewSubmitted;

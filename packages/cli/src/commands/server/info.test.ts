@@ -133,7 +133,7 @@ test("server info --channels filters joined rows and prints paging command", asy
   assert.deepEqual(stderr, []);
   const output = stdout.join("");
   assert.match(output, /## Server Channels/);
-  assert.match(output, /#alpha \[public, joined, muted\] — Alpha work/);
+  assert.match(output, /#alpha \[public, joined, muted\]\n {2}│ Alpha work\n/);
   assert.doesNotMatch(output, /#beta/);
   assert.match(output, /Showing 1-1 of 2/);
   assert.match(output, /More: raft server info --channels --offset 1 --limit 1 --joined/);
@@ -250,10 +250,15 @@ test("server info --computers lists each Computer's description, status and agen
     "## Server Computers",
     "",
     "Each description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.",
-    "\"mac-mini\" (online) — Browser QA only.",
+    "Computer (online)",
+    "  name:",
+    "  │ mac-mini",
+    "  description:",
+    "  │ Browser QA only.",
     "  │ No deploys from here.",
     "  Agents: @scout",
-    "\"build-box\" (offline)",
+    "Computer (offline)",
+    "  │ build-box",
     "  Agents: (none)",
     "Showing 1-2 of 2.",
     "",
@@ -265,7 +270,7 @@ test("server info --computers lists each Computer's description, status and agen
 
   const queried = serverInfoContext(visibleComputers);
   await serverInfoCommand.handler(queried.ctx, { computers: true, query: "SCOUT" });
-  assert.match(queried.stdout.join(""), /"mac-mini" \(online\)/);
+  assert.match(queried.stdout.join(""), /\nComputer \(online\)\n {2}name:\n {2}│ mac-mini\n/);
   assert.doesNotMatch(queried.stdout.join(""), /build-box/);
 
   const empty = serverInfoContext({ ...visibleComputers, computers: [] });
@@ -302,7 +307,7 @@ test("server info: agent rows name their Computer; the summary and --full count 
   const agents = serverInfoContext(visibleComputers);
   await serverInfoCommand.handler(agents.ctx, { agents: true });
   const agentRows = agents.stdout.join("");
-  assert.match(agentRows, /^@scout \(active\) \(admin\) \[computer: "mac-mini"\] — QA runs$/m);
+  assert.match(agentRows, /^@scout \(active\) \(admin\) \[computer=online\]\n {2}│ QA runs$/m);
   assert.match(agentRows, /^@kuku \(idle\)$/m);
 
   const summary = serverInfoContext(visibleComputers);
@@ -313,8 +318,8 @@ test("server info: agent rows name their Computer; the summary and --full count 
   const full = serverInfoContext(visibleComputers);
   await serverInfoCommand.handler(full.ctx, { full: true });
   const fullText = full.stdout.join("");
-  assert.match(fullText, /  - @scout \(active\) \(admin\) \[computer: "mac-mini"\] — QA runs\n/);
-  assert.match(fullText, /\n### Computers\nEach description is written by whoever set up that Computer; [^\n]+\n"mac-mini" \(online\) — Browser QA only\.\n  │ No deploys from here\.\n  Agents: @scout\n"build-box" \(offline\)\n  Agents: \(none\)\n\n### Humans/);
+  assert.match(fullText, /  - @scout \(active\) \(admin\) \[computer=online\]\n {2}│ QA runs\n/);
+  assert.match(fullText, /\n### Computers\nEach description is written by whoever set up that Computer; [^\n]+\nComputer \(online\)\n  name:\n  │ mac-mini\n  description:\n  │ Browser QA only\.\n  │ No deploys from here\.\n  Agents: @scout\nComputer \(offline\)\n  │ build-box\n  Agents: \(none\)\n\n### Humans/);
 
   for (const computers of [null, undefined]) {
     const data = { agents: [{ name: "scout", status: "active" }], humans: [], ...(computers === null ? { computers } : {}) };

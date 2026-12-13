@@ -54,24 +54,28 @@
 //    deleted in the same transaction; after the commit, the notices pushed
 //    and Activity told.
 import { randomUUID } from "node:crypto";
-import { and, asc, count, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, gte, inArray, lt, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   ARTIFACT_DRAFT_MAX_PER_ARTIFACT,
   ARTIFACT_DRAFT_TTL_DAYS,
+  ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX,
   asArtifactCommentDraftId,
   asArtifactCommentId,
+  asArtifactId,
   asObjectFileId,
   currentDate,
   readArtifactCommentPlace,
   type ArtifactCommentDraft,
   type ArtifactCommentImage,
   type ArtifactReviewDraftSent,
+  type ArtifactReviewDraftSummary,
   type ArtifactReviewRejected,
   type ArtifactReviewSubmitted,
   type ArtifactWebCommentInput,
   type ArtifactWebReviewDrafts,
   type ArtifactWebReviewDraftSaved,
+  type ArtifactWebReviewDraftSummaries,
 } from "@botiverse/raft-shared";
 import { announceObjectEvents } from "../../platform/activity";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
@@ -82,7 +86,7 @@ import { sendQueued } from "./notices";
 import { REPLY_GONE_ERROR, requestDigest, reviewByKey, reviewComments, submitReview, VERSION_GONE_ERROR, type ReviewComment } from "./reviews";
 import { claimCommentImages, draftImagesPart, moveDraftImages, releasedImagesGone, releaseImages } from "./commentImages";
 import { artifactCommentDrafts, artifactComments, artifactItems, artifactVersions, type ArtifactCommentDraftRow, type ArtifactCommentRow, type ArtifactItemRow, type ArtifactReviewRow } from "./schema";
-import { canViewArtifacts } from "./visibility";
+import { canViewArtifacts, visibleArtifactsSql } from "./visibility";
 import { checkWebComment, requireTakesPart, webCommentCreated, type CheckedWebComment } from "./webComments";
 import {
   actorsOfComments,
@@ -92,6 +96,7 @@ import {
   readerActor,
   readerViewActor,
   refuse,
+  requireWebEnabled,
   visibleItemFor,
   webBadBody,
   webComment,
@@ -309,6 +314,69 @@ export function createWebReviewOperations() {
   }
 
   return {
+    /**
+     * The reader's own unexpired review drafts across live Artifacts visible in
+     * the current server, grouped one summary per Artifact, newest-edited first,
+     * capped at ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX (#proj-workspace:#508).
+     * Draft bodies appear only in their author's own authenticated response.
+     */
+    reviewDraftSummaries: (reader: ArtifactWebReader): Promise<ArtifactApiJson<ArtifactWebReviewDraftSummaries> | ArtifactWebApiError> => answerWeb(async () => {
+      await requireWebEnabled(reader);
+      const cutoff = expiryCutoff(currentDate());
+      const visible = await visibleArtifactsSql(readerViewActor(reader));
+      const grouped = await getDb()
+        .select({
+          itemId: artifactCommentDrafts.itemId,
+          title: artifactItems.title,
+          draftCount: count(),
+        })
+        .from(artifactCommentDrafts)
+        .innerJoin(artifactItems, eq(artifactItems.id, artifactCommentDrafts.itemId))
+        .where(and(
+          eq(artifactCommentDrafts.authorId, reader.userId),
+          gte(artifactCommentDrafts.updatedAt, cutoff),
+          visible,
+        ))
+        .groupBy(artifactCommentDrafts.itemId, artifactItems.title)
+        .orderBy(desc(sql`max(${artifactCommentDrafts.updatedAt})`), asc(artifactCommentDrafts.itemId))
+        .limit(ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX + 1);
+      if (grouped.length === 0) return json<ArtifactWebReviewDraftSummaries>({ drafts: [], hasMore: false });
+      const hasMore = grouped.length > ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX;
+      const page = hasMore ? grouped.slice(0, ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX) : grouped;
+
+      const latestRows = await getDb()
+        .selectDistinctOn([artifactCommentDrafts.itemId], {
+          itemId: artifactCommentDrafts.itemId,
+          body: artifactCommentDrafts.body,
+          images: artifactCommentDrafts.images,
+          updatedAt: artifactCommentDrafts.updatedAt,
+        })
+        .from(artifactCommentDrafts)
+        .where(and(
+          eq(artifactCommentDrafts.authorId, reader.userId),
+          inArray(artifactCommentDrafts.itemId, page.map((row) => row.itemId)),
+          gte(artifactCommentDrafts.updatedAt, cutoff),
+        ))
+        .orderBy(artifactCommentDrafts.itemId, desc(artifactCommentDrafts.updatedAt), desc(artifactCommentDrafts.id));
+
+      const latestByItem = new Map(latestRows.map((row) => [row.itemId, row]));
+      const actorOf = await profiler(latestRows.flatMap((row) => row.body.flatMap((part) => (part.type === "mention" ? [part.actor] : []))));
+      const drafts: ArtifactReviewDraftSummary[] = [];
+      for (const row of page) {
+        const latest = latestByItem.get(row.itemId);
+        if (!latest) continue;
+        drafts.push({
+          artifactId: asArtifactId(row.itemId),
+          title: row.title,
+          draftCount: Number(row.draftCount),
+          latestBody: latest.body.map((part) => (part.type === "text" ? part : { type: "mention" as const, actor: actorOf(part.actor) })),
+          latestHasImages: latest.images.length > 0,
+          updatedAt: latest.updatedAt.toISOString(),
+        });
+      }
+      return json<ArtifactWebReviewDraftSummaries>({ drafts, hasMore });
+    }),
+
     reviewDrafts: (reader: ArtifactWebReader, id: string): Promise<ArtifactApiJson<ArtifactWebReviewDrafts> | ArtifactWebApiError> => answerWeb(async () => {
       const item = await itemFor(reader, id);
       const rows = await getDb().select().from(artifactCommentDrafts).where(ownDrafts(reader, item.id, currentDate()))

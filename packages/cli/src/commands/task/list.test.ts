@@ -75,8 +75,11 @@ test("task list command uses injected ApiClient and writes canonical text", asyn
     [
       "## Task Board for #proj-runtime (1 tasks)",
       "",
-      "#7 [in_progress] → @HaoHao (by @xxchan) msg=abcd1234 rev=4 Current title: migrate CLI command",
-      "  Current description: field assertion",
+      "#7 [in_progress] → @HaoHao (by @xxchan) msg=abcd1234 rev=4",
+      "  title:",
+      "  │ migrate CLI command",
+      "  description:",
+      "  │ field assertion",
       "  │ rendering assertion",
       "",
     ].join("\n"),
@@ -142,9 +145,12 @@ test("task list --mine requests the bound-agent scope and renders grouped comple
       "Output: showing 2 of 2 visible matches · mode=complete · truncated=false",
       "",
       "### todo (1)",
-      "- dm:@alice task #2 [todo] Current title: inspect DM task",
+      "- dm:@alice task #2 [todo]",
+      "  │ inspect DM task",
       "### in_progress (1)",
-      "- #proj-runtime task #7 [in_progress] by=@xxchan msg=abcd1234 Current title: migrate CLI command",
+      "- #proj-runtime task #7 [in_progress] by=@xxchan msg=abcd1234",
+      "  │ migrate",
+      "  │ CLI command",
       "",
     ].join("\n"),
   );
@@ -273,8 +279,8 @@ test("task list --following (task v2): GET /tasks/following, refs with unread an
   assert.deepEqual(stderr, []);
   const out = stdout.join("");
   assert.match(out, /^## Task conversations you follow on this server \(2\)\n/);
-  assert.ok(out.includes(`- #proj:#7 "hero copy" [in_progress] · 2 unread · raft task read "#proj:#7" --unread · followed `), out);
-  assert.ok(out.includes(`- dm:@alice:#3 "pricing" [todo] · 0 unread · followed `), out);
+  assert.ok(out.includes(`- #proj:#7 [in_progress] · 2 unread · raft task read "#proj:#7" --unread · followed 2026-09-10 12:00:00Z (assigned)\n  │ hero copy\n`), out);
+  assert.ok(out.includes(`- dm:@alice:#3 [todo] · 0 unread · followed 2026-09-09 12:00:00Z (manual)\n  │ pricing\n`), out);
   assert.ok(out.includes(`Stop following one: raft task unfollow "<ref>"`), out);
 });
 

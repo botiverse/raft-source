@@ -16,6 +16,7 @@ import Banner from "../ui/Banner";
 import SectionHeader from "../ui/SectionHeader";
 import Tooltip from "../ui/Tooltip";
 import { UnarchiveChannelButton } from "./UnarchiveChannelButton";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 export type ArchivedChannel = Channel & {
   type: "channel" | "private" | "joint";
@@ -109,10 +110,7 @@ function ArchivedChannelsSectionContent() {
         {archivedChannels.map((channel) => {
           const busy = busyChannelId === channel.id;
           const typeLabel = formatMessage({ id: channelTypeMessageId(channel) });
-          const channelName = formatMessage(
-            { id: "settings.archivedChannels.channelName" },
-            { name: channel.name },
-          );
+          const channelLabel = channelDisplayName(channel, { formatMessage }).label;
           return (
             <div
               key={channel.id}
@@ -135,7 +133,7 @@ function ArchivedChannelsSectionContent() {
                     data-channel-id={channel.id}
                     onClick={openChannel}
                   >
-                    {channelName}
+                    {channelLabel}
                   </TextLink>
                   <div className="mt-0.5 truncate text-footnote text-foreground-muted">
                     {formatMessage(

@@ -4,6 +4,7 @@
 import "./helpers/domSetup";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
+import { Server } from "lucide-react";
 import { Dialog, TextLink } from "@botiverse/raft-ui";
 import DialogCard from "../src/components/ui/DialogCard";
 import { DialogSheetFooterLink, NarrowDialogContent } from "../src/components/ui/NarrowDialog";
@@ -41,7 +42,7 @@ function renderInviteLike(onConnect: () => void) {
     <TestIntlProvider>
       <DialogCard title="Invite people" onClose={() => {}} narrow="sheet">
         <p>One field</p>
-        <DialogSheetFooterLink>
+        <DialogSheetFooterLink icon={Server}>
           <TextLink variant="muted" type="button" onClick={onConnect} className="me-auto" data-testid="connect-servers">
             Connect your servers
           </TextLink>
@@ -83,7 +84,7 @@ it("a wide dialog (FormDialog) as a sheet drops its fixed desktop height for the
   expect(popup.className).toContain("h-(--narrow-sheet-height,auto)");
 });
 
-it("a footer link in a phone sheet ends the body as a full-width outline Button that keeps its click", () => {
+it("a footer link in a phone sheet ends the body as an \"or\" divider and a full-width row (icon, words, chevron) that keeps its click", () => {
   mockMedia({ phone: true });
   const onConnect = vi.fn();
   renderInviteLike(onConnect);
@@ -95,6 +96,11 @@ it("a footer link in a phone sheet ends the body as a full-width outline Button 
   // The TextLink's text styling (muted variant, me-auto) is left behind.
   expect(link.className).not.toContain("me-auto");
   expect(link.textContent).toBe("Connect your servers");
+  // A way out to somewhere else, not a centred commit (#triage:#802): "or" first, then icon, words at the start, chevron.
+  expect(screen.getByTestId("sheet-footer-link-or").textContent).toBe("or");
+  expect(link.className).toContain("justify-start");
+  const marks = [...link.querySelectorAll("[data-testid^='sheet-footer-link-']")].map((el) => el.getAttribute("data-testid"));
+  expect(marks).toEqual(["sheet-footer-link-icon", "sheet-footer-link-chevron"]);
   fireEvent.click(link);
   expect(onConnect).toHaveBeenCalledTimes(1);
 });

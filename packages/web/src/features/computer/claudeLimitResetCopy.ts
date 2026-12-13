@@ -165,13 +165,16 @@ export function claudeLimitResetReadStep(
   if (result.fiveHourSpent) return { step: "note", messageId: "machine.runtimeUsage.claudeReset.legacyReset", usageChanged: true };
   if (result.program === "legacy") {
     const fiveHour = result.resets.find((reset) => reset.kind === "five_hour");
-    // Only what the read shows: a 5-hour reset still held below the limit was kept; at the
-    // limit, opening the command is the spend, so anything but "none" is unconfirmed.
+    // Only what the read shows: a 5-hour reset still held below the limit was kept,
+    // a non-5-hour limit cannot be reset by Claude Code on the older program (nothing spent),
+    // and at the limit, opening the command is the spend, so anything else is unconfirmed.
     const messageId: MessageId = fiveHour?.state === "none"
       ? "machine.runtimeUsage.claudeReset.legacyUsed"
-      : fiveHour?.state === "available" && !atFiveHourLimit
-        ? "machine.runtimeUsage.claudeReset.legacyKept"
-        : "machine.runtimeUsage.claudeReset.legacyUnconfirmed";
+      : fiveHour?.state === "not_offered"
+        ? "machine.runtimeUsage.claudeReset.legacyNotOffered"
+        : fiveHour?.state === "available" && !atFiveHourLimit
+          ? "machine.runtimeUsage.claudeReset.legacyKept"
+          : "machine.runtimeUsage.claudeReset.legacyUnconfirmed";
     return { step: "note", messageId, usageChanged: messageId === "machine.runtimeUsage.claudeReset.legacyUnconfirmed" };
   }
   const available = result.resets.filter((reset): reset is ClaudeLimitResetAvailable => reset.state === "available");

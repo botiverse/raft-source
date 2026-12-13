@@ -23,14 +23,14 @@ import {
   Text,
   helperText,
 } from "@botiverse/raft-ui";
-import { WORKER_HUMAN_WAITING_AFTER_MS, WORKER_QUIET_AFTER_MS } from "@botiverse/raft-shared";
+import { WORKER_HUMAN_WAITING_AFTER_MS, WORKER_QUIET_AFTER_MS, workerLabelOrNull } from "@botiverse/raft-shared";
 import type { WorkersReadRow } from "@botiverse/raft-shared";
 import { Bot, TriangleAlert } from "lucide-react";
 import Tooltip from "../ui/Tooltip";
 import { formatTurnDuration } from "./AgentActivityOverview";
 import { stopWorkerWithFeedback, workerRowFullObjects } from "./agentWorkers";
 import type { AgentWorkersView } from "./agentWorkers";
-import { agoText, formatWorkerSpan } from "./workerObservabilityText";
+import { agoText, formatWorkerSpan, workerObservedLine } from "./workerObservabilityText";
 
 /**
  * Worker v1 (docs/contracts/worker-snapshot.md): the agent's Workers at the
@@ -41,12 +41,27 @@ import { agoText, formatWorkerSpan } from "./workerObservabilityText";
  * (warning) confirm (DS Feedback › Confirming). With the Computer offline or
  * the rows stale, Stop is disabled and its Tooltip says why; stale rows say
  * how old they are and never read as live. Its rule is not shown (Sage).
+ * #40: its parent's label for it (`--name`) follows its id, muted:
+ * `w3 · reviewer`; display only (the id stays what names it, Stop included).
  *
  * Worker observability (step 4, Kirby): a row with a launch id opens its
  * timeline (the whole row; Stop at its end stays its own target). A mark
  * starts the second line, words and an icon, never a Badge: "No activity for
  * 12m" (warning, its turn silent in the model), "In Bash for 12m" (a long
  * tool call, not a warning), "@alice waiting 3m" (`waitingFrom`; "Someone" without it), a warning from 2 minutes.
+ *
+ * What the daemon saw (PR 5, `machine:worker-observed-v1`): a live row from a
+ * daemon that reports it has a third line in the words of `raft worker list`,
+ * `Last output 24m ago (files) · last action 1m ago (Bash)` (no last action
+ * while in a tool: the mark says so); its output part is a warning mark once
+ * the Worker's no-output notice threshold passed in a running turn
+ * (workerObservedLine). CPU and memory are in the Worker's detail. raft-ui's
+ * ListRow names two lines; the third is one more ListRowBottom, composed from
+ * its own parts.
+ *
+ * Rows the server's snapshot caps dropped (`omitted`, #38) are counted in the
+ * heading and named after the rows in one muted line, "3 more not shown",
+ * never as "no Workers".
  */
 export function AgentWorkersGroup({
   agentId,
@@ -78,11 +93,11 @@ export function AgentWorkersGroup({
       </>
     );
   }
-  if (view.workers.length === 0 && !view.stale) return null;
+  if (view.workers.length === 0 && view.omitted === 0 && !view.stale) return null;
   const staleAgo = view.receivedAtMs === null ? null : agoText(intl, view.nowMs - view.receivedAtMs);
   return (
     <>
-      <WorkersHeading count={view.workers.length} live={!view.stale} />
+      <WorkersHeading count={view.workers.length + view.omitted} live={!view.stale} />
       {view.stale && (
         <Text.Sans size="caption" variant="note" className="block px-1 pb-1" data-testid="workers-stale">
           {formatMessage({ id: "activity.workers.lastSeen" }, { ago: staleAgo ?? "" })}
@@ -103,6 +118,11 @@ export function AgentWorkersGroup({
             />
           ))}
         </ListRowGroup>
+      )}
+      {view.omitted > 0 && (
+        <Text.Sans size="caption" variant="note" className="block px-1 pt-1 pb-1" data-testid="workers-omitted">
+          {formatMessage({ id: "activity.workers.omitted" }, { count: view.omitted })}
+        </Text.Sans>
       )}
     </>
   );
@@ -284,6 +304,8 @@ function WorkerRow({
   const since = Date.parse(row.since);
   const progressAgeMs = row.progress ? Math.max(0, nowMs - Date.parse(row.progress.at)) : 0;
   const mark = view.stale ? null : liveMark(intl, row, nowMs, view.readAtMs);
+  // Stale rows never read as live: no line of what the daemon saw.
+  const observed = view.stale ? null : workerObservedLine(formatMessage, row, nowMs, view.readAtMs);
   // #22: every full conversation it holds (today's rows: their one; none: it holds no conversation), then where it may only post.
   const fullObjects = workerRowFullObjects(row);
   const postObjects = row.conversations?.flatMap((holding) => (holding.mode === "post" ? [holding.object] : [])) ?? [];
@@ -299,6 +321,10 @@ function WorkerRow({
       : null,
   ].filter((part): part is string => Boolean(part)).join(" · ");
   const opens = Boolean(onOpenTimeline && row.launchId);
+  // An odd or reserved value (one that reads as an id) is never shown.
+  const label = workerLabelOrNull(row.label);
+  // Joined here, like the summary line above, so no literal glue sits in JSX.
+  const labelSuffix = label ? ["", label].join(" · ") : null;
   return (
     <ListRow interactive={false} className={opens ? ROW_TRIGGER_STATES : undefined} data-testid="worker-row" data-worker={row.worker}>
       <ListRowIcon><Bot /></ListRowIcon>
@@ -318,6 +344,7 @@ function WorkerRow({
                 {row.worker}
               </button>
             ) : row.worker}
+            {labelSuffix ? <Text.Sans render={<span />} variant="note" data-testid="worker-row-label">{labelSuffix}</Text.Sans> : null}
           </ListRowTitle>
         </ListRowTop>
         <ListRowBottom>
@@ -326,6 +353,14 @@ function WorkerRow({
             {facts}
           </ListRowDescription>
         </ListRowBottom>
+        {observed ? (
+          <ListRowBottom>
+            <ListRowDescription data-testid="worker-observed">
+              {observed.output ? (observed.output.warning ? <WorkerMark text={observed.output.text} warning /> : observed.output.text) : null}
+              {observed.action ? <>{observed.output ? " · " : null}{observed.action}</> : null}
+            </ListRowDescription>
+          </ListRowBottom>
+        ) : null}
       </ListRowBody>
       {canStop ? <WorkerStopControl agentId={agentId} parentHandle={parentHandle} row={row} view={view} computerOffline={computerOffline} /> : null}
     </ListRow>

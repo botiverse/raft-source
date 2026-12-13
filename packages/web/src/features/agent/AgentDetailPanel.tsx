@@ -1,11 +1,12 @@
-import { Badge, ConversationPanelTabs, ScrollArea, SortableTabsList, SortableTabsTab, Tabs, TabsLabel, ProfilePanelBody, useOrderedTabs, Separator, PanelNotice, PanelNoticeActions, PanelNoticeContent } from "@botiverse/raft-ui";
+import { Badge, ConversationPanelTabs, ScrollArea, SortableTabsList, SortableTabsTab, Tabs, TabsLabel, ProfilePanelBody, useOrderedTabs, Separator } from "@botiverse/raft-ui";
 import Tooltip from "../../components/ui/Tooltip";
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { useIntl } from "react-intl";
-import { Pencil, X, Lock, SquareTerminal } from "lucide-react";
+import { Pencil, Lock } from "lucide-react";
+import { RuntimeBrandIcon } from "../../components/icons/RuntimeBrandIcon";
 import { useLocation } from "react-router-dom";
 import { AGENT_EDIT_RUNTIME_QUERY_PARAM, SIDEBAR_TAB_QUERY_PARAM, useAppNavigate } from "../../hooks/useAppNavigate";
-import { WORKER_V1_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, runtimeHasSubagents, parseRaftPermalink, isAdminOrOwner } from "@botiverse/raft-shared";
+import { AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, WORKER_V1_FEATURE_FLAG_KEY, getRuntimeDisplayName, isExternalAgentRuntime, runtimeHasSubagents, parseRaftPermalink } from "@botiverse/raft-shared";
 import type { ExternalAgentDiagnosticsView, ReminderSummary } from "@botiverse/raft-shared";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
@@ -26,9 +27,6 @@ import { useLiveSearchParams } from "../../hooks/useLiveSearchParams";
 import { agentRuntimePermissions, canViewAgentPrivateSurfaces } from "../../utils/agentVisibility";
 import { stopAgentTurnWithFeedback } from "../../components/agent/stopAgentTurn";
 import { canStopSubagentsOf } from "../../components/agent/stopSubagent";
-import { AssistantPausedChip, AssistantPausedNotice, isPersonalAssistant, useAssistantPause } from "../../assistant/AssistantPaused";
-import { AssistantOwnerSection } from "../../assistant/AssistantOwnerSection";
-import { showToast } from "../../components/toastBridge";
 import { formatActivityText, getActivityErrorDisplayDetail, storedRuntimeErrorBannerShown } from "../../utils/activity";
 import { buildAgentDiagnosticInfo } from "../../utils/agentDiagnosticInfo";
 import { useCopyText } from "../../hooks/useCopyText";
@@ -60,7 +58,7 @@ import { AgentArchiveSection } from "../../components/agentArchive/AgentArchiveS
 import { recordProfileOpenE2eEvent } from "../../utils/profileOpenE2eTimeline";
 import { agentOffersLounge, useAgentLoungeEnabled, useOpenAgentLounge } from "../../components/agent/agentLounge";
 import { AgentChatTab } from "./AgentChatTab";
-import { PROFILE_AVATAR_BUTTON_CLASS, RUNTIME_CHIP_CLASS, INFO_ICON_BUTTON_CLASS } from "./agentDetailClassNames";
+import { PROFILE_AVATAR_BUTTON_CLASS, RUNTIME_CHIP_CLASS } from "./agentDetailClassNames";
 import { useEditableAgentRoleOptions } from "./useEditableAgentRoleOptions";
 import { AgentHeaderName } from "./AgentHeaderName";
 import { AgentProfileInfo } from "./AgentProfileInfo";
@@ -72,13 +70,13 @@ import { AgentStatusBadge } from "./AgentStatusBadge";
 import { AgentDetailHeader } from "./AgentDetailHeader";
 import { AgentComputerOfflineCard } from "./AgentComputerOfflineCard";
 import { AgentRuntimeErrorNotice } from "./AgentRuntimeErrorNotice";
-import { isMachineOfflineError, startRefusalText } from "../../utils/machineOfflineError";
+import { AgentStartErrorNotice } from "./AgentStartErrorNotice";
+import { isMachineOfflineError, startRefusalText, stopRefusalText } from "../../utils/machineOfflineError";
 import { restartResetOffered } from "../../utils/agentBlockedState";
 import { AGENT_PANEL_TABS, AGENT_TABS, PUBLIC_AGENT_TABS } from "./agentDetailTabs";
 import { AgentUsageTab } from "./AgentUsageTab";
 import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { usePrivacyModeState } from "../../store/usePrivacyModeState";
-import { AgentVoiceSection } from "./AgentVoiceSection";
 import { useAgentVoiceCallAction } from "./agentVoiceCallEntry";
 import type { AgentTab } from "./agentDetailTabs";
 
@@ -164,23 +162,6 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     capabilities.manageExternalAuth,
   );
   const canChangeAgentRole = !isBoundedPublicProjection && capabilities.changeMemberRoles;
-  // A personal assistant (#10654): only its owner may start it; a server
-  // owner/admin's Stop on it is a lasting pause, so it is labelled and
-  // confirmed as one.
-  const assistantPause = useAssistantPause(agent.id);
-  const isAssistant = isPersonalAssistant(agent) || assistantPause !== null;
-  const isAssistantOwner = isAssistant && Boolean(currentUser?.id) && (agent.assistantOwnerUserId
-    ? agent.assistantOwnerUserId === currentUser?.id
-    : agent.creatorType === "user" && agent.creatorId === currentUser?.id);
-  // Only a server owner/admin may stop (pause) someone else's assistant; the
-  // server refuses anyone else with 403 assistant_owner_only (#10654).
-  const isServerAdmin = isAdminOrOwner(currentRole);
-  const canPauseAssistant = isAssistant && !isAssistantOwner && !isBoundedPublicProjection && !agent.deletedAt
-    && assistantPause === null && isServerAdmin;
-  // A member who is not the owner can't stop someone else's assistant either.
-  const canStopThisTurn = canStopTurn && (!isAssistant || isAssistantOwner || isServerAdmin);
-  const [showPauseConfirm, setShowPauseConfirm] = useState(false);
-  const pauseAssistant = useAgentStore((s) => s.pauseAssistant);
   useEffect(() => {
     if (!isExternalAgent || isBoundedPublicProjection) return;
     let canceled = false;
@@ -308,6 +289,7 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     () => (workersOn ? { parentHandle: agent.name, canStop: canControlAgentRuntime && !agent.deletedAt, computerOffline } : undefined),
     [agent.deletedAt, agent.name, canControlAgentRuntime, computerOffline, workersOn],
   );
+  const screenOn = useServerFeatureFlag(AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY).enabled && agent.runtime === "bottega";
   const visibleAgentTabs = useMemo(
     () => AGENT_TABS.filter((tab) => {
       // App-managed bots are identities, not runtimes: no activity feed,
@@ -576,13 +558,13 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     if (err === null) setStartError("");
     else if (!isMachineOfflineError(err)) setStartError(startRefusalText(err, formatMessage));
   }, [formatMessage]);
+  const clearStartError = useCallback(() => setStartError(""), []);
   const handleStop = useCallback(async () => {
     setStartError("");
     try {
       await stopAgent(agent.id);
     } catch (err: unknown) {
-      const axiosErr = err as { response?: { data?: { error?: string } } };
-      setStartError(axiosErr.response?.data?.error || formatMessage({ id: "agent.detail.stopAgentFailed" }));
+      setStartError(stopRefusalText(err, formatMessage));
     }
   }, [agent.id, formatMessage, stopAgent]);
 
@@ -611,38 +593,21 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
     void stopAgentTurnWithFeedback(() => stopAgentTurn(agent.id), formatMessage);
   }, [agent.id, formatMessage, stopAgentTurn]);
   // App-managed bots render no presence: it would sit always-offline on a signal that does not apply to them.
-  const headerStatus = assistantPause
-    ? <AssistantPausedChip />
-    : agent.managedByAppInstallId
-      ? null
-      : (
-        <AgentStatusBadge
-          agentId={agent.id}
-          fallbackStatus={agent.status}
-          showDetail={canViewPrivateAgentSurfaces}
-          externalStatus={isExternalAgent ? panelExternalStatus : undefined}
-          onStop={canStopThisTurn ? stopCurrentTurn : undefined}
-          // Retry is the menu's Restart: offered where Restart is (not while the Computer is offline).
-          credentialAgent={agent} canRestart={restartResetOffered(canControlAgentRuntime, computerOffline)}
-          onOpenModelSettings={canOpenModelSettings ? openModelSettings : undefined}
-        />
-      );
+  const headerStatus = agent.managedByAppInstallId
+    ? null
+    : (
+      <AgentStatusBadge
+        agentId={agent.id}
+        fallbackStatus={agent.status}
+        showDetail={canViewPrivateAgentSurfaces}
+        externalStatus={isExternalAgent ? panelExternalStatus : undefined}
+        onStop={canStopTurn ? stopCurrentTurn : undefined}
+        // Retry is the menu's Restart: offered where Restart is (not while the Computer is offline).
+        credentialAgent={agent} canRestart={restartResetOffered(canControlAgentRuntime, computerOffline)}
+        onOpenModelSettings={canOpenModelSettings ? openModelSettings : undefined}
+      />
+    );
   const closeStopConfirm = useCallback(() => setShowStopConfirm(false), []);
-  const openPauseConfirm = useCallback(() => setShowPauseConfirm(true), []);
-  const closePauseConfirm = useCallback(() => setShowPauseConfirm(false), []);
-  const currentUserId = currentUser?.id ?? null;
-  const currentUserName = currentUser?.displayName || currentUser?.name || "";
-  const handlePauseAssistant = useCallback(async () => {
-    if (!currentUserId) return;
-    // Errors stay in the dialog (ConfirmDialog shows them); a pause that took
-    // says so, anything else reads like a Stop Current Turn.
-    const { outcome, paused } = await pauseAssistant(agent.id, { id: currentUserId, name: currentUserName });
-    if (paused) {
-      showToast({ title: formatMessage({ id: "assistant.pause.paused" }), type: "success" });
-    } else {
-      await stopAgentTurnWithFeedback(async () => outcome, formatMessage);
-    }
-  }, [agent.id, currentUserId, currentUserName, formatMessage, pauseAssistant]);
   const openReportDialog = useCallback(() => setShowReportDialog(true), []);
   const closeReportDialog = useCallback(() => setShowReportDialog(false), []);
   const openDeleteConfirm = useCallback(() => setShowDeleteConfirm(true), []);
@@ -693,27 +658,13 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
         onCall={handleCall}
         onShowResetDialog={openResetDialog}
         onShowStopConfirm={openStopConfirm}
-        onPauseAssistant={canPauseAssistant ? openPauseConfirm : undefined}
         onStartSettled={handleStartSettled}
         computerOffline={computerOffline}
       />}
       {/* Under the head: hidden while a region expanded in its column shows the profile as its head alone (#189 rule 5). */}
       <RowRegionBody>
-      {/* Start error: a raft-ui PanelNotice, the strip under the head closed
-          by the same seam the head draws above it. */}
-      {startError && (
-        <PanelNotice>
-          <Tooltip content={startError}><PanelNoticeContent render={<span />} className="truncate">{startError}</PanelNoticeContent></Tooltip>
-          <PanelNoticeActions>
-            <button
-              onClick={() => setStartError("")}
-              className={INFO_ICON_BUTTON_CLASS}
-            >
-              <X size={16} />
-            </button>
-          </PanelNoticeActions>
-        </PanelNotice>
-      )}
+      {/* Start error under the head: the whole reason, wrapping (#710 group C). */}
+      {startError && <AgentStartErrorNotice message={startError} onClose={clearStartError} />}
 
       {/* Agent runtime error banner (the billing one too, task #1351): it
           follows the stored error state, with no dismissal of its own. */}
@@ -781,11 +732,10 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
               AvatarSlot recipe), then name, @handle, the agent tag + runtime chip,
               and the presence chip. */}
           <div className="flex items-start gap-4 px-(--surface-inset) py-5">
-            {agent.managedByAppInstallId || isAssistant ? (
+            {agent.managedByAppInstallId ? (
               // A managed bot's avatar IS the owning app's logo (Slack: bot
               // avatar follows the app icon, changeable only via app config).
-              // A personal assistant is always Ottie (fixed name and avatar).
-              // Neither is editable here.
+              // Not editable here.
               <AvatarSlot context="profile-hero" type="agent" agentAvatarUrl={agent.avatarUrl} />
             ) : canManageAgent ? (
               <Tooltip content={formatMessage({ id: "agent.detail.changeAvatar" })}>
@@ -823,7 +773,7 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
               <div className="flex min-w-0 items-center gap-2">
                 <AgentHeaderName
                   agent={agent}
-                  onEdit={canManageAgent && !agent.deletedAt && !agent.managedByAppInstallId && !isAssistant ? editDisplayName : undefined}
+                  onEdit={canManageAgent && !agent.deletedAt && !agent.managedByAppInstallId ? editDisplayName : undefined}
                 />
               </div>
               {/* The hover title duplicates the visible handle but is load-bearing
@@ -847,7 +797,7 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
                 )}
                 {!isBoundedPublicProjection && agent.runtime && !agent.managedByAppInstallId && (
                   <Badge appearance="soft" variant="information" className={RUNTIME_CHIP_CLASS} data-testid="agent-profile-runtime-chip">
-                    <SquareTerminal size={14} aria-hidden="true" />
+                    <RuntimeBrandIcon runtimeId={agent.runtime} className="size-3.5" />
                     {formatRuntimeLabelWithStatus(agent.runtime, formatMessage, deprecatedHere(agent.runtime))}
                   </Badge>
                 )}
@@ -857,11 +807,6 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
               {!agent.deletedAt && !showRecentActivity && headerStatus && <div className="mt-1.5 min-w-0">{headerStatus}</div>}
             </div>
           </div>
-          {!agent.deletedAt && assistantPause && (
-            <div className="px-(--surface-inset) pb-4">
-              <AssistantPausedNotice agentId={agent.id} isOwner={isAssistantOwner} />
-            </div>
-          )}
           {!agent.deletedAt && !isExternalAgent && !isBoundedPublicProjection && (
             <div className="px-5 pb-4 empty:hidden"><AgentComputerOfflineCard agentId={agent.id} /></div>
           )}
@@ -890,17 +835,18 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
             onRuntimeConfigOpenRequestHandled={consumeRuntimeConfigOpenRequest}
           />
 
-          {/* Raft voice: who may ask or call the agent, and who asked (its editors only; the server decides). */}
-          {canManageAgent && !agent.deletedAt && !agent.managedByAppInstallId && <AgentVoiceSection key={agent.id} agentId={agent.id} />}
-
-          {/* The owner's assistant settings, where its header's gear lands (#proj-assistant:#21). */}
-          {isAssistantOwner && !agent.deletedAt && <AssistantOwnerSection agentId={agent.id} />}
-
           {/* Skills are runtime capabilities; a managed bot has none of its own. */}
           {canViewPrivateAgentSurfaces && !agent.deletedAt && !agent.managedByAppInstallId && (
             <>
               <Separator />
-              <AgentSkills agentId={agent.id} embedded />
+              {/* Keyed on the Computer: a move to another one reads its skills afresh. */}
+              <AgentSkills
+                key={agent.machineId ?? "no-computer"}
+                agentId={agent.id}
+                hasComputer={Boolean(agent.machineId)}
+                external={isExternalAgent}
+                embedded
+              />
             </>
           )}
 
@@ -960,6 +906,8 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
             machineId={agent.machineId}
             canStopSubagents={canStopSubagentsOf(agent, canControlAgentRuntime)}
             hasSubagents={runtimeHasSubagents(agent.runtime)}
+            // The Screen view (docs/contracts/agent-screen.md): a Bottega agent's last screen, with agent_runtime_oar_bottega on.
+            hasScreen={screenOn}
             // Worker v1: the view titled Workers, with the agent's Workers (docs/contracts/worker-snapshot.md).
             workers={workersPanel}
           />
@@ -1002,20 +950,6 @@ export function AgentDetailPanel({ agent, onClose, onBack, onOpenProfile, activi
           chromeLocale="active"
           onConfirm={handleStop}
           onClose={closeStopConfirm}
-        />
-      )}
-
-      {canPauseAssistant && showPauseConfirm && (
-        <ConfirmDialog
-          title={formatMessage({ id: "assistant.pause.confirmTitle" }, { name: agent.displayName || agent.name })}
-          message={formatMessage({ id: "assistant.pause.confirmBody" })}
-          confirmLabel={formatMessage({ id: "assistant.pause.confirm" })}
-          loadingLabel={formatMessage({ id: "assistant.pause.pausing" })}
-          confirmVariant="warning"
-          confirmTestId="assistant-pause-confirm"
-          chromeLocale="active"
-          onConfirm={handlePauseAssistant}
-          onClose={closePauseConfirm}
         />
       )}
 

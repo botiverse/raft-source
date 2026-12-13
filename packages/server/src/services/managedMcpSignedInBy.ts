@@ -30,6 +30,7 @@
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
+  integrationAuditEvents,
   managedMcpCredentials,
   managedMcpPersonalGrants,
   managedMcpServers,
@@ -47,8 +48,14 @@ import { oneLine, rolesThatCanSignIn } from "./managedMcpSignInNotice";
 import { enqueueNotificationRows } from "./notifications/enqueue";
 import type { NotificationNoticePayload } from "./notifications/envelope";
 
-/** On the Connection and Account views; null when nobody's sign-in or owner is recorded. */
-export type ManagedMcpSignedInBy = { userId: string; departed: boolean; displayName: string | null } | null;
+/**
+ * On the Connection and Account views; null when nobody's sign-in or owner is recorded.
+ * `signedInAt` (a `signedInBy` only, never an `owner`): when that person last signed the Connection
+ * in or saved its key, from the `mcp_connection.signed_in` audit event (readSignedInAt); null when no
+ * such event names them (a sign-in older than the event). Kept, like the signer, while a sign-in
+ * is expired, so a viewer can say who to ask to sign in again.
+ */
+export type ManagedMcpSignedInBy = { userId: string; departed: boolean; displayName: string | null; signedInAt?: string | null } | null;
 
 export type SignedInByLookup = { departed: boolean; displayName: string | null };
 
@@ -95,10 +102,63 @@ export async function readSignedInByDeparted(
   ]));
 }
 
-export function signedInByView(userId: string | null, info: ReadonlyMap<string, SignedInByLookup>): ManagedMcpSignedInBy {
+/**
+ * A signer or owner as a view shows them. Pass `signedInAt` (readSignedInAt) for a `signedInBy`:
+ * that Connection's time, or null; an `owner` omits it.
+ */
+export function signedInByView(
+  userId: string | null,
+  info: ReadonlyMap<string, SignedInByLookup>,
+  signedIn?: { connectionId: string; at: ReadonlyMap<string, Date> },
+): ManagedMcpSignedInBy {
   if (userId === null) return null;
   const entry = info.get(userId);
-  return { userId, departed: entry?.departed ?? true, displayName: entry?.displayName ?? null };
+  return {
+    userId,
+    departed: entry?.departed ?? true,
+    displayName: entry?.displayName ?? null,
+    ...(signedIn ? { signedInAt: signedIn.at.get(signedInAtKey(signedIn.connectionId, userId))?.toISOString() ?? null } : {}),
+  };
+}
+
+function signedInAtKey(connectionId: string, userId: string): string {
+  return `${connectionId}:${userId}`;
+}
+
+/**
+ * When each Connection's current signer last signed it in: the newest `mcp_connection.signed_in`
+ * audit event on it whose actor is that signer (OAuth callback, API key saved or replaced). Nothing
+ * new is stored: the audit row is the record. One read for every Connection of a response, keyed
+ * `connectionId:userId` for signedInByView.
+ */
+export async function readSignedInAt(
+  db: DatabaseExecutor,
+  serverId: string,
+  connections: ReadonlyArray<{ id: string; signedInByUserId: string | null }>,
+): Promise<Map<string, Date>> {
+  const signed = connections.filter((connection): connection is { id: string; signedInByUserId: string } => connection.signedInByUserId !== null);
+  if (signed.length === 0) return new Map();
+  const rows = await db
+    .select({
+      connectionId: integrationAuditEvents.targetId,
+      userId: integrationAuditEvents.actorId,
+      at: sql<Date | string>`max(${integrationAuditEvents.createdAt})`,
+    })
+    .from(integrationAuditEvents)
+    .where(and(
+      eq(integrationAuditEvents.serverId, serverId),
+      eq(integrationAuditEvents.eventType, "mcp_connection.signed_in"),
+      eq(integrationAuditEvents.targetType, "managed_mcp_connection"),
+      inArray(integrationAuditEvents.targetId, [...new Set(signed.map((connection) => connection.id))]),
+      inArray(integrationAuditEvents.actorId, [...new Set(signed.map((connection) => connection.signedInByUserId))]),
+    ))
+    .groupBy(integrationAuditEvents.targetId, integrationAuditEvents.actorId);
+  const at = new Map<string, Date>();
+  for (const row of rows) {
+    if (!row.connectionId || !row.userId || row.at === null) continue;
+    at.set(signedInAtKey(row.connectionId, row.userId), row.at instanceof Date ? row.at : new Date(row.at));
+  }
+  return at;
 }
 
 export type SignedInConnection = {

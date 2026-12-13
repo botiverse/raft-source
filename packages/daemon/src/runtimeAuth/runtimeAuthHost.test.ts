@@ -12,6 +12,8 @@ import { createPiProviderAuth } from "@botiverse/oar/runtimes/pi";
 import { antigravityRuntime } from "@botiverse/oar/runtimes/antigravity";
 import { grokRuntime } from "@botiverse/oar/runtimes/grok";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
+import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
+import { devinRuntime } from "@botiverse/oar/runtimes/devin";
 import { QwenProviderAuthError, qwenRuntime, type QwenProvider, type QwenProviderAuth, type QwenProviderConnectOptions } from "@botiverse/oar/runtimes/qwen";
 import {
   RUNTIME_AUTH_LOGOUT_RELAY_BUDGET_MS,
@@ -472,6 +474,12 @@ test("a V1 server is sent exactly Claude Code and Codex; a V2 server every runti
     opencode: { kind: "unavailable", reason: "not_installed" },
     // A V2 server from before DeepSeek Harness drops this key too.
     dsh: { kind: "unavailable", reason: "not_installed" },
+    // And so does one from before Bottega's card (its `runtimes` ignores an unknown key).
+    bottega: { kind: "unavailable", reason: "not_installed" },
+    // And so does one from before Muse Code's card.
+    muse: { kind: "unavailable", reason: "not_installed" },
+    // And so does one from before Devin CLI's card.
+    devin: { kind: "unavailable", reason: "not_installed" },
   });
   assert.deepEqual(v2.loads.sort(), ["kimi-status", "qoder"], "Kimi Code's status is read from its token files: neither OAR's kimi nor the SDK is loaded");
 
@@ -577,7 +585,7 @@ test("the runtimes a server reads follow its capabilities", () => {
   assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1]), ["claude", "codex"]);
   // A V2 server reads every runtime this daemon knows, Pi included (a server from before Pi drops the
   // key and keeps the rest); what the server may send back is the daemon's capabilities' say, not this.
-  assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2]), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh"]);
+  assert.deepEqual(runtimeAuthRuntimesReadBy([SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2]), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"]);
 });
 
 // ─── DeepSeek Harness (OAR-only): status only, no sign-in ───
@@ -611,6 +619,91 @@ test("DeepSeek Harness has no status query (OAR has none): OAR's real installati
     assert.deepEqual((await host("win32").collectStatus(["dsh"], ["dsh"])).runtimes.dsh, { kind: "unavailable", reason: "unsupported_installation" }, "the OAR host does not run on Windows");
   } finally {
     if (previous === undefined) delete process.env.OAR_DSH_BIN; else process.env.OAR_DSH_BIN = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// ─── Bottega (OAR-only, behind agent_runtime_oar_bottega): status only, no sign-in ───
+
+test("Bottega has no status query either: OAR's real installation probe decides, installed reads unknown, below Raft's 0.3.9 floor (or OAR's 0.3.0) version_unsupported; never on Windows", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "rt-auth-bottega-"));
+  const previous = process.env.OAR_BOTTEGA_BIN;
+  const withVersion = async (name: string, version: string) => {
+    const bin = path.join(root, name);
+    // OAR accepts a bottega only when its --help starts with "bottega — ".
+    await writeFile(bin, `#!${process.execPath}\nprocess.stdout.write(process.argv.includes("--help") ? "bottega — a workshop for agents\\n" : ${JSON.stringify(`${version}\n`)});\n`, { mode: 0o755 });
+    process.env.OAR_BOTTEGA_BIN = bin;
+  };
+  const host = (platform: NodeJS.Platform) => new RuntimeAuthHost({
+    loadRuntime: async (id) => (id === "bottega" ? bottegaRuntime : assert.fail(`only bottega is read here, not ${id}`)),
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
+    send: () => {},
+    recordEvent: () => {},
+    now: () => 1_000,
+    serverReads: () => ["bottega"],
+    platform,
+  });
+  try {
+    await withVersion("bottega-current", "0.3.9");
+    assert.deepEqual((await host("linux").collectStatus(["bottega"], ["bottega"])).runtimes.bottega, { kind: "unknown" }, "installed and usable: its providers are each agent's own");
+    // OAR runs 0.3.7 (its floor is 0.3.0), but it cannot read Raft's wake format: the card says too old, as below OAR's floor.
+    await withVersion("bottega-raft-old", "0.3.7");
+    assert.deepEqual((await host("linux").collectStatus(["bottega"], ["bottega"])).runtimes.bottega, { kind: "unavailable", reason: "version_unsupported" });
+    await withVersion("bottega-old", "0.2.9");
+    assert.deepEqual((await host("linux").collectStatus(["bottega"], ["bottega"])).runtimes.bottega, { kind: "unavailable", reason: "version_unsupported" });
+    assert.deepEqual((await host("linux").collectStatus(["bottega"], ["claude"])).runtimes.bottega, { kind: "unavailable", reason: "not_installed" });
+    assert.deepEqual((await host("win32").collectStatus(["bottega"], ["bottega"])).runtimes.bottega, { kind: "unavailable", reason: "unsupported_installation" }, "the OAR host does not run Bottega on Windows");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_BOTTEGA_BIN; else process.env.OAR_BOTTEGA_BIN = previous;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// ─── Devin CLI (OAR-only, behind agent_runtime_oar_devin): status-only card backed by real devin auth status ───
+
+test("Devin CLI has no web login action yet still reports real OAR authStatus (logged_in / logged_out / unknown); never on Windows", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "rt-auth-devin-"));
+  const previous = process.env.OAR_DEVIN_BIN;
+  const previousKey = process.env.WINDSURF_API_KEY;
+  delete process.env.WINDSURF_API_KEY;
+  const withAuthOutput = async (name: string, authStdout: string) => {
+    const bin = path.join(root, name);
+    await writeFile(
+      bin,
+      `#!${process.execPath}\nconst args = process.argv.slice(2);\nif (args[0] === "--version") { process.stdout.write("devin 3000.14.30821\\n"); }\nelse if (args[0] === "acp" && args[1] === "--help") { process.stdout.write("Usage: devin acp\\n"); }\nelse if (args[0] === "auth" && args[1] === "status") { process.stdout.write(${JSON.stringify(authStdout)}); }\n`,
+      { mode: 0o755 },
+    );
+    process.env.OAR_DEVIN_BIN = bin;
+  };
+  const host = (platform: NodeJS.Platform) => new RuntimeAuthHost({
+    loadRuntime: async (id) => (id === "devin" ? devinRuntime : assert.fail(`only devin is read here, not ${id}`)),
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
+    send: () => {},
+    recordEvent: () => {},
+    now: () => 1_000,
+    serverReads: () => ["devin"],
+    platform,
+  });
+  try {
+    await withAuthOutput("devin-logged-in", "Logged in (via Devin).\nUser:\n  Email: alice@example.com\nAccount:\n  Plan: Pro\n");
+    assert.deepEqual((await host("linux").collectStatus(["devin"], ["devin"])).runtimes.devin, {
+      kind: "logged_in",
+      account: { maskedLabel: "a****@example.com", planLabel: "Pro", methodLabel: "Devin" },
+    });
+    process.env.WINDSURF_API_KEY = "test-windsurf-key";
+    assert.deepEqual((await host("linux").collectStatus(["devin"], ["devin"])).runtimes.devin, { kind: "unknown" });
+    delete process.env.WINDSURF_API_KEY;
+    await withAuthOutput("devin-logged-out", "Not logged in.\n");
+    assert.deepEqual((await host("linux").collectStatus(["devin"], ["devin"])).runtimes.devin, { kind: "logged_out" });
+    assert.deepEqual((await host("linux").collectStatus(["devin"], ["claude"])).runtimes.devin, { kind: "unavailable", reason: "not_installed" });
+    assert.deepEqual((await host("win32").collectStatus(["devin"], ["devin"])).runtimes.devin, { kind: "unavailable", reason: "unsupported_installation" }, "the OAR host does not run Devin CLI on Windows");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_DEVIN_BIN; else process.env.OAR_DEVIN_BIN = previous;
+    if (previousKey === undefined) delete process.env.WINDSURF_API_KEY; else process.env.WINDSURF_API_KEY = previousKey;
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -820,6 +913,35 @@ test("Grok's status is grok's own (OAR authStatus, `grok models`): signed in nam
   // The legacy driver runs Grok on Windows: its status is read there too (only the OAR host's own runtimes are skipped).
   const windows = harness({ authStatus: async () => ({ kind: "logged_out", source: "grok models" }) }, { platform: "win32" });
   assert.deepEqual((await windows.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["grok"])).runtimes.grok, { kind: "logged_out" });
+});
+
+test("Muse Code's status forwards local trainingOptIn only when present and skips Windows", async () => {
+  const localOff = harness({
+    authStatus: async () => ({
+      kind: "logged_in",
+      source: "muse serve account/read",
+      account: { credential: "account", method: "accountLogin", email: "user@example.com", trainingOptIn: false },
+    }),
+  });
+  assert.deepEqual((await localOff.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["muse"])).runtimes.muse, {
+    kind: "logged_in",
+    account: { maskedLabel: "u****@example.com", methodLabel: "accountLogin", trainingOptIn: false },
+  });
+
+  const unset = harness({
+    authStatus: async () => ({
+      kind: "logged_in",
+      source: "muse serve account/read",
+      account: { credential: "account", method: "accountLogin" },
+    }),
+  });
+  assert.deepEqual((await unset.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["muse"])).runtimes.muse, {
+    kind: "logged_in",
+    account: { methodLabel: "accountLogin" },
+  });
+
+  const windows = harness({ authStatus: async () => ({ kind: "logged_in", source: "muse serve account/read" }) }, { platform: "win32" });
+  assert.deepEqual((await windows.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["muse"])).runtimes.muse, { kind: "unavailable", reason: "unsupported_installation" });
 });
 
 test("Grok's login relays the device code and its accounts.x.ai link, asks nothing back, and opens no browser on the Computer", async () => {
@@ -1349,7 +1471,47 @@ test("Pi's status names each stored sign-in from a read that resolves nothing, a
   const unwired = harness({});
   assert.deepEqual((await unwired.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["pi"])).runtimes.pi, { kind: "unknown" });
   const windows = harness({}, { platform: "win32", piAuth: { listProviders: async () => [] } });
-  assert.deepEqual((await windows.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["pi"])).runtimes.pi, { kind: "logged_out" }, "Pi is in-process: read on Windows too");
+  assert.deepEqual((await windows.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["pi"])).runtimes.pi, { kind: "logged_out" }, "Pi external CLI runs on Windows too");
+
+  // Even when bundled `pi-sdk` is in `detected`, a missing external `pi` CLI reports
+  // `not_installed` (so Install is offered), and a CLI below 1.4.0 reports `version_unsupported` (for Upgrade).
+  const missingCli = harness(
+    { installation: async () => ({ kind: "not_found" }) },
+    { piAuth: { listProviders: async () => stored } },
+  );
+  assert.deepEqual(
+    (await missingCli.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["pi-sdk"])).runtimes.pi,
+    { kind: "unavailable", reason: "not_installed" },
+  );
+  // Bundled `pi-sdk` preflight / disk-watch recovery still reads `~/.pi/agent/auth.json` directly
+  // even when external `pi` CLI is not installed, while `pi` itself reports `not_installed`.
+  assert.deepEqual(await missingCli.host.readStatus("pi"), { kind: "unavailable", reason: "not_installed" });
+  assert.deepEqual(await missingCli.host.readStatus("pi", "pi-sdk"), {
+    kind: "logged_in",
+    providers: [
+      { id: "anthropic", label: "Anthropic", method: "oauth", subscription: true },
+      { id: "deepseek", label: "DeepSeek", method: "api_key" },
+      { id: "custom-local", label: "custom-local", method: "api_key" },
+    ],
+  });
+  const outdatedCli = harness(
+    {
+      installation: async () => ({
+        kind: "unsupported",
+        code: "version_unsupported",
+        via: "executable",
+        command: "/usr/local/bin/pi",
+        reason: "requires pi >= 1.4.0",
+        installedVersion: "1.2.0",
+        requiredVersion: "1.4.0",
+      }),
+    },
+    { piAuth: { listProviders: async () => stored } },
+  );
+  assert.deepEqual(
+    (await outdatedCli.host.collectStatus(RUNTIME_AUTH_RUNTIMES, ["pi-sdk"])).runtimes.pi,
+    { kind: "unavailable", reason: "version_unsupported" },
+  );
 });
 
 test("Pi's provider list is pi's own /login list, with how each signs in from the web and what is stored", async () => {
@@ -1629,4 +1791,279 @@ test("logged_out.lastAccount masks email on the daemon, falls back to displayNam
   );
   const olderReport = await olderServer.host.collectStatus(["claude"], ["claude"]);
   assert.deepEqual(olderReport.runtimes.claude, { kind: "logged_out" }, "older servers reject lastAccount on strict logged_out");
+});
+
+test("progressive status reporting emits settled fast runtimes before a slow runtime finishes, omits upgradable/installable on interim frames, and preserves prior status on refresh (#onboarding-AAA-v3:#33)", async () => {
+  const sent: RuntimeAuthHostMessage[] = [];
+  const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  let releaseAntigravity!: (status: { kind: "logged_in" } | { kind: "logged_out" }) => void;
+  let antigravityCall = 0;
+  let claudeStatus: { kind: "logged_in" } | { kind: "logged_out" } = { kind: "logged_out" };
+  let tick = 1_000_000;
+
+  const host = new RuntimeAuthHost({
+    loadRuntime: async (id) => ({
+      installation: async () => installation,
+      authStatus: async () => {
+        if (id === "claude") return claudeStatus;
+        if (id === "codex") return { kind: "logged_in" };
+        if (id === "antigravity") {
+          antigravityCall += 1;
+          return new Promise((resolve) => { releaseAntigravity = resolve; });
+        }
+        return { kind: "unknown" };
+      },
+      upgrade: id === "claude" ? (async () => ({ kind: "upgraded" as const })) : undefined,
+    }) as unknown as Runtime,
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => { throw new Error("unused"); },
+    send: (message) => sent.push(message),
+    recordEvent: (name, attrs) => events.push({ name, attrs }),
+    now: () => (tick += 10),
+    serverReads: () => ["claude", "codex", "antigravity"],
+    serverReadsUpgradable: () => true,
+    progressiveFlushMs: 20,
+  });
+
+  // 1. Fresh connect: claude & codex settle immediately while antigravity hangs.
+  const firstRun = host.reportStatus("ready", ["claude", "codex", "antigravity"]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  const interimFrames = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(interimFrames.length, 1, "one coalesced interim frame emitted before slow runtime settles");
+  assert.equal(interimFrames[0]!.report.runtimes.claude?.kind, "logged_out");
+  assert.equal(interimFrames[0]!.report.runtimes.codex?.kind, "logged_in");
+  assert.equal(interimFrames[0]!.report.runtimes.antigravity?.kind, "unknown", "fresh connect uses unknown while slow runtime is pending");
+  assert.equal(interimFrames[0]!.report.upgradable, undefined, "interim frame omits upgradable/installable/updates");
+  assert.equal(events.filter((e) => e.name === "daemon.runtime_auth.status.reported").length, 0, "final reported trace waits for full completion");
+  const partialEvents = events.filter((e) => e.name === "daemon.runtime_auth.status.partial");
+  assert.equal(partialEvents.length, 1);
+  assert.equal(partialEvents[0]!.attrs.trigger, "ready");
+  assert.equal(partialEvents[0]!.attrs.settled_count, 2);
+  assert.equal(partialEvents[0]!.attrs.pending_count, 1);
+  const partialSpanAttrs = DAEMON_CORE_TRACE_ATTR_CONTRACTS["daemon.runtime_auth.status.partial"]?.spanAttrs ?? [];
+  for (const key of ["trigger", "settled_count", "pending_count", "elapsed_ms"]) {
+    assert.ok(partialSpanAttrs.includes(key), `contract exports ${key}`);
+  }
+
+  // Finish antigravity -> final complete frame emitted.
+  releaseAntigravity({ kind: "logged_in" });
+  await firstRun;
+  const afterFirst = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(afterFirst.length, 2);
+  assert.equal(afterFirst[1]!.report.runtimes.antigravity?.kind, "logged_in");
+  assert.deepEqual(afterFirst[1]!.report.upgradable, ["claude"]);
+  assert.equal(events.filter((e) => e.name === "daemon.runtime_auth.status.reported").length, 1);
+
+  // 2. Refresh while antigravity is slow: previously known logged_in is preserved (no unknown flicker).
+  claudeStatus = { kind: "logged_in" };
+  const secondRun = host.reportStatus("credentials_changed_on_disk");
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const afterInterim2 = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(afterInterim2.length, 3);
+  assert.equal(afterInterim2[2]!.report.runtimes.claude?.kind, "logged_in");
+  assert.equal(afterInterim2[2]!.report.runtimes.antigravity?.kind, "logged_in", "prior logged_in preserved while re-probing");
+
+  releaseAntigravity({ kind: "logged_out" });
+  await secondRun;
+  assert.equal(antigravityCall, 2);
+  const afterSecond = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(afterSecond.length, 4);
+  assert.equal(afterSecond[3]!.report.runtimes.antigravity?.kind, "logged_out");
+});
+
+test("progressive status reporting emits settled auth before slow installable probes finish, and cancelAll stops pending flush timers (#onboarding-AAA-v3:#33)", async () => {
+  const sent: RuntimeAuthHostMessage[] = [];
+  const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  let releaseCodexInstallProbe!: () => void;
+
+  const host = new RuntimeAuthHost({
+    loadRuntime: async (id) => ({
+      installation: async () => {
+        if (id === "codex") {
+          await new Promise<void>((resolve) => { releaseCodexInstallProbe = resolve; });
+          return { kind: "not_found" as const };
+        }
+        return installation;
+      },
+      authStatus: async () => ({ kind: "logged_in" }),
+      install: id === "codex" ? (async () => ({ kind: "installed" as const })) : undefined,
+      installPlan: id === "codex" ? (() => ({ kind: "installable" as const, steps: [] })) : undefined,
+    }) as unknown as Runtime,
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => { throw new Error("unused"); },
+    send: (message) => sent.push(message),
+    recordEvent: (name, attrs) => events.push({ name, attrs }),
+    now: () => 2_000_000,
+    serverReads: () => ["claude", "codex"],
+    serverReadsInstallable: () => true,
+    progressiveFlushMs: 20,
+  });
+
+  const run = host.reportStatus("ready", ["claude"]);
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  const interim = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(interim.length, 1, "auth status flushes before slow installableOf completes");
+  assert.equal(interim[0]!.report.runtimes.claude?.kind, "logged_in");
+  assert.deepEqual(interim[0]!.report.runtimes.codex, { kind: "unavailable", reason: "not_installed" });
+  assert.equal(interim[0]!.report.installable, undefined);
+  assert.equal(events.find((e) => e.name === "daemon.runtime_auth.status.partial")?.attrs.pending_count, 0);
+
+  releaseCodexInstallProbe();
+  await run;
+  const finalFrames = sent.filter((m) => m.type === "machine:runtime_auth:status");
+  assert.equal(finalFrames.length, 2);
+  assert.deepEqual(finalFrames[1]!.report.installable, ["codex"]);
+
+  // cancelAll suppresses both the pending interim flush and the final stale send on disconnect.
+  const sentOnCancel: RuntimeAuthHostMessage[] = [];
+  let claudeSettled!: () => void;
+  const claudeDone = new Promise<void>((resolve) => { claudeSettled = resolve; });
+  let releaseSlow!: () => void;
+  let upgradableCalls = 0;
+  const cancelledHost = new RuntimeAuthHost({
+    loadRuntime: async (id) => ({
+      installation: async () => installation,
+      authStatus: async () => {
+        if (id === "antigravity") {
+          await new Promise<void>((resolve) => { releaseSlow = resolve; });
+        } else {
+          claudeSettled();
+        }
+        return { kind: "logged_in" };
+      },
+      upgrade: async () => {
+        upgradableCalls += 1;
+        return { kind: "upgraded" as const };
+      },
+    }) as unknown as Runtime,
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => { throw new Error("unused"); },
+    send: (message) => sentOnCancel.push(message),
+    recordEvent: () => undefined,
+    now: () => 3_000_000,
+    serverReads: () => ["claude", "antigravity"],
+    serverReadsUpgradable: () => true,
+    progressiveFlushMs: 500,
+  });
+  const cancelledRun = cancelledHost.reportStatus("ready", ["claude", "antigravity"]);
+  await claudeDone;
+  await Promise.resolve();
+  cancelledHost.cancelAll();
+  releaseSlow();
+  await cancelledRun;
+  assert.equal(sentOnCancel.length, 0, "cancelAll suppressed both interim and final stale sends");
+  assert.equal(upgradableCalls, 0, "cancelAll skipped post-probe upgradable work");
+});
+
+test("progressive status reporting: fast path sends 1 frame, strips lastAccount on capability downgrade, skips no-op update_check interim, keeps reportFreshStatus exact, and exports partial trace contract (#onboarding-AAA-v3:#33)", async () => {
+  // 1. Fast path: everything finishes well inside progressiveFlushMs -> 1 complete frame, 0 partial events.
+  const fastSent: RuntimeAuthHostMessage[] = [];
+  const fastEvents: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  const fastHost = new RuntimeAuthHost({
+    loadRuntime: async () => ({ installation: async () => installation, authStatus: async () => ({ kind: "logged_in" }) }) as unknown as Runtime,
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => { throw new Error("unused"); },
+    send: (m) => fastSent.push(m),
+    recordEvent: (name, attrs) => fastEvents.push({ name, attrs }),
+    now: () => 4_000_000,
+    serverReads: () => ["claude", "codex"],
+    progressiveFlushMs: 200,
+  });
+  await fastHost.reportStatus("ready", ["claude", "codex"]);
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.equal(fastSent.filter((m) => m.type === "machine:runtime_auth:status").length, 1, "fast path emits only the final complete frame");
+  assert.equal(fastEvents.filter((e) => e.name === "daemon.runtime_auth.status.partial").length, 0, "fast path emits no partial trace");
+
+  // 2. lastAccount stripped from placeholder when reconnecting to a server without serverReadsLastAccount,
+  //    and no-op update_check refresh suppresses redundant interim frames.
+  let readsLastAccount = true;
+  let claudeResult: { kind: "logged_in" } | { kind: "logged_out"; lastAccount?: { email: string } } = {
+    kind: "logged_out",
+    lastAccount: { email: "ada.lovelace@example.com" },
+  };
+  let releaseCodex: (() => void) | null = null;
+  let codexSlow = false;
+  const downgradeSent: RuntimeAuthHostMessage[] = [];
+  const traceDir = await mkdtemp(path.join(tmpdir(), "raft-progressive-trace-"));
+  const sink = new LocalRotatingTraceSink({ machineDir: traceDir, maxFileBytes: 1_000_000, maxFiles: 2 });
+  const tracer = createSpanAttrContractTracer(new BasicTracer({ sink }), DAEMON_CORE_TRACE_ATTR_CONTRACTS);
+  let nowMs = 5_000_000;
+  try {
+    const host = new RuntimeAuthHost({
+      loadRuntime: async (id) => ({
+        installation: async () => installation,
+        authStatus: async () => {
+          if (id === "claude") return claudeResult;
+          if (codexSlow) await new Promise<void>((resolve) => { releaseCodex = resolve; });
+          return { kind: "logged_out", lastAccount: { email: "ada.lovelace@example.com" } };
+        },
+      }) as unknown as Runtime,
+      loadProviderAuth: async () => null,
+      kimiStatus: async () => ({ kind: "logged_out" }),
+      loadKimiAuth: async () => { throw new Error("unused"); },
+      send: (m) => downgradeSent.push(m),
+      recordEvent: (name, attrs) => {
+        tracer.emitEvent(name, { surface: "daemon", attrs: attrs as never });
+      },
+      now: () => (nowMs += 25),
+      serverReads: () => RUNTIME_AUTH_V1_RUNTIMES,
+      serverReadsLastAccount: () => readsLastAccount,
+      progressiveFlushMs: 20,
+    });
+    // Initial report on server that reads lastAccount.
+    await host.reportStatus("ready", ["claude", "codex"]);
+    assert.equal(downgradeSent.length, 1);
+
+    // No-op update_check while codex is slow: nothing changed -> no interim broadcast.
+    codexSlow = true;
+    const noopRun = host.reportStatus("update_check");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(downgradeSent.length, 1, "no-op refresh skips redundant interim frame");
+    releaseCodex!();
+    await noopRun;
+    assert.equal(downgradeSent.length, 2);
+
+    // Downgrade to older server without lastAccount + claude changes -> interim strips lastAccount from codex placeholder.
+    readsLastAccount = false;
+    claudeResult = { kind: "logged_in" };
+    const changedRun = host.reportStatus("ready");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(downgradeSent.length, 3, "changed refresh flushes interim frame");
+    const interim = downgradeSent[2]!;
+    assert.equal(interim.type, "machine:runtime_auth:status");
+    assert.deepEqual(interim.report.runtimes.codex, { kind: "logged_out" }, "lastAccount stripped from placeholder for older server");
+    // Also verify reportFreshStatus ignores interim and returns the queued full run's status.
+    const freshPromise = host.reportFreshStatus("credentials_changed_on_disk", "codex");
+    const releaseFirst = releaseCodex!;
+    releaseCodex = null;
+    releaseFirst();
+    // Wait until the queued run's codex probe starts, then release it.
+    const currentRelease = () => releaseCodex;
+    while (!currentRelease()) await new Promise((resolve) => setTimeout(resolve, 5));
+    currentRelease()!();
+    const [, freshStatus] = await Promise.all([changedRun, freshPromise]);
+    assert.deepEqual(freshStatus, { kind: "logged_out" });
+
+    let partialAttrs: Record<string, unknown> | null = null;
+    for (const name of readdirSync(path.join(traceDir, "traces"))) {
+      for (const line of (await readFile(path.join(traceDir, "traces", name), "utf8")).split("\n").filter(Boolean)) {
+        const record = JSON.parse(line) as { name?: string; attrs?: Record<string, unknown> };
+        if (record.name === "daemon.runtime_auth.status.partial") partialAttrs = record.attrs ?? {};
+      }
+    }
+    assert.ok(partialAttrs, "partial trace recorded");
+    assert.equal(partialAttrs.trigger, "ready");
+    assert.equal(partialAttrs.settled_count, 1);
+    assert.equal(partialAttrs.pending_count, 1);
+    assert.equal(typeof partialAttrs.elapsed_ms, "number");
+    assert.ok((partialAttrs.elapsed_ms as number) >= 0);
+  } finally {
+    await rm(traceDir, { recursive: true, force: true });
+  }
 });

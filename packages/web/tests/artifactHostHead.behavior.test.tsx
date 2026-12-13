@@ -289,6 +289,9 @@ it("hostHead + hostConversation shows recent list in details popover instead of 
   expect(recentList).not.toBeNull();
   const otherRow = recentList?.querySelector<HTMLButtonElement>(`[data-artifact-recent="${artifactLinkId(RECENT_OTHER_ID)}"]`) ?? null;
   expect(otherRow).not.toBeNull();
+  // No version: picking one opens its latest, which says nothing about its version (#proj-mobile:#440).
+  expect(otherRow?.textContent).not.toMatch(/v1/);
+  expect(otherRow?.getAttribute("aria-label")).not.toMatch(/version/i);
   if (otherRow) fireEvent.click(otherRow);
   expect(onGo).toHaveBeenCalledWith(expect.stringContaining(artifactLinkId(RECENT_OTHER_ID)));
 });

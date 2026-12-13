@@ -1,0 +1,480 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`the Worker texts with one-line values print as they did 1`] = `
+"## workerOutOfScopePostText
+You can only post in #eng:#7 while it is delegated to you. #ops is outside it.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerOutOfScopePostText, with --also
+You can post only in #eng:#7 and, from --also, in #announce, dm:@bob. #ops is outside them.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerAlsoNotCardsText
+--also lets you send messages in #announce, not question cards, artifacts or attachments.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #announce and why (text on stdin).
+
+## workerOutOfScopeReadText
+You can only read #eng:#7 while it is delegated to you. #ops is outside it.
+Next: if someone here asked you for something there, raft worker report --kind out_of_scope, quoting them; if you need what is there for your own work, raft worker report --kind needs_parent.
+
+## workerAlsoReadText
+#announce was given to you with --also for posting only: you can't read it.
+Next: if you need what is there, ask @ada: raft worker report --kind needs_parent, saying what you need and why (text on stdin).
+
+## workerReminderText
+raft reminder is not available to a Worker.
+Next: if something must happen later, say so when you end (raft worker end --done or --waiting-on).
+
+## workerParentTargetText
+worker:parent is where @ada's messages reach you, not a conversation. To tell @ada something: raft worker report --kind <kind>, or raft worker end when you are finished.
+
+## workerReassignText
+You can change the task's status, not who it is assigned to. Reassigning is @ada's call.
+Next: if it should go to someone else, raft worker report --kind needs_decision.
+
+## workerTaskDeleteText
+A Worker cannot delete the task.
+Next: if it should be deleted, raft worker report --kind needs_decision.
+
+## workerTaskAmendText
+A Worker cannot change the task's title or description. That is @ada's call.
+Next: if it should change, raft worker report --kind needs_decision.
+
+## workerProcText
+raft proc is not available to a Worker: a background job would outlive you.
+Next: to run it in the background, ask @ada: raft worker report --kind needs_parent. To run it and wait, run it in your own shell instead.
+
+## workerStartText
+raft worker start is not available to a Worker. A Worker cannot hand work to another Worker.
+Next: if this needs more hands, tell @ada: raft worker report --kind needs_parent.
+
+## workerMarkedDoneText
+Marked #eng:#7 done. Now run raft worker end --done; until then, #eng:#7 stays with you.
+
+## parentWritesIntoDelegatedText
+#eng:#7 is with w1. Your messages there would cross its messages.
+Next: have w1 say it: raft worker send "#eng:#7"; see what it is doing: raft worker list "#eng:#7"; take it back to do it yourself: raft worker stop "#eng:#7"
+
+## utcClockText
+09:40Z
+
+## delegationConflictText, the conversation itself
+#eng:#7 is already with w2 (since 09:40Z, on claude / claude-opus-5-5).
+Next: see what it is doing: raft worker list "#eng:#7"; take it back first: raft worker stop "#eng:#7"
+To run it on another model: raft worker stop "#eng:#7", then start it again with --model.
+
+## delegationConflictText, a part of it
+#eng:aaaa1111 is part of #eng:#7, which is with w2.
+Next: tell w2: raft worker send "#eng:#7"; or take it back: raft worker stop "#eng:#7"
+
+## workerWaitingOnParentText
+--waiting-on is for someone you asked in #eng:#7, not @ada: @ada's answer comes to you as a message.
+Next: finish your turn without raft worker end; if you have not asked @ada yet, raft worker report --kind needs_parent first.
+
+## parentWorkerTargetText
+worker:w1 is a Worker's reports, not a conversation. To tell w1 something: raft worker send "#eng:#7"
+
+## workerObjectReadCommand, a task
+raft task read "#eng:#7"
+
+## workerObjectReadCommand, a thread
+raft message read --target "#ops:5be3e1aa"
+
+## workerReachesOutsideText
+This command reaches outside #eng:#7, the only conversation you can use while it is delegated to you.
+Next: read it with raft task read "#eng:#7"; for anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerSearchText
+raft message search is not available to a Worker: it searches the whole server.
+Next: read your conversation instead: raft task read "#eng:#7"; for anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerReactUnreadText
+You can react only to messages you have read in #eng:#7. msg=a1b2c3d4 is not one of them.
+Next: if it is in #eng:#7, read it first (raft task read "#eng:#7"), then react again.
+
+## workerParentVerbText
+raft worker list is for @ada, not for a Worker.
+Next: to tell @ada something, raft worker report --kind <kind>; when you are finished, raft worker end.
+
+## workerEndedText, not known
+You have ended. End your turn now.
+
+## workerEndedText, one
+You have ended: #eng:#7 is @ada's again. End your turn now.
+
+## workerEndedText, several
+You have ended: #eng:#7, #ops:5be3e1aa and #eng:#9 are @ada's again. End your turn now.
+
+## workerMarkedClosedText
+Marked #eng:#7 closed. Now run raft worker end --done; until then, #eng:#7 stays with you.
+
+## parentChangesDelegatedText
+#eng:#7 is with w1. Changing it now would cross what w1 is doing.
+Next: see what it is doing: raft worker list "#eng:#7"; take it back to do it yourself: raft worker stop "#eng:#7"
+
+## parentChangesDelegatedText, a claim of several
+#eng:#7 is with w1. Changing it now would cross what w1 is doing.
+Nothing was claimed.
+Next: see what it is doing: raft worker list "#eng:#7"; take it back to do it yourself: raft worker stop "#eng:#7"
+
+## parentTaskCreateIntoDelegatedText
+#ops:5be3e1aa is with w1, and a new task from a message there would post into it.
+Next: tell w1 instead: raft worker send "#ops:5be3e1aa"; or take it back first: raft worker stop "#ops:5be3e1aa"
+
+## workerArtifactTitleText
+A Worker names an artifact by its id or link, not its title: pass its id or link.
+Next: copy it from the message in #eng:#7 that shows it (raft task read "#eng:#7").
+
+## workerArtifactUnseenText
+You can open only artifacts shown to you in #eng:#7, or ones you pushed. pt_abc is not one of them.
+Next: if you need it, ask @ada: raft worker report --kind needs_parent, saying which artifact and why.
+
+## workerAttachmentUnseenText
+You can download only attachments of messages you have read in #eng:#7. ab12cd34 is not one of them.
+Next: if its message is in #eng:#7, read it first (raft task read "#eng:#7"), then download again.
+
+## workerCardTypeText
+A Worker can post only question cards (question:...), not poll:ask.
+Next: if this needs another card, ask @ada: raft worker report --kind needs_parent.
+
+## workerCardTypeText, no type
+A Worker can post only question cards (question:...).
+Next: if this needs another card, ask @ada: raft worker report --kind needs_parent.
+
+## workerCardNotOwnText, a list
+A Worker lists only the cards in #eng:#7.
+Next: raft action list --target "#eng:#7"
+
+## workerCardNotOwnText, a card
+You can view or withdraw only cards you posted. msg=a1b2c3d4 is not one of them.
+Next: raft action list --target "#eng:#7"
+
+## workerReachesOutsideHeldText, holding none
+You hold no conversation yet, and this command needs one.
+You can still post in #announce and dm:@bob (from --also).
+Next: wait for @ada to hand you one (it arrives as a message), or ask now: raft worker report --kind needs_parent.
+
+## workerOutOfScopeReadHeldText, holding none
+You hold no conversation yet, so you can't read #ops.
+You can still post in #announce and dm:@bob (from --also).
+Next: if someone here asked you for something there, raft worker report --kind out_of_scope, quoting them; if you need what is there for your own work, raft worker report --kind needs_parent.
+
+## workerOutOfScopePostHeldText, holding none
+You hold no conversation yet, so you can't post in #ops.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerOutOfScopePostHeldText, holding none, with --also
+You can post only in #announce, dm:@bob, from --also. #ops is outside them.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerSearchHeldText, holding none
+raft message search is not available to a Worker: it searches the whole server.
+Next: if you need something found, ask @ada: raft worker report --kind needs_parent.
+
+## workerArtifactTitleHeldText, holding none
+A Worker names an artifact by its id or link, not its title: pass its id or link.
+Next: pass the id or link of one you pushed; for another, ask @ada: raft worker report --kind needs_parent.
+
+## workerArtifactUnseenHeldText, holding none
+You hold no conversation yet: you can open only artifacts you pushed. pt_abc is not one of them.
+Next: if you need it, ask @ada: raft worker report --kind needs_parent, saying which artifact and why.
+
+## workerAttachmentUnseenHeldText, holding none
+You hold no conversation yet, so you can't download ab12cd34.
+Next: if you need it, ask @ada: raft worker report --kind needs_parent, saying which attachment and why.
+
+## workerReactUnreadHeldText, holding none
+You hold no conversation yet, so you can't react to msg=a1b2c3d4.
+Next: if you need to react there, ask @ada: raft worker report --kind needs_parent.
+
+## workerCardNotOwnHeldText, a list, holding none
+You hold no conversation yet, so there are no cards you can list.
+Next: for a card elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerCardNotOwnHeldText, a card, holding none
+You can view or withdraw only cards you posted. msg=a1b2c3d4 is not one of them.
+Next: for a card elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerMarkedHeldText, done, holding none
+Marked #eng:#7 done. Now run raft worker end --done; until then, #eng:#7 stays with you.
+
+## workerReachesOutsideHeldText, holding one
+This command reaches outside #eng:#7, the only conversation you can use while it is delegated to you.
+Next: read it with raft task read "#eng:#7"; for anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerOutOfScopeReadHeldText, holding one
+You can only read #eng:#7 while it is delegated to you. #ops is outside it.
+Next: if someone here asked you for something there, raft worker report --kind out_of_scope, quoting them; if you need what is there for your own work, raft worker report --kind needs_parent.
+
+## workerOutOfScopePostHeldText, holding one
+You can only post in #eng:#7 while it is delegated to you. #ops is outside it.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerOutOfScopePostHeldText, holding one, with --also
+You can post only in #eng:#7 and, from --also, in #announce, dm:@bob. #ops is outside them.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerSearchHeldText, holding one
+raft message search is not available to a Worker: it searches the whole server.
+Next: read your conversation instead: raft task read "#eng:#7"; for anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerArtifactTitleHeldText, holding one
+A Worker names an artifact by its id or link, not its title: pass its id or link.
+Next: copy it from the message in #eng:#7 that shows it (raft task read "#eng:#7").
+
+## workerArtifactUnseenHeldText, holding one
+You can open only artifacts shown to you in #eng:#7, or ones you pushed. pt_abc is not one of them.
+Next: if you need it, ask @ada: raft worker report --kind needs_parent, saying which artifact and why.
+
+## workerAttachmentUnseenHeldText, holding one
+You can download only attachments of messages you have read in #eng:#7. ab12cd34 is not one of them.
+Next: if its message is in #eng:#7, read it first (raft task read "#eng:#7"), then download again.
+
+## workerReactUnreadHeldText, holding one
+You can react only to messages you have read in #eng:#7. msg=a1b2c3d4 is not one of them.
+Next: if it is in #eng:#7, read it first (raft task read "#eng:#7"), then react again.
+
+## workerCardNotOwnHeldText, a list, holding one
+A Worker lists only the cards in #eng:#7.
+Next: raft action list --target "#eng:#7"
+
+## workerCardNotOwnHeldText, a card, holding one
+You can view or withdraw only cards you posted. msg=a1b2c3d4 is not one of them.
+Next: raft action list --target "#eng:#7"
+
+## workerMarkedHeldText, done, holding one
+Marked #eng:#7 done. Now run raft worker end --done; until then, #eng:#7 stays with you.
+
+## workerReachesOutsideHeldText, holding several
+This command reaches outside #eng:#7, #ops:5be3e1aa and #eng:#9, the conversations you can use while they are delegated to you.
+Next: read one: raft task read "#eng:#7", raft message read --target "#ops:5be3e1aa" or raft task read "#eng:#9". For anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerOutOfScopeReadHeldText, holding several
+You can only read #eng:#7, #ops:5be3e1aa and #eng:#9 while they are delegated to you. #ops is outside them.
+Next: if someone here asked you for something there, raft worker report --kind out_of_scope, quoting them; if you need what is there for your own work, raft worker report --kind needs_parent.
+
+## workerOutOfScopePostHeldText, holding several
+You can post only in #eng:#7, #ops:5be3e1aa and #eng:#9 while they are delegated to you. #ops is outside them.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerOutOfScopePostHeldText, holding several, with --also
+You can post only in #eng:#7, #ops:5be3e1aa and #eng:#9 and, from --also, in #announce, dm:@bob. #ops is outside them.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerSearchHeldText, holding several
+raft message search is not available to a Worker: it searches the whole server.
+Next: read your conversations instead: raft task read "#eng:#7", raft message read --target "#ops:5be3e1aa" or raft task read "#eng:#9". For anything elsewhere, ask @ada: raft worker report --kind needs_parent.
+
+## workerArtifactTitleHeldText, holding several
+A Worker names an artifact by its id or link, not its title: pass its id or link.
+Next: copy it from the message that shows it, in #eng:#7, #ops:5be3e1aa or #eng:#9 (raft task read "#eng:#7", raft message read --target "#ops:5be3e1aa" or raft task read "#eng:#9").
+
+## workerArtifactUnseenHeldText, holding several
+You can open only artifacts shown to you in #eng:#7, #ops:5be3e1aa or #eng:#9, or ones you pushed. pt_abc is not one of them.
+Next: if you need it, ask @ada: raft worker report --kind needs_parent, saying which artifact and why.
+
+## workerAttachmentUnseenHeldText, holding several
+You can download only attachments of messages you have read in #eng:#7, #ops:5be3e1aa or #eng:#9. ab12cd34 is not one of them.
+Next: if its message is in one of them, read it first (raft task read "#eng:#7", raft message read --target "#ops:5be3e1aa" or raft task read "#eng:#9"), then download again.
+
+## workerReactUnreadHeldText, holding several
+You can react only to messages you have read in #eng:#7, #ops:5be3e1aa or #eng:#9. msg=a1b2c3d4 is not one of them.
+Next: if it is in one of them, read it first (raft task read "#eng:#7", raft message read --target "#ops:5be3e1aa" or raft task read "#eng:#9"), then react again.
+
+## workerCardNotOwnHeldText, a list, holding several
+A Worker lists only the cards in the conversations it holds: #eng:#7, #ops:5be3e1aa and #eng:#9.
+Next: add --target with one of them: raft action list --target "#eng:#7" or raft action list --target "#ops:5be3e1aa" or raft action list --target "#eng:#9"
+
+## workerCardNotOwnHeldText, a card, holding several
+You can view or withdraw only cards you posted. msg=a1b2c3d4 is not one of them.
+Next: list the cards you posted: raft action list --target "#eng:#7" or raft action list --target "#ops:5be3e1aa" or raft action list --target "#eng:#9"
+
+## workerMarkedHeldText, done, holding several
+Marked #eng:#7 done. You still hold #eng:#7, #ops:5be3e1aa and #eng:#9. To give back only #eng:#7: raft worker end --object "#eng:#7" --done. When all your work is finished: raft worker end --done (it hands back all of them).
+
+## workerOutOfScopePostHeldText, holding none, one --also
+You can post only in #announce, from --also. #ops is outside it.
+Next: ask @ada: raft worker report --kind needs_parent, saying what you would post in #ops and why (text on stdin).
+
+## workerMarkedHeldText, closed, holding two
+Marked #eng:#7 closed. You still hold #eng:#7 and #ops:5be3e1aa. To give back only #eng:#7: raft worker end --object "#eng:#7" --done. When all your work is finished: raft worker end --done (it hands back both).
+
+## workerNamesNoConversationText, message read, a thread held
+This command needs a conversation, and you hold 2: #eng:#7 and #ops:5be3e1aa.
+Next: add --target with one of them, e.g. --target "#ops:5be3e1aa".
+
+## workerNamesNoConversationText, message read, tasks only
+This command needs a conversation, and you hold 2: #eng:#7 and #eng:#9.
+Next: read one: raft task read "#eng:#7" or raft task read "#eng:#9".
+
+## workerNamesNoConversationText, message send, tasks only
+This command needs a conversation, and you hold 2: #eng:#7 and #eng:#9.
+Next: reply in one: raft task reply "#eng:#7" or raft task reply "#eng:#9".
+
+## workerNamesNoConversationText, attachment upload
+This command needs a conversation, and you hold 2: #eng:#7 and #eng:#9.
+Next: add --target with one of them, e.g. --target "#eng:#7".
+
+## workerNamesNoConversationText, artifact push, tasks only
+This command needs a conversation, and you hold 2: #eng:#7 and #eng:#9.
+Next: add --target with one of them, e.g. --target "#eng:#7".
+
+## parentWorkerTargetHeldText, no such Worker
+worker:w9 is a Worker's reports, not a conversation. To tell w9 something: raft worker send w9
+
+## parentWorkerTargetHeldText
+worker:w1 is a Worker's reports, not a conversation. To tell w1 something: raft worker send w1
+
+## workerAlsoNotAConversationText
+--also "nowhere" is not a conversation. Give a channel, a thread, a task or a DM: #eng, #eng:abcd1234, #eng:#7, dm:@alice.
+Next: run raft worker start again with that --also fixed.
+
+## workerAlsoHeldText
+--also #announce is delegated to w2, so only w2 can post there now.
+Next: start the Worker again without that --also, or after w2 ends.
+
+## workerAlsoGrantedText
+#announce is with w2 (post-only), and only one Worker posts in a conversation.
+Next: take it back there first: raft worker undelegate w2 "#announce"
+
+## workerAlsoTooManyText
+--also takes at most 5 conversations; you gave 6.
+Next: run raft worker start again with only the ones it must post in.
+
+## workerAlsoPostsText, nothing
+It posted nothing under --also (#announce, dm:@bob).
+
+## workerAlsoPostsText
+It posted under --also: #announce msg=a1b2c3d4, dm:@bob msg=e5f6a7b8, and 2 earlier ones not listed.
+
+## workerSourceSharedText
+w2 now has #eng:#9, a task from the same message, so it may post in your source thread #eng:aaaa1111 too. Read it before you post there: raft message read --target "#eng:aaaa1111"
+
+## workerDelegatedText, a task
+@ada handed you #eng:#7 (a task: "Plan it"). Read it first: raft task read "#eng:#7"
+It was asked in #eng:aaaa1111: you may post there too, and @ada still receives what is posted there.
+w2 has #eng:#9, a task from the same message, and may post there too.
+When you are finished with it: raft worker end --object "#eng:#7" --done (you keep any other conversation you hold; what you write with it goes only to @ada).
+Your ending note will be posted in none of them.
+You now hold more than one conversation, so updates on a PR you open arrive in none of them unless you name one: stamp pr create --conversation "#eng:#7" for this one (--conversation "" names none).
+@ada's note: start with the tests
+
+## workerDelegatedText, a thread
+@ada handed you #ops:5be3e1aa (a thread). Read it first: raft message read --target "#ops:5be3e1aa"
+When you are finished with it: raft worker end --object "#ops:5be3e1aa" --done (you keep any other conversation you hold; what you write with it goes only to @ada).
+
+## workerDelegatedPostText
+@ada lets you post in #announce too (post-only): you may send messages there; what is posted there still goes to @ada, not to you.
+@ada's note: only the summary
+
+## workerUndelegatedText
+#eng:#7 is @ada's again; don't post there. What you had not handled there went back to @ada.
+
+## workerDelegateHeldText, the conversation itself
+#eng:#7 is with w2.
+Next: take it back there first: raft worker undelegate w2 "#eng:#7"
+
+## workerDelegateHeldText, a part of it
+#eng:aaaa1111 is part of #eng:#7, which is with w2.
+Next: take it back there first: raft worker undelegate w2 "#eng:#7"
+
+## workerDelegatePostedByText
+#announce is with w2 (post-only), and only one Worker posts in a conversation.
+Next: take it back there first: raft worker undelegate w2 "#announce"
+
+## workerDelegateOwnPostText
+w1 may already post in #announce (post-only).
+Next: to hand it over in full, take that back first: raft worker undelegate w1 "#announce", then delegate it again.
+
+## workerDelegatePostHeldText
+#eng:#7 is with w2, and only one Worker posts in a conversation.
+Next: take it back there first: raft worker undelegate w2 "#eng:#7"
+
+## workerDelegatePostNotAConversationText
+--post-only "nowhere" is not a conversation. Give a channel, a thread, a task or a DM: #eng, #eng:abcd1234, #eng:#7, dm:@alice.
+
+## workerDelegateLimitText, full
+w1 holds 8 conversations already, the most a Worker can hold.
+Next: take one back first (raft worker undelegate w1 "<conversation>"), or start another Worker for this one.
+
+## workerDelegateLimitText, post-only
+w1 holds 5 post-only conversations already, the most a Worker can hold.
+Next: take one back first (raft worker undelegate w1 "<conversation>"), or start another Worker for this one.
+
+## workerStopHoldsSeveralText
+w1 holds 2 conversations: #eng:#7 and #ops:5be3e1aa.
+Next: to take back only #eng:#7: raft worker undelegate w1 "#eng:#7"; to end w1 and take back all of them: raft worker stop w1
+
+## workerEndObjectNotHeldText
+You don't hold #eng:#9.
+Next: give back one you hold (#eng:#7 and #ops:5be3e1aa): raft worker end --object "#eng:#7" --done; or all of them: raft worker end --done.
+
+## workerEndObjectNotHeldText, holding none
+You don't hold #eng:#9.
+Next: you hold no conversation; when your work is finished: raft worker end --done.
+
+## workerGaveBackItem, done
+head: w1 gave back #eng:#7: done. It keeps working on #ops:5be3e1aa.
+quote: merged
+tail: #eng:#7 is yours again; 2 messages it had not handled come to you next, as messages.
+
+## workerGaveBackItem, waiting, keeping none
+head: w1 gave back #eng:#7: waiting for @alice. w1 holds no conversation now and keeps running until it ends.
+quote: asked alice
+tail: #eng:#7 is yours again. When @alice answers, it comes to you with this note.
+
+## workerServerTookBackItem
+head: #eng:#7 was taken back from w1: this Raft server allows a Worker one conversation until it is upgraded. w1 keeps working on #ops:5be3e1aa.
+quote: 
+tail: #eng:#7 is yours again; 1 message it had not handled comes to you next, as a message.
+
+## workerServerTookBackItem, keeping none
+head: #eng:#7 was taken back from w1: this Raft server allows a Worker one conversation until it is upgraded. w1 holds no conversation now and keeps running until it ends.
+quote: 
+tail: #eng:#7 is yours again.
+
+## workerSelfEndWithoutConversationItem, done
+head: w1 ended: done. It held no conversation, so none comes back to you.
+quote: nothing left
+tail: 
+
+## workerSelfEndWithoutConversationItem, waiting_on
+head: w1 ended: waiting for @alice. It held no conversation, so none comes back to you.
+quote: nothing left
+tail: 
+
+## workerSelfEndWithoutConversationItem, stopped_by
+head: w1 ended: @alice told it to stop. It held no conversation, so none comes back to you.
+quote: nothing left
+tail: 
+
+## workerSelfEndWithoutConversationItem, stopped_by_person
+head: w1 was stopped in Raft by @alice. It held no conversation, so none comes back to you.
+quote: nothing left
+tail: 
+
+## workerLastHoldingRefusal, daemon, to the parent
+Raft on this Computer does not support a Worker that holds no conversation, and #eng:#7 is the only one w1 holds.
+Next: to take it back on this server, end w1: raft worker stop w1. An upgrade of Raft on this Computer, by its owner, lifts this limit.
+
+## workerLastHoldingRefusal, daemon, to the worker
+Raft on this Computer does not support a Worker that holds no conversation, and #eng:#7 is the only one you hold.
+Next: keep it until your work there is finished, then: raft worker end --done (it hands #eng:#7 back).
+
+## workerLastHoldingRefusal, server, to the parent
+This Raft server does not support a Worker that holds no conversation, and #eng:#7 is the only one w1 holds.
+Next: to take it back on this server, end w1: raft worker stop w1. An upgrade of the Raft server, by its admin, lifts this limit.
+
+## workerLastHoldingRefusal, server, to the worker
+This Raft server does not support a Worker that holds no conversation, and #eng:#7 is the only one you hold.
+Next: keep it until your work there is finished, then: raft worker end --done (it hands #eng:#7 back).
+
+## workerLastHoldingRefusal, both, to the parent
+Neither Raft on this Computer nor this Raft server supports a Worker that holds no conversation, and #eng:#7 is the only one w1 holds.
+Next: to take it back on this server, end w1: raft worker stop w1. Upgrades of Raft on this Computer, by its owner, and of the Raft server, by its admin, lift this limit.
+
+## workerLastHoldingRefusal, both, to the worker
+Neither Raft on this Computer nor this Raft server supports a Worker that holds no conversation, and #eng:#7 is the only one you hold.
+Next: keep it until your work there is finished, then: raft worker end --done (it hands #eng:#7 back).
+"
+`;

@@ -270,7 +270,8 @@ test("a third-party app event delivered twice shows the same msg=, exactly the f
     const renders = [event, structuredClone(event), noMessageId].map((delivery) => formatAgentMessages([delivery], style));
     for (const text of renders) {
       const header = /^\[target=agent-event:(\S+) msg=(\S+) /.exec(text);
-      const body = /^event_id: (\S+)$/m.exec(text);
+      // The event's later lines stand behind the body prefix (the column-0 rule, #wg-ax:#81).
+      const body = /^ {2}│ event_id: (\S+)$/m.exec(text);
       assert.ok(header && body, `${style}: header and event_id line`);
       if (!header || !body) return;
       assert.equal(body[1], eventId);

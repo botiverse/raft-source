@@ -20,6 +20,8 @@ import {
   machines,
   managedMcpAssignments,
   managedMcpCredentials,
+  managedMcpPersonalGrants,
+  managedMcpServers,
   newsletterAudienceContacts,
   notificationOutbox,
   objectInboxStates,
@@ -38,6 +40,8 @@ import {
   userNotificationSettings,
   userRetirementReceipts,
   userSaved,
+  userVoiceDictationSettings,
+  userVoiceDictationTerms,
   users,
 } from "../db/schema";
 import {
@@ -53,6 +57,7 @@ import { createAgent } from "../services/agentService";
 import { handleKeyColumns, isPersonHandleConfusable } from "../services/principalHandleService";
 import { deleteStoredUserAvatarIfUnused, isUserAvatarHashStillShown } from "../services/avatarService";
 import { agentHandedOverNoticeText } from "../services/agentActionRequiredNoticeService";
+import { agentPageOf } from "../test/agentPageToken";
 import { __setEmailDeliveryObserverForTests, type EmailDelivery } from "../services/emailService";
 import { listMessages } from "../services/messageService";
 import { decryptManagedMcpSecret, encryptManagedMcpSecret } from "../services/managedMcpCredentialService";
@@ -62,6 +67,7 @@ import { addMember } from "../services/serverService";
 import { createUser } from "../services/userService";
 import { signInForTest, signInThroughSecondStepForTest } from "../test/integration/credentials";
 import * as tracing from "../tracing/semanticTrace";
+import * as replicaRouter from "../replicaRouter";
 import { enrollSecondFactor, useTotpSecretKey } from "../test/integration/secondFactor";
 
 // Account deletion cleanup, PR 2 (design "删除账号：服务端设计 v2" §7, §7.1):
@@ -348,11 +354,24 @@ test("the person's agents go to the server's owner, stopped (unbound from the pe
   await db.update(agents).set({ machineId: colleagueMachine!.id }).where(eq(agents.id, onColleagueComputer.id));
   const emails = captureEmails();
   const handedOver: Array<{ agentId: string; deletedName: string; machineCleared: boolean }> = [];
+  // #proj-deploy:#47: the revoked runner keys' auth cache entries end once the retirement has committed.
+  const revocations: Array<{ agentId: string; machineId: string | null }> = [];
+  const broadcast = vi.spyOn(replicaRouter, "broadcastAgentCredentialRevocation").mockImplementation(async (agentId) => {
+    const [agent] = await db.select({ machineId: agents.machineId }).from(agents).where(eq(agents.id, agentId));
+    revocations.push({ agentId, machineId: agent?.machineId ?? null });
+  });
   try {
     await runAccountDeletionCleanup({ deps: { ...externalCalls().deps, noticeAgentHandedOver: async (notice, deletedName) => { handedOver.push({ agentId: notice.agentId, deletedName, machineCleared: notice.machineCleared }); } } });
   } finally {
+    broadcast.mockRestore();
     emails.stop();
   }
+  // Read outside the transaction, so the unbinding was committed; the agent still on someone else's Computer kept its keys.
+  assert.deepEqual(
+    revocations.filter((r) => r.agentId !== assistant.id),
+    [{ agentId: onTheirComputer.id, machineId: null }],
+  );
+  assert.ok(revocations.some((r) => r.agentId === assistant.id), "the archived assistant's too");
   const row = async (id: string) => (await db.select().from(agents).where(eq(agents.id, id)))[0]!;
 
   for (const id of [onTheirComputer.id, onColleagueComputer.id]) {
@@ -387,6 +406,38 @@ test("the person's agents go to the server's owner, stopped (unbound from the pe
   assert.equal(notices.length, 1, "one email to the new owner for both agents");
   assert.match(notices[0]!.text ?? "", /made-by-them/);
   assert.match(notices[0]!.text ?? "", /did not come along/);
+});
+
+test("#wg-apps-ux:#49 item 4: an agent handed over to a new owner loses the member accounts lent to it; the new owner's own stays", async ({ seed }) => {
+  const human = await seed.human();
+  const colleague = await seed.human();
+  const lender = await seed.human();
+  const server = await seed.server({ owner: colleague, members: [human, lender] });
+  const db = getDb();
+  const theirs = await createAgent(server.id, "lent-to-them", { runtime: "external", creatorType: "user", creatorId: human.id });
+  const [app] = await db.insert(managedMcpServers).values({ serverId: server.id, name: "Docs", endpointUrl: "https://docs-handover.example.test/mcp", authMode: "oauth", serverVouchedAt: new Date() }).returning();
+  const personal = async (ownerUserId: string) => (await db.insert(managedMcpCredentials).values({
+    serverId: server.id, mcpServerId: app!.id, isServerDefault: false, name: "Own", authKind: "oauth", authStatus: "ready", ownerKind: "personal", ownerUserId,
+  }).returning())[0]!;
+  const lent = await personal(lender.id);
+  await db.insert(managedMcpPersonalGrants).values({ serverId: server.id, agentId: theirs.id, mcpServerId: app!.id, connectionId: lent.id, grantedByUserId: lender.id });
+  await dueRequest(human);
+  await runAccountDeletionCleanup({ deps: { ...externalCalls().deps, noticeAgentHandedOver: async () => {} } });
+  const [agent] = await db.select().from(agents).where(eq(agents.id, theirs.id));
+  assert.equal(agent!.creatorId, colleague.id, "handed over");
+  assert.deepEqual(await db.select().from(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.agentId, theirs.id)), [], "the lent account no longer reaches the new owner's agent");
+  // Audited as a take-back by the system (Tenny, #wg-apps-ux:#49), never with the account's label.
+  const audited = await db.select().from(integrationAuditEvents)
+    .where(and(eq(integrationAuditEvents.serverId, server.id), eq(integrationAuditEvents.eventType, "mcp_connection.agents_changed")));
+  assert.equal(audited.length, 1);
+  assert.equal(audited[0]!.actorType, "system");
+  assert.equal(audited[0]!.targetId, lent.id);
+  assert.deepEqual((audited[0]!.metadata as Record<string, unknown>).removed, [theirs.id]);
+  assert.equal((audited[0]!.metadata as Record<string, unknown>).via, "owner_changed");
+  // The new owner's own account given to it afterwards is theirs to give.
+  const owners = await personal(colleague.id);
+  await db.insert(managedMcpPersonalGrants).values({ serverId: server.id, agentId: theirs.id, mcpServerId: app!.id, connectionId: owners.id, grantedByUserId: colleague.id });
+  assert.equal((await db.select().from(managedMcpPersonalGrants).where(eq(managedMcpPersonalGrants.agentId, theirs.id))).length, 1);
 });
 
 test("a shared server the person paid for: its new owner checks billing even after cancellation was requested", async ({ seed }) => {
@@ -460,6 +511,8 @@ async function seedPersonalRows(human: Human, server: { id: string }, channel: {
   await db.insert(objectInboxStates).values({ userId: human.id, objectKind: "test", objectId: randomUUID(), serverId: server.id, homeKind: "server", lastEventId: randomUUID(), lastEventSeq: 1, lastEventAt: now });
   await db.insert(pushSubscriptions).values({ userId: human.id, endpoint: `https://push.test/${randomUUID()}`, p256dh: "k", auth: "a" });
   await db.insert(userNotificationSettings).values({ userId: human.id });
+  await db.insert(userVoiceDictationSettings).values({ userId: human.id, enabled: true, autoLearnEnabled: true });
+  await db.insert(userVoiceDictationTerms).values({ userId: human.id, term: "ScopeDB", normalizedTerm: "scopedb", source: "manual" });
   await db.insert(userChannelReadCursors).values({ userId: human.id, channelId: channel.id, lastReadSeq: 1 });
   await db.insert(userSaved).values({ userId: human.id, messageId: message.id, serverId: server.id });
   await db.insert(newsletterAudienceContacts).values({ userId: human.id, email: human.email, audienceId: "aud", resendContactId: `contact-${human.id}` });
@@ -504,7 +557,7 @@ test("every table the classification deletes from is emptied for the person and 
   await seedPersonalRows(other, server, channel, message);
   const seeded = await personalRowCounts(human.id);
   // At least the big tables, sessions, two-step verification, notifications and the external ones.
-  for (const key of ["inbox_notification_facts", "thread_follows", "object_inbox_states", "notification_outbox.receiver_id", "sessions.user_id", "session_families.user_id", "user_totp.user_id", "user_backup_codes.user_id", "push_subscriptions.user_id", "user_notification_settings.user_id", "user_channel_read_cursors.user_id", "user_saved.user_id", "newsletter_audience_contacts.user_id", "paid_lifecycle_journeys.user_id", "onboarding_email_journeys.user_id", "appsumo_redemption_claims.user_id", "user_analytics_ids.user_id", "agent_context_view_grants.granter_user_id"]) {
+  for (const key of ["inbox_notification_facts", "thread_follows", "object_inbox_states", "notification_outbox.receiver_id", "sessions.user_id", "session_families.user_id", "user_totp.user_id", "user_backup_codes.user_id", "push_subscriptions.user_id", "user_notification_settings.user_id", "user_voice_dictation_settings.user_id", "user_voice_dictation_terms.user_id", "user_channel_read_cursors.user_id", "user_saved.user_id", "newsletter_audience_contacts.user_id", "paid_lifecycle_journeys.user_id", "onboarding_email_journeys.user_id", "appsumo_redemption_claims.user_id", "user_analytics_ids.user_id", "agent_context_view_grants.granter_user_id"]) {
     assert.ok(seeded[key]! > 0, `seeded ${key}`);
   }
   const otherBefore = await personalRowCounts(other.id);
@@ -694,7 +747,20 @@ test("the person's Computer is deleted by the cleanup; another member's agent on
   await db.update(agents).set({ machineId: laptop!.id, status: "active" }).where(eq(agents.id, theirs.id));
   const told: unknown[] = [];
   const { deps } = externalCalls();
-  await runAccountDeletionCleanup({ deps: { ...deps, noticeDetachedComputer: async (computer, agentIds) => { told.push({ computer, agentIds }); } } });
+  // #proj-deploy:#47: the unbound agent's revoked runner keys leave the auth cache once the deletion has committed.
+  const revocations: Array<{ agentId: string; machineId: string | null; computerLeft: number }> = [];
+  const broadcast = vi.spyOn(replicaRouter, "broadcastAgentCredentialRevocation").mockImplementation(async (agentId) => {
+    const [agent] = await db.select({ machineId: agents.machineId }).from(agents).where(eq(agents.id, agentId));
+    const left = await db.select({ id: machines.id }).from(machines).where(eq(machines.id, laptop!.id));
+    revocations.push({ agentId, machineId: agent?.machineId ?? null, computerLeft: left.length });
+  });
+  try {
+    await runAccountDeletionCleanup({ deps: { ...deps, noticeDetachedComputer: async (computer, agentIds) => { told.push({ computer, agentIds }); } } });
+  } finally {
+    broadcast.mockRestore();
+  }
+  // Read outside the transaction: the unbind and the Computer's deletion were committed first.
+  assert.deepEqual(revocations.filter((r) => r.agentId === theirs.id), [{ agentId: theirs.id, machineId: null, computerLeft: 0 }]);
 
   assert.deepEqual(await db.select({ id: machines.id }).from(machines).where(eq(machines.id, laptop!.id)), [], "the Computer is deleted");
   assert.deepEqual(told, [{ computer: { machineId: laptop!.id, serverId: server.id, computerName: "laptop" }, agentIds: [theirs.id] }]);
@@ -729,12 +795,12 @@ test("Computers the person owned but someone else connected become Public, on ev
 });
 
 test("the handover notice says the agent is stopped and, when it ran on the deleted person's computer, that it needs another one", () => {
-  const onTheirs = agentHandedOverNoticeText({ agentName: "helper", deletedName: "Sam", machineCleared: true, hosted: false, agentUrl: "https://app.example/s/x/agent/1" });
+  const onTheirs = agentHandedOverNoticeText({ agentName: "helper", deletedName: "Sam", machineCleared: true, hosted: false, agentPage: agentPageOf("https://app.example/s/x/agent/1") }).content;
   assert.match(onTheirs, /@helper is yours now: Sam deleted their account/);
   assert.match(onTheirs, /stopped and won't run until you start it/);
   assert.match(onTheirs, /choose one of your computers when you start it\. Files it kept on that computer did not come along/);
   assert.match(onTheirs, /Agent page: https:\/\/app\.example\/s\/x\/agent\/1/);
-  assert.doesNotMatch(agentHandedOverNoticeText({ agentName: "helper", deletedName: "Sam", machineCleared: false, hosted: false, agentUrl: null }), /computer/);
+  assert.doesNotMatch(agentHandedOverNoticeText({ agentName: "helper", deletedName: "Sam", machineCleared: false, hosted: false, agentPage: null }).content, /computer/);
 });
 
 test("the cleanup revokes a Computer the person attached on someone else's machine that is still live, audited as leaving; another member's stays", async ({ seed }) => {

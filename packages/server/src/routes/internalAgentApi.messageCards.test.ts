@@ -393,8 +393,9 @@ test("agents read card=r1 in the header of deliveries and reads, never in the bo
   const [line] = projectRaftMessages(history.messages.map((message) => ({ ...message, channel_type: "channel", channel_name: fixture.channelName })))
     .filter((message) => message.id === sent.body.messageId);
   assert.ok(line);
-  assert.match(line.text, /^\[target=#builds msg=[0-9a-f]{8} time=\S+ \S+ type=agent card=r1\] @handsbot: Raft App 1\.19\.0 \(11900001\)\n  │ \n  │ \[In review\]/i);
+  assert.match(line.text, /^\[target=#builds msg=[0-9a-f]{8} time=\S+ \S+ type=agent card=r1 frames=1\] @handsbot: Raft App 1\.19\.0 \(11900001\)\n  │ \n  │ \[In review\]/i);
   assert.equal(line.text.includes("\ncard:"), false, "a body that already is the card's text is not repeated");
+  assert.equal(line.text.includes("\n[raft card"), false, "nor as a frame under it");
   assert.equal(line.content.includes("card="), false);
 
   // A card sent before this rendering (its fallback the old " · " form) reads the same text: generated when served.
@@ -403,7 +404,7 @@ test("agents read card=r1 in the header of deliveries and reads, never in the bo
   const reread = (await readHistory(app.baseUrl, fixture)).messages.find((message) => message.id === sent.body.messageId)!;
   assert.equal(reread.message_card?.text, cardText);
   const [olderLine] = projectRaftMessages([{ ...reread, channel_type: "channel", channel_name: fixture.channelName }]);
-  assert.ok(olderLine!.text.endsWith(`· In review\ncard:\n  │ Raft App 1.19.0 (11900001)\n  │ \n  │ [In review]\n  │ \n  │ [Open](https://appstoreconnect.apple.com/apps/1)`), olderLine!.text);
+  assert.ok(olderLine!.text.endsWith(`· In review\n[raft card revision=1]\n│ Raft App 1.19.0 (11900001)\n│\n│ [In review]\n│\n│ [Open](https://appstoreconnect.apple.com/apps/1)`), olderLine!.text);
 
   // An ordinary message carries no marker.
   const plain = await sendV2(app.baseUrl, fixture, { target: `#${fixture.channelName}`, content: "just text" });

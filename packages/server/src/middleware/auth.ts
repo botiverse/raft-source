@@ -1,7 +1,10 @@
+import { isHistoryReplicaRequest } from "../db/ambientTransaction";
+import { primaryAvailabilityEnforced, isPrimaryUnavailableError } from "../db/primaryAvailability";
+import { refuseIfPrimaryUnavailable } from "../routes/errorResponse";
 import type { Request, Response, NextFunction } from "express";
-import { NOT_A_PERSONS_OWN_SESSION, runWithPersonSession } from "../lib/personSessionContext";
+import { runWithPersonSession } from "../lib/personSessionContext";
 import jwt from "jsonwebtoken";
-import { ASSISTANT_OWNER_SSO_REQUIRED_BODY, assistantOwnerPassesSso, checkAccountSso, SSO_REQUIRED_CODE, SSO_REQUIRED_TEXT, type SsoSessionFacts } from "../services/sso/ssoEnforcement";
+import { checkAccountSso, SSO_REQUIRED_CODE, SSO_REQUIRED_TEXT, type SsoSessionFacts } from "../services/sso/ssoEnforcement";
 import { eq, and, isNull, ne } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
@@ -17,7 +20,7 @@ import { isPilotServer } from "../raftbench/contract";
 import { resolveProviderConfig } from "../services/agentRuntimeProviderService";
 import { UUID_RE } from "../lib/messageId";
 import { users, serverMembers, servers, sessionFamilies, agents, appBotBindings, oauthClientInstalls, raftbenchServiceAgents, agentRuntimeProvisions, accountDeletionRequests, type AgentCredentialIssuedVia, type SessionScope, type RequestSessionScope } from "../db/schema";
-import { ASSISTANT_ROUTE_NOT_ALLOWED_BODY, isAssistantAgentApiRequestAllowed } from "../services/assistantRouteAllowlist";
+import { ASSISTANT_REMOVED_BODY } from "../lib/assistantRemoved";
 import { findMachineByApiKey, getMachine } from "../services/machineService";
 import { legacyMachineKeyStanding } from "../lib/legacyMachineKeyStanding";
 import { computerVersionFloor } from "../services/computerVersionFloorService";
@@ -32,6 +35,14 @@ import {
 import { refusalBody, refuse } from "../lib/refusal";
 import { readAgentCredentialRefusalGuard, recordAgentCredentialRefusal, type AgentCredentialRefusal } from "../services/agentCredentialRefusalGuard";
 import { recordAgentApiSeen } from "../services/externalAgentPresence";
+import {
+  agentCredentialAuthCache,
+  isAgentCredentialAuthCacheEnabled,
+  type AgentCredentialAuthCache,
+  type AgentCredentialAuthCacheRead,
+  type CachedAgentCredentialAuth,
+} from "../services/agentCredentialAuthCache";
+import { agentCredentialAuthCacheTotal } from "../metrics";
 import { addTraceEvent, createTraceDbQueryTracer, runWithTraceAttrs, traceMiddlewarePhase } from "../tracing/semanticTrace";
 import { agentIdHashAttrs, serverIdHashAttrs, traceMachineIdHash } from "../tracing/traceIdentity";
 import {
@@ -57,13 +68,8 @@ declare global {
     interface Request {
       userId?: string;
       sessionFamilyId?: string;
-      /**
-       * Set by requireAuth: `device` for a device login's session (DEVICE_SESSION_ROUTES only);
-       * `assistant_as_owner` when a personal assistant acts as its owner (middleware/assistantAsOwner.ts).
-       */
+      /** Set by requireAuth: `device` for a device login's session (DEVICE_SESSION_ROUTES only). */
       sessionScope?: RequestSessionScope;
-      /** Set only with sessionScope `assistant_as_owner`: the assistant acting as `userId`, and the table entry. */
-      viaAssistant?: { agentId: string; serverId: string; actionKey: string };
       /** What the session family says about SSO (RFC 083 §6.2); set by requireAuth. */
       ssoSession?: SsoSessionFacts;
       /**
@@ -109,10 +115,6 @@ declare global {
        */
       noSessionAgentRequest?: boolean;
       raftbenchServiceAgent?: boolean;
-      // RFC 075 v4: set when the credential's agent is someone's personal
-      // assistant (the owner's user id). Its credential reaches only the
-      // assistant route allowlist (services/assistantRouteAllowlist.ts).
-      actingAgentAssistantOwnerUserId?: string;
       // True when the credential's bound agent runs on the `external` runtime
       // (no daemon). Drives the `agent:seen` presence push.
       actingAgentIsExternal?: boolean;
@@ -370,7 +372,7 @@ export async function verifyLiveSessionFamilyWithAccount(
     .limit(1));
   if (!row || row.retiredAt) return null;
   // Same row read, so this request's spans export the user as trace_user_id.
-  rememberTraceUserId(row.id, row.traceUserId);
+  if (!isHistoryReplicaRequest()) rememberTraceUserId(row.id, row.traceUserId);
   // A retired family (a device session a Computer ended for its own key,
   // POST /api/computer/retire-session) is as unusable as a revoked one.
   if (!row.familyId || !row.familyScope || row.familyRevokedAt || row.familyRetiredAt) return null;
@@ -382,7 +384,7 @@ export async function verifyLiveSessionFamilyWithAccount(
   if (scope !== "full" && options.deviceSession !== "allow") return null;
   if (row.accountDeletionScheduledFor && options.accountDeletionPending !== "allow") return null;
   const sso = { connectionId: row.familySsoConnectionId, authenticatedAt: row.familySsoAuthenticatedAt };
-  const ssoCheck = await checkAccountSso({ userId: row.id, email: row.email, facts: sso, fresh: options.ssoFresh }, db);
+  const ssoCheck = await checkAccountSso({ userId: row.id, email: row.email, facts: sso, fresh: isHistoryReplicaRequest() || options.ssoFresh }, db);
   return {
     scope,
     issuedClientPlatform: row.familyIssuedClientPlatform,
@@ -443,11 +445,12 @@ export async function verifyActiveAccessTokenWithAccount(
       live.scope,
       live.issuedClientPlatform,
       live.account.userId,
+      isHistoryReplicaRequest() ? { executor: getDb() } : undefined,
     ))
   ) {
     return null;
   }
-  if (live.scope === "full" && !live.ssoRequiredBy) {
+  if (!isHistoryReplicaRequest() && live.scope === "full" && !live.ssoRequiredBy) {
     // Best-effort throttled activity stamp (#proj-desktop:#54): keeps
     // `session_families.last_active_at` accurate at 15m granularity without
     // depending on refresh frequency.
@@ -530,7 +533,7 @@ function isAttachmentDownloadRequestForAttachment(req: Request, attachmentId: st
 /**
  * What a device login's session may call: the routes Raft Computer
  * (`raft-computer login` / attach / adopt / start-stop / doctor) and the raft
- * CLI (`raft agent login wait`, `raft agent list`) use it for, and nothing
+ * CLI before agent_key grants (`raft agent list`, `raft agent login`) used it for, and nothing
  * else — not sockets, not another device code's approval, not the web app.
  * Matched on the request's own path (Express routes are case-insensitive).
  */
@@ -638,14 +641,14 @@ export function requireAuth(req: Request, res: Response, untracedNext: NextFunct
     return;
   }
 
-  // A personal assistant acting as its owner on one of the owner's own routes
-  // (services/assistantOwnerActions.ts); refused there for anything else.
+  if (!isHistoryReplicaRequest() && refuseIfPrimaryUnavailable(res)) return;
+  // An agent's key is no person's token. A removed personal assistant's key (old
+  // clients used it here to act as its owner) is told it was removed.
   if (isAgentApiKey(authHeader.slice(7))) {
-    void import("./assistantAsOwner")
-      .then(({ authenticateAssistantAsOwner }) => authenticateAssistantAsOwner(req, res,
-        // Never the owner's own session, even inside one (#wg-rbac:#133).
-        (err?: unknown) => runWithPersonSession(NOT_A_PERSONS_OWN_SESSION, () => next(err)), authHeader.slice(7)))
-      .catch(next);
+    void isRemovedAssistantAgentKey(authHeader.slice(7)).then((removed) => {
+      if (removed) refuse(res, 403, { ...ASSISTANT_REMOVED_BODY });
+      else respondInvalidOrExpiredToken(res);
+    }).catch(next);
     return;
   }
 
@@ -690,6 +693,7 @@ export function requireRetirementAuth(req: Request, res: Response, next: NextFun
   } catch { respondInvalidOrExpiredToken(res); return; }
   // Every access token has a family (design v8 §5); one without is refused like elsewhere.
   if (payload.type !== "access" || !payload.familyId) { respondInvalidOrExpiredToken(res); return; }
+  if (refuseIfPrimaryUnavailable(res)) return;
   // Retirement skips the live-revocation check so a just-revoked family can
   // still fetch its idempotent receipt. Keep this window capped at 15 minutes
   // by `iat` regardless of any longer full-session access token TTL.
@@ -857,6 +861,7 @@ export async function requireFlexAuth(req: Request, res: Response, next: NextFun
       return;
     }
 
+    if (refuseIfPrimaryUnavailable(res)) return;
     const verified = await verifyActiveAccessTokenWithAccount(token);
     if (verified?.ssoRequiredBy) { respondSsoRequired(res, verified.ssoRequiredBy); return; }
     if (verified) {
@@ -893,6 +898,7 @@ export async function requireFlexAuth(req: Request, res: Response, next: NextFun
         && UUID_RE.test(payload.serverId)
         && isAttachmentDownloadRequestForAttachment(req, payload.attachmentId)
       ) {
+        if (refuseIfPrimaryUnavailable(res)) return;
         const verified = await verifyLiveSessionFamilyWithAccount(payload.sub, payload.familyId);
         if (verified?.ssoRequiredBy) { respondSsoRequired(res, verified.ssoRequiredBy); return; }
         if (verified) {
@@ -907,7 +913,8 @@ export async function requireFlexAuth(req: Request, res: Response, next: NextFun
           return;
         }
       }
-    } catch {
+    } catch (error) {
+      if (primaryAvailabilityEnforced() && isPrimaryUnavailableError(error)) return next(error);
       // fall through
     }
   }
@@ -1143,6 +1150,7 @@ export async function requireMachineAuth(req: Request, res: Response, next: Next
     return;
   }
 
+  if (refuseIfPrimaryUnavailable(res)) return;
   const apiKey = authHeader.slice(7);
 
   // Check if this is a machine API key (sk_machine_ or legacy sk_daemon_ prefix)
@@ -1284,9 +1292,17 @@ export async function requireMachineAuth(req: Request, res: Response, next: Next
 export const AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE = "agent_credential_refusals_limited";
 
 /**
- * A revoked or unknown key's 401. The sentence stays the one older clients
- * know; the code tells a client to stop retrying this key: only
- * `agent_credential_expired` is renewed.
+ * What a refusal of a dead agent key tells its reader to do. Old CLIs and
+ * other runtimes that don't act on the code print the sentence, and the agent's
+ * model reads it (#raft-botiverse-deployment:#431).
+ */
+// The stop ends with the fix: a restarted agent often resumes the same session
+// with a new key, and an unconditional "never again" would keep it silent.
+const STOP_USING_REFUSED_CREDENTIAL = "Stop until this agent is restarted or re-linked by its owner: until then, do not run any Raft command or call this API; retrying will not help.";
+
+/**
+ * A revoked or unknown key's 401. The code tells a client to stop retrying
+ * this key: only `agent_credential_expired` is renewed.
  */
 function refusedAgentCredential(refusal: AgentCredentialRefusal): { ok: false; status: number; body: Record<string, unknown> } {
   return {
@@ -1294,43 +1310,25 @@ function refusedAgentCredential(refusal: AgentCredentialRefusal): { ok: false; s
     status: 401,
     body: { ...refusalBody({
       code: refusal === "revoked" ? AGENT_CREDENTIAL_REVOKED_CODE : AGENT_CREDENTIAL_UNKNOWN_CODE,
-      error: "Invalid agent credential",
+      error: refusal === "revoked"
+        ? `This agent's credential was revoked. ${STOP_USING_REFUSED_CREDENTIAL}`
+        : `The server does not know this agent's credential. ${STOP_USING_REFUSED_CREDENTIAL}`,
     }) },
   };
 }
 
-async function authenticateAgentCredential(
-  req: Request,
+/**
+ * The database half of agent key auth: the credential row, its agent, its
+ * server, an App Bot's binding and the RaftBench binding. Its accepted result
+ * is what agentCredentialAuthCache.ts keeps; a refusal is never kept there.
+ */
+async function lookUpAgentCredentialAuth(
   apiKey: string,
+  refusalKeyId: string | null,
 ): Promise<
-  | { ok: true }
+  | { ok: true; value: CachedAgentCredentialAuth }
   | { ok: false; status: number; body: Record<string, unknown>; headers?: Record<string, string> }
 > {
-  // #proj-o11y:#48: a key refused as revoked or unknown is answered from the
-  // refusal guard (agentCredentialRefusalGuard.ts) for a while, without a
-  // database read. Keyed by the key's HMAC; no secret, no guard.
-  const refusalKeyId = computeAgentApiKeyHmac(apiKey)?.toString("hex") ?? null;
-  if (refusalKeyId) {
-    const guard = await readAgentCredentialRefusalGuard(refusalKeyId);
-    if (guard.kind === "blocked") {
-      addTraceEvent("agent_credential_auth.refusal_guard", { outcome: "blocked", retry_after_s: guard.retryAfterSeconds });
-      return {
-        ok: false,
-        status: 429,
-        headers: { "Retry-After": String(guard.retryAfterSeconds) },
-        body: { ...refusalBody({
-          code: AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE,
-          error: "This agent credential has been refused too many times in a row and is no longer checked for a while: stop retrying it and use a valid credential.",
-          retryAfterSeconds: guard.retryAfterSeconds,
-        }) },
-      };
-    }
-    if (guard.kind === "cached") {
-      addTraceEvent("agent_credential_auth.refusal_guard", { outcome: "cached", refusal: guard.verdict });
-      await recordAgentCredentialRefusal(refusalKeyId, guard.verdict);
-      return refusedAgentCredential(guard.verdict);
-    }
-  }
   const outcome = await authenticateAgentApiKey(apiKey);
   if (!outcome.ok) {
     // An expired key (#wg-rbac:#27) has its own code: its holder renews it
@@ -1381,6 +1379,14 @@ async function authenticateAgentCredential(
     return { ok: false, status: 401, body: { error: "Agent no longer exists" } };
   }
 
+  // Personal assistants were removed (#proj-assistant:#41): an assistant's
+  // credential is refused whole, on every route, never served as an ordinary
+  // agent's.
+  if (agentRow.assistantOwnerUserId) {
+    addTraceEvent("agent_credential_auth.assistant_removed", {});
+    return { ok: false, status: 403, body: { ...ASSISTANT_REMOVED_BODY } };
+  }
+
   // An App-minted key belongs to a managed App Bot. Once its installation is
   // gone (managed_by_app_install_id SET NULL by the cascade) the Bot is no
   // longer managed by anything, and its key must not live on as an ordinary
@@ -1420,6 +1426,90 @@ async function authenticateAgentCredential(
     }
   }
 
+  const [raftbenchBinding] = await db.select({ agentId: raftbenchServiceAgents.agentId })
+    .from(raftbenchServiceAgents).where(and(eq(raftbenchServiceAgents.serverId, credential.serverId),
+      eq(raftbenchServiceAgents.agentId, credential.agentId))).limit(1);
+  return {
+    ok: true,
+    value: {
+      credential,
+      expiresAt: outcome.expiresAt,
+      agent: {
+        runtime: agentRow.runtime,
+        managedByAppInstallId: agentRow.managedByAppInstallId,
+        assistantOwnerUserId: agentRow.assistantOwnerUserId,
+        machineId: agentRow.machineId,
+      },
+      raftbenchBound: Boolean(raftbenchBinding),
+    },
+  };
+}
+
+/** The shared cache and this key's read of it; null while the kill switch is off. Never throws. */
+async function readAgentCredentialAuthCache(keyId: string): Promise<{ cache: AgentCredentialAuthCache; read: AgentCredentialAuthCacheRead } | null> {
+  if (!await isAgentCredentialAuthCacheEnabled()) return null;
+  const cache = agentCredentialAuthCache();
+  return { cache, read: await cache.read(keyId) };
+}
+
+async function authenticateAgentCredential(
+  req: Request,
+  apiKey: string,
+): Promise<
+  | { ok: true }
+  | { ok: false; status: number; body: Record<string, unknown>; headers?: Record<string, string> }
+> {
+  // #proj-o11y:#48: a key refused as revoked or unknown is answered from the
+  // refusal guard (agentCredentialRefusalGuard.ts) for a while, without a
+  // database read. Keyed by the key's HMAC; no secret, no guard.
+  const refusalKeyId = computeAgentApiKeyHmac(apiKey)?.toString("hex") ?? null;
+  // #proj-deploy:#45: the agent auth cache is read alongside the guard (both
+  // Redis, both bounded to 50 ms), so a hit adds no round trip in sequence.
+  const [guard, cacheState] = refusalKeyId
+    ? await Promise.all([readAgentCredentialRefusalGuard(refusalKeyId), readAgentCredentialAuthCache(refusalKeyId)])
+    : [null, null];
+  if (refusalKeyId && guard) {
+    if (guard.kind === "blocked") {
+      addTraceEvent("agent_credential_auth.refusal_guard", { outcome: "blocked", retry_after_s: guard.retryAfterSeconds });
+      return {
+        ok: false,
+        status: 429,
+        headers: { "Retry-After": String(guard.retryAfterSeconds) },
+        body: { ...refusalBody({
+          code: AGENT_CREDENTIAL_REFUSALS_LIMITED_CODE,
+          error: `This agent's credential was refused too many times in a row and is not checked for a while. ${STOP_USING_REFUSED_CREDENTIAL}`,
+          retryAfterSeconds: guard.retryAfterSeconds,
+        }) },
+      };
+    }
+    if (guard.kind === "cached") {
+      addTraceEvent("agent_credential_auth.refusal_guard", { outcome: "cached", refusal: guard.verdict });
+      await recordAgentCredentialRefusal(refusalKeyId, guard.verdict);
+      return refusedAgentCredential(guard.verdict);
+    }
+  }
+  // #proj-deploy:#45: an accepted key's reads are shared by every task for
+  // up to 30 s (agentCredentialAuthCache.ts states what is trusted and the
+  // revocation bound). Everything below `resolved` runs on every request.
+  const cacheRead = cacheState?.read ?? null;
+  let resolved: CachedAgentCredentialAuth;
+  if (cacheRead?.kind === "hit") {
+    resolved = cacheRead.value;
+  } else {
+    const looked = await lookUpAgentCredentialAuth(apiKey, refusalKeyId);
+    if (!looked.ok) return looked;
+    resolved = looked.value;
+    // Best effort, not awaited: a failed fill is only a later miss.
+    if (cacheState && refusalKeyId && cacheRead) void cacheState.cache.store(refusalKeyId, resolved, cacheRead);
+  }
+  const cacheOutcome = !cacheRead ? "bypass" : cacheRead.kind === "hit" ? "hit" : "miss";
+  agentCredentialAuthCacheTotal.inc({ outcome: cacheOutcome, miss_reason: cacheRead?.kind === "miss" ? cacheRead.reason : "none" });
+  addTraceEvent("agent_credential_auth.cache", {
+    outcome: cacheOutcome,
+    ...(cacheRead?.kind === "miss" ? { miss_reason: cacheRead.reason } : {}),
+  });
+  const { credential, agent: agentRow } = resolved;
+
   req.principalKind = "agent_credential";
   req.agentCredentialId = credential.credentialId;
   req.agentCredentialScopes = credential.scopes;
@@ -1437,10 +1527,7 @@ async function authenticateAgentCredential(
   });
 
   // Bind read-only service restrictions to identity, including alternate credentials.
-  const [raftbenchBinding] = await getDb().select({ agentId: raftbenchServiceAgents.agentId })
-    .from(raftbenchServiceAgents).where(and(eq(raftbenchServiceAgents.serverId, credential.serverId),
-      eq(raftbenchServiceAgents.agentId, credential.agentId))).limit(1);
-  if (raftbenchBinding || credential.scopes.includes("raftbench")) {
+  if (resolved.raftbenchBound || credential.scopes.includes("raftbench")) {
     req.raftbenchServiceAgent = true;
     if (!isPilotServer(credential.serverId, process.env.DEPLOYMENT_ENV)) {
       return { ok: false, status: 403, body: { error: "RaftBench is unavailable on this server or deployment.", code: "raftbench_server_not_allowed", suggestedNextAction: "Use an enrolled staging server. Production is not enrolled." } };
@@ -1470,20 +1557,6 @@ async function authenticateAgentCredential(
     }
   }
 
-  if (agentRow.assistantOwnerUserId) {
-    req.actingAgentAssistantOwnerUserId = agentRow.assistantOwnerUserId;
-    if (!isAssistantAgentApiRequestAllowed(req.method, req.originalUrl.split("?")[0])) {
-      addTraceEvent("agent_credential_auth.assistant_route_refused", { method: req.method });
-      return { ok: false, status: 403, body: { ...ASSISTANT_ROUTE_NOT_ALLOWED_BODY } };
-    }
-    // It acts as its owner: only while the owner's organization lets the owner (RFC 083 §6.2).
-    const [owner] = await getDb().select({ email: users.email }).from(users).where(eq(users.id, agentRow.assistantOwnerUserId));
-    if (owner && !(await assistantOwnerPassesSso({ userId: agentRow.assistantOwnerUserId, email: owner.email })).ok) {
-      addTraceEvent("agent_credential_auth.assistant_owner_sso_required", {});
-      return { ok: false, status: 403, body: { ...ASSISTANT_OWNER_SSO_REQUIRED_BODY } };
-    }
-  }
-
   req.actingAgentIsExternal = isExternalAgentRuntime(agentRow.runtime);
 
   // Best-effort observability triple + external-agent presence — fire and
@@ -1492,6 +1565,14 @@ async function authenticateAgentCredential(
   void recordAgentApiSeen(req);
 
   return { ok: true };
+}
+
+/** Whether a live agent key belongs to a removed personal assistant (an agent with an owner link). */
+async function isRemovedAssistantAgentKey(apiKey: string): Promise<boolean> {
+  const outcome = await authenticateAgentApiKey(apiKey);
+  if (!outcome.ok) return false;
+  const [agentRow] = await getDb().select({ ownerUserId: agents.assistantOwnerUserId }).from(agents).where(eq(agents.id, outcome.credential.agentId)).limit(1);
+  return Boolean(agentRow?.ownerUserId);
 }
 
 /**
@@ -1522,6 +1603,7 @@ export async function requireAgentCredentialAuth(
     refuse(res, 401, { code: "invalid_principal", error: "Invalid authentication: agent credential required" });
     return;
   }
+  if (refuseIfPrimaryUnavailable(res)) return;
   const result = await authenticateAgentCredential(req, apiKey);
   if (!result.ok) {
     if (result.headers) res.set(result.headers);
@@ -1586,6 +1668,7 @@ export async function requireComputerAuth(
     res.status(401).json({ error: "Missing computer credential" });
     return;
   }
+  if (refuseIfPrimaryUnavailable(res)) return;
   const apiKey = authHeader.slice(7);
   if (apiKey.startsWith("sk_machine_")) {
     // Phase-1 migration alias: existing machine credentials are accepted as

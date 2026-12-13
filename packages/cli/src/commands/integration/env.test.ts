@@ -17,6 +17,7 @@ import {
   resolveIntegrationEnv,
 } from "./env";
 import { validateAgentManifestV0 } from "./manifest";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
 
 const agentContext: AgentContext = {
   agentId: "agent-123",
@@ -104,6 +105,11 @@ function commandContextForService(input: {
     }) as any,
   });
 }
+
+// No real DNS for App hosts: each answers one public address (example.com's), which the
+// manifest's address rule accepts; the faked fetch never connects to it.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 test("resolveIntegrationEnv returns per-agent HOME exports for explicit local_cli boundary", async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-integration-env-command-"));

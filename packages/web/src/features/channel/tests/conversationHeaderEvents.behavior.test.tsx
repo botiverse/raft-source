@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, test } from "vitest";
-import { AGENT_VOICE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import api from "../../../api/client";
 import { flushProductEvents, resetProductEventsForTest } from "../../../analytics/track";
 import { phoneHeadActionStorageKey } from "../../../components/layout/phoneHeadActionMemory";
@@ -19,6 +19,7 @@ import type { User } from "../../../store/authStore";
 import { useChannelSideCardStore } from "../../../store/channelSideCardStore";
 import { useChannelStore } from "../../../store/channelStore";
 import type { Channel } from "../../../store/channelStore";
+import { useMachineStore } from "../../../store/machineStore";
 import { useMessageStore } from "../../../store/messageStore";
 import { useServerStore } from "../../../store/serverStore";
 import { AGENT_LOUNGE_FLAG_KEY, MOBILE_PHONE_HEADER_ACTION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
@@ -53,6 +54,7 @@ afterEach(() => {
   useChannelStore.setState({ channels: [], dmChannels: [], channelActivity: {}, openLounge: originalOpenLounge });
   useAgentVoiceCallStore.setState({ startCall: originalStartCall });
   useAgentStore.setState({ agents: [] });
+  useMachineStore.setState({ machines: [] } as never);
   useMessageStore.setState(useMessageStore.getInitialState(), true);
   useServerStore.setState({ current: null, members: [] });
   useAuthStore.setState({ user: null, accessToken: null, refreshToken: null, initialized: false, loading: false });
@@ -185,13 +187,25 @@ test("a DM header's Search records conversation dm", async () => {
   ]);
 });
 
-/** An agent DM whose agent offers a Lounge and can be called (the Lounge and Call flags on). */
+/** An agent DM whose agent offers a Lounge and can be called (the Lounge and Codex Realtime Call flags on). */
 async function renderAgentDm() {
-  useAgentStore.setState({ agents: [{ id: "agent-1", name: "nova", displayName: "Nova", status: "active" } as Agent] });
+  useAgentStore.setState({
+    agents: [{
+      id: "agent-1",
+      name: "nova",
+      displayName: "Nova",
+      status: "active",
+      runtime: "codex",
+      machineId: "machine-1",
+      creatorType: "user",
+      creatorId: "user-1",
+    } as Agent],
+  });
+  useMachineStore.setState({ machines: [{ id: "machine-1", status: "online", codexRealtimeVoice: true }] } as never);
   useChannelStore.setState({ openLounge: () => new Promise(() => {}) } as never);
   useAgentVoiceCallStore.setState({ startCall: () => {} });
   setServerFeatureFlagForTests("server-1", AGENT_LOUNGE_FLAG_KEY, true);
-  setServerFeatureFlagForTests("server-1", AGENT_VOICE_FEATURE_FLAG_KEY, true);
+  setServerFeatureFlagForTests("server-1", CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY, true);
   await act(async () => {
     renderChat(makeChannel({ id: "dm-1", name: "dm-1", type: "dm", peerType: "agent", peerId: "agent-1", peerName: "nova" } as Partial<Channel>));
   });
@@ -491,7 +505,7 @@ test("phone head, flag on with tasks,details: a DM and a Lounge show Tasks; an a
   assert.deepEqual(await openMoreMenu(), rest);
   cleanup();
 
-  useAgentStore.setState({ agents: [{ id: "agent-1", name: "nova", displayName: "Nova", status: "active" } as Agent] });
+  useAgentStore.setState({ agents: [{ id: "agent-1", name: "nova", displayName: "Nova", status: "active", runtime: "claude" } as Agent] });
   setServerFeatureFlagForTests("server-1", AGENT_LOUNGE_FLAG_KEY, true);
   await act(async () => {
     renderChat(makeChannel({ id: "lounge-1", name: "nova-lounge", loungeAgentId: "agent-1" } as Partial<Channel>));

@@ -125,13 +125,22 @@ export const ATTACH_TOKEN_PREFIX = "dvat_";
 export const MIGRATE_TOKEN_PREFIX = "dvmt_";
 
 /**
- * The server refused the grant itself at authorize (400 `grant_invalid` /
- * `grant_kind_unsupported`): a server that has one-time grants but not this
- * kind. Nothing was started there.
+ * The server refused the grant itself at authorize (400). Nothing was started
+ * there. `grant_kind_unsupported`: a server that has one-time grants but not
+ * this kind (the only refusal a caller may fall back from). `grant_invalid`:
+ * a field of the grant was refused (e.g. a name over 200 characters, a
+ * handover no longer pending); `serverMessage` is the server's sentence.
  */
 export class DeviceGrantRejectedError extends Error {
-  constructor(readonly code: string) {
-    super(`the server does not support this kind of approval (${code})`);
+  constructor(
+    readonly code: string,
+    readonly serverMessage: string | null = null,
+  ) {
+    super(
+      code === "grant_kind_unsupported"
+        ? `the server does not support this kind of approval (${code})`
+        : `the server refused this approval request (${code}${serverMessage ? `: ${serverMessage}` : ""})`,
+    );
     this.name = "DeviceGrantRejectedError";
   }
 }
@@ -234,12 +243,13 @@ export class DeviceAuthClient {
     if (res.status === 400 && grant) {
       const refused = (await res.json().catch(() => null)) as Record<string, unknown> | null;
       const code = refused && typeof refused.code === "string" ? refused.code : null;
+      const serverMessage = refused && typeof refused.error === "string" ? refused.error : null;
       // grant_kind_unsupported: the server does not know this kind (REFUSAL_CODES).
-      if (code === ("grant_kind_unsupported" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code);
-      // grant_invalid (REFUSAL_CODES): the grant refused, e.g. a handover no
-      // longer pending (services/migrateGrant.ts), and what Servers from before
-      // grant_kind_unsupported answer for an unknown kind.
-      if (code === ("grant_invalid" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code);
+      if (code === ("grant_kind_unsupported" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code, serverMessage);
+      // grant_invalid (REFUSAL_CODES): a field of the grant refused, e.g. a
+      // name over 200 characters or a handover no longer pending. Callers do
+      // not fall back from it (services/attachGrant.ts grantInvalidError).
+      if (code === ("grant_invalid" satisfies RefusalCode)) throw new DeviceGrantRejectedError(code, serverMessage);
       // refusal-ok: with a grant, the authorize's only other 400s are
       // clientName's (always "raft-computer" here) and the loopback field's,
       // so any of them on a loopback request falls back to a device-code
@@ -1242,6 +1252,29 @@ export class ComputerSelfClient {
     // refusal-ok: 401/403 the Computer key (honest statuses); the code goes to the caller's log.
     if (res.status === 401 || res.status === 403) return { status: "unauthorized", code: bodyCode(res.status, body) };
     return { status: "error", code: bodyCode(res.status, body) };
+  }
+
+  /**
+   * POST /internal/computer/pairings/already-attached (#171): `setup --pair`
+   * found this machine already attached to the server, so no approval starts;
+   * tell the Add Computer window that holds the pairing. The server takes the
+   * machine from this key, never from the body. True only when it recorded
+   * it; anything else (an older server, an ended pairing, a network error) is
+   * false and never fails setup.
+   */
+  async reportPairingAlreadyAttached(pairingId: string, opts: { signal?: AbortSignal } = {}): Promise<boolean> {
+    try {
+      const res = await computerFetch(this.url("/internal/computer/pairings/already-attached"), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${this.computerApiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ pairingId }),
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      });
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+      return res.status === 200 && body?.recorded === true;
+    } catch {
+      return false;
+    }
   }
 
   /**

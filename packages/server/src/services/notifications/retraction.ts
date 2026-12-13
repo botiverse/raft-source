@@ -35,7 +35,7 @@ import { notificationPhoneBadgeStaleTotal, notificationRetractsTotal } from "../
 import { getRedis, isRedisAvailable } from "../../redis";
 import { emitPlatformScopedUserEvent } from "../../socket/platformScope";
 import { addTraceEvent } from "../../tracing/semanticTrace";
-import { loadBadgeStaleRef, loadLastSentBadges, loadNotificationBadges, rememberBadgeStaleRef, serverBadgeOf, type NotificationBadge } from "./badge";
+import { loadBadgeStaleRef, loadLastSentBadges, loadNotificationBadges, pushBadgeFields, rememberBadgeStaleRef, type NotificationBadge } from "./badge";
 import { loadMobileRegistrations, sendMobileBackgroundPush } from "./dispatcher";
 import { mayHaveHeldPhoneAlerts, skipReadMobileDeferrals } from "./mobileDeferral";
 import type { MobileRegistrationTarget } from "./types";
@@ -270,7 +270,7 @@ async function flushRetraction(io: SocketServer, userId: string, payloads: Notif
       const outcome = await sendMobileBackgroundPush(registration, {
         type: "retract",
         badge: userBadge?.total,
-        serverBadge: serverBadgeOf(userBadge, payload.serverId),
+        ...pushBadgeFields(userBadge, payload.serverId),
         serverId: payload.serverId,
         groupKey: payload.groupKey,
         conversationId: payload.conversationId,

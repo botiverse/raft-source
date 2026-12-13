@@ -129,6 +129,39 @@ test("env: SLOCK_SERVER_ID is optional in v0", () => {
   assert.equal(ctx.serverId, null);
 });
 
+test("env: managed runner falls back to the daemon's SLOCK_CURRENT_SERVER_ID", () => {
+  const { SLOCK_SERVER_ID: _omit, ...envWithoutServerId } = baseEnv;
+  const ctx = loadAgentContext({
+    ...envWithoutServerId,
+    SLOCK_CURRENT_SERVER_ID: " srv_current ",
+    SLOCK_AGENT_PROXY_URL: "http://127.0.0.1:45678",
+    SLOCK_AGENT_PROXY_TOKEN: "sap_local_proxy",
+  });
+  assert.equal(ctx.clientMode, "managed-runner");
+  assert.equal(ctx.serverId, "srv_current");
+});
+
+test("env: managed runner prefers SLOCK_SERVER_ID over SLOCK_CURRENT_SERVER_ID", () => {
+  const ctx = loadAgentContext({
+    ...baseEnv,
+    SLOCK_CURRENT_SERVER_ID: "srv_current",
+    SLOCK_AGENT_PROXY_URL: "http://127.0.0.1:45678",
+    SLOCK_AGENT_PROXY_TOKEN: "sap_local_proxy",
+  });
+  assert.equal(ctx.serverId, "srv_xyz");
+});
+
+test("env: managed runner treats empty server id variables as absent", () => {
+  const proxy = {
+    SLOCK_AGENT_ID: baseEnv.SLOCK_AGENT_ID,
+    SLOCK_SERVER_URL: baseEnv.SLOCK_SERVER_URL,
+    SLOCK_AGENT_PROXY_URL: "http://127.0.0.1:45678",
+    SLOCK_AGENT_PROXY_TOKEN: "sap_local_proxy",
+  };
+  assert.equal(loadAgentContext({ ...proxy, SLOCK_SERVER_ID: "  ", SLOCK_CURRENT_SERVER_ID: "srv_current" }).serverId, "srv_current");
+  assert.equal(loadAgentContext({ ...proxy, SLOCK_SERVER_ID: "", SLOCK_CURRENT_SERVER_ID: "  " }).serverId, null);
+});
+
 function writeProfileFixture(body: unknown): { profileDir: string; filePath: string } {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-profile-"));
   const filePath = path.join(tmp, "credential.json");

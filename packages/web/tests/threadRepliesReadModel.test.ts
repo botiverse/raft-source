@@ -6,6 +6,7 @@
 import { strict as assert } from "node:assert";
 import {
   applyThreadReplyFrame,
+  applyThreadReplyUpdate,
   emptyThreadRepliesScope,
   hydrateThreadRepliesScope,
   INLINE_REPLY_CAP,
@@ -167,4 +168,26 @@ test("a reply BELOW the seam is ignored even when the window has room", () => {
   assert.deepEqual(stale.replies.map((r) => r.seq), [9], "an already-counted reply must not be re-added");
   assert.equal(stale.replyCount, 9, "nor inflate the count");
   assert.equal(stale, scope);
+});
+
+// ── Attachment count on a retained reply's update ───────────────────────────
+
+test("an update that carries the message's attachments corrects the row's count; one without leaves it", () => {
+  const scope = hydrateThreadRepliesScope([reply(5, { attachmentCount: 2, updatedAt: "2026-07-12T00:00:00Z" })], 5);
+  const sameVersion = { messageId: "m-5", seq: 5, preview: "reply 5", updatedAt: "2026-07-12T00:00:00Z" };
+
+  // One of two attachments revoked: the words and their version are unchanged.
+  const revoked = applyThreadReplyUpdate(scope, { ...sameVersion, attachmentCount: 1 });
+  assert.equal(revoked.replies[0]?.attachmentCount, 1);
+  const allRevoked = applyThreadReplyUpdate(revoked, { ...sameVersion, attachmentCount: 0 });
+  assert.equal("attachmentCount" in (allRevoked.replies[0] ?? {}), false, "none left: no field");
+
+  // An edit frame without the attachment list says nothing about the count.
+  const edited = applyThreadReplyUpdate(scope, { ...sameVersion, preview: "edited", updatedAt: "2026-07-12T00:01:00Z" });
+  assert.equal(edited.replies[0]?.preview, "edited");
+  assert.equal(edited.replies[0]?.attachmentCount, 2);
+
+  // An older copy never changes the row.
+  const stale = applyThreadReplyUpdate(edited, { ...sameVersion, attachmentCount: 0 });
+  assert.equal(stale, edited);
 });

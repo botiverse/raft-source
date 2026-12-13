@@ -362,6 +362,53 @@ describe("FrameHostLayer DOM behavior", () => {
     );
   });
 
+  test("cuts the hosted frame at a clipped column's edge so it never paints over the next column", async () => {
+    // #189 rule 2: a column narrower than its content's minimum keeps the slot at that minimum (480) and clips the
+    // rest; the frame lives in the fixed layer, outside that clip, so the layer must cut it (an Artifact beside a
+    // profile at 1024-1280px drew over the profile). The column narrows while the slot neither moves nor resizes:
+    // markClipped's attribute and style write is what must bring the remeasure.
+    render(
+      <FrameHostProvider>
+        <div className="relative">
+          <div data-testid="artifact-column">
+            <FrameSlot id="artifact:clipped-1" data-testid="clipped-slot" />
+            <HostedFramePortal id="artifact:clipped-1">
+              <iframe title="Clipped Artifact" sandbox="" />
+            </HostedFramePortal>
+          </div>
+          <FrameHostLayer />
+        </div>
+      </FrameHostProvider>,
+    );
+    const column = screen.getByTestId("artifact-column");
+    mockRect(document.querySelector("[data-frame-host-layer]")!, 0, 0, 1280, 800);
+    mockRect(column, 600, 40, 480, 760);
+    mockRect(screen.getByTestId("clipped-slot"), 600, 90, 480, 700);
+    act(() => {
+      remeasureHostedFrames();
+    });
+    const entryEl = document.querySelector('[data-frame-host-entry="artifact:clipped-1"]') as HTMLElement;
+    assert.equal(entryEl.style.width, "480px");
+    assert.equal(entryEl.style.clipPath, "");
+
+    const settle = () => act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    mockRect(column, 600, 40, 410, 760);
+    column.setAttribute("data-clipped", "");
+    column.style.setProperty("--clip-width", "410px");
+    await settle();
+    assert.equal(entryEl.style.width, "480px");
+    assert.equal(entryEl.style.clipPath, "inset(0px 70px 0px 0px)");
+
+    // Wide enough again: the column no longer clips, nor does the layer.
+    mockRect(column, 600, 40, 480, 760);
+    column.removeAttribute("data-clipped");
+    column.style.removeProperty("--clip-width");
+    await settle();
+    assert.equal(entryEl.style.clipPath, "");
+  });
+
   test("hides hosted frame when an ancestor becomes visibility:hidden (e.g. expanded sibling column)", () => {
     function AncestorHiddenHarness({ ancestorHidden }: { ancestorHidden: boolean }) {
       return (
@@ -472,5 +519,93 @@ describe("FrameHostLayer DOM behavior", () => {
     });
     assert.ok(screen.queryByTestId("iframe-a") !== null, "evicted portal iframe revives when its slot becomes visible again");
     assert.equal(isHostedFrameVisible("portal:a"), true);
+  });
+});
+
+describe("FrameHostLayer keyboard Tab order (#proj-workspace:#478, #470 follow-up)", () => {
+  /** The focused element's test id (or its tag, or "none"): a string to compare, never the node. */
+  function focusedTestId(): string {
+    const active = document.activeElement as HTMLElement | null;
+    return active?.dataset.testid ?? active?.getAttribute("data-frame-focus-guard") ?? active?.tagName ?? "none";
+  }
+
+  function TabOrderHarness({ visible = true }: { visible?: boolean }) {
+    useHostedFrame({
+      id: "web:tab-order",
+      render: () => <iframe data-testid="tab-order-iframe" title="Hosted page" />,
+    });
+    return (
+      <div className="relative">
+        <button type="button" data-testid="before-slot">Before</button>
+        <FrameSlot id="web:tab-order" visible={visible} data-testid="tab-order-slot" />
+        <button type="button" data-testid="after-slot">After</button>
+        <FrameHostLayer />
+        <button type="button" data-testid="after-layer">After the layer</button>
+      </div>
+    );
+  }
+
+  function renderTabOrder(visible = true) {
+    render(
+      <FrameHostProvider>
+        <TabOrderHarness visible={visible} />
+      </FrameHostProvider>,
+    );
+    mockRect(document.querySelector("[data-frame-host-layer]")!, 0, 0, 1200, 800);
+    mockRect(screen.getByTestId("tab-order-slot"), 200, 50, 600, 700);
+    act(() => {
+      window.dispatchEvent(new window.Event("resize"));
+    });
+    const guard = (kind: string) => document.querySelector<HTMLElement>(`[data-frame-focus-guard="${kind}"]`)!;
+    return { guard };
+  }
+
+  // A browser's Tab moves the focus to the next stop in document order; jsdom has no sequential navigation, so each
+  // step focuses the stop the browser would land on (the guard), which hands the focus on.
+  test("Tab reaches the hosted iframe at its slot's place and leaves it for what follows the slot", () => {
+    const { guard } = renderTabOrder();
+    assert.equal(isHostedFrameVisible("web:tab-order"), true);
+    screen.getByTestId("before-slot").focus();
+    act(() => guard("slot-enter").focus());
+    assert.equal(focusedTestId(), "tab-order-iframe");
+    act(() => guard("entry-end").focus());
+    assert.equal(focusedTestId(), "after-slot");
+  });
+
+  test("Shift+Tab reaches the hosted iframe from after its slot and leaves it for what precedes the slot", () => {
+    const { guard } = renderTabOrder();
+    screen.getByTestId("after-slot").focus();
+    act(() => guard("slot-exit").focus());
+    assert.equal(focusedTestId(), "tab-order-iframe");
+    act(() => guard("entry-start").focus());
+    assert.equal(focusedTestId(), "before-slot");
+  });
+
+  test("sequential focus at the layer's own place passes the hosted entry by, both ways", () => {
+    const { guard } = renderTabOrder();
+    screen.getByTestId("after-slot").focus();
+    act(() => guard("entry-start").focus());
+    assert.equal(focusedTestId(), "after-layer");
+    act(() => guard("entry-end").focus());
+    assert.equal(focusedTestId(), "after-slot");
+  });
+
+  test("a hidden entry is passed by at its slot in the direction of travel", () => {
+    const { guard } = renderTabOrder(false);
+    assert.equal(isHostedFrameVisible("web:tab-order"), false);
+    screen.getByTestId("before-slot").focus();
+    act(() => guard("slot-enter").focus());
+    assert.equal(focusedTestId(), "after-slot");
+    act(() => guard("slot-exit").focus());
+    assert.equal(focusedTestId(), "before-slot");
+  });
+
+  test("a slot with no frame host layer (rendering inline) has no guards", () => {
+    render(
+      <DisableFrameHost>
+        <FrameSlot id="web:inline" data-testid="inline-slot" />
+      </DisableFrameHost>,
+    );
+    assert.ok(screen.getByTestId("inline-slot").querySelector("[data-frame-focus-guard]") === null, "an inline slot has no focus guards");
   });
 });

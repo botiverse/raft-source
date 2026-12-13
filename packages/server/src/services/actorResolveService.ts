@@ -1,9 +1,9 @@
 import { DEPRECATED_GRAVATAR_HASH } from "@botiverse/raft-shared";
-import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { ActorResolveRef, ResolvedActor } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, channelAgents, channelHumans, jointChannels, jointChannelServers, serverMembers, servers, users } from "../db/schema";
+import { agents, channelAgents, channelHumans, jointChannels, jointChannelServers, messages, serverMembers, servers, users } from "../db/schema";
 import { getComputedJointVisibleHuman, getHumanIdsVisibleThroughLocalChannels } from "./channelService";
 import { resolveJointHumanEntrySql, jointMembershipRemovalPendingSql } from "./jointHumanMembershipAccess";
 import { shouldExposeHumanInHiddenDirectory, shouldHideHumanDirectoryFromRequester } from "./serverService";
@@ -14,7 +14,8 @@ import { agentFindableBy } from "./agentMemberListPolicy";
  *
  * Four resolution queries at most, each skipped when its id list is empty:
  *   1. external humans  — peers in an active joint channel the requester is in
- *   2. external agents  — same joint path, ending in channel_agents
+ *   2. external agents  — same joint path, ending in channel_agents; then
+ *      deleted ones that authored a message in such a joint channel
  *   3. same-server humans — server_members, filtered by the hidden directory
  *   4. same-server agents — including deleted ones (old message authors)
  * The hidden-directory check (and, only when it applies, the requester's
@@ -24,6 +25,7 @@ import { agentFindableBy } from "./agentMemberListPolicy";
  * that does not exist. Output is identity-only: a subset of the joint-channel
  * profiles (toChannelScopedHumanProfile / toJointAgentProfile). The
  * deprecated `gravatarHash` is "" for same-server humans and null otherwise.
+ * Agents carry `deletedAt` (ISO, or null while live); humans never do.
  */
 export async function resolveActors(input: {
   serverId: string;
@@ -163,7 +165,56 @@ async function loadJointPeerAgents(serverId: string, requesterId: string, agentI
       permission(path.localProjection.localChannelId,sql`${requesterId}::uuid`),
       sql`NOT (${jointMembershipRemovalPendingSql(path.localProjection.jointChannelId, "agent", agents.id)})`))
     .orderBy(agents.id);
-  return rows.map((row) => ({ kind: "agent" as const, ...row, gravatarHash: null }));
+  const live = rows.map((row) => ({ kind: "agent" as const, ...row, gravatarHash: null, deletedAt: null }));
+  const found = new Set(live.map((row) => row.id));
+  const remaining = agentIds.filter((id) => !found.has(id));
+  return remaining.length ? [...live, ...await loadDeletedJointPeerAgents(serverId, requesterId, remaining, permission, path)] : live;
+}
+
+/**
+ * Deleting an agent drops its channel_agents rows, so the path above no longer
+ * finds it, yet its messages stay in the joint channel's history. A deleted
+ * peer agent resolves (with `deletedAt`) only as the author of a message in
+ * the canonical stream of an active joint channel the requester reads through
+ * an active local projection, and only while its own server's projection of
+ * that joint channel is active: the same gates as a live peer, with "authored
+ * a message here" in place of "is in the peer projection's roster". The
+ * requester can already read those messages, so this names no one new.
+ * The EXISTS is an index lookup on idx_messages_sender_created_at.
+ */
+async function loadDeletedJointPeerAgents(
+  serverId: string,
+  requesterId: string,
+  agentIds: string[],
+  permission: Awaited<ReturnType<typeof resolveJointHumanEntrySql>>,
+  path: ReturnType<typeof jointPeerPath>,
+): Promise<ResolvedActor[]> {
+  const rows = await getDb()
+    .selectDistinctOn([agents.id], {
+      id: agents.id,
+      homeServerId: agents.serverId,
+      name: agents.name,
+      displayName: agents.displayName,
+      avatarUrl: agents.avatarUrl,
+      deletedAt: agents.deletedAt,
+    })
+    .from(path.localProjection)
+    .innerJoin(jointChannels, path.joins.jointChannel)
+    .innerJoin(path.peerProjection, path.joins.peerProjection)
+    .innerJoin(agents, and(
+      inArray(agents.id, agentIds),
+      isNotNull(agents.deletedAt),
+      eq(agents.serverId, path.peerProjection.serverId),
+    ))
+    .where(and(eq(path.localProjection.serverId, serverId), eq(path.localProjection.status, "active"),
+      permission(path.localProjection.localChannelId, sql`${requesterId}::uuid`),
+      sql`EXISTS (SELECT 1 FROM ${messages} WHERE ${messages.senderId} = ${agents.id}::text
+        AND ${messages.senderType} = 'agent' AND ${messages.channelId} = ${jointChannels.canonicalChannelId})`,
+      sql`NOT (${jointMembershipRemovalPendingSql(path.localProjection.jointChannelId, "agent", agents.id)})`))
+    .orderBy(agents.id);
+  return rows.map(({ deletedAt, ...row }) => ({
+    kind: "agent" as const, ...row, gravatarHash: null, deletedAt: deletedAt?.toISOString() ?? null,
+  }));
 }
 
 /**
@@ -229,8 +280,11 @@ async function loadLocalAgents(serverId: string, requesterId: string, agentIds: 
       name: agents.name,
       displayName: agents.displayName,
       avatarUrl: agents.avatarUrl,
+      deletedAt: agents.deletedAt,
     })
     .from(agents)
     .where(and(eq(agents.serverId, serverId), inArray(agents.id, agentIds), agentFindableBy({ userId: requesterId })));
-  return rows.map((row) => ({ kind: "agent" as const, ...row, gravatarHash: null }));
+  return rows.map(({ deletedAt, ...row }) => ({
+    kind: "agent" as const, ...row, gravatarHash: null, deletedAt: deletedAt?.toISOString() ?? null,
+  }));
 }

@@ -1,5 +1,5 @@
 import { AvatarBadge, Badge, Button, Card, CardContent, CardTitle, Skeleton, Status, Text } from "@botiverse/raft-ui";
-import { Ellipsis, SaveStatus, SaveStatusError } from "@botiverse/raft-ui/wip";
+import { Ellipsis } from "@botiverse/raft-ui/wip";
 import type { AvatarBadgeOffset } from "@botiverse/raft-ui";
 import { useCallback, useId } from "react";
 import type { ReactNode } from "react";
@@ -10,7 +10,8 @@ import { SkeletonTextBar } from "../../components/ui/Skeleton";
 import { SKELETON_BUTTON_MD_CLASS } from "../../components/ui/skeletonBoxes";
 import type { MessageId } from "../../i18n/messages/en";
 import { appCardSourceParts } from "./appCardSource";
-import type { AppCardState, AppView } from "./appView";
+import type { AppCardState, AppCardStep, AppView } from "./appView";
+import { MCP_APP_REASON_COPY, MCP_APP_REASON_STEP_LABEL } from "./mcpAppStatusReason";
 
 /**
  * One App as a card, drawn from an `AppView` (`appView.ts`): the logo, the
@@ -20,14 +21,13 @@ import type { AppCardState, AppView } from "./appView";
  * the caller passes no callback for is not drawn (a member's view); without
  * `onOpen` the card is not a button at all (nothing opens for this viewer).
  *
- * - `variant="yours"`: an App this Server has. A state that needs someone
- *   (`AppView.state`) puts the attention dot on the logo, says the state in
- *   place of the source line, and offers its step as the button.
+ * - `variant="yours"`: an App this Server has. A state (`AppView.state`)
+ *   says itself in place of the source line and marks the logo (a connected
+ *   service turned off has no mark), and its step for this viewer
+ *   (`AppView.step`) is the button. A state with no step is text only, its
+ *   mark grey (v33 R31: the fix button carries the warning).
  * - `variant="discover"`: a listing. Add, or Added once this Server has it;
- *   no state. While its add runs, Add says Adding… and takes no press
- *   (`adding`); while another card's runs, it waits (`addDisabled`). A failed
- *   add says why on the card, under its text (`addError`, raft-ui's
- *   SaveStatus: an Add applies at once, like a setting that does).
+ *   no state. Add opens a dialog, which says what fails.
  *
  * The card never names an App type, never says reviewed or unreviewed, and
  * shows no address: the source line is who made or listed it.
@@ -50,18 +50,13 @@ export interface AppCardProps {
    */
   onOpen?: (app: AppView) => void;
   /**
-   * The state's step (Review, Sign in, View). Leave it out for a viewer who
-   * can't act: the state still shows, with no button.
+   * The state's step (`AppView.step`: Review, Sign in again, Add key, …).
+   * Leave it out for a viewer who can't act: the state still shows, with no
+   * button.
    */
   onAction?: (state: AppCardAction, app: AppView) => void;
   /** Discover's Add. Leave it out for a viewer who can't add Apps. */
   onAdd?: (app: AppView) => void;
-  /** Discover's Add is running for this card: it says Adding… and takes no press. */
-  adding?: boolean;
-  /** Another card's Add is running: this one waits, with no press. */
-  addDisabled?: boolean;
-  /** What this card's last Add failed with, under its text until the next Add. */
-  addError?: string;
   /**
    * The App whose details are open beside the list: the card shows selected (raft-design States, "Selected:
    * content": `info-soft`, no hover) and its cover button is the current one.
@@ -74,17 +69,27 @@ export interface AppCardProps {
   testId?: string;
 }
 
-const STATUS_TEXT_ID: Record<AppCardAction, MessageId> = {
-  updateNeedsApproval: "apps.card.statusUpdateNeedsApproval",
-  signInExpired: "apps.card.statusSignedOut",
-  cannotConnect: "apps.card.statusCannotConnect",
-};
+function statusTextId(state: AppCardAction): MessageId {
+  return state === "updateNeedsApproval" ? "apps.card.statusUpdateNeedsApproval" : MCP_APP_REASON_COPY[state].status;
+}
 
-const ACTION_LABEL_ID: Record<AppCardAction, MessageId> = {
-  updateNeedsApproval: "apps.card.actionReview",
-  signInExpired: "apps.card.actionSignIn",
-  cannotConnect: "apps.card.actionView",
-};
+/** Who fixes it, for a viewer the state gives no step (a member; #wg-apps-ux:#58 mcp-13): null for none. */
+function waitingTextId(state: AppCardAction, viewerStep: AppCardStep | null): MessageId | null {
+  return state === "updateNeedsApproval" || viewerStep !== null ? null : MCP_APP_REASON_COPY[state].waiting;
+}
+
+function stepLabelId(step: AppCardStep): MessageId {
+  return step === "review" ? "apps.card.actionReview" : MCP_APP_REASON_STEP_LABEL[step];
+}
+
+/** The mark on the logo: an update to approve keeps today's pink; a reason is orange with a step, grey without. */
+type AppCardMark = "accent" | "warning" | "muted";
+
+function markOf(state: AppCardAction, hasStep: boolean): AppCardMark | null {
+  if (state === "updateNeedsApproval") return "accent";
+  if (!MCP_APP_REASON_COPY[state].mark) return null;
+  return hasStep ? "warning" : "muted";
+}
 
 // The card's parts, shared with its skeleton. The card is its own container:
 // under 360px of card the button takes a line of its own under the text, so
@@ -103,31 +108,35 @@ const CARD_NAME_LINE_CLASS = "flex min-w-0 items-center gap-2";
 const CARD_DESCRIPTION_CLASS = "h-[2lh]";
 const CARD_SOURCE_LINE_CLASS = "min-h-[1lh]";
 const CARD_TRAILING_CLASS = "relative col-start-2 flex min-w-0 items-center @[360px]/app-card:col-start-3 @[360px]/app-card:row-start-1";
+// A ⋮ with no button beside it stays at the card's top right at every width: an icon takes no line of its own
+// under the text (#wg-apps-ux audit list-14), so the card keeps its height on a phone.
+const CARD_GRID_MENU_ONLY_CLASS = "grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2";
+const CARD_TRAILING_MENU_ONLY_CLASS = "relative col-start-3 row-start-1 flex items-center";
 
 /** The dot's centre on the logo's top-right corner (DS ListRow › States). */
 const TOP_RIGHT: AvatarBadgeOffset = ["100%", 0];
 
 /**
- * The mark on the logo of an App that needs someone: today's pink attention
- * pixel, for every state. Its shape and colour are one decision, kept here.
- * Decorative: the card's status line says the state in words.
+ * The mark on the logo of an App whose state shows (`markOf`). Its shape and
+ * colours are one decision, kept here. Decorative: the card's status line
+ * says the state in words.
  */
-function AppCardAttentionDot() {
+function AppCardAttentionDot({ mark }: { mark: AppCardMark }) {
   return (
     <AvatarBadge
       offset={TOP_RIGHT}
       data-testid="app-card-attention-dot"
-      render={<Status aria-hidden="true" variant="accent" size="sm" />}
+      data-mark={mark}
+      render={<Status aria-hidden="true" variant={mark} size="sm" />}
     />
   );
 }
 
-export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction, onAdd, adding = false, addDisabled = false, addError, selected = false, appKey, menu = null, testId }: AppCardProps) {
+export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction, onAdd, selected = false, appKey, menu = null, testId }: AppCardProps) {
   const { formatMessage } = useIntl();
   const nameId = useId();
   const lineId = useId();
   const buttonId = useId();
-  const addStatusId = useId();
   const handleOpen = useCallback(() => onOpen?.(app), [app, onOpen]);
   // A listing has no state of its own to show.
   const action: AppCardAction | null = variant === "yours" && app.state !== "normal" ? app.state : null;
@@ -136,14 +145,21 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
   }, [action, app, onAction]);
   const handleAdd = useCallback(() => onAdd?.(app), [app, onAdd]);
   const source = appCardSourceParts(app, creatorName, formatMessage).join(" · ");
+  const statusLine = (state: AppCardAction): string => {
+    const waiting = waitingTextId(state, app.step);
+    const status = formatMessage({ id: statusTextId(state) });
+    return waiting ? `${status} · ${formatMessage({ id: waiting })}` : status;
+  };
 
   let trailing = null;
-  if (action && onAction) {
+  const step = action && onAction ? app.step : null;
+  const mark = action ? markOf(action, step !== null) : null;
+  if (step) {
     trailing = (
-      // Named by its label and the App: "Sign in Notion".
+      // Named by its label and the App: "Sign in again Notion".
       <Button id={buttonId} aria-labelledby={`${buttonId} ${nameId}`} type="button" variant="default" size="md" onClick={handleAction} data-testid="app-card-action">
         <TriangleAlert aria-hidden="true" size={14} />
-        {formatMessage({ id: ACTION_LABEL_ID[action] })}
+        {formatMessage({ id: stepLabelId(step) })}
       </Button>
     );
   } else if (variant === "discover" && app.added) {
@@ -158,18 +174,18 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
       <Button
         id={buttonId}
         aria-labelledby={`${buttonId} ${nameId}`}
-        aria-describedby={addError ? addStatusId : undefined}
         type="button"
         variant="default"
         size="md"
-        disabled={adding || addDisabled}
         onClick={handleAdd}
         data-testid="app-card-add"
       >
-        {formatMessage({ id: adding ? "apps.detail.adding" : "apps.card.add" })}
+        {formatMessage({ id: "apps.card.add" })}
       </Button>
     );
   }
+
+  const menuOnly = trailing === null && menu !== null;
 
   return (
     <Card
@@ -193,10 +209,10 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
           className="absolute inset-0 rounded-[inherit] outline-none"
         />
       ) : null}
-      <CardContent className={`pointer-events-none ${CARD_GRID_CLASS}`}>
+      <CardContent className={`pointer-events-none ${menuOnly ? CARD_GRID_MENU_ONLY_CLASS : CARD_GRID_CLASS}`}>
         <span className="relative inline-flex shrink-0">
           <ConnectedAppLogo name={app.name} logoUrl={app.logoUrl} seed={app.logoSeed} size="sm" />
-          {action ? <AppCardAttentionDot /> : null}
+          {mark ? <AppCardAttentionDot mark={mark} /> : null}
         </span>
         <div className={CARD_BODY_CLASS}>
           <div className={CARD_NAME_LINE_CLASS}>
@@ -210,24 +226,26 @@ export function AppCard({ app, variant = "yours", creatorName, onOpen, onAction,
             ) : null}
           </div>
           <Text.Sans size="small" className={CARD_DESCRIPTION_CLASS} data-testid="app-card-description">
-            {app.description ? <Ellipsis lines={2} tooltip={false}>{app.description}</Ellipsis> : null}
+            {/* The App's one line when it wrote one, else its description (build-06). */}
+            {app.summary || app.description ? <Ellipsis lines={2} tooltip={false}>{app.summary || app.description}</Ellipsis> : null}
           </Text.Sans>
           {action ? (
-            <Text.Sans id={lineId} size="caption" className={`${CARD_SOURCE_LINE_CLASS} font-semibold text-warning-strong`} data-testid="app-card-status">
-              <Ellipsis tooltip={false}>{formatMessage({ id: STATUS_TEXT_ID[action] })}</Ellipsis>
+            // With a step the line is the warning's; without one it reads as the source line it replaces (v33 R31).
+            <Text.Sans
+              id={lineId}
+              size="caption"
+              className={step ? `${CARD_SOURCE_LINE_CLASS} font-semibold text-warning-strong` : CARD_SOURCE_LINE_CLASS}
+              data-testid="app-card-status"
+            >
+              <Ellipsis tooltip={false}>{statusLine(action)}</Ellipsis>
             </Text.Sans>
           ) : (
             <Text.Sans id={lineId} size="caption" className={CARD_SOURCE_LINE_CLASS} data-testid="app-card-source">
               {source ? <Ellipsis tooltip={false}>{source}</Ellipsis> : null}
             </Text.Sans>
           )}
-          {variant === "discover" && onAdd ? (
-            <SaveStatus id={addStatusId} data-testid="app-card-add-status">
-              {addError ? <SaveStatusError>{addError}</SaveStatusError> : null}
-            </SaveStatus>
-          ) : null}
         </div>
-        {trailing || menu ? <div className={`pointer-events-auto gap-1 ${CARD_TRAILING_CLASS}`}>{trailing}{menu}</div> : null}
+        {trailing || menu ? <div className={`pointer-events-auto gap-1 ${menuOnly ? CARD_TRAILING_MENU_ONLY_CLASS : CARD_TRAILING_CLASS}`}>{trailing}{menu}</div> : null}
       </CardContent>
     </Card>
   );

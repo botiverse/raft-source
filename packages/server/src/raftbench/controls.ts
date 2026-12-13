@@ -14,11 +14,12 @@ import { createSystemAppAgentEvent } from "../services/systemAppAgentEvents";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { pilotServerIds, READ_GRANTS } from "./contract";
 import { hasExactRaftbenchServiceScopes } from "./credentialScopes";
-import { listFindings } from "./findings";
+import { listFindings, withdrawStaleFindings } from "./findings";
 import { sourceCoverage } from "./sourceCoverage";
 import { recordTraceEvent } from "../tracing/semanticTrace";
+import { broadcastAgentCredentialRevocation } from "../replicaRouter";
 import { triageSummary } from "./triageRunner";
-import { assertLiveSources, sourceVersionsLive, runCoverage, RaftbenchError, requirePilot } from "./service";
+import { assertLiveSources, checkedSources, sourceVersionsLive, runCoverage, RaftbenchError, requirePilot, withSourcesCheckedFirst } from "./service";
 
 const INTERVAL_MS = 15 * 60_000;
 const TIMEOUT_MS = 30 * 60_000;
@@ -164,7 +165,7 @@ export async function listServiceAgents(serverId: string, userId: string) {
 /** Rebinding changes run ownership, but preserves results for unchanged sources/history. */
 export async function assignServiceAgent(serverId: string, userId: string, agentId: string, expectedRevision: number, initial?: { channelIds: string[]; historyFrom?: string }) {
   await requireAdmin(serverId, userId);
-  await getDb().transaction(async tx => {
+  const replacedAgentId = await getDb().transaction(async (tx): Promise<string | null> => {
     await tx.select({ id: servers.id }).from(servers).where(eq(servers.id, serverId)).for("update");
     const [config] = await tx.select().from(raftbenchConfigs).where(eq(raftbenchConfigs.serverId, serverId)).for("update");
     if ((config?.revision ?? 0) !== expectedRevision) refuse(409, "raftbench_revision_conflict", "The settings changed. Reload them before assigning an agent.");
@@ -189,11 +190,11 @@ export async function assignServiceAgent(serverId: string, userId: string, agent
       await updateAgentScopes({ agentId, scopes: [...READ_GRANTS], updatedByUserId: userId }, { executor: tx });
       await tx.insert(channelAgents).values(ids.map(channelId => ({ channelId, agentId, role: "member" as const }))).onConflictDoNothing();
       await tx.insert(raftbenchConfigs).values({ serverId, configuredByUserId: userId, enabled: true, channelIds: ids, historyFrom, agentId, revision: 1 });
-      return;
+      return null;
     }
     if (config.agentId === agentId) {
       if (!config.enabled) await tx.update(raftbenchConfigs).set({ enabled: true, revision: config.revision + 1, configuredByUserId: userId, updatedAt: currentDate() }).where(eq(raftbenchConfigs.serverId, serverId));
-      return;
+      return null;
     }
     await tx.select({ id: channels.id }).from(channels).where(inArray(channels.id, config.channelIds)).for("key share");
     await validateChannels(serverId, userId, config.channelIds, tx);
@@ -210,14 +211,20 @@ export async function assignServiceAgent(serverId: string, userId: string, agent
     await updateAgentScopes({ agentId, scopes: [...READ_GRANTS], updatedByUserId: userId }, { executor: tx });
     await tx.insert(channelAgents).values(config.channelIds.map(channelId => ({ channelId, agentId, role: "member" as const }))).onConflictDoNothing();
     await tx.update(raftbenchConfigs).set({ agentId, enabled: true, revision, configuredByUserId: userId, updatedAt: currentDate() }).where(eq(raftbenchConfigs.serverId, serverId));
+    return config.agentId;
   });
   invalidateRaftBenchServiceAgentBindings();
+  // The replaced agent's keys were revoked: end their cached auth now (#proj-deploy:#47).
+  if (replacedAgentId) await broadcastAgentCredentialRevocation(replacedAgentId);
 }
 
-/** One latest run, transactional assignment. Multiple replicas cannot enqueue duplicates. */
+/**
+ * One latest run, transactional assignment. Multiple replicas cannot enqueue duplicates.
+ * The source check runs before the transaction; it keeps only the locked reads and writes.
+ */
 export async function advanceServer(serverId: string, now = currentDate(), force = false) {
   requirePilot(serverId);
-  return getDb().transaction(async tx => {
+  return withSourcesCheckedFirst(serverId, null, checked => getDb().transaction(async tx => {
     const [config] = await tx.select().from(raftbenchConfigs).where(eq(raftbenchConfigs.serverId, serverId)).for("update");
     if (!config) return;
     const runs = await tx.select().from(raftbenchLatestRuns).where(eq(raftbenchLatestRuns.serverId, serverId)).for("update");
@@ -227,7 +234,7 @@ export async function advanceServer(serverId: string, now = currentDate(), force
     try {
       const flag = await evaluateFeatureFlag({ key: RAFTBENCH_OVERVIEW_FEATURE_FLAG_KEY, serverId, userId: config.configuredByUserId }, tx);
       if (!flag.enabled) refuse(403, "raftbench_disabled", "Enrollment is disabled.");
-      sources = await assertLiveSources(config, config.agentId);
+      sources = checkedSources(checked, config, config.agentId);
     } catch (error) {
       if (!(error instanceof RaftbenchError)) throw error;
       await clearRun(tx, serverId);
@@ -235,7 +242,7 @@ export async function advanceServer(serverId: string, now = currentDate(), force
       return;
     }
     // The worker also withdraws findings when no dashboard is open.
-    await listFindings(serverId, config.revision, sources, 1, tx);
+    await withdrawStaleFindings(serverId, config.revision, sources, tx);
     let refreshedFrom: Date | undefined;
     const previousKind = run?.sourceKind ?? "channel";
     if (run && !await sourceVersionsLive(tx, run, sources)) {
@@ -284,7 +291,7 @@ export async function advanceServer(serverId: string, now = currentDate(), force
     await tx.delete(thirdPartyAgentEvents).where(and(eq(thirdPartyAgentEvents.serverId, serverId), eq(thirdPartyAgentEvents.systemApp, "system.raftbench")));
     const payload = { kind: "raftbench_run_assigned", runId, revision: config.revision, text: "This run is handled automatically by the system. You do not need to take any action or reply." };
     return createSystemAppAgentEvent({ serverId, agentId: config.agentId, systemApp: "system.raftbench", kind: "event", summary: payload.text, payload, ttlMs: TIMEOUT_MS, now, executor: tx });
-  });
+  }));
 }
 
 async function settleCoverage<T>(pending: Promise<T>, sourceCount: number): Promise<T | null> {

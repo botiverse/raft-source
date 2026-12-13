@@ -65,7 +65,7 @@ export function AuthorizedAccountSignInRow({
     onError(mcpAppErrorMessage(error, formatMessage));
     void onReload();
   }, [formatMessage, onError, onReload]);
-  const { start, cancel, openSignInPage, blockedUrl, waiting, starting } = useMcpOAuthSignIn({
+  const { start, cancel, openSignInPage, blocked, waiting, inBrowser, starting } = useMcpOAuthSignIn({
     appId: row.app.id,
     onOutcome: handleOutcome,
     onStartError: handleStartError,
@@ -96,7 +96,7 @@ export function AuthorizedAccountSignInRow({
       onViewApp={onViewApp}
     >
       {waiting ? (
-        <McpOAuthWaitingBanner blockedUrl={blockedUrl} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid={`authorized-account-oauth-waiting-${row.connectionId}`} />
+        <McpOAuthWaitingBanner blocked={blocked} inBrowser={inBrowser} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid={`authorized-account-oauth-waiting-${row.connectionId}`} />
       ) : null}
     </AuthorizedAccountRow>
   );

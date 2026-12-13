@@ -3,7 +3,7 @@
 
 import type { Command } from "commander";
 import type { AgentApiResponseByRoute } from "@botiverse/raft-shared";
-import { formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL, raftHoldsLineBreak, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -43,7 +43,8 @@ export function parseRegularChannelTarget(target: string): string | null {
 export function formatLeaveChannelResult(target: string, result?: ChannelLeaveResponse): string {
   if (result?.channelDeleted) return formatChannelDeletedWithLastMember(target);
   const lines = [
-    `Left ${target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
+    // The target as the sentence names it: `?` when it holds a line break (raftOneLineValue).
+    `Left ${raftOneLineValue(target)}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
   ];
   if (result?.attention?.ordinaryActivity) lines.push(result.attention.ordinaryActivity);
   if (result?.attention?.stillArrives?.length) {
@@ -51,13 +52,14 @@ export function formatLeaveChannelResult(target: string, result?: ChannelLeaveRe
     for (const item of result.attention.stillArrives) lines.push(`- ${item}`);
   }
   if (result?.attention?.threadBoundary) lines.push(result.attention.threadBoundary);
-  if (result?.attention?.manageCommand) lines.push(`To stop a followed thread: ${result.attention.manageCommand}`);
+  // The Server builds this command from the channel's name: with a line break in it the line is left out.
+  if (result?.attention?.manageCommand && !raftHoldsLineBreak(result.attention.manageCommand)) lines.push(`To stop a followed thread: ${result.attention.manageCommand}`);
   if (result?.attention?.manageApi) lines.push(`Agent API: ${result.attention.manageApi}`);
   return lines.join("\n");
 }
 
 export function formatAlreadyNotJoined(target: string): string {
-  return `Already not joined in ${target}.`;
+  return `Already not joined in ${raftOneLineValue(target)}.`;
 }
 
 export const channelLeaveCommand = defineCommand(

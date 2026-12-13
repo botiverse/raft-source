@@ -13,35 +13,15 @@
  * `@slock-ai/auth-client` or similar — that's a separate refactor
  * PR, not part of the external agent credential mint work.
  *
- * Surface intentionally narrow:
- *
- *   const session = await runDeviceCodeLogin({ serverUrl, onUserAction });
- *
- * That session flow is what `raft agent list` uses to read the agents a
- * person may key. `raft agent login start` / `wait` instead ask for an
+ * Surface intentionally narrow: `raft agent login start` / `wait` ask for an
  * `agent_key` grant (`authorizeDeviceCode({ grant })` + `pollAgentKey`): the
  * token poll answers with the agent's own `sk_agent_*` once, never a session.
+ * Every authorize carries a grant: the CLI never asks for a plain (grantless)
+ * device session (`raft agent list` used to; #wg-device-auth:#1).
  *
- * `onUserAction` is invoked once the server has returned the
- * verification URI + user_code so the caller can render
- * "Open <uri>, enter <code>". This separates UX from transport so
- * the same client can drive a TTY-style flow and a unit test.
  */
 
 import { undiciFetch as fetch } from "../proxy";
-
-/**
- * What a person needs to approve the login: the approval page's fixed address
- * and the code to type there. Never a link with the code in it (RFC 8628
- * `verification_uri_complete`): such a link lets someone send a person a
- * login of theirs to approve in one click, so the CLI ignores one even from
- * a server that still sends it, and the approval page never reads it.
- */
-export interface DeviceCodeLoginUserAction {
-  verificationUri: string;
-  userCode: string;
-  expiresInSeconds: number;
-}
 
 /**
  * Result of the authorize step alone — the device_code handle plus the
@@ -94,32 +74,6 @@ export type AgentKeyTokenResult =
   | { kind: "agent_key"; credential: AgentKeyCredential }
   | { kind: "legacy_session"; session: DeviceCodeLoginResult };
 
-export interface RunDeviceCodeLoginOptions {
-  serverUrl: string;
-  /**
-   * Human-readable client label sent to the authorize endpoint;
-   * surfaced on the web approval page so the user knows what they
-   * are approving. Optional but recommended.
-   */
-  clientName?: string;
-  /**
-   * Called exactly once when the server returns a device_code +
-   * user_code. The caller is expected to print/open the verification
-   * URI for the operator.
-   */
-  onUserAction(action: DeviceCodeLoginUserAction): void | Promise<void>;
-  /**
-   * Override the poll interval the server returned. Tests pass `0`
-   * to drive polls deterministically; production should accept the
-   * server's value.
-   */
-  pollIntervalOverrideMs?: number;
-  /**
-   * Test seam — defaults to `globalThis.fetch` via undici.
-   */
-  fetchImpl?: typeof fetch;
-}
-
 export interface DeviceCodeLoginResult {
   accessToken: string;
   refreshToken: string;
@@ -160,60 +114,18 @@ export function describeDeviceCodeLoginError(code: string): string {
 }
 
 /**
- * Drive the device-code login flow end-to-end.
- *
- * 1. POST `/api/auth/device/authorize` to claim a device_code + user_code.
- * 2. Invoke `onUserAction` so the caller can print the verification
- *    URI + user_code (and copy to clipboard / open browser if it wants).
- * 3. Poll POST `/api/auth/device/token` until the server returns a
- *    user session, or until a terminal error.
- *
- * Throws `DeviceCodeLoginError` with a stable `code` field on
- * terminal failures.
- */
-export async function runDeviceCodeLogin(
-  options: RunDeviceCodeLoginOptions,
-): Promise<DeviceCodeLoginResult> {
-  // --- step 1: authorize ---
-  const authorization = await authorizeDeviceCode({
-    serverUrl: options.serverUrl,
-    ...(options.clientName ? { clientName: options.clientName } : {}),
-    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-  });
-
-  // --- step 2: hand the verification surface to the caller ---
-  await options.onUserAction({
-    verificationUri: authorization.verificationUri,
-    userCode: authorization.userCode,
-    expiresInSeconds: authorization.expiresInSeconds,
-  });
-
-  // --- step 3: poll the token endpoint ---
-  const pollIntervalMs = options.pollIntervalOverrideMs ?? authorization.intervalMs;
-  const deadlineMs = Date.now() + Math.max(1, authorization.expiresInSeconds) * 1000;
-  return pollDeviceToken({
-    serverUrl: options.serverUrl,
-    deviceCode: authorization.deviceCode,
-    pollIntervalMs,
-    deadlineMs,
-    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
-  });
-}
-
-/**
  * Step 1 of the device-code grant: claim a device_code + user_code and the
  * human verification surface. Split out so `raft agent login start` can
  * return the handoff and exit without blocking on approval (the nonblocking
- * agent-safe flow — `rfcs/035`); `runDeviceCodeLogin` composes it for the
- * one-shot path.
+ * agent-safe flow — `rfcs/035`).
  *
  * Throws `DeviceCodeLoginError` with a stable `code` on terminal failure.
  */
 export async function authorizeDeviceCode(options: {
   serverUrl: string;
   clientName?: string;
-  /** Ask for a one-time grant instead of a device session. */
-  grant?: AgentKeyGrantRequest;
+  /** The one-time grant asked for: always one, never a plain device session. */
+  grant: AgentKeyGrantRequest;
   fetchImpl?: typeof fetch;
 }): Promise<DeviceAuthorization> {
   const httpFetch = options.fetchImpl ?? fetch;
@@ -224,7 +136,7 @@ export async function authorizeDeviceCode(options: {
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       clientName: options.clientName || DEFAULT_DEVICE_LOGIN_CLIENT_NAME,
-      ...(options.grant ? { grant: options.grant } : {}),
+      grant: options.grant,
     }),
   });
   if (!authorizeRes.ok) {
@@ -266,25 +178,6 @@ interface PollOptions {
   pollIntervalMs: number;
   deadlineMs: number;
   fetchImpl?: typeof fetch;
-}
-
-/**
- * Step 3 of the device-code grant: poll the token endpoint until the user
- * approves (success), a terminal error occurs, or the client deadline passes.
- * Split out so `raft agent login wait` can resume polling with a device_code
- * issued by an earlier `login start`.
- *
- * Throws `DeviceCodeLoginError` with a stable `code` on terminal failure.
- */
-export async function pollDeviceToken(options: PollOptions): Promise<DeviceCodeLoginResult> {
-  const session = readSession(await pollTokenAnswer(options));
-  if (!session) {
-    throw new DeviceCodeLoginError(
-      "token_response_invalid",
-      "Server's token response was missing accessToken / refreshToken / userId.",
-    );
-  }
-  return session;
 }
 
 /**

@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  emptyRaftAttached,
   formatRaftFrameContentLine,
   formatRaftFrameHeader,
   parseRaftFrameHeader,
@@ -41,7 +42,9 @@ const leanSource = readFileSync(join(leanDir, "RaftFrame.lean"), "utf8");
 type LeanLine = number[];
 /** Lean's seven outputs for one input (VectorsTail.lean says what each is). */
 type LeanOutputs = [split: LeanLine[], render: LeanLine[], parsed: LeanLine[], strictOwn: LeanLine[], strictRaw: LeanLine[], raftLine: LeanLine[], gutter: LeanLine[]];
-const vectors: { leanFile: string; leanSha256: string; tailSha256: string; inputs: LeanLine[]; expected: LeanOutputs[] } = JSON.parse(
+/** Lean's output for one header input: `[0]` alone when refused, else `[1, round trip, read by the closed alphabet too]`, then key, value, key, value. */
+type LeanHeader = LeanLine[];
+const vectors: { leanFile: string; leanSha256: string; tailSha256: string; valueCharExcluded: number[]; headerInputs: LeanLine[]; headerExpected: LeanHeader[]; inputs: LeanLine[]; expected: LeanOutputs[] } = JSON.parse(
   readFileSync(join(leanDir, "raftFrame.vectors.json"), "utf8"),
 );
 
@@ -148,7 +151,7 @@ test("the shipped reader reads what Lean rendered as Lean `parse` does: one fram
     const run = readRaftAttached(lines, 0, { sender: null });
     assert.ok(run, label(index));
     // No body line holds "\n" (splitLines cut there), so joining them loses nothing.
-    assert.deepEqual(run.attached, { about: null, attachments: [], tasks: [], replyRef: null, values: [{ key: "k", text: texts(parsed).join("\n") }], skipped: [] }, label(index));
+    assert.deepEqual(run.attached, { ...emptyRaftAttached(), attachments: [], tasks: [], replyRef: null, values: [{ key: "k", text: texts(parsed).join("\n") }], skipped: [] }, label(index));
     assert.deepEqual(run.units, [{ start: 0, end: lines.length }], label(index));
     assert.equal(run.end, lines.length, label(index));
   }
@@ -224,4 +227,112 @@ test("a header value holding any break character, or the gutter, is not a header
     assert.equal(formatRaftFrameHeader("value", [["key", `a${String.fromCodePoint(code)}b`]]), null, `U+${code.toString(16)}`);
   }
   assert.notEqual(parseRaftFrameHeader("[raft value key=ab]"), null);
+});
+
+// The header proofs are stated for two value classes: `atomChar` (ASCII, the closed alphabet) and `valueChar`,
+// written to be the shipped value class (RAFT_FRAME_VALUE_SOURCE). That it IS the shipped class is checked here,
+// not assumed: Lean printed every scalar value `valueChar` is false for, and the shipped grammar is asked about
+// each of the 1,112,064 scalar values.
+test("Lean `valueChar` is the shipped header value class, on every Unicode scalar value", () => {
+  const excluded = new Set(vectors.valueCharExcluded);
+  assert.ok(excluded.size > 0 && excluded.size === vectors.valueCharExcluded.length, "the list is there, with no code point twice");
+  for (const code of excluded) assert.ok(Number.isInteger(code) && code >= 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff), `${code} is a scalar value`);
+  // Every break character and the gutter are among them (Lean `valueChar_lineSafe`).
+  for (const code of [...RAFT_FRAME_BREAKS, 0x2502]) assert.ok(excluded.has(code), `U+${code.toString(16)}`);
+  const wrong: string[] = [];
+  let read = 0;
+  for (let code = 0; code <= 0x10ffff; code++) {
+    if (code >= 0xd800 && code <= 0xdfff) continue;
+    const char = String.fromCodePoint(code);
+    const line = `[raft value key=${char}]`;
+    const header = parseRaftFrameHeader(line);
+    const printed = formatRaftFrameHeader("value", [["key", char]]);
+    const admitted = !excluded.has(code);
+    if (admitted) read++;
+    if (admitted ? header?.fields.get("key") !== char || printed !== line : header !== null || printed !== null) wrong.push(`U+${code.toString(16)}`);
+  }
+  assert.deepEqual(wrong, [], "scalar values the shipped grammar and Lean `valueChar` disagree on");
+  assert.equal(read, 0x110000 - 0x800 - excluded.size);
+});
+
+/** The fields Lean's value-class reader found, or null when it refused the line. */
+const leanFields = (lean: LeanHeader): Array<[key: string, value: string]> | null => {
+  if (lean[0]![0] === 0) return null;
+  const fields: Array<[string, string]> = [];
+  for (let at = 1; at < lean.length; at += 2) fields.push([text(lean[at]!), text(lean[at + 1]!)]);
+  return fields;
+};
+/** `atomChar`, the closed alphabet's field class, as RaftFrame.lean defines it: ASCII letters and digits and eight marks. */
+const ATOM_RUN_RE = /^[A-Za-z0-9\-_.:#@~+]*$/;
+/** A key as the shipped grammar writes it. */
+const SHIPPED_KEY_RE = /^[a-z][a-z0-9_]*$/;
+/**
+ * The stated exception of the header tests: the model's header is `[raft`, fields, `]`; a shipped header has a
+ * kind word after `[raft`, which the model does not have. A model line is given to the shipped reader with the
+ * kind `value` put in. Nothing else is adapted.
+ */
+const withKind = (line: string) => (line.startsWith("[raft") ? `[raft value${line.slice("[raft".length)}` : line);
+
+test("Lean's value-class header reader and the shipped one find the same fields, and the model reads more only where it says so", () => {
+  assert.equal(vectors.headerExpected.length, vectors.headerInputs.length);
+  const seen = { both: 0, neither: 0, modelOnly: 0, closedAlphabet: 0 };
+  vectors.headerInputs.forEach((input, index) => {
+    const line = text(input);
+    const where = `header ${index} ${JSON.stringify(line)}`;
+    const lean = vectors.headerExpected[index]!;
+    const fields = leanFields(lean);
+    const shipped = parseRaftFrameHeader(withKind(line));
+    if (fields === null) {
+      // What the model's reader refuses, the shipped reader refuses.
+      seen.neither++;
+      assert.equal(shipped, null, where);
+      return;
+    }
+    // Lean `readValueHeader_render`, evaluated: rendering what was read gives the line back.
+    assert.equal(lean[0]![1], 1, where);
+    assert.equal(`[raft${fields.map(([key, value]) => ` ${key}=${value}`).join("")}]`, line, where);
+    // The closed-alphabet reader (`readHeader`) reads the line exactly when every value is ASCII `atomChar`:
+    // widening `atomChar` itself would show here.
+    const closed = fields.every(([, value]) => ATOM_RUN_RE.test(value));
+    assert.equal(lean[0]![2], closed ? 1 : 0, where);
+    if (closed) seen.closedAlphabet++;
+    // The model reads more than the product in three stated ways, and no other: a key that is not a shipped
+    // key, an empty value, a key named twice.
+    const shippedShape = fields.every(([key, value]) => SHIPPED_KEY_RE.test(key) && value !== "") && new Set(fields.map(([key]) => key)).size === fields.length;
+    if (!shippedShape) {
+      seen.modelOnly++;
+      assert.equal(shipped, null, where);
+      assert.equal(formatRaftFrameHeader("value", fields), null, where);
+      return;
+    }
+    seen.both++;
+    assert.ok(shipped, where);
+    assert.equal(shipped.kind, "value", where);
+    assert.deepEqual([...shipped.fields], fields, where);
+    assert.equal(formatRaftFrameHeader("value", fields), withKind(line), where);
+    // Lean `renderValueHeader_lineSafe`, with the shipped tests: one line, and not a content line.
+    assert.equal(stripRaftFrameGutter(line), null, where);
+    assert.deepEqual(splitRaftFrameLines(line), [line], where);
+  });
+  for (const [shape, count] of Object.entries(seen)) assert.ok(count > 0, `the header vectors hold a line of shape ${shape}`);
+});
+
+test("the header shapes the product ships are read by Lean's value-class reader, and not by the closed alphabet's", () => {
+  const thumbsUp = String.fromCodePoint(0x1f44d);
+  const family = String.fromCodePoint(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+  const chinese = String.fromCodePoint(0x4e2d, 0x6587);
+  const shapes: Array<[line: string, fields: Array<[string, string]>]> = [
+    [`[raft emoji=${thumbsUp} count=2 reactors=@a,@b]`, [["emoji", thumbsUp], ["count", "2"], ["reactors", "@a,@b"]]],
+    [`[raft emoji=${family} count=1 reactors=@a]`, [["emoji", family], ["count", "1"], ["reactors", "@a"]]],
+    ["[raft from=?]", [["from", "?"]]],
+    [`[raft who=@${chinese} by=self]`, [["who", `@${chinese}`], ["by", "self"]]],
+  ];
+  for (const [line, fields] of shapes) {
+    const index = vectors.headerInputs.findIndex((input) => text(input) === line);
+    assert.ok(index !== -1, `${line} is a header vector`);
+    const lean = vectors.headerExpected[index]!;
+    assert.deepEqual(leanFields(lean), fields, line);
+    assert.deepEqual(lean[0], [1, 1, 0], line);
+    assert.deepEqual([...parseRaftFrameHeader(withKind(line))!.fields], fields, line);
+  }
 });

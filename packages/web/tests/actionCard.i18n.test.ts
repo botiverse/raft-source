@@ -15,7 +15,7 @@ import { zhCn as zhMessages } from "../src/i18n/messages/zh-cn";
 //   * all 8 `actionVerb()` button labels — `return "Create channel";` in a switch
 //     is not JSX, not a prop, not a template, so nothing matches it;
 //   * the whole `ResultLink` block (7 more sentences);
-//   * `Committed by`;
+//   * `Handled by` (was `Committed by`);
 //   * `"private" | "public"` interpolated as an ADJECTIVE — a raw union value
 //     used as copy, which no string scanner can ever see.
 // So this file pins behaviour, not scanner silence.

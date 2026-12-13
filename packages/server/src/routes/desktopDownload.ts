@@ -2,7 +2,6 @@ import { Router } from "express";
 import { DESKTOP_DOWNLOAD_FROM_APP, DESKTOP_DOWNLOAD_FROM_PARAM, type DesktopDownloadTarget } from "@botiverse/raft-shared";
 import { recordDesktopDownloadRequested } from "../services/desktopDownloadProductEvents";
 import { mobileDownloadChooserUrl } from "./mobileDownload";
-import { parseSignupCampaign } from "../services/signupCampaign";
 import { refuse } from "../lib/refusal";
 import { DESKTOP_SOURCE_TOKEN, desktopSourceOf, lookupDesktopSource, rememberDesktopSource } from "../services/desktopDownloadSources";
 
@@ -259,30 +258,23 @@ export function resetDesktopDownloadCacheForTest(): void {
   feedCache.clear();
 }
 
-/**
- * The installer URL with the link's campaign carried over (#proj-analytics:#52,
- * Tenny 2026-11-22): a browser records the address it finally downloaded from
- * (Windows `Zone.Identifier` `HostUrl`; Chrome checked, Edge not), and Raft
- * Desktop reads it on first launch. Only the four values
- * `desktop_download_requested` records, cleaned by the same rules
- * (parseSignupCampaign): a value that does not pass is dropped, never copied as
- * sent, and nothing else of the query (no `from`, nothing that could tie one
- * click to one install) goes through. No campaign: the URL is unchanged.
- */
-/** Hands' `?name=` (#proj-analytics:#52): the dmg is saved as `…-<token>.dmg`. */
+/** Hands' `?name=` (#proj-analytics:#52, #65): the installer is saved as `…-<token>.dmg` / `…-<token>.exe`. */
 export const DESKTOP_SOURCE_NAME_PARAM = "name";
 
 /**
- * Where to send this request: a dmg gets the source token as its file name
- * (macOS keeps no download link the app can read, see
- * services/desktopDownloadSources.ts) and none of the campaign's own values;
- * any other installer gets the campaign (installerUrlWithCampaign). `source`:
- * the token to keep, when one was given out.
+ * Where to send this request. A dmg or a Windows installer gets the source
+ * token as its file name (services/desktopDownloadSources.ts) and none of the
+ * campaign's own values: Raft Desktop reads the token from the file name on its
+ * first launch. Windows used to read the browser's `Zone.Identifier` `HostUrl`
+ * instead, but Hands 302s an installer to a signed R2 address and that final
+ * address is what the browser records, so it never named Hands nor carried the
+ * campaign (#proj-analytics:#65). Other installers (Linux) read nothing and get
+ * the plain URL. `source`: the token to keep, when one was given out.
  */
 export function installerRedirect(url: string, query: Record<string, unknown>): { location: string; source: ReturnType<typeof desktopSourceOf> } {
   try {
     const parsed = new URL(url);
-    if (!parsed.pathname.toLowerCase().endsWith(".dmg")) return { location: installerUrlWithCampaign(url, query), source: null };
+    if (!/\.(dmg|exe)$/i.test(parsed.pathname)) return { location: url, source: null };
     const source = desktopSourceOf(query);
     if (!source) return { location: url, source: null };
     parsed.searchParams.set(DESKTOP_SOURCE_NAME_PARAM, source.token);
@@ -290,35 +282,6 @@ export function installerRedirect(url: string, query: Record<string, unknown>): 
   } catch {
     return { location: url, source: null };
   }
-}
-
-export function installerUrlWithCampaign(url: string, query: Record<string, unknown>): string {
-  // Never in the way of the download: any failure hands out the plain URL.
-  try {
-    return withCampaign(url, query);
-  } catch {
-    return url;
-  }
-}
-
-function withCampaign(url: string, query: Record<string, unknown>): string {
-  const campaign = parseSignupCampaign({
-    utm_source: query.utm_source,
-    utm_medium: query.utm_medium,
-    utm_campaign: query.utm_campaign,
-    referrer_domain: query.ref_domain,
-  });
-  const pairs: Array<[string, string | undefined]> = [
-    ["utm_source", campaign.utm_source],
-    ["utm_medium", campaign.utm_medium],
-    ["utm_campaign", campaign.utm_campaign],
-    ["ref_domain", campaign.referrer_domain],
-  ];
-  const kept = pairs.filter((pair): pair is [string, string] => typeof pair[1] === "string");
-  if (kept.length === 0) return url;
-  const parsed = new URL(url);
-  for (const [key, value] of kept) parsed.searchParams.set(key, value);
-  return parsed.toString();
 }
 
 export const desktopDownloadRouter: Router = Router();
@@ -330,7 +293,8 @@ desktopDownloadRouter.get("/platforms", async (_req, res) => {
 });
 
 /**
- * The campaign values behind a Mac dmg's source token, for Raft Desktop's first
+ * The campaign values behind an installer's source token (a Mac dmg's or a
+ * Windows installer's file name), for Raft Desktop's first
  * launch: `{ utm_source?, utm_medium?, utm_campaign?, ref_domain? }`. Public
  * and read-only: a token names a campaign, never a person or a request. An
  * unknown or malformed token is a plain 404. Rate-limited per IP with the rest

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { IntlShape } from "react-intl";
 import { WORKERS_SNAPSHOT_STALE_MS } from "@botiverse/raft-shared";
-import type { AgentWorkersChangedEvent, WorkerStopOutcome, WorkerTimelineResponse, WorkersReadResponse, WorkersReadRow, WorkersRecentResponse } from "@botiverse/raft-shared";
+import type { AgentWorkersChangedEvent, WorkerStopOutcome, WorkerTimelineResponse, WorkersReadResponse, WorkersReadRow, WorkersRecentResponse, WorkersSnapshotComputer } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { showToast } from "../toastBridge";
 import { getSocket } from "../../api/socket";
@@ -52,6 +52,8 @@ export interface AgentWorkersView {
   /** `loading` until the first answer; `unknown`: no snapshot (an offline or older Computer, or none yet). */
   status: "loading" | "unknown" | "known";
   workers: readonly WorkersReadRow[];
+  /** The agent's Workers the server's snapshot caps dropped (not in `workers`): "N more not shown". 0 from an older server. */
+  omitted: number;
   /** When this tab took the latest read (the server's `inToolForMs` is as of then). */
   readAtMs: number;
   /** When the server received the rows' snapshot, on this tab's clock (from the server's age at the latest read). */
@@ -59,6 +61,8 @@ export interface AgentWorkersView {
   stale: boolean;
   /** Now, as of the latest read or freshness tick (for ages). */
   nowMs: number;
+  /** The Workers' Computer (cores, load), when the server gave it to this viewer (worker-observed-v1, `viewMachines`). */
+  computer?: WorkersSnapshotComputer;
   /** A Stop went through: the row goes at once, and the rows are read again shortly. */
   markStopped: (worker: string) => void;
   /** Read now (the Workers view was opened: its rows may have aged while another view was shown). */
@@ -144,8 +148,8 @@ export function useAgentWorkers(agentId: string, enabled: boolean, panelOpen = f
     };
   }, [agentId, enabled, refresh]);
 
-  // Open on screen with Worker rows: read every 30 s while the page is visible.
-  const showsRows = read.answer?.status === "known" && read.answer.workers.length > 0;
+  // Open on screen with Worker rows (or "N more not shown" alone): read every 30 s while the page is visible.
+  const showsRows = read.answer?.status === "known" && (read.answer.workers.length > 0 || (read.answer.omitted ?? 0) > 0);
   useEffect(() => {
     if (!enabled || !panelOpen || !showsRows) return;
     return startVisiblePoll(() => void refresh(), { intervalMs: WORKERS_PANEL_REREAD_MS });
@@ -176,10 +180,12 @@ export function useAgentWorkers(agentId: string, enabled: boolean, panelOpen = f
     return {
       status: answer === null ? "loading" : answer.status,
       workers,
+      omitted: Math.max(0, known?.omitted ?? 0),
       readAtMs,
       receivedAtMs,
       stale,
       nowMs,
+      ...(known?.computer ? { computer: known.computer } : {}),
       markStopped,
       refresh,
     };

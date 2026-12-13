@@ -1,9 +1,8 @@
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { test } from "vitest";
 import { parkInviteRowsAfterStarts } from "../test/externalInviteFixture";
@@ -12,9 +11,10 @@ import * as schema from "../db/schema";
 import { channelExternalInvites, channelServerConnectRequests, featureFlagRules, featureFlags, jointChannelServers, serverMembers, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { createChannel } from "./channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "./channelConversionService";
+import { startChannelToJointConversion } from "./channelConversionService";
 import { advanceExternalConnect, approveServerConnectRequest, connectServersWithInvite, type ServerConnectOutcome } from "./externalInviteConnectService";
 import { createServer } from "./serverService";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // Several servers connected with one external invite (#wg-rbac:#16
 // multi-connect) against what races them on that invite. PGlite runs one
@@ -121,7 +121,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "external-multi-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
@@ -171,7 +171,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         assert.deepEqual(chosen.servers.map((outcome) => outcome.state), ["connecting", "connecting", "awaiting_approval"]);
         const reserved = await inviteRow(invite.id);
         assert.ok(reserved.connectConversionJobId);
-        assert.equal((await runChannelConversionJob(reserved.connectConversionJobId)).status, "done");
+        assert.equal((await runConversionJobToEnd(reserved.connectConversionJobId)).status, "done");
         assert.equal((await advanceExternalConnect(invite.id))?.targetServerId, first.server.id);
         const queued = await inviteRow(invite.id);
         assert.deepEqual({ status: queued.status, head: queued.connectServerId, queue: queued.connectQueuedServerIds }, { status: "connecting", head: second.server.id, queue: [] });
@@ -203,8 +203,8 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       {
         const host = await seedServer("twice-host");
         const room = await host.channel();
-        const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: room.id, createdByUserId: host.owner.id });
-        assert.equal((await runChannelConversionJob(job.id)).status, "done");
+        const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: room.id, createdByUserId: host.owner.id, mode: "fenced" });
+        assert.equal((await runConversionJobToEnd(job.id)).status, "done");
         const invitee = await seedUser("twice");
         const a = await seedServer("a", invitee);
         const b = await seedServer("b", invitee);

@@ -463,11 +463,14 @@ export async function applyCutoverDecision(
   };
   try {
     if (decision.kind === "move") {
+      // Stripe has no next invoice for one set to end (`invoice_upcoming_none`, test mode 12-01): it is
+      // previewed as if kept, which is what its letter says keeping it costs. Nothing is written by a preview.
+      const kept = decision.ending ? { cancel_at_period_end: false } : {};
       // 1. Stripe's own answer for the new Price, before anything is written.
       const before = await stripe.invoices.createPreview({
         subscription: sub.stripeSubscriptionId,
         preview_mode: "recurring",
-        subscription_details: { items: [{ id: decision.itemId, price: decision.newPriceId, quantity: decision.newQuantity }], proration_behavior: "none" },
+        subscription_details: { items: [{ id: decision.itemId, price: decision.newPriceId, quantity: decision.newQuantity }], proration_behavior: "none", ...kept },
       });
       outcome.nextInvoice = { before: before.total_excluding_tax, after: null, expectedCents: decision.newCents };
       const beforeProblem = previewProblem(before, decision.newCents);
@@ -476,6 +479,7 @@ export async function applyCutoverDecision(
         return outcome;
       }
       // 2. The write, under the server lock, if nothing changed since it was read.
+      let endingLost = false;
       const changed = await deps.lock(sub.serverId, async () => {
         const fresh = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId, { expand: ["customer"] });
         const item = fresh.items.data.find((candidate) => candidate.id === decision.itemId);
@@ -487,7 +491,10 @@ export async function applyCutoverDecision(
           item && item.price.id !== sub.priceId && `price ${item.price.id}`,
           item && item.quantity !== sub.seatQuantity && `quantity ${item.quantity}`,
           item && item.current_period_end !== (sub.periodEnd ? sub.periodEnd.getTime() / 1000 : null) && "a new period",
-          (fresh.cancel_at_period_end || fresh.cancel_at != null || fresh.schedule != null || fresh.pending_update != null || fresh.pause_collection != null) && "cancelling, scheduled, held or paused",
+          fresh.cancel_at_period_end !== (decision.ending === true) && (fresh.cancel_at_period_end ? "set to cancel" : "no longer set to cancel"),
+          // Set to end, Stripe's `cancel_at` is the period end; any other date is a cancel on a chosen day.
+          fresh.cancel_at != null && !(decision.ending && fresh.cancel_at === item?.current_period_end) && "cancelling on a date",
+          (fresh.schedule != null || fresh.pending_update != null || fresh.pause_collection != null) && "scheduled, held or paused",
           hasDiscount && "a discount on the subscription, its item or the customer",
           hasTax && "tax on the subscription",
           fresh.items.data.length > 1 && "another item beside Pro",
@@ -495,7 +502,7 @@ export async function applyCutoverDecision(
           Math.max(1, await deps.people(sub.serverId)) !== decision.newQuantity && "the people count changed",
         ].filter(Boolean);
         if (differences.length > 0) return differences.join(", ");
-        await stripe.subscriptions.update(sub.stripeSubscriptionId, {
+        const updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
           items: [{ id: decision.itemId, price: decision.newPriceId, quantity: decision.newQuantity }],
           proration_behavior: decision.proration,
           metadata: {
@@ -514,6 +521,8 @@ export async function applyCutoverDecision(
             [CUTOVER_REFUND_KEY]: decision.refundCents > 0 ? `pending:${decision.refundCents}` : "",
           },
         }, { idempotencyKey: `raft-pro-pricing-cutover-${sub.stripeSubscriptionId}-${decision.newPriceId}-${decision.newQuantity}-${decision.proration}-${decision.refundCents}` });
+        // Changing the item leaves the cancel as it was; were it ever cleared, the owner would be billed past the end they chose.
+        endingLost = decision.ending === true && updated.cancel_at_period_end !== true;
         return null;
       });
       if (changed) {
@@ -521,10 +530,14 @@ export async function applyCutoverDecision(
         return outcome;
       }
       outcome.priceChange = "moved";
+      if (endingLost) {
+        outcome.error = "the move cleared its cancel at period end: set it to cancel again in Stripe; refund not made";
+        return outcome;
+      }
       // 3. Read back.
       await deps.refresh(sub.serverId);
       outcome.peopleAfter = Math.max(1, await deps.people(sub.serverId));
-      const after = await stripe.invoices.createPreview({ subscription: sub.stripeSubscriptionId, preview_mode: "recurring" });
+      const after = await stripe.invoices.createPreview({ subscription: sub.stripeSubscriptionId, preview_mode: "recurring", ...(decision.ending ? { subscription_details: kept } : {}) });
       outcome.nextInvoice.after = after.total_excluding_tax;
       const afterProblem = previewProblem(after, decision.newCents);
       if (afterProblem) {

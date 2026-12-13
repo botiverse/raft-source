@@ -1,6 +1,5 @@
 import { useCallback, useMemo } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { useOwnAssistantDmId } from "../assistant/assistantClient";
 import { useServerStore } from "../store/serverStore";
 import { railModeForPath } from "../navigation/surfaces";
 import type { RailMode } from "../navigation/surfaces";
@@ -35,7 +34,6 @@ export function useRailMode() {
   const guest = useServerStore((s) => s.current?.role === "guest");
   const pathBase = serverSlug ? `/s/${serverSlug}` : "";
   const liveLocation = useLiveLocation();
-  const assistantDmId = useOwnAssistantDmId();
 
   // While the ⌘K search overlay floats over a page, the URL is /search but the
   // page behind it (and its sidebar) is the overlay's background: settings stays
@@ -69,7 +67,7 @@ export function useRailMode() {
       navigate("/");
       return;
     }
-    const place = placeFor(serverSlug, mode, { guest, assistantDmId: assistantDmId ?? null });
+    const place = placeFor(serverSlug, mode, { guest });
     const live = liveLocation();
     if (mode === "search") {
       navigate(place, {
@@ -81,7 +79,7 @@ export function useRailMode() {
     }
     const sameConversation = mode === "chat" && place.split("?", 1)[0] === live.pathname;
     navigate(sameConversation ? `${live.pathname}${live.search}` : place);
-  }, [assistantDmId, guest, liveLocation, serverSlug, navigate]);
+  }, [guest, liveLocation, serverSlug, navigate]);
 
   return { railMode, currentMode, selectRailMode, savedPage };
 }

@@ -141,12 +141,12 @@ test("opened and reconnects re-read once per burst", async () => {
   assert.equal(useToAnswerStore.getState().count, 2);
 });
 
-test("a deadline ends its row with no event; a failed first read says so, a failed re-read keeps the rows", async () => {
-  fixture.responses.push({ items: [item("m1", { kind: "request", expiresAt: "2026-11-27T10:06:00.000Z" }), item("m2")], count: 2 });
+test("a request card's deadline ends its row with no event (a question's never: soft expiry); a failed first read says so, a failed re-read keeps the rows", async () => {
+  fixture.responses.push({ items: [item("m1", { kind: "request", expiresAt: "2026-11-27T10:06:00.000Z" }), item("m2"), item("m3", { kind: "question", expiresAt: "2026-11-27T10:06:00.000Z" })], count: 3 });
   await loadToAnswer("srv-1");
   await vi.advanceTimersByTimeAsync(60_000);
   assert.deepEqual(useToAnswerStore.getState().ended, { m1: { state: "expired" } });
-  assert.equal(useToAnswerStore.getState().count, 1);
+  assert.equal(useToAnswerStore.getState().count, 2);
 
   fixture.responses.push(new Error("offline"));
   await loadToAnswer("srv-1");

@@ -1,0 +1,13 @@
+{
+  "package": "@botiverse/raft-message-sync-core",
+  "version": "0.1.0-dev.c1e7d08196",
+  "file": "vendor/raft-message-sync-core-0.1.0-dev.c1e7d08196.tgz",
+  "sha256": "76ad77608427507bec6729c1684724291453681249713687e412c439222a2386",
+  "sourceRepo": "botiverse/mobile",
+  "sourcePullRequest": "botiverse/mobile#6589",
+  "sourceCommit": "c1e7d0819616bcf4da791b638d584a6622850687",
+  "ciRun": "https://github.com/botiverse/mobile/actions/runs/47910376435",
+  "ciRunId": "47910376435",
+  "ciArtifactId": "16100203805",
+  "ciArtifactName": "raft-message-sync-core-npm-tarball-0.1.0-dev.c1e7d08196"
+}

@@ -21,6 +21,7 @@ import {
   type AnnouncementReplacement,
 } from "@botiverse/raft-shared/announcement-version-rules";
 import { getDb } from "../db/index";
+import { safeAddTraceEvent } from "../tracing/semanticTrace";
 import { evaluateFeatureFlags } from "./featureFlagService";
 import {
   announcementAuditEvents,
@@ -411,22 +412,6 @@ export function announcementActiveVersionSql(now: Date): SQL {
 }
 
 /**
- * SQL predicate for whether an `announcements` row can be dismissed at `now`:
- * the active-version window without `notReplaced`. A client that loaded a
- * version before a later one replaced it still shows the old one until it
- * refetches; dismissing it there must be recorded so the series'
- * `dismissal_floor_version` rule can carry it to the replacing version.
- */
-function announcementDismissibleSql(now: Date): SQL {
-  return and(
-    eq(announcements.status, "published"),
-    isNull(announcements.deletedAt),
-    lte(announcements.startsAt, now),
-    or(isNull(announcements.endsAt), gt(announcements.endsAt, now)),
-  )!;
-}
-
-/**
  * A dismissal of an earlier version counts for this one from its
  * `dismissal_floor_version` on: a version published "show again" has its own
  * number as the floor, otherwise it inherits the previous version's floor.
@@ -742,30 +727,86 @@ export async function listUndismissedForUser(
   return stack.map((item) => item.id === row.id ? head : toAnnouncement(item, user.displayLanguage, serverId));
 }
 
+/** Why a dismissal was not recorded; a bounded trace value. */
+type DismissNotFoundReason = "unknown" | "deleted" | "draft" | "expired" | "not_started";
+
+/**
+ * Whether a dismissal of this row can be recorded at `now`. Only facts about
+ * the announcement itself count: published, not deleted, already started.
+ * A replaced version is recordable: a client that loaded it before a later
+ * version replaced it still shows the old one until it refetches, and the
+ * series' `dismissal_floor_version` rule carries that dismissal to the
+ * replacing version. `ends_at` is not checked: a click just after the end
+ * still records. Returns null when recordable.
+ */
+function dismissNotRecordableReason(
+  row: { status: string; deletedAt: Date | null; startsAt: Date | null } | undefined,
+  now: Date,
+): DismissNotFoundReason | null {
+  if (!row) return "unknown";
+  if (row.deletedAt) return "deleted";
+  if (row.status === "draft") return "draft";
+  if (row.status !== "published") return "expired";
+  // A published row without a start time has not started (`starts_at <= now` is not true in SQL).
+  if (!row.startsAt || row.startsAt.getTime() > now.getTime()) return "not_started";
+  return null;
+}
+
+/**
+ * Records that `userId` has read `announcementId`.
+ *
+ * A dismissal is a fact about the reader ("I read X"), so at write time only
+ * facts about the announcement itself are checked: it exists, is published, is
+ * not deleted and has started (`dismissNotRecordableReason`). Audience
+ * eligibility, audience rules and `ends_at` are not checked. They used to be,
+ * and anything that changed between the row being shown and the click lost
+ * the read: switching to another Server, upgrading a Computer under a
+ * `computer_version` rule, a role or feature flag flip, the end time passing,
+ * or a membership change. The user then saw the same announcement again.
+ *
+ * Dropping those checks is safe:
+ * - Announcement ids are random UUIDs that reach a reader only through their
+ *   own `/active` response.
+ * - A dismissal row only suppresses delivery to that same user; it never
+ *   changes what anyone else is shown.
+ * - Draft, deleted, expired, unknown and not-yet-started ids still return
+ *   false (the route answers the same 404 `announcement_not_found` for all of
+ *   them), so the endpoint is not an existence oracle for unpublished
+ *   announcements.
+ *
+ * Records an `announcement.dismiss` trace event with bounded fields only:
+ * `outcome` (recorded | already_dismissed | not_found), `not_found_reason`
+ * (only on not_found), and on recordable rows `ended`.
+ */
 export async function dismiss(
   userId: string,
   announcementId: string,
   now = currentDate(),
-  serverId?: ServerId,
-  client?: AnnouncementClient | null,
-  platform: AnnouncementRulePlatform | null = null,
 ): Promise<boolean> {
   const db = getDb();
-  const [found] = await db
-    .select({ id: announcements.id, audience: announcements.audience })
+  const [row] = await db
+    .select({ status: announcements.status, deletedAt: announcements.deletedAt, startsAt: announcements.startsAt, endsAt: announcements.endsAt })
     .from(announcements)
-    .where(and(
-      eq(announcements.id, announcementId),
-      audienceEligibility(userId, serverId, client),
-      announcementDismissibleSql(now),
-    ))
+    .where(eq(announcements.id, announcementId))
     .limit(1);
-  const [exists] = found ? await filterByRules([found], userId, serverId, platform, now) : [];
-  if (!exists) return false;
-  await db
+  const notFoundReason = dismissNotRecordableReason(row, now);
+  if (notFoundReason || !row) {
+    safeAddTraceEvent("announcement.dismiss", () => ({ outcome: "not_found", not_found_reason: notFoundReason ?? "unknown" }));
+    return false;
+  }
+  // Dismissal rows may come from readers outside the announcement's audience
+  // (audience and rules are not checked above). Anything that later counts
+  // dismissals, such as reach or read rates for operators, must count only
+  // readers who were in the audience. This change rests on that assumption.
+  const inserted = await db
     .insert(userAnnouncementDismissals)
     .values({ userId, announcementId })
-    .onConflictDoNothing();
+    .onConflictDoNothing()
+    .returning({ userId: userAnnouncementDismissals.userId });
+  safeAddTraceEvent("announcement.dismiss", () => ({
+    outcome: inserted.length > 0 ? "recorded" : "already_dismissed",
+    ended: row.endsAt !== null && row.endsAt.getTime() <= now.getTime(),
+  }));
   return true;
 }
 

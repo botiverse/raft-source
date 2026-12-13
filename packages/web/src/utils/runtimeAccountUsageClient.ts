@@ -81,8 +81,9 @@ function readResultOf(value: unknown): RuntimeAccountUsageReadResult {
   return { state: "missing", snapshot: null };
 }
 
-type GetJson = (url: string) => Promise<RuntimeAccountUsageReadResult>;
-type PostJson = (url: string, body: unknown) => Promise<RuntimeAccountUsageRefreshResult>;
+// `serverId`: sent as X-Server-Id, the server the URL names, not whichever is current when the request leaves (#proj-frontend:#141).
+type GetJson = (url: string, serverId: string) => Promise<RuntimeAccountUsageReadResult>;
+type PostJson = (url: string, body: unknown, serverId: string) => Promise<RuntimeAccountUsageRefreshResult>;
 
 function requestKey(serverId: string, machineId: string, provider: RuntimeAccountUsageProvider): string {
   return `${serverId}\0${machineId}\0${provider}`;
@@ -121,7 +122,7 @@ export class RuntimeAccountUsageClient {
     const pending = this.reads.get(key);
     if (pending) return pending;
     const url = `/servers/${serverId}/machines/${machineId}/runtime-account-usage/${provider}`;
-    const request = this.getJson(url).then((answer) => {
+    const request = this.getJson(url, serverId).then((answer) => {
       const value = readResultOf(answer);
       this.store(serverId, machineId, provider, value);
       return value;
@@ -154,7 +155,7 @@ export class RuntimeAccountUsageClient {
       if (this.refreshStartedAt.get(key) === startedAt) this.refreshStartedAt.delete(key);
     };
     const url = `/servers/${serverId}/machines/${machineId}/runtime-account-usage/${provider}/refresh`;
-    const request = this.postJson(url, { reason }).then((reply) => {
+    const request = this.postJson(url, { reason }, serverId).then((reply) => {
       const result = withValidSnapshot(reply);
       // A manual refresh can wait for the machine's reply (server relay): a
       // `fresh` result carries the snapshot itself. Write it in the read-path
@@ -162,7 +163,7 @@ export class RuntimeAccountUsageClient {
       if (result.state === "fresh" && result.snapshot) {
         this.store(serverId, machineId, provider, { state: "fresh", snapshot: result.snapshot });
       }
-      if (result.state === "timeout" || result.state === "computer_offline") giveWindowBack();
+      if (result.state === "timeout" || result.state === "computer_offline" || result.state === "unsupported") giveWindowBack();
       return result;
     }, (error: unknown) => {
       giveWindowBack();
@@ -211,6 +212,6 @@ export class RuntimeAccountUsageClient {
 }
 
 export const runtimeAccountUsageClient = new RuntimeAccountUsageClient(
-  async (url) => (await api.get<RuntimeAccountUsageReadResult>(url, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS } })).data,
-  async (url, body) => (await api.post<RuntimeAccountUsageRefreshResult>(url, body, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS } })).data,
+  async (url, serverId) => (await api.get<RuntimeAccountUsageReadResult>(url, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS, "X-Server-Id": serverId } })).data,
+  async (url, body, serverId) => (await api.post<RuntimeAccountUsageRefreshResult>(url, body, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS, "X-Server-Id": serverId } })).data,
 );

@@ -118,7 +118,7 @@ import { followerRecipients, recordArtifactEvent } from "./events";
 import { actorsWhoCanViewArtifact } from "./visibility";
 import { claimCommentImages, commentImagesPart } from "./commentImages";
 import { changeResolution, noteVersionFor, reopenThreadsOf, resolvableThread } from "./resolutions";
-import { ARTIFACT_FOLLOWER_NOTICE_KEY, autoSubscribe, dropPendingNotice, followersOf, noticeComment, sendQueued, type NotifiedAgent, type QueuedNotice } from "./notices";
+import { ARTIFACT_FOLLOWER_NOTICE_KEY, autoSubscribe, autoSubscribeOnMention, dropPendingNotice, followersOf, noticeComment, sendQueued, type NotifiedAgent, type QueuedNotice } from "./notices";
 import {
   artifactComments,
   artifactItems,
@@ -304,33 +304,42 @@ export async function resolveMentions(agent: ArtifactAgent, item: ArtifactItemRo
 }
 
 /**
- * Auto-subscribe mentioned users who can see `item` now (standing in its server
- * and seeing `item`, or in another participating server of its joint channel),
- * skipping the author and anyone who cannot see `item` (Warden, #16338).
- * When newly subscribed, advances their read position to `beforePosition`
- * (just before the mentioning comment/review/edit) so the mention itself stays
- * unread without turning prior history unread (Tenny, #16338).
+ * Auto-subscribe mentioned people and agents who can see `item` now (standing
+ * in its server and seeing `item`, or in another participating server of its
+ * joint channel), skipping the author and anyone who cannot see `item` (Warden,
+ * #16338; aligned with Thread and Task for agents and re-mentions after
+ * unfollow, #proj-workspace:#471).
+ *
+ * When a human is newly subscribed (or reactivated after an explicit unfollow),
+ * advances their read position to `beforePosition` (just before the mentioning
+ * comment/review/edit) so the mention itself stays unread without turning prior
+ * history unread (Tenny, #16338). An agent's read position is never moved by a
+ * mention notice.
  */
-export async function autoSubscribeMentionedUsers(
+export async function autoSubscribeMentionedActors(
   tx: DatabaseExecutor,
   item: ArtifactItemRow,
   candidates: readonly ArtifactActorRef[],
   author: ArtifactActorRef,
   beforePosition: number,
-): Promise<void> {
-  const uniqueIds = [...new Set(
-    candidates
-      .filter((actor) => actor.type === "user" && !(author.type === "user" && author.id === actor.id))
-      .map((actor) => actor.id),
-  )];
-  if (uniqueIds.length === 0) return;
-  const users = uniqueIds.map((id) => ({ type: "user" as const, id }));
+): Promise<Set<string>> {
+  const newlyFollowedAgents = new Set<string>();
+  const seen = new Set<string>();
+  const actors: ArtifactActorRef[] = [];
+  for (const actor of candidates) {
+    if (actor.type === author.type && actor.id === author.id) continue;
+    const key = `${actor.type}:${actor.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    actors.push(actor);
+  }
+  if (actors.length === 0) return newlyFollowedAgents;
   const inServer = await actorsWhoCanViewArtifact(
-    users.map((actor) => ({ ...actor, serverId: item.serverId })),
+    actors.map((actor) => ({ ...actor, serverId: item.serverId })),
     item,
     { requireStanding: true },
   );
-  const left = users.filter((_, index) => !inServer[index]);
+  const left = actors.filter((_, index) => !inServer[index]);
   const jointPeers = left.length === 0 || item.homeKind !== "conversation"
     ? new Set<string>()
     : new Set((await jointViewersOf({
@@ -340,15 +349,18 @@ export async function autoSubscribeMentionedUsers(
       homeChannelId: item.homeChannelId,
       author: { type: item.createdByType, id: item.createdById },
     }, left, WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY)).keys());
-  for (let i = 0; i < users.length; i += 1) {
-    const user = users[i]!;
-    if (inServer[i] || jointPeers.has(`user:${user.id}`)) {
-      const newlySubscribed = await autoSubscribe(tx, item.id, user, "followed");
-      if (newlySubscribed && beforePosition > 0) {
-        await advanceReadPosition(user, item.id, beforePosition, tx);
+  for (let i = 0; i < actors.length; i += 1) {
+    const actor = actors[i]!;
+    if (inServer[i] || jointPeers.has(`${actor.type}:${actor.id}`)) {
+      const activated = await autoSubscribeOnMention(tx, item.id, actor);
+      if (activated && actor.type === "agent") {
+        newlyFollowedAgents.add(actor.id);
+      } else if (activated && actor.type === "user" && beforePosition > 0) {
+        await advanceReadPosition(actor, item.id, beforePosition, tx);
       }
     }
   }
+  return newlyFollowedAgents;
 }
 
 /**
@@ -498,8 +510,8 @@ export async function insertComment(tx: DatabaseExecutor, input: {
     ],
   });
   const newlySubscribed = await autoSubscribe(tx, locked.id, author, "commented");
-  await autoSubscribeMentionedUsers(tx, locked, input.mentions, author, locked.lastPosition);
-  const noticed = await noticeComment({ executor: tx, outbox: input.outbox, item: updated!, comment: comment!, mentioned: input.mentionedAgents, now, following, ...(input.quiet ? { quiet: input.quiet } : {}) });
+  const newlyFollowedAgents = await autoSubscribeMentionedActors(tx, locked, input.mentions, author, locked.lastPosition);
+  const noticed = await noticeComment({ executor: tx, outbox: input.outbox, item: updated!, comment: comment!, mentioned: input.mentionedAgents, now, following, newlyFollowedAgents, ...(input.quiet ? { quiet: input.quiet } : {}) });
   return { kind: "written", comment: comment!, version, newlySubscribed, eventId: event.id, ...noticed };
 }
 
@@ -513,7 +525,7 @@ export async function insertComment(tx: DatabaseExecutor, input: {
  * whether the actor was not already following.
  */
 export async function follow(itemId: string, actor: ArtifactActorRef): Promise<boolean> {
-  return getDb().transaction(async (tx) => {
+  const changed = await getDb().transaction(async (tx) => {
     const [before] = await tx.select({ unsubscribedAt: artifactSubscriptions.unsubscribedAt }).from(artifactSubscriptions).where(and(
       eq(artifactSubscriptions.itemId, itemId),
       eq(artifactSubscriptions.actorType, actor.type),
@@ -532,6 +544,8 @@ export async function follow(itemId: string, actor: ArtifactActorRef): Promise<b
     }
     return !wasFollowing;
   });
+  if (changed && actor.type === "agent") announceArtifactChanged(itemId, "followers");
+  return changed;
 }
 
 /**
@@ -569,6 +583,7 @@ export async function unfollow(itemId: string, actor: ArtifactActorRef, outbox?:
     return { changed: !wasUnfollowed || withdrawn > 0, pushEventId };
   });
   if (pushEventId && outbox) await outbox.push(pushEventId);
+  if (changed && actor.type === "agent") announceArtifactChanged(itemId, "followers");
   return changed;
 }
 

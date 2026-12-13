@@ -41,7 +41,7 @@ export async function watchArtifact(reader: AppWebReader, ref: string): Promise<
   if (id === null) return null;
   try {
     const item = await readableItemFor(reader, id);
-    return { id: item.id, parts: accessOf(reader, item).comments ? ["comments", "version", "working"] : ["version"] };
+    return { id: item.id, parts: accessOf(reader, item).comments ? ["comments", "version", "working", "followers"] : ["version"] };
   } catch (error) {
     // Its one 404 and the deployment's 403: not readable.
     if (error instanceof ArtifactWebFailure) return null;

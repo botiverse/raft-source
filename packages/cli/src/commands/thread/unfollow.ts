@@ -8,6 +8,7 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
+import { raftHoldsLineBreak, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
 import { isAppTarget, runAppTopicFollow } from "../inbox/_appChoices";
@@ -47,9 +48,12 @@ export function parseThreadTarget(target: string): string | null {
 }
 
 export function formatUnfollowThreadResult(target: string): string {
+  // A target that holds a line break is `?` (raftOneLineValue), and the sentence names no command built from it.
   return [
-    `Unfollowed ${target}. Ordinary delivery for this thread has stopped.`,
-    `A later personal @mention arrives and re-follows you; that delivery reminds you to run: raft thread unfollow --target ${JSON.stringify(target)}`,
+    `Unfollowed ${raftOneLineValue(target)}. Ordinary delivery for this thread has stopped.`,
+    raftHoldsLineBreak(target)
+      ? "A later personal @mention arrives and re-follows you."
+      : `A later personal @mention arrives and re-follows you; that delivery reminds you to run: raft thread unfollow --target ${JSON.stringify(target)}`,
     "Posting in this thread re-follows you automatically.",
   ].join("\n");
 }
@@ -65,7 +69,7 @@ export const threadUnfollowCommand = defineCommand(
       },
       PEER_KIND_OPTION,
       {
-        flags: "--reason <reason>",
+        flags: "--reason <reason>", mayHoldLines: true,
         description: "Short reason shown in the thread-local unfollow notice (not for an App Topic)",
       },
     ],

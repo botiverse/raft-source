@@ -280,3 +280,74 @@ test("OarAgentHost still hands back non-SessionNotFoundError Claude resume failu
     await h.cleanup();
   }
 });
+
+test("OarAgentHost.supports routes detected Claude CLI < 2.1.280 directly to legacy without entering OAR (#raft-feature-flag:#85)", async () => {
+  for (const version of ["2.1.278 (Claude Code)", "2.1.114 (Claude Code)", "2.0.76", "unparseable"]) {
+    const h = await harness({ deps: { platform: "linux", detectedRuntimeCliVersion: (id) => (id === "claude" ? version : undefined) } });
+    try {
+      assert.deepEqual(
+        h.host.supports(request({ config: claudeConfig() })),
+        { ok: false, reason: "claude_version_unsupported" },
+        version,
+      );
+      // Explicit custom command defers to prepareClaudeOarLaunch so a custom >= 2.1.280 binary can still run on OAR.
+      assert.deepEqual(
+        h.host.supports(request({
+          config: claudeConfig({
+            runtimeConfig: {
+              version: 1,
+              runtime: "claude",
+              provider: { kind: "default" },
+              model: { kind: "preset", id: "sonnet" },
+              mode: { kind: "default" },
+              command: "/opt/new-claude/claude",
+            } as never,
+          }),
+        })),
+        { ok: true },
+        `custom command bypasses host detected version (${version})`,
+      );
+    } finally {
+      await h.cleanup();
+    }
+  }
+  for (const version of ["2.1.280 (Claude Code)", "2.1.326 (Claude Code)", undefined]) {
+    const h = await harness({ deps: { platform: "linux", detectedRuntimeCliVersion: (id) => (id === "claude" ? version : undefined) } });
+    try {
+      assert.deepEqual(h.host.supports(request({ config: claudeConfig() })), { ok: true }, String(version));
+    } finally {
+      await h.cleanup();
+    }
+  }
+});
+
+test("OarAgentHost skips daemon.agent.oar.fallback on prelaunchRoute decline (#raft-feature-flag:#85)", async () => {
+  const h = await harness({
+    deps: {
+      platform: "linux",
+      prepareLaunch: async () => {
+        throw new OarLaunchDeclined("claude_version_unsupported", "Claude Code CLI 2.1.278 is older than 2.1.280", { prelaunchRoute: true });
+      },
+    },
+  });
+  try {
+    const outcome = await h.host.start(request({
+      agentId: "agent-claude-old",
+      launchId: "launch-old",
+      config: claudeConfig({ sessionId: "sess-1" }),
+      wakeMessage: message("m-old"),
+    }));
+    assert.equal(outcome.kind, "fallback");
+    if (outcome.kind === "fallback") {
+      assert.equal(outcome.reason, "claude_version_unsupported");
+      assert.equal(outcome.prelaunchRoute, true);
+    }
+    assert.equal(
+      h.events.some((event) => event.name === "daemon.agent.oar.fallback"),
+      false,
+      "pre-launch version route must NOT emit daemon.agent.oar.fallback",
+    );
+  } finally {
+    await h.cleanup();
+  }
+});

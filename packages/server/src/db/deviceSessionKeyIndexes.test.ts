@@ -91,6 +91,9 @@ test("on a migrated (small) database the migration built them, and the revoke ca
                 // card messages by the channel they name (an expression key).
                 : spec.name === "idx_action_cards_prepared_unknown_root"
                   ? `EXPLAIN SELECT id FROM "action_cards" WHERE state = 'prepared' AND root_channel_id IS NULL`
+                  // The open-card hint's probe (an expression key first): by the person asked.
+                  : spec.name === "idx_action_cards_open_question_unhinted"
+                    ? `EXPLAIN SELECT id FROM "action_cards" WHERE state = 'prepared' AND action_type = 'question:ask' AND open_card_hint_at IS NULL AND ((payload -> 'addressee') ->> 'userId') = '${familyId}'`
                   : spec.name === "idx_messages_action_named_channel"
                     ? `EXPLAIN SELECT id FROM "messages" WHERE ((action_metadata -> 'action') ->> 'channel') = '${familyId}'`
                     : `EXPLAIN SELECT 1 FROM "${spec.table}" WHERE "${spec.columns[0]}" = '${familyId}'${partial}`;

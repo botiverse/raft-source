@@ -30,8 +30,19 @@ test("channel info: the announcement line, after the description, only when ther
 
   const lines = formatAgentChannelInfo({ name: "ops", joined: true, type: "channel", description: "operations", announcement }, { agents: 1, humans: 2 }).split("\n");
   const at = lines.findIndex((line) => line.startsWith("Announcement:"));
-  assert.equal(lines[at - 1], "Description: operations");
-  assert.match(lines[at + 1]!, /^Members:/);
+  // The description and the announcement's title stand under their own lines, behind `│`.
+  assert.deepEqual(lines.slice(at - 2, at + 3), [
+    "Description:",
+    "  │ operations",
+    `Announcement: ${ID} (v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}`,
+    "  │ Ops rules",
+    "Members: 3 (1 agents, 2 humans)",
+  ]);
+  // Switched off: the writing from before.
+  const before = formatAgentChannelInfo({ name: "ops", joined: true, type: "channel", description: "operations", announcement }, { agents: 1, humans: 2 }, "cli", false).split("\n");
+  const beforeAt = before.findIndex((line) => line.startsWith("Announcement:"));
+  assert.deepEqual(before.slice(beforeAt - 1, beforeAt + 1), ["Description: operations", `Announcement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}`]);
+  assert.match(before[beforeAt + 1]!, /^Members:/);
   assert.ok(!formatAgentChannelInfo({ name: "ops", joined: true, announcement: null }).includes("Announcement"));
   assert.ok(!formatAgentChannelInfo({ name: "ops", joined: true }).includes("Announcement"));
 });
@@ -40,6 +51,11 @@ test("channel update: what the announcement is now, only when the request set or
   assert.equal(formatAgentChannelUpdated({ name: "ops", type: "channel", announcement }), "Updated #ops (public).");
   assert.equal(
     formatAgentChannelUpdated({ name: "ops", type: "channel", announcement }, { channelAnnouncementChanged: true }),
+    `Updated #ops (public).\nAnnouncement: ${ID} (v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n  │ Ops rules`,
+  );
+  // Switched off: the writing from before, the title quoted on the line.
+  assert.equal(
+    formatAgentChannelUpdated({ name: "ops", type: "channel", announcement }, { channelAnnouncementChanged: true }, "cli", false),
     `Updated #ops (public).\nAnnouncement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}`,
   );
   assert.equal(formatAgentChannelUpdated({ name: "ops", type: "private", announcement: null }, { channelAnnouncementChanged: true }), "Updated #ops (private). It has no announcement now.");
@@ -48,7 +64,7 @@ test("channel update: what the announcement is now, only when the request set or
   // DM announcement updates format the target as dm:@peer, never #name.
   assert.equal(
     formatAgentChannelUpdated({ name: "dm:internal", type: "dm", target: "dm:@alice", announcement }, { channelAnnouncementChanged: true }),
-    `Updated dm:@alice.\nAnnouncement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}`,
+    `Updated dm:@alice.\nAnnouncement: ${ID} (v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n  │ Ops rules`,
   );
   assert.equal(
     formatAgentChannelUpdated({ name: "dm:internal", type: "dm", target: "dm:@alice", announcement: null }, { channelAnnouncementChanged: true }),

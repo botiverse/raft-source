@@ -2,6 +2,7 @@ import { HANDSHAKE_REFUSAL_CODE_HEADER, RAFT_SERVER_CAPABILITIES_HEADER, SERVER_
 import { serverMachineContextCapabilities } from "../runtimeOutcomeOutboxIngest";
 import { WebSocketServer, type WebSocket } from "ws";
 import type http from "node:http";
+import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 import { noopTracer, asMachineId, type Tracer } from "@botiverse/raft-shared";
 import {
@@ -10,6 +11,7 @@ import {
   extractApiKeyFingerprint,
 } from "../services/machineService";
 import {
+  computerApiKeyFingerprint,
   findComputerByApiKeyWithReason,
   type ComputerAuthSubject,
   isComputerApiKey,
@@ -26,15 +28,39 @@ import { errorClassOf, recordTraceEvent, runWithTraceSpan } from "../tracing/sem
 import { argon2VerifyTraceAttrs, newArgon2VerifyStats, type Argon2VerifyStats } from "../services/argon2VerifyStats";
 import { admitMachineConnect, admitMachineConnectFromAddress, bindMachineConnectFingerprint, cachedMachineConnectRejection, isMachineConnectVerified, isMachineConnectVersionRefused, recordMachineConnectAuthFailure, recordMachineConnectVerified, rememberMachineConnectRejection } from "../services/machineConnectRateLimit";
 import { clientIpForRateLimit } from "../lib/clientIpForRateLimit";
+import {
+  COMPUTER_VERSION_HANDSHAKE_HEADER,
+  handshakeComputerVersionTraceAttrs,
+  handshakeStopExempt,
+  handshakeStopOutcome,
+  isComputerVersionStopRefusedEnabled,
+  readStopRefusedAfterMs,
+  stoppedRefusedMachine,
+  supportedHandshakeComputerVersion,
+} from "../services/computerHandshakeStop";
+import { computerHandshakeStopsTotal, computerHandshakeStopUnblockedTotal } from "../metrics";
+import { ingressMetricLabels, requestIngress, upgradeIngressRequest, type IngressMetricLabels } from "../lib/requestIngress";
 import { isDraining, recordDrainRefusal } from "../services/drainState";
+import { daemonAdmissionGate, RECONNECT_ADMISSION_REFUSAL_REASON, RECONNECT_ADMISSION_RETRY_AFTER_SECONDS } from "../services/reconnectAdmission";
 import type { MachineToServerMessage } from "@botiverse/raft-shared";
+import { fixedPoolHolder, runWithPoolHolder, type PoolHolder } from "../db/poolQueueSnapshot";
 import {
   buildMachineConnectTraceContext,
   projectMachineConnectTraceAttrs,
   type MachineConnectTraceContext,
 } from "../tracing/migrationTraceContext";
 
-type MatchedMachine = { id: string; serverId: string; legacyKeyMigratedAt?: Date | null };
+type MatchedMachine = {
+  id: string;
+  serverId: string;
+  legacyKeyMigratedAt?: Date | null;
+  // The rest of the row auth loaded, read by the #432 handshake stop.
+  versionRefusedAt?: Date | null;
+  computerVersion?: string | null;
+  daemonVersion?: string | null;
+  lastHeartbeat?: Date | null;
+  createdAt?: Date | null;
+};
 
 // Closed-set principal kinds + deny reasons + stages for the `/daemon/connect`
 // auth span (o11y review, Leiysky 2026-06-05). These are deliberately CLOSED
@@ -64,7 +90,11 @@ type AuthStage =
   | "registrant_membership"
   | "exception";
 type UpgradeAuthResult =
-  | { outcome: "accepted"; principalKind: PrincipalKind; machine: MatchedMachine; computerId?: string }
+  | {
+    outcome: "accepted"; principalKind: PrincipalKind; machine: MatchedMachine; computerId?: string;
+    /** A Computer key's computerApiKeyFingerprint: which key this connection runs on, for a later in-place rotation. */
+    computerKeyFingerprint?: string;
+  }
   | {
     outcome: "rejected"; principalKind: PrincipalKind; reason: AuthDenyReason; stage: AuthStage; subject?: ComputerAuthSubject;
     /**
@@ -142,7 +172,7 @@ async function resolveUpgradeAuth(apiKey: string | null, argon2Stats: Argon2Veri
     if (!server) {
       return { outcome: "rejected", principalKind, reason: "server_not_found", stage: "server_lookup", subject, refusalCode: SERVER_DELETED_HANDSHAKE_CODE };
     }
-    return { outcome: "accepted", principalKind, machine, computerId: lookup.computer.computerId };
+    return { outcome: "accepted", principalKind, machine, computerId: lookup.computer.computerId, computerKeyFingerprint: computerApiKeyFingerprint(apiKey) };
   }
 
   const machine = await findMachineByApiKey(apiKey, argon2Stats);
@@ -174,11 +204,28 @@ async function resolveUpgradeAuth(apiKey: string | null, argon2Stats: Argon2Veri
  * (lib/requestIngress.ts: CloudFront's viewer headers only with our
  * CloudFront's origin secret, never on the Global Accelerator port).
  */
+// Pool holder per machine WS message type (`machine_ws:agent_status`), for the
+// DB pool queue snapshot. One object per type; a type that is not a plain name
+// (it comes off the wire) or beyond the cap is named `machine_ws:other`.
+const MACHINE_WS_HOLDER_TYPE = /^[a-z][a-z0-9_:.-]{0,47}$/i;
+const MACHINE_WS_HOLDER_LIMIT = 200;
+const machineWsPoolHolders = new Map<string, PoolHolder>();
+const machineWsOtherPoolHolder = fixedPoolHolder("machine_ws:other");
+
+export function machineWsPoolHolder(msg: { type?: unknown } | null | undefined): PoolHolder {
+  const type = msg?.type;
+  if (typeof type !== "string" || !MACHINE_WS_HOLDER_TYPE.test(type)) return machineWsOtherPoolHolder;
+  let holder = machineWsPoolHolders.get(type);
+  if (!holder) {
+    if (machineWsPoolHolders.size >= MACHINE_WS_HOLDER_LIMIT) return machineWsOtherPoolHolder;
+    holder = fixedPoolHolder(`machine_ws:${type}`);
+    machineWsPoolHolders.set(type, holder);
+  }
+  return holder;
+}
+
 export function upgradeRequestAddress(request: Pick<http.IncomingMessage, "headers" | "socket">): string {
-  const forwarded = request.headers["x-forwarded-for"];
-  const hops = (Array.isArray(forwarded) ? forwarded.join(",") : forwarded ?? "").split(",").map((hop) => hop.trim()).filter(Boolean);
-  const ip = hops.at(-1) ?? request.socket?.remoteAddress ?? "unknown";
-  return clientIpForRateLimit({ ip, headers: request.headers, socket: request.socket });
+  return clientIpForRateLimit(upgradeIngressRequest(request));
 }
 
 /**
@@ -192,11 +239,35 @@ export function machineUpgradeCapabilitiesHeader(capabilities: readonly string[]
   return list ? `${RAFT_SERVER_CAPABILITIES_HEADER}: ${list}` : null;
 }
 
-export function setupMachineWebSocket(
-  server: http.Server,
+export const MACHINE_PRE_UPGRADE_TIMEOUT_MS = 10_000;
+
+export interface CreateMachineWebSocketOptions {
+  /** Maximum time to wait for pre-upgrade auth/admission before closing with 503. */
+  preUpgradeTimeoutMs?: number;
+  /** Optional DI override for pre-upgrade credential lookup (used by timeout/router tests). */
+  resolveAuth?: (apiKey: string | null, stats?: Argon2VerifyStats) => Promise<UpgradeAuthResult>;
+}
+
+export interface MachineWebSocketUpgradeHandle {
+  wss: WebSocketServer;
+  handleUpgrade(request: http.IncomingMessage, socket: Duplex, head: Buffer): void;
+  close(): void;
+}
+
+/**
+ * Create the `/daemon/connect` WebSocket upgrade handler without attaching
+ * directly to an `http.Server` (mounted via `lib/httpUpgradeRouter.ts` in production).
+ * Enforces its own per-path pre-upgrade handshake timeout (`preUpgradeTimeoutMs`)
+ * so hung auth/DB lookups close cleanly with `503 handshake_timeout` without
+ * relying on Socket.IO's cross-path timer.
+ */
+export function createMachineWebSocketUpgradeHandler(
   orchestrator: AgentOrchestrator,
   tracer: Tracer | null = null,
-) {
+  options: CreateMachineWebSocketOptions = {},
+): MachineWebSocketUpgradeHandle {
+  const preUpgradeTimeoutMs = Math.max(10, Math.floor(options.preUpgradeTimeoutMs ?? MACHINE_PRE_UPGRADE_TIMEOUT_MS));
+  const resolveAuth = options.resolveAuth ?? resolveUpgradeAuth;
   const wss = new WebSocketServer({ noServer: true });
   // task #1268: the daemon builds its first `ready` before it can read the
   // `machine:context` frame, so the 101 response carries the same capability
@@ -237,13 +308,21 @@ export function setupMachineWebSocket(
     }
   };
 
-  server.on("upgrade", async (request, socket, head) => {
-    const url = new URL(request.url || "", `http://${request.headers.host}`);
-    if (url.pathname !== "/daemon/connect") {
-      // Not a machine connection — let Socket.io handle it. Do NOT open an
-      // auth span for non-/daemon/connect upgrades.
+  const onUpgrade = async (request: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<void> => {
+    let url: URL;
+    try {
+      url = new URL(request.url || "/", `http://${request.headers.host || "localhost"}`);
+    } catch {
       return;
     }
+    if (url.pathname !== "/daemon/connect") {
+      // Not a machine connection — do NOT open an auth span for non-/daemon/connect upgrades.
+      return;
+    }
+
+    socket.on("error", () => {
+      // Prevent EPIPE/ECONNRESET on pre-upgrade refusals/timeouts from crashing the process.
+    });
 
     const apiKey = extractBearerToken(request.headers.authorization);
     const traceContext = buildMachineConnectTraceContext(request.headers.host);
@@ -257,6 +336,11 @@ export function setupMachineWebSocket(
       attrs: {
         ...traceAttrs,
         ...(apiKey ? { api_key_fingerprint: extractApiKeyFingerprint(apiKey) } : {}),
+        // #432: every handshake, so the version header's arrival can be
+        // confirmed per entry (request_host_class above, the ingress here)
+        // before the stop flag goes on.
+        ...handshakeComputerVersionTraceAttrs(request.headers[COMPUTER_VERSION_HANDSHAKE_HEADER]),
+        "handshake.ingress": requestIngress(upgradeIngressRequest(request)).ingress,
       },
     });
 
@@ -273,8 +357,68 @@ export function setupMachineWebSocket(
       return;
     }
 
+    // Reconnect admission (services/reconnectAdmission.ts): while every ready
+    // reconcile slot of this task is taken, a new Computer is refused before
+    // any credential work and before the upgrade, so its socket never opens
+    // and its backoff keeps growing (an open resets it, connection.ts).
+    // 429, not 503 (#proj-deploy:#64): a refusal is "come back later", not a
+    // failure, and the blue/green deploy alarms count target 5xx, so a drain
+    // wave's own refusals rolled a staging deploy back. Every daemon in the
+    // field treats 429 like 503 here: up to 1.60 any non-101 other than
+    // 401/409 reconnects with a growing backoff; 1.61+ waits Retry-After.
+    // The web handshake (socket/index.ts) stays 503: browser recovery reads it.
+    const readyGate = daemonAdmissionGate();
+    if (readyGate.full) {
+      readyGate.recordRefusal("slots_full");
+      socket.write(`HTTP/1.1 429 Too Many Requests\r\nSlock-Reason: ${RECONNECT_ADMISSION_REFUSAL_REASON}\r\nRetry-After: ${RECONNECT_ADMISSION_RETRY_AFTER_SECONDS}\r\nConnection: close\r\n\r\n`);
+      socket.destroy();
+      // `slock.reason`: AndyLok's exclusion key for intentional refusals.
+      span.end("ok", { attrs: { outcome: "refused", reason: RECONNECT_ADMISSION_REFUSAL_REASON, "slock.reason": RECONNECT_ADMISSION_REFUSAL_REASON, ...traceAttrs } });
+      return;
+    }
+
     // Wall time in argon2 (incl. the wait for a libuv pool thread), on every outcome.
     const argon2Stats = newArgon2VerifyStats();
+    let handshakeSettled = false;
+    let preUpgradeTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearPreUpgradeTimer = (): void => {
+      if (preUpgradeTimer !== null) {
+        clearTimeout(preUpgradeTimer);
+        preUpgradeTimer = null;
+      }
+      socket.off("close", onSocketClose);
+    };
+    const onSocketClose = (): void => {
+      if (preUpgradeTimer !== null) {
+        clearTimeout(preUpgradeTimer);
+        preUpgradeTimer = null;
+      }
+    };
+    socket.once("close", onSocketClose);
+    preUpgradeTimer = setTimeout(() => {
+      preUpgradeTimer = null;
+      if (handshakeSettled) return;
+      handshakeSettled = true;
+      socket.off("close", onSocketClose);
+      try {
+        if (!socket.destroyed && socket.writable) {
+          socket.write("HTTP/1.1 503 Service Unavailable\r\nSlock-Reason: handshake_timeout\r\nConnection: close\r\n\r\n");
+        }
+        socket.destroy();
+      } catch {
+        // socket already torn down
+      }
+      span.addEvent("auth.timeout", {
+        outcome: "error",
+        reason: "handshake_timeout",
+        timeout_ms: preUpgradeTimeoutMs,
+        ...traceAttrs,
+      });
+      span.end("error", {
+        attrs: { outcome: "error", reason: "handshake_timeout", ...traceAttrs, ...argon2VerifyTraceAttrs(argon2Stats) },
+      });
+    }, preUpgradeTimeoutMs);
+
     try {
       // Budgets before any credential work (argon2, DB, registry): a key in a
       // reconnect loop, and an address whose handshakes keep failing, get 429.
@@ -284,24 +428,33 @@ export function setupMachineWebSocket(
       const address = upgradeRequestAddress(request);
       const fingerprint = apiKey ? extractApiKeyFingerprint(apiKey) : null;
       // This key's Computer was refused on `ready` for being below the version
-      // floor less than a minute ago (agentOrchestrator
+      // floor, or for naming no valid daemon instance (ready admission), less
+      // than a minute ago (agentOrchestrator
       // refuseUnsupportedComputerAtReady): answer before any budget or
       // verification, with a handshake refusal, which never opens a socket, so
       // the daemon's reconnect backoff keeps growing instead of resetting.
       if (fingerprint && await isMachineConnectVersionRefused(fingerprint)) {
+        if (handshakeSettled) return;
+        handshakeSettled = true;
+        clearPreUpgradeTimer();
         socket.write("HTTP/1.1 409 Conflict\r\nSlock-Reason: computer_version_unsupported\r\nConnection: close\r\n\r\n");
         socket.destroy();
         span.end("ok", { attrs: { outcome: "refused", reason: "computer_version_unsupported", ...traceAttrs } });
         return;
       }
       let addressAdmission = await admitMachineConnectFromAddress(address);
+      if (handshakeSettled) return;
       if (!addressAdmission.admitted && fingerprint && await isMachineConnectVerified(fingerprint)) {
         addressAdmission = { admitted: true };
       }
+      if (handshakeSettled) return;
       const admission = addressAdmission.admitted && fingerprint
         ? await admitMachineConnect(fingerprint)
         : { admitted: true as const };
+      if (handshakeSettled) return;
       if (!addressAdmission.admitted || !admission.admitted) {
+        handshakeSettled = true;
+        clearPreUpgradeTimer();
         const limited = !addressAdmission.admitted ? addressAdmission : admission as Extract<typeof admission, { admitted: false }>;
         const reason = !addressAdmission.admitted ? "auth_failure_rate_limited" : "connect_rate_limited";
         socket.write(`HTTP/1.1 429 Too Many Requests\r\nRetry-After: ${limited.retryAfterSeconds}\r\nSlock-Reason: ${reason}\r\nConnection: close\r\n\r\n`);
@@ -313,6 +466,7 @@ export function setupMachineWebSocket(
       // A rejection that cannot turn into an accept by itself is answered from
       // the cache: same 401 and reason, no verify (machineConnectRateLimit.ts).
       const cachedRejection = fingerprint ? await cachedMachineConnectRejection(fingerprint) : null;
+      if (handshakeSettled) return;
       const result: UpgradeAuthResult = cachedRejection
         ? {
           outcome: "rejected",
@@ -322,9 +476,12 @@ export function setupMachineWebSocket(
           ...(cachedRejection.subject ? { subject: cachedRejection.subject } : {}),
           ...(cachedRejection.refusalCode === SERVER_DELETED_HANDSHAKE_CODE ? { refusalCode: SERVER_DELETED_HANDSHAKE_CODE } : {}),
         }
-        : await resolveUpgradeAuth(apiKey, argon2Stats);
+        : await resolveAuth(apiKey, argon2Stats);
+      if (handshakeSettled) return;
 
       if (result.outcome === "rejected") {
+        handshakeSettled = true;
+        clearPreUpgradeTimer();
         if (!cachedRejection) {
           void recordMachineConnectAuthFailure(address);
           if (fingerprint) {
@@ -368,7 +525,101 @@ export function setupMachineWebSocket(
         return;
       }
 
+      // #432 handshake stop (services/computerHandshakeStop.ts), flag
+      // computer_version_stop_refused_v1: a machine refused below the version
+      // floor with no accepted connection for N days is answered 401 with the
+      // reason Computers 1.0.4-1.0.52 and 1.0.x daemons take as final, so
+      // they stop reconnecting. Legacy keys of 0.x or unknown daemons are
+      // exempt (they may never stop). Decided from the row auth just loaded
+      // (no query); the flag is read only for such a machine. With the flag
+      // off the same decision is only counted and traced (`mode=shadow`), so
+      // the impact is visible before it is turned on. Here, after
+      // verification, since only the verified row says so: a key still in its
+      // 60 s 409 window above reaches this on its next handshake. A handshake
+      // that names a supported version (Computer 1.54.0+) goes on as today,
+      // and its accepted `ready` clears the refusal. Not remembered as a
+      // rejection: that header can turn it into an accept.
+      const machineRow = result.machine;
+      if (stoppedRefusedMachine(machineRow, Date.now(), readStopRefusedAfterMs())) {
+        const enforced = await isComputerVersionStopRefusedEnabled();
+        if (handshakeSettled) return;
+        const mode = enforced ? "enforced" : "shadow";
+        const stopOutcome = handshakeStopOutcome(result.principalKind, machineRow.daemonVersion);
+        const headerVersion = supportedHandshakeComputerVersion(request.headers[COMPUTER_VERSION_HANDSHAKE_HEADER]);
+        // Versions as stored on the row (the refused Computer version, as
+        // refusedComputerVersionOf reads it), for traces only: never labels.
+        const stopAttrs = {
+          handshake_stop: stopOutcome,
+          mode,
+          machine_id: machineRow.id,
+          server_id: machineRow.serverId,
+          computer_version: machineRow.computerVersion?.trim().slice(0, 64) || "",
+          daemon_version: machineRow.daemonVersion?.trim().slice(0, 64) || "",
+        };
+        if (handshakeStopExempt(stopOutcome)) {
+          // A legacy key of a 0.x (never stops) or unknown daemon: parked at
+          // `ready` as today, only counted.
+          computerHandshakeStopsTotal.inc({ outcome: stopOutcome, mode });
+          span.addEvent("handshake_stop.exempt", { outcome: "exempt", ...stopAttrs });
+        } else if (headerVersion) {
+          computerHandshakeStopUnblockedTotal.inc({ outcome: stopOutcome, mode });
+          span.addEvent("handshake_stop.unblocked", { outcome: "unblocked", ...stopAttrs, header_computer_version: headerVersion });
+        } else {
+          const slockReason = result.principalKind === "computer" ? "computer_revoked" : "legacy_machine_key_migrated";
+          computerHandshakeStopsTotal.inc({ outcome: stopOutcome, mode });
+          // The event the `ready` refusal records, on this auth span; in
+          // shadow mode the 401 it would have sent.
+          span.addEvent("server.computer.version_refused", {
+            surface: "handshake_stop",
+            reason: machineRow.computerVersion?.trim() ? "computer_version_unsupported" : "computer_version_unknown",
+            slock_reason: slockReason,
+            ...stopAttrs,
+          });
+          if (enforced) {
+            handshakeSettled = true;
+            clearPreUpgradeTimer();
+            socket.write(`HTTP/1.1 401 Unauthorized\r\nSlock-Reason: ${slockReason}\r\n\r\n`);
+            socket.destroy();
+            // Its own reason on the span, so these stops never count as revoked
+            // keys or migrated legacy keys; the header value is `slock.reason`.
+            span.end("ok", {
+              attrs: {
+                outcome: "refused",
+                reason: "computer_version_stopped",
+                "slock.reason": slockReason,
+                principal_kind: result.principalKind,
+                handshake_stop: stopOutcome,
+                machine_id: machineRow.id,
+                server_id: machineRow.serverId,
+                ...traceAttrs,
+                ...argon2VerifyTraceAttrs(argon2Stats),
+              },
+            });
+            return;
+          }
+        }
+      }
+
+      if (handshakeSettled) return;
+      handshakeSettled = true;
+      clearPreUpgradeTimer();
+
       if (fingerprint) void recordMachineConnectVerified(fingerprint);
+
+      if (socket.destroyed || !socket.writable) {
+        span.end("ok", {
+          attrs: {
+            outcome: "aborted",
+            reason: "client_closed_before_upgrade",
+            principal_kind: result.principalKind,
+            machine_id: result.machine.id,
+            server_id: result.machine.serverId,
+            ...traceAttrs,
+            ...argon2VerifyTraceAttrs(argon2Stats),
+          },
+        });
+        return;
+      }
 
       span.addEvent("auth.accepted", {
         outcome: "accepted",
@@ -389,11 +640,18 @@ export function setupMachineWebSocket(
         },
       });
 
+      // slock_long_connections_by_ingress: decided once from the upgrade
+      // request, kept on the connection so its removal decrements the same
+      // series. Metric only: never on the span.
+      const ingressLabels = ingressMetricLabels(upgradeIngressRequest(request));
       wss.handleUpgrade(request, socket, head, (ws) => {
         if (fingerprint) bindMachineConnectFingerprint(ws, fingerprint);
-        wss.emit("connection", ws, result.machine, traceContext, result.principalKind);
+        wss.emit("connection", ws, result.machine, traceContext, result.principalKind, ingressLabels, result.computerKeyFingerprint ?? null);
       });
     } catch (err) {
+      clearPreUpgradeTimer();
+      if (handshakeSettled) return;
+      handshakeSettled = true;
       console.error("Machine WebSocket upgrade error:", err);
       span.addEvent("auth.exception", {
         outcome: "error",
@@ -414,13 +672,21 @@ export function setupMachineWebSocket(
         // socket already torn down
       }
     }
-  });
+  };
+
+  const handleUpgrade = (request: http.IncomingMessage, socket: Duplex, head: Buffer): void => {
+    void onUpgrade(request, socket, head).catch(() => {
+      if (!socket.destroyed) socket.destroy();
+    });
+  };
 
   wss.on("connection", (
     ws: WebSocket,
     machine: any,
     traceContext?: MachineConnectTraceContext,
     principalKind: MachineConnectionPrincipalKind = "unknown",
+    ingressLabels: IngressMetricLabels | null = null,
+    computerKeyFingerprint: string | null = null,
   ) => {
     let contextSent = true;
     const connectionEpochId = newMachineConnectionEpochId(machine.id);
@@ -443,7 +709,7 @@ export function setupMachineWebSocket(
         return "error";
       }
       try {
-        await orchestrator.registerMachine(machine.id, machine.serverId, ws, traceContext, principalKind, connectionEpochId);
+        await orchestrator.registerMachine(machine.id, machine.serverId, ws, traceContext, principalKind, connectionEpochId, ingressLabels, computerKeyFingerprint);
         return "ok";
       } catch (err) {
         console.error(`[Machine ${machine.id}] Registration failed:`, err);
@@ -456,6 +722,9 @@ export function setupMachineWebSocket(
     if (!contextSent) return;
 
     ws.on("message", (data: Buffer) => {
+      // A parked version-refused socket (agentOrchestrator
+      // refuseUnsupportedComputerAtReady) is answered by its registry only.
+      if (orchestrator.isParkedRefusedSocket(ws)) return;
       void runMachineWsStep("server.machine_ws.message", { machine_id: machine.id }, async () => {
         let msg: MachineToServerMessage;
         try {
@@ -466,7 +735,7 @@ export function setupMachineWebSocket(
           return "error";
         }
         try {
-          await orchestrator.handleMachineMessage(machine.id, msg, ws);
+          await runWithPoolHolder(machineWsPoolHolder(msg), () => orchestrator.handleMachineMessage(machine.id, msg, ws));
           return "ok";
         } catch (err) {
           console.error(`[Machine ${machine.id}] Message handling failed:`, err);
@@ -480,6 +749,10 @@ export function setupMachineWebSocket(
       cause: "socket_close" | "socket_error",
       details: Parameters<AgentOrchestrator["handleMachineDisconnect"]>[2],
     ) => {
+      // The refusal that parked this socket already released the machine; its
+      // close later is not a disconnect of the machine (which may have a
+      // newer connection by then).
+      if (orchestrator.isParkedRefusedSocket(ws)) return;
       const attrs: Record<string, string | number> = { machine_id: machine.id, cause };
       if (details?.closeCode !== undefined) attrs.close_code = details.closeCode;
       void runMachineWsStep("server.machine_ws.disconnect", attrs, async () => {
@@ -511,5 +784,26 @@ export function setupMachineWebSocket(
     });
   });
 
-  return wss;
+  return {
+    wss,
+    handleUpgrade,
+    close() {
+      wss.close();
+    },
+  };
+}
+
+/**
+ * Convenience wrapper for standalone tests that attach `/daemon/connect` directly to
+ * `server` (production mounts through `lib/httpUpgradeRouter.ts`).
+ */
+export function setupMachineWebSocket(
+  server: http.Server,
+  orchestrator: AgentOrchestrator,
+  tracer: Tracer | null = null,
+  options: CreateMachineWebSocketOptions = {},
+): WebSocketServer {
+  const handle = createMachineWebSocketUpgradeHandler(orchestrator, tracer, options);
+  server.on("upgrade", handle.handleUpgrade);
+  return handle.wss;
 }

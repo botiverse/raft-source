@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
+import type { LinkIntent } from "@botiverse/raft-shared";
 
 import { BROWSER_MAX_TABS, browserTabBlocked, useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
-import { installedAppFor } from "../src/features/webPreview/installedApps";
+import { installedAppFor, raftAppOriginOf, resetInstalledApps, useInstalledAppsStore } from "../src/features/webPreview/installedApps";
 import { linkIntentOf, onCardOrigin, routeShellLink } from "../src/features/webPreview/webLinkRouting";
 import { webPreviewTarget } from "../src/features/webPreview/webPreviewStore";
 
@@ -29,8 +30,10 @@ describe("linkIntentOf", () => {
 
 describe("routeShellLink", () => {
   const raft = ["app.example.test"];
-  const kind = (href: string, intent: "plain" | "new-tab", preference: "beside" | "browser" | null, browser = true) => {
-    const outcome = routeShellLink(href, intent, preference, raft, browser);
+  const route = (href: string, intent: LinkIntent, preference: "beside" | "browser" | null, browser = true, appOrigins: string[] = []) =>
+    routeShellLink(href, intent, preference, { raftHostnames: raft, appOrigins, browser });
+  const kind = (href: string, intent: LinkIntent, preference: "beside" | "browser" | null, browser = true, appOrigins: string[] = []) => {
+    const { outcome } = route(href, intent, preference, browser, appOrigins);
     return outcome.kind === "browser-tab" ? outcome.where : outcome.kind;
   };
 
@@ -41,11 +44,35 @@ describe("routeShellLink", () => {
     expect(kind("https://example.com/", "new-tab", "beside")).toBe("new-background");
   });
 
-  it("opens an Alt/Option-click on a page outside Raft in the system browser, whatever the person chose", () => {
+  it("asks before the choice is made for a plain, middle or Shift click alike; never for an explicit ask (#proj-workspace:#506)", () => {
+    for (const intent of ["plain", "new-tab", "new-window"] as const) expect(kind("https://example.com/", intent, null), intent).toBe("ask-first");
+    expect(kind("https://example.com/", "browser", null)).toBe("system-browser");
+    expect(kind("https://example.com/", "beside", null), "the link menu's Open Beside").toBe("new-foreground");
+  });
+
+  it("an installed App's link, plainly clicked, opens in Raft whatever the choice; any other click follows it", () => {
+    const apps = ["https://deck.example.test"];
     for (const preference of ["beside", "browser", null] as const) {
-      expect(routeShellLink("https://example.com/", "browser", preference, raft, true).kind, String(preference)).toBe("system-browser");
+      expect(route("https://deck.example.test/b/1", "plain", preference, true, apps)).toEqual({ target: "raft-app", outcome: { kind: "browser-tab", where: "new-foreground" } });
     }
-    expect(routeShellLink("https://app.example.test/s/x/channel/y", "browser", "beside", raft, true).kind).toBe("default");
+    expect(kind("https://deck.example.test/b/1", "new-tab", "browser", true, apps)).toBe("default");
+    expect(kind("https://deck.example.test/b/1", "new-tab", null, true, apps)).toBe("ask-first");
+    expect(kind("https://deck.example.test/b/1", "plain", "beside", false, apps), "on the web: the link's own new tab").toBe("default");
+  });
+
+  it("Raft's own site (docs, pricing, terms, downloads): the system browser, never by the choice, never asked", () => {
+    for (const preference of ["beside", "browser", null] as const) {
+      expect(route("https://docs.raft.build/features/", "plain", preference)).toEqual({ target: "raft-site", outcome: { kind: "system-browser" } });
+    }
+    expect(kind("https://raft.build/pricing", "plain", null, false), "on the web: the link's own new tab").toBe("default");
+  });
+
+  it("opens a Cmd/Ctrl/Alt-click in the system browser, whatever the person chose, on Raft's own pages too (#proj-workspace:#514)", () => {
+    for (const preference of ["beside", "browser", null] as const) {
+      expect(kind("https://example.com/", "browser", preference), String(preference)).toBe("system-browser");
+      expect(kind("https://app.example.test/s/x/channel/y", "browser", preference), `raft ${String(preference)}`).toBe("system-browser");
+    }
+    expect(kind("https://app.example.test/s/x/channel/y", "browser", "beside", false), "on the web: the link's own way").toBe("default");
   });
 
   it("leaves Raft's own pages, other applications' links and a host without the browser as they were", () => {
@@ -61,6 +88,36 @@ describe("routeShellLink", () => {
     }
     expect(kind("https://example.com./", "plain", "beside")).toBe("new-foreground");
     expect(webPreviewTarget("https://example.com./", raft)?.href).toBe("https://example.com./");
+  });
+
+  it("what Raft can show (webPreviewTarget) is the one classification's web page, never its own copy of the rules (#proj-workspace:#506)", () => {
+    const cases: Array<[string, string | null]> = [
+      ["https://example.com/a", "https://example.com/a"],
+      ["http://localhost:5173/", "http://localhost:5173/"],
+      ["https://docs.raft.build/features/", "https://docs.raft.build/features/"],
+      ["https://app.example.test/s/x", null],
+      ["https://app.raft.build/s/x", null],
+      ["https://user:pw@example.com/", null],
+      ["mailto:a@example.com", null],
+      ["javascript:alert(1)", null],
+      ["not a url", null],
+    ];
+    for (const [href, shown] of cases) expect(webPreviewTarget(href, raft)?.href ?? null, href).toBe(shown);
+  });
+
+  it("every entry is the same table (#proj-workspace:#506): a card's or an action card's button, an App page's link, an agent's App row, a link out of an App (a plain or a background request)", () => {
+    // Each entry routes its click through routeShellLink; a link out of an App asks with `plain`, or `new-tab` when the
+    // page asked for it behind. Preference × intent, Raft Desktop:
+    const table: Array<[LinkIntent, "beside" | "browser" | null, string]> = [
+      ["plain", "beside", "new-foreground"], ["plain", "browser", "default"], ["plain", null, "ask-first"],
+      ["new-tab", "beside", "new-background"], ["new-tab", "browser", "default"], ["new-tab", null, "ask-first"],
+      ["new-window", "beside", "new-foreground"], ["new-window", "browser", "default"], ["new-window", null, "ask-first"],
+      ["browser", "beside", "system-browser"], ["browser", "browser", "system-browser"], ["browser", null, "system-browser"],
+      ["beside", "beside", "new-foreground"], ["beside", "browser", "new-foreground"], ["beside", null, "new-foreground"],
+    ];
+    for (const [intent, preference, outcome] of table) expect(kind("https://example.com/", intent, preference), `${intent} × ${String(preference)}`).toBe(outcome);
+    // An installed App's card button or Continue setup, plainly clicked: in Raft, whatever the preference.
+    for (const preference of ["beside", "browser", null] as const) expect(kind("https://deck.example.test/setup", "plain", preference, true, ["https://deck.example.test"])).toBe("new-foreground");
   });
 });
 
@@ -216,5 +273,29 @@ describe("installedAppFor (a link to an App installed on this Server: opened as 
       .toEqual({ origin: "https://deck.example", iconUrl: "/api/integration-logos/deck/a.webp" });
     expect(installedAppFor("https://plain.example/", ["https://deck.example", "https://plain.example"], icons))
       .toEqual({ origin: "https://plain.example", iconUrl: null });
+  });
+});
+
+describe("raftAppOriginOf (the App identity a page open with no link decision carries: a New Tab page's recent page, a page tab on the web, a link out of an App; #proj-workspace:#506)", () => {
+  const origins = ["https://deck.example", "https://org.github.io", "http://localhost:5173"];
+  beforeEach(() => {
+    resetInstalledApps();
+    useInstalledAppsStore.setState({ serverId: "s-1", origins });
+  });
+
+  it("is the one link classification's raft-app, and the same App installedAppFor found before (placePageOpen, openOnNewTabPage unchanged)", () => {
+    for (const href of [
+      "https://deck.example/", "https://deck.example/item/1?x=1#y", "https://DECK.example:443/item", "https://org.github.io/repo",
+      "https://www.deck.example/", "https://example/", "https://deck.example:8443/", "http://deck.example/",
+      "https://user:pass@deck.example/", "https://github.io/", "https://other.github.io/org.github.io", "https://deck.example.evil.test/",
+      "http://localhost:5173/app", "http://127.0.0.2:5173/", "https://docs.raft.build/", "https://app.raft.build/s/x",
+      "not a url", "mailto:a@deck.example",
+    ]) expect(raftAppOriginOf(href, ["app.example.test"]), href).toBe(installedAppFor(href)?.origin ?? null);
+    expect(raftAppOriginOf("https://deck.example/item", ["app.example.test"])).toBe("https://deck.example");
+  });
+
+  it("nothing while no App origins are known", () => {
+    resetInstalledApps();
+    expect(raftAppOriginOf("https://deck.example/", ["app.example.test"])).toBeNull();
   });
 });

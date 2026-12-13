@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from "react";
+import { useArtifactDraftsState } from "../apps/artifacts";
 import { useChannelStore } from "../store/channelStore";
 import { useMessageStore } from "../store/messageStore";
 import { useServerStore } from "../store/serverStore";
@@ -60,10 +61,20 @@ function useDraftPlacesState(keys: string[]): { places: Map<string, DraftPlace>;
   }, [serverId, keys, places, channels, dmChannels, tasks, tasksByChannelId]);
 }
 
+/** How many drafts this server has, and whether server-side Artifact drafts hit the summary cap (50+). */
+export function useDraftCountInfo(): { count: number; hasMore: boolean } {
+  const keys = useDraftKeys();
+  const conversationCount = useDraftPlacesState(keys).places.size;
+  const artifacts = useArtifactDraftsState();
+  return useMemo(
+    () => ({ count: conversationCount + artifacts.entries.length, hasMore: artifacts.hasMore }),
+    [conversationCount, artifacts.entries.length, artifacts.hasMore],
+  );
+}
+
 /** How many drafts this server has, for the sidebar row. */
 export function useDraftCount(): number {
-  const keys = useDraftKeys();
-  return useDraftPlacesState(keys).places.size;
+  return useDraftCountInfo().count;
 }
 
 export interface DraftEntry {
@@ -90,11 +101,12 @@ export function sortDraftEntries(entries: DraftEntry[]): DraftEntry[] {
  * lookup is out (a cold load on /drafts), and not while a failed lookup
  * waits to be asked again.
  */
-export function useDraftEntriesState(): { entries: DraftEntry[]; settled: boolean } {
+export function useDraftEntriesState(): { entries: DraftEntry[]; settled: boolean; hasMore: boolean } {
   const keys = useDraftKeys();
-  const { places, settled } = useDraftPlacesState(keys);
+  const { places, settled: conversationsSettled } = useDraftPlacesState(keys);
   const drafts = useMessageStore((s) => s.drafts);
   const times = useMessageStore((s) => s.draftUpdatedAt);
+  const artifacts = useArtifactDraftsState({ refreshOnMount: true });
   return useMemo(() => {
     const entries: DraftEntry[] = [];
     for (const [key, place] of places) {
@@ -102,6 +114,24 @@ export function useDraftEntriesState(): { entries: DraftEntry[]; settled: boolea
       if (!content?.trim()) continue;
       entries.push({ key, content, updatedAt: times[key] ?? null, place });
     }
-    return { entries: sortDraftEntries(entries), settled };
-  }, [drafts, places, settled, times]);
+    for (const entry of artifacts.entries) {
+      entries.push({
+        key: entry.key,
+        content: entry.content,
+        updatedAt: entry.updatedAt,
+        place: {
+          kind: "artifact",
+          artifactId: entry.artifactId,
+          title: entry.title,
+          draftCount: entry.draftCount,
+          ...(entry.hasImagesOnly ? { hasImagesOnly: true } : {}),
+        },
+      });
+    }
+    return {
+      entries: sortDraftEntries(entries),
+      settled: conversationsSettled && artifacts.settled,
+      hasMore: artifacts.hasMore,
+    };
+  }, [drafts, places, conversationsSettled, times, artifacts.entries, artifacts.settled, artifacts.hasMore]);
 }

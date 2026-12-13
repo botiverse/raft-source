@@ -105,10 +105,17 @@ export function renderAnchorLabel(
     case "video-timestamp": {
       const time = typeof data.time === "number" && Number.isFinite(data.time) ? data.time : null;
       if (time === null) return "timestamp";
-      const h = Math.floor(time / 3600);
-      const m = Math.floor((time % 3600) / 60);
-      const s = Math.floor(time % 60);
-      return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+      // To the millisecond (m:ss.mmm, h:mm:ss.mmm), as Raft's player writes it: at 30 fps a second is 30
+      // frames. Stored times have always had milliseconds (attachmentCommentService), so old comments
+      // show theirs too; the web parses the label back to seek (parseTimestampLabel).
+      const total = Math.round(Math.max(0, time) * 1000);
+      const ms = total % 1000;
+      const whole = (total - ms) / 1000;
+      const h = Math.floor(whole / 3600);
+      const m = Math.floor((whole % 3600) / 60);
+      const s = whole % 60;
+      const clock = h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+      return `${clock}.${String(ms).padStart(3, "0")}`;
     }
     default:
       return null;

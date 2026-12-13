@@ -40,6 +40,11 @@ function fakeStripe(state: {
   refunds?: Array<{ id: string; on: string; amount: number; metadata: Record<string, string> }>;
   credits?: Array<{ id: string; amount: number; metadata: Record<string, string> }>;
   prices?: Record<string, Partial<Stripe.Price>>;
+  /** Set to end at period end: Stripe also sets `cancel_at` to the period end (or to `cancelAt`, given). */
+  ending?: boolean;
+  cancelAt?: number;
+  /** An update that comes back no longer set to end. */
+  updateClearsEnding?: boolean;
 }) {
   const calls: Call[] = [];
   const refunds = [...(state.refunds ?? [])];
@@ -49,7 +54,7 @@ function fakeStripe(state: {
   } };
   const subscription = {
     id: "sub_1", customer: "cus_1", status: "active", currency: "usd", metadata: state.marker ? { raft_pro_pricing_cutover: state.marker } : {}, items: { data: [item] },
-    cancel_at_period_end: false, cancel_at: null, schedule: null, pending_update: null, pause_collection: null,
+    cancel_at_period_end: state.ending === true, cancel_at: state.ending ? state.cancelAt ?? item.current_period_end : null, schedule: null, pending_update: null, pause_collection: null,
     discounts: [], automatic_tax: { enabled: state.automaticTax === true }, default_tax_rates: [],
   };
   const customer = { id: "cus_1", discount: state.customerDiscount ? { id: "di_1" } : null };
@@ -58,12 +63,19 @@ function fakeStripe(state: {
     prices: { retrieve: async (id: string) => ({ id, ...state.prices?.[id] }) },
     subscriptions: {
       retrieve: async (_id: string, params?: { expand?: string[] }) => (params?.expand?.includes("customer") ? { ...subscription, customer } : subscription),
-      update: async (...args: unknown[]) => { log("subscriptions.update", args); return subscription; },
+      update: async (...args: unknown[]) => {
+        log("subscriptions.update", args);
+        return state.updateClearsEnding ? { ...subscription, cancel_at_period_end: false, cancel_at: null } : subscription;
+      },
     },
     invoices: {
-      createPreview: async (params: { subscription_details?: unknown }) => {
+      createPreview: async (params: { subscription_details?: { items?: unknown; cancel_at_period_end?: boolean } }) => {
         log("invoices.createPreview", [params]);
-        const before = params.subscription_details !== undefined;
+        // As Stripe answers for one set to end, unless previewed as if kept (test mode, 12-01).
+        if (subscription.cancel_at_period_end && params.subscription_details?.cancel_at_period_end !== false) {
+          throw new Stripe.errors.StripeInvalidRequestError({ type: "invalid_request_error", code: "invoice_upcoming_none", statusCode: 404, message: "No upcoming invoices for customer" });
+        }
+        const before = params.subscription_details?.items !== undefined;
         return {
           // `subtotal` is before subscription and customer discounts: the check must not read it.
           subtotal: -1,
@@ -122,7 +134,8 @@ function facts(input: Partial<CutoverSubscription> = {}): CutoverSubscription {
 }
 
 const ANNUAL_DOWN = { kind: "move", change: "down", proration: "none", refundCents: 4455, itemId: "si_1", newPriceId: "price_person_y", newQuantity: 1, currentCents: 42240, newCents: 21120, held: false } as const;
-const MONTHLY_DOWN = { kind: "move", change: "down", proration: "create_prorations", refundCents: 0, itemId: "si_1", newPriceId: "price_person_m", newQuantity: 1, currentCents: 3000, newCents: 2000, held: false } as const;
+// The write's mechanics, without a refund; a cheaper monthly refund is its own test below.
+const MONTHLY_DOWN = { kind: "move", change: "down", proration: "none", refundCents: 0, itemId: "si_1", newPriceId: "price_person_m", newQuantity: 1, currentCents: 3000, newCents: 2000, held: false } as const;
 const MONTHLY = { item: { price: "price_seat_m", quantity: 3, periodEnd: Date.parse("2027-01-01T00:00:00Z") / 1000 } };
 const monthlyFacts = () => facts({ priceId: "price_seat_m", interval: "monthly", seatQuantity: 3, unitAmountCents: 1000, periodEnd: new Date("2027-01-01T00:00:00Z") });
 const writes = (calls: Call[]) => calls.filter((call) => call.method !== "invoices.createPreview" && call.method !== "invoices.list");
@@ -225,14 +238,14 @@ test("a move previews the new Price first, then changes the item once with the a
   const update = calls.find((call) => call.method === "subscriptions.update")!;
   const [, params, options] = update.args as [string, Stripe.SubscriptionUpdateParams, Stripe.RequestOptions];
   assert.deepEqual(params.items, [{ id: "si_1", price: "price_person_m", quantity: 1 }]);
-  assert.equal(params.proration_behavior, "create_prorations");
+  assert.equal(params.proration_behavior, "none");
   const metadata = params.metadata as Record<string, string>;
   assert.deepEqual([metadata.raft_pro_pricing_cutover, metadata.raft_pro_pricing_cutover_at, metadata.seatQuantity, metadata.serverId, metadata.billingInterval, metadata.raft_pro_pricing_cutover_refund],
     ["person_v2", APPROVED_AT, "1", "server-1", "monthly", ""]);
   // The metadata says person_v2 as a new checkout's does, written with the Price in the one update.
   assert.equal(metadata.proPricing, "person_v2");
   assert.equal(calls.filter((call) => call.method === "subscriptions.update").length, 1);
-  assert.equal(options.idempotencyKey, "raft-pro-pricing-cutover-sub_1-price_person_m-1-create_prorations-0");
+  assert.equal(options.idempotencyKey, "raft-pro-pricing-cutover-sub_1-price_person_m-1-none-0");
 });
 
 test("a preview that isn't the price decided stops before anything is written", async () => {
@@ -275,6 +288,48 @@ test("a subscription that changed since it was read is not written: another run,
   }
 });
 
+test("a cheaper one set to end is previewed as if kept, moved still ending, and refunded; anything else about its cancel stops the write", async () => {
+  const ENDING_DOWN = { ...ANNUAL_DOWN, ending: true } as const;
+  const endingFacts = () => facts({ cancelAtPeriodEnd: true, cancelAt: true });
+  const payments: Payment[] = [{ id: "pi_year", type: "payment_intent", amount: 42240 }];
+  const { stripe, calls } = fakeStripe({ ending: true, previewBefore: 21120, previewAfter: 21120, payments });
+  const outcome = await applyCutoverDecision(stripe, endingFacts(), ENDING_DOWN, APPROVED_AT, DEPS());
+  assert.deepEqual([outcome.priceChange, outcome.error, outcome.nextInvoice, outcome.refund.status], ["moved", null, { before: 21120, after: 21120, expectedCents: 21120 }, "refunded"]);
+  const previews = calls.filter((call) => call.method === "invoices.createPreview").map((call) => (call.args[0] as Stripe.InvoiceCreatePreviewParams).subscription_details);
+  assert.deepEqual(previews, [
+    { items: [{ id: "si_1", price: "price_person_y", quantity: 1 }], proration_behavior: "none", cancel_at_period_end: false },
+    { cancel_at_period_end: false },
+  ]);
+  const update = calls.find((call) => call.method === "subscriptions.update")!.args[1] as Stripe.SubscriptionUpdateParams;
+  assert.equal("cancel_at_period_end" in update || "cancel_at" in update, false, "the write never touches the cancel");
+  // Not ending in the dry run, set to cancel since: Stripe has no next invoice to preview, so nothing is written.
+  {
+    const { stripe, calls } = fakeStripe({ ending: true, previewBefore: 21120, previewAfter: 21120, payments });
+    const outcome = await applyCutoverDecision(stripe, facts(), ANNUAL_DOWN, APPROVED_AT, DEPS());
+    assert.equal(outcome.priceChange, "not_moved");
+    assert.match(outcome.error ?? "", /invoice_upcoming_none/);
+    assert.deepEqual(writes(calls), []);
+  }
+  for (const [state, said] of [
+    [{ ending: false }, /no longer set to cancel/],
+    [{ ending: true, cancelAt: PERIOD_END - 86_400 }, /cancelling on a date/],
+  ] as const) {
+    const { stripe, calls } = fakeStripe({ ...state, previewBefore: 21120, previewAfter: 21120, payments });
+    const outcome = await applyCutoverDecision(stripe, endingFacts(), ENDING_DOWN, APPROVED_AT, DEPS());
+    assert.equal(outcome.priceChange, "not_moved");
+    assert.match(outcome.error ?? "", said);
+    assert.deepEqual(writes(calls), []);
+  }
+  // Were the write ever to clear the cancel, the run stops before refunding and says so.
+  {
+    const { stripe, calls } = fakeStripe({ ending: true, updateClearsEnding: true, previewBefore: 21120, previewAfter: 21120, payments });
+    const outcome = await applyCutoverDecision(stripe, endingFacts(), ENDING_DOWN, APPROVED_AT, DEPS());
+    assert.equal(outcome.priceChange, "moved");
+    assert.match(outcome.error ?? "", /cleared its cancel at period end: set it to cancel again in Stripe; refund not made/);
+    assert.equal(calls.some((call) => call.method === "refunds.create"), false);
+  }
+});
+
 test("a next invoice that isn't the price decided after the move stops the run, and no refund is made", async () => {
   const { stripe, calls } = fakeStripe({ previewBefore: 21120, previewAfter: 20000, payments: [{ id: "pi_year", type: "payment_intent", amount: 42240 }] });
   const outcome = await applyCutoverDecision(stripe, facts(), ANNUAL_DOWN, APPROVED_AT, DEPS());
@@ -304,6 +359,18 @@ test("a cheaper annual one is refunded the difference on this period's payment, 
   assert.equal((promised.metadata as Record<string, string>).raft_pro_pricing_cutover_refund, "pending:4455");
   const recorded = calls.at(-1)!.args[1] as Stripe.SubscriptionUpdateParams;
   assert.equal((recorded.metadata as Record<string, string>).raft_pro_pricing_cutover_refund, "re_1");
+});
+
+test("a cheaper monthly one is refunded the difference on this month's payment, like an annual one, with no proration", async () => {
+  const { stripe, calls } = fakeStripe({ ...MONTHLY, previewBefore: 2000, previewAfter: 2000, payments: [{ id: "pi_month", type: "payment_intent", amount: 3000 }] });
+  const outcome = await applyCutoverDecision(stripe, monthlyFacts(), { ...MONTHLY_DOWN, refundCents: 581 }, APPROVED_AT, DEPS());
+  assert.equal(outcome.error, null);
+  assert.deepEqual(outcome.refund, { status: "refunded", cents: 581, refundIds: ["re_1"], creditId: null });
+  const update = calls.find((call) => call.method === "subscriptions.update")!.args[1] as Stripe.SubscriptionUpdateParams;
+  assert.equal(update.proration_behavior, "none");
+  assert.equal((update.metadata as Record<string, string>).raft_pro_pricing_cutover_refund, "pending:581");
+  const refund = calls.find((call) => call.method === "refunds.create")!.args[0] as Stripe.RefundCreateParams;
+  assert.deepEqual([refund.payment_intent, refund.amount], ["pi_month", 581]);
 });
 
 test("a payment made as a charge is refunded on the charge; what can't be taken back is credited to the balance", async () => {

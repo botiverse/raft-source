@@ -23,6 +23,13 @@ Verified 2026-11-19 against staging e006c073:
 - packages/daemon/src/core.ts agent:stop (procStopReasonForAgentStop: owner_stop / deleted / migrated stop the jobs; a lifecycle stop or no reason leaves them) and the migration lease (stopProcJobsForAgent "migrated")
 - packages/computer/src/procJobs.ts + cli.ts (`raft-computer status` "Agent jobs (raft proc)" table; `raft-computer stop` says how many keep running; `stop --jobs` stops them)
 - Standing prompt entry: packages/shared/src/raftCliGuide.ts PROC_COMMANDS_ENTRY, rendered only with procJobs (managed runner, daemon that runs jobs)
+Restart policies (#proj-raft-computer:#166), verified 2026-11-28 against agent/archer/proc-restart:
+- packages/shared/src/procJobs.ts (PROC_RESTART_CAPABILITY proc@2, parseProcRestartPolicy no / on-failure[:N] N 1-1000 / always, procRestartBackoffMs 1 s doubling to 60 s, PROC_RESTART_BACKOFF_RESET_MS 10 min)
+- packages/daemon/src/procJobs.ts afterExit / restart / endForGood / stop / stopAllForAgent / adopt (stops never restart; memory_limit counts as a failure; the spec <name>.spec.json without SLOCK_* / RAFT_*; restart env from core.ts restartEnvironment; a job about to start again keeps its name and place and its #154 access)
+- packages/daemon/src/apps/proc/definition.ts procRestartGaveUpNotice (class restart_gave_up), procRestartWaitingNotice (class restart_waiting, wakes a stopped agent)
+- packages/daemon/src/procJobs.ts waitForLaunch / agentLaunched (no launch layer known: the due restart waits, restartWaiting, no attempt used; started when noteAgentLaunchEnvLayer records the agent's next launch)
+- packages/cli/src/commands/proc/start.ts (--restart, refused against a proc@1 daemon), _format.ts restartText
+- packages/computer/src/procJobs.ts removeProcJobSpecs (stop --jobs)
 */}
 
 # Background Jobs
@@ -40,8 +47,9 @@ A process you start yourself with `nohup` or `&` is outside the Computer's bookk
 - `raft proc start [--name <name>] [--cwd <dir>] -- <command> [args...]` starts a job and returns at once. Put the command after `--`. It runs as given, without a shell: for pipes, `&&` or redirection, run a shell yourself (`-- sh -c '...'`).
   - `--name`: letters, digits, `-` and `_`, at most 40 characters. Without it the job is named after the command (`node`, then `node-2`, ...). A name is taken only while a job with that name is running.
   - `--cwd`: the working directory, relative to the current one. Default: the current directory.
+  - `--restart no|on-failure[:N]|always`: whether the Computer starts the job again when it exits (see [Restart](#restart)). Default `no`.
   - The reply names the job, its pid, its log file and the commands to read and stop it.
-- `raft proc list` lists your jobs: the running ones with their pid and how long they have run, and the most recent ones that exited (the newest 8), with their exit code or signal, `exited: memory_limit (4 GB)` for one the Computer stopped at its memory cap, or `exited: stopped by @handle` for one a person stopped from the Computer page.
+- `raft proc list` lists your jobs: the running ones with their pid and how long they have run, and the most recent ones that exited (the newest 8), with their exit code or signal, `exited: memory_limit (4 GB)` for one the Computer stopped at its memory cap, or `exited: stopped by @handle` for one a person stopped from the Computer page. A job with a restart policy also shows the policy, how many times it was started again and how its previous run ended (`restart always, 3 restarts, last code 1`), then `restarting in 4s` while a restart is due, `waiting for your next session` while a due restart waits for your next session after a restart of the Computer (see [Restart](#restart)), or `gave up, not restarted` once `on-failure:N` is used up.
 - `raft proc logs <name> [--tail <n>] [--follow]` prints the end of a job's log (its stdout and stderr together). `--tail`: lines to print, default 50, at most 2000. `--follow` keeps printing new lines until the job exits or for at most 30 seconds, so a tool call never hangs; run it again to keep watching.
 - `raft proc stop <name> [--force]` sends SIGTERM to the job's whole process group, then SIGKILL if it is still running after 10 seconds. `--force` sends SIGKILL at once.
 
@@ -57,12 +65,28 @@ raft proc stop web
 
 - **8 running jobs per agent.** A ninth start is refused with the list of running jobs; stop one first.
 - **Logs**: each job's log is capped at 20 MiB. Past that it is rotated once to `<name>.log.1` (replacing the previous one), checked every 15 seconds and at each `raft proc logs`.
-- **Memory: 4 GB per job** by default, for the job and everything it starts. A job over its cap is stopped and not restarted:
+- **Memory: 4 GB per job** by default, for the job and everything it starts. A job over its cap is stopped; it is not restarted unless it has a restart policy, which counts the stop as a failure:
   - Linux with user systemd 253 or newer: the kernel enforces the cap on the job's own scope (no swap past it) and ends the whole job when it is reached.
   - Anywhere else (macOS, Linux without user systemd or with an older one): the Computer measures the job's process group every 15 seconds and stops it (SIGKILL) after two measurements in a row over the cap. A process that leaves the job's process group (`setsid`), or keeps running after the job's own process exits, is not counted.
-  - `raft proc list` then shows the job as `exited: memory_limit (4 GB)`, and you get one Inbox notice for it (`app:system.proc/...`, the same words); `raft proc logs <name>` shows its last output. To run it again, lower its memory use, or ask the machine's owner to raise the cap.
+  - `raft proc list` then shows the job as `exited: memory_limit (4 GB)`, and you get one Inbox notice for it (`app:system.proc/...`, the same words); `raft proc logs <name>` shows its last output. To run it again, lower its memory use, or ask the machine's owner to raise the cap. A job with a restart policy gets no such notice: it is started again by its policy.
   - The cap is the machine owner's setting; don't change it yourself, ask them. It is `memoryMaxMb` in `computer/proc.json` in the Computer's data folder (`~/.raft`, or `~/.slock` on older installs), for example `{ "memoryMaxMb": 8192 }`; `0` turns it off. It applies to jobs started after the change.
 - **No CPU limit** is set. A job runs as the Computer's OS user, with everything that user can reach.
+
+## Restart
+
+`raft proc start --restart <policy>` asks the Computer to start the job again, under the same name, when it exits:
+
+- `no` (the default): never.
+- `on-failure`: after an exit with a code other than 0, a signal, the memory cap, or an end the Computer couldn't read. `on-failure:N` does that at most N times (1 to 1000); then the job stays exited and you get one Inbox notice (`app:system.proc/...`: how it last exited, how many times it was started again, and `raft proc logs <name>`). There is no notice for each restart.
+- `always`: after any exit, code 0 included.
+
+The Computer waits 1 second before the first restart and doubles the wait for each restart in a row, up to 60 seconds; after a run of 10 minutes it waits 1 second again. While a restart is due the job keeps its name and counts toward the 8 jobs.
+
+A stop is never undone by a restart: `raft proc stop` (also while a restart is due), a person's Stop on the Computer page, your own Stop, deletion or move, and `raft-computer stop --jobs` end the job for good. A restart of the daemon keeps the policy, and a job that stopped with the Computer service (Linux without user systemd) is started again by the next daemon.
+
+So the Computer can start the job again after its own restart, it saves the command, its arguments, the working directory and the environment variables you set yourself in a file on this machine (`<name>.spec.json` next to the job's log, readable only by the Computer's user) until the job ends for good. It never saves what it set for your session: Raft's own variables (your credential, your ids, the CLI channel), model provider credentials, and the env vars configured for you. A restarted job gets the current values of those from your latest session on this Computer, and its `raft` calls work as described in [Environment](#environment). After a restart of the Computer it doesn't know them until your next session starts, so a restart that comes due before then is not run: the job waits (`raft proc list`: `waiting for your next session`), uses up no `on-failure` attempt, and you get one Inbox notice for it (`app:system.proc/...`), which starts a session if you have none; the job is started as soon as that session starts. `raft proc stop` while it waits ends it for good, as any stop does. Secrets you exported yourself (an API key of your own) are saved with the rest; if that is not acceptable, start the job without `--restart`. A `--restart` start is refused (`proc_restart_unavailable`) when the Computer can't tell what it set for your session. Nor does it save the variables your runtime sets for its own session (its session id, a session token, its process id): the Computer knows those per runtime, so `--restart` works only from the claude, codex, antigravity, cursor, opencode, pi, builtin and kimi-sdk runtimes; from another (grok) it is refused (`proc_restart_unavailable`), and start the job without `--restart`.
+
+`--restart` needs a Computer new enough to declare it; on an older one `raft proc start --restart ...` fails with an error asking to upgrade the Computer, and nothing is started.
 
 ## What stops a job, and what doesn't
 

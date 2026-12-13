@@ -1,3 +1,7 @@
+import { projectAgentQuoteBodies } from "../services/quoteReplyService";
+import { parseStorableInstantText } from "../lib/storableInstant";
+import { projectInlineQuoteContent, quoted, systemText } from "@botiverse/raft-shared";
+import { handleMessageMutation } from "./messageMutations";
 import { recordChannelMutedAfterHint } from "../services/channelMuteHint";
 import { isVoiceCallRecordForAgent } from "../services/inboxUnreadEligibility";
 import { countAgentMutedPeriodUnreadForChannels } from "../services/channelUnmuteWindow";
@@ -10,9 +14,18 @@ import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { AGENT_CONTEXT_READ_DEFAULT_LIMIT, AGENT_CONTEXT_SEARCH_DEFAULT_LIMIT, channelSupportsRoles, CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, CONTINUATIONS_PILOT_RUNTIMES, RAFT_CLIENT_VERSION_HEADER, raftbenchFindingsQuerySchema, type AgentContextQuery } from "@botiverse/raft-shared";
 import { hasRaftbenchReaderGrant, readFindings } from "../raftbench/readers";
+import { admitAgentStateHistoryRead, readAgentStateHistory } from "../services/agentStateHistoryService";
+import {
+  AGENT_STATE_HISTORY_NOT_FOUND_CODE,
+  AGENT_STATE_HISTORY_RATE_WINDOW_SECONDS,
+  AGENT_STATE_HISTORY_READS_PER_WINDOW,
+  AGENT_STATE_HISTORY_WINDOW_INVALID_CODE,
+  resolveAgentStateHistoryWindow,
+} from "@botiverse/raft-shared";
 import { AGENT_GATED_WRITES, agentTaskWriteKey, agentWriteTaskNumber, agentTaskThreadTarget, formatAgentTaskCommandHint, type AgentGatedTaskWriteAction, formatAgentTaskRef, formatAgentTaskRefTail, formatHint, isSubConversationType, parseAgentTaskRef, RAFT_HINTS, TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE, stripLeadingBomIfString, type AgentApiHistoryQuery } from "@botiverse/raft-shared";
-import { AGENT_API_ARTIFACT_MAX_REVIEW_COMMENTS, raftbenchContextQuerySchema, raftbenchReportSchema } from "@botiverse/raft-shared";
-import { NO_SESSION_LAUNCH_LIVE_CODE, RAFT_NO_SESSION_HEADER } from "@botiverse/raft-shared";
+import { AGENT_API_ARTIFACT_MAX_REVIEW_COMMENTS, AGENT_INBOX_REVALIDATE_MAX_ITEMS, raftbenchContextQuerySchema, raftbenchReportSchema, type AgentInboxRevalidateItem } from "@botiverse/raft-shared";
+import { revalidateAgentHeldInboxMessages } from "../services/agentInboxRevalidateService";
+import { APP_BOT_TASKS_GROUP, NO_SESSION_LAUNCH_LIVE_CODE, PREPARED_REQUEST_ACTION_TYPE, RAFT_NO_SESSION_HEADER } from "@botiverse/raft-shared";
 import { checkTaskAssignReason, checkTaskCreateStatus, checkTaskStatusReason, isTaskCreateStatus, TASK_ASSIGN_REASON_REQUIRED, TASK_ASSIGN_REASON_REQUIRED_MESSAGE, TASK_ASSIGN_REASON_UNCHANGED, TASK_ASSIGN_REASON_UNCHANGED_MESSAGE, TASK_HANDOFF_TO_PERSON_NOTE } from "@botiverse/raft-shared";
 import { readContext as readRaftbenchContext, submitReport as submitRaftbenchReport, RaftbenchError } from "../raftbench/service";
 import { getAppInstallationSetup } from "../services/appSetupService";
@@ -63,7 +76,7 @@ import { DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, evaluateFeatureFlag, evaluateFeatu
 // live in principal-agnostic helpers that receive an already-authorized actor
 // value; do not move machine-vs-runner auth branching into shared core.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   Router,
   type NextFunction,
@@ -106,6 +119,7 @@ import {
   type AgentApiTaskWriteUnseen,
   type AgentApiTaskResultTo,
   type AgentApiMessageEnvelope,
+  type AgentSystemPart,
   type AgentApiRequestBodyByRoute,
   type AgentApiRequestParamsByRoute,
   type AgentApiRequestQueryByRoute,
@@ -134,7 +148,7 @@ import {
   type ExternalAgentActivityIngestRequest,
   isTaskStatus,
   renderThirdPartyInertText,
-  isSlackBridgedExternalProvider,
+  externalProviderCapabilities,
   type ActionCardAction,
   type ReminderStatus,
   type ServerId,
@@ -151,26 +165,13 @@ import {
   agentReadTextSize,
   cutAgentReadBody,
   fitAgentReadPage,
+  AGENT_READ_MEASURED_WRITING_FRAMES,
   formatAgentHistoryMessageLine,
   formatAgentMessageLine,
   pageAgentReadBody,
   type AgentMessageLike,
   type AgentReadPageCut,
   type AgentReadRowSize,
-  AGENT_API_ASSISTANT_INBOX_DEFAULT_LIMIT,
-  AGENT_API_ASSISTANT_INBOX_MAX_LIMIT,
-  AGENT_API_ASSISTANT_MESSAGES_DEFAULT_LIMIT,
-  AGENT_API_ASSISTANT_MESSAGES_MAX_LIMIT,
-  type AgentApiAssistantOwnerInboxQuery,
-  type AgentApiAssistantOwnerMessagesQuery,
-  type AgentApiAssistantOwnerArtifactQuery,
-  type AgentApiAssistantOwnerArtifactPublishBody,
-  type AgentApiAssistantOwnerArtifactPublishAsOwnerBody,
-  type AgentApiAssistantSendAsOwnerBody,
-  type AgentApiAssistantForwardAsOwnerBody,
-  type AgentApiAssistantSearchForwardTargetsQuery,
-  type AgentApiAssistantOwnerActivityQuery,
-  type AgentApiAssistantOwnerResolveQuery,
   THIRD_PARTY_EVENT_DELIVERED_REPORT_MAX_IDS,
   isThirdPartyEventId,
   buildIntegrationInviteUrl,
@@ -180,28 +181,17 @@ import {
   type AgentApiPeerCard,
   type Tracer,
   AGENT_API_RATE_LIMITED_CODE,
+  AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY,
+  RAFT_DAEMON_VERSION_HEADER,
 } from "@botiverse/raft-shared";
 import type { AgentApiRateLimitedBody } from "@botiverse/raft-shared";
 import * as agentService from "../services/agentService";
 import { recordExternalTurnEndSnapshot, takeExternalTurnEndSnapshot } from "../services/externalTurnEndSnapshot";
-import { isAssistantWeChatActive, recordAssistantTurnTriggers } from "../services/wechatTurn";
-import { markWeChatMirrorInTransaction } from "../services/wechatMirrorDecision";
 import { recordIntegrationAuditEvent, recordIntegrationAuditEventBestEffort } from "../services/integrationAuditService";
 import { clearAgentWorkingObjects } from "../services/agentObjectWorking";
 import { shownSnapshotTargets } from "../services/turnEndUnreadSnapshot";
 import { settleUnowedReadBacklog } from "../services/unowedReadBacklog";
-import * as assistantService from "../services/assistantService";
-import { listOwnerInboxPage } from "../services/assistantCheckService";
-import * as assistantContactRulesService from "../services/assistantContactRulesService";
-import * as assistantOwnerSettingsService from "../services/assistantOwnerSettingsService";
-import * as assistantNotifyService from "../services/assistantNotifyService";
-import * as assistantSendAsOwnerService from "../services/assistantSendAsOwnerService";
-import * as assistantForwardAsOwnerService from "../services/assistantForwardAsOwnerService";
 import * as agentForwardService from "../services/agentForwardService";
-import { assistantReachesApp } from "../services/assistantRouteAllowlist";
-import { publishOwnerArtifact, readOwnerArtifact } from "../services/assistantOwnerArtifacts";
-import { publishOwnerArtifactAsOwner } from "../services/assistantOwnerArtifactAsOwner";
-import { ASSISTANT_INTEGRATION_NOT_ALLOWED_BODY } from "../services/assistantIntegrations";
 import { resolveReadableAttachmentAuthorityContext } from "../services/attachmentAuthorityService";
 import {
   type AttachmentObjectMetadata,
@@ -214,6 +204,7 @@ import * as idempotentAgentApiService from "../services/agentApiIdempotencyServi
 import * as attachmentCommentService from "../services/attachmentCommentService";
 import { renderAgentCommentScopedContent } from "../services/attachmentCommentAnchorLabel";
 import * as channelService from "../services/channelService";
+import { buildAgentChannelLeaveAttention, buildAgentChannelMuteResponse } from "../services/channelAttentionText";
 import { renamedChannelTarget, reusedChannelNameNote } from "../services/channelNameHistory";
 import { withThreadReplyCounts } from "./historyThreadMetadata";
 import { agentRefusalBody } from "../lib/agentServerRoleRequired";
@@ -225,6 +216,7 @@ const DEFERRED_READ_ADVANCE_SCAN_LIMIT = 500;
 import { CHANNEL_NOT_FOUND_BODY } from "./channelAccessDenial";
 import { agentMessageActionCardStatus } from "../services/actionCardAgentStatus";
 import * as messageService from "../services/messageService";
+import { listNotFollowingTaskWriters, type NotFollowingWriter } from "../services/taskReplyNotFollowingWriters";
 import { AgentContextQueryRateLimiter, handleAgentContextQuery } from "../services/agentContextQueryApi";
 import {
   agentMessageCardField,
@@ -240,7 +232,7 @@ import {
   type MessageCardRefusal,
   type MessageCardSend,
 } from "../services/messageCardService";
-import { admitAppBotHandleDmOpen } from "../services/appBotIdentityService";
+import { admitAppBotHandleDmOpen, appBotHoldsGroup } from "../services/appBotIdentityService";
 import {
   admitMessageCardActionsSend, assertMessageCardActionsAllowed, MessageCardActionsRefusedError, messageCardMemberHandle, messageCardSenderApp, resolveMessageCardFor,
 } from "../services/messageCardActionService";
@@ -252,7 +244,6 @@ import {
   loadCanonicalTaskFactsByMessageId,
   refreshQueuedAgentTaskProjections,
   withAgentSourceTasks,
-  withAgentTaskAssigneeMarks,
   loadAgentSourceTasksByMessageId,
 } from "../services/messageTaskProjection";
 import * as mentionDeliveryOccurrenceService from "../services/mentionDeliveryOccurrenceService";
@@ -263,6 +254,7 @@ import * as serverService from "../services/serverService";
 import * as machineService from "../services/machineService";
 import * as agentScopesService from "../services/agentScopesService";
 import * as oauthService from "../services/oauthService";
+import { agentManifestOrigins } from "../services/installedAppOrigins";
 import * as appReleaseNotesService from "../services/appReleaseNotesService";
 import { resolveAgentFacingPromptText } from "../services/appPromptTextService";
 import * as integrationAppQueryService from "../services/integrationAppQueryService";
@@ -294,6 +286,7 @@ import {
   type TaskChannelSurface,
   type TaskSurfaceChannel,
 } from "../services/taskChannelSurface";
+import { emitAgentsInvalidatedToJointRooms } from "../services/actorUpdatedBroadcastService";
 import { emitTaskCreated, emitTaskDeleted } from "../services/taskRealtimeEvents";
 import { INVALID_TASK_SOURCE_STEP, taskSourceRequiredRefusal } from "../services/taskSource";
 import { pendingTaskConversationFollowReason } from "../services/taskV2Mode";
@@ -305,6 +298,8 @@ import {
 } from "../services/taskMutationBroadcast";
 import { mutateMessageReaction } from "../services/messageReactionService";
 import { withAgentMessageReactions } from "../services/agentMessageReactions";
+import { conversationPersonAccountGone, isLiveUser } from "../platform/actors";
+import { agentDelegatedByLabelField, agentDelegatedByOf, agentSenderMarkField, agentTaskAssigneeMarkOf, isLiveAgentRow, isLiveUserRow, withAgentAccountMarks } from "../services/agentAccountMarks";
 import { ChannelConversionInProgressError } from "../services/channelConversionFenceService";
 import { getHistoryCutoff, getServerPlan, channelBillingReadOnlyRefusal, getChannelBillingReadOnly, isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
 import { agentSearchUpgradeCardHint, agentUpgradeCardHint } from "../services/agentUpgradeCardService";
@@ -320,6 +315,8 @@ import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterServi
 import type { AttachmentUploadSessionService } from "./attachmentUploadSessions";
 import { resolveScheduleInput } from "../services/reminderScheduleInput";
 import { computeNextFire, parseRecurrenceString, type Recurrence } from "../services/recurrence";
+import { agentMessageChangeFields, type AgentMessageChangeRow } from "../services/agentMessageChangeFields";
+import { agentSystemPartsFields } from "../services/agentSystemParts";
 import * as agentPermalinkRenderService from "../services/agentPermalinkRenderService";
 import {
   acknowledgeAgentInboxEventsCursor,
@@ -336,6 +333,7 @@ import {
   putAgentInboxPushRegistration,
 } from "../services/agentInboxPushService";
 import * as attestedSendService from "../services/attestedSendService";
+import { isSendEarlyResponseEnabled } from "../services/sendEarlyResponse";
 import { emitScopeReadUpdated } from "../services/readReceiptService";
 import { emitThreadFollowersUpdated } from "../services/threadFollowerRealtimeService";
 import { listTaskConversationsByParentChannel, resolveLocalTaskConversationId } from "../services/taskConversationService";
@@ -352,7 +350,9 @@ import {
   resolveProfileViewForAgent,
 } from "./internal";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { managedMcpAgentErrorMessage } from "./managedMcpAgentErrors";
+import { agentImMembersView } from "../services/agentImMemberDirectory";
+import { listExtraReturnUrls, readReturnUrlList, returnUrlListOf } from "../services/oauthClientReturnUrls";
+import { managedMcpAccountRequestHeldMessage, managedMcpAgentErrorMessage } from "./managedMcpAgentErrors";
 import { formatManagedMcpPromptName, formatManagedMcpWhoCanConnect, MCP_CALL_INTERNAL_ERROR_TEXT } from "@botiverse/raft-shared";
 import {
   agents,
@@ -367,12 +367,15 @@ import {
   raftbenchConfigs,
   messageMentions,
   messages,
+  servers,
   threadFollows,
   users,
 } from "../db/schema";
 import { messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
+import { answerAssistantRemoved, REMOVED_ASSISTANT_AGENT_API_ROUTES } from "../lib/assistantRemoved";
 import { refuse, RefusalError, refuseServiceError, sentenceQuoting, type RefusalInput, type RefusalStatus } from "../lib/refusal";
+import { imageUploadFormRefusal } from "../lib/imageUploadFormRefusal";
 import {
   AGENT_CHANNEL_NOT_FOUND_REFUSAL,
   ALL_CHANNEL_MEMBERSHIP_FIXED_REFUSAL,
@@ -430,6 +433,8 @@ import {
   AGENT_GONE_REFUSAL,
   AGENT_JWT_NOT_AUTHORIZED_REFUSAL,
   AGENT_SERVER_GONE_REFUSAL,
+  agentLoginAppUpdateNotApprovedRefusal,
+  agentLoginResourceScopeRefusal,
   agentLoginScopeRefusal,
   APP_BOT_AVATAR_MANAGED_REFUSAL,
   APP_CARD_TARGET_REQUIRED_REFUSAL,
@@ -449,6 +454,7 @@ import {
   taskChannelNotFoundRefusal,
   targetNotFoundRefusal,
   unwritableTargetRefusal,
+  DM_PERSON_ACCOUNT_GONE_REFUSAL,
   UPLOAD_CHANNEL_REQUIRED_REFUSAL,
   UPLOAD_FILE_EMPTY_REFUSAL,
   UPLOAD_FILE_REQUIRED_REFUSAL,
@@ -461,6 +467,7 @@ import {
   APP_TRANSFER_FIELDS_REQUIRED_REFUSAL,
   appTransferTargetNotFoundRefusal,
   APP_UPDATE_NO_FIELDS_REFUSAL,
+  APP_UNSAFE_DEMO_URL_OVERRIDE_REFUSAL,
   APP_RETURN_URL_INVALID_REFUSAL,
   shareLinkTargetNotApplicableRefusal,
   SHARE_LINK_TARGET_INVALID_REFUSAL,
@@ -473,6 +480,8 @@ import {
   LOGO_FILE_REQUIRED_REFUSAL,
   APP_LOGO_TOO_LARGE_REFUSAL,
   APP_LOGO_BAD_FORMAT_REFUSAL,
+  MONOCHROME_ICON_BAD_FORMAT_REFUSAL,
+  MONOCHROME_ICON_FILE_REQUIRED_REFUSAL,
   APP_STATUS_LOOKUP_INVALID_REFUSAL,
   agentProfileFenceRefusal,
   APP_NOT_FOUND_BY_CARD_REFUSAL,
@@ -495,14 +504,16 @@ import {
   agentMessageTooLongRefusal,
 } from "./agentRouteRefusals";
 import { handleInboxAppFollow, handleInboxAppMute } from "./agentAppNotificationChoicesRoutes";
-import { consumeReadAgentEvent, handleInboxDismiss, handleInboxRead, inboxItemsListFields, inboxRowsForTargets, type ServeConversationReadSink, isAssistantRequest as isAssistantInboxRequest, refuseInboxItemsDisabled, reminderItemsDeclared } from "./agentInboxItemsRoutes";
+import { consumeReadAgentEvent, handleInboxDismiss, handleInboxRead, inboxItemsListFields, inboxRowsForTargets, type ServeConversationReadSink, refuseInboxItemsDisabled, reminderItemsDeclared } from "./agentInboxItemsRoutes";
 import { inboxItemsEnabled } from "../services/agentInboxItems";
 import { handleFocus, handleFocusList, handleUnfocus, refuseAgentFocusDisabled } from "./agentFocusRoutes";
 import { agentFocusEnabled } from "../services/agentFocusService";
 import { heldCutPreviewUnseenEnabled, heldReadAdvance, heldSeqsHandedOver } from "../services/heldContextShown";
 import {
+  admitAppMemberRefDmTarget,
   appBotForHandle,
   isThreadTarget,
+  parseAppMemberRefDmTarget,
   parseAppSubjectDmTarget,
   resolveAppBotForHandleDm,
   rejectUnwritableTaskConversation,
@@ -515,6 +526,7 @@ import { noSessionPostMark } from "../services/messagePostOrigin";
 import type { Server as SocketServer } from "socket.io";
 import { announceTaskClaim, announceTaskCreationAssignment, announceTasksCreatedFromSourceMessages, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee, publishTaskResourceReceiptLine } from "../services/taskConversationNotice";
 import { taskV2ClaimByMessageRefusal, taskV2ConvertRefusal } from "../services/taskV2UseCreate";
+import { requestColumnZero, requestMessageFrames } from "../services/requestMessageFrames";
 import type { AgentCapability } from "../services/agentCredentialService";
 import { getCdnStorage, getStorage, isStorageTimeoutError } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
@@ -527,7 +539,6 @@ import {
   canGenerateImagePreview,
   generateSvgRasterPreview,
   generateThumbnail,
-  getThumbnailUrl,
   isEmptyUploadedFile,
   isOversizedUploadedFile,
   isSvgAttachmentMimeType,
@@ -537,7 +548,8 @@ import {
   resolveRequestAttachmentFileSizeLimitBytes,
   runSingleAttachmentUpload,
 } from "./attachments";
-import { addTraceEvent, createTraceDbQueryTracer, errorClassOf, getCurrentTraceSpan, recordTraceEvent, tracePhase, withTraceChildSpan, withTraceRoot } from "../tracing/semanticTrace";
+import { resolveAttachmentReadSignedUrl, resolveAttachmentThumbnailUrl } from "../services/mediaSignedUrlService";
+import { addTraceEvent, createTraceDbQueryTracer, errorClassOf, getCurrentTraceSpan, recordTraceEvent, tracePhase, withTraceChildSpan, withTraceRoot, withTraceTimingSpan } from "../tracing/semanticTrace";
 import { agentRequestContextFromHeaders, recordAgentContextReturned } from "../tracing/agentContextReturnTrace";
 import { agentIdHashAttrs, serverIdHashAttrs } from "../tracing/traceIdentity";
 import { cardEvaluatedAttrs } from "../tracing/agentCardTrace";
@@ -559,16 +571,18 @@ import { respondToDmTargetResolutionError, sendJsonServerError, transientSendCon
 import { handleAgentMigrationRetry } from "./agentMigrationRetryRoute";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { transientTransactionSqlState } from "../db/transientTransactionRetry";
+import { APP_LOGO_BAD_FORMAT_MESSAGE } from "../services/integrationIconImage";
 import {
   createAvatarUpload,
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
+  AVATAR_UPLOAD_FIELD,
   runSingleAvatarUpload,
   storeAgentAvatar,
   storeServerAvatar,
 } from "../services/avatarService";
 import {
   FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
-  FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE,
+  fileUploadQuotaExceededMessage,
   FileUploadQuotaExceededError,
   getFileUploadQuotaSummary,
   type FileUploadQuotaExceededResponse,
@@ -618,7 +632,7 @@ import { subscribeAgentCredentialRevocation } from "../services/agentCredentialR
 import { ManagedMcpGatewayError, managedMcpFailureTraceAttrs } from "../services/managedMcpGateway";
 import { ManagedMcpOAuthError } from "../services/managedMcpOAuthService";
 import { getHostedRuntimeSummary } from "../services/agentRuntimeProvisionService";
-import { requestTraceErrorCode, setRequestTraceActionType, setRequestTraceErrorCode, setRequestTraceInvalidField, setRequestTraceInvalidRule, setRequestTraceRateLimiter } from "../middleware/requestObservability";
+import { requestTraceErrorCode, setRequestTraceActionType, setRequestTraceErrorCode, setRequestTraceInvalidField, setRequestTraceInvalidRule, setRequestTraceRateLimiter, setRequestTraceTaskReplyNotFollowingWriters } from "../middleware/requestObservability";
 import {
   FeedbackLocatorIngestError,
   ingestFeedbackLocator,
@@ -627,11 +641,19 @@ import {
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
 import { allowCardButtons, cardButtonsView, getActionEndpointState, withdrawCardButtons } from "../services/appLinkPreviewService";
 import { admitAgentApiWrite, agentApiWriteBudgetNoun, AGENT_API_WRITE_WINDOW_SECONDS, type AgentApiWriteBudgetClass } from "../services/agentApiWriteLimits";
-import { assistantAllowedOAuthClientUuid, resolveAgentLoginClient, resolveOAuthClientByKey } from "../services/oauthClientKeys";
+import { admitAgentApiHistoryAfterRead, admitAgentApiRead, checkAgentApiHistoryAfterCredentialRead, recordAgentApiHistoryAfterEmptyRead, AGENT_API_HISTORY_AFTER_WINDOW_SECONDS, AGENT_API_READ_WINDOW_SECONDS, type AgentApiReadOperation } from "../services/agentApiReadLimits";
+import { cachedServerFlagAnswers } from "../services/featureFlagReadCache";
+import { resolveAgentLoginClient, resolveOAuthClientByKey } from "../services/oauthClientKeys";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordIntegrationServiceRequested, recordUnresolvedServiceLookup } from "../services/integrationServiceRequested";
 
 export const internalAgentApiRouter: RouterType = Router();
+
+// The removed personal assistant's routes (#proj-assistant:#41): old plugins still call them, and get 410.
+for (const route of REMOVED_ASSISTANT_AGENT_API_ROUTES) {
+  const method = route.method.toLowerCase() as "get" | "post" | "put" | "patch" | "delete";
+  internalAgentApiRouter[method](route.path, answerAssistantRemoved);
+}
 
 // Uniform 404 for non-UUID path params (task #12). `labKey` is excluded
 // (string key, not a UUID). `messageId`/`attachmentId` are deliberately NOT
@@ -671,7 +693,8 @@ const MAX_REACTION_LENGTH = 16;
 const ATTESTED_SEND_HELD_CONTEXT_LIMIT = 3;
 const profileAvatarUpload = createAvatarUpload();
 const serverAvatarUpload = createAvatarUpload();
-const integrationLogoUpload = createAvatarUpload();
+// An App's logo and monochrome icon may also be SVG (rasterised; #proj-apps:#152).
+const integrationLogoUpload = createAvatarUpload({ app: true });
 
 function getFullUuidParam(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -714,6 +737,7 @@ function thirdPartyEventIdFromMessage(message: AgentMessage): string | null {
 async function rebuildPendingThirdPartyAgentEvents(
   agentOrchestrator: AgentOrchestrator,
   agentId: string,
+  includeLegacyPullNotices = false,
 ): Promise<Set<string>> {
   const pendingEventIds = agentOrchestrator.peekPendingMessages(agentId)
     .map(thirdPartyEventIdFromMessage)
@@ -721,6 +745,7 @@ async function rebuildPendingThirdPartyAgentEvents(
   const rebuilt = await oauthService.rebuildPendingThirdPartyAgentEventMessages({
     agentId,
     excludeEventIds: pendingEventIds,
+    includeLegacyPullNotices,
   });
   const serviceOnly = await agentService.isRaftBenchServiceAgent(agentId);
   const buffered = new Set<string>();
@@ -1134,6 +1159,158 @@ function requireAgentCapability(capability: AgentCapability) {
   };
 }
 
+/**
+ * The task routes an App Bot may call once its installation holds `bot_tasks`
+ * (#raft-feature-flag:#50, Tenny 5efb1aba, 1d4bf85b). Every other `tasks`
+ * route (delete, convert, history, follow lists, resource receipts) stays
+ * refused for an App Bot, as before. Replying on a task is a send (`send`
+ * capability), allowed wherever the Bot may post, as for any agent.
+ */
+const APP_BOT_TASK_ROUTES: ReadonlySet<AgentApiRouteKey> = new Set<AgentApiRouteKey>([
+  "taskCreate",
+  "taskAssign",
+  "taskUpdateStatus",
+  "taskAmend",
+  "taskClaim",
+  "taskUnclaim",
+  "taskView",
+  "taskList",
+]);
+
+/**
+ * Of APP_BOT_TASK_ROUTES, the ones that change an existing task: the Bot
+ * may call them only on tasks it created itself (Warden 588166f2, 5e6015a9).
+ * Create, view and list stay open in every channel the Bot joined.
+ */
+const APP_BOT_OWN_TASK_ROUTES: ReadonlySet<AgentApiRouteKey> = new Set<AgentApiRouteKey>([
+  "taskAssign",
+  "taskUpdateStatus",
+  "taskAmend",
+  "taskClaim",
+  "taskUnclaim",
+]);
+
+/** An App Bot's task request in a channel the Bot has not joined, or naming none (403 `app_bot_task_channel_not_joined`). */
+const APP_BOT_TASK_CHANNEL_NOT_JOINED_REFUSAL: RefusalInput = {
+  code: "app_bot_task_channel_not_joined",
+  error: "An App's Bot works with tasks only in a channel it has joined: name that channel, or add the Bot to it first.",
+};
+
+/** An App Bot changing a task it did not create, or one that does not exist (403 `app_bot_task_not_own`). */
+const APP_BOT_TASK_NOT_OWN_REFUSAL: RefusalInput = {
+  code: "app_bot_task_not_own",
+  error: "An App's Bot changes only tasks it created itself: name one of those, or reply on this task instead.",
+};
+
+/**
+ * Whether every task an App Bot's change request names (`task_number`, or
+ * `task_numbers` for a claim) exists in the gated channel and was created by
+ * the Bot itself, read from each task row now: the creator is the Bot's own
+ * agent id, never a name, title or anything the request says. A claim by
+ * message id, a malformed number, or a task that does not exist is no for
+ * the same answer.
+ */
+async function appBotOwnsNamedTasks(req: Request, ctx: AgentApiTaskChannelContext, agentId: string): Promise<boolean> {
+  const body = req.body as Record<string, unknown> | undefined;
+  if (Array.isArray(body?.message_ids) && body.message_ids.length > 0) return false;
+  const numbers = Array.isArray(body?.task_numbers) ? body.task_numbers : [body?.task_number];
+  if (numbers.length === 0) return false;
+  for (const taskNumber of numbers) {
+    if (typeof taskNumber !== "number" || !Number.isInteger(taskNumber) || taskNumber <= 0) return false;
+    const task = await taskService.getTaskByNumber(ctx.storageChannelId, taskNumber);
+    if (!task || task.createdByType !== "agent" || task.createdById !== agentId) return false;
+  }
+  return true;
+}
+
+/**
+ * res.locals: an App Bot's task channel as its gate resolved it and found the
+ * Bot a member of (appBotJoinedTaskChannel). The handler's own
+ * resolveAgentApiTaskChannel returns exactly this one, so the channel checked
+ * is the channel acted on: one resolution per request (Warden 7ee03d65).
+ */
+const APP_BOT_GATED_TASK_CHANNEL = "appBotGatedTaskChannel";
+
+type AppBotGatedTaskChannel = {
+  agentId: string;
+  serverId: string;
+  channelRef: string;
+  ctx: AgentApiTaskChannelContext;
+};
+
+/**
+ * The channel an App Bot's task request names (`channel` in the body, or in
+ * the query for a read), resolved by the task handlers' own resolver
+ * (resolveAgentApiTaskChannel, with the trimmed string the route's contract
+ * hands the handler), when it is one the Bot has joined; null otherwise: no
+ * channel named (`taskList` with `mine=true`), a channel that does not
+ * resolve, or one the Bot is not a member of. One answer for all of them, so
+ * the refusal says nothing about channels the Bot cannot see. On success the
+ * resolution is kept on the response for the handler (APP_BOT_GATED_TASK_CHANNEL).
+ */
+async function appBotJoinedTaskChannel(req: Request, res: Response): Promise<AgentApiTaskChannelContext | null> {
+  const agentId = req.actingAgentId;
+  const serverId = req.serverId;
+  if (!agentId || !serverId) return null;
+  const source = (req.method === "GET" ? req.query : req.body) as Record<string, unknown> | undefined;
+  const channelRef = typeof source?.channel === "string" ? source.channel.trim() : "";
+  if (!channelRef) return null;
+  try {
+    const ctx = await resolveAgentApiTaskChannel(agentId, serverId, channelRef, res);
+    if (!ctx || !await channelService.isChannelAgent(ctx.channelId, agentId)) return null;
+    const gated: AppBotGatedTaskChannel = { agentId, serverId, channelRef, ctx };
+    res.locals[APP_BOT_GATED_TASK_CHANNEL] = gated;
+    return ctx;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `tasks` capability for a contract route. An agent's credential carries
+ * it or not, as before. An App Bot's key never carries it
+ * (MANAGED_APP_BOT_CAPABILITIES); instead, for the routes in
+ * APP_BOT_TASK_ROUTES, the Bot passes while its installation holds
+ * `bot_tasks` now (checked live on every request, so an admin taking it back
+ * takes effect at once), only in a channel it has joined, and, on the
+ * routes in APP_BOT_OWN_TASK_ROUTES, only on tasks it created. Without the
+ * group, or on another task route, the Bot gets the same refusal as before.
+ */
+function requireTaskCapability(routeKey: AgentApiRouteKey) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    const failure = getAgentCapabilityFailure(req, "tasks");
+    if (!failure) {
+      next();
+      return;
+    }
+    try {
+      if (
+        failure.body.code === "capability_not_authorized"
+        && req.agentCredentialIssuedVia === "app"
+        && APP_BOT_TASK_ROUTES.has(routeKey)
+        && req.actingAgentId
+        && req.serverId
+        && await appBotHoldsGroup({ serverId: req.serverId, agentId: req.actingAgentId, credentialId: req.agentCredentialId }, APP_BOT_TASKS_GROUP)
+      ) {
+        const ctx = await appBotJoinedTaskChannel(req, res);
+        if (!ctx) {
+          refuse(res, 403, APP_BOT_TASK_CHANNEL_NOT_JOINED_REFUSAL);
+          return;
+        }
+        if (APP_BOT_OWN_TASK_ROUTES.has(routeKey) && !await appBotOwnsNamedTasks(req, ctx, req.actingAgentId)) {
+          refuse(res, 403, APP_BOT_TASK_NOT_OWN_REFUSAL);
+          return;
+        }
+        next();
+        return;
+      }
+    } catch (error) {
+      console.error("agent-api app bot task capability check failed", serializeErrorForLog(error));
+    }
+    res.status(failure.status).json(failure.body);
+  };
+}
+
 function getAgentCapabilityFailure(
   req: Request,
   capability: AgentCapability,
@@ -1293,6 +1470,8 @@ export const AGENT_API_ROUTE_GRANTS: Partial<Record<AgentApiRouteKey, AgentScope
   taskIdleNudge: "task:read",
   actionPrepare: "action:prepare",
   actionWithdraw: "action:prepare",
+  // The login of the external agent its own agent:create_external card made: as the prepare of that card did.
+  actionClaimExternalAgentLogin: "action:prepare",
   // An agent's own cards (`raft action list` / `view`): what its prepares made.
   actionList: "action:prepare",
   actionView: "action:prepare",
@@ -1339,16 +1518,6 @@ function requireAgentGrant(scope: AgentScope): RequestHandler {
   return handler;
 }
 
-/**
- * RFC 075 v4: a personal assistant reads, reacts and downloads only in its DM
- * with its owner (and threads under it). True for every other agent. The
- * assistant route allowlist (auth) has already refused every other route.
- */
-async function assistantConfinedToOwnerDm(req: Request, channelId: string): Promise<boolean> {
-  if (!req.actingAgentAssistantOwnerUserId) return true;
-  return (await channelService.assistantMayPostTo(channelId, req.actingAgentId!)) === true;
-}
-
 function registerAgentApiRoute<K extends AgentApiRouteKey>(
   routeKey: K,
   ...handlers: RequestHandler[]
@@ -1370,9 +1539,6 @@ export const AGENT_API_WRITE_BUDGET_ROUTES: Partial<Record<AgentApiRouteKey, Age
   messageSendV2: "messages",
   messageForward: "messages",
   taskReply: "messages",
-  assistantSendAsOwner: "messages",
-  assistantForwardAsOwner: "messages",
-  assistantNotify: "messages",
   messageReactionAdd: "reactions",
   mentionActionsExecute: "mentionActions",
   taskCreate: "taskWrites",
@@ -1401,9 +1567,6 @@ export const AGENT_API_WRITE_BUDGET_ROUTES: Partial<Record<AgentApiRouteKey, Age
   // Artifacts (apps/artifacts/mount.ts): every write but a push's file uploads, in its own class.
   // The push is counted ahead of its large body's parser (app.ts), once.
   artifactPublish: "artifactWrites",
-  // A personal assistant's publish into its DM with its owner (#proj-assistant:#31): the same class as a push.
-  assistantOwnerArtifactPublish: "artifactWrites",
-  assistantOwnerArtifactPublishAsOwner: "artifactWrites",
   artifactImport: "artifactWrites",
   artifactComment: "artifactWrites",
   artifactReview: "artifactWrites",
@@ -1534,6 +1697,198 @@ export function agentApiWriteBudget(routeKind: AgentApiWriteBudgetClass, operati
   return handler;
 }
 
+/** Whether the read budgets refuse on this Server (AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY); a failed read is off. */
+async function agentApiReadBudgetsEnforced(serverId: string): Promise<boolean> {
+  try {
+    const [enabled] = await cachedServerFlagAnswers([serverId], AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY, async () => [
+      // Throws on a failed read, so the cache keeps no answer for it.
+      (await evaluateFeatureFlag({ key: AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY, serverId })).enabled === true,
+    ]);
+    return enabled === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * #triage:#707: a route without a write budget spends one of the calling
+ * agent's reads of that route (services/agentApiReadLimits.ts: per agent and
+ * route, per minute, counted in Redis across servers). Past it the read is
+ * traced (`agent_api.read_budget.over`: route, limit, whether the caller is
+ * our daemon) and, only where AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY
+ * is on for the agent's Server, answered 429 RATE_LIMITED with Retry-After,
+ * the write budgets' body. The flag is read only for a read already past its
+ * budget, so an ordinary read costs one Redis call and no Postgres query.
+ */
+function agentApiReadBudget(operation: AgentApiReadOperation): RequestHandler {
+  return async (req, res, next) => {
+    // Auth answered already when it set no agent; the route's own chain runs it again.
+    if (!req.actingAgentId || !req.serverId) {
+      next();
+      return;
+    }
+    try {
+      const admission = await admitAgentApiRead(operation, req.actingAgentId);
+      if (admission.admitted) {
+        next();
+        return;
+      }
+      const { limit, retryAfterSeconds } = admission;
+      const enforced = await agentApiReadBudgetsEnforced(req.serverId);
+      addTraceEvent("agent_api.read_budget.over", {
+        operation,
+        limit,
+        retry_after_seconds: retryAfterSeconds,
+        managed: Boolean(req.header(RAFT_DAEMON_VERSION_HEADER)),
+        enforced,
+      });
+      if (!enforced) {
+        next();
+        return;
+      }
+      // The route's key stays in `details.operation`; the sentence names no internal key.
+      const wait = `Wait ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}, then read again.`;
+      setRequestTraceRateLimiter(res, "agent-api-reads-agent");
+      res.setHeader("Cache-Control", "private, no-store");
+      refuse(res, 429, {
+        code: AGENT_API_RATE_LIMITED_CODE,
+        error: `This agent read this too many times in a minute (limit ${limit}). ${wait}`,
+        retryAfterSeconds,
+        details: { operation, limit, windowSeconds: AGENT_API_READ_WINDOW_SECONDS, retryAfterSeconds },
+      });
+    } catch (err) {
+      next(err);
+    }
+  };
+}
+
+/** The query value as one string (Express may parse a repeated key into an array), or null. */
+function singleQueryValue(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && typeof value[0] === "string") return value[0];
+  return null;
+}
+
+/**
+ * Messages a history read (`serveAgentHistoryRead`) answered with, by its
+ * response: what agentHistoryAfterReadInterval reads once the response is
+ * sent to tell an empty `after` read from one that found messages.
+ */
+const historyReadRowsByResponse = new WeakMap<Response, number>();
+
+/**
+ * #proj-deploy:#43: a history read with an `after` cursor, at most one per
+ * conversation and credential AGENT_API_HISTORY_AFTER_LIMIT times per AGENT_API_HISTORY_AFTER_WINDOW_SECONDS
+ * (services/agentApiReadLimits.ts admitAgentApiHistoryAfterRead). app.ts
+ * mounts it right after auth, ahead of the route's scope check, so a refused
+ * poll costs no database query. The credential also has
+ * AGENT_API_HISTORY_AFTER_CREDENTIAL_LIMIT EMPTY `after` reads across all its
+ * conversations (checkAgentApiHistoryAfterCredentialRead, checked here, before
+ * the route); once the read is answered, it spends one of them unless it
+ * returned messages (recordAgentApiHistoryAfterEmptyRead): an answer with no
+ * messages and any refusal or error short of a server error (a 404 for a
+ * conversation that is not there counts, a 5xx does not), a read the client
+ * cut off before the response finished (`close` without `finish`), once per
+ * read, and nothing when this check refuses the read. Past either it
+ * behaves as the read budgets do: traced (`agent_api.read_budget.over`,
+ * operation `historyAfter` / `historyAfterCredential`, one event per budget over;
+ * the credential's carries `empty_reads`), and answered 429 RATE_LIMITED with
+ * Retry-After where AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY is on for
+ * the Server (on in production).
+ */
+export const agentHistoryAfterReadInterval: RequestHandler = async (req, res, next) => {
+  if ((req.method !== "GET" && req.method !== "HEAD") || req.path.replace(/\/+$/, "") !== "/history") {
+    next();
+    return;
+  }
+  const after = singleQueryValue(req.query.after)?.trim();
+  const conversation = singleQueryValue(req.query.channel)?.trim();
+  // Auth answered already when it set no credential; a read without a channel is the route's 400.
+  const credentialId = req.agentCredentialId ?? req.actingAgentId;
+  if (!after || !conversation || !credentialId || !req.serverId) {
+    next();
+    return;
+  }
+  try {
+    const [perConversation, perCredential] = await Promise.all([
+      admitAgentApiHistoryAfterRead(credentialId, conversation),
+      checkAgentApiHistoryAfterCredentialRead(credentialId),
+    ]);
+    const over = [
+      ...(perConversation.admitted ? [] : [{ operation: "historyAfter" as const, ...perConversation }]),
+      ...(perCredential.admitted ? [] : [{ operation: "historyAfterCredential" as const, ...perCredential }]),
+    ];
+    const serve = (): void => {
+      // Settled once: on `finish` by the answer, or on `close` before the
+      // response finished (the client went away mid-read: the query was
+      // spent, so it counts as empty). `close` also follows every `finish`.
+      let settled = false;
+      const spendEmpty = (): void => {
+        recordAgentApiHistoryAfterEmptyRead(credentialId).catch((err: unknown) => {
+          console.warn("[agent-api] recording an empty after read failed:", err);
+        });
+      };
+      res.once("finish", () => {
+        if (settled) return;
+        settled = true;
+        const rows = historyReadRowsByResponse.get(res) ?? 0;
+        const found = res.statusCode < 300 && rows > 0;
+        if (found || res.statusCode >= 500) return;
+        spendEmpty();
+      });
+      res.once("close", () => {
+        if (settled || res.writableFinished) return;
+        settled = true;
+        spendEmpty();
+      });
+      next();
+    };
+    if (over.length === 0) {
+      serve();
+      return;
+    }
+    const enforced = await agentApiReadBudgetsEnforced(req.serverId);
+    for (const budget of over) {
+      addTraceEvent("agent_api.read_budget.over", {
+        operation: budget.operation,
+        limit: budget.limit,
+        window_seconds: AGENT_API_HISTORY_AFTER_WINDOW_SECONDS,
+        retry_after_seconds: budget.retryAfterSeconds,
+        managed: Boolean(req.header(RAFT_DAEMON_VERSION_HEADER)),
+        enforced,
+        ...("emptyReads" in budget && { empty_reads: budget.emptyReads }),
+      });
+    }
+    if (!enforced) {
+      serve();
+      return;
+    }
+    // The longest wait, so a retry after it is under both.
+    const refusedBy = over.reduce((a, b) => (b.retryAfterSeconds > a.retryAfterSeconds ? b : a));
+    const { limit, retryAfterSeconds } = refusedBy;
+    const wait = `Wait ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}`;
+    // The credential's refusal is a loop over conversations (a bot's sync):
+    // say what was refused and what replaces it, in words (a refusal names no
+    // command; `next` carries it), within the CLI's 300 characters shown as
+    // sent (cli core/apiFailure.ts READ_RATE_LIMITED_SENTENCE_MAX_CHARS).
+    const conversationScope = refusedBy.operation === "historyAfter";
+    const error = conversationScope
+      ? `Reading one conversation with an after cursor is limited to ${limit} reads every ${AGENT_API_HISTORY_AFTER_WINDOW_SECONDS} seconds: don't poll it on a timer. ${wait}, then read again. To learn of new messages without polling, use the inbox or its wake-ups.`
+      : `Repeated history reads with an after cursor that found nothing new were refused (at most ${limit} every ${AGENT_API_HISTORY_AFTER_WINDOW_SECONDS} seconds). ${wait}. Don't poll conversations: a background job should make one inbox check every 30 seconds or more instead and read only the conversations it lists.`;
+    setRequestTraceRateLimiter(res, "agent-api-reads-history-after");
+    res.setHeader("Cache-Control", "private, no-store");
+    refuse(res, 429, {
+      code: AGENT_API_RATE_LIMITED_CODE,
+      error,
+      retryAfterSeconds,
+      ...(conversationScope ? {} : { next: RAFT_HINTS.inboxList() }),
+      details: { operation: "historyRead", limit, windowSeconds: AGENT_API_HISTORY_AFTER_WINDOW_SECONDS, retryAfterSeconds },
+    });
+  } catch (err) {
+    next(err);
+  }
+};
+
 /**
  * #proj-runtime:#62: an Agent API call that changes something and succeeded
  * is progress for the repeated-wake guard (agentProgressMarks.ts): every
@@ -1612,7 +1967,8 @@ const markAgentProgressOnSuccess: RequestHandler = (req, res, next) => {
 /**
  * A contract route: `before` (a first-party app's client gate), then the
  * route's capability and grant, then its write budget
- * (AGENT_API_WRITE_BUDGET_ROUTES), then `handlers`.
+ * (AGENT_API_WRITE_BUDGET_ROUTES) or, for a route without one, its read
+ * budget (agentApiReadBudget), then `handlers`.
  */
 function mountAgentApiRoute(routeKey: AgentApiRouteKey, handlers: RequestHandler[], before: RequestHandler[] = []): void {
   const route: AgentApiContractRoute = agentApiContract[routeKey];
@@ -1621,9 +1977,11 @@ function mountAgentApiRoute(routeKey: AgentApiRouteKey, handlers: RequestHandler
   const routeHandlers: RequestHandler[] = [
     ...before,
     resolveNoSessionRequest,
-    requireAgentCapability(route.capability),
+    route.capability === "tasks"
+      ? requireTaskCapability(routeKey)
+      : requireAgentCapability(route.capability),
     ...(grant ? [requireAgentGrant(grant)] : []),
-    ...(writeBudget ? [agentApiWriteBudget(writeBudget, routeKey)] : []),
+    ...(writeBudget ? [agentApiWriteBudget(writeBudget, routeKey)] : [agentApiReadBudget(routeKey)]),
     ...(route.method !== "GET" && !NOT_PROGRESS_POST_ROUTES.has(routeKey) ? [markAgentProgressOnSuccess] : []),
     ...handlers,
   ];
@@ -1781,6 +2139,8 @@ function toAgentApiMessageEnvelope(
   viewerAgentId: string,
   /** RFC 086: the handles of the people the page's cards are for (messageCardForNames), so their acting buttons name them. */
   messageCardForNames?: ReadonlyMap<string, string>,
+  /** A system row's quoted values (agentSystemPartsFields), when the caller prints the row as a message. */
+  systemParts: { system_parts?: AgentSystemPart[] } = {},
 ): AgentApiMessageEnvelope {
   // An action card's `presentation.card` is for human clients only.
   const { senderHandle, ...messageEnvelopeFields } = messageWithoutAgentHiddenActionCardSpec(message);
@@ -1801,14 +2161,22 @@ function toAgentApiMessageEnvelope(
   const envelope: AgentApiMessageEnvelope = {
     ...messageEnvelopeFields,
     senderName: senderHandle ?? message.senderName ?? undefined,
+    // The name's mark, with the name; the assistant's on `delegatedBy`; the assignee's with its name. A row that did
+    // not go through withAgentAccountMarks is marked: no name of it is a handle an agent may write.
+    ...agentSenderMarkField(message, "camel"),
+    ...agentDelegatedByLabelField(message),
     senderType,
     taskAssigneeType,
     taskAssigneeName: message.taskAssigneeName ?? null,
+    ...(agentTaskAssigneeMarkOf(message, message.taskAssigneeName ?? null) && { taskAssigneeNoCurrentHandle: true as const }),
     content,
     createdAt,
     timestamp,
     // RFC 082: `card=r<revision>` in the reader's header; `content` is the card's fallback.
     ...agentMessageCardField("actionMetadata" in message ? message.actionMetadata : null, messageCardForNames),
+    ...systemParts,
+    // `edited=<UTC>` / `deleted=<UTC>` in the reader's header (agentMessageChangeFields: the one mapping point).
+    ...agentMessageChangeFields(message as AgentMessageChangeRow, "camel"),
     // An action card's state in words, and whether this agent prepared it (`raft message read` prints one line under it).
     ...agentActionCardEnvelopeField((messageEnvelopeFields as { actionMetadata?: unknown }).actionMetadata, viewerAgentId, message as { senderType?: unknown; senderId?: unknown }),
     ...(message.taskCurrentProjection && {
@@ -1980,78 +2348,6 @@ async function buildDriveByJoinedToPostAttention(
       muteCommand: `raft channel mute "${trimmedTarget}"`,
       stillArrives: ["@mentions still reach you, and threads you started stay followed and keep delivering until you unfollow them."],
     },
-  };
-}
-
-function buildAgentChannelMuteResponse(
-  channel: { id: string; name: string },
-  state: channelService.InboxTargetActivityMuteState,
-  mutedPeriodUnread?: number,
-) {
-  const channelRef = `#${channel.name}`;
-  if (state.activityMuted) {
-    return {
-      ...state,
-      attention: {
-        state: "muted",
-        muteFromSeq: state.muteFromSeq,
-        ordinaryActivity: `Ordinary activity for ${channelRef} is muted from sequence ${state.muteFromSeq}. Existing Activity facts are not removed.`,
-        unmuteCommand: `raft channel unmute ${channelRef}`,
-        unmuteApi: `POST /internal/agent-api/channels/${channel.id}/unmute`,
-        stillArrives: [
-          "Channel mute does not mute personal @mentions; they still notify this agent.",
-          "DMs still notify this agent.",
-          "A task in this channel notifies this agent only when it personally @mentions you — being a task does not pierce channel mute.",
-        ],
-        threadBoundary: "Channel mute suppresses ordinary Activity from this channel only. Threads you follow keep delivering independently until you unfollow them.",
-        catchUp: `Messages posted while muted stay in ${channelRef} history and are not pushed to you, now or after you unmute. After unmuting, ${formatHint(RAFT_HINTS.inboxList())} counts them so you can read the latest or skip them.`,
-      },
-    };
-  }
-  const mutedCount = Math.max(0, mutedPeriodUnread ?? 0);
-  if (!state.changed && mutedCount === 0) {
-    return {
-      ...state,
-      attention: {
-        state: "unmuted",
-        muteFromSeq: null,
-        ordinaryActivity: `${channelRef} is already unmuted.`,
-        muteCommand: `raft channel mute ${channelRef}`,
-        muteApi: `POST /internal/agent-api/channels/${channel.id}/mute`,
-      },
-    };
-  }
-  const catchUp = mutedCount > 0
-    ? `The ${mutedCount} ${mutedCount === 1 ? "message" : "messages"} posted while it was muted won't be pushed to you, not even when you restart; ${formatHint(RAFT_HINTS.inboxList())} lists ${mutedCount === 1 ? "it" : "them"} until you read past ${mutedCount === 1 ? "it" : "them"}. Latest: ${formatHint(RAFT_HINTS.messageRead({ target: channelRef, limit: 10 }))}. ${mutedCount === 1 ? "Skip it" : "Skip them all"}: ${formatHint(RAFT_HINTS.inboxDismiss({ target: channelRef }))}`
-    : "No unread messages from while it was muted.";
-  return {
-    ...state,
-    mutedPeriodUnread: mutedCount,
-    attention: {
-      state: "unmuted",
-      muteFromSeq: null,
-      ordinaryActivity: state.changed
-        ? `Future ordinary activity for ${channelRef} wakes you again. Messages from the muted period are not pushed.`
-        : `${channelRef} is already unmuted. Messages from the muted period are not pushed.`,
-      catchUp,
-      muteCommand: `raft channel mute ${channelRef}`,
-      muteApi: `POST /internal/agent-api/channels/${channel.id}/mute`,
-    },
-  };
-}
-
-function buildAgentChannelLeaveAttention(channel: { name: string }) {
-  const channelRef = `#${channel.name}`;
-  return {
-    state: "left",
-    ordinaryActivity: `Ordinary channel delivery for ${channelRef} has stopped.`,
-    stillArrives: [
-      `If ${channelRef} is public, followed threads still notify until you unfollow them.`,
-      "Personal @mentions can still notify when current visibility allows.",
-    ],
-    threadBoundary: "Leaving a channel does not unfollow existing thread follows. Private channel/thread content still requires current parent access.",
-    manageCommand: `raft thread unfollow --target "${channelRef}:<thread-short-id>"`,
-    manageApi: "POST /internal/agent-api/threads/unfollow",
   };
 }
 
@@ -2317,7 +2613,7 @@ async function listRecentFreshnessMessagesAfterSeq(
   // identity of the send target once and label each held envelope with it.
   const identity = await messageService.resolveAgentConversationIdentity(agentServerId, agentId, channelId);
   const forNames = await messageCardForNames(recentMessages);
-  return (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(await withAgentSourceTasks(recentMessages)))).map((message) => ({
+  return (await withAgentMessageReactions(await withAgentAccountMarks(await withAgentSourceTasks(recentMessages)))).map((message) => ({
     ...toAgentApiMessageEnvelope(message, typeof message.content === "string" ? message.content : "", agentId, forNames),
     ...identity,
   }));
@@ -2703,6 +2999,7 @@ async function renderAgentFreshnessHold(req: Request, hold: {
           seq: threadParentMessage.seq,
           messageId: threadParentMessage.messageId,
           senderName: threadParentMessage.senderName,
+          ...(threadParentMessage.senderNoCurrentHandle && { senderType: threadParentMessage.senderType, senderNoCurrentHandle: true as const }),
           createdAt: threadParentMessage.createdAt?.toISOString() ?? null,
           content: threadParentMessage.content,
         },
@@ -2924,9 +3221,13 @@ function recordRaftCliActivity(
 async function serializeOAuthClientForAgentApi(
   client: Awaited<ReturnType<typeof oauthService.listOAuthClients>>[number],
   serverId: string,
+  // The origins each App's manifest may be derived from here (agentManifestOrigins), read once for a whole list.
+  manifestOrigins: ReadonlyMap<string, readonly string[]>,
+  // Each App's return URLs after the first (listExtraReturnUrls), read once for a list; read here for one App.
+  extraReturnUrls?: ReadonlyMap<string, readonly string[]>,
 ) {
   const isThirdPartyGlobal = client.appType === "third_party_global";
-  const agentManifest = oauthService.resolveAgentManifest(client);
+  const agentManifest = oauthService.resolveAgentManifest({ ...client, origins: manifestOrigins.get(client.id) ?? [] });
   return {
     id: client.id,
     clientId: client.clientId,
@@ -2945,6 +3246,9 @@ async function serializeOAuthClientForAgentApi(
       : null,
     homepageUrl: client.homepageUrl ?? null,
     returnUrl: client.returnUrl ?? null,
+    returnUrls: extraReturnUrls
+      ? returnUrlListOf(client.returnUrl ?? null, extraReturnUrls.get(client.id) ?? [])
+      : await readReturnUrlList(getDb(), { id: client.id, returnUrl: client.returnUrl ?? null }),
     ...(client.setupUrl ? {
       setupUrl: client.setupUrl,
       setupDescription: client.setupDescription ? renderThirdPartyInertText({ field: "description", value: client.setupDescription }) : null,
@@ -2960,8 +3264,9 @@ async function serializeOAuthClientForAgentApi(
 
 async function serializeMarketplaceOAuthClientForAgentApi(
   client: Awaited<ReturnType<typeof oauthService.searchPublicMarketplaceOAuthClients>>[number],
+  manifestOrigins: ReadonlyMap<string, readonly string[]>,
 ) {
-  const agentManifest = oauthService.resolveAgentManifest(client);
+  const agentManifest = oauthService.resolveAgentManifest({ ...client, origins: manifestOrigins.get(client.id) ?? [] });
   return {
     id: client.id,
     clientId: client.clientId,
@@ -3004,6 +3309,7 @@ function normalizeAgentLoginScopes(
   }))).sort();
 
   if (scopes.length === 0) throw new Error("at least one scope is required");
+  oauthService.refuseResourceBoundAgentLoginScopes(scopes);
   return scopes;
 }
 
@@ -3038,6 +3344,15 @@ async function resolveAgentApiTaskChannel(
   channelRef: string,
   res: Response,
 ): Promise<AgentApiTaskChannelContext | null> {
+  // An App Bot's task request: its gate already resolved the channel with
+  // this function and checked the Bot joined it. Act on exactly that channel;
+  // any other channel in the same request fails closed.
+  const gated = res.locals[APP_BOT_GATED_TASK_CHANNEL] as AppBotGatedTaskChannel | undefined;
+  if (gated) {
+    if (gated.agentId === agentId && gated.serverId === serverId && gated.channelRef === channelRef) return gated.ctx;
+    setRequestTraceErrorCode(res, "app_bot_task_channel_mismatch");
+    return null;
+  }
   const agent = await agentService.getAgent(agentId);
   if (!agent || agent.serverId !== serverId) {
     setRequestTraceErrorCode(res, "agent_not_found");
@@ -3354,6 +3669,12 @@ function buildWakeHint(message: AgentMessage): AgentApiWakeHint | null {
  * and telling that model to wait would leave it and the human both waiting on nothing (@Huarong).
  */
 const loginRequiredWithConnectionCard = new WeakSet<object>();
+/**
+ * `login_required` refusals for which a card asking one person was NOT raised: they answered "Not
+ * now" or "stop asking", or this Agent asked too often (#wg-apps-ux:#49 item 4). One answer for all
+ * three (`accountRequestHeld`, the same words), so the Agent can't tell them apart.
+ */
+const loginRequiredAccountRequestHeld = new WeakSet<object>();
 
 /** Exported for its status test only; routes call it from the handlers below. */
 export function sendManagedMcpAgentApiError(error: unknown, res: Response, context: { serverName?: string | null; toolName?: string | null; mcpServerId?: string | null; isCall?: boolean; membersCanConnect?: boolean } = {}): void {
@@ -3364,9 +3685,12 @@ export function sendManagedMcpAgentApiError(error: unknown, res: Response, conte
     // The span names the refusal too, so an MCP 503 splits by cause (unreachable, credential key, OAuth busy).
     setRequestTraceErrorCode(res, code);
     // A refusal the service already worded for the agent (call_tool's own misuse) keeps its words.
-    const agentText = error instanceof ManagedMcpServiceError && error.agentFacing
-      ? message
-      : managedMcpAgentErrorMessage(code, context);
+    const held = error instanceof ManagedMcpServiceError && loginRequiredAccountRequestHeld.has(error);
+    const agentText = held
+      ? managedMcpAccountRequestHeldMessage(context.serverName)
+      : error instanceof ManagedMcpServiceError && error.agentFacing
+        ? message
+        : managedMcpAgentErrorMessage(code, context);
     return agentText ? { error: agentText, code, suggestedNextAction: agentText } : { error: message, code };
   };
   if (error instanceof ManagedMcpServiceError) {
@@ -3376,6 +3700,7 @@ export function sendManagedMcpAgentApiError(error: unknown, res: Response, conte
       ...(error.code === "managed_mcp_login_required"
         ? {
             connectionRequested: loginRequiredWithConnectionCard.has(error),
+            ...(loginRequiredAccountRequestHeld.has(error) ? { accountRequestHeld: true } : {}),
             ...(context.membersCanConnect !== undefined ? { membersCanConnect: context.membersCanConnect } : {}),
           }
         : {}),
@@ -3487,6 +3812,7 @@ registerAgentApiRoute(
                   ...(request.origin ? { origin: request.origin } : {}),
                 });
                 if (card.cardMessageId) loginRequiredWithConnectionCard.add(error);
+                else if (card.held) loginRequiredAccountRequestHeld.add(error);
               }
             } catch {
               // Best-effort. The refusal is the contract; failing to post a card must never turn a
@@ -3761,12 +4087,9 @@ registerAgentApiRoute("agentContext", async (req, res) => {
     const pilot = continuationsPilot && CONTINUATIONS_PILOT_RUNTIMES.has(agent.runtime)
       ? { continuationsPilot }
       : {};
-    // An assistant is told only about apps its credential can reach (its
-    // routes are an allowlist): the others would refuse every call.
     const features = {
       ...serverFeatures,
       ...pilot,
-      ...(agent.assistantOwnerUserId ? { enabledApps: serverFeatures.enabledApps.filter(assistantReachesApp) } : {}),
     };
     // An app's entry only for a client built with its commands (its guide-app
     // token at the entry's version): the entry names CLI commands, and an
@@ -3783,6 +4106,7 @@ registerAgentApiRoute("agentContext", async (req, res) => {
             serverName: server.name,
             serverRole,
           }, {
+            agentFocus: await agentFocusEnabled(serverId),
             dmReplyPlacement: await dmReplyPlacementPromptEnabled(serverId),
             enabledApps: guideApps,
             // RFC 081: entries 1 and 13 teach `raft inbox read` only where inbox
@@ -3791,6 +4115,12 @@ registerAgentApiRoute("agentContext", async (req, res) => {
             // Where reminders live in the Reminder app, `raft reminder` reaches it for an
             // external agent too, but only a CLI that declares it routes there.
             reminderApp: features.reminderApp === true && hasReminderAppCliCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER)),
+            // The guide describes the writing this CLI prints: the frames
+            // writing only for one that declares it reads it.
+            messageFrames: requestMessageFrames(req),
+            // Where a `[Raft …]` notice counts is said only to a CLI whose
+            // printers put nothing someone else wrote at the start of a line.
+            columnZero: requestColumnZero(req),
           }),
         }
       : null;
@@ -3802,7 +4132,6 @@ registerAgentApiRoute("agentContext", async (req, res) => {
         description: agent.description ?? null,
         runtime: agent.runtime,
         external,
-        assistantOf: await assistantService.describeAssistantOf(agent),
         ...(await hasRaftbenchReaderGrant(serverId, actingAgentId) ? { raftbenchReader: true as const } : {}),
         serverRole,
       },
@@ -4049,6 +4378,11 @@ internalAgentApiRouter.post("/server/avatar", requireAgentCapability("server"), 
   } catch (err) {
     if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
       refuse(res, 400, AVATAR_TOO_LARGE_REFUSAL);
+      return;
+    }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
       return;
     }
     if (err instanceof Error && err.message.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
@@ -4429,24 +4763,20 @@ async function serveAgentHistoryRead(
       // The parent channel itself is missing or invisible. Shared neutral body:
       // it must not distinguish "does not exist" from "you cannot see it".
       setRequestTraceErrorCode(res, threadShortId ? "thread_parent_channel_not_found" : "channel_not_found");
-      // A renamed channel the agent can see is named (never to an assistant).
+      // A renamed channel the agent can see is named.
       refuseKeepingTraceReason(res, 404, readChannelNotFoundRefusal(channelRef, await renamedChannelTarget(serverId, actingAgentId, channelRef)));
       return;
     }
 
     const channelId = resolved.channelId;
-    const hasAccess = await step("history.access", () => channelService.canAgentAccessChannel(channelId, actingAgentId));
+    // The row is read once: the access check and the target ref below reuse it.
+    const channel = await step("history.channel", () => channelService.getChannel(channelId));
+    const hasAccess = await step("history.access", () => channelService.canAgentAccessChannel(channelId, actingAgentId, { channelId, channel }));
     if (!hasAccess) {
       refuse(res, 403, HISTORY_NOT_ACCESSIBLE_REFUSAL);
       return;
     }
-    if (!await step("history.assistant_scope", () => assistantConfinedToOwnerDm(req, channelId))) {
-      setRequestTraceErrorCode(res, "assistant_outside_owner_dm");
-      refuseKeepingTraceReason(res, 404, AGENT_CHANNEL_NOT_FOUND_REFUSAL);
-      return;
-    }
 
-    const channel = await step("history.channel", () => channelService.getChannel(channelId));
     const jointThreadProjection = isSubConversationType(channel?.type)
       ? await step("history.joint_thread", () => channelService.getJointThreadProjectionByLocalThread(channelId, serverId))
       : null;
@@ -4589,7 +4919,9 @@ async function serveAgentHistoryRead(
           limit,
           afterSeq !== undefined ? "after" : beforeSeq !== undefined ? "before" : "latest",
         );
-    let pageMsgs = page.messages;
+    let pageMsgs = await projectAgentQuoteBodies(page.messages, {
+      serverId, agentId: actingAgentId, storageChannelId, historyCutoff: historyWindow.cutoff,
+    });
     hasOlder = page.hasOlder;
     hasNewer = page.hasNewer;
 
@@ -4618,12 +4950,14 @@ async function serveAgentHistoryRead(
     // A message with thread replies carries `replyCount`, so the reader's header
     // shows `replyCount=N` and a reader of the main timeline sees a thread opened
     // under it (only the legacy history route added it before).
-    const decoratedMsgs = await step("history.decorate", async () => withThreadReplyCounts(await withAgentMessageReactions(await withAgentTaskAssigneeMarks(await withAgentSourceTasks(pageMsgs)))));
+    const decoratedMsgs = await step("history.decorate", async () => withThreadReplyCounts(await withAgentMessageReactions(await withAgentAccountMarks(await withAgentSourceTasks(pageMsgs)))));
     const renderedContents = await step("history.render_permalinks", () => agentPermalinkRenderService.renderAgentReadablePermalinksInTexts(
       decoratedMsgs.map((message) => message.content),
       serverId,
     ));
     const historyForNames = await step("history.names", () => messageCardForNames(decoratedMsgs.filter(printedOnPage)));
+    // A system row's quoted values: cut from the stored string first, permalinks rendered in Raft's segments only.
+    const historySystemParts = await step("history.system_parts", () => agentSystemPartsFields(decoratedMsgs, serverId));
     // A cut forwarded message names `raft message resolve --forwarded` only to a CLI that has it.
     const forwardedResolve = hasForwardedResolveCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
     let pageEnvelopes = decoratedMsgs.map((message, index: number) =>
@@ -4639,6 +4973,7 @@ async function serveAgentHistoryRead(
         ),
         actingAgentId,
         historyForNames,
+        historySystemParts[index],
       )
     );
     // The page budget (agentReadPage.ts): a page the agent's runtime would cut
@@ -4648,8 +4983,13 @@ async function serveAgentHistoryRead(
     // Latest/`--before` pages keep their newest rows, `--after`/`--unread`
     // (and inbox) pages their oldest, `--around` pages the rows around the anchor.
     const pageBudget = inboxRead ? { ...AGENT_READ_PAGE_BUDGET, maxBytes: AGENT_INBOX_READ_MAX_BYTES } : AGENT_READ_PAGE_BUDGET;
+    // In the writing this reader prints (requestMessageFrames): the response
+    // names it (`measured_writing`), and the reader prints the page in the
+    // writing the response names, so what was measured is what is printed
+    // whichever of the two was released first.
+    const measuredFrames = requestMessageFrames(req);
     const printedRowLine = (envelope: AgentApiMessageEnvelope, index: number) =>
-      formatAgentHistoryMessageLine(channelRef, envelope, index, pageEnvelopes.length);
+      formatAgentHistoryMessageLine(channelRef, envelope, index, pageEnvelopes.length, { frames: measuredFrames });
     const rowSizes: AgentReadRowSize[] = pageEnvelopes.map((envelope, index) => printedOnPage(pageMsgs[index]!)
       ? agentReadTextSize(printedRowLine(envelope, index))
       : { bytes: 0, lines: 0 });
@@ -4670,13 +5010,14 @@ async function serveAgentHistoryRead(
       const size = rowSizes[overIndex]!;
       if (size.bytes > AGENT_READ_PAGE_BUDGET.maxBytes || size.lines > AGENT_READ_PAGE_BUDGET.maxLines) {
         const envelope = pageEnvelopes[overIndex]!;
-        const rest = agentReadTextSize(printedRowLine({ ...envelope, content: "" }, overIndex));
+        // A cut body is printed from `content` alone: the row loses its parts, here and in what is measured.
+        const rest = agentReadTextSize(printedRowLine({ ...envelope, content: "", system_parts: undefined }, overIndex));
         const cut = cutAgentReadBody(envelope.content ?? "", {
           messageId: String(envelope.id ?? envelope.message_id ?? pageMsgs[overIndex]!.id),
           room: AGENT_READ_PAGE_BUDGET.maxBytes - rest.bytes,
           roomLines: AGENT_READ_PAGE_BUDGET.maxLines - rest.lines + 1,
         });
-        pageEnvelopes = pageEnvelopes.map((row, index) => index === overIndex ? { ...row, content: cut.text, body_cut: true as const, body_next: cut.nextByte } : row);
+        pageEnvelopes = pageEnvelopes.map((row, index) => index === overIndex ? { ...row, content: cut.text, system_parts: undefined, body_cut: true as const, body_next: cut.nextByte } : row);
         bodyCutSeq = Number(pageMsgs[overIndex]!.seq);
       }
     }
@@ -4819,6 +5160,10 @@ async function serveAgentHistoryRead(
         serverId,
         actingAgentId,
         projectionChannelId,
+        // Nothing above writes the channel or the agent's access, so what was
+        // read for channelId still holds (a joint read's projection may be
+        // another channel: re-read then).
+        projectionChannelId === channelId ? { channelId, channel, agentHasAccess: hasAccess } : undefined,
       ));
     let dmHistoryScope = channel?.type === "dm";
     const cardChannel = await step("history.channel_card", () => resolveChannelCardRow(channel, serverId));
@@ -4828,7 +5173,7 @@ async function serveAgentHistoryRead(
       const parentChannel = parent ? await step("history.thread_parent_channel", () => channelService.getChannel(parent.channelId)) : null;
       dmHistoryScope = parentChannel?.type === "dm";
       const parentTarget = parent
-        ? await step("history.thread_parent_ref", () => channelService.resolveAgentFacingChannelRef(serverId, actingAgentId, parent.channelId))
+        ? await step("history.thread_parent_ref", () => channelService.resolveAgentFacingChannelRef(serverId, actingAgentId, parent.channelId, { channelId: parent.channelId, channel: parentChannel }))
         : null;
       if (parentTarget) {
         resolvedHistoryTarget = `${parentTarget}:${channel.parentMessageId.slice(0, 8)}`;
@@ -4867,7 +5212,22 @@ async function serveAgentHistoryRead(
       ...(taskCommandHint && { taskCommandHint }),
       ...(taskConversationTarget?.earlierDiscussion && { earlierDiscussion: taskConversationTarget.earlierDiscussion }),
       ...(cutForSize && { cut_for_size: cutForSize }),
+      ...(measuredFrames && { measured_writing: AGENT_READ_MEASURED_WRITING_FRAMES }),
     };
+    // What this read asked for and returned, on the request span (the
+    // `message_search` attribute names), so polls that pass a cursor and come
+    // back empty can be counted. Observability only.
+    addTraceEvent("server.agent_api.history_read.ready", {
+      route: inboxRead ? "inboxRead" : taskConversationTarget ? "taskRead" : "historyRead",
+      // Which conversation, as a hash of the target as asked (`channel`; for
+      // taskRead its task ref, channel + task number): never the name.
+      conversation_hash: createHash("sha256").update(channelRef.trim()).digest("hex").slice(0, 16),
+      after_present: Boolean(afterAnchor),
+      cursor_kind: afterAnchor ? "after" : beforeAnchor ? "before" : around ? "around" : unread ? "unread" : "none",
+      row_count: shownEnvelopes.length,
+      has_more: hasOlder || hasNewer,
+    });
+    historyReadRowsByResponse.set(res, shownEnvelopes.length);
     // Checked, then marked read, then sent (prepareAgentApiResponse).
     const consumePage = async (): Promise<void> => {
       await commitReadPosition();
@@ -5021,6 +5381,13 @@ internalAgentApiRouter.get("/mentions/:messageId/delivery", requireAgentCapabili
  * shape a non-participant gets, so this cannot be used to probe whether someone
  * else's message exists.
  */
+internalAgentApiRouter.get("/messages/:messageId/edit", requireAgentCapability("send"), (req, res) =>
+  handleMessageMutation(req, res, { type: "agent", id: req.actingAgentId! }));
+internalAgentApiRouter.patch("/messages/:messageId", requireAgentCapability("send"), (req, res) =>
+  handleMessageMutation(req, res, { type: "agent", id: req.actingAgentId! }));
+internalAgentApiRouter.delete("/messages/:messageId", requireAgentCapability("send"), (req, res) =>
+  handleMessageMutation(req, res, { type: "agent", id: req.actingAgentId! }));
+
 internalAgentApiRouter.get("/messages/:messageId/mention-deliveries", requireAgentCapability("mentions"), async (req, res) => {
   try {
     const messageId = typeof req.params.messageId === "string" ? req.params.messageId : "";
@@ -5220,12 +5587,11 @@ async function handleReaction(
   }
 
   const msgId = typeof req.params.msgId === "string" ? req.params.msgId : "";
-  // Access (with the assistant's owner-DM confinement), then the plan's
-  // history window (services/messageResourceAccess.ts).
+  // Access, then the plan's history window (services/messageResourceAccess.ts).
   const access = await resolveMessageResourceAccess({
     messageId: msgId,
     serverId,
-    actor: { type: "agent", id: actingAgentId, alsoRequire: (channelId) => assistantConfinedToOwnerDm(req, channelId) },
+    actor: { type: "agent", id: actingAgentId },
   });
   if (access.kind === "no_access") {
     // The answer is message resolve's (a channel this server holds no copy of
@@ -5300,7 +5666,7 @@ async function handleReaction(
   }
   await emitProjectedMessageUpdate(req.app.get("io"), message, enriched, localChannelId, serverId);
   const projected = await projectUpdatedMessageForLocalChannel(message, enriched, localChannelId, serverId);
-  const [withReactors] = await withAgentMessageReactions(await withAgentTaskAssigneeMarks([projected]));
+  const [withReactors] = await withAgentMessageReactions(await withAgentAccountMarks([projected]));
   res.json(toAgentApiMessageEnvelope(withReactors ?? projected, projected.content, actingAgentId, await messageCardForNames([projected])));
 }
 
@@ -5388,7 +5754,6 @@ async function checkMessageCardUpdate(req: Request, res: Response, body: AgentAp
     messageId: typeof req.params.messageId === "string" ? req.params.messageId : "",
     serverId,
     agentId: actingAgentId,
-    alsoRequire: (channelId) => assistantConfinedToOwnerDm(req, channelId),
   });
   if (!access) return notFound();
   const { message, conversation } = access;
@@ -5672,10 +6037,6 @@ registerAgentApiRoute("channelJoin", ...agentApiRequestValidators("channelJoin")
     req.app.get("io")?.to(`server:${serverId}`).emit("channel:members-updated", { channelId: channel.id });
     sendAgentApiResponse("channelJoin", res, { ok: true });
   } catch (err: any) {
-    if (err instanceof Error && err.message === channelService.ASSISTANT_CHANNEL_FORBIDDEN_MESSAGE) {
-      refuse(res, 403, { code: channelService.ASSISTANT_CHANNEL_FORBIDDEN_CODE, error: "A personal assistant can only be in its DM with its owner, so it can't join channels." });
-      return;
-    }
     sendJsonServerError(req, res, {
       error: "Failed to join channel",
       code: "agent_api_channel_join_failed",
@@ -6336,6 +6697,96 @@ internalAgentApiRouter.post("/third-party-events/delivered", requireAgentCapabil
 });
 
 /**
+ * POST /internal/agent-api/inbox/revalidate — #proj-runtime:#144 PR 2.
+ *
+ * After a Computer reconnects, it submits the message references it still holds
+ * in memory using the agent's own runner credential. The server checks each
+ * message under the calling agent's current permissions and deletion/edit state
+ * and returns which message IDs to drop and which edited bodies to replace
+ * before the daemon releases the remaining held updates to the model.
+ */
+internalAgentApiRouter.post(
+  "/inbox/revalidate",
+  requireAgentCapability("read"),
+  requireAgentGrant("message:read"),
+  agentApiReadBudget("inboxRevalidate"),
+  async (req, res) => {
+  try {
+    const actingAgentId = req.actingAgentId!;
+    const serverId = req.serverId!;
+    const rawItems: unknown = req.body?.items;
+    if (
+      !Array.isArray(rawItems)
+      || rawItems.length === 0
+      || rawItems.length > AGENT_INBOX_REVALIDATE_MAX_ITEMS
+    ) {
+      refuse(res, 400, {
+        code: "revalidate_items_invalid",
+        error: `items must be an array of 1 to ${AGENT_INBOX_REVALIDATE_MAX_ITEMS} held message references.`,
+      });
+      return;
+    }
+
+    const items: AgentInboxRevalidateItem[] = [];
+    for (const entry of rawItems) {
+      if (!entry || typeof entry !== "object") {
+        refuse(res, 400, {
+          code: "revalidate_items_invalid",
+          error: "Each item must be an object with a non-empty string messageId.",
+        });
+        return;
+      }
+      const record = entry as Record<string, unknown>;
+      if (typeof record.messageId !== "string" || record.messageId.length === 0) {
+        refuse(res, 400, {
+          code: "revalidate_items_invalid",
+          error: "Each item must carry a non-empty string messageId.",
+        });
+        return;
+      }
+      if (record.channelId !== undefined && typeof record.channelId !== "string") {
+        refuse(res, 400, {
+          code: "revalidate_items_invalid",
+          error: "channelId, when provided, must be a string.",
+        });
+        return;
+      }
+      if (record.kind !== undefined && record.kind !== "message" && record.kind !== "third_party_event") {
+        refuse(res, 400, {
+          code: "revalidate_items_invalid",
+          error: 'kind, when provided, must be "message" or "third_party_event".',
+        });
+        return;
+      }
+      items.push({
+        messageId: record.messageId,
+        ...(typeof record.channelId === "string" && record.channelId.length > 0 ? { channelId: record.channelId } : {}),
+        ...(record.kind === "third_party_event" || record.kind === "message" ? { kind: record.kind } : {}),
+      });
+    }
+
+    const agent = await agentService.getAgent(actingAgentId);
+    if (!agent || agent.serverId !== serverId) {
+      refuseAgentGone(res);
+      return;
+    }
+
+    const result = await revalidateAgentHeldInboxMessages({
+      agentId: actingAgentId,
+      serverId,
+      items,
+    });
+    res.json(result);
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to revalidate held inbox messages",
+      logPrefix: "internal.agent-api.inbox.revalidate error:",
+      err,
+    });
+  }
+});
+
+/**
  * GET /internal/agent-api/wake-hints/stream — D7 T1 push (task #72).
  *
  * SSE projection of the same content-free wake-hint peek as the poll route:
@@ -6789,7 +7240,7 @@ registerAgentApiRoute("events", async (req, res) => {
       ? (pulled?.messages ?? []).filter((m) => !cursorAckedSeqs.has(m.seq ?? -1) || lateSeqs.has(m.seq!))
       : undefined;
     const durableSeqs = new Set((durable ?? []).map((m) => m.seq));
-    const rebuiltEventIds = await rebuildPendingThirdPartyAgentEvents(agentOrchestrator, actingAgentId)
+    const rebuiltEventIds = await rebuildPendingThirdPartyAgentEvents(agentOrchestrator, actingAgentId, true)
       .catch((err) => {
         console.error("internal.agent-api third-party event rebuild failed:", serializeErrorForLog(err));
         return new Set<string>();
@@ -6844,22 +7295,6 @@ registerAgentApiRoute("events", async (req, res) => {
     // acknowledging. The projection throws on canonical/provenance failure so
     // this whole request exits with zero ack and the batch is kept for retry.
     const events = await projectAgentInboxEvents(trimmed, serverId, actingAgentId);
-    // A personal assistant's turn triggers, as the server hands them over (a
-    // WeChat one makes the turn's DM replies go back to WeChat; wechatTurn.ts).
-    // Before any ack: if this throws, nothing is handed over and the batch
-    // stays queued.
-    if (req.actingAgentAssistantOwnerUserId && events.length > 0) {
-      await recordAssistantTurnTriggers({
-        agentId: actingAgentId,
-        serverId,
-        ownerUserId: req.actingAgentAssistantOwnerUserId,
-        // App events' ids match no message (the service keeps only UUIDs).
-        messageIds: events.flatMap((m) => typeof m.message_id === "string" ? [m.message_id] : []),
-        idleObservedAtMs: typeof agentOrchestrator.getTurnIdleObservedAtMs === "function"
-          ? await agentOrchestrator.getTurnIdleObservedAtMs(actingAgentId)
-          : null,
-      });
-    }
     const ackSeqs = events
       .map((m) => Number((m as { seq?: unknown }).seq))
       .filter((seq): seq is number => Number.isInteger(seq) && seq > 0);
@@ -7032,26 +7467,7 @@ registerAgentApiRoute("pushWebhookStatus", async (req, res) => {
   }
 });
 
-/**
- * A personal assistant's push registration is set only by its runtime
- * provider (routes/runtimeProviderControl.ts) while its WeChat bridge flags
- * are on (an evaluation error counts as on), never with the agent's own
- * credential: whoever holds the registration decides where the assistant's
- * inbox notices go.
- */
-async function refuseAgentManagedAssistantPush(req: Request, res: Response): Promise<boolean> {
-  const ownerUserId = req.actingAgentAssistantOwnerUserId;
-  if (!ownerUserId || !await isAssistantWeChatActive(req.serverId!, ownerUserId)) return false;
-  addTraceEvent("agent_inbox_push.registration.refused", { reason: "provider_managed" });
-  refuse(res, 403, {
-    code: "push_registration_provider_managed",
-    error: "A personal assistant's push registration is managed by its runtime provider, so it can't be changed here.",
-  });
-  return true;
-}
-
 registerAgentApiRoute("pushWebhookRegister", async (req, res) => {
-  if (await refuseAgentManagedAssistantPush(req, res)) return;
   const body = req.body as unknown;
   if (!body || typeof body !== "object" || Array.isArray(body)
     || Object.keys(body).some((key) => key !== "url" && key !== "secret")) {
@@ -7093,7 +7509,6 @@ registerAgentApiRoute("pushWebhookRegister", async (req, res) => {
 });
 
 registerAgentApiRoute("pushWebhookDelete", async (req, res) => {
-  if (await refuseAgentManagedAssistantPush(req, res)) return;
   try {
     const deleted = await deleteAgentInboxPushRegistration({ agentId: req.actingAgentId!, serverId: req.serverId! });
     if (deleted) {
@@ -7155,7 +7570,7 @@ async function resolveAgentApiAttachmentDownloadTarget(
   }
   logContext.attachment = projection;
   const readable = await resolveAgentReadableAttachment(projection, req.serverId!, req.actingAgentId!);
-  const attachment = readable && await assistantConfinedToOwnerDm(req, readable.attachment.channelId) ? readable.attachment : null;
+  const attachment = readable ? readable.attachment : null;
   if (!readable || !attachment) {
     sendAttachmentDownloadUnavailable(res);
     return null;
@@ -7187,13 +7602,24 @@ async function resolveAgentApiAttachmentDownloadTarget(
  * or null when the storage backend cannot presign (local disk). The URL is a
  * bearer capability: never log or trace it.
  */
-function presignAgentApiAttachmentDownload(target: AgentApiAttachmentDownloadTarget): Promise<string> | null {
+function presignAgentApiAttachmentDownload(
+  target: AgentApiAttachmentDownloadTarget,
+): Promise<{ readonly url: string; readonly expiresAt: string }> | null {
   if (!target.storage.getPresignedUrl) return null;
+  const mediaSigned = resolveAttachmentReadSignedUrl({
+    storageKey: target.attachment.storageKey,
+    filename: target.attachment.filename,
+    mimeType: target.attachment.mimeType,
+    disposition: target.contentDisposition.startsWith("inline") ? "inline" : "attachment",
+  });
+  if (mediaSigned) return Promise.resolve(mediaSigned);
+  // Stamp the expiry before minting so expiresAt never overstates the URL's real lifetime.
+  const expiresAt = new Date(Date.now() + AGENT_API_ATTACHMENT_DOWNLOAD_URL_TTL_SECONDS * 1000).toISOString();
   return target.storage.getPresignedUrl(target.attachment.storageKey, {
     expiresIn: AGENT_API_ATTACHMENT_DOWNLOAD_URL_TTL_SECONDS,
     responseContentDisposition: target.contentDisposition,
     responseContentType: target.contentType,
-  });
+  }).then((url) => ({ url, expiresAt }));
 }
 
 /**
@@ -7226,7 +7652,7 @@ registerAgentApiRoute("attachmentDownload", ...agentApiRequestValidators("attach
     const { attachment, storage, contentType, contentDisposition } = target;
     const presigning = presignAgentApiAttachmentDownload(target);
     if (presigning) {
-      const presignedUrl = await presigning;
+      const { url: presignedUrl } = await presigning;
       res.status(302);
       res.setHeader("Cache-Control", "private, no-store");
       res.setHeader("Location", presignedUrl);
@@ -7268,20 +7694,17 @@ registerAgentApiRoute(
     try {
       const target = await resolveAgentApiAttachmentDownloadTarget(req, res, logContext);
       if (!target) return;
-      // Stamp the expiry before minting so expiresAt never overstates the
-      // URL's real lifetime.
-      const expiresAt = new Date(Date.now() + AGENT_API_ATTACHMENT_DOWNLOAD_URL_TTL_SECONDS * 1000);
       const presigning = presignAgentApiAttachmentDownload(target);
       if (!presigning) {
         refuse(res, 409, AGENT_API_ATTACHMENT_DOWNLOAD_URL_UNAVAILABLE_RESPONSE);
         return;
       }
-      const url = await presigning;
+      const { url, expiresAt } = await presigning;
       const { attachment } = target;
       res.setHeader("Cache-Control", "private, no-store");
       sendAgentApiResponse("attachmentDownloadUrl", res, {
         url,
-        expiresAt: expiresAt.toISOString(),
+        expiresAt,
         filename: attachment.filename,
         mimeType: attachment.mimeType,
       });
@@ -7568,6 +7991,9 @@ registerAgentApiRoute("attachmentCommentsList", ...agentApiRequestValidators("at
     const result = await attachmentCommentService.listAttachmentComments(attachment.id, {
       limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
     });
+    const projectedComments = await projectAgentQuoteBodies(result.comments, {
+      serverId, agentId: actingAgentId, historyCutoff: historyWindow.cutoff,
+    });
     // §5 resolve AX (task #40): enrich each comment with resolved status
     // so agents see which comments are actionable without reimplementing
     // the resolve rule from raw reactions.
@@ -7578,16 +8004,20 @@ registerAgentApiRoute("attachmentCommentsList", ...agentApiRequestValidators("at
       : null;
     const enrichedComments = parentMsg
       ? attachmentCommentService.enrichCommentsWithResolveStatus(
-          result.comments as Array<Record<string, unknown> & { senderId: string; reactions: Array<{ emoji: string; reactorType: string; reactorId: string; createdAt: Date }> }>,
+          projectedComments,
           parentMsg,
         )
-      : result.comments.map((c) => ({ ...c, resolved: false, resolvedBy: null, resolvedAt: null }));
+      : projectedComments.map((c) => ({ ...c, resolved: false, resolvedBy: null, resolvedAt: null }));
     // Viewer resolve capability: an agent can resolve iff it is the parent
     // message author (its ✅ satisfies §5 rule 2).
     const canResolve = !!(parentMsg && actingAgentId === parentMsg.senderId);
+    // An author who is not a live account is marked (`senderNoCurrentHandle`), as a message's sender is: one
+    // live-account read for the page (withAgentAccountMarks), none for a page with no comments.
+    const markedComments = (await withAgentAccountMarks(enrichedComments as Array<Record<string, unknown> & { senderType?: unknown; senderId?: unknown }>))
+      .map((comment) => ({ ...comment, ...agentSenderMarkField(comment, "camel") }));
     const body: AgentApiAttachmentCommentsResponse = {
       ...result,
-      comments: enrichedComments as AgentApiAttachmentCommentsResponse["comments"],
+      comments: markedComments as AgentApiAttachmentCommentsResponse["comments"],
       viewer: {
         canComment: false,
         reason: "agent_descoped" as const,
@@ -7793,9 +8223,15 @@ async function handleAgentApiMessageSend(
     const freshnessContextMode = noSession ? undefined : requestedFreshnessContextMode;
     const draftReholdCount = noSession ? undefined : sendBody.draftReholdCount;
     const draftReplacedExisting = noSession ? undefined : sendBody.draftReplacedExisting;
-    const mentions = (routeKey === "messageSendV2" || routeKey === "taskReply") && "mentions" in sendBody
+    const sentMentions = (routeKey === "messageSendV2" || routeKey === "taskReply") && "mentions" in sendBody
       ? sendBody.mentions as messageService.StructuredMentionInput[] | undefined
       : undefined;
+    // Raft members and agents bind as before; an IM member (`external`) is checked only by the IM member
+    // mention rules (imMemberMentionService), never by the web composer's picked-member path.
+    const mentions = sentMentions?.filter((mention) => mention.type !== "external");
+    const imMemberMentionPicks = (sentMentions ?? [])
+      .filter((mention) => mention.type === "external")
+      .map(({ id, name }) => ({ id, name }));
     // RFC 082: a card on a v2 send (checked below, before anything is resolved or held).
     const requestedCard = routeKey === "messageSendV2" ? sendBody.card : undefined;
     // RFC 086: an App's acting buttons on that card, and the one person they are for.
@@ -7856,7 +8292,7 @@ async function handleAgentApiMessageSend(
       return;
     }
 
-    const agent = await tracePhase(
+    const agent = await withTraceTimingSpan("send.sender_load", () => tracePhase(
       () => agentService.getAgent(actingAgentId),
       (_durationMs, result) => ({
         name: "agent_api_send.agent.loaded",
@@ -7865,7 +8301,7 @@ async function handleAgentApiMessageSend(
           runtime: result?.runtime ?? null,
         },
       }),
-    );
+    ));
     if (!agent || agent.serverId !== serverId) {
       traceSendRouteFailure("agent_not_found", 401);
       refuseAgentGone(res);
@@ -7964,7 +8400,7 @@ async function handleAgentApiMessageSend(
             traceSendRouteFailure("bad_request", 429);
             refuse(res, 429, {
               code: AGENT_API_RATE_LIMITED_CODE,
-              error: `This App opened too many DMs by handle with for on this Server: at most ${budget.limit} an hour. Wait ${budget.retryAfterSeconds} second${budget.retryAfterSeconds === 1 ? "" : "s"}, then try again.`,
+              error: `This App opened too many new DMs by handle on this Server: at most ${budget.limit} an hour. Wait ${budget.retryAfterSeconds} second${budget.retryAfterSeconds === 1 ? "" : "s"}, then send again.`,
               retryAfterSeconds: budget.retryAfterSeconds,
               details: { operation: "messageSendV2", limit: budget.limit, windowSeconds: budget.windowSeconds, retryAfterSeconds: budget.retryAfterSeconds },
             });
@@ -8029,9 +8465,27 @@ async function handleAgentApiMessageSend(
         return;
       }
     }
+    // `dm:member:<member_ref>` (App Bots, #proj-apps:#139): the installation
+    // must hold server_admins (403 server_admins_not_granted, the same for
+    // every ref), a new DM spends the installation's hourly budget (429, a
+    // miss too), and every miss is the 404 any unresolvable target gets.
+    const memberRefTarget = !taskReplyAddress && forHandle === null && parseAppMemberRefDmTarget(target) !== null;
+    if (memberRefTarget) {
+      const admission = await admitAppMemberRefDmTarget({ serverId, agentId: actingAgentId, credentialId: req.agentCredentialId, target, operation: routeKey });
+      if (admission.kind === "refused") {
+        traceSendRouteFailure(admission.status === 429 ? "bad_request" : "target_forbidden", admission.status);
+        refuse(res, admission.status, admission.refusal);
+        return;
+      }
+      if (admission.kind === "not_found") {
+        traceSendRouteFailure("target_not_found", 404);
+        await refuseSendTargetNotFound(res, serverId, actingAgentId, target);
+        return;
+      }
+    }
     const resolved = taskReplyTarget
       ? { channelId: taskReplyTarget.channelId, type: taskReplyTarget.type }
-      : await tracePhase(
+      : await withTraceTimingSpan("send.resolve_target", () => tracePhase(
       () => resolveWritableAgentTarget(serverId, actingAgentId, target, {
         io: req.app.get("io") as SocketServer | undefined,
         appSubjectDm: { credentialId: req.agentCredentialId },
@@ -8045,10 +8499,17 @@ async function handleAgentApiMessageSend(
           target_type: typeof result === "object" && result ? result.type : null,
         },
       }),
-    );
+    ));
     if (resolved === "forbidden") {
       traceSendRouteFailure("target_forbidden", 403);
       const { status, refusal } = unwritableTargetRefusal("forbidden", target);
+      refuse(res, status, refusal);
+      return;
+    }
+    if (resolved === "person-account-gone") {
+      // The DM's person has no account any more (deleted or retired): nothing is held, stored or sent.
+      traceSendRouteFailure("target_forbidden", 403);
+      const { status, refusal } = unwritableTargetRefusal("person-account-gone", target);
       refuse(res, status, refusal);
       return;
     }
@@ -8072,6 +8533,8 @@ async function handleAgentApiMessageSend(
     }
     // `dm:sub:<sub>` (App Bots): from here on the DM is named the way every
     // agent-facing surface names it, `dm:@<handle>`; the sub is not echoed.
+    // `dm:member:<member_ref>` keeps the caller's own target: the answer
+    // names nobody the App was not given (#proj-apps:#139, Tenny).
     const agentFacingTarget = parseAppSubjectDmTarget(target)
       ? await channelService.resolveAgentFacingChannelRef(serverId, actingAgentId, resolved.channelId)
       : target;
@@ -8081,7 +8544,7 @@ async function handleAgentApiMessageSend(
       return;
     }
     try {
-      await tracePhase(
+      await withTraceTimingSpan("send.writability", () => tracePhase(
         () => channelService.assertChannelNotArchived(resolved.channelId),
         () => ({
           name: "agent_api_send.archive.checked",
@@ -8090,7 +8553,7 @@ async function handleAgentApiMessageSend(
             target_type: resolved.type,
           },
         }),
-      );
+      ));
     } catch (err) {
       if (err instanceof channelService.ChannelArchivedError) {
         addTraceEvent("agent_api_send.archive.checked", {
@@ -8105,7 +8568,7 @@ async function handleAgentApiMessageSend(
     }
     // A plan limit's read-only (the free plan's external channel freeze, a
     // joint over its free-server cap), as on the legacy send route.
-    const billingReadOnly = await getChannelBillingReadOnly(resolved.channelId, serverId);
+    const billingReadOnly = await withTraceTimingSpan("send.admission", () => getChannelBillingReadOnly(resolved.channelId, serverId));
     if (billingReadOnly) {
       traceSendRouteFailure("target_forbidden", 403);
       refuseKeepingTraceReason(res, 403, channelBillingReadOnlyRefusal(billingReadOnly));
@@ -8119,12 +8582,13 @@ async function handleAgentApiMessageSend(
     // sent, with the new card in the reply. Reviewer isolation sends no new
     // context, so it carries no card either.
     const seenChannelCard = withholdFreshnessContext ? undefined : seenCards?.channel;
-    const seenPeerCard = withholdFreshnessContext ? undefined : seenCards?.peer;
+    // `dm:member:` never shows the peer's card: it names the person.
+    const seenPeerCard = withholdFreshnessContext || memberRefTarget ? undefined : seenCards?.peer;
     const targetChannel = seenChannelCard === undefined && seenPeerCard === undefined
       ? null
-      : await channelService.getChannel(resolved.channelId);
+      : await withTraceTimingSpan("send.cards", () => channelService.getChannel(resolved.channelId));
     // The channel the card belongs to: a thread's card is its parent's.
-    const channelCardRow = seenChannelCard === undefined ? null : await resolveChannelCardRow(targetChannel, serverId);
+    const channelCardRow = seenChannelCard === undefined ? null : await withTraceTimingSpan("send.cards", () => resolveChannelCardRow(targetChannel, serverId));
     const channelCardCheck = (() => {
       if (!channelCardRow) return null;
       const card = channelCardOf(channelCardRow);
@@ -8134,7 +8598,7 @@ async function handleAgentApiMessageSend(
     // with each message, so a version compare would call every message from
     // another place a change. A changed description reaches the agent with
     // their next message.
-    const peerCardOf = seenPeerCard !== null ? null : await resolvePeerCardOf(serverId, actingAgentId, targetChannel);
+    const peerCardOf = seenPeerCard !== null ? null : await withTraceTimingSpan("send.cards", () => resolvePeerCardOf(serverId, actingAgentId, targetChannel));
     const peerCardCheck = peerCardOf ? { card: peerCardOf.card, changed: false } : null;
     const unseenCardReasons = [
       ...(channelCardCheck && !channelCardCheck.changed ? ["channel_card"] : []),
@@ -8145,7 +8609,7 @@ async function handleAgentApiMessageSend(
     const holdForCards = unseenCardReasons.length > 0
       && !isContinueAnyway
       && !(typeof idempotencyKey === "string" && idempotencyKey.length > 0
-        && await isAgentSendKeyCommitted(actingAgentId, idempotencyKey));
+        && await withTraceTimingSpan("send.cards", () => isAgentSendKeyCommitted(actingAgentId, idempotencyKey)));
     // A channel card alone doesn't hold the send: it is sent, and the card
     // comes with the reply (#wg-ax:#25, Tenny 91b19c46). Of 162 card-only holds
     // in a week, 83% were re-sent unchanged and 3% edited, so the round trip
@@ -8181,7 +8645,7 @@ async function handleAgentApiMessageSend(
     } | null = null;
 
     if (shouldRunSendFreshness) {
-      const freshness = await tracePhase(
+      const freshness = await withTraceTimingSpan("send.freshness", () => tracePhase(
         async () => {
           const evaluation = await evaluateAgentFreshness({
             agentId: actingAgentId,
@@ -8205,7 +8669,7 @@ async function handleAgentApiMessageSend(
             continue_anyway: isContinueAnyway,
           },
         }),
-      );
+      ));
       attestedSendActivityContext = {
         targetType: freshness.attestedTargetType,
         targetRef: agentFacingTarget,
@@ -8294,17 +8758,55 @@ async function handleAgentApiMessageSend(
         return;
       }
     }
-    const sendAttention = await buildDriveByJoinedToPostAttention(actingAgentId, resolved, agentFacingTarget);
-    // A personal assistant's message may go back to WeChat only if, as it is
-    // sent, its turn carries a WeChat message from this very DM (top level):
-    // marked in the send's transaction (wechatMirrorDecision.ts). The gate is
-    // read before it (cached).
-    const markWeChatMirror = agent.assistantOwnerUserId
-      && await isAssistantWeChatActive(serverId, agent.assistantOwnerUserId)
-      ? (executor: DatabaseExecutor, message: { id: string; channelId: string }) =>
-        markWeChatMirrorInTransaction({ agentId: actingAgentId, messageId: message.id, channelId: message.channelId }, executor)
-      : undefined;
-    const enriched = await tracePhase(
+    // A send draft's continue event and Raft action, once the message is
+    // committed. Early response (#proj-deploy:#67): after the send's detached
+    // chain instead, never on the response path.
+    const recordSendDraftCommitted = async (messageId: string) => {
+      const activity = attestedSendActivityContext;
+      if (!(shouldRunSendFreshness && isSendDraft && activity)) return;
+      const result = isContinueAnyway ? "committed_anyway" : "committed";
+      await tracePhase(
+        async () => {
+          await attestedSendService.recordContinueEvent({
+            agentId: actingAgentId,
+            serverId: agent.serverId,
+            targetType: activity.targetType,
+            targetRef: activity.targetRef,
+            messageId,
+            result,
+            newMessageCount: activity.newMessageCount,
+          });
+          const reviewerIsolationContinuation = withholdFreshnessContext;
+          const title = reviewerIsolationContinuation
+            ? "Reviewer-isolation draft sent"
+            : isContinueAnyway
+              ? "Send draft sent anyway"
+              : "Send draft sent";
+          await recordAgentRaftAction(req, actingAgentId, {
+            title,
+            text: reviewerIsolationContinuation
+              ? `${formatAttestedMessageCount(activity.newMessageCount)} withheld`
+              : [
+                  `target: ${agentFacingTarget}`,
+                  `freshness updates: ${formatAttestedMessageCount(activity.newMessageCount)}`,
+                  isContinueAnyway
+                    ? "decision: sent anyway after reviewing freshness context"
+                    : "decision: saved draft freshness check passed when sent",
+                ].join("\n"),
+          });
+        },
+        () => ({
+          name: "agent_api_send.continue_event.recorded",
+          attrs: {
+            result,
+            new_message_count: activity.newMessageCount ?? 0,
+          },
+        }),
+      );
+    };
+    const earlyResponse = isSendEarlyResponseEnabled(serverId);
+    const sendAttention = await withTraceTimingSpan("send.attention", () => buildDriveByJoinedToPostAttention(actingAgentId, resolved, agentFacingTarget));
+    const enriched = await withTraceTimingSpan("send.broadcast_and_deliver", () => tracePhase(
       // slack-bridge-ordinary-message-producer: agent_api.send
       () => messageService.broadcastAndDeliver(io, agentOrchestrator, {
         channelId: resolved.channelId,
@@ -8313,6 +8815,7 @@ async function handleAgentApiMessageSend(
         senderName: agent.displayName || agent.name || "Agent",
         content,
         mentions,
+        ...(imMemberMentionPicks.length > 0 ? { imMemberMentionPicks } : {}),
         mentionContract: routeKey === "messageSend" ? "v1" : "v2",
         // RFC 082: the card's metadata (revision 1); a derived fallback mentions no one.
         ...(messageCardSend
@@ -8341,7 +8844,7 @@ async function handleAgentApiMessageSend(
           ?? (noSession ? noSessionPostMark(req.header("x-agent-launch-id") ?? null) : null),
         // #154: and it moves no read position of the agent's.
         ...(noSession ? { noSession: true } : {}),
-        ...(markWeChatMirror ? { afterAgentInsertInTransaction: markWeChatMirror } : {}),
+        ...(earlyResponse ? { earlyResponse: true, afterPostCommit: (answer) => recordSendDraftCommitted(answer.id) } : {}),
       }),
       (_durationMs, result) => ({
         name: "agent_api_send.commit.finished",
@@ -8352,18 +8855,7 @@ async function handleAgentApiMessageSend(
           message_seq_present: Number.isFinite(Number(result.seq)),
         },
       }),
-    );
-
-    // RFC 077: what an assistant says to its owner in their DM is told (references parsed server-side).
-    // Only assistants: an ordinary agent's send costs nothing here. Off the response path: the send
-    // never waits on it (it traces its own failures); a "more" right after may see the new total a beat later.
-    if (agent.assistantOwnerUserId) void assistantContactRulesService.recordToldFromOwnerDmMessage({
-      agentId: actingAgentId,
-      serverId: agent.serverId,
-      channelId: resolved.channelId,
-      content,
-      agentSendKey: typeof idempotencyKey === "string" ? idempotencyKey : null,
-    });
+    ));
 
     // Agent typing line: the agent is no longer about to post here, though the
     // command that posted may still be running. Best-effort, off the response path.
@@ -8376,46 +8868,8 @@ async function handleAgentApiMessageSend(
       target: agentFacingTarget,
     });
 
-    if (shouldRunSendFreshness && isSendDraft && attestedSendActivityContext) {
-      const result = isContinueAnyway ? "committed_anyway" : "committed";
-      await tracePhase(
-        async () => {
-          await attestedSendService.recordContinueEvent({
-            agentId: actingAgentId,
-            serverId: agent.serverId,
-            targetType: attestedSendActivityContext.targetType,
-            targetRef: attestedSendActivityContext.targetRef,
-            messageId: enriched.id,
-            result,
-            newMessageCount: attestedSendActivityContext.newMessageCount,
-          });
-          const reviewerIsolationContinuation = withholdFreshnessContext;
-          const title = reviewerIsolationContinuation
-            ? "Reviewer-isolation draft sent"
-            : isContinueAnyway
-              ? "Send draft sent anyway"
-              : "Send draft sent";
-          await recordAgentRaftAction(req, actingAgentId, {
-            title,
-            text: reviewerIsolationContinuation
-              ? `${formatAttestedMessageCount(attestedSendActivityContext.newMessageCount)} withheld`
-              : [
-                  `target: ${agentFacingTarget}`,
-                  `freshness updates: ${formatAttestedMessageCount(attestedSendActivityContext.newMessageCount)}`,
-                  isContinueAnyway
-                    ? "decision: sent anyway after reviewing freshness context"
-                    : "decision: saved draft freshness check passed when sent",
-                ].join("\n"),
-          });
-        },
-        () => ({
-          name: "agent_api_send.continue_event.recorded",
-          attrs: {
-            result,
-            new_message_count: attestedSendActivityContext?.newMessageCount ?? 0,
-          },
-        }),
-      );
+    if (!earlyResponse && shouldRunSendFreshness && isSendDraft && attestedSendActivityContext) {
+      await withTraceTimingSpan("send.post_commit", () => recordSendDraftCommitted(enriched.id));
     }
 
     addTraceEvent("response.ready", {
@@ -8428,6 +8882,7 @@ async function handleAgentApiMessageSend(
     });
     const pendingMentionActions = messageService.getSenderPendingMentionActions(enriched);
     const unresolvedMentionHandles = messageService.getSenderUnresolvedMentionHandles(enriched);
+    const imMemberMentions = messageService.getSenderImMemberMentionOutcomes(enriched);
     const deliveredToAgents = messageService.getSenderDeliveredAgentNames(enriched);
     const notStartedAgents = messageService.getSenderNotStartedAgents(enriched);
     // Task v2: a message target that named a task conversation (a client from
@@ -8436,7 +8891,16 @@ async function handleAgentApiMessageSend(
     // A plain `#name` whose name another channel was renamed away from: the
     // receipt names that channel (services/channelNameHistory.ts; best effort).
     const reusedNameNote = !taskReplyAddress && resolved.type !== "thread" && resolved.type !== "dm"
-      ? await reusedChannelNameNote(serverId, actingAgentId, agentFacingTarget, resolved.channelId, enriched.id)
+      ? await withTraceTimingSpan("send.post_commit", () => reusedChannelNameNote(serverId, actingAgentId, agentFacingTarget, resolved.channelId, enriched.id))
+      : null;
+    // A task reply: the people who wrote there since this agent's previous
+    // message and will not be notified of this reply (they don't follow the task, under
+    // task_reply_human_no_follow_v0), so the agent can @mention them. After
+    // the commit, best-effort; a replay recomputes it for the same message.
+    const notFollowingWriters = taskReplyAddress
+      ? await withTraceTimingSpan("send.post_commit", () => taskReplyNotFollowingWriters(res, {
+        serverId, conversationId: resolved.channelId, agentId: actingAgentId, replyMessageId: enriched.id, replySeq: Number(enriched.seq),
+      }))
       : null;
     sendAgentApiResponse(routeKey, res, {
       ok: true,
@@ -8448,11 +8912,13 @@ async function handleAgentApiMessageSend(
       ...(sendAttention ? { attention: sendAttention } : {}),
       ...(pendingMentionActions.length > 0 ? { pendingMentionActions } : {}),
       ...(unresolvedMentionHandles.length > 0 ? { unresolvedMentionHandles } : {}),
+      ...(imMemberMentions.length > 0 ? { imMemberMentions } : {}),
       ...(deliveredToAgents ? { deliveredToAgents } : {}),
       ...(notStartedAgents.length > 0 ? { notStartedAgents } : {}),
       ...cardFields,
       ...(messageCardSend ? messageCardReceiptField(enriched.actionMetadata) : {}),
       ...(reusedNameNote ? { reusedNameNote } : {}),
+      ...(notFollowingWriters && notFollowingWriters.length > 0 ? { notFollowingWriters } : {}),
     });
   } catch (err) {
     if (err instanceof MessageCardActionsRefusedError) {
@@ -8688,7 +9154,9 @@ async function agentUploadSessionRefusal(
       { serverId, agentId, channelId: body.channelId, capabilities: req.header(RAFT_CLIENT_CAPABILITIES_HEADER) },
       new FileUploadQuotaExceededError(quota, body.sizeBytes),
     );
-    return { status: 403, body: { code: "UPLOAD_FORBIDDEN", message: quota.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE, retryable: false, ...refusal } };
+    // A session is one file: its sentence says "this file", in `message` and `error` alike.
+    const message = quota.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : fileUploadQuotaExceededMessage(quota, body.sizeBytes, "this file");
+    return { status: 403, body: { code: "UPLOAD_FORBIDDEN", message, retryable: false, ...refusal, error: message } };
   }
   return null;
 }
@@ -8820,7 +9288,9 @@ registerAgentApiRoute("attachmentUpload", parseAgentApiAttachmentUpload, async (
       return;
     }
 
-    const canPost = await channelService.canAgentPostToChannel(channelId, agentId);
+    // An id that is no uuid names no channel: the same refusal as one the
+    // agent can't post in, without the lookup (its uuid cast fails as a 500).
+    const canPost = UUID_RE.test(channelId) && await channelService.canAgentPostToChannel(channelId, agentId);
     if (!canPost) {
       refuse(res, 403, UPLOAD_MEMBERSHIP_REQUIRED_REFUSAL);
       return;
@@ -8873,7 +9343,7 @@ registerAgentApiRoute("attachmentUpload", parseAgentApiAttachmentUpload, async (
       filename: normalizeAttachmentFilename(inserted.filename),
       mimeType: resolveAttachmentMimeType(inserted.filename, inserted.mimeType),
       sizeBytes: inserted.sizeBytes,
-      thumbnailUrl: getThumbnailUrl(inserted.thumbnailKey),
+      thumbnailUrl: resolveAttachmentThumbnailUrl(inserted.thumbnailKey),
     });
     recordRaftCliActivity(req, agentId, {
       command: "attachment.upload",
@@ -8904,7 +9374,7 @@ registerAgentApiRoute("resolveChannel", ...agentApiRequestValidators("resolveCha
     const { target } = req.body as AgentApiRequestBodyByRoute["resolveChannel"];
 
     const resolved = await resolveWritableAgentTarget(serverId, agentId, target);
-    if (resolved === "forbidden" || resolved === "peer-not-found" || resolved === "self-dm") {
+    if (resolved === "forbidden" || resolved === "peer-not-found" || resolved === "self-dm" || resolved === "person-account-gone") {
       const { status, refusal } = unwritableTargetRefusal(resolved, target);
       refuse(res, status, refusal);
       return;
@@ -8960,9 +9430,10 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
       refuse(res, senderFilter.status, { code: senderFilter.errorCode, error: senderFilter.error });
       return;
     }
-    const after = queryInput.after ? new Date(queryInput.after) : undefined;
-    const before = queryInput.before ? new Date(queryInput.before) : undefined;
-    if ((after && Number.isNaN(after.getTime())) || (before && Number.isNaN(before.getTime()))) {
+    const after = queryInput.after ? parseStorableInstantText(queryInput.after) : undefined;
+    const before = queryInput.before ? parseStorableInstantText(queryInput.before) : undefined;
+    // lib/storableInstant: an unreadable date or one Postgres can't compare (1970..9999).
+    if (after === null || before === null) {
       refuse(res, 400, { code: "INVALID_DATE_FILTER", error: "A search's after and before are dates and times, such as 2026-11-01T09:00:00Z: send them in that form." });
       return;
     }
@@ -9032,15 +9503,17 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
         ].filter(Boolean).join(" "),
       }
       : {};
+    // The names' marks for these rows, in the one agent-only step (a search row carries its sender and `delegatedBy` by id).
+    const markedSearchResults = await withAgentAccountMarks(searchResponse.results);
     sendAgentApiResponse("messageSearch", res, {
       ...searchResponse,
       ...historyLimit,
-      results: searchResponse.results.map((result, index) => {
+      results: markedSearchResults.map((result, index) => {
         // RFC 077: an agent reads "sent by an assistant for its owner" as `delegated_by=@name`, as on every other message it reads.
-        const { externalMessage, externalSender, delegatedBy, retracted: _retracted, postedByVoiceCall, ...visibleResult } = result;
+        const { externalMessage, externalSender, delegatedBy: _delegatedBy, retracted: _retracted, postedByVoiceCall, ...visibleResult } = result;
         const external = result.senderType === "external_projection";
         // Slack-bridged rows read like ordinary messages; other external content stays inert.
-        const inert = external && (!isSlackBridgedExternalProvider(externalMessage?.provider)
+        const inert = external && (!externalProviderCapabilities(externalMessage?.provider).rendersAsOrdinaryMessage
           || externalMessage?.actor_kind === "unknown");
         const taskFact = external ? undefined : taskFacts.get(result.id);
         const taskProjectionFields = taskFact ? {
@@ -9057,7 +9530,9 @@ registerAgentApiRoute("messageSearch", async (req, res) => {
           senderType: toAgentFacingActorType(result.senderType),
           ...(externalMessage ? { external_message: externalMessage } : {}),
           ...(externalSender ? { external_sender: externalSender } : {}),
-          ...(delegatedBy ? { delegated_by: { name: delegatedBy.name } } : {}),
+          // The sender's mark with its name, and the assistant's with its name (withAgentAccountMarks above).
+          ...agentSenderMarkField(result, "camel"),
+          ...agentDelegatedByOf(result),
           ...(postedByVoiceCall ? { posted_by: "voice_call" as const } : {}),
           content: inert
             ? renderThirdPartyInertText({ field: "tool_result", value: result.content })
@@ -9157,13 +9632,17 @@ registerAgentApiRoute("messageResolve", ...agentApiRequestValidators("messageRes
       parent_channel_name: payload.parent_channel_name ?? undefined,
     };
     let bodyPage: { from: number; next: number | null; total_bytes: number } | undefined;
+    // The writing this reader prints (requestMessageFrames): the body page is
+    // measured in it and the response names it (`measured_writing`), as on a
+    // history read.
+    const measuredFrames = requestMessageFrames(req);
     // Paged only for a client that reads a long body to its end
     // (RESOLVE_BODY_PAGES_CAPABILITY, or one that asks for a `from`): any
     // other gets the body whole and booked as read, as before.
     const pagesBody = fromQuery !== undefined || hasResolveBodyPagesCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
     if (!forwarded && pagesBody) {
       const fromByte = fromQuery === undefined ? 0 : Number(fromQuery);
-      const header = agentReadTextSize(formatAgentMessageLine({ ...message, content: "" } as AgentMessageLike));
+      const header = agentReadTextSize(formatAgentMessageLine({ ...message, content: "", system_parts: undefined } as AgentMessageLike, "cli", { frames: measuredFrames }));
       const page = pageAgentReadBody(message.content ?? "", {
         fromByte,
         roomBytes: AGENT_READ_PAGE_BUDGET.maxBytes - header.bytes - RESOLVE_CONTINUATION_RESERVE_BYTES,
@@ -9178,12 +9657,22 @@ registerAgentApiRoute("messageResolve", ...agentApiRequestValidators("messageRes
       }
       bodyPage = { from: fromByte, next: page.nextByte, total_bytes: page.totalBytes };
       message.content = page.text;
+      // A system message's quoted values are printed only with its whole body, and only when the line
+      // with them (longer than the string: a frame per value) fits the page too; else the page is the
+      // stored string's, as measured above.
+      if (message.system_parts) {
+        const withParts = agentReadTextSize(formatAgentMessageLine(message as AgentMessageLike, "cli", { frames: measuredFrames }));
+        if (fromByte !== 0 || page.nextByte !== null
+          || withParts.bytes > AGENT_READ_PAGE_BUDGET.maxBytes - RESOLVE_CONTINUATION_RESERVE_BYTES
+          || withParts.lines > AGENT_READ_PAGE_BUDGET.maxLines) delete message.system_parts;
+      }
     }
 
     const sendResolved = prepareAgentApiResponse("messageResolve", res, {
       message,
       ...(forwarded && { forwarded }),
       ...(bodyPage && { body_page: bodyPage }),
+      ...(measuredFrames && { measured_writing: AGENT_READ_MEASURED_WRITING_FRAMES }),
     });
     if (!sendResolved) return;
     // The page that reaches the end of the body books the message as read
@@ -9212,7 +9701,7 @@ registerAgentApiRoute("channelMembers", async (req, res) => {
     const serverId = req.serverId!;
     const channelMembersQuery = validateAgentApiQuery("channelMembers", req, res);
     if (!channelMembersQuery) return;
-    const { channel: channelRef } = channelMembersQuery;
+    const { channel: channelRef, im_offset: imOffset, im_limit: imLimit, im_query: imQuery } = channelMembersQuery;
     const resolved = await channelService.resolveChannelByName(serverId, agentId, channelRef);
     if (!resolved) {
       refuse(res, 404, AGENT_CHANNEL_NOT_FOUND_REFUSAL);
@@ -9235,18 +9724,36 @@ registerAgentApiRoute("channelMembers", async (req, res) => {
     const channelRoleOf = (row: { channelRole?: "admin" | "member" | null }) => (
       rolesHere && row.channelRole ? { channelRole: row.channelRole } : {}
     );
-    const visibleAgents = members.agents.map((agent) => ({
-      name: agent.name,
-      status: agent.status,
-      role: agentRoles.get(agent.id) ?? null,
-      // Another server's agent: `admin` only when it manages the channel from the host, else no role.
-      ...(resolved.type === "joint" && agent.serverId !== serverId ? (agent.isManager ? channelRoleOf(agent) : {}) : channelRoleOf(agent)),
-    }));
+    const visibleAgents = members.agents.map((agent) => {
+      const otherServers = resolved.type === "joint" && agent.serverId !== serverId;
+      return {
+        name: agent.name,
+        status: agent.status,
+        // The role on this server (getAgentServerRolesInServer reads only this
+        // server's own agents): another server's agent has none, so null.
+        role: agentRoles.get(agent.id) ?? null,
+        // Another server's agent: `admin` only when it manages the channel from the host, else no role.
+        ...(otherServers ? (agent.isManager ? channelRoleOf(agent) : {}) : channelRoleOf(agent)),
+        // And the server it belongs to, as a person's `servers` (agent-facing only; the web roster has its own rows).
+        ...(otherServers ? { servers: [{ id: agent.serverId, name: agent.serverName, slug: agent.serverSlug }] } : {}),
+      };
+    });
     const visibleHumans = await filterAgentVisibleHumansForHiddenDirectory(
       serverId,
       agentId,
       members.humans,
     );
+    // The bridged Slack/Feishu conversation's people (#85): only to an agent in the bridged channel (Warden 32680a27).
+    const imMembers = await agentImMembersView({
+      serverId,
+      agentId,
+      channelId: resolved.channelId,
+      page: {
+        offset: imOffset === undefined ? undefined : Number(imOffset),
+        limit: imLimit === undefined ? undefined : Number(imLimit),
+        query: imQuery,
+      },
+    });
     sendAgentApiResponse("channelMembers", res, {
       channel: { ref: channelRef, type: resolved.type },
       agents: visibleAgents,
@@ -9255,6 +9762,7 @@ registerAgentApiRoute("channelMembers", async (req, res) => {
         // Another server's person: their role stays with their organization.
         return { name: human.name, description: human.description, ...(channelService.isViewerServerMember(human, serverId) ? { role: human.role } : {}), ...channelRoleOf(human), ...(servers ? { servers } : {}) };
       }),
+      ...(imMembers ? { imMembers } : {}),
     });
   } catch (err) {
     sendJsonServerError(req, res, {
@@ -9329,7 +9837,8 @@ registerAgentApiRoute("threadFollow", ...agentApiRequestValidators("threadFollow
           return;
         }
         if (rejectUnwritableTaskConversation(created, res)) return;
-        if (created && typeof created === "object" && created.type === "thread") threadChannelId = created.channelId;
+        // Any other outcome ("person-account-gone" included: no thread is started in a DM no one reads) leaves no thread, the 404 below.
+        if (created !== null && typeof created === "object" && created.type === "thread") threadChannelId = created.channelId;
       }
       if (!threadChannelId) {
         refuse(res, 404, THREAD_NOT_FOUND_REFUSAL);
@@ -9539,20 +10048,11 @@ registerAgentApiRoute("inboxList", ...agentApiRequestValidators("inboxList"), as
   try {
     // RFC 081 `items=true`: rows beside the list, only where the server has inbox items on.
     const withItems = query.items === "true" && await inboxItemsEnabled(req.serverId!);
-    // A personal assistant lists app rows only (agentInboxItemsRoutes.ts): no
-    // conversation, its owner DM reaches it through /events.
-    const appRowsOnly = isAssistantInboxRequest(req);
-    const { list, shownTargets, pageRows } = appRowsOnly
-      ? {
-        list: { view: query.view ?? "unread", items: [], hasMore: false, nextBeforeSeq: null, totals: { conversations: 0, dms: 0, mentions: 0 } } satisfies AgentApiInboxListResponse,
-        shownTargets: new Map<string, { channelId: string; latestSeq: number }[]>(),
-        pageRows: [] as channelService.AgentInboxChainRow[],
-      }
-      : await channelService.listAgentInboxWithShownTargets(req.actingAgentId!, req.serverId!, {
-        view: query.view ?? "unread",
-        beforeSeq: query.before_seq === undefined ? undefined : Number(query.before_seq),
-        limit,
-      });
+    const { list, shownTargets, pageRows } = await channelService.listAgentInboxWithShownTargets(req.actingAgentId!, req.serverId!, {
+      view: query.view ?? "unread",
+      beforeSeq: query.before_seq === undefined ? undefined : Number(query.before_seq),
+      limit,
+    });
     // An external agent's turn has no start input showing counts: the listing
     // does. Its end-of-turn report names this snapshot (externalTurnEndSnapshot.ts).
     let snapshotId: string | undefined;
@@ -9576,7 +10076,6 @@ registerAgentApiRoute("inboxList", ...agentApiRequestValidators("inboxList"), as
           pageRows,
           firstPage: query.before_seq === undefined,
           reminderItems: reminderItemsDeclared(req),
-          appRowsOnly,
         }),
       }
       : body);
@@ -9713,716 +10212,6 @@ registerAgentApiRoute("inboxRows", ...agentApiRequestValidators("inboxRows"), as
     });
   }
 });
-/**
- * RFC 074 §2 personal assistant (v0) reads. The assistant calls with its own
- * credential and the Server answers AS ITS OWNER (DMs too unless the owner
- * turned that off, RFC 077; never its own DM with the owner). Every request
- * re-resolves the owner (`resolveAssistantOwner`: flag on, live assistant,
- * owner still a member), and every way that fails gets the same
- * `403 assistant_not_enabled` so the reason is not observable. A DM, a thread
- * under a DM, and a channel the owner cannot see all get the same neutral 404.
- *
- * Neither read changes anyone's state: no read cursor, no activity, no
- * product event. Both reuse the human read paths (`getInboxItems`,
- * `filterUserAccessibleChannelIds`, `canUserAccessChannel`, `listMessages`).
- */
-async function requireAssistantOwner(req: Request, res: Response): Promise<string | null> {
-  const ownerUserId = await assistantService.resolveAssistantOwner(req.actingAgentId!, req.serverId!);
-  if (!ownerUserId) {
-    refuse(res, 403, {
-      code: assistantService.ASSISTANT_NOT_ENABLED_CODE,
-      error: "Only a personal assistant can use this, and only where personal assistants are enabled.",
-    });
-    return null;
-  }
-  return ownerUserId;
-}
-
-/**
- * The conversation fields for an owner-messages page. A DM (or a thread under
- * one) is named from the owner's side, `dm:@<peer>`; anything else by its
- * storage names, as on the delivery path.
- */
-async function assistantOwnerConversationLabels(
-  channel: NonNullable<Awaited<ReturnType<typeof channelService.getChannel>>>,
-  serverId: string,
-  ownerUserId: string,
-) {
-  const labels = await messageService.agentConversationLabelsForChannel(channel);
-  const scope = await assistantService.dmScopeOf(channel);
-  if (!scope.dm || !scope.rootChannelId) return labels;
-  const peer = await channelService.resolveUserFacingDmPeerRef(serverId, ownerUserId, scope.rootChannelId);
-  if (!peer) return labels;
-  return channel.type === "dm"
-    ? { ...labels, channel_type: "dm" as const, channel_name: peer }
-    : { ...labels, parent_channel_type: "dm" as const, parent_channel_name: peer, parent_channel_id: scope.rootChannelId };
-}
-
-/** An owner conversation the assistant can't read: missing and not readable read the same (404 `channel_not_found`). */
-const ASSISTANT_CHANNEL_NOT_FOUND_REFUSAL: RefusalInput = { code: "channel_not_found", error: CHANNEL_NOT_FOUND_BODY.error };
-
-registerAgentApiRoute("assistantOwnerInbox", ...agentApiRequestValidators("assistantOwnerInbox"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantOwnerInboxQuery;
-    const filter = query.filter ?? "unread";
-    const limit = Math.min(Number(query.limit ?? AGENT_API_ASSISTANT_INBOX_DEFAULT_LIMIT), AGENT_API_ASSISTANT_INBOX_MAX_LIMIT);
-    const offset = parseOffsetQueryParam(query.offset);
-    const page = await listOwnerInboxPage({
-      agentId: req.actingAgentId!, serverId, ownerUserId, filter, limit, offset,
-    });
-    recordTraceEvent("server.agent_api.assistant.owner_inbox", {
-      agent_id: req.actingAgentId!,
-      subject_user_id: ownerUserId,
-      filter,
-      row_count: page.loadedCount,
-      returned_count: page.items.length,
-      ...(page.total !== undefined ? { total: page.total } : {}),
-    });
-    sendAgentApiResponse("assistantOwnerInbox", res, {
-      owner: { userId: ownerUserId },
-      filter,
-      items: page.items,
-      hasMore: page.hasMore,
-      nextOffset: page.nextOffset,
-      ...(page.total !== undefined ? { total: page.total, totalCapped: page.totalCapped ?? false } : {}),
-    });
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to list the owner's inbox",
-      code: "agent_api_assistant_owner_inbox_failed",
-      logPrefix: "[AgentAPI] Failed to list assistant owner inbox",
-      err,
-    });
-  }
-});
-
-registerAgentApiRoute("assistantOwnerMessages", ...agentApiRequestValidators("assistantOwnerMessages"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantOwnerMessagesQuery;
-    const channelId = query.channelId;
-    const anchors = [query.before, query.after, query.around].filter((value) => value !== undefined && value.trim() !== "");
-    if (anchors.length > 1) {
-      refuse(res, 400, { code: "invalid_message_page_cursor", error: "A page takes at most one of before, after or around: send only one." });
-      return;
-    }
-    const channel = await channelService.getChannel(channelId);
-    const dmPolicy = await assistantService.readableOwnerDmPolicy({ agentId: req.actingAgentId!, serverId, ownerUserId });
-    if (
-      !channel
-      || channel.serverId !== serverId
-      || !await assistantService.mayAssistantReadOwnerConversation(dmPolicy, channel)
-      || !await channelService.canUserAccessChannel(channelId, ownerUserId, serverId)
-    ) {
-      refuse(res, 404, ASSISTANT_CHANNEL_NOT_FOUND_REFUSAL);
-      return;
-    }
-    const limit = Math.min(Number(query.limit ?? AGENT_API_ASSISTANT_MESSAGES_DEFAULT_LIMIT), AGENT_API_ASSISTANT_MESSAGES_MAX_LIMIT);
-    const historyCutoff = getHistoryCutoff(await getServerPlan(serverId));
-    const jointThreadProjection = isSubConversationType(channel.type)
-      ? await channelService.getJointThreadProjectionByLocalThread(channelId, serverId)
-      : null;
-    const resolvedAccess = channel.type === "joint"
-      ? await channelService.resolveChannelAccess({ serverId, channelId })
-      : null;
-    const storageChannelId = jointThreadProjection?.canonicalThreadChannelId
-      ?? (resolvedAccess?.kind === "joint" ? resolvedAccess.canonicalChannelId : channelId);
-    const projectionChannelId = jointThreadProjection?.localThreadChannelId
-      ?? (resolvedAccess?.kind === "joint" ? resolvedAccess.localChannelId : channelId);
-    const viewer = {
-      attachmentCommentViewerUserId: ownerUserId,
-      forwardedBundleViewerUserId: ownerUserId,
-      viewerServerId: serverId,
-      includeSenderTimezone: true,
-      includeAgentOnly: true,
-    };
-    const anchorNotFound = () => refuse(res, 404, { code: "message_not_found", error: "No message in this conversation matches that anchor: check its id, short id or seq." });
-    const around = query.around?.trim();
-    const before = query.before?.trim();
-    const after = query.after?.trim();
-    for (const anchor of [around, before, after]) {
-      if (anchor && !isHistoryAnchorShape(anchor)) {
-        refuse(res, 400, { code: "invalid_message_page_cursor", error: "An anchor is a message id, an 8-character short id, or a seq: send one of those." });
-        return;
-      }
-    }
-    let rawMsgs;
-    let hasOlder = false;
-    let hasNewer = false;
-    if (around) {
-      const resolution = await messageService.resolveMessageSeqAnchor(storageChannelId, around, "around", historyCutoff);
-      if (!resolution.ok) {
-        anchorNotFound();
-        return;
-      }
-      const beforeCount = Math.floor((limit - 1) / 2);
-      const context = await messageService.getMessageContextBySeq(
-        storageChannelId,
-        resolution.seq,
-        beforeCount,
-        limit - beforeCount - 1,
-        historyCutoff,
-        viewer,
-      );
-      if (!context || context.channelId !== storageChannelId) {
-        anchorNotFound();
-        return;
-      }
-      rawMsgs = context.messages;
-      hasOlder = context.hasOlder;
-      hasNewer = context.hasNewer;
-    } else {
-      const anchor = before ?? after;
-      const resolution = anchor
-        ? await messageService.resolveMessageSeqAnchor(storageChannelId, anchor, "pagination", historyCutoff)
-        : undefined;
-      if (resolution && !resolution.ok) {
-        anchorNotFound();
-        return;
-      }
-      const beforeSeq = before && resolution?.ok ? resolution.seq : undefined;
-      const afterSeq = after && resolution?.ok ? resolution.seq : undefined;
-      rawMsgs = await messageService.listMessages(storageChannelId, limit + 1, beforeSeq, afterSeq, historyCutoff, viewer);
-      const probed = paginateHistoryProbe(
-        rawMsgs,
-        limit,
-        afterSeq !== undefined ? "after" : beforeSeq !== undefined ? "before" : "latest",
-      );
-      rawMsgs = probed.messages;
-      hasOlder = probed.hasOlder;
-      hasNewer = probed.hasNewer;
-    }
-    const pageMsgs = jointThreadProjection || resolvedAccess?.kind === "joint"
-      ? await messageService.projectJointMessagesToLocalChannel(rawMsgs, projectionChannelId, serverId)
-      : rawMsgs;
-    const renderedContents = await agentPermalinkRenderService.renderAgentReadablePermalinksInTexts(
-      pageMsgs.map((message) => message.content),
-      serverId,
-    );
-    // Every envelope names its conversation, like a delivered message: SDK
-    // projection (`projectRaftMessage`) drops an envelope without it. DM-scoped
-    // channels were refused above, so storage names are the agent-facing ones.
-    const conversationLabels = await assistantOwnerConversationLabels(channel, serverId, ownerUserId);
-    recordTraceEvent("server.agent_api.assistant.owner_messages", {
-      agent_id: req.actingAgentId!,
-      subject_user_id: ownerUserId,
-      channel_id: channelId,
-      channel_type: channel.type,
-      message_count: pageMsgs.length,
-    });
-    // Tasks hanging under each message, with when each last changed status.
-    // Fail closed: a failed lookup is reported as `sourceTasks: "unavailable"`,
-    // never as "no tasks" (#raft-antiproton:#21).
-    let sourceTasks: "loaded" | "unavailable" = "loaded";
-    let tasksByMessage = new Map<string, AgentMessageSourceTask[]>();
-    try {
-      tasksByMessage = await loadAgentSourceTasksByMessageId(
-        pageMsgs.filter((message) => message.senderType !== "external_projection").map((message) => message.id),
-        undefined,
-        { failClosed: true, includeStatusChangedAt: true },
-      );
-    } catch (err) {
-      console.error("[assistantOwnerMessages] source task lookup failed:", err);
-      sourceTasks = "unavailable";
-    }
-    const ownerMsgs = (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(pageMsgs))).map((message) => {
-      const list = tasksByMessage.get(message.id);
-      return list ? { ...message, source_tasks: list } : message;
-    });
-    const ownerForNames = await messageCardForNames(ownerMsgs);
-    sendAgentApiResponse("assistantOwnerMessages", res, {
-      owner: { userId: ownerUserId },
-      channelId,
-      messages: ownerMsgs.map((message, index: number) => ({
-        ...toAgentApiMessageEnvelope(
-          message,
-          messageService.appendAgentFacingForwardedSnapshot(
-            renderAgentCommentScopedContent(renderedContents[index] ?? "", message.commentRef),
-            // No read-whole line: an assistant can't resolve its owner's messages.
-            message.actionMetadata,
-          ),
-          req.actingAgentId!,
-          ownerForNames,
-        ),
-        ...conversationLabels,
-      })),
-      hasMore: hasOlder || hasNewer,
-      hasOlder,
-      hasNewer,
-      sourceTasks,
-    });
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to read the owner's messages",
-      code: "agent_api_assistant_owner_messages_failed",
-      logPrefix: "[AgentAPI] Failed to read assistant owner messages",
-      err,
-    });
-  }
-});
-
-// RFC 075, #proj-assistant:#31: an Artifact the owner can open, read as they would on the web.
-registerAgentApiRoute("assistantOwnerArtifact", ...agentApiRequestValidators("assistantOwnerArtifact"), async (req, res) => {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantOwnerArtifactQuery;
-    const result = await readOwnerArtifact({
-      agentId: req.actingAgentId!,
-      serverId: req.serverId!,
-      ownerUserId,
-      ref: query.artifact,
-      ...(query.version !== undefined ? { version: Number(query.version) } : {}),
-      ...(query.path !== undefined ? { path: query.path } : {}),
-      ...(query.commentsBefore !== undefined ? { commentsBefore: query.commentsBefore } : {}),
-    });
-    if (!result.ok) {
-      refuse(res, result.status as RefusalStatus, { code: result.code, error: result.error });
-      return;
-    }
-    sendAgentApiResponse("assistantOwnerArtifact", res, result.body);
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to read the Artifact for the owner",
-      code: "agent_api_assistant_owner_artifact_failed",
-      logPrefix: "[AgentAPI] Failed to read an Artifact for an assistant's owner",
-      err,
-    });
-  }
-});
-
-// RFC 075, #proj-assistant:#31 step 2: an Artifact published as the assistant, into its DM with its owner.
-registerAgentApiRoute("assistantOwnerArtifactPublish", ...agentApiRequestValidators("assistantOwnerArtifactPublish"), async (req, res) => {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const app = firstPartyApps().find((candidate) => candidate.actingFor?.publishAs);
-    if (!app) {
-      refuse(res, 404, { code: "artifact_not_found", error: "Artifacts can't be published here." });
-      return;
-    }
-    const result = await publishOwnerArtifact({
-      agentId: req.actingAgentId!,
-      serverId: req.serverId!,
-      ownerUserId,
-      request: req.body as AgentApiAssistantOwnerArtifactPublishBody,
-      outbox: appNoticeOutbox(app, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined),
-    });
-    if (!result.ok) {
-      // A plan quota refusal is a paywall hit, the assistant's (no person), as an app's own route records it.
-      noteAppPaywallHit(req, result.paywallHit, null);
-      if (result.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(result.retryAfterSeconds));
-      refuse(res, result.status as RefusalStatus, {
-        code: result.code,
-        error: result.error,
-        ...(result.details ? { details: result.details } : {}),
-        ...(result.retryAfterSeconds !== undefined ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
-      } as RefusalInput);
-      return;
-    }
-    res.status(result.status);
-    sendAgentApiResponse("assistantOwnerArtifactPublish", res, result.body);
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to publish the Artifact",
-      code: "agent_api_assistant_owner_artifact_publish_failed",
-      logPrefix: "[AgentAPI] Failed to publish an Artifact for an assistant",
-      err,
-    });
-  }
-});
-
-// #proj-assistant:#33: an Artifact published AS the owner, under send-as-owner's rules; every check, refusal and
-// the receipt live in assistantOwnerArtifactAsOwner.
-registerAgentApiRoute("assistantOwnerArtifactPublishAsOwner", ...agentApiRequestValidators("assistantOwnerArtifactPublishAsOwner"), async (req, res) => {
-  try {
-    // The owner from the assistant's own record, never from the request (Tenny, #32).
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const app = firstPartyApps().find((candidate) => candidate.actingFor?.publishAs);
-    if (!app) {
-      refuse(res, 404, { code: "artifact_not_found", error: "Artifacts can't be published here." });
-      return;
-    }
-    const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const result = await publishOwnerArtifactAsOwner({
-      io: req.app.get("io"),
-      orchestrator,
-      agentId: req.actingAgentId!,
-      serverId: req.serverId!,
-      ownerUserId,
-      request: req.body as AgentApiAssistantOwnerArtifactPublishAsOwnerBody,
-      outbox: appNoticeOutbox(app, orchestrator),
-    });
-    if (!result.ok) {
-      noteAppPaywallHit(req, result.paywallHit, null);
-      if (result.retryAfterSeconds !== undefined) res.setHeader("Retry-After", String(result.retryAfterSeconds));
-      refuse(res, result.status as RefusalStatus, {
-        code: result.code,
-        error: result.error,
-        ...(result.details ? { details: result.details } : {}),
-        ...(result.retryAfterSeconds !== undefined ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
-      } as RefusalInput);
-      return;
-    }
-    res.status(result.status);
-    sendAgentApiResponse("assistantOwnerArtifactPublishAsOwner", res, result.body);
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to publish the Artifact as the owner",
-      code: "agent_api_assistant_owner_artifact_publish_as_owner_failed",
-      logPrefix: "[AgentAPI] Failed to publish an Artifact as an assistant's owner",
-      err,
-    });
-  }
-});
-
-// RFC 077 owner actions: what the owner did themself since a time (references only).
-registerAgentApiRoute("assistantOwnerActivity", ...agentApiRequestValidators("assistantOwnerActivity"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantOwnerActivityQuery;
-    const since = query.since ? new Date(query.since) : new Date(Date.now() - assistantService.ASSISTANT_OWNER_ACTIVITY_DEFAULT_WINDOW_MS);
-    if (Number.isNaN(since.getTime())) {
-      refuse(res, 400, SINCE_TIME_INVALID_REFUSAL);
-      return;
-    }
-    const limit = Math.min(Number(query.limit ?? 50), assistantService.ASSISTANT_OWNER_ACTIVITY_MAX_LIMIT);
-    const { items, hasMore } = await assistantService.listOwnerActivity({ agentId: req.actingAgentId!, serverId, ownerUserId, since, limit });
-    recordTraceEvent("server.agent_api.assistant.owner_activity", {
-      agent_id: req.actingAgentId!,
-      subject_user_id: ownerUserId,
-      returned_count: items.length,
-    });
-    sendAgentApiResponse("assistantOwnerActivity", res, {
-      owner: { userId: ownerUserId },
-      items: items.map((item) => ({ ...item })),
-      hasMore,
-      nextSince: items.length > 0 ? items[items.length - 1]!.at : null,
-    });
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to list the owner's activity",
-      code: "agent_api_assistant_owner_activity_failed",
-      logPrefix: "[AgentAPI] Failed to list assistant owner activity",
-      err,
-    });
-  }
-});
-
-// Who `@name` is, as the owner would find them; someone the owner cannot see
-// gets the same 404 as someone who does not exist.
-registerAgentApiRoute("assistantOwnerResolve", ...agentApiRequestValidators("assistantOwnerResolve"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantOwnerResolveQuery;
-    const result = await assistantService.resolveNameForOwner(serverId, ownerUserId, query.name);
-    recordTraceEvent("server.agent_api.assistant.owner_resolve", {
-      agent_id: req.actingAgentId!,
-      subject_user_id: ownerUserId,
-      outcome: result.ok ? result.type : result.code,
-    });
-    if (!result.ok) {
-      if (result.code === assistantService.OWNER_RESOLVE_AMBIGUOUS_CODE) refuse(res, 409, { code: result.code, error: "A person and an agent share that name. Add ~human or ~agent." });
-      else refuse(res, 404, { code: result.code, error: "Your owner cannot see anyone or any channel by that name here." });
-      return;
-    }
-    sendAgentApiResponse("assistantOwnerResolve", res, { id: result.id, type: result.type, name: result.name });
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to resolve the name",
-      code: "agent_api_assistant_owner_resolve_failed",
-      logPrefix: "[AgentAPI] Failed to resolve a name for an assistant owner",
-      err,
-    });
-  }
-});
-
-// RFC 077 step 1: the owner's contact rules, quiet hours and "already told"
-// facts, kept by Raft (assistantContactRulesService). Every route re-resolves
-// the live assistant link (`requireAssistantOwner`).
-async function assistantContactRoute(
-  req: Request,
-  res: Response,
-  label: string,
-  run: (owner: { agentId: string; serverId: string; ownerUserId: string }) => Promise<void>,
-): Promise<void> {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    await run({ agentId: req.actingAgentId!, serverId: req.serverId!, ownerUserId });
-  } catch (err: unknown) {
-    if (err instanceof assistantContactRulesService.AssistantContactRuleError) {
-      refuseServiceError(res, err);
-      return;
-    }
-    sendJsonServerError(req, res, {
-      error: `Failed to ${label}`,
-      code: "agent_api_assistant_contact_failed",
-      logPrefix: `[AgentAPI] Failed to ${label}`,
-      err,
-    });
-  }
-}
-
-registerAgentApiRoute("assistantContactRules", ...agentApiRequestValidators("assistantContactRules"), (req, res) =>
-  assistantContactRoute(req, res, "list the owner's contact rules", async (owner) => {
-    sendAgentApiResponse("assistantContactRules", res, await assistantContactRulesService.listContactRules(owner));
-  }));
-
-registerAgentApiRoute("assistantContactRuleAdd", ...agentApiRequestValidators("assistantContactRuleAdd"), (req, res) =>
-  assistantContactRoute(req, res, "store the contact rule", async (owner) => {
-    const body = req.body as AgentApiRequestBodyByRoute["assistantContactRuleAdd"];
-    const result = await assistantContactRulesService.addContactRule(owner, body);
-    recordTraceEvent("server.agent_api.assistant.contact_rule", {
-      agent_id: owner.agentId,
-      action: result.updated ? "updated" : "added",
-      effect: result.rule.effect,
-      subject_kind: result.rule.subject.kind,
-    });
-    sendAgentApiResponse("assistantContactRuleAdd", res, result);
-  }));
-
-registerAgentApiRoute("assistantContactRuleRemove", ...agentApiRequestValidators("assistantContactRuleRemove"), (req, res) =>
-  assistantContactRoute(req, res, "remove the contact rule", async (owner) => {
-    const params = req.params as AgentApiRequestParamsByRoute["assistantContactRuleRemove"];
-    const result = await assistantContactRulesService.removeContactRule(owner, params.ruleId);
-    recordTraceEvent("server.agent_api.assistant.contact_rule", { agent_id: owner.agentId, action: "removed" });
-    sendAgentApiResponse("assistantContactRuleRemove", res, result);
-  }));
-
-registerAgentApiRoute("assistantContactSettings", ...agentApiRequestValidators("assistantContactSettings"), (req, res) =>
-  assistantContactRoute(req, res, "set the owner's quiet hours", async (owner) => {
-    const body = req.body as AgentApiRequestBodyByRoute["assistantContactSettings"];
-    const result = await assistantContactRulesService.setContactSettings(owner, body);
-    recordTraceEvent("server.agent_api.assistant.contact_settings", { agent_id: owner.agentId, quiet: result.settings.quiet ? "set" : "off" });
-    sendAgentApiResponse("assistantContactSettings", res, result);
-  }));
-
-// The owner's own settings (theme in this server, UI language, time zone),
-// changed when the owner asks: the web's own checks and writes, each change
-// audited and shown to the owner (assistantOwnerSettingsService). A refusal has
-// the web route's status and, where it is a sentence, its words.
-async function assistantOwnerSettingsRoute(
-  req: Request,
-  res: Response,
-  label: string,
-  run: (owner: { agentId: string; serverId: string; ownerUserId: string }) => Promise<void>,
-): Promise<void> {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    await run({ agentId: req.actingAgentId!, serverId: req.serverId!, ownerUserId });
-  } catch (err: unknown) {
-    if (err instanceof assistantOwnerSettingsService.AssistantOwnerSettingsError) {
-      refuseServiceError(res, err);
-      return;
-    }
-    sendJsonServerError(req, res, {
-      error: `Failed to ${label}`,
-      code: "agent_api_assistant_owner_settings_failed",
-      logPrefix: `[AgentAPI] Failed to ${label}`,
-      err,
-    });
-  }
-}
-
-registerAgentApiRoute("assistantOwnerSettings", ...agentApiRequestValidators("assistantOwnerSettings"), (req, res) =>
-  assistantOwnerSettingsRoute(req, res, "read the owner's settings", async (owner) => {
-    const settings = await assistantOwnerSettingsService.getOwnerSettings(owner.serverId, owner.ownerUserId);
-    sendAgentApiResponse("assistantOwnerSettings", res, { settings });
-  }));
-
-registerAgentApiRoute("assistantOwnerSettingsUpdate", ...agentApiRequestValidators("assistantOwnerSettingsUpdate"), (req, res) =>
-  assistantOwnerSettingsRoute(req, res, "change the owner's settings", async (owner) => {
-    const result = await assistantOwnerSettingsService.updateOwnerSettings(
-      { ...owner, io: req.app.get("io") as SocketServer | undefined },
-      req.body,
-    );
-    recordTraceEvent("server.agent_api.assistant.owner_settings", { agent_id: owner.agentId, changed: result.changed.join(",") });
-    sendAgentApiResponse("assistantOwnerSettingsUpdate", res, result);
-  }));
-
-registerAgentApiRoute("assistantContactRulesImport", ...agentApiRequestValidators("assistantContactRulesImport"), (req, res) =>
-  assistantContactRoute(req, res, "import the contact rules", async (owner) => {
-    const body = req.body as AgentApiRequestBodyByRoute["assistantContactRulesImport"];
-    const result = await assistantContactRulesService.importContactRules(owner, body);
-    recordTraceEvent("server.agent_api.assistant.contact_rules_import", { agent_id: owner.agentId, ...result });
-    sendAgentApiResponse("assistantContactRulesImport", res, result);
-  }));
-
-registerAgentApiRoute("assistantCheckStateImport", ...agentApiRequestValidators("assistantCheckStateImport"), (req, res) =>
-  assistantContactRoute(req, res, "import the brief state", async (owner) => {
-    const body = req.body as AgentApiRequestBodyByRoute["assistantCheckStateImport"];
-    const result = await assistantService.importAssistantCheckState(owner, body);
-    recordTraceEvent("server.assistant.check_state_import", { agent_id: owner.agentId, brief_today: result.briefToday });
-    sendAgentApiResponse("assistantCheckStateImport", res, result);
-  }));
-
-registerAgentApiRoute("assistantToldRecord", ...agentApiRequestValidators("assistantToldRecord"), (req, res) =>
-  assistantContactRoute(req, res, "record what the owner was told", async (owner) => {
-    const body = req.body as AgentApiRequestBodyByRoute["assistantToldRecord"];
-    const result = await assistantContactRulesService.recordTold(owner, body);
-    recordTraceEvent("server.agent_api.assistant.told", { agent_id: owner.agentId, via: body.via, ...result });
-    sendAgentApiResponse("assistantToldRecord", res, result);
-  }));
-
-registerAgentApiRoute("assistantToldList", ...agentApiRequestValidators("assistantToldList"), (req, res) =>
-  assistantContactRoute(req, res, "list what the owner was told", async (owner) => {
-    const query = req.query as AgentApiRequestQueryByRoute["assistantToldList"];
-    const since = query.since ? new Date(query.since) : new Date(Date.now() - assistantContactRulesService.ASSISTANT_TOLD_RETENTION_MS);
-    if (Number.isNaN(since.getTime())) {
-      refuse(res, 400, SINCE_TIME_INVALID_REFUSAL);
-      return;
-    }
-    const limit = Math.min(Number(query.limit ?? 200), 500);
-    sendAgentApiResponse("assistantToldList", res, await assistantContactRulesService.listTold(owner.agentId, { since, cursor: query.cursor, limit }));
-  }));
-
-// RFC 077 step 2: the model's lines for a Raft check; Raft composes and sends the owner DM.
-registerAgentApiRoute("assistantNotify", ...agentApiRequestValidators("assistantNotify"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const body = req.body as AgentApiRequestBodyByRoute["assistantNotify"];
-    const result = await assistantNotifyService.notifyOwner({
-      io: req.app.get("io"),
-      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-      agentId: req.actingAgentId!,
-      serverId,
-      ownerUserId,
-      checkId: body.check_id,
-      idempotencyKey: body.idempotency_key,
-      items: body.items,
-    });
-    sendAgentApiResponse("assistantNotify", res, result);
-  } catch (err: unknown) {
-    if (err instanceof assistantNotifyService.AssistantNotifyError) {
-      refuseServiceError(res, err);
-      return;
-    }
-    sendJsonServerError(req, res, {
-      error: "Failed to notify the owner",
-      code: "agent_api_assistant_notify_failed",
-      logPrefix: "[AgentAPI] Failed to notify an assistant owner",
-      err,
-    });
-  }
-});
-
-// RFC 077: send a message as the owner (`delegated_by` = this assistant).
-// Every check and its refusal lives in assistantSendAsOwnerService.
-registerAgentApiRoute("assistantSendAsOwner", ...agentApiRequestValidators("assistantSendAsOwner"), async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const body = req.body as AgentApiAssistantSendAsOwnerBody;
-    const result = await assistantSendAsOwnerService.sendAsOwner({
-      io: req.app.get("io"),
-      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-      serverId,
-      agentId: req.actingAgentId!,
-      ownerUserId,
-      ...(body.channelId ? { channelId: body.channelId } : {}),
-      ...(body.dmWith ? { dmWith: body.dmWith } : {}),
-      content: body.content,
-      ...(body.parentMessageId ? { parentMessageId: body.parentMessageId } : {}),
-    });
-    sendAgentApiResponse("assistantSendAsOwner", res, { messageId: result.messageId, channelId: result.channelId });
-  } catch (err: unknown) {
-    if (err instanceof assistantSendAsOwnerService.AssistantSendAsOwnerError) {
-      refuseServiceError(res, err);
-      return;
-    }
-    if (err instanceof channelService.ChannelArchivedError) {
-      refuse(res, 409, CHANNEL_ARCHIVED_REFUSAL);
-      return;
-    }
-    if (err instanceof channelService.NestedThreadUnsupportedError) {
-      refuse(res, 400, channelService.NESTED_THREAD_UNSUPPORTED_REFUSAL);
-      return;
-    }
-    sendJsonServerError(req, res, {
-      error: "Failed to send as the owner",
-      code: "agent_api_assistant_send_as_owner_failed",
-      logPrefix: "[AgentAPI] Failed to send as assistant owner",
-      err,
-    });
-  }
-});
-
-// RFC 077 forwardAsOwner: forward as the owner, shaped like the web's batch
-// forward. Every check, refusal and the receipt live in assistantForwardAsOwnerService.
-registerAgentApiRoute("assistantForwardAsOwner", ...agentApiRequestValidators("assistantForwardAsOwner"), async (req, res) => {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const body = req.body as AgentApiAssistantForwardAsOwnerBody;
-    const result = await assistantForwardAsOwnerService.forwardAsOwner({
-      io: req.app.get("io"),
-      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-      serverId: asServerId(req.serverId!),
-      agentId: req.actingAgentId!,
-      ownerUserId,
-      messages: body.messages,
-      to: body.to,
-      ...(body.note !== undefined ? { note: body.note } : {}),
-      requestId: body.requestId,
-      ...(body.dryRun ? { dryRun: true } : {}),
-    });
-    sendAgentApiResponse("assistantForwardAsOwner", res, result);
-  } catch (err: unknown) {
-    if (err instanceof assistantSendAsOwnerService.AssistantSendAsOwnerError) {
-      refuseServiceError(res, err);
-      return;
-    }
-    if (err instanceof ChannelConversionInProgressError) {
-      refuse(res, err.status, { code: err.code, error: "A source conversation is being converted right now. Retry the same request (same requestId) in a moment." });
-      return;
-    }
-    sendJsonServerError(req, res, {
-      error: "Failed to forward as the owner",
-      code: "agent_api_assistant_forward_as_owner_failed",
-      logPrefix: "[AgentAPI] Failed to forward as assistant owner",
-      err,
-    });
-  }
-});
-
-// The web forward picker's search, as the owner; `to` goes back into forwardAsOwner.
-registerAgentApiRoute("assistantSearchForwardTargets", ...agentApiRequestValidators("assistantSearchForwardTargets"), async (req, res) => {
-  try {
-    const ownerUserId = await requireAssistantOwner(req, res);
-    if (!ownerUserId) return;
-    const query = req.query as AgentApiAssistantSearchForwardTargetsQuery;
-    const found = await assistantForwardAsOwnerService.searchForwardTargetsForOwner({
-      serverId: asServerId(req.serverId!),
-      agentId: req.actingAgentId!,
-      ownerUserId,
-      q: query.q,
-      ...(query.limit ? { limit: Number(query.limit) } : {}),
-    });
-    sendAgentApiResponse("assistantSearchForwardTargets", res, found);
-  } catch (err: unknown) {
-    sendJsonServerError(req, res, {
-      error: "Failed to search forward targets",
-      code: "agent_api_assistant_forward_targets_failed",
-      logPrefix: "[AgentAPI] Failed to search forward targets for an assistant owner",
-      err,
-    });
-  }
-});
 
 registerAgentApiRoute("profileShow", async (req, res) => {
   try {
@@ -10463,19 +10252,12 @@ registerAgentApiRoute("profileUpdate", ...agentApiRequestValidators("profileUpda
       return;
     }
 
-    const checked = agentProfileUpdateFields(body, profileTarget?.description);
+    const checked = agentProfileUpdateFields(body, profileTarget?.description, profileTarget?.displayName);
     if (!checked.ok) {
       refuse(res, 400, checked.refusal);
       return;
     }
     const { fields } = checked;
-    // An assistant is always Ottie (the allowlist already refuses this route
-    // to it; this holds if that changes), and its avatar is reserved.
-    const profileRefusal = profileTarget ? assistantService.agentProfileWriteRefusal(profileTarget, fields) : null;
-    if (profileRefusal) {
-      refuse(res, profileRefusal.status, { code: profileRefusal.code, error: profileRefusal.error });
-      return;
-    }
 
     const updated = await agentService.updateAgent(agentId, fields);
     if (!updated) {
@@ -10521,11 +10303,6 @@ registerAgentApiRoute("profileAvatarUpdate", async (req, res) => {
       refuse(res, 403, APP_BOT_AVATAR_MANAGED_REFUSAL);
       return;
     }
-    // An assistant's avatar is always Ottie's (the allowlist refuses this route to it too).
-    if (agent.assistantOwnerUserId) {
-      refuse(res, 403, { code: assistantService.ASSISTANT_PROFILE_FIXED_CODE, error: assistantService.ASSISTANT_PROFILE_FIXED_ERROR });
-      return;
-    }
     const uploaded = await runSingleAvatarUpload(profileAvatarUpload, req);
     if (!uploaded) {
       refuse(res, 400, AVATAR_FILE_REQUIRED_REFUSAL);
@@ -10555,6 +10332,11 @@ registerAgentApiRoute("profileAvatarUpdate", async (req, res) => {
       refuse(res, 400, AVATAR_TOO_LARGE_REFUSAL);
       return;
     }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
+      return;
+    }
     if (err instanceof Error && err.message.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
       refuse(res, 400, AVATAR_BAD_FORMAT_REFUSAL);
       return;
@@ -10570,9 +10352,7 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
   try {
     const agentId = req.actingAgentId!;
     const serverId = req.serverId!;
-    // A personal assistant sees the one app it may use (the Reminder app) and nothing else.
-    const assistant = Boolean((await agentService.getAgent(agentId))?.assistantOwnerUserId);
-    const [allClients, overview, allMcpApps] = await Promise.all([
+    const [clients, overview, mcpApps] = await Promise.all([
       // What this agent can use: an App open to selected agents only, when it is on for it.
       oauthService.listAgentAvailableOAuthClients(serverId, { forAgentId: agentId }),
       oauthService.getAgentIntegrationsOverview(agentId),
@@ -10583,17 +10363,18 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
         return undefined;
       }),
     ]);
-    const reminderUuid = assistant ? await assistantAllowedOAuthClientUuid() : null;
-    const clients = assistant ? allClients.filter((client) => client.id === reminderUuid) : allClients;
-    const mcpApps = assistant ? undefined : allMcpApps;
-    const activeLogins = overview
-      .filter((item) => item.type === "active" && !item.revokedAt)
-      .filter((item) => !assistant || item.clientId === reminderUuid)
+    const activeOverview = overview
+      .filter((item) => item.type === "active" && !item.revokedAt);
+    // The origins each listed App's manifest may be derived from, read once for the list and the logins.
+    const manifestOrigins = await agentManifestOrigins(serverId, [
+      ...clients, ...activeOverview.map((item) => ({ id: item.clientId, returnUrl: item.clientReturnUrl })),
+    ]);
+    const activeLogins = activeOverview
       .map((item) => {
         const agentManifest = oauthService.resolveAgentManifest({
           agentManifestUrl: item.clientAgentManifestUrl,
           homepageUrl: item.clientHomepageUrl,
-          returnUrl: item.clientReturnUrl,
+          origins: manifestOrigins.get(item.clientId) ?? [],
         });
         return {
           id: item.id,
@@ -10625,9 +10406,12 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
     // App that happens to have that name. Left out for an ambiguous name, which
     // the CLI's and SDK's own name match has always taken as the first.
     const serviceQuery = (req.query as AgentApiRequestQueryByRoute["integrationList"]).service;
+    const extraReturnUrls = await listExtraReturnUrls(getDb(), services.map((client) => client.id));
     const resolvedService = serviceQuery ? await resolveAgentLoginClient(clients, serviceQuery) : null;
     sendAgentApiResponse("integrationList", res, {
-      services: await Promise.all(services.map((client) => serializeOAuthClientForAgentApi(client, serverId))),
+      services: await Promise.all(services.map((client) => serializeOAuthClientForAgentApi(
+        client, serverId, manifestOrigins, extraReturnUrls,
+      ))),
       activeLogins,
       ...(mcpApps ? { mcpApps } : {}),
       ...(resolvedService && (resolvedService.ok || resolvedService.status === 404)
@@ -10635,10 +10419,10 @@ registerAgentApiRoute("integrationList", ...agentApiRequestValidators("integrati
         : {}),
     });
     // Counts a `--service` name nothing here answers to (integration_service_requested). After the
-    // response, and never for an assistant, whose list is cut down to one app on purpose.
-    if (!assistant && typeof serviceQuery === "string" && resolvedService && !resolvedService.ok && resolvedService.status === 404) {
+    // response.
+    if (typeof serviceQuery === "string" && resolvedService && !resolvedService.ok && resolvedService.status === 404) {
       void recordUnresolvedServiceLookup(getProductEventSink(req.app), {
-        serverId, agentId, rawService: serviceQuery, clientKeyMatched: resolvedService.clientKeyMatched === true, mcpApps: allMcpApps,
+        serverId, agentId, rawService: serviceQuery, clientKeyMatched: resolvedService.clientKeyMatched === true, mcpApps,
       });
     }
   } catch (err) {
@@ -10668,12 +10452,13 @@ registerAgentApiRoute(
         query: normalizedQuery,
         limit,
       });
+      const manifestOrigins = await agentManifestOrigins(serverId, apps);
       sendAgentApiResponse("integrationMarketplaceSearch", res, {
         surface: "public_marketplace",
         metadataTrust: "untrusted_app_supplied",
         query: normalizedQuery,
         limit,
-        apps: await Promise.all(apps.map(serializeMarketplaceOAuthClientForAgentApi)),
+        apps: await Promise.all(apps.map((client) => serializeMarketplaceOAuthClientForAgentApi(client, manifestOrigins))),
       });
       recordRaftCliActivity(req, agentId, {
         command: "integration.marketplace",
@@ -10710,6 +10495,8 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
   const defaultScopesUsed = (
     req.body as AgentApiRequestBodyByRoute["integrationLogin"] | undefined
   )?.scopes == null;
+  /** The resolved App's client key, once requestAgentAccess is asked (its scope refusal names it). */
+  let loginClientKey: string | null = null;
   const closeTrace = (input: {
     outcome: "success" | "rejected" | "error";
     reason: string;
@@ -10750,12 +10537,6 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
     const clients = await oauthService.listAgentAvailableOAuthClients(serverId);
     phase = "service_resolve";
     const resolved = await resolveAgentLoginClient(clients, body.service);
-    // RFC 077: a personal assistant may log in to the Reminder app only.
-    if (agent.assistantOwnerUserId && !(resolved.ok && resolved.client.id === await assistantAllowedOAuthClientUuid())) {
-      closeTrace({ outcome: "rejected", reason: "assistant_integration_not_allowed", httpStatus: 403 });
-      refuse(res, 403, ASSISTANT_INTEGRATION_NOT_ALLOWED_BODY);
-      return;
-    }
     if (!resolved.ok) {
       if (resolved.status !== 404) {
         closeTrace({ outcome: "rejected", reason: "service_resolution_failed", httpStatus: resolved.status });
@@ -10832,6 +10613,17 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
           revision: mcpRow?.configVersion ?? 1,
           targetChannelId: resolvedMcpTarget.channelId,
         });
+        // A DM whose person answered "Not now" or "stop asking", or this Agent's request limit
+        // (#wg-apps-ux:#49 item 4): no card, one wording for all three, as a refused call gets.
+        if (card.held) {
+          reply(
+            "mcp_account_request_held",
+            409,
+            "INTEGRATION_MCP_REQUEST_HELD",
+            `${formatManagedMcpPromptName(mcpApp.name)} needs an account that wasn't shared with you, and no new request was sent. Don't ask for it again now; continue without it, and tell the person who asked that you can't use it here.`,
+          );
+          return;
+        }
         const asked = mcpApp.grant !== "granted" ? "grant you access to it" : "connect it";
         const whoPhrase = formatManagedMcpWhoCanConnect(mcpApp.membersCanConnect === true, "connect");
         const whoNote = mcpApp.grant !== "granted"
@@ -10876,7 +10668,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
         status: "install_required",
         nextAction: "install_from_marketplace",
         agentHandoffProtocol: marketplaceResolved.client.agentHandoffProtocol,
-        service: await serializeOAuthClientForAgentApi(marketplaceResolved.client, serverId),
+        service: await serializeOAuthClientForAgentApi(marketplaceResolved.client, serverId, await agentManifestOrigins(serverId, [marketplaceResolved.client])),
         scopes,
         installation: {
           serverSlug: server.slug,
@@ -10939,11 +10731,13 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
     const scopes = normalizeAgentLoginScopes(body.scopes, resolved.client);
     scopeCount = scopes.length;
     phase = "access_request";
+    loginClientKey = resolved.client.clientId;
     const requested = await oauthService.requestAgentAccess({
       clientId: resolved.client.id,
       serverSlug: server.slug,
       agentName: agent.name,
       scopes,
+      scopesDefaulted: defaultScopesUsed,
       initiatedByAgent: true,
       agentHandoffChallenge: resolved.client.agentHandoffProtocol === "v1" ? body.agentHandoffChallenge : undefined,
       resumeRequestId: resolved.client.agentHandoffProtocol === "v1" ? body.resumeRequestId : undefined,
@@ -10953,7 +10747,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
       const response: AgentApiResponseByRoute["integrationLogin"] = {
         status: "approval_required",
         agentHandoffProtocol: resolved.client.agentHandoffProtocol,
-        service: await serializeOAuthClientForAgentApi(resolved.client, serverId),
+        service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client])),
         scopes: requested.request.scopes ?? [],
         requestId: requested.request.id,
         approval: {
@@ -11019,7 +10813,7 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
     sendAgentApiResponse("integrationLogin", res, {
       status: responseStatus,
       agentHandoffProtocol: resolved.client.agentHandoffProtocol,
-      service: await serializeOAuthClientForAgentApi(resolved.client, serverId),
+      service: await serializeOAuthClientForAgentApi(resolved.client, serverId, await agentManifestOrigins(serverId, [resolved.client])),
       scopes: requested.request.scopes ?? [],
       requestId: requested.request.id,
     });
@@ -11045,6 +10839,16 @@ registerAgentApiRoute("integrationLogin", ...agentApiRequestValidators("integrat
     if (message === "Agent handoff request unavailable") {
       closeTrace({ outcome: "rejected", reason: "handoff_unavailable", httpStatus: 409 });
       refuse(res, 409, { code: "INTEGRATION_HANDOFF_REQUEST_UNAVAILABLE", error: "This Agent Login request is no longer available; start login again." });
+      return;
+    }
+    if (err instanceof oauthService.AgentLoginResourceScopeError) {
+      closeTrace({ outcome: "rejected", reason: "resource_scope", httpStatus: 400 });
+      refuse(res, 400, agentLoginResourceScopeRefusal(err.scopes));
+      return;
+    }
+    if (err instanceof oauthService.AgentScopeNotApprovedError && loginClientKey) {
+      closeTrace({ outcome: "rejected", reason: "app_update_not_approved", httpStatus: 403 });
+      refuse(res, 403, agentLoginAppUpdateNotApprovedRefusal(loginClientKey, err.unapprovedScopes));
       return;
     }
     const scopeRefusal = agentLoginScopeRefusal(message);
@@ -11313,7 +11117,7 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       refuse(res, 400, APP_CLIENT_KEY_REQUIRED_REFUSAL);
       return;
     }
-    const updatedFields = ["name", "description", "whenToUse", "category", "notificationCategories", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "returnUrl", "agentManifestUrl", "setupUrl", "setupDescription", "scopes", "agentTokenSigningAlg", "agentTokenType", "agentAccessDefault"]
+    const updatedFields = ["name", "description", "whenToUse", "category", "notificationCategories", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "returnUrl", "returnUrls", "agentManifestUrl", "setupUrl", "setupDescription", "scopes", "agentTokenSigningAlg", "agentTokenType", "agentAccessDefault"]
       .filter((field) => body[field as keyof typeof body] !== undefined);
     if (body.newClientKey !== undefined) updatedFields.push("clientKey");
     if (updatedFields.length === 0) {
@@ -11321,6 +11125,15 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       return;
     }
     const unsafeDemoUrlOverride = body.unsafeDemoUrlOverride === true;
+    // An agent's own update takes effect with no person in the loop, so on a
+    // deployed server it can't use the demo override: a localhost or
+    // private-address URL there comes from a person (the register card they
+    // approve, which shows the override, or the app's settings on the web).
+    // Development and test servers keep it for local demos.
+    if (unsafeDemoUrlOverride && process.env.NODE_ENV === "production") {
+      refuse(res, 403, APP_UNSAFE_DEMO_URL_OVERRIDE_REFUSAL);
+      return;
+    }
     const updated = await oauthService.updateOAuthClientForAgent({
       serverId,
       clientKey,
@@ -11343,6 +11156,11 @@ registerAgentApiRoute("integrationAppUpdate", ...agentApiRequestValidators("inte
       returnUrl: body.returnUrl === undefined
         ? undefined
         : actionCardsService.validateIntegrationUrl(body.returnUrl, "returnUrl", unsafeDemoUrlOverride),
+      // The whole list: each entry passes the same demo-host check as returnUrl; the service checks the rest
+      // (safe, distinct, at most 5) and stores each as the web edit does.
+      returnUrls: body.returnUrls === undefined
+        ? undefined
+        : body.returnUrls.map((url, index) => actionCardsService.validateIntegrationUrl(url, `returnUrls[${index}]`, unsafeDemoUrlOverride) ?? ""),
       agentManifestUrl: body.agentManifestUrl === undefined
         ? undefined
         : actionCardsService.validateIntegrationUrl(body.agentManifestUrl, "agentManifestUrl", unsafeDemoUrlOverride),
@@ -11467,6 +11285,7 @@ registerAgentApiRoute("integrationAppManage", ...agentApiRequestValidators("inte
     const client = resolved.value.client;
     let publishStatus: string | null | undefined;
     let logoUrl: string | null | undefined;
+    let monochromeIconUrl: string | null | undefined;
     let shareUrl: string | null | undefined;
     const shareLinkJson = (record: oauthService.OAuthClientShareLinkRecord) => ({
       ...record,
@@ -11561,6 +11380,19 @@ registerAgentApiRoute("integrationAppManage", ...agentApiRequestValidators("inte
       oauthService.deleteStaleIntegrationLogo(written.staleLogoStorageKey);
       for (const bot of written.bots) broadcastAgentUpdated(req, bot.serverId, bot.agentId);
       logoUrl = written.client.logoUrl;
+    } else if (body.action === "clear_monochrome_icon") {
+      const written = await oauthService.clearOAuthClientMonochromeIcon({
+        serverId,
+        clientId: client.id,
+        actorAgentId: agentId,
+      });
+      if (!written) {
+        refuse(res, 404, APP_NOT_FOUND_REFUSAL);
+        return;
+      }
+      // Committed: only now is the removed icon object unreferenced.
+      oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
+      monochromeIconUrl = written.client.monochromeIconUrl;
     } else {
       // The App's bots fall back to the generated avatar in the same
       // transaction, before the delete (the installation cascade unlinks them),
@@ -11581,8 +11413,10 @@ registerAgentApiRoute("integrationAppManage", ...agentApiRequestValidators("inte
         return;
       }
       oauthService.deleteStaleIntegrationLogo(written.staleLogoStorageKey);
+      oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
       for (const bot of written.bots) broadcastAgentUpdated(req, bot.serverId, bot.agentId);
       await announceRemovedAppBots(req, written.removedBots);
+      emitAgentsInvalidatedToJointRooms(req.app.get("io"), written.jointInvalidations);
       // The tasks its Bots had claimed are unclaimed now. Not awaited: one
       // read each, and it never throws.
       void broadcastTasksUpdated(req.app.get("io"), written.releasedTaskIds, "app bot uninstalled");
@@ -11595,6 +11429,7 @@ registerAgentApiRoute("integrationAppManage", ...agentApiRequestValidators("inte
       clientName: client.name,
       publishStatus,
       logoUrl,
+      ...(monochromeIconUrl !== undefined ? { monochromeIconUrl } : {}),
       shareUrl,
       link,
       links,
@@ -11689,13 +11524,92 @@ registerAgentApiRoute("integrationAppLogoUpdate", async (req, res) => {
       refuse(res, 400, APP_LOGO_TOO_LARGE_REFUSAL);
       return;
     }
-    if (err instanceof Error && err.message.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
+      return;
+    }
+    if (err instanceof Error && err.message.includes(APP_LOGO_BAD_FORMAT_MESSAGE)) {
       refuse(res, 400, APP_LOGO_BAD_FORMAT_REFUSAL);
       return;
     }
     sendJsonServerError(req, res, {
       error: "Failed to update integration app logo",
       logPrefix: "internal.agent-api.integrations-app-logo-update error:",
+      err,
+    });
+  }
+});
+// The App's monochrome rail icon (#proj-apps:#152), next to the logo upload:
+// the same multipart field and the same authority; it is no bot's avatar.
+registerAgentApiRoute("integrationAppMonochromeIconUpdate", async (req, res) => {
+  try {
+    const agentId = req.actingAgentId!;
+    const serverId = req.serverId!;
+    const uploaded = await runSingleAvatarUpload(integrationLogoUpload, req);
+    const clientKey = optionalIntegrationString(req.body?.clientKey);
+    if (!clientKey) {
+      refuse(res, 400, APP_CLIENT_KEY_REQUIRED_REFUSAL);
+      return;
+    }
+    if (!uploaded) {
+      refuse(res, 400, MONOCHROME_ICON_FILE_REQUIRED_REFUSAL);
+      return;
+    }
+    const resolved = await oauthService.resolveOAuthClientForAgentMutation({
+      serverId,
+      clientKey,
+      actorAgentId: agentId,
+    });
+    if (resolved.status === "not_found") {
+      refuse(res, 404, APP_NOT_FOUND_REFUSAL);
+      return;
+    }
+    if (resolved.status === "owner_required") {
+      refuse(res, 403, appManageAuthorityRefusal("update its monochrome icon"));
+      return;
+    }
+    const written = await oauthService.updateOAuthClientMonochromeIcon({
+      serverId,
+      clientId: resolved.value.client.id,
+      fileBuffer: uploaded.buffer,
+      actorAgentId: agentId,
+    });
+    if (!written?.client.monochromeIconUrl) {
+      refuse(res, 404, APP_NOT_FOUND_REFUSAL);
+      return;
+    }
+    // Committed: only now is the replaced icon object unreferenced.
+    oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
+    const updated = written.client;
+    sendAgentApiResponse("integrationAppMonochromeIconUpdate", res, {
+      clientId: updated.id,
+      clientKey: updated.clientId,
+      clientName: updated.name,
+      monochromeIconUrl: updated.monochromeIconUrl!,
+    });
+    recordRaftCliActivity(req, agentId, {
+      command: "integration.app.logo.update-monochrome",
+      summary: `Updated integration app monochrome icon for ${updated.clientId}`,
+      correlationId: updated.id,
+    });
+  } catch (err) {
+    if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+      refuse(res, 400, APP_LOGO_TOO_LARGE_REFUSAL);
+      return;
+    }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
+      return;
+    }
+    if (err instanceof Error && err.message.includes(APP_LOGO_BAD_FORMAT_MESSAGE)) {
+      refuse(res, 400, MONOCHROME_ICON_BAD_FORMAT_REFUSAL);
+      return;
+    }
+    sendJsonServerError(req, res, {
+      error: "Failed to update integration app monochrome icon",
+      logPrefix: "internal.agent-api.integrations-app-monochrome-icon-update error:",
       err,
     });
   }
@@ -11960,7 +11874,7 @@ registerAgentApiRoute("taskList", async (req, res) => {
       return;
     }
 
-    const tasks = await taskService.listTasks(ctx.storageChannelId, statusFilter);
+    const tasks = await taskService.listTasks(ctx.storageChannelId, statusFilter, { agentAccountMarks: true });
     sendAgentApiResponse("taskList", res, {
       tasks: taskService.projectTasksToChannel(markPendingTaskConversations(tasks), ctx.localChannel),
       scope: "channel",
@@ -12018,10 +11932,16 @@ async function resolveTaskCreateAssignee(
   // already read, and they are materially better diagnostics for an agent.
   const handle = assigneeRef.slice(1).trim();
 
-  const [humanId, targetAgentId] = await Promise.all([
+  const [namedHumanId, targetAgentId] = await Promise.all([
     channelService.resolveUserByName(serverId, handle),
     channelService.resolveAgentByName(serverId, handle, {}),
   ]);
+  // A task is not handed at creation to an account that is gone: a retired
+  // person keeps their server membership, so the name still resolves, and is
+  // answered exactly as a name nobody has (isLiveUser: one primary-key read,
+  // only when the name is a person's). A deleted agent does not resolve
+  // (resolveAgentByName), and this server is not closed: its agent is asking.
+  const humanId = namedHumanId && await isLiveUser(namedHumanId) ? namedHumanId : null;
 
   if (humanId && targetAgentId) {
     refuse(res, 409, {
@@ -12429,6 +12349,8 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
         messageIds: message_ids,
         selfHandle: ctx.agent.name,
         alsoHadTaskNumbers: hasTaskNumbers,
+        messageFrames: requestMessageFrames(req),
+        columnZero: requestColumnZero(req),
       });
       traceTaskClaimFinished({
         outcome: "rejected",
@@ -12436,7 +12358,9 @@ registerAgentApiRoute("taskClaim", ...agentApiRequestValidators("taskClaim"), as
         claim_mode: claimMode,
         input_count: inputCount,
       });
-      res.status(useCreate.status).json(useCreate.body);
+      // A CLI that declared column-zero@1 prints the next step: the sentence and the commands go out in two parts.
+      if (useCreate.parts) refuse(res, useCreate.status, useCreate.parts);
+      else res.status(useCreate.status).json(useCreate.body);
       return;
     }
 
@@ -12651,7 +12575,7 @@ registerAgentApiRoute("taskUnclaim", ...agentApiRequestValidators("taskUnclaim")
       ctx.surface,
       await withTaskConversationEnsured(result, { initiatingServerId: ctx.localChannel.serverId }),
     );
-    const content = `🔓 ${ctx.agent.displayName || ctx.agent.name || "An agent"} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`;
+    const content = systemText`🔓 ${ctx.agent.displayName || ctx.agent.name || "An agent"} released #${task.taskNumber} "${quoted("title", messageService.summarizeForSystemMessage(task.title))}"`;
     void (async () => {
       try {
         const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
@@ -12880,7 +12804,7 @@ registerAgentApiRoute("taskAssign", ...agentApiRequestValidators("taskAssign"), 
             taskId: task.id,
             localChannel: ctx.localChannel,
             actor,
-            content: notice.content,
+            content: notice,
             attention: notice.attention,
             previousAttention: notice.previousAttention,
             follower: notice.follower,
@@ -13221,7 +13145,7 @@ registerAgentApiRoute("taskDelete", ...agentApiRequestValidators("taskDelete"), 
       const actor = await agentService.getAgent(agentId);
       const actorName = actor?.displayName || actor?.name || "An agent";
       messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, ctx.channelId,
-        `🗑 ${actorName} deleted #${task_number} "${messageService.summarizeForSystemMessage(title)}"`, {
+        systemText`🗑 ${actorName} deleted #${task_number} "${quoted("title", messageService.summarizeForSystemMessage(title))}"`, {
           inboxFactPolicy: {
             mode: "skip",
             producer: "task.deleted_summary",
@@ -13284,8 +13208,12 @@ registerAgentApiRoute("taskConvert", ...agentApiRequestValidators("taskConvert")
       channel,
       messageId: message_id,
       selfHandle: ctx.agent.name,
+      messageFrames: requestMessageFrames(req),
+      columnZero: requestColumnZero(req),
     });
-    res.status(useCreate.status).json(useCreate.body);
+    // A CLI that declared column-zero@1 prints the next step: the sentence and the commands go out in two parts.
+    if (useCreate.parts) refuse(res, useCreate.status, useCreate.parts);
+    else res.status(useCreate.status).json(useCreate.body);
   } catch (err) {
     if (respondToTaskWriteError(err, res)) return;
     sendJsonServerError(req, res, {
@@ -13367,7 +13295,7 @@ registerAgentApiRoute("taskAmend", ...agentApiRequestValidators("taskAmend"), as
     );
 
     // The same line in the task's discussion as an edit on the web (parity
-    // with PATCH /api/tasks/:taskId): "✏️ Cody changed the title of #7 …". It
+    // with PATCH /api/tasks/:taskId): "✏️ Cody renamed #7 to …". It
     // notifies nobody. Without a conversation (the task's channel is gone) it
     // goes to the host message's thread, as the status line does.
     if (hasDiscussion) {
@@ -13376,7 +13304,7 @@ registerAgentApiRoute("taskAmend", ...agentApiRequestValidators("taskAmend"), as
           const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
           if (!agentOrchestrator) return;
           const noticeActor = { type: "agent" as const, id: agentId };
-          const content = await buildTaskAmendNotice({
+          const notice = await buildTaskAmendNotice({
             actor: noticeActor,
             taskNumber: result.row.taskNumber,
             title: result.row.title,
@@ -13385,12 +13313,13 @@ registerAgentApiRoute("taskAmend", ...agentApiRequestValidators("taskAmend"), as
               description: result.event.payload.changes.description !== undefined,
             },
           });
-          if (!content) return;
+          if (!notice) return;
           await postTaskConversationNotice(io, agentOrchestrator, {
             taskId: task.id,
             localChannel: ctx.localChannel,
             actor: noticeActor,
-            content,
+            content: notice.content,
+            actionMetadata: notice.actionMetadata,
           });
         } catch (err) {
           console.error("agent task amend: failed to post lifecycle system message:", err);
@@ -13453,7 +13382,7 @@ registerAgentApiRoute("taskHistory", ...agentApiRequestValidators("taskHistory")
       refuseTaskNotFound(res, channel, task_number);
       return;
     }
-    const history = await taskService.listTaskHistory(task.id);
+    const history = await taskService.listTaskHistory(task.id, { agentAccountMarks: true });
     if (typeof history === "string") {
       refuse(res, 409, history === "task not found"
         ? taskNotFoundRefusal(channel, task_number)
@@ -13637,14 +13566,24 @@ async function agentTaskConversationFollow(conversationChannelId: string, agentI
   return { following: true, reason: row.reason ?? null };
 }
 
-async function agentApiMessageSenderName(message: { senderType: string; senderId: string; messageType?: string | null }): Promise<string | null> {
-  if (message.messageType === "system") return "system";
-  if (message.senderType === "agent") return (await agentService.getAgent(message.senderId))?.name ?? null;
-  if (message.senderType === "user") {
-    const [user] = await getDb().select({ name: users.name }).from(users).where(eq(users.id, message.senderId)).limit(1);
-    return user?.name ?? null;
+/**
+ * A message's sender by name, with the name's mark: `senderNoCurrentHandle: true` unless the account was found live.
+ * The name is what this path sent before the mark existed, so a client from before the mark prints what it always
+ * did: no name for an agent that is deleted, of a closed server or has no row (such a client reads `<unknown>`, never the old handle,
+ * which another agent may hold now); `users.name` for a person, retired or not. Raft itself is never marked.
+ */
+export async function agentApiMessageSenderName(message: { senderType: string; senderId: string; messageType?: string | null }): Promise<{ senderName: string | null; senderNoCurrentHandle?: true }> {
+  if (message.messageType === "system") return { senderName: "system" };
+  if (message.senderType === "agent") {
+    const [agent] = await getDb().select({ name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+      .innerJoin(servers, eq(servers.id, agents.serverId)).where(eq(agents.id, message.senderId)).limit(1);
+    return isLiveAgentRow(agent) ? { senderName: agent!.name } : { senderName: null, senderNoCurrentHandle: true };
   }
-  return null;
+  if (message.senderType === "user") {
+    const [user] = await getDb().select({ name: users.name, retiredAt: users.retiredAt }).from(users).where(eq(users.id, message.senderId)).limit(1);
+    return { senderName: user?.name ?? null, ...(!isLiveUserRow(user) && { senderNoCurrentHandle: true as const }) };
+  }
+  return { senderName: null };
 }
 
 /**
@@ -13675,15 +13614,19 @@ async function agentApiTaskResultTo(
   return requester ? { target: agentTaskThreadTarget(channel, task.sourceMessageId), requester } : null;
 }
 
-/** The handle of a source message's writer, or null when the writer is gone (a deleted agent, a retired user): an @ to them reaches no one. */
+/**
+ * The handle of a source message's writer, or null when the writer is not a live account (isLiveAgentRow, isLiveUserRow:
+ * a deleted agent, an agent of a closed server, a retired user): an @ to them reaches no one.
+ */
 async function agentApiTaskRequesterName(message: { senderType: string; senderId: string }): Promise<string | null> {
   if (message.senderType === "agent") {
-    const agent = await agentService.getAgent(message.senderId);
-    return agent && !agent.deletedAt ? agent.name : null;
+    const [agent] = await getDb().select({ name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+      .innerJoin(servers, eq(servers.id, agents.serverId)).where(eq(agents.id, message.senderId)).limit(1);
+    return isLiveAgentRow(agent) ? agent!.name : null;
   }
   if (message.senderType === "user") {
     const [user] = await getDb().select({ name: users.name, retiredAt: users.retiredAt }).from(users).where(eq(users.id, message.senderId)).limit(1);
-    return user && !user.retiredAt ? user.name : null;
+    return isLiveUserRow(user) ? user!.name : null;
   }
   return null;
 }
@@ -13699,7 +13642,7 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
     const { ctx, task, taskRef } = address;
     const limit = Math.min(Math.max(Number(query.limit) || 5, 1), 20);
 
-    const [listed] = (await taskService.listTasks(ctx.storageChannelId)).filter((t) => t.taskNumber === task.taskNumber);
+    const [listed] = (await taskService.listTasks(ctx.storageChannelId, undefined, { agentAccountMarks: true })).filter((t) => t.taskNumber === task.taskNumber);
     const dto = listed
       ? taskService.projectTaskToChannel(markPendingTaskConversations([listed])[0]!, ctx.localChannel)
       : { taskNumber: task.taskNumber, status: task.status, title: task.title, description: task.description };
@@ -13721,7 +13664,7 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
       const projected = projection
         ? await messageService.projectJointMessagesToLocalChannel(raw, projection.localThreadChannelId, serverId)
         : raw;
-      const page = paginateHistoryProbe(projected, limit, "latest");
+      const page = paginateHistoryProbe(await projectAgentQuoteBodies(projected, { serverId, agentId, storageChannelId: storageId, historyCutoff: historyWindow.cutoff }), limit, "latest");
       hasOlder = page.hasOlder;
       historyLimited = historyWindow.cutoff !== undefined && !hasOlder
         && await messageService.hasOlderMessages(storageId, historyWindow.cutoff);
@@ -13730,8 +13673,9 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
         serverId,
       );
       const recentForNames = await messageCardForNames(page.messages);
+      const recentSystemParts = await agentSystemPartsFields(page.messages, serverId);
       const forwardedResolve = hasForwardedResolveCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
-      recent = (await withAgentMessageReactions(await withAgentTaskAssigneeMarks(page.messages))).map((message, index) => toAgentApiMessageEnvelope(
+      recent = (await withAgentMessageReactions(await withAgentAccountMarks(page.messages))).map((message, index) => toAgentApiMessageEnvelope(
         message,
         messageService.appendAgentFacingForwardedSnapshot(
           renderAgentCommentScopedContent(rendered[index] ?? "", message.commentRef),
@@ -13740,6 +13684,7 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
         ),
         agentId,
         recentForNames,
+        recentSystemParts[index],
       ));
     }
 
@@ -13758,10 +13703,10 @@ registerAgentApiRoute("taskView", ...agentApiRequestValidators("taskView"), asyn
         sourceMessage = {
           id: source.id,
           target: query.channel,
-          senderName: await agentApiMessageSenderName(source),
+          ...(await agentApiMessageSenderName(source)),
           content: sourceBehindWindow
             ? ""
-            : (await agentPermalinkRenderService.renderAgentReadablePermalinksInTexts([source.content], serverId))[0] ?? source.content,
+            : (await agentPermalinkRenderService.renderAgentReadablePermalinksInTexts([projectInlineQuoteContent(source.content)], serverId))[0] ?? projectInlineQuoteContent(source.content),
           ...(sourceBehindWindow && { historyLimitMessage: agentHistoryLimitedRefusal(historyWindow).error }),
           createdAt: source.createdAt instanceof Date ? source.createdAt.toISOString() : String(source.createdAt),
         };
@@ -13853,6 +13798,26 @@ registerAgentApiRoute("taskReply", (req, res) => handleAgentApiMessageSend(req, 
  * the first reply to a task from before task v2.
  * Post authority = the task channel's (same as a thread's parent channel).
  */
+/**
+ * `notFollowingWriters` for a task reply (services/taskReplyNotFollowingWriters.ts),
+ * with its count on the request span; null when not computed or on failure
+ * (logged: the reply was sent and still answers as sent).
+ */
+async function taskReplyNotFollowingWriters(
+  res: Response,
+  input: Parameters<typeof listNotFollowingTaskWriters>[0],
+): Promise<NotFollowingWriter[] | null> {
+  if (!Number.isFinite(input.replySeq)) return null;
+  try {
+    const writers = await listNotFollowingTaskWriters(input);
+    if (writers) setRequestTraceTaskReplyNotFollowingWriters(res, writers.length);
+    return writers;
+  } catch (err) {
+    console.error("[AgentApi] task reply notFollowingWriters failed; omitted", serializeErrorForLog(err));
+    return null;
+  }
+}
+
 async function resolveAgentApiTaskReplyTarget(
   req: Request,
   res: Response,
@@ -13862,6 +13827,11 @@ async function resolveAgentApiTaskReplyTarget(
   const address = await resolveAgentApiTaskConversationAddress(req, res, channel, taskNumber, "reply");
   if (!address) return null;
   const agentId = req.actingAgentId!;
+  // A task in a DM whose person's account is gone: the reply would reach no one, as a message there (unwritableTargetRefusal).
+  if (address.ctx.channelType === "dm" && await conversationPersonAccountGone(address.ctx.channelId)) {
+    refuse(res, 403, DM_PERSON_ACCOUNT_GONE_REFUSAL);
+    return null;
+  }
   if (!await channelService.canAgentPostToChannel(address.ctx.channelId, agentId)) {
     refuse(res, 403, {
       code: "channel_membership_required",
@@ -14013,6 +13983,10 @@ registerAgentApiRoute(
     try {
       const body = req.body as AgentApiRequestBodyByRoute["taskIdleNudge"];
       const result = await computeIdleTaskReminder({
+        // The notice is the answer to this request, which the agent's
+        // Computer makes itself and delivers as it is: written in the
+        // writing that Computer declared on it.
+        messageFrames: requestMessageFrames(req),
         serverId: req.serverId!,
         agentId: req.actingAgentId!,
         freshSession: body.freshSession,
@@ -14539,6 +14513,8 @@ function actionPrepareResponseBody(card: actionCardsService.PreparedActionCard):
     ...(card.preparedRequest ? { preparedRequest: card.preparedRequest } : {}),
     // Posted in a shared channel or a thread of one: who can use the card.
     ...(card.notice ? { notice: card.notice } : {}),
+    // A batch migration card: its batch, the hash a person confirms, its expiry and the checks at prepare.
+    ...(card.migrationBatch ? { migrationBatch: card.migrationBatch } : {}),
   };
 }
 
@@ -14569,7 +14545,7 @@ mountAgentApiRoute("actionPrepare", [...agentApiRequestValidators("actionPrepare
 
     const target = body.target.trim();
     const resolved = await resolveWritableAgentTarget(serverId, agentId, target);
-    if (resolved === "forbidden" || resolved === "peer-not-found" || resolved === "self-dm") {
+    if (resolved === "forbidden" || resolved === "peer-not-found" || resolved === "self-dm" || resolved === "person-account-gone") {
       const { status, refusal } = unwritableTargetRefusal(resolved, target);
       refuse(res, status, refusal);
       return;
@@ -14592,6 +14568,7 @@ mountAgentApiRoute("actionPrepare", [...agentApiRequestValidators("actionPrepare
         action: body.action,
         agentAuthored: true,
         io: io ?? null,
+        orchestrator: (req.app.get("agentOrchestrator") ?? null) as Parameters<typeof actionCardsService.prepareActionCard>[0]["orchestrator"],
         ...(idempotency && {
           beforeCommit: (executor, result) => idempotentAgentApiService.recordAgentApiIdempotentResponse(executor, idempotency, {
             status: result.existing ? 200 : 201,
@@ -14649,6 +14626,40 @@ function sendActionCardError(res: Response, err: actionCardsService.ActionCardEr
   });
 }
 
+// The agent that proposed an external agent (agent:create_external) claims its
+// login, once (externalAgentCardService.claimExternalAgentLogin). The answer
+// is the only place the raw key goes (Tenny's notes on #18640): no-store, and
+// the activity record, traces and logs carry ids only. Refusals are
+// EXTERNAL_AGENT_LOGIN_CLAIM_REFUSALS.
+mountAgentApiRoute("actionClaimExternalAgentLogin", [...agentApiRequestValidators("actionClaimExternalAgentLogin"), validateAgentApiResponseMiddleware("actionClaimExternalAgentLogin"), async (req, res) => {
+  const agentId = req.actingAgentId!;
+  const { messageId } = req.params as AgentApiRequestParamsByRoute["actionClaimExternalAgentLogin"];
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const { claimExternalAgentLogin } = await import("../services/externalAgentCardService");
+    const claimed = await claimExternalAgentLogin({
+      serverId: req.serverId!,
+      agentId,
+      cardRef: messageId,
+      io: (req.app.get("io") ?? null) as Parameters<typeof claimExternalAgentLogin>[0]["io"],
+    });
+    res.status(201);
+    sendAgentApiResponse("actionClaimExternalAgentLogin", res, { ...claimed });
+    recordRaftCliActivity(req, agentId, {
+      command: "agent.login.claim",
+      summary: `Claimed the login of @${claimed.agentName}`,
+      target: claimed.agentId,
+      correlationId: claimed.agentId,
+    });
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to claim the external agent's login", logPrefix: "internal.agent-api.action-claim-external-agent-login error:", err });
+  }
+}]);
+
 // A question card's agent takes it back while nobody answered it (question-card spec §4.4).
 mountAgentApiRoute("actionWithdraw", [...agentApiRequestValidators("actionWithdraw"), validateAgentApiResponseMiddleware("actionWithdraw"), async (req, res) => {
   const agentId = req.actingAgentId!;
@@ -14670,7 +14681,9 @@ mountAgentApiRoute("actionWithdraw", [...agentApiRequestValidators("actionWithdr
     });
     recordRaftCliActivity(req, agentId, {
       command: "action.withdraw",
-      summary: out.alreadyWithdrawn ? "Question card already withdrawn" : out.metadata.handledBy ? "Withdrew question card as handled by a message" : "Withdrew question card",
+      summary: out.metadata.action?.type !== "question:ask"
+        ? (out.alreadyWithdrawn ? "Action card already withdrawn" : "Withdrew action card")
+        : out.alreadyWithdrawn ? "Question card already withdrawn" : out.metadata.handledBy ? "Withdrew question card as handled by a message" : "Withdrew question card",
       target: out.messageId,
       correlationId: out.messageId,
     });
@@ -14776,3 +14789,59 @@ registerAgentApiRoute("raftbenchFindings", validateAgentApiResponseMiddleware("r
   try { sendAgentApiResponse("raftbenchFindings", res, await readFindings(req.serverId!, req.actingAgentId!, parsed.data)); }
   catch (error) { sendRaftbenchError(error, res, RAFTBENCH_FINDINGS_UNAVAILABLE); }
 });
+
+// #wg-rbac:#142: another agent's state history (state and time only), for a
+// reader agent whose OWN server role is admin (`editAgents`), never its
+// creator's role (services/agentStateHistoryService.ts).
+// The reader's own budget (10 reads per 10 minutes, all targets) is counted
+// first and always enforced, then the window (at most 24 hours), then the
+// reader's role and the target. A member reader, an unknown agent or one on
+// another server are the same 404. Read-only: it starts, wakes or restarts nothing.
+registerAgentApiRoute(
+  "agentStateHistory",
+  ...agentApiRequestValidators("agentStateHistory"),
+  validateAgentApiResponseMiddleware("agentStateHistory"),
+  async (req, res) => {
+    try {
+      const readerAgentId = req.actingAgentId!;
+      const serverId = req.serverId!;
+      const admission = await admitAgentStateHistoryRead(readerAgentId);
+      if (!admission.admitted) {
+        const { retryAfterSeconds } = admission;
+        setRequestTraceRateLimiter(res, "agent-api-state-history-reader");
+        res.setHeader("Cache-Control", "private, no-store");
+        refuse(res, 429, {
+          code: AGENT_API_RATE_LIMITED_CODE,
+          error: `This agent read other agents' state history too often: the limit is ${AGENT_STATE_HISTORY_READS_PER_WINDOW} reads every ${AGENT_STATE_HISTORY_RATE_WINDOW_SECONDS / 60} minutes. Retry in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}.`,
+          retryAfterSeconds,
+          details: { operation: "agentStateHistory", limit: AGENT_STATE_HISTORY_READS_PER_WINDOW, windowSeconds: AGENT_STATE_HISTORY_RATE_WINDOW_SECONDS, retryAfterSeconds },
+        });
+        return;
+      }
+      const params = req.params as AgentApiRequestParamsByRoute["agentStateHistory"];
+      const query = req.query as AgentApiRequestQueryByRoute["agentStateHistory"];
+      const window = resolveAgentStateHistoryWindow({ from: query.from, to: query.to }, new Date());
+      if (!window.ok) {
+        refuse(res, 400, { code: AGENT_STATE_HISTORY_WINDOW_INVALID_CODE, error: `${window.error} Nothing was read.` });
+        return;
+      }
+      const name = params.name.startsWith("@") ? params.name.slice(1) : params.name;
+      const result = await readAgentStateHistory({ serverId, readerAgentId, targetName: name, from: window.from, to: window.to });
+      if (result.kind === "not_found") {
+        refuse(res, 404, {
+          code: AGENT_STATE_HISTORY_NOT_FOUND_CODE,
+          error: "Not found, or you don't have access: no agent on this server by that name whose state history you may read. Agents with the admin role on this server can read other agents' state history.",
+        });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      sendAgentApiResponse("agentStateHistory", res, result.body);
+    } catch (err) {
+      sendJsonServerError(req, res, {
+        error: "Failed to read the agent's state history",
+        logPrefix: "internal.agent-api.agent-state-history error:",
+        err,
+      });
+    }
+  },
+);

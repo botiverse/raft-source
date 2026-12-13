@@ -54,8 +54,9 @@ import { placeAgentOnMachine } from "../test/agentMachineFixture";
 import { createMessage } from "../services/messageService";
 import { addAgent, addHuman, createChannel, findOrCreateAgentDM, findOrCreateDM } from "../services/channelService";
 import { issueAgentBootstrapToken, mintAgentCredential, recordAgentCredentialUse, revokeAgentCredential } from "../services/agentCredentialService";
-import { MAX_PROFILE_AVATAR_BYTES, PROFILE_AVATAR_TOO_LARGE_MESSAGE } from "../services/avatarService";
+import { MAX_PROFILE_AVATAR_BYTES, PROFILE_AVATAR_BAD_FORMAT_MESSAGE, PROFILE_AVATAR_TOO_LARGE_MESSAGE } from "../services/avatarService";
 import sharp from "sharp";
+import { gzipSync } from "node:zlib";
 import {
   __setCdnStorageForTests,
   __setStorageForTests,
@@ -1014,6 +1015,42 @@ test("POST /api/agents/:id/avatar rejects oversized avatars with a clear limit e
     assert.equal(body.maxBytes, MAX_PROFILE_AVATAR_BYTES);
 });
 
+test("#proj-apps:#152: agent, server and person avatar uploads refuse SVG and gzip, read from the bytes", async ({ app }) => {
+    const owner = await seedUser("avatar-svg-owner@slock.test", "avatar-svg-owner");
+    const server = await createServer("Avatar SVG Server", "avatar-svg-server", owner.id);
+    const agent = await createAgent(server.id, "avatar-svg-agent", { runtime: "codex" });
+    const ownerToken = await tokenForHuman(owner.email);
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>';
+    const routes = [
+      `/api/agents/${agent.id}/avatar`,
+      `/api/servers/${server.id}/avatar`,
+      "/api/auth/me/avatar",
+    ];
+    for (const route of routes) {
+      for (const [label, bytes, type] of [
+        ["SVG declared as PNG", Buffer.from(svg), "image/png"],
+        ["gzip declared as PNG", gzipSync(Buffer.from(svg)), "image/png"],
+      ] as const) {
+        const formData = new FormData();
+        formData.set("avatar", new Blob([new Uint8Array(bytes)], { type }), "avatar.png");
+        const res = await fetch(`${app.baseUrl}${route}`, { method: "POST", headers: authHeaders(ownerToken, server.id), body: formData });
+        assert.equal(res.status, 400, `${route} ${label}: ${await res.clone().text()}`);
+        const body = await res.json() as { error: string; errorCode: string };
+        assert.equal(body.errorCode, "PROFILE_AVATAR_BAD_FORMAT", `${route} ${label}`);
+        assert.equal(body.error, PROFILE_AVATAR_BAD_FORMAT_MESSAGE, `${route} ${label}`);
+      }
+    }
+    const [stored] = await getDb().select({ avatarUrl: agents.avatarUrl }).from(agents).where(eq(agents.id, agent.id));
+    assert.doesNotMatch(stored?.avatarUrl ?? "", /\/avatars\//, "no refused upload was stored");
+
+    // A raster avatar still uploads.
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: "#123456" } }).png().toBuffer();
+    const formData = new FormData();
+    formData.set("avatar", new Blob([new Uint8Array(png)], { type: "image/png" }), "avatar.png");
+    const ok = await fetch(`${app.baseUrl}/api/agents/${agent.id}/avatar`, { method: "POST", headers: authHeaders(ownerToken, server.id), body: formData });
+    assert.equal(ok.status, 200, await ok.clone().text());
+});
+
 test("an agent profile edit tells the server's other open clients to re-read the agent", async ({ app }) => {
     const owner = await seedUser("agent-updated-push-owner@slock.test", "agent-updated-push-owner");
     const server = await createServer("Agent Updated Push Server", "agent-updated-push-server", owner.id);
@@ -1706,6 +1743,19 @@ test("POST /api/agents/:id/migrate gives a draining source the wait's prep windo
     const whileDraining = await ownerStatus(draining.row.agentId);
     assert.deepEqual(whileDraining.sourceDrain, { until: drainRecord.drainUntil, waitingFor: "turn", reportedAt: drainRecord.reportedAt });
     assert.equal(whileDraining.sourceBuildProgress, null);
+    // PLAN-twopass PR 6: `precopyCopyingAhead` while a begun pass 1 runs (the
+    // web's "copying ahead" line), false before begin, after its end and for
+    // a single-pass move.
+    const copyingAhead = async (agentId: string) => ((await ownerStatus(agentId)) as { precopyCopyingAhead?: boolean }).precopyCopyingAhead;
+    assert.equal(await copyingAhead(plain.row.agentId), false);
+    const precopyNow = new Date();
+    await db.update(agentMigrations).set({ precopyDeadlineAt: new Date(precopyNow.getTime() + 60 * 60 * 1000) }).where(eq(agentMigrations.id, draining.row.id));
+    assert.equal(await copyingAhead(draining.row.agentId), false, "offered, not begun");
+    await db.update(agentMigrations).set({ precopyStartedAt: precopyNow }).where(eq(agentMigrations.id, draining.row.id));
+    assert.equal(await copyingAhead(draining.row.agentId), true, "pass 1 runs");
+    await db.update(agentMigrations).set({ precopyEndedAt: new Date() }).where(eq(agentMigrations.id, draining.row.id));
+    assert.equal(await copyingAhead(draining.row.agentId), false, "pass 1 ended");
+    await db.update(agentMigrations).set({ precopyDeadlineAt: null, precopyStartedAt: null, precopyEndedAt: null }).where(eq(agentMigrations.id, draining.row.id));
     await db.update(agentMigrations).set({ sourceQuiescedAt: new Date() }).where(eq(agentMigrations.id, draining.row.id));
     assert.equal((await ownerStatus(draining.row.agentId)).sourceDrainUntil, null, "no wait once the source quiesced");
     assert.equal((await ownerStatus(draining.row.agentId)).sourceDrain, null, "no drain once the source quiesced");
@@ -2056,10 +2106,13 @@ test("v2 edit for an old client: stored limits stay visible and survive, a provi
     });
     for (const agent of [withLimits, preset]) await placeAgentOnMachine(agent.id, machine.id);
     const limitRule = async (agentId: string) => {
-      const res = await fetch(`${app.baseUrl}/api/agents/${agentId}/runtime-form`, { headers: authHeaders(token, server.id) });
+      const res = await fetch(`${app.baseUrl}/api/agents/${agentId}/runtime-form?clientCapabilities=runtime_form.v3`, { headers: authHeaders(token, server.id) });
       assert.equal(res.status, 200, await res.clone().text());
-      const body = await res.json() as { values: Record<string, unknown>; uiSchema: { visibility: Array<{ pointer: string; when: { in: string[] } }> } };
-      return { values: body.values, in: body.uiSchema.visibility.find((rule) => rule.pointer === "/contextWindow")?.when.in ?? [] };
+      const body = await res.json() as {
+        values: Record<string, unknown>;
+        uiSchema: { rules: Array<{ scope: string; condition?: { schema?: { enum?: string[] } } }> };
+      };
+      return { values: body.values, in: body.uiSchema.rules.find((rule) => rule.scope === "#/properties/contextWindow")?.condition?.schema?.enum ?? [] };
     };
     const stored = await limitRule(withLimits.id);
     assert.ok(stored.in.includes("openrouter"), "a stored limit keeps its field visible");
@@ -2217,6 +2270,7 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       [offlineTargetMachine.id, resumableTransport],
     ]);
     const runtimeDetections = new Map<string, { status: "pending" | "complete" | "incomplete"; reason?: "deadline" | "child_failed" | "cancelled"; unfinishedRuntimes?: string[]; updatedAtMs: number }>();
+    const diskStatuses = new Map<string, { availableBytes: number; totalBytes: number }>();
     const offlineMachineIds = new Set<string>();
     let provisionerFails = true;
     let provisionerCalls = 0;
@@ -2230,6 +2284,8 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
       },
       // task #1268: the target's runtime detection state (pending / incomplete) gates the migration.
       getMachineRuntimeDetection: async (machineId: string) => runtimeDetections.get(machineId) ?? null,
+      // #wg-agent-migration:#30: a target without room for the workspace plus headroom is refused.
+      getMachineDiskStatus: async (machineId: string) => diskStatuses.get(machineId) ?? null,
       preflightAgentMigrationTargetWorkspace: async () => {
         removedWorkspacePreflightCalls += 1;
         throw new Error("removed target workspace preflight must not be called");
@@ -2393,6 +2449,32 @@ test("POST /api/agents/:id/migrate starts owner migration without target workspa
     assert.notEqual(targetProbed.status, 409, "an incomplete round that did probe codex, and a pending source, do not gate");
     runtimeDetections.clear();
     await assertNoMigrationSideEffects("target runtime detection pending");
+
+    // #wg-agent-migration:#30: 1.8 GiB free of 228 GiB (the Amidadada move) is
+    // under the headroom alone; no disk report, or enough room, is not refused.
+    const gib = 1024 ** 3;
+    diskStatuses.set(targetMachine.id, { availableBytes: Math.round(1.8 * gib), totalBytes: 228 * gib });
+    const targetDiskFull = await postMigrate(targetMachine.id);
+    assert.equal(targetDiskFull.status, 409);
+    const targetDiskFullBody = await targetDiskFull.json() as { code?: string; error?: string; details?: Record<string, unknown> };
+    assert.equal(targetDiskFullBody.code, "MIGRATION_TARGET_DISK_FULL");
+    assert.equal(
+      targetDiskFullBody.error,
+      "direct-target has 1.9 GB free; this move needs at least 12.2 GB (the workspace plus room for the agent to work). Free disk space there, or choose another computer.",
+    );
+    assert.deepEqual(targetDiskFullBody.details, {
+      failureReason: "MIGRATION_TARGET_DISK_FULL",
+      availableBytes: Math.round(1.8 * gib),
+      totalBytes: 228 * gib,
+      workspaceBytes: 0,
+      requiredBytes: Math.ceil(228 * gib * 0.05),
+    });
+    await assertNoMigrationSideEffects("target disk full");
+    diskStatuses.set(targetMachine.id, { availableBytes: 200 * gib, totalBytes: 228 * gib });
+    const targetDiskRoomy = await postMigrate(targetMachine.id);
+    assert.notEqual((await targetDiskRoomy.json() as { code?: string }).code, "MIGRATION_TARGET_DISK_FULL");
+    diskStatuses.clear();
+    await assertNoMigrationSideEffects("target disk roomy");
 
     const freeDenied = await fetch(`${app.baseUrl}/api/agents/${agent.id}/migrate`, {
       method: "POST",
@@ -3687,10 +3769,10 @@ test("schema-backed Built-in Pi create fails closed, preserves parser authority,
     assert.equal((v2Stored?.runtimeConfig as { provider?: { apiKey?: string } } | null)?.provider?.apiKey, "v2-secret-key");
 
     // Edit is the same form with the agent's current values; writeOnly fields are never read back.
-    const formRes = await fetch(`${app.baseUrl}/api/agents/${v2Body.id}/runtime-form`, { headers });
+    const formRes = await fetch(`${app.baseUrl}/api/agents/${v2Body.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
     assert.equal(formRes.status, 200);
     const form = await formRes.json() as { protocolVersion: number; values: Record<string, unknown> };
-    assert.equal(form.protocolVersion, 2);
+    assert.equal(form.protocolVersion, 3);
     assert.equal(form.values.providerId, "openai");
     assert.equal(form.values.model, "openai/gpt-5.4");
     assert.equal("apiKey" in form.values, false);
@@ -7387,9 +7469,9 @@ test("Copilot permits existing-agent model and env edits but rejects new agents 
   assert.equal((await getAgent(other.id))?.runtime, "codex");
   assert.equal((await getAgent(existing.id))?.runtime, "copilot");
 
-  // Protocol v2 edit (web v2 form, native mobile): the existing agent's form is
+  // Protocol v3 edit (web form, native mobile): the existing agent's form is
   // still served, now labelled edit-only, and a save round-trips.
-  const formRes = await fetch(`${app.baseUrl}/api/agents/${existing.id}/runtime-form`, { headers });
+  const formRes = await fetch(`${app.baseUrl}/api/agents/${existing.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
   assert.equal(formRes.status, 200);
   const form = await formRes.json() as { runtimeId: string; schemaVersion: string; values: Record<string, unknown> };
   assert.equal(form.runtimeId, "copilot");
@@ -7599,13 +7681,16 @@ test("batch 2 v2 create: OpenCode stores the legacy runtimeConfig; Kimi CLI and 
   assert.equal((await antigravity.json() as { runtime: string }).runtime, "antigravity");
 });
 
-test("runtime_form.v3: a protocolVersion 3 submit stores what a v2 one does, and the edit form answers v3 only to a client that advertises it", async ({ app }) => {
+test("runtime_form.v3: a protocolVersion 3 submit stores what a v2 one does, and the edit form answers v3 only to a client that advertises it (410 otherwise)", async ({ app }) => {
   const owner = await seedUser("v3-submit@slock.test", "v3-submit");
+  const member = await seedUser("v3-submit-member@slock.test", "v3-submit-member");
   const server = await createServer("V3 Submit", "v3-submit", owner.id);
+  await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
   const [machine] = await getDb().insert(machines).values({
     serverId: server.id, userId: owner.id, name: "v3-submit-machine", apiKeyHash: "v3-submit", runtimes: ["opencode"],
   }).returning();
   const headers = { ...authHeaders(await tokenForHuman(owner.email), server.id), "Content-Type": "application/json" };
+  const memberHeaders = authHeaders(await tokenForHuman(member.email), server.id);
   const create = (protocolVersion: number, name: string) => fetch(`${app.baseUrl}/api/agents`, {
     method: "POST",
     headers,
@@ -7621,10 +7706,23 @@ test("runtime_form.v3: a protocolVersion 3 submit stores what a v2 one does, and
   assert.equal((await create(4, "v4-opencode")).status, 409, "an unknown protocol is never read as v2");
 
   const editUrl = `${app.baseUrl}/api/agents/${v3Agent!.id}/runtime-form`;
-  const v2Edit = await (await fetch(editUrl, { headers })).json() as { protocolVersion: number; revision?: string };
-  assert.equal(v2Edit.protocolVersion, 2);
-  assert.equal(v2Edit.revision, undefined);
-  const v3Edit = await (await fetch(`${editUrl}?clientCapabilities=runtime_form.v3`, { headers })).json() as {
+  // Authorization still runs before the retired-v2 410 check.
+  const memberRes = await fetch(editUrl, { headers: memberHeaders });
+  assert.equal(memberRes.status, 403);
+  await memberRes.text();
+  // Requests without runtime_form.v3 are retired and answer 410 runtime_form_v2_retired.
+  for (const url of [editUrl, `${editUrl}?clientCapabilities=dependent_select.custom_value_with_options`]) {
+    const retiredRes = await fetch(url, { headers });
+    assert.equal(retiredRes.status, 410, url);
+    assert.deepEqual(await retiredRes.json(), {
+      error: "This version of the app no longer supports creating or editing agents. Please update the app.",
+      code: "runtime_form_v2_retired",
+      errorCode: "runtime_form_v2_retired",
+    });
+  }
+  const v3EditRes = await fetch(`${editUrl}?clientCapabilities=runtime_form.v3`, { headers });
+  assert.equal(v3EditRes.status, 200);
+  const v3Edit = await v3EditRes.json() as {
     protocolVersion: number; revision?: string; values: Record<string, unknown>; uiSchema: Record<string, unknown>;
   };
   assert.equal(v3Edit.protocolVersion, 3);
@@ -7718,7 +7816,7 @@ test("batch 3a v2 create and edit: Codex/Grok store the legacy runtimeConfig; th
   assert.deepEqual(probed, []);
 
   // Edit: the stored values come back through GET runtime-form, and a v2 PATCH follows the same live rule.
-  const formRes = await fetch(`${app.baseUrl}/api/agents/${liveAgent.id}/runtime-form`, { headers });
+  const formRes = await fetch(`${app.baseUrl}/api/agents/${liveAgent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
   assert.equal(formRes.status, 200);
   const editForm = await formRes.json() as { runtimeId: string; requiredClientCapabilities: string[]; values: Record<string, unknown> };
   assert.equal(editForm.runtimeId, "codex");
@@ -7776,7 +7874,7 @@ test("Antigravity v2 edit: a saved effort the model no longer lists levels for f
   });
   try {
     const storedConfig = async () => (await getAgent(agent.id))?.runtimeConfig as unknown as Record<string, unknown>;
-    const editForm = await (await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers })).json() as { values: Record<string, unknown> };
+    const editForm = await (await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers })).json() as { values: Record<string, unknown> };
     assert.deepEqual(editForm.values, { model: "gemini-3.8-flash", reasoningEffort: "high", envVars: {} });
     const patch = (formValues: Record<string, unknown>) => fetch(`${app.baseUrl}/api/agents/${agent.id}`, {
       method: "PATCH",
@@ -7911,7 +8009,7 @@ test("v2 edit: an older Built-in row with no provider opens with a blank provide
   const agent = await createAgent(server.id, "v2-builtin-no-provider", { runtime: "builtin", model: "deepseek/deepseek-v4-pro", runtimeConfig: null, envVars: { KEEP: "1" } });
   assert.equal(hydrateRuntimeConfig((await getAgent(agent.id))!).provider, undefined, "precondition: the row hydrates without a provider");
 
-  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers });
+  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
   assert.equal(formRes.status, 200, await formRes.clone().text());
   const form = await formRes.json() as { runtimeId: string; values: Record<string, unknown> };
   assert.equal(form.runtimeId, "builtin");
@@ -7937,8 +8035,8 @@ test("batch 3b v2 edit: Claude's custom-provider API key never comes back throug
   const agent = await createAgent(server.id, "v2-claude-provider", { runtime: "claude", model: "sonnet", runtimeConfig: stored });
   const storedProvider = async () => (await getAgent(agent.id))?.runtimeConfig as unknown as { provider: Record<string, unknown>; model: unknown; command?: string };
 
-  // The v2 edit read: the form marks the key write-only and the values leave it out.
-  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers });
+  // The edit read: the form marks the key write-only and the values leave it out.
+  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
   assert.equal(formRes.status, 200);
   const formText = await formRes.text();
   assert.equal(formText.includes(SECRET), false, "the stored API key is not in the v2 edit response");
@@ -8006,7 +8104,7 @@ test("v2 edit: a Claude agent whose custom provider lives in the launch mirrors 
   });
 
   // The edit read shows the provider the agent actually launches with, never the key.
-  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers });
+  const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
   assert.equal(formRes.status, 200);
   const formText = await formRes.text();
   assert.equal(formText.includes(SECRET), false, "the stored API key is not in the v2 edit response");
@@ -8039,19 +8137,19 @@ test("v2 edit: a Claude agent whose custom provider lives in the launch mirrors 
 
   // Stripped provider with no mirrors: the key is gone, so the read shows Default and a blank custom save is refused.
   const lost = await createAgent(server.id, "v2-claude-lost-key", { runtime: "claude", model: "claude-opus-5-5", runtimeConfig: stripped });
-  const lostForm = await (await fetch(`${app.baseUrl}/api/agents/${lost.id}/runtime-form`, { headers })).json() as { values: Record<string, unknown> };
+  const lostForm = await (await fetch(`${app.baseUrl}/api/agents/${lost.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers })).json() as { values: Record<string, unknown> };
   assert.equal(lostForm.values.provider, "default");
   const lostSave = await patch(lost.id, exact);
   assert.equal(lostSave.status, 400);
   assert.deepEqual((await lostSave.json() as { issues: unknown }).issues, [{ code: "api_key_required", pointer: "/formValues/apiKey" }]);
 });
 
-test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-in provider key is write-only in v2, and legacy saves are unchanged", async ({ app }) => {
+test("batch 4 v2 create and edit: external Pi CLI rejects inline pi-builtin provider; Pi (Legacy SDK) keeps write-only provider key in v2 and legacy saves", async ({ app }) => {
   const owner = await seedUser("v2-batch4-pi@slock.test", "v2-batch4-pi");
   const server = await createServer("V2 Batch4 Pi", "v2-batch4-pi", owner.id);
   const [machine] = await getDb().insert(machines).values({
     serverId: server.id, userId: owner.id, name: "v2-batch4-pi-machine",
-    apiKeyHash: "v2-batch4-pi", runtimes: ["pi"],
+    apiKeyHash: "v2-batch4-pi", runtimes: ["pi", "pi-sdk"],
   }).returning();
   const headers = { ...authHeaders(await tokenForHuman(owner.email), server.id), "Content-Type": "application/json" };
   const originalOrchestrator = app.app.get("agentOrchestrator") as Record<string, unknown>;
@@ -8068,33 +8166,41 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
       body: JSON.stringify({ name, machineId: machine.id, formDefinitionRef: { protocolVersion: 2, runtimeId: "pi" }, formValues }),
     });
 
-    // Configured: a model only the Computer's live list names is a preset, as legacy stores a picked one.
-    // Phase 1b (#proj-runtime:#124): submitting legacy "pi" normalizes on DB write to "pi-sdk".
-    const configured = await create("v2-pi-configured", { provider: "configured", model: "anthropic/sonnet-live", reasoningEffort: "high" });
+    // External Pi CLI: a model only the Computer's live list names is a preset, with default provider.
+    const configured = await create("v2-pi-configured", { model: "anthropic/sonnet-live", reasoningEffort: "high" });
     assert.equal(configured.status, 200, await configured.clone().text());
     assert.deepEqual(await storedConfig((await configured.json() as { id: string }).id), {
-      version: 1, runtime: "pi-sdk", provider: { kind: "default" }, model: { kind: "preset", id: "anthropic/sonnet-live" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null,
+      version: 1, runtime: "pi", provider: { kind: "default" }, model: { kind: "preset", id: "anthropic/sonnet-live" }, mode: { kind: "default" }, reasoningEffort: "high", envVars: null,
     });
 
     // Pi's "off" is kept in runtimeConfig only: the legacy column, which the agent
     // API exposes to CLIs that validate it against the older set, stays empty.
-    const off = await create("v2-pi-off", { provider: "configured", model: "anthropic/sonnet-live", reasoningEffort: "off" });
+    const off = await create("v2-pi-off", { model: "anthropic/sonnet-live", reasoningEffort: "off" });
     assert.equal(off.status, 200, await off.clone().text());
     const offAgent = await getAgent((await off.json() as { id: string }).id);
     assert.equal((offAgent?.runtimeConfig as { reasoningEffort?: unknown } | null)?.reasoningEffort, "off");
     assert.equal(offAgent?.reasoningEffort ?? null, null);
 
-    // DeepSeek: the key and a model from the provider's list.
-    const created = await create("v2-pi-deepseek", { provider: "deepseek", apiKey: SECRET, providerModel: "deepseek/deepseek-v4-pro", providerReasoningEffort: "low", envVars: { KEEP: "1" } });
-    assert.equal(created.status, 200, await created.clone().text());
-    const agentId = (await created.json() as { id: string }).id;
+    // External Pi CLI rejects inline pi-builtin provider submissions.
+    const rejectedInline = await create("v2-pi-inline-rejected", { provider: "deepseek", apiKey: SECRET, model: "deepseek/deepseek-v4-pro" });
+    assert.equal(rejectedInline.status, 400);
+    assert.deepEqual((await rejectedInline.json() as { issues: unknown }).issues, [{ code: "select_valid_provider", pointer: "/formValues/provider" }]);
+
+    // Pi (Legacy SDK): DeepSeek built-in provider key is write-only on edit and preserved on blank saves.
     const stored = {
       version: 1, runtime: "pi-sdk", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: SECRET }, model: { kind: "preset", id: "deepseek/deepseek-v4-pro" }, mode: { kind: "default" }, reasoningEffort: "low", envVars: { KEEP: "1" },
     };
+    const seededSdk = await createAgent(server.id, "v2-pi-sdk-deepseek", {
+      runtime: "pi-sdk",
+      model: "deepseek/deepseek-v4-pro",
+      machineId: machine.id,
+      runtimeConfig: stored as unknown as RuntimeConfig,
+    });
+    const agentId = seededSdk.id;
     assert.deepEqual(await storedConfig(agentId), stored);
 
-    // The v2 edit read: the key is write-only and not in the values.
-    const formRes = await fetch(`${app.baseUrl}/api/agents/${agentId}/runtime-form`, { headers });
+    // The edit read: the key is write-only and not in the values.
+    const formRes = await fetch(`${app.baseUrl}/api/agents/${agentId}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
     assert.equal(formRes.status, 200);
     const formText = await formRes.text();
     assert.equal(formText.includes(SECRET), false, "the stored API key is not in the v2 edit response");
@@ -8103,7 +8209,7 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
     assert.deepEqual(form.values, { provider: "deepseek", providerModel: "deepseek/deepseek-v4-pro", providerReasoningEffort: "low", envVars: { KEEP: "1" } });
 
     const patch = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/agents/${agentId}`, { method: "PATCH", headers, body: JSON.stringify(body) });
-    const patchV2 = (formValues: Record<string, unknown>) => patch({ formDefinitionRef: { protocolVersion: 2, runtimeId: "pi" }, formValues });
+    const patchV2 = (formValues: Record<string, unknown>) => patch({ formDefinitionRef: { protocolVersion: 2, runtimeId: "pi-sdk" }, formValues });
     // Saving without touching the key keeps it.
     const blank = await patchV2({ ...form.values, apiKey: "", providerModel: "deepseek/deepseek-flash" });
     assert.equal(blank.status, 200, await blank.clone().text());
@@ -8116,29 +8222,28 @@ test("batch 4 v2 create and edit: Pi stores the legacy runtimeConfig, its built-
     assert.equal(readBody.runtimeConfig.provider.apiKey, "");
     assert.equal(Boolean(readBody.envVars && "DEEPSEEK_API_KEY" in readBody.envVars), false);
 
-    // A legacy (non-v2) save with blank apiKey on the same provider preserves the stored key (<=1.23 mobile compat),
-    // even when a stale client still submits runtime: "pi" against the normalized "pi-sdk" row.
+    // A legacy (non-v2) save with blank apiKey on the same provider preserves the stored key (<=1.23 mobile compat).
     const legacyBlankSave = await patch({
-      runtimeConfig: { ...stored, runtime: "pi", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "" }, reasoningEffort: "low" },
+      runtimeConfig: { ...stored, provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "" }, reasoningEffort: "low" },
     });
     assert.equal(legacyBlankSave.status, 200, await legacyBlankSave.clone().text());
     assert.equal(((await storedConfig(agentId)) as { provider: { apiKey: string } }).provider.apiKey, SECRET);
 
-    // A legacy (non-v2) save with the full runtimeConfig normalizes "pi" -> "pi-sdk" on write.
-    const legacyConfig = { ...stored, runtime: "pi", provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-legacy-typed" }, reasoningEffort: "medium" };
+    // A legacy (non-v2) save with the full runtimeConfig is stored exactly as sent.
+    const legacyConfig = { ...stored, provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-legacy-typed" }, reasoningEffort: "medium" };
     const legacySave = await patch({ runtimeConfig: legacyConfig });
     assert.equal(legacySave.status, 200, await legacySave.clone().text());
-    assert.deepEqual(await storedConfig(agentId), { ...legacyConfig, runtime: "pi-sdk" });
-    const legacyConfigured = { version: 1, runtime: "pi", provider: { kind: "default" }, model: { kind: "custom", name: "my-org/pi-custom" }, mode: { kind: "default" }, reasoningEffort: "xhigh", envVars: null };
+    assert.deepEqual(await storedConfig(agentId), legacyConfig);
+    const legacyConfigured = { version: 1, runtime: "pi-sdk", provider: { kind: "default" }, model: { kind: "custom", name: "my-org/pi-custom" }, mode: { kind: "default" }, reasoningEffort: "xhigh", envVars: null };
     const legacyToConfigured = await patch({ runtimeConfig: legacyConfigured });
     assert.equal(legacyToConfigured.status, 200, await legacyToConfigured.clone().text());
-    assert.deepEqual(await storedConfig(agentId), { ...legacyConfigured, runtime: "pi-sdk" });
+    assert.deepEqual(await storedConfig(agentId), legacyConfigured);
 
     // Switching back to DeepSeek needs a key: nothing stored to keep.
     const noKey = await patchV2({ provider: "deepseek", apiKey: "", providerModel: "deepseek/deepseek-v4-pro" });
     assert.equal(noKey.status, 400);
     assert.deepEqual((await noKey.json() as { issues: unknown }).issues, [{ code: "api_key_required", pointer: "/formValues/apiKey" }]);
-    assert.deepEqual(await storedConfig(agentId), { ...legacyConfigured, runtime: "pi-sdk" });
+    assert.deepEqual(await storedConfig(agentId), legacyConfigured);
   } finally {
     app.app.set("agentOrchestrator", originalOrchestrator);
   }
@@ -8159,10 +8264,10 @@ test("batch 2 v2 edit: Gemini, Kimi CLI and Antigravity round-trip through GET r
   ];
   for (const { runtime, stored, values, edit } of cases) {
     const agent = await createAgent(server.id, `v2-edit-${runtime}`, { runtime, model: "x", runtimeConfig: stored });
-    const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form`, { headers });
+    const formRes = await fetch(`${app.baseUrl}/api/agents/${agent.id}/runtime-form?clientCapabilities=runtime_form.v3`, { headers });
     assert.equal(formRes.status, 200, runtime);
     const form = await formRes.json() as { protocolVersion: number; runtimeId: string; values: Record<string, unknown> };
-    assert.equal(form.protocolVersion, 2);
+    assert.equal(form.protocolVersion, 3);
     assert.equal(form.runtimeId, runtime);
     assert.deepEqual(form.values, values, runtime);
 
@@ -8385,8 +8490,10 @@ test("POST /agents/:id/interrupt-turn stops the current turn through the orchest
   assert.equal(timeout.status, 504);
   assert.equal(timeout.body.code, "computer_timeout");
 
-  const other = await createServer("Interrupt Turn Other", "interrupt-turn-other", owner.id);
-  const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/interrupt-turn`, { method: "POST", headers: authHeaders(token, other.id) });
+  // Someone in another server only, with its header (a member of the agent's server is served by it: serverFromResource).
+  const outsider = await seedUser("interrupt-turn-outsider@slock.test", "interrupt-turn-outsider");
+  const other = await createServer("Interrupt Turn Other", "interrupt-turn-other", outsider.id);
+  const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/interrupt-turn`, { method: "POST", headers: authHeaders(await tokenForHuman(outsider.email), other.id) });
   assert.equal(res.status, 404, "an agent of another server is not found");
 });
 
@@ -8423,8 +8530,10 @@ test("POST /agents/:id/subagents/:taskId/interrupt stops one sub-agent through t
 
   const callsBefore = calls.length;
   assert.equal((await post("x".repeat(161))).status, 400, "an over-long sub-agent id");
-  const other = await createServer("Interrupt Subagent Other", "interrupt-subagent-other", owner.id);
-  const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/subagents/thread-child/interrupt`, { method: "POST", headers: authHeaders(token, other.id) });
+  // Someone in another server only, with its header (a member of the agent's server is served by it: serverFromResource).
+  const outsider = await seedUser("interrupt-subagent-outsider@slock.test", "interrupt-subagent-outsider");
+  const other = await createServer("Interrupt Subagent Other", "interrupt-subagent-other", outsider.id);
+  const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/subagents/thread-child/interrupt`, { method: "POST", headers: authHeaders(await tokenForHuman(outsider.email), other.id) });
   assert.equal(res.status, 404, "an agent of another server is not found");
   assert.equal(calls.length, callsBefore, "no request for a refused stop");
 });

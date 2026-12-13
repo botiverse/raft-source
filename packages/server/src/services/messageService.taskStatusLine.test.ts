@@ -15,7 +15,7 @@ test("every status line the Server writes reads back as its status and actor; do
   for (const status of STATUSES) {
     for (const actor of ACTORS) {
       for (const title of TITLES) {
-        const line = buildTaskStatusChangeNotice(actor, 7, title, status, status === "backlog" ? "waits for the server-side record" : undefined);
+        const line = buildTaskStatusChangeNotice(actor, 7, title, status, status === "backlog" ? "waits for the server-side record" : undefined).content;
         assert.deepEqual(parseTaskStatusLine(line), { actorName: actor, taskNumber: 7, status }, line);
         assert.deepEqual(
           taskClosingLifecycleLine({ sender_type: "system", content: line }),
@@ -28,8 +28,8 @@ test("every status line the Server writes reads back as its status and actor; do
 });
 
 test("a move to backlog without a reason, and a status the reader does not know, still read back", () => {
-  assert.deepEqual(parseTaskStatusLine(buildTaskStatusChangeNotice("Martin", 25, "Plan", "backlog")), { actorName: "Martin", taskNumber: 25, status: "backlog" });
-  const unknown = buildTaskStatusChangeNotice("Bob", 7, "Plan", "some_future_status");
+  assert.deepEqual(parseTaskStatusLine(buildTaskStatusChangeNotice("Martin", 25, "Plan", "backlog").content), { actorName: "Martin", taskNumber: 25, status: "backlog" });
+  const unknown = buildTaskStatusChangeNotice("Bob", 7, "Plan", "some_future_status").content;
   assert.deepEqual(parseTaskStatusLine(unknown), { actorName: "Bob", taskNumber: 7, status: "some_future_status" });
   assert.equal(taskClosingLifecycleLine({ sender_type: "system", content: unknown })?.closed, false);
 });

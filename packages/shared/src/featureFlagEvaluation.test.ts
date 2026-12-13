@@ -350,3 +350,106 @@ describe("evaluateFeatureFlagRow and evaluatePreAuthFeatureFlagRow", () => {
     });
   });
 });
+
+describe("flag-level client gate", () => {
+  const GATE = { android: 13_100_000 };
+  const SERVER_A = "10000000-0000-4000-8000-0000000000aa";
+  const SERVER_B = "10000000-0000-4000-8000-0000000000bb";
+  const PASSING = { os: "android", buildNumber: 13_100_000, buildType: "release" } as const;
+  const evaluate = (
+    flag: FeatureFlagRowInput,
+    rules: FeatureFlagRuleRowInput[],
+    input: { serverId?: string; userId?: string; client?: { os?: "android" | "ios" | "ohos" | null; buildNumber?: number | null } | null },
+    policy = DEFAULT_OFF_POLICY,
+  ) => evaluateFeatureFlagRow({
+    flag,
+    rules,
+    input: { key: flag.key, platform: "mobile", ...input },
+    cohorts: readyCohorts(),
+    defaultPolicy: policy,
+  });
+
+  it("turns off every client below the floor, on another OS, or not reporting OS and build", () => {
+    const flag = { ...BASE_FLAG, defaultEnabled: true, clientGate: GATE };
+    const allow = makeRule({ id: "r-user", stage: "user", decision: "allow", values: ["u1"] });
+    for (const client of [
+      { os: "android" as const, buildNumber: 13_099_999 },
+      { os: "android" as const, buildNumber: 13_000_123 }, // Raft 1.30.0
+      { os: "ios" as const, buildNumber: 99_999_999 },
+      { os: "ohos" as const, buildNumber: 13_100_000 },
+      { os: "android" as const },
+      { buildNumber: 13_100_000 },
+      {},
+      null,
+      undefined,
+    ]) {
+      const result = evaluate(flag, [allow], { serverId: SERVER_A, userId: "u1", client });
+      expect(result, JSON.stringify(client)).toMatchObject({ enabled: false, decision: "disabled", reason: "client_gate", matchedRule: null });
+    }
+    // Staging default-on does not get past the gate either.
+    expect(evaluate(flag, [], { serverId: SERVER_A, client: null }, STAGING_DEFAULT_ON_POLICY)).toMatchObject({ enabled: false, reason: "client_gate" });
+  });
+
+  it("sends passing clients through the normal rules and default unchanged", () => {
+    // default on: every server.
+    const defaultOn = { ...BASE_FLAG, defaultEnabled: true, clientGate: GATE };
+    for (const serverId of [SERVER_A, SERVER_B]) {
+      expect(evaluate(defaultOn, [], { serverId, client: PASSING })).toMatchObject({ enabled: true, reason: "default" });
+      expect(evaluate(defaultOn, [], { serverId, client: { os: "android", buildNumber: 14_000_000 } })).toMatchObject({ enabled: true, reason: "default" });
+    }
+    // A server deny still wins over default on for passing clients.
+    const deny = makeRule({ id: "r-deny", stage: "server", decision: "deny", values: [SERVER_B] });
+    expect(evaluate(defaultOn, [deny], { serverId: SERVER_B, client: PASSING })).toMatchObject({ enabled: false, reason: "server_rule" });
+    // default off + per-server allow.
+    const perServer = { ...BASE_FLAG, clientGate: GATE };
+    const allowA = makeRule({ id: "r-a", stage: "server", decision: "allow", values: [SERVER_A] });
+    expect(evaluate(perServer, [allowA], { serverId: SERVER_A, client: PASSING })).toMatchObject({ enabled: true, reason: "server_rule" });
+    expect(evaluate(perServer, [allowA], { serverId: SERVER_B, client: PASSING })).toMatchObject({ enabled: false, reason: "default" });
+    // percentage: the same answer as the ungated flag for passing clients.
+    const everyone = makeRule({ id: "r-p", stage: "percentage", decision: "allow", percentageBasisPoints: 10_000 });
+    expect(evaluate(perServer, [everyone], { serverId: SERVER_B, client: PASSING })).toMatchObject({ enabled: true, reason: "percentage_rule" });
+    const half = makeRule({ id: "r-h", stage: "percentage", decision: "allow", percentageBasisPoints: 5_000 });
+    for (const serverId of [SERVER_A, SERVER_B]) {
+      const ungated = evaluate(BASE_FLAG, [half], { serverId, client: PASSING });
+      expect(evaluate(perServer, [half], { serverId, client: PASSING })).toEqual(ungated);
+    }
+  });
+
+  it("lists each allowed OS with its own floor", () => {
+    const flag = { ...BASE_FLAG, defaultEnabled: true, clientGate: { android: 13_100_000, ios: 500 } };
+    expect(evaluate(flag, [], { serverId: SERVER_A, client: { os: "ios", buildNumber: 500 } })).toMatchObject({ enabled: true });
+    expect(evaluate(flag, [], { serverId: SERVER_A, client: { os: "ios", buildNumber: 499 } })).toMatchObject({ enabled: false, reason: "client_gate" });
+    expect(evaluate(flag, [], { serverId: SERVER_A, client: { os: "android", buildNumber: 500 } })).toMatchObject({ enabled: false, reason: "client_gate" });
+    expect(evaluate(flag, [], { serverId: SERVER_A, client: { os: "ohos", buildNumber: 99_999_999 } })).toMatchObject({ enabled: false, reason: "client_gate" });
+  });
+
+  it("leaves flags without a gate exactly as before, with or without client facts", () => {
+    const flag = { ...BASE_FLAG, defaultEnabled: true };
+    for (const gate of [undefined, null]) {
+      for (const client of [null, { os: "ios" as const, buildNumber: 1 }, PASSING]) {
+        expect(evaluate({ ...flag, clientGate: gate }, [], { serverId: SERVER_A, client })).toMatchObject({ enabled: true, reason: "default" });
+      }
+    }
+  });
+
+  it("keeps legacy client rules working behind the gate", () => {
+    const legacy = makeRule({ id: "r-client", stage: "client", decision: "allow", values: [SERVER_A], clientOs: ["android"], minClientBuild: 13_200_000 });
+    for (const gate of [null, GATE]) {
+      const flag = { ...BASE_FLAG, clientGate: gate };
+      expect(evaluate(flag, [legacy], { serverId: SERVER_A, client: { os: "android", buildNumber: 13_200_000 } })).toMatchObject({ enabled: true, reason: "client_rule" });
+      expect(evaluate(flag, [legacy], { serverId: SERVER_A, client: PASSING })).toMatchObject({ enabled: false, reason: "default" });
+      expect(evaluate(flag, [legacy], { serverId: SERVER_B, client: { os: "android", buildNumber: 13_200_000 } })).toMatchObject({ enabled: false, reason: "default" });
+    }
+  });
+
+  it("is always off before sign-in, where no client facts exist", () => {
+    const flag = { ...BASE_FLAG, preAuthEvaluable: true, defaultEnabled: true };
+    expect(evaluatePreAuthFeatureFlagRow({ key: flag.key, flag, platformRules: [], platform: "mobile", defaultPolicy: DEFAULT_OFF_POLICY })).toMatchObject({ enabled: true, reason: "default" });
+    expect(evaluatePreAuthFeatureFlagRow({ key: flag.key, flag: { ...flag, clientGate: GATE }, platformRules: [], platform: "mobile", defaultPolicy: DEFAULT_OFF_POLICY })).toMatchObject({ enabled: false, reason: "client_gate" });
+  });
+
+  it("kill switch and disabled flags still report their own reason first", () => {
+    expect(evaluate({ ...BASE_FLAG, killSwitch: true, clientGate: GATE }, [], { serverId: SERVER_A, client: PASSING })).toMatchObject({ reason: "kill_switch" });
+    expect(evaluate({ ...BASE_FLAG, enabled: false, clientGate: GATE }, [], { serverId: SERVER_A, client: null })).toMatchObject({ reason: "flag_disabled" });
+  });
+});

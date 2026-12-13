@@ -1,0 +1,27 @@
+{
+  "name": "@botiverse/raft-media-worker",
+  "version": "0.1.0",
+  "license": "LicenseRef-Raft-License",
+  "private": true,
+  "type": "module",
+  "description": "Edge-verifying Cloudflare Worker for private Raft attachments and private thumbnails.",
+  "main": "src/index.ts",
+  "scripts": {
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "cf:build": "node --import tsx scripts/deploy-config.ts cf-build",
+    "cf:deploy": "node --import tsx scripts/deploy-config.ts cf-deploy",
+    "test": "pnpm run build && node --import tsx --test test/*.test.ts",
+    "typecheck": "tsrs --noEmit",
+    "typecheck:tsc": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@botiverse/raft-shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20260730.1",
+    "@types/node": "^25.5.0",
+    "tsx": "^4.21.0",
+    "typescript": "^6.0.3",
+    "wrangler": "4.114.0"
+  }
+}

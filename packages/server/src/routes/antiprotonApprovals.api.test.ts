@@ -89,6 +89,7 @@ function fakeAntiproton(options: { pageSize?: number } = {}) {
   const calls: Call[] = [];
   const decideScript: Array<(body: { decision: string; decidedBy: { raftUserId: string; role: string } }, item: Item | undefined) => Response | Promise<Response>> = [];
   const deliveryScript: Array<(body: Record<string, unknown>, item: Item | undefined) => Response | Promise<Response>> = [];
+  const agentListScript: Array<(raftAgentId: string) => Response | Promise<Response>> = [];
   let agentListStatus = 200;
   let agentListCode = "not_found";
   // Recent, as real rows are: a failed reconcile row holds the watermark only within its grace.
@@ -127,8 +128,10 @@ function fakeAntiproton(options: { pageSize?: number } = {}) {
       }
       const list = /^\/provision\/agents\/by-raft-agent\/([^/]+)\/approvals$/.exec(url.pathname);
       if (list && method === "GET") {
-        if (agentListStatus !== 200) return Response.json({ error: { code: agentListCode } }, { status: agentListStatus });
         const raftAgentId = decodeURIComponent(list[1]!);
+        const scripted = agentListScript.shift();
+        if (scripted) return scripted(raftAgentId);
+        if (agentListStatus !== 200) return Response.json({ error: { code: agentListCode } }, { status: agentListStatus });
         return Response.json({ providerAgentId: `raft_${raftAgentId}`, raftAgentId, approvals: [...holds.values()].filter((item) => item.raftAgentId === raftAgentId) });
       }
       if (url.pathname === "/provision/approvals" && method === "GET") {
@@ -149,6 +152,7 @@ function fakeAntiproton(options: { pageSize?: number } = {}) {
     calls,
     decideScript,
     deliveryScript,
+    agentListScript,
     setAgentListStatus(status: number, code = "not_found") { agentListStatus = status; agentListCode = code; },
     add(item: Item) { touch(item); holds.set(item.operationId, item); return item; },
     update(operationId: string, patch: Record<string, unknown>) { const item = holds.get(operationId)!; Object.assign(item, patch); touch(item); return item; },
@@ -393,6 +397,33 @@ test("the card names the agent by display name, without @; an agent without one 
 
   await getDb().update(agents).set({ displayName: null }).where(eq(agents.id, w.agent.id));
   assert.deepEqual(await titleOf(fake.add(heldItem(w.agent.id, w.server.id))), { agentName: w.agent.name, title: `Approve a call by ${w.agent.name}` });
+});
+
+test("#proj-assistant:#41: a leftover personal assistant's holds are refused outright: no card for anyone, and an open one can't be decided", async ({ app }) => {
+  // With a human creator, and without one (where the owner-gone rule would have reached the admins).
+  for (const creator of ["owner", "none"] as const) {
+    const w = await seedWorld(app);
+    const fake = fakeAntiproton();
+    await getDb().update(agents)
+      .set({ assistantOwnerUserId: w.agentOwner.id, ...(creator === "none" ? { creatorType: null, creatorId: null } : {}) })
+      .where(eq(agents.id, w.agent.id));
+    const item = fake.add(heldItem(w.agent.id, w.server.id));
+    await hintFor(app.baseUrl, w, item);
+    assert.deepEqual(await cardsOf(item.operationId), [], `no card (${creator})`);
+    assert.deepEqual(fake.calls, [], `nothing pulled (${creator})`);
+  }
+
+  // A card from before the row became a leftover assistant: deciding it is refused, nothing reaches antiproton.
+  const w = await seedWorld(app);
+  const fake = fakeAntiproton();
+  const item = fake.add(heldItem(w.agent.id, w.server.id));
+  await hintFor(app.baseUrl, w, item);
+  const [card] = await cardsOf(item.operationId);
+  await getDb().update(agents).set({ assistantOwnerUserId: w.agentOwner.id }).where(eq(agents.id, w.agent.id));
+  const late = await decide(app.baseUrl, w, "agentOwner", card!.messageId, "approve");
+  assert.ok(late.status >= 400 && late.status < 500, `refused: ${late.status} ${JSON.stringify(late.body)}`);
+  assert.equal(decides(fake.calls).length, 0);
+  assert.equal((await holdOf(item.operationId))!.status, "unavailable");
 });
 
 test("the owner gone: every human owner and admin gets a card; the owner back, only the owner decides", async ({ app }) => {
@@ -1156,15 +1187,14 @@ test("an expired hold is audited once, with whether any card of it was ever deli
   expire(carded);
   await hintFor(app.baseUrl, w, carded);
 
-  // Never a card: an assistant whose owner left (its only DM is its owner's, so no admin can get one).
+  // Never a card that reached anyone: its card is gone and the hold never recorded one.
+  // (A leftover personal assistant is not this case: its holds are never pulled, #proj-assistant:#41.)
   const other = await seedWorld(app);
-  await getDb().update(agents).set({ assistantOwnerUserId: other.agentOwner.id }).where(eq(agents.id, other.agent.id));
-  await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, other.server.id), eq(serverMembers.userId, other.agentOwner.id)));
   const lonely = fake.add(heldItem(other.agent.id, other.server.id));
   await hintFor(app.baseUrl, other, lonely);
   const lonelyHold = (await holdOf(lonely.operationId))!;
-  assert.equal((await cardsOf(lonely.operationId)).length, 0);
-  assert.ok(lonelyHold.noRecipientAt, "no DM to open with any admin: nobody to send it to");
+  await getDb().delete(agentRuntimeApprovalCards).where(eq(agentRuntimeApprovalCards.approvalId, lonelyHold.id));
+  await getDb().update(agentRuntimeApprovals).set({ firstCardAt: null }).where(eq(agentRuntimeApprovals.id, lonelyHold.id));
   expire(lonely);
   await hintFor(app.baseUrl, other, lonely);
 
@@ -1178,4 +1208,91 @@ test("an expired hold is audited once, with whether any card of it was ever deli
   assert.deepEqual(byHold.get(lonelyHold.id)!.metadata, { operationId: lonely.operationId, status: "expired", delivered: false });
   const row = byHold.get(cardedHold.id)!;
   assert.deepEqual([row.serverId, row.eventCategory, row.outcome, row.actorType, row.subjectId], [w.server.id, "runtime", "success", "system", w.agent.id]);
+});
+
+test("the reconcile holds its lease across resendDeliveryReports and sweepOpenHolds, and does not clear a lease taken over by another replica", async ({ app }) => {
+  const w = await seedWorld(app);
+  const fake = fakeAntiproton();
+
+  // Seed one hold whose initial delivery report failed so reconcile's resendDeliveryReports will POST it.
+  const owed = fake.add(heldItem(w.agent.id, w.server.id));
+  fake.deliveryScript.push(answer(503, "unavailable"));
+  await hintFor(app.baseUrl, w, owed);
+  assert.equal(reports(fake.calls).length, 1);
+
+  // Also make the hold overdue so reconcile's sweepOpenHolds pulls the agent's approvals.
+  const past = new Date(Date.now() - 1000);
+  await getDb().update(agentRuntimeApprovals).set({ expiresAt: past }).where(eq(agentRuntimeApprovals.operationId, owed.operationId));
+  fake.update(owed.operationId, { expiresAt: past.toISOString() });
+
+  let releaseDelivery!: () => void;
+  let deliveryEntered!: () => void;
+  const deliveryStarted = new Promise<void>((resolve) => { deliveryEntered = resolve; });
+  const deliveryGate = new Promise<void>((resolve) => { releaseDelivery = resolve; });
+  fake.deliveryScript.push(async () => {
+    deliveryEntered();
+    await deliveryGate;
+    return Response.json({ recorded: true });
+  });
+
+  let releaseSweepPull!: () => void;
+  let sweepPullEntered!: () => void;
+  const sweepPullStarted = new Promise<void>((resolve) => { sweepPullEntered = resolve; });
+  const sweepPullGate = new Promise<void>((resolve) => { releaseSweepPull = resolve; });
+  fake.agentListScript.push(async (raftAgentId) => {
+    sweepPullEntered();
+    await sweepPullGate;
+    return Response.json({ providerAgentId: `raft_${raftAgentId}`, raftAgentId, approvals: [...fake.holds.values()].filter((item) => item.raftAgentId === raftAgentId) });
+  });
+
+  const firstRun = reconcile();
+
+  // 1. Lease is held while resendDeliveryReports is in flight: a second replica returns null without posting again.
+  await deliveryStarted;
+  let [sync] = await getDb().select().from(agentRuntimeApprovalSync).where(eq(agentRuntimeApprovalSync.providerTarget, "default"));
+  assert.ok(sync!.leaseUntil && sync!.leaseUntil.getTime() > Date.now(), "lease held during resendDeliveryReports");
+  assert.equal(await reconcile(), null, "concurrent replica skips while resendDeliveryReports runs");
+  assert.equal(reports(fake.calls).length, 2, "no duplicate delivery POST");
+  releaseDelivery();
+
+  // 2. Lease stays held while sweepOpenHolds is in flight: a second replica still returns null.
+  await sweepPullStarted;
+  [sync] = await getDb().select().from(agentRuntimeApprovalSync).where(eq(agentRuntimeApprovalSync.providerTarget, "default"));
+  assert.ok(sync!.leaseUntil && sync!.leaseUntil.getTime() > Date.now(), "lease held during sweepOpenHolds");
+  const agentPullsBefore = fake.calls.filter((call) => call.path === `/provision/agents/by-raft-agent/${w.agent.id}/approvals`).length;
+  assert.equal(await reconcile(), null, "concurrent replica skips while sweepOpenHolds runs");
+  assert.equal(fake.calls.filter((call) => call.path === `/provision/agents/by-raft-agent/${w.agent.id}/approvals`).length, agentPullsBefore, "no duplicate overdue pull");
+  releaseSweepPull();
+
+  await firstRun;
+  [sync] = await getDb().select().from(agentRuntimeApprovalSync).where(eq(agentRuntimeApprovalSync.providerTarget, "default"));
+  assert.equal(sync!.leaseUntil, null, "lease released once resendDeliveryReports and sweepOpenHolds finish");
+
+  // 3. If another replica takes over after lease expiry, the stale holder's finally does not clear the newer lease or watermark.
+  const stale = fake.add(heldItem(w.agent.id, w.server.id));
+  fake.deliveryScript.push(answer(503, "unavailable"));
+  await hintFor(app.baseUrl, w, stale);
+  let releaseStale!: () => void;
+  let staleEntered!: () => void;
+  const staleStarted = new Promise<void>((resolve) => { staleEntered = resolve; });
+  const staleGate = new Promise<void>((resolve) => { releaseStale = resolve; });
+  fake.deliveryScript.push(async () => {
+    staleEntered();
+    await staleGate;
+    return Response.json({ recorded: true });
+  });
+
+  const staleRun = reconcile();
+  await staleStarted;
+  const newerLease = new Date(Date.now() + 10 * 60_000);
+  const newerWatermark = new Date(Date.now() + 60_000);
+  await getDb().update(agentRuntimeApprovalSync)
+    .set({ leaseUntil: newerLease, watermark: newerWatermark })
+    .where(eq(agentRuntimeApprovalSync.providerTarget, "default"));
+  releaseStale();
+  await staleRun;
+
+  [sync] = await getDb().select().from(agentRuntimeApprovalSync).where(eq(agentRuntimeApprovalSync.providerTarget, "default"));
+  assert.equal(sync!.leaseUntil?.toISOString(), newerLease.toISOString(), "stale holder must not clear a newer replica's lease");
+  assert.equal(sync!.watermark?.toISOString(), newerWatermark.toISOString(), "stale holder must not overwrite a newer watermark");
 });

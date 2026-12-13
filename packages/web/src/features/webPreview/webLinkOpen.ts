@@ -6,7 +6,10 @@ import { useThreadStore } from "../../store/threadStore";
 import { trackWebPreviewOpened } from "../../analytics/webPreview";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { browserOf, useBrowserTabsStore } from "./browserTabsStore";
-import { installedAppFor } from "./installedApps";
+import { readWebLinkOpenPreference } from "../../store/webLinkOpenPreference";
+import { hasShellRouter, openObject } from "../../workspace/openObject";
+import { raftAppOriginsFor } from "./installedApps";
+import { PAGE_LINK_MENU, routeShellLink } from "./webLinkRouting";
 import { OVERLAY_PORTAL_SELECTOR } from "./webPreviewOverlays";
 import { canShowWebPreview, openWebPreviewBeside, openWebPreviewInNewTab, webPreviewHostOf, webPreviewTarget } from "./webPreviewStore";
 
@@ -166,22 +169,10 @@ function activateBeside(
 }
 
 /**
- * A plain web link in a message, in Raft Desktop with its web preview view:
- * whether it can open beside the conversation, opening it either way, and
- * the native right-click menu's Open Beside.
- * MessageWebLink decides when; the rules of what opens beside stay
- * webPreviewStore's (http(s), not Raft's own hosts, no credentials, a
- * conversation to open beside).
- */
-
-/** Whether `href` can open beside the conversation `from` is in, in the native view. */
-export function canOpenWebLinkBeside(href: string, from: Element | null, raftHostnames: readonly string[]): boolean {
-  return webPreviewTarget(href, raftHostnames) !== null && hostForActivation(from) !== null;
-}
-
-/**
- * Opens the link beside the conversation, or, where it can't, in the system browser. `via`: the entry it came from,
- * for web_preview_opened (a content link the router decided, or the native link menu's Open Beside).
+ * A web link the link decision sent to Raft (pageLinkOpener), laid out with workspace tabs off: beside the
+ * conversation (webPreviewStore's rules: http(s), not Raft's own hosts, no credentials, a conversation to open
+ * beside), or, where it can't, in the system browser. `via`: the entry it came from,
+ * for web_preview_opened (a content link the router decided, or the native link menu's Open in Raft).
  */
 export function openWebLinkBeside(href: string, from: HTMLElement | null, raftHostnames: readonly string[], via: "content_link" | "link_menu" = "content_link"): void {
   if (activateBeside(href, from, raftHostnames, true)) trackWebPreviewOpened(via, "beside");
@@ -196,16 +187,15 @@ export function openCardLinkBeside(href: string, from: HTMLElement | null, raftH
 }
 
 /**
- * Opens the link in a new tab of the conversation's built-in browser, behind the tab in front (a middle
- * click); with no browser open yet, or on a shell without tabs, as openWebLinkBeside.
+ * A web link the link decision sent to Raft behind (a middle click), laid out with workspace tabs off: a new tab of
+ * the conversation's built-in browser, behind the tab in front; with no browser open yet, or on a shell without
+ * tabs, as openWebLinkBeside. Layout only: what the address is was decided with it (linkRouter).
  */
 export function openWebLinkBehind(href: string, from: HTMLElement | null, raftHostnames: readonly string[]): void {
-  const anchor = from?.isConnected ? from : null;
-  const target = webPreviewTarget(href, raftHostnames);
-  const conversationId = target ? hostForActivation(anchor) : null;
+  const conversationId = hostForActivation(from?.isConnected ? from : null);
   const browsers = useBrowserTabsStore.getState();
-  if (target && conversationId && getDesktopBridge()?.webPreview?.tabs && browserOf(browsers, conversationId)) {
-    if (browsers.openUrlInTab(conversationId, target.href, { background: true })) trackWebPreviewOpened("content_link", "background");
+  if (conversationId && getDesktopBridge()?.webPreview?.tabs && browserOf(browsers, conversationId)) {
+    if (browsers.openUrlInTab(conversationId, href, { background: true })) trackWebPreviewOpened("content_link", "background");
     return;
   }
   openWebLinkBeside(href, from, raftHostnames);
@@ -213,7 +203,7 @@ export function openWebLinkBehind(href: string, from: HTMLElement | null, raftHo
 
 /**
  * A Raft App's link, opened from Raft's own App entry (an App link card's link, `appTabLinkProps`, or any link to an
- * App installed on this Server, openInstalledAppBeside; WebLinkRouter): beside the conversation, in a tab of
+ * App installed on this Server; the link decision, pageLinkOpener): beside the conversation, in a tab of
  * the built-in browser that is that App's (its top-level navigations to the App's origin carry `Raft-Host: desktop`,
  * so the App starts its Log in with Raft, which the shell takes in the app). Whatever How web links open says: the
  * system browser could neither send the header nor take the sign-in. False where it can't open there (no
@@ -235,7 +225,7 @@ export interface AppLinkElsewhere {
   open: (href: string) => boolean;
 }
 
-/** The one AppLinkElsewhere set now, in a store so a link's ↗ (useOpensAsAppTab) follows it being set. */
+/** The one AppLinkElsewhere set now, in a store so a link's ↗ (useOpensInRaft) follows it being set. */
 export const useAppLinkElsewhereStore = create<{ elsewhere: AppLinkElsewhere | null }>(() => ({ elsewhere: null }));
 
 export function setAppLinkElsewhere(elsewhere: AppLinkElsewhere | null): () => void {
@@ -277,43 +267,30 @@ export function openAppBesideConversation(href: string, conversationId: string, 
 }
 
 /**
- * A link to a Raft App installed on this Server (installedAppFor), plainly clicked, in Raft Desktop on a shell that
- * keeps the tab list: opened in Raft (openAppInRaft: as that App's tab beside the conversation, else its page in the
- * main area or its tab beside the conversation opened last), whatever How web links open says. WebLinkRouter asks
- * it for every content link; the links it doesn't see (a card button, an App's homepage on the Apps pages and on an
- * agent's page) ask it from their own click. False where it doesn't apply or can't open in Raft: the caller keeps its
- * own way.
+ * Whether a plain click on `from`, a web link to `href`, opens it in Raft, without opening anything (#proj-workspace:#506):
+ * the one decision (routeShellLink, as pageLinkOpener's for a plain click: an installed App's link, `appLink` for a
+ * card's own App link, or another site by How web links open; not chosen yet asks, so not yet in Raft), then whether
+ * the layout can take it: a workspace tab with workspace_tabs_v0 on; else a conversation on screen to open it beside,
+ * or, for an App, its page in the main area or a conversation opened last (AppLinkElsewhere). Where it does, the link
+ * takes no ↗ and no "(opens in a new tab)" (raft-design navigation.md, "Links that leave Raft").
  */
-export function openInstalledAppBeside(href: string, from: HTMLElement | null, raftHostnames: readonly string[]): boolean {
-  if (!getDesktopBridge()?.webPreview?.tabs?.list || !installedAppFor(href)) return false;
-  return openAppInRaft(href, from, raftHostnames);
-}
-
-/**
- * Whether a plain click on `from`, an App's link to `href` (installedAppFor, or a card's `appTabLinkProps`), opens it
- * in Raft (openAppInRaft), without opening anything: Raft Desktop on a shell that keeps the tab list, an address Raft
- * shows, and a conversation to open it beside, or else the App's page in the main area or a conversation opened last
- * (AppLinkElsewhere). Where it does, the link takes no ↗ and no "(opens in a new tab)" (raft-design navigation.md,
- * "Links that leave Raft").
- */
-export function opensAsAppTab(href: string, from: Element | null, raftHostnames: readonly string[]): boolean {
-  if (!getDesktopBridge()?.webPreview?.tabs?.list) return false;
-  const target = webPreviewTarget(href, raftHostnames);
-  if (target === null || !canShowWebPreview(target.href, true)) return false;
-  return hostForActivation(from?.isConnected ? from : null) !== null || (useAppLinkElsewhereStore.getState().elsewhere?.can(target.href) ?? false);
+export function opensInRaft(href: string, from: Element | null, raftHostnames: readonly string[], { appLink = false }: { appLink?: boolean } = {}): boolean {
+  const view = getDesktopBridge()?.webPreview ?? null;
+  if (!view) return false;
+  const anchor = from?.isConnected ? from : null;
+  // An object window lays out nothing in Raft (pageLinkOpener: the system browser from there).
+  if (anchor && anchor.ownerDocument !== document) return false;
+  const appOrigins = view.tabs?.list ? raftAppOriginsFor(href, anchor, appLink || undefined) : [];
+  const { target, outcome } = routeShellLink(href, "plain", readWebLinkOpenPreference(), { raftHostnames, appOrigins, browser: true });
+  if (outcome.kind !== "browser-tab") return false;
+  if (hasShellRouter()) return true;
+  if (hostForActivation(anchor) !== null) return true;
+  return target === "raft-app" && (useAppLinkElsewhereStore.getState().elsewhere?.can(href) ?? false);
 }
 
 /** Whether a click is a plain one (the primary button, no modifier): the only click an App's tab takes. */
 export function isPlainClick(event: { button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }): boolean {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
-}
-
-/** A link's own click handler (a link WebLinkRouter doesn't decide for): openInstalledAppBeside on a plain click, the link's own way otherwise. */
-export function openInstalledAppOnPlainClick(
-  event: { button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; currentTarget: HTMLAnchorElement; preventDefault: () => void },
-  raftHostnames: readonly string[],
-): void {
-  if (isPlainClick(event) && openInstalledAppBeside(event.currentTarget.href, event.currentTarget, raftHostnames)) event.preventDefault();
 }
 
 interface OfferedLink {
@@ -322,27 +299,28 @@ interface OfferedLink {
   raftHostnames: readonly string[];
 }
 
-/** The link last right-clicked: the only one the native menu's Open Beside may open. */
+/** The link last right-clicked: the only one the native menu's Open in Raft may open. */
 let offered: OfferedLink | null = null;
 const subscribed = new WeakSet<DesktopWebPreviewBridge>();
 
 /**
- * Called from the link's `contextmenu` event: the shell's native menu for
- * this right-click then offers Open Beside (beside its Open in Browser), and
- * picking it opens the link beside the conversation it is in. Nothing on a
- * shell without the two bridge methods: its menu stays as it was.
+ * Called from the link's `contextmenu` event: the shell's native menu for this right-click then offers Open in Raft
+ * (beside its Open in Browser) for any page Raft can show, and picking it opens the link in Raft, asked for by name
+ * (the one decision, never asking): laid out as any open in Raft, a workspace tab with workspace tabs on, else beside
+ * the conversation, or the system browser where none on screen can take it (#proj-workspace:#506). Nothing on a shell
+ * without the two bridge methods: its menu stays as it was.
  */
 export function offerWebLinkMenu(bridge: DesktopWebPreviewBridge, href: string, element: HTMLElement, raftHostnames: readonly string[]): void {
   if (!bridge.offerLinkMenu || !bridge.onOpenLinkBeside) return;
   const target = webPreviewTarget(href, raftHostnames);
-  if (!target || hostForActivation(element) === null) return;
+  if (!target) return;
   if (!subscribed.has(bridge)) {
     subscribed.add(bridge);
     // Kept for the page's life: one listener, whichever link is right-clicked.
     bridge.onOpenLinkBeside((url) => {
       const link = offered;
       if (!link || webPreviewTarget(url, link.raftHostnames)?.href !== link.url) return;
-      openWebLinkBeside(link.url, link.element, link.raftHostnames, "link_menu");
+      openObject({ kind: "page", url: link.url }, { from: "conversation", triggerEl: link.element, analyticsSource: PAGE_LINK_MENU });
     });
   }
   offered = { url: target.href, element, raftHostnames };

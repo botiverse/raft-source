@@ -1,7 +1,6 @@
 import { Panel, ScrollArea, Spinner } from "@botiverse/raft-ui";
 import { useEffect, useMemo } from "react";
 import type { ReactNode } from "react";
-import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 import { useServerStore } from "../../store/serverStore";
 import { CurrentServerNotificationsCard } from "./notifications/NotificationSettingsSection";
 import { useMobileBack } from "../../hooks/useAppNavigate";
@@ -11,10 +10,13 @@ import { useIntl } from "react-intl";
 import PanelHeader from "../ui/PanelHeader";
 import { SettingsSubPageTitle } from "./SettingsSubPageTitle";
 import IMBridgesSettingsSection from "./IMBridgesSettingsSection";
-import { isSlackBridgeSurfaceEnabled } from "./slackBridgeVisibility";
+import { useIMBridgesSurfaceGate } from "./useIMBridgesSurfaceGate";
 import { useChannelStore } from "../../store/channelStore";
 import { hasChatSurfaces } from "../../embed";
-import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { useServerFeatureFlag, VOICE_DICTATION_FEATURE_FLAG_KEY } from "../../store/serverFeatureFlags";
+import { isImBridgeProviderId } from "@botiverse/raft-shared";
+import { imBridgeProviderDefinition } from "../../features/settings/im-bridges/imBridgeProviderDefinitions";
+import { canUseComposerVoiceDictation } from "../../features/composer/voiceDictationGate";
 import {
   SETTINGS_TAB_TITLE_ID,
   canOpenSettingsTab,
@@ -30,6 +32,7 @@ import { useParams } from "react-router-dom";
 import { useScrollToSettingsSection } from "../../features/settings/shared/useScrollToSettingsSection";
 import { useSettingsSearchLifetime } from "../../features/settings/search/settingsSearchStore";
 import { NotificationsTabContent } from "../../features/settings/notifications/NotificationsTabContent";
+import { VoiceDictationTabContent } from "../../features/settings/voice-dictation/VoiceDictationTabContent";
 import type { PublicTranslationSettingsContext } from "../../features/settings/language-region/publicTranslationSettingsContext";
 import { LanguageRegionSection } from "../../features/settings/language-region/LanguageRegionSection";
 import { LabsTabContent } from "../../features/settings/labs/LabsTabContent";
@@ -63,19 +66,24 @@ export function SettingsPanel({
     if (!hasChatSurfaces() && settingsServerId) void useChannelStore.getState().loadChannels();
   }, [settingsServerId]);
   const requestedSettingsTab = normalizeSettingsTab(tabProp);
-  const slackBridgeGate = useServerFeatureFlag(SLACK_BRIDGE_FEATURE_FLAG_KEYS.master);
-  const slackBridgeEnabled = isSlackBridgeSurfaceEnabled(slackBridgeGate);
-  const personalAccountsGate = useServerFeatureFlag(MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY);
+  // IM bridges shows when any provider's flag is on for this server.
+  const imBridgesGate = useIMBridgesSurfaceGate();
+  const voiceDictationGate = useServerFeatureFlag(VOICE_DICTATION_FEATURE_FLAG_KEY);
   const { capabilities, role } = useServerPermissions();
+  const voiceDictationAllowed = canUseComposerVoiceDictation({
+    flagEnabled: voiceDictationGate.enabled,
+    serverRole: role,
+  });
   // A gated tab opened directly (a link, the App's embed) waits for its flag
   // instead of showing Account until it arrives and then switching
   // (#triage:#166). Only a flag that is off falls back to Account. App
-  // authorizations is everyone's (its link previews), but waits for the flag
-  // that adds its Connected accounts, so they don't appear above what's shown.
-  const gatedTabPending = (requestedSettingsTab === "im-bridges" && !slackBridgeGate.resolved)
-    || (requestedSettingsTab === "authorized-accounts" && role !== "guest" && !personalAccountsGate.resolved);
-  const gatedTabClosed = (requestedSettingsTab === "im-bridges" && !slackBridgeEnabled)
-    || (requestedSettingsTab === "authorized-accounts" && !canViewAppAuthorizations(role));
+  // authorizations doesn't wait: it is everyone's (its link previews), and the
+  // accounts its flags add come below them, so they move nothing (#proj-raft-ui:#351).
+  const gatedTabPending = (requestedSettingsTab === "im-bridges" && !imBridgesGate.resolved)
+    || (requestedSettingsTab === "voice-dictation" && !publicSurface && role !== "guest" && !voiceDictationGate.resolved);
+  const gatedTabClosed = (requestedSettingsTab === "im-bridges" && !imBridgesGate.enabled)
+    || (requestedSettingsTab === "authorized-accounts" && !canViewAppAuthorizations(role))
+    || (requestedSettingsTab === "voice-dictation" && (publicSurface || !voiceDictationAllowed));
   const settingsTab = gatedTabPending
     ? requestedSettingsTab
     : gatedTabClosed || !canOpenSettingsTab(requestedSettingsTab, capabilities)
@@ -88,7 +96,16 @@ export function SettingsPanel({
   // page: its own title, and back goes to Account.
   const subPage = useParams()["*"];
   const deleteAccount = settingsTab === "account" && subPage === "delete";
-  const activeLabel = formatMessage({ id: deleteAccount ? "accountDeletion.action" : SETTINGS_TAB_TITLE_ID[settingsTab] });
+  // IM bridges › <provider>: a connection's page, back to IM bridges. Only for a provider that is on: an address for
+  // one that is off (Feishu's in production) shows the overview, titled as such.
+  const imBridgeConnection = settingsTab === "im-bridges" && isImBridgeProviderId(subPage) && imBridgesGate.providers.includes(subPage)
+    ? subPage
+    : null;
+  const activeLabel = formatMessage({
+    id: deleteAccount
+      ? "accountDeletion.action"
+      : imBridgeConnection ? imBridgeProviderDefinition(imBridgeConnection).nameId : SETTINGS_TAB_TITLE_ID[settingsTab],
+  });
   const serverSlug = useServerStore((s) => s.current?.slug);
   useScrollToSettingsSection();
   // A phone's settings page keeps Search settings' query for Back to the results.
@@ -98,7 +115,9 @@ export function SettingsPanel({
   // (@stdrc 2026-04-30 #proj-uiux:c8711d2a), every level-2+ view must
   // cover the tab bar and show a top-left back button — so we pop back
   // to the Settings tab home here.
-  const onMobileBack = useMobileBack(serverSlug ? `/s/${serverSlug}/settings${deleteAccount ? "/account" : ""}` : "/");
+  const onMobileBack = useMobileBack(serverSlug
+    ? `/s/${serverSlug}/settings${deleteAccount ? "/account" : imBridgeConnection ? "/im-bridges" : ""}`
+    : "/");
   // embed=1: the mobile app renders this tab inside an in-app WebView with its
   // own native header (Administration/Billing pattern, botiverse/mobile#868).
   // Drop the panel header so the page isn't double-chromed; content only.
@@ -124,6 +143,12 @@ export function SettingsPanel({
             <SettingsSubPageTitle
               tabLabel={formatMessage({ id: "settings.tabs.account" })}
               tabHref={`/s/${serverSlug}/settings/account`}
+              title={activeLabel}
+            />
+          ) : imBridgeConnection && serverSlug ? (
+            <SettingsSubPageTitle
+              tabLabel={formatMessage({ id: "settings.tabs.imBridges" })}
+              tabHref={`/s/${serverSlug}/settings/im-bridges`}
               title={activeLabel}
             />
           ) : undefined}
@@ -152,6 +177,7 @@ export function SettingsPanel({
         {settingsTab === "language-region" && <LanguageRegionSection publicContext={publicTranslationContext} />}
         {settingsTab === "appearance" && <AppearanceSection publicSurface={publicSurface} />}
         {settingsTab === "notifications" && <NotificationsTabContent />}
+        {settingsTab === "voice-dictation" && !gatedTabPending && <VoiceDictationTabContent />}
         {settingsTab === "theme" && <ServerThemeSection />}
         {settingsTab === "server-notifications" && <CurrentServerNotificationsCard />}
         {settingsTab === "server" && <ServerTabContent />}

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
+import { workerOneLine as one } from "@botiverse/raft-shared";
 
 /**
  * What the agent credential proxy remembers about a launch whose proxy token
@@ -62,7 +63,7 @@ function stableEntryInstruction(stableEntryPath: string | null): string {
   if (!stableEntryPath) {
     return "call raft through the agent's stable entry, `cli-transport/<agent id>/current/raft` under the Raft home, instead of `raft`";
   }
-  return `run \`${stableEntryPath} <command>\` instead of \`raft <command>\`, or put \`${path.dirname(stableEntryPath)}\` first on that process's PATH`;
+  return `run \`${one(stableEntryPath)} <command>\` instead of \`raft <command>\`, or put \`${one(path.dirname(stableEntryPath))}\` first on that process's PATH`;
 }
 
 /**
@@ -158,8 +159,8 @@ export function noSessionRoute(method: string, pathname: string): { allowed: boo
  * handle (`AgentConfig.name`); without one, "this agent".
  */
 export function noSessionNotAllowedRefusal(agentHandle: string | null): LocalProxyRefusal {
-  const agent = agentHandle ? `@${agentHandle}` : "this agent";
-  const agentPossessive = agentHandle ? `@${agentHandle}'s` : "this agent's";
+  const agent = agentHandle ? `@${one(agentHandle)}` : "this agent";
+  const agentPossessive = agentHandle ? `@${one(agentHandle)}'s` : "this agent's";
   const command = "This call";
   return {
     status: 403,

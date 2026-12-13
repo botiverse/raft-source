@@ -79,20 +79,6 @@ test("Antigravity's usage is read without SSH variables and with AGY_CLI_DISABLE
   assert.deepEqual(probeOptions, [{ env: expectedEnv }]);
   assert.deepEqual(given, [{ env: expectedEnv, timeoutMs: 1234, limitResetDetails: false }]);
   assert.equal(snapshot.accounts[0]?.health, "reauth_required", "not signed in to agy");
-
-  // #oar-raft:#71 (OAR 0.137.0): explicit manual refreshes opt into print-mode reads.
-  given.length = 0;
-  await readOarAccountUsage({ ...BASE, provider: "antigravity", allowPrintMode: true, deps: { runtime, timeoutMs: 1234 } });
-  assert.deepEqual(given, [{ env: expectedEnv, timeoutMs: 1234, limitResetDetails: false, allowPrintMode: true }]);
-});
-
-test("#oar-raft:#71: real Antigravity OAR 0.137.0 accountUsage refuses print mode by default without spawning agy", async () => {
-  const { antigravityRuntime } = await import("@botiverse/oar");
-  const result = await antigravityRuntime.accountUsage!(
-    { kind: "available", via: "executable", command: "/nonexistent/agy", version: "1.5.18" },
-    { timeoutMs: 5_000 },
-  );
-  assert.deepEqual(result, { kind: "unsupported", reason: "print_mode_disabled" });
 });
 
 // task #1282 (Tenny, #oar-raft:e385094a): OAR 0.113 would read through

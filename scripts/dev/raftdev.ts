@@ -884,6 +884,22 @@ function formatTimestamp(seconds: number | null): string {
  */
 let serviceEnvDir: DevEnvDir | null = null;
 
+/**
+ * The window shell drops every RAFT_* / SLOCK_* it inherited (from the tmux
+ * server, the login profile, or a managed agent shell: RAFT_HOME, agent token,
+ * server URL, ...) before the command runs, so a dev process never resolves the
+ * host's real Raft home or credentials. The values raftdev means to give a
+ * process are assigned in its command line, after this. SLOCK_AGENT_ID is the
+ * session's own (tmuxSessionAgentEnvArgs) and stays. SLOCKDEV_* is not matched.
+ */
+const SCRUB_INHERITED_RAFT_ENV =
+  `for v in $(compgen -e); do case "$v" in RAFT_*|SLOCK_*) [ "$v" = ${SLOCK_AGENT_ID_ENV} ] || unset "$v";; esac; done; `;
+
+/** `SLOCK_HOME=<home> RAFT_HOME=<home>`: the daemon/computer prefer RAFT_HOME, so both name the dev home. */
+export function devHomeEnvAssign(home: string): string {
+  return `${envAssign("SLOCK_HOME", home)} ${envAssign("RAFT_HOME", home)}`;
+}
+
 // Wraps a command so tmux window prints its exit status then drops into a
 // login shell — identical contract to bash slockdev's run_tmux_shell_command.
 // New tmux windows don't inherit this process's env (the tmux server may be
@@ -894,7 +910,7 @@ export function tmuxShellCommand(
   carry: { NODE_COMPILE_CACHE?: string; TMPDIR?: string },
   shell: string,
 ): string {
-  let exports = "";
+  let exports = SCRUB_INHERITED_RAFT_ENV;
   for (const name of ["NODE_COMPILE_CACHE", "TMPDIR"] as const) {
     const value = carry[name];
     if (value) exports += `export ${envAssign(name, value)}; `;
@@ -3871,7 +3887,7 @@ function cmdStart(args: string[], preview?: PreviewStartHooks): void {
     // whenever a worker is in play — local (derived secret) or remote (the secret
     // the dev supplied for the remote worker, if any).
     if (scopeAttestationSecret) serverCmd += `${envAssign("SCOPE_ATTESTATION_SECRET", scopeAttestationSecret)} `;
-    serverCmd += `${envAssign("SLOCK_HOME", e.SLOCK_HOME)} `;
+    serverCmd += `${devHomeEnvAssign(e.SLOCK_HOME)} `;
     // Tell every machine attached to this server (including a `raft-computer`
     // started outside raftdev) to upload traces to this env's worker, not the
     // production default. Daemons accept it only for loopback or the
@@ -3984,7 +4000,7 @@ function cmdStart(args: string[], preview?: PreviewStartHooks): void {
   // bit that changes between latency-off and latency-on.
   const webServerPort = latencyProfile ? e.LATENCY_PROXY_PORT : e.SERVER_PORT;
   let webCmd = "";
-  webCmd += `${envAssign("SLOCK_HOME", e.SLOCK_HOME)} `;
+  webCmd += `${devHomeEnvAssign(e.SLOCK_HOME)} `;
   webCmd += `${envAssign("SLOCK_SERVER_PORT", String(webServerPort))} `;
   webCmd += `${envAssign("VITE_DEV_PORT", String(e.WEB_PORT))} `;
   webCmd += `${envAssign("VITE_DEPLOYMENT_ENV", "slockdev")} `;
@@ -4042,7 +4058,7 @@ function cmdStart(args: string[], preview?: PreviewStartHooks): void {
     daemonCmd += `${envAssign("SLOCK_DAEMON_TRACE_UPLOAD_MIN_FILE_AGE_MS", "1000")} `;
     daemonCmd += `${envAssign("SLOCK_DAEMON_TRACE_UPLOAD_INTERVAL_MS", "5000")} `;
   }
-  daemonCmd += `${envAssign("SLOCK_HOME", e.SLOCK_HOME)} `;
+  daemonCmd += `${devHomeEnvAssign(e.SLOCK_HOME)} `;
   daemonCmd += `pnpm --filter @botiverse/raft-daemon dev -- --server-url ${shellQuote(`http://localhost:${e.SERVER_PORT}`)} --api-key-file ${shellQuote(machineApiKeyFile)} --computer-version ${shellQuote(workspaceComputerVersion())}`;
   if (startDaemon) {
     runRequiredTmux(
@@ -4055,7 +4071,7 @@ function cmdStart(args: string[], preview?: PreviewStartHooks): void {
 
   if (traceWorker) {
     let twCmd = "";
-    twCmd += `${envAssign("SLOCK_HOME", e.SLOCK_HOME)} `;
+    twCmd += `${devHomeEnvAssign(e.SLOCK_HOME)} `;
     twCmd += `${envAssign("SCOPE_ATTESTATION_SECRET", scopeAttestationSecret)} `;
     twCmd += `${envAssign("TRACE_UPLOAD_WORKER_SECRET", traceWorkerSecret)} `;
     twCmd += `${envAssign("TRACE_UPLOAD_MAX_BYTES", "52428800")} `;

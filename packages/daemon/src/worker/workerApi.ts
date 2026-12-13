@@ -10,7 +10,7 @@
 
 import {
   formatWorkerDuration,
-  workerEndUnpushedWarning,
+  workerEndUnpushedRefusal,
   hasWorthRememberingSection,
   noWorkerHoldsRefusal,
   WORKER_BRIEF_EMPTY,
@@ -28,23 +28,31 @@ import {
   WORKER_RULE_MAX_BYTES,
   WORKER_TARGET_MISSING,
   WORKER_TEXT_MAX_BYTES,
+  WORKER_SEND_ALL_NONE,
+  WORKER_SEND_ONE_WAY,
+  WORKER_SEND_TO_MAX,
+  WORKER_SEND_TO_TOO_MANY,
   workerTextTooLong,
   workerTooLongRefusal,
   workerVerbUnknownText,
   parseRaftRefTarget,
   workerExpiresInRefusal,
+  workerNoOutputAfterRefusal,
+  WORKER_NO_OUTPUT_AFTER_MIN_MS,
   workerPersonHandle,
   workerReportKindRefusal,
   WORKER_FOLLOW_TARGET_MISSING,
   workerFollowCapText,
   workerFollowHeldText,
   workerFollowNotAppItemText,
+  workerLabelOrNull,
+  workerOneLine as one,
   type DaemonApiResponseByRoute,
   type WorkerReportKind,
 } from "@botiverse/raft-shared";
 import { workerRunsOn, type WorkerHost, type WorkerInfo, type WorkerSelfEnd } from "./workerHost";
 import { WorkerStartFailed, WorkerStartRefused } from "./workerStartChecks";
-import { parseAppItemTarget } from "./delegationTable";
+import { objectName, parseAppItemTarget, sourceThreadName } from "./delegationTable";
 import { parseWorkerName } from "./workerIdentity";
 import { workerEndObjectNotHeldText, workerStopHoldsSeveralText, workerWaitingOnParentText } from "./workerText";
 
@@ -72,7 +80,7 @@ const ok = <T extends Record<string, unknown>>(body: T): WorkerApiAnswer => ({ s
 
 /** #22: the conversations a Worker holds in full, as its copy shows them (`object` is only the last one shown). */
 function fullObjects(info: WorkerInfo): string[] {
-  return info.holdings.flatMap((holding) => (holding.mode === "full" ? [holding.object.target] : []));
+  return info.holdings.flatMap((holding) => (holding.mode === "full" ? [objectName(holding.object)] : []));
 }
 
 /** `objects` where it says more than `object` does (none, or several); with exactly one, today's answer. */
@@ -86,10 +94,10 @@ function text(value: unknown): string {
 
 /** A parent running a Worker's verb (Sage); a Worker's parent verbs are refused by the proxy first. */
 function onlyForWorkerText(verb: string): string {
-  if (verb === "report") return "raft worker report is for a Worker, not for you.\nNext: to tell a Worker something, raft worker send <object or worker>.";
-  if (verb === "end") return "raft worker end is for a Worker, not for you.\nNext: to take a conversation back, raft worker stop <object or worker>.";
+  if (verb === "report") return "raft worker report is for a Worker, not for you.\nNext: to tell a Worker something, raft worker send <conversation or worker>.";
+  if (verb === "end") return "raft worker end is for a Worker, not for you.\nNext: to take a conversation back, raft worker stop <conversation or worker>.";
   if (verb === "follow") return "raft worker follow is for a Worker, not for you: an app item's notices come to you unless one of your Workers follows it.\nNext: to see them, raft inbox check.";
-  return `raft worker ${verb} is for a Worker, not for you.`;
+  return `raft worker ${one(verb)} is for a Worker, not for you.`;
 }
 
 export async function handleWorkerApiRequest(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerApiAnswer> {
@@ -110,6 +118,9 @@ export async function handleWorkerApiRequest(host: WorkerHost, request: WorkerAp
       return await runtimes(host, request);
     case "send":
       return request.method === "POST" ? send(host, request) : { status: 405, body: { error: "method not allowed" } };
+    // #37: `raft worker send --all / --to`, one message to several Workers.
+    case "broadcast":
+      return request.method === "POST" ? broadcast(host, request) : { status: 405, body: { error: "method not allowed" } };
     case "stop":
       return request.method === "POST" ? stop(host, request) : { status: 405, body: { error: "method not allowed" } };
     // #22 (docs/contracts/worker-holdings.md): conversations for a running Worker, and back.
@@ -118,7 +129,7 @@ export async function handleWorkerApiRequest(host: WorkerHost, request: WorkerAp
     case "undelegate":
       return request.method === "POST" ? undelegate(host, request) : { status: 405, body: { error: "method not allowed" } };
     default:
-      return { status: 404, body: { error: workerVerbUnknownText(verb) } };
+      return { status: 404, body: { error: workerVerbUnknownText(one(verb)) } };
   }
 }
 
@@ -139,7 +150,17 @@ async function start(host: WorkerHost, request: WorkerApiRequest): Promise<Worke
   }
   const expiresInMs = body.expiresInMs;
   if (expiresInMs !== undefined && (typeof expiresInMs !== "number" || !Number.isInteger(expiresInMs) || expiresInMs <= 0 || expiresInMs > WORKER_MAX_EXPIRES_MS)) {
-    return refused(workerExpiresInRefusal(typeof expiresInMs === "number" ? formatWorkerDuration(expiresInMs) : String(expiresInMs)), 400);
+    return refused(workerExpiresInRefusal(one(typeof expiresInMs === "number" ? formatWorkerDuration(expiresInMs) : String(expiresInMs))), 400);
+  }
+  // `--no-output-after` (the CLI checked it; a caller that did not is told the same): 0 (off), or 5m to 24h.
+  const noOutputAfterMs = body.noOutputAfterMs;
+  if (noOutputAfterMs !== undefined && (typeof noOutputAfterMs !== "number" || !Number.isInteger(noOutputAfterMs) || noOutputAfterMs < 0 || noOutputAfterMs > WORKER_MAX_EXPIRES_MS || (noOutputAfterMs > 0 && noOutputAfterMs < WORKER_NO_OUTPUT_AFTER_MIN_MS))) {
+    const given = typeof noOutputAfterMs === "number" && Number.isFinite(noOutputAfterMs) && noOutputAfterMs > 0 ? formatWorkerDuration(noOutputAfterMs) : String(noOutputAfterMs);
+    const short = typeof noOutputAfterMs === "number" && Number.isInteger(noOutputAfterMs) && noOutputAfterMs > 0 && noOutputAfterMs < WORKER_NO_OUTPUT_AFTER_MIN_MS;
+    // The target is given as it came: the builder repeats a flag in its command only when it is one plain line
+    // (shared plainFlags), so a target with a line break leaves the command without `--target`, never folded into it
+    // (packages/cli/AGENTS.md, "A target with a line break is `?`").
+    return refused(workerNoOutputAfterRefusal(one(given), short ? "short" : "invalid", target ? { target } : {}), 400);
   }
   const source = body.taskSourceMessageId;
   // A retry of a start that timed out (the same workerId, sequential or concurrent): the host answers with the
@@ -151,28 +172,37 @@ async function start(host: WorkerHost, request: WorkerApiRequest): Promise<Worke
       ...(target ? { object: { target, ...(source !== undefined ? { taskSourceMessageId: typeof source === "string" ? source : null } : {}) } } : {}),
       rule: typeof body.rule === "string" ? body.rule : null,
       ...(typeof expiresInMs === "number" ? { expiresInMs } : {}),
+      ...(typeof noOutputAfterMs === "number" ? { noOutputAfterMs } : {}),
       taskTitle: typeof body.taskTitle === "string" ? body.taskTitle : null,
       ...(typeof body.workerId === "string" && body.workerId ? { workerId: body.workerId } : {}),
       ...(typeof body.model === "string" && body.model.trim() ? { model: body.model.trim() } : {}),
       ...(typeof body.reasoningEffort === "string" && body.reasoningEffort.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {}),
       ...(typeof body.runtime === "string" && body.runtime.trim() ? { runtime: body.runtime.trim() } : {}),
       ...(Array.isArray(body.also) ? { also: body.also.filter((each): each is string => typeof each === "string") } : {}),
+      ...(typeof body.cwd === "string" ? { cwd: body.cwd } : {}),
+      ...(typeof body.label === "string" ? { label: body.label } : {}),
     });
     const info = host.listWorkers(request.agentId).find((worker) => worker.name === name);
     const first = info?.holdings.find((holding) => holding.mode === "full");
     const firstObject = first?.mode === "full" ? first.object : null;
-    const sourceThread = firstObject?.kind === "task" ? firstObject.sourceThread : null;
+    const sourceThread = firstObject ? sourceThreadName(firstObject) : null;
     const sharesSourceWith = sourceThread ? host.sharingSourceWith(request.agentId, name) : [];
     // What it runs on: the CLI tells an older daemon (no `runtime`), which ignored --model and --effort, by its absence.
     return ok({
       worker: name,
       // #22: a start without a target: no `object`, `objects: []`.
-      ...(target ? { object: firstObject?.target ?? target } : { objects: [] }),
+      ...(target ? { object: firstObject ? objectName(firstObject) : target } : { objects: [] }),
       ...(sourceThread ? { sourceThread } : {}),
       ...(sharesSourceWith.length > 0 ? { sharesSourceWith } : {}),
       ...(info ? { runtime: info.runtimeId, model: info.model, reasoningEffort: info.reasoningEffort, sameAsYours: info.sameAsParent } : {}),
       // Said back when asked, so the CLI tells an older daemon (which ignores --also) by its absence.
       ...(Array.isArray(body.also) ? { also: info?.also ?? [] } : {}),
+      // Said back when given (as the daemon keeps it), so the CLI tells an older daemon (which ignores it) by its absence.
+      ...(typeof noOutputAfterMs === "number" ? { noOutputAfterMs } : {}),
+      // #40: said back when given (its real path), so the CLI tells an older daemon (which ignores --cwd) by its absence.
+      ...(typeof body.cwd === "string" && info?.cwd ? { cwd: info.cwd, ...(info.cwdNoCommit ? { cwdNoCommit: true } : {}) } : {}),
+      // #40: said back as kept (folded), so the CLI tells an older daemon (which ignores --name) by its absence.
+      ...(typeof body.label === "string" && info?.label ? { label: info.label } : {}),
     } satisfies DaemonApiResponseByRoute["workerStart"]);
   } catch (error) {
     if (error instanceof WorkerStartRefused) {
@@ -180,7 +210,7 @@ async function start(host: WorkerHost, request: WorkerApiRequest): Promise<Worke
       host.noteStartRefused(request.agentId, error.code, !target ? "none" : parseRaftRefTarget(target)?.kind === "task" ? "task" : "thread");
       const status = error.code === "object_delegated" ? 409
         : error.code === "holdings_upgrade_required" ? 409
-        : error.code === "worker_model_unknown" || error.code === "worker_effort_unknown" || error.code === "worker_choice_pinned" || error.code === "worker_runtime_unknown" || error.code === "worker_also_refused" ? 400
+        : error.code === "worker_model_unknown" || error.code === "worker_effort_unknown" || error.code === "worker_choice_pinned" || error.code === "worker_runtime_unknown" || error.code === "worker_also_refused" || error.code === "worker_cwd_refused" || error.code === "worker_label_refused" ? 400
         : 403;
       return refused(error.message, status);
     }
@@ -189,8 +219,10 @@ async function start(host: WorkerHost, request: WorkerApiRequest): Promise<Worke
   }
 }
 
-function row(host: WorkerHost, info: WorkerInfo, now: number): DaemonApiResponseByRoute["workerList"]["workers"][number] {
+function row(host: WorkerHost, info: WorkerInfo, now: number, steps = false): DaemonApiResponseByRoute["workerList"]["workers"][number] {
   const progress = host.progressOf(info.parentAgentId, info.name);
+  // What the daemon saw it do (Worker observability); its last steps only for a list filtered to it.
+  const observed = host.observedOf(info.key, { steps });
   const at = progress ? Date.parse(progress.createdAt) : Number.NaN;
   const objects = fullObjects(info);
   return {
@@ -209,6 +241,8 @@ function row(host: WorkerHost, info: WorkerInfo, now: number): DaemonApiResponse
     sameAsYours: info.sameAsParent,
     follows: host.followsOf(info.parentAgentId, info.name),
     ...(info.also.length > 0 ? { also: info.also } : {}),
+    ...(info.label ? { label: info.label } : {}),
+    ...(observed ? { observed } : {}),
   };
 }
 
@@ -227,7 +261,9 @@ function list(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswer {
   const workers = filter
     ? host.findWorkers(request.agentId, filter)
     : host.listWorkers(request.agentId);
-  return ok({ workers: workers.map((info) => row(host, info, now)) } satisfies DaemonApiResponseByRoute["workerList"]);
+  // Filtered to one Worker: its last steps too (the plain list stays one line per Worker).
+  const steps = Boolean(filter) && workers.length === 1;
+  return ok({ workers: workers.map((info) => row(host, info, now, steps)), computer: host.observedComputer() } satisfies DaemonApiResponseByRoute["workerList"]);
 }
 
 async function send(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerApiAnswer> {
@@ -237,19 +273,63 @@ async function send(host: WorkerHost, request: WorkerApiRequest): Promise<Worker
   if (workerTextTooLong(message, WORKER_TEXT_MAX_BYTES)) return refused(workerTooLongRefusal("message", WORKER_TEXT_MAX_BYTES), 413);
   const info = host.findWorker(request.agentId, to);
   const landed = info ? await host.sendFromParent(request.agentId, info.name, message, { interrupt: request.body.interrupt === true }) : null;
-  if (!info || !landed) return refused(noWorkerHoldsRefusal(to), 404);
+  if (!info || !landed) return refused(noWorkerHoldsRefusal(one(to)), 404);
   const objects = fullObjects(info);
   return ok({ worker: info.name, ...(objects[0] ? { object: objects[0] } : {}), landed } satisfies DaemonApiResponseByRoute["workerSend"]);
+}
+
+/**
+ * #37: the same text to several of the parent's Workers, each as a single
+ * send reaches it (into its turn where its runtime allows, else queued; never
+ * interrupting), marked as sent to them all at once. `all`: every live Worker,
+ * starting ones too, in order of start. `to`: names or conversations, in the
+ * order given; a Worker named twice gets it once. One row per recipient.
+ */
+async function broadcast(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerApiAnswer> {
+  const message = text(request.body.text);
+  const all = request.body.all === true;
+  const to = Array.isArray(request.body.to) ? request.body.to.map((each) => text(each).trim()).filter(Boolean) : [];
+  if (all === (to.length > 0)) return refused(WORKER_SEND_ONE_WAY, 400);
+  if (to.length > WORKER_SEND_TO_MAX) return refused(WORKER_SEND_TO_TOO_MANY, 400);
+  if (!message.trim()) return refused("The message is empty. Write it on stdin.", 400);
+  if (workerTextTooLong(message, WORKER_TEXT_MAX_BYTES)) return refused(workerTooLongRefusal("message", WORKER_TEXT_MAX_BYTES), 413);
+  const named: Array<{ to: string; info: WorkerInfo | null }> = all
+    ? host.listWorkers(request.agentId).map((info) => ({ to: info.name, info }))
+    : to.map((each) => ({ to: each, info: host.findWorker(request.agentId, each) }));
+  if (all && named.length === 0) return refused(WORKER_SEND_ALL_NONE, 404);
+  const seen = new Set<string>();
+  const recipients = named.filter((entry) => {
+    if (!entry.info) return true;
+    if (seen.has(entry.info.name)) return false;
+    seen.add(entry.info.name);
+    return true;
+  });
+  const count = recipients.filter((entry) => entry.info).length;
+  const results: DaemonApiResponseByRoute["workerBroadcast"]["results"] = [];
+  for (const { to: given, info } of recipients) {
+    if (!info) {
+      results.push({ to: given, refused: "no_worker" });
+      continue;
+    }
+    const objects = fullObjects(info);
+    const row = { to: given, worker: info.name, ...(objects[0] ? { object: objects[0] } : {}) };
+    const landed = await host.sendFromParent(request.agentId, info.name, message, { broadcast: count });
+    // `interrupted` is only ever an answer to --interrupt, which a broadcast never asks for.
+    results.push(landed && landed !== "interrupted" ? { ...row, landed } : { ...row, refused: "ending" });
+  }
+  const sent = results.filter((row) => row.landed).length;
+  host.traceParentBroadcast(request.agentId, { all, recipients_count: results.length, sent_count: sent, refused_count: results.length - sent, bytes: Buffer.byteLength(message) });
+  return ok({ results } satisfies DaemonApiResponseByRoute["workerBroadcast"]);
 }
 
 async function stop(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerApiAnswer> {
   const to = text(request.body.to).trim();
   const info = host.findWorker(request.agentId, to);
-  if (!info) return refused(noWorkerHoldsRefusal(to), 404);
+  if (!info) return refused(noWorkerHoldsRefusal(one(to)), 404);
   const name = parseWorkerName(info.name)!;
   // Design §10.2: a conversation of a Worker that holds several names one of them; both steps are said.
   const held = fullObjects(info);
-  if (held.length > 1 && parseWorkerName(to.toLowerCase()) !== name) return refused(workerStopHoldsSeveralText(name, to, held), 409);
+  if (held.length > 1 && parseWorkerName(to.toLowerCase()) !== name && to.toLowerCase() !== info.label) return refused(workerStopHoldsSeveralText(name, to, held), 409);
   // Its end is waited for (at most 10 s): a working directory kept because it held work is named in the answer.
   const ended = await host.stopWorkerAndWait(request.agentId, name, typeof request.body.reason === "string" ? request.body.reason : null);
   return ok({
@@ -261,6 +341,17 @@ async function stop(host: WorkerHost, request: WorkerApiRequest): Promise<Worker
     reads: (ended?.handBackReads ?? []).map((read) => ({ target: read.target, kind: read.kind, afterSeq: read.afterSeq })),
     ...(ended?.kept ? { kept: ended.kept } : {}),
   } satisfies DaemonApiResponseByRoute["workerStop"]);
+}
+
+/** A Worker given to delegate / undelegate: its id, or (#40) its name of the parent's, as a live Worker's id. */
+function workerNameOf(host: WorkerHost, agentId: string, given: string) {
+  const name = parseWorkerName(given.toLowerCase());
+  if (name) return name;
+  // Only something that can be a name asks the host (anything else is no Worker's).
+  const label = workerLabelOrNull(given.trim().toLowerCase());
+  if (!label) return null;
+  const labelled = host.listWorkers(agentId).find((worker) => worker.label === label);
+  return labelled ? parseWorkerName(labelled.name) : null;
 }
 
 /** The targets of a delegate / undelegate body: 1 to 16 non-empty strings, as given. */
@@ -279,7 +370,7 @@ function delegate(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswer 
   if (!targets) return refused(TARGETS_REFUSED, 400);
   const note = typeof body.note === "string" ? body.note : null;
   if (note !== null && workerTextTooLong(note, WORKER_BRIEF_MAX_BYTES)) return refused(workerTooLongRefusal("text", WORKER_BRIEF_MAX_BYTES), 413);
-  const name = parseWorkerName(to.toLowerCase());
+  const name = workerNameOf(host, request.agentId, to);
   const tasks = Array.isArray(body.tasks)
     ? body.tasks.flatMap((task): Array<{ target: string; sourceMessageId: string | null; title?: string | null }> => {
       const each = task as { target?: unknown; sourceMessageId?: unknown; title?: unknown } | null;
@@ -288,7 +379,7 @@ function delegate(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswer 
     })
     : [];
   const answer = name ? host.delegate({ parentAgentId: request.agentId, worker: name, targets, postOnly: body.postOnly === true, note, tasks }) : null;
-  if (!answer) return refused(noWorkerHoldsRefusal(to), 404);
+  if (!answer) return refused(noWorkerHoldsRefusal(one(to)), 404);
   return ok(answer satisfies DaemonApiResponseByRoute["workerDelegate"]);
 }
 
@@ -296,16 +387,16 @@ function undelegate(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswe
   const to = text(request.body.worker).trim();
   const targets = targetsOf(request.body.targets);
   if (!targets) return refused(TARGETS_REFUSED, 400);
-  const name = parseWorkerName(to.toLowerCase());
+  const name = workerNameOf(host, request.agentId, to);
   const answer = name ? host.undelegate(request.agentId, name, targets) : null;
-  if (!answer) return refused(noWorkerHoldsRefusal(to), 404);
+  if (!answer) return refused(noWorkerHoldsRefusal(one(to)), 404);
   return ok(answer satisfies DaemonApiResponseByRoute["workerUndelegate"]);
 }
 
 function report(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswer {
   const kind = text(request.body.kind).trim();
   if (!kind) return refused(WORKER_REPORT_KIND_MISSING, 400);
-  if (!(WORKER_REPORT_KINDS as readonly string[]).includes(kind)) return refused(workerReportKindRefusal(kind), 400);
+  if (!(WORKER_REPORT_KINDS as readonly string[]).includes(kind)) return refused(workerReportKindRefusal(one(kind)), 400);
   const message = text(request.body.text);
   if (!message.trim()) return refused(WORKER_REPORT_EMPTY, 400);
   if (workerTextTooLong(message, WORKER_TEXT_MAX_BYTES)) return refused(workerTooLongRefusal("report", WORKER_TEXT_MAX_BYTES), 413);
@@ -328,6 +419,11 @@ async function end(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerA
   let waitingOn: string | null = null;
   if (how === "done") {
     if (!hasWorthRememberingSection(message)) return refused(WORKER_END_DONE_NEEDS_SECTION, 400);
+    // #30: commits not pushed and a note that does not name their branch: refused once, before anything ends,
+    // so the Worker can still push them (if its brief says to) or name the path and branch in its note.
+    const workState = await host.workStateOfWorker(request.owner);
+    const unpushed = workState ? workerEndUnpushedRefusal(workState, message) : null;
+    if (unpushed && host.firstUnpushedRefusal(request.owner)) return refused(unpushed, 409);
     info = host.endFromWorker(request.owner, { how: "done", text: message });
   } else if (how === "waiting_on" || how === "stopped_by") {
     const who = workerPersonHandle(text(request.body.who));
@@ -343,12 +439,9 @@ async function end(host: WorkerHost, request: WorkerApiRequest): Promise<WorkerA
     return refused(WORKER_END_ONE_OF, 400);
   }
   if (!info) return refused(host.endedText(request.owner));
-  // `--done` with commits it did not push: it still ended, and is told while its turn can still push them.
-  const workState = how === "done" ? await host.workStateOfWorker(request.owner) : null;
-  const warning = workState ? workerEndUnpushedWarning(workState) : null;
   // What came back: every conversation it held (#22 follow-up: never the last one it showed, when it held none).
   const objects = fullObjects(info);
-  return ok({ ...(objects[0] ? { object: objects[0] } : {}), ...objectsField(objects), parentHandle: info.parentHandle, waitingOn, ...(warning ? { warning } : {}) } satisfies DaemonApiResponseByRoute["workerEnd"]);
+  return ok({ ...(objects[0] ? { object: objects[0] } : {}), ...objectsField(objects), parentHandle: info.parentHandle, waitingOn } satisfies DaemonApiResponseByRoute["workerEnd"]);
 }
 
 /** `raft worker end --object X --done | --waiting-on @x` (#22, design §3): that one comes back, the Worker keeps the rest. */
@@ -377,14 +470,14 @@ function follow(host: WorkerHost, request: WorkerApiRequest): WorkerApiAnswer {
   const given = text(request.body.target).trim();
   if (!given) return refused(WORKER_FOLLOW_TARGET_MISSING, 400);
   const item = parseAppItemTarget(given);
-  if (!item) return refused(workerFollowNotAppItemText(given), 400);
+  if (!item) return refused(workerFollowNotAppItemText(one(given)), 400);
   const followed = host.follow(request.owner, item);
   if (!followed || (!followed.claim.ok && followed.claim.reason === "no_delegation")) return refused(host.endedText(request.owner));
   const { info, claim } = followed;
   if (!claim.ok) {
     return claim.reason === "held"
-      ? refused(workerFollowHeldText(item, claim.holder, claim.heldObject, info.parentHandle), 409)
-      : refused(workerFollowCapText(info.parentHandle), 409);
+      ? refused(workerFollowHeldText(one(item), one(claim.holder), one(claim.heldObject), one(info.parentHandle)), 409)
+      : refused(workerFollowCapText(one(info.parentHandle)), 409);
   }
   const objects = fullObjects(info);
   return ok({ target: item, ...(objects[0] ? { object: objects[0] } : {}), already: claim.already } satisfies DaemonApiResponseByRoute["workerFollow"]);

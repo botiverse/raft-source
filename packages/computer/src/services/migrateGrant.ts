@@ -15,8 +15,10 @@
 //
 // Older servers:
 //   - one with one-time grants but not this kind refuses the grant at
-//     authorize (400 grant_invalid / grant_kind_unsupported): reported as
-//     `grant-unsupported`, and setup signs in with a user session as before;
+//     authorize (400 grant_kind_unsupported): reported as `grant-unsupported`,
+//     and setup signs in with a user session as before. Any other refusal
+//     (400 grant_invalid, e.g. a name or hostname over 200 characters) is a
+//     hard error naming the field: never a silent user-session fallback;
 //   - one from before one-time grants ignores `grant` and answers the poll
 //     with a device session: written as `login` used to (`session`).
 // A current server never answers either way to this request.
@@ -28,7 +30,7 @@ import { formatServerSlugDisplay, normalizeServerSlug } from "../serverState";
 import { resolveServerUrl, resolveServerUrlEnv } from "../serverUrl";
 import { readUserSessionAuth } from "../lib/userSession";
 import { ComputerServiceError } from "./errors";
-import { approvalOsLabel } from "./attachGrant";
+import { approvalOsLabel, grantInvalidError, grantLabelsOverLimit } from "./attachGrant";
 import { lostConnectionMessage, persistUserSession, runDeviceAuthorization, type LoginOptions } from "./login";
 
 export interface MigrateApprovalInput {
@@ -57,7 +59,7 @@ export interface MigrateCredential {
 
 export type MigrateApprovalResult =
   | { outcome: "approved"; credential: MigrateCredential }
-  /** A server with one-time grants but not this kind: nothing was started there. */
+  /** A server with one-time grants but not this kind (grant_kind_unsupported): nothing was started there. */
   | { outcome: "grant-unsupported"; baseUrl: string }
   /** A server from before one-time grants gave a device session: written to user-session.json as `login` did. */
   | { outcome: "session"; baseUrl: string; sessionPath: string };
@@ -89,14 +91,19 @@ export async function requestMigrateApproval(
   } catch (err) {
     if (err instanceof ComputerServiceError && err.cause instanceof DeviceGrantRejectedError) {
       // A binding the server refuses: it knows handovers, and this one is not pending any more.
-      if (input.handover && err.cause.code === "grant_invalid") {
+      // (Unless a label is over the server's limit: that is named below.)
+      if (input.handover && err.cause.code === "grant_invalid" && grantLabelsOverLimit(grant).length === 0) {
         throw new ComputerServiceError(
           "HANDOVER_NOT_PENDING",
           `This Computer's handover is no longer pending: it was canceled, replaced, accepted or it expired. Nothing was changed. Ask for it to be handed over to you again, then run \`${retry}\`.`,
           err.cause,
         );
       }
-      return { outcome: "grant-unsupported", baseUrl };
+      // Only a server that does not know this grant kind falls back to a
+      // user session; any other refusal (grant_invalid: e.g. a name over 200
+      // characters) is a hard error naming the field.
+      if (err.cause.code === "grant_kind_unsupported") return { outcome: "grant-unsupported", baseUrl };
+      throw grantInvalidError(code("GRANT_INVALID"), grant, err.cause, retry);
     }
     throw err;
   }

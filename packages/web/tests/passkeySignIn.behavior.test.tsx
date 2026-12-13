@@ -360,6 +360,9 @@ function groupedOptionsHandler(): Handler {
   };
 }
 
+const CLOSED = "The passkey prompt was closed, so you haven't been signed in. Try again, or sign in another way.";
+const RP_GROUP_KEY = "raft.passkey.rp-group";
+
 function earlierPasskeyLinks() {
   return screen.queryAllByRole("button", { name: "Use an earlier passkey" });
 }
@@ -382,6 +385,8 @@ test("nothing to pick under the new RP ID: \"Use an earlier passkey\" shows, and
   await settle();
   assert.equal(webauthn.gets.length, 1, "never a second prompt on its own");
   assert.deepEqual(posts.map((post) => post.body), [{}]);
+  // The notice points to the line (#proj-auth:#2).
+  screen.getByText(`${CLOSED} If your passkey was created earlier, use “Use an earlier passkey” below.`);
 
   await waitFor(() => assert.equal(earlier.hasAttribute("disabled"), false));
   await act(async () => {
@@ -479,4 +484,103 @@ test("signing in with an old passkey asks for nothing more, even when the server
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(webauthn.creates.length, 0, "no new passkey is created");
   assert.deepEqual(posts.map((post) => post.url), [OPTIONS_URL, VERIFY_URL]);
+});
+
+// This device remembers which group signed in last (#proj-auth:#2): only the
+// group, and the link (and the autofill) ask it first next time.
+
+test("signing in through \"Use an earlier passkey\" remembers the old group on this device, and nothing about the account", async () => {
+  let n = 0;
+  webauthn = installFakeWebAuthn({ get: () => { n += 1; if (n === 1) throw closedPrompt(); return credentialFor(assertionJSON("old-cred")); } });
+  stubPosts({ [OPTIONS_URL]: [groupedOptionsHandler()], [VERIFY_URL]: [() => SIGNED_IN] });
+  renderLogin();
+
+  await clickPasskeyLink();
+  const earlier = await screen.findByRole("button", { name: "Use an earlier passkey" });
+  await waitFor(() => assert.equal(earlier.hasAttribute("disabled"), false));
+  await act(async () => {
+    fireEvent.click(earlier);
+  });
+  await waitFor(() => assert.equal(useAuthStore.getState().user?.id, "user-1"));
+  assert.equal(localStorage.getItem(RP_GROUP_KEY), "legacy");
+  const remembered = Object.keys(localStorage).filter((key) => key.startsWith("raft.passkey"));
+  assert.deepEqual(remembered, [RP_GROUP_KEY]);
+});
+
+test("the old group remembered: the link asks it first, and a prompt that finds nothing offers \"Use a newer passkey\", which only its click prompts", async () => {
+  localStorage.setItem(RP_GROUP_KEY, "legacy");
+  let n = 0;
+  webauthn = installFakeWebAuthn({ get: () => { n += 1; if (n === 1) throw closedPrompt(); return credentialFor(assertionJSON("new-cred")); } });
+  const posts = stubPosts({ [OPTIONS_URL]: [groupedOptionsHandler()], [VERIFY_URL]: [() => SIGNED_IN] });
+  renderLogin();
+
+  await clickPasskeyLink();
+  const newer = await screen.findByRole("button", { name: "Use a newer passkey" });
+  await settle();
+  assert.equal(webauthn.gets.length, 1, "never a second prompt on its own");
+  assert.equal(webauthn.gets[0]!.publicKey?.rpId, "raft.build", "the remembered group first");
+  assert.equal(earlierPasskeyLinks().length, 0);
+  // Only the earlier-passkey line gets the pointer.
+  screen.getByText(CLOSED);
+
+  await waitFor(() => assert.equal(newer.hasAttribute("disabled"), false));
+  await act(async () => {
+    fireEvent.click(newer);
+  });
+  await waitFor(() => assert.equal(useAuthStore.getState().user?.id, "user-1"));
+  assert.deepEqual(posts.filter((post) => post.url === OPTIONS_URL).map((post) => post.body), [{ rp: "legacy" }, {}]);
+  assert.equal(webauthn.gets[1]!.publicKey?.rpId, "app.raft.build");
+  assert.equal(localStorage.getItem(RP_GROUP_KEY), "current", "the group that signed in is remembered now");
+});
+
+test("the old group remembered but gone from the server (404): forgotten, and the same click asks the current group, one prompt", async () => {
+  localStorage.setItem(RP_GROUP_KEY, "legacy");
+  webauthn = installFakeWebAuthn({ get: () => credentialFor(assertionJSON()) });
+  const posts = stubPosts({
+    [OPTIONS_URL]: [(body) => {
+      if ((body as { rp?: string }).rp === "legacy") throw httpError(404, { code: "passkey_rp_unavailable", error: "There are no earlier passkeys to sign in with." });
+      return optionsHandler()(body);
+    }],
+    [VERIFY_URL]: [() => SIGNED_IN],
+  });
+  renderLogin();
+
+  await clickPasskeyLink();
+  await waitFor(() => assert.equal(useAuthStore.getState().user?.id, "user-1"));
+  assert.deepEqual(posts.map((post) => [post.url, post.body]), [[OPTIONS_URL, { rp: "legacy" }], [OPTIONS_URL, {}], [VERIFY_URL, { challenge: "1".repeat(43), response: assertionJSON() }]]);
+  assert.equal(webauthn.gets.length, 1);
+  assert.equal(screen.queryAllByRole("button", { name: "Use a newer passkey" }).length, 0);
+  assert.equal(localStorage.getItem(RP_GROUP_KEY), null, "forgotten; a server without groups remembers nothing");
+});
+
+test("a server without a legacy RP ID (no `rp` in its options): a passkey sign-in remembers nothing", async () => {
+  webauthn = installFakeWebAuthn({ get: () => credentialFor(assertionJSON()) });
+  stubPosts({ [OPTIONS_URL]: [optionsHandler()], [VERIFY_URL]: [() => SIGNED_IN] });
+  renderLogin();
+
+  await clickPasskeyLink();
+  await waitFor(() => assert.equal(useAuthStore.getState().user?.id, "user-1"));
+  assert.equal(localStorage.getItem(RP_GROUP_KEY), null);
+});
+
+test("the autofill asks the remembered old group, and the current one when none is remembered", async () => {
+  localStorage.setItem(RP_GROUP_KEY, "legacy");
+  webauthn = installFakeWebAuthn({ autofill: true });
+  const posts = stubPosts({ [OPTIONS_URL]: [groupedOptionsHandler()] });
+  renderLogin();
+
+  await waitFor(() => assert.equal(webauthn?.gets.length, 1));
+  assert.equal(webauthn.gets[0]!.mediation, "conditional");
+  assert.equal(webauthn.gets[0]!.publicKey?.rpId, "raft.build");
+  assert.deepEqual(posts.map((post) => post.body), [{ rp: "legacy" }]);
+  cleanup();
+  webauthn.restore();
+
+  localStorage.setItem(RP_GROUP_KEY, "current");
+  webauthn = installFakeWebAuthn({ autofill: true });
+  const again = stubPosts({ [OPTIONS_URL]: [groupedOptionsHandler()] });
+  renderLogin();
+  await waitFor(() => assert.equal(webauthn?.gets.length, 1));
+  assert.equal(webauthn.gets[0]!.publicKey?.rpId, "app.raft.build");
+  assert.deepEqual(again.map((post) => post.body), [{}]);
 });

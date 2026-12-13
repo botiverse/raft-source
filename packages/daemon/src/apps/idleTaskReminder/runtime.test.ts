@@ -5,6 +5,8 @@ import assert from "node:assert/strict";
 import type { AgentApiTaskIdleNudgeBody, AgentApiTaskIdleNudgeResponse } from "@botiverse/raft-shared";
 import type { AgentIdleNoticeDelivery, AgentIdleNoticeFacts } from "../../agentHost/agentLifecycleHost";
 import {
+  IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS,
+  IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS,
   IdleTaskReminderAskFailure,
   IdleTaskReminderRuntime,
   createIdleTaskReminderAsk,
@@ -36,6 +38,10 @@ function harness(options: {
   facts?: () => AgentIdleNoticeFacts | null;
   delivery?: AgentIdleNoticeDelivery | (() => Promise<AgentIdleNoticeDelivery>);
   capable?: boolean;
+  /** The other tests ask on every edge; the #431 spacing tests set it. */
+  minAskSpacingMs?: number;
+  nowMs?: () => number;
+  timers?: { setTimeout(fn: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
 } = {}) {
   const asks: AgentApiTaskIdleNudgeBody[] = [];
   const deliveries: string[] = [];
@@ -60,6 +66,9 @@ function harness(options: {
       return typeof delivery === "function" ? delivery() : delivery;
     },
     trace: (name, attrs, status) => traces.push({ name, attrs, status }),
+    minAskSpacingMs: options.minAskSpacingMs ?? 0,
+    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+    ...(options.timers ? { timers: options.timers } : {}),
   });
   runtime.setServerCapable(options.capable ?? true);
   const idle = async () => {
@@ -352,4 +361,249 @@ test("#wg-ax:#32: a notice that was not written, or came without the rules (an o
   await h.idle();
   await h.idle();
   assert.deepEqual(h.asks.map((body) => body.rulesShown === true), [false, false, false]);
+});
+
+/** #431: a clock and timers the test advances by hand. */
+function spacedClock() {
+  let now = 1_000_000;
+  let nextId = 0;
+  const due = new Map<number, { at: number; fn: () => void }>();
+  return {
+    nowMs: () => now,
+    timers: {
+      setTimeout(fn: () => void, ms: number) {
+        const id = ++nextId;
+        due.set(id, { at: now + ms, fn });
+        return id;
+      },
+      clearTimeout(handle: unknown) {
+        due.delete(handle as number);
+      },
+    },
+    pending: () => due.size,
+    moveWithoutFiring(ms: number) {
+      now += ms;
+    },
+    advance(ms: number) {
+      now += ms;
+      for (const [id, timer] of [...due].sort(([, a], [, b]) => a.at - b.at)) {
+        if (timer.at > now) continue;
+        due.delete(id);
+        timer.fn();
+      }
+    },
+  };
+}
+
+function spacedHarness(options: Parameters<typeof harness>[0] & { idle?: () => boolean } = {}) {
+  const clock = spacedClock();
+  const isIdle = options.idle ?? (() => true);
+  const h = harness({
+    minAskSpacingMs: IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS,
+    nowMs: clock.nowMs,
+    timers: clock.timers,
+    facts: () => facts({ resumed: true, idle: isIdle() }),
+    ...options,
+  });
+  return { ...h, clock };
+}
+
+const recentAskSkips = (h: ReturnType<typeof harness>) =>
+  h.traces.filter((trace) => trace.name === "daemon.idle_task_reminder.skipped" && trace.attrs.reason === "recent_ask").length;
+
+test("#431: an edge inside the spacing is asked about when the spacing ends, once, if the agent is still idle", async () => {
+  const h = spacedHarness();
+  await h.idle();
+  assert.equal(h.asks.length, 1);
+  h.clock.advance(60_000);
+  await h.idle();
+  h.clock.advance(60_000);
+  await h.idle();
+  assert.equal(h.asks.length, 1, "inside the spacing: not asked now");
+  assert.equal(recentAskSkips(h), 2);
+  assert.equal(h.clock.pending(), 1, "one ask due, however many edges");
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS - 120_000 - 1);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1, "not before the spacing ends");
+  h.clock.advance(1);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "asked when the spacing ends");
+  assert.equal(h.clock.pending(), 0);
+});
+
+test("#431: the end-of-spacing ask is not made for an agent that is working (it reaches a new edge) or whose host cannot tell", async () => {
+  let idle: boolean | undefined = true;
+  const h = spacedHarness({ facts: () => facts({ resumed: true, ...(idle === undefined ? {} : { idle }) }) });
+  await h.idle();
+  h.clock.advance(60_000);
+  await h.idle();
+  idle = false;
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1, "working when the spacing ends: not asked");
+  idle = true;
+  await h.idle();
+  assert.equal(h.asks.length, 2, "its next edge, past the spacing, asks");
+  h.clock.advance(60_000);
+  await h.idle();
+  idle = undefined;
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "a host that does not say: not asked late");
+});
+
+test("#431: an edge past the spacing asks at once and cancels the ask due", async () => {
+  const h = spacedHarness();
+  await h.idle();
+  h.clock.advance(60_000);
+  await h.idle();
+  assert.equal(h.clock.pending(), 1);
+  h.clock.moveWithoutFiring(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.idle();
+  assert.equal(h.asks.length, 2, "asked at once");
+  assert.equal(h.clock.pending(), 0, "the ask due is cancelled");
+});
+
+test("#431: a fresh session or a new context waits only the one-minute spacing", async () => {
+  let current = facts({ resumed: true, contextId: "ctx-1", idle: true });
+  const h = spacedHarness({ facts: () => current, answers: [skipped("no_change"), skipped("hourly_cap"), skipped("hourly_cap")] });
+  await h.idle();
+  h.clock.advance(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+  current = facts({ resumed: true, contextId: "ctx-2", idle: true });
+  await h.idle();
+  assert.equal(h.asks.length, 2, "a compaction is listed a minute after the last ask");
+  assert.equal(h.asks[1]?.freshSession, true);
+  h.clock.moveWithoutFiring(1_000);
+  await h.idle();
+  assert.equal(h.asks.length, 2, "an unsettled fresh listing is not asked on every edge");
+  h.clock.advance(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 3, "it is asked when the minute ends");
+  assert.equal(h.asks[2]?.freshSession, true);
+});
+
+test("#431: a fresh edge brings an ask already due later forward to its one-minute spacing", async () => {
+  let current = facts({ resumed: true, contextId: "ctx-1", idle: true });
+  const h = spacedHarness({ facts: () => current });
+  await h.idle();
+  h.clock.moveWithoutFiring(30_000);
+  await h.idle();
+  h.clock.moveWithoutFiring(15_000);
+  current = facts({ resumed: true, contextId: "ctx-2", idle: true });
+  await h.idle();
+  assert.equal(h.asks.length, 1);
+  assert.equal(h.clock.pending(), 1, "one ask due");
+  h.clock.advance(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS - 45_000);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "asked a minute after the last ask, not ten");
+  assert.equal(h.asks[1]?.freshSession, true);
+});
+
+test("#431: an end-of-spacing ask that comes due while disconnected is made on reconnect", async () => {
+  const h = spacedHarness();
+  await h.idle();
+  h.clock.advance(1_000);
+  await h.idle();
+  h.runtime.setServerCapable(false);
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1);
+  h.runtime.setServerCapable(true);
+  h.clock.advance(0);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "asked once the Server is back");
+});
+
+test("#431: an end-of-spacing ask for a blocked agent stays owed until the hold ends", async () => {
+  let blocked = false;
+  const h = spacedHarness({ facts: () => facts({ resumed: true, idle: true, blocked }) });
+  await h.idle();
+  h.clock.advance(1_000);
+  await h.idle();
+  blocked = true;
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1, "not asked while blocked");
+  assert.equal(h.clock.pending(), 1, "still owed");
+  blocked = false;
+  h.clock.advance(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "asked once the hold ends");
+});
+
+test("#431: a transient failure holds the spacing one minute; a Server 4xx holds all of it", async () => {
+  const h = spacedHarness({
+    answers: [
+      new IdleTaskReminderAskFailure("timeout"),
+      new IdleTaskReminderAskFailure("http_error", 503),
+      new IdleTaskReminderAskFailure("http_error", 401),
+    ],
+  });
+  await h.idle();
+  h.clock.moveWithoutFiring(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS - 1);
+  await h.idle();
+  assert.equal(h.asks.length, 1, "inside the minute after a timeout: not asked");
+  h.clock.advance(1);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2, "the edge is asked about when the minute ends");
+  h.clock.moveWithoutFiring(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+  await h.idle();
+  assert.equal(h.asks.length, 3, "a minute after a 5xx the next edge asks");
+  h.clock.moveWithoutFiring(IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+  await h.idle();
+  assert.equal(h.asks.length, 3, "after a 4xx the full spacing holds");
+});
+
+test("#431: news the Server listed but that was not written is asked for again at the next edge", async () => {
+  const h = spacedHarness({ answers: [sent(), sent()], delivery: "messages_pending" });
+  await h.idle();
+  h.clock.moveWithoutFiring(1_000);
+  await h.idle();
+  assert.equal(h.asks.length, 2, "not held by the spacing");
+});
+
+test("#431: the end-of-spacing ask is not made while messages wait for the agent", async () => {
+  let pending = true;
+  const h = spacedHarness({ facts: () => facts({ resumed: true, idle: true, deliveriesPending: pending }) });
+  await h.idle();
+  h.clock.advance(1_000);
+  await h.idle();
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1, "messages waiting: their turn's edge asks instead");
+  pending = false;
+  await h.idle();
+  assert.equal(h.asks.length, 2);
+});
+
+test("#431: an edge while an ask is in flight is asked about when the spacing ends", async () => {
+  let release!: (answer: AgentApiTaskIdleNudgeResponse) => void;
+  const h = spacedHarness({ answers: [new Promise((resolve) => { release = resolve; })] });
+  h.runtime.onAgentWorkingToIdle(AGENT);
+  h.clock.moveWithoutFiring(2_000);
+  h.runtime.onAgentWorkingToIdle(AGENT);
+  release(skipped("no_change"));
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 1);
+  assert.equal(h.clock.pending(), 1, "an ask is due for the in-flight edge");
+  h.clock.advance(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS);
+  await h.runtime.waitForIdle();
+  assert.equal(h.asks.length, 2);
+});
+
+test("#431: clear() forgets the spacing and cancels the ask due", async () => {
+  const h = spacedHarness();
+  await h.idle();
+  h.clock.advance(1_000);
+  await h.idle();
+  assert.equal(h.clock.pending(), 1);
+  h.runtime.clear();
+  assert.equal(h.clock.pending(), 0);
+  h.runtime.setServerCapable(true);
+  await h.idle();
+  assert.equal(h.asks.length, 2, "after a stop the first edge asks");
+});
+
+test("#431: the default spacing is ten minutes", () => {
+  assert.equal(IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS, 10 * 60_000);
 });

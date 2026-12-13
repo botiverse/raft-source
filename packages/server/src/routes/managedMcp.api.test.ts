@@ -675,9 +675,13 @@ test("MCP Apps over HTTP: templates, probe and App writes are manager-only; PATC
 
     await getDb().update(mcpAppTemplates).set({ endpointUrl: "https://fixture-user@mcp.example.test/mcp" })
       .where(eq(mcpAppTemplates.key, "atlassian"));
+    await getDb().update(mcpAppTemplates).set({ setupNote: "fixture note" }).where(eq(mcpAppTemplates.key, "gmail"));
     const templates = await api(ownerToken, "/app-templates");
     assert.equal(templates.status, 200);
-    const templateBody = await templates.json() as { templates: Array<{ key: string; endpointUrl: string; maintainedByRaft: boolean; installed: boolean; publisherName: string | null }> };
+    const templateBody = await templates.json() as { templates: Array<{ key: string; endpointUrl: string; maintainedByRaft: boolean; installed: boolean; publisherName: string | null; setupNote: string | null }> };
+    assert.equal(templateBody.templates.find((template) => template.key === "monday")?.setupNote, "Workspace administrators may need to allow the callback URL.");
+    assert.equal(templateBody.templates.find((template) => template.key === "notion")?.setupNote, null);
+    assert.equal(templateBody.templates.find((template) => template.key === "gmail")?.setupNote, null, "Google keeps its own steps in code");
     assert.deepEqual(templateBody.templates.map((template) => template.key), (await listMcpAppTemplates()).map((template) => template.key));
     assert.ok(templateBody.templates.every((template) => template.maintainedByRaft));
     assert.equal(templateBody.templates.find((template) => template.key === "gmail")?.publisherName, "Google");
@@ -947,6 +951,47 @@ test("⭐ POST and DELETE /api/mcp/apps/:appId/logo manage an MCP App's logo lik
     assert.equal((await upload(ownerToken, server.id, templateApp.id)).status, 200);
     const reset = await (await clear(ownerToken, templateApp.id)).json() as { profile: { logoUrl: string | null } };
     assert.equal(reset.profile.logoUrl, (await findMcpAppTemplate("linear"))?.logoUrl ?? null, "the template's own logo");
+  } finally {
+    await app.close();
+  }
+});
+
+/** list-02: the server's own icon becomes the logo only on a manager's request, re-encoded like an upload. */
+test("⭐ POST /api/mcp/apps/:appId/logo/server-icon uses the icon the server suggested, for App managers only", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const owner = await seedUser(`mcp-icon-owner-${randomUUID()}@slock.test`);
+    const member = await seedUser(`mcp-icon-member-${randomUUID()}@slock.test`);
+    const server = await createServer("MCP icon", `mcp-icon-${randomUUID()}`, owner.id);
+    await addMember(server.id, member.id, "member");
+    const iconUrl = `data:image/gif;base64,${ONE_BY_ONE_GIF.toString("base64")}`;
+    const [withIcon] = await getDb().insert(managedMcpServers).values({
+      serverId: server.id, name: "Iconic", endpointUrl: "https://iconic.example.test/mcp", authMode: "none", sourceKind: "url", createdByUserId: owner.id,
+      serverInfo: { protocolVersion: "2025-11-25", name: "iconic", suggested: { name: "iconic", iconUrl } },
+    }).returning();
+    const [without] = await getDb().insert(managedMcpServers).values({
+      serverId: server.id, name: "Plain", endpointUrl: "https://plain.example.test/mcp", authMode: "none", sourceKind: "url", createdByUserId: owner.id,
+      serverInfo: { protocolVersion: "2025-11-25", name: "plain" },
+    }).returning();
+    const ownerToken = await login(app.baseUrl, owner.email);
+    const memberToken = await login(app.baseUrl, member.email);
+    const useIcon = (token: string, appId: string) => fetch(`${app.baseUrl}/api/mcp/apps/${appId}/logo/server-icon`, {
+      method: "POST", headers: headers(token, server.id),
+    });
+
+    assert.equal((await useIcon(memberToken, withIcon.id)).status, 403, "a member does not manage Apps");
+    const missing = await useIcon(ownerToken, without.id);
+    assert.equal(missing.status, 409);
+    assert.equal((await missing.json() as { code: string }).code, "managed_mcp_server_icon_unavailable");
+
+    const used = await useIcon(ownerToken, withIcon.id);
+    assert.equal(used.status, 200);
+    const view = await used.json() as { profile: { logoUrl: string | null }; server: { suggested: { iconUrl?: string } | null } };
+    assert.match(view.profile.logoUrl ?? "", new RegExp(`^/api/integration-logos/${withIcon.id}/[0-9a-f]{32}\\.webp$`), "⭐ stored as Raft's own re-encoded logo, not the server's address");
+    assert.equal(view.server.suggested?.iconUrl, iconUrl, "the manager sees the suggestion");
+    const asMember = await (await fetch(`${app.baseUrl}/api/mcp/apps/${withIcon.id}`, { headers: headers(memberToken, server.id) })).json() as { server: { suggested: unknown; serverInfo: Record<string, unknown> } };
+    assert.equal(asMember.server.suggested, null, "⭐ a member's view has no suggestion");
+    assert.deepEqual(asMember.server.serverInfo, { protocolVersion: "2025-11-25", name: "iconic" });
   } finally {
     await app.close();
   }

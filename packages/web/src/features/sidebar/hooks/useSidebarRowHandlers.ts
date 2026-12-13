@@ -24,6 +24,7 @@ import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import type { SidebarSync } from "./useSidebarSync";
 import { LONG_PRESS_OWNER_PROPS } from "../../../lib/longPressOwner";
+import { channelDisplayName } from "../../../components/agent/channelDisplayName";
 
 /* oxlint-disable react-hooks/exhaustive-deps -- the dependency arrays are the single Sidebar component's,
  * unchanged (#proj-frontend:#27). What the rule misses here are the useState setters and useRef objects
@@ -113,11 +114,11 @@ export function useSidebarRowHandlers(data: SidebarData, view: SidebarViewState,
     event?: React.MouseEvent<HTMLButtonElement>,
   ) => {
     if (longPressSuppressRef.current) return;
-    if (openConversationInWindow(channel.id, event, channel.name ? `#${channel.name}` : undefined)) return;
+    if (openConversationInWindow(channel.id, event, channel.name ? channelDisplayName(channel, { formatMessage }).label : undefined)) return;
     markUnreadSidebarItemRead(channel.id);
     nav.toChannel(channel.id);
     setSidebarOpen(false);
-  }, [longPressSuppressRef, markUnreadSidebarItemRead, nav, openConversationInWindow, setSidebarOpen]);
+  }, [formatMessage, longPressSuppressRef, markUnreadSidebarItemRead, nav, openConversationInWindow, setSidebarOpen]);
   // Stryker restore all
 
   const openDmSurface = useCallback(
@@ -208,7 +209,7 @@ export function useSidebarRowHandlers(data: SidebarData, view: SidebarViewState,
     markUnreadSidebarItemRead(loungeChannelId);
     nav.toChannel(loungeChannelId);
     setSidebarOpen(false);
-  }, [longPressSuppressRef, markUnreadSidebarItemRead, nav, openConversationInWindow, setSidebarOpen]);
+  }, [formatMessage, longPressSuppressRef, markUnreadSidebarItemRead, nav, openConversationInWindow, setSidebarOpen]);
 
   // Agent Lounge v0, default entry: an agent's row that stands for its Lounge
   // reopens the side last open for that agent (agentConversationSideMemory):

@@ -4,9 +4,10 @@
 // message send`): instead of "only if it is finished …, run the same command
 // again", the upload asks.
 //
-//   ask("anyway")   the hold's own sentences as the question: don't upload
-//                   (a; the artifact push to make instead is printed) or
-//                   upload it anyway (c). Nothing was sent before it.
+//   ask("anyway")   the hold's own sentences as the question, the artifact
+//                   push to make instead as its preview: don't upload (a; the
+//                   push is printed again) or upload it anyway (c). Nothing
+//                   was sent before it.
 //   step("upload")  "anyway": the file must still be the one asked about (its
 //                   sha256 now; changed: `Not uploaded: <file> changed after
 //                   the question.`), then the upload, as the command does it.
@@ -24,11 +25,12 @@ import { existsSync, statSync } from "node:fs";
 import { basename, resolve } from "node:path";
 
 import type { RaftFailure } from "@botiverse/raft-shared";
-import { changedAfterQuestionText, heldOnceContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
+import { attachmentUploadNothingToCheckText, changedAfterQuestionText, heldOnceContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
 import { defineCommand, type JsonValue } from "@botiverse/raft-shared/src/continuations/index";
 
 import type { CommandContext } from "../../core/context";
-import { CliError, listedCliErrorCode } from "../../core/errors";
+import { CliError, cliErrorFromJournal, journalCliError, type JournaledCliError } from "../../core/errors";
+import { outside, outsideOneLine } from "../../core/outsideText";
 import { adoptCliReplyText } from "../../core/renderer";
 import { deleteArtifactPushHold } from "../../state/agentLedger";
 import { defineCliContinuationCommand, runContinuable, type CliContinuationCommand, type ContinuationInvocation } from "../continuation/_runtime";
@@ -54,7 +56,7 @@ export type AttachmentUploadArgs = {
   alternatives: string;
 };
 
-type ErrorJson = { code: string | null; message: string; suggestedNextAction: string | null };
+type ErrorJson = JournaledCliError;
 
 type UploadStep =
   | { kind: "uploaded"; attachment: JsonValue }
@@ -108,11 +110,12 @@ export function attachmentUploadContinuation(ctx: CommandContext, _invocation: C
       return { kind: "uploaded", attachment: asJson(attachment) };
     } catch (error) {
       if (!(error instanceof CliError)) throw error;
-      return { kind: "failed", error: { code: error.code ?? null, message: error.message, suggestedNextAction: error.suggestedNextAction ?? null } };
+      // Through the journal with the places of its outside values (journalCliError).
+      return { kind: "failed", error: journalCliError(error) };
     }
   };
   const definition = defineCommand<AttachmentUploadArgs, UploadOutcome>("attachment upload", async (cctx, args) => {
-    const answer = await cctx.ask("anyway", heldOnceContinuationAsk(args.question, "upload"));
+    const answer = await cctx.ask("anyway", heldOnceContinuationAsk(args.question, "upload", args.alternatives));
     if (answer.choice !== "c") return { status: "not_uploaded", alternatives: args.alternatives };
     const result = await cctx.step("upload", ({ idempotencyKey }) => upload(args, idempotencyKey));
     if (result.kind === "changed") return { status: "changed", file: args.path };
@@ -122,17 +125,17 @@ export function attachmentUploadContinuation(ctx: CommandContext, _invocation: C
   return defineCliContinuationCommand<AttachmentUploadArgs, UploadOutcome>({
     definition,
     rerun: (args) => uploadRerun(args),
-    check: (args) => `raft message read --target ${shellQuoteArg(args?.target ?? "<target>")}`,
+    // An upload posts nothing, so no read shows whether it went through: the line says so, and that a second upload is harmless.
+    check: () => attachmentUploadNothingToCheckText(),
     renderResult: (outcome) => {
       switch (outcome.status) {
         case "not_uploaded":
-          return adoptCliReplyText(`Not uploaded. Instead:\n${outcome.alternatives}\n`);
+          return adoptCliReplyText(`Not uploaded: nothing was sent. Instead:\n${outcome.alternatives}\n`);
         case "changed":
-          throw new CliError({ message: changedAfterQuestionText(outcome.file, "attachment upload") });
-        case "failed": {
-          const code = listedCliErrorCode(outcome.error.code);
-          throw new CliError({ ...(code ? { code } : {}), message: outcome.error.message, ...(outcome.error.suggestedNextAction ? { suggestedNextAction: outcome.error.suggestedNextAction } : {}) });
-        }
+          // The path comes back from the continuation's record.
+          throw new CliError({ message: outside`${outsideOneLine(changedAfterQuestionText(outcome.file, "attachment upload"))}` });
+        case "failed":
+          throw cliErrorFromJournal(outcome.error);
         case "done":
           return formatAttachmentUploaded(outcome.attachment as unknown as Parameters<typeof formatAttachmentUploaded>[0], outcome.target);
       }

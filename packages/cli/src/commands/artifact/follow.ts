@@ -3,7 +3,7 @@
 //
 // Following brings others' comments (each at once) and versions that change a file
 // you last pushed. Pushing or commenting follows already, unless you
-// unfollowed, which sticks; mentions arrive either way.
+// unfollowed, which sticks; a direct @mention reaches you and follows it again.
 
 import type { Command } from "commander";
 import { artifactsFollow, artifactsUnfollow } from "@botiverse/raft-shared/src/agentCliSurface";
@@ -28,7 +28,7 @@ function followCommand(follow: boolean) {
       name: follow ? "follow" : "unfollow",
       description: follow
         ? "Follow an artifact: others' comments on it, and versions that change a file you last pushed, reach you"
-        : "Stop following an artifact; mentions still reach you, and pushing or commenting won't follow it again",
+        : "Stop following an artifact; a direct @mention still reaches you and follows it again, while pushing or commenting won't",
       arguments: ["[artifact]"],
       options: [artifactOption],
     },

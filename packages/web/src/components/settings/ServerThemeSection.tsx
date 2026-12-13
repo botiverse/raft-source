@@ -29,15 +29,8 @@ import Banner from "../ui/Banner";
 import SectionHeader from "../ui/SectionHeader";
 import { AppearanceThemeSettingsControl } from "./AppearanceThemePicker";
 import { RAFT_THEME_NAME_ID } from "./raftThemeNames";
-import AssistantSettingChanges from "./AssistantSettingChanges";
 
 export { RAFT_THEME_NAME_ID } from "./raftThemeNames";
-
-/**
- * What a personal assistant may change on this page, listed under the picker: the theme and its border art,
- * nothing else. Its sidebar changes are in the assistant's Recent changes (ASSISTANT_ACTION_SETTINGS).
- */
-const THEME_SETTINGS = ["theme", "themeDecor"] as const;
 
 const BASIC_THEMES: RaftThemeId[] = ["raft", "boring"];
 const AVATAR_THEMES: RaftThemeId[] = ["bots", "critters", "space", "desk", "food", "quest", "weather", "plants", "spooky"];
@@ -198,9 +191,6 @@ export default function ServerThemeSection() {
           />
         </ListRow>
       </ListRowGroup>
-      <div className="mt-6">
-        <AssistantSettingChanges settings={THEME_SETTINGS} />
-      </div>
     </div>
   );
 }

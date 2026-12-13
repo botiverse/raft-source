@@ -2,7 +2,8 @@ import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { afterEach, beforeEach } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { EXTERNAL_AGENT_RUNTIME_ID } from "@botiverse/raft-shared";
+import { BasicTracer, EXTERNAL_AGENT_RUNTIME_ID, MemoryTraceSink } from "@botiverse/raft-shared";
+import { setDefaultTraceTracer } from "../tracing/semanticTrace";
 import { getDb } from "../db/index";
 import { agentChannelReadCursors, agentConfigChangeEvents, agentCredentials, agentMigrationHostedTargets, channels, messageMentions, agentMigrationReceiptOutbox, agentMigrations, agentRuntimeProvisions, agents, machines, messages, serverMembers, servers, users } from "../db/schema";
 import {
@@ -37,6 +38,10 @@ import {
 } from "./hostedAgentMigrationCompletion";
 import { HOSTED_MIGRATION_NOT_CREATED_REASON } from "./agentMigrationReceiptService";
 import type { StorageBackend } from "./storageService";
+import { createFeishuSyncClaims } from "./feishuBridgeSyncClaims";
+import { AGENT_MIGRATION_CHUNK_URL_GRACE_MS, runAgentMigrationChunkCleanup } from "./agentMigrationChunkCleanup";
+import { resumableChunkStorageKey } from "./agentMigrationService";
+import { DurableTaskDeferral } from "./durableTasks";
 
 const limits = { maxTotalBytes: 10485760, maxFiles: 2000, maxFileBytes: 2097152 };
 const summary = { importedFileCount: 1, importedBytes: 5, skipped: [] };
@@ -303,9 +308,21 @@ test("once the provider imported the file set the migration completes, archives 
   assert.equal(await onHostedMigrationImported(agent.id, deps, at), null);
 
   await db.update(agentRuntimeProvisions).set({ state: "active", providerAgentId: "ap_1", importedAt: at }).where(eq(agentRuntimeProvisions.agentId, agent.id));
-  const completed = await onHostedMigrationImported(agent.id, deps, at);
+  const traceSink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink: traceSink }));
+  let completed: Awaited<ReturnType<typeof onHostedMigrationImported>>;
+  try {
+    completed = await onHostedMigrationImported(agent.id, deps, at);
+  } finally {
+    setDefaultTraceTracer(null);
+  }
   assert.equal(completed?.state, "completed");
   assert.ok(completed?.completedAt);
+  // #wg-agent-migration:#32 Phase 0: a hosted completion reports its downtime too.
+  const completedEvents = traceSink.getAllLogEvents().filter((event) => event.name === "server.agent_migration.completed");
+  assert.equal(completedEvents.length, 1);
+  assert.equal(completedEvents[0]!.attrs?.target_kind, "hosted");
+  assert.equal(completedEvents[0]!.attrs?.downtime_ms, completed!.completedAt!.getTime() - completed!.createdAt.getTime());
   assert.deepEqual(archived, [source.id]);
   assert.deepEqual(deleted, ["file-set-key"]);
   const [row] = await db.select().from(agentMigrations).where(eq(agentMigrations.id, arriving.id));
@@ -317,11 +334,46 @@ test("once the provider imported the file set the migration completes, archives 
   const text = await receiptText(arriving.id, "completed");
   assert.match(text, /Moved from source-mac to the cloud; you now run as a cloud agent\./);
   assert.match(text, /Brought over 2 files \(2 KB\)\./);
-  assert.match(text, /1 files the cloud refused \(e\.g\. credential-like\), 40 bytes \(e\.g\. \.env\)/);
+  assert.match(text, /1 files the cloud refused \(e\.g\. credential-like\), 40 bytes \(e\.g\. "\.env"\)/);
   assert.match(text, /GitHub needs to be reconnected once/);
   assert.doesNotMatch(text, /antiproton|hosted/i);
   // A second hook (or the sweep) changes nothing.
   assert.equal(await onHostedMigrationImported(agent.id, deps, at), null);
+});
+
+test("a hosted import that completed has its bundle chunks deleted by the migration's cleanup task (#wg-agent-migration:#34)", async ({ db }) => {
+  const now = new Date("2026-10-18T06:00:00.000Z");
+  const { agent, arriving, at } = await arrivingHostedMigration(now);
+  await db.update(agentRuntimeProvisions).set({ state: "active", providerAgentId: "ap_1", importedAt: at }).where(eq(agentRuntimeProvisions.agentId, agent.id));
+  const completed = await onHostedMigrationImported(agent.id, fakeDeps().deps, at);
+  assert.equal(completed?.state, "completed");
+  const chunkDeletes: string[] = [];
+  const storage = { delete: async (key: string) => { chunkDeletes.push(key); } } as unknown as StorageBackend;
+  // The server was the only reader: deleted at once, then swept once more after the source's URLs expired.
+  await assert.rejects(
+    runAgentMigrationChunkCleanup({ migrationId: arriving.id }, { extendLease: async () => true }, { storage, now: () => at }),
+    (error: unknown) => error instanceof DurableTaskDeferral && error.reason === "AGENT_MIGRATION_CHUNK_CLEANUP_WAIT_FINAL_SWEEP",
+  );
+  assert.deepEqual(chunkDeletes, [resumableChunkStorageKey(`hosted-${agent.id}`, arriving.transportGeneration!, 0)]);
+});
+
+test("a hosted import that failed has its chunks deleted once the source's upload URLs expired (#wg-agent-migration:#34)", async ({ db }) => {
+  const now = new Date("2026-10-18T06:00:00.000Z");
+  const { provisioning, agent } = await readyHostedMigration(now);
+  const claim = await claimHostedAgentMigrationImport({ workerId: "w1", now: new Date(now.getTime() + 2_000) });
+  assert.ok(claim);
+  const failed = await failHostedAgentMigrationBeforeSwitch({ claim, code: "MIGRATION_WHOLE_BUNDLE_DIGEST_MISMATCH", message: "bad" });
+  assert.equal(failed?.state, "failed");
+  const chunkDeletes: string[] = [];
+  const storage = { delete: async (key: string) => { chunkDeletes.push(key); } } as unknown as StorageBackend;
+  const urlsDead = provisioning.migration.transportExpiresAt!.getTime() + AGENT_MIGRATION_CHUNK_URL_GRACE_MS;
+  await assert.rejects(
+    runAgentMigrationChunkCleanup({ migrationId: failed!.id }, { extendLease: async () => true }, { storage, now: () => new Date(urlsDead - 1) }),
+    (error: unknown) => error instanceof DurableTaskDeferral && error.delayMs === 1,
+  );
+  assert.deepEqual(chunkDeletes, []);
+  await runAgentMigrationChunkCleanup({ migrationId: failed!.id }, { extendLease: async () => true }, { storage, now: () => new Date(urlsDead) });
+  assert.deepEqual(chunkDeletes, [resumableChunkStorageKey(`hosted-${agent.id}`, provisioning.migration.transportGeneration!, 0)]);
 });
 
 test("a failed archive goes to the background retry and a failed file-set delete is retried by the sweep", async ({ db }) => {
@@ -345,6 +397,73 @@ test("a failed archive goes to the background retry and a failed file-set delete
   failDelete = false;
   await sweepHostedAgentMigrations({ ...deps, now: at });
   assert.deepEqual(deleted, ["file-set-key"]);
+});
+
+test("one sweep per interval across replicas: the provider is probed and a leftover file set deleted once", async ({ db }) => {
+  const now = new Date("2026-10-18T06:00:00.000Z");
+  // A refused create (the sweep probes the provider) and a completed row whose file-set delete failed.
+  const refused = await arrivingHostedMigration(now, undefined, "-refused");
+  await db.update(agentRuntimeProvisions).set({ state: "failed" }).where(eq(agentRuntimeProvisions.agentId, refused.agent.id));
+  const leftover = await arrivingHostedMigration(now, undefined, "-leftover");
+  await db.update(agentRuntimeProvisions).set({ state: "active", providerAgentId: "ap_1", importedAt: leftover.at }).where(eq(agentRuntimeProvisions.agentId, leftover.agent.id));
+  const { deps } = fakeDeps();
+  const failingStorage = { delete: async () => { throw new Error("r2 down"); } } as unknown as StorageBackend;
+  assert.equal((await onHostedMigrationImported(leftover.agent.id, { ...deps, storage: failingStorage }, leftover.at))?.state, "completed");
+
+  const probed: string[] = [];
+  const deleted: string[] = [];
+  const pass = {
+    ...deps,
+    now: refused.at,
+    storage: { delete: async (key: string) => { deleted.push(key); } } as unknown as StorageBackend,
+    probeProvider: async (agentId: string) => { probed.push(agentId); return "unknown" as const; },
+  };
+  // The shared store every replica sees (the helper's memory mode stands in for Redis).
+  let clockMs = 0;
+  const shared = createFeishuSyncClaims({ nowMs: () => clockMs });
+
+  // Another replica is mid-pass: this one skips.
+  const other = await shared.lock("slock:hosted-agent-migration:sweep:v1", 60);
+  assert.equal(other.kind, "locked");
+  assert.equal(await sweepHostedAgentMigrations({ ...pass, sweepClaim: shared }), 0);
+  assert.deepEqual(probed, []);
+  assert.deepEqual(deleted, []);
+  await shared.unlock("slock:hosted-agent-migration:sweep:v1", other.kind === "locked" ? other.token : "");
+
+  // Replica A sweeps; replica B ticks right after A finished and must skip.
+  await sweepHostedAgentMigrations({ ...pass, sweepClaim: shared });
+  assert.deepEqual(probed, [refused.agent.id]);
+  assert.deepEqual(deleted, ["file-set-key"]);
+  clockMs += 1_000;
+  assert.equal(await sweepHostedAgentMigrations({ ...pass, sweepClaim: shared }), 0);
+  assert.deepEqual(probed, [refused.agent.id], "a second replica right after the first does not probe again");
+
+  // The next interval: whichever replica ticks first sweeps again.
+  clockMs += 4_000;
+  await sweepHostedAgentMigrations({ ...pass, sweepClaim: shared });
+  assert.deepEqual(probed, [refused.agent.id, refused.agent.id]);
+
+  // Redis errored: sweep as before the claim.
+  probed.length = 0;
+  const unavailable = { ...shared, lock: async () => ({ kind: "unavailable" as const }) };
+  await sweepHostedAgentMigrations({ ...pass, sweepClaim: unavailable });
+  assert.deepEqual(probed, [refused.agent.id]);
+
+  // A release that throws does not replace the pass's result; a pass that throws still gives the lock back.
+  clockMs += 5_000;
+  const failingRelease = { ...shared, mark: async () => { throw new Error("redis down"); }, unlock: async () => { throw new Error("redis down"); } };
+  probed.length = 0;
+  assert.equal(await sweepHostedAgentMigrations({ ...pass, sweepClaim: failingRelease }), 0);
+  assert.deepEqual(probed, [refused.agent.id]);
+  clockMs += 60_000;
+  await assert.rejects(sweepHostedAgentMigrations({
+    ...pass,
+    probeProvider: async () => "exists" as const,
+    onMigrationUpdated: async () => { throw new Error("boom"); },
+    sweepClaim: shared,
+  }), /boom/);
+  const after = await shared.lock("slock:hosted-agent-migration:sweep:v1", 60);
+  assert.equal(after.kind, "locked", "the failed pass gave the lock back");
 });
 
 test("a create the provider refused and never had puts the agent back on its Computer", async ({ db }) => {

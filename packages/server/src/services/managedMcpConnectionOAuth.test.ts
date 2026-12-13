@@ -23,6 +23,7 @@ import { addMember, createServer } from "./serverService";
 import { decryptManagedMcpSecret, encryptManagedMcpSecret } from "./managedMcpCredentialService";
 import { ManagedMcpGatewayError, normalizeManagedMcpClientError, startManagedMcpOAuth } from "./managedMcpGateway";
 import {
+  __refreshManagedMcpCatalogWithLoaderForTest,
   createManagedMcpServer,
   executeManagedMcpCall,
   getManagedMcpRuntimeSnapshot,
@@ -40,8 +41,11 @@ import {
 } from "./managedMcpOAuthService";
 import { completeManagedMcpOAuthCallback, listManagedMcpConnections } from "./managedMcpConnectionService";
 import { getMcpAppView } from "./managedMcpAppService";
+import { mcpStoredServerInfo } from "./managedMcpServerSuggestion";
 import { ensureMcpConnectionCard, MCP_PENDING_GRANT_WINDOW_MS, projectMcpConnectionAuthorization } from "./managedMcpConnectionCardService";
 import type { ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { setDefaultTraceTracer } from "../tracing/semanticTrace";
 
 /** The snapshot's App tools; the fixed Raft Apps tools (on every snapshot) are asserted on their own. */
 const appTools = <T extends { mcpServerId: string }>(snapshot: { tools: T[] }): T[] => snapshot.tools.filter((tool) => tool.mcpServerId !== RAFT_APPS_MCP_SERVER_ID);
@@ -67,7 +71,9 @@ beforeEach(async () => {
       return "REDIRECT";
     },
     complete: async (_endpoint, provider, code) => {
-      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer", workspace_name: "Fake Workspace" } as never);
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer" });
+      // The real gateway reads it from a copy of the raw token answer (the SDK strips it from the tokens).
+      return { workspaceName: "Fake Workspace" };
     },
     listTools: async () => [{ name: "search", inputSchema: { type: "object" } }],
   });
@@ -168,6 +174,110 @@ const appRow = async (id: string) =>
 const accessToken = (row: { encryptedOAuth: string | null }) =>
   (decryptManagedMcpSecret(row.encryptedOAuth!) as ManagedMcpOAuthStorage).tokens?.access_token;
 const stateOf = (authorizationUrl: string) => new URL(authorizationUrl).searchParams.get("state")!;
+
+/** A payload as another deployment (another SLOCK_MCP_CREDENTIAL_KEY) stored it: this one can't read it. */
+function encryptUnderAnotherKey(value: unknown): string {
+  const current = process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 99).toString("base64");
+  try {
+    return encryptManagedMcpSecret(value);
+  } finally {
+    process.env.SLOCK_MCP_CREDENTIAL_KEY = current;
+  }
+}
+
+test("a sign-in stored under another key reads as an expired sign-in, and signing in again starts over", async () => {
+  const f = await seedOAuthApp();
+  await getDb().update(managedMcpCredentials)
+    .set({ encryptedOAuth: encryptUnderAnotherKey(oauthStorage("other-key-token")), signedInByUserId: f.user.id })
+    .where(eq(managedMcpCredentials.id, f.defaultConnectionId));
+
+  // A check or a tool call: refused as a sign-in to make again, not as an unreachable server.
+  await assert.rejects(withManagedMcpOAuth(f.server.id, f.appId, async () => "unreached"), { code: "managed_mcp_oauth_required" });
+  const expired = await connection(f.defaultConnectionId);
+  assert.equal(expired.authStatus, "expired");
+  assert.equal(expired.lastError, "The saved sign-in can no longer be read; sign in again");
+  assert.equal((await getMcpAppView(f.server.id, f.appId, f.user.id)).server.health.reason, "sign_in_expired");
+  // Marked once: a later check finds it expired and writes nothing.
+  await assert.rejects(withManagedMcpOAuth(f.server.id, f.appId, async () => "unreached"), { code: "managed_mcp_oauth_required" });
+  assert.equal((await connection(f.defaultConnectionId)).updatedAt.getTime(), expired.updatedAt.getTime());
+
+  // Sign in again: the unreadable payload is replaced, not read.
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { connectionId: f.defaultConnectionId },
+  });
+  assert.equal(started.connectionId, f.defaultConnectionId);
+  const pending = await connection(f.defaultConnectionId);
+  assert.equal(pending.authStatus, "pending");
+  assert.equal(accessToken(pending), undefined, "nothing of the old sign-in is kept, and the new payload reads");
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "fresh-code" });
+  const signedIn = await connection(f.defaultConnectionId);
+  assert.equal(signedIn.authStatus, "ready");
+  assert.equal(accessToken(signedIn), "access-for-fresh-code");
+});
+
+test("sign-ins expired because a wrong credential key couldn't read them come back when the right key does", async () => {
+  const f = await seedOAuthApp();
+  const second = await insertOAuthConnection(f, oauthStorage("second-access-token"));
+  const otherReason = await insertOAuthConnection(f, oauthStorage("third-access-token"), "Third");
+  await getDb().update(managedMcpCredentials)
+    .set({ authStatus: "expired", lastError: "OAuth authorization expired; reconnect required" })
+    .where(eq(managedMcpCredentials.id, otherReason.id));
+  // The App's check, as the real catalogue loader runs it: through the default Connection's sign-in.
+  const check = () => __refreshManagedMcpCatalogWithLoaderForTest(f.server.id, f.appId, (server) =>
+    withManagedMcpOAuth(server.serverId, server.id, async () => [], server.configVersion));
+
+  const rightKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  process.env.SLOCK_MCP_CREDENTIAL_KEY = Buffer.alloc(32, 99).toString("base64");
+  try {
+    await assert.rejects(check(), { code: "managed_mcp_oauth_required" });
+    await assert.rejects(withManagedMcpOAuth(f.server.id, f.appId, async () => "unreached", undefined, second.id), { code: "managed_mcp_oauth_required" });
+    // A check under the wrong key leaves them expired.
+    await assert.rejects(check(), { code: "managed_mcp_oauth_required" });
+  } finally {
+    process.env.SLOCK_MCP_CREDENTIAL_KEY = rightKey;
+  }
+  assert.equal((await connection(f.defaultConnectionId)).authStatus, "expired");
+  assert.equal((await connection(second.id)).authStatus, "expired");
+
+  // The right key is back: the next check gives both back with their tokens as stored.
+  await check();
+  const restored = await connection(f.defaultConnectionId);
+  assert.equal(restored.authStatus, "ready");
+  assert.equal(restored.lastError, null);
+  assert.equal(accessToken(restored), "default-access-token");
+  assert.equal((await appRow(f.appId)).lastCheckError, null);
+  assert.equal((await getMcpAppView(f.server.id, f.appId, f.user.id)).server.health.reason, null);
+  const restoredSecond = await connection(second.id);
+  assert.equal(restoredSecond.authStatus, "ready", "a pinned Connection no tool call can reach comes back too");
+  assert.equal(accessToken(restoredSecond), "second-access-token");
+  assert.equal((await connection(otherReason.id)).authStatus, "expired", "an expiry for another reason stays");
+});
+
+test("signing out a Connection whose stored sign-in can't be read clears it", async () => {
+  const f = await seedOAuthApp();
+  await getDb().update(managedMcpCredentials)
+    .set({ encryptedOAuth: encryptUnderAnotherKey(oauthStorage("other-key-token")) })
+    .where(eq(managedMcpCredentials.id, f.defaultConnectionId));
+  await disconnectManagedMcpOAuthConnection(f.server.id, f.appId, f.defaultConnectionId);
+  const cleared = await connection(f.defaultConnectionId);
+  assert.equal(cleared.authStatus, "needs_auth");
+  assert.equal(accessToken(cleared), undefined);
+});
+
+test("a missing credential key is the deployment's problem: the stored sign-in is neither expired nor replaced", async () => {
+  const f = await seedOAuthApp();
+  const before = await connection(f.defaultConnectionId);
+  delete process.env.SLOCK_MCP_CREDENTIAL_KEY;
+  await assert.rejects(withManagedMcpOAuth(f.server.id, f.appId, async () => "unreached"), { code: "managed_mcp_credential_key_missing" });
+  assert.equal((await connection(f.defaultConnectionId)).authStatus, "ready", "a tool call does not expire it");
+  await assert.rejects(startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { connectionId: f.defaultConnectionId },
+  }), { code: "managed_mcp_credential_key_missing" });
+  assert.equal((await connection(f.defaultConnectionId)).encryptedOAuth, before.encryptedOAuth, "signing in again does not replace it");
+});
 
 test("⭐ a new Connection's sign-in writes a pending row, completes only that row, and leaves the default alone", async () => {
   const f = await seedOAuthApp();
@@ -809,6 +919,78 @@ test("Airtable signs in by dynamic registration through the real SDK, also when 
   assert.equal(stored.clientMetadataUrl, undefined);
 });
 
+test("a sign-in that ignores the resource's scopes_supported records why: cause, count and ids, never the scopes", async () => {
+  // #proj-apps:#145 (Tenny de14f517): without the list no offline_access is requested, so the
+  // Connection may get no refresh token; the event lets a "keeps asking to reconnect" be traced.
+  const SECRET = "tenant-4821:private";
+  let resourceScopes: unknown = [];
+  const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.pathname.startsWith("/.well-known/oauth-protected-resource")) {
+      return Response.json({ resource: ENDPOINT, authorization_servers: ["https://auth.example.test"], scopes_supported: resourceScopes });
+    }
+    if (url.pathname === "/.well-known/oauth-authorization-server") {
+      return Response.json({
+        issuer: "https://auth.example.test",
+        authorization_endpoint: "https://auth.example.test/authorize",
+        token_endpoint: "https://auth.example.test/token",
+        registration_endpoint: "https://auth.example.test/register",
+        response_types_supported: ["code"],
+        code_challenge_methods_supported: ["S256"],
+        scopes_supported: ["offline_access"],
+      });
+    }
+    if (url.pathname === "/register") {
+      return Response.json({ ...JSON.parse(String(init?.body)), client_id: "registered" }, { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as typeof fetch;
+  __setManagedMcpOAuthGatewayForTests({ start: (endpoint, provider) => startManagedMcpOAuth(endpoint, provider, fakeFetch) });
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const logged: unknown[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    if (args[0] === "mcp.oauth.scopes_supported_ignored") logged.push(args[1]);
+    else originalWarn(...args);
+  };
+  try {
+    const f = await seedOAuthApp();
+    const signIn = async () => {
+      const authorizationUrl = new URL((await startManagedMcpOAuthConnection({
+        serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL, connection: { connectionId: f.defaultConnectionId },
+      })).authorizationUrl);
+      return { scope: authorizationUrl.searchParams.get("scope") };
+    };
+    const events = () => sink.getAllLogEvents()
+      .filter((event) => event.name === "server.managed_mcp.oauth_scopes_supported_ignored")
+      .map((event) => event.attrs);
+    const ids = { server_id: f.server.id, mcp_server_id: f.appId, connection_id: f.defaultConnectionId, metadata: "resource" };
+
+    resourceScopes = ["all:read", "all:write"];
+    assert.equal((await signIn()).scope, "all:read all:write offline_access");
+    assert.deepEqual(events(), [], "ordinary metadata: no event");
+
+    resourceScopes = [SECRET, ...Array.from({ length: 999 }, (_, index) => `scope:${index}`)];
+    assert.equal((await signIn()).scope, null);
+    assert.deepEqual(events(), [{ ...ids, cause: "oversized", entry_count: 1000 }]);
+
+    resourceScopes = [SECRET, `${SECRET} two`];
+    assert.equal((await signIn()).scope, null);
+    assert.deepEqual(events(), [
+      { ...ids, cause: "oversized", entry_count: 1000 },
+      { ...ids, cause: "malformed_entry", entry_count: 2 },
+    ], "one event per sign-in");
+
+    const exported = JSON.stringify([sink.getAllLogEvents(), logged]);
+    assert.ok(!exported.includes(SECRET) && !exported.includes("scope:1"), "no scope reaches the event or the log");
+    assert.equal(logged.length, 2);
+  } finally {
+    console.warn = originalWarn;
+    setDefaultTraceTracer(null);
+  }
+});
+
 test("a template's client mode decides between automatic registration and a registered client", async () => {
   const f = await seedOAuthApp();
   await getDb().update(managedMcpServers).set({ templateKey: "asana" }).where(eq(managedMcpServers.id, f.appId));
@@ -918,4 +1100,121 @@ test("a failed callback records which step failed and the provider's reason on t
   const refused = await connection(f.defaultConnectionId);
   assert.equal(refused.lastError, "Signed in, but the MCP server refused the request: HTTP 403: Google Docs MCP API has not been used in project 123 before or it is disabled.");
   assert.equal((await appRow(f.appId)).lastCheckError, refused.lastError, "the default Connection's App mirror says the same");
+});
+
+test("⭐ list-02: a team account's sign-in stores what the signed-in handshake said, shown to App managers", async () => {
+  const f = await seedOAuthApp();
+  __setManagedMcpOAuthGatewayForTests({
+    start: async (_endpoint, provider) => {
+      await provider.saveCodeVerifier("fake-verifier");
+      provider.redirectToAuthorization(await fakeAuthorizationUrl(provider));
+      return "REDIRECT";
+    },
+    complete: async (_endpoint, provider, code) => {
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer" } as never);
+    },
+    listTools: async (_endpoint, _provider, onServerInfo) => {
+      onServerInfo?.(mcpStoredServerInfo("2025-11-25", { name: "docs-mcp", version: "2", title: "Docs", websiteUrl: "https://docs.example.test/" }, undefined));
+      return [{ name: "search", inputSchema: { type: "object" } }, { name: "read", inputSchema: { type: "object" } }];
+    },
+  });
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "docs-code" });
+  const view = await getMcpAppView(f.server.id, f.appId, f.user.id);
+  assert.deepEqual(view.server.suggested, { name: "docs-mcp", title: "Docs", websiteUrl: "https://docs.example.test/" });
+  assert.deepEqual(view.server.tools.map((tool) => tool.name), ["search", "read"]);
+  assert.equal(view.profile.name, "Docs", "the profile is the manager's to change");
+});
+
+/** An unsigned id_token with these claims: the label decodes it for display only. */
+function unsignedIdToken(claims: Record<string, unknown>): string {
+  const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "none" })}.${part(claims)}.`;
+}
+
+/** A sign-in whose provider advertises OIDC userinfo, as `auth()` records discovery before the exchange. */
+function identityGateway(tokens: (code: string) => Record<string, unknown>, userinfo: (token: string) => Promise<Record<string, unknown> | null>) {
+  __setManagedMcpOAuthGatewayForTests({
+    start: async (_endpoint, provider) => {
+      provider.redirectToAuthorization(await fakeAuthorizationUrl(provider));
+      return "REDIRECT";
+    },
+    complete: async (_endpoint, provider, code) => {
+      await provider.saveDiscoveryState!({
+        authorizationServerUrl: "https://auth.example.test",
+        authorizationServerMetadata: {
+          issuer: "https://auth.example.test",
+          authorization_endpoint: "https://auth.example.test/authorize",
+          token_endpoint: "https://auth.example.test/token",
+          userinfo_endpoint: "https://auth.example.test/userinfo",
+          response_types_supported: ["code"],
+        } as never,
+      });
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer", ...tokens(code) });
+      return {};
+    },
+    listTools: async () => [{ name: "search", inputSchema: { type: "object" } }],
+    userinfo: async (_endpoint, token) => userinfo(token),
+  });
+}
+
+test("⭐ a new Connection without a name is named after the App, and its label is who signed in (id_token email)", async () => {
+  const f = await seedOAuthApp();
+  identityGateway(() => ({ id_token: unsignedIdToken({ iss: "https://auth.example.test", email: "team@acme.com" }) }), async () => {
+    throw new Error("userinfo is not asked when the id_token names the account");
+  });
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: null },
+  });
+  const pending = await connection(started.connectionId);
+  assert.equal(pending.name, "Docs", "the App's name");
+  const [attempt] = await getDb().select().from(managedMcpOAuthAttempts).where(eq(managedMcpOAuthAttempts.id, started.attemptId));
+  assert.equal(attempt.intent?.name, "Docs", "still a Connection this sign-in made");
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "c1" });
+  const signedIn = await connection(started.connectionId);
+  assert.equal(signedIn.authStatus, "ready");
+  assert.equal(signedIn.accountLabel, "team@acme.com");
+});
+
+test("⭐ the label comes from userinfo when the id_token names nobody, and signing in again updates it", async () => {
+  const f = await seedOAuthApp();
+  const people: Record<string, Record<string, unknown>> = {
+    "access-for-first": { sub: "1", email: "first@acme.com" },
+    "access-for-second": { sub: "2", name: "Second\nPerson\u0007" },
+  };
+  identityGateway(() => ({ scope: "openid", id_token: unsignedIdToken({ iss: "https://auth.example.test", sub: "x" }) }), async (token) => people[token] ?? null);
+  const first = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: "Linear" },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(first.authorizationUrl), authorizationCode: "first" });
+  assert.equal((await connection(first.connectionId)).accountLabel, "first@acme.com");
+
+  const again = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { connectionId: first.connectionId },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(again.authorizationUrl), authorizationCode: "second" });
+  const updated = await connection(first.connectionId);
+  assert.equal(updated.accountLabel, "Second Person", "one line, no control characters");
+  assert.equal(updated.name, "Linear", "a name someone chose is kept");
+});
+
+test("⭐ a failing userinfo request does not fail the sign-in: the label falls back to null", async () => {
+  const f = await seedOAuthApp();
+  identityGateway(() => ({ scope: "openid profile" }), async () => {
+    throw new TypeError("fetch failed");
+  });
+  const started = await startManagedMcpOAuthConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, redirectUrl: REDIRECT_URL,
+    connection: { newConnectionName: null },
+  });
+  await completeManagedMcpOAuthCallback({ state: stateOf(started.authorizationUrl), authorizationCode: "c3" });
+  const signedIn = await connection(started.connectionId);
+  assert.equal(signedIn.authStatus, "ready");
+  assert.equal(accessToken(signedIn), "access-for-c3");
+  assert.equal(signedIn.accountLabel, null, "the web falls back to the Connection's name");
 });

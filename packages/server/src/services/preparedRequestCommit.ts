@@ -27,7 +27,8 @@
  *   4. record, under the claim alone (the route may have archived the card's
  *      channel or removed the person, so no permission is checked again): 2xx
  *      `success`; 4xx reopens the card for the next attempt with the route's
- *      status and code (never a step-up's: that is the person's to answer, in
+ *      status and code, and its sentence when its entry lists the code
+ *      (shownRefusalCodes) (never a step-up's: that is the person's to answer, in
  *      their own /execute answer only, and known only from the step-up gate's
  *      note on the dispatch mark, never from a 403 body's code); a 5xx, no answer in time or a throw
  *      from the runner is `unknown` and never runs again.
@@ -38,23 +39,27 @@
  * ended it, and with the card's own refusal otherwise; never with the route's
  * status (a route's 401 or 429 is not the person's session failing).
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import {
+  isPreparedRequestPlan,
   preparedRequestFormId,
+  preparedRequestRefusalMessage,
   type ActionCardFormSubmission,
   type ActionCardMetadata,
   type ActionCardResult,
   type PreparedRequestAction,
+  type PreparedRequestSuccessNote,
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { actionCards, messages, users } from "../db/schema";
 import { canonicalJson } from "../lib/canonicalJson";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import type { OwnerConfirmRequest, OwnerRouteAnswer } from "./assistantOwnerActionCards";
+import type { OwnerConfirmRequest, OwnerRouteAnswer } from "./ownerRouteDispatch";
 import { delegableCardEntryForRoute, type DelegableCardEntry } from "./delegableCardRegistry";
 import { delegableBodyBackstopKey, delegableRouteBackstopRule } from "./delegableRouteBackstop";
+import { preparingAgentViewer } from "./delegableSummaryTemplates";
 import {
   PreparedRequestBuildError,
   preparedRequestHooks,
@@ -84,6 +89,9 @@ import {
   type PreparedRequestClaim,
 } from "./preparedRequestCards";
 
+/** A one-operation card as the person reads it. */
+type SingleCard = PersonCard & { action: PreparedRequestAction };
+
 export interface ConfirmPreparedRequestInput {
   messageId: string;
   serverId: ServerId;
@@ -98,7 +106,7 @@ export interface ConfirmPreparedRequestInput {
 }
 
 /** Whether the request a card stores still fits its entry's schemas as they are now, parsing to the same values. */
-function stillFits(entry: DelegableCardEntry, action: PreparedRequestAction): boolean {
+function stillFits(entry: DelegableCardEntry, action: Pick<PreparedRequestAction, "params" | "body">): boolean {
   const params = entry.route.paramsSchema.safeParse(action.params);
   const body = entry.route.bodySchema.safeParse(action.body);
   return params.success && body.success
@@ -107,7 +115,7 @@ function stillFits(entry: DelegableCardEntry, action: PreparedRequestAction): bo
 }
 
 /** The route's own refusal code: its `code` (or `errorCode`), else `http_<status>`; at most 80 safe characters. */
-function routeCodeOf(answer: OwnerRouteAnswer): string {
+export function routeCodeOf(answer: OwnerRouteAnswer): string {
   const raw = typeof answer.body.code === "string" ? answer.body.code : typeof answer.body.errorCode === "string" ? answer.body.errorCode : "";
   const code = raw.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 80);
   return code || `http_${answer.status}`;
@@ -118,7 +126,7 @@ function routeCodeOf(answer: OwnerRouteAnswer): string {
  * records them. Best effort: a funnel that fails never hides an outcome (the
  * card is recorded and its agent told before it runs).
  */
-async function funnel(cardId: string, userId: string, eventType: "action_card.execute_attempt" | "action_card.execute_success" | "action_card.execute_fail", failure?: { status?: number; code?: string }): Promise<void> {
+export async function funnel(cardId: string, userId: string, eventType: "action_card.execute_attempt" | "action_card.execute_success" | "action_card.execute_fail", failure?: { status?: number; code?: string }): Promise<void> {
   try {
     const testFunnel = preparedRequestHooks().funnel;
     if (testFunnel) { await testFunnel(); return; }
@@ -133,7 +141,7 @@ async function funnel(cardId: string, userId: string, eventType: "action_card.ex
 }
 
 /** Best effort: what follows a recorded outcome (a redraw) never turns it into an error. */
-async function quietly(what: string, work: () => Promise<void>): Promise<void> {
+export async function quietly(what: string, work: () => Promise<void>): Promise<void> {
   try {
     await work();
   } catch (err) {
@@ -142,7 +150,7 @@ async function quietly(what: string, work: () => Promise<void>): Promise<void> {
 }
 
 /** The card's served answer (withStoredActionCardSpec is the route's). */
-async function cardNow(messageId: string): Promise<{ messageId: string; metadata: ActionCardMetadata }> {
+export async function cardNow(messageId: string): Promise<{ messageId: string; metadata: ActionCardMetadata }> {
   const metadata = await storedMetadata(getDb(), messageId);
   if (!metadata) throw new PreparedRequestCardError(404, "NOT_FOUND", "Card message not found");
   return { messageId, metadata };
@@ -162,11 +170,18 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
     const { actionCardFormIssue } = await import("@botiverse/raft-shared");
     throw new ActionCardFormInvalidError([actionCardFormIssue(null, "invalid_format")]);
   }
-  const entry = await runnableEntry(card);
+  // A plan card (RFC 085 §9): its steps in order, each through this same runner as the person (preparedRequestPlan.ts).
+  if (isPreparedRequestPlan(card.action)) {
+    const { confirmPreparedRequestPlan } = await import("./preparedRequestPlan");
+    return confirmPreparedRequestPlan(input, card, card.action);
+  }
+  const action: PreparedRequestAction = card.action;
+  const single: SingleCard = { ...card, action };
+  const entry = await runnableEntry(card, action);
 
   // 1. Claim.
   await preparedRequestHooks().beforeClaim?.();
-  const claim = await claimPreparedRequestCard(input.messageId, input.userId, card.action.attempt);
+  const claim = await claimPreparedRequestCard(input.messageId, input.userId, action.attempt);
   if (!claim) throw new PreparedRequestCardError(409, "REQUEST_ALREADY_CONFIRMING", "This request is already being confirmed.");
   const scope: CardScope = {
     messageId: input.messageId, serverId: card.serverId, channelId: card.channelId, requesterAgentId: card.requesterAgentId,
@@ -176,20 +191,20 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
   try {
     await funnel(card.id, input.userId, "action_card.execute_attempt");
     // 2. Re-check what it runs, as things are now.
-    if (!stillFits(entry, card.action)) {
-      await endChanged(scope, entry, card.action, claim);
+    if (!stillFits(entry, action)) {
+      await endChanged(scope, entry, action, claim);
       throw new PreparedRequestCardError(409, "request_changed_unavailable",
         "This request no longer fits what its operation allows, so it can't be confirmed as prepared. Nothing ran.");
     }
-    const now = await rebuildModel(entry, card.action, card.serverId, { kind: "user", userId: input.userId });
+    const now = await rebuildModel(entry, action, card.serverId, { kind: "user", userId: input.userId });
     if (!now.ok) throw new PreparedRequestCardError(now.status, now.refusal.code, now.refusal.error);
-    if (!sameSummaryModel(now.model, card.action.summaryModel)) await changeCard(scope, entry, card.action, now.model, claim);
+    if (!sameSummaryModel(now.model, action.summaryModel)) await changeCard(scope, entry, action, now.model, claim);
     // A summary that changed since it was prepared (confirmed again by this path or by a conversion's): the
     // preparing agent must still see all of it, as when it changed (Warden).
-    if (card.action.changedAt) {
-      const asAgent = await rebuildModel(entry, card.action, card.serverId, { kind: "agent", agentId: card.requesterAgentId });
-      if (!asAgent.ok || !sameSummaryModel(asAgent.model, card.action.summaryModel)) {
-        await endChanged(scope, entry, card.action, claim);
+    if (action.changedAt) {
+      const asAgent = await rebuildModel(entry, action, card.serverId, await preparingAgentViewer(card.requesterAgentId));
+      if (!asAgent.ok || !sameSummaryModel(asAgent.model, action.summaryModel)) {
+        await endChanged(scope, entry, action, claim);
         throw new PreparedRequestCardError(409, "request_changed_unavailable",
           "This changed since it was prepared and now covers something the agent that prepared it can't see, so it can't be confirmed. Nothing ran.");
       }
@@ -198,13 +213,14 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
     // 3. Build it, then run it.
     let request;
     try {
-      request = preparedRequestRouteRequest(card.action, entry.route.paramsSchema);
+      request = preparedRequestRouteRequest(action, entry.route.paramsSchema);
     } catch (err) {
       if (!(err instanceof PreparedRequestBuildError)) throw err;
       // Refused, not run: never `unknown`. The card stays open at the next attempt (the person may decline it).
       console.error("[request-cards] could not build the request", err.message);
-      await reopen(scope, card, claim, { status: null, code: "request_not_runnable" }, null);
-      throw new PreparedRequestCardError(409, "request_not_runnable", "This request can't be made into a request to run, so it was refused. Nothing ran.");
+      const sentence = "This request can't be made into a request to run, so it was refused. Nothing ran.";
+      await reopen(scope, single, claim, { status: null, code: "request_not_runnable", message: sentence }, null);
+      throw new PreparedRequestCardError(409, "request_not_runnable", sentence);
     }
     // The request as it will run, its params filled in, against the backstop again (a param can't carry a refused route in).
     const concrete = delegableRouteBackstopRule(`${request.method} ${request.path}`);
@@ -215,10 +231,10 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
     // And its body, as it will be sent: no field that makes content public, carries a secret, or sets a role or scopes.
     const forbiddenKey = delegableBodyBackstopKey(request.body);
     if (forbiddenKey) {
-      console.error("[request-cards] the runtime backstop refused a body field as it would run", card.action.route, forbiddenKey);
+      console.error("[request-cards] the runtime backstop refused a body field as it would run", action.route, forbiddenKey);
       throw requestNotAvailable();
     }
-    const { ownerRouteDispatcher, OWNER_DISPATCH_TIMEOUT_CODE } = await import("./assistantOwnerActionCards");
+    const { ownerRouteDispatcher, OWNER_DISPATCH_TIMEOUT_CODE } = await import("./ownerRouteDispatch");
     const requestId = claim.requestId;
     ran = true;
     let answer: OwnerRouteAnswer | null = null;
@@ -228,7 +244,7 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
         serverId: card.serverId,
         request,
         cardMessageId: input.messageId,
-        idempotencyKey: `${input.messageId}:${card.action.attempt}`,
+        idempotencyKey: `${input.messageId}:${action.attempt}`,
         requestId,
       });
     } catch (err) {
@@ -250,20 +266,26 @@ export async function confirmPreparedRequestCard(input: ConfirmPreparedRequestIn
         await releasePreparedRequestClaim(input.messageId, claim);
         await recordPreparedRequestAuditWithRetry({
           kind: "run", card: { id: card.id, messageId: input.messageId, serverId: card.serverId, requesterAgentId: card.requesterAgentId },
-          action: card.action, attempt: card.action.attempt, userId: input.userId, outcome: "refused", routeStatus: answer.status, routeCode: code, dispatchRequestId: requestId,
+          action: action, attempt: action.attempt, userId: input.userId, outcome: "refused", routeStatus: answer.status, routeCode: code, dispatchRequestId: requestId,
         });
         await funnel(card.id, input.userId, "action_card.execute_fail", { status: answer.status, code });
         const { ActionCardSecondFactorRequiredError } = await import("./actionCardsService");
         const methods = Array.isArray(answer.body.methods) ? answer.body.methods : [];
         throw new ActionCardSecondFactorRequiredError(sentence, methods as ConstructorParameters<typeof ActionCardSecondFactorRequiredError>[1]);
       }
-      await reopen(scope, card, claim, { status: answer.status, code }, requestId, answer.status, code);
+      // The route's own sentence goes on the card too, as one plain line: the person's colleagues read the card, not
+      // this answer (Tenny, #triage:#700). Only for a code the route's entry lists (shownRefusalCodes: a fixed sentence
+      // in the route, never a lower layer's text passed through; Tenny, #proj-apps:#67 7a43ddb4); any other code, and
+      // the fallback, leave the code to say it.
+      const message = entry.route.shownRefusalCodes?.includes(code) ? preparedRequestRefusalMessage(answer.body.error) : undefined;
+      await reopen(scope, single, claim, { status: answer.status, code, ...(message ? { message } : {}) }, requestId, answer.status, code);
       await funnel(card.id, input.userId, "action_card.execute_fail", { status: answer.status, code });
       const served = await cardNow(input.messageId);
       throw new PreparedRequestCardError(409, "request_refused", sentence, { routeStatus: answer.status, routeCode: code, metadata: served.metadata });
     }
     const outcome = answer && answer.status >= 200 && answer.status < 300 ? "success" : "unknown";
-    await record(scope, card, claim, { outcome, status: answer?.status ?? null, requestId });
+    const note = outcome === "success" && answer ? entry.route.successNote?.(answer.body) : undefined;
+    await record(scope, single, claim, { outcome, status: answer?.status ?? null, requestId, ...(note ? { note } : {}) });
     // The card as it is now; none when the run deleted it (its conversation went): the outcome as far as known.
     const metadata = await storedMetadata(getDb(), input.messageId);
     if (!metadata) throw new PreparedRequestCardError(410, "REQUEST_CARD_GONE", `It ran (${outcome}), and the card went with its conversation.`);
@@ -302,13 +324,13 @@ async function assertNotFrozen(messageId: string, card: PersonCard, expectedConf
 }
 
 /** The list's entry the card still runs from, while request cards are on and the backstop lets its route through. */
-async function runnableEntry(card: PersonCard): Promise<DelegableCardEntry> {
+async function runnableEntry(card: PersonCard, action: PreparedRequestAction): Promise<DelegableCardEntry> {
   const { isPreparedRequestCardEnabled } = await import("./preparedRequestPrepare");
-  const entry = delegableCardEntryForRoute(card.action.route);
-  const blocked = delegableRouteBackstopRule(card.action.route);
-  if (blocked) console.error("[request-cards] the runtime backstop refused a listed route", card.action.route, blocked.name);
+  const entry = delegableCardEntryForRoute(action.route, action.operation);
+  const blocked = delegableRouteBackstopRule(action.route);
+  if (blocked) console.error("[request-cards] the runtime backstop refused a listed route", action.route, blocked.name);
   if (!await isPreparedRequestCardEnabled(card.serverId) || !entry || blocked
-    || entry.route.operation.name !== card.action.operation || entry.route.summaryTemplate !== card.action.template) {
+    || entry.route.operation.name !== action.operation || entry.route.summaryTemplate !== action.template) {
     throw requestNotAvailable();
   }
   return entry;
@@ -316,16 +338,16 @@ async function runnableEntry(card: PersonCard): Promise<DelegableCardEntry> {
 
 /**
  * Reopens the card for the next attempt, under this press's claim alone: the
- * route refused it (`refusal`: its status and code, shown on the card), or a
+ * route refused it (`refusal`: its status, code and sentence, shown on the card), or a
  * step-up was asked (`refusal` null: nothing about it goes on the card the agent
  * and every viewer read). The agent hears `refused` with the code, except for a
  * step-up, which is the person's to answer. Audited when the route ran.
  */
 async function reopen(
   scope: CardScope,
-  card: PersonCard,
+  card: SingleCard,
   claim: PreparedRequestClaim,
-  refusal: { status: number | null; code: string },
+  refusal: { status: number | null; code: string; message?: string },
   requestId: string | null,
   routeStatus?: number,
   routeCode?: string,
@@ -333,7 +355,10 @@ async function reopen(
   const next: PreparedRequestAction = {
     ...card.action,
     attempt: card.action.attempt + 1,
-    refusal: { status: refusal.status ?? 409, code: refusal.code, attempt: card.action.attempt, at: new Date().toISOString() },
+    refusal: {
+      status: refusal.status ?? 409, code: refusal.code, ...(refusal.message ? { message: refusal.message } : {}),
+      attempt: card.action.attempt, at: new Date().toISOString(),
+    },
   };
   const audit = { kind: "run" as const, card: { id: card.id, messageId: scope.messageId, serverId: card.serverId, requesterAgentId: card.requesterAgentId },
     action: card.action, attempt: card.action.attempt, userId: scope.userId, outcome: "refused" as const,
@@ -366,7 +391,7 @@ async function reopen(
  * conversation deleted, the card's row by cascade): the write's own lock finds
  * no card then, and that is not an error of the run.
  */
-async function whileCardExists(messageId: string, write: () => Promise<boolean>): Promise<boolean> {
+export async function whileCardExists(messageId: string, write: () => Promise<boolean>): Promise<boolean> {
   try {
     return await write();
   } catch (err) {
@@ -375,7 +400,7 @@ async function whileCardExists(messageId: string, write: () => Promise<boolean>)
   }
 }
 
-async function cardExists(messageId: string): Promise<boolean> {
+export async function cardExists(messageId: string): Promise<boolean> {
   const [row] = await getDb().select({ id: actionCards.id }).from(actionCards).where(eq(actionCards.messageId, messageId)).limit(1);
   return !!row;
 }
@@ -386,10 +411,11 @@ async function cardExists(messageId: string): Promise<boolean> {
  * card's conversation or removed the person from it. A claim that is gone (the
  * sweep ended it as unknown first) records nothing more.
  */
-async function record(scope: CardScope, card: PersonCard, claim: PreparedRequestClaim, ran: { outcome: "success" | "unknown"; status: number | null; requestId: string }): Promise<void> {
+async function record(scope: CardScope, card: SingleCard, claim: PreparedRequestClaim, ran: { outcome: "success" | "unknown"; status: number | null; requestId: string; note?: PreparedRequestSuccessNote }): Promise<void> {
   const now = new Date();
   const result: ActionCardResult = {
     kind: "prepared-request", outcome: ran.outcome, status: ran.status, attempt: card.action.attempt, decidedByUserId: scope.userId, decidedAt: now.toISOString(),
+    ...(ran.note ? { note: ran.note } : {}),
   };
   const audit = { kind: "run" as const, card: { id: card.id, messageId: scope.messageId, serverId: card.serverId, requesterAgentId: card.requesterAgentId },
     action: card.action, attempt: card.action.attempt, userId: scope.userId, outcome: ran.outcome, routeStatus: ran.status, dispatchRequestId: ran.requestId };
@@ -397,14 +423,19 @@ async function record(scope: CardScope, card: PersonCard, claim: PreparedRequest
   const recorded = await whileCardExists(scope.messageId, () => getDb().transaction(async (tx) => {
     await lockCard(tx, scope.messageId);
     const [row] = await tx.update(actionCards)
-      .set({ state: "executed", result, executedAt: now, executedByUserId: scope.userId, submittedInput: { form: preparedRequestFormId(card.action.digest), values: { decision: "confirm" } }, updatedAt: now })
+      // Done keeps no last refusal: its notice says "you can try again" (the audit keeps every attempt).
+      .set({
+        state: "executed", result, executedAt: now, executedByUserId: scope.userId, payload: sql`${actionCards.payload} - 'refusal'`,
+        submittedInput: { form: preparedRequestFormId(card.action.digest), values: { decision: "confirm" } }, updatedAt: now,
+      })
       .where(and(eq(actionCards.messageId, scope.messageId), eq(actionCards.state, "prepared"), isOwnClaim(claim)))
       .returning({ id: actionCards.id });
     if (!row) return false;
     const [person] = await tx.select({ name: users.name, displayName: users.displayName }).from(users).where(eq(users.id, scope.userId)).limit(1);
     const stored = await storedMetadata(tx, scope.messageId);
     if (stored) {
-      const metadata = await nextMetadata(stored, card.action, {
+      const { refusal: _refusal, ...action } = card.action;
+      const metadata = await nextMetadata(stored, action, {
         state: "executed", result, executedAt: now.toISOString(), executedByUserId: scope.userId, executedByUserName: person?.displayName || person?.name || null,
       });
       await tx.update(messages).set({ actionMetadata: metadata, updatedAt: now }).where(eq(messages.id, scope.messageId));

@@ -1,10 +1,11 @@
 import type { IntlShape } from "react-intl";
-import { getRuntimeDisplayName } from "@botiverse/raft-shared";
+import { getRuntimeDisplayName, parseAgentMigrationTargetDiskShortfall } from "@botiverse/raft-shared";
 import type {
   AgentMigrationUserErrorCode,
 } from "@botiverse/raft-shared";
 
 import type { MessageId } from "../../i18n/messages";
+import { formatDiskSizeBytes } from "../../utils/fileSizePresentation";
 
 export interface MigrationErrorPresentation {
   /** Shown first, on its own line: where the agent is now. */
@@ -403,8 +404,9 @@ const MIGRATION_ERROR_IDS = {
   MIGRATION_GENERATION_STALE: "migration.error.failedGeneric",
   MIGRATION_CONTROL_MANIFEST_INVALID: "migration.error.controlManifestInvalid",
   MIGRATION_CONTROL_MANIFEST_TOO_LARGE: "migration.error.entryCountLimitExceeded",
-  MIGRATION_REF_INVALID: "migration.error.refInvalid",
-  MIGRATION_REVISION_INVALID: "migration.error.revisionInvalid",
+  // The request was built from a migration state that has since changed (stale page): refreshing is the only way out, so they share one line.
+  MIGRATION_REF_INVALID: "migration.error.concurrentUpdate",
+  MIGRATION_REVISION_INVALID: "migration.error.concurrentUpdate",
   MIGRATION_NOT_FOUND: "migration.error.notFound",
   MIGRATION_REVISION_STALE: "migration.error.revisionStale",
   MIGRATION_CONCURRENT_UPDATE: "migration.error.concurrentUpdate",
@@ -502,8 +504,28 @@ function sourceOfflineMessage(formatMessage: Format, input: MigrationErrorInput)
     : formatMessage({ id: "migration.error.sourceOffline" });
 }
 
+/**
+ * #wg-agent-migration:#30: the target has too little free disk for the
+ * workspace plus room to work. The start refusal's `details`, or the source
+ * failure's raw message, carry the sizes; the target is named when known.
+ */
+function targetDiskFullMessage(formatMessage: Format, input: MigrationErrorInput): string {
+  const shortfall = parseAgentMigrationTargetDiskShortfall({ details: input.details, rawMessage: input.rawMessage });
+  if (!shortfall) return formatMessage({ id: "migration.error.targetDiskFull" });
+  // Decimal, as the picker's "Low disk: X free" says it (formatDiskSizeBytes).
+  const sizes = {
+    available: formatDiskSizeBytes(shortfall.availableBytes, formatMessage),
+    required: formatDiskSizeBytes(shortfall.requiredBytes, formatMessage),
+  };
+  const computer = input.targetComputerName?.trim();
+  return computer
+    ? formatMessage({ id: "migration.error.targetDiskFullNamed" }, { ...sizes, computer })
+    : formatMessage({ id: "migration.error.targetDiskFullWithSizes" }, sizes);
+}
+
 const MIGRATION_INPUT_BUILDERS = {
   SOURCE_COMPUTER_OFFLINE: sourceOfflineMessage,
+  MIGRATION_TARGET_DISK_FULL: targetDiskFullMessage,
   TARGET_RUNTIME_DETECTION_PENDING: targetRuntimeDetectionMessage,
   TARGET_RUNTIME_NOT_READY: targetRuntimeNotReadyMessage,
   MIGRATION_TRANSPORT_LOST: transportLostMessage,

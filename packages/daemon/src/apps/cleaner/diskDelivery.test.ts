@@ -98,7 +98,9 @@ test("low disk space is traced per owner and reaches only an agent that finished
       delivered.map(({ owner, item, notice }) => [owner, item.notificationClass, notice]),
       [["owner-a", "disk_space_hint", { startStoppedAgent: false, requireIdle: true }]],
     );
-    assert.match(formatAgentInboxAppItems(inboxes.get("owner-a")!.list()), /^ {2}"Disk is low \(36\.0 KiB free\)/m);
+    assert.match(formatAgentInboxAppItems(inboxes.get("owner-a")!.list()), /^ {2}preview:\n {2}│ Disk is low \(36\.0 KiB free\)/m);
+    // Switched off: the writing from before, the preview quoted on Raft's line.
+    assert.match(formatAgentInboxAppItems(inboxes.get("owner-a")!.list(), false), /^ {2}"Disk is low \(36\.0 KiB free\)/m);
     assert.equal(inboxes.get("owner-b")?.list().length ?? 0, 0, "an agent that did not work is not asked");
   } finally {
     runtime.stop();

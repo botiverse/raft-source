@@ -1,4 +1,5 @@
-import { Button, Spinner } from "@botiverse/raft-ui";
+import { Button, FormSection, ListRowGroup } from "@botiverse/raft-ui";
+import { ListRowSkeleton } from "@botiverse/raft-ui/wip";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { useIntl } from "react-intl";
@@ -7,16 +8,20 @@ import { fetchMcpAccounts } from "../../../components/settings/mcpApps/mcpAccoun
 import type { McpAccountsView } from "../../../components/settings/mcpApps/mcpAppApi";
 import { useServerStore } from "../../../store/serverStore";
 import { AuthorizedAccountsSections } from "./AuthorizedAccountsSections";
+import { useConnectedAccountsHead } from "./useConnectedAccountsHead";
 
 /**
  * Settings › App authorizations' accounts (RFC 087, Q5): reads `GET /mcp/accounts` for the current
  * server and shows its parts (AuthorizedAccountsSections). AppAuthorizationsTab shows it only while
  * the Server flag `mcp_personal_accounts` is on and for a member who isn't a guest; should the answer still
  * say `personalAccounts: false` (the flag just went off), it says the accounts aren't on here.
- * A failed read is a Retry, never an empty page.
+ * A failed read is a Retry, never an empty page. While it reads: Connected accounts' own heading
+ * and one placeholder row, about the size of the section it most often turns out to be (one
+ * account, or its empty line), so the bottom of the page barely moves when it answers.
  */
 export function AuthorizedAccountsTab() {
   const { formatMessage } = useIntl();
+  const connectedHead = useConnectedAccountsHead();
   const serverId = useServerStore((s) => s.current?.id ?? null);
   // The last answer for a server: another server's (a switch) reads as loading.
   const [read, setRead] = useState<{ serverId: string | null; view: McpAccountsView | null; failed: boolean } | null>(null);
@@ -90,9 +95,11 @@ export function AuthorizedAccountsTab() {
   }
   if (!view) {
     return (
-      <div aria-busy="true" className="flex min-h-40 items-center justify-center" data-testid="authorized-accounts-loading">
-        <Spinner size="md" aria-label={formatMessage({ id: "common.loading" })} />
-      </div>
+      <FormSection id="connected-accounts-loading" title={connectedHead.title} description={connectedHead.description}>
+        <ListRowGroup aria-busy="true" data-testid="authorized-accounts-loading">
+          <ListRowSkeleton variant="plain" leading description />
+        </ListRowGroup>
+      </FormSection>
     );
   }
   if (!view.personalAccounts) {

@@ -28,22 +28,20 @@ import { artifactHostOf, artifactOpenFocusReason, returnArtifactFocus, useArtifa
 import type { ArtifactCommentsOpening } from "./artifactViewerStore";
 import { ArtifactVersionBadge } from "./ArtifactMessageCard";
 import { ArtifactRecentTitle } from "./ArtifactRecentTitle";
-import { ArtifactShownFilePath } from "./ArtifactShownFilePath";
 import type { ArtifactCommentsReview } from "./ArtifactCommentsContext";
 import { ArtifactShownFileProvider } from "./ArtifactShownFileProvider";
-import { ArtifactSurfaceActions, ArtifactSurfaceMain, ArtifactSurfaceProvider, useArtifactSurface, useArtifactSurfaceKeyDown } from "./ArtifactSurface";
+import { ArtifactSurfaceMain, ArtifactSurfaceProvider, useArtifactSurface, useArtifactSurfaceKeyDown } from "./ArtifactSurface";
 import { ArtifactFrameHostContext, useArtifactFrameHostSlot } from "./artifactFrameHostContext";
-import { ArtifactSurfaceVersionTag } from "./ArtifactSurfaceHead";
-import { ArtifactDetailsTitle, ArtifactDetailsVersion } from "./ArtifactDetailsTitle";
+import { ArtifactSurfaceVersionTag, ArtifactViewerHeadActions, ArtifactViewerToolRowLead } from "./ArtifactSurfaceHead";
+import { ArtifactDetailsTitle } from "./ArtifactDetailsTitle";
 import type { PickVersion } from "./ArtifactVersionHistory";
-import { HEAD_ACTION_GAP, HEAD_ACTION_WIDTH, PanelHeadChromeContext, PanelHeadLeadContext, RowExpandAction, RowRegionBody, shownOwnActions, useHeadWidth, useRowExpand, useRowInRow } from "../../components/layout/appPanelHead";
+import { PanelHeadChromeContext, PanelHeadLeadContext, RowExpandAction, RowRegionBody, useHeadWidth, useRowExpand, useRowInRow } from "../../components/layout/appPanelHead";
 import { requestFocus } from "../../utils/focusRequest";
 import { resizeObserverOf } from "../../utils/ownerDocument";
-import { useArtifactComments } from "./ArtifactCommentsContext";
-import { useArtifactReview } from "./ArtifactReviewContext";
-import { useCommentWritesOnArtifact } from "./artifactCommentWrites";
 import { useArtifactFindBodyShortcut } from "./artifactFind";
 import { offersForkInRaft } from "./artifactForkInRaft";
+import { useArtifactViewerHeadFold } from "./artifactViewerHeaderFold";
+import type { ArtifactViewerHeaderFold } from "./artifactViewerHeaderFold";
 import { ArtifactWindowFrameBar } from "./ArtifactWindowFrameBar";
 import { ArtifactInPlaceCloseContext } from "./artifactWindowOpening";
 import { ArtifactMessageOpeningContext } from "./useArtifactBacklinks";
@@ -348,10 +346,7 @@ function LoadedViewer({ chrome, switching, failedVersion, onRetry, phone, onOpen
       windowObject={card}
       title={chrome.inWindow ? (
         // An object window's tool row: the title is the frame bar's, so the version tag opens the details.
-        <>
-          <PanelStatus><ArtifactSurfaceVersionTag tag={<ArtifactDetailsVersion />} /></PanelStatus>
-          <ArtifactShownFilePath data={data} />
-        </>
+        <ArtifactViewerToolRowLead />
       ) : (
         // One line on both desktop and phone (#375): the title opens the details (read-only Who can see it,
         // Version, Who's seen it, Recent Artifacts).
@@ -403,44 +398,7 @@ interface ShownVersion {
   attempt: number;
 }
 
-/**
- * How the header gives way as the card narrows. On a desktop it doesn't: the
- * head is one line with a fixed set of buttons by the page shown (the comment
- * control, Share, ⋯, Expand, close; #proj-workspace:#375), the same at every
- * column width, so a button is always where it was; only Fork in Raft (another
- * server's public Artifact, a labelled button) goes into ⋯ in a column under
- * 440px, so a long label never squeezes the title.
- *
- * A phone's one-line head keeps its fold (raft-design patterns/responsive.md,
- * When a row runs out of room; #189 rule 6, headFit): the title keeps its room,
- * so Fork in Raft, Share and Comments fold into the ⋯ menu as needed, the last
- * own action first. Expand never does: it changes the view itself, so it stays
- * one press away at any width (stdrc, #proj-raft-ui:#179). Decided on the
- * card's own width, not the window's: the ⋯ menu's content is in a portal, out
- * of a container query's reach, so the card is measured.
- */
-/** Fork in Raft's labelled `md` Button in the head (its longest label, es / pt-br, about this). */
-const FORK_WIDTH = 120;
-const HEADER_ACTIONS_MIN_WIDTH = 440;
-/** Desktop viewer width at or above which the Share button shows `[<ScopeIcon> Share]` instead of an icon alone (#408). */
-const HEADER_SHARE_LABEL_MIN_WIDTH = 560;
-
-interface HeaderFold {
-  /** A phone's compact head: the Comments toggle and Fork in Raft in the ⋯ menu (Expand stays). */
-  actions: boolean;
-  /** Wide desktop viewer head (>= 560px, expanded, or object window): show `[<ScopeIcon> Share]` (#408). */
-  shareWithLabel?: boolean;
-  /** A phone's comment controls in ⋯, comment mode's or the Comments toggle (#189 rule 6: own actions fold, the last first). */
-  review?: boolean;
-  /** A phone's Share button folded into ⋯ when the header is too narrow to keep it (#375). */
-  share?: boolean;
-  /** Fork in Raft in ⋯ (the last own action: it folds first; on a desktop, under 440px). */
-  fork?: boolean;
-  expanded: boolean;
-  onToggleExpanded?: () => void;
-}
-
-const HeaderFoldContext = createContext<HeaderFold>({ actions: false, expanded: false });
+const HeaderFoldContext = createContext<ArtifactViewerHeaderFold>({ actions: false, expanded: false });
 
 /** The card's width, 0 until measured (and where there is no layout). */
 function useWidth(element: HTMLElement | null): number {
@@ -459,37 +417,10 @@ function useWidth(element: HTMLElement | null): number {
   return width;
 }
 
-/**
- * A phone's head's own actions' widths, in its order: the slot Open in New Page had (its fold is as it was: the
- * phone's head never showed the button, ⋯ has it), then comment mode's controls (the Comment toggle on a page with
- * blocks to pick, and the Comments toggle with its count, with Retry where shown) or, where comment mode isn't
- * offered, the Comments toggle. `comments`: there is a comment control (comment mode's folds as one into ⋯ items).
- * Then Share, then Fork in Raft where offered (#proj-workspace:#375; Find in page lives in ⋯).
- */
-function useViewerHeadOwn(phone: boolean, fork: boolean): { widths: number[]; comments: boolean } {
-  const review = useArtifactReview();
-  const comments = useArtifactComments();
-  const offered = review?.canComment ?? false;
-  const extra = offered && (review?.draftsFailed || review?.draftCount) ? 1 : 0;
-  // No Comment toggle where the page has no block to pick: the Comments toggle alone.
-  const writes = useCommentWritesOnArtifact();
-  const pick = offered && writes === null ? 1 : 0;
-  const widths = useMemo(() => {
-    const list: number[] = phone ? [HEAD_ACTION_WIDTH] : [];
-    if (offered) list.push(HEAD_ACTION_WIDTH + 20 + pick * (HEAD_ACTION_WIDTH + HEAD_ACTION_GAP) + extra * (56 + HEAD_ACTION_GAP));
-    else if (comments) list.push(HEAD_ACTION_WIDTH);
-    // Share icon button in the header (#proj-workspace:#375; Find in page moved into ⋯).
-    list.push(HEAD_ACTION_WIDTH);
-    if (fork) list.push(FORK_WIDTH);
-    return list;
-  }, [comments, extra, fork, offered, phone, pick]);
-  return { widths, comments: offered || comments !== null };
-}
-
 /** The surface's header actions: a desktop's fixed set, a phone's folded as the card's width says; labelled Share on wide desktop viewers and object windows. */
 function ViewerActions({ shareWithLabel, copyLinkHere }: { shareWithLabel: boolean; copyLinkHere: boolean }) {
   const fold = useContext(HeaderFoldContext);
-  return <ArtifactSurfaceActions compact={fold.actions} commentsInMenu={fold.actions || !!fold.review} shareWithLabel={shareWithLabel || !!fold.shareWithLabel} copyLinkHere={copyLinkHere} shareInMenuHere={fold.share} reviewInMenu={fold.review} forkInMenuHere={fold.fork} />;
+  return <ArtifactViewerHeadActions fold={fold} shareWithLabel={shareWithLabel} copyLinkHere={copyLinkHere} />;
 }
 
 /** The panel, its header and the shared actions (expand, close); Escape closes. */
@@ -547,7 +478,6 @@ function ViewerFrame({
     setPanelElement(element);
   }, []);
   const width = useWidth(panelElement);
-  const narrow = width > 0 && width < HEADER_ACTIONS_MIN_WIDTH;
   // Expanding (not restoring) is `maximize`.
   const toggleExpanded = useMemo(() => (onToggleExpanded ? () => {
     if (!expanded) trackArtifactViewerAction("maximize");
@@ -557,29 +487,19 @@ function ViewerFrame({
   // A phone's head always fits its column (#189 rule 6, as headFit): past the title's room its own actions fold into
   // ⋯, the last first; ⋯, Expand and Close never fold. Measured on a phone only: a desktop's set is fixed.
   const [measureHead, headWidth] = useHeadWidth();
-  const headOwn = useViewerHeadOwn(phone, fork);
   const rowExpand = useRowExpand("artifact");
-  const ownShown = shownOwnActions({
-    width: headWidth,
-    lead: covering ? 1 : 0,
-    own: headOwn.widths,
-    controls: (inRow ? (rowExpand.shown ? 1 : 0) : toggleExpanded ? 1 : 0) + (covering ? 0 : 1),
-    menuItems: 1,
-    content: 0,
+  const fold = useArtifactViewerHeadFold({
+    width,
+    headWidth,
+    phone,
+    fork,
+    leadCount: covering ? 1 : 0,
+    controlsCount: (inRow ? (rowExpand.shown ? 1 : 0) : toggleExpanded ? 1 : 0) + (covering ? 0 : 1),
     leadWidth: lead?.width,
+    alwaysWideShare: inWindow !== null,
+    expanded,
+    onToggleExpanded: toggleExpanded,
   });
-  // In a phone's head's order: Open in New Page's slot, the comment controls, Share, Fork in Raft; the last folds first.
-  const ownCount = headOwn.widths.length;
-  const foldFork = fork && ownShown < ownCount;
-  const foldShare = ownShown < ownCount - (fork ? 1 : 0);
-  const foldReview = headOwn.comments && ownShown < ownCount - (fork ? 1 : 0) - 1;
-  const wideShare = !phone && (inWindow !== null || expanded || width >= HEADER_SHARE_LABEL_MIN_WIDTH);
-  const fold = useMemo<HeaderFold>(
-    () => (phone
-      ? { actions: narrow, review: foldReview, share: foldShare, fork: foldFork, expanded, onToggleExpanded: toggleExpanded }
-      : { actions: false, shareWithLabel: wideShare, fork: fork && narrow, expanded, onToggleExpanded: toggleExpanded }),
-    [expanded, fork, foldFork, foldReview, foldShare, narrow, phone, toggleExpanded, wideShare],
-  );
   const windowed = inWindow !== null;
   useEffect(() => {
     // Maybe well after the press that opened it (the viewer's chunk downloading): focus the person put in a text field

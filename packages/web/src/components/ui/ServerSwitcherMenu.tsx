@@ -85,6 +85,7 @@ function SortableServerRow({
   unreadSummary,
   targetHref,
   onSelect,
+  onPrewarm,
   onAuxSelect,
 }: {
   server: Server;
@@ -92,6 +93,7 @@ function SortableServerRow({
   unreadSummary?: ServerUnreadSummary;
   targetHref: string;
   onSelect: (server: Server, targetHref: string) => void;
+  onPrewarm?: (server: Server, targetHref: string) => void;
   onAuxSelect: (event: ReactMouseEvent, server: Server, targetHref: string) => void;
 }) {
   const intl = useIntl();
@@ -116,7 +118,7 @@ function SortableServerRow({
       onAuxClick={handleAuxClick}
       className="group/server-row relative flex h-12 md:pointer-fine:h-10 w-full items-stretch rounded-chip text-callout font-medium text-foreground hover:bg-brand-soft has-[:focus-visible]:bg-brand-soft"
     >
-      <ServerSwitcherRowLink server={server} isCurrent={isCurrent} unreadSummary={unreadSummary} targetHref={targetHref} onSelect={onSelect} />
+      <ServerSwitcherRowLink server={server} isCurrent={isCurrent} unreadSummary={unreadSummary} targetHref={targetHref} onSelect={onSelect} onPrewarm={onPrewarm} />
       <button
         type="button"
         aria-label={intl.formatMessage({ id: "ui.serverSwitcher.reorderServer" }, { name: server.name })}
@@ -161,6 +163,7 @@ export default function ServerSwitcherMenu({
     hostedSwitchPending,
     hostedSwitchError,
     selectServer: handleSelectServer,
+    prewarmServer: handlePrewarmServer,
     joinOptions,
     joinCommunity,
     switchOrCreate,
@@ -209,6 +212,7 @@ export default function ServerSwitcherMenu({
                     ? `/s/${s.slug}`
                     : getServerSwitcherTarget(s.slug)}
                   onSelect={handleSelectServer}
+                  onPrewarm={handlePrewarmServer}
                   onAuxSelect={handleAuxSelectServer}
                 />
               </div>

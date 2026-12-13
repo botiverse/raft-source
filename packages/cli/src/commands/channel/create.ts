@@ -3,6 +3,7 @@
 
 import type { Command } from "commander";
 
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
@@ -27,7 +28,8 @@ function normalizeChannelName(raw: string | undefined): string {
 }
 
 export function formatCreateChannelResult(channel: CreatedChannel): string {
-  const target = `#${channel.name}`;
+  // The channel's name is the Server's stored value: one that holds a line break is `?` (raftOneLineValue).
+  const target = raftOneLineValue(`#${channel.name}`);
   const visibility = channel.type === "private" ? "private" : "public";
   return `Created ${target} (${visibility}). You are joined and can send messages there.`;
 }
@@ -42,7 +44,7 @@ export const channelCreateCommand = defineCommand(
         description: "Channel name, with or without a leading '#'",
       },
       {
-        flags: "--description <description>",
+        flags: "--description <description>", mayHoldLines: true,
         description: "Optional channel description",
       },
       {

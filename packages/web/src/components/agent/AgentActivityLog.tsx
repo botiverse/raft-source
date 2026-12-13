@@ -13,8 +13,8 @@ import { useAgentStore } from "../../store/agentStore";
 import type { TrajectoryLogEntry } from "../../store/agentStore";
 import { getSocket } from "../../api/socket";
 import { registerActivityTrajectoryLiveReload, registerActivityTrajectoryReconnectReload } from "../../utils/activityTrajectoryRecovery";
-import { piResponseNoticeKind, getToolLogLabel, shouldHideToolStartInActivityLog } from "@botiverse/raft-shared";
-import type { AgentActivity, AgentActivityDetailKind, SubagentLineage } from "@botiverse/raft-shared";
+import { piResponseNoticeKind, getToolLogLabel, readDeliveryHoldLogEvent, shouldHideToolStartInActivityLog } from "@botiverse/raft-shared";
+import type { AgentActivity, AgentActivityDetailKind, DeliveryHoldLogEvent, SubagentLineage } from "@botiverse/raft-shared";
 import { Activity, ArrowDown, ArrowLeft, Bot, ChevronRight } from "lucide-react";
 import EmptyState from "../ui/EmptyState";
 import AgentActivityOverview, { formatTurnDuration } from "./AgentActivityOverview";
@@ -24,12 +24,14 @@ import { useAgentWorkers, useWorkersPanelTimeline } from "./agentWorkers";
 import type { AgentWorkersView } from "./agentWorkers";
 import { AgentWorkersGroup } from "./AgentWorkerRows";
 import { RecentWorkersGroup, WorkerTimelineDetail } from "./AgentWorkerTimeline";
+import { AgentScreenView } from "./AgentScreenView";
 import { useFollowNewest } from "./useFollowNewest";
 import type { SubagentGroup, SubagentState } from "./subagentGroups";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { RefText, ThreadRefNoticeProvider } from "./RefText";
+import { resolveStatusDisplay } from "./activityStatusDisplay";
 import type { MessageId } from "../../i18n/messages";
-import { activityPresence, freshnessHoldLabelId, parseFreshnessHoldText } from "../../utils/activity";
+import { activityPresence, formatDeliveryHoldReason, freshnessHoldLabelId, parseFreshnessHoldText } from "../../utils/activity";
 
 const EMPTY_LOG: TrajectoryLogEntry[] = [];
 
@@ -93,78 +95,6 @@ function SubagentBadge({ lineage }: { lineage: NonNullable<SubagentLineage["suba
       {label}
     </Badge>
   );
-}
-
-const ACTIVITY_LABEL_IDS: Record<string, MessageId> = {
-  online: "activity.log.status.idle",
-  thinking: "activity.log.status.thinking",
-  working: "activity.log.status.working",
-  // A live error with no more specific label: the same translated "Error" the
-  // member list uses, never the raw status value (#proj-raft-ui:9815555f).
-  error: "activity.status.error",
-};
-
-
-// "Stopped" is reserved for manual/reconcile-driven stops. Other offline causes
-// (machine disconnect, crash, unknown) show their own labels so a transient
-// disconnect doesn't look like a terminal state in the activity log.
-function resolveOfflineLabelId(detailKind?: AgentActivityDetailKind): MessageId {
-  if (detailKind === "stopped") return "activity.log.status.stopped";
-  if (detailKind === "machine_disconnected") return "activity.log.status.disconnected";
-  if ((detailKind === "runtime_crashed" || detailKind === "claude_root_privileges")) return "activity.log.status.crashed";
-  return "activity.log.status.offline";
-}
-
-function resolveStatusDisplay(
-  activity: AgentActivity,
-  detail: string,
-  detailKind?: AgentActivityDetailKind,
-): { primary: MessageId | { raw: string }; secondary: string } {
-  if (activity === "working" && detailKind === "starting") {
-    return { primary: "activity.log.status.starting", secondary: "" };
-  }
-
-  if (detailKind === "freshness_hold") {
-    return { primary: freshnessHoldLabelId(detail) ?? "activity.log.freshnessHold.send", secondary: "" };
-  }
-
-  if (activity === "online") {
-    const lifecycleLabel: MessageId | null = detailKind === "computer_started"
-      ? "activity.log.status.started"
-      : detailKind === "computer_restarted"
-        ? "activity.log.status.restarted"
-        : detailKind === "computer_upgraded"
-          ? "activity.log.status.upgraded"
-          : null;
-    if (lifecycleLabel) return { primary: lifecycleLabel, secondary: "" };
-  }
-
-  if (activity === "error" && detailKind === "computer_operation_failed") {
-    return { primary: "activity.log.status.computerOperationFailed", secondary: detail };
-  }
-
-  if (activity === "offline") {
-    const primary = resolveOfflineLabelId(detailKind);
-    const primaryFallback = detailKind === "stopped"
-      ? "Stopped"
-      : detailKind === "machine_disconnected"
-        ? "Disconnected"
-        : (detailKind === "runtime_crashed" || detailKind === "claude_root_privileges")
-          ? "Crashed"
-          : "Offline";
-    const stoppedReason = detailKind === "stopped" && detail && detail !== primaryFallback ? detail : "";
-    // For most offline rows, the label already encodes the cause, so detail would
-    // duplicate. Stopped rows now carry a second-level reason that distinguishes
-    // user stop from Computer shutdown without adding a new detailKind enum.
-    return {
-      primary,
-      secondary: (detailKind === "runtime_crashed" || detailKind === "claude_root_privileges")
-        ? detail
-        : stoppedReason,
-    };
-  }
-
-  return { primary: ACTIVITY_LABEL_IDS[activity] || { raw: activity }, secondary: detail };
 }
 
 type FormatTimestamp = (timestamp: number) => string;
@@ -294,6 +224,31 @@ function SystemEntry({ title, text, timestamp, formatTimestamp, subagent }: { ti
   );
 }
 
+/**
+ * The server's row for the agent's delivery hold beginning ("Paused" and why,
+ * in the reader's language and time) or ending ("Resumed").
+ */
+function DeliveryHoldEntry({ agentId, event, timestamp, formatTimestamp }: { agentId: string; event: DeliveryHoldLogEvent; timestamp: number; formatTimestamp: FormatTimestamp }) {
+  const { formatMessage } = useIntl();
+  const { options: timeOptions } = useTimeFormatter();
+  const runtime = useAgentStore((state) => state.agents.find((candidate) => candidate.id === agentId)?.runtime ?? "");
+  const model = useAgentStore((state) => state.agents.find((candidate) => candidate.id === agentId)?.model ?? null);
+  const held = event.state === "held";
+  return (
+    <LogItem presence={held ? "error" : "online"} timestamp={timestamp} formatTimestamp={formatTimestamp}>
+      <span className={`block ${LOG_TITLE_CLASS}`}>
+        {formatMessage({ id: held ? "activity.log.deliveryHold.paused" : "activity.log.deliveryHold.resumed" })}
+      </span>
+      <span className={`block break-words ${LOG_DETAIL_CLASS}`}>
+        {held
+          // Its end as of the row (a row read after the end still says until when).
+          ? formatDeliveryHoldReason(formatMessage, event.hold, { runtime, model }, { ...timeOptions, now: new Date(timestamp) })
+          : formatMessage({ id: "activity.log.deliveryHold.resumedDetail" })}
+      </span>
+    </LogItem>
+  );
+}
+
 function SlockActionEntry({ title, text: rawText, timestamp, formatTimestamp }: { title: string; text: string; timestamp: number; formatTimestamp: FormatTimestamp }) {
   const { formatMessage } = useIntl();
   const freshnessHold = freshnessHoldLabelId(title);
@@ -351,7 +306,8 @@ function CompactionEntry({ phase, timestamp, formatTimestamp }: { phase: "starte
   );
 }
 
-function TrajectoryItem({ item, formatTimestamp }: { item: TrajectoryLogEntry; formatTimestamp: FormatTimestamp }) {
+/** `agentId`: the log's agent (the raw log), so a delivery hold row names its runtime. */
+function TrajectoryItem({ item, formatTimestamp, agentId }: { item: TrajectoryLogEntry; formatTimestamp: FormatTimestamp; agentId?: string }) {
   const { entry, timestamp } = item;
   const subagent = subagentLineage(item);
 
@@ -364,8 +320,11 @@ function TrajectoryItem({ item, formatTimestamp }: { item: TrajectoryLogEntry; f
       return <TextEntry text={entry.text} timestamp={timestamp} formatTimestamp={formatTimestamp} />;
     case "slock_action":
       return <SlockActionEntry title={entry.title} text={entry.text} timestamp={timestamp} formatTimestamp={formatTimestamp} />;
-    case "system":
+    case "system": {
+      const deliveryHold = agentId ? readDeliveryHoldLogEvent(entry.deliveryHold) : null;
+      if (agentId && deliveryHold) return <DeliveryHoldEntry agentId={agentId} event={deliveryHold} timestamp={timestamp} formatTimestamp={formatTimestamp} />;
       return <SystemEntry title={entry.title} text={entry.text} timestamp={timestamp} formatTimestamp={formatTimestamp} subagent={subagent} />;
+    }
     case "compaction_started":
       return <CompactionEntry phase="started" timestamp={timestamp} formatTimestamp={formatTimestamp} />;
     case "compaction_finished":
@@ -458,7 +417,7 @@ export function RawActivityLog({ agentId }: { agentId: string }) {
           >
             <ol ref={listRef} className="m-0 flex list-none flex-col p-0">
               {visibleLog.map((item) => (
-                <TrajectoryItem key={trajectoryEntryKey(item)} item={item} formatTimestamp={formatTimestamp} />
+                <TrajectoryItem key={trajectoryEntryKey(item)} item={item} formatTimestamp={formatTimestamp} agentId={agentId} />
               ))}
             </ol>
           </ScrollArea>
@@ -617,7 +576,7 @@ function WorkersList({ agentId, groups, onOpen, panel, view }: { agentId: string
   const { recent, timeline, live, ended: endedRow, refreshKey, open: openTimeline, openLive, close } = useWorkersPanelTimeline(agentId, view);
   if (timeline) return <WorkerTimelineDetail agentId={agentId} open={timeline} parentHandle={panel.parentHandle} live={live} ended={endedRow} refreshKey={refreshKey} view={view} canStop={panel.canStop} computerOffline={panel.computerOffline} onBack={close} />;
   const recentShown = (recent ?? []).some((row) => Boolean(row.endedAt && row.launchId));
-  const workersShown = view.workers.length > 0 || view.stale || view.status === "unknown" || recentShown;
+  const workersShown = view.workers.length > 0 || view.omitted > 0 || view.stale || view.status === "unknown" || recentShown;
   // The first read is still out: no empty state yet (it would flash before the rows).
   if (groups.length === 0 && view.status === "loading") return null;
   if (groups.length === 0 && !workersShown) {
@@ -697,19 +656,22 @@ function SubagentDetail({ group, onBack, onStop }: { group: SubagentGroup; onBac
   );
 }
 
-type ActivityView = "overview" | "raw" | "subagents";
+type ActivityView = "overview" | "raw" | "screen" | "subagents";
 
 /**
  * The Activity tab: it opens on the per-turn Overview (task #17), with the
- * raw log one toggle away.
+ * raw log one toggle away, and for a Bottega agent the screen it saw at its
+ * latest step another (docs/contracts/agent-screen.md).
  */
-export default function AgentActivityLog({ agentId, machineId, canStopSubagents = false, hasSubagents = false, workers }: {
+export default function AgentActivityLog({ agentId, machineId, canStopSubagents = false, hasSubagents = false, hasScreen = false, workers }: {
   agentId: string;
   machineId?: string | null;
   /** Worker v1 (`worker_v1` on): the view is titled Workers and lists the agent's Workers first. Absent: exactly as before. */
   workers?: WorkersPanelProps;
   /** The agent's runtime can start sub-agents (`runtimeHasSubagents`): the Sub-agents view is always offered, with 0 too. */
   hasSubagents?: boolean;
+  /** The agent draws a screen (Bottega, with agent_runtime_oar_bottega on): the Screen view is offered. */
+  hasScreen?: boolean;
   /** #proj-runtime:#41: the viewer may stop a running subagent (Stop turn's authority, a runtime that can: `canStopSubagentsOf`). */
   canStopSubagents?: boolean;
 }) {
@@ -774,16 +736,23 @@ export default function AgentActivityLog({ agentId, machineId, canStopSubagents 
           <SegmentedControlItem value="raw" data-testid="activity-view-raw">
             <SegmentedControlLabel>{formatMessage({ id: "activity.overview.view.raw" })}</SegmentedControlLabel>
           </SegmentedControlItem>
+          {hasScreen && (
+            <SegmentedControlItem value="screen" data-testid="activity-view-screen">
+              <SegmentedControlLabel>{formatMessage({ id: "activity.overview.view.screen" })}</SegmentedControlLabel>
+            </SegmentedControlItem>
+          )}
           {showSubagents && (
             <SegmentedControlItem value="subagents" data-testid="activity-view-subagents">
               <SegmentedControlLabel>{formatMessage({ id: workers ? "activity.workers.title" : "activity.overview.view.subagents" })}</SegmentedControlLabel>
-              <SegmentedControlCount>{workers ? subagents.length + workersView.workers.length : subagents.length}</SegmentedControlCount>
+              <SegmentedControlCount>{workers ? subagents.length + workersView.workers.length + workersView.omitted : subagents.length}</SegmentedControlCount>
             </SegmentedControlItem>
           )}
         </SegmentedControl>
       </div>
       {view === "overview"
         ? <AgentActivityOverview key={agentId} agentId={agentId} machineId={machineId} hasRawActivity={hasRawActivity} onShowRaw={showRaw} />
+        : view === "screen" && hasScreen
+          ? <AgentScreenView key={agentId} agentId={agentId} />
         : view === "subagents"
           ? openGroup
             ? <SubagentDetail group={openGroup} onBack={closeSubagent} onStop={canStopSubagents ? stopSubagent : undefined} />

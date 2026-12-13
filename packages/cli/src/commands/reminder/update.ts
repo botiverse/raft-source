@@ -65,7 +65,7 @@ export const reminderUpdateCommand = defineCommand(
       { flags: "--cadence <rule>", description: "New recurrence rule: every:15m | daily@09:00 | weekly:mon,fri@09:00 (none: one-time, in the Reminder app)" },
       { flags: "--tz <iana>", description: "IANA timezone for --cadence (default: this host's); in the Reminder app also on its own" },
       { flags: "--title <text>", description: "New reminder title" },
-      { flags: "--notes <text>", description: "New notes (Reminder app only)" },
+      { flags: "--notes <text>", mayHoldLines: true, description: "New notes (Reminder app only)" },
     ],
     helpAfter: "\nIn the Reminder app, fields can change together and a --fire-at or --in moves the next fire of a recurring one; otherwise pass one field per call.\n",
   },

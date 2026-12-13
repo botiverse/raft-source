@@ -200,7 +200,7 @@ export const RUNTIME_ERROR_CODE_SENTENCES: Readonly<Record<RuntimeErrorCode, str
 };
 
 // Wording of a used-up usage quota: the daemon's isRuntimeUsageLimitText phrases.
-const USAGE_LIMIT_PATTERN = /\busage limit\b|\bquota (?:exceeded|limit)\b|\bbudget limit exceeded\b/i;
+const USAGE_LIMIT_PATTERN = /\busage limit\b|\bquota (?:exceeded|limit|reached|exhausted)\b|\bbudget limit exceeded\b/i;
 // The daemon's fixed rewrites and the plain provider wording, for an error
 // stored without a typed class (older daemons, older rows).
 const BILLING_PATTERN = /\bpayment required\b|\bbilling or credit balance is exhausted\b|\binsufficient\s+(?:balance|credits?|funds)\b|\b(?:usage|credit|account)\s+balance\b[^.]*\b(?:exhausted|depleted)\b/i;

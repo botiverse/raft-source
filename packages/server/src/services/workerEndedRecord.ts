@@ -27,8 +27,13 @@ import {
   formatWorkerDuration,
   formatWorkerEndedRecord,
   formatWorkerUndelegatedRecord,
+  plainSystemText,
   storableText,
+  storedSystemTextParts,
+  systemTextStoredAs,
   WORKER_V1_FEATURE_FLAG_KEY,
+  type SystemText,
+  type StoredSystemTextPart,
   type WorkerEvent,
 } from "@botiverse/raft-shared";
 
@@ -53,6 +58,8 @@ export type WorkerUndelegatedEvent = Extract<WorkerEvent, { kind: "undelegated" 
 export interface WorkerEndedRecordPlan {
   channelId: string;
   content: string;
+  /** The spans of `content` that are the Worker's note (shared systemText.ts), stored with the row; absent when it has none. */
+  systemParts?: StoredSystemTextPart[];
   /** The parent agent: the record's causal actor. */
   agentId: string;
 }
@@ -114,11 +121,13 @@ async function recordTarget(agent: WorkerEventsAgent, conversation: WorkerConver
   return { channelId: conversation.channelId, parentHandle: row?.name ?? "agent" };
 }
 
-function plannedRecord(agent: WorkerEventsAgent, channelId: string, text: string): WorkerEndedRecordPlan | WorkerEndedRecordSkip {
-  const content = storableText(text).trim();
+function plannedRecord(agent: WorkerEventsAgent, channelId: string, text: SystemText): WorkerEndedRecordPlan | WorkerEndedRecordSkip {
+  const content = storableText(text.content).trim();
   // As an agent's own send: never past the longest message.
   if (!content || content.length > MAX_MESSAGE_LENGTH) return "too_long";
-  return { channelId, content, agentId: agent.id };
+  // The spans name characters of the text as built: kept only when what is stored is that text exactly.
+  const systemParts = storedSystemTextParts(systemTextStoredAs(text, content));
+  return { channelId, content, ...(systemParts ? { systemParts } : {}), agentId: agent.id };
 }
 
 /**
@@ -134,7 +143,7 @@ export async function planWorkerUndelegatedRecord(input: {
 }, deps: RecordDeps = {}): Promise<WorkerEndedRecordPlan | WorkerEndedRecordSkip> {
   const target = await recordTarget(input.agent, input.conversation, input.event.ageMs, deps);
   if (typeof target === "string") return target;
-  return plannedRecord(input.agent, target.channelId, formatWorkerUndelegatedRecord({ worker: input.event.worker, parentHandle: target.parentHandle, heldMs: input.heldMs, formatDuration: formatWorkerDuration }));
+  return plannedRecord(input.agent, target.channelId, plainSystemText(formatWorkerUndelegatedRecord({ worker: input.event.worker, parentHandle: target.parentHandle, heldMs: input.heldMs, formatDuration: formatWorkerDuration })));
 }
 
 /** The record's row, in the caller's transaction (the one that stores the `ended` row), where the conversation stores. */
@@ -150,6 +159,7 @@ export async function writeWorkerEndedRecord(tx: DatabaseExecutor, plan: WorkerE
     systemSubtype: WORKER_ENDED_RECORD_SUBTYPE,
     // Nobody's unread, whatever system_messages_history_only says.
     countsUnread: false,
+    systemParts: plan.systemParts ?? null,
   }, tx);
 }
 

@@ -227,6 +227,7 @@ export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve
 export async function limitHarness(failure: FailureClass, options: {
   failing?: readonly string[];
   extra?: Record<string, unknown>;
+  reason?: string;
   ledger?: ProviderLimitLedger;
   backoff?: OarAgentHostDeps["providerLimitBackoff"];
   quotaHoldRecheck?: OarAgentHostDeps["quotaHoldRecheck"];
@@ -236,12 +237,17 @@ export async function limitHarness(failure: FailureClass, options: {
   const failing = new Set(options.failing ?? ["agent-1"]);
   const ledger = options.ledger ?? new ProviderLimitLedger();
   const turnInputs = new Map<string, string[]>();
+  const defaultReason = failure === "rate_limited"
+    ? "429 Too Many Requests"
+    : failure === "overloaded"
+      ? "Service overloaded"
+      : QUOTA_TEXT;
   const h = await harness({
     turn: (turn) => {
       const agentId = path.basename(String(turn.options.cwd));
       const seen = [...(turnInputs.get(agentId) ?? []), turn.input];
       turnInputs.set(agentId, seen);
-      if (failing.has(agentId) && seen.length === 1) throw new Error(QUOTA_TEXT);
+      if (failing.has(agentId) && seen.length === 1) throw new Error(options.reason ?? defaultReason);
       turn.say("ok");
     },
     wrapSession: (session) => withFailure(session, failure, options.extra),

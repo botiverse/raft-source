@@ -101,7 +101,7 @@ export default function SelectShareLightbox({
   // A modal layer of the shortcut registry: ⌘K and the selection's own keys stop under it; its Esc is Base UI's. The
   // lightbox's scope, so ⌘W (registry "close-preview", the desktop app's) closes it, as FileViewerShell.
   useOverlayLayer(true, "lightbox");
-  useShortcut("close-preview", () => { onClose(); });
+  useShortcut("close-preview", () => { onClose(); }, { phase: "bubble" });
   const handleOpenChange = useCallback((open: boolean) => {
     if (!open) onClose();
   }, [onClose]);

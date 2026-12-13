@@ -61,7 +61,7 @@ export function useMachineProcJobs(serverId: string | null, machineId: string, o
       return;
     }
     try {
-      const { data } = await api.get<ProcJobsReadResponse>(`/servers/${serverId}/machines/${machineId}/proc-jobs`);
+      const { data } = await api.get<ProcJobsReadResponse>(`/servers/${serverId}/machines/${machineId}/proc-jobs`, { headers: { "X-Server-Id": serverId } });
       if (seq === readSeq.current) setAnswer(data?.status === "known" || data?.status === "unknown" ? data : null);
     } catch {
       if (seq === readSeq.current) setAnswer(null);

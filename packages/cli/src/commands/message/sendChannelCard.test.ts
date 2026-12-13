@@ -90,7 +90,7 @@ test("a context that never saw the card is held once with it; the unchanged draf
   assert.deepEqual(first.bodies[0]!.seenCards, { channel: null });
   const held = first.out();
   assert.ok(held.startsWith("Held — the description of #ops is not in your current context yet. Your message has been saved as a draft"), held);
-  assert.match(held, /\nChannel #ops \(public\): Release coordination\. Post go\/no-go here\.\nEquivalent: raft channel info "#ops"\n\nAfter reading it, choose one path\.\n/);
+  assert.match(held, /\nChannel #ops \(public\):\n {2}│ Release coordination\. Post go\/no-go here\.\nEquivalent: raft channel info "#ops"\n\nAfter reading it, choose one path\.\n/);
   assert.match(held, /raft message send --send-draft --target "#ops:1a2b3c4d"/);
   assert.equal(readObservation(AGENT, "channel", "#ops")?.rev, channelCardRev(card));
 
@@ -106,7 +106,7 @@ test("a changed card comes back with the reply and is recorded", async () => {
   const run = harness([sent({ channelCard: card, channelCardChanged: true })]);
   await messageSendCommand.handler(run.ctx, [], { target: "#ops" });
   assert.deepEqual(run.bodies[0]!.seenCards, { channel: "v1:older" });
-  assert.match(run.out(), /Message sent to #ops\. Message ID: m-1.*\n\nChannel #ops \(public\), changed since you last saw it: Release coordination\. Post go\/no-go here\.\nEquivalent: raft channel info "#ops"\n$/s);
+  assert.match(run.out(), /Message sent to #ops\. Message ID: m-1.*\n\nChannel #ops \(public\), changed since you last saw it:\n {2}│ Release coordination\. Post go\/no-go here\.\nEquivalent: raft channel info "#ops"\n$/s);
   assert.equal(readObservation(AGENT, "channel", "#ops")?.rev, channelCardRev(card));
 });
 
@@ -216,10 +216,10 @@ test("the hold and a card in the reply are counted for the daemon's turn report"
   recordObservation(AGENT, "channel", "#ops", "v1:older", "ctx-A");
   const run = harness([sent({ channelCard: card, channelCardChanged: true })]);
   await messageSendCommand.handler(run.ctx, [], { target: "#ops" });
-  const cardText = "\nChannel #ops (public), changed since you last saw it: Release coordination. Post go/no-go here.\nEquivalent: raft channel info \"#ops\"\n";
+  const cardText = "\nChannel #ops (public), changed since you last saw it:\n  │ Release coordination. Post go/no-go here.\nEquivalent: raft channel info \"#ops\"\n";
   assert.ok(run.out().endsWith(cardText), run.out());
   assert.deepEqual(readPassiveRenderCountsForTest(AGENT), [
     { contextId: "ctx-A", kind: "card_hold", renders: 1, chars: Array.from(held).length, bytes: Buffer.byteLength(held, "utf8") },
-    { contextId: "ctx-A", kind: "channel_card", renders: 1, chars: cardText.length, bytes: cardText.length },
+    { contextId: "ctx-A", kind: "channel_card", renders: 1, chars: cardText.length, bytes: Buffer.byteLength(cardText, "utf8") },
   ]);
 });

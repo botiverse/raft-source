@@ -3,11 +3,11 @@ import type { ArtifactComment, ArtifactCommentDraft } from "@botiverse/raft-shar
 
 import { buildThreads, isResolvedThread } from "./artifactComments";
 import type { ArtifactCommentThread } from "./artifactComments";
-import { useArtifactComments } from "./ArtifactCommentsContext";
-import type { ArtifactCommentsState } from "./ArtifactCommentsContext";
+import { useArtifactComments } from "./artifactCommentsContextRef";
+import type { ArtifactCommentsState } from "./artifactCommentsContextRef";
 import { NO_MARGIN_PLACES } from "./artifactMarginPlaces";
 import type { MarginPlacesStore } from "./artifactMarginPlaces";
-import { useArtifactReview } from "./ArtifactReviewContext";
+import { useArtifactReview } from "./artifactReviewContextRef";
 
 type Target = ArtifactComment["target"];
 

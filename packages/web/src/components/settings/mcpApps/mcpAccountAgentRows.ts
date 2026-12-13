@@ -131,15 +131,26 @@ export function mcpPickerFilter(agents: readonly McpPickerAgent[], query: string
 export interface McpPickerStoreAgent {
   id: string;
   name: string;
+  /** An App's own bot (it posts as the App): listed among the server's agents, with no use for an account. */
+  managedByAppInstallId?: string | null;
   displayName?: string | null;
   description?: string | null;
   avatarUrl?: string | null;
 }
 
+/**
+ * The rows the account pickers offer: agents only (v33 C2, accounts-09). An App's own bot is dropped unless it already
+ * uses an account of this App (a personal one given to it, or a team one pinned), which stays visible to be taken back.
+ */
+export function mcpAgentRowsOnly<Row extends McpAppAccountAgent>(rows: readonly Row[], storeAgents: readonly McpPickerStoreAgent[]): Row[] {
+  const appBots = new Set(storeAgents.filter((agent) => agent.managedByAppInstallId).map((agent) => agent.id));
+  return rows.filter((row) => !appBots.has(row.agentId) || row.personalAccount !== null || (row.sharedPin ?? null) !== null);
+}
+
 /** The account-agents rows as candidates, named from the agent store (display name, else name), in the server's order. */
 export function mcpPickerAgents(rows: readonly McpAppAccountAgent[], storeAgents: readonly McpPickerStoreAgent[]): McpPickerAgent[] {
   const byId = new Map(storeAgents.map((agent) => [agent.id, agent]));
-  return rows.map((row) => {
+  return mcpAgentRowsOnly(rows, storeAgents).map((row) => {
     const agent = byId.get(row.agentId);
     return {
       ...row,

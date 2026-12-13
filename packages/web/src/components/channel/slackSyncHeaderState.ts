@@ -15,7 +15,7 @@ type SlackPairWaitingReason = NonNullable<NonNullable<Channel["bridge"]>["outbou
  */
 export function slackPairWaitingReasonId(block: Pick<SlackPairWaitingReason, "reason" | "detail"> & { action?: "workspace_admin" }): MessageId {
   if (block.action === "workspace_admin") return "settings.slackBridge.pairWaiting.workspaceAdmin";
-  return block.detail ? `settings.slackBridge.pairWaiting.confirm.${block.detail}` : `settings.slackBridge.pairWaiting.${block.reason}`;
+  return block.detail ? "settings.slackBridge.pairWaiting.confirming" : `settings.slackBridge.pairWaiting.${block.reason}`;
 }
 
 /** The Slack sync state worth a header badge: a pair paused after it ran

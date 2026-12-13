@@ -45,7 +45,7 @@ import { keyboardSheetStyle, useFieldInSheetView, useSoftKeyboardBox } from "./a
 export function ArtifactCardShell({ phone, open, onOpenChange, label, testId, armed, surface = "card", hidden = false, popover, sheet, children }: {
   phone: boolean;
   open: boolean;
-  onOpenChange: (open: boolean, details?: { reason?: string; event?: Event }) => void;
+  onOpenChange: (open: boolean, details?: { reason?: string; event?: Event; cancel?: () => void }) => void;
   /** The sheet's title, and the popover's name (unless `popover` gives its own). */
   label: string;
   testId: string;

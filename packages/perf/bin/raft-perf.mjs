@@ -28,6 +28,7 @@ const COMMANDS = {
   advise: "../src/advise.ts",
   graph: "../src/graph.ts",
   desktop: "../src/desktop.ts",
+  "desktop-startup": "../src/desktopStartup.ts",
   "desktop-update": "../src/desktopUpdate.ts",
   snapshot: "../src/snapshot.ts",
   diff: "../src/diff.ts",
@@ -56,6 +57,7 @@ Commands:
   advise             findings valued and ranked on the time ledger
   graph              module and package breakdown of a Vite/Rolldown build
   desktop            Desktop-exclusive main/frontend/ASAR budgets, web-only residue redline, and cross-version update payload diffs
+  desktop-startup    Cross-platform (macOS + Windows) Desktop cold-start & update-relaunch profiler, bucketed p50/p90/<1s%, and watermark gate
   desktop-update     Desktop update & launch profiler: verify/swap/launch timings, 6-stage waterfall, --trace-startup multi-process analyzer, --cpu-prof & macOS unified-log daemons
   snapshot           first-screen files and brotli sizes of a deployed origin
   diff               compare two first-screen snapshots (growth and cache invalidation)

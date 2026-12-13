@@ -1,5 +1,5 @@
 {
-  "comment": "Canonical /tasks/server rows for components.tasks.panel.states (manifest variant status-sections: 4 tasks covering todo / in_progress / in_review / done). Entities and timestamps come from fixtureData.json (channels.design, agents.cindy, agents.productUx, humans.owner, times). Consumed by BOTH the react render host store priming (packages/web/visual-testing/VisualTestingCases.tsx) and the playwright /api/tasks/server route stub (packages/visual-testing/tests/react-provider.spec.ts) so TasksPanel's mount-time loadServerTasks() reconciles to identical data (task #353).",
+  "comment": "Canonical /tasks/server rows for the Tasks page visual cases (components.tasks.toolbar-row.*: 4 tasks covering todo / in_progress / in_review / done). Entities and timestamps come from fixtureData.json (channels.design, agents.cindy, agents.productUx, humans.owner, times). Consumed by BOTH the react render host store priming (packages/web/visual-testing/VisualTestingCases.tsx) and the playwright /api/tasks/server route stub (packages/visual-testing/tests/react-provider.spec.ts) so the Tasks page's mount-time lane loads reconcile to identical data (task #353).",
   "tasks": [
     {
       "id": "msg-task-visual-214",

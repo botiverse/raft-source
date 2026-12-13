@@ -1,5 +1,5 @@
-// #wg-ax:#95: what the writers need before their switch
-// (RAFT_MESSAGE_FRAMES_WRITING, off) is turned on.
+// #wg-ax:#95: what the writers needed before their switch
+// (RAFT_MESSAGE_FRAMES_WRITING, now on) was turned on.
 // A. Today's suffixes print Raft's own values (an attachment's id, a task's
 //    number, status and assignee, a task ref, the lineage id): one that holds
 //    a line break prints `?`, in either writing.
@@ -23,7 +23,7 @@ import {
 } from "../agentMessageText";
 import { formatAgentHistoryMessageLine, type AgentHistoryMessageLike } from "../agentReadPage";
 import { formatProducerFactLineageBracket, formatProducerFactLineageNote } from "../producerFactLineage";
-import { RAFT_FRAME_BREAKS, RAFT_MESSAGE_FRAMES_WRITING, RAFT_MESSAGE_HEADER_RE, raftMessageHeaderHasFrames, readRaftAttached, splitRaftFrameLines } from "./attachedFrames";
+import { emptyRaftAttached, RAFT_FRAME_BREAKS, RAFT_MESSAGE_FRAMES_WRITING, RAFT_MESSAGE_HEADER_RE, raftMessageHeaderHasFrames, readRaftAttached, splitRaftFrameLines } from "./attachedFrames";
 import { formatRaftAttachedFrames, formatRaftRowHeader, raftMessageCanBeFramed, raftOneLineValue, raftRowHeaderValue } from "./attachedFramesWrite";
 import { parseRaftDelivery, type RaftNoticeSegment } from "./raftDeliveryParse";
 import { formatAgentTaskView } from "./tasks";
@@ -72,7 +72,7 @@ test("A: raftOneLineValue prints `?` for a value holding any of the ten break ch
   for (const value of ["", "att-1", "ab12cd34", "in_progress", "x y] frames=1", "agent:a-1", "7"]) assert.equal(raftOneLineValue(value), value);
 });
 
-/** A task view with one message row, `over` laid over the row. */
+/** A task view with one message row, `over` laid over the row, in today's writing (the frames writing of these rows: taskViewRows.test.ts). */
 function taskView(over: Record<string, unknown>): string {
   return formatAgentTaskView({
     taskRef: "#c:#2",
@@ -81,7 +81,7 @@ function taskView(over: Record<string, unknown>): string {
     conversation: { exists: true, replyCount: 1 },
     recentMessages: [{ message_id: "abcd1234-0000-4000-8000-000000000000", timestamp: "2026-11-27T11:39:29.000Z", sender_type: "human", sender_name: "bob", content: "hi", ...over }],
     hasOlder: false,
-  });
+  }, "cli", false);
 }
 
 /** Every suffix value of today's writing, by name: the text a hostile value gives, and what stands where it was. */
@@ -98,7 +98,7 @@ const SUFFIX_VALUES: Array<{ name: string; text: (hostile: string) => string; ma
       conversation: { exists: true, replyCount: 1 },
       recentMessages: [{ message_id: "abcd1234-0000-4000-8000-000000000000", timestamp: "2026-11-27T11:39:29.000Z", sender_type: "human", sender_name: "bob", content: "hi", attachments: [{ id: hostile, filename: "a.png" }] }],
       hasOlder: false,
-    }),
+    }, "cli", false),
     masked: "a.png (id:?)",
   },
   { name: "task number (message line)", text: (hostile) => formatAgentMessageLine({ ...PLAIN, task_status: "todo", task_number: hostile as unknown as number }, "cli", OFF), masked: "[task #? status=todo]" },
@@ -250,7 +250,7 @@ test("C: round trip with two attachments where the second one's id fails: the re
     "[raft task ref=#c:#7 status=todo assignee_kind=none]",
   ]);
   const expected = {
-    about: null,
+    ...emptyRaftAttached(),
     attachments: [{ id: "ab12cd34", filename: "one.pdf" }],
     tasks: [{ ref: "#c:#7", status: "todo", assignee: null }],
     replyRef: null,
@@ -328,15 +328,15 @@ const FULL_ROW: AgentHistoryMessageLike = {
   reactions: [{ emoji: "👍", count: 1, reactors: [{ name: "alice", kind: "human" }] }],
 };
 
-test("E: the switch is off: a read row is today's, byte for byte", () => {
-  assert.equal(RAFT_MESSAGE_FRAMES_WRITING, false);
+test("E: switched off, a read row is the writing from before, byte for byte; the switch is on, so the default is the new writing", () => {
+  assert.equal(RAFT_MESSAGE_FRAMES_WRITING, true);
   const today = [
     "[1/5 seq=7 msg=abcd1234-0000-4000-8000-000000000000 time=2026-11-27 11:39:29Z type=human replyCount=2 replyTarget=#c:abcd1234] @bob (Asia/Shanghai) — Bob's own description: first body line",
     "  │ last body line [1 attachment: report.pdf (id:ab12cd34) — use raft attachment view to download] [task #7 status=todo assignee=@x]",
     "  · reactions: 👍 alice",
   ].join("\n");
-  assert.equal(formatAgentHistoryMessageLine("#c", FULL_ROW, 0, 5), today);
   assert.equal(formatAgentHistoryMessageLine("#c", FULL_ROW, 0, 5, OFF), today);
+  assert.equal(formatAgentHistoryMessageLine("#c", FULL_ROW, 0, 5), formatAgentHistoryMessageLine("#c", FULL_ROW, 0, 5, ON));
 });
 
 test("E: switch on, a read row prints the same frames under it and its header says frames=1, last; the body keeps its prefix", () => {

@@ -10,7 +10,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import {
-  buildRaftCliGuideMarkdown,
+  buildRaftCliGuideMarkdown as buildGuideInTheDefaultWriting,
+  COLUMN_ZERO_CAPABILITY,
+  MESSAGE_FRAMES_CAPABILITY,
+  RAFT_NOTICE_LINES_SENTENCE,
+  SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE,
+  SELF_HOSTED_RAFT_NOTICE_LEAD_IN,
+  SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE_BEFORE_FRAMES,
   CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
   guideAppCapabilities,
   INBOX_ITEMS_CAPABILITY,
@@ -45,6 +51,15 @@ async function seed() {
   return { server, ownerId: owner!.id };
 }
 
+/**
+ * The guide as the route renders it for the requests below, which declare no
+ * MESSAGE_FRAMES_CAPABILITY (a CLI from before the frames writing): the
+ * writing from before. The test of the two writings is the one that names
+ * the capability.
+ */
+const buildRaftCliGuideMarkdown: typeof buildGuideInTheDefaultWriting = (identity, options = {}) =>
+  buildGuideInTheDefaultWriting(identity, { messageFrames: false, ...options });
+
 /** What a current CLI declares: the Manual context contract and the app entries it carries. */
 const CLI_CAPABILITIES = [MANUAL_CONTEXT_CAPABILITY, ...guideAppCapabilities()].join(",");
 
@@ -74,7 +89,6 @@ test("GET /context returns an external agent's identity, credential capabilities
     description: "Reviews pull requests",
     runtime: "external",
     external: true,
-    assistantOf: null,
     serverRole: "member",
   });
   assert.deepEqual(body.server, { id: server.id, slug: server.slug, name: "Context Test Server" });
@@ -98,6 +112,64 @@ test("GET /context returns an external agent's identity, credential capabilities
   assert.doesNotMatch(body.prompt!.text, /<your-handle>|<your-display-name>/);
 });
 
+test("GET /context writes the guide in the writing its reader declared: the frames writing for a CLI that declares message-frames, the writing from before for every other", async ({ app }) => {
+  const { server } = await seed();
+  const agent = await createAgent(server.id, "ctx-writing", { runtime: "external", model: "external", description: "Reviews pull requests" });
+  const minted = await mintAgentCredential({ agentId: agent.id, scopes: ["read"], name: "ctx", issuedVia: "computer", createdByUserId: null });
+  const identity = { handle: "ctx-writing", displayName: "ctx-writing", description: "Reviews pull requests", serverName: "Context Test Server", serverRole: "member" };
+  const guide = async (capabilities?: string) => (await (await getContext(app.baseUrl, minted.apiKey, capabilities)).json() as AgentApiAgentContextResponse).prompt?.text;
+
+  // No header, a header without the token, a token without a version, a version 0: the writing from before, byte for byte.
+  const before = buildGuideInTheDefaultWriting(identity, { messageFrames: false });
+  for (const capabilities of [undefined, CLI_CAPABILITIES, `${CLI_CAPABILITIES},message-frames`, `${CLI_CAPABILITIES},message-frames@0`, "message-frames@x"]) {
+    assert.equal(await guide(capabilities), before, String(capabilities));
+  }
+  assert.ok(before.includes(SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE_BEFORE_FRAMES));
+  assert.equal(before.includes(SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE), false);
+  assert.match(before, /If a message already lists a task \(`\[tasks #channel:#7 \.\.\.\]`\)/);
+  assert.doesNotMatch(before, /\[raft /);
+
+  // Declared (at its version, or a later one): the frames writing.
+  const frames = buildGuideInTheDefaultWriting(identity, { messageFrames: true });
+  for (const capabilities of [`${CLI_CAPABILITIES},${MESSAGE_FRAMES_CAPABILITY}`, "message-frames@2", ` ${MESSAGE_FRAMES_CAPABILITY} `]) {
+    assert.equal(await guide(capabilities), frames, capabilities);
+  }
+  assert.ok(frames.includes(SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE));
+  assert.equal(frames.includes(SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE_BEFORE_FRAMES), false);
+  assert.match(frames, /If a message already lists a task \(`\[raft task ref=#channel:#7 …\]` under it\)/);
+  assert.notEqual(frames, before);
+});
+
+test("GET /context says where a [Raft …] notice counts only to a CLI that declares column-zero and the frames writing; every other gets its guide unchanged, byte for byte", async ({ app }) => {
+  const { server } = await seed();
+  const agent = await createAgent(server.id, "ctx-column", { runtime: "external", model: "external", description: "Reviews pull requests" });
+  const minted = await mintAgentCredential({ agentId: agent.id, scopes: ["read"], name: "ctx", issuedVia: "computer", createdByUserId: null });
+  const identity = { handle: "ctx-column", displayName: "ctx-column", description: "Reviews pull requests", serverName: "Context Test Server", serverRole: "member" };
+  const guide = async (capabilities?: string) => (await (await getContext(app.baseUrl, minted.apiKey, capabilities)).json() as AgentApiAgentContextResponse).prompt?.text;
+  const before = buildGuideInTheDefaultWriting(identity, { messageFrames: false });
+  const frames = buildGuideInTheDefaultWriting(identity, { messageFrames: true });
+  const FRAMES = `${CLI_CAPABILITIES},${MESSAGE_FRAMES_CAPABILITY}`;
+
+  // Both declared (at its version or a later one, with spaces around it): the sentence, once, closing the gutter paragraph.
+  for (const capabilities of [`${FRAMES},${COLUMN_ZERO_CAPABILITY}`, `${COLUMN_ZERO_CAPABILITY},${FRAMES}`, `${FRAMES}, ${COLUMN_ZERO_CAPABILITY} `, `${FRAMES},column-zero@2`]) {
+    const said = await guide(capabilities);
+    assert.equal(said, buildGuideInTheDefaultWriting(identity, { messageFrames: true, columnZero: true }), capabilities);
+    assert.equal(said!.split(RAFT_NOTICE_LINES_SENTENCE).length, 2, capabilities);
+    assert.equal(said!.split(SELF_HOSTED_RAFT_NOTICE_LEAD_IN).length, 2, capabilities);
+    assert.ok(said!.includes(`${SELF_HOSTED_PERSON_TYPED_LINES_SENTENCE} ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE}\n\nYour description, as it was set:\n`), capabilities);
+    assert.equal(said!.replace(` ${SELF_HOSTED_RAFT_NOTICE_LEAD_IN} ${RAFT_NOTICE_LINES_SENTENCE}`, ""), frames, capabilities);
+  }
+  // The frames writing without the token, or with a spelling that is not the token: the frames guide as it was.
+  for (const capabilities of [FRAMES, `${FRAMES},column-zero`, `${FRAMES},column-zero@0`, `${FRAMES},COLUMN-ZERO@1`, `${FRAMES},Column-Zero@1`, `${FRAMES},column_zero@1`, `${FRAMES},column-zero@1x`]) {
+    assert.equal(await guide(capabilities), frames, capabilities);
+  }
+  // The token without the frames writing: the guide from before as it was.
+  for (const capabilities of [COLUMN_ZERO_CAPABILITY, `${CLI_CAPABILITIES},${COLUMN_ZERO_CAPABILITY}`, `${CLI_CAPABILITIES},${COLUMN_ZERO_CAPABILITY},message-frames@0`]) {
+    assert.equal(await guide(capabilities), before, capabilities);
+  }
+  for (const text of [frames, before]) assert.doesNotMatch(text, /at the very left|begin with a capital/);
+});
+
 test("GET /context returns no prompt for a managed agent: its prompt comes from its daemon", async ({ app }) => {
   const { server } = await seed();
   const agent = await createAgent(server.id, "ctx-managed", { runtime: "claude" });
@@ -109,6 +181,9 @@ test("GET /context returns no prompt for a managed agent: its prompt comes from 
   assert.equal(body.agent.external, false);
   assert.equal(body.agent.name, "ctx-managed");
   assert.equal(body.prompt, null);
+  // Whatever its bundled CLI declares: the Computer's standing prompt is the only place a managed agent reads the sentence.
+  const declared = await (await getContext(app.baseUrl, minted.apiKey, `${CLI_CAPABILITIES},${MESSAGE_FRAMES_CAPABILITY},${COLUMN_ZERO_CAPABILITY}`)).json() as AgentApiAgentContextResponse;
+  assert.deepEqual(declared, body);
 });
 
 test("GET /context is gated by the read capability", async ({ app }) => {
@@ -214,22 +289,6 @@ test("GET /context lists Artifacts among the first-party apps while the deployme
     serverName: "Context Test Server",
     serverRole: "member",
   }, { enabledApps: ["artifacts"] }));
-});
-
-test("GET /context lists to a personal assistant only the apps its credential can reach: none of Artifacts' routes, so no app", async ({ app }) => {
-  const { server, ownerId } = await seed();
-  const keyOf = async (name: string) => {
-    const agent = await createAgent(server.id, name, { runtime: "external", model: "external" });
-    return { agent, apiKey: (await mintAgentCredential({ agentId: agent.id, scopes: ["read"], name: "ctx", issuedVia: "computer", createdByUserId: null })).apiKey };
-  };
-  const ordinary = await keyOf("ctx-apps-ordinary");
-  const assistant = await keyOf("ctx-apps-helper");
-  await getDb().update(agents).set({ assistantOwnerUserId: ownerId }).where(eq(agents.id, assistant.agent.id));
-  __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
-  const features = async (apiKey: string) => (await (await getContext(app.baseUrl, apiKey, CLI_CAPABILITIES)).json() as AgentApiAgentContextResponse).features;
-
-  assert.deepEqual((await features(ordinary.apiKey))?.enabledApps, ["artifacts"], "control: Artifacts on");
-  assert.deepEqual(await features(assistant.apiKey), { reminderApp: false, vaultApp: false, taskConversations: true, enabledApps: [] });
 });
 
 test("GET /context reports the continuation pilot only while it is on for the agent's server", async ({ app }) => {

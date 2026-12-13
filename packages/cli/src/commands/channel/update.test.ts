@@ -152,7 +152,7 @@ test("--announcement sends the Artifact's id (from an id or a link) and prints w
   const { ctx, stdout, patches } = announcementCtx(() => ({ ok: true, status: 200, error: null, data: { id: "channel-1", name: "engineering", type: "channel", announcement } }));
   await channelUpdateCommand.handler(ctx, { target: "#engineering", announcement: `https://app.raft.build/artifacts/${ID}` });
   assert.deepEqual(patches, [{ announcement: ID }]);
-  assert.equal(stdout.join(""), `Updated #engineering (public).\nAnnouncement: "Ops rules" (${ID}, v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n`);
+  assert.equal(stdout.join(""), `Updated #engineering (public).\nAnnouncement: ${ID} (v3, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n  │ Ops rules\n`);
 });
 
 test("--no-announcement (through the parser) sends null and says the channel has none now", async () => {
@@ -210,6 +210,6 @@ test("DM --announcement and --no-announcement patch the DM target directly witho
   ]);
   assert.equal(
     stdout.join(""),
-    `Updated dm:@alice.\nAnnouncement: "Shared notes" (${ID}, v2, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\nUpdated dm:@alice. It has no announcement now.\n`,
+    `Updated dm:@alice.\nAnnouncement: ${ID} (v2, updated 2026-11-10 07:12Z) — read: raft artifact read ${ID}\n  │ Shared notes\nUpdated dm:@alice. It has no announcement now.\n`,
   );
 });

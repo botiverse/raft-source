@@ -22,7 +22,11 @@ import {
   resolveCodexSpawnAsync,
 } from "./codex";
 import { ProbeChildError, type runProbeChild } from "./probeChild";
+import { WINDOWS_COMMAND_RESOLVE_TIMEOUT_MS } from "./probe";
 import { resolveCodexHomeRootFromEnv } from "./codexHome";
+import { RuntimeExecutableNotFoundError } from "../spawnFailureErrors";
+import { classifySpawnFailure } from "../spawnFailureClassification";
+import { isRuntimeAbsentStartFailure } from "@botiverse/raft-shared";
 import type { SpawnContext } from "./types";
 
 /** task #1277: plays a sync execFileSync stand-in through the async probe-child seam (same error objects, same verdicts). */
@@ -702,7 +706,7 @@ test("resolveCodexSpawn runs the Windows npm entry through a genuine Node host",
         if (args?.includes("--version")) return Buffer.from("codex-cli 0.149.0\r\n");
         return Buffer.from("Usage: codex app-server\r\n");
       }
-      if (command === "powershell.exe") throw new Error("codex is not on PATH");
+      if (command === "powershell.exe") throw Object.assign(new Error("codex is not on PATH"), { status: 3 });
       throw new Error(`unexpected command ${command}`);
     }) as any,
   });
@@ -859,7 +863,7 @@ test("resolveCodexSpawn skips an npm JS entry in a Windows SEA and selects the n
     windowsEnvironmentReaderFn: () => ({}),
     execFileSyncFn: ((command: string, args?: readonly string[]) => {
       if (command === "npm") return Buffer.from(`${globalRoot}\r\n`);
-      if (command === "powershell.exe") throw new Error("codex is not on PATH");
+      if (command === "powershell.exe") throw Object.assign(new Error("codex is not on PATH"), { status: 3 });
       if (command === seaExecutable) assert.fail("a SEA executable must never be used as the Node host");
       if (command === nativeCodex && args?.[0] === "app-server") return Buffer.from("Usage: codex app-server\r\n");
       if (command === nativeCodex && args?.[0] === "--version") return Buffer.from("codex-cli 0.149.0\r\n");
@@ -901,7 +905,7 @@ function windowsDesktopBuildDeps(options: {
     windowsEnvironmentReaderFn: () => ({}),
     execFileSyncFn: ((command: string, args?: readonly string[]) => {
       if (command === "npm") throw new Error("npm is not installed");
-      if (command === "powershell.exe") throw new Error("codex is not on PATH");
+      if (command === "powershell.exe") throw Object.assign(new Error("codex is not on PATH"), { status: 3 });
       const version = options.versions[command];
       if (version === undefined) throw new Error(`${command} is broken`);
       if (args?.[0] === "app-server") return Buffer.from("Usage: codex app-server\r\n");
@@ -990,7 +994,7 @@ test("probeCodex reports a bounded missing-node-host rejection when a Windows SE
     windowsEnvironmentReaderFn: () => ({}),
     execFileSyncFn: ((command: string) => {
       if (command === "npm") return Buffer.from(`${globalRoot}\r\n`);
-      if (command === "powershell.exe") throw new Error("codex is not on PATH");
+      if (command === "powershell.exe") throw Object.assign(new Error("codex is not on PATH"), { status: 3 });
       if (command === seaExecutable) assert.fail("a SEA executable must never be used as the Node host");
       throw new Error(`unexpected command ${command}`);
     }) as any,
@@ -1066,7 +1070,7 @@ test("Codex inventory and spawn fall back to the native Windows install when the
       if (command === "npm") throw new Error("npm install not found");
       if (command === "powershell.exe") {
         pathProbeCount += 1;
-        assert.equal(options?.timeout, 1000);
+        assert.equal(options?.timeout, WINDOWS_COMMAND_RESOLVE_TIMEOUT_MS);
         const error = new Error("PATH probe timed out") as NodeJS.ErrnoException;
         error.code = "ETIMEDOUT";
         throw error;
@@ -1082,10 +1086,10 @@ test("Codex inventory and spawn fall back to the native Windows install when the
     }) as any,
   };
 
-  assert.deepEqual(probeCodex(deps), {
-    available: true,
-    version: "codex-cli 0.145.0",
-  });
+  const probed = probeCodex(deps);
+  assert.equal(probed.available, true);
+  assert.equal(probed.version, "codex-cli 0.145.0");
+  assert.match(probed.lookupTiming ?? "", /get-command \d+ ms timeout \(truncated\) \(budget 5000 ms\)/);
   assert.deepEqual(
     resolveCodexSpawn(["app-server", "--listen", "stdio://"], deps),
     {
@@ -1097,7 +1101,7 @@ test("Codex inventory and spawn fall back to the native Windows install when the
       version: "codex-cli 0.145.0",
     },
   );
-  assert.equal(pathProbeCount, 4);
+  assert.equal(pathProbeCount, 2);
 });
 
 test("resolveCodexSpawn rejects Windows sandbox runner when no real Codex CLI is found", () => {
@@ -1112,7 +1116,7 @@ test("resolveCodexSpawn rejects Windows sandbox runner when no real Codex CLI is
       homeDir: home,
       existsSyncFn: (candidate) => candidate.startsWith(sandboxBin),
       execFileSyncFn: () => {
-        throw new Error("not on path");
+        throw Object.assign(new Error("not on path"), { status: 3 });
       },
     }), /sandbox helper/);
   });
@@ -1258,7 +1262,9 @@ test("resolveCodexSpawn does not revive deprecated Codex.app-only fallback", () 
       platform: "darwin",
       env: { PATH: "/empty" },
       existsSyncFn: (p) => exists.has(String(p)),
-      execFileSyncFn: ((() => Buffer.from("")) as unknown as typeof import("node:child_process").execFileSync),
+      execFileSyncFn: (() => {
+        throw Object.assign(new Error("not found"), { status: 1 });
+      }) as unknown as typeof import("node:child_process").execFileSync,
     }),
     /Cannot resolve a compatible Codex CLI/,
   );
@@ -1860,4 +1866,332 @@ test("#triage:#630: probeCodex starts its app-server and --version probes with w
     { args: ["app-server", "--help"], windowsHide: true },
     { args: ["--version"], windowsHide: true },
   ]);
+});
+
+// ── #proj-runtime:#149: undecided Windows lookup verdicts + redundant spawn elimination ──
+
+test("#proj-runtime:#149: Windows PATH lookup timeout throws typed probe_timeout in sync and async resolvers without claiming Codex is not installed", async () => {
+  for (const npmTimedOut of [false, true]) {
+    const stand = ((command: string, args?: readonly string[]) => {
+      if (command === "npm") {
+        throw Object.assign(new Error(npmTimedOut ? "npm timed out" : "npm missing"), {
+          code: npmTimedOut ? "ETIMEDOUT" : "ENOENT",
+        });
+      }
+      assert.equal(command, "powershell.exe");
+      if (args?.some((arg) => arg.includes("Get-Command"))) {
+        throw Object.assign(new Error("Get-Command timed out"), { code: "ETIMEDOUT" });
+      }
+      return Buffer.from(JSON.stringify({ Machine: { Path: "C:\\SecretUser\\bin" }, User: {} }));
+    }) as unknown as typeof execFileSync;
+
+    const deps = {
+      platform: "win32" as const,
+      homeDir: "C:\\Users\\SecretUser",
+      env: { PATH: "C:\\Users\\SecretUser\\bin" },
+      existsSyncFn: () => false,
+      execFileSyncFn: stand,
+      runProbeChildFn: viaProbeChild(stand),
+    };
+
+    const assertUndecided = (thrown: unknown) => {
+      assert.ok(thrown instanceof RuntimeExecutableNotFoundError);
+      assert.equal(thrown.reason, "probe_timeout");
+      assert.match(thrown.message, /PATH lookup for `codex` did not finish within its budget/);
+      if (npmTimedOut) assert.match(thrown.message, /`npm root -g` did not finish within 5000 ms/);
+      assert.match(thrown.message, /not evidence that Codex is missing/);
+      assert.doesNotMatch(thrown.message, /Install Codex Desktop|not installed|SecretUser|PATH=/);
+      const classified = classifySpawnFailure(thrown);
+      assert.equal(classified.reason, "runtime_not_found");
+      assert.equal(classified.lookupReason, "lookup_timed_out");
+      assert.equal(classified.userMessage, thrown.message);
+      assert.equal(isRuntimeAbsentStartFailure(classified.reason, classified.lookupReason), false);
+    };
+
+    let syncError: unknown;
+    try {
+      resolveCodexSpawn(["app-server"], deps);
+    } catch (error) {
+      syncError = error;
+    }
+    assertUndecided(syncError);
+
+    let asyncError: unknown;
+    try {
+      await resolveCodexSpawnAsync(["app-server"], deps);
+    } catch (error) {
+      asyncError = error;
+    }
+    assertUndecided(asyncError);
+    assert.equal((asyncError as Error).message, (syncError as Error).message);
+  }
+});
+
+test("#proj-runtime:#149: Windows npm root -g timeout alone throws typed probe_timeout on launch while probeCodex keeps #1263 not_installed + note", async () => {
+  const stand = ((command: string, args?: readonly string[]) => {
+    if (command === "npm") {
+      throw Object.assign(new Error("npm timed out"), { code: "ETIMEDOUT" });
+    }
+    assert.equal(command, "powershell.exe");
+    if (args?.some((arg) => arg.includes("Get-Command"))) {
+      throw Object.assign(new Error("CommandNotFound"), { status: 3 });
+    }
+    return Buffer.from(JSON.stringify({ Machine: {}, User: {} }));
+  }) as unknown as typeof execFileSync;
+
+  const deps = {
+    platform: "win32" as const,
+    homeDir: "C:\\Users\\SecretUser",
+    env: { PATH: "C:\\nonexistent" },
+    existsSyncFn: () => false,
+    execFileSyncFn: stand,
+    runProbeChildFn: viaProbeChild(stand),
+  };
+
+  // Detection preserves task #1263.
+  const probed = probeCodex(deps);
+  assert.equal(probed.available, false);
+  assert.equal(probed.unavailableReason, "not_installed");
+  assert.match(probed.diagnostic ?? "", /npm root -g` did not finish within 5000 ms/);
+
+  for (const run of [() => resolveCodexSpawn(["app-server"], deps), () => resolveCodexSpawnAsync(["app-server"], deps)]) {
+    let thrown: unknown;
+    try {
+      await run();
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof RuntimeExecutableNotFoundError);
+    assert.equal(thrown.reason, "probe_timeout");
+    assert.match(thrown.message, /`npm root -g` did not finish within 5000 ms/);
+    assert.match(thrown.message, /not evidence that Codex is missing/);
+    assert.doesNotMatch(thrown.message, /Install Codex Desktop|SecretUser/);
+    const classified = classifySpawnFailure(thrown);
+    assert.equal(classified.lookupReason, "lookup_timed_out");
+    assert.equal(isRuntimeAbsentStartFailure(classified.reason, classified.lookupReason), false);
+  }
+});
+
+test("#proj-runtime:#149: undecided permission_denied and probe_failed PATH lookups preserve their verdict in sync and async resolvers", async () => {
+  for (const [errProps, expectedReason, expectedLookupReason] of [
+    [{ code: "EACCES" }, "permission_denied", "lookup_permission_denied"],
+    [{ status: 1 }, "probe_failed", "lookup_failed"],
+  ] as const) {
+    const stand = ((command: string, args?: readonly string[]) => {
+      if (command === "npm") throw Object.assign(new Error("npm missing"), { code: "ENOENT" });
+      assert.equal(command, "powershell.exe");
+      if (args?.some((arg) => arg.includes("Get-Command"))) {
+        throw Object.assign(new Error("lookup error"), errProps);
+      }
+      return Buffer.from(JSON.stringify({ Machine: {}, User: {} }));
+    }) as unknown as typeof execFileSync;
+
+    const deps = {
+      platform: "win32" as const,
+      homeDir: "C:\\Users\\SecretUser",
+      env: { PATH: "C:\\nonexistent" },
+      existsSyncFn: () => false,
+      execFileSyncFn: stand,
+      runProbeChildFn: viaProbeChild(stand),
+    };
+
+    for (const run of [() => resolveCodexSpawn(["app-server"], deps), () => resolveCodexSpawnAsync(["app-server"], deps)]) {
+      let thrown: unknown;
+      try {
+        await run();
+      } catch (error) {
+        thrown = error;
+      }
+      assert.ok(thrown instanceof RuntimeExecutableNotFoundError);
+      assert.equal(thrown.reason, expectedReason);
+      assert.match(thrown.message, /not evidence that Codex is missing/);
+      const classified = classifySpawnFailure(thrown);
+      assert.equal(classified.lookupReason, expectedLookupReason);
+    }
+  }
+});
+
+test("#proj-runtime:#149: discovery notes are preserved when a Windows candidate is rejected after npm root -g times out", async () => {
+  const pathCodex = "C:\\Users\\user\\bin\\codex.exe";
+  const stand = ((command: string, args?: readonly string[]) => {
+    if (command === "npm") throw Object.assign(new Error("npm timed out"), { code: "ETIMEDOUT" });
+    if (command === pathCodex) throw Object.assign(new Error("broken codex"), { status: 1 });
+    assert.equal(command, "powershell.exe");
+    if (args?.some((arg) => arg.includes("Get-Command"))) return Buffer.from(`${pathCodex}\r\n`);
+    return Buffer.from(JSON.stringify({ Machine: {}, User: {} }));
+  }) as unknown as typeof execFileSync;
+
+  const deps = {
+    platform: "win32" as const,
+    homeDir: "C:\\Users\\user",
+    env: { PATH: "C:\\Users\\user\\bin" },
+    existsSyncFn: (p: string) => p === pathCodex,
+    statSyncFn: () => { throw new Error("no cache"); },
+    execFileSyncFn: stand,
+    runProbeChildFn: viaProbeChild(stand),
+  };
+
+  for (const run of [() => resolveCodexSpawn(["app-server"], deps), () => resolveCodexSpawnAsync(["app-server"], deps)]) {
+    await assert.rejects(
+      async () => run(),
+      (error: unknown) =>
+        error instanceof RuntimeExecutableNotFoundError
+        && /Rejected candidates:/.test(error.message)
+        && /Discovery notes: npm_global discovery: `npm root -g` did not finish within 5000 ms/.test(error.message),
+    );
+  }
+});
+
+test("#proj-runtime:#149: Windows Codex lookup runs Get-Command codex and GetEnvironmentVariables once per resolution call across multiple candidates (sync, async, and resolveCodexCommand), not across separate calls", async () => {
+  const pathCodex = "C:\\Users\\user\\bin\\codex.exe";
+  const desktopCodex = "C:\\Users\\user\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe";
+  const counts = { envReads: 0, codexLookups: 0 };
+  const stand = ((command: string, args?: readonly string[]) => {
+    if (command === "npm") throw Object.assign(new Error("npm missing"), { code: "ENOENT" });
+    if ((command === pathCodex || command === desktopCodex) && args?.[0] === "app-server") {
+      return Buffer.from("Usage: codex app-server\r\n");
+    }
+    if (command === pathCodex && args?.[0] === "--version") return Buffer.from("codex-cli 0.171.0\r\n");
+    if (command === desktopCodex && args?.[0] === "--version") return Buffer.from("codex-cli 0.165.0\r\n");
+    assert.equal(command, "powershell.exe");
+    if (args?.some((arg) => arg.includes("GetEnvironmentVariables"))) {
+      counts.envReads += 1;
+      return Buffer.from(JSON.stringify({ Machine: { Path: "C:\\Users\\user\\bin" }, User: {} }));
+    }
+    if (args?.some((arg) => arg.includes("Get-Command"))) {
+      counts.codexLookups += 1;
+      return Buffer.from(`${pathCodex}\r\n`);
+    }
+    throw new Error(`unexpected ${command} ${args?.join(" ")}`);
+  }) as unknown as typeof execFileSync;
+
+  const deps = {
+    platform: "win32" as const,
+    homeDir: "C:\\Users\\user",
+    env: {
+      PATH: "C:\\Windows\\System32",
+      LOCALAPPDATA: "C:\\Users\\user\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\user",
+    },
+    existsSyncFn: (p: string) => p === pathCodex || p === desktopCodex,
+    statSyncFn: () => { throw new Error("no cache"); },
+    execFileSyncFn: stand,
+    runProbeChildFn: viaProbeChild(stand),
+  };
+
+  const syncLaunch = resolveCodexSpawn(["app-server"], deps);
+  assert.equal(syncLaunch.command, pathCodex);
+  assert.equal(syncLaunch.source, "path");
+  assert.equal(counts.envReads, 1, "sync call reads Windows Machine/User env once across discovery and all candidate probes");
+  assert.equal(counts.codexLookups, 1, "sync call runs Get-Command codex once");
+
+  const asyncLaunch = await resolveCodexSpawnAsync(["app-server"], deps);
+  assert.equal(asyncLaunch.command, pathCodex);
+  assert.equal(asyncLaunch.source, "path");
+  assert.equal(counts.envReads, 2, "separate async call refreshes Windows env once (not cached across starts)");
+  assert.equal(counts.codexLookups, 2, "separate async call runs Get-Command codex once");
+
+  const cmd = resolveCodexCommand(deps);
+  assert.equal(cmd, pathCodex);
+  assert.equal(counts.envReads, 3, "resolveCodexCommand reads Windows env once");
+  assert.equal(counts.codexLookups, 3, "resolveCodexCommand runs Get-Command codex once");
+});
+
+test("#proj-runtime:#149: official Windows SEA host with npm-installed Codex still reports probe_timeout when PATH lookup times out", async () => {
+  const npmRoot = "C:\\Users\\SecretUser\\AppData\\Roaming\\npm\\node_modules";
+  const npmEntry = `${npmRoot}\\@openai\\codex\\bin\\codex.js`;
+  const stand = ((command: string, args?: readonly string[]) => {
+    if (command === "npm") return Buffer.from(`${npmRoot}\r\n`);
+    assert.equal(command, "powershell.exe");
+    if (args?.some((arg) => arg.includes("Get-Command"))) {
+      throw Object.assign(new Error("Get-Command timed out"), { code: "ETIMEDOUT" });
+    }
+    return Buffer.from(JSON.stringify({ Machine: {}, User: {} }));
+  }) as unknown as typeof execFileSync;
+
+  const deps = {
+    platform: "win32" as const,
+    homeDir: "C:\\Users\\SecretUser",
+    env: { PATH: "C:\\Users\\SecretUser\\AppData\\Roaming\\npm" },
+    execIsSea: true,
+    hasNodeRuntime: false,
+    existsSyncFn: (p: string) => p === npmEntry,
+    execFileSyncFn: stand,
+    runProbeChildFn: viaProbeChild(stand),
+  };
+
+  const probed = probeCodex(deps);
+  assert.equal(probed.available, false);
+  assert.equal(probed.unavailableReason, "probe_timeout");
+
+  for (const run of [() => resolveCodexSpawn(["app-server"], deps), () => resolveCodexSpawnAsync(["app-server"], deps)]) {
+    let thrown: unknown;
+    try {
+      await run();
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof RuntimeExecutableNotFoundError);
+    assert.equal(thrown.reason, "probe_timeout");
+    assert.match(thrown.message, /PATH lookup for `codex` did not finish within its budget/);
+    assert.doesNotMatch(thrown.message, /Install Codex|not installed|SecretUser/);
+    const classified = classifySpawnFailure(thrown);
+    assert.equal(classified.lookupReason, "lookup_timed_out");
+    assert.equal(isRuntimeAbsentStartFailure(classified.reason, classified.lookupReason), false);
+  }
+});
+
+test("#proj-runtime:#149: Windows .cmd shim whose node lookup times out returns a path-free undecided error even when another candidate was rejected", async () => {
+  const shim = "C:\\Users\\SecretUser\\AppData\\Roaming\\npm\\codex.cmd";
+  const script = "C:\\Users\\SecretUser\\AppData\\Roaming\\npm\\node_modules\\@openai\\codex\\bin\\codex.js";
+  const brokenDesktop = "C:\\Users\\SecretUser\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe";
+  const shimText = `@ECHO off\r\n"%~dp0\\node.exe" "%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n`;
+  const stand = ((command: string, args?: readonly string[]) => {
+    if (command === "npm") throw Object.assign(new Error("npm missing"), { code: "ENOENT" });
+    if (command === brokenDesktop) throw Object.assign(new Error("broken desktop"), { status: 1 });
+    assert.equal(command, "powershell.exe");
+    if (args?.some((arg) => arg.includes("GetEnvironmentVariables"))) {
+      return Buffer.from(JSON.stringify({ Machine: {}, User: {} }));
+    }
+    if (args?.some((arg) => arg.includes("Get-Command"))) {
+      const target = args.at(-1);
+      if (target === "codex") return Buffer.from(`${shim}\r\n`);
+      if (target === "node") throw Object.assign(new Error("node lookup timed out"), { code: "ETIMEDOUT" });
+    }
+    throw new Error(`unexpected ${command} ${args?.join(" ")}`);
+  }) as unknown as typeof execFileSync;
+
+  const deps = {
+    platform: "win32" as const,
+    homeDir: "C:\\Users\\SecretUser",
+    env: {
+      PATH: "C:\\Users\\SecretUser\\AppData\\Roaming\\npm",
+      LOCALAPPDATA: "C:\\Users\\SecretUser\\AppData\\Local",
+      USERPROFILE: "C:\\Users\\SecretUser",
+    },
+    execIsSea: true,
+    hasNodeRuntime: false,
+    existsSyncFn: (p: string) => p === shim || p === script || p === brokenDesktop,
+    readFileSyncFn: () => shimText,
+    statSyncFn: () => { throw new Error("no cache"); },
+    execFileSyncFn: stand,
+    runProbeChildFn: viaProbeChild(stand),
+  };
+
+  for (const run of [() => resolveCodexSpawn(["app-server"], deps), () => resolveCodexSpawnAsync(["app-server"], deps)]) {
+    let thrown: unknown;
+    try {
+      await run();
+    } catch (error) {
+      thrown = error;
+    }
+    assert.ok(thrown instanceof RuntimeExecutableNotFoundError);
+    assert.equal(thrown.reason, "lookup_timed_out");
+    assert.match(thrown.message, /PATH lookup for `node` behind the Windows `codex` wrapper did not finish within its budget/);
+    assert.doesNotMatch(thrown.message, /SecretUser|Install Codex|AppData|Rejected candidates/);
+    const classified = classifySpawnFailure(thrown);
+    assert.equal(classified.lookupReason, "lookup_timed_out");
+    assert.equal(classified.userMessage, thrown.message);
+    assert.equal(isRuntimeAbsentStartFailure(classified.reason, classified.lookupReason), false);
+  }
 });

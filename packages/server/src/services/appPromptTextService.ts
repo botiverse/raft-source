@@ -2,7 +2,8 @@
 // and whenToUse go into the system prompt of every agent on a Server that
 // installed it. Each edit becomes an immutable oauth_app_text_revisions row:
 //
-// - A published marketplace app's edit waits for Raft's marketplace review;
+// - A published marketplace app's edit waits for platform review, decided in
+//   App Admin (public.app_admin_decide_prompt_text_review, #proj-apps:#147);
 //   until it is approved, oauth_clients keeps the previous text, so every
 //   reader (marketplace, cards, search) still shows what was approved.
 // - Every other edit takes effect at once as the new current revision.
@@ -35,8 +36,6 @@ export type AppPromptText = {
 export type AppTextRevision = typeof oauthAppTextRevisions.$inferSelect;
 
 export type PromptTextActor = { type: "human" | "agent" | "system"; id: string | null };
-
-export const PROMPT_TEXT_REVIEW_STALE = "PROMPT_TEXT_REVIEW_STALE";
 
 let consentEvaluatorForTests: ((serverId: string) => Promise<boolean>) | null = null;
 
@@ -345,85 +344,6 @@ export async function recordPromptTextEdit(tx: Tx, input: {
   return { kind: "applied", revisionId };
 }
 
-export type PromptTextReviewResult =
-  | { kind: "not_found" }
-  | { kind: "stale"; pendingRevisionId: string | null }
-  | { kind: "approved"; revisionId: string }
-  | { kind: "rejected"; revisionId: string };
-
-/** A marketplace reviewer approves or rejects the pending edit they were shown. */
-export async function reviewPendingPromptText(input: {
-  clientId: string;
-  reviewerUserId: string;
-  decision: "approve" | "reject";
-  expectedRevisionId: string;
-  reason?: string | null;
-}, db: Db = getDb()): Promise<PromptTextReviewResult> {
-  return db.transaction(async (tx) => {
-    const client = await lockClientText(tx, input.clientId);
-    if (!client || !client.textPendingRevisionId) return { kind: "not_found" } as const;
-    if (client.textPendingRevisionId !== input.expectedRevisionId) {
-      return { kind: "stale", pendingRevisionId: client.textPendingRevisionId } as const;
-    }
-    const [pending] = await tx.select().from(oauthAppTextRevisions)
-      .where(eq(oauthAppTextRevisions.id, client.textPendingRevisionId)).limit(1);
-    if (!pending) return { kind: "not_found" } as const;
-    const now = currentDate();
-    const reviewed = { reviewedByUserId: input.reviewerUserId, reviewedAt: now };
-
-    if (input.decision === "reject") {
-      await tx.update(oauthAppTextRevisions).set({
-        ...reviewed,
-        state: "rejected",
-        rejectReason: input.reason?.trim() || null,
-      }).where(eq(oauthAppTextRevisions.id, pending.id));
-      await tx.update(oauthClients).set({ textPendingRevisionId: null, updatedAt: now })
-        .where(eq(oauthClients.id, client.id));
-    } else {
-      if (client.textCurrentRevisionId) {
-        await tx.update(oauthAppTextRevisions).set({ state: "superseded" })
-          .where(eq(oauthAppTextRevisions.id, client.textCurrentRevisionId));
-      }
-      await tx.update(oauthAppTextRevisions).set({ ...reviewed, state: "active" })
-        .where(eq(oauthAppTextRevisions.id, pending.id));
-      await tx.update(oauthClients).set({
-        ...promptTextOf(pending),
-        textCurrentRevisionId: pending.id,
-        textPendingRevisionId: null,
-        updatedAt: now,
-      }).where(eq(oauthClients.id, client.id));
-      // The source admin who wrote it through the web has read it; an agent's
-      // edit still waits for a person on the source Server.
-      if (pending.createdByType === "human") {
-        await confirmForSourceServer(tx, {
-          clientId: client.id,
-          sourceServerId: client.serverId,
-          revisionId: pending.id,
-          userId: pending.createdById,
-        });
-      }
-      await advanceConfirmationsWhereConsentOff(tx, { clientId: client.id, sourceServerId: client.serverId, revisionId: pending.id });
-      await advanceConfirmationsOfUnchangedAgentText(tx, { clientId: client.id, revisionId: pending.id, text: promptTextOf(pending) });
-      await announcePermissionUpdatesForApp(tx, client.id);
-    }
-
-    await integrationAuditService.recordIntegrationAuditEvent({
-      serverId: client.serverId,
-      clientId: client.id,
-      eventType: "app.prompt_text_reviewed",
-      outcome: "success",
-      source: "api",
-      actor: { type: "human", id: input.reviewerUserId },
-      subject: { type: "app", id: client.id },
-      target: { type: "app", id: client.id },
-      metadata: { revision: pending.revision, decision: input.decision },
-    }, tx);
-    return input.decision === "reject"
-      ? { kind: "rejected", revisionId: pending.id } as const
-      : { kind: "approved", revisionId: pending.id } as const;
-  });
-}
-
 export type SourcePromptTextConfirmResult =
   | { kind: "not_found" }
   | { kind: "changed"; current: { revisionId: string; text: AppPromptText } }
@@ -495,7 +415,7 @@ export async function getTextRevisions(ids: readonly (string | null | undefined)
   return new Map(rows.map((row) => [row.id, row]));
 }
 
-/** Developer / reviewer view: current, pending and the latest rejection newer than current. */
+/** The developer's view: current, pending and the latest rejection newer than current. */
 export async function getAppPromptTextState(clientId: string, executor: DatabaseExecutor = getDb()) {
   const [client] = await executor.select({
     id: oauthClients.id,

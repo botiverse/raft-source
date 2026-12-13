@@ -56,6 +56,7 @@ export function risingWaveInboxFailureAttrs(input: RisingWaveInboxFailureTraceIn
   // error it wraps so error_class / error_kind / sqlstate keep their meaning.
   const error = input.error instanceof RisingWaveReadError ? input.error.cause : input.error;
   const classification = classifyRisingWaveError(error);
+  const overloadReason = overloadReasonOf(input.error);
   const poolState = input.poolState ?? getRisingWavePoolState();
   return {
     event_kind: "rw_inbox_backend",
@@ -77,7 +78,7 @@ export function risingWaveInboxFailureAttrs(input: RisingWaveInboxFailureTraceIn
     error_kind: classification.errorKind,
     // Same field as the stale served/missed events: rw_connect_error also
     // covers other connection failures, so a restart window is counted by this.
-    overload_reason: overloadReasonOf(input.error),
+    overload_reason: overloadReason,
     error_subkind: classification.failureStage,
     rw_failure_stage: classification.failureStage,
     sqlstate: classification.sqlstate,

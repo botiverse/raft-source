@@ -62,6 +62,9 @@ const templateSchema = z.object({
   publisherName: z.string().trim().min(1).max(120).nullable().default(null),
   // How to register a client by hand with the provider; null when the template has none.
   oauthClientSetup: lenientOAuthClientSetup(),
+  // What to know or do before signing in, for where an account is connected; `description` is the
+  // Discover card's sentence of what agents can do. Null when there is nothing to know.
+  setupNote: z.string().trim().min(1).max(500).nullable().default(null),
 }).strict();
 
 // The bundled JSON can mark a template retired, so the fallback (an unreadable table) hides the same
@@ -76,7 +79,7 @@ const templatesFileSchema = z.object({
 }).strict();
 
 export type McpAppTemplate = z.infer<typeof templateSchema> & { maintainedByRaft: true };
-type McpAppTemplateMetadata = Pick<McpAppTemplate, "key" | "logoUrl" | "oauthClientMode" | "oauthClientSetup">;
+type McpAppTemplateMetadata = Pick<McpAppTemplate, "key" | "logoUrl" | "oauthClientMode" | "oauthClientSetup" | "setupNote">;
 
 type TemplateEntry = { template: McpAppTemplate; active: boolean; selectable: boolean };
 const loggedInvalidEndpoints = new Set<string>();
@@ -104,7 +107,7 @@ function logUnselectableTemplate(key: string): void {
 }
 
 function templateMetadata(template: McpAppTemplate): McpAppTemplateMetadata {
-  return { key: template.key, logoUrl: template.logoUrl, oauthClientMode: template.oauthClientMode, oauthClientSetup: template.oauthClientSetup };
+  return { key: template.key, logoUrl: template.logoUrl, oauthClientMode: template.oauthClientMode, oauthClientSetup: template.oauthClientSetup, setupNote: template.setupNote };
 }
 
 let cachedJson: TemplateEntry[] | null = null;
@@ -152,16 +155,20 @@ const templateColumns = {
   oauthClientMode: mcpAppTemplates.oauthClientMode,
   publisherName: mcpAppTemplates.publisherName,
   oauthClientSetup: mcpAppTemplates.oauthClientSetup,
+  setupNote: mcpAppTemplates.setupNote,
   status: mcpAppTemplates.status,
   createdAt: mcpAppTemplates.createdAt,
 } as const;
 
 type TemplateRow = { status: string; createdAt: Date } & Record<Exclude<keyof typeof templateColumns, "status" | "createdAt">, unknown>;
 
-// A column newer than the code that migrates it: this server can start before migration 0765 has
-// run. Its absence means "no guidance", not an unreadable catalog, which would hide the templates
-// and refuse their stored OAuth client mode.
-const { oauthClientSetup: _setupColumn, ...templateColumnsBeforeSetup } = templateColumns;
+// Columns newer than the code that reads them: this server can start before the migration that
+// adds one has run (oauth_client_setup, setup_note). Its absence means "no guidance", not an
+// unreadable catalog, which would hide the templates and refuse their stored OAuth client mode.
+const OPTIONAL_TEMPLATE_COLUMNS = [
+  { key: "oauthClientSetup", column: "oauth_client_setup" },
+  { key: "setupNote", column: "setup_note" },
+] as const;
 
 /** True only for PostgreSQL's undefined_column (42703) naming `column`, through wrapped causes. */
 function isMissingColumn(error: unknown, column: string): boolean {
@@ -176,12 +183,18 @@ function isMissingColumn(error: unknown, column: string): boolean {
 async function selectTemplateRows(): Promise<TemplateRow[]> {
   // Catalog order is insertion order (the seed's Notion-then-Linear), matching the bundled
   // JSON so admin edits don't reshuffle the list clients display.
-  try {
-    return (await getDb().select(templateColumns).from(mcpAppTemplates).orderBy(asc(mcpAppTemplates.createdAt))) as TemplateRow[];
-  } catch (error) {
-    if (!isMissingColumn(error, "oauth_client_setup")) throw error;
-    const rows = await getDb().select(templateColumnsBeforeSetup).from(mcpAppTemplates).orderBy(asc(mcpAppTemplates.createdAt));
-    return rows.map((row) => ({ ...row, oauthClientSetup: null })) as TemplateRow[];
+  const missing = new Set<(typeof OPTIONAL_TEMPLATE_COLUMNS)[number]["key"]>();
+  for (;;) {
+    const columns: Partial<typeof templateColumns> = { ...templateColumns };
+    for (const key of missing) delete columns[key];
+    try {
+      const rows = await getDb().select(columns as typeof templateColumns).from(mcpAppTemplates).orderBy(asc(mcpAppTemplates.createdAt));
+      return rows.map((row) => ({ ...row, ...Object.fromEntries([...missing].map((key) => [key, null])) })) as TemplateRow[];
+    } catch (error) {
+      const absent = OPTIONAL_TEMPLATE_COLUMNS.find((optional) => !missing.has(optional.key) && isMissingColumn(error, optional.column));
+      if (!absent) throw error;
+      missing.add(absent.key);
+    }
   }
 }
 

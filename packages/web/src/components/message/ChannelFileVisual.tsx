@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import api from "../../api/client";
 import { imageGalleryBackgroundClass } from "../../utils/imagePreviewStyles";
 import { AttachmentTypeBadge } from "./AttachmentTypeBadge";
 import type { ChannelFileEntry } from "./ChannelFilesPanel";
 import type { AttachmentUrlResponse, fileTypeIcon } from "./ChannelFilesPanelFileRow";
+import { isRasterOnlyImageMimeType, pickAttachmentPreviewUrl, refreshInlineAttachmentEntry } from "./inlineAttachmentUrlCache";
+import { useImageSrcRefetchOnce } from "./useImageSrcRefetchOnce";
+import type { RefetchAttachmentImageSrc } from "./useImageSrcRefetchOnce";
 
 function imageFitClass(file: ChannelFileEntry): string {
   if (!file.width || !file.height || file.width <= 0 || file.height <= 0) return "object-cover";
@@ -25,10 +28,19 @@ export function ChannelFileVisual({
   compact?: boolean;
 }) {
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
-  // An inline source that failed to load shows the type icon, not a broken image.
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const candidateSrc = file.thumbnailUrl || fallbackUrl;
-  const src = candidateSrc && candidateSrc !== failedSrc ? candidateSrc : null;
+  const [refreshed, setRefreshed] = useState<{ id: string; url: string } | null>(null);
+  const candidateSrc = (refreshed?.id === file.id ? refreshed.url : null) || file.thumbnailUrl || fallbackUrl;
+  const refetchVisualSrc = useCallback<RefetchAttachmentImageSrc>(async (attachmentId) => {
+    const entry = await refreshInlineAttachmentEntry(attachmentId);
+    const nextUrl = pickAttachmentPreviewUrl(entry, { rasterOnly: isRasterOnlyImageMimeType(file.mimeType) });
+    if (!nextUrl) return false;
+    setRefreshed({ id: attachmentId, url: nextUrl });
+    return true;
+  }, [file.mimeType]);
+  // A signed thumbnail or fallback URL that failed to load gets one coalesced
+  // refresh before showing the type icon instead of a broken image.
+  const visual = useImageSrcRefetchOnce(file.id, candidateSrc, canPreview ? refetchVisualSrc : undefined);
+  const src = candidateSrc && !visual.failed ? candidateSrc : null;
 
   // Async-loader pattern: when `file.id` or `canPreview` changes, reset the
   // fallback URL and (if the file lacks a `thumbnailUrl`) async-fetch a
@@ -63,11 +75,12 @@ export function ChannelFileVisual({
       <span data-row-mark className="flex size-5 shrink-0 items-center justify-center overflow-hidden rounded-[4px] text-foreground-hint" data-testid="channel-file-compact-visual">
         {canPreview && src ? (
           <img
+            key={visual.imgKey}
             src={src}
             alt=""
-            className={`block size-full border border-line-hairline object-cover ${imageGalleryBackgroundClass} rounded-[4px]`}
+            className={`block size-full border border-line-hairline object-cover ${imageGalleryBackgroundClass} rounded-[4px] ${visual.refetching ? "invisible" : ""}`}
             loading="lazy"
-            onError={() => setFailedSrc(src)}
+            onError={visual.onError}
           />
         ) : (
           <Icon size={16} aria-hidden="true" />
@@ -80,11 +93,12 @@ export function ChannelFileVisual({
     <span className="relative flex size-14 shrink-0 items-center justify-center overflow-hidden rounded-control border border-line-hairline bg-fill-muted text-foreground-muted">
       {canPreview && src ? (
         <img
+          key={visual.imgKey}
           src={src}
           alt=""
-          className={`block h-full w-full ${imageFitClass(file)} ${imageGalleryBackgroundClass}`}
+          className={`block h-full w-full ${imageFitClass(file)} ${imageGalleryBackgroundClass} ${visual.refetching ? "invisible" : ""}`}
           loading="lazy"
-          onError={() => setFailedSrc(src)}
+          onError={visual.onError}
         />
       ) : (
         <Icon size={18} />

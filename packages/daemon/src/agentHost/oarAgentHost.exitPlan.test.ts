@@ -107,7 +107,8 @@ async function exitHarness(options: {
       if (options.exitOnOpen?.()) setTimeout(() => { void control.exit(0); }, 30);
       return wrapped;
     },
-    deps: { exitStreaks: streaks, providerLimits: ledger, providerLimitBackoff: { baseMs: 10_000, maxMs: 300_000, jitterRatio: 0 }, ...options.deps },
+    // A zero-length server features stop window: a spec stop at once.
+    deps: { exitStreaks: streaks, providerLimits: ledger, providerLimitBackoff: { baseMs: 10_000, maxMs: 300_000, jitterRatio: 0 }, serverFeaturesStopWindow: { maxDelayMs: 0 }, ...options.deps },
   });
   return { h, controls, streaks, ledger };
 }

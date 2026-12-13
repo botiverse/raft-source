@@ -21,6 +21,15 @@
  * - seat-join-blocks:changed (`server:<id>`): a block recorded or ended; a
  *   member joined, left or changed role on a server with an active block
  *   (seats taken or freed, or who is shown which notice).
+ * - rail_places:apps_changed (`server:<id>`): the Apps a member may put in
+ *   their places there (railPlacesService.ts railPlaceApps) may have changed.
+ *   Every permission-updates:changed brings it along (announcePermission*
+ *   below): App installs, uninstalls, a server-local App made shareable, an
+ *   App's deletion and the marketplace decisions (publish, take offline,
+ *   which suspend or resume its installations) are all announced there.
+ *   What that ping doesn't cover is announced with announceRailPlaceApps*
+ *   where it is written: a server-local App created, an App's homepage, name
+ *   or icon changed (its servers, and its own server).
  *
  * Feature flags that gate a list (pro_seat_add, app_prompt_text_consent)
  * are written by Feature Flag Admin straight to Postgres, with no writer
@@ -53,13 +62,14 @@ import type { Server as SocketServer } from "socket.io";
 import {
   JOINT_INVITES_CHANGED_EVENT,
   PERMISSION_UPDATES_CHANGED_EVENT,
+  RAIL_PLACE_APPS_CHANGED_EVENT,
   SEAT_JOIN_BLOCKS_CHANGED_EVENT,
   type ListChangedEvent,
   type ListChangedEventName,
 } from "@botiverse/raft-shared";
 import { afterAmbientCommit } from "../db/ambientTransaction";
 import type { DatabaseExecutor } from "../db/index";
-import { jointChannelInvites, oauthClientInstalls, seatJoinBlocks } from "../db/schema";
+import { jointChannelInvites, oauthClientInstalls, oauthClients, seatJoinBlocks } from "../db/schema";
 import { socketUserServerRoom } from "../socket/platformScope";
 
 type ListChangedEmitter = Pick<SocketServer, "to">;
@@ -132,9 +142,16 @@ export async function coalesceListChanges<T>(operation: () => Promise<T>): Promi
   }
 }
 
-/** The App permission updates of these servers may have changed. */
+/**
+ * The App permission updates of these servers may have changed. The Apps
+ * their members may put in their places may have too: an App installed,
+ * removed or changed there (rail_places:apps_changed comes along).
+ */
 export function announcePermissionUpdatesChanged(serverIds: Iterable<string>): void {
-  for (const serverId of new Set(serverIds)) announce(PERMISSION_UPDATES_CHANGED_EVENT, `server:${serverId}`, serverId);
+  for (const serverId of new Set(serverIds)) {
+    announce(PERMISSION_UPDATES_CHANGED_EVENT, `server:${serverId}`, serverId);
+    announce(RAIL_PLACE_APPS_CHANGED_EVENT, `server:${serverId}`, serverId);
+  }
 }
 
 /**
@@ -144,7 +161,10 @@ export function announcePermissionUpdatesChanged(serverIds: Iterable<string>): v
  * send). Held by a running coalesceListChanges like any announce.
  */
 export function announcePermissionUpdatesCommitted(serverIds: Iterable<string>): void {
-  for (const serverId of new Set(serverIds)) sendOrHold(PERMISSION_UPDATES_CHANGED_EVENT, `server:${serverId}`, serverId);
+  for (const serverId of new Set(serverIds)) {
+    sendOrHold(PERMISSION_UPDATES_CHANGED_EVENT, `server:${serverId}`, serverId);
+    sendOrHold(RAIL_PLACE_APPS_CHANGED_EVENT, `server:${serverId}`, serverId);
+  }
 }
 
 /**
@@ -160,6 +180,32 @@ export async function announcePermissionUpdatesForApp(executor: DatabaseExecutor
     .from(oauthClientInstalls)
     .where(eq(oauthClientInstalls.clientId, clientId));
   announcePermissionUpdatesChanged(rows.map((row) => row.serverId));
+}
+
+/**
+ * The Apps the members of these servers may put in their places
+ * (railPlaceApps) may have changed: rail_places:apps_changed, `{ serverId }`
+ * only, after the commit. For what permission-updates:changed doesn't
+ * announce already (it brings this along).
+ */
+export function announceRailPlaceAppsChanged(serverIds: Iterable<string>): void {
+  for (const serverId of new Set(serverIds)) announce(RAIL_PLACE_APPS_CHANGED_EVENT, `server:${serverId}`, serverId);
+}
+
+/**
+ * An App changed what its place shows or opens (its homepage, name or icon):
+ * announceRailPlaceAppsChanged to every server it is installed on, and to its
+ * own server (a server-local App stands in places there without an
+ * installation). Reads them now, through `executor` (the writer's
+ * transaction); sends after the commit.
+ */
+export async function announceRailPlaceAppsForApp(executor: DatabaseExecutor, clientId: string): Promise<void> {
+  if (!emitter) return;
+  const installs = await executor.selectDistinct({ serverId: oauthClientInstalls.serverId })
+    .from(oauthClientInstalls)
+    .where(eq(oauthClientInstalls.clientId, clientId));
+  const [app] = await executor.select({ serverId: oauthClients.serverId }).from(oauthClients).where(eq(oauthClients.id, clientId));
+  announceRailPlaceAppsChanged([...installs.map((row) => row.serverId), ...(app?.serverId ? [app.serverId] : [])]);
 }
 
 /** Pending joint invites changed for these invitees on these (invited) servers. */

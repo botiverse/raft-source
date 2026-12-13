@@ -27,6 +27,12 @@ export interface AgentSideAskAsker {
   role: "owner" | "admin" | "member";
   /** Whether they are this agent's owner (its human creator, or its assistant's owner). */
   isAgentOwner: boolean;
+  /**
+   * Their user id: the Computer keeps one voice session per (agent, asker)
+   * and never shares one between askers. Optional for older servers, which
+   * do not send it; without it each question gets a throwaway fork.
+   */
+  userId?: string;
 }
 
 export type AgentSideAskRequest =

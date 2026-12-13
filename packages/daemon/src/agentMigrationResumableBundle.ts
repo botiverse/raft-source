@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream, createWriteStream, type BigIntStats, type Stats } from "node:fs";
 import {
   access,
   chmod,
@@ -22,6 +22,10 @@ import { createGzip } from "node:zlib";
 import { pack, type Headers, type Pack } from "tar-stream";
 import {
   AGENT_MIGRATION_BUNDLE_CONTENT_TYPE,
+  AGENT_MIGRATION_BUNDLE_AEAD_TAG_BYTES,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY,
+  AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE,
   AGENT_MIGRATION_COMMIT_MARKER_PATH,
   AGENT_MIGRATION_CONTROL_SCHEMA_VERSION,
   AGENT_MIGRATION_DEFAULT_CHUNK_BYTES,
@@ -31,9 +35,11 @@ import {
   AGENT_MIGRATION_MIN_CHUNK_BYTES,
   AGENT_MIGRATION_CAPABILITY,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
+  MAX_AGENT_MIGRATION_INCLUDED_LARGEST,
   MAX_AGENT_MIGRATION_TRANSFER_BYTES,
   agentMigrationTransferSummarySchema,
   currentDate,
+  type AgentMigrationTransferSummary,
   type AgentMigrationControlChunk,
   type AgentMigrationControlManifest,
 } from "@botiverse/raft-shared";
@@ -43,7 +49,12 @@ import {
   normalizeAgentMigrationArchiveRelativePath,
   normalizeAgentMigrationSymlinkTarget,
   readAgentMigrationBundle,
+  readDecryptedAgentMigrationChunks,
   readVerifiedAgentMigrationChunks,
+  AgentMigrationBundleEncryptionInvalidError,
+  parseAgentMigrationBundleEncryption,
+  type AgentMigrationBundleOpener,
+  type AgentMigrationBundleSealer,
 } from "@botiverse/raft-shared/src/agentMigrationBundleReader";
 import {
   agentMigrationTopLevelPath,
@@ -55,14 +66,31 @@ import {
   isPermissionError,
   summarizeAgentMigrationTransfer,
   type AgentMigrationExcludedIgnoredEntry,
+  type AgentMigrationExcludedRegenerableEntry,
   type AgentMigrationExportProgress,
   type AgentMigrationIgnoredMeasurement,
   type AgentMigrationIgnoreLineNotApplied,
 } from "./agentMigrationExport";
 import {
+  AgentMigrationIncludedPathTally,
   assertAgentMigrationObjectStoreEntryLimit,
   bundleTooLargeTopEntries,
+  type AgentMigrationIncludedPathSize,
 } from "./agentMigrationObjectStoreBundle";
+import {
+  AgentMigrationChangeComparer,
+  AgentMigrationChangeListingWriter,
+  AgentMigrationHashMeter,
+  AgentMigrationMovedClassTally,
+  AGENT_MIGRATION_PHASE0_PRESTOP_MAX_MS,
+} from "./agentMigrationPhase0Measure";
+import type { AgentMigrationPrecopyManifestWriter } from "./agentMigrationPrecopySource";
+import {
+  AGENT_MIGRATION_PRECOPY_DELTA_PATH,
+  AGENT_MIGRATION_PRECOPY_FINAL_MANIFEST_PATH,
+  type AgentMigrationPrecopyDeltaPlanner,
+  type AgentMigrationPrecopyResendReason,
+} from "./agentMigrationPrecopyDelta";
 
 export {
   AGENT_MIGRATION_BUNDLE_CONTENT_TYPE,
@@ -136,6 +164,8 @@ export interface AgentMigrationCommitMarker {
   controlSha256: string;
   bundleSha256: string;
   committedAt: string;
+  /** Two-pass move: the pass-1 control the workspace was merged from (§C4 step 6). */
+  precopyControlSha256?: string;
 }
 
 export interface StageAgentMigrationResumableBundleInput {
@@ -145,6 +175,11 @@ export interface StageAgentMigrationResumableBundleInput {
   chunksDirectory: string;
   finalWorkspacePath: string;
   now?: Date;
+  /**
+   * Required exactly when `control.encryption` is present: opens the chunks
+   * (openAgentMigrationBundleEncryption with this generation's target key).
+   */
+  bundleOpener?: AgentMigrationBundleOpener;
 }
 
 export interface StageAgentMigrationResumableBundleResult {
@@ -241,10 +276,54 @@ export interface StreamAgentMigrationResumableBundleInput {
    * reportIgnoredBySource.
    */
   reportIgnoreLinesNotApplied?: () => boolean;
+  /**
+   * Both ends accept SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1, so the
+   * summary may name the largest paths that moved (`includedLargest`). Read
+   * when the summary is built, like reportIgnoredBySource.
+   */
+  reportIncludedLargest?: () => boolean;
+  /**
+   * Phase 0 measuring (#wg-agent-migration:#32) is on for this move: hash
+   * each moved file inline, compare against the size check's listing, count
+   * the classes. Absent: none of it runs. What moves is the same either way.
+   */
+  phase0Measure?: AgentMigrationPhase0MeasureStart;
+  /**
+   * Both ends accept SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1, so the
+   * summary may carry `changeMeasure`, `classBytes` and `hashMeasure`. Read
+   * when the summary is built, like reportIgnoredBySource.
+   */
+  reportPhase0Measure?: () => boolean;
   /** Tests only: a smaller bound than the summary's for sizing ignored files. */
   ignoredFileMeasureLimit?: number;
+  /**
+   * This run's chunk sealer (createAgentMigrationBundleSealer), when the
+   * generation is encrypted: every chunk is sealed before it is hashed and
+   * uploaded, the manifest carries its `encryption` block, and
+   * `chunkSizeBytes` is the sealer's (ciphertext bound).
+   */
+  encryption?: AgentMigrationBundleSealer;
   /** Uploads one sealed chunk (retrying is up to the caller); a rejection fails the bundle. */
   uploadChunk(chunk: AgentMigrationControlChunk, bytes: Buffer): Promise<void>;
+  /**
+   * Pass 1 of a two-pass move (#wg-agent-migration:#32 §C3): every packed
+   * file and symlink is recorded here, in walk order, from a nanosecond lstat
+   * (`bigint`) taken before it is read, with whether it was resized while read.
+   */
+  precopyManifest?: AgentMigrationPrecopyManifestWriter;
+  /**
+   * Pass 2 of a two-pass move whose target staged pass 1 (#wg-agent-migration:#32
+   * §00.6 (1), §C3, §C4): every walked file is hashed (post-stop, all of
+   * them), only what the target's pass-1 copy lacks is packed, and the delta
+   * metadata and final manifest close the bundle. The control names pass 1's
+   * (`precopy.controlSha256`).
+   */
+  precopyDelta?: AgentMigrationPrecopyDeltaPlanner;
+  /**
+   * The summary's `precopy` (#wg-agent-migration:#32 §C9), when both ends
+   * accept it; read when the summary is built, like reportIgnoredBySource.
+   */
+  precopySummary?: () => AgentMigrationTransferSummary["precopy"] | undefined;
 }
 
 export interface StreamedAgentMigrationResumableBundle {
@@ -256,7 +335,25 @@ export interface StreamedAgentMigrationResumableBundle {
   resizedEntryCount: number;
   /** Ignore-file lines that were not applied, whether or not the summary names them. */
   ignoreLinesNotApplied: AgentMigrationIgnoreLineNotApplied[];
+  /** The largest paths that moved, whether or not the summary names them. */
+  includedLargest: AgentMigrationIncludedPathSize[];
+  /** The Phase 0 measures, whether or not the summary carries them; absent when not measured. */
+  phase0Measure?: AgentMigrationPhase0Measures;
 }
+
+/** What the size check before the stop hands the packing for Phase 0 (assertAgentMigrationWorkspaceMayFit). */
+export interface AgentMigrationPhase0MeasureStart {
+  /** The size check's listing (AgentMigrationChangeListingWriter), or null when it was not written. */
+  changeListing: { filePath: string; listedAtMs: number } | null;
+  /**
+   * The regenerable directories being sized since the size check (stopped at
+   * AGENT_MIGRATION_PHASE0_PRESTOP_MAX_MS), or null (then sized beside packing).
+   * Packing never waits for it: what is counted when packing ends is reported.
+   */
+  regenerable: { measurement: AgentMigrationIgnoredMeasurement; stop: AbortController } | null;
+}
+
+export type AgentMigrationPhase0Measures = Pick<AgentMigrationTransferSummary, "changeMeasure" | "classBytes" | "hashMeasure">;
 
 const STREAMED_UPLOAD_CONCURRENCY = 3;
 const READ_AHEAD_ENTRIES = 16;
@@ -281,7 +378,16 @@ export async function streamAgentMigrationResumableBundle(
   assertPositiveSafeInteger(input.maxBytes, "MIGRATION_OBJECT_STORE_MAX_BYTES_INVALID");
   const maxEntries = input.maxEntries ?? AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES;
   assertPositiveSafeInteger(maxEntries, "MIGRATION_OBJECT_STORE_MAX_ENTRIES_INVALID");
-  const chunkSizeBytes = input.chunkSizeBytes ?? AGENT_MIGRATION_DEFAULT_CHUNK_BYTES;
+  const sealer = input.encryption ?? null;
+  const precopyManifest = input.precopyManifest ?? null;
+  // The manifest's nanosecond lstat replaces the plain one the Phase 0 comparison reads.
+  const precopyDelta = input.precopyDelta ?? null;
+  if ((precopyManifest || precopyDelta) && input.phase0Measure) throw new Error("MIGRATION_PRECOPY_PHASE0_EXCLUSIVE");
+  if (precopyManifest && precopyDelta) throw new Error("MIGRATION_PRECOPY_PASS_EXCLUSIVE");
+  if (sealer && input.chunkSizeBytes !== undefined && input.chunkSizeBytes !== sealer.chunkSizeBytes) {
+    throw new Error("MIGRATION_OBJECT_STORE_CHUNK_SIZE_INVALID");
+  }
+  const chunkSizeBytes = sealer?.chunkSizeBytes ?? input.chunkSizeBytes ?? AGENT_MIGRATION_DEFAULT_CHUNK_BYTES;
   assertChunkSize(chunkSizeBytes);
   assertIdentityFields(input);
   const workspacePath = path.resolve(input.workspacePath);
@@ -318,11 +424,13 @@ export async function streamAgentMigrationResumableBundle(
     signal: stopMeasuringIgnored.signal,
     ignoredFileMeasureLimit: input.ignoredFileMeasureLimit,
   });
+  const phase0 = input.phase0Measure ? await startPhase0Packing(input.phase0Measure, workspacePath, listing.excludedRegenerable) : null;
 
   const chunkWriter = new StreamedChunkWriter(
-    chunkSizeBytes,
+    sealer?.plaintextChunkBytes ?? chunkSizeBytes,
     input.uploadConcurrency ?? STREAMED_UPLOAD_CONCURRENCY,
     input.uploadChunk,
+    sealer,
   );
   const tarPack = pack();
   const archiveWrite = pipeline(
@@ -334,24 +442,15 @@ export async function streamAgentMigrationResumableBundle(
   const totals = { entries: 0, bytes: 0, maxEntryBytes: 0, memoryMdPresent: false, notesPresent: false };
   const resizedEntries: string[] = [];
   let resizedEntryCount = 0;
+  const includedSizes = new AgentMigrationIncludedPathTally();
   // Files no permission lets us read (EACCES/EPERM): left behind, not a failed move.
   const unreadableFiles: string[] = [];
   let stopped = false;
   // Small files are read a few entries ahead of the tar writer; they are still
   // written in walk order, so the bundle bytes do not depend on read timing.
-  const readAhead: Array<{ relativePath: string; prepared: Promise<PreparedWorkspaceEntry | null> }> = [];
-  const writeNext = async () => {
-    const next = readAhead.shift()!;
-    const prepared = await next.prepared;
-    if (!prepared) return;
-    const relativePath = next.relativePath;
-    const packed = await writePreparedWorkspaceEntry(tarPack, prepared);
-    if (packed === "unreadable") {
-      if (isKeyWorkspacePath(relativePath)) throw new AgentMigrationKeyPathUnreadableError(relativePath);
-      unreadableFiles.push(relativePath);
-      return;
-    }
-    if (!packed) return;
+  const readAhead: Array<{ relativePath: string; prepared: Promise<PreparedWorkspaceEntry | null>; stat: PreparedEntryStat }> = [];
+  /** One packed entry's totals (both passes). */
+  const countPacked = (relativePath: string, sizeBytes: number, resized: boolean) => {
     totals.entries += 1;
     // The workspace grew between the two walks.
     if (totals.entries > maxEntries) {
@@ -360,15 +459,132 @@ export async function streamAgentMigrationResumableBundle(
         countByTopLevelPath,
       });
     }
-    totals.bytes += packed.sizeBytes;
-    totals.maxEntryBytes = Math.max(totals.maxEntryBytes, packed.sizeBytes);
-    if (relativePath === "MEMORY.md") totals.memoryMdPresent = true;
-    if (isNotesPath(relativePath)) totals.notesPresent = true;
-    if (packed.resized) {
+    totals.bytes += sizeBytes;
+    totals.maxEntryBytes = Math.max(totals.maxEntryBytes, sizeBytes);
+    includedSizes.add(relativePath, sizeBytes);
+    if (resized) {
       resizedEntryCount += 1;
       if (resizedEntries.length < RESIZED_ENTRIES_REPORTED) resizedEntries.push(relativePath);
     }
     input.onProgress?.({ phase: "packing", files: totals.entries, bytes: totals.bytes });
+  };
+  /** A metadata entry the migration writes (never a largest moved path). */
+  const countMetadata = (sizeBytes: number) => {
+    totals.entries += 1;
+    if (totals.entries > maxEntries) {
+      assertAgentMigrationObjectStoreEntryLimit([], maxEntries, { entryCount: totals.entries, countByTopLevelPath });
+    }
+    totals.bytes += sizeBytes;
+    totals.maxEntryBytes = Math.max(totals.maxEntryBytes, sizeBytes);
+  };
+  const unreadable = (relativePath: string) => {
+    if (isKeyWorkspacePath(relativePath)) throw new AgentMigrationKeyPathUnreadableError(relativePath);
+    unreadableFiles.push(relativePath);
+  };
+  /**
+   * Pass 2 of a two-pass move: every entry goes into the final manifest with
+   * the sha256 of its bytes now; only those agentMigrationPrecopyResendReason
+   * or a changed sha256 says the target lacks are packed.
+   */
+  const writeDeltaNext = async (delta: AgentMigrationPrecopyDeltaPlanner, next: (typeof readAhead)[number]) => {
+    const relativePath = next.relativePath;
+    const pass1 = await delta.match(relativePath);
+    const prepared = await next.prepared;
+    const exact = next.stat.bigint;
+    if (!prepared || prepared.kind === "unreadable" || !exact) {
+      delta.gone(pass1);
+      if (prepared?.kind === "unreadable") unreadable(relativePath);
+      return;
+    }
+    if (relativePath === "MEMORY.md") totals.memoryMdPresent = true;
+    if (isNotesPath(relativePath)) totals.notesPresent = true;
+    if (prepared.header.type === "symlink") {
+      const linkTarget = prepared.header.linkname ?? "";
+      const reason = delta.resendReason(pass1, { stat: exact.stat, linkTarget });
+      if (reason) {
+        await writeBufferedEntry(tarPack, prepared.header, Buffer.alloc(0));
+        countPacked(relativePath, 0, false);
+      }
+      await delta.addFinal({ path: relativePath, type: "l", linkTarget }, reason);
+      return;
+    }
+    const mode = prepared.header.mode ?? 0o600;
+    let reason: AgentMigrationPrecopyResendReason | null = delta.resendReason(pass1, { stat: exact.stat });
+    const hashStartedAt = Date.now();
+    if (prepared.kind === "buffered") {
+      const sha256 = sha256Buffer(prepared.bytes);
+      delta.hashed(prepared.bytes.byteLength, Date.now() - hashStartedAt);
+      if (!reason && prepared.resized) reason = "resized";
+      if (!reason && sha256 !== pass1?.sha256) reason = "content";
+      if (reason) {
+        await writeBufferedEntry(tarPack, prepared.header, prepared.bytes);
+        countPacked(relativePath, prepared.bytes.byteLength, prepared.resized);
+      }
+      await delta.addFinal({ path: relativePath, type: "f", size: prepared.bytes.byteLength, sha256, mode }, reason);
+      return;
+    }
+    let sha256: string | undefined;
+    if (!reason) {
+      // Unchanged by stat: read it once to hash it (no shortcut, Tenny 6b120ba0).
+      const hashed = await hashFileExactly(prepared.sourcePath, prepared.sizeBytes);
+      delta.hashed(prepared.sizeBytes, Date.now() - hashStartedAt);
+      if (!hashed || hashed === "unreadable") {
+        delta.gone(pass1);
+        if (hashed === "unreadable") unreadable(relativePath);
+        return;
+      }
+      if (hashed.resized) reason = "resized";
+      else if (hashed.sha256 !== pass1?.sha256) reason = "content";
+      else sha256 = hashed.sha256;
+    }
+    if (reason) {
+      const packStartedAt = Date.now();
+      const packed = await writePreparedWorkspaceEntry(tarPack, prepared, undefined, true);
+      if (!packed || packed === "unreadable") {
+        delta.gone(pass1);
+        if (packed === "unreadable") unreadable(relativePath);
+        return;
+      }
+      delta.hashed(packed.sizeBytes, Date.now() - packStartedAt);
+      countPacked(relativePath, packed.sizeBytes, packed.resized);
+      sha256 = packed.sha256!;
+    }
+    await delta.addFinal({ path: relativePath, type: "f", size: prepared.sizeBytes, sha256: sha256!, mode }, reason);
+  };
+  const writeNext = async () => {
+    const next = readAhead.shift()!;
+    if (precopyDelta) {
+      await writeDeltaNext(precopyDelta, next);
+      return;
+    }
+    const prepared = await next.prepared;
+    const relativePath = next.relativePath;
+    if (!prepared) {
+      await phase0?.changes?.observe(relativePath, next.stat.value ?? null, false);
+      return;
+    }
+    const packed = await writePreparedWorkspaceEntry(tarPack, prepared, phase0?.hashes, precopyManifest !== null);
+    await phase0?.changes?.observe(relativePath, next.stat.value ?? null, packed !== "unreadable" && packed !== null);
+    if (packed === "unreadable") {
+      unreadable(relativePath);
+      return;
+    }
+    if (!packed) return;
+    countPacked(relativePath, packed.sizeBytes, packed.resized);
+    if (precopyManifest && next.stat.bigint) {
+      await precopyManifest.add({
+        path: relativePath,
+        type: next.stat.bigint.stat.isSymbolicLink() ? "l" : "f",
+        stat: next.stat.bigint.stat,
+        ...(next.stat.bigint.linkTarget !== undefined ? { linkTarget: next.stat.bigint.linkTarget } : {}),
+        resized: packed.resized,
+        readAtMs: next.stat.bigint.atMs,
+        ...(packed.sha256 ? { sha256: packed.sha256 } : {}),
+      });
+    }
+    phase0?.classes.add(relativePath, packed.sizeBytes);
+    if (relativePath === "MEMORY.md") totals.memoryMdPresent = true;
+    if (isNotesPath(relativePath)) totals.notesPresent = true;
   };
   // Windows has no POSIX directory modes to keep.
   const directoryModes: AgentMigrationDirectoryMode[] | null = process.platform === "win32" ? null : [];
@@ -385,10 +601,11 @@ export async function streamAgentMigrationResumableBundle(
         if (stopped) throw new Error("MIGRATION_OBJECT_STORE_BUNDLE_ABORTED");
         input.signal?.throwIfAborted();
         if (isReservedMigrationPath(relativePath)) return;
-        const prepared = prepareWorkspaceEntry(workspacePath, relativePath);
+        const stat: PreparedEntryStat = {};
+        const prepared = prepareWorkspaceEntry(workspacePath, relativePath, stat, precopyManifest !== null || precopyDelta !== null);
         // Awaited later, in order; this only keeps an early failure from going unhandled.
         prepared.catch(() => undefined);
-        readAhead.push({ relativePath, prepared });
+        readAhead.push({ relativePath, prepared, stat });
         if (readAhead.length >= READ_AHEAD_ENTRIES) await writeNext();
       },
     });
@@ -399,10 +616,7 @@ export async function streamAgentMigrationResumableBundle(
         migrationId: input.migrationId,
         directories: directoryModes,
       } satisfies AgentMigrationDirectoryModes), "utf8");
-      totals.entries += 1;
-      if (totals.entries > maxEntries) {
-        assertAgentMigrationObjectStoreEntryLimit([], maxEntries, { entryCount: totals.entries, countByTopLevelPath });
-      }
+      countMetadata(bytes.byteLength);
       await writeBufferedEntry(tarPack, {
         name: `${ARCHIVE_WORKSPACE_PREFIX}${AGENT_MIGRATION_DIRECTORY_MODES_PATH}`,
         type: "file",
@@ -410,8 +624,34 @@ export async function streamAgentMigrationResumableBundle(
         mode: 0o600,
         mtime: archiveMtime(undefined),
       }, bytes);
-      totals.bytes += bytes.byteLength;
-      totals.maxEntryBytes = Math.max(totals.maxEntryBytes, bytes.byteLength);
+    }
+    if (precopyDelta) {
+      // §C4: the delta (deletions, the final manifest's counts and digest),
+      // then the final manifest itself, last.
+      const metadata = await precopyDelta.finish();
+      const deltaBytes = Buffer.from(JSON.stringify(metadata), "utf8");
+      await writeBufferedEntry(tarPack, {
+        name: `${ARCHIVE_WORKSPACE_PREFIX}${AGENT_MIGRATION_PRECOPY_DELTA_PATH}`,
+        type: "file",
+        size: deltaBytes.byteLength,
+        mode: 0o600,
+        mtime: archiveMtime(undefined),
+      }, deltaBytes);
+      countMetadata(deltaBytes.byteLength);
+      const finalHandle = await open(precopyDelta.finalManifestPath, "r");
+      try {
+        const finalBytes = (await finalHandle.stat()).size;
+        await pipeFileExactly(finalHandle, finalBytes, tarPack.entry({
+          name: `${ARCHIVE_WORKSPACE_PREFIX}${AGENT_MIGRATION_PRECOPY_FINAL_MANIFEST_PATH}`,
+          type: "file",
+          size: finalBytes,
+          mode: 0o600,
+          mtime: archiveMtime(undefined),
+        }));
+        countMetadata(finalBytes);
+      } finally {
+        await finalHandle.close();
+      }
     }
     tarPack.finalize();
     return packedListing;
@@ -424,6 +664,7 @@ export async function streamAgentMigrationResumableBundle(
     [, packedListing] = await Promise.all([archiveWrite, packing]);
   } catch (error) {
     stopMeasuringIgnored.abort();
+    await phase0?.abandon();
     if (error instanceof AgentMigrationBundleTooLargeError) {
       // Packing stopped partway, so walk the whole tree again (stat only) to
       // name the largest paths, not just the ones packed before the limit.
@@ -443,12 +684,34 @@ export async function streamAgentMigrationResumableBundle(
   const maxExpandedBytes = input.maxExpandedBytes ?? MAX_AGENT_MIGRATION_TRANSFER_BYTES;
   if (totals.bytes > maxExpandedBytes) {
     stopMeasuringIgnored.abort();
+    await phase0?.abandon();
     const tooLarge = `MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=${totals.bytes}:maxBytes=${maxExpandedBytes}`;
     const bytesByTopLevelPath = await measureWorkspaceBytesByTopLevelPath(workspacePath).catch(() => null);
     throw new Error(bytesByTopLevelPath ? `${tooLarge}:topEntries=${bundleTooLargeTopEntries(bytesByTopLevelPath)}` : tooLarge);
   }
 
   const ignored = await finishMeasuringIgnored(measuringIgnored, stopMeasuringIgnored, IGNORED_MEASURE_GRACE_MS);
+  const phase0Measures = phase0 ? await phase0.finish() : null;
+  const phase0Summary = phase0Measures
+    ? {
+      ...phase0Measures,
+      classBytes: phase0Measures.classBytes({
+        includedFileCount: totals.entries,
+        includedBytes: totals.bytes,
+        ignored: ignored.entries.reduce(
+          (sum, entry) => ({ fileCount: sum.fileCount + entry.fileCount, bytes: sum.bytes + entry.sizeBytes, complete: sum.complete }),
+          { fileCount: 0, bytes: 0, complete: ignored.complete },
+        ),
+      }),
+    }
+    : null;
+  const phase0Reported: AgentMigrationPhase0Measures | null = phase0Summary
+    ? {
+      ...(phase0Summary.changeMeasure ? { changeMeasure: phase0Summary.changeMeasure } : {}),
+      classBytes: phase0Summary.classBytes,
+      hashMeasure: phase0Summary.hashMeasure,
+    }
+    : null;
   // Directories the packing walk had no permission to list, and files it could not open.
   const unreadablePaths = [
     ...packedListing.unreachable
@@ -456,6 +719,8 @@ export async function streamAgentMigrationResumableBundle(
       .map((entry) => `${entry.path}/`),
     ...unreadableFiles,
   ].sort((a, b) => a.localeCompare(b));
+  const includedLargest = includedSizes.largest(MAX_AGENT_MIGRATION_INCLUDED_LARGEST);
+  const precopy = input.precopySummary?.();
   const control = buildControlManifest(input, {
     bundle: {
       totalBytes: chunkWriter.totalBytes,
@@ -463,8 +728,10 @@ export async function streamAgentMigrationResumableBundle(
       chunkSizeBytes,
       chunks: chunkWriter.chunks,
     },
+    ...(sealer ? { encryption: sealer.encryption } : {}),
+    ...(precopyDelta ? { precopy: { controlSha256: precopyDelta.pass1ControlSha256 } } : {}),
     archive: { entryCount: totals.entries, expandedBytes: totals.bytes, maxEntryBytes: totals.maxEntryBytes },
-    transferSummary: summarizeAgentMigrationTransfer({
+    transferSummary: summarizeWithPhase0Measure(phase0Reported && input.reportPhase0Measure?.() === true ? phase0Reported : null, (phase0Measure) => summarizeAgentMigrationTransfer({
       includedFileCount: totals.entries,
       includedBytes: totals.bytes,
       memoryMdPresent: totals.memoryMdPresent,
@@ -479,7 +746,10 @@ export async function streamAgentMigrationResumableBundle(
       ...(input.reportIgnoreLinesNotApplied?.() === true
         ? { ignoreLinesNotApplied: listing.ignoreLinesNotApplied }
         : {}),
-    }),
+      ...(input.reportIncludedLargest?.() === true ? { includedLargest } : {}),
+      ...(phase0Measure ? { phase0Measure } : {}),
+      ...(precopy ? { precopy } : {}),
+    })),
   });
   const { sha256: controlSha256, bytes: controlBytes } = validateAgentMigrationControlManifest(control);
   return {
@@ -489,7 +759,212 @@ export async function streamAgentMigrationResumableBundle(
     resizedEntries,
     resizedEntryCount,
     ignoreLinesNotApplied: listing.ignoreLinesNotApplied,
+    includedLargest,
+    ...(phase0Reported ? { phase0Measure: phase0Reported } : {}),
   };
+}
+
+/**
+ * Two-pass move, a retransmit round (§00.6 (1), PLAN-twopass PR 5): a bundle
+ * of exactly these workspace paths (from the final manifest, in its order),
+ * read now, sealed like pass 2 when `encryption` is set. A path that is gone
+ * or not a file or symlink any more is left out (the target still finds it
+ * mismatched and the move fails before the flip), and so is one under a
+ * parent that is no longer a real directory inside the workspace (a symlink
+ * swapped in after the stop): its bytes would come from outside the
+ * workspace (Archer, #17756 2). No walk, no ignore rules: the final manifest
+ * already applied them.
+ */
+export async function streamAgentMigrationPathListBundle(input: {
+  agentId: string;
+  migrationId: string;
+  migrationGeneration: string;
+  leaseId: string;
+  sourceMachineId: string;
+  targetMachineId: string;
+  workspacePath: string;
+  paths: readonly string[];
+  maxBytes: number;
+  chunkSizeBytes?: number;
+  encryption?: AgentMigrationBundleSealer;
+  signal?: AbortSignal;
+  uploadChunk(chunk: AgentMigrationControlChunk, bytes: Buffer): Promise<void>;
+}): Promise<{ control: AgentMigrationControlManifest; controlSha256: string; controlBytes: number; packedCount: number; unsafeParentCount: number }> {
+  assertPositiveSafeInteger(input.maxBytes, "MIGRATION_OBJECT_STORE_MAX_BYTES_INVALID");
+  const sealer = input.encryption ?? null;
+  const chunkSizeBytes = sealer?.chunkSizeBytes ?? input.chunkSizeBytes ?? AGENT_MIGRATION_DEFAULT_CHUNK_BYTES;
+  assertChunkSize(chunkSizeBytes);
+  assertIdentityFields(input);
+  const workspacePath = path.resolve(input.workspacePath);
+  const chunkWriter = new StreamedChunkWriter(sealer?.plaintextChunkBytes ?? chunkSizeBytes, STREAMED_UPLOAD_CONCURRENCY, input.uploadChunk, sealer);
+  const tarPack = pack();
+  const archiveWrite = pipeline(tarPack, createGzip({ level: 6 }), createByteLimit(input.maxBytes), chunkWriter);
+  const totals = { entries: 0, bytes: 0, maxEntryBytes: 0, memoryMdPresent: false, notesPresent: false };
+  let unsafeParentCount = 0;
+  const packing = (async () => {
+    for (const relativePath of input.paths) {
+      input.signal?.throwIfAborted();
+      if (isReservedMigrationPath(relativePath)) continue;
+      if (!await parentsAreRealDirectories(workspacePath, relativePath)) {
+        unsafeParentCount += 1;
+        continue;
+      }
+      const prepared = await prepareWorkspaceEntry(workspacePath, relativePath);
+      if (!prepared) continue;
+      const packed = await writePreparedWorkspaceEntry(tarPack, prepared);
+      if (!packed || packed === "unreadable") continue;
+      totals.entries += 1;
+      totals.bytes += packed.sizeBytes;
+      totals.maxEntryBytes = Math.max(totals.maxEntryBytes, packed.sizeBytes);
+      if (relativePath === "MEMORY.md") totals.memoryMdPresent = true;
+      if (isNotesPath(relativePath)) totals.notesPresent = true;
+    }
+    tarPack.finalize();
+  })();
+  packing.catch((error: unknown) => {
+    tarPack.destroy(error instanceof Error ? error : new Error(String(error)));
+  });
+  await Promise.all([archiveWrite, packing]);
+  const control = buildControlManifest(input, {
+    bundle: { totalBytes: chunkWriter.totalBytes, sha256: chunkWriter.bundleSha256(), chunkSizeBytes, chunks: chunkWriter.chunks },
+    ...(sealer ? { encryption: sealer.encryption } : {}),
+    archive: { entryCount: totals.entries, expandedBytes: totals.bytes, maxEntryBytes: totals.maxEntryBytes },
+    transferSummary: summarizeAgentMigrationTransfer({
+      includedFileCount: totals.entries,
+      includedBytes: totals.bytes,
+      memoryMdPresent: totals.memoryMdPresent,
+      notesPresent: totals.notesPresent,
+      excludedRegenerable: [],
+      excludedIgnored: [],
+    }),
+  });
+  const { sha256: controlSha256, bytes: controlBytes } = validateAgentMigrationControlManifest(control);
+  return { control, controlSha256, controlBytes, packedCount: totals.entries, unsafeParentCount };
+}
+
+/**
+ * Whether every parent of `relativePath` under `workspacePath` is a real
+ * directory (lstat, never followed), as the walk only ever descends into
+ * those. An unsafe path is false, not thrown.
+ */
+async function parentsAreRealDirectories(workspacePath: string, relativePath: string): Promise<boolean> {
+  let segments: string[];
+  try {
+    segments = normalizeAgentMigrationArchiveRelativePath(relativePath).split("/");
+  } catch {
+    return false;
+  }
+  let current = workspacePath;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    current = path.join(current, segments[index]!);
+    const info = await lstat(current).catch(() => null);
+    if (!info?.isDirectory()) return false;
+  }
+  return true;
+}
+
+/**
+ * The summary with the Phase 0 measures, or without them should they not
+ * validate: a measure never fails the move.
+ */
+function summarizeWithPhase0Measure(
+  phase0Measure: AgentMigrationPhase0Measures | null,
+  summarize: (phase0Measure: AgentMigrationPhase0Measures | null) => AgentMigrationTransferSummary,
+): AgentMigrationTransferSummary {
+  if (!phase0Measure) return summarize(null);
+  try {
+    return summarize(phase0Measure);
+  } catch {
+    return summarize(null);
+  }
+}
+
+/** Phase 0 state for one packing run (startPhase0Packing). */
+interface Phase0Packing {
+  /** Null when there is no listing to compare against: no change measure. */
+  changes: AgentMigrationChangeComparer | null;
+  hashes: AgentMigrationHashMeter;
+  classes: AgentMigrationMovedClassTally;
+  /** Packing failed: stop sizing, close the listing. */
+  abandon(): Promise<void>;
+  /** After packing: the measures, the regenerable sizing given the grace. */
+  finish(): Promise<{
+    changeMeasure: AgentMigrationTransferSummary["changeMeasure"] | null;
+    hashMeasure: NonNullable<AgentMigrationTransferSummary["hashMeasure"]>;
+    classBytes(input: {
+      includedFileCount: number;
+      includedBytes: number;
+      ignored: { fileCount: number; bytes: number; complete: boolean };
+    }): NonNullable<AgentMigrationTransferSummary["classBytes"]>;
+  }>;
+}
+
+async function startPhase0Packing(
+  start: AgentMigrationPhase0MeasureStart,
+  workspacePath: string,
+  excludedRegenerable: readonly { path: string }[],
+): Promise<Phase0Packing> {
+  const changes = start.changeListing
+    ? await AgentMigrationChangeComparer.open({ ...start.changeListing, packStartedAtMs: Date.now() })
+    : null;
+  // Sized since the size check, before the stop; else from this listing, beside packing.
+  const regenerable = start.regenerable ?? (() => {
+    const stop = new AbortController();
+    return { stop, measurement: startMeasuringAgentMigrationRegenerableEntries(workspacePath, excludedRegenerable, stop.signal) };
+  })();
+  const hashes = new AgentMigrationHashMeter();
+  const classes = new AgentMigrationMovedClassTally();
+  return {
+    changes,
+    hashes,
+    classes,
+    async abandon() {
+      regenerable.stop.abort();
+      await changes?.close();
+    },
+    async finish() {
+      // No wait for the regenerable sizing: what is counted when packing ends
+      // is taken (`partial` if not done), so it never adds to the downtime.
+      regenerable.stop.abort();
+      const sized = regenerable.measurement.snapshot();
+      // Called as packing ends (after the ignored sizing's grace, unchanged);
+      // its own duration is reported as `changeMeasure.finishMs`.
+      const changeMeasure = changes ? await changes.finish() : null;
+      const regenerableTotals = sized.entries.reduce(
+        (sum, entry) => ({ fileCount: sum.fileCount + entry.fileCount, bytes: sum.bytes + entry.sizeBytes, complete: sum.complete }),
+        { fileCount: 0, bytes: 0, complete: sized.complete },
+      );
+      return {
+        changeMeasure,
+        hashMeasure: hashes.summarize(),
+        classBytes: (input) => classes.summarize({ ...input, regenerable: regenerableTotals }),
+      };
+    },
+  };
+}
+
+/**
+ * Sizes the regenerable directories a listing passed over (lstat only, as
+ * the ignored paths are sized), for `classBytes.regenerable`. Nothing under
+ * them is read or moved.
+ */
+export function startMeasuringAgentMigrationRegenerableEntries(
+  workspacePath: string,
+  excludedRegenerable: readonly { path: string }[],
+  signal: AbortSignal,
+): AgentMigrationIgnoredMeasurement {
+  return startMeasuringAgentMigrationIgnoredEntries({
+    workspacePath,
+    excludedIgnored: excludedRegenerable.map((entry) => ({ path: entry.path, reason: "raftmigrateignore", fileCount: 0, sizeBytes: 0 })),
+    signal,
+  });
+}
+
+/** Filled by prepareWorkspaceEntry with the entry's lstat, for the Phase 0 comparison in walk order. */
+interface PreparedEntryStat {
+  value?: Stats;
+  /** Asked for with `bigint`: the nanosecond lstat (pass-1 manifest), the link target, when it was taken. */
+  bigint?: { stat: BigIntStats; linkTarget?: string; atMs: number };
 }
 
 /**
@@ -528,13 +1003,30 @@ type PreparedWorkspaceEntry =
 async function prepareWorkspaceEntry(
   workspacePath: string,
   relativePath: string,
+  statOut?: PreparedEntryStat,
+  bigint = false,
 ): Promise<PreparedWorkspaceEntry | null> {
   const archiveRelativePath = normalizeAgentMigrationArchiveRelativePath(relativePath);
   const name = `${ARCHIVE_WORKSPACE_PREFIX}${archiveRelativePath}`;
   const sourcePath = path.join(workspacePath, ...archiveRelativePath.split("/"));
-  let entryStat;
+  let entryStat: { mode: number; mtimeMs: number; size: number; isSymbolicLink(): boolean; isFile(): boolean };
   try {
-    entryStat = await lstat(sourcePath);
+    if (bigint) {
+      const atMs = Date.now();
+      const exact = await lstat(sourcePath, { bigint: true });
+      if (statOut) statOut.bigint = { stat: exact, atMs };
+      entryStat = {
+        mode: Number(exact.mode),
+        mtimeMs: Number(exact.mtimeMs),
+        size: Number(exact.size),
+        isSymbolicLink: () => exact.isSymbolicLink(),
+        isFile: () => exact.isFile(),
+      };
+    } else {
+      const plain = await lstat(sourcePath);
+      if (statOut) statOut.value = plain;
+      entryStat = plain;
+    }
   } catch {
     return null;
   }
@@ -547,6 +1039,7 @@ async function prepareWorkspaceEntry(
     } catch {
       return null;
     }
+    if (statOut?.bigint) statOut.bigint.linkTarget = linkname;
     return { kind: "buffered", header: { name, type: "symlink", size: 0, mode, mtime, linkname }, bytes: Buffer.alloc(0), resized: false };
   }
   if (!entryStat.isFile()) return null;
@@ -561,25 +1054,74 @@ async function prepareWorkspaceEntry(
 async function writePreparedWorkspaceEntry(
   tarPack: Pack,
   prepared: PreparedWorkspaceEntry,
-): Promise<{ sizeBytes: number; resized: boolean } | "unreadable" | null> {
+  hashes?: AgentMigrationHashMeter,
+  /** Two-pass move: return the sha256 of a file's packed bytes (`sha256`). */
+  contentHash = false,
+): Promise<{ sizeBytes: number; resized: boolean; sha256?: string } | "unreadable" | null> {
   if (prepared.kind === "unreadable") return "unreadable";
   if (prepared.kind === "buffered") {
+    // Phase 0: the bytes packed, hashed from the same buffer (no second read).
+    if (hashes && prepared.header.type === "file") hashes.hashBuffer(prepared.bytes);
     await writeBufferedEntry(tarPack, prepared.header, prepared.bytes);
-    return { sizeBytes: prepared.bytes.byteLength, resized: prepared.resized };
+    return {
+      sizeBytes: prepared.bytes.byteLength,
+      resized: prepared.resized,
+      ...(contentHash && prepared.header.type === "file" ? { sha256: sha256Buffer(prepared.bytes) } : {}),
+    };
   }
   // Open before the tar entry exists, so a file that vanished is skipped like a small one.
   const handle = await openIfPresent(prepared.sourcePath);
   if (!handle || handle === "unreadable") return handle;
   try {
+    const fileHash = hashes?.start();
+    const packedHash = contentHash ? createHash("sha256") : null;
     const { readBytes, sizeAfterRead } = await pipeFileExactly(
       handle,
       prepared.sizeBytes,
       tarPack.entry(prepared.header),
+      fileHash || packedHash
+        ? (chunk) => {
+          fileHash?.update(chunk);
+          packedHash?.update(chunk);
+        }
+        : undefined,
     );
+    fileHash?.end();
     return {
       sizeBytes: prepared.sizeBytes,
       resized: readBytes !== prepared.sizeBytes || sizeAfterRead !== prepared.sizeBytes,
+      ...(packedHash ? { sha256: packedHash.digest("hex") } : {}),
     };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Two-pass move, pass 2: the sha256 a file would pack to now, without packing
+ * it (exactly `sizeBytes`, zero-padded or cut as pipeFileExactly packs it).
+ * Null when it vanished, "unreadable" when no permission lets us open it.
+ */
+async function hashFileExactly(sourcePath: string, sizeBytes: number): Promise<{ sha256: string; resized: boolean } | "unreadable" | null> {
+  const handle = await openIfPresent(sourcePath);
+  if (!handle || handle === "unreadable") return handle;
+  try {
+    const hash = createHash("sha256");
+    let readBytes = 0;
+    if (sizeBytes > 0) {
+      for await (const value of handle.createReadStream({ start: 0, end: sizeBytes - 1, autoClose: false })) {
+        const chunk = value as Buffer;
+        readBytes += chunk.byteLength;
+        hash.update(chunk);
+      }
+    }
+    for (let missing = sizeBytes - readBytes; missing > 0;) {
+      const padding = Math.min(missing, 64 * 1024);
+      hash.update(Buffer.alloc(padding));
+      missing -= padding;
+    }
+    const sizeAfterRead = (await handle.stat()).size;
+    return { sha256: hash.digest("hex"), resized: readBytes !== sizeBytes || sizeAfterRead !== sizeBytes };
   } finally {
     await handle.close();
   }
@@ -635,6 +1177,8 @@ export async function pipeFileExactly(
   handle: FileHandle,
   sizeBytes: number,
   destination: Writable,
+  /** Sees every chunk written, padding included, in order (Phase 0 hashing). */
+  onChunk?: (chunk: Buffer) => void,
 ): Promise<{ readBytes: number; sizeAfterRead: number }> {
   let readBytes = 0;
   const exactBytes = async function* (): AsyncGenerator<Buffer> {
@@ -642,12 +1186,15 @@ export async function pipeFileExactly(
       for await (const value of handle.createReadStream({ start: 0, end: sizeBytes - 1, autoClose: false })) {
         const chunk = value as Buffer;
         readBytes += chunk.byteLength;
+        onChunk?.(chunk);
         yield chunk;
       }
     }
     for (let missing = sizeBytes - readBytes; missing > 0;) {
       const padding = Math.min(missing, 64 * 1024);
-      yield Buffer.alloc(padding);
+      const zeros = Buffer.alloc(padding);
+      onChunk?.(zeros);
+      yield zeros;
       missing -= padding;
     }
   };
@@ -659,8 +1206,14 @@ export async function pipeFileExactly(
  * Cuts the compressed stream into fixed-size chunks, hashes each, and uploads
  * up to `concurrency` at a time; writing waits for a free slot, so packing
  * never runs more than that far ahead of the upload.
+ *
+ * With a sealer each chunk is encrypted first, and what is hashed, counted and
+ * uploaded is the ciphertext. A full chunk is then held back until more output
+ * arrives (not the last: sealed final=0) or the stream ends (the last: final=1),
+ * so the last chunk is always marked even when the bundle is an exact multiple
+ * of the chunk size. Costs one more chunk of memory.
  */
-class StreamedChunkWriter extends Writable {
+export class StreamedChunkWriter extends Writable {
   readonly chunks: AgentMigrationControlChunk[] = [];
   totalBytes = 0;
   private readonly wholeHash = createHash("sha256");
@@ -673,6 +1226,7 @@ class StreamedChunkWriter extends Writable {
     private readonly chunkSizeBytes: number,
     private readonly concurrency: number,
     private readonly upload: (chunk: AgentMigrationControlChunk, bytes: Buffer) => Promise<void>,
+    private readonly sealer: AgentMigrationBundleSealer | null = null,
   ) {
     super();
   }
@@ -690,28 +1244,37 @@ class StreamedChunkWriter extends Writable {
   }
 
   private async accept(data: Buffer): Promise<void> {
-    this.wholeHash.update(data);
     let rest = data;
     while (rest.byteLength > 0) {
+      // A held-back full chunk is not the last: more output came.
+      if (this.pendingBytes === this.chunkSizeBytes) await this.seal(false);
       const piece = rest.subarray(0, this.chunkSizeBytes - this.pendingBytes);
       this.pending.push(piece);
       this.pendingBytes += piece.byteLength;
       rest = rest.subarray(piece.byteLength);
-      if (this.pendingBytes === this.chunkSizeBytes) await this.seal();
+      if (!this.sealer && this.pendingBytes === this.chunkSizeBytes) await this.seal(false);
     }
   }
 
   private async finish(): Promise<void> {
-    if (this.pendingBytes > 0) await this.seal();
+    if (this.pendingBytes > 0) await this.seal(true);
     if (this.chunks.length === 0) throw new Error("MIGRATION_OBJECT_STORE_BUNDLE_EMPTY");
     await Promise.all(this.inFlight);
     this.throwIfFailed();
   }
 
-  private async seal(): Promise<void> {
-    const bytes = Buffer.concat(this.pending, this.pendingBytes);
+  private async seal(final: boolean): Promise<void> {
+    const plaintext = Buffer.concat(this.pending, this.pendingBytes);
     this.pending = [];
     this.pendingBytes = 0;
+    let bytes: Buffer = plaintext;
+    if (this.sealer) {
+      if (this.chunks.length >= AGENT_MIGRATION_MAX_CHUNKS) throw new Error("MIGRATION_CONTROL_CHUNK_COUNT_LIMIT_EXCEEDED");
+      bytes = this.sealer.sealChunk(this.chunks.length, plaintext, final);
+      plaintext.fill(0);
+    }
+    // In order, sealed bytes: the bundle digest describes what is stored.
+    this.wholeHash.update(bytes);
     const chunk: AgentMigrationControlChunk = {
       index: this.chunks.length,
       offsetBytes: this.totalBytes,
@@ -756,10 +1319,13 @@ function buildControlManifest(
   },
   input: {
     bundle: { totalBytes: number; sha256: string; chunkSizeBytes: number; chunks: AgentMigrationControlChunk[] };
+    encryption?: AgentMigrationControlManifest["encryption"];
+    precopy?: AgentMigrationControlManifest["precopy"];
     archive: { entryCount: number; expandedBytes: number; maxEntryBytes: number };
     transferSummary: AgentMigrationControlManifest["transferSummary"];
   },
 ): AgentMigrationControlManifest {
+  const encryption = input.encryption;
   return {
     schemaVersion: AGENT_MIGRATION_CONTROL_SCHEMA_VERSION,
     protocol: AGENT_MIGRATION_RESUMABLE_PROTOCOL,
@@ -771,9 +1337,9 @@ function buildControlManifest(
       sourceMachineId: identity.sourceMachineId,
       targetMachineId: identity.targetMachineId,
     },
-    capability: { required: [AGENT_MIGRATION_CAPABILITY] },
+    capability: { required: agentMigrationControlRequiredCapabilities({ encrypted: encryption !== undefined, precopy: input.precopy !== undefined }) },
     bundle: {
-      contentType: AGENT_MIGRATION_BUNDLE_CONTENT_TYPE,
+      contentType: encryption ? AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE : AGENT_MIGRATION_BUNDLE_CONTENT_TYPE,
       ...input.bundle,
     },
     archive: {
@@ -789,7 +1355,25 @@ function buildControlManifest(
       requireAllChunkDigests: true,
       existingWorkspace: "idle-or-same-commit",
     },
+    ...(encryption ? { encryption } : {}),
+    ...(input.precopy ? { precopy: input.precopy } : {}),
   };
+}
+
+/**
+ * A control's `capability.required`, in this order: migration/v3; the
+ * encryption capability when sealed; target-precopy when it is a two-pass
+ * delta (`precopy`). Every released daemon refuses a list it does not know
+ * (length and contents) before extracting, so a target downgraded after it
+ * staged pass 1 refuses a delta instead of placing it as the whole workspace
+ * (Tenny, #17756).
+ */
+export function agentMigrationControlRequiredCapabilities(input: { encrypted: boolean; precopy: boolean }): AgentMigrationControlManifest["capability"]["required"] {
+  return [
+    AGENT_MIGRATION_CAPABILITY,
+    ...(input.encrypted ? [AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY] : []),
+    ...(input.precopy ? [AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY] : []),
+  ] as unknown as AgentMigrationControlManifest["capability"]["required"];
 }
 
 export function validateAgentMigrationControlManifest(control: AgentMigrationControlManifest): {
@@ -812,16 +1396,31 @@ export function validateAgentMigrationControlManifest(control: AgentMigrationCon
     throw new AgentMigrationControlManifestError("MIGRATION_CONTROL_MANIFEST_SCHEMA_UNSUPPORTED");
   }
   assertIdentityFields(control.identity);
-  if (
-    control.capability.required.length !== 1
-    || control.capability.required[0] !== AGENT_MIGRATION_CAPABILITY
-  ) {
+  // Exactly agentMigrationControlRequiredCapabilities: migration/v3, then the
+  // encryption capability with an `encryption` block, then target-precopy with
+  // a `precopy` block. An older daemon accepts fewer, so it refuses here.
+  const encrypted = control.encryption !== undefined;
+  const required = control.capability.required as readonly unknown[];
+  const expected = agentMigrationControlRequiredCapabilities({ encrypted, precopy: control.precopy !== undefined });
+  if (required.length !== expected.length || expected.some((capability: string, index: number) => required[index] !== capability)) {
     throw new AgentMigrationControlManifestError("MIGRATION_CONTROL_CAPABILITY_UNSUPPORTED");
+  }
+  if (encrypted) {
+    try {
+      parseAgentMigrationBundleEncryption(control.encryption);
+    } catch (error) {
+      if (error instanceof AgentMigrationBundleEncryptionInvalidError) throw new AgentMigrationControlManifestError(error.message);
+      throw error;
+    }
+    // The sealed chunk bound is fixed: 8 MiB of ciphertext, 8 MiB - 16 of plaintext.
+    if (control.bundle.chunkSizeBytes !== AGENT_MIGRATION_DEFAULT_CHUNK_BYTES) {
+      throw new AgentMigrationControlManifestError("MIGRATION_CONTROL_CHUNK_SIZE_INVALID");
+    }
   }
   assertPositiveSafeInteger(control.bundle.totalBytes, "MIGRATION_CONTROL_TOTAL_BYTES_INVALID");
   assertChunkSize(control.bundle.chunkSizeBytes);
   if (
-    control.bundle.contentType !== AGENT_MIGRATION_BUNDLE_CONTENT_TYPE
+    control.bundle.contentType !== (encrypted ? AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE : AGENT_MIGRATION_BUNDLE_CONTENT_TYPE)
     || !CONTROL_DIGEST_PATTERN.test(control.bundle.sha256)
   ) {
     throw new AgentMigrationControlManifestError("MIGRATION_CONTROL_BUNDLE_DIGEST_INVALID");
@@ -839,7 +1438,7 @@ export function validateAgentMigrationControlManifest(control: AgentMigrationCon
       chunk.index !== index
       || chunk.offsetBytes !== expectedOffset
       || !Number.isSafeInteger(chunk.sizeBytes)
-      || chunk.sizeBytes <= 0
+      || chunk.sizeBytes <= (encrypted ? AGENT_MIGRATION_BUNDLE_AEAD_TAG_BYTES : 0)
       || chunk.sizeBytes > control.bundle.chunkSizeBytes
       || !CONTROL_DIGEST_PATTERN.test(chunk.sha256)
     ) {
@@ -1012,6 +1611,9 @@ export async function stageAndCommitAgentMigrationResumableBundle(
   if (controlSha256 !== validated.sha256) {
     throw new AgentMigrationControlManifestError("MIGRATION_CONTROL_DIGEST_MISMATCH");
   }
+  if (input.control.encryption !== undefined && !input.bundleOpener) {
+    throw new Error("MIGRATION_BUNDLE_DECRYPT_REQUIRED");
+  }
   const residue = await classifyAgentMigrationTargetResidue({
     control: input.control,
     controlSha256,
@@ -1052,6 +1654,7 @@ export async function stageAndCommitAgentMigrationResumableBundle(
       control: input.control,
       chunksDirectory: input.chunksDirectory,
       stagingWorkspacePath,
+      bundleOpener: input.bundleOpener,
     });
     return { stagingWorkspacePath, extraction };
   });
@@ -1066,6 +1669,24 @@ export async function stageAndCommitAgentMigrationResumableBundle(
   }));
 }
 
+/**
+ * Two-pass move (§C4 step 6): the merged and checked precopy staging is
+ * committed as a single pass's staging is (marker, one rename), the marker
+ * naming the pass-1 control too. The caller checked the residue first.
+ */
+export async function commitAgentMigrationStagedWorkspace(input: {
+  control: AgentMigrationControlManifest;
+  controlSha256: string;
+  now?: Date;
+  stagingWorkspacePath: string;
+  finalWorkspacePath: string;
+  extraction: { entries: number; bytes: number };
+  precopyControlSha256: string;
+  renameWorkspace?: (sourcePath: string, targetPath: string) => Promise<void>;
+}): Promise<StageAgentMigrationResumableBundleResult> {
+  return await commitStagedWorkspace({ ...input, renameWorkspace: input.renameWorkspace ?? rename });
+}
+
 async function commitStagedWorkspace(input: {
   control: AgentMigrationControlManifest;
   controlSha256: string;
@@ -1073,6 +1694,7 @@ async function commitStagedWorkspace(input: {
   stagingWorkspacePath: string;
   finalWorkspacePath: string;
   extraction: { entries: number; bytes: number };
+  precopyControlSha256?: string;
   renameWorkspace: (sourcePath: string, targetPath: string) => Promise<void>;
 }): Promise<StageAgentMigrationResumableBundleResult> {
   const { controlSha256, stagingWorkspacePath, finalWorkspacePath, extraction } = input;
@@ -1082,6 +1704,7 @@ async function commitStagedWorkspace(input: {
     controlSha256,
     bundleSha256: input.control.bundle.sha256,
     committedAt: (input.now ?? currentDate()).toISOString(),
+    ...(input.precopyControlSha256 ? { precopyControlSha256: input.precopyControlSha256 } : {}),
   };
   const markerPath = path.join(stagingWorkspacePath, ...AGENT_MIGRATION_COMMIT_MARKER_PATH.split("/"));
   await mkdir(path.dirname(markerPath), { recursive: true });
@@ -1116,19 +1739,69 @@ async function commitStagedWorkspace(input: {
   };
 }
 
+/** One workspace entry as the target wrote it (two-pass move, pass 1's received manifest). */
+export type AgentMigrationExtractedEntry =
+  | { type: "file"; relativePath: string; sizeBytes: number; mode: number; sha256: string }
+  | { type: "symlink"; relativePath: string; linkTarget: string };
+
+/**
+ * Two-pass move, target (#wg-agent-migration:#32 §C4, PLAN-twopass PR 4):
+ * extracts a verified (and, when encrypted, opened) bundle into
+ * `workspacePath`, an empty directory the caller owns, exactly as the
+ * placement's unpack step does, without the commit: no marker, no rename.
+ * `onEntry` gets each file with the sha256 of the bytes written (and each
+ * symlink), in archive order; the directory-modes metadata is applied, not
+ * reported.
+ */
+export async function extractAgentMigrationBundleInto(input: {
+  control: AgentMigrationControlManifest;
+  chunksDirectory: string;
+  workspacePath: string;
+  bundleOpener?: AgentMigrationBundleOpener;
+  onEntry: (entry: AgentMigrationExtractedEntry) => Promise<void> | void;
+  /**
+   * Two-pass merge: the directory list is handed here (this migration's, or
+   * null when absent) instead of being applied to `workspacePath`; the merge
+   * applies it to the staging it merges into.
+   */
+  onDirectoryModes?: (directories: AgentMigrationDirectoryMode[] | null) => void;
+}): Promise<{ entries: number; bytes: number }> {
+  validateAgentMigrationControlManifest(input.control);
+  if (input.control.encryption !== undefined && !input.bundleOpener) {
+    throw new Error("MIGRATION_BUNDLE_DECRYPT_REQUIRED");
+  }
+  const missing = await missingAgentMigrationChunks({ control: input.control, chunksDirectory: input.chunksDirectory });
+  if (missing.length > 0) throw new Error(`MIGRATION_CHUNKS_MISSING:${missing.join(",")}`);
+  return await extractVerifiedArchive({
+    control: input.control,
+    chunksDirectory: input.chunksDirectory,
+    stagingWorkspacePath: input.workspacePath,
+    bundleOpener: input.bundleOpener,
+    onExtracted: input.onEntry,
+    ...(input.onDirectoryModes ? { onDirectoryModes: input.onDirectoryModes } : {}),
+  });
+}
+
 async function extractVerifiedArchive(input: {
   control: AgentMigrationControlManifest;
   chunksDirectory: string;
   stagingWorkspacePath: string;
+  bundleOpener?: AgentMigrationBundleOpener;
+  /** Each file (with the sha256 of what was written) and symlink, once on disk. */
+  onExtracted?: (entry: AgentMigrationExtractedEntry) => Promise<void> | void;
+  /** Set: the directory list goes here, not onto `stagingWorkspacePath`. */
+  onDirectoryModes?: (directories: AgentMigrationDirectoryMode[] | null) => void;
 }): Promise<{ entries: number; bytes: number }> {
   const chunksDirectory = path.resolve(input.chunksDirectory);
   let directoryModes: Buffer | null = null;
+  const openChunkFile = (chunk: AgentMigrationControlChunk) => createReadStream(path.join(chunksDirectory, `${chunk.index}.chunk`));
   const extracted = await readAgentMigrationBundle({
     control: input.control,
-    chunks: readVerifiedAgentMigrationChunks(
-      input.control,
-      (chunk) => createReadStream(path.join(chunksDirectory, `${chunk.index}.chunk`)),
-    ),
+    // Encrypted: each whole chunk is checked and authenticated before any of
+    // its plaintext reaches gunzip and tar.
+    chunks: input.control.encryption !== undefined && input.bundleOpener
+      ? readDecryptedAgentMigrationChunks(input.control, input.bundleOpener, openChunkFile)
+      : readVerifiedAgentMigrationChunks(input.control, openChunkFile),
     onEntry: async (entry) => {
       if (entry.type === "file" && entry.relativePath === AGENT_MIGRATION_DIRECTORY_MODES_PATH) {
         // Kept out of the workspace; applied once every file is in place.
@@ -1142,13 +1815,37 @@ async function extractVerifiedArchive(input: {
       await mkdir(path.dirname(targetPath), { recursive: true });
       if (entry.type === "symlink") {
         await symlink(entry.linkTarget, targetPath);
+        await input.onExtracted?.({ type: "symlink", relativePath: entry.relativePath, linkTarget: entry.linkTarget });
         return;
       }
-      await pipeline(entry.stream, createWriteStream(targetPath, { flags: "wx", mode: entry.mode }));
+      if (!input.onExtracted) {
+        await pipeline(entry.stream, createWriteStream(targetPath, { flags: "wx", mode: entry.mode }));
+        await chmod(targetPath, entry.mode);
+        return;
+      }
+      const hash = createHash("sha256");
+      const hashing = new Transform({
+        transform(part: Buffer, _encoding, callback) {
+          hash.update(part);
+          callback(null, part);
+        },
+      });
+      await pipeline(entry.stream, hashing, createWriteStream(targetPath, { flags: "wx", mode: entry.mode }));
       await chmod(targetPath, entry.mode);
+      await input.onExtracted({
+        type: "file",
+        relativePath: entry.relativePath,
+        sizeBytes: entry.sizeBytes,
+        mode: entry.mode,
+        sha256: hash.digest("hex"),
+      });
     },
   });
-  if (directoryModes && process.platform !== "win32") {
+  if (input.onDirectoryModes) {
+    input.onDirectoryModes(directoryModes && process.platform !== "win32"
+      ? parseDirectoryModes(directoryModes, input.control.identity.migrationId)
+      : null);
+  } else if (directoryModes && process.platform !== "win32") {
     const directories = parseDirectoryModes(directoryModes, input.control.identity.migrationId);
     // Another migration's list (stale, carried by an older daemon): as if absent.
     if (directories) await restoreAgentMigrationDirectoryModes(input.stagingWorkspacePath, directories);
@@ -1247,7 +1944,10 @@ function isMigrationMetadataPath(relativePath: string): boolean {
 
 /** Paths a source never packs from its workspace: the migration writes its own. */
 function isReservedMigrationPath(relativePath: string): boolean {
-  return relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH || relativePath === AGENT_MIGRATION_DIRECTORY_MODES_PATH;
+  return relativePath === AGENT_MIGRATION_COMMIT_MARKER_PATH
+    || relativePath === AGENT_MIGRATION_DIRECTORY_MODES_PATH
+    || relativePath === AGENT_MIGRATION_PRECOPY_DELTA_PATH
+    || relativePath === AGENT_MIGRATION_PRECOPY_FINAL_MANIFEST_PATH;
 }
 
 function assertIdentityFields(input: {
@@ -1301,6 +2001,8 @@ interface AgentMigrationWorkspaceMeasure {
   bytes: number;
   bytesByTopLevelPath: Map<string, number>;
   countByTopLevelPath: Map<string, number>;
+  /** The regenerable directories the walk passed over. */
+  excludedRegenerable: AgentMigrationExcludedRegenerableEntry[];
 }
 
 /**
@@ -1317,6 +2019,8 @@ interface AgentMigrationWorkspaceMeasure {
 async function measureAgentMigrationWorkspace(
   workspacePath: string,
   signal?: AbortSignal,
+  /** Phase 0: each listed entry's lstat (null when it failed), in walk order. */
+  onStat?: (relativePath: string, entryStat: Stats | null) => Promise<void>,
 ): Promise<AgentMigrationWorkspaceMeasure> {
   const workspace = path.resolve(workspacePath);
   const measure: AgentMigrationWorkspaceMeasure = {
@@ -1324,8 +2028,9 @@ async function measureAgentMigrationWorkspace(
     bytes: 0,
     bytesByTopLevelPath: new Map(),
     countByTopLevelPath: new Map(),
+    excludedRegenerable: [],
   };
-  await listAgentMigrationWorkspace({
+  const listing = await listAgentMigrationWorkspace({
     workspacePath: workspace,
     measureIgnored: false,
     async onEntry(relativePath) {
@@ -1335,11 +2040,13 @@ async function measureAgentMigrationWorkspace(
       measure.entries += 1;
       measure.countByTopLevelPath.set(topLevelPath, (measure.countByTopLevelPath.get(topLevelPath) ?? 0) + 1);
       const entryStat = await lstat(path.join(workspace, relativePath)).catch(() => null);
+      await onStat?.(relativePath, entryStat);
       if (!entryStat?.isFile()) return;
       measure.bytes += entryStat.size;
       measure.bytesByTopLevelPath.set(topLevelPath, (measure.bytesByTopLevelPath.get(topLevelPath) ?? 0) + entryStat.size);
     },
   });
+  measure.excludedRegenerable = listing.excludedRegenerable;
   return measure;
 }
 
@@ -1370,34 +2077,102 @@ export async function assertAgentMigrationWorkspaceMayFit(input: {
   /** Test seam; defaults to MAX_AGENT_MIGRATION_TRANSFER_BYTES. */
   maxExpandedBytes?: number;
   signal?: AbortSignal;
-}): Promise<{ entries: number; bytes: number } | null> {
+  /**
+   * Phase 0 (#wg-agent-migration:#32): write the walk's listing here
+   * (AgentMigrationChangeListingWriter, outside the workspace) and start
+   * sizing the regenerable directories; both are handed back as
+   * `phase0Measure` for the packing. Any failure of either only drops it.
+   */
+  phase0ChangeListingPath?: string;
+  /** Test seam; defaults to AGENT_MIGRATION_PHASE0_PRESTOP_MAX_MS. */
+  phase0MaxMs?: number;
+}): Promise<{ entries: number; bytes: number; phase0Measure?: AgentMigrationPhase0MeasureStart } | null> {
   const maxEntries = input.maxEntries ?? AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES;
   assertPositiveSafeInteger(maxEntries, "MIGRATION_OBJECT_STORE_MAX_ENTRIES_INVALID");
   const maxExpandedBytes = input.maxExpandedBytes ?? MAX_AGENT_MIGRATION_TRANSFER_BYTES;
   assertPositiveSafeInteger(maxExpandedBytes, "MIGRATION_OBJECT_STORE_MAX_BYTES_INVALID");
+  let listingWriter: AgentMigrationChangeListingWriter | null = input.phase0ChangeListingPath
+    ? await AgentMigrationChangeListingWriter.create(input.phase0ChangeListingPath).catch(() => null)
+    : null;
+  const phase0MaxMs = input.phase0MaxMs ?? AGENT_MIGRATION_PHASE0_PRESTOP_MAX_MS;
+  const listingStartedMs = Date.now();
+  let listedEntries = 0;
+  let listedBytes = 0;
+  const dropListing = async () => {
+    const dropped = listingWriter;
+    listingWriter = null;
+    await dropped?.discard();
+  };
+  const writeListing = listingWriter
+    ? async (relativePath: string, entryStat: Stats | null) => {
+      if (!listingWriter) return;
+      listedEntries += 1;
+      if (entryStat?.isFile()) listedBytes += entryStat.size;
+      // Past the wall-clock cap: no change measure (the walk itself goes on as
+      // before). Past what the size check refuses: the move fails anyway, so
+      // an oversized workspace does not write a huge listing first.
+      if (
+        Date.now() - listingStartedMs >= phase0MaxMs
+        || listedEntries > maxEntries * (1 + AGENT_MIGRATION_EARLY_TOO_LARGE_MARGIN)
+        || listedBytes > maxExpandedBytes * (1 + AGENT_MIGRATION_EARLY_TOO_LARGE_MARGIN)
+      ) {
+        await dropListing();
+        return;
+      }
+      try {
+        await listingWriter.add(relativePath, entryStat);
+      } catch {
+        await dropListing();
+      }
+    }
+    : undefined;
   let measure: AgentMigrationWorkspaceMeasure;
   try {
-    measure = await measureAgentMigrationWorkspace(input.workspacePath, input.signal);
+    measure = await measureAgentMigrationWorkspace(input.workspacePath, input.signal, writeListing);
   } catch {
+    await listingWriter?.discard();
     input.signal?.throwIfAborted();
     // Not a size answer (a missing workspace, an unreadable key path, EIO):
     // the move goes on as before, and packing meets it and fails as it did.
     return null;
   }
   const overMargin = (value: number, cap: number) => value > cap * (1 + AGENT_MIGRATION_EARLY_TOO_LARGE_MARGIN);
-  if (overMargin(measure.entries, maxEntries)) {
-    assertAgentMigrationObjectStoreEntryLimit([], maxEntries, {
-      entryCount: measure.entries,
-      countByTopLevelPath: measure.countByTopLevelPath,
+  try {
+    if (overMargin(measure.entries, maxEntries)) {
+      assertAgentMigrationObjectStoreEntryLimit([], maxEntries, {
+        entryCount: measure.entries,
+        countByTopLevelPath: measure.countByTopLevelPath,
+      });
+    }
+    if (overMargin(measure.bytes, maxExpandedBytes)) {
+      throw new Error(
+        `MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=${measure.bytes}:maxBytes=${maxExpandedBytes}`
+        + `:topEntries=${bundleTooLargeTopEntries(measure.bytesByTopLevelPath)}`,
+      );
+    }
+  } catch (error) {
+    await listingWriter?.discard();
+    throw error;
+  }
+  if (input.phase0ChangeListingPath === undefined) return { entries: measure.entries, bytes: measure.bytes };
+  let changeListing: AgentMigrationPhase0MeasureStart["changeListing"] = null;
+  if (listingWriter) {
+    const writer: AgentMigrationChangeListingWriter = listingWriter;
+    changeListing = await writer.finish().catch(async () => {
+      await writer.discard();
+      return null;
     });
   }
-  if (overMargin(measure.bytes, maxExpandedBytes)) {
-    throw new Error(
-      `MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=${measure.bytes}:maxBytes=${maxExpandedBytes}`
-      + `:topEntries=${bundleTooLargeTopEntries(measure.bytesByTopLevelPath)}`,
-    );
-  }
-  return { entries: measure.entries, bytes: measure.bytes };
+  // Sized while the agent still runs, for at most phase0MaxMs (then `partial`).
+  const stop = new AbortController();
+  const capTimer = setTimeout(() => stop.abort(), phase0MaxMs);
+  capTimer.unref?.();
+  stop.signal.addEventListener("abort", () => clearTimeout(capTimer), { once: true });
+  const regenerable = {
+    stop,
+    measurement: startMeasuringAgentMigrationRegenerableEntries(path.resolve(input.workspacePath), measure.excludedRegenerable, stop.signal),
+  };
+  return { entries: measure.entries, bytes: measure.bytes, phase0Measure: { changeListing, regenerable } };
 }
 
 /** Packing stops here, so `actualBytes` is where it stopped, not the full size. */
@@ -1416,11 +2191,16 @@ function createByteLimit(maxBytes: number): Transform {
 }
 
 function generationRoot(slockHome: string, control: AgentMigrationControlManifest): string {
+  return agentMigrationGenerationRootPath(slockHome, control.identity.migrationId, control.identity.migrationGeneration);
+}
+
+/** `<slockHome>/migrations/<migrationId>/<generation>`: one transport generation's local state. */
+export function agentMigrationGenerationRootPath(slockHome: string, migrationId: string, migrationGeneration: string): string {
   return path.join(
     path.resolve(slockHome),
     "migrations",
-    migrationStatePathSegment(control.identity.migrationId),
-    migrationStatePathSegment(control.identity.migrationGeneration),
+    migrationStatePathSegment(migrationId),
+    migrationStatePathSegment(migrationGeneration),
   );
 }
 

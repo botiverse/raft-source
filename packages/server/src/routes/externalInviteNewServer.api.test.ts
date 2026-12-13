@@ -6,7 +6,7 @@ import { getDb } from "../db/index";
 import { appSumoLicenseBindings, appSumoLicenses, channelConversionJobs, channelExternalInvites, channelHumans, channels, featureFlagRules, featureFlags, jointChannelServers, serverMembers, servers } from "../db/schema";
 import { parseAppSumoLicenseKey } from "../services/appSumoContracts";
 import { createChannel } from "../services/channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { startChannelToJointConversion } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { connectNewServerWithInvite, ExternalConnectError, NewServerNotConnectedError } from "../services/externalInviteConnectService";
 import { createServerAsOwner } from "../services/serverCreateService";
@@ -16,6 +16,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import { login, seedUser, sha256 } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { capturePaywallHits, captureRefusalSpans } from "../test/integration/paywallHits";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // An external invite's recipient creates a new server and connects it, P2a-5
 // (#wg-rbac:#16): created as POST /api/servers creates one, connected as a
@@ -108,8 +109,8 @@ async function channelTypeOf(id: string) {
 }
 
 async function convertToJoint(host: Host, channelId: string) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id });
-  assert.equal((await runChannelConversionJob(job.id)).status, "done");
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id, mode: "fenced" });
+  assert.equal((await runConversionJobToEnd(job.id)).status, "done");
 }
 
 /** The new server is an ordinary one the caller owns, created as POST /api/servers creates it. */
@@ -242,13 +243,13 @@ test("refusals the preflight sees create no server, and the invite stays pending
   // The same channel once its conversion committed: no job under way, the other connection still is.
   const [connecting] = await getDb().select().from(channelExternalInvites)
     .where(and(eq(channelExternalInvites.channelId, busy.id), eq(channelExternalInvites.status, "connecting")));
-  assert.equal((await runChannelConversionJob(connecting!.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(connecting!.connectConversionJobId!)).status, "done");
   assert.equal((await inviteRow(connecting!.id)).connectPhase, "connection");
   await refused("connect_in_progress (connection step)", invitee, busyInvite.token, 409, "connect_in_progress");
 
   // An admin's conversion of the channel under way, no invite connecting.
   const converting = await host.room();
-  await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: converting.id, createdByUserId: host.owner.id });
+  await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: converting.id, createdByUserId: host.owner.id, mode: "fenced" });
   await refused("conversion under way", invitee, (await seedInvite(host, converting.id, invitee.email)).token, 409, "connect_in_progress");
 
   // An archived channel.

@@ -57,6 +57,8 @@ export interface LegacyActivitySinkDeps {
   waitNotice?(agentId: string): AgentWaitNoticeDiagnostic | undefined;
   /** The session's reported live service tier (e.g. `default`, `priority`, `fast`), read on every frame. */
   serviceTier?(agentId: string): string | undefined;
+  /** The session's reported live applied reasoning effort (e.g. `medium`, `high`), read on every frame. */
+  appliedReasoningEffort?(agentId: string): string | undefined;
 }
 
 /** A new activity fact as the process manager produced it. */
@@ -141,7 +143,15 @@ export class LegacyActivitySink implements ActivitySink {
     const deliveryHold = this.deps.deliveryHold?.(input.agentId);
     const waitNotice = this.deps.waitNotice?.(input.agentId);
     const serviceTier = input.activityKind === "offline" ? undefined : this.deps.serviceTier?.(input.agentId);
-    const result = buildDaemonActivityMessage({ ...input, deliveryHold, ...(waitNotice ? { waitNotice } : {}), ...(serviceTier ? { serviceTier } : {}), daemonInstanceId: this.deps.daemonInstanceId() || undefined });
+    const appliedReasoningEffort = input.activityKind === "offline" ? undefined : this.deps.appliedReasoningEffort?.(input.agentId);
+    const result = buildDaemonActivityMessage({
+      ...input,
+      deliveryHold,
+      ...(waitNotice ? { waitNotice } : {}),
+      ...(serviceTier ? { serviceTier } : {}),
+      ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}),
+      daemonInstanceId: this.deps.daemonInstanceId() || undefined,
+    });
     if (result.ok) {
       if (deliveryHold) this.sentDeliveryHolds.set(input.agentId, deliveryHold);
       else this.sentDeliveryHolds.delete(input.agentId);

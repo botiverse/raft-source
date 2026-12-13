@@ -1,0 +1,85 @@
+{
+  "formatVersion": 1,
+  "id": "pull_rows_unavailable_waits_retry_after",
+  "rule": "sync_inbox_pull",
+  "title": "rows_unavailable with retryAfterMs: the first bootstrap waits for it, then the backoff goes on",
+  "why": "The server's retryAfterMs is a lower bound on the first try (slock#18683 sends one with the reset, as for held_too_long); the backoff steps after it are unchanged.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/services/syncInboxRows.ts (#triage:#801, slock#18683)"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [],
+      "inboxReset": {
+        "reason": "rows_unavailable"
+      },
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "snapshotFailed"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 2000,
+          "since": "c2"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "next": {
+        "request": "snapshot",
+        "afterMs": 5000,
+        "since": "c2"
+      }
+    }
+  }
+}

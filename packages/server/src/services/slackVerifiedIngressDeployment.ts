@@ -75,25 +75,14 @@ export async function applySlackVerifiedIngressDeployment(input: {
     if (!current || current.minimumWriterProtocol > SLACK_VERIFIED_INGRESS_PROTOCOL) throw new Error("Slack ingress rollout policy is unavailable");
     if (config.generation < current.configGeneration) return "older_config";
     if (config.generation === current.configGeneration) return current.configDigest === digest ? "unchanged" : "conflict";
-    // Protocol 2 is a separately reviewed, one-way operation after normal W4
-    // is already active; it may never be combined with first activation.
-    if (config.enabled && config.minimumWriterProtocol === 2 && current.minimumWriterProtocol < 2
-      && (current.minimumWriterProtocol !== SLACK_VERIFIED_INGRESS_BASE_PROTOCOL || !current.consumersEnabled)) {
-      throw new Error("Slack bot protocol elevation requires active protocol-1 ingress");
-    }
-    if (config.enabled && config.minimumWriterProtocol === 2 && current.minimumWriterProtocol < 2
-      && config.releaseRecord === current.releaseRecord) {
-      throw new Error("Slack bot protocol elevation requires a new verified release record");
-    }
-    // Protocol 3 is a distinct irreversible transition, not initial activation
-    // or a way to skip the protocol-2 observation period.
-    if (config.enabled && config.minimumWriterProtocol === 3 && current.minimumWriterProtocol < 3
-      && (current.minimumWriterProtocol !== 2 || !current.consumersEnabled)) {
-      throw new Error("Slack bot protocol 3 requires active protocol-2 ingress");
-    }
-    if (config.enabled && config.minimumWriterProtocol === 3 && current.minimumWriterProtocol < 3
-      && config.releaseRecord === current.releaseRecord) {
-      throw new Error("Slack bot protocol 3 requires a new verified release record");
+    if (config.enabled && (config.minimumWriterProtocol === 2 || config.minimumWriterProtocol === 3)
+      && config.minimumWriterProtocol > current.minimumWriterProtocol) {
+      if (current.minimumWriterProtocol < SLACK_VERIFIED_INGRESS_BASE_PROTOCOL || !current.consumersEnabled) {
+        throw new Error("Slack bot protocol elevation requires active protocol-1 ingress or later");
+      }
+      if (config.releaseRecord === current.releaseRecord) {
+        throw new Error("Slack bot protocol elevation requires a new verified release record");
+      }
     }
     await assertSlackIngressFenceInstalled(tx);
     if (config.enabled) {

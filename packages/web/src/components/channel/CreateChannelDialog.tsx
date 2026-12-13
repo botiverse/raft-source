@@ -3,7 +3,8 @@ import { useCallback, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useIntl } from "react-intl";
 import { formatNameValidationError } from "../../i18n/nameValidation";
-import { Hash, Lock } from "lucide-react";
+import { Hash } from "lucide-react";
+import { PrivateIcon } from "@botiverse/ricons";
 import { isAgentInMemberLists, useAgentStore } from "../../store/agentStore";
 import { useChannelStore } from "../../store/channelStore";
 import { useServerStore } from "../../store/serverStore";
@@ -44,6 +45,9 @@ import {
 import { MemberChoiceList, memberChoiceKey, useMemberChoiceSearch } from "./MemberChoiceList";
 import type { MemberChoice } from "./MemberChoiceList";
 import { ArchivedNameCollisionBanner } from "./ArchivedNameCollisionBanner";
+import { CreateChannelSidebarSectionField } from "./CreateChannelSidebarSectionField";
+import { NEW_CHANNEL_SIDEBAR_HOME, newChannelSidebarPlacementUpdate } from "./newChannelSidebarSection";
+import type { NewChannelSidebarSection } from "./newChannelSidebarSection";
 import { parseArchivedNameCollision } from "./archivedNameCollision";
 import type { ArchivedNameCollision } from "./archivedNameCollision";
 
@@ -93,6 +97,12 @@ interface PrefillProps {
   onSubmitError?: (err: unknown) => void;
   actionCardMessageId?: string;
   actionCardConfirmationVersion?: number;
+  /**
+   * The sidebar's entries (task #589): show "Place in sidebar", opened on this
+   * section, and put the new channel there once it is created. Left out
+   * elsewhere (action cards, the command menu): the channel goes home.
+   */
+  sidebarSection?: NewChannelSidebarSection;
 }
 
 export default function CreateChannelDialog({
@@ -109,6 +119,7 @@ export default function CreateChannelDialog({
   onSubmitError,
   actionCardMessageId,
   actionCardConfirmationVersion,
+  sidebarSection,
 }: {
   onClose: () => void;
 } & PrefillProps) {
@@ -118,6 +129,7 @@ export default function CreateChannelDialog({
   const [memberSearch, setMemberSearch] = useState("");
   const [visibility, setVisibility] = useState<Visibility>(prefilledVisibility ?? "public");
   const [step, setStep] = useState<Step>("details");
+  const [sidebarChoice, setSidebarChoice] = useState<NewChannelSidebarSection>(sidebarSection ?? NEW_CHANNEL_SIDEBAR_HOME);
   const [emailText, setEmailText] = useState("");
   // "Your servers" checked on step 2 (External only), carried into the review.
   const [externalServerIds, setExternalServerIds] = useState<string[]>([]);
@@ -158,8 +170,8 @@ export default function CreateChannelDialog({
   }, [nav, onClose]);
   const openExternalUpgrade = useCallback(() => {
     onClose();
-    openUpgradeDialog("external_channel_free_limit", { surface: "create_channel", externalContext: currentExternalSlotContext() });
-  }, [onClose]);
+    openUpgradeDialog("external_channel_free_limit", { surface: "create_channel", externalContext: currentExternalSlotContext(formatMessage) });
+  }, [formatMessage, onClose]);
   const { capabilities } = useServerPermissions();
   // Two steps for every visibility, External for owners and admins.
   // Each visibility is offered only to whoever may create it
@@ -287,6 +299,19 @@ export default function CreateChannelDialog({
     setStep("details");
   }, []);
 
+  // Put the channel just created where "Place in sidebar" said: one sidebar-order
+  // write against the order as it is now (the store rolls it back on failure).
+  const placeInSidebar = useCallback((channelId: string) => {
+    if (sidebarSection === undefined) return;
+    const { sidebarOrder, updateSidebarOrder } = useServerStore.getState();
+    const update = newChannelSidebarPlacementUpdate({
+      pinned: sidebarOrder.pinned ?? [],
+      sectionPlacements: sidebarOrder.sectionPlacements ?? [],
+      customSections: sidebarOrder.customSections ?? [],
+    }, channelId, sidebarChoice);
+    if (update) void updateSidebarOrder(update);
+  }, [sidebarChoice, sidebarSection]);
+
   const finish = useCallback((channel: { id: string; name: string }) => {
     onClose();
     if (!stayOnCreate) {
@@ -344,6 +369,7 @@ export default function CreateChannelDialog({
             actionCardConfirmationVersion,
           }
         );
+      if (!createdChannelForBridge) placeInSidebar(channel.id);
       try {
         await bridgeEditor.apply(channel.id);
       } catch {
@@ -411,6 +437,7 @@ export default function CreateChannelDialog({
         }
         createdExternalRef.current = channel;
         setCreatedExternal(channel);
+        placeInSidebar(channel.id);
         onCreated?.(channel);
       }
       return await sendInvitesAndConnectServers(channel.id, addresses, serverIds, false, connectMemberEmails);
@@ -420,7 +447,7 @@ export default function CreateChannelDialog({
     }
   }, [
     actionCardConfirmationVersion, actionCardMessageId, createChannel, description, handleCreateError, name,
-    onCreated, onSubmitStart, selectedAgentIds, chosenHumanIds,
+    onCreated, onSubmitStart, placeInSidebar, selectedAgentIds, chosenHumanIds,
   ]);
 
   const handleChangeCollidingName = useCallback(() => {
@@ -636,7 +663,7 @@ export default function CreateChannelDialog({
               )}
               {canCreatePrivate && (
                 <SegmentedControlItem value="private">
-                  <Lock size={16} aria-hidden="true" />
+                  <PrivateIcon width={16} height={16} aria-hidden="true" />
                   <SegmentedControlLabel>{formatMessage({ id: "channel.create.private" })}</SegmentedControlLabel>
                 </SegmentedControlItem>
               )}
@@ -658,6 +685,9 @@ export default function CreateChannelDialog({
               )}
             </SegmentedControl>
           </FormField>
+          {sidebarSection !== undefined && (
+            <CreateChannelSidebarSectionField value={sidebarChoice} onChange={setSidebarChoice} external={external} disabled={!!createdChannelForBridge} />
+          )}
           {bridgeEditor.available && !external && (
             <div>
               <Separator />

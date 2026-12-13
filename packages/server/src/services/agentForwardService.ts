@@ -57,9 +57,12 @@ import {
 import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { RefusalError, sentenceQuoting, type RefusalInput, type RefusalStatus } from "../lib/refusal";
-import { CHANNEL_ARCHIVED_REFUSAL, JOINT_TASK_READ_ONLY_REFUSAL, unwritableTargetRefusal } from "../routes/agentRouteRefusals";
+import { CHANNEL_ARCHIVED_REFUSAL, JOINT_TASK_READ_ONLY_REFUSAL, unwritableTargetRefusal, type UnwritableAgentTarget } from "../routes/agentRouteRefusals";
+import { conversationPersonAccountGone, isLiveUser } from "../platform/actors";
 import {
+  admitAppMemberRefDmTarget,
   APP_SUBJECT_DM_TARGET_PREFIX,
+  parseAppMemberRefDmTarget,
   parseAppSubjectDmTarget,
   resolveAgentTaskRefConversation,
   resolveWritableAgentTarget,
@@ -278,7 +281,6 @@ async function resolveConversationViewers(
         .where(and(
           eq(agents.serverId, serverId),
           isNull(agents.deletedAt),
-          isNull(agents.assistantOwnerUserId),
         )),
     ]);
     const humans = new Set<string>();
@@ -645,7 +647,7 @@ async function findExistingThreadChannelId(
 }
 
 function throwUnwritableTarget(
-  outcome: "forbidden" | "peer-not-found" | "self-dm" | null,
+  outcome: UnwritableAgentTarget,
   target: string,
   multiTarget: boolean,
 ): never {
@@ -659,6 +661,28 @@ function throwUnwritableTarget(
  * disambiguation WITHOUT creating new DMs, threads, or task conversations.
  */
 async function planWritableForwardTarget(
+  serverId: string,
+  agentId: string,
+  rawTarget: string,
+  multiTarget: boolean,
+  opts: { appSubjectDm?: { credentialId: string | undefined } },
+): Promise<PlannedForwardTarget> {
+  const planned = await planWritableForwardTargetBeforePersonCheck(serverId, agentId, rawTarget, multiTarget, opts);
+  // The send's rule (resolveWritableAgentTarget), judged once on what the plan
+  // found, whatever spelling found it: a DM, or a thread or task conversation
+  // in one (existing or to be created), whose person's account no longer
+  // exists reaches no one.
+  if (planned.rootChannelType === "dm" && planned.rootChannelId && await conversationPersonAccountGone(planned.rootChannelId)) {
+    throwUnwritableTarget("person-account-gone", planned.inputTarget, multiTarget);
+  }
+  // A first DM, as resolveWritableHumanDm: no DM with a person whose account no longer exists.
+  if (planned.kind === "new_dm" && planned.peerKind === "human" && !await isLiveUser(planned.peerId)) {
+    throwUnwritableTarget("person-account-gone", planned.inputTarget, multiTarget);
+  }
+  return planned;
+}
+
+async function planWritableForwardTargetBeforePersonCheck(
   serverId: string,
   agentId: string,
   rawTarget: string,
@@ -714,11 +738,52 @@ async function planWritableForwardTarget(
     };
   }
 
+  // 1b. App Bot `dm:member:<member_ref>` (#proj-apps:#139): the send's own
+  // admission (server_admins held, the new-DM budget, every miss alike); the
+  // target stays the caller's own, never `dm:@<handle>`.
+  if (opts.appSubjectDm && parseAppMemberRefDmTarget(target) !== null) {
+    const admission = await admitAppMemberRefDmTarget({
+      serverId,
+      agentId,
+      credentialId: opts.appSubjectDm.credentialId,
+      target,
+      operation: "messageForward",
+    });
+    if (admission.kind === "not_found") throwUnwritableTarget(null, target, multiTarget);
+    if (admission.kind === "refused") throwTargetRefusal(admission.status, admission.refusal, target, multiTarget);
+    const existingDm = await channelService.findHumanAgentDm(serverId, agentId, admission.userId);
+    if (existingDm) {
+      if (!(await channelService.canAgentPostToChannel(existingDm.channelId, agentId))) {
+        throwUnwritableTarget("forbidden", target, multiTarget);
+      }
+      await assertDestinationWritableNow(serverId, existingDm.channelId, target, multiTarget);
+      return {
+        kind: "existing",
+        inputTarget: target,
+        canonicalTarget: target,
+        channelId: existingDm.channelId,
+        channelType: "dm",
+        isTaskConversation: false,
+        rootChannelId: existingDm.channelId,
+        rootChannelType: "dm",
+      };
+    }
+    return {
+      kind: "new_dm",
+      inputTarget: target,
+      canonicalTarget: target,
+      peerKind: "human",
+      peerId: admission.userId,
+      rootChannelId: null,
+      rootChannelType: "dm",
+    };
+  }
+
   // 2. Task conversation (`#channel:#7`, `dm:@peer:#7`, or `#channel:#7:<shortid>`)
   const taskRefTarget = taskRefOfMessageTarget(target);
   if (taskRefTarget) {
     const conversation = await resolveAgentTaskRefConversation(serverId, agentId, taskRefTarget, { create: false });
-    if (conversation === "forbidden") throwUnwritableTarget("forbidden", target, multiTarget);
+    if (conversation === "forbidden" || conversation === "person-account-gone") throwUnwritableTarget(conversation, target, multiTarget);
     if (conversation === "read-only") throwTargetRefusal(403, JOINT_TASK_READ_ONLY_REFUSAL, target, multiTarget);
     if (conversation === "archived") throwTargetRefusal(409, CHANNEL_ARCHIVED_REFUSAL, target, multiTarget);
     if (conversation) {
@@ -1051,12 +1116,6 @@ export async function forwardMessagesAsAgent<TEval>(input: {
     throw new RefusalError(403, {
       code: "agent_not_found",
       error: "This agent is not active on this server, so it can't forward messages.",
-    });
-  }
-  if (agent.assistantOwnerUserId) {
-    throw new RefusalError(403, {
-      code: "assistant_route_not_allowed",
-      error: "Personal assistants forward for their owner with assistant forward, not with this route.",
     });
   }
 

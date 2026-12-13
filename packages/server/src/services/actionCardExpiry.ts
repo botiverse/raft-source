@@ -5,7 +5,8 @@
 // mark-executed is never refused: it records what a dialog already did with
 // the clicker's own permissions. Reads serve the deadline (`expiresAt`) on
 // every prepared card, `state: "expired"` once a 30-day card is past it, and
-// `answererCanClose` on a question card that can still be answered;
+// `answererCanClose` on a question card that can still be answered (past its
+// `expiresAt` too: a question card's expiry is soft, #triage:#763);
 // nothing is stored, the row stays `prepared`. Within a day of its deadline
 // the sweep tells the card's agent it expired, once (sweepExpiredActionCards;
 // its only write is the ACTION_CARD_EXPIRY_ANNOUNCED_KEY marker). An exempt type keeps its own
@@ -74,7 +75,8 @@ function withoutExpiryAnnouncement<T extends Record<string, unknown>>(metadata: 
  * deadline (`expiresAt`, shared actionCardExpiresAt), a 30-day card past
  * it as `expired`, and a question card that can still be answered as
  * `answererCanClose` (whoever may answer it may close it instead:
- * actionCardsService.closeQuestionCard, which refuses one past its time).
+ * actionCardsService.closeQuestionCard), past its `expiresAt` too: its expiry
+ * is soft (#triage:#763), so it stays answerable and closable.
  * Only for responses and broadcasts, never for what is
  * stored: reconfirm stores what withStoredActionCardSpec returns, so this is
  * applied after that, where a card is served. The sweep's stored marker
@@ -90,7 +92,7 @@ export function servedActionCardMetadata<T>(stored: T, card: ActionCardPreparedF
   const type = action.type;
   const expiresAt = actionCardExpiresAt({ action: { ...action, type }, requesterUserId: card.requesterUserId, createdAt: card.createdAt });
   const past = expiresAt !== null && now > Date.parse(expiresAt);
-  const answererCanClose = type === "question:ask" && !past ? { answererCanClose: true } : null;
+  const answererCanClose = type === "question:ask" ? { answererCanClose: true } : null;
   if (!expiresAt) return answererCanClose ? { ...metadata, ...answererCanClose } : metadata;
   return { ...metadata, expiresAt, ...(past && !isActionCardExpiryExempt(type) ? { state: "expired" } : {}), ...answererCanClose };
 }

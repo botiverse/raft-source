@@ -17,6 +17,7 @@ import type { DbQueryTracer } from "../tracing/dbQueryTrace";
 import type {
   ActivityUnreadTotals,
   ActivityUnreadTotalsBatchInput,
+  ActivityUnreadTrigger,
   FollowedThreadMetadataRow,
   FollowedThreadRwRow,
   FollowedThreadStatsRow,
@@ -44,7 +45,8 @@ export type ActivityReadSource = {
   activityUnreadTotals(
     inputs: ActivityUnreadTotalsBatchInput[],
     userId: string,
-    opts: { traceQuery: DbQueryTracer },
+    /** `trigger`: a source that lags may report ActivityUnreadTotals.trigger; one that does not leaves it absent. */
+    opts: { traceQuery: DbQueryTracer; withReadSeq?: boolean; trigger?: ActivityUnreadTrigger },
   ): Promise<Map<string, ActivityUnreadTotals>>;
   /** Replaces the RisingWave followed-thread stats read (no cutoff, no upper bound). */
   followedThreadStats(query: FollowedThreadStatsQuery): Promise<FollowedThreadStatsRow[]>;

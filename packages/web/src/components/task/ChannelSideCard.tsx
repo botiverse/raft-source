@@ -106,32 +106,36 @@ export default function ChannelSideCard({
   useCoveringFocus(asideRef, covering && grid.shown !== false);
   const escapeSteps = useSidePanelEscape(asideRef, closeOnEscape, { onClose, returnFocus });
   const isObjectWindow = useObjectWindow() !== null;
+  const inTab = grid.inTab === true;
   const card = (grid as Partial<SideCardState>).card ?? null;
-  const rowCard = isObjectWindow ? null : card;
+  // In a tab it isn't one of the row's regions: no row plan, no moves, no Expand.
+  const rowCard = isObjectWindow || inTab ? null : card;
   // A region of its column expanded (#189 rule 5): that one fills the column, the others show their heads alone, and
   // neither folds by its chevron until the row is restored (its own fold kept for then).
   const stackFold = useRowPlanStore((s) => (rowCard ? stackFolds(s.plan, rowCard) : null));
-  const foldable = grid.collapsible && stackFold === null;
+  const foldable = grid.collapsible && stackFold === null && !inTab;
   const collapsed = stackFold ?? (grid.collapsible && grid.collapsed);
   const collapseLabel = formatMessage({ id: collapsed ? "task.sideCard.expand" : "task.sideCard.collapse" }, { title });
-  const head = useStackEndHead(rowCard, useSideSectionHead(rowCard, !isObjectWindow && grid.mode === "beside"));
+  const head = useStackEndHead(rowCard, useSideSectionHead(rowCard, !isObjectWindow && !inTab && grid.mode === "beside"));
   // Its column holds the columns the row couldn't give 160 (#189 rule 4): their tabs in place of its title.
   const rowTabs = useRowTabs(rowCard ?? "");
   // The head always fits (rule 6): its own actions fold into ⋯ where they don't.
   const [measure, headWidth] = useHeadWidth();
   const expand = useRowExpand(rowCard ?? "");
   // Its keyboard way to move (#189 rule 7): Move Left / Move Right in ⋯, where it can move.
-  const moves = useColumnMoveItems(!isObjectWindow && grid.mode === "beside" ? rowCard : null);
+  const moves = useColumnMoveItems(!isObjectWindow && !inTab && grid.mode === "beside" ? rowCard : null);
   const own = collapsed ? NO_ACTIONS : ownActions;
   const shownCount = shownOwnActions({
     width: headWidth,
     lead: (covering ? 1 : 0) + (foldable ? 1 : 0),
     own: own.map(() => HEAD_ACTION_WIDTH),
-    controls: (expand.shown && expandable && !covering ? 1 : 0) + (covering ? 0 : 1),
+    controls: inTab ? 0 : (expand.shown && expandable && !covering ? 1 : 0) + (covering ? 0 : 1),
     menuItems: menuItems.length + moves.length,
     tabs: !!rowTabs,
   });
   const menu = useMemo(() => [...own.slice(shownCount), ...menuItems, ...moves], [menuItems, moves, own, shownCount]);
+  // In a tab: only its own actions and ⋯ are left of its head; with none, no head.
+  const headless = inTab && own.length === 0 && menu.length === 0;
   return (
     <aside
       ref={asideRef}
@@ -145,11 +149,12 @@ export default function ChannelSideCard({
     >
       {/* One 56px head, folded or not: the panel head every column has. Its
           recipe puts the first and last icon on the 20px margin. */}
+      {headless ? null : (
       <PanelHeader data-testid={`${testId}-header`} {...head.props} ref={measure}>
         {/* On a phone the channel header's Back closes the covering section
             (ChatPanel), so the section draws none: one Back on screen. A
             narrow desktop panel has no header Back, so it keeps its own. */}
-        {covering ? (
+        {covering && !inTab ? (
           <PanelAction className="max-md:hidden" aria-label={closeLabel} onClick={onClose} data-testid={`${testId}-back`}>
             <ArrowLeft />
           </PanelAction>
@@ -166,9 +171,9 @@ export default function ChannelSideCard({
             </PanelAction>
           </Tooltip>
         ) : null}
-        {lead && !rowTabs ? lead : null}
+        {lead && !rowTabs && !inTab ? lead : null}
         <PanelHeaderContent>
-          {rowTabs ? <RowTabs region={rowCard!} /> : (
+          {inTab ? null : rowTabs ? <RowTabs region={rowCard!} /> : (
             <>
               <PanelHeading>
                 <PanelTitle render={<h2>{title}</h2>} />
@@ -189,7 +194,7 @@ export default function ChannelSideCard({
           <ColumnOverflowMenu items={menu} testId={`${testId}-overflow`} />
           {/* Its Expand (#189 rule 5), a window control against Close. */}
           {covering || !rowCard || !expandable ? null : <RowExpandAction region={rowCard} testId={`${testId}-expand`} />}
-          {covering ? null : (
+          {covering || inTab ? null : (
             <Tooltip content={closeLabel}>
               <PanelAction aria-label={closeLabel} onClick={onClose} data-testid={`${testId}-close`}>
                 <X />
@@ -198,6 +203,7 @@ export default function ChannelSideCard({
           )}
         </PanelActions>
       </PanelHeader>
+      )}
       {/* Folded, the body stays mounted (scroll, folded lanes) and only hides. */}
       <div className={collapsed ? "hidden" : "flex min-h-0 flex-1 flex-col"}>
         <SidePanelEscapeProvider value={escapeSteps}>{children}</SidePanelEscapeProvider>

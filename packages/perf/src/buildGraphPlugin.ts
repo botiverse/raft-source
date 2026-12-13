@@ -9,7 +9,8 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import { type BuildGraph, type GraphChunk, VIRTUAL, cleanModuleId } from "./buildGraph";
+import { type BuildGraph, type GraphChunk, VIRTUAL, cleanModuleId, resolveEntryChunks } from "./buildGraph";
+import { parseIndexHtml } from "./firstScreen";
 
 /** The parts of the bundler's output this plugin reads (Rollup's OutputChunk / OutputAsset, structurally). */
 interface OutputFile {
@@ -37,6 +38,8 @@ export interface BuildGraphPluginOptions {
   out: string;
   /** Module ids are written relative to this directory (default: the current directory). */
   root?: string;
+  /** Extra first-visit boot entry selectors (chunk file/name or module id suffix, e.g. `src/boot/fullAppEntry.tsx`). */
+  bootEntries?: readonly string[];
 }
 
 /** A module id as the graph stores it: relative to the root when it is a file under it. */
@@ -51,16 +54,29 @@ export function graphId(id: string, root: string): string {
 }
 
 /** The graph for one bundle, from what `writeBundle` receives. Exported for the test. */
-export function graphFromBundle(bundle: Record<string, OutputFile>, context: PluginContext, root: string, builtAt: string): BuildGraph {
+export function graphFromBundle(
+  bundle: Record<string, OutputFile>,
+  context: PluginContext,
+  root: string,
+  builtAt: string,
+  options?: { bootEntries?: readonly string[] },
+): BuildGraph {
   const chunks: GraphChunk[] = [];
   const assets: BuildGraph["assets"] = [];
   const importers: BuildGraph["importers"] = {};
   const pending: string[] = [];
+  let htmlBootEntries: string[] | undefined;
   for (const file of Object.values(bundle)) {
     if (file.type !== "chunk") {
       // source maps describe the build, they are not something a visitor downloads
       if (file.fileName.endsWith(".map")) continue;
-      assets.push({ file: file.fileName, bytes: typeof file.source === "string" ? Buffer.byteLength(file.source) : (file.source?.byteLength ?? 0) });
+      const bytes = typeof file.source === "string" ? Buffer.byteLength(file.source) : (file.source?.byteLength ?? 0);
+      assets.push({ file: file.fileName, bytes });
+      if (!htmlBootEntries && file.fileName.endsWith(".html") && file.source !== undefined) {
+        const html = typeof file.source === "string" ? file.source : Buffer.from(file.source).toString("utf8");
+        const parsed = parseIndexHtml(html, "https://local.test");
+        if (parsed.bootEntries?.full?.length) htmlBootEntries = parsed.bootEntries.full;
+      }
       continue;
     }
     const modules = Object.entries(file.modules ?? {}).map(([id, m]) => ({ id: graphId(id, root), rendered: m.renderedLength }));
@@ -92,7 +108,9 @@ export function graphFromBundle(bundle: Record<string, OutputFile>, context: Plu
     pending.push(...(info.importers ?? []), ...(info.dynamicImporters ?? []));
   }
   const bundler = context.meta?.rolldownVersion ? `rolldown ${context.meta.rolldownVersion}` : context.meta?.rollupVersion ? `rollup ${context.meta.rollupVersion}` : null;
-  return { schema: "raft-perf/build-graph@1", builtAt, bundler, chunks, assets, importers };
+  const entrySelectors = options?.bootEntries?.length ? options.bootEntries : htmlBootEntries;
+  const bootEntries = entrySelectors?.length ? resolveEntryChunks({ chunks }, entrySelectors) : [];
+  return { schema: "raft-perf/build-graph@1", builtAt, bundler, chunks, assets, importers, ...(bootEntries.length ? { bootEntries } : {}) };
 }
 
 /**
@@ -107,7 +125,7 @@ export function buildGraphPlugin(options: BuildGraphPluginOptions): { name: stri
     name: "raft-perf-build-graph",
     enforce: "post",
     writeBundle(_outputOptions, bundle) {
-      const graph = graphFromBundle(bundle, this, root, new Date().toISOString());
+      const graph = graphFromBundle(bundle, this, root, new Date().toISOString(), options.bootEntries?.length ? { bootEntries: options.bootEntries } : undefined);
       const out = resolve(options.out);
       mkdirSync(dirname(out), { recursive: true });
       writeFileSync(out, `${JSON.stringify(graph)}\n`);

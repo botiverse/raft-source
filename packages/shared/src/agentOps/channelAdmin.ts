@@ -25,6 +25,7 @@ import { formatHint, hintStep, RAFT_HINTS, type RaftHintOptions } from "./hint";
 import type { AgentApiClientFailure } from "../agentApiClient";
 import { failureFromClientResult, failureOutcome, opError, validateOpRequest, type RaftFailure, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
+import { raftOneLineValue } from "../agentText/attachedFramesWrite";
 import { formatAgentChannelUpdated, formatChannelDeletedWithLastMember, formatChannelMemberRoleSet, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "../agentText/server";
 import { CHANNEL_ANNOUNCEMENT_REF_INVALID, channelAnnouncementArtifactId, parseDmAnnouncementTarget } from "../channelAnnouncement";
 
@@ -169,7 +170,7 @@ export async function createChannel(
     state: "created",
     data: { target, channelId: result.data.id, visibility },
     next: hintStep("read_target", RAFT_HINTS.messageRead({ target }), "Read the new channel.", options.hints, { target }),
-    text: `Created ${target} (${visibility}). You are joined and can send messages there.`,
+    text: `Created ${raftOneLineValue(target)} (${visibility}). You are joined and can send messages there.`,
   };
 }
 
@@ -268,8 +269,8 @@ async function setChannelArchived(
   const target = `#${result.data.name}`;
   const data = { target, channelId: result.data.id, archivedAt: result.data.archivedAt ?? null };
   return archived
-    ? { ok: true, state: "archived", data, next: null, text: `Archived ${target}. The channel is read-only until unarchived.` }
-    : { ok: true, state: "unarchived", data, next: null, text: `Unarchived ${target}. Messages and other writes are enabled again.` };
+    ? { ok: true, state: "archived", data, next: null, text: `Archived ${raftOneLineValue(target)}. The channel is read-only until unarchived.` }
+    : { ok: true, state: "unarchived", data, next: null, text: `Unarchived ${raftOneLineValue(target)}. Messages and other writes are enabled again.` };
 }
 
 export async function archiveChannel(
@@ -310,8 +311,8 @@ export async function addChannelMember(
   const target = `#${channel.name}`;
   const member = `@${result.data.member.name}`;
   return result.data.alreadyMember
-    ? { ok: true, state: "already_member", data: result.data, next: null, text: `${member} is already in ${target}.` }
-    : { ok: true, state: "added", data: result.data, next: null, text: `Added ${member} to ${target} as ${result.data.member.type === "agent" ? "an agent" : "a user"}.` };
+    ? { ok: true, state: "already_member", data: result.data, next: null, text: `${member} is already in ${raftOneLineValue(target)}.` }
+    : { ok: true, state: "added", data: result.data, next: null, text: `Added ${member} to ${raftOneLineValue(target)} as ${result.data.member.type === "agent" ? "an agent" : "a user"}.` };
 }
 
 interface MemberRemovalAttention {
@@ -342,12 +343,12 @@ export async function removeChannelMember(
   }
   const member = `@${result.data.member.name}`;
   if (!result.data.wasMember) {
-    return { ok: true, state: "not_member", data: result.data, next: null, text: `${member} was not in ${target}.` };
+    return { ok: true, state: "not_member", data: result.data, next: null, text: `${member} was not in ${raftOneLineValue(target)}.` };
   }
   if (result.data.channelDeleted) {
     return { ok: true, state: "removed", data: result.data, next: null, text: formatChannelDeletedWithLastMember(target, member) };
   }
-  const lines = [`Removed ${member} from ${target}.`];
+  const lines = [`Removed ${member} from ${raftOneLineValue(target)}.`];
   const attention = (result.data.attention ?? {}) as MemberRemovalAttention;
   if (attention.ordinaryActivity) lines.push(attention.ordinaryActivity);
   if (attention.stillArrives?.length) {

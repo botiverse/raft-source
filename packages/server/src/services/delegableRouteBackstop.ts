@@ -20,12 +20,14 @@
  * caught (lowering a channel member's role and accepting a joint invite stay
  * open).
  *
- * One never-delegable route is held by its body, not its path: `PATCH /api/channels/:id`,
- * never delegable for its `visitorVisible` field (making a channel readable by
- * visitors). Refusing every channel edit to catch one field is not the path
- * rules' to decide; the list and its structure test hold the route, and
- * delegableBodyBackstopKey below refuses that field (and the other
- * never-delegable body keys) in any body a card would send.
+ * One route is held by its body, not its path: `PATCH /api/channels/:id`, a
+ * card for a channel's name, description and pinned Artifact (channel:update)
+ * or for public/private alone (channel:set_visibility), never for its
+ * `visitorVisible` field (making a channel readable by visitors). Refusing
+ * every channel edit to catch one field is not the path rules' to decide; the
+ * card's strict body schema takes no other key, and delegableBodyBackstopKey
+ * below refuses that field (and the other never-delegable body keys) in any
+ * body a card would send.
  */
 
 export interface DelegableRouteBackstopRule {
@@ -76,8 +78,9 @@ export const DELEGABLE_ROUTE_BACKSTOP: readonly DelegableRouteBackstopRule[] = [
   { name: "making content public on the internet", method: "POST", path: /\/artifacts\/[^/]+\/home$/ },
   // Channel content outside the server: external invites and connections, sending a joint invite from a channel
   // (accepting one, /channels/joint-invites/:inviteId/accept, is a planned card), converting to joint, connecting
-  // one's own servers (or a new one), and the Slack bridge.
-  { name: "channel content outside the server", path: /\/channels\/[^/]+\/(external-|joint-|convert-to-joint|connect-my-servers|connect-new-server)|(^|\/)external-|(^|\/)slack-bridge(\/|$)/ },
+  // one's own servers (or a new one), and the IM bridges (Slack's routes, under either prefix; a channel's own
+  // /api/channels/:id/im-bridge link routes).
+  { name: "channel content outside the server", path: /\/channels\/[^/]+\/(external-|joint-|convert-to-joint|connect-my-servers|connect-new-server)|(^|\/)external-|(^|\/)slack-bridge(\/|$)|(^|\/)im-bridges?(\/|$)/ },
   // Deleting a channel or a server (archiving a channel is the card).
   { name: "deleting a channel or server", method: "DELETE", path: /\/(servers|channels)\/[^/]+$/ },
   // Data export: copying a person's or a server's data out of Raft (#triage:#512).

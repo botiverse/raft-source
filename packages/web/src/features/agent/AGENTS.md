@@ -14,21 +14,39 @@ One component per file, named exports.
     config pencil and from the Members page's Edit agent.
     `AgentChatTab.tsx`, `EnvVarsSection.tsx`,
     `AgentDetailHeader.tsx`, `AgentStatusBadge.tsx`, `AgentRuntimeErrorNotice.tsx`
-    (the runtime error banner, incl. the typed billing banner) and the small
+    (the runtime error banner, incl. the typed billing banner, a raft-ui
+    Banner), `AgentStartErrorNotice.tsx` (why Start was refused, a PanelNotice
+    with the whole reason wrapping) and the small
     pieces next to them are the other parts of the panel.
   - `CreateAgentDialog.tsx`: opened through
     `components/agent/DeferredCreateAgentDialog.ts` (kept out of the first
     download). `pickFallbackMachine.ts` is its computer-choice helper.
-- Voice calls (`agent_voice_v1`): `agentVoiceCallEntry.ts` decides who gets
-  a Call button (the agent DM's head via `features/channel/useChannelHeadToggles`,
+- Voice calls (`codex_realtime_voice_v0`): `agentVoiceCallEntry.ts` decides who
+  gets a Call button (the agent DM's head via `features/channel/useChannelHeadToggles`,
   the profile header); `agentVoiceCallStore.ts` holds the one call (start,
-  `@holtjs/live-client` room, captions, hang-up); `AgentVoiceCallWindow.tsx`,
+  `codexRealtimeCallClient.ts` WebRTC session, captions, hang-up); `AgentVoiceCallWindow.tsx`,
   mounted once in `App.tsx`, draws it (`AgentVoiceCallCard.tsx` places and
   wires `AgentVoiceCallPanel.tsx`, which takes props only; the visual case
-  `components.agent.voice-call.states` renders it from fixtures). Routes in
-  `agentVoiceCallClient.ts`. Tests: `tests/agentVoiceCall.behavior.test.tsx`.
+  `components.agent.voice-call.states` renders it from fixtures). Shared call
+  state types in `agentVoiceCallClient.ts`. Tests: `tests/agentVoiceCall.behavior.test.tsx`.
+- State history read log (#wg-rbac:#144, server routes
+  `/api/servers/:id/agent-state-history`): `stateHistory/`. An agent reads
+  other agents' states by its own server role (admin: all on its server;
+  member: none), so there are no grants and nothing on an agent's profile.
+  The read log's rows, hook (`useStateReadLog.ts`) and API serve Settings ›
+  Administration's `AgentStateReadsSection` (owners and admins, read-only).
+  Who sees it: `stateHistoryAccess.ts` (pure, tested in
+  `tests/stateHistoryAccess.test.ts`); rendered per role:
+  `packages/web/tests/agentStateHistoryAccess.behavior.test.tsx`. A 403
+  hides the section. Local screenshots on fake data:
+  `visual-testing/agent-state-history/index.html`.
 - Shared here: `agentDetailClassNames.ts`, `agentDetailTabs.ts` (the panel's
-  tabs and which are public), `useEditableAgentRoleOptions.ts`.
+  tabs and which are public), `useEditableAgentRoleOptions.ts`,
+  `statusRowClassNames.ts` (the status chip that yields width to its action
+  in the status row). A status's action is an outline Button at
+  `size="compact"` (raft-ui Button › Status-line actions): status badge,
+  tool-stuck line, and the runtime's Sign in after "Sign-in needed" in a DM's
+  header and the member list (`components/machine/RuntimeSignInAction.tsx`).
 - Most agent code still lives in `components/agent/` (rows, dialogs,
   activity, tabs' content) and moves here by feature later. State:
   `store/agentStore.ts`.

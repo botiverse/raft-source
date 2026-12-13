@@ -36,11 +36,13 @@ test("anchor labels: per-shape rendering, quote-first where quotes exist", () =>
   );
   // html-region with no quote and no document dimensions: absolute coordinates.
   assert.equal(renderAnchorLabel("html-region", { x: 1, y: 2, w: 3, h: 4 }), "region (1, 2, 3×4px)");
-  // video-timestamp: formatted as MM:SS or HH:MM:SS.
-  assert.equal(renderAnchorLabel("video-timestamp", { time: 42 }), "0:42");
-  assert.equal(renderAnchorLabel("video-timestamp", { time: 82.5 }), "1:22");
-  assert.equal(renderAnchorLabel("video-timestamp", { time: 3661 }), "1:01:01");
-  assert.equal(renderAnchorLabel("video-timestamp", { time: 0 }), "0:00");
+  // video-timestamp: to the millisecond, M:SS.mmm or H:MM:SS.mmm.
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 42 }), "0:42.000");
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 82.5 }), "1:22.500");
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 42.567 }), "0:42.567");
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 59.9996 }), "1:00.000");
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 3661.25 }), "1:01:01.250");
+  assert.equal(renderAnchorLabel("video-timestamp", { time: 0 }), "0:00.000");
 });
 
 test("anchor labels: quotes are whitespace-collapsed and capped", () => {
@@ -71,7 +73,7 @@ test("scope line: filename always present; anchor label appended when usable", (
   assert.equal(renderAgentCommentScopeLine("report.html", null, null), "[re: report.html]");
   assert.equal(
     renderAgentCommentScopeLine("demo.mp4", "video-timestamp", { time: 95 }),
-    "[re: demo.mp4 · 1:35]",
+    "[re: demo.mp4 · 1:35.000]",
   );
 });
 

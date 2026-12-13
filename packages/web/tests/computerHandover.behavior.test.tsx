@@ -100,7 +100,7 @@ test("the Attached by hands it over: the dialog offers owners and admins only, w
   const dialog = await screen.findByTestId("hand-over-computer-dialog");
   assert.match(dialog.textContent ?? "", /Hand over this Computer/);
   assert.match(screen.getByTestId("hand-over-sign-ins").textContent ?? "", /Your Claude and Codex sign-ins on studio-mac stay in use there after the handover: sign out of them on that machine\./);
-  assert.match(screen.getByTestId("hand-over-registrant").textContent ?? "", /registered to the person who attached it, so it becomes registered to the new person too: they can then delete this Computer, they hold adoption rights on it, its old machine key, if it had one, is retired and stays refused, it appears in their legacy machines list, and they are the person named to ask when someone can't view an agent's context on it\./);
+  assert.match(screen.getByTestId("hand-over-registrant").textContent ?? "", /After the handover, they can delete this Computer, and people who can't view an agent's context on it are told to ask them\./);
   assert.match(screen.getByTestId("hand-over-how").textContent ?? "", /raft-computer handover accept \/home on that machine/);
 
   const input = screen.getByTestId("hand-over-person");
@@ -132,7 +132,7 @@ test("below the handover version there is no Hand over: upgrade this Computer fi
   assert.ok(screen.queryByTestId("computer-hand-over") === null, "not shown");
   assert.equal(
     screen.getByTestId("computer-handover-upgrade-first").textContent,
-    `Upgrade this Computer first: handing it over needs Raft Computer ${COMPUTER_HANDOVER_MIN_COMPUTER_VERSION} or later.`,
+    "Update this Computer to hand it over.",
   );
 });
 

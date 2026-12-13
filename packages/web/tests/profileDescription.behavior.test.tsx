@@ -142,7 +142,7 @@ test("a deleted Artifact's chip carries the author's link for share images", asy
   assert.equal(description.textContent?.includes("Old list"), true);
 });
 
-const HINT = "You can't see this Artifact. Open it to see why.";
+const HINT = "You can't see this Artifact. If you need it, ask whoever shared it.";
 // The description's tooltip while the Artifact has no title for this viewer: the text as written.
 const DESCRIPTION_TOOLTIP_UNANSWERED = () => screen.queryAllByText(DESCRIPTION).length > 0;
 

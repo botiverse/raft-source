@@ -5,22 +5,52 @@
 // is created on its first send). A legacy orphan keeps the read-only panel.
 
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
 import api from "../src/api/client";
 import type { Task } from "../src/store/taskStore";
 import { useThreadStore } from "../src/store/threadStore";
+import { useLegacyTaskPanelStore } from "../src/store/legacyTaskPanelStore";
+import { useTaskStore } from "../src/store/taskStore";
 import { openTaskByChannelNumber } from "../src/utils/openTaskRef";
 import type { OpenTaskRefDeps } from "../src/utils/openTaskRef";
-import { openTaskConversationDialog } from "../src/components/task/useOpenTask";
+import "../src/components/task/openTaskObject";
+
+const slot = vi.hoisted(() => ({ conversations: [] as string[], legacy: [] as string[] }));
+vi.mock("../src/store/threadStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/store/threadStore")>();
+  return {
+    ...actual,
+    openTaskConversationSlot: (request: Parameters<typeof actual.openTaskConversationSlot>[0]) => {
+      slot.conversations.push(request.taskId);
+      actual.openTaskConversationSlot(request);
+    },
+  };
+});
+vi.mock("../src/store/legacyTaskPanelStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/store/legacyTaskPanelStore")>();
+  return {
+    ...actual,
+    openLegacyTaskPanel: (task: Parameters<typeof actual.openLegacyTaskPanel>[0]) => {
+      slot.legacy.push(task.id);
+      actual.openLegacyTaskPanel(task);
+    },
+  };
+});
 import { formatTaskConversationParam } from "../src/utils/taskConversation";
 
 const CHANNEL_ID = "channel-1";
 const originalGet = api.get.bind(api);
 const initialThreadState = useThreadStore.getState();
 
+const initialLegacyPanelState = useLegacyTaskPanelStore.getState();
+const initialTaskState = useTaskStore.getState();
+
 afterEach(() => {
   api.get = originalGet;
   useThreadStore.setState(initialThreadState, true);
+  useLegacyTaskPanelStore.setState(initialLegacyPanelState, true);
+  useTaskStore.setState(initialTaskState, true);
 });
 
 function makeTask(overrides: Partial<Task> & Pick<Task, "id">): Task {
@@ -60,14 +90,11 @@ function recordingDeps() {
   const calls = { conversations: [] as string[], legacy: [] as string[], tabs: [] as string[] };
   const deps: OpenTaskRefDeps = {
     closeProfile: () => {},
-    closeThread: () => {},
     toChannelTasks: (channelId) => { calls.tabs.push(channelId); },
-    openLegacyTask: (task) => { calls.legacy.push(task.id); },
-    openTaskConversation: (task) => {
-      calls.conversations.push(task.id);
-      openTaskConversationDialog(task);
-    },
   };
+  // Every task opens through openObject (the task's opener): recorded at the dialog slot's and the legacy panel's writes.
+  slot.conversations = calls.conversations;
+  slot.legacy = calls.legacy;
   return { calls, deps };
 }
 
@@ -116,6 +143,8 @@ test("a pre-v2 task opens its dialog; a legacy orphan keeps the read-only panel"
   }
 
   serveTask(legacyOrphan);
+  // Its channel's list holds it (the panel shows the whole task; one not held yet is read with that list first).
+  useTaskStore.setState({ tasksByChannelId: { [CHANNEL_ID]: [legacyOrphan] } });
   const { calls, deps } = recordingDeps();
   await openTaskByChannelNumber(deps, CHANNEL_ID, 7);
   assert.deepEqual(calls.legacy, ["task-legacy"]);

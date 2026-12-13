@@ -93,15 +93,24 @@ function openLoginPage(search: string, availability: (serverId: string) => strin
   return lookups;
 }
 
-/** The picker's shown value: null while it shows its placeholder (nothing picked). */
+/**
+ * The Server field (#wg-apps-ux:#22): one Server is a line (its avatar and name), several a raft-ui Select, whose
+ * value is what the trigger shows.
+ */
+function serverChoice(): Element | null {
+  return document.querySelector('[data-testid="login-setup-only-server"]') ?? document.querySelector('[data-slot="select-value"]');
+}
+
+/** The Server picked: the one Server's name, or the Select's value; null while it shows its placeholder (nothing picked). */
 function pickedServerText(): string | null {
-  const value = document.querySelector('[data-slot="select-value"]');
-  if (!value) return "(no picker)";
-  return value.hasAttribute("data-placeholder") ? null : value.textContent ?? "";
+  const choice = serverChoice();
+  if (!choice) return "(no picker)";
+  if (choice.getAttribute("data-testid") === "login-setup-only-server") return choice.querySelector('[data-testid="login-setup-only-server-name"]')?.textContent ?? "";
+  return choice.hasAttribute("data-placeholder") ? null : choice.textContent ?? "";
 }
 
 async function loginButton() {
-  return screen.findByRole("button", { name: "Login with Raft" });
+  return screen.findByRole("button", { name: "Allow and continue" });
 }
 
 beforeEach(() => {
@@ -122,7 +131,7 @@ test("several Servers and no server hint: none is picked and Login with Raft sta
 
   await waitFor(() => assert.deepEqual([...lookups].sort(), ["server-a", "server-b"]));
   // The pick is set with the lookup answers that show the picker: once it shows, the pick is final.
-  await waitFor(() => assert.ok(document.querySelector('[data-slot="select-value"]'), "the picker is shown"));
+  await waitFor(() => assert.ok(serverChoice(), "the choice is shown"));
   assert.equal(pickedServerText(), null, "nothing picked");
   assert.equal(button.hasAttribute("disabled"), true, "nothing picked, so nothing to log in to");
   assert.ok((document.querySelector("h1")?.textContent ?? "").includes("Orbital Notes"), "the App's name still heads the page");

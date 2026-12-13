@@ -5,8 +5,8 @@
  * /oauth/authorize/human), approving an app's request for an agent, installing
  * a Marketplace app or an invite-link app, adding an installed app's bot and
  * approving an installed app's update need a sign-in that passed the second
- * step; regenerating an OAuth client secret, rotating a webhook signing secret
- * and registering an app (its first secret) need a fresh one. The one dialog
+ * step; regenerating an OAuth client secret and rotating a webhook signing
+ * secret need a fresh one. The one dialog
  * (SecondFactorStepUpHost) asks, POST /step-up marks the sign-in, and the
  * refused request goes once more. Closing the dialog cancels with nothing
  * reported. The API is stubbed at the axios client.
@@ -35,7 +35,6 @@ import type { Server } from "../src/store/serverStore";
 import { openOwnAppEditor } from "./helpers/appsYours";
 import { TestIntlProvider } from "./helpers/intl";
 import { serveMarketplaceListingsFromAppRecords } from "./helpers/marketplaceListings";
-import { chooseRegisterAppMenuItem } from "./helpers/registerAppMenu";
 import { openAppUpdateReview } from "./helpers/appUpdateReview";
 import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
@@ -214,7 +213,7 @@ function setupLoginWithRaft() {
 }
 
 async function clickLoginWithRaft() {
-  await clickWhenEnabled(await screen.findByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(await screen.findByRole("button", { name: "Allow and continue" }));
 }
 
 test("Login with Raft asks for the second step, then authorizes once more and returns to the app", async () => {
@@ -246,7 +245,7 @@ test("closing the dialog on Login with Raft stays on the page with nothing repor
   await clickLoginWithRaft();
   await cancelDialog(await findVerifyDialog());
 
-  const login = screen.getByRole("button", { name: "Login with Raft" });
+  const login = screen.getByRole("button", { name: "Allow and continue" });
   await waitFor(() => assert.equal(login.hasAttribute("disabled"), false));
   assert.equal(bodyText().includes(REFUSAL), false);
   assert.equal(bodyText().includes(en["pages.humanLogin.continueFailed"]), false);
@@ -587,7 +586,9 @@ async function clickDetailAdd() {
   await waitFor(() => assert.ok(detailDialog() !== null));
   const detail = detailDialog();
   if (!detail) throw new Error("no app detail");
-  await clickWhenEnabled(within(detail).getByRole("button", { name: "Add Orbital Notes" }));
+  // The detail's Add opens the add confirmation (the card's, #wg-apps-ux:#24); its Add installs.
+  fireEvent.click(within(detail).getByRole("button", { name: "Add Orbital Notes" }));
+  await clickWhenEnabled(within(await screen.findByTestId("apps-install-confirm")).getByTestId("apps-install-confirm-add"));
 }
 
 test("installing a Marketplace app asks for the second step, then installs once more", async () => {
@@ -621,10 +622,9 @@ test("closing the dialog on the detail's Add installs nothing and reports nothin
 
   assert.equal(bodyText().includes(REFUSAL), false);
   assert.equal(bodyText().includes(INSTALL_FAILED), false);
-  // The detail stays open and its Add is usable again (not stuck saving).
-  const detail = detailDialog();
-  if (!detail) throw new Error("the app detail closed");
-  const install = within(detail).getByRole("button", { name: "Add Orbital Notes" });
+  // The detail stays open under its add confirmation, whose Add is usable again (not stuck saving).
+  assert.ok(detailDialog() !== null, "the app detail closed");
+  const install = within(screen.getByTestId("apps-install-confirm")).getByTestId("apps-install-confirm-add");
   await waitFor(() => assert.equal(install.hasAttribute("disabled"), false));
   assert.deepEqual(calls.map((call) => call.url), [MARKETPLACE_INSTALL_URL]);
 });
@@ -860,89 +860,4 @@ test("closing the dialog on Add bot adds nothing and reports nothing", async () 
   assert.equal(bodyText().includes(REFUSAL), false);
   assert.equal(bodyText().includes(BOT_FAILED), false);
   assert.deepEqual(calls.map((call) => call.url), [BOT_URL]);
-});
-
-// ── Registering an app (its first client secret) ─────────────────────────
-
-const REGISTER_URL = "/integrations/clients";
-const REGISTER_FAILED = en["settings.connectedApps.failedRegisterApp"];
-
-const createdClient = {
-  ...privateClient,
-  id: "created-client",
-  clientId: "created-client",
-  name: "Created Alerts",
-  description: null,
-  homepageUrl: null,
-  returnUrl: null,
-  category: "Other",
-  createdAt: "2026-11-01T00:00:00.000Z",
-  updatedAt: "2026-11-01T00:00:00.000Z",
-};
-
-/** My Apps' new-app form, named and submitted with Create; `created()` says whether the list has it yet. */
-async function clickCreateApp(created: () => boolean) {
-  api.get = (async (url: string) => {
-    if (url === "/integrations/clients") return { data: created() ? [createdClient] : [] };
-    if (url === "/integrations/built-in") return { data: [] };
-    if (url === "/integrations/marketplace") return { data: [] };
-    if (url === "/integrations/overview") return { data: [] };
-    if (url === "/integrations/clients/created-client/share-links") {
-      throw { response: { status: 404, data: { error: "not found" } } };
-    }
-    if (url === "/integrations/clients/created-client/app-notifications") {
-      return { data: { request_revision: 0, current_revision_id: null, current_groups: [], current_events: [], pending_revision: null, webhook: null } };
-    }
-    throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
-  renderIntegrations();
-  await chooseRegisterAppMenuItem("own-service");
-  fireEvent.change(screen.getByRole("textbox", { name: "App name" }), { target: { value: "Created Alerts" } });
-  const form = screen.getByRole("textbox", { name: "App name" }).closest("form");
-  if (!form) throw new Error("no register form");
-  await clickWhenEnabled(within(form).getByRole("button", { name: "Create" }));
-}
-
-test("registering an app asks for a fresh second step, then registers once more and shows its secret", async () => {
-  let creates = 0;
-  const calls = stubPosts({
-    [REGISTER_URL]: [fail(stepUpRequired()), () => {
-      creates += 1;
-      return { client: createdClient, clientSecret: "raft_secret_register_after_step_up" };
-    }],
-    [STEP_UP_URL]: [() => ({ verified: true })],
-  });
-  await clickCreateApp(() => creates > 0);
-
-  const dialog = await findVerifyDialog();
-  assert.ok(dialog.textContent?.includes(SECRET_DESCRIPTION));
-  await verifyWithCode(dialog, "778899");
-
-  assert.ok((await screen.findByText("raft_secret_register_after_step_up")) !== null);
-  assert.equal(creates, 1, "one app is registered");
-  assert.deepEqual(calls.map((call) => call.url), [REGISTER_URL, STEP_UP_URL, REGISTER_URL]);
-  assert.equal((calls[0]?.body as { name?: string }).name, "Created Alerts");
-  assert.deepEqual(calls[1]?.body, { code: "778899" });
-  assert.deepEqual(calls[2]?.body, calls[0]?.body, "the same request goes once more");
-  assert.equal(bodyText().includes(REGISTER_FAILED), false);
-  assert.equal(bodyText().includes(REFUSAL), false);
-});
-
-test("closing the dialog on Create registers nothing and reports nothing", async () => {
-  const calls = stubPosts({ [REGISTER_URL]: [fail(stepUpRequired())] });
-  await clickCreateApp(() => false);
-
-  await cancelDialog(await findVerifyDialog());
-
-  // The form stays open with what was typed, and its Create is usable again (not stuck saving).
-  const name = screen.getByRole("textbox", { name: "App name" });
-  assert.equal((name as HTMLInputElement).value, "Created Alerts");
-  const form = name.closest("form");
-  if (!form) throw new Error("the register form closed");
-  const create = within(form).getByRole("button", { name: "Create" });
-  await waitFor(() => assert.equal(create.hasAttribute("disabled"), false));
-  assert.equal(bodyText().includes(REFUSAL), false);
-  assert.equal(bodyText().includes(REGISTER_FAILED), false);
-  assert.ok(screen.queryByTestId("connected-app-secret-copy-button") === null);
-  assert.deepEqual(calls.map((call) => call.url), [REGISTER_URL]);
 });

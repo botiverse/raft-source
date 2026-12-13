@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { clearClockInterval, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
 import { recordTraceEvent, withTraceRoot } from "../tracing/semanticTrace";
 import { listDueAppLinkPreviewRechecks, recheckAppLinkPreview } from "./appLinkPreviewService";
@@ -29,7 +30,9 @@ export function startAppLinkPreviewRecheckWorker(opts: AppLinkPreviewRecheckWork
   let running = false;
   let stopped = false;
 
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running || stopped) return;
     running = true;
     try {

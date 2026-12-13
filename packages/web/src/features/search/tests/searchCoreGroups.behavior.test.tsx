@@ -15,6 +15,9 @@ import { ArtifactSearchHit } from "../../../apps/artifacts";
 import { useChannelStore } from "../../../store/channelStore";
 import type { Channel } from "../../../store/channelStore";
 import { useServerStore } from "../../../store/serverStore";
+import { useAgentStore } from "../../../store/agentStore";
+import type { Agent } from "../../../store/agentStore";
+import { AGENT_LOUNGE_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
 import { TestIntlProvider, renderWithIntl } from "../../../../tests/helpers/intl";
 import { EntityResultRow } from "../EntityResultRow";
 import { channelHitToEntity, personHitToEntity } from "../searchEntities";
@@ -61,7 +64,7 @@ afterEach(() => {
 
 const location = { pathname: "/s/server/search", search: "", hash: "", state: null, key: "k" };
 
-function useBoth({ query, isComposing = false, scoped = false }: { query: string; isComposing?: boolean; scoped?: boolean }) {
+function useBoth({ query, isComposing = false, scoped = false, agents = [] }: { query: string; isComposing?: boolean; scoped?: boolean; agents?: Agent[] }) {
   const entities = useSearchEntityResults({
     query,
     isComposing,
@@ -72,7 +75,7 @@ function useBoth({ query, isComposing = false, scoped = false }: { query: string
     searchEntityUsage: {},
     channels: [localChannel("local-alpha", "alpha-local"), localChannel("local-alpha-2", "alpha-two")],
     members: [],
-    agents: [],
+    agents,
     machines: [],
     currentUser: null,
     dmChannels: [],
@@ -410,4 +413,40 @@ test("an Artifact whose home conversation is archived is marked archived; absent
   cleanup();
   const live = renderWithIntl(<ArtifactSearchHit hit={card(false)} highlight={(text) => text} selected={false} onOpen={() => {}} />);
   assert.ok(live.queryByTestId("search-app-hit-archived") === null);
+});
+
+// Wherever an agent is found, its Lounge is found beside it, whether this
+// client holds that Lounge or not.
+test("⌘K: an agent found is followed by its Lounge (not held here), drawn as a Lounge; a deleted agent has none", async () => {
+  const serverState = useServerStore.getState();
+  useServerStore.setState({ current: { ...(serverState.current ?? {}), id: "server-1", role: "member" } } as never);
+  setServerFeatureFlagForTests("server-1", AGENT_LOUNGE_FLAG_KEY, true);
+  const kate = { id: "agent-kate", name: "kate", displayName: "Kate", status: "active" } as Agent;
+  const gone = { id: "agent-gone", name: "kate-old", displayName: null, status: "active", deletedAt: "2026-11-01T00:00:00.000Z" } as Agent;
+  useAgentStore.setState({ agents: [kate, gone] } as never);
+  useChannelStore.setState({ loungeChannels: [], dmlessLounges: [] } as never);
+  try {
+    answer = async (params) => (params.app === "people"
+      ? { groups: [{ app: "people", items: [personHit("agent-kate", { kind: "agent", name: "kate", displayName: "Kate" }), personHit("agent-gone", { kind: "agent", name: "kate-old" })], nextCursor: null, total: 2 }] }
+      : { groups: [{ app: params.app, items: [], nextCursor: null, total: 0 }] });
+    const hook = renderHook(() => useBoth({ query: "kate", agents: [kate, gone] }), { wrapper });
+    await waitFor(() => assert.equal(hook.result.current.entities.entityGroups.find((group) => group.id === "people")?.source, "server"));
+    const people = hook.result.current.entities.entityGroups.find((group) => group.id === "people")!;
+    assert.deepEqual(people.results.map((row) => row.key), ["agent:agent-kate", "lounge:agent-kate", "agent:agent-gone"], "the private chat, then its Lounge");
+    assert.equal(people.total, 3, "Show all reaches the Lounge rows too");
+    const lounge = people.results[1]!;
+    assert.equal(lounge.title, "Kate's Lounge");
+    assert.equal(lounge.channelId, null, "not held here: opened on pick");
+
+    const row = renderWithIntl(
+      <EntityResultRow result={lounge} returnHint={false} selected={false} agentAvatarUrl={null} humanMember={undefined} onResultContextMenu={() => {}} onResultClick={() => {}} />,
+    );
+    assert.match(row.container.textContent ?? "", /Kate's Lounge/);
+    assert.match(row.container.textContent ?? "", /Visible to everyone/);
+    assert.ok(row.container.querySelector("[data-testid='lounge-avatar-badge']") !== null, "the agent's face with the Lounge mark");
+  } finally {
+    useServerStore.setState(serverState, true);
+    useAgentStore.setState({ agents: [] } as never);
+    resetServerFeatureFlagsForTests();
+  }
 });

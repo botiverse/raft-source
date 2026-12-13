@@ -59,6 +59,11 @@ export interface ComposerField {
   isEditable(): boolean;
   /** The field's maximum length in UTF-16 units, or -1 for none. */
   readonly maxLength: number;
+  /**
+   * Calls `listener` after the text or the selection may have changed (typing, a caret move, `setValue`);
+   * the returned function stops it. The format bar's pressed state follows the field with it.
+   */
+  subscribe?(listener: () => void): () => void;
 }
 
 /** A quote reply's text segment (ComposerQuoteBlocks) rather than the composer's one field. */
@@ -78,8 +83,29 @@ function endTypingStep(field: HTMLTextAreaElement) {
   field.setSelectionRange(start, end, direction ?? undefined);
 }
 
+// What can move a textarea's caret or change its text, besides `setValue`.
+const TEXTAREA_CHANGE_EVENTS = ["select", "selectionchange", "input", "keyup", "pointerup", "focus"] as const;
+
 class TextareaComposerField implements ComposerField {
+  private readonly listeners = new Set<() => void>();
+
   constructor(readonly element: HTMLTextAreaElement) {}
+
+  subscribe(listener: () => void) {
+    const doc = this.element.ownerDocument;
+    // A document `selectionchange` while the textarea has focus: browsers that fire none at the textarea.
+    const onDocumentSelection = () => {
+      if (this.hasFocus()) listener();
+    };
+    for (const name of TEXTAREA_CHANGE_EVENTS) this.element.addEventListener(name, listener);
+    doc.addEventListener("selectionchange", onDocumentSelection);
+    this.listeners.add(listener);
+    return () => {
+      for (const name of TEXTAREA_CHANGE_EVENTS) this.element.removeEventListener(name, listener);
+      doc.removeEventListener("selectionchange", onDocumentSelection);
+      this.listeners.delete(listener);
+    };
+  }
 
   get maxLength() {
     return this.element.maxLength;
@@ -100,6 +126,7 @@ class TextareaComposerField implements ComposerField {
   setValue(value: string, caret?: number) {
     if (this.element.value !== value) this.element.value = value;
     if (caret !== undefined) this.element.setSelectionRange(caret, caret);
+    for (const listener of this.listeners) listener();
   }
 
   replaceRange({ from, to, text, selection, mode }: ComposerFieldEdit): boolean {
@@ -120,7 +147,7 @@ class TextareaComposerField implements ComposerField {
       if (typeof doc.execCommand !== "function") return false;
       if (!this.hasFocus()) field.focus({ preventScroll: true });
       field.setSelectionRange(from, to);
-      const inserted = doc.execCommand("insertText", false, text);
+      const inserted = doc.execCommand(text || from === to ? "insertText" : "delete", false, text);
       if (inserted && selection) field.setSelectionRange(selection.start, selection.end);
       return inserted;
     }
@@ -130,7 +157,8 @@ class TextareaComposerField implements ComposerField {
     // Through the browser's own edit, so Undo takes it back and React's
     // onChange sees it; where the browser refuses (no execCommand), the text
     // is written and an input event announces it.
-    const inserted = typeof doc.execCommand === "function" && doc.execCommand("insertText", false, text);
+    // No text: a delete (an empty insertText is not one everywhere).
+    const inserted = typeof doc.execCommand === "function" && doc.execCommand(text || from === to ? "insertText" : "delete", false, text);
     if (!inserted) {
       field.setRangeText(text, from, to, "end");
       field.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: mode === "paste" ? "insertFromPaste" : "insertText", data: text }));

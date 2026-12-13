@@ -1,4 +1,4 @@
-import { Badge, Button, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowMeta, ListRowTitle, ListRowTop, toast, ScrollArea } from "@botiverse/raft-ui";
+import { Badge, Button, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowMeta, ListRowTitle, ListRowTop, ScrollArea } from "@botiverse/raft-ui";
 import { AppWindow } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -24,6 +24,11 @@ import { appsToFocusAfterRevoke, groupGrantsByApp, revokeGrantFailure } from "./
 import type { AgentIntegrationItem, RevokeGrantFailure } from "./agentAppGrants";
 import { RevokeAppGrantsDialog } from "./RevokeAppGrantsDialog";
 import { AgentMcpAppRow, agentHasMcpApp } from "./AgentMcpAppRow";
+import { McpModelAgentAppRows } from "../settings/mcpApps/accountModel/McpModelAgentAppRows";
+import { useMcpAccountModelFlag } from "../settings/mcpApps/accountModel/useMcpModelRead";
+import { AGENT_APPS_CONTAINER_CLASS, AGENT_APP_ROWS_CLASS } from "./agentAppRowLayout";
+import ConfirmDialog from "../ConfirmDialog";
+import { useAgentStore } from "../../store/agentStore";
 import { AppEventFilterButton } from "./AppEventFilterButton";
 import { GrantableAppOption } from "./GrantableAppOption";
 import { GrantScopeCheckbox, PlainScope } from "./GrantScopeCheckbox";
@@ -32,8 +37,6 @@ import { McpAgentConnectionDrawer } from "./McpAgentConnectionDrawer";
 import { initialMcpCandidate, mcpGrantConnectionId, McpConnectionCandidates } from "./McpConnectionCandidates";
 import { mcpAppErrorMessage } from "../settings/mcpApps/mcpAppApi";
 import type { McpConnectionAuthorizationView } from "../settings/mcpApps/mcpAppApi";
-import { trackUndoOffered, trackUndoUsed } from "../../analytics/confirmUndo";
-import { useServerStore } from "../../store/serverStore";
 
 export interface GrantableApp {
   clientId: string;
@@ -52,6 +55,8 @@ function mcpGrantableApp(server: ManagedMcpServerView): GrantableApp {
 }
 
 const APPROVE_REQUEST_BODY = { remember: true };
+/** Every row's Revoke on the Apps list, MCP Apps' and ordinary Apps', in order. */
+const REVOKE_BUTTONS = "[data-testid^='agent-mcp-app-revoke-'], [data-testid^='agent-app-revoke-']";
 const EMPTY_BODY = {};
 
 const EVENT_STATUS_VARIANT: Record<AgentAppEventSummary["status"], "success" | "warning" | "muted"> = {
@@ -430,14 +435,14 @@ function AgentAppEventsSection({ agentId }: { agentId: string }) {
 }
 
 /**
- * The Agent panel's Apps tab, one list for every kind of App: each MCP App with this Agent's
- * Connection state (the server default, pinned, needs sign-in, authorization expired, switched off)
- * and the apps that can act for this agent (and how they got access); then pending requests,
- * granting access on the agent's behalf, and the events apps sent to it.
+ * The Agent panel's Apps tab (v33 D2 agent-penny, accounts-14..16): "Apps {agent} can use", one row per
+ * App saying which account it uses (an MCP App's team account or someone's own, with a badge when it
+ * needs signing in; a Raft App signs in as itself), Change account and Revoke, both kinds asking
+ * before Revoke; then pending requests, granting access on the agent's behalf, and the events apps
+ * sent to it. No descriptions, dates, grant sources or raw permissions on the rows.
  *
- * An MCP App is shown like an ordinary App's grant: only while the Agent has it (granted
- * automatically or by a person), with the same source line, status and Revoke; a revoked or never
- * granted one is offered by Grant access, as an ordinary App is. Its one extra is the Connection.
+ * An MCP App is listed only while the Agent has it (granted automatically or by a person); a
+ * revoked or never granted one is offered by Grant access, as an ordinary App is.
  *
  * `canManageAgentAccess` -- the agent's creator or `manageExternalAuth` -- governs every action for
  * both kinds (grant, revoke, approve, and an MCP App's Connection). The server enforces the same
@@ -461,6 +466,12 @@ export default function AgentAppAccessTab({
   const [mcpApps, setMcpApps] = useState<ManagedMcpServerView[]>([]);
   const [mcpError, setMcpError] = useState("");
   const [changing, setChanging] = useState<ManagedMcpServerView | null>(null);
+  /** An MCP App's Revoke being confirmed. */
+  const [revokingMcp, setRevokingMcp] = useState<ManagedMcpServerView | null>(null);
+  const agentName = useAgentStore((state) => {
+    const agent = state.agents.find((candidate) => candidate.id === agentId);
+    return agent?.displayName || agent?.name || "";
+  });
   /** An ordinary App's Revoke being confirmed: the grants still to revoke, and whether a try failed. */
   const [revoking, setRevoking] = useState<(RevokeAppGrantsTarget & { failures: Record<string, RevokeGrantFailure> | null }) | null>(null);
   /** Where focus goes when a revoke closes its dialog (set just before); null returns it to the opener. */
@@ -478,6 +489,7 @@ export default function AgentAppAccessTab({
     setGranting(false);
     setChanging(null);
     setRevoking(null);
+    setRevokingMcp(null);
   }
 
   // Each load is numbered; only the latest one may write. Switching Agents also clears the lists at
@@ -498,45 +510,34 @@ export default function AgentAppAccessTab({
     void loadMcpApps();
   }, [loadMcpApps]);
 
-  // An MCP App's Revoke changes the Agent (others) and can be changed back exactly: the
-  // assignment keeps its Connection and tool restriction, and `enabled: true` with nothing else
-  // restores them (managedMcpService.setManagedMcpAssignment). So it acts at once and offers
-  // Undo (Raft DS › Feedback, "Confirming"). An ordinary App's Revoke can't be (below).
-  // The Undo toast outlives a switch to another Agent: its write still goes to the Agent it was
-  // revoked on, but only that Agent's tab may reload or show its error.
+  // An MCP App's Revoke asks first (v33 D2 agent-revoke, accounts-16): the agent can't use the App until someone gives
+  // it access again. Its write goes to the Agent it was asked on; only that Agent's tab reloads.
   const shownAgentRef = useRef(agentId);
   shownAgentRef.current = agentId;
-  const setMcpEnabled = useCallback(async (server: ManagedMcpServerView, enabled: boolean) => {
-    const stillShown = () => shownAgentRef.current === agentId;
-    if (stillShown()) setMcpError("");
+  const askRevokeMcpApp = useCallback((server: ManagedMcpServerView) => setRevokingMcp(server), []);
+  const closeRevokeMcp = useCallback(() => setRevokingMcp(null), []);
+  /** Where focus goes when an MCP App's Revoke took its row: the next row's Revoke, else the one before, else Grant access. */
+  const revokeMcpFocusId = useRef<string | null>(null);
+  // A failure stays in the dialog with why (ConfirmDialog shows a thrown error), as an ordinary App's does.
+  const confirmRevokeMcp = useCallback(async () => {
+    if (!revokingMcp) return;
+    const ids = [...(appsSectionRef.current?.querySelectorAll<HTMLElement>(REVOKE_BUTTONS) ?? [])].map((button) => button.dataset.testid ?? "");
+    const at = ids.indexOf(`agent-mcp-app-revoke-${revokingMcp.id}`);
+    revokeMcpFocusId.current = at >= 0 ? ids[at + 1] ?? ids[at - 1] ?? null : null;
     try {
-      await api.put(`/mcp/agents/${agentId}/assignments/${server.id}`, { enabled });
-      if (stillShown()) await loadMcpApps();
-      return true;
+      await api.put(`/mcp/agents/${agentId}/assignments/${revokingMcp.id}`, { enabled: false });
     } catch (err) {
-      if (stillShown()) setMcpError(errorText(err, formatMessageRef.current({ id: enabled ? "agent.mcpApps.undoRevokeFailed" : "agent.detail.revokeIntegrationFailed" })));
-      return false;
+      throw new Error(errorText(err, formatMessageRef.current({ id: "agent.detail.revokeIntegrationFailed" })));
     }
-  }, [agentId, loadMcpApps]);
-  const handleRevokeMcpApp = useCallback((server: ManagedMcpServerView) => {
-    // The undo events stay on the server the revoke was made on (the toast lasts 8 seconds).
-    const serverId = useServerStore.getState().current?.id;
-    void setMcpEnabled(server, false).then((revoked) => {
-      if (!revoked) return;
-      trackUndoOffered("mcp_app_revoke", serverId);
-      const toastId = toast.success(formatMessageRef.current({ id: "agent.mcpApps.revokedToast" }, { app: server.name }), {
-        action: {
-          label: formatMessageRef.current({ id: "agent.mcpApps.revokeUndo" }),
-          onClick: () => {
-            toast.dismiss(toastId);
-            void setMcpEnabled(server, true).then((restored) => {
-              trackUndoUsed("mcp_app_revoke", restored ? "undone" : "failed", serverId);
-            });
-          },
-        },
-      });
-    });
-  }, [setMcpEnabled]);
+    if (shownAgentRef.current === agentId) await loadMcpApps();
+  }, [agentId, loadMcpApps, revokingMcp]);
+  const focusAfterRevokeMcp = useCallback(() => {
+    const id = revokeMcpFocusId.current;
+    const target = (id ? appsSectionRef.current?.querySelector<HTMLElement>(`[data-testid="${CSS.escape(id)}"]`) : null) ?? grantAccessRef.current ?? appsSectionRef.current;
+    if (!target) return false;
+    target.focus();
+    return true;
+  }, []);
   // An ordinary App's Revoke takes what granting again doesn't give back: its tokens are revoked
   // and its automatic grant is blocked (oauthService.revokeGrant), so the App has to ask again.
   // So it asks first (Raft DS › Feedback, "Confirming": a key others hold stops working).
@@ -654,8 +655,13 @@ export default function AgentAppAccessTab({
     () => (revoking ? items.filter((item) => item.type === "active" && revoking.grantIds.includes(item.id)) : []),
     [items, revoking],
   );
+  // The account model (#wg-apps-ux:#61): every MCP App is listed with the account the Agent uses, display only; none is granted here.
+  const accountModel = useMcpAccountModelFlag();
   const grantedMcpApps = useMemo(() => mcpApps.filter(agentHasMcpApp), [mcpApps]);
-  const grantableMcpApps = useMemo(() => mcpApps.filter((server) => !agentHasMcpApp(server)).map(mcpGrantableApp), [mcpApps]);
+  const mcpRows = useMemo(() => grantedMcpApps.map((server) => (
+    <AgentMcpAppRow key={server.id} server={server} agentName={agentName || formatMessage({ id: "agent.mcpApps.accounts.thisAgent" })} canChange={canManageAgentAccess} onChange={setChanging} onRevoke={askRevokeMcpApp} />
+  )), [agentName, askRevokeMcpApp, canManageAgentAccess, formatMessage, grantedMcpApps]);
+  const grantableMcpApps = useMemo(() => (accountModel ? [] : mcpApps.filter((server) => !agentHasMcpApp(server)).map(mcpGrantableApp)), [accountModel, mcpApps]);
 
   return (
     // The Apps tab scrolls in a raft-ui ScrollArea, its padding and spacing
@@ -712,8 +718,9 @@ export default function AgentAppAccessTab({
         className="stack-y-3 outline-none"
         data-testid="agent-apps-section"
       >
+        {/* v33 D2 agent-penny: "Apps Penny can use", and what the list says of each, which account it uses. */}
         <SectionHeader
-          label={formatMessage({ id: "agent.detail.applications" })}
+          label={agentName ? formatMessage({ id: "agent.apps.listTitle" }, { agent: agentName }) : formatMessage({ id: "agent.detail.applications" })}
           action={loading
             ? <span className="text-caption text-foreground-hint">{formatMessage({ id: "common.loading" })}</span>
             : canManageAgentAccess && !granting
@@ -728,26 +735,42 @@ export default function AgentAppAccessTab({
             onDone={finishGranting}
           />
         )}
-        {apps.length === 0 && grantedMcpApps.length === 0 ? (
+        {apps.length === 0 && (accountModel ? mcpApps : grantedMcpApps).length === 0 ? (
           <div className="text-callout text-foreground-hint">{formatMessage({ id: "agent.detail.noConnectedApps" })}</div>
         ) : (
-          <ListRowGroup data-testid="agent-apps-list">
-            {grantedMcpApps.map((server) => (
-              <AgentMcpAppRow key={server.id} server={server} canChange={canManageAgentAccess} onChange={setChanging} onRevoke={handleRevokeMcpApp} />
-            ))}
-            {apps.map((app) => (
-              <AgentAppGrantsRow key={app.clientId} app={app} canManageAgentAccess={canManageAgentAccess} onRevoke={startRevoke} />
-            ))}
-          </ListRowGroup>
+          <div className={AGENT_APPS_CONTAINER_CLASS}>
+            <ListRowGroup className={AGENT_APP_ROWS_CLASS} data-testid="agent-apps-list">
+              {accountModel ? <McpModelAgentAppRows agentId={agentId} agentName={agentName || formatMessage({ id: "agent.mcpApps.accounts.thisAgent" })} fallback={mcpRows} /> : mcpRows}
+              {apps.map((app) => (
+                <AgentAppGrantsRow key={app.clientId} app={app} canManageAgentAccess={canManageAgentAccess} onRevoke={startRevoke} />
+              ))}
+            </ListRowGroup>
+          </div>
         )}
       </div>
 
       <AgentAppEventsSection agentId={agentId} />
 
+      {revokingMcp && canManageAgentAccess ? (
+        <ConfirmDialog
+          title={formatMessage({ id: "agent.apps.revokeFromTitle" }, { app: revokingMcp.name, agent: agentName || formatMessage({ id: "agent.mcpApps.accounts.thisAgent" }) })}
+          message={formatMessage({ id: "agent.mcpApps.revokeConfirmMessage" }, { app: revokingMcp.name, agent: agentName || formatMessage({ id: "agent.mcpApps.accounts.thisAgent" }) })}
+          confirmLabel={formatMessage({ id: "agent.detail.revoke" })}
+          confirmTestId="agent-mcp-app-revoke-confirm"
+          analyticsDialog="agent_app_revoke"
+          plainMessage
+          finalFocus={focusAfterRevokeMcp}
+          closeOnConfirm
+          size="sm"
+          onConfirm={confirmRevokeMcp}
+          onClose={closeRevokeMcp}
+        />
+      ) : null}
+
       {revoking && canManageAgentAccess ? (
         <RevokeAppGrantsDialog
           appName={revoking.name}
-          whole={revoking.whole}
+          agentName={agentName}
           grants={revokingGrants}
           failures={revoking.failures}
           finalFocus={revokeFocusRef}

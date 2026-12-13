@@ -239,7 +239,7 @@ export async function resolveChannelActorContextsMany(
  * H's active copy (`appointed`). Scopes where they are neither are absent.
  * The same rule as a roster's `isManager` (getComputedJointHumanPublicRowsForScopes).
  */
-async function readJointPersonHostBasis(
+export async function readJointPersonHostBasis(
   scopes: readonly { jointId: string; localChannelId: string; hostServerId: string }[],
   userId: string,
   executor: DatabaseExecutor,

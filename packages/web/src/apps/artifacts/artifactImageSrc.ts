@@ -1,7 +1,7 @@
 import { useContext, useEffect, useState } from "react";
 import { ARTIFACT_INLINE_IMAGE_TYPES, artifactFileType } from "@botiverse/raft-shared";
-import { ArtifactFileReaderContext, artifactSource, useKeyedLoadWithError } from "./artifactSource";
-import type { ArtifactFileTarget } from "./artifactSource";
+import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactLoadHelpers";
+import type { ArtifactFileTarget } from "./artifactApi";
 
 // Its own module, not ArtifactContent's: a message's Artifact card shows its
 // cover with it (artifactCardPicture), and the card is on the first screen
@@ -27,7 +27,15 @@ export function useArtifactImageSrc(file: ArtifactFileTarget | null): string | n
   // Not an inline type by its path: never fetched.
   const fetchable = file !== null && SHELL_IMAGE_TYPES.has(pathType);
   const reader = useContext(ArtifactFileReaderContext);
-  const blob = useKeyedLoadWithError(key, () => (file ? (reader ?? artifactSource()).readBytes(file) : Promise.reject(new Error("no file"))), fetchable);
+  const blob = useKeyedLoadWithError(
+    key,
+    async () => {
+      if (!file) throw new Error("no file");
+      const resolved = reader ?? (await import("./artifactSource")).artifactSource();
+      return resolved.readBytes(file);
+    },
+    fetchable,
+  );
   const allowed = !!blob && SHELL_IMAGE_TYPES.has(pathType) && mimeOf(blob.type) === pathType;
   const [src, setSrc] = useState<string | null>(null);
   useEffect(() => {

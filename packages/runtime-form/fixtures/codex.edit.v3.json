@@ -64,7 +64,6 @@
       },
       "reasoningEffort": {
         "label": "Reasoning",
-        "hint": "Available values depend on the selected model.",
         "choices": {
           "off": {
             "label": "No reasoning",
@@ -102,19 +101,19 @@
       },
       "fastMode": {
         "label": "Fast mode",
-        "hint": "Launch this runtime with higher speed at a higher cost per token."
+        "hint": "Faster replies, at a higher cost per token."
       },
       "speed": {
         "label": "Speed",
-        "hint": "Speeds this model offers on this computer's Codex account. Faster speeds use more of your plan."
+        "hint": "Faster speeds use more of your plan."
       },
       "codexAccess": {
         "label": "Access",
-        "hint": "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.",
+        "hint": "Changing it restarts the agent if it's running. It won't remember the conversation in progress. Its memory and files are kept.",
         "choices": {
           "full": {
-            "label": "All Access (default)",
-            "description": "Codex runs with full access, as today."
+            "label": "Full access (default)",
+            "description": "No limit on where Codex can write."
           },
           "auto": {
             "label": "Auto",
@@ -122,13 +121,12 @@
           },
           "inherit": {
             "label": "Use this Computer's Codex config",
-            "description": "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work."
+            "description": "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined, unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work."
           }
         }
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     },
     "rules": [

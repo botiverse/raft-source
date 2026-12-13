@@ -1120,6 +1120,36 @@ test("thread replies rebaseline refuses missing parent authority instead of inve
   assert.deepEqual(calls, [], "without parent scope, rebaseline must not fall back to a thread-only count");
 });
 
+test("thread replies rebaseline snapshot carries each reply's attachment count", async () => {
+  api.get = (async (url: string) => {
+    if (url === "/messages/channel/thread-channel-1?limit=3") {
+      return {
+        data: {
+          messages: [
+            { ...threadUpdate(1).latestReply, content: "[2 attachments]", attachments: [{ id: "a" }, { id: "b" }] },
+            { ...threadUpdate(2).latestReply, attachments: [] },
+          ],
+          historyLimited: false,
+        },
+      };
+    }
+    if (url === `/channels/${channelId}/threads/parent-thread-1`) {
+      return { data: { threadChannelId: "thread-channel-1", replyCount: 2 } };
+    }
+    throw new Error(`unexpected API call ${url}`);
+  }) as typeof api.get;
+
+  const snapshot = await requestThreadRepliesRebaselineSnapshot({
+    parentMessageId: "parent-thread-1",
+    parentChannelId: channelId,
+    threadChannelId: "thread-channel-1",
+    epoch: "epoch-a",
+  });
+  assert.ok(snapshot);
+  assert.equal(snapshot.replies[0]?.attachmentCount, 2);
+  assert.equal(snapshot.replies[1] !== undefined && "attachmentCount" in snapshot.replies[1], false, "no attachments: no field");
+});
+
 test("thread replies bridge: server and sync-core resets clear reply scopes", () => {
   resetThreadStore();
   useThreadStore.getState().hydrateReplyScope("parent-thread-1", [{
@@ -1296,7 +1326,7 @@ test("sync:resume carries the horizon and takes the next one from the response",
 
   handler("rooms:joined")();
   const resume = emitted.find((entry) => entry.event === "sync:resume");
-  assert.deepEqual(resume?.args[0], { lastSeq: 40, sinceHorizon: "1200", cause: "load" });
+  assert.deepEqual(resume?.args[0], { lastSeq: 40, sinceHorizon: "1200", cause: "load", catchUp: "refresh" });
 
   handler("sync:resume:response")({ messages: [], currentSeq: 40, hasMore: false, horizon: "1350" });
   assert.equal(useMessageStore.getState().syncHorizon, "1350");
@@ -1314,7 +1344,7 @@ test("sync:resume without a horizon yet is sent exactly as before", async () => 
   const { emitted, handler } = recordingBindings();
 
   handler("rooms:joined")();
-  assert.deepEqual(emitted.find((entry) => entry.event === "sync:resume")?.args[0], { lastSeq: 40, cause: "load" });
+  assert.deepEqual(emitted.find((entry) => entry.event === "sync:resume")?.args[0], { lastSeq: 40, cause: "load", catchUp: "refresh" });
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1351,18 +1381,18 @@ test("sync:resume sends the ids message:new brought since the horizon as heldIds
 
   handler("rooms:joined")();
   const resume = emitted.find((entry) => entry.event === "sync:resume");
-  assert.deepEqual(resume?.args[0], { lastSeq: 44, sinceHorizon: "1200", heldIds: [heldId(1), heldId(2)], cause: "load" });
+  assert.deepEqual(resume?.args[0], { lastSeq: 44, sinceHorizon: "1200", heldIds: [heldId(1), heldId(2)], cause: "load", catchUp: "refresh" });
 
   // The response's horizon replaces this one: a new, empty set.
   handler("sync:resume:response")({ messages: [], currentSeq: 44, hasMore: false, horizon: "1350" });
   handler("rooms:joined")();
-  assert.deepEqual(emitted.filter((entry) => entry.event === "sync:resume")[1]?.args[0], { lastSeq: 44, sinceHorizon: "1350", cause: "reconnect" });
+  assert.deepEqual(emitted.filter((entry) => entry.event === "sync:resume")[1]?.args[0], { lastSeq: 44, sinceHorizon: "1350", cause: "reconnect", catchUp: "refresh" });
 
   // Held since the new horizon, and kept by a response that returns the same horizon.
   handler("message:new")(liveMessage(45, heldId(4)));
   handler("sync:resume:response")({ messages: [], currentSeq: 45, hasMore: false, horizon: "1350" });
   handler("rooms:joined")();
-  assert.deepEqual(emitted.filter((entry) => entry.event === "sync:resume")[2]?.args[0], { lastSeq: 45, sinceHorizon: "1350", heldIds: [heldId(4)], cause: "reconnect" });
+  assert.deepEqual(emitted.filter((entry) => entry.event === "sync:resume")[2]?.args[0], { lastSeq: 45, sinceHorizon: "1350", heldIds: [heldId(4)], cause: "reconnect", catchUp: "refresh" });
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1377,7 +1407,7 @@ test("heldIds: a live message the window does not keep (newer history unloaded) 
   handler("message:new")(liveMessage(90, heldId(11))); // past a seq jump with hasNewer: loadNewer's to fetch
   assert.equal(useMessageStore.getState().channelMessages[channelId]?.some((m) => m.id === heldId(11)), false);
   handler("rooms:joined")();
-  assert.deepEqual(emitted.find((entry) => entry.event === "sync:resume")?.args[0], { lastSeq: 90, sinceHorizon: "1200", cause: "load" });
+  assert.deepEqual(emitted.find((entry) => entry.event === "sync:resume")?.args[0], { lastSeq: 90, sinceHorizon: "1200", cause: "load", catchUp: "refresh" });
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1394,12 +1424,12 @@ test("heldIds: none without a horizon, none over 200 until the horizon is replac
   // No horizon: the resume is today's, whatever came live.
   handler("message:new")(liveMessage(41, heldId(1)));
   handler("rooms:joined")();
-  assert.deepEqual(resumes()[0], { lastSeq: 41, cause: "load" });
+  assert.deepEqual(resumes()[0], { lastSeq: 41, cause: "load", catchUp: "refresh" });
 
   // The starting horizon replaces null: what came before it is not held.
   handler("sync:resume:response")({ messages: [], currentSeq: 41, hasMore: false, horizon: "1200" });
   handler("rooms:joined")();
-  assert.deepEqual(resumes()[1], { lastSeq: 41, sinceHorizon: "1200", cause: "reconnect" });
+  assert.deepEqual(resumes()[1], { lastSeq: 41, sinceHorizon: "1200", cause: "reconnect", catchUp: "refresh" });
 
   // Exactly 200: all sent.
   for (let i = 0; i < 200; i += 1) handler("message:new")(liveMessage(100 + i, heldId(100 + i)));
@@ -1409,7 +1439,7 @@ test("heldIds: none without a horizon, none over 200 until the horizon is replac
   handler("message:new")(liveMessage(400, heldId(400)));
   handler("message:new")(liveMessage(401, heldId(401)));
   handler("rooms:joined")();
-  assert.deepEqual(resumes()[3], { lastSeq: 401, sinceHorizon: "1200", cause: "reconnect" });
+  assert.deepEqual(resumes()[3], { lastSeq: 401, sinceHorizon: "1200", cause: "reconnect", catchUp: "refresh" });
 
   // hasMore: the visible scopes are re-read; no follow-up resume goes out. The new horizon clears the overflow.
   const scopeSyncsBefore = visibleScopeSyncs;
@@ -1418,7 +1448,7 @@ test("heldIds: none without a horizon, none over 200 until the horizon is replac
   assert.equal(resumes().length, 4, "a hasMore round sends no follow-up sync:resume");
   handler("message:new")(liveMessage(402, heldId(402)));
   handler("rooms:joined")();
-  assert.deepEqual(resumes()[4], { lastSeq: 402, sinceHorizon: "1500", heldIds: [heldId(402)], cause: "reconnect" });
+  assert.deepEqual(resumes()[4], { lastSeq: 402, sinceHorizon: "1500", heldIds: [heldId(402)], cause: "reconnect", catchUp: "refresh" });
 
   // A server reset (registerServerReset) drops the horizon and the set with it.
   assert.deepEqual(liveHeldIdsForResume(), [heldId(402)]);
@@ -1547,12 +1577,12 @@ test("a fresh page starts sync:resume at its first history read's (seq, horizon)
   assert.equal(useMessageStore.getState().syncHorizon, "5000");
 
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load", catchUp: "refresh" }]);
 
   handler("sync:resume:response")({ messages: [], currentSeq: 900, hasMore: false, horizon: "5200" });
   handler("connect")();
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted)[1], { lastSeq: 900, sinceHorizon: "5200", cause: "reconnect" }, "later resumes are reconnects");
+  assert.deepEqual(resumes(emitted)[1], { lastSeq: 900, sinceHorizon: "5200", cause: "reconnect", catchUp: "refresh" }, "later resumes are reconnects");
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1566,7 +1596,7 @@ test("a socket horizon taken before the first history read keeps the page's newe
   serveLatestPage({ "x-sync-horizon": "5000", "x-sync-seq": "900" });
   await useMessageStore.getState().loadMessages(freshChannelId);
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, sinceHorizon: "4000", cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, sinceHorizon: "4000", cause: "load", catchUp: "refresh" }]);
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1576,14 +1606,14 @@ test("an older server's page (no X-Sync-Seq) starts sync:resume as before", asyn
   serveLatestPage({ "x-sync-horizon": "5000" });
   await useMessageStore.getState().loadMessages(freshChannelId);
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, sinceHorizon: "5000", cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, sinceHorizon: "5000", cause: "load", catchUp: "refresh" }]);
 
   freshPage();
   const older = recordingBindings();
   serveLatestPage({});
   await useMessageStore.getState().loadMessages(freshChannelId);
   older.handler("rooms:joined")();
-  assert.deepEqual(resumes(older.emitted), [{ lastSeq: 7, cause: "load" }]);
+  assert.deepEqual(resumes(older.emitted), [{ lastSeq: 7, cause: "load", catchUp: "refresh" }]);
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1594,7 +1624,7 @@ test("a page that was not the only history read does not take the seq", async ()
   await useMessageStore.getState().syncGap("channel-other", { sinceSeq: 5 });
   await useMessageStore.getState().loadMessages(freshChannelId);
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 7, cause: "load", catchUp: "refresh" }]);
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1615,7 +1645,7 @@ test("a server switch starts a new sync position: its first page's pair, and its
   serveLatestPage({ "x-sync-horizon": "6000", "x-sync-seq": "950" });
   await useMessageStore.getState().loadMessages(freshChannelId);
   second.handler("rooms:joined")();
-  assert.deepEqual(resumes(second.emitted), [{ lastSeq: 950, sinceHorizon: "6000", cause: "load" }]);
+  assert.deepEqual(resumes(second.emitted), [{ lastSeq: 950, sinceHorizon: "6000", cause: "load", catchUp: "refresh" }]);
   second.handler("connect")();
   second.handler("rooms:joined")();
   assert.equal(resumes(second.emitted)[1]?.cause, "reconnect");
@@ -1632,7 +1662,7 @@ test("rooms:joined before the first page lands: the page's pair sends the resume
 
   serveLatestPage({ "x-sync-horizon": "5000", "x-sync-seq": "900" });
   await useMessageStore.getState().loadMessages(freshChannelId);
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load", catchUp: "refresh" }]);
   // A later page owes nothing more; the next connection's join resumes as a reconnect.
   await useMessageStore.getState().loadMessages(freshChannelId);
   assert.equal(resumes(emitted).length, 1);
@@ -1652,7 +1682,7 @@ test("a join owed by a dropped connection is not sent: the next connection's roo
   await useMessageStore.getState().loadMessages(freshChannelId);
   assert.deepEqual(resumes(emitted), [], "not before this connection has joined its rooms");
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 900, sinceHorizon: "5000", cause: "load", catchUp: "refresh" }]);
   await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
@@ -1672,7 +1702,7 @@ test("a rooms:joined that did resume (a live message raised lastSeq first) owes 
   handler("connect")();
   handler("message:new")({ ...message(50, "live before the page"), id: "message-live-before-page" });
   handler("rooms:joined")();
-  assert.deepEqual(resumes(emitted), [{ lastSeq: 50, cause: "load" }]);
+  assert.deepEqual(resumes(emitted), [{ lastSeq: 50, cause: "load", catchUp: "refresh" }]);
   serveLatestPage({ "x-sync-horizon": "5000", "x-sync-seq": "900" });
   await useMessageStore.getState().loadMessages(freshChannelId);
   assert.equal(resumes(emitted).length, 1);

@@ -26,10 +26,16 @@
 
 import { randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
-import type { AgentMessage } from "@botiverse/raft-shared";
+import {
+  applyInboxMessageMutation,
+  formatWorkerProgressItem,
+  workerNamedHead,
+  workerReportSummary,
+  type AgentMessage,
+  type NormalizedAgentInboxPurgeFilter,
+} from "@botiverse/raft-shared";
 import { agentStateFile, readPlainSmallFile, writeAgentStateText } from "../agentStateFiles";
 import { formatAgentMessageVisibleTarget } from "../agentVisibleDeliveryLedger";
-import { formatWorkerProgressItem, workerReportSummary } from "@botiverse/raft-shared";
 import { requestTargetKey } from "./delegationTable";
 import { migrateLegacyFocus } from "./workerFocusStore";
 
@@ -86,7 +92,9 @@ interface ParentRecord {
   notes: WorkerNote[];
 }
 
-const FILE = "worker-inbox.json";
+/** In `.agent-state/<parent>/`. */
+export const WORKER_INBOX_FILE = "worker-inbox.json";
+const FILE = WORKER_INBOX_FILE;
 const MAX_BYTES = 4 * 1024 * 1024;
 /** Items kept per parent (read ones go first). */
 const MAX_ITEMS = 100;
@@ -104,9 +112,17 @@ export class WorkerParentInbox {
 
   constructor(private readonly agentsDir: string, private readonly now: () => number = Date.now) {}
 
-  addItem(parentAgentId: string, item: Omit<WorkerInboxItem, "itemId" | "createdAt" | "read">): WorkerInboxItem {
+  /**
+   * #40 `--name`: a Worker's name of its parent's, which an item's head shows after its id (`w3 reviewer (#eng:#7)
+   * delivered:`): the WorkerHost's (a live Worker's, else its record's). Never in a Worker's own text.
+   */
+  labelOf: (parentAgentId: string, worker: string) => string | null = () => null;
+
+  /** `label`: the Worker's name when the caller has it (a leftover's record after a restart); absent: `labelOf`. */
+  addItem(parentAgentId: string, item: Omit<WorkerInboxItem, "itemId" | "createdAt" | "read">, label?: string | null): WorkerInboxItem {
     const record = this.recordOf(parentAgentId);
-    const full: WorkerInboxItem = { ...item, itemId: randomUUID(), createdAt: new Date(this.now()).toISOString(), read: false };
+    const head = workerNamedHead(item.head, item.worker, label !== undefined ? label : this.labelOf(parentAgentId, item.worker));
+    const full: WorkerInboxItem = { ...item, head, itemId: randomUUID(), createdAt: new Date(this.now()).toISOString(), read: false };
     record.items.push(full);
     while (record.items.length > MAX_ITEMS) {
       const readIndex = record.items.findIndex((each) => each.read);
@@ -144,13 +160,15 @@ export class WorkerParentInbox {
     const items = unread.map((item) => ({ ...item, read: false }));
     if (progress && !progress.seen) {
       progress.seen = true;
+      const progressItem = formatWorkerProgressItem({ worker: progress.worker, object: progress.object, text: progress.text });
       const asItem: WorkerInboxItem = {
         itemId: progress.itemId,
         target: progress.target,
         worker: progress.worker,
         object: progress.object,
         createdAt: progress.createdAt,
-        ...formatWorkerProgressItem({ worker: progress.worker, object: progress.object, text: progress.text }),
+        ...progressItem,
+        head: workerNamedHead(progressItem.head, progress.worker, this.labelOf(parentAgentId, progress.worker)),
         summary: workerReportSummary("progress"),
         read: false,
       };
@@ -256,6 +274,12 @@ export class WorkerParentInbox {
     this.write(parentAgentId);
   }
 
+  /** Whether an item for `target` (`worker:<name>`) waits unread, held or not (the no-output notice waits behind it). */
+  hasUnread(parentAgentId: string, target: string): boolean {
+    const key = target.trim().toLowerCase();
+    return this.recordOf(parentAgentId).items.some((item) => !item.read && item.target === key);
+  }
+
   /** Whether one of its items for `target` ends its row with `summary` (read or not). */
   hasItem(parentAgentId: string, target: string, summary: string): boolean {
     return this.recordOf(parentAgentId).items.some((item) => item.target === target && item.summary === summary);
@@ -273,6 +297,74 @@ export class WorkerParentInbox {
       record.handBack.push(entry);
     }
     this.write(parentAgentId);
+  }
+
+  /** Every delivery still queued to be handed back, held ones too, in order (a move packs them: workerMovedHandBack.ts). */
+  queuedHandBack(parentAgentId: string): WorkerHandBack[] {
+    return this.recordOf(parentAgentId).handBack.map((entry) => ({ ...entry }));
+  }
+
+  /**
+   * The first `count` queued deliveries left with a move (they are in its
+   * workspace now): they leave the queue and are NOT remembered as handed
+   * back, so a cancelled move's restart here takes them back from the
+   * workspace. Called right after `queuedHandBack`, with nothing in between.
+   */
+  dropQueuedHandBack(parentAgentId: string, count: number): void {
+    if (count <= 0) return;
+    this.recordOf(parentAgentId).handBack.splice(0, count);
+    this.write(parentAgentId);
+  }
+
+  /**
+   * What else of this record a move packs (workerMovedHandBack.ts): the
+   * unread `worker:<name>` items (end items, reports, a kept directory's
+   * item) and the `end --waiting-on` notes, oldest first.
+   */
+  movableItemsAndNotes(parentAgentId: string): { items: WorkerInboxItem[]; notes: WorkerNote[] } {
+    const record = this.recordOf(parentAgentId);
+    return { items: record.items.filter((item) => !item.read).map((item) => ({ ...item })), notes: record.notes.map((note) => ({ ...note, targets: [...note.targets] })) };
+  }
+
+  /** These items and every note left with a move (they are in its workspace now). Called right after `movableItemsAndNotes`. */
+  dropMovedItemsAndNotes(parentAgentId: string, itemIds: ReadonlySet<string>, notes: boolean): void {
+    const record = this.recordOf(parentAgentId);
+    const before = record.items.length + record.notes.length;
+    record.items = record.items.filter((item) => !itemIds.has(item.itemId));
+    if (notes) record.notes = [];
+    if (record.items.length + record.notes.length !== before) this.write(parentAgentId);
+  }
+
+  /**
+   * A move's packed items and notes, back in this record: an item whose id is
+   * here already is skipped; a note is skipped when one for its conversation
+   * is here already. The start adopts them before the server's end reports
+   * (core.ts), so an end report of a launch whose item came in the pack is
+   * skipped there (`hasLaunchItem`). How many of each were added.
+   */
+  adoptMovedItemsAndNotes(parentAgentId: string, items: readonly WorkerInboxItem[], notes: readonly WorkerNote[]): { items: number; notes: number } {
+    const record = this.recordOf(parentAgentId);
+    const ids = new Set(record.items.map((item) => item.itemId));
+    let addedItems = 0;
+    for (const item of items) {
+      if (ids.has(item.itemId)) continue;
+      ids.add(item.itemId);
+      record.items.push({ ...item, read: false });
+      addedItems += 1;
+    }
+    record.items.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    while (record.items.length > MAX_ITEMS) {
+      const readIndex = record.items.findIndex((each) => each.read);
+      record.items.splice(readIndex >= 0 ? readIndex : 0, 1);
+    }
+    let addedNotes = 0;
+    for (const note of notes) {
+      if (record.notes.some((each) => each.targets.some((target) => note.targets.includes(target)))) continue;
+      record.notes.push({ ...note, targets: [...note.targets] });
+      addedNotes += 1;
+    }
+    if (addedItems + addedNotes > 0) this.write(parentAgentId);
+    return { items: addedItems, notes: addedNotes };
   }
 
   /**
@@ -318,6 +410,16 @@ export class WorkerParentInbox {
   }
 
   /**
+   * Whether this message still waits to be handed back to the parent (by
+   * message id), held or not. One handed back already does not count: its
+   * host took it, which does not mean the model was shown it.
+   */
+  handBackWaits(parentAgentId: string, messageId: string | undefined): boolean {
+    if (!messageId) return false;
+    return this.recordOf(parentAgentId).handBack.some((entry) => entry.message.message_id === messageId);
+  }
+
+  /**
    * A Server delivery of this message reached the parent: `drop` when it was
    * handed back already (a re-send), `deliver` otherwise. One still waiting to
    * be handed back leaves the queue: the Server's delivery stands in for it.
@@ -333,6 +435,55 @@ export class WorkerParentInbox {
       this.write(parentAgentId);
     }
     return "deliver";
+  }
+
+  /**
+   * Drop or update messages waiting in the Worker hand-back queue before they
+   * are handed back to the parent host (e.g. message deleted/edited or channel
+   * access removed).
+   */
+  mutateHandBack(
+    parentAgentId: string,
+    filter: NormalizedAgentInboxPurgeFilter,
+  ): { removedCount: number; updatedCount: number } {
+    if (filter.isEmpty) return { removedCount: 0, updatedCount: 0 };
+    const record = this.recordOf(parentAgentId);
+    if (record.handBack.length === 0) return { removedCount: 0, updatedCount: 0 };
+    let removedCount = 0;
+    let updatedCount = 0;
+    const retained: WorkerHandBack[] = [];
+    for (const entry of record.handBack) {
+      const outcome = applyInboxMessageMutation(entry.message, filter);
+      if (outcome.kind === "drop") {
+        removedCount += 1;
+        continue;
+      }
+      if (outcome.kind === "update") {
+        retained.push({ ...entry, message: outcome.message });
+        updatedCount += 1;
+        continue;
+      }
+      retained.push(entry);
+    }
+    if (removedCount > 0 || updatedCount > 0) {
+      record.handBack = retained;
+      this.write(parentAgentId);
+    }
+    return { removedCount, updatedCount };
+  }
+
+  listHandBackMessages(parentAgentId: string): AgentMessage[] {
+    const record = this.recordOf(parentAgentId);
+    if (record.handBack.length === 0) return [];
+    return record.handBack.map((entry) => entry.message);
+  }
+
+  parentIdsWithHandBack(): string[] {
+    const ids: string[] = [];
+    for (const [parentAgentId, record] of this.records) {
+      if (record.handBack.length > 0) ids.push(parentAgentId);
+    }
+    return ids;
   }
 
   /** Phase 2c's `end --waiting-on`: the note waits for the next message of the object (one per object; a newer note replaces it). */

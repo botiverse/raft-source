@@ -1643,3 +1643,125 @@ describe("#proj-runtime:#102: a Claude per-model window holds only that model's 
     });
   }, 20_000);
 });
+
+test("#proj-runtime:#146: a Claude agent with CLAUDE_CODE_OAUTH_TOKEN is isolated from shared:claude quota holds and skips account-usage quota lookups", async () => {
+  const SHARED_CLAUDE = "shared:claude" as const;
+  const DEFAULT_A = "default-claude-a";
+  const DEFAULT_PEER = "default-claude-peer";
+  const TOKEN_AGENT = "token-claude-agent";
+  const claudeSonnet = (envVars?: Record<string, string>): Partial<AgentConfig> => ({ runtime: "claude", model: "sonnet", ...(envVars ? { envVars } : {}) });
+
+  // Direction 1: default-account Claude agent hits quota -> holds DEFAULT_PEER on shared:claude, leaves TOKEN_AGENT unheld.
+  await withManager(async (h) => {
+    await startIdle(h, DEFAULT_A, claudeSonnet());
+    await startIdle(h, DEFAULT_PEER, claudeSonnet());
+    await startIdle(h, TOKEN_AGENT, claudeSonnet({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" }));
+
+    await hitQuota(h, DEFAULT_A);
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED_CLAUDE)).toBeDefined();
+    expect(h.m.agents.get(DEFAULT_PEER)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+    expect(h.m.agents.get(TOKEN_AGENT)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+    expect(activities(h, TOKEN_AGENT).some((frame) => frame.deliveryHold)).toBe(false);
+    expect(await deliveryReachesRuntime(h, TOKEN_AGENT, "still runs on its own OAuth token")).toBe(true);
+  });
+
+  // Direction 2: CLAUDE_CODE_OAUTH_TOKEN agent hits quota without resetsAt -> recorded under agent:<id>,
+  // does not query machine account usage, and leaves default-account agents unheld.
+  let usageLookupCalls = 0;
+  await withManager(async (h) => {
+    await startIdle(h, DEFAULT_PEER, claudeSonnet());
+    await startIdle(h, TOKEN_AGENT, claudeSonnet({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" }));
+
+    await h.emit(TOKEN_AGENT, [
+      { kind: "error", message: QUOTA_TEXT, providerLimit: { kind: "quota_exhausted" } },
+      { kind: "turn_end", sessionId: `session-${TOKEN_AGENT}` },
+    ]);
+    expect(usageLookupCalls, "direct OAuth token agent must not borrow on-disk account-usage reset lookup").toBe(0);
+    expect(h.m.lifecycleRecords.getProviderLimit(`agent:${TOKEN_AGENT}`)).toBeDefined();
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED_CLAUDE)).toBeUndefined();
+    expect(h.m.agents.get(TOKEN_AGENT)?.runtimeErrorDeliveryBackoff.kind).toBe("backing_off");
+    expect(h.m.agents.get(DEFAULT_PEER)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+    expect(activities(h, DEFAULT_PEER).some((frame) => frame.deliveryHold)).toBe(false);
+    expect(await deliveryReachesRuntime(h, DEFAULT_PEER, "default account unaffected by token agent")).toBe(true);
+  }, {
+    readAccountUsageForQuotaReset: async () => {
+      usageLookupCalls += 1;
+      return { kind: "unsupported" };
+    },
+  });
+}, 20_000);
+
+test("#proj-runtime:#152: Claude Fable requires-usage-credits holds only that model as user_model_access without quota backoff or usage-lookup oscillation", async () => {
+  const SHARED_CLAUDE = "shared:claude" as const;
+  const FABLE = "agent-fable-credits";
+  const SONNET = "agent-sonnet-peer";
+  const FABLE_REFUSAL = "Fable 5.2 requires usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage";
+  let usageLookupCalls = 0;
+
+  await withManager(async (h) => {
+    await startIdle(h, FABLE, { runtime: "claude", model: "fable" });
+    await startIdle(h, SONNET, { runtime: "claude", model: "sonnet" });
+
+    // Matches ClaudeEventNormalizer output after #proj-runtime:#152 (no providerLimit).
+    await h.emit(FABLE, [
+      { kind: "error", message: FABLE_REFUSAL, providerError: { codes: ["rate_limit"], httpStatus: 429 } },
+      { kind: "turn_end", sessionId: `session-${FABLE}` },
+    ]);
+
+    expect(usageLookupCalls, "must not query OAuth /usage for a model-access refusal").toBe(0);
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED_CLAUDE)).toBeUndefined();
+    expect(h.m.agents.get(FABLE)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED_CLAUDE, "fable")).toMatchObject({ invalidReason: "user_model_access", model: "fable" });
+    expect(providerLimitsOf(h.manager).ledger.invalidFor(SHARED_CLAUDE, "sonnet")).toBeUndefined();
+    expect(await deliveryReachesRuntime(h, FABLE, "held while fable lacks credits")).toBe(false);
+    expect(await deliveryReachesRuntime(h, SONNET, "other models keep running")).toBe(true);
+  }, {
+    readAccountUsageForQuotaReset: async () => {
+      usageLookupCalls += 1;
+      return { kind: "available", provider: "claude", windows: [] } as unknown as AccountUsageSnapshot;
+    },
+  });
+}, 20_000);
+
+test("#proj-runtime:#152: peer model_output on a shared credential does not reset another agent's transient_rate_limit backoff", async () => {
+  await withManager(async (h) => {
+    await startIdle(h, A);
+    await startIdle(h, B);
+
+    // Agent A hits transient 429 twice -> attempts=2, 20s backoff.
+    await h.emit(A, [
+      { kind: "error", message: "429 Too Many Requests", providerLimit: { kind: "transient_rate_limit" } },
+      { kind: "turn_end", sessionId: `session-${A}` },
+    ]);
+    await h.emit(A, [
+      { kind: "error", message: "429 Too Many Requests", providerLimit: { kind: "transient_rate_limit" } },
+      { kind: "turn_end", sessionId: `session-${A}` },
+    ]);
+    const backoffBeforePeer = { ...h.m.agents.get(A)!.runtimeErrorDeliveryBackoff };
+    expect(backoffBeforePeer).toMatchObject({ kind: "backing_off", attempts: 2, reason: "rate_limited" });
+    expect(await deliveryReachesRuntime(h, A, "queued for A")).toBe(false);
+    const writesBeforePeer = writes(h, A);
+
+    // Peer B starts a fresh turn after A's hit and produces real model output.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await startIdle(h, D);
+    await h.emit(D, [{ kind: "text", text: "peer output" }]);
+
+    // A's transient_rate_limit backoff must NOT be reset or flushed early by D's output.
+    expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff).toMatchObject({
+      kind: "backing_off",
+      attempts: 2,
+      untilMs: backoffBeforePeer.untilMs,
+    });
+    expect(writes(h, A)).toBe(writesBeforePeer);
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED)).toMatchObject({
+      providerLimitKind: "transient_rate_limit",
+      attempts: 2,
+    });
+
+    // When A itself later produces model output, A's own backoff and ledger record clear.
+    await h.emit(A, [{ kind: "text", text: "A recovered" }]);
+    expect(h.m.agents.get(A)?.runtimeErrorDeliveryBackoff.kind).toBe("idle");
+    expect(h.m.lifecycleRecords.getProviderLimit(SHARED)).toBeUndefined();
+  });
+}, 20_000);

@@ -22,6 +22,12 @@ export type AttachmentPreviewExternalLinkValidation =
   | { ok: true; link: AttachmentPreviewExternalLink }
   | { ok: false; reason: AttachmentPreviewExternalLinkRejection };
 
+// Raft's own hosts, refused here as an extra check (only ever more hosts
+// refused, never fewer). In Raft Desktop the one link decision
+// (features/webPreview/frameLinks.ts, through linkRouter classifyLinkTarget's
+// `raft`) also sends Raft's own hosts to the system browser, never into an
+// in-app route; this list and the checks below stay the preview's own and
+// run first (#proj-workspace:#506).
 const INTERNAL_APP_HOSTS = new Set([
   "api.raft.build",
   "api.slock.ai",
@@ -137,7 +143,7 @@ export function validateAttachmentPreviewExternalLink(
 type OpenWindow = (url: string, target: "_blank") => Window | null;
 
 export function openAttachmentPreviewExternalLink(
-  link: AttachmentPreviewExternalLink,
+  link: Pick<AttachmentPreviewExternalLink, "href">,
   openWindow: OpenWindow = (url, target) => window.open(url, target),
 ): boolean {
   // Using `noopener,noreferrer` as window features makes successful opens

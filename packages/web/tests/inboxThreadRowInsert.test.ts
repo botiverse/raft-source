@@ -1,10 +1,10 @@
 /**
- * #244 (inbox_row_position_v1): a `thread:updated` for a followed thread the
+ * #244 (formerly flag inbox_row_position_v1): a `thread:updated` for a followed thread the
  * loaded Activity list does not show inserts the row the frame and the
  * followed-thread entry carry, placed by time as the position rule places a
  * kept row, with no list read; the next list answer judges it
  * (`inbox.inplace.reread=inserted`). Anything it cannot decide re-reads the
- * list as before (`X-Raft-Fetch-Refused: not_listed`); flag off, unchanged.
+ * list as before (`X-Raft-Fetch-Refused: not_listed`).
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -22,7 +22,7 @@ Object.defineProperty(globalThis, "sessionStorage", { value: new MemoryStorage()
 
 const { useInboxStore, requestInboxBackgroundRefresh, cancelInboxBackgroundRefresh, resetInboxLocalReadSuppressionsForTests, INBOX_BACKGROUND_REFRESH_INTERVAL_MS } = await import("../src/store/inboxStore");
 const { resetInPlaceDriftForTests } = await import("../src/store/inboxInPlaceUnread");
-const { ROW_REREAD_DELAY_MS, inboxRowRereadsForTests, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
+const { ROW_INSERT_RETRIES, ROW_REREAD_DELAY_MS, inboxRowRereadsForTests, resetInboxRowPositionForTests } = await import("../src/store/inboxRowPosition");
 const { buildInsertedThreadRow, insertedRowIndex } = await import("../src/store/inboxInsertedThreadRow");
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { setScopeMarkedUnread } = await import("../src/store/markedUnreadStore");
@@ -34,7 +34,7 @@ const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { useThreadStore } = await import("../src/store/threadStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { __setStateTransitionEmitterForTest } = await import("../src/utils/stateTransitionTrace");
 const { default: api } = await import("../src/api/client");
 
@@ -132,7 +132,7 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { flagOn?: boolean; followed?: FollowedThread[]; inbox?: Record<string, unknown>; channels?: unknown[] } = {}) {
+function reset(opts: { followed?: FollowedThread[]; inbox?: Record<string, unknown>; channels?: unknown[] } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInboxLocalReadSuppressionsForTests();
@@ -140,7 +140,6 @@ function reset(opts: { flagOn?: boolean; followed?: FollowedThread[]; inbox?: Re
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   // Another channel is open, so a live reply counts unread.
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: (opts.channels ?? [{ id: "channel-244", name: "general", type: "channel", description: null, createdAt: "2026-01-01T00:00:00.000Z" }]) as never, dmChannels: [] });
@@ -340,7 +339,6 @@ const EXPECTED_DETAIL: Record<string, string> = {
   "a channel facet": "not_settled",
   "oldest first": "not_settled",
   "the saved page": "not_settled",
-  "the flag on for another server only": "flag_off",
   "a row past the loaded window": "below_window",
   "a joint parent": "row_joint",
   "no parent channel in the reply": "row_not_thread",
@@ -362,7 +360,6 @@ const fallbacks: Array<[string, () => void, (() => void)?]> = [
   ["oldest first", () => reset({ inbox: { sortDirection: "asc" } })],
   ["a read in flight", () => reset({ inbox: { loading: true } })],
   ["the saved page", () => reset({ inbox: { savedWindow: true } })],
-  ["the flag on for another server only", () => { reset({ flagOn: false }); setServerFeatureFlagForTests("server-other", INBOX_ROW_POSITION_FLAG_KEY, true); }],
   ["a row past the loaded window", () => reset({ inbox: { hasMore: true, items: [otherRow({ lastMessageAt: "2026-11-11T11:00:00.000Z" })] } })],
   ["a list read already asked for", () => reset(), () => { requestInboxBackgroundRefresh("resume_gap"); reads = []; }],
 ];
@@ -432,18 +429,6 @@ test("a reply gap (the frame's count past the entry's plus one) re-reads the row
   } finally { restore(); }
 });
 
-test("flag off: unchanged, the list re-reads with not_listed and no row is inserted", async () => {
-  reset({ flagOn: false });
-  try {
-    threadUpdated(reply());
-    await vi.advanceTimersByTimeAsync(0);
-    assert.equal(threadRows().length, 0);
-    assert.deepEqual(listReadDetails, ["flag_off"]);
-    assert.deepEqual(listReads(), notListed);
-    assert.equal(traces.filter((trace) => trace.event === "activity:live_row_inserted").length, 0);
-  } finally { restore(); }
-});
-
 test("buildInsertedThreadRow / insertedRowIndex (pure)", () => {
   const live = { trigger: "thread_reply" as const, counts: true, mention: false, loaded: false, event: "thread:updated" as const, open: false };
   const parent = { id: "channel-244", name: "general", type: "channel" };
@@ -455,6 +440,11 @@ test("buildInsertedThreadRow / insertedRowIndex (pure)", () => {
   assert.deepEqual(buildInsertedThreadRow({ frame, live: { ...live, loaded: true }, followed: followedEntry(), parent, viewerId: ME }), { refused: "loaded" });
   assert.deepEqual(buildInsertedThreadRow({ frame, live: { ...live, counts: false }, followed: followedEntry(), parent, viewerId: ME }), { refused: "unread_unknown" }, "read on arrival over unread replies");
   assert.deepEqual(buildInsertedThreadRow({ frame, live, followed: followedEntry({ unreadCount: 2, firstUnreadMessageId: null }), parent, viewerId: ME }), { refused: "unread_unknown" });
+  // Delete for me (#proj-chat:#65): a root this person hid stays the muted line on the inserted row, not a thread without words.
+  const hiddenRoot = buildInsertedThreadRow({ frame, live, followed: followedEntry({ hiddenForMe: true, parentMessagePreview: "" }), parent, viewerId: ME });
+  assert.ok(!("refused" in hiddenRoot));
+  assert.equal(hiddenRoot.row.hiddenForMe, true);
+  assert.equal("hiddenForMe" in built.row, false);
   const older = otherRow();
   assert.equal(insertedRowIndex([older], built.row, true), 0);
   assert.equal(insertedRowIndex([otherRow({ lastMessageAt: "2026-11-12T00:00:00.000Z" })], built.row, false), 1);
@@ -502,18 +492,57 @@ test("a first-window answer without the inserted row keeps it once, with its unr
   } finally { restore(); }
 });
 
-test("an inserted row the server never lists: its row read re-reads the list, and that answer wins", async () => {
+const rowReads = () => reads.filter((read) => read.ids === "thread-244" && read.trigger === "catch_up_retry");
+
+// #raft-architecture:#66 (contract case left_out_row_read_omits_it_removed): the decisive row read decides, "not
+// listed" included. A row read cannot tell "not listed" from "the view is behind": it is asked again
+// ROW_INSERT_RETRIES times first, as an insert ask is.
+test("an inserted row the server never lists: removed once its row read and the retries all leave it out, no list re-read", async () => {
   reset();
   try {
     threadUpdated(reply());
     await settle();
     served = [otherRow()];
     requestInboxBackgroundRefresh("resume_gap");
-    await settle();
-    await settle();
-    assert.deepEqual(reads.map((read) => [read.ids, read.trigger]), [[null, "resume_gap"], ["thread-244", "catch_up_retry"], [null, "row_missing"]], "bounded: one row read, one list read");
-    assert.equal(threadRows().length, 0, "gone once a second answer leaves it out");
+    for (let i = 0; i < ROW_INSERT_RETRIES + 2; i += 1) await settle();
+    assert.deepEqual(reads.map((read) => [read.ids, read.trigger]), [
+      [null, "resume_gap"],
+      ...Array.from({ length: ROW_INSERT_RETRIES + 1 }, () => ["thread-244", "catch_up_retry"]),
+    ], "bounded: the row read and its retries, no list read");
+    assert.equal(threadRows().length, 0, "removed by the last row read that leaves it out");
     assert.equal(useInboxStore.getState().totalUnreadCount, 0);
+  } finally { restore(); }
+});
+
+// Tenny's review of #18678: a view more than one re-read delay behind leaves the inserted row out of its first row
+// read; it lists it on the next. The row never leaves the list (no "appeared, then flashed away").
+test("an inserted row a lagging row read leaves out once and the next lists: it never leaves the list", async () => {
+  reset();
+  try {
+    threadUpdated(reply());
+    await settle();
+    served = [otherRow()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(threadRows().length, 1, "kept by the first window");
+    for (let step = 0; rowReads().length < 1 && step < 20; step += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      assert.equal(threadRows().length, 1, "still listed while the first row read is out");
+    }
+    assert.equal(rowReads().length, 1, "the first row read went (and left the row out)");
+    served = [servedThread(), otherRow()];
+    for (let step = 0; rowReads().length < 2 && step < 40; step += 1) {
+      await vi.advanceTimersByTimeAsync(100);
+      assert.equal(threadRows().length, 1, "not removed by the row read that left it out");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(rowReads().length, 2, "asked again");
+    assert.equal(threadRows().length, 1, "the second row read lists it");
+    assert.equal(threadRows()[0]!.latestActivitySeq, "51");
+    assert.equal(useInboxStore.getState().totalUnreadCount, 2);
+    await settle();
+    assert.equal(rowReads().length, 2, "no more row reads");
+    assert.ok(!listReads().some((read) => read.trigger === "row_missing"), "no list re-read");
   } finally { restore(); }
 });
 
@@ -668,4 +697,118 @@ test("past 90 s, an answer without the inserted row drops it and re-reads nothin
     assert.equal(useInboxStore.getState().totalUnreadCount, 0);
     assert.ok(!reads.some((read) => read.trigger === "catch_up_retry"), "no row read");
   } finally { restore(); }
+});
+
+// #raft-architecture:#66: a listed row a live message lifted is a live move as an inserted one is (one rule, shared
+// activityRowLeftOut; contract cases left_out_lifted_row_kept_and_reread, left_out_row_read_lists_it_stays,
+// left_out_row_read_omits_it_removed). Before, only inserted rows were kept: a lagging first window put a lifted
+// row back in the loaded tail (or dropped it), Lagoon's root report in #raft-architecture:01d79dc0.
+describe("a listed row a live message lifted, then left out by a lagging first window", () => {
+  /** The thread listed below the other row, at reply-1 (seq 50). */
+  const listedThread = () => servedThread({
+    latestActivityMessageId: "reply-1", latestActivitySeq: "50", doneFrontierSeq: "50", readStateLatestActivitySeq: "50",
+    latestActivityPreview: "first reply", unreadCount: 1, replyCount: 1, lastActivityAt: "2026-11-11T08:00:00.000Z", lastReplyAt: "2026-11-11T08:00:00.000Z",
+  });
+  const inbox = { items: [otherRow(), listedThread()], hasMore: true, totalCount: 40, allCount: 40, totalUnreadCount: 1, activeUnreadCount: 1 };
+  const lagging = { hasMore: true, totalCount: 40, totalUnreadCount: 1, activeUnreadCount: 1 };
+
+  async function liftThenLaggingWindow() {
+    socketHandler("message:new")(reply());
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(useInboxStore.getState().items[0]!.kind, "thread", "lifted to the top");
+    assert.equal(threadRows()[0]!.latestActivitySeq, "51");
+    // The view does not have reply-2 yet, and its first window leaves the thread out (it sits past the window).
+    served = [otherRow()];
+    servedList = lagging;
+    reads = [];
+    requestInboxBackgroundRefresh("resume_gap");
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  test("kept as shown at its place by time, its unread in the badge, and only that row re-read", async () => {
+    reset({ inbox });
+    try {
+      await liftThenLaggingWindow();
+      const state = useInboxStore.getState();
+      assert.equal(state.items[0]!.kind, "thread", "not demoted to the loaded tail");
+      assert.equal(threadRows().length, 1, "once");
+      assert.equal(threadRows()[0]!.latestActivitySeq, "51");
+      assert.equal(threadRows()[0]!.unreadCount, 2);
+      assert.equal(state.totalUnreadCount, 2, "the answer's 1 counted the thread at 1; the kept row shows 2");
+      const check = traces.find((trace) => trace.event === "activity:inplace_check" && trace.attrs["inbox.inplace.result"] === "absent");
+      assert.match(check?.detail ?? "", /;keep=live_moved/, "the list check says the row is kept as a live move");
+      await vi.advanceTimersByTimeAsync(ROW_REREAD_DELAY_MS + 100);
+      assert.deepEqual(reads.map((read) => [read.ids, read.trigger]), [[null, "resume_gap"], ["thread-244", "catch_up_retry"]], "one row read, no list read");
+    } finally { restore(); }
+  });
+
+  test("the row read lists it: it stays", async () => {
+    reset({ inbox });
+    try {
+      await liftThenLaggingWindow();
+      served = [servedThread(), otherRow()];
+      await settle();
+      assert.equal(threadRows().length, 1);
+      assert.equal(threadRows()[0]!.latestActivitySeq, "51");
+      assert.equal(threadRows()[0]!.unreadCount, 2);
+      assert.equal(useInboxStore.getState().items[0]!.kind, "thread");
+      assert.ok(!reads.some((read) => read.ids === null && read.trigger === "row_missing"), "no list re-read");
+    } finally { restore(); }
+  });
+
+  test("the row read and its retries leave it out: removed, the totals lose what keeping it added, no list re-read", async () => {
+    reset({ inbox });
+    try {
+      await liftThenLaggingWindow();
+      served = [otherRow()];
+      for (let i = 0; i < ROW_INSERT_RETRIES + 2; i += 1) await settle();
+      assert.equal(threadRows().length, 0, "the decisive row read decides: not listed");
+      const state = useInboxStore.getState();
+      // The lagging answer's 1 counted the thread at its baseline (1); keeping it added 2 - 1, and removing it
+      // takes that 1 back, not its full 2 (the server's next answer settles the baseline).
+      assert.equal(state.totalUnreadCount, 1);
+      assert.equal(state.activeUnreadCount, 1);
+      assert.equal(state.totalCount, 39);
+      assert.deepEqual(reads.map((read) => [read.ids, read.trigger]), [
+        [null, "resume_gap"],
+        ...Array.from({ length: ROW_INSERT_RETRIES + 1 }, () => ["thread-244", "catch_up_retry"]),
+      ]);
+    } finally { restore(); }
+  });
+
+  test("a lagging row read leaves it out once, the next lists it: it never leaves the list", async () => {
+    reset({ inbox });
+    try {
+      await liftThenLaggingWindow();
+      for (let step = 0; rowReads().length < 1 && step < 20; step += 1) await vi.advanceTimersByTimeAsync(100);
+      await vi.advanceTimersByTimeAsync(0);
+      assert.equal(rowReads().length, 1);
+      assert.equal(threadRows().length, 1, "the first row read left it out: still listed");
+      served = [servedThread(), otherRow()];
+      await settle();
+      assert.equal(rowReads().length, 2);
+      assert.equal(threadRows().length, 1);
+      assert.equal(threadRows()[0]!.latestActivitySeq, "51");
+      assert.equal(useInboxStore.getState().items[0]!.kind, "thread");
+    } finally { restore(); }
+  });
+
+  test("an answer that delivers the live position ends the keep: a later first window without the row is not kept", async () => {
+    reset({ inbox });
+    try {
+      socketHandler("message:new")(reply());
+      await vi.advanceTimersByTimeAsync(0);
+      served = [servedThread(), otherRow()];
+      servedList = { hasMore: false };
+      requestInboxBackgroundRefresh("resume_gap");
+      await settle();
+      assert.equal(threadRows()[0]!.latestActivitySeq, "51", "the answer has the live position");
+      served = [otherRow()];
+      reads = [];
+      requestInboxBackgroundRefresh("resume_gap");
+      await settle();
+      assert.equal(threadRows().length, 0, "the answer covered the move: it speaks for the row now");
+      assert.ok(!reads.some((read) => read.trigger === "catch_up_retry"), "no row read");
+    } finally { restore(); }
+  });
 });

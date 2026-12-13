@@ -17,9 +17,10 @@
  *     passkey), and never the last passkey while there is no authenticator
  *     app (409 `last_factor`: turn two-step verification off instead).
  * Removing one (two-step verification on or off: a passkey signs in by
- * itself) signs out the person's other own sign-ins in the same transaction
- * and keeps this one (management.ts, "Other sign-ins"); adding one signs
- * nobody out.
+ * itself) signs out, in the same transaction, the person's other own
+ * sign-ins that used it (signed in or last stepped up with it), or with
+ * `signOutAll` every other one; it keeps this one (management.ts, "Other
+ * sign-ins"). Adding one signs nobody out.
  * Every addition and removal is audited and emailed.
  *
  * Legacy passkeys (WEBAUTHN_LEGACY_RP_ID, webauthn.ts): new passkeys are
@@ -32,7 +33,11 @@ import { currentDate } from "@botiverse/raft-shared";
 
 import { getDb, type DatabaseExecutor } from "../../db/index";
 import { users, userTotp, webauthnCredentials } from "../../db/schema";
-import { revokeOtherWebSessionFamiliesInTransaction, SECOND_FACTOR_CHANGED_REVOKED_REASON } from "../sessionService";
+import {
+  revokeOtherWebSessionFamiliesInTransaction,
+  revokeOtherWebSessionFamiliesUsingPasskeyInTransaction,
+  SECOND_FACTOR_CHANGED_REVOKED_REASON,
+} from "../sessionService";
 import { consumeAuthChallenge, createAuthChallenge, parseAuthChallengeToken } from "./authChallenges";
 import {
   audit,
@@ -257,15 +262,29 @@ async function wouldRemoveLastFactor(executor: DatabaseExecutor, userId: string)
 const lastFactor = () => new SecondFactorError("last_factor", "This is your last way to verify it's you. Turn off two-step verification instead.");
 
 /**
- * DELETE /passkeys/:id: marks it removed (`revoked_at`; the row stays for
- * the audit trail). With two-step verification on: step-up inline first, and
- * the last factor stays (checked before anything is claimed, and again under
- * the person's lock). Every other own sign-in of the person is signed out in
- * the same transaction; this one stays.
+ * DELETE /passkeys/:id { signOutAll? }: marks it removed (`revoked_at`; the
+ * row stays for the audit trail). With two-step verification on: step-up
+ * inline first, and the last factor stays (checked before anything is
+ * claimed, and again under the person's lock). In the same transaction it
+ * signs out the person's other own (`full`) sign-ins that used this passkey
+ * (sessionService webFamiliesThatUsedPasskey: signed in or last stepped up
+ * with it, or created before that was recorded and verified with a passkey
+ * since it was registered); with `signOutAll` (a lost device), every
+ * other own sign-in instead, the rule every other second-factor change uses.
+ * This sign-in stays, even if it used the passkey; Computers and the raft CLI
+ * always stay. The audit and the email carry how many were signed out.
  */
-export async function removePasskey(input: { userId: string; familyId: string; passkeyId: string; answer: StepUpAnswer; now?: Date }): Promise<{ removed: true }> {
+export async function removePasskey(input: {
+  userId: string;
+  familyId: string;
+  passkeyId: string;
+  answer: StepUpAnswer;
+  signOutAll?: boolean;
+  now?: Date;
+}): Promise<{ removed: true }> {
   const now = input.now ?? currentDate();
   const { userId, familyId, passkeyId } = input;
+  const scope = input.signOutAll ? "all" as const : "passkey" as const;
   const [current] = await getDb().select({ requiredAt: users.secondFactorRequiredAt }).from(users).where(eq(users.id, userId));
   if (!current) throw new SecondFactorError("session_family_required", "Sign in again to continue.");
   const [target] = await getDb().select({ id: webauthnCredentials.id }).from(webauthnCredentials)
@@ -279,8 +298,10 @@ export async function removePasskey(input: { userId: string; familyId: string; p
       .where(and(eq(webauthnCredentials.id, passkeyId), eq(webauthnCredentials.userId, userId), isNull(webauthnCredentials.revokedAt)))
       .returning({ id: webauthnCredentials.id });
     if (removed.length !== 1) throw passkeyNotFound();
-    const signedOut = await revokeOtherWebSessionFamiliesInTransaction(tx, userId, familyId, now, SECOND_FACTOR_CHANGED_REVOKED_REASON);
-    await audit(tx, userId, "account.second_factor_passkey_removed", { sessionFamilyId: familyId, passkeyId, method, signedOutSessionCount: signedOut.length });
+    const signedOut = scope === "all"
+      ? await revokeOtherWebSessionFamiliesInTransaction(tx, userId, familyId, now, SECOND_FACTOR_CHANGED_REVOKED_REASON)
+      : await revokeOtherWebSessionFamiliesUsingPasskeyInTransaction(tx, userId, familyId, passkeyId, now, SECOND_FACTOR_CHANGED_REVOKED_REASON);
+    await audit(tx, userId, "account.second_factor_passkey_removed", { sessionFamilyId: familyId, passkeyId, method, scope, signedOutSessionCount: signedOut.length });
     return { user, signedOut };
   };
 
@@ -300,7 +321,7 @@ export async function removePasskey(input: { userId: string; familyId: string; p
     });
   }
   await evictSignedOutSessions(userId, removedResult.signedOut);
-  await notify(removedResult.user, userId, "passkey_removed");
+  await notify(removedResult.user, userId, "passkey_removed", { count: removedResult.signedOut.length, scope });
   return { removed: true };
 }
 

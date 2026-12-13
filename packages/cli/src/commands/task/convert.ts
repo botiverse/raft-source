@@ -65,8 +65,13 @@ export const taskConvertCommand = defineCommand(
       const rateLimited = rateLimitedResponseError(res);
       if (rateLimited) throw rateLimited;
       if (res.errorCode === TASK_V2_USE_CREATE_ERROR_CODE) {
-        // The server's text is the new way (the create command); print it as is.
-        throw new CliError({ code: TASK_V2_USE_CREATE_ERROR_CODE, message: res.error ?? `HTTP ${res.status}` });
+        // The server's text is the new way (the create command); print it as is:
+        // whole in `error` today, or a one-line sentence with the command in the next step.
+        throw new CliError({
+          code: TASK_V2_USE_CREATE_ERROR_CODE,
+          message: res.error ?? `HTTP ${res.status}`,
+          ...(res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {}),
+        });
       }
       throw new CliError({
         code: res.status >= 500 ? "SERVER_5XX" : "CONVERT_FAILED",

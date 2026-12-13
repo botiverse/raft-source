@@ -161,6 +161,20 @@ function renderMainLayout(entry: string) {
   );
 }
 
+/**
+ * Opens the phone's server tab and returns its popover. The tab is lazy
+ * (DeferredMobileServerTab) and mounts in a render the test does not drive;
+ * the node is in the DOM a task before its press opens anything (a click in
+ * that task is dropped: staging run 46981118290, unit-web-dom). findBy
+ * resolves on the node, so let React finish the mount before the press.
+ */
+async function openServerTab(options?: { timeout: number }): Promise<HTMLElement> {
+  await screen.findByTestId("mobile-tab-server", undefined, options);
+  await act(async () => {});
+  fireEvent.click(screen.getByTestId("mobile-tab-server"));
+  return screen.findByTestId("mobile-server-tab-popover");
+}
+
 /** A Back at the top on a phone: an ArrowLeft action (raft-ui's PanelHeader) or a `*-mobile-back` control. */
 function phoneBackControls(): Element[] {
   const byIcon = Array.from(document.querySelectorAll("button svg.lucide-arrow-left")).map((svg) => svg.closest("button")!);
@@ -182,8 +196,7 @@ test("a Guest on a phone lands in its channel with the tab bar and no Back, and 
   assert.equal(phoneBackControls().length, 0);
 
   // The server tab: the other servers to switch to, and Settings (its account and Sign out).
-  fireEvent.click(await screen.findByTestId("mobile-tab-server", undefined, { timeout: 4000 }));
-  const popover = await screen.findByTestId("mobile-server-tab-popover");
+  const popover = await openServerTab({ timeout: 4000 });
   const servers = Array.from(popover.querySelectorAll("[data-testid=mobile-server-tab-server]")).map((row) => row.getAttribute("data-server-id"));
   assert.deepEqual(servers.sort(), ["s1", "s2"]);
   fireEvent.click(screen.getByTestId("mobile-server-tab-settings"));
@@ -198,8 +211,7 @@ test("a Guest on a phone lands in its channel with the tab bar and no Back, and 
   // And the server tab switches to another server.
   window.history.pushState(null, "", `${BASE}/channel/bound`);
   act(() => { window.dispatchEvent(new PopStateEvent("popstate")); });
-  fireEvent.click(await screen.findByTestId("mobile-tab-server"));
-  const other = (await screen.findByTestId("mobile-server-tab-popover")).querySelector("[data-testid=mobile-server-tab-server][data-server-id=s2]");
+  const other = (await openServerTab()).querySelector("[data-testid=mobile-server-tab-server][data-server-id=s2]");
   assert.ok(other !== null, "the Globex row");
   // The switch replaces the URL with Globex's (its Home). ServerResolver, not
   // mounted here, would make Globex current from it; without it this layout
@@ -393,8 +405,7 @@ test("a member's rail has no Saved entry: Saved stays the Chat sidebar's row, un
 test("on a phone a Guest opens its Saved page from the server tab; a member's server tab has none", async () => {
   signInAsGuest({ desktop: false });
   renderMainLayout(`${BASE}/channel/bound`);
-  fireEvent.click(await screen.findByTestId("mobile-tab-server"));
-  await screen.findByTestId("mobile-server-tab-popover");
+  await openServerTab();
   fireEvent.click(screen.getByTestId("mobile-server-tab-saved"));
   await waitFor(() => assert.equal(window.location.pathname, `${BASE}/saved`));
   // A pushed page: Back, and the tab bar is away.
@@ -403,8 +414,7 @@ test("on a phone a Guest opens its Saved page from the server tab; a member's se
 
   signInAsMember({ desktop: false });
   renderMainLayout(BASE);
-  fireEvent.click(await screen.findByTestId("mobile-tab-server", undefined, { timeout: 4000 }));
-  await screen.findByTestId("mobile-server-tab-popover");
+  await openServerTab({ timeout: 4000 });
   assert.ok(screen.queryByTestId("mobile-server-tab-saved") === null, "no server-tab Saved for a member");
 });
 

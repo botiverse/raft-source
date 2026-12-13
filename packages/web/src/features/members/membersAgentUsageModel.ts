@@ -16,6 +16,7 @@ import {
   usageUnreportedReason,
 } from "../agent/agentUsage";
 import type { AgentUsageView, UsageFigures, UsageUnreportedReason } from "../agent/agentUsage";
+import type { MemberGroup } from "./membersPageModel";
 
 /** One agent's row of the usage view; null is "—" (not reported, or before its data starts). */
 export interface AgentUsageListRow {
@@ -29,6 +30,8 @@ export interface AgentUsageListRow {
   noUsage: UsageUnreportedReason | null;
   /** New input + cache write + output, plus cache reads when asked. */
   tokens: number | null;
+  /** The row's tokens as a share of all the listed agents' (the total's tokens). */
+  share: number | null;
   perTurn: number | null;
   /** The latest context reading; null for a past day (it is the latest only) or when not reported. */
   context: { used: number; window: number } | null;
@@ -125,13 +128,15 @@ export function summarizeMembersUsage(
   const rows = new Map<string, AgentUsageListRow>();
   for (const { agent_id: agentId } of agents) {
     if (!usageReported(response, agentId)) {
-      rows.set(agentId, { noUsage: usageUnreportedReason(response, agentId), tokens: null, perTurn: null, context: null, change: null, trend: whole.total.days.map(() => null) });
+      rows.set(agentId, { noUsage: usageUnreportedReason(response, agentId), tokens: null, share: null, perTurn: null, context: null, change: null, trend: whole.total.days.map(() => null) });
       continue;
     }
     const figures = summarizeUsageRows(response, rowsByAgent.get(agentId)!, usageSince(response, agentId), view, withCacheReads);
+    const tokens = figures.noData ? null : chartTokens(figures.sums, withCacheReads);
     rows.set(agentId, {
       noUsage: null,
-      tokens: figures.noData ? null : chartTokens(figures.sums, withCacheReads),
+      tokens,
+      share: tokens !== null && whole.totalTokens !== null && whole.totalTokens > 0 ? tokens / whole.totalTokens : null,
       perTurn: figures.noData ? null : tokensPerTurn(figures.sums),
       context: pickedPast ? null : usageContext(response, agentId),
       change: figures.noData ? null : relativeChange(figures.compared, figures.base),
@@ -175,7 +180,7 @@ function sortValue(row: AgentUsageListRow | undefined, key: Exclude<UsageSortKey
  * The entries in the sort's order. What is not known ("—") goes last either
  * way; ties keep their name order.
  */
-export function sortUsageEntries<T extends { id: string; name: string }>(
+function sortUsageEntries<T extends { id: string; name: string }>(
   entries: readonly T[],
   rows: ReadonlyMap<string, AgentUsageListRow>,
   sort: UsageSort,
@@ -190,4 +195,24 @@ export function sortUsageEntries<T extends { id: string; name: string }>(
     if (x === null || y === null) return x === y ? byName(a, b) : x === null ? 1 : -1;
     return x === y ? byName(a, b) : sign * (x - y);
   });
+}
+
+/**
+ * The page's groups as the usage view lists them: only the agents the server
+ * answered for (and the filter keeps), each group sorted, an emptied group
+ * left out, so a heading counts the rows it shows.
+ */
+export function usageGroups(
+  groups: readonly MemberGroup[],
+  rows: ReadonlyMap<string, AgentUsageListRow>,
+  selected: ReadonlySet<string> | null,
+  sort: UsageSort,
+  locale: string,
+): MemberGroup[] {
+  return groups
+    .map((group) => {
+      const kept = group.entries.filter((entry) => rows.has(entry.id) && (!selected || selected.has(entry.id)));
+      return { ...group, entries: sortUsageEntries(kept, rows, sort, locale) };
+    })
+    .filter((group) => group.entries.length > 0);
 }

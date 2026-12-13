@@ -19,7 +19,7 @@ import { useServerStore } from "../store/serverStore";
 
 export async function openServerFromDevice(
   location: Pick<Location, "pathname" | "search">,
-  hydrated: Promise<void>,
+  hydrated: Promise<unknown>,
 ): Promise<boolean> {
   const slug = serverSlugOfPath(location.pathname);
   const pinnedId = slug ? null : getPinnedServerViewId();

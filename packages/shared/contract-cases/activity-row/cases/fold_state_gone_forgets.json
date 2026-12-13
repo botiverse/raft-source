@@ -1,0 +1,71 @@
+{
+  "formatVersion": 1,
+  "id": "fold_state_gone_forgets",
+  "rule": "read_state_fold",
+  "title": "The read state goes (access lost): the fold forgets, the read seq goes, and a new v1 is accepted",
+  "why": "The cursor row was deleted and begins again at v1. Keeping the old fold would reject the new v1 as stale (mobile#4924).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 1,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "readState",
+      "readStateVersion": 5,
+      "maxReadSeq": "101"
+    },
+    {
+      "act": "readStateGone"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 1,
+      "maxReadSeq": "50"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "events": [
+        "read"
+      ],
+      "row": {
+        "readSeq": "101"
+      }
+    },
+    {
+      "afterStep": 2,
+      "events": "forget",
+      "row": {
+        "readSeq": null,
+        "readSeqCeiling": null
+      }
+    },
+    {
+      "afterStep": 3,
+      "events": [
+        "read"
+      ]
+    }
+  ],
+  "expect": {
+    "row": {
+      "readSeq": "50",
+      "readSeqCeiling": null
+    }
+  }
+}

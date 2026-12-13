@@ -75,6 +75,11 @@ export function installMachineInfo(): void {
   askDesktop(MACHINE_INFO_RETRIES);
 }
 
+/** Raft Desktop's build channel (release / preview / canary) once main has answered; null before, and off Raft Desktop. */
+export function desktopBuildChannel(): string | null {
+  return token(desktop?.channel);
+}
+
 /** The `machine.*` attributes of a record now. */
 export function machineTraceAttrs(): MachineTraceAttrs {
   const attrs: MachineTraceAttrs = {};

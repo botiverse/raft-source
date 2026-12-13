@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { emitPlatformScopedUserEvent, socketClientKindRoom } from "./platformScope";
+import { agentActivityCapableServerRoom } from "@botiverse/raft-shared";
+import { agentActivityStateRoom, agentEventRoom, emitPlatformScopedUserEvent, socketClientKindRoom, socketUserServerRoom } from "./platformScope";
 
 function createIoRecorder() {
   const events: { room: string; event: string; payload: unknown }[] = [];
@@ -85,4 +86,11 @@ test("notification:retract reaches desktop, web and mobile clientKind rooms, nev
     socketClientKindRoom("user-1", "web"),
     socketClientKindRoom("user-1", "mobile"),
   ]);
+});
+
+test("an agent's events go to the server room; a legacy personal assistant row's to its owner only, until P5", () => {
+  assert.equal(agentEventRoom("s1", null), "server:s1");
+  assert.equal(agentActivityStateRoom("s1", null), agentActivityCapableServerRoom("s1"));
+  assert.equal(agentEventRoom("s1", "owner-1"), socketUserServerRoom("owner-1", "s1"));
+  assert.equal(agentActivityStateRoom("s1", "owner-1"), socketUserServerRoom("owner-1", "s1"));
 });

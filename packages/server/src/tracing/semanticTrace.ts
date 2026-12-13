@@ -15,6 +15,7 @@ import {
 import { getActiveSpan, runWithActiveSpan } from "@botiverse/raft-trace-client";
 import type { DbQueryTracer } from "./dbQueryTrace";
 import { queryFailureDiagnostics, timeoutBucket } from "./queryTrace";
+import { runWithShadowQueryName } from "../db/risingwaveShadowContext";
 
 // The active span itself lives in the one node-side store shared with the
 // daemon (`@botiverse/raft-trace-client`), so code that runs in-process on
@@ -108,6 +109,50 @@ export function runWithTraceAttrs<T>(attrs: TraceAttributes, work: () => T): T {
   const safeAttrs = sanitizeTraceContentSafetyAttrs(attrs);
   if (!tracer || !span || !safeAttrs || !Object.keys(safeAttrs).length) return work();
   return runWithTraceSpan(span, work, createScopedTracer(tracer, safeAttrs, { attrPrecedence: "caller" }));
+}
+
+/**
+ * Work that outlives the span it starts in (#proj-deploy:#67: a send answered
+ * once committed). `run` runs the work under a stand-in for the current span:
+ * until `handOff`, its events and child spans go to the current span exactly
+ * as without it; after `handOff`, to the new child span it starts (the
+ * current one may have ended by then, and an ended span drops events). The
+ * caller ends the span `handOff` returns. With no current span, `run` just
+ * runs the work and `handOff` returns a span of the request's tracer, or a
+ * noop one.
+ */
+export interface TraceHandoff {
+  run<T>(work: () => Promise<T>): Promise<T>;
+  handOff(name: string, options: Omit<StartSpanOptions, "parent">): ActiveSpan;
+}
+
+class HandoffSpan implements ActiveSpan {
+  constructor(private target: ActiveSpan) {}
+  get context(): TraceContext { return this.target.context; }
+  addEvent(name: string, attrs?: TraceAttributes): void { this.target.addEvent(name, attrs); }
+  // Never ended through the stand-in: the original span's owner ends it, and
+  // the caller of handOff ends the new one.
+  end(): void {}
+  switchTo(next: ActiveSpan): void { this.target = next; }
+}
+
+export function createTraceHandoff(): TraceHandoff {
+  const tracer = activeTracerStore.getStore() ?? null;
+  const original = getCurrentTraceSpan();
+  const standIn = original ? new HandoffSpan(original) : null;
+  return {
+    run: (work) => standIn ? runWithTraceSpan(standIn, work, tracer ?? undefined) : work(),
+    handOff: (name, options) => {
+      const safeAttrs = sanitizeTraceContentSafetyAttrs(options.attrs);
+      const span = (tracer ?? noopTracer).startSpan(name, {
+        ...options,
+        ...(safeAttrs ? { attrs: safeAttrs } : { attrs: undefined }),
+        parent: original?.context ?? null,
+      });
+      standIn?.switchTo(span);
+      return span;
+    },
+  };
 }
 
 export function getCurrentTraceSpan(): ActiveSpan | null {
@@ -224,6 +269,30 @@ export async function withTraceChildSpan<T>(
   }
 }
 
+/**
+ * Time `work` as a child span of the active span WITHOUT making it the active
+ * span: trace events, db query spans and child spans `work` records stay on
+ * the parent (the request span), exactly as without this wrapper, so existing
+ * event and parent contracts hold. For coarse phase timing on a route (the
+ * `send.*` phases). The span carries only `duration_ms` (and `error_class` on
+ * a throw). Outside an instrumented request it just runs `work`.
+ */
+export async function withTraceTimingSpan<T>(name: string, work: () => Promise<T>): Promise<T> {
+  const tracer = activeTracerStore.getStore();
+  const parent = getCurrentTraceContext();
+  if (!tracer || !parent) return work();
+  const startedAt = currentTimeMs();
+  const span = tracer.startSpan(name, { surface: "server", kind: "internal", parent });
+  try {
+    const result = await work();
+    span.end("ok", { attrs: { duration_ms: currentTimeMs() - startedAt } });
+    return result;
+  } catch (error) {
+    span.end("error", { attrs: { duration_ms: currentTimeMs() - startedAt, error_class: errorClassOf(error) } });
+    throw error;
+  }
+}
+
 export function addTraceEvent(name: string, attrs?: TraceAttributes): void {
   getCurrentTraceSpan()?.addEvent(name, sanitizeTraceContentSafetyAttrs(attrs));
 }
@@ -285,7 +354,7 @@ export function createTraceDbQueryTracer(
   return async (queryName, work, onComplete, onError) => {
     const start = Date.now();
     try {
-      const result = await work();
+      const result = await runWithShadowQueryName(queryName, work);
       const duration = Date.now() - start;
       safeAddTraceEvent("db.query.finished", () => ({
         event_kind: "db_query",

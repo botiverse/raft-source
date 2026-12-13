@@ -1,0 +1,29 @@
+{
+  "runner": "macOS Apple Silicon reference host (e.g. KopiC Mac mini) — initial 2026-12-03 lines, recalibrate after 3 consecutive daily runs",
+  "page": {
+    "project": "raft-desktop",
+    "platform": "darwin"
+  },
+  "marks": {
+    "cold_routine.process_to_window_p50_ms": {
+      "max": 1200,
+      "note": "Routine cold start process_created/open -> window-visible median on Apple Silicon (excludes post-update first launch)"
+    },
+    "cold_routine.process_to_window_p90_ms": {
+      "max": 1600,
+      "note": "Routine cold start process_created/open -> window-visible P90"
+    },
+    "cold_routine.open_to_ready_p50_ms": {
+      "max": 1800,
+      "note": "Routine cold start open -> content (or workspace-ready on older builds) median; tighten toward 1000 ms as list prefetch ships"
+    },
+    "cold_routine.open_to_ready_p90_ms": {
+      "max": 2600,
+      "note": "Routine cold start open -> content/ready P90 tail guard"
+    },
+    "cold_routine.under_1s_pct": {
+      "min": 0,
+      "note": "Track <1s pass rate from day 1; raise floor after 3-day KopiC baseline locks in"
+    }
+  }
+}

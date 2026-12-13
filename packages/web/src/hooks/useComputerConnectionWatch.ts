@@ -2,8 +2,9 @@ import { useEffect, useMemo, useRef } from "react";
 import { useMachineStore } from "../store/machineStore";
 import { resolveComputerConnectionProgress } from "../utils/computerConnectionProgress";
 import type { AddMachineConnectionBaseline } from "../utils/addMachineConnection";
+import { startVisiblePoll } from "../utils/visiblePoll";
 
-const CONNECT_POLL_INTERVAL_MS = 3000;
+export const CONNECT_POLL_INTERVAL_MS = 3000;
 
 /**
  * Watches for the computer the user is connecting right now.
@@ -65,8 +66,10 @@ export function useComputerConnectionWatch({
 
   useEffect(() => {
     if (!active || progress.state === "connected") return;
-    const interval = setInterval(() => void loadMachines(), CONNECT_POLL_INTERVAL_MS);
-    return () => clearInterval(interval);
+    return startVisiblePoll(() => void loadMachines(), {
+      intervalMs: CONNECT_POLL_INTERVAL_MS,
+      refreshOnFocus: true,
+    });
   }, [active, progress.state, loadMachines]);
 
   return progress;

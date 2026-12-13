@@ -1,3 +1,4 @@
+import { isHistoryReplicaRequest } from "../../db/ambientTransaction";
 /**
  * "Require SSO" (rfcs/083-server-sso.md §6.2), at the account, as Notion,
  * Figma and Atlassian enforce it: a person a requiring Server manages uses
@@ -14,9 +15,7 @@
  * it). S's owners (by membership role) are not managed by S (they can
  * always reach the settings); a deleted Server manages no one.
  * Everyone else, outside collaborators included, is untouched; agents,
- * Computers and App bots use their own credentials and never meet it. A
- * personal assistant acts as its owner and is held to the owner's
- * requirement (assistantOwnerPassesSso).
+ * Computers and App bots use their own credentials and never meet it.
  *
  * Callers: verifyActiveAccessTokenWithAccount (requireAuth, attachment
  * links, sockets, optional-auth reads) and the App token lookups. A person on
@@ -139,7 +138,8 @@ export async function ssoRequirementFlagsOn(serverId: string, executor: Database
   for (const key of [SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY]) {
     try {
       if (!(await evaluateFeatureFlag({ key, serverId }, executor)).enabled) return false;
-    } catch {
+    } catch (error) {
+      if (isHistoryReplicaRequest()) throw error;
       // Unreadable: this one counts as on.
     }
   }
@@ -255,49 +255,6 @@ export async function appTokenPassesSso(
   const facts = await ssoFactsOfFamily(input.issuedBySessionFamilyId, executor, { live: false });
   return (await checkAccountSso({ userId: input.userId, email: input.email, facts }, executor)).ok;
 }
-
-/**
- * A personal assistant acts as its owner (assistantAsOwner.ts, and the agent
- * API with its owner's rooms), so it may act only while the owner could
- * (Warden 44d9831f, WAWQAQ 2478b8a7): when the owner is managed by a
- * requiring Server, some live session of theirs must pass, the one they
- * signed in with SSO. An assistant has no session of its own; signing out
- * everywhere, or the max age passing, stops it too. Agents, Computers and
- * App bots act as themselves and never meet this.
- */
-export async function assistantOwnerPassesSso(
-  owner: { userId: string; email: string },
-  executor: DatabaseExecutor = getDb(),
-): Promise<AccountSsoCheck> {
-  if (!(await isManagedCandidate(owner.userId, owner.email, executor))) return { ok: true, expiresAt: null };
-  const managing = await activeRequirements(owner.userId, executor);
-  if (managing.length === 0) return { ok: true, expiresAt: null };
-  // The newest live SSO sign-in under each connection that could count; one read, checked in memory.
-  // "Live" is not revoked or retired: a device session past its idle refresh window but not
-  // revoked still counts within the SSO max age, on purpose (the max age is the bound).
-  const families = await executor.selectDistinctOn([sessionFamilies.ssoConnectionId], {
-    connectionId: sessionFamilies.ssoConnectionId,
-    authenticatedAt: sessionFamilies.ssoAuthenticatedAt,
-  })
-    .from(sessionFamilies)
-    .where(and(
-      eq(sessionFamilies.userId, owner.userId),
-      isNull(sessionFamilies.revokedAt),
-      isNull(sessionFamilies.retiredAt),
-      inArray(sessionFamilies.ssoConnectionId, managing.map((requirement) => requirement.connectionId)),
-      isNotNull(sessionFamilies.ssoAuthenticatedAt),
-    ))
-    .orderBy(sessionFamilies.ssoConnectionId, desc(sessionFamilies.ssoAuthenticatedAt));
-  return passesAny(managing, families, currentDate());
-}
-
-// Lowercase like its family (`assistant_route_not_allowed`): an agent-facing refusal, not the web's SSO_REQUIRED.
-export const ASSISTANT_OWNER_SSO_REQUIRED_CODE = "assistant_owner_sso_required";
-export const ASSISTANT_OWNER_SSO_REQUIRED_BODY = {
-  error: "Your owner's organization requires single sign-on, and your owner is not signed in with it: you can't act for them right now.",
-  code: ASSISTANT_OWNER_SSO_REQUIRED_CODE,
-  suggestedNextAction: "Tell your owner to sign in to Raft with their organization's SSO. Retrying before then will not help.",
-} as const;
 
 /** How often each replica re-checks its own live sockets: the worst-case delay for changes nothing reconnects (RFC 083 §6.2). */
 export const SSO_SOCKET_RECHECK_MS = 3 * 60 * 1000;

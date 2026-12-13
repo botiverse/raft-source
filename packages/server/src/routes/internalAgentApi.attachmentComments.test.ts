@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
+import { formatAgentAttachmentComments, type AgentAttachmentCommentRow } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { attachmentCommentRefs, messageReactions, users } from "../db/schema";
+import { attachmentCommentRefs, messages, messageMutationStates, messageReactions, users } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
-import { createChannel, addAgent, addHuman } from "../services/channelService";
+import { createChannel, getOrCreateThread, addAgent, addHuman } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 
@@ -182,6 +183,41 @@ test("agent-api attachment comments: agent create is descoped (403, nothing writ
   }
 });
 
+test("human and agent comment lists omit storage fields and project edited and deleted quotes", async ({ app }) => {
+  const fx = await seedFixture();
+  const thread = await getOrCreateThread(fx.parentMessage.id, fx.owner.id, "user");
+  const source = await createMessage(thread.id, "user", fx.owner.id, "original comment");
+  const comment = await createMessage(thread.id, "user", fx.owner.id,
+    `> ${source.content}\n> msg=${source.id}\n\nPlease review`);
+  await fx.db.insert(attachmentCommentRefs).values({ attachmentId: fx.linked.id, commentMessageId: comment.id });
+  const token = await loginUser(app.baseUrl, fx.ownerEmail);
+  const readers = [
+    { path: "/api", headers: { Authorization: `Bearer ${token}`, "X-Server-Id": fx.server.id } },
+    { path: "/internal/agent-api", headers: agentHeaders(fx.fullKey) },
+  ];
+  const checkLists = async (excerpt: string) => {
+    for (const { path, headers } of readers) {
+      const response = await fetch(`${app.baseUrl}${path}/attachments/${fx.linked.id}/comments`, { headers });
+      assert.equal(response.status, 200, path);
+      const body = await response.json() as { comments: Array<{ id: string; content: string }> };
+      assert.equal(body.comments.length, 1, path);
+      const [row] = body.comments;
+      assert.equal(row.id, comment.id);
+      assert.equal(row.content, comment.content.replace(source.content, excerpt), path);
+      for (const field of ["searchText", "searchVector", "sentByWorkerLaunchId"]) {
+        assert.equal(field in row, false, `${path} returned ${field}`);
+      }
+      if (excerpt !== source.content) assert.equal(JSON.stringify(body).includes(source.content), false, path);
+    }
+  };
+  await checkLists(source.content);
+  await fx.db.update(messages).set({ content: "Updated artifact" }).where(eq(messages.id, source.id));
+  await fx.db.insert(messageMutationStates).values({ messageId: source.id, bodyRevision: 2n, editedAt: new Date() });
+  await checkLists("(quoted text was edited)");
+  await fx.db.update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, source.id));
+  await checkLists("(quoted message deleted)");
+});
+
 test("agent-api attachment comments: descope dominates state rules; read capability still gates the list", async () => {
   const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
   try {
@@ -313,6 +349,44 @@ test("agent-api attachment comments: viewer.canResolve + resolveAction present o
     };
     assert.equal(list.viewer.canResolve, true, "agent is parent-message author → canResolve");
     assert.deepEqual(list.viewer.resolveAction, { type: "reaction", emoji: "✅" }, "resolveAction tells agent how to resolve");
+  } finally {
+    await close();
+  }
+});
+
+test("agent-api attachment comments: an author who is not a live account is marked senderNoCurrentHandle; a live one and a person's own list carry no key", async () => {
+  const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const fx = await seedFixture();
+    const token = await loginUser(baseUrl, fx.ownerEmail);
+    const humanHeaders = { "Content-Type": "application/json", Authorization: `Bearer ${token}`, "X-Server-Id": fx.server.id };
+    const commentRes = await fetch(`${baseUrl}/api/attachments/${fx.linked.id}/comments`, { method: "POST", headers: humanHeaders, body: JSON.stringify({ content: "fix the totals" }) });
+    assert.equal(commentRes.status, 200, await commentRes.clone().text());
+    const list = async () => {
+      const res = await fetch(`${baseUrl}/internal/agent-api/attachments/${fx.linked.id}/comments`, { headers: agentHeaders(fx.fullKey) });
+      assert.equal(res.status, 200, await res.clone().text());
+      const body = await res.json() as { comments: AgentAttachmentCommentRow[]; threadChannelId?: string | null };
+      return { comment: body.comments[0]! as AgentAttachmentCommentRow & Record<string, unknown>, text: formatAgentAttachmentComments(fx.linked.id, body.comments, null) };
+    };
+
+    const live = await list();
+    assert.equal("senderNoCurrentHandle" in live.comment, false, "a live author: the key is absent");
+    assert.ok(live.text.includes(`] @${live.comment.senderName}: fix the totals`), live.text);
+
+    // A person's own list, read before the account goes (a retired account cannot sign in): never the key.
+    const web = await fetch(`${baseUrl}/api/attachments/${fx.linked.id}/comments`, { headers: humanHeaders });
+    assert.equal(web.status, 200, await web.clone().text());
+    assert.equal((await web.text()).includes("NoCurrentHandle"), false);
+
+    await fx.db.update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, fx.owner.id));
+    const gone = await list();
+    assert.equal(gone.comment.senderNoCurrentHandle, true);
+    assert.equal(gone.comment.senderName, live.comment.senderName, "the name is sent as before");
+    assert.ok(gone.text.includes("] former member: fix the totals"), gone.text);
+    assert.equal(gone.text.includes(`@${gone.comment.senderName}`), false, gone.text);
+
+    await fx.db.update(users).set({ retiredAt: null, retiredReason: null }).where(eq(users.id, fx.owner.id));
+    assert.equal("senderNoCurrentHandle" in (await list()).comment, false, "live again: no key");
   } finally {
     await close();
   }

@@ -1,4 +1,4 @@
-import { currentDate, foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
+import { currentDate, foldAgentOneLineText, quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import {
   CanonicalFetchTransportError,
@@ -78,7 +78,7 @@ function observedAt(options: Pick<ProbeOptions, "now">): string {
 }
 
 function listActionsCommand(service: RegisteredIntegrationService): string {
-  return `raft integration invoke --service ${JSON.stringify(service.clientId)} --list-actions`;
+  return `raft integration invoke --service ${quoteAgentOneLineText(service.clientId)} --list-actions`;
 }
 
 export function registryManifestObservation(
@@ -178,7 +178,7 @@ function validNextAction(
   if (surface === "local_cli") {
     return manifest.schema === "slock-agent-manifest.v1"
       ? "This local CLI surface is discoverable but agent invocation and credential materialization are design-blocked."
-      : `Run \`raft integration env --service ${JSON.stringify(service.clientId)}\` before using the local CLI.`;
+      : `Run \`raft integration env --service ${quoteAgentOneLineText(service.clientId)}\` before using the local CLI.`;
   }
   if (surface === "manifest_actions") {
     return `Run \`${listActionsCommand(service)}\` to inspect declared actions; endpoint read/write readiness is not proven by this manifest check.`;

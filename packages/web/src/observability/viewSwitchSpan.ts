@@ -7,7 +7,7 @@
  *
  * Start hooks: useAppNavigate's guarded navigation and the window's popstate
  * (beginViewSwitchToPath), threadStore.openThread / openTaskModal /
- * openTaskConversation (beginViewSwitch), and a switch to another server in
+ * openTaskConversationSlot (beginViewSwitch), and a switch to another server in
  * place (beginServerViewSwitch, `scope = server`: the strip, the switcher,
  * the host's ⌘N). End hook: useViewSwitchPaint in the channel, thread, and
  * task conversation message lists. The HTTP client's trace
@@ -17,7 +17,9 @@
  * here to match requests and lists never leave this module. Tracing never
  * throws into the app.
  */
-import { useLayoutEffect } from "react";
+import { whenLocalTablesHydrated } from "../boot/localTablesReadiness";
+import { getDesktopBridge } from "../utils/desktopBridge";
+import { useEffect, useLayoutEffect } from "react";
 import { BasicTracer } from "@botiverse/raft-shared";
 import type { ActiveSpan, TraceSink, TraceStatus } from "@botiverse/raft-shared";
 import { webTraceSink } from "./webSpanSink";
@@ -89,10 +91,6 @@ interface ActiveSwitch {
   server: (ServerSwitchInput & { landing: ServerSwitchLanding; requests: ViewSwitchRequest[] }) | null;
   /** A root landing whose conversation is not known until the redirect (retargetServerViewSwitch). */
   pendingRoot: boolean;
-  /** The messages came from the idle prefetch of unread conversations: its kept page's age at the open. */
-  idlePrefetchAgeMs: number | null;
-  /** The click joined the idle prefetch's read still in flight: how long before the start it went out. */
-  idlePrefetchLeadMs: number | null;
   cancelPaint?: () => void;
   cancelPlaceholder?: () => void;
   cancelStop?: () => void;
@@ -104,6 +102,10 @@ const EVENT_MAX_AGE_MS = 10_000;
 const SWITCH_MAX_MS = 30_000;
 /** A hidden tab paints no frame: the end falls back to this long after the data. */
 const PAINT_FALLBACK_MS = 1_000;
+/** Cap wait for local-tables hydration before showing a cold desktop server shell. */
+const SHELL_LOCAL_TABLES_CAP_MS = 80;
+/** Cap wait for Chromium double-rAF so offscreen BrowserWindow views (1 Hz rAF) still hand off promptly. */
+const PAINT_COMMIT_CAP_MS = 64;
 
 type Raf = (callback: () => void) => () => void;
 /** setTimeout behind the test seam; returns its cancel. */
@@ -249,10 +251,6 @@ function finish(sw: ActiveSwitch, end: ViewSwitchEnd): void {
         ...(cache ? { cache } : {}),
         // The messages read went out on hover, this long before the click (useRowIntentPrefetch).
         ...(sw.intentLeadMs !== null ? { intent_lead_ms: sw.intentLeadMs } : {}),
-        // The page came from the idle prefetch (navigation/idleUnreadPrefetch.ts), this old.
-        ...(sw.idlePrefetchAgeMs !== null || sw.idlePrefetchLeadMs !== null ? { prefetch: "idle" } : {}),
-        ...(sw.idlePrefetchAgeMs !== null ? { prefetch_age_ms: sw.idlePrefetchAgeMs } : {}),
-        ...(sw.idlePrefetchLeadMs !== null ? { prefetch_lead_ms: sw.idlePrefetchLeadMs } : {}),
         ...(slowest?.ttfb_ms !== undefined ? {
           queue_ms: (slowest.queue_ms ?? 0) + (slowest.connect_ms ?? 0),
           ttfb_ms: slowest.ttfb_ms,
@@ -355,8 +353,6 @@ export function beginViewSwitch(input: BeginViewSwitchInput): void {
       intentLeadMs: null,
       server: input.server ? { ...input.server, requests: [] } : null,
       pendingRoot: input.pendingRoot === true,
-      idlePrefetchAgeMs: null,
-      idlePrefetchLeadMs: null,
     };
     if (!sw.pendingRoot) visited.add(input.view);
     active = sw;
@@ -586,26 +582,15 @@ export function addViewSwitchMatch(view: string, id: string | null | undefined):
  * that waits for it is a `miss` as before; `intent_lead_ms` says how far
  * ahead it went.
  */
-export function joinViewSwitchIntentRead(view: string, leadMs: number, answer: Promise<unknown>, source: "hover" | "idle" = "hover"): void {
+export function joinViewSwitchIntentRead(view: string, leadMs: number, answer: Promise<unknown>): void {
   try {
     const sw = active;
     if (!sw || sw.ended || sw.view !== view) return;
-    if (source === "idle") sw.idlePrefetchLeadMs = Math.max(0, Math.round(leadMs));
-    else sw.intentLeadMs = Math.max(0, Math.round(leadMs));
+    sw.intentLeadMs = Math.max(0, Math.round(leadMs));
     const request: ViewSwitchRequest = { sentAt: sw.startAt, done: false, messages: true };
     sw.requests.push(request);
     const done = () => finishViewSwitchRequest(request, {});
     answer.then(done, done);
-  } catch {
-    // Diagnostic only.
-  }
-}
-
-/** The switch's list shows a page the idle prefetch kept, `ageMs` old (`prefetch=idle`, `prefetch_age_ms`). */
-export function noteViewSwitchPrefetch(view: string, ageMs: number): void {
-  try {
-    const sw = active;
-    if (sw && !sw.ended && sw.view === view) sw.idlePrefetchAgeMs = Math.max(0, Math.round(ageMs));
   } catch {
     // Diagnostic only.
   }
@@ -663,6 +648,7 @@ export function forgetViewList(view: string): void {
  * matching; a layout effect, so before the list's fetch in its passive effects.
  */
 export function useViewSwitchPaint(view: string | null, state: ViewListState, matchId?: string | null, content?: ViewSwitchContent | null): void {
+  useServerViewContentPaint(view, view !== null && state !== "pending", typeof location === "undefined" ? "" : location.pathname + location.search);
   useLayoutEffect(() => {
     if (view) addViewSwitchMatch(view, matchId);
   }, [view, matchId]);
@@ -673,6 +659,104 @@ export function useViewSwitchPaint(view: string | null, state: ViewListState, ma
   }, [view, state, content]);
 }
 
+let presentedServerContent = false;
+
+function matchesExpectedServerView(expected: string | null, view: string | null): boolean {
+  if (!expected || !view) return false;
+  if (expected === view) return true;
+  const tasksView = pageView("tasks");
+  return expected === tasksView && view.startsWith(`${tasksView}:`);
+}
+
+/** Immediately signals that a secondary desktop view finished rendering a terminal state. */
+export function signalServerViewContentReady(): void {
+  const bridge = getDesktopBridge()?.serverViews;
+  if (presentedServerContent || !bridge?.serverId || !bridge.contentReady) return;
+  presentedServerContent = true;
+  bridge.contentReady();
+}
+
+function schedulePaintHandoff(route: string, onCommit: () => void): () => void {
+  let cancelled = false;
+  let done = false;
+  let cancelOuter = () => {};
+  let cancelInner = () => {};
+  let cancelCap = () => {};
+  const commit = () => {
+    if (cancelled || done || presentedServerContent || location.pathname + location.search !== route) return;
+    done = true;
+    cancelOuter();
+    cancelInner();
+    cancelCap();
+    onCommit();
+  };
+  cancelOuter = raf(() => {
+    if (cancelled || done) return;
+    cancelInner = raf(commit);
+  });
+  if (!done) cancelCap = setTimer(commit, PAINT_COMMIT_CAP_MS);
+  return () => {
+    cancelled = true;
+    cancelOuter();
+    cancelInner();
+    cancelCap();
+  };
+}
+
+/** Called by the resolved workspace and its committed destination lists. Only the
+ * component that owns the current route can release a cold desktop view. */
+export function useServerViewContentPaint(view: string | null, ready: boolean, route: string): void {
+  useLayoutEffect(() => {
+    const bridge = getDesktopBridge()?.serverViews;
+    if (presentedServerContent || !ready || !bridge?.serverId || !bridge.contentReady) return;
+    let expected = viewSwitchForPath(route)?.view ?? null;
+    // Activity restores a thread beside the list. Its first list rows can
+    // arrive while the destination thread still shows a loading indicator.
+    if (expected === pageView("activity")) {
+      const thread = new URLSearchParams(location.search).get("thread");
+      const parent = thread?.split(":");
+      if (parent?.length === 2 && parent[1]) expected = threadView(parent[1]);
+    }
+    if (!matchesExpectedServerView(expected, view) || !route.startsWith("/s/")) return;
+    return schedulePaintHandoff(route, () => {
+      presentedServerContent = true;
+      bridge.contentReady?.();
+    });
+  }, [view, ready, route]);
+
+  useEffect(() => {
+    const bridge = getDesktopBridge()?.serverViews;
+    if (presentedServerContent || view !== null || !ready || !bridge?.serverId || !bridge.contentReady || !route.startsWith("/s/")) {
+      return undefined;
+    }
+    let cancelled = false;
+    let armed = false;
+    let cancelWait = () => {};
+    let cancelTimer = () => {};
+    let cancelPaint = () => {};
+    const schedulePaintCommit = () => {
+      if (cancelled || armed || presentedServerContent || location.pathname + location.search !== route) return;
+      armed = true;
+      cancelWait();
+      cancelTimer();
+      cancelPaint = schedulePaintHandoff(route, () => {
+        presentedServerContent = true;
+        bridge.contentReady?.();
+      });
+    };
+    cancelWait = whenLocalTablesHydrated(schedulePaintCommit);
+    if (!armed) {
+      cancelTimer = setTimer(schedulePaintCommit, SHELL_LOCAL_TABLES_CAP_MS);
+    }
+    return () => {
+      cancelled = true;
+      cancelWait();
+      cancelTimer();
+      cancelPaint();
+    };
+  }, [view, ready, route]);
+}
+
 /** Test seam: a memory sink, a fixed clock, manual frames and timers, the machine attributes; resets all state. */
 export function __resetViewSwitchForTest(options: { sink?: TraceSink; clock?: () => number; raf?: Raf; setTimer?: SetTimer; machine?: () => Record<string, string | number | boolean> } = {}): void {
   if (active) {
@@ -681,6 +765,7 @@ export function __resetViewSwitchForTest(options: { sink?: TraceSink; clock?: ()
     active.cancelStop?.();
   }
   active = null;
+  presentedServerContent = false;
   visited = new Set();
   onScreen = new Map();
   clock = options.clock ?? (() => Date.now());

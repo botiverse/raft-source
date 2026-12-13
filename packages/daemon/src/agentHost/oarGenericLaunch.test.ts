@@ -6,10 +6,10 @@ import type { AvailableInstallation, Runtime } from "@botiverse/oar";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { SpawnContext } from "../drivers/types";
 import { loadOarSessionRuntime } from "../oarLoader";
-import { OarLaunchDeclined } from "./oarLaunch";
+import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
+import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import {
   genericOarLaunch,
-  hasPiWorkspaceSkillsOrPrompts,
   migrateLegacyPiSessionFile,
   piOarAgentDir,
   piOarSessionDir,
@@ -44,7 +44,7 @@ function makeSpawnContext(workingDirectory: string, overrides: Partial<AgentConf
   };
 }
 
-const BUNDLED_INSTALLATION: AvailableInstallation = { kind: "available", via: "bundled" };
+const EXECUTABLE_INSTALLATION: AvailableInstallation = { kind: "available", via: "executable", command: "/usr/local/bin/pi", version: "1.6.1" };
 
 test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime declarations", () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-generic-launch-"));
@@ -54,12 +54,13 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
       refusedSessionOptions: {},
       sessionCapabilities: () => ({ steer: true, images: true }),
     };
-    const full = genericOarLaunch("pi", fullRuntime, BUNDLED_INSTALLATION, ctx, { PATH: "/usr/bin", NO_COLOR: "1" }, {
+    const full = genericOarLaunch("pi", fullRuntime, EXECUTABLE_INSTALLATION, ctx, { PATH: "/usr/bin", NO_COLOR: "1" }, {
       inherited: { PATH: "/usr/bin", SECRET_KEY: "hidden" },
       managedMcp: { name: "raftmcp", url: "http://127.0.0.1:9999/mcp/tok-1", endpointUrl: "http://127.0.0.1:9999/mcp", token: "tok-1" },
       disallowedTools: ["ScheduleWakeup"],
       launchArgs: ["--setting-sources", "project,local"],
       userConfiguration: "exclude",
+      effortFallback: "any",
     });
     assert.equal(full.runtimeId, "pi");
     assert.equal(full.busyDelivery, "now");
@@ -67,6 +68,7 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
     assert.equal(full.options.appendSystemPrompt, undefined);
     assert.equal(full.options.model, "anthropic/claude-sonnet-4-6");
     assert.equal(full.options.effort, "high");
+    assert.equal(full.options.effortFallback, "any");
     assert.equal(full.options.resume, "sess-1");
     assert.equal(full.options.endTurnProcessesOnAbort, true);
     assert.equal(full.options.env?.SECRET_KEY, null);
@@ -76,6 +78,12 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
     assert.deepEqual(full.options.launchArgs, ["--setting-sources", "project,local"]);
     assert.equal(full.options.userConfiguration, "exclude");
 
+    const noEffort = genericOarLaunch("pi", fullRuntime, EXECUTABLE_INSTALLATION, makeSpawnContext(tmp, { reasoningEffort: null }), { PATH: "/usr/bin" }, {
+      effortFallback: "any",
+    });
+    assert.equal(noEffort.options.effort, undefined);
+    assert.equal(noEffort.options.effortFallback, undefined, "effortFallback must be omitted without effort");
+
     const restrictedRuntime: Pick<Runtime, "refusedSessionOptions" | "sessionCapabilities"> = {
       refusedSessionOptions: {
         systemPrompt: "no",
@@ -84,15 +92,17 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
         disallowedTools: "no",
         launchArgs: "no",
         userConfiguration: "no",
+        effortFallback: "no",
       },
       sessionCapabilities: () => ({ steer: false, images: true }),
     };
-    const restricted = genericOarLaunch("pi", restrictedRuntime, BUNDLED_INSTALLATION, ctx, { PATH: "/usr/bin" }, {
+    const restricted = genericOarLaunch("pi", restrictedRuntime, EXECUTABLE_INSTALLATION, ctx, { PATH: "/usr/bin" }, {
       inherited: { PATH: "/usr/bin" },
       managedMcp: { name: "raftmcp", url: "http://127.0.0.1:9999/mcp/tok-1", endpointUrl: "http://127.0.0.1:9999/mcp", token: "tok-1" },
       disallowedTools: ["ScheduleWakeup"],
       launchArgs: ["--flag"],
       userConfiguration: "exclude",
+      effortFallback: "any",
     });
     assert.equal(restricted.busyDelivery, "after_turn");
     assert.equal(restricted.options.systemPrompt, undefined);
@@ -103,12 +113,13 @@ test("genericOarLaunch derives SessionOptions and busyDelivery from OAR runtime 
     assert.equal(restricted.options.disallowedTools, undefined);
     assert.equal(restricted.options.launchArgs, undefined);
     assert.equal(restricted.options.userConfiguration, undefined);
+    assert.equal(restricted.options.effortFallback, undefined);
 
     const noPromptRuntime: Pick<Runtime, "refusedSessionOptions" | "sessionCapabilities"> = {
       refusedSessionOptions: { systemPrompt: "no", appendSystemPrompt: "no" },
       sessionCapabilities: () => ({ steer: true, images: true }),
     };
-    const noPrompt = genericOarLaunch("pi", noPromptRuntime, BUNDLED_INSTALLATION, ctx, { PATH: "/usr/bin" }, {
+    const noPrompt = genericOarLaunch("pi", noPromptRuntime, EXECUTABLE_INSTALLATION, ctx, { PATH: "/usr/bin" }, {
       inherited: { PATH: "/usr/bin" },
     });
     assert.equal(noPrompt.options.systemPrompt, undefined);
@@ -198,25 +209,7 @@ test("migrateLegacyPiSessionFile copies legacy .pi-sessions file once without ov
   }
 });
 
-test("hasPiWorkspaceSkillsOrPrompts detects non-empty project skills/prompts and ignores empty dirs", () => {
-  const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-skills-"));
-  try {
-    assert.equal(hasPiWorkspaceSkillsOrPrompts(tmp), false);
-    mkdirSync(path.join(tmp, ".pi", "skills"), { recursive: true });
-    assert.equal(hasPiWorkspaceSkillsOrPrompts(tmp), false, "empty .pi/skills does not decline");
-    writeFileSync(path.join(tmp, ".pi", "skills", "custom.md"), "# skill");
-    assert.equal(hasPiWorkspaceSkillsOrPrompts(tmp), true);
-
-    rmSync(path.join(tmp, ".pi"), { recursive: true, force: true });
-    mkdirSync(path.join(tmp, ".agents", "skills"), { recursive: true });
-    writeFileSync(path.join(tmp, ".agents", "skills", "team.md"), "# skill");
-    assert.equal(hasPiWorkspaceSkillsOrPrompts(tmp), true);
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
-test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch", async () => {
+test("preparePiOarLaunch validates external Pi CLI installation and builds OAR Pi launch", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-launch-"));
   const agentDir = path.join(tmp, "pi-agent");
   const cwd = path.join(tmp, "work");
@@ -224,7 +217,7 @@ test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch
   const fakeRuntime = {
     refusedSessionOptions: { endTurnProcessesOnAbort: "not verified", launchArgs: "not supported" },
     sessionCapabilities: () => ({ steer: true, images: true }),
-    installation: async () => BUNDLED_INSTALLATION,
+    installation: async () => EXECUTABLE_INSTALLATION,
   } as unknown as Runtime;
   const baseDeps = {
     buildEnv: async () => ({ PATH: "/usr/bin", NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir }),
@@ -236,10 +229,11 @@ test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch
     // Defense-in-depth: builtin never launches through Pi OAR.
     await assert.rejects(
       preparePiOarLaunch(makeSpawnContext(cwd, { runtime: "builtin" }), baseDeps),
-      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_runtime_mismatch",
+      (err: unknown) => err instanceof OarOnlyStartError && err.hostReason === "pi_runtime_mismatch",
     );
 
-    // Custom pi-builtin provider declines during canary.
+    // Inline pi-builtin provider is refused on external Pi CLI (stays on deprecated pi-sdk only)
+    // so an agent never silently falls back to ~/.pi/agent/auth.json credentials.
     await assert.rejects(
       preparePiOarLaunch(makeSpawnContext(cwd, {
         runtimeConfig: {
@@ -250,22 +244,61 @@ test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch
           mode: { kind: "default" },
         },
       }), baseDeps),
-      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_custom_provider",
+      (err: unknown) => err instanceof OarOnlyStartError && err.hostReason === "pi_builtin_provider_unsupported" && err.spawnFailureCode === "runtime_config_invalid",
     );
 
-    // Unqualified bare model name declines.
+    // Unqualified bare model name fails with typed config error.
     await assert.rejects(
       preparePiOarLaunch(makeSpawnContext(cwd, { model: "claude-sonnet-4-6" }), baseDeps),
-      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_unqualified_model",
+      (err: unknown) => err instanceof OarOnlyStartError && err.hostReason === "pi_unqualified_model" && err.spawnFailureCode === "runtime_config_invalid",
     );
 
-    // Workspace .pi/prompts declines.
+    // Missing, outdated, and setup-problem installations surface typed errors (no silent fallback to legacy PiDriver).
+    await assert.rejects(
+      preparePiOarLaunch(makeSpawnContext(cwd), {
+        ...baseDeps,
+        loadRuntime: async () => ({ ...fakeRuntime, installation: async () => ({ kind: "not_found" as const }) }) as unknown as Runtime,
+      }),
+      (err: unknown) => err instanceof RuntimeExecutableNotFoundError && err.runtimeId === "pi",
+    );
+    await assert.rejects(
+      preparePiOarLaunch(makeSpawnContext(cwd), {
+        ...baseDeps,
+        loadRuntime: async () => ({
+          ...fakeRuntime,
+          installation: async () => ({
+            kind: "unsupported" as const,
+            code: "version_unsupported" as const,
+            via: "executable" as const,
+            command: "/usr/local/bin/pi",
+            reason: "needs pi >= 1.4.0",
+            installedVersion: "1.2.0",
+            requiredVersion: "1.4.0",
+          }),
+        }) as unknown as Runtime,
+      }),
+      (err: unknown) => err instanceof RuntimeVersionTooOldError && err.runtimeId === "pi" && err.actualVersion === "1.2.0",
+    );
+    await assert.rejects(
+      preparePiOarLaunch(makeSpawnContext(cwd), {
+        ...baseDeps,
+        loadRuntime: async () => ({
+          ...fakeRuntime,
+          installation: async () => ({
+            kind: "unsupported" as const,
+            code: "dependency_missing" as const,
+            reason: "missing runtime dependency",
+          }),
+        }) as unknown as Runtime,
+      }),
+      (err: unknown) => err instanceof RuntimeInstallationSetupError && err.runtimeId === "pi" && err.setupCode === "dependency_missing",
+    );
+
+    // Workspace .pi/prompts no longer declines (external Pi CLI runs with projectTrusted: false).
     mkdirSync(path.join(cwd, ".pi", "prompts"), { recursive: true });
     writeFileSync(path.join(cwd, ".pi", "prompts", "review.md"), "review");
-    await assert.rejects(
-      preparePiOarLaunch(makeSpawnContext(cwd), baseDeps),
-      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_workspace_skills_present",
-    );
+    const withWorkspacePrompts = await preparePiOarLaunch(makeSpawnContext(cwd), baseDeps);
+    assert.equal(withWorkspacePrompts.runtimeId, "pi");
     rmSync(path.join(cwd, ".pi"), { recursive: true, force: true });
 
     // Happy path: migrates legacy session file + attaches managed MCP + omits refused endTurnProcessesOnAbort.
@@ -303,7 +336,7 @@ test("preparePiOarLaunch enforces canary decline guards and builds OAR Pi launch
   }
 });
 
-test("#oar-raft:#64: preparePiOarLaunch against real OAR 0.130.0 Pi RPC runtime admits credentialed managed MCP", async () => {
+test("#oar-raft:#64: preparePiOarLaunch against real OAR 0.139.0 Pi RPC runtime admits credentialed managed MCP", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-real-mcp-"));
   const agentDir = path.join(tmp, "pi-agent");
   const cwd = path.join(tmp, "work");
@@ -316,7 +349,7 @@ test("#oar-raft:#64: preparePiOarLaunch against real OAR 0.130.0 Pi RPC runtime 
 
     const launch = await preparePiOarLaunch(makeSpawnContext(cwd), {
       buildEnv: async () => ({ PATH: "/usr/bin", NO_COLOR: "1", PI_CODING_AGENT_DIR: agentDir }),
-      loadRuntime: async () => realPiRuntime,
+      loadRuntime: async () => ({ ...realPiRuntime, installation: async () => EXECUTABLE_INSTALLATION }) as unknown as Runtime,
       prepareManagedMcp: async () => ({
         name: "raftmcp",
         url: "http://127.0.0.1:4242/mcp/tok-pi-real",
@@ -333,7 +366,7 @@ test("#oar-raft:#64: preparePiOarLaunch against real OAR 0.130.0 Pi RPC runtime 
   }
 });
 
-test("#oar-raft:#64: preparePiOarLaunch declines to legacy before session migration when OAR refuses mcpServers or mcpServerCredentials", async () => {
+test("#oar-raft:#64: preparePiOarLaunch declines before session migration when OAR refuses mcpServers or mcpServerCredentials", async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), "oar-pi-refused-mcp-"));
   const agentDir = path.join(tmp, "pi-agent");
   const cwd = path.join(tmp, "work");
@@ -350,7 +383,7 @@ test("#oar-raft:#64: preparePiOarLaunch declines to legacy before session migrat
       const refusingRuntime = {
         refusedSessionOptions: {},
         sessionCapabilities: () => ({ steer: true, images: true, refusedSessionOptions: refusal }),
-        installation: async () => BUNDLED_INSTALLATION,
+        installation: async () => EXECUTABLE_INSTALLATION,
       } as unknown as Runtime;
       let sideEffects = 0;
       await assert.rejects(
@@ -359,7 +392,7 @@ test("#oar-raft:#64: preparePiOarLaunch declines to legacy before session migrat
           buildEnv: async () => { sideEffects += 1; return { PATH: "/usr/bin", PI_CODING_AGENT_DIR: agentDir }; },
           prepareManagedMcp: async () => { sideEffects += 1; return null; },
         }),
-        (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "pi_managed_mcp_refused",
+        (err: unknown) => err instanceof OarOnlyStartError && err.hostReason === "pi_managed_mcp_refused",
       );
       assert.equal(sideEffects, 0, "declined launch must not build env or register managed MCP");
       assert.equal(

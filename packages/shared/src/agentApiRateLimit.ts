@@ -1,3 +1,5 @@
+import { raftTextHoldsBreak } from "./agentText/raftLineText";
+
 // The agent API's write budgets (the server's services/agentApiWriteLimits.ts,
 // routes/internalAgentApi.ts AGENT_API_WRITE_BUDGET_ROUTES;
 // docs/development/first-party-apps.md): core's writes that post or fan out
@@ -54,8 +56,10 @@ const RATE_LIMITED_SENTENCE_MAX_CHARS = 300;
  * the stand-in names neither.
  */
 export function agentApiRateLimitedSentence(body: AgentApiRateLimitedBody): string {
-  const sentence = body.error.trim();
-  if (sentence && !/[\r\n]/.test(sentence) && sentence.length <= RATE_LIMITED_SENTENCE_MAX_CHARS) return sentence;
+  const trimmed = body.error.trim();
+  // Several lines (CR, LF): the stand-in, as before. Any other break character becomes a space, so the Server's wording is kept.
+  const sentence = /[\r\n]/.test(trimmed) ? "" : [...trimmed].map((char) => (raftTextHoldsBreak(char) ? " " : char)).join("");
+  if (sentence && sentence.length <= RATE_LIMITED_SENTENCE_MAX_CHARS) return sentence;
   const { limit, windowSeconds, retryAfterSeconds } = body.details;
   return `Too many writes of this kind: the limit is ${limit} per ${windowSeconds} seconds. Retry in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}.`;
 }

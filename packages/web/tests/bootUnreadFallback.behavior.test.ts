@@ -28,6 +28,7 @@ function fakeTransport(): MainLayoutRealtimeTransport {
     reconnectSocket: () => undefined,
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   };
 }
 

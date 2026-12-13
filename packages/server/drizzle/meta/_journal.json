@@ -5860,6 +5860,538 @@
       "when": 1795866584273,
       "tag": "0836_paid_sync_diagnostics",
       "breakpoints": true
+    },
+    {
+      "idx": 837,
+      "version": "7",
+      "when": 1795887995480,
+      "tag": "0837_server_data_role",
+      "breakpoints": true
+    },
+    {
+      "idx": 838,
+      "version": "7",
+      "when": 1795888747029,
+      "tag": "0838_server_function_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 839,
+      "version": "7",
+      "when": 1795889021726,
+      "tag": "0839_server_stats_reader",
+      "breakpoints": true
+    },
+    {
+      "idx": 840,
+      "version": "7",
+      "when": 1795929278649,
+      "tag": "0840_computer_pairing_already_attached",
+      "breakpoints": true
+    },
+    {
+      "idx": 841,
+      "version": "7",
+      "when": 1795961597790,
+      "tag": "0841_agent_migration_batches",
+      "breakpoints": true
+    },
+    {
+      "idx": 842,
+      "version": "7",
+      "when": 1795961608711,
+      "tag": "0842_agent_migrations_batch_id",
+      "breakpoints": true
+    },
+    {
+      "idx": 843,
+      "version": "7",
+      "when": 1795990149017,
+      "tag": "0843_revoke_server_translation_execute",
+      "breakpoints": true
+    },
+    {
+      "idx": 844,
+      "version": "7",
+      "when": 1796004526240,
+      "tag": "0844_message_owner_keys",
+      "breakpoints": true
+    },
+    {
+      "idx": 845,
+      "version": "7",
+      "when": 1796016041422,
+      "tag": "0845_direct_upload_content_hash",
+      "breakpoints": true
+    },
+    {
+      "idx": 846,
+      "version": "7",
+      "when": 1796120988425,
+      "tag": "0846_oauth_clients_summary",
+      "breakpoints": true
+    },
+    {
+      "idx": 847,
+      "version": "7",
+      "when": 1796121735538,
+      "tag": "0847_passkey_use_ids",
+      "breakpoints": true
+    },
+    {
+      "idx": 848,
+      "version": "7",
+      "when": 1796125350868,
+      "tag": "0848_change_log_maintenance_privileges",
+      "breakpoints": true
+    },
+    {
+      "idx": 849,
+      "version": "7",
+      "when": 1796127464950,
+      "tag": "0849_feature_flag_client_gate",
+      "breakpoints": true
+    },
+    {
+      "idx": 850,
+      "version": "7",
+      "when": 1796130471944,
+      "tag": "0850_slack_excluded_message_origins",
+      "breakpoints": true
+    },
+    {
+      "idx": 851,
+      "version": "7",
+      "when": 1796132213636,
+      "tag": "0851_feishu_bridge_constraints",
+      "breakpoints": true
+    },
+    {
+      "idx": 852,
+      "version": "7",
+      "when": 1796133653554,
+      "tag": "0852_oauth_client_return_urls",
+      "breakpoints": true
+    },
+    {
+      "idx": 853,
+      "version": "7",
+      "when": 1796136495343,
+      "tag": "0853_oauth_client_install_sources",
+      "breakpoints": true
+    },
+    {
+      "idx": 854,
+      "version": "7",
+      "when": 1796136524333,
+      "tag": "0854_oauth_client_install_sources_backfill",
+      "breakpoints": true
+    },
+    {
+      "idx": 855,
+      "version": "7",
+      "when": 1796136554196,
+      "tag": "0855_app_installation_removals_removed_by_maker",
+      "breakpoints": true
+    },
+    {
+      "idx": 856,
+      "version": "7",
+      "when": 1796136581186,
+      "tag": "0856_app_installation_removals_reason_validate",
+      "breakpoints": true
+    },
+    {
+      "idx": 857,
+      "version": "7",
+      "when": 1796138435394,
+      "tag": "0857_agent_migration_precopy",
+      "breakpoints": true
+    },
+    {
+      "idx": 858,
+      "version": "7",
+      "when": 1796138608626,
+      "tag": "0858_agent_migration_precopy_chunks",
+      "breakpoints": true
+    },
+    {
+      "idx": 859,
+      "version": "7",
+      "when": 1796140157779,
+      "tag": "0859_drop_oauth_client_secret",
+      "breakpoints": true
+    },
+    {
+      "idx": 860,
+      "version": "7",
+      "when": 1796142535618,
+      "tag": "0860_agent_migration_precopy_retransmits",
+      "breakpoints": true
+    },
+    {
+      "idx": 861,
+      "version": "7",
+      "when": 1796148372557,
+      "tag": "0861_feishu_bridge_purge_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 862,
+      "version": "7",
+      "when": 1796151104651,
+      "tag": "0862_user_voice_dictation_dictionary",
+      "breakpoints": true
+    },
+    {
+      "idx": 863,
+      "version": "7",
+      "when": 1796155295910,
+      "tag": "0863_feishu_ingress",
+      "breakpoints": true
+    },
+    {
+      "idx": 864,
+      "version": "7",
+      "when": 1796161800446,
+      "tag": "0864_agent_migration_bundle_encryption",
+      "breakpoints": true
+    },
+    {
+      "idx": 865,
+      "version": "7",
+      "when": 1796171252669,
+      "tag": "0865_feishu_member_purge_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 866,
+      "version": "7",
+      "when": 1796178447411,
+      "tag": "0866_voice_dictation_auto_learn_default",
+      "breakpoints": true
+    },
+    {
+      "idx": 867,
+      "version": "7",
+      "when": 1796183454827,
+      "tag": "0867_feishu_delivery_provider_request",
+      "breakpoints": true
+    },
+    {
+      "idx": 868,
+      "version": "7",
+      "when": 1796192314317,
+      "tag": "0868_agent_failed_turns",
+      "breakpoints": true
+    },
+    {
+      "idx": 869,
+      "version": "7",
+      "when": 1796192859489,
+      "tag": "0869_outbound_render_snapshot_retention",
+      "breakpoints": true
+    },
+    {
+      "idx": 870,
+      "version": "7",
+      "when": 1796201065807,
+      "tag": "0870_message_mutation_states",
+      "breakpoints": true
+    },
+    {
+      "idx": 871,
+      "version": "7",
+      "when": 1796217838127,
+      "tag": "0871_managed_mcp_oauth_app_completion",
+      "breakpoints": true
+    },
+    {
+      "idx": 872,
+      "version": "7",
+      "when": 1796270378618,
+      "tag": "0872_open_card_hint",
+      "breakpoints": true
+    },
+    {
+      "idx": 873,
+      "version": "7",
+      "when": 1796273341433,
+      "tag": "0873_search_ro_artifacts_purge_count",
+      "breakpoints": true
+    },
+    {
+      "idx": 874,
+      "version": "7",
+      "when": 1796277000002,
+      "tag": "0874_voice_call_worker",
+      "breakpoints": true
+    },
+    {
+      "idx": 875,
+      "version": "7",
+      "when": 1796284379206,
+      "tag": "0875_activity_events_weekly",
+      "breakpoints": true
+    },
+    {
+      "idx": 876,
+      "version": "7",
+      "when": 1796289881046,
+      "tag": "0876_mcp_app_templates_setup_note",
+      "breakpoints": true
+    },
+    {
+      "idx": 877,
+      "version": "7",
+      "when": 1796293857209,
+      "tag": "0877_personal_message_hides",
+      "breakpoints": true
+    },
+    {
+      "idx": 878,
+      "version": "7",
+      "when": 1796298114574,
+      "tag": "0878_activity_erasure_receipts",
+      "breakpoints": true
+    },
+    {
+      "idx": 879,
+      "version": "7",
+      "when": 1796299099517,
+      "tag": "0879_mcp_account_model",
+      "breakpoints": true
+    },
+    {
+      "idx": 880,
+      "version": "7",
+      "when": 1796304203591,
+      "tag": "0880_mcp_exclusion_setter",
+      "breakpoints": true
+    },
+    {
+      "idx": 881,
+      "version": "7",
+      "when": 1796321559956,
+      "tag": "0881_history_replica_heartbeat",
+      "breakpoints": true
+    },
+    {
+      "idx": 882,
+      "version": "7",
+      "when": 1796323880061,
+      "tag": "0882_agent_state_read_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 883,
+      "version": "7",
+      "when": 1796325414029,
+      "tag": "0883_feishu_ingress_reaction_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 884,
+      "version": "7",
+      "when": 1796330568082,
+      "tag": "0884_mention_delivery_occurrences_agent_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 885,
+      "version": "7",
+      "when": 1796355609448,
+      "tag": "0885_client_config_registration",
+      "breakpoints": true
+    },
+    {
+      "idx": 886,
+      "version": "7",
+      "when": 1796367726033,
+      "tag": "0886_agent_credentials_live_computer_by_agent_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 887,
+      "version": "7",
+      "when": 1796375057032,
+      "tag": "0887_mcp_shared_accounts_default",
+      "breakpoints": true
+    },
+    {
+      "idx": 888,
+      "version": "7",
+      "when": 1796378863835,
+      "tag": "0888_messages_system_parts",
+      "breakpoints": true
+    },
+    {
+      "idx": 889,
+      "version": "7",
+      "when": 1796450375410,
+      "tag": "0889_agent_state_reads_grant_nullable",
+      "breakpoints": true
+    },
+    {
+      "idx": 890,
+      "version": "7",
+      "when": 1796475900433,
+      "tag": "0890_computer_outage_occurrences_autovacuum",
+      "breakpoints": true
+    },
+    {
+      "idx": 891,
+      "version": "7",
+      "when": 1796492113151,
+      "tag": "0891_vacuum_truncate_off",
+      "breakpoints": true
+    },
+    {
+      "idx": 892,
+      "version": "7",
+      "when": 1796542873027,
+      "tag": "0892_ffa_closed_server_purge_rule_privileges",
+      "breakpoints": true
+    },
+    {
+      "idx": 893,
+      "version": "7",
+      "when": 1796544358408,
+      "tag": "0893_attachment_objects_thumbnail_key_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 894,
+      "version": "7",
+      "when": 1796579358455,
+      "tag": "0894_voice_dictation_v2_committed_seconds",
+      "breakpoints": true
+    },
+    {
+      "idx": 895,
+      "version": "7",
+      "when": 1796584588470,
+      "tag": "0895_voice_dictation_settlements",
+      "breakpoints": true
+    },
+    {
+      "idx": 896,
+      "version": "7",
+      "when": 1796698686971,
+      "tag": "0896_app_admin_review_summary",
+      "breakpoints": true
+    },
+    {
+      "idx": 897,
+      "version": "7",
+      "when": 1796699763343,
+      "tag": "0897_app_admin_prompt_text_review",
+      "breakpoints": true
+    },
+    {
+      "idx": 898,
+      "version": "7",
+      "when": 1796711403530,
+      "tag": "0898_app_admin_raft_operators",
+      "breakpoints": true
+    },
+    {
+      "idx": 899,
+      "version": "7",
+      "when": 1796806767245,
+      "tag": "0899_app_monochrome_icon",
+      "breakpoints": true
+    },
+    {
+      "idx": 900,
+      "version": "7",
+      "when": 1796831163577,
+      "tag": "0900_read_model_heartbeats",
+      "breakpoints": true
+    },
+    {
+      "idx": 901,
+      "version": "7",
+      "when": 1796864722484,
+      "tag": "0901_audit_tables_insert_only",
+      "breakpoints": true
+    },
+    {
+      "idx": 902,
+      "version": "7",
+      "when": 1796865073644,
+      "tag": "0902_closed_server_purge_agent_events",
+      "breakpoints": true
+    },
+    {
+      "idx": 903,
+      "version": "7",
+      "when": 1796886629764,
+      "tag": "0903_account_suspension_emails",
+      "breakpoints": true
+    },
+    {
+      "idx": 904,
+      "version": "7",
+      "when": 1796887403488,
+      "tag": "0904_external_agent_card_origins",
+      "breakpoints": true
+    },
+    {
+      "idx": 905,
+      "version": "7",
+      "when": 1796890859664,
+      "tag": "0905_audit_fks_to_servers_restrict",
+      "breakpoints": true
+    },
+    {
+      "idx": 906,
+      "version": "7",
+      "when": 1796890878199,
+      "tag": "0906_audit_fks_to_agents_restrict",
+      "breakpoints": true
+    },
+    {
+      "idx": 907,
+      "version": "7",
+      "when": 1796890883246,
+      "tag": "0907_audit_fks_to_users_announcements_restrict",
+      "breakpoints": true
+    },
+    {
+      "idx": 908,
+      "version": "7",
+      "when": 1796890885657,
+      "tag": "0908_audit_fks_restrict_validate",
+      "breakpoints": true
+    },
+    {
+      "idx": 909,
+      "version": "7",
+      "when": 1796892664998,
+      "tag": "0909_app_link_preview_additional_origins",
+      "breakpoints": true
+    },
+    {
+      "idx": 910,
+      "version": "7",
+      "when": 1796893697218,
+      "tag": "0910_oauth_access_token_issued_client_key",
+      "breakpoints": true
+    },
+    {
+      "idx": 911,
+      "version": "7",
+      "when": 1796894617727,
+      "tag": "0911_app_bot_identity_follows_app",
+      "breakpoints": true
+    },
+    {
+      "idx": 912,
+      "version": "7",
+      "when": 1796895445819,
+      "tag": "0912_close_server_owner_function",
+      "breakpoints": true
     }
   ]
 }

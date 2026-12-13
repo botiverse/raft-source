@@ -387,6 +387,18 @@ test("internal agent search requires timezone offsets on direct date filters", a
   assert.equal(body.error, "A search date filter needs a time zone offset: give an ISO timestamp such as 2026-08-06T04:38:00+08:00.");
 });
 
+test("internal agent search refuses a date bound Postgres can't compare as INVALID_DATE_FILTER, not a 500", async ({ app }) => {
+  const { agent, apiKey } = await seedSearchFixture();
+  for (const [key, value] of [["after", "0000-01-01T00:00:00Z"], ["before", "1969-12-31T00:00:00Z"], ["before", "+275760-09-13T00:00:00Z"]] as const) {
+    const params = new URLSearchParams({ q: "zebraneedle", [key]: value });
+    const res = await fetch(`${app.baseUrl}/internal/agent/${agent.id}/search?${params}`, {
+      headers: machineHeaders(apiKey),
+    });
+    assert.equal(res.status, 400, `${key}=${value}`);
+    assert.equal(((await res.json()) as { code?: string }).code, "INVALID_DATE_FILTER", `${key}=${value}`);
+  }
+});
+
 test("internal agent search applies offset-bearing boundary filters as absolute instants", async ({ app }) => {
   const db = getDb();
   const { speaker, server, agent, apiKey, speakerMessage } = await seedSearchFixture();

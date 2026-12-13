@@ -14,7 +14,10 @@ import {
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { RefusalError } from "../lib/refusal";
-import { subscriptions, servers, serverMembers, users, webhookEvents } from "../db/schema";
+import { actionCards, subscriptions, servers, serverMembers, users, webhookEvents } from "../db/schema";
+import { asServerId } from "@botiverse/raft-shared";
+import { postServerBuiltActionCard } from "./actionCardsService";
+import { createChannel } from "./channelService";
 import { requestAccountDeletion } from "./accountDeletion/requests";
 import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { __setEmailDeliveryObserverForTests } from "./emailService";
@@ -37,6 +40,24 @@ import {
   updateProPackQuantity,
 } from "./billingService";
 import { getServerBillingEntitlement, requireTeamBillingFeature } from "./planService";
+
+// Redis as the test env has it (absent) unless a test turns the fake on: the unsettled seat-change marker.
+const fakeRedisState = vi.hoisted(() => ({ enabled: false, ttlSeconds: new Map<string, number>() }));
+vi.mock("../redis", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../redis")>();
+  const fake = {
+    set: async (key: string, _value: string, _mode: "EX", seconds: number) => {
+      fakeRedisState.ttlSeconds.set(key, seconds);
+      return "OK";
+    },
+    exists: async (key: string) => (fakeRedisState.ttlSeconds.has(key) ? 1 : 0),
+  };
+  return {
+    ...actual,
+    isRedisAvailable: () => fakeRedisState.enabled || actual.isRedisAvailable(),
+    getRedis: () => (fakeRedisState.enabled ? fake : actual.getRedis()) as ReturnType<typeof actual.getRedis>,
+  };
+});
 
 
 const ENV_KEYS = [
@@ -402,14 +423,14 @@ async function assertCheckoutSeats(humanSeats: number, requestedAgentSeats: numb
     },
   } as unknown as Stripe);
 
-  const url = await createCheckoutSession(
+  const started = await createCheckoutSession(
     server.id,
     owner.id,
     "http://localhost:5173/success",
     "http://localhost:5173/cancel",
     { targetPlan: "pro", humanSeatQuantity: humanSeats, agentSeatQuantity: requestedAgentSeats, billingInterval },
   );
-  assert.equal(url, "https://checkout.stripe.test/session");
+  assert.deepEqual(started, { url: "https://checkout.stripe.test/session", closedEarlier: false });
   assert.equal(createCalls.length, 1);
   const params = createCalls[0] as {
     mode: string;
@@ -487,7 +508,7 @@ test("checkout emits sanitized billing trace events", async () => {
       },
     } as unknown as Stripe);
 
-    const { result: url, events } = await captureBillingTrace(() => createCheckoutSession(
+    const { result: started, events } = await captureBillingTrace(() => createCheckoutSession(
       server.id,
       owner.id,
       "http://localhost:5173/success",
@@ -495,7 +516,7 @@ test("checkout emits sanitized billing trace events", async () => {
       { targetPlan: "pro", humanSeatQuantity: 2, agentSeatQuantity: 12, billingInterval: "monthly", billingTraceId: "billing_test_123" },
     ));
 
-    assert.equal(url, "https://checkout.stripe.test/session");
+    assert.equal(started.url, "https://checkout.stripe.test/session");
     const params = createCalls[0] as { client_reference_id?: string; metadata?: Record<string, string>; subscription_data?: { metadata?: Record<string, string> } };
     assert.equal(params.client_reference_id, server.id);
     assert.equal(params.metadata?.billingTraceId, "billing_test_123");
@@ -588,7 +609,12 @@ test("checkout completed webhook reconciles Pro projection and duplicate events 
       customer: "cus_pro",
     };
     const { events } = await captureBillingTrace(() => handleWebhookEvent(makeEvent("evt_checkout_pro", "checkout.session.completed", session)));
-    await handleWebhookEvent(makeEvent("evt_checkout_pro", "checkout.session.completed", session));
+    const duplicate = await captureBillingTrace(() => handleWebhookEvent(makeEvent("evt_checkout_pro", "checkout.session.completed", session)));
+    const handled = traceEvent(events, "billing.webhook.handled");
+    assert.equal(handled.attrs?.event_type, "checkout.session.completed");
+    assert.equal(handled.attrs?.outcome, "processed");
+    assert.equal(typeof handled.attrs?.duration_ms, "number");
+    assert.equal(traceEvent(duplicate.events, "billing.webhook.handled").attrs?.outcome, "duplicate");
 
     assert.deepEqual(
       events.filter((event) => event.name.startsWith("billing.webhook") || event.name === "billing.subscription_projection.synced").map((event) => event.name),
@@ -597,6 +623,7 @@ test("checkout completed webhook reconciles Pro projection and duplicate events 
         "billing.webhook.claim.created",
         "billing.subscription_projection.synced",
         "billing.webhook.processed",
+        "billing.webhook.handled",
       ],
     );
     assert.equal(traceEvent(events, "billing.checkout.completed.received").attrs?.billing_trace_id, "billing_webhook_123");
@@ -625,6 +652,54 @@ test("checkout completed webhook reconciles Pro projection and duplicate events 
     const entitlement = await getServerBillingEntitlement(getDb(), server.id);
     assert.equal(entitlement.plan, "pro");
     assert.equal(entitlement.capacity.maxUniversalSeats, 3);
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("a paid projection closes every open plan:upgrade card on the server, on each event, not only a plan change (#triage:#760)", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("webhook-upgrade-card-owner");
+    const server = await createServer("Webhook Upgrade Cards", `webhook-upgrade-cards-${randomUUID()}`, owner.id);
+    const agent = await createAgent(server.id, "upgrade-offerer", { runtime: "claude" });
+    const offer = async () => {
+      const channel = await createChannel(server.id, `offer-${randomUUID().slice(0, 8)}`);
+      const { messageId } = await postServerBuiltActionCard({
+        serverId: asServerId(server.id),
+        requesterAgentId: agent.id,
+        channelId: channel.id,
+        action: { type: "plan:upgrade", reason: "You asked for notes older than 30 days.", gate: "history_30d" },
+      });
+      return messageId;
+    };
+    const stateOf = async (messageId: string) =>
+      (await getDb().select({ state: actionCards.state, executedAt: actionCards.executedAt }).from(actionCards).where(eq(actionCards.messageId, messageId)))[0];
+    const first = await offer();
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({ id: "sub_upgrade_cards", serverId: server.id, userId: owner.id, status: "active", customer: "cus_upgrade_cards", packQuantity: 3 }),
+      },
+    } as unknown as Stripe);
+
+    const session = { mode: "subscription", metadata: { serverId: server.id, userId: owner.id }, subscription: "sub_upgrade_cards", customer: "cus_upgrade_cards" };
+    await handleWebhookEvent(makeEvent(`evt_upgrade_cards_${randomUUID()}`, "checkout.session.completed", session));
+    assert.equal((await stateOf(first))?.state, "executed", "the agent's offer ends with the payment");
+
+    // A card that slipped in as the payment landed: the next event for the
+    // same subscription closes it, though the plan stays Pro.
+    const late = await offer();
+    const updated = makeEvent(`evt_upgrade_cards_${randomUUID()}`, "customer.subscription.updated",
+      stripeSub({ id: "sub_upgrade_cards", serverId: server.id, userId: owner.id, status: "active", customer: "cus_upgrade_cards", packQuantity: 3 }));
+    await handleWebhookEvent(updated);
+    const closed = await stateOf(late);
+    assert.equal(closed?.state, "executed");
+
+    // The same event again changes nothing.
+    await handleWebhookEvent(updated);
+    assert.deepEqual(await stateOf(late), closed);
+    assert.equal((await stateOf(first))?.state, "executed");
   } finally {
     restoreEnv(env);
   }
@@ -819,7 +894,7 @@ test("increasing existing Pro pack quantity uses pending update proration and wa
       subscriptionId: "sub_pack_increase",
       packQuantity: 1,
     });
-    const updateCalls: Array<{ id: string; params: Record<string, unknown> }> = [];
+    const updateCalls: Array<{ id: string; params: Record<string, unknown>; options?: Stripe.RequestOptions }> = [];
     __setStripeForTests({
       subscriptions: {
         retrieve: async () => stripeSub({
@@ -831,8 +906,8 @@ test("increasing existing Pro pack quantity uses pending update proration and wa
           packQuantity: 1,
           itemQuantity: 1,
         }),
-        update: async (id: string, params: Record<string, unknown>) => {
-          updateCalls.push({ id, params });
+        update: async (id: string, params: Record<string, unknown>, options?: Stripe.RequestOptions) => {
+          updateCalls.push({ id, params, options });
           return stripeSub({
             id,
             serverId: server.id,
@@ -854,6 +929,9 @@ test("increasing existing Pro pack quantity uses pending update proration and wa
     assert.equal(updateCalls[0]?.params.payment_behavior, "pending_if_incomplete");
     assert.equal(updateCalls[0]?.params.proration_behavior, "always_invoice");
     assert.equal((updateCalls[0]?.params.metadata as Record<string, string>).proPackQuantity, "3");
+    // Without a preview too: the change's own key, and the invoicing update's 15 s.
+    assert.ok(updateCalls[0]?.options?.idempotencyKey?.startsWith("billing-seat-change-quantity-"));
+    assert.equal(updateCalls[0]?.options?.timeout, 15_000);
 
     const beforeWebhook = await getServerBillingEntitlement(getDb(), server.id);
     assert.equal(beforeWebhook.proPackQuantity, 1);
@@ -987,6 +1065,68 @@ test("seat increase preview binds the Stripe promotion and proration date used b
 
     const entitlement = await getServerBillingEntitlement(getDb(), server.id);
     assert.equal(entitlement.proPackQuantity, 2);
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("seat increase preview prices a subscription set to end as kept, since confirm withdraws the end (#triage:#817)", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-ending-owner");
+    const server = await createServer("Pack Ending", `pack-ending-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({
+      serverId: server.id,
+      userId: owner.id,
+      subscriptionId: "sub_pack_ending",
+      packQuantity: 2,
+      billingInterval: "annual",
+      cancelAtPeriodEnd: true,
+    });
+    const previewCalls: Array<Record<string, unknown>> = [];
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({
+          id: "sub_pack_ending",
+          serverId: server.id,
+          userId: owner.id,
+          status: "active",
+          customer: "cus_pack_ending",
+          packQuantity: 2,
+          itemQuantity: 2,
+          cancelAtPeriodEnd: true,
+        }),
+      },
+      invoices: {
+        createPreview: async (params: Record<string, unknown>) => {
+          previewCalls.push(params);
+          // What Stripe does for a subscription set to end, unless the preview keeps it.
+          const details = params.subscription_details as Record<string, unknown>;
+          if (details.cancel_at_period_end !== false) {
+            throw Object.assign(new Error("No upcoming invoices for customer: cus_pack_ending"), {
+              type: "StripeInvalidRequestError",
+              code: "invoice_upcoming_none",
+              statusCode: 404,
+            });
+          }
+          return params.preview_mode === "recurring"
+            ? previewInvoice({ amountDue: 31_680 })
+            : previewInvoice({ amountDue: 10_560, prorationAmount: 10_560 });
+        },
+      },
+    } as unknown as Stripe);
+
+    const preview = await previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 3 });
+
+    assert.equal(preview.status, "preview");
+    assert.equal(preview.currentPackQuantity, 2);
+    assert.equal(preview.requestedPackQuantity, 3);
+    assert.equal(preview.recurringAmount, 31_680);
+    assert.equal(previewCalls.length, 2);
+    for (const call of previewCalls) {
+      assert.equal((call.subscription_details as Record<string, unknown>).cancel_at_period_end, false);
+    }
   } finally {
     restoreEnv(env);
   }
@@ -1331,6 +1471,337 @@ test("concurrent duplicate seat update confirms share one Stripe idempotency key
     assert.equal(updateIdempotencyKeys[0]?.includes(preview.previewToken), false);
     assert.equal(physicalStripeMutations, 1);
   } finally {
+    restoreEnv(env);
+  }
+});
+
+test("one Stripe idempotency key per intended seat change, whatever preview confirms it", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  let previewNowMs = 1_700_100_000_000;
+  __setBillingPreviewClockForTests(() => previewNowMs);
+  try {
+    const owner = await seedUser("pack-change-key-owner");
+    const server = await createServer("Pack Change Key", `pack-change-key-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_change_key", packQuantity: 2 });
+    const updateOptions: Array<Stripe.RequestOptions | undefined> = [];
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({ id: "sub_pack_change_key", serverId: server.id, userId: owner.id, status: "active", packQuantity: 2, itemQuantity: 2 }),
+        update: async (_id: string, _params: Record<string, unknown>, options?: Stripe.RequestOptions) => {
+          updateOptions.push(options);
+          // Held: nothing changes, so each confirm below starts from the same two seats.
+          return stripeSub({ id: "sub_pack_change_key", serverId: server.id, userId: owner.id, status: "active", packQuantity: 2, itemQuantity: 2, pendingUpdate: true });
+        },
+      },
+      invoices: {
+        createPreview: async (params: Record<string, unknown>) => params.preview_mode === "recurring"
+          ? previewInvoice({ amountDue: 3_000 })
+          : previewInvoice({ amountDue: 500, prorationAmount: 500 }),
+      },
+    } as unknown as Stripe);
+
+    const first = await previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 3 });
+    await updateProPackQuantity(server.id, owner.id, { seatQuantity: 3, previewToken: first.previewToken });
+    // The owner retries from the dialog: a new preview, a new token, the same change.
+    previewNowMs += 30_000;
+    const retry = await previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 3 });
+    assert.notEqual(retry.previewToken, first.previewToken);
+    await updateProPackQuantity(server.id, owner.id, { seatQuantity: 3, previewToken: retry.previewToken });
+    const other = await previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 4 });
+    await updateProPackQuantity(server.id, owner.id, { seatQuantity: 4, previewToken: other.previewToken });
+
+    assert.equal(updateOptions.length, 3);
+    const [firstKey, retryKey, otherKey] = updateOptions.map((options) => options?.idempotencyKey);
+    assert.ok(firstKey);
+    assert.equal(retryKey, firstKey, "the same change sends the same key, so Stripe collapses the retry");
+    assert.notEqual(otherKey, firstKey, "a different requested quantity is a different change");
+    for (const options of updateOptions) {
+      assert.equal(options?.timeout, 15_000, "the invoicing update waits up to 15 s");
+      assert.equal(options?.maxNetworkRetries, 0);
+    }
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+function stripeConnectionError(): Error {
+  return Object.assign(new Error("Request aborted due to timeout being reached (15000ms)"), { type: "StripeConnectionError" });
+}
+
+test("a seat increase that times out after Stripe applied it answers updated and syncs the projection", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-timeout-applied-owner");
+    const server = await createServer("Pack Timeout Applied", `pack-timeout-applied-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_timeout_applied", packQuantity: 7 });
+    let applied = false;
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({
+          id: "sub_pack_timeout_applied",
+          serverId: server.id,
+          userId: owner.id,
+          status: "active",
+          customer: "cus_sub_pack_timeout_applied",
+          packQuantity: applied ? 8 : 7,
+          itemQuantity: applied ? 8 : 7,
+        }),
+        update: async () => {
+          applied = true;
+          throw stripeConnectionError();
+        },
+      },
+    } as unknown as Stripe);
+
+    const { result, events } = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }));
+    assert.equal(result.status, "updated");
+    assert.equal(result.requestedPackQuantity, 8);
+    assert.equal(traceEvent(events, "billing.seat_update.unknown").attrs?.reason, "timeout");
+    assert.equal(traceEvent(events, "billing.seat_update.reread").attrs?.outcome, "applied");
+    const entitlement = await getServerBillingEntitlement(getDb(), server.id);
+    assert.equal(entitlement.proPackQuantity, 8);
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("a seat increase Stripe has not settled answers processing and refuses another seat change until it does", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-timeout-unknown-owner");
+    const server = await createServer("Pack Timeout Unknown", `pack-timeout-unknown-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_timeout_unknown", packQuantity: 7 });
+    let updateCalls = 0;
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({ id: "sub_pack_timeout_unknown", serverId: server.id, userId: owner.id, status: "active", packQuantity: 7, itemQuantity: 7 }),
+        update: async () => {
+          updateCalls += 1;
+          throw stripeConnectionError();
+        },
+      },
+    } as unknown as Stripe);
+    fakeRedisState.enabled = true;
+
+    const { result, events } = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }));
+    assert.equal(result.status, "processing");
+    assert.equal(traceEvent(events, "billing.seat_update.reread").attrs?.outcome, "processing");
+    assert.equal(fakeRedisState.ttlSeconds.get(`billing:seat-change-unsettled:${server.id}`), 120);
+
+    await assert.rejects(
+      updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }),
+      (err: unknown) => err instanceof RefusalError && err.status === 409 && err.refusal.code === "seat_change_processing",
+    );
+    assert.equal(updateCalls, 1, "the refused retry never reaches Stripe");
+  } finally {
+    fakeRedisState.enabled = false;
+    fakeRedisState.ttlSeconds.clear();
+    restoreEnv(env);
+  }
+});
+
+test("a seat increase whose key Stripe holds for another request answers the held payment, and a failed re-read answers processing", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-idempotency-owner");
+    const server = await createServer("Pack Idempotency", `pack-idempotency-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_idempotency", packQuantity: 2 });
+    let retrieves = 0;
+    let rereadFails = false;
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => {
+          retrieves += 1;
+          if (rereadFails && retrieves % 2 === 0) throw stripeConnectionError();
+          return stripeSub({ id: "sub_pack_idempotency", serverId: server.id, userId: owner.id, status: "active", packQuantity: 2, itemQuantity: 2, pendingUpdate: retrieves % 2 === 0 });
+        },
+        update: async () => {
+          throw Object.assign(new Error("Keys for idempotent requests can only be used with the same parameters"), { type: "StripeIdempotencyError" });
+        },
+      },
+    } as unknown as Stripe);
+
+    const { result, events } = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 3 }));
+    assert.equal(result.status, "pending_payment");
+    assert.equal(traceEvent(events, "billing.seat_update.unknown").attrs?.reason, "key_reused");
+    assert.equal(traceEvent(events, "billing.seat_update.reread").attrs?.outcome, "pending_payment");
+
+    rereadFails = true;
+    const failed = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 3 }));
+    assert.equal(failed.result.status, "processing");
+    assert.equal(traceEvent(failed.events, "billing.seat_update.reread").attrs?.outcome, "reread_failed");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+function replayedFromStripe<T extends object>(resource: T): T {
+  return Object.defineProperty(resource, "lastResponse", { value: { headers: { "idempotent-replayed": "true" } }, enumerable: false });
+}
+
+function stripeApiError(replayed: boolean): Error {
+  return Object.assign(new Error("An unknown error occurred"), {
+    type: "StripeAPIError",
+    statusCode: 500,
+    headers: replayed ? { "idempotent-replayed": "true" } : {},
+  });
+}
+
+const alreadySubmitted = (err: unknown) => err instanceof RefusalError
+  && err.status === 409
+  && err.refusal.code === "seat_change_already_submitted"
+  && /contact support/.test(err.refusal.error)
+  && !/charg/i.test(err.refusal.error);
+
+/** A Stripe subscription that stays at seven seats, with no pending update, whatever is sent. */
+function unchangedSevenSeats(id: string, serverId: string, userId: string, update: () => Promise<unknown>) {
+  let updateCalls = 0;
+  __setStripeForTests({
+    subscriptions: {
+      retrieve: async () => stripeSub({ id, serverId, userId, status: "active", packQuantity: 7, itemQuantity: 7 }),
+      update: async () => {
+        updateCalls += 1;
+        return update();
+      },
+    },
+  } as unknown as Stripe);
+  return { updateCalls: () => updateCalls };
+}
+
+test("a replayed answer for a seat change Stripe never applied refuses with already-submitted, not pending_webhook", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-replayed-owner");
+    const server = await createServer("Pack Replayed", `pack-replayed-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_replayed", packQuantity: 7 });
+    // The stored 200 from the first 7→8, which a later 8→7 undid.
+    unchangedSevenSeats("sub_pack_replayed", server.id, owner.id, async () => replayedFromStripe(
+      stripeSub({ id: "sub_pack_replayed", serverId: server.id, userId: owner.id, status: "active", packQuantity: 8, itemQuantity: 8 }),
+    ));
+
+    const { result, events } = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }).catch((err: unknown) => err));
+    assert.ok(alreadySubmitted(result), String(result));
+    assert.equal(traceEvent(events, "billing.seat_update.unknown").attrs?.reason, "replayed");
+    assert.equal(traceEvent(events, "billing.seat_update.reread").attrs?.outcome, "already_submitted");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("a seat change whose key was used with other parameters refuses with already-submitted when Stripe shows no change", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-key-reused-owner");
+    const server = await createServer("Pack Key Reused", `pack-key-reused-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_key_reused", packQuantity: 7 });
+    unchangedSevenSeats("sub_pack_key_reused", server.id, owner.id, async () => {
+      throw Object.assign(new Error("Keys for idempotent requests can only be used with the same parameters"), { type: "StripeIdempotencyError", statusCode: 400 });
+    });
+    fakeRedisState.enabled = true;
+
+    await assert.rejects(updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }), alreadySubmitted);
+    assert.equal(fakeRedisState.ttlSeconds.has(`billing:seat-change-unsettled:${server.id}`), false, "a settled refusal sets no processing marker");
+  } finally {
+    fakeRedisState.enabled = false;
+    fakeRedisState.ttlSeconds.clear();
+    restoreEnv(env);
+  }
+});
+
+test("a seat change whose key Stripe is still running answers processing", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-key-in-use-owner");
+    const server = await createServer("Pack Key In Use", `pack-key-in-use-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_key_in_use", packQuantity: 7 });
+    unchangedSevenSeats("sub_pack_key_in_use", server.id, owner.id, async () => {
+      throw Object.assign(new Error("There is currently another in-progress request using this idempotency key"), {
+        type: "StripeInvalidRequestError",
+        statusCode: 409,
+        code: "idempotency_key_in_use",
+      });
+    });
+
+    const { result, events } = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }));
+    assert.equal(result.status, "processing");
+    assert.equal(traceEvent(events, "billing.seat_update.unknown").attrs?.reason, "key_in_use");
+  } finally {
+    restoreEnv(env);
+  }
+});
+
+test("a Stripe 5xx is re-read like a timeout: processing first, and the stored 5xx on a later retry refuses with already-submitted", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-5xx-owner");
+    const server = await createServer("Pack 5xx", `pack-5xx-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_5xx", packQuantity: 7 });
+    let replayed = false;
+    const stripe = unchangedSevenSeats("sub_pack_5xx", server.id, owner.id, async () => {
+      const error = stripeApiError(replayed);
+      replayed = true;
+      throw error;
+    });
+    fakeRedisState.enabled = true;
+
+    const first = await captureBillingTrace(() => updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }));
+    assert.equal(first.result.status, "processing", "Stripe calls a 500's outcome indeterminate: never a plain failure");
+    assert.equal(traceEvent(first.events, "billing.seat_update.unknown").attrs?.reason, "server_error");
+    assert.equal(fakeRedisState.ttlSeconds.get(`billing:seat-change-unsettled:${server.id}`), 120);
+
+    fakeRedisState.ttlSeconds.clear(); // the marker expired
+    await assert.rejects(updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }), alreadySubmitted);
+    assert.equal(stripe.updateCalls(), 2);
+  } finally {
+    fakeRedisState.enabled = false;
+    fakeRedisState.ttlSeconds.clear();
+    restoreEnv(env);
+  }
+});
+
+test("the seat-change key counts from Stripe's item quantity, not our row, and the preview refuses while a change is unsettled", async () => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("pack-key-source-owner");
+    const server = await createServer("Pack Key Source", `pack-key-source-${randomUUID()}`, owner.id);
+    await seedLocalProSubscription({ serverId: server.id, userId: owner.id, subscriptionId: "sub_pack_key_source", packQuantity: 7 });
+    let stripeQuantity = 6;
+    const keys: Array<string | undefined> = [];
+    __setStripeForTests({
+      subscriptions: {
+        retrieve: async () => stripeSub({ id: "sub_pack_key_source", serverId: server.id, userId: owner.id, status: "active", packQuantity: 7, itemQuantity: stripeQuantity }),
+        update: async (_id: string, _params: unknown, options?: { idempotencyKey?: string }) => {
+          keys.push(options?.idempotencyKey);
+          return stripeSub({ id: "sub_pack_key_source", serverId: server.id, userId: owner.id, status: "active", packQuantity: 7, itemQuantity: stripeQuantity, pendingUpdate: true });
+        },
+      },
+      invoices: { list: async () => ({ data: [] }) },
+    } as unknown as Stripe);
+
+    await updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }).catch(() => undefined);
+    stripeQuantity = 7;
+    await updateProPackQuantity(server.id, owner.id, { seatQuantity: 8 }).catch(() => undefined);
+    assert.equal(keys.length, 2);
+    assert.notEqual(keys[0], keys[1], "our row says 7 both times; Stripe's 6 and 7 are different changes");
+
+    fakeRedisState.enabled = true;
+    fakeRedisState.ttlSeconds.set(`billing:seat-change-unsettled:${server.id}`, 120);
+    await assert.rejects(
+      previewProPackQuantityUpdate(server.id, owner.id, { seatQuantity: 9 }),
+      (err: unknown) => err instanceof RefusalError && err.refusal.code === "seat_change_processing" && /two minutes/.test(err.refusal.error),
+    );
+  } finally {
+    fakeRedisState.enabled = false;
+    fakeRedisState.ttlSeconds.clear();
     restoreEnv(env);
   }
 });
@@ -2605,7 +3076,7 @@ test("retired referral input cannot silently create a full-price checkout", asyn
     assert.equal(creates, 0);
     for (const referralCode of [undefined, null, "", "   "]) {
       const request = { targetPlan: "pro", referralCode };
-      assert.equal(await createCheckoutSession(server.id, owner.id, "https://app.test/ok", "https://app.test/cancel", request), "https://checkout.stripe.test/session");
+      assert.equal((await createCheckoutSession(server.id, owner.id, "https://app.test/ok", "https://app.test/cancel", request)).url, "https://checkout.stripe.test/session");
     }
     assert.equal(creates, 4);
   } finally {
@@ -2884,6 +3355,32 @@ test("a late active Stripe snapshot cannot revive a canceled subscription, but a
     const updated = await getBillingSummary(server.id);
     assert.equal(updated.sourceConflict, "appsumo_stripe", "a distinct paid subscription remains visible for support");
     assert.equal(updated.subscription?.status, "active");
+  } finally { restoreEnv(env); }
+});
+
+test("re-reading a long-canceled subscription keeps the Free notice's date", async ({ db }) => {
+  const env = snapshotEnv();
+  configureStripeEnv();
+  try {
+    const owner = await seedUser("downgrade-notice-refresh");
+    const server = await createServer("Downgrade notice", `downgrade-notice-${randomUUID()}`, owner.id);
+    const subId = `sub_${randomUUID()}`;
+    const canceled = stripeSub({ id: subId, serverId: server.id, userId: owner.id, status: "canceled" });
+    await handleWebhookEvent(makeEvent(`evt_${randomUUID()}`, "customer.subscription.updated", stripeSub({ id: subId, serverId: server.id, userId: owner.id, status: "active" })));
+    await handleWebhookEvent(makeEvent(`evt_${randomUUID()}`, "customer.subscription.deleted", canceled));
+    const read = async () => (await db.select({ plan: servers.plan, downgradedAt: servers.planDowngradedAt }).from(servers).where(eq(servers.id, server.id)))[0];
+    const downgraded = await read();
+    assert.equal(downgraded.plan, "free");
+    assert.ok(downgraded.downgradedAt, "the change to Free starts the notice");
+    // Days later an owner opens the app; the billing read re-projects the canceled subscription.
+    const notedAt = new Date(Date.now() - 3 * 86_400_000);
+    await db.update(servers).set({ planDowngradedAt: notedAt }).where(eq(servers.id, server.id));
+    __setStripeForTests({ subscriptions: { retrieve: async () => canceled } } as unknown as Stripe);
+    await getBillingSummary(server.id);
+    assert.deepEqual(await read(), { plan: "free", downgradedAt: notedAt }, "opening billing does not restart the notice");
+    await db.update(servers).set({ planDowngradedAt: null }).where(eq(servers.id, server.id));
+    await getBillingSummary(server.id);
+    assert.equal((await read()).downgradedAt, null, "a notice the hourly sweep cleared stays cleared");
   } finally { restoreEnv(env); }
 });
 

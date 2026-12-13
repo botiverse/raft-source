@@ -16,7 +16,6 @@ import { endedComputerMigration, migrationStatusErrorPresentation } from "./pres
 import {
   canCancelMigration,
   isActiveMigrationState,
-  isCanceledMigrationState,
   isCompletedMigrationState,
   isFailedMigrationState,
   isHostedMigration,
@@ -221,13 +220,6 @@ export function AgentMigrationSection({ agent, arrivalOnly = false }: { agent: A
           </Badge>
         )}
       </div>
-      {/* What migration does, unless a running (or unsettled) migration's block,
-          or the upgrade banner, is shown instead. */}
-      {arrivalOnly || upgradeBanner || (notice && !ended && !isCompletedMigrationState(notice.state) && !isCanceledMigrationState(notice.state)) ? null : (
-        <p className="mt-1 text-caption text-foreground-hint">
-          {formatMessage({ id: "agent.migration.sectionDescription" })}
-        </p>
-      )}
       {/* An ended move between computers (other than a cancel) folds into one line here. */}
       {notice && (ended === "completed" || ended === "failed") && !arrivalOnly ? (
         <LastMigration

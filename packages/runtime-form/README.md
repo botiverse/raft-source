@@ -4,6 +4,19 @@ Released runtime form definitions and the rules for changing them.
 
 ## Runtime form contract versioning
 
+**v2 wire reads are retired (2026-12-02, #wg-runtime-form:#20).** All three
+runtime-form read routes — `GET .../runtime-forms/v2/:runtimeId`,
+`GET .../runtime-forms/v2/:runtimeId/option-sources/:sourceId`, and
+`GET /api/agents/:id/runtime-form` — require `clientCapabilities` to advertise
+`runtime_form.v3` and serve protocol v3 exclusively. Any request without
+`runtime_form.v3` answers HTTP 410 with
+`{ error: "This version of the app no longer supports creating or editing agents. Please update the app.", code: "runtime_form_v2_retired" }`
+(after the route's normal auth/membership/permission checks), so pre-v3 app
+builds (~0.13% of requests when retired) show an update-the-app message. Submit
+routes (`POST /api/agents`, `PATCH /api/agents/:id`) continue accepting
+`formDefinitionRef.protocolVersion` `2` or `3`, and the internal registry keeps
+building v2 shapes that `runtimeFormV3.ts` converts at the edge.
+
 **v1 is retired (2026-11-18, #wg-runtime-form:#20).** Both v1 routes,
 `GET .../runtime-form-definitions/:runtimeId` and
 `GET .../runtime-form-definitions/:runtimeId/option-sources/:sourceId`, stay
@@ -11,8 +24,8 @@ registered and answer HTTP 410 with
 `{ error: "This version of the app no longer supports creating or editing agents. Please update the app.", code: "runtime_form_v1_retired" }`
 for every runtime, so the old app builds that still call them (no version
 header; about 2,000 requests a week against 55,000 on v2 when retired) show an
-update message instead of a generic 404. Clients use the v2 form
-(`.../runtime-forms/v2/:runtimeId`). The v1 description below is kept as the
+update message instead of a generic 404. Clients use the v3 form at
+`.../runtime-forms/v2/:runtimeId?clientCapabilities=...,runtime_form.v3`. The v1 description below is kept as the
 history of the frozen samples; the samples stay as fixtures for the v2
 conversion and the server's contract tests, and the runtime-options row still
 carries the v1 `formDefinitionRef` for Built-in Pi and Kimi SDK.
@@ -355,14 +368,15 @@ protocol, not each form: form contents stay server data delivered at runtime.
 
 ## Protocol v3
 
-One switch: a client that advertises `runtime_form.v3` (query
-`clientCapabilities`, comma-separated, on the definition, edit-form and
-option-source requests) gets v3 shapes from the same endpoints; any other
-request gets exactly the v2 bodies (the v2 fixtures stay byte-identical). The
-server keeps building v2 internally and converts at the edge
-(`packages/server/src/services/runtimeFormV3.ts`). v3 implies
-`dependent_select.custom_value_with_options`. The v2 shape is deleted once
-the minimum supported mobile build speaks v3.
+A client that advertises `runtime_form.v3` (query `clientCapabilities`,
+comma-separated, on the definition, edit-form and option-source requests) gets
+v3 shapes from `.../runtime-forms/v2/:runtimeId`,
+`.../runtime-forms/v2/:runtimeId/option-sources/:sourceId`, and
+`/api/agents/:id/runtime-form`. Since 2026-12-02 (#wg-runtime-form:#20),
+requests without `runtime_form.v3` answer HTTP 410 `runtime_form_v2_retired`
+with an update-the-app message. The server keeps building v2 internally and
+converts at the edge (`packages/server/src/services/runtimeFormV3.ts`). v3
+implies `dependent_select.custom_value_with_options`.
 
 What differs from v2 (contract docs carry the details):
 
@@ -549,12 +563,12 @@ offline), `claude.option-source.live.json` (Claude Code's own list, with
 `unavailableOptions`), `cursor.option-source.fallback.json` (missing config) and
 `copilot.option-source.live.json` (the declared static catalog).
 
-Batch 4 adds `pi.form.json`, `pi.edit.json` (a DeepSeek provider; the stored
-key is not in `values`), `pi.edit.configured.json` (Configured with a typed
-custom model), `pi.option-source.provider.json` (the static provider select),
-`pi.option-source.provider-model.json` (the built-in providers' model lists,
-a dependent_select) and `pi.option-source.fallback.json` (the Configured model
-list when the Pi probe reports missing config).
+Batch 4 covers external Pi CLI (`pi.form.json`, `pi.edit.json`,
+`pi.edit.configured.json`, `pi.option-source.fallback.json`, using the
+Computer's own Pi auth.json without an inline provider key) and Pi (Legacy SDK)
+(`pi-sdk.edit.json` with a DeepSeek provider whose stored key is not in
+`values`, `pi-sdk.option-source.provider.json`, and
+`pi-sdk.option-source.provider-model.json`).
 
 `capabilities.form.json` is the exception: a hand-written sample (not served by
 any runtime) of a form that lists `requiredClientCapabilities`, for clients to

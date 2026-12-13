@@ -1687,6 +1687,14 @@ export class KimiSdkDriver implements RuntimeDriver {
     detectedModelsVerifiedAs: "suggestion_only" as const,
     toLaunchSpec: (modelId: string) => ({ params: { model: modelId } }),
   };
+  /**
+   * `KimiSdkRuntimeSession.start()` emits `session_init` synchronously once the
+   * local SDK session opens, before the initial `session.prompt()` / `steer()`
+   * receives any model/turn output (#proj-runtime:#132). Wait for real
+   * initial-turn progress so the startup watchdog stays armed if a resumed
+   * session or upstream model hangs.
+   */
+  readonly startupReadiness = "initial_turn" as const;
   readonly supportsStdinNotification = true;
   readonly busyDeliveryMode = "direct" as const;
   // The Kimi SDK runs in the daemon process; its version is a constant of this build.

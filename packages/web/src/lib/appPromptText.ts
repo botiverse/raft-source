@@ -137,7 +137,7 @@ export function readInstalledAppPromptTextState(state: unknown): InstalledAppPro
   };
 }
 
-// ── Developer and reviewer (GET /integrations/clients/:id/prompt-text) ────
+// ── Developer (GET /integrations/clients/:id/prompt-text) ────
 
 export type ClientPromptTextState = {
   current: AppPromptTextRevision | null;
@@ -146,7 +146,6 @@ export type ClientPromptTextState = {
   /** The latest edit Raft rejected. */
   rejected: AppPromptTextRevision | null;
   localConfirmedRevisionId: string | null;
-  canReview: boolean;
   /** A self-built app's current text that this (source) Server hasn't confirmed. */
   localConfirmationRequired: boolean;
 };
@@ -164,7 +163,6 @@ export function readClientPromptTextState(data: unknown): ClientPromptTextState 
     pending: readAppPromptTextRevision(data.pending),
     rejected: readAppPromptTextRevision(data.rejected),
     localConfirmedRevisionId,
-    canReview: data.can_review === true,
     localConfirmationRequired: Boolean(current) && localConfirmedRevisionId !== current!.id,
   };
 }
@@ -198,15 +196,4 @@ export function appTextChangedCurrent(
   const revisionId = stringOrNull(response.data.current_text_revision_id);
   if (!revisionId || revisionId === shownRevisionId) return null;
   return { revisionId, fields: readFields(response.data.current_text) };
-}
-
-/** The review endpoint: the pending revision the reviewer saw was replaced. */
-export function isPromptTextReviewStaleError(error: unknown): boolean {
-  const response = responseOf(error);
-  return response?.status === 409 && response.data?.code === "PROMPT_TEXT_REVIEW_STALE";
-}
-
-/** The review endpoint: nothing is pending any more. */
-export function isPromptTextReviewGoneError(error: unknown): boolean {
-  return responseOf(error)?.status === 404;
 }

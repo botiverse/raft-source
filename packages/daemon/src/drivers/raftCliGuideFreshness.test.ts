@@ -56,7 +56,7 @@ test("the daemon renders the guide with the same shared builder the server's /co
   assert.doesNotMatch(rendered, /<your-handle>|<your-display-name>/);
   // Apart from the identity it is the manual's self-hosted render.
   const placeholder = daemon.buildRaftCliGuideMarkdown();
-  const strip = (text: string) => text.replace(/^(Replace the literal placeholders|You are "|In this guide, a line that starts with|Your description, as it was set:|  │ Reviewer|This may evolve\.|This server's name:|  │ Acme).*$/gm, "")
+  const strip = (text: string) => text.replace(/^(Replace the literal placeholders|You are "|In this guide, a line that starts with|Wherever Raft shows you text \(this guide|Your description, as it was set:|  │ Reviewer|This may evolve\.|This server's name:|  │ Acme).*$/gm, "")
     .replaceAll("<your-handle>", "alice").replaceAll("<your-display-name>", "Alice")
     .replace(/\n{3,}/g, "\n\n");
   assert.equal(strip(rendered), strip(placeholder));

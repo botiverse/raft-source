@@ -49,6 +49,8 @@
  * Download re-checks, every time, that the caller is the requester on a web sign-in at least 24
  * hours old and, for a server export, still holds exportServerData there (design §8); DELETE needs
  * the same sign-in age. Both go through their own mount only (another mount's export is a 404).
+ * A refused download names its case on the request span, `refusal_reason` (DownloadRefusalReason),
+ * where one code covers several; the response is the same whatever the reason.
  *
  * The server mount sits before the server-scoped lockdown (routes/servers.ts):
  * an owner may export a closed server's full history until its purge, and
@@ -72,11 +74,13 @@ import {
   type DataExportScopeParse,
   type ServerDataExportScope,
   type ServerId,
+  type Tracer,
 } from "@botiverse/raft-shared";
 
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { dataExports, sessionFamilies } from "../db/schema";
 import { refuse, type RefusalStatus } from "../lib/refusal";
+import { setRequestTraceRefusalReason } from "../middleware/requestObservability";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { DATA_EXPORT_EMAIL_CODE_FLOW, sendEmailCode } from "../services/accountDeletion/emailCode";
 import {
@@ -173,6 +177,42 @@ function resolveMount(kind: DataExportKind) {
 }
 
 const mountOf = (res: Response): Mount => res.locals.dataExportMount as Mount;
+
+/** Why a download was refused, on its request span (`refusal_reason`); never sent to the client. */
+type DownloadRefusalReason =
+  | "session_too_new"
+  | "not_owner"
+  | "purge_started"
+  /** No such export. */
+  | "not_found"
+  /** Someone else's export. */
+  | "not_requester"
+  /** The caller's own, deleted. */
+  | "deleted"
+  /** The caller's own, through the other mount (or another server's). */
+  | "other_mount"
+  /** Queued or running. */
+  | "not_ready"
+  | "failed"
+  /** Past its 7 days (expired, or ready with maintenance yet to mark it). */
+  | "expired"
+  | "volume_not_found"
+  /** The producer's authorize(`download`) refused it (its code is the error_code). */
+  | "producer_refused"
+  | "storage_unavailable";
+
+/** Why ownExport found none, for the trace only: one read, on the refusal path only. */
+async function missingExportReason(exportId: string, userId: string): Promise<DownloadRefusalReason> {
+  const [row] = await getDb().select({ requesterUserId: dataExports.requesterUserId, status: dataExports.status }).from(dataExports).where(eq(dataExports.id, exportId));
+  if (!row) return "not_found";
+  if (row.requesterUserId !== userId) return "not_requester";
+  return row.status === "deleted" ? "deleted" : "other_mount";
+}
+
+function notReadyReason(row: DataExportRow): DownloadRefusalReason {
+  if (row.status === "failed") return "failed";
+  return row.status === "queued" || row.status === "running" ? "not_ready" : "expired";
+}
 
 /** Server mount: the caller still holds exportServerData (owner) and the purge hasn't begun. True when refused. */
 function refuseWithoutExportPermission(res: Response, mount: Mount): boolean {
@@ -344,17 +384,24 @@ function createRouter<K extends DataExportKind>(kind: K): RouterType {
         }
         return;
       }
-      startDataExportRun(created.claim);
+      startDataExportRun(created.claim, req.app.get("serverTracer") as Tracer | undefined);
       res.status(202).json({ export: dataExportView(created.row) });
     } catch (err) {
       sendError(req, res, err, "Failed to start the data export");
     }
   });
 
-  async function ownExport(req: Request, res: Response): Promise<DataExportRow | null> {
+  /** The caller's export through this mount, else 404 (`traceMissing`: why none, on the request span first). */
+  async function ownExport(req: Request, res: Response, traceMissing = false): Promise<DataExportRow | null> {
     const mount = mountOf(res);
-    const row = await getOwnDataExport({ requesterUserId: mount.userId, exportId: routeParam(req, "exportId")!, kind, ...(mount.serverId ? { serverId: mount.serverId } : {}) });
-    if (!row) refuse(res, 404, NOT_FOUND);
+    const exportId = routeParam(req, "exportId")!;
+    const row = await getOwnDataExport({ requesterUserId: mount.userId, exportId, kind, ...(mount.serverId ? { serverId: mount.serverId } : {}) });
+    if (!row) {
+      // Trace only: a failed read leaves the reason out, never changes the answer.
+      const reason = traceMissing ? await missingExportReason(exportId, mount.userId).catch(() => null) : null;
+      if (reason) setRequestTraceRefusalReason(res, reason);
+      refuse(res, 404, NOT_FOUND);
+    }
     return row;
   }
 
@@ -402,29 +449,31 @@ function createRouter<K extends DataExportKind>(kind: K): RouterType {
     try {
       const mount = mountOf(res);
       const now = currentDate();
+      const refused = (reason: DownloadRefusalReason) => setRequestTraceRefusalReason(res, reason);
       // The caller is the requester on a web sign-in at least a day old (resolveMount, ownExport,
       // refuseYoungSession); a server export also needs exportServerData now, not only when it was
       // asked (design §8).
-      if (await refuseYoungSession(res, mount.familyId, now)) return;
-      if (refuseWithoutExportPermission(res, mount)) return;
-      const row = await ownExport(req, res);
+      if (await refuseYoungSession(res, mount.familyId, now)) { refused("session_too_new"); return; }
+      if (refuseWithoutExportPermission(res, mount)) { refused(mount.access?.purgeStarted ? "purge_started" : "not_owner"); return; }
+      const row = await ownExport(req, res, true);
       if (!row) return;
       const body = (req.body && typeof req.body === "object" ? req.body : {}) as { volume?: unknown };
       // Ready and not past its expiry (maintenance marks it expired within the hour).
       if (row.status !== "ready" || !row.expiresAt || row.expiresAt <= now) {
+        refused(notReadyReason(row));
         refuse(res, 409, { code: "data_export_not_ready", error: "This export has no archive to download: it is not ready, or it expired." });
         return;
       }
       const volumeIndex = body.volume === undefined ? 1 : body.volume;
       const volume = row.volumes.find((candidate) => candidate.index === volumeIndex);
-      if (!volume) { refuse(res, 404, { code: "data_export_volume_not_found", error: "That volume of the export was not found." }); return; }
+      if (!volume) { refused("volume_not_found"); refuse(res, 404, { code: "data_export_volume_not_found", error: "That volume of the export was not found." }); return; }
       const producer = dataExportProducers.get(row.kind);
       if (producer) {
         const allowed = await producer.authorize(dataExportJobOf(row), "download");
-        if (!allowed.ok) { refuse(res, 403, { code: allowed.code, error: allowed.error }); return; }
+        if (!allowed.ok) { refused("producer_refused"); refuse(res, 403, { code: allowed.code, error: allowed.error }); return; }
       }
       const storage = getStorage();
-      if (!storage) { refuse(res, 409, { code: "data_export_not_ready", error: "File storage is not available, so the export can't be downloaded now." }); return; }
+      if (!storage) { refused("storage_unavailable"); refuse(res, 409, { code: "data_export_not_ready", error: "File storage is not available, so the export can't be downloaded now." }); return; }
       await getDb().update(dataExports)
         .set({ downloadedAt: row.downloadedAt ?? now, lastDownloadedAt: now })
         .where(eq(dataExports.id, row.id));

@@ -31,6 +31,7 @@ import {
 import { ensureMcpConnectionCard } from "./managedMcpConnectionCardService";
 import { deleteMcpConnection } from "./managedMcpAccountsService";
 import { updateMcpApp } from "./managedMcpAppService";
+import { mcpStoredServerInfo } from "./managedMcpServerSuggestion";
 
 const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
 
@@ -118,6 +119,15 @@ test("⭐ a Connection must supply exactly the App's header set", async () => {
   await assert.rejects(createManagedMcpHeaderConnection({
     serverId: legacy.server.id, userId: legacy.user.id, mcpServerId: legacy.appId, name: "Other", headers: { Authorization: "Bearer fixture" },
   }, { listTools: handshakeOk }), { code: "managed_mcp_headers_incomplete" });
+});
+
+test("an API-key Connection without a name is named after the App", async () => {
+  const f = await seedHeaderApp();
+  const [app] = await getDb().select({ name: managedMcpServers.name }).from(managedMcpServers).where(eq(managedMcpServers.id, f.appId));
+  const created = await createManagedMcpHeaderConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, headers: { "X-Api-Key": "fixture-unnamed" },
+  }, { listTools: handshakeOk });
+  assert.equal(created.name, app.name);
 });
 
 test("an App that needs no credential takes no Connection", async () => {
@@ -324,4 +334,22 @@ test("⭐ an open connect card past its 30 days is not reused: a fresh one is po
   }));
   assert.equal((await card(fresh.cardMessageId)).state, "executed");
   assert.equal((await card(first.cardMessageId)).state, "prepared");
+});
+
+test("⭐ list-02: an API key's handshake for the default stores what the server said about itself, for the add form", async () => {
+  const f = await seedHeaderApp();
+  const describe = async (_endpoint: string, _headers: Record<string, string>, onServerInfo?: (info: ReturnType<typeof mcpStoredServerInfo>) => void) => {
+    onServerInfo?.(mcpStoredServerInfo("2025-11-25", { name: "keyed-mcp", version: "1", description: "Keyed things." }, undefined));
+    return [{ name: "search", inputSchema: { type: "object" as const } }];
+  };
+  await createManagedMcpHeaderConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, name: "Not default", headers: { "X-Api-Key": "other-fixture-key" },
+  }, { listTools: describe });
+  const [before] = await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.appId));
+  assert.equal(before.serverInfo?.suggested, undefined, "a non-default account's handshake does not write the App");
+  await createManagedMcpHeaderConnection({
+    serverId: f.server.id, userId: f.user.id, mcpServerId: f.appId, name: "New default", headers: { "X-Api-Key": "new-fixture-key" }, makeDefault: true,
+  }, { listTools: describe });
+  const [after] = await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.appId));
+  assert.deepEqual(after.serverInfo, { protocolVersion: "2025-11-25", name: "keyed-mcp", version: "1", suggested: { name: "keyed-mcp", description: "Keyed things." } });
 });

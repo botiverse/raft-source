@@ -3,7 +3,7 @@ import { COMPUTER_HOST_IDENTITY_FEATURE_FLAG_KEY, HOST_ID_HASH_PATTERN } from "@
 
 import { getDb } from "../db";
 import { computerHostIdentities, machines } from "../db/schema";
-import { evaluateFeatureFlag } from "./featureFlagService";
+import { evaluateFeatureFlag, evaluateServerFlagCached } from "./featureFlagService";
 
 /**
  * Same-machine grouping of Computers (design: #proj-raft-computer 00b1039f).
@@ -12,8 +12,13 @@ import { evaluateFeatureFlag } from "./featureFlagService";
  * leaves the Server as an opaque per-response group label.
  */
 
-export async function isHostIdentityEnabled(serverId: string): Promise<boolean> {
+/**
+ * `cached`: through the flag read cache, for the ask on every Computer ready
+ * (#proj-deploy:#64). The store decides a write by it, so it reads uncached.
+ */
+export async function isHostIdentityEnabled(serverId: string, options: { cached?: boolean } = {}): Promise<boolean> {
   try {
+    if (options.cached) return await evaluateServerFlagCached(COMPUTER_HOST_IDENTITY_FEATURE_FLAG_KEY, serverId);
     return (await evaluateFeatureFlag({ key: COMPUTER_HOST_IDENTITY_FEATURE_FLAG_KEY, serverId })).enabled;
   } catch {
     return false;

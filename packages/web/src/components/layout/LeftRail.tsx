@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isHostShell } from "../../embed";
 import { useIntl } from "react-intl";
 import {
@@ -25,16 +25,16 @@ import { useServerStore } from "../../store/serverStore";
 import type { Server } from "../../store/serverStore";
 import { useMessageStore } from "../../store/messageStore";
 import { useInboxStore } from "../../store/inboxStore";
+import { hasUnreadFollowedTaskConversation, useThreadStore } from "../../store/threadStore";
 import { useChannelStore } from "../../store/channelStore";
 import { useMachineStore } from "../../store/machineStore";
 import { SERVER_NOTIFICATION_PREFS_UPDATED_EVENT } from "../../store/events/notificationPrefsEvents";
 import type { RailMode } from "../../hooks/useSidebarTab";
 import { useRailMode } from "../../hooks/useSidebarTab";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
+import { useRailPageOpener } from "./railPlaceActions";
 import { trackActivityOpen } from "../../analytics/activity";
 import { trackNavEntrySelected } from "../../analytics/navigation";
-import { OttieRailAvatar } from "../../assistant/OttieRailAvatar";
-import { useRememberedAssistantShown } from "./useRememberedSidebarEntry";
 import {
   hasCurrentServerActivityUnread,
   hasOtherServerActivityUnread,
@@ -65,9 +65,16 @@ import { MessageIcon, ArtifactIcon } from "@botiverse/ricons";
 import Tooltip from "../ui/Tooltip";
 import { labelWithShortcut } from "../ui/LabelWithShortcut";
 import { HELP_MENU_TRIGGER_ID } from "../../features/keyboard-shortcuts/shortcutHelpStore";
-import { lazyDeferred, useFirstScreenDone } from "../../boot/deferredUi";
+import { deferredModule, useFirstScreenDone } from "../../boot/deferredUi";
+import { loadedModule } from "../../boot/sharedModule";
 
-const HelpMenu = lazyDeferred(() => import("./HelpMenu").then((mod) => ({ default: mod.HelpMenu })));
+// The Help menu's code, fetched in the background after the first screen. The
+// menu opens only once it is in (handleHelpMenuOpenChange): opened while its
+// popup was still a Suspense fallback, a menu closed in that window (a hover
+// passing over "?") never finished closing, and its popup showed up later and
+// stayed, over whatever page came next (#triage:#692).
+const loadHelpMenu = deferredModule(() => import("./HelpMenu"));
+type HelpMenuModule = Awaited<ReturnType<typeof loadHelpMenu>>;
 import NotificationTrigger, { PendingNotificationTrigger } from "./NotificationTrigger";
 import { useShellPending } from "./shellPending";
 import { RailPlacesNav } from "./RailPlacesNav";
@@ -171,6 +178,9 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
     s.totalUnreadCount + s.objectUnreadCount > 0,
     s.activeUnreadCount > 0,
   ] as const));
+  // Tasks dot (#757): a followed task conversation has unread replies, by the
+  // same followed list (and read cursor) as the board's per-task pixel.
+  const hasTaskConversationUnread = useThreadStore(hasUnreadFollowedTaskConversation);
   const [computerAttentionCount, machineCount] = useMachineStore(useShallow((s) => [
     countMachinesNeedingAttention(s.machines),
     s.machines.length,
@@ -186,6 +196,8 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
     : undefined;
   const { railMode, currentMode, selectRailMode, savedPage } = useRailMode();
   const nav = useAppNavigate();
+  // How an App's place opens (the page opener's rail rules): registered once, here, where the router is.
+  useRailPageOpener();
   // A Guest has no sidebar, so no Saved row in it (shellRouteLayout): its
   // Saved list has a rail entry of its own, selected on the Saved page in
   // place of Chat. A member's Saved stays the Chat sidebar's row.
@@ -206,21 +218,38 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
   // Apps (#proj-apps task #22): owners and admins see a dot while an App waits
   // for them; it goes out once that is handled (server computed), not on a visit.
   const appsAttention = useAppsPageAttention({ enabled: !hidden && !publicProjection && !pending && !isGuest });
-  // Personal assistant (RFC 075): only where the server's flag is on; until
-  // the assistant API answers, as last time here, so the icon does not land late.
-  const showAssistant = useRememberedAssistantShown({ ask: !pending });
   const showArtifacts = useArtifactsRailShown(pending);
-  // The person's places (rail_places_v0): off, or while the flag loads, the
+  // The person's places (with workspace_tabs_v0): off, or while the flag loads, the
   // rail of v1.38.3 (SortableRailTabs: every tab in the account's order).
   const railPlacesOn = useRailPlacesOn({ pending, prefetch: false });
 
   const [showServerMenu, setShowServerMenu] = useState(false);
   const [showHelpMenu, setShowHelpMenu] = useState(false);
-  const [helpMenuMounted, setHelpMenuMounted] = useState(false);
-  const handleHelpMenuOpenChange = useCallback((nextOpen: boolean) => {
-    if (nextOpen) setHelpMenuMounted(true);
-    setShowHelpMenu(nextOpen);
+  // Set the first time the menu opens, and kept: HelpMenu stays mounted for
+  // what outlives the menu (the community agreement dialog).
+  const [helpMenuModule, setHelpMenuModule] = useState<HelpMenuModule | null>(null);
+  const handleHelpMenuOpenChange = useCallback((nextOpen: boolean, details?: { reason?: string; trigger?: Element }) => {
+    if (!nextOpen) {
+      setShowHelpMenu(false);
+      return;
+    }
+    const ready = loadedModule(loadHelpMenu);
+    if (ready) {
+      setHelpMenuModule(ready);
+      setShowHelpMenu(true);
+      return;
+    }
+    // Asked for before its code is in: open once it is, for a press, or for a
+    // hover or focus still at "?" (a hover that has moved on asks for
+    // nothing). A failed download opens nothing; the next open asks again.
+    const trigger = details?.trigger;
+    const pressed = details?.reason === "trigger-press";
+    void loadHelpMenu().then((module) => {
+      setHelpMenuModule(module);
+      if (pressed || !trigger || trigger.matches(":hover") || trigger === document.activeElement) setShowHelpMenu(true);
+    }, () => {});
   }, []);
+  const HelpMenu = helpMenuModule?.HelpMenu;
   // Single source of truth: the store owns the cross-server unread summary.
   const serverUnreadCounts = useServerStore((s) => s.serverUnreadCounts);
   const loadServerUnreadSummary = useServerStore((s) => s.loadServerUnreadSummary);
@@ -312,7 +341,6 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       computers: select("computers"),
       apps: select("apps"),
       settings: select("settings"),
-      assistant: select("assistant"),
       artifacts: select("artifacts"),
     };
   }, [currentMode, selectRailMode]);
@@ -344,7 +372,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       warm: loadThreadsInbox,
       testId: "left-rail-tab-activity",
     };
-    places.tasks = { id: "tasks", label: formatMessage({ id: "layout.leftRail.tabTasks" }), icon: <ListTodo size={18} />, active: selectedMode === "tasks", onSelect: railModeSelectors.tasks, warm: loadTasksPage, testId: "left-rail-tab-tasks" };
+    places.tasks = { id: "tasks", label: formatMessage({ id: "layout.leftRail.tabTasks" }), icon: <ListTodo size={18} />, active: selectedMode === "tasks", showDot: hasTaskConversationUnread, onSelect: railModeSelectors.tasks, warm: loadTasksPage, testId: "left-rail-tab-tasks" };
     if (showArtifacts) {
       places.artifacts = { id: "artifacts", label: formatMessage({ id: "layout.leftRail.tabArtifacts" }), icon: <ArtifactIcon width={18} height={18} />, active: selectedMode === "artifacts", onSelect: railModeSelectors.artifacts, warm: loadArtifactsDashboard, testId: "left-rail-tab-artifacts" };
     }
@@ -373,11 +401,8 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
         testId: "left-rail-tab-apps",
       };
     }
-    if (showAssistant) {
-      places.assistant = { id: "assistant", label: formatMessage({ id: "layout.leftRail.tabAssistant" }), icon: <OttieRailAvatar />, active: selectedMode === "assistant", onSelect: railModeSelectors.assistant, testId: "left-rail-tab-assistant" };
-    }
     return { fixedTabs: fixed, builtInPlaces: places, accountOrderTabs: [...fixed, ...Object.values(places)] };
-  }, [appsAttention.lit, chatActive, computerAttentionTooltip, formatMessage, handleClassicActivityClick, hasActivityUnread, hasChatUnread, isGuest, railModeSelectors, selectedMode, showArtifacts, showAssistant, showComputerAttentionDot, topBar]);
+  }, [appsAttention.lit, chatActive, computerAttentionTooltip, formatMessage, handleClassicActivityClick, hasActivityUnread, hasChatUnread, hasTaskConversationUnread, isGuest, railModeSelectors, selectedMode, showArtifacts, showComputerAttentionDot, topBar]);
   const guestSaved = isGuest ? (
     <div className="relative flex justify-center">
       <RailTabButton icon={<Bookmark size={18} />} label={formatMessage({ id: "layout.sidebar.saved" })} active={guestSavedActive} onClick={openGuestSaved} testId="left-rail-tab-saved" />
@@ -400,8 +425,9 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       { id: "layout.leftRail.switchServerAria" },
       { serverName: publicProjection.server.name },
     );
-    // The avatar fills the button, so on selected it shrinks a step and the
-    // selected card shows round it as a frame.
+    // The avatar fills the button, so on selected, and while its server list
+    // is open, it shrinks a step and the selected card or the held press tier
+    // shows round it as a frame (raft-design states.md#open).
     const publicServerIcon = (
       <AppRailItemIcon>
         <AvatarSlot
@@ -409,7 +435,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
           type="server"
           serverAvatarUrl={publicProjection.server.avatarUrl}
           serverInitial={publicProjection.server.name}
-          className="group-data-[selected=true]:!size-8 md:[@media(max-height:600px)]:!size-8 md:[@media(max-height:600px)]:group-data-[selected=true]:!size-7"
+          className="group-data-[selected=true]:!size-8 group-aria-expanded:!size-8 md:[@media(max-height:600px)]:!size-8 md:[@media(max-height:600px)]:group-data-[selected=true]:!size-7 md:[@media(max-height:600px)]:group-aria-expanded:!size-7"
         />
       </AppRailItemIcon>
     );
@@ -417,7 +443,6 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       <AppRailRoot
         className="hidden shrink-0 pb-2 md:flex"
         data-testid="workspace-left-rail"
-        data-otter-dock="rail"
         data-public-server-rail="true"
       >
         <AppRailHeader ref={railHeaderRef}>
@@ -425,7 +450,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
             <Popover open={showServerMenu} onOpenChange={handleServerMenuOpenChange}>
               <Tooltip content={publicProjection.server.name} contentProps={TOOLTIP_CONTENT_PROPS.right}>
                 <PopoverTrigger
-                  render={<PublicServerSwitcherTrigger selected={showServerMenu} aria-label={publicServerTriggerLabel} />}
+                  render={<PublicServerSwitcherTrigger aria-label={publicServerTriggerLabel} />}
                 >
                   {publicServerIcon}
                 </PopoverTrigger>
@@ -463,14 +488,10 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
             <DropdownMenu open={showHelpMenu} onOpenChange={handleHelpMenuOpenChange}>
               <div className="relative flex h-11 w-full items-center justify-center">
                 <DropdownMenuTrigger
-                  openOnHover
-                  delay={0}
-                  closeDelay={120}
                   render={(
                     <RailTabButton
                       icon={<CircleHelp size={18} />}
                       label={formatMessage({ id: "layout.leftRail.tabHelp" })}
-                      active={showHelpMenu}
                       onClick={closeServerMenu}
                       testId="left-rail-help"
                       ariaHasPopup="menu"
@@ -480,18 +501,16 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
                     />
                   )}
                 />
-                {helpMenuMounted ? (
-                  <Suspense fallback={null}>
-                    <HelpMenu
-                      servers={servers}
-                      serverSlugOverride={publicProjection.server.slug}
-                      onClose={closeHelpMenu}
-                      showMobileAppBadge={showMobileAppBadge}
-                      onMobileAppOpened={dismissMobileAppBadge}
-                      onOpenFeedback={openPublicFeedback}
-                      onOpenMobileApp={openPublicMobileApp}
-                    />
-                  </Suspense>
+                {HelpMenu ? (
+                  <HelpMenu
+                    servers={servers}
+                    serverSlugOverride={publicProjection.server.slug}
+                    onClose={closeHelpMenu}
+                    showMobileAppBadge={showMobileAppBadge}
+                    onMobileAppOpened={dismissMobileAppBadge}
+                    onOpenFeedback={openPublicFeedback}
+                    onOpenMobileApp={openPublicMobileApp}
+                  />
                 ) : null}
               </div>
             </DropdownMenu>
@@ -525,7 +544,6 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       <AppRailRoot
         className="hidden md:flex"
         data-testid="workspace-left-rail"
-        data-otter-dock="rail"
       >
       {topBar ? null : (
       <>
@@ -540,7 +558,6 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
             <PopoverTrigger
               render={(
                 <AppRailItem
-                  selected={showServerMenu}
                   aria-label={formatMessage(
                     { id: "layout.leftRail.switchServerAria" },
                     { serverName: server?.name || formatMessage({ id: "layout.leftRail.serverFallbackName" }) },
@@ -555,14 +572,15 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
               )}
             >
               <AppRailItemIcon className="[&_[data-slot=app-rail-item-attention-mask]]:z-raised [&_[data-slot=app-rail-item-indicator]]:z-raised">
-                {/* The avatar fills the button, so on selected it shrinks a
-                    step and the selected card shows round it as a frame. */}
+                {/* The avatar fills the button, so on selected, and while the
+                    server list is open, it shrinks a step and the selected card
+                    or the held press tier shows round it as a frame. */}
                 <AvatarSlot
                   context="panel-header"
                   type="server"
                   serverAvatarUrl={server?.avatarUrl}
                   serverInitial={serverInitial}
-                  className="group-data-[selected=true]:!size-8 md:[@media(max-height:600px)]:!size-8 md:[@media(max-height:600px)]:group-data-[selected=true]:!size-7"
+                  className="group-data-[selected=true]:!size-8 group-aria-expanded:!size-8 md:[@media(max-height:600px)]:!size-8 md:[@media(max-height:600px)]:group-data-[selected=true]:!size-7 md:[@media(max-height:600px)]:group-aria-expanded:!size-7"
                 />
                 {hasOtherServerUnread ? (
                   <AppRailItemAttention title={formatMessage({ id: "layout.leftRail.serverFallbackName" })} />
@@ -599,7 +617,7 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
         />
       </AppRailNav>
       ) : (
-      // rail_places_v0 off: v1.38.3's tabs, all sortable, then a Guest's Saved.
+      // workspace_tabs_v0 off: v1.38.3's tabs, all sortable, then a Guest's Saved.
       <AppRailNav className="relative w-full">
         <SortableRailTabs tabs={accountOrderTabs} />
         {guestSaved}
@@ -626,15 +644,13 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
       <DropdownMenu open={showHelpMenu} onOpenChange={handleHelpMenuOpenChange}>
         <div className="relative flex w-full justify-center">
           <DropdownMenuTrigger
-            // Nothing opens on hover while a place is dragged (railDrag).
-            openOnHover={!railDragging}
-            delay={0}
-            closeDelay={120}
+            // Help opens on a press, never on hover: a menu that pops up as
+            // the pointer passes on its way down the rail covers what it was
+            // heading for (stdrc, #proj-raft-ui:#354).
             render={(
               <RailTabButton
                 icon={<CircleHelp size={18} />}
                 label={formatMessage({ id: "layout.leftRail.tabHelp" })}
-                active={showHelpMenu}
                 onClick={closeServerMenu}
                 testId="left-rail-help"
                 id={HELP_MENU_TRIGGER_ID}
@@ -645,16 +661,14 @@ export function LeftRail({ hidden, topBar = false, sidebarToggle = null, publicP
               />
             )}
           />
-          {helpMenuMounted ? (
-            <Suspense fallback={null}>
-              <HelpMenu
-                servers={servers}
-                onClose={closeHelpMenu}
-                showMobileAppBadge={showMobileAppBadge}
-                onMobileAppOpened={dismissMobileAppBadge}
-                keyboardShortcuts={!pending}
-              />
-            </Suspense>
+          {HelpMenu ? (
+            <HelpMenu
+              servers={servers}
+              onClose={closeHelpMenu}
+              showMobileAppBadge={showMobileAppBadge}
+              onMobileAppOpened={dismissMobileAppBadge}
+              keyboardShortcuts={!pending}
+            />
           ) : null}
         </div>
       </DropdownMenu>

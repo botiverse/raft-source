@@ -15,9 +15,12 @@ import { asServerId } from "@botiverse/raft-shared";
 import {
   buildMessageSearchStatement,
   buildVisibleConversationChannelsSql,
+  buildVisibleConversationRowCheckByKeySql,
   buildVisibleConversationRowCheckSql,
+  buildVisibleConversationRowKeyCtes,
   searchMessagesForAgent,
   searchMessagesForUser,
+  visibleConversationRowKeys,
 } from "./searchService";
 import { intersectVisibleRoots, visibleRootChannelIds, type VisibleRoots } from "./visibilityService";
 
@@ -286,7 +289,19 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
     ...(label === "user-roots" ? [privOther.id, threads.privOther.id] : []),
   ]);
 
+  // The joint walk's lanes (search_joint_conversation_walk_v0) read rows by
+  // message_server_timeline.conversation_id, set only in joint storage. Here
+  // every row of this server carries its root, so the lanes below (some of
+  // them over channels the principal cannot see) have rows to check.
+  await db.execute(sql`
+    UPDATE message_server_timeline t
+    SET conversation_id = COALESCE(c.parent_channel_id, c.id)
+    FROM channels c
+    WHERE c.id = t.channel_id AND t.server_id = ${server.id}`);
+  const laneConversationIds = [pub.id, privMember.id, privOther.id, dmMember.id, pubDeleted.id];
+
   let comparisons = 0;
+  let laneRows = 0;
   let droppedRows = 0;
   let relevanceRows = 0;
   let recentTextRows = 0;
@@ -295,6 +310,7 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
     const roots = await rootsOf(principal);
     const visibleSql = () => buildVisibleConversationChannelsSql(roots);
     const rowCheckSql = () => buildVisibleConversationRowCheckSql(roots);
+    const rowKeys = visibleConversationRowKeys(roots);
     const drop = intendedDrop(label);
     for (const text of queries) {
       const tsQuery = text ? sql`plainto_tsquery('simple', ${text})` : null;
@@ -356,6 +372,21 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
                 );
                 timelineWalkRows += timelineWalk.length;
               }
+              // The joint walk: each lane checks its rows by key instead of
+              // joining the shared row-check set. The same rows, in order,
+              // page by page, with every filter (the channel filter reads
+              // vc.parent_channel_id).
+              for (const offset of [0, 3]) {
+                const laneParams = { ...params, limit: 3, offset, recentPlan: "server_timeline_walk" as const, walkWindow: { budget: 3000, jointConversationIds: laneConversationIds } };
+                const shared = (await db.execute(buildMessageSearchStatement(rowCheckSql(), laneParams, tsQuery))).rows as Array<{ id: string }>;
+                const byKey = (await db.execute(buildMessageSearchStatement(rowCheckSql(), { ...laneParams, walkVisibleRowKeys: rowKeys }, tsQuery))).rows as Array<{ id: string }>;
+                assert.deepEqual(
+                  byKey.map((row) => row.id),
+                  shared.map((row) => row.id),
+                  `${label} / "${text}" / channel=${channelId ?? "none"} / ${JSON.stringify(filters)} / offset ${offset}: the by-key lanes must equal the shared visible set`,
+                );
+                laneRows += shared.length;
+              }
               recentTextRows += current.length;
             }
             if (sort === "relevance") {
@@ -381,6 +412,7 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
   assert.ok(relevanceRows > 0, "fixture: relevance search found rows to compare");
   assert.ok(recentTextRows > 0, "fixture: recent text search found rows to compare");
   assert.ok(timelineWalkRows > 0, "fixture: the server timeline walk found rows to compare");
+  assert.ok(laneRows > 0, "fixture: the joint walk's lanes found rows to compare");
 
   // The visible set itself, row for row: identical except the intended drops,
   // and the row-check form (recent walks) is the same set as the UNION form.
@@ -394,6 +426,12 @@ test("parent_channel_id visibility equals the parent-message join, minus cross-s
     const drop = intendedDrop(label);
     assert.deepEqual(current, legacy.filter((row) => !drop.has(row.slice(0, row.indexOf(":")))), `${label}: visible set`);
     assert.deepEqual(await visibleRows(buildVisibleConversationRowCheckSql(roots)), current, `${label}: row-check visible set`);
+    const keys = visibleConversationRowKeys(roots);
+    for (const lane of [undefined, ...laneConversationIds]) {
+      const byKey = ((await db.execute(sql`WITH ${buildVisibleConversationRowKeyCtes(keys)} SELECT id::text AS id, parent_channel_id::text AS parent FROM (${buildVisibleConversationRowCheckByKeySql(keys, lane)}) v`)).rows as Array<{ id: string; parent: string }>)
+        .map((row) => `${row.id}:${row.parent}`).sort();
+      assert.deepEqual(byKey, current, `${label}: by-key visible set (lane ${lane ?? "host"})`);
+    }
   }
   {
     const agentVisible = ((await db.execute(sql`SELECT id::text AS id, parent_channel_id::text AS parent FROM (${buildVisibleConversationChannelsSql(await rootsOf(principals[0]!.principal))}) v`)).rows as Array<{ id: string; parent: string }>);

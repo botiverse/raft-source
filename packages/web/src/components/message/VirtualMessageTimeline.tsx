@@ -58,6 +58,18 @@ import type {
   MessageTimelineRow,
 } from "./messageTimelineShared";
 
+/**
+ * Whether the scroller has a layout: not out of the document nor under `display: none` (a workspace tab's body
+ * detached on a channel switch, a background tab). Such a scroller reports a 0×0 resize that is no change of the
+ * reader's view: read as one, a thread at its very top could look "at its end, every reply fitting" and follow its
+ * end once shown again. Its next real size is the one it had, so nothing is lost by waiting. The list's own rows
+ * measured 0 then too, which moved a tab's view on its way back (QA A11/F2, #proj-workspace:#493): raft-ui's
+ * VirtualList, patched (pnpm-workspace.yaml) and checked in a browser (visual-testing workspaceTabScroll.spec.ts).
+ */
+function isLaidOutScroller(el: HTMLElement | null): el is HTMLElement {
+  return !!el && el.isConnected && (el.clientWidth > 0 || el.clientHeight > 0);
+}
+
 // Load the next page when the view is this close to a loaded edge: two
 // screens, at least 600px. At 600px (under a screen) a quick fling reached the
 // top and stopped there 0.5-0.8s for every page (task #5, InNOut on staging).
@@ -551,13 +563,14 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     // in, the typing line in the footer) change the content's height: stay on
     // the bottom while following it, or re-pin an active width-change anchor.
     const onContentResize = useCallback(() => {
+      if (!isLaidOutScroller(listEl())) return;
       if (followRef.current && !sourceRef.current.hasNewer) scrollToBottom();
       else if (!restoreLayoutAnchor()) {
         holdRememberedRow();
         widthAnchor.note();
       }
       notifyVisible();
-    }, [holdRememberedRow, notifyVisible, restoreLayoutAnchor, scrollToBottom, widthAnchor]);
+    }, [holdRememberedRow, listEl, notifyVisible, restoreLayoutAnchor, scrollToBottom, widthAnchor]);
 
     // The scroller resized (a thread opening beside the channel, the window,
     // the soft keyboard, late chrome): re-pin while following, else put back
@@ -565,8 +578,9 @@ const VirtualMessageTimeline = forwardRef<MessageTimelineHandle, MessageTimeline
     // timeline placed when only the height changed. Rows the view's top cuts
     // through reflow too, which the list itself does not compensate.
     const onListResize = useCallback(() => {
-      notifyVisible();
       const scroller = listEl();
+      if (!isLaidOutScroller(scroller)) return;
+      notifyVisible();
       const kept = scroller ? widthAnchor.take(scroller, !sourceRef.current.hasNewer) : null;
       const placed = scroller ? placement.take(scroller) : null;
       if (!kept && placed && !followRef.current && hasRowFor(placed.id)) { scrollToKey(placed.id, placed.align); return; }

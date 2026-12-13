@@ -93,6 +93,13 @@
  * Any other value is ignored; a comma list naming `app` counts (`message,app`). Latched with the rest and kept in the
  * URL by the keeper.
  *
+ * `hostBar=apps` with the host shell (#proj-workspace:#503, Lagoon 6a35aef3): the App's own bottom bar draws the Apps
+ * a person adds to their navigation bar. Mobile 1.35.0+ (Android and iOS phones and tablets, not Desktop Compose)
+ * opens the Apps page with it; only then, and with tab_bar_places_v0 and tab_bar_apps_v1 on, does the Apps page offer
+ * Add to / Remove from navigation bar (features/apps/useAppNavigationBar.ts). An App that doesn't declare it (1.34.0,
+ * whose bar can't draw them) gets no such entry whatever the flags say. Any other value is ignored; a comma list
+ * naming `apps` counts. Latched with the rest and kept in the URL by the keeper.
+ *
  * Legacy `embed=1` is deliberately NOT supported (@artin: 不用兼容). An old client
  * therefore falls back to a normal page — one extra web header, not a double header.
  */
@@ -140,6 +147,11 @@ export interface EmbedMode {
    * `#host=open-app&to=<https URL>` (#proj-workspace:#356). Latched with the rest, and kept in the URL by the keeper.
    */
   hostOpensApps?: true;
+  /**
+   * `hostBar=apps` with the host shell: the App's bottom bar draws the Apps a person adds to their navigation bar
+   * (#proj-workspace:#503). Latched with the rest, and kept in the URL by the keeper.
+   */
+  hostBarApps?: true;
   /**
    * `hostHead=<px>` with the host shell (#proj-workspace:#383): integer header height in px (`36..96`),
    * supplied by a split-pane host so the embedded Artifact page draws its one-line head at that exact height.
@@ -196,6 +208,7 @@ export function parseEmbedMode(search: string): EmbedMode {
     ...(params.get("back") === "host" ? { hostBack: true as const } : {}),
     ...(hostOpenNames(params.get("hostOpen"), "message") ? { hostOpensMessages: true as const } : {}),
     ...(hostOpenNames(params.get("hostOpen"), "app") ? { hostOpensApps: true as const } : {}),
+    ...(hostBarNames(params.get("hostBar"), "apps") ? { hostBarApps: true as const } : {}),
     ...hostMenuOf(params),
     ...hostConversationOf(params),
     ...hostHeadOf(params),
@@ -323,6 +336,20 @@ function declaredHostOpen(mode: EmbedMode): HostOpenName[] {
 
 const NO_HOST_MENU: readonly HostMenuItem[] = [];
 
+/** True when the App's bottom bar draws the Apps a person adds (`hostBar=apps` with the host shell) ⇒ the Apps page may offer Add to navigation bar. */
+export function hostBarDrawsApps(): boolean {
+  const mode = getEmbedMode();
+  return mode.embedded && mode.shell === "host" && mode.hostBarApps === true;
+}
+
+/** What the App's own bar draws, as `hostBar=` names it: the Apps a person adds to their navigation bar. */
+type HostBarName = "apps";
+
+/** `hostBar=` names what the App's bar draws, a comma list (`apps`, maybe more later): whether it names `name`. */
+function hostBarNames(value: string | null, name: HostBarName): boolean {
+  return value !== null && value.split(",").some((item) => item.trim() === name);
+}
+
 /** The App's own items for the page's ⋯ (`hostMenu=`, with the host shell): none when it declared none. */
 export function hostMenuItems(): readonly HostMenuItem[] {
   const mode = getEmbedMode();
@@ -440,6 +467,8 @@ export function withEmbedParams(current: URLSearchParams): URLSearchParams {
   // rather than leave the page. All it named goes back in one value, so putting one back never drops the other.
   const opens = declaredHostOpen(mode);
   if (opens.some((name) => !hostOpenNames(next.get("hostOpen"), name))) next.set("hostOpen", opens.join(","));
+  // `hostBar=apps` too: after a reload, the Apps page must still know the App's bar draws Apps.
+  if (mode.hostBarApps && !hostBarNames(next.get("hostBar"), "apps")) next.set("hostBar", "apps");
   // The App's items and the bar's flag, so a reload keeps one bar; Desktop mode only where the query lost it (the App
   // writes it, and a value it wrote is never overwritten with an older one).
   if (mode.hostMenu && !next.has("hostMenu")) next.set("hostMenu", mode.hostMenu.join(","));
@@ -476,6 +505,7 @@ export function needsEmbedRepair(search: string): boolean {
   const params = new URLSearchParams(search);
   return params.get("embed") !== SUPPORTED_EMBED || params.get("shell") !== mode.shell || (mode.hostBack === true && params.get("back") !== "host")
     || declaredHostOpen(mode).some((name) => !hostOpenNames(params.get("hostOpen"), name))
+    || (mode.hostBarApps === true && !hostBarNames(params.get("hostBar"), "apps"))
     || (mode.hostMenu !== undefined && !params.has("hostMenu"))
     || (mode.hostConversation !== undefined && !params.has("hostConversation"))
     || (mode.hostHead !== undefined && !params.has("hostHead"))

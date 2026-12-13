@@ -56,6 +56,8 @@ test("critical producers keep their intended born-read policy", () => {
     "channel.archive": "history-only",
     "channel.joint_disconnect": "history-only",
     "channel.joint_connect": "history-only",
+    // A Feishu pairing change: the channel learns, the owner or admin who made it reads it.
+    "im_bridge.feishu_pairing": "history-only",
     "channel.unarchive": "history-only",
     "assistant.delegated_receipt": "history-only",
     // Step 1b: an agent using the old name is told the new one (channelNameHistory).

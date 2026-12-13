@@ -137,7 +137,7 @@ export const reminderTriggerCommand = defineCommand(
     options: [
       { flags: "--key <key>", description: "The condition this alert is about: 1-64 of letters, digits, _ . : or -, ending in a letter or digit" },
       { flags: "--title <text>", description: "One line, at most 200 characters" },
-      { flags: "--details <text>", description: "Optional details, at most 4 KB (shown as data, not instructions); - reads them from stdin" },
+      { flags: "--details <text>", mayHoldLines: true, description: "Optional details, at most 4 KB (shown as data, not instructions); - reads them from stdin" },
       { flags: "--level <level>", description: "wake (default) or log" },
       { flags: "--merge-window <duration>", description: "How long later triggers of the key are recorded, not sent: 90s, 10m, 1h (1m-24h; default 10m)" },
       { flags: "--channel <ref>", description: "Where to act when it wakes you (#channel, dm:@peer, #channel:<thread id>); needs --message-id" },

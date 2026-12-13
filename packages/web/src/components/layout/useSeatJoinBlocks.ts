@@ -3,7 +3,7 @@ import type { SeatJoinBlocksResponse } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { PRO_SEAT_ADD_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { useServerStore } from "../../store/serverStore";
-import { createVisiblePoll, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
+import { createVisiblePoll, PINGED_LIST_FOCUS_COOLDOWN_MS, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
 
 const CHANGE_EVENT = "raft:seat-join-blocks-changed";
 
@@ -55,8 +55,14 @@ export function useSeatJoinBlocks(): SeatJoinBlocksResponse {
       return;
     }
     // The safety poll (an agent taking or freeing a seat), paused while
-    // hidden; the mount read and the ping's (a reconnect's too) wait for show.
-    const poll = createVisiblePoll(() => void refresh(), { intervalMs: PINGED_LIST_SAFETY_POLL_MS });
+    // hidden or behind in Desktop; mount and ping/reconnect reads run immediately
+    // while visible/foreground (or wait for show), and un-pinged returns obey
+    // the 60s focus cooldown (#proj-frontend:#140).
+    const poll = createVisiblePoll(() => void refresh(), {
+      intervalMs: PINGED_LIST_SAFETY_POLL_MS,
+      minFocusIntervalMs: PINGED_LIST_FOCUS_COOLDOWN_MS,
+      foregroundOnly: true,
+    });
     poll.request();
     const onChanged = (event: Event) => {
       if ((event as CustomEvent<{ serverId: string }>).detail?.serverId === serverId) poll.request();

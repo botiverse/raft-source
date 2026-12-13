@@ -1,4 +1,5 @@
-import type { RefusalInput } from "../lib/refusal";
+import { oneLineValue, type RefusalInput } from "../lib/refusal";
+import { buildChannelMemberRemovalAttention } from "../services/channelAttentionText";
 import { AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL, isLoungeOutsiderAgent } from "../services/agentLoungeService";
 import { formatLastMemberRefusal, isSubConversationType, LAST_MEMBER_DELETES_CHANNEL } from "@botiverse/raft-shared";
 import { revokeSocketAccess } from "../socket/accessRevocation";
@@ -33,21 +34,6 @@ type Target =
   | { type: "human"; id: string; name: string }
   | { type: "agent"; id: string; name: string };
 
-function buildChannelMemberRemovalAttention(channel: { name: string }, target: Target) {
-  const channelRef = `#${channel.name}`;
-  return {
-    state: "removed",
-    ordinaryActivity: `Ordinary channel delivery for @${target.name} in ${channelRef} has stopped.`,
-    stillArrives: [
-      `If ${channelRef} is public, followed threads still notify @${target.name} until they unfollow them.`,
-      "Personal @mentions can still notify when current visibility allows.",
-    ],
-    threadBoundary: "Removing a channel member does not unfollow existing thread follows. Private channel/thread content still requires current parent access.",
-    manageCommand: `raft thread unfollow --target "${channelRef}:<thread-short-id>"`,
-    manageApi: "POST /internal/agent-api/threads/unfollow",
-  };
-}
-
 /**
  * A removal an agent asked for, or null when it was refused because it would
  * have deleted a private channel with its last member and the agent didn't
@@ -64,7 +50,9 @@ export async function removeUnlessLastMember(remove: () => Promise<channelServic
 
 /** 409 `last_member_deletes_channel`: what it would have deleted, and the call that does it (CLI form; the SDK writes its own). */
 export function lastMemberRefusal(input: { target: string; member?: { user: string } | { agent: string } }): RefusalInput {
-  const { message, nextAction } = formatLastMemberRefusal(input);
+  // The member's handle stands in the command of the next step, which is sent as composed: on one line.
+  const member = input.member ? ("user" in input.member ? { user: oneLineValue(input.member.user) } : { agent: oneLineValue(input.member.agent) }) : undefined;
+  const { message, nextAction } = formatLastMemberRefusal({ target: input.target, ...(member ? { member } : {}) });
   return { code: LAST_MEMBER_DELETES_CHANNEL, error: message, suggestedNextAction: nextAction };
 }
 
@@ -135,9 +123,8 @@ async function resolveTarget(serverId: string, request: TargetRequest, jointRemo
     return { target: { type: "human", id: human.userId, name: human.name } };
   }
 
-  // A personal assistant is no channel's member but its owner DM's, and
-  // nobody else may find it (agentFindableBy): it reads as not found, by id or
-  // by handle, rather than refused later by addAgent.
+  // A removed personal assistant's row: nobody may find it (agentFindableBy):
+  // it reads as not found, by id or by handle.
   if (request.id) {
     const agent = await agentService.getAgent(request.id);
     if (!agent || agent.serverId !== serverId || agent.assistantOwnerUserId) return { refusal: AGENT_NOT_IN_SERVER_REFUSAL };
@@ -417,17 +404,6 @@ export async function addChannelMemberForAgent(input: {
       },
     };
   } catch (err) {
-    if (err instanceof Error && err.message === channelService.ASSISTANT_CHANNEL_FORBIDDEN_MESSAGE) {
-      return {
-        ok: false,
-        status: 403,
-        refusal: agentRefusalBody(
-          err.message,
-          channelService.ASSISTANT_CHANNEL_FORBIDDEN_CODE,
-          "A personal assistant stays in its DM with its owner and cannot be added to channels. Do not retry.",
-        ),
-      };
-    }
     if (err instanceof Error && err.message === channelService.GUEST_OTHER_CHANNEL_MESSAGE) {
       addTraceEvent("agent_channel_member_add.request.failed", { reason: "guest_other_channel", status_code: 403 });
       return {

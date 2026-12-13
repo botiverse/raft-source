@@ -41,11 +41,9 @@ export async function accumulateReport(tx: DatabaseTransaction, config: typeof r
   }).where(eq(raftbenchConfigs.serverId, config.serverId));
 }
 
-/** Count and page only findings whose cited source versions and source scope still exist. */
-export async function listFindings(serverId: string, revision: number, sources: Sources, requestedPage: number, executor: DatabaseExecutor = getDb(), filter: RaftbenchFindingFilter = {}, includeExamples = false, reader?: { channelIds: string[]; pageSize: number }) {
-  if (!sources.length) return { patterns: [], records: [], examples: [], total: 0, allTotal: 0, kindCounts: emptyRaftbenchKindCounts(), page: 1, pageCount: 1 };
-  const scope = and(eq(raftbenchFindings.serverId, serverId), eq(raftbenchFindings.revision, revision));
-  const liveSources = sql`(jsonb_array_length(${raftbenchFindings.sourceRefs}) > 0 AND NOT EXISTS (
+/** Findings whose cited source versions and source scope still exist. */
+function liveSourcesCondition(sources: Sources) {
+  return sql`(jsonb_array_length(${raftbenchFindings.sourceRefs}) > 0 AND NOT EXISTS (
       SELECT 1 FROM jsonb_array_elements(${raftbenchFindings.sourceRefs}) AS ref
       LEFT JOIN ${messages} AS cited ON cited.id = (ref->>'messageId')::uuid
       WHERE cited.id IS NULL OR cited.deleted_at IS NOT NULL
@@ -54,8 +52,19 @@ export async function listFindings(serverId: string, revision: number, sources: 
           WHERE ref->>'channelId' = allowed.local AND ref->>'storageChannelId' = allowed.storage)
         OR encode(sha256(convert_to(cited.content, 'UTF8')), 'hex') <> ref->>'sourceVersion'
     ))`;
-  // Withdraw the stored derived copy as well as hiding it from results.
-  await executor.delete(raftbenchFindings).where(and(scope, not(liveSources)));
+}
+/** Withdraw the stored derived copy of findings whose cited sources are gone, as well as hiding them from results. */
+export async function withdrawStaleFindings(serverId: string, revision: number, sources: Sources, executor: DatabaseExecutor = getDb()) {
+  if (!sources.length) return;
+  await executor.delete(raftbenchFindings).where(and(eq(raftbenchFindings.serverId, serverId), eq(raftbenchFindings.revision, revision), not(liveSourcesCondition(sources))));
+}
+
+/** Count and page only findings whose cited source versions and source scope still exist. */
+export async function listFindings(serverId: string, revision: number, sources: Sources, requestedPage: number, executor: DatabaseExecutor = getDb(), filter: RaftbenchFindingFilter = {}, includeExamples = false, reader?: { channelIds: string[]; pageSize: number }) {
+  if (!sources.length) return { patterns: [], records: [], examples: [], total: 0, allTotal: 0, kindCounts: emptyRaftbenchKindCounts(), page: 1, pageCount: 1 };
+  const scope = and(eq(raftbenchFindings.serverId, serverId), eq(raftbenchFindings.revision, revision));
+  const liveSources = liveSourcesCondition(sources);
+  await withdrawStaleFindings(serverId, revision, sources, executor);
   const visible = reader ? sql`NOT EXISTS (SELECT 1 FROM jsonb_array_elements(${raftbenchFindings.sourceRefs}) AS ref WHERE NOT COALESCE(${reader.channelIds.length ? inArray(sql`ref->>'channelId'`, reader.channelIds) : sql`false`}, false))` : undefined;
   const valid = and(scope, liveSources, visible);
   const pageSize = reader?.pageSize ?? 5;

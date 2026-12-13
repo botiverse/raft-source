@@ -114,6 +114,30 @@ test("updateAgentStatusFromSignal still applies when the agent is not stopped", 
   assert.equal(afterInactive?.status, "inactive");
 });
 
+test("updateAgentStatusFromSignal writes nothing when the signal repeats the row", async ({ app }) => {
+  const { agent, a, b } = await seedAgentOnMachines("status-signal-noop");
+  assert.equal(await updateAgentStatusFromSignal(agent.id, "active", { machineId: a.id, sessionId: "session-1" }), "applied");
+  // A fixed past stamp: any write by the signal path would move it to now.
+  const stamp = new Date("2020-01-01T00:00:00.000Z");
+  await getDb().update(agents).set({ updatedAt: stamp }).where(eq(agents.id, agent.id));
+  const eventsBefore = await statusChangedEventCount(agent.id);
+
+  // Same status, same or no session, same Computer: applied, nothing written.
+  assert.equal(await updateAgentStatusFromSignal(agent.id, "active", { machineId: a.id, sessionId: "session-1" }), "applied");
+  assert.equal(await updateAgentStatusFromSignal(agent.id, "active", { machineId: a.id }), "applied");
+  const after = await getAgent(agent.id);
+  assert.equal(after?.updatedAt?.getTime(), stamp.getTime(), "a repeated signal does not write the row");
+  assert.equal(await statusChangedEventCount(agent.id), eventsBefore);
+
+  // A new session on the same status is a change and is written.
+  assert.equal(await updateAgentStatusFromSignal(agent.id, "active", { machineId: a.id, sessionId: "session-2" }), "applied");
+  assert.equal((await getAgent(agent.id))?.sessionId, "session-2");
+
+  // The same status from a Computer the agent left is still fenced, not a no-op.
+  await getDb().update(agents).set({ machineId: b.id }).where(eq(agents.id, agent.id));
+  assert.equal(await updateAgentStatusFromSignal(agent.id, "active", { machineId: a.id, sessionId: "session-2" }), "machine_fenced");
+});
+
 test("step 14: a status signal from a Computer the agent left changes nothing", async ({ app }) => {
   const { agent, a, b } = await seedAgentOnMachines("status-signal-fenced");
   await updateAgentStatus(agent.id, "active", "session-on-a");

@@ -5,6 +5,8 @@ import { MemoryRouter } from "react-router-dom";
 import HistoryPaywall from "../src/components/message/HistoryPaywall";
 import type { HistoryPaywallScope } from "../src/components/message/HistoryPaywall";
 import { DateDivider } from "../src/components/message/DateDivider";
+import HistoryTopState from "../src/components/message/HistoryTopState";
+import { TIMELINE_NOTICE_LINE_HEIGHT, TIMELINE_NOTICE_ROW } from "../src/components/message/composerHost";
 import { readHiddenTarget, recordHiddenHistory, recordHiddenTarget, useHiddenHistoryStore } from "../src/store/hiddenHistoryStore";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
@@ -258,3 +260,39 @@ test("a reply behind the window names its thread's hidden replies, and when noth
   renderPaywall("thread", "zh-cn", { mode: "target" });
   assert.match(screen.getByTestId("history-paywall").textContent ?? "", /这个消息列有 1,000 多条回复超过了 30 天/);
 });
+
+// #triage:#740: the channel's "Loading older messages..." row turns into
+// "Beginning of messages" when the last older page comes back empty. The two
+// rows sit above the reader's rows, so the list keeps those in place by moving
+// the scroll position by the difference in height. At the callout's own line
+// height (20px, 22px on a phone) the loading row was 4px taller than the
+// notice's mono-meta line (16px, 18px): every channel scrolled up to its start
+// moved 4px (maximize.spec.ts saw 585 -> 581 after Focus Mode). Both rows take
+// the notice's box: its row padding and its line height.
+
+const LINE_HEIGHT_CLASSES = TIMELINE_NOTICE_LINE_HEIGHT.split(" ");
+const ROW_CLASSES = TIMELINE_NOTICE_ROW.split(" ");
+
+function hasClasses(element: Element, classes: readonly string[]) {
+  return classes.every((name) => element.classList.contains(name));
+}
+
+for (const noun of ["messages", "replies"] as const) {
+  test(`the ${noun} loading row has the beginning notice's box`, () => {
+    const { unmount } = renderWithIntl(<HistoryTopState hasMore historyLimited={false} loadingOlder noun={noun} />);
+    const row = screen.getByTestId(noun === "messages" ? "list-loading-older" : "thread-loading-older");
+    assert.ok(hasClasses(row, ROW_CLASSES), row.className);
+    const line = row.querySelector('[role="status"]:not([data-slot="spinner"])');
+    assert.ok(line, "the loading line");
+    assert.ok(hasClasses(line, LINE_HEIGHT_CLASSES), `loading line at the notice's line height: ${line.className}`);
+    unmount();
+
+    const { container } = renderWithIntl(<HistoryTopState hasMore={false} historyLimited={false} loadingOlder={false} noun={noun} />);
+    const notice = container.firstElementChild;
+    assert.ok(notice);
+    assert.ok(hasClasses(notice, ROW_CLASSES), notice.className);
+    // The notice's line is mono-meta, whose line height TIMELINE_NOTICE_LINE_HEIGHT names.
+    assert.ok(notice.classList.contains("text-mono-meta"), notice.className);
+    assert.ok(TIMELINE_NOTICE_LINE_HEIGHT.includes("--text-mono-meta--line-height"));
+  });
+}

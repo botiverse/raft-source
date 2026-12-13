@@ -1,8 +1,9 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { railBrowserOwner } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewTabIntent, DesktopWebPreviewTabList, DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
 import { browserTabsListInShell, mirrorBrowserTabsList, useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
-import { attachBrowserViews, setBrowserShowing } from "../src/features/webPreview/browserViews";
+import { attachBrowserViews, setBrowserShowing, shownBrowserOwner } from "../src/features/webPreview/browserViews";
 
 // The tab list is the shell's (#proj-workspace:#295): on a shell with `webPreview.tabs.list` the store mirrors it and
 // every change is an intent; on an older shell the store is the list, as before.
@@ -329,9 +330,67 @@ describe("the tab store on a shell that keeps the list", () => {
     mirrorBrowserTabsList(tabs.list, "user-2");
     await settle();
     expect(shell.presented.slice(2)).toEqual([[conversation, true], [null, false], [conversation, true]]);
+    setBrowserShowing(conversation, false);
     detach();
     expect(shell.presented.at(-1)).toEqual([null, false]);
     expect(shell.views).toEqual([]);
+  });
+
+  it("a side browser opened from an App's page and closed again gives the screen back to the App's page (#triage:#792)", async () => {
+    // The App's page in the main area (RailAppPage) is its own browser, still mounted while a link out of it opens the
+    // conversation's browser beside: closing that one must show the App's page again, not leave its place blank.
+    const app = railBrowserOwner("s1", "app-1");
+    const appTab = { id: "a1", url: "https://app.example.com/home", title: "App", loading: false };
+    const withApp = (...more: DesktopWebPreviewTabList["browsers"]): DesktopWebPreviewTabList => ({ browsers: [{ owner: app, activeId: "a1", tabs: [appTab] }, ...more] });
+    const { shell, tabs } = fakeShell(withApp());
+    mirrorBrowserTabsList(tabs.list, "user-1");
+    await settle();
+    const detachApp = attachBrowserViews(tabs, app);
+    setBrowserShowing(app, true);
+    expect(shell.presented.at(-1)).toEqual([app, true]);
+    // A link out of the App: the conversation's browser opens beside and comes to the front.
+    shell.now = withApp({ owner: conversation, activeId: "m1", tabs: [{ id: "m1", url: "https://example.com/a", title: "Page 1", loading: false }] });
+    store().openUrl(conversation, "https://example.com/a");
+    await settle();
+    const detachSide = attachBrowserViews(tabs, conversation);
+    setBrowserShowing(conversation, true);
+    expect(shell.presented.at(-1)).toEqual([conversation, true]);
+    // A click back on the App's page brings its browser to the front while the side browser's panel still shows: the
+    // one presented stays the one that shows, never the App's page with nothing on screen.
+    const later = Date.now() + 1000;
+    const now = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      store().toFront(app);
+    } finally {
+      now.mockRestore();
+    }
+    expect(store().browsers[app]!.frontAt).toBe(later);
+    expect(shell.presented.at(-1)).toEqual([conversation, true]);
+    // Its last tab closed: the side browser goes, and the App's page, still mounted, shows again.
+    shell.now = withApp();
+    shell.change(shell.now);
+    setBrowserShowing(conversation, false);
+    detachSide();
+    expect(shell.presented.at(-1)).toEqual([app, true]);
+    // Opened again, then parked behind the conversation's Artifact (its panel goes, its tab stays): the App's page shows.
+    shell.now = withApp({ owner: conversation, activeId: "m1", tabs: [{ id: "m1", url: "https://example.com/a", title: "Page 1", loading: false }] });
+    store().openUrl(conversation, "https://example.com/a");
+    await settle();
+    const detachAgain = attachBrowserViews(tabs, conversation);
+    setBrowserShowing(conversation, true);
+    expect(shell.presented.at(-1)).toEqual([conversation, true]);
+    setBrowserShowing(conversation, false);
+    expect(store().browsers[conversation]).toBeDefined();
+    expect(shell.presented.at(-1)).toEqual([app, true]);
+    // Brought back to the front: the conversation's browser shows again.
+    setBrowserShowing(conversation, true);
+    expect(shell.presented.at(-1)).toEqual([conversation, true]);
+    setBrowserShowing(conversation, false);
+    detachAgain();
+    setBrowserShowing(app, false);
+    expect(shell.presented.at(-1)).toEqual([app, false]);
+    detachApp();
+    expect(shell.presented.at(-1)).toEqual([null, false]);
   });
 });
 
@@ -349,5 +408,32 @@ describe("the tab store on a shell from before the list", () => {
     setBrowserShowing(conversation, false);
     detach();
     expect(shell.presented).toEqual([]);
+  });
+
+  it("a panel that stops showing hands the screen back to the one that showed before it and is still mounted", () => {
+    const { shell, tabs } = fakeShell();
+    const { list: _list, ...old } = tabs;
+    // `conversation` has the browser; `other`'s panel shows over it a while (a second panel, its browser not in front).
+    const other = "c2";
+    const detach = attachBrowserViews(old, conversation);
+    const detachOther = attachBrowserViews(old, other);
+    store().openUrl(conversation, "https://example.com/a");
+    const tab = store().browsers[conversation]!.tabs[0]!;
+    setBrowserShowing(conversation, true);
+    expect(shownBrowserOwner()).toBe(conversation);
+    setBrowserShowing(other, true);
+    expect(shownBrowserOwner()).toBe(null);
+    expect(shell.views.at(-1)).toBe("activate:");
+    setBrowserShowing(other, false);
+    expect(shownBrowserOwner()).toBe(conversation);
+    expect(shell.views.at(-1)).toBe(`activate:${tab.id}`);
+    // The one behind stops first: the one in front stays; then it stops too, and none shows.
+    setBrowserShowing(other, true);
+    setBrowserShowing(conversation, false);
+    setBrowserShowing(other, false);
+    expect(shownBrowserOwner()).toBe(null);
+    expect(shell.views.at(-1)).toBe("activate:");
+    detachOther();
+    detach();
   });
 });

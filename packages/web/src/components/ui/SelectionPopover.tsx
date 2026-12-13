@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useId, useRef } from "react";
 import type { ChangeEvent, KeyboardEvent, ReactNode, RefObject } from "react";
 import { Check, Search } from "lucide-react";
 import { useIntl } from "react-intl";
@@ -18,11 +18,24 @@ export interface SelectionPopoverOption {
   avatar?: ReactNode;
   reserveLeadingSlot?: boolean;
   leading?: ReactNode;
+  /** The `key` of the group (in `groups`) this row is listed under. */
+  group?: string;
+}
+
+/** A heading the list groups its rows under, by kind (Channels, Direct
+ *  messages): Raft Design System › Select › Content (`SelectGroupLabel`). */
+export interface SelectionPopoverGroup {
+  key: string;
+  label: string;
 }
 
 interface SelectionPopoverBaseProps {
   title: string;
   options: SelectionPopoverOption[];
+  /** Lists the rows under these headings, in this order: a row goes under the
+   *  group its `group` names. A group with no rows (all searched away) is
+   *  left out, heading and all; rows naming no group come first. */
+  groups?: readonly SelectionPopoverGroup[];
   showClear?: boolean;
   onClear?: () => void;
   showHeader?: boolean;
@@ -57,6 +70,11 @@ type SelectionPopoverProps = SelectionPopoverPanelProps & {
   /** "trigger": exactly as wide as the trigger (a field-style picker). */
   width?: "content" | "trigger";
 };
+
+/** The list's own labels, its title and its group headings: the DS menu /
+ *  Select group label (caption, bold, ink-hint). One style for both, so a
+ *  heading reads as a sub-title of the list, never as a choice. */
+const LIST_LABEL_CLASS = "text-caption font-bold text-foreground-hint";
 
 /**
  * Shared option row for selection popovers.
@@ -171,6 +189,7 @@ function SelectionPopoverSections(props: SelectionPopoverPanelProps & {
   const {
     title,
     options,
+    groups,
     showClear = false,
     onClear,
     showHeader = true,
@@ -193,7 +212,7 @@ function SelectionPopoverSections(props: SelectionPopoverPanelProps & {
     <>
       {showHeader && (
         <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-2.5 pb-1">
-          <span className="text-caption font-bold text-foreground-hint">
+          <span className={LIST_LABEL_CLASS}>
             {title}
           </span>
           {showClear && onClear && (
@@ -229,12 +248,52 @@ function SelectionPopoverSections(props: SelectionPopoverPanelProps & {
           <div className="px-2.5 py-2 text-callout text-foreground-hint">
             {emptyLabelText}
           </div>
+        ) : groups ? (
+          <SelectionPopoverGroupedRows options={options} groups={groups} />
         ) : (
           options.map(({ key, ...option }) => (
             <SelectionPopoverOptionRow key={key} {...option} />
           ))
         )}
       </ScrollArea>
+    </>
+  );
+}
+
+/**
+ * The rows under their group headings. Each group is a `role="group"` named by
+ * its heading, so a screen reader announces "Direct messages, group" on
+ * entering it. The heading is the DS group label, inset as a row's text
+ * (`r-combobox-select__group-label`).
+ */
+function SelectionPopoverGroupedRows({
+  options,
+  groups,
+}: {
+  options: SelectionPopoverOption[];
+  groups: readonly SelectionPopoverGroup[];
+}) {
+  const idPrefix = useId();
+  const groupKeys = new Set(groups.map((group) => group.key));
+  const ungrouped = options.filter((option) => !option.group || !groupKeys.has(option.group));
+  const renderRows = (rows: SelectionPopoverOption[]) =>
+    rows.map(({ key, ...option }) => <SelectionPopoverOptionRow key={key} {...option} />);
+  return (
+    <>
+      {renderRows(ungrouped)}
+      {groups.map((group) => {
+        const rows = options.filter((option) => option.group === group.key);
+        if (rows.length === 0) return null;
+        const headingId = `${idPrefix}-${group.key}`;
+        return (
+          <div key={group.key} role="group" aria-labelledby={headingId}>
+            <div id={headingId} className={`px-2.5 pt-2 pb-1 ${LIST_LABEL_CLASS}`}>
+              {group.label}
+            </div>
+            {renderRows(rows)}
+          </div>
+        );
+      })}
     </>
   );
 }

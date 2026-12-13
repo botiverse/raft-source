@@ -1,6 +1,6 @@
 {
   "name": "@botiverse/raft",
-  "version": "1.44.0",
+  "version": "1.62.0",
   "license": "LicenseRef-Raft-License",
   "description": "Canonical Raft agent-facing CLI. Provides raft plus the legacy slock alias over the same CLI core. Invoked by daemon-spawned agent processes via injected env vars.",
   "type": "module",
@@ -45,6 +45,6 @@
     "@types/node": "^25.5.0",
     "tsdown": "^0.23.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   }
 }

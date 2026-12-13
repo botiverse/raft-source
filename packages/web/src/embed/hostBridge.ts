@@ -31,7 +31,8 @@ export type HostEventKind =
   | "session:server-deleted"
   | "session:server-left"
   | "session:server-switched"
-  | "session:token-refresh-failed";
+  | "session:token-refresh-failed"
+  | "viewport:orientation";
 
 /** Per-kind payload shapes. `never` = no payload; empty `{}` is emitted. */
 export interface HostEventPayloads {
@@ -56,12 +57,19 @@ export interface HostEventPayloads {
   "session:server-left": { serverSlug: string };
   "session:server-switched": { serverSlug: string };
   "session:token-refresh-failed": Record<string, never>;
+  /**
+   * Request native screen orientation lock/unlock on mobile phones (e.g. fullscreen
+   * Markdown table viewer). Only emitted when the host advertises `"viewport:orientation"`
+   * in `window.RaftHost.capabilities`; any value other than `"landscape"` resets to `"auto"`.
+   */
+  "viewport:orientation": { orientation: "landscape" | "auto" };
 }
 
 /** The injected global. Frozen by the platform script; do NOT mutate. */
 interface RaftHostGlobal {
   version: "raft-host-v1";
   emit: (kind: string, payload: object) => void;
+  capabilities?: readonly unknown[];
   onboarding?: unknown;
 }
 
@@ -95,6 +103,22 @@ export function hasRaftHostEventBridge(): boolean {
   // global can throw, and the caller must not learn about a host bug.
   try {
     return readGlobal() !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only when a compatible host installed `window.RaftHost` AND explicitly
+ * advertised `capability` in its frozen `capabilities` list (e.g.
+ * `"viewport:orientation"` on phone builds that handle native orientation locks;
+ * absent on older app builds, iPads, and regular browsers).
+ */
+export function hasRaftHostCapability(capability: string): boolean {
+  try {
+    const global = readGlobal();
+    if (!global || !Array.isArray(global.capabilities)) return false;
+    return global.capabilities.includes(capability);
   } catch {
     return false;
   }

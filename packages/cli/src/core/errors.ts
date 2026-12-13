@@ -1,4 +1,5 @@
 import { isRefusalCode, type RefusalCode } from "@botiverse/raft-shared/src/refusalCodes";
+import { exceptionText, outside, OutsideSentence, placesFromJournal, type OutsidePlace } from "./outsideText";
 
 // CLI-local errors use SCREAMING_SNAKE_CASE. Server-passthrough codes keep
 // their wire casing so callers can branch on the exact server contract.
@@ -268,10 +269,11 @@ export type CliTextDetailMode = "omit_restated_lines";
 export interface CliErrorOptions {
   /** Only when a program acts on it (CLI_ERROR_CODES). Absent: the error is its sentence and its next step. */
   code?: CliErrorCodeOrRefusal;
-  message: string;
+  /** A sentence built with the `outside` tag (core/outsideText.ts) when it embeds a value that is not Raft's. */
+  message: string | OutsideSentence;
   exitCode?: number;
   cause?: unknown;
-  suggestedNextAction?: string;
+  suggestedNextAction?: string | OutsideSentence;
   textDetailMode?: CliTextDetailMode;
   draftSaved?: boolean;
   effect?: CliEffect;
@@ -313,15 +315,27 @@ export class CliError extends Error {
   readonly fault_domain?: string;
   readonly effect_state?: FileWriteEffectState;
   readonly next_action?: string;
+  /**
+   * Where the outside values stand in `message` and `suggestedNextAction`
+   * (core/outsideText.ts). Both strings are raw; only the text envelope reads
+   * this, to show those values safely.
+   */
+  readonly outside?: { readonly message?: readonly OutsidePlace[]; readonly suggestedNextAction?: readonly OutsidePlace[] };
   outputMode?: "text" | "json";
 
   constructor(options: CliErrorOptions) {
-    super(options.message);
+    super(typeof options.message === "string" ? options.message : options.message.raw);
     this.name = "CliError";
     this.code = options.code;
     this.exitCode = options.exitCode ?? 1;
     this.cause = options.cause;
-    this.suggestedNextAction = options.suggestedNextAction;
+    const step = options.suggestedNextAction;
+    this.suggestedNextAction = step instanceof OutsideSentence ? step.raw : step;
+    const messagePlaces = options.message instanceof OutsideSentence ? options.message.places : [];
+    const stepPlaces = step instanceof OutsideSentence ? step.places : [];
+    if (messagePlaces.length > 0 || stepPlaces.length > 0) {
+      this.outside = { ...(messagePlaces.length > 0 ? { message: messagePlaces } : {}), ...(stepPlaces.length > 0 ? { suggestedNextAction: stepPlaces } : {}) };
+    }
     this.textDetailMode = options.textDetailMode;
     this.draftSaved = options.draftSaved;
     this.effect = options.effect;
@@ -338,7 +352,7 @@ export class CliError extends Error {
     this.retryable = options.retryable;
     this.fault_domain = options.faultDomain ?? options.layer;
     this.effect_state = options.effectState;
-    this.next_action = options.suggestedNextAction;
+    this.next_action = this.suggestedNextAction;
     this.outputMode = options.outputMode;
   }
 }
@@ -352,10 +366,9 @@ export class CliExit extends Error {
 
 export class InternalBugError extends CliError {
   constructor(cause: unknown) {
-    const message = cause instanceof Error ? cause.message : String(cause);
     super({
       code: "INTERNAL_BUG",
-      message: `Unexpected error: ${message}`,
+      message: outside`Unexpected error: ${exceptionText(cause)}`,
       cause,
     });
     this.name = "InternalBugError";
@@ -364,9 +377,9 @@ export class InternalBugError extends CliError {
 
 export function cliError(
   code: CliErrorCodeOrRefusal | undefined,
-  message: string,
+  message: string | OutsideSentence,
   options: {
-    suggestedNextAction?: string;
+    suggestedNextAction?: string | OutsideSentence;
     textDetailMode?: CliTextDetailMode;
     cause?: unknown;
     exitCode?: number;
@@ -417,6 +430,45 @@ export function cliError(
 export function toCliError(err: unknown): CliError {
   if (err instanceof CliError) return err;
   return new InternalBugError(err);
+}
+
+/**
+ * An error's sentence or next step, with the places of its outside values, for a new error that carries it whole in the
+ * same field (a copy of the error with other flags). Without this the copy would print those values raw.
+ */
+export function carriedText(err: CliError, field: "message" | "suggestedNextAction"): string | OutsideSentence | undefined {
+  const text = field === "message" ? err.message : err.suggestedNextAction;
+  const places = err.outside?.[field];
+  return text === undefined || !places || places.length === 0 ? text : new OutsideSentence(text, places);
+}
+
+/** A CliError as a continuation's journal keeps it (JSON): its code, its raw sentence and next step, and where their outside values stand. */
+export type JournaledCliError = {
+  code: string | null;
+  message: string;
+  suggestedNextAction: string | null;
+  outside?: { message?: JournaledPlace[]; suggestedNextAction?: JournaledPlace[] };
+};
+/** An OutsidePlace as plain JSON. */
+type JournaledPlace = { at: number; raw: string; shown: string };
+
+export function journalCliError(error: CliError): JournaledCliError {
+  return {
+    code: error.code ?? null,
+    message: error.message,
+    suggestedNextAction: error.suggestedNextAction ?? null,
+    ...(error.outside ? { outside: { ...(error.outside.message ? { message: error.outside.message.map((place) => ({ ...place })) } : {}), ...(error.outside.suggestedNextAction ? { suggestedNextAction: error.outside.suggestedNextAction.map((place) => ({ ...place })) } : {}) } } : {}),
+  };
+}
+
+/** The error a journal entry stands for, with its outside values shown as safely as when it was first thrown. */
+export function cliErrorFromJournal(json: JournaledCliError): CliError {
+  const code = listedCliErrorCode(json.code);
+  return new CliError({
+    ...(code ? { code } : {}),
+    message: new OutsideSentence(json.message, placesFromJournal(json.outside?.message)),
+    ...(json.suggestedNextAction ? { suggestedNextAction: new OutsideSentence(json.suggestedNextAction, placesFromJournal(json.outside?.suggestedNextAction)) } : {}),
+  });
 }
 
 /**

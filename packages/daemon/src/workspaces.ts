@@ -1,11 +1,13 @@
 import { lstatSync } from "node:fs";
-import { access, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { AGENT_STATE_DIR_NAME, agentStateDir, agentStateFile, readPlainSmallFile, writeAgentStateText } from "./agentStateFiles";
 import { RUNTIME_OUTCOME_OUTBOX_DIR_NAME } from "./runtimeOutcomeOutbox";
 import path from "node:path";
 import { looksLikeUuid, type WorkspaceDirectoryInfo } from "@botiverse/raft-shared";
 import { logger } from "./logger";
+import { removeTree } from "./removeTree";
+import { WORKER_INBOX_FILE } from "./worker/workerParentInbox";
 
 /** The daemon's own directories beside the workspaces: never listed, read or deleted as one. */
 const DAEMON_STATE_DIR_NAMES: ReadonlySet<string> = new Set([RUNTIME_OUTCOME_OUTBOX_DIR_NAME, AGENT_STATE_DIR_NAME]);
@@ -103,6 +105,13 @@ export interface WorkspaceScanOptions {
   serverId?: string | null;
   limits?: Partial<WorkspaceScanLimits>;
   /**
+   * Only these agents' workspaces (a directory is named by its agent id),
+   * walked and reported; absent: every workspace. A migration precheck names
+   * the agents it moves, so a Computer with other large workspaces answers
+   * within the server's wait (#wg-agent-migration:#41).
+   */
+  agentIds?: readonly string[];
+  /**
    * The file system call limiter to share (WorkspaceScanCache: one per
    * daemon), so calls a timed-out scan left stuck count against the next
    * scan instead of adding to them. Default: one for this scan.
@@ -145,6 +154,7 @@ function noteMtime(tally: WorkspaceTally, mtime: Date): void {
 export async function scanWorkspaceDirectories(dataDir: string, options: WorkspaceScanOptions = {}): Promise<WorkspaceDirectoryInfo[]> {
   const limits = { ...WORKSPACE_SCAN_LIMITS, ...options.limits };
   const serverId = options.serverId ?? null;
+  const only = options.agentIds ? new Set(options.agentIds.map((id) => id.toLowerCase())) : null;
   const limit = options.limiter ?? createFsCallLimiter(limits.maxConcurrentFsCalls);
   let timedOut = false;
   // Past the budget or the file cap, queued calls give up without touching the disk.
@@ -185,6 +195,24 @@ export async function scanWorkspaceDirectories(dataDir: string, options: Workspa
     }));
   };
 
+  // What the parent's Workers left for it (`.agent-state/<agent>/worker-inbox.json`)
+  // sits beside the workspace, but a move packs it into the workspace as
+  // `.raft/worker-hand-back.json` (worker/workerMovedHandBack.ts), so a move's
+  // size check counts the record here (what is packed is a part of it).
+  const countWorkerInbox = async (name: string, tally: WorkspaceTally): Promise<void> => {
+    if (stopped(tally)) return;
+    let file: string;
+    try {
+      file = path.join(agentStateDir(dataDir, name), WORKER_INBOX_FILE);
+    } catch {
+      return;
+    }
+    const info = await limit(() => (timedOut ? Promise.resolve(null) : lstat(file).catch(() => null)));
+    if (!info?.isFile()) return;
+    tally.totalSizeBytes += info.size;
+    tally.fileCount += 1;
+  };
+
   const workspaces: Array<{ name: string; dirPath: string; tally: WorkspaceTally }> = [];
   const listAndWalk = async (): Promise<void> => {
     let entries;
@@ -197,6 +225,7 @@ export async function scanWorkspaceDirectories(dataDir: string, options: Workspa
       if (timedOut) return;
       // RFC 071's outbox and the agents' daemon state live beside the workspaces; they are not ones.
       if (!entry.isDirectory() || DAEMON_STATE_DIR_NAMES.has(entry.name)) continue;
+      if (only && !only.has(entry.name.toLowerCase())) continue;
       // Another server's agent: not this server's to see, nor worth the disk.
       if (serverId !== null) {
         const owner = readWorkspaceOwnerServerId(dataDir, entry.name);
@@ -209,12 +238,13 @@ export async function scanWorkspaceDirectories(dataDir: string, options: Workspa
       });
     }
 
-    await Promise.all(workspaces.map(async ({ dirPath, tally }) => {
+    await Promise.all(workspaces.map(async ({ name, dirPath, tally }) => {
       try {
         const rootInfo = await limit(() => (timedOut ? Promise.resolve(null) : stat(dirPath)));
         if (rootInfo) {
           noteMtime(tally, rootInfo.mtime);
           await walkDirectory(dirPath, tally);
+          await countWorkerInbox(name, tally);
         }
       } catch {
         // Gone or unreadable: reported as found so far.
@@ -271,16 +301,36 @@ export class WorkspaceScanCache {
     private readonly ttlMs: number = WORKSPACE_SCAN_CACHE_TTL_MS,
   ) {}
 
-  get(serverId: string | null, options: { refresh?: boolean } = {}): Promise<WorkspaceDirectoryInfo[]> {
-    const key = serverId ?? "";
+  /**
+   * `agentIds`: only those agents' workspaces. Answered from a fresh scan of
+   * every workspace when there is one; otherwise its own scan of just those
+   * (never joined to a running scan of every workspace, which may outlast the
+   * server's wait), shared and cached by the set of agents asked.
+   */
+  get(serverId: string | null, options: { refresh?: boolean; agentIds?: readonly string[] } = {}): Promise<WorkspaceDirectoryInfo[]> {
+    const fullKey = serverId ?? "";
+    const agentIds = options.agentIds ? [...new Set(options.agentIds.map((id) => id.toLowerCase()))].sort() : null;
+    const key = agentIds ? `${fullKey}|agents:${agentIds.join(",")}` : fullKey;
     const running = this.inFlight.get(key);
     if (running) return running;
+    const fresh = (entry: { at: number } | undefined) => !options.refresh && entry !== undefined && this.now() - entry.at < this.ttlMs;
     const cached = this.entries.get(key);
-    if (!options.refresh && cached && this.now() - cached.at < this.ttlMs) return Promise.resolve(cached.directories);
+    if (fresh(cached)) return Promise.resolve(cached!.directories);
+    if (agentIds) {
+      // A full scan that ran out of time (an entry `partial`) does not answer: these agents' own scan may finish.
+      const full = this.entries.get(fullKey);
+      const wanted = new Set(agentIds);
+      const fromFull = fresh(full) ? full!.directories.filter((dir) => wanted.has(dir.directoryName.toLowerCase())) : null;
+      if (fromFull && !fromFull.some((dir) => dir.partial)) return Promise.resolve(fromFull);
+    }
     const generation = this.generation;
-    const scan = this.scan(this.dataDir, { serverId, limiter: this.limiter }).then((directories) => {
+    const scan = this.scan(this.dataDir, { serverId, limiter: this.limiter, ...(agentIds ? { agentIds } : {}) }).then((directories) => {
       // A workspace deleted while this ran must not come back from the cache.
-      if (generation === this.generation) this.entries.set(key, { at: this.now(), directories });
+      if (generation === this.generation) {
+        // Scoped answers are keyed by their agents: drop expired ones so the map stays small.
+        for (const [other, entry] of this.entries) if (other !== key && other !== fullKey && this.now() - entry.at >= this.ttlMs) this.entries.delete(other);
+        this.entries.set(key, { at: this.now(), directories });
+      }
       return directories;
     }).finally(() => {
       if (this.inFlight.get(key) === scan) this.inFlight.delete(key);
@@ -420,7 +470,8 @@ export async function deleteWorkspaceDirectory(
     return false;
   }
   try {
-    await rm(targetDir, { recursive: true, force: true });
+    // Read-only directories (a Go module cache) would otherwise fail with EACCES.
+    await removeTree(targetDir);
     logger.info(`[Workspace] Deleted directory: ${targetDir}`);
     return true;
   } catch (err) {

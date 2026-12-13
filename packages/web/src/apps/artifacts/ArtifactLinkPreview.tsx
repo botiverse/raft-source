@@ -4,8 +4,8 @@ import { PreviewCardTitle, Text } from "@botiverse/raft-ui";
 import { PreviewCardBody, PreviewCardMeta } from "@botiverse/raft-ui/wip";
 import type { ArtifactCard } from "@botiverse/raft-shared";
 
-import { ARTIFACT_KIND_BADGE, formatArtifactFacts, formatArtifactUpdated } from "./artifactFacts";
-import { useArtifactHomeText } from "./ArtifactCardParts";
+import { ARTIFACT_KIND_BADGE, formatArtifactFacts, formatArtifactUpdated, formatArtifactVersionBehind } from "./artifactFacts";
+import { excerptWithoutTitle } from "./artifactExcerptTitle";
 
 /**
  * What an Artifact link in a message's text shows inside core's link chip
@@ -24,13 +24,16 @@ export function useArtifactsAppName(): string {
 /**
  * The hover card's body, in an App item card's order: the title; the details
  * row (PreviewCardMeta, which wraps when out of room): the file type the
- * card's glyph names, the version as the card's tag says it ("v3 · latest
- * v5" when pinned to an older one), the card's own fact line
+ * card's glyph names, the version only when the link is to an older one
+ * ("v3 · latest v5", formatArtifactVersionBehind, as every Artifact's details
+ * say it: the latest says nothing, #proj-mobile:#440), the card's own fact line
  * (formatArtifactFacts, as the card under the message says it, which
- * never names the kind: F37) and where it lives, each its own segment; then
- * who updated it and when; then the card's description, or the start of its
- * text. No state Badge: an Artifact has no state, and the card's parts stay
- * neutral.
+ * never names the kind: F37), each its own segment; not where it lives, as
+ * the card under a message doesn't say it (the message around the link says
+ * why it is there; raft-design artifact-in-lists.md); then who updated it
+ * and when; then the card's description, or the start of its text without a
+ * leading title heading (excerptWithoutTitle: the title is just above). No
+ * state Badge: an Artifact has no state, and the card's parts stay neutral.
  *
  * Grey only where it is the card's own: the details and the time are
  * secondary data, so they take PreviewCardMeta's ink (the time in the mono
@@ -39,21 +42,13 @@ export function useArtifactsAppName(): string {
  */
 export function ArtifactLinkPreview({ card }: { card: ArtifactCard }) {
   const intl = useIntl();
-  const homeText = useArtifactHomeText(card.home, card.fromAnotherServer);
-  // A deleted conversation's home has an empty name: no "#" alone.
-  const home = card.home.kind === "conversation" && !card.home.conversation.name ? null : homeText;
   const segments = [
     { part: "type", text: ARTIFACT_KIND_BADGE[card.kind] },
-    {
-      part: "version",
-      text: card.pinned && card.latestVersion > card.version
-        ? intl.formatMessage({ id: "artifacts.card.versionBehind" }, { version: card.version, latest: card.latestVersion })
-        : intl.formatMessage({ id: "artifacts.card.version" }, { version: card.version }),
-    },
+    { part: "version", text: formatArtifactVersionBehind(card, intl.formatMessage) },
     { part: "facts", text: formatArtifactFacts(card.kind, card.facts, intl) },
-    { part: "home", text: home },
   ].filter((segment): segment is { part: string; text: string } => !!segment.text);
-  const description = card.description ?? (card.preview.kind === "excerpt" ? card.preview.text : null);
+  const description = card.description
+    ?? (card.preview.kind === "excerpt" ? excerptWithoutTitle(card.preview.text, card.preview.blocks, card.title)?.text.trim() || null : null);
   return (
     <PreviewCardBody>
       <PreviewCardTitle>{card.title}</PreviewCardTitle>
@@ -83,7 +78,8 @@ export function ArtifactLinkPreview({ card }: { card: ArtifactCard }) {
  * place and the Artifact's mark, and what to do. Never its title, or anything
  * else of the Artifact the viewer may not read; the address is the
  * description's own public text, left out only to keep the card to the hint.
- * Opening it shows the viewer's own "can't open" state, which says why.
+ * The step is asking whoever shared it: the viewer's own "can't open" state
+ * doesn't say why, so the hint doesn't send the reader there for a reason.
  */
 export function ArtifactUnavailableLinkPreview() {
   const { formatMessage } = useIntl();

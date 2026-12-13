@@ -13,7 +13,7 @@ import type {
   RuntimeModelConfig,
   RuntimeModelInfo,
 } from "./index";
-import { isCodexAccess, type CodexAccess } from "./runtimeConfigPrimitives";
+import { isBottegaContext, isCodexAccess, type CodexAccess } from "./runtimeConfigPrimitives";
 
 interface RuntimeConfigLegacyHydrationDeps {
   runtimeConfigVersion: RuntimeConfig["version"];
@@ -37,6 +37,7 @@ interface RuntimeConfigLegacyHydrationDeps {
     command?: string | null;
     loadLocalPlugins?: boolean;
     codexAccess?: CodexAccess;
+    context?: number;
   }): RuntimeConfig;
 }
 
@@ -134,9 +135,10 @@ function parseProviderConfig(
   legacyApiUrl?: string,
   legacyApiKey?: string,
 ): BuiltInRuntimeProviderConfig | ClaudeRuntimeProviderConfig | PiRuntimeProviderConfig | undefined {
-  if (runtime === "builtin") {
+  if (runtime === "builtin" || runtime === "bottega") {
     if (
-      value
+      runtime === "builtin"
+      && value
       && isPlainRecord(value)
       && value.kind === "connection"
       && typeof value.connectionId === "string"
@@ -150,7 +152,7 @@ function parseProviderConfig(
     if (
       value
       && isPlainRecord(value)
-      && (value.kind === "preset" || value.kind === "managed")
+      && (value.kind === "preset" || (runtime === "builtin" && value.kind === "managed"))
       && providerId
       && typeof value.apiKey === "string"
       && value.apiKey.trim()
@@ -233,7 +235,7 @@ function parseModelConfig(
 ): RuntimeModelConfig {
   if (!isPlainRecord(value)) return modelConfigFromLegacy(runtimeModels, runtime, fallback);
   if (value.kind === "custom" && typeof value.name === "string" && value.name.trim()) {
-    return { kind: "custom", name: value.name.trim(), ...(runtime === "builtin" ? storedCustomModelLimits(value) : {}) };
+    return { kind: "custom", name: value.name.trim(), ...(runtime === "builtin" || runtime === "bottega" ? storedCustomModelLimits(value) : {}) };
   }
   if (usesLegacyClaudeCustomProvider && runtime === "claude" && legacyCustomModel?.trim()) {
     return { kind: "custom", name: legacyCustomModel.trim() };
@@ -388,6 +390,9 @@ export function hydrateLegacyRuntimeConfigWithTrace(
     // Computer whose strict parse already refused it; the Server never stores one.
     ...(runtime === "codex" && isCodexAccess(storedConfig?.codexAccess)
       ? { codexAccess: storedConfig.codexAccess } : {}),
+    // An unreadable stored context size launches at bottega's own default.
+    ...(runtime === "bottega" && isBottegaContext(storedConfig?.context)
+      ? { context: storedConfig.context } : {}),
   });
   return {
     config,

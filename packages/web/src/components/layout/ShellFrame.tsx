@@ -162,8 +162,7 @@ export function ShellFrame({
               area absolutely inside it, sliding it left over the sidebar when
               collapsed; it is always rendered so toggling never remounts the
               routes. */}
-          {/* data-otter-dock: an edge the assistant's otter can be dragged to (assistantOtterDock.ts). */}
-          <div className={`relative min-h-0 min-w-0 flex-1 ${mainHidden ? "hidden" : "flex"}`} data-otter-dock="main">
+          <div className={`relative min-h-0 min-w-0 flex-1 ${mainHidden ? "hidden" : "flex"}`}>
             <AppShellMainSlot
               overlay
               className={`relative ${mainHidden ? "hidden" : "flex"}`}

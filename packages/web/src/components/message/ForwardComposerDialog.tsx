@@ -17,21 +17,25 @@ import type { ForwardedBundleMetadata } from "./ForwardedBundleCard";
 import { openComposerAttachment } from "./openComposerAttachment";
 import { forwardToast } from "./forwardToast";
 import ForwardComposerTargetList from "./ForwardComposerTargetList";
-import { channelLabel } from "../pickers/ChannelPicker";
+import { dmChannelLabel, isAgentDm, useChannelDestinationLabel } from "../pickers/channelDestinationLabel";
 import ForwardComposerMobile from "./ForwardComposerMobile";
 import ForwardComposerWarnings, { ForwardSkippedNotice } from "./ForwardComposerWarnings";
 import ForwardComposerDesktop from "./ForwardComposerDesktop";
 import { useForwardConversationTargets } from "./useForwardConversationTargets";
+import { ForwardKindFilter } from "./ForwardKindFilter";
+import { FORWARD_KINDS } from "./forwardKinds";
+import type { ForwardKind } from "./forwardKinds";
 import { forwardDeliveryLabel, forwardDeliveryOpener } from "./forwardViewInChat";
+import { useAgentLoungeEnabled } from "../agent/agentLounge";
 export { canForwardToTarget, getForwardTargets } from "./forwardComposerModel";
 export type { ForwardDelivery } from "./forwardComposerModel";
 import {
   MAX_FORWARD_DESTINATIONS,
   MAX_FORWARD_MESSAGES,
+  canForwardToLounge,
   canForwardToTarget,
   composerError,
   composerLabelVisibility,
-  composerSourceLabel,
   fallbackDestination,
   forwardRequestFailureMessage,
   getForwardTargets,
@@ -53,6 +57,7 @@ import type {
   MobileForwardStep,
   SelectedDestination,
 } from "./forwardComposerModel";
+import { channelDisplayName, useChannelDisplayName } from "../agent/channelDisplayName";
 
 /** The Forward dialog's chosen destinations, kept by its host so the source can read them. */
 export interface ForwardDestinations {
@@ -84,6 +89,9 @@ export function useForwardDestinations(): ForwardDestinations {
 const NO_ACTIVITY: Record<string, string | null> = {};
 
 /** Forwarding messages: the selected messages as one bundle, through POST /messages/forward. */
+
+const NO_LOUNGES: Channel[] = [];
+const FORWARD_KINDS_NO_LOUNGE = FORWARD_KINDS.filter((kind) => kind !== "lounge");
 export default function ForwardComposerDialog({
   sourceMessages,
   sourceChannel,
@@ -134,7 +142,8 @@ function useMessageForwardSource({
   const { formatMessage } = useIntl();
   /** One request id for the attempt until every destination has it (a retry is the same forward). */
   const forwardRequestIdRef = useRef<string | null>(null);
-  const sourceLabelText = sourceLabel ?? channelLabel(sourceChannel);
+  const sourceLabelText = sourceLabel
+    ?? (sourceChannel.type === "dm" ? dmChannelLabel(sourceChannel) : channelDisplayName(sourceChannel, { formatMessage }).label);
   const orderedSourceMessages = useMemo(
     () => orderForwardSourceMessages(sourceMessages, sourceChannel),
     [sourceMessages, sourceChannel],
@@ -164,7 +173,7 @@ function useMessageForwardSource({
       sourceTargetSnapshot: {
         id: sourceChannel.id,
         type: sourceChannel.type,
-        label: composerSourceLabel(sourceChannel, sourceLabelText, sourceLabel != null),
+        label: sourceLabelText,
         labelVisibility: composerLabelVisibility(sourceChannel),
       },
       contentSnapshot: message.content,
@@ -182,7 +191,7 @@ function useMessageForwardSource({
       attachmentPolicy: "projected",
       provenanceState: "available",
     })),
-  }), [orderedSourceMessages, sourceChannel, sourceLabel, sourceLabelText, sourceParentChannelId]);
+  }), [orderedSourceMessages, sourceChannel, sourceLabelText, sourceParentChannelId]);
 
   const renderPreview = useCallback((place: ForwardPreviewPlace, openDetail: () => boolean) => (
     <ForwardedBundleCard
@@ -273,6 +282,8 @@ export function ForwardComposer({
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");
+  // The filter by kind of destination: none chosen shows every kind; it lives as long as the dialog.
+  const [kinds, setKinds] = useState<ForwardKind[]>([]);
   const { selectedDestinations, setSelectedDestinations } = destinations;
   const [sending, setSending] = useState(false);
   const [joinAction, setJoinAction] = useState<{ signature: string; status: JoinActionStatus }>({
@@ -286,12 +297,27 @@ export function ForwardComposer({
   const currentServerId = useServerStore((state) => state.current?.id) ?? "current";
   const channels = useChannelStore((state) => state.channels);
   const dmChannels = useChannelStore((state) => state.dmChannels);
+  const loungeChannels = useChannelStore((state) => state.loungeChannels);
+  const loungesOn = useAgentLoungeEnabled();
+  const destinationLabel = useChannelDestinationLabel();
+  const nameChannel = useChannelDisplayName();
+  // The toast names a channel by nameChannel (a Lounge by its title) and, while Lounges are on, an agent's private chat as the rows do.
+  const namedDestination = useCallback(
+    (channel: Channel) => (loungesOn && isAgentDm(channel) ? destinationLabel(channel) : null),
+    [destinationLabel, loungesOn],
+  );
   const channelLocalMembership = useChannelStore((state) => state.channelLocalMembership);
   const isMobile = useMediaQuery("(max-width: 767px)");
   const nav = useAppNavigate();
   const { formatMessage } = useIntl();
   const channelTargets = useMemo(() => channels.filter(canForwardToTarget), [channels]);
   const dmTargets = useMemo(() => dmChannels.filter(canForwardToTarget), [dmChannels]);
+  // An agent's Lounge is a destination of its own while Lounges are on: a
+  // row beside the agent's private chat (design/patterns/lists.md#an-agents-two-conversations).
+  const loungeTargets = useMemo(
+    () => loungesOn ? loungeChannels.filter(canForwardToLounge) : NO_LOUNGES,
+    [loungeChannels, loungesOn],
+  );
   const lowerQuery = query.trim().toLowerCase();
   const isSearchMode = lowerQuery.length > 0;
   const ownSearch = useForwardSearch();
@@ -348,6 +374,9 @@ export function ForwardComposer({
     : "idle";
   const joinInFlight = joinActionStatus === "joining";
   const scopeNode = scope?.({ busy: sending || joinInFlight });
+  const kindOptions = loungesOn ? FORWARD_KINDS : FORWARD_KINDS_NO_LOUNGE;
+  const filterNode = useMemo(() => <ForwardKindFilter kinds={kindOptions} value={kinds} onChange={setKinds} />, [kindOptions, kinds]);
+  const clearKinds = useCallback(() => setKinds([]), []);
   const joinReady = joinTargets.length === 0;
   const joinTargetSummary = joinTargets.length > 1
     ? formatMessage(
@@ -367,8 +396,8 @@ export function ForwardComposer({
   }, [draftKey, onClose]);
 
   const filteredTargets = useMemo(() => {
-    return getForwardTargets(channelTargets, dmTargets, lowerQuery, channelActivity);
-  }, [channelTargets, dmTargets, lowerQuery, channelActivity]);
+    return getForwardTargets([...channelTargets, ...loungeTargets], dmTargets, lowerQuery, channelActivity);
+  }, [channelTargets, loungeTargets, dmTargets, lowerQuery, channelActivity]);
 
   const hasSelection = selectedEntries.length > 0;
   const submitDisabledReason = !hasSelection
@@ -626,7 +655,7 @@ export function ForwardComposer({
           const open = elsewhere ? null : forwardDeliveryOpener(nav, delivery);
           forwardToast.success(formatMessage(
             { id: "message.forwardComposer.forwardedToTarget" },
-            { target: forwardDeliveryLabel(delivery) },
+            { target: forwardDeliveryLabel(delivery, nameChannel, namedDestination) },
           ), open ? {
             // DS Toast: the action is underlined text, no glyph.
             action: { label: formatMessage({ id: "message.forwardComposer.viewInChat" }), onClick: open },
@@ -656,7 +685,7 @@ export function ForwardComposer({
     } finally {
       setSending(false);
     }
-  }, [sending, hasSelection, joinReady, source, selectedEntries, selectedDestinations, resolveDestination, setSelectedDestinations, formatMessage, destinationChannel, selectionByKey, nav, closeComposer]);
+  }, [sending, hasSelection, joinReady, source, selectedEntries, selectedDestinations, resolveDestination, setSelectedDestinations, formatMessage, destinationChannel, selectionByKey, nav, closeComposer, nameChannel, namedDestination]);
 
   const targetResults = (
     <ForwardComposerTargetList
@@ -670,6 +699,9 @@ export function ForwardComposer({
       filteredTargets={filteredTargets}
       channelTargets={channelTargets}
       dmTargets={dmTargets}
+      loungeTargets={loungeTargets}
+      kinds={kinds}
+      clearKinds={clearKinds}
       channelLocalMembership={channelLocalMembership}
       selectedDestinations={selectedDestinations}
       joinInFlight={joinInFlight}
@@ -722,6 +754,7 @@ export function ForwardComposer({
         openMobileDetail={openMobileDetail}
         sendForwardNote={sendForwardNote}
         scope={scopeNode}
+        filter={filterNode}
         hasConversationGroup={conversationTargets.length > 0}
         onClose={closeComposer}
       />,
@@ -749,6 +782,7 @@ export function ForwardComposer({
       submitDisabledReason={submitDisabledReason}
       sendForwardNote={sendForwardNote}
       scope={scopeNode}
+      filter={filterNode}
     />
   );
 }

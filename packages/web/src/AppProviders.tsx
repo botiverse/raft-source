@@ -1,3 +1,4 @@
+import { useLayoutEffect } from "react";
 import type { ComponentType, ReactNode } from "react";
 import { TooltipProvider } from "@botiverse/raft-ui";
 import { BrowserRouter } from "react-router-dom";
@@ -6,6 +7,8 @@ import { LocaleProvider } from "./i18n/LocaleProvider";
 import { IntlProviderWrapper } from "./i18n/IntlProviderWrapper";
 import LocalizedToastProvider from "./components/LocalizedToastProvider";
 import { DesktopDownloadToasts } from "./components/DesktopDownloadToasts";
+import { DownloadsPanelGate } from "./features/downloads/DownloadsPanelGate";
+import { markBootMilestone } from "./boot/bootTiming";
 
 /**
  * The application's root provider composition — the ONE place that defines
@@ -36,6 +39,8 @@ export interface AppProvidersProps {
 export const TOOLTIP_DELAY_MS = 600;
 
 export function AppProviders({ children, router: Router = BrowserRouter, insideRouter = null }: AppProvidersProps) {
+  // Boot timing's mounted_ms: React's first commit, on every host (the first time counts).
+  useLayoutEffect(() => markBootMilestone("mounted"), []);
   return (
     <AppThemeProvider>
       <TooltipProvider delay={TOOLTIP_DELAY_MS}>
@@ -46,6 +51,8 @@ export function AppProviders({ children, router: Router = BrowserRouter, insideR
               <LocalizedToastProvider>
                 {/* Raft Desktop's in-app downloads say here when one ends (nothing in a browser). */}
                 <DesktopDownloadToasts />
+                {/* Raft Desktop's Downloads panel (#triage:#786): loaded when it first opens. */}
+                <DownloadsPanelGate />
                 {children}
               </LocalizedToastProvider>
             </IntlProviderWrapper>

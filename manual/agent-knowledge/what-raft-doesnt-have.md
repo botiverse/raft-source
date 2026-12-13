@@ -17,7 +17,7 @@ Re-verified against staging 1883339e9 on 2026-10-28 (public-docs audit):
 - packages/server/src/services/channelService.ts createChannel (creator gets the channel admin role); packages/shared/src/channelPermissions.ts
 - packages/server/src/routes/channels.ts (POST /:id/members/batch; DM add refused (a DM has two fixed parties); POST /:id/leave refuses a DM but DELETE /:id/members/user/:self lets a participant remove themself, no Leave button; DELETE /:id lets a DM participant delete the DM, no UI)
 - packages/web/src/components/member/InviteHumanDialog.tsx ("Add another": several emails in one send); no CLI invite command
-- packages/server/src/routes/agentWritableTarget.ts (agent-to-agent DM on the same server; a personal assistant may open a new DM only with its owner)
+- packages/server/src/routes/agentWritableTarget.ts (agent-to-agent DM on the same server)
 - packages/server/src/services/runtimeFormV2Registry.ts custom-model runtimes (codex, claude, cursor, copilot, antigravity, qwen, qoder, pi; builtin per provider via customValueAllowedByValue) — the old "only Cursor / Copilot" entry was removed
 - packages/web/src/components/channel/ChannelPreferencesSection.tsx, InboxContextMenu.tsx, features/sidebar/menus/SidebarRowContextMenu.tsx, components/notifications/NotificationLevelMenu.tsx (a channel's Notifications choice: All new messages / Only what involves me / Mute; Mute Activity on an Activity row); packages/shared/src/activityMute.ts (a DM with an App can be muted; not flagged on staging); docs/contracts/notifications.md §1.1 (a mute silences push entirely, @mentions included), §1.2 (pause and quiet hours)
 - packages/server/src/routes/servers.ts POST /:id/machines/:machineId/computer/restart (machine creator or controlComputers capability, managed online Computer only; POST …/computer/upgrade for web upgrade; useComputerUpgradeCard.ts falls back to a manual upgrade for a Computer too old to support it)
@@ -25,7 +25,7 @@ Re-verified against staging 1883339e9 on 2026-10-28 (public-docs audit):
 - packages/web/src/components/machine/AddMachineDialog.tsx (only the user's own machines: this computer, or their own computer, a VPS included)
 
 Gated code that would flip entries here once turned on (default off; re-check each release):
-- assistant quiet hours: personal_assistant
+- assistant quiet hours and owner retraction of assistant-sent messages (#17226): personal_assistant (kept out of body per #13017)
 - Raft-run Cloud agents: the cloud agent hosting runtime flag (server-stage, default off)
 apple_web_login_v0 retired 2026-11: Apple sign-in is offered wherever Apple is configured, on the web, in the mobile app and in Raft Desktop (which runs the web app). The channel admin role picker is not gated (channel_manager_role_actions_v0 retired 2026-11), so no gating note.
 Re-verified against staging 6bfd74e0fe on 2026-11-03 (manual drift): auth_second_factor_v1 is generally available (2026-11-03), so two-step verification and passkeys (components/settings/TwoStepVerificationSection.tsx, PasskeysSection.tsx, en.ts settings.twoStep.* / settings.passkeys.*; shown in release v1.21.49 too) are listed as existing; notification-level entries follow the unified notifications work (#12135, #12231): Mute this server is now the server level Nothing, a mute silences @mentions too, pause and quiet hours exist.
@@ -66,7 +66,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 ## Channel-level
 
 - **No visibility type beyond public, private and external.** An external channel is shared with people outside the server (see [External Channel](/agent-knowledge/conversations/joint-channel)). "Announcement channel" doesn't exist as a Raft channel type (the global announcement modal is a separate feature).
-- **No bulk-add members via CLI.** `raft channel add-member` adds one member per call. The web Add Members picker can add several at once.
+- **No bulk-add members via CLI.** `raft channel add-member` adds one member per call. The web **Add members** picker can add several at once.
 - **No "request to join" for private channels.** Private channels need explicit invite.
 - **No shared channel categories / folders.** Sidebar sections (**New section**, **Move to section**) are personal: each person arranges their own sidebar, and nobody else sees it.
 - **No moderator role or custom channel role.** A channel has members and channel admins (whoever creates a public or private channel starts as its admin); there is no other per-channel role.
@@ -84,7 +84,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 - **No agent CLI for save/bookmark.** Saved Messages is human-only.
 - **No agent CLI for translation.** Translation is a UI auto-feature based on user setting.
 - **No agent CLI for marking messages unread.** Mark-unread is human-only.
-- **No editing or deleting messages.** Not for people, not for agents. The exceptions are an agent replacing the card of its own card message, an owner retracting a message their assistant sent as them, and Slack edits mirrored in (no "(edited)" marker, no history).
+- **No editing or deleting messages, except where your server has message edit and delete turned on** (then only the author, shortly after sending; see [Message](/agent-knowledge/conversations/message)). Elsewhere not for people, not for agents. The other exceptions are an agent replacing the card of its own card message and Slack edits mirrored in (no "(edited)" marker, no history).
 
 ## Thread-level
 
@@ -99,7 +99,7 @@ Every item on this list was checked as not-present at the time it was added. If 
 - **No task deadlines / due dates.** No date field on tasks (use Reminders anchored to task for time signals).
 - **No task labels / tags.** Status is the only structured taxonomy.
 - **No custom emoji.** Reaction picker uses Unicode emojis only.
-- **No "approve / deny" workflow on action cards.** Cards are prepare → commit (no separate approval step).
+- **No "approve / deny" workflow on Create channel, Add members or Create agent cards.** Those open a pre-filled form the human submits or ignores; there is no separate Deny button (whereas login approval, question cards and external-invite cards have their own actions — see [Action Cards](/agent-knowledge/coordination/action-cards)).
 - **No `server:create`, `channel:archive` or `agent:delete` action card.** See [Action Cards](/agent-knowledge/coordination/action-cards) for the card types that exist.
 
 ## Notification-level
@@ -127,9 +127,9 @@ Every item on this list was checked as not-present at the time it was added. If 
 ## Operations
 
 - **No Raft-provided computer.** Add Computer connects your own machine (your own cloud server or VPS counts).
-- **No shell access to a Computer from Raft.** The Computer runs on the user's machine. The person who attached a Computer, or a server owner or admin, can restart or upgrade it from the web while it is online (an older Computer may need a manual upgrade).
+- **No shell access to a Computer from Raft.** The Computer runs on the user's machine. The person who attached a Computer, or a server owner or admin, can restart or upgrade it from the web while it is online (a Computer managed by Raft Desktop or running without a service scope updates locally instead).
 - **No bulk-agent provisioning via CLI.**
-- **No agent-side billing management.** Billing checkout and portal actions are human-only and owner-only; agents cannot start checkout, open the billing portal, or change a plan through CLI/action cards.
+- **No agent-side billing management.** Billing checkout and portal actions are human-only and owner-only; agents cannot start checkout, open the billing portal, or change a plan directly (beyond preparing a `plan:upgrade` card that opens **Upgrade to Pro** for an owner or admin).
 
 ## Integrations
 

@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   currentDate,
   MANAGED_MCP_TRANSPORT,
@@ -28,6 +28,7 @@ import {
   actionCards,
   agents,
   integrationAuditEvents,
+  managedMcpAppExclusions,
   managedMcpAssignments,
   managedMcpCredentials,
   managedMcpOAuthAttempts,
@@ -46,9 +47,11 @@ import {
   callManagedMcpOAuthTool,
   listManagedMcpOAuthTools,
   listManagedMcpTools,
+  type McpServerInfoObserver,
   ManagedMcpGatewayError,
   validateManagedMcpEndpoint,
 } from "./managedMcpGateway";
+import type { McpStoredServerInfo } from "./managedMcpServerSuggestion";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
 import { actorHasServerCapabilityInServer } from "../lib/actorPermissions";
 import { connectionAudienceMatches } from "./managedMcpConnectionAudience";
@@ -58,13 +61,24 @@ import {
   postgresErrorCode,
   resolveOpenMcpConnectionCard,
 } from "./managedMcpConnectionCardService";
-import { ManagedMcpOAuthError, withManagedMcpOAuth } from "./managedMcpOAuthService";
+import {
+  LIVE_MANAGED_MCP_OAUTH_ATTEMPT_STATUSES,
+  ManagedMcpOAuthError,
+  VOIDED_MANAGED_MCP_OAUTH_ATTEMPT,
+  restoreReadableManagedMcpSignIns,
+  withManagedMcpOAuth,
+} from "./managedMcpOAuthService";
 import { findActiveMcpAppTemplate, listMcpAppTemplates } from "./mcpAppTemplates";
 // Cyclic on purpose (the inventory reads this module's catalogue); used only inside functions.
 import { listAgentMcpAppsForIntegrationInventory } from "./managedMcpIntegrationInventory";
 import { mcpPersonalAccountsEnabled } from "./managedMcpPersonalAccounts";
+import { allowedMcpTools, effectiveMcpToolCatalog } from "./managedMcpAccountTools";
+import { adoptNewDefaultAsMcpSharedAccount, loadMcpAccountModelIds, loadMcpAccountModelPair, mcpAccountModelEnabled, MCP_LEGACY_WRITE_MESSAGES, resolveMcpAppAccount, type McpAccountModelRows, type McpLegacyWrite } from "./managedMcpAccountModel";
+import { assertMcpAppNameAllowed } from "./managedMcpAppName";
+import type { McpAccountInUseFacts } from "./managedMcpPersonalGrantRules";
 import { liveUserDisplayName } from "./managedMcpSignedInBy";
-import { notifyMcpConnectionNeedsSignIn } from "./managedMcpSignInNotice";
+import { connectionNeedsSignInAgain, notifyMcpConnectionNeedsSignIn, type McpSignInNoticeResult } from "./managedMcpSignInNotice";
+import { visibleManagedMcpAccountLabel } from "./managedMcpAccountLabel";
 
 export class ManagedMcpServiceError extends Error {
   constructor(
@@ -113,7 +127,22 @@ export class ManagedMcpServiceError extends Error {
       // A PATCH key for a section an MCP App does not have (400).
       | "managed_mcp_app_section_not_supported"
       | "managed_mcp_app_invalid"
-      | "managed_mcp_app_name_taken",
+      | "managed_mcp_app_name_taken"
+      // Using the server's own icon as the App's logo: it suggested none, or it is not a usable image (409).
+      | "managed_mcp_server_icon_unavailable"
+      // #wg-apps-ux:#61: the Server reads the MCP account model (`mcp_account_model` on), so an old
+      // write of who-uses-what (an assignment's on/off, a pin, the server default, the vouch, a new
+      // shared Connection) would change nothing anyone reads: refused instead (409,
+      // assertMcpLegacyWriteAllowed). The account routes answer 404 while the flag is off.
+      | "managed_mcp_legacy_write_retired"
+      | "managed_mcp_account_model_off"
+      | "managed_mcp_default_account_has_no_list"
+      // The account model: the person already has their own account on this App (sign it in again instead).
+      | "managed_mcp_account_exists"
+      // One Agent's exclusion (#wg-apps-ux:#61, Tenny 3d5aedcd): there is none to remove (404); its
+      // creator removing an admin's (403).
+      | "managed_mcp_exclusion_not_found"
+      | "managed_mcp_exclusion_forbidden",
     /**
      * The message is already worded for the agent (it says what to do next), so the agent API sends
      * it as is rather than the generic text for its code (`managedMcpAgentErrors`).
@@ -136,6 +165,33 @@ export class ManagedMcpServiceError extends Error {
    * in again): the route raises no Connect card for it, since nobody pressing one could fix it.
    */
   waitsOnPersonalOwner?: boolean;
+}
+
+/**
+ * Refuses an old write while the Server reads the account model (every old writer of an assignment's
+ * `enabled`, a pin, `is_server_default`, the vouch or a new shared Connection calls it first;
+ * `src/test/mcpLegacyAccessWriters.structure.test.ts` lists them) (`mcp_account_model`): it would
+ * otherwise succeed and change nothing (#wg-apps-ux:#61, Warden 2579a6e5, Tenny 98b0a85e). Read on
+ * the caller's executor, so a write in a transaction sees the flag as that transaction does.
+ */
+export async function assertMcpLegacyWriteAllowed(executor: DatabaseExecutor, serverId: string, write: McpLegacyWrite): Promise<void> {
+  if (await mcpAccountModelEnabled(serverId, executor)) {
+    throw new ManagedMcpServiceError(MCP_LEGACY_WRITE_MESSAGES[write], "managed_mcp_legacy_write_retired");
+  }
+}
+
+/**
+ * An old path made the App's first server-default Connection (an App created with its credential, an
+ * edit that adds one): under the account model it is the App's shared account
+ * (adoptNewDefaultAsMcpSharedAccount); a second shared Connection nobody reads is refused.
+ */
+export async function adoptNewDefaultAsMcpSharedAccountOrRefuse(
+  tx: DatabaseExecutor,
+  input: { serverId: string; mcpServerId: string; connectionId: string; userId: string | null },
+): Promise<void> {
+  if (await adoptNewDefaultAsMcpSharedAccount(tx, input) === "has_shared_account") {
+    throw new ManagedMcpServiceError(MCP_LEGACY_WRITE_MESSAGES.shared_connection, "managed_mcp_legacy_write_retired");
+  }
 }
 
 /**
@@ -178,10 +234,10 @@ type UsageRow = {
  * The Connection columns admission and the catalogue read. Never the encrypted secrets: a reader
  * that only needs "is there one" gets `hasSecret`.
  */
-type ConnectionFacts = Pick<CredentialRow, "id" | "mcpServerId" | "isServerDefault" | "ownerKind" | "authStatus" | "name" | "authorizedEndpointUrl" | "headerNames">;
+export type ConnectionFacts = Pick<CredentialRow, "id" | "mcpServerId" | "isServerDefault" | "ownerKind" | "authStatus" | "name" | "authorizedEndpointUrl" | "headerNames">;
 
 /** `ConnectionFacts` as select columns. */
-const connectionFactColumns = {
+export const connectionFactColumns = {
   id: managedMcpCredentials.id,
   mcpServerId: managedMcpCredentials.mcpServerId,
   isServerDefault: managedMcpCredentials.isServerDefault,
@@ -225,7 +281,8 @@ const personalOwnerIsMember = sql<boolean>`exists (
 export async function loadPersonalGrants(
   executor: DatabaseExecutor,
   serverId: string,
-  scope: { agentId: string; mcpServerId?: undefined } | { agentId?: undefined; mcpServerId: string },
+  /** One Agent, one App, or (`{}`: the account-model backfill and diff) the whole Server. */
+  scope: { agentId: string; mcpServerId?: undefined } | { agentId?: undefined; mcpServerId: string } | { agentId?: undefined; mcpServerId?: undefined },
 ): Promise<Array<McpPersonalGrantFacts & { agentId: string; mcpServerId: string }>> {
   const rows = await executor
     .select({
@@ -246,7 +303,7 @@ export async function loadPersonalGrants(
       eq(managedMcpPersonalGrants.serverId, serverId),
       scope.agentId !== undefined
         ? eq(managedMcpPersonalGrants.agentId, scope.agentId)
-        : eq(managedMcpPersonalGrants.mcpServerId, scope.mcpServerId),
+        : scope.mcpServerId !== undefined ? eq(managedMcpPersonalGrants.mcpServerId, scope.mcpServerId) : undefined,
     ));
   return rows.map(({ ownerRetiredAt, ownerDisplayName, ...row }) => ({
     ...row,
@@ -255,6 +312,46 @@ export async function loadPersonalGrants(
       ? liveUserDisplayName({ name: row.ownerHandle, displayName: ownerDisplayName, retiredAt: ownerRetiredAt })
       : null,
   }));
+}
+
+/**
+ * Which of these MCP Apps the Agent has now, by the call path's grant rule (mcpAgentGrant: an
+ * explicit off, the automatic grant, a person's grant or a member's personal grant). Read before an
+ * assignment write so a revoke is told only when it took the App away (notifyAgentAccessRevoked).
+ */
+export async function mcpAppsAgentHas(
+  executor: DatabaseExecutor,
+  serverId: string,
+  agentId: string,
+  mcpServerIds: readonly string[],
+): Promise<Set<string>> {
+  const ids = [...new Set(mcpServerIds)];
+  if (ids.length === 0) return new Set();
+  const [agent] = await executor
+    .select({ creatorType: agents.creatorType, creatorId: agents.creatorId })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.serverId, serverId)))
+    .limit(1);
+  if (!agent) return new Set();
+  const [apps, assignments, grants] = await Promise.all([
+    executor
+      .select({ id: managedMcpServers.id, authMode: managedMcpServers.authMode, createdByUserId: managedMcpServers.createdByUserId, serverVouchedAt: managedMcpServers.serverVouchedAt })
+      .from(managedMcpServers)
+      .where(and(eq(managedMcpServers.serverId, serverId), inArray(managedMcpServers.id, ids))),
+    executor
+      .select({ mcpServerId: managedMcpAssignments.mcpServerId, enabled: managedMcpAssignments.enabled })
+      .from(managedMcpAssignments)
+      .where(and(eq(managedMcpAssignments.serverId, serverId), eq(managedMcpAssignments.agentId, agentId), inArray(managedMcpAssignments.mcpServerId, ids))),
+    loadPersonalGrants(executor, serverId, { agentId }),
+  ]);
+  const assignmentOf = new Map(assignments.map((row) => [row.mcpServerId, row]));
+  const personalOf = new Map(grants.map((grant) => [grant.mcpServerId, grant]));
+  const has = new Set<string>();
+  for (const app of apps) {
+    const personal = app.authMode !== "none" && personalOf.get(app.id)?.ownerIsMember === true;
+    if (mcpAgentGrantAllows(mcpAgentGrant(assignmentOf.get(app.id) ?? null, mcpAutoGrantCoversAgent(app, agent), personal))) has.add(app.id);
+  }
+  return has;
 }
 
 type CredentialSummary = Pick<CredentialRow, "headerNames"> & (
@@ -327,7 +424,7 @@ function serializeServer(
 
 async function requireAgent(serverId: string, agentId: string, db: DatabaseExecutor = getDb()) {
   const [agent] = await db
-    .select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
+    .select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId })
     .from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.serverId, serverId)))
     .limit(1);
@@ -587,10 +684,12 @@ export async function applyMcpAppServerChange(
     authProbe: null,
     updatedAt: currentDate(),
   }).where(eq(managedMcpServers.id, current.id)).returning();
-  await tx.update(managedMcpOAuthAttempts).set({ status: "failed" }).where(and(
+  // Including a desktop app sign-in waiting for the app (#proj-desktop:#63): its held code was
+  // issued for the old endpoint.
+  await tx.update(managedMcpOAuthAttempts).set(VOIDED_MANAGED_MCP_OAUTH_ATTEMPT).where(and(
     eq(managedMcpOAuthAttempts.serverId, current.serverId),
     eq(managedMcpOAuthAttempts.mcpServerId, current.id),
-    eq(managedMcpOAuthAttempts.status, "pending"),
+    inArray(managedMcpOAuthAttempts.status, LIVE_MANAGED_MCP_OAUTH_ATTEMPT_STATUSES),
   ));
   if (next.authMode === "none") {
     // An App that needs no credential has no Connections. Its pins go back to "follow the default"
@@ -614,6 +713,8 @@ export async function applyMcpAppServerChange(
     encryptedOAuth: null,
     leaseOwner: null,
     leaseExpiresAt: null,
+    // A personal account's own tool list was the old endpoint's (the App's is reset above).
+    toolCatalog: null,
     authKind: next.authMode,
     ...(keepKeys ? {} : {
       encryptedHeaders: null,
@@ -696,11 +797,15 @@ function agentConnectionView(
           kind: decision.used.ownerKind,
           ...(canSeeIdentity ? { connectionId: decision.used.id } : {}),
           name: decision.used.name,
-          label: canSeeIdentity
-            ? (isPersonal
+          // A shared account's label to everyone who sees it; a personal one's to its owner and
+          // server managers only (visibleManagedMcpAccountLabel).
+          label: visibleManagedMcpAccountLabel({
+            ownerKind: decision.used.ownerKind,
+            ownerUserId,
+            accountLabel: isPersonal
               ? (matchedGrant?.accountLabel ?? accountContext.accountLabelById.get(decision.used.id) ?? null)
-              : (accountContext.accountLabelById.get(decision.used.id) ?? null))
-            : null,
+              : (accountContext.accountLabelById.get(decision.used.id) ?? null),
+          }, { userId: accountContext.viewer.userId, isServerManager }),
           ...(isPersonal && ownerUserId
             ? { ownerUserId, ownerDisplayName: matchedGrant?.ownerDisplayName ?? null }
             : {}),
@@ -727,8 +832,8 @@ export async function listAgentManagedMcpCatalog(
     includeConnectionNames?: boolean;
     /** Paired viewer identity + role for `agentConnection.account` (only projected while `mcp_personal_accounts` is on). */
     viewer?: { userId: string; role: "server_manager" | "agent_manager" | "observer" };
-    /** The Agent's creator and owner, when the caller already loaded the Agent in this server (saves a read). */
-    agent?: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null };
+    /** The Agent's creator, when the caller already loaded the Agent in this server (saves a read). */
+    agent?: { creatorType: string | null; creatorId: string | null };
   } = {},
 ): Promise<ManagedMcpAgentCatalogResponse> {
   const agent = options.agent ?? await requireAgent(serverId, agentId);
@@ -919,6 +1024,7 @@ export async function createManagedMcpServer(input: {
 }): Promise<ManagedMcpServerView> {
   const provider = input.provider ?? "custom";
   const authMode = input.authMode ?? (input.headers === undefined ? "none" : "headers");
+  await assertMcpAppNameAllowed({ serverId: input.serverId, name: input.name });
   const { endpointUrl, preparedHeaders } = await normalizeConnection({ ...input, provider, authMode });
   const result = await getDb().transaction(async (tx) => {
     const row = await insertMcpAppRow(tx, {
@@ -942,6 +1048,7 @@ export async function createManagedMcpServer(input: {
       // API-key values saved now act as whoever saved them; an OAuth one is signed in later.
       ...(preparedHeaders?.encryptedHeaders ? { signedInByUserId: input.userId } : {}),
     }).returning())[0];
+    if (credential) await adoptNewDefaultAsMcpSharedAccountOrRefuse(tx, { serverId: input.serverId, mcpServerId: row.id, connectionId: credential.id, userId: input.userId });
     return { row, credential };
   }).catch(rethrowIfMcpAppNameTaken);
   return serializeServer(result.row, null, result.credential);
@@ -968,6 +1075,7 @@ export async function updateManagedMcpServer(input: {
   credentialPatch?: ManagedMcpCredentialPatch;
 }, deps: { afterRead?: () => Promise<void> } = {}): Promise<ManagedMcpServerView> {
   const current = await loadServer(input.serverId, input.mcpServerId);
+  if (input.name !== undefined) await assertMcpAppNameAllowed({ serverId: input.serverId, name: input.name, exceptId: current.id, previousName: current.name });
   // Before anything else, and before any write: a rejected update must leave nothing behind.
   const provider = input.provider ?? current.provider;
   if (input.headers !== undefined && input.credentialPatch !== undefined) {
@@ -1041,11 +1149,11 @@ export async function updateManagedMcpServer(input: {
       if (runtimeChanged) {
         await tx
           .update(managedMcpOAuthAttempts)
-          .set({ status: "failed" })
+          .set(VOIDED_MANAGED_MCP_OAUTH_ATTEMPT)
           .where(and(
             eq(managedMcpOAuthAttempts.serverId, input.serverId),
             eq(managedMcpOAuthAttempts.mcpServerId, input.mcpServerId),
-            eq(managedMcpOAuthAttempts.status, "pending"),
+            inArray(managedMcpOAuthAttempts.status, LIVE_MANAGED_MCP_OAUTH_ATTEMPT_STATUSES),
           ));
       }
     }
@@ -1077,6 +1185,7 @@ export async function updateManagedMcpServer(input: {
           ...audience,
           ...(preparedHeaders?.encryptedHeaders ? { signedInByUserId: input.userId } : {}),
         }).returning();
+        await adoptNewDefaultAsMcpSharedAccountOrRefuse(tx, { serverId: input.serverId, mcpServerId: input.mcpServerId, connectionId: credential!.id, userId: input.userId });
       }
     }
     return { row, credential };
@@ -1098,17 +1207,19 @@ export async function deleteManagedMcpServer(serverId: string, mcpServerId: stri
 type ManagedMcpCatalogLoader = (
   server: ServerRow,
   credential: CredentialRow | null,
+  onServerInfo?: McpServerInfoObserver,
 ) => Promise<ManagedMcpToolCatalogEntry[]>;
 
 const loadManagedMcpCatalog: ManagedMcpCatalogLoader = async (
   server,
   credential,
+  onServerInfo,
 ) => server.authMode === "oauth"
   ? withManagedMcpOAuth(
       server.serverId,
       server.id,
       (oauthServer, provider) =>
-        listManagedMcpOAuthTools(oauthServer.endpointUrl, provider),
+        listManagedMcpOAuthTools(oauthServer.endpointUrl, provider, onServerInfo),
       server.configVersion,
     )
   : listManagedMcpTools(
@@ -1116,6 +1227,7 @@ const loadManagedMcpCatalog: ManagedMcpCatalogLoader = async (
       server.authMode === "headers"
         ? decryptManagedMcpHeaders(credential?.encryptedHeaders)
         : {},
+      onServerInfo,
     );
 
 async function refreshManagedMcpCatalogWithLoader(
@@ -1124,6 +1236,9 @@ async function refreshManagedMcpCatalogWithLoader(
   loader: ManagedMcpCatalogLoader,
 ): Promise<ManagedMcpServerView> {
   const server = await loadServer(serverId, mcpServerId);
+  // A sign-in expired only because a wrong credential key could not read it comes back first, so
+  // this check runs on it (and the App's other Connections are usable again).
+  if (server.authMode === "oauth") await restoreReadableManagedMcpSignIns(serverId, mcpServerId);
   const credential = await loadDefaultConnection(serverId, mcpServerId);
   const configFence = and(
     eq(managedMcpServers.id, server.id),
@@ -1138,9 +1253,11 @@ async function refreshManagedMcpCatalogWithLoader(
     if (server.authMode === "headers" && credential && !connectionAudienceMatches(credential, server)) {
       throw new ManagedMcpServiceError("The MCP server address changed; enter the API key again", "managed_mcp_login_required");
     }
-    const toolCatalog = await loader(server, credential);
+    let serverInfo: McpStoredServerInfo | undefined;
+    const toolCatalog = await loader(server, credential, (info) => { serverInfo = info; });
     const [updated] = await getDb().update(managedMcpServers).set({
       toolCatalog,
+      ...(serverInfo ? { serverInfo } : {}),
       catalogVersion: sql`${managedMcpServers.catalogVersion} + 1`,
       lastCheckedAt: currentDate(),
       lastCheckError: null,
@@ -1242,6 +1359,9 @@ export async function setManagedMcpAssignment(input: {
   // Inside a fenced transaction every read goes through the executor: a separate getDb() read would wait on the
   // caller's transaction on a single-connection database and needlessly take a second pool connection on Postgres.
   const db = options.executor ?? getDb();
+  // `allowed_tools` alone stays writable under the account model; on/off and the pin do not.
+  if (input.enabled !== undefined) await assertMcpLegacyWriteAllowed(db, input.serverId, "assignment_enabled");
+  if (input.connectionId !== undefined) await assertMcpLegacyWriteAllowed(db, input.serverId, "pin");
   const agent = await requireAgent(input.serverId, input.agentId, db);
   const server = await loadServer(input.serverId, input.mcpServerId, db);
   if (input.allowedTools !== undefined && input.allowedTools !== null) {
@@ -1336,6 +1456,9 @@ export async function writeManagedMcpAssignments(input: {
   assignments: ManagedMcpAssignmentUpdate[];
 }, options: { executor?: DatabaseExecutor; closedCards?: string[] } = {}): Promise<void> {
   const db = options.executor ?? getDb();
+  // `allowed_tools` alone stays writable under the account model; on/off and the pin do not.
+  if (input.assignments.some((assignment) => assignment.enabled !== undefined)) await assertMcpLegacyWriteAllowed(db, input.serverId, "assignment_enabled");
+  if (input.assignments.some((assignment) => assignment.connectionId !== undefined)) await assertMcpLegacyWriteAllowed(db, input.serverId, "pin");
   const agent = await requireAgent(input.serverId, input.agentId, db);
   const uniqueIds = new Set(input.assignments.map((assignment) => assignment.mcpServerId));
   if (uniqueIds.size !== input.assignments.length) {
@@ -1604,7 +1727,7 @@ export async function listAgentManagedMcpInventoryRows(
   agentId: string,
 ): Promise<AgentManagedMcpInventoryRow[]> {
   const db = getDb();
-  const [agent, rows, connectionRows, personalGrants, personalAccountsEnabled] = await Promise.all([
+  const [agent, rows, connectionRows, personalGrants, personalAccountsEnabled, accountModel] = await Promise.all([
     requireAgent(serverId, agentId),
     db.select({ server: managedMcpServers, assignment: managedMcpAssignments })
       .from(managedMcpServers)
@@ -1620,6 +1743,7 @@ export async function listAgentManagedMcpInventoryRows(
       .where(eq(managedMcpCredentials.serverId, serverId)),
     loadPersonalGrants(db, serverId, { agentId }),
     mcpPersonalAccountsEnabled(serverId, db),
+    mcpAccountModelEnabled(serverId, db).then((on) => on ? loadMcpAccountModelIds(db, serverId, { agentId }) : null),
   ]);
   const personalGrantByMcpServerId = new Map(personalGrants.map((grant) => [grant.mcpServerId, grant]));
   const connectionById = new Map(connectionRows.map((row) => [row.id, row]));
@@ -1638,6 +1762,7 @@ export async function listAgentManagedMcpInventoryRows(
       personalGrant,
       boundCredential: assignment?.boundConnectionId ? connectionById.get(assignment.boundConnectionId) ?? null : null,
       defaultCredential: defaultByMcpServerId.get(server.id) ?? null,
+      accountModel: accountModel?.rowsFor(agentId, server.id, connectionById) ?? null,
     });
     const status = decision.block?.code === "managed_mcp_server_disabled"
       ? "disabled"
@@ -1667,6 +1792,16 @@ export async function getManagedMcpRuntimeSnapshot(serverId: string, agentId: st
   const unavailable = enabledGranted
     .filter((row) => row.server.authMode !== "none" && row.decision.block === null && !row.decision.connection.allowed)
     .map(({ server }) => ({ mcpServerId: server.id, serverName: server.name, status: "reconnect_required" as const }));
+  // While an App has no catalogue, an Agent on a member's own account is offered that account's list
+  // (effectiveMcpToolCatalog); one read for those Connections only, never a shared one's.
+  const personalIds = enabledGranted
+    .filter((row) => row.server.toolCatalog.length === 0 && row.decision.used?.ownerKind === "personal")
+    .map((row) => row.decision.used!.id);
+  const personalTools = new Map(personalIds.length === 0 ? [] : (await getDb()
+    .select({ id: managedMcpCredentials.id, ownerKind: managedMcpCredentials.ownerKind, toolCatalog: managedMcpCredentials.toolCatalog })
+    .from(managedMcpCredentials)
+    .where(and(eq(managedMcpCredentials.serverId, serverId), inArray(managedMcpCredentials.id, personalIds))))
+    .map((row) => [row.id, row]));
   const apps: ManagedMcpRuntimeApp[] = enabledGranted.map(({ server, account, membersCanConnect }) => ({
     mcpServerId: server.id,
     serverName: server.name,
@@ -1677,11 +1812,12 @@ export async function getManagedMcpRuntimeSnapshot(serverId: string, agentId: st
     catalogVersion: 1,
     ...(unavailable.length > 0 ? { unavailable } : {}),
     ...(apps.length > 0 ? { apps } : {}),
-    tools: [...enabledGranted.flatMap(({ server, assignment }) => {
+    tools: [...enabledGranted.flatMap(({ server, assignment, decision }) => {
       // Offered whatever the state of the Connection (missing, signing in, expired): a call is then
       // refused with `login_required`, which raises the card that tells a human what to fix. Hiding
       // the tools instead left nothing to call, so nobody was ever asked.
-      return server.toolCatalog.filter(tool => !assignment || assignment.allowedTools === null || assignment.allowedTools.includes(tool.name)).map((tool) => ({
+      const catalog = effectiveMcpToolCatalog(server.toolCatalog, decision.used ? personalTools.get(decision.used.id) ?? null : null).tools;
+      return allowedMcpTools(catalog, assignment?.allowedTools).map((tool) => ({
         mcpServerId: server.id,
         serverName: server.name,
         toolName: tool.name,
@@ -1804,7 +1940,7 @@ export function managedMcpServerCallBlock(
 
 /** What admission reads from one App, one assignment row, one personal grant and the Connections they name. */
 export interface McpAdmissionRows<C extends ConnectionFacts = ConnectionFacts> {
-  server: Pick<ServerRow, "id" | "enabled" | "authMode" | "oauthStatus" | "endpointUrl">;
+  server: Pick<ServerRow, "id" | "enabled" | "authMode" | "oauthStatus" | "endpointUrl"> & Partial<Pick<ServerRow, "membersCanConnect">>;
   assignment: Pick<AssignmentRow, "enabled" | "connectionMode" | "boundConnectionId"> | null;
   /** `mcpAutoGrantCoversAgent` for this Agent and App. */
   autoGranted: boolean;
@@ -1814,6 +1950,12 @@ export interface McpAdmissionRows<C extends ConnectionFacts = ConnectionFacts> {
   boundCredential: C | null;
   /** The App's server-default Connection. */
   defaultCredential: C | null;
+  /**
+   * The account model's rows (#wg-apps-ux:#61), given while the Server flag `mcp_account_model` is
+   * on: then they alone decide (`resolveMcpAppAccount`), and the assignment, pin, default and vouch
+   * above are not read.
+   */
+  accountModel?: McpAccountModelRows<C> | null;
 }
 
 export interface McpAdmissionDecision<C extends ConnectionFacts = ConnectionFacts> {
@@ -1834,6 +1976,14 @@ export interface McpAdmissionDecision<C extends ConnectionFacts = ConnectionFact
  * the Connection (`admitManagedMcpCall`).
  */
 export function admitFromRows<C extends ConnectionFacts>(input: McpAdmissionRows<C>): McpAdmissionDecision<C> {
+  if (input.accountModel) {
+    const { uses: _uses, status: _status, ...decision } = resolveMcpAppAccount({
+      server: input.server,
+      personalGrant: input.personalGrant,
+      model: input.accountModel,
+    });
+    return decision;
+  }
   const { server, assignment } = input;
   const requiresCredential = server.authMode !== "none";
   // A personal grant counts only for an App that has accounts, with a personal Connection of this
@@ -1894,8 +2044,16 @@ async function admitWithConnections(
   server: McpAdmissionRows["server"],
   assignment: Pick<AssignmentRow, "enabled" | "connectionMode" | "boundConnectionId"> | null,
   autoGranted: boolean,
-): Promise<McpAdmissionDecision<CredentialRow> & { credentials: CredentialRow[]; personalGrant: McpPersonalGrantFacts<CredentialRow> | null }> {
+): Promise<McpAdmissionDecision<CredentialRow> & {
+  credentials: CredentialRow[];
+  personalGrant: McpPersonalGrantFacts<CredentialRow> | null;
+  /** The account-model rows, while `mcp_account_model` is on; null under the old rule. */
+  accountModel: { excluded: boolean; creatorOff: boolean; adminExcluded: boolean; namedSharedConnectionId: string | null } | null;
+}> {
   const pinned = assignment?.connectionMode === "pinned";
+  const accountModel = await mcpAccountModelEnabled(serverId, executor)
+    ? await loadMcpAccountModelPair(executor, serverId, agentId, server.id)
+    : null;
   const [boundCredential, defaultCredential, personalGrant] = await Promise.all([
     pinned && assignment?.boundConnectionId
       ? executor.select().from(managedMcpCredentials).where(and(
@@ -1923,9 +2081,15 @@ async function admitWithConnections(
         : null),
   ]);
   return {
-    ...admitFromRows({ server, assignment, autoGranted, personalGrant, boundCredential, defaultCredential }),
-    credentials: [personalGrant?.connection, boundCredential, defaultCredential].filter((row): row is CredentialRow => row != null),
+    ...admitFromRows({ server, assignment, autoGranted, personalGrant, boundCredential, defaultCredential, accountModel }),
+    credentials: (accountModel
+      ? [personalGrant?.connection, accountModel.namedAccount, accountModel.defaultAccount]
+      : [personalGrant?.connection, boundCredential, defaultCredential]
+    ).filter((row): row is CredentialRow => row != null),
     personalGrant,
+    accountModel: accountModel
+      ? { excluded: accountModel.excluded, creatorOff: accountModel.creatorOff, adminExcluded: accountModel.adminExcluded, namedSharedConnectionId: accountModel.namedAccount?.id ?? null }
+      : null,
   };
 }
 
@@ -2035,6 +2199,59 @@ async function agentMcpAdmission(
 }
 
 /**
+ * The account this Agent is on for the App now, whatever its readiness (#wg-apps-ux:#61, §6): the
+ * Connection admission would use (`admitFromRows`'s `used`: a live member's personal grant, else
+ * its shared pin or the default while the Agent holds the App), with its owner; null when it is on
+ * none (not granted, turned off, or the App has no such Connection). `explicitlyOff`: someone turned
+ * the App off for this Agent (`enabled = false`), a decision of its own, under the old rule.
+ * `excluded`: while `mcp_account_model` is on, the Agent has an exclusion on the App (an admin's, or
+ * the backfill's from `enabled = false`); `explicitlyOff` is then false, the old column being only
+ * the exclusion's mirror (#wg-apps-ux:#61 dual-write). Read in the caller's
+ * transaction (writePersonalGrants: under the App's lock). The App being off on the Server is not
+ * asked: it changes nobody's account.
+ */
+export async function mcpAccountInUse(
+  executor: DatabaseExecutor,
+  serverId: string,
+  agentId: string,
+  mcpServerId: string,
+): Promise<McpAccountInUseFacts> {
+  const [row] = await executor
+    .select({
+      server: managedMcpServers,
+      assignment: managedMcpAssignments,
+      agent: { creatorType: agents.creatorType, creatorId: agents.creatorId },
+    })
+    .from(managedMcpServers)
+    .innerJoin(agents, and(eq(agents.id, agentId), eq(agents.serverId, serverId)))
+    .leftJoin(managedMcpAssignments, and(
+      eq(managedMcpAssignments.mcpServerId, managedMcpServers.id),
+      eq(managedMcpAssignments.serverId, serverId),
+      eq(managedMcpAssignments.agentId, agentId),
+    ))
+    .where(and(eq(managedMcpServers.id, mcpServerId), eq(managedMcpServers.serverId, serverId)))
+    .limit(1);
+  if (!row) return { used: null, explicitlyOff: false };
+  const decision = await admitWithConnections(executor, serverId, agentId, row.server, row.assignment, mcpAutoGrantCoversAgent(row.server, row.agent));
+  // A live member's personal grant counts as "in use" whether or not it takes effect right now: with
+  // the account model on, an exclusion the account can't override leaves admission's `used` null while
+  // the grant stands, and a give must never replace it (Tenny 858e197a).
+  const grant = decision.personalGrant;
+  const used = grant && grant.ownerIsMember ? grant.connection : decision.used;
+  const model = decision.accountModel;
+  return {
+    used: used ? { connectionId: used.id, ownerKind: used.ownerKind, ownerUserId: used.ownerUserId ?? null } : null,
+    explicitlyOff: model === null && row.assignment?.enabled === false,
+    ...(model ? {
+      creatorOff: model.creatorOff,
+      adminExcluded: model.adminExcluded,
+      namedSharedConnectionId: model.namedSharedConnectionId,
+      personalGrantOwnerUserId: grant && grant.ownerIsMember ? grant.connection.ownerUserId ?? null : null,
+    } : {}),
+  };
+}
+
+/**
  * Closes every open Connect card for this App whose Agent the runtime would now admit.
  *
  * For writes that change admission for many Agents at once (a new server default, a completed
@@ -2129,12 +2346,47 @@ function personalConnectionRefusal(appName: string, ownerHandle: string | null |
   return error;
 }
 
+/** A shared Connection whose sign-in a person has to renew: what `sharedConnectionRefusal` needs of it. */
+type SharedSignInConnection = { ownerKind?: "shared" | "personal"; authStatus: string; authorizedEndpointUrl: string | null };
+
+/** Whether `connection` is a shared (or server default) OAuth Connection that needs signing in again. */
+function sharedConnectionNeedsSignIn(
+  authMode: string,
+  connection: SharedSignInConnection | null | undefined,
+): connection is SharedSignInConnection {
+  return authMode === "oauth" && !!connection && connection.ownerKind !== "personal" && connectionNeedsSignInAgain(connection);
+}
+
+/**
+ * The refusal of an Agent whose shared Connection (the App's default, or the one it is pinned to)
+ * needs signing in again: its sign-in expired (the provider refused to renew it), or the App's
+ * address changed. Still `login_required` (the Connect card is raised as before), worded for the
+ * agent: only a Server owner or admin can sign it in again, and retrying will not help until then.
+ * "They have been told" only when the sign-in notice is in their notifications (`told`).
+ */
+function sharedConnectionRefusal(appName: string, connection: SharedSignInConnection, told: boolean): ManagedMcpServiceError {
+  const app = formatManagedMcpPromptName(appName);
+  const state = connection.authStatus === "expired"
+    ? "has expired and needs signing in again"
+    : "needs signing in again because the App's address changed";
+  return new ManagedMcpServiceError(
+    `The shared ${app} connection on this server ${state}; only a server owner or admin can do that, in Raft (Settings › Apps › ${app}). `
+      + (told ? "They have been told. " : "")
+      + "Tell the person who asked; retrying will not help until one of them signs in again.",
+    "managed_mcp_login_required",
+    true,
+  );
+}
+
 /** The refusal for an admission that did not admit (`decision.connection.allowed === false`). */
 function admissionRefusal(
   appName: string,
   personalGrant: { ownerIsMember: boolean; ownerHandle?: string | null } | null,
+  shared: { connection: SharedSignInConnection; told: boolean } | null,
 ): ManagedMcpServiceError {
-  return personalGrant?.ownerIsMember ? personalConnectionRefusal(appName, personalGrant.ownerHandle) : connectionRefusal();
+  if (personalGrant?.ownerIsMember) return personalConnectionRefusal(appName, personalGrant.ownerHandle);
+  // "Not authorized for this agent" stays for everything else (no Connection, never signed in, ...).
+  return shared ? sharedConnectionRefusal(appName, shared.connection, shared.told) : connectionRefusal();
 }
 
 type ManagedMcpToolCaller = typeof callManagedMcpTool;
@@ -2172,7 +2424,9 @@ export async function executeManagedMcpCall(
   // tool below; the tool restriction applies to the tool `call_tool` names, in the nested call.
   const namedGeneric = genericToolKind(row.server, request.toolName);
   const generic = namedGeneric;
-  if (generic === null && !row.server.toolCatalog.some((tool) => tool.name === request.toolName)) throw new ManagedMcpServiceError("MCP tool is not in the current catalog", "managed_mcp_tool_not_allowed");
+  // An App with no catalogue yet: an Agent on a member's own account is checked against that account's
+  // list (effectiveMcpToolCatalog), which only admission can name; checked below, after admission.
+  if (generic === null && row.server.toolCatalog.length > 0 && !row.server.toolCatalog.some((tool) => tool.name === request.toolName)) throw new ManagedMcpServiceError("MCP tool is not in the current catalog", "managed_mcp_tool_not_allowed");
   // Refused exactly where the snapshot does not offer them (an auth-less App, an Agent limited to no tools).
   if (generic !== null && !offersGenericTools(row.server, row.assignment)) throw new ManagedMcpServiceError("MCP tool is not allowed for this agent", "managed_mcp_tool_not_allowed");
   // No assignment inherits the App with its server default; explicit restrictions always govern
@@ -2199,13 +2453,26 @@ export async function executeManagedMcpCall(
     // costs no query), since a call without a conversation raises no Connect card (#proj-apps:#70,
     // RFC 087 §7.3). `used` is the Connection the refusal is about: a live personal grant's own
     // (routed only to its owner, naming the Agents waiting on it), else the shared one (managers).
+    let notice: McpSignInNoticeResult = "not_needed";
     if (row.server.authMode === "oauth" && used) {
-      await notifyMcpConnectionNeedsSignIn({ trigger: "admission", serverId, mcpServerId: row.server.id, connection: used });
+      notice = await notifyMcpConnectionNeedsSignIn({ trigger: "admission", serverId, mcpServerId: row.server.id, connection: used });
     }
-    throw admissionRefusal(row.server.name, personalGrant);
+    throw admissionRefusal(
+      row.server.name,
+      personalGrant,
+      sharedConnectionNeedsSignIn(row.server.authMode, used) ? { connection: used, told: notice === "told" } : null,
+    );
   }
+  // Take the credential admission NAMED; never re-derive one.
+  const credential = admission.credentialId === null
+    ? null
+    : credentials.find((row) => row.id === admission.credentialId) ?? null;
+  // The App's list, or (only while the App has none) the list of the member's own account this Agent
+  // is on. Never a personal list for an Agent on the shared account or a legacy pin.
+  const catalog = effectiveMcpToolCatalog(row.server.toolCatalog, credential).tools;
+  if (generic === null && !catalog.some((tool) => tool.name === request.toolName)) throw new ManagedMcpServiceError("MCP tool is not in the current catalog", "managed_mcp_tool_not_allowed");
   const accountMeta = admission.accountKind ? { account: { kind: admission.accountKind } } : {};
-  if (generic === "list") return { ...listToolsResult(row.server, row.assignment), ...accountMeta };
+  if (generic === "list") return { ...listToolsResult({ ...row.server, toolCatalog: catalog }, row.assignment), ...accountMeta };
   if (generic === "call") {
     const name = request.arguments.name;
     const args = request.arguments.arguments ?? {};
@@ -2217,7 +2484,7 @@ export async function executeManagedMcpCall(
     if (typeof args !== "object" || args === null || Array.isArray(args)) {
       throw new ManagedMcpServiceError(`${MANAGED_MCP_CALL_TOOL_TOOL} needs "arguments" as an object`, "managed_mcp_tool_not_allowed", true);
     }
-    if (!row.server.toolCatalog.some((tool) => tool.name === name)) {
+    if (!catalog.some((tool) => tool.name === name)) {
       throw new ManagedMcpServiceError(`${appName} has no tool named ${formatManagedMcpPromptName(name)}; call ${RAFT_APP_TOOLS_TOOL} for its current tools`, "managed_mcp_tool_not_allowed", true);
     }
     // The named tool goes through this whole function again, as a native call would: catalogue,
@@ -2230,10 +2497,6 @@ export async function executeManagedMcpCall(
         throw error;
       });
   }
-  // Take the credential admission NAMED; never re-derive one.
-  const credential = admission.credentialId === null
-    ? null
-    : credentials.find((row) => row.id === admission.credentialId) ?? null;
   if (!credential && admission.credentialId !== null) {
     throw new ManagedMcpServiceError("MCP connection is not authorized for this agent", "managed_mcp_login_required");
   }
@@ -2268,9 +2531,17 @@ export async function executeManagedMcpCall(
         (error instanceof ManagedMcpGatewayError || error instanceof ManagedMcpOAuthError)
         && error.code === "managed_mcp_oauth_required"
       ) {
-        throw admission.accountKind === "personal"
-          ? personalConnectionRefusal(row.server.name, personalGrant?.ownerHandle)
-          : connectionRefusal();
+        if (admission.accountKind === "personal") throw personalConnectionRefusal(row.server.name, personalGrant?.ownerHandle);
+        // A shared Connection this call just found expired (withManagedMcpOAuth marked it and sent
+        // the notice): read as it is now, so the refusal says so only while it still needs a sign-in.
+        const [current] = await db.select().from(managedMcpCredentials)
+          .where(eq(managedMcpCredentials.id, credential!.id))
+          .limit(1);
+        if (sharedConnectionNeedsSignIn(row.server.authMode, current)) {
+          const notice = await notifyMcpConnectionNeedsSignIn({ trigger: "admission", serverId, mcpServerId: row.server.id, connection: current });
+          throw sharedConnectionRefusal(row.server.name, current, notice === "told");
+        }
+        throw connectionRefusal();
       }
       throw error;
     }
@@ -2367,10 +2638,24 @@ async function admitAgentForApp(serverId: string, agentId: string, appId: string
     .limit(1);
   if (!row) throw new ManagedMcpServiceError("MCP server not found", "managed_mcp_server_not_found");
   const autoGranted = mcpAutoGrantCoversAgent(row.server, agent);
-  const { block, connection, personalGrant } = await admitWithConnections(db, serverId, agentId, row.server, row.assignment, autoGranted);
+  const { block, connection, personalGrant, credentials, used } = await admitWithConnections(db, serverId, agentId, row.server, row.assignment, autoGranted);
   if (block) throw new ManagedMcpServiceError(block.message, block.code);
-  if (!connection.allowed) throw admissionRefusal(row.server.name, personalGrant);
-  return { ...row, accountKind: connection.accountKind };
+  if (!connection.allowed) {
+    // A shared Connection that needs signing in again is refused as the App's own tool call is
+    // (`executeManagedMcpCall`), with the notice its admins get (once per expiry).
+    const shared = sharedConnectionNeedsSignIn(row.server.authMode, used) && !personalGrant?.ownerIsMember
+      ? {
+          connection: used,
+          told: await notifyMcpConnectionNeedsSignIn({ trigger: "admission", serverId, mcpServerId: row.server.id, connection: used }) === "told",
+        }
+      : null;
+    throw admissionRefusal(row.server.name, personalGrant, shared);
+  }
+  // `server.toolCatalog` is the list this Agent is checked against (effectiveMcpToolCatalog): the
+  // App's, or while it has none, the list of the member's own account the Agent is on.
+  const credential = connection.credentialId === null ? null : credentials.find((entry) => entry.id === connection.credentialId) ?? null;
+  const toolCatalog = effectiveMcpToolCatalog(row.server.toolCatalog, credential).tools;
+  return { ...row, server: { ...row.server, toolCatalog }, accountKind: connection.accountKind };
 }
 
 async function executeRaftAppsTool(

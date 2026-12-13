@@ -14,6 +14,7 @@ import {
   DescriptionList,
   DescriptionTerm,
 } from "@botiverse/raft-ui";
+import { Quote } from "@botiverse/raft-ui/wip";
 import { MessageIcon } from "@botiverse/ricons";
 
 import type { MessageId } from "../../i18n/messages/en";
@@ -25,7 +26,8 @@ import type { PartSearch } from "./AgentContextViewText";
 import { sliceAgentContextViewPieces, splitAgentContextViewHits } from "./agentContextViewMessageFilter";
 import type { AgentContextViewTextPiece } from "./agentContextViewMessageFilter";
 import { formatExternalProviderLabel } from "../message/externalIdentityPresentation";
-import type { RaftAttached, RaftDelivery, RaftNoticeKind, RaftNoticeSegment } from "@botiverse/raft-shared";
+import { RAFT_FRAME_KINDS, RAFT_HEADER_UNPRINTABLE } from "@botiverse/raft-shared";
+import type { RaftAttached, RaftDelivery, RaftFrameKind, RaftNoticeKind, RaftNoticeSegment } from "@botiverse/raft-shared";
 
 type Notice = Exclude<RaftNoticeSegment, { kind: "text" }>;
 
@@ -104,45 +106,176 @@ function Fields({ notice }: { notice: Notice }) {
 }
 
 /**
+ * One thing a row shows. `values` are what Raft wrote on a line of its own
+ * and the reader checked (a ref, a revision, a handle, a count, a time), one
+ * string per value or group of values that reads as one; `quote` is text
+ * someone else wrote, shown as a quote and as nothing else.
+ */
+type AttachedEntry = { values?: string[]; quote?: string };
+
+/**
+ * One row under a message's body: its term, written once, and its entries.
+ * `frame`: the kind of frame it shows (the writer's table, RAFT_FRAME_KINDS),
+ * `reply` for the `Reply:` sentence, `not-shown` for the count of frames the
+ * reader dropped. Frames of one kind that follow each other (files, tasks,
+ * reactions) are one row with an entry each.
+ */
+type AttachedRow = { frame: RaftFrameKind | "reply" | "not-shown"; term: string; entries: AttachedEntry[] };
+
+/**
+ * An entry's values as the texts of their boxes, which read `a · b · c` one
+ * after another: the separator stays with the value before it, so no line
+ * starts with one.
+ */
+function valueBoxes(values: readonly string[]): string[] {
+  return values.map((value, index) => (index < values.length - 1 ? `${value} · ` : value));
+}
+
+/** A frame's time (`YYYY-MM-DDTHH:MM:SSZ`) as a message header writes one: the text the agent was given, in UTC. */
+function frameTime(time: string): string {
+  return time.replace("T", " ");
+}
+
+/**
  * What the frames under a message say (`attached`, a header with `frames=1`):
- * the sender's own description, its files, the tasks under it and the task
- * conversation it belongs to. A message in the older writing carries the same
- * in its body text, so these stand right under the body and show as it does,
- * open or closed: the words that writing put in the body, one per row.
+ * the sender's own description, its files, the tasks under it, the task
+ * conversation it belongs to, a card's text, an edited task's current title
+ * and description, a Worker's note, the reactions and an action card's
+ * state. A message in the older writing carries the same in its body text,
+ * so these stand right under the body and show as it does, open or closed,
+ * in the order the writer prints the kinds. Two rows stand last whatever
+ * frame they came from: `value` frames (a writer prints each right after the
+ * frame whose slot failed; here they are together, as "Other") and the count
+ * of frames not shown.
  *
  * DISPLAY ONLY (security review, #wg-ax:#93). Nothing here acts on
- * `attached`: no row is a link or a button, nothing runs a command, nothing is
- * fetched by an attachment id or a task ref, and nothing read here goes back
- * into an agent's context. The reader (readRaftAttached) already checked each
- * handle and ref; they are still shown as text, never made into a URL.
- * `values` is free text under a free key: its row is labelled "Other (key)",
- * so a key spelled like one of Raft's own labels is not taken for it. `skipped`
- * (frames the reader dropped) shows as a count alone, the last row: neither
- * their kinds nor their lines are shown as something Raft said. The notice's
- * original text, opened, still holds every line.
+ * `attached`: no row is a link or a button, nothing runs a command (a card's
+ * `View:` command is text), nothing is fetched by an attachment id or a task
+ * ref, and nothing read here goes back into an agent's context. The reader
+ * (readRaftAttached) already checked each handle, ref, emoji and count; they
+ * are still shown as text, never made into a URL.
+ *
+ * Whose text a row shows is in its shape. A row's term is always the panel's
+ * own word. Raft's values are the row's plain text (`values`); what someone
+ * else wrote (a description, a file's name, a card's text and state, a
+ * title, a note, a value) is a quote under it, behind the quote bar, and is
+ * never a term, a heading or a control. A `View:` line that is not the
+ * command a writer prints there is of no closed type, so it is a quote too.
+ * Nobody is named who the frame did not name: a task edit with no `editor=`
+ * shows no editor, a reaction shows its `reactors=` and a count of the rest.
+ * `quoted` are a system message's quoted values (`[raft value of=msg key=title]`):
+ * the row is labelled "Quoted value (key)", the key one of a closed set.
+ * `values` frames are free text under a free key: the row is labelled "Other
+ * (key)", so a key spelled like one of Raft's own labels is not taken for it.
+ * `skipped` (frames the reader dropped) shows as a count alone, the last row:
+ * neither their kinds nor their lines are shown as something Raft said. The
+ * notice's original text, opened, still holds every line.
  */
 function AttachedFrames({ attached }: { attached: RaftAttached }) {
   const { formatMessage } = useIntl();
   const term = (id: MessageId) => formatMessage({ id });
-  const rows: Array<[string, string]> = [
-    ...(attached.about ? [[term("agentContextView.notice.field.about"), attached.about.description] as [string, string]] : []),
-    ...attached.attachments.map((attachment): [string, string] => [term("agentContextView.notice.field.attachment"), `${attachment.filename} (id:${attachment.id})`]),
-    ...attached.tasks.map((task): [string, string] => [term("agentContextView.notice.field.task"), [task.ref, task.status, task.assignee].filter(Boolean).join(" ")]),
-    ...(attached.replyRef ? [[term("agentContextView.notice.field.taskConversation"), attached.replyRef] as [string, string]] : []),
+  const some = (...values: Array<string | null>) => values.filter((value) => value !== null);
+  const { card, taskEdit, note, cardStatus } = attached;
+  const reactionCount = attached.reactions.length + (attached.reactionsMore === null ? 0 : 1);
+  const rows: AttachedRow[] = [
+    ...(attached.about ? [{ frame: RAFT_FRAME_KINDS.about, term: term("agentContextView.notice.field.about"), entries: [{ quote: attached.about.description }] }] : []),
+    ...(attached.attachments.length > 0 ? [{
+      frame: RAFT_FRAME_KINDS.attachment,
+      term: formatMessage({ id: "agentContextView.notice.field.attachment" }, { count: attached.attachments.length }),
+      // A file's name is the uploader's text; the id is Raft's.
+      entries: attached.attachments.map((attachment) => ({ values: [`id:${attachment.id}`], quote: attachment.filename })),
+    }] : []),
+    ...(attached.tasks.length > 0 ? [{
+      frame: RAFT_FRAME_KINDS.task,
+      // One task keeps the term every locale already has.
+      term: term(attached.tasks.length === 1 ? "agentContextView.notice.field.task" : "agentContextView.notice.field.attachedTasks"),
+      entries: attached.tasks.map((task) => ({ values: some(task.ref, task.status, task.assignee) })),
+    }] : []),
+    ...(attached.replyRef ? [{ frame: "reply" as const, term: term("agentContextView.notice.field.taskConversation"), entries: [{ values: [attached.replyRef] }] }] : []),
+    ...(card ? [{
+      frame: RAFT_FRAME_KINDS.card,
+      term: term("agentContextView.notice.field.card"),
+      entries: [{ values: card.revision === null ? [] : [formatMessage({ id: "agentContextView.notice.revision" }, { revision: card.revision })], quote: card.text }],
+    }] : []),
+    ...(taskEdit ? [
+      {
+        frame: RAFT_FRAME_KINDS.taskEdit,
+        term: term("agentContextView.notice.field.taskEdit"),
+        entries: [{
+          values: some(
+            taskEdit.ref,
+            taskEdit.revision === null ? null : formatMessage({ id: "agentContextView.notice.revision" }, { revision: taskEdit.revision }),
+            // Only an editor the frame names; a frame that names none shows none.
+            taskEdit.editor !== null
+              ? formatMessage({ id: "agentContextView.notice.editedBy" }, { editor: taskEdit.editor })
+              : taskEdit.bySystem ? term("agentContextView.notice.editedBySystem") : null,
+            taskEdit.time === null ? null : frameTime(taskEdit.time),
+          ),
+        }],
+      },
+      ...(taskEdit.title === null ? [] : [{ frame: RAFT_FRAME_KINDS.title, term: term("agentContextView.notice.field.currentTitle"), entries: [{ quote: taskEdit.title }] }]),
+      ...(taskEdit.description === null ? [] : [{ frame: RAFT_FRAME_KINDS.description, term: term("agentContextView.notice.field.currentDescription"), entries: [{ quote: taskEdit.description }] }]),
+    ] : []),
+    ...(note ? [{
+      frame: RAFT_FRAME_KINDS.note,
+      term: term("agentContextView.notice.field.workerNote"),
+      entries: [{ values: some(note.worker, note.ended === null ? null : formatMessage({ id: "agentContextView.notice.ended" }, { time: frameTime(note.ended) })), quote: note.text }],
+    }] : []),
+    ...(reactionCount > 0 ? [{
+      frame: RAFT_FRAME_KINDS.reaction,
+      term: formatMessage({ id: "agentContextView.notice.field.reaction" }, { count: reactionCount }),
+      entries: [
+        ...attached.reactions.map((reaction) => ({
+          values: some(
+            // `?`: the writer could not print the emoji on its line; what it was is an "Other (emoji)" row.
+            `${reaction.emoji ?? RAFT_HEADER_UNPRINTABLE} ${reaction.count}`,
+            reaction.reactors.length === 0
+              ? null
+              : reaction.more === 0
+                ? reaction.reactors.join(", ")
+                : formatMessage({ id: "agentContextView.notice.reactorsAndMore" }, { reactors: reaction.reactors.join(", "), more: reaction.more }),
+          ),
+        })),
+        ...(attached.reactionsMore === null ? [] : [{ values: [formatMessage({ id: "agentContextView.notice.reactionsMore" }, { count: attached.reactionsMore })] }]),
+      ],
+    }] : []),
+    ...(cardStatus ? [
+      { frame: RAFT_FRAME_KINDS.cardStatus, term: term("agentContextView.notice.field.cardState"), entries: [{ quote: cardStatus.state }] },
+      ...(cardStatus.detail === "" ? [] : [{ frame: RAFT_FRAME_KINDS.cardStatus, term: term("agentContextView.notice.field.cardDetail"), entries: [{ quote: cardStatus.detail }] }]),
+      // The command a writer prints is Raft's own; any other text under the label is of no closed type and is quoted.
+      ...(cardStatus.view === null ? [] : [{ frame: RAFT_FRAME_KINDS.cardStatus, term: term("agentContextView.notice.field.cardView"), entries: [cardStatus.view.command ? { values: [cardStatus.view.text] } : { quote: cardStatus.view.text }] }]),
+    ] : []),
+    // A system message's quoted values (a task's title, a reason): the key is of the closed set the reader checked
+    // (RAFT_SYSTEM_PART_KEYS), numbered as the sentence's placeholder is when it stands more than once; the text is a quote.
+    ...attached.quoted.map((value) => ({ frame: RAFT_FRAME_KINDS.value, term: formatMessage({ id: "agentContextView.notice.field.quoted" }, { key: value.n === null ? value.key : `${value.key} ${value.n}` }), entries: [{ quote: value.text }] })),
     // A value's key is free text: it stands inside "Other (…)", so it never reads as one of the rows above.
-    ...attached.values.map((value): [string, string] => [formatMessage({ id: "agentContextView.notice.field.other" }, { key: value.key }), value.text]),
+    ...attached.values.map((value) => ({ frame: RAFT_FRAME_KINDS.value, term: formatMessage({ id: "agentContextView.notice.field.other" }, { key: value.key }), entries: [{ quote: value.text }] })),
     ...(attached.skipped.length > 0
-      ? [[term("agentContextView.notice.field.notShown"), formatMessage({ id: "agentContextView.notice.attachedSkipped" }, { count: attached.skipped.length })] as [string, string]]
+      ? [{ frame: "not-shown" as const, term: term("agentContextView.notice.field.notShown"), entries: [{ values: [formatMessage({ id: "agentContextView.notice.attachedSkipped" }, { count: attached.skipped.length })] }] }]
       : []),
   ];
   if (rows.length === 0) return null;
   return (
     <div className="min-w-0 px-3 pb-2 ps-9" data-testid="agent-context-view-notice-attached">
       <DescriptionList direction="horizontal">
-        {rows.map(([key, value], item) => (
-          <DescriptionItem key={item}>
-            <DescriptionTerm>{key}</DescriptionTerm>
-            <DescriptionDetails className="min-w-0 whitespace-pre-wrap wrap-break-word">{value}</DescriptionDetails>
+        {rows.map((row, item) => (
+          <DescriptionItem key={item} data-frame={row.frame}>
+            <DescriptionTerm>{row.term}</DescriptionTerm>
+            <DescriptionDetails className="min-w-0 whitespace-pre-wrap wrap-break-word">
+              {row.entries.map((entry, at) => (
+                <Fragment key={at}>
+                  {entry.values && entry.values.length > 0 ? (
+                    <span className="w-full min-w-0" data-testid="agent-context-view-notice-attached-values">
+                      {/* Each value is one box: a handle, a ref, an id or a time is not cut at a hyphen or a space; a value that does not fit moves to the next line whole, and only one longer than the line wraps. */}
+                      {valueBoxes(entry.values).map((box, index) => <span key={index} className="inline-block max-w-full">{box}</span>)}
+                    </span>
+                  ) : null}
+                  {entry.quote === undefined ? null : (
+                    <Quote data-testid="agent-context-view-notice-attached-quote">{entry.quote}</Quote>
+                  )}
+                </Fragment>
+              ))}
+            </DescriptionDetails>
           </DescriptionItem>
         ))}
       </DescriptionList>

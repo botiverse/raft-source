@@ -3,6 +3,7 @@
 // a new credential lives only in this hook's state, never in a store.
 import { useCallback, useEffect, useRef, useState } from "react";
 import api from "../../api/client";
+import { isPrimaryUnavailableError } from "../../api/primaryUnavailable";
 import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "../../components/settings/secondFactorStepUp";
 import { PAGE_CREDENTIAL_NAME } from "./externalAgentSetup";
 import type { AgentCredentialRow } from "./externalAgentSetup";
@@ -14,7 +15,8 @@ export function useExternalAgentCredentials(agentId: string, enabled: boolean) {
   const [revision, setRevision] = useState(0);
   const [secret, setSecret] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<"create" | "revoke" | null>(null);
+  // `revokeUnconfirmed`: the revoke met the database outage (503 primary_unavailable), so it may or may not have landed.
+  const [error, setError] = useState<"create" | "revoke" | "revokeUnconfirmed" | null>(null);
   const requesting = useRef(false);
 
   useEffect(() => {
@@ -64,9 +66,9 @@ export function useExternalAgentCredentials(agentId: string, enabled: boolean) {
       await api.delete(`/agents/${encodeURIComponent(agentId)}/credentials/${encodeURIComponent(credentialId)}`);
       setInventory((previous) => ({ ...previous, credentials: previous.credentials.map((item) => item.id === credentialId ? { ...item, revokedAt: new Date().toISOString() } : item) }));
       return true;
-    } catch {
+    } catch (err) {
       // An ambiguous failure is not a revocation: the row stays.
-      setError("revoke");
+      setError(isPrimaryUnavailableError(err) ? "revokeUnconfirmed" : "revoke");
       return false;
     } finally {
       requesting.current = false;

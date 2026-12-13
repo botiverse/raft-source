@@ -29,6 +29,7 @@
 // both are the number of unread object rows (`unreadCount > 0`) the person
 // has in that server, one per object however much is new on it.
 
+import type { ChannelLoungeAgent } from "./agentLoungeSlug";
 import type { ObjectActivityTargetOf, ObjectActivityUnreadOf, ObjectIdOf, ObjectSummaryOf, SummarizedObjectKind } from "./webObjectsContract";
 
 /** Why the newest event reached the person: it mentions them, they follow the object, or they made it and follow it. */
@@ -37,7 +38,8 @@ export type ObjectInboxReason = "mentioned" | "following" | "owner";
 /**
  * Where the object lives, as the row labels it.
  * - `channel` (a channel, private channel or joint channel): `label` is the
- *   channel's name, shown as `#name`.
+ *   channel's name, shown as `#name`; for an Agent Lounge, `loungeAgent`
+ *   names its agent and the row shows "{name}'s Lounge" instead.
  * - `dm`: `label` is the DM as the person sees it (the peer's handle), as DM
  *   rows are labelled; `peerDisplayName` the peer's display name, as the
  *   sidebar shows the DM (absent when it has none). Show
@@ -52,6 +54,8 @@ export interface ObjectInboxHome {
   channelId: string | null;
   /** `dm` only: the peer's display name, as the sidebar labels the DM (absent when it has none, and for other kinds). */
   peerDisplayName?: string;
+  /** `channel` only, when the channel is an Agent Lounge: its agent (ChannelLoungeAgent; absent for any other home, and from servers before it). */
+  loungeAgent?: ChannelLoungeAgent;
 }
 
 /** A person or an agent, named by its handle (null when it no longer exists). */

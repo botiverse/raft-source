@@ -3,18 +3,20 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 
 import { AGENT_LOUNGE_FEATURE_FLAG_KEY, agentLoungeSlug, asServerId, formatAgentMessageTarget, type AgentMessageLike } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { actionCards, agentLoungeLegacyNames, agentLounges, agents, channelAgents, channelHumans, channels, featureFlagRules, featureFlags, messageMentions, messages, serverMembers, threadFollows, users } from "../db/schema";
 import { createAgent, deleteAgent } from "../services/agentService";
-import { AGENT_LOUNGE_JOIN_REFUSAL, cachedLoungeChannelIdsInServer, LOUNGE_IDS_CACHE_TTL_MS, openOrCreateAgentLounge } from "../services/agentLoungeService";
+import { AGENT_LOUNGE_JOIN_REFUSAL, cachedLoungeChannelIdsInServer, listedLoungeChannelIds, listListedLoungesInServer, LOUNGE_IDS_CACHE_TTL_MS, openOrCreateAgentLounge, type LoungeFollowMemo } from "../services/agentLoungeService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { canAgentPostToChannel, ChannelNameTakenError, createChannel, findOrCreateUserDM, getOrCreateThread, listChannelsForAgent, listListedLoungesWithoutDm, resolveAgentFacingChannelRef, resolveChannelByName, updateChannel } from "../services/channelService";
 import { createMessage, resolveAgentConversationIdentity } from "../services/messageService";
 import { assertActionCardWritableByUser, canPersonAnswerQuestionIn, prepareActionCard } from "../services/actionCardsService";
 import { createServer } from "../services/serverService";
+import { ensureTaskConversation } from "../services/taskConversationService";
+import { createTasks } from "../services/taskService";
 import { seedBoundGuest } from "../test/guestFixture";
 
 // Agent Lounge v0 (#proj-chat:#15), open posting: one public channel per agent
@@ -482,6 +484,161 @@ test("listed: true once you follow a thread in the lounge (or are a member), fal
   assert.deepEqual(await all(), [true, true, true], "a member: listed");
 });
 
+// The two queries as they were before followedLoungeChannelIds (an OR across
+// the followed thread's parent and grandparent, rescanning every follow per
+// lounge): the oracle the rewrite must answer exactly as.
+async function listedInServerBefore(serverId: string, userId: string): Promise<string[]> {
+  const result = await getDb().execute<{ channel_id: string }>(sql`
+    SELECT l.channel_id
+    FROM agent_lounges l
+    JOIN channels c ON c.id = l.channel_id AND c.deleted_at IS NULL
+    JOIN agents a ON a.id = l.agent_id AND a.deleted_at IS NULL
+    WHERE l.server_id = ${serverId}::uuid
+      AND (
+        EXISTS (SELECT 1 FROM channel_humans ch WHERE ch.channel_id = l.channel_id AND ch.user_id = ${userId}::uuid)
+        OR EXISTS (
+          SELECT 1
+          FROM thread_follows tf
+          JOIN channels t ON t.id = tf.thread_channel_id AND t.deleted_at IS NULL
+          LEFT JOIN channels tp ON tp.id = t.parent_channel_id
+          WHERE tf.follower_type = 'user'
+            AND tf.follower_id = ${userId}::uuid
+            AND tf.unfollowed_at IS NULL
+            AND (t.parent_channel_id = l.channel_id OR tp.parent_channel_id = l.channel_id)
+        )
+      )
+  `);
+  return result.rows.map((row) => row.channel_id).sort();
+}
+
+async function listedAmongBefore(loungeIds: string[], userId: string): Promise<string[]> {
+  const idList = sql.join(loungeIds.map((id) => sql`${id}::uuid`), sql`, `);
+  const result = await getDb().execute<{ channel_id: string }>(sql`
+    SELECT ch.channel_id
+    FROM channel_humans ch
+    WHERE ch.user_id = ${userId}::uuid AND ch.channel_id IN (${idList})
+    UNION
+    SELECT CASE WHEN c.parent_channel_id IN (${idList}) THEN c.parent_channel_id ELSE p.parent_channel_id END
+    FROM thread_follows tf
+    JOIN channels c ON c.id = tf.thread_channel_id
+    LEFT JOIN channels p ON p.id = c.parent_channel_id
+    WHERE tf.follower_type = 'user'
+      AND tf.follower_id = ${userId}::uuid
+      AND tf.unfollowed_at IS NULL
+      AND c.deleted_at IS NULL
+      AND (c.parent_channel_id IN (${idList}) OR p.parent_channel_id IN (${idList}))
+  `);
+  return result.rows.map((row) => row.channel_id).sort();
+}
+
+test("listed lounges: the follows read once answer as the per-lounge OR did — a thread in the lounge, a thread of a task conversation in it, unfollowed, deleted, another lounge, membership", async ({ app }) => {
+  const world = await seedWorld(app.baseUrl);
+  const { channel: lounge } = await openLounge(world, "owner");
+  const otherOpened = await world.human("owner", "POST", `/agents/${world.other.id}/lounge`);
+  assert.ok(otherOpened.status === 200 || otherOpened.status === 201, `open: ${otherOpened.status}`);
+  const otherLounge = ((await otherOpened.json()) as { channel: { id: string } }).channel;
+  const loungeIds = [lounge.id, otherLounge.id];
+  const userId = world.member.id;
+
+  // parent_channel_id is derived (triggers): a thread from its root message's channel, a task conversation from its task's.
+  const thread = async (channelId: string) => {
+    const root = await createMessage(channelId, "user", world.owner.id, "a question");
+    const created = await getOrCreateThread(root.id, world.owner.id, "user");
+    assert.ok(created);
+    return created.id;
+  };
+  // Threads no longer nest (NestedThreadUnsupportedError): a thread in a task conversation is a legacy row.
+  const legacyNestedThread = async (channelId: string) => {
+    const root = await createMessage(channelId, "user", world.owner.id, "a nested question");
+    const [row] = await getDb().insert(channels)
+      .values({ serverId: world.server.id, name: `nested-${randomUUID().slice(0, 8)}`, type: "thread", parentMessageId: root.id })
+      .returning({ id: channels.id, parentChannelId: channels.parentChannelId });
+    assert.equal(row!.parentChannelId, channelId);
+    return row!.id;
+  };
+  const taskConversation = async (channelId: string) => {
+    const { tasks: [task] } = await createTasks(channelId, "user", world.owner.id, [{ title: "a task" }], { initiatingServerId: world.server.id });
+    return (await ensureTaskConversation(task!.id, { initiatingServerId: world.server.id, createdByUserId: world.owner.id }))!.conversation.canonicalChannelId;
+  };
+  const follow = (threadChannelId: string) => getDb().insert(threadFollows)
+    .values({ threadChannelId, followerType: "user", followerId: userId, parentMessageId: randomUUID(), reason: "manual" })
+    .onConflictDoUpdate({ target: [threadFollows.threadChannelId, threadFollows.followerType, threadFollows.followerId], set: { unfollowedAt: null } });
+  const setUnfollowed = (threadChannelId: string, at: Date | null) => getDb().update(threadFollows)
+    .set({ unfollowedAt: at })
+    .where(and(eq(threadFollows.threadChannelId, threadChannelId), eq(threadFollows.followerId, userId)));
+  const setDeleted = (channelId: string, at: Date | null) => getDb().update(channels).set({ deletedAt: at }).where(eq(channels.id, channelId));
+
+  const check = async (expected: string[], label: string) => {
+    const want = [...expected].sort();
+    assert.deepEqual(await listedInServerBefore(world.server.id, userId), want, `${label}: the old query (oracle)`);
+    assert.deepEqual(await listedAmongBefore(loungeIds, userId), want, `${label}: the old ids query (oracle)`);
+    assert.deepEqual((await listListedLoungesInServer(world.server.id, userId)).map((row) => row.channelId).sort(), want, `${label}: listListedLoungesInServer`);
+    assert.deepEqual([...await listedLoungeChannelIds(loungeIds, userId)].sort(), want, `${label}: listedLoungeChannelIds`);
+    const memo: LoungeFollowMemo = {};
+    assert.deepEqual([...await listedLoungeChannelIds(loungeIds, userId, undefined, memo)].sort(), want, `${label}: with a memo`);
+    assert.deepEqual((await listListedLoungesInServer(world.server.id, userId, undefined, memo)).map((row) => row.channelId).sort(), want, `${label}: from the memo`);
+  };
+
+  await check([], "nothing followed");
+
+  // A thread directly in the lounge.
+  const loungeThread = await thread(lounge.id);
+  await follow(loungeThread);
+  await check([lounge.id], "a thread in the lounge");
+  await setUnfollowed(loungeThread, new Date());
+  await check([], "unfollowed");
+  await setUnfollowed(loungeThread, null);
+  await setDeleted(loungeThread, new Date());
+  await check([], "the followed thread deleted");
+  await setDeleted(loungeThread, null);
+  await check([lounge.id], "restored");
+  await setUnfollowed(loungeThread, new Date());
+
+  // A task conversation in the lounge, then a thread of it (the lounge its grandparent), the conversation not followed.
+  const task = await taskConversation(lounge.id);
+  await follow(task);
+  await check([lounge.id], "a task conversation in the lounge");
+  await setUnfollowed(task, new Date());
+  await check([], "the task conversation unfollowed");
+  const taskThread = await legacyNestedThread(task);
+  await follow(taskThread);
+  await check([lounge.id], "a thread of a task conversation in the lounge");
+  // As before, only the followed channel's own deletion counts, not its parent's.
+  await setDeleted(task, new Date());
+  await check([lounge.id], "its task conversation deleted");
+  await setDeleted(task, null);
+  await setDeleted(taskThread, new Date());
+  await check([], "the followed thread of the task conversation deleted");
+  await setDeleted(taskThread, null);
+  await setUnfollowed(taskThread, new Date());
+
+  // A thread in the other lounge; a thread in a plain channel.
+  const elsewhere = await thread(world.room.id);
+  await follow(elsewhere);
+  await check([], "a thread in a plain channel");
+  const otherThread = await thread(otherLounge.id);
+  await follow(otherThread);
+  await check([otherLounge.id], "a thread in the other lounge");
+
+  // Membership, beside a follow and alone.
+  await getDb().insert(channelHumans).values({ channelId: lounge.id, userId, role: "member" });
+  await check([lounge.id, otherLounge.id], "a member of one, a follower in the other");
+  await setUnfollowed(otherThread, new Date());
+  await check([lounge.id], "a member only");
+
+  // A follow by an agent with the same id is not the person's.
+  await getDb().delete(channelHumans).where(and(eq(channelHumans.channelId, lounge.id), eq(channelHumans.userId, userId)));
+  await getDb().insert(threadFollows).values({ threadChannelId: loungeThread, followerType: "agent", followerId: userId, parentMessageId: randomUUID(), reason: "manual" });
+  await check([], "an agent follow");
+
+  // A deleted lounge is not listed by the server list (the ids list is asked only for live ones).
+  await setUnfollowed(otherThread, null);
+  await setDeleted(otherLounge.id, new Date());
+  assert.deepEqual(await listedInServerBefore(world.server.id, userId), []);
+  assert.deepEqual(await listListedLoungesInServer(world.server.id, userId), []);
+  assert.deepEqual([...await listedLoungeChannelIds(loungeIds, userId)], await listedAmongBefore(loungeIds, userId));
+});
+
 test("lounge unread: a member's top-level unread plus their followed threads', a non-member's followed threads only; ?include=lounges lists a listed lounge with no DM row", async ({ app }) => {
   const world = await seedWorld(app.baseUrl);
   const { channel } = await openLounge(world, "owner");
@@ -811,29 +968,6 @@ test("lounge:@agent addresses the lounge, its threads and its tasks; #name still
   assert.equal((await lastMessage(channel.id))?.content, "after rename");
   assert.equal((await send(world.hostKey, `lounge:@${hostName}`)).status, 404);
   assert.equal(await resolveAgentFacingChannelRef(world.server.id, world.host.id, channel.id), `lounge:@${renamed}`);
-});
-
-test("a personal assistant, who may not post in a lounge, is not notified nor pulled into its thread by an @mention there; an ordinary agent is (reverse: both followed)", async ({ app }) => {
-  const world = await seedWorld(app.baseUrl);
-  const { channel } = await openLounge(world, "owner");
-  const assistant = await createAgent(world.server.id, `asst${world.tag}`, { runtime: "codex" });
-  await getDb().update(agents).set({ assistantOwnerUserId: world.member.id }).where(eq(agents.id, assistant.id));
-  const rootResponse = await world.human("owner", "POST", "/messages", { channelId: channel.id, content: "a question" });
-  const rootText = await rootResponse.text();
-  assert.equal(rootResponse.status, 200, rootText);
-  const root = JSON.parse(rootText) as { message?: { id: string }; id?: string };
-  const thread = await getOrCreateThread(root.message?.id ?? root.id ?? "", world.owner.id, "user");
-  assert.equal(await canAgentPostToChannel(thread.id, assistant.id), false, "the rule the notifiable set must match");
-  const reply = await world.human("owner", "POST", "/messages", { channelId: thread.id, content: `@${assistant.name} @${world.other.name} please look` });
-  assert.equal(reply.status, 200, await reply.text());
-  const followers = (await getDb().select({ id: threadFollows.followerId }).from(threadFollows)
-    .where(and(eq(threadFollows.threadChannelId, thread.id), eq(threadFollows.followerType, "agent"), isNull(threadFollows.unfollowedAt))))
-    .map((row) => row.id);
-  assert.ok(followers.includes(world.other.id), "the ordinary agent follows the thread it was mentioned in");
-  assert.ok(!followers.includes(assistant.id), "the assistant does not");
-  const notified = await getDb().select({ id: messageMentions.id }).from(messageMentions)
-    .where(and(eq(messageMentions.channelId, thread.id), eq(messageMentions.targetId, assistant.id), eq(messageMentions.notifiableAtSend, true)));
-  assert.deepEqual(notified, [], "no mention of the assistant counts as notifiable");
 });
 
 test("the unread read's lounge ids: one load per server until the TTL, none in between; a lounge created in this process shows at once", async ({ app }) => {

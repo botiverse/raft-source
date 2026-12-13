@@ -28,6 +28,7 @@ import { mergeCopiedEnvVars } from "./copyAgentEnvVars";
 import type { CopyableAgentEnvVars } from "./copyAgentEnvVars";
 import { RuntimeEnvVarRow } from "./RuntimeEnvVarRow";
 import { RuntimeFormV2FieldControl } from "./RuntimeFormV2FieldControl";
+import { RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
 import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
 import type { RuntimeUpgradeTarget } from "../../features/computer/runtimeUpgradeTarget";
 
@@ -78,6 +79,8 @@ export interface RuntimeOption {
    *  `availabilitySuffixInList` is false (its group heading says it). */
   availabilitySuffix?: string;
   availabilitySuffixInList?: boolean;
+  /** Optional leading decorative brand icon (runtime or AI model vendor). */
+  icon?: ReactNode;
 }
 
 function commitRuntimeSelectValue(
@@ -110,8 +113,18 @@ function addsToLabel(label: string, description: string | undefined): descriptio
 function runtimeOptionLabel(option: RuntimeOption, inList: boolean): ReactNode {
   const suffix = inList && option.availabilitySuffixInList === false ? "" : option.availabilitySuffix ?? "";
   const badge = !inList ? null : option.recommended ? <RecommendedBadge /> : option.limited ? <LimitedBadge /> : null;
-  if (!badge) return option.label + suffix;
-  return <span data-slot="runtime-option-label">{option.label}{" "}{badge}{suffix}</span>;
+  if (!badge && !option.icon) return option.label + suffix;
+  if (!option.icon) return <span data-slot="runtime-option-label">{option.label}{" "}{badge}{suffix}</span>;
+  return (
+    <span className="flex min-w-0 max-w-full items-center gap-2" data-slot="runtime-option-label">
+      {option.icon}
+      <span className="min-w-0 truncate">
+        {option.label}
+        {badge ? <>{" "}{badge}</> : null}
+        {suffix}
+      </span>
+    </span>
+  );
 }
 
 /** Raft DS Badge: "Recommended" after an option's name, a hairline label in the default color. */
@@ -239,9 +252,9 @@ export function RuntimeSelectControl({
     (nextValue: string | null) => commitRuntimeSelectValue(options, nextValue, onValueChange),
     [options, onValueChange],
   );
-  // The trigger says what the computer lacks too; `items` labels stay the
-  // plain name for type-to-search, so it is drawn here rather than through them.
-  const hasDecoratedLabel = options.some((option) => option.availabilitySuffix);
+  // The trigger says what the computer lacks too (and draws any leading brand
+  // icon); `items` labels stay the plain name for type-to-search.
+  const hasDecoratedLabel = options.some((option) => option.availabilitySuffix || option.icon);
   const renderValue = useCallback((selected: unknown) => {
     const option = options.find((candidate) => candidate.value === selected);
     return option ? runtimeOptionLabel(option, false) : placeholder;
@@ -514,6 +527,7 @@ interface RuntimeConfigFieldsProps {
   upgradeServerId?: string | null;
   upgradeMachineId?: string | null;
   upgradeRuntimeVersion?: string | null;
+  upgradeComputerVersion?: string | null;
   upgradeCanManage?: boolean;
   /**
    * #proj-runtime:#99: same-Computer copy source for "Copy from an agent" in
@@ -537,6 +551,7 @@ export default function RuntimeConfigFields({
   upgradeServerId = null,
   upgradeMachineId = null,
   upgradeRuntimeVersion = null,
+  upgradeComputerVersion = null,
   upgradeCanManage,
   envVarsCopy = null,
 }: RuntimeConfigFieldsProps) {
@@ -546,14 +561,23 @@ export default function RuntimeConfigFields({
         machineId: upgradeMachineId,
         runtimeId: runtime,
         runtimeVersion: upgradeRuntimeVersion,
+        computerVersion: upgradeComputerVersion,
         canManage: upgradeCanManage,
       }
-    : null), [runtime, upgradeCanManage, upgradeMachineId, upgradeRuntimeVersion, upgradeServerId]);
+    : null), [runtime, upgradeCanManage, upgradeComputerVersion, upgradeMachineId, upgradeRuntimeVersion, upgradeServerId]);
   const { formatMessage } = useIntl();
   const effectiveRuntimeLabel = runtimeLabel ?? formatMessage({ id: "agent.runtimeConfig.runtime" });
   // The chosen runtime's hint is the field's description, which the trigger's
   // aria-describedby already names (StableField).
   const runtimeHint = runtimeOptions.find((option) => option.value === runtime)?.hint;
+  const runtimeSelectOptions = useMemo(
+    () => runtimeOptions.map((option) => (
+      option.icon !== undefined
+        ? option
+        : { ...option, icon: <RuntimeBrandIcon runtimeId={option.value} className="size-4 text-foreground-muted" /> }
+    )),
+    [runtimeOptions],
+  );
 
   return (
     <>
@@ -580,7 +604,7 @@ export default function RuntimeConfigFields({
         <RuntimeSelectControl
           value={runtime}
           onValueChange={onRuntimeChange}
-          options={runtimeOptions}
+          options={runtimeSelectOptions}
           listAction={runtimeListAction}
           placeholder={formatMessage({ id: "common.select.placeholder" })}
         />
@@ -645,8 +669,8 @@ export function RuntimeFormV2Fields({
   serverErrors?: Record<string, string>;
   /** Edit: blank writeOnly (secret) fields keep the stored value. */
   editing?: boolean;
-  /** `option_source.status`: re-request a source (`?refresh=1`). */
-  onRetrySource?: (sourceId: string) => void;
+  /** `option_source.status`: re-request a source (`?refresh=1` unless `force: false`). */
+  onRetrySource?: (sourceId: string, options?: { force?: boolean }) => void;
   retryingSourceIds?: readonly string[];
 }) {
   const { formatMessage } = useIntl();

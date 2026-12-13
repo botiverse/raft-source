@@ -198,3 +198,46 @@ describe("review round 1 (#14450)", () => {
     expect(parseIndexHtml(h, ORIGIN).assets).toEqual([{ url: "/assets/index-AAAAAAAA.js", kind: "js", via: "entry" }]);
   });
 });
+
+describe("raft-boot-entries dynamic boot split", () => {
+  const splitHtml = `<!doctype html><html><head>
+<script type="application/json" id="raft-boot-entries">{"full":["/assets/fullAppEntry-AAAAAAAA.js","/assets/app-shell-BBBBBBBB.js","/assets/index-EEEEEEEE.js","https://cdn.other.example/x.js"],"publicArtifact":["/assets/publicArtifactEntry-CCCCCCCC.js","/assets/boot-shared-DDDDDDDD.js"]}</script>
+<script>var x="<!--";document.getElementById("raft-boot-entries");</script>
+<!-- <script type="application/json" id="raft-boot-entries">{"full":["/assets/commented-ZZZZZZZZ.js"]}</script> -->
+<script type="module" crossorigin src="/assets/index-EEEEEEEE.js"></script>
+<link rel="stylesheet" crossorigin href="/assets/index-FFFFFFFF.css">
+</head></html>`;
+
+  it("includes the full boot-entry files by default, same-origin only, de-duplicated against entry", () => {
+    const parsed = parseIndexHtml(splitHtml, ORIGIN);
+    expect(parsed.assets).toEqual([
+      { url: "/assets/index-EEEEEEEE.js", kind: "js", via: "entry" },
+      { url: "/assets/index-FFFFFFFF.css", kind: "css", via: "stylesheet" },
+      { url: "/assets/fullAppEntry-AAAAAAAA.js", kind: "js", via: "boot-entry" },
+      { url: "/assets/app-shell-BBBBBBBB.js", kind: "js", via: "boot-entry" },
+    ]);
+    expect(parsed.bootEntries).toEqual({
+      full: ["/assets/fullAppEntry-AAAAAAAA.js", "/assets/app-shell-BBBBBBBB.js", "/assets/index-EEEEEEEE.js"],
+      publicArtifact: ["/assets/publicArtifactEntry-CCCCCCCC.js", "/assets/boot-shared-DDDDDDDD.js"],
+    });
+  });
+
+  it("selects an alternate branch when bootEntry is specified", () => {
+    const parsed = parseIndexHtml(splitHtml, ORIGIN, { bootEntry: "publicArtifact" });
+    expect(parsed.assets).toEqual([
+      { url: "/assets/index-EEEEEEEE.js", kind: "js", via: "entry" },
+      { url: "/assets/index-FFFFFFFF.css", kind: "css", via: "stylesheet" },
+      { url: "/assets/publicArtifactEntry-CCCCCCCC.js", kind: "js", via: "boot-entry" },
+      { url: "/assets/boot-shared-DDDDDDDD.js", kind: "js", via: "boot-entry" },
+    ]);
+  });
+
+  it("ignores commented-out or malformed raft-boot-entries without failing", () => {
+    const commented = `<!-- <script id="raft-boot-entries" type="application/json">{"full":["/assets/nope.js"]}</script> --><script type="module" src="/assets/index-AAAAAAAA.js"></script>`;
+    expect(parseIndexHtml(commented, ORIGIN).bootEntries).toBeUndefined();
+    expect(parseIndexHtml(commented, ORIGIN).assets).toEqual([{ url: "/assets/index-AAAAAAAA.js", kind: "js", via: "entry" }]);
+    const broken = `<script id='raft-boot-entries' type='application/json'>{bad</script><script type="module" src="/assets/index-AAAAAAAA.js"></script>`;
+    expect(parseIndexHtml(broken, ORIGIN).bootEntries).toBeUndefined();
+    expect(parseIndexHtml(broken, ORIGIN).assets).toEqual([{ url: "/assets/index-AAAAAAAA.js", kind: "js", via: "entry" }]);
+  });
+});

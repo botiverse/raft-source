@@ -171,13 +171,15 @@ test("task #17: the attacher and server owners/admins may sign a runtime in; oth
     availability: "ok",
     runtimes: [...RUNTIME_AUTH_RUNTIMES],
     // Pi signs out per provider on a daemon with its capability (this fake's default: every runtime).
-    logoutRuntimes: ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode"],
+    logoutRuntimes: ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode", "muse"],
     canAct: true,
   });
   assert.equal((await calls.login(tokens.attacher, "qwen")).status, 404, "Qwen Code has a provider key, not a sign-in");
   assert.equal((await calls.logout(tokens.attacher, "qwen")).status, 404, "nor a sign-out");
   assert.equal((await calls.login(tokens.attacher, "dsh")).status, 404, "DeepSeek Harness has no sign-in (OAR has none): its card is status and Install only");
   assert.equal((await calls.logout(tokens.attacher, "dsh")).status, 404, "nor a sign-out");
+  assert.equal((await calls.login(tokens.attacher, "bottega")).status, 404, "Bottega has no sign-in either (each agent's provider is its own): status and Install only");
+  assert.equal((await calls.logout(tokens.attacher, "bottega")).status, 404, "nor a sign-out");
 
   for (const token of [tokens.attacher, tokens.admin, tokens.owner]) {
     const started = await calls.login(token);

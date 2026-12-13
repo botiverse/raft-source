@@ -60,10 +60,6 @@ export const ACTION_CARD_SECOND_FACTOR: { readonly [T in StoredActionCardActionT
     reason: "makes an agent the owner of an app (it may then rotate the app's secrets and change it)",
     error: "Confirm it's you with your second step before making an agent this app's owner.",
   },
-  "assistant:owner_action": {
-    secondFactor: "none",
-    reason: "a confirmed card runs the owner's own route on their own web session, with that route's own checks (its step-ups included); Decline runs nothing",
-  },
   "request:prepare": {
     secondFactor: "none",
     reason: "a confirmed card runs the person's own route on their own web session through the route's own middleware (its step-ups included), and its list never holds a security-sensitive route (RFC 085); Decline runs nothing",
@@ -96,6 +92,18 @@ export const ACTION_CARD_SECOND_FACTOR: { readonly [T in StoredActionCardActionT
   "agent:create": {
     secondFactor: "none",
     reason: "never executed by the card (409 DIALOG_REQUIRED): the create-agent dialog's own route creates it, then mark-executed records it",
+  },
+  "agent:create_external": {
+    // Hands the new agent's login to the proposing agent (runBy proposer): the step-up a person's key for an
+    // agent takes (POST /api/agents/:id/credentials). Its confirm route (POST
+    // /api/actions/:messageId/create-external-agent) applies the same rule; execute answers 409 DIALOG_REQUIRED.
+    secondFactor: "step_up",
+    reason: "hands a new external agent's login to the agent that proposed it, as minting a key for an agent (POST /api/agents/:id/credentials)",
+    action: "agent_credential_mint",
+  },
+  "agent:migrate_batch": {
+    secondFactor: "none",
+    reason: "never executed by the card (409 DIALOG_REQUIRED): its confirm page's route (POST /api/agent-migration-batches/:id/confirm) takes the person's own session and starts the batch, as the single move takes none (contract Q3)",
   },
   "agent:migrate": {
     secondFactor: "none",

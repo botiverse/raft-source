@@ -62,7 +62,7 @@ function offlineUserOf(row: Partial<User> | undefined, userId: string): OfflineU
 export function startOfflineSession(
   subscribe: (listener: (state: AuthSnapshot) => void) => () => void,
   getState: () => AuthSnapshot,
-  hydrated: Promise<void>,
+  hydrated: Promise<unknown>,
 ): () => void {
   let stopped = false;
   const enter = () => {

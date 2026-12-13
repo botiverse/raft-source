@@ -34,6 +34,11 @@ import type { Task } from "../../../store/taskStore";
  *
  * Rows (full and summary) carry `lastActivityAt` (stored, or null) and
  * `activityAt` (lastActivityAt ?? updatedAt: what sort=activity orders by).
+ * A row whose task conversation the reader actively follows (not unfollowed,
+ * not marked Done in Activity) also carries `conversationUnreadCount`:
+ * Activity's unread for that conversation (0 = read); absent otherwise. The
+ * page's live mark comes from the followed list instead (TaskChipList
+ * ReplyCount); the field serves clients without one (mobile).
  */
 
 /**
@@ -127,8 +132,9 @@ export function serverTaskPageParams(request: ServerTaskPageRequest): URLSearchP
   return params;
 }
 
-export async function fetchServerTaskPage(request: ServerTaskPageRequest): Promise<ServerTaskPage> {
-  const { data } = await api.get(`/tasks/server?${serverTaskPageParams(request).toString()}`);
+/** `signal`: abort the read (a search whose words changed). */
+export async function fetchServerTaskPage(request: ServerTaskPageRequest, signal?: AbortSignal): Promise<ServerTaskPage> {
+  const { data } = await api.get(`/tasks/server?${serverTaskPageParams(request).toString()}`, signal ? { signal } : undefined);
   const body = data as { tasks?: Task[]; next_cursor?: string | null };
   return { tasks: Array.isArray(body.tasks) ? body.tasks : [], nextCursor: body.next_cursor ?? null };
 }

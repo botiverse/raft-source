@@ -5,7 +5,8 @@ import type { ArtifactCard, ArtifactId, ArtifactSettled, ArtifactWebDashboardAll
 
 import { closeToast, showToast } from "../../components/toastBridge";
 import { onDraftsForgotten } from "../../store/appLocalDrafts";
-import { artifactErrorCode } from "./artifactApi";
+import { artifactErrorCode, artifactErrorDetails } from "./artifactApi";
+import type { SettleOpenCommentsPrompt } from "./ArtifactSettleOpenCommentsDialog";
 import { useArtifactReaderId } from "./artifactAuthorText";
 import type { ArtifactDashboardItem } from "./artifactDashboardItems";
 import type { ArtifactDashboardView } from "./artifactDashboardPrefs";
@@ -85,6 +86,13 @@ export interface ArtifactHomeSettled {
   settledEnabled: boolean;
   /** Settle or unsettle one from its menu (ArtifactHomeMenu), and which are being asked. */
   settle: ArtifactHomeSettle;
+  /** Open-comments confirmation dialog state for settling from Home (#proj-workspace:#516). */
+  settleDialog: {
+    state: { card: ArtifactCard; prompt: SettleOpenCommentsPrompt } | null;
+    busy: boolean;
+    close: () => void;
+    confirm: (resolveAll: boolean) => Promise<void>;
+  };
   /** Follow or unfollow one from its menu (ArtifactHomeMenu), keeping unfollowed items in place until reload. */
   follow: ArtifactHomeFollow;
 }
@@ -425,23 +433,88 @@ export function useArtifactHomeGroups({
   // One settle or unsettle at a time per Artifact: a second press waits for the first's answer.
   const asking = useRef(new Set<ArtifactId>());
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+  const [settleConfirm, setSettleConfirm] = useState<{ card: ArtifactCard; prompt: SettleOpenCommentsPrompt } | null>(null);
   const setSettled = useCallback(async (card: ArtifactCard, settled: boolean) => {
     const source = artifactSource();
     if (!source.setSettled || asking.current.has(card.id)) return;
     asking.current.add(card.id);
     setPending(new Set(asking.current));
     try {
-      const answer = await source.setSettled(card.id, settled);
+      const answer = await source.setSettled(card.id, settled, settled ? { openComments: "require_none" } : undefined);
       reportOwnSettle(card.id, answer.settled);
       if (!extended) void read(true);
     } catch (error: unknown) {
+      if (settled) {
+        const openDetails = artifactErrorDetails(error, "OPEN_COMMENTS");
+        if (openDetails) {
+          setSettleConfirm({
+            card,
+            prompt: {
+              openThreadCount: openDetails.openThreadCount,
+              canResolveAll: openDetails.canResolveAll,
+              error: null,
+            },
+          });
+          return;
+        }
+      }
       showToast({ title: formatMessage({ id: settleRefusal(artifactErrorCode(error)) }), type: "error" });
     } finally {
       asking.current.delete(card.id);
       setPending(new Set(asking.current));
     }
   }, [extended, read, formatMessage]);
+  const closeSettleConfirm = useCallback(() => {
+    setSettleConfirm((current) => (current && asking.current.has(current.card.id) ? current : null));
+  }, []);
+  const confirmHomeSettle = useCallback(async (resolveAll: boolean) => {
+    const target = settleConfirm;
+    const source = artifactSource();
+    if (!target || !source.setSettled || asking.current.has(target.card.id)) return;
+    asking.current.add(target.card.id);
+    setPending(new Set(asking.current));
+    setSettleConfirm((current) => (current?.card.id === target.card.id ? { ...current, prompt: { ...current.prompt, error: null } } : current));
+    try {
+      const answer = await source.setSettled(target.card.id, true, { openComments: resolveAll ? "resolve_all" : "ignore" });
+      setSettleConfirm(null);
+      reportOwnSettle(target.card.id, answer.settled);
+      if (!extended) void read(true);
+    } catch (error: unknown) {
+      const forbidden = artifactErrorDetails(error, "OPEN_COMMENTS_RESOLVE_FORBIDDEN");
+      if (forbidden) {
+        setSettleConfirm((current) => {
+          if (current?.card.id !== target.card.id) return current;
+          return {
+            card: current.card,
+            prompt: {
+              openThreadCount: forbidden.openThreadCount,
+              canResolveAll: false,
+              error: formatMessage(
+                { id: "artifacts.settled.openComments.resolveForbidden" },
+                { unresolvable: forbidden.unresolvableCount },
+              ),
+            },
+          };
+        });
+        return;
+      }
+      const message = formatMessage({ id: settleRefusal(artifactErrorCode(error)) });
+      setSettleConfirm((current) => (current?.card.id === target.card.id ? { ...current, prompt: { ...current.prompt, error: message } } : current));
+    } finally {
+      asking.current.delete(target.card.id);
+      setPending(new Set(asking.current));
+    }
+  }, [settleConfirm, extended, read, formatMessage]);
   const settle = useMemo(() => ({ setSettled, pending }), [setSettled, pending]);
+  const settleDialog = useMemo(
+    () => ({
+      state: settleConfirm,
+      busy: settleConfirm !== null && pending.has(settleConfirm.card.id),
+      close: closeSettleConfirm,
+      confirm: confirmHomeSettle,
+    }),
+    [settleConfirm, pending, closeSettleConfirm, confirmHomeSettle],
+  );
 
   const followAsking = useRef(new Set<ArtifactId>());
   const unfollowToasts = useRef(new Map<ArtifactId, string>());
@@ -485,5 +558,5 @@ export function useArtifactHomeGroups({
     [setFollowing, followPending, unfollowedIds],
   );
 
-  return { items: shown, grouped, settledEnabled, settle, follow };
+  return { items: shown, grouped, settledEnabled, settle, settleDialog, follow };
 }

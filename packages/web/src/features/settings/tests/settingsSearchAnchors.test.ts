@@ -38,6 +38,8 @@ const ANCHOR_FILE: Readonly<Record<string, string>> = {
   "notification-preview": "components/settings/notifications/ContentCard.tsx",
   "notification-sound": "components/settings/notifications/ContentCard.tsx",
   "notification-followed-thread-replies": "components/settings/notifications/ContentCard.tsx",
+  "voice-dictation-microphone": "features/settings/voice-dictation/ThisDeviceVoiceDictationCard.tsx",
+  "voice-dictation-personal-dictionary": "features/settings/voice-dictation/PersonalDictionaryVoiceDictationCard.tsx",
   theme: "components/settings/ServerThemeSection.tsx",
   "server-theme": "components/settings/ServerThemeSection.tsx",
   "mute-server": "components/settings/notifications/ServersCard.tsx",

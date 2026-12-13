@@ -19,6 +19,28 @@ function normalizePathSegment(segment: string): string {
   return segment;
 }
 
+// A path segment named as sent in a refused_route_hint: letters, `-` and `_`
+// only (a route word such as `machine-operations`), or an API version `v2`.
+const HINT_WORD_SEGMENT = /^(?:[a-z][a-z_-]{0,39}|v\d{1,3})$/i;
+const REFUSED_ROUTE_HINT_MAX_SEGMENTS = 4;
+
+/**
+ * An id-free sub-route for a request refused before any route matched, e.g.
+ * `/api/servers/<uuid>/machine-operations/<uuid>?x=1` ->
+ * `/api/servers/:id/machine-operations/:id`. At most the first four segments;
+ * a segment that is not a plain route word (an id, digits, encoded bytes,
+ * punctuation such as `@` or `.`, or over 40 characters) is `:id`. The query
+ * string and fragment are never read.
+ */
+export function refusedRouteHint(rawUrl: string): string {
+  const pathname = rawUrl.split(/[?#]/, 1)[0] ?? "";
+  const segments = pathname.split("/").filter(Boolean).slice(0, REFUSED_ROUTE_HINT_MAX_SEGMENTS);
+  const named = segments.map((segment) =>
+    normalizePathSegment(segment) === ":id" || !HINT_WORD_SEGMENT.test(segment) ? ":id" : segment,
+  );
+  return `/${named.join("/")}`;
+}
+
 function normalizePathname(pathname: string): string {
   const normalized = pathname
     .split("/")

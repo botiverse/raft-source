@@ -132,3 +132,16 @@ test("a Raft-authored @handle mention of a Slack member opens it as before", asy
   await click(link);
   assert.deepEqual(calls, ["external:proj-raft-mentioned"]);
 });
+
+test("#82: a Raft-authored @name of an IM member is chipped at its recorded place; a Raft @bob beside it, or inside it, stays the Raft person's", async () => {
+  const content = "@bob.smith（Slack） and @bob";
+  const calls = renderBody(content, {
+    spans: [spanOf(content, "@bob.smith（Slack）", "proj-bob")],
+    mentionMap: new Map([["bob", { displayName: "Bob", type: "user", id: "user-bob" }]]),
+  });
+  const links = screen.getAllByRole("link");
+  assert.deepEqual(links.map((link) => link.textContent), ["@bob.smith（Slack）", "@Bob"]);
+  await click(links[0]!);
+  await click(links[1]!);
+  assert.deepEqual(calls, ["external:proj-bob", "human:user-bob"]);
+});

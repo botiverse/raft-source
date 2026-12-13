@@ -22,12 +22,12 @@ export const CONNECTED_APP_CATEGORY_LABEL_ID: Record<string, MessageId> = {
 };
 
 export function matchesConnectedAppFilter(
-  app: { name: string; category: ConnectedAppCategory; description?: string | null; developer?: string | null; clientId?: string | null },
+  app: { name: string; category: ConnectedAppCategory; description?: string | null; summary?: string | null; developer?: string | null; clientId?: string | null },
   normalizedSearch: string,
   category: ConnectedAppCategory | "all",
 ) {
   if (category !== "all" && app.category !== category) return false;
   if (!normalizedSearch) return true;
-  return [app.name, app.description, app.developer, app.clientId]
+  return [app.name, app.description, app.summary, app.developer, app.clientId]
     .some((value) => value?.toLowerCase().includes(normalizedSearch));
 }

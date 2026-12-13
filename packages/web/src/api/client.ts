@@ -1,5 +1,5 @@
-import axios, { AxiosHeaders } from "axios";
-import type { AxiosAdapter } from "axios";
+import axios, { AxiosHeaders, CanceledError } from "axios";
+import type { AxiosAdapter, InternalAxiosRequestConfig } from "axios";
 import { useServerStore } from "../store/serverStore";
 import { clearAllLastCounts } from "../store/lastCounts";
 import { purgeStoredMachineKeys } from "../store/machineKeyStorage";
@@ -9,6 +9,7 @@ import {
   isMissingRefreshTokenError,
 } from "../utils/authErrors";
 import { getProtectedRequestAuthFailureAction } from "../utils/protectedRequestAuthPolicy";
+import { accessTokenSubject, isAccessTokenExpired } from "../utils/hostAccessTokenSync";
 import { refreshTokensWithDedupe } from "../utils/refreshCoordinator";
 import { getAuthRuntimeSnapshot } from "../utils/authSessionRuntime";
 import { emitAuthTraceAndFlushBeforeUnload } from "../utils/webAuthTrace";
@@ -24,11 +25,22 @@ import { recordFailedRequestTraceId } from "../utils/requestTraceId";
 import { forgetLocalUser } from "../store/localTables/persistence";
 import { localTableSession } from "../store/localTables/storeWriters";
 import { forgetDrafts } from "../store/draftStorage";
+import { purgeVoiceDictationDictionaryLearningStorage } from "../store/voiceDictationDictionaryPurge";
+import { notifyVoiceDictationSessionCleared } from "../store/voiceDictationReusablePoolSignals";
 import { noteAccountDeletionPendingFrom } from "../store/accountDeletionPending";
 import { redirectForSsoRequired } from "../utils/ssoSignIn";
 import { noteWriteSent, noteWriteSettled } from "../utils/inFlightWrites";
 import { authTokenSync } from "../utils/authTokenSync";
 import { notifyRootServerSignedOut } from "../host/serverViews";
+import {
+  isPrimaryUnavailableError,
+  isReplicaConflictError,
+  isRepeatableMethod,
+  primaryReadRetryDelayMs,
+} from "./primaryUnavailable";
+import type { PrimaryReadRetryState } from "./primaryUnavailable";
+import { parseRetryAfterMs, waitUnlessAborted } from "./retryAfter";
+import { notePrimaryUnavailable, noteServiceAnswered } from "../store/serviceNotice";
 
 const api = axios.create({
   baseURL: RUNTIME_API_BASE,
@@ -128,6 +140,9 @@ export async function clearAuthAndRedirect() {
     forgetLocalUser(localTableSession());
     // And its composer drafts, with any pending write dropped so the unload flush cannot restore them.
     forgetDrafts(localTableSession());
+    // And any local personal-dictionary edit-learning candidates (#wg-live:#47) or cached reusable dictation tokens (#wg-live:#62).
+    purgeVoiceDictationDictionaryLearningStorage({ userId: localTableSession() });
+    notifyVoiceDictationSessionCleared("session_cleared");
     localStorage.removeItem("slock_access_token");
     localStorage.removeItem("slock_refresh_token");
     authTokenSync.publishCleared();
@@ -140,10 +155,56 @@ export async function clearAuthAndRedirect() {
   }
 }
 
+type PrimaryRetryConfig = InternalAxiosRequestConfig & { _primaryRetry?: PrimaryReadRetryState; _retry?: boolean; _primaryProbe?: boolean };
+
+/**
+ * A read answered `503 primary_unavailable` (api/primaryUnavailable.ts) is
+ * sent again after the server's `Retry-After` plus jitter, up to the retry and
+ * total-wait caps; the promise it returns settles as the retried request does.
+ * Null when it is not sent again: a write (its 503 may follow a commit whose
+ * answer was lost), a request without config, an aborted one, or the caps
+ * reached, or the service notice's probe (api/primaryProbe.ts: one send, its
+ * own backoff); the caller then sees the 503 as any other failure. The resend is
+ * a new attempt: a 401 on it (a token that expired during the wait) may
+ * refresh again.
+ */
+function retryPrimaryUnavailableRead(config: PrimaryRetryConfig | undefined, error: unknown): Promise<unknown> | null {
+  if (!config || config._primaryProbe || !isRepeatableMethod(config.method)) return null;
+  const signal = config.signal as AbortSignal | undefined;
+  if (signal?.aborted) return null;
+  const state = config._primaryRetry ?? { retries: 0, waitedMs: 0 };
+  const delayMs = primaryReadRetryDelayMs(error, state);
+  if (delayMs === null) return null;
+  config._primaryRetry = { retries: state.retries + 1, waitedMs: state.waitedMs + delayMs };
+  return waitUnlessAborted(delayMs, signal).then(
+    () => {
+      config._retry = false;
+      return api(config);
+    },
+    // Aborted while waiting: what the caller would have seen had the request itself been aborted.
+    () => Promise.reject(new CanceledError(undefined, config)),
+  );
+}
+
+function bearerTokenFromHeaders(headers: unknown): string | null {
+  let raw: unknown;
+  if (headers instanceof AxiosHeaders) {
+    raw = headers.get("Authorization");
+  } else if (typeof headers === "object" && headers !== null) {
+    const record = headers as Record<string, unknown>;
+    raw = record.Authorization ?? record.authorization;
+  }
+  if (typeof raw !== "string") return null;
+  const match = /^Bearer\s+(\S+)$/i.exec(raw.trim());
+  return match?.[1] ?? null;
+}
+
 // Response interceptor — handle 401 with deduplicated token refresh
 api.interceptors.response.use(
   (response) => {
     noteWriteSettled(response.config);
+    // The server answered: an app notice that it is unavailable can go (store/serviceNotice).
+    noteServiceAnswered();
     finishWebHttpClientTrace(response.config, {
       statusCode: response.status,
       responseData: response.data,
@@ -172,6 +233,16 @@ api.interceptors.response.use(
     // A Server that requires its single sign-on (403 SSO_REQUIRED): sign in with it and come back.
     redirectForSsoRequired(error);
 
+    // The main database is down (503 `primary_unavailable`, api/primaryUnavailable.ts):
+    // the app notice shows, and a read is sent again after Retry-After. A write
+    // is not: the caller keeps the person's input and says it is unconfirmed.
+    // A replica's replay conflict (same code, `reason: "replica_conflict"`) is
+    // not an outage: one resend of the read, and no notice.
+    if (isPrimaryUnavailableError(error)) {
+      if (!isReplicaConflictError(error)) notePrimaryUnavailable(Date.now(), parseRetryAfterMs(error.response?.headers));
+      return retryPrimaryUnavailableRead(error.config, error) ?? Promise.reject(error);
+    }
+
     // Don't retry auth endpoints or already-retried requests. A wrong password
     // sent inline (POST /me/account/deletion's `password`) is a 401 too, but
     // not about this sign-in: refreshing and resending it would count it twice.
@@ -183,12 +254,39 @@ api.interceptors.response.use(
     ) {
       originalRequest._retry = true;
 
+      // If another tab or a native host WebView already rotated `slock_access_token`
+      // for the same account while this request was in flight, retry once with the
+      // newer token instead of running a refresh (which throws MissingRefreshTokenError
+      // in access-only host WebViews and would clear the freshly rotated token).
+      const sentToken = bearerTokenFromHeaders(originalRequest.headers);
+      const latestToken = localStorage.getItem("slock_access_token");
+      const sentSubject = accessTokenSubject(sentToken);
+      if (
+        sentToken
+        && latestToken
+        && latestToken !== sentToken
+        && sentSubject !== null
+        && accessTokenSubject(latestToken) === sentSubject
+        && !isAccessTokenExpired(latestToken, Date.now())
+      ) {
+        originalRequest.headers.Authorization = `Bearer ${latestToken}`;
+        return api(originalRequest);
+      }
+
       try {
         const { accessToken: newToken } = await refreshTokensWithDedupe();
 
         originalRequest.headers.Authorization = `Bearer ${newToken}`;
         return api(originalRequest);
       } catch (refreshError: any) {
+        // The refresh itself met the database outage. That says nothing about
+        // the session (only a 401 ends it, utils/authVerdict.ts): keep it, never
+        // log out here. A read is tried again, refresh included, after
+        // Retry-After; anything else rejects with the 503 for its caller.
+        if (isPrimaryUnavailableError(refreshError)) {
+          notePrimaryUnavailable(Date.now(), parseRetryAfterMs(refreshError.response?.headers));
+          return retryPrimaryUnavailableRead(error.config, refreshError) ?? Promise.reject(refreshError);
+        }
         const status = refreshError?.response?.status as number | undefined;
         const noRefreshToken = isMissingRefreshTokenError(refreshError);
         const action = getProtectedRequestAuthFailureAction({

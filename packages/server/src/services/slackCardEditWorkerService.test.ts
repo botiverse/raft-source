@@ -1344,7 +1344,7 @@ test("a bridged channel converted to joint: the card's sender still updates it; 
   const slack = fakeSlack(fixture);
   const { clock } = clockAt();
   const run = worker(fixture, slack, clock);
-  const job = await startChannelToJointConversion({ serverId: fixture.server.id, sourceChannelId: fixture.channel.id, createdByUserId: fixture.owner.id });
+  const job = await startChannelToJointConversion({ serverId: fixture.server.id, sourceChannelId: fixture.channel.id, createdByUserId: fixture.owner.id, mode: "fenced" });
   await runChannelConversionJob(job.id);
   const [moved] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, fixture.message.id));
   assert.notEqual(moved!.channelId, fixture.channel.id, "the card moved to canonical storage");
@@ -1359,5 +1359,41 @@ test("a bridged channel converted to joint: the card's sender still updates it; 
   assert.equal(updated.kind === "updated" ? updated.answer.revision : updated.kind, 2);
   const result = await run.step();
   assert.equal(result.kind === "ended" ? result.reason : JSON.stringify(result), "identity_changed");
+  assert.deepEqual(slack.methods(), []);
+});
+
+// ---------------------------------------------------------------------------
+// Step 0-C (#botiverse-raft-IM-bridge:#67): the card edit reads its original through the static
+// contract the delivery row names, with no send runtime installed in the process.
+
+test("an original queued under an older snapshot schema (v3) is still read and edited", async ({ db }) => {
+  const fixture = await seedSlackCardEditFixture(db);
+  const current = fixture.delivery.renderSnapshot as Record<string, unknown> & { authorPresentation: Record<string, unknown> };
+  const legacy = {
+    ...current,
+    schema: "slack-bridge-render-snapshot.v3",
+    authorPresentation: { displayName: current.authorPresentation.displayName, fallbackKind: current.authorPresentation.fallbackKind },
+  };
+  await db.update(externalOutboundDeliveries).set({ renderSnapshotSchema: legacy.schema, renderSnapshot: legacy })
+    .where(eq(externalOutboundDeliveries.id, fixture.delivery.id));
+  const slack = fakeSlack(fixture);
+  const { clock } = clockAt();
+  await updateCard(fixture, "Ready for testing", clock.now);
+  await worker(fixture, slack, clock).drain();
+  assert.deepEqual(slack.methods(), ["chat.update"]);
+  assert.equal((await status(fixture)).summary, "confirmed");
+});
+
+test("an original whose snapshot names a provider its delivery contract is not for is held, never edited", async ({ db }) => {
+  const fixture = await seedSlackCardEditFixture(db);
+  const current = fixture.delivery.renderSnapshot as Record<string, unknown> & { bindingAuthority: Record<string, unknown> };
+  await db.update(externalOutboundDeliveries).set({
+    renderSnapshot: { ...current, bindingAuthority: { ...current.bindingAuthority, provider: "feishu" } },
+  }).where(eq(externalOutboundDeliveries.id, fixture.delivery.id));
+  const slack = fakeSlack(fixture);
+  const { clock } = clockAt();
+  await updateCard(fixture, "Ready for testing", clock.now);
+  const run = worker(fixture, slack, clock);
+  assert.deepEqual(await run.step(), { kind: "waiting", syncId: (await syncRow(fixture)).id, reason: "original_snapshot_invalid" });
   assert.deepEqual(slack.methods(), []);
 });

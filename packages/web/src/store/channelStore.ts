@@ -32,7 +32,7 @@ import { joinChannelOnce, joinRealtimeChannel, withJoining } from "./channelJoin
 import type { ChannelJoinSource } from "./channelJoin";
 import { refuseShortChannelId } from "./threadLinkIds";
 import { channelTraceStateChanged, transitionOutcomeDetail } from "../utils/stateTransitionChange";
-import { findStoredChannel } from "./storedChannel";
+import { findStoredChannel, isChannelAnswer } from "./storedChannel";
 import { noteChannelOpenResult } from "./channelAccessLoss";
 import { rememberChannelServer } from "./channelServerMemo";
 import { DM_LIST_REQUEST, isAgentLoungeNotFound, loungeAnswerChannel, readDmListAnswer, singleFlight } from "./agentLoungeRequests";
@@ -60,7 +60,7 @@ export interface Channel extends ExternalFreezeFields {
   archivedAt?: string | null;
   archivedByUserId?: string | null;
   bridge?: {
-    provider: "slack";
+    provider: "slack" | "feishu";
     providerConversationId: string;
     state: "active" | "paused" | "quarantined";
     /** Why sync stopped; present only while the binding is not active. */
@@ -407,7 +407,8 @@ export const useChannelStore = create<ChannelState>((set, get) => ({
         const reason = opts?.reason ?? (opts?.refresh ? "refresh" : "ensure");
         const { data } = await api.get(`/channels/${channelId}`, channelDetailRequestConfig(reason));
         if (useServerStore.getState().serverEpoch !== epoch) return null;
-        const apiChannel = data as ApiChannel;
+        if (!isChannelAnswer(data)) return currentRow(); // no id or name: not a channel, stored as nothing
+        const apiChannel = data;
         rememberChannelServer(apiChannel.id, serverId);
         writeChannelAuthorityAnswers([apiChannel], observedSeq); // as of the request's start: a newer one stored wins
         if (superseded()) return currentRow();

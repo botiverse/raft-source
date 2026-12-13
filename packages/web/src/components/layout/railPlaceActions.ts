@@ -26,12 +26,17 @@ import type { RailPlacesSaveResult } from "../../store/railPlacesStore";
 import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { isPlainClick, openAppBeside, openAppBesideConversation } from "../../features/webPreview/webLinkOpen";
+import { registerRailPageOpener } from "../../features/webPreview/pageOpener";
+import { openObject } from "../../workspace/openObject";
+import type { OpenOptions, PageObjectRef } from "../../workspace/openObject";
+import { mouseTriggerOf, triggerElementOf } from "../../workspace/legacyOpeners/triggerElement";
+import { isHTMLElementNode } from "../../utils/ownerDocument";
 import type { AppLinkElsewhere } from "../../features/webPreview/webLinkOpen";
-import { useOpensAsAppTab } from "../../features/webPreview/useOpensAsAppTab";
+import { useOpensInRaft } from "../../features/webPreview/useOpensInRaft";
 import { canShowWebPreview, openWebPreviewInNewTab, webPreviewTarget } from "../../features/webPreview/webPreviewStore";
 import { openRailAppAt, railAppsOpenInMain, returnRailAppHome } from "../../features/webPreview/railAppTabs";
 import { trackWebPreviewOpened } from "../../analytics/webPreview";
-import { RAIL_PLACES_FLAG_KEY, readServerFeatureFlagState } from "../../store/serverFeatureFlags";
+import { readRailAppsInMainFlagState } from "../../workspace/workspaceTabsFlag";
 import { isRailKeptPlaceId, railBrowserOwner } from "@botiverse/raft-shared";
 import { useLiveLocation } from "../../hooks/useLiveLocation";
 import { addPlace, removePlace } from "./railPlaceList";
@@ -164,7 +169,7 @@ function useHasRecentConversation(): boolean {
  * Desktop before any conversation was ever opened here, it opens a new tab and takes both.
  */
 export function useRailAppOpensInRaft(href: string, ref: RefObject<HTMLElement | null>): boolean {
-  const beside = useOpensAsAppTab(href, ref, { appLink: true });
+  const beside = useOpensInRaft(href, ref, { appLink: true });
   const recent = useHasRecentConversation();
   return beside || (recent && appTabsShell()) || railAppsOpenInMain();
 }
@@ -204,21 +209,29 @@ export function useRailAppOnScreen(): string | null {
  * opens at once and the read runs behind it, as the page closes itself into
  * the empty state when a read drops its App. Beside a conversation it waits:
  * nothing there closes an App's tab a read drops. A click with a modifier is
- * the link's own.
+ * the link's own. The click opens through openObject (`from: "rail"`,
+ * useOpenRailApp); these rules are the page opener's, registered once by the
+ * rail (useRailPageOpener), which holds the router.
  */
-export function useOpenRailApp() {
+export function useRailPageOpener(): void {
   const serverId = useServerStore((s) => s.current?.id ?? null);
   const serverSlug = useServerStore((s) => s.current?.slug ?? null);
   const raftHostnames = useRaftPermalinkHostnames();
   const nav = useAppNavigate();
   const navigate = useNavigate();
   const liveLocation = useLiveLocation();
-  return useCallback((event: MouseEvent<HTMLElement>, app: RailPlaceApp) => {
-    if (!serverId || !isPlainClick(event)) return;
-    const anchor = event.currentTarget;
+  // The page opener's way to open an App's place (registerRailPageOpener): the router is here. True where the click
+  // is the app's (openObject then prevents the link's own new tab), false where the link opens its homepage itself.
+  const open = useCallback((ref: PageObjectRef, opts: OpenOptions): boolean => {
+    const click = mouseTriggerOf(opts);
+    const clientId = ref.app?.clientId;
+    if (!serverId || !clientId || !ref.url || !click || !isPlainClick(click)) return false;
+    const trigger = triggerElementOf(opts);
+    const anchor = isHTMLElementNode(trigger) ? trigger : null;
+    // The App as its place shows it, read now: after the read below it may be gone, and its empty state names it.
+    const app = { clientId, name: usableRailApp(serverId, clientId)?.name ?? anchor?.dataset.appName ?? clientId };
     // Step 3: on a shell that shows it there, the App's own page in the main area (RailAppPage), its item selected.
     if (serverSlug && railAppsOpenInMain()) {
-      event.preventDefault();
       const page = railAppPagePath(serverSlug, app.clientId);
       // Clicked again while its page shows: where that is off the App's origin (a sign-in on the way, a page it
       // went to), back to its homepage; else it stays as it is. From elsewhere, the page where it was left.
@@ -239,18 +252,16 @@ export function useOpenRailApp() {
         go();
         void ensureFreshRailPlaces(serverId);
       } else void ensureFreshRailPlaces(serverId).then(go);
-      return;
+      return true;
     }
     const desktopTabs = appTabsShell();
     const unavailable = () => showUnavailableRailApp({ serverId, clientId: app.clientId, name: app.name });
     if (!desktopTabs && railPlacesFresh(serverId)) {
       // The link opens the homepage itself, at once (no popup blocker).
-      if (usableRailApp(serverId, app.clientId)) return;
-      event.preventDefault();
+      if (usableRailApp(serverId, app.clientId)) return false;
       unavailable();
-      return;
+      return true;
     }
-    event.preventDefault();
     void ensureFreshRailPlaces(serverId).then(() => {
       const usable = usableRailApp(serverId, app.clientId);
       if (!usable) {
@@ -272,14 +283,24 @@ export function useOpenRailApp() {
       }
       openWebPreviewInNewTab(usable.homepageUrl);
     });
+    return true;
   }, [liveLocation, nav, navigate, raftHostnames, serverId, serverSlug]);
+  useLayoutEffect(() => registerRailPageOpener(open), [open]);
+}
+
+/** An App's place clicked (its rail item, its row in More): through openObject, from the rail (useRailPageOpener's rules). */
+export function useOpenRailApp() {
+  return useCallback((event: MouseEvent<HTMLElement>, app: RailPlaceApp) => {
+    openObject({ kind: "page", url: app.homepageUrl, app: { clientId: app.clientId } }, { from: "rail", trigger: event });
+  }, []);
 }
 
 /**
  * Where an App's link that no conversation on screen can take opens instead (raft-design navigation.md: a link to an
  * installed App opens in Raft, never by How web links open): on a shell that keeps rail-owned browsers with the
- * person's places on, the App's page in the main area (the page its place opens, on the rail or not), sent to the
- * link's page (openRailAppAt), for the App whose homepage is on the link's origin; else, as an App's place opens
+ * workspace tabs on (readRailAppsInMainFlagState), the App's page in the main area (the
+ * page its place opens, on the rail or not), sent to the link's page (openRailAppAt), for the App whose homepage is
+ * on the link's origin; else, as an App's place opens
  * there (useOpenRailApp), its tab beside the conversation opened most recently, which comes back. Neither: false,
  * and the caller opens the system browser. WebLinkRouter sets it in Raft Desktop (setAppLinkElsewhere).
  */
@@ -289,7 +310,7 @@ export function useAppLinkElsewhere(): AppLinkElsewhere {
   const raftHostnames = useRaftPermalinkHostnames();
   const nav = useAppNavigate();
   // Behind a ref: react-router hands out a new navigate after a route change, and a new handler would make every
-  // App link on screen ask again (useOpensAsAppTab).
+  // App link on screen ask again (useOpensInRaft).
   const navigate = useNavigate();
   const navigateRef = useRef(navigate);
   useLayoutEffect(() => {
@@ -299,8 +320,8 @@ export function useAppLinkElsewhere(): AppLinkElsewhere {
     const where = (href: string) => {
       const target = webPreviewTarget(href, raftHostnames);
       if (!serverId || !target || !canShowWebPreview(target.href, true)) return null;
-      const placesOn = readServerFeatureFlagState(serverId, RAIL_PLACES_FLAG_KEY) === "enabled";
-      const app = serverSlug && placesOn && railAppsOpenInMain() ? usableRailAppOn(serverId, target.href) : null;
+      const inMainOn = readRailAppsInMainFlagState(serverId) === "enabled";
+      const app = serverSlug && inMainOn && railAppsOpenInMain() ? usableRailAppOn(serverId, target.href) : null;
       if (app && serverSlug) return { kind: "page" as const, url: target.href, clientId: app.clientId, serverId, serverSlug };
       const recent = appTabsShell() ? readRecentConversation(serverId) : null;
       return recent ? { kind: "recent" as const, url: target.href, recent } : null;

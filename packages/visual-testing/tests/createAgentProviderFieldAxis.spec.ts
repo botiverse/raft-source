@@ -6,10 +6,10 @@ import type { RuntimeFormV2Mock } from "./runtimeFormV2Mock";
  * task #9, remaining non-schema migrated inputs.
  *
  * These render only for runtimes the pre-existing cases never offered: the
- * built-in provider's key and gateway Base URL need `builtin`, and the Pi
- * provider key needs `pi`. Every earlier case seeds ["claude","codex"], so the
- * runtime select rendered, opened, and was simply empty of those options — the
- * inputs were unreachable, not merely undriven. Hence the two new cases.
+ * built-in provider's key and gateway Base URL need `builtin`. Every earlier
+ * case seeds ["claude","codex"], so the runtime select rendered, opened, and
+ * was simply empty of that option — the inputs were unreachable, not merely
+ * undriven. Hence this case.
  *
  * Reviewer note (@Dozy's counterfactual): a tooth that only measures whichever
  * inputs happen to be on screen cannot show a migration point is covered. So the
@@ -24,7 +24,7 @@ type Metrics = { fontSize: string; fontWeight: string; lineHeight: string };
  * The runtime form is the protocol v2 one (task #8), served from the real
  * fixtures in packages/runtime-form/fixtures (Built-in's provider/model lists
  * are not in the fixtures; see `builtinSources`). In v2 the key's label is the
- * form's own "API Key" for every provider (v1 prefixed the provider name), a
+ * form's own "API key" for every provider (v1 prefixed the provider name), a
  * required field's label carries no mark (only optional ones are marked), and Model is
  * a provider-dependent searchable combobox whose INPUT is measured here too —
  * it is the provider-dependent control that replaced v1's gateway model input.
@@ -32,24 +32,13 @@ type Metrics = { fontSize: string; fontWeight: string; lineHeight: string };
  */
 const STATES = [
   { caseId: "builtin-provider-dialog", runtimeId: "builtin", providerField: "providerId", provider: "DeepSeek",
-    expect: ["API Key", "Model"] },
+    expect: ["API key", "Model"] },
   { caseId: "builtin-provider-dialog", runtimeId: "builtin", providerField: "providerId", provider: "OpenAI Compatible",
-    expect: ["API Key", "Base URL", "Model"] },
-  { caseId: "pi-provider-dialog", runtimeId: "pi", providerField: "provider", provider: "DeepSeek",
-    expect: ["API Key", "Model"] },
+    expect: ["API key", "Base URL", "Model"] },
 ] as const;
 
 const FORMS: Record<string, RuntimeFormV2Mock> = {
   builtin: { runtimeId: "builtin", form: runtimeFormFixture("builtin.form.json"), sources: builtinSources() },
-  pi: {
-    runtimeId: "pi",
-    form: runtimeFormFixture("pi.form.json"),
-    sources: {
-      provider: runtimeFormFixture("pi.option-source.provider.json"),
-      model: runtimeFormFixture("pi.option-source.fallback.json"),
-      providerModel: runtimeFormFixture("pi.option-source.provider-model.json"),
-    },
-  },
 };
 
 async function primeCatalog(page: import("@playwright/test").Page, runtimeId: string) {

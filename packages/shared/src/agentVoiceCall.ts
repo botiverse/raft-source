@@ -34,9 +34,22 @@ export type AgentVoiceCallStarted = { callId: AgentVoiceCallId; room: AgentVoice
  * Why a call did not start (409 `{code}`):
  * - `voice_call_unavailable`: calls are not set up on this deployment, or holt-live refused or failed;
  * - `agent_offline`: the agent's Computer did not answer (send it a message instead);
- * - `unsupported_runtime`: the agent runs outside Raft's Computer and cannot be asked.
+ * - `unsupported_runtime`: nothing on the agent's Computer can answer the call's questions: not Claude (agentRuntimeTakesVoiceCalls), and no voice Worker (`agent:voice-worker:v1`, MachineVoiceWorkerFields).
  */
 export type AgentVoiceCallRefusalCode = "voice_call_unavailable" | "agent_offline" | "unsupported_runtime";
+
+/**
+ * Whether an agent on this runtime can be called through the side ask: its
+ * Computer answers the call's questions (`ask_agent`) with a read-only fork
+ * of its session, which only Claude has (agentSideAsk.ts). An agent on any
+ * runtime can also be called when its Computer has the voice Worker
+ * (#proj-raft-computer:#180, `agent:voice-worker:v1`, the machine list's
+ * `voiceWorker`). With neither, the web shows no Call button and the server
+ * refuses the start (`unsupported_runtime`).
+ */
+export function agentRuntimeTakesVoiceCalls(runtime: string | null | undefined): boolean {
+  return runtime === "claude";
+}
 
 /** The longest call, in minutes (holt-live `max_minutes`). */
 export const AGENT_VOICE_CALL_MAX_MINUTES = 15;

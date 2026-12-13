@@ -27,8 +27,6 @@ import { mountArtifactAgentApi, mountArtifactInternals, mountArtifactPublicWebAp
 import { mountArtifactPublicPage } from "./publicPage";
 import { artifactNoticeDeliveryVerdicts, flushDueArtifactNotices } from "./notices";
 import { purgeArtifactsOfServer } from "./purge";
-import { publishArtifactAsForCore } from "./publishAs";
-import { readArtifactAsUserForCore } from "./readAsUser";
 import { artifactHomes, deletedArtifactHomes } from "./visibility";
 import { ARTIFACT_LINK_ID_HOSTS, artifactIdOfLink, parseArtifactObjectRef, summarizeArtifacts, summarizeDeletedArtifacts } from "./webCards";
 import { purgeExpiredArtifactDrafts } from "./webReviews";
@@ -86,11 +84,6 @@ export const artifactsApp: FirstPartyApp = {
   },
   // Core's search (§五): titles only, the same search as the agent list's `query` (search.ts).
   search: (input) => searchArtifactsForCore(input),
-  // A personal assistant reads as its owner (#proj-assistant:#31): the web's checks, the owner as reader; core adds its own limits.
-  actingFor: {
-    readAsUser: (input) => readArtifactAsUserForCore(input),
-    publishAs: (input) => publishArtifactAsForCore(input),
-  },
   routes: {
     agentApi: (mount) => mountArtifactAgentApi(mount),
     webApi: (mount) => mountArtifactWebApi(mount),

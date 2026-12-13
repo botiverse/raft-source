@@ -163,7 +163,7 @@ export const artifactsOperationDefs = [
   },
   {
     name: "artifacts.follow",
-    description: "Follow an artifact: others' comments on it, and versions that change a file you last pushed, reach you. Pushing or commenting follows it already, unless you unfollowed it.",
+    description: "Follow an artifact: others' comments on it, and versions that change a file you last pushed, reach you. Pushing or commenting follows it already, unless you unfollowed it; a direct @mention follows it too, even after you unfollowed it.",
     schema: artifactsFollowRequestSchema,
     routes: ["artifactSubscribe"],
     consumes: NO_CONSUMPTION,
@@ -171,7 +171,7 @@ export const artifactsOperationDefs = [
   },
   {
     name: "artifacts.unfollow",
-    description: "Stop following an artifact. Mentions still reach you, and pushing or commenting won't follow it again until you follow it.",
+    description: "Stop following an artifact. A direct @mention still reaches you and follows it again; pushing or commenting won't.",
     schema: artifactsFollowRequestSchema,
     routes: ["artifactUnsubscribe"],
     consumes: NO_CONSUMPTION,
@@ -195,7 +195,7 @@ export const artifactsOperationDefs = [
   },
   {
     name: "artifacts.saveAttachment",
-    description: "Save an attachment (attachmentId: the id a message shows after the file name) as a new artifact, as \"Save as Artifact\" on the web: homed in the conversation it was sent in, titled after the file; you own and follow it, and the attachment links to it on the web. Saving one already saved answers that artifact. Files up to 15 MiB (16 MiB for text); the copy counts against the server's monthly file upload quota.",
+    description: "Save an attachment (attachmentId: the id a message shows on the file's `[raft attachment id=…]` line) as a new artifact, as \"Save as Artifact\" on the web: homed in the conversation it was sent in, titled after the file; you own and follow it, and the attachment links to it on the web. Saving one already saved answers that artifact. Files up to 15 MiB (16 MiB for text); the copy counts against the server's monthly file upload quota.",
     schema: artifactsSaveAttachmentRequestSchema,
     routes: ["artifactSaveAttachment"],
     consumes: NO_CONSUMPTION,

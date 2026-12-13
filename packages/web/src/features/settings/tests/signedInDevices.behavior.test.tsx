@@ -19,6 +19,9 @@ import { IntlProviderWrapper } from "../../../i18n/IntlProviderWrapper";
 import { LocaleProvider } from "../../../i18n/LocaleProvider";
 import { useAuthStore } from "../../../store/authStore";
 import { SignedInDevicesSection } from "../account/SignedInDevicesSection";
+import { AccountSignOutSection } from "../account/AccountSignOutSection";
+import { setToastManager } from "../../../components/toastBridge";
+import { hasPendingServerSignOut, stopServerSignOutRetry } from "../../../store/signOut";
 
 const CURRENT = "11111111-1111-4111-8111-111111111111";
 const LAPTOP = "22222222-2222-4222-8222-222222222222";
@@ -143,7 +146,8 @@ test("the list: This device first with its badge and no action, the others with 
   const current = await screen.findByTestId(`signed-in-device-${CURRENT}`);
   assert.ok(within(current).getByText("Web"));
   assert.ok(within(current).getByText("This device"));
-  assert.ok(within(current).getByText(/Version 2\.4\.1 · Signed in .* · Active now/));
+  // This device is always active now: its badge says so, the facts don't repeat it.
+  assert.ok(within(current).getByText(/^Version 2\.4\.1 · Signed in [^·]*$/));
   assert.equal(within(current).queryByRole("button") === null, true);
 
   const laptop = screen.getByTestId(`signed-in-device-${LAPTOP}`);
@@ -482,6 +486,53 @@ test("a failure other than a refusal stays in the dialog", async () => {
   assert.equal(within(dialog).queryByText("boom") === null, true);
 });
 
+// #proj-deploy:#50 (Cody): signing out on 503 primary_unavailable is never shown
+// as done; the server may or may not have ended the sign-in.
+const PRIMARY_UNAVAILABLE = () => httpError(503, { error: "The database is temporarily unavailable", code: "primary_unavailable" });
+const SIGN_OUT_UNCONFIRMED = "Couldn't confirm you were signed out. Check and try again once service is back.";
+const SIGNED_OUT_SERVER_UNCONFIRMED = "Signed out on this device. The server hasn't confirmed yet; we'll retry automatically once service is back.";
+
+test("signing out a device on 503 primary_unavailable says it is unconfirmed and stays in the dialog", async () => {
+  stubApi(twoDevices, { [`DELETE /me/sessions/${PHONE}`]: [fail(PRIMARY_UNAVAILABLE())] });
+  renderSection();
+
+  const dialog = await openRowSignOut(PHONE);
+  await confirm(dialog);
+  assert.ok(await within(dialog).findByText(SIGN_OUT_UNCONFIRMED));
+  assert.equal(within(dialog).queryByText("Couldn't sign out. Try again.") === null, true);
+});
+
+// Tenny's decision: Settings › Log out always signs out this device; only the
+// server half is unconfirmed, said in a notice and retried in memory.
+test("Settings › Log out on 503 primary_unavailable signs out here and says the server has not confirmed yet", async () => {
+  const calls = stubApi(twoDevices, { "POST /auth/logout": [fail(PRIMARY_UNAVAILABLE())] });
+  const logout = vi.fn();
+  const originalLogout = useAuthStore.getState().logout;
+  const toasts: Array<{ title: string }> = [];
+  setToastManager({ add: (toast) => { toasts.push(toast); return "toast-1"; } });
+  useAuthStore.setState({ refreshToken: "refresh-1", logout } as never);
+  try {
+    render(
+      <LocaleProvider>
+        <IntlProviderWrapper>
+          <AccountSignOutSection />
+        </IntlProviderWrapper>
+      </LocaleProvider>,
+    );
+    fireEvent.click(screen.getByTestId("account-logout"));
+    await clickWhenEnabled(await screen.findByTestId("account-logout-confirm-button"));
+    await waitFor(() => assert.deepEqual(logout.mock.calls, [["explicit_user_logout", { serverAsked: true }]]));
+    assert.deepEqual(toasts.map((toast) => toast.title), [SIGNED_OUT_SERVER_UNCONFIRMED]);
+    assert.deepEqual(writes(calls).map((call) => call.url), ["/auth/logout"]);
+    assert.ok(screen.queryByText(SIGN_OUT_UNCONFIRMED) === null, "not the \"couldn't confirm you were signed out\" line");
+    assert.equal(hasPendingServerSignOut(), true, "the server sign-out is retried");
+  } finally {
+    stopServerSignOutRetry();
+    setToastManager(null);
+    useAuthStore.setState({ logout: originalLogout, refreshToken: null } as never);
+  }
+});
+
 // Refusal P3 slice B4 (#wg-ax:#13): the 404 is the honest signal for "gone"
 // (session_not_found only names it); anything else says the server's sentence.
 test("a sign-in gone, in the old shape (the code as error): the same quiet refresh", async () => {
@@ -567,7 +618,7 @@ test("I no longer have it names each Computer, its server and agents, and how to
   assert.ok(within(named).getByText("This will disconnect:"));
   const computers = within(named).getAllByTestId("disconnect-preview-computer");
   assert.deepEqual(computers.map((row) => row.textContent), ["studio-macAcme · 2 agents stop", "build-boxAcme · No agents on it"]);
-  assert.match(within(named).getByTestId("disconnect-preview-reconnect").textContent ?? "", /raft-computer setup --machine/);
+  assert.match(within(named).getByTestId("disconnect-preview-reconnect").textContent ?? "", /follow the steps on its page under Computers/);
   assert.doesNotMatch(named.textContent ?? "", /agent key|raft CLI/);
   // The count line stays.
   assert.ok(within(dialog).getByTestId("sign-out-device-lost-reach"));

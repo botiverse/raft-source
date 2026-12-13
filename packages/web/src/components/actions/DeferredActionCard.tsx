@@ -21,13 +21,14 @@ const DeferredActionCardContent = deferredPanel<ActionCardProps>(() =>
  * never pulls runtime action-card helpers into the first download.
  */
 function isActionCardLikelyExpanded(
-  metadata: Pick<ActionCardMetadata, "state" | "expiresAt"> | undefined,
+  metadata: (Pick<ActionCardMetadata, "state" | "expiresAt"> & { action?: { type: string } }) | undefined,
 ): boolean {
   if (!metadata) return false;
   const { state, expiresAt } = metadata;
   if (state === "frozen" || state === "reconfirm_required") return true;
   if (state !== undefined && state !== "prepared") return false;
-  if (expiresAt) {
+  // A question card past its time stays open (soft expiry, #triage:#763).
+  if (expiresAt && metadata.action?.type !== "question:ask") {
     const at = Date.parse(expiresAt);
     if (Number.isFinite(at) && Date.now() > at) return false;
   }
@@ -46,7 +47,7 @@ export function ActionCardLoadingPlaceholder({
   metadata,
   delay,
 }: {
-  metadata?: Pick<ActionCardMetadata, "state" | "expiresAt">;
+  metadata?: Pick<ActionCardMetadata, "state" | "expiresAt"> & { action?: { type: string } };
   delay?: number;
 }) {
   const shown = useListSkeletonShown(delay);

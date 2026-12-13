@@ -7,18 +7,21 @@
 // name stays as it was; a live editor and a system edit carry no mark.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { agentApiMessageEnvelopeSchema, type AgentApiMessageEnvelope } from "@botiverse/raft-shared";
 
 import { createApiTest } from "../test/integration/apiTest";
 import type { createSeed } from "../test/integration/seed";
 import { seedPreV2Tasks } from "../test/integration/preV2Task";
 import { getDb } from "../db/index";
-import { taskEvents, tasks, users } from "../db/schema";
+import { agents, servers, taskEvents, tasks, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent, deleteAgent } from "../services/agentService";
 import { addAgent } from "../services/channelService";
-import { refreshQueuedAgentTaskProjections, toAgentTaskCurrentProjection, withAgentTaskAssigneeMarks, withProjectedTaskFacts } from "../services/messageTaskProjection";
+import { registerMachine } from "../services/machineService";
+import { placeAgentOnMachine } from "../test/agentMachineFixture";
+import { withAgentAccountMarks } from "../services/agentAccountMarks";
+import { refreshQueuedAgentTaskProjections, toAgentTaskCurrentProjection, withProjectedTaskFacts } from "../services/messageTaskProjection";
 import * as taskService from "../services/taskService";
 
 const test = createApiTest();
@@ -107,6 +110,42 @@ test("a deleted agent's edit is marked: its stored handle is one another agent m
     };
   });
   assert.deepEqual(read.editor, { type: "agent", name: handle, mark: true });
+});
+
+/** An agent of another server, and what closing that server (`closed`), the closed-server purge (`purged`: the row kept, not deleted, renamed) or reopening it leaves. */
+async function agentOfAnotherServer(seed: ReturnType<typeof createSeed>, suffix: string) {
+  const other = await seed.server({ owner: await seed.human() });
+  const agent = await createAgent(other.id, `Elsewhere${suffix}`, { runtime: "claude", model: "sonnet" });
+  const placeholder = `deleted-agent-${agent.id.replaceAll("-", "")}`;
+  return {
+    agent,
+    placeholder,
+    leave: async (state: "purged" | "closed" | "reopened") => {
+      await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, other.id));
+      if (state === "purged") await getDb().update(agents).set({ name: placeholder, displayName: null }).where(eq(agents.id, agent.id));
+      if (state === "reopened") await getDb().update(servers).set({ deletedAt: null }).where(eq(servers.id, other.id));
+    },
+  };
+}
+
+test("an edit by an agent of a closed server is marked, purged (the placeholder name) or not; a reopened server's agent carries no mark", async ({ app, seed }) => {
+  for (const state of ["purged", "closed", "reopened"] as const) {
+    let made!: Awaited<ReturnType<typeof agentOfAnotherServer>>;
+    const read = await editedTaskAsAnAgentReads({ app, seed }, async ({ suffix, owner, channelId }) => {
+      made = await agentOfAnotherServer(seed, suffix);
+      return {
+        // Only a member of the conversation may edit: the owner does, then the event names the agent (an edit made while it could).
+        editor: { type: "user", id: owner.id },
+        change: async () => {
+          const taskIds = (await getDb().select({ id: tasks.id }).from(tasks).where(eq(tasks.channelId, channelId))).map((row) => row.id);
+          await getDb().update(taskEvents).set({ actorType: "agent", actorId: made.agent.id }).where(inArray(taskEvents.taskId, taskIds));
+          await made.leave(state);
+        },
+      };
+    });
+    if (state === "reopened") assert.deepEqual(read.editor, { type: "agent", name: made.agent.name }, state);
+    else assert.deepEqual(read.editor, { type: "agent", name: state === "purged" ? made.placeholder : made.agent.name, mark: true }, state);
+  }
 });
 
 test("a deleted person's edit (a retired account, named by its tombstone) is marked", async ({ app, seed }) => {
@@ -270,6 +309,67 @@ test("a deleted agent's claim is released; one that was not (a stale claim) is m
   assert.deepEqual(stale.source, { id: agentId, name: handle, mark: true });
 });
 
+test("a task still assigned to an agent of a closed server is marked in both shapes, purged (the placeholder name) or not; a reopened server's agent carries no mark", async ({ app, seed }) => {
+  for (const state of ["purged", "closed", "reopened"] as const) {
+    let made!: Awaited<ReturnType<typeof agentOfAnotherServer>>;
+    const read = await assignedTaskAsAnAgentReads({ app, seed }, async ({ suffix, owner }) => {
+      made = await agentOfAnotherServer(seed, suffix);
+      return {
+        // Claimed by a person of this server, then the row names the agent: a claim nothing released.
+        assignee: { type: "user", id: owner.id },
+        change: async (taskId) => {
+          await getDb().update(tasks).set({ claimedByType: "agent", claimedById: made.agent.id }).where(eq(tasks.id, taskId));
+          await made.leave(state);
+        },
+      };
+    });
+    const name = state === "purged" ? made.placeholder : made.agent.name;
+    const expected = { id: made.agent.id, name, mark: state === "reopened" ? undefined : true };
+    assert.deepEqual(read.single, expected, state);
+    assert.deepEqual(read.source, expected, state);
+  }
+});
+
+test("the assignee's mark on the other read paths: resolve (both routes) and the older history route", async ({ app, seed }) => {
+  const suffix = randomUUID().slice(0, 8);
+  const owner = await seed.human({ name: `tygg-${suffix}` });
+  const retired = await seed.human({ name: `gone-${suffix}` });
+  const server = await seed.server({ owner, members: [retired] });
+  const channel = await seed.channel({ server, members: [owner, retired], name: `paths-${suffix}` });
+  const reader = await createAgent(server.id, `Reader${suffix}`, { runtime: "claude", model: "sonnet" });
+  await addAgent(channel.id, reader.id);
+  const { machine, apiKey: machineKey } = await registerMachine(server.id, owner.id, `paths-machine-${suffix}`);
+  await placeAgentOnMachine(reader.id, machine.id);
+  const { apiKey } = await mintAgentCredential({ agentId: reader.id, scopes: ["read"], name: `tp-${suffix}`, issuedVia: "computer", createdByUserId: null });
+  const { tasks: [liveTask, goneTask], hostMessages: [liveHost, goneHost] } = await seedPreV2Tasks(channel.id, "user", owner.id, [{ title: "Held by a live person" }, { title: "Held by a person retired since" }]);
+  assert.notEqual(typeof await taskService.claimTask(liveTask!.id, "user", owner.id), "string");
+  assert.notEqual(typeof await taskService.claimTask(goneTask!.id, "user", retired.id), "string");
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, retired.id));
+
+  const machineHeaders = { Authorization: `Bearer ${machineKey}`, "Content-Type": "application/json" };
+  const expected = { live: { name: owner.name, mark: undefined }, gone: { name: retired.name, mark: true } };
+  const snake = (row: Record<string, unknown> | undefined) => ({ name: row?.task_assignee_name, mark: row?.task_assignee_no_current_handle });
+
+  // Resolve, the agent API and the older route: one builder.
+  for (const url of [(id: string) => `${app.baseUrl}/internal/agent-api/messages/${id}/resolve`, (id: string) => `${app.baseUrl}/internal/agent/${reader.id}/messages/${id}/resolve`]) {
+    const headers = url("x").includes("/agent-api/") ? { Authorization: `Bearer ${apiKey}` } : machineHeaders;
+    const read: Record<string, unknown> = {};
+    for (const [key, host] of [["live", liveHost], ["gone", goneHost]] as const) {
+      const response = await fetch(url(host!.id), { headers });
+      assert.equal(response.status, 200, await response.clone().text());
+      read[key] = snake((await response.json() as { message: Record<string, unknown> }).message);
+    }
+    assert.deepEqual(read, expected, url("x"));
+  }
+
+  // The older history route: camelCase rows.
+  const history = await fetch(`${app.baseUrl}/internal/agent/${reader.id}/history?channel=${encodeURIComponent(`#${channel.name}`)}&consume=false`, { headers: machineHeaders });
+  assert.equal(history.status, 200, await history.clone().text());
+  const rows = (await history.json() as { messages: Array<Record<string, unknown>> }).messages;
+  const camel = (id: string) => { const row = rows.find((each) => each.id === id); return { name: row?.taskAssigneeName, mark: row?.taskAssigneeNoCurrentHandle }; };
+  assert.deepEqual({ live: camel(liveHost!.id), gone: camel(goneHost!.id) }, expected);
+});
+
 test("a queued delivery keeps the assignee's mark with the name it keeps, and drops both when the assignee changed", async ({ seed }) => {
   const owner = await seed.human();
   const server = await seed.server({ owner });
@@ -286,22 +386,25 @@ test("a queued delivery keeps the assignee's mark with the name it keeps, and dr
   assert.equal("task_assignee_no_current_handle" in changed!, false);
 });
 
-test("the assignee mark is for agents only, and a lookup that fails marks every assignee on the page", async ({ seed }) => {
+test("the assignee mark is for agents only; an assignee is marked unless found live, and a lookup that fails marks every assignee on the page", async ({ seed }) => {
   const live = await seed.human();
   const retired = await seed.human();
   await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, retired.id));
   const rows = [
-    { id: "a", taskAssigneeType: "user", taskAssigneeId: live.id, taskAssigneeName: live.name },
-    { id: "b", taskAssigneeType: "user", taskAssigneeId: retired.id, taskAssigneeName: retired.name },
-    { id: "c", taskAssigneeType: null, taskAssigneeId: null, taskAssigneeName: null },
+    { id: "a", messageType: "system", taskAssigneeType: "user", taskAssigneeId: live.id, taskAssigneeName: live.name },
+    { id: "b", messageType: "system", taskAssigneeType: "user", taskAssigneeId: retired.id, taskAssigneeName: retired.name },
+    { id: "c", messageType: "system", taskAssigneeType: null, taskAssigneeId: null, taskAssigneeName: null },
+    // Marked unless found live: an assignee with no row, one of a kind that is neither a person nor an agent, an id that is not one.
+    { id: "d", messageType: "system", taskAssigneeType: "agent", taskAssigneeId: randomUUID(), taskAssigneeName: "ghost" },
+    { id: "e", messageType: "system", taskAssigneeType: "team", taskAssigneeId: live.id, taskAssigneeName: "team" },
+    { id: "f", messageType: "system", taskAssigneeType: "user", taskAssigneeId: "not-an-id", taskAssigneeName: "odd" },
   ];
-  const marked = await withAgentTaskAssigneeMarks(rows);
-  assert.deepEqual(marked.map((row) => row.taskAssigneeNoCurrentHandle), [undefined, true, undefined]);
+  const marked = await withAgentAccountMarks(rows);
+  assert.deepEqual(marked.map((row) => row.taskAssigneeNoCurrentHandle), [undefined, true, undefined, true, true, true]);
   // The rows handed in (the ones people's clients are served from) are not touched.
   assert.equal(rows.some((row) => "taskAssigneeNoCurrentHandle" in row), false);
-  assert.equal(marked[0], rows[0]);
   // A name that could not be checked is not written as a handle.
   const failing = { select: () => { throw new Error("no database"); } } as never;
-  const unchecked = await withAgentTaskAssigneeMarks(rows, failing);
-  assert.deepEqual(unchecked.map((row) => row.taskAssigneeNoCurrentHandle), [true, true, undefined]);
+  const unchecked = await withAgentAccountMarks(rows, failing);
+  assert.deepEqual(unchecked.map((row) => row.taskAssigneeNoCurrentHandle), [true, true, undefined, true, true, true]);
 });

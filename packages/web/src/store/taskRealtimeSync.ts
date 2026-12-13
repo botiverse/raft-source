@@ -5,6 +5,7 @@ import { useThreadStore } from "./threadStore";
 import { forgetDeletedTaskRef } from "../components/task/useTaskRefTask";
 import { findKnownTaskById } from "../components/task/useTaskConversationTask";
 import { askTaskWaitingRow } from "./inboxTaskWaiting";
+import { dropShownTaskConversation } from "./shownTaskConversations";
 
 export type TaskRealtimeSocket = {
   on: (event: string, handler: (data: any) => void) => unknown;
@@ -34,13 +35,15 @@ export type TaskDeletedEvent = { channelId: string; taskId: string; conversation
  * A deleted task (`task:deleted`): drop it from the boards and, for a task v2
  * task, everything that still shows its conversation (deleted server-side with
  * it): the Activity and Unfollowed rows, the followed-list row, the task
- * dialog open on it, and a `#channel:#N` chip that fetched it.
+ * dialog or a task tab open on it, and a `#channel:#N` chip that fetched it.
  */
 export function applyTaskDeleted(data: TaskDeletedEvent) {
   useTaskStore.getState().removeTask(data.taskId);
   forgetDeletedTaskRef(data.taskId);
   const conversationChannelId = typeof data.conversationChannelId === "string" ? data.conversationChannelId : null;
   useThreadStore.getState().dropDeletedTaskConversation({ taskId: data.taskId, conversationChannelId });
+  // A task tab showing it can't open any more (shownTaskConversations).
+  dropShownTaskConversation({ taskId: data.taskId, conversationChannelId });
   if (conversationChannelId) useInboxStore.getState().removeConversation(conversationChannelId);
 }
 

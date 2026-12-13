@@ -1058,6 +1058,13 @@ export const fakeArtifactSource: ArtifactSource = {
   },
   ...createFakeReviewRoutes({
     ensureVisible: (id) => { fixtureOf(id); },
+    titleOf: (id) => {
+      try {
+        return fixtureOf(id).card.title;
+      } catch {
+        return null;
+      }
+    },
     commentsOf,
     checkedComment,
     nextCommentId: () => asArtifactCommentId(`fake-c-new-${nextCommentNumber++}`),

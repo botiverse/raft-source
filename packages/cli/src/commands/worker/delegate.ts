@@ -67,7 +67,7 @@ export const workerDelegateCommand = defineCommand(
     arguments: ["[worker]", "[conversations...]"],
     options: [
       { flags: "--post-only", description: "It may only send messages there; the conversations stay yours" },
-      { flags: "--note <text>", description: "What to tell the Worker about these conversations" },
+      { flags: "--note <text>", mayHoldLines: true, description: "What to tell the Worker about these conversations" },
     ],
   },
   async (ctx, worker: string | undefined, given: string[] | undefined, opts: DelegateOptions = {}) => {

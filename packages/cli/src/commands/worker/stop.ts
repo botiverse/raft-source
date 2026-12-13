@@ -1,4 +1,4 @@
-// `raft worker stop <object or worker> [--reason <text>]`
+// `raft worker stop <conversation or worker> [--reason <text>]`
 // -> POST /internal/agent-api/worker/stop
 
 import type { Command } from "commander";
@@ -12,16 +12,16 @@ import { openWorkerApi, whichWorker, workerAnswer } from "./_client";
 import { formatWorkerStopped } from "./_format";
 
 /** Not on the page: stop naming nothing. */
-const STOP_TO_MISSING = "Name the Worker's object or the Worker, e.g. raft worker stop \"#eng:#7\".";
+const STOP_TO_MISSING = "Name the Worker's conversation or the Worker, e.g. raft worker stop \"#eng:#7\".";
 
 export const workerStopCommand = defineCommand(
   {
     name: "stop",
     description: WORKER_STOP_DESCRIPTION,
-    arguments: ["[object-or-worker]"],
+    arguments: ["[conversation or worker]"],
     options: [
-      { flags: "--target <object-or-worker>", description: "The same as the argument: an object ('#eng:#7') or a Worker ('w1')" },
-      { flags: "--reason <text>", description: "Why you take it back" },
+      { flags: "--target <conversation or worker>", description: "The same as the argument: a conversation ('#eng:#7') or a Worker ('w1')" },
+      { flags: "--reason <text>", mayHoldLines: true, description: "Why you take it back" },
     ],
   },
   async (ctx, positional: string | undefined, opts: { target?: string; reason?: string } = {}) => {

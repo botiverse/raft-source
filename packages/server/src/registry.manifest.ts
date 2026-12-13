@@ -2,7 +2,7 @@ import type { MachineToServerMessage } from "@botiverse/raft-shared";
 import type { AgentApiRequestBodyByRoute, AgentApiResponseByRoute } from "@botiverse/raft-shared/src/agentApiContract";
 import type { AgentOrchestrator } from "./services/agentOrchestrator";
 import { REMINDER_DUE_NOTIFICATION_CLASS, REMINDER_INBOX_APP_ID } from "./apps/reminder/sourceAck";
-import { handleReminderFireRequest } from "./apps/reminder/fireRequest";
+import { handleRejectedReminderFireRequest, handleReminderFireRequest } from "./apps/reminder/fireRequest";
 import { handleReminderSourceAck } from "./apps/reminder/sourceAck";
 import {
   createTaskResourceExpiryFollowup,
@@ -44,9 +44,25 @@ export interface BuiltInMachineMessageContext {
   io: import("socket.io").Server | null;
 }
 
+export interface BuiltInMachineMessageRejectedOwnerContext {
+  machineId: string;
+  capabilities: ReadonlySet<string>;
+  send(message: import("@botiverse/raft-shared").ServerToMachineMessage): Promise<boolean>;
+  setReceiptOutcome(
+    attrs: Record<string, unknown>,
+    status?: "ok" | "error",
+  ): void;
+}
+
 export interface BuiltInMachineMessageDispatch {
   agentId: string;
   handle(context: BuiltInMachineMessageContext): Promise<void>;
+  /**
+   * Optional terminal reply when authoritative ownership checks confirm the
+   * sending machine does not hold `agentId` (moved, deleted, or other server).
+   * Must return a uniform non-oracle refusal so callers cannot probe agent existence.
+   */
+  handleRejectedOwner?(context: BuiltInMachineMessageRejectedOwnerContext): Promise<void>;
 }
 
 /**
@@ -60,6 +76,7 @@ export function resolveBuiltInMachineMessageDispatch(
     return {
       agentId: message.agentId,
       handle: (context) => handleReminderFireRequest(message, context),
+      handleRejectedOwner: (context) => handleRejectedReminderFireRequest(message, context),
     };
   }
   return null;

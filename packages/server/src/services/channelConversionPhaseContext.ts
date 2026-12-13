@@ -16,7 +16,7 @@ export type ChannelConversionPhase =
   | "finalize"
   | "done"
   /**
-   * channel_conversion_online_move_v1: the start prepared the channel's own
+   * The online move: the start prepared the channel's own
    * pair (the canonical channel, task identity) in its own transaction; no
    * fence, writers are admitted, new root messages are stored in the
    * canonical channel (onlineMoveCanonicalForRoot). The mover

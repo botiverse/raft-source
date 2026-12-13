@@ -61,6 +61,9 @@ function fakeWs() {
     send(raw: string) { frames.push(JSON.parse(raw) as Frame); },
     close() { this.readyState = 3; },
     terminate() { this.readyState = 3; },
+    // A version-refused socket is parked (parkedRefusedConnections.ts), which listens on it.
+    on() {},
+    off() {},
   };
 }
 

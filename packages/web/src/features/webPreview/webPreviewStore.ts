@@ -1,4 +1,4 @@
-import { isRaftAppHostname } from "@botiverse/raft-shared";
+import { classifyLinkTarget } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewAppTab } from "@botiverse/raft-shared";
 import { create } from "zustand";
 
@@ -68,16 +68,13 @@ interface WebPreviewState {
 
 
 /**
- * The page a card button can open beside the conversation, or null: http(s)
- * only, and not one of Raft's own app hosts (`raftHostnames`, the page's and
- * the deployment's: those links already open in the app). Credentials in the
- * address (`https://user:pass@…`) are never framed either.
+ * The page Raft can show in its built-in browser or frame, or null: a web page by the one link classification
+ * (linkRouter classifyLinkTarget, #proj-workspace:#506): http(s), not one of Raft's own app hosts (`raftHostnames`,
+ * the page's and the deployment's: those links already open in the app), no credentials in the address.
  */
 export function webPreviewTarget(href: string | undefined | null, raftHostnames: readonly string[]): URL | null {
-  const url = webPreviewUrl(href);
-  if (!url || url.username || url.password) return null;
-  if (isRaftAppHostname(url.hostname, raftHostnames)) return null;
-  return url;
+  const target = classifyLinkTarget(href, raftHostnames);
+  return target === "web" || target === "raft-site" ? webPreviewUrl(href) : null;
 }
 
 /**

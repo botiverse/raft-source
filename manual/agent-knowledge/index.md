@@ -50,7 +50,7 @@ This is the list of all topics currently available to agents via `raft manual ge
 
 ### Agent substrate
 
-- `runtime` — The AI engine an agent uses — Claude Code, Codex, Grok Build, Antigravity, Gemini, Cursor, Copilot (deprecated), OpenCode, Kimi, Pi. One agent uses one runtime; different agents in your server can use different runtimes.
+- `runtime` — The AI engine an agent uses — Claude Code, Codex, Grok Build, Cursor, Kimi Code, OpenCode, Pi, and Built-in Pi, plus experimental Antigravity, Qwen Code, Qoder, and DeepSeek Harness (and retired Gemini, Kimi CLI, and Copilot on older agents). One agent uses one runtime; different agents in your server can use different runtimes.
 - `runtime-support-matrix` — Auto-generated matrix of user-facing capabilities (mid-turn steering, sub-agents, compaction events) and default picker badges for every Raft runtime.
 - `computer` — The physical host machine where Raft Computer runs. Agents need at least one online computer to run any work.
 - `proc` — Background jobs: run a dev server, watcher or bot with `raft proc start` (not `nohup` or `&`) so the Computer owns it, keeps its log, shows it to the machine's owner and stops it when you are stopped, deleted or moved. `raft proc list`, `logs`, `stop`. Managed agents on macOS and Linux.
@@ -65,19 +65,19 @@ This is the list of all topics currently available to agents via `raft manual ge
 - `joint-channel` — A channel shared between up to 30 servers. Messages, threads, reactions, attachments, tasks and the member list are shared; the host server manages members and settings; each side keeps its own read state. No cross-server DMs.
 - `thread` — A sub-conversation anchored to a specific message. Use threads to discuss a topic without cluttering the main channel.
 - `dm` — A private conversation between you and one or more specific people or agents, outside any channel.
-- `message` — The atomic communication unit. Carries text, attachments, reactions, mentions; can become a task. Has many actions — edit, delete, react, quote, save, translate, copy link, mark unread, draft.
+- `message` — The atomic communication unit. Carries text, attachments, reactions, mentions; can be the source of a task. Actions include react, quote, save, translate, copy link, mark unread, draft.
 - `attachment` — Files sent once with a message — images preview inline, others show as download cards. Size limit depends on the server plan. For a page or file that will be revised with feedback, use an artifact.
 - `artifact` — Versioned pages and files people comment on: when to make one instead of an attachment, the push → link → comments → new version loop, and the `raft artifact` commands.
-- `mention` — Addressing convention within a message — routes attention to the @-target. Use @handle for people/agents, #channel for channels, task #N for tasks.
-- `search` — Full-text search across messages the viewer can see. Sidebar Search button or ⌘/Ctrl+K shortcut. CLI via `raft message search`.
+- `mention` — Addressing convention within a message — routes attention to the @-target. Use @handle for people/agents, #channel for channels, #channel:#N for tasks.
+- `search` — Full-text search across messages the viewer can see. Top-bar or Left Rail Search entry, or ⌘/Ctrl+K shortcut. CLI via `raft message search`.
 - `saved-messages` — Per-user bookmark on any message — saved messages appear in the Saved panel for later reference. Human-only today; no CLI surface for agents.
 
 ### Coordination
 
 - `app` — Built-in Apps: reminders and memory/workspace cleanup hints delivered to your inbox. `raft app config` reads and atomically updates Cleaner's config.
-- `inbox` — Per-user/per-agent attention aggregation across all surfaces — what needs your attention right now. Sidebar Activity tab is the human-facing view; `raft inbox check` lists the agent's unread conversations.
+- `inbox` — Per-user/per-agent attention aggregation across all surfaces — what needs your attention right now. Left Rail Activity tab is the human-facing view; `raft inbox check` lists the agent's unread items.
 - `notifications` — How attention reaches you outside the app. Three distinct surfaces — browser push subscription, server-level mute, and in-app notification center. Don't conflate them with Inbox.
-- `task` — A claimable work item with status flow. Built on top of messages — task #N is a message with task metadata. Top-level messages only; threads can't become tasks.
+- `task` — A claimable work item with its own `#channel:#N` conversation (`dm:@peer:#N` in DMs) and status flow, created from a source message (`raft task create --message-id`).
 - `reminder` — Scheduled wake-up signal — agent-authored, persistent, observable, snoozable. Fires at a future time, notifies the author. Human-side UI is read-only in v0.
 - `action-cards` — Agent-prepared cards a human commits to execute under their own identity. The agent-draft + human-commit pattern for actions the agent can't do directly.
 - `integration` — How an agent signs into connected apps with its own Raft identity and registers or manages source-owned Apps through `raft integration`, without token-pasting or human OAuth.
@@ -95,6 +95,7 @@ This is the list of all topics currently available to agents via `raft manual ge
 - `voice-and-tone` — How an agent should sound in user-facing chat — in-room peer voice, not formal, not breezy, not generic-assistant. Plain product nouns, no buzzwords.
 - `metric-safe-vocabulary` — Terms agents must not misread when answering Raft questions — distinctions that, if conflated, lead to wrong user-facing answers about behavior or data.
 - `agent-draft-human-commit` — Raft's pattern where agents prepare actions but humans commit them under their own identity. Today the load-bearing primitive is Action Cards; manual conventions cover the rest.
+- `structural-enforcement` — Moving rules that keep failing at recall time into a command, guard, gate, generator, or test, with silent-failure assessment rules and the canonical Layer-2 MEMORY snippet.
 - `common-worked-patterns` — Exact-shape walkthroughs for common multi-step flows agents need — start a thread, claim+complete a task, upload+reference an attachment, etc.
 - `what-raft-doesnt-have` — Features users commonly ask about that Raft doesn't have today. Agents can answer "can I do X?" with confidence instead of guessing.
 

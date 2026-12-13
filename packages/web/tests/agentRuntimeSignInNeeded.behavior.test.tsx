@@ -24,8 +24,9 @@ import { runtimeAuthClient } from "../src/utils/runtimeAuthClient";
 import type { RuntimeAuthView } from "../src/utils/runtimeAuthClient";
 import { SidebarAgentActivityBadge } from "../src/features/sidebar/rows/SidebarAgentActivityBadge";
 import { SidebarAgentMeta } from "../src/features/sidebar/rows/SidebarAgentMeta";
-import { ChannelMemberRow } from "../src/components/channel/ChannelMemberList";
-import { AgentActivityInfo } from "../src/components/agent/channelMemberParts";
+import { SidebarPeerRowBody } from "../src/features/sidebar/rows/SidebarPeerRowBody";
+import { ChannelMemberRoleAndActions, ChannelMemberRow } from "../src/components/channel/ChannelMemberList";
+import { AgentActivityInfo, AgentActivityStatus, AgentActivityStatusDetail } from "../src/components/agent/channelMemberParts";
 import { AgentRuntimeSignInRowAction } from "../src/components/agent/AgentRuntimeSignInRowAction";
 import { AgentDMStatus } from "../src/features/channel/AgentDMStatus";
 import { AgentStatusBadge } from "../src/features/agent/AgentStatusBadge";
@@ -146,6 +147,67 @@ test("sidebar: the orange light, \"Sign-in needed\" in place of the runtime, the
   assert.equal(screen.getByTestId("sidebar-agent-sign-in-detail").textContent, SENTENCE, "a screen reader gets the sentence too");
 });
 
+// Kirby (#triage:#710): "Account needs verification" squeezed the agent's
+// name to nothing; the row says the step itself, and gives way before the name
+// (the layout: visual case components.members.agent-status-lines.*).
+test("sidebar: an account that needs verification reads \"Verify account\", the sentence on hover, and is the row's shrinking status", async () => {
+  seed();
+  useAgentStore.setState((state) => ({
+    agents: state.agents.map((a) => ({
+      ...a,
+      runtime: "claude",
+      lastRuntimeError: null,
+      readiness: {
+        state: "blocked",
+        primary: { resource: { kind: "login", key: "shared:claude" }, code: "verification_required", behaviour: "blocked", since: 0 },
+        scope: "computer",
+        actor: "computer_owner",
+        also: [],
+      },
+    })),
+    agentActivities: { [AGENT]: { activity: "online", activityDetail: "", detailKind: "idle" } },
+  }) as never);
+  mount(
+    <div>
+      <span data-testid="badge"><SidebarAgentActivityBadge agentId={AGENT} /></span>
+      <SidebarAgentMeta agentId={AGENT} runtime="claude" />
+    </div>,
+  );
+  const meta = screen.getByTestId("sidebar-agent-attention");
+  assert.equal(meta.textContent, "Verify account");
+  assert.ok(meta.hasAttribute("data-sidebar-agent-status"), "the row's status, which gives way before the name");
+  assert.equal(meta.className.split(" ").includes("truncate"), true, "it ends in an ellipsis");
+  assert.equal(meta.className.split(" ").includes("whitespace-nowrap"), false);
+  assert.equal(lightOf(screen.getByTestId("badge")), "error", "the status dot stays");
+  await tooltipSays(meta, screen.getByTestId("sidebar-agent-attention-detail").textContent!);
+  assert.match(screen.getByTestId("sidebar-agent-attention-detail").textContent ?? "", /verified/);
+});
+
+// #710 review: the row's marks (browser in use, @, draft pencil) beside a
+// status never shrink and never overflow: they are a column of their own, so
+// the status's 40px floor is the status's alone.
+test("sidebar: marks beside a status are their own column; the status alone gives way", () => {
+  seed();
+  mount(
+    <SidebarPeerRowBody
+      avatar={null}
+      displayName="Cindy"
+      description={null}
+      unread={0}
+      mentioned
+      hasDraft
+      browserInUse={{ media: ["camera"], audible: false, muted: false }}
+      agentMeta={<SidebarAgentMeta agentId={AGENT} runtime="kimi-sdk" />}
+    />,
+  );
+  const status = screen.getByTestId("sidebar-agent-sign-in-needed");
+  const marks = screen.getByTestId("sidebar-agent-mention-marker").parentElement!;
+  assert.ok(marks.contains(screen.getByTestId("sidebar-browser-in-use")), "the browser's mark is with the @");
+  assert.equal(marks.contains(status), false, "the status is not in the marks' column");
+  assert.equal(marks.className.split(" ").includes("shrink-0"), true, "the marks never shrink");
+  assert.ok(status.parentElement!.className.includes("min-w-10"), "the status's column keeps 40px");
+});
+
 test("sidebar, zh-CN: 「需要登录」", () => {
   seed();
   render(<TestIntlProvider locale="zh-cn"><SidebarAgentMeta agentId={AGENT} runtime="kimi-sdk" /></TestIntlProvider>);
@@ -154,22 +216,26 @@ test("sidebar, zh-CN: 「需要登录」", () => {
 
 // ── Member list ──────────────────────────────────────────────────────────
 
-function memberRow() {
+/** A channel member list's agent row, as ChannelMembers' members page draws it (the row is the profile button). */
+function memberRow(onRowClick: () => void = () => {}) {
   return (
     <ChannelMemberRow
       type="agent"
       agentId={AGENT}
       name="Cindy"
-      secondary={<AgentActivityInfo agentId={AGENT} fallbackStatus="inactive" />}
-      trailing={<AgentRuntimeSignInRowAction agentId={AGENT} fallbackStatus="inactive" />}
-      onRowClick={() => {}}
+      status={<AgentActivityStatus agentId={AGENT} fallbackStatus="inactive" />}
+      statusDetail={<AgentActivityStatusDetail agentId={AGENT} fallbackStatus="inactive" />}
+      statusAction={<AgentRuntimeSignInRowAction agentId={AGENT} fallbackStatus="inactive" />}
+      trailing={<ChannelMemberRoleAndActions role="admin" actions={null} />}
+      onRowClick={onRowClick}
     />
   );
 }
 
-test("member list: orange light, the full phrase, the sentence as the secondary line, Sign in beside the row's button", async () => {
+test("member list: orange light, the full phrase, the sentence as the secondary line, Sign in right after the status", async () => {
   seed({ source: "stored" });
-  const { container } = mount(memberRow());
+  const openProfile = vi.fn();
+  const { container } = mount(memberRow(openProfile));
   assert.equal(lightOf(container), "error");
   const info = screen.getByTestId("member-row-sign-in-needed");
   assert.equal(info.textContent?.startsWith(PHRASE), true);
@@ -180,8 +246,33 @@ test("member list: orange light, the full phrase, the sentence as the secondary 
   assert.ok(signIn.closest("button") === signIn, "its own button");
   assert.ok(signIn.parentElement?.closest("button") === null, "never inside the row's profile button");
   assert.equal(signIn.getAttribute("aria-label"), "Sign in to Kimi Code", "the button names its runtime");
+  // Kirby (#triage:#710): a Button (outline, chip height), not a grey text
+  // link; on the status line right after the status text, not at the row's
+  // far end beside its role (the layout itself: visual case
+  // components.members.agent-status-lines.*).
+  assert.equal(signIn.getAttribute("data-slot"), "button", "an outline Button, not a text link");
+  assert.ok(signIn.closest("[data-testid=member-page-trailing]") === null, "not in the row's trailing slot");
+  const grid = signIn.closest<HTMLElement>("[data-member-row-status-grid]");
+  assert.ok(grid !== null, "on the row's status grid");
+  // The row places its slots: the status and its action on line 2, the sentence on line 3.
+  const statusCell = info.parentElement!;
+  assert.ok(grid.contains(statusCell), "the status text is on the same grid");
+  assert.ok(signIn.parentElement?.className.includes("row-start-2") && statusCell.className.includes("row-start-2"), "both on the status line");
+  assert.ok(screen.getByTestId("member-row-sign-in-detail").parentElement?.className.includes("row-start-3"), "the sentence on the line under it");
+  assert.ok(info.className.includes("truncate"), "the status text gives way, not the button");
   fireEvent.click(signIn);
   await screen.findByText("Sign in to Kimi Code");
+  assert.equal(openProfile.mock.calls.length, 0, "Sign in does not open the profile");
+  fireEvent.click(screen.getByText("Cindy"));
+  assert.equal(openProfile.mock.calls.length, 1, "the rest of the row still does");
+});
+
+// Rows given their status as one block (`secondary`: a thread's followers) keep both lines, and no grid.
+test("a row with `secondary` (a thread's follower) keeps the status and its sentence in one block", () => {
+  seed({ source: "stored" });
+  const { container } = mount(<ChannelMemberRow type="agent" agentId={AGENT} name="Cindy" secondary={<AgentActivityInfo agentId={AGENT} fallbackStatus="inactive" />} />);
+  assert.equal(screen.getByTestId("member-row-sign-in-needed").textContent, `${PHRASE}${SENTENCE}`);
+  assert.ok(container.querySelector("[data-member-row-status-grid]") === null);
 });
 
 test("member list: no Sign in for a viewer the Computer's sign-in read does not let act", async () => {
@@ -214,7 +305,13 @@ test("DM header: orange light, the full phrase, the sentence on hover, Sign in o
   await tooltipSays(status, SENTENCE);
   assert.equal(screen.getByTestId("agent-dm-status-sign-in-detail").textContent, SENTENCE, "a screen reader gets the sentence too");
   assert.equal(screen.getByTestId("agent-dm-status-sign-in-detail").className.includes("sr-only"), true);
-  fireEvent.click(await screen.findByTestId("agent-dm-status-sign-in"));
+  const signIn = await screen.findByTestId("agent-dm-status-sign-in");
+  // Kirby (#triage:#710): an outline Button right after the status, not a grey text link.
+  assert.equal(signIn.getAttribute("data-slot"), "button", "an outline Button, not a text link");
+  assert.equal(status.compareDocumentPosition(signIn) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING, "after the status");
+  // The dot and the words are one group (#proj-raft-ui:#335); the button follows that group on the same row.
+  assert.equal(signIn.parentElement === status.parentElement?.parentElement, true, "on the status's line");
+  fireEvent.click(signIn);
   await screen.findByText("Sign in to Kimi Code");
 });
 

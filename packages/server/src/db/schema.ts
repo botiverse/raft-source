@@ -3,18 +3,18 @@ import type { SlackIngressReleaseRecord } from "../services/slackVerifiedIngress
 import type { SlackReconciliationScan } from "../services/slackReconciliationScan";
 import type { AgentRuntimeApprovalItem } from "../services/agentRuntimeApprovalItem";
 import type { AgentCliInboxItemsObservation } from "../services/agentCliInboxItems";
-import type { ILinkBotId, ILinkQrcodeHandle, ILinkUserId, WeChatContextToken } from "../services/wechatILinkClient";
 import type { SyncHorizon } from "../services/syncHorizon";
 import { createAppSumoClaimId, type AppSumoClaimId, type AppSumoLicenseKey } from "../services/appSumoContracts";
 import type { SlackHumanMentionSnapshot, SlackMentionCapability, SlackMentionWriteFailures } from "../services/slackMentionReconcileState";
 import type { AppCardEncryptionKey, AppLinkPreviewRevision, AppLinkPreviewVersion } from "@botiverse/raft-shared/src/appLinkPreview";
 import type { SsoConnectionConfig } from "../services/sso/ssoConnectionConfig";
+import type { McpStoredServerInfo } from "../services/managedMcpServerSuggestion";
 import { DISPLAY_LOCALES } from "@botiverse/raft-shared/src/displayLocales";
 import { APP_AGENT_EVENT_OBJECT_STATES, APP_AGENT_EVENT_RELATIONS, type AppNotificationCategory } from "@botiverse/raft-shared/src/appAgentEventFields";
 import type { DisplayLocale } from "@botiverse/raft-shared/src/displayLocales";
-import type { AgentCallApprovalDecidedBy, AgentContextViewGrantId, AgentVoiceCallId, ChannelSideLayout, ComputerRevokedVia, ReadinessFact, ServerRole, StoredShortcutOverrides, WorkerEvent, WorkerEventKind } from "@botiverse/raft-shared";
+import type { AgentCallApprovalDecidedBy, AgentContextViewGrantId, AgentVoiceCallId, ChannelSideLayout, ComputerRevokedVia, FailedTurnFailureClass, FailedTurnTarget, ReadinessFact, ServerRole, StoredShortcutOverrides, WorkerEvent, WorkerEventKind } from "@botiverse/raft-shared";
 import type { ActivityTurnSummary, AnnouncementAudience, AnnouncementAudienceSnapshot, AnnouncementContent, MentionDeliveryTerminalDecision } from "@botiverse/raft-shared";
-import type { DataExportScope, JsonValue, ManagedMcpOAuthClientSetup } from "@botiverse/raft-shared";
+import type { DataExportScope, JsonValue, ManagedMcpOAuthClientSetup, StoredSystemTextPart } from "@botiverse/raft-shared";
 import { pgTable, pgSequence, text, timestamp, integer, bigint, bigserial, uuid, primaryKey, unique, uniqueIndex, index, json, jsonb, boolean, customType, check, date, foreignKey, smallint, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
@@ -29,7 +29,9 @@ import type {
   AgentRuntimeErrorState,
   AgentMessage,
   AgentMigrationControlManifest,
+  AgentMigrationPrecopyRetransmitRound,
   AgentMigrationSourceQuiesceReceipt,
+  AgentMigrationTransportBundleEncryption,
   FeatureFlagRolloutNarrowingOperation,
   FeatureFlagRolloutWideningOperation,
   RuntimeConfig,
@@ -366,6 +368,10 @@ export const appLoginRequests = pgTable("app_login_requests", {
   targetFamilyId: uuid("target_family_id").references((): AnyPgColumn => sessionFamilies.id, { onDelete: "set null" }),
   // step_up only: the StepUpAction the app asked for (stepUpGate.ts), shown on the page.
   stepUpAction: text("step_up_action"),
+  // step_up only: the passkey (webauthn_credentials.id) that answered on the
+  // page, set at approve; completeAppStepUp copies it to the sign-in's
+  // `step_up_passkey_id` when it marks it verified. Plain id, no foreign key.
+  stepUpPasskeyId: uuid("step_up_passkey_id"),
   // The native app that started the request: `ios`, `android` or `harmonyos`,
   // from the start request's X-Raft-Client-Platform header (never its body).
   // Null for any other client, and for rows from before this column. Read
@@ -425,11 +431,9 @@ export const servers = pgTable("servers", {
   publiclyVisible: boolean("publicly_visible").notNull().default(false),
   // public_guest_join_enabled (Task #74, public Guest join) is retired
   // (#wg-rbac:#47) and dropped (migration guest_join_public_column_drop).
-  // Public server SEO (#proj-public-server-seo). Whether a public server's
-  // pages may be indexed on raft.build. Reading stays governed by
-  // publiclyVisible; this only decides search indexing. Default true, but
-  // nothing is exposed by the default alone: the indexing master switch
-  // (public_server_search_index_v0) stays closed until owners are notified.
+  // Public server SEO (#proj-public-server-seo), retired: no code reads or
+  // writes this column since the indexing API and its owner switch were
+  // removed. Kept in the schema until it is dropped separately.
   publicSearchEnabled: boolean("public_search_enabled").notNull().default(true),
   plan: text("plan", { enum: ["free", "founder", "partner", "pro"] }).notNull().default("free"),
   translationEnabled: boolean("translation_enabled").notNull().default(false),
@@ -450,6 +454,10 @@ export const servers = pgTable("servers", {
   // Seeded for servers already on from their earliest task v2 task (migration
   // servers_task_v2_on_since).
   taskV2OnSince: timestamp("task_v2_on_since", { withTimezone: true }),
+  // When the server was closed. Only the owner writes it: the runtime closes
+  // through close_server(id), deleted_at := now() (migration
+  // close_server_owner_function; a trigger refuses any other write), since the
+  // closed-server purge's audit gate counts its 30 days from it.
   deletedAt: timestamp("deleted_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -592,7 +600,10 @@ export const serverMembers = pgTable("server_members", {
   // their order, independent of rail_places. NULL = never saved here: read as
   // the default mobile order, then the usable Apps (never copied from
   // rail_places). Bumped on every write; a write names the version it read.
-  mobileRailPlaces: json("mobile_rail_places").$type<string[]>(),
+  // Written as { places, barCount } once the phone's bar count is set
+  // (#proj-mobile:#456: kept with the list, no column of its own), else the
+  // plain key array as before; read as either (railPlacesService.ts).
+  mobileRailPlaces: json("mobile_rail_places").$type<string[] | { places: string[] | null; barCount: number | null }>(),
   mobileRailPlacesVersion: integer("mobile_rail_places_version").notNull().default(0),
   joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -711,7 +722,7 @@ export const serverLabEnrollments = pgTable("server_lab_enrollments", {
  * unique `(server_id, version_after)` receipt. Task #18 owns all writes.
  */
 export const serverLabAuditEvents = pgTable("server_lab_audit_events", {
-  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
   versionAfter: bigint("version_after", { mode: "number" }).notNull(),
   id: uuid("id").notNull().$defaultFn(() => randomUUID()),
   operation: text("operation", { enum: ["master_access_set", "enrollment_set"] }).notNull(),
@@ -754,11 +765,23 @@ export const featureFlags = pgTable("feature_flags", {
   // Task #205: the flag may be read before login through GET /api/public/feature-flags. Only its
   // kill switch, enabled bit, platform rules and default decide the answer there; no identity rule
   // can match without a user or server.
+  clientPlatforms: jsonb("client_platforms").$type<("web" | "mobile")[]>().notNull().default([]),
+  clientDefaultOn: boolean("client_default_on").notNull().default(false),
   preAuthEvaluable: boolean("pre_auth_evaluable").notNull().default(false),
+  // Flag-level client gate (FeatureFlagClientGate in packages/shared): client OS -> minimum build
+  // number, e.g. {"android": 13100000}. NULL = no gate. A client that does not report a listed OS and
+  // a build at or above its minimum gets the flag off before any rule runs; one that passes goes
+  // through the rules and default unchanged. The CHECK mirrors clientGateError.
+  clientGate: jsonb("client_gate").$type<Partial<Record<"android" | "ios" | "ohos", number>>>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
+  check("feature_flags_client_platforms_valid", sql`jsonb_typeof(${t.clientPlatforms}) = 'array' AND ${t.clientPlatforms} <@ '["web","mobile"]'::jsonb`),
   check("feature_flags_randomization_unit_valid", sql`${t.randomizationUnit} IN ('user', 'server')`),
+  check(
+    "feature_flags_client_gate_valid",
+    sql`${t.clientGate} IS NULL OR (jsonb_typeof(${t.clientGate}) = 'object' AND ${t.clientGate} <> '{}'::jsonb AND NOT jsonb_path_exists(${t.clientGate}, '$.keyvalue() ? (!(@.key == "android" || @.key == "ios" || @.key == "ohos") || @.value.type() != "number" || @.value < 0 || @.value > 9007199254740991 || @.value != @.value.floor())'))`,
+  ),
 ]);
 
 export const featureFlagAudiences = pgTable("feature_flag_audiences", {
@@ -928,7 +951,7 @@ export const serverAgreements = pgTable("server_agreements", {
 
 export const serverMembershipAgreementAudit = pgTable("server_membership_agreement_audit", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
   subjectType: text("subject_type", { enum: ["user", "agent"] }).notNull(),
   subjectId: uuid("subject_id").notNull(),
   agreementId: uuid("agreement_id").references(() => serverAgreements.id),
@@ -951,7 +974,7 @@ export const serverMembershipAgreementAudit = pgTable("server_membership_agreeme
 // realtime refresh is only a post-commit projection of the durable result.
 export const serverMemberRoleAuditEvents = pgTable("server_member_role_audit_events", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
   actorUserId: uuid("actor_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
   targetUserId: uuid("target_user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
   previousRole: text("previous_role", { enum: ["owner", "admin", "member", "guest"] }).notNull(),
@@ -968,13 +991,8 @@ export const serverMemberRoleAuditEvents = pgTable("server_member_role_audit_eve
 // Session families bind refresh-token rotation to durable push revocation.
 /** A session family's scope: see `sessionFamilies.scope`. */
 export type SessionScope = "full" | "device";
-/**
- * A request's session scope (req.sessionScope): a stored family's, or
- * `assistant_as_owner` when a personal assistant acts as its owner on one of
- * the owner's own routes (middleware/assistantAsOwner.ts; no family, never
- * `full`). Never stored.
- */
-export type RequestSessionScope = SessionScope | "assistant_as_owner";
+/** A request's session scope (req.sessionScope): a stored family's. Never stored. */
+export type RequestSessionScope = SessionScope;
 /** Why a session family was retired: see `sessionFamilies.retiredAt`. */
 export type SessionFamilyRetiredReason = "migration";
 
@@ -1007,6 +1025,21 @@ export const sessionFamilies = pgTable("session_families", {
   // login needs it once two-step verification is on (sessionIssueGate.ts).
   secondFactorVerifiedAt: timestamp("second_factor_verified_at", { withTimezone: true }),
   secondFactorMethod: text("second_factor_method").$type<SecondFactorMethod>(),
+  // Which passkey (webauthn_credentials.id) this sign-in used, so removing a
+  // passkey signs out only the sign-ins that used it
+  // (secondFactor/passkeyManagement.ts removePasskey). Plain ids, no foreign
+  // key (passkey rows are kept when removed). Null on families from before
+  // the columns; removal treats families created before
+  // SESSION_FAMILY_PASSKEY_IDS_CUTOFF (db/sessionFamilyPasskeyIds.ts) as old.
+  //   sign_in_passkey_id: the passkey that completed the sign-in (its second
+  //     step, or passkey sign-in), or for an app login the approver's
+  //     passkey; written once by createSession.
+  //   step_up_passkey_id: the passkey of the latest step-up that marked this
+  //     family verified (POST /step-up, POST /enable, app web step-up when
+  //     redeemed); overwritten by each one, cleared by one answered without
+  //     a passkey.
+  signInPasskeyId: uuid("sign_in_passkey_id"),
+  stepUpPasskeyId: uuid("step_up_passkey_id"),
   // When this sign-in last proved the person again (re-authentication before
   // a sensitive change such as adding a passkey); the family's created_at
   // counts as one too. Set by the password re-authentication route, read by
@@ -1405,8 +1438,8 @@ export const agents = pgTable("agents", {
  */
 export const agentConfigChangeEvents = pgTable("agent_config_change_events", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
-  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "restrict" }),
   changedAt: timestamp("changed_at", { withTimezone: true }).notNull().defaultNow(),
   /** Who made the change; null when the code path does not know. */
   actorKind: text("actor_kind", { enum: ["user", "agent", "system"] }),
@@ -1436,12 +1469,12 @@ export const agentConfigChangeEvents = pgTable("agent_config_change_events", {
  */
 export const agentOperatorEvents = pgTable("agent_operator_events", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
-  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "restrict" }),
   occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
   actorKind: text("actor_kind", { enum: ["user", "system", "app"] }).notNull(),
   /** The person for `user`; null for `system`, or once that person's account is deleted. */
-  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "restrict" }),
   /**
    * App agent runtime control was removed (2026-11-26, #proj-apps:#105). Its
    * `app` actor kind and these columns stay (migration 0802 ran in production
@@ -1566,6 +1599,42 @@ export const agentMigrations = pgTable("agent_migrations", {
   transportUploadCompletedAt: timestamp("transport_upload_completed_at", { withTimezone: true }),
   sourceQuiesceReceipt: jsonb("source_quiesce_receipt").$type<AgentMigrationSourceQuiesceReceipt>(),
   sourceQuiescedAt: timestamp("source_quiesced_at", { withTimezone: true }),
+  // Two-pass transfer (#wg-agent-migration:#32 §C, agent_migration_precopy_v0).
+  // Set at start only when the flag is on and both Computers advertise
+  // precopy: the source copies the workspace once while the agent still runs
+  // (pass 1), and messages keep reaching the agent until the earliest of
+  // precopy end, source quiesce, or this deadline (agentMigrationPrecopyDelivers).
+  // Null: a single-pass move, exactly as before.
+  precopyDeadlineAt: timestamp("precopy_deadline_at", { withTimezone: true }),
+  // The source's /resumable/precopy/begin (first one stands).
+  precopyStartedAt: timestamp("precopy_started_at", { withTimezone: true }),
+  // The source's /resumable/precopy/end: pass 1 is over (staged or abandoned)
+  // and the source drains next; messages queue from here.
+  precopyEndedAt: timestamp("precopy_ended_at", { withTimezone: true }),
+  // Pass 1's own control manifest and chunk set (/resumable/precopy/*, chunk
+  // receipts in agent_migration_precopy_chunk_receipts), for the current
+  // transport generation; a reprovision clears them with the generation.
+  precopyControlManifest: jsonb("precopy_control_manifest").$type<AgentMigrationControlManifest>(),
+  precopyControlSha256: text("precopy_control_sha256"),
+  // Every pass-1 chunk is in object storage; the target may download it.
+  precopyUploadCompletedAt: timestamp("precopy_upload_completed_at", { withTimezone: true }),
+  // The target staged pass 1 (/resumable/precopy/target-staged). Pass 2's
+  // control may then name it (`precopy.controlSha256`).
+  precopyTargetStagedAt: timestamp("precopy_target_staged_at", { withTimezone: true }),
+  // Pass 2's retransmit rounds (PLAN-twopass PR 5): the target asks for the
+  // final-manifest entries (by index) its merged staging does not match, at
+  // most AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS per generation; the
+  // source uploads them under …/precopy/retransmit/<round>/chunks/<i>. Every
+  // generation's rounds stay (filtered by generation) so the chunk cleanup
+  // knows their keys. Null: none asked.
+  precopyRetransmits: jsonb("precopy_retransmits").$type<AgentMigrationPrecopyRetransmitRound[]>(),
+  // Bundle encryption (#wg-agent-migration:#35 §4.4, agent_migration_bundle_encryption):
+  // decided once at start (both Computers advertise
+  // migration:bundle-encryption-v1, the flag is on, the target is a
+  // Computer) and kept by a reprovision, which drops only the target's
+  // public key with its generation. Public values only. Null: a row from
+  // before the column, plaintext.
+  transportBundleEncryption: jsonb("transport_bundle_encryption").$type<AgentMigrationTransportBundleEncryption>(),
   manifestPath: text("manifest_path"),
   manifestSha256: text("manifest_sha256"),
   transferSummary: jsonb("transfer_summary").$type<AgentMigrationTransferSummary>(),
@@ -1649,6 +1718,10 @@ export const agentMigrations = pgTable("agent_migrations", {
   // The agent that asked for that retry, acting on behalf of
   // `initiatedByUserId` (the failed migration's starter). Null otherwise.
   triggeredByAgentId: uuid("triggered_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  // The batch whose item started this migration (#wg-agent-migration:#31): its
+  // confirmer is initiated_by_user_id, its preparer triggered_by_agent_id. Null
+  // for every migration not started from a batch.
+  batchId: uuid("batch_id").references((): AnyPgColumn => agentMigrationBatches.id, { onDelete: "set null" }),
   // A person with migrateAgents closed the ended-failed card on the agent's
   // profile (POST /api/agents/:id/migration/dismiss). Display only: the row and
   // its evidence stay, and the migration log still lists it. Null otherwise.
@@ -1666,10 +1739,97 @@ export const agentMigrations = pgTable("agent_migrations", {
   index("idx_agent_migrations_target_machine").on(t.targetMachineId),
   uniqueIndex("idx_agent_migrations_active_agent").on(t.agentId).where(sql`${t.state} IN ('provisioning', 'prep', 'ready', 'in_transit', 'arriving', 'starting')`),
   uniqueIndex("idx_agent_migrations_retry_of").on(t.retryOfMigrationId).where(sql`${t.retryOfMigrationId} IS NOT NULL`),
+  // Recovery finds a batch's migrations (an item that crashed before it recorded its migration_id).
+  index("idx_agent_migrations_batch").on(t.batchId).where(sql`${t.batchId} IS NOT NULL`),
   check("agent_migrations_distinct_machines", sql`${t.sourceMachineId} <> ${t.targetMachineId}`),
   check("agent_migrations_target_kind_shape", sql`(${t.targetKind} = 'computer' AND ${t.targetMachineId} IS NOT NULL AND ${t.targetMachineNameSnapshot} IS NOT NULL) OR (${t.targetKind} = 'hosted' AND ${t.targetMachineId} IS NULL AND ${t.targetMachineNameSnapshot} IS NULL)`),
   check("agent_migrations_contract_version_check", sql`${t.contractVersion} >= 1`),
   check("agent_migrations_receipt_contract_version_check", sql`${t.contractVersion} >= 2`),
+]);
+
+/**
+ * The frozen list of an `agent:migrate_batch` card (#wg-agent-migration:#31
+ * contract §2): the moves in the order they run. `manifest_sha256` is the
+ * sha256 of its canonical JSON; the row never changes it (a new list is a new
+ * card).
+ */
+export type AgentMigrationBatchManifest = {
+  v: 1;
+  serverId: string;
+  batchId: string;
+  items: Array<{ agentId: string; sourceMachineId: string; targetMachineId: string }>;
+  expiresAt: string;
+};
+
+export const AGENT_MIGRATION_BATCH_STATES = ["pending", "running", "completed", "stopped_on_failure", "expired", "cancelled"] as const;
+export type AgentMigrationBatchState = (typeof AGENT_MIGRATION_BATCH_STATES)[number];
+export const AGENT_MIGRATION_BATCH_ITEM_STATES = ["pending", "running", "succeeded", "failed", "skipped"] as const;
+export type AgentMigrationBatchItemState = (typeof AGENT_MIGRATION_BATCH_ITEM_STATES)[number];
+/** At most this many moves in one batch (contract §8). */
+export const AGENT_MIGRATION_BATCH_MAX_ITEMS = 10;
+
+// A batch of moves to other Computers an agent prepared on one card and a
+// person confirmed once (#wg-agent-migration:#31, contract §7). It is the audit
+// record of who prepared and who confirmed: kept as long as the migrations it
+// started (closed-server purge: audit). The card's message and conversation
+// are identity snapshots, not FKs (the card is where its reports reply).
+export const agentMigrationBatches = pgTable("agent_migration_batches", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  cardMessageId: uuid("card_message_id").notNull(),
+  reportChannelId: uuid("report_channel_id").notNull(),
+  preparedByAgentId: uuid("prepared_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  confirmedByUserId: uuid("confirmed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+  manifest: jsonb("manifest").$type<AgentMigrationBatchManifest>().notNull(),
+  manifestSha256: text("manifest_sha256").notNull(),
+  state: text("state", { enum: AGENT_MIGRATION_BATCH_STATES }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+  stoppedByUserId: uuid("stopped_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  // The executor's claim (one replica runs a batch at a time).
+  leaseId: text("lease_id"),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_agent_migration_batches_server").on(t.serverId, t.createdAt),
+  // One batch per card.
+  uniqueIndex("idx_agent_migration_batches_card_message").on(t.cardMessageId),
+  // The executor's claim scan: running batches whose lease is free or lapsed.
+  index("idx_agent_migration_batches_running_lease").on(t.leaseExpiresAt).where(sql`${t.state} = 'running'`),
+  // The expiry sweep: pending batches past expires_at.
+  index("idx_agent_migration_batches_pending_expiry").on(t.expiresAt).where(sql`${t.state} = 'pending'`),
+  check("agent_migration_batches_state_check", sql`${t.state} IN ('pending', 'running', 'completed', 'stopped_on_failure', 'expired', 'cancelled')`),
+  check("agent_migration_batches_manifest_sha256_check", sql`${t.manifestSha256} ~ '^[0-9a-f]{64}$'`),
+  // Confirmed exactly when it ran: a cancelled batch was withdrawn (never confirmed) or stopped (confirmed).
+  check("agent_migration_batches_confirmed_shape", sql`(${t.state} IN ('pending', 'expired') AND ${t.confirmedAt} IS NULL) OR (${t.state} IN ('running', 'completed', 'stopped_on_failure') AND ${t.confirmedAt} IS NOT NULL) OR ${t.state} = 'cancelled'`),
+  check("agent_migration_batches_lease_shape", sql`(${t.leaseId} IS NULL) = (${t.leaseExpiresAt} IS NULL)`),
+]);
+
+// One move of a batch, in run order (`idx` 0-based, the manifest's order).
+// Machine and agent ids are the manifest's snapshot, not FKs (like
+// agent_migrations' machine ids). `migration_id` is the migration the
+// executor started for it (at most one; set in that start's transaction).
+export const agentMigrationBatchItems = pgTable("agent_migration_batch_items", {
+  batchId: uuid("batch_id").notNull().references(() => agentMigrationBatches.id, { onDelete: "cascade" }),
+  idx: smallint("idx").notNull(),
+  agentId: uuid("agent_id").notNull(),
+  sourceMachineId: uuid("source_machine_id").notNull(),
+  targetMachineId: uuid("target_machine_id").notNull(),
+  state: text("state", { enum: AGENT_MIGRATION_BATCH_ITEM_STATES }).notNull(),
+  migrationId: uuid("migration_id").unique("agent_migration_batch_items_migration_id_unique").references(() => agentMigrations.id, { onDelete: "set null" }),
+  failureCode: text("failure_code"),
+  failureMessage: text("failure_message"),
+  startedAt: timestamp("started_at", { withTimezone: true }),
+  finishedAt: timestamp("finished_at", { withTimezone: true }),
+}, (t) => [
+  primaryKey({ columns: [t.batchId, t.idx] }),
+  // "One active batch per agent" (prepare's BATCH_AGENT_IN_OTHER_BATCH): the
+  // agent's items still to run or running; the check joins the batch's state.
+  index("idx_agent_migration_batch_items_active_agent").on(t.agentId).where(sql`${t.state} IN ('pending', 'running')`),
+  check("agent_migration_batch_items_idx_range", sql`${t.idx} >= 0 AND ${t.idx} < 10`),
+  check("agent_migration_batch_items_state_check", sql`${t.state} IN ('pending', 'running', 'succeeded', 'failed', 'skipped')`),
+  check("agent_migration_batch_items_distinct_machines", sql`${t.sourceMachineId} <> ${t.targetMachineId}`),
 ]);
 
 /** The agent's runtime columns just before a hosted switch; read only to revert a never-created provider agent. */
@@ -1727,6 +1887,27 @@ export const agentMigrationChunkReceipts = pgTable("agent_migration_chunk_receip
 }, (t) => [
   primaryKey({ columns: [t.migrationId, t.transportGeneration, t.chunkIndex] }),
   index("idx_agent_migration_chunk_receipts_generation").on(t.migrationId, t.transportGeneration),
+]);
+
+// Pass-1 chunks of a two-pass move (#wg-agent-migration:#32 §C8): same shape
+// and rules as agent_migration_chunk_receipts, in their own table so the two
+// passes of one generation never share a chunk index (a `pass` column would
+// change that table's primary key). Object keys:
+// …/resumable/<gen>/precopy/chunks/<i> (precopyChunkStorageKey).
+export const agentMigrationPrecopyChunkReceipts = pgTable("agent_migration_precopy_chunk_receipts", {
+  migrationId: uuid("migration_id").notNull().references(() => agentMigrations.id, { onDelete: "cascade" }),
+  transportGeneration: text("transport_generation").notNull(),
+  leaseId: text("lease_id").notNull(),
+  chunkIndex: integer("chunk_index").notNull(),
+  sizeBytes: bigint("size_bytes", { mode: "number" }).notNull(),
+  sha256: text("sha256").notNull(),
+  sourceEtag: text("source_etag"),
+  sourceReceiptAt: timestamp("source_receipt_at", { withTimezone: true }),
+  targetReceiptAt: timestamp("target_receipt_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.migrationId, t.transportGeneration, t.chunkIndex] }),
 ]);
 
 // Server agent members — agent ↔ server membership relationship.
@@ -1812,7 +1993,16 @@ export const oauthClients = pgTable("oauth_clients", {
   allowedScopes: json("allowed_scopes").$type<string[]>(),
   logoUrl: text("logo_url"),
   logoStorageKey: text("logo_storage_key"),
+  // Optional single-colour icon for the App's rail place (#proj-apps:#152):
+  // white plus the uploaded image's alpha, 96x96 WebP under the same
+  // integration-logos/<id>/ prefix as the logo. Ordinary Apps only.
+  monochromeIconUrl: text("monochrome_icon_url"),
+  monochromeIconStorageKey: text("monochrome_icon_storage_key"),
   category: text("category").default("Other").notNull(),
+  // What the App keeps itself (the detail page's "What it keeps itself"), in
+  // its developer's words: profile like privacy_policy_url below, written as
+  // saved by the Web editor (appProfile.ts: at most 500 characters, its lines
+  // kept). No CHECK: rows from before it was writable keep what they hold.
   dataAccessSummary: text("data_access_summary"),
   // Developer-declared profile fields people read on the App's detail page
   // (App detail v6): its privacy policy (https), where to get help (https or
@@ -1823,6 +2013,11 @@ export const oauthClients = pgTable("oauth_clients", {
   privacyPolicyUrl: text("privacy_policy_url"),
   supportUrl: text("support_url"),
   examples: text("examples").array().notNull().default(sql`'{}'::text[]`),
+  // The one line that says what the App does, on its cards (v33 Listing's
+  // "One-line description"); null: a card shows the description. Developer-
+  // declared profile like the three above (appProfile.ts), written as saved.
+  // At most 120 characters, one line: the CHECK below is the backstop.
+  summary: text("summary"),
   // Unread since Agent JWT became built in; kept one release for rollback, then dropped.
   agentJwtEnabled: boolean("agent_jwt_enabled").default(false),
   enabled: boolean("enabled").default(true).notNull(),
@@ -1928,9 +2123,32 @@ export const oauthClients = pgTable("oauth_clients", {
   // example may contain, so an empty example is two separators in a row and
   // one too long is a run of 81 characters between two.
   check(
+    "oauth_clients_summary_valid",
+    sql`${t.summary} IS NULL OR (length(${t.summary}) <= 120 AND ${t.summary} !~ '[\\x00-\\x1F\\x7F-\\x9F]')`,
+  ),
+  check(
     "oauth_clients_examples_valid",
     sql`cardinality(${t.examples}) <= 3 AND coalesce(array_ndims(${t.examples}), 1) = 1 AND array_position(${t.examples}, NULL) IS NULL AND array_to_string(${t.examples}, '') !~ '[\\x00-\\x1F\\x7F-\\x9F]' AND (cardinality(${t.examples}) = 0 OR (chr(31) || array_to_string(${t.examples}, chr(31)) || chr(31)) !~ '\\x1F(\\x1F|[^\\x1F]{81})')`,
   ),
+]);
+
+// An App's return URLs after the first (#wg-apps-ux:#48, Tenny bb40584a): up
+// to 4 more, at positions 2 to 5; position 1 is oauth_clients.return_url, which
+// alone keeps its transitional origin proof (installedAppOrigins.ts). These are
+// for redirecting only: an authorize may name one (exact match), and they prove
+// no origin. Written whole by the App's edit (oauthClientReturnUrls.ts), never
+// without a first URL, so a token-only App (agent token type JWT, no return
+// URL) has none.
+export const oauthClientReturnUrls = pgTable("oauth_client_return_urls", {
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  position: smallint("position").notNull(),
+  url: text("url").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.clientId, t.position] }),
+  uniqueIndex("idx_oauth_client_return_urls_client_url").on(t.clientId, t.url),
+  check("oauth_client_return_urls_position_valid", sql`${t.position} BETWEEN 2 AND 5`),
+  check("oauth_client_return_urls_url_valid", sql`length(${t.url}) BETWEEN 1 AND 2048`),
 ]);
 
 // ---------------------------------------------------------------------------
@@ -2038,6 +2256,16 @@ export const oauthClientKeyAliases = pgTable("oauth_client_key_aliases", {
 export const oauthAppLinkPreviews = pgTable("oauth_app_link_previews", {
   clientId: uuid("client_id").primaryKey().references(() => oauthClients.id, { onDelete: "cascade" }),
   origin: text("origin").notNull().unique(),
+  /**
+   * More origins whose links the App previews (`additional_origins`; a domain
+   * move keeps both domains' cards), sorted, at most three, never `origin`.
+   * Each is proven with `origin` and held by one App across `origin` and this
+   * list: the registration takes an advisory lock per origin (no constraint
+   * spans the two). Where one is another registration's `origin` anyway (a
+   * row an older replica wrote), that `origin` wins and the recheck drops it
+   * here. Not covered by `revision`: handles re-match their link live.
+   */
+  additionalOrigins: text("additional_origins").array().notNull().default(sql`'{}'::text[]`),
   endpoint: text("endpoint").notNull(),
   paths: json("paths").$type<string[]>().notNull(),
   revision: uuid("revision").$type<AppLinkPreviewRevision>().notNull().$defaultFn(() => randomUUID() as AppLinkPreviewRevision),
@@ -2056,6 +2284,13 @@ export const oauthAppLinkPreviews = pgTable("oauth_app_link_previews", {
   /** A suspended registration gets no callbacks until its origin proves again. Suspend/resume move `revision`. */
   suspendedAt: timestamp("suspended_at", { withTimezone: true }),
   suspendedReason: text("suspended_reason").$type<AppLinkPreviewSuspendReason>(),
+  /**
+   * The origin whose last proof failed (no usable reply, or a primary that
+   * named another App), for the App's readback; null once every origin proves.
+   * A suspension for `proof_unavailable` keeps it, so the owner knows which
+   * domain to fix or remove.
+   */
+  proofFailedOrigin: text("proof_failed_origin"),
   /**
    * The preview request versions the App declared it answers (`preview_versions`),
    * sorted; `{1}` for an App that declared none. Always includes 1 (the
@@ -2591,7 +2826,7 @@ export const oauthClientUninstalls = pgTable("oauth_client_uninstalls", {
 ]);
 
 /** Why an App's installation is gone (`installation.removed` `reason`). */
-export const APP_INSTALLATION_REMOVAL_REASONS = ["uninstalled", "server_deleted"] as const;
+export const APP_INSTALLATION_REMOVAL_REASONS = ["uninstalled", "server_deleted", "removed_by_maker"] as const;
 export type AppInstallationRemovalReason = (typeof APP_INSTALLATION_REMOVAL_REASONS)[number];
 
 // Every App installation that is gone, one row per installation id
@@ -2614,7 +2849,8 @@ export const appInstallationRemovals = pgTable("app_installation_removals", {
 }, (t) => [
   // The App's latest removal on a Server.
   index("idx_app_installation_removals_client_server").on(t.clientId, t.serverId, t.removedAt),
-  check("app_installation_removals_reason_valid", sql`${t.reason} IN ('uninstalled', 'server_deleted')`),
+  // `removed_by_maker`: the App's own Server removed a share-link installation (#wg-apps-ux:#48).
+  check("app_installation_removals_reason_valid", sql`${t.reason} IN ('uninstalled', 'server_deleted', 'removed_by_maker')`),
 ]);
 
 // People an App knows through a successful card execute on one of its
@@ -2687,7 +2923,7 @@ export const appBotBindings = pgTable("app_bot_bindings", {
  * version's, during a rolling deploy or after a rollback) is left for a
  * version that knows it (services/marketplaceReviewOutbox.ts).
  */
-export const MARKETPLACE_REVIEW_OUTBOX_KINDS = ["app_bot_removed", "permission_updates_changed", "old_home_uninstall", "release_note_decided"] as const;
+export const MARKETPLACE_REVIEW_OUTBOX_KINDS = ["app_bot_removed", "permission_updates_changed", "old_home_uninstall", "release_note_decided", "app_bot_identity_changed"] as const;
 
 // What follows a marketplace review decision outside the database: written by
 // the decision functions (marketplace_decide_publish_review,
@@ -2721,6 +2957,11 @@ export const marketplaceReviewOutbox = pgTable("marketplace_review_outbox", {
   // release_note_decided: App Admin approved, rejected or took down the
   //   release note release_note_id of the App whose home is server_id; its
   //   writer is told (cause: the decision's audit event type).
+  // app_bot_identity_changed: the App's name or client id changed (any
+  //   writer: the trigger oauth_clients_app_bot_identity_changed writes it,
+  //   cause `app.name_changed` / `app.client_key_changed`); its bots on every
+  //   Server take the new display name and handle (appBotIdentitySync.ts).
+  //   server_id is the App's home.
   // Typed to this version's kinds for writers; the delivery reads it as any
   // string (MarketplaceReviewOutboxRow) and skips a kind it does not know.
   kind: text("kind", { enum: MARKETPLACE_REVIEW_OUTBOX_KINDS }).notNull(),
@@ -2744,7 +2985,7 @@ export const marketplaceReviewOutbox = pgTable("marketplace_review_outbox", {
   uniqueIndex("idx_marketplace_review_outbox_seq").on(t.seq),
   // The drain (an App's undelivered rows in order) and the oldest-age metric.
   index("idx_marketplace_review_outbox_undelivered").on(t.clientId, t.seq).where(sql`delivered_at IS NULL`),
-  check("marketplace_review_outbox_kind_valid", sql`${t.kind} IN ('app_bot_removed', 'permission_updates_changed', 'old_home_uninstall', 'release_note_decided')`),
+  check("marketplace_review_outbox_kind_valid", sql`${t.kind} IN ('app_bot_removed', 'permission_updates_changed', 'old_home_uninstall', 'release_note_decided', 'app_bot_identity_changed')`),
   check("marketplace_review_outbox_agent_for_bot", sql`(${t.kind} = 'app_bot_removed') = (${t.agentId} IS NOT NULL)`),
   check("marketplace_review_outbox_install_for_old_home", sql`(${t.kind} = 'old_home_uninstall') = (${t.installId} IS NOT NULL)`),
   check("marketplace_review_outbox_note_for_release_note", sql`(${t.kind} = 'release_note_decided') = (${t.releaseNoteId} IS NOT NULL)`),
@@ -2917,6 +3158,27 @@ export const oauthClientShareLinks = pgTable("oauth_client_share_links", {
   check("oauth_client_share_links_active_has_target", sql`${t.revokedAt} IS NOT NULL OR ${t.targetServerSlug} IS NOT NULL`),
 ]);
 
+// Which share link an installation came through (#wg-apps-ux:#48, Tenny
+// bb40584a): one row per (App, Server) installed by redeeming a private share
+// link, written by installOAuthClientShareInvite from now on and backfilled
+// from the `private_share.installed` audit events. The App's admins see, per
+// used link, the slug typed when it was made and whether this row is there
+// (installed, since `installed_at`); nothing about the Server is looked up. A
+// Marketplace install has none, so the App's maker can remove only these
+// (removeOAuthClientShareInstall). The uninstall core deletes the row with
+// the installation, whoever uninstalls. No key to servers, as
+// app_installation_removals: the uninstall (the closed-server purge's too)
+// deletes it.
+export const oauthClientInstallSources = pgTable("oauth_client_install_sources", {
+  clientId: uuid("client_id").notNull().references(() => oauthClients.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull(),
+  shareLinkId: uuid("share_link_id").notNull().references(() => oauthClientShareLinks.id, { onDelete: "cascade" }),
+  installedAt: timestamp("installed_at", { withTimezone: true }).notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.clientId, t.serverId] }),
+  uniqueIndex("idx_oauth_client_install_sources_share_link").on(t.shareLinkId),
+]);
+
 // OAuth access requests — pending/approved/denied login attempts by a client.
 // Agent requests are headless service grants; human requests are browser
 // authorization codes scoped to one server context.
@@ -3010,7 +3272,7 @@ export const oauthAgentAutoGrantBlocks = pgTable("oauth_agent_auto_grant_blocks"
 // credentials, computers). event_category is plain text: no DB CHECK.
 export const integrationAuditEvents = pgTable("integration_audit_events", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  serverId: uuid("server_id").references(() => servers.id, { onDelete: "set null" }),
+  serverId: uuid("server_id").references(() => servers.id, { onDelete: "restrict" }),
   clientId: uuid("client_id").references(() => oauthClients.id, { onDelete: "set null" }),
   eventType: text("event_type").notNull(),
   eventCategory: text("event_category", { enum: ["registration", "scope", "install", "runtime", "revocation", "server_profile", "membership", "agent_credential", "computer", "account_security", "sso"] }).notNull(),
@@ -3053,6 +3315,11 @@ export const oauthAccessTokens = pgTable("oauth_access_tokens", {
   // (rfcs/083-server-sso.md §6.2). A plain id, no foreign key: a family that
   // is gone reads as "not signed in by SSO". Null for tokens from before.
   issuedBySessionFamilyId: uuid("issued_by_session_family_id"),
+  // The client id the App presented when the token was issued, the ID
+  // token's `aud` (RFC 084 §4): userinfo answers it as `client_id` after a
+  // rename (tokenIssuedClientKey). Null for tokens from before; those answer
+  // the App's current id.
+  issuedClientKey: text("issued_client_key"),
   grantId: uuid("grant_id").references(() => oauthGrants.id, { onDelete: "set null" }),
   tokenHash: text("token_hash").notNull(),
   scopes: json("scopes").$type<string[]>().notNull(),
@@ -3799,6 +4066,13 @@ export const assistantTold = pgTable("assistant_told", {
   index("idx_assistant_told_agent_channel").on(t.agentId, t.channelId),
 ]);
 
+// The WeChat bridge's branded iLink values (the bridge itself was removed with
+// the personal assistant; these tables stay until their drop migration).
+export type WeChatContextToken = string & { readonly __wechatContextToken: unique symbol };
+export type ILinkQrcodeHandle = string & { readonly __ilinkQrcodeHandle: unique symbol };
+export type ILinkUserId = string & { readonly __ilinkUserId: unique symbol };
+export type ILinkBotId = string & { readonly __ilinkBotId: unique symbol };
+
 // WeChat bridge (design "微信接入 Ottie" v8, behind `assistant_wechat_v0`): a
 // person's WeChat ClawBot (Tencent iLink bot API) mirrored into their DM with
 // their own Ottie. services/wechatBridgeService.ts writes the bindings and
@@ -4202,9 +4476,12 @@ export const channels = pgTable("channels", {
 // random bits (gen_random_uuid() as 32 hex), never derived from the row id,
 // and never change once issued.
 //
+// Retired: the search API that read these ids was removed and no app code
+// reads them; kept until the tables are dropped separately.
+//
 // Rows are created by the 0347 triggers (every new server; every new channel
-// and thread), by the 0347 backfill (all servers; live channels and threads
-// of servers public at the time) and when a server goes public. A channel
+// and thread) and by the 0347 backfill (all servers; live channels and
+// threads of servers public at the time). A channel
 // without a row is never indexable. `public_changed_at` is stamped by the
 // 0347 update triggers only, never by app code.
 export const serverPublicRoutes = pgTable("server_public_routes", {
@@ -4223,8 +4500,9 @@ export const channelPublicRoutes = pgTable("channel_public_routes", {
   publicChangedAt: timestamp("public_changed_at", { withTimezone: true }),
 });
 
-// Public server SEO, task #4: service credentials for the raft.build Pages
-// Function (lib/publicSearchServiceAccess.ts). Only SHA-256 digests of the
+// Public server SEO, task #4 (retired: the indexing API that read these was
+// removed; kept until the table is dropped separately): service credentials
+// for the raft.build Pages Function. Only SHA-256 digests of the
 // tokens are stored. Read on every service request, so removing or replacing
 // a row takes effect on the next request without a deploy. One current key
 // (no expiry) per client, enforced here; at most one previous key, which
@@ -4699,7 +4977,7 @@ export const channelConversionJobs = pgTable("channel_conversion_jobs", {
       "residual_cleanup",
       "finalize",
       "done",
-      // channel_conversion_online_move_v1: the channel's own pair prepared,
+      // The online move: the channel's own pair prepared,
       // writers admitted, threads paired in batches, then moving.
       "online_prepare_threads",
       "online_move",
@@ -4860,6 +5138,29 @@ export const agentLoungeLegacyNames = pgTable("agent_lounge_legacy_names", {
   primaryKey({ columns: [t.serverId, t.name] }),
 ]);
 
+// An agent's earlier handles on its server (#proj-apps:#160): written when an
+// App bot's handle follows its App's new client id (appBotIdentitySync.ts).
+// While the agent is live, the old handle still reaches it where no live agent
+// or member person holds that name (DM targets, @mentions, agent lookups by
+// name), and no new agent on that server may take it, so a message meant for
+// the bot never lands on another agent. Moving back to an old handle deletes
+// its row, and uninstalling the bot deletes its rows. No foreign keys: one
+// to agents or servers would lock those hot tables to create, and every read
+// joins the live agent (deleted_at null), so a row whose agent is gone by any
+// other path (an offline approval, a closed Server's purge) names no one and
+// reserves nothing. Rows from before this table: none; the catch-up script
+// writes them for the handles it moves.
+export const agentHandleAliases = pgTable("agent_handle_aliases", {
+  serverId: uuid("server_id").notNull(),
+  handle: text("handle").notNull(),
+  agentId: uuid("agent_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.serverId, t.handle] }),
+  // Uninstall deletes an agent's rows.
+  index("idx_agent_handle_aliases_agent").on(t.agentId),
+]);
+
 // A channel's earlier names (notifications noise cut, step 1b): one row per
 // rename, per server (a joint channel's rename writes one for each
 // projection), written in the rename's transaction (channelService
@@ -4981,6 +5282,17 @@ export const messages = pgTable("messages", {
   causalActorType: text("causal_actor_type", { enum: ["user", "agent"] }),
   causalActorId: text("causal_actor_id"),
   systemSubtype: text("system_subtype"),
+  // A system message's quoted spans: which parts of `content` are values a
+  // member, an agent or an app wrote (a task's title, a reason, a Worker's
+  // note), as a list of { key, start, end } over the stored string
+  // (shared systemText.ts StoredSystemTextPart). Written once at insert by the
+  // writers that build their text through `systemText`, never updated, never
+  // backfilled; `content` stays the record. Null for every other message and
+  // for rows written before it existed: such a row is printed to agents as it
+  // always was. Read only to build an agent's `system_parts`
+  // (services/agentSystemParts.ts); never sent to people's clients. Not in
+  // slock_rw_publication's column list.
+  systemParts: jsonb("system_parts").$type<StoredSystemTextPart[]>(),
   // Whether this message can count as unread activity (unread counts, inbox
   // facts, agent wakes, the send-hold) for receivers it does not personally
   // address. False for a `skip` system notice, and for a `history-only` one
@@ -5078,6 +5390,50 @@ export const messages = pgTable("messages", {
   check("messages_quiet_for_people_not_agent_only", sql`NOT (${t.quietForPeople} AND ${t.agentOnly})`),
 ]);
 
+// Only authored mutations create state. Absence means revision one.
+export const personalMessageHides = pgTable("personal_message_hides", {
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  messageId: uuid("message_id").notNull().references(() => messages.id, { onDelete: "cascade" }),
+}, (t) => [
+  primaryKey({ columns: [t.userId, t.messageId] }),
+  index("personal_message_hides_message_idx").on(t.messageId),
+]);
+
+export const messageMutationStates = pgTable("message_mutation_states", {
+  messageId: uuid("message_id").primaryKey().references(() => messages.id, { onDelete: "cascade" }),
+  bodyRevision: bigint("body_revision", { mode: "bigint" }).notNull(),
+  editedAt: timestamp("edited_at", { withTimezone: true }),
+  deletedBy: text("deleted_by", { enum: ["author", "owner"] }),
+}, (t) => [
+  check("message_mutation_states_revision", sql`${t.bodyRevision} >= 2`),
+  check("message_mutation_states_source", sql`${t.deletedBy} IS NULL OR ${t.deletedBy} IN ('author','owner')`),
+]);
+
+export const messageRevisions = pgTable("message_revisions", {
+  messageId: uuid("message_id").notNull().references(() => messages.id, { onDelete: "cascade" }),
+  revision: bigint("revision", { mode: "bigint" }).notNull(),
+  content: text("content"),
+  bodyCiphertext: customType<{ data: Buffer; driverData: Buffer }>({ dataType: () => "bytea" })("body_ciphertext"),
+  keyOwnerServerId: uuid("key_owner_server_id"),
+  editorUserId: uuid("editor_user_id").references(() => users.id, { onDelete: "cascade" }),
+  editorAgentId: uuid("editor_agent_id").references(() => agents.id, { onDelete: "cascade" }),
+  requestId: text("request_id").notNull(),
+  requestHash: text("request_hash").notNull(),
+  readAgentCount: integer("read_agent_count").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+}, (t) => [
+  primaryKey({ columns: [t.messageId, t.revision] }),
+  uniqueIndex("message_revisions_request").on(t.messageId, t.requestId),
+  check("message_revisions_positive", sql`${t.revision} > 0`),
+  check("message_revisions_editor", sql`num_nonnulls(${t.editorUserId}, ${t.editorAgentId}) = 1`),
+  check("message_revisions_representation", sql`num_nonnulls(${t.content}, ${t.bodyCiphertext}) = 1`),
+  check("message_revisions_envelope_owner", sql`${t.bodyCiphertext} IS NULL OR ${t.keyOwnerServerId} IS NOT NULL`),
+  index("message_revisions_expiry").on(t.createdAt),
+  index("message_revisions_user_time").on(t.editorUserId, t.createdAt),
+  index("message_revisions_agent_time").on(t.editorAgentId, t.createdAt),
+]);
+
+
 // Card messages (RFC 082 §4.5): every version of a message card, as it was
 // sent (revision 1) and as each update replaced it. The message row holds only
 // the current one (`messages.action_metadata`, kind "message-card"). Written in
@@ -5150,12 +5506,19 @@ export const messageServerTimeline = pgTable("message_server_timeline", {
 // Provider credentials and secret-manager references are deliberately split
 // into private tables so ordinary control-plane projections cannot select them
 // accidentally.
+// `platform`: one Raft-operated provider app (Slack) shared by every server
+// through installs. `customer_self_built`: a customer's own app (a Feishu
+// self-built app) that only its owner server may use; the
+// external_app_customer_owner_fence trigger holds installs and grants to that
+// server and external_app_registration_owner_immutable keeps the owner fixed.
 export const externalAppRegistrations = pgTable("external_app_registrations", {
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
   oauthClientId: uuid("oauth_client_id").notNull().references(() => oauthClients.id, { onDelete: "restrict" }),
-  provider: text("provider", { enum: ["slack"] }).notNull(),
+  provider: text("provider", { enum: ["slack", "feishu"] }).notNull(),
   environment: text("environment", { enum: ["test", "production"] }).notNull(),
   state: text("state", { enum: ["active", "disabled"] }).notNull().default("active"),
+  distribution: text("distribution", { enum: ["platform", "customer_self_built"] }).notNull().default("platform"),
+  ownerServerId: uuid("owner_server_id").references(() => servers.id, { onDelete: "restrict" }),
   providerAppId: text("provider_app_id").notNull(),
   providerOAuthClientId: text("provider_oauth_client_id").notNull(),
   capabilityManifestVersion: integer("capability_manifest_version").notNull(),
@@ -5169,7 +5532,23 @@ export const externalAppRegistrations = pgTable("external_app_registrations", {
     .on(t.provider, t.environment, t.providerAppId),
   uniqueIndex("idx_external_app_registrations_provider_oauth")
     .on(t.provider, t.environment, t.providerOAuthClientId),
-  check("external_app_registration_provider_valid", sql`${t.provider} = 'slack'`),
+  // Target of external_app_installs' (registration_id, provider) key: an
+  // install's provider is its registration's.
+  unique("external_app_registrations_id_provider_unique").on(t.id, t.provider),
+  index("idx_external_app_registrations_owner_server").on(t.ownerServerId),
+  check("external_app_registration_provider_valid", sql`${t.provider} IN ('slack', 'feishu')`),
+  check(
+    "external_app_registration_distribution_valid",
+    sql`${t.distribution} IN ('platform', 'customer_self_built')`,
+  ),
+  check(
+    "external_app_registration_owner_valid",
+    sql`(${t.distribution} = 'customer_self_built') = (${t.ownerServerId} IS NOT NULL)`,
+  ),
+  check(
+    "external_app_registration_slack_platform",
+    sql`${t.provider} <> 'slack' OR ${t.distribution} = 'platform'`,
+  ),
   check("external_app_registration_environment_valid", sql`${t.environment} IN ('test', 'production')`),
   check("external_app_registration_state_valid", sql`${t.state} IN ('active', 'disabled')`),
   check("external_app_registration_manifest_version_positive", sql`${t.capabilityManifestVersion} > 0`),
@@ -5180,7 +5559,14 @@ export const externalAppRegistrationSecrets = pgTable("external_app_registration
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
   registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
   purpose: text("purpose", {
-    enum: ["signing_secret", "manifest_manager", "oauth_client_secret"],
+    enum: [
+      "signing_secret",
+      "manifest_manager",
+      "oauth_client_secret",
+      "feishu_app_secret",
+      "feishu_encrypt_key",
+      "feishu_verification_token",
+    ],
   }).notNull(),
   encryptedSecretRef: text("encrypted_secret_ref").notNull(),
   envelopeKeyId: text("envelope_key_id").notNull(),
@@ -5196,7 +5582,10 @@ export const externalAppRegistrationSecrets = pgTable("external_app_registration
   index("idx_external_app_registration_secret_lease").on(t.leaseExpiresAt),
   check(
     "external_app_registration_secret_purpose_valid",
-    sql`${t.purpose} IN ('signing_secret', 'manifest_manager', 'oauth_client_secret')`,
+    sql`${t.purpose} IN (
+      'signing_secret', 'manifest_manager', 'oauth_client_secret',
+      'feishu_app_secret', 'feishu_encrypt_key', 'feishu_verification_token'
+    )`,
   ),
   check("external_app_registration_secret_revision_positive", sql`${t.secretRevision} > 0 AND ${t.aadVersion} > 0`),
 ]);
@@ -5221,6 +5610,9 @@ export const externalAppServerGrants = pgTable("external_app_server_grants", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   uniqueIndex("idx_external_app_server_grants_server_registration").on(t.serverId, t.registrationId),
+  // Target of the (server_grant_id, registration_id) keys: an install or an
+  // association names a grant of its own registration.
+  unique("external_app_server_grants_id_registration_unique").on(t.id, t.registrationId),
   index("idx_external_app_server_grants_state").on(t.registrationId, t.state),
   check("external_app_server_grant_state_valid", sql`${t.state} IN ('active', 'revoked')`),
   check("external_app_server_grant_actor_type_valid", sql`${t.grantedByType} IN ('human', 'agent')`),
@@ -5279,6 +5671,9 @@ export const externalAppInstalls = pgTable("external_app_installs", {
   serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "restrict" }),
   registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "restrict" }),
   serverGrantId: uuid("server_grant_id").notNull().references(() => externalAppServerGrants.id, { onDelete: "restrict" }),
+  // Always the registration's provider (external_app_installs_registration_provider_fk).
+  // The default keeps writers that predate the column writing Slack installs.
+  provider: text("provider", { enum: ["slack", "feishu"] }).notNull().default("slack"),
   grantEpoch: integer("grant_epoch").notNull(),
   state: text("state", {
     enum: ["pending", "active", "reauth_required", "disconnected", "revoked", "quarantined"],
@@ -5291,7 +5686,7 @@ export const externalAppInstalls = pgTable("external_app_installs", {
   providerAppId: text("provider_app_id").notNull(),
   providerTeamId: text("provider_team_id"),
   providerEnterpriseId: text("provider_enterprise_id"),
-  authorityType: text("authority_type", { enum: ["team", "enterprise"] }).notNull(),
+  authorityType: text("authority_type", { enum: ["team", "enterprise", "tenant"] }).notNull(),
   providerAuthorityId: text("provider_authority_id").notNull(),
   botUserId: text("bot_user_id"),
   providerBotId: text("provider_bot_id"),
@@ -5311,25 +5706,40 @@ export const externalAppInstalls = pgTable("external_app_installs", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
+  // Target of external_app_install_server_grants' (install_id, registration_id) key.
+  unique("external_app_installs_id_registration_unique").on(t.id, t.registrationId),
   uniqueIndex("idx_external_app_install_authority")
     .on(t.registrationId, t.authorityType, t.providerAuthorityId),
   index("idx_external_app_install_server_state").on(t.serverId, t.state),
   index("idx_external_app_install_grant").on(t.serverGrantId, t.grantEpoch),
   index("idx_external_app_install_grant_renewal_lease")
     .on(t.installGrantRenewalLeaseExpiresAt, t.installGrantRenewalNextAttemptAt),
+  foreignKey({
+    name: "external_app_installs_registration_provider_fk",
+    columns: [t.registrationId, t.provider],
+    foreignColumns: [externalAppRegistrations.id, externalAppRegistrations.provider],
+  }).onDelete("restrict"),
+  foreignKey({
+    name: "external_app_installs_server_grant_registration_fk",
+    columns: [t.serverGrantId, t.registrationId],
+    foreignColumns: [externalAppServerGrants.id, externalAppServerGrants.registrationId],
+  }).onDelete("restrict"),
   check(
     "external_app_install_state_valid",
     sql`${t.state} IN ('pending', 'active', 'reauth_required', 'disconnected', 'revoked', 'quarantined')`,
   ),
-  check("external_app_install_authority_type_valid", sql`${t.authorityType} IN ('team', 'enterprise')`),
+  check("external_app_install_authority_type_valid", sql`${t.authorityType} IN ('team', 'enterprise', 'tenant')`),
   check(
     "external_app_install_epochs_positive",
     sql`${t.grantEpoch} > 0 AND ${t.connectionEpoch} > 0 AND ${t.scopeRevision} > 0 AND ${t.credentialRevision} > 0`,
   ),
+  // Slack: a team install, as before. Feishu: one tenant (tenant_key).
   check(
-    "external_app_install_m0_team_only",
-    sql`${t.authorityType} = 'team' AND ${t.providerTeamId} IS NOT NULL
-      AND ${t.providerEnterpriseId} IS NULL AND ${t.providerAuthorityId} = ${t.providerTeamId}`,
+    "external_app_install_provider_authority_valid",
+    sql`(${t.provider} = 'slack' AND ${t.authorityType} = 'team' AND ${t.providerTeamId} IS NOT NULL
+        AND ${t.providerEnterpriseId} IS NULL AND ${t.providerAuthorityId} = ${t.providerTeamId})
+      OR (${t.provider} = 'feishu' AND ${t.authorityType} = 'tenant' AND ${t.providerTeamId} IS NULL
+        AND ${t.providerEnterpriseId} IS NULL AND length(btrim(${t.providerAuthorityId})) BETWEEN 1 AND 160)`,
   ),
   check(
     "external_app_install_state_reason_valid",
@@ -5366,8 +5776,21 @@ export const externalAppInstallServerGrants = pgTable("external_app_install_serv
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   uniqueIndex("idx_external_app_install_server_grant_scope").on(t.installId, t.serverId),
+  // The install and the grant an association names belong to its registration.
+  foreignKey({
+    name: "external_app_install_server_grants_install_registration_fk",
+    columns: [t.installId, t.registrationId],
+    foreignColumns: [externalAppInstalls.id, externalAppInstalls.registrationId],
+  }).onDelete("cascade"),
+  foreignKey({
+    name: "external_app_install_server_grants_grant_registration_fk",
+    columns: [t.serverGrantId, t.registrationId],
+    foreignColumns: [externalAppServerGrants.id, externalAppServerGrants.registrationId],
+  }).onDelete("restrict"),
   index("idx_external_app_install_server_grant_server_state").on(t.serverId, t.registrationId, t.state),
   index("idx_external_app_install_server_grant_authority").on(t.serverGrantId, t.grantEpoch),
+  // Deleting a registration (the closed-server purge's feishu_bridge step) checks this key.
+  index("idx_external_app_install_server_grant_registration").on(t.registrationId),
   check("external_app_install_server_grant_epoch_positive", sql`${t.grantEpoch} > 0`),
   check("external_app_install_server_grant_state_valid", sql`${t.state} IN ('active', 'revoked')`),
   check("external_app_install_server_grant_actor_type_valid", sql`${t.authorizedByType} IN ('human', 'agent')`),
@@ -5405,6 +5828,8 @@ export const externalAppInstallGrantReceipts = pgTable("external_app_install_gra
 }, (t) => [
   uniqueIndex("idx_external_app_install_grant_receipt_revision")
     .on(t.installId, t.receiptRevision),
+  // Deleting a registration (the closed-server purge's feishu_bridge step) cascades through this key.
+  index("idx_external_app_install_grant_receipt_registration").on(t.registrationId),
   index("idx_external_app_install_grant_receipt_freshness")
     .on(t.installId, t.status, t.expiresAt),
   check(
@@ -5569,6 +5994,8 @@ export const externalOAuthAttempts = pgTable("external_oauth_attempts", {
   uniqueIndex("idx_external_oauth_attempt_state").on(t.stateHash),
   index("idx_external_oauth_attempt_scope").on(t.serverId, t.registrationId, t.status),
   index("idx_external_oauth_attempt_expiry").on(t.expiresAt),
+  // Deleting a registration (the closed-server purge's feishu_bridge step) cascades through this key.
+  index("idx_external_oauth_attempt_registration").on(t.registrationId),
   check(
     "external_oauth_attempt_status_valid",
     sql`${t.status} IN ('pending', 'exchanging', 'consumed', 'exchange_unknown')`,
@@ -5591,7 +6018,7 @@ export const externalChannelBindings = pgTable("external_channel_bindings", {
   channelId: uuid("channel_id").notNull().references(() => channels.id, { onDelete: "restrict" }),
   providerConversationId: text("provider_conversation_id").notNull(),
   providerConversationKind: text("provider_conversation_kind", {
-    enum: ["public_channel", "private_channel"],
+    enum: ["public_channel", "private_channel", "feishu_group"],
   }).notNull(),
   slackLifecycleObservation: jsonb("slack_lifecycle_observation").$type<SlackChannelLifecycleObservation>(),
   privacyClass: text("privacy_class", { enum: ["public", "private"] }).notNull(),
@@ -5623,7 +6050,7 @@ export const externalChannelBindings = pgTable("external_channel_bindings", {
   check("external_channel_binding_privacy_class_valid", sql`${t.privacyClass} IN ('public', 'private')`),
   check(
     "external_channel_binding_conversation_kind_valid",
-    sql`${t.providerConversationKind} IN ('public_channel', 'private_channel')`,
+    sql`${t.providerConversationKind} IN ('public_channel', 'private_channel', 'feishu_group')`,
   ),
   check("external_channel_binding_consent_type_valid", sql`${t.consentedByType} IN ('human', 'agent')`),
   check(
@@ -5633,11 +6060,13 @@ export const externalChannelBindings = pgTable("external_channel_bindings", {
   // audience_revision / audience_fresh_until are optional refresh metadata
   // for both privacy classes; per-member OAuth links are no longer a private
   // precondition. The CHECK only enforces the privacy mirror between the Raft
-  // channel type and the provider conversation kind.
+  // channel type and the provider conversation kind. A Feishu group is one
+  // kind for both; its privacy comes from the group's chat_type.
   check(
     "external_channel_binding_privacy_valid",
     sql`(${t.privacyClass} = 'public' AND ${t.providerConversationKind} = 'public_channel')
-      OR (${t.privacyClass} = 'private' AND ${t.providerConversationKind} = 'private_channel')`,
+      OR (${t.privacyClass} = 'private' AND ${t.providerConversationKind} = 'private_channel')
+      OR (${t.privacyClass} IN ('public', 'private') AND ${t.providerConversationKind} = 'feishu_group')`,
   ),
   check("external_channel_binding_consent_valid", sql`${t.consentedAt} IS NOT NULL`),
   check(
@@ -5687,6 +6116,9 @@ export const externalAppIngressEndpoints = pgTable("external_app_ingress_endpoin
   state: text("state", { enum: ["active", "disabled"] }).notNull().default("active"),
   endpointRevision: integer("endpoint_revision").notNull().default(1),
   signingSecretRevision: integer("signing_secret_revision").notNull(),
+  // Feishu: when this endpoint last answered Feishu's url_verification
+  // challenge. Slack leaves it NULL.
+  urlVerifiedAt: timestamp("url_verified_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -5954,16 +6386,20 @@ export const externalMentionFacts = pgTable("external_mention_facts", {
   // Frozen for bot-target mentions; absent for legacy and human mentions.
   slackBotMappingRevision: integer("slack_bot_mapping_revision"),
   resolutionReason: text("resolution_reason", { enum: ["explicit_projection", "unique_dangling_handle"] }).notNull(),
-  // Set only on a Slack member picked in Slack (an inbound bridged message):
-  // where in the stored `messages.content` the bridge wrote that member's
-  // label, as JS string indices (UTF-16 code units, start inclusive, end
-  // exclusive). `handle_at_send_time` is then that exact label. NULL on every
-  // other fact (a Raft-authored mention keeps its `@handle` matching).
-  // Readers that load every fact of a message without filtering on the span
+  // Where in the stored `messages.content` the member's label is written, as
+  // JS string indices (UTF-16 code units, start inclusive, end exclusive);
+  // `handle_at_send_time` is then that exact label. Set on a Slack member
+  // picked in Slack (an inbound bridged message), and on an IM member a Raft
+  // member or agent wrote as `@名字` / `@名字（Slack）` (imMemberMentionService,
+  // #82). NULL on a structured external mention (which keeps its `@handle`
+  // matching). The outbound paths (slackBridgeCurrentMentions /
+  // renderSlackBridgeText, feishuMentionSpans) render a span fact at its place
+  // only while the text there still equals the label, and never search for it
+  // by name. Readers that load every fact of a message
   // (externalDeliveryOutboxService, externalDeliveryWorkerService,
-  // slackBridgeCurrentMentions) only ever run on messages a Raft member or
-  // agent wrote, and span rows exist only on bridged ones, so they never see
-  // a span row. A new reader of this table must filter on the span itself.
+  // feishuBridgeOutboundRuntime) only compare facts with the frozen snapshot,
+  // which holds span facts too. A new reader of this table must decide what a
+  // span row means to it.
   spanStart: integer("span_start"),
   spanEnd: integer("span_end"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -5975,6 +6411,9 @@ export const externalMentionFacts = pgTable("external_mention_facts", {
       OR (${t.spanStart} >= 0 AND ${t.spanEnd} > ${t.spanStart})`,
   ),
   index("idx_external_mention_binding_epoch").on(t.bindingId, t.bindingEpoch, t.messageId),
+  // The closed-server purge deletes Feishu members (migration feishu_member_purge_indexes; built
+  // CONCURRENTLY on a large table by db:create-device-session-key-indexes).
+  index("idx_external_mention_fact_projection").on(t.projectionId),
   check(
     "external_mention_fact_values_valid",
     sql`length(btrim(${t.provider})) > 0
@@ -5991,6 +6430,27 @@ export const externalMentionFacts = pgTable("external_mention_facts", {
       AND ${t.freshnessExpiresAt} > ${t.freshnessObservedAt}
       AND ${t.resolutionReason} IN ('explicit_projection', 'unique_dangling_handle')`,
   ),
+]);
+
+// Only verified original creations that this pairing definitively did not mirror.
+// A re-pair/authority epoch cannot inherit another pairing's negative evidence.
+export const slackExcludedMessageOrigins = pgTable("slack_excluded_message_origins", {
+  appRegistrationId: uuid("app_registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
+  bindingId: uuid("binding_id").notNull().references(() => externalChannelBindings.id, { onDelete: "cascade" }),
+  bindingEpoch: integer("binding_epoch").notNull(),
+  connectionEpoch: integer("connection_epoch").notNull(),
+  providerConversationId: text("provider_conversation_id").notNull(),
+  providerMessageId: text("provider_message_id").notNull(),
+  reason: text("reason", { enum: ["legacy_bot_filter", "third_party_bot_disabled", "system_membership_notice"] }).notNull(),
+  // Audit of the original decision. A later configuration does not change that creation.
+  configGeneration: integer("config_generation").notNull(),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+}, t => [
+  primaryKey({ name: "pk_slack_excluded_message_origin", columns: [t.bindingId, t.bindingEpoch, t.connectionEpoch, t.providerConversationId, t.providerMessageId] }),
+  index("idx_slack_excluded_origin_retention").on(t.appRegistrationId, t.receivedAt),
+  check("slack_excluded_origin_shape", sql`${t.reason} IN ('legacy_bot_filter', 'third_party_bot_disabled', 'system_membership_notice')
+    AND ${t.bindingEpoch} > 0 AND ${t.connectionEpoch} > 0 AND ${t.configGeneration} >= 0
+    AND length(${t.providerConversationId}) BETWEEN 1 AND 160 AND ${t.providerMessageId} ~ '^[0-9]{1,20}[.][0-9]{1,20}$'`),
 ]);
 
 // Provider-neutral custody and processing state for one verified inbound
@@ -6017,6 +6477,9 @@ export const externalIngressDiscardReceipts = pgTable("external_ingress_discard_
   payloadDigest: text("payload_digest").notNull(),
   receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
+  // Deleting a registration (the closed-server purge's feishu_bridge step) cascades through this key;
+  // the event index leads with provider, which a lookup by registration cannot use.
+  index("idx_external_ingress_discard_registration").on(t.appRegistrationId),
   index("idx_external_ingress_discard_event").on(
     t.provider,
     t.appRegistrationId,
@@ -6027,7 +6490,7 @@ export const externalIngressDiscardReceipts = pgTable("external_ingress_discard_
     "external_ingress_discard_coordinates_valid",
     sql`length(btrim(${t.provider})) > 0
       AND length(${t.provider}) <= 80
-      AND ${t.provider} = 'slack'
+      AND ${t.provider} IN ('slack', 'feishu')
       AND ${t.environment} IN ('test', 'production')
       AND ${t.endpointRevision} > 0
       AND ${t.signingSecretRevision} > 0
@@ -6041,7 +6504,7 @@ export const externalIngressDiscardReceipts = pgTable("external_ingress_discard_
       AND length(${t.providerEventId}) <= 320
       AND length(btrim(${t.outcomeReason})) > 0
       AND length(${t.outcomeReason}) <= 160
-      AND ${t.outcomeReason} IN (
+      AND (${t.outcomeReason} IN (
         'unsupported_event',
         'lifecycle_metadata_processed',
         'lifecycle_metadata_stale_authority',
@@ -6050,7 +6513,7 @@ export const externalIngressDiscardReceipts = pgTable("external_ingress_discard_
         'provider_loop_suppressed',
         'unsupported_message_subtype',
         'capability_disabled'
-      )
+      ) OR (${t.provider} = 'feishu' AND ${t.outcomeReason} = 'conversation_unpaired'))
       AND (${t.slackRetryNum} IS NULL OR (
         length(btrim(${t.slackRetryNum})) > 0
         AND length(${t.slackRetryNum}) <= 32
@@ -6318,6 +6781,8 @@ export const externalInboundEvents = pgTable("external_inbound_events", {
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
   leaseGeneration: bigint("lease_generation", { mode: "number" }).notNull().default(0),
   committedMessageId: uuid("committed_message_id").references(() => messages.id, { onDelete: "restrict" }),
+  // Keep the historical missing-parent terminal encoding for older workers.
+  excludedReactionOrigin: text("excluded_reaction_origin", { enum: ["legacy_bot_filter", "third_party_bot_disabled", "system_membership_notice"] }),
   outcomeReason: text("outcome_reason"),
   receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -6359,8 +6824,15 @@ export const externalInboundEvents = pgTable("external_inbound_events", {
       AND ${t.environment} IN ('test', 'production')
       AND ${t.normalizedPayloadDigest} ~ '^[0-9a-f]{64}$'
       AND ${t.payloadAadPurpose} = 'external-inbound-normalized-event'
-      AND ${t.payloadAadVersion} = 1 AND ${t.payloadSchemaVersion} IN (1, 2, 3, 4)`,
+      AND ${t.payloadAadVersion} = 1 AND (
+        (${t.provider} <> 'feishu' AND ${t.payloadSchemaVersion} IN (1, 2, 3, 4))
+        OR (${t.provider} = 'feishu' AND ${t.payloadSchemaVersion} = 5)
+      )`,
   ),
+  check("external_inbound_excluded_reaction_shape", sql`${t.excludedReactionOrigin} IS NULL OR (
+    ${t.excludedReactionOrigin} IN ('legacy_bot_filter', 'third_party_bot_disabled', 'system_membership_notice')
+    AND ${t.provider} = 'slack' AND ${t.payloadSchemaVersion} = 3 AND ${t.status} = 'dead'
+    AND ${t.outcomeReason} IS NOT DISTINCT FROM 'confirmed_thread_root_missing')`),
   check(
     "external_inbound_event_status_valid",
     sql`${t.status} IN (
@@ -6411,6 +6883,200 @@ export const externalInboundEvents = pgTable("external_inbound_events", {
     sql`${t.outcomeReason} IS NULL
       OR (length(btrim(${t.outcomeReason})) > 0 AND length(${t.outcomeReason}) <= 160)`,
   ),
+]);
+
+// ── Feishu bridge callback inbox (design "飞书 bridge MVP" v5, 2.2 A7, 2.4, 4.1) ──
+// Feishu's own small inbox, not slack_verified_ingress_* (4.1). The callback
+// route writes one row per authenticated event of a paired chat in a single
+// transaction (dedupe by event_id, then message_id; lock the chat's partition;
+// next position; the pairing coordinates at receipt; the sealed payload). The
+// Feishu inbound worker (F4) hands each head to external_inbound_events.
+// Every row goes with its registration (closed-server purge, removal).
+
+/** One row per (registration, chat): serializes position assignment for the chat. */
+export const feishuIngressPartitions = pgTable("feishu_ingress_partitions", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
+  chatId: text("chat_id").notNull(),
+  lastPosition: bigint("last_position", { mode: "number" }).notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("uq_feishu_ingress_partition_chat").on(t.registrationId, t.chatId),
+  unique("uq_feishu_ingress_partition_registration").on(t.id, t.registrationId),
+  check("feishu_ingress_partition_shape", sql`length(btrim(${t.chatId})) BETWEEN 1 AND 160
+    AND ${t.lastPosition} BETWEEN 0 AND 9007199254740991`),
+]);
+
+export const FEISHU_INGRESS_EVENT_STATES = ["queued", "processing", "handed_off", "completed", "discarded", "quarantined"] as const;
+
+export const feishuIngressEvents = pgTable("feishu_ingress_events", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
+  eventId: text("event_id").notNull(),
+  eventType: text("event_type").notNull(),
+  // im.message.receive_v1 only: the message and, for a reply, its thread root (4.3).
+  providerMessageId: text("provider_message_id"),
+  providerRootId: text("provider_root_id"),
+  chatId: text("chat_id").notNull(),
+  partitionId: uuid("partition_id").notNull(),
+  position: bigint("position", { mode: "number" }).notNull(),
+  // The pairing at receipt (4.1 step 3); the worker re-reads them before handing off.
+  // Coordinates, not keys: a re-pair or reinstall is detected by comparing them.
+  bindingId: uuid("binding_id").notNull(),
+  raftChannelId: uuid("raft_channel_id").notNull(),
+  connectionEpoch: integer("connection_epoch").notNull(),
+  bindingEpoch: integer("binding_epoch").notNull(),
+  // sha256 of the raw callback body (Feishu's ciphertext), for evidence; never the body.
+  rawDigest: text("raw_digest").notNull(),
+  // The decrypted event, sealed under FEISHU_BRIDGE_SECRET_KEYS' ingress subkey (feishuBridgeSecretCipher.ts).
+  encryptedPayload: text("encrypted_payload"),
+  envelopeKeyId: text("envelope_key_id"),
+  state: text("state", { enum: FEISHU_INGRESS_EVENT_STATES }).notNull().default("queued"),
+  outcomeReason: text("outcome_reason"),
+  attemptCount: integer("attempt_count").notNull().default(0),
+  nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+  leaseOwner: text("lease_owner"),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  leaseGeneration: bigint("lease_generation", { mode: "number" }).notNull().default(0),
+  // SET NULL: the closed-server purge clears inbound events (channel step) before this row's registration.
+  materializedInboundEventId: uuid("materialized_inbound_event_id")
+    .references((): AnyPgColumn => externalInboundEvents.id, { onDelete: "set null" }),
+  quarantinedAt: timestamp("quarantined_at", { withTimezone: true }),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("uq_feishu_ingress_event").on(t.registrationId, t.eventId),
+  // Feishu redelivers one message under a new event_id at times: one row per message (4.1).
+  uniqueIndex("uq_feishu_ingress_message").on(t.registrationId, t.providerMessageId)
+    .where(sql`${t.providerMessageId} IS NOT NULL`),
+  uniqueIndex("uq_feishu_ingress_position").on(t.partitionId, t.position),
+  index("idx_feishu_ingress_active_head").on(t.partitionId, t.position)
+    .where(sql`${t.state} IN ('queued', 'processing')`),
+  index("idx_feishu_ingress_terminal_retention").on(t.updatedAt, t.id)
+    .where(sql`${t.state} IN ('handed_off', 'completed', 'discarded')`),
+  index("idx_feishu_ingress_quarantine_retention").on(t.quarantinedAt, t.id)
+    .where(sql`${t.state} = 'quarantined'`),
+  index("idx_feishu_ingress_materialized").on(t.materializedInboundEventId),
+  // Target of feishu_thread_root_waits' key: a wait names exactly this row's hand-off.
+  unique("uq_feishu_ingress_handoff").on(t.id, t.materializedInboundEventId),
+  foreignKey({
+    name: "feishu_ingress_event_partition_fk",
+    columns: [t.partitionId, t.registrationId],
+    foreignColumns: [feishuIngressPartitions.id, feishuIngressPartitions.registrationId],
+  }).onDelete("cascade"),
+  check("feishu_ingress_event_coordinates", sql`
+    length(btrim(${t.eventId})) BETWEEN 1 AND 512
+    AND ${t.eventType} IN ('im.message.receive_v1', 'im.chat.member.bot.added_v1', 'im.chat.member.bot.deleted_v1', 'im.chat.disbanded_v1',
+      'im.message.reaction.created_v1', 'im.message.reaction.deleted_v1')
+    AND ((${t.eventType} = 'im.message.receive_v1' AND ${t.providerMessageId} IS NOT NULL
+        AND length(btrim(${t.providerMessageId})) BETWEEN 1 AND 512)
+      OR (${t.eventType} <> 'im.message.receive_v1' AND ${t.providerMessageId} IS NULL AND ${t.providerRootId} IS NULL))
+    AND (${t.providerRootId} IS NULL OR length(btrim(${t.providerRootId})) BETWEEN 1 AND 512)
+    AND length(btrim(${t.chatId})) BETWEEN 1 AND 160
+    AND ${t.position} BETWEEN 1 AND 9007199254740991
+    AND ${t.connectionEpoch} > 0 AND ${t.bindingEpoch} > 0
+    AND ${t.rawDigest} ~ '^[0-9a-f]{64}$'
+    AND ${t.attemptCount} >= 0
+    AND ${t.leaseGeneration} BETWEEN 0 AND 9007199254740991
+    AND (${t.outcomeReason} IS NULL OR ${t.outcomeReason} ~ '^[a-z][a-z0-9_]{0,159}$')`),
+  // 4.1: a row waiting or being worked on holds its payload; a finished one never does.
+  check("feishu_ingress_event_custody", sql`
+    ${t.state} IN ('queued', 'processing', 'handed_off', 'completed', 'discarded', 'quarantined')
+    AND ((${t.state} IN ('queued', 'processing', 'quarantined') AND ${t.encryptedPayload} IS NOT NULL
+        AND octet_length(${t.encryptedPayload}) BETWEEN 1 AND 1500000
+        AND ${t.envelopeKeyId} IS NOT NULL AND length(btrim(${t.envelopeKeyId})) BETWEEN 1 AND 320)
+      OR (${t.state} IN ('handed_off', 'completed', 'discarded') AND ${t.encryptedPayload} IS NULL
+        AND ${t.envelopeKeyId} IS NULL))
+    AND (${t.state} NOT IN ('discarded', 'quarantined') OR ${t.outcomeReason} IS NOT NULL)
+    AND ((${t.state} = 'quarantined') = (${t.quarantinedAt} IS NOT NULL))`),
+  check("feishu_ingress_event_lease", sql`
+    (${t.state} = 'processing' AND ${t.leaseOwner} IS NOT NULL AND length(btrim(${t.leaseOwner})) BETWEEN 1 AND 160
+      AND ${t.leaseExpiresAt} IS NOT NULL AND ${t.leaseGeneration} > 0)
+    OR (${t.state} <> 'processing' AND ${t.leaseOwner} IS NULL AND ${t.leaseExpiresAt} IS NULL)`),
+]);
+
+export const FEISHU_THREAD_ROOT_WAIT_STATES = ["waiting", "root_linked", "timed_out", "binding_changed", "cancelled"] as const;
+
+/**
+ * A Feishu reply whose thread root has no Raft message yet (design 4.3,
+ * "找不到线程根时"; peng #botiverse-raft-IM-bridge:#71 2ed2d24d). The shared
+ * inbound worker (F4) registers it when it finds no root link, and resolves
+ * it exactly once: `root_linked` when a same-pair, same-epoch root link is
+ * accepted by the deadline, `timed_out` (commit top-level with the notice)
+ * from the deadline on, `binding_changed` when the pair moved, `cancelled`
+ * when the registration was disconnected. The deadline is fixed when the row
+ * is written (10 minutes; registering again keeps the first) and both
+ * boundaries are CHECKs: a root accepted after the deadline cannot take the
+ * result, and a timeout cannot be chosen before it. `delivered_at` is set in
+ * the transaction that commits the reply, so a resolution chosen before a
+ * crash is delivered once after the restart (feishuBridgeThreadRootWaits.ts).
+ */
+export const feishuThreadRootWaits = pgTable("feishu_thread_root_waits", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
+  ingressEventId: uuid("ingress_event_id").notNull(),
+  inboundEventId: uuid("inbound_event_id").notNull()
+    .references((): AnyPgColumn => externalInboundEvents.id, { onDelete: "cascade" }),
+  installId: uuid("install_id").notNull(),
+  bindingId: uuid("binding_id").notNull(),
+  bindingEpoch: integer("binding_epoch").notNull(),
+  connectionEpoch: integer("connection_epoch").notNull(),
+  providerRootId: text("provider_root_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  deadlineAt: timestamp("deadline_at", { withTimezone: true }).notNull(),
+  state: text("state", { enum: FEISHU_THREAD_ROOT_WAIT_STATES }).notNull().default("waiting"),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  // root_linked: the root's link (external_message_links.id) and when it was accepted.
+  rootLinkId: uuid("root_link_id"),
+  rootAcceptedAt: timestamp("root_accepted_at", { withTimezone: true }),
+  deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+}, (t) => [
+  uniqueIndex("uq_feishu_thread_root_wait_ingress").on(t.ingressEventId),
+  uniqueIndex("uq_feishu_thread_root_wait_inbound").on(t.inboundEventId),
+  index("idx_feishu_thread_root_wait_root").on(t.registrationId, t.bindingId, t.providerRootId)
+    .where(sql`${t.state} = 'waiting'`),
+  index("idx_feishu_thread_root_wait_deadline").on(t.deadlineAt).where(sql`${t.state} = 'waiting'`),
+  index("idx_feishu_thread_root_wait_undelivered").on(t.resolvedAt)
+    .where(sql`${t.state} IN ('root_linked', 'timed_out') AND ${t.deliveredAt} IS NULL`),
+  index("idx_feishu_thread_root_wait_retention").on(t.resolvedAt)
+    .where(sql`${t.state} <> 'waiting'`),
+  // The same hand-off: inbound_event_id is the ingress row's materialized_inbound_event_id.
+  foreignKey({
+    name: "feishu_thread_root_wait_handoff_fk",
+    columns: [t.ingressEventId, t.inboundEventId],
+    foreignColumns: [feishuIngressEvents.id, feishuIngressEvents.materializedInboundEventId],
+  }).onDelete("cascade"),
+  check("feishu_thread_root_wait_shape", sql`
+    length(btrim(${t.providerRootId})) BETWEEN 1 AND 512
+    AND ${t.bindingEpoch} > 0 AND ${t.connectionEpoch} > 0
+    AND ${t.deadlineAt} = ${t.createdAt} + interval '10 minutes'
+    AND ${t.state} IN ('waiting', 'root_linked', 'timed_out', 'binding_changed', 'cancelled')
+    AND ((${t.state} = 'waiting') = (${t.resolvedAt} IS NULL))
+    AND ((${t.state} = 'root_linked') = (${t.rootLinkId} IS NOT NULL))
+    AND ((${t.state} = 'root_linked') = (${t.rootAcceptedAt} IS NOT NULL))
+    AND (${t.state} <> 'root_linked' OR ${t.rootAcceptedAt} <= ${t.deadlineAt})
+    AND (${t.state} <> 'timed_out' OR ${t.resolvedAt} >= ${t.deadlineAt})
+    AND (${t.deliveredAt} IS NULL OR (${t.state} IN ('root_linked', 'timed_out') AND ${t.deliveredAt} >= ${t.resolvedAt}))`),
+]);
+
+/**
+ * Duplicate evidence after a finished inbox row ages out (2.4: rows compact
+ * here after 30 days, kept 30 more). No content, no chat.
+ */
+export const feishuIngressDedupe = pgTable("feishu_ingress_dedupe", {
+  registrationId: uuid("registration_id").notNull().references(() => externalAppRegistrations.id, { onDelete: "cascade" }),
+  eventId: text("event_id").notNull(),
+  providerMessageId: text("provider_message_id"),
+  receivedAt: timestamp("received_at", { withTimezone: true }).notNull(),
+  compactedAt: timestamp("compacted_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ name: "feishu_ingress_dedupe_pkey", columns: [t.registrationId, t.eventId] }),
+  index("idx_feishu_ingress_dedupe_message").on(t.registrationId, t.providerMessageId)
+    .where(sql`${t.providerMessageId} IS NOT NULL`),
+  index("idx_feishu_ingress_dedupe_retention").on(t.compactedAt),
+  check("feishu_ingress_dedupe_shape", sql`length(btrim(${t.eventId})) BETWEEN 1 AND 512
+    AND (${t.providerMessageId} IS NULL OR length(btrim(${t.providerMessageId})) BETWEEN 1 AND 512)`),
 ]);
 
 // One immutable provider-neutral binding epoch is one strict FIFO partition.
@@ -6510,6 +7176,11 @@ export const externalOutboundDeliveries = pgTable("external_outbound_deliveries"
   renderSnapshotSchema: text("render_snapshot_schema").notNull().default("slack-bridge-render-snapshot.v5"),
   renderSnapshot: jsonb("render_snapshot").$type<Record<string, unknown>>().notNull(),
   renderSnapshotDigest: text("render_snapshot_digest").notNull(),
+  // When retention cleared the message text from render_snapshot (7 days after
+  // a final state; card messages later): only non-text fields remain, the
+  // contract readers reject it, and the row never returns to a sendable state
+  // (CHECK below). externalOutboundSnapshotRetention.ts.
+  renderSnapshotClearedAt: timestamp("render_snapshot_cleared_at", { withTimezone: true }),
   // Points at an immutable plan revision only after the old-worker fence is
   // enforced. The original snapshot and reconciliation marker never change.
   attachmentFallbackPlanRevision: integer("attachment_fallback_plan_revision"),
@@ -6549,6 +7220,12 @@ export const externalOutboundDeliveries = pgTable("external_outbound_deliveries"
     .on(t.state, t.nextAttemptAt),
   index("idx_external_outbound_delivery_lease")
     .on(t.state, t.leaseExpiresAt),
+  // The retention sweep's candidates: final rows whose text is not cleared yet
+  // (at most the retention window's rows; cleared history is not in it).
+  index("idx_external_outbound_delivery_snapshot_retention")
+    .on(t.updatedAt, t.id)
+    .where(sql`${t.renderSnapshotClearedAt} IS NULL
+      AND ${t.state} IN ('accepted', 'skipped', 'revoked', 'not_queued')`),
   foreignKey({
     columns: [t.bindingId, t.bindingEpoch],
     foreignColumns: [externalDeliveryPartitions.bindingId, externalDeliveryPartitions.bindingEpoch],
@@ -6556,8 +7233,10 @@ export const externalOutboundDeliveries = pgTable("external_outbound_deliveries"
   }).onDelete("restrict"),
   check(
     "external_outbound_delivery_contract_valid",
-    sql`${t.deliveryContractVersion} = 'slack-bridge-delivery.v1'
-      AND ${t.renderSnapshotSchema} IN ('slack-bridge-render-snapshot.v3', 'slack-bridge-render-snapshot.v4', 'slack-bridge-render-snapshot.v5')`,
+    sql`(${t.deliveryContractVersion} = 'slack-bridge-delivery.v1'
+      AND ${t.renderSnapshotSchema} IN ('slack-bridge-render-snapshot.v3', 'slack-bridge-render-snapshot.v4', 'slack-bridge-render-snapshot.v5'))
+      OR (${t.deliveryContractVersion} = 'feishu-bridge-delivery.v1'
+      AND ${t.renderSnapshotSchema} = 'feishu-bridge-render-snapshot.v1')`,
   ),
   check(
     "external_outbound_delivery_state_valid",
@@ -6623,6 +7302,11 @@ export const externalOutboundDeliveries = pgTable("external_outbound_deliveries"
         AND length(${t.providerMessageId}) <= 160
         AND ${t.acceptedAt} IS NOT NULL)
       OR (${t.state} <> 'accepted' AND ${t.providerMessageId} IS NULL AND ${t.acceptedAt} IS NULL)`,
+  ),
+  check(
+    "external_outbound_delivery_snapshot_cleared_final",
+    sql`${t.renderSnapshotClearedAt} IS NULL
+      OR ${t.state} IN ('accepted', 'skipped', 'revoked', 'not_queued')`,
   ),
   check(
     "external_outbound_delivery_reason_bounded",
@@ -6724,6 +7408,11 @@ export const externalDeliveryAttempts = pgTable("external_delivery_attempts", {
   outcomeReason: text("outcome_reason"),
   retryAfterMs: integer("retry_after_ms"),
   terminalAt: timestamp("terminal_at", { withTimezone: true }),
+  // Feishu (design "飞书 bridge MVP" 5.4): the request shapes this attempt may have sent, written before each
+  // send. Metadata only, from an explicit field list (feishuBridgeOutboundRequest.ts): endpoint, target ids,
+  // uuid, msg_type, the content's sha256 and the open_ids written as @: never a token, a secret or the body.
+  // NULL for Slack and for attempts made before F5.
+  providerRequest: jsonb("provider_request").$type<Record<string, unknown>>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -6873,6 +7562,7 @@ export const EXTERNAL_CARD_EDIT_END_REASONS = [
   "source_deleted", // the Raft message was deleted or retracted: no new edit starts
   "card_has_files", // a stored card message with files anyway (never a normal case): its updates can't be shown in Slack
   "sender_removed", // the card's sender is no longer allowed to post
+  "original_expired", // retention cleared the original delivery's text (external_outbound_deliveries.render_snapshot_cleared_at): no longer editable
 ] as const;
 
 /** A card message's Slack notices, one per pair (binding epoch) and kind (RFC 082 §4.6). */
@@ -7063,6 +7753,8 @@ export const externalReactionStates = pgTable("external_reaction_states", {
     t.providerReactionKey,
   ),
   index("idx_external_reaction_state_message").on(t.raftMessageId, t.canonicalEmoji, t.present),
+  // The closed-server purge deletes Feishu members (migration feishu_member_purge_indexes).
+  index("idx_external_reaction_state_projection").on(t.projectionId),
   check(
     "external_reaction_state_valid",
     sql`length(btrim(${t.provider})) > 0 AND length(${t.provider}) <= 80
@@ -7106,6 +7798,8 @@ export const externalReactionFacts = pgTable("external_reaction_facts", {
 }, (t) => [
   uniqueIndex("uq_external_reaction_fact_event").on(t.provider, t.appRegistrationId, t.providerEventId),
   index("idx_external_reaction_fact_message").on(t.raftMessageId, t.eventOccurredAt),
+  // The closed-server purge deletes Feishu members (migration feishu_member_purge_indexes).
+  index("idx_external_reaction_fact_projection").on(t.projectionId).where(sql`${t.projectionId} IS NOT NULL`),
   check(
     "external_reaction_fact_valid",
     sql`${t.operation} IN ('add', 'remove')
@@ -7340,12 +8034,70 @@ export const voiceDictationQuotaBuckets = pgTable("voice_dictation_quota_buckets
   bucketDate: text("bucket_date").notNull(),
   permitCount: integer("permit_count").notNull().default(0),
   meteredSeconds: integer("metered_seconds").notNull().default(0),
+  /** Actual committed dictation seconds for Raft-internal v2/v3 streaming & HTTP fallback (#wg-live:#67). */
+  v2CommittedSeconds: integer("v2_committed_seconds").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
   uniqueIndex("idx_voice_dictation_quota_bucket").on(t.serverId, t.userId, t.bucketDate),
   index("idx_voice_dictation_quota_server_date").on(t.serverId, t.bucketDate),
   index("idx_voice_dictation_quota_user").on(t.userId),
+]);
+
+/**
+ * Per-stream idempotency log for Raft-internal voice dictation quota settlements.
+ * Inserted in the same PostgreSQL transaction as `voice_dictation_quota_buckets.v2_committed_seconds`
+ * so retries never double-charge and timeouts never drop usage.
+ *
+ * Rows older than 7 days are pruned hourly in bounded batches via `pruneExpiredVoiceDictationSettlements`
+ * (using `idx_voice_dictation_settlements_created_at`), keeping this table small enough that rare
+ * `ON DELETE CASCADE` user deletions do not justify an extra write-amplified `user_id` index.
+ */
+export const voiceDictationSettlements = pgTable("voice_dictation_settlements", {
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  bucketDate: text("bucket_date").notNull(),
+  streamId: text("stream_id").notNull(),
+  committedSeconds: integer("committed_seconds").notNull().default(0),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ name: "voice_dictation_settlements_pkey", columns: [t.serverId, t.userId, t.bucketDate, t.streamId] }),
+  index("idx_voice_dictation_settlements_created_at").on(t.createdAt),
+]);
+
+/**
+ * Per-user voice dictation personal dictionary settings (#wg-live:#47, #wg-live:#53).
+ * No row = defaults (`enabled: true`, `auto_learn_enabled: true`).
+ * Also acts as the per-user lock target (`SELECT ... FOR UPDATE`) when
+ * serializing concurrent dictionary writes against the 200-entry cap and
+ * checking `auto_learn_enabled` before accepting `source: "learned"` writes.
+ */
+export const userVoiceDictationSettings = pgTable("user_voice_dictation_settings", {
+  userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  enabled: boolean("enabled").notNull().default(true),
+  autoLearnEnabled: boolean("auto_learn_enabled").notNull().default(true),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+/**
+ * Per-user voice dictation personal dictionary entries (#wg-live:#47):
+ * user-maintained vocabulary terms injected into holt-live `permit.hot`
+ * (<= 20 cp) and `context.terms` (<= 60 cp) for that user's own dictations.
+ */
+export const userVoiceDictationTerms = pgTable("user_voice_dictation_terms", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+  term: text("term").notNull(),
+  normalizedTerm: text("normalized_term").notNull(),
+  source: text("source", { enum: ["manual", "learned"] }).notNull().default("manual"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("uq_user_voice_dictation_terms_user_normalized").on(t.userId, t.normalizedTerm),
+  index("idx_user_voice_dictation_terms_user_updated").on(t.userId, t.updatedAt.desc(), t.id.desc()),
+  check("user_voice_dictation_terms_source_check", sql`${t.source} IN ('manual', 'learned')`),
+  check("user_voice_dictation_terms_term_len_check", sql`char_length(${t.term}) BETWEEN 1 AND 60`),
+  check("user_voice_dictation_terms_norm_len_check", sql`char_length(${t.normalizedTerm}) BETWEEN 1 AND 60`),
 ]);
 
 // Machines — physical compute nodes connected via daemon process
@@ -7967,6 +8719,24 @@ export const userRetirementReceipts = pgTable("user_retirement_receipts", {
 }, (t) => [
   check("user_retirement_receipts_sessions_revoked_nonnegative", sql`${t.sessionsRevoked} >= 0`),
 ]);
+
+// The one-time email telling a person their account was suspended for
+// violating the Terms of Service (scripts/notify-tos-suspension.ts,
+// #triage:#814). One row per person, written before the send: a rerun never
+// mails anyone twice. `sent_at` null means a run claimed it and never
+// confirmed the send (it stopped, or the provider's answer was lost): the
+// script refuses that person until someone checks the provider's log.
+export const accountSuspensionEmails = pgTable("account_suspension_emails", {
+  userId: uuid("user_id").primaryKey().references(() => users.id, { onDelete: "cascade" }),
+  // The person's retired_reason when the email went out (an ops_suspended_tos one).
+  retiredReason: text("retired_reason").notNull(),
+  runId: text("run_id").notNull(),
+  approvalReference: text("approval_reference").notNull(),
+  claimedAt: timestamp("claimed_at", { withTimezone: true }).notNull().defaultNow(),
+  sentAt: timestamp("sent_at", { withTimezone: true }),
+  // The provider's id for the email (null when it was printed or suppressed, not sent).
+  providerEmailId: text("provider_email_id"),
+});
 
 // Account deletion requests (services/accountDeletion). A person (or, later,
 // ops for them) asks to delete the account: every sign-in, device login,
@@ -9008,6 +9778,7 @@ export const attachmentObjects = pgTable("attachment_objects", {
 }, (t) => [
   index("idx_attachment_objects_active_origin").on(t.originServerId).where(sql`${t.lifecycleState} = 'active'`),
   index("idx_attachment_objects_storage_key").on(t.storageKey),
+  index("idx_attachment_objects_thumbnail_key").on(t.thumbnailKey).where(sql`thumbnail_key is not null`),
   index("idx_attachment_objects_gc").on(t.lifecycleState, t.gcStartedAt),
   check("attachment_objects_uploader_type", sql`${t.uploaderType} IN ('user', 'agent', 'external_projection')`),
   check("attachment_objects_lifecycle_state", sql`${t.lifecycleState} IN ('active', 'gc_pending', 'deleted')`),
@@ -9518,6 +10289,8 @@ export const externalAttachmentMessageFacts = pgTable("external_attachment_messa
     .on(t.messageLinkId, t.attachmentProjectionId)
     .where(sql`${t.direction} = 'raft_outbound' AND ${t.attachmentProjectionId} IS NOT NULL`),
   index("idx_external_attachment_message_state").on(t.state, t.updatedAt),
+  // The closed-server purge deletes Feishu members (migration feishu_member_purge_indexes).
+  index("idx_external_attachment_source_actor").on(t.sourceActorProjectionId).where(sql`${t.sourceActorProjectionId} IS NOT NULL`),
   check(
     "external_attachment_message_coordinates",
     sql`${t.orderedPosition} >= 0
@@ -9801,6 +10574,14 @@ export const attachmentUploadSessions = pgTable("attachment_upload_sessions", {
   thumbnailState: text("thumbnail_state", { enum: ["pending", "done", "failed", "skipped"] }),
   thumbnailAttempts: integer("thumbnail_attempts").notNull().default(0),
   thumbnailLeaseExpiresAt: timestamp("thumbnail_lease_expires_at", { withTimezone: true }),
+  // The sha256 of an agent's direct upload (#wg-agent-migration:#32): the bytes
+  // go straight to object storage, so a worker reads them back after
+  // completion and stores the hash on the object (`content_hash`). Pending for
+  // agent uploads at completion, skipped for human ones; null for sessions from
+  // before this column and for uncompleted ones.
+  contentHashState: text("content_hash_state", { enum: ["pending", "done", "failed", "skipped"] }),
+  contentHashAttempts: integer("content_hash_attempts").notNull().default(0),
+  contentHashLeaseExpiresAt: timestamp("content_hash_lease_expires_at", { withTimezone: true }),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   completedAt: timestamp("completed_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
@@ -9816,6 +10597,9 @@ export const attachmentUploadSessions = pgTable("attachment_upload_sessions", {
   index("idx_attachment_upload_sessions_thumbnail_pending")
     .on(t.thumbnailLeaseExpiresAt, t.completedAt)
     .where(sql`${t.thumbnailState} = 'pending'`),
+  index("idx_attachment_upload_sessions_content_hash_pending")
+    .on(t.contentHashLeaseExpiresAt, t.completedAt)
+    .where(sql`${t.contentHashState} = 'pending'`),
   check("attachment_upload_sessions_size_positive", sql`${t.declaredSizeBytes} > 0`),
   check("attachment_upload_sessions_reserved_bytes_nonnegative", sql`${t.quotaReservedBytes} >= 0`),
   check(
@@ -9874,6 +10658,33 @@ export const shareArtifacts = pgTable("share_artifacts", {
 }, (t) => [
   index("idx_share_artifacts_server_created").on(t.serverId, sql`${t.createdAt} DESC`),
   index("idx_share_artifacts_channel_created").on(t.channelId, sql`${t.createdAt} DESC`),
+]);
+
+// Permanent erasure receipts survive removal of the source entities.
+export const activityErasedServers = pgTable("activity_erased_servers", {
+  serverId: uuid("server_id").primaryKey(),
+  purgedAt: timestamp("purged_at", { withTimezone: true }).notNull(),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }),
+}, (t) => [index("idx_activity_erasure_pending").on(t.purgedAt).where(sql`${t.verifiedAt} IS NULL`)]);
+
+export const activityErasedAgents = pgTable("activity_erased_agents", {
+  agentId: uuid("agent_id").primaryKey(),
+  serverId: uuid("server_id").notNull(),
+}, (t) => [index("idx_activity_erased_agents_server").on(t.serverId)]);
+
+// Empty cutover target. Native weekly RANGE partitioning is declared in SQL.
+export const agentActivityEventsWeekly = pgTable("agent_activity_events_weekly", {
+  id: uuid("id").notNull().$defaultFn(() => randomUUID()),
+  agentId: uuid("agent_id").notNull(),
+  activity: text("activity").notNull(),
+  detail: text("detail").notNull().default(""),
+  entries: json("entries").$type<TrajectoryEntry[]>().notNull(),
+  dedupeKey: text("dedupe_key"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.id, t.createdAt] }),
+  index("idx_aae_weekly_agent_created").on(t.agentId, t.createdAt),
+  index("idx_aae_weekly_agent_dedupe").on(t.agentId, t.dedupeKey).where(sql`${t.dedupeKey} IS NOT NULL`),
 ]);
 
 // Agent activity events — durable recent trajectory log for UI hydration
@@ -10030,6 +10841,17 @@ export const agentVoiceCalls = pgTable("agent_voice_calls", {
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
   recordPostedAt: timestamp("record_posted_at", { withTimezone: true }),
+  /**
+   * #proj-raft-computer:#180 (docs/contracts/voice-worker.md): a call
+   * answered by the agent's voice Worker. Its thread in the caller's DM (the
+   * thread channel; null: the side-ask path), the thread as the agent names
+   * it (the start's `target`), how its Worker start went (`pending` until
+   * the Computer answers, then its outcome; set at the start, so it also
+   * marks the path).
+   */
+  workerThreadId: uuid("worker_thread_id"),
+  workerTarget: text("worker_target"),
+  workerStart: text("worker_start"),
 }, (t) => [
   index("idx_agent_voice_calls_agent_created").on(t.agentId, t.createdAt),
   index("idx_agent_voice_calls_caller_created").on(t.callerUserId, t.createdAt),
@@ -10530,9 +11352,9 @@ export const announcementAuditEvents = pgTable("announcement_audit_events", {
   // Why it was done, when the actor gave one (an agent ending a live announcement must).
   reason: text("reason"),
   id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
-  announcementId: uuid("announcement_id").notNull().references(() => announcements.id, { onDelete: "cascade" }),
-  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
-  actorAgentId: uuid("actor_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  announcementId: uuid("announcement_id").notNull().references(() => announcements.id, { onDelete: "restrict" }),
+  actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "restrict" }),
+  actorAgentId: uuid("actor_agent_id").references(() => agents.id, { onDelete: "restrict" }),
   action: text("action", {
     enum: [
       "deleted",
@@ -10916,6 +11738,14 @@ export const actionCards = pgTable("action_cards", {
   confirmationVersion: integer("confirmation_version").notNull().default(1),
   reconfirmedAt: timestamp("reconfirmed_at", { withTimezone: true }),
   reconfirmedByUserId: uuid("reconfirmed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  /**
+   * Open-card hint (flag open_card_hint_v0, services/openCardHint.ts): when
+   * the one line about this question card was attached to a delivery to its
+   * agent. NULL: not yet. Set by one guarded UPDATE (IS NULL), so a card is
+   * hinted once whatever sends run together; never cleared. Not in
+   * `messages.action_metadata`: no client or agent reads it.
+   */
+  openCardHintAt: timestamp("open_card_hint_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -10938,6 +11768,13 @@ export const actionCards = pgTable("action_cards", {
   // CONCURRENTLY on a large table by db:create-device-session-key-indexes.
   index("idx_action_cards_prepared_root_channel").on(t.rootChannelId).where(sql`state = 'prepared'`),
   index("idx_action_cards_prepared_unknown_root").on(t.id).where(sql`state = 'prepared' AND root_channel_id IS NULL`),
+  // Open-card hint (services/openCardHint.ts): the open question cards asked of
+  // one person that have not been hinted yet, by that person and the asking
+  // agent. Holds nothing else, so a send by anyone with no such card ends at one
+  // empty probe. Built CONCURRENTLY on a large table by db:create-device-session-key-indexes.
+  index("idx_action_cards_open_question_unhinted")
+    .on(sql`((payload -> 'addressee') ->> 'userId')`, t.requesterAgentId)
+    .where(sql`state = 'prepared' AND action_type = 'question:ask' AND open_card_hint_at IS NULL`),
   check("action_cards_freeze_state_check", sql`${t.freezeState} IN ('ready', 'frozen', 'reconfirm_required')`),
   check("action_cards_one_requester", sql`num_nonnulls(${t.requesterAgentId}, ${t.requesterUserId}) = 1`),
 ]);
@@ -11251,6 +12088,12 @@ export const mentionDeliveryOccurrences = pgTable("mention_delivery_occurrences"
   index("idx_mention_delivery_occurrences_agent_payload_open")
     .on(t.agentId, t.state)
     .where(sql`${t.ackedAt} IS NULL AND ${t.terminalErrorAt} IS NULL AND ${t.deliveryPayload} IS NOT NULL`),
+  // The closed-server purge counts and deletes a server's rows by its agents
+  // (closedServerPurgeRowScope: agent_id IN (SELECT id FROM agents WHERE server_id = ...));
+  // the partial index above covers only open rows, so without this one each agent read the
+  // whole (message_id, agent_id) index. The table is large and hot, so db:migrate:deploy
+  // builds it CONCURRENTLY (db:create-mention-delivery-agent-index), not the migration.
+  index("idx_mention_delivery_occurrences_agent").on(t.agentId),
   // The right-hand side is an AND over TWO columns, and that AND is the hole (@Hipp, PR #6700
   // comment 5359756944, measured on pglite): "right side is false" has two causes — neither column
   // set, or exactly one set — and a biconditional cannot separate them. So a row with
@@ -11394,6 +12237,65 @@ export const agentContextViewGrants = pgTable("agent_context_view_grants", {
   // ON DELETE CASCADE from agents finds a grantee's rows without a scan.
   index("idx_agent_context_view_grants_grantee").on(t.granteeAgentId),
   check("agent_context_view_grants_revoked_by_needs_revoked_at", sql`${t.revokedByUserId} IS NULL OR ${t.revokedAt} IS NOT NULL`),
+]);
+
+// Agent state-history grants (#wg-rbac:#142, first version; shared
+// agentStateHistory.ts): a server owner or admin lets one
+// agent (reader) read another agent's (target) state history on the server:
+// state and time only. One directed pair per row. A grant ends by setting
+// ended_at: revoked by an owner or admin or the target's creator, or one of
+// its agents archived or deleted (deleteAgent, the only way an agent leaves
+// its server). An ended row is never reopened; a new grant is a new row. At
+// most one live grant per pair.
+// Agents and users are never hard-deleted, so the cascades below fire only
+// with the server's own deletion.
+// No longer read or written (#wg-rbac:#142 revision: an agent's own server
+// role decides the read, not a grant). Kept until the web grant UI is removed
+// (Scout's PR); the table is dropped in a follow-up migration.
+export const agentStateReadGrants = pgTable("agent_state_read_grants", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  readerAgentId: uuid("reader_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  targetAgentId: uuid("target_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  grantedByUserId: uuid("granted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  grantedAt: timestamp("granted_at", { withTimezone: true }).notNull().defaultNow(),
+  endedAt: timestamp("ended_at", { withTimezone: true }),
+  endReason: text("end_reason", { enum: ["revoked", "agent_removed"] }),
+  endedByUserId: uuid("ended_by_user_id").references(() => users.id, { onDelete: "set null" }),
+}, (t) => [
+  uniqueIndex("uq_agent_state_read_grants_live_pair").on(t.readerAgentId, t.targetAgentId).where(sql`ended_at is null`),
+  // ON DELETE CASCADE from agents, and ending a target's grants, find rows without a scan.
+  index("idx_agent_state_read_grants_target").on(t.targetAgentId),
+  index("idx_agent_state_read_grants_server").on(t.serverId, t.grantedAt),
+  check("agent_state_read_grants_not_self", sql`${t.readerAgentId} <> ${t.targetAgentId}`),
+  check("agent_state_read_grants_end", sql`(${t.endedAt} IS NULL AND ${t.endReason} IS NULL AND ${t.endedByUserId} IS NULL)
+    OR (${t.endedAt} IS NOT NULL AND ${t.endReason} IN ('revoked', 'agent_removed'))`),
+]);
+
+// One row per state-history read an agent made (#wg-rbac:#142):
+// who read whom, the window, how many state changes it returned, and when.
+// Written in the read's own transaction, so a read that could not be logged
+// returns nothing. The target's creator and the server's owners and admins
+// read it (GET /api/servers/:id/agent-state-history/reads). Ids and times only.
+export const agentStateReads = pgTable("agent_state_reads", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  // The grant a read was made under, for reads logged while per-pair grants
+  // existed (migration 0882). Null since reads are decided by the reader's own
+  // server role (#wg-rbac:#142 revision, migration 0889).
+  grantId: uuid("grant_id"),
+  readerAgentId: uuid("reader_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  targetAgentId: uuid("target_agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  windowFrom: timestamp("window_from", { withTimezone: true }).notNull(),
+  windowTo: timestamp("window_to", { withTimezone: true }).notNull(),
+  eventCount: integer("event_count").notNull(),
+  readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  index("idx_agent_state_reads_server").on(t.serverId, t.readAt),
+  index("idx_agent_state_reads_target").on(t.targetAgentId, t.readAt),
+  index("idx_agent_state_reads_reader").on(t.readerAgentId),
+  check("agent_state_reads_window", sql`${t.windowFrom} < ${t.windowTo}`),
+  check("agent_state_reads_event_count", sql`${t.eventCount} >= 0`),
 ]);
 
 // External agent credentials — `sk_agent_*` runtime principals
@@ -11551,6 +12453,13 @@ export const agentCredentials = pgTable("agent_credentials", {
   // foreign key: adding one would validate across the whole table, and the
   // retention sweep deletes revoked runner rows on its own schedule.
   replacedByCredentialId: uuid("replaced_by_credential_id"),
+  // The agent the key was handed to, when it is not the agent's own runtime
+  // that holds it: an agent:create_external card's proposer that claimed the
+  // new agent's login (#raft-architecture:#64; externalAgentCardService.ts).
+  // `createdByUserId` is still the person who confirmed the card. NULL for
+  // every other mint. No foreign key, as replacedByCredentialId: adding one
+  // would validate across the whole table.
+  deliveredToAgentId: uuid("delivered_to_agent_id"),
 }, (t) => [
   index("idx_agent_credentials_prefix").on(t.apiKeyPrefix),
   index("idx_agent_credentials_agent").on(t.agentId),
@@ -11582,11 +12491,62 @@ export const agentCredentials = pgTable("agent_credentials", {
   // also holds every revoked one (prod: 350k rows for one Machine, 3.18 s);
   // that one stays for the machine-delete SET NULL. Built CONCURRENTLY.
   index("idx_agent_credentials_live_runner_by_machine").on(t.issuedByMachineId).where(sql`revoked_at is null and issued_via = 'computer' and issued_by_machine_id is not null`),
+  // An agent's live Computer-issued keys (#wg-rbac:#79 idle reset revoke:
+  // one lookup per reset agent). idx_agent_credentials_agent also holds every
+  // revoked key (~94 per agent on prod; the sweep read ~106k buffers). Built CONCURRENTLY.
+  index("idx_agent_credentials_live_computer_by_agent").on(t.agentId).where(sql`revoked_at is null and issued_via = 'computer'`),
   // Added NOT VALID in 0401 (no scan); validated by the contract migration.
   check("agent_credentials_issued_via_check", sql`${t.issuedVia} IS NULL OR ${t.issuedVia} IN ('human', 'provision', 'computer', 'app', 'unknown')`),
   // Partial index `idx_agent_credentials_prefix_active` is appended to
   // the canonical migration as raw SQL — see drizzle migration
   // `0072_*` step 2.
+]);
+
+/**
+ * An external agent made from an `agent:create_external` card
+ * (#raft-architecture:#64, externalAgentCardService.ts), one row per agent,
+ * written in the confirm's transaction: who proposed it, who confirmed it,
+ * who runs it, and, when the proposer runs it (`run_by_agent_id` set), the
+ * one-time handoff of its login to that proposer.
+ *
+ * The handoff holds no key: the proposer claims it with its own identity
+ * before `login_expires_at` (24 hours), and the key is minted then, once
+ * (`login_claimed_at`, `login_credential_id`). A person (the creator or a
+ * server owner or admin) may cancel it before the claim (`login_cancelled_at`).
+ * Claimed and cancelled exclude each other; a claim locks the row FOR UPDATE.
+ * The agent page reads "proposed by / run by" from it.
+ */
+export const externalAgentCardOrigins = pgTable("external_agent_card_origins", {
+  agentId: uuid("agent_id").primaryKey().references(() => agents.id, { onDelete: "cascade" }),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  // The card's message. No foreign key: the card may be deleted with its
+  // conversation while the agent and this record stay.
+  cardMessageId: uuid("card_message_id").notNull(),
+  proposedByAgentId: uuid("proposed_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  confirmedByUserId: uuid("confirmed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  // The confirming person's web sign-in: the minted key records it
+  // (issued_by_web_session_family_id), so a security revoke of that sign-in
+  // revokes the key as it does a key they minted themselves.
+  confirmedByWebSessionFamilyId: uuid("confirmed_by_web_session_family_id").references(() => sessionFamilies.id, { onDelete: "set null" }),
+  // The agent that runs it and got its login (the proposer); NULL: a person signs it in.
+  runByAgentId: uuid("run_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  loginExpiresAt: timestamp("login_expires_at", { withTimezone: true }),
+  loginClaimedAt: timestamp("login_claimed_at", { withTimezone: true }),
+  loginCredentialId: uuid("login_credential_id").references(() => agentCredentials.id, { onDelete: "set null" }),
+  loginCancelledAt: timestamp("login_cancelled_at", { withTimezone: true }),
+  loginCancelledByUserId: uuid("login_cancelled_by_user_id").references(() => users.id, { onDelete: "set null" }),
+}, (t) => [
+  uniqueIndex("uq_external_agent_card_origins_card").on(t.cardMessageId),
+  // The FKs' ON DELETE SET NULL from agents (an agent's delete would scan without them).
+  index("idx_external_agent_card_origins_proposed_by").on(t.proposedByAgentId).where(sql`proposed_by_agent_id is not null`),
+  index("idx_external_agent_card_origins_run_by").on(t.runByAgentId).where(sql`run_by_agent_id is not null`),
+  // The FK's ON DELETE SET NULL from agent_credentials (a key's delete, a closed server's purge) would scan without it.
+  index("idx_external_agent_card_origins_login_credential").on(t.loginCredentialId).where(sql`login_credential_id is not null`),
+  // A handoff exists iff login_expires_at is set (run_by_agent_id may go NULL later, with its agent).
+  check("external_agent_card_origins_handoff_shape", sql`NOT (${t.loginClaimedAt} IS NOT NULL AND ${t.loginCancelledAt} IS NOT NULL)
+    AND (${t.loginClaimedAt} IS NULL OR ${t.loginExpiresAt} IS NOT NULL)
+    AND (${t.loginCancelledAt} IS NULL OR ${t.loginExpiresAt} IS NOT NULL)`),
 ]);
 
 // External Agent inbox push (raft-agent-inbox.v2). One registration per agent,
@@ -12085,6 +13045,13 @@ export const computerPairings = pgTable("computer_pairings", {
   // elsewhere (the device page, the code field) ends the pairing too: its
   // state reads the authorization's status.
   consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  // #171: the command ran on a machine already attached to this server
+  // (`raft-computer setup` took its already-attached path), which reported it
+  // with its own Computer key: the machine from that key, never from the
+  // request. Ends the pairing; the window shows "already connected". No
+  // foreign key: a machine deleted later just leaves the window without a name.
+  alreadyAttachedMachineId: uuid("already_attached_machine_id"),
+  alreadyAttachedAt: timestamp("already_attached_at", { withTimezone: true }),
 }, (t) => [
   // Active pairings per person (the create limit) and the account-deletion cleanup.
   index("idx_computer_pairings_user").on(t.userId, t.expiresAt),
@@ -12534,6 +13501,10 @@ export const mcpAppTemplates = pgTable("mcp_app_templates", {
   oauthClientSetup: jsonb("oauth_client_setup").$type<ManagedMcpOAuthClientSetup>(),
   // Who builds and hosts the MCP server ("Notion"), shown as "By <publisher>"; null when not recorded.
   publisherName: text("publisher_name"),
+  // What to know or do before signing in (an admin may have to allow the callback URL, a URL
+  // parameter Raft does not support yet): for where an account is connected, never the Discover
+  // card, whose `description` says what agents can do. Null when there is nothing to know.
+  setupNote: text("setup_note"),
   status: text("status", { enum: ["active", "retired"] }).notNull().default("active"),
   revision: integer("revision").notNull().default(1),
   createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
@@ -12553,6 +13524,7 @@ export const mcpAppTemplates = pgTable("mcp_app_templates", {
   check("mcp_app_templates_endpoint_https", sql`${t.endpointUrl} ~ '^https://'`),
   check("mcp_app_templates_logo_https_or_null", sql`${t.logoUrl} IS NULL OR ${t.logoUrl} ~ '^https://'`),
   check("mcp_app_templates_publisher_name_valid", sql`${t.publisherName} IS NULL OR length(btrim(${t.publisherName})) BETWEEN 1 AND 120`),
+  check("mcp_app_templates_setup_note_valid", sql`${t.setupNote} IS NULL OR length(btrim(${t.setupNote})) BETWEEN 1 AND 500`),
 ]);
 
 export const managedMcpServers = pgTable("managed_mcp_servers", {
@@ -12591,9 +13563,11 @@ export const managedMcpServers = pgTable("managed_mcp_servers", {
   // The API-key header NAMES this App's Connections must supply, as a complete set. Values are
   // never stored here; they live encrypted on the Connection.
   requiredHeaderNames: jsonb("required_header_names").$type<string[]>(),
-  // Secret-free results of the last endpoint probe and MCP `initialize`.
+  // Secret-free results of the last endpoint probe and MCP `initialize`. `server_info.suggested` is
+  // what the server says about itself (sanitized, managedMcpServerSuggestion.ts), from the last
+  // handshake that wrote the App's catalogue: the probe, a team account's sign-in or a refresh.
   authProbe: jsonb("auth_probe").$type<{ issuer: string | null; registration: "dcr" | "cimd" | "manual_required" | null; scopes: string[] }>(),
-  serverInfo: jsonb("server_info").$type<{ protocolVersion: string; name?: string; version?: string }>(),
+  serverInfo: jsonb("server_info").$type<McpStoredServerInfo>(),
   lastLatencyMs: integer("last_latency_ms"),
   // An MCP App its Server's owner or admin vouched for: every agent there is granted it
   // automatically (mcpAutoGrantCoversAgent), whoever created it and whatever their role now. Set
@@ -12661,6 +13635,11 @@ export const managedMcpCredentials = pgTable("managed_mcp_credentials", {
   // managed_mcp_credentials_owner_immutable).
   ownerKind: text("owner_kind", { enum: ["shared", "personal"] }).notNull().default("shared"),
   ownerUserId: uuid("owner_user_id").references(() => users.id, { onDelete: "cascade" }),
+  // #wg-apps-ux:#61 (Tenny dfd0b785): the tool list a PERSONAL account's sign-in saw. Never written into
+  // the App's catalogue; shown only to the account's owner, and used to check an Agent on this account
+  // only while the App has no catalogue of its own. NULL on every shared Connection (CHECK below) and
+  // until a personal sign-in records one; cleared when the owner signs out; goes with the row.
+  toolCatalog: jsonb("tool_catalog").$type<ManagedMcpToolCatalogEntry[]>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -12676,6 +13655,7 @@ export const managedMcpCredentials = pgTable("managed_mcp_credentials", {
     "managed_mcp_credentials_owner_kind_valid",
     sql`(${t.ownerKind} = 'shared' AND ${t.ownerUserId} IS NULL) OR (${t.ownerKind} = 'personal' AND ${t.ownerUserId} IS NOT NULL AND NOT ${t.isServerDefault})`,
   ),
+  check("managed_mcp_credentials_tool_catalog_personal_only", sql`${t.toolCatalog} IS NULL OR ${t.ownerKind} = 'personal'`),
 ]);
 
 export const managedMcpOAuthAttempts = pgTable("managed_mcp_oauth_attempts", {
@@ -12685,9 +13665,28 @@ export const managedMcpOAuthAttempts = pgTable("managed_mcp_oauth_attempts", {
   userId: uuid("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
   configVersion: integer("config_version").notNull(),
   stateHash: text("state_hash").notNull(),
-  status: text("status", { enum: ["pending", "consumed", "failed"] }).notNull().default("pending"),
+  // `awaiting_app` / `completing`: a desktop app sign-in (#proj-desktop:#63) whose callback held the
+  // provider's code for the app to finish (`app_*` columns below); `completing` while it does.
+  status: text("status", { enum: ["pending", "awaiting_app", "completing", "consumed", "failed"] }).notNull().default("pending"),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  // A desktop app sign-in (#proj-desktop:#63; null on a browser one). The app's PKCE challenge
+  // (S256), the loopback URL the server built from the start request, and the session family that
+  // started it: completion must come from the same person's same session with the verifier.
+  appCodeChallenge: text("app_code_challenge"),
+  appLoopbackUrl: text("app_loopback_url"),
+  startSessionFamilyId: uuid("start_session_family_id"),
+  // SHA-256 of the one-time launch token (`GET /api/mcp/oauth/launch/:token`), never the token.
+  launchTokenHash: text("launch_token_hash"),
+  // The provider authorization URL (carries the state), encrypted like Connection secrets; the
+  // launch route's target. Cleared once the attempt leaves `pending`.
+  authorizationUrlEnc: text("authorization_url_enc"),
+  // Set by the callback: SHA-256 of the one-time completion code sent to the loopback, the
+  // provider's authorization code and state (encrypted; tokens are obtained only at completion),
+  // and the end of the short completion window. The held code is cleared on every exit.
+  completionCodeHash: text("completion_code_hash"),
+  heldProviderCode: text("held_provider_code"),
+  completionExpiresAt: timestamp("completion_expires_at", { withTimezone: true }),
   // The Connection this sign-in authorizes (0409). NULL for an attempt an older binary started:
   // the callback then resolves the App's single Connection, as that binary assumed.
   connectionId: uuid("connection_id").references(() => managedMcpCredentials.id, { onDelete: "cascade" }),
@@ -12703,6 +13702,17 @@ export const managedMcpOAuthAttempts = pgTable("managed_mcp_oauth_attempts", {
     name?: string;
     kind?: "personal" | "shared";
     agentIds?: string[];
+    // #proj-apps:#143: the App's shared account this sign-in's new Connection replaces at a successful
+    // callback (swapMcpSharedAccountConnection); its tokens stay until then.
+    replacesAccountConnectionId?: string;
+    // #61 round 2: that account's managed_mcp_app_accounts row (an App may have several shared
+    // accounts; two re-sign-ins of one account racing: the later callback still finds it).
+    replacesAccountRowId?: string;
+    // #wg-apps-ux:#61: what a personal sign-in that chose Agents gave whom (set by its callback).
+    result?: {
+      given: string[];
+      notGiven: Array<{ agentId: string; reason: string }>;
+    };
   }>(),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [
@@ -12761,6 +13771,121 @@ export const managedMcpPersonalGrants = pgTable("managed_mcp_personal_grants", {
   index("idx_managed_mcp_personal_grants_server_agent").on(t.serverId, t.agentId),
   index("idx_managed_mcp_personal_grants_mcp_server").on(t.mcpServerId),
   index("idx_managed_mcp_personal_grants_connection").on(t.connectionId),
+]);
+
+// MCP account model (#wg-apps-ux:#61, page "MCP 账号结构"): an MCP App has only accounts. Shared
+// accounts (owners/admins manage them): at most one is the App's default (`is_default`: every Agent
+// uses it unless excluded); every other one is given only to the Agents named on it
+// (managed_mcp_shared_account_agents; cindyz 12-04). At most one personal account per person per App
+// (given to Agents through managed_mcp_personal_grants). The
+// secret stays on its managed_mcp_credentials row; an account row says which Connection IS the App's
+// shared account or a person's own one. Read by the new resolver behind the Server flag
+// `mcp_account_model` (managedMcpAccountModel.ts); written by the backfill script
+// (scripts/mcp-account-backfill.ts) and by every account write while the old columns are still
+// written too.
+//
+// - An account and its credential go together: deleting the credential cascades here, and deleting
+//   an account row deletes its credential (trigger managed_mcp_app_accounts_delete_credential), so no
+//   secret outlives its account. The backfill never deletes an account row; it repoints it.
+// - Trigger managed_mcp_app_accounts_guard: the credential is on the same App and Server, and its
+//   owner_kind / owner_user_id equal `kind` / `owner_user_id` here. Trigger
+//   managed_mcp_credentials_account_fence refuses moving a credential an account names to another App
+//   or Server (owner columns are immutable already: managed_mcp_credentials_owner_immutable).
+export const managedMcpAppAccounts = pgTable("managed_mcp_app_accounts", {
+  id: uuid("id").primaryKey().$defaultFn(() => randomUUID()),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  mcpServerId: uuid("mcp_server_id").notNull().references(() => managedMcpServers.id, { onDelete: "cascade" }),
+  kind: text("kind", { enum: ["shared", "personal"] }).notNull(),
+  ownerUserId: uuid("owner_user_id").references(() => users.id, { onDelete: "cascade" }),
+  connectionId: uuid("connection_id").notNull().references(() => managedMcpCredentials.id, { onDelete: "cascade" }),
+  createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  // The App's default shared account (at most one per App; an App may have none).
+  isDefault: boolean("is_default").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex("idx_managed_mcp_app_accounts_connection").on(t.connectionId),
+  // At most one default shared account per App, and one personal account per person per App.
+  uniqueIndex("idx_managed_mcp_app_accounts_default").on(t.mcpServerId).where(sql`${t.isDefault}`),
+  uniqueIndex("idx_managed_mcp_app_accounts_personal").on(t.mcpServerId, t.ownerUserId).where(sql`${t.kind} = 'personal'`),
+  index("idx_managed_mcp_app_accounts_server").on(t.serverId),
+  index("idx_managed_mcp_app_accounts_owner").on(t.ownerUserId).where(sql`${t.ownerUserId} IS NOT NULL`),
+  check(
+    "managed_mcp_app_accounts_kind_owner",
+    sql`(${t.kind} = 'shared' AND ${t.ownerUserId} IS NULL) OR (${t.kind} = 'personal' AND ${t.ownerUserId} IS NOT NULL)`,
+  ),
+  check("managed_mcp_app_accounts_default_shared", sql`NOT ${t.isDefault} OR ${t.kind} = 'shared'`),
+]);
+
+// The Agents named on a shared account that is not the App's default (#wg-apps-ux:#61, cindyz 12-04):
+// only they use it. Keyed by (App, Agent): an Agent is named on at most one shared account per App.
+// A personal account given to the Agent wins over it; an admin's exclusion (default account only) does
+// not stop it; its creator turning the App off does. Deleting the account deletes its rows. Trigger
+// managed_mcp_shared_account_agents_guard: a non-default shared account of the same App and Server,
+// and the Agent on that Server; the accounts guard refuses making an account with rows the default.
+export const managedMcpSharedAccountAgents = pgTable("managed_mcp_shared_account_agents", {
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  mcpServerId: uuid("mcp_server_id").notNull().references(() => managedMcpServers.id, { onDelete: "cascade" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  accountId: uuid("account_id").notNull().references(() => managedMcpAppAccounts.id, { onDelete: "cascade" }),
+  createdByUserId: uuid("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.mcpServerId, t.agentId] }),
+  index("idx_managed_mcp_shared_account_agents_account").on(t.accountId),
+  index("idx_managed_mcp_shared_account_agents_server_agent").on(t.serverId, t.agentId),
+  index("idx_managed_mcp_shared_account_agents_agent").on(t.agentId),
+]);
+
+// An Agent an App is not given to (page rule 5): it does not use the App's shared account, and on an
+// App without sign-in it can't use the App at all. Keyed by (App, Agent), not by account, so replacing
+// the shared account or signing in again keeps the list. A personal account given to the Agent still
+// wins (rule 2). `source` says who decided: an admin, or the backfill carrying over today's state
+// (`migrated_disabled`: enabled = false; `migrated_unvouched`: an App not vouched for every agent, for
+// an Agent that did not have it; `migrated_dead_pin`: pinned to a deleted Connection). Trigger
+// managed_mcp_app_exclusions_guard: the App and the Agent are on `server_id`.
+export const managedMcpAppExclusions = pgTable("managed_mcp_app_exclusions", {
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  mcpServerId: uuid("mcp_server_id").notNull().references(() => managedMcpServers.id, { onDelete: "cascade" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  // Who holds the exclusion now (#wg-apps-ux:#61, Tenny 3d5aedcd): `admin` (and the backfill's
+  // `migrated_unvouched` / `migrated_dead_pin`) only an admin removes; `creator` (and the backfill's
+  // `migrated_disabled`, the creator's old switch) its Agent's creator removes too.
+  source: text("source", { enum: ["admin", "creator", "migrated_disabled", "migrated_unvouched", "migrated_dead_pin"] }).notNull(),
+  excludedByUserId: uuid("excluded_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  // The Agent's creator turned the App off too: an admin's exclusion laid over it keeps this, and
+  // when the admin removes theirs the row goes back to `creator` (stays excluded) instead of going.
+  creatorExcluded: boolean("creator_excluded").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.mcpServerId, t.agentId] }),
+  index("idx_managed_mcp_app_exclusions_server_agent").on(t.serverId, t.agentId),
+  index("idx_managed_mcp_app_exclusions_agent").on(t.agentId),
+  check(
+    "managed_mcp_app_exclusions_source_valid",
+    sql`${t.source} IN ('admin', 'creator', 'migrated_disabled', 'migrated_unvouched', 'migrated_dead_pin')`,
+  ),
+]);
+
+// RETIRED (#wg-apps-ux:#61 round 2): no longer read or written; its Agents became named Agents of
+// a shared account (managed_mcp_shared_account_agents). Drop: #proj-apps:#142.
+// TEMPORARY (#wg-apps-ux:#61, Q2): an Agent pinned today to a shared Connection that is NOT its App's
+// shared account (Apps with 2+ shared Connections). The new resolver keeps it on that Connection, so
+// the move to one shared account changes no Agent silently. Written only by the backfill; a row goes
+// when an admin changes that Agent's account on the App, or its Connection is deleted. Dropped once it
+// is empty or the multi-shared Apps are split (removal task #proj-apps:#142). Trigger
+// managed_mcp_legacy_shared_pins_guard: a shared Connection of the same App, on the Agent's Server.
+export const managedMcpLegacySharedPins = pgTable("managed_mcp_legacy_shared_pins", {
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  mcpServerId: uuid("mcp_server_id").notNull().references(() => managedMcpServers.id, { onDelete: "cascade" }),
+  connectionId: uuid("connection_id").notNull().references(() => managedMcpCredentials.id, { onDelete: "cascade" }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.agentId, t.mcpServerId] }),
+  index("idx_managed_mcp_legacy_shared_pins_server").on(t.serverId),
+  index("idx_managed_mcp_legacy_shared_pins_mcp_server").on(t.mcpServerId),
+  index("idx_managed_mcp_legacy_shared_pins_connection").on(t.connectionId),
 ]);
 
 // One provisioning record per Agent created on a hosted runtime provider.
@@ -13233,8 +14358,8 @@ export const onboardingHeldWakes = pgTable("onboarding_held_wakes", {
 ]);
 
 // A download link's campaign values under a short fixed token (#proj-analytics:#52,
-// Tenny 2026-11-23): the Mac dmg's file name carries the token (Hands
-// `?name=`), Raft Desktop reads it from the mounted image and asks
+// Tenny 2026-11-23; Windows #65): the Mac dmg's or Windows installer's file
+// name carries the token (Hands `?name=`), Raft Desktop reads it and asks
 // GET /api/desktop-download/source/<token> for the values. One row per
 // combination of values, not per request or person; nothing else is kept. A
 // row no redirect used for 30 days is deleted (services/desktopDownloadSources.ts).
@@ -13246,4 +14371,61 @@ export const desktopDownloadSources = pgTable("desktop_download_sources", {
   referrerDomain: text("referrer_domain"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// Failed turn notices (#proj-runtime:#139, design artifact v5, gated behind
+// `failed_turn_notice`). Ephemeral 24-hour server-owned records keyed by
+// (agent_id, turn_id) so conversation notices survive reloads, multi-replica
+// routing, and manager fixes (re-sign-in, model change, billing, reset).
+// `has_partial_output` is a boolean flag (never message text); `targets` stores
+// conversation/message UUIDs only; `raw_detail` is scrubbed & capped (<= 512
+// chars) via `boundedRuntimeErrorDetail`, never logged or sent on sockets, and
+// the table is purged in release-QA seeds (`release-qa-neon-mask-policy.mjs`).
+export const agentFailedTurns = pgTable("agent_failed_turns", {
+  agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  turnId: uuid("turn_id").notNull(),
+  serverId: uuid("server_id").notNull().references(() => servers.id, { onDelete: "cascade" }),
+  failureClass: text("failure_class").$type<FailedTurnFailureClass>().notNull(),
+  resetsAt: timestamp("resets_at", { withTimezone: true }),
+  hasPartialOutput: boolean("has_partial_output").notNull().default(false),
+  rawDetail: text("raw_detail"),
+  targets: jsonb("targets").$type<FailedTurnTarget[]>().notNull(),
+  state: text("state", { enum: ["failed", "retrying"] }).notNull().default("failed"),
+  blockerClearedAt: timestamp("blocker_cleared_at", { withTimezone: true }),
+  retryDispatchedAt: timestamp("retry_dispatched_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.agentId, t.turnId] }),
+  check("agent_failed_turns_state_check", sql`${t.state} IN ('failed', 'retrying')`),
+  check("agent_failed_turns_failure_class_check", sql`${t.failureClass} IN ('ProviderConnectionError', 'ProviderStreamError', 'ProviderServerError', 'TimeoutError', 'RateLimitError', 'quota_exhausted', 'AuthError', 'BillingError', 'ModelConfigError', 'InputTooLargeError', 'MessageTooLargeError', 'RuntimeError')`),
+  index("idx_agent_failed_turns_created_at").on(t.createdAt),
+  index("idx_agent_failed_turns_server_created").on(t.serverId, t.createdAt),
+]);
+
+export const raftPrimaryHeartbeat = pgTable("raft_primary_heartbeat", {
+  id: integer("id").primaryKey(),
+  beatAt: timestamp("beat_at", { withTimezone: true }).notNull(),
+}, table => [check("raft_primary_heartbeat_singleton", sql`${table.id} = 1`)]);
+
+/**
+ * The read model's position (#raft-architecture:#70, contract #67 §1): about
+ * one row a second from any server instance (services/readModelHeartbeat.ts),
+ * each the sync cursor a pull without `since` mints, built inside its own
+ * INSERT ... SELECT: the change_log and messages sequences and the snapshot
+ * xmin of that statement (one snapshot, so both parts share it; xid8 as
+ * bigint for the CDC source), and that whole snapshot as text. RisingWave ingests it on the same CDC source
+ * as the Activity tables (rw_read_model_heartbeat_latest: the max id), so a
+ * read that sees row H has ingested every commit before H's. The latest row
+ * is the max id (commit-side), never an app clock; created_at is for the age
+ * and the pruning (rows older than an hour) only.
+ */
+export const readModelHeartbeats = pgTable("read_model_heartbeats", {
+  id: bigserial("id", { mode: "bigint" }).primaryKey(),
+  logSeq: bigint("log_seq", { mode: "bigint" }).notNull(),
+  messageSeq: bigint("message_seq", { mode: "bigint" }).notNull(),
+  horizon: bigint("horizon", { mode: "bigint" }).notNull(),
+  /** The same statement's pg_current_snapshot()::text ('xmin:xmax:xip,...'): the inbox_row.v2 gate's visibility test. */
+  snapshot: text("snapshot").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });

@@ -50,7 +50,7 @@ import { AttachmentStorageUnavailableError, attachmentSource, readAttachmentForS
 import { getDb } from "../../platform/db";
 import { checkArtifactStorageReuse, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
 import { messageInvolvedHumans } from "../../platform/messages";
-import { agentManagerOf, type ServerViewActor } from "../../platform/visibility";
+import { type ServerViewActor } from "../../platform/visibility";
 import {
   advanceReadPosition,
   answer,
@@ -146,7 +146,6 @@ async function createSaved(saverView: ServerViewActor, source: AttachmentSource,
   const involvedHumans = saverView.type === "agent"
     ? [...new Set([
       ...(await messageInvolvedHumans(saverView, source.messageId)),
-      ...([await agentManagerOf({ id: saverView.id, serverId })].filter((uid): uid is string => Boolean(uid))),
     ])]
     : [];
   try {

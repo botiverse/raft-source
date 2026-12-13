@@ -378,7 +378,7 @@ test("Archer's blind spot, in the end item too: a Worker holding no full convers
     f.exitHeld(1);
     let items: ReturnType<typeof endItemOf> = [];
     await until(() => (items = endItemOf(workers)).length === 1, "its item");
-    assert.equal(items[0]!.head, "w1 ended: its process exited (code 1). It held no conversation, so none comes back to you.");
+    assert.equal(items[0]!.head, "w1 ended: its process exited (code 1).");
     assert.match(items[0]!.tail ?? "", /It posted under --also: #general:cccc0001 msg=0123abcd\./u);
   } finally {
     f.release();
@@ -403,7 +403,7 @@ test("part 5b's end reports (to this daemon, with `objects`): one that held none
     ]);
     assert.equal(added, 2);
     assert.deepEqual(workers.parentInbox.unreadItems("agent-1").map((each) => ({ object: each.object, head: each.head, tail: each.tail ?? null })), [
-      { object: "", head: "w4 ended: done. It held no conversation, so none comes back to you.", tail: null },
+      { object: "", head: "w4 ended: done.", tail: null },
       { object: "#general:#7", head: "w5 (#general:#7) ended: it ran out of time. #general:#7 is yours again.", tail: "Next: read what it posted: raft task read \"#general:#7\"\nw5 also held #general:bbbb0001: it is yours again too." },
     ]);
   } finally {

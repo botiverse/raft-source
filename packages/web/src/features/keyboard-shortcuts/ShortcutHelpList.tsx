@@ -5,13 +5,14 @@ import { Info, Search, TriangleAlert, X } from "lucide-react";
 import { Banner, BannerDescription, BannerTitle, Button, InputGroup, InputGroupAddon, InputGroupInput, helperText } from "@botiverse/raft-ui";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import { useTopBarHost } from "../../components/topbar/topBarHostContext";
+import { useWorkspaceTabKeysShown } from "../../workspace/workspaceTabKeysShown";
 import { formatShortcut, isApplePlatform, keyboardPlatform } from "../../utils/keyboardShortcuts";
 import { isShortcutOverridden, resolvedCombos, useShortcutOverrides } from "../shortcuts/overrides";
 import { SHORTCUT_COMMANDS, defaultCombos, getShortcutCommand } from "../shortcuts/registry";
 import { visibleShortcutGroups } from "./keyboardShortcutList";
 import type { ShortcutKeys, ShortcutRow } from "./keyboardShortcutList";
-import { useOtterShortcutRowKeys } from "./useOtterShortcutRowKeys";
 import { useComposerSendKey } from "../composer/composerSendKey";
+import { useVoiceDictationAvailable } from "../composer/voiceDictationGate";
 import { ShortcutSendKeyNote } from "./ShortcutSendKeyNote";
 import { ShortcutHelpRow } from "./ShortcutHelpRow";
 import { ShortcutResetAllDialog } from "./ShortcutResetAllDialog";
@@ -49,27 +50,24 @@ export function ShortcutHelpList({ editable = false }: { editable?: boolean }) {
   const { formatMessage } = useIntl();
   const idPrefix = useId();
   const desktopApp = Boolean(useTopBarHost()?.workspaceShortcutModifier);
+  const workspaceTabs = useWorkspaceTabKeysShown((s) => s.shown);
+  const voiceDictation = useVoiceDictationAvailable();
   const navigatorPlatform = typeof navigator === "undefined" ? "" : navigator.platform;
   const platform = keyboardPlatform(navigatorPlatform);
-  const assistantOtter = useOtterShortcutRowKeys();
   const composerSendKey = useComposerSendKey();
   const overrides = useShortcutOverrides();
-  const editor = useShortcutEditor(platform);
+  const editor = useShortcutEditor(platform, { voiceDictation });
   const [query, setQuery] = useState("");
   const [confirmingReset, setConfirmingReset] = useState(false);
   const changeQuery = useCallback((event: ChangeEvent<HTMLInputElement>) => setQuery(event.target.value), []);
   const clearQuery = useCallback(() => setQuery(""), []);
   const askResetAll = useCallback(() => setConfirmingReset(true), []);
   const { resetAll } = editor;
-  const confirmResetAll = useCallback(() => {
-    setConfirmingReset(false);
-    resetAll();
-  }, [resetAll]);
   const words = useCallback((id: ShortcutRow["label"]) => formatMessage({ id }), [formatMessage]);
 
   const groups = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    return visibleShortcutGroups({ apple: isApplePlatform(navigatorPlatform), desktopApp, assistantOtter, composerSendKey })
+    return visibleShortcutGroups({ apple: isApplePlatform(navigatorPlatform), desktopApp, composerSendKey, workspaceTabs, voiceDictation })
       .map((group) => ({
         ...group,
         note: group.id === "message-box",
@@ -83,17 +81,22 @@ export function ShortcutHelpList({ editable = false }: { editable?: boolean }) {
           .filter(({ row, combos }) => !normalized || rowMatches(row, combos ?? row.keys, normalized, words)),
       }))
       .filter((group) => group.rows.length > 0);
-  }, [query, navigatorPlatform, desktopApp, assistantOtter, composerSendKey, platform, overrides, words]);
+  }, [query, navigatorPlatform, desktopApp, workspaceTabs, voiceDictation, composerSendKey, platform, overrides, words]);
 
   // The changes Reset all puts back: the commands this platform has that the person changed.
   const resetItems = useMemo<ShortcutResetItem[]>(() => SHORTCUT_COMMANDS
-    .filter((command) => command.rebindable && isShortcutOverridden(command.id, overrides) && defaultCombos(command, platform).length > 0)
+    .filter((command) => command.rebindable && (workspaceTabs || !command.workspaceTabs) && (voiceDictation || !command.voiceDictation) && isShortcutOverridden(command.id, overrides) && defaultCombos(command, platform).length > 0)
     .map((command) => ({
       id: command.id,
       label: formatMessage({ id: command.label }),
       now: resolvedCombos(command, platform, overrides),
       defaults: defaultCombos(command, platform),
-    })), [overrides, platform, formatMessage]);
+    })), [overrides, platform, formatMessage, workspaceTabs, voiceDictation]);
+
+  const confirmResetAll = useCallback(() => {
+    setConfirmingReset(false);
+    resetAll(resetItems.map((item) => item.id));
+  }, [resetAll, resetItems]);
 
   const searchLabel = formatMessage({ id: "keyboardShortcuts.edit.searchPlaceholder" });
 

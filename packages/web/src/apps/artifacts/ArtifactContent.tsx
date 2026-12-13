@@ -1,10 +1,10 @@
 import { lazy, Suspense, useCallback, useMemo, useRef } from "react";
 import { useIntl } from "react-intl";
-import { Download, FileX, RefreshCw } from "lucide-react";
-import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, ScrollArea } from "@botiverse/raft-ui";
+import { FileX, RefreshCw } from "lucide-react";
+import { Button, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, ScrollArea, useToast } from "@botiverse/raft-ui";
 import { isArtifactFramedKind } from "@botiverse/raft-shared";
 import type { ArtifactId, ArtifactKind, ArtifactViewerData } from "@botiverse/raft-shared";
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps, ComponentType, ReactNode } from "react";
 
 import { prefetchAfterFirstScreen } from "../../boot/appChunkLoading";
 import EmptyState from "../../components/ui/EmptyState";
@@ -14,9 +14,11 @@ import { ArtifactBacklinksBlock } from "./ArtifactBacklinks";
 import { ArtifactChunkBoundary, useRetryableLazy } from "./artifactLazyChunk";
 import type { LazyChunkSlot } from "./artifactLazyChunk";
 import { ArtifactLoadingArea, ArtifactLoadingSplash } from "./ArtifactLoadingSplash";
-import { loadArtifactFrame } from "./artifactViewerChunk";
+import { loadArtifactFrame, loadedArtifactFrame } from "./artifactViewerChunk";
 import ArtifactShellComments from "./ArtifactShellComments";
-import { downloadArtifactFile } from "./artifactDownloads";
+import { downloadArtifactFile, fileDownloadFailed } from "./artifactDownloads";
+import { ArtifactDownloadButton } from "./ArtifactDownloadButton";
+import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
 import { isArtifactDrawnKind, opensInFrame } from "./artifactDrawnKind";
 import type { ArtifactDrawnKind } from "./artifactDrawnKind";
 import { readsInOwnServer } from "./artifactOwnServer";
@@ -63,6 +65,9 @@ const frameSlot: LazyChunkSlot<ComponentProps<typeof ArtifactFrame>> = { current
 export function DeferredArtifactFrame(props: ComponentProps<typeof ArtifactFrame>) {
   const { formatMessage } = useIntl();
   const { Chunk, attempt, retry } = useRetryableLazy(frameSlot, loadArtifactFrame);
+  // Render straight away when preloaded/prefetched: React.lazy suspends on its
+  // first render even when the chunk is already in memory (~300ms reveal throttle).
+  const ChunkComponent = (loadedArtifactFrame() ?? Chunk) as ComponentType<ComponentProps<typeof ArtifactFrame>>;
   const boxRef = useRef<HTMLDivElement | null>(null);
   const retryHere = useCallback(() => {
     boxRef.current?.focus();
@@ -86,7 +91,7 @@ export function DeferredArtifactFrame(props: ComponentProps<typeof ArtifactFrame
     <div ref={boxRef} tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
       <ArtifactChunkBoundary resetKey={attempt} failed={failed}>
         <Suspense fallback={<ArtifactLoadingArea kind={props.kind} testId="artifact-viewer-frame-loading" />}>
-          <Chunk {...props} />
+          <ChunkComponent {...props} />
         </Suspense>
       </ArtifactChunkBoundary>
     </div>
@@ -107,10 +112,14 @@ export default function ArtifactContent({ data, onOpenFile }: {
     () => (shownPath ? { id: card.id, version: card.version, path: shownPath } : null),
     [card.id, card.version, shownPath],
   );
-  const downloadFile = useCallback(() => {
+  const toast = useToast();
+  // A failure says so in the same toast as ⋯ › Download (fileDownloadFailed); the promise lets the button show
+  // "Downloading…" until the bytes are in (#triage:#745).
+  const downloadFile = useCallback(async () => {
     trackArtifactViewerAction("download");
-    if (shownPath) void downloadArtifactFile(data, shownPath).catch(() => {});
-  }, [data, shownPath]);
+    if (!shownPath) return;
+    await downloadArtifactFile(data, shownPath).catch(() => fileDownloadFailed(formatMessage, toast));
+  }, [data, shownPath, formatMessage, toast]);
   // Downloads are the Artifact's own server's: another server's reader is offered none (readsInOwnServer).
   const download = file && readsInOwnServer(card) ? downloadFile : undefined;
   // The frame of another page than the entry: asked of the frame route with that page's path, on
@@ -144,7 +153,8 @@ export default function ArtifactContent({ data, onOpenFile }: {
         />
       );
     }
-    return <NoPreview onDownload={download} label={formatMessage({ id: "artifacts.viewer.noPreview" })} />;
+    // Keyed by the Artifact, version and file: another one opened while one downloads shows its own Download, not that one's wait.
+    return <NoPreview key={`${card.id}@${card.version}:${shown.file.path}`} onDownload={download} label={formatMessage({ id: "artifacts.viewer.noPreview" })} />;
   }
   if (isArtifactFramedKind(card.kind)) {
     // Comments in the page (annotation anchors): Porthole draws anonymous
@@ -166,7 +176,8 @@ export default function ArtifactContent({ data, onOpenFile }: {
     );
   }
   if (file && isArtifactDrawnKind(card.kind)) return <ArtifactDrawnContent kind={card.kind} file={file} title={card.title} onDownload={download} />;
-  return <NoPreview onDownload={download} label={formatMessage({ id: "artifacts.viewer.noPreview" })} />;
+  // Keyed like the non-entry one: another version or Artifact doesn't carry this one's wait.
+  return <NoPreview key={`${card.id}@${card.version}:${shownPath ?? ""}`} onDownload={download} label={formatMessage({ id: "artifacts.viewer.noPreview" })} />;
 }
 
 /**
@@ -179,7 +190,7 @@ export function ArtifactDrawnContent({ kind, file, title, onDownload, fallback }
   kind: ArtifactDrawnKind;
   file: ArtifactFileTarget;
   title: string;
-  onDownload?: () => void;
+  onDownload?: ArtifactDownloadAction;
   fallback?: ReactNode;
 }) {
   if (kind === "image") return <ImageContent file={file} alt={title} onDownload={onDownload} fallback={fallback} />;
@@ -187,19 +198,14 @@ export function ArtifactDrawnContent({ kind, file, title, onDownload, fallback }
   return <TextContent file={file} fallback={fallback} />;
 }
 
-function NoPreview({ onDownload, label }: { onDownload?: () => void; label?: string }) {
+function NoPreview({ onDownload, label }: { onDownload?: ArtifactDownloadAction; label?: string }) {
   const { formatMessage } = useIntl();
   return (
     <div className="flex flex-1 items-center justify-center p-6" data-testid="artifact-viewer-no-preview">
       <EmptyState
         icon={<FileX size={36} />}
         title={label ?? formatMessage({ id: "artifacts.viewer.noPreview" })}
-        action={onDownload ? (
-          <Button variant="outline" size="md" onClick={onDownload}>
-            <Download />
-            {formatMessage({ id: "artifacts.menu.download" })}
-          </Button>
-        ) : undefined}
+        action={onDownload ? <ArtifactDownloadButton onDownload={onDownload} testId="artifact-viewer-download" /> : undefined}
       />
     </div>
   );
@@ -218,9 +224,9 @@ function SplashedContent({ kind, loaded, children = null }: { kind: ArtifactKind
   );
 }
 
-function ImageContent({ file, alt, onDownload, fallback }: { file: ArtifactFileTarget; alt: string; onDownload?: () => void; fallback?: ReactNode }) {
+function ImageContent({ file, alt, onDownload, fallback }: { file: ArtifactFileTarget; alt: string; onDownload?: ArtifactDownloadAction; fallback?: ReactNode }) {
   const src = useArtifactImageSrc(file);
-  if (src === false) return fallback ?? <NoPreview onDownload={onDownload} />;
+  if (src === false) return fallback ?? <NoPreview key={`${file.id}@${file.version}:${file.path}`} onDownload={onDownload} />;
   return (
     <SplashedContent kind="image" loaded={src !== null}>
       {src ? (

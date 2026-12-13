@@ -15,7 +15,9 @@
  *                         calls it off) | suppression_marker_newer (a
  *                         list answer after the write carried a newer marker
  *                         and lifted the store's hold) | marker_null (the row
- *                         had no read-state marker, so no hold was armed) |
+ *                         had no read-state marker, so no marker hold was
+ *                         armed; since #triage:#694 it is held on its exact
+ *                         doneFrontierSeq instead) |
  *                         done_failed (the write failed) | undo (the person
  *                         pressed Undo);
  *                         after the write succeeded and the row is listed
@@ -39,6 +41,21 @@
  *                         at the press (after_commit_*: at the write): latest (latestActivitySeq) | frontier
  *                         (doneFrontierSeq, or the read-state marker for
  *                         suppression_marker_newer) | both | none
+ *   held                  after_commit_* / unknown only: the Done armed a
+ *                         hold (false: the row had no read-state marker, and
+ *                         since #triage:#694 also no doneFrontierSeq or a
+ *                         frontier hold that ended before the write: a
+ *                         changed row, a live message, or a write that
+ *                         landed past the in-flight bound (10 s from the
+ *                         press, 90 s since #triage:#767) with a list answer
+ *                         listing the row in between)
+ *   hold                  with held=true only: marker (on the read-state
+ *                         marker, until a newer one or 90 s) | frontier
+ *                         (#triage:#694: no marker, so on the row's exact
+ *                         doneFrontierSeq and latest message, until either
+ *                         differs, a live message, or 90 s after the write, 10 s before #triage:#767; a frontier-held row listed
+ *                         again with seq_changed=none is one that hold was too
+ *                         short for)
  *
  * slock.activity.done_committed, one per Done written from the Undo wait:
  *   trigger               toast_closed (its 8 s, or swiped away) | next_row
@@ -79,6 +96,8 @@ export type ActivitySeqChange = "latest" | "frontier" | "both" | "none";
 
 export type ActivityDoneRowKind = "channel" | "dm" | "thread";
 
+export type ActivityDoneHoldKind = "marker" | "frontier";
+
 type ActivityDoneEmitter = (name: ActivityDoneTraceEventName, attrs: Record<string, unknown>) => void;
 
 let emitter: ActivityDoneEmitter = emitWebEvent;
@@ -106,6 +125,10 @@ export function reportActivityItemReappeared(input: Readonly<{
   wasUnreadAtClick: boolean;
   msSinceClick: number;
   seqChanged: ActivitySeqChange;
+  /** after_commit_* / unknown only; absent on the other causes. */
+  held?: boolean;
+  /** With held=true only: which hold. */
+  hold?: ActivityDoneHoldKind;
 }>): void {
   emit("slock.activity.item_reappeared", {
     cause: input.cause,
@@ -113,6 +136,8 @@ export function reportActivityItemReappeared(input: Readonly<{
     was_unread_at_click: input.wasUnreadAtClick,
     ms_since_click: wholeMs(input.msSinceClick),
     seq_changed: input.seqChanged,
+    ...(input.held === undefined ? {} : { held: input.held }),
+    ...(input.hold === undefined ? {} : { hold: input.hold }),
   });
 }
 

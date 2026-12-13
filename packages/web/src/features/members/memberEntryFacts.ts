@@ -2,7 +2,7 @@ import type { IntlShape } from "react-intl";
 import type { Agent } from "../../store/agentStore";
 import { agentModelLabel } from "../../utils/agentModelName";
 import { reasoningEffortDisplayLabel } from "../../utils/reasoningEffortOptions";
-import { hydrateRuntimeConfigForm } from "../../utils/runtimeConfigForm";
+import { hydrateRuntimeConfigForm, resolveDisplayedReasoningEffort } from "../../utils/runtimeConfigForm";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import type { MemberEntry } from "./membersPageModel";
 
@@ -34,7 +34,12 @@ export function agentRuntimeFacts(
 export function agentReasoningEffortFact(
   agent: Agent,
   formatMessage: IntlShape["formatMessage"],
+  activityState?: { activity?: string; appliedReasoningEffort?: string },
 ): string | null {
   if (agent.managedByAppInstallId) return null;
-  return reasoningEffortDisplayLabel(hydrateRuntimeConfigForm(agent), formatMessage);
+  const hydrated = hydrateRuntimeConfigForm(agent);
+  return reasoningEffortDisplayLabel(
+    { runtime: hydrated.runtime, reasoningEffort: resolveDisplayedReasoningEffort(hydrated, activityState) },
+    formatMessage,
+  );
 }

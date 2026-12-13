@@ -14,6 +14,7 @@ import {
 } from "@botiverse/raft-shared";
 
 import { eq } from "drizzle-orm";
+import { generateAgentMigrationTargetKeyPair } from "@botiverse/raft-shared/src/agentMigrationBundleReader";
 
 import { getDb } from "../db/index";
 import {
@@ -70,7 +71,7 @@ const TEST_TRANSFER_SUMMARY = {
   },
 } as const;
 
-async function seedMigrationApiFixture(options: { provisioning?: boolean } = {}): Promise<{
+async function seedMigrationApiFixture(options: { provisioning?: boolean; precopy?: boolean; encrypted?: boolean } = {}): Promise<{
   targetComputerApiKey: string;
   sourceComputerApiKey: string;
   migrationId: string;
@@ -116,6 +117,8 @@ async function seedMigrationApiFixture(options: { provisioning?: boolean } = {})
     transferDeadlineMs: 60 * 60 * 1000,
     arrivalDeadlineMs: 60 * 60 * 1000,
     transportSessionId: `session-${suffix}`,
+    ...(options.precopy ? { precopy: true, sourceDrainsBeforeStop: true } : {}),
+    ...(options.encrypted ? { bundleEncryption: { sourceCapable: true, targetCapable: true, flagOn: true } } : {}),
   });
   const { migration } = provisioning;
   if (!options.provisioning) {
@@ -1397,4 +1400,182 @@ test("post-flip target cancel acknowledgement rejects cleaned without terminaliz
   assert.ok(afterRejectedTargetAck.canceledAt);
   assert.ok(afterRejectedTargetAck.transportTeardownAt);
   assert.equal(afterRejectedTargetAck.revision, requested.migration.revision);
+});
+
+// Two-pass move, PLAN-twopass PR 4: a target that cannot stage pass 1 ends it
+// on the Server, so the source (polling GET /precopy/control) goes single pass
+// now rather than at the end of its 30-minute wait.
+test("pass-1 target-failed: only the target, a valid reason; ends pass 1 once, and the source's end then answers its drain", async ({ app }) => {
+  const f = await seedMigrationApiFixture({ provisioning: true, precopy: true });
+  const base = `${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(f.migrationId)}/resumable/precopy`;
+  const sourceHeaders = { ...authHeaders(f.sourceComputerApiKey), "X-Raft-Migration-Token": f.sourceMigrationToken! };
+  const targetHeaders = { ...authHeaders(f.targetComputerApiKey), "X-Raft-Migration-Token": f.targetMigrationToken! };
+  const post = async (path: string, headers: Record<string, string>, body: unknown) => {
+    const res = await fetch(`${base}/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+  const body = { migrationGeneration: f.transportGeneration, reason: "extract_failed" };
+  assert.equal((await post("begin", sourceHeaders, { migrationGeneration: f.transportGeneration })).status, 200);
+
+  assert.equal((await post("target-failed", sourceHeaders, body)).status, 404, "the source cannot report the target's failure");
+  const invalid = await post("target-failed", targetHeaders, { ...body, reason: "because" });
+  assert.deepEqual([invalid.status, invalid.json.code], [400, "migration_precopy_report_invalid"]);
+  const stale = await post("target-failed", targetHeaders, { ...body, migrationGeneration: "another-generation" });
+  assert.deepEqual([stale.status, stale.json.code], [409, "migration_generation_stale"]);
+
+  const failed = await post("target-failed", targetHeaders, body);
+  assert.equal(failed.status, 200, JSON.stringify(failed.json));
+  assert.equal(typeof failed.json.precopyEndedAt, "string");
+  assert.equal(failed.json.targetStagedAt, null);
+  const [row] = await getDb().select().from(agentMigrations).where(eq(agentMigrations.id, f.migrationId));
+  assert.equal(row.precopyEndedAt?.toISOString(), failed.json.precopyEndedAt);
+  assert.equal(row.precopyTargetStagedAt, null);
+  const again = await post("target-failed", targetHeaders, body);
+  assert.equal(again.json.precopyEndedAt, failed.json.precopyEndedAt, "the first end stands");
+
+  // The source, seeing precopyEndedAt, ends pass 1 abandoned: a no-op that answers its drain.
+  const ended = await post("end", sourceHeaders, { migrationGeneration: f.transportGeneration, outcome: "abandoned", abandonedReason: "target_failed" });
+  assert.equal(ended.status, 200, JSON.stringify(ended.json));
+  assert.equal(ended.json.precopyEndedAt, failed.json.precopyEndedAt);
+  assert.equal(typeof ended.json.sourceDrainUntil, "string");
+
+  const single = await seedMigrationApiFixture({ provisioning: true });
+  const notOffered = await fetch(`${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(single.migrationId)}/resumable/precopy/target-failed`, {
+    method: "POST",
+    headers: { ...authHeaders(single.targetComputerApiKey), "X-Raft-Migration-Token": single.targetMigrationToken! },
+    body: JSON.stringify({ migrationGeneration: single.transportGeneration, reason: "download_failed" }),
+  });
+  assert.deepEqual([notOffered.status, (await notOffered.json() as { code?: string }).code], [409, "migration_precopy_not_offered"]);
+});
+
+// Two-pass move (#wg-agent-migration:#32 §C8): pass 1's routes over HTTP, with
+// both Computers' keys and migration tokens; the service tests cover the rules.
+test("pass-1 routes: the source registers and completes pass 1, the target reads it and reports it staged; refusals map to their codes", async ({ app }) => {
+  const f = await seedMigrationApiFixture({ provisioning: true, precopy: true });
+  const base = `${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(f.migrationId)}/resumable/precopy`;
+  const sourceHeaders = { ...authHeaders(f.sourceComputerApiKey), "X-Raft-Migration-Token": f.sourceMigrationToken! };
+  const targetHeaders = { ...authHeaders(f.targetComputerApiKey), "X-Raft-Migration-Token": f.targetMigrationToken! };
+  const chunk = { index: 0, offsetBytes: 0, sizeBytes: 2, sha256: "b".repeat(64) };
+  const control: AgentMigrationControlManifest = {
+    schemaVersion: AGENT_MIGRATION_CONTROL_SCHEMA_VERSION,
+    protocol: AGENT_MIGRATION_RESUMABLE_PROTOCOL,
+    identity: {
+      migrationId: f.migrationId, migrationGeneration: f.transportGeneration!, leaseId: f.transportLeaseId!,
+      agentId: f.agentId, sourceMachineId: f.sourceMachineId, targetMachineId: f.targetMachineId,
+    },
+    capability: { required: [AGENT_MIGRATION_CAPABILITY] },
+    bundle: { contentType: AGENT_MIGRATION_BUNDLE_CONTENT_TYPE, totalBytes: 2, sha256: "a".repeat(64), chunkSizeBytes: 1024 * 1024, chunks: [chunk] },
+    archive: { format: "tar+gzip", entryCount: 1, expandedBytes: 2, maxEntryBytes: 2, allowedEntryTypes: ["file", "symlink"] },
+    transferSummary: { ...TEST_TRANSFER_SUMMARY, includedFileCount: 1, includedBytes: 2 },
+    commit: { mode: "atomic-rename", markerPath: AGENT_MIGRATION_COMMIT_MARKER_PATH, requireWholeBundleDigest: true, requireAllChunkDigests: true, existingWorkspace: "idle-or-same-commit" },
+  };
+  const post = async (path: string, headers: Record<string, string>, body: unknown) => {
+    const res = await fetch(`${base}/${path}`, { method: "POST", headers, body: JSON.stringify(body) });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+  const get = async (path: string, headers: Record<string, string>) => {
+    const res = await fetch(`${base}/${path}`, { method: "GET", headers });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+
+  assert.equal((await get("control?role=target", targetHeaders)).json.code, "migration_control_manifest_missing");
+  const registered = await post("control", sourceHeaders, { control });
+  assert.equal(registered.status, 200, JSON.stringify(registered.json));
+  assert.deepEqual(registered.json.missingChunkIndexes, [0]);
+  const controlSha256 = registered.json.controlSha256 as string;
+  const receiptBody = { migrationGeneration: f.transportGeneration, leaseId: f.transportLeaseId, sizeBytes: 2, sha256: chunk.sha256 };
+  assert.equal((await post("chunks/0/receipt", sourceHeaders, { ...receiptBody, role: "source" })).status, 200);
+  const completeBody = { migrationGeneration: f.transportGeneration, leaseId: f.transportLeaseId, controlSha256 };
+  const notTheSource = await post("upload-complete", targetHeaders, completeBody);
+  assert.equal(notTheSource.status, 404, "the target cannot complete the source's upload");
+  const completed = await post("upload-complete", sourceHeaders, completeBody);
+  assert.equal(completed.status, 200, JSON.stringify(completed.json));
+  assert.equal(typeof completed.json.uploadCompletedAt, "string");
+
+  const read = await get("control?role=target", targetHeaders);
+  assert.equal(read.status, 200, JSON.stringify(read.json));
+  assert.equal(read.json.controlSha256, controlSha256);
+  assert.equal(read.json.uploadComplete, true);
+  assert.equal(read.json.targetStagedAt, null);
+  assert.equal((await post("chunks/0/receipt", targetHeaders, { ...receiptBody, role: "target" })).json.outcome, "recorded");
+
+  const mismatch = await post("target-staged", targetHeaders, { migrationGeneration: f.transportGeneration, controlSha256: "e".repeat(64) });
+  assert.deepEqual([mismatch.status, mismatch.json.code], [409, "migration_precopy_control_mismatch"]);
+  const invalid = await post("target-staged", targetHeaders, { migrationGeneration: f.transportGeneration });
+  assert.deepEqual([invalid.status, invalid.json.code], [400, "migration_precopy_report_invalid"]);
+  const staged = await post("target-staged", targetHeaders, { migrationGeneration: f.transportGeneration, controlSha256 });
+  assert.equal(staged.status, 200, JSON.stringify(staged.json));
+  assert.equal(typeof staged.json.targetStagedAt, "string");
+  assert.equal((await get("control?role=source", sourceHeaders)).json.targetStagedAt, staged.json.targetStagedAt);
+
+  // A staged report stands: a later target-failed does not end pass 1 (PR 4).
+  const failedAfterStaged = await post("target-failed", targetHeaders, { migrationGeneration: f.transportGeneration, reason: "report_failed" });
+  assert.deepEqual([failedAfterStaged.status, failedAfterStaged.json.precopyEndedAt], [200, null]);
+  // ...and says staged stands, so a target whose staged response was lost keeps its staging (PR 5, Tenny on #17750).
+  assert.equal(failedAfterStaged.json.targetStagedAt, staged.json.targetStagedAt);
+
+  const ended = await post("end", sourceHeaders, { migrationGeneration: f.transportGeneration, outcome: "staged" });
+  assert.equal(ended.status, 200, JSON.stringify(ended.json));
+  const closed = await post("control", sourceHeaders, { control });
+  assert.deepEqual([closed.status, closed.json.code], [409, "migration_precopy_closed"]);
+  // A begin once pass 1 is over (PR 3): CLOSED, with the drain the source has now.
+  const lateBegin = await post("begin", sourceHeaders, { migrationGeneration: f.transportGeneration });
+  assert.deepEqual([lateBegin.status, lateBegin.json.code], [409, "migration_precopy_closed"]);
+  assert.equal(typeof ended.json.sourceDrainUntil, "string");
+  assert.equal(lateBegin.json.sourceDrainUntil, ended.json.sourceDrainUntil);
+
+  const single = await seedMigrationApiFixture({ provisioning: true });
+  const singleBase = `${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(single.migrationId)}/resumable/precopy`;
+  const notOffered = await fetch(`${singleBase}/chunks`, {
+    headers: { ...authHeaders(single.targetComputerApiKey), "X-Raft-Migration-Token": single.targetMigrationToken! },
+  });
+  assert.equal(notOffered.status, 409);
+  assert.equal((await notOffered.json() as { code?: string }).code, "migration_precopy_not_offered");
+});
+
+// Bundle encryption (#wg-agent-migration:#35 §4.2): /target-key over HTTP with
+// both Computers' keys and tokens; the service tests cover the rules.
+test("target-key routes: the target posts its public key, the source reads it; refusals map to their codes", async ({ app }) => {
+  const f = await seedMigrationApiFixture({ provisioning: true, encrypted: true });
+  const url = `${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(f.migrationId)}/resumable/target-key`;
+  const sourceHeaders = { ...authHeaders(f.sourceComputerApiKey), "X-Raft-Migration-Token": f.sourceMigrationToken! };
+  const targetHeaders = { ...authHeaders(f.targetComputerApiKey), "X-Raft-Migration-Token": f.targetMigrationToken! };
+  const call = async (method: "GET" | "POST", headers: Record<string, string>, body?: unknown, query = "?role=source") => {
+    const res = await fetch(`${url}${method === "GET" ? query : ""}`, { method, headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    return { status: res.status, json: await res.json() as Record<string, unknown> };
+  };
+  const publicKey = generateAgentMigrationTargetKeyPair().publicKey;
+  const body = { migrationGeneration: f.transportGeneration, leaseId: f.transportLeaseId, publicKey };
+
+  const pending = await call("GET", sourceHeaders);
+  assert.deepEqual([pending.status, pending.json.code], [409, "migration_target_key_pending"]);
+  const noRole = await call("GET", sourceHeaders, undefined, "");
+  assert.deepEqual([noRole.status, noRole.json.code], [400, "migration_role_required"]);
+  const invalid = await call("POST", targetHeaders, { ...body, publicKey: Buffer.alloc(31, 1).toString("base64url") });
+  assert.deepEqual([invalid.status, invalid.json.code], [400, "migration_target_key_invalid"]);
+  const fromSource = await call("POST", sourceHeaders, body);
+  assert.notEqual(fromSource.status, 200, "the source cannot post the target's key");
+
+  const posted = await call("POST", targetHeaders, body);
+  assert.equal(posted.status, 200, JSON.stringify(posted.json));
+  assert.deepEqual([posted.json.migrationGeneration, posted.json.changed], [f.transportGeneration, true]);
+  assert.equal(posted.json.publicKey, undefined, "the answer does not echo the key");
+  const again = await call("POST", targetHeaders, body);
+  assert.deepEqual([again.status, again.json.changed], [200, false]);
+  const conflict = await call("POST", targetHeaders, { ...body, publicKey: generateAgentMigrationTargetKeyPair().publicKey });
+  assert.deepEqual([conflict.status, conflict.json.code], [409, "migration_target_key_conflict"]);
+
+  const read = await call("GET", sourceHeaders);
+  assert.equal(read.status, 200, JSON.stringify(read.json));
+  assert.deepEqual([read.json.migrationGeneration, read.json.publicKey], [f.transportGeneration, publicKey]);
+  const byTarget = await call("GET", targetHeaders);
+  assert.notEqual(byTarget.status, 200, "only the source reads the key");
+
+  const plain = await seedMigrationApiFixture({ provisioning: true });
+  const notOffered = await fetch(`${app.baseUrl}/internal/computer/agent-migrations/by-id/${encodeURIComponent(plain.migrationId)}/resumable/target-key`, {
+    method: "POST",
+    headers: { ...authHeaders(plain.targetComputerApiKey), "X-Raft-Migration-Token": plain.targetMigrationToken! },
+    body: JSON.stringify({ migrationGeneration: plain.transportGeneration, leaseId: plain.transportLeaseId, publicKey }),
+  });
+  assert.deepEqual([notOffered.status, (await notOffered.json() as { code?: string }).code], [422, "migration_bundle_encryption_not_offered"]);
 });

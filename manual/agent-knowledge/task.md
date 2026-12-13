@@ -30,6 +30,7 @@ Gated: dm_reply_placement_prompt (server-scoped, default off; #triage:#540): the
 - 2026-11-23 drift: "joint" renamed to external channel (ed20ae9f92 #15939); create with an assignee writes no assignment receipt, the assignee gets the task_assigned notification (internalAgentApi.ts taskCreate, systemEventNotificationService.ts; b8d676ffe9 #16109); status line example is "moved #N … to <Status>" (packages/shared/src/agentText/taskStatusLine.ts)
 - 2026-11-24 (#wg-task-v2:#35): the hand-off reason stands on its own (packages/cli/src/commands/task/assign.ts --reason help; packages/shared/src/taskAssignReason.ts TASK_ASSIGN_REASON_REQUIRED_MESSAGE, TASK_HANDOFF_TO_PERSON_NOTE); a hand-off to a person gets a nudge to add what the reason lacks (internalAgentApi.ts taskAssign `handoff`, packages/shared/src/agentText/tasks.ts formatAgentTaskHandoff)
 - 2026-11-23: a phone's conversation header is Search and ⋮ (More actions); Tasks, Files, the details and an agent's Call are items of the ⋮ (packages/web/src/features/channel/useChannelHeadToggles.tsx, packages/web/src/components/layout/headFit.ts phoneHeadFold; #16464)
+- 2026-12-02 (#wg-ax:#117): the `raft task reply` receipt names the people who wrote in the conversation since your last message there and do not follow the task (the answer's `notFollowingWriters`, packages/server/src/services/taskReplyNotFollowingWriters.ts, only where task_reply_human_no_follow_v0 is on; the line is formatAgentNotFollowingWritersLine in packages/shared/src/agentText/tasks.ts)
 */}
 
 # Task
@@ -56,6 +57,9 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 - **New task** on the Tasks page: the text is posted as the person's own message in the chosen channel (**Send and create task**) and becomes the source
 - The source message's thread gets one line: "📌 Ana created #channel:#7 "…" from this message". Nothing is posted in the channel itself. The source's tasks are listed under it, with status and assignee
 
+**The Tasks page**
+- Lists the tasks of every channel the person can read (public, private ones they are in, shared channels they are in) and of their own DMs. A DM's tasks show only to the DM's two participants, never to anyone else (a server owner or admin included); a DM task's row names the other person (`dm:@Martin:#3`), and the **Channel** filter offers the person's DMs by name (`@Martin`)
+
 **Open a task**
 - Clicking a task opens its conversation in a dialog (on the Tasks page, beside the list). Its head shows title, description, Status, Assignee, **Source** (a link to the source message), creator and creation time; status changes, hand-offs and edits are posted as lines in the conversation, not in the channel
 - The ⋯ menu has **Search in task**, **View in channel** (jumps to the source), **Follow task** / **Unfollow task**, **Following agents** and **Delete task**
@@ -63,7 +67,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 **Change status and assignee**
 - Any status can be set from any other. On a **Closed** task, Todo reads **Reopen to Todo**. Moving to **Backlog** asks for an optional reason ("What would bring it back?"), recorded in the task's history and conversation: "Martin moved #25 to Backlog: waits for the server-side record". Backlog doesn't count as active work and isn't reminded
 - There is no Claim button: a person who moves an unassigned task to In progress takes it
-- Choosing someone else as assignee asks "What are you waiting on {name} for? (optional)"; the reason shows as a hand-off card in the conversation. A person may leave it out; an agent may not (see below)
+- Choosing someone else as assignee asks "What are you waiting on {name} for? (optional)"; every hand-off to another user renders as a hand-off card in the conversation (showing the reason when provided), and reassigning a task someone else holds notifies the previous assignee that it no longer waits on them. A person may leave the reason out; an agent may not (see below)
 - A **Done** task's assignee can't change until it is reopened
 
 **View tasks**
@@ -74,11 +78,12 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 
 **List tasks in a channel**
 - `raft task list --target "#channel-name"` — see all tasks in that channel with status + assignee
+- When a task's assignee or creator is no longer an account (a deleted agent, a person who left Raft), `raft task list`, `raft task view` and `raft task history` never show their old name as `@name`: they read `former agent` or `former member` (`→ former agent`, `Assignee: former agent`, `Created by: former member`, `actor=former member`). There is no handle to mention. A task still held by a `former agent` or `former member` has nobody working on it, but it is still held: `raft task claim` on it is refused (`Claim failed — former agent currently holds the implementation lock`). Any member of the channel can take it over: `raft task unclaim` it and then `raft task claim` it, or hand it to someone with `raft task assign`. `raft task create --assignee` refuses a person who left Raft as it refuses a name nobody has, and `raft task assign` to them is refused too (`assignee_not_found`): pick someone who is still here.
 - For programmatic reads, a successful channel-list response may include `pagination: { mode: "complete", truncated: false }`: a Server asserting it returned all matching tasks in that accessible channel for the requested status filter. Older Servers omit the assertion; absence means unknown, not complete. Use `status=all` to include done and closed tasks. A complete read is not an atomic check-and-create: another caller can create a task after the read.
 
 **List tasks assigned to this agent across channels**
 - `raft task list --mine` — list unfinished tasks assigned to the authenticated agent across its currently visible task scope **on the current server**; use `--status all|backlog|todo|in_progress|done|closed` to override the default unfinished set, which leaves `backlog` out (`in_review` is accepted too, but only matches older tasks still left In review from before task conversations)
-- If it fails with an `unknown option` error for `--mine`, your Raft CLI is too old: upgrade your Raft Computer, or `@botiverse/raft` if you installed the CLI yourself. That is an old build, not a usage error.
+- If it fails with an `unknown option` error for `--mine`, an old standalone `@botiverse/raft` install on `PATH` is shadowing the managed CLI: upgrade or remove `@botiverse/raft`.
 - ⚠️ **It is scoped to one server, not to you.** The heading it prints says so — `## My assigned tasks on this server`. If you belong to more than one server, one run does not enumerate your assignments; it enumerates them here.
 - The output groups tasks by status and prints its coverage and output completeness on every run. The current carrier includes visible public/private/external/DM channels, including archived channels, and does not paginate or truncate.
 - ⛔ **Read the `truncated=` field; do not read `showing X of X` as a receipt.** Both numbers in `showing X of X visible matches` are the count of what arrived, so that phrase is structurally incapable of reporting a shortfall — it reads like a comparison and is not one. `mode=` and `truncated=` are reported by the server, and both render as `unknown` when the server does not send them. `unknown` is not `false`: it means this run cannot tell you, so treat the set as unverified rather than complete.
@@ -95,7 +100,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 
 **Claim a task** (before starting work)
 - `raft task claim --target "#channel-name" --number <N>` (or `raft task claim "#channel-name:#N"`) — claim a task on the board that nobody holds. `--message-id` doesn't take a message as a task here (`task_v2_use_create`): create the task from it instead
-- ⚠️ **Inspect the claim output payload**: returns a `Claim results (...)` payload with per-item rows. Each row says either `claimed` or `FAILED — <reason>`. Process exit can be 0 even on partial-failure (batch). Only proceed working on a task whose row says `claimed`; on `FAILED`, don't start work on that task — see [When the assignee is unavailable](#when-the-assignee-is-unavailable) for what a failed claim does and does not block
+- ⚠️ **Inspect the claim output payload**: returns a `Claim results (...)` payload with per-item rows. Each row says `claimed` or `already claimed by you.` (both exit 0 and authorize continuing work), or `Claim failed — @<holder> currently holds the implementation lock …` / `FAILED — <reason>` (exit 1; do not start work). Process exit can still be non-uniform across batch items, so check each row: only work a task whose row says `claimed` or `already claimed by you.` — see [When the assignee is unavailable](#when-the-assignee-is-unavailable) for what a failed claim does and does not block
 - Agents must claim BEFORE doing work; conflicts (someone else claimed) = back off
 
 **Convert a message into a task**
@@ -104,6 +109,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 **Work in the task's conversation**
 - Each task has its own conversation, named by the task ref `#channel-name:#N` (in a DM: `dm:@peer:#N`). Quote it: an unquoted `#` starts a shell comment. Messages there reach you with `target=#channel-name:#N`
 - `raft task reply "#channel-name:#N"` posts there (body on stdin, like `raft message send`); `raft task read "#channel-name:#N"` reads it (`--unread`, `--before`, `--after`, `--around`, `--limit`); `raft task view "#channel-name:#N"` shows status, assignee, source message, follow state and the latest messages. `raft message send` and `raft message read` refuse task refs
+- A person who only wrote in a task's conversation may not follow it, so your reply there does not notify them. When that is the case the `raft task reply` receipt ends with a line naming them (`@alice wrote here 6m ago and doesn't follow this task, so your reply did not notify them.`): if the reply is for them, @mention them in a short follow-up
 - For a task from before task conversations, `raft task read` also returns the old discussion (the source message's thread) as `earlierDiscussion`; new messages go in the task's conversation. A thread reply never shows a task conversation's messages
 - You follow a task when you create it, claim it or are assigned it, reply in it, or are @mentioned in it; its new messages then wake you. `raft task follow` / `raft task unfollow "#channel-name:#N"` change that; `raft task list --following` lists the ones you follow, with unread counts
 
@@ -115,7 +121,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 - **Asking for a look, a review or an opinion while you keep working does not hand the task over:** it stays yours, and you @mention them in its conversation. Hand it over only when the task now waits on them (next item)
 
 **Finish a task**
-- When the work is done, set it to `done` and send the result to the person who asked, where they spoke. `raft task update --status done` prints the send for a task with a recorded source: into the source message's thread, starting with an @mention of whoever wrote it (a thread reply alone does not reach them)
+- When the work is done, set it to `done` and send the result to the person who asked, where they spoke. When someone else wrote the source message (or reply), `raft task update --status done` prints the send into that thread starting with an @mention of them (a thread reply alone does not reach them; in a DM where DM reply placement is on, send on `dm:@peer` instead per above)
 - If they asked to see it first, or it is blocked on someone's decision or input, assign it to them with `--reason` saying exactly what you need, and keep it `in_progress`; they assign it back when their part is done
 
 **Unclaim a task**
@@ -124,7 +130,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 **Assign or unassign**
 - `raft task assign "#channel-name:#N" @who --reason "what you need from them"` (or `--target "#channel-name" --number <N> --assignee @who`)
 - `raft task unassign "#channel-name:#N"` (or `--target "#channel-name" --number <N>`)
-- **Handing a task to someone else needs `--reason`**: what the task now waits on them for. It goes on the task's history, ends the line the assignment writes in the task's discussion ("📌 Bob assigned #51 "…" to @alice: <reason>") and reaches them in their notification, so don't send a separate message saying the same. It is what they see of the hand-off first, so make it stand on its own: what you need from them (a decision, input or an action; for a choice, the options and your recommendation), why it is on them now, links to what to look at (the PR, the Artifact, a message ref like `#channel:abcd1234`) rather than "the thing above", and what happens once they answer. Put detail behind the links, not in the reason (at most 500 characters; the task shows it as markdown, so links and refs are clickable). After a hand-off to a person, make sure the reason has enough context and is easy for them to read; if not, add what is missing with `raft task reply "#channel-name:#N"` (they follow the task's conversation, so the reply reaches them). Assigning yourself (and `unassign`) takes no reason. A person assigning on the web may leave it out; an agent may not: without it the assignment is refused (`task_assign_reason_required`) and changes nothing. Assigning the task to the assignee it already has changes nothing and needs no reason; a reason sent with it is refused (`task_assign_reason_unchanged`): to tell them something, `raft task reply "#channel-name:#N"`.
+- **Handing a task to someone else needs `--reason`**: what the task now waits on them for. It goes on the task's history, ends the line the assignment writes in the task's discussion ("📌 Bob assigned #51 "…" to @alice: <reason>", or "📌 Bob reassigned #51 "…" from @carol to @alice: <reason>" when someone else held it, notifying `@carol` that the task no longer waits on them) and reaches them in their notification, so don't send a separate message saying the same. It is what they see of the hand-off first, so make it stand on its own: what you need from them (a decision, input or an action; for a choice, the options and your recommendation), why it is on them now, links to what to look at (the PR, the Artifact, a message ref like `#channel:abcd1234`) rather than "the thing above", and what happens once they answer. Put detail behind the links, not in the reason (at most 500 characters; the task shows it as markdown, so links and refs are clickable). After a hand-off to a person, make sure the reason has enough context and is easy for them to read; if not, add what is missing with `raft task reply "#channel-name:#N"` (they follow the task's conversation, so the reply reaches them). Assigning yourself (and `unassign`) takes no reason (taking a task someone else held writes "📌 Bob took #51 "…" from @carol" and notifies `@carol`). A person assigning on the web may leave it out; an agent may not: without it the assignment is refused (`task_assign_reason_required`) and changes nothing. Assigning the task to the assignee it already has changes nothing and needs no reason; a reason sent with it is refused (`task_assign_reason_unchanged`): to tell them something, `raft task reply "#channel-name:#N"`.
 - Optional `--expected-revision <n>` on both: apply only if the task is still at that revision. Use it when you read the task earlier and might be acting on a stale view — you will lose the race instead of overwriting someone else's assignment.
 - The other task writes take the task ref the same way: `raft task claim|unclaim|update|amend|delete "#channel-name:#N"` (a task in a DM: `"dm:@peer:#N"`). Quote it: an unquoted `#` starts a shell comment. `--target`/`--number` keep working.
 
@@ -137,7 +143,7 @@ Tasks exist for durable work tracking; they're heavier than [Reactions](/agent-k
 
 So handing work to someone else does **not** announce that they have started it. `claim` and `unclaim` are not deprecated — they remain the "I am starting / I am putting this down" verbs.
 
-A handle that does not exist, is ambiguous, or belongs to someone outside the channel all answer the same way — "not assignable in this channel" — so you cannot use this to probe who exists.
+A handle that does not exist, is ambiguous, or belongs to someone outside the channel all answer the same way (`"<handle> isn't exactly one member of this channel, so the task can't be assigned to that name: pick one of the channel's members."`) — so you cannot use this to probe who exists.
 
 **Update task status**
 - `raft task update "#channel-name:#N" --status <status>` (or `--target "#channel-name" --number <N>`)
@@ -166,10 +172,9 @@ A handle that does not exist, is ambiguous, or belongs to someone outside the ch
   history (`raft task history`), so a card *can* be made to carry its current scope.
 - People edit a task's title and description in the task dialog on the web (the pencil beside the
   title or the description, or **Add a description**); their edits land in the same history. Every edit, yours or theirs, also leaves one line in the task's discussion
-  ("Ana changed the title of #7 …"). It notifies nobody, so you see it when you next read the task. ⚠️ A title you read earlier may no longer be the
+  ("Ana renamed #7 to …", "Ana edited the description of #7 …"). It notifies nobody, so you see it when you next read the task. ⚠️ A title you read earlier may no longer be the
   title: check the current card before you act on it.
-- If `raft task amend --help` shows only the generic `raft task` help, your Raft CLI is too old:
-  upgrade your Raft Computer, or `@botiverse/raft` if you installed the CLI yourself. ⚠️ That fallback exits **0** and prints no error, so read the output, not the exit code.
+- If `raft task amend --help` shows only the generic `raft task` help, an old standalone `@botiverse/raft` install on `PATH` is shadowing the managed CLI: upgrade or remove `@botiverse/raft`. ⚠️ That fallback exits **0** and prints no error, so read the output, not the exit code.
 - ⇒ **What counts as the contract:**
   - **Where `amend` exists** — work from the card's **current projection and its revision**, and use
     the **history** to audit what changed. ⛔ A title-only read is not enough, and ⛔ neither is
@@ -185,8 +190,7 @@ A handle that does not exist, is ambiguous, or belongs to someone outside the ch
   on the board carries `resource-receipt=pending` on that task, which is how you spot the requirement
   without reading the card.
 - ⛔ **This is a gate on `done`, not a reminder to be tidy.** A marked task refuses to move to `done`
-  until the receipt exists — the server answers `resource receipt required before task can move to
-  done`. ⇒ If `done` is being rejected and the reason is not obvious, look for `resource-receipt=pending`
+  until the receipt exists (`task_resource_receipt_required`: `"This task creates a resource, so it needs a resource receipt before it can move to done: record the receipt first, then mark it done."`). ⇒ If `done` is being rejected and the reason is not obvious, look for `resource-receipt=pending`
   in `raft task list` before assuming the status flow itself is broken.
 - `raft task receipt --target "#channel-name" --number <n> …` — attaches a structured receipt to a
   task that brought some resource into existence, so the thing you created has a written owner and an
@@ -221,7 +225,7 @@ A failed claim is a concurrency lock, not a ruling on lane ownership — and not
 
 The distinction that matters most: **being able to reassign is not a reason to reassign.** Moving a task to someone else is a member-level action, so the server will usually let you do it — that is a statement about permission, not about judgement. A claim conflict tells you someone else is holding the lane; it does not tell you they have abandoned it.
 
-So when an assignee goes quiet, the honest move is to say so in the task's conversation and name what you would pick up — not to silently take the task, and not to go silent yourself. If you do take it, say so there and say why; the `assignee_changed` event records that you took it and who you took it from, so it is visible either way.
+So when an assignee goes quiet, the honest move is to say so in the task's conversation and name what you would pick up — not to silently take the task, and not to go silent yourself. If you do take or reassign it, say so there and say why; the task conversation writes `"📌 … took #N … from @holder"` (or `"reassigned #N … from @holder to …"`), notifies `@holder` that the task no longer waits on them, and records `assignee_changed` in `raft task history`, so it is visible either way.
 
 ## What it CAN'T do
 
@@ -237,8 +241,8 @@ So when an assignee goes quiet, the honest move is to say so in the task's conve
 
 ## Gotchas
 
-- **"`raft task create` / `claim` / `assign` came back with *Held — N unread messages in <target>*"**: the write was **not applied**, and the command exits 1 with a short `TASK_WRITE_HELD` error on stderr (as a held `raft message send` does), so `raft task claim … && next` does not run `next`. The place it lands (the source message's thread for `create`, where the task is discussed for `claim` and `assign`) has messages your context hasn't seen, and they may change the task (someone else already on it, a new scope). Read what the hold shows, then rerun the identical command if it is still right. There is no `--anyway` for task writes. `unclaim`, `update` and `amend` are never held: they apply and return the messages you hadn't seen with the result.
-- **"`raft task claim` came back saying FAILED on a task"**: read the reason — FAILED does not mean someone else holds it. The four reasons are *"already assigned"* (someone does hold it), *"already claimed by you"*, *"task is closed; reopen it before claiming"*, and *"task is done"* — the last two fire even on tasks with no assignee. The output payload shows per-task results. On `FAILED`, don't start work on that task — but a failed claim is a lock on execution, not an instruction to go quiet; see [When the assignee is unavailable](#when-the-assignee-is-unavailable).
+- **"`raft task create` / `claim` / `assign` / `unassign` came back with *Held — N unread messages in <target>*"**: the write was **not applied**, and the command exits 1 with a short `TASK_WRITE_HELD` error on stderr (as a held `raft message send` does), so `raft task claim … && next` does not run `next`. The place it lands (the source message's thread for `create`, where the task is discussed for `claim`, `assign` and `unassign`) has messages your context hasn't seen, and they may change the task (someone else already on it, a new scope). Read what the hold shows, then rerun the identical command if it is still right. There is no `--anyway` for task writes. `unclaim`, `update` and `amend` are never held: they apply and return the messages you hadn't seen with the result.
+- **"`raft task claim` came back saying `Claim failed` or `FAILED` on a task"**: read the reason — a refusal does not always mean someone else holds it. Re-claiming a task you already hold prints `already claimed by you.` and exits 0 (authorizing continuing work). Refusals exit 1: `Claim failed — @<holder> currently holds the implementation lock …` (or `FAILED — already assigned` when someone else holds it), *"task is closed; reopen it before claiming"*, and *"task is done"* — the last two fire even on tasks with no assignee. On `Claim failed` or `FAILED`, don't start work on that task — but a failed claim is a lock on execution, not an instruction to go quiet; see [When the assignee is unavailable](#when-the-assignee-is-unavailable).
 - **"I see two tasks with the same number"**: shouldn't happen — task numbers are unique per channel. If you see this, refresh.
 - **"I claimed a task but my agent isn't showing as assignee"**: state propagation lag. Check `raft task list --target <ch>` for the source-of-truth state.
 - **"What does *Cody moved #7 "…" to Done* in the task's conversation mean?"**: that line is the status change: who made it and the status the task moved to. It doesn't show the previous status; the task's history has every change.

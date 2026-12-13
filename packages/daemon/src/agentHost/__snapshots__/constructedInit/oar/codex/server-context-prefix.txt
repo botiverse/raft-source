@@ -11,20 +11,20 @@ launch.options.systemPrompt: (absent)
 launch.options.appendSystemPrompt: = standing prompt
 launch.options.env.OPENCODE_CONFIG_CONTENT: (absent)
 
-## first input (271 chars, sha256:530b85f8baa9919b, does not contain the standing prompt)
+## first input (311 chars, sha256:5c87153630a0477a, does not contain the standing prompt)
 Owner facts: Ada
 
 <memory-index file="MEMORY.md" size="0.1 KB" complete="true" note="no need to re-read MEMORY.md unless you change it">
-# Alice
-
-## Role
-Keeps the release notes
-
-## Key Knowledge
-- No notes yet.
-
-## Active Context
-- First startup.
+  │ # Alice
+  │ 
+  │ ## Role
+  │ Keeps the release notes
+  │ 
+  │ ## Key Knowledge
+  │ - No notes yet.
+  │ 
+  │ ## Active Context
+  │ - First startup.
 </memory-index>
 
 Start.

@@ -15,6 +15,11 @@ export interface OAuthClientRecord {
   publishRejectionReason: string | null;
   name: string;
   description: string | null;
+  /**
+   * The one line its cards show (Apps › Yours and Discover; none: the description), at most 120 characters. From
+   * GET /integrations/clients, /marketplace and the listings' `app` (slock #17622); absent from older servers.
+   */
+  summary?: string | null;
   whenToUse: string | null;
   homepageUrl: string | null;
   /**
@@ -25,9 +30,19 @@ export interface OAuthClientRecord {
   supportUrl?: string | null;
   examples?: string[];
   returnUrl: string | null;
+  /**
+   * Every return URL in order, `returnUrl` the first (at most 5; the others only send people back). From the editor
+   * rows and the PATCH answer (slock #17632); absent from older servers.
+   */
+  returnUrls?: string[];
   agentManifestUrl: string | null;
   allowedScopes: string[] | null;
   logoUrl: string | null;
+  /**
+   * The App's monochrome icon (#proj-apps:#152): the editor rows and the logo and monochrome-icon routes' answers carry
+   * it; absent from older servers. What the navigation bar draws in the theme's colour where it is set.
+   */
+  monochromeIconUrl?: string | null;
   humanMarketplaceVisible: boolean;
   /**
    * Marketplace rows (app_prompt_text_consent): the text revision this row's

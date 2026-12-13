@@ -7,6 +7,7 @@ import {
   type RuntimeModelDetectionLookupReason,
   type SpawnFailureActivityDiagnostic,
   type SpawnFailureLookupReason,
+  RUNTIME_INSTALL_COMMANDS,
 } from "@botiverse/raft-shared";
 import {
   AgentEnvVarsNotAllowedError,
@@ -125,25 +126,12 @@ export function displayHostDir(dir: string, home: string = os.homedir()): string
 export function missingRuntimeCliText(runtimeId: string, command: string): string {
   const label = getRuntimeDisplayName(runtimeId) || "This runtime";
   const subject = /\bCLI$/.test(label) ? `The ${label}` : label;
-  const hint = RUNTIME_CLI_INSTALL_COMMANDS[runtimeId];
+  const hint = RUNTIME_INSTALL_COMMANDS[runtimeId];
   const install = hint ? `Install it (\`${hint}\`)` : "Install it";
   // "Restart on this Computer's page in Raft": the action cursorSdkText.ts names (RESTART_ACTION).
   return `${subject} isn't installed on this Computer: Raft couldn't find \`${command}\` on the PATH it starts agents with. ${install}, check that \`${command}\` runs in a new terminal, then use Restart on this Computer's page in Raft so it picks up the new PATH.`;
 }
 
-/**
- * The command that installs a runtime's agent CLI on macOS or Linux, for
- * missingRuntimeCliText. The same commands the web shows (web
- * components/machine/runtimeInstallCommands.ts RUNTIME_INSTALL_COMMANDS),
- * plus Cursor's documented installer for `cursor-agent`. A runtime without
- * one gets no command.
- */
-const RUNTIME_CLI_INSTALL_COMMANDS: Readonly<Record<string, string>> = {
-  claude: "npm install -g @anthropic-ai/claude-code",
-  codex: "npm install -g @openai/codex",
-  dsh: "npm install -g @deepseek-ai/dsh",
-  cursor: "curl https://cursor.com/install -fsS | bash",
-};
 
 /**
  * Map a launch failure to a stable reason + a user message. Raw detail stays

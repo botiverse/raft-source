@@ -258,8 +258,9 @@ test.each(["other", "self", "disabled"] as const)("verified Slack bots: %s sende
     const [receipt] = await surface.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, aad.providerEventId));
     const delivered = await surface.db.select().from(messages).where(eq(messages.id, receipt!.committedMessageId!));
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0]!.content, /\+slack:otherbot$/);
-    assert.doesNotMatch(delivered[0]!.content, /@otherbot/);
+    // #82/#84: a picked Slack bot is written as an IM member's label, which is never read as a Raft mention.
+    assert.match(delivered[0]!.content, /@otherbot$/);
+    assert.doesNotMatch(delivered[0]!.content, /\+slack:/);
     assert.equal((await surface.db.select().from(externalMentionFacts).where(eq(externalMentionFacts.messageId, delivered[0]!.id))).length, 0,
       "bot targets stay non-clickable and non-notifying until the separate identity mapping work");
     assert.equal(delivered[0]!.senderType, "external_projection");
@@ -684,6 +685,7 @@ test("a backlog of twenty Slack bot mentions preserves messages but wakes an age
   const { createSlackVerifiedIngressPreparer } = await import("./slackVerifiedIngressPrepare");
   const { processVerifiedSlackIngressOnce } = await import("./slackVerifiedIngressRuntime");
   const { processExternalInboundEventOnce } = await import("./externalInboundWorkerService");
+  const { deliverExternalInboundCommittedMessageToAgents } = await import("./messageService");
   const surface = await fixture("public");
   const botUserId = "URUNTIMEBOT";
   await surface.db.update(externalAppInstalls).set({ botUserId }).where(eq(externalAppInstalls.id, surface.install.id));
@@ -736,6 +738,14 @@ test("a backlog of twenty Slack bot mentions preserves messages but wakes an age
     const inbox = await surface.db.select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, created!.id));
     assert.equal(inbox.some(row => row.receiverType === "agent" && row.receiverId === agent!.id), n < 5);
     assert.ok(inbox.some(row => row.receiverType === "user" && row.receiverId === surface.owner.id));
+    const deliveredTo: string[] = [];
+    await deliverExternalInboundCommittedMessageToAgents({
+      async deliverMessage(agentId: string) {
+        deliveredTo.push(agentId);
+        return { status: "queued" };
+      },
+    } as unknown as Parameters<typeof deliverExternalInboundCommittedMessageToAgents>[0], created.id);
+    assert.deepEqual(deliveredTo, n < 5 ? [agent!.id] : []);
     if (n >= 5) assert.equal(receipt?.outcomeReason, "provider_bot_wake_rate_limited");
   }
 });

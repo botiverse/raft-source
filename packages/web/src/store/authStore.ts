@@ -20,12 +20,9 @@ import { refreshTokensWithDedupe } from "../utils/refreshCoordinator";
 import { authRefreshAttemptIdFromError } from "../utils/authErrors";
 import { authTokenSync } from "../utils/authTokenSync";
 import {
-  HOST_ACCESS_TOKEN_BINDING_STORAGE_KEY,
   accessTokenSubject,
+  installWindowHostAccessTokenSync,
   isAccessTokenExpired,
-  createHostAccessTokenSync,
-  hostAccessTokenSurfaceForPathname,
-  parseHostAccessTokenBindingStorage,
 } from "../utils/hostAccessTokenSync";
 import { clearSlockdevManualLogout, markSlockdevManualLogout } from "../utils/devMode";
 import { useServerStore } from "./serverStore";
@@ -54,6 +51,7 @@ import { resetServerFeatureFlagsForSession } from "./serverFeatureFlags";
 import { resetServerLabsSettingsForSession } from "./serverLabsSettingsStore";
 import { useAnnouncementStore } from "./announcementStore";
 import { useAgentVoiceCallStore } from "../features/agent/agentVoiceCallStore";
+import { endMessageDeletesForSignOut } from "../components/message/messageDeleteUndo";
 import { AVATAR_TOO_LARGE_CODE, isAvatarFileTooLarge } from "../utils/avatarUpload";
 import { detectBrowserTimezone } from "../utils/timeFormatting";
 import { getEmbedMode } from "../embed";
@@ -64,6 +62,8 @@ import { resetActorResolve, setActorScopeUserIdGetter } from "./localTables/acto
 import { forgetLocalUser } from "./localTables/persistence";
 import { forgetDrafts } from "./draftStorage";
 import { forgetActionCardFormDrafts } from "./actionCardFormDrafts";
+import { purgeVoiceDictationDictionaryLearningStorage } from "./voiceDictationDictionaryPurge";
+import { notifyVoiceDictationSessionCleared } from "./voiceDictationReusablePoolSignals";
 import { sanitizeAppLocalReturnPath } from "@botiverse/raft-shared";
 import { readSecondFactorChallenge, startSecondFactorSignIn } from "../components/auth/secondFactorSignIn";
 import { noteSignInFailure } from "../components/auth/signInFailure";
@@ -100,7 +100,6 @@ export interface User {
   /** How the message box sends (#triage:#210); null/absent = Enter (features/composer/composerSendKey.ts). */
   composerSendKey?: StoredComposerSendKey;
   shortcutOverrides?: StoredShortcutOverrides | null; // changed keyboard shortcuts (#proj-frontend:#37); null = all defaults
-  assistantOtterShortcut?: string | null; // the otter's Settings-era shortcut, read until the shortcuts panel saves one
   /** RFC-067 "Share usage data"; null = not chosen (SHARE_USAGE_DATA_DEFAULT applies). */
   shareUsageData?: boolean | null;
   referralSource: string | null;
@@ -154,7 +153,8 @@ interface AuthState {
     displayName: string,
     avatarFile?: File | null,
   ) => Promise<void>;
-  logout: (trigger?: LogoutTrigger) => void;
+  /** `serverAsked`: POST /auth/logout already went out (store/signOut.ts), so it is not sent again. */
+  logout: (trigger?: LogoutTrigger, options?: { serverAsked?: boolean }) => void;
   loadUser: () => Promise<void>;
   refreshAccessToken: (trigger?: RefreshTrigger) => Promise<boolean>;
   setTokens: (accessToken: string, refreshToken: string) => void;
@@ -466,17 +466,22 @@ function applyPasswordSignIn(set: AuthStoreSet, get: AuthStoreGet, data: Passwor
   reportBrowserTimezoneObservation(data.user);
 }
 
+function readStoredAuthToken(key: "slock_access_token" | "slock_refresh_token"): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+
+const initialAccessToken = readStoredAuthToken("slock_access_token");
+const initialRefreshToken = readStoredAuthToken("slock_refresh_token");
+
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
-  accessToken: localStorage.getItem("slock_access_token"),
-  refreshToken: localStorage.getItem("slock_refresh_token"),
+  accessToken: initialAccessToken,
+  refreshToken: initialRefreshToken,
   loading: false,
   initialized: false,
   restoreUnreachable: false,
   restoreRefusal: null,
-  restoreState: deriveInitialAuthRestoreState(
-    !!(localStorage.getItem("slock_access_token") && localStorage.getItem("slock_refresh_token")),
-  ),
+  restoreState: deriveInitialAuthRestoreState(Boolean(initialAccessToken && initialRefreshToken)),
 
   login: async (email, password, pendingLink) => {
     set({ loading: true });
@@ -573,7 +578,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  logout: (trigger: LogoutTrigger = "explicit_user_logout") => {
+  logout: (trigger: LogoutTrigger = "explicit_user_logout", options) => {
     bumpLoadUserEpoch();
     const personToForget = readPreviousPersonId(signedInPersonId(get()));
     emitAuthTraceAndFlush("slock.auth.session_cleared", {
@@ -582,9 +587,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     });
     // A voice call ends with the session: its hang-up goes out now, while the access token is still there to read.
     useAgentVoiceCallStore.getState().hangUp();
+    // So do the message deletes still waiting for their Undo, each to the server it was made on; then this
+    // device forgets the deletes it showed, which the next account in this tab must not see (#proj-chat:#65).
+    endMessageDeletesForSignOut();
     useAgentVoiceCallStore.getState().close();
     const { refreshToken } = get();
-    if (refreshToken) {
+    if (refreshToken && !options?.serverAsked) {
       api.post("/auth/logout", { refreshToken }).catch(() => {});
     }
     // Disconnect socket before clearing auth state
@@ -608,13 +616,16 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     useAnnouncementStore.getState().reset();
     // Their local tables too, in memory and on the device.
     forgetLocalUser(personToForget);
-    // Their unsent composer drafts too, before the next person's composer can read them.
+    // Their unsent composer drafts, half-answered form sheets, and local dictation-dictionary learning candidates.
     forgetDrafts(personToForget);
-    // And their half-answered form sheets (question cards), kept in this tab.
     forgetActionCardFormDrafts();
+    purgeVoiceDictationDictionaryLearningStorage({ userId: personToForget });
+    notifyVoiceDictationSessionCleared("logout");
     clearUnpurgedPersonId(null);
-    localStorage.removeItem("slock_access_token");
-    localStorage.removeItem("slock_refresh_token");
+    try {
+      localStorage.removeItem("slock_access_token");
+      localStorage.removeItem("slock_refresh_token");
+    } catch { /* storage blocked: continue clearing in-memory session state */ }
     authTokenSync.publishCleared();
     clearSignupCampaign(); // however they signed in: the next account in this tab is not their campaign link's
     // Task #164: the saved unread counts and Activity rows are this person's;
@@ -671,7 +682,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const status = err?.response?.status as number | undefined;
       if (shouldLogoutAfterRefreshFailure({
         status,
-        hasRefreshToken: !!localStorage.getItem("slock_refresh_token"),
+        hasRefreshToken: Boolean(readStoredAuthToken("slock_refresh_token")),
         authRefreshAttemptId: authRefreshAttemptIdFromError(err),
         trigger,
       })) {
@@ -776,7 +787,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 }));
 
 setAuthTracePrincipalIdGetter(() => (
-  accessTokenSubject(localStorage.getItem("slock_access_token")) ?? undefined
+  accessTokenSubject(readStoredAuthToken("slock_access_token")) ?? undefined
 ));
 
 installAuthCrossTabSync(useAuthStore, signedInPersonId, transitionRestore);
@@ -800,27 +811,16 @@ export function applyHostAccessOnlyToken(accessToken: string): void {
   if (tokenChanged) updateSocketAuthFromStorage();
 }
 
-if (typeof window !== "undefined") {
-  createHostAccessTokenSync({
-    eventTarget: window,
-    expectedBinding: parseHostAccessTokenBindingStorage(
-      localStorage.getItem(HOST_ACCESS_TOKEN_BINDING_STORAGE_KEY),
-    ),
-    readContext: () => {
-      const auth = useAuthStore.getState();
-      const embedMode = getEmbedMode();
-      const accountId = signedInPersonId(auth);
-      return {
-        hostShell: embedMode.embedded && embedMode.shell === "host",
-        surface: hostAccessTokenSurfaceForPathname(window.location.pathname),
-        accountId,
-        serverId: useServerStore.getState().current?.id ?? null,
-      };
-    },
-    readAccessToken: () => localStorage.getItem("slock_access_token"),
-    commitAccessOnlyToken: applyHostAccessOnlyToken,
-  });
-}
+installWindowHostAccessTokenSync({
+  readHostShell: () => {
+    const embedMode = getEmbedMode();
+    return embedMode.embedded && embedMode.shell === "host";
+  },
+  readAccountId: () => signedInPersonId(useAuthStore.getState()),
+  readCurrentServerId: () => useServerStore.getState().current?.id ?? null,
+  readAccessToken: () => readStoredAuthToken("slock_access_token"),
+  commitAccessOnlyToken: applyHostAccessOnlyToken,
+});
 
 // Before /auth/me answers (a server opened from the device at boot), the person
 // is the one the stored token belongs to: the same id /auth/me will return.

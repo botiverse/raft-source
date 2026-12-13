@@ -348,7 +348,7 @@ describe("Artifacts home compact tile, thumbnail list, For you, and settled stri
     clearSettledSeenForTests();
   });
 
-  it("renders compact tile badges properly (Public only on public home, combined comments, no version/time line, dimmed settled)", () => {
+  it("renders compact tile badges properly (type chip, author · place meta line, public said once, combined comments, no version/time, dimmed settled)", () => {
     const publicCard: ArtifactCard = {
       ...card("pub-tile", IDLE, SETTLED),
       title: "Public Launch Spec",
@@ -372,7 +372,11 @@ describe("Artifacts home compact tile, thumbnail list, For you, and settled stri
     assert.equal(pubTile.dataset.dimmed, "");
     assert.ok(pubTile.className.includes("grayscale"));
     assert.ok(pubTile.className.includes("opacity-dimmed"));
-    assert.ok(within(pubTile).getByTestId("artifacts-public-badge"));
+    // Public is where it lives: said once, by the meta line's place (#proj-mobile:#440), no corner pill.
+    assert.ok(within(pubTile).queryByTestId("artifacts-public-badge") === null);
+    assert.equal(within(within(pubTile).getByTestId("artifacts-tile-meta")).getByTestId("artifact-meta-location").textContent, "Anyone with the link");
+    assert.ok(within(within(pubTile).getByTestId("artifacts-tile-meta")).queryByTestId("artifact-meta-time") === null, "a tile's date group says when");
+    assert.ok(within(pubTile).getByTestId("artifact-card-type"), "the type chip before the title");
     assert.ok(within(pubTile).getByTestId("artifact-settled-tag"));
     assert.ok(within(pubTile).getByTestId("artifact-card-mentioned"));
     assert.equal(within(pubTile).getByTestId("artifacts-comment-count").textContent, "4 · 2 new");
@@ -388,10 +392,14 @@ describe("Artifacts home compact tile, thumbnail list, For you, and settled stri
     );
     const srvTile = screen.getByTestId("artifacts-dashboard-row");
     assert.ok(within(srvTile).queryByTestId("artifacts-public-badge") === null);
+    assert.match(within(srvTile).getByTestId("artifact-meta-location").textContent ?? "", /^Everyone in/);
     assert.equal(within(srvTile).getByTestId("artifacts-comment-count").textContent, "2");
+    // The type is said once, by the chip before the title: the placeholder's glyph carries no label (#proj-mobile:#440).
+    assert.equal(within(srvTile).getByTestId("artifacts-tile-placeholder").textContent, "");
+    assert.equal(within(srvTile).getAllByText("MD").length, 1);
   });
 
-  it("renders thumbnail list row with relative time, right-aligned badges, and Public only on public home", () => {
+  it("renders thumbnail list row with author · place · time, right-aligned badges, and no Public pill", () => {
     const channelCard: ArtifactCard = {
       ...card("ch-row", RECENT, SETTLED),
       title: "Channel Row",
@@ -417,7 +425,10 @@ describe("Artifacts home compact tile, thumbnail list, For you, and settled stri
     assert.ok(chRow.className.includes("list-cell"));
     assert.ok(!chRow.className.includes("border-b"));
     assert.ok(chRow.className.includes("grayscale"));
-    assert.ok(within(chRow).getByTestId("artifacts-list-time"));
+    const chMeta = within(chRow).getByTestId("artifacts-list-meta");
+    assert.equal(within(chMeta).getByTestId("artifact-meta-location").textContent, "proj-workspace");
+    assert.ok(within(chMeta).getByTestId("artifact-meta-time"));
+    assert.ok(within(chMeta).queryByTestId("artifact-card-version") === null, "the home page lists the latest: no version");
     assert.ok(within(chRow).getByTestId("artifact-card-new-version"));
     assert.ok(within(chRow).getByTestId("artifact-settled-tag"));
     assert.equal(within(chRow).getByTestId("artifacts-comment-count").textContent, "5");
@@ -432,8 +443,15 @@ describe("Artifacts home compact tile, thumbnail list, For you, and settled stri
       </TestIntlProvider>,
     );
     const pubRow = screen.getByTestId("artifacts-dashboard-row");
-    assert.ok(within(pubRow).getByTestId("artifacts-public-badge"));
+    assert.ok(within(pubRow).queryByTestId("artifacts-public-badge") === null);
+    assert.equal(within(pubRow).getByTestId("artifact-meta-location").textContent, "Anyone with the link");
     assert.equal(within(pubRow).getByTestId("artifacts-comment-count").textContent, "3 · 1 new");
+    assert.equal(within(pubRow).getByTestId("artifacts-row-placeholder").textContent, "", "the type chip says the type; the glyph carries no label");
+    assert.equal(within(pubRow).getAllByText("MD").length, 1);
+    // A list row says its title on one line (a card or a tile may take two): one clamp, not two racing.
+    const rowTitle = within(pubRow).getByTestId("artifacts-list-title");
+    assert.ok(rowTitle.className.split(/\s+/).includes("line-clamp-1"));
+    assert.ok(!rowTitle.className.split(/\s+/).includes("line-clamp-2"));
   });
 
   it("renders desktop toolbar controls without an inline heading, collapsible For you without helper copy or bordered box, and interactive settled strip", () => {

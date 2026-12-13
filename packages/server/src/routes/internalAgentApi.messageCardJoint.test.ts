@@ -644,7 +644,7 @@ test("a card sent in an ordinary channel, then the channel converted to joint: i
   const messageId = sent.body.messageId as string;
   assert.equal((await updateCard(app.baseUrl, key, messageId, { card: buildCard("Testing") })).status, 200, "before the conversion");
 
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: room.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: room.id, createdByUserId: owner.id, mode: "fenced" });
   await runChannelConversionJob(job.id);
   const [converted] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, room.id));
   assert.equal(converted!.type, "joint", "the channel is now the host's projection");
@@ -685,7 +685,7 @@ test("its channel converted to joint between the route's checks and the write: n
   vi.spyOn(planService, "isChannelReadOnlyByQuota").mockImplementation(async () => {
     if (!converted) {
       converted = true;
-      const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: room.id, createdByUserId: owner.id });
+      const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: room.id, createdByUserId: owner.id, mode: "fenced" });
       await runChannelConversionJob(job.id);
     }
     return false;

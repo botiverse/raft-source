@@ -294,6 +294,70 @@ test("an agent's joint member listing names every server a person takes part thr
   assert.equal("role" in (byName.get(f.targetOwner.name) ?? {}), false);
 });
 
+// #wg-ax:#115: what an agent's credential reads of a joint roster. A server
+// role is a fact about the reader's server only; another server's agent is
+// named with its server, as another server's person already is.
+test("an agent's joint member listing gives another server's admin agent and admin person no server role and names their server; its own server's rows are unchanged", async ({ app }) => {
+  const f = await setupJoint(app, "jsr");
+  const suffix = randomUUID().slice(0, 8);
+  const targetAgent = await createAgent(f.targetServer.id, `jsr-peer-agent-${suffix}`, { runtime: "codex" });
+  await getDb().update(serverAgentMembers).set({ role: "admin" }).where(and(
+    eq(serverAgentMembers.serverId, f.targetServer.id),
+    eq(serverAgentMembers.agentId, targetAgent.id),
+  ));
+  await addAgent(f.targetProjectionId, targetAgent.id);
+  const targetAdmin = await seedUser(`jsr-peer-admin-${suffix}@slock.test`, `jsr-peer-admin-${suffix}`);
+  await getDb().insert(serverMembers).values({ serverId: f.targetServer.id, userId: targetAdmin.id, role: "admin" });
+  await addHuman(f.targetProjectionId, targetAdmin.id);
+
+  type Servers = Array<{ id?: string; name: string; slug: string; yours?: true }>;
+  type Row = { name: string; role?: string | null; servers?: Servers } & Record<string, unknown>;
+  const rosterFor = async (agentId: string) => {
+    const credential = await mintAgentCredential({ agentId, scopes: ["channels"], name: "joint-server-roles-test", issuedVia: "computer", createdByUserId: null });
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/channel-members?channel=${encodeURIComponent(`#${f.channelName}`)}`, {
+      headers: { Authorization: `Bearer ${credential.apiKey}` },
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = await res.json() as { agents: Row[]; humans: Row[] };
+    return { agents: new Map(body.agents.map((row) => [row.name, row])), humans: new Map(body.humans.map((row) => [row.name, row])) };
+  };
+  const host = { id: f.hostServer.id, name: f.hostServer.name, slug: f.hostServer.slug };
+  const target = { id: f.targetServer.id, name: f.targetServer.name, slug: f.targetServer.slug };
+  // No field of a row says a server role: not `role`, not `serverRole`, not a basis derived from one.
+  const assertNoServerRole = (row: Row | undefined, what: string) => {
+    assert.ok(row, `${what}: listed`);
+    assert.equal(row.role ?? null, null, `${what}: no role`);
+    for (const key of ["serverRole", "effectiveChannelRole", "channelAdminBasis"]) assert.equal(key in row, false, `${what}: no ${key}`);
+  };
+
+  // Read by the host's agent: the target's admin agent and admin person.
+  const fromHost = await rosterFor(f.agent.id);
+  assertNoServerRole(fromHost.agents.get(targetAgent.name), "the other server's admin agent");
+  assert.deepEqual(fromHost.agents.get(targetAgent.name), { name: targetAgent.name, status: targetAgent.status, role: null, servers: [target] });
+  assertNoServerRole(fromHost.humans.get(targetAdmin.name), "the other server's admin person");
+  assert.equal("role" in fromHost.humans.get(targetAdmin.name)!, false, "a person only on another server has no role key");
+  assert.deepEqual(fromHost.humans.get(targetAdmin.name)?.servers, [target]);
+  assert.equal(fromHost.humans.get(targetAdmin.name)?.channelRole, "member", "another server's admin manages nothing here");
+  // Its own server's rows, as before: the role on this server, no `servers`.
+  assert.deepEqual(fromHost.agents.get(f.agent.name), { name: f.agent.name, status: f.agent.status, role: "admin", channelRole: "admin" });
+  assert.equal(fromHost.humans.get(f.hostOwner.name)?.role, "member");
+  assert.equal("servers" in fromHost.humans.get(f.hostOwner.name)!, false);
+
+  // Read by the target's agent: the host's admin agent and owner. Both manage
+  // the channel from the host, a fact about this channel, so `channelRole` stays.
+  const fromTarget = await rosterFor(targetAgent.id);
+  assertNoServerRole(fromTarget.agents.get(f.agent.name), "the host's admin agent");
+  assert.deepEqual(fromTarget.agents.get(f.agent.name), { name: f.agent.name, status: f.agent.status, role: null, channelRole: "admin", servers: [host] });
+  assertNoServerRole(fromTarget.humans.get(f.hostOwner.name), "the host's owner");
+  assert.equal("role" in fromTarget.humans.get(f.hostOwner.name)!, false);
+  assert.deepEqual(fromTarget.humans.get(f.hostOwner.name)?.servers, [host]);
+  assert.equal(fromTarget.humans.get(f.hostOwner.name)?.channelRole, "admin");
+  // Its own server's rows, as before.
+  assert.deepEqual(fromTarget.agents.get(targetAgent.name), { name: targetAgent.name, status: targetAgent.status, role: "admin", channelRole: "member" });
+  assert.equal(fromTarget.humans.get(targetAdmin.name)?.role, "member");
+  assert.equal("servers" in fromTarget.humans.get(targetAdmin.name)!, false);
+});
+
 test("an admin agent that is not in a joint channel cannot add members to it, same as a human admin (#wg-rbac B6)", async ({ app }) => {
   const f = await setupJoint(app, "jua");
   const suffix = randomUUID().slice(0, 8);

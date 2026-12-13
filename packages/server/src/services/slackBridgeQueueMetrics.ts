@@ -1,4 +1,4 @@
-import { and, count, eq, gt, inArray, min } from "drizzle-orm";
+import { and, isNull, count, eq, gt, inArray, min } from "drizzle-orm";
 
 import type { DatabaseExecutor } from "../db/index";
 import { externalAppInstalls, externalChannelBindings, externalInboundEvents, slackVerifiedIngressEvents } from "../db/schema";
@@ -110,6 +110,7 @@ export async function sampleSlackBridgeQueues(
     events: count(),
   }).from(externalInboundEvents).where(and(
     inArray(externalInboundEvents.status, [...INBOUND_FAILED_STATUSES]),
+    isNull(externalInboundEvents.excludedReactionOrigin),
     gt(externalInboundEvents.receivedAt, new Date(nowMs - DAY_MS)),
     eq(externalInboundEvents.appRegistrationId, input.registrationId),
   )).groupBy(externalInboundEvents.status);
@@ -124,6 +125,7 @@ export async function sampleSlackBridgeQueues(
     eq(slackVerifiedIngressEvents.appRegistrationId, input.registrationId),
     eq(slackVerifiedIngressEvents.state, "materialized"),
     inArray(externalInboundEvents.status, [...INBOUND_FAILED_STATUSES]),
+    isNull(externalInboundEvents.excludedReactionOrigin),
   ));
 
   const [held] = await executor.select({ events: count(), oldestFailureAt: min(slackVerifiedIngressEvents.firstParseFailureAt) })

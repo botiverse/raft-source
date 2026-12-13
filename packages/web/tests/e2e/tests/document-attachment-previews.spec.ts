@@ -655,7 +655,7 @@ test("text preview comments sit in the margin beside the selected line", async (
   await expect(page.getByText("Plain text preview")).toBeVisible();
 });
 
-test("paused video preview lets comments attach a timestamp explicitly", async ({ page, request }) => {
+test("typing a video comment takes the time at the first keystroke", async ({ page, request }) => {
   const seedState = await waitForSeedState();
   const login = await loginViaApi(request, seedState);
   await dismissOwnerOnboarding(request, seedState, login.accessToken);
@@ -708,21 +708,20 @@ test("paused video preview lets comments attach a timestamp explicitly", async (
   });
 
   await page.locator('[data-message-affordance="attachment-preview-mode"]').click();
-  const addTimestamp = page.locator('[data-message-affordance="video-comment-add-timestamp"]');
-  await expect(addTimestamp).toContainText("Add timestamp 0:01");
-
-  await addTimestamp.click();
-  await expect(page.locator('[data-message-affordance="attachment-comment-pending-anchor"]').first()).toContainText("0:01");
-  await expect(addTimestamp).toHaveCount(0);
+  const pendingAnchor = page.locator('[data-message-affordance="attachment-comment-pending-anchor"]');
+  await expect(pendingAnchor).toHaveCount(0);
 
   const commentText = `timestamp anchored reply ${suffix}`;
   const visibleComposer = page.locator('[data-message-affordance="attachment-comment-composer"]:visible').first();
-  await visibleComposer.getByPlaceholder(`Comment on ${filename}…`).fill(commentText);
+  const field = visibleComposer.getByPlaceholder(`Comment on ${filename}…`);
+  await field.click();
+  await field.pressSequentially(commentText);
+  await expect(pendingAnchor.first()).toContainText("0:01.2");
   await visibleComposer.getByRole("button", { name: "Send" }).click();
 
   const commentRow = page.locator("li").filter({ hasText: commentText }).first();
   await expect(commentRow).toBeVisible();
-  await expect(commentRow.locator('[data-message-affordance="attachment-comment-anchor"]')).toContainText("0:01");
+  await expect(commentRow.locator('[data-message-affordance="attachment-comment-anchor"]')).toContainText("0:01.2");
   await expect(commentRow.locator('[data-message-affordance="attachment-comment-anchor"]')).not.toContainText(filename);
 });
 

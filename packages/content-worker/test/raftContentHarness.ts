@@ -33,6 +33,10 @@ export type StubRaft = {
   url: string;
   /** What Raft's authorize answers next (default: allow). */
   authorize: Authorize;
+  /** Optional hook awaited before answering `/internal/artifacts-content/authorize` (for concurrency tests). */
+  onAuthorize?: () => Promise<void> | void;
+  /** Optional hook awaited before answering `/internal/artifacts-content/versions/:version` (for concurrency tests). */
+  onManifest?: () => Promise<void> | void;
   /** Every authorize body Raft got, with whether its token was the Worker's. */
   authorizeCalls: { body: any; token: boolean; userAgent: string | undefined }[];
   manifestCalls: string[];
@@ -99,11 +103,18 @@ async function startStubRaft(manifests: Map<string, Manifest>): Promise<StubRaft
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
         stub.authorizeCalls.push({ body: JSON.parse(body || "null"), token, userAgent: req.headers["user-agent"] });
-        const answer = stub.authorize;
-        if (!token) return json(401, { error: "bad token" });
-        if (answer === "timeout") return; // never answers
-        if (answer === "error") return req.socket.destroy();
-        json(answer.status, answer.body);
+        const finish = () => {
+          const answer = stub.authorize;
+          if (!token) return json(401, { error: "bad token" });
+          if (answer === "timeout") return; // never answers
+          if (answer === "error") return req.socket.destroy();
+          json(answer.status, answer.body);
+        };
+        if (stub.onAuthorize) {
+          void Promise.resolve(stub.onAuthorize()).then(finish);
+          return;
+        }
+        finish();
       });
       return;
     }
@@ -118,11 +129,18 @@ async function startStubRaft(manifests: Map<string, Manifest>): Promise<StubRaft
     const version = /^\/internal\/artifacts-content\/versions\/([^/]+)$/.exec(url.pathname)?.[1];
     if (req.method === "GET" && version !== undefined) {
       stub.manifestCalls.push(decodeURIComponent(version));
-      if (!token) return json(401, { error: "bad token" });
-      if (stub.manifestStatus) return json(stub.manifestStatus, { error: "set by the test" });
-      const manifest = manifests.get(decodeURIComponent(version));
-      if (!manifest || manifest.artifact !== url.searchParams.get("artifact")) return json(404, { error: "not found" });
-      return json(200, stub.manifestRewrite ? stub.manifestRewrite(structuredClone(manifest)) : manifest);
+      const finish = () => {
+        if (!token) return json(401, { error: "bad token" });
+        if (stub.manifestStatus) return json(stub.manifestStatus, { error: "set by the test" });
+        const manifest = manifests.get(decodeURIComponent(version));
+        if (!manifest || manifest.artifact !== url.searchParams.get("artifact")) return json(404, { error: "not found" });
+        return json(200, stub.manifestRewrite ? stub.manifestRewrite(structuredClone(manifest)) : manifest);
+      };
+      if (stub.onManifest) {
+        void Promise.resolve(stub.onManifest()).then(finish);
+        return;
+      }
+      return finish();
     }
     res.writeHead(404).end();
   });

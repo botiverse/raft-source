@@ -46,6 +46,7 @@ export function runtimeUpgradeCopy(state: RuntimeUpgradeState): RuntimeUpgradeCo
         : { id: "machine.runtimeUpgrade.current", tone: "success" };
     case "unchanged": return { id: "machine.runtimeUpgrade.unchanged", tone: "warning" };
     case "failed": return { id: "machine.runtimeUpgrade.failed", tone: "warning" };
+    case "broken": return { id: "machine.runtimeUpgrade.broken", tone: "warning" };
     case "unsupported":
       return { id: result.reason === "requires_terminal" ? "machine.runtimeUpgrade.requiresTerminal" : "machine.runtimeUpgrade.unsupportedInstallation", tone: "warning" };
     case "not_installed": return { id: "machine.runtimeAuth.error.notInstalled", tone: "warning" };

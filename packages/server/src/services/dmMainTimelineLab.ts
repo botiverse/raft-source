@@ -13,7 +13,7 @@
 // messages: a question card's answer is a system reply in the card's thread,
 // so the agent's follow-up there goes to the main timeline too, on purpose,
 // Tenny). Task conversations and the web's own posting are not touched here.
-import { DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY, raftHoldsLineBreak } from "@botiverse/raft-shared";
 import { and, eq, isNull } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { channelAgents, channelHumans, channels, messages } from "../db/schema";
@@ -31,7 +31,8 @@ export function dmMainTimelineRefusal(dmRef: string): DmTargetResolutionError {
   return new DmTargetResolutionError(
     "DM_MAIN_TIMELINE_ONLY",
     "This DM is answered on its main timeline: a new thread can't be started here.",
-    `Send it to the main timeline instead: raft message send --target ${dmRef}. If more than one thing is being discussed, start it with a ">" line quoting the message you answer.`,
+    // The shared rule for a target with a line break: the command that would be built from it is left out.
+    `Send it to the main timeline instead${raftHoldsLineBreak(dmRef) ? "" : `: raft message send --target ${dmRef}`}. If more than one thing is being discussed, start it with a ">" line quoting the message you answer.`,
   );
 }
 

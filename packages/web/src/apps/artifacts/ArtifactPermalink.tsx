@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import type { ArtifactPublicView, ArtifactViewerData, ArtifactWebOpen } from "@botiverse/raft-shared";
 import { ArrowLeft } from "lucide-react";
@@ -97,6 +97,8 @@ export interface ArtifactPermalinkProps {
   onSwitchAccount?: () => void;
   /** Back to the in-app page before this one (the "can't open" page's Back, the Artifact page's and the public view's Back); none when there is no such page (a link opened from outside). */
   onGoBack?: () => void;
+  /** Called once the initial permalink open settles (rendered, public fallback, unavailable, or failed), for boot-timing instrumentation. */
+  onSettled?: () => void;
 }
 
 /** What the link's page says when it opens nothing: "can't open", or a failure with Retry. */
@@ -124,7 +126,7 @@ function publicViewOf(viewer: ArtifactViewerData): ArtifactPublicView {
   };
 }
 
-export default function ArtifactPermalink({ id, version, onOpen, enterServer, locateFrom, enterLocated, onGo, onShowVersion, onLeave, account = null, onSwitchAccount, onGoBack }: ArtifactPermalinkProps) {
+export default function ArtifactPermalink({ id, version, onOpen, enterServer, locateFrom, enterLocated, onGo, onShowVersion, onLeave, account = null, onSwitchAccount, onGoBack, onSettled }: ArtifactPermalinkProps) {
   const target = artifactPermalinkTarget(id, version);
   const [state, setState] = useState<Opened | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -145,14 +147,22 @@ export default function ArtifactPermalink({ id, version, onOpen, enterServer, lo
   locateFromRef.current = locateFrom;
   const enterLocatedRef = useRef(enterLocated);
   enterLocatedRef.current = enterLocated;
+  const onSettledRef = useRef(onSettled);
+  useLayoutEffect(() => { onSettledRef.current = onSettled; }, [onSettled]);
   useEffect(() => {
-    if (targetId === null) return;
+    if (targetId === null) {
+      onSettledRef.current?.();
+      return;
+    }
     // The id is all its content origin needs: the connection opens while `open` is answered.
     prefetchArtifactContentDns(targetId);
     let cancelled = false;
     const asked = { id: targetId, version: targetVersionRef.current };
     const settle = (next: Opened) => {
-      if (!cancelled) setState(next);
+      if (!cancelled) {
+        setState(next);
+        onSettledRef.current?.();
+      }
     };
     // Behind `open`'s 404 ("can't open" already shown), once: the earlier chain, for an Artifact of a joint channel
     // the reader sees from their other server. Only finding it changes the page; anything else leaves "can't open".

@@ -256,15 +256,25 @@ test("a newer reading clears an earlier check's \"timed out\": no old outcome be
   assert.equal(screen.queryByTestId("runtime-usage-refresh") === null, true, "a reading under 2 minutes old offers no button");
 });
 
-test("#triage:#681: Antigravity usage card shows the unavailable-under-terms notice, offers no Check again button, and sends no refreshes", async () => {
+test("#oar-raft:#93: Antigravity usage card runs automatic stale_or_missing refresh on open and supports manual Check", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(NOW);
   const reasons: string[] = [];
+  const agyFresh: RuntimeAccountUsageSnapshot = {
+    ...snapshotAt(NOW),
+    provider: "antigravity",
+  };
+  let current: RuntimeAccountUsageReadResult = { state: "missing", snapshot: null };
   const usageClient = new RuntimeAccountUsageClient(
-    async () => ({ state: "unsupported", snapshot: null }),
+    async () => current,
     async (_url, body) => {
-      reasons.push((body as { reason: string }).reason);
-      return { accepted: false, state: "unsupported" };
+      const reason = (body as { reason: string }).reason;
+      reasons.push(reason);
+      if (reason === "stale_or_missing") {
+        return { accepted: true, state: "requested" };
+      }
+      current = { state: "fresh", snapshot: agyFresh };
+      return { accepted: true, state: "fresh", snapshot: agyFresh };
     },
   );
   render(
@@ -273,16 +283,13 @@ test("#triage:#681: Antigravity usage card shows the unavailable-under-terms not
     </TestIntlProvider>,
   );
 
-  await waitFor(() => assert.equal(screen.getByTestId("runtime-usage-unavailable-terms").textContent, "Usage lookup is currently unavailable under Antigravity's terms."));
-  assert.equal(screen.queryByTestId("runtime-usage-refresh") === null, true, "no manual refresh button for Antigravity");
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
-  assert.deepEqual(reasons, [], "opening Antigravity card sends no refresh");
+  await waitFor(() => assert.deepEqual(reasons, ["stale_or_missing"]));
+  assert.equal(screen.queryByTestId("runtime-usage-unavailable-terms") === null, true, "terms notice is gone");
 
-  vi.setSystemTime(NOW + 61_000);
-  await act(async () => {
-    document.dispatchEvent(new window.Event("visibilitychange"));
-    await Promise.resolve();
-  });
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
-  assert.deepEqual(reasons, [], "returning to tab on Antigravity card sends no refresh");
+  // Advance past the 2-minute client refresh window and trigger a manual Check.
+  vi.setSystemTime(NOW + 121_000);
+  await waitFor(() => assert.equal(screen.queryByTestId("runtime-usage-refresh") !== null, true));
+  fireEvent.click(screen.getByTestId("runtime-usage-refresh"));
+  await waitFor(() => assert.deepEqual(reasons, ["stale_or_missing", "manual"]));
+  await waitFor(() => assert.match(screen.getByTestId("runtime-account-plan").textContent ?? "", /pro/i));
 });

@@ -2,6 +2,7 @@ import type { DesktopWebPreviewRaftSignInRequest } from "@botiverse/raft-shared"
 
 import { lookUpClientOnServers } from "../login-with-raft/clientLookups";
 import { isVisibleOAuthScope } from "../../lib/oauthScopePresentation";
+import { returnOriginLabel } from "../login-with-raft/returnOrigin";
 import type { SignInLookup } from "./desktopBrowserSignInSkip";
 
 /**
@@ -18,8 +19,11 @@ export interface DesktopBrowserSignInRequest {
   requestId: string;
   /** The setup address's query as Raft's server wrote it: what the consent reads. */
   setupSearch: string;
-  /** The host the answer will be sent to (ASCII, as the address bar would show it), with its port if it names one. */
-  returnHost: string;
+  /**
+   * Where the answer will be sent, as the consent shows it (returnOrigin.ts): the host (ASCII, as the address bar
+   * would show it) with its port if it names one, after `http://` when it isn't https.
+   */
+  returnOrigin: string;
   /** The App asked for, the return address the request names (as the server wrote it) and its scopes: what the App is looked up with. */
   clientId: string;
   returnUrl: string;
@@ -48,22 +52,20 @@ export function desktopBrowserSignInRequest(value: DesktopWebPreviewRaftSignInRe
   } catch {
     return null;
   }
-  if ((returnUrl.protocol !== "https:" && returnUrl.protocol !== "http:") || !returnUrl.host) return null;
-  return { requestId: value.requestId, setupSearch: value.setupSearch, returnHost: returnUrl.host, clientId, returnUrl: returnTo, scope: scopes.join(" ") };
+  const returnOrigin = returnOriginLabel(returnUrl);
+  if (!returnOrigin) return null;
+  return { requestId: value.requestId, setupSearch: value.setupSearch, returnOrigin, clientId, returnUrl: returnTo, scope: scopes.join(" ") };
 }
 
 /**
- * Whether the request names the App's own return address: the one the App is
- * registered with, as some Server's lookup gives it, character for character
- * (the server compares them the same way when it issues the code). A page
- * anywhere can ask with any App's `client_id` and a return address of its
- * own; the shell only knows the page is on that address's site. Such a
+ * Whether the request names one of the App's own return addresses
+ * (registeredReturnAddress.ts, canonical forms as the server compares them).
+ * A page anywhere can ask with any App's `client_id` and a return address of
+ * its own; the shell only knows the page is on that address's site. Such a
  * request is never shown: the sheet would put the App's name and icon over a
  * sign-in that is not the App's.
  */
-export function isRegisteredReturnAddress(returnUrl: string, registered: readonly unknown[]): boolean {
-  return returnUrl.length > 0 && registered.some((address) => address === returnUrl);
-}
+export { isRegisteredReturnAddress } from "../login-with-raft/registeredReturnAddress";
 
 /**
  * The App as each of these Servers' lookup answers it for this person
@@ -104,7 +106,7 @@ export async function lookUpSignInAppFirst(
   return serverIds.flatMap((serverId) => all.filter((lookup) => lookup.serverId === serverId));
 }
 
-/** The return addresses those lookups give: what the request must name to be shown. */
+/** The return addresses those lookups give (each App's every return URL): what the request must name to be shown. */
 export function registeredReturnAddresses(lookups: readonly SignInLookup[]): unknown[] {
-  return lookups.map((lookup) => lookup.client.returnUrl).filter((address) => typeof address === "string");
+  return lookups.flatMap((lookup) => lookup.client.returnUrls ?? [lookup.client.returnUrl]).filter((address) => typeof address === "string");
 }

@@ -32,19 +32,19 @@ const EXPECTED: Record<StoredActionCardActionType, ActionCardSecondFactorRule["s
   "integration:recover_app_owner": "approver",
   "agent:approve_call": "approver",
   "integration:register_app": "step_up",
+  "agent:create_external": "step_up",
   "integration:update_app_registration": "none",
   "integration:connect_mcp": "none",
   "channel:create": "none",
   "agent:create": "none",
   "agent:migrate": "none",
+  "agent:migrate_batch": "none",
   "channel:add_member": "none",
   "channel:invite_external": "none",
   "feedback:submit": "none",
   "plan:upgrade": "none",
   "seats:add": "none",
   "question:ask": "none",
-  // Confirm runs the owner's own route on their own session, with that route's own step-ups.
-  "assistant:owner_action": "none",
   // RFC 085: the same, the person's own route through its own middleware; its list never holds a security-sensitive route.
   "request:prepare": "none",
 };
@@ -56,6 +56,7 @@ const GRANTS_ACCESS: readonly StoredActionCardActionType[] = [
   "integration:recover_app_owner",
   "integration:register_app",
   "agent:approve_call",
+  "agent:create_external",
 ];
 
 /** Kinds without a declaration, and declarations for no kind. */
@@ -74,10 +75,14 @@ function checkDeclarations(kinds: readonly string[], declared: Record<string, Ac
   };
 }
 
-/** The kinds the stored-card schema accepts, read from its discriminated union. */
+/**
+ * The kinds the stored-card schema accepts, read from its discriminated union. An option may be a pipe from its type
+ * alone (request:prepare: one operation or a plan, shared preparedRequestStoredActionSchema): its kind is its input's.
+ */
 function schemaKinds(): string[] {
-  const options = (storedActionCardActionSchema as unknown as { options: Array<{ shape: { type: { value: string } } }> }).options;
-  return options.map((option) => option.shape.type.value).sort();
+  type Keyed = { shape: { type: { value: string } } };
+  const options = (storedActionCardActionSchema as unknown as { options: Array<Keyed | { in: Keyed }> }).options;
+  return options.map((option) => ("shape" in option ? option : option.in).shape.type.value).sort();
 }
 
 test("every registered kind declares its second step, with a written reason; nothing else is declared", () => {

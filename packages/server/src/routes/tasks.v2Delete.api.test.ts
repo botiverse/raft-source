@@ -288,6 +288,8 @@ test("deleting a pre-v2 task keeps the staging behavior: the 🗑 deleted line i
     return rows[0] ?? null;
   });
   assert.match(line.content, new RegExp(`^🗑 .+ deleted #${task!.taskNumber} "old style"$`));
+  // Message format slice 2 (P9): the stored span names the title in that string, and nothing else.
+  assert.deepEqual(line.systemParts?.map((part) => [part.key, line.content.slice(part.start, part.end)]), [["title", "old style"]]);
   assert.equal((await getDb().select().from(messages).where(inArray(messages.id, [host!.id]))).length, 1, "the host message stays");
 });
 

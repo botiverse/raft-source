@@ -29,9 +29,12 @@ export interface TurnTokenAccumulator {
    * #proj-runtime:#54: the context the turn's last model request carried
    * (input + cache read + cache write of that one request). The counts above
    * are summed over every request, so they can't size the context for a
-   * threshold; this can. Claude and Codex report it.
+   * threshold; this can. Claude and Codex report it, and an OAR runtime's
+   * `usage.context` (noteTurnContext).
    */
   lastRequestContextTokens?: number;
+  /** The context window that context fills, when the runtime says (an OAR runtime's `usage.context`). */
+  contextWindow?: number;
   /**
    * #runtime-watch:#1: what the turn's provider calls put on the wire, summed,
    * and how many calls (`provider_request` telemetry; Pi on
@@ -85,7 +88,7 @@ function addCounts(into: TurnTokenCounts, next: TurnTokenCounts): void {
  */
 export const TURN_TOKEN_USAGE_SOURCE_RUNTIMES = {
   claude_result_usage: ["claude"],
-  pi_message_end_usage: ["pi", "pi-sdk", "builtin"],
+  pi_message_end_usage: ["pi-sdk", "builtin"],
   kimi_turn_step_completed_usage: ["kimi-sdk"],
   codex_thread_token_usage_updated: ["codex"],
 } as const satisfies Record<string, readonly string[]>;
@@ -164,6 +167,20 @@ export function noteTurnSessionTokenTotals(acc: TurnTokenAccumulator, before: Tu
   acc.sessionLatest = { ...latest };
 }
 
+/**
+ * An OAR runtime's context reading (`usage.context`): what its context holds
+ * now and the window it fills; the turn ends with the latest. A reading
+ * without a positive token count says nothing (unknown right after a
+ * compaction; some runtimes report 0), as in the session summary
+ * (oarSessionSummary.ts).
+ */
+export function noteTurnContext(acc: TurnTokenAccumulator, context: { readonly tokens: number | null; readonly contextWindow: number | null }): void {
+  if (typeof context.tokens !== "number" || !(context.tokens > 0)) return;
+  acc.lastRequestContextTokens = context.tokens;
+  if (typeof context.contextWindow === "number" && context.contextWindow > 0) acc.contextWindow = context.contextWindow;
+  else delete acc.contextWindow;
+}
+
 export function turnTokenCounts(acc: TurnTokenAccumulator): TurnTokenCounts {
   const result: TurnTokenCounts = { ...acc.added };
   if (acc.sessionBase && acc.sessionLatest) {
@@ -197,8 +214,8 @@ export function turnTokenTraceAttrs(acc: TurnTokenAccumulator): Record<string, n
 /**
  * A turn's counts as its Activity summary carries them
  * (ActivityTurnSummary.tokens): the four counts this accumulator knows, the
- * context the last request carried, and the model. A count the runtime did
- * not report stays absent.
+ * context the last request carried and the window it fills, and the model. A
+ * count the runtime did not report stays absent.
  */
 export function activityTurnTokensFrom(acc: TurnTokenAccumulator, model: string | undefined): ActivityTurnTokens {
   const counts = turnTokenCounts(acc);
@@ -208,6 +225,7 @@ export function activityTurnTokensFrom(acc: TurnTokenAccumulator, model: string 
     ...(counts.cacheWrite !== undefined ? { cacheWrite: counts.cacheWrite } : {}),
     ...(counts.output !== undefined ? { output: counts.output } : {}),
     ...(acc.lastRequestContextTokens !== undefined ? { contextUsed: acc.lastRequestContextTokens } : {}),
+    ...(acc.contextWindow !== undefined ? { contextWindow: acc.contextWindow } : {}),
     ...(model ? { model } : {}),
   };
 }

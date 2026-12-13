@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
-  agents, attachments, channelConversionJobs, channelConversionPhaseLedger, channels, featureFlagRules, featureFlags,
+  agents, attachments, channelConversionJobs, channelConversionPhaseLedger, channels,
   jointChannelServers, messages, serverMembers, servers as serversTable, tasks, userChannelReadCursors, users,
 } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
@@ -16,7 +16,6 @@ import {
 } from "./channelConversionService";
 import { runOnlineMoveBatch, setOnlineMoveBatchObserverForTest, ONLINE_MOVE_BATCH_INITIAL_ROWS } from "./channelConversionOnlineMover";
 import { addAgent, addHuman, createChannel, getMessageStorageChannelIdWithExecutor, getOrCreateThread } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction } from "./taskConversationService";
@@ -24,7 +23,7 @@ import { mintAgentCredential } from "./agentCredentialService";
 import { createAgent } from "./agentService";
 import { startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// channel_conversion_online_move_v1, step 4: the mover moves what is still
+// The online move, step 4: the mover moves what is still
 // in the source into canonical, newest first; a cancel moves it all back,
 // oldest first, and its final transaction restores the source. Unread (U3):
 // during the move the badge never counts high or twice and never skips an
@@ -53,10 +52,6 @@ async function seed(prefix: string, opts: { rootMessages?: number; type?: "chann
   await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, server.id));
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
   const agent = await createAgent(server.id, `Mover${randomUUID().slice(0, 6)}`, { runtime: "claude", model: "sonnet" });
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "mover",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   const channel = await createChannel(server.id, `${prefix}-room-${randomUUID().slice(0, 6)}`, "move me", opts.type ?? "channel");
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);

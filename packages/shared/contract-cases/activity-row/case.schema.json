@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raft.build/contract-cases/activity-row/case.schema.json",
   "title": "Activity row contract case",
-  "description": "One Activity row rule web, the app and the server must agree on: the per-row position rule (a served row plus live messages, answers and reads, and whether the row is re-read) the unread predicate (does a live message count for this viewer), or how a sync inbox_row change applies to a held row. See README.md in this directory.",
+  "description": "One Activity row rule web, the app and the server must agree on: the per-row position rule (a served row plus live messages, answers and reads, and whether the row is re-read) the unread predicate (does a live message count for this viewer), how a sync inbox_row change applies to a held row, how the read-state ledger folds into the row's read seq, what an answer that leaves the row out does to it, or what an inbox_row.v2 pull or first-window snapshot does to the client's cursor, held rows and next request. See README.md in this directory.",
   "type": "object",
   "additionalProperties": false,
   "required": ["formatVersion", "id", "rule", "title", "status", "given", "steps"],
@@ -17,13 +17,13 @@
       "pattern": "^[a-z][a-z0-9_]*$"
     },
     "rule": {
-      "description": "position: the per-row position rule (given.row, steps, expect.row/reread). predicate: the unread predicate (given.viewer/scope/message, no steps, expect.verdict). sync_inbox_row: GET /api/sync/changes inbox_row changes on a held row (given.row; an upsert is an `answer` step, a delete a `syncDelete` step; expect.row/reread/removed).",
-      "enum": ["position", "predicate", "sync_inbox_row"]
+      "description": "position: the per-row position rule (given.row, steps, expect.row/reread). predicate: the unread predicate (given.viewer/scope/message, no steps, expect.verdict). sync_inbox_row: GET /api/sync/changes inbox_row changes on a held row (given.row; an upsert is an `answer` step, a delete a `syncDelete` step; expect.row/reread/removed). read_state_fold: each accepted read-state version (`readState`, `readStateGone`) folded into the row's read seq and ceiling (given.row, steps, checkpoints[].events, expect.row; no reread). left_out: an answer that leaves the row out (a `leftOut` step), after live messages may have moved it forward (given.row, steps, expect.row/reread/removed). sync_inbox_pull: inbox_row.v2 answers (`pull`, `snapshot`, `snapshotFailed` steps) on the client's cursor, rows and next request (given.session, expect.session).",
+      "enum": ["position", "predicate", "sync_inbox_row", "read_state_fold", "left_out", "sync_inbox_pull"]
     },
     "title": { "type": "string", "minLength": 1 },
     "why": { "description": "Why the rule is what it is, in a sentence or two.", "type": "string" },
     "status": {
-      "description": "`agreed`: `expect` is the rule. `pending-product-decision`: the sides differ and nobody has chosen yet; `decision.candidates` records each candidate and loaders skip-and-report the case.",
+      "description": "`agreed`: `expect` is the rule. `pending-product-decision`: not agreed between the sides (a product question, or two clients that behave differently and nobody has chosen yet); `decision.candidates` records each candidate and who behaves like it today. Loaders do not count it as passed for the rule; each side checks that its own candidate is still what it does.",
       "enum": ["agreed", "pending-product-decision"]
     },
     "sources": {
@@ -74,9 +74,9 @@
       "if": { "properties": { "rule": { "const": "position" } } },
       "then": {
         "properties": {
-          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false } },
-          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "not": { "const": "syncDelete" } } } } },
-          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "removed": false } } },
+          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false, "session": false } },
+          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "not": { "enum": ["syncDelete", "readState", "readStateGone", "leftOut", "pull", "snapshot", "snapshotFailed"] } } } } },
+          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "removed": false, "events": false, "session": false } } },
           "expect": { "$ref": "#/$defs/positionExpectation" }
         }
       }
@@ -85,8 +85,38 @@
       "if": { "properties": { "rule": { "const": "sync_inbox_row" } } },
       "then": {
         "properties": {
-          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false } },
+          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false, "session": false } },
+          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "not": { "enum": ["readState", "readStateGone", "leftOut", "pull", "snapshot", "snapshotFailed"] } } } } },
+          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "events": false, "session": false } } },
           "expect": { "$ref": "#/$defs/syncExpectation" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "rule": { "const": "left_out" } } },
+      "then": {
+        "properties": {
+          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false, "session": false } },
+          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "not": { "enum": ["syncDelete", "readState", "readStateGone", "pull", "snapshot", "snapshotFailed"] } } } } },
+          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "events": false, "session": false } } },
+          "expect": { "$ref": "#/$defs/syncExpectation" }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "rule": { "const": "read_state_fold" } } },
+      "then": {
+        "properties": {
+          "given": { "type": "object", "required": ["row"], "properties": { "row": true, "viewer": false, "scope": false, "message": false, "session": false } },
+          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "not": { "enum": ["syncDelete", "leftOut", "pull", "snapshot", "snapshotFailed"] } } } } },
+          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "removed": false, "reread": false, "session": false } } },
+          "expect": { "$ref": "#/$defs/foldExpectation" },
+          "decision": {
+            "type": "object",
+            "properties": {
+              "candidates": { "type": "array", "items": { "type": "object", "properties": { "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "removed": false, "reread": false } } }, "expect": { "$ref": "#/$defs/foldExpectation" } } } }
+            }
+          }
         }
       }
     },
@@ -94,7 +124,7 @@
       "if": { "properties": { "rule": { "const": "predicate" } } },
       "then": {
         "properties": {
-          "given": { "type": "object", "required": ["viewer", "scope", "message"], "properties": { "row": false, "viewer": true, "scope": true, "message": true } },
+          "given": { "type": "object", "required": ["viewer", "scope", "message"], "properties": { "row": false, "viewer": true, "scope": true, "message": true, "session": false } },
           "steps": { "type": "array", "maxItems": 0 },
           "checkpoints": false,
           "expect": { "$ref": "#/$defs/predicateExpectation" },
@@ -106,12 +136,124 @@
           }
         }
       }
+    },
+    {
+      "if": { "properties": { "rule": { "const": "sync_inbox_pull" } } },
+      "then": {
+        "properties": {
+          "given": { "type": "object", "required": ["session"], "properties": { "row": false, "viewer": false, "scope": false, "message": false, "session": true } },
+          "steps": { "type": "array", "items": { "type": "object", "properties": { "act": { "enum": ["pull", "snapshot", "snapshotFailed"] } } } },
+          "checkpoints": { "type": "array", "items": { "type": "object", "properties": { "row": false, "reread": false, "removed": false, "events": false } } },
+          "expect": { "$ref": "#/$defs/pullExpectation" }
+        }
+      }
     }
   ],
   "$defs": {
     "stringList": { "type": "array", "items": { "type": "string", "minLength": 1 } },
     "side": { "enum": ["web", "app", "server"] },
     "seq": { "description": "A message seq (messages.seq, a 64-bit bigserial) as a canonical decimal string, as the server sends latestActivitySeq. Loaders compare seqs exactly (BigInt / Long), never as floating-point numbers.", "type": "string", "pattern": "^(0|[1-9][0-9]*)$" },
+    "cursor": { "description": "An opaque sync cursor (GET /api/sync/changes `cursor`). Cases use short labels; loaders compare them as strings.", "type": "string", "minLength": 1 },
+    "cursorOrNull": { "anyOf": [{ "$ref": "#/$defs/cursor" }, { "type": "null" }] },
+    "time": { "description": "An ISO 8601 UTC time, as the server sends it.", "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$" },
+    "excludedKind": { "description": "Rows a v2 pull says nothing about (inboxRows.excludes): kept from list reads.", "enum": ["joint", "object"] },
+    "pullRow": {
+      "description": "sync_inbox_pull: an Activity row as the client holds it or an answer serves it. Unread inputs absent: 0 / false.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "activityAt", "position"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "kind": { "description": "Absent: a conversation row v2 pulls speak for.", "$ref": "#/$defs/excludedKind" },
+        "activityAt": { "description": "The row's latest activity time, compared with historyCutoff.", "$ref": "#/$defs/time" },
+        "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
+        "unreadCount": { "type": "integer", "minimum": 0 },
+        "hasMention": { "type": "boolean" },
+        "mentionOnly": { "type": "boolean" }
+      }
+    },
+    "pullChange": {
+      "description": "sync_inbox_pull: one inbox_row change of a pull answer.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "id", "activityAt", "position"],
+          "properties": {
+            "op": { "const": "upsert" },
+            "id": { "type": "string", "minLength": 1 },
+            "kind": { "$ref": "#/$defs/excludedKind" },
+            "activityAt": { "$ref": "#/$defs/time" },
+            "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
+            "unreadCount": { "type": "integer", "minimum": 0 },
+            "hasMention": { "type": "boolean" },
+            "mentionOnly": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["op", "id", "position", "reason"],
+          "properties": {
+            "op": { "const": "delete" },
+            "id": { "type": "string", "minLength": 1 },
+            "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
+            "reason": { "enum": ["done", "left", "not_listed"] }
+          }
+        }
+      ]
+    },
+    "inboxTotals": {
+      "description": "inbox_row.v2 totals (contract §4, SyncInboxTotals): the viewer's Activity counts for All, as the server computed them at the answer's cursor or later.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["totalCount", "totalUnreadCount", "activeUnreadCount", "groups", "objectCount", "objectUnreadCount"],
+      "properties": {
+        "totalCount": { "type": "integer", "minimum": 0 },
+        "totalUnreadCount": { "type": "integer", "minimum": 0 },
+        "activeUnreadCount": { "type": "integer", "minimum": 0 },
+        "groups": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "count", "unreadCount"],
+            "properties": { "key": { "type": "string", "minLength": 1 }, "count": { "type": "integer", "minimum": 0 }, "unreadCount": { "type": "integer", "minimum": 0 } }
+          }
+        },
+        "objectCount": { "type": "integer", "minimum": 0 },
+        "objectUnreadCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "sessionState": {
+      "description": "sync_inbox_pull: the client after the step. Only the listed keys are asserted.",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "cursor": { "description": "The cursor the client pulls from next (null: none yet).", "$ref": "#/$defs/cursorOrNull" },
+        "mode": { "description": "sync: v2 pulls drive the rows. list: the server said off; the client stopped asking the capability and keeps its list mode.", "enum": ["sync", "list"] },
+        "rows": {
+          "description": "Exactly the rows held (any order), each with what it shows; only the listed keys are asserted.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id"],
+            "properties": { "id": { "type": "string", "minLength": 1 }, "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] } }
+          }
+        },
+        "excludes": { "description": "The row kinds the last answer said nothing about: still kept from list reads.", "type": "array", "items": { "$ref": "#/$defs/excludedKind" } },
+        "totals": { "description": "The totals shown: exactly the last ones an answer carried (null: none yet).", "anyOf": [{ "$ref": "#/$defs/inboxTotals" }, { "type": "null" }] },
+        "next": {
+          "description": "What the client asks next, afterMs from now. pull: GET /api/sync/changes from `cursor`. snapshot: the inbox first window. none: nothing scheduled (the next event or the usual schedule pulls).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["request", "afterMs"],
+          "properties": { "request": { "enum": ["pull", "snapshot", "none"] }, "afterMs": { "type": "integer", "minimum": 0 }, "since": { "type": "string", "description": "snapshot only: the cursor sent as since= on the first-window read (absent: a cold start, none sent)" } }
+        }
+      }
+    },
     "knownGap": {
       "type": "object",
       "additionalProperties": false,
@@ -142,6 +284,17 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "session": {
+          "description": "sync_inbox_pull cases: the client's sync cursor (null: none yet) and the Activity rows it holds before the steps.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["cursor", "rows"],
+          "properties": {
+            "cursor": { "$ref": "#/$defs/cursorOrNull" },
+            "rows": { "type": "array", "items": { "$ref": "#/$defs/pullRow" } },
+            "totals": { "description": "The totals the client shows before the steps (absent: none yet).", "$ref": "#/$defs/inboxTotals" }
+          }
+        },
         "row": { "description": "Position cases: the row as the last answer delivered it (no seqs applied yet).", "$ref": "#/$defs/row" },
         "viewer": {
           "description": "Predicate cases: who reads the Activity.",
@@ -241,7 +394,85 @@
           "properties": {
             "act": { "const": "syncDelete" },
             "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
-            "reason": { "enum": ["done", "left"] }
+            "reason": { "description": "not_listed: inbox_row.v2 only, always with position null (the row is not listed for the viewer any more).", "enum": ["done", "left", "not_listed"] }
+          }
+        },
+        {
+          "description": "read_state_fold only: the read-state ledger is offered this read state for the row's conversation (a read_state:updated, a sync read change, a served row's readState). An older or equal version is stale and not accepted. The fold then runs.",
+          "additionalProperties": false,
+          "required": ["act", "readStateVersion", "maxReadSeq"],
+          "properties": {
+            "act": { "const": "readState" },
+            "readStateVersion": { "type": "integer", "minimum": 1 },
+            "maxReadSeq": { "$ref": "#/$defs/seq" },
+            "markedUnread": { "description": "Marked unread with nothing countable. Only ever true; absent: not marked.", "const": true }
+          }
+        },
+        {
+          "description": "read_state_fold only: the ledger holds no read state for the conversation any more (a served row's readState absent: the cursor row was deleted, e.g. access lost). The fold then runs.",
+          "additionalProperties": false,
+          "required": ["act"],
+          "properties": {
+            "act": { "const": "readStateGone" }
+          }
+        },
+        {
+          "description": "left_out only: an answer that leaves the row out arrives. by: firstWindow = a first-window list answer (offset 0: it answers for the top of the list); rowRead = a single-row re-read (?ids=<row>) asked for this row that the client accepts as decisive (it re-asks while the view may still be behind the write; README, the left-out rule 3).",
+          "additionalProperties": false,
+          "required": ["act", "by"],
+          "properties": {
+            "act": { "const": "leftOut" },
+            "by": { "enum": ["firstWindow", "rowRead"] }
+          }
+        },
+        {
+          "description": "sync_inbox_pull only: a GET /api/sync/changes?capabilities=inbox_row.v2 answer arrives (its inbox_row changes in order; other entities are not modelled).",
+          "additionalProperties": false,
+          "required": ["act", "cursor", "changes"],
+          "properties": {
+            "act": { "const": "pull" },
+            "cursor": { "$ref": "#/$defs/cursor" },
+            "inboxRows": {
+              "description": "What the answer served. Absent: a server answering as v1.",
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "state"],
+              "properties": {
+                "version": { "const": 2 },
+                "state": { "enum": ["ok", "held", "off"] },
+                "excludes": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/excludedKind" } }
+              }
+            },
+            "changes": { "type": "array", "items": { "$ref": "#/$defs/pullChange" } },
+            "inboxReset": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["reason"],
+              "properties": { "reason": { "enum": ["init", "too_many", "held_too_long", "rows_unavailable"] } }
+            },
+            "retryAfterMs": { "type": "integer", "minimum": 0 },
+            "historyCutoff": { "description": "The viewer's history window (ISO 8601); null: none.", "anyOf": [{ "$ref": "#/$defs/time" }, { "type": "null" }] },
+            "inboxTotals": { "description": "The totals at this answer (a pull with an inbox_row change, or the bootstrap pull); never on a held answer. Absent: the client keeps its totals.", "$ref": "#/$defs/inboxTotals" }
+          }
+        },
+        {
+          "description": "sync_inbox_pull only: a bootstrap's first-window inbox answer (GET /api/channels/inbox, offset 0) arrives with its syncCursor (null: none for this content; retryAfterMs then says when to read it again). The read sent since= the cursor the client held (next.since); the answered syncCursor is taken as it is.",
+          "additionalProperties": false,
+          "required": ["act", "syncCursor", "rows"],
+          "properties": {
+            "act": { "const": "snapshot" },
+            "syncCursor": { "$ref": "#/$defs/cursorOrNull" },
+            "retryAfterMs": { "type": "integer", "minimum": 0 },
+            "rows": { "type": "array", "items": { "$ref": "#/$defs/pullRow" } },
+            "totals": { "description": "The first window's own totals (its list answer's counts).", "$ref": "#/$defs/inboxTotals" }
+          }
+        },
+        {
+          "description": "sync_inbox_pull only: a bootstrap's first-window read fails (no answer, 5xx).",
+          "additionalProperties": false,
+          "required": ["act"],
+          "properties": {
+            "act": { "const": "snapshotFailed" }
           }
         }
       ]
@@ -255,7 +486,9 @@
         "unreadCount": { "type": "integer", "minimum": 0 },
         "hasMention": { "type": "boolean" },
         "position": { "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
-        "mentionOnly": { "type": "boolean" }
+        "mentionOnly": { "type": "boolean" },
+        "readSeq": { "description": "The row's read seq (null: none).", "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] },
+        "readSeqCeiling": { "description": "The Mark as Unread ceiling on the read seq (null: none).", "anyOf": [{ "$ref": "#/$defs/seq" }, { "type": "null" }] }
       }
     },
     "expectation": {
@@ -265,7 +498,8 @@
       "properties": {
         "row": { "$ref": "#/$defs/rowState" },
         "reread": { "description": "Some step since the case started asked to re-read this one row (not which request; never the list).", "type": "boolean" },
-        "removed": { "description": "sync_inbox_row only: the row is no longer held (a syncDelete applied). With true, `row` is not given.", "type": "boolean" },
+        "removed": { "description": "sync_inbox_row and left_out only: the row is no longer held (a syncDelete applied, or an answer that leaves it out removed it). With true, `row` is not given.", "type": "boolean" },
+        "session": { "description": "sync_inbox_pull only: the client at the end.", "$ref": "#/$defs/sessionState" },
         "verdict": { "$ref": "#/$defs/verdict" },
         "flagOn": {
           "description": "Predicate cases: the verdict where a read-side flag is on for the reader's server, when it differs from `verdict` (the flag-off rule). Keyed by the flag; a loader passes that flag's answer to the shared rule as input (activityLiveUnread `rules`) and asserts this verdict, and asserts `verdict` with it off.",
@@ -287,17 +521,26 @@
     "positionExpectation": {
       "type": "object",
       "required": ["reread"],
-      "properties": { "reread": true, "verdict": false, "removed": false, "flagOn": false }
+      "properties": { "reread": true, "verdict": false, "removed": false, "flagOn": false, "session": false }
+    },
+    "foldExpectation": {
+      "type": "object",
+      "properties": { "reread": false, "verdict": false, "removed": false, "flagOn": false, "session": false }
     },
     "syncExpectation": {
       "type": "object",
       "required": ["reread"],
-      "properties": { "reread": true, "verdict": false, "flagOn": false }
+      "properties": { "reread": true, "verdict": false, "flagOn": false, "session": false }
     },
     "predicateExpectation": {
       "type": "object",
       "required": ["verdict"],
-      "properties": { "verdict": true, "flagOn": true, "row": false, "reread": false, "removed": false }
+      "properties": { "verdict": true, "flagOn": true, "row": false, "reread": false, "removed": false, "session": false }
+    },
+    "pullExpectation": {
+      "type": "object",
+      "required": ["session"],
+      "properties": { "session": true, "row": false, "reread": false, "removed": false, "verdict": false, "flagOn": false }
     },
     "verdict": {
       "description": "The unread predicate's answer.",
@@ -319,7 +562,15 @@
         "afterStep": { "description": "1-based index into `steps`.", "type": "integer", "minimum": 1 },
         "row": { "$ref": "#/$defs/rowState" },
         "reread": { "description": "Some step up to this one asked to re-read the row.", "type": "boolean" },
-        "removed": { "description": "sync_inbox_row only: the row is no longer held after this step.", "type": "boolean" }
+        "removed": { "description": "sync_inbox_row and left_out only: the row is no longer held after this step.", "type": "boolean" },
+        "session": { "description": "sync_inbox_pull only: the client after this step.", "$ref": "#/$defs/sessionState" },
+        "events": {
+          "description": "read_state_fold only, after a readState or readStateGone step: what that fold gave the row. An array of reducer events in order (`read` is a read at the accepted maxReadSeq; [] = nothing new), or \"forget\": drop the row's read seq and ceiling.",
+          "anyOf": [
+            { "type": "array", "items": { "enum": ["markUnread", "read"] } },
+            { "const": "forget" }
+          ]
+        }
       }
     },
     "decision": {

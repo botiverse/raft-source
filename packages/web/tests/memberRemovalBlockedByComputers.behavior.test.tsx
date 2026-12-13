@@ -165,3 +165,26 @@ test("remove: a 409 member_has_computer (the Computers changed) shows the refusa
   await waitFor(() => assert.equal(screen.getAllByTestId("member-removal-impact-computer").length, 2));
   assert.equal(reads, 2);
 });
+
+test("remove: 503 primary_unavailable (#proj-deploy:#50) says the removal is unconfirmed and never closes as done", async () => {
+  setServer("owner");
+  stubImpact(none);
+  const outage = Object.assign(new Error("Request failed with status code 503"), {
+    response: { status: 503, data: { error: "The database is temporarily unavailable", code: "primary_unavailable" }, headers: { "retry-after": "5" } },
+  });
+  wrap(
+    <HumanProfileActions
+      serverId={SERVER} memberId={MEMBER} personName="Dana" serverName="Home"
+      canPromote={false} canRemove promoting={false}
+      onPromote={async () => {}}
+      onRemove={async () => { throw outage; }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Remove member/i }));
+  const confirm = screen.getByTestId("human-remove-member-confirm");
+  await waitFor(() => assert.ok(!(confirm as HTMLButtonElement).disabled));
+  fireEvent.click(confirm);
+  assert.ok(await screen.findByText("Couldn't confirm it was revoked. Check and try again once service is back."));
+  assert.ok(screen.queryByTestId("human-remove-member-confirm") !== null, "the dialog stays open");
+  assert.ok(screen.queryByText("The database is temporarily unavailable") === null, "not the server's text");
+});

@@ -39,7 +39,7 @@ import { CliError, cliError, serverRefusalCode } from "../../core/errors";
 import { writeDiagnostic, writeJson, writeText, NL } from "../../core/renderer";
 import { assertCardFallback, loadCardFile, messageCardRefusal, shellQuoteArg, type LoadedCard } from "./_card";
 import { formatCardStdinDeadlineDiagnostic, formatMessageCardUpdated, formatTarget, type MessageLike } from "./_format";
-import { isPreResponseTransportAmbiguity, resolveOptionalSendContent } from "./send";
+import { isReconcilableSendFailure, resolveOptionalSendContent } from "./send";
 
 interface UpdateCardOpts {
   messageId?: string;
@@ -134,7 +134,7 @@ async function requestUpdate(
       if (res.ok || res.status < 500 || attempt >= 2) return res;
     } catch (err) {
       if (!(err instanceof CliError)) throw err;
-      if (attempt < 2 && isPreResponseTransportAmbiguity(err)) continue;
+      if (attempt < 2 && isReconcilableSendFailure(err)) continue;
       // No answer, or a 5xx from the Server or the daemon's proxy: the update may have landed.
       throw err.fault_domain === "agent_api_transport" || /5XX$/.test(err.code ?? "") ? outcomeUnknown(err, keyedRerun) : err;
     }

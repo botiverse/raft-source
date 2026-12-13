@@ -25,7 +25,7 @@ test("every rail tab is either fixed or a built-in place, in the default order; 
 
 test("the account's rail order as places: completed, Chat and Activity first wherever the account had them, without search", () => {
   assert.deepEqual(railPlacesFromAccountOrder(null), [...RAIL_BUILT_IN_PLACE_IDS]);
-  assert.deepEqual(railPlacesFromAccountOrder(["search", "members", "chat", "tasks"]), ["chat", "activity", "members", "tasks", "artifacts", "computers", "apps", "assistant"]);
+  assert.deepEqual(railPlacesFromAccountOrder(["search", "members", "chat", "tasks"]), ["chat", "activity", "members", "tasks", "artifacts", "computers", "apps"]);
 });
 
 test("a stored list without Chat or Activity reads with the missing ones first; one that has them keeps their spots", () => {

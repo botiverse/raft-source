@@ -1,5 +1,5 @@
-import { rankComposerSuggestions } from "../utils/composerSuggestionSearch";
-import type { ComposerSuggestionSearchEntry, ComposerSuggestionSearchField } from "../utils/composerSuggestionSearch";
+import { rankComposerSuggestions } from "@botiverse/raft-shared/src/composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry, ComposerSuggestionSearchField } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 
 interface ComposerSuggestionWorkerEntry {
   index: number;

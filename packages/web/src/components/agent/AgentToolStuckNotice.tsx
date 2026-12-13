@@ -1,4 +1,4 @@
-import { TextLink } from "@botiverse/raft-ui";
+import { Button } from "@botiverse/raft-ui";
 import { currentTimeMs } from "@botiverse/raft-shared";
 import type { ToolStuckActivityDiagnostic } from "@botiverse/raft-shared";
 import { useSyncExternalStore } from "react";
@@ -55,6 +55,10 @@ export function useToolStuckText(toolStuck: ToolStuckActivityDiagnostic | undefi
  * control the agent) the way out: stop just this turn; the agent stays.
  * This status line is the only place it shows: the owner gets no DM or
  * notification about a stuck tool call.
+ *
+ * One line: the text gives up the width first (it ends in "…", the full
+ * sentence in its tooltip); Stop, the status's action, is the chip-height
+ * outline Button right after it and never shrinks or wraps.
  */
 export function AgentToolStuckNotice({
   toolStuck,
@@ -67,14 +71,15 @@ export function AgentToolStuckNotice({
   const { formatMessage } = useIntl();
   const text = useToolStuckText(toolStuck);
   return (
-    <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5" data-testid="agent-tool-stuck">
-      <Tooltip content={formatMessage({ id: "agent.status.toolStuckHint" })}>
-        <span className="min-w-0 truncate text-footnote text-warning-strong">{text}</span>
+    <div className="flex min-w-0 items-center gap-2" data-testid="agent-tool-stuck">
+      {/* The full line first (a long tool name is cut here), then what it means. */}
+      <Tooltip content={<><div>{text}</div><div>{formatMessage({ id: "agent.status.toolStuckHint" })}</div></>}>
+        <span className="min-w-0 truncate text-footnote text-warning-strong" data-testid="agent-tool-stuck-text">{text}</span>
       </Tooltip>
       {onStop && (
-        <TextLink onClick={onStop} data-testid="agent-tool-stuck-stop">
+        <Button variant="default" size="compact" onClick={onStop} data-testid="agent-tool-stuck-stop">
           {formatMessage({ id: "agent.detail.stopTurn" })}
-        </TextLink>
+        </Button>
       )}
     </div>
   );

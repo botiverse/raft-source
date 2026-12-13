@@ -22,6 +22,7 @@ import {
   oauthClients,
   oauthGrants,
   serverAgentMembers,
+  servers,
   users,
 } from "../db/schema";
 import { getDb } from "../db/index";
@@ -31,6 +32,7 @@ import { installRecordingLogoStorage } from "../test/recordingLogoStorage";
 import { approvePermissionReview, decidePublishReview, reviewRefusalCode } from "../test/marketplaceReviewFixture";
 import { addMember, createServer } from "../services/serverService";
 import * as oauthService from "../services/oauthService";
+import { railPlaceApps } from "../services/railPlacesService";
 import {
   __resetOAuthServiceDbForTests,
   __setOAuthServiceDbForTests,
@@ -347,6 +349,97 @@ test("POST and DELETE /api/integrations/clients/:clientId/logo manage registered
   const cleared = await clearRes.json() as { logoUrl: string | null; logoStorageKey?: string | null };
   assert.equal(cleared.logoUrl, null);
   assert.equal(cleared.logoStorageKey, undefined);
+});
+
+test("#proj-apps:#152: an App logo may be SVG (stored rasterised), and an App may have a monochrome icon", async ({ app }) => {
+  const storage = installRecordingLogoStorage();
+  try {
+    const suffix = randomUUID();
+    const short = suffix.slice(0, 8);
+    const owner = await seedUser(`integrations-mono-owner-${suffix}@slock.test`, `integrations-mono-owner-${suffix}`);
+    const member = await seedUser(`integrations-mono-member-${suffix}@slock.test`, `integrations-mono-member-${suffix}`);
+    const server = await createServer("Integrations Mono", `integrations-mono-${short}`, owner.id);
+    await addMember(server.id, member.id, "member");
+    const { client } = await createOAuthClient({
+      serverId: server.id,
+      createdByUserId: owner.id,
+      clientId: `mono-${short}`,
+      name: "Mono App",
+      description: "Monochrome icon",
+      homepageUrl: "https://mono.example.test",
+      returnUrl: "https://mono.example.test/callback",
+    });
+    const headersFor = async (email: string) => ({ Authorization: `Bearer ${await tokenForHuman(email)}`, "X-Server-Id": server.id });
+    const ownerHeaders = await headersFor(owner.email);
+    const route = `${app.baseUrl}/api/integrations/clients/${client.id}`;
+    const post = (path: "logo" | "monochrome-icon", field: string, bytes: Buffer | string, type: string, headers = ownerHeaders) => {
+      const formData = new FormData();
+      formData.set(field, new Blob([typeof bytes === "string" ? bytes : new Uint8Array(bytes)], { type }), "upload");
+      return fetch(`${route}/${path}`, { method: "POST", headers, body: formData });
+    };
+    const svg = '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#c00"/></svg>';
+    const stored = (url: string | null) => storage.objects.get(url!.replace(/^\/api\//, ""))!;
+
+    // SVG logo: only the rasterised WebP is stored, never the SVG.
+    const logoRes = await post("logo", "logo", svg, "image/svg+xml");
+    assert.equal(logoRes.status, 200, await logoRes.clone().text());
+    const withLogo = await logoRes.json() as { logoUrl: string | null };
+    const logoMeta = await sharp(stored(withLogo.logoUrl)).metadata();
+    assert.deepEqual([logoMeta.format, logoMeta.width, logoMeta.height], ["webp", 256, 256]);
+    assert.ok([...storage.objects.values()].every((bytes) => !bytes.toString("latin1").includes("<svg")));
+
+    // Monochrome icon: same permission as the logo.
+    assert.equal((await post("monochrome-icon", "icon", svg, "image/svg+xml", await headersFor(member.email))).status, 403);
+    const opaque = await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } } }).png().toBuffer();
+    const notTransparent = await post("monochrome-icon", "icon", opaque, "image/png");
+    assert.equal(notTransparent.status, 400);
+    const notTransparentBody = await notTransparent.json() as { code: string; error: string };
+    assert.deepEqual([notTransparentBody.code, notTransparentBody.error], [
+      "APP_MONOCHROME_ICON_NOT_TRANSPARENT",
+      "This icon needs a transparent background. Raft draws its shape in the theme's colour.",
+    ]);
+    const jpeg = await post("monochrome-icon", "icon", await sharp(opaque).jpeg().toBuffer(), "image/jpeg");
+    assert.equal(jpeg.status, 400);
+    assert.equal((await jpeg.json() as { code: string }).code, "APP_MONOCHROME_ICON_BAD_FORMAT");
+
+    const iconRes = await post("monochrome-icon", "icon", svg, "image/svg+xml");
+    assert.equal(iconRes.status, 200, await iconRes.clone().text());
+    const withIcon = await iconRes.json() as { monochromeIconUrl: string | null; monochromeIconStorageKey?: string; logoUrl: string | null };
+    assert.match(withIcon.monochromeIconUrl ?? "", new RegExp(`^/api/integration-logos/${client.id}/[0-9a-f]{32}\\.webp$`));
+    assert.equal(withIcon.monochromeIconStorageKey, undefined);
+    assert.equal(withIcon.logoUrl, withLogo.logoUrl, "the logo is untouched");
+    const served = await fetch(`${app.baseUrl}${withIcon.monochromeIconUrl}`);
+    assert.equal(served.status, 200);
+    assert.equal(served.headers.get("content-type"), "image/webp");
+    const { data, info } = await sharp(Buffer.from(await served.arrayBuffer())).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+    assert.deepEqual([info.width, info.height], [96, 96]);
+    assert.deepEqual([...data.subarray((48 * 96 + 48) * 4, (48 * 96 + 48) * 4 + 4)], [255, 255, 255, 255], "white, the shape's alpha");
+
+    const audits = await getDb().select({ metadata: integrationAuditEvents.metadata }).from(integrationAuditEvents)
+      .where(and(eq(integrationAuditEvents.clientId, client.id), eq(integrationAuditEvents.eventType, "app.updated")));
+    assert.deepEqual(
+      audits.map((row) => (row.metadata as { changedFields?: string[] }).changedFields).sort(),
+      [["logoUrl"], ["monochromeIconUrl"]],
+    );
+
+    // Listed on the App's rows, and on its rail place.
+    const listed = (await (await fetch(`${app.baseUrl}/api/integrations/clients`, { headers: ownerHeaders })).json() as Array<{ id: string; monochromeIconUrl: string | null }>)
+      .find((row) => row.id === client.id);
+    assert.equal(listed?.monochromeIconUrl, withIcon.monochromeIconUrl);
+    const placeable = await railPlaceApps(server.id, owner.id);
+    assert.equal(placeable.get(client.id)?.monochromeIconUrl, withIcon.monochromeIconUrl);
+
+    // Cleared: the object is deleted after commit; the logo stays.
+    const clearRes = await fetch(`${route}/monochrome-icon`, { method: "DELETE", headers: ownerHeaders });
+    assert.equal(clearRes.status, 200);
+    const cleared = await clearRes.json() as { monochromeIconUrl: string | null; logoUrl: string | null };
+    assert.equal(cleared.monochromeIconUrl, null);
+    assert.equal(cleared.logoUrl, withLogo.logoUrl);
+    await vi.waitFor(() => assert.ok(storage.deletes.includes(withIcon.monochromeIconUrl!.replace(/^\/api\//, ""))));
+    assert.equal((await fetch(`${app.baseUrl}${withIcon.monochromeIconUrl}`)).status, 404);
+  } finally {
+    storage.restore();
+  }
 });
 
 test("GET /api/integration-logos releases its real upstream Agent socket when the client aborts", async ({ app }) => {
@@ -1088,6 +1181,7 @@ test("retired built-in management and App Notifications routes perform no mutati
       method: "PATCH", headers, body: JSON.stringify({ name: "Must not change" }),
     }),
     fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/logo`, { method: "DELETE", headers }),
+    fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/monochrome-icon`, { method: "DELETE", headers }),
     fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, { method: "DELETE", headers }),
     fetch(`${app.baseUrl}/api/integrations/requests/${pendingRequest.id}/approve`, {
       method: "POST", headers, body: JSON.stringify({ remember: true }),
@@ -1099,7 +1193,7 @@ test("retired built-in management and App Notifications routes perform no mutati
       method: "POST", headers, body: JSON.stringify({}),
     }),
   ]);
-  assert.deepEqual(requests.map((response) => response.status), [404, 403, 403, 404, 404, 404, 404, 404, 404, 404]);
+  assert.deepEqual(requests.map((response) => response.status), [404, 403, 403, 404, 404, 404, 404, 404, 404, 404, 404]);
 
   const after = await getDb().select().from(oauthClients).where(eq(oauthClients.id, client.id));
   const afterAudits = await getDb().select({ id: integrationAuditEvents.id }).from(integrationAuditEvents);
@@ -1190,6 +1284,7 @@ test("external-registration-bound OAuth clients are hidden and immutable while o
     ["PUT", `/api/integrations/clients/${platformClient.id}/app-notifications/permissions`, { groups: [], events: [] }, 403],
     ["PUT", `/api/integrations/clients/${platformClient.id}/app-notifications/webhook`, { endpointUrl: "https://events.example.test/bridge" }, 403],
     ["DELETE", `/api/integrations/clients/${platformClient.id}/logo`],
+    ["DELETE", `/api/integrations/clients/${platformClient.id}/monochrome-icon`],
   ];
   for (const [method, path, body, expectedStatus = 404] of sourceMutations) {
     const response = await fetch(`${app.baseUrl}${path}`, {
@@ -1345,6 +1440,7 @@ test("marketplace publish review and install keeps third-party apps out of serve
     const reviewer = await seedUser(`integrations-reviewer-${suffix}@slock.test`, `Reviewer ${suffix}`);
     const member = await seedUser(`integrations-market-member-${suffix}@slock.test`, `Member ${suffix}`);
     const publisherServer = await createServer("Publisher Server", `publisher-${suffix}`, publisher.id);
+    await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, publisherServer.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
     const installerServer = await createServer("Installer Server", `installer-${suffix}`, installer.id);
     await addMember(publisherServer.id, reviewer.id, "admin");
     await addMember(installerServer.id, member.id, "member");
@@ -2437,7 +2533,10 @@ test("private shared app invites install canonical third-party clients without m
   const linksAfterUseRes = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/share-links`, {
     headers: { Authorization: `Bearer ${publisherToken}`, "X-Server-Id": publisherServer.id },
   });
-  assert.deepEqual(await linksAfterUseRes.json(), { links: [] });
+  const linksAfterUse = await linksAfterUseRes.json() as { links: unknown[]; usedLinks: Array<{ id: string; installed: boolean }> };
+  assert.deepEqual(linksAfterUse.links, []);
+  // The used link moves to usedLinks, installed (#wg-apps-ux:#48).
+  assert.deepEqual(linksAfterUse.usedLinks.map((link) => [link.id, link.installed]), [[share.link.id, true]]);
 
   const installedRows = await getDb()
     .select({ serverId: oauthClientInstalls.serverId })
@@ -2649,6 +2748,7 @@ test("private shared app publish request is idempotent after share converts it t
   const suffix = randomUUID();
   const publisher = await seedUser(`integrations-share-publish-${suffix}@slock.test`, `Share Publish ${suffix}`);
   const publisherServer = await createServer("Private Share Publish", `share-publish-${suffix}`, publisher.id);
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, publisherServer.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
   const { client } = await createOAuthClient({
     serverId: publisherServer.id,
     createdByUserId: publisher.id,
@@ -2742,6 +2842,7 @@ test("publish review and private sharing remain compatible in either order", asy
     const installer = await seedUser(`integrations-review-share-installer-${suffix}@slock.test`, `Review Share Installer ${suffix}`);
     const reviewer = await seedUser(`integrations-review-share-reviewer-${suffix}@slock.test`, `Review Share Reviewer ${suffix}`);
     const publisherServer = await createServer("Review Then Share Publisher", `review-share-publisher-${suffix}`, publisher.id);
+    await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, publisherServer.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
     const installerServer = await createServer("Review Then Share Installer", `review-share-installer-${suffix}`, installer.id);
     await addMember(publisherServer.id, reviewer.id, "admin");
 
@@ -2849,6 +2950,7 @@ test("private share installs survive marketplace review and keep invite installs
     const outsider = await seedUser(`integrations-share-review-outsider-${suffix}@slock.test`, `Share Review Outsider ${suffix}`);
     const reviewer = await seedUser(`integrations-share-review-reviewer-${suffix}@slock.test`, `Share Review Reviewer ${suffix}`);
     const publisherServer = await createServer("Share Review Publisher", `share-review-publisher-${suffix}`, publisher.id);
+    await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, publisherServer.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
     const installedServer = await createServer("Share Review Installed", `share-review-installed-${suffix}`, installedOwner.id);
     const pendingServer = await createServer("Share Review Pending", `share-review-pending-${suffix}`, pendingOwner.id);
     const outsiderServer = await createServer("Share Review Outsider", `share-review-outsider-${suffix}`, outsider.id);
@@ -3266,7 +3368,7 @@ test("server-local permission save atomically installs its source and grants ins
   const localAgent = await createAgent(server.id, "LocalAppVisible", { runtime: "external", model: "sonnet" });
   const foreignAgent = await createAgent(foreign.id, "LocalAppHidden", { runtime: "codex" });
   // Another person's personal assistant: only its owner finds it, never an App.
-  const assistant = await createAgent(server.id, "LocalAppAssistant", { runtime: "codex", creatorType: "user", creatorId: member.id, kind: "personal_assistant" });
+  const assistant = await createAgent(server.id, "LocalAppAssistant", { runtime: "codex", creatorType: "user", creatorId: member.id });
   await getDb().update(agents).set({ assistantOwnerUserId: member.id }).where(eq(agents.id, assistant.id));
   const permissionUrl = `${app.baseUrl}/api/integrations/clients/${client.id}/app-notifications/permissions`;
   const save = (token: string, serverId = server.id, groups = ["agent"], events = groups.includes("agent") ? ["agent.status_changed"] : []) => fetch(permissionUrl, {

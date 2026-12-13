@@ -17,8 +17,9 @@
 import api from "../api/client";
 import { useChannelStore } from "../store/channelStore";
 import { findStoredChannel } from "../store/storedChannel";
-import { useThreadStore } from "../store/threadStore";
 import { syncRightPanelStoresFromSearch } from "../components/layout/rightPanelUrlSync";
+import { taskObjectRef } from "../components/task/openTaskObject";
+import { openObject } from "../workspace/openObject";
 
 export type MessagePlace =
   | { kind: "channel"; channelId: string; messageId: string }
@@ -247,16 +248,17 @@ export function openMessagePlace(place: MessagePlace, nav: MessagePlaceNav, opts
       nav.toTaskConversation(place.parentChannelId, place.taskId, place.parentRouteKind, () => {
         // The route has moved but React has not applied it yet: bring the side
         // panels in line with the new URL first. Otherwise the store→URL sync
-        // that openTaskConversation triggers writes the old ones back onto it
+        // that opening the task triggers writes the old ones back onto it
         // (the agent's profile panel the click came from, a side thread from
         // another channel) and pushes a second history entry.
         if (typeof window !== "undefined") syncRightPanelStoresFromSearch(window.location.search);
-        useThreadStore.getState().openTaskConversation({
+        // The route already names the task (task=…:task:<id>): the open is the address's.
+        openObject(taskObjectRef({
           taskId: place.taskId,
-          parentChannelId: place.parentChannelId,
+          channelId: place.parentChannelId,
           conversationChannelId: place.conversationChannelId,
           focusedMessageId: place.messageId,
-        });
+        }), { from: "url" });
         opts?.onNavigated?.();
       }, opts?.replace ? { replace: true } : undefined);
       return;

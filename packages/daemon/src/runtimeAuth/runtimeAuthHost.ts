@@ -43,7 +43,9 @@ import {
   type RuntimeUpdates,
 } from "@botiverse/raft-shared";
 
+import { readPiCliInstallation } from "../drivers/index";
 import type { OarProviderAuth } from "../oarLoader";
+import { withRaftRuntimeFloor } from "../raftRuntimeFloor";
 import { runtimeMayBeUpgradable, runtimeUpgradable } from "../runtimeUpgrade";
 import { RuntimeUpdateChecks, updateCheckTraceOutcome } from "../runtimeUpdateCheck";
 import { runtimeInstallable, runtimeMayBeInstallable } from "../runtimeInstall";
@@ -124,6 +126,15 @@ import { PI_OAUTH_FLOWS, piKeyEntry, piLoginFailureReason, piOAuthFlow, piSigned
  */
 export const RUNTIME_AUTH_STATUS_TIMEOUT_MS = 20_000;
 /**
+ * Coalescing window for progressive status emission (#onboarding-AAA-v3:#33):
+ * once at least one async status probe has settled, if the full report (other
+ * runtimes or upgradable/installable checks) has not finished within this
+ * window, send an interim `machine:runtime_auth:status` frame carrying all
+ * settled statuses so fast runtimes (e.g. Claude/Codex, ~0.2s) are not held
+ * behind slow probes (e.g. Antigravity/Qoder/OpenCode, 4-20s).
+ */
+export const RUNTIME_AUTH_PROGRESSIVE_FLUSH_MS = 150;
+/**
  * The bound for OAR's logout, its confirming status read included: from OAR
  * 0.100 that read (Claude, Codex, Antigravity's `agy models`, Grok's
  * `grok models`) takes what is left of the caller's `timeoutMs` (at least
@@ -150,9 +161,9 @@ export const RUNTIME_AUTH_LOGOUT_TIMEOUT_MS = 30_000;
 export const RUNTIME_AUTH_PROVIDER_TIMEOUT_MS = 20_000;
 
 /** Runtimes only the OAR host runs, which does not run on Windows (agentHost/oarAgentHost.ts). */
-const OAR_HOST_ONLY_RUNTIMES: ReadonlySet<RuntimeAuthRuntime> = new Set(["qoder", "qwen", "dsh"]);
+const OAR_HOST_ONLY_RUNTIMES: ReadonlySet<RuntimeAuthRuntime> = new Set(["qoder", "qwen", "dsh", "bottega", "muse", "devin"]);
 
-/** Whether Raft runs this runtime on a Computer of this platform (Qoder, Qwen Code and DeepSeek Harness not on Windows); Install uses it too. */
+/** Whether Raft runs this runtime on a Computer of this platform (Qoder, Qwen Code, DeepSeek Harness, Bottega, Muse Code and Devin CLI not on Windows); Install uses it too. */
 export function runtimeAuthRunsOn(runtimeId: RuntimeAuthRuntime, platform: NodeJS.Platform): boolean {
   return !(OAR_HOST_ONLY_RUNTIMES.has(runtimeId) && platform === "win32");
 }
@@ -176,9 +187,16 @@ function oarEnvOption(runtimeId: RuntimeAuthRuntime): { env?: Record<string, str
   return env ? { env: { ...env } } : {};
 }
 
-function probeOarInstallation(runtime: Runtime, runtimeId: RuntimeAuthRuntime): Promise<InstallationSnapshot> {
+async function probeOarInstallation(
+  runtime: Runtime,
+  runtimeId: RuntimeAuthRuntime,
+  platform: NodeJS.Platform = process.platform,
+): Promise<InstallationSnapshot> {
+  if (runtimeId === "pi") {
+    return withRaftRuntimeFloor(runtimeId, await readPiCliInstallation({ loadRuntime: () => Promise.resolve(runtime), platform }));
+  }
   const envOption = oarEnvOption(runtimeId);
-  return envOption.env ? runtime.installation!(envOption) : runtime.installation!();
+  return withRaftRuntimeFloor(runtimeId, await (envOption.env ? runtime.installation!(envOption) : runtime.installation!()));
 }
 
 /**
@@ -299,6 +317,8 @@ export interface RuntimeAuthHostDeps {
    * key is saved in user scope, for every agent of that account).
    */
   providerSettingsCwd?: string;
+  /** Coalescing window for interim progressive status frames; defaults to `RUNTIME_AUTH_PROGRESSIVE_FLUSH_MS`. */
+  progressiveFlushMs?: number;
 }
 
 interface ActiveLogin {
@@ -330,6 +350,9 @@ export class RuntimeAuthHost {
   /** Report runs started so far, and the newest report sent with the run it came from. */
   private reportRuns = 0;
   private lastReport: { run: number; report: RuntimeAuthStatusReport } | null = null;
+  /** Incremented on `cancelAll()` so an in-flight progressive timer never fires after disconnect/shutdown. */
+  private reportEpoch = 0;
+  private readonly activeProgressiveTimers = new Set<() => void>();
   /** The runtimes a provider connect is running for: one at a time each, since each writes the same settings. */
   private readonly connecting = new Set<RuntimeAuthRuntime>();
   /**
@@ -374,32 +397,123 @@ export class RuntimeAuthHost {
    * that same SDK, so it is never `not_installed` here. The Kimi CLI (`kimi`)
    * counts for none.
    */
-  async collectStatus(runtimes: readonly RuntimeAuthRuntime[], detected?: readonly string[]): Promise<RuntimeAuthStatusReport> {
-    const collectedAt = new Date(this.deps.now()).toISOString();
+  async collectStatus(
+    runtimes: readonly RuntimeAuthRuntime[],
+    detected?: readonly string[],
+    onProgress?: (update: { report: RuntimeAuthStatusReport; settledCount: number; pendingCount: number }) => void,
+  ): Promise<RuntimeAuthStatusReport> {
     this.installations.clear();
+    const epoch = this.reportEpoch;
+    const previousRuntimes = this.lastReport?.report.runtimes;
+    const currentStatuses = new Map<RuntimeAuthRuntime, RuntimeAuthStatus>();
+    const pendingAsync = new Set<RuntimeAuthRuntime>();
+
     // Runtimes detection did not find are reported as not installed, and one
     // this Computer cannot run as unsupported, without running anything; the
     // others ask OAR's status query.
-    const entries = await Promise.all(runtimes.map(async (runtimeId) => [
-      runtimeId,
-      detected && !detected.some((raftRuntimeId) => runtimeAuthRuntimeFor(raftRuntimeId) === runtimeId)
-        ? ({ kind: "unavailable", reason: "not_installed" } as const)
-        : !this.runsHere(runtimeId)
-          ? ({ kind: "unavailable", reason: "unsupported_installation" } as const)
-          : await this.statusOf(runtimeId),
-    ] as const));
-    const [upgradable, installable] = await Promise.all([
-      this.deps.serverReadsUpgradable?.() ? this.upgradableOf(entries) : undefined,
-      this.deps.serverReadsInstallable?.() ? this.installableOf(entries) : undefined,
-    ]);
-    const updates = upgradable && this.deps.serverReadsUpdates?.() ? await this.updatesOf(upgradable) : undefined;
-    return {
-      collectedAt,
-      runtimes: Object.fromEntries(entries),
-      ...(upgradable ? { upgradable } : {}),
-      ...(installable ? { installable } : {}),
-      ...(updates ? { updates } : {}),
+    let changedFromPrior = !previousRuntimes;
+    const differsFromPrior = (runtimeId: RuntimeAuthRuntime, status: RuntimeAuthStatus): boolean =>
+      !previousRuntimes || JSON.stringify(previousRuntimes[runtimeId]) !== JSON.stringify(status);
+
+    const tasks: Array<readonly [RuntimeAuthRuntime, RuntimeAuthStatus | null]> = runtimes.map((runtimeId) => {
+      if (detected && !detected.some((raftRuntimeId) => runtimeAuthRuntimeFor(raftRuntimeId) === runtimeId)) {
+        const status: RuntimeAuthStatus = { kind: "unavailable", reason: "not_installed" };
+        currentStatuses.set(runtimeId, status);
+        if (!changedFromPrior && differsFromPrior(runtimeId, status)) changedFromPrior = true;
+        return [runtimeId, status] as const;
+      }
+      if (!this.runsHere(runtimeId)) {
+        const status: RuntimeAuthStatus = { kind: "unavailable", reason: "unsupported_installation" };
+        currentStatuses.set(runtimeId, status);
+        if (!changedFromPrior && differsFromPrior(runtimeId, status)) changedFromPrior = true;
+        return [runtimeId, status] as const;
+      }
+      pendingAsync.add(runtimeId);
+      const prior = previousRuntimes?.[runtimeId];
+      // Keep a previously known signed-in, signed-out, or version_unsupported
+      // state while re-probing to avoid UI flicker on refresh/rescan; strip
+      // `lastAccount` when reconnecting to a server that does not read it.
+      const placeholder: RuntimeAuthStatus = prior?.kind === "logged_in"
+        ? prior
+        : prior?.kind === "logged_out"
+          ? (this.deps.serverReadsLastAccount?.() ? prior : { kind: "logged_out" })
+          : prior?.kind === "unavailable" && prior.reason === "version_unsupported"
+            ? prior
+            : { kind: "unknown" };
+      currentStatuses.set(runtimeId, placeholder);
+      return [runtimeId, null] as const;
+    });
+
+    let settledAsyncCount = 0;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    const isStaleRun = () => epoch !== this.reportEpoch || (onProgress !== undefined && !this.deps.serverReads());
+    const cancelFlush = () => {
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+        this.activeProgressiveTimers.delete(cancelFlush);
+      }
     };
+    const emitProgress = () => {
+      flushTimer = null;
+      this.activeProgressiveTimers.delete(cancelFlush);
+      if (!onProgress || isStaleRun()) return;
+      try {
+        onProgress({
+          report: {
+            collectedAt: new Date(this.deps.now()).toISOString(),
+            runtimes: Object.fromEntries(runtimes.map((runtimeId) => [runtimeId, currentStatuses.get(runtimeId)!])),
+          },
+          settledCount: settledAsyncCount,
+          pendingCount: pendingAsync.size,
+        });
+      } catch {
+        // Timer callback sits outside `reportStatus`'s Promise chain; swallow so a send/trace throw never becomes uncaughtException.
+      }
+    };
+    const scheduleFlush = () => {
+      if (!onProgress || !changedFromPrior || flushTimer !== null || isStaleRun()) return;
+      const delayMs = this.deps.progressiveFlushMs ?? RUNTIME_AUTH_PROGRESSIVE_FLUSH_MS;
+      if (!Number.isFinite(delayMs) || delayMs < 0) return;
+      flushTimer = setTimeout(emitProgress, delayMs);
+      flushTimer.unref?.();
+      this.activeProgressiveTimers.add(cancelFlush);
+    };
+
+    try {
+      const entries = await Promise.all(tasks.map(async ([runtimeId, syncStatus]) => {
+        if (syncStatus) return [runtimeId, syncStatus] as const;
+        const status = await this.statusOf(runtimeId);
+        currentStatuses.set(runtimeId, status);
+        pendingAsync.delete(runtimeId);
+        settledAsyncCount += 1;
+        if (!changedFromPrior && differsFromPrior(runtimeId, status)) changedFromPrior = true;
+        scheduleFlush();
+        return [runtimeId, status] as const;
+      }));
+      if (isStaleRun()) {
+        return {
+          collectedAt: new Date(this.deps.now()).toISOString(),
+          runtimes: Object.fromEntries(entries),
+        };
+      }
+      const [upgradable, installable] = await Promise.all([
+        this.deps.serverReadsUpgradable?.() ? this.upgradableOf(entries) : undefined,
+        this.deps.serverReadsInstallable?.() ? this.installableOf(entries) : undefined,
+      ]);
+      const updates = !isStaleRun() && upgradable && this.deps.serverReadsUpdates?.()
+        ? await this.updatesOf(upgradable)
+        : undefined;
+      return {
+        collectedAt: new Date(this.deps.now()).toISOString(),
+        runtimes: Object.fromEntries(entries),
+        ...(upgradable ? { upgradable } : {}),
+        ...(installable ? { installable } : {}),
+        ...(updates ? { updates } : {}),
+      };
+    } finally {
+      cancelFlush();
+    }
   }
 
   /**
@@ -426,7 +540,7 @@ export class RuntimeAuthHost {
   /**
    * Install on the web: the runtimes reported not installed here whose own
    * installer this Computer runs (runtimeInstall.ts), and which OAR's
-   * installation probe does not find either. Never Kimi Code or Pi, nor a
+   * installation probe does not find either. Never Kimi Code, nor a
    * runtime Raft does not run on this platform, nor one with release lines
    * none of which Raft installs (OpenCode: 2.x, INSTALL_LINES). Nothing is
    * planned or run for this.
@@ -438,7 +552,7 @@ export class RuntimeAuthHost {
       try {
         const runtime = await this.deps.loadRuntime(runtimeId);
         if (!runtimeInstallable(runtimeId, runtime) || !runtime.installation) return null;
-        return (await probeOarInstallation(runtime, runtimeId)).kind === "not_found" ? runtimeId : null;
+        return (await probeOarInstallation(runtime, runtimeId, this.deps.platform ?? process.platform)).kind === "not_found" ? runtimeId : null;
       } catch {
         return null;
       }
@@ -485,7 +599,24 @@ export class RuntimeAuthHost {
           const runtimes = this.deps.serverReads();
           if (!runtimes) break;
           const run = ++this.reportRuns;
-          const report = await this.collectStatus(runtimes, this.detected ?? undefined);
+          const epoch = this.reportEpoch;
+          const startedAtMs = this.deps.now();
+          const report = await this.collectStatus(runtimes, this.detected ?? undefined, (progress) => {
+            this.deps.send({ type: "machine:runtime_auth:status", report: progress.report });
+            this.deps.recordEvent("daemon.runtime_auth.status.partial", {
+              trigger: current,
+              settled_count: progress.settledCount,
+              pending_count: progress.pendingCount,
+              elapsed_ms: Math.max(0, this.deps.now() - startedAtMs),
+            });
+          });
+          // Connection dropped or replaced mid-report (`cancelAll`): do not send
+          // stale runtimes onto a disconnected or downgraded socket; still drain
+          // any `reportAgain` queued after reconnect on the new epoch.
+          if (epoch !== this.reportEpoch || !this.deps.serverReads()) {
+            next = this.reportAgain;
+            continue;
+          }
           this.deps.send({ type: "machine:runtime_auth:status", report });
           this.lastReport = { run, report };
           const attrs: Record<string, string | undefined> = { trigger: current };
@@ -532,9 +663,20 @@ export class RuntimeAuthHost {
    * and not reported (the migration preflight, runtimePreflight.ts). The same
    * read-only query a report makes; a runtime this Computer cannot run reads
    * `unavailable` without running anything.
+   *
+   * When `raftRuntime === "pi-sdk"`, reads `~/.pi/agent/auth.json` directly
+   * without requiring the external `pi` CLI (bundled `pi-sdk` agents do not
+   * need the external CLI installed).
    */
-  async readStatus(runtimeId: RuntimeAuthRuntime): Promise<RuntimeAuthStatus> {
+  async readStatus(runtimeId: RuntimeAuthRuntime, raftRuntime?: string): Promise<RuntimeAuthStatus> {
     if (!this.runsHere(runtimeId)) return { kind: "unavailable", reason: "unsupported_installation" };
+    if (runtimeId === "pi" && raftRuntime === "pi-sdk") {
+      try {
+        return await this.readPiStoreStatus();
+      } catch {
+        return { kind: "unknown" };
+      }
+    }
     return this.statusOf(runtimeId);
   }
 
@@ -673,6 +815,8 @@ export class RuntimeAuthHost {
 
   /** Stops every running login (daemon shutdown or a lost server connection's cleanup). */
   cancelAll(): void {
+    this.reportEpoch += 1;
+    for (const cancel of [...this.activeProgressiveTimers]) cancel();
     for (const login of this.logins.values()) login.controller.abort();
   }
 
@@ -682,7 +826,7 @@ export class RuntimeAuthHost {
     await this.deps.opencode?.close().catch(() => undefined);
   }
 
-  /** Qoder, Qwen Code and DeepSeek Harness run on the OAR host only, which does not run on Windows (agentHost/oarAgentHost.ts). */
+  /** Qoder, Qwen Code, DeepSeek Harness and Bottega run on the OAR host only, which does not run on Windows (agentHost/oarAgentHost.ts). */
   private runsHere(runtimeId: RuntimeAuthRuntime): boolean {
     return runtimeAuthRunsOn(runtimeId, this.deps.platform ?? process.platform);
   }
@@ -693,11 +837,13 @@ export class RuntimeAuthHost {
       if (runtimeId === "pi") return await this.piStatus();
       if (runtimeId === "opencode") return await this.opencodeStatus();
       const runtime = await this.deps.loadRuntime(runtimeId);
-      // A status-only runtime (DeepSeek Harness) has no status query: whether
-      // OAR finds a usable installation is all there is to say (too old:
-      // `version_unsupported`); its credentials are not Raft's to read.
-      if (runtime.installation && runtimeAuthStatusOnly(runtimeId)) {
-        const installation = await runtime.installation();
+      // A status-only runtime without an OAR authStatus query (DeepSeek Harness,
+      // Bottega): whether OAR finds a usable installation is all there is to say
+      // (too old: `version_unsupported`); its credentials are not Raft's to read.
+      // Status-only runtimes that DO expose `authStatus` (Devin CLI: `devin auth status`)
+      // fall through below to report real logged_in / logged_out / unknown status.
+      if (runtime.installation && runtimeAuthStatusOnly(runtimeId) && !runtime.authStatus) {
+        const installation = withRaftRuntimeFloor(runtimeId, await runtime.installation());
         this.installations.set(runtimeId, installation);
         return installation.kind === "available" ? { kind: "unknown" } : { kind: "unavailable", reason: unusableInstallationReason(installation) };
       }
@@ -831,16 +977,26 @@ export class RuntimeAuthHost {
     return this.deps.loadPiAuth();
   }
 
-  /**
-   * Pi's status: `logged_in` with every provider that has a stored sign-in,
-   * `logged_out` with none. Read without resolving anything: no OAuth
-   * refresh, no key command run (a stored `!cmd` key is the person's own,
-   * and would run on every report otherwise).
-   */
-  private async piStatus(): Promise<RuntimeAuthStatus> {
+  /** Reads `~/.pi/agent/auth.json` without resolving anything (no OAuth refresh, no key command run). */
+  private async readPiStoreStatus(): Promise<RuntimeAuthStatus> {
     const auth = await this.piAuth();
     const providers = piSignedInProviders(await auth.listProviders({ resolve: false }), auth.loginProviders());
     return providers.length > 0 ? checkedStatus({ kind: "logged_in", providers }) : { kind: "logged_out" };
+  }
+
+  /**
+   * Pi's status: probes the user-installed external `pi` CLI via OAR first so
+   * a missing CLI reports `not_installed` (for Install), an outdated CLI
+   * (< 1.4.0) reports `version_unsupported` (for Upgrade), and a usable CLI
+   * records its installation for update checks before reading `~/.pi/agent/auth.json`.
+   */
+  private async piStatus(): Promise<RuntimeAuthStatus> {
+    const runtime = await this.deps.loadRuntime("pi");
+    if (!runtime.installation) return { kind: "unavailable", reason: "unsupported_installation" };
+    const installation = await probeOarInstallation(runtime, "pi", this.deps.platform ?? process.platform);
+    this.installations.set("pi", installation);
+    if (installation.kind !== "available") return { kind: "unavailable", reason: unusableInstallationReason(installation) };
+    return this.readPiStoreStatus();
   }
 
   /**
@@ -1049,7 +1205,7 @@ export class RuntimeAuthHost {
     if (!providerAuth) return { kind: "unsupported", reason: "unsupported_installation" };
     const runtime = await this.deps.loadRuntime(runtimeId);
     if (!runtime.installation) return { kind: "unsupported", reason: "unsupported_installation" };
-    const installation = await runtime.installation();
+    const installation = withRaftRuntimeFloor(runtimeId, await runtime.installation());
     if (installation.kind !== "available") return { kind: "unsupported", reason: unusableInstallationReason(installation) };
     // OAR's facade drives an installed executable; a bundled runtime has none to start.
     if (installation.via !== "executable") return { kind: "unsupported", reason: "unsupported_installation" };
@@ -1273,6 +1429,7 @@ function webAccount(account: LoginAccount | undefined): RuntimeAuthAccount | und
     ...(maskRuntimeAccountEmail(account.email) ? { maskedLabel: maskRuntimeAccountEmail(account.email) } : {}),
     ...(account.plan ? { planLabel: account.plan.slice(0, 80) } : {}),
     ...(account.method ? { methodLabel: account.method.slice(0, 40) } : {}),
+    ...(typeof account.trainingOptIn === "boolean" ? { trainingOptIn: account.trainingOptIn } : {}),
   };
   const parsed = runtimeAuthAccountSchema.safeParse(candidate);
   if (parsed.success) return Object.keys(parsed.data).length > 0 ? parsed.data : undefined;

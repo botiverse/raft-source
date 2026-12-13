@@ -173,3 +173,31 @@ test("an outside sender's origin is printed every time; a description beside it 
   assert.deepEqual(messages.map((m) => m.sender_description ?? null), [null, "Writer. Long profile description.", null, null]);
   ledger.close();
 });
+
+test("#wg-ax:#113: a sender marked as not a live account claims nothing for that name", () => {
+  createCliLedger();
+  const ledger = openSenderLedger(dbPath, "ctx-A")!;
+  const former = message({ sender_no_current_handle: true, sender_description: "the deleted Maggie" });
+  const join = message({
+    sender_name: "cindyz",
+    sender_type: "human",
+    sender_description: "Founder",
+    thread_join_context: {
+      reason: "mentioned",
+      parent_target: "#general",
+      thread_target: "#general:aaaa1111",
+      suggested_read_history_target: "#general:aaaa1111",
+      parent_message: { message_id: "p1", sender_name: "Maggie", sender_type: "agent", sender_no_current_handle: true, sender_description: "the deleted Maggie", content: "p", timestamp: "t" },
+      recent_messages: [],
+      history_truncated: false,
+    },
+  });
+  const first = elideSeenSendersInMessages([former, join], ledger.claim);
+  assert.deepEqual(first.claimed.map((c) => c.id), ["human:cindyz"]);
+  // The live agent that holds the name now is still shown in full the first time.
+  const live = elideSeenSendersInMessages([message()], ledger.claim);
+  assert.equal(live.messages[0].sender_description, "Writer. Long profile description.");
+  assert.deepEqual(live.claimed.map((c) => c.id), ["agent:Maggie"]);
+  assert.deepEqual(rows().map((row) => row.id), ["agent:Maggie", "human:cindyz"]);
+  ledger.close();
+});

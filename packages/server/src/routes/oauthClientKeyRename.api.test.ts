@@ -3,19 +3,20 @@
 // which id is signed, and the link-card rows that move.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach } from "vitest";
 import { getDb } from "../db/index";
 import {
-  integrationAuditEvents, linkCardClientRequests, linkCardOperations, linkCardUpdateTokens, linkCardViews,
-  oauthAccessRequests, oauthAppLinkPreviews, oauthClientInstalls, oauthClientKeyAliases, oauthClientMaintainers, oauthClients, officialAppRegistry, oauthUserConsents,
+  featureFlags, integrationAuditEvents, linkCardClientRequests, linkCardOperations, linkCardUpdateTokens, linkCardViews,
+  oauthAccessRequests, oauthAccessTokens, oauthAppLinkPreviews, oauthClientInstalls, oauthClientKeyAliases, oauthClientMaintainers, oauthClients, officialAppRegistry, oauthUserConsents,
 } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { __setPreviewHttpForTests, recheckAppLinkPreview } from "../services/appLinkPreviewService";
 import { __setOAuthClientKeyRenameLimitForTests } from "../services/oauthClientKeyRenameLimits";
 import { resolveOAuthClientByKey } from "../services/oauthClientKeys";
-import { authenticateOAuthClient, createOAuthClient } from "../services/oauthService";
+import { OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { authenticateOAuthClient, createOAuthClient, hashSecret, requestAgentAccess } from "../services/oauthService";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
 
@@ -361,6 +362,97 @@ test("an old id still logs in, resolves --service and gets an agent JWT; each si
   assert.equal("resolvedServiceId" in noneAsked.body, false, "only when a service was asked about");
   const notAKey = await agentCall(app.baseUrl, apiKey, `/integrations?service=${key("unknown")}`);
   assert.equal(notAKey.body.resolvedServiceId, null);
+});
+
+test("userinfo answers the id each token was issued under (its ID token's aud), for a person, an Agent's login and in account mode", async ({ app, seed }) => {
+  const f = await fixture(seed);
+  const old = key("info-old");
+  const redirectUri = "https://app.example.test/callback";
+  const { client, clientSecret } = await makeApp(f, old);
+  await getDb().insert(oauthClientInstalls).values({ clientId: client.id, serverId: f.server.id, installedByUserId: f.owner.id }).onConflictDoNothing();
+  const basic = (presented: string) => `Basic ${Buffer.from(`${presented}:${clientSecret}`).toString("base64")}`;
+  const verifier = randomUUID().replaceAll("-", "") + randomUUID().replaceAll("-", "");
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+
+  /** A person's OIDC login: authorize presenting one id (at `path`), exchange presenting another. */
+  const login = async (presented: string, exchangeWith = presented, path = "human", extra: Record<string, unknown> = { serverId: f.server.id }) => {
+    const authorize = await fetch(`${app.baseUrl}/api/oauth/authorize/${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ clientId: presented, ...extra, returnUrl: redirectUri, scopes: ["openid"], oidc: true, codeChallenge: challenge, codeChallengeMethod: "S256" }),
+    });
+    assert.equal(authorize.status, 200, await authorize.clone().text());
+    const { code } = await authorize.json() as { code: string };
+    const res = await fetch(`${app.baseUrl}/api/oauth/token`, {
+      method: "POST",
+      headers: { Authorization: basic(exchangeWith), "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: verifier }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = await res.json() as { access_token: string; id_token: string };
+    return { accessToken: body.access_token, aud: claimsOf(body.id_token).aud as string };
+  };
+  /** An Agent's login (agent_request), exchanged by the App presenting `presented`. */
+  const agentLogin = async (presented: string) => {
+    const agent = await createAgent(f.server.id, key("info-agent"), { runtime: "codex" });
+    const requested = await requestAgentAccess({ clientId: client.id, serverSlug: f.server.slug, agentId: agent.id, scopes: ["openid"], initiatedByAgent: true });
+    if (requested.status !== "approved") {
+      await getDb().update(oauthAccessRequests).set({ status: "approved", resolvedAt: new Date() }).where(eq(oauthAccessRequests.id, requested.request.id));
+    }
+    const res = await fetch(`${app.baseUrl}/api/oauth/token`, {
+      method: "POST",
+      headers: { Authorization: basic(presented) },
+      body: new URLSearchParams({ grant_type: "urn:slock:grant-type:agent_request", request_id: requested.request.id }),
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    const body = await res.json() as { access_token: string; id_token: string };
+    return { accessToken: body.access_token, aud: claimsOf(body.id_token).aud as string };
+  };
+  const userinfoClientId = async (accessToken: string) => {
+    const res = await fetch(`${app.baseUrl}/api/oauth/userinfo`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    const body = await res.json() as Record<string, unknown>;
+    assert.equal(res.status, 200, JSON.stringify(body));
+    return body.client_id;
+  };
+  const setIssuedKey = (accessToken: string, issuedClientKey: string | null) =>
+    getDb().update(oauthAccessTokens).set({ issuedClientKey }).where(eq(oauthAccessTokens.tokenHash, hashSecret(accessToken)));
+
+  // Issued before the rename (the 12-10 incident: Vault's token, then `vault` -> `secrets`).
+  const before = await login(old);
+  const agentBefore = await agentLogin(old);
+  const next = key("info-new");
+  assert.equal((await renameOnWeb(app.baseUrl, f, client.id, next)).status, 200);
+
+  const cases = {
+    "a person's token issued before the rename": [before, old],
+    "an Agent's token issued before the rename": [agentBefore, old],
+    "a person's token, the App still on the old id": [await login(old), old],
+    "a person's token, the App moved": [await login(next), next],
+    "a code under the old id exchanged under the new": [await login(old, next), old],
+    "an Agent's token, the App still on the old id": [await agentLogin(old), old],
+    "an Agent's token, the App moved": [await agentLogin(next), next],
+  } as const;
+  for (const [label, [issued, expected]] of Object.entries(cases)) {
+    assert.equal(issued.aud, expected, `${label}: aud`);
+    assert.equal(await userinfoClientId(issued.accessToken), expected, `${label}: userinfo client_id is the aud`);
+  }
+
+  // A token from before the column answers the current id; so would a stored id that is no longer this App's.
+  await setIssuedKey(before.accessToken, null);
+  assert.equal(await userinfoClientId(before.accessToken), next, "no stored id: the current one");
+  await setIssuedKey(before.accessToken, key("not-this-app"));
+  assert.equal(await userinfoClientId(before.accessToken), next, "a stored id the App doesn't hold: the current one");
+
+  // Account mode (RFC 079 phase 3a): the same, on its own token lookup.
+  await getDb().execute(sql`UPDATE "oauth_clients" SET "login_mode" = 'account' WHERE "id" = ${client.id}`);
+  const flag = { enabled: true, killSwitch: false, defaultEnabled: true };
+  await getDb().insert(featureFlags).values({ key: OAUTH_ACCOUNT_LOGIN_FEATURE_FLAG_KEY, randomizationUnit: "user", salt: "rename-userinfo", ...flag })
+    .onConflictDoUpdate({ target: featureFlags.key, set: flag });
+  for (const [presented, exchangeWith] of [[old, old], [next, next], [old, next]] as const) {
+    const account = await login(presented, exchangeWith, "account", {});
+    assert.equal(account.aud, presented);
+    assert.equal(await userinfoClientId(account.accessToken), presented, `account mode, presented ${presented === old ? "old" : "new"} id`);
+  }
 });
 
 test("a link preview keeps the id the App proved until its domain file names the new one", async ({ app, db, seed }) => {

@@ -9,7 +9,7 @@ import type { IntlShape } from "react-intl";
 // they are not part of the web `Message` surface: this module is the one
 // projection-layer reader for them. `deletedAt` is a canonical optionalAggregate
 // field since manifest v7 and is typed on `Message`. All three are one-way in
-// the store: `mergeIncomingMessage` / `keepDelegationFacts` never let a later
+// the store: `mergeIncomingMessage` / `keepStickyMessageFacts` never let a later
 // null or absent value clear a known one.
 //
 // Search results and Activity rows carry the same object, optional, on their

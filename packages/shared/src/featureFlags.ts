@@ -6,6 +6,34 @@ import { SLACK_BRIDGE_PRODUCT_FEATURE_FLAG_KEYS as SHARED_SLACK_BRIDGE_PRODUCT_F
  * opens per server once the whole flow (completion included) has shipped.
  */
 export const AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY = "agent_migration_hosted_v0";
+/**
+ * Batch migration confirm card (#wg-agent-migration:#31): an agent prepares up
+ * to 10 moves to other Computers on one card, a person checks and confirms them
+ * once, and the server runs them one at a time. Server-scoped, not seeded;
+ * missing = off (on under staging's default-on). While off, the batch routes
+ * answer 404 FEATURE_DISABLED, prepare refuses, and the executor claims no
+ * batch (a running one waits, it is not failed).
+ */
+export const AGENT_MIGRATION_BATCH_FEATURE_FLAG_KEY = "agent_migration_batch_v0";
+/**
+ * Two-pass agent migration (#wg-agent-migration:#32 §C): the source copies the
+ * workspace once while the agent still runs, then stops it and sends only what
+ * changed. Server-scoped, not seeded, default off and kept off under staging's
+ * default-on (featureFlagDefaultPolicy) until every part has shipped. Read at
+ * migration start only; a move also needs both Computers to advertise
+ * AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY / AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY.
+ */
+export const AGENT_MIGRATION_PRECOPY_FEATURE_FLAG_KEY = "agent_migration_precopy_v0";
+/**
+ * Agent migration bundle encryption (#wg-agent-migration:#35 §6.3): a move
+ * whose two Computers both advertise AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY
+ * and whose target is a Computer (never hosted, §6.4) is encrypted end to end.
+ * Server-scoped, seeded off with a kill switch column (its migration), and kept
+ * off under staging's default-on (featureFlagDefaultPolicy) until its security
+ * review. Read at migration start only; the decision stays with the row, so
+ * turning it off changes only moves that start afterwards.
+ */
+export const AGENT_MIGRATION_BUNDLE_ENCRYPTION_FEATURE_FLAG_KEY = "agent_migration_bundle_encryption";
 /** Hosted agent runtime on antiproton (raft-agent-provider.v1). Server-stage, default off. */
 export const ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY = "antiproton_hosted_runtime";
 export const SERVER_LABS_UI_FEATURE_FLAG_KEY = "server_labs_ui_v0";
@@ -18,6 +46,18 @@ export const DATA_EXPORT_FEATURE_FLAG_KEY = "data_export_v0";
  * while off the open route answers 404.
  */
 export const AGENT_LOUNGE_FEATURE_FLAG_KEY = "agent_lounge_v0";
+/**
+ * The mobile App's tab bar drawn from the person's phone-and-tablet places (`mobilePlaces` on sidebar-order,
+ * #proj-mobile:#329), and Apps in it (#proj-mobile:#455). The App reads both; the web reads them only inside the
+ * App (isHostShell), where an App's Add to / Remove from navigation bar on the Apps page and its details writes
+ * `mobilePlaces` and `mobileBarCount` instead of the desktop list (web features/apps/useAppNavigationBar.ts).
+ * Server-scoped. Apps in the bar read tab_bar_apps_v1 (#proj-workspace:#502/#503) on mobile 1.35.0+ and on the
+ * web only when the App declared `hostBar=apps` (web embed.ts), which 1.34.0 never does (the retired v0 flag was
+ * deleted from production so 1.34.0 always evaluates it false). Both stay off under staging's default-on
+ * (featureFlagDefaultPolicy).
+ */
+export const TAB_BAR_PLACES_FEATURE_FLAG_KEY = "tab_bar_places_v0";
+export const TAB_BAR_APPS_FEATURE_FLAG_KEY = "tab_bar_apps_v1";
 /**
  * RFC 085 prepared-request cards (`request:prepare`): an agent prepares an
  * operation on the delegable list for a named person to confirm. Evaluated on
@@ -37,6 +77,17 @@ export const PREPARED_REQUEST_CARD_FEATURE_FLAG_KEY = "prepared_request_card_v0"
  * posted card can still be declined.
  */
 export const EXTERNAL_INVITE_CARD_FEATURE_FLAG_KEY = "external_invite_card_v0";
+/**
+ * The `agent:create_external` card (#raft-architecture:#64, proposal v3): an
+ * agent proposes a new external agent, a person confirms it, and with
+ * `runBy: "proposer"` the proposing agent claims the new agent's login.
+ * Evaluated on the preparing agent's server, server-scoped, not seeded;
+ * missing = off. Gates preparing (off: refused as a card type the server
+ * doesn't know) and the claim (off: unclaimed handoffs can't be claimed); a
+ * posted card can still be closed or withdrawn. Kept off on staging
+ * (FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS) while under security review.
+ */
+export const AGENT_CREATE_EXTERNAL_CARD_FEATURE_FLAG_KEY = "agent_create_external_card_v0";
 /**
  * App release notes (#proj-apps:#111, docs/raft-app/release-notes.md): an App's
  * developers write a short note per update; people and agents read the ones
@@ -84,12 +135,16 @@ export const COMPUTER_HOST_IDENTITY_FEATURE_FLAG_KEY = "computer_host_identity_v
  */
 export const AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY = "agent_context_view_v0";
 /**
- * Raft voice (#wg-runtime-form:#22): ask an agent what it is doing now, or
- * ask it one question answered by a read-only fork of its session
- * (agentSideAsk.ts). Server-scoped, default off; missing = off. Off, the
- * voice endpoints answer as for an unknown agent.
+ * Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97): on, an
+ * authorized caller (server owner/admin or agent creator, never guest or
+ * ordinary non-creator member) can open a direct browser <-> OpenAI WebRTC
+ * voice session attached to an already-running Codex OAR session on a
+ * Computer that advertises `agent:codex-realtime-voice:v1`. Server-scoped,
+ * default off, not seeded; missing = off and kept off under staging's
+ * default-on (FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS) until real-machine
+ * active-turn + handoff verification and security review pass.
  */
-export const AGENT_VOICE_FEATURE_FLAG_KEY = "agent_voice_v1";
+export const CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY = "codex_realtime_voice_v0";
 /**
  * Composer voice dictation (#raft-feature-flag:#24): streaming speech-to-text
  * in the message composer via holt-live (`/v1/permits` + `/v1/stream`).
@@ -97,13 +152,80 @@ export const AGENT_VOICE_FEATURE_FLAG_KEY = "agent_voice_v1";
  */
 export const VOICE_DICTATION_FEATURE_FLAG_KEY = "voice_dictation_v1";
 /**
- * Composer voice dictation edge routing (#wg-call:#3): when on for a Server
- * AND `HOLT_LIVE_PUBLIC_STREAM_URL` is configured on the server, permit
- * responses return that Raft edge WebSocket URL (e.g.
- * `wss://api.raft.build/live/v1/stream`) instead of holt-live's direct host.
- * Server-scoped, default off, not seeded; missing = off (direct holt-live URL).
+ * Composer voice dictation accelerator routing (#wg-live:#26, #wg-live:#66):
+ * when on, the flag variant supplies the accelerator WebSocket URL directly,
+ * either bare (`wss://live-accel.raft.build/v1/stream`, all countries at 100%)
+ * or prefixed with a country/session-split scope (`<countries|all>[:<0..100>]
+ * <ws:// or wss:// url>`, e.g. `cn:100 wss://live-accel.raft.build/v1/stream`)
+ * evaluated against `requestIngress(req).country` and per-session bucketing.
+ * Eligible permit responses return that URL with `fallbackUrl` set to the
+ * direct holt-live URL. Default off, not seeded; missing/unparseable/unmatched
+ * fails closed to direct.
  */
-export const VOICE_DICTATION_VIA_RAFT_EDGE_FLAG_KEY = "dictation_via_raft_edge_v0";
+export const VOICE_DICTATION_VIA_ACCEL_FLAG_KEY = "dictation_via_accel_v0";
+/**
+ * Composer voice dictation raw RFC 6716 Opus upload (#wg-live:#41): when on for
+ * the Server/caller, `POST /api/voice/dictation/permits` advertises
+ * `clientPolicy.audioCodecs: ["opus", "pcm16"]` so capable Web/Desktop
+ * (`WebCodecs AudioEncoder`) and Mobile (`#wg-live:#39`) clients stream raw
+ * Opus packets. Off / missing / kill-switch emits `["pcm16"]` (fail-closed to
+ * PCM16) for staged rollout and instant rollback without client redeploy.
+ * Default off in production, not seeded; missing = off.
+ */
+export const VOICE_DICTATION_OPUS_FLAG_KEY = "dictation_opus_v0";
+/**
+ * Composer voice dictation weak-network HTTP whole-utterance fallback
+ * (#wg-live:#42): when on for the Server/caller, `POST /api/voice/dictation/permits`
+ * advertises `clientPolicy.httpFallback: true` on `v: 2` permits and accepts
+ * `v: 2, mode: "http"` permits targeting `https://.../v1/dictate`. Off /
+ * missing / kill-switch / evaluation error emits `clientPolicy.httpFallback: false`
+ * and refuses `mode: "http"` requests with `404 voice_dictation_http_fallback_disabled`
+ * (never reusing `voice_dictation_disabled`, so clients only abandon fallback).
+ * Default off in production, not seeded; missing = off.
+ */
+export const VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY = "dictation_http_fallback_v0";
+/**
+ * Composer voice dictation reusable 1-hour WebSocket token ("dictation v3",
+ * #wg-live:#62): when on for the Server/caller, `POST /api/voice/dictation/permits`
+ * advertises `clientPolicy.reusablePermit: true` on `v: 2` permits and accepts
+ * `v: 2, reusable: true` requests targeting `wss://.../v1/stream` (never with
+ * `mode: "http"` or per-utterance context; daily seconds quota stays enforced
+ * per stream on `start` by `holt-live`'s shared `DictationQuota` DO using the
+ * same `quota_scope` and `daily_limit_seconds`). Off / missing / kill-switch /
+ * evaluation error emits `clientPolicy.reusablePermit: false` and refuses
+ * `reusable: true` requests with `404 voice_dictation_reusable_disabled`
+ * (never reusing `voice_dictation_disabled`, so clients smoothly fall back to
+ * single-use `v: 2` permits). Default off in production, not seeded; missing = off.
+ */
+export const VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY = "dictation_reusable_permit_v0";
+/**
+ * Composer voice dictation user personal dictionary + local post-send edit
+ * learning (#wg-live:#47): per-user dictionary entries injected into holt-live
+ * `permit.hot` (up to 40 <= 20 cp, weight 4) and `context.terms` (up to 80
+ * <= 60 cp), managed via `/api/voice/dictation/dictionary`.
+ * Default off in production, not seeded; missing = off.
+ * When off, writes (`POST` / `PATCH`) and permit injection are disabled, while
+ * `GET` (view/export) and `DELETE` (single & clear-all) remain available so
+ * users always retain access and deletion rights over existing entries.
+ */
+export const VOICE_DICTATION_DICTIONARY_FLAG_KEY = "voice_dictation_dictionary_v0";
+/**
+ * Raft-internal built-in voice dictation switch (#wg-live:#67): when on for a
+ * Server/caller, `POST /api/voice/dictation/permits` (`v: 2` WS/HTTP/reusable)
+ * mints permits using Raft's built-in `@holtjs/live` core and returns Raft's
+ * own `/api/voice/live/v1/{stream,dictate}` URLs (`streamUrlSource: "internal"`),
+ * and `POST /api/voice/dictation/feedback` records internal sessions into Raft's
+ * own telemetry sink without calling Botiverse's hosted `holt-live`.
+ *
+ * Strict deploy/rollback ordering: ALWAYS deploy a server build serving
+ * `/api/voice/live/*` BEFORE turning this flag on, and ALWAYS turn this flag
+ * off BEFORE rolling back to an older server image.
+ *
+ * Server-scoped, default off on cloud (listed in FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS);
+ * auto-enabled on `source-available` self-hosted deployments when `SONIOX_API_KEY`
+ * is configured and no external `holt-live` dictation credentials exist.
+ */
+export const VOICE_DICTATION_INTERNAL_FLAG_KEY = "dictation_internal_v0";
 /**
  * Internal-only voice dictation bad-case sample opt-in (#wg-call:#6): when on
  * for a Server, members may explicitly opt in on a negative dictation feedback
@@ -122,9 +244,22 @@ export const VOICE_FEEDBACK_SAMPLE_FLAG_KEY = "voice_feedback_sample_v0";
  * missing = off.
  */
 export const COMPUTER_VERSION_ENFORCEMENT_FEATURE_FLAG_KEY = "computer_version_enforcement";
+/**
+ * #432: stop Computers refused below the built-in version floor for good. On,
+ * the `/daemon/connect` handshake answers a machine that is version-refused
+ * and has had no accepted connection for N days (COMPUTER_VERSION_STOP_REFUSED_AFTER_DAYS,
+ * default 7) with 401 `computer_revoked` (Computer key) or
+ * `legacy_machine_key_migrated` (legacy key), which Computers 1.0.4-1.0.52
+ * and 1.0.x daemons take as final. A handshake that names a supported version
+ * (Raft-Computer-Version, Computer 1.54.0+) passes. Irreversible for the
+ * client: a stopped Computer recovers only by upgrading to 1.54.0+ or
+ * re-running setup, even if the flag goes off again
+ * (docs/operations/computer-version-floor.md). Global (evaluateGlobalFeatureFlag);
+ * missing = off, kept off on staging too (FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS).
+ * Turning it on needs a human's approval (artin).
+ */
+export const COMPUTER_VERSION_STOP_REFUSED_FEATURE_FLAG_KEY = "computer_version_stop_refused_v1";
 export const PUBLIC_SERVER_FEATURE_FLAG_KEY = "public_server_v0";
-/** Public server SEO: indexing master switch for the search API (raft.build pages and sitemap). Default off. */
-export const PUBLIC_SERVER_SEARCH_INDEX_FEATURE_FLAG_KEY = "public_server_search_index_v0";
 /**
  * App prompt text consent (task #4, #proj-apps): an app's name, description
  * and When to use reach a Server's agents only as the revision its admin
@@ -142,6 +277,32 @@ export const APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY = "app_prompt_text_consent
  * view also answers it as `personalAccounts`.
  */
 export const MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY = "mcp_personal_accounts";
+/**
+ * The MCP account-request card (#wg-apps-ux:#49 item 4, design acct-10): a refused call's
+ * connect card addressed to one person, "{agent} wants to use your {app} account". Server-scoped,
+ * default off, not seeded; missing = off. Off: the card stays today's open one. Turned on once the
+ * clients draw the addressed card ("Not now" / "Use my account" for the addressee only): an older
+ * client shows an addressed card's picker to everyone. Needs `mcp_personal_accounts` too.
+ */
+export const MCP_ACCOUNT_REQUEST_CARD_FEATURE_FLAG_KEY = "mcp_account_request_card";
+/**
+ * The MCP account model (#wg-apps-ux:#61, page "MCP 账号结构"): an App has only accounts (one
+ * shared, one per person), an Agent uses exactly one or none, exclusions are per (App, Agent).
+ * Server-scoped, default off, not seeded; missing = off (the old connections / default / pins
+ * rule). Turned on per Server only after scripts/mcp-account-backfill.ts and
+ * scripts/mcp-account-diff.ts ran on it with `unexplained = 0`. Owner: AppFather; touches
+ * permissions: yes (who may use whose account).
+ */
+export const MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY = "mcp_account_model";
+/**
+ * MCP App sign-in finished by the desktop app (#proj-desktop:#63): the start route accepts
+ * `appCompletion` (system browser, loopback, PKCE proof at completion). Server-scoped, default off,
+ * not seeded; missing = off. Off: a start with `appCompletion` is refused with
+ * `managed_mcp_app_completion_unavailable` and the desktop falls back to Open in Browser; sign-ins
+ * already waiting for the app cannot complete. Turn on only after every replica runs the release
+ * that registers the attempt cleanup task.
+ */
+export const MCP_DESKTOP_APP_COMPLETION_FEATURE_FLAG_KEY = "mcp_desktop_app_completion";
 /**
  * Workspace Artifacts (docs/development/workspace-artifacts.md): Artifacts as a
  * native Raft object (metadata and permissions in the `app_artifacts` schema).
@@ -266,6 +427,13 @@ export const DESKTOP_SERVER_VIEWS_LAB_KEY = "desktop_server_views";
 export const MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS: ReadonlySet<string> = new Set([
   DESKTOP_SERVER_VIEWS_FEATURE_FLAG_KEY,
 ]);
+
+/**
+ * The Feishu bridge (design "飞书 bridge MVP"): its settings card in
+ * Settings › IM bridges, its routes and its workers. Production turns it on
+ * per plan with the same rules as `slack_bridge_v0`.
+ */
+export const FEISHU_BRIDGE_FEATURE_FLAG_KEY = "feishu_bridge_v0";
 
 export const SLACK_BRIDGE_FEATURE_FLAG_KEYS = {
   master: "slack_bridge_v0",
@@ -394,6 +562,7 @@ export const APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY = "app_notification_wa
  * history-only notices as unread until then.
  */
 export const SYSTEM_MESSAGES_HISTORY_ONLY_FEATURE_FLAG_KEY = "system_messages_history_only";
+export const MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY = "message_edit_delete_v0";
 /**
  * Notifications noise cut, step 2c: on a server where it is on, the task lifecycle lines
  * (task.lifecycle_thread, task.created_summary, task.converted_summary;
@@ -437,6 +606,17 @@ export const PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY = "people_activity_rows_v0";
  */
 export const HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY = "held_cut_preview_unseen_v0";
 /**
+ * Open tool cap (#proj-raft-computer:#183 step 2). On, the Server sends
+ * `AgentConfig.openToolCap` and the Computer stops a turn whose open tool
+ * call has been silent for 3 hours while messages wait for the agent (the
+ * turn only, once per turn; the agent's next turn is told the call's result
+ * is unknown). Server-scoped, default off, not seeded (code-only), so it is
+ * on in staging under default-on and off in production until FFA turns it
+ * on; a missing flag or an evaluation failure reads as off. Off: an open
+ * tool call holds the turn however long it is silent, as before.
+ */
+export const OPEN_TOOL_CAP_FEATURE_FLAG_KEY = "open_tool_cap_v1";
+/**
  * Channel mute hint (#wg-ax:#51): the delivery of a top-level message in a
  * regular channel tells an agent, at 10, 20, 40, 80, 160 and then every 160
  * top-level messages since its last post there, how many have arrived and the
@@ -446,6 +626,17 @@ export const HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY = "held_cut_preview_unseen
  * off, and off keeps every delivery byte for byte and writes nothing.
  */
 export const CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY = "channel_mute_hint_v0";
+/**
+ * Open-card hint: while an agent's question card is open, the delivery to
+ * that agent of a message the asked person writes in the card's conversation
+ * or the card's own thread carries one Raft line naming the card and the
+ * command that withdraws it as handled by that message (shared
+ * openCardHint.ts, carried as `open_card_hint`). Once per card; no delivery
+ * is added. Server-scoped, default off, no rules; a missing flag or an
+ * evaluation failure reads as off, and off keeps every delivery byte for byte
+ * and reads and writes nothing.
+ */
+export const OPEN_CARD_HINT_FEATURE_FLAG_KEY = "open_card_hint_v0";
 /**
  * Add from a mention in a private or joint channel (#triage:#626): a person
  * who may add members to it (the Add members button's rule,
@@ -470,6 +661,29 @@ export const PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY = "private_mention_add_v0";
  * it refuses.
  */
 export const WORKER_V1_FEATURE_FLAG_KEY = "worker_v1";
+/**
+ * Bottega on the OAR host (#oar-raft:#79): admits the runtime for new agents
+ * (server runtimeAdmissionService.ts) and, for its agents, the agent page's
+ * Screen view (docs/contracts/agent-screen.md): the Server sends
+ * `AgentConfig.bottegaScreen`, keeps the screens the daemon sends and answers
+ * the view's read. Server-scoped, default off; off, nothing is sent, kept or
+ * shown.
+ */
+export const AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY = "agent_runtime_oar_bottega";
+/**
+ * Meta Muse Code on the OAR host (#oar-raft:#102): admits the `muse` runtime
+ * for new agents and switches (server runtimeAdmissionService.ts). Server-scoped,
+ * default off (covered by the `agent_runtime_oar_*` default-on exception); stays
+ * off for every user until live Meta account E2E (turns, device-code login, and
+ * usage windows) passes.
+ */
+export const AGENT_RUNTIME_OAR_MUSE_FEATURE_FLAG_KEY = "agent_runtime_oar_muse";
+/**
+ * Devin CLI on the OAR host (#oar-raft:#105): admits the `devin` runtime
+ * for new agents and switches (server runtimeAdmissionService.ts). Server-scoped,
+ * default off (covered by the `agent_runtime_oar_*` default-on exception).
+ */
+export const AGENT_RUNTIME_OAR_DEVIN_FEATURE_FLAG_KEY = "agent_runtime_oar_devin";
 /**
  * Reaction notices for agents (#wg-ax:#26): an agent is told when someone else
  * reacts to a message it sent, as one inbox item per message
@@ -624,6 +838,16 @@ export const REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY = "referral_source_prompt_v
  */
 export const DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY = "dm_main_timeline_lab_v0";
 /**
+ * #triage:#707: the agent API's read budgets (server services/agentApiReadLimits.ts)
+ * refuse with 429 RATE_LIMITED only where this is on for the calling agent's
+ * Server. Off (absent, the default): a read past its budget is still answered
+ * and traced (`agent_api.read_budget.over`), so the numbers are measured
+ * before they refuse anyone (Tenny). Server-scoped; read only for a read
+ * already past its budget, through the per-process flag cache; a failed read
+ * is off. In FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: on means "restrict".
+ */
+export const AGENT_API_READ_BUDGETS_ENFORCE_FEATURE_FLAG_KEY = "agent_api_read_budgets_enforce_v0";
+/**
  * "Waiting on you" on a task's Activity row (shared taskWaitingOnYou.ts,
  * docs/contracts/notifications.md "Task waiting on you"): a person's
  * `kind: "task"` row in GET /channels/inbox and an agent's task row in
@@ -680,3 +904,21 @@ export const TASK_REPLY_HUMAN_NO_FOLLOW_FEATURE_FLAG_KEY = "task_reply_human_no_
  * decimal variant in [0, 1] sets the sample rate.
  */
 export const PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY = "trace_sample.mobile.push_delivery";
+
+/**
+ * Failed Turn Notice & Retry (#proj-runtime:#139, design artifact v6).
+ * Server-scoped, default OFF: gates daemon `agent:turn_failed` reporting,
+ * server failed-turn notice storage/reads/fan-out, manual Retry dispatch,
+ * and web/desktop composer failed-turn line + popover.
+ */
+export const FAILED_TURN_NOTICE_FEATURE_FLAG_KEY = "failed_turn_notice";
+
+/**
+ * Quota Reset Auto-Resume (#proj-runtime:#151, cs76).
+ * Server-scoped, default OFF in prod: when on, eligible `quota_exhausted`
+ * failed turns (whose `resetsAt` lands inside the row's 24h TTL) automatically
+ * resume 15s after `resetsAt` (or upon Computer reconnect if offline), bounded
+ * by per-turn, 30m, and unattended-streak caps, and Web displays automatic
+ * resume copy without locally clearing the notice at `resetsAt`.
+ */
+export const QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY = "quota_reset_auto_resume_v0";

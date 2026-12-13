@@ -132,6 +132,96 @@ test("GET /messages/sync rejects a since_horizon that is not a decimal xid8", as
   assert.equal(repeated.status, 400);
 });
 
+// #proj-deploy:#77: a fuzzed limit / since_seq reached SQL (a negative LIMIT,
+// a seq no bigint holds) and came back as a 500, with and without channel_id.
+test("GET /messages/sync refuses a limit that is not a positive whole number with 400 invalid_limit, not a 500", async ({ seed, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  const client = http.as(owner, server);
+  for (const scope of [`&channel_id=${channel.id}`, ""]) {
+    for (const bad of ["-1", "-500", "1.5", "abc", "NaN", "Infinity", "-Infinity", "1e3", "+5", " 5", "0x10"]) {
+      const res = await client.get(`/api/messages/sync?since_seq=0${scope}&limit=${encodeURIComponent(bad)}`);
+      assert.equal(res.status, 400, `${bad} ${scope}`);
+      assert.deepEqual(await res.json(), {
+        error: "limit must be a positive whole number",
+        code: "invalid_limit",
+        errorCode: "invalid_limit",
+      });
+    }
+    // A repeated parameter arrives as an array: refused too.
+    const repeated = await client.get(`/api/messages/sync?since_seq=0${scope}&limit=1&limit=2`);
+    assert.equal(repeated.status, 400, scope);
+  }
+});
+
+test("GET /messages/sync refuses a since_seq that is not a non-negative safe whole number with 400 invalid_since_seq, not a 500", async ({ seed, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  const client = http.as(owner, server);
+  for (const scope of [`&channel_id=${channel.id}`, ""]) {
+    for (const bad of ["-1", "1.5", "abc", "NaN", "Infinity", "-Infinity", "1e30", "9007199254740992", "99999999999999999999", "+1"]) {
+      const res = await client.get(`/api/messages/sync?since_seq=${encodeURIComponent(bad)}${scope}`);
+      assert.equal(res.status, 400, `${bad} ${scope}`);
+      assert.deepEqual(await res.json(), {
+        error: "since_seq must be a non-negative whole number",
+        code: "invalid_since_seq",
+        errorCode: "invalid_since_seq",
+      });
+    }
+    const repeated = await client.get(`/api/messages/sync?since_seq=0&since_seq=1${scope}`);
+    assert.equal(repeated.status, 400, scope);
+  }
+});
+
+test("GET /messages/sync keeps its defaults: absent or empty since_seq is 0; absent, empty or 0 limit is 200; a large limit is capped", async ({ seed, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  const client = http.as(owner, server);
+  const m1 = await seed.message({ channel, author: owner, content: "m1" });
+  await seed.message({ channel, author: owner, content: "m2" });
+  await seed.message({ channel, author: owner, content: "m3" });
+  const contents = async (query: string) => {
+    const res = await client.get(`/api/messages/sync?channel_id=${channel.id}${query}`);
+    assert.equal(res.status, 200, query);
+    return (await res.json() as SyncedMessage[]).map((m) => m.content);
+  };
+  for (const query of ["", "&since_seq=", "&since_seq=0", "&limit=", "&limit=0", "&limit=500", "&limit=100000", "&limit=99999999999999999999", "&since_seq=0&limit=200"]) {
+    assert.deepEqual(await contents(query), ["m1", "m2", "m3"], query);
+  }
+  assert.deepEqual(await contents("&limit=1"), ["m1"]);
+  assert.deepEqual(await contents(`&since_seq=${m1.seq}`), ["m2", "m3"]);
+  assert.deepEqual(await contents(`&since_seq=${m1.seq}&limit=1`), ["m2"]);
+  // No channel_id (or an empty one): the server-wide read, unchanged.
+  // Other rows the seeding wrote elsewhere on the server may come too; only ours are compared.
+  for (const query of ["/api/messages/sync", "/api/messages/sync?since_seq=0&limit=200", "/api/messages/sync?channel_id=&since_seq="]) {
+    const res = await client.get(query);
+    assert.equal(res.status, 200, query);
+    const ours = (await res.json() as SyncedMessage[]).filter((m) => m.channelId === channel.id).map((m) => m.content);
+    assert.deepEqual(ours, ["m1", "m2", "m3"], query);
+  }
+});
+
+test("GET /messages/sync answers a malformed or repeated channel_id exactly as an unknown channel (404, same body), not a 500", async ({ seed, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  const client = http.as(owner, server);
+  const unknown = await client.get(`/api/messages/sync?since_seq=0&channel_id=${randomUUID()}`);
+  assert.equal(unknown.status, 404);
+  const unknownBody = await unknown.text();
+  for (const bad of ["not-a-uuid", `${channel.id}x`, channel.id.slice(0, -1), "'; select 1; --", "x".repeat(4096)]) {
+    const res = await client.get(`/api/messages/sync?since_seq=0&channel_id=${encodeURIComponent(bad)}`);
+    assert.equal(res.status, 404, bad.slice(0, 40));
+    assert.equal(await res.text(), unknownBody);
+  }
+  const repeated = await client.get(`/api/messages/sync?since_seq=0&channel_id=${channel.id}&channel_id=${channel.id}`);
+  assert.equal(repeated.status, 404);
+  assert.equal(await repeated.text(), unknownBody);
+});
+
 test("more late rows than the cap: none of them, X-Sync-Horizon-Reset: 1, the normal page still returned", async ({ seed, db, http }) => {
   const owner = await seed.human();
   const server = await seed.server({ owner });

@@ -14,7 +14,7 @@ import {
 } from "@botiverse/raft-shared";
 import type { ActionCardFormContext } from "./actionCardForms";
 import { actionCardSpecFor } from "./actionCardPresentation";
-import { questionAskFormHandler, QuestionCardExpiredError } from "./questionAskForm";
+import { questionAskFormHandler } from "./questionAskForm";
 
 const ALICE = "0b1e7c4e-1d2a-4f6b-9c3d-5e7f8a9b0c1d";
 const SCOUT = "7b2e8f3a-0c5d-4e4f-9a3b-2c3d4e5f6071";
@@ -107,9 +107,10 @@ test("a confirm (a question of one option): its option is the answer, as any cho
   assert.deepEqual(card!.forms!.answers!.fields.map((field) => field.type === "Choice" && [field.multiple, field.options.length, "other" in field]), [[false, 1, false], [false, 1, false]]);
 });
 
-test("a card past its expiresAt refuses under the lock (409 QUESTION_EXPIRED)", async () => {
-  await assert.rejects(validate({ window: { selected: ["tue"] } }, { ...QUESTION, expiresAt: "2001-01-01T00:00:00.000Z" }), (err: unknown) =>
-    err instanceof QuestionCardExpiredError && err.status === 409 && err.code === "QUESTION_EXPIRED");
+test("a card past its expiresAt is still answered: its expiry is soft (#triage:#763)", async () => {
+  const out = await validate({ window: { selected: ["tue"] } }, { ...QUESTION, expiresAt: "2001-01-01T00:00:00.000Z" });
+  assert.ok("input" in out);
+  assert.deepEqual(out.input.answers.window, { kind: "choice", selected: ["tue"] });
 });
 
 test("one assembly: the server's card is shared buildQuestionAskCard's, asked and answered (the answered one keeps no form)", () => {

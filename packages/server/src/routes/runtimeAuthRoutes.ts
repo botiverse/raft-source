@@ -256,7 +256,9 @@ async function runtimeUpgradeOn(serverId: string, userId: string): Promise<boole
 /**
  * Whether the web offers Upgrade for this Computer's runtimes: the flag is on,
  * the viewer may sign its runtimes in, and the Computer is online and runs a
- * runtime's updater (DAEMON_CAPABILITY_RUNTIME_UPGRADE). Offered: the runtimes
+ * runtime's updater with post-failure broken-CLI detection
+ * (DAEMON_CAPABILITY_RUNTIME_UPGRADE + DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK).
+ * Offered: the runtimes
  * its last status report named upgradable (possibly none), with the update
  * checks it reported for them (`updates`, possibly none); null otherwise.
  */
@@ -700,22 +702,28 @@ export function mountRuntimeAuthRoutes(serverRouter: Router): void {
         sendRateLimited(res);
         return;
       }
+      const wantsBrokenOutcome = req.body?.brokenOutcome === true;
       await answerMachineWait(req, res, async (): Promise<MachineOperationAnswer> => {
         const startedAt = Date.now();
         try {
           const reply = await orchestrator.upgradeRuntime(actors.machine.id, runtime);
           const parsed = runtimeUpgradeResultSchema.safeParse(reply);
           // An answer this server cannot read: an internal error, and nothing of it is traced or passed on.
-          const result: RuntimeUpgradeResult = parsed.success ? parsed.data : { kind: "error", code: "internal" };
+          const read: RuntimeUpgradeResult = parsed.success ? parsed.data : { kind: "error", code: "internal" };
+          // Only a page that opted in (`brokenOutcome: true`) reads `kind: "broken"`; an older tab's strict parse would refuse it.
+          const result: RuntimeUpgradeResult = read.kind === "broken" && !wantsBrokenOutcome
+            ? { kind: "failed", exitCode: read.exitCode }
+            : read;
           if (!parsed.success) addTraceEvent("runtime.upgrade.result_rejected", { machine_id: actors.machine.id, runtime });
           addTraceEvent("runtime.upgrade.result", {
             machine_id: actors.machine.id,
             runtime,
             user_id: req.userId,
-            outcome: result.kind,
-            ...(result.kind === "upgraded" ? { from_version: result.from, to_version: result.to } : {}),
-            ...("reason" in result ? { reason: result.reason } : {}),
-            ...("code" in result ? { code: result.code } : {}),
+            outcome: read.kind,
+            ...(read.kind === "upgraded" ? { from_version: read.from, to_version: read.to } : {}),
+            ...(read.kind === "failed" || read.kind === "broken" ? { exit_code: read.exitCode ?? "none" } : {}),
+            ...("reason" in read ? { reason: read.reason } : {}),
+            ...("code" in read ? { code: read.code } : {}),
             duration_ms: Date.now() - startedAt,
           });
           return { status: 200, body: { result } };

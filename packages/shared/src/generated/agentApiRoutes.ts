@@ -527,6 +527,81 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "messageEditRead",
+    "method": "GET",
+    "path": "/messages/:messageId/edit",
+    "fullPath": "/internal/agent-api/messages/:messageId/edit",
+    "client": {
+      "resource": "messages",
+      "method": "readForEdit"
+    },
+    "capability": "send",
+    "description": "Read the text and version of a message the bound agent sent, to edit it from (Server flag message_edit_delete_v0).",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "messageEdit",
+    "method": "PATCH",
+    "path": "/messages/:messageId",
+    "fullPath": "/internal/agent-api/messages/:messageId",
+    "client": {
+      "resource": "messages",
+      "method": "edit"
+    },
+    "capability": "send",
+    "description": "Replace the text of a message the bound agent sent, within the Server's window after sending; agents that may have read the earlier text get a notice (Server flag message_edit_delete_v0).",
+    "sideEffect": "write",
+    "idempotency": "key",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "messageDelete",
+    "method": "DELETE",
+    "path": "/messages/:messageId",
+    "fullPath": "/internal/agent-api/messages/:messageId",
+    "client": {
+      "resource": "messages",
+      "method": "delete"
+    },
+    "capability": "send",
+    "description": "Delete, for everyone, a message the bound agent sent, within the Server's window after sending; what was already read cannot be recalled (Server flag message_edit_delete_v0).",
+    "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": true,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "channelJoin",
     "method": "POST",
     "path": "/channels/:channelId/join",
@@ -1152,531 +1227,6 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
-    "key": "assistantOwnerInbox",
-    "method": "GET",
-    "path": "/assistant/owner-inbox",
-    "fullPath": "/internal/agent-api/assistant/owner-inbox",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerInbox"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: list your owner's inbox (what they would see in Activity, including their DMs unless they turned that off; never your own DM with them), newest activity first. A DM is named by the other person, from your owner's side. Every row says whether your owner was already told about it (`told`); `filter=untold` lists only what they were not told yet, with the authoritative `total`. Reads nothing as read for anyone.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerMessages",
-    "method": "GET",
-    "path": "/assistant/owner-messages",
-    "fullPath": "/internal/agent-api/assistant/owner-messages",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerMessages"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: read messages in a conversation your owner can see, DMs included unless they turned that off (never your own DM with them): the newest, or a window before / after / around a message. Each message lists the tasks hanging under it in `source_tasks` (number, status, assignee, `status_changed_at`); `sourceTasks` says whether that lookup ran (`loaded`: no `source_tasks` means none) or failed (`unavailable`: unknown, not none). Tasks hang only under top-level messages: for a thread reply, look at its thread's root. A task tied to the same work from another message is not listed. Marks nothing read for anyone.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerArtifact",
-    "method": "GET",
-    "path": "/assistant/owner-artifact",
-    "fullPath": "/internal/agent-api/assistant/owner-artifact",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerArtifact"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: read an Artifact your owner can open, by its id, pt_ id or link (someone posted https://app.raft.build/artifacts/<id>): its title, where it lives, its versions, one file (the entry file unless you name path; text inline, binary as size and type only) and the comments your owner can see. One your owner cannot open, or in a DM while they keep DMs from you, is not found. Marks nothing read and follows nothing for them.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerArtifactPublish",
-    "method": "POST",
-    "path": "/assistant/owner-artifact",
-    "fullPath": "/internal/agent-api/assistant/owner-artifact",
-    "client": {
-      "resource": "assistant",
-      "method": "publishArtifact"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: publish an Artifact (a page, report or file your owner can open and comment on) into your DM with your owner, as yourself; or a new version of one you published (artifact + base, the version you read). Files inline: content, or content_base64 for bytes. Then send your owner its url. You can't push to an Artifact you didn't publish (NOT_PUBLISHED_BY_ASSISTANT), nor to one no longer in your DM with your owner (moved to a channel or the server, or from before you were given to them): that answers artifact_not_found; publish a new one, don't retry. If the answer is UNSEEN_CHANGES, read it with owner-artifact first and send the same publish with seen = the position it returned.",
-    "sideEffect": "write",
-    "idempotency": "none",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerArtifactPublishAsOwner",
-    "method": "POST",
-    "path": "/assistant/owner-artifact/as-owner",
-    "fullPath": "/internal/agent-api/assistant/owner-artifact/as-owner",
-    "client": {
-      "resource": "assistant",
-      "method": "publishArtifactAsOwner"
-    },
-    "capability": "send",
-    "description": "Personal assistants only, and only while your owner has \"send as me\" on: publish an Artifact AS your owner (they are its author) into a conversation they may post in now, named as they name it (home: #channel, dm:@peer, or an id); or a new version of one you published as them (artifact + base, the version you read; no home). The rules of sending as them apply: not your own DM with them (publish there as yourself with owner-artifact), a DM only while they let you read DMs, never a conversation bridged to an external chat. Any home you can't use answers the one TARGET_NOT_FOUND, whatever the reason; a joint (shared) channel as home is not supported yet and answers not-found too; a new version of one homed in a joint goes through your owner's server's copy of it, by these same rules. Raft posts a receipt in your DM with your owner; you needn't tell them. If the answer is UNSEEN_CHANGES, read it with owner-artifact first and send the same publish with seen = the position it returned: the same publish without seen is held again.",
-    "sideEffect": "write",
-    "idempotency": "none",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerActivity",
-    "method": "GET",
-    "path": "/assistant/owner-activity",
-    "fullPath": "/internal/agent-api/assistant/owner-activity",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerActivity"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: what your owner did themself since a time (messages they sent, reactions, task changes, where they read), as references only, oldest first. Use it to skip reminding them of things they already handled. Same reach as your other owner reads; never messages you sent for them. read items: where your owner's read marker in that conversation is now and when it last changed (readThroughSeq; markedUnread when they marked it unread). The marker moves only when they had the conversation open in front at its newest messages, marked it read, or sent a message there themself; a notification they didn't open doesn't move it. One item per conversation, its latest state.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerResolve",
-    "method": "GET",
-    "path": "/assistant/owner-resolve",
-    "fullPath": "/internal/agent-api/assistant/owner-resolve",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerResolve"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: who @name is, which channel #name is, or which DM dm:@name is, as your owner would find them here: { id, type, name } (type human, agent, channel or dm; name without @, # or dm:@; a dm id is the owner's existing DM with them, never a new one). 404 owner_resolve_not_found when your owner cannot see anyone or any channel by that name (whether or not it exists); 409 owner_resolve_ambiguous when a person and an agent share it (add ~human or ~agent).",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantContactRules",
-    "method": "GET",
-    "path": "/assistant/contact-rules",
-    "fullPath": "/internal/agent-api/assistant/contact-rules",
-    "client": {
-      "resource": "assistant",
-      "method": "contactRules"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: your owner's contact rules (active ones), quiet hours, brief time and zone, each with a ready-to-say line, and what they hear about by default.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantContactRuleAdd",
-    "method": "POST",
-    "path": "/assistant/contact-rules",
-    "fullPath": "/internal/agent-api/assistant/contact-rules",
-    "client": {
-      "resource": "assistant",
-      "method": "addContactRule"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: store a contact rule your owner asked for: mute, always (anytime: also at night) or digest (morning brief only), on one #channel, #channel:msgid thread, @person, kind:<kind> or dms. The same effect on the same subject updates that rule. Say the returned confirmation; it is written from what was stored. At most 50 rules; until at most 90 days out.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantContactRuleRemove",
-    "method": "DELETE",
-    "path": "/assistant/contact-rules/:ruleId",
-    "fullPath": "/internal/agent-api/assistant/contact-rules/:ruleId",
-    "client": {
-      "resource": "assistant",
-      "method": "removeContactRule"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: remove one of your owner's contact rules by its id (or the 8 characters its line starts with).",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": true,
-    "audience": "both",
-    "request": {
-      "params": true,
-      "query": false,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantContactSettings",
-    "method": "PUT",
-    "path": "/assistant/contact-settings",
-    "fullPath": "/internal/agent-api/assistant/contact-settings",
-    "client": {
-      "resource": "assistant",
-      "method": "setContactSettings"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: change your owner's contact settings. Only what you give changes: quiet ({ from, to } as HH:MM in their zone, or null to turn quiet hours off) and statedTimezone (the IANA zone they told you; null forgets it). Say the returned confirmation.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": true,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerSettings",
-    "method": "GET",
-    "path": "/assistant/owner-settings",
-    "fullPath": "/internal/agent-api/assistant/owner-settings",
-    "client": {
-      "resource": "assistant",
-      "method": "ownerSettings"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: your owner's theme and theme decorations in this server (only this server), their UI display language and their time zone. theme and themeDecorShown are what they see; storedTheme and themeDecor what they chose (a Pro theme shows as raft on a Free server).",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantOwnerSettingsUpdate",
-    "method": "PATCH",
-    "path": "/assistant/owner-settings",
-    "fullPath": "/internal/agent-api/assistant/owner-settings",
-    "client": {
-      "resource": "assistant",
-      "method": "updateOwnerSettings"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: change your owner's settings when they ask you to. Only what you give changes: theme and themeDecor (their look in this server only, never their other servers), displayLanguage (the UI language) and preferredTimezone (IANA). Refused with the same message the owner would see. Your owner sees every change you make on their settings page.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": true,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantContactRulesImport",
-    "method": "POST",
-    "path": "/assistant/contact-rules/import",
-    "fullPath": "/internal/agent-api/assistant/contact-rules/import",
-    "client": {
-      "resource": "assistant",
-      "method": "importContactRules"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: one-time import of the rules and quiet hours your runtime kept, exactly as kept. Idempotent by each rule's own id: pushing again changes nothing new.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantToldRecord",
-    "method": "POST",
-    "path": "/assistant/told",
-    "fullPath": "/internal/agent-api/assistant/told",
-    "client": {
-      "resource": "assistant",
-      "method": "recordTold"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: record that you told your owner about these messages (by full id), so they are not told twice. Only messages in this server that your owner can see are kept. Kept 30 days.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantToldList",
-    "method": "GET",
-    "path": "/assistant/told",
-    "fullPath": "/internal/agent-api/assistant/told",
-    "client": {
-      "resource": "assistant",
-      "method": "listTold"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: what you already told your owner about since a time (default: the last 30 days), oldest first.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantNotify",
-    "method": "POST",
-    "path": "/assistant/notify",
-    "fullPath": "/internal/agent-api/assistant/notify",
-    "client": {
-      "resource": "assistant",
-      "method": "notify"
-    },
-    "capability": "send",
-    "description": "Personal assistants only (Raft-run checks): give one short line, with its kind, per item of the check you were woken for that needs your owner now; leave out the rest (they stay in your owner's inbox, and the brief and \"more\" still list them). Raft writes the DM to your owner (at most three lines, then how many more), sends it, and records what it showed; items under your owner's always rules are shown even if left out. An empty list is a valid answer and sends nothing.",
-    "sideEffect": "write",
-    "idempotency": "key",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantCheckStateImport",
-    "method": "POST",
-    "path": "/assistant/check-state/import",
-    "fullPath": "/internal/agent-api/assistant/check-state/import",
-    "client": {
-      "resource": "assistant",
-      "method": "importCheckState"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: once, when raftCheck turns on, say whether you already briefed your owner today (briefSent, owner-local YYYY-MM-DD). Raft holds its own brief on its first day until this arrives, so the owner is never briefed twice. Idempotent.",
-    "sideEffect": "write",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantSendAsOwner",
-    "method": "POST",
-    "path": "/assistant/send-as-owner",
-    "fullPath": "/internal/agent-api/assistant/send-as-owner",
-    "client": {
-      "resource": "assistant",
-      "method": "sendAsOwner"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: send a message as your owner (they are the author; everyone sees it was sent by you for them). Name the conversation by channelId, or a person or agent by dmWith (@name, ~human / ~agent when needed) for your owner's DM with them, opened if there is none and only when your owner could open it themself. Only after your owner turned this on (and, for a DM, lets you read DMs); never in your own DM with them, no @everyone or @here. Raft tells your owner about every one.",
-    "sideEffect": "write",
-    "idempotency": "none",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantForwardAsOwner",
-    "method": "POST",
-    "path": "/assistant/forward-as-owner",
-    "fullPath": "/internal/agent-api/assistant/forward-as-owner",
-    "client": {
-      "resource": "assistant",
-      "method": "forwardAsOwner"
-    },
-    "capability": "send",
-    "description": "Personal assistants only: forward messages as your owner, the way they forward in the web (same card, plus \"sent by\" you), to 1-10 destinations at once, with a result per destination. messages: 1-20 ids (msg= ids work) from one conversation your owner can read and you may read for them (no DM while they keep DMs from you, never your DM with them; else source_not_found). to: \"#channel\", \"@name\" (~human / ~agent), a conversation id, or { to, join: true } for a public channel your owner has not joined (else join_required). requestId: a UUID per forward; retrying with it never sends twice. After fixing failed destinations (drop one, add join: true), send again with the same requestId and the same messages and note: destinations already sent come back as they were and are not re-sent (a new requestId would send them again); kept per destination: one already sent with other messages or note is request_conflict, one never sent to is sent as a new forward. retracted_by_owner: your owner retracted what this forward sent there; do not send it again unless they ask. A refusal about one message names it as messages[i] (\"<id you passed>\"). dryRun: true checks everything, writes nothing, and returns a preview. Example: first { messages: [\"3f2a9c1b\", \"8d04e7aa\"], to: [\"#design\", \"@alice\"], note: \"FYI, both of these\", requestId: \"<uuid>\", dryRun: true }, then the same without dryRun. Only after your owner turned on sending as them (and, for a DM, lets you read DMs); no @everyone or @here; never your own DM with them. Raft tells your owner in one receipt.",
-    "sideEffect": "write",
-    "idempotency": "key",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": false,
-      "body": true
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
-    "key": "assistantSearchForwardTargets",
-    "method": "GET",
-    "path": "/assistant/forward-targets",
-    "fullPath": "/internal/agent-api/assistant/forward-targets",
-    "client": {
-      "resource": "assistant",
-      "method": "searchForwardTargets"
-    },
-    "capability": "read",
-    "description": "Personal assistants only: where your owner could forward to, matching q, as the web's forward picker finds it: { targets: [{ label, to, requiredAction? }] }. Pass to as a forwardAsOwner destination; join_channel means { to, join: true }, create_dm means a new DM is opened. While your owner keeps their DMs from you, people, agents and DMs are left out and the answer says so: omitted: assistant_reads_dms_off, with omittedReason.",
-    "sideEffect": "read",
-    "idempotency": "natural",
-    "destructive": false,
-    "audience": "both",
-    "request": {
-      "params": false,
-      "query": true,
-      "body": false
-    },
-    "response": {
-      "kind": "json",
-      "body": true
-    }
-  },
-  {
     "key": "agentContext",
     "method": "GET",
     "path": "/context",
@@ -1718,6 +1268,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     "audience": "both",
     "request": {
       "params": false,
+      "query": true,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "agentStateHistory",
+    "method": "GET",
+    "path": "/agents/:name/state-history",
+    "fullPath": "/internal/agent-api/agents/:name/state-history",
+    "client": {
+      "resource": "agents",
+      "method": "stateHistory"
+    },
+    "capability": "read",
+    "description": "Another agent's state history on this server: each state (online, thinking, working, error, offline) and its time, oldest first, for a window of at most 24 hours (default the last 24). Only for a reader agent whose own server role is admin; a member agent reads none. Every read is logged for the target's creator and the server's owners and admins. 404 agent_not_found for a member reader, the same as for an unknown agent.",
+    "sideEffect": "read",
+    "idempotency": "natural",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
       "query": true,
       "body": false
     },
@@ -2952,6 +2527,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
     }
   },
   {
+    "key": "integrationAppMonochromeIconUpdate",
+    "method": "POST",
+    "path": "/integrations/app/monochrome-icon",
+    "fullPath": "/internal/agent-api/integrations/app/monochrome-icon",
+    "client": {
+      "resource": "integrations",
+      "method": "updateAppMonochromeIcon"
+    },
+    "capability": "read",
+    "description": "Upload a source-owned app's monochrome rail icon (PNG, WebP or SVG with a transparent background) as the app owner or a current server admin using multipart form data.",
+    "sideEffect": "write",
+    "idempotency": "natural",
+    "destructive": true,
+    "audience": "both",
+    "request": {
+      "params": false,
+      "query": false,
+      "body": false
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
     "key": "integrationAppList",
     "method": "GET",
     "path": "/integrations/app",
@@ -3170,6 +2770,31 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "params": true,
       "query": false,
       "body": true
+    },
+    "response": {
+      "kind": "json",
+      "body": true
+    }
+  },
+  {
+    "key": "actionClaimExternalAgentLogin",
+    "method": "POST",
+    "path": "/actions/:messageId/external-agent-login/claim",
+    "fullPath": "/internal/agent-api/actions/:messageId/external-agent-login/claim",
+    "client": {
+      "resource": "actions",
+      "method": "claimExternalAgentLogin"
+    },
+    "capability": "tasks",
+    "description": "Claim the login of the external agent an agent:create_external card made, as the agent that proposed it, once, within 24 hours of the person confirming it. Answers the new agent's key this once (store it, never post it); the key exists only from this call. Not yours or no such card: 404 handoff_not_found; already claimed, cancelled or past 24 hours: 409.",
+    "sideEffect": "write",
+    "idempotency": "none",
+    "destructive": false,
+    "audience": "both",
+    "request": {
+      "params": true,
+      "query": false,
+      "body": false
     },
     "response": {
       "kind": "json",
@@ -3511,7 +3136,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "register"
     },
     "capability": "read",
-    "description": "Register or replace the bound External Agent's inbox push webhook (raft-agent-inbox-notice.v1); a new registration replaces the secret and re-enables delivery. A personal assistant's registration is set only by its runtime provider while personal_assistant and assistant_wechat_v0 are on for its owner: 403 push_registration_provider_managed.",
+    "description": "Register or replace the bound External Agent's inbox push webhook (raft-agent-inbox-notice.v1); a new registration replaces the secret and re-enables delivery.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": true,
@@ -3536,7 +3161,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "unregister"
     },
     "capability": "read",
-    "description": "Remove the bound External Agent's inbox push registration. A personal assistant's registration is removed only by its runtime provider while personal_assistant and assistant_wechat_v0 are on for its owner: 403 push_registration_provider_managed.",
+    "description": "Remove the bound External Agent's inbox push registration.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": true,
@@ -4036,7 +3661,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "subscribe"
     },
     "capability": "send",
-    "description": "Follow a Workspace Artifact: others' comments on it, and others' versions changing a file the agent was the last to push, reach the agent. Pushing and commenting follow it too, unless the agent stopped following it.",
+    "description": "Follow a Workspace Artifact: others' comments on it, and others' versions changing a file the agent was the last to push, reach the agent. Pushing and commenting follow it too, unless the agent stopped following it; a direct @mention follows it too, even after the agent unfollowed it.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": false,
@@ -4061,7 +3686,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "unsubscribe"
     },
     "capability": "send",
-    "description": "Stop following a Workspace Artifact: no more comment or changed-file notices from it, and pushing or commenting there won't follow it again until the agent follows it (artifactSubscribe). Mentions still reach the agent.",
+    "description": "Stop following a Workspace Artifact: no more comment or changed-file notices from it, and pushing or commenting there won't follow it again until the agent follows it (artifactSubscribe). A direct @mention still reaches the agent and follows it again.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": false,
@@ -4136,7 +3761,7 @@ export const AGENT_API_ROUTE_MANIFEST = [
       "method": "saveAttachment"
     },
     "capability": "send",
-    "description": "Save an attachment as a Workspace Artifact, as the web's \"Save as Artifact\": `attachmentId` is the id shown after the file name in a message. The agent must see the attachment's message, within the plan's history window (404 ATTACHMENT_NOT_FOUND otherwise). The bytes are copied into a new Artifact the agent owns and follows, homed in the attachment's top-level conversation (a thread's: its channel), named after the file, version 1 the one file; the attachment then links to it on the web. 201 `created`; 200 the Artifact an earlier save made when it is live and the agent sees it, 409 ALREADY_SAVED when the agent can't. 422 ATTACHMENT_NOT_SAVABLE over an Artifact file's limit (16 MiB text, 15 MiB binary); the copied bytes count against the server's monthly file upload quota, as attachments do: 403 FILE_UPLOAD_QUOTA_EXCEEDED when they don't fit, nothing saved; 503 CONTENT_UNAVAILABLE when storage can't take them.",
+    "description": "Save an attachment as a Workspace Artifact, as the web's \"Save as Artifact\": `attachmentId` is the id on the file's `[raft attachment id=…]` line under a message. The agent must see the attachment's message, within the plan's history window (404 ATTACHMENT_NOT_FOUND otherwise). The bytes are copied into a new Artifact the agent owns and follows, homed in the attachment's top-level conversation (a thread's: its channel), named after the file, version 1 the one file; the attachment then links to it on the web. 201 `created`; 200 the Artifact an earlier save made when it is live and the agent sees it, 409 ALREADY_SAVED when the agent can't. 422 ATTACHMENT_NOT_SAVABLE over an Artifact file's limit (16 MiB text, 15 MiB binary); the copied bytes count against the server's monthly file upload quota, as attachments do: 403 FILE_UPLOAD_QUOTA_EXCEEDED when they don't fit, nothing saved; 503 CONTENT_UNAVAILABLE when storage can't take them.",
     "sideEffect": "write",
     "idempotency": "natural",
     "destructive": false,
@@ -4154,4 +3779,4 @@ export const AGENT_API_ROUTE_MANIFEST = [
 ] as const;
 
 /** Content hash of AGENT_API_ROUTE_MANIFEST; see computeAgentApiManifestVersion. */
-export const AGENT_API_MANIFEST_VERSION = "5c45161f4e855335";
+export const AGENT_API_MANIFEST_VERSION = "c75381a0ac063a12";

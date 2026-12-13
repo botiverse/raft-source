@@ -474,7 +474,7 @@ test("full Postgres Docker args enable bounded logical replication on the shared
   );
 });
 
-test("CDC manifest covers the exact 20-table publication and deliberate versioned aliases", () => {
+test("CDC manifest covers the exact 21-table publication and deliberate versioned aliases", () => {
   assert.deepEqual([...RISINGWAVE_PUBLICATION_TABLES], [
     "channels",
     "messages",
@@ -496,8 +496,9 @@ test("CDC manifest covers the exact 20-table publication and deliberate versione
     "inbox_target_mute_states",
     "servers",
     "tasks",
+    "read_model_heartbeats",
   ]);
-  assert.equal(new Set(RISINGWAVE_PUBLICATION_TABLES).size, 20);
+  assert.equal(new Set(RISINGWAVE_PUBLICATION_TABLES).size, 21);
   assert.deepEqual(RISINGWAVE_CDC_TABLES.map((table) => table.name), [
     "rw_channels",
     "rw_messages",
@@ -789,6 +790,7 @@ test("release-QA uses production CDC columns while retaining the raftdev view gr
     "rw_joint_channel_members_v1", "rw_joint_channel_admissions_v1",
     "rw_joint_membership_departures_v1", "rw_joint_membership_removals_v1",
     "rw_joint_entry_server_members_v1", "rw_joint_entry_projections_v1",
+    "rw_read_model_heartbeats",
   ];
   assert.deepEqual([...rendered.contract.publication_tables].sort(),
     [...RISINGWAVE_PUBLICATION_TABLES, "read_mutation_authorities"].sort());

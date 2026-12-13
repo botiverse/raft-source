@@ -136,6 +136,8 @@ export const SIDEBAR_TOGGLE_SHORTCUT: ShortcutCombo = { mod: true, key: "\\" };
 export const SHORTCUT_HELP_SHORTCUT: ShortcutCombo = { mod: true, key: "/" };
 /** Send as task from the composer (MessageInput handles it, with ⌘ or Ctrl on any platform). */
 export const SEND_AS_TASK_SHORTCUT: ShortcutCombo = { mod: true, shift: true, key: "Enter" };
+/** Toggle voice dictation in a message or Artifact comment box (⌘⇧S / Ctrl+Shift+S, Google Docs convention). */
+export const VOICE_DICTATION_SHORTCUT: ShortcutCombo = { mod: true, shift: true, key: "S" };
 
 /** ⌘K / Ctrl+K, through the registry's one matcher (features/shortcuts/match.ts): ⌘K on a Russian layout too. */
 export function isGlobalSearchShortcut(

@@ -1,10 +1,14 @@
-import { Children, isValidElement, useMemo } from "react";
-import type { ReactNode } from "react";
+import { Children, isValidElement, useCallback, useMemo } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
+import { WrapText } from "lucide-react";
 import { CodeBlock as RuiCodeBlock, CodeBlockActions, CodeBlockBody, CodeBlockPre } from "@botiverse/raft-ui";
+import { CodeBlockWrapToggle } from "@botiverse/raft-ui/wip";
 import CopyButton from "../ui/CopyButton";
 import CopyIconButton from "../ui/CopyIconButton";
+import { useCodeBlockWrap, writeCodeBlockWrap } from "../../store/codeBlockWrapPreference";
 import { codeLanguageClass } from "./codeBlockLanguages";
+import { keepInPlace } from "./keepInPlace";
 import ShikiHighlightedCode from "./ShikiHighlightedCode";
 
 export function extractCodeBlockText(node: ReactNode): string {
@@ -45,6 +49,13 @@ interface CodeBlockProps {
   /** Hosts that provide their own copy affordance (e.g. the Mermaid toolbar)
    *  hide the hover copy icon so the same action never appears twice. */
   showCopyButton?: boolean;
+  /** A toggle before Copy that wraps the long lines (raft-ui CodeBlock,
+   *  "Behavior"): fenced code in Markdown, read in a narrow column. Long lines
+   *  scroll until people press it; the choice is remembered in this browser
+   *  for every block that has the toggle (store/codeBlockWrapPreference).
+   *  Needs the copy button's layout: with `showCopyButton={false}` the code
+   *  is a plain `pre` and doesn't wrap. */
+  wrapToggle?: boolean;
 }
 
 export default function CodeBlock({
@@ -55,8 +66,16 @@ export default function CodeBlock({
   language,
   wrapperClassName = "group relative my-2",
   showCopyButton = true,
+  wrapToggle = false,
 }: CodeBlockProps) {
   const { formatMessage } = useIntl();
+  const wrapChoice = useCodeBlockWrap();
+  const onWrapChange = useCallback((wrap: boolean) => writeCodeBlockWrap(wrap ? "wrap" : "scroll"), []);
+  const keepToggleInPlace = useCallback(
+    (event: MouseEvent<HTMLElement>) =>
+      keepInPlace(event.currentTarget, event.currentTarget.closest("[data-code-block]")),
+    [],
+  );
   const extractedCodeText = useMemo(() => extractCodeBlockText(children), [children]);
   const codeText = code ?? extractedCodeText;
   const codeClassName = codeLanguageClass(language);
@@ -88,9 +107,30 @@ export default function CodeBlock({
   // hover-revealed, chrome-less affordance (index.css .r-code-copy), like the
   // bookmark button on a message row; `group` lets it show on hover.
   return (
-    <RuiCodeBlock data-code-block="" className="group">
+    <RuiCodeBlock
+      data-code-block=""
+      className="group"
+      wrap={wrapToggle && wrapChoice === "wrap"}
+      onWrapChange={wrapToggle ? onWrapChange : undefined}
+    >
       <CodeBlockBody className={bodyClassName}>
         <CodeBlockActions>
+          {/* Shows only while a line is wider than the block: CodeBlockPre
+              measures it, so a block that fits has Copy alone. Revealed on
+              hover at Copy's strength (index.css .r-code-copy); pressed, it
+              stays at full strength, since it then says the lines wrap. */}
+          {wrapToggle ? (
+            <CodeBlockWrapToggle
+              className="opacity-0 group-hover:opacity-55 focus-visible:opacity-55 [@media(hover:none)]:opacity-55 hover:opacity-100! data-pressed:opacity-100!"
+              // Every message's code block re-wraps; the pressed one stays
+              // under the pointer while the ones above it change height.
+              onClickCapture={keepToggleInPlace}
+              title={formatMessage({ id: "ui.codeBlock.wrapLines" })}
+              aria-label={formatMessage({ id: "ui.codeBlock.wrapLines" })}
+            >
+              <WrapText className="size-3.5" aria-hidden />
+            </CodeBlockWrapToggle>
+          ) : null}
           <CopyButton text={codeText} resetKey={codeText} enabled={Boolean(codeText)}>
             {({ copied, disabled, onClick, onMouseDown }) => (
               <CopyIconButton

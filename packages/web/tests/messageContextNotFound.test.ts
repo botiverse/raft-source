@@ -139,3 +139,50 @@ test("a reloaded address whose message is gone opens at the latest quietly; an o
     ["user_action", "search", undefined, true],
   ]);
 });
+
+// #triage:#713: the context read can answer "not found" for a message the channel's latest page then holds (a
+// read that raced the message, an answer for an earlier conversation): it is there, so the window shows it, with
+// no "Message not found" and no not-found state on the window.
+test("a 404 whose message is in the latest page the fallback loads highlights it, with no toast", async () => {
+  const seen: Array<Record<string, unknown>> = [];
+  __setMessageNotFoundEmitterForTest((_name, attrs) => seen.push(attrs));
+  const h = createMessageWindowHarness();
+  try {
+    useMessageStore.setState({ pendingNotFoundToast: false });
+    h.enqueueContextPages(Promise.reject({ response: { status: 404, data: { code: "message_not_found" } } }));
+    h.enqueueChannelPages([message(1), { ...message(2), id: "m-target" }]);
+    await h.loadMessageContext(CHANNEL_ID, "m-target");
+    await flushAsyncWork();
+    const state = useMessageStore.getState();
+    assert.deepEqual(h.snapshot(CHANNEL_ID).messageIds, ["m-1", "m-target"]);
+    assert.equal(state.pendingNotFoundToast, false, "no toast for a message that is there");
+    assert.equal(state.contextLoadError, null);
+    assert.equal(state.highlightedMessageId, "m-target");
+  } finally {
+    h.restore();
+    __setMessageNotFoundEmitterForTest(null);
+    __resetMessageNotFoundTraceForTest();
+    useMessageStore.setState({ pendingNotFoundToast: false });
+  }
+  assert.deepEqual(seen.map((attrs) => [attrs.surface, attrs.shown]), [["chat_window", false]]);
+});
+
+test("a 404 whose message is only in a cached bucket the failed fallback read left still says so", async () => {
+  const h = createMessageWindowHarness();
+  try {
+    // M cached from an earlier window, not from a read this open trusts (no cache hit for the jump).
+    h.primeWindow(CHANNEL_ID, [message(1), { ...message(2), id: "m-target" }]);
+    useMessageStore.setState({ historyFetchedChannels: {}, pendingNotFoundToast: false });
+    h.enqueueContextPages(Promise.reject({ response: { status: 404, data: { code: "message_not_found" } } }));
+    h.enqueueChannelPages(Promise.reject(new Error("Network Error")));
+    await h.loadMessageContext(CHANNEL_ID, "m-target");
+    await flushAsyncWork();
+    const state = useMessageStore.getState();
+    assert.equal(state.pendingNotFoundToast, true, "a stale cached copy is no proof the message is there");
+    assert.equal(state.contextLoadError, CONTEXT_NOT_FOUND_ERROR);
+    assert.notEqual(state.highlightedMessageId, "m-target");
+  } finally {
+    h.restore();
+    useMessageStore.setState({ pendingNotFoundToast: false });
+  }
+});

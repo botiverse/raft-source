@@ -79,7 +79,7 @@ function lowerByLocalRead(scopeId: string, kind: "channel" | "thread" = "channel
     ledgerOf: () => null,
     before: [row(4)],
     stages: [["ledger", [row(4)]], ["local_read", [row(0)]], ["projection", [row(0)]]],
-    reason: "realtime_fallback", trigger: "message_new", rowPosition: true, now: Date.now(),
+    reason: "realtime_fallback", trigger: "message_new", now: Date.now(),
   });
 }
 

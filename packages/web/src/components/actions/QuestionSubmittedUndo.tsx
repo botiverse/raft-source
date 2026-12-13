@@ -30,9 +30,12 @@ import { Button } from "@botiverse/raft-ui";
 /** How long after the row appears a press still belongs to the one that submitted. */
 const UNDO_SETTLE_MS = 500;
 
-/** What waits for the Undo: an answer ("Submitted"), or closing the card without one ("Closed"). */
-type UndoableStep = "submitted" | "closed";
-const STEP_LABEL = { submitted: "actionCard.question.submitted", closed: "actionCard.question.status.closed" } as const;
+/**
+ * What waits for the Undo: an answer ("Submitted"), closing the card without one ("Closed"), or an
+ * account-request card's Not now ("Skipped", mcpAccountRequestCard.tsx).
+ */
+type UndoableStep = "submitted" | "closed" | "skipped";
+const STEP_LABEL = { submitted: "actionCard.question.submitted", closed: "actionCard.question.status.closed", skipped: "actionCard.mcpAccountRequest.skippedShort" } as const;
 
 export function QuestionSubmittedUndo({ onUndo, scope, className, said = "submitted", returnFocus }: {
   onUndo: () => void;
@@ -64,11 +67,11 @@ export function QuestionSubmittedUndo({ onUndo, scope, className, said = "submit
     });
   }, [onUndo, returnFocus, scope]);
   return (
-    <div className={`flex min-w-0 items-center text-callout text-foreground-muted ${className ?? ""}`} data-question-submit-waiting="">
+    // Undo is the step on "Submitted": an outline Button 8px after it, chip height (Kirby, #triage:#710 item 14).
+    // It is drawn only while the answer waits, and goes (not greyed out) when the wait ends.
+    <div className={`flex min-w-0 items-center gap-2 text-callout text-foreground-muted ${className ?? ""}`} data-question-submit-waiting="">
       <span>{formatMessage({ id: STEP_LABEL[said] })}</span>
-      {/* The `·` is drawn (CSS), as CommittedByLine's: punctuation, not copy, and not read aloud. */}
-      <span aria-hidden="true" className="mx-1 before:content-['·']" data-question-submit-dot="" />
-      <Button ref={buttonRef} type="button" variant="ghost" size="sm" onClick={undo} onKeyDown={ignoreRepeatedKey} data-question-submit-undo="">
+      <Button ref={buttonRef} type="button" variant="outline" size="compact" className="shrink-0" onClick={undo} onKeyDown={ignoreRepeatedKey} data-question-submit-undo="">
         {formatMessage({ id: "actionCard.question.undo" })}
       </Button>
     </div>

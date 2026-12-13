@@ -1,19 +1,19 @@
 import type { MessageAttachment } from "../../store/messageStore";
 import { isHeicImageMimeType, normalizeImageMimeType } from "../../utils/imageMimeTypes";
 
-type ImageGalleryPreviewSource = Pick<MessageAttachment, "id" | "localPreviewUrl" | "thumbnailUrl" | "rasterPreviewUrl">;
+type ImageGalleryPreviewSource = Pick<MessageAttachment, "id" | "localPreviewUrl" | "thumbnailUrl" | "rasterPreviewUrl" | "hasThumbnail">;
 
 export function isPreviewableImageAttachment(att: MessageAttachment): boolean {
   const mimeType = normalizeImageMimeType(att.mimeType);
   if (mimeType === "image/svg+xml") {
-    return Boolean(att.thumbnailUrl || att.rasterPreviewUrl);
+    return Boolean(att.thumbnailUrl || att.rasterPreviewUrl || att.hasThumbnail);
   }
   // HEIC/HEIF previews only through a raster the browser can decode: the
   // server thumbnail, or a local preview the composer already decoded. The raw
   // file is never an inline source (broken image outside Safari), so without
   // one it is a file card.
   if (isHeicImageMimeType(mimeType)) {
-    return Boolean(att.thumbnailUrl || att.rasterPreviewUrl || att.localPreviewUrl);
+    return Boolean(att.thumbnailUrl || att.rasterPreviewUrl || att.localPreviewUrl || att.hasThumbnail);
   }
   return mimeType.startsWith("image/");
 }
@@ -28,6 +28,12 @@ export function shouldFetchImageInlineFallback(
   return !att.localPreviewUrl && !att.thumbnailUrl && !att.rasterPreviewUrl;
 }
 
+export interface ImageInlineFallbackSpec {
+  id: string;
+  hasThumbnail: boolean;
+  rasterOnly: boolean;
+}
+
 export function buildImageInlineFallbackKey(
   attachments: readonly MessageAttachment[] | null | undefined,
 ): string {
@@ -37,12 +43,30 @@ export function buildImageInlineFallbackKey(
       !isOptimisticAttachment(att) &&
       shouldFetchImageInlineFallback(att)
     )
-    .map((att) => att.id)
+    .map((att) => {
+      if (!att.hasThumbnail) return att.id;
+      const mimeType = normalizeImageMimeType(att.mimeType);
+      const rasterOnly = mimeType === "image/svg+xml" || isHeicImageMimeType(mimeType);
+      return rasterOnly ? `${att.id}:r` : `${att.id}:t`;
+    })
     .join("|");
 }
 
+export function parseImageInlineFallbackKey(key: string): ImageInlineFallbackSpec[] {
+  if (!key) return [];
+  return key.split("|").map((token) => {
+    const colon = token.lastIndexOf(":");
+    if (colon > 0) {
+      const suffix = token.slice(colon + 1);
+      if (suffix === "r") return { id: token.slice(0, colon), hasThumbnail: true, rasterOnly: true };
+      if (suffix === "t") return { id: token.slice(0, colon), hasThumbnail: true, rasterOnly: false };
+    }
+    return { id: token, hasThumbnail: false, rasterOnly: false };
+  });
+}
+
 export function splitImageInlineFallbackKey(key: string): string[] {
-  return key ? key.split("|") : [];
+  return parseImageInlineFallbackKey(key).map((spec) => spec.id);
 }
 
 export function getImageGalleryPreviewSrc(

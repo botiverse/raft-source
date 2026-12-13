@@ -379,6 +379,7 @@ const SEA_SOURCE_ALIASES = {
   "@botiverse/raft-daemon/core": join(DAEMON_ROOT, "src", "core.ts"),
   "@botiverse/raft-daemon/bundled-cli": join(DAEMON_ROOT, "src", "bundledRaftCli.ts"),
   "@botiverse/raft-daemon/runtime-detection-child": join(DAEMON_ROOT, "src", "runtimeDetectionChild.ts"),
+  "@botiverse/raft-daemon/pi-model-detection-child": join(DAEMON_ROOT, "src", "piModelDetectionChild.ts"),
   "@botiverse/raft-daemon/context-view-restore-child": join(DAEMON_ROOT, "src", "agentContextView", "contextViewRestoreChild.ts"),
   "@botiverse/raft/dist/index.js": join(CLI_ROOT, "src", "index.ts"),
 };
@@ -971,7 +972,7 @@ function smokeNativeBinary({ outBinary, platform, arch, version, daemonVersion, 
   }
   console.log(`[verify] ${outBinary} context view restore child answered, heap limit ${restoreHeapLimit} MB`);
 
-  // RFC 060: the OAR host loads OAR's runtimes (grok, qwen, qoder, dsh), their
+  // RFC 060: the OAR host loads OAR's runtimes (grok, qwen, qoder, dsh, bottega, muse, devin), their
   // session paths and the observe entry lazily; load them from the binary as a
   // launch would.
   const oarResult = spawnSync(outBinary, ["__verify-bundled-oar"], {

@@ -4,7 +4,6 @@ import type { LinkLabel } from "@botiverse/porthole";
 import type { ArtifactContentLink, ArtifactId, ArtifactWebLinks } from "@botiverse/raft-shared";
 
 import { artifactLinkLabels } from "./artifactLinkLabels";
-import { artifactSource } from "./artifactSource";
 
 /**
  * Where a version's links to other Artifacts come from: the signed-in links route
@@ -14,8 +13,10 @@ import { artifactSource } from "./artifactSource";
 export type ArtifactLinksLoader = (id: ArtifactId, version: number) => Promise<ArtifactWebLinks>;
 
 /** The signed-in links route, through the Artifacts source; a source without it (the fake) labels nothing. */
-export const signedInArtifactLinks: ArtifactLinksLoader = (id, version) =>
-  artifactSource().links?.(id, version) ?? Promise.resolve({ version, links: [] });
+export const signedInArtifactLinks: ArtifactLinksLoader = async (id, version) => {
+  const { artifactSource } = await import("./artifactSource");
+  return artifactSource().links?.(id, version) ?? { version, links: [] };
+};
 
 const NONE: readonly LinkLabel[] = [];
 

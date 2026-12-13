@@ -177,18 +177,34 @@ test("429 backoff merges the old batch with rows accepted before retry", async (
 });
 
 test("single-token bucket never attempts above the hard 3 qps ceiling", async () => {
-  const attemptedAt: number[] = [];
-  const buffer = makeBuffer(async (envelope) => {
-    attemptedAt.push(Date.now());
-    return { outcome: "committed", committedRows: envelope.rows.length };
-  }, { maxBatchRows: 1, maxBatchAgeMs: 1, maxQps: 3 });
+  // Fake timers: with the real clock a timer firing 1 ms early, or a late
+  // exporter call, made the >= 333 ms gap check flaky (#proj-o11y:#58).
+  vi.useFakeTimers({ now: 0 });
+  try {
+    const attemptedAt: number[] = [];
+    const buffer = makeBuffer(async (envelope) => {
+      attemptedAt.push(Date.now());
+      return { outcome: "committed", committedRows: envelope.rows.length };
+    }, { maxBatchRows: 1, maxBatchAgeMs: 1, maxQps: 3 });
 
-  buffer.enqueue({
-    ...ENVELOPE,
-    rows: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }],
-  });
-  await buffer.waitUntilIdle();
+    buffer.enqueue({
+      ...ENVELOPE,
+      rows: [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }],
+    });
+    const idle = buffer.waitUntilIdle();
+    await vi.runAllTimersAsync();
+    await idle;
+    assertAttemptsWithinQps(attemptedAt);
+  } finally {
+    vi.useRealTimers();
+  }
+  assert.throws(
+    () => makeBuffer(async () => ({ outcome: "committed", committedRows: 1 }), { maxQps: 3.01 }),
+    /maxQps must be <= 3/,
+  );
+});
 
+function assertAttemptsWithinQps(attemptedAt: number[]): void {
   assert.equal(attemptedAt.length, 5);
   for (let index = 1; index < attemptedAt.length; index += 1) {
     assert.ok(attemptedAt[index]! - attemptedAt[index - 1]! >= 333);
@@ -199,11 +215,7 @@ test("single-token bucket never attempts above the hard 3 qps ceiling", async ()
       `four attempts exceeded 3 qps: ${attemptedAt.slice(index - 3, index + 1).join(",")}`,
     );
   }
-  assert.throws(
-    () => makeBuffer(async () => ({ outcome: "committed", committedRows: 1 }), { maxQps: 3.01 }),
-    /maxQps must be <= 3/,
-  );
-});
+}
 
 test("failed and partial commits become visible bounded drops", async () => {
   const results: EventBufferExportResult[] = [

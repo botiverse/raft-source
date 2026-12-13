@@ -9,7 +9,7 @@
 import "./helpers/domSetup";
 import "./helpers/installResizeObserver";
 import assert from "node:assert/strict";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { createPortal } from "react-dom";
 import { MemoryRouter } from "react-router-dom";
 import { PortalContainerProvider } from "@botiverse/raft-ui";
@@ -41,6 +41,7 @@ import type { Message } from "../src/store/messageStore";
 const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useThreadStore } = await import("../src/store/threadStore");
+const { useThreadSelectionActions } = await import("../src/features/thread/useThreadSelectionActions");
 const { OwnerDocumentContext } = await import("../src/utils/ownerDocument");
 import type { OwnerWindow } from "../src/utils/ownerDocument";
 const { TestIntlProvider } = await import("./helpers/intl");
@@ -414,4 +415,44 @@ test("a menu open over the thread that declines Esc (an unpinned hover card) doe
   await pressLikeABrowser(focused, "Escape");
   assert.equal(declined, 1, "the hover card was asked first");
   assert.equal(useThreadStore.getState().openParentMessageId, null, "and the same Esc closed the thread");
+});
+
+// A task v2 conversation (ThreadPanel with no root message): Select Message on
+// one of its rows enters a channel-mode select on the conversation's channel
+// (MessageItem handleSelectShare). The panel owns that selection, so its footer
+// shows the select-mode toolbar, and closing the panel ends it (#triage:#766).
+const TASK_CHANNEL = "task-conv-1";
+
+function mountTaskConversation() {
+  return renderHook(() => useThreadSelectionActions({
+    parentMessageId: null,
+    parentChannelId: "task-host-channel",
+    threadChannelId: TASK_CHANNEL,
+    messages: [],
+    parentChannel: null,
+    serverSlug: "acme",
+    formatMessage: (({ id }: { id: string }) => id) as never,
+    closeThread: () => {},
+    onClose: undefined,
+  }), { wrapper: TestIntlProvider });
+}
+
+test("a task conversation owns the select its rows enter on its channel: the toolbar shows there", () => {
+  const view = mountTaskConversation();
+  assert.equal(view.result.current.threadSelectScopedHere, false);
+  act(() => { useSelectionStore.getState().enter(TASK_CHANNEL, ["m1"]); });
+  assert.equal(view.result.current.threadSelectScopedHere, true);
+  assert.equal(view.result.current.selectModeChannelId, TASK_CHANNEL);
+  act(() => { useSelectionStore.getState().enter("some-channel", ["x1"]); });
+  assert.equal(view.result.current.threadSelectScopedHere, false, "another channel's select is not its");
+  act(() => { useSelectionStore.getState().enterThread(TASK_CHANNEL, "root-1", "c-1", ["m1"]); });
+  assert.equal(view.result.current.threadSelectScopedHere, false, "nor a thread-mode select");
+  act(() => { useSelectionStore.getState().exit(); });
+});
+
+test("closing the task conversation ends its select", () => {
+  const view = mountTaskConversation();
+  act(() => { useSelectionStore.getState().enter(TASK_CHANNEL, ["m1"]); });
+  view.unmount();
+  assert.equal(useSelectionStore.getState().isActive, false);
 });

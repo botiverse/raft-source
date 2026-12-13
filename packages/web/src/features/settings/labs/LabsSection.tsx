@@ -145,7 +145,6 @@ export function LabsSection() {
             <AlertTriangle size={16} className="mt-0.5 shrink-0 text-foreground-muted" />
             <div>
               <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.labs.unavailableTitle" })}</div>
-              <div className="mt-0.5 text-footnote text-foreground-muted">{formatMessage({ id: "settings.labs.unavailableDescription" })}</div>
             </div>
           </div>
         ) : activeReadback ? (

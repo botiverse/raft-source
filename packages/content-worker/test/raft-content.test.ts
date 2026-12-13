@@ -11,7 +11,7 @@ import { pdfjsAssetsSource } from "../scripts/pdfjs-assets";
 import { MARKDOWN_FONT_FACES, MARKDOWN_STATIC_FONTS_DIR, markdownStaticFontPath } from "../src/markdown";
 
 const PDFJS_VERSION = pdfjsPkg.version;
-const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
+const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}-legacy/`;
 import {
   ARTIFACTS_PREFIX,
   FAMILY_ID,
@@ -183,21 +183,25 @@ test("a valid issue answers a FrameLocation on w-<uuid>.<domain>; a version Raft
   assert.equal(onContent.status, 404, "the content domain is Porthole's alone");
 });
 
-test("a subject without a session family gets a 10-minute session; one with a family Porthole's hour", async (t) => {
+test("a subject without a session family gets a 10-minute session; one with a family gets a 48-hour revocable session", async (t) => {
   const app = await setup(t);
   const published = await app.publish({ "index.html": HTML });
   const tickets = await app.mf.getD1Database("TICKETS");
-  for (const [family, seconds] of [["-", 600], [FAMILY_ID, 3600]] as const) {
+  for (const [family, seconds] of [["-", 600], [FAMILY_ID, 2 * 86_400]] as const) {
     await tickets.prepare("DELETE FROM porthole_tickets").run();
     const location = (await (await app.issue({ ...app.bodyFor(published), subject: `v1:${SERVER_ID}:${USER_ID}:${family}` })).json()) as { url: string };
-    // The ticket carries the grant's session (Porthole's default, an hour, when the grant sets none).
+    // The ticket carries the grant's session (600 s untracked; 172800 s / 48 h tracked for P083 daily caching across UTC midnight).
     const row = (await tickets.prepare("SELECT record FROM porthole_tickets").first()) as { record: string };
-    assert.equal(JSON.parse(row.record).sessionSeconds ?? 3600, seconds, family);
-    // And the frame's sealed files address ends with it: the shell is told when.
+    assert.equal(JSON.parse(row.record).sessionSeconds, seconds, family);
+    // And the frame's sealed files address stays within its cap (600 s untracked; 1 h..25 h tracked).
     const before = Date.now();
     const body = await (await app.contentFetch(location.url, { headers: frameHeaders })).text();
     const expires = Number(/\\?"expires\\?":\s*(\d+)/.exec(body)?.[1]);
-    assert.ok(expires >= before + seconds * 1000 - 5_000 && expires <= Date.now() + seconds * 1000, `${family}: ${expires - before} ms`);
+    if (family === "-") {
+      assert.ok(expires >= before + seconds * 1000 - 5_000 && expires <= Date.now() + seconds * 1000, `${family}: ${expires - before} ms`);
+    } else {
+      assert.ok(expires >= before + 3_600_000 - 5_000 && expires <= Date.now() + 25 * 3_600_000, `${family}: ${expires - before} ms`);
+    }
   }
 });
 
@@ -674,17 +678,26 @@ test("a PDF opens in the viewer page, with pdf.js served at an immutable static 
     assert.ok(!directives[name]!.includes("'self'"), `${name} never opens 'self'`);
   }
   assert.ok(directives["font-src"]!.includes(`${pdfjsOriginPrefix}standard_fonts/`), "font-src opens pdf.js standard_fonts/");
-  assert.equal(PDFJS_STATIC_DIR, `/_raft/static/pdfjs@${PDFJS_VERSION}/`);
+  assert.equal(PDFJS_STATIC_DIR, `/_raft/static/pdfjs@${PDFJS_VERSION}-legacy/`);
   assert.ok(body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`), "the library at its version-pinned static path");
   assert.ok(body.includes("./q3%20summary.pdf"));
   assert.ok(body.includes("Q3 &lt;summary&gt;") && !body.includes("Q3 <summary>"), "the title escaped");
 
-  // Reopening the same Artifact mints a fresh sealed `/__porthole/f/<sealed>/` prefix for the PDF,
-  // while `pdf.js` keeps the exact same cacheable URL on the Artifact's origin.
+  // Reopening the same Artifact on the same UTC day for the same revocable reader session
+  // reuses the deterministic sealed `/__porthole/f/<sealed>/` prefix (P083 daily bucket) so
+  // the browser hits its cache, while `pdf.js` keeps its static URL and another viewer gets
+  // a distinct sealed prefix.
   const reopened = await open(app, published);
-  assert.notEqual(reopened.base, base, "each open gets its own sealed version path");
+  assert.equal(reopened.base, base, "same viewer/subject reuses the day-bucketed sealed path");
   assert.equal(reopened.location.origin, location.origin, "same Artifact origin");
   assert.ok(reopened.body.includes(`${PDFJS_STATIC_DIR}pdf.min.mjs`));
+  const otherUser = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const otherBody = { ...app.bodyFor(published), viewer: `user:${otherUser}`, subject: `v1:${SERVER_ID}:${otherUser}:${FAMILY_ID}` };
+  const otherLoc = (await (await app.issue(otherBody)).json()) as { url: string; origin: string };
+  const otherServed = await app.contentFetch(otherLoc.url, { headers: frameHeaders });
+  const otherBase = new RegExp(`${otherLoc.origin.replaceAll(".", "\\.")}/__porthole/f/[A-Za-z0-9_-]+/`).exec(await otherServed.text())?.[0] ?? null;
+  assert.ok(otherBase, "other viewer gets a sealed version path");
+  assert.notEqual(otherBase, base, "another viewer gets a distinct sealed version path");
 
   const file = await app.contentFetch(`${base}reports/q3%20summary.pdf`);
   assert.equal(file.status, 200);
@@ -701,7 +714,7 @@ test("a PDF opens in the viewer page, with pdf.js served at an immutable static 
   assert.equal(library.headers.get("x-content-type-options"), "nosniff");
   assert.equal(library.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.equal(library.headers.get("content-security-policy"), null, "worker/module scripts omit sandbox CSP so Web Workers inherit the page's policy");
-  assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/build/pdf.min.mjs", "utf8"));
+  assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/legacy/build/pdf.min.mjs", "utf8"));
   const library304 = await app.contentFetch(`${pdfjsOriginPrefix}pdf.min.mjs`, { headers: { "if-none-match": library.headers.get("etag")! } });
   assert.equal(library304.status, 304);
   for (const path of ["pdf.worker.min.mjs", "cmaps/UniGB-UCS2-H.bcmap", "standard_fonts/FoxitSerif.pfb", "wasm/openjpeg.wasm"]) {
@@ -712,9 +725,11 @@ test("a PDF opens in the viewer page, with pdf.js served at an immutable static 
   }
   assert.equal((await app.contentFetch(`${pdfjsOriginPrefix}pdf.min.mjs`, { method: "POST" })).status, 405);
   assert.equal(app.raft.authorizeCalls.length, authorizeBefore, "static pdf.js files do not call Raft's authorize");
-  // PDF scripting never ships, and pdf.js is no longer duplicated under the version's sealed path.
+  // PDF scripting never ships, pdf.js is no longer duplicated under the version's sealed path,
+  // and the retired non-legacy prefix is not served (cache-busting immutable WebView caches).
   assert.equal((await app.contentFetch(`${pdfjsOriginPrefix}wasm/quickjs-eval.wasm`)).status, 404);
   assert.equal((await app.contentFetch(`${base}_raft-pdf/pdf.min.mjs`)).status, 404);
+  assert.equal((await app.contentFetch(`${location.origin}/_raft/static/pdfjs@${PDFJS_VERSION}/pdf.min.mjs`)).status, 404);
 });
 
 test("a PDF's viewer page lays the text over each page itself, under the CSP an HTML page has", async (t) => {
@@ -752,7 +767,7 @@ test("the made entry pages win over a version's own files at their paths, and ve
   const viewer = await app.contentFetch(`${opened.base}report.pdf.html`);
   assert.ok(!(await viewer.text()).includes("VERSION OWN VIEWER"));
   const library = await app.contentFetch(`${opened.location.origin}${PDFJS_STATIC_DIR}pdf.min.mjs`);
-  assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/build/pdf.min.mjs", "utf8"), "the pinned pdf.js bytes");
+  assert.equal(await library.text(), await readFile("node_modules/pdfjs-dist/legacy/build/pdf.min.mjs", "utf8"), "the pinned pdf.js bytes");
   assert.equal(await (await app.contentFetch(`${opened.base}_raft-pdf/pdf.min.mjs`)).text(), "window.versionOwnPdfjs = 1;", "the version's own file stays at its path");
 
   // A Markdown version that carries its own `<entry>.html`: the entry is still the rendered page.
@@ -775,12 +790,23 @@ test("pdf.js's served files are the pinned pdfjs-dist's (scripts/pdfjs-assets.ts
   assert.equal(await readFile("src/services/pdfjsAssets.ts", "utf8"), await pdfjsAssetsSource(), "run pnpm run generate:pdfjs-assets");
 });
 
-test("the bundled pdf.js evaluates no strings as code (no eval, no Function constructor)", async () => {
-  // pdf.js 6.4 has no isEvalSupported option any more: it never compiles fonts to code. Pin that
-  // property of the files the viewer serves, so an upgrade that brings it back fails here.
-  for (const file of ["node_modules/pdfjs-dist/build/pdf.min.mjs", "node_modules/pdfjs-dist/build/pdf.worker.min.mjs"]) {
+test("the bundled pdf.js evaluates no strings as code (no eval, no dynamic Function) and ships legacy polyfills", async () => {
+  // pdf.js 6.4 has no isEvalSupported option any more: it never compiles fonts to code.
+  // The official legacy build carries exactly one core-js unreachable globalThis fallback
+  // (`||function(){return this}()||Function("return this")()`, short-circuited on every
+  // ES-module runtime), and zero other eval / Function calls.
+  const coreJsGlobalFallback = '||function(){return this}()||Function("return this")()';
+  for (const file of ["node_modules/pdfjs-dist/legacy/build/pdf.min.mjs", "node_modules/pdfjs-dist/legacy/build/pdf.worker.min.mjs"]) {
     const source = await readFile(file, "utf8");
-    assert.ok(!/\beval\s*\(|\bnew\s+Function\s*\(|\bFunction\s*\(\s*["'`]/.test(source), `${file} evaluates strings as code`);
+    const fallbackMatches = source.split(coreJsGlobalFallback).length - 1;
+    assert.ok(fallbackMatches <= 1, `${file} has unexpected core-js Function fallback count (${fallbackMatches})`);
+    const withoutCoreJsGlobalFallback = source.replace(coreJsGlobalFallback, "");
+    assert.ok(!/\beval\s*\(|\bnew\s+Function\s*\(|\bFunction\s*\(/.test(withoutCoreJsGlobalFallback), `${file} evaluates strings as code`);
+    // Confirm the legacy build bundles polyfills needed by older WebViews (e.g. Android 14 WebView 125).
+    assert.ok(source.includes('target:"URL"') && source.includes("parse:function"), `${file} must polyfill URL.parse`);
+    assert.ok(source.includes('target:"Map"') && source.includes("getOrInsertComputed"), `${file} must polyfill Map.prototype.getOrInsertComputed`);
+    assert.ok(source.includes('target:"Math"') && source.includes("sumPrecise"), `${file} must polyfill Math.sumPrecise`);
+    assert.ok(source.includes('target:"Uint8Array"') && source.includes("toHex:function") && source.includes("toBase64:function"), `${file} must polyfill Uint8Array.prototype.toHex/toBase64`);
   }
 });
 

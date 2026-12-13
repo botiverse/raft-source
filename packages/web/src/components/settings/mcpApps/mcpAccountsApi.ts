@@ -8,7 +8,7 @@
  * the account writes while the Server flag `mcp_personal_accounts` is off.
  */
 import api from "../../../api/client";
-import type { McpAccountsView, McpAppAccountAgentsView, McpAppView, McpConnectionAgentsResult, McpConnectionView } from "./mcpAppApi";
+import type { McpAccountsView, McpAppAccountAgentsView, McpConnectionAgentsResult, McpConnectionView } from "./mcpAppApi";
 
 /** `GET /mcp/accounts`: the viewer's own accounts, plus the shared and members' accounts for admins. */
 export async function fetchMcpAccounts(): Promise<McpAccountsView> {
@@ -22,10 +22,12 @@ export async function fetchMcpAccountAgents(appId: string): Promise<McpAppAccoun
   return data;
 }
 
-/** "Members can connect their own account" for one App (admins). Answers the App view. */
-export async function setMcpMembersCanConnect(appId: string, enabled: boolean): Promise<McpAppView> {
-  const { data } = await api.put<McpAppView>(`/mcp/apps/${appId}/members-can-connect`, { enabled });
-  return data;
+/**
+ * "Members can connect their own account" for one App (admins). The server answers the App view; the caller reads the
+ * App again (`useMcpAppView`, which filters its suggestion), so the answer is not kept here.
+ */
+export async function setMcpMembersCanConnect(appId: string, enabled: boolean): Promise<void> {
+  await api.put<unknown>(`/mcp/apps/${appId}/members-can-connect`, { enabled });
 }
 
 /**

@@ -2,6 +2,7 @@ import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { PerformanceObserver, performance } from "node:perf_hooks";
 import type { ActiveSpan, StartSpanOptions, Tracer } from "@botiverse/raft-shared";
 import { matchedRouteTemplate } from "../middleware/requestRoutePattern";
+import { notePoolHolderSpan } from "../db/poolQueueSnapshot";
 
 // When the event loop runs late by >= 1 s, one `server.event_loop.stall` event
 // names what was on the process at that moment: in-flight HTTP routes, the
@@ -80,6 +81,8 @@ export function trackActiveSpans(tracer: Tracer): Tracer {
     startSpan(name: string, options: StartSpanOptions): ActiveSpan {
       const span = tracer.startSpan(name, options);
       if (IGNORED_SPANS.has(name)) return span;
+      // Lets the DB pool queue snapshot name a background checkout by the span it ran in.
+      notePoolHolderSpan(span.context, name);
       const entry = activeSpans.get(name) ?? { open: new Set<OpenSpan>(), untracked: 0 };
       activeSpans.set(name, entry);
       let own: OpenSpan | null = null;

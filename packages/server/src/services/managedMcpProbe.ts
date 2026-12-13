@@ -15,36 +15,88 @@ import {
   setClockTimeout,
   type ManagedMcpToolCatalogEntry,
 } from "@botiverse/raft-shared";
-import { createSafeFetch, ManagedMcpGatewayError, normalizeManagedMcpToolCatalog } from "./managedMcpGateway";
+import { createSafeFetch, ManagedMcpGatewayError, managedMcpToolSummary, normalizeManagedMcpToolCatalog } from "./managedMcpGateway";
 import { validateManagedMcpConfiguredEndpoint } from "./managedMcpService";
+import { mcpStoredServerInfo, type McpServerSuggestion } from "./managedMcpServerSuggestion";
 
 const PROBE_TIMEOUT_MS = 15_000;
 
 export type McpProbeOutcome = "ready" | "oauth" | "headers" | "unreachable";
 export type McpOAuthRegistration = "dcr" | "cimd" | "manual_required";
+/**
+ * Why the server can't be used as it is, in words a member may see: `null` when `ready`. An
+ * `unreachable` outcome splits by its error code (`blocked`: Raft's network policy refused the
+ * address; `invalid_response`: it answered, but not with a usable MCP tool list).
+ */
+export type McpProbeReason = "needs_sign_in" | "needs_api_key" | "unreachable" | "blocked" | "invalid_response";
 
 export interface McpProbeResult {
   endpointUrl: string;
   outcome: McpProbeOutcome;
+  /** Added after `outcome`, which it refines; see McpProbeReason. */
+  reason: McpProbeReason | null;
   latencyMs: number | null;
   serverInfo?: { protocolVersion: string; name?: string; version?: string };
-  /** `ready` only. */
-  tools?: { count: number; names: string[] };
+  /**
+   * What the server said about itself in `initialize`, for the add form to pre-fill (list-02):
+   * whenever the handshake succeeded without a token (`ready`, or `oauth` that also listed its
+   * tools). Untrusted, sanitized text (managedMcpServerSuggestion.ts); absent when it said nothing usable.
+   */
+  suggested?: McpServerSuggestion;
+  /**
+   * When tools/list answered without a token (`ready`, or `oauth` that also listed its tools).
+   * `items` (added after `names`, which stays for older clients): each tool as the App view's
+   * `server.tools` shows it (managedMcpToolSummary), title/description absent when not sent.
+   */
+  tools?: { count: number; names: string[]; items: McpProbeToolItem[] };
   oauth?: { issuer: string; registration: McpOAuthRegistration; scopes: string[] };
   suggestedHeaderNames?: string[];
   error?: { code: string; message: string };
 }
 
+export type McpProbeToolItem = ReturnType<typeof managedMcpToolSummary>;
+
 type FetchLike = typeof globalThis.fetch;
 
+function probeTools(toolCatalog: ManagedMcpToolCatalogEntry[]): NonNullable<McpProbeResult["tools"]> {
+  return {
+    count: toolCatalog.length,
+    names: toolCatalog.map((tool) => tool.name),
+    items: toolCatalog.map(managedMcpToolSummary),
+  };
+}
+
+/** The reason for an outcome (and, for `unreachable`, its error code). */
+export function mcpProbeReason(outcome: McpProbeOutcome, errorCode: string | undefined): McpProbeReason | null {
+  switch (outcome) {
+    case "ready": return null;
+    case "oauth": return "needs_sign_in";
+    case "headers": return "needs_api_key";
+    case "unreachable":
+      if (errorCode === "managed_mcp_endpoint_blocked") return "blocked";
+      if (errorCode === "managed_mcp_catalog_invalid") return "invalid_response";
+      return "unreachable";
+  }
+}
+
+type UnreasonedProbeResult = Omit<McpProbeResult, "reason">;
+
 /**
- * The probe plus, for a `ready` server, its full tool catalogue (the public result carries names
- * only). `fetch` is a test seam; production always uses the SSRF-safe fetch.
+ * The probe plus, for a `ready` server, its full tool catalogue (the public result carries names,
+ * titles and descriptions only). `fetch` is a test seam; production always uses the SSRF-safe fetch.
  */
 export async function probeManagedMcpEndpointWithCatalog(
   rawEndpointUrl: string,
   deps: { fetch?: FetchLike; timeoutMs?: number } = {},
 ): Promise<{ result: McpProbeResult; toolCatalog: ManagedMcpToolCatalogEntry[] | null }> {
+  const { result, toolCatalog } = await probeWithoutReason(rawEndpointUrl, deps);
+  return { result: { ...result, reason: mcpProbeReason(result.outcome, result.error?.code) }, toolCatalog };
+}
+
+async function probeWithoutReason(
+  rawEndpointUrl: string,
+  deps: { fetch?: FetchLike; timeoutMs?: number },
+): Promise<{ result: UnreasonedProbeResult; toolCatalog: ManagedMcpToolCatalogEntry[] | null }> {
   // Invalid or blocked URLs are refused before any I/O (a 400, not an outcome).
   const url = validateManagedMcpConfiguredEndpoint(rawEndpointUrl);
   const endpointUrl = url.toString();
@@ -84,7 +136,7 @@ export async function probeManagedMcpEndpointWithCatalog(
       await client.connect(transport, { signal: controller.signal, timeout: timeoutMs });
       const listed = await client.listTools(undefined, { signal: controller.signal, timeout: timeoutMs });
       const toolCatalog = normalizeManagedMcpToolCatalog(listed.tools);
-      const version = client.getServerVersion();
+      const { suggested, ...serverInfo } = mcpStoredServerInfo(transport.protocolVersion, client.getServerVersion(), client.getInstructions());
       // Some servers (Google's Workspace MCP) answer the handshake and tools/list without a token and
       // only refuse tool calls, so "ready" alone is not "no sign-in". One that publishes RFC 9728
       // protected-resource metadata naming an authorization server is an OAuth server.
@@ -107,7 +159,12 @@ export async function probeManagedMcpEndpointWithCatalog(
         // Tools were listed without a token, so the App may still be added without sign-in; the
         // catalogue is kept for that choice (the create route re-probes and checks it).
         return {
-          result: { ...advertised.result, tools: { count: toolCatalog.length, names: toolCatalog.map((tool) => tool.name) } },
+          result: {
+            ...advertised.result,
+            serverInfo,
+            ...(suggested ? { suggested } : {}),
+            tools: probeTools(toolCatalog),
+          },
           toolCatalog,
         };
       }
@@ -116,12 +173,9 @@ export async function probeManagedMcpEndpointWithCatalog(
           endpointUrl,
           outcome: "ready",
           latencyMs: latency(),
-          serverInfo: {
-            protocolVersion: transport.protocolVersion ?? "unknown",
-            ...(version?.name ? { name: version.name } : {}),
-            ...(version?.version ? { version: version.version } : {}),
-          },
-          tools: { count: toolCatalog.length, names: toolCatalog.map((tool) => tool.name) },
+          serverInfo,
+          ...(suggested ? { suggested } : {}),
+          tools: probeTools(toolCatalog),
         },
         toolCatalog,
       };
@@ -186,7 +240,7 @@ async function classifyUnauthorized(
   headers: Headers | null,
   fetchFn: FetchLike,
   latencyMs: number,
-): Promise<McpProbeResult> {
+): Promise<UnreasonedProbeResult> {
   const endpointUrl = url.toString();
   const resourceMetadataUrl = headers ? extractResourceMetadataUrl(new Response(null, { headers })) : undefined;
   const resourceMetadata = await discoverOAuthProtectedResourceMetadata(
@@ -215,7 +269,7 @@ async function classifyAdvertisedOAuth(
   | { kind: "none" }
   | { kind: "incomplete" }
   | { kind: "blocked"; error: ManagedMcpGatewayError }
-  | { kind: "oauth"; result: McpProbeResult }
+  | { kind: "oauth"; result: UnreasonedProbeResult }
 > {
   let unfinished = false;
   let blocked: ManagedMcpGatewayError | null = null;
@@ -250,7 +304,7 @@ async function classifyAdvertisedOAuth(
   if (!checkResourceAllowed({ requestedResource: resourceUrlFromServerUrl(url), configuredResource: resourceMetadata.resource })) {
     return { kind: "none" };
   }
-  let result: McpProbeResult | null = null;
+  let result: UnreasonedProbeResult | null = null;
   try {
     result = await oauthProbeResult(url.toString(), authorizationServer, resourceMetadata.scopes_supported, watchedFetch, latencyMs);
   } catch {
@@ -265,7 +319,7 @@ async function oauthProbeResult(
   resourceScopes: string[] | undefined,
   fetchFn: FetchLike,
   latencyMs: number,
-): Promise<McpProbeResult | null> {
+): Promise<UnreasonedProbeResult | null> {
   const metadata = await discoverAuthorizationServerMetadata(authorizationServer, { fetchFn }).catch(ignoreNonPolicyDiscoveryError);
   if (!metadata) return null;
   const registration: McpOAuthRegistration = metadata.registration_endpoint

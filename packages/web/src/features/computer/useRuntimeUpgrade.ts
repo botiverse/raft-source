@@ -66,8 +66,11 @@ export function useOfferedRuntimeUpgrade(
   runtime: RuntimeAuthRuntime | null,
   view: RuntimeAuthView | null,
   onSettled?: (state: RuntimeUpgradeState) => void,
-): { state: RuntimeUpgradeState; onUpgrade: () => void } | null {
+): { state: RuntimeUpgradeState; onUpgrade: () => void; offered: boolean } | null {
   const { state, start } = useRuntimeUpgrade(client, serverId, machineId, runtime, onSettled);
   const offered = runtimeUpgradeOffered(view, runtime);
-  return useMemo(() => (offered ? { state, onUpgrade: start } : null), [offered, start, state]);
+  // Keep a settled or running upgrade visible even if the post-upgrade rescan
+  // drops this runtime from `upgradableRuntimes` (e.g. a `broken` outcome);
+  // callers gate retry actions on `offered`.
+  return useMemo(() => (offered || state.kind !== "idle" ? { state, onUpgrade: start, offered } : null), [offered, start, state]);
 }

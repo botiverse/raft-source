@@ -29,7 +29,7 @@ import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { noteAbsentRereadSkipped } from "./inboxInPlaceUnread";
 import type { LiveRowReceipt } from "./inboxInPlaceUnread";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
-import { ROW_INSERT_RETRIES, requestRowInsert, rowPositionOn } from "./inboxRowPosition";
+import { ROW_INSERT_RETRIES, requestRowInsert } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxListSettled, requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
 import type { InboxFilter } from "./inboxStore";
 import { isScopeMarkedUnread } from "./markedUnreadStore";
@@ -193,8 +193,8 @@ function rememberSkipped(threadChannelId: string, serverId: string): void {
 /**
  * After receiveUnlistedThreadReply (`receipt`, #15286): true when its
  * `not_listed` re-read is skipped because the thread cannot be listed
- * (threadReplyMayListUnfollowed). Any other receipt, flag off (or another
- * server than the frame's), a list not settled, a local Done / read hold or
+ * (threadReplyMayListUnfollowed). Any other receipt, another server than
+ * the frame's, a list not settled, a local Done / read hold or
  * Mark as Unread on the row, and every cause above keep the re-read.
  * `serverId`: the server the frame came on. The reply gap's re-read comes
  * before this and is not touched.
@@ -202,7 +202,7 @@ function rememberSkipped(threadChannelId: string, serverId: string): void {
 export function skipUnfollowedThreadReread(frame: ThreadUpdatedFrame, receipt: LiveRowReceipt, serverId: string | null): boolean {
   const reply = frame.latestReply;
   if (receipt.skipped || receipt.refused !== "not_listed" || !reply || reply.channelId !== frame.threadChannelId) return false;
-  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null) || !rowPositionOn(serverId)) return false;
+  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null)) return false;
   const inbox = useInboxStore.getState();
   if (!inboxListSettled(inbox)) return false;
   if (hasInboxLocalRowHold(`thread:${frame.threadChannelId}`) || isScopeMarkedUnread(frame.threadChannelId)) return false;
@@ -234,7 +234,7 @@ export function skipUnfollowedThreadReread(frame: ThreadUpdatedFrame, receipt: L
 export function askFollowUnknownRow(frame: ThreadUpdatedFrame, receipt: LiveRowReceipt, serverId: string | null): boolean {
   const reply = frame.latestReply;
   if (receipt.skipped || receipt.refused !== "not_listed" || !reply || reply.channelId !== frame.threadChannelId) return false;
-  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null) || !rowPositionOn(serverId)) return false;
+  if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null)) return false;
   const inbox = useInboxStore.getState();
   if (inbox.filter !== "all" || !inboxListSettled(inbox)) return false;
   if (hasInboxLocalRowHold(`thread:${frame.threadChannelId}`) || isScopeMarkedUnread(frame.threadChannelId)) return false;

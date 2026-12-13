@@ -240,3 +240,63 @@ test("reconciler step 5 (OAR): settled() waits for every fire-and-forget update 
   await ledger.settled();
   assert.deepEqual(JSON.parse(await readFile(file, "utf8")).processes, []);
 });
+
+test("#proj-raft-computer:#151: reconciler step 5 (Windows OAR): unrecorded direct children are recorded, reaped on next daemon start, and pruned once gone", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "orphan-ledger-win32-oar-"));
+  onTestFinished(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, RUNTIME_PROCESS_LEDGER_FILE);
+  const ticksByPid = new Map<number, string>([
+    [501, "638666000000000001"], // already recorded legacy runtime
+    [502, "638666000000000002"], // unrecorded OAR runtime
+    [503, "638666000000000003"], // raft proc foreign child
+  ]);
+  const readTicks = async (_command: string, args: readonly string[]) => {
+    const match = /-Id (\d+)/.exec(args.at(-1) ?? "");
+    const pid = match ? Number(match[1]) : 0;
+    return ticksByPid.get(pid) ?? "";
+  };
+  const ledger = new RuntimeProcessLedger(file, {
+    identity: { platform: "win32", runCommand: readTicks },
+    tree: {
+      platform: "win32",
+      ownPid: 100,
+      runCommand: async () => "501\r\n502\r\n503\r\n",
+    },
+    isForeignChild: (pid) => pid === 503,
+  });
+  await ledger.record(501, { agentId: "legacy-agent", launchId: null, host: "legacy" });
+
+  await ledger.recordUnrecordedChildren({ agentId: "oar-agent", launchId: "launch-win-1" });
+  const persisted = JSON.parse(await readFile(file, "utf8")).processes as RuntimeProcessRecord[];
+  assert.deepEqual(
+    persisted.map((record) => [record.pid, record.agentId, record.host, record.startIdentity]),
+    [
+      [501, "legacy-agent", "legacy", "win32:638666000000000001"],
+      [502, "oar-agent", "oar", "win32:638666000000000002"],
+    ],
+    "records the OAR child while skipping already-recorded legacy and raft-proc foreign children",
+  );
+
+  // Simulated daemon crash -> next daemon takes leftover and reaps the OAR child via taskkill.
+  const nextDaemon = new RuntimeProcessLedger(file);
+  const leftover = nextDaemon.takeLeftover().filter((record) => record.host === "oar");
+  const taskkills: string[][] = [];
+  const alive = new Set([502]);
+  const reap = await reapRecordedOrphans(leftover, {
+    platform: "win32",
+    identity: { runCommand: readTicks },
+    tree: { taskkill: (args) => { taskkills.push([...args]); alive.delete(502); } },
+    kill: (pid) => { if (!alive.has(pid)) throw Object.assign(new Error("gone"), { code: "ESRCH" }); },
+    sleep: async () => {},
+    confirmMs: 10,
+    pollMs: 1,
+  });
+  assert.deepEqual(taskkills, [["/PID", "502", "/T", "/F"]]);
+  assert.deepEqual(reap.reaped, [502]);
+
+  // Normal close path: once the Windows OAR process exits, pruneGone drops its record and keeps legacy.
+  ticksByPid.delete(502);
+  await ledger.pruneGone("oar-agent");
+  assert.equal(ledger.has(502), false);
+  assert.equal(ledger.has(501), true);
+});

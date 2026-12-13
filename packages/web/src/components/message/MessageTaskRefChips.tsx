@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import type { ReactNode } from "react";
 import {
   TaskChip,
@@ -8,6 +9,8 @@ import { toRuiTaskStatus } from "../task/taskStatusUi";
 
 import type { Task } from "../../store/taskStore";
 import { useTaskRefTask } from "../task/useTaskRefTask";
+import { taskObjectRefOf } from "../task/openTaskObject";
+import { useObjectDragSource } from "../../workspace/objectDragSource";
 import { taskNumberSigil } from "./messageMarkdownRefs";
 
 /**
@@ -24,6 +27,9 @@ export function TaskRefBadge({ task, label, channelId, onOpenTaskRef }: {
   channelId: string;
   onOpenTaskRef?: OpenTaskRef;
 }) {
+  // Dragged into the workspace tabs shell's panes, it takes the task its click opens (openTaskRef.ts: the task's ref).
+  // The hand holds its title, as for the task row under a message.
+  const dragSource = useObjectDragSource(useMemo(() => ({ ref: taskObjectRefOf(task), title: task.title }), [task]));
   return (
     <TaskChip
       variant="inline"
@@ -32,6 +38,7 @@ export function TaskRefBadge({ task, label, channelId, onOpenTaskRef }: {
       data-testid="message-task-ref-badge"
       render={
         <a
+          ref={dragSource}
           href="#"
           data-message-affordance="open-linked-task"
           onClick={(e) => {

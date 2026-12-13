@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { and, asc, eq, lt, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import { clearClockInterval, currentDate, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
@@ -134,7 +135,9 @@ export function startChannelMembershipRoleOutboxWorker(input: {
   let running = false;
   const drain = input.drain ?? drainChannelMembershipRoleOutbox;
   const tracer = input.tracer ?? noopTracer;
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (stopped || running) return;
     running = true;
     try {

@@ -1,5 +1,5 @@
 import { Button } from "@botiverse/raft-ui";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { getRuntimeDisplayName, getRuntimeInfo, runtimeAvailabilitySuffix } from "@botiverse/raft-shared";
 import type { RuntimeSelectionOption } from "@botiverse/raft-shared";
@@ -66,6 +66,13 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
   const machineLoadStatus = useMachineStore((s) => s.loadStatus);
   const agentMachineRow = resolveAgentMachineRow(agent.machineId, machines, machineLoadStatus);
   const agentMachine = agentMachineRow.kind === "machine" ? agentMachineRow.machine : null;
+  useEffect(() => {
+    const state = useMachineStore.getState();
+    // oxlint-disable-next-line react-doctor/no-event-handler -- Hydrate full machine row on cold open so the model picker has computerVersion and upgrade eligibility (Archer #1, #proj-runtime:#150).
+    if (agent.machineId && !state.machines.some((candidate) => candidate.id === agent.machineId)) {
+      void state.loadMachines();
+    }
+  }, [agent.machineId]);
   const { capabilities } = useServerPermissions();
   const currentUserId = useAuthStore((s) => s.user?.id ?? null);
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -304,8 +311,9 @@ export function AgentRuntimeConfigEditor({ agent, runtimeOptions, onClose }: {
           runtimeBelowDescription={runtimeBelowDescription}
           runtimeListAction={runtimeListAction}
           upgradeServerId={currentServerId}
-          upgradeMachineId={agentMachine?.id}
+          upgradeMachineId={agentMachine?.id ?? agent.machineId}
           upgradeRuntimeVersion={agentMachine?.runtimeVersions?.[draftRuntime] ?? null}
+          upgradeComputerVersion={agentMachine?.computerVersion ?? agentMachine?.daemonVersion ?? null}
           upgradeCanManage={canViewRuntimeAccountUsage}
           envVarsCopy={envVarsCopy}
           runtimeFormV2={runtimeFormV2EditProps}

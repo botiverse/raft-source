@@ -1,3 +1,4 @@
+import { applyMessageHiddenForMe, readHiddenForMe } from "../components/message/messageHiddenForMe";
 import { applyReadStateUpdate, asReadStateEvent } from "./applyReadStateUpdate";
 /**
  * Socket bridge -- the L1 subscription home of RFC 037 (S3 target shape).
@@ -19,10 +20,11 @@ import type { NavigateFunction } from "react-router-dom";
 import { ACTIVITY_CHANGED_EVENT, ACTIVITY_DONE_UPDATED_EVENT, PRODUCT_FEEDBACK_APP_UNREAD_EVENT, PRODUCT_FEEDBACK_UNREAD_EVENT, SERVER_FEATURES_CHANGED_SOCKET_EVENT, failpoints, isNotificationLevel, isRaftThemeId, SOCKET_NOT_SERVER_MEMBER_ERROR, SOCKET_SSO_REQUIRED_ERROR } from "@botiverse/raft-shared";
 import api from "../api/client";
 import { isPageVisible, onPageVisibilityChange } from "../utils/visiblePoll";
-import type { ActivityChangedEvent, AgentSeenEvent, ComputerVersionGate, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
+import type { ActivityChangedEvent, AgentSeenEvent, ComputerVersionGate, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, MessageSyncTrigger, RuntimeErrorCode, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 import {
   getLiveSessionRecoveryPlan,
   planStatusReconcile,
+  shouldRereadWithSocketDown,
 } from "../utils/browserRecoveryPolicy";
 import { traceAgentActivitySocketReceived } from "../utils/webAgentActivityTrace";
 import { reloadAgentsAfterServerChange, settleAgentsLoadInFlight, useAgentStore } from "./agentStore";
@@ -31,7 +33,7 @@ import { observeAgentActivityForErrorRecord } from "./agentErrorRecordRefresh";
 import type { TrajectoryEntry } from "./agentStore";
 import { afterFirstScreen } from "../boot/deferredUi";
 import { useAnnouncementStore } from "./announcementStore";
-import { applyActorUpdatedEvent } from "./localTables/actorResolve";
+import { applyActorInvalidatedEvent, applyActorUpdatedEvent, forgetAskedActors } from "./localTables/actorResolve";
 import { applyUserProfileUpdatedEvent } from "./userProfileUpdated";
 import { normalizeActivityMuteState, normalizeMessageDisplayPrefs } from "./channelDomain";
 import type { MessageDisplayPrefsState } from "./channelDomain";
@@ -50,7 +52,7 @@ import { askFollowUnknownRow, skipUnfollowedThreadReread } from "./inboxUnfollow
 import { askNewDmRow, askUnlistedRow, askUnlistedThreadRow } from "./inboxUnlistedRow";
 import { LIVE_ROW_SKIPPED, liveActivityUnread, liveMessageReceipt, liveRowRefused } from "./inboxInPlaceUnread";
 import { quietLineLeavesRow } from "./quietLine";
-import { echoTakenByPosition, isThreadReplyGap, rereadThreadRowOnGap, requestResumeGapReread, storedMessageLive } from "./inboxLiveCatchUp";
+import { isThreadReplyGap, rereadThreadRowOnGap, requestResumeGapReread, storedMessageLive } from "./inboxLiveCatchUp";
 import type { InboxLiveUnread, LiveRowReceipt } from "./inboxInPlaceUnread";
 import { useLiveAgentActivityStore } from "./liveAgentActivityStore";
 import { resubscribeAgentActivity, setAgentActivitySubscriptionSocket } from "./agentActivitySubscriptions";
@@ -71,7 +73,9 @@ import {
   normalizeReadStateUpdatedBulk,
 } from "./readStateSync";
 import { releaseActivityReadHoldForMessage } from "./activityReadState";
-import { createConversationScopeSync, createRecoveryScopeSync, heartbeatNeedsScopeSync, installSystemResumeRecovery, noteRoomsJoinDegraded, visibleScopeIds } from "./heartbeatGate";
+import { createMachineUpdatedDispatcher, createRecoveryMachineAgentThrottle, RECOVERY_CHAT_META_MIN_INTERVAL_MS } from "./machineAgentRecoveryGate";
+import { createConversationScopeSync, createRecoveryScopeSync, heartbeatScopesNeedingSync, installSystemResumeRecovery, noteRoomsJoinDegraded, visibleScopeIds } from "./heartbeatGate";
+import { installHeartbeatScopeReporter } from "./heartbeatScopeSync";
 import {
   captureReceiverPrivateIngressContext,
   isReceiverPrivateIngressContextCurrent,
@@ -89,7 +93,7 @@ import { startingSyncHorizonSafe } from "./startingSyncHorizon";
 import { invalidateObjectSummaries } from "../objects/objectSummaryLoader";
 import { registerFeatureFlagRealtimeHandlers } from "./featureFlagRealtimeSync";
 import { registerTaskRealtimeHandlers } from "./taskRealtimeSync";
-import { useTaskStore } from "./taskStore";
+import { applyTaskConversationReplyTo } from "./taskConversationReply";
 import { handleThreadUpdatedForReplies } from "./threadRepliesSocket";
 import {
   consumeThreadUpdatedWithSyncCore,
@@ -111,7 +115,6 @@ import { dropOwedReads, heldWhileHidden, noteLiveSessionRecovery, setOwedGapRead
 import { channelOwesGapFill } from "./liveGapFill";
 import { LIST_SOCKET_EVENTS, listChangedSocketBindings, requestListsAfterReconnect } from "./listChangedSocket";
 import { acceptFeedbackAppUnreadPush, acceptFeedbackUnreadPush, refreshFeedbackUnreadAfterReconnect } from "../feedback/feedbackUnreadState";
-import { isTaskConversationMessage, taskIdOfConversationMessage } from "../utils/taskConversation";
 
 export interface SocketLike {
   on(event: string, handler: (...args: unknown[]) => void): unknown;
@@ -178,6 +181,7 @@ const STATUS_RECONCILE_INTERVAL_MS = 600_000;
 export const MAIN_LAYOUT_SOCKET_EVENT_NAMES = [
   "message:new",
   "message:updated",
+  "message:hidden",
   "scope_read:updated",
   "read_state:updated",
   "read_state:updated_bulk",
@@ -197,6 +201,7 @@ export const MAIN_LAYOUT_SOCKET_EVENT_NAMES = [
   "agent:deleted",
   "agent:updated",
   "actor:updated",
+  "actor:invalidated",
   "user:profile-updated",
   "channel:updated",
   "channel:members-updated",
@@ -251,6 +256,8 @@ export type MainLayoutRealtimeTransport = {
   reconnectSocket: () => void;
   ensureSocketConnected: () => void;
   isSocketConnected: () => boolean;
+  /** api/socket.ts socketDownForMs: null while connected or never asked to connect. */
+  socketDownForMs: () => number | null;
 };
 
 type MainLayoutSocketBinding = SocketBinding & {
@@ -344,38 +351,9 @@ function loadFollowedThreads(reason: ListFetchReason) {
   void useThreadStore.getState().loadFollowedThreads(reason);
 }
 
-/**
- * Task v2: a message in a task's own conversation. The server sends no
- * `thread:updated` for it (that frame is keyed by a parent message, which a
- * task conversation does not have), so its `message:new` frame is what moves
- * the followed-conversation unread — the sidebar mark of its channel and the
- * reply-count pixel and activity time of the task's row. Only followers get
- * the frame; a conversation not in the local list reloads the list.
- */
+/** Task v2: a message in a task's own conversation (taskConversationReply.ts). */
 export function applyTaskConversationReply(msg: Message): void {
-  if (!isTaskConversationMessage(msg)) return;
-  // Every surface counts the same thing: replies by people and agents, not
-  // the lifecycle lines (the task DTO's conversationReplyCount).
-  const countsAsReply = msg.messageType !== "system";
-  const taskId = taskIdOfConversationMessage(msg);
-  if (taskId && countsAsReply) useTaskStore.getState().bumpTaskConversationReplyCount(taskId, typeof msg.createdAt === "string" ? msg.createdAt : undefined);
-  const threadState = useThreadStore.getState();
-  const followed = threadState.followedThreads.find((t) => t.threadChannelId === msg.channelId);
-  if (!followed) {
-    followedThreadsRefresh.request();
-    return;
-  }
-  const counts = liveReplyUnread(msg.channelId, msg) === "unread";
-  const lastReplyAt = typeof msg.createdAt === "string" && !quietLineLeavesRow(msg, "task") ? msg.createdAt : followed.lastReplyAt;
-  threadState.updateFollowedThread(msg.channelId, {
-    replyCount: followed.replyCount + (countsAsReply ? 1 : 0),
-    lastReplyAt,
-    // Unread is on the reply basis too: a lifecycle line is not "new" (a
-    // mention on one, the assignment notice, still lights the @ mark).
-    ...(counts && countsAsReply ? { unreadCount: followed.unreadCount + 1 } : {}),
-    ...(counts && replyMentionsCurrentUser(msg) ? { hasMention: true } : {}),
-    ...(counts && countsAsReply && followed.unreadCount === 0 ? { firstUnreadMessageId: msg.id } : {}),
-  });
+  applyTaskConversationReplyTo(msg, followedThreadsRefresh.request);
 }
 
 // A reply into a followed thread that is not in the local list (e.g. the
@@ -643,7 +621,8 @@ function clearIfReadCoversRows(channelId: string, readSeq: number): boolean {
  */
 const APPLY_REMOTE_DONE_LOCALLY = true;
 
-function applySyncConversation(serverId: string, channelId: string, state: SyncConversationState): boolean {
+/** Exported for the Activity Done contract cases (tests/contractCases.activityDone.test.ts, remote_done). */
+export function applySyncConversation(serverId: string, channelId: string, state: SyncConversationState): boolean {
   if (state.done?.done === false || state.follow) return false;
   if (state.done && !APPLY_REMOTE_DONE_LOCALLY) return false;
   if (state.read) {
@@ -683,6 +662,8 @@ function ensureMainLayoutSync(serverId: string): SyncChangesSession {
       applyConversation: (channelId, state) => asReadStateEvent(() => applySyncConversation(serverId, channelId, state)),
       // RFC 082 §4.4: a message changed in place while this tab was away (a card update): replace it by id.
       applyMessage: (row) => applyMessageUpdated(row, captureReceiverPrivateIngressContext(useMessageStore.getState().currentUserId)),
+      // Delete for me while this tab was away: the message leaves the lists here too.
+      hideMessage: (messageId) => applyMessageHiddenForMe({ messageId }),
       // Cursor dropped (by any pull, the session's delayed one too): read everything (jittered).
       onCursorDropped: () => {
         scheduleReconnectReload("snapshot");
@@ -820,7 +801,7 @@ let artifactHandlerLoadFailureLogged = false;
 export function buildMainLayoutSocketBindings(
   socket: MainLayoutSocketBridgeSocket,
   scheduleInboxRefresh: ScheduleInboxRefresh,
-  syncVisibleScopes: () => Promise<void>,
+  syncVisibleScopes: (trigger?: MessageSyncTrigger) => Promise<void>,
   recordHeartbeat: SocketHandler,
   recordConnect: SocketHandler,
 ): MainLayoutSocketBinding[] {
@@ -855,7 +836,7 @@ export function buildMainLayoutSocketBindings(
       // needs it, and (#244) its first live patch counts unless its row already counted it.
       const live = storedMessageLive(msg);
       const threadTaken = !!live && useInboxStore.getState().receiveThreadReply(msg, live).skipped;
-      const taken = echoTakenByPosition(patchActivityChannelRow(msg, live).skipped || threadTaken); // #244 step 2: flag on, its rows took it
+      const taken = patchActivityChannelRow(msg, live).skipped || threadTaken; // #244 step 2: its rows took it (per-row position rule): no list re-read
       applyMessageChannelActivity(msg, taken ? () => {} : scheduleInboxRefresh, "message_echo");
     }
   };
@@ -865,6 +846,11 @@ export function buildMainLayoutSocketBindings(
   const threadReplyUpdated = (msg: Message) => applyThreadReplyUpdate(msg, bindingReceiverPrivateIngressContext);
   // In place, by id (a card message's update, RFC 082; a retraction, RFC 077). The sync log's `message` entity takes the same path.
   const messageUpdated = (msg: Message) => applyMessageUpdated(msg, bindingReceiverPrivateIngressContext);
+  // Delete for me (#proj-chat:#65): this person hid a message, on any of their devices.
+  const messageHidden = (payload: unknown) => {
+    const hidden = readHiddenForMe(payload);
+    if (hidden) applyMessageHiddenForMe(hidden);
+  };
 
 
   const readStateUpdated = (payload: unknown) => {
@@ -947,7 +933,7 @@ export function buildMainLayoutSocketBindings(
       spawnFailure: data.spawnFailure,
       toolStuck: data.toolStuck,
       credentialHold: data.credentialHold,
-      errorCode: data.errorCode, deliveryHold: data.deliveryHold, serviceTier: data.serviceTier, runningWorkers: data.runningWorkers,
+      errorCode: data.errorCode, deliveryHold: data.deliveryHold, serviceTier: data.serviceTier, appliedReasoningEffort: data.appliedReasoningEffort, runningWorkers: data.runningWorkers,
     });
     // #proj-raft-computer:#48: the stored error is not pushed; re-read it (bounded).
     observeAgentActivityForErrorRecord(data);
@@ -1349,7 +1335,6 @@ export function buildMainLayoutSocketBindings(
       : false;
     if (!suppressActivity) {
       const replyGap = isThreadReplyGap(data.threadChannelId, effectiveReplyCount);
-      // #244 step 3b (inbox_message_inplace_v1): a listed row patched in full on a settled list needs no re-read; a reply gap still does.
       const live = data.latestReply ? liveActivityUnread(data.latestReply, "thread_reply", "thread:updated") : undefined;
       // #244 (inbox_row_position_v1): a followed thread not listed is inserted from the frame when it carries the row.
       const receipt = data.latestReply ? receiveUnlistedThreadReply({ ...data, replyCount: effectiveReplyCount }, followed, live, replyGap, useInboxStore.getState().receiveThreadReply(data.latestReply, live), bindingReceiverPrivateIngressContext.serverId ?? null) : liveRowRefused("no_reply");
@@ -1415,6 +1400,7 @@ export function buildMainLayoutSocketBindings(
     // Typing lines from before the drop may have ended unseen; the server
     // re-sends the live ones on their next refresh.
     useAgentTypingStore.getState().clear();
+    if (connectedBefore) forgetAskedActors(); // an actor:updated/invalidated may have been missed
     cancelBootConnectFallback();
     forgetOwedSyncResume();
     requestStartingSyncHorizon();
@@ -1494,7 +1480,7 @@ export function buildMainLayoutSocketBindings(
     resubscribeAgentActivity();
     // heldIds: what message:new already brought; the late arm skips it (#triage:#553). Owed until the first page if lastSeq is 0.
     resumeOnRoomsJoined(useMessageStore.getState(), (resume) => { if (socket.connected) socket.emit("sync:resume", resume); return socket.connected; });
-    void syncVisibleScopes();
+    void syncVisibleScopes("rooms_joined");
     // Pings sent while away are lost (listChangedSocket.ts); not on the first join.
     if (listsJoinedBefore) requestListsAfterReconnect(useServerStore.getState().current?.id);
     listsJoinedBefore = true;
@@ -1530,7 +1516,7 @@ export function buildMainLayoutSocketBindings(
   // so what is on screen is re-read from its tail, as rooms:joined does for the rooms held by membership.
   const channelJoined = (data: { channelId?: unknown } | null | undefined) => {
     if (typeof data?.channelId !== "string" || data.channelId !== getCurrentChannelId()) return;
-    if (useChannelStore.getState().loungeChannels.some((lounge) => lounge.id === data.channelId)) void syncVisibleScopes();
+    if (useChannelStore.getState().loungeChannels.some((lounge) => lounge.id === data.channelId)) void syncVisibleScopes("channel_joined");
   };
 
   const syncResumeResponse = ({
@@ -1557,13 +1543,15 @@ export function buildMainLayoutSocketBindings(
     }));
     if (hasMore || horizonReset) { // too many missed (or late-committed: horizonReset): re-read the visible scopes
       useMessageStore.getState().loadUnreadCounts();
-      void syncVisibleScopes();
+      void syncVisibleScopes("sync_resume");
     }
+    if (hasMore) scheduleInboxRefresh("resume_has_more"); // not all missed came (a bounded catch-up brings none, #proj-o11y:#61): re-read Activity
   };
 
   return [
     { event: "message:new", handler: messageNew },
     { event: "message:updated", handler: messageUpdated },
+    { event: "message:hidden", handler: messageHidden },
     // Workspace Artifacts S5: refetch the message so `savedAsArtifact` is this viewer's (flag-gated inside).
     // Loaded when the event comes, not with the bridge: the handler reaches the Artifacts app through its
     // index (its UI included), which the bridge needn't load. A failed load (a stale client after a deploy;
@@ -1667,13 +1655,11 @@ export function buildMainLayoutSocketBindings(
       event: "agent:updated",
       handler: () => void reloadAgentsAfterServerChange(),
     },
-    {
-      // An agent from another server, seen through a joint channel, changed
-      // its name or avatar. Only its actors-table row changes; the agent list
-      // is this server's own, so it is not re-read.
-      event: "actor:updated",
-      handler: applyActorUpdatedEvent,
-    },
+    // An agent from another server, seen through a joint channel, changed its name or avatar. Only
+    // its actors-table row changes; the agent list is this server's own, so it is not re-read.
+    { event: "actor:updated", handler: applyActorUpdatedEvent },
+    // That agent was deleted: drop its row; whatever shows it re-resolves it (and learns `deletedAt`).
+    { event: "actor:invalidated", handler: applyActorInvalidatedEvent },
     // A person changed their name or avatar: patch that member in place (no member-list reload).
     { event: "user:profile-updated", handler: applyUserProfileUpdatedEvent },
     { event: "server:plan-updated", handler: (data: { serverId?: string; plan?: string }) => {
@@ -1724,7 +1710,7 @@ function applyLiveMessageActivity(
 ) {
   releaseActivityReadHoldForLiveMessage(msg);
   if (isMessageActivitySuppressedByMute(msg)) return;
-  // #244: its existing row's unread too, in place; step 3b (inbox_message_inplace_v1): a listed row patched in full on a settled list needs no re-read.
+  // #244: its existing row's unread too, in place (the per-row position rule takes a listed row; no re-read).
   const live = liveActivityUnread(msg, "message_new", "message:new");
   const receipt = liveMessageReceipt(useInboxStore.getState().receiveThreadReply(msg, live), patchActivityChannelRow(msg, live));
   applyMessageChannelActivity(msg, receipt.skipped || askUnlistedRow(msg, "message_new", receipt) ? () => {} : (trigger) => scheduleInboxRefresh(trigger, receipt.refused), "message_new");
@@ -1749,8 +1735,8 @@ function releaseActivityReadHoldForLiveMessage(msg: Message): void {
 
 function attachMainLayoutSocketBridge(
   socket: MainLayoutSocketBridgeSocket,
-  syncVisibleScopes: () => Promise<void>,
-): () => void {
+  syncVisibleScopes: (trigger?: MessageSyncTrigger, onlyChannelIds?: ReadonlySet<string>) => Promise<void>,
+): { cleanup: () => void; clearOwedMachineUpdate: () => void } {
   // Realtime activity is throttled leading+trailing in the inbox store (task
   // #33); every socket-driven Activity reload goes through that one gate.
   const scheduleInboxRefresh = requestInboxBackgroundRefresh;
@@ -1766,25 +1752,24 @@ function attachMainLayoutSocketBridge(
     lastHeartbeatTime = now;
     lastServerEventTime = now;
   };
-  const recordHeartbeat = ({ seq: serverSeq }: { seq: number; ts: number }) => {
-    lastHeartbeatTime = Date.now();
-    if (heartbeatNeedsScopeSync(serverSeq, useMessageStore.getState().lastSeq, visibleScopeIds(getCurrentChannelId()), channelOwesGapFill)) void syncVisibleScopes();
+  const heartbeatScopesReporter = installHeartbeatScopeReporter(socket, getCurrentChannelId);
+  const scopeFallbackAt = new Map<string, number>();
+  const recordHeartbeat = ({ seq: serverSeq, scopeSeqs }: { seq: number; ts: number; scopeSeqs?: Record<string, number> }) => {
+    const nowMs = Date.now();
+    lastHeartbeatTime = nowMs;
+    heartbeatScopesReporter.syncNow();
+    const needed = heartbeatScopesNeedingSync(serverSeq, useMessageStore.getState().lastSeq, visibleScopeIds(getCurrentChannelId()), scopeSeqs, channelOwesGapFill, undefined, { lastFallbackAt: scopeFallbackAt, nowMs });
+    if (needed.size > 0) void syncVisibleScopes("heartbeat", needed);
   };
-
-  const bindings = buildMainLayoutSocketBindings(
-    socket,
-    scheduleInboxRefresh,
-    syncVisibleScopes,
-    recordHeartbeat,
-    resetHeartbeatTimes,
-  );
+  const bindings = buildMainLayoutSocketBindings(socket, scheduleInboxRefresh, syncVisibleScopes, recordHeartbeat, resetHeartbeatTimes);
+  const machineUpdatedBinding = bindings.find((binding) => binding.event === "machine:updated");
+  const rawMachineUpdated = machineUpdatedBinding?.handler;
+  const machineUpdatedDispatcher = rawMachineUpdated ? createMachineUpdatedDispatcher(() => rawMachineUpdated(undefined)) : null;
+  if (machineUpdatedBinding && machineUpdatedDispatcher) machineUpdatedBinding.handler = () => machineUpdatedDispatcher.trigger();
   const cleanupMainLayoutBridge = installSocketBridge(socket, "main-layout", bindings);
   socket.onAny(markServerActivity);
   setAgentActivitySubscriptionSocket(() => socket);
-
-  // Task board real-time updates.
   const cleanupTaskRealtimeHandlers = registerTaskRealtimeHandlers(socket);
-  // Server feature-flag changes and reconnects re-read the flags.
   const cleanupFeatureFlagRealtimeHandlers = registerFeatureFlagRealtimeHandlers(socket);
 
   // Keep a conservative client-side circuit breaker for sockets that appear
@@ -1792,36 +1777,36 @@ function attachMainLayoutSocketBridge(
   // inactivity for an extended period.
   const heartbeatCheckInterval = setInterval(() => {
     const now = Date.now();
-    const heartbeatSilentFor = now - lastHeartbeatTime;
-    const serverSilentFor = now - lastServerEventTime;
-    if (
-      heartbeatSilentFor > 90_000 &&
-      serverSilentFor > 120_000 &&
-      socket.connected
-    ) {
+    if (now - lastHeartbeatTime > 90_000 && now - lastServerEventTime > 120_000 && socket.connected) {
       console.warn("[Socket] Prolonged heartbeat silence, forcing reconnect");
       socket.disconnect();
       socket.connect();
     }
   }, 10_000);
 
-  return () => {
-    setAgentActivitySubscriptionSocket(null);
-    cleanupMainLayoutBridge();
-    cancelReconnectReload();
-    disposeMainLayoutSync();
-    socket.offAny(markServerActivity);
-    cleanupTaskRealtimeHandlers();
-    cleanupFeatureFlagRealtimeHandlers();
-    cancelInboxBackgroundRefresh();
-    noteRoomsJoinDegraded(false);
-    clearInterval(heartbeatCheckInterval);
+  return {
+    clearOwedMachineUpdate: () => machineUpdatedDispatcher?.clearOwed(),
+    cleanup: () => {
+      setAgentActivitySubscriptionSocket(null);
+      cleanupMainLayoutBridge();
+      heartbeatScopesReporter.dispose();
+      machineUpdatedDispatcher?.dispose();
+      cancelReconnectReload();
+      disposeMainLayoutSync();
+      socket.offAny(markServerActivity);
+      cleanupTaskRealtimeHandlers();
+      cleanupFeatureFlagRealtimeHandlers();
+      cancelInboxBackgroundRefresh();
+      noteRoomsJoinDegraded(false);
+      clearInterval(heartbeatCheckInterval);
+    },
   };
 }
 
 function attachMainLayoutRecoveryBridge(
   transport: MainLayoutRealtimeTransport,
-  syncVisibleScopes: () => Promise<void>,
+  syncVisibleScopes: (trigger?: MessageSyncTrigger) => Promise<void>,
+  recoveryMachineAgentThrottle: ReturnType<typeof createRecoveryMachineAgentThrottle>,
 ): () => void {
   // A page coming back re-reads the conversations on screen (a live row the
   // socket never delivered, a hole a failed fill left), once per burst of
@@ -1835,6 +1820,7 @@ function attachMainLayoutRecoveryBridge(
     sessionStorage.setItem("slock_lastSeq", String(lastSeq));
   };
 
+  const chatMetaThrottle = createRecoveryMachineAgentThrottle(() => undefined, RECOVERY_CHAT_META_MIN_INTERVAL_MS);
   const recoverLiveSession = (event?: Event) => {
     // A followed-thread reload asked for while the page was hidden runs now (visible: the main or an object window).
     if (isPageVisible()) followedThreadsRefresh.flushIfPending();
@@ -1843,11 +1829,18 @@ function attachMainLayoutRecoveryBridge(
       online: navigator.onLine,
       hasStoredSession: hasStoredAuthSession(),
       socketConnected: transport.isSocketConnected(),
+      socketDownForMs: transport.socketDownForMs(),
     });
     noteLiveSessionRecovery(event?.type ?? "unknown", plan);
     if (plan.reconnectSocket) {
       transport.ensureSocketConnected();
     }
+    // Not a reread: the open channel is seen now, socket up or down (a
+    // reconnect's rooms:joined reads the counts but marks nothing read).
+    if ((plan.reloadLiveData || plan.reconnectSocket) && hasChatSurfaces()) useMessageStore.getState().markCurrentChannelRead();
+    // Socket down: these wait for its rooms:joined, except past
+    // SOCKET_DOWN_REREAD_AFTER_MS (announcements then wait for the next
+    // connected focus; reconnect admission, #raft-botiverse-deployment:#304).
     if (plan.reloadLiveData) {
       const chat = hasChatSurfaces();
       // Sync on with a cursor: pull what changed while the tab was away (the
@@ -1857,17 +1850,14 @@ function attachMainLayoutRecoveryBridge(
       const serverId = useServerStore.getState().current?.id;
       const session = mainLayoutSync;
       const bySync = !!session && session.hasCursor && session.serverId === serverId && syncChangesEnabled(serverId);
+      const force = event?.type === "online";
       if (chat) {
-        useMessageStore.getState().loadUnreadCounts();
-        useMessageStore.getState().markCurrentChannelRead();
-        if (!bySync) useServerStore.getState().loadSidebarOrder();
-        recoveryScopeSync.request();
+        if (chatMetaThrottle.request(serverId, force)) { useMessageStore.getState().loadUnreadCounts(); if (!bySync) useServerStore.getState().loadSidebarOrder(); }
+        recoveryScopeSync.request("recovery");
+        void useAnnouncementStore.getState().load();
       }
       if (bySync) scheduleSyncPull(session);
-      useMachineStore.getState().loadMachines();
-      useAgentStore.getState().resetActivitySeq();
-      useAgentStore.getState().loadAgents();
-      if (chat) void useAnnouncementStore.getState().load();
+      recoveryMachineAgentThrottle.request(serverId, force);
     }
     resumeReread.recovered(event); // #244: back from hidden/frozen: Activity once (resumeActivityReread)
   };
@@ -1877,13 +1867,15 @@ function attachMainLayoutRecoveryBridge(
     if (e.persisted) recoverLiveSession(e);
   };
 
-  // Raft Desktop wake / unlock: reconnect a dropped socket (its rooms:joined reads Activity), re-read the conversations on
-  // screen (a hidden page owes them instead); connected, Activity once (#244: resume throttle, a following focus reads nothing).
+  // Raft Desktop wake / unlock: reconnect a dropped socket (its rooms:joined reads Activity and the conversations on
+  // screen); connected, re-read the conversations on screen (a hidden page owes them instead) and Activity once (#244:
+  // resume throttle, a following focus reads nothing).
   const uninstallSystemResume = installSystemResumeRecovery(() => {
     if (!hasStoredAuthSession()) return;
     const connected = transport.isSocketConnected();
     if (!connected) transport.ensureSocketConnected();
-    if (hasChatSurfaces()) recoveryScopeSync.request();
+    // Socket down: its rooms:joined re-reads them (browserRecoveryPolicy.ts SOCKET_DOWN_REREAD_AFTER_MS).
+    if (hasChatSurfaces() && (connected || shouldRereadWithSocketDown(transport.socketDownForMs()))) recoveryScopeSync.request("system_resume");
     if (connected) resumeReread.woke();
   });
 
@@ -1920,9 +1912,17 @@ export function installMainLayoutSocketBridge(transport: MainLayoutRealtimeTrans
   const releasePresenceHost = registerLiveAgentPresenceHost();
   const socket = transport.getSocket();
   const syncVisibleScopes = createConversationScopeSync(getCurrentChannelId);
-  const cleanupSocket = attachMainLayoutSocketBridge(socket, syncVisibleScopes);
-  const cleanupRecovery = attachMainLayoutRecoveryBridge(transport, syncVisibleScopes);
-  return () => { releasePresenceHost(); cleanupSocket(); cleanupRecovery(); };
+  let clearOwedMachineUpdate: () => void = () => undefined;
+  const recoveryMachineAgentThrottle = createRecoveryMachineAgentThrottle(() => {
+    clearOwedMachineUpdate();
+    useMachineStore.getState().loadMachines();
+    useAgentStore.getState().resetActivitySeq();
+    useAgentStore.getState().loadAgents();
+  });
+  const socketBridge = attachMainLayoutSocketBridge(socket, syncVisibleScopes);
+  clearOwedMachineUpdate = socketBridge.clearOwedMachineUpdate;
+  const cleanupRecovery = attachMainLayoutRecoveryBridge(transport, syncVisibleScopes, recoveryMachineAgentThrottle);
+  return () => { releasePresenceHost(); socketBridge.cleanup(); cleanupRecovery(); };
 }
 
 export type MainLayoutRealtimeBridgeDriver = {

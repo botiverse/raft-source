@@ -1,4 +1,4 @@
-import { formatCatchupSkippedEarlierLine, formatWorkerHandedLine, formatWorkerNoteLine, formatWorkerSourceLine, formatWorkerUnansweredLine } from "@botiverse/raft-shared";
+import { formatCatchupSkippedEarlierLine, formatWorkerBroadcastLine, WORKER_BROADCAST_RESPONSE_HINT, formatWorkerHandedLine, formatWorkerNoteLine, formatWorkerSourceLine, formatWorkerUnansweredLine } from "@botiverse/raft-shared";
 import { EXAMPLE_T, exampleMessage, exampleOpenTask, exampleOpenTasks, exampleRestartDriver, exampleStdinDriver, exampleThirdPartyEvent, exampleUnreadSummary } from "./axExampleFixtures";
 import {
   agentInboxItemRowFromPendingTarget,
@@ -10,18 +10,25 @@ import {
   groupAgentInboxRows,
   layoutAgentInboxRowGroups,
   formatAttentionHintLine,
+  formatOpenCardHintLines,
   channelMuteAttentionHint,
   formatAgentSourceTasksSuffix,
   formatAgentTaskReplySuffix,
   formatAgentTaskStatusSuffix,
   formatAgentMessageTaskRef,
   agentMessageCardHeaderSlots,
+  agentMessageChangeHeaderSlots,
   agentMessageTaskFrames,
   agentMessageUnderFrames,
   agentSenderAbout,
+  agentSystemPartsPrint,
+  formatAgentSystemAppEventLine,
+  formatAgentSystemBody,
+  formatAgentFormerSender,
   raftMessageCanBeFramed,
   formatRaftRowHeader,
   raftRowHeaderValue,
+  raftHoldsLineBreak,
   raftOneLineValue,
   formatRaftAttachedFrames,
   formatRaftMessageHeader,
@@ -36,6 +43,7 @@ import {
   formatProducerFactLineageBracket,
   formatSenderHandleText,
   indentAgentBodyContinuationLines,
+  AGENT_BODY_CONTINUATION_PREFIX,
   formatAgentInboxPreviewText,
   renderThirdPartyEventPayload,
   thirdPartyEventPayloadForAgent,
@@ -53,7 +61,9 @@ import {
   type AgentInboxAppItem,
   type AgentInboxItemRow,
   type AgentMessage,
+  isThirdPartyEventsTarget,
   type AxSurfaceText,
+  type MachineToServerMessage,
 } from "@botiverse/raft-shared";
 import {
   formatAgentInboxDelta,
@@ -71,6 +81,25 @@ import { isInboxRowsConversation, type InboxRowsCovered } from "./inboxRowsAsk";
 
 const RESPONSE_TARGET_HINT =
   "Reply in the channel or create/reply in a thread as appropriate; use each message's `target` and `msg` fields to choose the exact target.";
+
+/** #30 (Sage's wording): a Worker's turn of only its parent's `raft worker send` lines ends with this, not RESPONSE_TARGET_HINT. */
+const WORKER_PARENT_RESPONSE_HINT = "Answer with raft worker report; do not send a message for this.";
+
+/** Its parent's own line to a Worker (`raft worker send`), not the daemon's notice on the same `worker:parent`. */
+function isWorkerParentSend(message: AgentMessage): boolean {
+  return (message as { display_target?: string }).display_target === "worker:parent" && message.sender_type !== "system";
+}
+
+/** #37: its parent's line sent to several Workers at once (`raft worker send --all / --to`). */
+function isWorkerParentBroadcast(message: AgentMessage): boolean {
+  return isWorkerParentSend(message) && Boolean(message.worker_broadcast);
+}
+
+/** The line a turn ends with: only broadcasts, the broadcast's; only the parent's sends, #30's; anything from a conversation, the usual one. */
+function responseHintOf(messages: readonly AgentMessage[]): string {
+  if (messages.length === 0 || !messages.every(isWorkerParentSend)) return RESPONSE_TARGET_HINT;
+  return messages.every(isWorkerParentBroadcast) ? WORKER_BROADCAST_RESPONSE_HINT : WORKER_PARENT_RESPONSE_HINT;
+}
 
 // AxSurfaceText brand + mint live in @botiverse/raft-shared (next to Brand, per
 // brandedIds doctrine) so drivers/types can name the type without a cycle.
@@ -285,14 +314,15 @@ function getMessageShortId(messageId: string): string {
   return messageId.startsWith("thread-") ? messageId.slice(7) : messageId.slice(0, 8);
 }
 
-function formatSenderHandle(message: { sender_name: string; sender_description?: string | null; sender_timezone?: string | null; sender_origin?: unknown; external_sender?: unknown }): string {
+function formatSenderHandle(message: { sender_name: string; sender_type?: unknown; sender_no_current_handle?: boolean; sender_description?: string | null; sender_timezone?: string | null; sender_origin?: unknown; external_sender?: unknown }): string {
   // sender_name / sender_description are free text on the header line;
   // formatSenderHandleText prefixes their continuation lines. An outside
   // sender's origin (`— from another server (/acme)`, `— guest`) stands where
   // a description would, its slug validated by the shared formatter. An
   // author that is not a Raft account (`external_sender`) reads
-  // `slack:"Cindy Z"`, never `@…`.
-  return formatSenderHandleText(message.sender_name, message.sender_description ?? null, message.sender_timezone ?? null, message.sender_origin, message.external_sender);
+  // `slack:"Cindy Z"`, never `@…`. A sender the Server marks as not a live
+  // account (`sender_no_current_handle`) reads as the fixed word alone.
+  return formatSenderHandleText(message.sender_name, message.sender_description ?? null, message.sender_timezone ?? null, message.sender_origin, message.external_sender, formatAgentFormerSender(message.sender_no_current_handle, message.sender_type));
 }
 
 function formatVisibleActorType(type: AgentMessage["sender_type"]): string {
@@ -312,17 +342,22 @@ function formatThreadContextMessage(
 ): string {
   const msgId = message.message_id ? getMessageShortId(message.message_id) : "-";
   const time = message.timestamp ? formatUtcTimestamp(message.timestamp) : "-";
-  const about = agentSenderAbout(message.sender_name, message.sender_description ?? null, message.sender_origin, message.external_sender);
+  // A sender the Server marks as not a live account: the fixed word, and no `about` frame.
+  const former = formatAgentFormerSender(message.sender_no_current_handle, message.sender_type);
+  const about = agentSenderAbout(message.sender_name, message.sender_description ?? null, message.sender_origin, message.external_sender, former);
   const header = formatRaftRowHeader([
     `msg=${raftRowHeaderValue(msgId)}`,
     ...(typeof message.seq === "number" ? [`seq=${message.seq}`] : []),
     `time=${raftRowHeaderValue(time)}`,
     `type=${raftRowHeaderValue(String(message.sender_type))}`,
+    ...agentMessageChangeHeaderSlots(message).map((slot) => `${slot.key}=${slot.value}`),
   ], frames && raftMessageCanBeFramed({ about }));
-  const content = indentAgentBodyContinuationLines(message.content);
+  // A system row whose quoted values the Server marked: Raft's sentence, the values as frames under the row (new writing only).
+  const system = header.framed ? agentSystemPartsPrint(message.system_parts, message.sender_type) : null;
+  const content = system ? formatAgentSystemBody(system) : indentAgentBodyContinuationLines(message.content);
   if (!header.framed) return `- ${header.header} ${formatSenderHandle(message)}: ${content}`;
-  const sender = formatSenderHandleText(message.sender_name, null, message.sender_timezone ?? null, message.sender_origin, message.external_sender);
-  return `- ${header.header} ${sender}: ${content}${formatRaftAttachedFrames({ about }).map((line) => `\n${line}`).join("")}`;
+  const sender = formatSenderHandleText(message.sender_name, null, message.sender_timezone ?? null, message.sender_origin, message.external_sender, former);
+  return `- ${header.header} ${sender}: ${content}${formatRaftAttachedFrames({ values: system?.values, about }).map((line) => `\n${line}`).join("")}`;
 }
 
 /** A Raft system app's non-empty payload; never an external app's (shared thirdPartyEventPayloadForAgent). */
@@ -341,7 +376,10 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
         // Raft's own lines: a target holding a line break is not named on them (raftOneLineValue).
         `parent: ${raftOneLineValue(message.thread_join_context.parent_target)}`,
         `thread: ${raftOneLineValue(message.thread_join_context.thread_target)}`,
-        `suggested next step: raft message read --target "${raftOneLineValue(message.thread_join_context.suggested_read_history_target)}"`,
+        // A command names a target only when it can be typed: one holding a line break names none, and the line is left out.
+        ...(raftHoldsLineBreak(message.thread_join_context.suggested_read_history_target)
+          ? []
+          : [`suggested next step: ${formatHint(RAFT_HINTS.messageRead({ target: message.thread_join_context.suggested_read_history_target }))}`]),
         "",
         "Parent message:",
         contextRow(message.thread_join_context.parent_message),
@@ -360,9 +398,12 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
   const threadFollowReactivationPrefix = message.thread_follow_reactivation
     ? [
         `[Raft ${reactivatedTaskRef ? "task" : "thread"} follow restored: this @mention re-subscribed you to ordinary replies in ${raftOneLineValue(message.thread_follow_reactivation.thread_target)}.]`,
-        reactivatedTaskRef
-          ? `To stop those replies again: ${formatHint(RAFT_HINTS.taskUnfollow(reactivatedTaskRef.ref))}`
-          : `To stop those replies again: raft thread unfollow --target ${JSON.stringify(raftOneLineValue(message.thread_follow_reactivation.thread_target))}`,
+        // A task ref here is rebuilt from the ref grammar (parseAgentTaskRef), which has no line break; a thread target that holds one names no command.
+        ...(reactivatedTaskRef
+          ? [`To stop those replies again: ${formatHint(RAFT_HINTS.taskUnfollow(reactivatedTaskRef.ref))}`]
+          : raftHoldsLineBreak(message.thread_follow_reactivation.thread_target)
+            ? []
+            : [`To stop those replies again: raft thread unfollow --target ${JSON.stringify(message.thread_follow_reactivation.thread_target)}`]),
         "",
       ].join("\n")
     : "";
@@ -379,8 +420,12 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
   const slots = [
     ...raftMessageHeaderLeadSlots({ target, msg: msgId, time, type: String(message.sender_type) }),
     ...agentMessageCardHeaderSlots(message.message_card),
+    // `edited=<UTC>` once the author edited it, `deleted=<UTC>` once it was deleted (the body is then the Server's placeholder).
+    ...agentMessageChangeHeaderSlots(message),
   ];
-  const about = agentSenderAbout(message.sender_name, message.sender_description ?? null, message.sender_origin, message.external_sender);
+  // A sender the Server marks as not a live account: the fixed word, and no `about` frame.
+  const former = formatAgentFormerSender(message.sender_no_current_handle, message.sender_type);
+  const about = agentSenderAbout(message.sender_name, message.sender_description ?? null, message.sender_origin, message.external_sender, former);
   const wanted = options.frames ?? RAFT_MESSAGE_FRAMES_WRITING;
   // Only the new writing reads the tasks as frames: today's prints them as it always has.
   const tasks = !wanted ? [] : agentMessageTaskFrames(target, message.source_tasks, {
@@ -401,6 +446,12 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
     && raftMessageCanBeFramed({ about, tasks })
     && (options.attachmentHint ?? "slock_cli") === "slock_cli";
   const header = formatRaftMessageHeader(slots, frames);
+  // An event of one of Raft's own system apps that came with the Server's marks: in the new writing it is printed from them, by the
+  // one printer `raft message check` and an `inbox read` page use (shared formatAgentSystemAppEventLine). Null for every other event,
+  // which keeps today's writing below.
+  const framedEvent = wanted && message.third_party_event && (options.attachmentHint ?? "slock_cli") === "slock_cli"
+    ? formatAgentSystemAppEventLine(message as unknown as Parameters<typeof formatAgentSystemAppEventLine>[0])
+    : null;
   // Task v2: `raft task reply` is named on the first message of each task
   // conversation in a delivery; later ones carry only their target.
   let taskReplySuffix = formatAgentTaskReplySuffix(message);
@@ -412,24 +463,32 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
   let body: string;
   // The lineage line of the new writing: the very last line under the message (set below).
   let lineageLine = "";
-  if (header.framed) {
+  if (framedEvent !== null) {
+    body = framedEvent;
+  } else if (header.framed) {
     // Nothing of Raft's after the body on its line: the description, attachments, tasks and reply command are frames under it.
     // The lineage id is Raft's own: a line of its own, last under the message (the collector's chunk ends before it), never after the body.
     // One that is not an id is someone's text: a value frame.
-    const lineageId = (message.producerFactId ?? "").trim();
-    const lineageLegal = /^[A-Za-z0-9_:/-]+$/.test(lineageId);
+    // The wire is untyped JSON: a value that is not a string is no id either, and is printed as its text in that frame.
+    const lineageRaw: unknown = message.producerFactId;
+    const lineageId = typeof lineageRaw === "string" ? lineageRaw.trim() : lineageRaw === null || lineageRaw === undefined ? "" : String(lineageRaw);
+    const lineageLegal = typeof lineageRaw === "string" && /^[A-Za-z0-9_:/-]+$/.test(lineageId);
+    // A system message whose quoted values the Server marked (system_parts): Raft's sentence on the line, the values as frames under it.
+    // Raft's own later lines, where the Server flagged them, stand directly under the line behind `  ↳ `, before every frame.
+    // A part this build does not know keeps the whole stored string, as before the field (shared agentSystemPartsPrint).
+    const system = agentSystemPartsPrint(message.system_parts, message.sender_type);
     const attached = formatRaftAttachedFrames({
-      values: [...header.values, ...(lineageId && !lineageLegal ? [{ of: "msg", key: "lineage", text: lineageId }] : [])],
+      values: [...header.values, ...(lineageId && !lineageLegal ? [{ of: "msg", key: "lineage", text: lineageId }] : []), ...(system?.values ?? [])],
       about,
       attachments: message.attachments,
       tasks,
       replyRef: taskReplySuffix ? formatAgentMessageTaskRef(message) : null,
     });
-    const sender = formatSenderHandleText(message.sender_name, null, message.sender_timezone ?? null, message.sender_origin, message.external_sender);
+    const sender = formatSenderHandleText(message.sender_name, null, message.sender_timezone ?? null, message.sender_origin, message.external_sender, former);
     // The card's text and the Worker's note are frames too, through the shared writer (agentMessageUnderFrames).
     // The non-member notice comes after every frame: View Context ends a message at a `[Raft …]` line, so no frame may follow it.
     const underFrames = agentMessageUnderFrames({ card: message.message_card, body: message.content, note: message.worker_note });
-    body = `${header.header} ${sender}: ${indentAgentBodyContinuationLines(message.content)}${[...attached, ...underFrames].map((line) => `\n${line}`).join("")}${formatAgentReplyAffordanceSuffix(message)}`;
+    body = `${header.header} ${sender}: ${system ? formatAgentSystemBody(system) : indentAgentBodyContinuationLines(message.content)}${[...attached, ...underFrames].map((line) => `\n${line}`).join("")}${formatAgentReplyAffordanceSuffix(message)}`;
     if (lineageLegal) lineageLine = formatProducerFactLineageNote(lineageId);
   } else {
     const attachSuffix = formatAttachmentSuffix(message.attachments, options.attachmentHint);
@@ -455,9 +514,14 @@ function formatIncomingMessage(message: AgentMessage, options: IncomingMessageFo
   // Channel mute hint (#wg-ax:#51): its one line under the message it rides on.
   // Only that hint: other attention hints stay in the inbox notice rows.
   const muteHint = message.attention_hint?.channel_mute ? formatAttentionHintLine(message.attention_hint) : "";
-  const noted = `${muteHint ? `${workerNoted}\n${muteHint}` : workerNoted}${lineageLine}`;
+  // Open-card hint (shared openCardHint.ts): Raft's own lines under the message, outside its body.
+  const underLines = [muteHint, ...formatOpenCardHintLines(message.open_card_hint)].filter(Boolean);
+  const noted = `${underLines.length > 0 ? `${workerNoted}\n${underLines.join("\n")}` : workerNoted}${lineageLine}`;
   const skippedLine = formatCatchupSkippedEarlierLine(message.catchup_skipped_earlier, raftOneLineValue(target));
-  const messageBlock = skippedLine ? `${skippedLine}\n${noted}` : noted;
+  // #37 (Sage): Raft's notice that the parent sent this to several Workers, a line of its own above the message, never in its body.
+  const broadcastLine = message.worker_broadcast && isWorkerParentSend(message) ? formatWorkerBroadcastLine(message.sender_name, message.worker_broadcast.count) : "";
+  const aboveLines = [skippedLine, broadcastLine].filter(Boolean);
+  const messageBlock = aboveLines.length > 0 ? `${aboveLines.join("\n")}\n${noted}` : noted;
   const focusLine = options.focus === true ? formatFocusChangeLine(message.focus_change) : "";
   const focusChangePrefix = focusLine ? `${focusLine}\n` : "";
   const prefixes = [threadJoinPrefix, threadFollowReactivationPrefix, focusChangePrefix].filter(Boolean);
@@ -495,7 +559,9 @@ export const formatConcreteMessagesRuntimeInput = axSurface(
   const concreteMessages = messages
     .map((message) => formatIncomingMessage(message, { ...incomingMessageFormatOptionsForDriver(driver), shownTaskReplyHints, ...focus }))
     .join("\n");
-  return (`${header}\n\n${concreteMessages}${pendingInboxNotice ? `\n\n${pendingInboxNotice}` : ""}\n\nRespond as appropriate. Complete all your work before stopping.\n${RESPONSE_TARGET_HINT}`);
+  // A turn that also holds a conversation's messages keeps the usual line: those are answered there.
+  const responseHint = responseHintOf(messages);
+  return (`${header}\n\n${concreteMessages}${pendingInboxNotice ? `\n\n${pendingInboxNotice}` : ""}\n\nRespond as appropriate. Complete all your work before stopping.\n${responseHint}`);
 },
   {
     // Delivery examples cover all four target shapes (@xxchan 8/31):
@@ -514,7 +580,12 @@ export const formatInboxUpdateRuntimeInput = axSurface(
 ): string => {
   if (options.inboxItems === true) return formatInboxItemsWakeNotice(messages, totalPendingMessages, options);
   const rows = projectAgentInboxSnapshot(messages);
-  const previews = projectAgentInboxLatestPreviews(messages);
+  const sources = options.previewMessageIds ? new Map<string, string>() : undefined;
+  const previews = projectAgentInboxLatestPreviews(messages, sources);
+  for (const row of rows) {
+    const id = sources?.get(row.target);
+    if (id && !isThirdPartyEventsTarget(row.target)) options.previewMessageIds?.add(id);
+  }
   // Task v2: only when a task conversation is listed, so other notices keep their bytes.
   const taskReadNote = rows.some((row) => parseAgentTaskRef(row.target))
     ? " A task conversation (a `#channel:#7` target) is read with `raft task read <ref> --unread` and replied to with `raft task reply <ref>`."
@@ -533,6 +604,14 @@ export const formatInboxUpdateRuntimeInput = axSurface(
   },
 );
 
+/** Called only after a runtime accepts input containing these previews. */
+export function reportInboxPreviews(agentId: string, previewMessageIds: ReadonlySet<string>, send: (frame: MachineToServerMessage) => void): void {
+  const ids = [...previewMessageIds];
+  for (let start = 0; start < ids.length; start += 100) {
+    send({ type: "agent:inbox:previews_shown", agentId, messageIds: ids.slice(start, start + 100) });
+  }
+}
+
 /**
  * What the agent's config says about the wake-up notice. `inboxItems` is the
  * Server's `agent_inbox_items_v0` flag (AgentConfig, on `agent:start` and
@@ -540,6 +619,8 @@ export const formatInboxUpdateRuntimeInput = axSurface(
  */
 export type InboxUpdateRenderOptions = {
   inboxItems?: boolean;
+  /** Collected while rendering, reported only after the runtime accepts the notice. */
+  previewMessageIds?: Set<string>;
   /**
    * Inbox items on: the Computer-local app items the notice is about.
    * `changed` (the items not noticed yet) picks the reminders that get a row;
@@ -609,6 +690,7 @@ function wakeUpItemRow(row: AgentInboxTargetRow, preview: { text: string; trunca
   return {
     ...agentInboxItemRowFromPendingTarget(row, preview, { as: "unread" }),
     ...(row.attentionHint ? { attentionHint: row.attentionHint } : {}),
+    ...(row.openCardHints ? { openCardHints: row.openCardHints } : {}),
     ...(row.flags.includes("non_member_mention") ? { nonMemberMention: true as const } : {}),
   };
 }
@@ -792,12 +874,13 @@ function formatInboxItemsWakeNotice(
   options: InboxUpdateRenderOptions,
 ): string {
   const rows = projectAgentInboxSnapshot(messages, undefined, { appInboxItemTargets: true });
-  const previews = projectAgentInboxLatestPreviews(messages);
+  const sources = options.previewMessageIds ? new Map<string, string>() : undefined;
+  const previews = projectAgentInboxLatestPreviews(messages, sources);
   const apps = appItemRows(messages);
   const reminders = reminderItemRows(options);
   const targetItems = rows.map((row) => {
     const app = apps.get(row.target);
-    return app ? wakeUpAppItemRow(row, app) : wakeUpItemRow(row, previews.get(row.target));
+    return app ? wakeUpAppItemRow(row, app) : { ...wakeUpItemRow(row, previews.get(row.target)), previewMessageId: sources?.get(row.target) };
   });
   const items: AgentInboxItemRow[] = [...reminders, ...targetItems];
   const localItems = localOnlyAppItems(options);
@@ -827,6 +910,7 @@ function formatInboxItemsWakeNotice(
       }),
     ];
     const merged = mergeAgentInboxNoticeRows(local, covered.response);
+    collectPreviewMessageIds(merged, options);
     const notice = formatAgentInboxNotice({
       reason: options.serverRows.reason,
       rows: merged,
@@ -846,6 +930,7 @@ function formatInboxItemsWakeNotice(
   // People waiting on the agent first, the longest wait first (shared
   // groupAgentInboxRows, as the notice with the Server's rows and `inbox
   // check` list them); with a backlog the header says how many.
+  collectPreviewMessageIds(items, options);
   const groups = groupAgentInboxRows(items);
   const waitingHeader = groups.waiting.length > 0 && items.length > 1 ? `; ${formatAgentInboxPeopleWaiting(groups.waiting.length)}` : "";
   const listed = changedTargets === 0
@@ -874,6 +959,13 @@ function formatInboxItemsWakeNotice(
  * line each (formatAgentInboxAppItems), all of them; the notice shows the
  * same section when one of them is new.
  */
+function collectPreviewMessageIds(rows: readonly AgentInboxItemRow[], options: InboxUpdateRenderOptions): void {
+  if (!options.previewMessageIds) return;
+  for (const row of rows) {
+    if (row.kind === "conversation" && !isThirdPartyEventsTarget(row.target) && row.preview && row.previewMessageId) options.previewMessageIds.add(row.previewMessageId);
+  }
+}
+
 function localOnlyAppItems(options: InboxUpdateRenderOptions): { changed: number; text: string } {
   const appItems = options.appItems;
   if (!appItems) return { changed: 0, text: "" };
@@ -886,7 +978,8 @@ function localOnlyAppItems(options: InboxUpdateRenderOptions): { changed: number
 
 export function formatUnreadSummaryRows(unreadSummary: Record<string, number> | undefined): string {
   return Object.entries(unreadSummary ?? {})
-    .map(([target, count]) => `- ${target}: ${count} unread`)
+    // A target is the Server's: one holding a line break is not named (raftOneLineValue).
+    .map(([target, count]) => `- ${raftOneLineValue(target)}: ${count} unread`)
     .join("\n");
 }
 
@@ -984,7 +1077,8 @@ export function renderedUnreadSummaryTargets(unreadSummary: Record<string, numbe
 function formatUnreadChannelLines(unreadSummary: Record<string, number>): string {
   let lines = "";
   for (const ch of renderedUnreadSummaryTargets(unreadSummary)) {
-    lines += `\n- ${ch}: ${unreadSummary[ch]} unread`;
+    // A target is the Server's: one holding a line break is not named (raftOneLineValue).
+    lines += `\n- ${raftOneLineValue(ch)}: ${unreadSummary[ch]} unread`;
   }
   return lines;
 }
@@ -1044,12 +1138,16 @@ export function hasResumeOpenTasks(openTasks: AgentStartOpenTasks | undefined): 
   return (openTasks?.tasks.length ?? 0) > 0;
 }
 
-/** `- #proj:#4 [in_progress] Title` per task, then how many more there are and where to list them. */
+/**
+ * `- #proj:#4 [in_progress]` per task, its title on the next line behind `  │ `
+ * (as the task notice prints one: a title is someone's text, and stands on no
+ * line of Raft's), then how many more there are and where to list them.
+ */
 function formatOpenTaskLines(openTasks: AgentStartOpenTasks): string {
   let lines = "";
   for (const task of openTasks.tasks) {
     const title = openTaskLineText(task.title, RESUME_OPEN_TASK_TITLE_MAX_CHARS);
-    lines += `\n- ${openTaskLineText(task.ref, 200)} [${task.status}]${title ? ` ${title}` : ""}`;
+    lines += `\n- ${openTaskLineText(task.ref, 200)} [${task.status}]${title ? `\n${AGENT_BODY_CONTINUATION_PREFIX}${title}` : ""}`;
   }
   if (openTasks.more > 0) lines += `\n- …and ${openTasks.more} more: \`raft task list --mine\``;
   return lines;
@@ -1156,6 +1254,22 @@ export const formatInterruptedTurnNote = axSurface(
       { title: "fresh session with constructed context", args: [["model"], "fresh_with_context", false] },
       { title: "fresh session with no carried context", args: [["runtime"], "fresh_no_context", false] },
       { title: "resumed session followed by unread catch-up", args: [["model"], "resumed", true] },
+    ],
+  },
+);
+
+export const formatOpenToolCapNotice = axSurface(
+  "One host-written line at the front of an agent's next input after Raft stopped its turn because an open tool call was silent past the open tool cap (#proj-raft-computer:#183) while messages waited: the call's result is unknown.",
+  (toolName: string, callId: string | null, capMs: number, queuedCount: number): string => {
+    const hours = Math.max(1, Math.round(capMs / 3_600_000));
+    const call = callId ? `${toolName} (${callId})` : toolName;
+    const waited = `${queuedCount} ${queuedCount === 1 ? "message" : "messages"}`;
+    return `Your previous turn was stopped by Raft: tool call ${call} was silent for ${hours} h while ${waited} waited. Its result is unknown; check or re-run it before relying on it.\n\n`;
+  },
+  {
+    examples: [
+      { title: "a Bash call, two messages waiting", args: ["Bash", "toolu_01AbCdEf", 3 * 3_600_000, 2] },
+      { title: "a call with no id, one message", args: ["mcp__chat__read", null, 3 * 3_600_000, 1] },
     ],
   },
 );

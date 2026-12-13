@@ -6,9 +6,8 @@ import type { ArtifactId } from "@botiverse/raft-shared";
 import { useToast } from "@botiverse/raft-ui";
 import { useOwnerWindow } from "../../utils/ownerDocument";
 import { commentAnchorOf, eventServer, trackArtifactCommentPosted } from "./artifactAnalytics";
-import { useArtifactComments } from "./ArtifactCommentsContext";
-import { useArtifactReview } from "./ArtifactReviewContext";
-import { artifactSource } from "./artifactSource";
+import { useArtifactComments } from "./artifactCommentsContextRef";
+import { useArtifactReview } from "./artifactReviewContextRef";
 import { isBenignPageError } from "./artifactPageErrorRules";
 import { POLITE_ERROR } from "./artifactToasts";
 
@@ -145,7 +144,7 @@ export function useArtifactPageErrors(id: ArtifactId, version: number, frameWidt
     sendingRef.current = true;
     setSending(true);
     const at = eventServer();
-    void artifactSource().postComment(id, { body: [{ type: "text", text }], version, target, replyTo: null }).then((created) => {
+    void comments.postComment(id, { body: [{ type: "text", text }], version, target, replyTo: null }).then((created) => {
       trackArtifactCommentPosted({ anchor: commentAnchorOf(target), isReply: false, mentions: 0 }, at);
       comments.added(created.comment);
       answer(sent);

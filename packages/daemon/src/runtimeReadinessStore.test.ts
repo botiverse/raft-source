@@ -358,3 +358,163 @@ test("incident: this runner's own file holds a 3-day-old verification finding: a
   assert.deepEqual(second.report().facts.map((fact) => ("key" in fact.resource ? fact.resource.key : null)), ["agent:a2"]);
   second.close();
 });
+
+test("#proj-runtime:#151: RuntimeReadinessStore persists whole-runtime shared quota_exhausted holds with accountHash and restores account for same login only", () => {
+  const file = runnerFile();
+  let now = 1_000_000;
+  const untilMs = now + 5 * 60 * 60_000;
+  const accountA = { kind: "known" as const, digest: "a".repeat(64) };
+  const accountB = { kind: "known" as const, digest: "b".repeat(64) };
+  let activeAccount: { kind: "known"; digest: string } | { kind: "unknown" } | null = accountA;
+
+  const openWithAccount = (ledger: ProviderLimitLedger) => {
+    const store = new RuntimeReadinessStore({
+      file,
+      now: () => now,
+      readSharedAccount: (runtime) => (runtime === "codex" ? activeAccount : null),
+    });
+    store.load();
+    store.attach(ledger);
+    return store;
+  };
+
+  const before = new ProviderLimitLedger({ now: () => now });
+  const first = openWithAccount(before);
+
+  // Whole-runtime shared quota_exhausted with known account -> persisted with { untilMs, accountHash } only
+  before.record("shared:codex", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs,
+    providerLimitKind: "quota_exhausted",
+    resetsAt: new Date(untilMs).toISOString(),
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a1" });
+  // Must NOT persist: agent-scoped quota, pooled quota, transient_rate_limit, or unknown account
+  before.record("agent:a2", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs,
+    providerLimitKind: "quota_exhausted",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a2" });
+  before.record("shared:claude", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs,
+    providerLimitKind: "quota_exhausted",
+    pool: "sonnet",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a3" });
+  before.record("shared:grok", {
+    attempts: 1,
+    reason: "rate_limited",
+    untilMs: now + 60_000,
+    providerLimitKind: "transient_rate_limit",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a4" });
+  before.record("shared:claude", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs,
+    providerLimitKind: "quota_exhausted",
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a5" });
+
+  const rawText = fs.readFileSync(file, "utf8");
+  assert.equal(rawText.includes(accountA.digest), false, "must store domain-separated hash, never raw account digest");
+  assert.equal(rawText.includes("a1"), false, "must never persist agent ID in quotaLimits");
+  const doc = JSON.parse(rawText) as { quotaLimits?: Record<string, { untilMs: number; accountHash: string }> };
+  assert.equal(Object.keys(doc.quotaLimits ?? {}).length, 1);
+  assert.equal(doc.quotaLimits?.codex?.untilMs, untilMs);
+  assert.match(doc.quotaLimits?.codex?.accountHash ?? "", /^[a-f0-9]{64}$/);
+  first.close();
+
+  // Restart on the SAME account -> shared:codex hold is restored WITH account populated (so later live account switch still releases it)
+  now += 60_000;
+  const afterSame = new ProviderLimitLedger({ now: () => now });
+  const second = openWithAccount(afterSame);
+  const restored = afterSame.get("shared:codex", now);
+  assert.ok(restored, "shared:codex quota hold must be restored after restart on the same account");
+  assert.equal(restored.providerLimitKind, "quota_exhausted");
+  assert.equal(restored.untilMs, untilMs);
+  assert.deepEqual(restored.account, accountA, "restored record must keep account so live account-switch release stays active");
+
+  // Early release removes it from runtime-readiness.json
+  afterSame.releaseMatching("shared:codex", "model_output", { host: "oar", agentId: "a1" }, () => true, now);
+  assert.equal((readJson(file) as { quotaLimits?: unknown }).quotaLimits, undefined);
+  second.close();
+
+  // Scenario from review: user hits weekly limit, stops Computer, switches login account in terminal, restarts Computer -> hold MUST be discarded!
+  const beforeSwitch = new ProviderLimitLedger({ now: () => now });
+  const third = openWithAccount(beforeSwitch);
+  beforeSwitch.record("shared:codex", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs: now + 3 * DAY,
+    providerLimitKind: "quota_exhausted",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a1" });
+  third.close();
+
+  activeAccount = accountB;
+  const afterSwitch = new ProviderLimitLedger({ now: () => now });
+  const fourth = openWithAccount(afterSwitch);
+  assert.equal(afterSwitch.get("shared:codex", now), undefined, "switched account must never inherit prior account's persisted quota hold");
+  assert.equal((readJson(file) as { quotaLimits?: unknown }).quotaLimits, undefined, "stale hold pruned from disk on account mismatch");
+  fourth.close();
+
+  // Unreadable / unknown account on restart also discards the persisted hold
+  activeAccount = accountA;
+  const beforeUnknown = new ProviderLimitLedger({ now: () => now });
+  const fifth = openWithAccount(beforeUnknown);
+  beforeUnknown.record("shared:codex", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs: now + 60 * 60_000,
+    providerLimitKind: "quota_exhausted",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a1" });
+  fifth.close();
+
+  activeAccount = { kind: "unknown" };
+  const afterUnknown = new ProviderLimitLedger({ now: () => now });
+  const sixth = openWithAccount(afterUnknown);
+  assert.equal(afterUnknown.get("shared:codex", now), undefined, "unreadable account on startup must not restore persisted quota hold");
+  assert.equal((readJson(file) as { quotaLimits?: unknown }).quotaLimits, undefined);
+  sixth.close();
+
+  // Expired entry on disk is pruned and NOT restored on restart
+  activeAccount = accountA;
+  const expiredLedger = new ProviderLimitLedger({ now: () => now });
+  const seventh = openWithAccount(expiredLedger);
+  expiredLedger.record("shared:codex", {
+    attempts: 1,
+    reason: "usage_limit",
+    untilMs: now + 10_000,
+    providerLimitKind: "quota_exhausted",
+    account: accountA,
+    recordedAtMs: now,
+  }, { host: "oar", agentId: "a1" });
+  seventh.close();
+
+  now += 20_000;
+  const postExpiry = new ProviderLimitLedger({ now: () => now });
+  const eighth = openWithAccount(postExpiry);
+  assert.equal(postExpiry.get("shared:codex", now), undefined, "expired quota hold must not be restored");
+  assert.equal((readJson(file) as { quotaLimits?: unknown }).quotaLimits, undefined);
+  eighth.close();
+
+  // Legacy/corrupt entry without accountHash on disk is ignored
+  fs.writeFileSync(file, JSON.stringify({ version: 1, seq: 99, credentials: {}, quotaLimits: { codex: { untilMs: now + 60_000 } } }));
+  const missingHashLedger = new ProviderLimitLedger({ now: () => now });
+  const ninth = openWithAccount(missingHashLedger);
+  assert.equal(missingHashLedger.get("shared:codex", now), undefined, "entry missing accountHash must not be restored");
+  ninth.close();
+});

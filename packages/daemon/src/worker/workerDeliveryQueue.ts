@@ -9,7 +9,11 @@
 // A mention it settles is reported through one callback (`onMentionSettled`).
 
 import type { Session } from "@botiverse/oar";
-import type { AgentMessage } from "@botiverse/raft-shared";
+import {
+  applyInboxMessageMutation,
+  type AgentMessage,
+  type NormalizedAgentInboxPurgeFilter,
+} from "@botiverse/raft-shared";
 import type { AgentDeliveryContext } from "../agentHost/agentLifecycleHost";
 import type { WorkerName } from "./workerIdentity";
 
@@ -311,5 +315,79 @@ export class WorkerDeliveryQueue {
     return [...held, ...marked]
       .map((delivery) => delivery.message)
       .sort((a, b) => (typeof a.seq === "number" && typeof b.seq === "number" ? a.seq - b.seq : 0));
+  }
+
+  /**
+   * Apply a server-issued purge/edit filter across every custody collection
+   * (`queue`, `inFlight`, `inTurn`, `interrupted`, `unanswered`) so deleted or
+   * pre-edit text is neither delivered to the Worker nor handed back to its
+   * parent on timeout, undelegate, or exit.
+   */
+  mutate(filter: NormalizedAgentInboxPurgeFilter): {
+    removedCount: number;
+    updatedCount: number;
+    dirty: boolean;
+    droppedMessageIds: string[];
+  } {
+    if (filter.isEmpty) {
+      return { removedCount: 0, updatedCount: 0, dirty: false, droppedMessageIds: [] };
+    }
+    let removedCount = 0;
+    let updatedCount = 0;
+    let dirty = false;
+    const droppedMessageIds = new Set<string>();
+
+    const mutateList = (
+      list: WorkerDelivery[],
+      options: { settleMentionTerminal?: boolean; markHandedInFlight?: boolean; countForResult?: boolean },
+    ): WorkerDelivery[] => {
+      const retained: WorkerDelivery[] = [];
+      for (const delivery of list) {
+        if (delivery.fromParent) {
+          retained.push(delivery);
+          continue;
+        }
+        const outcome = applyInboxMessageMutation(delivery.message, filter);
+        if (outcome.kind === "drop") {
+          const id = delivery.message.message_id;
+          if (id) {
+            droppedMessageIds.add(id);
+            this.taken.delete(id);
+            if (options.markHandedInFlight) this.handedInFlight.add(id);
+          }
+          if (options.settleMentionTerminal && delivery.context.mentionDelivery) {
+            delivery.context.onMentionTerminalError?.("DELIVERY_REJECTED");
+          }
+          if (options.countForResult) removedCount += 1;
+          dirty = true;
+          continue;
+        }
+        if (outcome.kind === "update") {
+          delivery.message = outcome.message;
+          if (options.countForResult) updatedCount += 1;
+          dirty = true;
+        }
+        retained.push(delivery);
+      }
+      return retained;
+    };
+
+    this.queue = mutateList(this.queue, { settleMentionTerminal: true, countForResult: true });
+    this.inFlight = mutateList(this.inFlight, { settleMentionTerminal: true, markHandedInFlight: true, countForResult: true });
+    this.inTurn = mutateList(this.inTurn, {});
+    this.interrupted = mutateList(this.interrupted, {});
+    this.unanswered = mutateList(this.unanswered, {});
+    return { removedCount, updatedCount, dirty, droppedMessageIds: [...droppedMessageIds] };
+  }
+
+  /** All non-parent messages currently held across every custody collection. */
+  listHeldMessages(): AgentMessage[] {
+    const held: AgentMessage[] = [];
+    for (const list of [this.queue, this.inFlight, this.inTurn, this.interrupted, this.unanswered]) {
+      for (const delivery of list) {
+        if (!delivery.fromParent) held.push(delivery.message);
+      }
+    }
+    return held;
   }
 }

@@ -1,11 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { agents, channels, servers, users } from "../db/schema";
 import { setLocalChannelArchivedByAgent } from "./channelService";
 
@@ -49,7 +47,7 @@ test(
         application_name: "task72-channel-lifecycle-setup",
         max: 2,
       });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
 
       await initDatabase(testUrl);
       databaseInitialized = true;

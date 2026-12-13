@@ -58,7 +58,7 @@ test("a server write reaches the device and comes back at the next boot as local
 
   const b = tables();
   const reader = createLocalTablePersistence(store, { tables: b.list, now: () => 2_000 });
-  await reader.hydrate("u1");
+  assert.equal(await reader.hydrate("u1"), 2, "how many rows came back (boot timing's tables_rows_bucket)");
   assert.equal(b.channels.get(s1, "c1")?.name, "general");
   assert.equal(b.channels.freshness(s1), "local");
   assert.equal(b.servers.freshness(u1), "local");
@@ -75,7 +75,7 @@ test("hydrate keeps only the session's person; without a session the device is c
   await p.hydrate("u1");
   assert.deepEqual([...records.keys()], ["servers|u1"]);
   assert.equal(t.servers.get({ userId: "u2" }, "s"), undefined);
-  await p.hydrate(null);
+  assert.equal(await p.hydrate(null), null, "nothing read without a session");
   assert.equal(records.size, 0);
   p.stop();
 });

@@ -10,9 +10,12 @@ import "./helpers/domSetup";
 function makeMainLayoutSocket() {
   type Handler = (...args: unknown[]) => void;
   const handlers = new Map<string, Set<Handler>>();
+  const emitted: Array<{ event: string; payload: unknown }> = [];
   const socket = {
     connected: true,
-    emit: () => undefined,
+    emit: (event: string, payload?: unknown) => {
+      emitted.push({ event, payload });
+    },
     on: (event: string, handler: Handler) => {
       const eventHandlers = handlers.get(event) ?? new Set<Handler>();
       eventHandlers.add(handler);
@@ -28,6 +31,7 @@ function makeMainLayoutSocket() {
   };
   return {
     socket,
+    emitted,
     fire(event: string, payload?: unknown) {
       for (const handler of handlers.get(event) ?? []) handler(payload);
     },
@@ -56,7 +60,7 @@ async function settle() {
   for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
 }
 
-type SyncCall = { sinceSeq: number; channelId: string | null };
+type SyncCall = { sinceSeq: number; channelId: string | null; trigger: string | null };
 
 async function setup(transport: { connected?: boolean; ensureSocketConnected?: () => void } = {}) {
   const { installMainLayoutSocketBridge } = await import("../src/store/socketBridge");
@@ -78,7 +82,7 @@ async function setup(transport: { connected?: boolean; ensureSocketConnected?: (
   vi.spyOn(api, "get").mockImplementation((async (url: string) => {
     if (url.startsWith("/messages/sync")) {
       const params = new URLSearchParams(url.slice(url.indexOf("?") + 1));
-      calls.push({ sinceSeq: Number(params.get("since_seq")), channelId: params.get("channel_id") });
+      calls.push({ sinceSeq: Number(params.get("since_seq")), channelId: params.get("channel_id"), trigger: params.get("trigger") });
       const rows = next.rows;
       next.rows = [];
       const hold = next.hold;
@@ -92,14 +96,15 @@ async function setup(transport: { connected?: boolean; ensureSocketConnected?: (
     }
     return { data: [] };
   }) as never);
-  const { socket, fire } = makeMainLayoutSocket();
+  const { socket, emitted, fire } = makeMainLayoutSocket();
   const cleanup = installMainLayoutSocketBridge({
     getSocket: () => socket,
     reconnectSocket: () => undefined,
     ensureSocketConnected: transport.ensureSocketConnected ?? (() => undefined),
     isSocketConnected: () => transport.connected ?? true,
+    socketDownForMs: () => null,
   });
-  return { fire, calls, next, cleanup, useMessageStore };
+  return { fire, calls, emitted, next, cleanup, useMessageStore };
 }
 
 let visibility: DocumentVisibilityState = "visible";
@@ -555,6 +560,148 @@ test("rooms:join_failed: never a reconnect; each heartbeat re-reads the visible 
     await settle();
     assert.equal(calls.length, afterJoin, "joined: a heartbeat at lastSeq reads nothing again");
   } finally {
+    cleanup();
+  }
+});
+
+test("every /messages/sync path attaches its closed-enum trigger query parameter", async () => {
+  const { fire, calls, cleanup } = await setup();
+  const restoreSession = withRecoverableSession();
+  try {
+    fire("heartbeat", { seq: 9, ts: 0 });
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "heartbeat");
+
+    withWindowEvent(() => fire("rooms:joined"));
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "rooms_joined");
+
+    fire("sync:resume:response", { messages: [], currentSeq: 9, hasMore: true });
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "sync_resume");
+
+    window.dispatchEvent(new window.Event("focus"));
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "recovery");
+
+    fire("message:new", message(15));
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "live_gap");
+
+    visibility = "hidden";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    fire("heartbeat", { seq: 20, ts: 0 });
+    await settle();
+    visibility = "visible";
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await settle();
+    assert.equal(calls.at(-1)?.trigger, "owed_show");
+  } finally {
+    restoreSession();
+    cleanup();
+  }
+});
+
+test("per-visible-scope heartbeat seqs skip up-to-date scopes, sync only behind scopes, fall back when missing, and report scope changes", async () => {
+  const { useThreadStore } = await import("../src/store/threadStore");
+  const { fire, calls, emitted, cleanup, useMessageStore } = await setup();
+  const threadId = "heartbeat-thread-scope";
+  try {
+    // Initial mount reported the active channel to the server.
+    assert.deepEqual(
+      emitted.filter((e) => e.event === "heartbeat:scopes").at(-1)?.payload,
+      { channelIds: [channelId] },
+    );
+
+    // Server-wide seq jumped far ahead (activity in another channel), but this channel's own scopeSeq is still 5: zero sync!
+    fire("heartbeat", { seq: 99, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 0, "no /messages/sync when visible scope seq is at local tail");
+
+    // Open a thread panel: client reports [threadId, channelId] to server.
+    useMessageStore.setState((state) => ({
+      channelMessages: { ...state.channelMessages, [threadId]: [{ ...message(3, "t-3"), channelId: threadId }] },
+    }));
+    useThreadStore.setState({ openThreadChannelId: threadId } as never);
+    assert.deepEqual(
+      emitted.filter((e) => e.event === "heartbeat:scopes").at(-1)?.payload,
+      { channelIds: [threadId, channelId] },
+    );
+
+    // Heartbeat reports thread ahead (4 > 3) while main channel is caught up (5 <= 5): ONLY the thread syncs!
+    fire("heartbeat", { seq: 99, ts: 0, scopeSeqs: { [channelId]: 5, [threadId]: 4 } });
+    await settle();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.channelId, threadId);
+    assert.equal(calls[0]!.sinceSeq, 3);
+    assert.equal(calls[0]!.trigger, "heartbeat");
+
+    // Missing scope key (cold replica/Redis miss): only the missing scope falls back to server-wide seq > lastSeq.
+    fire("heartbeat", { seq: 99, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.channelId, threadId, "missing key fell back to serverSeq > lastSeq while known up-to-date channel still skipped");
+
+    // Degraded rooms:join_failed still syncs even when scopeSeqs shows no advance.
+    fire("rooms:join_failed");
+    fire("heartbeat", { seq: 99, ts: 0, scopeSeqs: { [channelId]: 5, [threadId]: 3 } });
+    await settle();
+    assert.equal(calls.length, 4, "degraded join forces both visible scopes to sync despite up-to-date scopeSeqs");
+
+    // Reconnect re-emits heartbeat:scopes so the new server socket knows the visible scopes.
+    const beforeReconnect = emitted.filter((e) => e.event === "heartbeat:scopes").length;
+    fire("connect");
+    assert.equal(emitted.filter((e) => e.event === "heartbeat:scopes").length, beforeReconnect + 1);
+  } finally {
+    useThreadStore.setState({ openThreadChannelId: null } as never);
+    cleanup();
+  }
+});
+
+test("per-visible-scope heartbeat falls back to server-wide seq at most once every 5 minutes", async () => {
+  const { HEARTBEAT_SCOPE_FALLBACK_INTERVAL_MS } = await import("../src/store/heartbeatGate");
+  let clock = 1_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  const { fire, calls, cleanup } = await setup();
+  try {
+    // t = 0: first heartbeat seeds the per-scope fallback timer; scopeSeq == tail skips sync.
+    fire("heartbeat", { seq: 99, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 0);
+
+    // t = 4m59s: still inside 5-minute window; continues skipping.
+    clock += HEARTBEAT_SCOPE_FALLBACK_INTERVAL_MS - 1_000;
+    fire("heartbeat", { seq: 100, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 0);
+
+    // t = 5m00s, but serverSeq == lastSeq (entire server quiet): no unnecessary sync.
+    clock += 1_000;
+    fire("heartbeat", { seq: 5, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 0, "periodic fallback still respects serverSeq > lastSeq");
+
+    // t = 5m15s with serverSeq > lastSeq: fires 1 fallback sync despite stale scopeSeq == 5.
+    clock += 15_000;
+    fire("heartbeat", { seq: 101, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 1, "periodic 5m fallback heals missed per-scope updates");
+    assert.equal(calls[0]!.channelId, channelId);
+    assert.equal(calls[0]!.trigger, "heartbeat");
+
+    // t = 5m30s: clock reset after fallback sync, so next heartbeat skips again.
+    clock += 15_000;
+    fire("heartbeat", { seq: 102, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 1, "at most one fallback check per 5-minute window");
+
+    // t = 10m15s (another full 5 minutes later): fallback fires once more.
+    clock += HEARTBEAT_SCOPE_FALLBACK_INTERVAL_MS;
+    fire("heartbeat", { seq: 103, ts: 0, scopeSeqs: { [channelId]: 5 } });
+    await settle();
+    assert.equal(calls.length, 2);
+  } finally {
+    nowSpy.mockRestore();
     cleanup();
   }
 });

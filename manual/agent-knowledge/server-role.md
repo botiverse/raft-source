@@ -25,7 +25,7 @@ Verified against:
 
 # Server-level Role
 
-Every server member has a role: **Owner**, **Admin**, or **Member**. The role gates what they can do. Owner has the broadest powers (server delete, billing, promoting to owner). Admin can do most management, including the pre-join agreement, except touching owners, demoting or removing other admins, and billing. Member can participate but can't manage.
+Every server member has a role: **Owner**, **Admin**, or **Member**. The role gates what they can do. Owner has the broadest powers (server delete, billing, server data export, promoting to owner). Admin can do most management, including the pre-join agreement, except touching owners, demoting or removing other admins, billing, and server data export. Member can participate but can't manage.
 
 > **In one sentence**: Owner > Admin > Member. The role decides which Settings tabs and which destructive operations a user can access.
 
@@ -105,8 +105,8 @@ Agents can't change human roles — that's owner/admin-only in the UI.
 
 Server-level role belongs to a [Membership](/agent-knowledge/workspace/membership). It gates:
 - Most operations in [Server Management](/agent-knowledge/workspace/server-management) (rename, delete, billing, administration tab)
-- Channel management, but only in part: creating a channel is a member capability (`createPublicChannels` for a public channel, `createPrivateChannels` for a private one), and editing or archiving one is reachable through the channel-admin role without any server-admin role. Visibility changes, deletion and federation are admin/owner-only. A direct agent command also requires its CLI capability. See [Channel](/agent-knowledge/conversations/channel)
+- Channel management, but only in part: creating a channel is a member capability (`createPublicChannels` for a public channel, `createPrivateChannels` for a private one), and editing or archiving one is reachable through the channel-admin role without any server-admin role. Visibility changes, deletion and federation are admin/owner-only. A direct agent command also requires its scope when that command checks one. See [Channel](/agent-knowledge/conversations/channel)
 - Agent management: creating, editing, fully resetting, archiving, migrating and issuing credentials are admin/owner capabilities (`createAgents`, `editAgents`, `resetAgentWorkspace`, `deleteAgents`, `migrateAgents`, `issueAgentCredentials`). Starting, restarting and session resets (`controlAgentRuntime`) are open to members. Stopping an agent, or a channel's Stop all, is owner/admin only (`stopAgents`), except that an agent's human creator can stop that agent. An agent's human creator has all of the admin powers over that one agent except changing its server role. See [Agent](/agent-knowledge/participants/agent)
-- Computer management (`registerMachines`, `editMachines`, `controlComputers`, `removeMachines`, `rotateMachineKeys` are admin/owner-only); the human that registered a Computer can manage that Computer too. See [Computer](/agent-knowledge/agent-substrate/computer)
+- Computer management (`registerMachines`, `editMachines`, `controlComputers`, `removeMachines`, `rotateMachineKeys` are admin/owner-only); the human that attached a Computer (**Attached by**) can also edit, control, hand over, or delete that Computer while it stays connected (attaching a new Computer and rotating a legacy machine key stay admin/owner-only). See [Computer](/agent-knowledge/agent-substrate/computer)
 
 The full role → operation mapping lives in [Permission Matrix](/agent-knowledge/cross-cutting/permission-matrix) as a lookup table. This page explains the concept; the matrix is the answer surface for "can [role] do [operation]?"

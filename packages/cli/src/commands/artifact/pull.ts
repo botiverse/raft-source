@@ -21,6 +21,7 @@ import { createAgentApiContractSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
+import { joinOutside, outside, outsideOneLine, outsidePath } from "../../core/outsideText";
 import { writeText } from "../../core/renderer";
 import { ARTIFACT_STATE_FILE, fileTarget, isArtifactStateFilePath, isEmptyDir, localChanges, pullDirName, readDirState, sha256Of, unsafeArtifactPath, writeDirState, writeFileUnder } from "./_dir";
 import { formatArtifactPulled } from "./_format";
@@ -82,34 +83,37 @@ export const artifactPullCommand = defineCommand(
     const summary = read.data.artifact;
     const shown = read.data.version;
     if (!shown) {
-      throw new CliError({ code: "ARTIFACT_FAILED", message: `"${foldAgentOneLineText(summary.title)}" (${summary.id}) has no version yet, so there is nothing to pull.` });
+      throw new CliError({ code: "ARTIFACT_FAILED", message: outside`"${foldAgentOneLineText(summary.title)}" (${outsideOneLine(summary.id)}) has no version yet, so there is nothing to pull.` });
     }
     const dir = opts.dir ?? `./${pullDirName(summary)}`;
-    const elsewhere = formatHint(RAFT_HINTS.artifactPull({ artifact: summary.id, dir: "<new dir>" }));
+    // The directory as the sentences below name it: --dir is one line; the default is made from the Server's title or id.
+    const dirNamed = outsidePath(dir);
+    // The id in this command is the Server's.
+    const elsewhere = outsideOneLine(formatHint(RAFT_HINTS.artifactPull({ artifact: summary.id, dir: "<new dir>" })));
     // Another server's Artifact (`mayPush` false; absent from older Servers: true): a copy, no base to push to.
     const copy = read.data.mayPush === false;
 
     const state = existsSync(dir) ? readDirState(dir) : null;
     if (state && copy) {
-      throw new CliError({ code: "ARTIFACT_DIR_CONFLICT", message: `${dir} holds a pulled artifact (${state.artifact}).`, suggestedNextAction: `Pull the copy into a new or empty directory: ${elsewhere}` });
+      throw new CliError({ code: "ARTIFACT_DIR_CONFLICT", message: outside`${dirNamed} holds a pulled artifact (${outsideOneLine(state.artifact)}).`, suggestedNextAction: outside`Pull the copy into a new or empty directory: ${elsewhere}` });
     }
     if (state) {
       if (state.artifact !== summary.id) {
-        throw new CliError({ code: "ARTIFACT_DIR_CONFLICT", message: `${dir} holds another artifact (${state.artifact}).`, suggestedNextAction: `Pull into another directory: ${elsewhere}` });
+        throw new CliError({ code: "ARTIFACT_DIR_CONFLICT", message: outside`${dirNamed} holds another artifact (${outsideOneLine(state.artifact)}).`, suggestedNextAction: outside`Pull into another directory: ${elsewhere}` });
       }
       const { changed, missing } = localChanges(dir, state);
       if (changed.length > 0 || missing.length > 0) {
         throw new CliError({
           code: "ARTIFACT_DIR_CONFLICT",
-          message: `${dir} has changes not pushed yet (${[...changed, ...missing.map((p) => `${p} removed`)].join(", ")}).`,
-          suggestedNextAction: `Push them first (${formatHint(RAFT_HINTS.artifactPublish({ dir }))}), or pull into another directory: ${elsewhere}`,
+          message: outside`${dirNamed} has changes not pushed yet (${joinOutside([...changed.map((p) => outside`${outsidePath(p)}`), ...missing.map((p) => outside`${outsidePath(p)} removed`)], ", ")}).`,
+          suggestedNextAction: outside`Push them first (${outsideOneLine(formatHint(RAFT_HINTS.artifactPublish({ dir })))}), or pull into another directory: ${elsewhere}`,
         });
       }
     } else if (!isEmptyDir(dir)) {
       throw new CliError({
         code: "ARTIFACT_DIR_CONFLICT",
-        message: `${dir} is not empty and holds no pulled artifact (no ${ARTIFACT_STATE_FILE}).`,
-        suggestedNextAction: `Pull into a new or empty directory: ${elsewhere}`,
+        message: outside`${dirNamed} is not empty and holds no pulled artifact (no ${ARTIFACT_STATE_FILE}).`,
+        suggestedNextAction: outside`Pull into a new or empty directory: ${elsewhere}`,
       });
     }
 

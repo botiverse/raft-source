@@ -11,10 +11,6 @@ type ResetMode = "restart" | "session" | "full";
 
 type ResetOption = { mode: ResetMode; labelId: MessageId; descId: MessageId };
 
-const MEMBER_RUNTIME_OPTIONS: ResetOption[] = [
-  { mode: "restart", labelId: "agent.reset.restartModel", descId: "agent.reset.restartModelDesc" },
-  { mode: "session", labelId: "agent.reset.model", descId: "agent.reset.modelDesc" },
-];
 const STANDARD_OPTIONS: ResetOption[] = [
   { mode: "restart", labelId: "agent.reset.restart", descId: "agent.reset.restartDesc" },
   { mode: "session", labelId: "agent.reset.session", descId: "agent.reset.sessionDesc" },
@@ -26,16 +22,18 @@ export default function ResetAgentDialog({
   agentName,
   canFullReset,
   memberRuntimeOnly = false,
+  initialMode = "restart",
   onClose,
 }: {
   agentId: string;
   agentName: string;
   canFullReset: boolean;
   memberRuntimeOnly?: boolean;
+  initialMode?: ResetMode;
   onClose: () => void;
 }) {
   const { formatMessage } = useIntl();
-  const [mode, setMode] = useState<ResetMode>("restart");
+  const [mode, setMode] = useState<ResetMode>(initialMode);
   const resetAgent = useAgentStore((s) => s.resetAgent);
 
   const handleReset = useCallback(async () => {
@@ -52,11 +50,11 @@ export default function ResetAgentDialog({
 
   const handleModeChange = useCallback((value: string) => setMode(value as ResetMode), []);
 
-  const options: ResetOption[] = memberRuntimeOnly
-    ? MEMBER_RUNTIME_OPTIONS
-    : canFullReset
-      ? [...STANDARD_OPTIONS, FULL_RESET_OPTION]
-      : STANDARD_OPTIONS;
+  // A member sees the same restart and session-reset options, with the same
+  // words, as an admin; only the full reset (deletes the workspace) is left out.
+  const options: ResetOption[] = canFullReset && !memberRuntimeOnly
+    ? [...STANDARD_OPTIONS, FULL_RESET_OPTION]
+    : STANDARD_OPTIONS;
 
   const selectedOption = options.find((o) => o.mode === mode)!;
   // The confirm colour states the consequence (DS Dialog): restart and session

@@ -51,11 +51,13 @@ test("device authorize 404, in every shape (switched off, in-route check, no rou
   }
 });
 
-test("device authorize 400 with a grant: grant_kind_unsupported (listed) and an older Server's grant_invalid both reject the grant", async () => {
+test("device authorize 400 with a grant: grant_kind_unsupported and grant_invalid both reject the grant, with the code and the server's sentence", async () => {
   for (const code of ["grant_kind_unsupported", "grant_invalid"]) {
     await withServer(() => ({ status: 400, body: { code, error: "grant.kind is not supported" } }), async (url) => {
       await assert.rejects(new DeviceAuthClient(url).authorize("raft-computer", ATTACH_GRANT), (err: unknown) => {
         assert.ok(err instanceof DeviceGrantRejectedError, code);
+        assert.equal(err.code, code);
+        assert.equal(err.serverMessage, "grant.kind is not supported");
         return true;
       });
     });

@@ -22,7 +22,7 @@
  * and a system row has no idempotency key there, so a retry could post the line twice.
  */
 import type { Server as SocketServer } from "socket.io";
-import { CHANNEL_ADMIN_CAPABILITIES, type ChannelAdminCapability } from "@botiverse/raft-shared";
+import { CHANNEL_ADMIN_CAPABILITIES, joinRaftLine, raftChannelNameToken, raftCommandToken, raftLine, type ChannelAdminCapability, type RaftLine, type RaftToken, type SystemText } from "@botiverse/raft-shared";
 import {
   channelActorHasCapability,
   resolveChannelActorContext,
@@ -33,35 +33,41 @@ import * as agentService from "./agentService";
 import * as messageService from "./messageService";
 import * as userService from "./userService";
 
-/** The command an agent runs for each capability a channel admin role grants. */
-export const CHANNEL_ADMIN_CAPABILITY_COMMANDS: Record<ChannelAdminCapability, string> = {
-  editChannelMetadata: "raft channel update",
-  archiveChannels: "raft channel archive",
-  removeChannelMembers: "raft channel remove-member",
-  changeChannelMemberRoles: "raft channel set-role",
+/**
+ * The command an agent runs for each capability a channel admin role grants, as a token of a line of Raft's own
+ * (shared systemText.ts): each command's words are written here and nowhere else.
+ */
+const CHANNEL_ADMIN_CAPABILITY_COMMAND_TOKENS: Record<ChannelAdminCapability, RaftToken> = {
+  editChannelMetadata: raftCommandToken`raft channel update`,
+  archiveChannels: raftCommandToken`raft channel archive`,
+  removeChannelMembers: raftCommandToken`raft channel remove-member`,
+  changeChannelMemberRoles: raftCommandToken`raft channel set-role`,
 };
 
+/** The same commands as strings. */
+export const CHANNEL_ADMIN_CAPABILITY_COMMANDS = Object.fromEntries(
+  CHANNEL_ADMIN_CAPABILITIES.map((capability) => [capability, CHANNEL_ADMIN_CAPABILITY_COMMAND_TOKENS[capability].text]),
+) as Record<ChannelAdminCapability, string>;
+
 /**
- * The commands this agent has as a channel admin of the channel its context
+ * The capabilities this agent has as a channel admin of the channel its context
  * resolves, from the same rule every check uses (channelActorHasCapability):
  * on a public or private channel all four; on a joint channel a host-appointed
- * admin does not change roles, so no set-role. The context is read after the
+ * admin does not change roles, so no changeChannelMemberRoles. The context is read after the
  * change, then taken as an admin's, so a removed agent is told what it lost.
  */
-export function channelAdminCommandsFor(context: ChannelActorContext): string[] {
+export function channelAdminCapabilitiesFor(context: ChannelActorContext): ChannelAdminCapability[] {
   const asAdmin: ChannelActorContext = {
     ...context,
     channelRole: "admin",
     ...(context.jointAuthority && { jointAuthority: { ...context.jointAuthority, appointed: true } }),
   };
-  return CHANNEL_ADMIN_CAPABILITIES
-    .filter((capability) => channelActorHasCapability(asAdmin, capability, "agent"))
-    .map((capability) => CHANNEL_ADMIN_CAPABILITY_COMMANDS[capability]);
+  return CHANNEL_ADMIN_CAPABILITIES.filter((capability) => channelActorHasCapability(asAdmin, capability, "agent"));
 }
 
-/** "a, b and c" */
-function joinWithAnd(items: readonly string[]): string {
-  return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+/** The commands of those capabilities (no set-role on a joint channel). */
+export function channelAdminCommandsFor(context: ChannelActorContext): string[] {
+  return channelAdminCapabilitiesFor(context).map((capability) => CHANNEL_ADMIN_CAPABILITY_COMMANDS[capability]);
 }
 
 /** The timeline line everyone sees. */
@@ -71,13 +77,28 @@ export function channelAdminRoleLine(input: { actor: string; agentName: string; 
     : `${input.actor} removed @${input.agentName} as a channel admin of #${input.channelName}.`;
 }
 
-/** The agent-only hint (wording: Sage, #wg-ax:#45 0a213241). */
-export function channelAdminRoleHint(input: { channelName: string; madeAdmin: boolean; commands: readonly string[] }): string {
-  const channel = `#${input.channelName}`;
-  const check = `This applies now. Check with: raft channel members "${channel}"`;
+/** "a, b and c", of tokens. */
+function joinTokensWithAnd(items: readonly RaftToken[]): RaftLine {
+  return items.length <= 1 ? joinRaftLine(items, "") : raftLine`${joinRaftLine(items.slice(0, -1), ", ")} and ${items[items.length - 1]!}`;
+}
+
+/**
+ * The agent-only hint (wording: Sage, #wg-ax:#45 0a213241), built as a line
+ * of Raft's own (shared systemText.ts): its words, the channel's name as a
+ * token and the commands of the given capabilities. It takes capabilities,
+ * not command strings: a command's words come only from the constant above.
+ * A capability that is none (a value that escaped the type) names no command.
+ * A channel whose name is not a plain name (NAME_REGEX) keeps the same text,
+ * and the line is then not flagged as Raft's for the agent's reader.
+ */
+export function channelAdminRoleHintText(input: { channelName: string; madeAdmin: boolean; capabilities: readonly ChannelAdminCapability[] }): SystemText {
+  const name = raftChannelNameToken(input.channelName);
+  const channel = raftLine`#${name}`;
+  const check = raftLine`This applies now. Check with: ${raftCommandToken`raft channel members "#${name}"`}`;
+  const commands = input.capabilities.flatMap((capability) => (Object.hasOwn(CHANNEL_ADMIN_CAPABILITY_COMMAND_TOKENS, capability) ? [CHANNEL_ADMIN_CAPABILITY_COMMAND_TOKENS[capability]] : []));
   return input.madeAdmin
-    ? `You can now manage ${channel}: ${input.commands.join(", ")}. ${check}`
-    : `In ${channel}, ${joinWithAnd(input.commands)} now refuse you. ${check}`;
+    ? raftLine`You can now manage ${channel}: ${joinRaftLine(commands, ", ")}. ${check}`
+    : raftLine`In ${channel}, ${joinTokensWithAnd(commands)} now refuse you. ${check}`;
 }
 
 async function actorHandle(actor: { type: "user" | "agent"; id: string }): Promise<string> {
@@ -115,7 +136,7 @@ export async function postChannelAdminRoleNotice(
     ]);
     if (!agent || !context) return;
     const madeAdmin = change.channelRole === "admin";
-    const commands = channelAdminCommandsFor(context);
+    const capabilities = channelAdminCapabilitiesFor(context);
     const broadcast = channel.type === "joint"
       ? messageService.broadcastSystemMessageToLocalSurfaces
       : messageService.broadcastSystemMessage;
@@ -128,7 +149,7 @@ export async function postChannelAdminRoleNotice(
       },
       personalAttentionTargets: [{ type: "agent", id: agent.id, name: agent.name }],
       targetAgentIds: [agent.id],
-      ...(commands.length > 0 && { agentDeliveryNote: channelAdminRoleHint({ channelName: channel.name, madeAdmin, commands }) }),
+      ...(capabilities.length > 0 && { agentDeliveryNote: channelAdminRoleHintText({ channelName: channel.name, madeAdmin, capabilities }) }),
     });
   } catch (error) {
     console.error("[ChannelAdminRoleNotice] Failed to post the channel admin role notice:", error);

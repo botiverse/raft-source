@@ -153,6 +153,7 @@ function setupDepsForIntegration(serverId: string) {
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });

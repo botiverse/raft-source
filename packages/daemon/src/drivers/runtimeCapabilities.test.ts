@@ -11,12 +11,17 @@ import type { RuntimeRaftCapabilities } from "@botiverse/raft-shared";
 import type { OarLaunch } from "../agentHost/oarLaunch";
 import { antigravityOarLaunch } from "../agentHost/oarAntigravityLaunch";
 import { codexOarLaunch } from "../agentHost/oarCodexLaunch";
+import { genericOarLaunch } from "../agentHost/oarGenericLaunch";
 import { OAR_HOSTED_RUNTIMES, oarSessionCompactionReporting } from "../agentHost/oarAgentHost";
 import { oarOnlyLaunch } from "../agentHost/oarOnlyLaunch";
 import { oarInstalledSessionCapabilities } from "../oarLoader";
 import { runtimeRouteCapabilities, SUBAGENTS_FROM_EVENTS } from "../runtimeCapabilityReport";
 import type { Runtime } from "@botiverse/oar";
+import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
+import { devinRuntime } from "@botiverse/oar/runtimes/devin";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
+import { museRuntime } from "@botiverse/oar/runtimes/muse";
+import { createPiRuntime } from "@botiverse/oar/runtimes/pi";
 import { qoderRuntime } from "@botiverse/oar/runtimes/qoder";
 import { qwenRuntime } from "@botiverse/oar/runtimes/qwen";
 import { getDriver, isOarOnlyRuntimeId, registeredRuntimeIds, type OarOnlyRuntimeId } from "./index";
@@ -33,7 +38,7 @@ import type { SpawnContext } from "./types";
  * Antigravity (`agent_runtime_oar_antigravity` has been on for every server
  * since 2026-11-13).
  */
-const OAR_DEFAULT_RUNTIME_IDS = new Set(["antigravity", "codex", "qwen", "qoder", "dsh"]);
+const OAR_DEFAULT_RUNTIME_IDS = new Set(["antigravity", "codex", "pi", "qwen", "qoder", "dsh", "bottega", "muse", "devin"]);
 
 const ctx = (runtime: string): SpawnContext => ({
   agentId: "agent-1",
@@ -59,10 +64,14 @@ function defaultOarLaunch(runtimeId: string): OarLaunch {
       managedMcp: null,
     }, {});
   }
+  if (runtimeId === "pi") {
+    const piRuntime = createPiRuntime({ execution: "subprocess", command: "pi", projectTrusted: false, allowProjectPackageInstall: false });
+    return genericOarLaunch("pi", piRuntime, { kind: "available", via: "executable", command: "/bin/pi", version: "1.6.1" }, ctx(runtimeId), {}, {});
+  }
   if (isOarOnlyRuntimeId(runtimeId)) {
     const installation = { kind: "available", via: "executable", command: `/bin/${runtimeId}` } as const;
     // OAR's real capability answer decides busy delivery (oarOnlyLaunchPolicy).
-    const caps = oarInstalledSessionCapabilities({ qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime }[runtimeId], installation);
+    const caps = oarInstalledSessionCapabilities({ qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime }[runtimeId], installation);
     return oarOnlyLaunch(runtimeId, ctx(runtimeId), {}, installation, caps, {});
   }
   throw new Error(`No default OAR launch for ${runtimeId}`);
@@ -137,7 +146,7 @@ test("the runtimes whose default host is OAR are hosted there, and the sub-agent
 });
 
 test("OAR-only runtimes' compactionReported stays in lockstep with OAR installedSessionCapabilities().compactionEvents", () => {
-  const runtimes: Record<OarOnlyRuntimeId, Runtime> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime };
+  const runtimes: Record<OarOnlyRuntimeId, Runtime> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime };
   for (const [runtimeId, runtime] of Object.entries(runtimes)) {
     const caps = oarInstalledSessionCapabilities(runtime, { kind: "available", via: "executable", command: `/bin/${runtimeId}` });
     const oarCompaction = oarSessionCompactionReporting(caps, "unreported");

@@ -75,8 +75,6 @@ export function MachineInfoSection({
     focusFollowsPress.current = false;
     button.focus();
   }, []);
-  const detectionReasonLabel = (reason: "deadline" | "child_failed" | "cancelled" | undefined) =>
-    formatMessage({ id: `machine.detail.runtimeDetection.reason.${reason ?? "child_failed"}` });
   return (
     <div className="px-(--surface-inset) py-4">
       <SectionEyebrow as="div" className="mb-3">
@@ -123,14 +121,7 @@ export function MachineInfoSection({
                           · {formatMessage({ id: "machine.versionNotice.chipRequired" })}
                         </span>
                       </>
-                    ) : computerVersionFact.kind === "current" && (
-                      <>
-                        {" "}
-                        <span className="text-caption text-foreground-hint">
-                          · {formatMessage({ id: "machine.detail.upToDate" })}
-                        </span>
-                      </>
-                    )}
+                    ) : null}
                     {versionTier.kind === "none" && computerVersionFact.kind === "outdated" && (
                       <>
                         {" "}
@@ -196,16 +187,14 @@ export function MachineInfoSection({
                   : (runtimeDetection.unfinishedRuntimes ?? []).length > 0
                     ? formatMessage(
                         { id: "machine.detail.runtimeDetection.incomplete" },
-                        { reason: detectionReasonLabel(runtimeDetection.reason), runtimes: (runtimeDetection.unfinishedRuntimes ?? []).map((id) => formatRuntimeLabelWithStatus(id, formatMessage, isRuntimeDeprecatedOnServer(id, runtimeCatalog))).join(", ") },
+                        { runtimes: (runtimeDetection.unfinishedRuntimes ?? []).map((id) => formatRuntimeLabelWithStatus(id, formatMessage, isRuntimeDeprecatedOnServer(id, runtimeCatalog))).join(", ") },
                       )
-                    : formatMessage({ id: "machine.detail.runtimeDetection.incompleteNone" }, { reason: detectionReasonLabel(runtimeDetection.reason) })}
+                    : formatMessage({ id: "machine.detail.runtimeDetection.incompleteNone" })}
               </span>
               {failure && failure !== "forbidden" && (
                 <span className="text-warning-strong" data-testid="machine-runtime-detection-rescan-error">
                   {formatMessage({ id: failure === "offline" ? "machine.detail.runtimeDetection.rescanFailed.offline"
-                    : failure === "no_result" ? "machine.detail.runtimeDetection.rescanFailed.noResult"
-                      : failure === "not_sent" ? "machine.detail.runtimeDetection.rescanFailed.requestFailed"
-                        : "machine.detail.runtimeDetection.rescanFailed.generic" })}
+                    : "machine.detail.runtimeDetection.rescanFailed.generic" })}
                 </span>
               )}
               {/* No permission, or the server said so (403): whom to ask instead of a button. */}
@@ -215,7 +204,7 @@ export function MachineInfoSection({
                 </span>
               )}
               {!detecting && canRetry && (
-                <Button size="sm" variant="ghost" type="button" onClick={retry} ref={retryRef}
+                <Button size="compact" variant="outline" type="button" onClick={retry} ref={retryRef}
                   data-testid="machine-runtime-detection-rescan">
                   {formatMessage({ id: "statusLine.retry" })}
                 </Button>

@@ -20,7 +20,7 @@ const NOW = Date.parse("2026-11-27T10:12:00.000Z");
 const row = (overrides: Partial<WorkersReadRow> = {}): WorkersReadRow => ({
   agentId: "agent-1", worker: "w1", object: "#eng:#7", objectKind: "task", since: "2026-11-27T10:00:00.000Z", state: "running", launchId: "worker-w1-abc", ...overrides,
 });
-const view = (workers: WorkersReadRow[]): AgentWorkersView => ({ status: "known", workers, readAtMs: NOW, receivedAtMs: NOW - 5_000, stale: false, nowMs: NOW, markStopped: vi.fn(), refresh: vi.fn(async () => {}) });
+const view = (workers: WorkersReadRow[]): AgentWorkersView => ({ status: "known", workers, readAtMs: NOW, receivedAtMs: NOW - 5_000, stale: false, nowMs: NOW, omitted: 0, markStopped: vi.fn(), refresh: vi.fn(async () => {}) });
 
 const OPEN = { launchId: "worker-w1-abc", worker: "w1", object: "#eng:#7" };
 const OPEN_NOTHING = { launchId: "worker-w3-abc", worker: "w3" };

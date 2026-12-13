@@ -1,8 +1,5 @@
 import { useCallback } from "react";
-import { useIntl } from "react-intl";
-import { useChannelStore } from "../../store/channelStore";
-import { findLoungeAgentId } from "../../store/storedChannel";
-import { loungeTitleFromAgents } from "../../components/agent/agentLounge";
+import { useChannelDisplayName } from "../../components/agent/channelDisplayName";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
 import { EntityResultRow } from "./EntityResultRow";
@@ -50,9 +47,7 @@ export function useSearchResultRows({
       : undefined
   ), [currentUser, members]);
 
-  const { formatMessage } = useIntl();
-  const loungeChannels = useChannelStore((s) => s.loungeChannels);
-  const dmlessLounges = useChannelStore((s) => s.dmlessLounges);
+  const channelDisplayName = useChannelDisplayName();
   const getSourceLabel = useCallback((result: MessageSearchResult) => {
     // A thread or task conversation hit names the channel it belongs to.
     const subConversation = result.channelType === "thread" || result.channelType === "task";
@@ -72,13 +67,9 @@ export function useSearchResultRows({
       ? (dmPeer.peerDisplayName || dmPeer.peerName || rawName)
       : rawName;
     if (isDm) return `@${displayName}`;
-    // A hit in an agent's Lounge names the Lounge, as its header does.
-    const loungeAgentId = findLoungeAgentId({ channels: [], dmChannels, loungeChannels, dmlessLounges }, sourceChannelId);
-    if (loungeAgentId) {
-      return loungeTitleFromAgents(formatMessage, loungeAgentId, agents);
-    }
-    return `#${displayName}`;
-  }, [agents, dmChannels, dmlessLounges, formatMessage, loungeChannels]);
+    // A hit in an agent's Lounge names the Lounge, as its header does (never its slug).
+    return channelDisplayName({ id: sourceChannelId, name: displayName }).label;
+  }, [channelDisplayName, dmChannels]);
 
   const renderMessageHit = useCallback((result: MessageSearchResult, nested = false) => {
     const agent = result.senderType === "agent"

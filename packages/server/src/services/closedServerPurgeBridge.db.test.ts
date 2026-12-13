@@ -1,7 +1,8 @@
 // Closed-server purge, the channel step's blockers before messages
 // (closedServerPurgeBridgeBlockers.ts): a channel once bound to Slack (its
 // binding revoked since, inbound events naming it, a delivery, an attempt
-// and a message link on its message) is now cleared and the server purged;
+// with a request record, and a message link on its message) is now cleared
+// and the server purged;
 // a kept channel's bridge rows are never touched.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,6 +12,7 @@ import { getDb } from "../db/index";
 import {
   channels,
   externalChannelBindings,
+  slackExcludedMessageOrigins,
   externalDeliveryAttempts,
   externalDeliveryPartitions,
   externalInboundEvents,
@@ -42,6 +44,12 @@ test("a channel once bound to Slack (binding revoked, inbound events, a delivery
   const db = getDb();
   const fixture = await seedSlackCardEditFixture(db, { providerAppId: `A_PURGE_${randomUUID().slice(0, 8)}` });
   const { server, channel, binding, message, delivery } = fixture;
+  const keptPair = await seedSlackCardEditFixture(db, { providerAppId: `A_KEEP_${randomUUID().slice(0, 8)}` });
+  for (const pair of [fixture, keptPair]) {
+    await db.insert(slackExcludedMessageOrigins).values({ appRegistrationId: pair.registration.id, bindingId: pair.binding.id,
+      bindingEpoch: pair.binding.bindingEpoch, connectionEpoch: pair.binding.connectionEpoch, providerConversationId: pair.binding.providerConversationId,
+      providerMessageId: "1785931200.000306", reason: "system_membership_notice", configGeneration: 0, receivedAt: NOW });
+  }
   // The pair was removed later: the binding stays, revoked (it still refuses the channel's delete).
   await db.update(externalChannelBindings).set({ state: "revoked", stateReason: "provisioning_pair_removed", bindingEpoch: 2 })
     .where(eq(externalChannelBindings.id, binding.id));
@@ -56,6 +64,10 @@ test("a channel once bound to Slack (binding revoked, inbound events, a delivery
   await db.insert(jointChannelServers).values({ jointChannelId: joint!.id, serverId: server.id, localChannelId: projection!.id });
   const [keptEvent] = await db.insert(externalInboundEvents).values(inbound(fixture, projection!.id, null) as typeof externalInboundEvents.$inferInsert).returning();
 
+  // F5 (#botiverse-raft-IM-bridge:#73): an attempt's request record (Feishu chat and message ids) goes with its row.
+  const attemptRows = await db.update(externalDeliveryAttempts).set({ providerRequest: { schema: "feishu-provider-request.v1", shapes: [] } })
+    .where(eq(externalDeliveryAttempts.deliveryId, delivery.id)).returning();
+  assert.ok(attemptRows.length > 0, "the fixture's delivery has an attempt");
   await close(server.id, daysAgo(40));
   await deleteFor(server.id);
   const entry = (await run({ revokers: { slackInstallToken: async () => ({ kind: "revoked" }) } }))
@@ -77,6 +89,8 @@ test("a channel once bound to Slack (binding revoked, inbound events, a delivery
   assert.equal((await db.select().from(externalInboundEvents).where(inArray(externalInboundEvents.id, [keptEvent!.id]))).length, 1, "and its bridge rows");
   const [row] = await db.select({ state: servers.purgeState }).from(servers).where(eq(servers.id, server.id));
   assert.equal(row!.state, "done");
+  const origins = await db.select({ bindingId: slackExcludedMessageOrigins.bindingId }).from(slackExcludedMessageOrigins);
+  assert.deepEqual(origins, [{ bindingId: keptPair.binding.id }], "only the purged binding's source reference cascades");
 });
 
 /** `count` more queued deliveries of new messages in the channel on the binding's partition `epoch`, its tail moved with them. */

@@ -205,18 +205,22 @@ async function callPreview(plan: Plan, input: { serverId: string; userId: string
     userId: input.userId, serverId: input.serverId, serverRole: entry.serverRole, installationId: entry.installationId, url, requestId, now: currentDate() });
   const http = previewTransport();
   if (!v2) {
-    const result = await http(entry.config.endpoint, JSON.stringify({ version: 1, url, request_id: requestId }), assertion, { response: "preview" });
+    const result = await http(entry.config.endpoint, JSON.stringify({ version: 1, url, request_id: requestId }), assertion,
+      { response: "preview", context: { appId: entry.config.clientId, serverId: input.serverId } });
     // The App's object_ref is taken out before the strict schema reads the answer.
     const { answer, objectRef } = takeLinkCardObjectRef(result);
     const parsed = appLinkPreviewResponseSchema.safeParse(answer);
     return parsed.success ? { version: "v1", plan, answer: parsed.data, objectRef } : null;
   }
   const body = { version: 2, url, request_id: requestId, client_capabilities: input.request.capabilities, locale: input.request.locale };
-  const text = await http(entry.config.endpoint, JSON.stringify(body), assertion, { acceptLanguage: input.request.locale, response: "text" });
+  const text = await http(entry.config.endpoint, JSON.stringify(body), assertion,
+    { acceptLanguage: input.request.locale, response: "text", context: { appId: entry.config.clientId, serverId: input.serverId } });
   if (typeof text !== "string") return null;
   // The strict parser on the raw text (duplicate keys, broken Unicode, C0 keys),
-  // then the shared schema and the origin check.
-  const answer = answerItems(parseStrictJson(text), entry.config.origin);
+  // then the shared schema and the origin check: the card's links stay on the
+  // origin of the link it previews (one of the App's registered origins), as
+  // the clients check it again (parseLinkCardReadAnswer).
+  const answer = answerItems(parseStrictJson(text), new URL(url).origin);
   if (!answer) return null;
   if (answer.invalidColors) recordBadgeColorsStripped(entry.app.id, answer.invalidColors, "invalid");
   // `[]` (version 2's `link`): the App knows this viewer may not see the object (F11).
@@ -418,10 +422,12 @@ export async function readLinkCards(input: {
   // / suspended / re-registered authority, or show an old message's links after
   // an edit, a delete or an access change: re-check once, after every callback.
   const shown = outcomes.filter((outcome): outcome is V1Shown | V2Shown => outcome.version === "v1" || outcome.version === "v2");
-  const current = shown.length ? await candidates(input.serverId, input.userId, [...new Set(shown.map((outcome) => outcome.plan.entry.config.origin))]) : [];
+  // By the links' own origins, and each link matched again: an additional
+  // origin removed meanwhile does not move the revision.
+  const current = shown.length ? await candidates(input.serverId, input.userId, [...new Set(shown.map((outcome) => new URL(outcome.plan.url).origin))]) : [];
   if (called && !await input.stillVisible()) return { items: [], prompts: [] };
-  const stillValid = (entry: RegisteredApp) => current.some((row) => row.app.id === entry.app.id && row.installationId === entry.installationId
-    && row.config.revision === entry.config.revision && provenWithin(row.config.verifiedAt, LINK_PREVIEW_PROOF_HARD_TTL_MS, currentDate()));
+  const stillValid = ({ url, entry }: Plan) => current.some((row) => row.app.id === entry.app.id && row.installationId === entry.installationId
+    && row.config.revision === entry.config.revision && matchesAppPreview(url, row.config) && provenWithin(row.config.verifiedAt, LINK_PREVIEW_PROOF_HARD_TTL_MS, currentDate()));
 
   // Decided on the registration and installation as they are after the
   // callbacks (a switch-off or withdrawal is not covered by the revision
@@ -454,7 +460,7 @@ export async function readLinkCards(input: {
   const items = outcomes.flatMap((outcome): LinkCardReadItem[] => {
     const { url, entry } = outcome.plan;
     if (outcome.version === "rate_limited") return [{ url, kind: "rate_limited", retry_after: outcome.retryAfter }];
-    if (outcome.version === "omit" || !stillValid(entry)) return [];
+    if (outcome.version === "omit" || !stillValid(outcome.plan)) return [];
     // The icon is the one Raft stores for the App, never a URL from the answer.
     const app: LinkCardReadApp = { id: entry.app.id, name: entry.app.name, icon: entry.app.icon };
     if (outcome.version === "v1") return [{ url, kind: "v1", app, preview: outcome.answer, ...objectKeyOf(outcome) }];

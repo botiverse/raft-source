@@ -81,6 +81,7 @@ export interface CanonicalNestedFieldDescriptor {
   wireType:
     | "string"
     | "number"
+    | "boolean"
     | "string-union-raw"
     | "array<string>"
     | "object<hostSource>";
@@ -142,6 +143,7 @@ export const CANONICAL_NESTED_WIRE_SHAPES = Object.freeze({
     // commentCount is viewer-scoped (shared strip forces 0) — excluded from the
     // canonical shared attachment fact; see viewerScopedFields.
     { name: "filename", wireType: "string", nullable: false },
+    { name: "hasThumbnail", wireType: "boolean", nullable: false, optionalKey: true },
     { name: "height", wireType: "number", nullable: true },
     { name: "id", wireType: "string", nullable: false },
     { name: "mimeType", wireType: "string", nullable: false },
@@ -237,10 +239,11 @@ export const CANONICAL_MESSAGE_EXCLUSIONS = Object.freeze({
     // (retracted) was promoted to an optionalAggregate canonical field in manifest v7.
     // voiceCallId: the Raft voice call that posted the message in the agent's name; read by
     // agents only (`posted_by=voice_call`); people see the call's own 📞 prefix.
-    // externalMentionSpans: on a Slack-bridged row only, where its body names a Slack member
-    // picked in Slack ({ id, label, start, end }); the web reads it in its projection layer
+    // externalMentionSpans: where a body names an IM (Slack/Feishu) member ({ id, label, start, end }):
+    // a bridged row's member picked in the IM, or a Raft member's/agent's `@名字` that reached one
+    // (imMemberMentionService); the web reads it in its projection layer
     // (the body's member chips), not as part of its `Message` surface; never sent to agents.
-    fields: ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId", "externalMentionSpans"] as readonly string[],
+    fields: ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId", "externalMentionSpans", "mutableUntil", "editedAt", "deletedBy", "bodyRevision"] as readonly string[],
     migrationStatus: "web canonical zero-consumption; mobile legacy consumption to retire in round-2 (label/event-key/SQL cache -> (epoch,seq,id/revision) adjudication); RFC 077 delegation fields: web/mobile label pending (Kirby / Lagoon); voiceCallId: agent-facing only, no client label planned; externalMentionSpans: web projection-layer reader (body member chips), mobile shows no chip until it reads it (Lagoon)",
   }),
   /** Viewer-scoped nested metadata: shared broadcasts strip these; truth comes

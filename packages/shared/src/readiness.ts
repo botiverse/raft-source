@@ -21,6 +21,8 @@
 // not know a code keeps the fact and acts on its carried behaviour, showing
 // the generic sentence. Each new code later is one more entry here.
 
+import type { ComputerFeatureTooOldKind } from "./computerFeatureFloor";
+
 /**
  * Server capability (on `machine:context.capabilities`): the server reads
  * `machine:runtime_readiness`. Only then does the daemon send it; an older
@@ -83,6 +85,7 @@ export type ReadinessAction = (typeof READINESS_ACTIONS)[number];
 const READINESS_ACTION_BY_CODE: Readonly<Record<string, ReadinessAction>> = {
   verification_required: "verify_account",
   computer_too_old: "update_computer",
+  computer_feature_too_old: "update_computer",
   computer_update_available: "update_computer",
   computer_update_required: "update_computer",
   model_unavailable: "change_model",
@@ -112,6 +115,7 @@ export const READINESS_CODES = [
   "computer_restarting",
   "computer_updating",
   "computer_too_old",
+  "computer_feature_too_old",
   "runtime_missing",
   "verification_required",
   "model_unavailable",
@@ -142,6 +146,16 @@ export const READINESS_CODE_SPEC: Readonly<Record<ReadinessCode, { resource: Rea
   computer_updating: { resource: "computer", behaviour: "waiting", exits: ["computer_reconnects", "upgrade_deadline_elapsed"] },
   // Server fact: below the enforced version floor (ComputerVersionGate).
   computer_too_old: { resource: "computer", behaviour: "blocked", exits: ["computer_upgraded", "version_floor_lowered"] },
+  // Server fact (#proj-runtime:#150): the Computer is above the enforced floor
+  // but too old for a runtime/model setting (e.g. Antigravity explicit model
+  // selection below 1.25.8, or a Built-in catalog model absent from the older
+  // Computer's catalog). Emitted as `advisory` when the agent still runs
+  // degraded or has a live warm session, and `blocked` when starts are refused.
+  computer_feature_too_old: {
+    resource: "model",
+    behaviour: "blocked",
+    exits: ["computer_upgraded", "model_changed", "agent_runtime_changed", "agent_moved"],
+  },
   // Server fact: detection finished and the runtime is not on the Computer.
   runtime_missing: { resource: "runtime", behaviour: "blocked", exits: ["runtime_detected", "agent_runtime_changed", "agent_moved"] },
   // Daemon fact on a login: the provider refuses every call until the holder verifies the account.
@@ -156,6 +170,19 @@ export const READINESS_CODE_SPEC: Readonly<Record<ReadinessCode, { resource: Rea
 export interface ReadinessParamsByCode {
   /** Raft Desktop's bundled Computer: the copy says to update Raft Desktop. */
   computer_too_old: { managedByDesktop: boolean };
+  /**
+   * The runtime/model feature that needs a newer Raft Computer (#proj-runtime:#150).
+   * `minVersion` is null for dynamic Built-in catalog mismatches where no single
+   * static floor exists; `currentVersion` is null when the Computer version is unknown.
+   */
+  computer_feature_too_old: {
+    featureKind: ComputerFeatureTooOldKind;
+    runtime: string;
+    model: string | null;
+    minVersion: string | null;
+    currentVersion: string | null;
+    managedByDesktop: boolean;
+  };
   /** The configured model ID that left the Computer's runtime catalog. */
   model_unavailable: { model: string };
 }
@@ -287,6 +314,17 @@ export function readinessActorOf(resource: ReadinessResource): ReadinessActor {
   return scope === "server" ? "server_admin" : scope === "computer" ? "computer_owner" : "agent_owner";
 }
 
+/**
+ * Who acts on one fact. Usually the owner of `fact.resource`, except
+ * `computer_feature_too_old`: the fact sits on the agent's model link (so it
+ * only affects agents using that model), but upgrading the Computer belongs to
+ * the Computer's owner.
+ */
+export function readinessActorForFact(fact: Pick<ReadinessFact, "code" | "resource">): ReadinessActor {
+  if (fact.code === "computer_feature_too_old") return "computer_owner";
+  return readinessActorOf(fact.resource);
+}
+
 const BEHAVIOUR_ORDER: Record<ReadinessBehaviour, number> = { blocked: 0, waiting: 1, advisory: 2 };
 
 /**
@@ -313,7 +351,7 @@ export function composeReadiness(facts: readonly ReadinessFact[], chain: readonl
     state: primary.behaviour,
     primary,
     scope: readinessScopeOf(primary.resource),
-    actor: readinessActorOf(primary.resource),
+    actor: readinessActorForFact(primary),
     also: onChain.filter((entry) => entry !== broken).map((entry) => entry.fact),
   };
 }
@@ -366,11 +404,24 @@ export interface ReadinessAttentionItem {
 }
 
 /**
+ * Waiting agents on a Computer, grouped by runtime (or computer-wide when
+ * `runtime` is omitted, e.g. `computer_restarting` / `computer_updating`).
+ */
+export interface ReadinessWaitingGroup {
+  /** Runtime id when the wait is on a runtime/login/login_window/model/agent resource; omitted for computer/server-wide waits. */
+  runtime?: string;
+  agentCount: number;
+  /** Epoch ms: the earliest end among the waits in this group that have one. */
+  waitingUntil?: number;
+}
+
+/**
  * A Computer's "needs attention": only what a person must act on (blocked
  * facts holding at least one of its agents, the Computer's own block such as
  * offline, and an update available or required). Waits that clear by
  * themselves (a quota window, a restart) are not counted; they are
- * `waitingAgents`, with the earliest `waitingUntil` when one is known.
+ * `waitingAgents`, with the earliest `waitingUntil` when one is known, and a
+ * per-runtime breakdown in `waitingByRuntime` when any agent is waiting.
  */
 export interface ReadinessAttention {
   count: number;
@@ -378,6 +429,12 @@ export interface ReadinessAttention {
   waitingAgents: number;
   /** Epoch ms: the earliest end among the waits that have one. */
   waitingUntil?: number;
+  /**
+   * Per-runtime breakdown of `waitingAgents` on this Computer (omitted when
+   * `waitingAgents === 0`). Runtime-scoped waits carry `runtime` (e.g.
+   * `"codex"`); computer-wide waits (e.g. restarting/updating) omit it.
+   */
+  waitingByRuntime?: ReadinessWaitingGroup[];
 }
 
 function resourceKey(resource: ReadinessResource): string {
@@ -403,7 +460,7 @@ export function composeReadinessAttention(input: {
     const key = `${fact.code}|${resourceKey(fact.resource)}`;
     let item = items.get(key);
     if (!item) {
-      item = { code: fact.code, resource: fact.resource, actor: readinessActorOf(fact.resource), action: readinessActionOf(fact.code), agentIds: [], agentCount: 0 };
+      item = { code: fact.code, resource: fact.resource, actor: readinessActorForFact(fact), action: readinessActionOf(fact.code), agentIds: [], agentCount: 0 };
       items.set(key, item);
     }
     if (agentId !== null && !item.agentIds.includes(agentId)) {
@@ -415,15 +472,40 @@ export function composeReadinessAttention(input: {
   if (own.state === "blocked" && own.primary) add(own.primary, null);
   let waitingAgents = 0;
   let waitingUntil: number | undefined;
+  const seenWaitingAgentIds = new Set<string>();
+  const waitingGroups = new Map<string, ReadinessWaitingGroup>();
   for (const agent of input.agents) {
     const readiness = composeReadiness(input.facts, agent.chain, input.nowMs);
     if (readiness.state === "blocked" && readiness.primary) add(readiness.primary, agent.id);
     else if (readiness.state === "waiting") {
+      if (seenWaitingAgentIds.has(agent.id)) continue;
+      seenWaitingAgentIds.add(agent.id);
       waitingAgents += 1;
       const until = readiness.primary?.until;
       if (until !== undefined && (waitingUntil === undefined || until < waitingUntil)) waitingUntil = until;
+      const primaryKind = readiness.primary?.resource.kind;
+      const rawRuntime = primaryKind && primaryKind !== "computer" && primaryKind !== "server"
+        ? agent.chain.find((link): link is Extract<ReadinessResource, { kind: "runtime" }> => link.kind === "runtime")?.runtime
+        : undefined;
+      const runtime = rawRuntime && rawRuntime.length > 0 ? rawRuntime : undefined;
+      const groupKey = runtime ?? "";
+      let group = waitingGroups.get(groupKey);
+      if (!group) {
+        group = { ...(runtime !== undefined ? { runtime } : {}), agentCount: 0 };
+        waitingGroups.set(groupKey, group);
+      }
+      group.agentCount += 1;
+      if (until !== undefined && (group.waitingUntil === undefined || until < group.waitingUntil)) {
+        group.waitingUntil = until;
+      }
     }
   }
+  const waitingByRuntime = [...waitingGroups.values()].sort((a, b) => {
+    if (a.runtime === undefined && b.runtime === undefined) return 0;
+    if (a.runtime === undefined) return 1;
+    if (b.runtime === undefined) return -1;
+    return a.runtime < b.runtime ? -1 : a.runtime > b.runtime ? 1 : 0;
+  });
   const result = [...items.values()];
   // An enforced floor is already the Computer's computer_too_old block: one thing to do, not two.
   const tooOld = result.some((item) => item.code === "computer_too_old");
@@ -434,7 +516,13 @@ export function composeReadinessAttention(input: {
   } else if (!updating && input.update === "available" && !tooOld) {
     result.push({ code: READINESS_ATTENTION_UPDATE_AVAILABLE, resource: { kind: "computer" }, actor: "computer_owner", action: "update_computer", agentIds: [], agentCount: 0 });
   }
-  return { count: result.length, items: result, waitingAgents, ...(waitingUntil !== undefined ? { waitingUntil } : {}) };
+  return {
+    count: result.length,
+    items: result,
+    waitingAgents,
+    ...(waitingUntil !== undefined ? { waitingUntil } : {}),
+    ...(waitingByRuntime.length > 0 ? { waitingByRuntime } : {}),
+  };
 }
 
 /** What a viewer who may not see the Computer's reasons reads: how many, who can fix each and how (the action), how many agents. */
@@ -443,6 +531,15 @@ export function trimReadinessAttentionForViewer(attention: ReadinessAttention, c
   return {
     ...attention,
     items: attention.items.map((item) => ({ actor: item.actor, ...(item.actorName ? { actorName: item.actorName } : {}), action: readinessMemberActionOf(item.action), agentCount: item.agentCount })),
+    ...(attention.waitingByRuntime
+      ? {
+          waitingByRuntime: attention.waitingByRuntime.map((group) => ({
+            ...(group.runtime !== undefined ? { runtime: group.runtime } : {}),
+            agentCount: group.agentCount,
+            ...(group.waitingUntil !== undefined ? { waitingUntil: group.waitingUntil } : {}),
+          })),
+        }
+      : {}),
   };
 }
 
@@ -579,6 +676,23 @@ export interface RuntimeReadinessFile {
    * another runner's older entry. Absent in files written before it existed.
    */
   ended?: Record<string, RuntimeReadinessFileEnd>;
+  /**
+   * #proj-runtime:#151: unexpired whole-runtime `quota_exhausted` holds for
+   * machine-shared logins (`shared:<runtime>`), keyed strictly by runtime ID
+   * with only the expiry epoch (`untilMs`) and a one-way account fingerprint
+   * (`accountHash`) — never plaintext account IDs, emails, agent IDs, or
+   * credentials — so a daemon restart during a usage-limit window keeps holding
+   * deliveries for the same account while immediately discarding the hold if
+   * the login switched accounts or cannot be read.
+   */
+  quotaLimits?: Record<string, RuntimeReadinessFileQuotaLimit>;
+}
+
+export interface RuntimeReadinessFileQuotaLimit {
+  /** Epoch ms when the runtime's shared quota hold expires. */
+  untilMs: number;
+  /** Domain-separated SHA-256 hex digest of the signed-in account's digest (no plaintext account/email). */
+  accountHash: string;
 }
 
 export interface RuntimeReadinessFileEntry {

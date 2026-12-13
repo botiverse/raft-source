@@ -223,3 +223,70 @@ test("pointer-driven clicks (detail > 0) are ignored even past the suppression w
     vi.useRealTimers();
   }
 });
+
+test("toggle() starts and stops locked dictation even within a preceding pointer click-suppression window", () => {
+  vi.useFakeTimers();
+  try {
+    const h = createHarness(350);
+
+    // Pointer tap starts locked dictation and arms the 200 ms trailing-click suppression window.
+    h.gesture.handlePointerDown({ button: 0, pointerId: 1 });
+    vi.advanceTimersByTime(60);
+    h.gesture.handlePointerUp({ pointerId: 1 });
+    assert.equal(h.starts, 1);
+    assert.equal(h.gesture.getMode(), "locked");
+
+    // Keyboard shortcut pressed 40 ms later must stop immediately rather than being swallowed.
+    vi.advanceTimersByTime(40);
+    h.gesture.toggle();
+    assert.equal(h.stops, 1);
+    assert.equal(h.gesture.getMode(), "idle");
+
+    // Trailing synthetic pointer click arriving inside the still-armed 200 ms window must remain suppressed.
+    vi.advanceTimersByTime(20);
+    h.gesture.handleClick();
+    assert.equal(h.starts, 1, "trailing synthetic click must not accidentally restart dictation");
+    assert.equal(h.gesture.getMode(), "idle");
+
+    // Pressing again starts locked dictation cleanly.
+    h.gesture.toggle();
+    assert.equal(h.starts, 2);
+    assert.equal(h.gesture.getMode(), "locked");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("synchronous start refusal (isActive stays false) resets gesture cleanly to idle across pointer, startLocked, click, and toggle (#wg-live:#52)", () => {
+  vi.useFakeTimers();
+  try {
+    let starts = 0;
+    const modes: VoiceDictationGestureMode[] = [];
+    const gesture = new VoiceDictationButtonGesture({
+      holdThresholdMs: 350,
+      isActive: () => false,
+      onStart: () => { starts += 1; },
+      onStop: () => undefined,
+      onModeChange: (mode) => modes.push(mode),
+    });
+
+    assert.equal(gesture.handlePointerDown({ button: 0, pointerId: 1 }), false);
+    assert.equal(gesture.getMode(), "idle");
+    vi.advanceTimersByTime(400);
+    assert.equal(gesture.getMode(), "idle");
+
+    gesture.startLocked();
+    assert.equal(gesture.getMode(), "idle");
+
+    gesture.handleClick({ detail: 0 });
+    assert.equal(gesture.getMode(), "idle");
+
+    gesture.toggle();
+    assert.equal(gesture.getMode(), "idle");
+
+    assert.equal(starts, 4);
+    assert.equal(modes.at(-1), "idle");
+  } finally {
+    vi.useRealTimers();
+  }
+});

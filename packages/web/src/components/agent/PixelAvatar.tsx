@@ -5,7 +5,6 @@ import { IntlContext } from "react-intl";
 import pixelAvatars from "@botiverse/raft-shared/assets/pixelAvatars.json" with { type: "json" };
 import { generatePixelAvatar } from "@botiverse/raft-shared/src/pixelAvatarGenerator";
 import { enFallback } from "../../i18n/messages/enFallback";
-import ottieUrl from "../../assistant/otter/wave.webp";
 
 /**
  * Pixel art avatar system for agents.
@@ -58,8 +57,8 @@ const AVATARS: Record<string, { grid: PaletteKey[][]; bg: string }> = Object.fro
 // (AgentProfileEditDialog). `finch` and `mug` belong to the Cindy OA agent only
 // (Duoyu 2026-06-02 DM, cindyz approved; mug FINAL locked by cindyz
 // 2026-07-01, supersedes the earlier orange mugWink shipped in #3616).
-// `ottie` is every personal assistant's avatar, set only by the server; the
-// web draws the otter art for it (AgentAvatar), the sprite is the fallback.
+// `ottie` was every personal assistant's avatar, set only by the server; a
+// legacy one draws its sprite.
 export const RESERVED_AVATAR_KEYS: readonly string[] = pixelAvatars.reservedKeys;
 
 export const AVATAR_KEYS = Object.keys(AVATARS).filter(
@@ -167,13 +166,8 @@ export function isCustomAvatar(avatarUrl: string | null): boolean {
   return !avatarUrl.startsWith("pixel:");
 }
 
-/** Every personal assistant's fixed avatar (set only by the server). */
-export const ASSISTANT_AVATAR_URL = "pixel:ottie";
-
 /** Render an agent avatar — custom image if uploaded, pixel art otherwise.
- *  Either one fills its frame: put it inside an AvatarSlot. A personal
- *  assistant (`pixel:ottie`) shows the otter art; the `ottie` sprite in
- *  pixelAvatars.json is only for surfaces without it (server SVG, mobile). */
+ *  Either one fills its frame: put it inside an AvatarSlot. */
 export const AgentAvatar = memo(function AgentAvatar({
   avatarUrl,
 }: {
@@ -183,18 +177,6 @@ export const AgentAvatar = memo(function AgentAvatar({
   const intl = useContext(IntlContext as unknown as Context<OptionalAvatarIntl | null>);
   const avatarAlt = intl?.formatMessage({ id: "agent.avatar.alt" }) ?? enFallback["agent.avatar.alt"];
   const [failedCustomUrl, setFailedCustomUrl] = useState<string | null>(null);
-  if (avatarUrl === ASSISTANT_AVATAR_URL) {
-    return (
-      <img
-        src={ottieUrl}
-        alt={avatarAlt}
-        decoding="async"
-        draggable={false}
-        className="size-full shrink-0 object-cover"
-        data-agent-ottie-avatar="true"
-      />
-    );
-  }
   if (isCustomAvatar(avatarUrl) && avatarUrl !== failedCustomUrl) {
     return (
       <img

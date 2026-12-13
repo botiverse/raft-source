@@ -62,7 +62,8 @@ import type { ProductEventSink } from "./productEventScopeDbWriter";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import { recordServerProductEvent } from "./serverProductEvents";
 import { getWebFrameAncestorOrigins } from "../config/appUrl";
-import { addTraceEvent, traceAttrs } from "../tracing/semanticTrace";
+import { addTraceEvent, traceAttrs, withTraceChildSpan } from "../tracing/semanticTrace";
+import { getRedis, isRedisAvailable } from "../redis";
 import { recordPaidLifecycleProjection, syncPaidLifecycleForServer, verifyPaidLifecyclePayment, type PaidPaymentProjection } from "./paidLifecycleService";
 import { reserveStripeCheckout, markCheckoutKnown, markCheckoutAmbiguous, CheckoutOutcomeUnknownError } from "./billingCheckoutCustody";
 import { inspectStripeCheckouts, type StripeCheckoutSafety } from "./stripeCheckoutInspection";
@@ -390,7 +391,8 @@ export interface BillingPackQuantityRequest {
 }
 
 export interface BillingPackQuantityUpdateResult {
-  status: "unchanged" | "updated" | "reactivated" | "pending_payment" | "pending_webhook" | "scheduled_period_end";
+  /** `processing`: the seat increase reached Stripe but its outcome is not known yet (a timeout); Plan & Billing shows it once Stripe settles. */
+  status: "unchanged" | "updated" | "reactivated" | "pending_payment" | "pending_webhook" | "scheduled_period_end" | "processing";
   currentPackQuantity: number;
   requestedPackQuantity: number;
   effectiveAt: "current" | "after_payment" | "period_end";
@@ -637,13 +639,23 @@ export async function getPrepaidOfferForServer(serverId: string, enabled: boolea
   return getPrepaidOffer({ stripe: configuredStripeOrNull(), serverId, enabled });
 }
 
+/**
+ * A Checkout the owner is sent to: its URL, and whether starting it closed
+ * an earlier one of the Server that was still open (the web says the earlier
+ * page no longer works; task #proj-commercial:#40).
+ */
+export interface CheckoutSessionStarted {
+  url: string;
+  closedEarlier: boolean;
+}
+
 /** Owner only, behind pro_prepaid (the route checks both). Returns the Checkout URL. */
 export async function createPrepaidCheckoutSession(
   serverId: string,
   userId: string,
   request: Pick<PrepaidCheckoutRequest, "months" | "seatQuantity" | "successUrl" | "cancelUrl"> & { entry?: string; openedFrom?: string; surface?: string; defaultSeatQuantity?: number },
   options: BillingProductEventOptions = {},
-): Promise<string> {
+): Promise<CheckoutSessionStarted> {
   if (!isStripeConfigured()) throw new PrepaidRequestError(503, "billing_not_configured", "Billing is not configured");
   let defaultSeatQuantity: number | null = null;
   try { defaultSeatQuantity = toPositiveInteger(request.defaultSeatQuantity, "defaultSeatQuantity"); } catch { /* analytics only */ }
@@ -654,7 +666,8 @@ export async function createPrepaidCheckoutSession(
     months: request.months, seatQuantity: request.seatQuantity, successUrl: request.successUrl, cancelUrl: request.cancelUrl,
     entry, openedFrom, surface, defaultSeatQuantity,
   });
-  if (options.productEvents !== undefined) {
+  // A retry handed its open Checkout back made no session: nothing started.
+  if (options.productEvents !== undefined && !started.reused) {
     void recordServerProductEvent(options.productEvents, {
       event: "billing_prepaid_checkout_started",
       userId,
@@ -670,7 +683,7 @@ export async function createPrepaidCheckoutSession(
       },
     });
   }
-  return started.url;
+  return { url: started.url, closedEarlier: started.closedEarlier };
 }
 
 function configuredStripeOrNull(): Stripe | null {
@@ -726,7 +739,7 @@ export async function createCheckoutSession(
   cancelUrl: string,
   request: BillingCheckoutRequest = {},
   options: BillingProductEventOptions = {},
-): Promise<string> {
+): Promise<CheckoutSessionStarted> {
   await assertStripeBillingSource(serverId);
   traceBillingEvent("billing.checkout.requested", {
     server_id: serverId,
@@ -793,7 +806,7 @@ export async function createCheckoutSession(
     };
     const checkoutAttemptId = await reserveStripeCheckout(getDb(), serverId);
     // An open prepaid Checkout must not complete beside this one (task #19).
-    await expireOpenPrepaidSessions(stripe, serverId);
+    const closedEarlier = await expireOpenPrepaidSessions(stripe, serverId) > 0;
     params.metadata = { ...sessionMetadata, raftCheckoutAttemptId: checkoutAttemptId };
     let session: Stripe.Checkout.Session;
     try {
@@ -837,7 +850,7 @@ export async function createCheckoutSession(
         properties: checkoutEventProperties(sessionMetadata),
       });
     }
-    return session.url;
+    return { url: session.url, closedEarlier };
   } catch (error) {
     traceBillingEvent("billing.checkout.failed", {
       server_id: serverId,
@@ -961,6 +974,7 @@ const BILLING_SEAT_PREVIEW_TOKEN_VERSION = 1;
 const BILLING_SEAT_PREVIEW_TTL_MS = 5 * 60 * 1000;
 const BILLING_SEAT_PREVIEW_SIGNATURE_DOMAIN = "raft-billing-seat-preview-v1";
 const BILLING_SEAT_PREVIEW_CONFIRM_DOMAIN = "raft-billing-seat-preview-confirm-v1";
+const BILLING_SEAT_CHANGE_DOMAIN = "raft-billing-seat-change-v1";
 let billingPreviewNow = currentTimeMs;
 
 interface BillingSeatPreviewClaims {
@@ -1010,6 +1024,24 @@ function billingSeatPreviewConfirmIdempotencyKey(
     .update(`${BILLING_SEAT_PREVIEW_CONFIRM_DOMAIN}.${operation}.${previewToken}`)
     .digest("hex");
   return `billing-seat-preview-${operation}-${digest}`;
+}
+
+/**
+ * One key per intended seat change, not per preview: a retry of the same
+ * change (a new preview after a timeout) collapses on Stripe's side and cannot
+ * charge twice. A retry whose params differ (proration date, actor) is
+ * Stripe's idempotency error, settled by re-reading the subscription.
+ */
+function billingSeatChangeIdempotencyKey(
+  serverId: string,
+  subscriptionId: string,
+  currentPackQuantity: number,
+  requestedPackQuantity: number,
+): string {
+  const digest = createHmac("sha256", getBillingPreviewSigningSecret())
+    .update(`${BILLING_SEAT_CHANGE_DOMAIN}.quantity.${serverId}.${subscriptionId}.${currentPackQuantity}.${requestedPackQuantity}`)
+    .digest("hex");
+  return `billing-seat-change-quantity-${digest}`;
 }
 
 function isBillingSeatPreviewClaims(value: unknown): value is BillingSeatPreviewClaims {
@@ -1211,6 +1243,91 @@ function seatQuantityBelowUsage(minimum: number): RefusalError {
   });
 }
 
+/**
+ * The paid seat increase: Stripe creates and pays the proration invoice inside
+ * the request, which can take longer than the 5 s of other subscription
+ * mutations (vortexus 2026-11, two 500s at 5.2 s). Its own timeout, no retries.
+ */
+const SEAT_INCREASE_REQUEST_OPTIONS = { timeout: 15_000, maxNetworkRetries: 0 } as const satisfies Stripe.RequestOptions;
+const SEAT_CHANGE_UNSETTLED_TTL_SECONDS = 120;
+
+function seatChangeUnsettledKey(serverId: string): string {
+  return `billing:seat-change-unsettled:${serverId}`;
+}
+
+/** A seat increase whose outcome Stripe has not answered yet: no other seat change until it settles. */
+async function markSeatChangeUnsettled(serverId: string): Promise<void> {
+  if (!isRedisAvailable()) return;
+  try {
+    await getRedis().set(seatChangeUnsettledKey(serverId), "1", "EX", SEAT_CHANGE_UNSETTLED_TTL_SECONDS);
+  } catch (error) {
+    traceBillingEvent("billing.seat_update.unsettled_mark_failed", { server_id: serverId, ...traceAttrs.error(error) });
+  }
+}
+
+async function assertSeatChangeSettled(serverId: string): Promise<void> {
+  if (!isRedisAvailable()) return;
+  let unsettled = false;
+  try {
+    unsettled = (await getRedis().exists(seatChangeUnsettledKey(serverId))) > 0;
+  } catch (error) {
+    // Best effort: the per-change idempotency key is what keeps a retry from charging twice.
+    traceBillingEvent("billing.seat_update.unsettled_check_failed", { server_id: serverId, ...traceAttrs.error(error) });
+  }
+  if (unsettled) {
+    throw new RefusalError(409, {
+      code: "seat_change_processing",
+      error: "Stripe is still processing your last seat change. Wait two minutes, then check Plan & Billing before you try again.",
+    });
+  }
+}
+
+/**
+ * Why a seat increase's outcome is unknown, or null when Stripe answered it.
+ * - `timeout`: no answer; Stripe may still apply it.
+ * - `server_error`: a Stripe 5xx, whose outcome Stripe calls indeterminate.
+ * - `key_in_use`: Stripe is still running the first request with this key (409).
+ * - `key_reused`: the key was used before with other parameters (an
+ *   `idempotency_error`), e.g. the same change confirmed from a newer preview.
+ * - `replayed`: Stripe answered with the stored result (success or 5xx) of an
+ *   earlier use of the key, marked `Idempotent-Replayed: true`.
+ * Stripe keeps a key for at least 24 h, so the last two block this exact change for that long.
+ */
+type SeatUpdateUnknownReason = "timeout" | "server_error" | "key_in_use" | "key_reused" | "replayed";
+
+function seatUpdateUnknownReason(error: unknown): SeatUpdateUnknownReason | null {
+  if (!error || typeof error !== "object") return null;
+  const { type, statusCode, code, headers } = error as { type?: unknown; statusCode?: unknown; code?: unknown; headers?: unknown };
+  if (type === "StripeConnectionError") return "timeout";
+  if (statusCode === 409 || code === "idempotency_key_in_use") return "key_in_use";
+  if (type === "StripeIdempotencyError") return "key_reused";
+  if (type === "StripeAPIError" || (typeof statusCode === "number" && statusCode >= 500)) {
+    return idempotentReplayed(headers) ? "replayed" : "server_error";
+  }
+  return null;
+}
+
+function idempotentReplayed(headers: unknown): boolean {
+  return Boolean(headers && typeof headers === "object" && (headers as Record<string, unknown>)["idempotent-replayed"] === "true");
+}
+
+/** Stripe marks a response it replayed from an earlier request with the same idempotency key. */
+function stripeResponseReplayed(resource: unknown): boolean {
+  return idempotentReplayed((resource as { lastResponse?: { headers?: unknown } } | null)?.lastResponse?.headers);
+}
+
+function seatChangeAlreadySubmitted(): RefusalError {
+  return new RefusalError(409, {
+    code: "seat_change_already_submitted",
+    error: "You already sent this exact seat change in the last 24 hours, and Stripe won't take it twice. Plan & Billing shows the seats you have now. To add these seats today, contact support.",
+  });
+}
+
+function stripeErrorType(error: unknown): string | null {
+  const type = error && typeof error === "object" ? (error as { type?: unknown }).type : undefined;
+  return typeof type === "string" ? type : null;
+}
+
 export async function previewProPackQuantityUpdate(
   serverId: string,
   userId: string,
@@ -1243,6 +1360,8 @@ export async function previewProPackQuantityUpdate(
     const usage = await getServerBillingUsage(getDb(), serverId, sub.proPricing);
     const minimumSeatQuantity = Math.max(1, Math.ceil(usage.universalSeats));
     if (requestedPackQuantity < minimumSeatQuantity) throw seatQuantityBelowUsage(minimumSeatQuantity);
+    // Refuse before pricing, not only at confirm, while a seat change is unsettled.
+    await assertSeatChangeSettled(serverId);
     const stripe = getStripe();
     const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
     if (hasPendingUpdate(stripeSub)) throw new Error("A seat update is already pending Stripe payment confirmation");
@@ -1263,6 +1382,10 @@ export async function previewProPackQuantityUpdate(
       : undefined;
     const prorationDate = Math.floor(billingPreviewNow() / 1000);
     const items = [{ id: proSeatItem.id, quantity: requestedPackQuantity }];
+    // Confirm withdraws a scheduled end before adding seats (shouldReactivate), so price it
+    // as kept: Stripe has no upcoming invoice for a subscription set to end and answers
+    // invoice_upcoming_none (#triage:#817).
+    const keep = stripeSub.cancel_at_period_end ? { cancel_at_period_end: false } : {};
     const nextInvoice = await stripe.invoices.createPreview({
       customer: customerId,
       subscription: sub.stripeSubscriptionId,
@@ -1271,6 +1394,7 @@ export async function previewProPackQuantityUpdate(
         items,
         proration_behavior: "always_invoice",
         proration_date: prorationDate,
+        ...keep,
       },
     });
     const recurringInvoice = await stripe.invoices.createPreview({
@@ -1278,7 +1402,7 @@ export async function previewProPackQuantityUpdate(
       subscription: sub.stripeSubscriptionId,
       ...(discounts ? { discounts } : {}),
       preview_mode: "recurring",
-      subscription_details: { items },
+      subscription_details: { items, ...keep },
     });
     if (nextInvoice.currency !== recurringInvoice.currency) {
       throw new Error("Stripe returned inconsistent preview currencies");
@@ -1424,6 +1548,7 @@ async function applyProPackQuantityUpdate(
   const usage = await getServerBillingUsage(getDb(), serverId, pricing);
   const minimumSeatQuantity = Math.max(1, Math.ceil(usage.universalSeats));
   if (requestedPackQuantity < minimumSeatQuantity) throw seatQuantityBelowUsage(minimumSeatQuantity);
+  await assertSeatChangeSettled(serverId);
   const currentPeriodEnd = sub.currentPeriodEnd;
   const stripe = getStripe();
   const stripeSub = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
@@ -1534,22 +1659,89 @@ async function applyProPackQuantityUpdate(
         ...withdrawn,
       };
     }
-    const updated = await stripe.subscriptions.update(sub.stripeSubscriptionId, {
-      items: [{ id: proSeatItem.id, quantity: nextPackQuantity }],
-      metadata: subscriptionMetadataForSeatQuantity(stripeSubForQuantityUpdate, nextPackQuantity, {
-        serverId,
-        userId,
-        billingInterval: billingIntervalFromStripeSubscription(stripeSubForQuantityUpdate, priceIds),
-        humanSeatQuantity: String(requestedHumanSeatQuantity ?? nextPackQuantity),
-        requestedAgentSeats: String(requestedAgentSeats ?? 0),
-      }),
-      ...(confirmedPromotionCodeId ? { discounts: [{ promotion_code: confirmedPromotionCodeId }] } : {}),
-      payment_behavior: "pending_if_incomplete",
-      proration_behavior: "always_invoice",
-      ...(previewClaims ? { proration_date: previewClaims.prorationDate } : {}),
-    }, previewClaims ? {
-      idempotencyKey: billingSeatPreviewConfirmIdempotencyKey(request.previewToken, "quantity"),
-    } : undefined);
+    // Stripe's own item quantity, not our row: the row can lag behind Stripe.
+    const stripePackQuantity = proSeatItem.quantity ?? currentPackQuantity;
+    const idempotencyKey = billingSeatChangeIdempotencyKey(serverId, sub.stripeSubscriptionId, stripePackQuantity, nextPackQuantity);
+    let updated: Stripe.Subscription | undefined;
+    let unknownReason: SeatUpdateUnknownReason | null = null;
+    try {
+      updated = await withTraceChildSpan(
+        "server.billing.stripe_request",
+        { surface: "server", kind: "client", attrs: { endpoint: "subscriptions.update", operation: "seat_increase" } },
+        () => stripe.subscriptions.update(sub.stripeSubscriptionId, {
+          items: [{ id: proSeatItem.id, quantity: nextPackQuantity }],
+          metadata: subscriptionMetadataForSeatQuantity(stripeSubForQuantityUpdate, nextPackQuantity, {
+            serverId,
+            userId,
+            billingInterval: billingIntervalFromStripeSubscription(stripeSubForQuantityUpdate, priceIds),
+            humanSeatQuantity: String(requestedHumanSeatQuantity ?? nextPackQuantity),
+            requestedAgentSeats: String(requestedAgentSeats ?? 0),
+          }),
+          ...(confirmedPromotionCodeId ? { discounts: [{ promotion_code: confirmedPromotionCodeId }] } : {}),
+          payment_behavior: "pending_if_incomplete",
+          proration_behavior: "always_invoice",
+          ...(previewClaims ? { proration_date: previewClaims.prorationDate } : {}),
+        }, { ...SEAT_INCREASE_REQUEST_OPTIONS, idempotencyKey }),
+        {
+          onSuccess: (result) => ({
+            outcome: stripeResponseReplayed(result) ? "replayed" : hasPendingUpdate(result) ? "pending_payment" : "ok",
+          }),
+          onError: (error) => ({ outcome: seatUpdateUnknownReason(error) ?? "error", stripe_error_type: stripeErrorType(error) }),
+        },
+      );
+    } catch (error) {
+      const reason = seatUpdateUnknownReason(error);
+      if (!reason) throw error;
+      unknownReason = reason;
+    }
+    if (!unknownReason && stripeResponseReplayed(updated)) unknownReason = "replayed";
+    if (unknownReason) {
+      // Stripe may have applied (and charged) it: never a failure the owner retries into a second charge.
+      traceBillingEvent("billing.seat_update.unknown", { server_id: serverId, reason: unknownReason });
+      const processing: BillingPackQuantityUpdateResult = {
+        status: "processing",
+        currentPackQuantity,
+        requestedPackQuantity: nextPackQuantity,
+        effectiveAt: "after_payment",
+        currentPeriodEnd,
+        ...withdrawn,
+      };
+      let reread: Stripe.Subscription;
+      try {
+        reread = await stripe.subscriptions.retrieve(sub.stripeSubscriptionId);
+      } catch (rereadError) {
+        traceBillingEvent("billing.seat_update.reread", { server_id: serverId, outcome: "reread_failed", ...traceAttrs.error(rereadError) });
+        await markSeatChangeUnsettled(serverId);
+        return processing;
+      }
+      const rereadItem = reread.items.data.find((item) => item.id === proSeatItem.id);
+      if (rereadItem?.quantity === nextPackQuantity) {
+        traceBillingEvent("billing.seat_update.reread", { server_id: serverId, outcome: "applied" });
+        await syncStripeSubscriptionProjection(reread, { serverId, userId });
+        return {
+          status: "updated",
+          currentPackQuantity,
+          requestedPackQuantity: nextPackQuantity,
+          effectiveAt: "current",
+          currentPeriodEnd: getPeriodEnd(reread) ?? currentPeriodEnd,
+          ...withdrawn,
+        };
+      }
+      if (!hasPendingUpdate(reread)) {
+        if (unknownReason === "key_reused" || unknownReason === "replayed") {
+          // An earlier use of this key settled without this change: Stripe will not run it again for 24 h.
+          traceBillingEvent("billing.seat_update.reread", { server_id: serverId, outcome: "already_submitted" });
+          throw seatChangeAlreadySubmitted();
+        }
+        traceBillingEvent("billing.seat_update.reread", { server_id: serverId, outcome: "processing" });
+        await markSeatChangeUnsettled(serverId);
+        return processing;
+      }
+      traceBillingEvent("billing.seat_update.reread", { server_id: serverId, outcome: "pending_payment" });
+      updated = reread;
+    }
+    // Set by the update or the re-read: every other path above returned or threw.
+    if (!updated) throw new Error("Seat update returned no subscription");
     if (hasPendingUpdate(updated)) {
       const heldPayment = await getHeldSeatPayment(stripe, updated, serverId);
       return {
@@ -2250,6 +2442,17 @@ const WEBHOOK_PROCESSING_STALE_MS = 5 * 60 * 1000;
  * Only processed events are final; stale processing claims can be retried.
  */
 export async function handleWebhookEvent(event: Stripe.Event, options: BillingProductEventOptions = {}): Promise<void> {
+  // One closing event per delivery: its type, outcome and duration; never the payload or Stripe's ids.
+  const startedAt = currentTimeMs();
+  let outcome: "processed" | "duplicate" | "skipped" | "failed" = "failed";
+  try {
+    outcome = await processWebhookEvent(event, options);
+  } finally {
+    traceBillingEvent("billing.webhook.handled", { event_type: event.type, outcome, duration_ms: currentTimeMs() - startedAt });
+  }
+}
+
+async function processWebhookEvent(event: Stripe.Event, options: BillingProductEventOptions): Promise<"processed" | "duplicate" | "skipped"> {
   traceBillingEvent("billing.webhook.received", {
     event_type: event.type,
     stripe_event_id_present: Boolean(event.id),
@@ -2287,7 +2490,7 @@ export async function handleWebhookEvent(event: Stripe.Event, options: BillingPr
         existing_status: existing?.status ?? "missing",
       });
       console.log(`[Billing] Skipping duplicate webhook event ${event.id} (${event.type})`);
-      return;
+      return "duplicate";
     }
 
     const staleCutoff = new Date(Date.now() - WEBHOOK_PROCESSING_STALE_MS);
@@ -2297,7 +2500,7 @@ export async function handleWebhookEvent(event: Stripe.Event, options: BillingPr
         existing_status: existing.status,
       });
       console.log(`[Billing] Skipping concurrent webhook event ${event.id} (${event.type})`);
-      return;
+      return "skipped";
     }
 
     const [reclaimed] = await db
@@ -2317,7 +2520,7 @@ export async function handleWebhookEvent(event: Stripe.Event, options: BillingPr
     if (!reclaimed) {
       traceBillingEvent("billing.webhook.reclaim_lost", { event_type: event.type });
       console.log(`[Billing] Skipping concurrently reclaimed webhook event ${event.id} (${event.type})`);
-      return;
+      return "skipped";
     }
     ownsClaim = true;
     traceBillingEvent("billing.webhook.claim.reclaimed", {
@@ -2331,7 +2534,7 @@ export async function handleWebhookEvent(event: Stripe.Event, options: BillingPr
   if (!ownsClaim) {
     traceBillingEvent("billing.webhook.claim.missing", { event_type: event.type });
     console.warn(`[Billing] Webhook event ${event.id} (${event.type}) had no owned processing claim`);
-    return;
+    return "skipped";
   }
 
   let purchase: CheckoutPurchase | null = null;
@@ -2407,6 +2610,7 @@ export async function handleWebhookEvent(event: Stripe.Event, options: BillingPr
         properties: { ...prepaidCheckoutEventProperties(prepaid.metadata, prepaid), result: prepaid.result },
       });
     }
+    return "processed";
   } catch (err) {
     traceBillingEvent("billing.webhook.failed", {
       event_type: event.type,
@@ -2629,14 +2833,18 @@ async function reconcileAfterPaidProjection(serverId: string, change: { previous
     } catch (err) {
       console.error(`[Billing] Hosted runtime plan kick failed for server ${serverId}:`, err instanceof Error ? err.message : err);
     }
-    // People's open "ask an owner for Pro" cards are done once it's on Pro.
-    if (change.nextPlan !== "free") {
-      try {
-        const { completeUpgradeRequests } = await import("./seatRequestService");
-        await completeUpgradeRequests(_io, serverId, _orchestrator);
-      } catch (err) {
-        console.error(`[Billing] Completing upgrade requests failed for server ${serverId}:`, err instanceof Error ? err.message : err);
-      }
+  }
+
+  // Open upgrade cards (an agent's offer, a person's "ask an owner for Pro")
+  // are done once it's paid. On every paid projection, not only a plan
+  // change: it is idempotent (prepared cards only), so a repeat event or one
+  // that only moves seats closes a card a change left open (#triage:#760).
+  if (change.nextPlan !== "free") {
+    try {
+      const { completeUpgradeRequests } = await import("./seatRequestService");
+      await completeUpgradeRequests(_io, serverId, _orchestrator);
+    } catch (err) {
+      console.error(`[Billing] Completing upgrade cards failed for server ${serverId}:`, err instanceof Error ? err.message : err);
     }
   }
 
@@ -2813,11 +3021,12 @@ async function syncStripeSubscriptionProjection(
     const grant = await getActiveAppSumoGrant(tx, serverId) ?? await getActivePrepaidGrant(tx, serverId, now);
     const internalPlan = lockedServer.plan === "founder" || lockedServer.plan === "partner" ? lockedServer.plan : null;
     const plan: ServerPlan = internalPlan ?? (grant ? "pro" : isEntitlingStatus(status) ? projection.plan : "free");
-    await tx.update(servers).set({
-      plan,
-      planDowngradedAt: plan === "free" ? now : null,
-      updatedAt: now,
-    }).where(eq(servers.id, serverId));
+    // The downgrade notice dates from the change to Free. Re-projecting an
+    // unchanged plan (an owner opening the app re-reads a long-canceled
+    // subscription) must not restart it, as in projectPaidSourceServerPlan.
+    if (lockedServer.plan !== plan) {
+      await tx.update(servers).set({ plan, planDowngradedAt: plan === "free" ? now : null, updatedAt: now }).where(eq(servers.id, serverId));
+    }
     await recordPaidLifecycleProjection(tx, { serverId, payerUserId: userId, stripeSubscriptionId: stripeSub.id, paidUntil: currentPeriodEnd, payment: opts.paidLifecyclePayment });
     return plan;
   });

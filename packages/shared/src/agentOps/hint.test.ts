@@ -104,10 +104,18 @@ const CLI_COMMAND_PREFIX = /\braft $/;
  * strings outside these directories (the `inbox_hint.command` wire literal,
  * MANUAL_INDEX_COMMAND, the integration-invoke recovery in agentApiContract.ts).
  */
+const MESSAGE_CHANGE_TOKEN_FORM = "Never printed as written: the token form of a command (raftCommandToken), held against the string formatHint renders for the same hint; the notice's line is one of Raft's own only when the two are equal (messageChangeNoticeText.ts commandToken).";
 const ALLOWED: Array<{ file: string; literal: string; why: string }> = [
   { file: "agentOps/passiveResources.ts", literal: "raft ", why: "CLI-only: `raft <command> --help` for the command-guidance resource; never on the SDK path." },
   { file: "agentText/raftDeliveryParse.ts", literal: "raft inbox read --target <item>", why: "Read, not rendered: View Context's parser recognizes RFC 081's inbox footer by this text." },
   { file: "agentText/attachedFrames.ts", literal: "[raft ", why: "Not a command: the opening of an attached frame's header line, `[raft <kind> key=value …]`." },
+  { file: "agentOps/artifacts.ts", literal: "The attachment's id, as a message shows it on the file's line: [raft attachment id=<id>].", why: "Not a command: the attachment frame's header line, `[raft attachment id=…]`, named where its id is asked for." },
+  { file: "agentText/artifacts.ts", literal: "the one on the file's line under its message, [raft attachment id=…],", why: "Not a command: the attachment frame's header line, `[raft attachment id=…]`; the command after it is a formatHint." },
+  { file: "agentText/messageChangeNoticeText.ts", literal: 'raft message read --target "', why: MESSAGE_CHANGE_TOKEN_FORM },
+  { file: "agentText/messageChangeNoticeText.ts", literal: 'raft task read "', why: MESSAGE_CHANGE_TOKEN_FORM },
+  { file: "agentText/messageChangeNoticeText.ts", literal: 'raft message send --target "', why: MESSAGE_CHANGE_TOKEN_FORM },
+  { file: "agentText/messageChangeNoticeText.ts", literal: 'raft task reply "', why: MESSAGE_CHANGE_TOKEN_FORM },
+  { file: "agentText/messageChangeNoticeText.ts", literal: 'raft task update "', why: MESSAGE_CHANGE_TOKEN_FORM },
 ];
 
 function scannedFiles(): string[] {

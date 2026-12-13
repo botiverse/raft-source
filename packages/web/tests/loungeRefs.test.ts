@@ -12,7 +12,6 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import { formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
-import { assistantContextRef } from "../src/assistant/AssistantContextChip";
 import {
   MESSAGE_MARKDOWN_REHYPE_PLUGINS,
   messageMarkdownRemarkPlugins,
@@ -294,16 +293,9 @@ test("a Lounge thread's parent is found by id, even before its row is in the lis
   assert.equal(findThreadRefParentChannel(intent, "elsewhere", CHANNELS), null);
 });
 
-test("a Lounge's task and the assistant's context are written as lounge:@agent forms, never #<slug>", () => {
+test("a Lounge's task is written as a lounge:@agent form, never #<slug>", () => {
   assert.equal(
     formatTaskConversationRef({ taskNumber: 7, channelName: KIRBY_LOUNGE.name, channelType: "channel", loungeAgentName: "kirby" }),
     formatRaftLoungeTaskRef("kirby", 7),
   );
-  const named = { agentName: "kirby", title: "Kirby's Lounge" };
-  assert.equal(assistantContextRef(KIRBY_LOUNGE, null, false, named)?.token, "lounge:@kirby");
-  const inThread = assistantContextRef(KIRBY_LOUNGE, { parentMessageId: "1A2B3C4D-ffff", parentText: "hi" }, false, named);
-  assert.equal(inThread?.token, "lounge:@kirby:1a2b3c4d");
-  assert.equal(inThread?.conversation, "Kirby's Lounge");
-  assert.equal(inThread?.readable, true, "a Lounge is no DM");
-  assert.equal(assistantContextRef(KIRBY_LOUNGE, null, true), null, "its agent not loaded: no token");
 });

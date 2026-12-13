@@ -181,7 +181,7 @@ export async function readLinkCardOperationStatus(input: {
     phase: "status", clientKey: forward.audienceKey, userId: op.viewerId, serverId: op.serverId, serverRole: access.serverRole,
     installationId: op.installationKey, messageId: op.messageId, urlSha256: op.urlSha256, body, jti: forward.jti, now: currentDate(),
   });
-  const answer = readStatusAnswer(await callLinkCardActionEndpoint(forward.endpoint, body, assertion, input.locale));
+  const answer = readStatusAnswer(await callLinkCardActionEndpoint(forward.endpoint, body, assertion, input.locale, { appId: forward.appId, serverId: op.serverId }));
   await hooks.afterStatusAnswer?.(op.operationId);
   const applied = await getDb().transaction((tx) => applyStatusAnswer(tx, op, forward.jti, answer));
   if (applied.moved) input.hints({ viewerId: op.viewerId, serverId: op.serverId, operationId: op.operationId, receiptRevision: applied.row.receiptRevision });
@@ -193,7 +193,7 @@ export async function readLinkCardOperationStatus(input: {
 
 type StatusForward =
   | { kind: "records"; row: OperationRow; change: number | null }
-  | { kind: "send"; endpoint: string; audienceKey: string; jti: string; change: null };
+  | { kind: "send"; endpoint: string; audienceKey: string; appId: string; jti: string; change: null };
 
 /**
  * One short transaction, the operation row locked: whether to forward, and where.
@@ -237,7 +237,7 @@ async function beginStatusForward(op: OperationRow): Promise<StatusForward> {
         operationId: op.operationId, phase: "status",
       });
       await tx.update(linkCardOperations).set({ lastStatusAt: sql`clock_timestamp()` }).where(eq(linkCardOperations.operationId, op.operationId));
-      return { kind: "send", endpoint: target.endpoint, audienceKey: target.audienceKey, jti, change: null };
+      return { kind: "send", endpoint: target.endpoint, audienceKey: target.audienceKey, appId: target.appId, jti, change: null };
     });
   } catch (error) {
     // Busy (a lock wait passed lock_timeout): answer from the records, forward next time.

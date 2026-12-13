@@ -1,9 +1,11 @@
-import { insertMessageBody } from "./messageBodyWriter";
+import type { PreparedMessageEnvelope } from "./messageShadowWrite";
+import { insertChatBody } from "./messageBodyWriter";
 import { and, eq } from "drizzle-orm";
 import { getDb, type Database, type DatabaseExecutor } from "../db/index";
 import { attachments, messages } from "../db/schema";
 import { buildSearchText } from "./searchTokenizer";
-import { getThumbnailUrl, normalizeAttachmentFilename, resolveAttachmentMimeType } from "../routes/attachments";
+import { normalizeAttachmentFilename, resolveAttachmentMimeType } from "../routes/attachments";
+import { resolveAttachmentThumbnailUrl } from "./mediaSignedUrlService";
 import { AttachmentLinkError, linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import type { ResolvedAttachment } from "./attachmentRecord";
 import { sameMessageCard } from "./messageCardService";
@@ -16,6 +18,7 @@ type LinkedAttachment = {
   width: number | null;
   height: number | null;
   thumbnailUrl: string | null;
+  hasThumbnail?: boolean;
 };
 
 type ReplayableAgentSendResult<TransactionData = unknown> = {
@@ -86,11 +89,13 @@ function toLinkedAttachment(
     sizeBytes: attachment.sizeBytes,
     width: attachment.width,
     height: attachment.height,
-    thumbnailUrl: getThumbnailUrl(attachment.thumbnailKey),
+    thumbnailUrl: resolveAttachmentThumbnailUrl(attachment.thumbnailKey),
+    ...(attachment.thumbnailKey ? { hasThumbnail: true } : {}),
   };
 }
 
 export async function createOrReplayAgentSend<TInserted = never>(opts: {
+  envelope?: PreparedMessageEnvelope;
   channelId: string;
   senderId: string;
   content: string;
@@ -140,7 +145,7 @@ export async function createOrReplayAgentSend<TInserted = never>(opts: {
     if (opts.beforeInsert) await opts.beforeInsert(tx);
     const raceScope = { senderId, agentSendKey, actionMetadata: opts.actionMetadata ?? null };
     await raceHooksForTests.beforeInsert?.(raceScope);
-    const [insertedMessage] = await insertMessageBody(tx, {
+    const [insertedMessage] = await insertChatBody(tx, {
       channelId,
       senderType: "agent",
       senderId,
@@ -151,9 +156,7 @@ export async function createOrReplayAgentSend<TInserted = never>(opts: {
       actionMetadata: opts.actionMetadata ?? null,
       voiceCallId: opts.voiceCallId ?? null,
       sentByWorkerLaunchId: opts.sentByWorkerLaunchId ?? null,
-    })
-      .onConflictDoNothing()
-      .returning();
+    }, opts.envelope, true);
 
     if (insertedMessage) {
       const linkedAttachments = await linkAttachmentsToMessageWithExecutor(

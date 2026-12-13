@@ -1,4 +1,15 @@
-import { AGENT_LOUNGE_HUMAN_JOIN_REFUSAL, AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL, AgentLoungeImmutableError, filterLoungeOutsiderAgents, getLoungeAgentIds, isAgentLoungeChannel, isLoungeOutsiderAgent } from "../services/agentLoungeService";
+import { visibleAfterPersonalHides, personallyHiddenIds } from "../services/personalMessageVisibility";
+import { attachResolvedInlineQuotesForViewer, type ResolveInlineQuotesViewer } from "../services/quoteReplyService";
+import { messages as quoteMessages, messageMutationStates } from "../db/schema";
+import { historyLimitedPreview } from "../services/historyPreview";
+import { peopleActivityRowsEnabled } from "../services/peopleActivityRows";
+import { chatRowPeopleMovingMessageSql, peopleRowMovingMessageSql, taskRowPeopleActivityMessageSql } from "../services/inboxUnreadEligibility";
+import { messageVisibleToPeopleSql } from "../services/systemMessageBornReadRegistry";
+import { eq, sql, inArray } from "drizzle-orm";
+import { hasSameConversationQuoteRef } from "@botiverse/raft-shared";
+import { requestFeishuMemberRefresh } from "../services/feishuBridgeMemberRefresh";
+import { isOwnerDispatch } from "../services/ownerDispatchMark";
+import { AGENT_LOUNGE_HUMAN_JOIN_REFUSAL, AGENT_LOUNGE_OUTSIDER_ADD_REFUSAL, AgentLoungeImmutableError, filterLoungeOutsiderAgents, getLoungeAgentIds, isAgentLoungeChannel, isLoungeOutsiderAgent, resolveLoungeRefs } from "../services/agentLoungeService";
 
 /** Adding a person to an agent's lounge: nobody but its agent is a member (403 `agent_lounge_not_joinable`). */
 const AGENT_LOUNGE_HUMAN_ADD_REFUSED = { code: "agent_lounge_not_joinable", error: AGENT_LOUNGE_HUMAN_JOIN_REFUSAL };
@@ -9,11 +20,11 @@ import { isJointHostSideMember } from "../services/jointHumanMembershipAccess";
 import { JointActorUnavailableError } from "../services/jointHumanMembershipMirror";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
-import { DEPRECATED_GRAVATAR_HASH, extractQuoteReplyPreviewText, isExternalAgentRuntime, isSubConversationType, stripQuoteReplyRefsForPreview, stripLeadingBomIfString } from "@botiverse/raft-shared";
+import { DEPRECATED_GRAVATAR_HASH, extractQuoteReplyPreviewText, isExternalAgentRuntime, isSubConversationType, stripLeadingBomIfString } from "@botiverse/raft-shared";
 import { getProductEventSink } from "../services/productEventIngest";
 import { recordServerProductEvent } from "../services/serverProductEvents";
 import { getAgentsLastSeenAt } from "../services/agentCredentialService";
-import { ACTIVITY_CLIENT_REQUEST_ID_HEADER, INBOX_BACKEND_HEADER, parseActivityClientRequestId, type MarkConversationUnreadResponse } from "@botiverse/raft-shared";
+import { ACTIVITY_CLIENT_REQUEST_ID_HEADER, INBOX_BACKEND_HEADER, READ_SEQ_HEADER, parseActivityClientRequestId, type MarkConversationUnreadResponse, type SyncChangesCursor, type SyncInboxSnapshotCursor } from "@botiverse/raft-shared";
 import { emitChannelConversionCardUpdates } from "../services/channelConversionRealtimeService";
 import { emitJointProjectionUpdates, publishChannelUpdate } from "../services/channelRealtimeEvents";
 import { finishChannelArchive } from "../services/channelArchiveEffects";
@@ -29,13 +40,18 @@ import { deliverChannelMembershipRoleChange } from "../services/channelMembershi
 import { postChannelAdminRoleNotice } from "../services/channelAdminRoleNotice";
 import { archivedNameCollisionBody } from "./archivedNameCollision";
 import { finishHumanChannelListItems, loadHumanChannelList, resolveExternalRelationViewer, withHumanChannelAuthorization } from "../services/channelListItems";
-import { noteInboxWriteBeforeReply, readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_RESPONSE_HEADER } from "./rwStaleRead";
+import { noteInboxWriteBeforeReply, readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_AGE_HEADER, STALE_RESPONSE_HEADER } from "./rwStaleRead";
 import { getActiveJointProjectionLocalChannelId, JointChannelLimitError } from "../services/jointChannelLimitService";
 import { AttributedJointChannelLimitError, ExternalChannelLimitError } from "../services/externalChannelLimitService";
 import { resolveGatingParentJointId } from "../services/jointChannelLimitState";
 import * as channelConversionService from "../services/channelConversionService";
 import { runConversionCommand, conversionCommandId } from "../services/channelConversionCommandService";
 import * as agentService from "../services/agentService";
+import {
+  clearFailedTurnsForConversation,
+  isUuid as isFailedTurnUuid,
+  listActiveFailedTurnsForConversation,
+} from "../services/agentFailedTurnService";
 import * as serverService from "../services/serverService";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "../services/integrationAuditService";
 import { withVisitorVisible } from "../services/channelVisitorVisibility";
@@ -77,6 +93,7 @@ import {
 } from "../services/featureFlagService";
 import { isReceiverStatePushEnabled } from "../services/receiverStatePushService";
 import { onConversationsRead } from "../services/notifications/retraction";
+import { requestBadgeSnapshot } from "../services/notifications/badgeEvents";
 import { emitScopeReadUpdated, getPeerReadHydrate } from "../services/readReceiptService";
 import { emitThreadFollowersUpdated } from "../services/threadFollowerRealtimeService";
 import {
@@ -86,7 +103,6 @@ import {
   setLevel as setNotificationLevel,
   withNotificationLevels,
 } from "../services/notifications/settings";
-import { assistantsAmong, stopAssistant } from "../services/assistantLifecycleService";
 import { openDirectMessageForUser } from "../services/directMessageOpenService";
 import { joinChannelAsUser } from "../services/channelJoinService";
 import { isActionCardConversionError } from "../services/actionCardConversionService";
@@ -119,7 +135,8 @@ import {
   INBOX_FETCH_TRIGGER_HEADER,
   inboxFetchTriggerTraceAttrs,
 } from "./channelGetTrace";
-import { getThumbnailUrl, normalizeAttachmentFilename, resolveAttachmentMimeType } from "./attachments";
+import { normalizeAttachmentFilename, resolveAttachmentMimeType } from "./attachments";
+import { resolveAttachmentThumbnailUrl } from "../services/mediaSignedUrlService";
 import { CHANNEL_NOT_FOUND_BODY, denyChannelAccess } from "./channelAccessDenial";
 import { MAX_MESSAGE_LENGTH } from "./messages";
 import { addRouteFailureEvent, respondToRisingWaveUnavailable, sendJsonServerError } from "./errorResponse";
@@ -143,16 +160,20 @@ import {
 } from "../services/inboxSuppressionWriters";
 import { getInboxRouteBackpressureAdmission } from "../middleware/inboxRouteBackpressure";
 import { firstPartyApp } from "../apps/firstPartyApps";
+import { fullyVisibleObjectsOf } from "../services/objectSummaries";
+import { registeredObjectKind } from "../apps/firstPartyApps";
 import { getActivityInboxItems, getObjectKindInboxItems, type ActivityInboxItem, type ActivityInboxResult } from "../services/objectActivityInbox";
+import { freshHeartbeat, heartbeatCursor, olderSnapshotCursor, READ_MODEL_SNAPSHOT_RETRY_MS } from "../services/readModelHeartbeat";
+import { parseSyncChangesCursor } from "../services/syncChanges";
 import { markAllObjectActivityRead } from "../services/objectActivity";
 import { announceActivityChanged, announceActivityDone } from "../services/activityRealtime";
 import { getDb, getPoolMetrics, type DatabaseExecutor } from "../db/index";
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
 
-/** Another person's personal assistant: answered as an id that names no agent (agentFindableBy). */
-function isOthersAssistant(agent: { assistantOwnerUserId?: string | null } | null | undefined, userId: string): boolean {
-  return Boolean(agent?.assistantOwnerUserId) && agent!.assistantOwnerUserId !== userId;
+/** A removed personal assistant's row: answered as an id that names no agent (agentFindableBy). */
+function isRemovedAssistant(agent: { assistantOwnerUserId?: string | null } | null | undefined): boolean {
+  return Boolean(agent?.assistantOwnerUserId);
 }
 
 export const channelRouter: RouterType = Router();
@@ -312,6 +333,17 @@ function logReadStatePush(
   });
 }
 
+/**
+ * The person's read revision after their own read write (badge contract §4,
+ * #proj-notification:#9): `X-Raft-Read-Seq`, which the phone holds its local
+ * clear against until the badge snapshot's `readSeq` reaches it. A header, so
+ * the strictly decoded activity-v1 bodies stay as they are. Read writes only:
+ * Done, unfollow and mute set none in step 1.
+ */
+function setReadSeqHeader(res: Response, readSeq: number | undefined): void {
+  if (readSeq !== undefined) res.setHeader(READ_SEQ_HEADER, String(readSeq));
+}
+
 function emitReadStateUpdated(req: Request, state: channelService.ReadStateMutationResult): void {
   const enabled = isReceiverStatePushEnabled();
   const io = req.app.get("io") as SocketServer | undefined;
@@ -321,6 +353,8 @@ function emitReadStateUpdated(req: Request, state: channelService.ReadStateMutat
     return;
   }
   retractReadNotifications(req, [state]);
+  // Not behind the receiver-state switch: the badge snapshot is a notification surface.
+  requestBadgeSnapshot(req.userId, "read", io);
   if (!enabled) {
     logReadStatePush(req, state, { outcome: "disabled", enabled, io_present: ioPresent });
     warnReceiverStatePushOnce("disabled", {
@@ -425,6 +459,7 @@ function emitActivityDoneUpdated(
 function emitReadStateUpdatedBulk(req: Request, scopes: channelService.ReadStateMutationResult[]): void {
   if (scopes.length === 0) return;
   retractReadNotifications(req, scopes);
+  if (scopes.some((scope) => scope.changed)) requestBadgeSnapshot(req.userId, "read", req.app.get("io") as SocketServer | undefined);
   if (!isReceiverStatePushEnabled()) {
     warnReceiverStatePushOnce("disabled", { event: "read_state:updated_bulk", serverId: req.serverId });
     return;
@@ -452,6 +487,7 @@ function emitNotificationPrefsUpdated(
   state: channelService.InboxTargetActivityMuteState,
 ): void {
   if (!state.changed) return;
+  requestBadgeSnapshot(req.userId, "mute", req.app.get("io") as SocketServer | undefined);
   if (!isReceiverStatePushEnabled()) {
     warnReceiverStatePushOnce("disabled", { event: "notification_prefs:updated", serverId: req.serverId });
     return;
@@ -865,44 +901,203 @@ async function filterGuestInboxResult<T extends {
   return { ...result, items, groups, totalCount: kept.length, totalUnreadCount, activeUnreadCount: totalUnreadCount };
 }
 
+async function filterRememberedInbox<T extends ActivityInboxResult>(result: T, userId: string, serverId: ServerId): Promise<T> {
+  const conversations = result.items.filter(isConversationInboxItem);
+  const objectRows = result.items.filter(row => row.kind === "object");
+  const visible = await channelService.filterUserAccessibleChannelIds([
+    ...conversations.map(inboxItemAccessChannelId),
+    ...result.groups.map(group => group.channelId),
+    ...objectRows.flatMap(row => row.home.channelId ? [row.home.channelId] : []),
+  ], userId, serverId);
+  const objectsByKind = new Map<string, ReadonlySet<string>>();
+  for (const kind of new Set(objectRows.map(row => row.objectKind))) {
+    const registered = registeredObjectKind(kind);
+    if (registered) objectsByKind.set(kind, await fullyVisibleObjectsOf(
+      { type: "user", id: userId, serverId }, registered, objectRows.filter(row => row.objectKind === kind).map(row => row.objectId),
+    ));
+  }
+  const items = result.items.filter(row => row.kind === "object"
+    ? objectsByKind.get(row.objectKind)?.has(row.objectId) && (!row.home.channelId || visible.has(row.home.channelId))
+    : visible.has(inboxItemAccessChannelId(row)));
+  const groups = result.groups.filter(group => visible.has(group.channelId));
+  if (items.length === result.items.length && groups.length === result.groups.length) {
+    return result;
+  }
+  // Aggregate values include rows outside this page. After revocation only
+  // report counts supported by the rows whose access we actually checked.
+  const kept = items.filter(isConversationInboxItem);
+  const objects = items.filter(row => row.kind === "object");
+  const totalUnreadCount = kept.reduce((sum, row) => sum + row.unreadCount, 0);
+  return {
+    ...result, items, groups,
+    totalCount: kept.length, totalUnreadCount, activeUnreadCount: totalUnreadCount,
+    hasMore: false,
+    ...(result.objectCount === undefined ? {} : {
+      objectCount: objects.length,
+      objectUnreadCount: objects.filter(row => row.unreadCount > 0).length,
+      objectMentionUnreadCount: objects.filter(row => row.hasMention && row.unreadCount > 0).length,
+    }),
+  };
+}
+
 /** A channel, DM, thread or task row (not an object row). */
 function isConversationInboxItem(item: ActivityInboxItem): item is channelService.InboxItem {
   return item.kind !== "object";
 }
 
-function cleanInboxQuotePreviewField(text: string, searchQuery?: string): string {
-  if (!text || !text.includes("msg=") || !text.includes(">")) return text;
-  const replyPreview = extractQuoteReplyPreviewText(text);
-  const needle = searchQuery?.trim();
-  if (needle && !replyPreview.toLowerCase().includes(needle.toLowerCase())) {
-    return stripQuoteReplyRefsForPreview(text);
-  }
-  return replyPreview;
+/**
+ * The group channel an Activity row hangs under: a channel row's own channel,
+ * a thread or task row's parent channel; none for a DM (or under one).
+ */
+function inboxRowGroupChannelId(item: channelService.InboxItem): string | null {
+  if (channelService.isSubConversationInboxItem(item)) return item.parentChannelType === "dm" ? null : item.parentChannelId;
+  return item.kind === "dm" ? null : item.channelId;
 }
 
-function cleanQuoteReplyPreviewsOnInboxItem<T extends ActivityInboxItem>(item: T, searchQuery?: string): T {
-  const current: ActivityInboxItem = item;
-  if (current.kind === "object") return item;
-  if (current.kind === "thread" || current.kind === "task") {
-    const nextLatest = cleanInboxQuotePreviewField(current.latestActivityPreview, searchQuery);
-    // A task conversation's parentMessagePreview is the task title, not a chat message.
-    const nextParent = current.kind === "thread"
-      ? cleanInboxQuotePreviewField(current.parentMessagePreview, searchQuery)
-      : current.parentMessagePreview;
-    if (nextLatest === current.latestActivityPreview && nextParent === current.parentMessagePreview) return item;
-    return { ...current, latestActivityPreview: nextLatest, parentMessagePreview: nextParent } as T;
-  }
-  const next = cleanInboxQuotePreviewField(current.lastMessagePreview, searchQuery);
-  return next === current.lastMessagePreview ? item : ({ ...current, lastMessagePreview: next } as T);
+/**
+ * `loungeAgent` (ChannelLoungeAgent, #triage:#789) on each Activity row and
+ * page group whose group channel is an Agent Lounge, so a lounge shows by its
+ * agent, never its slug. One resolveLoungeRefs query for the rows and groups
+ * together (none without a channel). Applied where rows leave the server, after
+ * any cache: GET /channels/inbox (a page and an ?ids= answer), its Done and
+ * Unfollowed history pages (GET /channels/inbox/done, /inbox/unfollowed) and
+ * the sync inbox_row upsert (readInboxRowsForSync), so none replaces a named
+ * row with an unnamed one.
+ */
+export async function withInboxLoungeAgents<Item extends ActivityInboxItem>(
+  items: readonly Item[],
+  groups: readonly channelService.InboxGroupCount[] = [],
+): Promise<{ items: Item[]; groups: channelService.InboxGroupCount[] }> {
+  const groupOf = (item: Item) => isConversationInboxItem(item) ? inboxRowGroupChannelId(item) : null;
+  const lounges = await resolveLoungeRefs([
+    ...items.map(groupOf).filter((id): id is string => id !== null),
+    ...groups.filter((group) => group.channelType !== "dm").map((group) => group.channelId),
+  ]);
+  const loungeOf = (channelId: string | null) => {
+    const loungeAgent = channelId === null ? undefined : lounges.get(channelId);
+    return loungeAgent ? { loungeAgent } : {};
+  };
+  return {
+    items: items.map((item) => ({ ...item, ...loungeOf(groupOf(item)) })),
+    groups: groups.map((group) => ({ ...group, ...loungeOf(group.channelType === "dm" ? null : group.channelId) })),
+  };
 }
 
-/** RFC 077's facts on each conversation row's latest message, plus human-safe Quote Reply previews; object rows as they are, in place. */
-async function withLatestMessageFactsOnConversations(items: readonly ActivityInboxItem[], searchQuery?: string) {
-  const withFacts = await messageService.withLatestMessageFacts(items.filter(isConversationInboxItem));
+/** Resolve before preview truncation. Cached Activity rows may have lost the msg= line. */
+export async function withLatestMessageFactsOnConversations(
+  items: readonly ActivityInboxItem[], viewer: ResolveInlineQuotesViewer,
+) {
+  const conversations = items.filter(isConversationInboxItem);
+  const ids = new Set<string>();
+  for (const item of conversations) {
+    if (item.kind === "thread" || item.kind === "task") {
+      ids.add(item.latestActivityMessageId);
+      if (item.kind === "thread") ids.add(item.parentMessageId);
+    } else ids.add(item.lastMessageId);
+  }
+  const messageIds = [...ids].filter(id => id && ANY_UUID_RE.test(id));
+  const rows = messageIds.length ? await getDb().select({
+    id: quoteMessages.id, channelId: quoteMessages.channelId, content: quoteMessages.content,
+    deletedAt: quoteMessages.deletedAt, createdAt: quoteMessages.createdAt,
+    bodyRevision: sql<string>`COALESCE(${messageMutationStates.bodyRevision}, 1)::text`,
+  }).from(quoteMessages)
+    .leftJoin(messageMutationStates, eq(messageMutationStates.messageId, quoteMessages.id))
+    .where(inArray(quoteMessages.id, messageIds)) : [];
+  const hidden = viewer.userId ? await personallyHiddenIds(viewer.userId, messageIds) : new Set<string>();
+  const latestId = (row: channelService.InboxItem) => channelService.isSubConversationInboxItem(row) ? row.latestActivityMessageId : row.lastMessageId;
+  const missing = conversations.filter(row => hidden.has(latestId(row)) && !(row.kind === "thread" && row.parentMessageId === latestId(row)));
+  type Fallback = { bodyRevision: string; anchor: string; id: string; channelId: string; content: string; createdAt: Date; deletedAt: null; senderType: string; senderId: string };
+  let fallbacks: Fallback[] = [];
+  if (missing.length && viewer.userId) {
+    const fullRule = await peopleActivityRowsEnabled(viewer.serverId);
+    const storage = sql`anchor.channel_id`;
+    const result = await getDb().execute(sql`
+      SELECT anchor.id AS anchor, candidate.* FROM
+        (VALUES ${sql.join(missing.map(row => sql`(${latestId(row)}::uuid, ${row.kind}::text)`), sql`, `)}) scope(id, kind)
+      JOIN messages anchor ON anchor.id = scope.id
+      CROSS JOIN LATERAL (
+        SELECT m.id, m.channel_id AS "channelId", m.content, m.created_at AS "createdAt",
+               m.deleted_at AS "deletedAt", m.sender_type AS "senderType", m.sender_id AS "senderId",
+               COALESCE(mutation.body_revision, 1)::text AS "bodyRevision"
+        FROM messages m
+        LEFT JOIN message_mutation_states mutation ON mutation.message_id = m.id
+        WHERE m.channel_id = anchor.channel_id AND m.seq < anchor.seq
+          AND m.deleted_at IS NULL AND ${visibleAfterPersonalHides(viewer.userId, sql`m.id`)}
+          AND ${messageVisibleToPeopleSql(sql`m.system_subtype`)}
+          AND ${viewer.historyCutoff ? sql`m.created_at > ${viewer.historyCutoff}` : sql`true`}
+          AND CASE scope.kind
+            WHEN 'task' THEN ${taskRowPeopleActivityMessageSql(sql`m`, viewer.userId, storage)}
+            WHEN 'thread' THEN ${peopleRowMovingMessageSql(sql`m`, viewer.userId, fullRule)}
+            ELSE ${chatRowPeopleMovingMessageSql(sql`m`, viewer.userId, storage, fullRule)} END
+        ORDER BY m.seq DESC LIMIT 1
+      ) candidate`);
+    fallbacks = result.rows as Fallback[];
+    rows.push(...fallbacks);
+  }
+  const fallbackByAnchor = new Map(fallbacks.map(row => [row.anchor, row]));
+  const sourceById = new Map(rows.map(row => [row.id, row]));
+  const quotes = rows.filter(row => hasSameConversationQuoteRef(row.content));
+  const projected = await attachResolvedInlineQuotesForViewer(quotes, viewer);
+  const byId = new Map(projected.map(row => [row.id, row]));
+  const preview = (id: string, cached: string, limit: number, emptyBodyPreview = "") => {
+    const source = sourceById.get(id);
+    if (hidden.has(id)) return { text: "" };
+    if (!source) return { text: cached.trimStart().startsWith(">") ? "" : cached };
+    const { bodyRevision } = source;
+    // Keep an intentionally withheld preview empty. A task title with no
+    // message id never reaches the body-backed projection.
+    if (!cached && source.content) return { text: "" };
+    if (source.deletedAt) return { text: "", bodyRevision };
+    const behind = viewer.historyCutoff && source.createdAt <= viewer.historyCutoff;
+    const quote = byId.get(id);
+    if (quote) return { text: extractQuoteReplyPreviewText(quote.content).slice(0, behind ? 40 : 140), bodyRevision };
+    // A materialized inbox preview may lag an edit. Return the body and its
+    // revision from the same primary snapshot, keeping the existing text
+    // when it is already a matching projection.
+    if (behind) return { text: historyLimitedPreview(source.content) ?? "", bodyRevision };
+    if (!source.content) return { text: cached ? emptyBodyPreview : "", bodyRevision };
+    if (source.content === cached || (cached.length === limit && source.content.startsWith(cached))) {
+      return { text: cached, bodyRevision };
+    }
+    const text = source.content.length > limit ? source.content.slice(0, limit) + "…" : source.content;
+    return { text, bodyRevision };
+  };
+  const replaced = conversations.map(row => {
+    const id = latestId(row);
+    const hiddenLatest = hidden.has(id);
+    const hiddenRoot = row.kind === "thread" && hidden.has(row.parentMessageId);
+    const fallback = fallbackByAnchor.get(id);
+    const cached = channelService.isSubConversationInboxItem(row) ? row.latestActivityPreview : row.lastMessagePreview;
+    const parent = row.kind === "thread" ? preview(row.parentMessageId, row.parentMessagePreview, 100) : undefined;
+    // An attachment-only thread reply borrows the viewer-visible parent text.
+    const latest = fallback ? preview(fallback.id, fallback.content.slice(0, 140), 140) : preview(id, cached, 140, parent?.text);
+    const indicators = {
+      ...(hiddenRoot ? { hiddenForMe: true } : {}),
+      ...(hiddenLatest && !fallback ? { latestHiddenForMe: true } : {}),
+    };
+    if (channelService.isSubConversationInboxItem(row)) return {
+      ...row, ...indicators,
+      latestActivityMessageId: fallback?.id ?? id,
+      latestActivityBodyRevision: latest.bodyRevision,
+      ...(parent && { parentMessageBodyRevision: parent.bodyRevision }),
+      latestActivityPreview: latest.text,
+      ...(hiddenLatest && { latestActivitySenderType: fallback?.senderType ?? "", latestActivitySenderId: fallback?.senderId ?? "", latestActivitySenderName: null }),
+      parentMessagePreview: parent?.text ?? row.parentMessagePreview,
+    };
+    return {
+      ...row, ...indicators, lastMessageId: fallback?.id ?? id,
+      lastMessageBodyRevision: latest.bodyRevision,
+      lastMessagePreview: latest.text,
+      ...(hiddenLatest && { lastMessageSenderType: fallback?.senderType ?? "", lastMessageSenderId: fallback?.senderId ?? "", lastMessageSenderName: null }),
+    };
+  });
+  const enriched = await messageService.withLatestMessageFacts(replaced);
   let next = 0;
-  return items.map((item) => (isConversationInboxItem(item)
-    ? cleanQuoteReplyPreviewsOnInboxItem(withFacts[next++]!, searchQuery)
-    : item));
+  return items.map(item => {
+    if (!isConversationInboxItem(item)) return item;
+    const row = enriched[next++]!;
+    return row.latestHiddenForMe ? { ...row, latestDelegatedBy: null, senderAvatarUrl: null, latestRetracted: false } : row;
+  });
 }
 
 /**
@@ -916,13 +1111,19 @@ async function withLatestMessageFactsOnConversations(items: readonly ActivityInb
 export async function readInboxRowsForSync(
   reader: { userId: string; serverId: ServerId; sessionFamilyId: string | null },
   ids: readonly string[],
-  /** Also these rows' Done watermarks and mutes as the read model holds them (the log arm's own changes). */
-  options: { sourceStateIds?: readonly string[] } = {},
-): Promise<{ items: channelService.InboxItem[]; backend?: channelService.InboxItemsResult["backend"]; targetLatestSeqs?: ReadonlyMap<string, string>; sourceStates?: channelService.InboxSourceStates }> {
+  /**
+   * sourceStateIds: also these rows' Done watermarks and mutes as the read
+   * model holds them (the log arm's own changes). readModelHeartbeat: also the
+   * read model's heartbeat from the rows' statement (v2's log arm).
+   * historyCutoff: the viewer's, read by the caller with its plan (null: no
+   * window); undefined reads the plan here.
+   */
+  options: { sourceStateIds?: readonly string[]; readModelHeartbeat?: boolean; historyCutoff?: Date | null } = {},
+): Promise<{ items: channelService.InboxItem[]; backend?: channelService.InboxItemsResult["backend"]; targetLatestSeqs?: ReadonlyMap<string, string>; sourceStates?: channelService.InboxSourceStates; readModelHeartbeat?: channelService.InboxItemsResult["readModelHeartbeat"] }> {
   const rowIds = [...new Set(ids.map((id) => id.toLowerCase()))];
   if (rowIds.length === 0) return { items: [] };
   if (rowIds.length > INBOX_ROW_IDS_MAX) throw new Error(`readInboxRowsForSync takes at most ${INBOX_ROW_IDS_MAX} ids`);
-  const historyCutoff = getHistoryCutoff(await getServerPlan(reader.serverId));
+  const historyCutoff = options.historyCutoff === undefined ? getHistoryCutoff(await getServerPlan(reader.serverId)) : options.historyCutoff ?? undefined;
   const loaded = await getActivityInboxItems(reader, {
     filter: "all",
     limit: rowIds.length,
@@ -930,18 +1131,21 @@ export async function readInboxRowsForSync(
     rowIds,
     rowsOnly: true,
     ...(options.sourceStateIds && options.sourceStateIds.length > 0 ? { sourceStateIds: options.sourceStateIds } : {}),
+    ...(options.readModelHeartbeat ? { readModelHeartbeat: true } : {}),
     sort: "desc",
     historyCutoff,
     includeUnfollowedThreads: true,
     traceQuery: createTraceDbQueryTracer("sync.inbox_rows.loaded"),
   });
   const filtered = await filterGuestInboxResult(loaded, reader.userId, reader.serverId);
-  const items = (await withLatestMessageFactsOnConversations(filtered.items)).flatMap((item): channelService.InboxItem[] => (item.kind === "object" ? [] : [item]));
+  const { items: named } = await withInboxLoungeAgents(await withLatestMessageFactsOnConversations(filtered.items, { ...reader, historyCutoff }));
+  const items = named.flatMap((item): channelService.InboxItem[] => (item.kind === "object" ? [] : [item]));
   return {
     items,
     ...(loaded.backend ? { backend: loaded.backend } : {}),
     ...(loaded.targetLatestSeqs ? { targetLatestSeqs: loaded.targetLatestSeqs } : {}),
     ...(loaded.sourceStates ? { sourceStates: loaded.sourceStates } : {}),
+    ...(loaded.readModelHeartbeat !== undefined ? { readModelHeartbeat: loaded.readModelHeartbeat } : {}),
   };
 }
 
@@ -1049,6 +1253,21 @@ type AppInboxScope = { app: string; kinds: readonly string[] };
  * Activity `scope` query param: "dms", "pinned", "saved", "tasks", or the id of a registered app with object
  * kinds (that app's rows only; derived from the registry, core names no app); anything else is ignored (unscoped).
  */
+/**
+ * The first window's `syncCursor` (SyncInboxSnapshotCursor): the answer's own
+ * (its heartbeat's) or, with a client's `since`, the older of the two part by
+ * part. null (no own cursor, or a `since` this server did not issue) comes
+ * with `retryAfterMs`: never the own cursor alone for a `since` it cannot read.
+ */
+function snapshotSyncCursor(own: SyncChangesCursor | null, rawSince: unknown): SyncInboxSnapshotCursor {
+  const ownParsed = own === null ? null : parseSyncChangesCursor(own);
+  const since = rawSince === undefined ? null : parseSyncChangesCursor(rawSince);
+  const cursor = ownParsed === null || (rawSince !== undefined && since === null)
+    ? null
+    : since ? olderSnapshotCursor(ownParsed, since) : own;
+  return cursor === null ? { syncCursor: null, retryAfterMs: READ_MODEL_SNAPSHOT_RETRY_MS } : { syncCursor: cursor };
+}
+
 function parseInboxScopeParam(raw: unknown): "dms" | "pinned" | "saved" | "tasks" | AppInboxScope | undefined {
   if (raw === "dms" || raw === "pinned" || raw === "saved" || raw === "tasks") return raw;
   const app = typeof raw === "string" ? firstPartyApp(raw) : undefined;
@@ -1163,10 +1382,13 @@ channelRouter.get("/", async (req, res) => {
 channelRouter.get("/dm", async (req, res) => {
   try {
     addTraceEvent("dm_channels.list.started");
+    // `?include=lounges` reads the person's lounge follows and unread once for both lists.
+    const loungeMemo: channelService.DmLoungeRequestMemo | undefined = req.query.include === "lounges" ? {} : undefined;
     const list = await tracePhase(
       async () => {
         return channelService.listDMChannels(req.serverId!, req.userId!, {
           traceQuery: createTraceDbQueryTracer("dm_channels.loaded"),
+          loungeMemo,
         });
       },
       (durationMs, result) => ({
@@ -1189,7 +1411,7 @@ channelRouter.get("/dm", async (req, res) => {
     // (an agent DM row carries its own `lounge`). Without it, unchanged.
     if (req.query.include === "lounges") {
       const dmAgentIds = list.filter((dm) => dm.peerType === "agent").map((dm) => dm.peerId);
-      res.json({ dms, lounges: await channelService.listListedLoungesWithoutDm(req.serverId!, req.userId!, dmAgentIds) });
+      res.json({ dms, lounges: await channelService.listListedLoungesWithoutDm(req.serverId!, req.userId!, dmAgentIds, undefined, { memo: loungeMemo }) });
       return;
     }
     res.json(dms);
@@ -1288,7 +1510,7 @@ channelRouter.post("/", async (req, res) => {
       const agent = await agentService.getAgent(agentId);
       // Only its owner finds a personal assistant; for anyone else it is
       // answered exactly as an id that names no agent here.
-      if (!agent || agent.serverId !== req.serverId || isOthersAssistant(agent, req.userId!)) {
+      if (!agent || agent.serverId !== req.serverId || isRemovedAssistant(agent)) {
         refuse(res, 400, { code: "agent_not_in_server", error: "Agent not found in this server" });
         return;
       }
@@ -1517,7 +1739,8 @@ channelRouter.get("/unread", async (req, res) => {
   try {
     addTraceEvent("unread_counts.load.started");
     const wantsSummary = req.query.summary === "1";
-    const { value: body, stale, staleReason, traceAttrs: staleTraceAttrs } = await readWithStaleOnOverload({
+    const { value: body, stale, staleReason, staleAgeSeconds, traceAttrs: staleTraceAttrs } = await readWithStaleOnOverload({
+      clientMaxAge: req.get("X-Raft-Stale-Max-Age"),
       surface: wantsSummary ? "channels_unread_summary" : "channels_unread",
       userId: req.userId!,
       scope: req.serverId!,
@@ -1557,17 +1780,37 @@ channelRouter.get("/unread", async (req, res) => {
           : loaded;
       },
     });
-    const channelsLoaded = wantsSummary ? (body as { channels: Record<string, unknown> }).channels : body;
+    const counts = wantsSummary ? (body as { channels: Record<string, channelService.ChannelUnreadSummaryEntry> }).channels : body;
+    let response: unknown = body;
+    let channelsLoaded = counts;
+    if (stale) {
+      const entries = Object.entries(counts);
+      const parentId = (value: unknown) => wantsSummary ? (value as channelService.ChannelUnreadSummaryEntry).parentChannelId : undefined;
+      const parents = entries.flatMap(([, value]) => parentId(value) ?? []);
+      const visible = await channelService.filterUserAccessibleChannelIds([...Object.keys(counts), ...parents], req.userId!, req.serverId!);
+      channelsLoaded = Object.fromEntries(entries.filter(([id, value]) => {
+        const parent = parentId(value);
+        return visible.has(id) && (!parent || visible.has(parent));
+      }));
+      response = wantsSummary ? {
+        channels: channelsLoaded,
+        threadUnread: channelService.summarizeThreadUnreadByParent(channelsLoaded as Record<string, channelService.ChannelUnreadSummaryEntry>),
+        stale: true,
+      } : channelsLoaded;
+    }
     addTraceEvent("response.ready", {
       unread_channels_count: Object.keys(channelsLoaded).length,
       response_summary: wantsSummary,
       stale_served: stale,
       ...staleTraceAttrs,
     });
-    if (stale) res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+    if (stale) {
+      res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+      if (staleAgeSeconds !== undefined) res.setHeader(STALE_AGE_HEADER, staleAgeSeconds);
+    }
     // The bare count map is keyed by channel id, so it cannot carry a body
     // flag; the header marks it. The summary also says so in the body.
-    res.json(stale && wantsSummary ? { ...(body as object), stale: true } : body);
+    res.json(response);
   } catch (err) {
     if (respondToRisingWaveUnavailable(err, res)) return;
     res.status(500).json({ error: "Failed to get unread counts" });
@@ -1645,8 +1888,14 @@ channelRouter.get("/inbox", async (req, res) => {
       res.json(EMPTY_SCOPED_INBOX_RESULT);
       return;
     }
+    // inbox_row.v2 (#raft-architecture:#67 §1, #70): the first window of All
+    // (offset 0, no search, channel, scope or ids) carries `syncCursor`, the
+    // read model's heartbeat read in the statement of its rows and totals: the
+    // cursor is never newer than the content. Built in the load, so a
+    // remembered answer keeps the cursor recorded with it.
+    const snapshotWindow = offset === 0 && !q && !rowIds && channelIdParam === undefined && filter === "all" && scopeParam === undefined;
     // Only the first page without a search: the view a fresh load opens on.
-    const load = async () => {
+    const load = async (): Promise<ActivityInboxResult & { syncCursor?: SyncChangesCursor | null }> => {
       const plan = await tracePhase(
         () => getServerPlan(req.serverId!),
         (durationMs, result) => ({
@@ -1686,6 +1935,7 @@ channelRouter.get("/inbox", async (req, res) => {
             sort,
             historyCutoff,
             includeUnfollowedThreads: filter === "all",
+            ...(snapshotWindow ? { readModelHeartbeat: true } : {}),
             traceQuery: createTraceDbQueryTracer("inbox.loaded"),
             });
         },
@@ -1711,14 +1961,22 @@ channelRouter.get("/inbox", async (req, res) => {
           },
         }),
       );
-      const filtered = await filterGuestInboxResult(loadedResult, req.userId!, req.serverId!);
-      // RFC 077: the "sent by an assistant for its owner" label on each row's latest message.
-      return { ...filtered, items: await withLatestMessageFactsOnConversations(filtered.items, q) };
+      const { readModelHeartbeat, ...filtered } = await filterGuestInboxResult(loadedResult, req.userId!, req.serverId!);
+      if (!snapshotWindow) return filtered;
+      // None (a Postgres-served read, no heartbeat yet, or one past
+      // READ_MODEL_HEARTBEAT_MAX_AGE_MS): null, the client reads again.
+      const fresh = freshHeartbeat(readModelHeartbeat, new Date());
+      addTraceEvent("inbox.sync_cursor", {
+        outcome: fresh ? "heartbeat" : readModelHeartbeat ? "stale" : "none",
+        ...(readModelHeartbeat ? { heartbeat_age_ms: Date.now() - readModelHeartbeat.createdAt.getTime() } : {}),
+      });
+      return { ...filtered, syncCursor: fresh ? heartbeatCursor(fresh) : null };
     };
     // An ids read is never served from the first-page cache: it must be fresh.
     // Uncached, a RisingWave overload still answers the standard 503 (catch below).
-    const { value: result, stale, staleReason, traceAttrs: staleTraceAttrs } = offset === 0 && !q && !rowIds
+    const { value: snapshot, stale, staleReason, staleAgeSeconds, traceAttrs: staleTraceAttrs } = offset === 0 && !q && !rowIds
       ? await readWithStaleOnOverload({
+        clientMaxAge: req.get("X-Raft-Stale-Max-Age"),
         surface: "inbox_first_page",
         userId: req.userId!,
         scope: [
@@ -1734,10 +1992,21 @@ channelRouter.get("/inbox", async (req, res) => {
         load,
         softTimeoutMs: resolveSoftTimeoutMs(),
       })
-      : { value: await load(), stale: false, staleReason: undefined, traceAttrs: {} };
-    if (stale) res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+      : { value: await load(), stale: false, staleReason: undefined, staleAgeSeconds: undefined, traceAttrs: {} };
+    const result = stale ? await filterRememberedInbox(snapshot, req.userId!, req.serverId!) : snapshot;
+    if (stale) {
+      res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+      if (staleAgeSeconds !== undefined) res.setHeader(STALE_AGE_HEADER, staleAgeSeconds);
+    }
     // Which source served the rows (risingwave / postgres), for the web's drift check; not in the body.
     const { backend, ...answer } = result;
+    // After the first-page cache: a lounge's agent names are read fresh with every answer.
+    Object.assign(answer, await withInboxLoungeAgents(
+      await withLatestMessageFactsOnConversations(answer.items, {
+        userId: req.userId!, serverId: req.serverId!, historyCutoff: getHistoryCutoff(await getServerPlan(req.serverId!)),
+      }),
+      answer.groups,
+    ));
     if (backend) res.setHeader(INBOX_BACKEND_HEADER, backend);
     addTraceEvent("response.ready", {
       filter,
@@ -1755,7 +2024,12 @@ channelRouter.get("/inbox", async (req, res) => {
       res.json({ items: answer.items });
       return;
     }
-    res.json(stale ? { ...answer, stale: true } : answer);
+    const { syncCursor: ownCursor, ...body } = answer;
+    res.json({
+      ...body,
+      ...(snapshotWindow ? snapshotSyncCursor(ownCursor ?? null, req.query.since) : {}),
+      ...(stale ? { stale: true } : {}),
+    });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get inbox",
@@ -1791,7 +2065,8 @@ channelRouter.get("/inbox/done", async (req, res) => {
       traceQuery: createTraceDbQueryTracer("done_inbox.loaded"),
     });
     const history = await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!);
-    res.json({ ...history, items: history.items.map((item) => cleanQuoteReplyPreviewsOnInboxItem(item, q)) });
+    const { items } = await withInboxLoungeAgents(await withLatestMessageFactsOnConversations(history.items, { userId: req.userId!, serverId: req.serverId!, historyCutoff: getHistoryCutoff(plan) }));
+    res.json({ ...history, items });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get Done history",
@@ -1836,7 +2111,8 @@ channelRouter.get("/inbox/unfollowed", async (req, res) => {
       traceQuery: createTraceDbQueryTracer("unfollowed_inbox.loaded"),
     });
     const history = await filterGuestHistoryResult(loadedResult, req.userId!, req.serverId!);
-    res.json({ ...history, items: history.items.map((item) => cleanQuoteReplyPreviewsOnInboxItem(item, q)) });
+    const { items } = await withInboxLoungeAgents(await withLatestMessageFactsOnConversations(history.items, { userId: req.userId!, serverId: req.serverId!, historyCutoff: getHistoryCutoff(plan) }));
+    res.json({ ...history, items });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to get unfollowed Activity history",
@@ -2000,6 +2276,7 @@ channelRouter.post("/inbox/read-all", noteInboxWriteBeforeReply, async (req, res
     );
     samplePool("post_mutation");
     emitReadStateUpdatedBulk(req, result.scopes);
+    setReadSeqHeader(res, result.readSeq);
     // Object rows too (a no-op while no object app is on for the server); their apps move their read positions.
     const objectsMarked = await markAllObjectActivityRead({ userId: req.userId!, serverId: req.serverId!, sessionFamilyId: req.sessionFamilyId ?? null });
     if (objectsMarked > 0) announceActivityChanged(req.serverId!, [req.userId!], { cause: "read_all", requestId: parseActivityClientRequestId(req.get(ACTIVITY_CLIENT_REQUEST_ID_HEADER)) });
@@ -2101,22 +2378,36 @@ channelRouter.get("/threads/followed", async (req, res) => {
       };
     };
     // Only first pages are remembered for the stale fallback (like the Inbox).
-    const { value: loaded, stale, staleReason, traceAttrs: staleTraceAttrs } = cursor === null
+    const { value: loaded, stale, staleReason, staleAgeSeconds, traceAttrs: staleTraceAttrs } = cursor === null
       ? await readWithStaleOnOverload({
+        clientMaxAge: req.get("X-Raft-Stale-Max-Age"),
         surface: "followed_threads",
         userId: req.userId!,
         scope: [req.serverId!, unreadOnly ? "unread" : "all", limit ?? "full"].join(":"),
         load,
       })
-      : { value: await load(), stale: false, staleReason: undefined, traceAttrs: {} };
-    const { threads, next } = loaded;
+      : { value: await load(), stale: false, staleReason: undefined, staleAgeSeconds: undefined, traceAttrs: {} };
+    const allowed = stale ? await channelService.filterUserAccessibleChannelIds(
+      loaded.threads.flatMap(row => [row.threadChannelId, row.parentChannelId]), req.userId!, req.serverId!,
+    ) : null;
+    const visibleThreads = allowed ? loaded.threads.filter(row => allowed.has(row.threadChannelId) && allowed.has(row.parentChannelId)) : loaded.threads;
+    const hidden = stale ? await personallyHiddenIds(req.userId!, visibleThreads.flatMap(row =>
+      [row.parentMessageId, row.latestActivityMessageId].filter((id): id is string => !!id && ANY_UUID_RE.test(id)))) : new Set<string>();
+    const threads = visibleThreads.map(row => ({ ...row,
+      ...(row.parentMessageId && hidden.has(row.parentMessageId) ? { hiddenForMe: true, parentMessagePreview: "" } : {}),
+      ...(row.latestActivityMessageId && hidden.has(row.latestActivityMessageId) ? { latestActivityPreview: "" } : {}),
+    }));
+    const next = visibleThreads.length === loaded.threads.length ? loaded.next : null;
     addTraceEvent("response.ready", {
       followed_threads_count: threads.length,
       unread_threads_count: threads.filter((thread) => thread.unreadCount > 0).length,
       stale_served: stale,
       ...staleTraceAttrs,
     });
-    if (stale) res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+    if (stale) {
+      res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+      if (staleAgeSeconds !== undefined) res.setHeader(STALE_AGE_HEADER, staleAgeSeconds);
+    }
     const body = limit === undefined ? { threads } : { threads, next };
     res.json(stale ? { ...body, stale: true } : body);
   } catch (err) {
@@ -3386,7 +3677,7 @@ channelRouter.get("/:id/files", async (req, res) => {
           sizeBytes: file.sizeBytes,
           width: file.width,
           height: file.height,
-          thumbnailUrl: getThumbnailUrl(file.thumbnailKey),
+          thumbnailUrl: resolveAttachmentThumbnailUrl(file.thumbnailKey),
           createdAt: file.createdAt,
           uploader: {
             type: file.uploaderType,
@@ -4359,7 +4650,8 @@ channelRouter.post("/:id/connect-new-server", async (req, res) => {
     if (cause instanceof jointMemberConnectService.MemberConnectRefusal) {
       refuse(res, cause.status, { code: cause.code, error: cause.message });
     } else if (cause instanceof ServerCreateInputError) {
-      res.status(cause.status).json({ error: cause.message });
+      if (cause.code) refuse(res, cause.status, { code: cause.code, error: cause.message });
+      else res.status(cause.status).json({ error: cause.message });
     } else if (cause instanceof externalInviteService.ExternalInviteError) {
       // Only the connect, after the server exists, meets these: answered as connect-my-servers does, naming the server.
       setRequestTraceErrorCode(res, cause.code === "not_found" ? HUMAN_CHANNEL_NOT_FOUND_REFUSAL.code : cause.code);
@@ -4732,12 +5024,53 @@ channelRouter.get("/:id/agents", async (req, res) => {
   }
 });
 
+// Active failed-turn notices for a channel, DM, task conversation, or thread (#proj-runtime:#139).
+channelRouter.get("/:id/failed-turns", async (req, res) => {
+  try {
+    const viewer = { type: "user" as const, id: req.userId!, serverId: asServerId(req.serverId!) };
+    const channel = await channelService.getChannel(req.params.id);
+    // Unified visibility entry (visibilityService canView on the conversation); one 404 for missing and not visible.
+    const [visible] = channel && channel.serverId === req.serverId
+      ? await canView(viewer, [{ kind: "conversation", channelId: channel.id }])
+      : [false];
+    if (!channel || !visible) {
+      refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
+      return;
+    }
+    const rawParent = req.query.parentMessageId;
+    let parentMessageId: string | null = null;
+    if (typeof rawParent === "string" && rawParent.trim().length > 0) {
+      if (!isFailedTurnUuid(rawParent.trim())) {
+        refuse(res, 400, { code: "invalid_parent_message_id", error: "Invalid parentMessageId" });
+        return;
+      }
+      parentMessageId = rawParent.trim();
+    }
+    const viewerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    const failedTurns = await listActiveFailedTurnsForConversation({
+      viewerChannelId: channel.id,
+      parentMessageId,
+      viewerServerId: req.serverId!,
+      viewerUserId: req.userId!,
+      viewerRole: viewerRole ?? null,
+      ...(typeof agentOrchestrator?.isMachineConnectedWithoutFailedTurnNotice === "function"
+        ? { isConnectedComputerWithoutCapability: (machineId) => agentOrchestrator.isMachineConnectedWithoutFailedTurnNotice(machineId) }
+        : {}),
+    });
+    res.json({ failedTurns });
+  } catch (err) {
+    console.error("[Channels] Failed to get failed turns:", serializeErrorForLog(err));
+    res.status(500).json({ error: "Failed to get failed turns" });
+  }
+});
+
 // Stop all agents in channel (emergency stop)
 channelRouter.post("/:id/stop-all-agents", async (req, res) => {
   try {
     // Stopping agents is a server owner/admin's call (cindyz, 2026-10-29); a
     // member's stop-all reaches only the agents that member may stop alone
-    // (ones they created, their own assistant).
+    // (ones they created).
     if (!await actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, "controlAgentRuntime")) {
       refuse(res, 403, { code: "channel_agents_stop_forbidden", error: "The `controlAgentRuntime` capability is required to stop all agents in a channel" });
       return;
@@ -4753,39 +5086,19 @@ channelRouter.post("/:id/stop-all-agents", async (req, res) => {
     }
     const agents = await channelService.getChannelAgents(req.params.id);
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    // A personal assistant is decided on its own: only its owner, or a server
-    // owner/admin (who then notifies the owner), may stop it.
     const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    const assistants = await assistantsAmong(agents.map((agent) => agent.id));
     const creators = actorRoleHasServerCapability(callerRole, "stopAgents")
       ? null
       : new Map((await agentService.getAgentsByIds(agents.map((agent) => agent.id))).map((row) => [row.id, row]));
     const results: { agentId: string; ok: boolean; reason?: string; error?: string }[] = [];
     await Promise.allSettled(
       agents.map(async (agent) => {
-        const assistant = assistants.get(agent.id);
-        if (assistant && decideAgentResourceAuthority(callerRole, req.userId!, assistant, "stopAgents", { stop: true }) !== "allowed") {
-          results.push({ agentId: agent.id, ok: false, reason: "assistant_owner_only" });
-          return;
-        }
         const row = creators?.get(agent.id);
-        if (!assistant && creators && !(row?.creatorType === "user" && row.creatorId === req.userId)) {
+        if (creators && !(row?.creatorType === "user" && row.creatorId === req.userId)) {
           results.push({ agentId: agent.id, ok: false, reason: "forbidden" });
           return;
         }
         try {
-          if (assistant) {
-            // The assistant Stop path: an admin pauses it and its owner is told.
-            const stopped = await stopAssistant({
-              io: req.app.get("io") as SocketServer | undefined,
-              orchestrator: agentOrchestrator,
-              serverId: req.serverId!,
-              agent: assistant,
-              actorUserId: req.userId!,
-            });
-            results.push(stopped.ok ? { agentId: agent.id, ok: true } : { agentId: agent.id, ok: false, reason: stopped.code });
-            return;
-          }
           // A person's Stop on the channel's agents: `owner_stop` (it also ends
           // the agent's `raft proc` jobs), as for a single agent's Stop.
           await agentOrchestrator.stopAgent(agent.id, "manual", { daemonReason: "owner_stop" });
@@ -4829,20 +5142,17 @@ channelRouter.post("/:id/resume-all-agents", async (req, res) => {
     // A retry names only the agents the last attempt missed, so the ones that
     // already got the guidance do not get it again. Ids outside this channel are ignored.
     const requested = agentIds ? new Set(agentIds as string[]) : null;
-    const agents = (await channelService.getChannelAgents(req.params.id))
+    const inChannel = (await channelService.getChannelAgents(req.params.id))
       .filter((agent) => !requested || requested.has(agent.id));
+    // A legacy personal assistant row (still in its owner's DM) is never
+    // started, and not counted, until P5 (#proj-assistant:#41 P5).
+    const assistantIds = new Set((await agentService.getAgentsByIds(inChannel.map((agent) => agent.id)))
+      .filter(isRemovedAssistant).map((row) => row.id));
+    const agents = inChannel.filter((agent) => !assistantIds.has(agent.id));
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    // Only its owner may start a personal assistant.
-    const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    const assistants = await assistantsAmong(agents.map((agent) => agent.id));
     const results: { agentId: string; ok: boolean; reason?: string; error?: string }[] = [];
     await Promise.allSettled(
       agents.map(async (agent) => {
-        const assistant = assistants.get(agent.id);
-        if (assistant && decideAgentResourceAuthority(callerRole, req.userId!, assistant, "controlAgentRuntime") !== "allowed") {
-          results.push({ agentId: agent.id, ok: false, reason: "assistant_owner_only" });
-          return;
-        }
         try {
           // RFC 071 §5: a person resumed the channel's agents: human starts (E3).
           const result = await agentOrchestrator.startAgent(agent.id, { resumePrompt: prompt, control: "human_start" });
@@ -4929,6 +5239,9 @@ export async function buildChannelMembersView(
   agentOrchestrator: AgentOrchestrator,
   only?: channelService.ChannelMemberFilter,
 ) {
+  // F5b: the composer's @ candidates come from this list: a Feishu pair's members are refreshed in the
+  // background (within the member sync's window; never awaited, never in a transaction).
+  if (!only) requestFeishuMemberRefresh(channel.id);
   const [rawMembers, externalMembers] = await Promise.all([
     channelService.getChannelMembers(channel.id, only),
     // GET /api/sync/changes rebuilds member rows only; it never reads these.
@@ -5112,6 +5425,15 @@ channelRouter.get("/:id/members", async (req, res) => {
 const THREAD_MEMBERSHIP_REFUSAL: RefusalInput = { code: "thread_membership", error: "Thread membership is managed via follow/unfollow" };
 const CHANNEL_MEMBER_ADD_FORBIDDEN_REFUSAL: RefusalInput = { code: "channel_member_add_forbidden", error: "You do not have permission to add channel members" };
 const USER_NOT_IN_SERVER_REFUSAL: RefusalInput = { code: "users_not_in_server", error: "User is not a member of this server" };
+/**
+ * A removal a request card runs (an owner dispatch) never deletes a private
+ * channel with its last member: RFC 085 §5 keeps deleting a channel never
+ * delegable, so the removal is refused in its own transaction (lastMember
+ * `refuse`), not only by the card's earlier checks (AppFather, Warden,
+ * #proj-apps:0d5e5781). The web's removal keeps its "Leave and Delete" path.
+ */
+const CARD_LAST_MEMBER_REFUSAL: RefusalInput = { code: "last_member_deletes_channel", error: "Removing them would leave this private channel empty, which would delete it, so nothing changed." };
+
 /** Removing a member (agent or human) the caller's channel capability doesn't reach, before or under the lock. */
 const CHANNEL_MEMBER_REMOVE_CAPABILITY_REQUIRED_REFUSAL: RefusalInput = { code: "channel_member_remove_capability_required", error: "Channel capability required" };
 
@@ -5180,7 +5502,7 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
     const agentById = new Map(agentRows.map((agent) => [agent.id, agent]));
     const targetAgents = batch.agentIds.map((agentId) => agentById.get(agentId) ?? null);
     const targetUsers = batch.userIds.map((userId) => memberUsers.get(userId) ?? null);
-    const invalidAgentIds = batch.agentIds.filter((_, index) => targetAgents[index]?.serverId !== req.serverId || isOthersAssistant(targetAgents[index], req.userId!));
+    const invalidAgentIds = batch.agentIds.filter((_, index) => targetAgents[index]?.serverId !== req.serverId || isRemovedAssistant(targetAgents[index]));
     if (invalidAgentIds.length > 0) {
       // refusal-ok: top-level invalidAgentIds names the rejected ids (channels.membersBatch.api.test.ts pins the body); refuse() writes no top-level fields
       res.status(400).json({
@@ -5308,8 +5630,6 @@ channelRouter.post("/:id/members/batch", async (req, res) => {
       refuse(res, 403, { code: channelService.GUEST_OTHER_CHANNEL_CODE, error: err.message });
     } else if (err instanceof Error && err.message === "Channel capability required") {
       refuse(res, 403, CHANNEL_MEMBER_ADD_FORBIDDEN_REFUSAL);
-    } else if (err instanceof Error && err.message === channelService.ASSISTANT_CHANNEL_FORBIDDEN_MESSAGE) {
-      refuse(res, 403, { code: channelService.ASSISTANT_CHANNEL_FORBIDDEN_CODE, error: err.message });
     } else if (err instanceof Error && err.message === "Human is not a member of this channel's server") {
       refuse(res, 400, { code: "users_not_in_server", error: "One or more users are not members of this server" });
     } else if (err instanceof Error && err.message === "Agent is not a member of this channel's server") {
@@ -5375,7 +5695,7 @@ channelRouter.post("/:id/members", async (req, res) => {
       const agent = await agentService.getAgent(agentId);
       // Only its owner finds a personal assistant; for anyone else it is
       // answered exactly as an id that names no agent here.
-      if (!agent || agent.serverId !== req.serverId || isOthersAssistant(agent, req.userId!)) {
+      if (!agent || agent.serverId !== req.serverId || isRemovedAssistant(agent)) {
         refuse(res, 400, { code: "agents_not_in_server", error: "Agent not found in this server" });
         return;
       }
@@ -5454,8 +5774,6 @@ channelRouter.post("/:id/members", async (req, res) => {
       refuse(res, 403, { code: channelService.GUEST_OTHER_CHANNEL_CODE, error: err.message });
     } else if (err instanceof Error && err.message === "Channel capability required") {
       refuse(res, 403, CHANNEL_MEMBER_ADD_FORBIDDEN_REFUSAL);
-    } else if (err instanceof Error && err.message === channelService.ASSISTANT_CHANNEL_FORBIDDEN_MESSAGE) {
-      refuse(res, 403, { code: channelService.ASSISTANT_CHANNEL_FORBIDDEN_CODE, error: err.message });
     } else {
       res.status(500).json({ error: "Failed to add member" });
     }
@@ -5570,6 +5888,12 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
       return;
     }
     assertAgentCanBeRemovedFromChannel(channel);
+    const lastMember = isOwnerDispatch(req) ? "refuse" : "delete";
+    // Before the removal notice below is posted: a card's removal that would empty the channel says nothing.
+    if (lastMember === "refuse" && channel.type === "private" && await channelService.isOnlyChannelMember(channel.id, { type: "agent", id: req.params.memberId })) {
+      refuse(res, 409, CARD_LAST_MEMBER_REFUSAL);
+      return;
+    }
     const agent = await agentService.getAgent(req.params.memberId);
     const targetChannel = await channelService.getJointAgentRemovalChannel(channel.id, req.params.memberId);
     const actorContext = await resolveChannelActorContext(req.serverId!, channel.id, "user", req.userId!);
@@ -5594,10 +5918,20 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
         actorId: req.userId!,
         capability: "removeChannelMembers",
         memberTargetType: "agent",
-      }, (tx, context) => channelService.removeAgent(req.params.id, req.params.memberId, tx, context));
+      }, (tx, context) => channelService.removeAgent(req.params.id, req.params.memberId, tx, context, lastMember));
     }
     // Worker observability: people there no longer wait on this agent (any channel; the purge below is for non-public ones).
     if (wasAgentMember && agent && targetChannel) (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.endWorkerWaitsBestEffort?.([req.params.memberId], { how: "agent_left", channelIds: [targetChannel.id] });
+    if (wasAgentMember && agent && targetChannel) {
+      void clearFailedTurnsForConversation({
+        agentId: req.params.memberId,
+        serverId: agent.serverId,
+        channelId: targetChannel.id,
+        parentMessageId: null,
+        includeThreads: true,
+        reason: "removed_from_channel",
+      }).catch(() => {});
+    }
     if (wasAgentMember && agent && targetChannel && channel.type !== "channel") {
       const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
       await agentOrchestrator.purgeAgentInboxForChannelTree(
@@ -5627,7 +5961,9 @@ channelRouter.delete("/:id/members/agent/:memberId", async (req, res) => {
   } catch (err: any) {
     const msg = err?.message || "";
     const allRefusal = allChannelMembershipRefusal(msg);
-    if (allRefusal) {
+    if (err instanceof channelService.LastPrivateMemberError) {
+      refuse(res, 409, CARD_LAST_MEMBER_REFUSAL);
+    } else if (allRefusal) {
       refuse(res, 403, allRefusal);
     } else if (msg === "Channel capability required") {
       refuse(res, 403, CHANNEL_MEMBER_REMOVE_CAPABILITY_REQUIRED_REFUSAL);
@@ -5696,7 +6032,7 @@ channelRouter.delete("/:id/members/user/:memberId", async (req, res) => {
         actorId: req.userId!,
         capability: "removeChannelMembers",
         humanSubjectIds: [req.params.memberId],
-      }, (tx, context) => channelService.removeHuman(removalChannel.id, req.params.memberId, context, tx));
+      }, (tx, context) => channelService.removeHuman(removalChannel.id, req.params.memberId, context, tx, isOwnerDispatch(req) ? "refuse" : "delete"));
       await channelService.finishChannelMemberRemoval(removal, req.params.memberId);
       stillInChannelThrough = removal.stillInChannelThrough;
     }
@@ -5718,7 +6054,9 @@ channelRouter.delete("/:id/members/user/:memberId", async (req, res) => {
   } catch (err: any) {
     const msg = err?.message || "";
     const allRefusal = allChannelMembershipRefusal(msg);
-    if (allRefusal) {
+    if (err instanceof channelService.LastPrivateMemberError) {
+      refuse(res, 409, CARD_LAST_MEMBER_REFUSAL);
+    } else if (allRefusal) {
       refuse(res, 403, allRefusal);
     } else if (msg === "Channel capability required") {
       refuse(res, 403, CHANNEL_MEMBER_REMOVE_CAPABILITY_REQUIRED_REFUSAL);
@@ -5769,7 +6107,8 @@ channelRouter.post("/:id/leave", async (req, res) => {
       refuse(res, 409, { code: "channel_archived", error: "This channel is archived" });
       return;
     }
-    await channelService.removeHuman(req.params.id, req.userId!, { self: true });
+    // From a card (an owner dispatch, channel:leave), never the leave that deletes an emptied private channel.
+    await channelService.removeHuman(req.params.id, req.userId!, { self: true }, undefined, isOwnerDispatch(req) ? "refuse" : "delete");
 
     const io = req.app.get("io");
     io?.to(`server:${req.serverId}`).emit("channel:members-updated", { channelId: req.params.id });
@@ -5778,7 +6117,9 @@ channelRouter.post("/:id/leave", async (req, res) => {
   } catch (err: any) {
     const msg = err?.message || "";
     const allRefusal = allChannelMembershipRefusal(msg);
-    if (allRefusal) {
+    if (err instanceof channelService.LastPrivateMemberError) {
+      refuse(res, 409, CARD_LAST_MEMBER_REFUSAL);
+    } else if (allRefusal) {
       refuse(res, 403, allRefusal);
     } else {
       res.status(500).json({ error: "Failed to leave channel" });
@@ -5814,6 +6155,7 @@ channelRouter.post("/:id/read", noteInboxWriteBeforeReply, async (req, res) => {
       maxReadSeq: state.maxReadSeq,
       changed: state.changed,
     });
+    setReadSeqHeader(res, channelService.readSeqOfScopes([state]));
     res.json({ ok: true, maxReadSeq: state.maxReadSeq, readStateVersion: state.readStateVersion });
   } catch (err) {
     if (sendCompatibilityReadPending(res, err)) return;
@@ -5875,7 +6217,9 @@ channelRouter.post("/:id/read-all", noteInboxWriteBeforeReply, async (req, res) 
 
     if (receiver.kind === "agent") {
       const rawAgent = await agentService.getAgent(receiver.id);
-      const agent = rawAgent && rawAgent.serverId === req.serverId ? rawAgent : null;
+      // A legacy personal assistant row answers as an id that names no agent
+      // (isRemovedAssistant), an admin's request included, until P5 (#proj-assistant:#41 P5).
+      const agent = rawAgent && rawAgent.serverId === req.serverId && !isRemovedAssistant(rawAgent) ? rawAgent : null;
       const decision = agent
         ? await canHumanOperateAgentReadState(req.serverId!, req.userId!, agent)
         : null;
@@ -5934,6 +6278,8 @@ channelRouter.post("/:id/read-all", noteInboxWriteBeforeReply, async (req, res) 
       // the socket instead. `emitScopeReadUpdated` is skipped for the same
       // reason and because a former member's read position is not something the
       // channel's remaining members' read-receipt UI should be told about.
+      // The person's own counter, nothing of the channel's present state.
+      setReadSeqHeader(res, channelService.readSeqOfScopes([state]));
       res.json(channelService.buildResidueOnlyReadAllReceipt(state));
       return;
     }
@@ -5947,6 +6293,8 @@ channelRouter.post("/:id/read-all", noteInboxWriteBeforeReply, async (req, res) 
       maxReadSeq: state.maxReadSeq,
       changed: state.changed,
     });
+    // An agent receiver's read is not the person's badge: no readSeq.
+    if (receiver.kind === "human") setReadSeqHeader(res, channelService.readSeqOfScopes([state]));
     res.json({ ok: true, seq: state.maxReadSeq, readStateVersion: state.readStateVersion });
   } catch (err) {
     if (sendCompatibilityReadPending(res, err)) return;
@@ -5981,6 +6329,7 @@ channelRouter.post("/:id/conversation-read-all", noteInboxWriteBeforeReply, asyn
     }
     const result = await channelService.markConversationReadLatest(req.serverId!, req.userId!, req.params.id);
     emitReadStateUpdatedBulk(req, result.scopes);
+    setReadSeqHeader(res, result.readSeq);
     res.json({
       ok: true,
       serverId: req.serverId!,

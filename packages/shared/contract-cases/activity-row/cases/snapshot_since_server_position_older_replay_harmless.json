@@ -1,0 +1,136 @@
+{
+  "formatVersion": 1,
+  "id": "snapshot_since_server_position_older_replay_harmless",
+  "rule": "sync_inbox_pull",
+  "title": "After an inboxReset the bootstrap sends the held cursor as since; when the server's position is older the server answers its own, and the replayed row changes are harmless",
+  "why": "The read model can lag the database by a second or two, so H can be older than the held cursor. Keeping the held cursor would skip the inbox changes between H and it that the snapshot does not hold. The server answers the older (H); the pull from it replays changes the client already applied: whole-row upserts merged by position (an older one ignored, an equal one replaces), so the rows stay as the snapshot showed them.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/channels.ts (GET /api/channels/inbox first window: snapshotSyncCursor, the older of since and the heartbeat's cursor; services/readModelHeartbeat.ts olderSnapshotCursor); pinned by packages/server/src/routes/channels.inbox.syncCursor.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c5",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c6",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [],
+      "inboxReset": {
+        "reason": "too_many"
+      }
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c4",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "105",
+          "unreadCount": 2
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102"
+        }
+      ]
+    },
+    {
+      "act": "pull",
+      "cursor": "c6",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "a",
+          "activityAt": "2026-12-01T10:03:00.000Z",
+          "position": "103",
+          "unreadCount": 1
+        },
+        {
+          "op": "upsert",
+          "id": "b",
+          "activityAt": "2026-12-01T10:02:00.000Z",
+          "position": "102"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c6",
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c6"
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "cursor": "c4",
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c6",
+      "rows": [
+        {
+          "id": "a",
+          "position": "105"
+        },
+        {
+          "id": "b",
+          "position": "102"
+        }
+      ],
+      "next": {
+        "request": "none",
+        "afterMs": 0
+      }
+    }
+  }
+}

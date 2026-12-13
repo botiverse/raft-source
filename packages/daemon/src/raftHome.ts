@@ -5,6 +5,43 @@ import { defaultRaftHomeDirname } from "@botiverse/raft-shared";
 
 export const SLOCK_HOME_ENV = "SLOCK_HOME";
 export const RAFT_HOME_ENV = "RAFT_HOME";
+export const OAR_FALLBACK_TEMP_DIR_ENV = "OAR_FALLBACK_TEMP_DIR";
+
+/**
+ * Fallback temp root under Raft home for OAR `privateTempDir` / `withPrivateTempDir`
+ * when `os.tmpdir()` and `/tmp` hit `EDQUOT`/`ENOSPC`/`EACCES`/`EROFS` (#raft-feature-flag:#82,
+ * OAR #1332). OAR only creates or touches this directory on fallback and sweeps it too.
+ */
+export function resolveOarFallbackTempDir(raftHome: string = resolveRaftHome()): string {
+  return path.join(path.resolve(raftHome), "tmp", "oar");
+}
+
+const oarFallbackTempDirsSetByDaemon = new WeakMap<NodeJS.ProcessEnv, Set<string>>();
+
+/**
+ * Sets `OAR_FALLBACK_TEMP_DIR` on the daemon process to `<raftHome>/tmp/oar`
+ * unless an operator explicitly configured a non-empty value. Tracks daemon-set
+ * values per env object so switching `slockHome` across cores (e.g. in tests)
+ * updates it cleanly without cross-env leakage.
+ */
+export function configureOarFallbackTempDirEnv(
+  raftHome: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  let tracked = oarFallbackTempDirsSetByDaemon.get(env);
+  if (!tracked) {
+    tracked = new Set<string>();
+    oarFallbackTempDirsSetByDaemon.set(env, tracked);
+  }
+  const existing = env[OAR_FALLBACK_TEMP_DIR_ENV]?.trim();
+  if (existing && !tracked.has(existing)) {
+    return existing;
+  }
+  const fallbackDir = resolveOarFallbackTempDir(raftHome);
+  env[OAR_FALLBACK_TEMP_DIR_ENV] = fallbackDir;
+  tracked.add(fallbackDir);
+  return fallbackDir;
+}
 
 // ~/.slock when it already holds Raft state, else ~/.raft (rule in @botiverse/raft-shared raftHome.ts).
 export function resolveDefaultRaftHome(homeDir: string = os.homedir()): string {

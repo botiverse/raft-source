@@ -8,7 +8,14 @@ import type { ChildProcess } from "node:child_process";
 import { SHUTDOWN_CHILD_WAIT_TIMEOUT_MS, shutdownService } from "./lib/serviceShutdown";
 import type { RunnerRecord } from "./lib/runnerStateMachine";
 import { takeResidentStopIntent, writeResidentStopIntent } from "./residentStopIntent";
-import { apiKeyFingerprint, clearTerminalUnlinkedForNewCredential, readCrashHistory, readTerminalUnlinked } from "./health";
+import {
+  apiKeyFingerprint,
+  clearTerminalUnlinkedForNewCredential,
+  markTerminalUnlinked,
+  readCrashHistory,
+  readTerminalUnlinked,
+} from "./health";
+import { canSpawn } from "./lib/runnerStateMachine";
 import { writeServerAttachment } from "./serverState";
 import {
   COMPUTER_MACHINE_UNLINKED_EXIT_CODE,
@@ -16,6 +23,7 @@ import {
   EXTERNAL_STOP_EXIT_CODE,
   classifyRunnerExit,
   handleRunnerExitForSupervisor,
+  rehydrateRunnerRecordFromDisk,
 } from "./service";
 
 test("a stop intent is read once and only by the runner it names", async () => {
@@ -278,6 +286,44 @@ test("handleRunnerExitForSupervisor: an unlinked exit on the current key marks i
     assert.equal(marker?.apiKeyFingerprint, apiKeyFingerprint("sk_computer_current_key"));
     assert.equal(rec.lifecycle, "degraded");
     assert.equal(rec.parkedUnlinked, true);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("service boot: a computer_revoked marker from the previous Computer version no longer parks the runner (task #432)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "computer-boot-version-"));
+  try {
+    await attachWithKey(home, "sk_computer_current_key");
+    // Written by the runner of the version that was refused (below the Server's floor).
+    await markTerminalUnlinked(home, EXIT_SERVER, "cm-same", 401, "computer_revoked", 1_000, "sk_computer_current_key", "1.53.0");
+
+    // The same version boots again (service restart, reboot): still parked.
+    const same = await rehydrateRunnerRecordFromDisk(home, EXIT_SERVER, { currentComputerVersion: "1.53.0" });
+    assert.equal(same.lifecycle, "degraded");
+    assert.equal(same.parkedUnlinked, true);
+    assert.equal(canSpawn(same, true, 2_000), false);
+
+    // After the upgrade the marker is dropped and the first reconcile spawns the runner.
+    const upgraded = await rehydrateRunnerRecordFromDisk(home, EXIT_SERVER, { currentComputerVersion: "1.54.0" });
+    assert.equal(upgraded.lifecycle, "stopped");
+    assert.equal(upgraded.parkedUnlinked, undefined);
+    assert.equal(canSpawn(upgraded, true, 2_000), true);
+    assert.equal(await readTerminalUnlinked(home, EXIT_SERVER, "cm-same", "sk_computer_current_key", { currentComputerVersion: "1.53.0" }), null);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test("service boot: a computer_machine_unlinked marker still parks the runner after an upgrade (task #432)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "computer-boot-version-"));
+  try {
+    await attachWithKey(home, "sk_computer_current_key");
+    await markTerminalUnlinked(home, EXIT_SERVER, "cm-same", 401, "computer_machine_unlinked", 1_000, "sk_computer_current_key", "1.53.0");
+    const rec = await rehydrateRunnerRecordFromDisk(home, EXIT_SERVER, { currentComputerVersion: "1.54.0" });
+    assert.equal(rec.lifecycle, "degraded");
+    assert.equal(rec.parkedUnlinked, true);
+    assert.equal(canSpawn(rec, true, 2_000), false);
   } finally {
     await rm(home, { recursive: true, force: true });
   }

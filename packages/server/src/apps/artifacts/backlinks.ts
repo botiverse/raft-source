@@ -52,10 +52,7 @@
 // `documents` by visibleArtifactsSql for the agent, `discussions` by
 // messageBacklinks for the agent (visibleRootChannelIds: its channels through
 // filterAgentAccessibleChannelIds), only inside the Artifact's server; the
-// newest AGENT_API_ARTIFACT_READ_LINKED_FROM_SHOWN of each. A personal
-// assistant never gets here (services/assistantRouteAllowlist.ts:
-// artifactRead is refused to it; it reads through assistantOwnerArtifact, as
-// its owner), so no owner's-DM narrowing (`allowedRootChannelIds`) applies.
+// newest AGENT_API_ARTIFACT_READ_LINKED_FROM_SHOWN of each.
 // A document as its id and live title; a message as the agent names its
 // conversation (platform/conversations agentConversationRefs, a thread's
 // reply by its thread target: agentOriginOf's rule, origin.ts), its id, and

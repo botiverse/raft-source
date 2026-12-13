@@ -16,6 +16,21 @@
   // No per-version preview hosts (<version>-raft-content.<account>.workers.dev):
   // an old build must never answer the issue route.
   "preview_urls": false,
+  // Workers Logs MUST stay off while signed tickets travel in `?ticket=` query params on
+  // `/_raft/open` and `/__porthole/door/_raft`: empirical verification on `raft-content-staging`
+  // (2026-12-04) confirmed Cloudflare attaches `$workers.event.request.url` (full Artifact
+  // subdomain + `?ticket=...`) and `$workers.event.request.search.ticket` (unredacted) to every
+  // `console.*` event even when `invocation_logs: false`. Kept explicitly `false` here so
+  // wrangler actively disables Workers Logs on deploy rather than inheriting prior script state.
+  "observability": {
+    "enabled": false,
+    "logs": {
+      "enabled": false
+    },
+    "traces": {
+      "enabled": false
+    }
+  },
   // The content domain: one wildcard route, `*.<CONTENT_DOMAIN>/*`, on a
   // registrable domain used for nothing else (proxied wildcard DNS). That route
   // is owned by the infrastructure repository's Terraform, never declared here:
@@ -23,7 +38,7 @@
   // pdf.js for the PDF viewer (src/services/pdfjsAssets.ts): its scripts as
   // text and its data as bytes, served as files of a PDF version, never run here.
   "rules": [
-    { "type": "Text", "globs": ["pdfjs-dist/build/*.min.mjs", "pdfjs-dist/LICENSE", "pdfjs-dist/*/LICENSE*"], "fallthrough": true },
+    { "type": "Text", "globs": ["pdfjs-dist/legacy/build/*.min.mjs", "pdfjs-dist/LICENSE", "pdfjs-dist/*/LICENSE*"], "fallthrough": true },
     {
       "type": "Data",
       "globs": [

@@ -123,3 +123,79 @@ export function diffPins(
   }
   return [...changes.values()];
 }
+
+/** `mcp_app.exclusions_changed` (#wg-apps-ux:#61): which Agents an admin newly excluded from an App, or let back. */
+export async function recordMcpExclusionsAudit(executor: DatabaseExecutor, input: {
+  serverId: string;
+  app: { id: string; name: string };
+  actorUserId: string;
+  actorRole?: ServerRole | null;
+  added: string[];
+  removed: string[];
+  /** Agents still excluded whose exclusion now reads as set by someone else (an admin's over a creator's, or back). */
+  layered?: string[];
+  /** What the actor's write counted as (Tenny 3d5aedcd): an admin's, or the Agent's creator's. */
+  setBy?: "admin" | "creator";
+}): Promise<void> {
+  await recordIntegrationAuditEvent({
+    serverId: input.serverId,
+    eventType: "mcp_app.exclusions_changed",
+    outcome: "success",
+    source: "web",
+    actor: { type: "human", id: input.actorUserId },
+    subject: { type: "app", id: input.app.id },
+    target: { type: "managed_mcp_server", id: input.app.id },
+    metadata: {
+      appId: input.app.id,
+      appName: input.app.name,
+      added: input.added,
+      removed: input.removed,
+      ...(input.layered && input.layered.length > 0 ? { layered: input.layered } : {}),
+      ...(input.setBy ? { setBy: input.setBy } : {}),
+      ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+    },
+  }, executor);
+}
+
+/**
+ * `mcp_app.shared_accounts_changed` (#61 round 2, Tenny 7e3ad05e, Warden 4fe9aa1f): an admin's change
+ * to an App's shared accounts that moves Agents, with every Agent it moved (ids, never names).
+ */
+export async function recordMcpSharedAccountsAudit(executor: DatabaseExecutor, input: {
+  serverId: string;
+  app: { id: string; name: string };
+  actorUserId: string;
+  actorRole?: ServerRole | null;
+  action: "default_changed" | "removed" | "agents_changed";
+  accountId: string;
+  previousDefaultAccountId?: string | null;
+  changedAccount: string[];
+  lostAccess: string[];
+  /** default_changed: named Agents of the new default that an admin excluded from the default (Warden 4fe9aa1f). */
+  excludedNamedDropped?: string[];
+  added?: string[];
+  removed?: string[];
+}): Promise<void> {
+  await recordIntegrationAuditEvent({
+    serverId: input.serverId,
+    eventType: "mcp_app.shared_accounts_changed",
+    outcome: "success",
+    source: "web",
+    actor: { type: "human", id: input.actorUserId },
+    subject: { type: "app", id: input.app.id },
+    target: { type: "managed_mcp_connection", id: input.accountId },
+    metadata: {
+      appId: input.app.id,
+      appName: input.app.name,
+      action: input.action,
+      accountId: input.accountId,
+      ...(input.previousDefaultAccountId !== undefined ? { previousDefaultAccountId: input.previousDefaultAccountId } : {}),
+      changedAccount: input.changedAccount,
+      lostAccess: input.lostAccess,
+      ...(input.excludedNamedDropped ? { excludedNamedDropped: input.excludedNamedDropped } : {}),
+      ...(input.added ? { added: input.added } : {}),
+      ...(input.removed ? { removed: input.removed } : {}),
+      ...(input.actorRole ? { actorRole: input.actorRole } : {}),
+    },
+  }, executor);
+}

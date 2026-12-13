@@ -79,4 +79,29 @@ describe("recordMarkdown", () => {
     expect(at(15_120).noteworthy).toBe(true);
     expect(at(1_000).noteworthy).toBe(false);
   });
+  it("matches split-boot graphs (bootEntries) against snapshots with via=boot-entry files", () => {
+    const splitGraph: BuildGraph = {
+      schema: "raft-perf/build-graph@1",
+      builtAt: "2026-12-04T00:00:00.000Z",
+      bundler: "rolldown 1.2.13",
+      assets: [{ file: "assets/index-Xx11yyZ2.css", bytes: 9000 }],
+      importers: {},
+      bootEntries: ["assets/fullAppEntry-Ff112233.js"],
+      chunks: [
+        chunk("assets/index-AbCd1234.js", 100, [["packages/web/src/main.tsx", 100]], { isEntry: true, dynamicImports: ["assets/fullAppEntry-Ff112233.js"], css: ["assets/index-Xx11yyZ2.css"] }),
+        chunk("assets/fullAppEntry-Ff112233.js", 200, [["packages/web/src/boot/fullAppEntry.tsx", 200]], { isDynamicEntry: true, imports: ["assets/app-Zz99aaBB.js"] }),
+        chunk("assets/app-Zz99aaBB.js", 3000, [["packages/web/src/components/List.tsx", 3000], ["packages/web/src/components/Heavy.tsx", 9000]]),
+      ],
+    };
+    const splitSnap = snapshot("bbbbbbbb2222", [
+      { ...file("/assets/index-AbCd1234.js", "index.js", 100, 100), via: "entry" },
+      { ...file("/assets/index-Xx11yyZ2.css", "index.css", 2_000, 9000, "css"), via: "stylesheet" },
+      { ...file("/assets/fullAppEntry-Ff112233.js", "fullAppEntry.js", 150, 200), via: "boot-entry" },
+      { ...file("/assets/app-Zz99aaBB.js", "app.js", 16_500, 3000), via: "boot-entry" },
+    ]);
+    const r = recordMarkdown({ graph: splitGraph, snapshot: splitSnap, baseGraph, baseSnapshot: baseSnap, noteBytes: 5 * 1024 });
+    expect(r.consistent).toBe(true);
+    expect(r.markdown).toContain("of 4 first-screen files, 4 have the very same hashed name");
+    expect(r.markdown).toContain("- `packages/web/src/components/Heavy.tsx` 8.8 KB (new)");
+  });
 });

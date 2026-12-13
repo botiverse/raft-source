@@ -53,6 +53,7 @@ import {
 } from "./externalDeliveryOutboxService";
 import { withChannelDelivery } from "../test/orchestratorStub";
 import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
+import { seedExternalOutboundRoutingBinding } from "../test/externalOutboundRoutingBinding";
 
 
 const ELIGIBLE_ORDINARY_DECISION = {
@@ -133,6 +134,8 @@ async function seedOutboundFixture() {
     executionMode: "byoc",
   }).returning();
   await db.insert(channelAgents).values({ channelId: channel.id, agentId: agent.id });
+  // Routes sends to the Slack runtime; the resolver fakes the binding authority.
+  await seedExternalOutboundRoutingBinding(db, { serverId: server.id, channelId: channel.id, ownerId: owner.id });
   return { owner, target, server, channel, agent };
 }
 

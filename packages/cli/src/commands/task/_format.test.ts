@@ -36,7 +36,8 @@ test("formatTaskList: single task with assignee and creator", () => {
     [
       "## Task Board for #proj-slock (1 tasks)",
       "",
-      "#1 [in_progress] → @akko (by @xxchan) msg=abcd1234 Current title: implement CLI transport",
+      "#1 [in_progress] → @akko (by @xxchan) msg=abcd1234",
+      "  │ implement CLI transport",
     ].join("\n"),
   );
 });
@@ -66,8 +67,12 @@ test("formatTaskList: departed creator is distinct while an active creator stays
   });
 
   const lines = out.split("\n");
-  assert.equal(lines[2], "#1 [todo] (by @alice) msg=11111111 Current title: live creator");
-  assert.equal(lines[3], "#2 [todo] (by @departed_alice [departed]) msg=22222222 Current title: historical creator");
+  assert.deepEqual(lines.slice(2), [
+    "#1 [todo] (by @alice) msg=11111111",
+    "  │ live creator",
+    "#2 [todo] (by @departed_alice [departed]) msg=22222222",
+    "  │ historical creator",
+  ]);
 });
 
 test("formatMyTaskList: departed creator state remains visible in the cross-channel view", () => {
@@ -86,7 +91,7 @@ test("formatMyTaskList: departed creator state remains visible in the cross-chan
 
   assert.match(
     out,
-    /#proj-release task #2 \[in_review\] by=@departed_alice creator=departed msg=22222222 Current title: historical creator/,
+    /#proj-release task #2 \[in_review\] by=@departed_alice creator=departed msg=22222222\n {2}│ historical creator/,
   );
 });
 
@@ -124,9 +129,14 @@ test("formatTaskList: multiple tasks with mixed states", () => {
   });
   const lines = out.split("\n");
   assert.equal(lines[0], "## Task Board for #engineering (3 tasks)");
-  assert.equal(lines[2], "#1 [done] → @bob (by @alice) msg=11111111 Current title: set up repo");
-  assert.equal(lines[3], "#2 [todo] (by @alice) msg=22222222 Current title: write tests");
-  assert.equal(lines[4], "#3 [in_progress] → @akko msg=33333333 Current title: fix flaky CI");
+  assert.deepEqual(lines.slice(2), [
+    "#1 [done] → @bob (by @alice) msg=11111111",
+    "  │ set up repo",
+    "#2 [todo] (by @alice) msg=22222222",
+    "  │ write tests",
+    "#3 [in_progress] → @akko msg=33333333",
+    "  │ fix flaky CI",
+  ]);
 });
 
 test("formatTaskList: unresolved claimed assignee never prints opaque id", () => {
@@ -142,7 +152,7 @@ test("formatTaskList: unresolved claimed assignee never prints opaque id", () =>
       },
     ],
   });
-  assert.match(out, /#4 \[in_progress\] → <unresolved> msg=44444444 Current title: hold ownership/);
+  assert.match(out, /#4 \[in_progress\] → unknown msg=44444444\n {2}│ hold ownership/);
   assert.doesNotMatch(out, /6e6ef0c5/);
   assert.doesNotMatch(out, /agent:6e6ef0c5/);
 });
@@ -153,7 +163,7 @@ test("formatTaskList: legacy task", () => {
       { taskNumber: 5, status: "todo", title: "old migration", messageId: "aaaa000000000000", isLegacy: true },
     ],
   });
-  assert.match(out, /#5 \[todo\] msg=aaaa0000 \[LEGACY — read-only\] Current title: old migration/);
+  assert.match(out, /#5 \[todo\] msg=aaaa0000 \[LEGACY — read-only\]\n {2}│ old migration/);
 });
 
 test("formatTaskList: task without messageId", () => {
@@ -167,7 +177,8 @@ test("formatTaskList: task without messageId", () => {
     [
       "## Task Board for #general (1 tasks)",
       "",
-      "#1 [todo] Current title: no msg id task",
+      "#1 [todo]",
+      "  │ no msg id task",
     ].join("\n"),
   );
 });
@@ -179,7 +190,7 @@ test("formatTasksCreated: batch create", () => {
     tasks: [
       {
         taskNumber: 1,
-        messageId: "aaaa111100000000",
+        messageId: "aaaa1111-0000-4000-8000-000000000000",
         title: "task A",
         status: "todo",
         claimedByType: null,
@@ -188,7 +199,7 @@ test("formatTasksCreated: batch create", () => {
       },
       {
         taskNumber: 2,
-        messageId: "bbbb222200000000",
+        messageId: "bbbb2222-0000-4000-8000-000000000000",
         title: "task B",
         status: "in_progress",
         claimedByType: "agent",
@@ -202,8 +213,10 @@ test("formatTasksCreated: batch create", () => {
     out,
     [
       'Created 2 task(s) in #engineering:',
-      '#1 [todo] assignee=unassigned claimedAt=null msg=aaaa1111 "task A"',
-      '#2 [in_progress] assignee=@akko claimedAt=2026-07-12T02:00:00.000Z msg=bbbb2222 "task B"',
+      '#1 [todo] assignee=unassigned claimedAt=null msg=aaaa1111',
+      '  │ task A',
+      '#2 [in_progress] assignee=@akko claimedAt=2026-07-12T02:00:00.000Z msg=bbbb2222',
+      '  │ task B',
       '',
       'To follow up in each task\'s thread:',
       '#1 → raft message send --target "#engineering:aaaa1111"',
@@ -217,7 +230,7 @@ test("formatTasksCreated: unresolved assignee never prints opaque id", () => {
     tasks: [
       {
         taskNumber: 2,
-        messageId: "bbbb222200000000",
+        messageId: "bbbb2222-0000-4000-8000-000000000000",
         title: "task B",
         status: "in_progress",
         claimedByType: "agent",
@@ -226,7 +239,7 @@ test("formatTasksCreated: unresolved assignee never prints opaque id", () => {
       },
     ],
   });
-  assert.match(out, /assignee=<unresolved>/);
+  assert.match(out, /assignee=unknown /);
   assert.doesNotMatch(out, /6e6ef0c5/);
   assert.doesNotMatch(out, /agent:6e6ef0c5/);
 });
@@ -236,8 +249,8 @@ test("formatTasksCreated: unresolved assignee never prints opaque id", () => {
 test("formatClaimResults: mixed success and failure", () => {
   const out = formatClaimResults("#engineering", {
     results: [
-      { taskNumber: 1, messageId: "aaaa111100000000", success: true },
-      { taskNumber: 2, messageId: "bbbb222200000000", success: false, reason: "already claimed by @kuku" },
+      { taskNumber: 1, messageId: "aaaa1111-0000-4000-8000-000000000000", success: true },
+      { taskNumber: 2, messageId: "bbbb2222-0000-4000-8000-000000000000", success: false, reason: "already claimed by @kuku" },
     ],
   });
   assert.match(out, /Claim results \(1 claimed, 1 failed\)/);
@@ -320,7 +333,7 @@ test("formatClaimConflict: unresolved assignee never fabricates a handle", () =>
 test("formatClaimResults: all success", () => {
   const out = formatClaimResults("#proj", {
     results: [
-      { taskNumber: 3, messageId: "cccc333300000000", success: true },
+      { taskNumber: 3, messageId: "cccc3333-0000-4000-8000-000000000000", success: true },
     ],
   });
   assert.match(out, /Claim results \(1 claimed\)/);
@@ -330,7 +343,7 @@ test("formatClaimResults: all success", () => {
 test("formatClaimResults: DM hints use CLI-addressable target syntax", () => {
   const out = formatClaimResults("dm:user:Dozy", {
     results: [
-      { taskNumber: 3, messageId: "cccc333300000000", success: true },
+      { taskNumber: 3, messageId: "cccc3333-0000-4000-8000-000000000000", success: true },
     ],
   });
   assert.match(out, /#3 → raft message send --target "dm:@Dozy:cccc3333"/);
@@ -382,7 +395,7 @@ test("formatTaskList: omits the stamps entirely when absent", () => {
   });
   assert.doesNotMatch(out, /created=/);
   assert.doesNotMatch(out, /updated=/);
-  assert.match(out, /#8 \[todo\] Current title: No stamps/);
+  assert.match(out, /#8 \[todo\]\n {2}│ No stamps/);
 });
 
 test("formatMyTaskList: the cross-channel view carries the same stamps", () => {
@@ -415,6 +428,7 @@ function taskBodyLines(out: string): string[] {
   return out.split("\n").slice(2);
 }
 
+// The title names the writing from before (one folded line); it is kept because the CLI test manifest pins titles.
 test("formatTaskList: a report-block title collapses to one physical line carrying the assignee (task #123)", () => {
   const out = formatTaskList("#wg-agent-issue", {
     tasks: [
@@ -431,10 +445,10 @@ test("formatTaskList: a report-block title collapses to one physical line carryi
     ],
   });
   const body = taskBodyLines(out);
-  // rev3 acceptance: exactly one physical task line, and the #N line carries the assignee.
-  assert.equal(body.length, 1, `expected 1 physical task line, got ${body.length}:\n${body.join("\n")}`);
-  assert.ok(body[0].startsWith("#4 "), `task line must start with #4: ${body[0]}`);
-  assert.ok(body[0].includes("→ @HaoHao"), `assignee must sit on the #N line: ${body[0]}`);
+  // rev3 acceptance: exactly one task line of Raft's, and the #N line carries the assignee.
+  // The title is no longer folded onto it: every line of it stands under the row, behind `│`, as written.
+  assert.equal(body[0], "#4 [in_review] → @HaoHao (by @RC) msg=983f3882", body.join("\n"));
+  assert.deepEqual(body.slice(1), REPORT_BLOCK_TITLE.split("\n").map((line) => `  │ ${line}`), body.join("\n"));
 });
 
 test("formatTaskList: collapsing the title leaves the deliberate details block expanded (task #123)", () => {
@@ -455,10 +469,16 @@ test("formatTaskList: collapsing the title leaves the deliberate details block e
     ],
   });
   const body = taskBodyLines(out);
-  assert.equal(body.length, 3, `1 task line + 2 details lines expected, got:\n${body.join("\n")}`);
-  assert.ok(body[0].startsWith("#5 ") && body[0].includes("line one line two"));
-  assert.ok(body[1].startsWith("  Current description: first detail"));
-  assert.ok(body[2].startsWith("  │ second detail"));
+  // With a description the two texts stand under their labels, each line as written.
+  assert.deepEqual(body, [
+    "#5 [todo] (by @RC)",
+    "  title:",
+    "  │ line one",
+    "  │ line two",
+    "  description:",
+    "  │ first detail",
+    "  │ second detail",
+  ]);
   assert.doesNotMatch(out, /\n  details:/);
 });
 
@@ -497,7 +517,7 @@ test("formatTaskList: task v2 tasks are named by their ref, with their source me
         createdByHandle: "xxchan",
         messageId: "33333333-0000-0000-0000-000000000000",
         hostMessageId: null,
-        sourceMessageId: "src67890-0000-0000-0000-000000000000",
+        sourceMessageId: "5c067890-0000-0000-0000-000000000000",
         conversationAnchored: true,
       },
       {
@@ -516,8 +536,10 @@ test("formatTaskList: task v2 tasks are named by their ref, with their source me
     [
       "## Task Board for #proj-slock (2 tasks)",
       "",
-      "#proj-slock:#3 [todo] (by @xxchan) source=src67890 Current title: hero section",
-      "#proj-slock:#4 [todo] Current title: pricing",
+      "#proj-slock:#3 [todo] (by @xxchan) source=5c067890",
+      "  │ hero section",
+      "#proj-slock:#4 [todo]",
+      "  │ pricing",
     ].join("\n"),
   );
   assert.doesNotMatch(out, /conversation=|msg=/);
@@ -529,13 +551,13 @@ test("formatTaskList: a pre-v2 task with its own conversation names its earlier 
       taskNumber: 2,
       status: "in_progress",
       title: "old one",
-      messageId: "host1234-0000-0000-0000-000000000000",
-      hostMessageId: "host1234-0000-0000-0000-000000000000",
+      messageId: "b0571234-0000-0000-0000-000000000000",
+      hostMessageId: "b0571234-0000-0000-0000-000000000000",
       sourceMessageId: null,
       conversationAnchored: true,
     }],
   });
-  assert.match(out, /^dm:@cody:#2 \[in_progress\] earlier=dm:@cody:host1234 Current title: old one$/m);
+  assert.match(out, /^dm:@cody:#2 \[in_progress\] earlier=dm:@cody:b0571234\n {2}│ old one$/m);
 });
 
 test("formatTasksCreated: task v2 tasks print their ref and the task reply command", () => {
@@ -549,10 +571,10 @@ test("formatTasksCreated: task v2 tasks print their ref and the task reply comma
       claimedById: null,
       claimedAt: null,
       conversationAnchored: true,
-      sourceMessageId: "src67890-0000-0000-0000-000000000000",
+      sourceMessageId: "5c067890-0000-0000-0000-000000000000",
     }],
   });
-  assert.match(out, /^#general:#7 \[todo\] assignee=unassigned claimedAt=null source=src67890 "hero"$/m);
+  assert.match(out, /^#general:#7 \[todo\] assignee=unassigned claimedAt=null source=5c067890\n {2}│ hero$/m);
   assert.match(out, /To discuss each task in its own conversation \(the reply body is read from stdin\):\n#general:#7 → raft task reply "#general:#7"$/);
   assert.doesNotMatch(out, /msg=|conversation=|raft message send/);
 });
@@ -584,11 +606,11 @@ test("formatTasksCreated: a task v2 task taken from a message points back to the
       claimedByName: "cody",
       claimedAt: "2026-10-26T08:00:00.000Z",
       conversationAnchored: true,
-      sourceMessageId: "src67890-0000-0000-0000-000000000000",
+      sourceMessageId: "5c067890-0000-0000-0000-000000000000",
     }],
   });
   assert.match(out, /To discuss each task in its own conversation \(the reply body is read from stdin\):\n#general:#7 → raft task reply "#general:#7"\n/);
-  assert.match(out, /The source message's thread now names this task\. If you have not confirmed it there yet \(what you understood and will do\), do it now:\n#general:#7 → raft message send --target "#general:src67890"/);
+  assert.match(out, /The source message's thread now names this task\. If you have not confirmed it there yet \(what you understood and will do\), do it now:\n#general:#7 → raft message send --target "#general:5c067890"/);
 });
 
 test("formatTaskStatusUpdated: a task v2 task moved to in_review is steered to done or in_progress, and where to answer", () => {
@@ -608,16 +630,16 @@ test("formatTaskList / formatMyTaskList: a pre-v2 task without its conversation 
     taskNumber: 2,
     status: "todo",
     title: "old one",
-    messageId: "host1234-0000-0000-0000-000000000000",
-    sourceMessageId: "host1234-0000-0000-0000-000000000000",
+    messageId: "b0571234-0000-0000-0000-000000000000",
+    sourceMessageId: "b0571234-0000-0000-0000-000000000000",
     conversationAnchored: false,
     conversationPending: true,
   };
   const board = formatTaskList("#proj-slock", { tasks: [task] });
-  assert.match(board, /^#proj-slock:#2 \[todo\] source=host1234 Current title: old one$/m);
-  assert.doesNotMatch(board, /msg=host1234|conversation=/);
+  assert.match(board, /^#proj-slock:#2 \[todo\] source=b0571234\n {2}│ old one$/m);
+  assert.doesNotMatch(board, /msg=b0571234|conversation=/);
   const mine = formatMyTaskList({ tasks: [{ ...task, channelRef: "#proj-slock" }] });
-  assert.match(mine, /^- #proj-slock:#2 \[todo\] source=host1234 /m);
+  assert.match(mine, /^- #proj-slock:#2 \[todo\] source=b0571234\n {2}│ old one$/m);
 });
 
 test("task mutation receipts: the server's taskRef names the task (task v2); #N otherwise", () => {
@@ -633,10 +655,18 @@ test("formatTaskList / formatMyTaskList: the creator is named by handle; a displ
   // A server from before `createdByHandle`: only the display name is known.
   const displayOnly = { taskNumber: 8, status: "todo", title: "OG 图", createdByName: "周航", messageId: "bcde2345fghi6789" };
   const board = taskBodyLines(formatTaskList("#proj-launch", { tasks: [withHandle, displayOnly] }));
-  assert.equal(board[0], "#7 [todo] (by @Developer) msg=abcd1234 Current title: 埋点");
-  assert.equal(board[1], "#8 [todo] (by 周航) msg=bcde2345 Current title: OG 图");
+  // A display name is no handle: `?` on Raft's line, the name as a text under it.
+  assert.deepEqual(board, [
+    "#7 [todo] (by @Developer) msg=abcd1234",
+    "  │ 埋点",
+    "#8 [todo] (by ?) msg=bcde2345",
+    "  title:",
+    "  │ OG 图",
+    "  creator:",
+    "  │ 周航",
+  ]);
   const mine = formatMyTaskList({ tasks: [{ ...withHandle, channelRef: "#proj-launch" }, { ...displayOnly, channelRef: "#proj-launch" }] });
-  assert.match(mine, /^- #proj-launch task #7 \[todo\] by=@Developer msg=abcd1234 Current title: 埋点$/m);
-  assert.match(mine, /^- #proj-launch task #8 \[todo\] by="周航" msg=bcde2345 Current title: OG 图$/m);
+  assert.match(mine, /^- #proj-launch task #7 \[todo\] by=@Developer msg=abcd1234\n {2}│ 埋点$/m);
+  assert.match(mine, /^- #proj-launch task #8 \[todo\] by=\? msg=bcde2345\n {2}title:\n {2}│ OG 图\n {2}creator:\n {2}│ 周航$/m);
   assert.doesNotMatch(`${board.join("\n")}\n${mine}`, /@(林晓|周航)/);
 });

@@ -110,6 +110,7 @@ function install() {
     reconnectSocket: () => undefined,
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   }).install();
   return {
     socket, syncCalls, calls: loaders.calls,
@@ -167,6 +168,48 @@ test("before the first reconnect (no cursor yet): coming back to the tab reloads
     assert.equal(t.calls.sidebarOrder, (before.sidebarOrder ?? 0) + 1);
     assert.equal(t.calls.agents, (before.agents ?? 0) + 1);
   } finally {
+    t.restore();
+  }
+});
+
+test("repeated focus within 60s skips unread/sidebar-order reloads while online and post-cooldown focus still reload", async () => {
+  const { RECOVERY_CHAT_META_MIN_INTERVAL_MS } = await import("../src/store/machineAgentRecoveryGate");
+  let clock = 10_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  const t = install();
+  try {
+    t.socket.fire("connect");
+    await settle();
+    const before = { ...t.calls };
+
+    // First focus reloads unread and sidebarOrder once.
+    window.dispatchEvent(new window.Event("focus"));
+    await settle();
+    assert.equal(t.calls.unread, (before.unread ?? 0) + 1);
+    assert.equal(t.calls.sidebarOrder, (before.sidebarOrder ?? 0) + 1);
+
+    // Repeated focus 10s later skips both unread and sidebarOrder.
+    clock += 10_000;
+    window.dispatchEvent(new window.Event("focus"));
+    await settle();
+    assert.equal(t.calls.unread, (before.unread ?? 0) + 1, "unread cooled down within 60s");
+    assert.equal(t.calls.sidebarOrder, (before.sidebarOrder ?? 0) + 1, "sidebarOrder cooled down within 60s");
+
+    // Online event bypasses the focus cooldown immediately.
+    clock += 5_000;
+    window.dispatchEvent(new window.Event("online"));
+    await settle();
+    assert.equal(t.calls.unread, (before.unread ?? 0) + 2, "online bypasses unread cooldown");
+    assert.equal(t.calls.sidebarOrder, (before.sidebarOrder ?? 0) + 2, "online bypasses sidebarOrder cooldown");
+
+    // Focus after 60s reloads both again.
+    clock += RECOVERY_CHAT_META_MIN_INTERVAL_MS;
+    window.dispatchEvent(new window.Event("focus"));
+    await settle();
+    assert.equal(t.calls.unread, (before.unread ?? 0) + 3);
+    assert.equal(t.calls.sidebarOrder, (before.sidebarOrder ?? 0) + 3);
+  } finally {
+    nowSpy.mockRestore();
     t.restore();
   }
 });

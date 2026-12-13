@@ -17,6 +17,11 @@
 // it still matches the app, so a record that no longer matches the binding
 // blocks Install here before anyone tries (and asks for a fresh request), and a
 // later developer edit fails the confirm instead of slipping into the grant.
+//
+// Executing the card opens the App to the agents it suggests (its
+// `agentAccessDefault`, maybe every agent) and leaves its bot to be decided
+// in its details, so the dialog says both, read-only, from the same record
+// (AppFather, #wg-apps-ux:#24): never the card's.
 
 import { useCallback, useEffect, useEffectEvent, useId, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
@@ -32,16 +37,17 @@ import {
   DialogHeader,
   DialogTitle,
   Spinner,
+  Text,
   helperText,
   BannerTitle,
 } from "@botiverse/raft-ui";
 import { effectiveAllowedOAuthScopes, renderThirdPartyInertText, sha256Hex } from "@botiverse/raft-shared";
-import type { ActionCardMetadata } from "@botiverse/raft-shared";
+import type { ActionCardMetadata, AppAgentAccessMode } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { isSecondFactorStepUpCancelled, withSecondFactorStepUp } from "../settings/secondFactorStepUp";
 import type { MessageId } from "../../i18n/messages";
-import { AppPermissionSetList } from "../integrations/AppPermissionSetList";
 import { AppPromptTextSection } from "../integrations/AppPromptText";
+import { AppAddApproves } from "../../features/apps/InstalledAppPrivacy";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../ui/NarrowDialog";
 import type { MarketplaceOAuthClientRecord } from "../../features/apps/connected-apps/oauthClientRecords";
 import { appTextChangedCurrent, installEntryPromptText } from "../../lib/appPromptText";
@@ -49,6 +55,7 @@ import type { AppPromptTextFields } from "../../lib/appPromptText";
 import { forgetMarketplaceRecords, readMarketplaceRecords } from "../../lib/marketplaceRecords";
 import { useAgentStore } from "../../store/agentStore";
 import { APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
 
 type InstallCardAction = Extract<ActionCardMetadata["action"], { type: "integration:install_marketplace_app" }>;
 
@@ -97,6 +104,10 @@ interface InstallRecord {
   text: { revisionId: string; fields: AppPromptTextFields } | null;
   /** Still installable as an install card installs it: a public Marketplace App (actionCardsService). */
   installable: boolean;
+  /** Which agents executing the card opens it to: what the App suggests (`agent_access_default`; absent reads "all"). */
+  agentAccess: AppAgentAccessMode;
+  /** Its bot's handle, when it ships one: executing the card leaves it to be decided in its details. */
+  botHandle: string | null;
 }
 
 /** The raw name's SHA-256, or null where this browser has no WebCrypto. */
@@ -119,6 +130,8 @@ async function installRecordOf(record: MarketplaceOAuthClientRecord): Promise<In
     installable: record.appType === "third_party_global"
       && record.humanMarketplaceVisible
       && (record.publishStatus === "published" || record.publishStatus === "unpublish_requested"),
+    agentAccess: record.agentAccessDefault === "selected" ? "selected" : "all",
+    botHandle: record.bot?.handle ?? null,
   };
 }
 
@@ -280,6 +293,9 @@ export function InstallAppCardDialog({
         setBlocked(true);
       } else {
         setError(e?.response?.data?.error ?? e?.message ?? formatMessage({ id: "actionCard.executeFailed" }));
+        // Withdrawn by its agent or closed by a person meanwhile (CARD_WITHDRAWN / CARD_CLOSED): the server's sentence
+        // says so, nothing is left to install, and the card behind redraws from `message:updated`.
+        if (readActionCardEndedRefusal(err)) setBlocked(true);
       }
       setInstalling(false);
     }
@@ -325,7 +341,22 @@ export function InstallAppCardDialog({
   } else {
     body = (
       <>
-        <AppPermissionSetList scopes={record.scopes} groups={record.groups} />
+        {/* The record's set, the one the card is bound to (or the stale banner below says it isn't): as Discover's add confirmation draws it. */}
+        <AppAddApproves scopes={record.scopes} groups={record.groups} />
+        {/* Who can use it once added, and its bot: what executing the card does, read-only (the record's, not the card's). */}
+        <div className="stack-y-1" data-testid="install-app-card-after-add">
+          <Text.Sans size="small" variant="note" render={<p />} data-testid="install-app-card-usage" data-mode={record.agentAccess}>
+            {formatMessage(
+              { id: record.agentAccess === "selected" ? "apps.addDialog.card.usage.selected" : "apps.addDialog.card.usage.all" },
+              { app: record.name },
+            )}
+          </Text.Sans>
+          {record.botHandle ? (
+            <Text.Sans size="small" variant="note" render={<p />} data-testid="install-app-card-bot">
+              {formatMessage({ id: "apps.addDialog.card.botLater" }, { handle: record.botHandle })}
+            </Text.Sans>
+          ) : null}
+        </div>
         {shownText ? <AppPromptTextSection fields={shownText.fields} service={record.clientKey} /> : null}
         {staleId ? (
           <Banner status="warning" size="sm" role="alert" data-testid="install-app-card-stale">
@@ -336,20 +367,22 @@ export function InstallAppCardDialog({
     );
   }
 
+  // Named for the App once its record is read (as Discover's add confirmation, #wg-apps-ux:#29); never from the card.
+  const title = record ? formatMessage({ id: "apps.addDialog.title" }, { name: record.name }) : formatMessage({ id: "actionCard.verb.installApp" });
   return (
     <Dialog open onOpenChange={handleOpenChange} disablePointerDismissal>
       <NarrowDialogContent
         narrow="sheet"
         aria-labelledby={titleId}
         data-testid="install-app-card-dialog"
-        title={formatMessage({ id: "actionCard.verb.installApp" })}
+        title={title}
         titleId={titleId}
         closeLabel={formatMessage({ id: "common.close" })}
         closeDisabled={installing}
         header={(
           <DialogHeader>
-            {/* A dialog opened by a button takes that button's label, in sentence case. */}
-            <DialogTitle id={titleId}>{formatMessage({ id: "actionCard.verb.installApp" })}</DialogTitle>
+            {/* Named for the App, as Discover's add confirmation (#wg-apps-ux:#29); the card's own button label is the server's (shared actionCards). */}
+            <DialogTitle id={titleId}>{title}</DialogTitle>
             <DialogClose aria-label={formatMessage({ id: "common.close" })} />
           </DialogHeader>
         )}
@@ -373,7 +406,7 @@ export function InstallAppCardDialog({
                 disabled={!canInstall || installing}
                 onClick={handleInstall}
               >
-                {formatMessage({ id: "actionCard.installDialog.confirm" })}
+                {record ? formatMessage({ id: "apps.addDialog.add" }, { name: record.name }) : formatMessage({ id: "apps.card.add" })}
               </Button>
             )}
           </DialogCommit>

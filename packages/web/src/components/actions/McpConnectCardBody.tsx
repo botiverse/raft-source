@@ -105,7 +105,7 @@ export function McpConnectCardBody({
     }));
   }, [appName, formatMessage, load]);
   const handleStartError = useCallback((err: unknown) => setError(mcpAppErrorMessage(err, formatMessage)), [formatMessage]);
-  const { start, cancel, openSignInPage, blockedUrl, waiting, starting } = useMcpOAuthSignIn({
+  const { start, cancel, openSignInPage, blocked, waiting, inBrowser, starting } = useMcpOAuthSignIn({
     appId,
     onOutcome: handleOAuthOutcome,
     onStartError: handleStartError,
@@ -282,7 +282,7 @@ export function McpConnectCardBody({
       ) : null}
 
       {waiting ? (
-        <McpOAuthWaitingBanner blockedUrl={blockedUrl} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid="mcp-card-oauth-waiting" />
+        <McpOAuthWaitingBanner blocked={blocked} inBrowser={inBrowser} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid="mcp-card-oauth-waiting" />
       ) : null}
 
       <div className="flex flex-wrap items-center gap-2">

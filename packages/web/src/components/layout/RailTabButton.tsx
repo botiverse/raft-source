@@ -20,7 +20,8 @@ type RailTabButtonProps = Omit<
 > & {
   icon: React.ReactNode;
   label: string;
-  active: boolean;
+  /** The rail item for the page on screen. A menu trigger leaves it out: its open look comes from aria-expanded. */
+  active?: boolean;
   showDot?: boolean;
   dotInactiveOnly?: boolean;
   dotTooltip?: string;
@@ -37,7 +38,7 @@ type RailTabButtonProps = Omit<
 export const RailTabButton = forwardRef<HTMLButtonElement, RailTabButtonProps>(function RailTabButton({
   icon,
   label,
-  active,
+  active = false,
   showDot,
   dotInactiveOnly,
   dotTooltip,

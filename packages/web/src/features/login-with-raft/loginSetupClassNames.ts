@@ -1,10 +1,8 @@
 // The Login with Raft setup page's shared classes (pages/HumanLoginSetupPage
 // and the account-mode AccountLoginPanel draw the same fields).
 
-// The app's details sit in a raft-ui Card; a card that opens the app's
-// homepage is the same Card drawn on a link.
+// Where the App's head would be when the lookup found no App (a raft-ui Card with the reason).
 export const APP_DETAILS_CARD_CLASS = "mt-1.5 px-3 py-2.5 text-callout";
-export const APP_DETAILS_LINK_CARD_CLASS = `${APP_DETAILS_CARD_CLASS} no-underline outline-none hover:overlay-subtle active:overlay-medium focus-visible:shadow-focus`;
 
 // A field label above a value (DS TextField label: 13/18 600, ink-2).
 export const FIELD_LABEL_CLASS = "text-footnote font-semibold text-foreground-muted";

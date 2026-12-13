@@ -11,7 +11,7 @@ import {
   attachmentTransferIntents,
 } from "../db/schema";
 import type { StorageBackend } from "./storageService";
-import { getCdnStorage, getStorage } from "./storageService";
+import { getCdnStorage, getStorage, isPrivateAttachmentThumbnailKey } from "./storageService";
 import {
   assertChannelWritableInTransaction,
   assertChannelWritableOrConversionDrainInTransaction,
@@ -69,7 +69,7 @@ function isSvgMimeType(mimeType: string): boolean {
 
 /** The raster preview shares its thumbnail's key generation and bucket. */
 export function buildSvgRasterTransferKey(thumbnailKey: string): string {
-  return thumbnailKey.replace(/^(content\/v2\/)?thumbs\//, "$1previews/");
+  return thumbnailKey.replace(/^(content\/v2\/|attachments\/v\d+\/)?thumbs\//, "$1previews/");
 }
 
 export function buildAttachmentTransferArtifactPlan(input: Readonly<{
@@ -81,11 +81,14 @@ export function buildAttachmentTransferArtifactPlan(input: Readonly<{
     { role: "original", backend: "attachment", storageKey: input.storageKey },
   ];
   if (input.thumbnailKey) {
-    plan.push({ role: "thumbnail", backend: "cdn", storageKey: input.thumbnailKey });
+    const previewBackend: AttachmentTransferArtifactBackend = isPrivateAttachmentThumbnailKey(input.thumbnailKey)
+      ? "attachment"
+      : "cdn";
+    plan.push({ role: "thumbnail", backend: previewBackend, storageKey: input.thumbnailKey });
     if (isSvgMimeType(input.mimeType)) {
       plan.push({
         role: "svg_raster_preview",
-        backend: "cdn",
+        backend: previewBackend,
         storageKey: buildSvgRasterTransferKey(input.thumbnailKey),
       });
     }

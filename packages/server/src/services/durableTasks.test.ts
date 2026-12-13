@@ -182,6 +182,20 @@ test("an enqueued task is due at once, unclaimed, and its first claim keeps the 
   assert.deepEqual(seen, ["q"]);
 });
 
+test("an enqueued task with a due time is not claimable before it", async ({ db }) => {
+  const definition = echo(async () => undefined);
+  const registry = new DurableTaskRegistry().register(definition);
+  const dueAt = new Date(t0.getTime() + 60_000);
+  const task = await getDb().transaction((tx) => enqueueDurableTask(tx, { definition, payload: { value: "later" }, now: t0, dueAt }));
+  assert.equal(task.leaseUntil.getTime(), dueAt.getTime());
+  assert.deepEqual(await claimExpiredDurableTasks({ workerId: "r", registry, now: new Date(dueAt.getTime() - 1) }), []);
+  const [claim] = await claimExpiredDurableTasks({ workerId: "r", registry, now: dueAt });
+  assert.equal(claim?.task.id, task.id);
+  // A due time in the past is clamped to now.
+  const past = await getDb().transaction((tx) => enqueueDurableTask(tx, { definition, payload: { value: "past" }, now: t0, dueAt: new Date(0) }));
+  assert.equal(past.leaseUntil.getTime(), t0.getTime());
+});
+
 test("an attempt that crashed on its last try is moved to needs_attention, not retried", async ({ db }) => {
   const definition = echo(async () => undefined, { maxAttempts: 1 });
   const registry = new DurableTaskRegistry().register(definition);

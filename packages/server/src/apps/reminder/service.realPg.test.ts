@@ -2,12 +2,10 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { closeDatabase, getDb, getRootDb, initDatabase } from "../../db/index";
-import * as schema from "../../db/schema";
 import { agents, servers, users } from "../../db/schema";
 import type { Recurrence } from "../../services/recurrence";
 import type { TimeProvider } from "./service";
@@ -120,7 +118,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "reminder-ack-real-pg-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = null;
 

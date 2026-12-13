@@ -262,10 +262,10 @@ function LoginPageForm({ onSwitchToRegister, onForgotPassword, accountLink, purp
             </TextLink>
           </div>
         )}
-        {passkey.legacyShown && (
+        {passkey.secondLine && (
           <div className="mt-2 text-center">
-            <TextLink className="text-footnote" onClick={passkey.signInWithLegacy} disabled={passkey.busy}>
-              {formatMessage({ id: "auth.passkey.useEarlier" })}
+            <TextLink className="text-footnote" onClick={passkey.signInWithSecondLine} disabled={passkey.busy}>
+              {formatMessage({ id: passkey.secondLine === "legacy" ? "auth.passkey.useEarlier" : "auth.passkey.useNewer" })}
             </TextLink>
           </div>
         )}

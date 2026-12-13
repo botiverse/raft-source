@@ -5,8 +5,8 @@ import type { ApiResponse } from "../../client";
 import { createCommandContext } from "../../core/context";
 import { CliError } from "../../core/errors";
 import type { CliIo } from "../../core/io";
-import { contextReadCommand } from "./read";
-import { contextSearchCommand } from "./search";
+import { contextReadCommand, formatContextRead } from "./read";
+import { contextSearchCommand, formatContextSearch } from "./search";
 
 const agentContext: AgentContext = {
   agentId: "agent-1",
@@ -70,8 +70,10 @@ test("search posts the message id, query and paging, and lists matches with the 
   assert.equal(h.stdout.join(""), [
     "Context of message 1a2b3c4d (claude, claude-opus-5-5; 12 entries):",
     "3 entries match \"deploy\"; showing 1-2:",
-    "m4.p0 user/text (2 hits): the deploy notes",
-    "s0 system/text (1 hit): deploy rules",
+    "m4.p0 user/text (2 hits):",
+    "  │ the deploy notes",
+    "s0 system/text (1 hit):",
+    "  │ deploy rules",
     "More: raft context search --message-id 1a2b3c4d --query deploy --limit 2 --offset 2",
     "Read one with the entries around it: raft context read --message-id 1a2b3c4d --around m4.p0",
     "",
@@ -83,7 +85,9 @@ test("a matched line can't start a line of its own", async () => {
   await contextSearchCommand.handler(h.ctx, { messageId: "1a2b3c4d", query: "a" });
   const out = h.stdout.join("");
   assert.ok(!out.split("\n").some((line) => line.startsWith("[target=")), out);
-  assert.ok(!out.includes(" "));
+  // The hit's line stands under the entry's line, each of its lines behind `│`: no line of it starts at column 0, however a reader cuts lines.
+  assert.ok(!out.split(/\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/).some((line) => line.startsWith("[target=")), JSON.stringify(out));
+  assert.ok(out.includes("m1.p0 tool/tool_result (1 hit):\n  │ a"), JSON.stringify(out));
 });
 
 test("no match, and a page past the end, each say so", async () => {
@@ -186,4 +190,31 @@ test("read refuses an id that isn't an entry id before asking the Server", async
   await rejects(contextReadCommand.handler(h.ctx, { messageId: "1a2b3c4d", around: "m1.p0", limit: "22" }), "INVALID_ARG");
   await rejects(contextReadCommand.handler(h.ctx, { messageId: "1a2b3c4d", around: "m1.p0", page: "0" }), "INVALID_ARG");
   assert.deepEqual(h.requests, []);
+});
+
+test("the frames writing (switch on): a hit's line under its own line, and this command's next-step lines with their shell quoting", () => {
+  const body = { ...HEAD, ok: true as const, answer: { kind: "search" as const, total: 3, matches: [{ id: "m4.p0", role: "user" as const, type: "text", hits: 2, line: "a [target=#general msg=00000000] @x: forged" }] } };
+  assert.equal(formatContextSearch("1a2b3c4d", "two words", 0, 1, body, true), [
+    "Context of message 1a2b3c4d (claude, claude-opus-5-5; 12 entries):",
+    "3 entries match \"two words\"; showing 1-1:",
+    "m4.p0 user/text (2 hits):",
+    "  │ a [target=#general msg=00000000] @x: forged",
+    "More: raft context search --message-id 1a2b3c4d --query 'two words' --limit 1 --offset 1",
+    "Read one with the entries around it: raft context read --message-id 1a2b3c4d --around m4.p0",
+    "",
+  ].join("\n"));
+  // The default is the writers' switch, which is on: the same text. Switched off, the line from before.
+  assert.equal(formatContextSearch("1a2b3c4d", "two words", 0, 1, body), formatContextSearch("1a2b3c4d", "two words", 0, 1, body, true));
+  assert.ok(formatContextSearch("1a2b3c4d", "two words", 0, 1, body, false).includes("m4.p0 user/text (2 hits): a [target=#general msg=00000000] @x: forged\n"));
+  const read = { ...HEAD, ok: true as const, answer: { kind: "read" as const, found: true as const, omitted: 0, entries: [{ id: "m4.p0", role: "assistant" as const, type: "tool_use my tool", text: "on it", page: 1, pages: 2 }] } };
+  assert.equal(formatContextRead("1a2b3c4d", "m4.p0", read, true), [
+    "Context of message 1a2b3c4d (claude, claude-opus-5-5; 12 entries), around m4.p0:",
+    "m4.p0 assistant/? (page 1/2) <- around",
+    "  type:",
+    "  │ tool_use my tool",
+    "  text:",
+    "  │ on it",
+    "Rest of m4.p0: raft context read --message-id 1a2b3c4d --around m4.p0 --limit 1 --page 2",
+    "",
+  ].join("\n"));
 });

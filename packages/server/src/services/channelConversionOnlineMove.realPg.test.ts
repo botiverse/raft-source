@@ -2,13 +2,12 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq, inArray, like, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import {
-  channelConversionJobs, channels, serverMembers, featureFlagRules, featureFlags, jointChannels, jointChannelServers, messages, servers, users,
+  channelConversionJobs, channels, serverMembers, jointChannels, jointChannelServers, messages, servers, users,
 } from "../db/schema";
 import { dbTest as test } from "../test/integration/dbTest";
 import { openTestApp as startTestApp } from "../test/integration/app";
@@ -18,12 +17,11 @@ import { runOnlineMoveBatch, setBeforeOnlineThreadsBatchCommitForTest, setOnline
 import { withChannelWriterFence } from "./channelConversionFenceService";
 import { executeCompatibilityReadMutation } from "./readMutationSequencer";
 import { addHuman, createChannel, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel, jointThreadProjectionRowsQuery, lockAndResolveMessageStorage, recordThreadFollow } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 import { prepareOnlineMoveThreads, startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// channel_conversion_online_move_v1 on a real, multi-connection Postgres
+// The online move on a real, multi-connection Postgres
 // (PGlite serializes transactions):
 //  (a) the online start gives up (lock_timeout) instead of stalling writers
 //      when a writer holds one of the rows it rewrites, and leaves nothing;
@@ -122,13 +120,6 @@ async function seedFixture(prefix: string) {
   }).returning();
   const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
   await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
-  await db.insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false,
-    randomizationUnit: "server", salt: "online-move-real-pg",
-  }).onConflictDoNothing();
-  await db.insert(featureFlagRules).values({
-    flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id],
-  });
   // A member who reads (the mark-read cases): unread in every fixture channel and its thread, which they follow.
   const [reader] = await db.insert(users).values({
     email: `${prefix}-reader@slock.test`, name: `${prefix}-reader`, displayName: `${prefix}-reader`,
@@ -162,7 +153,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "online-move-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });

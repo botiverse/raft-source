@@ -17,6 +17,8 @@ COPY packages/web/package.json packages/web/
 # Install dependencies (skip Electron binary download — not needed for web)
 ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 COPY patches/ patches/
+# @botiverse/raft-message-sync-core is not on npm; its tarball is vendored (vendor/README.md).
+COPY vendor/ vendor/
 RUN pnpm install --frozen-lockfile
 
 # Copy source

@@ -775,7 +775,9 @@ test("files: malformed paths are refused before any lookup, in every encoding", 
       for (const suffix of ["", "/content"]) {
         const res = await rawGet(app.baseUrl, `/internal/agent-api/artifacts/${world.items.priv.id}/files/${segment}${suffix}`, world.keys.in);
         assert.equal(res.status, 400, `${segment}${suffix}: ${res.body}`);
-        assert.equal(JSON.parse(res.body.toString()).code, "INVALID_PATH", `${segment}${suffix}`);
+        // A raw `%00` is refused earlier, by the agent-api NUL guard (#proj-deploy:#77), with its own code.
+        const code = segment.includes("%00") ? "content_contains_nul" : "INVALID_PATH";
+        assert.equal(JSON.parse(res.body.toString()).code, code, `${segment}${suffix}`);
       }
     }
     // A well-formed path the version doesn't have.

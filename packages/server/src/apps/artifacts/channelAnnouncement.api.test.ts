@@ -215,8 +215,13 @@ test("the channel admin, a server admin agent and the server owner may set it; t
   // Any member's `raft channel info` shows the line.
   const entry = await inventoryEntry(app, world.keys.member, world.ops.id);
   assert.equal(entry.announcement?.artifactId, first.id);
-  const text = formatAgentChannelInfo(entry);
-  const line = text.split("\n").find((l) => l.startsWith("Announcement:"));
+  // Raft's line names the artifact; its title, a person's text, is on the line under it.
+  const lines = formatAgentChannelInfo(entry).split("\n");
+  const at = lines.findIndex((l) => l.startsWith("Announcement:"));
+  assert.match(lines[at] ?? "", new RegExp(`^Announcement: ${first.id} \\(v1, updated \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\dZ\\) — read: raft artifact read ${first.id}$`));
+  assert.equal(lines[at + 1], "  │ Ops rules");
+  // Switched off, the writing from before: the title in quotes on the line.
+  const line = formatAgentChannelInfo(entry, undefined, "cli", false).split("\n").find((l) => l.startsWith("Announcement:"));
   assert.match(line ?? "", new RegExp(`^Announcement: "Ops rules" \\(${first.id}, v1, updated \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\dZ\\) — read: raft artifact read ${first.id}$`));
 });
 

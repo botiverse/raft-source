@@ -68,6 +68,7 @@ function LineText({ line }: { line: AppPrivacyLine }) {
   return (
     <>
       <span>{formatMessage({ id: line.id }, line.name ? { name: line.name } : undefined)}</span>
+      {line.note ? <Text.Sans size="small" variant="note">{formatMessage({ id: line.note })}</Text.Sans> : null}
       {line.awaitingApproval ? (
         <Badge appearance="soft" variant="warning">{formatMessage({ id: "apps.detail.privacy.awaitingApproval" })}</Badge>
       ) : null}
@@ -76,12 +77,88 @@ function LineText({ line }: { line: AppPrivacyLine }) {
 }
 
 /**
+ * The lines of "What it can see in Raft" (the Privacy card's, and an add confirmation's): one ✓ line per login
+ * scope, then Messages and Files (seen only through the account it posts as, `sender`), then, when `reads` is
+ * given, what it reads with no one signed in. No data groups: the card says so (`readsNone: "say"`), a
+ * confirmation leaves the part out (`"hide"`).
+ */
+export function AppAccessLines({ sees, reads, sender, readsNone = "say" }: {
+  sees: readonly AppPrivacyLine[];
+  /** Null: not shown (a member's view). */
+  reads: readonly AppPrivacyLine[] | null;
+  sender: { handle: string } | null;
+  readsNone?: "say" | "hide";
+}) {
+  const { formatMessage } = useIntl();
+  const cannotSee = formatMessage({ id: "apps.detail.privacy.cannotSee" });
+  return (
+    <>
+      <ul className="stack-y-1">
+        {sees.map((line) => (
+          <PrivacyLine key={line.key} yes testId="connected-app-privacy-sees-line"><LineText line={line} /></PrivacyLine>
+        ))}
+        <PrivacyLine yes={Boolean(sender)} testId="connected-app-privacy-messages">
+          <span>{formatMessage({ id: "apps.detail.privacy.messages" })}</span>
+          <Text.Sans size="small" variant="note">
+            {sender ? formatMessage({ id: "apps.detail.privacy.messages.viaSender" }, { handle: sender.handle }) : cannotSee}
+          </Text.Sans>
+        </PrivacyLine>
+        <PrivacyLine yes={Boolean(sender)} testId="connected-app-privacy-files">
+          <span>{formatMessage({ id: "apps.detail.privacy.files" })}</span>
+          <Text.Sans size="small" variant="note">
+            {sender ? formatMessage({ id: "apps.detail.privacy.files.viaSender" }, { handle: sender.handle }) : cannotSee}
+          </Text.Sans>
+        </PrivacyLine>
+      </ul>
+      {!reads ? null : reads.length > 0 ? (
+        <>
+          {/* A group of its own: a step of space above it, so it doesn't read as the last line's note. */}
+          <Text.Sans size="small" variant="note" render={<p />} className="pt-2" data-testid="connected-app-privacy-reads-title">{formatMessage({ id: "apps.detail.privacy.reads.title" })}</Text.Sans>
+          <ul className="stack-y-1">
+            {reads.map((line) => (
+              <PrivacyLine key={line.key} yes testId="connected-app-privacy-reads-line"><LineText line={line} /></PrivacyLine>
+            ))}
+          </ul>
+        </>
+      ) : readsNone === "hide" ? null : (
+        <Text.Sans size="small" variant="note" render={<p />} className="pt-2" data-testid="connected-app-privacy-reads-none">
+          {formatMessage({ id: "apps.detail.privacy.reads.none" })}
+        </Text.Sans>
+      )}
+    </>
+  );
+}
+
+/**
+ * What adding a Raft App approves, in an add confirmation (Discover's and a chat card's, #wg-apps-ux:#29): under
+ * "What it can see in Raft", the lines of exactly the login scopes and data groups the add sends (the caller's
+ * set, unfiltered: a scope or group this build has no line for shows by its raw name), with no data groups left out.
+ * Messages and Files say what its bot reads while "Also add @bot" is checked (`sender`), else "Can't see".
+ */
+export function AppAddApproves({ scopes, groups, sender = null }: {
+  scopes: readonly string[];
+  groups: readonly string[];
+  /** The bot the add brings in ("Also add @bot" checked); null: none joins with the add. */
+  sender?: { handle: string } | null;
+}) {
+  const { formatMessage } = useIntl();
+  const titleId = useId();
+  return (
+    <section aria-labelledby={titleId} className="stack-y-2" data-testid="app-add-approves">
+      <h3 id={titleId} className="text-subhead font-semibold text-foreground">{formatMessage({ id: "apps.detail.privacy.sees.title" })}</h3>
+      <AppAccessLines sees={appPrivacySeesLines(scopes)} reads={appPrivacyReadsLines(groups)} sender={sender} readsNone="hide" />
+    </section>
+  );
+}
+
+/**
  * "Privacy and permissions" on an installed App's detail (App detail v6), in
  * place of the old "Raft sign-in" and "App permissions" sections. Two cards,
  * side by side once the panel is wide enough (expanded), else stacked:
  *
- * - "What it can see in Raft", for owners and admins (a member's view is the
- *   design's open question; hidden until it is decided): one ✓ line per
+ * - "What it can see in Raft", for owners and admins, and for a member from
+ *   what this Server approved (`accessForEveryone`: the installed detail's
+ *   `can_see`, #wg-apps-ux:#43; the same lines, its data groups included): one ✓ line per
  *   login scope this Server approved (and those an update waiting in Approve
  *   update adds, marked), then "Messages" and "Files": no login scope reads
  *   them, so "Can't see", unless the App posts as an account here (its Bot
@@ -101,6 +178,10 @@ export function InstalledAppPrivacy({
   dataAccessSummary,
   privacyPolicyUrl = null,
   sender,
+  scopesForEveryone = false,
+  accessForEveryone = false,
+  description,
+  extra,
 }: {
   canManage: boolean;
   access: InstalledAppAccess | null;
@@ -110,6 +191,20 @@ export function InstalledAppPrivacy({
   privacyPolicyUrl?: string | null;
   /** The account the App posts as here, while it is added or offered (not declined or removed): its handle. */
   sender?: { handle: string } | null;
+  /**
+   * A Marketplace App's details before it is added (Discover, #wg-apps-ux:#24): "What it can see in Raft" is drawn
+   * for everyone, its login lines from what the App declares; what it reads with no one signed in stays the managers'.
+   */
+  scopesForEveryone?: boolean;
+  /**
+   * `access` is what this Server approved, readable by anyone (an installed App's `can_see`, a member's read): "What
+   * it can see in Raft" is drawn for them whole, what it reads with no one signed in included.
+   */
+  accessForEveryone?: boolean;
+  /** A line under the heading (before it is added: that adding approves what the cards list). */
+  description?: ReactNode;
+  /** One more card, the grid's whole width, after the two (before it is added: its agent text). */
+  extra?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   const titleId = useId();
@@ -117,50 +212,19 @@ export function InstalledAppPrivacy({
   const keepsTitleId = useId();
   const sees = access ? appPrivacySeesLines(access.approvedScopes, access.pendingScopes ? { requestedScopes: access.pendingScopes } : null) : null;
   const reads = access ? appPrivacyReadsLines(access.approvedGroups, access.pendingGroups ? { requestedGroups: access.pendingGroups } : null) : null;
-  const cannotSee = formatMessage({ id: "apps.detail.privacy.cannotSee" });
   return (
     <section aria-labelledby={titleId} className="@container stack-y-3" data-testid="connected-app-privacy">
       <h3 id={titleId} className="text-subhead font-semibold text-foreground">{formatMessage({ id: "apps.detail.privacy.title" })}</h3>
+      {description}
       <div className="grid gap-3 @xl:grid-cols-2">
-        {canManage && sees && reads ? (
+        {(canManage || scopesForEveryone || accessForEveryone) && sees && reads ? (
           <Card aria-labelledby={seesTitleId} render={<section />} data-testid="connected-app-privacy-sees">
             <CardHeader>
               <CardTitle id={seesTitleId}>{formatMessage({ id: "apps.detail.privacy.sees.title" })}</CardTitle>
               <CardDescription>{helperText(formatMessage({ id: "apps.detail.privacy.sees.checkedBy" }), { why: "audience", about: "app access" })}</CardDescription>
             </CardHeader>
             <CardContent className="stack-y-2">
-              <ul className="stack-y-1">
-                {sees.map((line) => (
-                  <PrivacyLine key={line.key} yes testId="connected-app-privacy-sees-line"><LineText line={line} /></PrivacyLine>
-                ))}
-                <PrivacyLine yes={Boolean(sender)} testId="connected-app-privacy-messages">
-                  <span>{formatMessage({ id: "apps.detail.privacy.messages" })}</span>
-                  <Text.Sans size="small" variant="note">
-                    {sender ? formatMessage({ id: "apps.detail.privacy.messages.viaSender" }, { handle: sender.handle }) : cannotSee}
-                  </Text.Sans>
-                </PrivacyLine>
-                <PrivacyLine yes={Boolean(sender)} testId="connected-app-privacy-files">
-                  <span>{formatMessage({ id: "apps.detail.privacy.files" })}</span>
-                  <Text.Sans size="small" variant="note">
-                    {sender ? formatMessage({ id: "apps.detail.privacy.files.viaSender" }, { handle: sender.handle }) : cannotSee}
-                  </Text.Sans>
-                </PrivacyLine>
-              </ul>
-              {reads.length > 0 ? (
-                <>
-                  {/* A group of its own: a step of space above it, so it doesn't read as the last line's note. */}
-                  <Text.Sans size="small" variant="note" render={<p />} className="pt-2" data-testid="connected-app-privacy-reads-title">{formatMessage({ id: "apps.detail.privacy.reads.title" })}</Text.Sans>
-                  <ul className="stack-y-1">
-                    {reads.map((line) => (
-                      <PrivacyLine key={line.key} yes testId="connected-app-privacy-reads-line"><LineText line={line} /></PrivacyLine>
-                    ))}
-                  </ul>
-                </>
-              ) : (
-                <Text.Sans size="small" variant="note" render={<p />} className="pt-2" data-testid="connected-app-privacy-reads-none">
-                  {formatMessage({ id: "apps.detail.privacy.reads.none" })}
-                </Text.Sans>
-              )}
+              <AppAccessLines sees={sees} reads={canManage || accessForEveryone ? reads : null} sender={sender ?? null} />
             </CardContent>
           </Card>
         ) : null}
@@ -171,7 +235,8 @@ export function InstalledAppPrivacy({
           </CardHeader>
           <CardContent className="stack-y-2">
             {dataAccessSummary ? (
-              <p className="break-words text-callout text-foreground" data-testid="connected-app-privacy-keeps-text">{dataAccessSummary}</p>
+              // Its lines as the developer wrote them (the editor keeps them, #17622).
+              <p className="whitespace-pre-line break-words text-callout text-foreground" data-testid="connected-app-privacy-keeps-text">{dataAccessSummary}</p>
             ) : (
               <Text.Sans size="small" variant="muted" render={<p />} data-testid="connected-app-privacy-keeps-none">
                 {helperText(formatMessage({ id: "apps.detail.privacy.keeps.none" }), { why: "audience", about: "app data" })}
@@ -184,6 +249,7 @@ export function InstalledAppPrivacy({
             ) : null}
           </CardContent>
         </Card>
+        {extra ? <div className="@xl:col-span-2">{extra}</div> : null}
       </div>
     </section>
   );
@@ -203,7 +269,8 @@ function lastCellSpan(count: number): string {
  * "Basic information" on an installed App's detail (App detail v6): only the
  * facts the App's record has: who made it, its website, its privacy policy
  * and where to get help (each a link, shown only when the App declared it),
- * its category and when it last changed. Two columns in the panel, three once
+ * its category, where it is shared (an App built here for this Server only)
+ * and when it last changed. Two columns in the panel, three once
  * it is wide; the last cell spans what its row has left.
  */
 export function InstalledAppInformation({
@@ -215,6 +282,7 @@ export function InstalledAppInformation({
   category,
   updatedAt,
   headShowsMaker = false,
+  sharing = null,
 }: {
   developer: string;
   homepageUrl: string | null;
@@ -227,6 +295,8 @@ export function InstalledAppInformation({
   updatedAt: string | null;
   /** The detail's head already says who makes it and links its website (an MCP App's): they aren't repeated here. */
   headShowsMaker?: boolean;
+  /** Where it is shared, for an App built here whose reach is known ("Only this server"); null: no such fact. */
+  sharing?: string | null;
 }) {
   const { formatMessage, formatDate } = useIntl();
   const titleId = useId();
@@ -249,6 +319,7 @@ export function InstalledAppInformation({
       value: <ConnectedAppUrlLink url={supportUrl} label={supportLabel} />,
     }] : []),
     { key: "category", term: formatMessage({ id: "apps.detail.category" }), value: formatMessage({ id: CONNECTED_APP_CATEGORY_LABEL_ID[category] ?? "settings.connectedApps.categoryOther" }) },
+    ...(sharing ? [{ key: "sharing", term: formatMessage({ id: "apps.detail.sharing" }), value: sharing }] : []),
     ...(updated ? [{ key: "updated", term: formatMessage({ id: "apps.detail.updated" }), value: updated }] : []),
   ];
   return (

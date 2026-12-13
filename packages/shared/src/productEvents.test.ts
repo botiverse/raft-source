@@ -22,6 +22,7 @@ import {
   COMPUTER_CONNECT_STAGES,
   COMPUTER_CONNECT_VIA,
   COMPUTERS_LIST_RUNTIMES,
+  DEVICE_LOGIN_PAGE_ENTRIES,
   COMPUTERS_LIST_SORT_RUNTIMES,
   NOTIFICATION_SETTINGS_MOBILE_DELAYS,
   NOTIFICATION_SETTINGS_PREVIEW_MODES,
@@ -122,6 +123,7 @@ test("the product event registry changes only on purpose", () => {
     "conversation_mute_changed",
     "desktop_computer_migration_finished",
     "desktop_download_requested",
+    "device_login_page_viewed",
     "drafts_item_opened",
     "drafts_page_viewed",
     "email_verification_sent",
@@ -485,6 +487,7 @@ test("gated feature events: Drafts carry fixed values only", () => {
   for (const source of ["web", "desktop", "ios", "android"] as const) {
     assert.equal(validateProductEvent("drafts_page_viewed", { drafts: "2-5" }, source).ok, true, source);
     assert.equal(validateProductEvent("drafts_item_opened", { place: "task" }, source).ok, true, source);
+    assert.equal(validateProductEvent("drafts_item_opened", { place: "artifact" }, source).ok, true, source);
   }
   assert.equal(validateProductEvent("drafts_page_viewed", { drafts: "2-5" }, "server").ok, false, "a client event");
   assert.equal(validateProductEvent("drafts_page_viewed", {}, "web").ok, false, "the count bucket is required");
@@ -798,12 +801,17 @@ test("sidebar_action_selected and activity_action_selected: every client, fixed 
 });
 
 // Ginny/huxijin via Lagoon, 2026-11-12 (#proj-mobile:66f15a50): the store rating prompt request.
-test("app_rating_prompt_requested: iOS and Android only, a required trigger, nothing else", () => {
+// 1.33 (#proj-seo:#1): agent_reply_received and an optional store distribution.
+test("app_rating_prompt_requested: iOS and Android only, a required trigger, an optional distribution, nothing else", () => {
   for (const source of ["ios", "android"] as const) {
-    for (const trigger of ["task_result_viewed", "action_card_approved"]) {
+    for (const trigger of ["task_result_viewed", "action_card_approved", "agent_reply_received"]) {
       assert.deepEqual(validateProductEvent("app_rating_prompt_requested", { trigger }, source), { ok: true, event: "app_rating_prompt_requested" });
+      for (const distribution of ["app_store", "google_play"]) {
+        assert.deepEqual(validateProductEvent("app_rating_prompt_requested", { trigger, distribution }, source), { ok: true, event: "app_rating_prompt_requested" });
+      }
     }
   }
+  assert.deepEqual(validateProductEvent("app_rating_prompt_requested", { trigger: "agent_reply_received", distribution: "testflight" }, "ios"), { ok: false, reason: "invalid_property_value", property: "distribution" });
   for (const source of ["web", "desktop", "harmonyos", "server"] as const) {
     assert.deepEqual(validateProductEvent("app_rating_prompt_requested", { trigger: "task_result_viewed" }, source), { ok: false, reason: "source_not_allowed" });
   }
@@ -1590,5 +1598,29 @@ test("computer_connect_progress: server only, stage and via required, closed enu
   assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "attached", via: "cli", since_requested: "45s" }, "server"), { ok: false, reason: "invalid_property_value", property: "since_requested" });
   for (const extra of ["grant_id", "computer_id", "machine_name", "server_slug", "user_code"]) {
     assert.deepEqual(validateProductEvent("computer_connect_progress", { stage: "attached", via: "cli", [extra]: "x" }, "server"), { ok: false, reason: "unknown_property", property: extra });
+  }
+});
+
+test("computer_connect_progress: request_viewed is a stage, after requested", () => {
+  assert.deepEqual(COMPUTER_CONNECT_STAGES.slice(0, 2), ["requested", "request_viewed"]);
+  assert.equal(validateProductEvent("computer_connect_progress", { stage: "request_viewed", via: "cli", since_requested: "under_30s" }, "server").ok, true);
+});
+
+test("device_login_page_viewed: web clients only, signed_in and entry required, never the code or the request", () => {
+  for (const source of ["web", "desktop"] as const) {
+    for (const entry of DEVICE_LOGIN_PAGE_ENTRIES) {
+      for (const signed_in of [true, false]) {
+        assert.deepEqual(validateProductEvent("device_login_page_viewed", { signed_in, entry }, source), { ok: true, event: "device_login_page_viewed" }, `${source} ${entry} ${signed_in}`);
+      }
+    }
+  }
+  for (const source of ["server", "ios", "android", "harmonyos"] as const) {
+    assert.deepEqual(validateProductEvent("device_login_page_viewed", { signed_in: true, entry: "code" }, source), { ok: false, reason: "source_not_allowed" }, source);
+  }
+  assert.deepEqual(validateProductEvent("device_login_page_viewed", { entry: "code" }, "web"), { ok: false, reason: "missing_property", property: "signed_in" });
+  assert.deepEqual(validateProductEvent("device_login_page_viewed", { signed_in: true }, "web"), { ok: false, reason: "missing_property", property: "entry" });
+  assert.deepEqual(validateProductEvent("device_login_page_viewed", { signed_in: true, entry: "link" }, "web"), { ok: false, reason: "invalid_property_value", property: "entry" });
+  for (const extra of ["user_code", "request_id", "client_name", "grant_kind"]) {
+    assert.deepEqual(validateProductEvent("device_login_page_viewed", { signed_in: true, entry: "code", [extra]: "x" }, "web"), { ok: false, reason: "unknown_property", property: extra });
   }
 });

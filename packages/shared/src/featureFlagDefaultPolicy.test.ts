@@ -7,7 +7,7 @@ import {
   featureFlagDefaultPolicyFromEnv,
   parseFeatureFlagsDefaultOn,
 } from "./featureFlagDefaultPolicy";
-import { PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY } from "./featureFlags";
+import { MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY } from "./featureFlags";
 
 const off = { key: "some_feature_v0", defaultEnabled: false };
 
@@ -38,12 +38,18 @@ test("default-on: a stored-off fallback answers on, except for exceptions", () =
   assert.equal(effectiveDefaultEnabled({ key: "wiki_v0", defaultEnabled: false }, policy), false);
   // Focus is half built (state only, no delivery yet): off on staging too.
   assert.equal(effectiveDefaultEnabled({ key: "agent_focus_v0", defaultEnabled: false }, policy), false);
+  // Dictation accel routing stays off under default-on (external relay URL + staged rollout).
+  assert.equal(effectiveDefaultEnabled({ key: "dictation_via_accel_v0", defaultEnabled: false }, policy), false);
   // App notification wake rules: a staged rollout through allow rules, off on staging too.
   assert.equal(effectiveDefaultEnabled({ key: "app_notification_wake_rules_v0", defaultEnabled: false }, policy), false);
   // History-only system messages: not until the RisingWave counts_unread migration lands, off on staging too.
   assert.equal(effectiveDefaultEnabled({ key: "system_messages_history_only", defaultEnabled: false }, policy), false);
   // Worker v1 is half built (no scope checks yet): off on staging too.
   assert.equal(effectiveDefaultEnabled({ key: "worker_v1", defaultEnabled: false }, policy), false);
+  // The workspace tabs shell is half built (it lands in phases): off on staging too.
+  assert.equal(effectiveDefaultEnabled({ key: "workspace_tabs_v0", defaultEnabled: false }, policy), false);
+  // Apps in the phone's navigation bar land in phases (#proj-mobile:#455, #proj-workspace:#503): off on staging too.
+  assert.equal(effectiveDefaultEnabled({ key: "tab_bar_apps_v1", defaultEnabled: false }, policy), false);
   // The DM reply placement prompt (#triage:#540) is on the standard policy: off in production, on under staging's default-on.
   const dmReplyPlacement = { key: "dm_reply_placement_prompt", defaultEnabled: false };
   assert.deepEqual(describeEffectiveDefault(dmReplyPlacement, policy), { enabled: true, source: "default_on" });
@@ -75,7 +81,7 @@ test("exception entries: exact keys, `prefix_*` entries, and a reason for every 
 
 test("flags under security review stay off under default-on (Tenny, task #255)", () => {
   const policy = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
-  for (const key of ["prepared_request_card_v0", "data_export_v0", "external_invite_card_v0", "app_release_notes_v0"]) {
+  for (const key of ["prepared_request_card_v0", "data_export_v0", "external_invite_card_v0", "app_release_notes_v0", "agent_create_external_card_v0"]) {
     assert.match(featureFlagDefaultOnException(key) ?? "", /^security: /, key);
     assert.equal(effectiveDefaultEnabled({ key, defaultEnabled: false }, policy), false, key);
   }
@@ -87,7 +93,9 @@ test("Sign in with Raft in the desktop browser is no longer held off (review clo
   assert.equal(effectiveDefaultEnabled({ key: "desktop_browser_raft_sign_in_v0", defaultEnabled: false }, policy), true);
 });
 
-test("the person's rail places (rail_places_v0, code-only) are on in staging and off with no row elsewhere", () => {
+// The web reads workspace_tabs_v0 for the person's places since #proj-workspace:#500; rail_places_v0 stays for the
+// Compose apps of botiverse/mobile (their wide rail), which still read it.
+test("the Compose apps' rail places (rail_places_v0) are on in staging and off with no row elsewhere", () => {
   const staging = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
   assert.equal(featureFlagDefaultOnException("rail_places_v0"), null);
   assert.equal(effectiveDefaultEnabled({ key: "rail_places_v0", defaultEnabled: false }, staging), true);
@@ -104,7 +112,7 @@ test("minimum supported mobile build gates stay off under default-on", () => {
 
 test("flags under staged acceptance stay off under default-on", () => {
   const policy = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
-  for (const key of ["inbox_row_position_v1"]) {
+  for (const key of ["composer_live_markdown_v0", "to_answer_list"]) {
     assert.match(featureFlagDefaultOnException(key) ?? "", /^acceptance: /, key);
     assert.equal(effectiveDefaultEnabled({ key, defaultEnabled: false }, policy), false, key);
   }
@@ -116,4 +124,12 @@ test("people_activity_rows_v0 (code-only, read side, #proj-raft-ui:#321) stays o
   assert.match(featureFlagDefaultOnException(PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY) ?? "", /^needs a peer that is not ready: /);
   assert.equal(effectiveDefaultEnabled({ key: PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY, defaultEnabled: false }, staging), false);
   assert.equal(effectiveDefaultEnabled({ key: PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY, defaultEnabled: false }, featureFlagDefaultPolicyFromEnv({})), false);
+});
+
+test("mcp_account_model (#wg-apps-ux:#61) stays off under default-on until a rule turns it on: it needs the backfill and a clean diff first", () => {
+  const staging = featureFlagDefaultPolicyFromEnv({ FEATURE_FLAGS_DEFAULT_ON: "1" });
+  assert.equal(MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, "mcp_account_model");
+  assert.match(featureFlagDefaultOnException(MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY) ?? "", /^data: /);
+  assert.equal(effectiveDefaultEnabled({ key: MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, defaultEnabled: false }, staging), false);
+  assert.equal(effectiveDefaultEnabled({ key: MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, defaultEnabled: false }, featureFlagDefaultPolicyFromEnv({})), false);
 });

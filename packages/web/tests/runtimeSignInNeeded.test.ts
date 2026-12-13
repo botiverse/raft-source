@@ -38,7 +38,6 @@ test("only while it is down, and not while another state already says why", () =
     assert.equal(runtimeSignInNeededOf({ activity, ...login }), false, activity);
   }
   assert.equal(runtimeSignInNeededOf({ activity: "offline", ...login, blocked: "computer_offline" }), false);
-  assert.equal(runtimeSignInNeededOf({ activity: "offline", ...login, paused: true }), false);
   assert.equal(runtimeSignInNeededOf({ activity: "offline", ...login, likelyOnline: true }), false);
   assert.equal(runtimeSignInNeededOf({ activity: "offline", ...login, isExternal: true }), false);
 });

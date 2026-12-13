@@ -67,6 +67,8 @@ test("message resolve command prints a canonical citation row", async () => {
               sender_description: "我是谁",
               content: "review this",
             },
+            // The Server answers a CLI that declares message-frames with the writing it measured in.
+            measured_writing: "frames",
           },
         };
       },
@@ -84,8 +86,37 @@ test("message resolve command prints a canonical citation row", async () => {
   ]);
   assert.deepEqual(stderr, []);
   const output = stdout.join("");
-  assert.match(output, /\[target=#proj-runtime msg=abcd1234 time=.* type=human\]/);
-  assert.match(output, /@xxchan — 我是谁: review this/);
+  assert.equal(output, "[target=#proj-runtime msg=abcd1234 time=2026-05-28 00:00:00Z type=human frames=1] @xxchan: review this\n[raft about who=@xxchan by=self]\n│ 我是谁\n");
+});
+
+test("message resolve against a Server that names no writing (an older or rolled-back one) prints the writing from before", async () => {
+  const { io, stdout } = memoryIo();
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          message: {
+            message_id: "abcd9999-0000-0000-0000-000000000000",
+            channel_type: "channel",
+            channel_name: "proj-runtime",
+            timestamp: "2026-05-28T00:00:00.000Z",
+            sender_type: "human",
+            sender_name: "xxchan",
+            sender_description: "Maintainer",
+            content: "review this",
+          },
+          body_page: { from: 0, next: null, total_bytes: 11 },
+        },
+      }),
+    }) as any,
+  });
+  await messageResolveCommand.handler(ctx, "abcd9999");
+  assert.equal(stdout.join(""), "[target=#proj-runtime msg=abcd9999 time=2026-05-28 00:00:00Z type=human] @xxchan — Maintainer: review this\n");
 });
 
 test("message resolve records the printed message as seen by its exact seq, never a boundary; --forwarded records nothing", async () => {

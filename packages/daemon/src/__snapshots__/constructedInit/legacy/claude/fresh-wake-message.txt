@@ -9,7 +9,7 @@ note: driver: supportsNativeStandingPrompt=true standingPromptRefreshesOnResume=
 ===================================================================
 --- standing-prompt.md
 +++ this-case
-@@ -210,0 +211,7 @@
+@@ -233,0 +234,7 @@
 +## Working through sub-agents
 +
 +Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.
@@ -22,18 +22,18 @@ note: driver: supportsNativeStandingPrompt=true standingPromptRefreshesOnResume=
 ## carrier
 SpawnContext.standingPrompt: = standing prompt
 
-## first input (790 chars, sha256:74112c7a550c06cc, does not contain the standing prompt)
+## first input (830 chars, sha256:2a4f07905b415730, does not contain the standing prompt)
 <memory-index file="MEMORY.md" size="0.1 KB" complete="true" note="no need to re-read MEMORY.md unless you change it">
-# Alice
-
-## Role
-Keeps the release notes
-
-## Key Knowledge
-- No notes yet.
-
-## Active Context
-- First startup.
+  │ # Alice
+  │ 
+  │ ## Role
+  │ Keeps the release notes
+  │ 
+  │ ## Key Knowledge
+  │ - No notes yet.
+  │ 
+  │ ## Active Context
+  │ - First startup.
 </memory-index>
 
 [Raft inbox notice:

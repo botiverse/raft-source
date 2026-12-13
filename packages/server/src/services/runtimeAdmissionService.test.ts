@@ -4,8 +4,12 @@ import {
   projectExistingAgentRuntimeOptions as projectExistingAgentRuntimeOptionsFor,
   projectNewAgentRuntimeOptions as projectNewAgentRuntimeOptionsFor,
   projectSetupRuntimeOptions,
+  DEFAULT_RUNTIME_ADMISSION_POLICY,
+  newAgentAdmittedRuntimeIds,
   resolveOptionRaftCapabilities,
   resolveRuntimeAdmissionPolicy,
+  runtimeAdmissionFlagKeys,
+  runtimeAdmissionPolicyFrom,
   runtimeOptionProjectionFromHeaders,
 } from "./runtimeAdmissionService";
 import { KIMI_SDK_FORM_DEFINITION_REF } from "./runtimeFormDefinitionService";
@@ -240,13 +244,103 @@ test("an agent can switch into an OAR-only runtime its Computer reports", () => 
 });
 
 test("server setup never offers an OAR-only runtime", () => {
-  assert.equal(projectSetupRuntimeOptions(["qwen", "qoder", "dsh", "codex"]).some((option) => ["qwen", "qoder", "dsh"].includes(option.runtimeId)), false);
+  assert.equal(projectSetupRuntimeOptions(["qwen", "qoder", "dsh", "bottega", "codex"]).some((option) => ["qwen", "qoder", "dsh", "bottega"].includes(option.runtimeId)), false);
 });
 
-test("with no flag-gated runtime a failing flag store disables nothing", async () => {
+test("a failing flag store disables exactly the flag-gated runtimes (Bottega, Muse Code, Devin CLI): fail closed", async () => {
   const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, async () => { throw new Error("db down"); });
-  assert.deepEqual([...policy.disabledRuntimeIds], []);
+  assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin"]);
 });
+
+// #oar-raft:#79, #oar-raft:#102, #oar-raft:#105: Bottega, Muse Code and Devin CLI
+// are OAR-only like Qwen Code, Qoder and DeepSeek Harness, but admitted only behind their default-off flags.
+test("the flag-gated runtimes are Bottega, Muse Code and Devin CLI, behind agent_runtime_oar_bottega, agent_runtime_oar_muse and agent_runtime_oar_devin", () => {
+  assert.deepEqual(runtimeAdmissionFlagKeys(), ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin"]);
+  assert.deepEqual([...DEFAULT_RUNTIME_ADMISSION_POLICY.disabledRuntimeIds], ["bottega", "muse", "devin"]);
+  assert.deepEqual(
+    RUNTIMES.filter((runtime) => runtime.flagGated).map((runtime) => runtime.id),
+    [...DEFAULT_RUNTIME_ADMISSION_POLICY.disabledRuntimeIds],
+  );
+});
+
+for (const flag of [true, false]) {
+  test(`Bottega with agent_runtime_oar_bottega ${flag ? "on" : "off"}: ${flag ? "offered where the Computer reports it" : "never offered for a new agent or a switch; an agent on it keeps it"}`, async () => {
+    const asked: string[] = [];
+    const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
+      asked.push(...requests.map((request) => request.key));
+      return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_bottega" }));
+    }) as never);
+    assert.deepEqual(asked, ["agent_runtime_oar_bottega", "agent_runtime_oar_muse", "agent_runtime_oar_devin"]);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["muse", "devin"] : ["bottega", "muse", "devin"]);
+    assert.deepEqual(runtimeAdmissionPolicyFrom((key) => flag && key === "agent_runtime_oar_bottega"), policy);
+
+    const created = projectNewAgentRuntimeOptionsFor(["bottega", "codex"], WEB, policy).find((option) => option.runtimeId === "bottega");
+    if (flag) {
+      assert.equal(created?.canSelectInThisContext, true);
+      assert.deepEqual(created?.runtimeFormV2, { protocolVersion: 2 });
+      // Not reported by the Computer: offered, not selectable.
+      assert.equal(projectNewAgentRuntimeOptionsFor([], WEB, policy).find((option) => option.runtimeId === "bottega")?.canSelectInThisContext, false);
+    } else {
+      assert.equal(created, undefined);
+    }
+    assert.equal(newAgentAdmittedRuntimeIds(policy).includes("bottega"), flag);
+    const switchable = projectExistingAgentRuntimeOptionsFor(["bottega", "codex"], "codex", WEB, policy);
+    assert.equal(switchable.some((option) => option.runtimeId === "bottega"), flag);
+    // An agent already on it keeps it (its row, its form), flag or not.
+    const current = projectExistingAgentRuntimeOptionsFor(["bottega"], "bottega", WEB, policy).find((option) => option.runtimeId === "bottega");
+    assert.equal(current?.current, true);
+    assert.equal(current?.canSelectInThisContext, true);
+    assert.equal(current?.admissionReason, flag ? null : "feature_flag_off");
+  });
+}
+
+for (const flag of [true, false]) {
+  test(`Muse Code with agent_runtime_oar_muse ${flag ? "on" : "off"}: ${flag ? "offered where the Computer reports it" : "never offered for a new agent or a switch; an agent on it keeps it"}`, async () => {
+    const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
+      return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_muse" }));
+    }) as never);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "devin"] : ["bottega", "muse", "devin"]);
+    const created = projectNewAgentRuntimeOptionsFor(["muse", "codex"], WEB, policy).find((option) => option.runtimeId === "muse");
+    if (flag) {
+      assert.equal(created?.canSelectInThisContext, true);
+      assert.deepEqual(created?.runtimeFormV2, { protocolVersion: 2 });
+      assert.equal(projectNewAgentRuntimeOptionsFor([], WEB, policy).find((option) => option.runtimeId === "muse")?.canSelectInThisContext, false);
+    } else {
+      assert.equal(created, undefined);
+    }
+    assert.equal(newAgentAdmittedRuntimeIds(policy).includes("muse"), flag);
+    const switchable = projectExistingAgentRuntimeOptionsFor(["muse", "codex"], "codex", WEB, policy);
+    assert.equal(switchable.some((option) => option.runtimeId === "muse"), flag);
+    const current = projectExistingAgentRuntimeOptionsFor(["muse"], "muse", WEB, policy).find((option) => option.runtimeId === "muse");
+    assert.equal(current?.current, true);
+    assert.equal(current?.canSelectInThisContext, true);
+    assert.equal(current?.admissionReason, flag ? null : "feature_flag_off");
+  });
+}
+
+for (const flag of [true, false]) {
+  test(`Devin CLI with agent_runtime_oar_devin ${flag ? "on" : "off"}: ${flag ? "offered where the Computer reports it" : "never offered for a new agent or a switch; an agent on it keeps it"}`, async () => {
+    const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, (async (requests: Array<{ key: string }>) => {
+      return requests.map((request) => ({ key: request.key, enabled: flag && request.key === "agent_runtime_oar_devin" }));
+    }) as never);
+    assert.deepEqual([...policy.disabledRuntimeIds], flag ? ["bottega", "muse"] : ["bottega", "muse", "devin"]);
+    const created = projectNewAgentRuntimeOptionsFor(["devin", "codex"], WEB, policy).find((option) => option.runtimeId === "devin");
+    if (flag) {
+      assert.equal(created?.canSelectInThisContext, true);
+      assert.deepEqual(created?.runtimeFormV2, { protocolVersion: 2 });
+      assert.equal(projectNewAgentRuntimeOptionsFor([], WEB, policy).find((option) => option.runtimeId === "devin")?.canSelectInThisContext, false);
+    } else {
+      assert.equal(created, undefined);
+    }
+    assert.equal(newAgentAdmittedRuntimeIds(policy).includes("devin"), flag);
+    const switchable = projectExistingAgentRuntimeOptionsFor(["devin", "codex"], "codex", WEB, policy);
+    assert.equal(switchable.some((option) => option.runtimeId === "devin"), flag);
+    const current = projectExistingAgentRuntimeOptionsFor(["devin"], "devin", WEB, policy).find((option) => option.runtimeId === "devin");
+    assert.equal(current?.current, true);
+    assert.equal(current?.canSelectInThisContext, true);
+    assert.equal(current?.admissionReason, flag ? null : "feature_flag_off");
+  });
+}
 
 const evaluateAntigravity = (enabled: boolean) => async (requests: Array<{ key: string }>) =>
   requests.map((request) => ({ key: request.key, enabled: enabled && request.key === "agent_runtime_oar_antigravity" }));
@@ -256,7 +350,8 @@ const evaluateAntigravity = (enabled: boolean) => async (requests: Array<{ key: 
 for (const flag of [true, false]) {
   test(`Antigravity is offered for new agents and switches with agent_runtime_oar_antigravity ${flag ? "on" : "off"}`, async () => {
     const policy = await resolveRuntimeAdmissionPolicy({ serverId: "s", userId: "u" }, evaluateAntigravity(flag) as never);
-    assert.deepEqual([...policy.disabledRuntimeIds], []);
+    // Only the default-off flag-gated runtimes (off here) are disabled.
+    assert.deepEqual([...policy.disabledRuntimeIds], ["bottega", "muse", "devin"]);
 
     const created = projectNewAgentRuntimeOptionsFor(["antigravity"], WEB, policy).find((option) => option.runtimeId === "antigravity");
     assert.equal(created?.availableForNew, true);

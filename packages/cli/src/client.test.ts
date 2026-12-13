@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 import type { AgentContext } from "./auth/env";
-import { hasForwardedResolveCapability, hasPlanUpgradeCardCapability, MANUAL_CONTEXT_CAPABILITY, PLAN_UPGRADE_CARD_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
-import { ApiClient } from "./client";
+import { hasColumnZeroCapability, hasForwardedResolveCapability, hasMessageFramesCapability, hasPlanUpgradeCardCapability, MANUAL_CONTEXT_CAPABILITY, MESSAGE_FRAMES_CAPABILITY, PLAN_UPGRADE_CARD_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+import { readRefusal } from "@botiverse/raft-shared/src/refusal";
+import { ApiClient, cliDeclaresMessageFrames } from "./client";
 import { CliError } from "./core/errors";
 import {
   __setCliTransportTraceSinkForTest,
@@ -19,6 +23,17 @@ import { afterEach, beforeEach } from "vitest";
 let previousJsonTransport: ReturnType<typeof setJsonTransportForTests>;
 beforeEach(() => { previousJsonTransport = setJsonTransportForTests(globalFetchJsonTransport); });
 afterEach(() => { setJsonTransportForTests(previousJsonTransport); });
+// A refused profile key is remembered on disk (state/credentialRefusalMemory.ts):
+// each test gets its own state directory, never the host's Raft home.
+let stateDir: string;
+beforeEach(() => {
+  stateDir = mkdtempSync(path.join(tmpdir(), "raft-client-test-"));
+  process.env.SLOCK_CLI_STATE_DIR = stateDir;
+});
+afterEach(() => {
+  delete process.env.SLOCK_CLI_STATE_DIR;
+  rmSync(stateDir, { recursive: true, force: true });
+});
 
 const ctx: AgentContext = {
   agentId: "agent-1",
@@ -53,8 +68,17 @@ test("ApiClient marks requests as slock CLI traffic", async () => {
   const headers = new Headers(calls[0].headers);
   assert.equal(headers.get("X-Raft-Client"), "cli");
   // The Manual context contract, that it posts plan:upgrade cards, `inbox read`, `message resolve --forwarded`, then the first-party app entries this CLI carries (artifacts).
-  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,message-resolve-body-pages@1,reminder-app-cli@1,guide-app:artifacts@6`);
+  assert.equal(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER), `${MANUAL_CONTEXT_CAPABILITY},action-card:plan:upgrade@1,inbox-items@1,message-resolve-forwarded@1,message-resolve-body-pages@1,reminder-app-cli@1,guide-app:artifacts@6,message-frames@1`);
   assert.equal(hasForwardedResolveCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
+  // This CLI is built with the frames writing on, so it declares that it prints and reads it (derived from the switch: clientMessageFramesOff.test.ts).
+  assert.equal(hasMessageFramesCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), true);
+  // What a command that composes its own text prints in (`raft task view`): the writing declared here.
+  assert.equal(cliDeclaresMessageFrames(), true);
+  // Not declared yet: `column-zero@1` claims this CLI's printers never put someone else's text at the start of a line, and
+  // one `todo` row of columnZeroGuard.test.ts is still open (a failed answer's sentence is printed as it comes, with a value of the
+  // daemon's inside it). Declaring it is a deliberate act: close that row first.
+  assert.equal(hasColumnZeroCapability(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), false);
+  assert.doesNotMatch(String(headers.get(RAFT_CLIENT_CAPABILITIES_HEADER)), /column-zero/i);
   assert.equal(headers.get("X-Agent-Id"), "agent-1");
   assert.equal(headers.get("X-Server-Id"), "server-1");
 });
@@ -85,6 +109,7 @@ test("ApiClient declares it can post plan:upgrade cards on JSON and multipart re
     const declared = new Headers(call.headers).get(RAFT_CLIENT_CAPABILITIES_HEADER);
     assert.ok(declared?.split(",").includes(PLAN_UPGRADE_CARD_CAPABILITY), String(declared));
     assert.equal(hasPlanUpgradeCardCapability(declared), true);
+    assert.ok(declared?.split(",").includes(MESSAGE_FRAMES_CAPABILITY), String(declared));
   }
 });
 
@@ -321,6 +346,30 @@ test("ApiClient fails closed on expired or unapproved attachment redirects witho
   }
 
   assert.equal(calls.length, 3, "the rejected same-origin redirect must not receive a second request");
+});
+
+test("ApiClient reads a refused answer's sentence and next step from the fields the shared readRefusal reads, in its order", async () => {
+  // The Server's guard (packages/server/src/services/columnZeroRefusalGuard.test.ts) prints a body through readRefusal as the
+  // envelope would. This holds the client's own reading (client.ts parseJsonResponse) to it: `error` before `message`,
+  // `suggestedNextAction` before `suggested_next_action`.
+  const original = globalThis.fetch;
+  const bodies = [
+    { error: "E sentence.", message: "M sentence.", suggestedNextAction: "S step.", suggested_next_action: "T step.", code: "X" },
+    { message: "M sentence.", suggested_next_action: "T step.", code: "X" },
+    { error: "E sentence.", code: "X" },
+  ];
+  try {
+    for (const body of bodies) {
+      globalThis.fetch = (async () => new Response(JSON.stringify(body), { status: 409, headers: { "content-type": "application/json" } })) as typeof fetch;
+      const response = await new ApiClient(ctx).request("POST", "/internal/agent-api/send", { content: "hi" });
+      const shared = readRefusal(body);
+      assert.equal(response.ok, false);
+      assert.equal(response.error, shared.error, JSON.stringify(body));
+      assert.equal(response.suggestedNextAction ?? undefined, shared.suggestedNextAction, JSON.stringify(body));
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
 });
 
 test("ApiClient keeps a binary route's JSON refusal body and its step, as the JSON path does", async () => {
@@ -957,8 +1006,9 @@ async function refusedCredentialError(
 
 test("a revoked or unknown agent key stops the command: not retryable, exit 77, the Server's code", async () => {
   for (const code of ["agent_credential_revoked", "agent_credential_unknown"]) {
+    // A key of its own per code: a refused key is answered from memory after (client.credentialRefusalMemory.test.ts).
     const err = await refusedCredentialError(
-      { ...ctx, profileSlug: "my-bot" },
+      { ...ctx, token: `token-${code}`, profileSlug: "my-bot" },
       401,
       { error: "Invalid agent credential", code, errorCode: code },
     );

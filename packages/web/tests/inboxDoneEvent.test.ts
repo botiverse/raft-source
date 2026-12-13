@@ -25,7 +25,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { default: api } = await import("../src/api/client");
 const { ACTIVITY_DONE_UPDATED_EVENT } = await import("@botiverse/raft-shared");
 
@@ -79,14 +79,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { flagOn?: boolean; inbox?: Record<string, unknown> } = {}) {
+function reset(opts: { inbox?: Record<string, unknown> } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   useMessageStore.setState({ currentUserId: "user-me", currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: [] as never, dmChannels: [] });
   useInboxStore.setState({
@@ -200,22 +199,20 @@ test("a joint row is left to the sync pull (its seqs are another server's)", asy
   } finally { restore(); }
 });
 
-for (const [name, opts] of [["flag on", { flagOn: true }], ["flag off", { flagOn: false }]] as const) {
-  test(`undone of a row done here: its Done hold is released, the row alone is read (row_undone) and inserted, no list read (${name})`, async () => {
-    reset({ ...opts, inbox: { items: [dmRow(), row()], totalCount: 2, allCount: 2, totalUnreadCount: 1, activeUnreadCount: 1 } });
-    try {
-      emitDone({ rowKind: "dm", rowId: "dm-618", done: true, position: "7" });
-      assert.deepEqual(keys(), ["channel-older"]);
-      served = [dmRow(), row()];
-      emitDone({ rowKind: "dm", rowId: "dm-618", done: false, position: null });
-      await settle();
-      assert.deepEqual(listReads(), [], "no full Activity reload");
-      assert.deepEqual(rowReads().map(({ ids, reason, trigger }) => ({ ids, reason, trigger })), [{ ids: "dm-618", reason: "position_reread", trigger: "row_undone" }]);
-      assert.deepEqual(keys(), ["dm-618", "channel-older"]);
-      assert.equal(useInboxStore.getState().totalCount, 2);
-    } finally { restore(); }
-  });
-}
+test("undone of a row done here: its Done hold is released, the row alone is read (row_undone) and inserted, no list read", async () => {
+  reset({ inbox: { items: [dmRow(), row()], totalCount: 2, allCount: 2, totalUnreadCount: 1, activeUnreadCount: 1 } });
+  try {
+    emitDone({ rowKind: "dm", rowId: "dm-618", done: true, position: "7" });
+    assert.deepEqual(keys(), ["channel-older"]);
+    served = [dmRow(), row()];
+    emitDone({ rowKind: "dm", rowId: "dm-618", done: false, position: null });
+    await settle();
+    assert.deepEqual(listReads(), [], "no full Activity reload");
+    assert.deepEqual(rowReads().map(({ ids, reason, trigger }) => ({ ids, reason, trigger })), [{ ids: "dm-618", reason: "position_reread", trigger: "row_undone" }]);
+    assert.deepEqual(keys(), ["dm-618", "channel-older"]);
+    assert.equal(useInboxStore.getState().totalCount, 2);
+  } finally { restore(); }
+});
 
 test("undone of a row already listed (the device that did it put it back) reads nothing", async () => {
   reset({ inbox: { items: [dmRow(), row()], totalCount: 2, allCount: 2 } });

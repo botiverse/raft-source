@@ -98,7 +98,7 @@ test("status forwards phase status to where the execute went, signed for the ope
   const [call, ...more] = actionCalls(calls, fx);
   assert.ok(call); assert.equal(more.length, 0);
   assert.equal(call.raw, JSON.stringify({ version: 2, phase: "status", operation_id: op.operationId, locale: "zh-CN" }), "no URL, no token, no client_request_id");
-  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500 }, "the 2.5 s budget, raw text for the strict parser");
+  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500, context: { appId: fx.client.id, serverId: fx.server.id } }, "the 2.5 s budget, raw text for the strict parser; the App and Server for a refusal's log line");
   assert.equal(call.header.typ, "raft-card-action+jwt");
   const [attempt] = await db.select().from(linkCardAttempts).where(and(eq(linkCardAttempts.operationId, op.operationId), eq(linkCardAttempts.phase, "status")));
   assert.ok(attempt, "the status attempt is recorded before anything is sent");

@@ -73,6 +73,10 @@ export function ThreadRepliesLoadFailed({ onRetry, retryTestId, unavailableFrom 
   const traceIdRef = useRef<string | null | undefined>(undefined);
   if (traceIdRef.current === undefined) traceIdRef.current = takeRecentFailedRequestTraceId();
   const traceId = traceIdRef.current;
+  // With Retry on offer and nothing to add, the title and the button say it all: no body.
+  const body = unavailableFrom
+    ? formatMessage({ id: "message.threadPanel.unavailableBody" }, { server: unavailableFrom })
+    : onRetry ? null : formatMessage({ id: "message.messageItem.threadUnavailable" });
   return (
     <div className="flex flex-col px-3 pt-3">
       <Banner
@@ -87,10 +91,12 @@ export function ThreadRepliesLoadFailed({ onRetry, retryTestId, unavailableFrom 
           </Button>
         ) : undefined}
       >
-        {unavailableFrom
-          ? formatMessage({ id: "message.threadPanel.unavailableBody" }, { server: unavailableFrom })
-          : formatMessage({ id: onRetry ? "message.threadPanel.loadFailedBody" : "message.messageItem.threadUnavailable" })}
-        {traceId ? <span className="mt-1 block"><TraceIdNote traceId={traceId} /></span> : null}
+        {body || traceId ? (
+          <>
+            {body}
+            {traceId ? <span className="mt-1 block"><TraceIdNote traceId={traceId} /></span> : null}
+          </>
+        ) : undefined}
       </Banner>
     </div>
   );

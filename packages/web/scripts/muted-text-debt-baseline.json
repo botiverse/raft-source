@@ -8,9 +8,6 @@
   "src/apps/artifacts/ArtifactAttachment.tsx": {
     "colours": 2
   },
-  "src/apps/artifacts/ArtifactAuthor.tsx": {
-    "colours": 1
-  },
   "src/apps/artifacts/ArtifactAuthorFilter.tsx": {
     "colours": 2
   },
@@ -18,9 +15,6 @@
     "colours": 1
   },
   "src/apps/artifacts/ArtifactBacklinksList.tsx": {
-    "colours": 2
-  },
-  "src/apps/artifacts/ArtifactCardBadges.tsx": {
     "colours": 1
   },
   "src/apps/artifacts/ArtifactCardExcerpt.tsx": {
@@ -56,9 +50,6 @@
   "src/apps/artifacts/ArtifactConversationFilter.tsx": {
     "colours": 1
   },
-  "src/apps/artifacts/ArtifactDashboardRows.tsx": {
-    "colours": 2
-  },
   "src/apps/artifacts/ArtifactDetailsTitle.tsx": {
     "colours": 1
   },
@@ -84,7 +75,7 @@
     "colours": 1
   },
   "src/apps/artifacts/ArtifactMessageCard.tsx": {
-    "colours": 2
+    "colours": 1
   },
   "src/apps/artifacts/ArtifactPageError.tsx": {
     "colours": 1
@@ -113,34 +104,10 @@
   "src/apps/artifacts/ArtifactShownFilePath.tsx": {
     "colours": 1
   },
-  "src/apps/artifacts/ArtifactTile.tsx": {
-    "colours": 1
-  },
   "src/apps/artifacts/ArtifactVersionHistory.tsx": {
     "colours": 2
   },
   "src/apps/artifacts/PublicArtifactSendPreview.tsx": {
-    "colours": 1
-  },
-  "src/assistant/AssistantContextChip.tsx": {
-    "colours": 2
-  },
-  "src/assistant/AssistantConversation.tsx": {
-    "colours": 3
-  },
-  "src/assistant/AssistantOtterSettings.tsx": {
-    "colours": 1
-  },
-  "src/assistant/DelegatedReceiptCard.tsx": {
-    "colours": 1
-  },
-  "src/assistant/DelegatedReceiptLines.tsx": {
-    "colours": 2
-  },
-  "src/assistant/WeChatConnectDialog.tsx": {
-    "colours": 2
-  },
-  "src/assistant/WeChatConnectionView.tsx": {
     "colours": 1
   },
   "src/components/actions/ActionCard.tsx": {
@@ -152,7 +119,7 @@
   "src/components/actions/ActionCardFormSheet.tsx": {
     "colours": 1
   },
-  "src/components/actions/ActionCardSpecCard.tsx": {
+  "src/components/actions/ActionCardSpecButton.tsx": {
     "colours": 1
   },
   "src/components/actions/ActionCardSpecRenderer.tsx": {
@@ -179,11 +146,8 @@
   "src/components/agent/AgentAppAccessTab.tsx": {
     "colours": 13
   },
-  "src/components/agent/AgentAppGrantsRow.tsx": {
-    "colours": 2
-  },
   "src/components/agent/AgentAppRow.tsx": {
-    "colours": 3
+    "colours": 1
   },
   "src/components/agent/AgentConnections.tsx": {
     "colours": 4
@@ -196,9 +160,6 @@
   },
   "src/components/agent/AgentHostedRuntimeUsage.tsx": {
     "colours": 8
-  },
-  "src/components/agent/AgentMcpAppRow.tsx": {
-    "colours": 2
   },
   "src/components/agent/AgentNowCard.tsx": {
     "colours": 3
@@ -218,11 +179,8 @@
   "src/components/agent/AppEventFilterButton.tsx": {
     "colours": 1
   },
-  "src/components/agent/AppGrantAbilities.tsx": {
-    "colours": 1
-  },
   "src/components/agent/channelMemberParts.tsx": {
-    "colours": 4
+    "colours": 3
   },
   "src/components/agent/EnvVarEntryRow.tsx": {
     "colours": 1
@@ -305,9 +263,6 @@
   "src/components/agentContextView/ViewContextMenuGroup.tsx": {
     "colours": 1
   },
-  "src/components/agentMigration/AgentMigrationSection.tsx": {
-    "colours": 1
-  },
   "src/components/agentMigration/HostedMigrationReview.tsx": {
     "colours": 2
   },
@@ -339,7 +294,7 @@
     "colours": 3
   },
   "src/components/auth/AccountIdentitySetupPage.tsx": {
-    "colours": 6
+    "colours": 5
   },
   "src/components/auth/AuthBootstrapStatus.tsx": {
     "colours": 2
@@ -423,7 +378,7 @@
     "colours": 2
   },
   "src/components/channel/ChannelSlackBridgeField.tsx": {
-    "colours": 2
+    "colours": 1
   },
   "src/components/channel/ConnectYourServersDialog.tsx": {
     "colours": 1
@@ -456,7 +411,7 @@
     "colours": 2
   },
   "src/components/handoff/HandoffCreateFlow.tsx": {
-    "colours": 9
+    "colours": 8
   },
   "src/components/handoff/HandoffDialog.tsx": {
     "colours": 1
@@ -549,7 +504,7 @@
     "colours": 1
   },
   "src/components/member/RolePermissionHelpDialog.tsx": {
-    "colours": 2
+    "colours": 1
   },
   "src/components/message/AgentTypingLine.tsx": {
     "colours": 2
@@ -586,6 +541,12 @@
   },
   "src/components/message/DateDivider.tsx": {
     "colours": 1
+  },
+  "src/components/message/DelegatedReceiptCard.tsx": {
+    "colours": 1
+  },
+  "src/components/message/DelegatedReceiptLines.tsx": {
+    "colours": 2
   },
   "src/components/message/ExternalIdentityPreviewCard.tsx": {
     "colours": 5
@@ -668,9 +629,6 @@
   "src/components/notifications/NotificationLevelSubmenu.tsx": {
     "colours": 1
   },
-  "src/components/oauth/RequestedScopeConsent.tsx": {
-    "colours": 6
-  },
   "src/components/onboarding/ReferralSourcePrompt.tsx": {
     "colours": 1
   },
@@ -684,7 +642,7 @@
     "colours": 2
   },
   "src/components/onboarding/ServerSetupRuntimeRows.tsx": {
-    "colours": 7
+    "colours": 6
   },
   "src/components/onboarding/SetupDesktopDownload.tsx": {
     "colours": 1
@@ -719,19 +677,10 @@
   "src/components/settings/AppPermissionAccessRow.tsx": {
     "colours": 1
   },
-  "src/components/settings/AppPromptTextPanels.tsx": {
-    "colours": 1
-  },
-  "src/components/settings/AppWhenToUseField.tsx": {
-    "colours": 1
-  },
   "src/components/settings/ArchivedAgentsSection.tsx": {
     "colours": 1
   },
   "src/components/settings/ArchivedChannelsSection.tsx": {
-    "colours": 1
-  },
-  "src/components/settings/AssistantSettingChanges.tsx": {
     "colours": 1
   },
   "src/components/settings/ConnectedAppBot.tsx": {
@@ -762,7 +711,7 @@
     "colours": 6
   },
   "src/components/settings/mcpApps/McpAppMemberAccounts.tsx": {
-    "colours": 3
+    "colours": 2
   },
   "src/components/settings/mcpApps/McpAppServerSection.tsx": {
     "colours": 4
@@ -781,9 +730,6 @@
   },
   "src/components/settings/mcpApps/McpOAuthClientFields.tsx": {
     "colours": 7
-  },
-  "src/components/settings/mcpApps/McpProbeResultPanel.tsx": {
-    "colours": 3
   },
   "src/components/settings/notifications/PauseAndScheduleCard.tsx": {
     "colours": 2
@@ -816,7 +762,7 @@
     "colours": 1
   },
   "src/components/settings/SlackBridgeSetupWizard.tsx": {
-    "colours": 10
+    "colours": 7
   },
   "src/components/settings/TwoStepVerificationSection.tsx": {
     "colours": 4
@@ -954,7 +900,7 @@
     "colours": 12
   },
   "src/features/agent/AgentRuntimeErrorNotice.tsx": {
-    "colours": 3
+    "colours": 1
   },
   "src/features/agent/AgentStatusBadge.tsx": {
     "colours": 2
@@ -970,9 +916,6 @@
   },
   "src/features/agent/AgentUsageTab.tsx": {
     "colours": 1
-  },
-  "src/features/agent/AgentVoiceSection.tsx": {
-    "colours": 2
   },
   "src/features/agent/CreateAgentDialog.tsx": {
     "colours": 8
@@ -1020,10 +963,10 @@
     "colours": 1
   },
   "src/features/apps/IntegrationsSection.tsx": {
-    "colours": 5
+    "colours": 4
   },
   "src/features/apps/MarketplaceListingDetail.tsx": {
-    "colours": 3
+    "colours": 1
   },
   "src/features/channel/ActivityMutedBadge.tsx": {
     "colours": 1
@@ -1089,7 +1032,7 @@
     "colours": 3
   },
   "src/features/computer/MachineInfoSection.tsx": {
-    "colours": 6
+    "colours": 5
   },
   "src/features/computer/OthersAgentsOnComputerDialog.tsx": {
     "colours": 2
@@ -1131,7 +1074,7 @@
     "colours": 3
   },
   "src/features/computer/WorkspacesSection.tsx": {
-    "colours": 3
+    "colours": 2
   },
   "src/features/conversation-outline/ConversationOutline.tsx": {
     "colours": 4
@@ -1151,13 +1094,7 @@
   "src/features/keyboard-shortcuts/ShortcutSendKeyNote.tsx": {
     "colours": 1
   },
-  "src/features/login-with-raft/AccountLoginPanel.tsx": {
-    "colours": 2
-  },
   "src/features/login-with-raft/EmbeddedLoginSetup.tsx": {
-    "colours": 3
-  },
-  "src/features/login-with-raft/LoginAppDetailsCard.tsx": {
     "colours": 1
   },
   "src/features/login-with-raft/LoginFaqCard.tsx": {
@@ -1260,7 +1197,7 @@
     "colours": 1
   },
   "src/features/settings/labs/LabsSection.tsx": {
-    "colours": 3
+    "colours": 2
   },
   "src/features/settings/notifications/ServerNotificationsLink.tsx": {
     "colours": 1
@@ -1272,7 +1209,7 @@
     "colours": 2
   },
   "src/features/settings/server/PublicVisibilitySection.tsx": {
-    "colours": 3
+    "colours": 2
   },
   "src/features/settings/sso/SsoConnectionCard.tsx": {
     "colours": 4
@@ -1359,7 +1296,7 @@
     "colours": 1
   },
   "src/pages/HumanLoginSetupPage.tsx": {
-    "colours": 6
+    "colours": 3
   },
   "src/pages/IntegrationInvitePage.tsx": {
     "colours": 3

@@ -8,6 +8,7 @@ import { ChannelKindIcon } from "../channel/channelKindIcon";
 import { channelKindIconProps } from "../channel/channelKind";
 import { SidebarCellList } from "../../features/sidebar/rows/SidebarCellList";
 import { sidebarItemClass } from "../../features/sidebar/rows/sidebarRowClasses";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /** What the offline frame shows (OfflineServerLayout): the server and its channel rows from the device. */
 export interface OfflineFrame {
@@ -27,6 +28,7 @@ export interface OfflineFrame {
 export const OfflineChannelRows = memo(function OfflineChannelRows({ channels }: {
   channels: readonly Channel[];
 }) {
+  const { formatMessage } = useIntl();
   if (channels.length === 0) return null;
   return (
     <SidebarCellList data-testid="offline-sidebar-channels">
@@ -45,7 +47,7 @@ export const OfflineChannelRows = memo(function OfflineChannelRows({ channels }:
               <ChannelKindIcon {...channelKindIconProps(channel, false)} size={16} />
             </SidebarItemChannelIcon>
             <SidebarItemContent className="items-center">
-              <SidebarItemTitle>{channel.name}</SidebarItemTitle>
+              <SidebarItemTitle>{channelDisplayName(channel, { formatMessage }).text}</SidebarItemTitle>
             </SidebarItemContent>
           </SidebarItem>
       ))}

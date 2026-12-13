@@ -1,7 +1,7 @@
 import type { ArtifactId, ArtifactViewerData } from "@botiverse/raft-shared";
 import { isArtifactFramedKind } from "@botiverse/raft-shared";
 
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { readsAsOutsider } from "./artifactOwnServer";
 
 /**

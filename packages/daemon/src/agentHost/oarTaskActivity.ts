@@ -57,14 +57,29 @@ interface TrackedTask {
   lastEventAtMs: number;
 }
 
+export interface OarTaskRowsOptions {
+  /**
+   * Whether a `task_updated` event with `status: "running" | "pending"` may
+   * reopen an already-ended task. Default `true` (e.g. OpenCode child status
+   * updates). Disabled for Codex (`false`), where MultiAgentV2 `send_message`
+   * (`MessageDeliveryMode::QueueOnly`) emits `subAgentActivity(interacted)` →
+   * `task_updated(running)` without starting a child turn; an ended Codex
+   * child reopens only on its own `turn_active` (`turn/started`, #proj-runtime:#156).
+   */
+  reopenOnTaskUpdated?: boolean;
+}
+
 export class OarTaskRows {
   private readonly tasks = new Map<string, TrackedTask>();
   /** Model events observed on a child session before `task_started` arrives (e.g. DSH seq=0 descriptor). */
   private readonly pendingSessionModels = new Map<string, string>();
   /** Model events observed on an `agentPath` before `task_started` arrives. */
   private readonly pendingPathModels = new Map<string, string>();
+  private readonly reopenOnTaskUpdated: boolean;
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(private readonly now: () => number = Date.now, options: OarTaskRowsOptions = {}) {
+    this.reopenOnTaskUpdated = options.reopenOnTaskUpdated ?? true;
+  }
 
   /**
    * Every OAR task still running (sub-agents, shell commands, and remote MCP
@@ -156,7 +171,7 @@ export class OarTaskRows {
     return undefined;
   }
 
-  onTaskEvent(event: TaskEvent): OarTaskRow | null {
+  onTaskEvent(event: TaskEvent, options?: { forceReopen?: boolean }): OarTaskRow | null {
     if (event.kind === "task_started") {
       const isAgent = event.taskType === "agent";
       const isRemote = event.taskType === "tool";
@@ -182,13 +197,18 @@ export class OarTaskRows {
     }
     const task = this.tasks.get(event.taskId);
     if (!task) return null;
-    task.lastEventAtMs = this.now();
     if (event.kind === "task_updated") {
-      // Codex: the parent gave an ended child more work, under the same task.
-      if (task.ended && event.status !== "running" && event.status !== "pending") return null;
+      if (task.ended) {
+        const canReopen = (options?.forceReopen === true || this.reopenOnTaskUpdated)
+          && (event.status === "running" || event.status === "pending");
+        if (!canReopen) return null;
+      }
+      task.lastEventAtMs = this.now();
       task.ended = false;
+      task.stopped = false;
       return task.isAgent ? this.row(event.taskId, task, "progress", "Subagent working") : null;
     }
+    task.lastEventAtMs = this.now();
     return task.ended ? null : this.end(event.taskId, task, event.status);
   }
 
@@ -273,6 +293,25 @@ export class OarTaskRows {
           && task.startedAt === caller
         : taskId === event.sessionId || task.childSessionId === event.sessionId;
       if (owns) return entry;
+    }
+    return null;
+  }
+
+  /**
+   * #proj-runtime:#156: Codex child thread `turn/started` (`turn_active`).
+   * An already-running task only refreshes its liveness timestamp; an ended
+   * child task (completed, failed, or stopped) reopens because the child
+   * thread genuinely started a new turn (e.g. `followup_task`).
+   */
+  onChildTurnActive(childSessionId: string): OarTaskRow | null {
+    for (const [taskId, task] of this.tasks) {
+      if (!task.isAgent || (task.childSessionId !== childSessionId && taskId !== childSessionId)) continue;
+      task.lastEventAtMs = this.now();
+      if (!task.ended) return null;
+      task.ended = false;
+      task.stopped = false;
+      task.stopRequested = false;
+      return this.row(taskId, task, "progress", "Subagent working");
     }
     return null;
   }

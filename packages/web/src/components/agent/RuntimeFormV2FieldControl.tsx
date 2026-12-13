@@ -1,6 +1,6 @@
 import { isTypedCustomValue } from "./runtimeChoiceOptionId";
 import { Card, CardDescription, CardHeader, CardLeading, CardTitle, Checkbox, Input, helperText } from "@botiverse/raft-ui";
-import { useCallback, useContext, useId, useMemo } from "react";
+import { lazy, Suspense, useCallback, useContext, useId, useMemo } from "react";
 import type { ChangeEvent } from "react";
 import {
   isRuntimeFormV2FieldRequired,
@@ -9,16 +9,59 @@ import {
   runtimeFormV2SourceStatus,
 } from "@botiverse/raft-runtime-form";
 import type { RuntimeFormV2ChoiceOption, RuntimeFormV2Field, RuntimeFormV2Sources, RuntimeFormV2Value, RuntimeFormV2Values } from "@botiverse/raft-runtime-form";
-import { getRuntimeDisplayName } from "@botiverse/raft-shared";
+import {
+  PI_BUILTIN_PROVIDER_MODELS,
+  getRuntimeDisplayName,
+  normalizeComputerReleaseVersion,
+  staticComputerFeatureRequirementForAgent,
+  staticComputerModelOptionMinVersion,
+} from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { Field, RuntimeFormV2StringMapField, RuntimeSelectControl } from "./RuntimeConfigFields";
 import { RuntimeFormV2ChoiceCombobox } from "./RuntimeChoiceCombobox";
 import type { RuntimeOption } from "./RuntimeConfigFields";
 import { RuntimeFormV2SourceStatusLine } from "./RuntimeFormV2SourceStatusLine";
 import { RuntimeFormV2HintText } from "./RuntimeFormV2HintText";
+import { ModelVendorIcon } from "../icons/RuntimeBrandIcon";
+import { modelVendorIconId } from "../icons/aiBrandIconIds";
 import { runtimeModelHintId } from "../../utils/runtimeCapabilityHint";
 import { RuntimeUpgradeTargetContext } from "../../features/computer/runtimeUpgradeTarget";
 import { classifyUnavailableModelReason, resolveModelUpgradeHint } from "../../features/computer/runtimeModelUpgradeHint";
+import { formatComputerFeaturePickerSentence } from "../../features/agent/computerFeatureUpgradeState";
+import type { ModelPickerComputerFeatureGap } from "./RuntimeFormV2ComputerUpgradeLine";
+
+// Lazy-loaded so plain-node form tests do not import machineStore / useComputerUpgradeCard.
+const RuntimeFormV2ComputerUpgradeLine = lazy(() => import("./RuntimeFormV2ComputerUpgradeLine").then((m) => ({ default: m.RuntimeFormV2ComputerUpgradeLine })));
+
+function serverListedBuiltInModelId(providerId: unknown, modelText: string): string | null {
+  const trimmed = modelText.trim();
+  if (!trimmed) return null;
+  if (typeof providerId === "string" && providerId.trim().length > 0) {
+    const providerKey = providerId.trim();
+    if (!(providerKey in PI_BUILTIN_PROVIDER_MODELS)) return null;
+    const models = PI_BUILTIN_PROVIDER_MODELS[providerKey] ?? [];
+    if (models.some((candidate) => candidate.id === trimmed)) return trimmed;
+    const prefixed = `${providerKey}/${trimmed}`;
+    if (models.some((candidate) => candidate.id === prefixed)) return prefixed;
+    return null;
+  }
+  const slash = trimmed.indexOf("/");
+  if (slash > 0) {
+    const inferredProvider = trimmed.slice(0, slash);
+    const models = PI_BUILTIN_PROVIDER_MODELS[inferredProvider] ?? [];
+    if (models.some((candidate) => candidate.id === trimmed)) return trimmed;
+  }
+  return null;
+}
+
+function sourceHasLiveBuiltInModels(source: RuntimeFormV2Sources[string] | undefined): boolean {
+  if (!source || source.status !== "live") return false;
+  if (Array.isArray(source.options) && source.options.length > 0) return true;
+  if (source.optionsByParent && typeof source.optionsByParent === "object") {
+    return Object.values(source.optionsByParent).some((list) => Array.isArray(list) && list.length > 0);
+  }
+  return false;
+}
 
 const RUNTIME_FORM_V2_EMPTY_CHOICE = "__runtime_form_v2_default__";
 
@@ -45,7 +88,7 @@ export function RuntimeFormV2FieldControl({
   onChange: (key: string, value: RuntimeFormV2Value) => void;
   error: string | undefined;
   editing: boolean;
-  onRetrySource?: (sourceId: string) => void;
+  onRetrySource?: (sourceId: string, options?: { force?: boolean }) => void;
   retryingSourceIds: readonly string[];
 }) {
   const { formatMessage } = useIntl();
@@ -55,12 +98,37 @@ export function RuntimeFormV2FieldControl({
   const value = values[fieldKey];
   const text = typeof value === "string" ? value : "";
   const secretKept = editing && field.kind === "secret";
-  const toRuntimeOptionV2 = useCallback((option: RuntimeFormV2ChoiceOption): RuntimeOption => ({
-    value: option.value,
-    label: option.label,
-    ...(option.description ? { description: option.description } : {}),
-    ...(option.unavailable === true ? { disabled: true } : {}),
-  }), []);
+  const isModelField = fieldKey === "model";
+  const effectiveRuntimeId = runtimeId ?? upgradeTarget?.runtimeId;
+  const computerVersion = upgradeTarget?.computerVersion ?? null;
+  const toRuntimeOptionV2 = useCallback((option: RuntimeFormV2ChoiceOption): RuntimeOption => {
+    const icon = isModelField && modelVendorIconId(option.value, { label: option.label })
+      ? <ModelVendorIcon modelId={option.value} label={option.label} className="size-4 text-foreground-muted" />
+      : undefined;
+    const minComputerVersion = isModelField && effectiveRuntimeId
+      ? staticComputerModelOptionMinVersion({
+          runtime: effectiveRuntimeId,
+          model: option.value,
+          computerVersion,
+        })
+      : null;
+    const minRequirement = minComputerVersion
+      ? formatMessage({ id: "agent.runtimeFormV2.computerVersion.needsVersion" }, { min: minComputerVersion })
+      : null;
+    const description = option.description && minRequirement
+      ? formatMessage(
+          { id: "agent.runtimeFormV2.computerVersion.optionMetaJoin" },
+          { description: option.description, requirement: minRequirement },
+        )
+      : (option.description ?? minRequirement ?? undefined);
+    return {
+      value: option.value,
+      label: option.label,
+      ...(description ? { description } : {}),
+      ...(option.unavailable === true ? { disabled: true } : {}),
+      ...(icon ? { icon } : {}),
+    };
+  }, [computerVersion, effectiveRuntimeId, formatMessage, isModelField]);
   // Every field bound to an option source (the Computer's models) gets a
   // bottom-of-list "Refresh list" action inside the dropdown (v5 unified
   // refresh UX): it re-requests the source with `?refresh=1`, bypassing cache.
@@ -86,7 +154,6 @@ export function RuntimeFormV2FieldControl({
   // disabled, a disabled group after the list ("Not available on this
   // computer"). The reason is plain text.
   const unavailableSource = field.kind !== "derived_select" && field.optionSourceId ? sources[field.optionSourceId]?.unavailableOptions : undefined;
-  const effectiveRuntimeId = runtimeId ?? upgradeTarget?.runtimeId;
   const modelUpgradeHint = useMemo(
     () => (fieldKey === "model"
       ? resolveModelUpgradeHint({
@@ -98,7 +165,49 @@ export function RuntimeFormV2FieldControl({
       : null),
     [effectiveRuntimeId, fieldKey, sourceStatus, unavailableSource, upgradeTarget?.runtimeVersion],
   );
-  const hasBelowStatusLine = Boolean((sourceStatus || modelUpgradeHint) && field.kind !== "derived_select" && field.optionSourceId);
+  // #proj-runtime:#150: Computer-version notice for the selected model:
+  // - Advisory: Antigravity explicit model on Computer < 1.25.8 (warns, saving stays allowed).
+  // - Blocked (editing only): Built-in server-listed model absent from this Computer's live catalog.
+  const computerFeatureGap = useMemo<ModelPickerComputerFeatureGap | null>(() => {
+    if (!isModelField || !effectiveRuntimeId || !text.trim()) return null;
+    const staticGap = staticComputerFeatureRequirementForAgent({
+      runtime: effectiveRuntimeId,
+      model: text,
+      computerVersion,
+    });
+    if (staticGap) {
+      return {
+        behaviour: "advisory",
+        runtime: effectiveRuntimeId,
+        model: text.trim(),
+        minVersion: staticGap.minVersion,
+        currentVersion: staticGap.currentVersion,
+      };
+    }
+    if (
+      editing
+      && effectiveRuntimeId === "builtin"
+      && sourceId
+      && sourceHasLiveBuiltInModels(sources[sourceId])
+      && choices?.kind === "select"
+    ) {
+      const listedId = serverListedBuiltInModelId(values.providerId, text);
+      if (listedId && !choices.options.some((option) => option.value === text || option.value === listedId)) {
+        return {
+          behaviour: "blocked",
+          runtime: "builtin",
+          model: listedId,
+          minVersion: null,
+          currentVersion: normalizeComputerReleaseVersion(computerVersion),
+        };
+      }
+    }
+    return null;
+  }, [choices, computerVersion, editing, effectiveRuntimeId, isModelField, sourceId, sources, text, values.providerId]);
+  const hasBelowStatusLine = Boolean(
+    ((sourceStatus || modelUpgradeHint) && field.kind !== "derived_select" && field.optionSourceId)
+    || computerFeatureGap,
+  );
   // Server hint copy may carry inline Markdown links (https only). When a
   // source status or upgrade hint is shown directly below the control, it takes
   // the single message slot instead of stacking the generic server field hint.
@@ -140,15 +249,20 @@ export function RuntimeFormV2FieldControl({
                   { runtime: runtimeName },
                 )
               : option.reason;
+        const label = typeof option.label === "string" && option.label ? option.label : option.value;
+        const icon = isModelField && modelVendorIconId(option.value, { label })
+          ? <ModelVendorIcon modelId={option.value} label={label} className="size-4 text-foreground-muted" />
+          : undefined;
         return {
           value: option.value,
-          label: typeof option.label === "string" && option.label ? option.label : option.value,
+          label,
           disabled: true,
           group,
           ...(description ? { description } : {}),
+          ...(icon ? { icon } : {}),
         };
       });
-  }, [effectiveRuntimeId, unavailableSource, formatMessage]);
+  }, [effectiveRuntimeId, unavailableSource, formatMessage, isModelField]);
   const listedOptions = useMemo(
     () => (choices?.kind === "select" ? choices.options.map(toRuntimeOptionV2) : NO_RUNTIME_OPTIONS),
     [choices, toRuntimeOptionV2],
@@ -222,7 +336,7 @@ export function RuntimeFormV2FieldControl({
       );
     default: {
       const status = sourceStatus;
-      const statusLine = (status || modelUpgradeHint) && field.optionSourceId ? (
+      const sourceLine = (status || modelUpgradeHint) && field.optionSourceId ? (
         <RuntimeFormV2SourceStatusLine
           status={status}
           upgradeHint={modelUpgradeHint}
@@ -233,6 +347,38 @@ export function RuntimeFormV2FieldControl({
           retrying={retryingSourceIds.includes(field.optionSourceId)}
         />
       ) : null;
+      const computerVersionLine = computerFeatureGap ? (() => {
+        const fallbackSentence = formatComputerFeaturePickerSentence(formatMessage, {
+          behaviour: computerFeatureGap.behaviour,
+          runtime: computerFeatureGap.runtime,
+          model: computerFeatureGap.model,
+          minVersion: computerFeatureGap.minVersion,
+          currentVersion: computerFeatureGap.currentVersion,
+          computerName: null,
+          resolution: { kind: "reading" },
+        });
+        const fallbackNode = (
+          <div
+            className={`mt-1.5 text-caption ${computerFeatureGap.behaviour === "blocked" ? "text-danger-strong" : "text-foreground-secondary"}`}
+            data-testid={`${testId}-computer-version-notice`}
+            data-computer-feature-behaviour={computerFeatureGap.behaviour}
+          >
+            <p>{fallbackSentence}</p>
+          </div>
+        );
+        return upgradeTarget?.machineId ? (
+          <Suspense fallback={fallbackNode}>
+            <RuntimeFormV2ComputerUpgradeLine
+              machineId={upgradeTarget.machineId}
+              gap={computerFeatureGap}
+              testId={testId}
+            />
+          </Suspense>
+        ) : fallbackNode;
+      })() : null;
+      const statusLine = sourceLine && computerVersionLine
+        ? <>{sourceLine}{computerVersionLine}</>
+        : (computerVersionLine ?? sourceLine);
       if (choices?.kind === "select") {
         if (field.kind === "derived_select" && choices.options.length === 0) {
           // An effort list with nothing to offer stays visible when the

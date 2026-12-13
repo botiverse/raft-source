@@ -1,0 +1,47 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_equal_seq_different_message_shows",
+  "rule": "done_frontier_hold",
+  "title": "The first reply's seq equals the parent's by chance: it still shows, its latest message differs",
+  "why": "Both the frontier and the latest message must be the ones Done covered.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "thread",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "parent-1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 1000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "reply-1"
+      }
+    }
+  ],
+  "expect": {
+    "shown": true
+  }
+}

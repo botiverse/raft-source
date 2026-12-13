@@ -379,15 +379,16 @@ test("traceErrorMessage redacts connection strings in every form", () => {
 // constraint, never by its text (which carries the offending value).
 test("errorDiagnosisAttrs gives the SQLSTATE and constraint of a wrapped driver error, never its text", () => {
   const driver = Object.assign(new Error('duplicate key value violates unique constraint "users_email_key" DETAIL: Key (email)=(secret@example.test) already exists.'),
-    { code: "23505", constraint: "users_email_key" });
+    { code: "23505", constraint: "users_email_key", table: "users" });
   const wrapped = Object.assign(new Error("Failed query: insert into users ..."), { cause: driver });
   const attrs = errorDiagnosisAttrs(wrapped);
   assert.equal(attrs.sqlstate, "23505");
   assert.equal(attrs.db_constraint, "users_email_key");
+  assert.equal(attrs.db_table, "users");
   assert.equal(attrs.error_type, "Error");
   assert.ok(!JSON.stringify(attrs).includes("secret@example.test"));
   // A transport code is not a SQLSTATE, and a constraint that is not an identifier is dropped.
-  assert.deepEqual(errorDiagnosisAttrs(Object.assign(new Error("x"), { code: "ECONNRESET", constraint: "a b" })), { error_type: "Error" });
+  assert.deepEqual(errorDiagnosisAttrs(Object.assign(new Error("x"), { code: "ECONNRESET", constraint: "a b", table: "users" })), { error_type: "Error" });
   assert.deepEqual(errorDiagnosisAttrs("not an error"), {});
 });
 

@@ -197,7 +197,6 @@ test("flag-gated features, off, answer exactly as an unknown sibling path asked 
   for (const who of ["owner", "member"] as const) {
     await same(who, `${servers}/public-visibility`, serversUnknown, {}, "public visibility");
     await same(who, `${servers}/public-visibility`, serversUnknown, { method: "PATCH", headers: json, body: JSON.stringify({ publiclyVisible: true }) }, "public visibility");
-    await same(who, `${servers}/public-search`, serversUnknown, { method: "PATCH", headers: json, body: JSON.stringify({ publicSearchEnabled: true }) }, "public search");
   }
 
   // A person's own data export (data_export_v0): no Cache-Control of its own either.

@@ -1,12 +1,13 @@
-import { useCallback, useContext, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { currentTimeMs } from "@botiverse/raft-shared";
 
-import ConfirmDialog from "../../components/ConfirmDialog";
 import { useOwnerDocument } from "../../utils/ownerDocument";
 import { createPageOpenGate } from "./artifactPageOpenGate";
 import { ArtifactPageForkContext } from "./artifactPageForkContext";
+
+const LazyConfirmDialog = lazy(() => import("../../components/ConfirmDialog"));
 
 /**
  * The page's comment button for another server's reader, and for anyone on the public page (xxchan):
@@ -67,16 +68,18 @@ export function useArtifactPageForkAsk(): { offered: boolean; ask: () => void; d
     return false;
   }, []);
   const dialog = asked && pageFork !== null ? (
-    <ConfirmDialog
-      title={formatMessage({ id: "artifacts.fork.commentTitle" })}
-      message={formatMessage({ id: pageFork.signedOut ? "artifacts.fork.commentBodySignedOut" : "artifacts.fork.commentBody" })}
-      confirmLabel={formatMessage({ id: "artifacts.fork.inRaft" })}
-      confirmVariant="primary"
-      onConfirm={choose}
-      onClose={close}
-      finalFocus={finalFocus}
-      confirmTestId="artifact-page-fork-confirm"
-    />
+    <Suspense fallback={null}>
+      <LazyConfirmDialog
+        title={formatMessage({ id: "artifacts.fork.commentTitle" })}
+        message={formatMessage({ id: pageFork.signedOut ? "artifacts.fork.commentBodySignedOut" : "artifacts.fork.commentBody" })}
+        confirmLabel={formatMessage({ id: "artifacts.fork.inRaft" })}
+        confirmVariant="primary"
+        onConfirm={choose}
+        onClose={close}
+        finalFocus={finalFocus}
+        confirmTestId="artifact-page-fork-confirm"
+      />
+    </Suspense>
   ) : null;
   return { offered: pageFork !== null, ask, dialog };
 }

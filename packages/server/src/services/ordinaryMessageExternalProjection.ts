@@ -65,16 +65,8 @@ export const ORDINARY_MESSAGE_PRODUCER_CLASSIFICATION = {
   // A card message (RFC 082) too: classify() lets a message card's metadata
   // through, so the mirror carries its first fallback text, never an update.
   "agent_api.send": "eligible",
-  // RFC 077: sent as the owner by their assistant; bridged conversations are refused before the send.
-  "assistant.send_as_owner": "eligible",
-  // RFC 077 step 2: Raft's DM from the assistant to its owner (an agent DM, never bridged).
-  "assistant.notify": "eligible",
-  // Raft voice calls: the agent's messages to its caller (tell_user, a late answer, the call's record) in their DM (an agent DM).
-  "agent_voice_call.dm": "eligible",
   // A first-party app's message as the signed-in person (Artifacts' share: a note and a link), as if they sent it.
   "first_party_app.post_as_reader": "eligible",
-  // The owner's WeChat text, posted as the owner into their DM with their assistant (wechatBridgeWorker); a DM, never bridged.
-  "wechat_bridge.inbound": "eligible",
   // A person's seat request card to an owner (seatRequestService.postPersonCard): an action card.
   "seat_request.person_card": "excluded_action_metadata",
   // The owner's card to create the agent a seat request was for (seatRequestService.sendCreateAgentCard).

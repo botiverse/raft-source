@@ -213,6 +213,15 @@ test("message:new and message:updated emitters stay on inventoried projection su
     expectedInventory.map((entry) => entry.id).sort(),
   );
   for (const entry of expectedInventory) {
+    if (entry.event === "message:updated") {
+      const [path, marker] = entry.id.split("#");
+      const source = sources.find(file => file.rel === path)!.source;
+      const index = source.indexOf(`// message-realtime-producer: ${marker}`);
+      const preceding = source.slice(0, index).split(/\n(?:export )?async function /).at(-1)!;
+      assert.match(preceding, /await hiddenUserRooms\(/, entry.id);
+      assert.match(preceding, /const audience = excludedRooms.length \? io.except\(excludedRooms\) : io/, entry.id);
+      assert.match(source.slice(index).split("\n")[1]!, /audience\.to\(/, entry.id);
+    }
     assert.ok(entry.audience, `${entry.id} must document audience`);
     assert.ok(entry.authority, `${entry.id} must document authority`);
     assert.ok(entry.applyTarget, `${entry.id} must document applyTarget`);

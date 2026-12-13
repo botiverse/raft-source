@@ -58,6 +58,9 @@ export interface ThreadUpdatedPayload {
     createdAt?: unknown;
     updatedAt?: unknown;
     conversationContext?: unknown;
+    /** Servers since attachment previews; older ones send only `attachments`. */
+    attachmentCount?: unknown;
+    attachments?: unknown;
   } | null;
 }
 
@@ -85,6 +88,9 @@ export function projectThreadReplyFrame(
   if (typeof messageId !== "string") return null;
 
   const senderType = latest.senderType;
+  const attachmentCount = typeof latest.attachmentCount === "number" && Number.isFinite(latest.attachmentCount)
+    ? latest.attachmentCount
+    : Array.isArray(latest.attachments) ? latest.attachments.length : 0;
 
   return {
     parentMessageId,
@@ -109,6 +115,7 @@ export function projectThreadReplyFrame(
       senderAvatarUrl: typeof latest.senderAvatarUrl === "string" ? latest.senderAvatarUrl : null,
       createdAt: typeof latest.createdAt === "string" ? latest.createdAt : "",
       ...(typeof latest.updatedAt === "string" ? { updatedAt: latest.updatedAt } : {}),
+      ...(attachmentCount > 0 ? { attachmentCount } : {}),
     },
   };
 }

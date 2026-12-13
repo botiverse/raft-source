@@ -2,7 +2,7 @@ import { dbTest } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { SLACK_BRIDGE_MAX_DELIVERY_AGE_MS } from "@botiverse/raft-shared";
+import { SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION, SLACK_BRIDGE_MAX_DELIVERY_AGE_MS } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   agents,
@@ -32,7 +32,11 @@ import type {
   ProviderNeutralOutboundBindingAuthority,
   SlackBridgeRenderSnapshot,
 } from "./externalDeliveryOutboxService";
-import { digestSlackBridgeRenderSnapshot } from "./externalDeliveryOutboxService";
+import {
+  __registerExternalOutboundProviderContractForTests,
+  digestSlackBridgeRenderSnapshot,
+} from "./externalDeliveryOutboxService";
+import { parseSlackBridgeFrozenSnapshot } from "./slackBridgeFrozenSnapshot";
 import {
   __setExternalDeliveryAcceptedTransactionHookForTests,
   __setExternalDeliveryAttemptRowLockHookForTests,
@@ -59,6 +63,24 @@ const test = dbTest.extend<{ caseDatabase: void }>({
 afterEach(async () => {
   __setExternalDeliveryAcceptedTransactionHookForTests(null);
   __setExternalDeliveryAttemptRowLockHookForTests(null);
+});
+
+// These cases exercise the worker's provider-neutral rules with a provider of their own,
+// `provider-test`. The worker reads a row through the contract its row names for its
+// snapshot's provider, so that provider declares its contract here: the Slack v1 version
+// (the only one the database admits) with the Slack snapshot reader.
+let releaseTestProviderContract: (() => void) | null = null;
+beforeAll(() => {
+  releaseTestProviderContract = __registerExternalOutboundProviderContractForTests({
+    provider: "provider-test",
+    deliveryContractVersion: SLACK_BRIDGE_DELIVERY_CONTRACT_VERSION,
+    renderSnapshotSchema: "slack-bridge-render-snapshot.v5",
+    freezeRenderSnapshot: async () => { throw new Error("provider-test does not freeze snapshots"); },
+    parseFrozenSnapshot: parseSlackBridgeFrozenSnapshot,
+  });
+});
+afterAll(() => {
+  releaseTestProviderContract?.();
 });
 
 function authority(bindingId: string, bindingEpoch: number, raftChannelId: string): ProviderNeutralOutboundBindingAuthority {
@@ -992,6 +1014,23 @@ test("frozen render snapshot parser rejects unknown provider fields before autho
   });
   assert.deepEqual(calls, { runtime: 0, credential: 0, provider: 0 });
   assert.equal((await fixture.db.select().from(externalDeliveryAttempts)).length, 0);
+});
+
+test("a row whose snapshot names a provider no contract of its delivery_contract_version is for blocks as invalid before authority access", async () => {
+  const fixture = await seedFixture();
+  const current = fixture.deliveries[0].renderSnapshot as unknown as SlackBridgeRenderSnapshot;
+  const snapshot = { ...current, bindingAuthority: { ...current.bindingAuthority, provider: "feishu" } };
+  await fixture.db.update(externalOutboundDeliveries).set({
+    renderSnapshot: snapshot as unknown as Record<string, unknown>,
+    renderSnapshotDigest: digestSlackBridgeRenderSnapshot(snapshot as SlackBridgeRenderSnapshot),
+  }).where(eq(externalOutboundDeliveries.id, fixture.deliveries[0].id));
+  const calls = { runtime: 0, credential: 0, provider: 0 };
+  const result = await processExternalDeliveryPartitionHead(workerInput(fixture, dependencies({
+    runtime: activeRuntime(fixture),
+    calls,
+  })));
+  assert.deepEqual(result, { kind: "blocked", reason: "invalid_frozen_snapshot", deliveryId: fixture.deliveries[0].id });
+  assert.deepEqual(calls, { runtime: 0, credential: 0, provider: 0 });
 });
 
 test("frozen render snapshot accepts lh3.googleusercontent.com avatar and passes icon_url to Slack", async () => {
@@ -2495,3 +2534,37 @@ test("an empty body without a frozen attachment is rejected before authority acc
   assert.deepEqual(result, { kind: "blocked", reason: "invalid_frozen_snapshot", deliveryId: original.id });
   assert.deepEqual(calls, { runtime: 0, credential: 0, provider: 0 });
 });
+
+for (const stopPoint of ["resolveCurrentRuntime", "leaseCredential"] as const) {
+  test(`runtime_stopped during ${stopPoint} releases lease without writing Slack partition backoff`, async () => {
+    const fixture = await slackQueueFixture();
+    const drainingDeps = dependencies({ runtime: activeRuntime(fixture) });
+    if (stopPoint === "resolveCurrentRuntime") {
+      drainingDeps.resolveCurrentRuntime = async () => ({ blockedReason: "runtime_stopped" });
+    } else {
+      drainingDeps.leaseCredential = async () => null;
+      drainingDeps.isStopped = () => true;
+    }
+
+    const stopped = await processExternalDeliveryPartitionHead(workerInput(fixture, drainingDeps));
+    assert.deepEqual(stopped, { kind: "blocked", reason: "runtime_stopped", deliveryId: fixture.deliveries[0]!.id });
+
+    // Partition must NOT be marked authority-blocked or backed off for healthy replicas.
+    const [partition] = await fixture.db.select().from(externalDeliveryPartitions);
+    assert.equal(partition.authorityBlockedReason, null);
+    assert.equal(partition.authorityBlockedAt, null);
+    assert.equal(partition.authorityRetryAt, null);
+
+    // Delivery lease is released cleanly with original state restored.
+    const [released] = await fixture.db.select().from(externalOutboundDeliveries)
+      .where(eq(externalOutboundDeliveries.id, fixture.deliveries[0]!.id));
+    assert.equal(released.state, "queued");
+    assert.equal(released.leaseOwner, null);
+    assert.equal(released.stateReason, null);
+
+    // A healthy replica can immediately claim and accept the delivery at the same timestamp.
+    const healthy = await processExternalDeliveryPartitionHead(workerInput(fixture, dependencies({ runtime: activeRuntime(fixture) })));
+    assert.equal(healthy.kind, "attempted");
+    if (healthy.kind === "attempted") assert.equal(healthy.deliveryState, "accepted");
+  });
+}

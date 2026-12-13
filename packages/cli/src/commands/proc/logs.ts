@@ -13,7 +13,7 @@ import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { NL, writeText } from "../../core/renderer";
 import { openProcApi, procFailure, requireProcName } from "./_client";
-import { formatProcLogsFooter, formatProcLogsHeader, formatProcLogText } from "./_format";
+import { createProcLogFramer, formatProcLogEnd, formatProcLogsFooter, formatProcLogsHeader, formatProcLogText } from "./_format";
 
 interface LogsOptions {
   tail?: string;
@@ -43,9 +43,11 @@ export async function runProcLogs(ctx: CommandContext, name: string, opts: LogsO
   if (!first.ok) throw procFailure(first);
   let { job, offset } = first.data!;
   const lines = first.data!.text === "" ? 0 : first.data!.text.split("\n").length - 1;
-  writeText(ctx.io, formatProcLogsHeader(job, lines), NL, formatProcLogText(first.data!.text));
+  // The log is the job's: every line of it goes out behind the gutter, across the chunks --follow reads.
+  const framer = createProcLogFramer();
+  writeText(ctx.io, formatProcLogsHeader(job, lines), NL, formatProcLogText(framer, first.data!.text));
   if (!opts.follow) {
-    writeText(ctx.io, formatProcLogsFooter(job, "tail"), NL);
+    writeText(ctx.io, formatProcLogEnd(framer), formatProcLogsFooter(job, "tail"), NL);
     return;
   }
   const followMs = deps.followMs ?? PROC_LOGS_FOLLOW_MAX_MS;
@@ -59,9 +61,9 @@ export async function runProcLogs(ctx: CommandContext, name: string, opts: LogsO
     if (!next.ok) throw procFailure(next);
     job = next.data!.job;
     offset = next.data!.offset;
-    if (next.data!.text) writeText(ctx.io, formatProcLogText(next.data!.text));
+    if (next.data!.text) writeText(ctx.io, formatProcLogText(framer, next.data!.text));
   }
-  writeText(ctx.io, formatProcLogsFooter(job, job.state === "running" ? "follow_timeout" : "follow_exited"), NL);
+  writeText(ctx.io, formatProcLogEnd(framer), formatProcLogsFooter(job, job.state === "running" ? "follow_timeout" : "follow_exited"), NL);
 }
 
 export const procLogsCommand = defineCommand(

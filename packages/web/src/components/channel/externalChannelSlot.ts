@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useIntl } from "react-intl";
+import type { IntlShape } from "react-intl";
 import type { PaywallSurface } from "@botiverse/raft-shared";
 import { trackPaywallShown } from "../../analytics/paywall";
 import { useChannelStore } from "../../store/channelStore";
@@ -8,6 +10,7 @@ import { openUpgradeDialog } from "../../store/upgradeDialogStore";
 import type { ExternalLimitContext } from "../../store/upgradeDialogStore";
 import { isSidebarExternalOnlyChannel } from "../layout/sidebarChannelVisibility";
 import { readExternalChannelFreeLimit } from "./externalInvites";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /**
  * The Free plan's one external channel, as the entries that would start
@@ -52,15 +55,16 @@ export function holdsExternalSlot(channel: SlotChannelFields, serverId: string |
 export function externalSlotContext(
   channels: readonly SlotChannelFields[],
   serverId: string | null | undefined,
+  formatMessage: IntlShape["formatMessage"],
   exceptChannelId?: string | null,
 ): ExternalLimitContext {
   const held = channels.filter((channel) => channel.id !== exceptChannelId && holdsExternalSlot(channel, serverId));
-  return held.length === 1 ? { kind: "slot", channel: `#${held[0].name}` } : { kind: "slot" };
+  return held.length === 1 ? { kind: "slot", channel: channelDisplayName(held[0], { formatMessage }).label } : { kind: "slot" };
 }
 
 /** The same, from the stores at the moment of the click. */
-export function currentExternalSlotContext(exceptChannelId?: string | null): ExternalLimitContext {
-  return externalSlotContext(useChannelStore.getState().channels, useServerStore.getState().current?.id, exceptChannelId);
+export function currentExternalSlotContext(formatMessage: IntlShape["formatMessage"], exceptChannelId?: string | null): ExternalLimitContext {
+  return externalSlotContext(useChannelStore.getState().channels, useServerStore.getState().current?.id, formatMessage, exceptChannelId);
 }
 
 type ExternalLimitSurface = Extract<PaywallSurface, "sidebar" | "external_invite_dialog">;
@@ -72,9 +76,9 @@ type ExternalLimitSurface = Extract<PaywallSurface, "sidebar" | "external_invite
  * unprompted: the person pressed "+" or Create/Invite, not an Upgrade, so no
  * `upgrade` action (Nova, as the upload refusal's dialog).
  */
-function openExternalLimitUpgrade(surface: ExternalLimitSurface): void {
+function openExternalLimitUpgrade(surface: ExternalLimitSurface, formatMessage: IntlShape["formatMessage"]): void {
   trackPaywallShown("external_channel_free_limit", surface);
-  openUpgradeDialog("external_channel_free_limit", { surface, unprompted: true, externalContext: currentExternalSlotContext() });
+  openUpgradeDialog("external_channel_free_limit", { surface, unprompted: true, externalContext: currentExternalSlotContext(formatMessage) });
 }
 
 // The ids of the channels holding the slot, for the channel list last read:
@@ -101,6 +105,7 @@ function slotChannelsKey(channels: readonly SlotChannelFields[], serverId: strin
  * `proceed`. Clicks while that is out do nothing. Not answered yet: `proceed`.
  */
 export function useExternalLimitGate(enabled: boolean, surface: ExternalLimitSurface): (proceed: () => void) => void {
+  const { formatMessage } = useIntl();
   const serverId = useServerStore((s) => s.current?.id ?? null);
   const free = useServerStore((s) => (s.billing?.plan || s.current?.plan) === "free");
   const active = enabled && free && serverId !== null;
@@ -137,7 +142,7 @@ export function useExternalLimitGate(enabled: boolean, surface: ExternalLimitSur
         rereading.current = false;
         setAnswer({ serverId, reached });
         if (!stillHere()) return;
-        if (reached) openExternalLimitUpgrade(surface);
+        if (reached) openExternalLimitUpgrade(surface, formatMessage);
         else proceed();
       },
       () => {
@@ -145,7 +150,7 @@ export function useExternalLimitGate(enabled: boolean, surface: ExternalLimitSur
         if (stillHere()) proceed();
       },
     );
-  }, [taken, serverId, surface]);
+  }, [formatMessage, taken, serverId, surface]);
 }
 
 /**

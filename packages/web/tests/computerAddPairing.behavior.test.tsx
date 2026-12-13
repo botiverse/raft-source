@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 
 import api from "../src/api/client";
-import AddMachineDialog from "../src/components/machine/AddMachineDialog";
+import AddMachineDialog, { WAITING_HINT_DELAY_MS } from "../src/components/machine/AddMachineDialog";
 import { PAIRING_POLL_MS, PAIRING_RENEW_MS } from "../src/features/computer/useComputerPairing";
 import { useMachineStore } from "../src/store/machineStore";
 import { useServerStore } from "../src/store/serverStore";
@@ -230,6 +230,53 @@ test("two-step verification through the pairing: step up, then the same approval
   const approves = posts.filter((post) => post.url === "/computer-pairings/approve");
   assert.equal(approves.length, 2);
   assert.deepEqual(approves[1]!.body, { pairingId: PAIRING_ID, approve: true, approvalTicket: "ticket-1" });
+});
+
+test("still waiting: the hint says an \"already attached\" terminal means this Computer is connected and the window can close (#171)", async () => {
+  vi.useFakeTimers();
+  mockApi({ [CREATE_URL]: () => CREATED, "/computer-pairings/status": () => WAITING, "/computer-pairings/cancel": () => ({ ok: true }) });
+  await mountDialog();
+  assert.ok(screen.queryByTestId("add-machine-still-waiting") === null, "no hint before the delay");
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(WAITING_HINT_DELAY_MS);
+  });
+  const hint = screen.getByTestId("add-machine-still-waiting").textContent ?? "";
+  assert.ok(hint.includes("Still waiting? Check the terminal"), hint);
+  assert.ok(
+    hint.includes("above. If it says \"already attached\", the Computer you ran the command on is already connected to this server and you can close this window."),
+    hint,
+  );
+});
+
+test("already attached (#171): the command ran on a Computer already on this server, the window says so with its name and Done, and stops waiting", async () => {
+  let state: unknown = WAITING;
+  const posts = mockApi({ [CREATE_URL]: () => CREATED, "/computer-pairings/status": () => state, "/computer-pairings/cancel": () => ({ ok: true }) });
+  const view = await mountDialog();
+  assert.ok(screen.getByText("Waiting for computer to connect..."));
+
+  state = { pairingRef: PAIRING_REF, serverId: ACME_ID, state: "already_attached", expiresAt: CREATED.expiresAt, machine: { id: "machine-1", name: "mac-mini" } };
+  // Another pairing's event is not this window's.
+  await emit("computer_pairing:already_attached", { pairingRef: "someone-elses" });
+  assert.equal(posts.filter((post) => post.url === "/computer-pairings/status").length, 0);
+  await emit("computer_pairing:already_attached", { pairingRef: PAIRING_REF });
+
+  assert.ok(await screen.findByText("Already connected"));
+  assert.ok(screen.getByText("The Computer you ran the command on is already connected to this server: mac-mini"));
+  assert.ok(screen.getByRole("button", { name: "Done" }));
+  assert.ok(screen.queryByText("Waiting for computer to connect...") === null, "no longer waiting");
+  assert.ok(!pageText(view).includes(`--pair=${PAIRING_ID}`), "no command left to run");
+});
+
+test("already attached (#171) without a machine name: the window still finishes", async () => {
+  mockApi({
+    [CREATE_URL]: () => CREATED,
+    "/computer-pairings/status": () => ({ pairingRef: PAIRING_REF, serverId: ACME_ID, state: "already_attached", expiresAt: CREATED.expiresAt }),
+    "/computer-pairings/cancel": () => ({ ok: true }),
+  });
+  await mountDialog();
+  await emit("computer_pairing:already_attached", { pairingRef: PAIRING_REF });
+  assert.ok(await screen.findByText("The Computer you ran the command on is already connected to this server."));
+  assert.ok(screen.getByRole("button", { name: "Done" }));
 });
 
 test("no realtime event: the 10-second status read finds the request", async () => {

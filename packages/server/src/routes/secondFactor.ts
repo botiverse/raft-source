@@ -373,11 +373,20 @@ secondFactorRouter.patch("/passkeys/:id", async (req, res) => {
   }
 });
 
+// `signOutAll` (optional, default false; true or false only): sign out every
+// other own sign-in, not only the ones that used this passkey (removePasskey).
 secondFactorRouter.delete("/passkeys/:id", async (req, res) => {
   const passkeyId = passkeyIdParam(req, res);
   if (!passkeyId) return;
+  const signOutAll: unknown = req.body?.signOutAll;
+  if (signOutAll !== undefined && typeof signOutAll !== "boolean") {
+    refuse(res, 400, { code: "invalid_request", error: "signOutAll must be true or false." });
+    return;
+  }
   try {
-    res.json(await removePasskey({ userId: req.userId!, familyId: webSessionFamilyOf(req)!, passkeyId, answer: parseStepUpAnswer(req.body) }));
+    res.json(await removePasskey({
+      userId: req.userId!, familyId: webSessionFamilyOf(req)!, passkeyId, answer: parseStepUpAnswer(req.body), signOutAll: signOutAll === true,
+    }));
   } catch (err) {
     sendSecondFactorError(req, res, err, "Failed to remove the passkey");
   }

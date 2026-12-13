@@ -2,7 +2,7 @@ import { Button, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRow
 import { useCallback, useState } from "react";
 import type { Ref } from "react";
 import { LogOut } from "lucide-react";
-import { useAuthStore } from "../../../store/authStore";
+import { signOutOnThisDevice } from "../../../store/signOut";
 import ConfirmDialog from "../../../components/ConfirmDialog";
 import { useIntl } from "react-intl";
 import SectionHeader from "../../../components/ui/SectionHeader";
@@ -10,11 +10,11 @@ import SectionHeader from "../../../components/ui/SectionHeader";
 /** `headingRef`: the section's heading (level 3, under the settings panel's h2), focusable from script (tabIndex -1) for focus that has nowhere nearer to go. */
 export function AccountSignOutSection({ headingRef }: { headingRef?: Ref<HTMLDivElement> } = {}) {
   const { formatMessage } = useIntl();
-  const logout = useAuthStore((s) => s.logout);
   const [showConfirm, setShowConfirm] = useState(false);
   const handleOpenConfirm = useCallback(() => setShowConfirm(true), []);
   const handleCloseConfirm = useCallback(() => setShowConfirm(false), []);
-  const handleConfirmLogout = useCallback(() => { logout(); }, [logout]);
+  // Always signs out here; on the database outage a notice says the server has not confirmed yet (#proj-deploy:#50).
+  const handleConfirmLogout = useCallback(() => signOutOnThisDevice(formatMessage), [formatMessage]);
 
   return (
     <div id="sign-out" className="mb-6">

@@ -10,6 +10,7 @@ import LocalizedToastProvider from "../src/components/LocalizedToastProvider";
 import { ActionCard } from "../src/components/actions/ActionCard";
 import { useAuthStore } from "../src/store/authStore";
 import { useChannelStore } from "../src/store/channelStore";
+import { useMessageStore } from "../src/store/messageStore";
 import { resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server, ServerMember } from "../src/store/serverStore";
@@ -18,6 +19,7 @@ import { TestIntlProvider } from "./helpers/intl";
 // The dialogs are deferred chunks: loaded once here, so the card's click renders them without waiting on the import.
 await import("../src/components/channel/AddExternalMemberDialog");
 await import("../src/components/channel/ConnectYourServersDialog");
+await import("../src/features/agent/CreateExternalAgentFromCardDialog");
 
 // An agent's channel:invite_external card (#wg-rbac:#123): its message carries
 // how many addresses, never which. Everyone reads the card; only someone who
@@ -130,9 +132,13 @@ const title = (container: HTMLElement) => container.querySelector("[data-action-
 const statusLine = (container: HTMLElement) => container.querySelector("[data-action-card-status-line]")?.textContent ?? null;
 const emailsField = () => screen.queryByTestId("external-invite-emails") as HTMLTextAreaElement | null;
 
+const initialMessageState = useMessageStore.getState();
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  useMessageStore.setState(initialMessageState, true);
   useAuthStore.setState(useAuthStore.getInitialState(), true);
   useChannelStore.setState({ channels: [], dmChannels: [], channelActivity: {} } as never);
   useServerStore.setState(useServerStore.getInitialState(), true);
@@ -370,4 +376,262 @@ test("Decline closes the card through its close; it then reads Declined by <name
     assert.ok(inviteButton(container) === null && declineButton(container) === null);
     unmount();
   }
+});
+
+// action-card.v1 schemaVersion 11: the spec may hold these buttons itself, Invite people as an `open` of intent
+// invite_external and Decline as a `close`. The frame then draws none of its own for it, and runs the spec's.
+
+const msg = (key: string, en: string) => ({ key, text: { en } });
+const SPEC_INVITE = { type: "Button", props: { label: msg("actionCard.test.invitePeople", "Invite people"), action: { kind: "open", intent: "invite_external" }, emphasis: "primary" } };
+const SPEC_DECLINE = { type: "Button", props: { label: msg("actionCard.test.notNow", "Not now"), action: { kind: "close" } } };
+
+/** The card with `buttons` in its spec, in an actions row after the body. */
+function withSpecButtons(metadata: ActionCardMetadata, buttons: Record<string, unknown>): ActionCardMetadata {
+  const card = structuredClone(metadata.presentation!.card) as unknown as { spec: { root: string; elements: Record<string, { children?: string[] }> } };
+  card.spec.elements.specActions = { type: "Stack", props: { direction: "row", wrap: true, role: "actions" }, children: Object.keys(buttons) } as never;
+  Object.assign(card.spec.elements, buttons);
+  const root = card.spec.elements[card.spec.root]!;
+  root.children = [...(root.children ?? []), "specActions"];
+  return { ...metadata, presentation: { ...metadata.presentation!, card: card as never } };
+}
+
+const specButton = (container: HTMLElement, kind: "open" | "close") => container.querySelector<HTMLButtonElement>(`[data-action-card-button="${kind}"]`);
+const UNDO_WAIT = { timeout: 4000 };
+
+/** Every card the frame applied (useApplyActionCardMutation), as the message store receives it. */
+function recordApplied(): unknown[] {
+  const applied: unknown[] = [];
+  useMessageStore.setState({ updateMessage: ((patch: { actionMetadata?: unknown }) => { applied.push(patch.actionMetadata); }) as never });
+  return applied;
+}
+
+test("a spec with its own Invite people and close: the frame draws neither of its own; with only a close, the frame keeps its Invite people", () => {
+  seed("owner");
+  recordGets();
+  const both = renderCard(withSpecButtons(cardMetadata(), { invite: SPEC_INVITE, decline: SPEC_DECLINE }));
+  assert.ok(inviteButton(both.container) === null && declineButton(both.container) === null, "no frame button");
+  assert.equal(specButton(both.container, "open")?.textContent, "Invite people");
+  assert.equal(specButton(both.container, "close")?.textContent, "Not now", "worded by its label");
+  both.unmount();
+  const closeOnly = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  assert.ok(inviteButton(closeOnly.container) !== null, "the frame's Invite people stays");
+  assert.ok(declineButton(closeOnly.container) === null, "the frame's Decline goes");
+  closeOnly.unmount();
+  // Today's card (no button in its spec): the frame's two, as before.
+  const today = renderCard(cardMetadata());
+  assert.ok(inviteButton(today.container) !== null && declineButton(today.container) !== null);
+});
+
+test("a member reads a spec with Invite people and a close without either button", () => {
+  seed("member");
+  recordGets();
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { invite: SPEC_INVITE, decline: SPEC_DECLINE }));
+  assert.ok(specButton(container, "open") === null && specButton(container, "close") === null);
+  assert.ok(inviteButton(container) === null && declineButton(container) === null);
+});
+
+test("the spec's Invite people reads the addresses at the press: with some, the invite dialog on them; with none, Connect your servers", async () => {
+  seed("admin");
+  const got = recordGets();
+  recordPosts();
+  const withAddresses = renderCard(withSpecButtons(cardMetadata(2), { invite: SPEC_INVITE }));
+  await act(async () => { fireEvent.click(specButton(withAddresses.container, "open")!); });
+  await waitFor(() => assert.ok(emailsField() !== null, "the invite dialog opens"));
+  assert.equal(emailsField()!.value, "lena@contoso.com, sam@fabrikam.org");
+  assert.equal(got.filter((url) => url === ADDRESSES_URL).length, 1);
+  cleanup();
+  vi.restoreAllMocks();
+
+  seed("owner", { mine: [BETA] });
+  const gotNone = recordGets(() => ({ data: { emails: [] } }));
+  recordPosts();
+  const none = renderCard(withSpecButtons(cardMetadata(0), { invite: SPEC_INVITE }));
+  await act(async () => { fireEvent.click(specButton(none.container, "open")!); });
+  await screen.findByTestId("member-connect-dialog");
+  assert.equal(gotNone.filter((url) => url === ADDRESSES_URL).length, 1);
+  assert.ok(emailsField() === null, "never the email step");
+});
+
+test("the spec's close waits for its Undo (Undo sends nothing), then posts the close once, and the card it answers is drawn", async () => {
+  seed("admin");
+  recordGets();
+  const applied = recordApplied();
+  const posted = recordPosts((url) => (url === `/actions/${messageId}/close` ? { data: { messageId, metadata: declined() } } : { data: null }));
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  fireEvent.click(specButton(container, "close")!);
+  assert.match(container.querySelector("[data-question-submit-waiting]")?.textContent ?? "", /^Closed.*Undo$/, "Closed · Undo in its place");
+  assert.equal(container.querySelector("[data-question-submit-status]")?.textContent, "Closed", "said aloud");
+  assert.ok(inviteButton(container)?.disabled, "the card's other buttons wait");
+  fireEvent.click(within(container).getByRole("button", { name: "Undo" }), { detail: 1 });
+  assert.ok(specButton(container, "close") !== null, "the close is back");
+  await new Promise((done) => setTimeout(done, 1700));
+  assert.deepEqual(posted.filter((post) => post.url.endsWith("/close")), [], "Undo: nothing sent");
+
+  fireEvent.click(specButton(container, "close")!);
+  await waitFor(() => assert.equal(posted.filter((post) => post.url === `/actions/${messageId}/close`).length, 1), UNDO_WAIT);
+  assert.equal(posted.find((post) => post.url.endsWith("/close"))?.body, undefined, "no body");
+  await waitFor(() => assert.deepEqual(applied, [declined()]));
+  assert.equal(container.querySelector("[data-question-submit-status]")?.textContent, "", "the wait is over");
+});
+
+test("a close on a card that had already ended (200 alreadyEnded) draws the card as the server has it, and says nothing of its own", async () => {
+  seed("admin");
+  recordGets();
+  const applied = recordApplied();
+  recordPosts((url) => (url === `/actions/${messageId}/close` ? { data: { messageId, metadata: handled(2), alreadyEnded: true } } : { data: null }));
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  fireEvent.click(specButton(container, "close")!);
+  await waitFor(() => assert.deepEqual(applied, [handled(2)]), UNDO_WAIT);
+  assert.equal(container.querySelector("[data-question-submit-status]")?.textContent, "", "no Closed of its own");
+  assert.ok(container.querySelector("[data-question-submit-waiting]") === null, "no Undo");
+  assert.doesNotMatch(container.textContent ?? "", /couldn|failed/i, "no error");
+});
+
+test("403: the server's sentence, and the close is no longer offered", async () => {
+  seed("admin");
+  recordGets();
+  const sentence = "Only a Server owner or admin can decline this invite.";
+  recordPosts((url) => (url === `/actions/${messageId}/close`
+    ? Promise.reject(Object.assign(new Error("Request failed"), { response: { status: 403, data: { code: "FORBIDDEN", error: sentence } } }))
+    : { data: null }));
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  fireEvent.click(specButton(container, "close")!);
+  await waitFor(() => assert.match(container.textContent ?? "", new RegExp(sentence.replace(/\./g, "\\."))), UNDO_WAIT);
+  assert.ok(specButton(container, "close") === null, "not offered again");
+});
+
+test("409 (frozen, or a type with no close): the server's sentence, and the card is read again", async () => {
+  seed("admin");
+  const got = recordGets();
+  const frozen = cardMetadata(2, { state: "frozen" });
+  vi.mocked(api.get).mockImplementation((async (url: string) => {
+    got.push(url);
+    if (url === `/messages/context/${messageId}`) return { data: { targetMessageId: messageId, messages: [{ id: messageId, actionMetadata: frozen }] } };
+    return { data: { invites: [], slotsLeft: 28, servers: [] } };
+  }) as never);
+  const applied = recordApplied();
+  const sentence = "This card is being moved with its conversation; try again shortly";
+  recordPosts((url) => (url === `/actions/${messageId}/close`
+    ? Promise.reject(Object.assign(new Error("Request failed"), { response: { status: 409, data: { code: "BAD_STATE", error: sentence } } }))
+    : { data: null }));
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  fireEvent.click(specButton(container, "close")!);
+  await waitFor(() => assert.ok((container.textContent ?? "").includes(sentence)), UNDO_WAIT);
+  await waitFor(() => assert.deepEqual(applied, [frozen]));
+  assert.ok(got.includes(`/messages/context/${messageId}`));
+  assert.ok(specButton(container, "close") !== null, "still offered: a 409 is not this viewer's refusal");
+});
+
+test("leaving the page while the spec's close waits sends it at once, as a request that outlives the page", async () => {
+  seed("admin");
+  recordGets();
+  const posted = recordPosts();
+  const sent: Array<{ url: string; init: RequestInit }> = [];
+  vi.stubGlobal("fetch", async (url: unknown, init: RequestInit) => {
+    sent.push({ url: String(url), init });
+    return new Response(JSON.stringify({ messageId, metadata: declined() }), { status: 200, headers: { "Content-Type": "application/json" } });
+  });
+  const { container } = renderCard(withSpecButtons(cardMetadata(), { decline: SPEC_DECLINE }));
+  fireEvent.click(specButton(container, "close")!);
+  await act(async () => { window.dispatchEvent(new window.Event("pagehide")); });
+  await waitFor(() => assert.equal(sent.length, 1));
+  assert.match(sent[0]!.url, new RegExp(`/actions/${messageId}/close$`));
+  assert.equal(sent[0]!.init.keepalive, true);
+  await new Promise((done) => setTimeout(done, 1700));
+  assert.equal(sent.length, 1, "once");
+  assert.deepEqual(posted.filter((post) => post.url.endsWith("/close")), []);
+  vi.unstubAllGlobals();
+});
+
+// The same frame, an agent:create_external card (#raft-architecture:#63): its spec's Create agent (`open`
+// create_external_agent, schemaVersion 13) is a button this web runs, no longer Reload, and opens the external agent
+// dialog from the card (never the hosted agent dialog), with the consent line.
+test("an agent:create_external card's Create agent opens the external agent dialog from the card", async () => {
+  recordGets(() => ({ data: {} }));
+  recordPosts();
+  seed("owner");
+  const proposer = "33333333-3333-4333-8333-333333333333";
+  const action = { type: "agent:create_external" as const, name: "deploy-bot", runBy: "proposer" as const, channels: [] };
+  const metadata: ActionCardMetadata = {
+    kind: "action-card",
+    sourceServerId: SERVER_ID as ActionCardMetadata["sourceServerId"],
+    state: "prepared",
+    confirmationVersion: 1,
+    requesterAgentId: proposer,
+    action,
+    presentation: { ...buildActionCardPresentation(action), card: buildActionCardSpec(action, { requesterAgentId: proposer, names: { agents: { [proposer]: "scout" } } }) as never },
+  };
+  const { container } = renderCard(metadata);
+  const create = [...container.querySelectorAll("button")].find((button) => button.textContent === "Create agent");
+  assert.ok(create !== undefined, "Create agent is a button, not Reload");
+  assert.doesNotMatch(container.textContent ?? "", /Reload/);
+  await act(async () => { fireEvent.click(create!); });
+  const dialog = await screen.findByTestId("external-agent-card-dialog");
+  assert.match(dialog.textContent ?? "", /will run and control this agent and will get its login/);
+  assert.ok(screen.queryByTestId("create-agent-dialog") === null, "never the hosted agent dialog");
+});
+
+// A member without createAgents (#raft-architecture:#64 staging): the server would refuse the create
+// (403 MISSING_CREATE_AGENTS_CAPABILITY, actionCardAuthority: createAgents), so the card says why up front, as an
+// agent:create card does, and draws no Create agent (DS Cards in messages: no button the reader can't use).
+test("an agent:create_external card read by a member without createAgents: no Create agent, and the line says why", async () => {
+  recordGets(() => ({ data: {} }));
+  const posted = recordPosts();
+  seed("member");
+  const proposer = "33333333-3333-4333-8333-333333333333";
+  const action = { type: "agent:create_external" as const, name: "deploy-bot", runBy: "proposer" as const, channels: [] };
+  const metadata: ActionCardMetadata = {
+    kind: "action-card",
+    sourceServerId: SERVER_ID as ActionCardMetadata["sourceServerId"],
+    state: "prepared",
+    confirmationVersion: 1,
+    requesterAgentId: proposer,
+    action,
+    presentation: { ...buildActionCardPresentation(action), card: buildActionCardSpec(action, { requesterAgentId: proposer, names: { agents: { [proposer]: "scout" } } }) as never },
+  };
+  const { container } = renderCard(metadata);
+  assert.equal([...container.querySelectorAll("button")].find((button) => button.textContent === "Create agent"), undefined, "no Create agent");
+  assert.equal(statusLine(container), "You need the Create Agents permission — ask a Server owner or admin to run this.");
+  assert.ok(screen.queryByTestId("external-agent-card-dialog") === null, "nothing opens");
+  assert.deepEqual(posted, [], "nothing is sent");
+});
+
+// Done, with the login handed to the proposer still waiting: the server's card spec draws Cancel login in its result
+// (`open` cancel_external_agent_login, schemaVersion 14), a button this web runs (no Reload). Pressed, it asks first;
+// only on Confirm does it cancel by the card (POST /actions/:id/external-agent-login/cancel, no body).
+test("a done agent:create_external card's Cancel login asks, then cancels the waiting login by the card", async () => {
+  recordGets(() => ({ data: {} }));
+  const posted = recordPosts(() => ({ data: { login: "cancelled", alreadyCancelled: false } }));
+  seed("owner");
+  const proposer = "33333333-3333-4333-8333-333333333333";
+  const action = { type: "agent:create_external" as const, name: "deploy-bot", runBy: "proposer" as const, channels: [] };
+  const result: ActionCardResult = {
+    kind: "external-agent", id: "55555555-5555-4555-8555-555555555555", name: "deploy-bot", runBy: "proposer", channelIds: [],
+    login: "waiting", loginClaimExpiresAt: "2026-12-11T10:00:00.000Z",
+  };
+  const metadata: ActionCardMetadata = {
+    kind: "action-card",
+    sourceServerId: SERVER_ID as ActionCardMetadata["sourceServerId"],
+    state: "executed",
+    confirmationVersion: 1,
+    requesterAgentId: proposer,
+    executedByUserId: ADA,
+    executedByUserName: "Ada",
+    executedAt: "2026-12-10T10:00:00.000Z",
+    action,
+    result,
+    presentation: { ...buildActionCardPresentation(action), card: buildActionCardSpec(action, { result, requesterAgentId: proposer, names: { agents: { [proposer]: "scout" } } }) as never },
+  };
+  const { container } = renderCard(metadata);
+  // Done, the card folds; opened, its result shows.
+  fireEvent.click(screen.getByRole("button", { name: "Show or hide details" }));
+  const cancel = [...container.querySelectorAll("button")].find((button) => button.textContent === "Cancel login");
+  assert.ok(cancel !== undefined, "Cancel login is a button, not Reload");
+  assert.doesNotMatch(container.textContent ?? "", /Reload/);
+  await act(async () => { fireEvent.click(cancel!); });
+  const confirm = await screen.findByTestId("external-agent-cancel-login-confirm");
+  assert.deepEqual(posted.filter((post) => post.url.includes("external-agent-login")), [], "nothing is sent before Confirm");
+  await act(async () => { fireEvent.click(confirm); });
+  await waitFor(() => assert.deepEqual(posted.filter((post) => post.url.includes("external-agent-login")).map((post) => post.url),
+    [`/actions/${messageId}/external-agent-login/cancel`]));
 });

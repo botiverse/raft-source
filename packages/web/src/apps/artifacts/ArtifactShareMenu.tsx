@@ -480,10 +480,12 @@ export function ArtifactShareButton({
   showLabel,
   testId,
   triggerRef,
+  onHandFocus,
 }: {
   showLabel: boolean;
   testId: string;
   triggerRef?: Ref<HTMLButtonElement>;
+  onHandFocus?: () => void;
 }) {
   const { formatMessage } = useIntl();
   const { data, actions, phone, shareOpen, setShareOpen } = useArtifactSurface();
@@ -501,9 +503,12 @@ export function ArtifactShareButton({
       const target = eventDetails?.event?.target ?? null;
       if (isChildOverlayTarget(target)) return;
     }
-    if (nextOpen) trackArtifactViewerAction("share_open");
+    if (nextOpen) {
+      onHandFocus?.();
+      trackArtifactViewerAction("share_open");
+    }
     setShareOpen(nextOpen);
-  }, [narrowingOpen, setShareOpen]);
+  }, [narrowingOpen, onHandFocus, setShareOpen]);
 
   const close = useCallback(() => setShareOpen(false), [setShareOpen]);
   // A desktop's panel has no backdrop: a press in the Artifact's page beside it, or an Esc there, closes it too.
@@ -517,7 +522,7 @@ export function ArtifactShareButton({
   if (phone) {
     return (
       <Tooltip content={buttonLabel}>
-        <PanelAction ref={triggerRef} aria-label={buttonLabel} aria-expanded={shareOpen} onClick={openPhoneSheet} data-testid={testId}>
+        <PanelAction ref={triggerRef} aria-label={buttonLabel} aria-haspopup="dialog" aria-expanded={shareOpen} onClick={openPhoneSheet} data-testid={testId}>
           <Share />
         </PanelAction>
       </Tooltip>
@@ -530,7 +535,7 @@ export function ArtifactShareButton({
         <PopoverTrigger
           ref={triggerRef}
           render={(
-            <PanelAction aria-label={buttonLabel} aria-pressed={shareOpen || undefined} data-testid={testId}>
+            <PanelAction aria-label={buttonLabel} data-testid={testId}>
               {showLabel ? (
                 <>
                   <span aria-hidden="true" className="inline-flex shrink-0 items-center [&_svg]:size-3.5">{artifactShareScopeIcon(namedHome)}</span>

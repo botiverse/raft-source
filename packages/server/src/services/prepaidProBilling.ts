@@ -19,7 +19,7 @@ import { billingCheckoutAttempts, prepaidProPurchases, servers, subscriptions } 
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { hasAppSumoBillingReservation } from "./appSumoLicenseService";
 import { projectPaidSourceServerPlan } from "./appSumoLifecycleService";
-import { CheckoutOutcomeUnknownError, canBuyPrepaid, markCheckoutAmbiguous, markCheckoutKnown, reserveStripeCheckout } from "./billingCheckoutCustody";
+import { CheckoutOutcomeUnknownError, canBuyPrepaid, markCheckoutAmbiguous, markCheckoutKnown, reserveStripeCheckout, stripeCheckoutAllowed } from "./billingCheckoutCustody";
 import { getServerBillingEntitlement, getServerBillingUsage } from "./planService";
 import { PREPAID_PRO_PRICE_LOOKUP_KEYS, PREPAID_PRO_PRICING_CONTRACT, isPrepaidCheckoutSession } from "./prepaidProContracts";
 import { parsePrepaidSeatsCheckoutTerms, prepaidSeatsAmountMatches } from "./prepaidProSeatsPricing";
@@ -31,6 +31,8 @@ const PRICE_CACHE_MS = 5 * 60 * 1000;
 const SESSION_LIFETIME_S = 35 * 60;
 /** Open Checkout sessions of the other kind younger than Stripe's 24-hour maximum are expired at checkout start. */
 const OPEN_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+/** A retry gets its still-open Checkout back only with this long left to pay in (task #proj-commercial:#40). */
+const REUSE_MIN_LEFT_MS = 10 * 60 * 1000;
 export const PREPAID_REQUEST_OPTIONS = { timeout: 15_000, maxNetworkRetries: 0 } as const;
 
 export class PrepaidRequestError extends Error {
@@ -125,8 +127,25 @@ export async function getPrepaidOffer(input: { stripe: Stripe | null; serverId: 
   };
 }
 
-/** Best effort: an open Checkout of the other kind (or an older prepaid one) would let the Server pay twice. */
-export async function expireOpenSessions(stripe: Stripe, serverId: string, expire: (session: Stripe.Checkout.Session) => boolean): Promise<void> {
+/** What expireOpenSessions did: how many open Checkouts it closed, and the one `keep` picked (left open). */
+export interface OpenSessionsOutcome {
+  closed: number;
+  kept: Stripe.Checkout.Session | null;
+}
+
+/**
+ * Best effort: an open Checkout of the other kind (or an older prepaid one)
+ * would let the Server pay twice. `keep` leaves the newest open Checkout it
+ * picks open (a retry of the same choice, task #proj-commercial:#40); the
+ * rest that `expire` picks are closed.
+ */
+export async function expireOpenSessions(
+  stripe: Stripe,
+  serverId: string,
+  expire: (session: Stripe.Checkout.Session) => boolean,
+  keep?: (session: Stripe.Checkout.Session) => boolean,
+): Promise<OpenSessionsOutcome> {
+  const outcome: OpenSessionsOutcome = { closed: 0, kept: null };
   const since = new Date(Date.now() - OPEN_SESSION_WINDOW_MS);
   let attempts: Array<{ sessionId: string | null }>;
   try {
@@ -136,25 +155,70 @@ export async function expireOpenSessions(stripe: Stripe, serverId: string, expir
     )).orderBy(desc(billingCheckoutAttempts.createdAt)).limit(20);
   } catch (err) {
     addTraceEvent("billing.prepaid.open_session_expire_failed", { server_id: serverId, error: err instanceof Error ? err.message : String(err) });
-    return;
+    return outcome;
   }
   for (const { sessionId } of attempts) {
     if (!sessionId) continue;
     try {
       const session = await stripe.checkout.sessions.retrieve(sessionId, {}, PREPAID_REQUEST_OPTIONS);
-      if (session?.status !== "open" || !expire(session)) continue;
+      if (session?.status !== "open") continue;
+      if (keep && !outcome.kept && keep(session)) {
+        outcome.kept = session;
+        continue;
+      }
+      if (!expire(session)) continue;
       await stripe.checkout.sessions.expire(sessionId, {}, PREPAID_REQUEST_OPTIONS);
+      outcome.closed += 1;
       addTraceEvent("billing.prepaid.open_session_expired", { server_id: serverId, mode: session.mode });
     } catch (err) {
       // Completed in the meantime, or Stripe unreachable: the webhook's conflict check is the backstop.
       addTraceEvent("billing.prepaid.open_session_expire_failed", { server_id: serverId, error: err instanceof Error ? err.message : String(err) });
     }
   }
+  return outcome;
 }
 
-/** Called by the subscription checkout: an open prepaid Checkout must not complete beside it. */
-export async function expireOpenPrepaidSessions(stripe: Stripe, serverId: string): Promise<void> {
-  await expireOpenSessions(stripe, serverId, isPrepaidCheckoutSession);
+/** Called by the subscription checkout: an open prepaid Checkout must not complete beside it. Answers how many it closed. */
+export async function expireOpenPrepaidSessions(stripe: Stripe, serverId: string): Promise<number> {
+  return (await expireOpenSessions(stripe, serverId, isPrepaidCheckoutSession)).closed;
+}
+
+/** The choice a prepaid period Checkout is for, as createPrepaidCheckout would make it now. */
+interface PrepaidChoice {
+  serverId: string;
+  /** Who pays: the webhook records the purchase and its events under the session's userId. */
+  userId: string;
+  months: ProPrepaidMonths;
+  seatQuantity: number;
+  priceId: string;
+  renewal: boolean;
+  customerId: string | null;
+  successUrl: string;
+  cancelUrl: string;
+}
+
+/**
+ * An open prepaid period Checkout made for exactly this choice, with time
+ * left to pay in. Another owner paying, a Price moved since (new pricing),
+ * other seats or months, a renewal turned first purchase (or back), a Stripe
+ * customer found since, or another return page: not the same, so a new
+ * Checkout is made.
+ */
+function sameOpenChoice(session: Stripe.Checkout.Session, choice: PrepaidChoice, now: number): boolean {
+  const metadata = session.metadata ?? {};
+  const customer = typeof session.customer === "string" ? session.customer : session.customer?.id ?? null;
+  return isPrepaidCheckoutSession(session) && !metadata.kind
+    && metadata.serverId === choice.serverId
+    && metadata.userId === choice.userId
+    && metadata.months === String(choice.months)
+    && metadata.seatQuantity === String(choice.seatQuantity)
+    && metadata.priceId === choice.priceId
+    && metadata.renewal === String(choice.renewal)
+    && customer === choice.customerId
+    && session.success_url === choice.successUrl
+    && session.cancel_url === choice.cancelUrl
+    && typeof session.url === "string" && session.url.length > 0
+    && typeof session.expires_at === "number" && session.expires_at * 1000 - now >= REUSE_MIN_LEFT_MS;
 }
 
 export async function knownStripeCustomerId(serverId: string): Promise<string | null> {
@@ -195,6 +259,10 @@ export interface PrepaidCheckoutStarted {
   months: ProPrepaidMonths;
   seatQuantity: number;
   renewal: boolean;
+  /** The still-open Checkout for the same choice, handed back: no new one was made. */
+  reused: boolean;
+  /** An earlier open Checkout of this Server was closed to start this one. */
+  closedEarlier: boolean;
 }
 
 export async function createPrepaidCheckout(stripe: Stripe, serverId: string, userId: string, request: PrepaidCheckoutRequest): Promise<PrepaidCheckoutStarted> {
@@ -210,8 +278,20 @@ export async function createPrepaidCheckout(stripe: Stripe, serverId: string, us
   // Everything that can fail runs before the reservation: a `creating`
   // attempt left behind would hold every later checkout of this Server.
   const grant = await getActivePrepaidGrant(getDb(), serverId, new Date());
+  const renewal = Boolean(grant);
   const customerId = await knownStripeCustomerId(serverId);
-  await expireOpenSessions(stripe, serverId, () => true);
+  // Paying again with the same choice gets the page still open for it back,
+  // so a payment the owner may be finishing in Alipay is not cancelled (task
+  // #proj-commercial:#40). Only while this Server could start one now.
+  const choice: PrepaidChoice = { serverId, userId, months, seatQuantity, priceId: price.id, renewal, customerId, successUrl: request.successUrl, cancelUrl: request.cancelUrl };
+  const keep = await stripeCheckoutAllowed(getDb(), serverId, "prepaid")
+    ? (session: Stripe.Checkout.Session) => sameOpenChoice(session, choice, Date.now())
+    : undefined;
+  const open = await expireOpenSessions(stripe, serverId, () => true, keep);
+  if (open.kept?.url) {
+    addTraceEvent("billing.prepaid.checkout.session.reused", { server_id: serverId, months, seat_quantity: seatQuantity, renewal, closed: open.closed });
+    return { url: open.kept.url, months, seatQuantity, renewal, reused: true, closedEarlier: open.closed > 0 };
+  }
   const attemptId = await reserveStripeCheckout(getDb(), serverId, "prepaid");
   const metadata: Record<string, string> = {
     pricingContract: PREPAID_PRO_PRICING_CONTRACT,
@@ -222,7 +302,7 @@ export async function createPrepaidCheckout(stripe: Stripe, serverId: string, us
     priceId: price.id,
     raftCheckoutAttemptId: attemptId,
     checkoutEntry: request.entry,
-    renewal: String(Boolean(grant)),
+    renewal: String(renewal),
     ...(request.openedFrom ? { checkoutOpenedFrom: request.openedFrom } : {}),
     ...(request.surface ? { checkoutSurface: request.surface } : {}),
     ...(request.defaultSeatQuantity ? { defaultSeatQuantity: String(request.defaultSeatQuantity) } : {}),
@@ -256,8 +336,8 @@ export async function createPrepaidCheckout(stripe: Stripe, serverId: string, us
     throw new CheckoutOutcomeUnknownError();
   }
   if (!session.url) throw new CheckoutOutcomeUnknownError();
-  addTraceEvent("billing.prepaid.checkout.session.created", { server_id: serverId, months, seat_quantity: seatQuantity, renewal: Boolean(grant) });
-  return { url: session.url, months, seatQuantity, renewal: Boolean(grant) };
+  addTraceEvent("billing.prepaid.checkout.session.created", { server_id: serverId, months, seat_quantity: seatQuantity, renewal, closed: open.closed });
+  return { url: session.url, months, seatQuantity, renewal, reused: false, closedEarlier: open.closed > 0 };
 }
 
 // ── Webhook ──

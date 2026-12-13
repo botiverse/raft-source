@@ -3,10 +3,15 @@
 // AgentHostRouter puts the OAR host beside it.
 
 import type {
+  AgentCodexRealtimeStartRequest,
+  AgentCodexRealtimeStopRequest,
   AgentConfig,
   AgentInboxAppItem,
+  AgentInboxMessageUpdate,
+  AgentRetryTurnFrame,
   AgentServerFeatures,
   AgentMessage,
+  AgentStartActiveWorkbench,
   AgentStartOpenTasks,
   AgentSubagentInterruptOutcome,
   AgentTurnInterruptOutcome,
@@ -16,6 +21,24 @@ import type {
   TraceContext,
   Tracer,
 } from "@botiverse/raft-shared";
+
+import type { CodexRealtimeStartResponse } from "./oarCodexRealtime";
+
+export interface AgentInboxPurgeRequest {
+  channelIds?: readonly string[];
+  messageIds?: readonly string[];
+  messageUpdates?: readonly AgentInboxMessageUpdate[];
+  deletedAt?: string;
+  deletedAtByMessageId?: Readonly<Record<string, string>>;
+  contextDropPlaceholder?: string;
+  dropWithoutMessageId?: boolean;
+  reason?: string;
+}
+
+export interface AgentInboxPurgeResult {
+  removedCount: number;
+  updatedCount: number;
+}
 import type { AgentSideAskOutcome, AgentSideAskRequest } from "@botiverse/raft-shared";
 import type { AgentAppInboxNoticeOptions } from "../agentAppInbox";
 import type { AgentDrainOptions, AgentDrainProgress, AgentDrainSummary } from "../agentDrain";
@@ -77,6 +100,8 @@ export interface AgentIdleNoticeFacts {
   runningWorkers?: ReadonlyArray<{ name: string; object: string; since: string }>;
   /** The agent cannot take a turn now (provider-limit backoff). */
   blocked: boolean;
+  /** The session is idle now (absent: the host cannot tell). #431: an end-of-spacing ask is made only when true. */
+  idle?: boolean;
   /** Messages or notices wait to be handed to the session (absent: the host cannot tell). */
   deliveriesPending?: boolean;
   /**
@@ -109,6 +134,8 @@ export interface AgentStartRequest {
   unreadSummary?: Record<string, number>;
   /** The open tasks the server's resume start named (`agent:start` `openTasks`). */
   openTasks?: AgentStartOpenTasks;
+  /** Live Raft workbench snapshot for the recycle screen's `<active-state>` block (`#proj-runtime:#128`). */
+  activeWorkbench?: AgentStartActiveWorkbench;
   resumePrompt?: string;
   launchId?: string;
   wakeMessageTransient: boolean;
@@ -119,6 +146,15 @@ export interface AgentStartRequest {
   recoveryGrant: RecoveryGrant | null;
   claimedConnectionEpochId: string | null;
 }
+
+export type AgentFailedTurnRetryOutcome =
+  | "started"
+  | "steered"
+  | "already_running"
+  | "queued_until_ready"
+  | "not_running"
+  | "unsupported"
+  | "send_failed";
 
 export interface AgentLifecycleHost {
   startAgent(
@@ -136,12 +172,22 @@ export interface AgentLifecycleHost {
     recoveryGrant?: RecoveryGrant | null,
     claimedConnectionEpochId?: string | null,
     openTasks?: AgentStartOpenTasks,
+    activeWorkbench?: AgentStartActiveWorkbench,
   ): Promise<AgentStartOutcome>;
   getAgentStartAcceptance(agentId: string): AgentStartAcceptance;
   stopAgent(agentId: string, options?: { wait?: boolean; silent?: boolean }): Promise<void>;
   stopAll(): Promise<void>;
   deliverMessage(agentId: string, message: AgentMessage, context?: AgentDeliveryContext): boolean | Promise<boolean>;
   purgeInboxMessagesForChannels(agentId: string, channelIds: readonly string[], reason?: string): { removedCount: number };
+  purgeInboxMessages?(agentId: string, request: AgentInboxPurgeRequest): AgentInboxPurgeResult;
+  /** #proj-runtime:#144 PR 2: hold all unreleased inbox updates while disconnected from the server. */
+  setServerDisconnected?(disconnected: boolean): void;
+  /** #proj-runtime:#144 PR 2: hold an agent's unreleased inbox updates while reconnect revalidation runs. */
+  setReconnectRevalidating?(agentId: string, active: boolean): void;
+  /** #proj-runtime:#144 PR 2: snapshot of held/pending messages awaiting release for `agentId`. */
+  listHeldInboxMessages?(agentId: string): readonly AgentMessage[];
+  /** #proj-runtime:#144 PR 2: agent IDs currently holding at least one unreleased inbox message. */
+  getAgentsWithHeldInboxMessages?(): string[];
   respondToActivityProbe(agentId: string, probeId: string): void;
   interruptTurn(agentId: string): Promise<AgentTurnInterruptReport>;
   /** #proj-runtime:#41: stop one running sub-agent; the agent keeps running. */
@@ -193,6 +239,8 @@ export interface AgentLifecycleHost {
    * `runtime_spawn_failed`). Optional for test stand-ins.
    */
   setServerStickyFailureReasonsCapable?(capable: boolean): void;
+  /** The Screen view (docs/contracts/agent-screen.md): the current connection's server reads `agent:screen` (SERVER_CAPABILITY_AGENT_SCREEN_V2). */
+  setServerAgentScreenCapable?(capable: boolean): void;
   /**
    * #136: the connected server reads delivery holds
    * (SERVER_CAPABILITY_DELIVERY_HOLD_V1). Becoming capable states every
@@ -237,10 +285,26 @@ export interface AgentLifecycleHost {
    * drain. An upgrade prefetch waits for it. Optional for test stand-ins.
    */
   quietNow?(): AgentDrainProgress;
+  /** #proj-runtime:#139: start a fresh retry turn for a failed-turn notice (never starts a second turn if already busy). */
+  retryFailedTurn?(agentId: string, frame: AgentRetryTurnFrame): Promise<AgentFailedTurnRetryOutcome>;
   /** #wg-runtime-form:#22: status now, or one question to a read-only fork of the agent's Claude session (agentSideAsk.ts). */
   sideAsk(request: AgentSideAskRequest): Promise<{ outcome: AgentSideAskOutcome; text?: string }>;
   /** Kill the agent's side-question fork, if any. */
   stopSideAsk(agentId: string): void;
+  /** #proj-raft-computer:#180: a side question of the agent's is running (its voice session is in use). */
+  sideAskRunning?(agentId: string): boolean;
+  /** #proj-raft-computer:#180: the homes this host plans and settles voice sessions with (their transcripts live there). */
+  voiceSessionHomeDirs?(): string[];
+  /** #oar-raft:#97: start an experimental Codex Realtime WebRTC sideband on a live OAR Codex session. */
+  startCodexRealtime?(request: AgentCodexRealtimeStartRequest): Promise<CodexRealtimeStartResponse>;
+  /** #oar-raft:#97: stop an active Codex Realtime WebRTC call by callId. */
+  stopCodexRealtime?(request: AgentCodexRealtimeStopRequest): void;
+  /** #oar-raft:#97: stop any active Codex Realtime WebRTC call on this agent (e.g. workspace deleted). */
+  stopCodexRealtimeForAgent?(agentId: string, reason?: string): void;
+  /** #oar-raft:#97: stop every active Codex Realtime WebRTC call (e.g. Computer WS disconnect). */
+  stopAllCodexRealtime?(reason?: string): void;
+  /** #oar-raft:#97: true while this agent has an active Codex Realtime call or in-flight WebRTC handshake. */
+  codexRealtimeRunning?(agentId: string): boolean;
 }
 
 /** The legacy host as the router needs it: the lifecycle plus what it holds for an agent. */

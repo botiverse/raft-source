@@ -40,7 +40,7 @@ const MEMBERSHIP_COLUMNS: Partial<Record<keyof typeof JOINT_WRITE_TABLES, readon
 
 /** `file#function#table` -> `covered:<entry point>`, `known:<exception>` or `exempt: <why>`. */
 const WRITERS: Record<string, string> = {
-  // ── covered: these run inside a guarded entry point's transaction (40) ──
+  // ── covered: these run inside a guarded entry point's transaction (43) ──
   "services/externalInviteConnectService.ts#connectJointChannel#channelExternalInvites": "covered:yourServersJoint",
   "services/externalInviteConnectService.ts#reserveInTransaction#channelExternalInvites": "covered:yourServersPrivate",
   // Also run by yourServersPrivate (reserveConnection, reserveInTransaction), users-first too.
@@ -100,12 +100,17 @@ const WRITERS: Record<string, string> = {
   // run by the agent's archive (the same wrapper) and the joint host-side archive task (no actor: only locked).
   "services/externalInviteService.ts#revokeOpenInvitesForArchivedChannel#channelExternalInvites": "covered:archiveChannel",
 
+  // The conversion's joint and pairs, naming its creator and the host server: lockConversionCreatorFirst.
+  "services/channelConversionPreparation.ts#prepare#jointChannelServers": "covered:conversionFencedPrepare",
+  "services/channelConversionPreparation.ts#prepareCanonicalThreads#jointChannelServers": "covered:conversionPairsThreads",
+  "services/channelConversionPreparation.ts#prepareTaskConversationProjections#jointChannelServers": "covered:conversionFencedPrepareThreads",
+
   // ── known exceptions: expected failures in the guard (0) ──
 
   // ── open follow-ups: joint membership changes that do not take the users rows first yet (0) ──
   // Listed as `exempt: open follow-up, not users-first yet: <what>`.
 
-  // ── exempt: not a joint membership or connection change acting for a person (35) ──
+  // ── exempt: not a joint membership or connection change acting for a person (34) ──
   "services/accountDeletion/cleanup.ts#promoteToOwner#serverMembers": "exempt: account deletion's own retirement, which holds the person's users row FOR UPDATE first",
   "services/accountDeletion/cleanup.ts#expire_pending_invites#jointChannelInvites": "exempt: account deletion's cleanup of an already retired account; status only",
   "services/accountDeletion/cleanup.ts#cancel_pending_connect_requests#channelServerConnectRequests": "exempt: account deletion's cleanup of an already retired account; status only",
@@ -122,10 +127,7 @@ const WRITERS: Record<string, string> = {
   "services/taskConversationService.ts#ensureLocalTaskConversationProjection#jointChannelServers": "exempt: a task conversation's structural copy (system); names no user",
   "services/externalInboundWorkerService.ts#resolveTargetChannel#jointChannelServers": "exempt: an external thread's structural copy (inbound worker); names no user",
   "services/channelConversionPhaseContext.ts#advance#channelConversionJobs": "exempt: the conversion worker's progress; names no user",
-  "services/channelConversionPreparation.ts#prepare#jointChannelServers": "exempt: the conversion worker's structural copies; names no user",
-  "services/channelConversionPreparation.ts#prepareCanonicalThreads#jointChannelServers": "exempt: the conversion's structural copies (worker phase or online_prepare_threads batch); names no user",
   "services/channelConversionOnlineMover.ts#runOnlineThreadsBatch#channelConversionJobs": "exempt: an online_prepare_threads batch's job progress and phase; names no user",
-  "services/channelConversionPreparation.ts#prepareTaskConversationProjections#jointChannelServers": "exempt: the conversion worker's structural copies; names no user",
   "services/channelConversionService.ts#rollbackConversionToSource#jointChannelServers": "exempt: the conversion worker's rollback; names no user",
   "services/channelConversionService.ts#restoreThreadsSetBased#jointChannelServers": "exempt: the conversion worker's rollback (the online cancel's thread restore, rollbackConversionToSource's step); names no user",
   "services/channelConversionService.ts#markJobFailed#channelConversionJobs": "exempt: the conversion worker's job state; names no user",

@@ -549,10 +549,6 @@ test("agent profile lookup never returns a human's email, to member, admin or as
   };
 
   assert.equal(await emailOf(fixture.agentApiKey), null, "a member agent gets no human email");
-  const assistant = await createAgent(fixture.serverId, `owner-helper-${randomUUID().slice(0, 8)}`, { runtime: "claude", model: "sonnet" });
-  // An assistant is on no machine (agents_assistant_not_on_machine).
-  await getDb().update(agentsTable).set({ assistantOwnerUserId: fixture.ownerId, machineId: null }).where(eq(agentsTable.id, assistant.id));
-  assert.equal(await emailOf(await mintAgentKey(assistant.id, ["read"])), null, "the person's own assistant gets no email either");
   await setAgentServerRole(fixture.serverId, fixture.agentId, "admin");
   assert.equal(await emailOf(fixture.agentApiKey), null, "an admin agent gets no human email");
 });
@@ -974,7 +970,8 @@ test("computer surface revokes managed-runner credential and raw sk_agent stops 
     headers: jsonHeaders(minted.apiKey!),
   });
   assert.equal(afterRevoke.status, 401);
-  assert.equal((await afterRevoke.json() as { error?: string }).error, "Invalid agent credential");
+  // No HMAC secret in this file, so a revoked row cannot be told from no row.
+  assert.equal((await afterRevoke.json() as { code?: string }).code, "agent_credential_unknown");
 });
 
 test("computer surface accepts canonical computer credentials for runner credential mint", async ({ app }) => {

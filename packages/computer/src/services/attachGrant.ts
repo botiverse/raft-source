@@ -20,7 +20,7 @@
 // session and attach with it.
 import { hostname as osHostname } from "node:os";
 
-import { ATTACH_TOKEN_PREFIX, ComputerAttachClient, type AttachResult as AttachClientResult, type ComputerAttachGrantRequest } from "../apiClient";
+import { ATTACH_TOKEN_PREFIX, ComputerAttachClient, DeviceGrantRejectedError, type AttachResult as AttachClientResult, type ComputerAttachGrantRequest } from "../apiClient";
 import { deriveDefaultComputerName, isValidServerId } from "../paths";
 import {
   formatServerSlugDisplay,
@@ -66,6 +66,49 @@ export function approvalOsLabel(platform: NodeJS.Platform = process.platform): s
   if (platform === "win32") return "Windows";
   if (platform === "linux") return "Linux";
   return platform;
+}
+
+/** The server's limit on a grant's machineName, hostname and os (deviceLoginGrantService). */
+export const GRANT_LABEL_MAX_CHARS = 200;
+
+type GrantLabels = { machineName: string; hostname: string; os: string };
+
+/** The grant's labels over the server's limit, each with what to do about it. */
+export function grantLabelsOverLimit(grant: GrantLabels): Array<{ what: string; length: number; fix: string }> {
+  const max = GRANT_LABEL_MAX_CHARS;
+  const over: Array<{ what: string; length: number; fix: string }> = [];
+  if (grant.machineName.length > max) over.push({ what: "the Computer name", length: grant.machineName.length, fix: "pass a shorter `--name <name>`" });
+  if (grant.hostname.length > max) over.push({ what: "this machine's hostname", length: grant.hostname.length, fix: "set a shorter hostname on this machine" });
+  if (grant.os.length > max) over.push({ what: "the OS label", length: grant.os.length, fix: "report this" });
+  return over;
+}
+
+/**
+ * A grant the server refused as `grant_invalid` at authorize: never a reason
+ * to fall back to a user session. Names every offending field (checked here
+ * against the server's limit) and its fix; else the server's own sentence.
+ */
+export function grantInvalidError(
+  errorCode: string,
+  grant: GrantLabels,
+  rejected: DeviceGrantRejectedError,
+  retry: string,
+): ComputerServiceError {
+  const max = GRANT_LABEL_MAX_CHARS;
+  const over = grantLabelsOverLimit(grant);
+  let why: string;
+  if (over.length > 0) {
+    const fields = over.map((f) => `${f.what} is ${f.length} characters long`).join(", and ");
+    const fixes = over.map((f) => f.fix).join(" and ");
+    why = `${fields}; the server allows at most ${max}. To fix it, ${fixes}, then run \`${retry}\` again.`;
+  } else if (rejected.serverMessage?.startsWith("grant.kind")) {
+    // A server with one-time grants from before grant_kind_unsupported: it
+    // does not know this kind. Not a fallback (only grant_kind_unsupported is).
+    why = `${rejected.serverMessage}. This server is too old for this approval: ask its admin to upgrade it, then run \`${retry}\` again.`;
+  } else {
+    why = `${rejected.serverMessage ?? "it did not say which field"}. Run \`${retry}\` again; if it keeps failing, report this.`;
+  }
+  return new ComputerServiceError(errorCode, `The server refused this approval request (grant_invalid): ${why} Nothing was changed.`, rejected);
 }
 
 function retryCommand(slug: string | null): string {
@@ -132,7 +175,15 @@ export async function approveMachine(
   };
   const retry = input.retryCommand ?? retryCommand(requestedSlug);
 
-  const r = await runDeviceAuthorization(baseUrl, grant, options);
+  let r: Awaited<ReturnType<typeof runDeviceAuthorization>>;
+  try {
+    r = await runDeviceAuthorization(baseUrl, grant, options);
+  } catch (err) {
+    if (err instanceof ComputerServiceError && err.cause instanceof DeviceGrantRejectedError && err.cause.code === "grant_invalid") {
+      throw grantInvalidError("ATTACH_APPROVAL_GRANT_INVALID", grant, err.cause, retry);
+    }
+    throw err;
+  }
   if (r.status === "denied") {
     throw new ComputerServiceError(
       "ATTACH_APPROVAL_DENIED",

@@ -18,6 +18,7 @@ import { openConversationAgentProfile } from "../../utils/profilePanelUrl";
 import MentionLink from "../message/MentionLink";
 import { useOpenTask } from "../task/useOpenTask";
 import { useEntityLookupFor } from "./actionCardEntities";
+import { channelRefText } from "../../utils/channelSigil";
 
 // A fallback names someone or something the viewer can't open: bold as the
 // link it would be, except a Computer's, whose name is plain text (a name
@@ -60,8 +61,8 @@ export function ActionCardEntityChip({ entityRef, inline = false }: { entityRef:
         </span>
       );
     case "channel": {
-      // The sigil the message body's channel chips carry.
-      const channelRef = `#${entity.name}`;
+      // The ref text the message body's channel chips carry.
+      const channelRef = channelRefText(entity.name);
       const link = <a href="#" onClick={(event) => { event.preventDefault(); navigate.toChannel(entity.channel); }}>{channelRef}</a>;
       return inline
         ? <MessageReferenceText variant="secondary" data-action-card-entity="channel" render={link} />

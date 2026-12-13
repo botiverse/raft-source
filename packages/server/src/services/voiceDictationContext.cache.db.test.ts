@@ -183,3 +183,51 @@ dbTest("dictation hints: draftBefore, draftAfter, and contactHints are never cac
   assert.equal(first.context?.draft_after, "\nPRIVATE_AFTER_REQUEST_ONE");
   assert.equal(first.hot.CallerHintTwo, undefined);
 });
+
+dbTest("dictation hints: personalTerms are never cached in contextCache so adds, deletes, and pauses take effect immediately on cache hits", async ({ seed }) => {
+  resetVoiceDictationContextCacheForTests();
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  await createMessage(channel.id, "user", owner.id, "Testing personal dictionary cache isolation");
+  const nowMs = Date.now();
+
+  const first = await loadVoiceDictationHints({
+    serverId: asServerId(server.id),
+    userId: owner.id,
+    channelId: channel.id,
+    plan: "founder",
+    nowMs,
+    personalTerms: ["PersonalTermOne"],
+  });
+  assert.notEqual(first.cached, true);
+  assert.equal(first.hot.PersonalTermOne, 4);
+  assert.equal(first.context?.terms?.includes("PersonalTermOne"), true);
+
+  // Cache hit after user deletes/pauses personal dictionary: immediately absent.
+  const second = await loadVoiceDictationHints({
+    serverId: asServerId(server.id),
+    userId: owner.id,
+    channelId: channel.id,
+    plan: "founder",
+    nowMs: nowMs + 1_000,
+    personalTerms: [],
+  });
+  assert.equal(second.cached, true);
+  assert.equal(second.hot.PersonalTermOne, undefined);
+  assert.equal(second.context?.terms?.includes("PersonalTermOne"), false);
+
+  // Cache hit with a newly added personal term: immediately present without mutating earlier results.
+  const third = await loadVoiceDictationHints({
+    serverId: asServerId(server.id),
+    userId: owner.id,
+    channelId: channel.id,
+    plan: "founder",
+    nowMs: nowMs + 2_000,
+    personalTerms: ["PersonalTermTwo"],
+  });
+  assert.equal(third.cached, true);
+  assert.equal(third.hot.PersonalTermTwo, 4);
+  assert.equal(third.hot.PersonalTermOne, undefined);
+  assert.equal(first.hot.PersonalTermTwo, undefined);
+});

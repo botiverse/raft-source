@@ -5,7 +5,7 @@
 // latest messages, within GLIMPSE_PUSH_BUDGET_CHARS. Read with
 // `consume=false`: an attachment is not a read, so read positions stay.
 import type { SendAttachment, ThreadWindowMessage } from "@botiverse/raft-shared";
-import { isLocalStateAgentId, parseAgentExternalSender, parseRaftRefTarget, windowAttachmentCount } from "@botiverse/raft-shared/src/agentCliSurface";
+import { agentFormerSenderOf, isLocalStateAgentId, parseAgentExternalSender, parseRaftRefTarget, windowAttachmentCount } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { createAgentApiSurfaceClient } from "../agentApiPath";
 import { enabledContextSignal } from "./passiveEngine";
@@ -43,6 +43,7 @@ export async function fetchSendAttachment(
       seq: typeof m.seq === "number" ? m.seq : undefined,
       sender: m.sender_name ?? null,
       externalSender: parseAgentExternalSender(m.external_sender),
+      former: agentFormerSenderOf(m),
       timestamp: m.timestamp ?? null,
       content: m.content ?? "",
       attachmentCount: windowAttachmentCount(m),

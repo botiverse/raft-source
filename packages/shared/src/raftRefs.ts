@@ -591,6 +591,34 @@ export function extractRaftMentionHandles(source: string): string[] {
 }
 
 /**
+ * extractRaftMentionHandles with where each was written: every free-text
+ * `@handle` it reads (same boundaries, same Markdown surfaces), in its order, with
+ * its `[start, end)` in `source` from the `@` to the end of the handle, and
+ * each angle-bracketed user link with the link's range. For a reader that must
+ * skip places another reader already took (the name right after a Feishu bot
+ * @, #botiverse-raft-IM-bridge:#81) without changing how the rest is read.
+ */
+export function extractRaftMentionHandlePlaces(source: string): Array<{ handle: string; start: number; end: number }> {
+  const places: Array<{ handle: string; start: number; end: number }> = [];
+  visitMentionProseSource(
+    source,
+    (chunk, offset) => {
+      const { text, origins } = mentionProseWithOrigins(chunk);
+      for (const match of text.matchAll(createRaftUserRefRegex())) {
+        const handle = match[2]!;
+        const at = match.index + match[0].length - handle.length - 1;
+        const last = match.index + match[0].length - 1;
+        places.push({ handle, start: offset + origins[at]!, end: offset + origins[last]! + 1 });
+      }
+    },
+    (handle, link) => places.push({ handle, start: link.start, end: link.end }),
+  );
+  // Not sorted by position: in extractRaftMentionHandles' order (prose, then links), so a caller that caps the
+  // handles keeps the same ones (peng #18186).
+  return places;
+}
+
+/**
  * Whether an already-selected structured mention still has an exact visible
  * token in the authored message. Code, link labels, URLs and block quotes stay
  * non-mention surfaces, matching free-text extraction and the web's mention chips.

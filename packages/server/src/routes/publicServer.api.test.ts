@@ -340,7 +340,7 @@ test("public server: anonymous message history is a narrow public projection", a
     assert.equal(previewed.latestReplies.length, 2);
     for (const item of previewed.latestReplies) {
       assert.deepEqual(Object.keys(item).sort(), [
-        "createdAt", "messageId", "preview", "senderAvatarUrl", "senderName", "senderType", "seq",
+        "bodyRevision", "createdAt", "messageId", "preview", "senderAvatarUrl", "senderName", "senderType", "seq",
       ], "the reply preview is an explicit projection: widening it must be a deliberate edit here");
     }
     assert.deepEqual(previewed.latestReplies.map((item) => [item.messageId, item.preview, item.senderType, item.senderName, item.senderAvatarUrl]), [
@@ -599,6 +599,52 @@ test("public server: only the owner can flip the toggle, not an admin", async ()
   }
 });
 
+// CONTRACT (old mobile apps): released mobile 1.30.0–1.34.0 parse
+// `publicSearchEnabled` as a REQUIRED field of GET and PATCH
+// /servers/:id/public-visibility; without it the owner's "Public access" page
+// fails to load (#proj-deploy:91675cf5). The search feature is gone (#18178),
+// so the field is the constant `false` and never reads the column. Do not
+// remove it until mobile 1.34.0 and older are retired, and ask the mobile team
+// before deleting it.
+test("public-visibility keeps publicSearchEnabled=false on GET and PATCH for mobile 1.30.0–1.34.0", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const db = getDb();
+    await enablePublicServerFeature();
+    const owner = await seedUser("pv-compat-owner@slock.test", "pv-compat-owner");
+    const server = await createServer("Compat", "public-compat-58", owner.id);
+    // The stored column says true: the response must still be false, proving it
+    // is a constant and not a read of the retired column.
+    await db.update(servers).set({ publicSearchEnabled: true }).where(eq(servers.id, server.id));
+    const ownerHeaders = headers(await tokenForHuman(owner.email), server.id);
+    const url = `${app.baseUrl}/api/servers/${server.id}/public-visibility`;
+
+    const read = await fetch(url, { headers: ownerHeaders });
+    assert.equal(read.status, 200, await read.clone().text());
+    const readBody = await read.json() as Record<string, unknown>;
+    assert.equal(readBody.publicSearchEnabled, false, "GET must keep publicSearchEnabled for old mobile apps");
+
+    const write = await fetch(url, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ publiclyVisible: true }),
+    });
+    assert.equal(write.status, 200, await write.clone().text());
+    assert.deepEqual(await write.json(), { publiclyVisible: true, publicSearchEnabled: false },
+      "PATCH must keep publicSearchEnabled for old mobile apps");
+
+    // The search switch itself stays removed.
+    const searchSwitch = await fetch(`${app.baseUrl}/api/servers/${server.id}/public-search`, {
+      method: "PATCH",
+      headers: ownerHeaders,
+      body: JSON.stringify({ publicSearchEnabled: true }),
+    });
+    assert.equal(searchSwitch.status, 404, "PATCH /servers/:id/public-search stays removed");
+  } finally {
+    await app.close();
+  }
+});
+
 // Guest joining is retired (#wg-rbac:#47); public reading stays. The legacy
 // guestVisible field (now visitorVisible, no longer behind server_guest_v0,
 // #wg-rbac:#51; channels.visitorVisible.api.test.ts) puts a channel on the public page.
@@ -694,7 +740,7 @@ test("public Guest join is gone: its owner switch and its join route 404, and se
       body: JSON.stringify({ publiclyVisible: false }),
     });
     assert.equal(closed.status, 200, await closed.clone().text());
-    assert.deepEqual(await closed.json(), { publiclyVisible: false, publicSearchEnabled: true });
+    assert.deepEqual(await closed.json(), { publiclyVisible: false, publicSearchEnabled: false });
   } finally {
     await app.close();
   }
@@ -1401,7 +1447,14 @@ test("public attachment preview: an inline PDF presigns an inline disposition, s
     const base = `${app.baseUrl}/api/public/servers/public-pdf-presign/attachments/${pdfId}`;
     assert.equal((await fetch(`${base}?disposition=inline`, { redirect: "manual" })).status, 302);
     assert.equal((await fetch(base, { redirect: "manual" })).status, 302);
-    assert.deepEqual(presignCalls, [
+    const urlJsonRes = await fetch(`${base}?format=url`, { redirect: "manual" });
+    assert.equal(urlJsonRes.status, 200);
+    assert.equal(urlJsonRes.headers.get("cache-control"), "private, no-store");
+    const urlJsonBody = (await urlJsonRes.json()) as { kind: string; url: string; expiresAt: string };
+    assert.equal(urlJsonBody.kind, "public_attachment_url");
+    assert.equal(urlJsonBody.url, "https://storage.example.test/presigned");
+    assert.ok(Date.parse(urlJsonBody.expiresAt) > Date.now());
+    assert.deepEqual(presignCalls.slice(0, 2), [
       {
         expiresIn: PUBLIC_ATTACHMENT_PRESIGNED_URL_TTL_SECONDS,
         responseContentDisposition: "inline; filename=\"paper.pdf\"; filename*=UTF-8''paper.pdf",

@@ -172,6 +172,7 @@ import { createDashboardOperations } from "./webDashboard";
 import { createLocateOperations } from "./webLocate";
 import { createOpenOperations } from "./webOpen";
 import { createWebCommentOperations } from "./webComments";
+import { createWebAgentFollowerOperations } from "./webAgentFollowers";
 import { createWebSettleOperations } from "./settleRoutes";
 import { createWebCommentImageOperations } from "./commentImages";
 import { createWebReviewOperations } from "./webReviews";
@@ -251,6 +252,7 @@ export function createArtifactWebApi() {
     ...viewerOperations,
     ...createShareOperations(viewerWithoutFrame),
     ...createWebCommentOperations(),
+    ...createWebAgentFollowerOperations(),
     ...createWebSettleOperations(),
     ...createWebCommentImageOperations(),
     ...createWebReviewOperations(),

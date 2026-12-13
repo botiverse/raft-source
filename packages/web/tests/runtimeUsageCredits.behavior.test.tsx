@@ -13,6 +13,7 @@ import { rackRuntimeCell } from "../src/components/machine/rack/rackRuntimeColum
 import { runtimeUsageText, runtimeUsageWindowsLine } from "../src/components/machine/runtimeUsageText";
 import { usageAccountNeedsAttention, usageCreditsText, usageOnCredits } from "../src/components/machine/runtimeUsageCredits";
 import { RuntimeUsageContents } from "../src/components/machine/RuntimeUsageSurface";
+import { RuntimeUsageLineText } from "../src/components/machine/RuntimeUsageLineText";
 import { RuntimeUsageWindowList } from "../src/components/machine/RuntimeUsageWindowList";
 import { RUNTIME_USAGE_REQUEST_HEADERS } from "../src/utils/runtimeAccountUsageClient";
 import type { Machine } from "../src/store/machineStore";
@@ -90,7 +91,7 @@ test("weekly window used up, credits left: the summary, picker line and compact 
   const summary = summarizeRuntimeUsage(snapshot);
   assert.deepEqual(summary, { kind: "credits", plan: "Plus", resetsAt: RESET });
   assert.equal(runtimeUsageText(summary, intl.formatMessage, "en"), "Plus · Using credits");
-  const line = runtimeUsageWindowsLine(snapshot, intl.formatMessage, "en");
+  const line = runtimeUsageWindowsLine(snapshot.accounts[0], intl.formatMessage, "en");
   assert.deepEqual(line?.windows, [
     { text: "5h 20% used", limitReached: false },
     { text: "Week on credits", limitReached: false },
@@ -112,7 +113,7 @@ for (const [name, credits] of [["unknown credits", undefined], ["no credits left
     const summary = summarizeRuntimeUsage(snapshot);
     assert.deepEqual(summary, { kind: "limit", plan: "Plus", resetsAt: RESET });
     assert.match(runtimeUsageText(summary, intl.formatMessage, "en") ?? "", /^Plus · Used up · resets /);
-    const line = runtimeUsageWindowsLine(snapshot, intl.formatMessage, "en");
+    const line = runtimeUsageWindowsLine(snapshot.accounts[0], intl.formatMessage, "en");
     assert.equal(line?.windows[1]?.limitReached, true);
     assert.match(line?.windows[1]?.text ?? "", /^Week used up · resets /);
     const cell = rackRuntimeCell(machine, "codex", { codex: { state: "fresh", snapshot } });
@@ -151,4 +152,33 @@ test("the agent's usage row says a used-up window runs on credits", () => {
   const [onCredits, usedUp] = screen.getAllByRole("meter");
   assert.match(onCredits?.getAttribute("aria-valuetext") ?? "", /^Used up · using credits · resets /);
   assert.match(usedUp?.getAttribute("aria-valuetext") ?? "", /^Used up · resets /);
+});
+
+// #proj-mobile:2786f208 (artin): the Move agent row shows the usage line whole,
+// wrapping between its parts; each window is kept on one line, never "5h" on
+// one line and "28% used" on the next.
+test("the compact usage line keeps each window on one line, a used-up one in the warning colour", () => {
+  const line = {
+    text: "Google AI Ultra · 5h 28% used · Week used up",
+    plan: "Google AI Ultra",
+    windows: [{ text: "5h 28% used", limitReached: false }, { text: "Week used up", limitReached: true }],
+  };
+  const { container } = render(<TestIntlProvider><RuntimeUsageLineText line={line} /></TestIntlProvider>);
+  assert.equal(container.textContent, "Google AI Ultra · 5h 28% used · Week used up");
+  const kept = [...container.querySelectorAll(".whitespace-nowrap")].map((node) => node.textContent);
+  assert.deepEqual(kept, ["5h 28% used", "Week used up"], "each window is one unbreakable run; the plan may wrap");
+  assert.ok(container.querySelector("[data-usage-limit-reached]")?.className.includes("text-warning-strong"));
+});
+
+// #wg-agent-migration:#46: the line shows every window the account has, not only two.
+const threeWindows = {
+  text: "Pro · A 1% used · B 2% used · C used up",
+  plan: "Pro",
+  windows: [{ text: "A 1% used", limitReached: false }, { text: "B 2% used", limitReached: false }, { text: "C used up", limitReached: true }],
+};
+
+test("the drawn line keeps every window, each on one line", () => {
+  const { container } = render(<TestIntlProvider><RuntimeUsageLineText line={threeWindows} /></TestIntlProvider>);
+  assert.equal(container.textContent, threeWindows.text);
+  assert.deepEqual([...container.querySelectorAll(".whitespace-nowrap")].map((node) => node.textContent), ["A 1% used", "B 2% used", "C used up"]);
 });

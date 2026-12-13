@@ -5,7 +5,13 @@ import type { ShortcutCommand } from "./registry";
 import { reservedReason } from "./reserved";
 import type { ReservedReason } from "./reserved";
 import { isShortcutOverridden, resolvedCombos, sameCombos } from "./overrides";
+import { isHiddenWorkspaceTabCommand } from "../../workspace/workspaceTabKeysShown";
 import type { ShortcutOverrides } from "./overrides";
+
+/** A voice-dictation command while voice dictation is off: conflict checks leave it out, as the shortcuts panel does. */
+function isHiddenVoiceDictationCommand(command: { voiceDictation?: true }, voiceDictation = false): boolean {
+  return command.voiceDictation === true && !voiceDictation;
+}
 
 /**
  * Why a recorded shortcut can't be saved as it is, in the order the panel checks:
@@ -57,6 +63,11 @@ export function isSingleKey(combo: ShortcutCombo): boolean {
   return !combo.mod && !combo.ctrl && !combo.alt;
 }
 
+export interface CheckRecordedBindingOptions {
+  /** Whether `voiceDictation` commands are active for this conflict check (defaults to `false`). */
+  voiceDictation?: boolean;
+}
+
 /**
  * The first problem with giving `id` the recorded `combo` (null: it may have it), against every other command
  * with the person's changes applied, on both platforms (one stored map serves every device).
@@ -66,6 +77,7 @@ export function checkRecordedBinding(
   combo: ShortcutCombo,
   overrides: ShortcutOverrides,
   platform: KeyboardPlatform,
+  options?: CheckRecordedBindingOptions,
 ): BindingProblem | null {
   const command = getShortcutCommand(id);
   if (isSingleKey(combo)) return { kind: "single" };
@@ -75,7 +87,7 @@ export function checkRecordedBinding(
     const reserved = reservedReason(candidate, platform);
     if (reserved) return { kind: "reserved", ...reserved, combo: candidate };
   }
-  return findTaken(command, combos, overrides);
+  return findTaken(command, combos, overrides, options?.voiceDictation);
 }
 
 type Taken =
@@ -84,10 +96,15 @@ type Taken =
   | { kind: "rebindable"; others: ShortcutCommand[] };
 
 /** Every command that has one of `combos` where it can be active with `command`; a desktop menu's or a fixed one first. */
-function commandsTaking(command: ShortcutCommand, combos: readonly ShortcutCombo[], overrides: ShortcutOverrides): Taken | null {
+function commandsTaking(
+  command: ShortcutCommand,
+  combos: readonly ShortcutCombo[],
+  overrides: ShortcutOverrides,
+  voiceDictation?: boolean,
+): Taken | null {
   const others: ShortcutCommand[] = [];
   for (const other of SHORTCUT_COMMANDS) {
-    if (other.id === command.id) continue;
+    if (other.id === command.id || isHiddenWorkspaceTabCommand(other) || isHiddenVoiceDictationCommand(other, voiceDictation)) continue;
     const desktop = !!other.desktopMenu;
     // A desktop menu shortcut is the app's wherever focus is: it blocks every web command.
     if (!desktop && !scopesOverlap(command.scope, other.scope)) continue;
@@ -103,22 +120,33 @@ function commandsTaking(command: ShortcutCommand, combos: readonly ShortcutCombo
   return others.length > 0 ? { kind: "rebindable", others } : null;
 }
 
-function findTaken(command: ShortcutCommand, combos: readonly ShortcutCombo[], overrides: ShortcutOverrides): BindingProblem | null {
-  const taken = commandsTaking(command, combos, overrides);
+function findTaken(
+  command: ShortcutCommand,
+  combos: readonly ShortcutCombo[],
+  overrides: ShortcutOverrides,
+  voiceDictation?: boolean,
+): BindingProblem | null {
+  const taken = commandsTaking(command, combos, overrides, voiceDictation);
   if (!taken) return null;
   if (taken.kind !== "rebindable") return taken;
   const [only, ...rest] = taken.others;
-  return { kind: "conflict", others: taken.others, canSwap: rest.length === 0 && canSwapWith(command, combos, only!, overrides) };
+  return { kind: "conflict", others: taken.others, canSwap: rest.length === 0 && canSwapWith(command, combos, only!, overrides, voiceDictation) };
 }
 
 /** Whether `other` can take `command`'s keys from before while `command` takes `combos`, with no clash anywhere. */
-function canSwapWith(command: ShortcutCommand, combos: readonly ShortcutCombo[], other: ShortcutCommand, overrides: ShortcutOverrides): boolean {
+function canSwapWith(
+  command: ShortcutCommand,
+  combos: readonly ShortcutCombo[],
+  other: ShortcutCommand,
+  overrides: ShortcutOverrides,
+  voiceDictation?: boolean,
+): boolean {
   if (command.pair || other.pair) return false;
   const after: ShortcutOverrides = { ...overrides, [command.id]: combos, [other.id]: [] };
   return PLATFORMS.every((platform) => {
     const before = resolvedCombos(command, platform, overrides);
     if (before.length === 0) return false;
-    return commandsTaking(other, before, after) === null;
+    return commandsTaking(other, before, after, voiceDictation) === null;
   });
 }
 

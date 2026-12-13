@@ -8,7 +8,6 @@ import {
   channelConversionJobs,
   channelExternalInvites,
   channelHumans,
-  featureFlagRules,
   featureFlags,
   integrationAuditEvents,
   jointMembershipDepartures,
@@ -35,12 +34,11 @@ import {
   removeHuman,
   __setSameAdminAcceptBarrierForTests,
 } from "../services/channelService";
-import { runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { runOnlineMoveJob, startChannelToJointConversion } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { __initializeInviteSourcesForTests, __setInviteSourcesStartedBarrierForTests, advanceExternalConnect } from "../services/externalInviteConnectService";
 import { createDirectConnectInvite } from "../services/externalInviteService";
 import { JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY, jointHumanCurrentSourceSql } from "../services/jointHumanMembershipAccess";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { executeMentionActionId } from "../services/mentionActionService";
 import { addHumanWithMembershipSystemMessage, createMessage } from "../services/messageService";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "../services/jointMembershipDeparture";
@@ -49,6 +47,7 @@ import { ensureTaskConversation } from "../services/taskConversationService";
 import { createTasks } from "../services/taskService";
 import { createApiTest } from "../test/integration/apiTest";
 import { captureEmails, login, seedUser, sha256, tokenOf } from "../test/externalInviteFixture";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // Joint membership sources recorded by one external invite (the operation)
 // in computed membership mode (externalInviteConnectService, "Membership
@@ -167,8 +166,8 @@ const source = (serverId: string, generation: number, admittedBy: string | null,
 const byServer = <T extends { serverId: string }>(rows: T[]) => [...rows].sort((a, b) => a.serverId.localeCompare(b.serverId));
 
 async function convertToJoint(host: Host, channelId: string) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id });
-  assert.equal((await runChannelConversionJob(job.id)).status, "done");
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id, mode: "fenced" });
+  assert.equal((await runConversionJobToEnd(job.id)).status, "done");
 }
 
 async function driveWorker(inviteId: string) {
@@ -277,7 +276,7 @@ test("creation ticks by an actor no longer in the private channel when it conver
   // (a leave during the conversion is refused); the row is removed directly
   // to stand in for that leave.
   await getDb().delete(channelHumans).where(and(eq(channelHumans.channelId, room.id), eq(channelHumans.userId, admin.id)));
-  assert.equal((await runChannelConversionJob(invite.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(invite.connectConversionJobId!)).status, "done");
   const jointId = await jointOf(room.id);
   assert.equal(await memberOf(jointId, admin.id), null, "the conversion made them no member");
   assert.deepEqual({ state: (await inviteRow(invite.id)).sourceState, start: (await inviteRow(invite.id)).sourceStartGeneration }, { state: "awaiting_first_join", start: 0 });
@@ -294,7 +293,7 @@ test("creation ticks: the creator leaves and rejoins between the conversion and 
   const roomId = await createRoom(app.baseUrl, host.owner, host);
   await expectStatus(await connectOwn(app.baseUrl, host.owner, host.server.id, roomId, [s1.id, s2.id]), 200);
   const invite = await ownInvite(roomId);
-  assert.equal((await runChannelConversionJob(invite.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(invite.connectConversionJobId!)).status, "done");
   const jointId = await jointOf(roomId);
   const created = (await memberOf(jointId, host.owner.id))!.generation;
   assert.deepEqual({ state: (await inviteRow(invite.id)).sourceState, generation: (await inviteRow(invite.id)).sourceGeneration }, { state: "member_at_start", generation: created });
@@ -403,7 +402,7 @@ test("a queued server whose turn comes after the person left is refused: nothing
   await expectStatus(await connectServers(app.baseUrl, invitee, invite.token, [{ serverId: a.id }, { serverId: b.id }]), 200);
   const reserved = await inviteRow(invite.id);
   assert.deepEqual({ state: reserved.sourceState, start: reserved.sourceStartGeneration }, { state: "awaiting_first_join", start: 0 });
-  assert.equal((await runChannelConversionJob(reserved.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(reserved.connectConversionJobId!)).status, "done");
   assert.ok(await advanceExternalConnect(invite.id), "the first server connects");
   const queued = await inviteRow(invite.id);
   assert.deepEqual({ status: queued.status, head: queued.connectServerId, state: queued.sourceState, generation: queued.sourceGeneration },
@@ -771,7 +770,7 @@ test("Your servers while an emailed invite to the actor's own address is connect
   await unchanged(converting);
 
   // Conversion committed, the connection still to come: the existing refusal.
-  assert.equal((await runChannelConversionJob(converting.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(converting.connectConversionJobId!)).status, "done");
   const connecting = await inviteRow(old.id);
   assert.deepEqual({ status: connecting.status, phase: connecting.connectPhase }, { status: "connecting", phase: "connection" });
   await expectStatus(await connectOwn(app.baseUrl, admin, host.server.id, room.id, [s2.id]), 409, "connecting");
@@ -803,7 +802,7 @@ test("an origin this release does not connect (self_connect, or a newer release'
   const invite = await seedInvite(host, room.id, invitee.email);
   await expectStatus(await quietly(() => call(app.baseUrl, invitee, "POST", `external-invites/${invite.token}/connect`, { serverId: a.id })), 202);
   const reserved = await inviteRow(invite.id);
-  assert.equal((await runChannelConversionJob(reserved.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(reserved.connectConversionJobId!)).status, "done");
   assert.equal((await inviteRow(invite.id)).connectPhase, "connection");
   const jointId = await jointOf(room.id);
 
@@ -1054,14 +1053,6 @@ test("Invite to connect, a private channel, the member removed from the host ser
   assert.deepEqual(await sourcesOf(jointId, member.id), []);
 });
 
-/** Both flags for an external connect on the online move, on for the host server. */
-async function onlineConnect(serverId: string) {
-  for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
-    await getDb().insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [serverId] });
-  }
-}
-
 /** Drives the online move only (no connect step): through the switch and its cleanup. */
 async function moveUntilSwitched(jobId: string) {
   for (let i = 0; i < 20; i += 1) {
@@ -1074,7 +1065,6 @@ async function moveUntilSwitched(jobId: string) {
 for (const how of ["leaves the channel", "is removed from the host server"] as const) {
   test(`Invite to connect, a private channel on the online move, the member ${how} during the move: the switch records no source, the connection is refused, the invite rests and the server is not connected`, async ({ app }) => {
     const host = await seedHost(app.baseUrl);
-    await onlineConnect(host.server.id);
     const member = await hostMember(app.baseUrl, host, "src-mi-online-left");
     const s = await seedTarget(member);
     const room = await host.room();
@@ -1104,7 +1094,6 @@ for (const how of ["leaves the channel", "is removed from the host server"] as c
 
 test("Invite to connect, a private channel on the online move, the member leaves during the move and is a joint member again another way before the worker's turn: the server connects and records no source of that membership", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
-  await onlineConnect(host.server.id);
   const member = await hostMember(app.baseUrl, host, "src-mi-online-back");
   const s = await seedTarget(member);
   const room = await host.room();

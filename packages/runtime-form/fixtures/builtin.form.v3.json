@@ -88,11 +88,10 @@
     },
     "localization": {
       "providerId": {
-        "label": "Provider",
-        "hint": "Built-in Pi is ready to use without local runtime setup. It uses the provider key entered here."
+        "label": "Provider"
       },
       "apiKey": {
-        "label": "API Key",
+        "label": "API key",
         "placeholder": "sk-..."
       },
       "baseUrl": {
@@ -101,7 +100,7 @@
       },
       "supportsImageInput": {
         "label": "Supports image input",
-        "hint": "Enable only when this gateway endpoint and model accept images."
+        "hint": "Turn on only if this gateway and model accept images."
       },
       "model": {
         "label": "Model",
@@ -113,8 +112,7 @@
         "hint": "Load enabled Pi extensions installed on the computer running this agent. Applying changes restarts a running agent."
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       },
       "reasoningEffort": {
         "label": "Reasoning"

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { __embedTestInternals, __setEmbedModeForTests, hostConversationId, hostHeadHeight, hostOpenInBrowserShown, hostOpensApps, hostOpensMessages, markHostOpenInBrowserShown, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, withEmbedParams } from "../src/embed";
+import { __embedTestInternals, __setEmbedModeForTests, hostBarDrawsApps, hostConversationId, hostHeadHeight, hostOpenInBrowserShown, hostOpensApps, hostOpensMessages, markHostOpenInBrowserShown, markHostToolbarDrawn, needsEmbedRepair, readHostDesktop, withEmbedParams } from "../src/embed";
 
 const { parseEmbedMode } = __embedTestInternals;
 
@@ -139,6 +139,49 @@ test("hostOpen=app with the host shell: the App opens an App's homepage itself, 
     assert.equal(hostOpensApps(), false, "not declared: #host=open-external, as before");
   } finally {
     plain();
+    __embedTestInternals.reset();
+  }
+});
+
+test("hostBar=apps with the host shell: the App's bottom bar draws the Apps a person adds, so the Apps page may offer Add to navigation bar (#proj-workspace:#503)", () => {
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostBar=apps").hostBarApps, true);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=app&hostBar=apps").hostBarApps, true, "with hostOpen=app, as 1.35.0 opens the Apps page");
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostBar=places,apps").hostBarApps, true, "a comma list naming it counts");
+  // Not declared (1.34.0), an unknown value, the web shell, or not embedded: nothing.
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=app").hostBarApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostBar=app").hostBarApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostBar=places").hostBarApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostBar=").hostBarApps, undefined);
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=host&hostOpen=apps").hostBarApps, undefined, "hostOpen is not hostBar");
+  assert.equal(parseEmbedMode("?embed=raft-settings-v1&shell=web&hostBar=apps").hostBarApps, undefined);
+  assert.equal(parseEmbedMode("?hostBar=apps").embedded, false);
+  __embedTestInternals.reset();
+  const restore = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensApps: true, hostBarApps: true });
+  try {
+    assert.equal(hostBarDrawsApps(), true);
+    // A navigation that dropped the query (an SPA route change, `/v/<n>`): the keeper puts it back with the rest.
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=app&hostBar=apps"), false);
+    assert.equal(needsEmbedRepair("?embed=raft-settings-v1&shell=host&hostOpen=app"), true);
+    const repaired = withEmbedParams(new URLSearchParams(""));
+    assert.deepEqual([repaired.get("hostBar"), repaired.get("hostOpen")], ["apps", "app"]);
+    assert.equal(needsEmbedRepair(`?${repaired.toString()}`), false, "repaired once, the keeper has nothing left to write");
+  } finally {
+    restore();
+    __embedTestInternals.reset();
+  }
+  const plain = __setEmbedModeForTests({ embedded: true, shell: "host", hostOpensApps: true });
+  try {
+    assert.equal(hostBarDrawsApps(), false, "not declared: no Add to navigation bar on the phone");
+    assert.equal(withEmbedParams(new URLSearchParams("")).has("hostBar"), false);
+  } finally {
+    plain();
+    __embedTestInternals.reset();
+  }
+  const web = __setEmbedModeForTests({ embedded: true, shell: "web", hostBarApps: true });
+  try {
+    assert.equal(hostBarDrawsApps(), false, "only with the host shell");
+  } finally {
+    web();
     __embedTestInternals.reset();
   }
 });

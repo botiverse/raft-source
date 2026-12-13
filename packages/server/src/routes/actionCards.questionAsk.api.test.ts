@@ -4,14 +4,15 @@ import { createApiTest } from "../test/integration/apiTest";
 // with its For row, posts it with its form and mentions the person asked. Only that person answers (or, `anyone`, the
 // first who does); the answers become the card's result and a reply to the
 // agent; the answered card keeps no form. The agent may withdraw it while it
-// is open; past its expiresAt it expires (sweep, or a late submit) and the
-// agent is told.
+// is open; past its expiresAt the sweep tells the agent once, and the card
+// stays open: a late answer still reaches the agent (soft expiry, #triage:#763).
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
 import { vi } from "vitest";
 import {
+  ACTION_CARD_EXPIRY_MS,
   BasicTracer,
   MemoryTraceSink,
   measureQuestionCard,
@@ -21,16 +22,17 @@ import {
   type QuestionAskAction,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channelConversionJobs, channels, featureFlags, inboxNotificationFacts, messages, serverMembers } from "../db/schema";
+import { actionCards, agents, channelConversionJobs, channels, featureFlags, inboxNotificationFacts, messages, serverMembers } from "../db/schema";
 import { freezeActionCardsForConversion, reconfirmActionCard, requireActionCardReconfirmationAfterCutover } from "../services/actionCardConversionService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
 import * as messageService from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { updateAgentScopes } from "../services/agentScopesService";
-import { setQuestionCardSizeThresholdForTest, sweepExpiredQuestionCards } from "../services/actionCardsService";
+import { setQuestionCardSizeThresholdForTest, sweepAgedQuestionCards, sweepExpiredQuestionCards } from "../services/actionCardsService";
 import { cardRow, post, seed, type Fixture, type Who } from "../test/actionCardFormFixture";
 import { seedBoundGuest } from "../test/guestFixture";
+import { buildSearchText } from "../services/searchTokenizer";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -126,6 +128,9 @@ test("prepare: to resolved into addressee, expiresAt set, the card with its form
     assert.equal(refused.status, 400, refused.text);
     assert.equal(refused.body.errorCode, "INVALID_ACTION");
   }
+  // A display name unlike the handle: the card names the agent by it (#triage:#812).
+  f.agent.displayName = "Deploy Helper";
+  await getDb().update(agents).set({ displayName: f.agent.displayName }).where(eq(agents.id, f.agent.id));
   const before = Date.now();
   const card = await prepared(f, app.baseUrl, ask(`@${f.alice.name}`, { expiresInMinutes: 60 }));
   const stored = await storedMetadata(card.messageId);
@@ -144,12 +149,20 @@ test("prepare: to resolved into addressee, expiresAt set, the card with its form
   assert.equal("placement" in presented.forms!.answers!, false);
   assert.deepEqual((presented.spec.elements.answer as { props: { action: unknown } }).props.action, { kind: "open_form", form: "answers" });
   assert.deepEqual((presented.spec.elements.for as { props: { value: unknown } }).props.value, [{ kind: "user", id: f.alice.id, fallback: f.alice.name }]);
+  // The answer sheet's visibility line names the agent that asks by its display name, not its id's start: a viewer
+  // whose store lacks this agent (another server's copy of a shared channel) reads the card's fallback (#triage:#812).
+  const visibility = presented.forms!.answers!.description as { key?: string; params?: Record<string, unknown> } | undefined;
+  assert.equal(visibility?.key, "actionCard.question.form.visibility");
+  assert.deepEqual(visibility?.params?.agent, { kind: "agent", id: f.agent.id.toLowerCase(), fallback: "Deploy Helper" });
   assert.equal(stored.presentation!.genericApprovalAllowed, false);
   // The agent reads the card without presentation.card.
   assert.equal("card" in (card.metadata.presentation ?? {}), false);
-  // Layer 0: who asks whom what, and where to answer.
+  // Layer 0: who asks what, with no link (the card is where it is answered).
   const [carrier] = await getDb().select().from(messages).where(eq(messages.id, card.messageId));
-  assert.match(carrier!.content, new RegExp(`^@${f.alice.name}, ${f.agent.name} asked you 2 questions: Which window\\?\\nAnswer on the web: .*/channel/${f.channel.id}\\?msg=${card.messageId}$`));
+  // One string for every reader: it names the person asked (display name), never "you".
+  const askedContent = `${f.agent.displayName || f.agent.name} asked ${f.alice.displayName || f.alice.name} 2 questions: Which window?`;
+  assert.equal(carrier!.content, askedContent);
+  assert.equal(carrier!.searchText, buildSearchText(askedContent));
   // A real mention for the person asked, not just channel activity.
   const [fact] = await getDb().select().from(inboxNotificationFacts).where(and(
     eq(inboxNotificationFacts.messageId, card.messageId), eq(inboxNotificationFacts.receiverType, "user"), eq(inboxNotificationFacts.receiverId, f.alice.id)));
@@ -239,8 +252,8 @@ test("a question of one option is refused at prepare, alone, beside a text quest
 
 test("prepare measures the card with its For row (resolved `to`): one that fits only without it is refused 400 CARD_TOO_LARGE, naming bytes, threshold and each question", async ({ app }) => {
   const f = await seed(app);
-  // No schema-valid card reaches the real threshold at 4 questions of 4 options, so the gate is
-  // tested at a threshold between this card's size without its For row and with it.
+  // Only a card near every limit reaches the real threshold (actionCardSpecBuilder.test.ts), so the
+  // gate is tested at a threshold between this card's size without its For row and with it.
   const action = questionAskOperationSchema.parse(ask(`@${f.alice.name}`)) as QuestionAskAction;
   const asked = { ...action, addressee: { kind: "user" as const, userId: f.alice.id, handle: f.alice.name } };
   const without = measureQuestionCard(action, { requesterAgentId: f.agent.id }).bytes;
@@ -291,6 +304,15 @@ test("only the person asked answers; the answers become the result and a reply t
   assert.equal(result.ref, "deploy-1");
   assert.deepEqual(result.answeredBy, { userId: f.alice.id, handle: f.alice.name });
   assert.deepEqual(result.answers, { window: { kind: "choice", selected: ["tue"] }, notes: { kind: "text", text: "Watch the queue.\nAnd the cache." } });
+  // Layer 0 once answered: each question, who answered and what, a line each; no link, no arrow.
+  const [carrier] = await getDb().select().from(messages).where(eq(messages.id, card.messageId));
+  const answeredContent = `Which window? ${f.alice.displayName} answered: Tue 10:00\nAnything else? ${f.alice.displayName} answered: Watch the queue. And the cache.`;
+  assert.equal(carrier!.content, answeredContent);
+  // Search finds the answer, not the asked line (search_text is the app's, from content).
+  assert.equal(carrier!.searchText, buildSearchText(answeredContent));
+  // Clients get it with the answered card.
+  assert.ok(f.emitted.some(({ event, payload }) => event === "message:updated"
+    && (payload as { id?: string; content?: string }).id === card.messageId && (payload as { content?: string }).content === answeredContent), JSON.stringify(f.emitted.map(({ event }) => event)));
   const answeredCard = metadata.presentation!.card!;
   assert.equal(answeredCard.forms, undefined, "no form once answered");
   assert.equal(Object.values(answeredCard.spec.elements).some((node) => node.type === "Button"), false, "no Answer button");
@@ -448,14 +470,19 @@ test("withdraw: only the agent that asked, by full or short id; then answers are
   assert.equal(notMine.status, 403, notMine.text);
   assert.equal(notMine.body.errorCode, "NOT_REQUESTER");
   assert.equal(notMine.body.error, "Only the agent that posted this card can withdraw it");
-  // A card of another type can't be withdrawn: it stays until a person acts on it or it expires.
+  // A card of a type outside the allow-list can't be withdrawn: it stays until a person acts on it or it expires.
+  // (A plain card such as channel:create can be: actionCards.plainWithdrawClose.api.test.ts.)
   const other = await prepared(f, app.baseUrl, { type: "channel:create", name: `not-withdrawable-${randomUUID().slice(0, 6)}`, visibility: "public" });
+  await getDb().update(actionCards).set({ actionType: "integration:approve_agent_login" }).where(eq(actionCards.messageId, other.messageId));
   const notWithdrawable = await agentApi(app.baseUrl, f.agentKey, `/actions/${other.messageId}/withdraw`);
   assert.equal(notWithdrawable.status, 409, notWithdrawable.text);
   assert.equal(notWithdrawable.body.errorCode, "NOT_WITHDRAWABLE");
-  assert.equal(notWithdrawable.body.error, "Only a question card or a request card can be withdrawn");
+  assert.equal(notWithdrawable.body.error, "This kind of card can't be withdrawn");
   assert.equal(notWithdrawable.body.suggestedNextAction, "This card stays until a person acts on it or it expires. If you no longer need it, say so in its thread so nobody acts on it.");
-  assert.equal((await agentApi(app.baseUrl, otherKey, `/actions/${card.messageId.slice(0, 8)}/withdraw`)).status, 404, "a short id names only the caller's own cards");
+  // A short id of another agent's card it can see: not theirs, as by the full id (B4; one it can't see is not found).
+  const notMineShort = await agentApi(app.baseUrl, otherKey, `/actions/${card.messageId.slice(0, 8)}/withdraw`);
+  assert.equal(notMineShort.status, 403, notMineShort.text);
+  assert.equal(notMineShort.body.errorCode, "NOT_REQUESTER");
 
   const withdrawn = await agentApi(app.baseUrl, f.agentKey, `/actions/${card.messageId.slice(0, 8)}/withdraw`);
   assert.equal(withdrawn.status, 200, withdrawn.text);
@@ -491,9 +518,12 @@ test("withdraw handledBy: a person's message after the card, here or in its thre
   const card = await prepared(f, app.baseUrl);
   const byAgent = await messageService.createMessage(f.channel.id, "agent", f.agent.id, "I'll go with Tue.");
   const elsewhere = await messageService.createMessage(f.hidden.id, "user", f.bob.id, "Wed.");
+  // A voice call's question, posted as the caller (posted_by=voice_call): the voice model's words, not the person's (#wg-rbac:#141).
+  const voiced = await messageService.createMessage(f.channel.id, "user", f.alice.id, "📞 Tue works for me.");
+  await getDb().update(messages).set({ voiceCallId: randomUUID() }).where(eq(messages.id, voiced.id));
   const typed = await messageService.createMessage(f.channel.id, "user", f.alice.id, "Tue, please.");
   const withdraw = (messageId: string, handledBy: string) => agentApi(app.baseUrl, f.agentKey, `/actions/${messageId}/withdraw`, { handledBy });
-  for (const [ref, why] of [[early.id, /posted before the card/], [byAgent.id, /not a person's message/], [elsewhere.id, /No message .* in the card's conversation or its thread/], ["not-an-id", /is not a message id/]] as const) {
+  for (const [ref, why] of [[early.id, /posted before the card/], [byAgent.id, /not a person's message/], [voiced.id, /posted by a voice call/], [elsewhere.id, /No message .* in the card's conversation or its thread/], ["not-an-id", /is not a message id/]] as const) {
     const refused = await withdraw(card.messageId, ref);
     assert.equal(refused.status, 400, refused.text);
     assert.equal(refused.body.errorCode, "INVALID_HANDLED_BY");
@@ -571,12 +601,12 @@ test("expiry and a conversion's freeze, in either order, leave the row and the m
   };
   const expired = await prepared(f, app.baseUrl);
   const frozen = await prepared(f, app.baseUrl);
-  // Expired first: the freeze passes over it, and freezes the open one.
+  // Expired first: announced, it stays open (soft expiry), so the freeze takes it as it takes the other.
   await backdate(expired.messageId);
   assert.equal(await sweepExpiredQuestionCards(null, null), 1);
-  assert.equal(await freeze(), 1, "only the open card is frozen");
-  assert.deepEqual([(await cardRow(expired.messageId)).state, (await cardRow(expired.messageId)).freezeState, (await storedMetadata(expired.messageId)).state], ["expired", "ready", "expired"]);
-  // Frozen first: neither expiry nor withdraw ends it; row and message both stay frozen.
+  assert.equal(await freeze(), 2, "both cards are still open");
+  assert.deepEqual([(await cardRow(expired.messageId)).state, (await cardRow(expired.messageId)).freezeState, (await storedMetadata(expired.messageId)).state], ["prepared", "frozen", "frozen"]);
+  // Frozen first: the sweep does not announce it, nor does a withdraw end it; row and message both stay frozen.
   await backdate(frozen.messageId);
   assert.equal(await sweepExpiredQuestionCards(null, null), 0);
   const withdraw = await agentApi(app.baseUrl, f.agentKey, `/actions/${frozen.messageId}/withdraw`);
@@ -606,12 +636,24 @@ test("withdraw by a short id: 8 or more of its first characters, hyphens or not;
   const again = await agentApi(app.baseUrl, f.agentKey, `/actions/${sixteen}/withdraw`);
   assert.equal(again.status, 200, again.text);
   assert.equal(again.body.alreadyWithdrawn, true);
-  // Another agent's prefix finds none of these.
+  // Another agent in the card's channel: the prefix names a card it can see but did not post (B4).
   const otherKey = await secondAgent(f);
-  assert.equal((await agentApi(app.baseUrl, otherKey, `/actions/${sixteen}/withdraw`)).status, 404);
+  const notMine = await agentApi(app.baseUrl, otherKey, `/actions/${sixteen}/withdraw`);
+  assert.equal(notMine.status, 403, notMine.text);
+  assert.equal(notMine.body.errorCode, "NOT_REQUESTER");
 });
 
-test("expiry: the sweep ends a card past its expiresAt and tells the agent once; a late submit ends one the sweep has not reached", async ({ app }) => {
+test("the default expiry is 1 day", async ({ app }) => {
+  const f = await seed(app);
+  const before = Date.now();
+  const card = await prepared(f, app.baseUrl);
+  const action = (await cardRow(card.messageId)).payload as QuestionAskAction;
+  assert.equal(action.expiresInMinutes, 1440);
+  const expires = Date.parse(action.expiresAt!);
+  assert.ok(expires >= before + 24 * 60 * 60_000 && expires <= Date.now() + 24 * 60 * 60_000);
+});
+
+test("expiry is soft: the sweep tells the agent once and the card stays open; an answer after it is accepted and reaches the agent", async ({ app }) => {
   const f = await seed(app);
   const swept = await prepared(f, app.baseUrl);
   const open = await prepared(f, app.baseUrl);
@@ -619,28 +661,157 @@ test("expiry: the sweep ends a card past its expiresAt and tells the agent once;
   const io = app.app.get("io") as Parameters<typeof sweepExpiredQuestionCards>[0];
   const orchestrator = app.app.get("agentOrchestrator") as Parameters<typeof sweepExpiredQuestionCards>[1];
   assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 1, "only the card past its time");
-  assert.equal((await cardRow(swept.messageId)).state, "expired");
-  assert.equal((await storedMetadata(swept.messageId)).state, "expired");
+  // Still open, on its row and its carrier; the carrier holds the announcement's marker, never served.
+  assert.equal((await cardRow(swept.messageId)).state, "prepared");
+  const stored = await storedMetadata(swept.messageId) as ActionCardMetadata & { expiryAnnouncedAt?: string };
+  assert.equal(stored.state, "prepared");
+  assert.equal(typeof stored.expiryAnnouncedAt, "string");
   assert.equal((await cardRow(open.messageId)).state, "prepared");
   assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 0, "once");
+  const short = swept.messageId.slice(0, 8);
   assert.deepEqual(await repliesTo(f, swept.messageId), [
-    `@${f.agent.name} your questions \`${swept.messageId.slice(0, 8)}\` (ref: deploy-1) expired unanswered (asked @${f.alice.name}, expired 2001-01-01 00:00 UTC).`,
+    `@${f.agent.name} your questions \`${short}\` (ref: deploy-1) expired unanswered (asked @${f.alice.name}, expired 2001-01-01 00:00 UTC). The card stays open: if they answer it later, the answers still come to you as a reply here. Withdraw it if you no longer need them: raft action withdraw --message ${short}`,
   ], "the agent is told, once");
-  const after = await answer(app.baseUrl, f, "alice", swept.messageId, { window: { selected: ["tue"] } });
-  assert.equal(after.status, 409, after.text);
-  assert.equal(after.body.errorCode, "QUESTION_EXPIRED");
 
-  // Not swept yet: the submit finds it late, refuses it and ends it, and the agent hears.
+  // The person answers after the expiry: accepted, and delivered as any answer, saying it came late.
+  const after = await answer(app.baseUrl, f, "alice", swept.messageId, { window: { selected: ["tue"] } });
+  assert.equal(after.status, 200, after.text);
+  assert.equal((await cardRow(swept.messageId)).state, "executed");
+  const replies = await repliesTo(f, swept.messageId);
+  assert.equal(replies.length, 2);
+  assert.ok(replies[1]!.startsWith(`@${f.agent.name} your questions \`${short}\` (ref: deploy-1) were answered by @${f.alice.name}, after the card expired (2001-01-01 00:00 UTC).\n`), replies[1]);
+  assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 0, "an answered card is not announced");
+
+  // Not swept yet: a submit past its time is accepted too; the sweep then has nothing to say.
   await backdate(open.messageId);
   const late = await answer(app.baseUrl, f, "alice", open.messageId, { window: { selected: ["tue"] } });
+  assert.equal(late.status, 200, late.text);
+  assert.equal((await cardRow(open.messageId)).state, "executed");
+  assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 0);
+  assert.equal((await repliesTo(f, open.messageId)).length, 1, "only the answers");
+
+  // Past its time, the agent still lists it as open (it reads Expired) and may still withdraw it.
+  const withdrawable = await prepared(f, app.baseUrl);
+  await backdate(withdrawable.messageId);
+  assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 1);
+  const agentGet = async (path: string) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api${path}`, { headers: { Authorization: `Bearer ${f.agentKey}` } });
+    return await res.json() as Record<string, unknown> & { cards?: Array<Record<string, unknown>> };
+  };
+  const viewed = await agentGet(`/actions/${withdrawable.messageId.slice(0, 8)}`);
+  assert.deepEqual([viewed.state, viewed.open, viewed.withdrawable], ["expired", true, true]);
+  assert.ok((await agentGet("/actions")).cards!.some((card) => card.messageId === withdrawable.messageId && card.state === "expired"), "listed as open");
+  const withdraw = await agentApi(app.baseUrl, f.agentKey, `/actions/${withdrawable.messageId}/withdraw`);
+  assert.equal(withdraw.status, 200, withdraw.text);
+  assert.equal((await cardRow(withdrawable.messageId)).state, "withdrawn");
+});
+
+/** Moves a card's creation `ms` into the past (its row only: what the 30-day end reads). */
+async function createdAgo(messageId: string, ms: number) {
+  await getDb().update(actionCards).set({ createdAt: new Date(Date.now() - ms) }).where(eq(actionCards.messageId, messageId));
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Moves a card's expiry announcement `ms` into the past. */
+async function announcedAgo(messageId: string, ms: number) {
+  const metadata = await storedMetadata(messageId) as ActionCardMetadata & { expiryAnnouncedAt?: string };
+  assert.equal(typeof metadata.expiryAnnouncedAt, "string", "announced");
+  await getDb().update(messages).set({ actionMetadata: { ...metadata, expiryAnnouncedAt: new Date(Date.now() - ms).toISOString() } as ActionCardMetadata }).where(eq(messages.id, messageId));
+}
+
+test("hard end: a question card still open 30 days after it was created ends as stored expired, its agent not told again; before that it stays answerable", async ({ app }) => {
+  const f = await seed(app);
+  const io = app.app.get("io") as Parameters<typeof sweepExpiredQuestionCards>[0];
+  const orchestrator = app.app.get("agentOrchestrator") as Parameters<typeof sweepExpiredQuestionCards>[1];
+  const day29 = await prepared(f, app.baseUrl);
+  const day30 = await prepared(f, app.baseUrl);
+  const untold = await prepared(f, app.baseUrl);
+  for (const card of [day29, day30, untold]) await backdate(card.messageId);
+  assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 3, "each agent told once, at its expiresAt");
+  await createdAgo(day29.messageId, 29 * DAY_MS);
+  await createdAgo(day30.messageId, ACTION_CARD_EXPIRY_MS + 60_000);
+
+  // A card 30 days old that was never announced (its announcement still to come) is left for the announcement first.
+  await createdAgo(untold.messageId, ACTION_CARD_EXPIRY_MS + 60_000);
+  await getDb().update(messages).set({ actionMetadata: { ...(await storedMetadata(untold.messageId)), expiryAnnouncedAt: undefined } as ActionCardMetadata }).where(eq(messages.id, untold.messageId));
+
+  // Announced just now (a card whose expiresAt was about 30 days): its notice says it stays open, so it does, for a day.
+  assert.equal(await sweepAgedQuestionCards(io), 0, "nothing ends within a day of its notice");
+  assert.equal((await cardRow(day30.messageId)).state, "prepared");
+  for (const card of [day29, day30]) await announcedAgo(card.messageId, DAY_MS + 60_000);
+
+  assert.equal(await sweepAgedQuestionCards(io), 1, "only the announced card 30 days old");
+  // Day 30: ended as stored expired, on its row and its carrier; no second reply to its agent.
+  assert.equal((await cardRow(day30.messageId)).state, "expired");
+  assert.equal((await storedMetadata(day30.messageId)).state, "expired");
+  assert.equal((await repliesTo(f, day30.messageId)).length, 1, "only the soft notice");
+  const late = await answer(app.baseUrl, f, "alice", day30.messageId, { window: { selected: ["tue"] } });
   assert.equal(late.status, 409, late.text);
   assert.equal(late.body.errorCode, "QUESTION_EXPIRED");
-  assert.equal((await cardRow(open.messageId)).state, "expired");
-  const [reply] = await repliesTo(f, open.messageId);
-  assert.equal(reply, `@${f.agent.name} your questions \`${open.messageId.slice(0, 8)}\` (ref: deploy-1) expired unanswered (asked @${f.alice.name}, expired 2001-01-01 00:00 UTC).`);
-  assert.equal((await repliesTo(f, open.messageId)).length, 1);
-  const withdraw = await agentApi(app.baseUrl, f.agentKey, `/actions/${open.messageId}/withdraw`);
-  assert.equal(withdraw.body.errorCode, "QUESTION_EXPIRED");
+  // A close is idempotent (the close press): the card as it is, still expired, and nothing more is said.
+  const lateClose = await post(app.baseUrl, f, "alice", `${day30.messageId}/close`, {});
+  assert.equal(lateClose.status, 200, lateClose.text);
+  assert.equal(lateClose.body.alreadyEnded, true);
+  assert.equal((await cardRow(day30.messageId)).state, "expired");
+  // Once: a second run ends nothing and says nothing.
+  assert.equal(await sweepAgedQuestionCards(io), 0);
+  assert.equal((await repliesTo(f, day30.messageId)).length, 1);
+  assert.equal((await cardRow(untold.messageId)).state, "prepared");
+
+  // Day 29: still open, and an answer is accepted and reaches the agent.
+  assert.equal((await cardRow(day29.messageId)).state, "prepared");
+  const answered = await answer(app.baseUrl, f, "alice", day29.messageId, { window: { selected: ["tue"] } });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal((await repliesTo(f, day29.messageId)).length, 2);
+  // Answered, it is never ended, however old.
+  await createdAgo(day29.messageId, ACTION_CARD_EXPIRY_MS + 60_000);
+  assert.equal(await sweepAgedQuestionCards(io), 0);
+  assert.equal((await cardRow(day29.messageId)).state, "executed");
+});
+
+test("hard end backstop: a card never announced (its notice never succeeded) ends as stored expired 60 days after it was created, untold; at 59 days it stays open", async ({ app }) => {
+  const f = await seed(app);
+  const io = app.app.get("io") as Parameters<typeof sweepExpiredQuestionCards>[0];
+  const day59 = await prepared(f, app.baseUrl);
+  const day60 = await prepared(f, app.baseUrl);
+  for (const card of [day59, day60]) {
+    await backdate(card.messageId);
+    const metadata = await storedMetadata(card.messageId) as ActionCardMetadata & { expiryAnnouncedAt?: string };
+    assert.equal(metadata.expiryAnnouncedAt, undefined, "never announced");
+  }
+  await createdAgo(day59.messageId, 59 * DAY_MS);
+  await createdAgo(day60.messageId, 60 * DAY_MS + 60_000);
+
+  assert.equal(await sweepAgedQuestionCards(io), 1, "only the card 60 days old");
+  assert.equal((await cardRow(day60.messageId)).state, "expired");
+  assert.equal((await storedMetadata(day60.messageId)).state, "expired");
+  assert.equal((await repliesTo(f, day60.messageId)).length, 0, "its agent is not told");
+  assert.equal((await cardRow(day59.messageId)).state, "prepared");
+  assert.equal((await repliesTo(f, day59.messageId)).length, 0);
+  // Once: a second run ends nothing more.
+  assert.equal(await sweepAgedQuestionCards(io), 0);
+  assert.equal((await cardRow(day59.messageId)).state, "prepared");
+});
+
+test("hard end: other card types 30 days old are left alone", async ({ app }) => {
+  const f = await seed(app);
+  const card = await prepared(f, app.baseUrl);
+  const payload = (await cardRow(card.messageId)).payload as object;
+  const ids: string[] = [];
+  for (const actionType of ["assistant:owner_action", "channel:create", "request:prepare"]) {
+    const [message] = await getDb().insert(messages).values({
+      channelId: f.channel.id, senderType: "agent", senderId: f.agent.id, content: actionType, messageType: "chat",
+      actionMetadata: { ...(await storedMetadata(card.messageId)), expiryAnnouncedAt: new Date().toISOString() } as ActionCardMetadata,
+    }).returning();
+    await getDb().insert(actionCards).values({
+      serverId: f.server.id, messageId: message!.id, requesterAgentId: f.agent.id, actionType, payload, state: "prepared",
+      createdAt: new Date(Date.now() - ACTION_CARD_EXPIRY_MS - DAY_MS),
+    });
+    ids.push(message!.id);
+  }
+  assert.equal(await sweepAgedQuestionCards(null), 0);
+  for (const id of ids) assert.equal((await cardRow(id)).state, "prepared");
 });
 
 test("at most 3 open question cards per agent and conversation (409 TOO_MANY_OPEN_QUESTIONS); a withdrawn one frees its place", async ({ app }) => {
@@ -684,9 +855,9 @@ test("at most 30 question cards an hour per agent, across its conversations: 429
   await prepared(f, app.baseUrl);
 });
 
-// After a conversion's cutover a card waits to be reconfirmed, and only the person asked may: it still
-// expires and may still be withdrawn (while the conversion runs, `frozen`, it waits; see above).
-test("a card waiting to be reconfirmed after a conversion still expires (its agent told) and may be withdrawn; it ends with nothing to reconfirm", async ({ app }) => {
+// After a conversion's cutover a card waits to be reconfirmed, and only the person asked may: its expiry
+// is still announced (it stays open) and it may still be withdrawn (while the conversion runs, `frozen`, it waits; see above).
+test("a card waiting to be reconfirmed after a conversion still has its expiry announced (it stays open) and may be withdrawn", async ({ app }) => {
   const f = await seed(app);
   const expiring = await prepared(f, app.baseUrl);
   const withdrawing = await prepared(f, app.baseUrl);
@@ -704,16 +875,15 @@ test("a card waiting to be reconfirmed after a conversion still expires (its age
   const orchestrator = app.app.get("agentOrchestrator") as Parameters<typeof sweepExpiredQuestionCards>[1];
   assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 1);
   const expired = await cardRow(expiring.messageId);
-  assert.deepEqual([expired.state, expired.freezeState, (await storedMetadata(expiring.messageId)).state], ["expired", "ready", "expired"]);
+  assert.deepEqual([expired.state, expired.freezeState, (await storedMetadata(expiring.messageId)).state], ["prepared", "reconfirm_required", "reconfirm_required"]);
   assert.equal((await repliesTo(f, expiring.messageId)).length, 1, "its agent is told");
+  assert.equal(await sweepExpiredQuestionCards(io, orchestrator), 0, "once");
   const withdrawn = await agentApi(app.baseUrl, f.agentKey, `/actions/${withdrawing.messageId}/withdraw`);
   assert.equal(withdrawn.status, 200, withdrawn.text);
   const row = await cardRow(withdrawing.messageId);
   assert.deepEqual([row.state, row.freezeState, (await storedMetadata(withdrawing.messageId)).state], ["withdrawn", "ready", "withdrawn"]);
-  // Nothing left to reconfirm: neither ended card reopens.
-  for (const ended of [expiring, withdrawing]) {
-    await assert.rejects(getDb().transaction((tx) => reconfirmActionCard(tx, { messageId: ended.messageId, userId: f.alice.id })));
-  }
+  // Nothing left to reconfirm on the withdrawn card: it does not reopen.
+  await assert.rejects(getDb().transaction((tx) => reconfirmActionCard(tx, { messageId: withdrawing.messageId, userId: f.alice.id })));
   assert.equal((await storedMetadata(withdrawing.messageId)).state, "withdrawn");
 });
 
@@ -732,4 +902,37 @@ limitedTest("a person's answers to question cards are limited per hour: over it 
   assert.equal(limited.status, 429, limited.text);
   assert.equal(limited.body.errorCode, "question_answers_rate_limited");
   assert.equal((await cardRow(card.messageId)).state, "prepared");
+});
+
+// Message format slice 2: the answers are the person's text inside Raft's reply. The reply's stored
+// string is unchanged (pinned above); its stored spans name each answer, and a multi-line text answer,
+// which the string shows indented under its arrow, is kept as it was written for the agent's reader.
+// Raft's own later lines: each question's text is a quoted value too (key `question`), and every line break of Raft's
+// outside a value is stored as a line mark (`raft_line`), which is no value and is never sent as one.
+test("the reply to the agent stores each question (its id and its text, one value) and each answer as a quoted value, and each later line of Raft's as a line mark; a question left unanswered has no answer", async ({ app }) => {
+  const f = await seed(app);
+  const card = await prepared(f, app.baseUrl);
+  const done = await answer(app.baseUrl, f, "alice", card.messageId, { window: { selected: ["tue"] }, notes: "Watch the queue.\nAnd the cache." });
+  assert.equal(done.status, 200, done.text);
+  const [thread] = await getDb().select().from(channels).where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, card.messageId)));
+  const [reply] = await getDb().select().from(messages).where(and(eq(messages.channelId, thread!.id), eq(messages.systemSubtype, "action_card.result_reply")));
+  assert.ok(reply!.content.includes("   → Watch the queue.\n     And the cache.\n"), reply!.content);
+  assert.deepEqual(reply!.systemParts?.filter((part) => part.key !== "raft_line").map((part) => [part.key, reply!.content.slice(part.start, part.end), "text" in part ? part.text : undefined]), [
+    // S3: a question's id is its asking agent's text, as its wording is: both stand in the one value.
+    ["question", "window — Which window?", undefined],
+    ["answer", "`tue` Tue 10:00", undefined],
+    ["question", "notes — Anything else?", undefined],
+    ["answer", "Watch the queue.\n     And the cache.", "Watch the queue.\nAnd the cache."],
+  ]);
+  // The marks: every \n of the string that is not inside a value (the answer's own line break is), each exactly that character.
+  const marks = reply!.systemParts!.filter((part) => part.key === "raft_line");
+  assert.deepEqual(marks.map((part) => [reply!.content.slice(part.start, part.end), part.end - part.start]), Array.from({ length: 6 }, () => ["\n", 1]));
+  assert.equal(reply!.content.split("\n").length, 8);
+  const { cutSystemTextParts } = await import("@botiverse/raft-shared");
+  assert.deepEqual(cutSystemTextParts(reply!.content, reply!.systemParts)!.filter((part) => part.kind === "quoted"), [
+    { kind: "quoted", key: "question", text: "window — Which window?" },
+    { kind: "quoted", key: "answer", text: "`tue` Tue 10:00" },
+    { kind: "quoted", key: "question", text: "notes — Anything else?" },
+    { kind: "quoted", key: "answer", text: "Watch the queue.\nAnd the cache." },
+  ]);
 });

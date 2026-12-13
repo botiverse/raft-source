@@ -191,6 +191,8 @@ export function createDaemonApiSurfaceClient(client: CliDaemonApiHttpClient) {
         requestClientAsApiResponse(daemonApi.worker.runtimes()),
       send: (body: DaemonApiRequestBodyByRoute["workerSend"]) =>
         requestClientAsApiResponse(daemonApi.worker.send(body)),
+      broadcast: (body: DaemonApiRequestBodyByRoute["workerBroadcast"]) =>
+        requestClientAsApiResponse(daemonApi.worker.broadcast(body)),
       stop: (body: DaemonApiRequestBodyByRoute["workerStop"]) =>
         requestClientAsApiResponse(daemonApi.worker.stop(body)),
       report: (body: DaemonApiRequestBodyByRoute["workerReport"]) =>

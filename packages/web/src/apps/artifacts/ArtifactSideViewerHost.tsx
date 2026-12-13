@@ -1,15 +1,14 @@
-import { Suspense } from "react";
-import type { ComponentProps } from "react";
+import { lazy, Suspense } from "react";
+import type { ComponentProps, ComponentType } from "react";
 
-import { importHandledLocally, lazyDeferred } from "../../boot/appChunkLoading";
 import { ArtifactChunkBoundary, useRetryableLazy } from "./artifactLazyChunk";
 import type { LazyChunkSlot } from "./artifactLazyChunk";
 import { ArtifactSplashScope } from "./ArtifactLoadingSplash";
-import { loadArtifactViewer } from "./artifactViewerChunk";
+import { loadArtifactViewer, loadedArtifactViewer } from "./artifactViewerChunk";
 import ArtifactViewerPlaceholder from "./ArtifactViewerPlaceholder";
 
 // The viewer loads off the first screen (artifactViewerChunk.ts).
-const ArtifactViewer = lazyDeferred(() => importHandledLocally(() => import("./ArtifactViewer")));
+const ArtifactViewer = lazy(loadArtifactViewer);
 const viewerSlot: LazyChunkSlot<ArtifactViewerProps> = { current: ArtifactViewer };
 
 export type ArtifactViewerProps = ComponentProps<typeof ArtifactViewer>;
@@ -21,6 +20,9 @@ export type ArtifactViewerProps = ComponentProps<typeof ArtifactViewer>;
  */
 export function DeferredArtifactViewer(props: ArtifactViewerProps) {
   const { Chunk, attempt, retry } = useRetryableLazy(viewerSlot, loadArtifactViewer);
+  // Render straight away when preloaded/prefetched: React.lazy suspends on its
+  // first render even when the chunk is already in memory (~300ms reveal throttle).
+  const ChunkComponent = (loadedArtifactViewer() ?? Chunk) as ComponentType<ArtifactViewerProps>;
   const placeholder = (onRetry?: () => void) => (
     <ArtifactViewerPlaceholder
       target={props.target}
@@ -39,7 +41,7 @@ export function DeferredArtifactViewer(props: ArtifactViewerProps) {
     <ArtifactSplashScope openingKey={`${props.target.id}@${props.target.version ?? "latest"}#${props.opening ?? ""}`} size="side">
       <ArtifactChunkBoundary resetKey={attempt} failed={placeholder(retry)}>
         <Suspense fallback={placeholder()}>
-          <Chunk {...props} />
+          <ChunkComponent {...props} />
         </Suspense>
       </ArtifactChunkBoundary>
     </ArtifactSplashScope>

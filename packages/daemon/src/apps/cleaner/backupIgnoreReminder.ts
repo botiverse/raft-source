@@ -692,8 +692,10 @@ export function prefixWildcardSuggestion(
     const count = directoryNames.filter((candidate) => candidate.startsWith(prefix)).length;
     if (count < CLEANER_PREFIX_WILDCARD_MIN_SIBLINGS) continue;
     if (keptDirectoryNames.some((kept) => kept.startsWith(prefix))) continue;
+    // A prefix holding pattern syntax (`a[1]-`) would be read as a pattern of its own, matching other names.
+    if (/[*?[\]!\\]/.test(prefix)) continue;
     const line = `${prefix}*/`;
-    if (parseAgentMigrationIgnoreLine(line, "/", true).kind !== "pattern") continue;
+    if (parseAgentMigrationIgnoreLine(line, "/").kind !== "pattern") continue;
     return { line, count };
   }
   return null;

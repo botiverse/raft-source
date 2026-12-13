@@ -21,7 +21,7 @@ import os from "node:os";
 import path from "node:path";
 import type { AgentConfig, MachineToServerMessage } from "@botiverse/raft-shared";
 import type { AgentStartRequest } from "./agentLifecycleHost";
-import { OarAgentHost } from "./oarAgentHost";
+import { isGrokUnsupportedEffortError, OarAgentHost, type OarAgentHostDeps } from "./oarAgentHost";
 
 const FAKE_GROK = String.raw`
 const fs = require("node:fs");
@@ -169,7 +169,12 @@ const baseConfig: AgentConfig = {
 
 interface RecordedEvent { name: string; attrs: Record<string, unknown> }
 
-function hostFor(fake: FakeGrok, frames: MachineToServerMessage[], events: RecordedEvent[]): OarAgentHost {
+function hostFor(
+  fake: FakeGrok,
+  frames: MachineToServerMessage[],
+  events: RecordedEvent[],
+  extraDeps: Partial<OarAgentHostDeps> = {},
+): OarAgentHost {
   return new OarAgentHost({
     dataDir: path.dirname(fake.workDir),
     serverUrl: "http://localhost:3001",
@@ -186,6 +191,7 @@ function hostFor(fake: FakeGrok, frames: MachineToServerMessage[], events: Recor
     recordEvent: (name, attrs) => { events.push({ name, attrs: (attrs ?? {}) as Record<string, unknown> }); },
     fetchImpl: async () => new Response(null, { status: 204 }),
     platform: "linux",
+    ...extraDeps,
   });
 }
 
@@ -301,14 +307,143 @@ test("resume: Grok's saved level stays without a choice, and a chosen one replac
   });
 });
 
-test("a command in the grok slot without an effort option: runs without an effort, hands back a start with one", async () => {
+test("a command in the grok slot without an effort option: starts on OAR without effort instead of falling back", async () => {
   await withHost(async (fake, host) => {
     assert.deepEqual(await host.start(startRequest({})), { kind: "started" });
     await firstPrompt(fake);
   }, { plain: true });
-  await withHost(async (fake, host) => {
-    const outcome = await host.start(startRequest({ reasoningEffort: "high" }));
-    assert.equal(outcome.kind === "fallback" && outcome.reason, "open_failed:UnsupportedOptionError");
-    assert.ok(!methods(fake).includes("session/prompt"), methods(fake).join(","));
+  await withHost(async (fake, host, _frames, events) => {
+    assert.deepEqual(await host.start(startRequest({ reasoningEffort: "high" })), { kind: "started" });
+    const prompt = await firstPrompt(fake);
+    assert.equal(prompt.model, "grok-4.7");
+    assert.ok(!methods(fake).includes("session/set_config_option"), methods(fake).join(","));
+    assert.equal(events.some((event) => event.name === "daemon.agent.oar.fallback"), false);
+    const omitted = events.find((event) => event.name === "daemon.agent.oar.effort_omitted");
+    assert.ok(omitted, events.map((event) => event.name).join(","));
+    assert.equal(omitted.attrs.runtime, "grok");
+    assert.equal(omitted.attrs.requested_effort, "high");
+    assert.equal(omitted.attrs.resumed, false);
+    assert.equal(omitted.attrs.reason, "thought_level_unsupported");
+  }, { plain: true });
+  await withHost(async (fake, host, _frames, events) => {
+    fake.seedSession("grok-saved-plain", { model: "grok-4.7", effort: "high" });
+    assert.deepEqual(await host.start(startRequest({ sessionId: "grok-saved-plain", reasoningEffort: "low" })), { kind: "started" });
+    const prompt = await firstPrompt(fake);
+    assert.equal(prompt.params.sessionId, "grok-saved-plain");
+    assert.ok(methods(fake).includes("session/resume"), methods(fake).join(","));
+    assert.ok(!methods(fake).includes("session/set_config_option"), methods(fake).join(","));
+    assert.equal(events.some((event) => event.name === "daemon.agent.oar.fallback"), false);
+    const omitted = events.find((event) => event.name === "daemon.agent.oar.effort_omitted");
+    assert.ok(omitted, events.map((event) => event.name).join(","));
+    assert.equal(omitted.attrs.requested_effort, "low");
+    assert.equal(omitted.attrs.resumed, true);
+  }, { plain: true });
+});
+
+test("isGrokUnsupportedEffortError matches only Grok UnsupportedOptionError on effort when effort was requested", () => {
+  const unsupported = (option: string) => Object.assign(new Error(`${option} unsupported`), { name: "UnsupportedOptionError", option });
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "max" } }, unsupported("effort")), true);
+  assert.equal(isGrokUnsupportedEffortError("codex", { options: { cwd: "/w", effort: "max" } }, unsupported("effort")), false);
+  assert.equal(isGrokUnsupportedEffortError("claude", { options: { cwd: "/w", effort: "max" } }, unsupported("effort")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w" } }, unsupported("effort")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "" } }, unsupported("effort")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, unsupported("cwd")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, unsupported("systemPrompt")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, unsupported("appendSystemPrompt")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, new Error("session/set_config_option reasoning_effort=high was refused")), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, { name: "UnsupportedOptionError", option: "effort" }), false);
+  assert.equal(isGrokUnsupportedEffortError("grok", { options: { cwd: "/w", effort: "high" } }, null), false);
+});
+
+test("grok effort omission retries only once and falls back with attempt 2's error when retry fails", async () => {
+  for (const sessionId of [null, "grok-saved-fail"] as const) {
+    const fake = installFakeGrok({ plain: true });
+    const frames: MachineToServerMessage[] = [];
+    const events: RecordedEvent[] = [];
+    const openCalls: Array<string | undefined> = [];
+    const host = hostFor(fake, frames, events, {
+      openSession: async (launch) => {
+        openCalls.push(launch.options.effort);
+        if (openCalls.length === 1) {
+          throw Object.assign(new Error("session/new advertises no thought_level config option, so effort max cannot be applied"), {
+            name: "UnsupportedOptionError",
+            option: "effort",
+          });
+        }
+        throw new Error("grok transport closed on retry");
+      },
+    });
+    try {
+      const outcome = await host.start(startRequest({ sessionId, reasoningEffort: "max" }));
+      assert.equal(outcome.kind, "fallback");
+      assert.equal(outcome.kind === "fallback" && outcome.reason, sessionId ? "resume_failed:Error" : "open_failed:Error");
+      assert.deepEqual(openCalls, ["max", undefined]);
+      assert.equal(events.filter((e) => e.name === "daemon.agent.oar.effort_omitted").length, 1);
+      const fallback = events.find((e) => e.name === "daemon.agent.oar.fallback");
+      assert.ok(fallback, events.map((e) => e.name).join(","));
+      assert.equal(fallback.attrs.reason, sessionId ? "resume_failed:Error" : "open_failed:Error");
+      assert.equal(host.owns("agent-1"), false);
+    } finally {
+      await host.stopAll();
+      fake.restore();
+    }
+  }
+});
+
+test("stopping a grok start during attempt 1 cancels instead of retrying without effort", async () => {
+  const fake = installFakeGrok({ plain: true });
+  const frames: MachineToServerMessage[] = [];
+  const events: RecordedEvent[] = [];
+  let openCalls = 0;
+  let rejectAttempt1!: (err: Error) => void;
+  let attempt1Started!: () => void;
+  const attempt1Ready = new Promise<void>((resolve) => { attempt1Started = resolve; });
+  const host = hostFor(fake, frames, events, {
+    openSession: async () => {
+      openCalls += 1;
+      attempt1Started();
+      return new Promise((_, reject) => { rejectAttempt1 = reject; });
+    },
+  });
+  try {
+    const starting = host.start(startRequest({ reasoningEffort: "max" }));
+    await attempt1Ready;
+    const stopping = host.stopAgent("agent-1", { wait: true, reason: "explicit" });
+    rejectAttempt1(Object.assign(new Error("session/new advertises no thought_level config option"), {
+      name: "UnsupportedOptionError",
+      option: "effort",
+    }));
+    const outcome = await starting;
+    await stopping;
+    assert.deepEqual(outcome, { kind: "stopped" });
+    assert.equal(openCalls, 1);
+    assert.equal(events.some((e) => e.name === "daemon.agent.oar.effort_omitted"), false);
+    assert.equal(events.some((e) => e.name === "daemon.agent.oar.fallback"), false);
+    assert.equal(host.owns("agent-1"), false);
+  } finally {
+    await host.stopAll();
+    fake.restore();
+  }
+});
+
+test("config push with the same reasoningEffort after grok effort omission causes no restart drift", async () => {
+  await withHost(async (fake, host, _frames, events) => {
+    assert.deepEqual(await host.start(startRequest({ reasoningEffort: "high" })), { kind: "started" });
+    await firstPrompt(fake);
+    const deadline = Date.now() + 5_000;
+    while (!host.getAgentSessionId("agent-1")) {
+      if (Date.now() > deadline) assert.fail("session did not commit");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    const sessionBefore = host.getAgentSessionId("agent-1");
+    assert.ok(sessionBefore);
+    host.applyConfig("agent-1", { ...baseConfig, reasoningEffort: "high", runtimeHost: "oar" }, 2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(host.getAgentSessionId("agent-1"), sessionBefore);
+    assert.equal(events.filter((e) => e.name === "daemon.agent.oar.effort_omitted").length, 1);
+    const configPush = events.find((e) => e.name === "daemon.agent.config_push");
+    assert.ok(configPush, events.map((e) => e.name).join(","));
+    assert.equal(configPush.attrs.drift, undefined);
+    assert.equal(events.some((e) => e.name === "daemon.agent.spec_restart_stop"), false);
   }, { plain: true });
 });

@@ -1,3 +1,4 @@
+import { withRealPgMigrationLock } from "../test/integration/realPgMigrate";
 import { enableTestSlackIngress, writeSlackFixture } from "../test/integration/slackIngressRollout";
 /** Real PostgreSQL is required to exercise overlapping partition transactions. */
 import assert from "node:assert/strict";
@@ -56,11 +57,13 @@ async function isolatedDatabase(): Promise<string> {
   migrator.on("error", () => {});
   await migrator.connect();
   try {
-    for (const entry of journal.entries) {
-      await migrator.query("BEGIN");
-      await migrator.query(readFileSync(`${DIR}/${entry.tag}.sql`, "utf8"));
-      await migrator.query("COMMIT");
-    }
+    await withRealPgMigrationLock({ connectionString: url.toString() }, async () => {
+      for (const entry of journal.entries) {
+        await migrator.query("BEGIN");
+        await migrator.query(readFileSync(`${DIR}/${entry.tag}.sql`, "utf8"));
+        await migrator.query("COMMIT");
+      }
+    });
   } finally {
     await migrator.end();
   }

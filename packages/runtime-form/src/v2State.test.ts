@@ -331,7 +331,8 @@ test("claude edit: the stored key is never in the values; a blank key is valid a
 
 test("writeOnlyKeepRequiresUnchanged: the fixtures declare which fields each stored secret is bound to", () => {
   assert.deepEqual(claudeEdit.writeOnlyKeepRequiresUnchanged, { apiKey: ["provider", "apiUrl"] });
-  assert.deepEqual(parseRuntimeFormV2(fixture("pi.edit.json"))!.writeOnlyKeepRequiresUnchanged, { apiKey: ["provider"] });
+  assert.deepEqual(parseRuntimeFormV2(fixture("pi-sdk.edit.json"))!.writeOnlyKeepRequiresUnchanged, { apiKey: ["provider"] });
+  assert.equal(parseRuntimeFormV2(fixture("pi.edit.json"))!.writeOnlyKeepRequiresUnchanged, undefined);
   assert.deepEqual(parseRuntimeFormV2(fixture("builtin.edit.json"))!.writeOnlyKeepRequiresUnchanged, { apiKey: ["providerId", "baseUrl"] });
   // Create forms never carry it.
   for (const name of ["claude.form.json", "pi.form.json", "builtin.form.json"]) {

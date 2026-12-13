@@ -308,10 +308,9 @@ function decodeEndedGuest(value: unknown): EndedChannelGuest {
     || ("serverId" in value && value.serverId !== undefined && (typeof value.serverId !== "string" || !UUID.test(value.serverId)))
     || !("effects" in value) || typeof value.effects !== "object" || value.effects === null) throw invalid();
   const effects = value.effects as Record<string, unknown>;
-  const departed = effects.departedAssistants as Record<string, unknown> | null | undefined;
+  // A payload's `departedAssistants` (written while personal assistants existed) is ignored: a Guest has none.
   if (typeof effects.announced !== "boolean" || !Array.isArray(effects.revokedCredentialAgentIds)
-    || effects.revokedCredentialAgentIds.some((id) => typeof id !== "string")
-    || (departed != null && (!Array.isArray(departed.agentIds) || departed.agentIds.some((id) => typeof id !== "string") || typeof departed.hostedDeletion !== "boolean"))) {
+    || effects.revokedCredentialAgentIds.some((id) => typeof id !== "string")) {
     throw invalid();
   }
   return {
@@ -320,7 +319,6 @@ function decodeEndedGuest(value: unknown): EndedChannelGuest {
     effects: {
       announced: effects.announced,
       revokedCredentialAgentIds: effects.revokedCredentialAgentIds as string[],
-      departedAssistants: departed ? { agentIds: departed.agentIds as string[], hostedDeletion: departed.hostedDeletion as boolean } : null,
       revokedComputers: decodeRevokedComputers(effects.revokedComputers, invalid),
     },
   };

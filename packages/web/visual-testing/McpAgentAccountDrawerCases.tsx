@@ -2,13 +2,15 @@ import { ListRowGroup } from "@botiverse/raft-ui";
 import { useState } from "react";
 import type { ManagedMcpAgentAccountView, ManagedMcpServerView } from "@botiverse/raft-shared";
 import api from "../src/api/client";
+import AgentAppAccessTab from "../src/components/agent/AgentAppAccessTab";
 import { AgentMcpAppRow } from "../src/components/agent/AgentMcpAppRow";
+import { AGENT_APPS_CONTAINER_CLASS, AGENT_APP_ROWS_CLASS } from "../src/components/agent/agentAppRowLayout";
 import { McpAgentConnectionDrawer } from "../src/components/agent/McpAgentConnectionDrawer";
 import type { McpConnectionAuthorizationView } from "../src/components/settings/mcpApps/mcpAppApi";
 import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 
-// The agent profile's Apps drawer with members' own accounts on (RFC 087 §6, §7.1; design D2),
+// The agent profile's Change account dialog (once a drawer) with members' own accounts on (RFC 087 §6, §7.1; design D2),
 // for Penny, an agent Bob gave his own Notion account to:
 //
 // admin: an admin (Ada) opens "Which Notion account should Penny use?" (design agent-change):
@@ -160,11 +162,72 @@ export function AgentMcpAppRowsCase({ caseId }: { caseId: RowsCaseId }) {
   if (!ready) return null;
   return (
     <main className="w-[720px] bg-layer-canvas p-4 font-display text-foreground" data-visual-case={caseId}>
-      <ListRowGroup>
-        {ROWS[caseId].map((row) => (
-          <AgentMcpAppRow key={row.id} server={rowServer(row)} canChange onChange={noop} onRevoke={noop} />
-        ))}
-      </ListRowGroup>
+      <div className={AGENT_APPS_CONTAINER_CLASS}>
+        <ListRowGroup className={AGENT_APP_ROWS_CLASS}>
+          {ROWS[caseId].map((row) => (
+            <AgentMcpAppRow key={row.id} server={rowServer(row)} agentName="Penny" canChange onChange={noop} onRevoke={noop} />
+          ))}
+        </ListRowGroup>
+      </div>
+    </main>
+  );
+}
+
+// The agent profile's whole Apps tab as v33 D2 agent-penny draws it (accounts-14): "Apps Penny can use", which account
+// each app uses. Linear with no account it can use (its team account's sign-in ran out), Notion on Bob's own account, then Stamp and
+// Reminder (Raft Apps: "Signs in as itself"), as an admin (Ada). `.panel`: the same in the 400px agent panel, where
+// each row stacks the account under the App and its actions.
+// `reasons` (+ `.panel`, #wg-apps-ux:#51): an MCP App per reason the Agent can't use it, its badge in the Apps list's
+// words: Linear "Sign-in expired", Notion "Not signed in", Docs (an API key) "Needs an API key", Calendar Helper
+// "Turned off".
+const TAB_CASE = "components.agent-apps-tab.penny";
+const TAB_PANEL_CASE = "components.agent-apps-tab.penny.panel";
+const TAB_REASONS_CASE = "components.agent-apps-tab.reasons";
+const TAB_REASONS_PANEL_CASE = "components.agent-apps-tab.reasons.panel";
+export const AGENT_APPS_TAB_CASE_IDS = [TAB_CASE, TAB_PANEL_CASE, TAB_REASONS_CASE, TAB_REASONS_PANEL_CASE] as const;
+type TabCaseId = (typeof AGENT_APPS_TAB_CASE_IDS)[number];
+
+function tabMcpServer(id: string, name: string, connection: Record<string, unknown>, authMode = "oauth"): ManagedMcpServerView {
+  return { id, name, authMode, toolCatalog: [], homepageUrl: null, agentConnection: { mode: "default", grant: "automatic", connectionName: null, ...connection } } as unknown as ManagedMcpServerView;
+}
+
+function grant(id: string, clientId: string, clientName: string, scopes: string[]) {
+  return { id, type: "active", clientId, clientName, clientDescription: `${clientName} for the team.`, clientHomepageUrl: null, clientAgentManifestUrl: null, scopes, createdAt: "2026-11-20T08:17:00.000Z", grantSource: "agent_login" };
+}
+
+function primeTab(reasons: boolean) {
+  useAuthStore.setState({ user: { id: "u-ada" } } as never);
+  useAgentStore.setState({ agents: [{ id: PENNY_ID, name: "penny", displayName: "Penny" }] } as never);
+  const servers = reasons
+    ? [
+      tabMcpServer("app-linear", "Linear", { status: "authorization_expired", account: null }),
+      tabMcpServer("app-notion", "Notion", { status: "login_required", account: null }),
+      tabMcpServer("app-docs", "Docs", { status: "login_required", account: null }, "headers"),
+      tabMcpServer("app-calendar", "Calendar Helper", { status: "disabled", account: null }),
+    ]
+    : [
+      // The server names the account only while it can be used: an expired one arrives as none.
+      tabMcpServer("app-linear", "Linear", { status: "authorization_expired", account: null }),
+      tabMcpServer("app-notion", "Notion", { status: "ready", account: { kind: "personal", connectionId: "c-bob", name: "Notion", label: "bob@acme.com", ownerUserId: "u-bob", ownerDisplayName: "Bob" } }),
+    ];
+  const grants = [grant("g-stamp", "stamp", "Stamp", ["openid", "profile"]), grant("g-stamp-2", "stamp", "Stamp", ["agent:event:write"]), grant("g-rem", "reminder", "Reminder", ["agent:notification:write"])];
+  api.get = (async (url: string) => {
+    if (url === `/mcp/agents/${PENNY_ID}`) return { data: { servers, recommendations: [] } };
+    if (url === `/integrations/agents/${PENNY_ID}`) return { data: grants };
+    if (url === `/integrations/agents/${PENNY_ID}/events`) return { data: { events: [], nextCursor: null } };
+    throw new Error(`visual case: unexpected GET ${url}`);
+  }) as typeof api.get;
+}
+
+export function AgentAppsTabCase({ caseId }: { caseId: TabCaseId }) {
+  const [ready] = useState(() => {
+    primeTab(caseId === TAB_REASONS_CASE || caseId === TAB_REASONS_PANEL_CASE);
+    return true;
+  });
+  if (!ready) return null;
+  return (
+    <main className={`${caseId === TAB_PANEL_CASE || caseId === TAB_REASONS_PANEL_CASE ? "w-[400px]" : "w-[860px]"} flex h-[640px] flex-col bg-layer-canvas font-display text-foreground`} data-visual-case={caseId}>
+      <AgentAppAccessTab agentId={PENNY_ID} canManageAgentAccess />
     </main>
   );
 }

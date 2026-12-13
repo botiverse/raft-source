@@ -1,0 +1,53 @@
+diff --git a/dist/api/mistral-conversations.js b/dist/api/mistral-conversations.js
+index 2f592b4486362193572ecfc8f67d85f904284c83..55793ef2a53f0b85025648c8821d1c7a3ae0d11b 100644
+--- a/dist/api/mistral-conversations.js
++++ b/dist/api/mistral-conversations.js
+@@ -338,6 +338,38 @@ async function* readMistralEvents(body, signal) {
+         catch { }
+     }
+ }
++function formatMistralStreamError(parsed) {
++    if (!isMistralRecord(parsed))
++        return undefined;
++    const nested = isMistralRecord(parsed.error) ? parsed.error : undefined;
++    const readText = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "");
++    const readCode = (value) => (typeof value === "string" || typeof value === "number" ? String(value).replace(/\s+/g, " ").trim() : "");
++    const type = readText(nested?.type) || readText(parsed.type);
++    const code = readCode(nested?.code) || readCode(parsed.code);
++    const message = readText(nested?.message)
++        || readText(parsed.message)
++        || readText(parsed.error)
++        || readText(nested?.detail)
++        || readText(parsed.detail);
++    const parts = [];
++    if (type)
++        parts.push(`type=${type}`);
++    if (code)
++        parts.push(`code=${code}`);
++    const prefix = parts.length > 0 ? `[${parts.join(", ")}] ` : "";
++    const detail = message ? `${prefix}${message}` : parts.join(", ");
++    if (!detail)
++        return undefined;
++    if (detail.length <= 500)
++        return detail;
++    let end = 500;
++    while (end > 0 && detail[end - 1] !== " ")
++        end -= 1;
++    let cut = end > 0 ? detail.slice(0, end).trimEnd() : detail.slice(0, 500);
++    if (cut.length > 0 && cut.charCodeAt(cut.length - 1) >= 0xd800 && cut.charCodeAt(cut.length - 1) <= 0xdbff)
++        cut = cut.slice(0, -1);
++    return `${cut}...`;
++}
+ function parseMistralEvent(data) {
+     if (!data)
+         return undefined;
+@@ -345,7 +377,8 @@ function parseMistralEvent(data) {
+         return MISTRAL_STREAM_DONE;
+     const parsed = JSON.parse(data);
+     if (!isMistralRecord(parsed) || !Array.isArray(parsed.choices)) {
+-        throw new Error("Invalid Mistral streaming event");
++        const detail = formatMistralStreamError(parsed);
++        throw new Error(detail ? `Invalid Mistral streaming event: ${detail}` : "Invalid Mistral streaming event");
+     }
+     return { data: parsed };
+ }

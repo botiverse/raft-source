@@ -11,22 +11,23 @@ export type ExternalReactionAggregateTransition = Readonly<{
 }>;
 
 type Handler = (input: ExternalReactionAggregateTransition) => Promise<unknown>;
-let handler: Handler | null = null;
+/** One handler per provider (Slack, Feishu #81 ③); each queues commands for its own provider's message links only. */
+const handlers = new Map<string, Handler>();
 
-export function installExternalReactionCommandHandler(next: Handler): () => void {
-  if (handler) throw new Error("External reaction command handler is already installed");
-  handler = next;
+export function installExternalReactionCommandHandler(provider: string, next: Handler): () => void {
+  if (handlers.has(provider)) throw new Error(`External reaction command handler for ${provider} is already installed`);
+  handlers.set(provider, next);
   return () => {
-    if (handler === next) handler = null;
+    if (handlers.get(provider) === next) handlers.delete(provider);
   };
 }
 
 export async function enqueueExternalReactionAggregateTransition(
   input: ExternalReactionAggregateTransition,
 ): Promise<void> {
-  if (handler) await handler(input);
+  for (const handler of [...handlers.values()]) await handler(input);
 }
 
 export function __resetExternalReactionCommandHandlerForTests(): void {
-  handler = null;
+  handlers.clear();
 }

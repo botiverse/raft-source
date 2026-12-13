@@ -4,7 +4,7 @@ import type { RuntimeDriver, SpawnContext, SpawnResult, ParsedEvent, RuntimeProb
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
 import { ClaudeEventNormalizer } from "./claudeEventNormalizer";
 import { assertClaudeStartupPayloadWithinBudget } from "./claudeInputBudget";
-import { buildClaudeArgs, buildClaudeManagedMcpConfig, buildClaudeSpawnSpec, probeClaude, probeClaudeLaunch, resolveClaudeLaunchCommand, resolveClaudeLaunchCommandAsync, writeClaudeSystemPromptFile } from "./claudeLaunch";
+import { buildClaudeArgs, buildClaudeManagedMcpConfig, buildClaudeSpawnSpec, probeClaude, probeClaudeInstallation, probeClaudeLaunch, readClaudeInstallation, resolveClaudeLaunchCommand, resolveClaudeLaunchCommandAsync, writeClaudeSystemPromptFile } from "./claudeLaunch";
 import { detectClaudeModelSource } from "./claudeModels";
 import { ProbeChildError } from "./probeChild";
 import {
@@ -22,18 +22,18 @@ import {
 import { continuationAnswerRunnerForLaunch } from "../continuationAnswerTool";
 import { CONTINUATION_ANSWER_TOOL_NAME, RAFT_CONTINUATION_TOOL_ENV } from "@botiverse/raft-shared/src/continuations/index";
 import path from "node:path";
+import type { InstallationSnapshot } from "@botiverse/oar";
 
 export {
   buildClaudeArgs,
   buildClaudeSpawnSpec,
-  CLAUDE_DESKTOP_CLI_RELATIVE_PATH,
-  CLAUDE_DESKTOP_CLI_SYSTEM_PATH,
   CLAUDE_DISALLOWED_TOOLS,
   probeClaude,
-  readClaudeInstallationAsync,
   resolveClaudeCommand,
   resolveClaudeLaunchCommand,
   resolveClaudeLaunchCommandAsync,
+  resolveClaudeLaunchInstallationAsync,
+  type ResolvedClaudeInstallation,
 } from "./claudeLaunch";
 export { assertClaudeStartupPayloadWithinBudget } from "./claudeInputBudget";
 export {
@@ -52,6 +52,33 @@ export function prepareClaudeCliTransport(
 }
 
 export const CLAUDE_CODE_ENTRYPOINT = "raft";
+
+/**
+ * #raft-airwing-1:#35: Claude Code's own silent-turn reminder ("The user
+ * hasn't heard from you in a while ...") has no audience inside a Worker: its
+ * progress goes through `raft worker report`, and its free text reaches no one.
+ *
+ * This variable is internal to Claude Code, not documented. Checked in 2.1.330
+ * and 2.1.337: it is read as true/false before the per-model
+ * `silent_turn_reminder` gate, and that gate covers every form of the reminder
+ * (by turn count, timed, and the ephemeral progress one). The tests below prove
+ * Raft sets it, not that Claude Code still obeys it: after a Claude Code bump,
+ * look for `CLAUDE_CODE_SILENT_TURN_REMINDER` in the new build.
+ */
+export const CLAUDE_SILENT_TURN_REMINDER_ENV = "CLAUDE_CODE_SILENT_TURN_REMINDER";
+
+/**
+ * Every Claude Code launch a Worker gets (the legacy driver and OAR's, on any
+ * provider, DeepSeek or others through `ANTHROPIC_BASE_URL` too): the reminder
+ * off. An agent's own launch is left as Claude Code decides, and a value the
+ * launch environment already carries (the operator's or the agent's `envVars`)
+ * is never overridden.
+ */
+export function applyClaudeWorkerLaunchEnv(ctx: Pick<SpawnContext, "worker">, spawnEnv: Record<string, string | undefined>): void {
+  if (!ctx.worker) return;
+  if (spawnEnv[CLAUDE_SILENT_TURN_REMINDER_ENV] !== undefined) return;
+  spawnEnv[CLAUDE_SILENT_TURN_REMINDER_ENV] = "0";
+}
 
 export class ClaudeDriver implements RuntimeDriver {
   readonly id = "claude";
@@ -99,9 +126,24 @@ export class ClaudeDriver implements RuntimeDriver {
     probe: (config: AgentConfig, context: { workingDirectory: string }) => probeClaudeLaunch(config, { cwd: context.workingDirectory }),
   } as const;
   private readonly eventNormalizer = new ClaudeEventNormalizer();
+  private readonly readInstallation: () => Promise<InstallationSnapshot>;
 
+  constructor(options: { readInstallation?: () => Promise<InstallationSnapshot> } = {}) {
+    this.readInstallation = options.readInstallation ?? (() => readClaudeInstallation());
+  }
+
+  /**
+   * The synchronous inventory, only for a server without asynchronous runtime
+   * detection (`emitReady`'s in-process round): Raft's own PATH lookup. The
+   * detection round (`detectRuntimesAsync`) uses probeAsync.
+   */
   probe(): RuntimeProbeResult {
     return probeClaude();
+  }
+
+  /** The runtime inventory from OAR's installation (readClaudeInstallation): only a `claude` that reports Claude Code counts. */
+  probeAsync(): Promise<RuntimeProbeResult> {
+    return probeClaudeInstallation(this.readInstallation);
   }
 
   async detectModels(): Promise<RuntimeModelSourceOutcome> {
@@ -174,6 +216,22 @@ export class ClaudeDriver implements RuntimeDriver {
     });
 
     delete spawnEnv.CLAUDECODE;
+    const launchFields = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
+    const explicitEnv = launchFields.envVars ?? {};
+    if (
+      launchFields.reasoningEffort?.trim()
+      && !Object.entries(explicitEnv).some(
+        ([key, value]) => (process.platform === "win32" ? key.toUpperCase() : key) === "CLAUDE_CODE_EFFORT_LEVEL"
+          && typeof value === "string"
+          && value.trim() !== "",
+      )
+    ) {
+      for (const key of Object.keys(spawnEnv)) {
+        if ((process.platform === "win32" ? key.toUpperCase() : key) === "CLAUDE_CODE_EFFORT_LEVEL") {
+          delete spawnEnv[key];
+        }
+      }
+    }
     // Name the client that runs this session (Claude Code records it as the
     // transcript `entrypoint`). Overwritten, not defaulted: a daemon started
     // from inside another Claude Code / SDK session inherits `sdk-cli` / `sdk-ts`.
@@ -184,13 +242,15 @@ export class ClaudeDriver implements RuntimeDriver {
     // memory adds a second MEMORY.md under ~/.claude/projects/<slug>/memory
     // with its own rules, so turn it off (as Qwen's managed memory is).
     spawnEnv.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+    applyClaudeWorkerLaunchEnv(ctx, spawnEnv);
 
     logger.info(
       `[Agent ${ctx.agentId}] transport=cli cli=${ctx.slockCliPath}`,
     );
 
-    // task #1277: the PATH lookup runs as a bounded probe child under this
-    // start attempt's signal; a cancelled lookup is rethrown, never a verdict.
+    // task #1277: the command comes from OAR's installation (or the configured
+    // command) under this start attempt's signal; a cancelled lookup is
+    // rethrown, never a verdict.
     const claudeCommand = await resolveClaudeLaunchCommandAsync(ctx.config, { signal: ctx.launchSignal });
     const spawnSpec = buildClaudeSpawnSpec(claudeCommand, args, { env: spawnEnv as NodeJS.ProcessEnv });
 

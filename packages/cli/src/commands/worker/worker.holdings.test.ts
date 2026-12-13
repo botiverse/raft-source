@@ -220,6 +220,6 @@ test("list, stop and send of a Worker with several conversations or none: object
   ] }));
   assert.equal(listed.stdout, "#eng:#7, #ops:5be3e1aa (w1)  x   for 1m\nno conversation (w2)         yy  for 2m\n#eng:#9 (w3)                 z   for 1m\n");
   assert.equal((await run(["worker", "stop", "w1"], () => ok({ worker: "w1", object: "#eng:#7", objects: ["#eng:#7", "#ops:5be3e1aa"], handedBack: 0, reads: [] }))).stdout, "Stopped w1 and took back #eng:#7 and #ops:5be3e1aa.\n");
-  assert.equal((await run(["worker", "stop", "w2"], () => ok({ worker: "w2", objects: [], handedBack: 0, reads: [] }))).stdout, "Stopped w2. It held no conversation, so none comes back to you.\n");
+  assert.equal((await run(["worker", "stop", "w2"], () => ok({ worker: "w2", objects: [], handedBack: 0, reads: [] }))).stdout, "Stopped w2.\n");
   assert.equal((await run(["worker", "send", "w2"], () => ok({ worker: "w2", landed: "now" }), { stdin: "Use the staging DB.\n" })).stdout, "Sent to w2 (no conversation): w2 starts on it now.\n");
 });

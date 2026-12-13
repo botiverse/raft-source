@@ -571,3 +571,73 @@ export function applyDictationEditToField(
   if (wasFocused || appliedNatively) input.setSelection(selection);
   return true;
 }
+
+/**
+ * Build an exact-span replacement edit for a whole-utterance HTTP fallback
+ * transcript (`POST /v1/dictate`, #wg-live:#50). Only invoked after verifying
+ * the composer value has NOT been edited since stop; preserves caret position
+ * across caret-only moves without overwriting any surrounding text.
+ */
+export function buildFallbackTranscriptEdit(options: {
+  text: string;
+  currentValue: string;
+  spanStart: number;
+  spanEnd: number;
+  selectionStart: number;
+  selectionEnd: number;
+  maxLength: number | undefined;
+}): { edit: DictationTextEdit; undo: DictationUndoSnapshot } | null {
+  const { text, currentValue, maxLength } = options;
+  if (text.length === 0) return null;
+  const spanStart = clampOffset(options.spanStart, currentValue.length);
+  const spanEnd = Math.max(spanStart, clampOffset(options.spanEnd, currentValue.length));
+  const selStart = clampOffset(options.selectionStart, currentValue.length);
+  const selEnd = Math.max(selStart, clampOffset(options.selectionEnd, currentValue.length));
+
+  const prefix = currentValue.slice(0, spanStart);
+  const suffix = currentValue.slice(spanEnd);
+  let full = joinDictatedChunk(prefix, text);
+  if (suffix.length > 0 && full.length > 0 && joinDictatedChunk(full, suffix).length > suffix.length) {
+    full = `${full} `;
+  }
+  const insertedText = maxLength !== undefined
+    ? truncateCodeUnits(full, Math.max(0, maxLength - prefix.length - suffix.length))
+    : full;
+  const nextValue = `${prefix}${insertedText}${suffix}`;
+  const newSpanEnd = spanStart + insertedText.length;
+  const delta = insertedText.length - (spanEnd - spanStart);
+
+  let nextSelStart: number;
+  let nextSelEnd: number;
+  if (selEnd <= spanStart && (selStart < spanStart || spanStart !== spanEnd)) {
+    nextSelStart = selStart;
+    nextSelEnd = selEnd;
+  } else if (selStart >= spanEnd && (selStart > spanEnd || selEnd > spanEnd)) {
+    nextSelStart = selStart + delta;
+    nextSelEnd = selEnd + delta;
+  } else {
+    nextSelStart = newSpanEnd;
+    nextSelEnd = newSpanEnd;
+  }
+
+  return {
+    edit: {
+      kind: "final",
+      nextValue,
+      replaceStart: spanStart,
+      replaceEnd: spanEnd,
+      insertedText,
+      selectionStart: nextSelStart,
+      selectionEnd: nextSelEnd,
+      provisionalRange: null,
+      preferNativeUndo: false,
+    },
+    undo: {
+      beforeValue: currentValue,
+      beforeStart: spanStart,
+      beforeEnd: spanEnd,
+      afterValue: nextValue,
+      afterCaret: newSpanEnd,
+    },
+  };
+}

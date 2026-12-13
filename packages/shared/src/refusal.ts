@@ -6,6 +6,7 @@
 // carries it, not a table on the client.
 
 import type { RaftHint } from "./agentOps/hint";
+import { raftTextHoldsBreak } from "./agentText/raftLineText";
 
 /** The most characters `error` may have. */
 export const REFUSAL_ERROR_MAX_CHARS = 500;
@@ -49,7 +50,8 @@ export interface RefusalBody extends Refusal {
 export function refusalSentenceProblem(error: string): string | null {
   const sentence = error.trim();
   if (!sentence) return "it is empty";
-  if (/[\r\n]/.test(sentence)) return "it has more than one line";
+  // Every character a reader splits a line on (RAFT_FRAME_BREAKS), not only CR and LF.
+  if (raftTextHoldsBreak(sentence)) return "it has more than one line";
   if (sentence.length > REFUSAL_ERROR_MAX_CHARS) return `it is longer than ${REFUSAL_ERROR_MAX_CHARS} characters`;
   if (!/\s/.test(sentence)) return "it is a single word or a code, not a sentence";
   if (REFUSAL_COMMAND_PATTERN.test(sentence)) return "it names a command or a flag; put the step in `next`";

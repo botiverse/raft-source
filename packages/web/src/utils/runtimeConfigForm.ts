@@ -1,5 +1,6 @@
 import {
   CODEX_NON_FAST_SERVICE_TIERS,
+  isLowerReasoningEffort,
   RUNTIME_CONFIG_VERSION,
   RUNTIME_FAST_MODE_RUNTIMES,
   runtimeModelSupportsFastMode,
@@ -134,6 +135,40 @@ export function isDisplayedFastModeFallback(
   return runtimeConfigFastMode(config) && !resolveDisplayedFastMode(config, activityState);
 }
 
+/**
+ * Resolves the reasoning effort an agent's Reasoning row should show.
+ * When a live session reports its actual `appliedReasoningEffort` (e.g.
+ * `medium` after host-side clamping from `high`), show the real applied level
+ * rather than claiming the configured one.
+ */
+export function resolveDisplayedReasoningEffort(
+  config: { reasoningEffort?: string | null },
+  activityState: { activity?: string; appliedReasoningEffort?: string } | undefined,
+): string | null {
+  if (activityState && activityState.activity !== "offline" && activityState.appliedReasoningEffort) {
+    return activityState.appliedReasoningEffort;
+  }
+  return config.reasoningEffort ?? null;
+}
+
+/**
+ * True when the agent is configured with a reasoning effort, is live, and the
+ * session reported a strictly lower `appliedReasoningEffort` (e.g. clamped by
+ * host settings).
+ */
+export function isDisplayedReasoningEffortFallback(
+  config: { reasoningEffort?: string | null },
+  activityState: { activity?: string; appliedReasoningEffort?: string } | undefined,
+): boolean {
+  return Boolean(
+    config.reasoningEffort
+    && activityState
+    && activityState.activity !== "offline"
+    && activityState.appliedReasoningEffort
+    && isLowerReasoningEffort(config.reasoningEffort, activityState.appliedReasoningEffort),
+  );
+}
+
 export function runtimeConfigCommand(config: RuntimeConfig): string {
   return config.command?.trim() ?? "";
 }
@@ -174,7 +209,7 @@ export function buildRuntimeConfig(input: {
   const builtInProviderSupportsImageInput = input.builtInProviderSupportsImageInput;
   const isBuiltInGateway = runtime === "builtin" && isBuiltInGatewayProviderMode(builtInProviderMode);
   const isPiBuiltin =
-    (runtime === "pi" || runtime === "pi-sdk")
+    runtime === "pi-sdk"
     && piProviderMode !== PI_PROVIDER_CONFIGURED
     && PI_BUILTIN_PROVIDER_IDS.includes(piProviderMode);
   const modelId = isBuiltInGateway || input.customModelMode

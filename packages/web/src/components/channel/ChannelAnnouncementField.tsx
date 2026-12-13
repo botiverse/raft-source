@@ -16,6 +16,7 @@ import SectionHeader from "../ui/SectionHeader";
 import { CHANNEL_ANNOUNCEMENT_ROW_ID } from "./channelAnnouncementParts";
 import { PinnedArtifactRow, PinnedEmptyRow, PinnedUnavailableRow } from "./PinnedArtifactRow";
 import type { PinnedArtifactActions } from "./PinnedArtifactRow";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 type Step =
   | { kind: "idle" }
@@ -69,6 +70,8 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
   );
 
   const isDm = channelType === "dm";
+  // A DM's place is its peer; a channel's, as channelDisplayName labels it (`#name`).
+  const place = isDm ? channelName : channelDisplayName({ id: channelId, name: channelName }, { formatMessage }).label;
 
   // Not read yet, the flag off, or a channel that can't have one; and nothing to show someone who can't pin one.
   if (announcement === undefined || (announcement === null && !canEdit)) return null;
@@ -92,7 +95,7 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
       {step.kind === "pick" && !unavailable ? (
         <AnnouncementPicker
           channelId={channelId}
-          channelName={channelName}
+          place={place}
           isDm={isDm}
           mode={step.mode}
           currentId={announcement?.artifactId ?? null}
@@ -106,7 +109,7 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
           title={formatMessage({ id: "channel.announcement.replace.title" })}
           message={formatMessage(
             { id: isDm ? "channel.announcement.replace.dmBody" : "channel.announcement.replace.body" },
-            { next: step.next.title, current: announcement.title, channel: channelName },
+            { next: step.next.title, current: announcement.title, channel: place },
           )}
           confirmLabel={formatMessage({ id: "channel.announcement.details.replace" })}
           confirmVariant="primary"
@@ -122,7 +125,7 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
           title={formatMessage({ id: "channel.announcement.remove.title" })}
           message={formatMessage(
             { id: isDm ? "channel.announcement.remove.dmBody" : "channel.announcement.remove.body" },
-            { title: announcement.title, channel: channelName },
+            { title: announcement.title, channel: place },
           )}
           confirmLabel={formatMessage({ id: "channel.announcement.details.remove" })}
           confirmVariant="primary"
@@ -138,9 +141,10 @@ export function ChannelAnnouncementField({ channelId, channelName, channelType, 
 }
 
 /** Pin / Replace pin: one of the conversation's own Artifacts (the Files list), the one pinned now left out. */
-function AnnouncementPicker({ channelId, channelName, isDm, mode, currentId, onClose, onPicked, finalFocus }: {
+function AnnouncementPicker({ channelId, place, isDm, mode, currentId, onClose, onPicked, finalFocus }: {
   channelId: string;
-  channelName: string;
+  /** The DM's peer, or the channel's label (`#name`). */
+  place: string;
   isDm: boolean;
   mode: "set" | "replace";
   currentId: string | null;
@@ -158,25 +162,26 @@ function AnnouncementPicker({ channelId, channelName, isDm, mode, currentId, onC
     value: card.id,
     label: card.title,
     searchText: card.title,
-    meta: `${formatMessage({ id: "artifacts.card.version" }, { version: card.latestVersion })} · ${formatCompactDate(card.updatedAt)}`,
+    // When it changed, no version: a pin shows the latest, which says nothing about its version (#proj-mobile:#440).
+    meta: formatCompactDate(card.updatedAt),
     media: <span aria-hidden="true" className="flex size-4 items-center justify-center text-foreground-muted [&>svg]:size-4">{artifactKindIcon(card.kind)}</span>,
     group: "here",
-  })), [cards, formatCompactDate, formatMessage]);
+  })), [cards, formatCompactDate]);
   const chosenCard = cards.find((card) => card.id === chosen) ?? null;
   const groups = useMemo(() => [{
     value: "here",
     label: isDm
       ? formatMessage({ id: "channel.announcement.picker.dmGroup" })
-      : formatMessage({ id: "channel.announcement.picker.group" }, { channel: channelName }),
-  }], [channelName, formatMessage, isDm]);
+      : formatMessage({ id: "channel.announcement.picker.group" }, { channel: place }),
+  }], [place, formatMessage, isDm]);
   const handleConfirm = useCallback(() => (chosenCard ? onPicked(chosenCard) : undefined), [chosenCard, onPicked]);
 
   const body = (
     <div className="stack-y-3">
       <p className="text-subhead text-foreground-muted">
         {isDm
-          ? formatMessage({ id: "channel.announcement.picker.dmLead" }, { peer: channelName })
-          : formatMessage({ id: "channel.announcement.picker.lead" }, { channel: channelName })}
+          ? formatMessage({ id: "channel.announcement.picker.dmLead" }, { peer: place })
+          : formatMessage({ id: "channel.announcement.picker.lead" }, { channel: place })}
       </p>
       {view.status === "loading" || view.status === "hidden" ? (
         <p className="text-callout text-foreground-hint" role="status">{formatMessage({ id: "channel.announcement.picker.loading" })}</p>
@@ -188,14 +193,14 @@ function AnnouncementPicker({ channelId, channelName, isDm, mode, currentId, onC
       ) : (
         <ChoiceList
           aria-label={isDm
-            ? formatMessage({ id: "channel.announcement.picker.dmLabel" }, { peer: channelName })
-            : formatMessage({ id: "channel.announcement.picker.label" }, { channel: channelName })}
+            ? formatMessage({ id: "channel.announcement.picker.dmLabel" }, { peer: place })
+            : formatMessage({ id: "channel.announcement.picker.label" }, { channel: place })}
           searchLabel={formatMessage({ id: "channel.announcement.picker.search" })}
           clearSearchLabel={formatMessage({ id: "channel.announcement.picker.clearSearch" })}
           noMatchLabel={formatMessage({ id: "channel.announcement.picker.noMatch" })}
           empty={isDm
             ? formatMessage({ id: "channel.announcement.picker.dmEmpty" })
-            : formatMessage({ id: "channel.announcement.picker.empty" }, { channel: channelName })}
+            : formatMessage({ id: "channel.announcement.picker.empty" }, { channel: place })}
           groups={groups}
           items={items}
           value={chosen}

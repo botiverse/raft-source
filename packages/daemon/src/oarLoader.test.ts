@@ -61,7 +61,7 @@ test("source guard: the daemon loads OAR one runtime at a time, never its root e
 });
 
 test("each account-usage provider and opencode load their own OAR runtime, once", async () => {
-  for (const [id, name] of [["claude", "claude"], ["codex", "codex"], ["kimi", "kimi"], ["grok", "grok"], ["opencode", "opencode"], ["qwen", "qwen"], ["qoder", "qoder"], ["dsh", "dsh"]] as const) {
+  for (const [id, name] of [["claude", "claude"], ["codex", "codex"], ["kimi", "kimi"], ["grok", "grok"], ["opencode", "opencode"], ["qwen", "qwen"], ["qoder", "qoder"], ["dsh", "dsh"], ["bottega", "bottega"], ["muse", "muse"], ["devin", "devin"]] as const) {
     const [first, second] = await Promise.all([loadOarRuntime(id), loadOarRuntime(id)]);
     assert.equal(first, second);
     assert.equal(first.id, name);
@@ -78,11 +78,40 @@ test("each account-usage provider and opencode load their own OAR runtime, once"
   assert.equal(dsh.authStatus, undefined);
   assert.equal(dsh.login, undefined);
   assert.equal(dsh.upgrade, undefined);
+  // Bottega (OAR 0.141): npm installer and a model list over its 0.3.0 floor; no sign-in, usage or updater.
+  const bottega = await loadOarRuntime("bottega");
+  assert.equal(bottega.minVersion, "0.3.0");
+  assert.equal(typeof bottega.listModels, "function");
+  assert.equal(typeof bottega.install, "function");
+  assert.equal(bottega.authStatus, undefined);
+  assert.equal(bottega.login, undefined);
+  assert.equal(bottega.accountUsage, undefined);
+  assert.equal(bottega.upgrade, undefined);
+  // Muse Code (OAR 0.147): installer, model list, device-code login/logout, checkUpdate.
+  const muse = await loadOarRuntime("muse");
+  assert.equal(typeof muse.listModels, "function");
+  assert.equal(typeof muse.install, "function");
+  assert.equal(typeof muse.installPlan, "function");
+  assert.equal(typeof muse.authStatus, "function");
+  assert.equal(typeof muse.login, "function");
+  assert.equal(typeof muse.logout, "function");
+  assert.equal(typeof muse.checkUpdate, "function");
+  // Devin CLI: installer, model list, read-only authStatus, checkUpdate; no web login/logout/upgrade/accountUsage.
+  const devin = await loadOarRuntime("devin");
+  assert.equal(typeof devin.listModels, "function");
+  assert.equal(typeof devin.install, "function");
+  assert.equal(typeof devin.installPlan, "function");
+  assert.equal(typeof devin.authStatus, "function");
+  assert.equal(typeof devin.checkUpdate, "function");
+  assert.equal(devin.login, undefined);
+  assert.equal(devin.logout, undefined);
+  assert.equal(devin.upgrade, undefined);
+  assert.equal(devin.accountUsage, undefined);
 });
 
 test("agent sessions open one process per session; usage and model reads keep OAR's own runtime", async () => {
   // The runtimes the OAR host opens agent sessions on (OarLaunch.runtimeId).
-  for (const id of ["antigravity", "grok", "kimi", "qwen", "qoder", "dsh"] as const) {
+  for (const id of ["antigravity", "grok", "kimi", "qwen", "qoder", "dsh", "bottega", "muse", "devin"] as const) {
     const [first, second] = await Promise.all([loadOarSessionRuntime(id), loadOarSessionRuntime(id)]);
     assert.equal(first, second);
     assert.equal(first.id, id);
@@ -122,7 +151,7 @@ test("oarInstalledSessionCapabilities uses OAR 0.123.0 @botiverse/oar/capabiliti
   assert.equal(oarInstalledSessionCapabilities(claude, claudeInst).manualCompaction?.kind, "supported", "OAR merges static manualCompaction");
   assert.deepEqual(oarInstalledSessionCapabilities(claude, claudeInst).contextUsage, { tokens: true, contextWindow: true });
   const pi = await loadOarRuntime("pi");
-  assert.deepEqual(oarInstalledSessionCapabilities(pi, { kind: "available", via: "bundled" }).contextUsage, { tokens: true, contextWindow: true });
+  assert.deepEqual(oarInstalledSessionCapabilities(pi, { kind: "available", via: "executable", command: "/usr/bin/pi", version: "1.6.1" }).contextUsage, { tokens: true, contextWindow: true });
   const qoder = await loadOarRuntime("qoder");
   assert.deepEqual(oarInstalledSessionCapabilities(qoder, { kind: "available", via: "executable", command: "/usr/bin/qodercli" }).contextUsage, { tokens: false, contextWindow: false });
   const dsh = await loadOarRuntime("dsh");
@@ -140,7 +169,7 @@ test("OAR 0.123.0's per-installation answers decide turn-end compaction and summ
     ["claude", exe("/usr/bin/claude"), true, true],
     ["codex", exe("/usr/bin/codex", "codex-cli 0.166.0"), true, true],
     ["codex", exe("/usr/bin/codex", "codex-cli 0.150.0"), false, false],
-    ["pi", { kind: "available", via: "bundled" }, true, true],
+    ["pi", exe("/usr/bin/pi", "1.6.1"), true, true],
     // No trustworthy window: no turn-end compaction (was on by name); the size still supplies resume facts.
     ["grok", exe("/usr/bin/grok"), false, true],
     ["cursor", { kind: "available", via: "bundled" }, false, true],
@@ -152,6 +181,12 @@ test("OAR 0.123.0's per-installation answers decide turn-end compaction and summ
     ["qoder", exe("/usr/bin/qodercli"), false, false],
     // DSH declares both; RFC 070 does not enable it, so no resume facts.
     ["dsh", exe("/usr/bin/dsh"), true, false],
+    // Bottega declares a context size but no manual compaction (it repaints its own screen), and RFC 070 does not enable it (#oar-raft:#79).
+    ["bottega", exe("/usr/bin/bottega", "0.3.1"), false, false],
+    // Muse Code declares contextUsage but leaves manualCompaction undeclared and RFC 070 off until verified on a real Meta account (#oar-raft:#102).
+    ["muse", exe("/usr/bin/muse", "1.4.25"), false, false],
+    // Devin CLI declares manualCompaction unsupported and stays off RFC 070 (#oar-raft:#105).
+    ["devin", exe("/usr/bin/devin", "3000.14.30821"), false, false],
   ];
   for (const [id, installation, compaction, facts] of rows) {
     const caps = oarInstalledSessionCapabilities(await loadOarRuntime(id), installation);
@@ -187,20 +222,24 @@ test("OAR 0.124.0 per-installation declarations expose mcpTransports, stopTask, 
   assert.ok(claude.refusedSessionOptions?.nativeMemoryDefault);
 });
 
-test("Pi runs in OAR's subprocess RPC mode on Linux/macOS/Windows non-SEA non-Electron builds with one child per session", async () => {
+test("Pi runs in OAR's external-CLI subprocess RPC mode across Linux/macOS/Windows including SEA and Electron", async () => {
   const { piRpcAvailable } = await import("./oarLoader");
-  assert.equal(piRpcAvailable({ platform: "linux", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
-  assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
-  assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: true, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), true);
-  assert.equal(piRpcAvailable({ platform: "win32", sea: true, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: true, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "linux", sea: true, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "linux", sea: undefined, electron: false, resolve: () => "file:///pi/rpc-entry.js" }), false);
-  assert.equal(piRpcAvailable({ platform: "linux", sea: false, electron: false, resolve: () => { throw new Error("missing"); } }), false);
+  assert.equal(piRpcAvailable({ platform: "linux", sea: false, electron: false }), true);
+  assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: false }), true);
+  assert.equal(piRpcAvailable({ platform: "darwin", sea: false, electron: true }), true);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: false }), true);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: true, electron: false }), true);
+  assert.equal(piRpcAvailable({ platform: "win32", sea: false, electron: true }), true);
+  assert.equal(piRpcAvailable({ platform: "linux", sea: true, electron: false }), true);
+  assert.equal(piRpcAvailable({ platform: "linux", sea: undefined, electron: false }), true);
   const pi = await loadOarRuntime("pi");
   assert.equal(pi.id, "pi");
   assert.equal(pi.execution, "process");
+  assert.equal(pi.minVersion, "1.4.0");
+  assert.equal(typeof pi.installPlan, "function");
+  assert.equal(typeof pi.install, "function");
+  assert.equal(typeof pi.checkUpdate, "function");
+  assert.equal(typeof pi.upgrade, "function");
   const session = await loadOarSessionRuntime("pi");
   assert.equal(session.placement, "isolated");
   assert.equal(pi.refusedSessionOptions?.env, undefined, "the session's env is taken");
@@ -232,11 +271,11 @@ test("the OAR host's modules load as a launch of every wired runtime (opencode i
   assert.equal(kapCaps.refusedSessionOptions?.appendSystemPrompt, undefined);
 });
 
-test("the bundle smoke opens a session for every runtime the OAR host wires, except Cursor (a session needs the real SDK; its child path is smoked with a fake one) and Pi, which a SEA never runs on OAR (#proj-raft-computer:#151)", async () => {
+test("the bundle smoke opens a session for every runtime the OAR host wires, except Cursor (a session needs the real SDK; its child path is smoked with a fake one) (#proj-raft-computer:#151, #proj-runtime:#124)", async () => {
   const { bundledOarSessionRuntimeIds } = await import("./oarLoader");
   assert.deepEqual(
     [...bundledOarSessionRuntimeIds()].sort(),
-    ["antigravity", "claude", "codex", "dsh", "grok", "kimi", "opencode", "qoder", "qwen"],
+    ["antigravity", "bottega", "claude", "codex", "devin", "dsh", "grok", "kimi", "muse", "opencode", "pi", "qoder", "qwen"],
   );
 });
 
@@ -299,4 +338,11 @@ test("the Cursor child smoke reads a status through OAR's subprocess runtime wit
   await assert.rejects(
     verifyBundledCursorChild({ command: process.execPath, args: ["-e", "setTimeout(() => {}, 100)", "__cursor-child"] }),
   );
+});
+
+test("loadOarCodexRealtime lazily loads experimentalCodexRealtime from @botiverse/oar@0.146.0 (#oar-raft:#97)", async () => {
+  const { loadOarCodexRealtime } = await import("./oarLoader");
+  const accessor = await loadOarCodexRealtime();
+  assert.equal(typeof accessor, "function");
+  assert.equal(accessor({} as never), null);
 });

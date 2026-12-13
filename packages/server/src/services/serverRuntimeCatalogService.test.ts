@@ -79,6 +79,45 @@ test("DeepSeek Harness is listed (experimental, OAR-only, live models, v2 form),
   assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "dsh"), true);
 });
 
+test("Bottega is listed only where agent_runtime_oar_bottega admits it (experimental, OAR-only, v2 form)", () => {
+  const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
+  const bottega = byId.get("bottega");
+  assert.equal(bottega?.displayName, "Bottega");
+  assert.equal(bottega?.binary, "bottega");
+  assert.equal(bottega?.experimental, true);
+  assert.equal(bottega?.oarOnly, true);
+  assert.deepEqual(bottega?.models, RUNTIME_MODELS.bottega);
+  assert.deepEqual(bottega?.forms, [{ kind: "generic" }, { kind: "v2" }]);
+  // Its flag off (or unreadable): not listed.
+  assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "bottega"), false);
+});
+
+test("Muse Code is listed only where agent_runtime_oar_muse admits it (experimental, OAR-only, v2 form)", () => {
+  const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
+  const muse = byId.get("muse");
+  assert.equal(muse?.displayName, "Muse Code");
+  assert.equal(muse?.binary, "muse");
+  assert.equal(muse?.experimental, true);
+  assert.equal(muse?.oarOnly, true);
+  assert.deepEqual(muse?.models, RUNTIME_MODELS.muse);
+  assert.deepEqual(muse?.forms, [{ kind: "generic" }, { kind: "v2" }]);
+  // Its flag off (or unreadable): not listed.
+  assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "muse"), false);
+});
+
+test("Devin CLI is listed only where agent_runtime_oar_devin admits it (experimental, OAR-only, v2 form)", () => {
+  const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
+  const devin = byId.get("devin");
+  assert.equal(devin?.displayName, "Devin CLI");
+  assert.equal(devin?.binary, "devin");
+  assert.equal(devin?.experimental, true);
+  assert.equal(devin?.oarOnly, true);
+  assert.deepEqual(devin?.models, RUNTIME_MODELS.devin);
+  assert.deepEqual(devin?.forms, [{ kind: "generic" }, { kind: "v2" }]);
+  // Its flag off (or unreadable): not listed.
+  assert.equal(projectServerRuntimeCatalog(DEFAULT_RUNTIME_ADMISSION_POLICY).runtimes.some((runtime) => runtime.id === "devin"), false);
+});
+
 test("a runtime with a v1 form lists that form instead of the generic one", () => {
   const byId = new Map(projectServerRuntimeCatalog(ALL_ON).runtimes.map((runtime) => [runtime.id, runtime]));
   assert.deepEqual(byId.get("kimi-sdk")?.forms, [

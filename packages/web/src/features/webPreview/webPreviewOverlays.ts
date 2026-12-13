@@ -19,7 +19,8 @@ export { OVERLAY_PORTAL_SELECTOR, overlayCovers } from "./webPreviewOverlayDom";
  * placeholder's. A document-level MutationObserver (nodes added or removed,
  * those attributes) re-checks on the next frame, and once more shortly after
  * (a popup is positioned after it mounts). Overlays not drawn by raft-ui
- * (an app's own createPortal) are not seen.
+ * (an app's own createPortal) are not seen. While anything is dragged (a
+ * raft-ui DragLift is up), every view counts as covered.
  */
 /** The second look, after the overlay's positioner has placed it. */
 const SETTLE_RECHECK_MS = 120;

@@ -1,18 +1,18 @@
 import { useIntl } from "react-intl";
 import { ArrowDownUp, AtSign, CalendarRange, Hash, UserCircle2, X } from "lucide-react";
-import { Badge, Combobox, ComboboxClear, ComboboxContent, ComboboxEmpty, ComboboxHeader, ComboboxInput, ComboboxInputGroup, ComboboxItem, ComboboxItemIndicator, ComboboxLabel, ComboboxList, ComboboxSeparator, ComboboxTrigger, SearchShellFilters, Select, SelectContent, SelectGroup, SelectGroupLabel, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectSeparator, SelectTrigger } from "@botiverse/raft-ui";
+import { Combobox, ComboboxClear, ComboboxContent, ComboboxEmpty, ComboboxHeader, ComboboxInput, ComboboxInputGroup, ComboboxItem, ComboboxItemIndicator, ComboboxLabel, ComboboxList, ComboboxSeparator, ComboboxTrigger, SearchShellFilters, Select, SelectContent, SelectGroup, SelectGroupLabel, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectSeparator, SelectTrigger } from "@botiverse/raft-ui";
 import { FitToolbar, FitToolbarButton, FitToolbarGroup, FitToolbarPicker } from "@botiverse/raft-ui/wip";
+import { AgentLoungeIcon } from "../../components/agent/agentLounge";
+import { useChannelDisplayName } from "../../components/agent/channelDisplayName";
 import { ChannelIcon } from "../../components/channel/channelKindIcon";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import { LIST_TOOLBAR_STEP } from "../../components/ui/listToolbar";
 import { useOverflowTitle } from "../../hooks/useOverflowTitle";
 import type { Channel } from "../../store/channelStore";
 import type { SearchScope, SearchSort, SearchTimeRange } from "./searchGrouping";
+import { SearchScopeFilter } from "./SearchScopeFilter";
 import {
-  getScopeChipLabel,
-  getScopeOptionLabelId,
   getTimeRangeLabelId,
-  SEARCH_SCOPE_OPTIONS,
   SEARCH_SORTS,
   SEARCH_TIME_RANGES,
 } from "./searchLabels";
@@ -28,7 +28,7 @@ const CHIP_MAX_WIDTH_CLASS = "max-w-60 **:data-[slot=fit-toolbar-button-label]:m
 /**
  * The search's filters, a toolbar over a list with no search field of its
  * own (Raft DS › Patterns › Responsive › The toolbar over a list): one line,
- * the filter strip (From, scope, channel or the page's own scope, time) filling
+ * the filter strip (From, scope (a TagFilter), channel or the page's own scope, time) filling
  * it and scrolling sideways, Clear all pinned at the strip's end, and the
  * sort pinned at the line's end.
  */
@@ -37,7 +37,8 @@ export function SearchFilterBar({
   filters,
   senderIdParam,
   scopes,
-  scopeConversation,
+  scopePlace,
+  onLeaveScope,
   channelIdParam,
   channels,
   dmChannels,
@@ -51,7 +52,10 @@ export function SearchFilterBar({
   filters: SearchFilterControls;
   senderIdParam: string;
   scopes: SearchScope[];
-  scopeConversation: string | null;
+  /** The page's scope: the place's id and kind, its bare name (`text`, after the place's icon) and its whole label (`#design`, `@kirby`, a Lounge's title). */
+  scopePlace: { id: string; kind: "channel" | "dm" | "lounge"; text: string; label: string } | null;
+  /** Leaves the page's scope for search everywhere (the scope chip's press). */
+  onLeaveScope: () => void;
   channelIdParam: string;
   channels: Channel[];
   dmChannels: Channel[];
@@ -62,10 +66,12 @@ export function SearchFilterBar({
   hasActiveFilters: boolean;
 }) {
   const { formatMessage } = useIntl();
+  const channelDisplayName = useChannelDisplayName();
   // A name cut short (a long display name or channel) has its whole text as
   // its title while it is cut off (raft-ui forms.md, "Long values in fields").
   const senderChipTextRef = useOverflowTitle<HTMLSpanElement>();
   const channelChipTextRef = useOverflowTitle<HTMLSpanElement>();
+  const scopeChipTextRef = useOverflowTitle<HTMLSpanElement>();
   const {
     openFilterMenu,
     channelFilterQuery,
@@ -85,8 +91,6 @@ export function SearchFilterBar({
     handleSenderInputChange,
     handleSenderChange,
     clearSenderFilter,
-    scopeItems,
-    scopeValue,
     clearChannelFilter,
     channelItemIds,
     channelItemLabel,
@@ -185,45 +189,34 @@ export function SearchFilterBar({
           </ComboboxContent>
         </Combobox>
 
-        <Select<SearchScope, true>
-          multiple
+        <SearchScopeFilter
+          scopes={scopes}
+          onChange={setScopeFilters}
           open={openFilterMenu === "scope"}
           onOpenChange={handleScopeMenuOpenChange}
-          items={scopeItems}
-          value={scopeValue}
-          onValueChange={setScopeFilters}
-        >
-          <FitToolbarPicker
-            trigger={<SelectTrigger />}
-            icon={<AtSign />}
-            aria-label={formatMessage({ id: "search.scope" })}
-            data-has-value={scopes.length > 0 ? "" : undefined}
-            data-active={scopes.length > 0 ? "" : undefined}
-          >
-            {getScopeChipLabel(scopes, formatMessage)}
-          </FitToolbarPicker>
-          <SelectContent align="start">
-            <SelectList>
-              <SelectGroup>
-                <SelectGroupLabel>{formatMessage({ id: "search.scope" })}</SelectGroupLabel>
-                <SelectSeparator />
-                {SEARCH_SCOPE_OPTIONS.map((mode) => (
-                  <SelectItem key={mode} value={mode}>
-                    <SelectItemText>{formatMessage({ id: getScopeOptionLabelId(mode) })}</SelectItemText>
-                    <SelectItemIndicator />
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectList>
-          </SelectContent>
-        </Select>
+        />
 
-        {scopeConversation ? (
-          /* The page's scope, not a filter: it cannot be cleared here;
-             "Search everywhere" below is the way out of it. */
-          <Badge appearance="soft" variant="information" data-testid="search-scope-chip">
-            {formatMessage({ id: "search.scoped.in" }, { conversation: scopeConversation })}
-          </Badge>
+        {scopePlace ? (
+          // The page's scope, drawn as the selected channel filter (Raft DS ›
+          // Search › Behavior: everything in the filter row is a control at
+          // the row's height; a 22px badge there read as mismatched). Pressing
+          // it leaves the scope, as "Search everywhere" below does: a chip
+          // that looks like the filters and did nothing would be a false
+          // button (Jasper, 2026-12-05, #proj-mobile:38e3d243).
+          <FitToolbarButton
+            variant="information"
+            icon={scopePlace.kind === "dm" ? <AtSign aria-hidden size={14} /> : scopePlace.kind === "lounge" ? <AgentLoungeIcon aria-hidden size={14} /> : <ChannelIcon channelId={scopePlace.id} size={14} serverPublicPageLive={serverPublicPageLive} />}
+            onClick={onLeaveScope}
+            aria-label={formatMessage({ id: "search.scoped.chipAria" }, { conversation: scopePlace.label })}
+            data-active=""
+            data-testid="search-scope-chip"
+            className={CHIP_MAX_WIDTH_CLASS}
+          >
+            <span className="flex min-w-0 items-center gap-1">
+              <span ref={scopeChipTextRef} className="min-w-0 truncate">{scopePlace.text}</span>
+              <X aria-hidden size={14} className="shrink-0" />
+            </span>
+          </FitToolbarButton>
         ) : channelIdParam ? (() => {
           const ch = channels.find((c) => c.id === channelIdParam) ?? dmChannels.find((c) => c.id === channelIdParam);
           const label = ch?.name ?? formatMessage({ id: "search.channel" });
@@ -279,20 +272,25 @@ export function SearchFilterBar({
                 />
               </ComboboxInputGroup>
               <ComboboxList>
-                {filteredChannels.map((ch) => (
+                {filteredChannels.map((ch) => {
+                  const named = channelDisplayName(ch);
+                  return (
                   <ComboboxItem key={ch.id} value={ch.id}>
                     {/* Icon and name are one start-aligned group, as in the
                         sender list: as separate children the item spreads
                         them apart and the name ends up on the right (artin). */}
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="flex size-5 shrink-0 items-center justify-center">
-                        <ChannelIcon channel={ch} size={14} serverPublicPageLive={serverPublicPageLive} />
+                        {named.isLounge
+                          ? <AgentLoungeIcon aria-hidden size={14} />
+                          : <ChannelIcon channel={ch} size={14} serverPublicPageLive={serverPublicPageLive} />}
                       </span>
-                      <span className="truncate">{ch.name}</span>
+                      <span className="truncate">{named.text}</span>
                     </span>
                     <ComboboxItemIndicator />
                   </ComboboxItem>
-                ))}
+                  );
+                })}
               </ComboboxList>
               <ComboboxEmpty>{formatMessage({ id: "ui.selectionPopover.emptyLabel" })}</ComboboxEmpty>
             </ComboboxContent>

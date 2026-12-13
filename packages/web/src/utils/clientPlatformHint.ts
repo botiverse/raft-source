@@ -7,7 +7,7 @@
 // in #proj-analytics). The desktop app bundles its own build, stamped with the
 // desktop release's version, so there it is the desktop app's version.
 
-import { RAFT_CLIENT_VERSION_HEADER } from "@botiverse/raft-shared";
+import { RAFT_CLIENT_VERSION_HEADER, SIGNED_THUMBNAILS_CAPABILITY } from "@botiverse/raft-shared";
 import { isElectronDesktopShell } from "./desktopShell";
 import { WEB_APP_VERSION } from "./webAppVersion";
 
@@ -28,7 +28,13 @@ export function clientPlatformHint(): ClientPlatformHint {
   return isInstalledWebApp() ? "pwa" : "browser";
 }
 
-/** The headers naming this client on an API request: its platform and this web build's version. */
+export const RAFT_MEDIA_CAPABILITIES_HEADER = "X-Raft-Media-Capabilities";
+
+/** The headers naming this client on an API request: its platform, build version, and media capabilities. */
 export function clientRequestHeaders(): Record<string, string> {
-  return { "X-Raft-Client-Platform": clientPlatformHint(), [RAFT_CLIENT_VERSION_HEADER]: WEB_APP_VERSION };
+  return {
+    "X-Raft-Client-Platform": clientPlatformHint(),
+    [RAFT_CLIENT_VERSION_HEADER]: WEB_APP_VERSION,
+    [RAFT_MEDIA_CAPABILITIES_HEADER]: SIGNED_THUMBNAILS_CAPABILITY,
+  };
 }

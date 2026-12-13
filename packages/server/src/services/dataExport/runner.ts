@@ -28,15 +28,23 @@
 // exportServerData (lost: fails, `not_authorized`). A job deleted meanwhile
 // (by its requester, or an account or server deletion) fails the fence and
 // the run stops, deleting only what it wrote and could not record.
+//
+// Each run is one `server.data_export.generate` span under its durable task's
+// `server.durable_task.run` (RunTrace): the kind, what it wrote (counts, size,
+// volumes), where the time went (read, archive, upload) and how it ended. A
+// failure also adds a `data_export.failed` event to the active span and logs
+// one `[data-export]` line (failDataExport): the code, and for a code with an
+// underlying error its class and stage. Never content, names or paths.
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { currentDate, DATA_EXPORT_RETENTION_MS, type JsonValue } from "@botiverse/raft-shared";
+import { currentDate, DATA_EXPORT_RETENTION_MS, type JsonValue, type TraceAttributes, type Tracer } from "@botiverse/raft-shared";
 
 import { getDb } from "../../db/index";
 import { dataExports, type DataExportProgress, type DataExportVolume } from "../../db/schema";
 import { MultipartSink } from "../../lib/dataExport/multipartSink";
 import { StreamingZipWriter } from "../../lib/dataExport/streamingZip";
 import { serializeErrorForLog } from "../../tracing/safeErrorLog";
+import { addTraceEvent, errorClassOf, withTraceChildSpan } from "../../tracing/semanticTrace";
 import {
   durableTaskBackoffMs,
   durableTaskKind,
@@ -89,6 +97,13 @@ export type DataExportErrorCode =
   | "producer_error"
   | "stuck";
 
+/**
+ * Failures that follow from the person's or Server's state (the feature off,
+ * access lost, too big), not a fault: logged as a warning so an error-level
+ * alert on `[data-export]` lines fires only for the rest.
+ */
+const DATA_EXPORT_EXPECTED_FAILURES: ReadonlySet<DataExportErrorCode> = new Set(["export_disabled", "kind_unavailable", "not_authorized", "too_large"]);
+
 export interface DataExportTaskPayload { exportId: string }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -123,6 +138,7 @@ class ExportGone extends Error {}
 export class DataExportPathRepeatedError extends Error {
   constructor(readonly path: string) {
     super(`DATA_EXPORT_PATH_REPEATED:${path}`);
+    this.name = "DataExportPathRepeatedError";
   }
 }
 
@@ -152,16 +168,99 @@ async function updateOwned(id: string, runToken: string, set: Partial<typeof dat
 }
 
 /**
+ * A run's stages, for its span: `read` the producer's batches (the database),
+ * `archive` writing them into the zip (attachments' bytes read from storage
+ * included), `upload` the volume's multipart calls. Disjoint: an upload a zip
+ * write waits on counts as upload only.
+ */
+export type DataExportStage = "read" | "archive" | "upload";
+
+/** Why a failure happened, as far as a log line and a span may say: a stage and an error class, never content. */
+export interface DataExportFailureDetail {
+  stage?: DataExportStage;
+  errorClass?: string;
+}
+
+/** What one run reports on its `server.data_export.generate` span: counts, sizes, timings, codes. */
+class RunTrace {
+  private readonly ms: Record<DataExportStage, number> = { read: 0, archive: 0, upload: 0 };
+  private current: DataExportStage | null = null;
+  kind: string | null = null;
+  /** A run that took over an earlier run's progress (conversation_count is then this run's only). */
+  resumed = false;
+  outcome: "ready" | "failed" | "gone" | "skipped" = "skipped";
+  errorCode: DataExportErrorCode | null = null;
+  /** Where a failure happened: the code's own detail, else the innermost stage a throw left. */
+  failedStage: DataExportStage | null = null;
+  /** The job's counts (progress.counts, then the volume's as it writes): cumulative across runs. */
+  counts: Record<string, number> = {};
+  /** Conversations the producer's batches reported closing in this run. */
+  conversations = 0;
+  volumes: readonly DataExportVolume[] = [];
+
+  async time<T>(stage: DataExportStage, work: () => Promise<T>): Promise<T> {
+    const outer = this.current;
+    this.current = stage;
+    const started = performance.now();
+    try {
+      return await work();
+    } catch (err) {
+      this.failedStage ??= stage;
+      throw err;
+    } finally {
+      const elapsed = performance.now() - started;
+      this.ms[stage] += elapsed;
+      // Nested (an upload inside a zip write): the outer stage's own time excludes it.
+      if (outer) this.ms[outer] -= elapsed;
+      this.current = outer;
+    }
+  }
+
+  failed(code: DataExportErrorCode, detail: DataExportFailureDetail): void {
+    this.outcome = "failed";
+    this.errorCode = code;
+    if (detail.stage) this.failedStage = detail.stage;
+  }
+
+  attrs(): TraceAttributes {
+    return {
+      ...(this.kind ? { export_kind: this.kind } : {}),
+      outcome: this.outcome,
+      resumed: this.resumed,
+      ...(this.errorCode ? { error_code: this.errorCode } : {}),
+      ...(this.failedStage ? { failed_stage: this.failedStage } : {}),
+      conversation_count: this.conversations,
+      message_count: (this.counts.messages ?? 0) + (this.counts.contextMessages ?? 0),
+      file_count: this.counts.files ?? 0,
+      volume_count: this.volumes.length,
+      size_bytes: this.volumes.reduce((total, volume) => total + volume.sizeBytes, 0),
+      read_ms: Math.round(this.ms.read),
+      archive_ms: Math.round(this.ms.archive),
+      upload_ms: Math.round(this.ms.upload),
+    };
+  }
+}
+
+/**
  * End a job as failed, drop what it stored, and tell the requester. With
  * `runToken` (the runner) only while that run owns it; without (maintenance)
- * from queued or running. False when it had already left those.
+ * from queued or running. False when it had already left those. A failure it
+ * records adds `data_export.failed` to the active span (the run's, or
+ * maintenance's) and logs one line: the code and `detail`, nothing else.
  */
-export async function failDataExport(id: string, code: DataExportErrorCode, now: Date, notify: typeof notifyDataExportOutcome = notifyDataExportOutcome, runToken?: string): Promise<boolean> {
+export async function failDataExport(id: string, code: DataExportErrorCode, now: Date, notify: typeof notifyDataExportOutcome = notifyDataExportOutcome, runToken?: string, detail: DataExportFailureDetail = {}): Promise<boolean> {
   const [row] = await getDb().update(dataExports)
     .set({ status: "failed", errorCode: code, finishedAt: now, updatedAt: now })
     .where(runToken ? owned(id, runToken) : and(eq(dataExports.id, id), sql`${dataExports.status} IN ('queued', 'running')`))
     .returning();
   if (!row) return false;
+  const why = {
+    error_code: code,
+    ...(detail.stage ? { failed_stage: detail.stage } : {}),
+    ...(detail.errorClass ? { error_class: detail.errorClass } : {}),
+  };
+  addTraceEvent("data_export.failed", { export_kind: row.kind, ...why });
+  (DATA_EXPORT_EXPECTED_FAILURES.has(code) ? console.warn : console.error)(`[data-export] ${row.kind} export ${id} failed: ${Object.entries(why).map(([key, value]) => `${key}=${value}`).join(" ")}`);
   await removeExportObjects([row]).catch((err) => console.error(`[data-export] cleaning up failed export ${id} failed:`, serializeErrorForLog(err)));
   await notify(row, "failed", now);
   return true;
@@ -187,14 +286,16 @@ class Lease {
   }
 }
 
-/** Multipart with the lease extended before every part. */
-function leasedMultipart(multipart: MultipartStorage, lease: Lease): MultipartStorage {
+/** Multipart with the lease extended before every part, its calls timed as the run's `upload`. */
+function leasedMultipart(multipart: MultipartStorage, lease: Lease, trace: RunTrace): MultipartStorage {
   return {
     ...multipart,
+    createMultipartUpload: (key, contentType) => trace.time("upload", () => multipart.createMultipartUpload(key, contentType)),
     uploadPart: async (key, uploadId, partNumber, body) => {
       await lease.beat();
-      return multipart.uploadPart(key, uploadId, partNumber, body);
+      return trace.time("upload", () => multipart.uploadPart(key, uploadId, partNumber, body));
     },
+    completeMultipartUpload: (key, uploadId, parts) => trace.time("upload", () => multipart.completeMultipartUpload(key, uploadId, parts)),
   };
 }
 
@@ -319,13 +420,24 @@ function freshProgress(cursor: JsonValue | null, runToken: string): DataExportPr
   return { runToken, volume: 1, cursorAtVolumeStart: cursor, writtenPathsAtVolumeStart: [], openPathAtVolumeStart: null, key: null, uploadId: null, counts: {}, missingFiles: [] };
 }
 
-/** Run (or resume) the export. Idempotent: a job no longer queued or running is left alone. */
+/** Run (or resume) the export, in its own `server.data_export.generate` span. Idempotent: a job no longer queued or running is left alone. */
 export async function generateDataExport(exportId: string, context: Pick<DurableTaskContext, "extendLease">, deps: DataExportRunDeps = {}): Promise<void> {
+  const trace = new RunTrace();
+  await withTraceChildSpan("server.data_export.generate", { surface: "server", kind: "internal" }, () => runExport(exportId, context, deps, trace), {
+    onSuccess: () => trace.attrs(),
+    // Thrown (retried by the durable task): error_class is withTraceChildSpan's.
+    onError: () => ({ ...trace.attrs(), outcome: "error" }),
+    statusOf: () => (trace.outcome === "failed" ? "error" : "ok"),
+  });
+}
+
+async function runExport(exportId: string, context: Pick<DurableTaskContext, "extendLease">, deps: DataExportRunDeps, trace: RunTrace): Promise<void> {
   const clock = deps.now ?? currentDate;
   const notify = deps.notify ?? notifyDataExportOutcome;
   const runToken = deps.runToken ?? randomUUID();
   const [row] = await getDb().select().from(dataExports).where(eq(dataExports.id, exportId));
   if (!row || (row.status !== "queued" && row.status !== "running")) return;
+  trace.kind = row.kind;
   const job = dataExportJobOf(row);
   const producer = (deps.producers ?? dataExportProducers).get(row.kind);
   const multipart = deps.storage === undefined ? getStorage()?.multipart ?? null : deps.storage;
@@ -345,43 +457,58 @@ export async function generateDataExport(exportId: string, context: Pick<Durable
     ))
     .returning({ id: dataExports.id });
   if (!taken) return;
+  trace.resumed = previous !== null;
+  trace.counts = progress.counts;
   // The previous run's volume: discard its parts (that run can no longer record anything).
   const lost = uploadOf(previous);
   if (lost && multipart) await multipart.abortMultipartUpload(lost.key, lost.uploadId);
 
+  const fail = (code: DataExportErrorCode, detail: DataExportFailureDetail = {}) => failRun(trace, row.id, code, clock(), notify, runToken, detail);
   // A read error is retried; only a flag that reads off fails the export.
   const flagEnabled = deps.flagEnabled ?? dataExportFlagEnabled;
   if (!(await flagEnabled({ userId: job.requesterUserId, serverId: job.serverId }))) {
-    await failDataExport(row.id, "export_disabled", clock(), notify, runToken);
+    await fail("export_disabled");
     return;
   }
   if (!producer) {
-    await failDataExport(row.id, "kind_unavailable", clock(), notify, runToken);
+    await fail("kind_unavailable");
     return;
   }
   if (!multipart || !objects) {
-    await failDataExport(row.id, "storage_unavailable", clock(), notify, runToken);
+    await fail("storage_unavailable");
     return;
   }
 
   const lease = new Lease(context, () => clock().getTime());
   const volumes = [...row.volumes];
+  trace.volumes = volumes;
   const volumeBytes = deps.volumeBytes ?? DATA_EXPORT_VOLUME_BYTES;
   let current = progress;
   try {
     for (;;) {
       if (current.volume > DATA_EXPORT_MAX_VOLUMES) {
-        await failDataExport(row.id, "too_large", clock(), notify, runToken);
+        await fail("too_large");
         return;
       }
-      const next = await writeVolume({ row, job, producer, progress: current, runToken, volumes, multipart: leasedMultipart(multipart, lease), objects, lease, clock, volumeBytes, notify, flagEnabled });
+      const next = await writeVolume({ row, job, producer, progress: current, runToken, volumes, multipart: leasedMultipart(multipart, lease, trace), objects, lease, clock, volumeBytes, notify, flagEnabled, trace });
       if (next === "done") return;
       current = next;
     }
   } catch (err) {
-    if (err instanceof ExportGone) return;
+    if (err instanceof ExportGone) {
+      // Fenced out (possibly mid-stage): not a failure of this run's.
+      trace.outcome = "gone";
+      trace.failedStage = null;
+      return;
+    }
     throw err;
   }
+}
+
+/** failDataExport for this run, its outcome on the run's span: failed, or gone when the job was no longer this run's. */
+async function failRun(trace: RunTrace, id: string, code: DataExportErrorCode, now: Date, notify: typeof notifyDataExportOutcome, runToken: string, detail: DataExportFailureDetail): Promise<void> {
+  if (await failDataExport(id, code, now, notify, runToken, detail)) trace.failed(code, detail);
+  else trace.outcome = "gone";
 }
 
 /** One volume, from progress's start: the next volume's progress, or done (ready, failed or gone). */
@@ -399,15 +526,16 @@ async function writeVolume(input: {
   volumeBytes: number;
   notify: typeof notifyDataExportOutcome;
   flagEnabled: typeof dataExportFlagEnabled;
+  trace: RunTrace;
 }): Promise<DataExportProgress | "done"> {
-  const { row, job, producer, progress, runToken, volumes, multipart, lease, clock } = input;
-  const fail = (code: DataExportErrorCode) => failDataExport(row.id, code, clock(), input.notify, runToken);
+  const { row, job, producer, progress, runToken, volumes, multipart, lease, clock, trace } = input;
+  const fail = (code: DataExportErrorCode, detail: DataExportFailureDetail = {}) => failRun(trace, row.id, code, clock(), input.notify, runToken, detail);
   const key = dataExportVolumeKey(row.id, progress.volume, runToken);
   let cursor: JsonValue;
   try {
     cursor = producer.decodeCursor(progress.cursorAtVolumeStart ?? producer.initialCursor(job));
-  } catch {
-    await fail("invalid_cursor");
+  } catch (err) {
+    await fail("invalid_cursor", { stage: "read", errorClass: errorClassOf(err) });
     return "done";
   }
   const sink = await MultipartSink.open(multipart, key, "application/zip");
@@ -418,6 +546,7 @@ async function writeVolume(input: {
   const zip = new StreamingZipWriter(sink, job.createdAt);
   const writer = new VolumeWriter(zip, progress.volume, progress.openPathAtVolumeStart, input.objects, lease, progress.missingFiles ?? []);
   const counts = { ...progress.counts };
+  trace.counts = counts;
   // The ops of the volume's first batch the previous volume already holds, by path (paths are written
   // once): the batch read again may have shifted (a message retracted, a channel made private since),
   // so a count of ops would skip the wrong ones. Only that first batch skips them.
@@ -428,11 +557,11 @@ async function writeVolume(input: {
   const inVolume = new Set<string>();
   let stopped = false;
   /** Close this volume; if the job is no longer ours, its object goes (no row names it). */
-  const finishVolume = async (): Promise<DataExportVolume> => {
+  const finishVolume = (): Promise<DataExportVolume> => trace.time("archive", async () => {
     await zip.finish();
     const uploaded = await sink.complete();
     return { index: progress.volume, key, sizeBytes: uploaded.sizeBytes, sha256: uploaded.sha256, entries: zip.entryCount };
-  };
+  });
   const unrecorded = async (volume: DataExportVolume): Promise<never> => {
     await deleteStoredObjects([volume], null).catch(() => undefined);
     throw new ExportGone();
@@ -454,7 +583,7 @@ async function writeVolume(input: {
         await fail("not_authorized");
         return "done";
       }
-      const batch = await producer.nextBatch(job, cursor);
+      const batch = await trace.time("read", () => producer.nextBatch(job, cursor));
       for (let index = 0; index < batch.ops.length; index += 1) {
         const op = batch.ops[index]!;
         if (resumed.has(op.path)) continue;
@@ -462,7 +591,7 @@ async function writeVolume(input: {
         if (!continuesOpen && inVolume.has(op.path)) throw new DataExportPathRepeatedError(op.path);
         inVolume.add(op.path);
         // `files` counts the file entries written (the runner's: a missing one is not one).
-        if (await writer.apply(op) && op.type === "file") counts.files = (counts.files ?? 0) + 1;
+        if (await trace.time("archive", () => writer.apply(op)) && op.type === "file") counts.files = (counts.files ?? 0) + 1;
         written.add(op.path);
         const lastOp = index === batch.ops.length - 1;
         const full = zip.bytesWritten >= input.volumeBytes || writer.fed >= 2 * input.volumeBytes;
@@ -470,10 +599,11 @@ async function writeVolume(input: {
         // Full: this volume ends after this op; the next starts at the op after it.
         if (lastOp) {
           addCounts(counts, batch.counts);
+          trace.conversations += batch.conversationCount ?? 0;
           writer.addMissing(batch.missingFiles);
         }
         const carried = writer.openPath;
-        await writer.closeOpen();
+        await trace.time("archive", () => writer.closeOpen());
         const volume = await finishVolume();
         const recorded = [...volumes, volume];
         const nextProgress: DataExportProgress = {
@@ -494,12 +624,17 @@ async function writeVolume(input: {
       resumed = new Set();
       written = new Set();
       addCounts(counts, batch.counts);
+      trace.conversations += batch.conversationCount ?? 0;
       writer.addMissing(batch.missingFiles);
       if (batch.next === null) {
-        await writer.closeOpen();
-        await zip.addBytes("manifest.json", Buffer.from(`${JSON.stringify(manifestOf(job, { volume: progress.volume, volumes, counts, missingFiles: writer.missingFiles, generatedAt: clock(), extra: batch.manifest }), null, 2)}\n`));
+        await trace.time("archive", async () => {
+          await writer.closeOpen();
+          await zip.addBytes("manifest.json", Buffer.from(`${JSON.stringify(manifestOf(job, { volume: progress.volume, volumes, counts, missingFiles: writer.missingFiles, generatedAt: clock(), extra: batch.manifest }), null, 2)}\n`));
+        });
         const volume = await finishVolume();
         if (!(await markReady(row, runToken, [...volumes, volume], counts, writer.missingFiles, clock(), input.notify))) return await unrecorded(volume);
+        trace.volumes = [...volumes, volume];
+        trace.outcome = "ready";
         return "done";
       }
       cursor = batch.next;
@@ -514,8 +649,8 @@ async function writeVolume(input: {
     if (err instanceof ExportGone) throw err;
     if (err instanceof DataExportPathRepeatedError) {
       // A bug, not an outage: a retry reads the same batch again. Fail it now (not counted against the limits).
-      console.error(`[data-export] ${row.kind} producer wrote ${err.path} twice in export ${row.id}`);
-      await fail("producer_error");
+      // Logged by its class only: the path names a conversation or a file.
+      await fail("producer_error", { stage: "archive", errorClass: errorClassOf(err) });
       return "done";
     }
     // Not ours any more (taken over, deleted: its upload was aborted under it): stop, nothing to retry.
@@ -578,9 +713,13 @@ export const dataExportTaskDefinition: DurableTaskDefinition<DataExportTaskPaylo
 // (as jointHostSideArchiveRegistry).
 export const dataExportTaskRegistry = new DurableTaskRegistry().register(dataExportTaskDefinition);
 
-/** The inline run after the create's commit: in the background, never holding the request. */
-export function startDataExportRun(claim: DurableTaskClaim): void {
-  void runDurableTask(claim, dataExportTaskRegistry).catch((err) => {
+/**
+ * The inline run after the create's commit: in the background, never holding
+ * the request. `tracer`: the server's, so the first attempt has its spans as
+ * a recovered one does (startDurableTaskRecovery's).
+ */
+export function startDataExportRun(claim: DurableTaskClaim, tracer?: Tracer): void {
+  void runDurableTask(claim, dataExportTaskRegistry, { tracer }).catch((err) => {
     console.error(`[data-export] run of task ${claim.task.id} failed:`, serializeErrorForLog(err));
   });
 }

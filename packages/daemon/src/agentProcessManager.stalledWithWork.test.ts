@@ -23,6 +23,7 @@ import { AgentProcessManager } from "./agentProcessManager";
 import { REMINDER_AGENT_INBOX_REGISTRY } from "./apps/reminder/inboxDefinition";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
 import type { ParsedEvent, RuntimeDriver } from "./drivers/index";
+import type { ProcessTreeEntry } from "./drivers/processTree";
 import { providerLimitCredentialKey } from "./providerLimitLedger";
 import { promptConfig } from "./testing/promptFixture";
 import { drainAgentManagerForTests } from "./testing/agentManagerTeardown";
@@ -32,6 +33,8 @@ const MIN = 60_000;
 const THRESHOLD_MS = 15 * MIN;
 
 class FakeChild extends EventEmitter {
+  /** Set only for a test that reads the runtime's process tree. */
+  pid?: number;
   exitCode: number | null = null;
   readonly signalCode = null;
   readonly stdout = new EventEmitter();
@@ -88,7 +91,16 @@ function message(content: string): AgentMessage {
   };
 }
 
-async function withManager(run: (h: Harness) => Promise<void>, options: { appInbox?: AgentAppInboxStore } = {}): Promise<void> {
+async function withManager(
+  run: (h: Harness) => Promise<void>,
+  options: {
+    appInbox?: AgentAppInboxStore;
+    /** The runtime's live descendants, as the silent-background-task sweep reads them (the tree is unreadable without). */
+    runtimeDescendants?: () => readonly ProcessTreeEntry[];
+    /** The runtime takes a native turn interrupt (Claude's control request). */
+    nativeInterrupt?: boolean;
+  } = {},
+): Promise<void> {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-stalled-with-work-test-"));
   const children: FakeChild[] = [];
   const parsed = new Map<string, ParsedEvent[]>();
@@ -108,10 +120,12 @@ async function withManager(run: (h: Harness) => Promise<void>, options: { appInb
     spawn: (ctx) => {
       spawnPrompts.push(String(ctx.prompt ?? ""));
       const child = new FakeChild();
+      if (options.runtimeDescendants) child.pid = 4242;
       children.push(child);
       return { process: child as unknown as ChildProcess };
     },
     parseLine: (line) => parsed.get(line) ?? [],
+    ...(options.nativeInterrupt ? { encodeInterruptRequest: () => "{\"type\":\"interrupt\"}" } : {}),
     encodeStdinMessage: (text, _sessionId, opts) => {
       if (refuseBusyWrites.value && opts?.mode === "busy") return null;
       writes.push({ text, mode: opts?.mode });
@@ -140,6 +154,7 @@ async function withManager(run: (h: Harness) => Promise<void>, options: { appInb
     serverUrl: "https://raft.example.test", driverResolver: () => driver,
     runtimeStartScheduler: { minStartIntervalMs: 0 },
     ...(options.appInbox ? { appInboxForAgent: () => options.appInbox! } : {}),
+    ...(options.runtimeDescendants ? { readRuntimeDescendants: async () => options.runtimeDescendants!() } : {}),
   });
   const events: Harness["events"] = [];
   const internals = manager as any;
@@ -200,8 +215,8 @@ async function advance(ms: number): Promise<void> {
 }
 
 /** A started process in a turn (a session, a first event), `queued` delivered behind it. */
-async function startBusyWithQueued(h: Harness, queued: AgentMessage[]): Promise<Process> {
-  await h.manager.startAgent(AGENT, promptConfig({ name: AGENT, displayName: AGENT, sessionId: "session-1" }));
+async function startBusyWithQueued(h: Harness, queued: AgentMessage[], config: { openToolCap?: boolean } = {}): Promise<Process> {
+  await h.manager.startAgent(AGENT, promptConfig({ name: AGENT, displayName: AGENT, sessionId: "session-1", ...config }));
   await h.emit([{ kind: "session_init", sessionId: "session-1" }]);
   for (const each of queued) await h.manager.deliverMessage(AGENT, each);
   await settle();
@@ -277,6 +292,72 @@ test("an open tool still doing work is not replaced", async () => {
     expect(h.children.length).toBe(1);
     expect(named(h, "daemon.runtime.stall.open_tool_recovery").map((attrs) => attrs.decision)).toContain("alive_silent_blocked");
   });
+});
+
+// #proj-raft-computer:#183: a Claude sub-agent (`Agent` tool call) whose
+// background task the silent-task sweep presumed ended (silent an hour, no
+// live descendant) left its call open, and the open call blocked the stall
+// replacement for hours with messages queued.
+const AGENT_CALL = "toolu_agent_1";
+async function startSubagentWithQueued(h: Harness, extraOpenCalls: ParsedEvent[] = []): Promise<void> {
+  await startBusyWithQueued(h, []);
+  await h.emit([{ kind: "tool_call", name: "Agent", input: { description: "look around" }, callId: AGENT_CALL }]);
+  await h.emit([{
+    kind: "subagent_progress", source: "claude_task_lifecycle", phase: "started",
+    taskId: "task-agent-1", parentToolUseId: AGENT_CALL, subagentType: "general-purpose", taskKind: "agent",
+  }]);
+  if (extraOpenCalls.length > 0) await h.emit(extraOpenCalls);
+  await h.manager.deliverMessage(AGENT, message("queued behind the sub-agent"));
+  await settle();
+}
+
+test("#183 (a): an open sub-agent call whose task was presumed ended holds no live work: replaced, resuming the session", async () => {
+  await withManager(async (h) => {
+    await startSubagentWithQueued(h);
+    await advance(65 * MIN);
+    await h.sweep();
+    await settle(() => h.children.length > 1, 2_000);
+    expect(named(h, "daemon.runtime.background_task.presumed_ended")).toEqual([
+      expect.objectContaining({ task_kind: "agent", removed: true, descendants_alive: 0 }),
+    ]);
+    expect(named(h, "daemon.runtime.stall.open_tool_recovery").map((attrs) => attrs.decision)).toContain("subagent_presumed_ended");
+    expect(h.children[0]!.killedSignals, "the stall replacement ran").toEqual(["SIGTERM"]);
+    expect(h.children.length).toBe(2);
+    await h.emit([{ kind: "session_init", sessionId: "session-1" }]);
+    expect(h.process()!.sessionId, "the session is resumed").toBe("session-1");
+    expect(h.process()!.inbox.map((each) => each.content)).toEqual(["queued behind the sub-agent"]);
+  }, { runtimeDescendants: () => [] });
+});
+
+test("#183 (b): the same, with a Bash call open beside it: not replaced", async () => {
+  await withManager(async (h) => {
+    await startSubagentWithQueued(h, [{ kind: "tool_call", name: "Bash", input: { command: "make build" }, callId: "call-bash" }]);
+    await advance(65 * MIN);
+    await h.sweep();
+    await advance(30 * MIN);
+    await h.sweep();
+    expect(named(h, "daemon.runtime.background_task.presumed_ended")).toEqual([
+      expect.objectContaining({ task_kind: "agent", removed: true, descendants_alive: 0 }),
+    ]);
+    expect(named(h, "daemon.runtime.stall.open_tool_recovery").map((attrs) => attrs.decision)).not.toContain("subagent_presumed_ended");
+    expect(h.children[0]!.killedSignals).toEqual([]);
+    expect(h.children.length).toBe(1);
+  }, { runtimeDescendants: () => [] });
+});
+
+test("#183 (c): a sub-agent whose task was not presumed ended (a live descendant): not replaced", async () => {
+  await withManager(async (h) => {
+    // The tree holds a process with no readable start time: it may be the sub-agent's work, so the task is kept.
+    await startSubagentWithQueued(h);
+    await advance(65 * MIN);
+    await h.sweep();
+    await advance(30 * MIN);
+    await h.sweep();
+    expect(named(h, "daemon.runtime.background_task.presumed_ended").every((attrs) => attrs.removed === false)).toBe(true);
+    expect(named(h, "daemon.runtime.stall.open_tool_recovery").map((attrs) => attrs.decision)).not.toContain("subagent_presumed_ended");
+    expect(h.children[0]!.killedSignals).toEqual([]);
+    expect(h.children.length).toBe(1);
+  }, { runtimeDescendants: () => [{ pid: 5151, pgid: 5151 }] });
 });
 
 test("stalled without queued messages is only a fact (C15): not replaced, no deadline", async () => {
@@ -411,5 +492,127 @@ test("two stalled replacements in a row: the third stall gives up (traced, shown
     await settle(() => h.children.length > 3, 2_000);
     expect(h.children.length).toBe(4);
     expect(replacements(h).map((attrs) => attrs.streak)).toEqual([1, 2, 1]);
+  });
+});
+
+// #proj-raft-computer:#183 step 2, the open tool cap: a Claude-shaped
+// (direct-stdin) turn whose open Bash call has been silent for 3 hours while
+// messages wait is stopped (the turn, never the session), once, and the
+// agent's next input leads with one Raft line. Off (the Server's
+// `openToolCap` absent), an empty inbox or less than 3 hours: nothing.
+describe("open tool cap", () => {
+  const HOUR = 60 * MIN;
+  const CAP_LINE = "Your previous turn was stopped by Raft: tool call Bash (call-bash-1) was silent for 3 h while 1 message waited. Its result is unknown; check or re-run it before relying on it.";
+
+  /** A turn with an open Bash call the runtime says still runs, one message queued behind it; returns when the call went silent. */
+  async function busyOnSilentBash(h: Harness, options: { openToolCap: boolean; queue: boolean }): Promise<number> {
+    await startBusyWithQueued(h, [], options.openToolCap ? { openToolCap: true } : {});
+    await h.emit([{ kind: "tool_call", name: "Bash", input: { command: "sleep 99999" }, callId: "call-bash-1" }]);
+    const silentFrom = Date.now();
+    h.internals.agents.get(AGENT).runtime.emitToolDiagnosticSnapshots = () => [{
+      toolExecutionInstanceId: "tool-execution-1",
+      runtimeToolCallId: "call-bash-1",
+      toolPending: true,
+      progressState: "stale",
+      negativeEvidenceBucket: "none",
+      classification: "running_no_observed_progress",
+      processLiveness: "alive",
+    }];
+    if (options.queue) await h.manager.deliverMessage(AGENT, message("queued behind the silent call"));
+    await settle();
+    return silentFrom;
+  }
+
+  const capInterrupts = (h: Harness) => named(h, "daemon.runtime.stall.cap_interrupt");
+
+  test("silent 3 h with a message queued: the turn is restarted at the cap by the deadline, traced once, and the restart's input leads with the line", async () => {
+    await withManager(async (h) => {
+      const silentFrom = await busyOnSilentBash(h, { openToolCap: true, queue: true });
+      await advance(3 * HOUR - 1 - (Date.now() - silentFrom));
+      expect(h.children[0]!.killedSignals, "not before the cap").toEqual([]);
+      expect(capInterrupts(h)).toEqual([]);
+
+      await advance(1);
+      await settle(() => h.children.length > 1, 2_000);
+      expect(Date.now() - silentFrom, "at the cap, not at a sweep").toBe(3 * HOUR);
+      expect(h.children[0]!.killedSignals, "the runtime has no native interrupt: the turn interrupt restarts it").toEqual(["SIGTERM"]);
+      expect(named(h, "daemon.agent.turn_interrupt")).toEqual([expect.objectContaining({ outcome: "restarted", method: "restart", source: "open_tool_cap", tool: "Bash" })]);
+      expect(replacements(h), "not a stall replacement").toEqual([]);
+      expect(capInterrupts(h)).toEqual([expect.objectContaining({
+        host: "legacy", tool_kind: "Bash", queued_count: 1, method: "restart", silent_ms_bucket: expect.any(String),
+      })]);
+      expect(JSON.stringify(capInterrupts(h)), "the tool's name only, never its arguments").not.toContain("sleep 99999");
+      expect(h.children.length, "started again for the queued message").toBe(2);
+      expect(h.spawnPrompts.at(-1)!.startsWith(CAP_LINE), "the next input leads with the line").toBe(true);
+      expect(h.spawnPrompts.at(-1)).toContain("queued behind the silent call");
+
+      await h.emit([{ kind: "session_init", sessionId: "session-1" }]);
+      expect(h.process()!.sessionId, "the session is kept").toBe("session-1");
+      await advance(4 * HOUR);
+      expect(capInterrupts(h), "once").toHaveLength(1);
+      expect(h.writes.filter((write) => write.text.includes("Your previous turn was stopped by Raft")), "the line is not written again").toEqual([]);
+    });
+  });
+
+  test("a runtime with a native interrupt: the turn ends in place and the queued message's delivery leads with the line", async () => {
+    await withManager(async (h) => {
+      const silentFrom = await busyOnSilentBash(h, { openToolCap: true, queue: true });
+      await advance(3 * HOUR - (Date.now() - silentFrom));
+      await h.emit([{ kind: "turn_end", sessionId: "session-1", interrupted: true }]);
+      await settle(() => capInterrupts(h).length > 0, 2_000);
+      expect(h.children.length, "the process is kept").toBe(1);
+      expect(h.children[0]!.killedSignals).toEqual([]);
+      expect(capInterrupts(h)).toEqual([expect.objectContaining({ method: "native", tool_kind: "Bash", queued_count: 1 })]);
+      const delivered = h.writes.filter((write) => write.text.includes("queued behind the silent call"));
+      expect(delivered.length).toBeGreaterThan(0);
+      expect(delivered.at(-1)!.text.startsWith(CAP_LINE), "the delivery leads with the line").toBe(true);
+    }, { nativeInterrupt: true });
+  });
+
+  test("once per turn: a delivery (another reconcile) while the native interrupt is in flight stops nothing more", async () => {
+    await withManager(async (h) => {
+      const silentFrom = await busyOnSilentBash(h, { openToolCap: true, queue: true });
+      await advance(3 * HOUR - (Date.now() - silentFrom));
+      expect(named(h, "daemon.agent.turn_interrupt.native_fallback"), "precondition: the interrupt waits for the turn's end").toEqual([]);
+      await h.manager.deliverMessage(AGENT, message("arrives while the interrupt waits"));
+      await h.sweep();
+      await h.emit([{ kind: "turn_end", sessionId: "session-1", interrupted: true }]);
+      await settle(() => capInterrupts(h).length > 0, 2_000);
+      expect(named(h, "daemon.agent.turn_interrupt"), "one stop").toHaveLength(1);
+      expect(capInterrupts(h)).toHaveLength(1);
+      expect(h.children.length).toBe(1);
+    }, { nativeInterrupt: true });
+  });
+
+  test("the Server's openToolCap off: nothing at the cap or after", async () => {
+    await withManager(async (h) => {
+      await busyOnSilentBash(h, { openToolCap: false, queue: true });
+      await advance(4 * HOUR);
+      await h.sweep();
+      expect(h.children[0]!.killedSignals).toEqual([]);
+      expect(capInterrupts(h)).toEqual([]);
+      expect(named(h, "daemon.agent.turn_interrupt")).toEqual([]);
+    });
+  });
+
+  test("no message queued: nothing", async () => {
+    await withManager(async (h) => {
+      await busyOnSilentBash(h, { openToolCap: true, queue: false });
+      await advance(4 * HOUR);
+      await h.sweep();
+      expect(h.children[0]!.killedSignals).toEqual([]);
+      expect(capInterrupts(h)).toEqual([]);
+    });
+  });
+
+  test("silent 2 h 59 min: nothing yet", async () => {
+    await withManager(async (h) => {
+      const silentFrom = await busyOnSilentBash(h, { openToolCap: true, queue: true });
+      await advance(3 * HOUR - MIN - (Date.now() - silentFrom));
+      await h.sweep();
+      expect(h.children[0]!.killedSignals).toEqual([]);
+      expect(capInterrupts(h)).toEqual([]);
+      expect(named(h, "daemon.agent.turn_interrupt")).toEqual([]);
+    });
   });
 });

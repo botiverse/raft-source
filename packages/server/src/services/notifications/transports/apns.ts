@@ -125,7 +125,7 @@ function fitApnsBody(body: Record<string, unknown>): Record<string, unknown> {
 export function apnsAlertRequest(
   built: BuiltNotification,
   badge: number | undefined,
-  extra: { testId?: string; serverBadge?: number; previewKeySet?: number; deliveryId?: string } = {},
+  extra: { testId?: string; serverBadge?: number; computedAt?: number; readSeq?: number; previewKeySet?: number; deliveryId?: string } = {},
 ): ApnsRequest {
   const { envelope } = built;
   return {
@@ -143,6 +143,8 @@ export function apnsAlertRequest(
         category: "RAFT_MESSAGE",
       },
       ...(extra.serverBadge !== undefined ? { serverBadge: extra.serverBadge } : {}),
+      ...(extra.computedAt !== undefined ? { computedAt: extra.computedAt } : {}),
+      ...(extra.readSeq !== undefined ? { readSeq: extra.readSeq } : {}),
       ...apnsIdentity(built.mobile),
       ...(built.mobile.kind === null ? { messageId: null, channelId: null, threadId: null, parentChannelId: null, parentMessageId: null } : {}),
       type: "alert",
@@ -164,9 +166,12 @@ export function apnsBackgroundRequest(push: MobileBackgroundPush): ApnsRequest {
   const badge = {
     ...(push.badge !== undefined ? { badge: push.badge } : {}),
     ...(push.serverBadge !== undefined ? { serverBadge: push.serverBadge } : {}),
+    ...(push.computedAt !== undefined ? { computedAt: push.computedAt } : {}),
+    ...(push.readSeq !== undefined ? { readSeq: push.readSeq } : {}),
   };
   const body: Record<string, unknown> = push.type === "sync"
-    ? { aps: { "content-available": 1 }, type: "sync", ...badge }
+    // serverId: the server the sync is for, as FCM's (its serverBadge / readSeq are that server's term).
+    ? { aps: { "content-available": 1 }, type: "sync", ...(push.serverId ? { serverId: push.serverId } : {}), ...badge }
     : {
       aps: { "content-available": 1 },
       type: "retract",

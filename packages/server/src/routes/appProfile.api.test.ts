@@ -1,14 +1,16 @@
-// App profile fields (privacy policy, support, example requests): every write
-// path runs the shared validator (appProfile.ts) and refuses with what to fix,
+// App profile fields (summary, privacy policy, support, example requests, what
+// it keeps itself): every write path runs the shared validator (appProfile.ts)
+// and refuses with what to fix,
 // the database CHECKs repeat the limits, and the readers the detail page uses
 // project them to members and admins alike, as homepageUrl.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
+import { renderThirdPartyInertText } from "@botiverse/raft-shared";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { oauthClientMaintainers, oauthClients, users } from "../db/schema";
+import { oauthClientMaintainers, oauthClients, servers, users } from "../db/schema";
 import { addMember, createServer } from "../services/serverService";
 import { createOAuthClient } from "../services/oauthService";
 import { jsonHeaders, seedAuthFixture } from "./internalAgentApi.auth.testkit";
@@ -42,6 +44,7 @@ async function seedLocalApp() {
   const owner = await seedUser("profile-owner");
   const member = await seedUser("profile-member");
   const server = await createServer("App Profile", `app-profile-${suffix}`, owner.id);
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
   await addMember(server.id, member.id, "member");
   const { client } = await createOAuthClient({
     serverId: server.id,
@@ -153,6 +156,43 @@ test("POST /api/integrations/clients stores the App profile or refuses it before
   });
 });
 
+test("POST and PATCH refuse a homepage that is not an http(s) URL, as the agent path does, and store a good one as typed", async ({ app }) => {
+  const { client, ownerHeaders } = await seedLocalApp();
+  const homepage = async (id: string) => (await getDb().select({ homepageUrl: oauthClients.homepageUrl }).from(oauthClients).where(eq(oauthClients.id, id)))[0]?.homepageUrl;
+  const refusals: Array<[string, RegExp]> = [
+    ["not a url", /homepageUrl must be a valid URL/],
+    ["javascript:alert(1)", /homepageUrl must use http or https/],
+    ["ftp://files.example.test/app", /homepageUrl must use http or https/],
+    ["https://user:secret@profile.example.test/", /homepageUrl must not include credentials/],
+  ];
+  for (const [homepageUrl, message] of refusals) {
+    const name = `Homepage Bad ${randomUUID().slice(0, 8)}`;
+    const created = await fetch(`${app.baseUrl}/api/integrations/clients`, { method: "POST", headers: ownerHeaders, body: JSON.stringify({ name, homepageUrl }) });
+    assert.equal(created.status, 400, homepageUrl);
+    assert.match((await created.json() as { error?: string }).error ?? "", message);
+    assert.deepEqual(await getDb().select({ id: oauthClients.id }).from(oauthClients).where(eq(oauthClients.name, name)), [], "nothing created");
+    const patched = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, { method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ homepageUrl }) });
+    assert.equal(patched.status, 400, homepageUrl);
+    assert.match((await patched.json() as { error?: string }).error ?? "", message);
+  }
+  assert.equal(await homepage(client.id), "https://profile.example.test", "no refusal reached the row");
+
+  const good = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, { method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ homepageUrl: " https://github.com/org/app " }) });
+  assert.equal(good.status, 200, await good.clone().text());
+  assert.equal(await homepage(client.id), "https://github.com/org/app", "an intro link anywhere is fine; it proves nothing");
+  const cleared = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, { method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ homepageUrl: "" }) });
+  assert.equal(cleared.status, 200, await cleared.clone().text());
+  assert.equal(await homepage(client.id), null);
+
+  // One stored before the check, sent back unchanged by a form that sends every field: the other edits still save.
+  await getDb().update(oauthClients).set({ homepageUrl: "www.profile.example.test" }).where(eq(oauthClients.id, client.id));
+  const unchanged = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, {
+    method: "PATCH", headers: ownerHeaders, body: JSON.stringify({ homepageUrl: "www.profile.example.test", description: "edited" }),
+  });
+  assert.equal(unchanged.status, 200, await unchanged.clone().text());
+  assert.equal(await homepage(client.id), "www.profile.example.test");
+});
+
 test("the CHECK constraints refuse a profile no write path may store", async ({ app }) => {
   void app; // the fixture starts the database
   const { client } = await seedLocalApp();
@@ -222,6 +262,155 @@ test("members and admins read the same profile: the Server's own App and another
     assert.equal(res.status, 200);
     assert.deepEqual(pick((await res.json() as ProfileRow[]).find((row) => row.id === listed.id)), profile);
   }
+});
+
+async function storedListing(clientId: string) {
+  const [row] = await getDb().select({
+    summary: oauthClients.summary,
+    dataAccessSummary: oauthClients.dataAccessSummary,
+  }).from(oauthClients).where(eq(oauthClients.id, clientId));
+  return row!;
+}
+
+test("PATCH and POST write the summary and what the App keeps itself, normalized, refused with what to fix, and cleared (#wg-apps-ux:#47)", async ({ app }) => {
+  const { client, ownerHeaders } = await seedLocalApp();
+  const patch = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, {
+    method: "PATCH", headers: ownerHeaders, body: JSON.stringify(body),
+  });
+
+  const set = await patch({
+    summary: "  View and change feature flags, with a confirmation step.  ",
+    dataAccessSummary: " Keeps each flag change and who approved it.\r\nDeletes them after 90 days. ",
+  });
+  assert.equal(set.status, 200, await set.clone().text());
+  const expected = {
+    summary: "View and change feature flags, with a confirmation step.",
+    dataAccessSummary: "Keeps each flag change and who approved it.\nDeletes them after 90 days.",
+  };
+  const setBody = await set.json() as { summary?: string | null; dataAccessSummary?: string | null };
+  assert.deepEqual({ summary: setBody.summary, dataAccessSummary: setBody.dataAccessSummary }, expected, "the PATCH answer carries both");
+  assert.deepEqual(await storedListing(client.id), expected);
+
+  const refusals: Array<[Record<string, unknown>, RegExp]> = [
+    [{ summary: "first line\nsecond line" }, /summary must be a single line/],
+    [{ summary: "tab\there" }, /summary must be a single line/],
+    [{ summary: "a\u2028b" }, /summary must be a single line/],
+    [{ summary: "a".repeat(121) }, /summary is 121 characters long; shorten it to at most 120/],
+    [{ summary: "\u200B" }, /summary has no visible text/],
+    [{ summary: 42 }, /summary must be text/],
+    [{ dataAccessSummary: "a".repeat(501) }, /dataAccessSummary is 501 characters long; shorten it to at most 500/],
+    [{ dataAccessSummary: "bell\u0007" }, /dataAccessSummary must be plain text/],
+    [{ dataAccessSummary: ["list"] }, /dataAccessSummary must be text/],
+  ];
+  for (const [body, message] of refusals) {
+    const res = await patch(body);
+    assert.equal(res.status, 400, `expected a refusal for ${JSON.stringify(body).slice(0, 80)}`);
+    const refusal = await res.json() as { code?: string; error?: string };
+    assert.equal(refusal.code, "APP_PROFILE_INVALID");
+    assert.match(refusal.error ?? "", message);
+  }
+  assert.deepEqual(await storedListing(client.id), expected, "nothing a refusal carried reached the row");
+
+  // The limits count code points, not UTF-16 units.
+  const limit = await patch({ summary: "💬".repeat(120), dataAccessSummary: "中".repeat(500) });
+  assert.equal(limit.status, 200, await limit.clone().text());
+  assert.deepEqual(await storedListing(client.id), { summary: "💬".repeat(120), dataAccessSummary: "中".repeat(500) });
+
+  const cleared = await patch({ summary: " ", dataAccessSummary: null });
+  assert.equal(cleared.status, 200, await cleared.clone().text());
+  assert.deepEqual(await storedListing(client.id), { summary: null, dataAccessSummary: null });
+
+  const created = await fetch(`${app.baseUrl}/api/integrations/clients`, {
+    method: "POST", headers: ownerHeaders,
+    body: JSON.stringify({ name: "Listing Create", summary: "Runs team retros.", dataAccessSummary: "Keeps retro notes." }),
+  });
+  const text = await created.text();
+  assert.equal(created.status, 200, text);
+  const createdId = (JSON.parse(text) as { client: { id: string } }).client.id;
+  assert.deepEqual(await storedListing(createdId), { summary: "Runs team retros.", dataAccessSummary: "Keeps retro notes." });
+});
+
+test("a published App's summary and what it keeps take effect as saved, with no review, and a publish request keeps them", async ({ app }) => {
+  const { client, ownerHeaders, memberHeaders } = await seedLocalApp();
+  const patch = (body: Record<string, unknown>) => fetch(`${app.baseUrl}/api/integrations/clients/${client.id}`, {
+    method: "PATCH", headers: ownerHeaders, body: JSON.stringify(body),
+  });
+  const listing = { summary: "Runs team retros.", dataAccessSummary: "Keeps retro notes for 30 days." };
+  assert.equal((await patch(listing)).status, 200);
+
+  // Requesting a Marketplace listing no longer clears what the App keeps; the body's legacy field is still ignored.
+  const requested = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/request-publish`, {
+    method: "POST", headers: ownerHeaders, body: JSON.stringify({ dataAccessSummary: "Legacy free-text must be ignored" }),
+  });
+  assert.equal(requested.status, 200, await requested.clone().text());
+  assert.equal((await requested.json() as { publishStatus: string }).publishStatus, "publish_requested");
+  assert.deepEqual(await storedListing(client.id), listing);
+
+  // Published: an edit is live at once on the Marketplace row, for a member too, and starts no text review.
+  await getDb().update(oauthClients).set({ appType: "third_party_global", publishStatus: "published" }).where(eq(oauthClients.id, client.id));
+  const edited = { summary: "Collects notes and posts a summary card.", dataAccessSummary: "Keeps retro notes for 7 days." };
+  const saved = await patch(edited);
+  assert.equal(saved.status, 200, await saved.clone().text());
+  assert.deepEqual(await storedListing(client.id), edited);
+  const [pending] = await getDb().select({ id: oauthClients.textPendingRevisionId }).from(oauthClients).where(eq(oauthClients.id, client.id));
+  assert.equal(pending?.id, null, "not prompt text: nothing waits for review");
+  type ListingRow = { id: string; summary?: string | null; dataAccessSummary?: string | null };
+  for (const headers of [ownerHeaders, memberHeaders]) {
+    const res = await fetch(`${app.baseUrl}/api/integrations/marketplace`, { headers });
+    assert.equal(res.status, 200);
+    const row = (await res.json() as ListingRow[]).find((candidate) => candidate.id === client.id);
+    assert.deepEqual({ summary: row?.summary, dataAccessSummary: row?.dataAccessSummary }, edited);
+    const own = await fetch(`${app.baseUrl}/api/integrations/clients`, { headers });
+    const ownRow = (await own.json() as ListingRow[]).find((candidate) => candidate.id === client.id);
+    assert.equal(ownRow?.summary, edited.summary, "the Server's own list carries it for members and admins");
+  }
+});
+
+test("an agent's Marketplace search matches the summary and reads what the App keeps only inert-rendered", async ({ app }) => {
+  const fixture = await seedAuthFixture();
+  const developer = await seedUser("listing-developer");
+  const developerServer = await createServer("Listing Developer", `listing-dev-${randomUUID().slice(0, 8)}`, developer.id);
+  const token = `zq${randomUUID().slice(0, 8)}`;
+  const keeps = "Keeps notes @alice writes in #general.\nDeletes them after 30 days.";
+  const { client: listed } = await createOAuthClient({
+    serverId: developerServer.id,
+    createdByUserId: developer.id,
+    appType: "third_party_global",
+    clientId: `listing-${randomUUID().slice(0, 8)}`,
+    name: "Listing Search App",
+    description: "listed",
+    returnUrl: "https://listing.example.test/callback",
+    summary: `Runs ${token} retros.`,
+    dataAccessSummary: keeps,
+  });
+  await getDb().update(oauthClients).set({ publishStatus: "published" }).where(eq(oauthClients.id, listed.id));
+
+  // Only the summary carries the token: the search matched it.
+  const res = await fetch(`${app.baseUrl}/internal/agent-api/integrations/marketplace?query=${token}&limit=10`, {
+    headers: jsonHeaders(fixture.agentApiKey),
+  });
+  const text = await res.text();
+  assert.equal(res.status, 200, text);
+  const apps = (JSON.parse(text) as { apps: Array<{ id: string; dataAccessSummary: string | null }> }).apps;
+  assert.deepEqual(apps.map((row) => row.id), [listed.id]);
+  // The developer's text reaches an agent only through the inert third-party renderer: no live mention or channel.
+  const rendered = apps[0]!.dataAccessSummary;
+  assert.equal(rendered, renderThirdPartyInertText({ field: "data_access", value: keeps }));
+  assert.ok(rendered && !rendered.includes("@alice") && !rendered.includes("#general"), rendered ?? "null");
+});
+
+test("the summary CHECK refuses what no write path may store", async ({ app }) => {
+  void app; // the fixture starts the database
+  const { client } = await seedLocalApp();
+  const write = (summary: string) => getDb().update(oauthClients).set({ summary }).where(eq(oauthClients.id, client.id));
+  for (const summary of ["a".repeat(121), "line\nbreak", "tab\there", "nel\u0085"]) {
+    await assert.rejects(write(summary), (error: unknown) => {
+      const text = `${(error as Error).message} ${String((error as { cause?: unknown }).cause ?? "")}`;
+      return text.includes("oauth_clients_summary_valid");
+    }, `expected oauth_clients_summary_valid to refuse ${JSON.stringify(summary).slice(0, 40)}`);
+  }
+  await write("中".repeat(120));
+  assert.equal((await storedListing(client.id)).summary, "中".repeat(120));
 });
 
 test("an agent's app update sets the profile through the same validator, and app status reads it back", async ({ app }) => {

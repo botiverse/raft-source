@@ -21,8 +21,8 @@ export const workerFollowCommand = defineCommand(
     name: "follow",
     description: "Have an app item's notices (e.g. the pull request you opened) come to you, not to the agent you work for, while you hold your conversation",
     help: WORKER_FOLLOW_HELP,
-    arguments: ["[app-item]"],
-    options: [{ flags: "--target <app-item>", description: "The same as the argument: an app item as raft inbox check lists it" }],
+    arguments: ["[app item]"],
+    options: [{ flags: "--target <app item>", description: "The same as the argument: an app item as raft inbox check lists it" }],
   },
   async (ctx, positional: string | undefined, opts: { target?: string } = {}) => {
     const target = whichWorker(positional, opts.target);

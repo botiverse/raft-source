@@ -6,11 +6,11 @@
 // the `isForeignChild` exclusion and the OAR pass records a job as a runtime.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { parseProcJobLedger, PROC_CAPABILITY, PROC_MEMORY_MAX_DEFAULT_BYTES } from "@botiverse/raft-shared";
+import { parseProcJobLedger, PROC_CAPABILITIES, PROC_CAPABILITY, PROC_MEMORY_MAX_DEFAULT_BYTES, type ProcRestartPolicy } from "@botiverse/raft-shared";
 import {
   __resetAgentCredentialProxyForTest,
   registerAgentCredentialProxy,
@@ -36,11 +36,16 @@ import {
   procRuntimeRestrictedMessage,
   PROC_JOB_LEDGER_FILE,
   procJobEnvironment,
+  procJobSpecEnvironment,
+  procJobSpecPath,
+  PROC_RESTART_RUNTIMES,
+  readProcJobSpec,
   ProcJobManager,
   type ProcJobManagerOptions,
   type ProcJobRecord,
 } from "./procJobs";
-import { runtimeRunsWithFullAccess } from "./procRuntimeAccess";
+import { CODEX_ACCESS_PROC_REFUSALS, RUNTIME_FULL_ACCESS, runtimeRunsWithFullAccess, startCodexAccess, type CodexAccessSide } from "./procRuntimeAccess";
+import { checkRuntimeSessionEnv, PROC_RUNTIME_SESSION_ENV } from "./procRuntimeSessionEnv";
 
 const posix = process.platform !== "win32";
 const AGENT = "agent-quant";
@@ -84,7 +89,8 @@ function tempDir(): string {
 
 async function manager(options: Partial<ProcJobManagerOptions> & { machineDir: string }): Promise<ProcJobManager> {
   // User systemd stays off unless a test turns it on (a Linux CI host's own never runs a test's job).
-  const opened = await ProcJobManager.open({ graceMs: 300, confirmMs: 2_000, rotateIntervalMs: 0, userSystemd: false, ...options });
+  // #166: a launch layer is known unless a test says otherwise (a --restart start needs one).
+  const opened = await ProcJobManager.open({ graceMs: 300, confirmMs: 2_000, rotateIntervalMs: 0, userSystemd: false, launchEnvLayer: () => ({}), ...options });
   managers.push(opened);
   return opened;
 }
@@ -196,9 +202,10 @@ test("the proxy declares proc@1 only while jobs run here, and never forwards a p
     assert.equal(seenCaps.at(-1)?.split(",").includes(PROC_CAPABILITY), false);
 
     setAgentProcJobManager(await manager({ machineDir: tempDir() }));
-    assert.deepEqual(((await (await call("/internal/agent-api/runtime-version")).json()) as { capabilities?: string[] }).capabilities, [PROC_CAPABILITY]);
+    assert.deepEqual(((await (await call("/internal/agent-api/runtime-version")).json()) as { capabilities?: string[] }).capabilities, [...PROC_CAPABILITIES]);
     const list = await call("/internal/agent-api/proc");
-    assert.deepEqual(await list.json(), { capability: PROC_CAPABILITY, jobs: [], maxJobs: 8 });
+    // `capability` stays proc@1 for a CLI that knows only that; `capabilities` adds proc@2 (#166).
+    assert.deepEqual(await list.json(), { capability: PROC_CAPABILITY, capabilities: ["proc@1", "proc@2"], jobs: [], maxJobs: 8 });
     await call("/internal/agent-api/server");
     assert.equal(seenCaps.at(-1)?.split(",").includes(PROC_CAPABILITY), true);
     assert.equal(seenCaps.length, 2, "only the two /server requests reached the Server");
@@ -593,6 +600,28 @@ test.skipIf(!posix)("task #113: start refuses a Codex agent in Auto or this Comp
   assert.equal(runtimeRunsWithFullAccess("codex", "inherit"), false);
   assert.equal(runtimeRunsWithFullAccess("claude", "auto"), true, "a stray value on another runtime changes nothing");
   assert.deepEqual(await m.list(AGENT), []);
+});
+
+test.skipIf(!posix)("S-8: a Codex agent pushed from All Access to Auto, still in its All Access session, cannot start a job: the taken config restricts the start as the running one does", async () => {
+  let taken: CodexAccessSide | null = { runtime: "codex", codexAccess: "auto" };
+  const m = await manager({ machineDir: tempDir(), takenCodexAccess: (agentId) => (agentId === AGENT ? taken : null) });
+  const start = () => m.start(AGENT, { name: "web", argv: ["sleep", "60"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "codex", codexAccess: null, launchId: null });
+  const refused = await start();
+  assert.equal(!refused.ok && refused.code, "proc_runtime_restricted");
+  assert.equal(!refused.ok && refused.message, CODEX_ACCESS_PROC_REFUSALS.auto);
+  // A claude agent that took a Codex config with a choice: the same.
+  const claude = await m.start(AGENT, { name: "web", argv: ["sleep", "60"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "claude", launchId: null });
+  assert.equal(!claude.ok && claude.message, CODEX_ACCESS_PROC_REFUSALS.auto);
+  assert.deepEqual(await m.list(AGENT), []);
+  // Taken All Access (or no launch here) and running All Access: it starts.
+  taken = { runtime: "codex", codexAccess: null };
+  const started = await start();
+  assert.equal(started.ok, true, JSON.stringify(started));
+  await m.stopAllForAgent(AGENT, "agent_deleted");
+  // The rule both starts use: the taken side first, else the running one.
+  assert.equal(startCodexAccess({ runtime: "codex", codexAccess: "auto" }, { runtime: "codex", codexAccess: null }), "auto", "the running session's choice still holds");
+  assert.equal(startCodexAccess({ runtime: "codex", codexAccess: "auto" }, { runtime: "codex", codexAccess: "inherit" }), "inherit");
+  assert.equal(startCodexAccess({ runtime: "claude" }, { runtime: "claude", codexAccess: "auto" }), null, "only Codex reads it");
 });
 
 test("task #113: the proc endpoint passes the registered launch's codexAccess, never the caller's word", async () => {
@@ -1009,4 +1038,537 @@ test.skipIf(!posix)("the owner's snapshot: name, state, times, exit and memory o
   assert.ok(safeParseProcJobsSnapshot({ protocolVersion: 1, reportedAt: new Date().toISOString(), jobs: m.snapshotJobs() }).success);
   // An exited job carries no memory reading.
   assert.equal("rssBytes" in procJobToSnapshot({ ...job, state: "exited" }, 1), false);
+});
+
+// #proj-raft-computer:#166: restart policies. RED proofs (reverse-verified by
+// reading): drop the `stopping` check in afterExit and the stop test restarts
+// a stopped job; write the caller's env unfiltered and the spec test finds the
+// token; drop the spec-exists check and the stop --jobs test restarts.
+
+type Scheduled = { delayMs: number; run: () => void; cancelled: boolean };
+
+/** Restarts run when the test says (`fire`), with the delay the manager asked for recorded. */
+function restartClock() {
+  const scheduled: Scheduled[] = [];
+  return {
+    scheduled,
+    scheduleRestart: (run: () => void, delayMs: number) => {
+      const entry: Scheduled = { delayMs, run, cancelled: false };
+      scheduled.push(entry);
+      return () => { entry.cancelled = true; };
+    },
+    /** Run the newest pending restart. */
+    fire() {
+      const entry = [...scheduled].reverse().find((candidate) => !candidate.cancelled);
+      assert.ok(entry, "a restart is scheduled");
+      entry.cancelled = true;
+      entry.run();
+    },
+    pending: () => scheduled.filter((entry) => !entry.cancelled).length,
+  };
+}
+
+const RESTART_ENV = { SLOCK_AGENT_ID: AGENT, SLOCK_SERVER_URL: "https://raft.example", SLOCK_HOME: "/tmp/raft-home-now" };
+
+async function startWithPolicy(m: ProcJobManager, argv: string[], name: string, restart: ProcRestartPolicy, extraEnv: Record<string, string> = {}): Promise<ProcJobRecord> {
+  const result = await m.start(AGENT, { name, argv, cwd: tmpdir(), env: { ...env(), ...extraEnv }, stableEntryDir: null, runtime: "claude", launchId: null, restart });
+  assert.ok(result.ok, JSON.stringify(result));
+  strays.push(result.job.pid);
+  return result.job;
+}
+
+async function listed(m: ProcJobManager, name: string): Promise<ProcJobRecord | undefined> {
+  return (await m.list(AGENT)).find((job) => job.name === name);
+}
+
+test.skipIf(!posix)("on-failure:2: a failing job is started again twice with a doubling wait, then gives up with one notice; its spec goes and its credential may go", async () => {
+  const machineDir = tempDir();
+  const clock = restartClock();
+  const gaveUp: ProcJobRecord[] = [];
+  const exited: string[] = [];
+  const traces: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }),
+    onRestartGaveUp: (job) => gaveUp.push({ ...job }),
+    onJobExited: (agentId) => exited.push(agentId),
+    trace: (name, attrs) => traces.push({ name, attrs }),
+  });
+  await startWithPolicy(m, ["sh", "-c", "exit 3", "secret-arg-marker"], "bot", { mode: "on-failure", maxRetries: 2 });
+  const spec = procJobSpecPath(machineDir, AGENT, "bot");
+  await waitFor(() => clock.pending() === 1);
+  assert.equal(m.hasRunningJobs(AGENT), true, "a job about to start again still counts (#154 keeps its credential)");
+  assert.deepEqual(exited, []);
+  assert.equal((await listed(m, "bot"))?.state, "exited");
+  assert.ok((await listed(m, "bot"))?.restartAtMs);
+  assert.equal(existsSync(spec), true);
+  assert.equal(statSync(spec).mode & 0o777, 0o600);
+
+  clock.fire();
+  await waitFor(() => clock.pending() === 1 && clock.scheduled.length === 2);
+  assert.equal((await listed(m, "bot"))?.restartCount, 1);
+  assert.equal((await listed(m, "bot"))?.lastExitCode, 3);
+  clock.fire();
+  await waitFor(() => gaveUp.length === 1);
+  assert.deepEqual(clock.scheduled.map((entry) => entry.delayMs), [1_000, 2_000]);
+  assert.equal(clock.pending(), 0);
+  const last = await listed(m, "bot");
+  assert.equal(last?.restartCount, 2);
+  assert.equal(last?.restartGaveUp, true);
+  assert.equal(last?.exitCode, 3);
+  assert.equal(last?.restartAtMs, undefined);
+  assert.equal(gaveUp[0]?.name, "bot");
+  assert.equal(existsSync(spec), false, "the spec goes when the job ends for good");
+  assert.equal(m.hasRunningJobs(AGENT), false);
+  assert.deepEqual(exited, [AGENT], "onJobExited once, when it ends for good");
+  const wire = procJobToWire(last!);
+  assert.equal(wire.restart, "on-failure:2");
+  assert.equal(wire.restartGaveUp, true);
+  // Neither the ledger nor a trace ever carries the command's arguments.
+  assert.equal(readFileSync(path.join(machineDir, PROC_JOB_LEDGER_FILE), "utf8").includes("secret-arg-marker"), false);
+  assert.equal(JSON.stringify(traces).includes("secret-arg-marker"), false);
+  assert.ok(traces.some((trace) => trace.name === "daemon.proc.restart_gave_up"));
+});
+
+test.skipIf(!posix)("on-failure: an exit with code 0 ends it for good; always: starts it again after any exit", async () => {
+  const machineDir = tempDir();
+  const clock = restartClock();
+  const m = await manager({ machineDir, scheduleRestart: clock.scheduleRestart, restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }) });
+  await startWithPolicy(m, ["sh", "-c", "exit 0"], "clean", { mode: "on-failure", maxRetries: null });
+  await waitFor(() => !existsSync(procJobSpecPath(machineDir, AGENT, "clean")));
+  assert.equal(clock.pending(), 0);
+  assert.equal((await listed(m, "clean"))?.exitCode, 0);
+
+  await startWithPolicy(m, ["sh", "-c", "exit 0"], "loop", { mode: "always" });
+  await waitFor(() => clock.pending() === 1);
+  clock.fire();
+  await waitFor(() => clock.scheduled.length === 2 && clock.pending() === 1);
+  assert.equal((await listed(m, "loop"))?.restartCount, 1);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "loop")), true);
+});
+
+test.skipIf(!posix)("a stop is never restarted: raft proc stop of a running job, a stop while a restart is due, and the agent's stop/delete/move", async () => {
+  const machineDir = tempDir();
+  const clock = restartClock();
+  const m = await manager({ machineDir, scheduleRestart: clock.scheduleRestart, restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }) });
+  const web = await startWithPolicy(m, ["sleep", "60"], "web", { mode: "always" });
+  const stopped = await m.stop(AGENT, "web");
+  assert.ok(stopped.ok && stopped.outcome === "exited");
+  await waitFor(() => !pidAlive(web.pid));
+  assert.equal(clock.pending(), 0);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "web")), false);
+
+  await startWithPolicy(m, ["sh", "-c", "exit 1"], "flaky", { mode: "always" });
+  await waitFor(() => clock.pending() === 1);
+  const cancelled = await m.stop(AGENT, "flaky");
+  assert.ok(cancelled.ok && cancelled.outcome === "already_exited");
+  assert.equal(clock.pending(), 0, "the due restart is called off");
+  assert.equal((await listed(m, "flaky"))?.restartAtMs, undefined);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "flaky")), false);
+
+  const kept = await startWithPolicy(m, ["sleep", "60"], "kept", { mode: "always" });
+  await startWithPolicy(m, ["sh", "-c", "exit 1"], "due", { mode: "always" });
+  await waitFor(() => clock.pending() === 1);
+  // A stale spec of the agent's (an earlier daemon's) goes too.
+  writeFileSync(procJobSpecPath(machineDir, AGENT, "stale"), "{}");
+  assert.equal(await m.stopAllForAgent(AGENT, "agent_deleted"), 1);
+  await waitFor(() => !pidAlive(kept.pid));
+  assert.equal(clock.pending(), 0);
+  for (const name of ["kept", "due", "stale"]) assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, name)), false, name);
+  assert.equal(m.hasRunningJobs(AGENT), false);
+});
+
+test.skipIf(!posix)("a memory_limit stop counts as a failure: started again, with no memory notice per restart", async () => {
+  let used = new Map<number, number>();
+  const noticed: string[] = [];
+  const clock = restartClock();
+  const m = await manager({
+    machineDir: tempDir(),
+    memoryMaxBytes: () => GB,
+    memoryUsage: async (pgids) => new Map(pgids.filter((pgid) => used.has(pgid)).map((pgid) => [pgid, used.get(pgid)!])),
+    onMemoryLimit: (job) => noticed.push(job.name),
+    scheduleRestart: clock.scheduleRestart,
+    restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }),
+  });
+  const big = await startWithPolicy(m, ["sleep", "60"], "big", { mode: "on-failure", maxRetries: 3 });
+  used = new Map([[big.pgid, 2 * GB]]);
+  await m.sampleMemory();
+  await m.sampleMemory();
+  await waitFor(() => !groupAlive(big.pgid));
+  assert.equal(clock.pending(), 1);
+  assert.deepEqual(noticed, []);
+  clock.fire();
+  await waitFor(() => (m as unknown as { jobs: Map<string, ProcJobRecord> }).jobs.get(`${AGENT}\u0000big`)?.state === "running");
+  const again = await listed(m, "big");
+  assert.equal(again?.restartCount, 1);
+  strays.push(again!.pid);
+});
+
+test.skipIf(!posix)("the spec keeps only what the caller added (0600): never Raft's variables, the launch's provider credentials or the agent's configured env vars; a restart gets their current values", async () => {
+  const machineDir = tempDir();
+  const out = path.join(tempDir(), "env.txt");
+  const clock = restartClock();
+  // What the daemon set on the agent's launch: a provider key and a configured variable (agentLaunchEnvLayer.ts).
+  let layer: Record<string, string> = { ANTHROPIC_API_KEY: "sk-ant-then", AGENT_CFG_REGION: "eu-then", PATH: "/launch/dir:/usr/bin", FORCE_COLOR: "0" };
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    launchEnvLayer: () => layer,
+    // As core.ts composes it: the agent's latest launch layer (without PATH), then Raft's identity.
+    restartEnvironment: () => ({
+      env: { ANTHROPIC_API_KEY: layer.ANTHROPIC_API_KEY!, AGENT_CFG_REGION: layer.AGENT_CFG_REGION!, ...RESTART_ENV, SLOCK_AGENT_ID: "agent-now" },
+      stableEntryDir: "/tmp/cli-transport/agent-now/current",
+      runtime: "claude",
+    }),
+  });
+  await startWithPolicy(m, ["sh", "-c", `env > ${out}; exit 1`], "envy", { mode: "on-failure", maxRetries: 1 }, {
+    SLOCK_AGENT_PROXY_TOKEN: "tok-secret",
+    SLOCK_AGENT_TOKEN: "sk_agent_raw",
+    SLOCK_AGENT_ID: "agent-then",
+    RAFT_CURRENT_RUNTIME: "claude",
+    SLOCK_CURRENT_SERVER_ID: "server-1",
+    ANTHROPIC_API_KEY: "sk-ant-then",
+    AGENT_CFG_REGION: "eu-then",
+    OPENAI_API_KEY: "sk-openai-host",
+    MY_OWN_SETTING: "user-exported",
+  });
+  await waitFor(() => clock.pending() === 1);
+  const specFile = procJobSpecPath(machineDir, AGENT, "envy");
+  assert.equal(statSync(specFile).mode & 0o777, 0o600);
+  const specText = readFileSync(specFile, "utf8");
+  for (const leaked of ["tok-secret", "sk_agent_raw", "agent-then", "server-1", "SLOCK_", "RAFT_", "sk-ant-then", "eu-then", "AGENT_CFG_REGION", "sk-openai-host", "FORCE_COLOR"]) {
+    assert.equal(specText.includes(leaked), false, leaked);
+  }
+  const spec = readProcJobSpec(specFile, AGENT, "envy");
+  assert.equal(spec?.env.MY_OWN_SETTING, "user-exported");
+  assert.ok(spec?.env.PATH, "PATH is the caller's own (without the CLI transport directories)");
+  assert.equal(spec?.restart, "on-failure:1");
+  // The provider rotated its key and the owner changed the config before the restart.
+  layer = { ...layer, ANTHROPIC_API_KEY: "sk-ant-now", AGENT_CFG_REGION: "us-now" };
+  rmSync(out, { force: true });
+  clock.fire();
+  await waitFor(() => existsSync(out) && readFileSync(out, "utf8").includes("SLOCK_AGENT_ID="));
+  const seen = readFileSync(out, "utf8");
+  assert.match(seen, /^SLOCK_AGENT_ID=agent-now$/m);
+  assert.match(seen, /^SLOCK_CLI_TRANSPORT_DIR=\/tmp\/cli-transport\/agent-now\/current$/m);
+  assert.match(seen, /^ANTHROPIC_API_KEY=sk-ant-now$/m);
+  assert.match(seen, /^AGENT_CFG_REGION=us-now$/m);
+  assert.match(seen, /^MY_OWN_SETTING=user-exported$/m);
+  for (const stale of ["tok-secret", "sk_agent_raw", "sk-ant-then", "eu-then"]) assert.equal(seen.includes(stale), false, stale);
+});
+
+test.skipIf(!posix)("a --restart start is refused when the daemon doesn't know what it set on the agent's launch", async () => {
+  const machineDir = tempDir();
+  const m = await manager({ machineDir, launchEnvLayer: () => null });
+  const result = await m.start(AGENT, { name: "w", argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "claude", launchId: null, restart: { mode: "always" } });
+  assert.equal(result.ok ? null : result.code, "proc_restart_unavailable");
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "w")), false);
+  const plain = await m.start(AGENT, { name: "p", argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "claude", launchId: null });
+  assert.ok(plain.ok, "without --restart nothing changes");
+  strays.push(plain.job.pid);
+});
+
+test.skipIf(!posix)("daemon restart: an adopted job keeps its policy; a job gone meanwhile is started again; one whose spec raft-computer stop --jobs removed is not", async () => {
+  const machineDir = tempDir();
+  const first = await manager({ machineDir, restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }) });
+  const alive = await startWithPolicy(first, ["sleep", "60"], "alive", { mode: "always" });
+  const died = await startWithPolicy(first, ["sleep", "60"], "died", { mode: "always" });
+  const ended = await startWithPolicy(first, ["sleep", "60"], "ended", { mode: "always" });
+  await first.close();
+  // The service went down with two of them (Linux without user systemd); stop --jobs ended the third.
+  process.kill(-died.pid, "SIGKILL");
+  process.kill(-ended.pid, "SIGKILL");
+  rmSync(procJobSpecPath(machineDir, AGENT, "ended"));
+  await waitFor(() => !pidAlive(died.pid) && !pidAlive(ended.pid));
+
+  const clock = restartClock();
+  const second = await manager({ machineDir, scheduleRestart: clock.scheduleRestart, restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }) });
+  assert.equal((await listed(second, "alive"))?.adopted, true);
+  assert.equal((await listed(second, "alive"))?.restart, "always");
+  assert.equal(clock.pending(), 1, "only the job whose spec is still there");
+  assert.equal((await listed(second, "ended"))?.restartAtMs, undefined);
+  clock.fire();
+  await waitFor(() => (second as unknown as { jobs: Map<string, ProcJobRecord> }).jobs.get(`${AGENT}\u0000died`)?.state === "running");
+  const restarted = await listed(second, "died");
+  strays.push(restarted!.pid, alive.pid);
+  assert.equal(restarted?.restartCount, 1);
+  assert.equal(await second.stopAllForAgent(AGENT, "owner_stop"), 2);
+});
+
+/** The manager's record of the agent's job `name` (synchronous, for `waitFor`). */
+function record(m: ProcJobManager, name: string): ProcJobRecord | undefined {
+  return (m as unknown as { jobs: Map<string, ProcJobRecord> }).jobs.get(`${AGENT}\u0000${name}`);
+}
+
+// #166 follow-up (Tenny 1077a79b): after a daemon restart and before the
+// agent's next launch the daemon knows no launch layer; a due restart then
+// waits instead of running without the agent's configured variables. RED
+// proof (by reading): drop the launch-layer check in restart() and the job
+// starts with no AGENT_CFG_REGION at the first fire, `out` exists early.
+test.skipIf(!posix)("no launch layer: a due restart waits (spec kept, no attempt used, one notice), then the agent's next launch starts it at once with the current values", async () => {
+  const machineDir = tempDir();
+  const out = path.join(tempDir(), "env.txt");
+  const clock = restartClock();
+  let layer: Record<string, string> | null = { AGENT_CFG_REGION: "eu-then" };
+  const waiting: ProcJobRecord[] = [];
+  const traces: string[] = [];
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    launchEnvLayer: () => layer,
+    // As core.ts composes it: the agent's latest launch layer, then Raft's identity.
+    restartEnvironment: () => ({ env: { ...(layer ?? {}), ...RESTART_ENV }, stableEntryDir: null, runtime: "claude" }),
+    onRestartWaiting: (job) => waiting.push({ ...job }),
+    trace: (name) => traces.push(name),
+  });
+  await startWithPolicy(m, ["sh", "-c", `env > ${out}; exit 1`], "feed", { mode: "on-failure", maxRetries: 1 });
+  await waitFor(() => clock.pending() === 1);
+  // The daemon restarted before the agent's next launch: no layer known.
+  layer = null;
+  rmSync(out, { force: true });
+  clock.fire();
+  await waitFor(() => waiting.length === 1);
+  const pending = record(m, "feed");
+  assert.equal(pending?.state, "exited");
+  assert.equal(pending?.restartWaiting, true);
+  assert.equal(pending?.restartCount ?? 0, 0, "waiting uses up no attempt");
+  assert.notEqual(pending?.restartAtMs, undefined);
+  assert.equal(pending?.restartGaveUp, undefined);
+  assert.equal(procJobToWire(pending!).restartWaiting, true, "raft proc list shows it waiting");
+  assert.equal(parseProcJobLedger(readFileSync(path.join(machineDir, PROC_JOB_LEDGER_FILE), "utf8")).find((job) => job.name === "feed")?.restartWaiting, true);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "feed")), true, "the spec stays");
+  assert.equal(existsSync(out), false, "not started without the layer");
+  assert.equal(clock.pending(), 0, "no timer: the launch starts it");
+  assert.equal(m.hasRunningJobs(AGENT), true, "still the agent's (#154 keeps its credential)");
+  assert.ok(traces.includes("daemon.proc.restart_waiting"));
+  assert.equal(waiting[0]?.name, "feed");
+
+  // Another agent's launch changes nothing; a launch whose layer is still unknown keeps it waiting, with no second notice.
+  m.agentLaunched("another-agent");
+  m.agentLaunched(AGENT);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(record(m, "feed")?.restartWaiting, true);
+  assert.equal(waiting.length, 1, "one notice per job");
+  assert.equal(existsSync(out), false);
+
+  // The agent's next launch records its layer, with values changed meanwhile.
+  layer = { AGENT_CFG_REGION: "us-now" };
+  m.agentLaunched(AGENT);
+  await waitFor(() => existsSync(out) && readFileSync(out, "utf8").includes("SLOCK_AGENT_ID="));
+  assert.match(readFileSync(out, "utf8"), /^AGENT_CFG_REGION=us-now$/m);
+  // It counts as the one attempt on-failure:1 allows: exiting 1 again gives up.
+  await waitFor(() => record(m, "feed")?.restartGaveUp === true);
+  assert.equal(record(m, "feed")?.restartCount, 1);
+  assert.equal(record(m, "feed")?.restartWaiting, undefined);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "feed")), false);
+});
+
+test.skipIf(!posix)("no launch layer: a stop while the restart waits ends it for good (spec removed), and the next launch starts nothing", async () => {
+  const machineDir = tempDir();
+  const out = path.join(tempDir(), "ran.txt");
+  const clock = restartClock();
+  let layer: Record<string, string> | null = {};
+  const waiting: string[] = [];
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    launchEnvLayer: () => layer,
+    restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }),
+    onRestartWaiting: (job) => waiting.push(job.name),
+  });
+  await startWithPolicy(m, ["sh", "-c", `echo run >> ${out}; exit 1`], "feed", { mode: "always" });
+  await startWithPolicy(m, ["sh", "-c", "exit 1"], "other", { mode: "always" });
+  await waitFor(() => clock.pending() === 2);
+  layer = null;
+  clock.fire();
+  clock.fire();
+  await waitFor(() => waiting.length === 2);
+  const stopped = await m.stop(AGENT, "feed");
+  assert.ok(stopped.ok && stopped.outcome === "already_exited");
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "feed")), false);
+  assert.equal(record(m, "feed")?.restartAtMs, undefined);
+  assert.equal(record(m, "feed")?.restartWaiting, undefined);
+  // The agent's stop/delete/move ends the other one the same way.
+  assert.equal(await m.stopAllForAgent(AGENT, "agent_deleted"), 0);
+  assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, "other")), false);
+  assert.equal(record(m, "other")?.restartWaiting, undefined);
+  assert.equal(m.hasRunningJobs(AGENT), false);
+
+  layer = {};
+  m.agentLaunched(AGENT);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(readFileSync(out, "utf8"), "run\n", "never started again");
+  assert.equal(record(m, "feed")?.state, "exited");
+  assert.equal(clock.pending(), 0);
+});
+
+test.skipIf(!posix)("a job about to start again keeps its name and its place: a start of that name is refused", async () => {
+  const clock = restartClock();
+  const m = await manager({ machineDir: tempDir(), scheduleRestart: clock.scheduleRestart, maxJobsPerAgent: 1, restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }) });
+  await startWithPolicy(m, ["sh", "-c", "exit 1"], "w", { mode: "always" });
+  await waitFor(() => clock.pending() === 1);
+  const same = await m.start(AGENT, { name: "w", argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "claude", launchId: null });
+  assert.equal(same.ok ? null : same.code, "proc_name_taken");
+  const other = await m.start(AGENT, { name: "x", argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime: "claude", launchId: null });
+  assert.equal(other.ok ? null : other.code, "proc_limit");
+});
+
+test("the spec's environment drops every SLOCK_* / RAFT_* variable, the launch layer (PATH excepted), provider credentials by name, and the CLI transport directories on PATH", () => {
+  assert.deepEqual(procJobSpecEnvironment(
+    { PATH: "/usr/bin", CFG_VAR: "x", CLAUDE_CODE_OAUTH_TOKEN: "t", OPENCODE_CONFIG_CONTENT: "{}", KEEP: "1" },
+    "linux",
+    { CFG_VAR: "x", PATH: "/launch:/usr/bin" },
+  ), { PATH: "/usr/bin", KEEP: "1" });
+  const kept = procJobSpecEnvironment({
+    PATH: "/home/a/.raft/cli-transport/agent-1/launch-x:/usr/bin:/home/a/.raft/cli-transport/agent-1/current",
+    SLOCK_CLI_TRANSPORT_DIR: "/home/a/.raft/cli-transport/agent-1/launch-x",
+    SLOCK_AGENT_PROXY_TOKEN_FILE: "/x/token",
+    SLOCK_AGENT_ID: "agent-1",
+    SLOCK_SERVER_URL: "https://raft.example",
+    RAFT_CURRENT_RUNTIME: "claude",
+    RAFT_CURRENT_COMPUTER_ID: "m1",
+    HOME: "/home/a",
+    OPENAI_API_KEY: "user-own",
+    MY_TOOL_TOKEN: "user-own",
+  }, "linux");
+  assert.deepEqual(kept, { PATH: "/usr/bin", HOME: "/home/a", MY_TOOL_TOKEN: "user-own" }, "OPENAI_API_KEY is a provider credential: never saved");
+});
+
+test("the spec's environment drops the calling runtime's own session variables by exact name or brand prefix, and keeps what the agent exported itself", () => {
+  // As measured in a Claude Code 2.1.332 session (#166 staging e2e and the PR's env diff).
+  const claudeSession = {
+    AI_AGENT: "claude-code_2-1-332_agent",
+    CLAUDECODE: "1",
+    CLAUDE_PID: "2070001",
+    CLAUDE_EFFORT: "medium",
+    CLAUDE_CODE_SESSION_ID: "9a000cb7-0000-0000-0000-000000000000",
+    CLAUDE_CODE_SESSION_ATTENDED: "0",
+    CLAUDE_CODE_CHILD_SESSION: "1",
+    CLAUDE_CODE_CHILD_NOTES_DIR: "/tmp/claude-1000/x/notes",
+    CLAUDE_CODE_MESSAGING_SOCKET: "/tmp/cc-socks/2070001.sock",
+    CLAUDE_CODE_MESSAGING_TOKEN: "msg-token-secret",
+    CLAUDE_CODE_EXECPATH: "/home/a/.local/share/claude/versions/2.1.332",
+    CLAUDE_CODE_ENTRYPOINT: "sdk-cli",
+    CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1",
+    PWD: "/home/a/work",
+    SHLVL: "2",
+    _: "/usr/bin/env",
+  };
+  const agentOwn = { PATH: "/usr/bin", HOME: "/home/a", MY_API_URL: "https://api.example/v1", MY_TOOL_TOKEN: "agent-set", GIT_EDITOR: "true", LANG: "C.UTF-8" };
+  assert.deepEqual(procJobSpecEnvironment({ ...agentOwn, ...claudeSession }, "linux", {}, [], "claude"), agentOwn);
+  // Codex (via OAR and `codex exec`, 0.172.0) and Antigravity (1.5.19, via OAR): their own lists.
+  assert.deepEqual(procJobSpecEnvironment({
+    ...agentOwn, CODEX_THREAD_ID: "t", CODEX_SESSION_ID: "t", CODEX_TOOL_CALL_ID: "exec-1", CODEX_CI: "1", CODEX_VERSION: "0.172.0", CODEX_MANAGED_BY_NPM: "1",
+    CODEX_MANAGED_PACKAGE_ROOT: "/usr/lib/node_modules/@openai/codex", CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS: "1", CODEX_SANDBOX_NETWORK_DISABLED: "1",
+  }, "linux", {}, [], "codex"), agentOwn);
+  assert.deepEqual(procJobSpecEnvironment({
+    ...agentOwn, ANTIGRAVITY_CONVERSATION_ID: "c", ANTIGRAVITY_TRAJECTORY_ID: "t", ANTIGRAVITY_CSRF_TOKEN: "csrf", ANTIGRAVITY_LS_ADDRESS: "localhost:1", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+  }, "linux", {}, [], "antigravity"), agentOwn);
+  // Cursor (@cursor/sdk) and pi (OAR-hosted), from source.
+  assert.deepEqual(procJobSpecEnvironment({
+    ...agentOwn, CURSOR_AGENT: "1", CURSOR_CONVERSATION_ID: "c", CURSOR_REQUEST_ID: "r", CURSOR_ASKPASS_SECRET: "askpass-secret", __CURSOR_SANDBOX_OWNED_ENV: "TMPDIR", __CURSOR_SANDBOX_TEMP_RESTORE: "builtin export TMPDIR=/tmp", OAR_CURSOR_CHILD_0123456789abcdef0123456789abcdef: "1",
+  }, "linux", {}, [], "cursor"), agentOwn);
+  assert.deepEqual(procJobSpecEnvironment({ ...agentOwn, PI_SESSION_ID: "s", PI_SESSION_FILE: "/x.jsonl", PI_MODEL: "m" }, "linux", {}, [], "pi"), agentOwn);
+  // OpenCode 2.4.2 (`opencode run` and `oar run opencode`), measured; its loopback NO_PROXY is kept.
+  assert.deepEqual(procJobSpecEnvironment({
+    ...agentOwn, AGENT: "1", AI_AGENT: "opencode", OPENCODE: "1", OPENCODE_CLIENT: "acp", OPENCODE_SESSION_ID: "ses_x", OPENCODE_TERMINAL: "1", NO_PROXY: "127.0.0.1,localhost,::1",
+  }, "linux", {}, [], "opencode"), { ...agentOwn, NO_PROXY: "127.0.0.1,localhost,::1" });
+  // OpenCode 1.x (1.14.30-1.19.6), measured.
+  assert.deepEqual(procJobSpecEnvironment({
+    ...agentOwn, AGENT: "1", OPENCODE: "1", OPENCODE_PID: "4242", OPENCODE_PROCESS_ROLE: "main", OPENCODE_RUN_ID: "run_x", npm_config_user_agent: "npm/undefined node/v24.3.0 linux x64 workspaces/false",
+  }, "linux", {}, [], "opencode"), agentOwn);
+  // A spec from before the runtime was saved (or an unknown one): every runtime's list.
+  assert.deepEqual(procJobSpecEnvironment({ ...agentOwn, ...claudeSession, CODEX_THREAD_ID: "t", ANTIGRAVITY_AGENT: "1" }, "linux", {}, [], null), agentOwn);
+  // Only exact names and the listed prefixes: no generic token pattern.
+  assert.deepEqual(procJobSpecEnvironment({ ...agentOwn, CLAUDE_CODE_USE_BEDROCK: "1", CODEX_HOME_BACKUP: "/x" }, "linux", {}, [], "codex"), { ...agentOwn, CLAUDE_CODE_USE_BEDROCK: "1", CODEX_HOME_BACKUP: "/x" });
+  // Every list is for a runtime that can start jobs (no misspelt runtime id).
+  // The CLI help (proc/start.ts) and manual/agent-knowledge/proc.md name these: change them together.
+  assert.deepEqual([...PROC_RESTART_RUNTIMES].sort(), ["antigravity", "builtin", "claude", "codex", "cursor", "kimi-sdk", "opencode", "pi", "pi-sdk"]);
+  for (const runtime of Object.keys(PROC_RUNTIME_SESSION_ENV)) assert.ok(Object.prototype.hasOwnProperty.call(RUNTIME_FULL_ACCESS, runtime), runtime);
+});
+
+test("the measuring script's check: a runtime-added name is covered by its list (name or prefix), kept on purpose, or reported", () => {
+  // What `pnpm measure:runtime-session-env` compares (packages/daemon/scripts/measure-runtime-session-env.ts).
+  assert.deepEqual(checkRuntimeSessionEnv("claude", ["CLAUDE_PID", "PWD", "TERM", "CLAUDE_CODE_NEW_THING", "CLAUDE_PID"]), {
+    covered: ["CLAUDE_PID", "PWD"],
+    kept: ["TERM"],
+    uncovered: ["CLAUDE_CODE_NEW_THING"],
+  });
+  assert.deepEqual(checkRuntimeSessionEnv("antigravity", ["ANTIGRAVITY_NEW_ID"]).covered, ["ANTIGRAVITY_NEW_ID"]);
+  // Another runtime's list doesn't count; a runtime with no list covers only shell bookkeeping.
+  assert.deepEqual(checkRuntimeSessionEnv("codex", ["CLAUDE_PID"]).uncovered, ["CLAUDE_PID"]);
+  assert.deepEqual(checkRuntimeSessionEnv("grok", ["GROK_SESSION_ID", "SHLVL"]), { covered: ["SHLVL"], kept: [], uncovered: ["GROK_SESSION_ID"] });
+});
+
+test.skipIf(!posix)("a spec written before session variables were left out restarts without them, and is rewritten without them", async () => {
+  const machineDir = tempDir();
+  const out = path.join(tempDir(), "env.txt");
+  const clock = restartClock();
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }),
+  });
+  await startWithPolicy(m, ["sh", "-c", `env > ${out}; exit 1`], "old", { mode: "always" }, { MY_API_URL: "https://api.example/v1" });
+  await waitFor(() => clock.pending() === 1);
+  // As an earlier daemon wrote it: the Claude session's variables in the spec.
+  const specFile = procJobSpecPath(machineDir, AGENT, "old");
+  const written = JSON.parse(readFileSync(specFile, "utf8")) as { env: Record<string, string> };
+  written.env = { ...written.env, CLAUDE_CODE_MESSAGING_TOKEN: "msg-token-old", CLAUDE_CODE_SESSION_ID: "session-old", CLAUDE_PID: "4242" };
+  writeFileSync(specFile, JSON.stringify(written), { mode: 0o600 });
+  rmSync(out, { force: true });
+  clock.fire();
+  await waitFor(() => existsSync(out) && readFileSync(out, "utf8").includes("MY_API_URL="));
+  const seen = readFileSync(out, "utf8");
+  assert.match(seen, /^MY_API_URL=https:\/\/api\.example\/v1$/m);
+  for (const stale of ["CLAUDE_CODE_MESSAGING_TOKEN", "msg-token-old", "session-old", "CLAUDE_PID="]) assert.equal(seen.includes(stale), false, stale);
+  const specText = readFileSync(specFile, "utf8");
+  for (const stale of ["CLAUDE_CODE_MESSAGING_TOKEN", "msg-token-old", "session-old", "CLAUDE_PID"]) assert.equal(specText.includes(stale), false, stale);
+  assert.equal(statSync(specFile).mode & 0o777, 0o600);
+  assert.equal(readProcJobSpec(specFile, AGENT, "old")?.env.MY_API_URL, "https://api.example/v1");
+});
+
+test.skipIf(!posix)("--restart fails closed for a runtime whose session variables aren't known (grok); a spec from one is not run again", async () => {
+  const machineDir = tempDir();
+  const clock = restartClock();
+  const m = await manager({
+    machineDir,
+    scheduleRestart: clock.scheduleRestart,
+    restartEnvironment: () => ({ env: RESTART_ENV, stableEntryDir: null, runtime: "claude" }),
+  });
+  for (const runtime of ["grok"]) {
+    assert.ok(runtimeRunsWithFullAccess(runtime), `${runtime} can start jobs`);
+    const refused = await m.start(AGENT, { name: `r-${runtime}`, argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime, launchId: null, restart: { mode: "always" } });
+    assert.equal(refused.ok ? null : refused.code, "proc_restart_unavailable", runtime);
+    assert.match(refused.ok ? "" : refused.message, new RegExp(`your runtime \\(${runtime}\\).*without --restart.*claude`));
+    assert.equal(existsSync(procJobSpecPath(machineDir, AGENT, `r-${runtime}`)), false, runtime);
+    const plain = await m.start(AGENT, { name: `p-${runtime}`, argv: ["sleep", "1"], cwd: tmpdir(), env: env(), stableEntryDir: null, runtime, launchId: null });
+    assert.ok(plain.ok, `${runtime} without --restart: unchanged`);
+    strays.push(plain.job.pid);
+  }
+  // A spec an older daemon wrote for a grok agent: the due restart ends the job for good instead.
+  await startWithPolicy(m, ["sh", "-c", "exit 1"], "old-grok", { mode: "always" });
+  await waitFor(() => clock.pending() === 1);
+  const specFile = procJobSpecPath(machineDir, AGENT, "old-grok");
+  writeFileSync(specFile, JSON.stringify({ ...JSON.parse(readFileSync(specFile, "utf8")), runtime: "grok" }), { mode: 0o600 });
+  clock.fire();
+  await waitFor(() => !existsSync(specFile));
+  const job = await listed(m, "old-grok");
+  assert.equal(job?.state, "exited");
+  assert.equal(job?.restartCount ?? 0, 0, "never started again");
+  assert.equal(clock.pending(), 0);
+  assert.equal(job?.restartWaiting ?? false, false, "not waiting for a session either");
+});
+
+test("the proc endpoint: --restart is parsed (a bad one is refused), and every answer lists proc@2", async () => {
+  const m = await manager({ machineDir: tempDir() });
+  const bad = await handleProcRequest(m, {
+    agentId: AGENT, stableEntryPath: null, launchId: null, runtime: "claude", method: "POST", pathname: "/internal/agent-api/proc/start", query: new URLSearchParams(),
+    body: Buffer.from(JSON.stringify({ argv: ["true"], cwd: tmpdir(), env: {}, restart: "sometimes" })),
+  });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.code, "proc_invalid_restart");
+  assert.deepEqual(bad.body.capabilities, ["proc@1", "proc@2"]);
+  assert.equal(bad.body.capability, PROC_CAPABILITY);
 });

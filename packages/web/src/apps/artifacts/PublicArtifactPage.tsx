@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft, FileX, LogIn, X } from "lucide-react";
@@ -24,16 +24,15 @@ import { hasHostBack, hostHeadHeight, hostMenuItems, isChromeless, isHostShell }
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { useArtifactPageDocumentTitle } from "../../utils/browserDocumentTitle";
 import { hostHeadStyle, isCompactHostHead } from "./artifactHostToolbar";
-import { publicArtifactFileReader, publicArtifactFrame, publicArtifactLinks, publicArtifactMeta, publicArtifactView } from "./apiArtifactSource";
+import { publicArtifactFileReader, publicArtifactFrame, publicArtifactLinks, publicArtifactMeta, publicArtifactView } from "./publicArtifactApi";
 import { isArtifactDrawnKind } from "./artifactDrawnKind";
-import { PublicArtifactDrawn } from "./PublicArtifactDrawn";
 import ArtifactFrame from "./ArtifactFrame";
 import { useArtifactFindBodyShortcut, useArtifactFindKeyDown } from "./artifactFind";
 import { ArtifactFindBar, ArtifactFindProvider } from "./ArtifactFindBar";
-import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactSource";
+import { ArtifactFileReaderContext, useKeyedLoadWithError } from "./artifactLoadHelpers";
 import ArtifactLinkLoading, { ArtifactHostBack } from "./ArtifactLinkLoading";
 import { artifactLinkWaitStarted } from "./artifactLinkWait";
-import { ArtifactSplashScope } from "./ArtifactLoadingSplash";
+import { ArtifactLoadingArea, ArtifactSplashScope } from "./ArtifactLoadingSplash";
 import PublicArtifactAiActions from "./PublicArtifactAiActions";
 import { PublicArtifactSendPreview } from "./PublicArtifactSendPreview";
 import { artifactLinkSendNoteKey, artifactShareHost } from "./artifactShareHost";
@@ -44,8 +43,12 @@ import { artifactPermalinkTarget, artifactUrl } from "./artifactLinks";
 import { artifactAbuseHref } from "./artifactAbuseReport";
 import { artifactReaderScopeIn } from "./artifactReaderScope";
 import { takeViewerFrame } from "./artifactViewerFrame";
-import { ArtifactVersionBadge } from "./ArtifactMessageCard";
+import { ArtifactVersionBadge } from "./ArtifactVersionBadge";
 import { CONTROL_END_PULL } from "../../components/ui/headEdges";
+
+const LazyPublicArtifactDrawn = lazy(() =>
+  import("./PublicArtifactDrawn").then((module) => ({ default: module.PublicArtifactDrawn })),
+);
 
 export { ARTIFACT_ABUSE_EMAIL } from "./artifactAbuseReport";
 
@@ -112,6 +115,8 @@ export interface PublicArtifactPageProps {
    * first attempt; Retry (after a failure, which then can't happen) asks.
    */
   known?: ArtifactPublicView;
+  /** Optional callback fired once the public Artifact view settles (ready or failed), for boot telemetry. */
+  onSettled?: () => void;
 }
 
 type PageState =
@@ -221,7 +226,7 @@ function PublicArtifactFindPanel({ title, children }: { title: string; children:
   );
 }
 
-export default function PublicArtifactPage({ id, version, reader, onUnavailable, known }: PublicArtifactPageProps) {
+export default function PublicArtifactPage({ id, version, reader, onUnavailable, known, onSettled }: PublicArtifactPageProps) {
   const { formatMessage, locale } = useIntl();
   const target = artifactPermalinkTarget(id, version);
   const targetId = target?.id ?? null;
@@ -264,23 +269,36 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
   // The host's callback, whatever its identity: the address and the attempt alone decide when to ask.
   const onUnavailableRef = useRef(onUnavailable);
   onUnavailableRef.current = onUnavailable;
+  const onSettledRef = useRef(onSettled);
+  useLayoutEffect(() => {
+    onSettledRef.current = onSettled;
+  });
   const seeded = known !== undefined && attempt === 0 && targetId !== null && known.id === targetId ? known : null;
   useEffect(() => {
     if (targetId === null) {
       onUnavailableRef.current();
       return;
     }
-    if (seeded) return;
+    if (seeded) {
+      onSettledRef.current?.();
+      return;
+    }
     let cancelled = false;
     publicArtifactView(targetId).then(
       (view) => {
-        if (!cancelled) setState({ key, page: { status: "ready", view } });
+        if (!cancelled) {
+          setState({ key, page: { status: "ready", view } });
+          onSettledRef.current?.();
+        }
       },
       (error: unknown) => {
         if (cancelled) return;
         // refusal-ok: the public route's one neutral 404 for every reason it can't be shown.
         if ((error as { status?: unknown } | null)?.status === 404) onUnavailableRef.current();
-        else setState({ key, page: { status: "failed" } });
+        else {
+          setState({ key, page: { status: "failed" } });
+          onSettledRef.current?.();
+        }
       },
     );
     return () => { cancelled = true; };
@@ -470,14 +488,16 @@ export default function PublicArtifactPage({ id, version, reader, onUnavailable,
             </ArtifactSplashScope>
           ) : isArtifactDrawnKind(view.kind) ? (
             // Text, a csv, an image: Raft draws it here from the public file route (gap 1 of the feature matrix).
-            <PublicArtifactDrawn id={targetId} version={view.version.number} kind={view.kind} title={view.title} fallback={noPreview} />
+            <Suspense fallback={<ArtifactLoadingArea kind={view.kind} testId="public-artifact-drawn-loading" />}>
+              <LazyPublicArtifactDrawn id={targetId} version={view.version.number} kind={view.kind} title={view.title} fallback={noPreview} />
+            </Suspense>
           ) : noPreview}
         </div>
       </PublicArtifactPanel>
       {LinkSendDialog && sendOpen ? (
         <LinkSendDialog
           link={url}
-          preview={<PublicArtifactSendPreview title={view.title} version={view.version.number} link={url} />}
+          preview={<PublicArtifactSendPreview title={view.title} kind={view.kind} link={url} />}
           onClose={closeSend}
         />
       ) : null}

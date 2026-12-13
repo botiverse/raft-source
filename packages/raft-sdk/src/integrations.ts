@@ -13,6 +13,7 @@
 
 import { foldAgentOneLineText, quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentMessageText";
 import type { AgentApiClient } from "@botiverse/raft-shared/src/agentApiClient";
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentText/index";
 import type { AgentApiResponseByRoute } from "@botiverse/raft-shared/src/agentApiContract";
 import {
   appErrorNote,
@@ -472,7 +473,7 @@ export function createRaftIntegrations(deps: RaftIntegrationsDeps) {
                 state: "approval_required",
                 data: { status: "approval_required", service: service.id, action: action.name, approval },
                 next: null,
-                text: `${serviceName} needs a person to approve this agent's access before ${action.name} can run.${approval?.target ? ` The approval card is in ${approval.target}.` : ""} Ask them to approve it, then call the action again.`,
+                text: `${serviceName} needs a person to approve this agent's access before ${action.name} can run.${approval?.target ? ` The approval card is in ${raftOneLineValue(approval.target)}.` : ""} Ask them to approve it, then call the action again.`,
               };
             }
             if (login.kind === "installation") {

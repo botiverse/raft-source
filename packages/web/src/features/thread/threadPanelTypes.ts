@@ -34,6 +34,13 @@ export interface ThreadPanelProps {
   edge?: "attached" | "inset";
   onClose?: () => void;
   inWindow?: ThreadWindowChrome;
+  /**
+   * The thread is a workspace tab's (#proj-workspace:#487): the panel holds its own thread (`threadIdentity`, its
+   * conversation resolved here as an object window's, never the side thread's slot), Escape doesn't close it, and its
+   * head is today's without the title, Expand, Close and the column's moves (the tab says what it is; the shell has
+   * Maximize and Close). `onClose` closes the tab (a pop-out into its own window).
+   */
+  inTab?: boolean;
   threadIdentity?: {
     /** Null for a sub-conversation without a parent message: a task's own
      *  conversation (task v2), identified by `parentTaskId` instead. */
@@ -66,6 +73,9 @@ export interface ThreadPanelProps {
   /** A host that draws its own header (the task dialog) gets the panel's
    *  "search in this conversation" command here, for its More menu. */
   searchCommandRef?: MutableRefObject<(() => void) | null>;
+  /** A host that draws its own header (the task dialog) gets the panel's
+   *  "scroll to where the conversation starts" command here, for its pull-down's Back to the top. */
+  startCommandRef?: MutableRefObject<(() => void) | null>;
   /** A host that draws Back outside the panel's head (task v2's covering
    *  column, whose tabs head has it) gets the panel's Back here. */
   backCommandRef?: MutableRefObject<(() => void) | null>;

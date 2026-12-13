@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 
 import { createAgentApiClient, type AgentApiClient } from "../agentApiClient";
-import { formatAgentActionCardPosted, formatQuestionCardExpiry, prepareActionCard, withdrawQuestionCard } from "./index";
+import { questionCardFormContinuationAsk } from "../agentText/continuations";
+import { formatAgentActionCardPosted, formatQuestionCardExpiry, prepareActionCard, questionCardFormAskReasons, withdrawQuestionCard } from "./index";
 
 type Call = { method: string; path: string; body: unknown };
 
@@ -32,7 +33,7 @@ function prepared(action: Record<string, unknown>): AgentApiClient {
 }
 
 test("question cards: prepare says when the card is answered in a form rather than with a tap, and why", async () => {
-  const head = `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`;
+  const head = `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you, and an answer after that still reaches you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`;
   const tail = "The card is fine as posted; next time, keep within those limits so they can answer with one tap.\n";
   // 17 CJK characters are 34 columns: over 32. 16 fit.
   const long = "这是一个超过十六个汉字长度的选项文字";
@@ -73,7 +74,7 @@ test("question cards: prepare names whom it asks and when it expires, as the Ser
   assert.equal(outcome.ok && outcome.state, "prepared");
   assert.equal(
     outcome.ok && outcome.text,
-    `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you, and an answer after that still reaches you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
   // Waiting for answers, not for a click that commits.
   assert.deepEqual(outcome.ok && outcome.next, {
@@ -88,7 +89,7 @@ test("question cards: prepare names whom it asks and when it expires, as the Ser
   const anyone = await prepareActionCard(prepared({ ...STORED, to: "anyone", addressee: { kind: "anyone" } }), { target: "#ops", action: { ...QUESTION, to: "anyone" } } as never, { hints: "tool" });
   assert.equal(
     anyone.ok && anyone.text,
-    `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking anyone.\nWhen someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: actions_withdraw({ messageId: "1a2b3c4d" })\n`,
+    `Question card posted to #ops as message ${ID} (short 1a2b3c4d), asking anyone.\nWhen someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you, and an answer after that still reaches you.\nIf you no longer need the answers, withdraw it with: actions_withdraw({ messageId: "1a2b3c4d" })\n`,
   );
 
   // In a thread the reply lands in that thread; a Server that stored no expiry or addressee: the `to` sent, and no date.
@@ -108,11 +109,14 @@ test("question cards: prepare names whom it asks and when it expires, as the Ser
   );
   assert.equal(inTask.ok && inTask.next?.command, 'raft task read "#ops:#7" --around 1a2b3c4d');
   assert.match(String(inTask.ok && inTask.next?.why), /a reply in this task conversation/);
-  assert.equal(formatAgentActionCardPosted("dm:@alice:#3", ID, { type: "channel:create" }).split("\n").at(-2), "It can't be withdrawn: if you no longer need it, say so in this task conversation so nobody acts on it.");
+  assert.equal(formatAgentActionCardPosted("dm:@alice:#3", ID, { type: "channel:create" }).split("\n").at(-3), "When it runs or fails, or expires unused after 30 days, a reply in this task conversation @mentions you; you do not need to poll.");
+  // A type outside the plain list keeps its words.
+  assert.equal(formatAgentActionCardPosted("dm:@alice:#3", ID, { type: "plan:upgrade" }).includes("withdraw"), false);
+  assert.equal(formatAgentActionCardPosted("dm:@alice:#3", ID, { type: "integration:approve_agent_login" }).split("\n").at(-2), "It can't be withdrawn: if you no longer need it, say so in this task conversation so nobody acts on it.");
 
   // The formatter is the CLI's text too; other card types keep their words.
   assert.equal(formatAgentActionCardPosted("#ops", ID, { type: "question:ask", question: { asked: { kind: "user", handle: "tenny" }, expiresAt: STORED.expiresAt } }), outcome.ok ? outcome.text : null);
-  assert.equal(formatAgentActionCardPosted("#ops", ID, { type: "channel:create" }), `Action card posted to #ops as message ${ID} (short 1a2b3c4d).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`);
+  assert.equal(formatAgentActionCardPosted("#ops", ID, { type: "channel:create" }), `Action card posted to #ops as message ${ID} (short 1a2b3c4d).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nWhile nobody has acted on it, you can withdraw it with: raft action withdraw --message 1a2b3c4d\n`);
   // Posted in a thread, the reply lands there; a type the 30-day rule leaves alone names no expiry.
   assert.equal(formatAgentActionCardPosted("#ops:aaaabbbb", ID, { type: "seats:add" }), [
     `Action card posted to #ops:aaaabbbb as message ${ID} (short 1a2b3c4d).`,
@@ -203,12 +207,32 @@ test("question cards: answered first — the answers in the text and in next.arg
   assert.equal(!expired.ok && expired.error.nextAction, "Nothing to withdraw. If you still need an answer, prepare a new question card with actions_prepare.");
 });
 
+test("plain cards: withdraw answers with the action card receipt; closed first is a no naming who closed it; pressed first says it ran", async () => {
+  const plain = { kind: "action-card", state: "withdrawn", action: { type: "channel:create", name: "launch-room", visibility: "public" } };
+  const outcome = await withdrawQuestionCard(client(() => Response.json({ messageId: ID, metadata: plain })), { messageId: "1a2b3c4d" });
+  assert.equal(outcome.ok && outcome.text, `Action card withdrawn: message ${ID} (short 1a2b3c4d). Nobody can press it now, and nothing ran. No reply is posted for a withdrawal; this is your receipt.\n`);
+  const again = await withdrawQuestionCard(client(() => Response.json({ messageId: ID, metadata: plain, alreadyWithdrawn: true })), { messageId: ID });
+  assert.equal(again.ok && again.text, `Action card already withdrawn: message ${ID} (short 1a2b3c4d); nothing changed. Nobody can press it.\n`);
+
+  const closedMetadata = { ...plain, state: "closed", closedAt: "2026-10-30T09:12:00.000Z", closedBy: { userId: TENNY.userId, handle: "tenny" } };
+  const closed = await withdrawQuestionCard(client(() => Response.json({ error: "A person closed this card before it could be withdrawn", errorCode: "CARD_CLOSED", metadata: closedMetadata }, { status: 409 })), { messageId: "1a2b3c4d" }, { hints: "tool" });
+  assert.ok(!closed.ok);
+  if (!closed.ok) {
+    assert.equal(closed.error.serverCode, "CARD_CLOSED");
+    assert.equal(closed.error.message, "The action card (message 1a2b3c4d) was closed by @tenny before it could be withdrawn: that is a no, and nothing ran or was withdrawn.");
+    assert.equal(closed.error.nextAction, "Treat it as a no for this request: nothing ran. Don't prepare the same card again unless they ask for it.");
+  }
+  const ran = await withdrawQuestionCard(client(() => Response.json({ error: "A person already pressed this card and it ran, so it can't be withdrawn", errorCode: "ALREADY_EXECUTED", metadata: { ...plain, state: "executed" } }, { status: 409 })), { messageId: "1a2b3c4d" });
+  assert.equal(!ran.ok && ran.error.serverCode, "ALREADY_EXECUTED");
+  assert.equal(!ran.ok && ran.error.message, "A person already pressed this card and it ran, so it can't be withdrawn");
+});
+
 test("question cards: another agent's card, no such card, a prefix of two — the Server's sentence; a tool-mode step names no CLI command", async () => {
   const refusal = (status: number, errorCode: string, error: string, suggestedNextAction?: string) =>
     client(() => Response.json({ error, errorCode, ...(suggestedNextAction ? { suggestedNextAction } : {}) }, { status }));
   const notRequester = await withdrawQuestionCard(refusal(403, "NOT_REQUESTER", "Only the agent that posted this card can withdraw it"), { messageId: "1a2b3c4d" });
   assert.equal(!notRequester.ok && notRequester.error.message, "Only the agent that posted this card can withdraw it");
-  assert.equal(!notRequester.ok && notRequester.error.nextAction, "Check the message id: you can withdraw only a question or request card you posted, by the id raft action prepare printed for it.");
+  assert.equal(!notRequester.ok && notRequester.error.nextAction, "Check the message id: you can withdraw only a card you posted yourself, by the id raft action prepare printed for it.");
 
   const step = "Pass the card's message id, or its first 8 characters, as raft action prepare printed them.";
   const cli = await withdrawQuestionCard(refusal(404, "NOT_FOUND", "No question card with that message id", step), { messageId: "ffffffff" });
@@ -247,4 +271,31 @@ test("question cards: the two prepare limits read apart — per conversation (an
   const noWait = await prepareActionCard(refused(429, { error: "Slow down.", errorCode: "QUESTION_RATE_LIMITED", retryAfterSeconds: 0 }), { target: "#ops", action: QUESTION } as never);
   assert.ok(!noWait.ok);
   assert.deepEqual([noWait.error.message, noWait.error.retryable, noWait.error.retryAfterSeconds], ["Slow down.", false, undefined]);
+});
+
+test("question cards: before posting, a card that would go to the form for a reason the agent can avoid is asked about; chosen as it is, the receipt gives no advice", async () => {
+  const choice = (id: string, label = "Tue 10:00") => ({ id, kind: "single", text: "Which?", options: [{ value: "a", label }, { value: "b", label: "Wed 15:00" }] });
+  const four = { ...QUESTION, questions: [choice("a"), choice("b"), choice("c"), choice("d")] };
+  const wide = { ...QUESTION, questions: [choice("a", "x".repeat(33))] };
+  assert.equal(questionCardFormAskReasons(four), "it has 4 questions (at most 3)");
+  assert.equal(questionCardFormAskReasons(wide), `option "${"x".repeat(33)}" is 33 characters wide (at most 32; a Chinese, Japanese or Korean character or an emoji counts two)`);
+  // Answered on the card; the form by the agent's own choice; a card that can't be read; another type: no question.
+  assert.equal(questionCardFormAskReasons(QUESTION), null);
+  assert.equal(questionCardFormAskReasons({ ...QUESTION, pages: [["window"]] }), null);
+  assert.equal(questionCardFormAskReasons({ ...QUESTION, questions: [choice("a"), { id: "why", kind: "text", text: "Why?" }] }), null);
+  assert.equal(questionCardFormAskReasons({ ...QUESTION, questions: [choice("Bad-id"), choice("b"), choice("c"), choice("d")] }), null);
+  assert.equal(questionCardFormAskReasons({ type: "channel:create", name: "demo", visibility: "public" }), null);
+  assert.equal(questionCardFormAskReasons("not a card"), null);
+
+  assert.deepEqual(questionCardFormContinuationAsk("it has 4 questions (at most 3)"), {
+    question: "Not posted yet: this card would be answered in a form behind an Answer button, not with one tap, because it has 4 questions (at most 3).",
+    options: { a: "Don't post it (shorten it, or ask where the person is already working on this)", c: "Post it as it is" },
+  });
+
+  const line = "They answer it in a form behind its Answer button, not with one tap on the card, because it has 4 questions (at most 3). ";
+  const stored = { ...STORED, questions: four.questions };
+  const asked = await prepareActionCard(prepared(stored), { target: "#ops", action: four } as never, { askedFirst: true });
+  assert.ok(asked.ok && asked.text.endsWith(`${line}The card is fine as posted.\n`), asked.text);
+  const notAsked = await prepareActionCard(prepared(stored), { target: "#ops", action: four } as never);
+  assert.ok(notAsked.ok && notAsked.text.endsWith(`${line}The card is fine as posted; next time, keep within those limits so they can answer with one tap.\n`), notAsked.text);
 });

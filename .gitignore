@@ -47,7 +47,8 @@ scripts/app-name-ratchet-baseline.txt.mutating
 coverage/
 # The official raft-computer-installer binaries (+ its LICENSE/NOTICE) Raft
 # Desktop ships, fetched and sha256-verified at build time by
-# apps/desktop/scripts/fetch-computer-installer.mjs from the pin in
+# apps/desktop/scripts/fetch-computer-installer.ts from the pin in
 # apps/desktop/build/computer-installer.json (which is committed).
 apps/desktop/build/computer-installer/
 apps/desktop/build/update-swap/
+apps/desktop/build/update-swap-mac/

@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { isInTransaction } from "../db/ambientTransaction";
+import { isHistoryReplicaRequest, isInTransaction } from "../db/ambientTransaction";
 import { asc, eq, inArray, isNull, ne, sql, and, or } from "drizzle-orm";
 import { answerFlagFromDeployment, deploymentAnswerOf } from "./deploymentAnsweredFlags";
+import { humanUserLimit } from "../edition";
+import { resolveHoltLiveDictationConfig } from "./holtLiveDictationClient";
+import { isVoiceLiveConfigured } from "./voiceLive/config";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import {
   featureFlagConfigVersions,
@@ -22,20 +25,32 @@ import {
   AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY as SHARED_AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY as SHARED_APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY as SHARED_CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
+  FAILED_TURN_NOTICE_FEATURE_FLAG_KEY as SHARED_FAILED_TURN_NOTICE_FEATURE_FLAG_KEY,
+  QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY as SHARED_QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY,
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY as SHARED_WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
   DATA_EXPORT_FEATURE_FLAG_KEY as SHARED_DATA_EXPORT_FEATURE_FLAG_KEY,
   MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY as SHARED_MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
+  MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY as SHARED_MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY,
   PUBLIC_SERVER_FEATURE_FLAG_KEY as SHARED_PUBLIC_SERVER_FEATURE_FLAG_KEY,
   PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY as SHARED_PUSH_DELIVERY_TRACE_SAMPLE_FLAG_KEY,
   SERVER_LABS_UI_FEATURE_FLAG_KEY as SHARED_SERVER_LABS_UI_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
+  VOICE_DICTATION_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
+  VOICE_DICTATION_INTERNAL_FLAG_KEY,
+  VOICE_DICTATION_OPUS_FLAG_KEY,
+  VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   MEMBER_SERVERS_LAB_FEATURE_FLAG_KEYS,
   TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY,
+  clientGateError,
   clientRuleShapeError,
   currentDate,
+  describeEffectiveDefault,
   featureFlagDefaultPolicyFromEnv,
   findClientRuleBypassConflicts,
   type FeatureFlagDefaultPolicy,
   type FeatureFlagClientFacts,
+  type FeatureFlagClientGate,
   type FeatureFlagClientRuleBypassConflict,
   type FeatureFlagRuleForConflictCheck,
   type FeatureFlagRuleShapeInput,
@@ -47,6 +62,8 @@ import {
   evaluatePreAuthFeatureFlagRow,
   type FeatureFlagRuleRowInput,
 } from "@botiverse/raft-shared/feature-flag-evaluation";
+import { cachedServerFlagAnswers, flagDefinitionsGeneration, forgetFlagsAfterLocalWrite } from "./featureFlagReadCache";
+import { addTraceEvent } from "../tracing/semanticTrace";
 
 /**
  * Task v2 is the only task implementation; nothing on the Server reads
@@ -56,6 +73,31 @@ import {
  * Registered here so every process that evaluates flags answers it.
  */
 answerFlagFromDeployment(TASK_V2_CONVERSATIONS_FEATURE_FLAG_KEY, () => true);
+
+/**
+ * Built-in voice dictation flags auto-enabled ONLY on `source-available` self-hosted
+ * deployments when `SONIOX_API_KEY` is configured and no external `holt-live` dictation
+ * credentials exist (and only when no explicit DB flag row overrides them).
+ * Never applies on `cloud` (`humanUserLimit() === null`), where Feature Flag Admin
+ * remains the sole authority.
+ */
+/** Client-evaluated voice dictation flags returned via `GET /api/client-config` on self-hosted `source-available`. */
+export const SELF_HOSTED_AUTO_VOICE_DICTATION_CLIENT_FLAGS: readonly string[] = [
+  VOICE_DICTATION_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_OPUS_FLAG_KEY,
+  VOICE_DICTATION_HTTP_FALLBACK_FLAG_KEY,
+  VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY,
+];
+
+const SELF_HOSTED_AUTO_VOICE_DICTATION_FLAGS: ReadonlySet<string> = new Set([
+  VOICE_DICTATION_INTERNAL_FLAG_KEY,
+  ...SELF_HOSTED_AUTO_VOICE_DICTATION_CLIENT_FLAGS,
+]);
+
+export function isSelfHostedVoiceDictationAutoEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return humanUserLimit() !== null && isVoiceLiveConfigured(env) && !resolveHoltLiveDictationConfig(env);
+}
 
 export const FEATURE_FLAG_CONFIG_SCOPE_GLOBAL = "global";
 /** Task #4 (#proj-apps): see APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY in packages/shared. */
@@ -163,6 +205,23 @@ export const DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY = "dm_reply_placement_prompt";
 export const SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY = "search_joint_conversation_walk_v0";
 
 /**
+ * Message search's executed text-match count gate (#raft-architecture:#73).
+ * Server-scoped (the searched server), default off, not seeded; a missing flag
+ * or a failed read is off. Off (record-only): a relevance search whose planner
+ * estimate is within its cap still counts the matches it would rank (capped
+ * at MESSAGE_SEARCH_RELEVANCE_TEXT_MATCH_COUNT_CAP + 1, own 2 s deadline) and
+ * records the verdict and whether it would have fallen back on the trace, but
+ * ranks exactly as before, under the 28 s search deadline. That adds one
+ * capped count to every ranked all-terms text search (typically 10-200 ms, at
+ * most 2 s). On (enforce): over the cap, or past the count's deadline on a
+ * first page, the search answers newest first, marked relevanceFallback; and
+ * EVERY search on that server (any sort, with or without text) gets the
+ * SEARCH_DEADLINE_GATED_MS (18 s) deadline instead of 28 s. Kept off under
+ * staging's default-on (on restricts).
+ */
+export const SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY = "search_text_match_count_gate_v0";
+
+/**
  * RFC 072 §7 passive AX ("peripheral vision": command-guidance holds and
  * context-scoped thread evidence). Server-scoped, default OFF: evaluated at
  * each agent start and sent to the daemon as `AgentConfig.passiveAx`; a
@@ -182,44 +241,6 @@ export const PASSIVE_AX_FEATURE_FLAG_KEY = "passive_ax";
  * moving an agent are not gated by it.
  */
 export const CODEX_ACCESS_FEATURE_FLAG_KEY = "codex_access_v0";
-
-/**
- * Channel-to-joint conversion's online move (step 3 of the online move
- * redesign). Server-scoped (the source channel's server), not seeded; its
- * stored default is on in production since 11-24 (FFA config 703, #wg-rbac:#100),
- * and staging's default-on turns it on too (no longer an exception). On: a
- * conversion start prepares the canonical channel, every thread and task
- * conversation and the task numbering in its own bounded
- * transaction and leaves the job in phase `online_move` with no fence, so
- * the channel keeps taking writes (new root messages are stored in the
- * canonical channel). Off, or a failed read: today's fenced conversion. Read
- * once per start, before the conversion lock.
- */
-export const CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY = "channel_conversion_online_move_v1";
-
-/**
- * An external invite's connection of a private channel rides the online move
- * (channel_conversion_online_move_v1) instead of the fenced conversion.
- * Server-scoped (the host server: the channel's), not seeded; stored default
- * on in production since 11-24 (FFA config 703), and on under staging's
- * default-on (no longer an exception). A connect moves online only with both
- * this and channel_conversion_online_move_v1 on for the host; either off, or a failed
- * read: today's fenced conversion. Read once per reservation, before its
- * transaction (isExternalConnectOnlineMoveEnabled). A retry of a restored
- * failed conversion is fenced whatever it says.
- */
-export const EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY = "external_connect_online_move_v1";
-
-/**
- * The online move's gated switch (#wg-rbac:#114 PR c): a short transaction
- * sets a writer gate, verify transactions recheck the move in chunks, and the
- * switch itself does a fixed amount of work whatever the thread count.
- * Server-scoped, not seeded; stored default on in production since 11-25
- * 05:29Z (every replica runs the gate), and on under staging's default-on (no
- * longer an exception). Off, or a failed read: today's switch, in one
- * transaction. Read once per switch attempt, before its transactions.
- */
-export const CHANNEL_CONVERSION_ONLINE_GATED_SWITCH_FEATURE_FLAG_KEY = "channel_conversion_online_gated_switch_v1";
 
 /**
  * Native compaction at a turn end past a size threshold (#proj-runtime:#54
@@ -249,6 +270,36 @@ export const TURN_END_COMPACTION_FEATURE_FLAG_KEY = "turn_end_compaction";
 export const SILENT_TURN_END_FEATURE_FLAG_KEY = "silent_turn_end";
 
 /**
+ * Single automatic daemon-side re-wake after a zero-progress transient failed
+ * turn (#triage:#744). Server-scoped, default OFF: evaluated at each agent
+ * start and sent as `AgentConfig.transientFailureAutoRewake` (also answered by
+ * `server:features`, no restart on change). With it on, both daemon hosts
+ * schedule at most one automatic re-wake with backoff when a live session's
+ * turn fails with zero text output and zero tool calls due to a strictly
+ * transient provider error (network, stream, 5xx, timeout, transient rate
+ * limit). Off, failed turns wait for the next incoming message.
+ */
+export const TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY = "transient_failure_auto_rewake";
+
+/**
+ * Failed Turn Notice & Retry (#proj-runtime:#139, design artifact v5).
+ * Server-scoped, default OFF: gates `agent:turn_failed` ingest, conversation
+ * notice reads/fan-out, and `POST /api/agents/:agentId/failed-turns/:turnId/retry`.
+ * Evaluated at agent start and sent as `AgentConfig.failedTurnNotice` (also
+ * answered by `server:features`, no restart on change) only to Computers that
+ * advertised `DAEMON_CAPABILITY_FAILED_TURN_NOTICE`.
+ */
+export const FAILED_TURN_NOTICE_FEATURE_FLAG_KEY = SHARED_FAILED_TURN_NOTICE_FEATURE_FLAG_KEY;
+
+/**
+ * Quota Reset Auto-Resume (#proj-runtime:#151, cs76).
+ * Server-scoped, default OFF in prod: evaluated per row's `serverId` in
+ * `agentFailedTurnService` (read path, detail, retry, sweeper, Computer
+ * reconnect). Off: existing `quota_reset_elapsed` expiry behavior.
+ */
+export const QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY = SHARED_QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY;
+
+/**
  * Activity Log entry for a wake recycle (task #triage:#657, RFC 070).
  * Server-scoped, default OFF: evaluated at each agent start and sent as
  * `AgentConfig.wakeRecycleActivityEntry` (also answered by
@@ -273,6 +324,15 @@ export const WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY = "wake_recycle_activi
  * switch.
  */
 export const WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY = "wake_recycle_warm";
+
+/**
+ * Live Raft workbench snapshot on `agent:start` (#proj-runtime:#128 PR 2).
+ * Server-scoped, default OFF: when enabled, `agentOrchestrator` attaches a
+ * bounded, timeout-capped `activeWorkbench` (assigned open tasks, unanswered
+ * action cards, upcoming/overdue reminders within 24h) to `agent:start` for
+ * the recycle screen's `<active-state>` block.
+ */
+export const WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY = "wake_recycle_workbench";
 
 /**
  * Encryption at rest on writes to `agents.runtime_config` and `agents.env_vars`
@@ -320,9 +380,6 @@ export const AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS = {
   // it off until OAR runs Cursor in a per-session child process that takes
   // the launch environment (daemon/src/agentHost/README.md, "Cursor").
   cursor: "agent_runtime_oar_cursor",
-  // #oar-raft:#48, #oar-raft:#64: Pi via OAR subprocess RPC (`projectTrusted: false`),
-  // from a Computer that advertises `runtime-host:oar:pi` (Linux/macOS/Windows, non-SEA, non-Electron).
-  pi: "agent_runtime_oar_pi",
   // #oar-raft:#48, #oar-raft:#64: Claude Code via OAR generic launch path (OAR 0.123+),
   // from a Computer that advertises `runtime-host:oar:claude` (Linux/macOS/Windows).
   // Default off; prod rollout requires explicit approval.
@@ -335,6 +392,24 @@ export const AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS = {
   // No flag for the runtimes that run only on the OAR host (Qwen Code,
   // Qoder, DeepSeek Harness): whether one can be used is what the agent's Computer reports, not
   // a server switch (xxchan, #proj-runtime:a5762001).
+  // #oar-raft:#79: Bottega, OAR-only and experimental, is the exception (stdrc:
+  // "feature flag first"). Being OAR-only with a key here makes it flag-gated
+  // in runtimeAdmissionService.ts: offered for a new agent or a switch only
+  // where this flag is on for the Server (and its Computer reports bottega);
+  // fail closed. Default off, also on staging (`agent_runtime_oar_*` is a
+  // FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS prefix).
+  bottega: "agent_runtime_oar_bottega",
+  // #oar-raft:#102: Meta Muse Code, OAR-only and experimental (Tenny:
+  // "feature flag first", default off until real Meta account E2E passes).
+  // Being OAR-only with a key here makes it flag-gated in
+  // runtimeAdmissionService.ts: fail closed, default off, staging included via
+  // the `agent_runtime_oar_*` FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS prefix.
+  muse: "agent_runtime_oar_muse",
+  // #oar-raft:#105: Devin CLI (`devin acp`), OAR-only and experimental.
+  // Being OAR-only with a key here makes it flag-gated in
+  // runtimeAdmissionService.ts: fail closed, default off, staging included via
+  // the `agent_runtime_oar_*` FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS prefix.
+  devin: "agent_runtime_oar_devin",
 } as const;
 /**
  * #oar-raft:#64: Windows-only server-scoped OAR rollout flag for OpenCode.
@@ -396,23 +471,60 @@ export function featureFlagDefaultPolicyStartupLine(env: NodeJS.ProcessEnv = pro
 }
 
 /**
- * RFC 075 v4 personal assistant. Server-scoped, default OFF: a missing flag or
- * any evaluation failure hides "my assistant", refuses creating one, and keeps
- * every assistant-only read refused. (Replaces RFC 074's never-configured
- * `identity_borrowing`.)
+ * #proj-deploy:#45 kill switch of the shared agent auth cache
+ * (agentCredentialAuthCache.ts). Global: read by evaluateGlobalFeatureFlag
+ * (kill switch, enabled and default_enabled only; rules and the randomization
+ * unit are ignored), default OFF and not seeded: production has no cache until the flag is
+ * created and turned on; staging's FEATURE_FLAGS_DEFAULT_ON turns it on there
+ * first. Off, kill switch or a read error: every agent request reads the
+ * database as before.
  */
-export const PERSONAL_ASSISTANT_FEATURE_FLAG_KEY = "personal_assistant";
+export const AGENT_AUTH_CACHE_FEATURE_FLAG_KEY = "agent_auth_cache";
 
 /**
- * The personal assistant's WeChat bridge (design "微信接入 Ottie" v8,
- * services/wechatBridgeService.ts). User-scoped (evaluated with the person and
- * the server), default OFF, effective only while `personal_assistant` is also
- * on for the server and WECHAT_BRIDGE_CREDENTIAL_ENCRYPTION_KEY is set. Not
- * seeded. While off, /api/servers/:id/assistant/wechat answers
- * `available: false` and refuses a new binding (404). A missing flag or any
- * evaluation failure reads as off.
+ * Instant off-switch for temporary RisingWave shadow reads
+ * (#raft-botiverse-deployment:#411, risingwaveShadow.ts). Global: read by
+ * evaluateGlobalFeatureFlag through the 30 s flag read cache (invalidated at
+ * once on a flag change). Default ON when missing so existing 1% shadow reads
+ * continue without seeding a row; setting kill_switch=true or enabled=false in
+ * Feature Flag Admin stops all shadow reads across every replica without a
+ * deploy. A DB read error fails closed (skips shadow reads).
  */
-export const ASSISTANT_WECHAT_FEATURE_FLAG_KEY = "assistant_wechat_v0";
+export const RISINGWAVE_SHADOW_READ_FEATURE_FLAG_KEY = "risingwave_shadow_read";
+
+/**
+ * The Feishu (飞书) IM bridge (design "飞书 bridge MVP" v5,
+ * #botiverse-raft-IM-bridge:#67). Server-scoped, default OFF, not seeded; in
+ * FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS so staging's default-on does not turn it
+ * on. Production turns it on per plan with the same rules as `slack_bridge_v0`.
+ * Nothing reads it yet: the Feishu routes, workers and settings card that it
+ * gates land in later PRs. A missing flag or any evaluation failure reads as
+ * off.
+ */
+export const FEISHU_BRIDGE_FEATURE_FLAG_KEY = "feishu_bridge_v0";
+
+/**
+ * Feishu bridge F5b (design "飞书 bridge MVP" 5.6; peng and Tenny,
+ * #botiverse-raft-IM-bridge:#73): automatic reconciliation of a Feishu send
+ * whose outcome is unknown, by resending the exact recorded request (same
+ * uuid, target, body and endpoint) within 50 minutes of its first possible
+ * send. Server-scoped, default OFF, not seeded; in
+ * FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS. Turned on only after staging confirms
+ * that Feishu answers a repeated uuid with the original message_id (design
+ * 8.5 item 8). Read again right before each automatic resend; off, an unknown
+ * outcome waits for a person.
+ */
+export const FEISHU_BRIDGE_AUTO_RECONCILE_FEATURE_FLAG_KEY = "feishu_bridge_auto_reconcile_v0";
+
+/**
+ * ② inbound (#botiverse-raft-IM-bridge:#81): a Feishu message's images and files are handed off as Raft
+ * attachments (payload feishu.v2, read by the Feishu inbound attachment worker). Server-scoped, default OFF, not
+ * seeded; in FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS. Code before this release cannot read feishu.v2 and its Slack
+ * attachment worker would take Feishu files, so it is turned on only once every replica runs this release, and
+ * turned off and drained before rolling back (docs/operations/feishu-bridge.md 4.5). Read at each hand-off; off,
+ * files keep their placeholders (feishu.v1). A missing flag or any evaluation failure reads as off.
+ */
+export const FEISHU_BRIDGE_INBOUND_FILES_FEATURE_FLAG_KEY = "feishu_bridge_inbound_files_v0";
 
 /**
  * Reminder app gray rollout. Server-scoped, default OFF. When on, the legacy
@@ -506,6 +618,12 @@ export const SERVER_SSO_FEATURE_FLAG_KEY = "server_sso_v1";
 export const MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY = SHARED_MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY;
 
 /**
+ * The MCP account model (#wg-apps-ux:#61; services/managedMcpAccountModel.ts). Off: the old rule
+ * (connections, default, pins, the vouch) decides every MCP call. On: the account tables do.
+ */
+export const MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY = SHARED_MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY;
+
+/**
  * "Require SSO" reviewed by the platform (RFC 083 §6.2): requiring SSO manages
  * the whole account of everyone on the Server's verified domains, so it is
  * open only to an organization a human at Raft has checked owns those people
@@ -536,16 +654,7 @@ export const RAFTBENCH_OVERVIEW_FEATURE_FLAG_KEY = "raftbench_overview_v0";
 export const RAFTBENCH_TRIAGE_FEATURE_FLAG_KEY = "raftbench_triage_v0";
 /** Host-scoped computed joint-channel source-exit mode (services/jointHumanMembershipAccess.ts). */
 export const JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY = "joint_source_exit_v1";
-/**
- * App step-up with a legacy passkey on the web (services/appStepUpService.ts,
- * docs/contracts/app-web-step-up.md). By person (randomization unit `user`),
- * default OFF, not seeded: a missing flag or any evaluation failure reads as
- * off. While off for a person, POST /api/auth/app-login/step-up/start answers
- * 404 `not_enabled` (the app falls back to "Open on the web") and every other
- * step-up route answers as for an unknown request or code.
- */
-export const APP_WEB_STEP_UP_FEATURE_FLAG_KEY = "app_web_step_up_v1";
-/** Global platform gate requiring legacy 1.14.x mobile OAuth clients to upgrade (services/legacyMobileOAuthUpgrade.ts). */
+/** Global platform gate requiring legacy 1.14.x mobile OAuth clients (not Raft Desktop) to upgrade (services/legacyMobileOAuthUpgrade.ts). */
 export const LEGACY_MOBILE_OAUTH_UPGRADE_REQUIRED_FEATURE_FLAG_KEY = "legacy_mobile_oauth_upgrade_required_v0";
 
 const FEATURE_FLAG_LOCK_NAMESPACE = 0x46464c47; // "FFLG"
@@ -599,6 +708,7 @@ export type FeatureFlagReason =
   | "missing_flag"
   | "kill_switch"
   | "flag_disabled"
+  | "client_gate"
   | "missing_user_unit"
   | "missing_server_unit"
   | "user_rule"
@@ -714,6 +824,8 @@ export async function bumpFeatureFlagConfigVersion(
       },
     })
     .returning({ version: featureFlagConfigVersions.version });
+  // Every flag and rule write bumps the version: this replica reads its own change back at once.
+  forgetFlagsAfterLocalWrite();
   return row.version;
 }
 
@@ -722,6 +834,12 @@ export { computeFeatureFlagBucket };
 function asStringArray(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return value.filter((item): item is string => typeof item === "string" && item.length > 0);
+}
+
+/** App-level mirror of the `feature_flags_client_gate_valid` CHECK (shared with the Feature Flag Admin). */
+export function assertClientGateShape(gate: unknown): void {
+  const error = clientGateError(gate);
+  if (error) throw new FeatureFlagRuleValidationError(error);
 }
 
 /** App-level mirror of the `client` CHECK constraints (shared with the Feature Flag Admin). */
@@ -1072,6 +1190,184 @@ async function preloadMatchingAudienceKeysByIdentity(
 }
 
 /**
+ * A server-scoped flag answer through the per-process read cache
+ * (featureFlagReadCache.ts: 30 s, forgotten when the flag changes). Only for
+ * hot reads that may be that stale; a write deciding by a flag reads it
+ * uncached. Errors propagate, as from evaluateFeatureFlag.
+ */
+export async function evaluateServerFlagCached(key: string, serverId: string): Promise<boolean> {
+  const [enabled] = await cachedServerFlagAnswers([serverId], key, async (serverIds) =>
+    (await evaluateFeatureFlags(serverIds.map((id) => ({ key, serverId: id })))).map((answer) => answer.enabled === true));
+  return enabled === true;
+}
+
+interface FeatureFlagDefinitions {
+  flags: Map<string, FeatureFlagRow>;
+  /** Each flag's rules, in evaluation order (priority, created, id). */
+  rulesByKey: Map<string, FeatureFlagRuleRow[]>;
+}
+
+/**
+ * Every evaluation read the flag's row and its rules: two queries per call, from
+ * every caller, and in reconnect waves the most frequent slow pool checkout
+ * after the joint lookup (#proj-deploy:#64). Both tables are small and change
+ * rarely, so a call that reads outside any transaction takes them from one
+ * per-process copy of both tables instead.
+ *
+ * Freshness (Tenny, #proj-deploy:#64 e0465bde):
+ * - a flag or rule write here drops the copy once its transaction commits
+ *   (bumpFeatureFlagConfigVersion, the rollout writer), before the writer's
+ *   await returns, so the writer reads its own change back;
+ * - the change notifier drops it on any other replica's change
+ *   (forgetChangedFlags moves flagDefinitionsGeneration, which nothing else
+ *   moves);
+ * - and it is never older than FLAG_DEFINITIONS_MAX_AGE_MS, since a missed
+ *   notice must not hold a kill switch back for longer.
+ * When a refresh of an aged copy fails, or takes longer than
+ * FLAG_DEFINITIONS_REFRESH_WAIT_MS (a slow primary must not hold every
+ * evaluation for the length of one query), the old copy keeps answering with a
+ * trace event, feature_flags.definitions_stale, and a slow refresh carries on
+ * in the background. A dropped copy is never served again: those callers wait
+ * for the read, and with no copy yet an error is the caller's, as before.
+ * After a failure, refreshes wait FLAG_DEFINITIONS_RETRY_MS so a database
+ * outage is not asked on every call.
+ *
+ * Uncached: an explicit executor (a write deciding by a flag reads it in its
+ * own transaction), an open ambient transaction, the history replica, and
+ * NODE_ENV=test (tests switch flags by writing rows directly; its own test
+ * turns it on: __setFeatureFlagDefinitionsCacheForTests).
+ */
+export const FLAG_DEFINITIONS_MAX_AGE_MS = 10_000;
+const FLAG_DEFINITIONS_RETRY_MS = 1_000;
+export const FLAG_DEFINITIONS_REFRESH_WAIT_MS = 1_000;
+let flagDefinitionsCacheOn = process.env.NODE_ENV !== "test";
+let flagDefinitions: { value: FeatureFlagDefinitions; loadedAt: number; generation: number } | null = null;
+/** One load at a time per generation: a load started before a forget is never joined after it. */
+let flagDefinitionsLoading: { promise: Promise<FeatureFlagDefinitions>; generation: number; startedAt: number } | null = null;
+let flagDefinitionsFailedAt = Number.NEGATIVE_INFINITY;
+/** Tests replace the table read (a slow or failing primary). */
+let loadFlagDefinitions: (executor: DatabaseExecutor) => Promise<FeatureFlagDefinitions> = loadAllFeatureFlagDefinitions;
+
+async function loadAllFeatureFlagDefinitions(executor: DatabaseExecutor): Promise<FeatureFlagDefinitions> {
+  const flagRows = await executor.select().from(featureFlags);
+  const ruleRows = await executor
+    .select()
+    .from(featureFlagRules)
+    .orderBy(asc(featureFlagRules.priority), asc(featureFlagRules.createdAt), asc(featureFlagRules.id));
+  const rulesByKey = new Map<string, FeatureFlagRuleRow[]>();
+  for (const rule of ruleRows) {
+    const list = rulesByKey.get(rule.flagKey) ?? [];
+    list.push(rule);
+    rulesByKey.set(rule.flagKey, list);
+  }
+  return { flags: new Map(flagRows.map((flag) => [flag.key, flag])), rulesByKey };
+}
+
+async function cachedFeatureFlagDefinitions(): Promise<FeatureFlagDefinitions> {
+  const now = Date.now();
+  const generation = flagDefinitionsGeneration();
+  const current = flagDefinitions;
+  const fresh = current !== null
+    && current.generation === generation
+    && now - current.loadedAt < FLAG_DEFINITIONS_MAX_AGE_MS;
+  if (fresh) return current.value;
+  // Invalidated (not just aged): never serve the pre-change copy again.
+  const aged = current !== null && current.generation === generation ? current : null;
+  if (aged && now - flagDefinitionsFailedAt < FLAG_DEFINITIONS_RETRY_MS) return aged.value;
+  let loading = flagDefinitionsLoading?.generation === generation ? flagDefinitionsLoading : null;
+  if (!loading) {
+    const promise = loadFlagDefinitions(getDb()).then((value) => {
+      // A forget during the read: keep the answer for the callers that started before it only.
+      if (flagDefinitionsGeneration() === generation) flagDefinitions = { value, loadedAt: now, generation };
+      return value;
+    });
+    const started = { promise, generation, startedAt: now };
+    flagDefinitionsLoading = started;
+    loading = started;
+    // Settles the load for everyone, also when no caller is still waiting on it (a slow refresh).
+    void promise.then(
+      () => { if (flagDefinitionsLoading === started) flagDefinitionsLoading = null; },
+      () => {
+        if (flagDefinitionsLoading === started) flagDefinitionsLoading = null;
+        if (flagDefinitionsGeneration() === generation) flagDefinitionsFailedAt = Date.now();
+      },
+    );
+  }
+  if (!aged) return loading.promise;
+  const stale = (reason: string): FeatureFlagDefinitions => {
+    addTraceEvent("feature_flags.definitions_stale", { age_ms: Date.now() - aged.loadedAt, error: reason });
+    return aged.value;
+  };
+  const waitMs = loading.startedAt + FLAG_DEFINITIONS_REFRESH_WAIT_MS - now;
+  if (waitMs <= 0) return stale("slow_refresh");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const slow = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), waitMs);
+    timer.unref?.();
+  });
+  try {
+    const value = await Promise.race([loading.promise, slow]);
+    return value ?? stale("slow_refresh");
+  } catch (error) {
+    // A forget during the failed read makes the old copy unusable too.
+    if (flagDefinitionsGeneration() !== generation) throw error;
+    return stale(error instanceof Error ? error.name : "unknown");
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Tests: turn the per-process copy on or off (off under NODE_ENV=test); also forgets it. */
+export function __setFeatureFlagDefinitionsCacheForTests(on: boolean): void {
+  flagDefinitionsCacheOn = on;
+  __resetFeatureFlagDefinitionsCacheForTests();
+}
+
+/** Tests: wrap the table read the copy refreshes from (until the next reset). */
+export function __wrapFeatureFlagDefinitionsLoadForTests(
+  wrap: (load: () => Promise<FeatureFlagDefinitions>) => Promise<FeatureFlagDefinitions>,
+): void {
+  loadFlagDefinitions = (executor) => wrap(() => loadAllFeatureFlagDefinitions(executor));
+}
+
+/** Tests: forget the per-process copy of the flag definitions (and any wrapped read). */
+export function __resetFeatureFlagDefinitionsCacheForTests(): void {
+  loadFlagDefinitions = loadAllFeatureFlagDefinitions;
+  flagDefinitions = null;
+  flagDefinitionsLoading = null;
+  flagDefinitionsFailedAt = Number.NEGATIVE_INFINITY;
+}
+
+async function readFeatureFlagDefinitions(
+  keys: string[],
+  executor: DatabaseExecutor | undefined,
+): Promise<{ flagRows: FeatureFlagRow[]; ruleRows: FeatureFlagRuleRow[] }> {
+  if (executor === undefined && flagDefinitionsCacheOn && !isInTransaction() && !isHistoryReplicaRequest()) {
+    const definitions = await cachedFeatureFlagDefinitions();
+    const flagRows = keys.flatMap((key) => definitions.flags.get(key) ?? []);
+    const ruleRows = flagRows
+      .flatMap((flag) => definitions.rulesByKey.get(flag.key) ?? [])
+      .sort((a, b) => a.priority - b.priority
+        || a.createdAt.getTime() - b.createdAt.getTime()
+        || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return { flagRows, ruleRows };
+  }
+  const db = executor ?? getDb();
+  const flagRows = await db
+    .select()
+    .from(featureFlags)
+    .where(inArray(featureFlags.key, keys));
+  const ruleRows = flagRows.length > 0
+    ? await db
+        .select()
+        .from(featureFlagRules)
+        .where(inArray(featureFlagRules.flagKey, flagRows.map((flag) => flag.key)))
+        .orderBy(asc(featureFlagRules.priority), asc(featureFlagRules.createdAt), asc(featureFlagRules.id))
+    : [];
+  return { flagRows, ruleRows };
+}
+
+/**
  * CONTRACT: one evaluation per input, positionally aligned with `inputs`.
  *
  * Batching here is about LOADING, not about answering. Flag rows, rules and the
@@ -1087,14 +1383,15 @@ async function preloadMatchingAudienceKeysByIdentity(
  */
 export async function evaluateFeatureFlags(
   inputs: EvaluateFeatureFlagInput[],
-  executor: DatabaseExecutor = getDb(),
+  executorArg?: DatabaseExecutor,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<FeatureFlagEvaluation[]> {
+  const executor = executorArg ?? getDb();
   // Keys the deployment answers itself (deploymentAnsweredFlags.ts): never read from Feature Flag Admin.
   const answered = inputs.map((input) => deploymentAnswerOf(input.key));
   if (answered.some((enabled) => enabled !== undefined)) {
     const asked = inputs.filter((_, index) => answered[index] === undefined);
-    const evaluated = asked.length > 0 ? await evaluateFeatureFlags(asked, executor) : [];
+    const evaluated = asked.length > 0 ? await evaluateFeatureFlags(asked, executorArg) : [];
     let next = 0;
     // `default`: a reason clients already know (they decode it), and the nearest: no rule decided.
     return inputs.map((input, index) => {
@@ -1108,18 +1405,8 @@ export async function evaluateFeatureFlags(
   }
   const now = currentDate();
 
-  const flagRows = await executor
-    .select()
-    .from(featureFlags)
-    .where(inArray(featureFlags.key, keys));
+  const { flagRows, ruleRows } = await readFeatureFlagDefinitions(keys, executorArg);
   const flagByKey = new Map(flagRows.map((flag) => [flag.key, flag]));
-  const ruleRows = flagRows.length > 0
-    ? await executor
-        .select()
-        .from(featureFlagRules)
-        .where(inArray(featureFlagRules.flagKey, flagRows.map((flag) => flag.key)))
-        .orderBy(asc(featureFlagRules.priority), asc(featureFlagRules.createdAt), asc(featureFlagRules.id))
-    : [];
   const rulesByKey = new Map<string, FeatureFlagRuleRowInput[]>();
   for (const rule of ruleRows) {
     const list = rulesByKey.get(rule.flagKey) ?? [];
@@ -1169,11 +1456,16 @@ export async function evaluateFeatureFlags(
     now,
   };
   const defaultPolicy = featureFlagDefaultPolicy(env);
+  const selfHostedVoiceDictationAuto = isSelfHostedVoiceDictationAutoEnabled(env);
 
   return inputs.map((input) => {
     const key = input.key;
+    const row = flagByKey.get(key) ?? null;
+    if (!row && selfHostedVoiceDictationAuto && SELF_HOSTED_AUTO_VOICE_DICTATION_FLAGS.has(key)) {
+      return { key, enabled: true, reason: "default" as const };
+    }
     const evaluation = evaluateFlagRow(
-      flagByKey.get(key) ?? null,
+      row,
       rulesByKey.get(key) ?? [],
       input,
       preload,
@@ -1185,11 +1477,56 @@ export async function evaluateFeatureFlags(
 
 export async function evaluateFeatureFlag(
   input: EvaluateFeatureFlagInput,
-  executor: DatabaseExecutor = getDb(),
+  executor?: DatabaseExecutor,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<FeatureFlagEvaluation> {
   const [evaluation] = await evaluateFeatureFlags([input], executor, env);
   return evaluation ?? { key: input.key, enabled: false, reason: "missing_flag" };
+}
+
+/**
+ * The answer of a global flag: one switch for the whole deployment, read with
+ * no server and no user (e.g. agent_auth_cache). `evaluateFeatureFlag({ key })`
+ * cannot answer one: every row has a server or user randomization unit, so
+ * without that id it stops at `missing_server_unit` / `missing_user_unit` and
+ * is off whatever the row says.
+ *
+ * Only the row decides, in this order:
+ * - a key the deployment answers itself (deploymentAnsweredFlags.ts): that answer;
+ * - no row: the missing-flag fallback of evaluateFeatureFlag (off, except
+ *   staging's FEATURE_FLAGS_DEFAULT_ON for a key not in
+ *   FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS);
+ * - `kill_switch`: off (wins over everything below);
+ * - `enabled = false`: off;
+ * - a client gate: off (a global read has no client to pass it);
+ * - otherwise `default_enabled` (the value evaluateFeatureFlag answers when
+ *   no rule matched; staging's default-on flips a stored false as there),
+ *   with `default_variant` when on.
+ * The randomization unit and every rule (user, platform, client, server,
+ * audience, lab, plan, percentage) are ignored: they target someone, and a
+ * global read has no one. To turn a global flag on, set `enabled` and
+ * `default_enabled`; an allow rule does nothing here.
+ */
+export async function evaluateGlobalFeatureFlag(
+  key: string,
+  executor: DatabaseExecutor = getDb(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<FeatureFlagEvaluation> {
+  const answered = deploymentAnswerOf(key);
+  if (answered !== undefined) return { key, enabled: answered, reason: "default" };
+  const defaultPolicy = featureFlagDefaultPolicy(env);
+  const [flag] = await executor.select().from(featureFlags).where(eq(featureFlags.key, key));
+  if (!flag) {
+    if (SELF_HOSTED_AUTO_VOICE_DICTATION_FLAGS.has(key) && isSelfHostedVoiceDictationAutoEnabled(env)) {
+      return { key, enabled: true, reason: "default" };
+    }
+    return { key, enabled: describeEffectiveDefault({ key, defaultEnabled: false }, defaultPolicy).enabled, reason: "missing_flag" };
+  }
+  if (flag.killSwitch) return { key, enabled: false, reason: "kill_switch" };
+  if (!flag.enabled) return { key, enabled: false, reason: "flag_disabled" };
+  if (flag.clientGate != null) return { key, enabled: false, reason: "client_gate" };
+  const enabled = describeEffectiveDefault(flag, defaultPolicy).enabled;
+  return { key, enabled, reason: "default", ...(enabled && flag.defaultVariant ? { variant: flag.defaultVariant } : {}) };
 }
 
 /**
@@ -1263,7 +1600,9 @@ export async function createFeatureFlag(input: {
   defaultEnabled?: boolean;
   defaultVariant?: string | null;
   salt?: string;
+  clientGate?: FeatureFlagClientGate | null;
 }) {
+  if (input.clientGate !== undefined) assertClientGateShape(input.clientGate);
   return withFeatureFlagLock(input.key, async (tx) => {
     const [created] = await tx.insert(featureFlags).values({
       key: input.key,
@@ -1274,6 +1613,7 @@ export async function createFeatureFlag(input: {
       defaultEnabled: input.defaultEnabled ?? false,
       defaultVariant: input.defaultVariant ?? null,
       salt: input.salt ?? randomUUID(),
+      clientGate: input.clientGate ?? null,
     }).returning();
     await bumpFeatureFlagConfigVersion({ updatedBy: "legacy-server-admin" }, tx);
     return created;
@@ -1284,6 +1624,7 @@ export async function updateFeatureFlag(
   key: string,
   patch: Partial<Omit<typeof featureFlags.$inferInsert, "key" | "createdAt">>,
 ) {
+  if (patch.clientGate !== undefined) assertClientGateShape(patch.clientGate);
   return withFeatureFlagLock(key, async (tx) => {
     if (patch.defaultEnabled === true) {
       const rules = await tx.select().from(featureFlagRules).where(eq(featureFlagRules.flagKey, key));

@@ -1,8 +1,8 @@
-// `raft worker list [<object or worker>] [--target <object or worker>]`
+// `raft worker list [<conversation or worker>] [--target <conversation or worker>]`
 // -> GET /internal/agent-api/worker/list
 
 import type { Command } from "commander";
-import { WORKER_LIST_DESCRIPTION, workerHeldLabel, workerHeldObjects } from "@botiverse/raft-shared/src/agentText/workerCli";
+import { WORKER_LIST_DESCRIPTION, WORKER_LIST_OUTPUT_HELP, workerHeldLabel, workerHeldObjects } from "@botiverse/raft-shared/src/agentText/workerCli";
 
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
@@ -14,8 +14,10 @@ export const workerListCommand = defineCommand(
   {
     name: "list",
     description: WORKER_LIST_DESCRIPTION,
-    arguments: ["[object-or-worker]"],
-    options: [{ flags: "--target <object-or-worker>", description: "The same as the argument: an object ('#eng:#7') or a Worker ('w1')" }],
+    arguments: ["[conversation or worker]"],
+    options: [{ flags: "--target <conversation or worker>", description: "The same as the argument: a conversation ('#eng:#7') or a Worker ('w1')" }],
+    // What its `last output` part means (Sage): output is what the daemon saw, not the Worker's own word.
+    helpAfter: `\n${WORKER_LIST_OUTPUT_HELP}\n`,
   },
   async (ctx, positional: string | undefined, opts: { target?: string } = {}) => {
     const filter = whichWorker(positional, opts.target);
@@ -27,7 +29,8 @@ export const workerListCommand = defineCommand(
       object: workerHeldLabel(workerHeldObjects(row)),
       runsOn: row.runtime !== undefined ? { runtime: row.runtime, model: row.model ?? null, effort: row.reasoningEffort ?? null, sameAsYours: row.sameAsYours === true } : null,
     }));
-    writeText(ctx.io, formatWorkerListing(rows, filter ?? null), NL);
+    // Filtered to one Worker: its last steps and the Computer under its line.
+    writeText(ctx.io, formatWorkerListing(rows, filter ?? null, filter ? { computer: listing.computer ?? null } : null), NL);
   },
 );
 

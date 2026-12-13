@@ -6,8 +6,9 @@
 // - another application's link: its scheme, then its target, cut;
 // - the whole address on hover (title); always text, never markup, and only ASCII as WHATWG serializes it;
 // - Raft's sign-in and a pop-up show none: their button opens the tab's own page, not the page-chosen address;
-// - `storage` (the shell makes no page: the site data an earlier account left could not be cleared) says so in its
-//   own words, shows no address, and its button opens the tab's address in the person's browser.
+// - `storage` (the shell makes no page: the site data an earlier account left could not be cleared) says the
+//   built-in browser can't open pages and the two ways on (open it in the browser, the button; or restart Raft),
+//   not the cause; it shows no address, and its button opens the tab's address in the person's browser.
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -95,12 +96,13 @@ test("Raft's sign-in and a pop-up: no page-chosen address, and the button opens 
   }
 });
 
-test("no page because the browser's saved site data could not be cleared: its own words, no address, Open in browser for the tab's address", () => {
+test("no page because the browser's saved site data could not be cleared: what to do, not why, no address, Open in browser for the tab's address", () => {
   const { address, action } = show(PAGE, "storage");
   assert.equal(screen.getByTestId("web-preview-blocked").getAttribute("data-reason"), "storage");
   const words = screen.getByTestId("web-preview-blocked-text").textContent ?? "";
-  assert.match(words, /couldn't be cleared/);
-  assert.match(words, /Restart Raft/);
+  assert.match(words, /can't open pages/);
+  assert.doesNotMatch(words, /site data|couldn't be cleared/);
+  assert.match(words, /Open this page in your browser, or restart Raft/);
   assert.ok(address === null, "no address");
   fireEvent.click(action!);
   assert.deepEqual(opened, [PAGE]);

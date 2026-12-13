@@ -1,10 +1,10 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArtifactIcon } from "@botiverse/ricons";
-import type { ReactNode } from "react";
+import type { ComponentProps, ComponentType, ReactNode } from "react";
 import { useIntl } from "react-intl";
 
-import { lazyDeferred } from "../../boot/appChunkLoading";
+import { prefetchAfterFirstScreen } from "../../boot/appChunkLoading";
 import { DisableFrameHost } from "../../components/layout/frameHost";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { ArtifactFrameHostContext } from "./artifactFrameHostContext";
@@ -13,13 +13,26 @@ import { PHONE_QUERY, usePhoneHistoryEntry } from "./artifactPhoneHistory";
 import { registerArtifactHost, registerArtifactShell, useArtifactViewerStore } from "./artifactViewerStore";
 import type { RevealArtifactHost } from "./artifactViewerStore";
 import { rememberArtifactShownTitle } from "./artifactShownTitle";
+import { loadArtifactFrame, loadArtifactViewerHost, loadedArtifactViewerHost } from "./artifactViewerChunk";
 import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 
 const BASE_SLOT_STATE: ArtifactFrameHostSlotState = { layer: "base", occluded: false };
 const COVER_SLOT_STATE: ArtifactFrameHostSlotState = { layer: "cover", occluded: false };
 
-// The viewer host (including its placeholder and loading splash) loads off the first screen.
-const DeferredArtifactViewer = lazyDeferred(() => import("./ArtifactSideViewerHost").then((mod) => ({ default: mod.DeferredArtifactViewer })));
+// The viewer host, viewer, and frame (with Porthole) all load off the first
+// screen and prefetch in parallel once the first screen is done
+// (artifactViewerChunk.ts), avoiding a 3-hop serial waterfall on cold opens.
+const LazyDeferredArtifactViewer = lazy(loadArtifactViewerHost);
+prefetchAfterFirstScreen(loadArtifactFrame);
+
+function DeferredArtifactViewer(props: ComponentProps<typeof LazyDeferredArtifactViewer>) {
+  // Render straight away when preloaded/prefetched: React.lazy suspends on its
+  // first render even when the chunk is already in memory (~300ms reveal throttle).
+  const HostComponent = (loadedArtifactViewerHost() ?? LazyDeferredArtifactViewer) as ComponentType<
+    ComponentProps<typeof LazyDeferredArtifactViewer>
+  >;
+  return <HostComponent {...props} />;
+}
 
 /**
  * The card's width beside the messages while it is open (Noel, F41): an

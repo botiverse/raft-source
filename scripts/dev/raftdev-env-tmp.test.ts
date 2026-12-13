@@ -2,6 +2,7 @@
 // services (the dir itself: raftdev-cache.ts / raftdev-cache.test.ts).
 // Run: pnpm exec vitest run scripts/dev/raftdev-env-tmp.test.ts
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,6 +10,7 @@ import { test } from "vitest";
 
 import {
   cloudflaredLogPath,
+  devHomeEnvAssign,
   prepareServiceTmpdir,
   runTmuxShellCommand,
   serviceSpawnEnv,
@@ -44,7 +46,50 @@ test("tmux windows get the environment TMPDIR and compile cache exported", () =>
 
 test("without an environment TMPDIR the window command is unchanged", () => {
   const cmd = tmuxShellCommand("run", { NODE_COMPILE_CACHE: undefined, TMPDIR: undefined }, "/bin/zsh");
-  assert.equal(cmd, `bash -lc 'run; status=$?; echo; echo "[raftdev] command exited with status $status"; exec "/bin/zsh" -l'`);
+  assert.equal(cmd, `bash -lc 'for v in $(compgen -e); do case "$v" in RAFT_*|SLOCK_*) [ "$v" = SLOCK_AGENT_ID ] || unset "$v";; esac; done; run; status=$?; echo; echo "[raftdev] command exited with status $status"; exec "/bin/zsh" -l'`);
+});
+
+// A raftdev run from a managed agent shell must not hand the host's Raft home
+// or credentials to the dev processes: the daemon prefers RAFT_HOME over
+// SLOCK_HOME and wrote agent workspaces into the host's real home.
+test.skipIf(process.platform === "win32")("tmux windows drop inherited RAFT_*/SLOCK_* and name the dev home in both", () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "raftdev-env-scrub-"));
+  try {
+    const devHome = path.join(scratch, ".slockdev", "demo", "home");
+    const cmd = tmuxShellCommand(
+      `${devHomeEnvAssign(devHome)} SLOCK_DAEMON_TRACE_UPLOAD_URL=http://localhost:1 env`,
+      { NODE_COMPILE_CACHE: undefined, TMPDIR: undefined },
+      "true",
+    );
+    const r = spawnSync("sh", ["-c", cmd], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        HOME: scratch,
+        RAFT_HOME: "/host/.raft",
+        SLOCK_HOME: "/host/.slock",
+        RAFT_AGENT_TOKEN: "host-token",
+        RAFT_SERVER_URL: "https://api.raft.build",
+        SLOCK_SERVER_URL: "https://api.raft.build",
+        RAFT_AGENT_ID: "host-agent",
+        SLOCK_AGENT_ID: "5e4d3c2b-1a0f-4e9d-8c7b-6a5f4e3d2c1b",
+        SLOCKDEV_HOME: "/keep/slockdev",
+      },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    const child = new Map(r.stdout.split("\n").filter((l) => l.includes("=")).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+    assert.equal(child.get("RAFT_HOME"), devHome);
+    assert.equal(child.get("SLOCK_HOME"), devHome);
+    for (const leaked of ["RAFT_AGENT_TOKEN", "RAFT_SERVER_URL", "SLOCK_SERVER_URL", "RAFT_AGENT_ID"]) {
+      assert.equal(child.has(leaked), false, `${leaked} leaked into the window`);
+    }
+    // What raftdev sets itself, the session's agent id, and SLOCKDEV_* stay.
+    assert.equal(child.get("SLOCK_DAEMON_TRACE_UPLOAD_URL"), "http://localhost:1");
+    assert.equal(child.get("SLOCK_AGENT_ID"), "5e4d3c2b-1a0f-4e9d-8c7b-6a5f4e3d2c1b");
+    assert.equal(child.get("SLOCKDEV_HOME"), "/keep/slockdev");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 test("the cloudflared log goes to the environment dir, else the caller's temp dir", () => {

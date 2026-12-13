@@ -67,22 +67,13 @@ export function isSlackBotFallbackLabel(label: string, providerBotId: string): b
 }
 
 /**
- * The provider whose bridged messages reach Agents as ordinary Raft messages:
- * ordinary content rendering and `mentioned` from the server-minted mention
- * fact. Binding a Slack workspace and pairing channels is the humans'
- * acceptance of that. Every other external provider stays inert.
- */
-export const SLACK_BRIDGE_EXTERNAL_PROVIDER = "slack" as const;
-
-export function isSlackBridgedExternalProvider(provider: string | null | undefined): boolean {
-  return provider === SLACK_BRIDGE_EXTERNAL_PROVIDER;
-}
-
-/**
  * Agent-visible provenance for ordinary external content. Sender type stays
  * third_party_app and the payload carries no task/command authority. Content
- * is inert except for Slack-bridged messages, which also carry the reading
- * Agent's personal `mentioned` fact (see isSlackBridgedExternalProvider).
+ * is inert except for providers whose bridged messages render as ordinary
+ * messages (`externalProviderCapabilities(provider).rendersAsOrdinaryMessage`:
+ * Slack today; binding a workspace and pairing channels is the humans'
+ * acceptance of that), which also carry the reading Agent's personal
+ * `mentioned` fact.
  */
 export interface AgentVisibleExternalMessageProvenance {
   schema: "external-message-provenance.v1";

@@ -1,7 +1,12 @@
 import type { IntlShape } from "react-intl";
 import type { Message } from "../store/messageStore";
+import { clipboardViewOf, copyTextToClipboard } from "./clipboard";
+import type { ClipboardTarget } from "./clipboard";
 import { dataUrlToBlob } from "./dataUrlBlob";
 import { messageCardFallbackText } from "./messageCardFallbackText";
+
+export { copyTextToClipboard };
+export type { ClipboardTarget };
 
 type FormatMessage = IntlShape["formatMessage"];
 
@@ -52,53 +57,6 @@ export function selectionToMarkdown(
  * window's, features/objectWindows: a browser lets only the focused
  * document write the clipboard). Default: the main window.
  */
-export interface ClipboardTarget {
-  view?: Window | null;
-}
-
-function clipboardViewOf(target: ClipboardTarget | undefined): Window {
-  return target?.view ?? globalThis.window;
-}
-
-export async function copyTextToClipboard(
-  text: string,
-  formatMessage?: FormatMessage,
-  target?: ClipboardTarget,
-): Promise<void> {
-  const view = clipboardViewOf(target);
-  const clipboard = view === globalThis.window ? navigator.clipboard : view.navigator?.clipboard;
-  if (clipboard?.writeText) {
-    try {
-      await clipboard.writeText(text);
-      return;
-    } catch {
-      // Refused (some Android WebViews do): the fallback below.
-    }
-  }
-  // Fallback for older WebKit / non-secure contexts, and where writeText was
-  // refused. Insert a hidden textarea, select its contents, run
-  // document.execCommand("copy"). This is intentionally minimal.
-  const doc = view === globalThis.window ? document : view.document;
-  const ta = doc.createElement("textarea");
-  ta.value = text;
-  ta.style.position = "fixed";
-  ta.style.left = "-9999px";
-  doc.body.appendChild(ta);
-  ta.focus();
-  ta.select();
-  try {
-    if (!doc.execCommand("copy")) {
-      throw new Error(
-        formatMessage
-          ? formatMessage({ id: "message.share.clipboardRejected" })
-          : "The browser rejected the clipboard copy command",
-      );
-    }
-  } finally {
-    ta.remove();
-  }
-}
-
 /**
  * Copy a rendered PNG data URL to the system clipboard.
  *

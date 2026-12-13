@@ -1,6 +1,15 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { createHmac, randomUUID } from "node:crypto";
+import type { LookupAddress } from "node:dns";
 import { lookup } from "node:dns/promises";
 import { request as httpsRequest } from "node:https";
+import { createPinnedNetworkLookup, pickPinnedNetworkAddress } from "@botiverse/raft-shared/src/publicNetworkAddress";
+import {
+  recordAppOutboundFetchRefusal,
+  transportRefusalReason,
+  type AppOutboundFetchContext,
+  type AppOutboundFetchRefusalReason,
+} from "./appOutboundRefusals";
 import {
   appNotificationEventSpec,
   clearClockInterval,
@@ -11,12 +20,14 @@ import {
   parseTraceparent,
   setClockInterval,
   setClockTimeout,
+  standardWebhookSecret,
   type AppNotificationSubjectType,
   type TraceAttributes,
   type Tracer,
 } from "@botiverse/raft-shared";
 import { and, asc, eq, inArray, isNull, lt, lte, not, or, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
+import { standardWebhookHeaders } from "../lib/standardWebhooks";
 import { afterAmbientTransaction } from "../db/ambientTransaction";
 import { addTraceEvent, getCurrentTraceContext, withTraceChildSpan, withTraceRoot } from "../tracing/semanticTrace";
 import {
@@ -111,6 +122,8 @@ export type WebhookPost = (input: {
   body: string;
   headers: Record<string, string>;
   timeoutMs: number;
+  /** Who it is for, on the refusal log line (appOutboundRefusals.ts). */
+  context?: AppOutboundFetchContext;
 }) => Promise<WebhookPostResponse>;
 
 /** `requestId`: the receiver's own request id header, when it sent one (see externalRequestCorrelation). */
@@ -126,13 +139,6 @@ export type WebhookPostTiming = {
   socketReused: boolean;
 };
 export type WebhookPostResponse = { status: number; retryAfter?: string; requestId?: string; timing?: WebhookPostTiming };
-
-type PinnedLookupAddress = { address: string; family: number };
-type PinnedLookupCallback = (
-  error: Error | null,
-  address: string | PinnedLookupAddress[],
-  family?: number,
-) => void;
 
 let scheduledDrain: (() => void) | null = null;
 
@@ -205,19 +211,9 @@ function includesAll(haystack: readonly string[], needles: readonly string[]): b
   return needles.every((value) => values.has(value));
 }
 
-export function createAppWebhookPinnedLookup(pinned: PinnedLookupAddress) {
-  return (
-    _hostname: string,
-    options: number | { all?: boolean },
-    callback: PinnedLookupCallback,
-  ) => {
-    if (typeof options === "object" && options.all) {
-      callback(null, [pinned]);
-      return;
-    }
-    callback(null, pinned.address, pinned.family);
-  };
-}
+// The shared pinning helpers (`@botiverse/raft-shared/src/publicNetworkAddress`), under their server names.
+export const pickPinnedWebhookAddress = pickPinnedNetworkAddress;
+export const createAppWebhookPinnedLookup = createPinnedNetworkLookup;
 
 /**
  * Which of these agent ids are personal assistants. An assistant is found only
@@ -929,22 +925,45 @@ async function renderEventData(
 /**
  * POST to a public HTTPS endpoint: DNS-pinned to a public address, no
  * redirects, TLS verified. Shared by app webhooks and the agent inbox push.
+ * Every refusal or failure is recorded once (`webhook`, appOutboundRefusals.ts);
+ * an answer, 3xx included, is still returned to the caller as before.
  */
 export async function postPublicHttps(input: Parameters<WebhookPost>[0]): Promise<WebhookPostResponse> {
-  const url = new URL(input.endpointUrl);
+  const refused = (reason: AppOutboundFetchRefusalReason) =>
+    recordAppOutboundFetchRefusal({ path: "webhook", reason, context: input.context, url: input.endpointUrl });
+  let url: URL;
+  try {
+    url = new URL(input.endpointUrl);
+  } catch (error) {
+    refused("other");
+    throw error;
+  }
   const hostname = url.hostname.replace(/^\[|\]$/g, "");
   const startedAt = performance.now();
   const sinceStart = () => Math.round(performance.now() - startedAt);
-  const addresses = await lookup(hostname, { all: true, verbatim: true });
+  let addresses: LookupAddress[];
+  try {
+    addresses = await lookup(hostname, { all: true, verbatim: true });
+  } catch (error) {
+    refused("dns_failed");
+    throw error;
+  }
   const timing: WebhookPostTiming = { dnsMs: sinceStart(), socketReused: false };
   if (addresses.length === 0 || addresses.some((entry) => !isPublicWebhookAddress(entry.address))) {
+    refused(addresses.length === 0 ? "dns_failed" : "private_address");
     throw new AppNotificationDeliveryError("Webhook host resolved to a private or special-use address");
   }
-  const pinned = addresses[0];
+  const pinned = pickPinnedWebhookAddress(addresses);
   return new Promise((resolve, reject) => {
+    // Set once the App answered: a later error (a reset while the body drains) is not a refusal.
+    let answered = false;
     const request = httpsRequest({
       protocol: "https:",
       hostname,
+      // Any port, unlike link previews (443 only, appLinkPreviewHttp.ts): a webhook
+      // or inbox push endpoint is a whole URL its owner configures, port included
+      // (normalizeAppWebhookEndpoint accepts one), and no origin is matched
+      // against it. The address rule above, not the port, decides where Raft may connect.
       port: url.port ? Number(url.port) : 443,
       path: `${url.pathname}${url.search}`,
       method: "POST",
@@ -954,20 +973,31 @@ export async function postPublicHttps(input: Parameters<WebhookPost>[0]): Promis
       lookup: createAppWebhookPinnedLookup(pinned) as never,
     }, (response) => {
       timing.ttfbMs = sinceStart();
+      answered = true;
       response.resume();
+      const status = response.statusCode ?? 0;
+      if (status >= 300 && status < 400) refused("redirect");
       const retryAfter = response.headers["retry-after"];
       const requestId = responseRequestId((name) => {
         const value = response.headers[name];
         return typeof value === "string" ? value : undefined;
       });
       resolve({
-        status: response.statusCode ?? 0,
+        status,
         ...(typeof retryAfter === "string" ? { retryAfter } : {}),
         ...(requestId ? { requestId } : {}),
         timing,
       });
     });
     let timedOut = false;
+    let nonPublicSocket = false;
+    // First listener on the request, before anything else can make it emit.
+    request.on("error", (error) => {
+      // Connected means TLS finished, or a kept-alive socket was reused.
+      const connected = timing.tlsMs !== undefined || timing.socketReused;
+      if (!answered) refused(nonPublicSocket ? "private_address" : timedOut ? "other" : transportRefusalReason(error));
+      reject(new WebhookPostError(error, { ...timing }, timedOut ? (connected ? "response" : "connect") : null));
+    });
     const timeout = setClockTimeout(() => {
       timedOut = true;
       request.destroy(new Error("Webhook request timed out"));
@@ -980,14 +1010,10 @@ export async function postPublicHttps(input: Parameters<WebhookPost>[0]): Promis
       socket.once("secureConnect", () => { timing.tlsMs = sinceStart(); });
       socket.once("connect", () => {
         if (!socket.remoteAddress || !isPublicWebhookAddress(socket.remoteAddress)) {
+          nonPublicSocket = true;
           request.destroy(new Error("Webhook connection reached a non-public address"));
         }
       });
-    });
-    request.on("error", (error) => {
-      // Connected means TLS finished, or a kept-alive socket was reused.
-      const connected = timing.tlsMs !== undefined || timing.socketReused;
-      reject(new WebhookPostError(error, { ...timing }, timedOut ? (connected ? "response" : "connect") : null));
     });
     request.end(input.body);
   });
@@ -1075,6 +1101,8 @@ async function sendDeliveryAttempt(input: {
   now: Date;
   claimed: typeof notificationDeliveries.$inferSelect;
   config: typeof oauthAppWebhookConfigs.$inferSelect;
+  /** The Server the event is from, for the refusal log line. */
+  serverId: string | null;
   eventType: string;
   enqueueTraceparent: string | null;
   payload: () => Promise<DeliveryPayload>;
@@ -1111,11 +1139,15 @@ async function sendDeliveryAttempt(input: {
         const secret = decryptAppWebhookSigningSecret(config, claimed.configRevision, now);
         // Signed: the timestamp and the body only. traceparent is not signed.
         const signature = createHmac("sha256", secret).update(`${timestamp}.${body}`).digest("hex");
+        // The same delivery, timestamp, body and key as Standard Webhooks
+        // (#proj-apps:#153): the delivery id is the row's, the same on every retry.
+        const standard = standardWebhookHeaders(body, claimed.id, Number(timestamp), standardWebhookSecret(secret));
         const attemptContext = getCurrentTraceContext();
         const response = await (input.post ?? postPublicHttps)({
           endpointUrl: config.endpointUrl,
           body,
           timeoutMs: DELIVERY_TIMEOUT_MS,
+          context: { appId: config.clientId, serverId: input.serverId },
           headers: {
             "content-type": "application/json",
             "content-length": Buffer.byteLength(body).toString(),
@@ -1123,6 +1155,7 @@ async function sendDeliveryAttempt(input: {
             "x-raft-delivery": claimed.id,
             "x-raft-timestamp": timestamp,
             "x-raft-signature": `v1=${signature}`,
+            ...standard,
             // Sampled (01): Raft records every span, so an App need not drop ours (Tenny, #proj-stamp:#160).
             ...(attemptContext ? { traceparent: formatTraceparent({ ...attemptContext, traceFlags: "01" }) } : {}),
           },
@@ -1212,6 +1245,7 @@ async function deliverToApp(input: {
     now,
     claimed,
     config: app.config,
+    serverId: event.serverId,
     eventType: event.eventType,
     enqueueTraceparent: event.enqueueTraceparent,
     payload: async () => ({
@@ -1379,6 +1413,7 @@ export async function drainAppNotificationDeliveries(input: {
       now,
       claimed,
       config: authority.config,
+      serverId: base.event.serverId,
       eventType: shown.type,
       enqueueTraceparent: base.event.enqueueTraceparent,
       payload: async () => {
@@ -1415,7 +1450,9 @@ export function startAppNotificationDeliveryWorker(input: {
   const intervalMs = input.intervalMs ?? 15_000;
   const batchSize = input.batchSize ?? DELIVERY_BATCH_SIZE;
   const tracer = input.tracer ?? noopTracer;
+  const ready = primaryJobReady();
   const run = () => {
+    if (!ready()) return;
     // Each drain is a root span, with a `server.app_notification_delivery.attempt`
     // child per POST. A failure also records the
     // `server.app_notification_delivery.error` event inside it.

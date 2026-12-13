@@ -54,12 +54,16 @@ import {
   isProviderLimitWindow,
   isStatedDeliveryHold,
   type Brand,
-  type CredentialHoldReason,
   type DeliveryHoldActivityDiagnostic,
   type DeliveryHoldReason,
-  type ProviderLimitHoldKind,
   type ProviderLimitWindow,
+  type DeliveryHoldDetail,
+  type DeliveryHoldNotice,
+  type DeliveryHoldNoticeAgent,
+  type DeliveryHoldNoticeAgentRef,
   DELIVERY_HOLD_MODEL_MAX_LENGTH,
+  DELIVERY_HOLD_NOTICE_KIND,
+  DELIVERY_HOLD_NOTICE_VERSION,
 } from "@botiverse/raft-shared";
 
 export const DELIVERY_HOLD_OWNER_NOTICE_AFTER_MS = 60 * 60_000;
@@ -84,7 +88,7 @@ export const DELIVERY_HOLD_OWNER_NOTICE_SWEEP_MS = 5 * 60_000;
 /** A notice that could not be sent (no DM, no facts, a failed post) is tried again after this, doubling. */
 export const DELIVERY_HOLD_NOTICE_RETRY_MAX_MS = 60 * 60_000;
 
-export type DeliveryHoldDetail = CredentialHoldReason | ProviderLimitHoldKind;
+export type { DeliveryHoldDetail, DeliveryHoldNoticeAgent };
 
 /**
  * What makes two holds the same episode: the reason, the detail code and, for
@@ -400,14 +404,7 @@ export function deliveryHoldEpisodeTtlMs(episode: DeliveryHoldEpisode | null, no
   return Math.min(DELIVERY_HOLD_EPISODE_OFFLINE_CAP_MS, Math.max(DELIVERY_HOLD_EPISODE_IDLE_CAP_MS, episode.untilMs + DELIVERY_HOLD_EPISODE_UNTIL_MARGIN_MS - nowMs));
 }
 
-// ── Notice text (server-built: every client shows it as is) ──
-
-export interface DeliveryHoldNoticeAgent {
-  id: string;
-  name: string;
-  runtime: string;
-  model: string | null;
-}
+// ── Notice text (the English record) and its metadata (shared DeliveryHoldNotice: a client says it in the reader's language) ──
 
 function listNames(names: readonly string[]): string {
   const handles = names.map((name) => `@${name}`);
@@ -477,10 +474,32 @@ export function deliveryHeldLongNoticeText(input: {
 /** `delivery_hold_recovered`: the hold the earlier notice named is over. */
 export function deliveryHoldRecoveredNoticeText(input: {
   computerName: string;
-  agentNames: readonly string[];
+  agents: readonly DeliveryHoldNoticeAgentRef[];
   noticeAtMs: number;
 }): string {
-  return `Update on the notice of ${formatUtc(input.noticeAtMs)}: ${listNames(input.agentNames)} on the computer "${input.computerName}" can reply again.`;
+  return `Update on the notice of ${formatUtc(input.noticeAtMs)}: ${listNames(input.agents.map((agent) => agent.name))} on the computer "${input.computerName}" can reply again.`;
+}
+
+/**
+ * A notice's `actionMetadata`: the facts its English text (the record agents,
+ * notifications and older clients read) is made from, for a client to say in
+ * the reader's language and time zone.
+ */
+export function deliveryHoldNoticeMetadata(message: DeliveryHoldOwnerNoticeMessage): DeliveryHoldNotice {
+  const common = { kind: DELIVERY_HOLD_NOTICE_KIND, version: DELIVERY_HOLD_NOTICE_VERSION, computerName: message.computerName } as const;
+  if (message.kind === "delivery_hold_recovered") {
+    return { ...common, notice: "recovered", agents: message.agents.map(({ id, name }) => ({ id, name })), noticeAtMs: message.noticeAtMs };
+  }
+  return {
+    ...common,
+    notice: "held_long",
+    agents: message.agents.map(({ id, name, runtime, model }) => ({ id, name, runtime, model })),
+    reason: message.reason,
+    detail: message.detail,
+    window: message.window,
+    model: message.model,
+    untilMs: message.untilMs,
+  };
 }
 
 // ── Codec ──
@@ -640,7 +659,7 @@ export interface DeliveryHoldNoticeFacts {
 
 export type DeliveryHoldOwnerNoticeMessage =
   | { kind: "delivery_held_long"; computerName: string; agents: DeliveryHoldNoticeAgent[]; reason: DeliveryHoldReason; detail: DeliveryHoldDetail | null; window: ProviderLimitWindow | null; model: string | null; untilMs: number | null }
-  | { kind: "delivery_hold_recovered"; computerName: string; agentNames: string[]; noticeAtMs: number };
+  | { kind: "delivery_hold_recovered"; computerName: string; agents: DeliveryHoldNoticeAgentRef[]; noticeAtMs: number };
 
 
 export interface DeliveryHoldOwnerNoticePorts {
@@ -950,7 +969,7 @@ export class DeliveryHoldOwnerNotices {
       ? await this.ports.post({
         recipientUserId: notice.recipientUserId,
         dmAgentIds: [notice.dmAgentId],
-        message: { kind: "delivery_hold_recovered", computerName: facts.computerName, agentNames: facts.agents.map((agent) => agent.name), noticeAtMs: notice.atMs },
+        message: { kind: "delivery_hold_recovered", computerName: facts.computerName, agents: facts.agents.map(({ id, name }) => ({ id, name })), noticeAtMs: notice.atMs },
       }).catch(() => null)
       : null;
     if (facts && facts.agents.length > 0) {

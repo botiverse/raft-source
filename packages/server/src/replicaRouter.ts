@@ -14,6 +14,9 @@ import { MachineResponseRelay, redisMachineReplyStore } from "./machineResponseR
 import type Redis from "ioredis";
 import { getBoundedRedis, getRedis, getRedisReplicaSub, isRedisAvailable, resetRedisReplicaSub } from "./redis";
 import { notifyLocalAgentCredentialRevocation } from "./services/agentCredentialRevocationBus";
+import { notifyLocalNotificationDrainWake, setNotificationDrainWakePublisher } from "./services/notifications/drainWakeBus";
+import { agentCredentialAuthCache } from "./services/agentCredentialAuthCache";
+import { agentCredentialAuthCacheRevokeFailedTotal } from "./metrics";
 import {
   normalizeActivity,
   normalizeActivityDetailKind,
@@ -38,8 +41,8 @@ import {
   type AgentMessage,
   type AgentStopReason,
   type Tracer,
+  parseActivityReasoningEffort,
   parseActivityServiceTier,
-  parseDeliveryHoldActivityDiagnostic,
 } from "@botiverse/raft-shared";
 import type { PersistedActivityTypedCarriers, PersistedAgentActivity } from "./services/replicaStateStore";
 import { normalizeDeliveryConsumptionActivityDiagnostic } from "./services/deliveryConsumptionActivityDiagnostic";
@@ -187,14 +190,43 @@ export type AgentTypingPostedSignal = {
 };
 type AgentTypingPostedHandler = (signal: AgentTypingPostedSignal) => void;
 let _agentTypingPostedHandler: AgentTypingPostedHandler | null = null;
+/**
+ * A delivery hold record written on a replica that does not hold the
+ * Computer's connection, sent to the one that does (see
+ * publishAgentDeliveryHoldChange). `hold` is the record's stored form
+ * (encodeAgentDeliveryHold), `version` its version after the write.
+ */
+export type AgentDeliveryHoldChangeSignal = {
+  agentId: string;
+  machineId: string;
+  version: number;
+  hold: string;
+};
+type AgentDeliveryHoldChangeHandler = (signal: AgentDeliveryHoldChangeSignal) => void;
+let _agentDeliveryHoldChangeHandler: AgentDeliveryHoldChangeHandler | null = null;
 
 /** Why a machine's live connection is being dropped on every replica. */
-export const MACHINE_CONNECTION_DROP_REASONS = ["credential_rotated", "credential_revoked"] as const;
+/**
+ * `credential_rotated`: the legacy sk_machine_* key changed; `credential_revoked`:
+ * the Computer's key was revoked; `computer_key_rotated`: the Computer's
+ * sk_computer_* key was replaced in place (adoption), and only a connection the
+ * new key did not authenticate goes (MachineConnectionDropOptions). A replica
+ * that predates a reason ignores it (the socket there goes at its next reconnect).
+ */
+export const MACHINE_CONNECTION_DROP_REASONS = ["credential_rotated", "credential_revoked", "computer_key_rotated"] as const;
 export type MachineConnectionDropReason = (typeof MACHINE_CONNECTION_DROP_REASONS)[number];
 function isMachineConnectionDropReason(value: unknown): value is MachineConnectionDropReason {
   return typeof value === "string" && (MACHINE_CONNECTION_DROP_REASONS as readonly string[]).includes(value);
 }
-type MachineConnectionDropHandler = (machineId: string, reason: MachineConnectionDropReason) => void | Promise<void>;
+export type MachineConnectionDropOptions = {
+  /**
+   * `computer_key_rotated`: the new key's computerApiKeyFingerprint. A
+   * connection that key authenticated stays, whichever of the drop and its
+   * connect landed first on its replica.
+   */
+  keepComputerKeyFingerprint?: string;
+};
+type MachineConnectionDropHandler = (machineId: string, reason: MachineConnectionDropReason, options?: MachineConnectionDropOptions) => void | Promise<void>;
 let _machineConnectionDropHandler: MachineConnectionDropHandler | null = null;
 let _replicaReplayEndpoint: string | null = null;
 
@@ -219,6 +251,10 @@ const AGENT_CREDENTIAL_REVOCATION_CHANNEL = "slock:replica:agent-credential-revo
 // only; a lost signal just leaves the line to its own end / expiry.
 const AGENT_TYPING_POSTED_CHANNEL = "slock:replica:agent-typing-posted";
 const MACHINE_CONNECTION_DROP_CHANNEL = "slock:replica:machine-connection-drop";
+// A large notification fan-out is pending: start the periodic drain now
+// instead of at the next 15 s tick (services/notifications/drainWakeBus.ts).
+// Content-free; a lost signal leaves the rows to the tick.
+const NOTIFICATION_DRAIN_WAKE_CHANNEL = "slock:replica:notification-drain-wake";
 
 const MACHINE_REPLICA_TTL = 300; // 5 minutes, refreshed on heartbeat
 const STALE_OWNER_CLEANUP_MIN_AGE_MS = 60_000;
@@ -255,6 +291,28 @@ const CONDITIONAL_UNREGISTER_MACHINE_LUA = `
   end
 
   redis.call("DEL", KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6], KEYS[7])
+  return 1
+`;
+/**
+ * Drops only the meta hash, unless another connection owns the machine:
+ * another task, or this task with another generation (the unregister's
+ * checks). With no owner at all (lease expired or already unregistered) it
+ * still deletes, as the unconditional clear did.
+ */
+const CONDITIONAL_CLEAR_MACHINE_META_LUA = `
+  local currentReplica = redis.call("GET", KEYS[1])
+  if not currentReplica then
+    redis.call("DEL", KEYS[3])
+    return 1
+  end
+  if currentReplica ~= ARGV[1] then
+    return 0
+  end
+  if ARGV[2] ~= "" and redis.call("GET", KEYS[2]) ~= ARGV[2] then
+    return 0
+  end
+
+  redis.call("DEL", KEYS[3])
   return 1
 `;
 const CONDITIONAL_CLEAR_MACHINE_OWNER_LUA = `
@@ -608,6 +666,7 @@ export function startIntentReply(result?: StartIntentResult, failure?: StartInte
 
 type ReplicaMessage =
   | ({ type: "agent:typing:posted" } & Partial<AgentTypingPostedSignal>)
+  | ({ type: "agent:delivery-hold:changed" } & Partial<AgentDeliveryHoldChangeSignal>)
   | { type: "agent:start:intent"; request: StartIntentRequest; replyReplicaId: string }
   | { type: "agent:start:intent:result"; requestId: string; result?: StartIntentResult; failure?: StartIntentFailure }
   | { type: "machine:response:ready"; requestId: string }
@@ -723,7 +782,7 @@ async function subscribeReplicaRouter(reason: "startup" | "health_check" | "rese
   let sub = getRedisReplicaSub();
   bindReplicaSubscriber(sub);
   try {
-    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL);
+    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL, NOTIFICATION_DRAIN_WAKE_CHANNEL);
   } catch (err) {
     console.warn(
       `[ReplicaRouter] Subscribe failed (${reason}); resetting replica subscriber:`,
@@ -732,7 +791,7 @@ async function subscribeReplicaRouter(reason: "startup" | "health_check" | "rese
     traceReplicaRouterError({ site: "subscriber_subscribe", reason: "subscribe_threw", error: err });
     sub = resetRedisReplicaSub();
     bindReplicaSubscriber(sub);
-    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL);
+    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL, NOTIFICATION_DRAIN_WAKE_CHANNEL);
   }
 
   const subscriberCount = await getReplicaSubscriberCount();
@@ -742,7 +801,7 @@ async function subscribeReplicaRouter(reason: "startup" | "health_check" | "rese
     console.warn(`[ReplicaRouter] Replica ${REPLICA_ID.slice(0, 8)} subscriber missing after ${reason}; resetting`);
     sub = resetRedisReplicaSub();
     bindReplicaSubscriber(sub);
-    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL);
+    await sub.subscribe(replicaChannel(REPLICA_ID), EXTERNAL_WAKE_CHANNEL, MACHINE_PRINCIPAL_FENCE_CHANNEL, AGENT_CREDENTIAL_REVOCATION_CHANNEL, AGENT_TYPING_POSTED_CHANNEL, MACHINE_CONNECTION_DROP_CHANNEL, NOTIFICATION_DRAIN_WAKE_CHANNEL);
     return getReplicaSubscriberCount();
   }
   return subscriberCount;
@@ -805,6 +864,7 @@ export async function initReplicaRouter(
   _replicaReplayEndpoint = normalizeReplicaReplayEndpoint(replicaReplayEndpoint);
 
   if (!isRedisAvailable()) return;
+  setNotificationDrainWakePublisher(publishNotificationDrainWake);
 
   // Use the dedicated replica subscriber connection (tracked by redis.ts for shutdown).
   const subscriberCount = await subscribeReplicaRouter("startup");
@@ -840,6 +900,12 @@ export function handleReplicaMessage(channel: string, raw: string): void {
       }
       return;
     }
+    if (channel === NOTIFICATION_DRAIN_WAKE_CHANNEL) {
+      const signal = JSON.parse(raw) as { from?: string };
+      // Self-published signals are skipped: the asking replica is already draining.
+      if (signal.from !== REPLICA_ID) notifyLocalNotificationDrainWake();
+      return;
+    }
     if (channel === AGENT_TYPING_POSTED_CHANNEL) {
       // The broadcast form, still published by replicas from before targeted
       // routing (rolling deploys). New replicas send to the owner only.
@@ -850,14 +916,18 @@ export function handleReplicaMessage(channel: string, raw: string): void {
       return;
     }
     if (channel === MACHINE_CONNECTION_DROP_CHANNEL) {
-      const signal = JSON.parse(raw) as { machineId?: string; reason?: string; from?: string };
+      const signal = JSON.parse(raw) as { machineId?: string; reason?: string; from?: string; keepComputerKeyFingerprint?: unknown };
       if (
         typeof signal.machineId === "string"
         && isMachineConnectionDropReason(signal.reason)
         && signal.from !== REPLICA_ID
         && _machineConnectionDropHandler
       ) {
-        void _machineConnectionDropHandler(signal.machineId, signal.reason);
+        void _machineConnectionDropHandler(
+          signal.machineId,
+          signal.reason,
+          typeof signal.keepComputerKeyFingerprint === "string" ? { keepComputerKeyFingerprint: signal.keepComputerKeyFingerprint } : undefined,
+        );
       }
       return;
     }
@@ -880,6 +950,16 @@ export function handleReplicaMessage(channel: string, raw: string): void {
     const msg: ReplicaMessage = JSON.parse(raw);
     if (msg.type === "agent:typing:posted") {
       handleAgentTypingPostedSignal(msg);
+    } else if (msg.type === "agent:delivery-hold:changed") {
+      if (
+        _agentDeliveryHoldChangeHandler
+        && typeof msg.agentId === "string" && msg.agentId
+        && typeof msg.machineId === "string" && msg.machineId
+        && typeof msg.version === "number" && Number.isInteger(msg.version) && msg.version > 0
+        && typeof msg.hold === "string"
+      ) {
+        _agentDeliveryHoldChangeHandler({ agentId: msg.agentId, machineId: msg.machineId, version: msg.version, hold: msg.hold });
+      }
     } else if (msg.type === "agent:start:intent" && msg.request && typeof msg.replyReplicaId === "string") {
       void handleStartIntent(msg.request, msg.replyReplicaId);
     } else if (msg.type === "agent:start:intent:result" && typeof msg.requestId === "string") {
@@ -1035,15 +1115,26 @@ export function __setReplicaReplayEndpointForTests(endpoint: string | null): voi
  * credential was revoked or the agent was deleted. Call AFTER the write has
  * committed: receivers re-validate against the database. Best-effort: if the
  * publish fails, open streams still close at their next heartbeat
- * re-validation.
+ * re-validation. Also ends the agent's agent auth cache entries on every
+ * task (see below). Never throws.
  */
 export async function broadcastAgentCredentialRevocation(agentId: string): Promise<void> {
   notifyLocalAgentCredentialRevocation(agentId);
-  if (!isRedisAvailable()) return;
-  try {
-    await getRedis().publish(AGENT_CREDENTIAL_REVOCATION_CHANNEL, JSON.stringify({ agentId, from: REPLICA_ID }));
-  } catch (err) {
-    console.error("[ReplicaRouter] Failed to publish agent credential revocation:", err);
+  // #proj-deploy:#45: end this agent's agent auth cache entries on every task
+  // (shared counter, not pub/sub). Retried inside, then in the background
+  // until the 30 s bound; a failure is logged and counted, never thrown:
+  // callers run cleanup after this.
+  const counterBumped = await agentCredentialAuthCache().revokeAgent(agentId);
+  if (!counterBumped) {
+    agentCredentialAuthCacheRevokeFailedTotal.inc();
+    console.error("[ReplicaRouter] Agent auth cache revocation counter not incremented; cached entries end at their signed expiry (<= 30 s)", { agentId });
+  }
+  if (isRedisAvailable()) {
+    try {
+      await getRedis().publish(AGENT_CREDENTIAL_REVOCATION_CHANNEL, JSON.stringify({ agentId, from: REPLICA_ID }));
+    } catch (err) {
+      console.error("[ReplicaRouter] Failed to publish agent credential revocation:", err);
+    }
   }
 }
 
@@ -1084,6 +1175,34 @@ export async function publishAgentTypingPosted(signal: AgentTypingPostedSignal, 
   } catch (err) {
     console.error("[ReplicaRouter] Failed to send agent typing posted signal:", err);
   }
+}
+
+export function setAgentDeliveryHoldChangeHandler(handler: AgentDeliveryHoldChangeHandler | null): void {
+  _agentDeliveryHoldChangeHandler = handler;
+}
+
+/**
+ * Delivery hold (docs/contracts/agent-delivery-hold.md, "Server"): send a
+ * record written here to `ownerReplicaId`, the replica holding the agent's
+ * Computer connection, so its copy follows at once. True when it was
+ * published to at least one receiver. Never throws: a lost signal leaves the
+ * owner's copy to its background refresh.
+ */
+export async function publishAgentDeliveryHoldChange(ownerReplicaId: string, signal: AgentDeliveryHoldChangeSignal): Promise<boolean> {
+  if (!isRedisAvailable() || ownerReplicaId === REPLICA_ID) return false;
+  try {
+    const message: ReplicaMessage = { type: "agent:delivery-hold:changed", ...signal };
+    return (await getRedis().publish(replicaChannel(ownerReplicaId), JSON.stringify(message))) > 0;
+  } catch (err) {
+    console.error(`[ReplicaRouter] Failed to send the delivery hold change of agent ${signal.agentId}:`, err);
+    return false;
+  }
+}
+
+/** Broadcast a content-free notification drain wake to all replicas (drainWakeBus.ts). */
+export async function publishNotificationDrainWake(): Promise<void> {
+  if (!isRedisAvailable()) return;
+  await getRedis().publish(NOTIFICATION_DRAIN_WAKE_CHANNEL, JSON.stringify({ from: REPLICA_ID }));
 }
 
 /**
@@ -1891,8 +2010,8 @@ function encodeActivityTypedCarriers(carriers: PersistedActivityTypedCarriers | 
     ...(carriers.spawnFailure ? { spawnFailure: carriers.spawnFailure } : {}),
     ...(carriers.toolStuck ? { toolStuck: carriers.toolStuck } : {}),
     ...(carriers.credentialHold ? { credentialHold: carriers.credentialHold } : {}),
-    ...(carriers.deliveryHold ? { deliveryHold: carriers.deliveryHold } : {}),
     ...(carriers.serviceTier ? { serviceTier: carriers.serviceTier } : {}),
+    ...(carriers.appliedReasoningEffort ? { appliedReasoningEffort: carriers.appliedReasoningEffort } : {}),
   };
   return Object.keys(encoded).length > 0 ? JSON.stringify(encoded) : null;
 }
@@ -1927,10 +2046,10 @@ export function decodeActivityTypedCarriers(raw: string | undefined): PersistedA
   if (toolStuck) carriers.toolStuck = toolStuck;
   const credentialHold = normalizeCredentialHoldActivityDiagnostic(record.credentialHold as Record<string, unknown> | null | undefined);
   if (credentialHold) carriers.credentialHold = credentialHold;
-  const deliveryHold = parseDeliveryHoldActivityDiagnostic(record.deliveryHold);
-  if (deliveryHold) carriers.deliveryHold = deliveryHold;
   const serviceTier = parseActivityServiceTier(record.serviceTier);
   if (serviceTier) carriers.serviceTier = serviceTier;
+  const appliedReasoningEffort = parseActivityReasoningEffort(record.appliedReasoningEffort);
+  if (appliedReasoningEffort) carriers.appliedReasoningEffort = appliedReasoningEffort;
   return Object.keys(carriers).length > 0 ? carriers : undefined;
 }
 
@@ -2218,6 +2337,44 @@ export async function getAgentDeliveryHold(agentId: string): Promise<AgentDelive
     return { hold: null, version };
   }
   return { hold, version };
+}
+
+/**
+ * getAgentDeliveryHold for many agents in one round trip (pipelined HGETALL),
+ * for the agent list's activity resolution, a `ready`'s copy and the periodic
+ * recheck. An undecodable record reads as no hold, as getAgentDeliveryHold
+ * does; a key whose read failed is left out (the caller reads it alone, or
+ * waits), so a failure never reads as "not held" or "expired".
+ */
+export async function getAgentDeliveryHolds(
+  agentIds: readonly string[],
+): Promise<Map<string, AgentDeliveryHoldRecord | null>> {
+  const records = new Map<string, AgentDeliveryHoldRecord | null>();
+  const ids = [...new Set(agentIds)];
+  if (ids.length === 0) return records;
+  if (!isRedisAvailable()) {
+    for (const id of ids) records.set(id, await localAgentDeliveryHoldStore.getAgentDeliveryHold(id));
+    return records;
+  }
+  const pipeline = getRedis().pipeline();
+  for (const id of ids) pipeline.hgetall(agentDeliveryHoldKey(id));
+  const results = await pipeline.exec();
+  ids.forEach((id, index) => {
+    const [error, raw] = results?.[index] ?? [null, null];
+    if (error) {
+      // One unreadable key is left out (never a failed list, never read as none).
+      console.warn(`[Redis] delivery hold of agent ${id} unreadable in batch, left out: ${error.message}`);
+      return;
+    }
+    const data = (raw ?? {}) as Record<string, string>;
+    const version = Number(data.version);
+    if ((data.state === undefined && data.version === undefined) || !Number.isInteger(version) || version <= 0) {
+      records.set(id, null);
+      return;
+    }
+    records.set(id, { hold: decodeAgentDeliveryHold(data.state) ?? null, version });
+  });
+  return records;
 }
 
 export async function compareAndSetAgentDeliveryHold(
@@ -2920,18 +3077,63 @@ export async function getMachineMeta(machineId: string): Promise<MachineMeta | n
  * all). The TTL eventually evicts orphans, but explicit removal is
  * cleaner during normal shutdown.
  */
-export async function clearMachineMeta(machineId: string): Promise<void> {
+export async function clearMachineMeta(machineId: string, expectedGeneration?: string): Promise<void> {
   if (!isRedisAvailable()) return;
   const redis = getRedis();
-  await redis.del(`slock:machine:${machineId}:meta`);
+  if (expectedGeneration === undefined) {
+    await redis.del(`slock:machine:${machineId}:meta`);
+    return;
+  }
+  // Compare-and-delete with the unregister's checks: only while this task
+  // still owns the machine with the disconnected socket's generation.
+  await redis.eval(
+    CONDITIONAL_CLEAR_MACHINE_META_LUA,
+    3,
+    machineReplicaKey(machineId),
+    machineReplicaGenerationKey(machineId),
+    `slock:machine:${machineId}:meta`,
+    REPLICA_ID,
+    expectedGeneration,
+  );
+}
+
+/** TTL for per-channel max seq keys in Redis (30 days); quiet threads expire cleanly without unbounded growth. */
+const CHANNEL_MAX_SEQ_TTL_SECONDS = 30 * 24 * 60 * 60;
+
+function channelMaxSeqRedisKey(serverId: string, channelId: string): string {
+  return `slock:server:${serverId}:chmaxseq:${channelId}`;
 }
 
 /**
- * Update max message seq per server in Redis.
+ * Update max message seq per server (and optionally per conversation scope) in Redis.
+ * Uses one atomic Lua call so updating a channel's max seq adds zero extra Redis round-trips.
  */
-export async function updateMaxSeqRedis(serverId: string, seq: number) {
+export async function updateMaxSeqRedis(serverId: string, seq: number, channelId?: string) {
   if (!isRedisAvailable()) return;
   const redis = getRedis();
+  if (channelId) {
+    const script = `
+      local current = tonumber(redis.call('get', KEYS[1]) or '0')
+      local nextSeq = tonumber(ARGV[1])
+      if nextSeq > current then
+        redis.call('set', KEYS[1], ARGV[1])
+      end
+      local chRaw = redis.call('get', KEYS[2])
+      if chRaw == false or nextSeq > tonumber(chRaw) then
+        redis.call('set', KEYS[2], ARGV[1], 'EX', ARGV[2])
+      end
+      return 1
+    `;
+    await redis.eval(
+      script,
+      2,
+      `slock:server:${serverId}:maxseq`,
+      channelMaxSeqRedisKey(serverId, channelId),
+      String(seq),
+      String(CHANNEL_MAX_SEQ_TTL_SECONDS),
+    );
+    return;
+  }
   // Use Lua script for atomic compare-and-set
   const script = `
     local current = tonumber(redis.call('get', KEYS[1]) or '0')
@@ -2941,6 +3143,69 @@ export async function updateMaxSeqRedis(serverId: string, seq: number) {
     return 1
   `;
   await redis.eval(script, 1, `slock:server:${serverId}:maxseq`, String(seq));
+}
+
+/**
+ * Seed a conversation's max seq in Redis on cold cache miss (authoritative DB MAX(seq)).
+ * Atomic CAS: writes when absent (including seq=0 for empty channels) or strictly greater.
+ */
+export async function seedChannelMaxSeqRedis(serverId: string, channelId: string, seq: number): Promise<void> {
+  if (!isRedisAvailable() || !Number.isInteger(seq) || seq < 0) return;
+  const redis = getRedis();
+  const script = `
+    local chRaw = redis.call('get', KEYS[1])
+    local nextSeq = tonumber(ARGV[1])
+    if chRaw == false or nextSeq > tonumber(chRaw) then
+      redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2])
+    end
+    return 1
+  `;
+  await redis.eval(
+    script,
+    1,
+    channelMaxSeqRedisKey(serverId, channelId),
+    String(seq),
+    String(CHANNEL_MAX_SEQ_TTL_SECONDS),
+  );
+}
+
+export type ChannelMaxSeqsRedisResult =
+  | { kind: "ok"; seqs: Record<string, number> }
+  | { kind: "unavailable" }
+  | { kind: "error" };
+
+const CHANNEL_MAX_SEQ_READ_TIMEOUT_MS = 250;
+
+/**
+ * Read per-conversation max seqs from Redis in one bounded MGET for heartbeat emission.
+ * Uses the dedicated bounded Redis client (`maxRetriesPerRequest: 0`, `enableOfflineQueue: false`,
+ * short command timeout) so slow/stalled Redis never blocks socket heartbeats.
+ * Missing keys are omitted from `seqs` so the client falls back to server-wide seq.
+ */
+export async function getChannelMaxSeqsRedis(
+  serverId: string,
+  channelIds: readonly string[],
+): Promise<ChannelMaxSeqsRedisResult> {
+  if (!isRedisAvailable()) return { kind: "unavailable" };
+  if (channelIds.length === 0) return { kind: "ok", seqs: {} };
+  const redis = getBoundedRedis(CHANNEL_MAX_SEQ_READ_TIMEOUT_MS);
+  if (!redis) return { kind: "unavailable" };
+  try {
+    const keys = channelIds.map((channelId) => channelMaxSeqRedisKey(serverId, channelId));
+    const values = await redis.mget(...keys);
+    const seqs: Record<string, number> = {};
+    for (let i = 0; i < channelIds.length; i += 1) {
+      const raw = values[i];
+      if (raw === null || raw === undefined) continue;
+      const parsed = Number(raw);
+      if (Number.isInteger(parsed) && parsed >= 0) {
+        seqs[channelIds[i]!] = parsed;
+      }
+    }
+    return { kind: "ok", seqs };
+  } catch {
+    return { kind: "error" };
+  }
 }
 
 /**
@@ -2985,8 +3250,9 @@ export function setMachineConnectionDropHandler(handler: MachineConnectionDropHa
 export async function dropMachineConnectionEverywhere(
   machineId: string,
   reason: MachineConnectionDropReason,
+  options?: MachineConnectionDropOptions,
 ): Promise<void> {
-  await _machineConnectionDropHandler?.(machineId, reason);
+  await _machineConnectionDropHandler?.(machineId, reason, options);
   // Runs after the caller committed the credential change: the broadcast must
   // neither hang the request (the shared client retries without limit while
   // Redis reconnects) nor turn a committed change into a 500. A failure leaves
@@ -2995,7 +3261,12 @@ export async function dropMachineConnectionEverywhere(
   const redis = getBoundedRedis(MACHINE_CONNECTION_DROP_PUBLISH_TIMEOUT_MS);
   if (!redis) return;
   try {
-    await redis.publish(MACHINE_CONNECTION_DROP_CHANNEL, JSON.stringify({ machineId, reason, from: REPLICA_ID }));
+    await redis.publish(MACHINE_CONNECTION_DROP_CHANNEL, JSON.stringify({
+      machineId,
+      reason,
+      from: REPLICA_ID,
+      ...(options?.keepComputerKeyFingerprint ? { keepComputerKeyFingerprint: options.keepComputerKeyFingerprint } : {}),
+    }));
   } catch (err) {
     addTraceEvent("machine_connection.drop_broadcast_failed", { reason, error_class: errorClassOf(err) });
     console.error(`[ReplicaRouter] Failed to publish the connection drop for ${machineId}:`, err);

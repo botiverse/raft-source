@@ -3,13 +3,16 @@ import { respondToTaskWriteError } from "../lib/taskWriteErrorResponse";
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import * as taskService from "../services/taskService";
 import * as channelService from "../services/channelService";
+import { withBoardUnread } from "./tasksBoardUnread";
 import * as messageService from "../services/messageService";
 import { getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "../services/historyWindow";
 import * as userService from "../services/userService";
 import type { Server as SocketServer } from "socket.io";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskAssignmentNoticeMetadata, type TaskStatus } from "@botiverse/raft-shared";
+import { quoted, systemText, type SystemText, authorizeTaskAction, checkTaskAssignReason, TASK_ASSIGN_REASON_UNCHANGED, checkTaskCreateStatus, TASK_CREATE_STATUSES, checkTaskStatusReason, isSubConversationType, isTaskCreateStatus, isTaskStatus, TASK_DESCRIPTION_MAX_LENGTH, TASK_STATUSES, TASK_TITLE_MAX_LENGTH, type ServerId, type TaskAction, type TaskAmendNoticeMetadata, type TaskAssignmentNoticeMetadata, type TaskStatus } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
+import { hasRealCalendarDate, isStorableCursorInstantText, isStorableInstant } from "../lib/storableInstant";
+import { addRouteFailureEvent } from "./errorResponse";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { emitTaskCreated, emitTaskDeleted, emitTaskUpdated } from "../services/taskRealtimeEvents";
 import { announceTaskClaim, announceTasksCreatedFromSourceMessages, buildLegacyTaskAssignmentLine, buildTaskAmendNotice, buildTaskAssignmentNotice, buildTaskReleaseNoticeMetadata, buildTaskStatusNotice, postTaskConversationNotice, taskPreviousAssignee } from "../services/taskConversationNotice";
@@ -270,7 +273,16 @@ function encodeServerTasksCursor(cursor: taskService.ServerTasksPageCursor | tas
 }
 
 // A sorted cursor's instant: as the walk writes it, UTC with microseconds.
+// Its day, clock and year are checked too (isStorableCursorInstantText): the
+// walk compares it as timestamptz, which refuses what JS rolls over.
 const SORTED_CURSOR_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/;
+
+/** tasks.task_number is an int4: a cursor number past it fails the walk's SQL, so it is no cursor. */
+const TASK_NUMBER_MAX = 2_147_483_647;
+
+function isTaskNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= TASK_NUMBER_MAX;
+}
 
 function decodeServerTasksCursor(raw: string): taskService.ServerTasksPageCursor | taskService.ServerTasksSortedCursor | null {
   try {
@@ -282,12 +294,12 @@ function decodeServerTasksCursor(raw: string): taskService.ServerTasksPageCursor
       if (typeof parsed.i !== "string" || !UUID_RE.test(parsed.i)) return null;
       const key = parsed.k;
       const validKey = sort === "number"
-        ? typeof key === "number" && Number.isInteger(key) && key >= 1
-        : typeof key === "string" && SORTED_CURSOR_INSTANT_RE.test(key) && Number.isFinite(Date.parse(key));
+        ? isTaskNumber(key)
+        : typeof key === "string" && SORTED_CURSOR_INSTANT_RE.test(key) && isStorableCursorInstantText(key);
       if (!validKey) return null;
       return { sort: sort as taskService.ServerTaskSort, key: key as string | number, taskId: parsed.i.toLowerCase(), channelId: parsed.c.toLowerCase() };
     }
-    if (typeof parsed?.n !== "number" || !Number.isInteger(parsed.n) || parsed.n < 1) return null;
+    if (!isTaskNumber(parsed.n)) return null;
     return { channelId: parsed.c, taskNumber: parsed.n };
   } catch {
     return null;
@@ -367,11 +379,17 @@ const SERVER_TASK_FILTER_PARAMS = ["channel", "assignee", "creator", "relation",
 /** The longest search the board takes (`q`). */
 const SERVER_TASK_QUERY_MAX_LENGTH = 200;
 
-/** An ISO instant query param in the completed_since style; undefined = absent, null = malformed. */
+/**
+ * An ISO instant query param in the completed_since style; undefined = absent,
+ * null = malformed, including a day that is not on the calendar (`02-31`) or
+ * an instant outside 1970..9999 (lib/storableInstant), which the query would
+ * fail on rather than filter by.
+ */
 function readQueryInstant(raw: unknown): Date | undefined | null {
   if (raw === undefined) return undefined;
-  if (typeof raw !== "string" || !ISO_INSTANT_RE.test(raw) || !Number.isFinite(Date.parse(raw))) return null;
-  return new Date(raw);
+  if (typeof raw !== "string" || !ISO_INSTANT_RE.test(raw) || !hasRealCalendarDate(raw)) return null;
+  const instant = new Date(raw);
+  return isStorableInstant(instant) ? instant : null;
 }
 
 /**
@@ -476,7 +494,8 @@ taskRouter.get("/server/counts", async (req, res) => {
     res.json(await taskService.countServerTasks(req.serverId!, req.userId!, filters, {
       ...(mineDoneSince ? { mineDoneSince } : {}),
     }));
-  } catch {
+  } catch (err) {
+    addRouteFailureEvent("tasks_server_counts", err);
     res.status(500).json({ error: "Failed to count server tasks" });
   }
 });
@@ -594,9 +613,24 @@ taskRouter.get("/server", async (req, res) => {
         refuse(res, 400, SERVER_TASKS_CURSOR_INVALID_REFUSAL);
         return;
       }
+      // The board's unread marker (#triage:#751): on a paginated page only
+      // (`limit` set; the board and mobile always send it), a row whose task
+      // conversation the viewer actively follows carries
+      // `conversationUnreadCount` (Activity's count for that conversation;
+      // 0 = read). Absent = not followed / no conversation yet / not a page.
+      // A non-paginated read (e.g. `detail=summary` alone, as shipped clients
+      // send) lists every task on the server, so it never computes this. The
+      // marker never fails the board: a failed read logs and returns the
+      // page without the field.
+      const tasks = paginated
+        ? await withBoardUnread(page.tasks, async (taskIds) => {
+          const historyWindow = await getServerHistoryWindowForRead(req.serverId!);
+          return channelService.getFollowedTaskConversationUnreadByTask(req.serverId!, req.userId!, taskIds, historyWindow.cutoff);
+        })
+        : page.tasks;
       payload = paginated
-        ? { tasks: page.tasks, next_cursor: page.nextCursor ? encodeServerTasksCursor(page.nextCursor) : null }
-        : { tasks: page.tasks };
+        ? { tasks, next_cursor: page.nextCursor ? encodeServerTasksCursor(page.nextCursor) : null }
+        : { tasks };
     }
 
     // Size observability on this endpoint only: measure the exact bytes sent
@@ -614,7 +648,8 @@ taskRouter.get("/server", async (req, res) => {
       console.warn(`[tasks/server] oversized paginated/summary response: ${bodyBytes} bytes (${payload.tasks.length} items) for server ${req.serverId}`);
     }
     res.type("application/json").send(body);
-  } catch {
+  } catch (err) {
+    addRouteFailureEvent("tasks_server_list", err);
     res.status(500).json({ error: "Failed to list server tasks" });
   }
 });
@@ -1125,11 +1160,11 @@ async function postTaskLifecycleToThread(
   req: Request,
   task: ResolvedTask,
   actor: { type: "user" | "agent"; id: string },
-  content: string,
+  content: SystemText,
   attention: messageService.ResolvedMentionFact | null = null,
-  legacyContent?: string | null,
+  legacyContent?: SystemText | null,
   follower: { type: "user" | "agent"; id: string } | null = null,
-  actionMetadata?: TaskAssignmentNoticeMetadata,
+  actionMetadata?: TaskAssignmentNoticeMetadata | TaskAmendNoticeMetadata,
   previousAttention: messageService.ResolvedMentionFact | null = null,
 ): Promise<void> {
   try {
@@ -1186,7 +1221,7 @@ taskRouter.patch("/:taskId/claim", async (req, res) => {
         actor: { type: "user", id: req.userId! },
         before: { status: task.raw.status, claimedByType: task.raw.claimedByType, claimedById: task.raw.claimedById },
         afterStatus: result.row.status,
-        legacyContent: `📌 ${enriched.claimedByName || "Someone"} claimed #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+        legacyContent: systemText`📌 ${enriched.claimedByName || "Someone"} claimed #${task.taskNumber} "${quoted("title", messageService.summarizeForSystemMessage(task.title))}"`,
       },
     );
 
@@ -1357,7 +1392,7 @@ taskRouter.patch("/:taskId/unclaim", async (req, res) => {
       req,
       task,
       releaser,
-      `🔓 ${userName} released #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`,
+      systemText`🔓 ${userName} released #${task.taskNumber} "${quoted("title", messageService.summarizeForSystemMessage(task.title))}"`,
       null,
       undefined,
       null,
@@ -1495,7 +1530,7 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
         title: task.title,
         reason,
       });
-      void postTaskLifecycleToThread(req, task, actor, notice.content, notice.attention, legacyLine, notice.follower, notice.actionMetadata, notice.previousAttention);
+      void postTaskLifecycleToThread(req, task, actor, notice, notice.attention, legacyLine, notice.follower, notice.actionMetadata, notice.previousAttention);
     }
 
     res.json({ task: enriched });
@@ -1522,7 +1557,7 @@ taskRouter.patch("/:taskId/assignee", async (req, res) => {
  * loses with 409 and the current revision, and writes nothing.
  *
  * A saved edit records the `amended` event (History) and writes one line in
- * the task's discussion ("✏️ Ana changed the title of #7 …"). It notifies
+ * the task's discussion ("✏️ Ana renamed #7 to …"). It notifies
  * nobody: followers see the line when they next read the task, and an agent's
  * freshness check shows it on its next write to the task. Saving the text
  * unchanged is success without a revision bump, an event or a line.
@@ -1637,7 +1672,7 @@ taskRouter.patch("/:taskId", async (req, res) => {
     });
     // Without a conversation (the task's channel is gone) the same line goes to the host
     // message's thread, the discussion of a pre-v2 task, as status lines do.
-    if (notice) void postTaskLifecycleToThread(req, task, actor, notice);
+    if (notice) void postTaskLifecycleToThread(req, task, actor, notice.content, null, undefined, null, notice.actionMetadata);
 
     res.json({ task: enriched });
   } catch (error) {
@@ -1767,7 +1802,7 @@ taskRouter.delete("/:taskId", async (req, res) => {
       const user = await userService.getUser(req.userId!);
       const userName = user?.displayName || user?.name || "Someone";
       messageService.broadcastSystemMessageToLocalSurfaces(io, agentOrchestrator, task.channelId,
-        `🗑 ${userName} deleted #${task.taskNumber} "${messageService.summarizeForSystemMessage(task.title)}"`, {
+        systemText`🗑 ${userName} deleted #${task.taskNumber} "${quoted("title", messageService.summarizeForSystemMessage(task.title))}"`, {
           inboxFactPolicy: {
             mode: "skip",
             producer: "task.deleted_summary",

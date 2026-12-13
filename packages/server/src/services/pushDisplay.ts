@@ -1,3 +1,4 @@
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
 import {
   boundNotificationPreview,
   formatPushBody,
@@ -16,7 +17,7 @@ import {
  * surface strips the same Markdown (task #54: `**` next to CJK punctuation).
  */
 export function toNotificationPlainText(content: string): string {
-  return notificationPlainText(content);
+  return notificationPlainText(projectInlineQuoteContent(content));
 }
 
 export function summarizePushBody(content: string, attachmentCount: number): string {

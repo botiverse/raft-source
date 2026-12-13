@@ -1,0 +1,28 @@
+{
+  "formatVersion": 1,
+  "id": "done_request_null_frontier_sends_nothing",
+  "rule": "done_request",
+  "title": "doneFrontierSeq present but null: nothing is sent",
+  "why": "An upgraded server always sends a usable frontier; never guess one.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxStore.ts (markDone)",
+      "packages/web/src/store/inboxActivityWrites.ts (markDoneOnServer)"
+    ],
+    "app": [
+      "botiverse/mobile#3247 (Done request with the storage frontier)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "id": "channel-1",
+      "doneFrontierSeq": null
+    }
+  },
+  "steps": [],
+  "expect": {
+    "request": null
+  }
+}

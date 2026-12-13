@@ -1,0 +1,37 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_cannot_tell_null_frontier",
+  "rule": "remote_done",
+  "title": "A Done with no frontier: read the lists",
+  "why": "Without a frontier the change cannot be placed against the row.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "channel",
+        "latestActivitySeq": "41"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": null
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

@@ -30,7 +30,7 @@ import { Button, Input, Label, LabelOptional, MessageActionCardActions } from "@
 import { ChoiceList } from "@botiverse/raft-ui/wip";
 import type { ChoiceListItem } from "@botiverse/raft-ui/wip";
 import type { ActionCardChoiceValue, ActionCardFormIssue, ActionCardFormValue, ActionCardSpecField } from "@botiverse/raft-shared";
-import { NO_CHOICE, OTHER, PICKER_ERROR_CLASS, PICKER_FRAME_INVALID, PICKER_HELP_CLASS, PROBLEM_SCROLL_MARGIN, choicePending, ignoreRepeatedKey, isConfirmChoice } from "./actionCardChoice";
+import { CHOICE_ROWS_WRAP, NO_CHOICE, OTHER, PICKER_ERROR_CLASS, PICKER_FRAME_INVALID, PICKER_HELP_CLASS, PROBLEM_SCROLL_MARGIN, choicePending, ignoreRepeatedKey, isConfirmChoice } from "./actionCardChoice";
 import { ActionCardPlainText, useActionCardMsgTextResolver } from "./ActionCardSpecRenderer";
 import type { ChoiceAdvance } from "./questionAdvance";
 
@@ -42,7 +42,7 @@ const ARROW_KEYS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "
 /** The clicks one press makes on a row (its text, then its mark and input) come within this. */
 const SAME_PRESS_MS = 100;
 
-export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange, advance, number, attempted = false, confirmInActions = false, confirmLoading = false }: {
+export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange, advance, number, attempted = false, confirmInActions = false, confirmLoading = false, labelHidden = false }: {
   id: string;
   field: Extract<ActionCardSpecField, { type: "Choice" }>;
   value: ActionCardChoiceValue;
@@ -59,6 +59,8 @@ export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange
   confirmInActions?: boolean;
   /** A confirm's button shows the wait its press started (the form is being sent). */
   confirmLoading?: boolean;
+  /** The question is the card's title already (questions.md, B · The card): its label names the options for assistive tech only. */
+  labelHidden?: boolean;
 }) {
   const { formatMessage } = useIntl();
   const textOf = useActionCardMsgTextResolver();
@@ -185,7 +187,7 @@ export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange
     disabled,
     searchLabel: formatMessage({ id: "ui.selectionPopover.searchPlaceholder" }),
     clearSearchLabel: formatMessage({ id: "search.clearSearch" }),
-    className: issue ? PICKER_FRAME_INVALID : undefined,
+    className: issue ? `${CHOICE_ROWS_WRAP} ${PICKER_FRAME_INVALID}` : CHOICE_ROWS_WRAP,
   };
   let line: ReactNode = null;
   const describedBy = [field.description ? descriptionId : null, issue || pending ? lineId : null].filter(Boolean).join(" ") || undefined;
@@ -218,7 +220,7 @@ export function ChoiceFieldControl({ id, field, value, issue, disabled, onChange
   }
   return (
     <div className={`flex flex-col gap-1.5 ${PROBLEM_SCROLL_MARGIN}`} data-action-card-form-field={field.name} data-invalid={issue ? true : undefined}>
-      <Label render={<span id={labelId} />} className="block cursor-auto">
+      <Label render={<span id={labelId} />} className={labelHidden ? "sr-only" : "block cursor-auto"}>
         {number !== undefined ? <span className="mr-1 font-mono tabular-nums after:content-['.']" data-action-card-question-number="">{number}</span> : null}
         <ActionCardPlainText value={field.label} />
         {field.required ? null : <OptionalMark />}

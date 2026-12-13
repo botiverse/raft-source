@@ -7,6 +7,7 @@ import { nextLiveAgentActivityExpiry } from "../../utils/liveAgentActivity";
 import type { LiveAgentActivityItem } from "../../utils/liveAgentActivity";
 import { useLiveAgentActivityStore } from "../../store/liveAgentActivityStore";
 import { useAgentTypingStore } from "../../store/agentTypingStore";
+import { useConversationFailedTurnStore } from "../message/conversationFailedTurnState";
 import { useAppearanceStore } from "../../store/appearanceStore";
 import { formatActivityTextDescriptor } from "../../utils/activity";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
@@ -23,6 +24,7 @@ export function useClearLiveAgentActivityOnServerChange(serverId: string | undef
   useLayoutEffect(() => {
     useLiveAgentActivityStore.getState().clear();
     useAgentTypingStore.getState().clear();
+    useConversationFailedTurnStore.getState().clear();
   }, [serverId]);
 }
 

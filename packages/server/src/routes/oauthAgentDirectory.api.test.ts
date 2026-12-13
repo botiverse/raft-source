@@ -123,7 +123,7 @@ for (const principal of ["human", "agent"] as const) {
   test(`agent directory never lists a personal assistant (${principal} token)`, async ({ app }) => {
     const f = await setup();
     const assistant = await createAgent(f.server.id, `assistant-${randomUUID().slice(0, 6)}`, {
-      runtime: "external", model: "external", creatorType: "user", creatorId: f.owner.id, kind: "personal_assistant",
+      runtime: "external", model: "external", creatorType: "user", creatorId: f.owner.id,
     });
     await getDb().update(agents).set({ assistantOwnerUserId: f.owner.id }).where(eq(agents.id, assistant.id));
     const bearer = await token(app.baseUrl, f, principal);

@@ -10,12 +10,12 @@ import { TestIntlProvider } from "./helpers/intl";
 import { NO_MARGIN_PLACES, marginPlacesStore } from "../src/apps/artifacts/artifactMarginPlaces";
 
 const commentsSlot = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }));
-vi.mock("../src/apps/artifacts/ArtifactCommentsContext", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/apps/artifacts/ArtifactCommentsContext")>()),
+vi.mock("../src/apps/artifacts/artifactCommentsContextRef", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/apps/artifacts/artifactCommentsContextRef")>()),
   useArtifactComments: () => commentsSlot.current,
 }));
-vi.mock("../src/apps/artifacts/ArtifactReviewContext", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/apps/artifacts/ArtifactReviewContext")>()),
+vi.mock("../src/apps/artifacts/artifactReviewContextRef", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/apps/artifacts/artifactReviewContextRef")>()),
   useArtifactReview: () => null,
 }));
 

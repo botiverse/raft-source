@@ -15,6 +15,12 @@ interface ReminderRecord {
   /** Historical due facts survive later lifecycle revisions until Server ack. */
   receipts: ReminderFireReceipt[];
   timer: unknown | null;
+  /**
+   * Wall-clock time a Server-requested fire retry (`rearmFireRequest`) is due.
+   * Set only while `timer` is that retry timer, so a resync re-arm keeps the
+   * Server's retry delay instead of firing on `fireAt`.
+   */
+  retryAt?: number;
 }
 
 interface PersistedReminderRecord {
@@ -259,7 +265,12 @@ export interface ReminderCacheOptions {
     firedAtClient: string;
     retryDeadlineAt: string;
   }) => ReminderPhaseTransitionEvidence | void;
-  /** Max ms ahead we'll schedule a setTimeout. */
+  /**
+   * Longest single wait before the wall clock is rechecked. Timers run on the
+   * monotonic clock, which stops while the machine sleeps, so a long wait
+   * fires late by the sleep time; short waits that re-arm against `now()`
+   * bound that lateness.
+   */
   maxDelayMs?: number;
   /** Server/App/Agent-scoped carriers for pending-fire receipts only. */
   storageForAgent?: (agentId: string) => ScopedAppStorage;
@@ -273,6 +284,11 @@ export interface ReminderCacheOptions {
   fireRetryMaxAttempts?: number;
   /** Wall-clock retry ceiling, persisted across process restarts. */
   fireRetryDeadlineMs?: number;
+  /**
+   * Ceiling of the backoff once the budget is spent and the Server already
+   * accepted the fire but the agent could not be woken (#proj-deploy:#39).
+   */
+  fireRetryEscalationMaxDelayMs?: number;
   /** Reconciliation after unknown remote acceptance; does not renew the retry budget. */
   fireReconcileDelayMs?: number;
   /** Test seam; production jitters the persisted cadence across owners. */
@@ -290,11 +306,22 @@ export interface ReminderCacheOptions {
   persistForTesting?: (storage: ScopedAppStorage, payload: string) => void;
 }
 
-const DEFAULT_MAX_DELAY_MS = 24 * 60 * 60 * 1000;
+const DEFAULT_MAX_DELAY_MS = 60_000;
+/** Ceiling for a Server-requested fire retry delay; independent of the wall-clock recheck. */
+const MAX_FIRE_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_FIRE_RETRY_DELAY_MS = 1_000;
 const DEFAULT_FIRE_RETRY_MAX_DELAY_MS = 60_000;
 const DEFAULT_FIRE_RETRY_MAX_ATTEMPTS = 8;
 const DEFAULT_FIRE_RETRY_DEADLINE_MS = 15 * 60 * 1_000;
+/**
+ * #proj-deploy:#39: an accepted fire whose agent can't be woken was retried
+ * every minute for as long as the agent stayed unwakeable (603 tries in 4 h
+ * on one Computer). Past the budget it now doubles from fireRetryMaxDelayMs
+ * up to this, and the agent's next Working -> Idle edge retries at once
+ * (retryAgentWakeNow), so the backoff never makes a reminder later than the
+ * agent's own return.
+ */
+const DEFAULT_FIRE_RETRY_ESCALATION_MAX_DELAY_MS = 30 * 60 * 1_000;
 const DEFAULT_FIRE_RECONCILE_DELAY_MS = 5 * 60 * 1_000;
 
 /**
@@ -315,6 +342,7 @@ export class ReminderCache {
   private readonly fireRetryMaxDelayMs: number;
   private readonly fireRetryMaxAttempts: number;
   private readonly fireRetryDeadlineMs: number;
+  private readonly fireRetryEscalationMaxDelayMs: number;
   private readonly fireReconcileDelayMs: number;
   private readonly reconciliationRandom: () => number;
   private readonly onRetryExhausted: ((exhaustion: ReminderRetryExhaustion) => void) | null;
@@ -340,6 +368,7 @@ export class ReminderCache {
     this.fireRetryMaxDelayMs = opts.fireRetryMaxDelayMs ?? DEFAULT_FIRE_RETRY_MAX_DELAY_MS;
     this.fireRetryMaxAttempts = opts.fireRetryMaxAttempts ?? DEFAULT_FIRE_RETRY_MAX_ATTEMPTS;
     this.fireRetryDeadlineMs = opts.fireRetryDeadlineMs ?? DEFAULT_FIRE_RETRY_DEADLINE_MS;
+    this.fireRetryEscalationMaxDelayMs = opts.fireRetryEscalationMaxDelayMs ?? DEFAULT_FIRE_RETRY_ESCALATION_MAX_DELAY_MS;
     this.fireReconcileDelayMs = opts.fireReconcileDelayMs ?? DEFAULT_FIRE_RECONCILE_DELAY_MS;
     this.reconciliationRandom = opts.reconciliationRandom ?? Math.random;
     this.onRetryExhausted = opts.onRetryExhausted ?? null;
@@ -352,6 +381,7 @@ export class ReminderCache {
       || !Number.isSafeInteger(this.fireRetryMaxAttempts)
       || this.fireRetryMaxAttempts < 1
       || this.fireRetryDeadlineMs <= 0
+      || !(this.fireRetryEscalationMaxDelayMs >= this.fireRetryMaxDelayMs)
       || !Number.isFinite(this.fireReconcileDelayMs)
       || this.fireReconcileDelayMs <= 0
     ) {
@@ -499,6 +529,14 @@ export class ReminderCache {
             ? "stale"
             : "rejected",
         );
+        if (record.job !== null && record.ownerAgentId === job.ownerAgentId && record.version === job.version) {
+          // Same revision, still scheduled: the snapshot carries nothing new,
+          // but it arrives on every (re)connect, which is how a machine
+          // waking from sleep resyncs. The armed timer ran on the monotonic
+          // clock, which stopped during sleep, so re-arm from the wall clock:
+          // a reminder that came due while asleep fires now.
+          this.rearmFromWallClock(reminderId, record);
+        }
         if (record.job === null) {
           // The only shape that leaves a scheduled reminder silently unarmed:
           // a same-revision tombstone makes every later snapshot entry stale.
@@ -571,6 +609,63 @@ export class ReminderCache {
       }
     }
     return outcomes;
+  }
+
+  /**
+   * #triage:#778: a fire the Server accepted that the agent has not
+   * acknowledged, re-sent in its snapshot. Without a local receipt for that
+   * revision (the agent moved here, or its copy is gone), it becomes one
+   * already accepted and fired, and goes the same way as any accepted fire:
+   * dispatchFire presents it and, if the agent can't be woken, the same
+   * retries and backoff. No fire request, so the Server row is untouched.
+   *
+   * "receipt_present" when this Computer already holds the revision (a fire
+   * still retrying here, or woken and waiting for its read): nothing changes.
+   * Call only when the agent's Inbox has no item for it either.
+   */
+  adoptUnseenFire(job: ReminderJob, input: { firedAt: string; catchup: boolean }): "adopted" | "receipt_present" | "not_synchronized" | "persist_failed" {
+    if (!this.synchronizedAgents.has(job.ownerAgentId)) return "not_synchronized";
+    const identity = createReminderDueIdentity({
+      ownerAgentId: job.ownerAgentId,
+      reminderId: job.reminderId,
+      version: job.version,
+    });
+    let record = this.records.get(job.reminderId);
+    if (record && findReceipt(record, identity)) return "receipt_present";
+    if (!record) {
+      record = { ownerAgentId: job.ownerAgentId, version: job.version, job: null, receipts: [], timer: null };
+      this.records.set(job.reminderId, record);
+    }
+    const receipt: ReminderFireReceipt = {
+      job,
+      requestId: randomUUID(),
+      firedAtClient: input.firedAt,
+      catchup: input.catchup,
+      wakeEnqueued: false,
+      serverAcked: true,
+      serverFired: true,
+      itemConsumed: false,
+      retryAttempt: 0,
+      retryNextAttemptAt: null,
+      retryDeadlineAt: new Date(this.clock.now() + this.fireRetryDeadlineMs).toISOString(),
+      retryTerminal: null,
+      phaseTruth: {
+        fired: missingPhase(true),
+        app_item_materialized: unobservedPhase(),
+        wake_request_accepted: unobservedPhase(),
+      },
+    };
+    record.receipts.push(receipt);
+    try {
+      this.persist();
+    } catch (error) {
+      // Not durable, so not started: the next snapshot offers it again.
+      record.receipts.splice(record.receipts.indexOf(receipt), 1);
+      logger.error(`[ReminderCache] unseen fire persistence failed for ${job.reminderId}`, error);
+      return "persist_failed";
+    }
+    if (this.started) this.dispatchFire(receipt);
+    return "adopted";
   }
 
   clear(): void {
@@ -666,13 +761,11 @@ export class ReminderCache {
     this.clearFireRetry(identity);
     if (record.version === identity.version && record.job === null) {
       record.job = receipt.job;
+      const retryDelayMs = Math.max(1, Math.min(MAX_FIRE_RETRY_AFTER_MS, retryAfterMs));
       record.timer = this.started
-        ? this.scheduleTimer(
-            receipt.job,
-            receipt.job.reminderId,
-            Math.max(1, Math.min(this.maxDelayMs, retryAfterMs)),
-          )
+        ? this.scheduleTimer(receipt.job, receipt.job.reminderId, retryDelayMs)
         : null;
+      record.retryAt = record.timer ? this.clock.now() + retryDelayMs : undefined;
     }
     this.persist();
     return true;
@@ -705,8 +798,26 @@ export class ReminderCache {
     return true;
   }
 
+  /**
+   * Replace a live schedule timer with one computed from the wall clock now.
+   * Only one timer exists before and after, and the fire path's version check
+   * is unchanged, so this cannot double-fire. A Server-requested retry keeps
+   * its own wall-clock due time; a fired reminder (job null) is never re-armed.
+   */
+  private rearmFromWallClock(reminderId: string, record: ReminderRecord): void {
+    if (!this.started || !record.job) return;
+    const retryAt = record.retryAt;
+    // A live job with no timer (armed while stopped, or an upsert before the
+    // owner synced) is armed here too: the snapshot is authoritative.
+    if (record.timer) this.clock.clearTimeout(record.timer);
+    record.timer = retryAt === undefined
+      ? this.scheduleTimer(record.job, reminderId)
+      : this.scheduleTimer(record.job, reminderId, Math.max(1, retryAt - this.clock.now()));
+  }
+
   /** Clear a record's schedule timer and say why, so an unarmed reminder can be attributed from runner.log. */
   private clearJobTimer(reminderId: string, record: ReminderRecord, reason: string): void {
+    record.retryAt = undefined;
     if (!record.timer) return;
     this.clock.clearTimeout(record.timer);
     record.timer = null;
@@ -717,7 +828,8 @@ export class ReminderCache {
     job: ReminderJob,
     reminderId: string,
     retryDelayMs?: number,
-    reason: "schedule" | "rearm" = "schedule",
+    /** Wall-clock recheck re-arm: runs every maxDelayMs, so it is not logged. */
+    recheck = false,
   ): unknown {
     const fireAt = Date.parse(job.fireAt);
     if (Number.isNaN(fireAt)) {
@@ -725,9 +837,11 @@ export class ReminderCache {
       return null;
     }
     const delay = retryDelayMs ?? Math.max(0, Math.min(this.maxDelayMs, fireAt - this.clock.now()));
-    logger.info(
-      `[ReminderCache] timer armed ${reminderId} v${job.version} fireAt=${job.fireAt} in ${delay}ms (${retryDelayMs === undefined ? reason : "retry"})`,
-    );
+    if (!recheck) {
+      logger.info(
+        `[ReminderCache] timer armed ${reminderId} v${job.version} fireAt=${job.fireAt} in ${delay}ms (${retryDelayMs === undefined ? "schedule" : "retry"})`,
+      );
+    }
     return this.clock.setTimeout(() => {
       const current = this.records.get(reminderId);
       if (!current?.job || current.version !== job.version) {
@@ -737,7 +851,7 @@ export class ReminderCache {
         return;
       }
       if (retryDelayMs === undefined && fireAt > this.clock.now()) {
-        current.timer = this.scheduleTimer(job, reminderId, undefined, "rearm");
+        current.timer = this.scheduleTimer(job, reminderId, undefined, true);
         return;
       }
       const firedAtClient = new Date(this.clock.now()).toISOString();
@@ -746,6 +860,7 @@ export class ReminderCache {
       logger.info(`[ReminderCache] timer fired ${reminderId} v${job.version} requestId=${requestId} catchup=${catchup}`);
       current.job = null;
       current.timer = null;
+      current.retryAt = undefined;
       const receipt: ReminderFireReceipt = {
         job,
         requestId,
@@ -993,7 +1108,7 @@ export class ReminderCache {
       // obligation instead of converting a bounded alert into data loss.
       receipt.retryTerminal!.attempts = receipt.retryAttempt;
       receipt.retryNextAttemptAt = new Date(
-        this.clock.now() + this.fireRetryMaxDelayMs,
+        this.clock.now() + this.escalationDelayMs(receipt),
       ).toISOString();
     } else {
       receipt.retryTerminal = exhaustion;
@@ -1016,6 +1131,120 @@ export class ReminderCache {
       }, Math.max(0, Date.parse(receipt.retryNextAttemptAt!) - this.clock.now()));
       this.fireRetryTimers.set(key, timer);
     }
+  }
+
+  /**
+   * Delay before the next try of an accepted fire whose agent could not be
+   * woken, once the budget is spent: fireRetryMaxDelayMs doubled per try past
+   * the budget, up to fireRetryEscalationMaxDelayMs. Never given up.
+   */
+  private escalationDelayMs(receipt: ReminderFireReceipt): number {
+    const past = Math.max(0, receipt.retryAttempt - this.fireRetryMaxAttempts);
+    return Math.min(
+      this.fireRetryEscalationMaxDelayMs,
+      this.fireRetryMaxDelayMs * 2 ** Math.min(past, 30),
+    );
+  }
+
+  /**
+   * The agent can be woken now (its Working -> Idle edge): try each of its
+   * accepted fires that has not woken it yet at once, instead of at the end of
+   * its backoff. Same path and identity as a timed retry, so one that is
+   * already in flight is left alone.
+   */
+  retryAgentWakeNow(agentId: string): number {
+    if (!this.started) return 0;
+    let retried = 0;
+    for (const record of this.records.values()) {
+      for (const receipt of [...record.receipts]) {
+        if (
+          receipt.job.ownerAgentId !== agentId
+          || !receipt.serverAcked
+          || !receipt.serverFired
+          || receipt.wakeEnqueued
+          || isRetryObligationTerminal(receipt)
+        ) continue;
+        const key = receiptKey(receiptIdentity(receipt));
+        if (this.dispatchingReceipts.has(key) || !this.fireRetryTimers.has(key)) continue;
+        this.clearFireRetry(receiptIdentity(receipt));
+        this.dispatchFire(receipt);
+        retried += 1;
+      }
+    }
+    return retried;
+  }
+
+  /**
+   * The agent was stopped by its owner, deleted, or moved off this Computer
+   * (agent:stop reason): stop retrying to wake it.
+   *
+   * - Deleted or moved: its accepted fires that have not woken it are dropped.
+   * - Stopped by its owner: one whose Inbox item exists is handed to the
+   *   agent's next start, which shows the item (it is marked woken, so no
+   *   timer is left; the receipt stays until the item is read, as any woken
+   *   fire's does). One without its item yet keeps retrying with the backoff,
+   *   so it is not lost.
+   */
+  endAgentWakeRetries(agentId: string, reason: "owner_stop" | "deleted" | "migrated"): number {
+    let ended = 0;
+    for (const record of this.records.values()) {
+      for (const receipt of [...record.receipts]) {
+        if (
+          receipt.job.ownerAgentId !== agentId
+          || !receipt.serverAcked
+          || receipt.wakeEnqueued
+        ) continue;
+        if (reason === "owner_stop" && !receipt.itemConsumed) {
+          if (!receipt.phaseTruth.app_item_materialized.state) continue;
+          receipt.wakeEnqueued = true;
+          receipt.retryTerminal = null;
+          receipt.retryNextAttemptAt = null;
+        } else {
+          record.receipts.splice(record.receipts.indexOf(receipt), 1);
+        }
+        this.clearFireRetry(receiptIdentity(receipt));
+        ended += 1;
+      }
+    }
+    if (ended > 0) this.persist();
+    return ended;
+  }
+
+  /**
+   * The agent left this Computer (moved away, or deleted): nothing of its
+   * schedule may fire or retry here any more. Its schedule timers and records
+   * go, and so does every fire that still waits on the Server or on a wake
+   * (its fire request, its retries, its reconciliation), so none of them sends
+   * again. The Server keeps the authority: a due reminder it did not accept is
+   * still due there, and one it accepted is offered to the agent's next
+   * Computer as an unseen fire (adoptUnseenFire). Only a fire that already
+   * woke the agent and waits for its item to be read is kept; it has no timer
+   * and sends nothing, and it lets that item still be read here if the agent
+   * stays. The owner counts as not synchronized again, so the next
+   * authoritative snapshot (if the agent stays, or comes back) re-arms it as
+   * on a first sync.
+   */
+  forgetOwner(agentId: string): { schedules: number; receipts: number; requestIds: string[] } {
+    let schedules = 0;
+    const requestIds: string[] = [];
+    for (const [reminderId, record] of [...this.records]) {
+      if (record.ownerAgentId !== agentId && !record.receipts.some((receipt) => receipt.job.ownerAgentId === agentId)) continue;
+      if (record.ownerAgentId === agentId) {
+        if (record.job) schedules += 1;
+        this.clearJobTimer(reminderId, record, "owner_departed");
+        record.job = null;
+      }
+      for (const receipt of [...record.receipts]) {
+        if (receipt.job.ownerAgentId !== agentId || (receipt.serverAcked && receipt.wakeEnqueued)) continue;
+        record.receipts.splice(record.receipts.indexOf(receipt), 1);
+        this.clearFireRetry(receiptIdentity(receipt));
+        requestIds.push(receipt.requestId);
+      }
+      if (record.ownerAgentId === agentId && record.receipts.length === 0) this.records.delete(reminderId);
+    }
+    this.synchronizedAgents.delete(agentId);
+    if (requestIds.length > 0) this.persist();
+    return { schedules, receipts: requestIds.length, requestIds };
   }
 
   private reconciliationDelayMs(): number {

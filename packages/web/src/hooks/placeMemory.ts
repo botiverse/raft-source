@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import { useLocation } from "react-router-dom";
 import { resolveSearchOverlayBackground } from "../features/search/searchOverlayLocation";
 import { isRailMode, placeOf, tabAlwaysLandsHome, tabHome } from "../navigation/surfaces";
-import type { PlaceContext, RailMode } from "../navigation/surfaces";
+import type { RailMode } from "../navigation/surfaces";
 import { useServerStore } from "../store/serverStore";
 import { LEGACY_LAST_LOCATION_KEY, LEGACY_SERVER_SURFACE_PREFIX, LEGACY_TAB_MEMORY_PREFIX, PLACE_STORAGE_PREFIX } from "./placeMemoryKeys";
 
@@ -47,8 +47,7 @@ let legacyMigrated = false;
  * surface (`slock:serverSurface:v1:<slug>`) kept whole addresses, panes
  * included. Read once through the place allowlist into the place store (not
  * over a place already there), then deleted, with the old `/` start's
- * `slock:last-location`. The viewer's own assistant's DM is not known here:
- * usePlaceMemory drops it from Chat once it is (forgetOwnAssistantDm).
+ * `slock:last-location`.
  */
 function migrateLegacyPlaces(): void {
   if (legacyMigrated) return;
@@ -112,23 +111,6 @@ function writePlace(serverSlug: string, tab: RailMode, place: string): void {
   }
 }
 
-/**
- * A Chat place that is the viewer's own assistant's DM (migrated, or saved
- * before the assistant was known) is dropped, as the place store's table says
- * it is none; Chat then lands on its home until another conversation is shown.
- */
-function forgetOwnAssistantDm(serverSlug: string, assistantDmId: string): void {
-  const current = readPlaces(serverSlug);
-  const chat = current.places.chat;
-  if (chat === undefined || placeOf(chat, serverSlug, { assistantDmId }) !== null) return;
-  const { chat: _dropped, ...places } = current.places;
-  try {
-    localStorage.setItem(placesKey(serverSlug), JSON.stringify({ tab: current.tab === "chat" ? null : current.tab, places }));
-  } catch {
-    // localStorage may throw in private mode / quota exhaustion — best-effort.
-  }
-}
-
 /** The viewer's role on `serverSlug` as the server store has it (the list, else the current server). */
 function isGuestOn(serverSlug: string): boolean {
   const { servers, current } = useServerStore.getState();
@@ -136,7 +118,7 @@ function isGuestOn(serverSlug: string): boolean {
   return server?.role === "guest";
 }
 
-export interface PlaceViewer extends PlaceContext {
+export interface PlaceViewer {
   guest?: boolean;
   phone?: boolean;
 }
@@ -146,8 +128,8 @@ export interface PlaceViewer extends PlaceContext {
  * bar), or with no tab in its last tab (a server switch, the `/` start). The
  * remembered page with its page params, else the tab's home (the server's
  * root with nothing remembered at all). A stored place is checked against the
- * route table again as it is read, so one saved by an older build, or the
- * viewer's own assistant's DM once it is known, never comes back.
+ * route table again as it is read, so one saved by an older build never
+ * comes back.
  * Without `viewer.guest`, the target server's role in the server store says whether the viewer is a guest.
  */
 export function placeFor(serverSlug: string, tab?: RailMode, viewer: PlaceViewer = {}): string {
@@ -157,26 +139,22 @@ export function placeFor(serverSlug: string, tab?: RailMode, viewer: PlaceViewer
   const asViewer = viewer.guest === undefined ? { ...viewer, guest: isGuestOn(serverSlug) } : viewer;
   if (tabAlwaysLandsHome(target, asViewer)) return tabHome(target, serverSlug);
   const raw = stored.places[target];
-  const remembered = typeof raw === "string" ? placeOf(raw, serverSlug, viewer) : null;
+  const remembered = typeof raw === "string" ? placeOf(raw, serverSlug) : null;
   return remembered?.tab === target ? remembered.place : tabHome(target, serverSlug);
 }
 
 /**
  * Mount once in the server layout: remembers each memorable page shown as
- * its tab's place and the server's last one. `assistantDmId` is the viewer's
- * own assistant's DM (useOwnAssistantDmId): undefined while not known yet.
+ * its tab's place and the server's last one.
  */
-export function usePlaceMemory(assistantDmId: string | null | undefined): void {
+export function usePlaceMemory(): void {
   const location = useLocation();
   const serverSlug = useServerStore((s) => s.current?.slug ?? null);
   const { pathname, search } = location;
-  // Not while the ⌘K palette floats over a page, which stays the place; nor
-  // a DM shown before the assistant is known, which may be its DM (no place):
-  // written once it is known.
+  // Not while the ⌘K palette floats over a page, which stays the place.
   const remembered = serverSlug
     && resolveSearchOverlayBackground(location) === null
-    && !(assistantDmId === undefined && pathname.startsWith(`/s/${serverSlug}/dm/`))
-    ? placeOf(`${pathname}${search}`, serverSlug, { assistantDmId })
+    ? placeOf(`${pathname}${search}`, serverSlug)
     : null;
   const tab = remembered?.tab ?? null;
   const place = remembered?.place ?? null;
@@ -185,11 +163,6 @@ export function usePlaceMemory(assistantDmId: string | null | undefined): void {
     if (!serverSlug || !tab || !place) return;
     writePlace(serverSlug, tab, place);
   }, [place, serverSlug, tab]);
-
-  useEffect(() => {
-    if (!serverSlug || !assistantDmId) return;
-    forgetOwnAssistantDm(serverSlug, assistantDmId);
-  }, [assistantDmId, serverSlug]);
 }
 
 /** Tests: run the one-time migration of the legacy keys again. */

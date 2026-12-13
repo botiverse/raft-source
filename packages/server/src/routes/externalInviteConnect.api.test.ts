@@ -18,7 +18,7 @@ import {
   users,
 } from "../db/schema";
 import { addHuman, canUserAccessChannel, createChannel, createJointChannelInvite } from "../services/channelService";
-import { runChannelConversionJob, startChannelToJointConversion } from "../services/channelConversionService";
+import { startChannelToJointConversion } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { __setExternalConnectSettleBarrierForTests, advanceExternalConnect, approveServerConnectRequest, ExternalConnectError } from "../services/externalInviteConnectService";
 import { requestAccountDeletion } from "../services/accountDeletion/requests";
@@ -28,6 +28,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import { captureEmails, login, seedUser, sha256, tokenOf } from "../test/externalInviteFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import { capturePaywallHits, captureRefusalSpans } from "../test/integration/paywallHits";
+import { failOnlineMoveAndRestore, runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // Connecting a server with an external invite, P2a-3 (#wg-rbac:#16): the
 // invitee's options, connecting directly or by approval, the interim Guest
@@ -142,8 +143,8 @@ async function channelType(id: string) {
 
 /** Makes the channel joint the way an admin's conversion does (host only). */
 async function convertToJoint(host: Awaited<ReturnType<typeof seedHost>>, channelId: string) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id });
-  const done = await runChannelConversionJob(job.id);
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id, mode: "fenced" });
+  const done = await runConversionJobToEnd(job.id);
   assert.equal(done.status, "done");
 }
 
@@ -223,7 +224,7 @@ test("the page lists the invitee's servers: direct where they administer, approv
   assert.equal((await (await page(app.baseUrl, invitee, other.token)).json() as { connectPhase?: string }).connectPhase, undefined);
 
   // Joint: the page still works (it used to 404 for anything not private), with the Guest option (P3).
-  await runChannelConversionJob(await conversionJobOf(other.id));
+  await runConversionJobToEnd(await conversionJobOf(other.id));
   await runChannelConversionWorkerPass();
   assert.equal(await channelType(room.id), "joint");
   const joint = await expectStatus(await page(app.baseUrl, invitee, invite.token), 200) as unknown as { options: { guest: boolean; connect: { servers: Array<{ id: string }> } } };
@@ -440,7 +441,7 @@ test("P3: a channel with a Guest connects, carrying the Guest into the joint cha
   const carried = await seedInvite(host, withGuest.id, invitee.email);
   // The Guest no longer blocks it (guests_present before P3).
   await expectStatus(await connect(app.baseUrl, invitee, carried.token, target.id), 202);
-  assert.equal((await runChannelConversionJob(await conversionJobOf(carried.id))).status, "done");
+  assert.equal((await runConversionJobToEnd(await conversionJobOf(carried.id))).status, "done");
   assert.equal(await channelType(withGuest.id), "joint");
   const [binding] = await getDb().select({ role: serverMembers.role, guestChannelId: serverMembers.guestChannelId }).from(serverMembers)
     .where(and(eq(serverMembers.serverId, host.server.id), eq(serverMembers.userId, boundGuest.id)));
@@ -453,11 +454,12 @@ test("P3: a channel with a Guest connects, carrying the Guest into the joint cha
   const guestToBe = await person(app.baseUrl, "cx-guest-to-be");
   const guestInvite = await seedInvite(host, room.id, guestToBe.email);
   await expectStatus(await connect(app.baseUrl, invitee, invite.token, target.id), 202);
-  // While the conversion holds its fence, the writer fence answers.
-  await expectStatus(await acceptAsGuest(app.baseUrl, guestToBe, guestInvite.token), 409, "channel_conversion_in_progress");
-  // The conversion rolls back: the channel is writable again, but until the
-  // worker returns the invite to pending the reservation still holds it.
-  const failed = await runChannelConversionJob(await conversionJobOf(invite.id), { failBeforePhase: "verify" });
+  // While the online move runs (no fence), the reservation answers.
+  await expectStatus(await acceptAsGuest(app.baseUrl, guestToBe, guestInvite.token), 409, "connect_in_progress");
+  // The conversion rolls back (the move fails and is run back): the channel
+  // is restored, but until the worker returns the invite to pending the
+  // reservation still holds it.
+  const failed = await failOnlineMoveAndRestore(await conversionJobOf(invite.id));
   assert.equal(failed.status, "failed");
   assert.equal(await channelType(room.id), "private");
   await expectStatus(await acceptAsGuest(app.baseUrl, guestToBe, guestInvite.token), 409, "connect_in_progress");
@@ -501,7 +503,7 @@ test("one connection per channel at a time; revoke is refused during the convers
   // The conversion commits (its finalize moves the invite to the connection
   // step); the worker has not connected yet. Now revoke goes through, and the
   // worker never connects a revoked invite.
-  assert.equal((await runChannelConversionJob(await conversionJobOf(invite.id))).status, "done");
+  assert.equal((await runConversionJobToEnd(await conversionJobOf(invite.id))).status, "done");
   assert.equal((await inviteRow(invite.id)).connectPhase, "connection");
   const relisted = await (await fetch(`${app.baseUrl}/api/channels/${room.id}/external-invites`, {
     headers: { Authorization: `Bearer ${host.owner.token}`, "X-Server-Id": host.server.id },
@@ -612,7 +614,7 @@ test("a conversion that rolls back returns the invite to pending and emails the 
   const room = await host.room();
   const invite = await seedInvite(host, room.id, invitee.email);
   await expectStatus(await connect(app.baseUrl, invitee, invite.token, target.id), 202);
-  const failed = await runChannelConversionJob(await conversionJobOf(invite.id), { failBeforePhase: "move_parent_messages" });
+  const failed = await failOnlineMoveAndRestore(await conversionJobOf(invite.id));
   assert.equal((failed.progress as { rollbackState?: string }).rollbackState, "restored");
 
   const mail = captureEmails();
@@ -643,7 +645,7 @@ test("after the conversion commits, the connection step is durable: a crash befo
   const invite = await seedInvite(host, room.id, invitee.email);
   await expectStatus(await connect(app.baseUrl, invitee, invite.token, target.id), 202);
   // The job finishes in its own commits and the process "crashes" before any connect step.
-  assert.equal((await runChannelConversionJob(await conversionJobOf(invite.id))).status, "done");
+  assert.equal((await runConversionJobToEnd(await conversionJobOf(invite.id))).status, "done");
   const afterFinalize = await inviteRow(invite.id);
   assert.deepEqual({ status: afterFinalize.status, phase: afterFinalize.connectPhase }, { status: "connecting", phase: "connection" });
 
@@ -665,7 +667,7 @@ test("a joiner who left the server after the conversion: no connection, the chan
   const invite = await seedInvite(host, room.id, requester.email);
   const requested = await expectStatus(await requestApproval(app.baseUrl, requester, invite.token, target.id, approver.id), 201) as { requestId?: string };
   await expectStatus(await call(app.baseUrl, approver, "POST", `server-connect-requests/${requested.requestId}/approve`), 202);
-  assert.equal((await runChannelConversionJob(await conversionJobOf(invite.id))).status, "done");
+  assert.equal((await runConversionJobToEnd(await conversionJobOf(invite.id))).status, "done");
   await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, target.id), eq(serverMembers.userId, requester.id)));
   await runChannelConversionWorkerPass();
   assert.equal((await inviteRow(invite.id)).status, "pending");
@@ -1003,7 +1005,7 @@ test("revoke after the conversion job ended: allowed whether or not it restored 
   const invite = await seedInvite(host, room.id, invitee.email);
   await expectStatus(await connect(app.baseUrl, invitee, invite.token, target.id), 202);
   const jobId = await conversionJobOf(invite.id);
-  assert.equal((await runChannelConversionJob(jobId, { failBeforePhase: "verify" })).status, "failed");
+  assert.equal((await failOnlineMoveAndRestore(jobId)).status, "failed");
   // A worker read the reservation and pauses right before settling it.
   let resume!: () => void;
   const paused = new Promise<void>((resolve) => { resume = resolve; });

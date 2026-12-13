@@ -9,7 +9,7 @@ import { unknownRouteBody } from "../lib/unknownRoute";
 import { seedBoundGuest } from "../test/guestFixture";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY, isRefusalCode, refusalSentenceProblem } from "@botiverse/raft-shared";
+import { ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY, formatAgentMessageLine, isRefusalCode, refusalSentenceProblem, type AgentMessageLike } from "@botiverse/raft-shared";
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { and, eq, isNull } from "drizzle-orm";
@@ -1967,7 +1967,7 @@ test("reconnecting a connector in place needs the connector's creator or an owne
   });
 });
 
-test("#proj-assistant:#23: a personal assistant binds only its owner's connection, an agent-made agent none, and what is bound can still be cleared", async ({ app }) => {
+test("#proj-assistant:#23: an agent-made agent has no owner, so nobody binds or starts a connection for it", async ({ app }) => {
   await withEnv(async () => {
     const fake = await startFakeProvider();
     try {
@@ -1975,44 +1975,23 @@ test("#proj-assistant:#23: a personal assistant binds only its owner's connectio
       await configure(fake, a);
       const created = await createHosted(a.owner, "conn-owner-agent");
       await drainAgentRuntimeProvisions();
-      // Artea's case: a person who is an admin, with a personal assistant. Being its owner and an admin must not
-      // let it use another person's account. The assistant owner wins over who created the row.
-      await getDb().update(agents).set({ assistantOwnerUserId: a.adminId }).where(eq(agents.id, created.id));
       const statusPath = `/provision/agents/by-raft-agent/${created.id}/connections/github?raftServerId=${a.server.id}`;
       const connectors = [
-        { id: "ctr_own", account: "mine", creatorRaftUserId: a.adminId, createdAt: "2026-09-29T00:00:00.000Z", current: false },
         { id: "ctr_other", account: "TennyZhuang", creatorRaftUserId: a.ownerId, createdAt: "2026-09-29T00:00:00.000Z", current: true },
         { id: "ctr_spare", account: "TennyZhuang", creatorRaftUserId: a.ownerId, createdAt: "2026-09-29T00:00:00.000Z", current: false },
       ];
       fake.setFallback((request) => {
         if (request.method === "GET" && request.path === statusPath) return { status: 200, body: { connected: true, connectorId: "ctr_other", account: "TennyZhuang", connectors } };
-        if (request.method === "PUT" && request.path === statusPath) return { status: 200, body: {} };
-        if (request.method === "DELETE" && request.path === statusPath) return { status: 204 };
         return { status: 500, body: { error: { code: "unexpected", message: `${request.method} ${request.path}` } } };
       });
       const path = `/agents/${created.id}/connections/github`;
-      const puts = () => fake.requests.filter((request) => request.method === "PUT");
 
-      const refused = await a.admin.send("PUT", path, { connectorId: "ctr_spare" });
-      const refusedBody = await refused.json() as { code: string };
-      assert.deepEqual([refused.status, refusedBody.code], [403, "agent_connection_owner_required"], "an admin can't bind someone else's account to their own assistant");
-      assert.equal(puts().length, 0);
-
-      const listed = await (await a.admin.get(path)).json() as { canConnectNew: boolean; connectors: { id: string; assignable: boolean; canManage: boolean }[] };
-      assert.deepEqual(listed.connectors.map((c) => [c.id, c.assignable]), [["ctr_own", true], ["ctr_other", false]], "the spare is not offered; the current one can be cleared");
-      assert.equal(listed.canConnectNew, true, "its owner can connect a new account");
-      assert.equal(listed.connectors.find((c) => c.id === "ctr_other")?.canManage, true);
-
-      assert.equal((await a.admin.send("PUT", path, { connectorId: "ctr_own" })).status, 200, "its own connection binds");
-      assert.deepEqual(JSON.parse(puts().at(-1)!.body), { connectorId: "ctr_own", actingRaftUserId: a.adminId, actingRole: "creator" });
-      assert.equal((await a.admin.send("DELETE", path)).status, 204, "what is bound can still be cleared");
-
-      // An agent made by an agent has no owner: nobody can bind one or start a new one.
-      await getDb().update(agents).set({ assistantOwnerUserId: null, creatorType: "agent", creatorId: randomUUID() }).where(eq(agents.id, created.id));
+      await getDb().update(agents).set({ creatorType: "agent", creatorId: randomUUID() }).where(eq(agents.id, created.id));
       const noOwner = await a.owner.send("PUT", path, { connectorId: "ctr_spare" });
       assert.equal(((await noOwner.json()) as { code: string }).code, "agent_connection_owner_required");
       const noOwnerStart = await a.owner.send("POST", path, {});
       assert.equal(((await noOwnerStart.json()) as { code: string }).code, "agent_connection_owner_required");
+      assert.equal(fake.requests.filter((request) => request.method === "PUT").length, 0);
     } finally {
       await fake.close();
     }
@@ -2481,10 +2460,18 @@ test("the server fires a ready hosted Cindy's Day-2 recap once and posts her wak
       });
       const recap = await scheduleRecap(new Date(Date.now() - 1_000));
       const io = app.app.get("io") as never;
-      // The push fails: the wake must still be unread in her inbox.
+      // The push is dropped: the wake must still be unread in her inbox. Production delivers a channel message through
+      // deliverMessagesOnChannel, so the double answers there too (its deliverMessage alone is never called for the wake),
+      // and it records each push it was handed.
       const realOrchestrator = app.app.get("agentOrchestrator") as Record<string, unknown>;
+      const pushed: Array<{ agentId: string; payload: Record<string, unknown> }> = [];
+      const deliverMessage = async (agentId: string, payload: Record<string, unknown>) => {
+        pushed.push({ agentId, payload });
+        return { status: "dropped", reason: "agent_unavailable" };
+      };
       const orchestrator = Object.assign(Object.create(realOrchestrator), {
-        deliverMessage: async () => ({ status: "dropped", reason: "agent_unavailable" }),
+        deliverMessage,
+        deliverMessagesOnChannel: (_channelId: string, batch: ReadonlyArray<{ agentId: string; message: Record<string, unknown> }>) => batch.map(({ agentId, message }) => deliverMessage(agentId, message)),
       }) as never;
       const sweep = () => fireDueHostedCindyRecaps({ io, orchestrator });
       const wakes = async () => {
@@ -2505,6 +2492,31 @@ test("the server fires a ready hosted Cindy's Day-2 recap once and posts her wak
       const posted = await wakes();
       assert.equal(posted.length, 1);
       assert.equal(posted[0]!.messageType, "system");
+      // The stored string, whole.
+      const wakeFirst = "Reminder fired: D2 recap: explain wake; recap yesterday; next step; ask about daily recap.";
+      const wakeSecond = `This reminder was set by the system when onboarding began (reminder ${recap.id}). Reply in this thread.`;
+      assert.equal(posted[0]!.content, `${wakeFirst}\n${wakeSecond}`);
+      // Regression guard: the reminder's title is a quoted value (its owner can retitle the row), and the second line is Raft's own,
+      // marked over its line break; the reserved key never leaves the Server.
+      const wakeLead = "Reminder fired: ";
+      const wakeTitle = wakeFirst.slice(wakeLead.length);
+      assert.deepEqual(posted[0]!.systemParts, [{ key: "title", start: wakeLead.length, end: wakeFirst.length }, { key: "raft_line", start: wakeFirst.length, end: wakeFirst.length + 1 }]);
+      // The push the orchestrator was handed for her (the double answered `dropped`): `content` the whole string, the text cut at the mark.
+      const push = pushed.find((entry) => entry.agentId === cindy.id && entry.payload.message_id === posted[0]!.id);
+      assert.ok(push, JSON.stringify(pushed.map((entry) => [entry.agentId, entry.payload.message_id])));
+      assert.equal(push.payload.content, posted[0]!.content);
+      assert.deepEqual(push.payload.system_parts, [{ kind: "raft", text: wakeLead }, { kind: "quoted", key: "title", text: wakeTitle }, { kind: "raft", line: true, text: `\n${wakeSecond}` }]);
+      assert.equal(JSON.stringify(push.payload).includes("raft_line"), false);
+      // In the frames writing she reads the title in a value frame and the second line behind the lead of Raft's lines; in the writing from before, the stored string, as ever.
+      const framed = formatAgentMessageLine(push.payload as AgentMessageLike, "cli", { frames: true });
+      assert.deepEqual(framed.split("\n").slice(1), [`  ↳ ${wakeSecond}`, "[raft value of=msg key=title]", `│ ${wakeTitle}`]);
+      assert.ok(framed.split("\n")[0]!.endsWith(`frames=1] @system: ${wakeLead}<title>`), framed);
+      const unframed = formatAgentMessageLine(push.payload as AgentMessageLike, "cli", { frames: false });
+      assert.ok(unframed.endsWith(`] @system: ${wakeFirst}\n  │ ${wakeSecond}`), unframed);
+      assert.equal(unframed, formatAgentMessageLine({ ...push.payload, system_parts: undefined } as AgentMessageLike, "cli", { frames: false }));
+      assert.equal(unframed.includes("↳"), false);
+      // The title's placeholder and its frame's header line are what the frames writing adds to the stored string's print.
+      assert.equal(Buffer.byteLength(framed) - Buffer.byteLength(formatAgentMessageLine({ ...push.payload, system_parts: undefined } as AgentMessageLike, "cli", { frames: true })), Buffer.byteLength("<title>\n[raft value of=msg key=title]\n│ "));
       const facts = await getDb().select().from(inboxNotificationFacts).where(eq(inboxNotificationFacts.messageId, posted[0]!.id));
       const cindyFact = facts.find((f) => f.receiverType === "agent" && f.receiverId === cindy.id);
       assert.equal(cindyFact?.unreadEligible, true, "unread in Cindy's inbox even though the push was dropped");

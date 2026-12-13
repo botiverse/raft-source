@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach } from "vitest";
-import { DATA_EXPORT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { BasicTracer, DATA_EXPORT_FEATURE_FLAG_KEY, MemoryTraceSink } from "@botiverse/raft-shared";
 import type { DataExportKind } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
@@ -17,6 +17,7 @@ import { proofForDeviceLogin } from "../services/sessionIssueGate";
 import { createSession } from "../services/sessionService";
 import { __setStorageForTests, resetStorageForTests } from "../services/storageService";
 import { MemoryExportStorage, scriptedProducer, setDataExportFlag, zipEntryNames } from "../test/dataExportFixture";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
 import { createApiTest } from "../test/integration/apiTest";
 import { signInForTest, signInThroughSecondStepForTest } from "../test/integration/credentials";
 import { enrollSecondFactor, useTotpSecretKey } from "../test/integration/secondFactor";
@@ -494,4 +495,58 @@ test("the owner's context switch (/data-export-settings) and the server export's
   assert.deepEqual([refused.status, refused.body.code], [403, "data_export_owner_only"]);
   assert.equal((await call(app.baseUrl, "GET", `${ME}/summary`, memberSession!.token)).status, 404, "the personal mount has none");
   assert.equal((await call(app.baseUrl, "GET", SERVER(server.id), ownerSession!.token, undefined, scoped(server.id))).body.closed, false);
+});
+
+test("a refused download names its case on the request span (refusal_reason), the answer unchanged; the inline run is traced under its durable task", async ({ app, seed }) => {
+  await setDataExportFlag(true);
+  oneBatch("personal");
+  const sink = new MemoryTraceSink();
+  app.app.set("serverTracer", new BasicTracer({ sink }));
+  const human = await seed.human(passwordUser);
+  const { token } = await oldSession(human.id);
+  const created = await call(app.baseUrl, "POST", ME, token, { scope: personalScope, password: "password123" });
+  assert.equal(created.status, 202, JSON.stringify(created.body));
+  const ready = await settled(created.body.export.id);
+  assert.equal(ready.status, "ready");
+  const [run] = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.data_export.generate"));
+  const task = sink.getAllSpans().find((span) => span.name === "server.durable_task.run");
+  assert.equal(run?.context.parentSpanId, task?.context.spanId, "the first attempt has its durable task span");
+  assert.deepEqual([run?.attrs?.export_kind, run?.attrs?.outcome, run?.attrs?.volume_count], ["personal", "ready", 1]);
+
+  const download = (path = `${ME}/${ready.id}/download`, as = token, body: Json = { volume: 1 }, headers: Record<string, string> = {}) => call(app.baseUrl, "POST", path, as, body, headers);
+  const setRow = (set: Partial<typeof dataExports.$inferInsert>) => getDb().update(dataExports).set(set).where(eq(dataExports.id, ready.id));
+  const answers: Array<[number, string]> = [];
+  const expect = async (res: Promise<Res>, status: number, code: string) => {
+    const answered = await res;
+    assert.deepEqual([answered.status, answered.body.code], [status, code]);
+    answers.push([status, code]);
+  };
+  await expect(download(undefined, (await signInForTest(human.id)).token), 403, "data_export_session_too_new");
+  await expect(download(`${ME}/00000000-0000-4000-8000-000000000009/download`), 404, "data_export_not_found");
+  await expect(download(undefined, (await oldSession((await seed.human()).id)).token), 404, "data_export_not_found");
+  const own = await seed.server({ owner: human });
+  await expect(download(`${SERVER(own.id)}/${ready.id}/download`, token, { volume: 1 }, scoped(own.id)), 404, "data_export_not_found");
+  await expect(download(undefined, token, { volume: 2 }), 404, "data_export_volume_not_found");
+  __setStorageForTests(null);
+  await expect(download(), 409, "data_export_not_ready");
+  __setStorageForTests(storage);
+  dataExportProducers.unregister("personal");
+  dataExportProducers.register(scriptedProducer({ kind: "personal", batches: [], authorize: () => ({ ok: false, code: "data_export_not_authorized", error: "You can no longer download this export." }) }));
+  await expect(download(), 403, "data_export_not_authorized");
+  await setRow({ expiresAt: new Date(Date.now() - 1000) });
+  await expect(download(), 409, "data_export_not_ready");
+  await setRow({ status: "expired" });
+  await expect(download(), 409, "data_export_not_ready");
+  await setRow({ status: "running" });
+  await expect(download(), 409, "data_export_not_ready");
+  await setRow({ status: "failed", errorCode: "stuck" });
+  await expect(download(), 409, "data_export_not_ready");
+  await setRow({ status: "deleted", deletedAt: new Date() });
+  await expect(download(), 404, "data_export_not_found");
+
+  const spans = await waitForRequestSpans(() => sink.getAllSpans().filter((span) => span.name === "server.http.request" && String(span.attrs?.["http.route"]).endsWith("/download")), answers.length);
+  assert.deepEqual(spans.map((span) => [span.attrs?.status_code, span.attrs?.error_code, span.attrs?.refusal_reason]), answers.map(([status, code], i) => [status, code, [
+    "session_too_new", "not_found", "not_requester", "other_mount", "volume_not_found", "storage_unavailable",
+    "producer_refused", "expired", "expired", "not_ready", "failed", "deleted",
+  ][i]]));
 });

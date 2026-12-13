@@ -23,8 +23,10 @@ import {
   OAUTH_CLIENT_CATEGORIES,
   canonicalizeOAuthClientCategory,
   foldAgentOneLineText,
+  indentAgentBodyContinuationLines,
   isAgentTokenSigningAlg,
   isAgentTokenType,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -37,6 +39,7 @@ import {
   projectActionPrepareReceipt,
   projectAppListReceipt,
   projectAppLogoReceipt,
+  projectAppMonochromeIconReceipt,
   projectAppManageReceipt,
   projectAppPrepareReceipt,
   projectAppRotateSecretToFileReceipt,
@@ -50,6 +53,7 @@ import {
   preparePrivateSecretSink,
   writePrivateSecretSink,
 } from "./privateSecretSink";
+import { outside, outsidePath } from "../../core/outsideText";
 
 const MAX_APP_LOGO_BYTES = 5 * 1024 * 1024;
 const APP_LOGO_MIME_BY_EXTENSION: Record<string, string> = {
@@ -58,7 +62,11 @@ const APP_LOGO_MIME_BY_EXTENSION: Record<string, string> = {
   ".png": "image/png",
   ".gif": "image/gif",
   ".webp": "image/webp",
+  // The Server rasterises an SVG and stores only the bitmap (#proj-apps:#152).
+  ".svg": "image/svg+xml",
 };
+/** What a monochrome icon may be: an image with an alpha channel (the Server reads the bytes again). */
+const APP_MONOCHROME_ICON_EXTENSIONS = new Set([".png", ".webp", ".svg"]);
 
 interface AppPrepareOptions {
   name?: string;
@@ -139,25 +147,26 @@ function optionalAgentAccessDefault(value: string | undefined): AppAgentAccessMo
   return mode;
 }
 
-function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
+export function formatAppPrepare(data: AgentApiIntegrationAppPrepareResponse): string {
   const lines = [
     `Integration app ${data.mode} card prepared`,
     `client key: ${data.action.clientKey ?? "auto-generated on commit"}`,
     `card: ${data.actionCardMessageId}`,
-    `target: ${data.target}`,
+    // The Server's target for the card: `?` when it holds a line break (raftOneLineValue).
+    `target: ${raftOneLineValue(data.target)}`,
   ];
-  if (data.action.name) lines.push(`name: ${data.action.name}`);
+  if (data.action.name) lines.push(`name: ${foldAgentOneLineText(data.action.name)}`);
   if (data.action.category) lines.push(`category: ${data.action.category}`);
-  if (data.action.homepageUrl) lines.push(`app URL: ${data.action.homepageUrl}`);
-  if (data.action.returnUrl) lines.push(`redirect URL: ${data.action.returnUrl}`);
-  if (data.action.agentManifestUrl) lines.push(`agent manifest: ${data.action.agentManifestUrl}`);
-  if (data.action.setupUrl) lines.push(`post-install setup: ${data.action.setupUrl}`);
-  if (data.action.setupDescription) lines.push(`setup instructions: ${data.action.setupDescription}`);
+  if (data.action.homepageUrl) lines.push(`app URL: ${foldAgentOneLineText(data.action.homepageUrl)}`);
+  if (data.action.returnUrl) lines.push(`redirect URL: ${foldAgentOneLineText(data.action.returnUrl)}`);
+  if (data.action.agentManifestUrl) lines.push(`agent manifest: ${foldAgentOneLineText(data.action.agentManifestUrl)}`);
+  if (data.action.setupUrl) lines.push(`post-install setup: ${foldAgentOneLineText(data.action.setupUrl)}`);
+  if (data.action.setupDescription) lines.push(`setup instructions: ${indentAgentBodyContinuationLines(data.action.setupDescription)}`);
   if (data.action.scopes) lines.push(`scopes: ${data.action.scopes.length > 0 ? data.action.scopes.join(", ") : "-"}`);
   if (data.action.unsafeDemoUrlOverride) lines.push("unsafe demo URL override: requested");
   lines.push("capability: every agent can self-register an app; App Admin is not involved");
   if (data.mode === "register") lines.push("owner: the requesting agent (you) becomes the app owner and can rotate, update, or transfer it after commit");
-  lines.push(`next: wait for a person to commit the card in ${data.target}; the result arrives as a reply in the card's thread that @mentions you`);
+  lines.push(`next: wait for a person to commit the card in ${raftOneLineValue(data.target)}; the result arrives as a reply in the card's thread that @mentions you`);
   if (data.mode === "register") {
     lines.push("secret: after human commit, the requesting owner agent receives the initial secret once through a private transient notice; it is never stored in the card or chat history");
     lines.push("recovery: only if that handoff is lost, use `raft integration app rotate-secret --client <client-key-from-receipt> --output <new-private-path>`; the replacement secret is written only to that new private file and invalidates the previous one");
@@ -218,7 +227,7 @@ interface AppRotateSecretOptions {
 
 function formatAppRotateSecret(data: ReturnType<typeof projectAppRotateSecretToFileReceipt>): string {
   return [
-    `Integration app secret regenerated for ${data.clientName} (${data.clientKey})`,
+    `Integration app secret regenerated for ${foldAgentOneLineText(data.clientName)} (${data.clientKey})`,
     `secret file: ${data.secretSink.path}`,
     `mode: ${data.secretSink.mode}`,
     `path policy: ${data.secretSink.selection}; keep it out of Web/static/shared surfaces`,
@@ -244,7 +253,7 @@ async function rotateAppSecret(
     closePrivateSecretSink(sink);
     throw cliError(
       undefined,
-      `app secret rotation request failed before any secret was written; the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
+      outside`app secret rotation request failed before any secret was written; the empty private sink remains at ${outsidePath(sink.filePath)}, so remove it before retrying`,
       { cause: error },
     );
   }
@@ -253,7 +262,7 @@ async function rotateAppSecret(
     const code = res.status >= 500 ? "SERVER_5XX" : undefined;
     throw cliError(
       code,
-      `app secret rotation failed (HTTP ${res.status}); no secret was written, but the empty private sink remains at ${sink.filePath}, so remove it before retrying`,
+      outside`app secret rotation failed (HTTP ${res.status}); no secret was written, but the empty private sink remains at ${outsidePath(sink.filePath)}, so remove it before retrying`,
     );
   }
   writePrivateSecretSink(sink, res.data.clientSecret);
@@ -310,7 +319,7 @@ async function transferAppOwner(ctx: CommandContext, opts: AppTransferOwnerOptio
     ? `transferred to @${receipt.ownerAgentName}`
     : `is already owned by @${receipt.ownerAgentName}; no ownership change was needed`;
   writeText(ctx.io, adoptCliReplyText([
-    `Integration app ${receipt.clientName} (${receipt.clientKey}) ${outcome}`,
+    `Integration app ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}) ${outcome}`,
     `audit event: ${receipt.auditEventId}`,
     "",
   ].join("\n")));
@@ -341,7 +350,9 @@ interface AppUpdateOptions {
   supportUrl?: string;
   example?: string[];
   clearExamples?: boolean;
-  redirectUrl?: string;
+  /** Each --redirect-url, in order (a single string from a caller that passes one). */
+  redirectUrl?: string | string[];
+  replaceRedirectUrls?: boolean;
   agentManifestUrl?: string;
   setupUrl?: string;
   setupDescription?: string;
@@ -370,6 +381,12 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
   }
   // The list is replaced whole: every --example given, or none with --clear-examples. The server checks each.
   const examples = opts.clearExamples ? [] : opts.example?.map((example) => example.trim());
+  // One --redirect-url changes the first only, as it always did; two or more, or --replace-redirect-urls, are the whole list.
+  const redirectUrls = opts.redirectUrl === undefined ? undefined : [opts.redirectUrl].flat().map((url) => url.trim());
+  if (opts.replaceRedirectUrls && redirectUrls === undefined) {
+    throw cliError(undefined, "--replace-redirect-urls needs the list: give each redirect URL with --redirect-url");
+  }
+  const wholeRedirectList = redirectUrls !== undefined && (redirectUrls.length > 1 || opts.replaceRedirectUrls === true);
   const body = {
     clientKey,
     ...(opts.clientKey !== undefined ? { newClientKey: opts.clientKey.trim() } : {}),
@@ -381,7 +398,8 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
     ...(opts.privacyPolicyUrl !== undefined ? { privacyPolicyUrl: opts.privacyPolicyUrl.trim() } : {}),
     ...(opts.supportUrl !== undefined ? { supportUrl: opts.supportUrl.trim() } : {}),
     ...(examples !== undefined ? { examples } : {}),
-    returnUrl: opts.redirectUrl === undefined ? undefined : opts.redirectUrl.trim(),
+    returnUrl: redirectUrls === undefined || wholeRedirectList ? undefined : redirectUrls[0],
+    ...(wholeRedirectList ? { returnUrls: redirectUrls.filter((url) => url.length > 0) } : {}),
     agentManifestUrl: opts.agentManifestUrl === undefined ? undefined : opts.agentManifestUrl.trim(),
     ...(opts.setupUrl !== undefined ? { setupUrl: opts.setupUrl.trim() } : {}),
     ...(opts.setupDescription !== undefined ? { setupDescription: opts.setupDescription.trim() } : {}),
@@ -407,7 +425,7 @@ async function updateApp(ctx: CommandContext, opts: AppUpdateOptions): Promise<v
   const tail = agentTokenType !== undefined && receipt.updatedFields.includes("agentTokenType")
     ? `agent token type: ${agentTokenType}\n`
     : "";
-  writeText(ctx.io, adoptCliReplyText(`Integration app ${receipt.clientName} (${receipt.clientKey}) updated: ${receipt.updatedFields.join(", ")}\n${tail}`));
+  writeText(ctx.io, adoptCliReplyText(`Integration app ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}) updated: ${receipt.updatedFields.join(", ")}\n${tail}`));
 }
 
 export const integrationAppUpdateCommand = defineCommand(
@@ -418,7 +436,7 @@ export const integrationAppUpdateCommand = defineCommand(
       { flags: "--client <key>", description: "App client key / OAuth client_id" },
       { flags: "--client-key <new>", description: "New client key for an unpublished app; the old one keeps working as an alias of this app" },
       { flags: "--name <name>", description: "New app display name" },
-      { flags: "--description <text>", description: "New description; pass an empty value to clear" },
+      { flags: "--description <text>", mayHoldLines: true, description: "New description; pass an empty value to clear" },
       { flags: "--when-to-use <text>", description: "When agents should use this app (one line, ≤160 chars); pass an empty value to clear" },
       {
         flags: "--category <category>",
@@ -433,7 +451,12 @@ export const integrationAppUpdateCommand = defineCommand(
         parse: (value: string, previous: string[] = []) => { previous.push(value); return previous; },
       },
       { flags: "--clear-examples", description: "Remove the app's example requests" },
-      { flags: "--redirect-url <url>", description: "New OAuth redirect URL; pass an empty value to clear it (a token-only app nobody signs in to)" },
+      {
+        flags: "--redirect-url <url>",
+        description: "OAuth redirect URL. Once: replaces the first (the one that proves the app's origin) and keeps the others; an empty value clears them all (a token-only app nobody signs in to). Repeat up to 5 times to replace the whole list, first one first; the others only redirect a sign-in that names them",
+        parse: (value: string, previous: string[] = []) => { previous.push(value); return previous; },
+      },
+      { flags: "--replace-redirect-urls", description: "Make the --redirect-url values the whole list even when there is one (drops the others)" },
       { flags: "--agent-manifest-url <url>", description: "New agent manifest URL; pass an empty value to clear" },
       { flags: "--setup-url <url>", description: "Post-install configuration page; pass an empty value to disable setup" },
       { flags: "--setup-description <text>", description: "Short explanation of configuration needed after installation" },
@@ -446,7 +469,7 @@ export const integrationAppUpdateCommand = defineCommand(
       { flags: "--agent-token-signing-alg <alg>", description: "How Raft signs this app's agent tokens: ES256 (default) or RS256 (for relying parties that accept only RSA keys)" },
       { flags: "--agent-token-type <typ>", description: "The typ header of this app's agent tokens: at+jwt (default) or JWT (for relying parties that accept only JWT); JWT only on an app without a redirect URL" },
       { flags: "--agent-access-default <mode>", description: "Which agents a new installation of this app opens to, as preselected for the installer: all (default) or selected (only agents a person turns on); existing installations keep theirs" },
-      { flags: "--unsafe-demo-url-override", description: "Allow explicit localhost/private demo URLs" },
+      { flags: "--unsafe-demo-url-override", description: "Allow explicit localhost/private demo URLs (development servers only; on a deployed server a person sets them in the app's settings)" },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],
   },
@@ -460,6 +483,7 @@ type AppManageAction =
   | "request_publish"
   | "request_unpublish"
   | "clear_logo"
+  | "clear_monochrome_icon"
   | "delete";
 
 interface AppManageOptions {
@@ -520,9 +544,9 @@ async function manageApp(
   if (action === "share_link_create") {
     const target = receipt.link?.targetServerSlug ?? targetServerSlug;
     writeText(ctx.io, adoptCliReplyText([
-      `Private share link created for ${receipt.clientName} (${receipt.clientKey})`,
+      `Private share link created for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey})`,
       `target server: ${target}`,
-      `URL: ${receipt.shareUrl}`,
+      `URL: ${receipt.shareUrl == null ? receipt.shareUrl : foldAgentOneLineText(receipt.shareUrl)}`,
       `expires: ${receipt.link?.expiresAt ?? "never"}`,
       `It installs the app once, only on ${target}, for an owner or admin of that server. Raft does not say whether that slug names a server: check it, or the link will never work.`,
       "The URL contains a credential-like token; share it only with that server's owners or admins.",
@@ -534,17 +558,17 @@ async function manageApp(
   if (action === "share_link_get") {
     writeText(ctx.io, adoptCliReplyText(links.length > 0
       ? [
-        `Active private share links for ${receipt.clientName} (${receipt.clientKey}), one per target server:`,
+        `Active private share links for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}), one per target server:`,
         ...links.map(shareLinkLine),
         "A link's URL is shown only when it is created; create a new link for that target to get a usable URL.",
         "",
       ].join("\n")
-      : `No active private share link for ${receipt.clientName} (${receipt.clientKey}).\n`));
+      : `No active private share link for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}).\n`));
     return;
   }
   if (action === "share_link_revoke") {
     writeText(ctx.io, adoptCliReplyText([
-      `Private share link revoked for ${receipt.clientName} (${receipt.clientKey}):`,
+      `Private share link revoked for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}):`,
       ...links.map(shareLinkLine),
       "",
     ].join("\n")));
@@ -554,9 +578,10 @@ async function manageApp(
     request_publish: `Marketplace review requested (${receipt.publishStatus})`,
     request_unpublish: `Marketplace removal requested (${receipt.publishStatus})`,
     clear_logo: "App logo reset",
+    clear_monochrome_icon: "App monochrome icon removed",
     delete: "Integration app deleted",
   };
-  writeText(ctx.io, adoptCliReplyText(`${labels[action]} for ${receipt.clientName} (${receipt.clientKey})\n`));
+  writeText(ctx.io, adoptCliReplyText(`${labels[action]} for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey})\n`));
 }
 
 function appManageCommand(
@@ -609,10 +634,21 @@ export const integrationAppRequestUnpublishCommand = appManageCommand(
   "Request Marketplace removal review for a published app",
   "request_unpublish",
 );
-export const integrationAppClearLogoCommand = appManageCommand(
-  "clear-logo",
-  "Reset an app logo to its generated fallback",
-  "clear_logo",
+interface AppClearLogoOptions extends AppManageOptions {
+  monochrome?: boolean;
+}
+
+export const integrationAppClearLogoCommand = defineCommand(
+  {
+    name: "clear-logo",
+    description: "Reset an app logo to its generated fallback, or remove its monochrome icon",
+    options: [
+      { flags: "--client <key>", description: "App client key / OAuth client_id" },
+      { flags: "--monochrome", description: "Remove the monochrome navigation-bar icon instead; the logo stays" },
+      { flags: "--json", description: "Emit machine-readable JSON" },
+    ],
+  },
+  async (ctx, opts: AppClearLogoOptions) => manageApp(ctx, opts, opts.monochrome ? "clear_monochrome_icon" : "clear_logo"),
 );
 export const integrationAppDeleteCommand = appManageCommand(
   "delete",
@@ -623,16 +659,21 @@ export const integrationAppDeleteCommand = appManageCommand(
 interface AppLogoOptions {
   client: string;
   file: string;
+  monochrome?: boolean;
   json?: boolean;
 }
 
 export const integrationAppLogoCommand = defineCommand(
   {
     name: "logo",
-    description: "Upload or replace an app logo",
+    description: "Upload or replace an app logo, or its monochrome navigation-bar icon",
     options: [
       { flags: "--client <key>", description: "App client key / OAuth client_id" },
-      { flags: "--file <path>", description: "JPEG, PNG, GIF, or WebP logo up to 5 MB" },
+      { flags: "--file <path>", description: "JPEG, PNG, GIF, WebP or SVG logo up to 5 MB (SVG is stored as a bitmap)" },
+      {
+        flags: "--monochrome",
+        description: "Upload the monochrome navigation-bar icon instead: a PNG, WebP or SVG with a transparent background; only its shape is kept, drawn in the theme's colour",
+      },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],
   },
@@ -646,15 +687,33 @@ export const integrationAppLogoCommand = defineCommand(
     if (size > MAX_APP_LOGO_BYTES) {
       throw cliError("INVALID_ARG", "Logo file must be 5 MB or smaller");
     }
-    const mimeType = APP_LOGO_MIME_BY_EXTENSION[extname(filePath).toLowerCase()];
+    const extension = extname(filePath).toLowerCase();
+    const mimeType = APP_LOGO_MIME_BY_EXTENSION[extension];
+    if (opts.monochrome && (!mimeType || !APP_MONOCHROME_ICON_EXTENSIONS.has(extension))) {
+      throw cliError("INVALID_ARG", "Monochrome icon must be PNG, WebP, or SVG with a transparent background");
+    }
     if (!mimeType) {
-      throw cliError("INVALID_ARG", "Logo must be JPEG, PNG, GIF, or WebP");
+      throw cliError("INVALID_ARG", "Logo must be JPEG, PNG, GIF, WebP, or SVG");
     }
     const form = new FormData();
     form.append("clientKey", clientKey);
     form.append("avatar", new Blob([Uint8Array.from(readFileSync(filePath))], { type: mimeType }), basename(filePath));
     const agentContext = ctx.loadAgentContext();
     const client = ctx.createApiClient(agentContext);
+    if (opts.monochrome) {
+      const res = await createAgentApiSurfaceClient(client).integrations.updateAppMonochromeIcon(form);
+      if (!res.ok || !res.data) {
+        const code = res.status >= 500 ? "SERVER_5XX" : undefined;
+        throw cliError(code, res.error ?? `HTTP ${res.status}`);
+      }
+      const receipt = projectAppMonochromeIconReceipt(res.data);
+      if (opts.json) {
+        writeJson(ctx.io, { ok: true, data: receipt });
+        return;
+      }
+      writeText(ctx.io, adoptCliReplyText(`App monochrome icon updated for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}): ${receipt.monochromeIconUrl}\n`));
+      return;
+    }
     const res = await createAgentApiSurfaceClient(client).integrations.updateAppLogo(form);
     if (!res.ok || !res.data) {
       const code = res.status >= 500 ? "SERVER_5XX" : undefined;
@@ -665,7 +724,7 @@ export const integrationAppLogoCommand = defineCommand(
       writeJson(ctx.io, { ok: true, data: receipt });
       return;
     }
-    writeText(ctx.io, adoptCliReplyText(`App logo updated for ${receipt.clientName} (${receipt.clientKey}): ${receipt.logoUrl}\n`));
+    writeText(ctx.io, adoptCliReplyText(`App logo updated for ${foldAgentOneLineText(receipt.clientName)} (${receipt.clientKey}): ${receipt.logoUrl}\n`));
   },
 );
 
@@ -675,11 +734,13 @@ interface AppQueryOptions {
   json?: boolean;
 }
 
-function formatAppStatus(app: AgentApiOwnedIntegrationApp): string {
+/** Exported for the column-0 guard (columnZeroGuard.test.ts). */
+export function formatAppStatus(app: AgentApiOwnedIntegrationApp): string {
   const lines = [
     `state: ${app.state}`,
-    `name: ${app.name}`,
-    `description: ${app.description ?? "-"}`,
+    // What the App's owner wrote: the name on one line, the description (it keeps its line breaks) with every later line behind the gutter.
+    `name: ${foldAgentOneLineText(app.name)}`,
+    `description: ${app.description ? indentAgentBodyContinuationLines(app.description) : "-"}`,
     `app type: ${app.appType ?? "-"}`,
     `enabled: ${app.enabled === null || app.enabled === undefined ? "-" : app.enabled ? "yes" : "no"}`,
     ...(app.installationId !== undefined ? [`installation ID: ${app.installationId ?? "-"}`] : []),
@@ -687,25 +748,27 @@ function formatAppStatus(app: AgentApiOwnedIntegrationApp): string {
     ...(app.clientKey ? [`client key: ${app.clientKey}`] : []),
     `created: ${app.createdAt}`,
     `updated: ${app.updatedAt ?? "-"}`,
-    `homepage URL: ${app.homepageUrl ?? "-"}`,
-    ...(app.privacyPolicyUrl !== undefined ? [`privacy policy URL: ${app.privacyPolicyUrl ?? "-"}`] : []),
-    ...(app.supportUrl !== undefined ? [`support URL: ${app.supportUrl ?? "-"}`] : []),
+    `homepage URL: ${foldAgentOneLineText(app.homepageUrl ?? "-")}`,
+    ...(app.privacyPolicyUrl !== undefined ? [`privacy policy URL: ${foldAgentOneLineText(app.privacyPolicyUrl ?? "-")}`] : []),
+    ...(app.supportUrl !== undefined ? [`support URL: ${foldAgentOneLineText(app.supportUrl ?? "-")}`] : []),
     ...(app.examples !== undefined
       ? [`examples: ${app.examples.length > 0 ? app.examples.map((example) => `"${foldAgentOneLineText(example)}"`).join(", ") : "-"}`]
       : []),
-    `callback URL: ${app.callbackUrl ?? "-"}`,
-    `agent manifest URL: ${app.agentManifestUrl ?? "-"}`,
+    `redirect URL: ${foldAgentOneLineText(app.callbackUrl ?? "-")}`,
+    // The other return URLs a sign-in may name (redirect only); a one-URL App prints nothing more.
+    ...((app.callbackUrls?.length ?? 0) > 1 ? [`more redirect URLs: ${foldAgentOneLineText(app.callbackUrls!.slice(1).join(", "))}`] : []),
+    `agent manifest URL: ${foldAgentOneLineText(app.agentManifestUrl ?? "-")}`,
     `scopes: ${app.scopes.length > 0 ? app.scopes.join(", ") : "-"}`,
     `category: ${app.category ?? "-"}`,
-    `data access: ${app.dataAccessSummary ?? "-"}`,
+    `data access: ${app.dataAccessSummary ? foldAgentOneLineText(app.dataAccessSummary) : "-"}`,
     `authority: ${app.authority ?? "-"}`,
     `publish status: ${app.publishStatus ?? "-"}`,
-    `logo: ${app.logoUrl ?? "-"}`,
+    `logo: ${foldAgentOneLineText(app.logoUrl ?? "-")}`,
   ];
-  if (app.setupUrl) lines.push(`setup declaration: ${app.setupUrl}`);
+  if (app.setupUrl) lines.push(`setup declaration: ${foldAgentOneLineText(app.setupUrl)}`);
   if (app.setup) {
     lines.push(`installation setup: ${app.setup.status}`);
-    if (app.setup.url) lines.push(`setup link for a Server administrator: ${app.setup.url}`);
+    if (app.setup.url) lines.push(`setup link for a Server administrator: ${foldAgentOneLineText(app.setup.url)}`);
   }
   if (app.recoveryCommand) {
     lines.push(`recovery: lost the secret? Run \`${app.recoveryCommand}\`; it writes a replacement only to a new private file and invalidates the previous secret`);
@@ -848,7 +911,7 @@ const sharedOptions = [
   { flags: "--redirect-url <url>", description: "OAuth redirect/callback URL; leave out for a token-only app nobody signs in to" },
   { flags: "--app-url <url>", description: "App homepage URL" },
   { flags: "--homepage-url <url>", description: "App homepage URL (alias-friendly explicit name)" },
-  { flags: "--description <text>", description: "App description" },
+  { flags: "--description <text>", mayHoldLines: true, description: "App description" },
   {
     flags: "--category <category>",
     description: `Connected App category: ${OAUTH_CLIENT_CATEGORIES.join(", ")}`,

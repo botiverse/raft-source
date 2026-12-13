@@ -6,9 +6,10 @@
 // inbox row and no read shows it again. One not taken (the parent not
 // running, or gone before its runtime took it) stays unread on disk, and the
 // parent's next session takes it (core.ts calls `flush` on each commit). A
-// progress line is no item and never comes here.
+// progress line is no item and never comes here. The no-output notice
+// (workerNoOutput.ts) is an item and wakes the parent the same way.
 
-import { formatWorkerInboxReadEntry } from "@botiverse/raft-shared";
+import { formatWorkerInboxReadEntry, isWorkerNoOutputSummary } from "@botiverse/raft-shared";
 import type { WorkerParentInbox } from "./workerParentInbox";
 
 export interface WorkerItemWakeDeps {
@@ -44,7 +45,7 @@ export class WorkerItemWake {
         this.deps.recordEvent?.("daemon.worker.parent_woken", {
           agentId,
           worker: item.worker,
-          item: report ? "report" : "end",
+          item: report ? "report" : isWorkerNoOutputSummary(item.summary) ? "no_output" : "end",
           ...(report ? { kind: item.summary.slice("reported ".length) } : {}),
           wait_ms: Math.max(0, now() - Date.parse(item.createdAt)),
         });

@@ -11,7 +11,7 @@
 // `entries` are the tarball's exact inflated size and entry count (the
 // reader's caps).
 
-export const CURSOR_SDK_VERSION = "1.4.1";
+export const CURSOR_SDK_VERSION = "1.5.3";
 
 /** Registries tried in order for every tarball path. */
 export const CURSOR_SDK_REGISTRIES: readonly string[] = Object.freeze(["https://registry.npmjs.org", "https://registry.npmmirror.com"]);
@@ -19,7 +19,7 @@ export const CURSOR_SDK_REGISTRIES: readonly string[] = Object.freeze(["https://
 /** The SDK's ESM entry (its package.json `exports["."].import`), below the install's version dir. */
 export const CURSOR_SDK_ENTRY = "node_modules/@cursor/sdk/dist/esm/index.js";
 
-/** The oldest Node the SDK supports (`@cursor/sdk` 1.4.1 `engines.node`); its child runs on the Computer's own Node. */
+/** The oldest Node the SDK supports (`@cursor/sdk` 1.5.3 `engines.node`); its child runs on the Computer's own Node. */
 export const CURSOR_SDK_MIN_NODE: readonly [number, number] = [22, 13];
 
 export type CursorSdkTarget = "linux-x64" | "linux-arm64";
@@ -55,63 +55,27 @@ export const CURSOR_SDK_PINS: CursorSdkPinTable = Object.freeze({
     packages: Object.freeze([
       {
         name: "@cursor/sdk",
-        version: "1.4.1",
-        tarballPath: "/@cursor/sdk/-/sdk-1.4.1.tgz",
-        integrity: "sha512-+/be5Dh+MSk3KHwVWv2l7rCKemxd6ducLO+X7u43GE+jL9Md00bxwMciP+WMzVu4qcn5Yh0y/Ij+UT+W5FbtQg==",
-        size: 4875424,
-        tarBytes: 20758016,
-        entries: 436,
-        files: 436,
-        manifestSha256: "308b61c4e2f865bf8b7bee9e5630f7c0ba9c3174d0a2b9d139088c03b555c138",
+        version: "1.5.3",
+        tarballPath: "/@cursor/sdk/-/sdk-1.5.3.tgz",
+        integrity: "sha512-tZXwtxEzxMrt08v3nYeMKQ+siLz2pbqKFCdoIYjevQIkF8orkX/IvNsRhFzCY/z0YcSF3+4VXy0BIdzsT4d9yg==",
+        size: 5240268,
+        tarBytes: 22456832,
+        entries: 478,
+        files: 478,
+        manifestSha256: "9c5f9c4d374bcf7ea2edaf4c9cd5a3f064935c5249b26f57de9757a08e7dd6a0",
         executables: [],
       },
       {
         name: "@cursor/sdk-linux-x64",
-        version: "1.4.1",
-        tarballPath: "/@cursor/sdk-linux-x64/-/sdk-linux-x64-1.4.1.tgz",
-        integrity: "sha512-lUpG6G7qkOh9cC5IMOWr8sGrlOpnEH7s0nw/Mdg0o6DpJFkouyXk6Cy+RMaQKQeilTPIy5RW87zWgBwRKnj8KQ==",
-        size: 6052889,
-        tarBytes: 15799808,
+        version: "1.5.3",
+        tarballPath: "/@cursor/sdk-linux-x64/-/sdk-linux-x64-1.5.3.tgz",
+        integrity: "sha512-sr+VYqHyXXWwysOKQLJsTajkD0zNB5l/svdM7oqr3ityLVhs0NzrVFTuWjaTPquW+B5v6U6K2pT28tJk8wmOrw==",
+        size: 6070646,
+        tarBytes: 15845888,
         entries: 11,
         files: 11,
-        manifestSha256: "840b71c0bb9c7e967fbc4a5d282c0ac4d4f946cb398a50da309177ec1685dda4",
+        manifestSha256: "413f125b4a43d200c84197341817c9c266f0563abee3d6437a24b41db4be206a",
         executables: ["bin/cursorsandbox", "bin/rg"],
-      },
-      {
-        name: "@bufbuild/protobuf",
-        version: "1.10.0",
-        tarballPath: "/@bufbuild/protobuf/-/protobuf-1.10.0.tgz",
-        integrity: "sha512-QDdVFLoN93Zjg36NoQPZfsVH9tZew7wKDKyV5qRdj8ntT4wQCOradQjRaTdwMhWUYsgKsvCINKKm87FdEk96Ag==",
-        size: 189348,
-        tarBytes: 1639936,
-        entries: 243,
-        files: 243,
-        manifestSha256: "2952e2080e99b9c13a01290e4b58f5048cf38b3720162b2a06d592911fc4b3da",
-        executables: [],
-      },
-      {
-        name: "@connectrpc/connect",
-        version: "1.7.0",
-        tarballPath: "/@connectrpc/connect/-/connect-1.7.0.tgz",
-        integrity: "sha512-iNKdJRi69YP3mq6AePRT8F/HrxWCewrhxnLMNm0vpqXAR8biwzRtO6Hjx80C6UvtKJ5sFmffQT7I4Baecz389w==",
-        size: 104162,
-        tarBytes: 1104384,
-        entries: 287,
-        files: 287,
-        manifestSha256: "655ebbc2c1813951201c7734984a39430d74cf6019d21ba49c0b67591dcabc15",
-        executables: [],
-      },
-      {
-        name: "@connectrpc/connect-web",
-        version: "1.7.0",
-        tarballPath: "/@connectrpc/connect-web/-/connect-web-1.7.0.tgz",
-        integrity: "sha512-qyP0YOnUPRWwCc/VfsoydMJvkb7EyUPr2q9sHgBuJzbADjiqck1gKH5V5ZPzPhTLBvmz5UvG+wiZ5sMRQHU1MQ==",
-        size: 8004,
-        tarBytes: 84992,
-        entries: 19,
-        files: 19,
-        manifestSha256: "bd8778cbc53d7c3fd0d5e0f29d78ef6536cb2cb6b0533485632f014069c5ee23",
-        executables: [],
       },
       {
         name: "@statsig/js-client",
@@ -157,63 +121,27 @@ export const CURSOR_SDK_PINS: CursorSdkPinTable = Object.freeze({
     packages: Object.freeze([
       {
         name: "@cursor/sdk",
-        version: "1.4.1",
-        tarballPath: "/@cursor/sdk/-/sdk-1.4.1.tgz",
-        integrity: "sha512-+/be5Dh+MSk3KHwVWv2l7rCKemxd6ducLO+X7u43GE+jL9Md00bxwMciP+WMzVu4qcn5Yh0y/Ij+UT+W5FbtQg==",
-        size: 4875424,
-        tarBytes: 20758016,
-        entries: 436,
-        files: 436,
-        manifestSha256: "308b61c4e2f865bf8b7bee9e5630f7c0ba9c3174d0a2b9d139088c03b555c138",
+        version: "1.5.3",
+        tarballPath: "/@cursor/sdk/-/sdk-1.5.3.tgz",
+        integrity: "sha512-tZXwtxEzxMrt08v3nYeMKQ+siLz2pbqKFCdoIYjevQIkF8orkX/IvNsRhFzCY/z0YcSF3+4VXy0BIdzsT4d9yg==",
+        size: 5240268,
+        tarBytes: 22456832,
+        entries: 478,
+        files: 478,
+        manifestSha256: "9c5f9c4d374bcf7ea2edaf4c9cd5a3f064935c5249b26f57de9757a08e7dd6a0",
         executables: [],
       },
       {
         name: "@cursor/sdk-linux-arm64",
-        version: "1.4.1",
-        tarballPath: "/@cursor/sdk-linux-arm64/-/sdk-linux-arm64-1.4.1.tgz",
-        integrity: "sha512-92HIbKzlILBMLUso6a8IlnbUysNi6jJvbkuZX45/T3+C/rkYe5RheIaytdz53crKMleH00Lz2fy9l0MK5aOrOQ==",
-        size: 5636619,
-        tarBytes: 15493632,
+        version: "1.5.3",
+        tarballPath: "/@cursor/sdk-linux-arm64/-/sdk-linux-arm64-1.5.3.tgz",
+        integrity: "sha512-OF7Tye5P3slfvJmrItFlGBaaJiHPLaE8/k3Oy0oCeXWcwLUywQETbUoIHW8iU/cJ2Ul8jjJ1p/jmq2hEqHnf0g==",
+        size: 5654300,
+        tarBytes: 15567872,
         entries: 11,
         files: 11,
-        manifestSha256: "d4f5447758b59af8276c385b3eb82755bf7f0be4d47c5656a2d3c5e489f4cd02",
+        manifestSha256: "e43dccfae5c98101de60692d830aacc7b9c47bc4aac26ae81f796c9f76217c55",
         executables: ["bin/cursorsandbox", "bin/rg"],
-      },
-      {
-        name: "@bufbuild/protobuf",
-        version: "1.10.0",
-        tarballPath: "/@bufbuild/protobuf/-/protobuf-1.10.0.tgz",
-        integrity: "sha512-QDdVFLoN93Zjg36NoQPZfsVH9tZew7wKDKyV5qRdj8ntT4wQCOradQjRaTdwMhWUYsgKsvCINKKm87FdEk96Ag==",
-        size: 189348,
-        tarBytes: 1639936,
-        entries: 243,
-        files: 243,
-        manifestSha256: "2952e2080e99b9c13a01290e4b58f5048cf38b3720162b2a06d592911fc4b3da",
-        executables: [],
-      },
-      {
-        name: "@connectrpc/connect",
-        version: "1.7.0",
-        tarballPath: "/@connectrpc/connect/-/connect-1.7.0.tgz",
-        integrity: "sha512-iNKdJRi69YP3mq6AePRT8F/HrxWCewrhxnLMNm0vpqXAR8biwzRtO6Hjx80C6UvtKJ5sFmffQT7I4Baecz389w==",
-        size: 104162,
-        tarBytes: 1104384,
-        entries: 287,
-        files: 287,
-        manifestSha256: "655ebbc2c1813951201c7734984a39430d74cf6019d21ba49c0b67591dcabc15",
-        executables: [],
-      },
-      {
-        name: "@connectrpc/connect-web",
-        version: "1.7.0",
-        tarballPath: "/@connectrpc/connect-web/-/connect-web-1.7.0.tgz",
-        integrity: "sha512-qyP0YOnUPRWwCc/VfsoydMJvkb7EyUPr2q9sHgBuJzbADjiqck1gKH5V5ZPzPhTLBvmz5UvG+wiZ5sMRQHU1MQ==",
-        size: 8004,
-        tarBytes: 84992,
-        entries: 19,
-        files: 19,
-        manifestSha256: "bd8778cbc53d7c3fd0d5e0f29d78ef6536cb2cb6b0533485632f014069c5ee23",
-        executables: [],
       },
       {
         name: "@statsig/js-client",

@@ -3,7 +3,7 @@
   "info": {
     "title": "Raft API",
     "version": "0.1.0",
-    "description": "Generated Raft API contract. The registry contains the attachment-upload pilot and Mark as Unread."
+    "description": "Generated Raft API contract. Registered modules: attachment uploads, Mark as Unread, voice dictation permits, and Agent Codex Realtime voice."
   },
   "servers": [
     {
@@ -19,6 +19,14 @@
     {
       "name": "Read state",
       "description": "Read positions and unread marks of the authenticated member's conversations."
+    },
+    {
+      "name": "Voice dictation",
+      "description": "Issue streaming composer voice dictation permits, stream route hints, and client timing policies."
+    },
+    {
+      "name": "Agent Codex Realtime voice",
+      "description": "Issue ephemeral WebRTC ICE/TURN servers and manage direct Codex Realtime WebRTC voice calls."
     }
   ],
   "paths": {
@@ -479,6 +487,588 @@
           }
         }
       }
+    },
+    "/api/voice/dictation/permits": {
+      "post": {
+        "operationId": "issueVoiceDictationPermit",
+        "summary": "Issue a streaming voice dictation permit (v1 legacy, v2 single-use, v2 HTTP fallback, or v3 reusable 1-hour WS token)",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceDictationPermitRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Issued dictation permit, stream route URL(s), quota snapshot, and optional clientPolicy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationPermitResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed request payload (invalid types, non-UUID channelId, unsupported v or mode, mode 'http' without v: 2, reusable without v: 2 / with mode 'http' / with per-utterance context, or unexpected fields)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationInvalidRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Voice dictation is disabled for this server / caller is a guest, HTTP fallback (mode: 'http') is disabled, or reusable permits (reusable: true) are disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationNotFoundError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Short-window burst limit or daily dictation quota exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationTooManyRequestsError"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Voice dictation backend is unconfigured, upstream holt-live is unavailable, or upstream lacks requested v2/http/reusable support",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationUnavailableError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/voice/dictation/dictionary": {
+      "get": {
+        "operationId": "getVoiceDictationDictionary",
+        "summary": "Get the authenticated user's personal voice dictation dictionary, settings, and limits",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current personal dictionary settings, entries (newest-updated first), and stable limits (available even when voice_dictation_dictionary_v0 is off)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user dictionary read rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryRateLimitedError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "upsertVoiceDictationDictionaryEntry",
+        "summary": "Add a personal voice dictation dictionary term or update the casing of an existing term",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceDictationDictionaryUpsertRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Existing entry matched case-insensitively and updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryUpsertResponse"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "New personal dictionary entry created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryUpsertResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid term (code: invalid_term with closed-set details.reason) or malformed request payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryBadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryDisabledError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "User has reached the 200-entry personal dictionary limit (code: dictionary_limit_reached) or submitted source 'learned' while automatic learning is turned off (code: auto_learn_disabled)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryConflictError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user dictionary write rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryRateLimitedError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearVoiceDictationDictionary",
+        "summary": "Delete all entries from the authenticated user's personal voice dictation dictionary",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "All entries deleted for the authenticated user (available even when voice_dictation_dictionary_v0 is off)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryClearResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user dictionary write rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryRateLimitedError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/voice/dictation/dictionary/{entryId}": {
+      "delete": {
+        "operationId": "deleteVoiceDictationDictionaryEntry",
+        "summary": "Delete a single entry from the authenticated user's personal voice dictation dictionary",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entryId",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            },
+            "required": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Entry deleted (available even when voice_dictation_dictionary_v0 is off)"
+          },
+          "404": {
+            "description": "Entry does not exist or does not belong to the authenticated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryEntryNotFoundError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user dictionary write rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryRateLimitedError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/voice/dictation/dictionary/settings": {
+      "patch": {
+        "operationId": "updateVoiceDictationDictionarySettings",
+        "summary": "Update the authenticated user's personal voice dictation dictionary settings",
+        "tags": [
+          "Voice dictation"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VoiceDictationDictionarySettingsPatchRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated personal dictionary settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionarySettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Malformed payload, empty patch object, or unexpected fields",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationInvalidRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Personal voice dictation dictionary is disabled (voice_dictation_dictionary_v0 is off)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryDisabledError"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user dictionary write rate limit exceeded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VoiceDictationDictionaryRateLimitedError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/{id}/codex-realtime/ice-servers": {
+      "post": {
+        "operationId": "issueAgentCodexRealtimeIceServers",
+        "summary": "Issue short-lived WebRTC ICE/TURN servers before starting a Codex Realtime voice call",
+        "tags": [
+          "Agent Codex Realtime voice"
+        ],
+        "security": [
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Target agent ID."
+            },
+            "required": true,
+            "description": "Target agent ID."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ephemeral ICE/TURN servers (or an empty list when TURN is unconfigured or temporarily unreachable); response carries Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeIceServersResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Uniform refusal when codex_realtime_voice_v0 is off, the agent is missing/not voice-callable, or the caller lacks owner/admin/creator access",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Agent is offline/stopped (agent_offline) or not running Codex runtime (unsupported_runtime)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Per-user ICE server issuance rate limit exceeded (voice_rate_limited)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/{id}/codex-realtime/calls": {
+      "post": {
+        "operationId": "startAgentCodexRealtimeCall",
+        "summary": "Start an experimental Codex Realtime WebRTC voice call by exchanging SDP offer/answer",
+        "tags": [
+          "Agent Codex Realtime voice"
+        ],
+        "security": [
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Target agent ID."
+            },
+            "required": true,
+            "description": "Target agent ID."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentCodexRealtimeCallStartRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Call started; returns callId and remote OpenAI WebRTC SDP answer with Cache-Control: no-store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeCallStartedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or malformed WebRTC SDP offer (invalid_request)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Uniform refusal when codex_realtime_voice_v0 is off, the agent is missing/not voice-callable, or the caller lacks owner/admin/creator access",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Call cannot start (agent_offline, unsupported_runtime, call_in_progress, auth_error, timed_out, voice_call_unavailable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Voice call rate limit exceeded (voice_rate_limited)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/agents/{id}/codex-realtime/calls/{callId}/stop": {
+      "post": {
+        "operationId": "stopAgentCodexRealtimeCall",
+        "summary": "Stop an active Codex Realtime voice call owned by the authenticated caller",
+        "tags": [
+          "Agent Codex Realtime voice"
+        ],
+        "security": [
+          {
+            "bearerAuth": [],
+            "serverScope": []
+          }
+        ],
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Target agent ID."
+            },
+            "required": true,
+            "description": "Target agent ID."
+          },
+          {
+            "in": "path",
+            "name": "callId",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Active Codex Realtime call ID returned by start."
+            },
+            "required": true,
+            "description": "Active Codex Realtime call ID returned by start."
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Call stopped"
+          },
+          "404": {
+            "description": "Active call not found or not owned by the authenticated caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCodexRealtimeErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -525,6 +1115,115 @@
         "type": "string",
         "format": "uuid",
         "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+      },
+      "VoiceDictationPermitRequest": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "description": "Optional ISO-639-1 or BCP-47 language hint (<= 32 chars). Unsupported tags are silently ignored server-side rather than returning 400.",
+            "type": "string",
+            "maxLength": 32
+          },
+          "channelId": {
+            "description": "Optional accessible conversation UUID for server-side hotword/context assembly.",
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "v": {
+            "description": "Protocol version: 1 (legacy 60 s renewal flow) or 2 (thin-client full-session flow).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2
+          },
+          "mode": {
+            "$ref": "#/components/schemas/VoiceDictationPermitMode"
+          },
+          "reusable": {
+            "description": "Optional dictation v3 reusable 1-hour WebSocket token request (valid ONLY when v === 2, mode !== 'http', and channelId / draftBefore / draftAfter / contactHints are omitted; #wg-live:#62).",
+            "type": "boolean"
+          },
+          "draftBefore": {
+            "description": "Optional read-only composer text before the caret (silently tail-truncated to 500 code points server-side).",
+            "type": "string",
+            "maxLength": 16000
+          },
+          "draftAfter": {
+            "description": "Optional read-only composer text after the caret/selection (silently head-truncated to 200 code points server-side).",
+            "type": "string",
+            "maxLength": 2000
+          },
+          "contactHints": {
+            "description": "Optional Server-scoped contact/channel vocabulary hints (silently capped to 20 entries <= 64 code points server-side).",
+            "maxItems": 100,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 2048
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "VoiceDictationPermitMode": {
+        "type": "string",
+        "enum": [
+          "ws",
+          "http"
+        ],
+        "description": "Permit transport mode: 'ws' (default, realtime WebSocket stream on wss://.../v1/stream) or 'http' (v2-only weak-network whole-utterance upload on https://.../v1/dictate)."
+      },
+      "VoiceDictationDictionaryUpsertRequest": {
+        "type": "object",
+        "properties": {
+          "term": {
+            "type": "string",
+            "maxLength": 4096,
+            "description": "Term to add or update (case-insensitive upsert by normalized_term; semantic validation returns 400 invalid_term with details.reason)."
+          },
+          "source": {
+            "$ref": "#/components/schemas/VoiceDictationDictionarySource"
+          }
+        },
+        "required": [
+          "term"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionarySource": {
+        "type": "string",
+        "enum": [
+          "manual",
+          "learned"
+        ],
+        "description": "Origin of a newly added or auto-learned personal dictionary term: 'manual' (default) or 'learned'."
+      },
+      "VoiceDictationDictionarySettingsPatchRequest": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "autoLearnEnabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentCodexRealtimeCallStartRequest": {
+        "type": "object",
+        "properties": {
+          "sdp": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 65536,
+            "description": "Client's gathered local WebRTC SDP offer (must include an audio track and the oai-events DataChannel)."
+          }
+        },
+        "required": [
+          "sdp"
+        ],
+        "additionalProperties": false
       },
       "WebAttachmentUploadCapabilities": {
         "type": "object",
@@ -1284,6 +1983,1063 @@
         },
         "required": [
           "error"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationPermitResponse": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VoiceDictationV2PermitIssued"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationPermitIssued"
+          }
+        ]
+      },
+      "VoiceDictationV2PermitIssued": {
+        "type": "object",
+        "properties": {
+          "permit": {
+            "type": "string",
+            "minLength": 1,
+            "description": "v2 dictation permit token for holt-live (single-use ~60 s, or reusable 1 h when reusable: true). Never log, put in URL query strings for reusable tokens, or persist to disk/localStorage.",
+            "readOnly": true
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Primary holt-live endpoint URL: WebSocket stream URL (wss:) for mode 'ws', or HTTP fallback upload URL (https:) for mode 'http'."
+          },
+          "fallbackUrl": {
+            "description": "Optional direct holt-live fallback URL (wss: for mode 'ws', https: for mode 'http') when primary url uses accel.",
+            "type": "string",
+            "format": "uri"
+          },
+          "ttlMs": {
+            "description": "Token lifetime in ms (present on dictation v3 reusable tokens, e.g. 3600000).",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "maxDurationSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "quota": {
+            "$ref": "#/components/schemas/VoiceDictationV2Quota"
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "traceId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "streamUrlSource": {
+            "description": "Server-issued stream route label (^[a-z0-9_]{1,32}$, e.g. direct, accel). Open format-constrained string; clients validate format only and record 'unknown' in traces if missing or malformed.",
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$"
+          },
+          "clientPolicy": {
+            "$ref": "#/components/schemas/VoiceDictationClientPolicy"
+          },
+          "reusable": {
+            "description": "Present and true only when a dictation v3 reusable 1-hour WebSocket token was minted and confirmed by holt-live (#wg-live:#62).",
+            "type": "boolean",
+            "const": true
+          }
+        },
+        "required": [
+          "permit",
+          "url",
+          "expiresAt",
+          "maxDurationSeconds",
+          "quota"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationV2Quota": {
+        "type": "object",
+        "properties": {
+          "usedSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "limitSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "remainingSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "resetsAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "usedSeconds",
+          "limitSeconds",
+          "remainingSeconds",
+          "resetsAt"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationClientPolicy": {
+        "type": "object",
+        "properties": {
+          "connectTimeoutMs": {
+            "description": "Max connect-to-ready wait in integer ms for any single dial (primary or fallbackUrl). Default 10000, client clamp [2000, 30000].",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "fallbackAfterMs": {
+            "description": "When fallbackUrl is present, max wait in integer ms on primary url before switching once to fallbackUrl (clamped <= connectTimeoutMs). Default 4000, client clamp [1000, 15000].",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "stopDrainTimeoutMs": {
+            "description": "Max wait in integer ms after sending stop/finish for done/finished. Default 10500 (v2) / 6500 (v1), client clamp [2000, 30000].",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "stopPostRollMs": {
+            "description": "Trailing mic capture window in integer ms after normal manual stop/release. Default 300, client clamp [0, 1000].",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "preReadyBufferMs": {
+            "description": "Logical pre-ready audio buffer window in integer ms. Clients clamp and enforce fallbackAfterMs + connectTimeoutMs <= preReadyBufferMs (or connectTimeoutMs <= preReadyBufferMs without fallbackUrl). Default 10000, client clamp [2000, 30000].",
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "quotaWarning": {
+            "description": "Server-computed low-quota hint: expected values are 'none' (including holt-live quota_degraded fail-open), 'low', or 'critical'. Open format-constrained string; clients treat unknown values as 'none'.",
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$"
+          },
+          "audioCodecs": {
+            "description": "Server-permitted streaming audio codecs for this permit (e.g. ['pcm16'] or ['opus', 'pcm16']), controlled by the dictation_opus_v0 feature flag. Open format-constrained string tokens; when omitted, empty, or lacking 'opus', clients stream PCM16.",
+            "maxItems": 16,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[a-z0-9_]{1,32}$"
+            }
+          },
+          "httpFallback": {
+            "description": "Whether weak-network HTTP whole-utterance fallback (POST /v1/dictate via mode: 'http' permits) is enabled for this Server/caller, controlled by the dictation_http_fallback_v0 feature flag. Defaults to false when omitted or non-boolean.",
+            "type": "boolean"
+          },
+          "reusablePermit": {
+            "description": "Whether dictation v3 reusable 1-hour WebSocket tokens (reusable: true on POST /api/voice/dictation/permits) are enabled for this Server/caller, controlled by the dictation_reusable_permit_v0 feature flag. Defaults to false when omitted or non-boolean (#wg-live:#62).",
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VoiceDictationPermitIssued": {
+        "type": "object",
+        "properties": {
+          "permit": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Single-use dictation permit token for holt-live. Never log or persist.",
+            "readOnly": true
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "description": "Primary holt-live WebSocket stream URL (wss:)."
+          },
+          "fallbackUrl": {
+            "description": "Optional direct holt-live fallback WebSocket URL (wss:) dialed once before ready if primary url times out, errors, or closes.",
+            "type": "string",
+            "format": "uri"
+          },
+          "ttlMs": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/VoiceDictationQuota"
+          },
+          "context": {
+            "$ref": "#/components/schemas/VoiceDictationContext"
+          },
+          "sessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "traceId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "streamUrlSource": {
+            "description": "Server-issued stream route label (^[a-z0-9_]{1,32}$, e.g. direct, accel). Open format-constrained string; clients validate format only and record 'unknown' in traces if missing or malformed.",
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$"
+          },
+          "clientPolicy": {
+            "$ref": "#/components/schemas/VoiceDictationClientPolicy"
+          }
+        },
+        "required": [
+          "permit",
+          "url",
+          "ttlMs",
+          "expiresAt",
+          "quota"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationQuota": {
+        "type": "object",
+        "properties": {
+          "used": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "remaining": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "resetsAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "used",
+          "limit",
+          "remaining",
+          "resetsAt"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationContext": {
+        "type": "object",
+        "properties": {
+          "general": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VoiceDictationContextGeneralItem"
+            }
+          },
+          "text": {
+            "type": "string"
+          },
+          "terms": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "draft_before": {
+            "type": "string"
+          },
+          "draft_after": {
+            "type": "string"
+          },
+          "contact_hints": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "VoiceDictationContextGeneralItem": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "value"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationInvalidRequestError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "invalid_request"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "invalid_request"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationNotFoundError": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VoiceDictationDisabledError"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationHttpFallbackDisabledError"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationReusableDisabledError"
+          }
+        ]
+      },
+      "VoiceDictationDisabledError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "voice_dictation_disabled"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "voice_dictation_disabled"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationHttpFallbackDisabledError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "voice_dictation_http_fallback_disabled"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "voice_dictation_http_fallback_disabled"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationReusableDisabledError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "voice_dictation_reusable_disabled"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "voice_dictation_reusable_disabled"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationTooManyRequestsError": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VoiceDictationRateLimitedError"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationQuotaExceededV2Error"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationQuotaExceededV1Error"
+          }
+        ]
+      },
+      "VoiceDictationRateLimitedError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictation_rate_limited"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictation_rate_limited"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "retryAfterSeconds"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationQuotaExceededV2Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictation_quota_exceeded"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictation_quota_exceeded"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "details": {
+            "$ref": "#/components/schemas/VoiceDictationQuotaExceededDetailsV2"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "retryAfterSeconds",
+          "details"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationQuotaExceededDetailsV2": {
+        "type": "object",
+        "properties": {
+          "usedSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "limitSeconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "resetsAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "usedSeconds",
+          "limitSeconds",
+          "resetsAt"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationQuotaExceededV1Error": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictation_quota_exceeded"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictation_quota_exceeded"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "details": {
+            "$ref": "#/components/schemas/VoiceDictationQuotaExceededDetailsV1"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "retryAfterSeconds",
+          "details"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationQuotaExceededDetailsV1": {
+        "type": "object",
+        "properties": {
+          "used": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "resetsAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "used",
+          "limit",
+          "resetsAt"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationUnavailableError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "voice_dictation_unavailable"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryResponse": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/VoiceDictationDictionarySettings"
+          },
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VoiceDictationDictionaryEntry"
+            }
+          },
+          "limits": {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryLimits"
+          }
+        },
+        "required": [
+          "settings",
+          "entries",
+          "limits"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionarySettings": {
+        "type": "object",
+        "properties": {
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether the user's personal dictionary entries are injected into voice dictation permits. Defaults to true."
+          },
+          "autoLearnEnabled": {
+            "type": "boolean",
+            "description": "Whether silent local post-send edit auto-learning is enabled. Defaults to true."
+          }
+        },
+        "required": [
+          "enabled",
+          "autoLearnEnabled"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryEntry": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+          },
+          "term": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 60,
+            "description": "User-preferred casing for the dictionary term (<= 60 Unicode code points)."
+          },
+          "source": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,32}$",
+            "description": "Origin of the dictionary entry (expected 'manual' or 'learned'). Open format-constrained string so clients tolerate future sources."
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+          }
+        },
+        "required": [
+          "id",
+          "term",
+          "source",
+          "createdAt",
+          "updatedAt"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryLimits": {
+        "type": "object",
+        "properties": {
+          "maxEntries": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Maximum stored dictionary entries per user account (200)."
+          },
+          "maxTermCodePoints": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Maximum Unicode code points per stored term (60)."
+          },
+          "hotwordMaxCodePoints": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Maximum Unicode code points for a term to also be injected into permit.hot (20)."
+          },
+          "maxInjectedHot": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Maximum personal dictionary entries injected into permit.hot per permit (40)."
+          },
+          "maxInjectedTerms": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991,
+            "description": "Maximum personal dictionary entries injected into context.terms per permit (80)."
+          }
+        },
+        "required": [
+          "maxEntries",
+          "maxTermCodePoints",
+          "hotwordMaxCodePoints",
+          "maxInjectedHot",
+          "maxInjectedTerms"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryRateLimitedError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictionary_rate_limited"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictionary_rate_limited"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryUpsertResponse": {
+        "type": "object",
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryEntry"
+          },
+          "created": {
+            "type": "boolean",
+            "description": "True when a new entry was inserted (HTTP 201); false when an existing entry's casing was updated (HTTP 200)."
+          }
+        },
+        "required": [
+          "entry",
+          "created"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryBadRequestError": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryInvalidTermError"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationInvalidRequestError"
+          }
+        ]
+      },
+      "VoiceDictationDictionaryInvalidTermError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "invalid_term"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "invalid_term"
+          },
+          "details": {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryInvalidTermDetails"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "details"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryInvalidTermDetails": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryInvalidTermReason"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryInvalidTermReason": {
+        "type": "string",
+        "enum": [
+          "empty",
+          "too_long",
+          "control_chars",
+          "forbidden_chars",
+          "too_many_words",
+          "not_useful"
+        ],
+        "description": "Closed-set validation failure reason for 400 invalid_term: empty, too_long, control_chars, forbidden_chars, too_many_words, or not_useful."
+      },
+      "VoiceDictationDictionaryDisabledError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "voice_dictation_dictionary_disabled"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "voice_dictation_dictionary_disabled"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryConflictError": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryLimitReachedError"
+          },
+          {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryAutoLearnDisabledError"
+          }
+        ]
+      },
+      "VoiceDictationDictionaryLimitReachedError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictionary_limit_reached"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictionary_limit_reached"
+          },
+          "details": {
+            "$ref": "#/components/schemas/VoiceDictationDictionaryLimitReachedDetails"
+          }
+        },
+        "required": [
+          "error",
+          "code",
+          "details"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryLimitReachedDetails": {
+        "type": "object",
+        "properties": {
+          "maxEntries": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "maxEntries"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryAutoLearnDisabledError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "auto_learn_disabled"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "auto_learn_disabled"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryClearResponse": {
+        "type": "object",
+        "properties": {
+          "deletedCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "deletedCount"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionaryEntryNotFoundError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string",
+            "const": "dictionary_entry_not_found"
+          },
+          "errorCode": {
+            "type": "string",
+            "const": "dictionary_entry_not_found"
+          }
+        },
+        "required": [
+          "error",
+          "code"
+        ],
+        "additionalProperties": false
+      },
+      "VoiceDictationDictionarySettingsResponse": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "$ref": "#/components/schemas/VoiceDictationDictionarySettings"
+          }
+        },
+        "required": [
+          "settings"
+        ],
+        "additionalProperties": false
+      },
+      "AgentCodexRealtimeIceServersResponse": {
+        "type": "object",
+        "properties": {
+          "iceServers": {
+            "maxItems": 8,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentCodexRealtimeIceServer"
+            },
+            "description": "Server-issued ICE/TURN servers to pass into RTCPeerConnection before gathering candidates. Empty when TURN is unconfigured or temporarily unavailable (clients fall back to direct WebRTC)."
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Conservative ISO-8601 expiry timestamp for issued ephemeral TURN credentials, or null when no TURN credentials were issued."
+          }
+        },
+        "required": [
+          "iceServers",
+          "expiresAt"
+        ],
+        "additionalProperties": false
+      },
+      "AgentCodexRealtimeIceServer": {
+        "type": "object",
+        "properties": {
+          "urls": {
+            "minItems": 1,
+            "maxItems": 16,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "description": "Normalized list of stun:/turn:/turns: URLs (always an array for Web/Kotlin/Swift parity)."
+          },
+          "username": {
+            "description": "Ephemeral TURN username (present for TURN servers; never log or persist).",
+            "readOnly": true,
+            "type": "string",
+            "minLength": 1
+          },
+          "credential": {
+            "description": "Ephemeral TURN credential (present for TURN servers; never log or persist).",
+            "readOnly": true,
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "urls"
+        ],
+        "additionalProperties": false
+      },
+      "AgentCodexRealtimeErrorResponse": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]{1,64}$"
+          },
+          "error": {
+            "type": "string"
+          },
+          "retryAfterSeconds": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "code",
+          "error"
+        ],
+        "additionalProperties": false
+      },
+      "AgentCodexRealtimeCallStartedResponse": {
+        "type": "object",
+        "properties": {
+          "callId": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Server-assigned call ID used to correlate captions and stop the call."
+          },
+          "sdp": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Remote OpenAI WebRTC SDP answer returned through the agent's Codex runtime."
+          },
+          "realtimeSessionId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Upstream Codex realtime session identifier, if reported."
+          }
+        },
+        "required": [
+          "callId",
+          "sdp",
+          "realtimeSessionId"
         ],
         "additionalProperties": false
       }

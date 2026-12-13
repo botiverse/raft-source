@@ -8,15 +8,22 @@ import {
   ListRowDescription,
   ListRowGroup,
   ListRowTitle,
+  Popover,
+  PopoverContent,
+  PopoverHeader,
+  PopoverTitle,
+  PopoverTrigger,
   Switch,
+  Text,
+  TextLink,
   helperText,
 } from "@botiverse/raft-ui";
-import { ListRowSkeleton } from "@botiverse/raft-ui/wip";
+import { ListRowSkeleton, PopoverBody } from "@botiverse/raft-ui/wip";
 import { useLinkPreviewViewer } from "../../../components/settings/useLinkPreviewViewer";
 import { ImmediateSaveStatus } from "../../../components/settings/ImmediateSetting";
 import { useLinkPreviewSwitch } from "../../../components/settings/useLinkPreviewSwitch";
 import { ConnectedAppLogo } from "../../../components/settings/ConnectedAppLogo";
-import { linkPreviewChoiceRows, useLinkPreviewChoicesStore } from "../../../store/linkPreviewChoicesStore";
+import { linkPreviewChoiceMoreSites, linkPreviewChoiceRows, linkPreviewChoiceSite, useLinkPreviewChoicesStore } from "../../../store/linkPreviewChoicesStore";
 import type { LinkPreviewChoice, LinkPreviewChoices } from "../../../store/linkPreviewChoicesStore";
 
 /** Every App the viewer answered for, allowed or not, by name: a switch doesn't move its row. */
@@ -25,7 +32,45 @@ function switchRows(choices: LinkPreviewChoices): LinkPreviewChoice[] {
   return [...allowed, ...declined].sort((a, b) => a.app.name.localeCompare(b.app.name) || a.app.id.localeCompare(b.app.id));
 }
 
-/** One App's link previews for the viewer: its switch (useLinkPreviewSwitch) and what it does now. */
+/**
+ * Whose links the row is about: the host of the App's registration origin, and when the App registered more origins
+ * (#proj-apps:#159) "and N more", a TextLink that opens every one of them in a popover. The answer covers all of
+ * them, so a person sees each domain before trusting it (Tenny, #proj-apps:#159).
+ */
+function LinkPreviewSites({ choice }: { choice: LinkPreviewChoice }) {
+  const { formatMessage } = useIntl();
+  const site = linkPreviewChoiceSite(choice);
+  const more = linkPreviewChoiceMoreSites(choice);
+  if (!more.length) return site;
+  const title = formatMessage({ id: "settings.connectedApps.linkPreviews.domain" }, { count: more.length + 1 });
+  const trigger = (
+    <Popover>
+      <PopoverTrigger
+        render={<TextLink variant="strong" data-testid={`link-preview-more-sites-${choice.app.id}`} />}
+      >
+        {formatMessage({ id: "settings.appAuthorizations.linkPreviews.moreSites" }, { count: more.length })}
+      </PopoverTrigger>
+      <PopoverContent className="w-[280px] max-w-[calc(100vw-2rem)]" data-testid={`link-preview-sites-${choice.app.id}`}>
+        <PopoverHeader>
+          <PopoverTitle>{title}</PopoverTitle>
+        </PopoverHeader>
+        <PopoverBody role="region" aria-label={title}>
+          <ul className="stack-y-1">
+            {[site, ...more].map((host) => (
+              <li key={host}><Text.Mono size="code" render={<span />} className="break-all">{host}</Text.Mono></li>
+            ))}
+          </ul>
+        </PopoverBody>
+      </PopoverContent>
+    </Popover>
+  );
+  return <>{formatMessage({ id: "settings.appAuthorizations.linkPreviews.siteAndMore" }, { site, more: trigger })}</>;
+}
+
+/**
+ * One App's link previews for the viewer: its switch (useLinkPreviewSwitch) and what it does now,
+ * naming the address its links are on (v6 19-accounts-panel: "hands.build 的链接展开成卡片").
+ */
 function LinkPreviewSwitchRow({ choice, viewerKey }: { choice: LinkPreviewChoice; viewerKey: string }) {
   const { formatMessage } = useIntl();
   const idPrefix = useId();
@@ -34,14 +79,14 @@ function LinkPreviewSwitchRow({ choice, viewerKey }: { choice: LinkPreviewChoice
 
   return (
     <ListRow variant="plain" interactive={false} data-link-preview-app={app.id} data-testid="link-preview-switch-row">
-      {/* The list row's logo, as the accounts above it have (the first-view prompt's is smaller). */}
+      {/* The list row's logo, as the accounts below it have (the first-view prompt's is smaller). */}
       <span aria-hidden="true" className="flex shrink-0" data-link-preview-app-logo="">
         <ConnectedAppLogo name={app.name} logoUrl={app.icon} seed={app.id} size="sm" />
       </span>
       <ListRowBody>
         <ListRowTitle>{app.name}</ListRowTitle>
         <ListRowDescription id={`${idPrefix}-description`} wrap>
-          {formatMessage({ id: checked ? "settings.appAuthorizations.linkPreviews.on" : "settings.appAuthorizations.linkPreviews.off" }, { app: app.name })}
+          {formatMessage({ id: checked ? "settings.appAuthorizations.linkPreviews.on" : "settings.appAuthorizations.linkPreviews.off" }, { site: <LinkPreviewSites choice={choice} /> })}
         </ListRowDescription>
         <ImmediateSaveStatus id={`${idPrefix}-status`} feedback={feedback} testId={`link-preview-switch-status-${app.id}`} />
       </ListRowBody>
@@ -64,10 +109,9 @@ function LinkPreviewSwitchRow({ choice, viewerKey }: { choice: LinkPreviewChoice
  * /integrations/link-preview-consents`, the list an installed App's details read too); the one
  * place to see and change them all (Settings › Applications' row went, #wg-apps-ux:#32). An App whose link they haven't seen yet isn't there, the
  * server has no list of those. Read on every visit; a list from an earlier one stays up meanwhile.
- * `afterAccounts`: the accounts' sections are above it, so a hairline parts it from them, as
- * consecutive FormSections are parted (it isn't their sibling, so FormSection can't tell).
+ * The page's first section: the accounts below it draw the hairline between them (AppAuthorizationsTab).
  */
-export function LinkPreviewSwitches({ afterAccounts = false }: { afterAccounts?: boolean }) {
+export function LinkPreviewSwitches() {
   const { formatMessage } = useIntl();
   const { viewerKey, known } = useLinkPreviewViewer();
   const load = useLinkPreviewChoicesStore((s) => s.byViewer[viewerKey]);
@@ -120,7 +164,6 @@ export function LinkPreviewSwitches({ afterAccounts = false }: { afterAccounts?:
   return (
     <FormSection
       id="link-previews"
-      className={afterAccounts ? "border-t border-line-hairline" : undefined}
       title={formatMessage({ id: "settings.linkPreviews.title" })}
       description={helperText(formatMessage({ id: "settings.appAuthorizations.linkPreviews.description" }), { why: "consequence", about: "link previews" })}
       data-testid="link-previews"

@@ -13,6 +13,7 @@
 // The final [MESSAGE_TIMELINE_VERIFY] line is the switch gate evidence: both
 // counts must be 0, measured after the backfill finished.
 //
+// DDL-capable modes require MIGRATION_DATABASE_URL, including --conversation-id --verify-only.
 // --search-vector (0658): fill message_server_timeline.search_vector instead
 // (keyset on the timeline, --after-id resumes it), then verify every row's
 // vector equals its message's ([MESSAGE_TIMELINE_VECTOR_VERIFY], with
@@ -75,9 +76,13 @@ function intFlag(name: string, fallback: number): number {
 }
 
 async function main(): Promise<void> {
-  const url = process.env.DATABASE_URL;
+  // The conversation gate can build an index even in --verify-only mode.
+  const mayBuildIndex = process.argv.includes("--conversation-id")
+    || (process.argv.includes("--search-vector") && process.argv.includes("--build-index"));
+  const connectionVariable = mayBuildIndex ? "MIGRATION_DATABASE_URL" : "DATABASE_URL";
+  const url = process.env[connectionVariable];
   if (!url) {
-    console.error("[MESSAGE_TIMELINE_BACKFILL_FAILED] DATABASE_URL is not set");
+    console.error(`[MESSAGE_TIMELINE_BACKFILL_FAILED] ${connectionVariable} is not set`);
     process.exitCode = 1;
     return;
   }

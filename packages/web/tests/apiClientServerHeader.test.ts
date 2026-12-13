@@ -13,7 +13,8 @@ import type { AxiosAdapter, InternalAxiosRequestConfig } from "axios";
 import { asArtifactId } from "@botiverse/raft-shared";
 
 import api from "../src/api/client";
-import { publicArtifactView } from "../src/apps/artifacts/apiArtifactSource";
+import { apiArtifactSource } from "../src/apps/artifacts/apiArtifactSource";
+import { publicArtifactView } from "../src/apps/artifacts/publicArtifactApi";
 import { useServerStore } from "../src/store/serverStore";
 
 const originalAdapter = api.defaults.adapter;
@@ -45,10 +46,29 @@ test("no server named: the current one; a named server: kept; `false`: none", as
   ]);
 });
 
-test("the public Artifact view is sent with no server, though one is current", async () => {
+test("the public Artifact view and canonical open are sent with no server, though one is current", async () => {
   const id = asArtifactId("pt_3c10b4ed-d947-49df-9031-91ae837f010a");
-  await publicArtifactView(id);
-  assert.deepEqual(sent, [{ url: `/public/artifacts/${id}`, serverId: undefined }]);
+  await apiArtifactSource.open({ id, version: null });
+  assert.deepEqual(sent, [{ url: `/artifacts/${id}/open`, serverId: undefined }]);
+
+  const originalFetch = globalThis.fetch;
+  const fetchCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    fetchCalls.push({
+      url: String(input),
+      headers: Object.fromEntries(new Headers(init?.headers).entries()),
+    });
+    return new Response(JSON.stringify({ id }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await publicArtifactView(id);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(fetchCalls[0]!.url.endsWith(`/api/public/artifacts/${id}`), fetchCalls[0]!.url);
+  assert.equal(fetchCalls[0]!.headers["x-server-id"], undefined);
+  assert.equal(fetchCalls[0]!.headers.authorization, undefined);
 });
 
 test("the server is captured when the call is made: a switch in the same tick doesn't move it", async () => {

@@ -39,7 +39,7 @@ export function mobilePushConversationKey(serverId: string, channelId: string): 
 export function fcmAlertMessage(
   built: BuiltNotification,
   badge: number | undefined,
-  extra: { testId?: string; serverBadge?: number; previewKeySet?: number; deliveryId?: string } = {},
+  extra: { testId?: string; serverBadge?: number; computedAt?: number; readSeq?: number; previewKeySet?: number; deliveryId?: string } = {},
 ): FcmMessage {
   const { envelope, mobile, push } = built;
   // An app of key set 3 shows `subtitle` itself (its own line); an older
@@ -68,6 +68,8 @@ export function fcmAlertMessage(
   if (envelope.seq !== null) data.seq = String(envelope.seq);
   if (built.route) data.route = JSON.stringify(built.route);
   if (extra.serverBadge !== undefined) data.serverBadge = String(extra.serverBadge);
+  if (extra.computedAt !== undefined) data.computedAt = String(extra.computedAt);
+  if (extra.readSeq !== undefined) data.readSeq = String(extra.readSeq);
   if (mobile.messageId) data.messageId = mobile.messageId;
   if (mobile.threadId) data.threadId = mobile.threadId;
   if (mobile.parentChannelId) data.parentChannelId = mobile.parentChannelId;
@@ -116,6 +118,8 @@ export function fcmBackgroundMessage(push: MobileBackgroundPush): FcmMessage {
   if (push.type === "sync" && push.serverId) data.serverId = push.serverId;
   if (push.badge !== undefined) data.badge = String(push.badge);
   if (push.serverBadge !== undefined) data.serverBadge = String(push.serverBadge);
+  if (push.computedAt !== undefined) data.computedAt = String(push.computedAt);
+  if (push.readSeq !== undefined) data.readSeq = String(push.readSeq);
   // NORMAL, retract included: FCM deprioritises an app whose HIGH messages
   // show nothing, and that would slow the real alerts. A retract may wait for
   // Doze's next window (slock_notification_retracts_total counts them).

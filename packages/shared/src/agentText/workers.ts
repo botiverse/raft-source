@@ -6,9 +6,10 @@
 // only the Worker, the object, the counts and the seqs substituted. The
 // daemon writes the items and the note; the CLI prints them.
 
-import { foldAgentOneLineText, indentAgentBodyContinuationLines } from "../agentMessageText";
+import { foldAgentOneLineText, indentAgentBodyContinuationLines, replaceAgentLineBreaks } from "../agentMessageText";
 import { formatHint, RAFT_HINTS } from "../agentOps/hint";
 import { formatUtcTimestamp } from "../utcTimestamp";
+import { raftHoldsLineBreak, raftOneLineValue } from "./attachedFramesWrite";
 import { parseTaskStatusLine } from "./taskStatusLine";
 import type { WorkerEndReport, WorkerEventEndReason } from "../workerEvents";
 
@@ -28,7 +29,11 @@ export type WorkerEndItemReason =
   /** A turn failed: OAR's failure class (`quota`, `auth`, ...), and for a usage limit when it resets, where the runtime said. */
   | { kind: "turn_failed"; failure: string; resetsAt?: string; reason?: string }
   /** Its parent moved to another Computer: the move stopped it there (its files moved with the workspace). */
-  | { kind: "parent_moved" };
+  | { kind: "parent_moved" }
+  /** S-8: its parent's Codex access changed to one it ran outside of (another runtime, or another Codex access). */
+  | { kind: "codex_access_changed" }
+  /** #40: the directory it started in (`--cwd`) was gone when it was to take its next input; `path` as the start resolved it. */
+  | { kind: "cwd_gone"; path: string };
 
 function endPhrase(reason: WorkerEndItemReason): string {
   switch (reason.kind) {
@@ -48,6 +53,11 @@ function endPhrase(reason: WorkerEndItemReason): string {
       return turnFailedPhrase(reason);
     case "parent_moved":
       return "you moved to another Computer";
+    case "codex_access_changed":
+      return "your Codex access changed, and it ran outside the new access";
+    case "cwd_gone":
+      // Sage (f998a997).
+      return `the directory it started in is gone (${workerOneLine(reason.path)})`;
   }
 }
 
@@ -63,7 +73,8 @@ function turnFailedPhrase(reason: { failure: string; resetsAt?: string; reason?:
     return `its turn failed: usage limit reached${resets}. A Worker on the same login hits the same limit ${valid ? "until then" : "until it resets"}`;
   }
   if (reason.failure === "auth") return "its turn failed: the runtime's login was refused; the Computer's owner has to sign it in again";
-  const said = reason.reason?.replace(/\s+/g, " ").trim().replace(/"/g, "'");
+  // The runtime's own words: every line separator folded, not `\s` alone (it misses U+001C to U+001E and U+0085).
+  const said = reason.reason === undefined ? undefined : foldAgentOneLineText(reason.reason).replace(/"/g, "'");
   if (!said) return `its turn failed (${reason.failure})`;
   return `its turn failed: ${reason.failure} error: "${said.length > 120 ? `${said.slice(0, 119)}…` : said}"`;
 }
@@ -100,14 +111,14 @@ export function formatWorkerEndItem(input: {
 export type WorkerEndWithoutConversationReason = WorkerEndItemReason | { kind: "stopped" };
 
 /**
- * #22: the end item's head for a Worker that ended holding no conversation
- * (Sage's wording): `w1 ended: its process exited (code 1). It held no
- * conversation, so none comes back to you.`; stopped by the parent, `w1 was
- * stopped. It held no conversation, so none comes back to you.`
+ * #22: the end item's head for a Worker that ended holding no conversation:
+ * `w1 ended: its process exited (code 1).`; stopped by the parent, `w1 was
+ * stopped.` (#30: no "none comes back" sentence: a Worker with only a brief
+ * never held one, so it said nothing on every notice.)
  */
 export function formatWorkerEndItemWithoutConversation(input: { worker: string; reason: WorkerEndWithoutConversationReason }): string {
   const what = input.reason.kind === "stopped" ? `${input.worker} was stopped.` : `${input.worker} ended: ${endPhrase(input.reason)}.`;
-  return `${what} It held no conversation, so none comes back to you.`;
+  return what;
 }
 
 /** One repo a Worker worked in, as its end read it (workerWorkState.ts). Paths are relative to the parent's workspace. */
@@ -170,7 +181,8 @@ function headText(repo: WorkerRepoState): string {
 
 function repoLine(repo: WorkerRepoState): string {
   const where = `${foldAgentOneLineText(repo.path)}, ${repo.branch ? `branch ${foldAgentOneLineText(repo.branch)}` : "detached HEAD"}${headText(repo)}`;
-  if (repo.error) return `  ${where}: could not be read`;
+  // `  repo `: a word of Raft's before the path, so a directory a Worker named never starts the line (the column-0 rule), and a path that itself looks like a row header never follows a list dash.
+  if (repo.error) return `  repo ${where}: could not be read`;
   const parts: string[] = [];
   if (!repo.upstream) parts.push("no upstream");
   if (repo.unpushed === null) parts.push("unpushed commits could not be read");
@@ -182,7 +194,7 @@ function repoLine(repo: WorkerRepoState): string {
   if (repo.changed > 0) parts.push(`${plural(repo.changed, "changed file", "changed files")}${repo.filtered ? " (may include files changed only by a filter)" : ""}`);
   if (repo.untracked > 0) parts.push(plural(repo.untracked, "untracked file", "untracked files"));
   if (parts.length === 0) parts.push("committed and pushed");
-  return `  ${where}: ${parts.join(", ")}`;
+  return `  repo ${where}: ${parts.join(", ")}`;
 }
 
 /** Work a repo holds: commits not pushed, changed or untracked files, or it (or its unpushed commits) could not be read (what it holds is unknown). */
@@ -197,9 +209,14 @@ export function workerRepoHoldsWork(repo: WorkerRepoState): boolean {
  * committed and pushed (...)`, `It ran git in no repo Raft could see.`, or
  * `Its repos could not be read (timed out after 5s).`
  */
-export function formatWorkerEndReport(input: { object: string | null; workState: WorkerWorkState | null; lastStep: WorkerLastStep | null; filesMoved?: boolean }): string {
+export function formatWorkerEndReport(input: { object: string | null; workState: WorkerWorkState | null; lastStep: WorkerLastStep | null; filesMoved?: boolean; filesStayed?: boolean }): string {
   const lines: string[] = [];
   if (input.filesMoved) lines.push("Its files moved with you.");
+  // A move's end that finished after the workspace was packed (docs/contracts/worker-migration.md, open item (a)):
+  // what it kept is on the Computer the agent moved from, never here.
+  else if (input.filesStayed && input.workState?.keptAt) {
+    lines.push(`Its files did not move with you: its end finished after your workspace was packed, so its working directory is still on the Computer you moved from, at ${foldAgentOneLineText(input.workState.keptAt)}. It is removed there after ${WORKER_KEPT_DIR_DAYS} days.`);
+  }
   const step = input.lastStep;
   const doing = step?.doing?.trim() && step.doing.trim() !== "starting" ? foldAgentOneLineText(step.doing) : null;
   const doingText = doing ? (doing.startsWith("running ") ? `it was ${doing}` : `it last said "${doing}"`) : null;
@@ -285,6 +302,14 @@ function reasonPhrase(reason: WorkerEventEndReason | null): string {
   }
 }
 
+/**
+ * #40 `cwd_gone` (Sage, f998a997): the end item's next step. `readable`: the end report could still read the repository
+ * (the worktree was moved, not deleted), so its report says what it changed and the second sentence is left out.
+ */
+export function workerCwdGoneNextLine(readable: boolean): string {
+  return `Next: its own notes are kept as for any ended Worker${readable ? "." : "; what it changed in that directory went with it."} Start another with --cwd on a directory that exists.`;
+}
+
 /** The row's summary of such a report: `ended: turn failed`. */
 export function workerEndItemSummaryFromReason(reason: WorkerEventEndReason | null): string {
   return reason ? `ended: ${reasonPhrase(reason).replace(/^its? /u, "")}` : "ended";
@@ -295,7 +320,7 @@ export function workerEndItemSummaryFromReason(reason: WorkerEventEndReason | nu
  * `w1 (#eng:#7) ended: its turn failed.` then what it left in git, and one
  * Next line. No path, branch or sha: the server has none.
  */
-export function formatWorkerEndReportFromCounts(input: { worker: string; /** #22: null, it held no conversation at its end (its head says none comes back, no read line). */ object: string | null; reason: WorkerEventEndReason | null; counts: WorkerEndReport["counts"] }): WorkerInboxItemText {
+export function formatWorkerEndReportFromCounts(input: { worker: string; /** #22: null, it held no conversation at its end (no read line). */ object: string | null; reason: WorkerEventEndReason | null; counts: WorkerEndReport["counts"] }): WorkerInboxItemText {
   const { counts } = input;
   const lines: string[] = [];
   if (counts.reposWithWork > 0) {
@@ -314,17 +339,46 @@ export function formatWorkerEndReportFromCounts(input: { worker: string; /** #22
   else if (input.object !== null) lines.push(`Next: read what it posted: ${formatHint(RAFT_HINTS.messageRead({ target: input.object }))}`);
   if (input.object === null) {
     // #22 (as formatWorkerEndItemWithoutConversation's head says it): a draft for Sage.
-    return { head: `${input.worker} ended: ${reasonPhrase(input.reason)}. It held no conversation, so none comes back to you.`, tail: lines.length > 0 ? lines.join("\n") : null };
+    return { head: `${input.worker} ended: ${reasonPhrase(input.reason)}.`, tail: lines.length > 0 ? lines.join("\n") : null };
   }
   return { head: `${input.worker} (${input.object}) ended: ${reasonPhrase(input.reason)}. ${input.object} is yours again.`, tail: lines.join("\n") };
 }
 
-/** What `raft worker end --done` prints under its answer when a repo it worked in has commits it did not push (it still ends). */
-export function workerEndUnpushedWarning(state: WorkerWorkState): string | null {
-  const repo = state.repos.find((each) => (each.unpushed?.count ?? 0) > 0);
+/**
+ * #30 (Sage's wording): why `raft worker end --done` is refused (once: the daemon lets the same command through after), before
+ * anything ends, when a repo it worked in has commits not pushed and its
+ * ending note does not name that repo's branch (its path, on a detached HEAD).
+ * With an upstream: `Not ended: 3 commits on agent/fix (repos/slock) are not
+ * pushed. ...`; without one, no count (it would count all the history no
+ * remote has): `Not ended: agent/fix (repos/slock) has no upstream, so its
+ * commits are not pushed. ...`. Null: nothing to say (pushed, unread, or named).
+ * The repos are what the end report reads (workerWorkState.ts): those under its
+ * working directory and every repo it ran git in, a worktree elsewhere too
+ * (at most five). The path and branch are folded to one line, after Raft's words.
+ */
+/** Whether `text` names `name` as a whole word (`main` in "on main", not in "remains"; a path or branch may hold `/`, `.`, `-`). */
+function namesWhole(text: string, name: string): boolean {
+  if (!name) return false;
+  for (let at = text.indexOf(name); at !== -1; at = text.indexOf(name, at + 1)) {
+    const before = at === 0 ? "" : text[at - 1]!;
+    const after = text[at + name.length] ?? "";
+    if (!/[\p{L}\p{N}_/-]/u.test(before) && !/[\p{L}\p{N}_/-]/u.test(after)) return true;
+  }
+  return false;
+}
+
+export function workerEndUnpushedRefusal(state: WorkerWorkState, note: string): string | null {
+  const repo = state.repos.find((each) => {
+    if (each.error || !each.unpushed || each.unpushed.count <= 0) return false;
+    return !namesWhole(note, each.branch ?? each.path);
+  });
   if (!repo) return null;
+  const path = foldAgentOneLineText(repo.path);
+  const where = repo.branch ? `${foldAgentOneLineText(repo.branch)} (${path})` : `a detached HEAD in ${path}`;
+  const next = "Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.";
+  if (!repo.upstream) return `Not ended: ${where} has no upstream, so its commits are not pushed. ${next}`;
   const count = repo.unpushed!.count;
-  return `Warning: ${foldAgentOneLineText(repo.path)}${repo.branch ? ` (${foldAgentOneLineText(repo.branch)})` : ""} has ${plural(count, "commit", "commits")} not pushed. Push before your turn ends, or they stay only on this Computer.`;
+  return `Not ended: ${plural(count, "commit", "commits")} on ${where} ${count === 1 ? "is" : "are"} not pushed. ${next}`;
 }
 
 function formatUtcClock(iso: string): string {
@@ -343,6 +397,8 @@ export function workerEndItemSummary(reason: WorkerEndItemReason | { kind: "done
     case "expired": return "ended: ran out of time";
     case "turn_failed": return "ended: turn failed";
     case "parent_moved": return "ended: you moved to another Computer";
+    case "codex_access_changed": return "ended: your Codex access changed";
+    case "cwd_gone": return "ended: its directory is gone";
     case "done": return "ended: done";
     case "stopped": return "ended: stopped";
     case "waiting_on": return `ended: waiting for ${who}`;
@@ -368,7 +424,9 @@ export function formatWorkerWaitingOnItem(input: { worker: string; object: strin
 /** A `worker:<name>` row in `raft inbox check`: `worker:w1 · 1 unread · #eng:#7 · ended` and its read command. */
 export function formatWorkerInboxRow(row: { target: string; unread: number; object: string; summary: string }): string[] {
   // An empty object: the Worker ended holding no conversation (#22), so the row names none.
-  return [`${row.target} · ${row.unread} unread · ${row.object ? `${row.object} · ` : ""}${row.summary}`, `  read: ${formatHint(RAFT_HINTS.inboxReadWorker(row.target))}`];
+  // As the other inbox rows: a target or an object that holds a line break is `?` (raftOneLineValue), and a target that does names no read command.
+  const head = `${raftOneLineValue(row.target)} · ${row.unread} unread · ${row.object ? `${raftOneLineValue(row.object)} · ` : ""}${row.summary}`;
+  return raftHoldsLineBreak(row.target) ? [head] : [head, `  read: ${formatHint(RAFT_HINTS.inboxReadWorker(row.target))}`];
 }
 
 /** One item as `raft inbox read --target worker:<name>` prints it: its header, the line, and the Worker's own text indented under it. */
@@ -382,7 +440,7 @@ export interface WorkerInboxItemText {
 }
 
 export function formatWorkerInboxReadEntry(input: { target: string; itemId: string; createdAt: string } & WorkerInboxItemText): string {
-  const header = `[target=${input.target} msg=${input.itemId.slice(0, 8)} time=${formatUtcTimestamp(input.createdAt)} type=system] ${input.head}`;
+  const header = `[target=${raftOneLineValue(input.target)} msg=${input.itemId.slice(0, 8)} time=${formatUtcTimestamp(input.createdAt)} type=system] ${input.head}`;
   const quote = input.quote?.trim() ? `  │ ${indentAgentBodyContinuationLines(input.quote.trim())}` : null;
   return [header, quote, input.tail ?? null].filter((line): line is string => line !== null && line.length > 0).join("\n");
 }
@@ -399,18 +457,55 @@ export interface WorkerHandBackRead {
   afterSeq: number;
 }
 
+/** A value the daemon's answer holds (a Worker's name, a conversation), on one line where a sentence of Raft's names it. */
+export function workerOneLine(value: unknown): string {
+  return replaceAgentLineBreaks(String(value), " ");
+}
+
+/**
+ * `workerOneLine` for every string inside a value (an object's fields, a list's elements), for what the Computer hands
+ * a text builder whole: the start a refusal repeats as a command, the models a refusal lists. Anything that is not a
+ * string, a list or a plain object comes back as it is.
+ */
+export function workerOneLineValues<T>(value: T): T {
+  if (typeof value === "string") return workerOneLine(value) as T;
+  if (Array.isArray(value)) return value.map((each) => workerOneLineValues(each)) as T;
+  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
+    return Object.fromEntries(Object.entries(value).map(([key, each]) => [key, workerOneLineValues(each)])) as T;
+  }
+  return value;
+}
+
+/**
+ * The daemon's `kept` lines under a stop's answer: a repo line each (indented), then where the directory was kept. The
+ * text is the daemon's, so every line is folded, and a line that is neither a repo line (KEPT_REPO_LINE) nor that one
+ * sentence of Raft's stands behind the gutter: nothing in it starts a line at the left.
+ */
+/** A repo line as repoLine writes it: indented, a path that starts like one, then its branch. */
+const KEPT_REPO_LINE = /^ {2}[A-Za-z0-9._~/][^\n]*, (branch |detached HEAD)/u;
+
+export function workerKeptLines(kept: string | null | undefined): string[] {
+  if (!kept?.trim()) return [];
+  return kept.split("\n")
+    .map((line) => (KEPT_REPO_LINE.test(line)
+      ? `  ${foldAgentOneLineText(line)}`
+      : line.startsWith("Its working directory was kept at ") ? foldAgentOneLineText(line) : `  │ ${foldAgentOneLineText(line)}`))
+    .filter((line) => line.trim());
+}
+
 function readCommand(read: WorkerHandBackRead): string {
-  return formatHint(read.kind === "task"
+  // The conversation is the daemon's: the command stays on its one line.
+  return workerOneLine(formatHint(read.kind === "task"
     ? RAFT_HINTS.taskRead({ ref: read.target, after: read.afterSeq })
-    : RAFT_HINTS.messageRead({ target: read.target, after: read.afterSeq }));
+    : RAFT_HINTS.messageRead({ target: read.target, after: read.afterSeq })));
 }
 
 /** What `raft worker stop` prints: `Took #eng:#7 back from w1. 2 messages it had not handled come to you next, as messages.` and where to read them now. */
 export function formatWorkerStopResult(input: { worker: string; object: string; handedBack: number; reads: readonly WorkerHandBackRead[]; kept?: string | null }): string {
   const { sentence, readLine } = workerStopHandBackText(input.handedBack, input.reads);
   // `kept`: the daemon's lines (formatWorkerKeptLines) when its working directory held work; each folded to its own line.
-  const kept = input.kept?.trim() ? input.kept.split("\n").map((line) => (line.startsWith("  ") ? `  ${foldAgentOneLineText(line)}` : foldAgentOneLineText(line))).filter((line) => line.trim()) : [];
-  return [`Took ${input.object} back from ${input.worker}.${sentence ? ` ${sentence}` : ""}`, ...(readLine ? [readLine] : []), ...kept].join("\n");
+  const kept = workerKeptLines(input.kept);
+  return [`Took ${workerOneLine(input.object)} back from ${workerOneLine(input.worker)}.${sentence ? ` ${sentence}` : ""}`, ...(readLine ? [readLine] : []), ...kept].join("\n");
 }
 
 /**

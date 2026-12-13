@@ -7,12 +7,19 @@
 // that text as it is, only into an idle session with nothing else waiting for
 // it. Idle alone never sends anything: a stopped, blocked or busy agent is not
 // asked about, and an undelivered notice is not kept (the next idle edge asks
-// again). Asked only of a Server that advertises
+// again). An agent is asked about at most once per
+// IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS (once a minute for a fresh session or
+// context, #431): an edge inside the spacing is asked about when it ends if the
+// agent is still idle with nothing waiting, once the Server is reachable and
+// the agent not blocked. Asked only of a Server that advertises
 // SERVER_CAPABILITY_IDLE_TASK_REMINDER_V1; the Server's own flag decides
 // whether it reminds at all.
 
 import {
   agentApiContract,
+  clearClockTimeout,
+  currentTimeMs,
+  setClockTimeout,
   type AgentApiTaskIdleNudgeBody,
   type AgentApiTaskIdleNudgeResponse,
 } from "@botiverse/raft-shared";
@@ -23,6 +30,21 @@ export const IDLE_TASK_REMINDER_TRACE_APP_ID = "system.idle-task-reminder";
 
 /** One ask may take this long before it is given up (the edge is not retried). */
 export const IDLE_TASK_REMINDER_ASK_TIMEOUT_MS = 15_000;
+
+/**
+ * #431: an agent's asks that are not a fresh listing are at least this far
+ * apart. A busy agent goes Working→Idle many times an hour (one agent was asked
+ * about 1,268 times on 2026-12-07), while the Server sends at most
+ * IDLE_TASK_REMINDER_HOURLY_CAP (3) reminders an hour and its stale thresholds
+ * start at 30 minutes. An edge inside the spacing is not dropped: it is asked
+ * about when the spacing ends, if the agent is still idle (a working agent
+ * reaches a new edge, which asks). The Server records only what it lists, so
+ * a later ask lists the same news; it can arrive up to the spacing later.
+ */
+export const IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS = 10 * 60_000;
+
+/** #431: after an ask that failed in transit or on a 5xx, the next ask waits only this long. */
+export const IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS = 60_000;
 
 /** The route body's bound (agentApiTaskIdleNudgeBodySchema). */
 const BACKGROUND_TASKS_MAX = 10_000;
@@ -58,6 +80,14 @@ export interface IdleTaskReminderRuntimeOptions {
   /** Writes the notice now or not at all (AgentLifecycleHost.deliverIdleNotice). */
   deliver(agentId: string, text: string): Promise<AgentIdleNoticeDelivery>;
   trace?: IdleTaskReminderTrace;
+  /** Default IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS; 0 asks on every edge. */
+  minAskSpacingMs?: number;
+  nowMs?: () => number;
+  /** Test seam for the end-of-spacing ask (default: globalThis timers). */
+  timers?: {
+    setTimeout(fn: () => void, ms: number): unknown;
+    clearTimeout(handle: unknown): void;
+  };
 }
 
 /** The answer's skip reasons after which a fresh session needs no first full listing any more. */
@@ -116,6 +146,12 @@ export class IdleTaskReminderRuntime {
    * compaction or handoff has a new id, so its first notice is full again.
    */
   private readonly rulesShownIn = new Map<string, string>();
+  /** Per agent, when the last ask started (#431 spacing; process-local). */
+  private readonly lastAskAtMs = new Map<string, number>();
+  /** Per agent, the ask due when the spacing ends, for an edge inside it. */
+  private readonly trailingAsks = new Map<string, { handle: unknown; dueAtMs: number }>();
+  /** Agents whose end-of-spacing ask came due while the Server was not capable (disconnected). */
+  private readonly owedWhileIncapable = new Set<string>();
   private readonly trace: IdleTaskReminderTrace;
 
   constructor(private readonly options: IdleTaskReminderRuntimeOptions) {
@@ -128,6 +164,12 @@ export class IdleTaskReminderRuntime {
   /** The connected Server advertises SERVER_CAPABILITY_IDLE_TASK_REMINDER_V1 (false while disconnected). */
   setServerCapable(capable: boolean): void {
     this.capable = capable;
+    // #431: end-of-spacing asks that came due while disconnected are made now.
+    if (!capable) return;
+    for (const agentId of [...this.owedWhileIncapable]) {
+      this.owedWhileIncapable.delete(agentId);
+      this.scheduleTrailingAsk(agentId, 0);
+    }
   }
 
   /**
@@ -135,9 +177,22 @@ export class IdleTaskReminderRuntime {
    * transition it rides on must not break.
    */
   onAgentWorkingToIdle(agentId: string): void {
-    if (!this.capable) return;
+    this.edge(agentId, false);
+  }
+
+  /** `trailing`: the end-of-spacing ask, made only for an agent that is still idle. */
+  private edge(agentId: string, trailing: boolean): void {
+    if (!this.capable) {
+      if (trailing) this.owedWhileIncapable.add(agentId);
+      return;
+    }
     if (this.inFlight.has(agentId)) {
       this.trace("daemon.idle_task_reminder.skipped", { agentId, reason: "in_flight" });
+      // #431: this edge is asked about when the spacing ends, as one inside it is.
+      const lastAskAtMs = this.lastAskAtMs.get(agentId);
+      if (lastAskAtMs !== undefined && this.spacingMs > 0) {
+        this.scheduleTrailingAsk(agentId, lastAskAtMs + this.spacingMs - (this.options.nowMs ?? currentTimeMs)());
+      }
       return;
     }
     let facts: AgentIdleNoticeFacts | null;
@@ -151,8 +206,13 @@ export class IdleTaskReminderRuntime {
     if (!facts) return;
     if (facts.blocked) {
       this.trace("daemon.idle_task_reminder.skipped", { agentId, reason: "blocked" });
+      // #431: an end-of-spacing ask stays owed while the hold lasts (checked locally).
+      if (trailing) this.scheduleTrailingAsk(agentId, IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
       return;
     }
+    // A working agent, or one with messages waiting (they start a turn), will
+    // reach a new edge; a host that cannot tell is not asked late.
+    if (trailing && (facts.idle !== true || facts.deliveriesPending === true)) return;
     const sessionKey = facts.sessionId ?? `launch:${facts.launchId ?? ""}`;
     const contextId = facts.contextId ?? null;
     const sessionFresh = !facts.resumed && this.freshSessionDone.get(agentId) !== sessionKey;
@@ -162,6 +222,18 @@ export class IdleTaskReminderRuntime {
     if (contextId !== null && settledContext === undefined && !sessionFresh) this.freshContextDone.set(agentId, contextId);
     const contextFresh = contextId !== null && settledContext !== undefined && settledContext !== contextId;
     const freshSession = sessionFresh || contextFresh;
+    const nowMs = (this.options.nowMs ?? currentTimeMs)();
+    const lastAskAtMs = this.lastAskAtMs.get(agentId);
+    // A fresh listing waits only the short spacing, so a fresh session the
+    // Server has not settled yet (hourly cap, a failed ask) is not asked on every edge.
+    const spacingMs = freshSession ? Math.min(this.spacingMs, IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS) : this.spacingMs;
+    if (lastAskAtMs !== undefined && nowMs - lastAskAtMs < spacingMs) {
+      this.trace("daemon.idle_task_reminder.skipped", { agentId, reason: "recent_ask" });
+      this.scheduleTrailingAsk(agentId, lastAskAtMs + spacingMs - nowMs);
+      return;
+    }
+    this.cancelTrailingAsk(agentId);
+    this.lastAskAtMs.set(agentId, nowMs);
     const backgroundTasks = Math.max(0, Math.min(BACKGROUND_TASKS_MAX, Math.floor(facts.backgroundTasks) || 0));
     this.inFlight.add(agentId);
     const rulesShown = contextId !== null && this.rulesShownIn.get(agentId) === contextId;
@@ -195,6 +267,62 @@ export class IdleTaskReminderRuntime {
     this.freshSessionDone.clear();
     this.freshContextDone.clear();
     this.rulesShownIn.clear();
+    this.lastAskAtMs.clear();
+    for (const agentId of [...this.trailingAsks.keys()]) this.cancelTrailingAsk(agentId);
+    this.owedWhileIncapable.clear();
+  }
+
+  private get spacingMs(): number {
+    return this.options.minAskSpacingMs ?? IDLE_TASK_REMINDER_MIN_ASK_SPACING_MS;
+  }
+
+  private get timers() {
+    return this.options.timers ?? {
+      setTimeout: (fn: () => void, ms: number): unknown => {
+        const handle = setClockTimeout(fn, ms);
+        (handle as { unref?: () => void } | null)?.unref?.();
+        return handle;
+      },
+      clearTimeout: clearClockTimeout,
+    };
+  }
+
+  /** The next ask may come IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS after this failed one. */
+  private shortenSpacing(agentId: string): void {
+    const lastAskAtMs = this.lastAskAtMs.get(agentId);
+    if (lastAskAtMs === undefined) return;
+    const shortened = lastAskAtMs - this.spacingMs + Math.min(this.spacingMs, IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS);
+    this.lastAskAtMs.set(agentId, shortened);
+    // An ask due for an edge during this one comes when the shorter spacing ends.
+    if (this.trailingAsks.has(agentId)) {
+      this.cancelTrailingAsk(agentId);
+      this.scheduleTrailingAsk(agentId, shortened + this.spacingMs - (this.options.nowMs ?? currentTimeMs)());
+    }
+  }
+
+  /** One ask due per agent: an earlier due time (a fresh listing's shorter spacing) replaces a later one. */
+  private scheduleTrailingAsk(agentId: string, delayMs: number): void {
+    const waitMs = Math.max(0, delayMs);
+    const dueAtMs = (this.options.nowMs ?? currentTimeMs)() + waitMs;
+    const existing = this.trailingAsks.get(agentId);
+    if (existing && existing.dueAtMs <= dueAtMs) return;
+    if (existing) this.cancelTrailingAsk(agentId);
+    const handle = this.timers.setTimeout(() => {
+      this.trailingAsks.delete(agentId);
+      try {
+        this.edge(agentId, true);
+      } catch {
+        // Never throws today; a timer callback must not either.
+      }
+    }, waitMs);
+    this.trailingAsks.set(agentId, { handle, dueAtMs });
+  }
+
+  private cancelTrailingAsk(agentId: string): void {
+    const due = this.trailingAsks.get(agentId);
+    if (due === undefined) return;
+    this.trailingAsks.delete(agentId);
+    this.timers.clearTimeout(due.handle);
   }
 
   private async run(
@@ -221,6 +349,10 @@ export class IdleTaskReminderRuntime {
       response = await this.options.ask(agentId, { freshSession, backgroundTasks, ...(rulesShown ? { rulesShown: true } : {}), ...(runningWorkers.length > 0 ? { runningWorkers } : {}) });
     } catch (error) {
       const failure = error instanceof IdleTaskReminderAskFailure ? error : null;
+      // #431: a Server's 4xx holds the spacing; a timeout, a network or 5xx
+      // failure, or no credential yet holds it only IDLE_TASK_REMINDER_FAILED_ASK_SPACING_MS.
+      const status = failure?.httpStatus;
+      if (!(status !== undefined && status >= 400 && status < 500)) this.shortenSpacing(agentId);
       this.trace("daemon.idle_task_reminder.call", {
         ...attrs,
         outcome: "ask_failed",
@@ -237,6 +369,10 @@ export class IdleTaskReminderRuntime {
         delivered = "write_failed";
       }
     }
+    // #431: an answer that was not written does not hold the spacing, so the
+    // next edge (a drain's release re-asks with one) asks at once, as before.
+    // The Server never lists the same news twice, whatever is asked.
+    if (response.send && delivered !== "written") this.lastAskAtMs.delete(agentId);
     if (freshSession && (delivered === "written" || FRESH_SESSION_SETTLED_SKIP_REASONS.has(response.reason ?? ""))) {
       this.freshSessionDone.set(agentId, sessionKey);
       if (contextId !== null) this.freshContextDone.set(agentId, contextId);

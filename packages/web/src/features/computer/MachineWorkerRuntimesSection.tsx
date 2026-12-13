@@ -29,6 +29,7 @@ import { setMachineWorkerRuntimes } from "../../store/machineWorkerRuntimes";
 import { useClaimComputer } from "./useClaimComputer";
 import { workerRuntimeRows } from "./workerRuntimeRows";
 import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { RuntimeBrandIcon } from "../../components/icons/RuntimeBrandIcon";
 
 function WorkerRuntimeRow({ machine, runtime, canChange }: { machine: Machine; runtime: string; canChange: boolean }) {
   const { formatMessage } = useIntl();
@@ -50,7 +51,10 @@ function WorkerRuntimeRow({ machine, runtime, canChange }: { machine: Machine; r
   return (
     <ListRow variant="plain" interactive={false} data-testid={`worker-runtime-row-${runtime}`}>
       <ListRowBody>
-        <ListRowTitle id={`${idPrefix}-label`}>{name}</ListRowTitle>
+        <ListRowTitle id={`${idPrefix}-label`} className="flex items-center gap-2">
+          <RuntimeBrandIcon runtimeId={runtime} className="size-4 text-foreground-muted" />
+          <span className="truncate">{name}</span>
+        </ListRowTitle>
         <ImmediateSaveStatus id={`${idPrefix}-status`} feedback={feedback} testId={`worker-runtime-status-${runtime}`} />
       </ListRowBody>
       <Switch

@@ -8,8 +8,10 @@
 // payload that passes it.
 //
 // Who gets one (Sage's notices spec, agreed in #proj-workspace):
-// - `mentioned`: @-mentioned in a comment; sent at once, never batched, and
-//   being mentioned does not subscribe.
+// - `mentioned`: @-mentioned in a comment; sent at once, never batched,
+//   auto-follows the mentioned agent (reactivating follow after an explicit
+//   unfollow), and carries `following: null` so a later unfollow withdraws
+//   follower notices without withdrawing unread @mentions.
 // - `subscribed`: others' comments on an Artifact the agent follows (it
 //   published or commented there, or followed it); one per comment, sent at
 //   once (until #55 batched per agent and Artifact over 2 minutes, so a
@@ -55,6 +57,14 @@ export const artifactAgentNoticeSchema = lazySchema("artifactAgentNoticeSchema",
     kind: z.enum(["published", "commented", "followed"]),
     version: z.number().int().nullable(),
   }).passthrough().nullable(),
+  /**
+   * True on a `mentioned` notice when this direct @mention started or restarted
+   * the agent's follow of the Artifact (#471). Absent/false
+   * when the agent was already following (or on older Servers). Kept separate
+   * from `following` (which stays null on `mentioned`) so `unfollow` withdraws
+   * follower notices without withdrawing unread `@mention` notices.
+   */
+  followedByMention: z.boolean().optional(),
   /**
    * Comment notices (`mentioned`, `subscribed`): how many comments this
    * notice covers, and the newest few (oldest first), shaped as

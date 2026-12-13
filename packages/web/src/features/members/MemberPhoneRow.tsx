@@ -10,6 +10,7 @@ import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { MemberMenuTrigger } from "./MemberMenuTrigger";
 import type { MemberEntry } from "./membersPageModel";
 import { AGENT_MODEL_LINE, agentTileModel, useCanEditAgent, useMemberTileTag } from "./memberTileParts";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 /**
  * A member on a phone (raft-design Members › On a phone): the sidebar row the
@@ -51,7 +52,7 @@ export const MemberPhoneRow = memo(function MemberPhoneRow({ entry, isSelf, runt
   } else if (entry.kind === "agent") {
     second = agentTileModel(entry.agent);
   } else if (entry.member.role === "guest" && entry.member.guestChannel) {
-    second = formatMessage({ id: "layout.sidebar.guestChannel" }, { channel: entry.member.guestChannel.name });
+    second = formatMessage({ id: "layout.sidebar.guestChannel" }, { channel: channelDisplayName(entry.member.guestChannel, { formatMessage }).label });
   } else {
     second = memberDescription(entry);
   }

@@ -77,6 +77,13 @@ test("zh: Remove's words are the design's and the glossary's: 移除 (移除), �
   assert.match(en["apps.detail.remove.button"], /^Remove /u);
 });
 
+test("zh: the Bot row takes the App's account out of the server (移出), not Remove {app}'s 移除 (App detail v6)", () => {
+  assert.equal(zhCn["settings.connectedApps.appIdentity.remove"], "移出");
+  assert.match(zhCn["settings.connectedApps.appIdentity.removeTitle"], /^移出 /u);
+  assert.equal(zhTw["settings.connectedApps.appIdentity.remove"], "移出");
+  assert.notEqual(zhCn["settings.connectedApps.appIdentity.remove"], zhCn["apps.detail.remove.confirm"]);
+});
+
 test("zh: an MCP App's account strings all say 账号 (帳號); the App's own account in Raft keeps 账户", () => {
   for (const id of [...MCP_ACCOUNT_IDS, "settings.mcpApp.accounts.connect", "settings.mcpApp.accounts.column.account", "message.appLink.connect.action"]) {
     assert.doesNotMatch(zhCn[id as keyof typeof zhCn] ?? "", /账户/u, id);

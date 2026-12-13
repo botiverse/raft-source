@@ -1,3 +1,5 @@
+import { getDesktopBridge } from "./desktopBridge";
+
 /**
  * A server poll that stops while the page is hidden.
  *
@@ -23,6 +25,12 @@ export const VISIBLE_POLL_COALESCE_MS = 1_000;
  * expiring, an agent taking a seat) to 5 minutes while the page is visible.
  */
 export const PINGED_LIST_SAFETY_POLL_MS = 5 * 60_000;
+/**
+ * Minimum spacing between un-pinged show/focus/foreground refreshes on
+ * pinged lists (#proj-frontend:#140). Real-time `*:changed` pings and
+ * reconnects bypass this via `poll.request()` (and `owed` when hidden).
+ */
+export const PINGED_LIST_FOCUS_COOLDOWN_MS = 60_000;
 
 /**
  * Documents shown in windows of their own that the main page's code renders
@@ -113,39 +121,77 @@ export type VisiblePoll = {
   stop: () => void;
 };
 
+export type VisiblePollOptions = {
+  intervalMs: number;
+  refreshOnFocus?: boolean;
+  /** Minimum spacing between focus/visibility/foreground return refreshes (defaults to VISIBLE_POLL_COALESCE_MS). */
+  minFocusIntervalMs?: number;
+  /** Also pause while Raft Desktop's serverViews host says this page is behind the front view (`isForeground() === false`). */
+  foregroundOnly?: boolean;
+};
+
+function isHostForeground(): boolean {
+  const views = getDesktopBridge()?.serverViews;
+  if (!views || typeof views.isForeground !== "function") return true;
+  try {
+    return views.isForeground() !== false;
+  } catch {
+    return true;
+  }
+}
+
 export function startVisiblePoll(
-  run: () => void,
-  options: { intervalMs: number; refreshOnFocus?: boolean },
+  run: () => boolean | void,
+  options: VisiblePollOptions,
 ): () => void {
   return createVisiblePoll(run, options).stop;
 }
 
 export function createVisiblePoll(
-  run: () => void,
-  { intervalMs, refreshOnFocus = false }: { intervalMs: number; refreshOnFocus?: boolean },
+  run: () => boolean | void,
+  {
+    intervalMs,
+    refreshOnFocus = false,
+    minFocusIntervalMs,
+    foregroundOnly = false,
+  }: VisiblePollOptions,
 ): VisiblePoll {
-  if (typeof window === "undefined") return { request: run, stop: () => undefined };
+  if (typeof window === "undefined") return { request: () => { void run(); }, stop: () => undefined };
   let timer: ReturnType<typeof setInterval> | null = null;
   let lastEventRunAt = Number.NEGATIVE_INFINITY;
   let owed = false;
+  const eventCooldownMs = Math.max(
+    VISIBLE_POLL_COALESCE_MS,
+    minFocusIntervalMs ?? VISIBLE_POLL_COALESCE_MS,
+  );
+
+  const isPaused = () => isPageHidden() || (foregroundOnly && !isHostForeground());
 
   const startTimer = () => {
-    if (timer === null) timer = setInterval(() => { if (!isPageHidden()) run(); }, intervalMs);
+    if (timer === null) {
+      timer = setInterval(() => {
+        if (isPaused()) return;
+        const result = run();
+        if (minFocusIntervalMs !== undefined && result !== false) {
+          lastEventRunAt = Date.now();
+        }
+      }, intervalMs);
+    }
   };
   const stopTimer = () => {
     if (timer !== null) clearInterval(timer);
     timer = null;
   };
   const runForEvent = () => {
-    if (isPageHidden()) return;
+    if (isPaused()) return;
     const now = Date.now();
-    if (!owed && now - lastEventRunAt < VISIBLE_POLL_COALESCE_MS) return;
+    if (!owed && now - lastEventRunAt < eventCooldownMs) return;
     owed = false;
-    lastEventRunAt = now;
-    run();
+    const result = run();
+    if (result !== false) lastEventRunAt = now;
   };
-  const onVisibilityChange = () => {
-    if (isPageHidden()) {
+  const onResumeOrPause = () => {
+    if (isPaused()) {
       stopTimer();
       return;
     }
@@ -158,27 +204,34 @@ export function createVisiblePoll(
   // A page back on screen without a visibilitychange (a PWA restored from
   // the background, bfcache) still pays an owed read on its focus or pageshow.
   const payOwed = () => {
-    if (!owed || isPageHidden()) return;
+    if (!owed || isPaused()) return;
     runForEvent();
     startTimer();
   };
 
-  if (!isPageHidden()) startTimer();
-  const stopVisibility = onPageVisibilityChange(onVisibilityChange);
+  if (!isPaused()) startTimer();
+  const stopVisibility = onPageVisibilityChange(onResumeOrPause);
+  const stopForeground = foregroundOnly
+    ? getDesktopBridge()?.serverViews?.onForegroundChange?.(() => onResumeOrPause())
+    : undefined;
   if (refreshOnFocus) window.addEventListener("focus", runForEvent);
   window.addEventListener("focus", payOwed);
   window.addEventListener("pageshow", payOwed);
   return {
     request: () => {
-      if (isPageHidden()) {
+      if (isPaused()) {
         owed = true;
         return;
       }
-      run();
+      const result = run();
+      if (minFocusIntervalMs !== undefined && result !== false) {
+        lastEventRunAt = Date.now();
+      }
     },
     stop: () => {
       stopTimer();
       stopVisibility();
+      stopForeground?.();
       if (refreshOnFocus) window.removeEventListener("focus", runForEvent);
       window.removeEventListener("focus", payOwed);
       window.removeEventListener("pageshow", payOwed);

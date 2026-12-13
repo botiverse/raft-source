@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom";
 
 import { getEmbedMode } from "../../embed";
+import { subscribeSynchronousNavigation } from "../../hooks/useAppNavigate";
 import { signedInPersonId, useAuthStore } from "../../store/authStore";
 import {
   BESIDE_KINDS,
@@ -125,6 +126,9 @@ export function useBesideMemory(check: BesideVisibilityCheck = checkBesideVisibi
   commit.current = (pick = null) => {
     const current = visit.current;
     if (!current || current.key !== key || !conversationId) return;
+    // The browser's address only while it is still this conversation's page: one already left says nothing of it.
+    const live = besideConversationOf(window.location.pathname);
+    if (live?.conversationId !== conversationId || live.serverSlug !== serverSlug) return;
     const named = readBesideAddress(window.location.search, conversationId);
     current.shown = nextBesideState(current.shown, named, pick ?? current.pick);
     current.pick = null;
@@ -208,6 +212,14 @@ export function useBesideMemory(check: BesideVisibilityCheck = checkBesideVisibi
   useEffect(() => () => {
     visit.current = null;
   }, []);
+
+  // A panel's store writes its address at once (a thread, a profile or an
+  // Artifact opened or closed), but the router renders it in a transition, and
+  // a navigation before that render (another channel picked) merges into it:
+  // the address is then never rendered, and the run above never sees it, though
+  // the panel was on screen (#proj-stamp:#124). The write is remembered as it
+  // happens, from the browser's address; the run that follows finds it the same.
+  useEffect(() => subscribeSynchronousNavigation(() => commit.current()), []);
 
   // Which one is in front: a tab the person picks is remembered, and a restore picks the remembered one's tab.
   useEffect(() => useRowPlanStore.subscribe((state, previous) => {

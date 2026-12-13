@@ -13,9 +13,8 @@ test("every stored action card type has an authority row with a reason", () => {
 test("only types that take no server permission are open to a Guest (the web's list derives from this)", () => {
   assert.deepEqual(
     [...ACTION_CARD_TYPES_WITHOUT_AUTHORITY].sort(),
-    // assistant:owner_action: only the assistant's owner decides (its form handler), on their own route's checks.
     // request:prepare (RFC 085): only the person named decides (never a Guest: prepare refuses one), on their route's checks.
-    ["agent:approve_call", "assistant:owner_action", "feedback:submit", "question:ask", "request:prepare"],
+    ["agent:approve_call", "feedback:submit", "question:ask", "request:prepare"],
   );
 });
 
@@ -47,4 +46,11 @@ test("channel:invite_external takes what POST /api/channels/:id/external-invites
   assert.equal(capability, "federateChannels");
   // The route's assertHostAdmin admits exactly owner and admin; the capability must say the same.
   assert.deepEqual([...MANAGEABLE_SERVER_ROLES, "guest" as const].filter((role) => hasServerCapability(role, capability!)), ["owner", "admin"]);
+});
+
+test("agent:create_external takes what Connect external agent takes: createAgents (each channel's own add rule is checked at confirm)", () => {
+  assert.deepEqual(
+    { ...actionCardTypeAuthority("agent:create_external"), why: undefined },
+    { kind: "capability", capability: "createAgents", why: undefined },
+  );
 });

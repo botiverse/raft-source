@@ -92,8 +92,11 @@ export class ProviderLimitLedgerService {
    *   wait had run out, through the same handlers their timers call: held
    *   deliveries go to the process, or the agent starts from its pending
    *   inbox (`releaseProviderLimit`).
-   * Own credentials (`agent:<id>`: own credential home or key) stay. No
-   * process is stopped or restarted. A logout clears nothing.
+   * Own credentials (`agent:<id>`: own credential home or key) stay. Live
+   * sessions on the shared credential whose account changed (or Antigravity
+   * sessions whose account cannot be verified as unchanged) restart once idle
+   * on their existing session id; same-account re-logins stay release-only. A
+   * logout clears nothing.
    */
   noteRuntimeCredentialsChanged(authRuntime: RuntimeAuthRuntime, reason: RuntimeAuthCredentialsChange): void {
     if (reason === "logout") return;
@@ -113,6 +116,7 @@ export class ProviderLimitLedgerService {
       liveBackoffsEnded += ended.liveBackoffsEnded;
       cooldownsEnded += ended.cooldownsEnded;
     }
+    this.ledger.notifyCredentialsChanged({ key, runtime: authRuntime, reason });
     host.recordEvent("daemon.agent.runtime_credentials_changed.cleared", {
       runtime: authRuntime,
       reason,

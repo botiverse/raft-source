@@ -3,6 +3,7 @@
 
 import type { Command } from "commander";
 
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
@@ -21,11 +22,12 @@ interface LifecycleChannel {
 }
 
 export function formatArchiveChannelResult(channel: LifecycleChannel): string {
-  return `Archived #${channel.name}. The channel is read-only until unarchived.`;
+  // The channel's name is the Server's stored value: one that holds a line break is `?` (raftOneLineValue).
+  return `Archived ${raftOneLineValue(`#${channel.name}`)}. The channel is read-only until unarchived.`;
 }
 
 export function formatUnarchiveChannelResult(channel: LifecycleChannel): string {
-  return `Unarchived #${channel.name}. Messages and other writes are enabled again.`;
+  return `Unarchived ${raftOneLineValue(`#${channel.name}`)}. Messages and other writes are enabled again.`;
 }
 
 async function runChannelLifecycle(

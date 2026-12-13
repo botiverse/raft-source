@@ -12,10 +12,11 @@ import { useServerStore } from "../src/store/serverStore";
 // Settings › App authorizations (App detail v6; formerly Authorized accounts, RFC 087 Q5; design
 // settings, the Members' accounts mock): the real AppAuthorizationsTab, its reads answered here
 // (GET /mcp/accounts, GET /integrations/link-preview-consents) and the Server flag
-// mcp_personal_accounts on: the accounts, then Link previews.
+// mcp_personal_accounts on: Link previews, then the accounts.
 //
 // As an admin (Alice) of Acme sees it while the Server flag is on (wide, narrow; English):
 //
+// - Link previews: Gmail on, Linear off, Notion on (by name; a switch doesn't move its row).
 // - Accounts you connected: Gmail alice@acme.com, Atlas; Edit agents, Disconnect, ⋯ (Sign in again).
 //   No Type badge in any part (App detail v6: the part says whose the account is).
 // - Shared accounts: Notion team@acme.com, Atlas and Scout (Scout in an external channel); Linear
@@ -24,13 +25,12 @@ import { useServerStore } from "../src/store/serverStore";
 //   again: no Sign in again, "Fix it from Sentry's page in Apps." and View app (the App's details, on Accounts).
 // - Members' accounts: Gmail and Linear signed in by Bob Chen, Notion by a member who left
 //   ("Former member"); Disconnect only.
-// - Link previews: Gmail on, Linear off, Notion on (by name; a switch doesn't move its row).
 //
 // wide: 720px, four columns. narrow: 360px, one account per line (R35).
 //
 // As a member (Cindy) sees it, the v6 design's 设置 › 应用授权 frame (shots 19-21), in Chinese:
-// Connected accounts GitHub cindyz (Atlas, Scout), Linear cindyz@acme.com (Penny), Notion
-// "Acme 工作区" (Juno); Link previews Hands on, Sentry off, Stamp on. panel: the 400px side panel
+// Link previews Hands on, Sentry off, Stamp on; Connected accounts GitHub cindyz (Atlas, Scout),
+// Linear cindyz@acme.com (Penny), Notion "Acme 工作区" (Juno). panel: the 400px side panel
 // (fine pointer). expanded: the panel expanded, 1040px. phone: 390px.
 //
 // guest: a guest (Gus) at 390px, in English: Link previews alone (Gmail on, Linear off, Notion on),
@@ -100,16 +100,24 @@ const MEMBER_VIEW: McpAccountsView = {
   personalAccounts: true,
 };
 
-// GET /integrations/link-preview-consents: the Apps the viewer answered the first-view prompt for.
+// GET /integrations/link-preview-consents: the Apps the viewer answered the first-view prompt for,
+// each with its link-preview origin, whose host the row's text names ("hands.build links expand into cards").
 const AT = "2026-11-10T00:00:00.000Z";
 const previewApp = (id: string, name: string) => ({ id, name, icon: null });
 const ADMIN_PREVIEWS: LinkPreviewChoices = {
-  allowed: [{ app: previewApp("app-gmail", "Gmail"), granted_at: AT }, { app: previewApp("app-notion", "Notion"), granted_at: AT }],
-  declined: [{ app: previewApp("app-linear", "Linear"), declined_at: AT }],
+  allowed: [
+    { app: previewApp("app-gmail", "Gmail"), origin: "https://mail.google.com", granted_at: AT },
+    { app: previewApp("app-notion", "Notion"), origin: "https://www.notion.so", granted_at: AT },
+  ],
+  declined: [{ app: previewApp("app-linear", "Linear"), origin: "https://linear.app", declined_at: AT }],
 };
 const MEMBER_PREVIEWS: LinkPreviewChoices = {
-  allowed: [{ app: previewApp("app-hands", "Hands"), granted_at: AT }, { app: previewApp("app-stamp", "Stamp"), granted_at: AT }],
-  declined: [{ app: previewApp("app-sentry", "Sentry"), declined_at: AT }],
+  allowed: [
+    // #proj-apps:#159: an App registered for more domains, named "and N more".
+    { app: previewApp("app-hands", "Hands"), origin: "https://hands.build", additional_origins: ["https://hands.dev", "https://new.hands.build"], granted_at: AT },
+    { app: previewApp("app-stamp", "Stamp"), origin: "https://stamp.build", granted_at: AT },
+  ],
+  declined: [{ app: previewApp("app-sentry", "Sentry"), origin: "https://sentry.io", declined_at: AT }],
 };
 
 const WIDTH: Record<CaseId, number> = { [WIDE_CASE]: 720, [NARROW_CASE]: 360, [PANEL_CASE]: 400, [EXPANDED_CASE]: 1040, [PHONE_CASE]: 390, [GUEST_CASE]: 390 };

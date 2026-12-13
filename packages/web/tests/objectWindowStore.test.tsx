@@ -1,7 +1,10 @@
 import "./helpers/domSetup";
+import "./helpers/installResizeObserver";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@botiverse/raft-ui";
 import {
   MAX_OBJECT_WINDOWS,
   OBJECT_WINDOW_ROOT_ID,
@@ -511,4 +514,117 @@ test("registerObjectWindowKind with pinchZoom retroactively updates already-open
   registerObjectWindowKind("zoomable", () => null, { pinchZoom: true });
 
   assert.deepEqual(setPinchZoom.mock.calls, [["raft-object-window-1", true]]);
+});
+
+// #proj-workspace:#517: the Artifact window's ⋯ did nothing in macOS full screen (mainAnimationFrames.ts; the router
+// on its own in mainAnimationFrames.test.ts).
+// The object windows as Raft Desktop runs them: a frame asked for by the main page's code (the global) while the main
+// window is hidden and an object window is visible.
+
+/** The main window's frames, held: they come only when the test runs them. */
+class HeldFrames {
+  next = 1;
+  readonly waiting = new Map<number, FrameRequestCallback>();
+  request = (callback: FrameRequestCallback) => {
+    const handle = this.next;
+    this.next += 1;
+    this.waiting.set(handle, callback);
+    return handle;
+  };
+  cancel = (handle: number) => {
+    this.waiting.delete(handle);
+  };
+  run(time: number) {
+    const due = [...this.waiting.values()];
+    this.waiting.clear();
+    for (const callback of due) callback(time);
+  }
+}
+
+/** The main window hidden (macOS: an object window full screen in another Space): its own frames never come. */
+function hideMainWindow() {
+  const held = new HeldFrames();
+  const original = { request: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame };
+  globalThis.requestAnimationFrame = held.request;
+  globalThis.cancelAnimationFrame = held.cancel;
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  return {
+    held,
+    restore() {
+      resetObjectWindowsForTests();
+      visibility.mockRestore();
+      globalThis.requestAnimationFrame = original.request;
+      globalThis.cancelAnimationFrame = original.cancel;
+      // What waited on the hidden main window runs now (Base UI's frame scheduler is shared by every test).
+      held.run(performance.now());
+    },
+  };
+}
+
+function openVisibleObjectWindow(): ChildWindow {
+  installBridge();
+  const { children } = stubWindowOpen();
+  assert.equal(openObjectWindow("demo", { id: 1 }), true);
+  return children[0]!;
+}
+
+test("the main page's requestAnimationFrame runs from the visible object window while the main window is hidden", async () => {
+  const main = hideMainWindow();
+  try {
+    openVisibleObjectWindow();
+    const ran = new Promise<number>((resolve) => globalThis.requestAnimationFrame(resolve));
+    const timeout = new Promise<"no frame">((resolve) => setTimeout(() => resolve("no frame"), 500));
+    assert.equal(typeof await Promise.race([ran, timeout]), "number", "the frame came, from the object window");
+    assert.equal(main.held.waiting.size, 0, "nothing left waiting on the hidden main window");
+  } finally {
+    main.restore();
+  }
+});
+
+test("a frame moves to the main page's when the object window hides, and the globals come back when the routing stops", () => {
+  const main = hideMainWindow();
+  try {
+    const child = openVisibleObjectWindow();
+    const callback = vi.fn();
+    globalThis.requestAnimationFrame(callback);
+    assert.equal(main.held.waiting.size, 0, "waiting on the object window");
+    vi.spyOn(child.document, "visibilityState", "get").mockReturnValue("hidden");
+    child.document.dispatchEvent(new child.Event("visibilitychange"));
+    assert.equal(main.held.waiting.size, 1, "the hidden window's frame is the main page's now");
+
+    resetObjectWindowsForTests();
+    assert.ok(globalThis.requestAnimationFrame === main.held.request, "requestAnimationFrame as it was");
+    assert.ok(globalThis.cancelAnimationFrame === main.held.cancel, "cancelAnimationFrame as it was");
+    main.held.run(1);
+    assert.equal(callback.mock.calls.length, 1, "runs once");
+  } finally {
+    main.restore();
+  }
+});
+
+test("a menu (Base UI: it opens a frame after the press on its trigger) opens while the main window is hidden", async () => {
+  const main = hideMainWindow();
+  try {
+    openVisibleObjectWindow();
+    render(
+      <DropdownMenu>
+        <DropdownMenuTrigger data-testid="more-trigger">More</DropdownMenuTrigger>
+        <DropdownMenuContent aria-label="More" data-testid="more-menu">
+          <DropdownMenuItem>Open in system browser</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>,
+    );
+    const trigger = screen.getByTestId("more-trigger");
+    // A left press with a mouse, as the ⋯ gets it (a real pointer's size and pressure: Base UI opens a press it takes for
+    // a screen reader's, 0x0 or 1x1 with no pressure, at once, without the frame).
+    act(() => {
+      fireEvent.pointerDown(trigger, { button: 0, buttons: 1, pointerType: "mouse", width: 20, height: 20, pressure: 0.5, detail: 1 });
+      fireEvent.mouseDown(trigger, { button: 0 });
+    });
+    assert.ok(screen.queryByTestId("more-menu") === null, "not at once: a frame after the press");
+    await waitFor(() => assert.ok(screen.getByTestId("more-menu")), { timeout: 1_000 });
+  } finally {
+    cleanup();
+    main.restore();
+  }
 });

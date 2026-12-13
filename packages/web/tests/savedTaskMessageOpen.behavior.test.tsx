@@ -9,6 +9,8 @@ import type { SavedEntry } from "../src/store/savedStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useThreadStore } from "../src/store/threadStore";
 import { renderWithIntl } from "./helpers/intl";
+import { appShortcutPhase } from "./helpers/shortcutAppPhase";
+import { useShortcut } from "../src/features/shortcuts/useShortcut";
 
 // artin: a saved message from a task's own conversation (task v2) opened as
 // its conversation id, `/channel/<task conversation>`: the bare `#task-…`
@@ -88,4 +90,48 @@ test("a saved task message opens the task over its channel, at the message, not 
   assert.equal(taskModal?.taskId, "task-7");
   assert.equal(taskModal?.threadChannelId, "ch-task-7");
   assert.equal(taskModal?.focusedMessageId, "msg-3");
+});
+
+// A saved message's Remove button keeps every key pressed on it from the page today (it stops their propagation in
+// the bubble phase, before the shortcut registry's document listener), so ⌘K (search) and ⌘/ (shortcut help) don't
+// fire there; on the row they do. Locked before the registry's dispatch phase changes (#triage:#727): moving either
+// shortcut to the capture phase would make it fire on the button, and that has to be a decision, not a side effect.
+const fired: string[] = [];
+/**
+ * The app's ⌘K and ⌘/ handlers (MainLayout's "search", ShortcutHelpColumn's "open-help"), standing in: registered
+ * through the same useShortcut, at the same global scope and in the app's phase (read from shortcutBubblePhaseDebt.ts),
+ * so a key reaches them exactly when it would reach the app's.
+ */
+function GlobalShortcuts() {
+  useShortcut("search", () => { fired.push("search"); }, { phase: appShortcutPhase("src/components/layout/MainLayout.tsx useShortcut(search)") });
+  useShortcut("open-help", () => { fired.push("open-help"); }, { phase: appShortcutPhase("src/features/keyboard-shortcuts/ShortcutHelpColumn.tsx useShortcut(open-help)") });
+  return null;
+}
+
+/** Ctrl+K and Ctrl+/ (jsdom is not a Mac: ⌘ is Ctrl), each dispatched on `target`; the commands that fired. */
+function pressGlobalKeys(target: Element): string[] {
+  fired.length = 0;
+  act(() => {
+    fireEvent.keyDown(target, { key: "k", code: "KeyK", ctrlKey: true });
+    fireEvent.keyDown(target, { key: "/", code: "Slash", ctrlKey: true });
+  });
+  return [...fired];
+}
+
+test("⌘K and ⌘/ don't fire on a saved message's Remove button; on the row itself they do", () => {
+  renderWithIntl(
+    <MemoryRouter initialEntries={["/s/raft/saved"]}>
+      <GlobalShortcuts />
+      <Routes>
+        <Route path="/s/raft/saved" element={<SavedPanel />} />
+        <Route path="*" element={null} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const remove = screen.getByRole("button", { name: "Remove from Saved" });
+  remove.focus();
+  assert.deepEqual(pressGlobalKeys(remove), [], "the Remove button keeps ⌘K and ⌘/");
+
+  const row = screen.getByText("the saved task message").closest("[data-saved-row]")!;
+  assert.deepEqual(pressGlobalKeys(row), ["search", "open-help"], "control: on the row they fire");
 });

@@ -7,8 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { openTestApp } from "../test/integration/app";
 import { getDb } from "../db/index";
@@ -58,6 +57,7 @@ import {
   type ChannelConversionPhase,
 } from "./channelConversionService";
 import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 import { runChannelConversionWorkerPass } from "./channelConversionWorker";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -72,7 +72,7 @@ async function convertThroughCommand(input: { serverId: string; channelId: strin
   const admitted = await runConversionCommand({ id: conversionCommandId(undefined), serverId: input.serverId,
     sourceChannelId: input.channelId, requestedByUserId: input.ownerId, kind: "start" },
   (event) => { opts.preJob?.push({ ...event }); });
-  return runChannelConversionJob(admitted.id, { tracer: opts.tracer });
+  return opts.tracer ? runChannelConversionJob(admitted.id, { tracer: opts.tracer }) : runConversionJobToEnd(admitted.id);
 }
 
 const CHANNEL_CONVERSION_REAL_PG_URL = process.env.CHANNEL_CONVERSION_REAL_PG_URL;
@@ -81,7 +81,7 @@ const MIGRATIONS_FOLDER = fileURLToPath(new URL("../../drizzle", import.meta.url
 async function migrateRealPostgres(databaseUrl: string) {
   const pool = new pg.Pool({ connectionString: databaseUrl, max: 1 });
   try {
-    await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
   } finally {
     await pool.end();
   }
@@ -358,6 +358,7 @@ test("channel conversion drains and epoch-freezes a public Slack binding before 
       serverId: server.id,
       sourceChannelId: fixture.channel.id,
       createdByUserId: owner.id,
+      mode: "fenced",
     }),
     (error: unknown) => error instanceof Error
       && "code" in error
@@ -379,6 +380,7 @@ test("channel conversion drains and epoch-freezes a public Slack binding before 
     serverId: server.id,
     sourceChannelId: fixture.channel.id,
     createdByUserId: owner.id,
+    mode: "fenced",
   });
   await runChannelConversionJob(job.id, { maxPhases: 1 });
   const frozen = (await getDb().select().from(externalChannelBindings)
@@ -469,6 +471,7 @@ test("channel conversion takes the outbound conversation lock before its binding
               releaseSender();
             }
           },
+          mode: "fenced",
         }),
         (error: unknown) => error instanceof Error
           && "code" in error
@@ -512,6 +515,7 @@ test("channel conversion fails closed for a private Slack audience without a mig
       serverId: server.id,
       sourceChannelId: fixture.channel.id,
       createdByUserId: owner.id,
+      mode: "fenced",
     }),
     (error: unknown) => error instanceof Error
       && "code" in error
@@ -539,6 +543,7 @@ test("channel conversion requires fresh provider privacy while a verified public
       calls += 1;
       return [{ kind: "unavailable", reason: "provider_unavailable" }];
     },
+    mode: "fenced",
   }), (error: unknown) => error instanceof Error
     && "code" in error
     && error.code === "external_binding_privacy_unavailable");
@@ -553,6 +558,7 @@ test("channel conversion requires fresh provider privacy while a verified public
       calls += 1;
       return [{ kind: "fresh" }];
     },
+    mode: "fenced",
   });
   assert.equal(calls, 2);
   assert.equal(job.status, "pending");
@@ -696,6 +702,7 @@ test("channel conversion retries converge to direct joint identity after every p
       serverId: server.id,
       sourceChannelId: fixture.channel.id,
       createdByUserId: owner.id,
+      mode: "fenced",
     });
     let current = job;
     const entryPhase = phase === "finalize" ? "audience_cutover" : phase;
@@ -729,7 +736,7 @@ test("conversion failure and retry preserve existing archive provenance", async 
   await setLocalChannelArchivedByAgent(fixture.channel.id, agent.id, true);
   const snapshot = async () => (await getDb().select({ archivedAt: channels.archivedAt, archivedByUserId: channels.archivedByUserId, archivedByAgentId: channels.archivedByAgentId }).from(channels).where(eq(channels.id, fixture.channel.id)))[0];
   const archived = await snapshot();
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   assert.deepEqual(await snapshot(), archived);
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "move_parent_messages" });
   assert.equal(failed.status, "failed");
@@ -763,6 +770,7 @@ test("channel conversion failure preserves task identity and releases source loc
     serverId: server.id,
     sourceChannelId: fixture.channel.id,
     createdByUserId: owner.id,
+    mode: "fenced",
   });
 
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "move_parent_messages" });
@@ -818,6 +826,7 @@ test("channel conversion failure after parent move restores history and releases
     serverId: server.id,
     sourceChannelId: fixture.channel.id,
     createdByUserId: owner.id,
+    mode: "fenced",
   });
 
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "prepare_threads" });
@@ -888,6 +897,7 @@ test("a conversion retries a failed persisted job and emits phase spans", async 
     serverId: server.id,
     sourceChannelId: fixture.channel.id,
     createdByUserId: owner.id,
+    mode: "fenced",
   });
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "prepare" });
   assert.equal(failed.status, "failed");
@@ -922,7 +932,7 @@ test("the worker broadcasts a finished job once even when its updated_at has mic
   const fixture = await seedOrdinaryChannel({
     serverId: server.id, ownerId: owner.id, memberId: member.id, agentId: agent.id, name: `${prefix}-room`, type: "channel",
   });
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "prepare" });
   assert.equal(failed.status, "failed");
   await getDb().update(channelConversionJobs)
@@ -997,7 +1007,7 @@ test("converting keeps task assignees and history", async ({ app }) => {
   assert.equal((await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, fixture.channel.id)))[0]?.type, "joint");
   const rows = await getDb().select({ id: messages.id, taskStatus: messages.taskStatus, taskNumber: messages.taskNumber, taskAssigneeType: messages.taskAssigneeType, taskAssigneeId: messages.taskAssigneeId }).from(messages).where(inArray(messages.id, [directTask.id, threadTask.id]));
   assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((row) => [row.taskStatus, row.taskNumber, row.taskAssigneeType, row.taskAssigneeId]), [["todo", 1, "user", owner.id], ["done", 2, "agent", agent.id]]);
+  assert.deepEqual(rows.sort((a, b) => (a.taskNumber ?? 0) - (b.taskNumber ?? 0)).map((row) => [row.taskStatus, row.taskNumber, row.taskAssigneeType, row.taskAssigneeId]), [["todo", 1, "user", owner.id], ["done", 2, "agent", agent.id]]);
   const canonical = await getDb().select().from(tasks).where(inArray(tasks.messageId, [directTask.id, threadTask.id]));
   assert.equal(canonical.length, 2, "canonical task rows, not only legacy message shadows, must survive");
   const preserved = canonical.find(task => task.id === existingTask.id)!;
@@ -1021,7 +1031,7 @@ test("atomic cutover drains every cleanup batch before committing success", asyn
   const people = await getDb().insert(users).values(Array.from({ length: 129 }, (_, i) => ({ email: `${prefix}-${i}@slock.test`, name: `${prefix}-${i}`, passwordHash }))).returning({ id: users.id });
   await getDb().insert(serverMembers).values(people.map(person => ({ serverId: server.id, userId: person.id, role: "member" as const })));
   await getDb().insert(userChannelReadCursors).values(people.map(person => ({ channelId: fixture.channel.id, userId: person.id })));
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   const completed = await runChannelConversionJob(job.id);
   assert.equal(completed.status, "done", "cleanup crossing the 128-row boundary must finish in the terminal transaction");
   assert.deepEqual(await getDb().select().from(userChannelReadCursors).where(eq(userChannelReadCursors.channelId, fixture.channel.id)), []);
@@ -1037,7 +1047,7 @@ test("cancel compensates every task created by an incomplete promotion batch", a
     channelId: channel.id, senderType: "user" as const, senderId: owner.id,
     content: `legacy task ${i}`, taskStatus: "todo" as const, taskNumber: i + 1,
   })));
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   const partial = await runChannelConversionJob(job.id, { maxPhases: 2 });
   assert.equal(partial.phase, "prepare_tasks");
   assert.equal((await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length, 128);
@@ -1112,7 +1122,7 @@ test("channel → joint conversion turns an existing task conversation into a jo
   });
   const seeded = await seedTaskConversation({ serverId: server.id, channelId: fixture.channel.id, ownerId: owner.id, memberId: member.id });
 
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   const completed = await runChannelConversionJob(job.id);
   assert.equal(completed.status, "done");
   assert.equal(completed.progress.preparedTaskConversations, 1);
@@ -1158,7 +1168,7 @@ test("channel → joint conversion rollback restores a task conversation it had 
   });
   const seeded = await seedTaskConversation({ serverId: server.id, channelId: fixture.channel.id, ownerId: owner.id, memberId: member.id });
 
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   // Fails after prepare_threads made the projection and move_thread_messages moved the reply.
   const failed = await runChannelConversionJob(job.id, { failBeforePhase: "verify" });
   assert.equal(failed.status, "failed");
@@ -1190,7 +1200,7 @@ test("a failure whose rollback also fails is still recorded, so the worker stops
   const fixture = await seedOrdinaryChannel({
     serverId: server.id, ownerId: owner.id, memberId: member.id, agentId: agent.id, name: `${prefix}-room`,
   });
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   setConversionRollbackFailureForTest(true);
   let failed;
   try {
@@ -1217,7 +1227,7 @@ test("an audience-phase failure does not run the compensation under the members'
   const fixture = await seedOrdinaryChannel({
     serverId: server.id, ownerId: owner.id, memberId: member.id, agentId: agent.id, name: `${prefix}-room`,
   });
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: fixture.channel.id, createdByUserId: owner.id, mode: "fenced" });
   let current = (await getChannelConversionJob(job.id))!;
   for (let i = 0; i < 12 && current.phase !== "audience_cutover"; i += 1) {
     current = await runChannelConversionJob(job.id, { maxPhases: 1 });

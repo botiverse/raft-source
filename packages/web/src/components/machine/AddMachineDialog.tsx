@@ -151,6 +151,14 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
     channel: computerInstallChannel(import.meta.env?.VITE_DEPLOYMENT_ENV),
     approval: codeEntry.approval,
   });
+  // #171: the command ran on a machine already attached to this server (its
+  // own key told the server): nothing more to wait for here.
+  const alreadyAttached = step === "waiting" && codeTitle === null ? pairing.alreadyAttached : null;
+  const alreadyAttachedMachineId = alreadyAttached?.machine?.id ?? null;
+  const closeAlreadyAttached = useCallback(() => {
+    onClose();
+    if (alreadyAttachedMachineId) nav.toMachine(alreadyAttachedMachineId);
+  }, [alreadyAttachedMachineId, nav, onClose]);
   const openDeviceLoginPage = useCallback(() => {
     onClose();
     navigate(DEVICE_LOGIN_PATH);
@@ -320,7 +328,9 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
 
   // On Raft Desktop the command is for another computer: "Install on another
   // computer", until it is connected.
-  const dialogTitle = codeTitle ?? (anotherComputer && step === "waiting"
+  const dialogTitle = codeTitle ?? (alreadyAttached
+    ? formatMessage({ id: "machine.add.title.connected" })
+    : anotherComputer && step === "waiting"
     ? formatMessage({ id: "computerHost.thisDevice.installAnother" })
     : step === "type"
       ? formatMessage({ id: "machine.add.title.add" })
@@ -400,8 +410,34 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
           <AddComputerCodeReview entry={codeEntry} serverId={serverId} onOpenDevicePage={openDeviceLoginPage} />
         ) : null}
 
+        {/* Step 2, finished: the command ran on a Computer already attached here (#171) */}
+        {alreadyAttached ? (
+          <div data-testid="add-machine-already-attached">
+            <Banner
+              intent="success"
+              live={false}
+              className="mb-4"
+              icon={<CircleCheck size={20} aria-hidden="true" />}
+              title={formatMessage({ id: "machine.add.alreadyAttached.title" })}
+            >
+              {alreadyAttached.machine
+                ? formatMessage({ id: "machine.add.alreadyAttached.body" }, { name: alreadyAttached.machine.name })
+                : formatMessage({ id: "machine.add.alreadyAttached.bodyUnnamed" })}
+            </Banner>
+            <DialogCardFooter>
+              <DialogCommit>
+                {(inHead) => (
+                  <Button size={inHead ? "md" : "lg"} variant="primary" type="button" onClick={closeAlreadyAttached}>
+                    {formatMessage({ id: "machine.add.done" })}
+                  </Button>
+                )}
+              </DialogCommit>
+            </DialogCardFooter>
+          </div>
+        ) : null}
+
         {/* Step 2: Waiting for connection */}
-        {step === "waiting" && codeTitle === null && (
+        {step === "waiting" && codeTitle === null && !alreadyAttached && (
           <div>
             {openedOnCommand ? <ComputerAccessNotice className="mb-4" /> : null}
             {/* On Raft Desktop the command is for the other computer, not this one. */}
@@ -442,7 +478,10 @@ function AddMachineDialogBody({ onClose, host }: { onClose: () => void; host: Lo
             </Banner>
             {step === "waiting" && waitingStalled && (
               <p className="-mt-2 mb-4 text-footnote text-foreground-muted" data-testid="add-machine-still-waiting">
-                {formatMessage({ id: "machine.add.stillWaitingHint" })}
+                {formatMessage({ id: "machine.add.stillWaitingHint" })}{" "}
+                {/* A Computer already attached to this server prints "already attached"
+                    and never connects anew, so this window would wait forever (#171). */}
+                {formatMessage({ id: "machine.add.stillWaitingAlreadyAttachedHint" })}
               </p>
             )}
 

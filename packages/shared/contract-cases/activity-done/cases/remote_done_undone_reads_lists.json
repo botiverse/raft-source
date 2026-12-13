@@ -1,0 +1,37 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_undone_reads_lists",
+  "rule": "remote_done",
+  "title": "Undone elsewhere: read the lists",
+  "why": "Bringing a row back needs the row as the server has it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "channel",
+        "latestActivitySeq": "41"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": false,
+        "doneFrontierSeq": null
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

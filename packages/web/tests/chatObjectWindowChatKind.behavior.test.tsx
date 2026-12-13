@@ -523,7 +523,10 @@ test("flag on + Desktop: Sidebar Cmd/Ctrl-click and context menu open Chat objec
   assert.equal(readIdx >= 0 && openIdx > readIdx, true, "Open in new window follows Mark as read/unread");
   assert.equal(pinIdx > openIdx, true, "Open in new window precedes Pin / Move to section");
   assert.equal(menuItem.previousElementSibling?.getAttribute("role"), "separator");
-  assert.equal(menuItem.nextElementSibling?.getAttribute("role"), "separator");
+  // Copy channel name shares the group, after Open in new window; the group then ends.
+  const copyName = menuItem.nextElementSibling;
+  assert.equal(copyName?.getAttribute("data-testid"), "sidebar-ctx-copy-channel-name");
+  assert.equal(copyName?.nextElementSibling?.getAttribute("role"), "separator");
   assert.ok(menuItem.querySelector("svg") !== null);
   assert.ok(menuItem.textContent?.includes("Open in new window"));
   assert.ok(menuItem.textContent?.includes("⌘ Click"));

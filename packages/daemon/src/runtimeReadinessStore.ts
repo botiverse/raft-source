@@ -29,9 +29,12 @@
 // runner still writes only its own file: no lock, and no runner depends on
 // another being alive.
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
+  FAILED_TURN_RESET_MAX_AHEAD_MS,
   READINESS_CODE_SPEC,
   RUNTIME_READINESS_END_CAUSES,
   isReadinessCode,
@@ -39,12 +42,15 @@ import {
   type CredentialInvalidReason,
   type ReadinessCode,
   type ReadinessFact,
+  type RuntimeAuthRuntime,
   type RuntimeReadinessFile,
   type RuntimeReadinessEndCause,
   type RuntimeReadinessFileEnd,
   type RuntimeReadinessFileEntry,
+  type RuntimeReadinessFileQuotaLimit,
   type RuntimeReadinessReport,
 } from "@botiverse/raft-shared";
+import { readCredentialAccount, type CredentialAccount } from "./credentialSource";
 import { logger } from "./logger";
 import { CREDENTIAL_INVALID_HOLD_MAX_MS, type ProviderLimitChange, type ProviderLimitCredentialKey, type ProviderLimitLedger } from "./providerLimitLedger";
 
@@ -78,6 +84,42 @@ function isSharedKey(key: string): boolean {
   return key.startsWith("shared:");
 }
 
+function isQuotaRuntimeKey(key: string): key is RuntimeAuthRuntime {
+  return /^[a-z0-9_-]{1,32}$/.test(key);
+}
+
+function sharedRuntimeFromKey(key: ProviderLimitCredentialKey): RuntimeAuthRuntime | null {
+  if (!isSharedKey(key)) return null;
+  const runtime = key.slice("shared:".length);
+  return isQuotaRuntimeKey(runtime) ? runtime : null;
+}
+
+const ACCOUNT_HASH_RE = /^[a-f0-9]{64}$/;
+
+/**
+ * Domain-separated one-way SHA-256 fingerprint of a machine-shared login
+ * account's digest (`CredentialAccount.digest`), stored alongside `untilMs` in
+ * `runtime-readiness.json` so a restart can verify the same account is still
+ * signed in without persisting plaintext emails, account IDs, or credentials.
+ */
+export function quotaLimitAccountHash(runtime: RuntimeAuthRuntime, accountDigest: string): string {
+  return createHash("sha256")
+    .update("raft-quota-limit-v1:")
+    .update(runtime)
+    .update(":")
+    .update(accountDigest)
+    .digest("hex");
+}
+
+function defaultReadSharedAccount(runtime: RuntimeAuthRuntime): CredentialAccount | null {
+  return readCredentialAccount(runtime, {
+    env: process.env,
+    homeDir: os.homedir(),
+    platform: process.platform,
+    cwd: process.cwd(),
+  });
+}
+
 /** How often a runner reads the other runners' files. */
 export const SHARED_LOGIN_SYNC_INTERVAL_MS = 10_000;
 
@@ -98,14 +140,16 @@ export function readRuntimeReadinessFile(file: string): {
   seq: number;
   credentials: Map<ProviderLimitCredentialKey, StoredEntry>;
   ended: Map<ProviderLimitCredentialKey, RuntimeReadinessFileEnd>;
+  quotaLimits: Map<RuntimeAuthRuntime, RuntimeReadinessFileQuotaLimit>;
 } {
   const credentials = new Map<ProviderLimitCredentialKey, StoredEntry>();
   const ended = new Map<ProviderLimitCredentialKey, RuntimeReadinessFileEnd>();
+  const quotaLimits = new Map<RuntimeAuthRuntime, RuntimeReadinessFileQuotaLimit>();
   let doc: Partial<RuntimeReadinessFile> | null = null;
   try {
     doc = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<RuntimeReadinessFile>;
   } catch {
-    return { seq: 0, credentials, ended };
+    return { seq: 0, credentials, ended, quotaLimits };
   }
   const seq = typeof doc?.seq === "number" && Number.isSafeInteger(doc.seq) && doc.seq > 0 ? doc.seq : 0;
   for (const [key, entry] of Object.entries(doc?.credentials && typeof doc.credentials === "object" ? doc.credentials : {})) {
@@ -121,7 +165,13 @@ export function readRuntimeReadinessFile(file: string): {
     if (!(RUNTIME_READINESS_END_CAUSES as readonly unknown[]).includes(end.cause)) continue;
     ended.set(key, { at: end.at, cause: end.cause });
   }
-  return { seq, credentials, ended };
+  for (const [runtime, limit] of Object.entries(doc?.quotaLimits && typeof doc.quotaLimits === "object" ? doc.quotaLimits : {})) {
+    if (!isQuotaRuntimeKey(runtime) || !limit) continue;
+    if (typeof limit.untilMs !== "number" || !Number.isFinite(limit.untilMs) || limit.untilMs <= 0) continue;
+    if (typeof limit.accountHash !== "string" || !ACCOUNT_HASH_RE.test(limit.accountHash)) continue;
+    quotaLimits.set(runtime, { untilMs: limit.untilMs, accountHash: limit.accountHash });
+  }
+  return { seq, credentials, ended, quotaLimits };
 }
 
 /**
@@ -158,6 +208,12 @@ export class RuntimeReadinessStore {
   private credentials = new Map<ProviderLimitCredentialKey, StoredEntry>();
   /** `shared:*` only: when this runner last saw a hold on that machine login end (#69). */
   private ended = new Map<ProviderLimitCredentialKey, RuntimeReadinessFileEnd>();
+  /**
+   * #proj-runtime:#151: unexpired whole-runtime shared `quota_exhausted` holds,
+   * storing ONLY runtime ID, `untilMs`, and a one-way `accountHash` (never
+   * plaintext account IDs, emails, agent IDs, or credentials).
+   */
+  private quotaLimits = new Map<RuntimeAuthRuntime, RuntimeReadinessFileQuotaLimit>();
   private seq = 0;
   private unsubscribe: (() => void) | null = null;
   private ledger: ProviderLimitLedger | null = null;
@@ -166,14 +222,18 @@ export class RuntimeReadinessStore {
   private syncTimer: unknown = null;
   private readonly listeners = new Set<() => void>();
   private readonly now: () => number;
+  private readonly readSharedAccount: (runtime: RuntimeAuthRuntime) => CredentialAccount | null;
 
   constructor(private readonly options: {
     file: string;
     now?: () => number;
+    /** Reads the machine-shared login account for `runtime` when persisting/restoring quota holds; tests replace it. */
+    readSharedAccount?: (runtime: RuntimeAuthRuntime) => CredentialAccount | null;
     /** The repeating timer of `startSharedLoginSync`; tests replace it. */
     timers?: { setInterval: (fn: () => void, ms: number) => unknown; clearInterval: (handle: unknown) => void };
   }) {
     this.now = options.now ?? Date.now;
+    this.readSharedAccount = options.readSharedAccount ?? defaultReadSharedAccount;
   }
 
   /**
@@ -185,6 +245,7 @@ export class RuntimeReadinessStore {
     const stored = readRuntimeReadinessFile(this.options.file);
     this.credentials = stored.credentials;
     this.ended = stored.ended;
+    this.quotaLimits = stored.quotaLimits;
     this.seq = stored.seq;
     this.bumpSeq();
   }
@@ -201,16 +262,51 @@ export class RuntimeReadinessStore {
   attach(ledger: ProviderLimitLedger): void {
     this.unsubscribe?.();
     this.ledger = ledger;
-    const freshFrom = this.now() - SHARED_LOGIN_FINDING_MAX_AGE_MS;
+    const nowMs = this.now();
+    const freshFrom = nowMs - SHARED_LOGIN_FINDING_MAX_AGE_MS;
     for (const [key, entry] of [...this.credentials]) {
       if (entry.recordedAt >= freshFrom) continue;
       logger.info(`[Daemon] runtime readiness: a ${entry.state} finding on a ${isSharedKey(key) ? "machine" : "agent"} login older than the hold bound is not restored`);
       this.set(key, null);
     }
+    let quotaPruned = false;
+    const maxQuotaUntilMs = nowMs + FAILED_TURN_RESET_MAX_AHEAD_MS;
+    const verifiedQuotaLimits: Array<{ runtime: RuntimeAuthRuntime; untilMs: number; account: CredentialAccount }> = [];
+    for (const [runtime, limit] of [...this.quotaLimits]) {
+      if (limit.untilMs <= nowMs || limit.untilMs > maxQuotaUntilMs) {
+        this.quotaLimits.delete(runtime);
+        quotaPruned = true;
+        continue;
+      }
+      const currentAccount = this.readSharedAccount(runtime);
+      if (currentAccount?.kind !== "known" || quotaLimitAccountHash(runtime, currentAccount.digest) !== limit.accountHash) {
+        logger.info(`[Daemon] runtime readiness: discarding persisted quota hold for ${runtime} (login account changed or unreadable)`);
+        this.quotaLimits.delete(runtime);
+        quotaPruned = true;
+        continue;
+      }
+      verifiedQuotaLimits.push({ runtime, untilMs: limit.untilMs, account: currentAccount });
+    }
+    if (quotaPruned) this.persist();
     this.applyToLedger(() => {
       for (const [key, entry] of this.credentials) {
         const invalidReason = credentialInvalidReasonFor(entry.state);
         if (invalidReason) ledger.recordInvalid(key, { invalidReason, recordedAtMs: entry.recordedAt, code: entry.state }, { host: "legacy" });
+      }
+      for (const { runtime, untilMs, account } of verifiedQuotaLimits) {
+        ledger.record(
+          `shared:${runtime}`,
+          {
+            attempts: 1,
+            reason: "usage_limit",
+            untilMs,
+            providerLimitKind: "quota_exhausted",
+            resetsAt: new Date(untilMs).toISOString(),
+            account,
+            recordedAtMs: nowMs,
+          },
+          { host: "daemon" },
+        );
       }
     });
     this.unsubscribe = ledger.subscribe((change) => this.onLedgerChange(change));
@@ -331,6 +427,39 @@ export class RuntimeReadinessStore {
 
   private onLedgerChange(change: ProviderLimitChange): void {
     if (this.seeding) return;
+    if (change.kind === "recorded" || change.kind === "shortened") {
+      if (change.record.providerLimitKind !== "quota_exhausted" || change.record.pool) return;
+      const runtime = sharedRuntimeFromKey(change.key);
+      if (!runtime) return;
+      const nowMs = this.now();
+      const maxQuotaUntilMs = nowMs + FAILED_TURN_RESET_MAX_AHEAD_MS;
+      const recordAccount = change.record.account?.kind === "known"
+        ? change.record.account
+        : this.readSharedAccount(runtime);
+      if (
+        change.record.untilMs > nowMs
+        && change.record.untilMs <= maxQuotaUntilMs
+        && recordAccount?.kind === "known"
+      ) {
+        const accountHash = quotaLimitAccountHash(runtime, recordAccount.digest);
+        const current = this.quotaLimits.get(runtime);
+        if (current?.untilMs !== change.record.untilMs || current?.accountHash !== accountHash) {
+          this.quotaLimits.set(runtime, { untilMs: change.record.untilMs, accountHash });
+          this.persist();
+        }
+      } else if (this.quotaLimits.delete(runtime)) {
+        this.persist();
+      }
+      return;
+    }
+    if (change.kind === "released") {
+      if (change.record.providerLimitKind !== "quota_exhausted" || change.record.pool) return;
+      const runtime = sharedRuntimeFromKey(change.key);
+      if (runtime && this.quotaLimits.delete(runtime)) {
+        this.persist();
+      }
+      return;
+    }
     if (change.kind === "invalid_recorded") {
       // A finding for the whole credential replaces whatever the credential had.
       if (change.record.invalidReason === "user_model_access") return;
@@ -398,6 +527,7 @@ export class RuntimeReadinessStore {
       seq: this.seq,
       credentials: Object.fromEntries(this.credentials),
       ...(this.ended.size > 0 ? { ended: Object.fromEntries(this.ended) } : {}),
+      ...(this.quotaLimits.size > 0 ? { quotaLimits: Object.fromEntries(this.quotaLimits) } : {}),
     };
     fs.mkdirSync(path.dirname(this.options.file), { recursive: true });
     writeJsonFileAtomic(this.options.file, doc);

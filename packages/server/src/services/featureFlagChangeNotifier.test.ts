@@ -6,14 +6,17 @@ import {
   type ServerFeaturesChangedEvent,
   type ServerFeaturesChangedMachineMessage,
 } from "@botiverse/raft-shared";
-import { describe, test as unitTest } from "vitest";
+import { afterEach, beforeEach, describe, test as unitTest, vi } from "vitest";
 import { getDb } from "../db/index";
 import { labDefinitions } from "../db/schema";
 import { dbTest } from "../test/integration/dbTest";
 import {
   createFeatureFlagChangeNotifier,
   diffFeatureFlagConfig,
+  FEATURE_FLAG_CHANGE_MACHINE_SPREAD_ENV,
+  FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS,
   featureFlagKeysAffecting,
+  machineSpreadMsFromEnv,
   startFeatureFlagChangeNotifier,
   type FeatureFlagChangeNotifier,
   type FeatureFlagConfigSnapshot,
@@ -69,6 +72,7 @@ class FakeReplica {
         emit: (event: ServerFeaturesChangedEvent) => socket.received.push(structuredClone(event)),
       })),
       localMachines: () => this.machines.map((machine) => ({
+        machineId: machine.id,
         serverId: machine.serverId,
         send: (message: ServerFeaturesChangedMachineMessage) => machine.received.push(structuredClone(message)),
       })),
@@ -85,13 +89,14 @@ class FakeReplica {
   }
 }
 
-const FAST = { pollIntervalMs: 0, quietMs: 40, maxWaitMs: 400, emitBatchIntervalMs: 5 } as const;
+// Machine notices unspread here; the spread has its own fake-timer tests below.
+const FAST = { pollIntervalMs: 0, quietMs: 40, maxWaitMs: 400, emitBatchIntervalMs: 5, machineSpreadMs: 0 } as const;
 
 // ---------------------------------------------------------------------------
 // Pure diff and targeting
 
 function flag(overrides: Partial<FeatureFlagSnapshotFlag> = {}): FeatureFlagSnapshotFlag {
-  return { enabled: true, killSwitch: false, randomizationUnit: "server", defaultEnabled: false, defaultVariant: null, salt: "s", ...overrides };
+  return { enabled: true, killSwitch: false, randomizationUnit: "server", defaultEnabled: false, defaultVariant: null, salt: "s", clientGate: null, ...overrides };
 }
 
 function rule(overrides: Partial<FeatureFlagSnapshotRule> & Pick<FeatureFlagSnapshotRule, "flagKey" | "stage">): FeatureFlagSnapshotRule {
@@ -147,10 +152,11 @@ describe("diffFeatureFlagConfig + featureFlagKeysAffecting", () => {
     assert.deepEqual(featureFlagKeysAffecting(changes, { serverId: serverA, userId: null, client: false }), []);
   });
 
-  unitTest("kill switch, default and flag create/delete reach everyone", () => {
+  unitTest("kill switch, default, client gate and flag create/delete reach everyone", () => {
     for (const after of [
       snapshot({ flags: { f: flag({ killSwitch: true }) } }),
       snapshot({ flags: { f: flag({ defaultEnabled: true }) } }),
+      snapshot({ flags: { f: flag({ clientGate: { android: 13100000 } }) } }),
       snapshot({ flags: {} }),
     ]) {
       const changes = diffFeatureFlagConfig(snapshot({ flags: { f: flag() } }), after);
@@ -381,4 +387,167 @@ dbTest("a Server Labs enrollment change notifies that one Server on every replic
     started.stop();
     peerNotifier.stop();
   }
+});
+
+dbTest("onLocalChanges sees every change this replica delivers (the account-model config push hooks here)", async ({ db }) => {
+  void db;
+  await ffaCreateFlag("ffe_hook_v0");
+  const replica = new FakeReplica(new PeerBus());
+  const seen: string[][] = [];
+  const notifier = createFeatureFlagChangeNotifier({
+    transport: replica.transport(),
+    ...FAST,
+    onLocalChanges: (changes) => { seen.push([...changes.keys()]); },
+  });
+  try {
+    await notifier.pollOnce();
+    await ffaWrite(sql`UPDATE feature_flags SET default_enabled = true WHERE key = 'ffe_hook_v0'`);
+    await notifier.pollOnce();
+    await new Promise((resolve) => setTimeout(resolve, FAST.quietMs + 30));
+    await notifier.idle();
+    assert.deepEqual(seen, [["ffe_hook_v0"]]);
+  } finally {
+    notifier.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Computer notices spread over a window (#proj-raft-computer:#184)
+
+describe("machine notice spread", () => {
+  const WINDOW = 60_000;
+  const QUIET = 100;
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function spreadNotifier(replica: FakeReplica, randoms: number[], extra: { emitBatchSize?: number } = {}) {
+    let next = 0;
+    return createFeatureFlagChangeNotifier({
+      transport: replica.transport(),
+      pollIntervalMs: 0,
+      quietMs: QUIET,
+      emitBatchIntervalMs: 250,
+      machineSpreadMs: WINDOW,
+      random: () => randoms[next++ % randoms.length]!,
+      ...extra,
+    });
+  }
+
+  unitTest("each Computer gets its notice at its own delay inside the window; web/app sockets get theirs at once", async () => {
+    const replica = new FakeReplica(new PeerBus());
+    const server = randomUUID();
+    const sockets = Array.from({ length: 3 }, () => replica.socket(server));
+    const machines = Array.from({ length: 4 }, () => replica.machine(server));
+    const notifier = spreadNotifier(replica, [0, 0.25, 0.5, 0.999]);
+    try {
+      notifier.notifyServer(server, ["ffe_spread_v0"]);
+      // +1: fake timers run a 0 ms timer set during a tick one ms later.
+      await vi.advanceTimersByTimeAsync(QUIET + 1);
+      const notice = { serverId: server, keys: ["ffe_spread_v0"] };
+      for (const socket of sockets) assert.deepEqual(socket.received, [notice]);
+      // random() = 0 -> delay 0: sent right away.
+      assert.deepEqual(machines.map((machine) => machine.received.length), [1, 0, 0, 0]);
+      await vi.advanceTimersByTimeAsync(WINDOW * 0.25);
+      assert.deepEqual(machines.map((machine) => machine.received.length), [1, 1, 0, 0]);
+      await vi.advanceTimersByTimeAsync(WINDOW * 0.25);
+      assert.deepEqual(machines.map((machine) => machine.received.length), [1, 1, 1, 0]);
+      await vi.advanceTimersByTimeAsync(WINDOW * 0.5 - 1);
+      // random() just below 1 still lands before the window ends.
+      for (const machine of machines) {
+        assert.deepEqual(machine.received, [{ type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, ...notice }]);
+      }
+      for (const socket of sockets) assert.equal(socket.received.length, 1);
+    } finally {
+      notifier.stop();
+    }
+  });
+
+  unitTest("web/app sockets keep their batch pacing while Computers wait", async () => {
+    const replica = new FakeReplica(new PeerBus());
+    const server = randomUUID();
+    const sockets = Array.from({ length: 5 }, () => replica.socket(server));
+    const machine = replica.machine(server);
+    const notifier = spreadNotifier(replica, [0.5], { emitBatchSize: 2 });
+    try {
+      notifier.notifyServer(server, ["ffe_pace_v0"]);
+      await vi.advanceTimersByTimeAsync(QUIET);
+      assert.equal(sockets.filter((socket) => socket.received.length > 0).length, 2);
+      await vi.advanceTimersByTimeAsync(250);
+      assert.equal(sockets.filter((socket) => socket.received.length > 0).length, 4);
+      await vi.advanceTimersByTimeAsync(250);
+      assert.equal(sockets.filter((socket) => socket.received.length > 0).length, 5);
+      assert.deepEqual(machine.received, []);
+      await vi.advanceTimersByTimeAsync(WINDOW / 2);
+      assert.equal(machine.received.length, 1);
+    } finally {
+      notifier.stop();
+    }
+  });
+
+  unitTest("a second change while a Computer's notice waits is merged into it, not dropped, and keeps its send time", async () => {
+    const replica = new FakeReplica(new PeerBus());
+    const server = randomUUID();
+    const machine = replica.machine(server);
+    const notifier = spreadNotifier(replica, [0.5, 0]);
+    try {
+      notifier.notifyServer(server, ["ffe_first_v0"]);
+      await vi.advanceTimersByTimeAsync(QUIET);
+      notifier.notifyServer(server, ["ffe_second_v0"]);
+      await vi.advanceTimersByTimeAsync(QUIET);
+      assert.deepEqual(machine.received, []);
+      await vi.advanceTimersByTimeAsync(WINDOW / 2 - QUIET);
+      assert.deepEqual(machine.received, [
+        { type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId: server, keys: ["ffe_first_v0", "ffe_second_v0"] },
+      ]);
+      // A change after that notice went out is a new notice with its own delay (random() = 0 next).
+      notifier.notifyServer(server, ["ffe_third_v0"]);
+      await vi.advanceTimersByTimeAsync(QUIET + 1);
+      assert.deepEqual(machine.received.at(-1), { type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId: server, keys: ["ffe_third_v0"] });
+      await vi.advanceTimersByTimeAsync(WINDOW);
+      assert.equal(machine.received.length, 2);
+    } finally {
+      notifier.stop();
+    }
+  });
+
+  unitTest("stop clears the waiting Computer notices", async () => {
+    const replica = new FakeReplica(new PeerBus());
+    const server = randomUUID();
+    const machine = replica.machine(server);
+    const notifier = spreadNotifier(replica, [0.5]);
+    notifier.notifyServer(server, ["ffe_stop_v0"]);
+    await vi.advanceTimersByTimeAsync(QUIET);
+    assert.equal(vi.getTimerCount(), 1);
+    notifier.stop();
+    assert.equal(vi.getTimerCount(), 0);
+    await vi.advanceTimersByTimeAsync(WINDOW);
+    assert.deepEqual(machine.received, []);
+  });
+});
+
+describe("machineSpreadMsFromEnv", () => {
+  const env = (value: string | undefined) => ({ [FEATURE_FLAG_CHANGE_MACHINE_SPREAD_ENV]: value });
+
+  unitTest("defaults to 5 minutes", () => {
+    assert.equal(FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS, 300_000);
+    assert.equal(machineSpreadMsFromEnv({}), 300_000);
+    assert.equal(machineSpreadMsFromEnv(env(undefined)), 300_000);
+  });
+
+  unitTest("a whole number of ms in [1, 1 h] overrides it", () => {
+    assert.equal(machineSpreadMsFromEnv(env("120000")), 120_000);
+    assert.equal(machineSpreadMsFromEnv(env(" 600000 ")), 600_000);
+    assert.equal(machineSpreadMsFromEnv(env("1")), 1);
+    assert.equal(machineSpreadMsFromEnv(env("3600000")), 3_600_000);
+  });
+
+  unitTest("anything else falls back to the default", () => {
+    for (const value of ["", " ", "0", "-5", "1.5", "5m", "abc", "1e5", "NaN", "Infinity", "3600001"]) {
+      assert.equal(machineSpreadMsFromEnv(env(value)), 300_000, JSON.stringify(value));
+    }
+  });
 });

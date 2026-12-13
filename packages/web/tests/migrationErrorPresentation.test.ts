@@ -76,6 +76,47 @@ test("insufficient target disk payload becomes actionable human copy", () => {
   assert.equal(presentation.technicalCode, "MIGRATION_OBJECT_STORE_INSUFFICIENT_DISK");
 });
 
+// #wg-agent-migration:#30: the target lacks free disk for the workspace plus headroom.
+test("target-disk-full at start names the target, its free space and what the move needs (from details)", () => {
+  const presentation = migrationErrorPresentation({
+    code: "MIGRATION_TARGET_DISK_FULL",
+    rawMessage: "Amidadada has 1.9 GB free; this move needs at least 12.2 GB (...)",
+    details: { failureReason: "MIGRATION_TARGET_DISK_FULL", availableBytes: 1932735283, totalBytes: 244813135872, workspaceBytes: 0, requiredBytes: 12240656794 },
+    context: "start",
+    targetComputerName: "Amidadada",
+  }, fm);
+  assert.equal(
+    presentation.message,
+    // Decimal, as the picker's "Low disk: 1.9 GB free" says the same bytes.
+    "Amidadada has 1.9 GB free, but this move needs at least 12.2 GB: the workspace plus room for the agent to keep working. Free up disk space on Amidadada, or choose another computer.",
+  );
+  assert.equal(presentation.technicalCode, "MIGRATION_TARGET_DISK_FULL");
+});
+
+test("target-disk-full from the source's wire message, unnamed, and with no sizes", () => {
+  const failed = migrationErrorPresentation({
+    code: "MIGRATION_TARGET_DISK_FULL",
+    rawMessage: "MIGRATION_TARGET_DISK_FULL:availableBytes=6442450944:requiredBytes=8589934592:workspaceBytes=3221225472:totalBytes=53687091200",
+    context: "failed",
+  }, fm);
+  assert.equal(
+    failed.message,
+    "The target computer has 6.4 GB free, but this move needs at least 8.6 GB: the workspace plus room for the agent to keep working. Free up disk space on it, or choose another computer.",
+  );
+  const bare = migrationErrorPresentation({ code: "MIGRATION_TARGET_DISK_FULL", rawMessage: null, context: "failed" }, fm);
+  assert.equal(
+    bare.message,
+    "The target computer doesn't have enough free disk space for this move and for the agent to keep working there. Free up disk space on it, or choose another computer.",
+  );
+  const zh = migrationErrorPresentation({
+    code: "MIGRATION_TARGET_DISK_FULL",
+    rawMessage: "MIGRATION_TARGET_DISK_FULL:availableBytes=6442450944:requiredBytes=8589934592:workspaceBytes=3221225472:totalBytes=53687091200",
+    context: "failed",
+    targetComputerName: "KopiC",
+  }, zhIntl.formatMessage);
+  assert.match(zh.message, /^KopiC 只有 6.4 GB 空闲空间，但本次迁移至少需要 8.6 GB/);
+});
+
 test("entry-count limit names the source preparation stage and recovery", () => {
   const presentation = migrationErrorPresentation({
     code: "MIGRATION_OBJECT_STORE_ENTRY_COUNT_LIMIT_EXCEEDED",
@@ -146,7 +187,7 @@ test("classified transfer failures explain what happened and how to recover", ()
     ["MIGRATION_WHOLE_BUNDLE_DIGEST_MISMATCH", /^Something went wrong during the transfer\. Try again\.$/],
     ["MIGRATION_LEASE_EXPIRED", /^Something went wrong during the transfer\. Try again\.$/],
     ["MIGRATION_GENERATION_STALE", /^Something went wrong during the transfer\. Try again\.$/],
-    ["MIGRATION_CONTROL_MANIFEST_INVALID", /source computer.*target computer could not verify.*update/is],
+    ["MIGRATION_CONTROL_MANIFEST_INVALID", /update both computers/i],
     ["MIGRATION_CONTROL_MANIFEST_TOO_LARGE", /too many files and folders.*\.raftmigrateignore.*try again/is],
   ] as const;
   for (const [code, expected] of cases) {

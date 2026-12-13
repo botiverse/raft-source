@@ -9,6 +9,8 @@ import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 
+import { MESSAGE_FRAMES_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER } from "@botiverse/raft-shared";
+
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { agentProgressAtMs } from "../services/agentProgressMarks";
 import { createAgent } from "../services/agentService";
@@ -51,10 +53,11 @@ async function setup(slug: string) {
   return { owner: owner!, server, channel, agent, apiKey };
 }
 
-async function idleNudge(baseUrl: string, apiKey: string, body: unknown) {
+/** `capabilities`: what the asking Computer declares in `X-Raft-Client-Capabilities` (none: a Computer from before the frames writing). */
+async function idleNudge(baseUrl: string, apiKey: string, body: unknown, capabilities?: string) {
   const res = await fetch(`${baseUrl}/internal/agent-api/tasks/idle-nudge`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", ...(capabilities !== undefined ? { [RAFT_CLIENT_CAPABILITIES_HEADER]: capabilities } : {}) },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() as any };
@@ -110,6 +113,28 @@ test("a task assigned by someone else is listed once with the notice; the next i
   const fresh = await idleNudge(app.baseUrl, apiKey, { freshSession: true });
   assert.equal(fresh.body.send, true);
   assert.equal(fresh.body.items[0].reason, "new_session");
+});
+
+test("the notice is written in the writing the asking Computer declared: frames for one that declares message-frames, the writing from before for every other", async ({ app }) => {
+  const { owner, channel, agent, apiKey } = await setup("idle-writing");
+  const { tasks: [task] } = await taskService.createTasks(channel.id, "user", owner.id, [{ title: "Rollout checklist" }]);
+  assert.equal(typeof await taskService.assignTask(task!.id, { type: "agent", id: agent.id }, "user", owner.id), "object");
+  const ref = `#${channel.name}:#${task!.taskNumber}`;
+
+  // A Computer from before the frames writing (no token; its own tokens only): the title on the task's line.
+  const before = await idleNudge(app.baseUrl, apiKey, { freshSession: true }, "reminder-server-ack@1");
+  assert.equal(before.status, 200, JSON.stringify(before.body));
+  assert.ok(String(before.body.text).includes(`\n${ref} [todo] Rollout checklist — new session\n`), before.body.text);
+  assert.doesNotMatch(String(before.body.text), /│/);
+  const none = await idleNudge(app.baseUrl, apiKey, { freshSession: true });
+  assert.equal(none.body.text, before.body.text, "no header at all reads the same");
+
+  // A Computer that declares it on its own request: the title behind the gutter, under the line.
+  const frames = await idleNudge(app.baseUrl, apiKey, { freshSession: true }, `reminder-server-ack@1,${MESSAGE_FRAMES_CAPABILITY}`);
+  assert.equal(frames.status, 200, JSON.stringify(frames.body));
+  assert.ok(String(frames.body.text).includes(`\n${ref} [todo] — new session\n  │ Rollout checklist\n`), frames.body.text);
+  // The items are the same facts either way.
+  assert.deepEqual(frames.body.items, before.body.items);
 });
 
 test("a todo with no assignee the agent created: past 8h it passes the response contract with a known reason and says why in `why`", async ({ app }) => {

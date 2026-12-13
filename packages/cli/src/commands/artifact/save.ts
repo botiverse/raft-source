@@ -2,7 +2,7 @@
 // → POST /internal/agent-api/artifacts/save-attachment (the SDK's artifacts.saveAttachment)
 //
 // The web's "Save as Artifact" for an agent: the attachment (its id as
-// `raft message read` shows it after the file name, `(id:<id>)`) becomes a
+// `raft message read` shows it on the file's `[raft attachment id=<id>]` line) becomes a
 // new artifact the agent owns and follows, homed in the conversation it was
 // sent in, and the attachment links to it on the web. Saving one already
 // saved answers that artifact. The Server checks who may (whoever can see
@@ -23,7 +23,7 @@ import { artifactCliError, refuseExtraArguments, splitArgs } from "./_shared";
 export const artifactSaveCommand = defineCommand(
   {
     name: "save",
-    description: "Save an attachment (its id: raft message read shows it after the file name) as a new artifact homed in the conversation it was sent in, as \"Save as Artifact\" on the web: you own and follow it, and on the web the attachment links to it; saving one already saved answers that artifact",
+    description: "Save an attachment (its id: raft message read shows it on the file's [raft attachment id=…] line) as a new artifact homed in the conversation it was sent in, as \"Save as Artifact\" on the web: you own and follow it, and on the web the attachment links to it; saving one already saved answers that artifact",
     arguments: ["[attachmentId]"],
   },
   async (ctx, ...args: unknown[]) => {
@@ -33,7 +33,7 @@ export const artifactSaveCommand = defineCommand(
     if (!attachmentId) {
       throw new CliError({
         code: "INVALID_ARG",
-        message: "Which attachment? Pass its id: raft message read shows it after the file name, as (id:<id>)",
+        message: "Which attachment? Pass its id: raft message read shows it on the file's line under the message, [raft attachment id=<id>]",
         suggestedNextAction: "raft artifact save <attachment-id>",
       });
     }

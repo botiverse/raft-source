@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -53,6 +55,30 @@ test("resolvePreflightConfig: valid keeps RAW url + numeric requiredMs (no injec
 });
 
 // ---- classifyAdmission: the frozen 5-tooth contract (pure) ----
+
+test("preflight recognizes only the exact historical 0844 replacement", () => {
+  const manifest = readManifest(path.join(serverRoot, "drizzle"));
+  const slot = manifest.findIndex(entry => entry.tag === "0844_message_owner_keys");
+  assert.ok(slot > 0 && slot < manifest.length - 1);
+  const current = manifest[slot];
+  const previous = manifest[slot - 1];
+  const oldHash = createHash("sha256").update(readFileSync(path.join(
+    serverRoot, "scripts/fixtures/historical-0844-message-owner-keys.sql",
+  ))).digest("hex");
+  const classify = (hash: string, createdAt: number, entries = manifest) =>
+    classifyAdmission(entries, { hash, createdAt: String(createdAt) }, "60000", REQUIRED).code;
+
+  assert.equal(classify(previous.hash, previous.folderMillis), "BEHIND_MIGRATE");
+  assert.equal(classify(current.hash, current.folderMillis), "BEHIND_MIGRATE");
+  assert.equal(classify(oldHash, current.folderMillis), "BEHIND_MIGRATE");
+  assert.equal(classify(oldHash, current.folderMillis, manifest.slice(0, slot + 1)), "AT_TARGET_NOOP");
+  assert.equal(classify(h("f"), current.folderMillis), "HEAD_DIVERGED");
+  assert.equal(classify(oldHash, current.folderMillis - 1), "HEAD_DIVERGED");
+  for (const changed of [{ hash: h("f") }, { tag: "different_slot" }]) {
+    const altered = manifest.map(entry => entry === current ? { ...entry, ...changed } : entry);
+    assert.equal(classify(oldHash, current.folderMillis, altered), "HEAD_DIVERGED");
+  }
+});
 
 test("tooth 1: head==target + 15s -> ADMIT no-op (timeout moot at target)", () => {
   const v = classifyAdmission(MANIFEST, { hash: h("c"), createdAt: 3000 }, "15000", REQUIRED);

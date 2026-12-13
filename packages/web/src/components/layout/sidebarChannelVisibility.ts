@@ -94,14 +94,26 @@ export function isSlackChannel(channel: Pick<Channel, "bridge">): boolean {
   return channel.bridge?.provider === "slack";
 }
 
+/** Connected to a Feishu group (F6c: its icon). */
+export function isFeishuChannel(channel: Pick<Channel, "bridge">): boolean {
+  return channel.bridge?.provider === "feishu";
+}
+
+/** Connected to a channel of any IM (Slack, Feishu): it has bridge metadata. */
+export function isBridgedChannel(channel: Pick<Channel, "bridge">): boolean {
+  return channel.bridge != null;
+}
+
 /**
  * The External section (formerly Joint Channels): every channel people outside the
- * Server read, so external channels and Slack channels (stdrc, #proj-raft-ui:5609bab0).
+ * Server read, so external channels and IM-bridged channels of any provider
+ * (stdrc, #proj-raft-ui:5609bab0; Feishu bridge step 0-D). isSlackChannel keeps
+ * its Slack meaning for the Slack icon and sync hints.
  */
 export function isSidebarExternalSectionChannel(
   channel: Pick<Channel, "type" | "conversionJob" | "hasExternalRelation" | "bridge">,
 ): boolean {
-  return isExternalMembersChannel(channel) || isSlackChannel(channel);
+  return isExternalMembersChannel(channel) || isBridgedChannel(channel);
 }
 
 export function shouldShowSidebarChannelEmptyState(channels: Channel[]): boolean {

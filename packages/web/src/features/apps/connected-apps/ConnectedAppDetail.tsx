@@ -1,4 +1,6 @@
-import { Button, ConversationPanelTabs, Dialog, DialogBody, DialogClose, DialogHeader, Panel, PanelAction, PanelNotice, PanelNoticeContent, ScrollArea, Separator, Tabs, TabsPanel, helperText } from "@botiverse/raft-ui";
+import { Button, ConversationPanelTabs, Dialog, DialogBody, DialogClose, DialogHeader, Panel, PanelAction, PanelNotice, PanelNoticeActions, PanelNoticeContent, ScrollArea, Separator, Tabs, TabsPanel, helperText } from "@botiverse/raft-ui";
+import type { HelperTextWhy } from "@botiverse/raft-ui";
+import { useServerPageDocumentLabel } from "../../../utils/browserDocumentTitle";
 import { Info, X } from "lucide-react";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
@@ -35,6 +37,13 @@ type ConnectedAppDetailProps = {
   closeLabel: string;
   identity: ReactNode;
   /**
+   * The panel shows the identity and its actions (default). An App built
+   * here's tabs after Overview are forms (v33 E2): the panel's head already
+   * names the App, so they go, and the panel is named by `title`. The dialog
+   * keeps them: they are its head.
+   */
+  identityShown?: boolean;
+  /**
    * The detail's own actions beside the identity (Discover's Add for an App
    * this Server hasn't added, R41): at the head's end in the dialog and in a
    * wide panel, under the name in a narrow one (as the design's).
@@ -67,10 +76,20 @@ type ConnectedAppDetailProps = {
 export type DetailTabs = { value: string; onValueChange: (value: string) => void; list: ReactNode };
 
 /**
- * `body`: who sees what follows the notice (its helper text's reason, raft-ui Writing › Helper text); `text`: the
- * title and body as one message (the panel's notice, one weight), joined by the catalog.
+ * `body`: what follows the title (its helper text's reason `why`, raft-ui Writing › Helper text; by default who sees
+ * it, `audience`); `text`: the title and body as the panel's notice shows them (one message joined by the catalog, or
+ * a node of their own). `action`: one button, at the end of the panel's strip, on its first line (PanelNoticeActions),
+ * or the dialog's Banner's action.
  */
-export type DetailNotice = { title: string; body: string; text: string; testId?: string };
+export type DetailNotice = {
+  title: string;
+  body: string;
+  text: ReactNode;
+  testId?: string;
+  action?: ReactNode;
+  why?: HelperTextWhy;
+  about?: string;
+};
 
 /**
  * An App's details (installed, or in the Marketplace): the Apps page's side
@@ -120,6 +139,7 @@ function ConnectedAppDetailPanel({
   onClose,
   closeLabel,
   identity,
+  identityShown = true,
   actions,
   footerActions,
   notice,
@@ -139,6 +159,9 @@ function ConnectedAppDetailPanel({
   useEffect(() => {
     appKeyRef.current = appKey;
   }, [appKey]);
+  // The page's title names the open App: the browser tab, and the phone app's native header, which reads
+  // document.title (#wg-apps-ux:#44).
+  useServerPageDocumentLabel(title);
   const returnFocus = useCallback(() => [openerRef.current, ...fallbackFocus(appKeyRef.current)], [fallbackFocus]);
   const restoreFocus = useFocusRestore(returnFocus);
 
@@ -184,14 +207,16 @@ function ConnectedAppDetailPanel({
         {/* Every section keeps its own height: the column scrolls, never squeezes them (a Card is overflow-hidden). */}
         <div className="mx-auto flex max-w-250 flex-col gap-5 *:shrink-0" data-testid="connected-app-detail-body">
           {/* The identity, then its actions: under the name in a narrow panel, at the head's end in a wide one. */}
-          <div className="flex min-w-0 flex-col gap-3 @2xl/app-detail:flex-row @2xl/app-detail:items-start">
-            <div className="min-w-0 flex-1">{identity}</div>
-            {actions ? (
-              <div className="flex shrink-0 flex-wrap items-center gap-2 ps-15 @2xl/app-detail:ps-0" data-testid="connected-app-detail-actions">
-                {actions}
-              </div>
-            ) : null}
-          </div>
+          {identityShown ? (
+            <div className="flex min-w-0 flex-col gap-3 @2xl/app-detail:flex-row @2xl/app-detail:items-start">
+              <div className="min-w-0 flex-1">{identity}</div>
+              {actions ? (
+                <div className="flex shrink-0 flex-wrap items-center gap-2 ps-15 @2xl/app-detail:ps-0" data-testid="connected-app-detail-actions">
+                  {actions}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {tabs ? (
             // The selected tab's content, its Save at its end.
             <TabsPanel value={tabs.value} className="flex flex-col gap-5 *:shrink-0" data-testid="connected-app-detail-tabpanel">
@@ -209,7 +234,8 @@ function ConnectedAppDetailPanel({
       ref={panelRef}
       edge="inset"
       tabIndex={-1}
-      aria-labelledby={labelledBy}
+      // Without the identity its name is gone: the panel takes the App's name itself.
+      {...(identityShown ? { "aria-labelledby": labelledBy } : { "aria-label": title })}
       // The content lays itself out for the panel's width (raft-design responsive.md, Switch on the region's width).
       className="@container/app-detail flex min-h-0 min-w-0 flex-1 flex-col bg-layer-canvas text-foreground outline-none"
       data-testid="app-detail-panel"
@@ -240,6 +266,7 @@ function ConnectedAppDetailPanel({
         <PanelNotice status="info" data-testid={notice.testId}>
           <Info aria-hidden="true" />
           <PanelNoticeContent className="break-words">{notice.text}</PanelNoticeContent>
+          {notice.action ? <PanelNoticeActions>{notice.action}</PanelNoticeActions> : null}
         </PanelNotice>
       ) : null}
       {tabs ? (
@@ -329,7 +356,7 @@ function ConnectedAppDetailDialog({
         {/* Inside a dialog a notice is part of the content: a Banner (raft-design Banner), pinned over the body. */}
         {notice ? (
           <div className="min-w-0 shrink-0 px-(--surface-inset) pt-2">
-            <Banner intent="info" density="sm" live={false} withIcon title={notice.title} data-testid={notice.testId}>{helperText(notice.body, { why: "audience", about: "an App built here" })}</Banner>
+            <Banner intent="info" density="sm" live={false} withIcon title={notice.title} actions={notice.action} data-testid={notice.testId}>{helperText(notice.body, { why: notice.why ?? "audience", about: notice.about ?? "an App built here" })}</Banner>
           </div>
         ) : null}
         {tabs ? (

@@ -42,7 +42,7 @@ function FilterSelect<T extends string>({
   value: T;
   values: readonly T[];
   labelOf: (value: T) => string;
-  /** The trigger's words when the value alone doesn't say the filter ("Source: All"); the menu lists the values alone. */
+  /** The trigger's words when the value alone doesn't say the filter ("Filter: All"); the menu lists the values alone. */
   triggerLabelOf?: (value: T) => string;
   icon: ReactNode;
   applied: boolean;

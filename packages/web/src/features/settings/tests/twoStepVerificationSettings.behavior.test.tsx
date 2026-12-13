@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { MemoryRouter } from "react-router-dom";
 
 import api from "../../../api/client";
+import PasskeysSection from "../../../components/settings/PasskeysSection";
 import { AccountSection } from "../account/AccountSection";
 import type { SecondFactorStatus } from "../../../components/settings/secondFactorApi";
 import { __resetAuthProvidersForTest } from "../../../hooks/useAuthProviders";
@@ -331,4 +332,92 @@ test("a locked password check says until when and goes no further", async () => 
     "/auth/second-factor/totp/setup",
     "/auth/second-factor/reauth/password",
   ]);
+});
+
+// Passkeys › Delete (#718): deleting signs out only the other sign-ins that
+// used the passkey (the server's default); the dialog's box, unticked by
+// default, asks the server to sign out every other sign-in instead
+// (`signOutAll` in the DELETE body).
+describe("passkey delete: sign out all other devices", () => {
+const PASSKEY_ID = "44444444-4444-4444-8444-444444444444";
+const PASSKEY = { id: PASSKEY_ID, name: "Work laptop", createdAt: "2026-11-01T00:00:00.000Z", lastUsedAt: null, synced: true };
+const originalApiDelete = api.delete;
+afterEach(() => {
+  api.delete = originalApiDelete;
+});
+
+/** `stepUpFirst`: two-step verification on, the first DELETE answers 403 step_up_required. */
+function stubApi(options: { stepUpFirst?: boolean } = {}) {
+  const enabled = options.stepUpFirst === true;
+  api.get = (async (url: string) => {
+    if (url === "/auth/second-factor/passkeys") return { data: { passkeys: [PASSKEY] } };
+    if (url === "/auth/second-factor/status") {
+      return { data: { enabled, methods: { totp: enabled, passkeys: 1, backupCodesRemaining: enabled ? 10 : 0 } } };
+    }
+    throw new Error(`Unexpected GET ${url}`);
+  }) as typeof api.get;
+  const deletes: Array<{ url: string; data: unknown }> = [];
+  api.delete = (async (url: string, config?: { data?: unknown }) => {
+    deletes.push({ url, data: config?.data });
+    if (enabled && deletes.length === 1) {
+      throw httpError(403, { error: "Confirm it's you to remove this passkey.", code: "step_up_required", methods: ["totp"] });
+    }
+    return { data: { removed: true } };
+  }) as typeof api.delete;
+  return deletes;
+}
+
+async function openDeleteDialog() {
+  render(
+    <LocaleProvider>
+      <IntlProviderWrapper>
+        <MemoryRouter>
+          <PasskeysSection passwordConfigured />
+        </MemoryRouter>
+      </IntlProviderWrapper>
+    </LocaleProvider>,
+  );
+  fireEvent.click(await screen.findByTestId(`passkey-actions-${PASSKEY_ID}`));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+  return screen.findByTestId("passkeys-delete-dialog");
+}
+
+test("the box is unticked: deleting sends signOutAll false and says only sign-ins that used the passkey are signed out", async () => {
+  const deletes = stubApi();
+  const dialog = await openDeleteDialog();
+  assert.ok(within(dialog).getByText(/Other sign-ins that used this passkey are signed out\./));
+  const box = within(dialog).getByRole("checkbox", { name: "Also sign out all other devices" });
+  assert.equal(box.getAttribute("aria-checked"), "false");
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete passkey" }));
+  await waitFor(() => assert.equal(deletes.length, 1));
+  assert.deepEqual(deletes[0], { url: `/auth/second-factor/passkeys/${PASSKEY_ID}`, data: { signOutAll: false } });
+});
+
+test("ticking the box sends signOutAll true", async () => {
+  const deletes = stubApi();
+  const dialog = await openDeleteDialog();
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Also sign out all other devices" }));
+
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete passkey" }));
+  await waitFor(() => assert.equal(deletes.length, 1));
+  assert.deepEqual(deletes[0], { url: `/auth/second-factor/passkeys/${PASSKEY_ID}`, data: { signOutAll: true } });
+});
+
+test("with two-step verification on, the answer's DELETE still carries signOutAll true", async () => {
+  const deletes = stubApi({ stepUpFirst: true });
+  const dialog = await openDeleteDialog();
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Also sign out all other devices" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete passkey" }));
+
+  const verify = await screen.findByRole("dialog", { name: "Verify it's you" }, { timeout: 5000 });
+  fireEvent.change(within(verify).getByLabelText("Authenticator code"), { target: { value: "123456" } });
+  const button = within(verify).getByRole("button", { name: "Verify" });
+  await waitFor(() => assert.equal(button.hasAttribute("disabled"), false));
+  fireEvent.click(button);
+
+  await waitFor(() => assert.equal(deletes.length, 2));
+  assert.deepEqual(deletes[0]!.data, { signOutAll: true });
+  assert.deepEqual(deletes[1]!.data, { code: "123456", signOutAll: true });
+});
 });

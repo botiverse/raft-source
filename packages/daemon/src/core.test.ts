@@ -13,12 +13,12 @@ import {
   resetKimiNativeForTests,
   resolveKimiNative,
 } from "./runtimeNative/kimiNative";
-import { DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage } from "@botiverse/raft-shared";
+import { DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, type RuntimeModelSourceOutcome, SERVER_CAPABILITY_RUNTIME_AUTH_V1, SERVER_CAPABILITY_RUNTIME_AUTH_V2, SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1, runtimeAuthLogoutRuntimesOfComputer, runtimeAuthRuntimesOfComputer, type RuntimeAuthRuntime, type RuntimeAuthStatus, type RuntimeAuthLoginId, type RuntimeAuthProviderConnectInput, type AgentMigrationTransportLeaseMessage, SERVER_CAPABILITY_DELIVERY_HOLD_V1 } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { EventEmitter } from "node:events";
-import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, open, readFile, readdir, readlink, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -29,9 +29,14 @@ import { asAxSurfaceText, type AxSurfaceText,
   AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY,
   AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY,
   AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY,
+  AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY,
   AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY,
   AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY,
+  AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY,
   AGENT_MIGRATION_AGENT_RETRY_CAPABILITY,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
   COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE,
   COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS,
@@ -67,6 +72,8 @@ import { asAxSurfaceText, type AxSurfaceText,
   DAEMON_CAPABILITY_CONSTRUCTED_INIT_V1,
   FORWARDED_RESOLVE_CAPABILITY,
   SERVER_CAPABILITY_RUNTIME_OUTCOME_ACK_V1,
+  SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1,
+  SERVER_CAPABILITY_MIGRATION_PRECOPY_V1,
   SERVER_CAPABILITY_START_SPAWN_ERROR_V1,
   SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1,
   SERVER_CAPABILITY_MIGRATION_SOURCE_DRAIN_PROGRESS_V1,
@@ -77,6 +84,7 @@ import { asAxSurfaceText, type AxSurfaceText,
   SERVER_CAPABILITY_RUNTIME_ACCOUNT_USAGE_WINDOW_SCOPE_V2,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
   DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET_CLAUDE_KINDS,
   type RuntimeLimitResetKind,
   type RuntimeLimitResetResult,
@@ -137,7 +145,18 @@ import {
   subscribeDaemonLogs,
   MIGRATION_SOURCE_WORKERS_END_MAX_MS,
 } from "./core";
-import { streamAgentMigrationResumableBundle, validateAgentMigrationControlManifest } from "./agentMigrationResumableBundle";
+import {
+  agentMigrationGenerationRootPath,
+  streamAgentMigrationPathListBundle,
+  streamAgentMigrationResumableBundle,
+  validateAgentMigrationControlManifest,
+  type AgentMigrationControlManifest,
+} from "./agentMigrationResumableBundle";
+import { AGENT_MIGRATION_PRECOPY_MANIFEST_FILE, AGENT_MIGRATION_PRECOPY_SOURCE_MARKER_FILE, AgentMigrationPrecopyManifestWriter } from "./agentMigrationPrecopySource";
+import { AGENT_MIGRATION_PRECOPY_FINAL_FILE, AgentMigrationPrecopyDeltaPlanner } from "./agentMigrationPrecopyDelta";
+import { generateAgentMigrationTargetKeyPair, openAgentMigrationBundleEncryption } from "@botiverse/raft-shared/src/agentMigrationBundleReader";
+import { AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE } from "@botiverse/raft-shared";
+import { AGENT_MIGRATION_PRECOPY_RECEIVED_FILE, AGENT_MIGRATION_PRECOPY_STAGED_FILE } from "./agentMigrationPrecopyTarget";
 import { getDaemonMachineLockId } from "./machineLock";
 import { ProcJobManager } from "./procJobs";
 import type { RuntimeDriver, ParsedEvent, SpawnContext, SpawnResult } from "./drivers/index";
@@ -1688,7 +1707,7 @@ test("DaemonCore session state without the legacy host's: the OAR host's spawn c
 test("DaemonCore passes a refresh's accountHomes to the collector (allowed env only) and traces folder counts; without them, the provider alone", async () => {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-runtime-usage-folders-test-"));
   const sockets: FakeWebSocket[] = [];
-  const calls: Array<{ provider: RuntimeAccountUsageProvider; args: number; accountHomes?: unknown; allowPrintMode?: boolean }> = [];
+  const calls: Array<{ provider: RuntimeAccountUsageProvider; args: number; accountHomes?: unknown }> = [];
   const { sink, tracer, traceId } = makeDeterministicTracer();
   const snapshot: RuntimeAccountUsageSnapshot = {
     protocolVersion: 2,
@@ -1713,7 +1732,6 @@ test("DaemonCore passes a refresh's accountHomes to the collector (allowed env o
         provider,
         args: args.length,
         ...(request?.accountHomes !== undefined ? { accountHomes: request.accountHomes } : {}),
-        ...(request?.allowPrintMode !== undefined ? { allowPrintMode: request.allowPrintMode } : {}),
       });
       request?.onFolders?.({ folders: 1, dropped: 2 });
       return snapshot;
@@ -1755,6 +1773,72 @@ test("DaemonCore passes a refresh's accountHomes to the collector (allowed env o
     assert.equal(traces[0]?.attrs?.account_folder_count, 1);
     assert.equal(traces[0]?.attrs?.account_folders_dropped, 2);
     assert.equal(traces[1]?.attrs?.account_folder_count, undefined);
+  } finally {
+    await core.stop();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("#oar-raft:#93: DaemonCore serves both background and manual Antigravity usage refreshes and enables shared credential trial probe", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "slock-daemon-runtime-usage-antigravity-test-"));
+  const sockets: FakeWebSocket[] = [];
+  const collected: RuntimeAccountUsageProvider[] = [];
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  const snapshot: RuntimeAccountUsageSnapshot = {
+    protocolVersion: 2,
+    provider: "antigravity",
+    collectedAt: "2026-12-02T02:00:00.000Z",
+    staleAfter: "2026-12-02T02:30:00.000Z",
+    collectorVersion: "test",
+    accounts: [{ accountKey: "a".repeat(64), health: "ok", windows: [] }],
+  };
+  const core = new DaemonCore({
+    serverUrl: "https://daemon.example.com",
+    apiKey: "sk_machine_test",
+    dataDir,
+    tracer,
+    runtimeDetector: () => ({ ids: [], versions: {} }),
+    runtimeAccountUsageCollector: async (provider) => {
+      collected.push(provider);
+      return snapshot;
+    },
+    connectionOptions: {
+      wsFactory: () => {
+        const socket = new FakeWebSocket();
+        sockets.push(socket);
+        return socket;
+      },
+    },
+  });
+  const snapshots = (socket: FakeWebSocket) => socket.sent.filter((message) => (message as { type?: string }).type === "machine:runtime_account_usage:snapshot");
+
+  try {
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.emitOpen();
+
+    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "agy-bg", provider: "antigravity", reason: "stale_or_missing" });
+    await waitFor(() => snapshots(socket).length === 1, "stale_or_missing snapshot");
+    assert.equal((snapshots(socket)[0] as { requestId?: string }).requestId, "agy-bg");
+
+    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "agy-sched", provider: "antigravity", reason: "scheduled" });
+    await waitFor(() => snapshots(socket).length === 2, "scheduled snapshot");
+    assert.equal((snapshots(socket)[1] as { requestId?: string }).requestId, "agy-sched");
+
+    socket.emitServerMessage({ type: "machine:runtime_account_usage:refresh", requestId: "agy-manual", provider: "antigravity", reason: "manual" });
+    await waitFor(() => snapshots(socket).length === 3, "manual snapshot");
+    assert.equal((snapshots(socket)[2] as { requestId?: string }).requestId, "agy-manual");
+
+    assert.deepEqual(collected, ["antigravity", "antigravity", "antigravity"]);
+    assert.equal(
+      traceRows(sink, traceId).filter((candidate) => candidate.name === "daemon.runtime_account_usage.refresh" && candidate.attrs?.outcome === "snapshot_sent").length,
+      3,
+    );
+
+    const trialProber = core as unknown as { sharedCredentialTrialProbe(key: string): unknown };
+    assert.notEqual(trialProber.sharedCredentialTrialProbe("shared:antigravity"), null);
+    assert.notEqual(trialProber.sharedCredentialTrialProbe("shared:codex"), null);
   } finally {
     await core.stop();
     await rm(dataDir, { recursive: true, force: true });
@@ -1831,6 +1915,7 @@ describe("DaemonCore limit reset", () => {
       const ready = socket.sent.find((message) => (message as { type?: string }).type === "ready") as { capabilities?: string[] };
       assert.ok(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET));
       assert.ok(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY), "its OAR reads Antigravity's usage");
+      assert.ok(ready.capabilities?.includes(DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO), "its OAR 0.142.0+ serves automatic Antigravity usage refreshes");
 
       socket.emitServerMessage({ type: "machine:runtime_account_usage:limit_reset:redeem", requestId: "redeem-1", provider: "codex", idempotencyKey: KEY });
       await waitFor(() => results(socket).length === 1, "limit reset result");
@@ -3585,6 +3670,7 @@ test("daemon credential-proxy trace contract preserves only typed cutover eviden
       agentId: "agent-proxy-contract",
       route_family: "tasks/claim",
       route_path_version: "v2",
+      inbox_route: "conversations",
       method: "POST",
       trace_context_state: "continued",
       proxy_launch_id_present: true,
@@ -3616,6 +3702,7 @@ test("daemon credential-proxy trace contract preserves only typed cutover eviden
   const [recorded] = traceRows(sink, traceId);
   assert.equal(recorded.attrs?.agentId, "agent-proxy-contract");
   assert.equal(recorded.attrs?.route_path_version, "v2");
+  assert.equal(recorded.attrs?.inbox_route, "conversations");
   assert.equal(recorded.attrs?.third_party_ack_mode, "lease");
   assert.equal(recorded.attrs?.third_party_served_count, 2);
   assert.equal(recorded.attrs?.route_family, "tasks/claim");
@@ -4365,6 +4452,240 @@ test("DaemonCore streams a source bundle: each chunk is recorded and uploaded be
       false,
       "a streamed bundle is never written to disk",
     );
+  } finally {
+    if (core) await core.stop();
+    await transferServer.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore measures Phase 0 for a Server and target that accept it, and removes its listing when the run ends (#wg-agent-migration:#32)", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-phase0-test-"));
+  const sockets: FakeWebSocket[] = [];
+  const migrationId = "migration-streamed-source";
+  const transportGeneration = "transport-generation-streamed";
+  const leaseId = "lease-streamed";
+  const events: string[] = [];
+  const recorded = new Map<number, { sizeBytes: number; sha256: string }>();
+  const stored = new Map<number, Buffer>();
+  let registeredControl: Parameters<typeof validateAgentMigrationControlManifest>[0] | null = null;
+  const base = `/internal/computer/agent-migrations/by-id/${migrationId}/resumable`;
+  const transferServer = await withHttpServer(async (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.statusCode = status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(body));
+    };
+    const streamChunk = req.url?.match(new RegExp(`^${base}/stream-chunks/(\\d+)$`));
+    if (req.method === "POST" && streamChunk) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as {
+        migrationGeneration: string;
+        leaseId: string;
+        sizeBytes: number;
+        sha256: string;
+      };
+      assert.equal(body.migrationGeneration, transportGeneration);
+      assert.equal(body.leaseId, leaseId);
+      const index = Number(streamChunk[1]);
+      recorded.set(index, { sizeBytes: body.sizeBytes, sha256: body.sha256 });
+      events.push(`stream:${index}`);
+      json(200, { ok: true, uploaded: false, url: `${transferServer.baseUrl}/object-store/chunk-${index}` });
+      return;
+    }
+    const objectPut = req.url?.match(/^\/object-store\/chunk-(\d+)$/);
+    if (req.method === "PUT" && objectPut) {
+      const index = Number(objectPut[1]);
+      stored.set(index, await readRequestBody(req));
+      events.push(`put:${index}`);
+      res.statusCode = 200;
+      res.setHeader("ETag", `"etag-${index}"`);
+      res.end();
+      return;
+    }
+    const receipt = req.url?.match(new RegExp(`^${base}/chunks/(\\d+)/receipt$`));
+    if (req.method === "POST" && receipt) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as { role: string; etag?: string };
+      assert.equal(body.role, "source");
+      events.push(`receipt:${receipt[1]}:${body.etag ?? ""}`);
+      json(200, { ok: true, outcome: "recorded" });
+      return;
+    }
+    if (req.method === "POST" && req.url === `${base}/control`) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as {
+        control: Parameters<typeof validateAgentMigrationControlManifest>[0];
+      };
+      registeredControl = body.control;
+      events.push("control");
+      json(200, { controlSha256: validateAgentMigrationControlManifest(body.control).sha256 });
+      return;
+    }
+    if (req.method === "GET" && req.url?.startsWith(`${base}/chunks?`)) {
+      json(200, { complete: true, migrationGeneration: transportGeneration, leaseId, chunks: [] });
+      return;
+    }
+    if (req.method === "POST" && req.url === `${base}/upload-complete`) {
+      await readRequestBody(req);
+      events.push("complete");
+      json(200, { ok: true, state: "ready" });
+      return;
+    }
+    if (req.method === "POST" && (req.url === `${base}/source-quiesced` || req.url === `${base}/source-progress`)) {
+      await readRequestBody(req);
+      json(200, { ok: true });
+      return;
+    }
+    res.statusCode = 404;
+    res.end("not found");
+  });
+  let core: DaemonCore | null = null;
+  try {
+    await mkdir(path.join(dataDir, "agent-streamed"), { recursive: true });
+    await writeFile(path.join(dataDir, "agent-streamed", "MEMORY.md"), "streamed source\n");
+    await writeFile(path.join(dataDir, "agent-streamed", "payload.bin"), randomBytes(200_000));
+    core = new DaemonCore({
+      serverUrl: transferServer.baseUrl,
+      apiKey: "sk_machine_test",
+      dataDir,
+      slockHome: dataDir,
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.emitOpen({ machineContext: false });
+    socket.emitServerMessage({
+      type: "machine:context",
+      machineId: "machine-test",
+      serverId: "server-test",
+      capabilities: [SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1],
+    });
+    socket.emitServerMessage({
+      type: "machine:migration_transport:lease",
+      agentId: "agent-streamed",
+      migrationId,
+      migrationRef: "mig_STREAMEDSOURCEAAAAAAAA",
+      migrationGeneration: `agent_migration:${migrationId}:7`,
+      sessionId: "session-streamed",
+      provider: "object_store",
+      leaseSource: "server",
+      role: "source",
+      transferKind: "upload",
+      bearerToken: "source-token",
+      expiresAt: "2999-07-09T13:00:00.000Z",
+      maxBytes: 104857600,
+      controlUrl: base,
+      leaseId,
+      transportGeneration,
+      sourceMachineId: "source-machine-streamed",
+      targetMachineId: "target-machine-streamed",
+      expectedMigrationRevision: 7,
+      targetAcceptsPhase0Measure: true,
+    });
+
+    await waitFor(() => events.includes("complete"), "streamed upload completes");
+    assert.ok(registeredControl);
+    const summary = (registeredControl as Parameters<typeof validateAgentMigrationControlManifest>[0]).transferSummary;
+    assert.ok(summary.changeMeasure, "compared against the size check's listing");
+    assert.equal(summary.changeMeasure.changedFileCount + summary.changeMeasure.newFileCount + summary.changeMeasure.deletedFileCount, 0, "nothing changed after the stop");
+    assert.deepEqual(summary.hashMeasure && { bytes: summary.hashMeasure.bytes, fileCount: summary.hashMeasure.fileCount }, { bytes: 200_000 + "streamed source\n".length, fileCount: 2 });
+    assert.deepEqual(summary.classBytes?.gitMetadata, { fileCount: 0, bytes: 0 });
+    const listingPath = path.join(dataDir, "migrations", migrationId, transportGeneration, "change-measure.ndjson");
+    await waitFor(() => !existsSync(listingPath), "the listing goes when the run ends");
+  } finally {
+    if (core) await core.stop();
+    await transferServer.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("DaemonCore refuses a plaintext chunk URL to a non-loopback host before uploading (#wg-agent-migration:#34)", async () => {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-insecure-url-test-"));
+  const sockets: FakeWebSocket[] = [];
+  const migrationId = "migration-insecure-url";
+  const transportGeneration = "transport-generation-insecure-url";
+  const leaseId = "lease-insecure-url";
+  const base = `/internal/computer/agent-migrations/by-id/${migrationId}/resumable`;
+  const requested: string[] = [];
+  const transportLost: Array<Record<string, unknown>> = [];
+  const transferServer = await withHttpServer(async (req, res) => {
+    requested.push(`${req.method} ${req.url}`);
+    const json = (status: number, body: unknown) => {
+      res.statusCode = status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(body));
+    };
+    if (req.method === "POST" && req.url?.startsWith(`${base}/stream-chunks/`)) {
+      await readRequestBody(req);
+      json(200, { ok: true, uploaded: false, url: "http://object-store.invalid/chunk-0?X-Amz-Signature=secret" });
+      return;
+    }
+    if (req.method === "POST" && req.url === `/internal/computer/agent-migrations/by-id/${migrationId}/transport-lost`) {
+      transportLost.push(JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>);
+      json(200, { ok: true });
+      return;
+    }
+    if (req.method === "POST" && (req.url === `${base}/source-quiesced` || req.url === `${base}/source-progress`)) {
+      await readRequestBody(req);
+      json(200, { ok: true });
+      return;
+    }
+    res.statusCode = 404;
+    res.end("not found");
+  });
+  let core: DaemonCore | null = null;
+  try {
+    await mkdir(path.join(dataDir, "agent-insecure"), { recursive: true });
+    await writeFile(path.join(dataDir, "agent-insecure", "MEMORY.md"), "insecure url source\n");
+    core = new DaemonCore({
+      serverUrl: transferServer.baseUrl,
+      apiKey: "sk_machine_test",
+      dataDir,
+      slockHome: dataDir,
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.emitOpen();
+    socket.emitServerMessage({
+      type: "machine:migration_transport:lease",
+      agentId: "agent-insecure",
+      migrationId,
+      migrationRef: "mig_INSECUREURLAAAAAAAAAAA",
+      migrationGeneration: `agent_migration:${migrationId}:7`,
+      sessionId: "session-insecure-url",
+      provider: "object_store",
+      leaseSource: "server",
+      role: "source",
+      transferKind: "upload",
+      bearerToken: "source-token",
+      expiresAt: "2999-07-09T13:00:00.000Z",
+      maxBytes: 104857600,
+      controlUrl: base,
+      leaseId,
+      transportGeneration,
+      sourceMachineId: "source-machine-insecure",
+      targetMachineId: "target-machine-insecure",
+      expectedMigrationRevision: 7,
+    });
+    await waitFor(() => transportLost.length > 0, "the source reports the run lost");
+    assert.match(JSON.stringify(transportLost[0]), /MIGRATION_CHUNK_URL_INSECURE:http/);
+    assert.doesNotMatch(JSON.stringify(transportLost[0]), /secret/, "the signed URL is not echoed");
+    assert.equal(requested.some((request) => request.includes("/receipt") || request.includes("/control")), false, "nothing was uploaded or registered");
   } finally {
     if (core) await core.stop();
     await transferServer.close();
@@ -5753,7 +6074,7 @@ test("detectRuntimes treats driver probe unavailable as authoritative", async ()
     assert.equal(detection.ids.includes("opencode"), false);
     assert.match(detection.versions.opencode ?? "", /requires >= 1\.14\.30/);
     const span = traceRows(sink, traceId).find((candidate) => candidate.name === "daemon.runtime.detect");
-    assert.equal(span?.attrs?.known_runtime_count, 13);
+    assert.equal(span?.attrs?.known_runtime_count, 16);
     assert.equal(span?.attrs?.detected_runtime_count, detection.ids.length);
     const opencodeEvent = eventsForSpan(sink, traceId, "daemon.runtime.detect")
       .find((event) => event.attrs?.runtime === "opencode");
@@ -5800,6 +6121,58 @@ test("detectRuntimesAsync (the detection child's round) reports OpenCode from OA
   } finally {
     if (oldPath === undefined) delete process.env.PATH;
     else process.env.PATH = oldPath;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("detectRuntimesAsync reports Claude from OAR's installation: only a claude that reports Claude Code is detected (#oar-raft:#83)", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "slock-runtime-detect-claude-"));
+  const binDir = path.join(tmp, "bin");
+  const oldPath = process.env.PATH;
+  const oldHome = process.env.HOME;
+  const oldPin = process.env.OAR_CLAUDE_BIN;
+  try {
+    await mkdir(binDir, { recursive: true });
+    const claudeBin = path.join(binDir, "claude");
+    process.env.PATH = `${binDir}${path.delimiter}${oldPath ?? ""}`;
+    // No ~/.local/bin/claude of the host's own behind the fake.
+    process.env.HOME = tmp;
+    delete process.env.OAR_CLAUDE_BIN;
+
+    await writeFile(claudeBin, "#!/bin/sh\necho '2.1.300 (Claude Code)'\n", "utf8");
+    await chmod(claudeBin, 0o755);
+    const detected = await detectRuntimesAsync();
+    assert.equal(detected.ids.includes("claude"), true);
+    assert.equal(detected.versions.claude, "2.1.300 (Claude Code)");
+
+    // A `claude` that is Node (the URL handler's symlink in #oar-raft:#83).
+    await writeFile(claudeBin, "#!/bin/sh\necho 'v22.18.0'\n", "utf8");
+    const node = await detectRuntimesAsync();
+    assert.equal(node.ids.includes("claude"), false);
+    assert.equal(node.unavailableReasons?.claude, "probe_failed");
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    if (oldPin !== undefined) process.env.OAR_CLAUDE_BIN = oldPin;
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("detectRuntimesAsync reports Bottega from OAR's installation: its bundled @botiverse/bottega with no `bottega` on PATH", async () => {
+  const tmp = await mkdtemp(path.join(os.tmpdir(), "slock-runtime-detect-bottega-"));
+  const old = { path: process.env.PATH, bin: process.env.OAR_BOTTEGA_BIN };
+  try {
+    process.env.PATH = tmp;
+    delete process.env.OAR_BOTTEGA_BIN;
+    const detection = await detectRuntimesAsync();
+    assert.equal(detection.ids.includes("bottega"), true, "installed through OAR's bundled copy");
+    assert.equal(detection.versions.bottega, undefined, "OAR's bundled installation carries no version");
+    assert.equal(detection.unavailableReasons?.bottega, undefined);
+  } finally {
+    if (old.path === undefined) delete process.env.PATH; else process.env.PATH = old.path;
+    if (old.bin !== undefined) process.env.OAR_BOTTEGA_BIN = old.bin;
     await rm(tmp, { recursive: true, force: true });
   }
 });
@@ -7482,7 +7855,7 @@ test("DaemonCore ready reports migration transport as not provisioned when no tr
       provisioned: false,
       endpoint: null,
       leaseSource: null,
-      capabilities: [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY],
+      capabilities: [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY, AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY, AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY, AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY],
       // No live transfer run in a fresh process: the server may re-provision.
       activeLeases: [],
       observedAt: ready.migrationTransport?.observedAt,
@@ -7704,7 +8077,7 @@ test("DaemonCore applies object-store migration transfer lease and re-emits prov
     const serverReady = readyMessages().find((msg) => msg.migrationTransport?.leaseSource === "server");
     assert.equal(serverReady?.migrationTransport?.provisioned, true);
     assert.equal(serverReady?.migrationTransport?.endpoint, null);
-    assert.deepEqual(serverReady?.migrationTransport?.capabilities, [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY]);
+    assert.deepEqual(serverReady?.migrationTransport?.capabilities, [AGENT_MIGRATION_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY, AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY, AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY, AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY, AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY, AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY, AGENT_MIGRATION_SOURCE_DRAIN_CAPABILITY, AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY, AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY, AGENT_MIGRATION_AGENT_RETRY_CAPABILITY, AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY]);
     assert.equal(serverReady?.migrationTransport?.provider, "object_store");
     assert.equal(serverReady?.migrationTransport?.role, "source");
     assert.equal(serverReady?.migrationTransport?.transferKind, "upload");
@@ -13107,8 +13480,8 @@ test("task #17: runtime auth status is reported only to a server that advertises
     await flush();
     assert.deepEqual(host.calls, [], "a server that does not read it gets no report and no status query runs");
     const ready = socket.sent.find((message): message is Extract<MachineToServerMessage, { type: "ready" }> => (message as { type?: string }).type === "ready");
-    assert.deepEqual(runtimeAuthRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode"], "the server may send Kimi, Qoder, Antigravity, Pi, Grok and OpenCode sign-ins and Qwen provider connects here");
-    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode"], "and Antigravity (OAR 0.98), Pi, Grok (OAR 0.99) and OpenCode (OAR 0.100) sign-outs");
+    assert.deepEqual(runtimeAuthRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "muse"], "the server may send Kimi, Qoder, Antigravity, Pi, Grok, OpenCode and Muse Code sign-ins and Qwen provider connects here");
+    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer(ready?.capabilities ?? []), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode", "muse"], "and Antigravity (OAR 0.98), Pi, Grok (OAR 0.99), OpenCode (OAR 0.100) and Muse Code (OAR 0.147) sign-outs");
 
     socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_RUNTIME_AUTH_V1] } as ServerToMachineMessage);
     await waitFor(() => host.calls.length > 0, "a report once the server says it reads one");
@@ -13315,7 +13688,7 @@ test("#oar-raft:#66: ready re-emits runtimeCapabilities['kimi-sdk'].oar when pin
   const pin = {
     target: "linux-x64" as const,
     version: "2.7.2-botiverse.1",
-    url: "https://example.invalid/kimi.zip",
+    urls: ["https://example.invalid/kimi.zip"],
     zipSize: 1,
     zipSha256: "0".repeat(64),
     binaryName: "kimi" as const,
@@ -14144,6 +14517,8 @@ async function withMigrationSourceAgent(
   fn: (ctx: {
     core: DaemonCore;
     socket: FakeWebSocket;
+    /** Every socket the daemon opened, in order (a reconnect adds one). */
+    sockets: FakeWebSocket[];
     driver: FakeDriver;
     child: FakeChildProcess;
     manager: () => AgentProcessManager;
@@ -14168,6 +14543,8 @@ async function withMigrationSourceAgent(
     serverCapabilities?: string[];
     /** source-progress answers this status, or drops the connection (default: 200). */
     sourceProgress?: number | "drop";
+    /** Answers more routes (the two-pass move's); true when it answered. */
+    extraRoutes?: (req: http.IncomingMessage, body: string, res: http.ServerResponse, baseUrl: string) => boolean;
   } = {},
 ): Promise<void> {
   const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-source-drain-test-"));
@@ -14181,14 +14558,18 @@ async function withMigrationSourceAgent(
   const cancelAcks: Array<Record<string, unknown>> = [];
   const progressReports: Array<Record<string, unknown>> = [];
   const transportLost: Array<Record<string, unknown>> = [];
+  let serverBaseUrl = "";
   const transferServer = await withHttpServer(async (req, res) => {
+    let requestBody = "";
     await readRequestBody(req).then((body) => {
+      requestBody = body.toString("utf8");
       if (req.url === `${base}/transport-lost`) transportLost.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
       if (req.url === `${base}/cancel-ack`) cancelAcks.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
       if (req.url === `${base}/resumable/source-progress`) progressReports.push(JSON.parse(body.toString("utf8")) as Record<string, unknown>);
     });
     if (req.url?.startsWith(`${base}/resumable/`)) steps.push(req.url.slice(`${base}/resumable/`.length));
     res.setHeader("Content-Type", "application/json");
+    if (options.extraRoutes?.(req, requestBody, res, serverBaseUrl)) return;
     if (req.url === `${base}/resumable/source-progress` && options.sourceProgress !== undefined) {
       if (options.sourceProgress === "drop") {
         req.socket.destroy();
@@ -14207,6 +14588,7 @@ async function withMigrationSourceAgent(
     res.statusCode = 409;
     res.end(JSON.stringify({ code: "migration_test_stop", error: "test stops here" }));
   });
+  serverBaseUrl = transferServer.baseUrl;
   const { sink, tracer } = makeDeterministicTracer();
   let manager: AgentProcessManager | null = null;
   const driver = new FakeDriver({ supportsStdinNotification: true });
@@ -14220,6 +14602,7 @@ async function withMigrationSourceAgent(
     tracer,
     runtimeDetector: () => ({ ids: [], versions: {} }),
     connectionOptions: {
+      minReconnectDelayMs: 1,
       wsFactory: () => {
         const socket = new FakeWebSocket();
         sockets.push(socket);
@@ -14261,6 +14644,7 @@ async function withMigrationSourceAgent(
     await fn({
       core,
       socket,
+      sockets,
       driver,
       child,
       manager: () => manager!,
@@ -14382,6 +14766,59 @@ test("migration source: a workspace over the uncompressed cap fails as too large
   });
 });
 
+test("migration source: a target without room for the workspace plus headroom fails the move before the agent is stopped (#wg-agent-migration:#30)", async () => {
+  const gib = 1024 ** 3;
+  await withMigrationSourceAgent(async (ctx) => {
+    // Sparse: 2 GiB by lstat. The target has 6 GiB free of 50: under 2 + the 5 GiB headroom.
+    await mkdir(ctx.workspacePath, { recursive: true });
+    const file = await open(path.join(ctx.workspacePath, "data.bin"), "w");
+    await file.truncate(2 * gib);
+    await file.close();
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, targetDisk: { availableBytes: 6 * gib, totalBytes: 50 * gib } });
+    await waitFor(() => ctx.transportLost.length > 0, "the target-disk failure");
+    assert.equal(ctx.transportLost[0]!.code, "MIGRATION_TARGET_DISK_FULL");
+    const message = String(ctx.transportLost[0]!.message);
+    assert.match(message, /^MIGRATION_TARGET_DISK_FULL:availableBytes=6442450944:requiredBytes=(\d+):workspaceBytes=(\d+):totalBytes=53687091200$/);
+    const [, required, workspace] = /requiredBytes=(\d+):workspaceBytes=(\d+)/.exec(message)!;
+    assert.equal(Number(required), Number(workspace) + 5 * gib);
+    assert.ok(Number(workspace) >= 2 * gib);
+    assert.deepEqual(ctx.steps, [], "not stopped, not quiesced, nothing packed");
+    assert.equal(ctx.driver.spawnCalls.length, 1);
+    const [sizeCheck] = ctx.traceEvents("daemon.migration_transport.size_check");
+    assert.equal(sizeCheck?.outcome, "target_disk_full");
+  });
+});
+
+test("migration source: a target with room, or a lease with no disk report, goes on to the stop", async () => {
+  const gib = 1024 ** 3;
+  for (const targetDisk of [{ availableBytes: 40 * gib, totalBytes: 50 * gib }, undefined]) {
+    await withMigrationSourceAgent(async (ctx) => {
+      ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+      await flush();
+      ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, ...(targetDisk ? { targetDisk } : {}) });
+      await waitFor(() => ctx.steps.includes("source-quiesced"), "the quiesce");
+      assert.ok(!ctx.transportLost.some((report) => report.code === "MIGRATION_TARGET_DISK_FULL"));
+      assert.notEqual(ctx.traceEvents("daemon.migration_transport.size_check")[0]?.outcome, "target_disk_full");
+    });
+  }
+});
+
+// Archer's review of #17497: a re-provisioned lease reaches a source whose agent
+// already stopped; the target's report may be lower by the old generation's
+// chunks. The move fit when it started, so it goes ahead. RED proof: drop the
+// running gate in checkMigrationWorkspaceMayFit and this fails with TARGET_DISK_FULL.
+test("migration source: a lease with a low targetDisk for an agent that is not running goes ahead (re-provisioned after the stop)", async () => {
+  const gib = 1024 ** 3;
+  await withMigrationSourceAgent(async (ctx) => {
+    ctx.socket.emitServerMessage({ type: "agent:stop", agentId: "agent-source-drain" });
+    await waitFor(() => ctx.steps.includes("kill"), "the owner's stop");
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, targetDisk: { availableBytes: gib, totalBytes: 50 * gib } });
+    await waitFor(() => ctx.steps.includes("source-quiesced"), "the quiesce");
+    assert.ok(!ctx.transportLost.some((report) => report.code === "MIGRATION_TARGET_DISK_FULL"));
+    assert.equal(ctx.traceEvents("daemon.migration_transport.size_check")[0]?.outcome, "fits");
+  });
+});
+
 test("migration source: an agent that never gets quiet is stopped at the deadline", async () => {
   await withMigrationSourceAgent(async (ctx) => {
     ctx.sendLease({ sourceDrainUntil: new Date(Date.now() + 300).toISOString() });
@@ -14421,21 +14858,899 @@ test("migration source: at the stop the agent's Workers end parent_moved, bounde
         ctx.steps.push("workers:ended");
         return { count: 2, timedOut: false, waitedMs: 100 };
       },
+      // After the ends, before the quiesce: what they handed back goes into the workspace (workerMovedHandBack.ts).
+      packHandBackForMove: (agentId: string) => { ctx.steps.push(`workers:packed:${agentId}`); return { handBack: 3, items: 1, notes: 0 }; },
     };
     try {
       ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
       await flush();
       ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
       await waitFor(() => ctx.steps.includes("source-quiesced"), "the quiesce");
-      assert.deepEqual(ctx.steps.slice(0, 5), ["workers:moving", "kill", "workers:ending", "workers:ended", "source-quiesced"], "marked moving before the stop; ended after it, before the quiesce");
+      assert.deepEqual(ctx.steps.slice(0, 6), ["workers:moving", "kill", "workers:ending", "workers:ended", "workers:packed:agent-source-drain", "source-quiesced"], "marked moving before the stop; ended after it, packed, before the quiesce");
       assert.deepEqual(calls, [{ call: "moving:agent-source-drain", maxMs: MIGRATION_SOURCE_WORKERS_END_MAX_MS }], "not cancelled: the stop went through");
       assert.equal(MIGRATION_SOURCE_WORKERS_END_MAX_MS, 20_000);
       const [ended] = ctx.traceEvents("daemon.migration_transport.source_workers_ended");
-      assert.deepEqual({ count: ended?.count, timed_out: ended?.timed_out, waited_ms: ended?.waited_ms, stage: ended?.stage }, { count: 2, timed_out: false, waited_ms: 100, stage: "source_workers_ended" });
+      assert.deepEqual({ count: ended?.count, timed_out: ended?.timed_out, waited_ms: ended?.waited_ms, stage: ended?.stage, packed: ended?.hand_back_packed_count, items: ended?.items_packed_count, notes: ended?.notes_packed_count, status: ended?.status }, { count: 2, timed_out: false, waited_ms: 100, stage: "source_workers_ended", packed: 3, items: 1, notes: 0, status: "ok" });
     } finally {
       (ctx.core as unknown as { workerHost: unknown }).workerHost = real;
     }
   });
+});
+
+// What AndyLok counts (#raft-airwing-1:#23): an end past the 20 s bound is one event with `timed_out: true`
+// and status `error`, through the daemon's attribute contract (DAEMON_CORE_TRACE_ATTR_CONTRACTS), with the
+// migration_ref that joins it to the move.
+test("migration source: Workers whose end ran past the bound: source_workers_ended says timed_out, status error, countable by migration_ref", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    const real = (ctx.core as unknown as { workerHost: unknown }).workerHost;
+    (ctx.core as unknown as { workerHost: unknown }).workerHost = {
+      parentMoving: () => {},
+      parentMoveCancelled: () => {},
+      endWorkersForMove: async () => ({ count: 1, timedOut: true, waitedMs: 20_500 }),
+      packHandBackForMove: () => ({ handBack: 0, items: 0, notes: 0 }),
+    };
+    try {
+      ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+      await flush();
+      ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+      await waitFor(() => ctx.steps.includes("source-quiesced"), "the quiesce: the move goes ahead");
+      const events = ctx.traceEvents("daemon.migration_transport.source_workers_ended");
+      assert.equal(events.length, 1);
+      const [ended] = events;
+      assert.equal(ended?.timed_out, true);
+      assert.equal(ended?.status, "error");
+      assert.equal(ended?.waited_ms, 20_500);
+      assert.equal(typeof ended?.migration_ref, "string");
+      // The daemon's scope adds which Computer and server sent it (no agent id: join on migration_ref).
+      assert.ok(["machine_id", "server_id", "daemon_version"].every((key) => key in (ended ?? {})), Object.keys(ended ?? {}).join(","));
+      assert.ok(DAEMON_CORE_TRACE_ATTR_CONTRACTS["daemon.migration_transport.source_workers_ended"].spanAttrs.includes("timed_out"));
+    } finally {
+      (ctx.core as unknown as { workerHost: unknown }).workerHost = real;
+    }
+  });
+});
+
+// #wg-agent-migration:#44 (mig_gjRanQwjpZpz4-64-BEJXA, the trace): an agent that cannot run (its quota used up,
+// its deliveries held) is not waited for. Its move's stop ended the delivery hold and stated it `released`; the
+// Server sent the held message again, the stopping agent refused it (`no_process`), the Server started it here
+// again, and the quiesce failed (MIGRATION_SOURCE_QUIESCE_FAILED). Its running Worker ended only at that stop.
+// Now the release waits for the end of the run, and a delivery while it is stopped is not taken.
+// RED proof: drop the migrationSourceMoving check in routeAgentManagerFrame (the release is sent during the
+// stop) or in agent:deliver (the delivery reaches the stopped host and is refused no_process).
+async function recordQuotaUsedUp(ctx: { manager: () => AgentProcessManager; child: FakeChildProcess }): Promise<void> {
+  ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+  await flush();
+  const manager = ctx.manager() as any;
+  const ap = manager.agents.get("agent-source-drain");
+  // A delivery written that no turn took: only the used-up quota lets the drain pass it (not_runnable).
+  ap.deliveryConsumption.recordWrite("delivery-1", "stdin_idle_delivery", Date.now());
+  manager.lifecycleRecords.providerLimitLedger.record(
+    providerLimitCredentialKey("agent-source-drain", ap.config),
+    { attempts: 1, reason: "quota", untilMs: Date.now() + 6 * 60 * 60_000, providerLimitKind: "quota_exhausted", recordedAtMs: Date.now() },
+    { host: "legacy" },
+  );
+}
+
+/** Wraps the real Worker host's move steps: `atEnd` runs as the Worker's end does; the unread items are counted at the pack. */
+function hookWorkerMove(ctx: { core: DaemonCore }, atEnd: (agentId: string) => Promise<void>): { unreadAtPack: () => number; restore: () => void } {
+  const workers = (ctx.core as unknown as { workerHost: any }).workerHost;
+  assert.ok(workers, "the daemon has a Worker host");
+  const realEnd = workers.endWorkersForMove;
+  const realPack = workers.packHandBackForMove;
+  let unreadAtPack = -1;
+  workers.endWorkersForMove = async (agentId: string) => {
+    const ended = await realEnd.call(workers, agentId);
+    await atEnd(agentId);
+    return { ...ended, count: 1 };
+  };
+  workers.packHandBackForMove = (agentId: string) => {
+    unreadAtPack = workers.parentInbox.unreadItems(agentId).length;
+    return realPack.call(workers, agentId);
+  };
+  return {
+    unreadAtPack: () => unreadAtPack,
+    restore: () => { workers.endWorkersForMove = realEnd; workers.packHandBackForMove = realPack; },
+  };
+}
+
+const holdFrames = (ctx: { socket: FakeWebSocket }, state: "held" | "released") => ctx.socket.sent.filter((frame: any) => frame.type === "agent:delivery:hold" && frame.state === state && frame.agentId === "agent-source-drain");
+
+test("migration source: a quota-held agent's move stop states no hold release and takes no delivery; it is not started again here, its Worker's end item is packed, the quiesce goes through", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    await recordQuotaUsedUp(ctx);
+    // The used-up quota's delivery backoff, as a quota error sets it: the legacy host states the hold from it.
+    const manager = ctx.manager() as any;
+    const ap = manager.agents.get("agent-source-drain");
+    ap.runtimeErrorDeliveryBackoff = { kind: "backing_off", attempts: 1, untilMs: Date.now() + 6 * 60 * 60_000, timer: null, reason: "quota" };
+    manager.syncCustodyHold("agent-source-drain");
+    await waitFor(() => holdFrames(ctx, "held").length > 0, "the hold stated");
+    let releasesDuringStop = -1;
+    const hook = hookWorkerMove(ctx, async (agentId) => {
+      // The Worker's parent_moved end item, through the Worker host's own path (onParentItem).
+      const workers = (ctx.core as unknown as { workerHost: any }).workerHost;
+      workers.parentInbox.addItem(agentId, { target: "worker:w1", worker: "w1", object: "#eng:#7", head: "w1 (#eng:#7) ended: its parent moved", summary: "ended" });
+      workers.deps.onParentItem?.(agentId);
+      // The Server's re-send of the held message (cause hold_released, in the trace), while the agent is stopped.
+      ctx.deliver(91, "held message sent again");
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      releasesDuringStop = holdFrames(ctx, "released").length;
+    });
+    try {
+      ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+      await waitFor(() => ctx.transportLost.length === 1, "the run's end (the fake Server stops it after the quiesce)");
+      assert.equal(ctx.sourceDrainEvents()[0]?.outcome, "not_runnable");
+      assert.equal(ctx.sourceDrainEvents()[0]?.not_runnable_reason, "quota_exhausted");
+      assert.equal(releasesDuringStop, 0, "no release stated during the move's stop");
+      assert.ok(ctx.steps.includes("source-quiesced"), `quiesced: ${ctx.steps.join(",")}`);
+      assert.notEqual(ctx.transportLost[0]?.detailCode, "MIGRATION_SOURCE_QUIESCE_FAILED");
+      assert.equal(ctx.driver.children.length, 1, "never started again here");
+      const answers = ctx.socket.sent.filter((frame: any) => ["agent:deliver:ack", "agent:delivery:rejected"].includes(frame.type) && (frame.seq === 91 || frame.messageId === "msg-91"));
+      assert.deepEqual(answers, [], "the re-sent message is neither taken nor refused: the Server keeps it for where the agent runs next");
+      assert.equal(hook.unreadAtPack(), 1, "the Worker's end item was in the record at the pack");
+      const workers = (ctx.core as unknown as { workerHost: any }).workerHost;
+      assert.equal(workers.parentInbox.unreadItems("agent-source-drain").length, 0, "packed: it moves with the workspace, nothing of it is handed over here");
+      // The run failed (the fake Server's 409 after the quiesce): the agent stays here, so its release is stated now.
+      assert.equal(holdFrames(ctx, "released").length, 1, "stated once, at the end of a run that did not move it");
+      assert.deepEqual(ctx.traceEvents("daemon.agent.delivery_hold.release_deferred").map((event) => event.outcome), ["deferred", "sent_stayed"]);
+    } finally {
+      hook.restore();
+    }
+  }, { serverCapabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+});
+
+// Miles/Archer (#wg-agent-migration:#44): any end of the run before the cutover (here a failure after the
+// quiesce) lets the agent go: it stays on this Computer, a delivery reaches its host again and it starts again.
+test("migration source: a run that fails after the stop lets the agent go: a delivery is answered by its host again and the next start runs it here", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    await recordQuotaUsedUp(ctx);
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+    await waitFor(() => ctx.transportLost.length === 1, "the run's failure after the quiesce");
+    assert.ok(ctx.steps.includes("source-quiesced"));
+    assert.equal((ctx.core as unknown as { migrationSourceMoving: Map<string, unknown> }).migrationSourceMoving.size, 0, "let go");
+    ctx.deliver(92, "after the failed move");
+    await waitFor(() => ctx.socket.sent.some((frame: any) => ["agent:deliver:ack", "agent:delivery:rejected"].includes(frame.type) && (frame.seq === 92 || frame.messageId === "msg-92")), "the host's answer to the delivery");
+    ctx.socket.emitServerMessage({ type: "agent:start", agentId: "agent-source-drain", config: makeConfig({ sessionId: "session-1" }), launchId: "launch-after-failed-move" });
+    await waitFor(() => ctx.driver.children.length === 2, "started again here");
+  });
+});
+
+// Review of #44: a run that uploaded does not know the cutover; the release stays kept (and deliveries untaken)
+// until the agent is started here (its move failed later), and two runs of one agent end it only together.
+test("migration source: after the upload the release is kept until the agent starts here; a second run of the agent keeps it until both ended", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    const core = ctx.core as unknown as {
+      migrationSourceMoving: Map<string, unknown>;
+      routeAgentManagerFrame: (frame: unknown, connection: unknown) => void;
+      connection: unknown;
+      beginMigrationSourceRun: (lease: unknown) => void;
+      endMigrationSourceRun: (lease: unknown, uploaded: boolean) => void;
+    };
+    const run = (generation: string) => ({ agentId: "agent-source-drain", migrationId: "migration-source-drain", transportGeneration: generation });
+    const release = { type: "agent:delivery:hold", agentId: "agent-source-drain", launchId: "launch-1", state: "released", reason: "provider_limit", releaseCause: "left" };
+    // Uploaded: kept, the delivery not taken.
+    core.beginMigrationSourceRun(run("g1"));
+    core.routeAgentManagerFrame(release, core.connection);
+    core.endMigrationSourceRun(run("g1"), true);
+    ctx.deliver(93, "after the upload");
+    await flush();
+    assert.equal(holdFrames(ctx, "released").length, 0, "kept after the upload");
+    assert.deepEqual(ctx.socket.sent.filter((frame: any) => frame.type === "agent:deliver:ack" && frame.seq === 93), [], "not taken while the cutover is awaited");
+    // Started here again: it stays here, the release goes out first.
+    ctx.socket.emitServerMessage({ type: "agent:start", agentId: "agent-source-drain", config: makeConfig({ sessionId: "session-1" }), launchId: "launch-after-move-failed" });
+    assert.equal(holdFrames(ctx, "released").length, 1, "sent at the start here");
+    assert.equal(core.migrationSourceMoving.size, 0);
+    // Two runs: the first one's failure does not let the agent go while the second still holds it.
+    core.beginMigrationSourceRun(run("g2"));
+    core.beginMigrationSourceRun(run("g3"));
+    core.routeAgentManagerFrame(release, core.connection);
+    core.endMigrationSourceRun(run("g2"), false);
+    assert.equal(holdFrames(ctx, "released").length, 1, "still kept: g3 holds it");
+    core.endMigrationSourceRun(run("g3"), false);
+    assert.equal(holdFrames(ctx, "released").length, 2, "sent once both ended");
+    assert.deepEqual(ctx.traceEvents("daemon.agent.delivery_hold.release_deferred").map((event) => event.outcome), ["deferred", "sent_started_here", "deferred", "sent_stayed"]);
+    // Not moving: the frame goes out at once, as before.
+    core.routeAgentManagerFrame(release, core.connection);
+    assert.equal(holdFrames(ctx, "released").length, 3);
+    // Uploaded, then a cancel of another move generation: still kept; the cancel of the uploaded move lets it go.
+    const uploaded = run("transport-generation-source-drain");
+    core.beginMigrationSourceRun(uploaded);
+    core.routeAgentManagerFrame(release, core.connection);
+    core.endMigrationSourceRun(uploaded, true);
+    const cancel = (transportGeneration: string) => (ctx.core as unknown as { handleMigrationCancellation: (msg: unknown) => Promise<void> }).handleMigrationCancellation({
+      type: "machine:migration:cancel", agentId: "agent-source-drain", migrationId: "migration-source-drain", migrationRef: "mig_DRAINDRAINDRAINDRAINAA",
+      transportGeneration, cancelGeneration: `cancel-${transportGeneration}`, migrationRevision: 7, sessionId: "session-source-drain",
+      role: "source", disposition: "pre_flip_source_authoritative", stopAgent: false,
+    });
+    // The cancel's own cleanup (its generation checks) is taken as passed here; only the move's key decides.
+    (ctx.core as unknown as { cleanUpCancelledMigration: () => Promise<boolean> }).cleanUpCancelledMigration = async () => true;
+    await cancel("transport-generation-older");
+    assert.equal(holdFrames(ctx, "released").length, 3, "another generation's cancel lets nothing go");
+    await cancel("transport-generation-source-drain");
+    assert.equal(holdFrames(ctx, "released").length, 4, "the uploaded move's cancel lets it go");
+    assert.equal(core.migrationSourceMoving.size, 0);
+  }, { serverCapabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+});
+
+// The move's stop itself failed (parentMoveCancelled): released at once; what its Workers left meanwhile is
+// flushed once to the agent, which still runs here.
+test("migration source: a stop that fails ends the move's hold at once and flushes the Workers' items once", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+    await flush();
+    const core = ctx.core as unknown as { agentHosts: { stopAgent: (...args: unknown[]) => Promise<void> }; workerHandBack: { flush: (agentId: string) => void }; migrationSourceMoving: Map<string, unknown> };
+    const realStop = core.agentHosts.stopAgent;
+    const flushes: string[] = [];
+    const realFlush = core.workerHandBack.flush;
+    core.workerHandBack.flush = (agentId: string) => { flushes.push(agentId); realFlush.call(core.workerHandBack, agentId); };
+    let heldDuringStop = false;
+    core.agentHosts.stopAgent = async () => {
+      heldDuringStop = core.migrationSourceMoving.has("agent-source-drain");
+      throw new Error("stop failed");
+    };
+    try {
+      ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+      await waitFor(() => ctx.transportLost.length === 1, "the failed stop ends the run");
+      assert.equal(heldDuringStop, true, "held from the move's stop on");
+      assert.equal(core.migrationSourceMoving.has("agent-source-drain"), false, "let go");
+      assert.deepEqual(flushes, ["agent-source-drain"], "one flush at the release");
+      assert.ok(!ctx.steps.includes("source-quiesced"));
+    } finally {
+      core.agentHosts.stopAgent = realStop;
+      core.workerHandBack.flush = realFlush;
+    }
+  });
+});
+
+// A migrated agent's reminders kept firing on the source after the move (each fire request went unanswered, so
+// it retried and reconciled for hours). They are dropped at the move's stop, the Server's pushes during the move
+// are ignored, and a move that ends with the agent still here asks for them again; one that moved does not.
+// RED proof: drop onAgentMovingAway in stopMovingAgent (no `dropped`, the push during the move arms it again).
+test("migration source: the agent's reminders are dropped at the move's stop and asked for again only if it stays", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    const agentId = "agent-source-drain";
+    const reminder = {
+      reminderId: "55555555-5555-4555-8555-555555555555",
+      ownerAgentId: agentId,
+      msgId: null,
+      title: "check the deploy",
+      fireAt: "2999-01-01T00:00:00.000Z",
+      version: 3,
+      recurrence: null,
+    };
+    const frames = (type: string) => ctx.socket.sent.filter((frame: any) => frame.type === type && frame.agentId === agentId);
+    ctx.socket.emitServerMessage({ type: "reminder.snapshot", agentId, reminders: [reminder] });
+    assert.equal(frames("reminder.armed").length, 1, "armed here before the move");
+
+    // The move: stopped once quiet, then the run fails after the quiesce (the agent stays here).
+    ctx.child.stdout.emit("data", Buffer.from("turn_end\n"));
+    const requestsBefore = frames("reminder.snapshot.request").length;
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL });
+    await waitFor(() => ctx.transportLost.length === 1, "the run's end");
+    const departed = () => ctx.traceEvents("daemon.app_source.owner_departed").map((event) => event.outcome);
+    assert.deepEqual(departed(), ["dropped", "stayed"]);
+    assert.equal(ctx.traceEvents("daemon.app_source.owner_departed")[0]?.schedules_dropped, 1);
+    assert.equal(frames("reminder.snapshot.request").length, requestsBefore + 1, "it stays: its reminders are asked for again");
+    ctx.socket.emitServerMessage({ type: "reminder.snapshot", agentId, reminders: [reminder] });
+    assert.equal(frames("reminder.armed").length, 2, "armed here again");
+
+    // A move that uploads and is not cancelled or started here: the cutover wait runs out.
+    const core = ctx.core as unknown as {
+      beginMigrationSourceRun: (lease: unknown) => void;
+      stopMovingAgent: (lease: unknown) => Promise<void>;
+      endMigrationSourceRun: (lease: unknown, uploaded: boolean) => void;
+      endMigrationSourceMoving: (agentId: string, outcome: string) => void;
+    };
+    const lease = { agentId, migrationId: "migration-source-drain", transportGeneration: "g-moved" };
+    await core.stopMovingAgent(lease);
+    assert.deepEqual(departed(), ["dropped", "stayed", "dropped"]);
+    // The Server still names this Computer until the cutover: its re-push is ignored.
+    ctx.socket.emitServerMessage({ type: "reminder.snapshot", agentId, reminders: [reminder] });
+    ctx.socket.emitServerMessage({ type: "reminder.upsert", agentId, reminder: { ...reminder, version: 4 } });
+    assert.equal(frames("reminder.armed").length, 2, "not armed again during the move");
+    assert.equal(
+      ctx.traceEvents("daemon.app_source.receive").filter((event) => event.outcome === "owner_moving_away").length,
+      2,
+    );
+    core.endMigrationSourceRun(lease, true);
+    const requestsAtCutover = frames("reminder.snapshot.request").length;
+    core.endMigrationSourceMoving(agentId, "cutover_wait_over");
+    assert.deepEqual(departed(), ["dropped", "stayed", "dropped", "move_ended"]);
+    assert.equal(frames("reminder.snapshot.request").length, requestsAtCutover, "moved: nothing asked for it here");
+  });
+});
+
+// Tenny (#wg-agent-migration:#44): the kept release is let go while the connection is down. The frame went
+// nowhere, but the hosts had stated it already (their re-send after a ready was kept by the move), so nothing
+// stated it again and the Server kept the agent's hold until its next delivery. Now core keeps it, as the hosts
+// keep theirs (`unsentReleases`), and states it once after the next ready.
+// RED proof: drop restateMigrationSourceReleases (nothing reaches sockets[1]).
+test("migration source: a release let go while disconnected is sent once after the next ready; one sent on a live connection goes at once", async () => {
+  await withMigrationSourceAgent(async (ctx) => {
+    const core = ctx.core as unknown as {
+      routeAgentManagerFrame: (frame: unknown, connection: unknown) => void;
+      connection: unknown;
+      beginMigrationSourceRun: (lease: unknown) => void;
+      endMigrationSourceRun: (lease: unknown, uploaded: boolean) => void;
+      migrationSourceUnsentReleases: Map<string, unknown>;
+    };
+    const run = (generation: string) => ({ agentId: "agent-source-drain", migrationId: "migration-source-drain", transportGeneration: generation });
+    const release = { type: "agent:delivery:hold", agentId: "agent-source-drain", launchId: "launch-1", state: "released", reason: "provider_limit", releaseCause: "left" };
+    const releasesOn = (socket: FakeWebSocket) => socket.sent.filter((frame: any) => frame.type === "agent:delivery:hold" && frame.state === "released" && frame.agentId === "agent-source-drain");
+    const reconnect = async (): Promise<FakeWebSocket> => {
+      const before = ctx.sockets.length;
+      ctx.sockets[before - 1]!.terminate();
+      await waitFor(() => ctx.sockets.length === before + 1, "the replacement socket");
+      return ctx.sockets[before]!;
+    };
+    const open = async (socket: FakeWebSocket) => {
+      socket.emitOpen({ machineContext: false });
+      await waitFor(() => socket.sent.some((frame: any) => frame.type === "ready"), "ready on the new connection");
+      socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+      await flush();
+    };
+    const readies = (socket: FakeWebSocket) => socket.sent.filter((frame: any) => frame.type === "ready").length;
+    const rescan = async (socket: FakeWebSocket) => {
+      const before = readies(socket);
+      socket.emitServerMessage({ type: "machine:runtimes:rescan" });
+      await waitFor(() => readies(socket) > before, "the rescan's ready");
+      await flush();
+    };
+    const letGo = (generation: string) => {
+      core.beginMigrationSourceRun(run(generation));
+      core.routeAgentManagerFrame(release, core.connection);
+      core.endMigrationSourceRun(run(generation), false);
+    };
+    const sentAfterReady = () => ctx.traceEvents("daemon.agent.delivery_hold.release_deferred").filter((event) => event.outcome === "sent_after_ready").length;
+
+    // Connected at the let-go: sent at once, as before; a later ready on the same connection sends it no more.
+    letGo("g1");
+    assert.equal(releasesOn(ctx.socket).length, 1, "sent at once on the live connection");
+    await rescan(ctx.socket);
+    assert.equal(releasesOn(ctx.socket).length, 1, "not again on the connection it went out on");
+
+    // Sent into a socket that then died, no ready between: stated again once on the next connection.
+    letGo("g2");
+    assert.equal(releasesOn(ctx.socket).length, 2);
+    const s1 = await reconnect();
+    await open(s1);
+    assert.equal(releasesOn(s1).length, 1, "stated again after the reconnect");
+
+    // Disconnected at the let-go (Tenny's case): nothing is sent; not before the Server reads holds, then once.
+    core.beginMigrationSourceRun(run("g3"));
+    core.routeAgentManagerFrame(release, core.connection);
+    const s2 = await reconnect();
+    core.endMigrationSourceRun(run("g3"), false);
+    assert.equal(core.migrationSourceUnsentReleases.size, 1, "kept for the next ready");
+    s2.emitOpen({ machineContext: false });
+    await waitFor(() => readies(s2) === 1, "ready on the new connection");
+    assert.equal(releasesOn(s2).length, 0, "not before the Server reads holds");
+    s2.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+    await flush();
+    assert.equal(releasesOn(s2).length, 1, "stated once after the reconnect");
+    await rescan(s2);
+    const s3 = await reconnect();
+    await open(s3);
+    assert.equal(releasesOn(s2).length, 1, "once");
+    assert.equal(releasesOn(s3).length, 0, "not again after the next reconnect");
+    assert.equal(sentAfterReady(), 2, "g2's and g3's");
+
+    // Let go on a connection that does not read holds yet: sent after the context that turns them on.
+    const s4 = await reconnect();
+    s4.emitOpen({ machineContext: false });
+    await waitFor(() => readies(s4) === 1, "ready on the new connection");
+    letGo("g4");
+    assert.equal(releasesOn(s4).length, 0, "not to a connection that does not read holds");
+    s4.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+    await flush();
+    assert.equal(releasesOn(s4).length, 1, "sent once the Server reads holds");
+
+    // A newer `held` while the agent is moving supersedes the kept release: the move's end sends nothing.
+    core.beginMigrationSourceRun(run("g5"));
+    core.routeAgentManagerFrame(release, core.connection);
+    core.routeAgentManagerFrame({ type: "agent:delivery:hold", agentId: "agent-source-drain", launchId: "launch-1", state: "held", reason: "provider_limit" }, core.connection);
+    core.endMigrationSourceRun(run("g5"), false);
+    assert.equal(releasesOn(s4).length, 1, "the older release does not follow the newer hold");
+    const s5 = await reconnect();
+    await open(s5);
+    assert.equal(releasesOn(s5).length, 0);
+
+    // Moved again before the Server heard it: the new move takes it (none is sent while it is moving) and its end
+    // states it.
+    core.beginMigrationSourceRun(run("g6"));
+    core.routeAgentManagerFrame(release, core.connection);
+    const s6 = await reconnect();
+    core.endMigrationSourceRun(run("g6"), false);
+    core.beginMigrationSourceRun(run("g7"));
+    assert.equal(core.migrationSourceUnsentReleases.size, 0, "taken by the new move");
+    await open(s6);
+    assert.equal(releasesOn(s6).length, 0, "kept while moving again");
+    core.endMigrationSourceRun(run("g7"), false);
+    assert.equal(releasesOn(s6).length, 1, "stated at that move's end");
+  }, { serverCapabilities: [SERVER_CAPABILITY_DELIVERY_HOLD_V1] });
+});
+
+/**
+ * The two-pass move's routes on the fake Server (#wg-agent-migration:#32 PR 3):
+ * pass 1's chunk set, control and upload-complete; GET control answers the
+ * target staged from the `stagedAfter`-th read on; /precopy/end answers
+ * `endDrainUntil()`. Bodies of begin and end are kept.
+ */
+function precopyRoutes(base: string, options: {
+  begin?: { status: number; body: Record<string, unknown> };
+  stagedAfter?: number;
+  endDrainUntil: () => string | null;
+}) {
+  const seen = { begins: [] as Array<Record<string, unknown>>, ends: [] as Array<Record<string, unknown>>, stagedReads: 0, chunkPuts: 0 };
+  const handle = (req: http.IncomingMessage, body: string, res: http.ServerResponse, baseUrl: string): boolean => {
+    const reply = (status: number, payload: unknown) => {
+      res.statusCode = status;
+      res.end(JSON.stringify(payload));
+      return true;
+    };
+    const url = req.url ?? "";
+    if (req.method === "PUT" && url.startsWith("/object/precopy/")) {
+      seen.chunkPuts += 1;
+      res.setHeader("ETag", "\"etag\"");
+      return reply(200, {});
+    }
+    if (!url.startsWith(`${base}/resumable/precopy/`)) return false;
+    const route = url.slice(`${base}/resumable/precopy/`.length);
+    if (req.method === "POST" && route === "begin") {
+      seen.begins.push(JSON.parse(body) as Record<string, unknown>);
+      return reply(options.begin?.status ?? 200, options.begin?.body ?? { ok: true });
+    }
+    if (req.method === "POST" && /^stream-chunks\/\d+$/.test(route)) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/precopy/${route.split("/")[1]}` });
+    }
+    if (req.method === "POST" && /^chunks\/\d+\/receipt$/.test(route)) return reply(200, { ok: true, outcome: "recorded" });
+    if (req.method === "POST" && route === "control") {
+      const { sha256 } = validateAgentMigrationControlManifest((JSON.parse(body) as { control: Parameters<typeof validateAgentMigrationControlManifest>[0] }).control);
+      return reply(200, { ok: true, controlSha256: sha256, missingChunkIndexes: [] });
+    }
+    if (req.method === "POST" && route === "upload-complete") return reply(200, { ok: true, uploadCompletedAt: new Date().toISOString() });
+    if (req.method === "GET" && route === "control?role=source") {
+      seen.stagedReads += 1;
+      const staged = seen.stagedReads >= (options.stagedAfter ?? 1);
+      return reply(200, { ok: true, targetStagedAt: staged ? new Date().toISOString() : null, precopyEndedAt: null });
+    }
+    if (req.method === "POST" && route === "end") {
+      seen.ends.push(JSON.parse(body) as Record<string, unknown>);
+      return reply(200, { ok: true, sourceDrainUntil: options.endDrainUntil() });
+    }
+    return false;
+  };
+  return { seen, handle };
+}
+
+// RED proof: without the precopy wiring in uploadResumableMigrationBundle the
+// first step is the kill, not precopy/begin, and the drain waits for FAR_DRAIN_UNTIL.
+test("migration source, two-pass: begin first, pass 1 on its own routes with a manifest, wait for the target, end, then drain to the end's deadline", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, { stagedAfter: 2, endDrainUntil: () => new Date(Date.now() + 300).toISOString() });
+  await withMigrationSourceAgent(async (ctx) => {
+    await writeFile(path.join(ctx.workspacePath, "MEMORY.md"), "memory\n");
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    // The agent's first turn never ends: only the end's short drain deadline lets the stop come.
+    await waitFor(() => ctx.steps.includes("source-quiesced"), "the stop after the end's drain deadline", 15_000);
+    const pass1 = ctx.steps.filter((step) => step.startsWith("precopy/"));
+    assert.equal(ctx.steps[0], "precopy/begin", "begin is the first step on the lease");
+    assert.deepEqual(pass1.filter((step) => !/^precopy\/(stream-chunks|chunks)\//.test(step)), [
+      "precopy/begin",
+      "precopy/control",
+      "precopy/upload-complete",
+      "precopy/control?role=source",
+      "precopy/control?role=source",
+      "precopy/end",
+    ]);
+    assert.ok(routes.seen.chunkPuts >= 1, "pass-1 chunks went to their own URLs");
+    assert.ok(pass1.includes("precopy/stream-chunks/0") && pass1.includes("precopy/chunks/0/receipt"));
+    assert.deepEqual(routes.seen.ends, [{ migrationGeneration: "transport-generation-source-drain", outcome: "staged" }]);
+    assert.ok(ctx.steps.indexOf("precopy/end") < ctx.steps.indexOf("kill"), "pass 1 ends before the stop");
+    const drain = ctx.sourceDrainEvents().at(-1);
+    assert.equal(drain?.outcome, "deadline");
+    assert.ok(Number(drain?.deadline_ms) <= 1_000, `drained to the end's answer, not the lease's (${String(drain?.deadline_ms)} ms)`);
+    const precopyTraces = ctx.traceEvents("daemon.migration_transport.precopy").map((attrs) => attrs.outcome);
+    assert.deepEqual(precopyTraces.filter((outcome) => outcome !== "upload_complete"), ["begun", "uploaded", "staged"]);
+    const generationRoot = agentMigrationGenerationRootPath(path.dirname(ctx.workspacePath), "migration-source-drain", "transport-generation-source-drain");
+    const leftBehind = async () => (await readdir(generationRoot).catch(() => [] as string[]))
+      .filter((name) => name === AGENT_MIGRATION_PRECOPY_MANIFEST_FILE || name === AGENT_MIGRATION_PRECOPY_SOURCE_MARKER_FILE);
+    for (let tries = 0; (await leftBehind()).length > 0; tries += 1) {
+      assert.ok(tries < 100, "the manifest and the restart marker go with the run");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }, { serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1], extraRoutes: routes.handle });
+});
+
+type MigrationControlForTest = Parameters<typeof validateAgentMigrationControlManifest>[0];
+
+/**
+ * Runs a source with a staged pass 1 up to pass 2's control. `afterPass1`
+ * runs when pass 1 ends staged, before the stop: `dataDir` holds the
+ * generation's state (pass 1's manifest).
+ */
+async function runMigrationSourcePass2(options: {
+  phase0Measure?: boolean;
+  afterPass1?: (dataDir: string) => void;
+  check: (run: { control: MigrationControlForTest; pass1ControlSha256: string; traceEvents: (name: string) => Array<Record<string, unknown>> }) => void;
+}): Promise<void> {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  let workspacePath = "";
+  const routes = precopyRoutes(base, {
+    endDrainUntil: () => {
+      // After pass 1 and before the stop: a file the target's pass 1 lacks.
+      writeFileSync(path.join(workspacePath, "new.md"), "new\n");
+      options.afterPass1?.(path.dirname(workspacePath));
+      return new Date(Date.now() + 300).toISOString();
+    },
+  });
+  let pass1ControlSha256 = "";
+  let pass2Control: MigrationControlForTest | null = null;
+  const handle = (req: http.IncomingMessage, body: string, res: http.ServerResponse, baseUrl: string): boolean => {
+    const url = req.url ?? "";
+    const reply = (status: number, payload: unknown) => {
+      res.statusCode = status;
+      res.end(JSON.stringify(payload));
+      return true;
+    };
+    if (req.method === "POST" && url === `${base}/resumable/precopy/control`) {
+      pass1ControlSha256 = validateAgentMigrationControlManifest((JSON.parse(body) as { control: MigrationControlForTest }).control).sha256;
+    }
+    if (routes.handle(req, body, res, baseUrl)) return true;
+    if (req.method === "PUT" && url.startsWith("/object/final/")) {
+      res.setHeader("ETag", "\"etag\"");
+      return reply(200, {});
+    }
+    if (req.method === "POST" && /\/resumable\/stream-chunks\/\d+$/.test(url)) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/final/${url.split("/").at(-1)}` });
+    }
+    if (req.method === "POST" && /\/resumable\/chunks\/\d+\/receipt$/.test(url)) return reply(200, { ok: true, outcome: "recorded" });
+    if (req.method === "POST" && url === `${base}/resumable/control`) {
+      pass2Control = (JSON.parse(body) as { control: MigrationControlForTest }).control;
+      return reply(409, { code: "migration_test_stop", error: "test stops here" });
+    }
+    return false;
+  };
+  let checked = false;
+  await withMigrationSourceAgent(async (ctx) => {
+    workspacePath = ctx.workspacePath;
+    await writeFile(path.join(ctx.workspacePath, "MEMORY.md"), "memory\n");
+    ctx.sendLease({
+      sourceDrainUntil: FAR_DRAIN_UNTIL,
+      precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" },
+      ...(options.phase0Measure ? { targetAcceptsPhase0Measure: true } : {}),
+    });
+    await waitFor(() => pass2Control !== null, "pass 2's control", 15_000);
+    const control = pass2Control!;
+    assert.match(pass1ControlSha256, /^[0-9a-f]{64}$/);
+    validateAgentMigrationControlManifest(control);
+    options.check({ control, pass1ControlSha256, traceEvents: ctx.traceEvents });
+    checked = true;
+  }, {
+    serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1, ...(options.phase0Measure ? [SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1] : [])],
+    extraRoutes: handle,
+  });
+  assert.ok(checked);
+}
+
+/** Pass 2 is a delta naming pass 1's control: new.md sent, the rest kept or resent by stat. */
+function assertMigrationPass2Delta(run: Parameters<Parameters<typeof runMigrationSourcePass2>[0]["check"]>[0]): void {
+  const { control } = run;
+  assert.deepEqual(control.precopy, { controlSha256: run.pass1ControlSha256 }, "pass 2 names the pass-1 control it is a delta of");
+  const [delta] = run.traceEvents("daemon.migration_transport.precopy").filter((attrs) => attrs.outcome === "delta_packed");
+  // PLAN-twopass PR 6: the summary says what pass 2 came to, the same counts as the trace.
+  const sent = Object.entries(delta ?? {}).filter(([key]) => /^sent_.+_count$/.test(key)).reduce((sum, [, count]) => sum + Number(count), 0);
+  assert.deepEqual(control.transferSummary.precopy, {
+    used: true,
+    keptFileCount: Number(delta?.kept_count),
+    keptBytes: Number(delta?.kept_bytes),
+    resentFileCount: sent,
+    resentBytes: Number(delta?.final_file_bytes) - Number(delta?.kept_bytes),
+    deletedCount: 0,
+  });
+  assert.ok(sent >= 1 && Number(control.transferSummary.precopy?.resentBytes) >= "new\n".length, "new.md was sent again");
+  // Every file the workspace holds after the stop (MEMORY.md, new.md, notes.md and what the move itself wrote), hashed.
+  const finalCount = Number(delta?.final_entry_count);
+  assert.ok(finalCount >= 3, String(finalCount));
+  assert.equal(delta?.sent_new_count, 1, "new.md");
+  assert.equal(delta?.deleted_count, 0);
+  // The rest is kept or sent again by the racy-ctime rule (files written just before T0 are suspect).
+  assert.equal(Number(delta?.kept_count) + Number(delta?.sent_suspect_count) + Number(delta?.sent_stat_count), finalCount - 1);
+  assert.ok(Number(delta?.hashed_bytes) > 0);
+}
+
+// PLAN-twopass PR 5a. RED proof: without precopyDelta in uploadResumableMigrationBundle
+// the pass-2 control has no `precopy` and its summary says nothing of pass 1.
+test("migration source, two-pass: pass 2 after a staged pass 1 is a delta that names pass 1's control", async () => {
+  await runMigrationSourcePass2({ check: assertMigrationPass2Delta });
+});
+
+// Archer, #17755 1. RED proof: without dropping phase0Measure when pass 2 is a
+// delta, the stream throws MIGRATION_PRECOPY_PHASE0_EXCLUSIVE after the stop
+// and no pass-2 control is posted.
+test("migration source, two-pass: Phase 0 measuring on and a staged pass 1 still give a pass-2 delta (the measure is dropped)", async () => {
+  await runMigrationSourcePass2({
+    phase0Measure: true,
+    check: (run) => {
+      assertMigrationPass2Delta(run);
+      assert.equal(run.control.transferSummary.changeMeasure, undefined, "no Phase 0 measure beside a delta");
+      assert.equal(run.control.transferSummary.hashMeasure, undefined);
+    },
+  });
+});
+
+// Archer, #17755 4. RED proof: with open() checking only the header and
+// footer, the bad line throws MIGRATION_PRECOPY_MANIFEST_INVALID inside the
+// stream, after the stop, and no pass-2 control is posted.
+test("migration source, two-pass: a bad line in the middle of pass 1's manifest makes pass 2 whole instead of failing it", async () => {
+  await runMigrationSourcePass2({
+    afterPass1: (dataDir) => {
+      const migrations = path.join(dataDir, "migrations");
+      const [manifest] = (readdirSync(migrations, { recursive: true }) as string[])
+        .filter((entry) => entry.endsWith(AGENT_MIGRATION_PRECOPY_MANIFEST_FILE))
+        .map((entry) => path.join(migrations, entry));
+      assert.ok(manifest, "pass 1's manifest");
+      const lines = readFileSync(manifest, "utf8").split("\n");
+      assert.ok(lines.length >= 4, "a header, entries, a footer");
+      lines[1] = lines[1]!.slice(0, 10);
+      writeFileSync(manifest, lines.join("\n"));
+    },
+    check: (run) => {
+      assert.equal(run.control.precopy, undefined, "a whole bundle names no pass-1 control");
+      const outcomes = run.traceEvents("daemon.migration_transport.precopy").map((attrs) => attrs.outcome);
+      assert.ok(outcomes.includes("delta_unavailable"), outcomes.join(","));
+      assert.ok(!outcomes.includes("delta_packed"), outcomes.join(","));
+    },
+  });
+});
+
+// PLAN-twopass PR 5: after pass 2's upload the source answers retransmit
+// rounds by final-manifest index until the Server says the move is over.
+// RED proof: drop serveMigrationPrecopyRetransmits and no round is uploaded.
+test("migration source, two-pass: after a delta pass 2 the source answers both retransmit rounds from its final manifest, then stops; its workspace untouched", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, { endDrainUntil: () => new Date(Date.now() + 300).toISOString() });
+  let workspacePath = "";
+  let finalManifestPath = "";
+  const rounds = new Map<number, { control: AgentMigrationControlManifest }>();
+  let requestReads = 0;
+  const handle = (req: http.IncomingMessage, body: string, res: http.ServerResponse, baseUrl: string): boolean => {
+    const url = req.url ?? "";
+    const reply = (status: number, payload: unknown) => {
+      res.statusCode = status;
+      res.end(JSON.stringify(payload));
+      return true;
+    };
+    if (routes.handle(req, body, res, baseUrl)) return true;
+    if (req.method === "PUT" && url.startsWith("/object/final/")) {
+      res.setHeader("ETag", "\"etag\"");
+      return reply(200, {});
+    }
+    if (req.method === "PUT" && /^\/object\/rt\/\d+\/\d+$/.test(url)) return reply(200, {});
+    if (req.method === "POST" && /\/resumable\/stream-chunks\/\d+$/.test(url)) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/final/${url.split("/").at(-1)}` });
+    }
+    if (req.method === "POST" && /\/resumable\/chunks\/\d+\/receipt$/.test(url)) return reply(200, { ok: true, outcome: "recorded" });
+    if (req.method === "POST" && url === `${base}/resumable/control`) {
+      const { sha256 } = validateAgentMigrationControlManifest((JSON.parse(body) as { control: AgentMigrationControlManifest }).control);
+      return reply(200, { ok: true, controlSha256: sha256 });
+    }
+    if (req.method === "GET" && url.startsWith(`${base}/resumable/chunks?role=source`)) {
+      return reply(200, { complete: true, migrationGeneration: "transport-generation-source-drain", leaseId: "lease-source-drain", chunks: [] });
+    }
+    if (req.method === "POST" && url === `${base}/resumable/upload-complete`) return reply(200, { ok: true });
+    if (req.method === "GET" && url === `${base}/resumable/precopy/retransmit-request`) {
+      requestReads += 1;
+      if (rounds.size >= 2) return reply(410, { code: "migration_transfer_ended", error: "the move failed" });
+      const finalBytes = readFileSync(finalManifestPath);
+      const lines = finalBytes.toString("utf8").trimEnd().split("\n").slice(1, -1).map((line) => (JSON.parse(line) as [string])[0]);
+      return reply(200, {
+        ok: true,
+        open: true,
+        request: {
+          round: rounds.size + 1,
+          finalManifestSha256: createHash("sha256").update(finalBytes).digest("hex"),
+          entries: [lines.indexOf("MEMORY.md")],
+        },
+      });
+    }
+    const roundChunk = url.match(/\/resumable\/precopy\/retransmit\/(\d+)\/stream-chunks\/(\d+)$/);
+    if (req.method === "POST" && roundChunk) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/rt/${roundChunk[1]}/${roundChunk[2]}` });
+    }
+    const roundControl = url.match(/\/resumable\/precopy\/retransmit\/(\d+)\/control$/);
+    if (req.method === "POST" && roundControl) {
+      const posted = JSON.parse(body) as { migrationGeneration: string; leaseId: string; control: AgentMigrationControlManifest };
+      assert.equal(posted.leaseId, "lease-source-drain");
+      rounds.set(Number(roundControl[1]), { control: posted.control });
+      return reply(200, { ok: true, controlSha256: validateAgentMigrationControlManifest(posted.control).sha256 });
+    }
+    return false;
+  };
+  await withMigrationSourceAgent(async (ctx) => {
+    workspacePath = ctx.workspacePath;
+    finalManifestPath = path.join(
+      agentMigrationGenerationRootPath(path.dirname(ctx.workspacePath), "migration-source-drain", "transport-generation-source-drain"),
+      AGENT_MIGRATION_PRECOPY_FINAL_FILE,
+    );
+    await writeFile(path.join(ctx.workspacePath, "MEMORY.md"), "memory\n");
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    await waitFor(() => rounds.size === 2 && requestReads >= 3, "both rounds, then the Server's end", 20_000);
+    const before = await snapshotTree(workspacePath);
+    await waitFor(() => ctx.traceEvents("daemon.migration_transport.precopy").filter((attrs) => attrs.outcome === "retransmit_uploaded").length === 2, "both rounds traced");
+    for (const [round, uploaded] of rounds) {
+      assert.equal(uploaded.control.archive.entryCount, 1, `round ${round}: MEMORY.md alone`);
+      assert.equal(uploaded.control.precopy, undefined, "a retransmit control names no pass 1");
+    }
+    // The run ends once the Server says the move is over; its manifests go with it.
+    for (let tries = 0; existsSync(finalManifestPath); tries += 1) {
+      assert.ok(tries < 100, "the final manifest goes with the run");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(ctx.transportLost, [], "the source's run did not fail");
+    assert.deepEqual(await snapshotTree(workspacePath), before, "the source only read its workspace");
+    assert.equal(await readFile(path.join(workspacePath, "MEMORY.md"), "utf8"), "memory\n");
+  }, { serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1], extraRoutes: handle });
+});
+
+// #35 part 2, Tenny 15962ae3 / c532f26d (flag-on conditions): on an encrypted
+// generation pass 1, pass 2 and every retransmit round are sealed to the
+// target's key, each with its own data key and runSalt.
+// RED proof: drop the sealer from uploadMigrationPrecopyRetransmit and the
+// round controls carry no `encryption` (and the plaintext content type).
+test("migration source, two-pass, encrypted: pass 1, pass 2 and both retransmit rounds are sealed to the target's key, each run with its own key", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, { endDrainUntil: () => new Date(Date.now() + 300).toISOString() });
+  const targetKey = generateAgentMigrationTargetKeyPair();
+  let finalManifestPath = "";
+  const controls: Array<{ pass: string; control: AgentMigrationControlManifest }> = [];
+  let roundPuts = 0;
+  let rounds = 0;
+  let requestReads = 0;
+  const handle = (req: http.IncomingMessage, body: string, res: http.ServerResponse, baseUrl: string): boolean => {
+    const url = req.url ?? "";
+    const reply = (status: number, payload: unknown) => {
+      res.statusCode = status;
+      res.end(JSON.stringify(payload));
+      return true;
+    };
+    if (req.method === "GET" && url === `${base}/resumable/target-key?role=source`) {
+      return reply(200, { ok: true, migrationGeneration: "transport-generation-source-drain", publicKey: targetKey.publicKey });
+    }
+    if (req.method === "POST" && url === `${base}/resumable/precopy/control`) {
+      controls.push({ pass: "pass1", control: (JSON.parse(body) as { control: AgentMigrationControlManifest }).control });
+    }
+    if (routes.handle(req, body, res, baseUrl)) return true;
+    if (req.method === "PUT" && url.startsWith("/object/final/")) {
+      res.setHeader("ETag", "\"etag\"");
+      return reply(200, {});
+    }
+    if (req.method === "PUT" && /^\/object\/rt\/\d+\/\d+$/.test(url)) {
+      roundPuts += 1;
+      return reply(200, {});
+    }
+    if (req.method === "POST" && /\/resumable\/stream-chunks\/\d+$/.test(url)) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/final/${url.split("/").at(-1)}` });
+    }
+    if (req.method === "POST" && /\/resumable\/chunks\/\d+\/receipt$/.test(url)) return reply(200, { ok: true, outcome: "recorded" });
+    if (req.method === "POST" && url === `${base}/resumable/control`) {
+      const control = (JSON.parse(body) as { control: AgentMigrationControlManifest }).control;
+      controls.push({ pass: "pass2", control });
+      return reply(200, { ok: true, controlSha256: validateAgentMigrationControlManifest(control).sha256 });
+    }
+    if (req.method === "GET" && url.startsWith(`${base}/resumable/chunks?role=source`)) {
+      return reply(200, { complete: true, migrationGeneration: "transport-generation-source-drain", leaseId: "lease-source-drain", chunks: [] });
+    }
+    if (req.method === "POST" && url === `${base}/resumable/upload-complete`) return reply(200, { ok: true });
+    if (req.method === "GET" && url === `${base}/resumable/precopy/retransmit-request`) {
+      requestReads += 1;
+      if (rounds >= 2) return reply(410, { code: "migration_transfer_ended", error: "the move failed" });
+      const finalBytes = readFileSync(finalManifestPath);
+      const lines = finalBytes.toString("utf8").trimEnd().split("\n").slice(1, -1).map((line) => (JSON.parse(line) as [string])[0]);
+      return reply(200, {
+        ok: true,
+        open: true,
+        request: { round: rounds + 1, finalManifestSha256: createHash("sha256").update(finalBytes).digest("hex"), entries: [lines.indexOf("MEMORY.md")] },
+      });
+    }
+    const roundChunk = url.match(/\/resumable\/precopy\/retransmit\/(\d+)\/stream-chunks\/(\d+)$/);
+    if (req.method === "POST" && roundChunk) {
+      return reply(200, { ok: true, uploaded: false, url: `${baseUrl}/object/rt/${roundChunk[1]}/${roundChunk[2]}` });
+    }
+    const roundControl = url.match(/\/resumable\/precopy\/retransmit\/(\d+)\/control$/);
+    if (req.method === "POST" && roundControl) {
+      const posted = JSON.parse(body) as { control: AgentMigrationControlManifest };
+      controls.push({ pass: `round${roundControl[1]}`, control: posted.control });
+      rounds += 1;
+      return reply(200, { ok: true, controlSha256: validateAgentMigrationControlManifest(posted.control).sha256 });
+    }
+    return false;
+  };
+  await withMigrationSourceAgent(async (ctx) => {
+    finalManifestPath = path.join(
+      agentMigrationGenerationRootPath(path.dirname(ctx.workspacePath), "migration-source-drain", "transport-generation-source-drain"),
+      AGENT_MIGRATION_PRECOPY_FINAL_FILE,
+    );
+    await writeFile(path.join(ctx.workspacePath, "MEMORY.md"), "memory\n");
+    ctx.sendLease({
+      sourceDrainUntil: FAR_DRAIN_UNTIL,
+      precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" },
+      bundleEncryption: { scheme: "agent-migration-aead/v1" },
+    });
+    await waitFor(() => rounds === 2 && requestReads >= 3, "both rounds, then the Server's end", 20_000);
+    assert.deepEqual(ctx.transportLost, [], "the source's run did not fail");
+  }, { serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1], extraRoutes: handle });
+
+  assert.deepEqual(controls.map((entry) => entry.pass), ["pass1", "pass2", "round1", "round2"]);
+  for (const { pass, control } of controls) {
+    assert.equal(control.encryption?.recipientPublicKey, targetKey.publicKey, `${pass}: sealed to the target's key`);
+    assert.equal(control.bundle.contentType, AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE, `${pass}: sealed chunks`);
+    assert.deepEqual(control.capability.required, [
+      "migration/v3",
+      "migration:bundle-encryption-v1",
+      ...(pass === "pass2" ? ["migration:target-precopy-v1"] : []),
+    ], `${pass}: required`);
+    // The target can open it with its key (wrap, recipient and identity agree).
+    assert.ok(openAgentMigrationBundleEncryption({ control, keyPair: targetKey }), pass);
+  }
+  const salts = new Set(controls.map((entry) => entry.control.encryption!.runSalt));
+  const ephemerals = new Set(controls.map((entry) => entry.control.encryption!.ephemeralPublicKey));
+  assert.equal(salts.size, 4, "a fresh runSalt per run");
+  assert.equal(ephemerals.size, 4, "a fresh data key wrap per run");
+  assert.ok(roundPuts >= 2, "both rounds uploaded their chunks");
+});
+
+// RED proof: with the marker left behind by the first run, the re-issued
+// lease's run posts /precopy/end `source_restart` and never begins.
+test("migration source, two-pass: a lease re-issued to the same process after a failed run begins again, not as a source restart", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, { endDrainUntil: () => new Date(Date.now() + 300).toISOString() });
+  await withMigrationSourceAgent(async (ctx) => {
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    // The fake Server stops the first run at the bundle's first step: the run fails.
+    await waitFor(() => ctx.steps.includes("source-quiesced"), "the first run's quiesce", 15_000);
+    await waitFor(() => routes.seen.begins.length === 1 && routes.seen.ends.length === 1, "the first run's pass 1", 15_000);
+    const generationRoot = agentMigrationGenerationRootPath(path.dirname(ctx.workspacePath), "migration-source-drain", "transport-generation-source-drain");
+    for (let tries = 0; (await readdir(generationRoot).catch(() => [] as string[])).includes(AGENT_MIGRATION_PRECOPY_SOURCE_MARKER_FILE); tries += 1) {
+      assert.ok(tries < 100, "the failed run removes its restart marker");
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // The failed run is still this lease's run until its loss report is
+    // answered (startMigrationTransferRun ignores the same lease while its run
+    // is alive), so the lease is re-issued only once that run is gone; sent
+    // earlier, under load, it was dropped.
+    const runs = (ctx.core as unknown as { migrationTransferRuns: Map<string, unknown> }).migrationTransferRuns;
+    await waitFor(() => ctx.transportLost.length === 1 && runs.size === 0, "the first run's end", 15_000);
+    const quiesces = ctx.steps.filter((step) => step === "source-quiesced").length;
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    await waitFor(() => ctx.steps.filter((step) => step === "source-quiesced").length > quiesces, "the second run's quiesce", 15_000);
+    assert.equal(routes.seen.begins.length, 2, "the second run begins pass 1 again");
+    assert.equal(routes.seen.ends.some((end) => end.abandonedReason === "source_restart"), false, "no source_restart");
+  }, { serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1], extraRoutes: routes.handle });
+});
+
+test("migration source, two-pass: a CLOSED begin (begin timeout) skips pass 1 and drains to the Server's answer", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, {
+    begin: { status: 409, body: { code: "migration_precopy_closed", error: "closed", sourceDrainUntil: new Date(Date.now() + 300).toISOString() } },
+    endDrainUntil: () => null,
+  });
+  await withMigrationSourceAgent(async (ctx) => {
+    ctx.sendLease({ sourceDrainUntil: FAR_DRAIN_UNTIL, precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    await waitFor(() => ctx.steps.includes("source-quiesced"), "the stop after the answered drain deadline", 15_000);
+    assert.deepEqual(ctx.steps.filter((step) => step.startsWith("precopy/")), ["precopy/begin"], "no pass 1, no end");
+    assert.ok(Number(ctx.sourceDrainEvents().at(-1)?.deadline_ms) <= 1_000);
+  }, { serverCapabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1], extraRoutes: routes.handle });
+});
+
+test("migration source: a precopy lease from a Server without migration:precopy-v1 runs single pass, as before", async () => {
+  const base = "/internal/computer/agent-migrations/by-id/migration-source-drain";
+  const routes = precopyRoutes(base, { endDrainUntil: () => null });
+  await withMigrationSourceAgent(async (ctx) => {
+    ctx.sendLease({ sourceDrainUntil: new Date(Date.now() + 300).toISOString(), precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" } });
+    await waitFor(() => ctx.steps.includes("source-quiesced"), "the stop", 15_000);
+    assert.equal(ctx.steps.some((step) => step.startsWith("precopy/")), false);
+  }, { extraRoutes: routes.handle });
 });
 
 test("migration source: a lease without sourceDrainUntil (an older Server) stops at once, as before", async () => {
@@ -14445,6 +15760,513 @@ test("migration source: a lease without sourceDrainUntil (an older Server) stops
     assert.deepEqual(ctx.steps.slice(0, 2), ["kill", "source-quiesced"], "killed mid-turn: today's behaviour");
     assert.deepEqual(ctx.sourceDrainEvents(), []);
   });
+});
+
+/**
+ * A migration target on a two-pass move (#wg-agent-migration:#32 PLAN-twopass
+ * PR 4): the fake Server serves pass 1 (GET /precopy/control?role=target,
+ * /precopy/chunks, its objects and receipts, /precopy/target-staged) and pass
+ * 2 (the ordinary control, chunks and import steps). Pass 2's control is held
+ * back until `releasePass2()`; `holdPass1Object` keeps pass 1's object GETs
+ * open until the run is cancelled.
+ */
+async function withMigrationPrecopyTarget(
+  run: (ctx: {
+    dataDir: string;
+    agentId: string;
+    generationRoot: string;
+    pass1: { controlSha256: string };
+    seen: {
+      stagedBodies: Array<Record<string, unknown>>;
+      stagingWhenStaged: string[];
+      pass1ObjectGets: number;
+      pass2ObjectGets: number;
+      steps: string[];
+      cancelAcks: Array<Record<string, unknown>>;
+      failed: Array<Record<string, unknown>>;
+      retransmitRequests: Array<{ round: number; entries: number[]; finalManifestSha256: string }>;
+      transportLost: Array<Record<string, unknown>>;
+      targetKeys: Array<Record<string, unknown>>;
+    };
+    /** Delta scenario: the source's workspace (after the change), and the final manifest's index of a path. */
+    source?: { workspace: string; finalIndex: (entryPath: string) => number };
+    releasePass2: () => void;
+    sendCancel: () => void;
+  }) => Promise<void>,
+  options: {
+    holdPass1Object?: boolean;
+    /** The lease says the generation is encrypted (#35); /target-key answers 200. Pass 1 and 2 stay as built (plaintext). */
+    encryptedLease?: boolean;
+    /**
+     * PLAN-twopass PR 5: pass 1 is packed from `seed` with its manifest; the
+     * workspace then changes (`change`), and pass 2 is a delta of pass 1.
+     * Retransmit rounds are answered from `retransmitFrom` (default: the
+     * source workspace) as the source would pack them.
+     */
+    delta?: {
+      seed: (workspace: string) => Promise<void>;
+      change: (workspace: string) => Promise<void>;
+      retransmitFrom?: (dataDir: string) => string;
+    };
+  } = {},
+): Promise<void> {
+  const dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-daemon-migration-precopy-target-test-"));
+  const sockets: FakeWebSocket[] = [];
+  const agentId = "agent-precopy-target";
+  const migrationId = "migration-precopy-target";
+  const migrationRef = "mig_PRECOPYTARGETAAAAAAAAA";
+  const migrationGeneration = `agent_migration:${migrationId}:7`;
+  const transportGeneration = "transport-generation-precopy-target";
+  const leaseId = "lease-precopy-target";
+  const sessionId = "session-precopy-target";
+  const base = `/internal/computer/agent-migrations/by-id/${migrationId}/resumable`;
+  const byId = `/internal/computer/agent-migrations/by-id/${migrationId}`;
+  const identity = {
+    agentId,
+    migrationId,
+    migrationGeneration: transportGeneration,
+    leaseId,
+    sourceMachineId: "source-machine-precopy-target",
+    targetMachineId: "target-machine-precopy-target",
+  };
+  const build = async (name: string, content: string) => {
+    const workspace = path.join(dataDir, name);
+    await mkdir(workspace, { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), content);
+    const chunks = new Map<number, Buffer>();
+    const built = await streamAgentMigrationResumableBundle({
+      ...identity,
+      workspacePath: workspace,
+      maxBytes: 104857600,
+      async uploadChunk(chunk, bytes) {
+        chunks.set(chunk.index, Buffer.from(bytes));
+      },
+    });
+    return { control: built.control, controlSha256: built.controlSha256, chunks };
+  };
+  /** Pass 1 with its manifest, the change, pass 2 as a delta (what a PR 5 source sends). */
+  const buildDelta = async (delta: NonNullable<typeof options.delta>) => {
+    const workspace = path.join(dataDir, "source");
+    await mkdir(workspace, { recursive: true });
+    await delta.seed(workspace);
+    const manifestPath = path.join(dataDir, "source-state", "precopy-manifest.ndjson");
+    const manifest = await AgentMigrationPrecopyManifestWriter.create({
+      filePath: manifestPath, migrationId, migrationGeneration: transportGeneration, t0Ns: BigInt(Date.now() + 3_600_000) * 1_000_000n,
+    });
+    const pass1Chunks = new Map<number, Buffer>();
+    const first = await streamAgentMigrationResumableBundle({
+      ...identity, workspacePath: workspace, maxBytes: 104857600, precopyManifest: manifest,
+      async uploadChunk(chunk, bytes) {
+        pass1Chunks.set(chunk.index, Buffer.from(bytes));
+      },
+    });
+    await manifest.finish(first.controlSha256);
+    await delta.change(workspace);
+    const planner = await AgentMigrationPrecopyDeltaPlanner.open({
+      manifestPath, pass1ControlSha256: first.controlSha256, migrationId, migrationGeneration: transportGeneration,
+      workspaceDev: (await lstat(workspace, { bigint: true })).dev,
+      finalManifestPath: path.join(dataDir, "source-state", "precopy-final.ndjson"),
+    });
+    const pass2Chunks = new Map<number, Buffer>();
+    const second = await streamAgentMigrationResumableBundle({
+      ...identity, workspacePath: workspace, maxBytes: 104857600, precopyDelta: planner,
+      async uploadChunk(chunk, bytes) {
+        pass2Chunks.set(chunk.index, Buffer.from(bytes));
+      },
+    });
+    const finalLines = (await readFile(planner.finalManifestPath, "utf8")).trimEnd().split("\n").slice(1, -1).map((line) => (JSON.parse(line) as [string])[0]);
+    return {
+      workspace,
+      finalLines,
+      pass1: { control: first.control, controlSha256: first.controlSha256, chunks: pass1Chunks },
+      pass2: { control: second.control, controlSha256: second.controlSha256, chunks: pass2Chunks },
+    };
+  };
+  const deltaBuilt = options.delta ? await buildDelta(options.delta) : null;
+  const pass1 = deltaBuilt?.pass1 ?? await build("source-pass1", "pass one\n");
+  const pass2 = deltaBuilt?.pass2 ?? await build("source-pass2", "pass two\n");
+  const generationRoot = agentMigrationGenerationRootPath(dataDir, migrationId, transportGeneration);
+  const seen = {
+    stagedBodies: [] as Array<Record<string, unknown>>,
+    stagingWhenStaged: [] as string[],
+    pass1ObjectGets: 0,
+    pass2ObjectGets: 0,
+    steps: [] as string[],
+    cancelAcks: [] as Array<Record<string, unknown>>,
+    failed: [] as Array<Record<string, unknown>>,
+    retransmitRequests: [] as Array<{ round: number; entries: number[]; finalManifestSha256: string }>,
+    transportLost: [] as Array<Record<string, unknown>>,
+    targetKeys: [] as Array<Record<string, unknown>>,
+  };
+  const retransmitRounds = new Map<number, { control: AgentMigrationControlManifest; controlSha256: string; chunks: Map<number, Buffer> }>();
+  const receipts = { pass1: new Set<number>(), pass2: new Set<number>() };
+  let pass2Released = false;
+  const view = (state: string) => ({
+    migrationId, migrationRef, migrationGeneration, state,
+    sourceMachineId: identity.sourceMachineId, targetMachineId: identity.targetMachineId,
+    agentId, manifestPath: null, manifestSha256: null, canDriveTargetImport: true,
+  });
+  const stepStates: Record<string, string> = { "start-transfer": "in_transit", "flip-machine": "in_transit", arrived: "arrived" };
+  const server = await withHttpServer(async (req, res) => {
+    const json = (status: number, body: unknown) => {
+      res.statusCode = status;
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(body));
+    };
+    const url = req.url ?? "";
+    const plan = (bundle: typeof pass1, received: Set<number>, prefix: string) => {
+      const missing = bundle.control.bundle.chunks.filter((chunk) => !received.has(chunk.index));
+      json(200, {
+        complete: missing.length === 0, migrationGeneration: transportGeneration, leaseId,
+        chunks: missing.map((chunk) => ({ index: chunk.index, sizeBytes: chunk.sizeBytes, sha256: chunk.sha256, method: "GET", url: `${server.baseUrl}/object-store/${prefix}-${chunk.index}` })),
+      });
+    };
+    if (req.method === "POST" && url === `${base}/target-key`) {
+      seen.targetKeys.push(JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>);
+      return json(200, { ok: true, migrationGeneration: transportGeneration, changed: true });
+    }
+    if (req.method === "GET" && url === `${base}/precopy/control?role=target`) {
+      json(200, { ok: true, control: pass1.control, controlSha256: pass1.controlSha256, uploadComplete: true, targetStagedAt: null, precopyEndedAt: null });
+      return;
+    }
+    if (req.method === "GET" && url.startsWith(`${base}/precopy/chunks?`)) return plan(pass1, receipts.pass1, "precopy");
+    if (req.method === "POST" && url === `${base}/precopy/retransmit-request`) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as { round: number; entries: number[]; finalManifestSha256: string };
+      seen.retransmitRequests.push({ round: body.round, entries: body.entries, finalManifestSha256: body.finalManifestSha256 });
+      // As the source answers it: those final-manifest entries, read now from its workspace.
+      const from = options.delta?.retransmitFrom?.(dataDir) ?? deltaBuilt!.workspace;
+      const roundChunks = new Map<number, Buffer>();
+      const built = await streamAgentMigrationPathListBundle({
+        ...identity, workspacePath: from, paths: body.entries.map((index) => deltaBuilt!.finalLines[index]!), maxBytes: 104857600,
+        async uploadChunk(chunk, bytes) {
+          roundChunks.set(chunk.index, Buffer.from(bytes));
+        },
+      });
+      retransmitRounds.set(body.round, { control: built.control, controlSha256: built.controlSha256, chunks: roundChunks });
+      return json(200, { ok: true, round: body.round });
+    }
+    const roundRead = url.match(new RegExp(`^${base}/precopy/retransmit/(\\d+)$`));
+    if (req.method === "GET" && roundRead) {
+      const round = retransmitRounds.get(Number(roundRead[1]));
+      if (!round) return json(409, { code: "migration_precopy_retransmit_invalid", error: "not asked" });
+      return json(200, {
+        ok: true, complete: true, control: round.control, controlSha256: round.controlSha256,
+        chunks: round.control.bundle.chunks.map((chunk) => ({ index: chunk.index, sizeBytes: chunk.sizeBytes, sha256: chunk.sha256, method: "GET", url: `${server.baseUrl}/object-store/rt${roundRead[1]}-${chunk.index}` })),
+      });
+    }
+    const roundObject = url.match(/^\/object-store\/rt(\d+)-(\d+)$/);
+    if (req.method === "GET" && roundObject) {
+      res.statusCode = 200;
+      res.end(retransmitRounds.get(Number(roundObject[1]))!.chunks.get(Number(roundObject[2])));
+      return;
+    }
+    if (req.method === "POST" && url === `${byId}/transport-lost`) {
+      seen.transportLost.push(JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>);
+      return json(200, { ok: true });
+    }
+    const object = url.match(/^\/object-store\/(precopy|pass2)-(\d+)$/);
+    if (req.method === "GET" && object) {
+      if (object[1] === "pass2") seen.pass2ObjectGets += 1;
+      if (object[1] === "precopy") {
+        seen.pass1ObjectGets += 1;
+        if (options.holdPass1Object) {
+          await new Promise<void>((resolve) => req.socket.once("close", () => resolve()));
+          return;
+        }
+      }
+      res.statusCode = 200;
+      res.end((object[1] === "precopy" ? pass1 : pass2).chunks.get(Number(object[2])));
+      return;
+    }
+    const receipt = url.match(new RegExp(`^${base}/(precopy/)?chunks/(\\d+)/receipt$`));
+    if (req.method === "POST" && receipt) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as { role: string };
+      assert.equal(body.role, "target");
+      (receipt[1] ? receipts.pass1 : receipts.pass2).add(Number(receipt[2]));
+      json(200, { ok: true, outcome: "recorded" });
+      return;
+    }
+    if (req.method === "POST" && url === `${base}/precopy/target-staged`) {
+      const body = JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>;
+      // List the staging before recording the body: tests wait on stagedBodies, then read stagingWhenStaged.
+      const staging = await readdir(path.join(generationRoot, "precopy")).catch(() => []);
+      seen.stagingWhenStaged.push(...staging);
+      seen.stagedBodies.push(body);
+      json(200, { ok: true, targetStagedAt: new Date().toISOString() });
+      return;
+    }
+    if (req.method === "POST" && url === `${base}/precopy/target-failed`) {
+      seen.failed.push(JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>);
+      json(200, { ok: true, precopyEndedAt: new Date().toISOString() });
+      return;
+    }
+    if (req.method === "GET" && url.startsWith(`${base}/control?`)) {
+      if (!pass2Released) return json(409, { code: "migration_control_manifest_missing", error: "not yet" });
+      json(200, { control: pass2.control, controlSha256: pass2.controlSha256, uploadComplete: true });
+      return;
+    }
+    if (req.method === "GET" && url.startsWith(`${base}/chunks?`)) return plan(pass2, receipts.pass2, "pass2");
+    if (req.method === "GET" && url === byId) return json(200, { migration: view("ready") });
+    if (req.method === "POST" && url === `${byId}/cancel-ack`) {
+      seen.cancelAcks.push(JSON.parse((await readRequestBody(req)).toString("utf8")) as Record<string, unknown>);
+      return json(200, { ok: true });
+    }
+    const step = url.startsWith(`${byId}/`) ? url.slice(byId.length + 1) : null;
+    if (req.method === "POST" && step && step in stepStates) {
+      await readRequestBody(req);
+      seen.steps.push(step);
+      return json(200, { migration: view(stepStates[step]!) });
+    }
+    if (req.method === "POST") await readRequestBody(req);
+    res.statusCode = 404;
+    res.end("not found");
+  });
+  let core: DaemonCore | null = null;
+  try {
+    core = new DaemonCore({
+      serverUrl: server.baseUrl,
+      apiKey: "sk_machine_test",
+      dataDir,
+      slockHome: dataDir,
+      runtimeDetector: () => ({ ids: [], versions: {} }),
+      connectionOptions: {
+        wsFactory: () => {
+          const socket = new FakeWebSocket();
+          sockets.push(socket);
+          return socket;
+        },
+      },
+    });
+    core.start();
+    const socket = sockets[0];
+    assert.ok(socket);
+    socket.emitOpen();
+    socket.emitServerMessage({ type: "machine:context", machineId: "machine-test", serverId: "server-test", capabilities: [SERVER_CAPABILITY_MIGRATION_PRECOPY_V1] });
+    socket.emitServerMessage({
+      type: "machine:migration_transport:lease",
+      agentId, migrationId, migrationRef, migrationGeneration, sessionId,
+      provider: "object_store", leaseSource: "server", role: "target", transferKind: "download",
+      bearerToken: "target-token", expiresAt: "2999-07-09T13:00:00.000Z", maxBytes: 104857600,
+      controlUrl: base, leaseId, transportGeneration,
+      sourceMachineId: identity.sourceMachineId, targetMachineId: identity.targetMachineId,
+      expectedMigrationRevision: 7,
+      precopy: { deadlineAt: "2999-07-09T11:00:00.000Z" },
+      ...(options.encryptedLease ? { bundleEncryption: { scheme: "agent-migration-aead/v1" as const } } : {}),
+    });
+    await run({
+      dataDir,
+      agentId,
+      generationRoot,
+      pass1: { controlSha256: pass1.controlSha256 },
+      seen,
+      ...(deltaBuilt ? { source: { workspace: deltaBuilt.workspace, finalIndex: (entryPath: string) => deltaBuilt.finalLines.indexOf(entryPath) } } : {}),
+      releasePass2: () => {
+        pass2Released = true;
+      },
+      sendCancel: () => socket.emitServerMessage({
+        type: "machine:migration:cancel",
+        agentId, migrationId, migrationRef, transportGeneration,
+        cancelGeneration: "migration_cancel_generation_precopy_target_1",
+        migrationRevision: 7,
+        sessionId,
+        role: "target",
+        disposition: "pre_flip_source_authoritative",
+        stopAgent: false,
+      }),
+    });
+  } finally {
+    if (core) await core.stop();
+    await server.close();
+    await rm(dataDir, { recursive: true, force: true });
+  }
+}
+
+// #35 part 2, Tenny 15962ae3 (flag-on condition): pass 1 is under the same
+// encryption rule as pass 2. RED proof: open pass 1's bundle after its
+// download (as before) and a plaintext chunk is fetched first.
+test("migration target, two-pass, encrypted lease: a plaintext pass 1 is refused before any of its chunks is fetched, and target-failed says so", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.failed.length === 1, "target-failed");
+    assert.equal(ctx.seen.failed[0]?.reason, "decrypt_failed");
+    assert.equal(ctx.seen.targetKeys.length, 1, "the key went to the Server first");
+    assert.equal(ctx.seen.pass1ObjectGets, 0, "no plaintext pass-1 chunk reached this disk");
+    assert.deepEqual(ctx.seen.stagedBodies, []);
+    assert.equal(existsSync(path.join(ctx.generationRoot, "precopy")), false, "no staging");
+  }, { encryptedLease: true });
+});
+
+// RED proof: without startMigrationTargetPrecopy no /precopy/ route is called
+// and target-staged never comes.
+test("migration target, two-pass: pass 1 is staged beside the control wait and reported; a whole pass 2 (no precopy ref) drops it", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.stagedBodies.length === 1, "target-staged");
+    assert.deepEqual(ctx.seen.stagedBodies[0], { migrationGeneration: "transport-generation-precopy-target", controlSha256: ctx.pass1.controlSha256 });
+    assert.deepEqual(ctx.seen.stagingWhenStaged.sort(), ["precopy-received.ndjson", "precopy-staged.json", "workspace"], "complete before it is reported; chunks dropped");
+    assert.equal(await readFile(path.join(ctx.generationRoot, "precopy", "workspace", "MEMORY.md"), "utf8"), "pass one\n");
+    assert.deepEqual(ctx.seen.steps, [], "nothing placed while pass 2 is not there");
+
+    ctx.releasePass2();
+    await waitFor(() => ctx.seen.steps.includes("arrived"), "arrival");
+    assert.equal(await readFile(path.join(ctx.dataDir, ctx.agentId, "MEMORY.md"), "utf8"), "pass two\n", "pass 2 is the workspace");
+    assert.equal(existsSync(path.join(ctx.generationRoot, "precopy")), false, "the staging went before pass 2's chunks came");
+    assert.deepEqual(ctx.seen.failed, []);
+  });
+});
+
+/** A workspace for the two-pass merge tests: files, an executable, a symlink, git metadata, nested and soon-gone directories. */
+async function seedTwoPassWorkspace(workspace: string): Promise<void> {
+  await mkdir(path.join(workspace, "notes", "deep"), { recursive: true });
+  await mkdir(path.join(workspace, ".git"), { recursive: true });
+  await mkdir(path.join(workspace, "old-dir"), { recursive: true });
+  await writeFile(path.join(workspace, "MEMORY.md"), "pass one\n");
+  await writeFile(path.join(workspace, "notes", "keep.md"), "keep\n");
+  await writeFile(path.join(workspace, "notes", "deep", "delete-me.md"), "bye\n");
+  await writeFile(path.join(workspace, "notes", "tool.sh"), "#!/bin/sh\necho hi\n");
+  await writeFile(path.join(workspace, "old-dir", "x.txt"), "x\n");
+  await writeFile(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+  await writeFile(path.join(workspace, "data.bin"), Buffer.alloc(2 * 1024 * 1024, 9));
+  await symlink("notes/keep.md", path.join(workspace, "keep-link"));
+}
+
+/** What the agent did while pass 1 ran: a change, an add, a delete, a chmod, a removed directory, a new empty one. */
+async function changeTwoPassWorkspace(workspace: string): Promise<void> {
+  await writeFile(path.join(workspace, "MEMORY.md"), "pass two, after the stop\n");
+  await writeFile(path.join(workspace, "notes", "new.md"), "new\n");
+  await rm(path.join(workspace, "notes", "deep", "delete-me.md"));
+  await chmod(path.join(workspace, "notes", "tool.sh"), 0o755);
+  await rm(path.join(workspace, "old-dir"), { recursive: true });
+  await mkdir(path.join(workspace, "fresh-empty"));
+}
+
+async function snapshotTree(root: string, relative = ""): Promise<Record<string, string>> {
+  const tree: Record<string, string> = {};
+  for (const name of (await readdir(path.join(root, relative))).sort()) {
+    const entryPath = relative ? `${relative}/${name}` : name;
+    if (entryPath === ".raft-migration") continue;
+    const absolute = path.join(root, entryPath);
+    const entry = await lstat(absolute);
+    if (entry.isSymbolicLink()) {
+      tree[entryPath] = `link:${await readlink(absolute)}`;
+    } else if (entry.isDirectory()) {
+      tree[entryPath] = `dir:${((entry.mode & 0o777) | 0o700).toString(8)}`;
+      Object.assign(tree, await snapshotTree(root, entryPath));
+    } else {
+      tree[entryPath] = `file:${(entry.mode & 0o777).toString(8)}:${createHash("sha256").update(await readFile(absolute)).digest("hex")}`;
+    }
+  }
+  return tree;
+}
+
+/** The target's staging holds something else for `entryPath` than pass 1 sent (a bad disk, a bug); the record is re-pinned so it still reads as staged. */
+async function tamperPrecopyStaging(generationRoot: string, entryPath: string, content: string): Promise<void> {
+  const staging = path.join(generationRoot, "precopy");
+  await writeFile(path.join(staging, "workspace", ...entryPath.split("/")), content);
+  const receivedPath = path.join(staging, AGENT_MIGRATION_PRECOPY_RECEIVED_FILE);
+  const text = (await readFile(receivedPath, "utf8")).split("\n").map((line) => {
+    if (!line.startsWith("[")) return line;
+    const entry = JSON.parse(line) as [string, string, number, string, number];
+    return entry[0] === entryPath
+      ? JSON.stringify([entryPath, "f", Buffer.byteLength(content), createHash("sha256").update(content).digest("hex"), entry[4]])
+      : line;
+  }).join("\n");
+  await writeFile(receivedPath, text);
+  const stagedPath = path.join(staging, AGENT_MIGRATION_PRECOPY_STAGED_FILE);
+  const record = JSON.parse(await readFile(stagedPath, "utf8")) as Record<string, unknown>;
+  record.receivedSha256 = createHash("sha256").update(text).digest("hex");
+  await writeFile(stagedPath, JSON.stringify(record));
+}
+
+const twoPassDelta = { seed: seedTwoPassWorkspace, change: changeTwoPassWorkspace };
+
+// PLAN-twopass PR 5, the brief's end-to-end case. RED proof: with the merge
+// path off (stageAndCommitAgentMigrationResumableBundle for every control)
+// the agent's workspace is the delta alone and the snapshot differs.
+test("migration target, two-pass: pass 2 merges into the staged pass 1 (changed, added, deleted, re-moded during the run) and flips on an exact match", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.stagedBodies.length === 1, "target-staged");
+    ctx.releasePass2();
+    await waitFor(() => ctx.seen.steps.includes("arrived"), "arrival", 15_000);
+    assert.deepEqual(ctx.seen.steps, ["start-transfer", "flip-machine", "arrived"]);
+    assert.deepEqual(await snapshotTree(path.join(ctx.dataDir, ctx.agentId)), await snapshotTree(ctx.source!.workspace), "the agent's workspace is exactly the source's after the stop");
+    assert.deepEqual(ctx.seen.retransmitRequests, [], "nothing asked for again");
+    assert.deepEqual(ctx.seen.transportLost, []);
+    const marker = JSON.parse(await readFile(path.join(ctx.dataDir, ctx.agentId, ...AGENT_MIGRATION_COMMIT_MARKER_PATH.split("/")), "utf8")) as Record<string, unknown>;
+    assert.equal(marker.precopyControlSha256, ctx.pass1.controlSha256, "the commit marker names the pass 1 merged into");
+    assert.equal(existsSync(path.join(ctx.generationRoot, "precopy")), false, "the staging goes with the run");
+  }, { delta: twoPassDelta });
+});
+
+test("migration target, two-pass: a staged entry that differs from the final manifest is asked for again by index and fixed in round 1", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.stagedBodies.length === 1, "target-staged");
+    await tamperPrecopyStaging(ctx.generationRoot, "notes/keep.md", "KEEP\n");
+    ctx.releasePass2();
+    await waitFor(() => ctx.seen.steps.includes("arrived"), "arrival", 15_000);
+    assert.deepEqual(ctx.seen.retransmitRequests.map((request) => [request.round, request.entries]), [[1, [ctx.source!.finalIndex("notes/keep.md")]]]);
+    assert.deepEqual(await snapshotTree(path.join(ctx.dataDir, ctx.agentId)), await snapshotTree(ctx.source!.workspace));
+  }, { delta: twoPassDelta });
+});
+
+// The brief's forced-mismatch case. RED proof: let the merge return after
+// the rounds (no AgentMigrationPrecopyVerifyError) and flip-machine is posted.
+test("migration target, two-pass: still mismatched after 2 retransmit rounds, the move fails before the flip with the count and class, nothing placed", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.stagedBodies.length === 1, "target-staged");
+    await tamperPrecopyStaging(ctx.generationRoot, "notes/keep.md", "KEEP\n");
+    const sourceBefore = await snapshotTree(ctx.source!.workspace);
+    ctx.releasePass2();
+    await waitFor(() => ctx.seen.transportLost.length === 1, "the failure report", 15_000);
+    assert.deepEqual(ctx.seen.retransmitRequests.map((request) => request.round), [1, 2], "two rounds, in the same window");
+    assert.deepEqual(ctx.seen.steps, ["start-transfer"], "never flipped");
+    const [lost] = ctx.seen.transportLost;
+    assert.equal(lost?.detailCode, "MIGRATION_PRECOPY_VERIFY_MISMATCH");
+    assert.equal(lost?.message, "MIGRATION_PRECOPY_VERIFY_MISMATCH:mismatched=1:rounds=2:onlyLocalGit=0:onlyLocalPlain=1", "count and path class, no path, no content");
+    assert.equal(existsSync(path.join(ctx.dataDir, ctx.agentId)), false, "no workspace placed on the target");
+    assert.deepEqual(await snapshotTree(ctx.source!.workspace), sourceBefore, "the source's workspace is as it was");
+  }, {
+    delta: {
+      ...twoPassDelta,
+      // The source's answers keep differing from its final manifest.
+      retransmitFrom: (dataDir) => {
+        const drifting = path.join(dataDir, "drifting");
+        mkdirSync(path.join(drifting, "notes"), { recursive: true });
+        writeFileSync(path.join(drifting, "notes", "keep.md"), "drifted\n");
+        return drifting;
+      },
+    },
+  });
+});
+
+// Tenny on #17750: the Server holds "staged" while this target has no
+// staging. RED proof: drop the refusal before the chunk download and the
+// delta (MEMORY.md, notes/new.md, ...) is placed as the whole workspace.
+test("migration target, two-pass: a delta pass 2 with no staging to merge into is refused, and the move fails before anything is placed", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.stagedBodies.length === 1, "target-staged");
+    // The staging is lost after the staged report (janitor, a lost disk, an operator).
+    await waitFor(() => existsSync(path.join(ctx.generationRoot, "precopy", AGENT_MIGRATION_PRECOPY_STAGED_FILE)), "the staging");
+    await rm(path.join(ctx.generationRoot, "precopy"), { recursive: true, force: true });
+    ctx.releasePass2();
+    await waitFor(() => ctx.seen.transportLost.length === 1, "the failure report", 15_000);
+    assert.equal(ctx.seen.transportLost[0]?.detailCode, "MIGRATION_PRECOPY_STAGING_MISSING");
+    assert.deepEqual(ctx.seen.steps, [], "no start-transfer, no flip");
+    assert.equal(ctx.seen.pass2ObjectGets, 0, "pass 2's chunks are not even downloaded");
+    assert.equal(existsSync(path.join(ctx.dataDir, ctx.agentId)), false, "no workspace placed");
+  }, { delta: twoPassDelta });
+});
+
+test("migration target, two-pass: cancelled while pass 1 downloads, staging stops and the cancel-ack follows the removal of <gen>/precopy", async () => {
+  await withMigrationPrecopyTarget(async (ctx) => {
+    await waitFor(() => ctx.seen.pass1ObjectGets > 0, "pass 1 download under way");
+    assert.equal(existsSync(path.join(ctx.generationRoot, "precopy")), true);
+    ctx.sendCancel();
+    await waitFor(() => ctx.seen.cancelAcks.length === 1, "cancel-ack");
+    assert.equal(ctx.seen.cancelAcks[0]!.outcome, "cleaned");
+    assert.equal(existsSync(ctx.generationRoot), false, "the generation root (staging and key) is gone before the ack");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(existsSync(path.join(ctx.generationRoot, "precopy")), false, "nothing written after the ack");
+    assert.deepEqual([ctx.seen.stagedBodies.length, ctx.seen.failed.length], [0, 0], "a cancel is not a failure");
+  }, { holdPass1Object: true });
 });
 
 test("migration source: cancelled during the wait, the hold is released, the agent keeps running and gets the held delivery", async () => {

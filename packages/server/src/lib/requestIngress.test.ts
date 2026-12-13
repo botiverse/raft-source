@@ -5,12 +5,16 @@
 import assert from "node:assert/strict";
 import { clientIpForRateLimit, trustedViewerIp } from "./clientIpForRateLimit";
 import {
+  countryMetricLabel,
   GA_INGRESS_LOCAL_PORT_ENV,
+  ingressMetricLabels,
   ORIGIN_VERIFY_HEADER_NAME_ENV,
   ORIGIN_VERIFY_HEADER_VALUES_ENV,
+  RELAY_VERIFY_HEADER_NAME_ENV,
+  RELAY_VERIFY_HEADER_VALUES_ENV,
   requestIngress,
-  TRUST_CLOUDFRONT_VIEWER_HEADERS_ENV,
   type IngressRequest,
+  upgradeIngressRequest,
 } from "./requestIngress";
 import { visitorOrigin } from "./visitorOrigin";
 
@@ -47,6 +51,7 @@ test("with the secret: cloudfront, and the viewer headers are read", () => {
     countryName: "Brazil",
     countryRegionName: "Sao Paulo",
     city: "S%C3%A3o%20Paulo",
+    geoSource: "cloudfront",
   });
 });
 
@@ -68,7 +73,7 @@ test("one value per variable (ORIGIN_VERIFY_HEADER_VALUE_<n>, as ECS injects SSM
 });
 
 test("a wrong secret, one of another length, or none: direct, keyed on req.ip, the visitor unknown, no CloudFront header is read", () => {
-  const direct = { ingress: "direct", viewerIp: null, rateLimitIp: EDGE, country: null, countryRegion: null, countryName: null, countryRegionName: null, city: null };
+  const direct = { ingress: "direct", viewerIp: null, rateLimitIp: EDGE, country: null, countryRegion: null, countryName: null, countryRegionName: null, city: null, geoSource: "none" };
   for (const secret of [
     "0123456789abcdef0123456789abcdee", // same length, last byte off
     SECRET.slice(0, -1),
@@ -97,38 +102,27 @@ test("the header name comes from ORIGIN_VERIFY_HEADER_NAME, matched case-insensi
   assert.equal(requestIngress(viaCloudFront(VIEWER), named).ingress, "direct", "the default name no longer counts");
 });
 
-test("no secret configured: the visitor is unknown; country and region are read as before (transition until production has the secret)", () => {
+test("no secret configured: the visitor is unknown and no location is read", () => {
   const none = {} as NodeJS.ProcessEnv;
   for (const request of [viaCloudFront(VIEWER), req(VIEWER)]) {
     const ingress = requestIngress(request, none);
     assert.equal(ingress.ingress, "direct");
     assert.equal(ingress.viewerIp, null, "req.ip may be CloudFront's edge");
     assert.equal(ingress.rateLimitIp, EDGE);
-    assert.equal(ingress.country, "BR");
-    assert.equal(ingress.countryRegion, "SP");
+    assert.equal(ingress.country, null, "an unverified CloudFront-Viewer-Country is not believed");
+    assert.equal(ingress.countryRegion, null);
+    assert.equal(ingress.geoSource, "none");
   }
-  // Once a secret is configured, a request without it gets no geolocation.
+  // Nor with a secret configured and a request without it.
   assert.equal(requestIngress(req(VIEWER), env).country, null);
   // The GA port never reads them, secret or not.
   assert.equal(requestIngress(req(VIEWER, { socket: { localPort: 8443 } }), { [GA_INGRESS_LOCAL_PORT_ENV]: "8443" } as NodeJS.ProcessEnv).country, null);
   assert.equal(requestIngress(viaCloudFront(VIEWER, ""), { [ORIGIN_VERIFY_HEADER_VALUES_ENV]: " , " } as NodeJS.ProcessEnv).ingress, "direct", "blank values are not a secret");
 });
 
-test("kill switch TRUST_CLOUDFRONT_VIEWER_HEADERS=false: still labelled cloudfront, but no viewer header is read", () => {
-  const off = configured({ [TRUST_CLOUDFRONT_VIEWER_HEADERS_ENV]: "false" });
-  assert.deepEqual(requestIngress(viaCloudFront(VIEWER), off), {
-    ingress: "cloudfront",
-    viewerIp: null,
-    rateLimitIp: EDGE,
-    country: null,
-    countryRegion: null,
-    countryName: null,
-    countryRegionName: null,
-    city: null,
-  });
-  // Any other value lets the secret decide.
-  for (const value of ["true", "0", "FALSE", ""]) {
-    assert.equal(requestIngress(viaCloudFront(VIEWER), configured({ [TRUST_CLOUDFRONT_VIEWER_HEADERS_ENV]: value })).viewerIp, "203.0.113.7", value);
+test("the retired kill switch TRUST_CLOUDFRONT_VIEWER_HEADERS changes nothing: the secret alone decides", () => {
+  for (const value of ["false", "true", ""]) {
+    assert.equal(requestIngress(viaCloudFront(VIEWER), configured({ TRUST_CLOUDFRONT_VIEWER_HEADERS: value })).viewerIp, "203.0.113.7", value);
   }
 });
 
@@ -144,6 +138,7 @@ test("the GA port: ga, req.ip is the visitor, and CloudFront headers are never r
     countryName: null,
     countryRegionName: null,
     city: null,
+    geoSource: "none",
   });
   assert.equal(requestIngress({ ...onGa, socket: { localPort: 3001 } }, ga).ingress, "cloudfront", "another port");
   assert.equal(requestIngress(onGa, env).ingress, "cloudfront", "unset: no ga");
@@ -190,4 +185,93 @@ test("visitorOrigin: location from CloudFront's headers, only through our CloudF
   assert.deepEqual(visitorOrigin(viaCloudFront(headers), env), { ip: "203.0.113.7", location: "São PauloX-Injected: 1, BR" });
   assert.deepEqual(visitorOrigin(viaCloudFront({ "cloudfront-viewer-country": "BR" }), env), { ip: null, location: null });
   assert.deepEqual(visitorOrigin(viaCloudFront({ "cloudfront-viewer-address": "203.0.113.7:4000" }), env), { ip: "203.0.113.7", location: null });
+});
+
+// The relayed API path (Hong Kong relay → GA → NLB → hop → internal ALB): the
+// hop overwrites X-Forwarded-For with the PROXY source, the internal ALB
+// appends the hop, so req.ip is the hop and the visitor is one before the last.
+const HOP = "10.0.42.7";
+const RELAY_SECRET = "relay0123456789abcdef0123456789ab";
+const RELAY_NEXT = "relayfedcba9876543210fedcba98765";
+const relayEnv = configured({ [RELAY_VERIFY_HEADER_VALUES_ENV]: `${RELAY_SECRET}, ${RELAY_NEXT}` });
+const viaRelay = (headers: Record<string, string | string[]>, secret: string | string[] = RELAY_SECRET) =>
+  ({ ip: HOP, headers: { ...headers, "x-relay-verify": secret } }) as IngressRequest;
+
+test("relay: with the relay secret, ingress relay and the visitor is the X-Forwarded-For entry before the hop", () => {
+  assert.deepEqual(requestIngress(viaRelay({ "x-forwarded-for": "203.0.113.9, 10.0.42.7" }), relayEnv), {
+    ingress: "relay",
+    viewerIp: "203.0.113.9",
+    rateLimitIp: "203.0.113.9",
+    country: null,
+    countryRegion: null,
+    countryName: null,
+    countryRegionName: null,
+    city: null,
+    geoSource: "none",
+  });
+  assert.equal(requestIngress(viaRelay({ "x-forwarded-for": "2001:db8::9, 10.0.42.7" }, RELAY_NEXT), relayEnv).viewerIp, "2001:db8::9", "rotation value, IPv6");
+});
+
+test("relay: a forged client X-Forwarded-For never wins, and CloudFront headers are never read", () => {
+  // Should the hop ever pass a client value through, the client's entries sit
+  // further left: only the one before the hop counts.
+  const forged = viaRelay({ ...VIEWER, "x-forwarded-for": "6.6.6.6, 7.7.7.7, 203.0.113.9, 10.0.42.7", "x-origin-verify": SECRET });
+  const ingress = requestIngress(forged, relayEnv);
+  assert.equal(ingress.ingress, "relay", "the relay secret is checked first");
+  assert.equal(ingress.viewerIp, "203.0.113.9");
+  assert.equal(ingress.country, null);
+  assert.equal(clientIpForRateLimit(forged, relayEnv), "203.0.113.9");
+});
+
+test("relay: malformed or missing X-Forwarded-For names no visitor and keys on the hop", () => {
+  for (const headers of [{ "x-forwarded-for": "10.0.42.7" }, { "x-forwarded-for": "garbage, 10.0.42.7" }, {}] as Array<Record<string, string>>) {
+    assert.equal(trustedViewerIp(viaRelay(headers), relayEnv), null, JSON.stringify(headers));
+    assert.equal(clientIpForRateLimit(viaRelay(headers), relayEnv), HOP, JSON.stringify(headers));
+  }
+});
+
+test("relay: off until a relay value is configured; a wrong value is not relay", () => {
+  const withXff = { "x-forwarded-for": "203.0.113.9, 10.0.42.7" };
+  assert.equal(requestIngress(viaRelay(withXff), env).ingress, "direct", "unset");
+  assert.equal(requestIngress(viaRelay(withXff), env).viewerIp, null);
+  assert.equal(requestIngress(viaRelay(withXff, ""), configured({ [RELAY_VERIFY_HEADER_VALUES_ENV]: " , " })).ingress, "direct", "blank values are not a secret");
+  for (const secret of [RELAY_SECRET.slice(0, -1), SECRET, [RELAY_SECRET, RELAY_SECRET]]) {
+    assert.equal(requestIngress(viaRelay(withXff, secret), relayEnv).ingress, "direct", JSON.stringify(secret));
+  }
+  // The CloudFront secret in the relay header is not the relay secret, and the relay secret does not make a request cloudfront.
+  assert.equal(requestIngress(viaCloudFront(VIEWER, RELAY_SECRET), relayEnv).ingress, "direct");
+  // One value per variable, as ECS injects SSM parameters.
+  assert.equal(requestIngress(viaRelay(withXff), { RELAY_VERIFY_HEADER_VALUE_0: RELAY_SECRET } as NodeJS.ProcessEnv).ingress, "relay");
+});
+
+test("relay: the header name comes from RELAY_VERIFY_HEADER_NAME, matched case-insensitively", () => {
+  const named = { [RELAY_VERIFY_HEADER_VALUES_ENV]: RELAY_SECRET, [RELAY_VERIFY_HEADER_NAME_ENV]: "X-Raft-Relay" } as NodeJS.ProcessEnv;
+  assert.equal(requestIngress({ ip: HOP, headers: { "x-raft-relay": RELAY_SECRET, "x-forwarded-for": "203.0.113.9, 10.0.42.7" } }, named).ingress, "relay");
+  assert.equal(requestIngress(viaRelay({}), named).ingress, "direct", "the default name no longer counts");
+});
+
+test("relay: the GA port still wins (relayed traffic reaches the tasks through the internal ALB, not the GA port)", () => {
+  const both = configured({ [RELAY_VERIFY_HEADER_VALUES_ENV]: RELAY_SECRET, [GA_INGRESS_LOCAL_PORT_ENV]: "8443" });
+  assert.equal(requestIngress({ ...viaRelay({}), socket: { localPort: 8443 } }, both).ingress, "ga");
+});
+
+test("metric labels: a two-letter country, else none (bounds the {ingress, country} series)", () => {
+  assert.equal(countryMetricLabel("HK"), "HK");
+  for (const country of [null, "", "hk", "HKG", "H", "Hong Kong", "C1"]) assert.equal(countryMetricLabel(country), "none", String(country));
+  assert.deepEqual(ingressMetricLabels(viaCloudFront(VIEWER), env), { ingress: "cloudfront", country: "BR" });
+  assert.deepEqual(ingressMetricLabels(req({ "cloudfront-viewer-country": "BR" }), env), { ingress: "direct", country: "none" }, "a secret-failing direct request reads no geo");
+  assert.deepEqual(ingressMetricLabels(viaCloudFront({ ...VIEWER, "cloudfront-viewer-country": "brazil" }), env), { ingress: "cloudfront", country: "none" });
+});
+
+test("upgradeIngressRequest: a raw handshake/upgrade request as Express's trust proxy 1 would see it", () => {
+  const socket = { remoteAddress: "10.0.0.5", localPort: 3001 };
+  assert.equal(upgradeIngressRequest({ headers: { "x-forwarded-for": "1.2.3.4, 198.51.100.9" }, socket }).ip, "198.51.100.9", "the right-most hop");
+  assert.equal(upgradeIngressRequest({ headers: {}, socket }).ip, "10.0.0.5", "no forwarding header: the socket peer");
+  assert.equal(upgradeIngressRequest({ headers: {} }).ip, "unknown");
+  const viaGa = upgradeIngressRequest({ headers: { "x-forwarded-for": "203.0.113.9" }, socket: { remoteAddress: "10.0.0.5", localPort: 8443 } });
+  assert.equal(requestIngress(viaGa, configured({ [GA_INGRESS_LOCAL_PORT_ENV]: "8443" })).ingress, "ga", "the local port reaches requestIngress");
+  assert.deepEqual(
+    ingressMetricLabels(upgradeIngressRequest({ headers: { ...VIEWER, "x-origin-verify": SECRET }, socket }), env),
+    { ingress: "cloudfront", country: "BR" },
+  );
 });

@@ -7,7 +7,8 @@
 //   channel_last_posts.top_level_messages  C: the channel's top-level chat
 //     messages from people and agents, +1 after each one is stored.
 //   agent_channel_mute_hints.post_mark     P: C at the agent's last post in
-//     the channel (top level, or in any of its threads or task conversations).
+//     the channel (top level, or in any of its threads or task conversations),
+//     or at the last top-level message that @mentioned it personally.
 //   count = C - P (this message included). Exact, at any size.
 // The anchor when there is no row (never evaluated, or forgotten on a join,
 // leave or unmute: channelMuteHintState.ts): the first top-level delivery
@@ -236,14 +237,21 @@ export async function planChannelMuteHints(input: {
         .onConflictDoNothing();
     }
     const mentioned = new Set(input.recipients.filter((recipient) => recipient.mentioned).map((recipient) => recipient.agentId));
+    // Being addressed is as clear a sign as posting that the channel is for this agent: a
+    // delivery that @mentions it personally starts its count again (#wg-ax:#51, the week
+    // read: agents @mentioned every few messages were hinted and muted). One statement
+    // for all of them, only for a message that mentions an agent.
+    const addressed = eligible.filter((state) => mentioned.has(state.agent_id)).map((state) => state.agent_id);
+    if (addressed.length > 0) await markAgentPosts(addressed, input.channelId, counter);
     const due: { state: RecipientState; postMark: number; decision: ChannelMuteHintDecision }[] = [];
     for (const state of eligible) {
+      if (mentioned.has(state.agent_id)) continue;
       if (!state.has_row || state.post_mark === null || state.updated_at === null) continue;
       const postMark = Number(state.post_mark);
       const decision = decideChannelMuteHint({
         count: counter - postMark,
         lastShownThreshold: state.shown_threshold,
-        mentioned: mentioned.has(state.agent_id),
+        mentioned: false,
       });
       if (decision) due.push({ state, postMark, decision });
     }

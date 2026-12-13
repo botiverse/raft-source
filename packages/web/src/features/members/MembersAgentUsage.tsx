@@ -19,15 +19,18 @@ import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import type { MessageId } from "../../i18n/messages/en";
 import type { Machine } from "../../store/machineStore";
 import { AgentUsageDayBars, UsageSwatch } from "../agent/AgentUsageDayBars";
-import { UsageChange, UsageFact } from "../agent/AgentUsageParts";
+import { AgentUsagePeriodSelect, UsageChange, UsageFact } from "../agent/AgentUsageParts";
 import { useElementWidth, useUsageFormat } from "../agent/agentUsageHooks";
 import { cacheShareOfInput } from "../agent/agentUsage";
+import { SidebarCellList } from "../sidebar/rows/SidebarCellList";
+import { SidebarRowsSkeleton } from "../sidebar/rows/SidebarRowsSkeleton";
 import { AfterSkeletonDelay } from "./MemberTileSkeletons";
 import { AgentRowSkeleton, MembersAgentGroup, MembersAgentUsageHeadings } from "./MembersAgentList";
 import { MembersAgentUsageOne } from "./MembersAgentUsageOne";
+import { MembersAgentUsagePhoneList } from "./MembersAgentUsagePhone";
 import { CELL, HEADING_LABEL } from "./membersAgentColumns";
 import type { AgentRowUsage } from "./MembersAgentList";
-import { USAGE_NOTE, firstUsageSort, sortUsageEntries } from "./membersAgentUsageModel";
+import { USAGE_NOTE, firstUsageSort, usageGroups } from "./membersAgentUsageModel";
 import type { MembersAgentUsage, UsageSort, UsageSortKey } from "./membersAgentUsageModel";
 import type { MembersAgentUsageState } from "./useMembersAgentUsage";
 import type { MemberEntry, MemberGroup } from "./membersPageModel";
@@ -118,8 +121,11 @@ function SortHeading({ column, label, sort, onSort, className, align }: {
  * The listed agents together, or with a filter the agents it keeps: the
  * headline, its kinds, and the bars, which pick a day. Filtered, the last
  * fact is the kept agents' share of all of them, and Clear filter goes back.
+ * On a phone (#proj-o11y:#63, the app's layout) the card holds the period
+ * and keeps the headline, its change and the bars, stacked: no kinds and no
+ * cache reads switch (the headline says whether it counts them).
  */
-function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
+function UsageSummary({ usage, phone = false }: { usage: MembersAgentUsageState; phone?: boolean }) {
   const { formatMessage } = useIntl();
   const { formatShortDateTime } = useTimeFormatter();
   const format = useUsageFormat();
@@ -142,12 +148,15 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
     <span className="inline-flex items-center gap-1.5"><UsageSwatch kind={kind} />{formatMessage({ id: labelId })}</span>
   );
   return (
-    <Card className="mx-5 mt-3" data-testid="members-usage-summary">
-      <CardContent className="flex flex-wrap items-end gap-x-8 gap-y-4">
+    <Card className={phone ? "mx-5 mt-2" : "mx-5 mt-3"} data-testid="members-usage-summary">
+      <CardContent className={phone ? "flex flex-col gap-4" : "flex flex-wrap items-end gap-x-8 gap-y-4"}>
         <div className="flex min-w-0 flex-col gap-3">
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <SectionEyebrow as="div" className="min-w-0" data-testid="members-usage-summary-heading">
-              {formatMessage({ id: selection ? "members.usage.selectedHeading" : "members.usage.summaryHeading" }, { count: shown.agents, period })}
+              {/* A phone's card says the period in its Select, right under the heading. */}
+              {phone
+                ? formatMessage({ id: selection ? "members.usage.selectedHeadingCount" : "members.usage.summaryHeadingCount" }, { count: shown.agents })
+                : formatMessage({ id: selection ? "members.usage.selectedHeading" : "members.usage.summaryHeading" }, { count: shown.agents, period })}
             </SectionEyebrow>
             {selection ? (
               <Button variant="ghost" size="sm" type="button" onClick={clearFilter} data-testid="members-usage-clear-filter">
@@ -155,10 +164,14 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
                 {formatMessage({ id: "members.usage.clearFilter" })}
               </Button>
             ) : null}
-            <label className="flex shrink-0 cursor-pointer items-center gap-2 text-caption text-foreground-muted">
-              <Switch checked={usage.withCacheReads} onCheckedChange={usage.setWithCacheReads} data-testid="members-usage-cache-reads" />
-              {formatMessage({ id: "agent.usage.cacheReads" })}
-            </label>
+            {phone ? (
+              <AgentUsagePeriodSelect view={view} today={today} onChange={setView} testId="members-usage-period" />
+            ) : (
+              <label className="flex shrink-0 cursor-pointer items-center gap-2 text-caption text-foreground-muted">
+                <Switch checked={usage.withCacheReads} onCheckedChange={usage.setWithCacheReads} data-testid="members-usage-cache-reads" />
+                {formatMessage({ id: "agent.usage.cacheReads" })}
+              </label>
+            )}
           </div>
           <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
             <span className="font-mono text-title font-bold text-foreground tabular-nums" data-testid="members-usage-total">
@@ -169,7 +182,7 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
             </span>
             <UsageChange figures={total} picked={view.day !== null} testId="members-usage-change" />
           </div>
-          <DescriptionList className="gap-1" data-testid="members-usage-kinds">
+          {phone ? null : <DescriptionList className="gap-1" data-testid="members-usage-kinds">
             <UsageFact term={kindTerm("inputNew", "agent.usage.kind.newInput")} testId="members-usage-new-input">
               <span className="font-mono tabular-nums">{amount(sums.inputNew)}</span>
             </UsageFact>
@@ -204,7 +217,7 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
                 <span className="font-mono tabular-nums">{figures.reporting}</span>
               </UsageFact>
             )}
-          </DescriptionList>
+          </DescriptionList>}
           <span className="flex flex-col font-mono text-mono-meta text-foreground-hint" data-testid="members-usage-freshness">
             {pickedPast ? null : <span>{formatMessage({ id: "agent.usage.asOf" }, { time: formatShortDateTime(total.asOf) })}</span>}
             {total.since && (total.days[0]?.day ?? today) < total.since ? (
@@ -212,7 +225,7 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
             ) : null}
           </span>
         </div>
-        <div ref={measure} className="min-w-[280px] flex-1">
+        <div ref={measure} className={phone ? "min-w-0" : "min-w-[280px] flex-1"}>
           <AgentUsageDayBars
             days={total.days}
             withCacheReads={usage.withCacheReads}
@@ -220,6 +233,7 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
             selected={view.day}
             onSelect={pickDay}
             formatTokens={format.tokens}
+            figuresInLegend={phone}
           />
         </div>
       </CardContent>
@@ -230,14 +244,16 @@ function UsageSummary({ usage }: { usage: MembersAgentUsageState }) {
 /**
  * The Agents tab's body in the usage view: the summary, then the page's
  * groups with only the agents the server answered for, each sorted, their
- * rows opening the agent's Usage tab.
+ * rows opening the agent's Usage tab. On a phone the rows are the phone's
+ * (MembersAgentUsagePhone), sorted from a menu.
  */
-export function MembersAgentUsageBody({ usage, groups, heading, openKey, onOpen }: {
+export function MembersAgentUsageBody({ usage, groups, heading, openKey, onOpen, phone = false }: {
   usage: MembersAgentUsageState;
   groups: readonly MemberGroup[];
   heading: (group: MemberGroup) => ReactNode;
   openKey: string | null;
   onOpen: (entry: MemberEntry) => void;
+  phone?: boolean;
 }) {
   const { formatMessage } = useIntl();
   const { load, figures } = usage;
@@ -265,15 +281,25 @@ export function MembersAgentUsageBody({ usage, groups, heading, openKey, onOpen 
     return (
       <section aria-busy="true" data-testid="members-usage-loading">
         <AfterSkeletonDelay>
-          <ListRowGroup className="mx-5 mt-4">
-            {Array.from({ length: 6 }, (_, index) => <AgentRowSkeleton key={index} />)}
-          </ListRowGroup>
+          {phone ? <SidebarCellList><SidebarRowsSkeleton rows={6} twoLine /></SidebarCellList> : (
+            <ListRowGroup className="mx-5 mt-4">
+              {Array.from({ length: 6 }, (_, index) => <AgentRowSkeleton key={index} />)}
+            </ListRowGroup>
+          )}
         </AfterSkeletonDelay>
       </section>
     );
   }
   if (usage.one) {
     return <div data-testid="members-usage-view"><MembersAgentUsageOne usage={usage} agent={usage.one} /></div>;
+  }
+  if (phone) {
+    return (
+      <div data-testid="members-usage-view" data-layout="phone">
+        <UsageSummary usage={usage} phone />
+        <MembersAgentUsagePhoneList usage={usage} figures={figures} groups={groups} heading={heading} onOpen={onOpen} />
+      </div>
+    );
   }
   return <UsageList usage={usage} figures={figures} groups={groups} heading={heading} openKey={openKey} onOpen={onOpen} />;
 }
@@ -324,7 +350,6 @@ function UsageList({ usage, figures, groups, heading, openKey, onOpen }: {
     );
     const byAgent = new Map<string, AgentRowUsage>();
     for (const [agentId, row] of figures.rows) {
-      const share = row.tokens !== null && figures.totalTokens !== null && figures.totalTokens > 0 ? row.tokens / figures.totalTokens : null;
       byAgent.set(agentId, {
         cells: (
           <>
@@ -332,7 +357,7 @@ function UsageList({ usage, figures, groups, heading, openKey, onOpen }: {
               <span className="sr-only">{labels.tokens}</span>
               <span className="font-mono text-mono-meta text-foreground tabular-nums" data-value="">{row.tokens === null ? format.dash : format.tokens(row.tokens)}</span>
             </span>
-            {cell(COL.share, labels.share, share === null ? format.dash : format.percent(share), "members-usage-share", formatMessage({ id: "members.usage.shareTitle" }))}
+            {cell(COL.share, labels.share, row.share === null ? format.dash : format.percent(row.share), "members-usage-share", formatMessage({ id: "members.usage.shareTitle" }))}
             {cell(COL.perTurn, labels.perTurn, row.perTurn === null ? format.dash : format.tokens(row.perTurn), "members-usage-per-turn")}
             {cell(
               COL.context,
@@ -366,15 +391,8 @@ function UsageList({ usage, figures, groups, heading, openKey, onOpen }: {
     return { row: (agentId: string) => byAgent.get(agentId)! };
   }, [figures, format, formatMessage, labels, today, view.day]);
 
-  // Only the listed agents the server answered for (and the filter keeps),
-  // each group sorted; a group's heading counts the rows it shows.
   const { selected } = usage;
-  const shown = useMemo(() => groups
-    .map((group) => {
-      const kept = group.entries.filter((entry) => figures.rows.has(entry.id) && (!selected || selected.has(entry.id)));
-      return { ...group, entries: sortUsageEntries(kept, figures.rows, sort, locale) };
-    })
-    .filter((group) => group.entries.length > 0), [figures.rows, groups, locale, selected, sort]);
+  const shown = useMemo(() => usageGroups(groups, figures.rows, selected, sort, locale), [figures.rows, groups, locale, selected, sort]);
 
   return (
     <div data-testid="members-usage-view">

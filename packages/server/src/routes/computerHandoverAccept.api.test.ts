@@ -22,7 +22,8 @@ import {
 import { findAttachedComputers } from "../services/accountDeletion/requests";
 import { findAccessRevokedMachineIds } from "../services/computerAgents";
 import { createAgent } from "../services/agentService";
-import { generateComputerApiKeyMaterial } from "../services/computerCredentialService";
+import { computerApiKeyFingerprint, generateComputerApiKeyMaterial } from "../services/computerCredentialService";
+import { setMachineConnectionDropHandler, type MachineConnectionDropOptions, type MachineConnectionDropReason } from "../replicaRouter";
 import { designateComputerHandover } from "../services/computerHandoverService";
 import { registerMachine } from "../services/machineService";
 import { removeMember } from "../services/serverService";
@@ -393,6 +394,22 @@ async function acceptFor(app: App, s: Awaited<ReturnType<typeof seedServer>>, bo
   const { token } = await migrateToken(app, await s.bearer(s.designee.id), s.server.id, { handoverId: handover.id, computerId: box.computer.id });
   return { handover, token, res: await accept(app, box.key, token) };
 }
+
+test("accept closes the socket the old key opened on every replica, and keeps one the new key opened", async ({ app, seed }) => {
+  const s = await seedServer(app, seed);
+  const drops: Array<[string, MachineConnectionDropReason, MachineConnectionDropOptions | undefined]> = [];
+  setMachineConnectionDropHandler((machineId, reason, options) => { drops.push([machineId, reason, options]); });
+  try {
+    const { res } = await acceptFor(app, s);
+    assert.equal(res.status, 201, res.text);
+    assert.deepEqual(drops, [
+      [s.box.machine.id, "credential_rotated", undefined],
+      [s.box.machine.id, "computer_key_rotated", { keepComputerKeyFingerprint: computerApiKeyFingerprint(res.body.apiKey) }],
+    ]);
+  } finally {
+    setMachineConnectionDropHandler(null);
+  }
+});
 
 test("the registrant moves with the handover: machines.user_id (and the owner it also was) is the designee's, and the answer and the audit say what that means", async ({ app, seed }) => {
   const s = await seedServer(app, seed);

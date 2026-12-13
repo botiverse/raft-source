@@ -20,9 +20,12 @@ import {
   type ManagedMcpToolCatalogEntry,
   type AppAgentAccess,
   type McpAppListItem,
+  type McpAppStatusReason,
   type ServerRole,
+  APP_NAME_MAX_LENGTH,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
+import { assertMcpAppNameAllowed } from "./managedMcpAppName";
 import {
   actionCards,
   agents,
@@ -35,7 +38,7 @@ import {
 } from "../db/schema";
 import { actorHasServerCapabilityInServer, agentAppAccessActingAs, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { listedServerAgent } from "./agentMemberListPolicy";
-import { ManagedMcpGatewayError, validateManagedMcpEndpoint } from "./managedMcpGateway";
+import { ManagedMcpGatewayError, managedMcpToolSummary, validateManagedMcpEndpoint } from "./managedMcpGateway";
 import { loadConnectionAgentsForViewer, type McpAccountAgent } from "./managedMcpAccountsService";
 import { listManagedMcpConnections, type ManagedMcpConnectionView } from "./managedMcpConnectionService";
 import { liveUserDisplayName } from "./managedMcpSignedInBy";
@@ -44,6 +47,7 @@ import { managedMcpOAuthClientSettingsForApp } from "./managedMcpOAuthClientMode
 import {
   admitFromRows,
   applyMcpAppServerChange,
+  assertMcpLegacyWriteAllowed,
   assertTemplateFieldsUnchanged,
   deleteManagedMcpServer,
   insertMcpAppRow,
@@ -58,12 +62,17 @@ import {
 } from "./managedMcpService";
 import { MCP_APP_CHECK_WAIT_MS, mcpAppCheckIsFresh, withMcpAppCheckClaim, type McpAppCheckClaimBackend } from "./managedMcpAppCheckGate";
 import { probeManagedMcpEndpointWithCatalog, type McpProbeResult } from "./managedMcpProbe";
+import { fetchMcpServerIcon } from "./managedMcpServerIcon";
+import { MCP_SUGGESTED_TEXT_MAX_CHARS, publicMcpServerInfo, type McpServerSuggestion } from "./managedMcpServerSuggestion";
 import { mcpPersonalAccountsEnabled } from "./managedMcpPersonalAccounts";
 import { findActiveMcpAppTemplate, findMcpAppTemplate, mcpAppTemplatePublisherNames } from "./mcpAppTemplates";
 import { normalizeAppDescription, normalizeWhenToUse, storeIntegrationLogo } from "./oauthService";
 import { getCdnStorage, getStorage } from "./storageService";
+import { purgePublicCdnAssetKeyBestEffort } from "./cloudflareCachePurge";
 import { clientLogoUrl } from "../config/privacyMode";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { hasHiddenNameCharacter, oneLineNameLength } from "./oneLineName";
+import { visibleManagedMcpAccountLabel } from "./managedMcpAccountLabel";
 
 type AppRow = typeof managedMcpServers.$inferSelect;
 type CredentialAuthStatus = (typeof managedMcpCredentials.$inferSelect)["authStatus"];
@@ -96,7 +105,15 @@ export interface McpAppView {
     transport: typeof MANAGED_MCP_TRANSPORT;
     authKind: ManagedMcpAuthMode;
     requiredHeaderNames: string[];
-    serverInfo: AppRow["serverInfo"];
+    /** Without `suggested`, which is the next field's. */
+    serverInfo: ReturnType<typeof publicMcpServerInfo>;
+    /**
+     * What the server said about itself in its last handshake that wrote the catalogue (the probe at
+     * create, a team account's sign-in or API key, a check): for the add flow to pre-fill the profile
+     * (list-02). Untrusted, sanitized plain text. Only for a viewer who manages integrations; null
+     * for anyone else, or when the server said nothing usable. Never applied to the profile by Raft.
+     */
+    suggested: McpServerSuggestion | null;
     authProbe: AppRow["authProbe"];
     /** This deployment has Raft's own OAuth client for this provider: Connections can sign in without one of their own. */
     raftOAuthClient: boolean;
@@ -104,7 +121,13 @@ export interface McpAppView {
     oauthClientMode: ManagedMcpOAuthClientMode | null;
     /** The template's steps for registering a client by hand (console link, scopes, note); null when it has none. */
     oauthClientSetup: ManagedMcpOAuthClientSetup | null;
-    health: { status: "reachable" | "unreachable" | "unknown"; checkedAt: string | null; error: string | null; latencyMs: number | null };
+    /**
+     * A recommended App's setup note (what to know before signing in), for where an account is connected; null when
+     * it has none, for an App added by URL, and for Google Workspace, whose Connection form has its own steps.
+     */
+    setupNote: string | null;
+    /** `reason`: why the App can't be used now, for every viewer (mcpAppStatusReason). */
+    health: { status: "reachable" | "unreachable" | "unknown"; checkedAt: string | null; error: string | null; latencyMs: number | null; reason: McpAppStatusReason | null };
     toolCount: number;
     /** `annotations`: the tool's boolean hints, absent when it declared none. */
     tools: Array<{ name: string; title?: string; description?: string; annotations?: NonNullable<ManagedMcpToolCatalogEntry["annotations"]> }>;
@@ -123,7 +146,7 @@ export interface McpAppView {
   /** `mcp_personal_accounts` on for this Server: whether the toggle and personal sign-in exist here. */
   personalAccounts: boolean;
   /**
-   * The account each of the viewer's own Agents (created by them, or their personal assistant) uses
+   * The account each of the viewer's own Agents (created by them; never a leftover personal assistant) uses
    * for this App now (R15: kind and label): null when it is refused. `connectionId` only when the
    * viewer may see it (a manager, or their own personal Connection).
    */
@@ -180,13 +203,64 @@ function toolAnnotations(tool: ManagedMcpToolCatalogEntry): NonNullable<ManagedM
   return Object.keys(hints).length > 0 ? hints : null;
 }
 
-function healthOf(app: AppRow): McpAppView["server"]["health"] {
+function healthOf(app: AppRow, accounts: McpAppAccountsReadiness): McpAppView["server"]["health"] {
   return {
-    status: app.lastCheckError ? "unreachable" : app.lastCheckedAt ? "reachable" : "unknown",
+    status: healthStatusOf(app),
     checkedAt: app.lastCheckedAt?.toISOString() ?? null,
     error: app.lastCheckError,
     latencyMs: app.lastLatencyMs,
+    reason: mcpAppStatusReason(app, accounts),
   };
+}
+
+function healthStatusOf(app: AppRow): McpAppView["server"]["health"]["status"] {
+  return app.lastCheckError ? "unreachable" : app.lastCheckedAt ? "reachable" : "unknown";
+}
+
+/** What decides whether a viewer can use the App's account: the shared default's state, and their own. */
+export interface McpAppAccountsReadiness {
+  /** The App's shared default Connection's status; null when it has none. */
+  defaultStatus: CredentialAuthStatus | null;
+  /** That default had a sign-in that stopped working (mcpConnectionSignInLapsed). */
+  defaultLapsed: boolean;
+  /** The viewer has a personal Connection for the App that is signed in and ready. */
+  viewerPersonalReady: boolean;
+  /** The viewer has a personal Connection for the App whose sign-in stopped working. */
+  viewerPersonalLapsed: boolean;
+}
+
+/**
+ * A Connection that was signed in and stopped working: `expired` (the provider refused the token),
+ * or `error` while someone's sign-in is still recorded (a sign-in again that failed). Never signed
+ * in, signed out, or dropped by an address change is not lapsed (`needs_auth`, no signer).
+ */
+export function mcpConnectionSignInLapsed(connection: { status: CredentialAuthStatus; signedIn: boolean }): boolean {
+  return connection.status === "expired" || (connection.status === "error" && connection.signedIn);
+}
+
+/**
+ * Why the App can't be used now (McpAppStatusReason), for every viewer. In order: the App turned
+ * off; then, for an App that needs an account and has neither a ready shared default nor the
+ * viewer's own ready account, an API key to enter, a sign-in that lapsed (the default's or the
+ * viewer's own), or one never made; then a failed last check. The check signs in with the shared
+ * default, so its failure counts as "can't connect" only while that default is ready (or the App
+ * needs none): behind a not-ready default it is the sign-in, not the server. Derived on read from
+ * the App row and its Connections; nothing new is stored. Names no account, signer or error. It
+ * describes the App's default and the viewer's own account, not a shared account pinned to one of
+ * the viewer's agents (the App view's `myAgents` says what each of their agents uses).
+ */
+export function mcpAppStatusReason(
+  app: Pick<AppRow, "enabled" | "authMode" | "lastCheckError">,
+  accounts: McpAppAccountsReadiness,
+): McpAppStatusReason | null {
+  if (!app.enabled) return "disabled";
+  const sharedReady = app.authMode === "none" || accounts.defaultStatus === "ready";
+  if (!sharedReady && !accounts.viewerPersonalReady) {
+    if (app.authMode === "headers") return "needs_api_key";
+    return accounts.defaultLapsed || accounts.viewerPersonalLapsed ? "sign_in_expired" : "needs_sign_in";
+  }
+  if (app.lastCheckError && sharedReady) return "unreachable";
+  return null;
 }
 
 async function loadApp(serverId: string, appId: string): Promise<AppRow> {
@@ -301,10 +375,11 @@ async function viewerAgentAccounts(serverId: string, app: AppRow, viewerUserId: 
     .where(and(
       eq(agents.serverId, serverId),
       isNull(agents.deletedAt),
-      or(
-        eq(agents.assistantOwnerUserId, viewerUserId),
-        and(isNull(agents.assistantOwnerUserId), eq(agents.creatorType, "user"), eq(agents.creatorId, viewerUserId)),
-      ),
+      // The viewer's own: created by them. A leftover personal assistant is nobody's, its owner's
+      // included, and is shown to no one (#proj-assistant:#41).
+      isNull(agents.assistantOwnerUserId),
+      eq(agents.creatorType, "user"),
+      eq(agents.creatorId, viewerUserId),
     ))
     .orderBy(asc(agents.createdAt), asc(agents.id));
   if (own.length === 0) return [];
@@ -371,13 +446,27 @@ async function viewerAgentAccounts(serverId: string, app: AppRow, viewerUserId: 
         kind: used.ownerKind,
         ...(seeId ? { connectionId: used.id } : {}),
         name: used.name,
-        label: used.accountLabel,
+        // The viewer's own Agent may use someone else's personal account: its label (their
+        // sign-in email) stays theirs and the server managers' (visibleManagedMcpAccountLabel).
+        label: visibleManagedMcpAccountLabel(used, { userId: viewerUserId, isServerManager: canManage }),
         ...(used.ownerKind === "personal" && used.ownerUserId
           ? { ownerUserId: used.ownerUserId, ownerDisplayName: ownerDisplayNameById.get(used.ownerUserId) ?? null }
           : {}),
       },
     };
   });
+}
+
+function accountsReadiness(connections: ManagedMcpConnectionView[], viewerUserId: string): McpAppAccountsReadiness {
+  const lapsed = (connection: ManagedMcpConnectionView) => mcpConnectionSignInLapsed({ status: connection.status, signedIn: connection.signedInBy !== null });
+  const defaultConnection = connections.find((connection) => connection.isServerDefault) ?? null;
+  const own = connections.filter((connection) => connection.ownerKind === "personal" && connection.owner?.userId === viewerUserId);
+  return {
+    defaultStatus: defaultConnection?.status ?? null,
+    defaultLapsed: defaultConnection !== null && lapsed(defaultConnection),
+    viewerPersonalReady: own.some((connection) => connection.status === "ready"),
+    viewerPersonalLapsed: own.some(lapsed),
+  };
 }
 
 export async function getMcpAppView(serverId: string, appId: string, viewerUserId: string): Promise<McpAppView> {
@@ -416,21 +505,18 @@ export async function getMcpAppView(serverId: string, appId: string, viewerUserI
       transport: MANAGED_MCP_TRANSPORT,
       authKind: app.authMode,
       requiredHeaderNames: app.requiredHeaderNames ?? [],
-      serverInfo: app.serverInfo,
+      serverInfo: publicMcpServerInfo(app.serverInfo),
+      suggested: canManage ? app.serverInfo?.suggested ?? null : null,
       authProbe: app.authProbe,
       raftOAuthClient: availableRaftOAuthClientKind(managedMcpOAuthClientPolicy(app.endpointUrl)) !== null,
       oauthClientMode: clientSettings.mode,
       oauthClientSetup: clientSettings.setup,
-      health: healthOf(app),
+      setupNote: clientSettings.setupNote,
+      health: healthOf(app, accountsReadiness(connections, viewerUserId)),
       toolCount: app.toolCatalog.length,
       tools: app.toolCatalog.map((tool) => {
         const annotations = toolAnnotations(tool);
-        return {
-          name: tool.name,
-          ...(tool.title ? { title: tool.title } : {}),
-          ...(tool.description ? { description: tool.description } : {}),
-          ...(annotations ? { annotations } : {}),
-        };
+        return { ...managedMcpToolSummary(tool), ...(annotations ? { annotations } : {}) };
       }),
       enabled: app.enabled,
     },
@@ -452,6 +538,10 @@ export async function getMcpAppView(serverId: string, appId: string, viewerUserI
   };
 }
 
+/** mcpConnectionSignInLapsed over a `managed_mcp_credentials` row. */
+const lapsedSql = sql`(${managedMcpCredentials.authStatus} = 'expired' OR (${managedMcpCredentials.authStatus} = 'error' AND ${managedMcpCredentials.signedInByUserId} IS NOT NULL))`;
+const ownPersonalSql = (userId: string) => sql`(${managedMcpCredentials.ownerKind} = 'personal' AND ${managedMcpCredentials.ownerUserId} = ${userId})`;
+
 /**
  * `viewerUserId`: the person viewing the list. The default Connection's status is shown only to
  * someone who manages integrations, as getMcpAppView shows Connections; null hides it.
@@ -469,6 +559,15 @@ export async function listMcpApps(serverId: string, viewerUserId: string | null)
         visibleCount: sql<number>`(count(*) FILTER (WHERE ${managedMcpCredentials.ownerKind} = 'shared'${viewerUserId ? sql` OR ${managedMcpCredentials.ownerUserId} = ${viewerUserId}` : sql``}))::int`,
         // At most one default per App (idx_managed_mcp_credentials_default).
         defaultStatus: sql<CredentialAuthStatus | null>`(array_agg(${managedMcpCredentials.authStatus}) FILTER (WHERE ${managedMcpCredentials.isServerDefault}))[1]`,
+        // For `status.reason` (mcpAppStatusReason): the default's sign-in lapsed, and the viewer's own
+        // account for this App is ready, or lapsed (mcpConnectionSignInLapsed in SQL).
+        defaultLapsed: sql<boolean>`coalesce(bool_or(${managedMcpCredentials.isServerDefault} AND ${lapsedSql}), false)`,
+        viewerPersonalReady: viewerUserId
+          ? sql<boolean>`coalesce(bool_or(${ownPersonalSql(viewerUserId)} AND ${managedMcpCredentials.authStatus} = 'ready'), false)`
+          : sql<boolean>`false`,
+        viewerPersonalLapsed: viewerUserId
+          ? sql<boolean>`coalesce(bool_or(${ownPersonalSql(viewerUserId)} AND ${lapsedSql}), false)`
+          : sql<boolean>`false`,
       })
       .from(managedMcpCredentials)
       .where(eq(managedMcpCredentials.serverId, serverId))
@@ -490,11 +589,17 @@ export async function listMcpApps(serverId: string, viewerUserId: string | null)
     source: sourceOf(app, publishers),
     endpointHost: endpointHostOf(app.endpointUrl),
     status: {
-      health: healthOf(app).status,
+      health: healthStatusOf(app),
       toolCount: app.toolCatalog.length,
       connectionCount: (canManage ? counts.get(app.id)?.count : counts.get(app.id)?.visibleCount) ?? 0,
       actionNeeded: cards.get(app.id) ?? 0,
       defaultConnectionStatus: canManage ? counts.get(app.id)?.defaultStatus ?? null : null,
+      reason: mcpAppStatusReason(app, {
+        defaultStatus: counts.get(app.id)?.defaultStatus ?? null,
+        defaultLapsed: counts.get(app.id)?.defaultLapsed === true,
+        viewerPersonalReady: counts.get(app.id)?.viewerPersonalReady === true,
+        viewerPersonalLapsed: counts.get(app.id)?.viewerPersonalLapsed === true,
+      }),
     },
   }));
 }
@@ -505,17 +610,24 @@ function invalid(message: string): never {
   throw new ManagedMcpServiceError(message, "managed_mcp_app_invalid");
 }
 
-function normalizeProfile(input: McpAppProfileInput, requireName: boolean) {
+/** `previousName`: on an update, the App's stored name; keeping it is not checked again (oneLineName.ts). */
+function normalizeProfile(input: McpAppProfileInput, requireName: boolean, previousName?: string) {
   const out: Partial<Pick<AppRow, "name" | "description" | "homepageUrl" | "category" | "whenToUse">> = {};
   if (input.name !== undefined || requireName) {
     const name = typeof input.name === "string" ? input.name.trim() : "";
-    if (!name || name.length > 120) invalid("profile.name is required (at most 120 characters)");
+    if (!name) invalid(`profile.name is required (at most ${APP_NAME_MAX_LENGTH} characters)`);
+    // At most APP_NAME_MAX_LENGTH characters, as for every other App; the server's suggestion is cut to
+    // it (managedMcpServerSuggestion.suggestedName), so a suggestion saves as it is. A longer name stored
+    // before this limit, kept unchanged, still saves.
+    if (name !== previousName && oneLineNameLength(name) > APP_NAME_MAX_LENGTH) invalid(`profile.name can be at most ${APP_NAME_MAX_LENGTH} characters`);
     // An App's name is one line, as for every other App (oauthService.assertAppNameOneLine).
     if (AGENT_BODY_LINE_SEPARATOR.test(name)) invalid("profile.name must be one line: remove the line break");
+    // Nor invisible or direction-changing characters, which would make one App's name look like another's.
+    if (name !== previousName && hasHiddenNameCharacter(name)) invalid("profile.name must be one line, without line breaks or invisible characters");
     out.name = name;
   }
   if (input.description !== undefined) {
-    if (input.description !== null && (typeof input.description !== "string" || input.description.length > 4_000)) invalid("profile.description is invalid");
+    if (input.description !== null && (typeof input.description !== "string" || input.description.length > MCP_SUGGESTED_TEXT_MAX_CHARS)) invalid("profile.description is invalid");
     out.description = normalizeAppDescription(input.description);
   }
   if (input.homepageUrl !== undefined) {
@@ -557,15 +669,9 @@ function normalizeRequiredHeaderNames(value: unknown): string[] {
   return names.sort((left, right) => left.localeCompare(right));
 }
 
-async function assertNameFree(serverId: string, name: string, exceptId?: string): Promise<void> {
-  const [taken] = await getDb()
-    .select({ id: managedMcpServers.id })
-    .from(managedMcpServers)
-    .where(and(eq(managedMcpServers.serverId, serverId), eq(managedMcpServers.name, name)))
-    .limit(1);
-  if (taken && taken.id !== exceptId) {
-    throw new ManagedMcpServiceError("An MCP App with this name already exists", "managed_mcp_app_name_taken");
-  }
+/** Not Raft's name, nor another App's here or one that reads as it (managedMcpAppName.ts). */
+async function assertNameFree(serverId: string, name: string, app?: { id: string; name: string }): Promise<void> {
+  await assertMcpAppNameAllowed({ serverId, name, ...(app ? { exceptId: app.id, previousName: app.name } : {}) });
 }
 
 /* ------------------------------------------------------------------ create */
@@ -651,7 +757,7 @@ export async function createMcpApp(input: {
       sourceKind: "url",
       ...(authKind === "headers" ? { requiredHeaderNames: normalizeRequiredHeaderNames(input.requiredHeaderNames ?? probe.suggestedHeaderNames) } : {}),
       ...(probe.oauth ? { authProbe: probe.oauth } : {}),
-      ...(probe.serverInfo ? { serverInfo: probe.serverInfo } : {}),
+      ...(probe.serverInfo ? { serverInfo: { ...probe.serverInfo, ...(probe.suggested ? { suggested: probe.suggested } : {}) } } : {}),
       lastLatencyMs: probe.latencyMs,
     };
   }
@@ -706,8 +812,8 @@ export async function updateMcpApp(input: {
   }
   if (input.patch.enabled !== undefined && typeof input.patch.enabled !== "boolean") invalid("enabled must be a boolean");
   const app = await loadApp(input.serverId, input.appId);
-  const profile = normalizeProfile((profilePatch ?? {}) as McpAppProfileInput, false);
-  if (profile.name !== undefined) await assertNameFree(input.serverId, profile.name, app.id);
+  const profile = normalizeProfile((profilePatch ?? {}) as McpAppProfileInput, false, app.name);
+  if (profile.name !== undefined) await assertNameFree(input.serverId, profile.name, app);
   let endpointUrl: string | undefined;
   if (input.patch.endpointUrl !== undefined) {
     if (typeof input.patch.endpointUrl !== "string") invalid("endpointUrl must be a string");
@@ -768,6 +874,8 @@ export async function setMcpAppServerVouch(input: {
   vouched: boolean;
 }): Promise<McpAppServerVouchResult> {
   return getDb().transaction(async (tx) => {
+    // The account model gives the shared account to every agent not excluded: no vouch to change.
+    await assertMcpLegacyWriteAllowed(tx, input.serverId, "vouch");
     const [app] = await tx.select({
       id: managedMcpServers.id,
       serverId: managedMcpServers.serverId,
@@ -856,7 +964,11 @@ export async function deleteMcpApp(serverId: string, appId: string): Promise<voi
 
 function removeStoredLogo(storageKey: string): void {
   const storage = getCdnStorage() || getStorage();
-  if (storage) void storage.delete(storageKey).catch(() => undefined);
+  if (storage) {
+    void storage.delete(storageKey)
+      .then(() => purgePublicCdnAssetKeyBestEffort(storageKey))
+      .catch(() => undefined);
+  }
 }
 
 /**
@@ -882,6 +994,22 @@ export async function updateMcpAppLogo(input: { serverId: string; userId: string
   });
   if (previous && previous !== nextLogo.logoStorageKey) removeStoredLogo(previous);
   return getMcpAppView(input.serverId, input.appId, input.userId);
+}
+
+/**
+ * Makes the server's own icon (`server_info.suggested.iconUrl`) the App's logo, on a manager's
+ * request (list-02): fetched through the SSRF-safe fetch (fetchMcpServerIcon), re-encoded and
+ * stored like an uploaded logo.
+ */
+export async function applyMcpAppServerIcon(
+  input: { serverId: string; userId: string; appId: string },
+  deps: { fetchIcon?: (iconUrl: string) => Promise<Buffer> } = {},
+): Promise<McpAppView> {
+  const app = await loadApp(input.serverId, input.appId);
+  const iconUrl = app.serverInfo?.suggested?.iconUrl;
+  if (!iconUrl) throw new ManagedMcpServiceError("This MCP server suggested no icon", "managed_mcp_server_icon_unavailable");
+  const icon = await (deps.fetchIcon ?? fetchMcpServerIcon)(iconUrl);
+  return updateMcpAppLogo({ ...input, fileBuffer: icon });
 }
 
 /** Removes an uploaded logo. An App made from a Raft template goes back to the template's logo. */

@@ -7,14 +7,15 @@ import type { ConversationInboxItem, InboxFilter, InboxItem } from "../../store/
 import { inboxItemChannelId } from "../../store/inboxItem";
 import { useScopeMarkedUnread } from "../../store/markedUnreadStore";
 import { QuietUnreadDot } from "../../components/layout/QuietUnreadDot";
-import { InboxItemBody, InboxItemContent, InboxItemHeading, InboxItemHoverTarget, InboxItemMarks, InboxItemSender, InboxItemTitle, InboxItemTrigger, MessageItemSearchMatch, InboxItem as RaftInboxItem, SidebarItemCount, SidebarItemIndicator } from "@botiverse/raft-ui";
+import { InboxItemBody, InboxItemContent, InboxItemHeading, InboxItemHoverTarget, InboxItemMarks, InboxItemSender, InboxItemTitle, InboxItemTrigger, MessageItemSearchMatch, InboxItem as RaftInboxItem, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta } from "@botiverse/raft-ui";
 import { UnfollowThreadIcon } from "@botiverse/ricons";
-import { InboxItemLine, InboxItemStatus } from "@botiverse/raft-ui/wip";
+import { InboxItemLine, InboxItemLocation, InboxItemStatus } from "@botiverse/raft-ui/wip";
 import { useMessageStore } from "../../store/messageStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import { useLoungeAgentId } from "../../store/useStoredChannel";
-import { useLoungeRefName, useLoungeTitle } from "../../components/agent/agentLounge";
+import { useLoungeRefName } from "../../components/agent/agentLounge";
+import { useChannelDisplayNameOf } from "../../components/agent/channelDisplayName";
 import type { Channel } from "../../store/channelStore";
 import { useAgentStore, useAppBotAgent } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
@@ -37,15 +38,18 @@ import type { LongPressCoords } from "../../hooks/useLongPress";
 import { ROW_SWIPE_ACTION_ATTR, ROW_SWIPE_BUTTON_WIDTH, useRowSwipe } from "../../hooks/useRowSwipe";
 import { canMuteActivityRow, canSwipeActivityRowRead, canUnfollowActivityRow, toggleActivityRowRead } from "../../components/thread/inboxRowActions";
 import { delegatedByOf, formatDelegatedSender, isRetractedPreviewOf } from "../../components/message/delegatedMessage";
+import { useLocalMessageDeletes } from "../../components/message/localMessageDeletes";
 import { formatTaskConversationRef, isTaskConversationItem } from "../../utils/taskConversation";
 import { useTaskConversationTask } from "../../components/task/useTaskConversationTask";
 import { ActivityRowTime } from "./ActivityRowTime";
 import { inboxItemTime } from "./activityDayGroups";
 import { InboxRowDone } from "./InboxRowDone";
 import { TaskWaitingStatus } from "./TaskWaitingStatus";
+import { WaitingOnYouTag } from "../../components/thread/WaitingOnYouTag";
+import { useToAnswerWaitingIn } from "../../store/toAnswerWaiting";
 import { shownTaskWaiting } from "../../utils/taskWaiting";
 import { trackActivityAction } from "../../analytics/entries";
-import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_QUIET_BUTTON_CLASS, SWIPE_ROW_CLASS, SWIPE_START_BUTTON_CLASS, SWIPE_START_LABEL_CLASS, SWIPE_START_LAYER_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, asThreadItem, itemKey, itemUnreadCount, useMergedRowRef } from "./inboxRowShared";
+import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_QUIET_BUTTON_CLASS, SWIPE_ROW_CLASS, SWIPE_START_BUTTON_CLASS, SWIPE_START_LABEL_CLASS, SWIPE_START_LAYER_CLASS, TOUCH_NO_DONE_ROOM_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, asThreadItem, itemKey, itemUnreadCount, useMergedRowRef } from "./inboxRowShared";
 import type { RowSwipeProps } from "./inboxRowShared";
 import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 
@@ -112,7 +116,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   searchQuery: string;
   onOpen: (e: React.MouseEvent | ReactKeyboardEvent, item: InboxItem) => void;
   onDone: (item: InboxItem) => void;
-  /** A phone: the row's actions are the buttons its swipes uncover (left: Done and the rest; right: Read or Unread), and its press-and-hold menu, with no button shown in the row. */
+  /** A touch screen, at any width: the row's actions are the buttons its swipes uncover (left: Done and the rest; right: Read or Unread), and its press-and-hold menu, with no button shown in the row. */
   swipe?: RowSwipeProps;
   onContextMenu: (e: React.MouseEvent, item: InboxItem) => void;
   /** Press-and-hold on a touch screen opens the same menu right-click opens. */
@@ -164,11 +168,22 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   // Agent Lounge: a Lounge row (or a thread in one) is named and drawn as
   // its agent's Lounge. The Lounge is in neither list above: the store's
   // Lounge slice, or the agent DM row that carries it, says whose it is.
-  const rowLoungeAgentId = useLoungeAgentId(item.kind === "dm" ? null : rowConversationId);
-  const rowLoungeTitle = useLoungeTitle(rowLoungeAgentId);
+  // The server's word on the row (`loungeAgent`) also says it of a Lounge the stores don't hold.
+  const rowServerLounge = item.kind === "dm" || item.kind === "mention_action" ? null : item.loungeAgent ?? null;
+  const rowLoungeAgentId = useLoungeAgentId(item.kind === "dm" ? null : rowConversationId) ?? rowServerLounge?.id ?? null;
+  // Named by channelDisplayName (the row's `loungeAgent` first): never by a Lounge's slug.
+  const rowPlace = useChannelDisplayNameOf(item.kind === "dm"
+    ? null
+    : {
+      id: rowConversationId,
+      loungeAgentId: rowLoungeAgentId,
+      loungeAgent: rowServerLounge,
+      name: (item.kind === "thread" ? item.parentChannelName : item.channelName) ?? "",
+    });
+  const rowLoungeTitle = rowPlace?.isLounge ? rowPlace.text : null;
   // A task in a Lounge is addressed `lounge:@agent:#7`, by its agent's current name.
   const taskLoungeAgentName = useLoungeRefName(taskConversation?.parentChannelId ?? null);
-  const channelLabel = rowLoungeTitle ?? itemFilterChannelLabel(item, channels, dmChannels);
+  const channelLabel = rowLoungeTitle ?? itemFilterChannelLabel(item, channels, dmChannels, formatMessage);
   const titleLabel = (() => {
     if (item.kind === "thread") return null;
     if (rowLoungeTitle) return rowLoungeTitle;
@@ -278,16 +293,40 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
       : item.lastMessagePreview;
   const activityPreview = item.kind === "thread" ? item.latestActivityPreview : preview;
   const retractedLine = formatMessage({ id: "message.delegated.retracted" });
+  // Delete for me (#proj-chat:#65, slock#18123): a thread whose root this
+  // person hid keeps its row with an empty root preview (`hiddenForMe`), and a
+  // preview of a message they hid is empty too; either reads as the muted
+  // "deleted for you" line, never a blank one. A hide on this device shows at
+  // once, before the server's next read.
+  const activityMessageId = item.kind === "thread" ? item.latestActivityMessageId : item.kind === "mention_action" ? null : item.lastMessageId;
+  const parentHiddenForMe = useLocalMessageDeletes((state) => item.kind === "thread" && (item.hiddenForMe === true || state.hiddenForMe[item.parentMessageId] === true));
+  // The server's own sign (#18123 c1b0ea8f): an Activity row whose latest
+  // message this person hid, with nothing visible before it, comes with
+  // `latestHiddenForMe` and its words and sender empty (otherwise its preview
+  // already falls back to the message before). A followed thread's row has no
+  // flag: its latest reply hidden comes with its words and sender empty. Only
+  // while the words are empty: a newer message moves the row on.
+  const activityCleared = item.kind !== "mention_action" && (activityPreview ?? "") === "" && (
+    item.latestHiddenForMe === true || (item.kind === "thread" ? !item.latestActivitySenderId : !item.lastMessageSenderId)
+  );
+  const activityHiddenLocally = useLocalMessageDeletes((state) => !!activityMessageId && state.hiddenForMe[activityMessageId] === true);
+  const activityHiddenForMe = activityCleared || activityHiddenLocally;
+  const hiddenForMeLine = formatMessage({ id: "message.deleted.forMeOnly" });
   // RFC 077: the server's flag for the row's latest message; an older server
   // has none, so the placeholder text decides. Nothing produces mention_action
   // rows at all (no server or transport producer), so they never show the line.
-  const activityRetracted = item.kind !== "mention_action"
-    && isRetractedPreviewOf(item.latestRetracted, activityPreview);
+  const activityRetractedLine = activityHiddenForMe
+    ? hiddenForMeLine
+    : item.kind !== "mention_action" && isRetractedPreviewOf(item.latestRetracted, activityPreview) ? retractedLine : undefined;
+  const activityRetracted = activityRetractedLine !== undefined;
   // Task #164: a row from the saved copy carries no message text (no preview,
   // no parent message). Its excerpt line keeps the sender alone, so the row
   // keeps its height, and a thread is titled by its channel.
   const hasActivityPreview = activityRetracted || (activityPreview ?? "").trim() !== "";
-  const parentRetracted = item.kind === "thread" && isRetractedPreviewOf(item.parentRetracted, item.parentMessagePreview);
+  const parentRetractedLine = parentHiddenForMe
+    ? hiddenForMeLine
+    : item.kind === "thread" && isRetractedPreviewOf(item.parentRetracted, item.parentMessagePreview) ? retractedLine : undefined;
+  const parentRetracted = parentRetractedLine !== undefined;
   const primaryContent = item.kind === "thread"
     ? !parentRetracted && (item.parentMessagePreview ?? "").trim() === ""
       ? formatMessage({ id: "thread.row.savedThreadTitle" }, { conversation: channelLabel })
@@ -295,7 +334,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
       : renderActivityPreview(
         item.parentMessagePreview,
         searchQuery,
-        parentRetracted ? retractedLine : undefined,
+        parentRetractedLine,
       )
     : titleLabel
       ? highlightActivitySearchText(titleLabel, searchQuery)
@@ -335,13 +374,17 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   // not activity: it changes nothing else on the row (place, time, preview,
   // unread).
   const taskWaiting = taskConversation ? shownTaskWaiting(taskConversation.waiting, conversationTask, currentUser?.id) : null;
+  // Cards in this conversation still waiting on the person (To answer's list, #raft-architecture:#65): a tag of its own, under every filter.
+  const toAnswerWaiting = useToAnswerWaitingIn(item.kind === "thread" ? item.threadChannelId : item.kind === "mention_action" ? null : item.channelId);
+  // A message hidden for me names no sender either.
+  const shownSenderLabel = activityHiddenForMe ? null : activitySenderLabel;
   const bodyContent = hasActivityPreview ? (
     <>
-      {activitySenderLabel ? <InboxItemSender>{activitySenderLabel}: </InboxItemSender> : null}
-      {renderActivityPreview(activityPreview, searchQuery, activityRetracted ? retractedLine : undefined)}
+      {shownSenderLabel ? <InboxItemSender>{shownSenderLabel}: </InboxItemSender> : null}
+      {renderActivityPreview(activityPreview, searchQuery, activityRetractedLine)}
     </>
-  ) : activitySenderLabel ? (
-    <InboxItemSender data-testid="conversation-card-sender-only">{activitySenderLabel}</InboxItemSender>
+  ) : shownSenderLabel ? (
+    <InboxItemSender data-testid="conversation-card-sender-only">{shownSenderLabel}</InboxItemSender>
   ) : null;
   // The sender's face before their name, so a row says who spoke
   // while the leading tile says the place: the channel, or a channel thread's
@@ -365,7 +408,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   ) : null;
   const listBodyContent = (
     <>
-      {senderAvatar && activitySenderLabel ? (
+      {senderAvatar && shownSenderLabel ? (
         <span className="mr-1 inline-flex align-[-2px]" data-testid="conversation-card-sender-avatar">
           {senderAvatar}
         </span>
@@ -387,6 +430,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   const bodyId = useId();
   const statusId = useId();
   const timeId = useId();
+  const waitingId = useId();
   // The row's menu opening (activity_action_selected open_menu, row_menu): a long press or a right-click.
   const handleLongPress = useCallback((coords: LongPressCoords) => {
     trackActivityAction("open_menu", "row_menu");
@@ -416,14 +460,15 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
     onContextMenu(event, item);
   }, [item, longPressSuppressClickRef, onContextMenu]);
   const handleDone = useCallback(() => onDone(item), [item, onDone]);
-  // On a phone the row swipes left to uncover its buttons (raft-design
-  // #785): Done, then Unfollow on a followed thread or Mute on a joined
-  // channel (or a DM that can be muted) whose activity isn't muted. It
-  // swipes right to uncover one button (#793): Read on an unread row, Unread
-  // on a read one, as its menu item. A row that couldn't be seen to switch
+  // On a touch screen, at any width (#proj-mobile:#481), the row swipes left
+  // to uncover its buttons (raft-design #785): Done, then Unfollow on a
+  // followed thread or Mute on a joined channel (or a DM that can be muted)
+  // whose activity isn't muted. It swipes right to uncover one button (#793):
+  // Read on an unread row, Unread on a read one, as its menu item. A row that couldn't be seen to switch
   // has no right swipe: an unfollowed thread (its menu has neither), a direct
   // mention (it has no read state of its own) or a muted conversation's row
-  // (drawn quiet, read or not). A full right swipe applies it and the row
+  // (drawn quiet: its grey count goes when read, but marked unread shows
+  // nothing, so a swipe back couldn't be seen; its menu still has Mark as Read). A full right swipe applies it and the row
   // stays where it is, with no toast: swiping again switches it back.
   // A long press that already opened the menu keeps the stroke.
   const swipeEnabled = rowSwipe !== undefined;
@@ -459,10 +504,10 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
   // layout. Its trigger covers the row and takes the clicks, keyboard focus and
   // focus ring; the time ends the first line and the marks the second; Mark as
   // Done (InboxRowDone) shows with a mouse while the row is hovered, holds focus
-  // or is open, and the time and marks move over for it. On a tablet's touch
-  // screen it rests in the row (the press-and-hold menu carries it too). On a
-  // phone the row has no button: Mark as Done is the left swipe and the
-  // press-and-hold menu's item (stdrc, raft-design #769).
+  // or is open, and the time and marks move over for it. On a touch screen, at
+  // any width, the row has no button at rest: Mark as Done is the left swipe
+  // and the press-and-hold menu's item (stdrc, raft-design #769; artin,
+  // #proj-mobile:#481), and the time and marks end on the content's edge.
   const rowProps = {
     ref: rowRef,
     "data-testid": "inbox-row",
@@ -488,7 +533,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
       data-testid="inbox-row-open"
       aria-current={active ? "true" : undefined}
       // The name says the status and the time in words, on screen or not.
-      aria-labelledby={[titleId, dmAppBot ? badgeId : null, bodyId, statusInMarks ? statusId : null, timeId].filter(Boolean).join(" ")}
+      aria-labelledby={[titleId, dmAppBot ? badgeId : null, bodyId, statusInMarks ? statusId : null, toAnswerWaiting > 0 ? waitingId : null, timeId].filter(Boolean).join(" ")}
       onClick={handleOpen}
       onKeyDown={handleKeyDown}
     />
@@ -602,7 +647,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
         serverPublicPageLive={serverPublicPageLive}
         loungeAgentId={rowLoungeAgentId}
       />
-      <InboxItemContent data-testid="conversation-card-content">
+      <InboxItemContent data-testid="conversation-card-content" className={TOUCH_NO_DONE_ROOM_CLASS}>
         <InboxItemHeading>
           {/* With a badge after it the title only takes the room it needs, so
               the badge sits right after the words; a long title truncates on
@@ -625,9 +670,16 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
                 channel. So does a task's, whose title is the task's own. */}
             {channelInBody ? (
               // A DM thread's face says the peer; screen readers still hear it.
-              <span className={threadDmChannel ? "sr-only" : "mr-1"} data-testid="conversation-card-subtitle">
-                {formatMessage({ id: "activity.list.threadChannel" }, { channel: subtitleContent })}
-              </span>
+              threadDmChannel ? (
+                <span className="sr-only" data-testid="conversation-card-subtitle">
+                  {formatMessage({ id: "activity.list.threadChannel" }, { channel: subtitleContent })}
+                </span>
+              ) : (
+                // In hint, and still hint when the row is unread (artin 2026-12-01).
+                <InboxItemLocation data-testid="conversation-card-subtitle">
+                  {formatMessage({ id: "activity.list.threadChannel" }, { channel: subtitleContent })}
+                </InboxItemLocation>
+              )
             ) : null}
             {dmChannel && senderId === dmChannel.peerId && !senderDelegatedBy && hasActivityPreview ? renderActivityPreview(activityPreview, searchQuery, activityRetracted ? retractedLine : undefined) : listBodyContent}
           </InboxItemBody>
@@ -642,8 +694,9 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
               />
             ) : statusInMarks && taskStatus !== null ? (
               // A task's state ends the excerpt's line, before the unread count,
-              // so it never takes room from the title. Under a 360px row it is
-              // its pixel, with the word in a tooltip and in the row's name.
+              // so it never takes room from the title. Where its word would leave
+              // the message no room for its place and sender (or under a 360px
+              // row) it is its pixel, with the word in a tooltip and in the row's name.
               <InboxItemStatus
                 id={statusId}
                 status={toRuiTaskStatus(taskStatus)}
@@ -653,6 +706,7 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
                 {formatMessage({ id: TASK_STATUS_UI[taskStatus]?.labelId ?? "task.status.todo" })}
               </InboxItemStatus>
             ) : null}
+            <WaitingOnYouTag id={waitingId} count={toAnswerWaiting} data-testid="conversation-card-waiting-on-you" />
             {hasThreadDraft ? (
               <Pencil size={12} aria-label={formatMessage({ id: "thread.row.draftTitle" })} data-testid="inbox-thread-draft-badge" />
             ) : null}
@@ -670,7 +724,17 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
               </Tooltip>
             ) : null}
             {muted ? (
-              <BellOff size={14} data-testid="conversation-card-muted" />
+              <>
+                <BellOff size={14} data-testid="conversation-card-muted" />
+                {/* Unread here still counts toward Activity's red dot (a channel's
+                    from before the mute, a followed thread's under a muted channel;
+                    #triage:#807, until #triage:#808): a grey mono number, as the
+                    sidebar's muted row, so the dot can be traced to this row. Its
+                    sidebar baseline nudge is dropped: the marks centre their items. */}
+                {unreadCount > 0 ? (
+                  <SidebarItemMeta className="translate-y-0 max-md:translate-y-0" data-testid="conversation-card-muted-count">{unreadCount}</SidebarItemMeta>
+                ) : null}
+              </>
             ) : unreadCount > 0 ? (
               <SidebarItemCount data-testid="conversation-card-new-badge">
                 {unreadCount}
@@ -684,7 +748,6 @@ function InboxRowImpl({ item, filter, searchQuery, onOpen, onDone, swipe: rowSwi
           </InboxItemMarks>
         </InboxItemLine>
         <InboxRowDone
-          phone={swipeEnabled}
           label={doneLabel}
           describedBy={item.kind === "thread" && !doneTaskName ? titleId : undefined}
           onDone={handleDone}

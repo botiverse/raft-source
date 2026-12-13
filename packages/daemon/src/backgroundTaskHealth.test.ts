@@ -4,6 +4,8 @@ import {
   BACKGROUND_TASK_SILENT_MS,
   BACKGROUND_TASK_START_SLACK_MS,
   backgroundTaskForSubagentRow,
+  openCallsAreEndedSubagents,
+  presumedEndedSubagentCallId,
   readDescendantEvidence,
   shouldTraceKeptCandidate,
   silentBackgroundTasks,
@@ -84,4 +86,23 @@ test("#oar-raft:#67: remote mcp_task is excluded from silent-task candidates and
     silentTaskVerdict({ startedAtMs: 0, taskKind: "mcp_task" }, { treeUnreadable: true }),
     { remove: false, descendantsAlive: null, treeUnreadable: true },
   );
+});
+
+test("#183: only an agent task removed with no live descendant names its open call as ended", () => {
+  const removed = { remove: true, descendantsAlive: 0, treeUnreadable: false };
+  assert.equal(presumedEndedSubagentCallId({ taskKind: "agent", parentToolUseId: "toolu_1" }, removed), "toolu_1");
+  assert.equal(presumedEndedSubagentCallId({ taskKind: "command", parentToolUseId: "toolu_1" }, removed), null, "a command task");
+  assert.equal(presumedEndedSubagentCallId({ parentToolUseId: "toolu_1" }, removed), null, "an unknown kind");
+  assert.equal(presumedEndedSubagentCallId({ taskKind: "agent" }, removed), null, "no call id");
+  assert.equal(presumedEndedSubagentCallId({ taskKind: "agent", parentToolUseId: "toolu_1" }, { remove: false, descendantsAlive: 1, treeUnreadable: false }), null, "kept");
+  assert.equal(presumedEndedSubagentCallId({ taskKind: "agent", parentToolUseId: "toolu_1" }, { remove: false, descendantsAlive: null, treeUnreadable: true }), null, "unreadable");
+});
+
+test("#183: the open calls hold no live work only when every one is an ended sub-agent call, one to one", () => {
+  const ended = new Set(["toolu_1", "toolu_2"]);
+  assert.equal(openCallsAreEndedSubagents({ outstandingToolUses: 1, openToolCallIds: ["toolu_1"] }, ended), true);
+  assert.equal(openCallsAreEndedSubagents({ outstandingToolUses: 2, openToolCallIds: ["toolu_1", "toolu_2"] }, ended), true);
+  assert.equal(openCallsAreEndedSubagents({ outstandingToolUses: 2, openToolCallIds: ["toolu_1", "call-bash"] }, ended), false, "a Bash call beside it");
+  assert.equal(openCallsAreEndedSubagents({ outstandingToolUses: 2, openToolCallIds: ["toolu_1"] }, ended), false, "a call with no id");
+  assert.equal(openCallsAreEndedSubagents({ outstandingToolUses: 0, openToolCallIds: [] }, ended), false, "no open call");
 });

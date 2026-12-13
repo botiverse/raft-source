@@ -22,28 +22,41 @@ import { onStoredSessionRejected } from "../utils/authSessionPolicy";
 import { observePreBundleBootRefreshTrace } from "../utils/webHttpClientTrace";
 import { RUNTIME_API_BASE } from "../runtimeEndpoints";
 import { readBootRefreshHandle } from "./bootRefresh";
-import { isBootTimingReported, markBootMilestone } from "./bootTiming";
+import { isBootTimingReported, markBootMilestone, markBootTablesRestored } from "./bootTiming";
 import { armFirstScreenGate, openFirstScreenGate } from "./deferredUi";
 import { fetchDeferredUiAfterFirstScreen } from "./deferredUiStart";
 import { openArtifactFromDevice, startArtifactPermalink } from "./openArtifactFromDevice";
 import { openServerFromDevice } from "./openServerFromDevice";
+import { startCachedFirstPaint } from "./cachedFirstPaint";
 import { bootRequestsServerListEarly, isAuthHandoffPage } from "./serverFrame";
+import { noteLocalTablesHydrationPromise } from "./localTablesReadiness";
+import { tryHydrateServerViewFromBootstrapSnapshot } from "./serverViewBootstrap";
 
 /**
  * The session and the first requests: what the device kept, the server and
  * conversation the address names, an expired token refreshed first, the code
  * the address needs. Resolves when the device's tables are back.
  */
-export function startSessionBoot(location: Location): Promise<void> {
+export function startSessionBoot(location: Location): Promise<unknown> {
   applyBootServerTheme(location.pathname);
   // The messages store reads replies for whoever the auth store has signed in,
   // from before the first request (store/signedInUser.ts).
   followSignedInUser();
+  // A secondary desktop server view can receive the verified session & server
+  // list synchronously from main-process memory so its first screen starts now.
+  const hydratedFromSnapshot = tryHydrateServerViewFromBootstrapSnapshot(location);
   // The local tables (store/localTables): the stored session's are put back from
   // the device, and the person's own row follows the auth store from now on.
+  // Its callers wait for the moment only; the row count is boot timing's.
   const localTablesHydrated = hydrateLocalTables(localTableSession());
+  // Boot timing's tables_ms and its coarse row bucket; beside the boot, not in its way.
+  void localTablesHydrated.then(markBootTablesRestored, () => {});
+  // Secondary server views wait on the same moment (boot/localTablesReadiness).
+  noteLocalTablesHydrationPromise(localTablesHydrated);
   // A server link opens its server from them, before GET /servers answers.
-  void openServerFromDevice(location, localTablesHydrated);
+  if (!hydratedFromSnapshot) void openServerFromDevice(location, localTablesHydrated);
+  // Raft Desktop's cached first paint (boot/cachedFirstPaint), step 0: reads its kept page, reports only.
+  startCachedFirstPaint(location, localTablesHydrated);
   // A page that opens on a non-home core route (Computers, Tasks, Activity,
   // Artifacts, Saved, Members) starts its code now, alongside the first
   // requests, not once MainLayout has rendered.
@@ -77,12 +90,14 @@ export function startSessionBoot(location: Location): Promise<void> {
   // link's `open` too, and the list its page enters the server from.
   if (!isAuthHandoffPage(location)) {
     observePreBundleBootRefreshTrace(readBootRefreshHandle(), RUNTIME_API_BASE);
-    void refreshExpiredTokenAtBoot().then((refreshed) => {
-      if (!refreshed) return;
-      void openServerFromDevice(location, localTablesHydrated);
-      const openedArtifact = openArtifactFromDevice(location);
-      if (bootRequestsServerListEarly(location) || openedArtifact) requestServerListEarly();
-    });
+    if (!hydratedFromSnapshot) {
+      void refreshExpiredTokenAtBoot().then((refreshed) => {
+        if (!refreshed) return;
+        void openServerFromDevice(location, localTablesHydrated);
+        const openedArtifact = openArtifactFromDevice(location);
+        if (bootRequestsServerListEarly(location) || openedArtifact) requestServerListEarly();
+      });
+    }
   }
   // A canonical Artifact link starts its page, and its one call (`open`) with the stored token, alongside /auth/me.
   startArtifactPermalink(location);

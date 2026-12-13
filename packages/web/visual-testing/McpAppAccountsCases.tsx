@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import api from "../src/api/client";
 import { McpAppAgentsAttention } from "../src/components/settings/mcpApps/McpAppAgentsAttention";
 import { McpAppConnectionsSection } from "../src/components/settings/mcpApps/McpAppConnectionsSection";
 import { McpAppMemberAccounts } from "../src/components/settings/mcpApps/McpAppMemberAccounts";
@@ -31,13 +32,24 @@ import { useAuthStore } from "../src/store/authStore";
 // attention (+ .dark): 640px, the words that warn or report an error, in their -strong inks: ops@acme.com
 // in error with the server's last error under it, and the "no connection" and "action needed" lines under
 // the App's Who can use it (McpAppAgentsAttention).
+//
+// sign-in-blocked (+ .dark, .zh, .zh.dark; #proj-desktop:#64): 640px, ops@acme.com's Sign in again clicked twice
+// over. Above, in Raft Desktop: no window is opened, the banner says to sign in from the web app, with Open in
+// browser. Below, in a browser that blocked the window and then Open sign-in page too: it says so, and Open
+// sign-in page stays to try again. Both are the real section; the case clicks for the person.
 
 const WIDE_CASE = "components.mcp-app-accounts.wide";
 const NARROW_CASE = "components.mcp-app-accounts.narrow";
 const MEMBER_CASE = "components.mcp-app-accounts.member";
 const ATTENTION_CASE = "components.mcp-app-accounts.attention";
 const ATTENTION_DARK_CASE = "components.mcp-app-accounts.attention.dark";
-export const MCP_APP_ACCOUNTS_CASE_IDS = [WIDE_CASE, NARROW_CASE, MEMBER_CASE, ATTENTION_CASE, ATTENTION_DARK_CASE] as const;
+const BLOCKED_CASES = [
+  "components.mcp-app-accounts.sign-in-blocked",
+  "components.mcp-app-accounts.sign-in-blocked.dark",
+  "components.mcp-app-accounts.sign-in-blocked.zh",
+  "components.mcp-app-accounts.sign-in-blocked.zh.dark",
+] as const;
+export const MCP_APP_ACCOUNTS_CASE_IDS = [WIDE_CASE, NARROW_CASE, MEMBER_CASE, ATTENTION_CASE, ATTENTION_DARK_CASE, ...BLOCKED_CASES] as const;
 type CaseId = (typeof MCP_APP_ACCOUNTS_CASE_IDS)[number];
 
 const APP_ID = "4f5a6b7c-8d9e-4f0a-9b2c-3d4e5f607182";
@@ -127,7 +139,70 @@ const ATTENTION_VIEW: McpAppView = {
   agentsSummary: { total: 4, usingDefault: 1, pinned: 1, noConnection: 1, off: 0, actionNeeded: 1 },
 };
 
-const WIDTH: Record<CaseId, number> = { [WIDE_CASE]: 640, [NARROW_CASE]: 360, [MEMBER_CASE]: 640, [ATTENTION_CASE]: 640, [ATTENTION_DARK_CASE]: 640 };
+const WIDTH: Record<CaseId, number> = {
+  [WIDE_CASE]: 640, [NARROW_CASE]: 360, [MEMBER_CASE]: 640, [ATTENTION_CASE]: 640, [ATTENTION_DARK_CASE]: 640,
+  ...Object.fromEntries(BLOCKED_CASES.map((id) => [id, 640])) as Record<(typeof BLOCKED_CASES)[number], number>,
+};
+
+const BLOCKED_VIEW: McpAppView = { ...VIEW, connections: VIEW.connections.slice(0, 2) };
+
+function isBlockedCase(caseId: CaseId): boolean {
+  return (BLOCKED_CASES as readonly string[]).includes(caseId);
+}
+
+/** Waits for an element in `root`, then clicks it (the case clicks for the person). */
+async function clickWhenShown(root: HTMLElement, selector: string): Promise<void> {
+  for (let tries = 0; tries < 100; tries += 1) {
+    const element = root.querySelector<HTMLElement>(selector);
+    if (element) {
+      element.click();
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+const SIGN_IN = "[data-testid='mcp-account-sign-in-c-ops']";
+const BANNER_ACTION = "[data-testid='mcp-connections-oauth-waiting'] button";
+
+/** Above: Sign in again in Raft Desktop. Below: in a browser that blocks the window, twice. */
+function SignInBlocked() {
+  const desktopRef = useRef<HTMLDivElement>(null);
+  const browserRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const host = window as unknown as { raftDesktop?: unknown };
+    const original = { post: api.post, get: api.get, open: window.open };
+    api.post = (async () => ({ data: { attemptId: "attempt-1", authorizationUrl: "https://mcp.notion.test/authorize" } })) as unknown as typeof api.post;
+    api.get = (async (url: string, ...rest: unknown[]) => (url.startsWith("/mcp/oauth/attempts/")
+      ? { data: { attemptId: "attempt-1", status: "pending", connectionId: null } }
+      : (original.get as (...args: unknown[]) => unknown)(url, ...rest))) as typeof api.get;
+    window.open = (() => null) as typeof window.open;
+    // StrictMode runs this twice: the first run stops at its cleanup.
+    let cancelled = false;
+    // useMcpOAuthSignIn reads Raft Desktop in the click itself (before any await): only that click is Desktop's.
+    host.raftDesktop = { isDesktop: true, openInSystemBrowser: () => {} };
+    desktopRef.current?.querySelector<HTMLElement>(SIGN_IN)?.click();
+    delete host.raftDesktop;
+    void (async () => {
+      if (cancelled || !browserRef.current) return;
+      await clickWhenShown(browserRef.current, SIGN_IN);
+      if (cancelled) return;
+      await clickWhenShown(browserRef.current, BANNER_ACTION);
+    })();
+    return () => {
+      cancelled = true;
+      delete host.raftDesktop;
+      Object.assign(api, { post: original.post, get: original.get });
+      window.open = original.open;
+    };
+  }, []);
+  return (
+    <div className="stack-y-6">
+      <div ref={desktopRef}><McpAppConnectionsSection view={BLOCKED_VIEW} canManage onReload={noReload} /></div>
+      <div ref={browserRef}><McpAppConnectionsSection view={BLOCKED_VIEW} canManage onReload={noReload} /></div>
+    </div>
+  );
+}
 
 async function noReload() {}
 
@@ -141,7 +216,7 @@ export function McpAppAccountsCase({ caseId }: { caseId: CaseId }) {
   return (
     <main className="min-h-screen bg-layer-canvas p-0 font-display text-foreground">
       <div data-visual-case={caseId} className="p-4" style={{ width: WIDTH[caseId] }}>
-        {caseId === MEMBER_CASE
+        {isBlockedCase(caseId) ? <SignInBlocked /> : caseId === MEMBER_CASE
           ? <McpAppMemberAccounts view={MEMBER_VIEW} onReload={noReload} />
           : caseId === ATTENTION_CASE || caseId === ATTENTION_DARK_CASE
             ? (

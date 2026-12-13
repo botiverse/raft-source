@@ -13,9 +13,9 @@ import {
   TabsTab,
 } from "@botiverse/raft-ui";
 import CloseButton from "../ui/CloseButton";
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
-import { Music, Plus, X } from "lucide-react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from "react";
+import { Music, X } from "lucide-react";
 import { useIntl } from "react-intl";
 import Banner from "../ui/Banner";
 import { XlsxPreviewEmpty } from "./XlsxPreviewEmpty";
@@ -24,33 +24,25 @@ import CrossOriginPdfFrame from "../ui/CrossOriginPdfFrame";
 import MarkdownContent from "../markdown/MarkdownContent";
 import { createMarkdownOutlineHeadingComponents, extractMarkdownOutline, MarkdownOutlineNav } from "../markdown/MarkdownOutline";
 import AttachmentTooltip from "./attachmentTooltip";
-import { AttachmentCommentsPanel } from "./AttachmentCommentsPanel";
-import { AttachmentCommentMargin } from "./AttachmentCommentMargin";
-import type { AttachmentCommentMarginActions } from "./AttachmentCommentMargin";
-import { useAttachmentComments } from "./useAttachmentComments";
-import {
-  captureNodeAnchor,
-  captureSelectionAnchor,
-  consumePendingVideoSeek,
-  registerHtmlRegionJumpHandler,
-  registerVideoTimestampJumpHandler,
-} from "./attachmentCommentAnchors";
-import type { CommentAnchor, StoredAnchor } from "./attachmentCommentAnchors";
+import { registerHtmlRegionJumpHandler } from "./attachmentCommentAnchors";
+import type { StoredAnchor } from "./attachmentCommentAnchors";
 import {
   ATTACHMENT_PREVIEW_EXTERNAL_LINK_COOLDOWN_MS,
-  openAttachmentPreviewExternalLink,
   validateAttachmentPreviewExternalLink,
 } from "./attachmentPreviewExternalLink";
 import LeavingRaftMark from "../ui/LeavingRaftMark";
 import type { AttachmentPreviewExternalLink } from "./attachmentPreviewExternalLink";
-import { createVideoSeekCoalescer } from "./videoTimestampSeekCoalesce";
+import { VideoPreviewBody } from "./video/VideoPreviewBody";
 import { useAttachmentPreviewBridge } from "./attachmentPreviewBridge";
+import { frameActivation, openLinkFromFrame } from "../../features/webPreview/frameLinks";
+import { useOwnerWindow } from "../../utils/ownerDocument";
 import type { DocumentAttachmentPreview } from "./attachmentPreview";
-import type { Message } from "../../store/messageStore";
 import { formatFileSizeBytes } from "../../utils/fileSizePresentation";
 import { mediaControlsCrashGuardProps } from "../../utils/desktopMediaControls";
 import { FileViewerHeader, FileViewerShell } from "../FileViewerShell";
 import { INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
+import { attachmentCommentSurface, PreviewCommentModeContext, useAttachmentPreviewChrome } from "./attachmentPreviewChrome";
+import type { PreviewCommentsContext } from "./attachmentPreviewChrome";
 
 /**
  * Attachment preview surfaces, extracted from MessageItem.
@@ -62,34 +54,6 @@ import { INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
  */
 
 export { DOCUMENT_PREVIEW_LABEL_ID, INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
-
-export type PreviewCommentsContext = {
-  attachmentId: string;
-  filename: string;
-  commentCount: number;
-  parentMessage: Pick<Message, "id" | "channelId" | "senderId" | "senderType">;
-};
-
-/**
- * Where a preview shows its comments (task #118). The margin, each comment
- * beside the passage it is about, needs a document Raft renders itself and
- * can measure, whose stored anchors name a place in it: Markdown (section +
- * quote), plain text (lines) and CSV (rows). Everything else keeps the side
- * panel: HTML and PDF render in a frame, a video has times not passages, an
- * image has no text, and a spreadsheet's row anchors don't say which sheet
- * they are on, so placing them could attach a comment to the wrong row.
- */
-export function attachmentCommentSurface(kind: DocumentAttachmentPreview["kind"]): "margin" | "panel" {
-  return kind === "markdown" || kind === "text" || kind === "csv" ? "margin" : "panel";
-}
-
-export const PreviewCommentModeContext = createContext<{
-  commentMode: boolean;
-  pendingAnchor: CommentAnchor | null;
-  pushAnchor: (anchor: CommentAnchor) => void;
-  getPendingAnchor: () => CommentAnchor | null;
-  openPanel: () => void;
-} | null>(null);
 
 export function AttachmentPreviewShell({
   filename,
@@ -119,270 +83,22 @@ export function AttachmentPreviewShell({
    * How those comments show: in the margin beside the document, or in the
    * side panel ({@link attachmentCommentSurface} decides per preview kind).
    */
-  commentsSurface?: "margin" | "panel";
+  commentsSurface?: "margin" | "panel" | "video";
   children: ReactNode;
 }) {
-  const { formatMessage } = useIntl();
+  const chrome = useAttachmentPreviewChrome({ layout, comments, commentsSurface });
   const browserFindLayout = layout === "browser-find";
-  // Margin comments replace the panel, its Preview/Comment mode, the drawer
-  // and the phone sheet: the header button only shows or hides them, and they
-  // show from the start (comments.md: a comment belongs beside its passage).
-  const marginComments = comments && commentsSurface === "margin" ? comments : undefined;
-  const panelComments = marginComments ? undefined : comments;
-  const [marginShown, setMarginShown] = useState(true);
-  // The shell loads the margin's comments (the panel loads its own): its
-  // header button acts on whether there are any. On a file with no comments
-  // yet it is how a comment on the whole file starts, and there is nothing to
-  // hide; once there are comments it shows and hides them.
-  const marginData = useAttachmentComments(marginComments?.attachmentId ?? null);
-  const marginActions = useRef<AttachmentCommentMarginActions>(null);
-  const startsFileComment = marginData.comments !== null
-    && marginData.comments.length === 0
-    && marginData.pendingComments.length === 0;
-  const onMarginComments = useCallback(() => {
-    if (startsFileComment) marginActions.current?.commentOnFile();
-    else setMarginShown((shown) => !shown);
-  }, [startsFileComment]);
-  const [commentsOpen, setCommentsOpen] = useState(false);
-  // Sticky after first open: the panel keeps its mounted content (and fetched
-  // comments) while the collapse animation runs and across reopen.
-  const [panelMounted, setPanelMounted] = useState(false);
-  const [pendingAnchor, setPendingAnchor] = useState<CommentAnchor | null>(null);
-  const pendingAnchorRef = useRef<CommentAnchor | null>(null);
-  // Stryker disable all: behavior is pinned by attachmentCommentsPanelAnchor.behavior (removed in the 2026-11 web DOM test prune); remaining dependency-array mutants are equivalent for this ref + stable setter callback.
-  const commitPendingAnchor = useCallback((anchor: CommentAnchor | null) => {
-    pendingAnchorRef.current = anchor;
-    setPendingAnchor(anchor);
-  }, []);
-  // Stryker restore all
-  // Stryker disable next-line ArrayDeclaration: closes only over pendingAnchorRef; adding a static dependency is equivalent.
-  const getPendingAnchor = useCallback(() => pendingAnchorRef.current, []);
-  // Preview/comment mode (task #16 slice 1, cindyz: explicit mode beats a
-  // hidden toggle for discoverability). Comment mode keeps the panel open and
-  // LIVE-captures selections in natively-rendered previews; preview mode
-  // leaves the artifact fully interactive. The HTML-iframe overlay arrives
-  // with slice 2 (bridge) — in slice 1 comment mode on HTML only opens the
-  // panel (unanchored comments, same as today).
-  const [mode, setMode] = useState<"preview" | "comment">("preview");
-  const commentMode = mode === "comment" && Boolean(panelComments);
-  // Selection made in natively-rendered previews is captured when a comment
-  // session starts as a STRUCTURAL anchor (task #15 — heading/line/row,
-  // carries its own quote, clickable jump-back). The v0 plain-quote draft
-  // prefill is retired (task #20): anchors carry the quote, and the inherited
-  // composer owns its draft. The HTML iframe's selection is unreachable
-  // across the sandbox by design — the comment-mode bridge covers it.
-  const captureSelectionContext = () => {
-    commitPendingAnchor(captureSelectionAnchor());
-  };
-  // Closing the panel ends the comment session: transient location state
-  // (pending anchor / quote) must die with it, or a stale "L5" chip from the
-  // last session silently re-targets the next comment (Dozy review of
-  // 866d82d3). The typed draft itself is preserved — only WHERE dies.
-  // Mobile bottom sheet (task #26, simplified to 2-state per cindyz 6/11):
-  // collapsed shows only the panel's control row (the row IS the sheet header,
-  // chevron included); half (45dvh) is the working state with the artifact
-  // still visible. There is no full state and no separate handle bar. Desktop
-  // (>= sm) ignores this entirely — the aside/right-drawer behavior is
-  // unchanged.
-  const [sheetState, setSheetState] = useState<"collapsed" | "half">("collapsed");
-  const closeComments = useCallback(() => {
-    setMode("preview");
-    commitPendingAnchor(null);
-    setCommentsOpen(false);
-    setSheetState("collapsed");
-  }, [commitPendingAnchor]);
-  const openComments = () => {
-    captureSelectionContext();
-    setPanelMounted(true);
-    setCommentsOpen(true);
-    setSheetState((s) => (s === "collapsed" ? "half" : s));
-  };
-  const enterCommentMode = () => {
-    if (!commentsOpen) openComments();
-    // Comment mode auto-opens the sheet to half so the composer is reachable
-    // while the artifact stays visible.
-    setSheetState((s) => (s === "collapsed" ? "half" : s));
-    setMode("comment");
-  };
-  // ONE AXIS (cindyz 6/11 16:28, supersedes the 98375fd7 contract): the
-  // sidebar follows the Preview/Comment segment — Preview closes it entirely
-  // (the toolbar badge button is gone; the segment is the only desktop entry;
-  // the mobile sheet keeps its own chevron for read-only opens).
-  const exitCommentMode = () => closeComments();
-  const captureLiveSelection = (e: React.MouseEvent) => {
-    if (!commentMode) return;
-    const anchor = captureSelectionAnchor();
-    if (anchor) {
-      commitPendingAnchor(anchor);
-      return;
-    }
-    // Tap-to-structure (task #26, coarse pointers only): with no text
-    // selection, the tapped line/row/section itself becomes the anchor.
-    // Desktop keeps selection as the only capture gesture — a mouse click
-    // is also how selections START, so click-anchoring there would thrash.
-    if (
-      typeof window !== "undefined"
-      && window.matchMedia("(pointer: coarse)").matches
-      && e.target instanceof Node
-    ) {
-      const tapped = captureNodeAnchor(e.target);
-      if (tapped) commitPendingAnchor(tapped);
-    }
-  };
-  // Touch reliability (task #26): after native long-press selection, lifting
-  // the finger or dragging the selection handles does NOT reliably fire
-  // mouseup on the scope container (iOS/Android). While comment mode is
-  // active, a debounced selectionchange listener captures the final range —
-  // captureSelectionAnchor() already returns null for selections outside the
-  // annotated preview structures, so the global listener stays scoped.
-  useEffect(() => {
-    if (!commentMode) return;
-    let timer: number | null = null;
-    const onSelectionChange = () => {
-      if (timer !== null) window.clearTimeout(timer);
-      // Debounced: selectionchange streams continuously while handles drag;
-      // capture once the selection settles.
-      timer = window.setTimeout(() => {
-        const anchor = captureSelectionAnchor();
-        if (anchor) commitPendingAnchor(anchor);
-      }, 300);
-    };
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => {
-      document.removeEventListener("selectionchange", onSelectionChange);
-      if (timer !== null) window.clearTimeout(timer);
-    };
-  }, [commentMode, commitPendingAnchor]);
-  // Stryker disable all: behavior is pinned by attachmentCommentsPanelAnchor.behavior (removed in the 2026-11 web DOM test prune); remaining dependency-array mutant is equivalent because commitPendingAnchor is stable by construction.
-  const pushAnchor = useCallback((anchor: CommentAnchor) => {
-    commitPendingAnchor(anchor);
-    setPanelMounted(true);
-    setCommentsOpen(true);
-  }, [commitPendingAnchor]);
-  // Stryker restore all
-  const openPanel = useCallback(() => {
-    setPanelMounted(true);
-    setCommentsOpen(true);
-  }, []);
-  // Stryker disable next-line ArrowFunction: anchor-clear sync is covered by attachment comment Playwright flows.
-  const clearPendingAnchor = useCallback(() => commitPendingAnchor(null), [commitPendingAnchor]);
-  const previewCommentCtx = useMemo(
-    // Stryker disable next-line ArrowFunction,ObjectLiteral: video timestamp pending-anchor propagation is covered by document attachment Playwright e2e.
-    () => ({ commentMode, pendingAnchor, pushAnchor, getPendingAnchor, openPanel }),
-    // Stryker disable next-line ArrayDeclaration: dependency freshness is exercised by the paused video timestamp Playwright flow.
-    [commentMode, pendingAnchor, pushAnchor, getPendingAnchor, openPanel],
-  );
-  const sheetControls = useMemo(
-    () => ({
-      expanded: sheetState === "half",
-      onToggle: () => {
-        if (sheetState === "collapsed") {
-          setPanelMounted(true);
-          setCommentsOpen(true);
-          setSheetState("half");
-        } else {
-          closeComments();
-        }
-      },
-    }),
-    [sheetState, closeComments],
-  );
-  // browser-find (markdown) scrolls the document body, so the panel rides as a fixed drawer instead of splitting the
-  // scroller. On narrow viewports both layouts use the same full-width drawer. Both comment surfaces are fixed over
-  // the viewer, in the lightbox after its body (FileViewerShell's overlay), so the body's scrollbar never sits on them.
-  const overlay = panelComments ? (
-    <PreviewCommentModeContext.Provider value={previewCommentCtx}>
-      {panelComments && browserFindLayout ? (
-        /* Desktop markdown right-drawer (the browser-find layout has no flex
-           aside): slides in/out via translate so the push-left padding and
-           drawer move as one gesture. Narrow viewports use the bottom sheet
-           below instead. */
-        <div
-          className={`pointer-events-auto fixed bottom-0 right-0 z-control hidden w-full max-w-80 border-l border-t border-line-seam bg-layer-canvas transition-transform duration-300 ease-in-out sm:block ${
-            commentsOpen ? "translate-x-0" : "translate-x-full"
-          }`}
-          style={{ top: "calc(56px + env(safe-area-inset-top, 0px))" }}
-          onClick={(e) => e.stopPropagation()}
-          // inert (not just aria-hidden) while offscreen: removes the
-          // composer/buttons from the tab order too (Dozy review).
-          inert={!commentsOpen}
-        >
-          {panelMounted ? (
-            <AttachmentCommentsPanel
-              attachmentId={panelComments.attachmentId}
-              filename={panelComments.filename}
-              parentMessage={panelComments.parentMessage}
-              pendingAnchor={pendingAnchor}
-              getPendingAnchor={getPendingAnchor}
-              onAnchorCleared={clearPendingAnchor}
-            />
-          ) : null}
-        </div>
-      ) : null}
-      {panelComments ? (
-        /* Mobile 2-state bottom sheet (task #26, cindyz simplification):
-           collapsed (h-14, the panel's 56px PanelHeader) keeps the panel's
-           header visible as the sheet header — that row is the mobile entry; half (45dvh) is the working
-           state with the artifact still visible above. No full state, no
-           separate handle bar. Height transitions keep it one continuous
-           surface. */
-        <div
-          data-message-affordance="attachment-comments-sheet"
-          className={`pointer-events-auto fixed inset-x-0 bottom-0 z-control flex flex-col border-t border-line-seam bg-layer-canvas transition-[height] duration-300 ease-in-out sm:hidden ${
-            sheetState === "half" ? "h-[45dvh]" : "h-14"
-          }`}
-          onClick={(e) => e.stopPropagation()}
-        >
-          {/* No separate handle bar (cindyz 6/11): the panel's own control
-              row IS the sheet header — its chevron (sheetControls) expands/
-              collapses, and the collapsed state hides the body via
-              display:none (out of tab order — no inert games needed). */}
-          <AttachmentCommentsPanel
-            attachmentId={panelComments.attachmentId}
-            filename={panelComments.filename}
-            parentMessage={panelComments.parentMessage}
-            pendingAnchor={pendingAnchor}
-            getPendingAnchor={getPendingAnchor}
-            onAnchorCleared={clearPendingAnchor}
-            // A chip jump on mobile means "show me the artifact": run the
-            // full session boundary (Dozy review of a3a79538).
-            onAnchorJump={closeComments}
-            collapsedBody={sheetState === "collapsed"}
-            sheetControls={sheetControls}
-          />
-        </div>
-      ) : null}
-    </PreviewCommentModeContext.Provider>
-  ) : null;
-
   return (
     <FileViewerShell
       onClose={onClose}
       layout={browserFindLayout ? "document" : "contained"}
       data-testid={browserFindLayout ? "attachment-preview-browser-find-scroll" : undefined}
       aria-label={filename}
-      overlay={overlay}
+      overlay={chrome.overlay}
       header={(
         <FileViewerHeader
           filename={filename}
-          {...(marginComments
-            ? {
-                // On a file with no comments it starts one, so it says so and
-                // is a plain button; once there are comments it shows and hides them.
-                commentsLabel: formatMessage({
-                  id: startsFileComment ? "message.attachmentComments.commentOnFile" : "message.attachmentComments.title",
-                }),
-                commentsOpen: startsFileComment ? undefined : marginShown,
-                commentsAffordance: "attachment-comments-toggle",
-                // Nothing to show and no way to add: no button.
-                onToggleComments: startsFileComment && !marginData.canComment ? undefined : onMarginComments,
-              }
-            : {
-                commentsLabel: formatMessage({ id: "message.messageItem.previewComment" }),
-                commentsOpen,
-                commentsAffordance: "attachment-preview-mode",
-                onToggleComments: panelComments ? (mode === "comment" ? exitCommentMode : enterCommentMode) : undefined,
-              })}
+          {...chrome.commentsHeader}
           copyText={copyText}
           onCopyError={onCopyError}
           onDownload={onDownload}
@@ -390,73 +106,7 @@ export function AttachmentPreviewShell({
         />
       )}
     >
-      <PreviewCommentModeContext.Provider value={previewCommentCtx}>
-      <div
-        // data-anchor-scope: anchor jumps resolve ids/line markers inside the
-        // ACTIVE preview only, never a background DOM (Dozy review note).
-        data-anchor-scope=""
-        // Comment mode live capture: every finished selection in a native
-        // renderer becomes the pending anchor (mouseup fires after the
-        // selection is final). No-op in preview mode.
-        onMouseUp={captureLiveSelection}
-        className={
-          browserFindLayout
-            ? `pointer-events-auto w-full max-w-[100dvw] overflow-x-clip bg-layer-sidebar transition-[padding-right] duration-300 ease-in-out ${
-                panelComments && commentsOpen ? "sm:pr-80" : ""
-              }`
-            : "pointer-events-auto relative min-h-0 w-full flex-1 overflow-hidden bg-layer-canvas"
-        }
-        onClick={(e) => e.stopPropagation()}
-      >
-        {marginComments ? (
-          <AttachmentCommentMargin
-            attachmentId={marginComments.attachmentId}
-            filename={marginComments.filename}
-            parentMessage={marginComments.parentMessage}
-            shown={marginShown || startsFileComment}
-            data={marginData}
-            actionsRef={marginActions}
-          >
-            {children}
-          </AttachmentCommentMargin>
-        ) : !browserFindLayout && panelComments ? (
-          /* Stable tree: children keep their tree position whether the panel
-             is open or closed, so toggling comments never remounts the
-             preview (a sandboxed HTML/PDF iframe would otherwise reload and
-             lose its state). The aside animates width so the content is
-             pushed left continuously — collapse/expand, not hide/show
-             (cindyz 6/10). Panel content rides at fixed width inside the
-             clipped aside so it never squishes mid-animation. */
-          <div className="flex h-full w-full">
-            <div className="h-full min-w-0 flex-1">{children}</div>
-            <aside
-              // inert while collapsed: the panel stays mounted for the width
-              // animation, but its controls (filter/resolve/composer) must
-              // leave the tab order and the accessibility tree (Dozy review).
-              inert={!commentsOpen}
-              className={`hidden h-full shrink-0 overflow-hidden border-line-seam transition-[width] duration-300 ease-in-out sm:block ${
-                commentsOpen ? "w-80 border-l" : "w-0 border-l-0"
-              }`}
-            >
-              <div className="h-full w-80">
-                {panelMounted ? (
-                  <AttachmentCommentsPanel
-                    attachmentId={panelComments.attachmentId}
-                    filename={panelComments.filename}
-                    parentMessage={panelComments.parentMessage}
-                    pendingAnchor={pendingAnchor}
-                    getPendingAnchor={getPendingAnchor}
-                    onAnchorCleared={clearPendingAnchor}
-                  />
-                ) : null}
-              </div>
-            </aside>
-          </div>
-        ) : (
-          children
-        )}
-      </div>
-      </PreviewCommentModeContext.Provider>
+      {chrome.body(children)}
     </FileViewerShell>
   );
 }
@@ -577,6 +227,7 @@ export function MarkdownPreviewPane({
   previewByteLength,
   sourceByteLength,
   onDownload,
+  inPane = false,
 }: {
   markdown: string;
   truncated: boolean;
@@ -586,6 +237,11 @@ export function MarkdownPreviewPane({
   sourceByteLength?: number;
   /** Download of the full file, offered from the truncation notice. */
   onDownload?: () => void;
+  /**
+   * In a workspace file tab's pane (#proj-workspace:#487), not the lightbox's page: its two columns (the outline
+   * beside the document) and its padding follow the pane's width, not the window's.
+   */
+  inPane?: boolean;
 }) {
   // Visual styling delegated to MarkdownContent so attachment preview shares
   // chat-body markdown primitives. The preview wrapper owns only the Slock
@@ -608,9 +264,9 @@ export function MarkdownPreviewPane({
   );
 
   return (
-    <div className="min-h-[calc(100dvh-56px)] w-full max-w-[100dvw] overflow-x-clip bg-layer-sidebar px-4 py-8 md:px-8 md:py-10">
-      <div className="mx-auto grid w-full max-w-3xl gap-6 xl:max-w-6xl xl:grid-cols-[16rem_minmax(0,48rem)] xl:items-start">
-        <ScrollArea tabIndex={-1} overscroll="auto" className="hidden xl:sticky xl:top-10 xl:block xl:max-h-[calc(100dvh-7rem)] xl:self-start">
+    <div className={inPane ? "@container min-h-full w-full overflow-x-clip bg-layer-sidebar px-4 py-6 @3xl:px-8 @3xl:py-10" : "min-h-[calc(100dvh-56px)] w-full max-w-[100dvw] overflow-x-clip bg-layer-sidebar px-4 py-8 md:px-8 md:py-10"}>
+      <div className={inPane ? "mx-auto grid w-full max-w-3xl gap-6 @6xl:max-w-6xl @6xl:grid-cols-[16rem_minmax(0,48rem)] @6xl:items-start" : "mx-auto grid w-full max-w-3xl gap-6 xl:max-w-6xl xl:grid-cols-[16rem_minmax(0,48rem)] xl:items-start"}>
+        <ScrollArea tabIndex={-1} overscroll="auto" className={inPane ? "hidden @6xl:block @6xl:self-start" : "hidden xl:sticky xl:top-10 xl:block xl:max-h-[calc(100dvh-7rem)] xl:self-start"}>
           <MarkdownOutlineNav outline={outline} />
         </ScrollArea>
         <div className="min-w-0">
@@ -644,7 +300,9 @@ export function MarkdownPreviewPane({
           ) : null}
           <Card
             data-anchor-md-root=""
-            className="max-w-full overflow-visible overflow-x-clip px-6 py-8 font-display text-body text-foreground md:px-10 md:py-12"
+            className={inPane
+              ? "max-w-full overflow-visible overflow-x-clip px-5 py-6 font-display text-body text-foreground @3xl:px-10 @3xl:py-12"
+              : "max-w-full overflow-visible overflow-x-clip px-6 py-8 font-display text-body text-foreground md:px-10 md:py-12"}
           >
             <MarkdownContent
               source={markdown}
@@ -793,19 +451,22 @@ export function HtmlAttachmentPreviewModal({
 export function VideoAttachmentPreviewModal({
   filename,
   url,
+  fileId,
   onClose,
   onDownload,
   comments,
 }: {
   filename: string;
   url: string;
+  /** The attachment, for its frame rate (comments or not). */
+  fileId?: string | null;
   onClose: () => void;
   onDownload: () => void;
   comments?: PreviewCommentsContext;
 }) {
   return (
-    <AttachmentPreviewShell filename={filename} onClose={onClose} onDownload={onDownload} comments={comments}>
-      <VideoPreviewBody url={url} filename={filename} commentsEnabled={Boolean(comments)} attachmentId={comments?.attachmentId ?? null} />
+    <AttachmentPreviewShell filename={filename} onClose={onClose} onDownload={onDownload} comments={comments} commentsSurface="video">
+      <VideoPreviewBody url={url} filename={filename} commentsEnabled={Boolean(comments)} attachmentId={comments?.attachmentId ?? null} fileId={fileId ?? comments?.attachmentId ?? null} messageLink={comments?.messageLink} inPreview />
     </AttachmentPreviewShell>
   );
 }
@@ -863,7 +524,7 @@ export function AudioPreviewBody({
         title={formatMessage({ id: "message.messageItem.audioPreviewTitle" }, { filename })}
         src={url}
         controls
-        {...mediaControlsCrashGuardProps("audio")}
+        {...mediaControlsCrashGuardProps()}
         preload="metadata"
         className="block w-full"
         onError={onError}
@@ -874,7 +535,7 @@ export function AudioPreviewBody({
 
 
 
-function HtmlPreviewBody({
+export function HtmlPreviewBody({
   url,
   filename,
   commentsEnabled,
@@ -925,7 +586,17 @@ function HtmlPreviewBody({
       rect,
     }));
   }), [externalLinks]);
-  const handleExternalLinkHotspot = useCallback((link: AttachmentPreviewExternalLink) => {
+  // The window the preview shows in (an object window's, or the main one): its activation, its window.open.
+  const ownerWindow = useOwnerWindow();
+  // A checked link, opened by the one link decision for a frame's link (frameLinks, #proj-workspace:#506): in a
+  // browser through the about:blank reservation, as before; in Raft Desktop In Raft or the system browser.
+  const openExternalLink = useCallback((link: AttachmentPreviewExternalLink, from: HTMLElement) => openLinkFromFrame(link.href, {
+    source: "attachment-preview",
+    view: ownerWindow,
+    activated: frameActivation(ownerWindow),
+    triggerEl: from,
+  }), [ownerWindow]);
+  const handleExternalLinkHotspot = useCallback((link: AttachmentPreviewExternalLink, from: HTMLElement) => {
     // This handler is attached only to parent-owned buttons positioned over
     // reported link rects. postMessage can move/forge a hotspot inside the
     // preview, but it cannot invoke this parent event or redeem activation
@@ -934,15 +605,15 @@ function HtmlPreviewBody({
     const now = performance.now();
     if (now - lastExternalLinkAttemptAtRef.current < ATTACHMENT_PREVIEW_EXTERNAL_LINK_COOLDOWN_MS) return;
     lastExternalLinkAttemptAtRef.current = now;
-    if (openAttachmentPreviewExternalLink(link)) updatePendingExternalLink(null);
+    if (openExternalLink(link, from)) updatePendingExternalLink(null);
     else updatePendingExternalLink(link);
-  }, [updatePendingExternalLink]);
+  }, [openExternalLink, updatePendingExternalLink]);
   const dismissPendingExternalLink = useCallback(() => updatePendingExternalLink(null), [updatePendingExternalLink]);
-  const openPendingExternalLink = useCallback(() => {
-    if (pendingExternalLink && openAttachmentPreviewExternalLink(pendingExternalLink)) {
+  const openPendingExternalLink = useCallback((event: ReactMouseEvent<HTMLElement>) => {
+    if (pendingExternalLink && openExternalLink(pendingExternalLink, event.currentTarget)) {
       updatePendingExternalLink(null);
     }
-  }, [pendingExternalLink, updatePendingExternalLink]);
+  }, [openExternalLink, pendingExternalLink, updatePendingExternalLink]);
   // Drag rect in overlay-local px while capturing; flash region in CONTENT px
   // (it must track the document as the bridge reports scrolling).
   const [drag, setDrag] = useState<{ x0: number; y0: number; x1: number; y1: number } | null>(null);
@@ -1065,7 +736,7 @@ function HtmlPreviewBody({
                 aria-label={formatMessage({ id: "message.messageItem.openExternalLink" }, { target: text || link.hostname })}
                 className="pointer-events-auto absolute rounded-[2px] bg-transparent outline-none focus-visible:shadow-focus"
                 style={{ left: rect.x, top: rect.y, width: rect.w, height: rect.h }}
-                onClick={() => handleExternalLinkHotspot(link)}
+                onClick={(event) => handleExternalLinkHotspot(link, event.currentTarget)}
               />
             </AttachmentTooltip>
           ))}
@@ -1181,7 +852,7 @@ function HtmlPreviewBody({
             });
           }}
         >
-          <div className="pointer-events-none absolute left-1/2 top-3 z-float -translate-x-1/2 rounded-chip bg-layer-hud px-2 py-1 text-caption text-foreground-on-hud shadow-float">
+          <div className="pointer-events-none absolute left-1/2 top-3 z-float -translate-x-1/2 rounded-chip bg-layer-hud px-2 py-1 text-caption text-foreground-on-hud shadow-float selection-on-dark">
             {state
               ? formatMessage({ id: "message.messageItem.clickToComment" })
               : formatMessage({ id: "message.messageItem.cantLocateInPage" })}
@@ -1202,151 +873,5 @@ function HtmlPreviewBody({
     </div>
   );
 }
-
-function VideoPreviewBody({
-  url,
-  filename,
-  commentsEnabled,
-  attachmentId,
-}: {
-  url: string;
-  filename: string;
-  commentsEnabled: boolean;
-  attachmentId: string | null;
-}) {
-  const { formatMessage } = useIntl();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const ctx = useContext(PreviewCommentModeContext);
-  const commentMode = commentsEnabled && (ctx?.commentMode ?? false);
-  const [videoState, setVideoState] = useState({ paused: true, time: 0 });
-  const hasTimestampAnchor = ctx?.pendingAnchor?.type === "video-timestamp";
-  const canAddPausedTimestamp =
-    commentMode && videoState.paused && videoState.time > 0 && !hasTimestampAnchor;
-
-  const pushCurrentTimeAnchor = useCallback(() => {
-    if (!ctx) return;
-    const video = videoRef.current;
-    if (!video) return;
-    const time = Math.round(video.currentTime * 1000) / 1000;
-    if (time > 0) ctx.pushAnchor({ type: "video-timestamp", data: { time } });
-  }, [ctx]);
-  const handleAddTimestampClick = useCallback((event: React.MouseEvent) => {
-    event.stopPropagation();
-    pushCurrentTimeAnchor();
-  }, [pushCurrentTimeAnchor]);
-
-  // Coalesce timestamp jumps onto the latest target (see videoTimestampSeekCoalesce).
-  // Rapid currentTime writes thrash Chromium media (Aw Snap / error code 11).
-  const seekCoalescerRef = useRef(createVideoSeekCoalescer(() => {
-    const el = videoRef.current;
-    if (!el) return null;
-    return {
-      pause: () => { el.pause(); },
-      setCurrentTime: (time: number) => { el.currentTime = time; },
-      get paused() { return el.paused; },
-    };
-  }));
-
-  useEffect(() => {
-    if (!videoRef.current) return;
-    const video = videoRef.current;
-    const coalescer = seekCoalescerRef.current;
-    registerVideoTimestampJumpHandler((time) => coalescer.seek(time));
-    if (attachmentId) {
-      const pendingTime = consumePendingVideoSeek(attachmentId);
-      if (pendingTime !== null) coalescer.seek(pendingTime);
-    }
-    return () => {
-      registerVideoTimestampJumpHandler(null);
-      coalescer.cancel();
-      try { video.pause(); } catch { /* ignore */ }
-    };
-  }, [attachmentId]);
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    const syncVideoState = () => {
-      setVideoState({
-        paused: video.paused || video.ended,
-        time: video.currentTime,
-      });
-    };
-    video.addEventListener("loadedmetadata", syncVideoState);
-    video.addEventListener("timeupdate", syncVideoState);
-    video.addEventListener("pause", syncVideoState);
-    video.addEventListener("play", syncVideoState);
-    video.addEventListener("seeked", syncVideoState);
-    video.addEventListener("ended", syncVideoState);
-    return () => {
-      video.removeEventListener("loadedmetadata", syncVideoState);
-      video.removeEventListener("timeupdate", syncVideoState);
-      video.removeEventListener("pause", syncVideoState);
-      video.removeEventListener("play", syncVideoState);
-      video.removeEventListener("seeked", syncVideoState);
-      video.removeEventListener("ended", syncVideoState);
-    };
-  }, [url]);
-
-  useEffect(() => {
-    if (!videoRef.current || !commentMode || !ctx) return;
-    const video = videoRef.current;
-    // Only capture anchors from user-settled seeks (not intermediate frames
-    // while a coalesced jump is still draining).
-    const onSeeked = () => {
-      // Intermediate seeked while a coalesced jump is still draining is ignored
-      // by not pushing anchors until the user settles (paused + no further seeks).
-      if (video.paused && video.currentTime > 0) pushCurrentTimeAnchor();
-    };
-    video.addEventListener("pause", pushCurrentTimeAnchor);
-    video.addEventListener("seeked", onSeeked);
-    return () => {
-      video.removeEventListener("pause", pushCurrentTimeAnchor);
-      video.removeEventListener("seeked", onSeeked);
-    };
-  }, [commentMode, ctx, pushCurrentTimeAnchor]);
-
-  return (
-    <div className="relative flex h-full w-full flex-col items-center justify-center bg-black p-4">
-      <video
-        ref={videoRef}
-        title={formatMessage({ id: "message.messageItem.videoPreviewTitle" }, { filename })}
-        src={url}
-        controls
-        {...mediaControlsCrashGuardProps("video")}
-        playsInline
-        preload="metadata"
-        className="max-h-full max-w-full bg-black"
-      />
-      {canAddPausedTimestamp ? (
-        <AttachmentTooltip content={formatMessage({ id: "message.messageItem.attachTimestamp" }, { timestamp: formatVideoCommentTimestamp(videoState.time) })}>
-          <Button
-            type="button"
-            size="md"
-            variant="outline"
-            data-message-affordance="video-comment-add-timestamp"
-            onClick={handleAddTimestampClick}
-            className="absolute inset-x-0 bottom-5 mx-auto w-fit"
-          >
-            <Plus size={16} />
-            <span>{formatMessage({ id: "message.messageItem.addTimestamp" }, { timestamp: formatVideoCommentTimestamp(videoState.time) })}</span>
-          </Button>
-        </AttachmentTooltip>
-      ) : null}
-    </div>
-  );
-}
-
-
-function formatVideoCommentTimestamp(seconds: number): string {
-  const safeSeconds = Math.max(0, Math.floor(seconds));
-  const h = Math.floor(safeSeconds / 3600);
-  const m = Math.floor((safeSeconds % 3600) / 60);
-  const s = safeSeconds % 60;
-  return h > 0
-    ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`
-    : `${m}:${String(s).padStart(2, "0")}`;
-}
-
 
 // Stryker restore all

@@ -20,8 +20,8 @@ import { resetUploadCapability, withUploadCapability } from "../../../../tests/h
 // #triage:#210: how the message box sends is the account's choice
 // (user.composerSendKey). "enter" (default): Enter sends, Shift+Enter is a new
 // line. "mod_enter": ⌘/Ctrl+Enter sends, Enter and Shift+Enter are new lines.
-// Every MessageInput reads it (channel, thread, DM, task conversation, the
-// assistant's popover, attachment comments, forward); there is no separate
+// Every MessageInput reads it (channel, thread, DM, task conversation,
+// attachment comments, forward); there is no separate
 // message-edit composer in the product.
 
 const CHANNEL_ID = "channel-send-key";
@@ -134,6 +134,8 @@ for (const mode of [null, "enter"] as const) {
   });
 }
 
+// shortcut-test: new-line
+// shortcut-test: send
 test("send key mod_enter: Enter and Shift+Enter are new lines; ⌘Enter and Ctrl+Enter send; the hint shows while typing", async () => {
   const { textarea, sendMessage } = await setupComposer("mod_enter");
   assert.ok(screen.queryByTestId("composer-send-key-hint") === null, "no hint on an empty box");
@@ -190,6 +192,7 @@ for (const mode of ["enter", "mod_enter"] as const) {
   });
 }
 
+// shortcut-test: send-as-task
 test("send key mod_enter: ⌘⇧Enter and Ctrl+Shift+Enter still send as a task where the box offers it", async () => {
   const { textarea, sendMessage } = await setupComposer("mod_enter");
   type(textarea, "task one");

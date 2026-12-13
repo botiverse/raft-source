@@ -130,6 +130,8 @@ async function withManager(run: (h: Harness) => Promise<void>): Promise<void> {
     daemonVersion: "1.0.1-test", computerVersion: "2.0.1-test",
     serverUrl: "https://raft.example.test", driverResolver: () => driver,
     runtimeErrorDeliveryBackoff: { jitterRatio: 0 },
+    // A zero-length server features stop window: idle stops at once.
+    serverFeaturesStopWindow: { maxDelayMs: 0 },
     runtimeStartScheduler: { minStartIntervalMs: 0 },
   });
   const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
@@ -201,6 +203,10 @@ test("only an agent on the runtime's machine-shared credentials counts", () => {
   expect(sharedCredentialsAuthRuntime(agentConfig({ envVars: { OPENAI_API_KEY: "sk-test" } }))).toBeNull();
   expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { ANTHROPIC_API_KEY: "k" } })), "scrubbed from a Claude agent's env, so it still runs on the shared sign-in").toBe("claude");
   expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { ANTHROPIC_AUTH_TOKEN: "t" } }))).toBeNull();
+  expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" } }))).toBeNull();
+  expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort01-test" } }))).toBeNull();
+  expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } }))).toBeNull();
+  expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "claude", envVars: { CLAUDE_CODE_OAUTH_TOKEN: "   ", CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: " " } }))).toBe("claude");
   expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "qwen" }))).toBe("qwen");
   expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "qwen", envVars: { QWEN_HOME: "/srv/qwen-1" } }))).toBeNull();
   expect(sharedCredentialsAuthRuntime(agentConfig({ runtime: "qoder" }))).toBe("qoder");
@@ -248,7 +254,16 @@ test("#46 regression: an auth error on the shared Codex sign-in keeps the proces
     expect(lastError(h)?.detail, "the user still sees what to do").toMatch(/not logged in/);
     expect(lastError(h)?.runtimeError?.requiredAction).toBe("user_reauth");
     expect(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs)
-      .toMatchObject({ credential_invalid_reason: "user_reauth", credential_key_kind: "shared", host: "legacy", source: "runtime_error" });
+      .toMatchObject({
+        credential_invalid_reason: "user_reauth",
+        credential_key_kind: "shared",
+        host: "legacy",
+        source: "runtime_error",
+        runtime_error_class: "AuthError",
+      });
+    expect(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs.runtime_error_message_truncated).toBeUndefined();
+    expect(String(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs.runtime_error_fingerprint)).toMatch(/^[0-9a-f]{16}$/);
+    expect(String(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs.runtime_error_message_excerpt)).toContain("access token could not be refreshed");
 
     const held = writes(h);
     expect(await deliveryReachesRuntime(h, "held 1")).toBe(false);
@@ -347,6 +362,12 @@ test("a server start of an agent held for its invalid credential does not spawn;
 test("a 402 billing hold holds a server start too; after the hold's deadline a server start spawns", async () => {
   await withManager(async (h) => {
     await idleAgentHitsError(h, agentConfig(), "API Error: 402 {\"error\":{\"message\":\"Insufficient balance\"}}");
+    expect(eventsNamed(h, "daemon.agent.credential_invalid.recorded").at(-1)?.attrs).toMatchObject({
+      credential_invalid_reason: "billing",
+      runtime_error_class: "BillingError",
+      runtime_error_http_status: 402,
+      runtime_error_message_excerpt: "API Error: 402 {\"error\":{\"message\":\"Insufficient balance\"}}",
+    });
     h.children[0]!.end(1);
     await settle();
     const hold = h.m.lifecycleRecords.getSpawnFailBackoff(AGENT);

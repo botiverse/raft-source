@@ -67,5 +67,11 @@ test("the canonical message line reads the origin from either spelling of the en
   };
   assert.match(formatAgentMessageLine(toAgentMessageLike({ ...base, sender_origin: { kind: "other_server", server_slug: "acme" } })), / @Ada — from another server \(\/acme\): hello$/);
   assert.match(formatAgentMessageLine(toAgentMessageLike({ ...base, senderOrigin: { kind: "guest" } })), / @Ada — guest: hello$/);
-  assert.match(formatAgentMessageLine(toAgentMessageLike({ ...base, sender_description: "Backend lead" })), / @Ada — Backend lead: hello$/);
+  // The sender's description is Raft's line under the message, the text behind `│`.
+  assert.equal(
+    formatAgentMessageLine(toAgentMessageLike({ ...base, sender_description: "Backend lead" })),
+    "[target=#joint-launch msg=11111111 time=2026-11-17 00:00:00Z type=agent frames=1] @Ada: hello\n[raft about who=@Ada by=self]\n│ Backend lead",
+  );
+  // Switched off: the writing from before.
+  assert.match(formatAgentMessageLine(toAgentMessageLike({ ...base, sender_description: "Backend lead" }), "cli", { frames: false }), / @Ada — Backend lead: hello$/);
 });

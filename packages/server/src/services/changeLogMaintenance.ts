@@ -45,8 +45,8 @@ export async function maintainChangeLog(now: Date = new Date()): Promise<ChangeL
     }
     await tx.execute(sql`SELECT set_config('lock_timeout', '500ms', true), set_config('statement_timeout', '30s', true)`);
     const rows = (await tx.execute(sql`
-      SELECT action, partition_name FROM change_log_maintain(${CHANGE_LOG_AHEAD_DAYS}, ${CHANGE_LOG_KEEP_DAYS}, ${changeLogDropAllowed(now)})`)).rows as Array<{ action: string; partition_name: string }>;
-    const defaultRows = Number(((await tx.execute(sql`SELECT count(*) AS n FROM (SELECT 1 FROM change_log_default LIMIT 1000) d`)).rows[0] as { n: number | string }).n);
+      SELECT action, partition_name FROM public.change_log_maintain(${CHANGE_LOG_AHEAD_DAYS}, ${CHANGE_LOG_KEEP_DAYS}, ${changeLogDropAllowed(now)})`)).rows as Array<{ action: string; partition_name: string }>;
+    const defaultRows = Number(((await tx.execute(sql`SELECT count(*) AS n FROM (SELECT 1 FROM public.change_log_default LIMIT 1000) d`)).rows[0] as { n: number | string }).n);
     const pick = (action: string) => rows.filter((row) => row.action === action).map((row) => row.partition_name);
     return { ran: true, created: pick("created"), dropped: pick("dropped"), skipped: pick("skipped_default_has_rows"), lockBusy: pick("lock_busy"), defaultRows };
   });

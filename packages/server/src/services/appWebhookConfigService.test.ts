@@ -67,3 +67,9 @@ test("resolved webhook addresses reject private and special-use ranges", () => {
     assert.equal(isPublicWebhookAddress(address), true, address);
   }
 });
+
+test("a webhook endpoint keeps its port: the address rule, not the port, decides where Raft connects", () => {
+  assert.equal(normalizeAppWebhookEndpoint("https://hooks.example.com:8443/raft"), "https://hooks.example.com:8443/raft");
+  assert.equal(normalizeAppWebhookEndpoint("https://hooks.example.com:443/raft"), "https://hooks.example.com/raft");
+  assert.throws(() => normalizeAppWebhookEndpoint("https://10.0.0.1:8443/raft"), AppWebhookConfigError);
+});

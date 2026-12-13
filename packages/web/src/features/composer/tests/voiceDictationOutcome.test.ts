@@ -6,7 +6,7 @@ import { resetPrivacyModeForTests, setPrivacyMode } from "../../../store/privacy
 import type { VoiceDictationSessionSummary } from "../../../utils/voiceDictationTrace";
 import { textareaComposerField } from "../composerField";
 import { VoiceDictationController } from "../voiceDictationController";
-import type { StartVoiceDictationMicOptions, VoiceDictationMicCapture } from "../voiceDictationMic";
+import type { StartVoiceDictationMicOptions, VoiceDictationMicCapture } from "../voiceDictationTransport";
 import {
   __setVoiceDictationOutcomeSenderForTest,
   computeDictationEditMetrics,
@@ -179,7 +179,7 @@ test("controller reports sentAsIs, edited, sentBeforeRefineDone, cleared-abandon
   // 1. Sent as-is + firstPartialMs & streamUrlSource captured in session summary
   const h1 = createMockSessionHarness("");
   await h1.controller.start({ serverId: "srv-1", mode: "tap" });
-  h1.callbacks().onSessionMeta?.({ sessionId: "jti_sent_asis", streamUrlSource: "raft_edge" });
+  h1.callbacks().onSessionMeta?.({ sessionId: "jti_sent_asis", streamUrlSource: "accel" });
   h1.advance(120);
   h1.callbacks().onReady();
   h1.advance(250);
@@ -189,13 +189,10 @@ test("controller reports sentAsIs, edited, sentBeforeRefineDone, cleared-abandon
 
   assert.equal(h1.summaries.length, 1);
   assert.equal(h1.summaries[0]!.firstPartialMs, 370);
-  assert.equal(h1.summaries[0]!.streamUrlSource, "raft_edge");
-  assert.deepEqual(h1.controller.getState().recentFeedbackTarget, {
-    serverId: "srv-1",
-    sessionId: "jti_sent_asis",
-    raw: "Ship it",
-    refined: "Ship it.",
-  });
+  assert.equal(h1.summaries[0]!.streamUrlSource, "accel");
+  assert.equal(h1.summaries[0]!.usedFallback, false);
+  // Feedback prompt waits until send or abandon so it never interrupts post-dictation editing.
+  assert.equal(h1.controller.getState().recentFeedbackTarget, null);
 
   h1.controller.reportComposerSubmitted("Ship it.");
   assert.equal(h1.outcomes.length, 1);
@@ -207,7 +204,17 @@ test("controller reports sentAsIs, edited, sentBeforeRefineDone, cleared-abandon
   assert.equal(h1.outcomes[0]!.clientMetrics.sentBeforeRefineDone, false);
   assert.equal(h1.outcomes[0]!.clientMetrics.clientConnectMs, 120);
   assert.equal(h1.outcomes[0]!.clientMetrics.clientFirstPartialMs, 370);
-  assert.equal(h1.controller.getState().recentFeedbackTarget?.sent, "Ship it.");
+  assert.equal(h1.outcomes[0]!.clientMetrics.usedFallback, false);
+  assert.deepEqual(h1.controller.getState().recentFeedbackTarget, {
+    serverId: "srv-1",
+    sessionId: "jti_sent_asis",
+    raw: "Ship it",
+    refined: "Ship it.",
+    sent: "Ship it.",
+    editRatio: 0,
+    abandoned: false,
+    reRecorded: false,
+  });
   h1.composer.cleanup();
 
   // 2. Sent before background refine done -> sentBeforeRefineDone: true + edited ratio
@@ -228,22 +235,35 @@ test("controller reports sentAsIs, edited, sentBeforeRefineDone, cleared-abandon
   assert.ok((h2.outcomes[0]!.clientMetrics.editRatio ?? 0) > 0);
   h2.composer.cleanup();
 
-  // 3. Clearing the composer after dictation reports abandoned: true, reRecorded: false
+  // 3. Clearing the composer after dictation reports abandoned: true, reRecorded: false and surfaces feedback target (with usedFallback attribution)
   const h3 = createMockSessionHarness("");
   await h3.controller.start({ serverId: "srv-1", mode: "tap" });
-  h3.callbacks().onSessionMeta?.({ sessionId: "jti_abandoned" });
+  h3.callbacks().onSessionMeta?.({ sessionId: "jti_abandoned", streamUrlSource: "accel", usedFallback: true });
   h3.callbacks().onReady();
   h3.callbacks().onFinal("wrong words", 1);
   await h3.controller.stop("button");
+  assert.equal(h3.summaries[0]!.usedFallback, true);
+  assert.equal(h3.controller.getState().recentFeedbackTarget, null);
   h3.composer.setValue("");
   h3.composer.textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
   assert.equal(h3.outcomes.length, 1);
   assert.equal(h3.outcomes[0]!.sessionId, "jti_abandoned");
   assert.equal(h3.outcomes[0]!.clientMetrics.abandoned, true);
   assert.equal(h3.outcomes[0]!.clientMetrics.reRecorded, false);
+  assert.equal(h3.outcomes[0]!.clientMetrics.usedFallback, true);
+  assert.deepEqual(h3.controller.getState().recentFeedbackTarget, {
+    serverId: "srv-1",
+    sessionId: "jti_abandoned",
+    raw: "wrong words",
+    refined: "wrong words",
+    editRatio: 1,
+    abandoned: true,
+    reRecorded: false,
+  });
   h3.composer.cleanup();
 
   // 4. Starting a new dictation within 10 s without sending reports abandoned: true, reRecorded: true
+  //    and carries reRecorded priority onto the follow-up dictation's feedback target.
   const h4 = createMockSessionHarness("");
   await h4.controller.start({ serverId: "srv-1", mode: "tap" });
   h4.callbacks().onSessionMeta?.({ sessionId: "jti_rerecord_1" });
@@ -256,6 +276,41 @@ test("controller reports sentAsIs, edited, sentBeforeRefineDone, cleared-abandon
   assert.equal(h4.outcomes[0]!.sessionId, "jti_rerecord_1");
   assert.equal(h4.outcomes[0]!.clientMetrics.abandoned, true);
   assert.equal(h4.outcomes[0]!.clientMetrics.reRecorded, true);
+  assert.equal(h4.controller.getState().recentFeedbackTarget, null);
+  h4.callbacks().onSessionMeta?.({ sessionId: "jti_rerecord_2" });
+  h4.callbacks().onReady();
+  h4.callbacks().onFinal("second try", 1);
+  await h4.controller.stop("button");
+  h4.controller.reportComposerSubmitted(h4.composer.bridge.getValue());
+  assert.equal(h4.outcomes.length, 2);
+  assert.equal(h4.outcomes[1]!.clientMetrics.reRecorded, false);
+  assert.equal(h4.controller.getState().recentFeedbackTarget?.sessionId, "jti_rerecord_2");
+  assert.equal(h4.controller.getState().recentFeedbackTarget?.reRecorded, true);
   h4.controller.dispose("reset");
   h4.composer.cleanup();
+
+  // 5. An empty/failed re-record clears pendingReRecordPriority instead of tagging a later unrelated dictation.
+  const h5 = createMockSessionHarness("");
+  await h5.controller.start({ serverId: "srv-1", mode: "tap" });
+  h5.callbacks().onSessionMeta?.({ sessionId: "jti_empty_rr_1" });
+  h5.callbacks().onReady();
+  h5.callbacks().onFinal("first draft", 1);
+  await h5.controller.stop("button");
+  h5.advance(2_000);
+  h5.composer.setValue("");
+  await h5.controller.start({ serverId: "srv-1", mode: "tap" });
+  h5.callbacks().onSessionMeta?.({ sessionId: "jti_empty_rr_2" });
+  h5.callbacks().onReady();
+  await h5.controller.stop("button");
+  h5.advance(60_000);
+  await h5.controller.start({ serverId: "srv-1", mode: "tap" });
+  h5.callbacks().onSessionMeta?.({ sessionId: "jti_unrelated_3" });
+  h5.callbacks().onReady();
+  h5.callbacks().onFinal("fresh message", 1);
+  await h5.controller.stop("button");
+  h5.controller.reportComposerSubmitted("fresh message");
+  assert.equal(h5.controller.getState().recentFeedbackTarget?.sessionId, "jti_unrelated_3");
+  assert.equal(h5.controller.getState().recentFeedbackTarget?.reRecorded, false);
+  h5.controller.dispose("reset");
+  h5.composer.cleanup();
 });

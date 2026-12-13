@@ -220,7 +220,9 @@ test("new DMs opened this way are limited per installation an hour: past it, 429
       method: "POST", headers: { Authorization: `Bearer ${fx.botKey}`, "Content-Type": "application/json" },
       body: JSON.stringify({ idempotencyKey: randomUUID(), ...cardTo(fx, target, forValue) }),
     });
-    const body = await res.json() as { code: string; details?: { limit: number } };
+    const body = await res.json() as { code: string; error: string; details?: { limit: number } };
+    // One readable sentence, ending in the step: the limit, the wait, then send again.
+    assert.match(body.error, /^This App opened too many new DMs by handle on this Server: at most 2 an hour\. Wait \d+ seconds?, then send again\.$/);
     return { status: res.status, code: body.code, limit: body.details?.limit, retryAfter: res.headers.get("retry-after") !== null };
   };
   const expected = { status: 429, code: "RATE_LIMITED", limit: 2, retryAfter: true };

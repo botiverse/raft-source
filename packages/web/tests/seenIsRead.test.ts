@@ -34,7 +34,7 @@ const api = (await import("../src/api/client")).default;
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useServerStore } = await import("../src/store/serverStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { useThreadStore } = await import("../src/store/threadStore");
+const { openTaskConversationSlot, useThreadStore } = await import("../src/store/threadStore");
 const { holdAutoRead, releaseAutoRead } = await import("../src/store/autoReadHold");
 const { runSeenReadCatchUp } = await import("../src/store/seenReadCatchUp");
 
@@ -166,7 +166,7 @@ test("picking a Task v2 conversation the modal already shows reads it when it is
     followedThreads: [followed({ unreadCount: 1 })],
     taskModal: { parentMessageId: null, taskId: "task-1", parentChannelId: CHANNEL, threadChannelId: THREAD, serverSlug: "s", focusedMessageId: null, focusNonce: 1, loading: false, error: null },
   } as never);
-  useThreadStore.getState().openTaskConversation({ serverSlug: "s", taskId: "task-1", parentChannelId: CHANNEL });
+  openTaskConversationSlot({ serverSlug: "s", taskId: "task-1", parentChannelId: CHANNEL });
   assert.equal(followedUnread(), 0);
   assert.ok(posts.includes(`/channels/${THREAD}/read-all`));
 });

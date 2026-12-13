@@ -3,7 +3,7 @@
 // registrations and pins the bytes with its snapshot tests).
 
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
-import { foldAgentOneLineText, indentAgentBodyContinuationLines } from "../agentMessageText";
+import { foldAgentOneLineText, formatAgentFormerSender, indentAgentBodyContinuationLines } from "../agentMessageText";
 import { parseAgentTaskRef } from "./taskRef";
 
 export interface AgentAttachmentUploadedLike {
@@ -37,6 +37,8 @@ export interface AgentAttachmentCommentRow {
   id: string;
   senderType: "user" | "agent";
   senderName: string;
+  /** `true`: the Server says `senderName` is not a live account's own name: printed as the fixed word of formatAgentFormerSender, never `@name`. */
+  senderNoCurrentHandle?: boolean;
   content: string;
   createdAt: string;
   reactions: Array<{ emoji: string; reactorType: string; reactorId: string }>;
@@ -79,7 +81,9 @@ export function formatAgentAttachmentComments(
   for (const c of comments) {
     const check = c.reactions.some((r) => r.emoji === "✅") ? " ✅" : "";
     const anchor = c.anchor ? ` [anchor: ${anchorSummary(c.anchor)}]` : "";
-    lines.push(`[msg=${c.id.slice(0, 8)} time=${c.createdAt} type=${c.senderType}]${check}${anchor} @${foldAgentOneLineText(c.senderName)}: ${indentAgentBodyContinuationLines(c.content)}`);
+    // An author the Server marks as not a live account reads as the fixed word, never `@name`.
+    const author = formatAgentFormerSender(c.senderNoCurrentHandle, c.senderType) ?? `@${foldAgentOneLineText(c.senderName)}`;
+    lines.push(`[msg=${c.id.slice(0, 8)} time=${c.createdAt} type=${c.senderType}]${check}${anchor} ${author}: ${indentAgentBodyContinuationLines(c.content)}`);
   }
   if (threadChannelId) {
     lines.push(`(full conversation lives in thread channel ${threadChannelId})`);

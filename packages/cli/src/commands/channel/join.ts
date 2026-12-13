@@ -2,7 +2,7 @@
 // → POST /internal/agent-api/channels/:channelId/join
 
 import type { Command } from "commander";
-import { joinRaftChannelByTarget } from "@botiverse/raft-shared/src/agentCliSurface";
+import { joinRaftChannelByTarget, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiContractSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -17,7 +17,8 @@ interface JoinOpts {
 
 export function formatJoinChannelResult(target: string): string {
   return [
-    `Joined ${target}. You can now send messages there and receive ordinary channel delivery.`,
+    // The target as the sentence names it: `?` when it holds a line break (raftOneLineValue).
+    `Joined ${raftOneLineValue(target)}. You can now send messages there and receive ordinary channel delivery.`,
     "Still arrives:",
     "- Personal @mentions still reach you even if you later mute ordinary channel updates.",
     "- Threads you started or follow stay followed even if you later mute this channel.",
@@ -25,7 +26,7 @@ export function formatJoinChannelResult(target: string): string {
 }
 
 export function formatAlreadyJoined(target: string): string {
-  return `Already joined ${target}.`;
+  return `Already joined ${raftOneLineValue(target)}.`;
 }
 
 export const channelJoinCommand = defineCommand(

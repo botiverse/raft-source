@@ -1,0 +1,79 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_same_frontier_hidden_then_cap",
+  "rule": "done_frontier_hold",
+  "title": "No marker: a lagging answer with the same frontier and latest message stays out; past the cap (from the write) it shows",
+  "why": "RisingWave's done filter lags the write (relists measured up to ~9 s, 21-30 s under a burst of Dones, #triage:#767); capMs is 90000 from the successful write, not the press.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6609 (ActivityDoneFrontierHold, capMs 90000, port of slock#18637 + slock#18641)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "m1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 2000
+    },
+    {
+      "act": "answer",
+      "atMs": 5000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "m1"
+      }
+    },
+    {
+      "act": "answer",
+      "atMs": 32000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "m1"
+      }
+    },
+    {
+      "act": "answer",
+      "atMs": 92500,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "m1"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "hold": "frontier"
+    },
+    {
+      "afterStep": 3,
+      "shown": false
+    },
+    {
+      "afterStep": 4,
+      "shown": false
+    }
+  ],
+  "expect": {
+    "shown": true
+  }
+}

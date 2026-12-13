@@ -20,12 +20,13 @@ const ACTION = {
 };
 
 export const formatQuestionCardWithdrawn = axSurface(
-  "Receipt of `raft action withdraw`: the question card was withdrawn (or already was), and who can no longer answer it.",
+  "Receipt of `raft action withdraw`: the question, request or batch migration card was withdrawn (or already was), and who can no longer answer or confirm it.",
   (withdrawal: Pick<RaftQuestionWithdrawal, "messageId" | "alreadyWithdrawn" | "metadata">): string => formatAgentQuestionWithdrawn(withdrawal),
   {
     examples: [
       { title: "withdrawn", args: [{ messageId: CARD, alreadyWithdrawn: false, metadata: { kind: "action-card", state: "withdrawn", action: ACTION } }] },
       { title: "already withdrawn, asked anyone", args: [{ messageId: CARD, alreadyWithdrawn: true, metadata: { kind: "action-card", state: "withdrawn", action: { ...ACTION, addressee: { kind: "anyone" } } } }] },
+      { title: "batch migration card withdrawn", args: [{ messageId: CARD, alreadyWithdrawn: false, metadata: { kind: "action-card", state: "withdrawn", action: { type: "agent:migrate_batch" } } }] },
     ],
   },
 );

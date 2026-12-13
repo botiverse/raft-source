@@ -1,3 +1,5 @@
+import { historyClock, recordSuccessfulPrimaryStatement } from "./historyReplicaHeartbeat";
+import { primaryCheckoutBlocked, PrimaryUnavailableError, withPrimaryProbe } from "./primaryAvailability";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { sql, type SQL } from "drizzle-orm";
@@ -7,14 +9,25 @@ import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
 import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
 import { attachPoolClientErrorHandler } from "./pgPoolErrorHandler";
-import { prewarmPool, resolvePoolPrewarmCount } from "./poolPrewarm";
-import { connectErrorCategory, connectPermitWaitMs, connectPhases, createConnectGate, gatedClientClass, resolveConnectConcurrency, resolveConnectTransportTimeoutMs, type ConnectAttemptFailure, type ConnectGate, type ConnectPhases } from "./connectGate";
+import {
+  createPoolQueueSnapshotter,
+  currentPoolHolder,
+  poolHolderLabel,
+  type UnattributedCheckoutHint,
+  resolvePoolQueueSnapshotIntervalMs,
+  type CheckedOutConnection,
+  type PoolHolder,
+} from "./poolQueueSnapshot";
+import { prewarmPool, resolvePoolPrewarmCount, resolvePoolPrewarmJitterMs } from "./poolPrewarm";
+import { connectErrorCategory, connectPermitWaitMs, connectPhases, createConnectGate, gatedClientClass, resolveConnectConcurrency, resolveConnectTransportTimeoutMs, resolveReconnectBurst, resolveReconnectJitterMs, type ConnectAttemptFailure, type ConnectGate, type ConnectPhases } from "./connectGate";
 import { noopTracer, type TraceContext, type Tracer } from "@botiverse/raft-shared";
 import * as schema from "./schema";
 import { migratePglite } from "./pgliteMigrations";
 import { closeRisingWavePool, getRisingWavePoolState, isRisingWaveConfigured } from "./risingwave";
 import {
   isInTransaction,
+  refuseHistoryReplicaEscape,
+  countHistoryPrimaryBorrow,
   recordSecondConnectionInsideTransaction,
   refuseInsideExecutorOnly,
   scopeTransactions,
@@ -22,6 +35,7 @@ import {
   type Database,
 } from "./ambientTransaction";
 import {
+  dbPoolCheckoutQueuedTotal,
   dbPoolConnectPermitWait,
   dbPoolConnections,
   dbPoolWaitingRequests,
@@ -71,13 +85,13 @@ export function withDbTraceAttributes<T>(attrs: Record<string, string | number |
   return dbTraceAttributes.run({ ...parentAttrs, ...attrs }, fn);
 }
 
-interface QueryIdentity {
+type QueryIdentity = Readonly<{
   rawSql: string;
   fingerprint: string;
   hash: string;
   exactHash: string;
   statementKind: DbStatementKind;
-}
+}>;
 
 type PgErrorLike = {
   code?: unknown;
@@ -92,6 +106,10 @@ interface PoolCheckoutState {
   // Set once a statement other than BEGIN/COMMIT/ROLLBACK/SAVEPOINT has run, so
   // the span names the work the connection was held for, not the closing COMMIT.
   hasWorkStatement?: boolean;
+  // exactHash of the first work statement, kept when later statements replace
+  // queryIdentity: a long transaction then names where it started, not only
+  // where it is now (#proj-deploy:#64).
+  firstWorkExactHash?: string;
   // False for the first checkout of a newly opened client: its queueMs then
   // includes opening the connection (reported as connect_ms).
   connectionReused: boolean;
@@ -116,6 +134,9 @@ interface PoolCheckoutState {
   connectPhases?: ConnectPhases;
   traceParent: TraceContext | null;
   traceAttributes?: Record<string, string | number | boolean>;
+  // What acquired the connection (./poolQueueSnapshot): read only when a
+  // checkout of this pool queues and the holders are listed.
+  holder?: PoolHolder;
 }
 
 interface InstrumentedPoolClient extends pg.PoolClient {
@@ -343,10 +364,6 @@ function normalizeSqlShape(text: string | undefined): string {
     .trim() || "unknown";
 }
 
-function normalizeSqlFingerprint(text: string | undefined): string {
-  return normalizeSqlShape(text).slice(0, 240);
-}
-
 function rawSqlForTrace(text: string | undefined): string {
   return (text?.trim() || "(none)").slice(0, 2_000);
 }
@@ -387,10 +404,9 @@ function recordLockConflict(label: string, err: unknown, identityOf: () => Query
   }, _tracer);
 }
 
-function queryIdentityFromInput(input: unknown): QueryIdentity {
-  const text = queryTextFromInput(input);
+function buildQueryIdentity(text: string | undefined): QueryIdentity {
   const normalizedShape = normalizeSqlShape(text);
-  const fingerprint = normalizeSqlFingerprint(text);
+  const fingerprint = normalizedShape.slice(0, 240);
   return {
     rawSql: rawSqlForTrace(text),
     fingerprint,
@@ -399,6 +415,43 @@ function queryIdentityFromInput(input: unknown): QueryIdentity {
     statementKind: statementKindFromText(text),
   };
 }
+
+/**
+ * Identity by SQL text, least recently used evicted first. Drizzle sends the
+ * same parameterized text for every call of a query, so the regex pass and two
+ * sha256 per statement (up to 3 per statement: checkout, lock order, stats)
+ * were 3.9% of busy CPU in production (#proj-deploy:#70). Texts longer than
+ * QUERY_IDENTITY_CACHE_MAX_TEXT (inlined literals, bulk VALUES) are rarely
+ * repeated and are built each time instead. Entries are shared: never mutate one.
+ */
+const QUERY_IDENTITY_CACHE_MAX_ENTRIES = 2_000;
+const QUERY_IDENTITY_CACHE_MAX_TEXT = 4_096;
+const queryIdentityCache = new Map<string, QueryIdentity>();
+const UNKNOWN_QUERY_IDENTITY = buildQueryIdentity(undefined);
+
+function queryIdentityFromInput(input: unknown): QueryIdentity {
+  const text = queryTextFromInput(input);
+  if (!text) return UNKNOWN_QUERY_IDENTITY;
+  if (text.length > QUERY_IDENTITY_CACHE_MAX_TEXT) return buildQueryIdentity(text);
+  const cached = queryIdentityCache.get(text);
+  if (cached) {
+    queryIdentityCache.delete(text);
+    queryIdentityCache.set(text, cached);
+    return cached;
+  }
+  const identity = buildQueryIdentity(text);
+  if (queryIdentityCache.size >= QUERY_IDENTITY_CACHE_MAX_ENTRIES) {
+    queryIdentityCache.delete(queryIdentityCache.keys().next().value!);
+  }
+  queryIdentityCache.set(text, identity);
+  return identity;
+}
+
+export const queryIdentityCacheForTests = {
+  stats: () => ({ size: queryIdentityCache.size, maxEntries: QUERY_IDENTITY_CACHE_MAX_ENTRIES, maxText: QUERY_IDENTITY_CACHE_MAX_TEXT }),
+  cached: (text: string | undefined) => queryIdentityFromInput(text),
+  fresh: (text: string | undefined) => buildQueryIdentity(text),
+};
 
 function releaseDiscarded(args: unknown[]): boolean {
   return args[0] === true || args[0] instanceof Error;
@@ -552,6 +605,7 @@ function preparePoolClient(
       );
       const finishStatementStat = beginStatementStat(() => queryIdentityFromInput(args[0]).hash);
       const finishStatement = (err?: unknown) => {
+        if (!err && checkout) recordSuccessfulPrimaryStatement(label);
         finishLockOrderStep?.(err);
         finishStatementStat?.(err);
         if (checkout && timesFirstQuery && checkout.firstQueryMs === undefined && checkout.firstQueryStartMs !== undefined) {
@@ -565,6 +619,10 @@ function preparePoolClient(
         const queryIdentity = queryIdentityFromInput(args[0]);
         statementKind = queryIdentity.statementKind;
         const isWorkStatement = queryIdentity.statementKind !== "transaction";
+        // Setup statements (SET LOCAL, set_config: kind "unknown") do not name the transaction's work.
+        if (isWorkStatement && queryIdentity.statementKind !== "unknown" && checkout.firstWorkExactHash === undefined) {
+          checkout.firstWorkExactHash = queryIdentity.exactHash;
+        }
         if (isWorkStatement || !checkout.hasWorkStatement) {
           checkout.queryIdentity = queryIdentity;
           checkout.traceAttributes = dbTraceAttributes.getStore();
@@ -640,21 +698,123 @@ function preparePoolClient(
     queryIdentity: queryIdentityFromInput(undefined),
     traceParent: getCurrentTraceContext(),
     traceAttributes: dbTraceAttributes.getStore(),
+    holder: currentPoolHolder(),
   };
   instrumented.__slockDbInstrumentation.checkout = checkout;
   beginCheckoutTiming(client, checkout);
   return client;
 }
 
-export function instrumentPool(label: string, pool: pg.Pool) {
+export interface InstrumentPoolOptions {
+  /** Overrides PG_POOL_QUEUE_SNAPSHOT_INTERVAL_MS (tests). */
+  queueSnapshotIntervalMs?: number;
+  /** Where the queue snapshot line goes (default console.warn). */
+  logQueueSnapshot?: (line: string) => void;
+}
+
+function poolMaxOf(pool: pg.Pool): number | null {
+  const max = (pool as { options?: { max?: unknown } }).options?.max;
+  return typeof max === "number" && Number.isFinite(max) ? max : null;
+}
+
+/**
+ * Whether the checkout just handed to pg-pool has to wait: the pool is at its
+ * max and has fewer idle clients than waiters. pg-pool puts every checkout of
+ * a full pool (or one with idle clients) on its pending queue and serves it on
+ * the next tick, so `waitingCount > 0` alone would count checkouts an idle
+ * client is about to take.
+ */
+function checkoutQueued(pool: pg.Pool): boolean {
+  const waiting = pool.waitingCount;
+  if (!(waiting > pool.idleCount)) return false;
+  const max = poolMaxOf(pool);
+  return max === null || pool.totalCount >= max;
+}
+
+/** The callsite or statement hash an unattributed checkout is labelled by (see poolHolderLabel). */
+function unattributedCheckoutHint(checkout: PoolCheckoutState): UnattributedCheckoutHint {
+  const callsite = checkout.traceAttributes?.db_callsite;
+  const identity = checkout.queryIdentity;
+  return {
+    ...(typeof callsite === "string" && callsite ? { callsite } : {}),
+    // Any statement text counts (SET LOCAL, LOCK TABLE classify as "unknown");
+    // a transaction with only BEGIN so far is named as such, not by BEGIN's hash.
+    // exactHash, not hash: hash covers only the first 240 characters, which for a
+    // wide SELECT is just its column list, so different queries shared one label.
+    ...(identity.fingerprint === "unknown" ? {} : identity.statementKind === "transaction" ? { beginOnly: true } : { queryHash: identity.exactHash }),
+    ...(checkout.firstWorkExactHash ? { firstQueryHash: checkout.firstWorkExactHash } : {}),
+  };
+}
+
+/**
+ * Every client the pool counts that is not idle: its holder and how long it
+ * has been held. Clients without a checkout are still connecting. Reads
+ * pg-pool's own client lists (`_clients`, `_idle`); if a pg upgrade renames
+ * them the snapshot lists no holders rather than failing.
+ */
+function checkedOutConnections(pool: pg.Pool, nowMs: number): { connections: CheckedOutConnection[]; connecting: number } {
+  const internals = pool as unknown as { _clients?: unknown; _idle?: unknown };
+  if (!Array.isArray(internals._clients)) return { connections: [], connecting: 0 };
+  const idle = new Set<unknown>(
+    Array.isArray(internals._idle) ? internals._idle.map((item) => (item as { client?: unknown } | null)?.client) : [],
+  );
+  const connections: CheckedOutConnection[] = [];
+  let connecting = 0;
+  for (const client of internals._clients as unknown[]) {
+    if (!client || typeof client !== "object" || idle.has(client)) continue;
+    const checkout = socketTimingCheckouts.get(client);
+    if (!checkout) {
+      connecting += 1;
+      continue;
+    }
+    connections.push({
+      holder: poolHolderLabel(checkout.holder, checkout.traceParent, unattributedCheckoutHint(checkout)),
+      heldMs: Math.max(0, nowMs - checkout.startMs),
+    });
+  }
+  return { connections, connecting };
+}
+
+export function instrumentPool(label: string, pool: pg.Pool, options: InstrumentPoolOptions = {}) {
   const instrumented = pool as InstrumentedPool;
   if (instrumented.__slockDbInstrumented) return;
   instrumented.__slockDbInstrumented = true;
   instrumented.__slockDbLabel = label;
   const readOnlyRecoveryState = createReadOnlyRecoveryState();
+  const queueSnapshotter = createPoolQueueSnapshotter({
+    pool: label,
+    intervalMs: options.queueSnapshotIntervalMs ?? resolvePoolQueueSnapshotIntervalMs(process.env),
+    now: () => Date.now(),
+    counts: () => ({
+      total: pool.totalCount,
+      idle: pool.idleCount,
+      waiting: pool.waitingCount,
+      max: poolMaxOf(pool),
+    }),
+    checkedOut: (nowMs) => checkedOutConnections(pool, nowMs),
+    log: options.logQueueSnapshot ?? ((line) => console.warn(line)),
+  });
 
-  const originalConnect = pool.connect.bind(pool) as (...args: unknown[]) => Promise<pg.PoolClient> | void;
+  const connect = pool.connect.bind(pool) as (...args: unknown[]) => Promise<pg.PoolClient> | void;
+  const originalConnect = (...args: unknown[]) => {
+    if ((label === "primary" || label === "auth") && primaryCheckoutBlocked()) {
+      const error = new PrimaryUnavailableError();
+      const callback = args[0];
+      if (typeof callback === "function") return void queueMicrotask(() => callback(error));
+      return Promise.reject(error);
+    }
+    countHistoryPrimaryBorrow(label);
+    const result = connect(...args);
+    // pg-pool queues this checkout synchronously inside connect(); a few
+    // length reads decide whether it has to wait.
+    if (checkoutQueued(pool)) {
+      dbPoolCheckoutQueuedTotal.labels(label).inc();
+      queueSnapshotter.noteQueued();
+    }
+    return result;
+  };
   pool.connect = ((...args: unknown[]) => {
+    refuseHistoryReplicaEscape(label);
     const queueStart = Date.now();
     const traceAttributes = dbTraceAttributes.getStore();
     const traceParent = getCurrentTraceContext();
@@ -695,12 +855,15 @@ export function instrumentPool(label: string, pool: pg.Pool) {
   }) as pg.Pool["connect"];
 
   pool.query = ((...args: unknown[]) => {
+    refuseHistoryReplicaEscape(label);
     const callback = args[args.length - 1];
     const queueStart = Date.now();
     const queryIdentity = queryIdentityFromInput(args[0]);
     const traceAttributes = dbTraceAttributes.getStore();
     const traceParent = getCurrentTraceContext();
+    const holder = currentPoolHolder();
     const finishQuery = (client: pg.PoolClient, checkout: PoolCheckoutState, releaseArgs: unknown[]) => {
+      if (!releaseArgs.length) recordSuccessfulPrimaryStatement(label);
       // pool.query runs exactly one statement right after checkout, so its round
       // trip is the whole hold.
       checkout.firstQueryMs ??= Date.now() - checkout.startMs;
@@ -728,6 +891,7 @@ export function instrumentPool(label: string, pool: pg.Pool) {
           queryIdentity,
           traceParent,
           traceAttributes,
+          holder,
         };
         checkout.firstQueryStartMs = checkout.startMs;
         beginCheckoutTiming(client, checkout);
@@ -759,6 +923,7 @@ export function instrumentPool(label: string, pool: pg.Pool) {
         queryIdentity,
         traceParent,
         traceAttributes,
+        holder,
       };
       checkout.firstQueryStartMs = checkout.startMs;
       beginCheckoutTiming(client, checkout);
@@ -821,6 +986,60 @@ export type PgSearchQueryCanceller = (context: PgSearchCancelContext) => void;
 export interface CancellableSearchSqlOptions {
   signal?: AbortSignal;
   cancelQuery?: PgSearchQueryCanceller;
+  /**
+   * Time (`Date.now()` clock) by which the statement must be done. Each
+   * statement may run for whatever is left; past it the statement is cancelled
+   * (or not sent) and fails as a statement timeout (SQLSTATE 57014).
+   * Client-side, so it holds whatever the connection's role or pooler does with
+   * a `statement_timeout` startup parameter. One search shares one deadline
+   * across its statements, replay wait, replica retry and primary fallback.
+   */
+  deadlineAt?: number;
+}
+
+/**
+ * Time one search may spend on its statements, replay wait, retry and primary
+ * fallback together: searchService sets one `deadlineAt` per search request,
+ * and executeSearchSql starts one per call when none is given. Just under the HTTP request's
+ * 30 s cancel, so a slow search fails with a clear 57014 instead of a caller
+ * abort. Searches of 10-30 s that succeed were common in production (806 in
+ * 7 days, #proj-deploy:#42). Most of that band was relevance ranking (and
+ * recent collect-first) over a planner estimate blind to the real match count;
+ * the executed count gate (search_text_match_count_gate_v0,
+ * #raft-architecture:#73) removes it, and with the gate on a search gets
+ * SEARCH_DEADLINE_GATED_MS instead. This stays the deadline while the gate
+ * only records (flag off) and for a call with no `deadlineAt`.
+ */
+export const SEARCH_DEADLINE_MS = 28_000;
+
+/**
+ * The search deadline with search_text_match_count_gate_v0 on for the searched
+ * server (chosen in searchService where a search's deadline is set). It applies
+ * to every search on that server, any sort, with or without text, not only the
+ * relevance searches the gate counts: under the
+ * mobile client's 20 s abort, so the client gets a typed SEARCH_TIMEOUT
+ * instead of cancelling a search the server still runs (web already maps
+ * SEARCH_TIMEOUT). The count gate takes the 10-19 s ranking tails to the
+ * newest-first answer, which is what lets the deadline come down
+ * (#raft-architecture:#73).
+ */
+export const SEARCH_DEADLINE_GATED_MS = 18_000;
+
+/**
+ * A replica recovery conflict with less than this left of the search deadline
+ * fails as a timeout instead of running the search again on the primary: the
+ * primary fallbacks seen in production took 10-13 s (#proj-deploy:#42).
+ */
+export const SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS = 5_000;
+
+/** A search past its deadline (`deadlineAt`); shaped like Postgres' own 57014. */
+export class SearchStatementTimeoutError extends Error {
+  readonly code = "57014";
+
+  constructor(detail = "search deadline", options?: { cause?: unknown }) {
+    super(`canceling statement due to statement timeout (${detail})`, options);
+    this.name = "SearchStatementTimeoutError";
+  }
 }
 
 const pgDialect = new PgDialect();
@@ -839,6 +1058,12 @@ let _pool: pg.Pool | null = null;
 let _pglite: PGlite | null = null;
 let _searchDb: Database | null = null;
 let _searchPool: pg.Pool | null = null;
+// One connection of its own for the liveness/availability ping
+// (pingPrimaryAvailability), so the ping never waits in the primary pool's
+// queue. Under a reconnect wave that queue held 170-245 waiters with the oldest
+// connection held 60-70 s; the ping starved, /livez went stale after 60 s and
+// the ALB replaced busy but healthy tasks (#proj-deploy:#64 load test).
+let _livenessPool: pg.Pool | null = null;
 // Public server SEO task #4: a small pool used only to authenticate the
 // raft.build service credential, so its waits never touch the content pool.
 let _authUrl: string | null = null;
@@ -918,7 +1143,7 @@ export async function executeCancellablePgPoolSql<T extends pg.QueryResultRow = 
   statement: SQL,
   options: CancellableSearchSqlOptions = {},
 ): Promise<SearchQueryResult<T>> {
-  const { signal, cancelQuery = cancelPgQuery } = options;
+  const { signal, cancelQuery = cancelPgQuery, deadlineAt } = options;
   const client = await connectPoolWithAbort(pool, signal);
   const pgQuery = pgDialect.sqlToQuery(statement);
 
@@ -942,12 +1167,20 @@ export async function executeCancellablePgPoolSql<T extends pg.QueryResultRow = 
 
   const abortError = abortErrorFor(signal);
   let queryDone = false;
-  let cancelRequested = false;
-  const onAbort = () => {
-    if (queryDone || cancelRequested) return;
-    cancelRequested = true;
+  let cancelSent = false;
+  let callerCancelled = false;
+  let timeoutError = null as SearchStatementTimeoutError | null;
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  const sendCancel = () => {
+    if (cancelSent) return;
+    cancelSent = true;
     const backendPid = (client as PgCancelableClient).processID ?? null;
     cancelQuery({ pool, client, query, backendPid });
+  };
+  const onAbort = () => {
+    if (queryDone || callerCancelled) return;
+    callerCancelled = true;
+    sendCancel();
   };
 
   if (signal) {
@@ -958,31 +1191,47 @@ export async function executeCancellablePgPoolSql<T extends pg.QueryResultRow = 
   let statementStartMs: number | undefined;
   try {
     throwIfSearchAborted(signal);
+    const remainingMs = deadlineAt === undefined ? undefined : deadlineAt - Date.now();
+    // Nothing left (a slow checkout ate it): fail without sending the statement.
+    if (remainingMs !== undefined && remainingMs <= 0) throw new SearchStatementTimeoutError();
     statementStartMs = Date.now();
     client.query(query);
+    if (remainingMs !== undefined) {
+      timeoutTimer = setTimeout(() => {
+        if (queryDone || callerCancelled) return;
+        timeoutError = new SearchStatementTimeoutError();
+        sendCancel();
+      }, remainingMs);
+    }
     const result = await queryPromise;
     queryDone = true;
     if (poolLabel) observeStatement(poolLabel, statementKindFromText(pgQuery.sql), statementStartMs);
-    if (cancelRequested) throw abortError;
+    if (callerCancelled) throw abortError;
+    // Finished before the timeout's cancel landed: the result stands.
     return result;
   } catch (error) {
     queryDone = true;
-    const callerAborted = cancelRequested || (signal?.aborted && isPgQueryCanceledError(error));
+    const callerAborted = callerCancelled || (signal?.aborted && isPgQueryCanceledError(error));
+    const failure = !callerAborted && timeoutError && isPgQueryCanceledError(error) ? timeoutError : error;
     // A cancel the caller asked for is not a database timeout; keep it out of 57014.
-    if (poolLabel && statementStartMs !== undefined && !isSearchQueryAbortedError(error) && !callerAborted) {
-      observeStatement(poolLabel, statementKindFromText(pgQuery.sql), statementStartMs, error);
+    if (poolLabel && statementStartMs !== undefined && !isSearchQueryAbortedError(failure) && !callerAborted) {
+      observeStatement(poolLabel, statementKindFromText(pgQuery.sql), statementStartMs, failure);
     }
     if (callerAborted) {
       throw abortError;
     }
-    throw error;
+    throw failure;
   } finally {
     queryDone = true;
+    if (timeoutTimer) clearTimeout(timeoutTimer);
     if (signal) {
       signal.removeEventListener("abort", onAbort);
     }
-    if (cancelRequested) {
+    // A cancel request may still reach this backend: never reuse the client.
+    if (callerCancelled) {
       client.release(abortError);
+    } else if (cancelSent) {
+      client.release(timeoutError ?? abortError);
     } else {
       client.release();
     }
@@ -1021,10 +1270,115 @@ type PoolSqlExecutor = <T extends pg.QueryResultRow>(
   options: CancellableSearchSqlOptions,
 ) => Promise<SearchQueryResult<T>>;
 
+/** What waitForSearchReplicaReplay saw. */
+export interface SearchReplicaReplayWait {
+  /** Replay reached the WAL the replica had received when the conflict was reported. */
+  caughtUp: boolean;
+  waitMs: number;
+  /** Received but not yet replayed WAL at the first look, in bytes; null when unknown. */
+  lagBytes: number | null;
+}
+
+export type SearchReplicaReplayWaiter = (
+  pool: pg.Pool,
+  options: { signal?: AbortSignal; maxWaitMs?: number },
+) => Promise<SearchReplicaReplayWait>;
+
+export const SEARCH_REPLICA_REPLAY_WAIT_MS = 2_000;
+export const SEARCH_REPLICA_REPLAY_POLL_MS = 200;
+
+function lsnLagBytes(row: { behind?: unknown } | undefined): number | null {
+  const behind = row?.behind;
+  if (behind === null || behind === undefined) return null;
+  const bytes = Number(behind);
+  return Number.isFinite(bytes) ? bytes : null;
+}
+
+/**
+ * After a recovery conflict, wait on one replica connection until replay has
+ * caught up with the WAL the replica had received at that moment (polled every
+ * `pollMs`, at most `maxWaitMs`, connection checkout included). A conflict
+ * comes from replay running behind: retrying while it is still behind meets the
+ * same conflict a few ms later (#proj-deploy:#42: 9 of 9 immediate retries).
+ * Never throws: a failed or unknown check counts as not caught up. A caller
+ * abort ends the wait early; the caller checks its signal.
+ */
+export async function waitForSearchReplicaReplay(
+  pool: pg.Pool,
+  options: { signal?: AbortSignal; maxWaitMs?: number; pollMs?: number; now?: () => number } = {},
+): Promise<SearchReplicaReplayWait> {
+  const { signal, maxWaitMs = SEARCH_REPLICA_REPLAY_WAIT_MS, pollMs = SEARCH_REPLICA_REPLAY_POLL_MS, now = Date.now } = options;
+  const started = now();
+  const deadline = new AbortController();
+  const deadlineTimer = setTimeout(() => deadline.abort(), maxWaitMs);
+  const onCallerAbort = () => deadline.abort();
+  signal?.addEventListener("abort", onCallerAbort, { once: true });
+  if (signal?.aborted) deadline.abort();
+  let lagBytes: number | null = null;
+  let caughtUp = false;
+  let client: pg.PoolClient | null = null;
+  try {
+    client = await connectPoolWithAbort(pool, deadline.signal);
+    const first = await client.query<{ target: string | null; behind: string | number | null }>(
+      "SELECT pg_last_wal_receive_lsn()::text AS target, "
+      + "pg_wal_lsn_diff(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn())::float8 AS behind",
+    );
+    const target = first.rows[0]?.target ?? null;
+    lagBytes = lsnLagBytes(first.rows[0]);
+    let behind = lagBytes;
+    while (target !== null && behind !== null) {
+      if (behind <= 0) {
+        caughtUp = true;
+        break;
+      }
+      if (deadline.signal.aborted || now() - started + pollMs > maxWaitMs) break;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(done, pollMs);
+        function done() {
+          clearTimeout(timer);
+          deadline.signal.removeEventListener("abort", done);
+          resolve();
+        }
+        deadline.signal.addEventListener("abort", done, { once: true });
+      });
+      if (deadline.signal.aborted) break;
+      const next = await client.query<{ behind: string | number | null }>(
+        "SELECT pg_wal_lsn_diff($1::pg_lsn, pg_last_wal_replay_lsn())::float8 AS behind",
+        [target],
+      );
+      behind = lsnLagBytes(next.rows[0]);
+    }
+  } catch {
+    caughtUp = false;
+  } finally {
+    clearTimeout(deadlineTimer);
+    signal?.removeEventListener("abort", onCallerAbort);
+    client?.release();
+  }
+  return { caughtUp, waitMs: Math.max(0, now() - started), lagBytes };
+}
+
 /**
  * Run a search query on the replica; when the replica fails for a reason
- * `searchReplicaFallbackReason` accepts, run it once on the primary and record
- * `server.db.search_replica_fallback` so the fallbacks can be counted.
+ * `searchReplicaFallbackReason` accepts, try again elsewhere.
+ *
+ * A recovery conflict (the replica cancelled the query to apply WAL) comes from
+ * replay running behind. The search waits up to 2 s for replay to catch up
+ * (waitForSearchReplicaReplay); if it does, the query is retried once on the
+ * replica (`server.db.search_replica_retry`), otherwise it goes to the primary
+ * at once. Retrying immediately failed every time in production
+ * (#proj-deploy:#42). A connection failure, a conflict replay did not catch up
+ * from, or any accepted failure of the retry runs the query once on the primary
+ * and records `server.db.search_replica_fallback`, so that event still counts
+ * exactly the searches the primary ran, apart from those that carry
+ * `fallback_skipped_reason`. Both events carry `wait_ms` and `replay_caught_up`
+ * for a conflict, and `remaining_ms` of the search deadline.
+ *
+ * Every step spends the one `deadlineAt` (executeSearchSql sets it): each
+ * statement may run for what is left, and the replay wait comes out of it too.
+ * A recovery conflict with less than SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS
+ * left does not go to the primary: it fails as a 57014 timeout and the
+ * fallback event carries `fallback_skipped_reason: "deadline"`.
  */
 export async function executeSearchSqlWithPrimaryFallback<T extends pg.QueryResultRow = pg.QueryResultRow>(
   searchPool: pg.Pool,
@@ -1032,18 +1386,72 @@ export async function executeSearchSqlWithPrimaryFallback<T extends pg.QueryResu
   statement: SQL,
   options: CancellableSearchSqlOptions = {},
   execute: PoolSqlExecutor = executeCancellablePgPoolSql,
+  waitForReplay: SearchReplicaReplayWaiter = waitForSearchReplicaReplay,
 ): Promise<SearchQueryResult<T>> {
+  let lastError: unknown;
   try {
     return await execute<T>(searchPool, statement, options);
   } catch (error) {
     const reason = searchReplicaFallbackReason(error);
     if (!reason || options.signal?.aborted) throw error;
+    lastError = error;
+  }
+  const { deadlineAt } = options;
+  const remainingMs = () => (deadlineAt === undefined ? undefined : Math.max(0, deadlineAt - Date.now()));
+  const budgetAttrs = (): Record<string, number> => {
+    const left = remainingMs();
+    return left === undefined ? {} : { remaining_ms: left };
+  };
+  let replayAttrs: Record<string, number | boolean> = {};
+  if (searchReplicaFallbackReason(lastError) === "recovery_conflict") {
+    const firstError = lastError;
+    const left = remainingMs();
+    const wait = await waitForReplay(searchPool, {
+      signal: options.signal,
+      // The wait is part of the search's deadline: never past what is left.
+      ...(left === undefined || left >= SEARCH_REPLICA_REPLAY_WAIT_MS ? {} : { maxWaitMs: left }),
+    });
+    throwIfSearchAborted(options.signal);
+    replayAttrs = {
+      wait_ms: wait.waitMs,
+      replay_caught_up: wait.caughtUp,
+      ...(wait.lagBytes === null ? {} : { replay_lag_bytes: wait.lagBytes }),
+    };
+    if (wait.caughtUp) {
+      recordTraceEvent("server.db.search_replica_retry", {
+        reason: "recovery_conflict",
+        error_code: connectErrorCategory(firstError),
+        ...replayAttrs,
+        ...budgetAttrs(),
+      });
+      try {
+        return await execute<T>(searchPool, statement, options);
+      } catch (error) {
+        if (!searchReplicaFallbackReason(error) || options.signal?.aborted) throw error;
+        lastError = error;
+      }
+    }
+    replayAttrs = { ...replayAttrs, replica_retried: wait.caughtUp };
+  }
+  const reason = searchReplicaFallbackReason(lastError);
+  const left = remainingMs();
+  if (reason === "recovery_conflict" && left !== undefined && left < SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS) {
     recordTraceEvent("server.db.search_replica_fallback", {
       reason,
-      error_code: connectErrorCategory(error),
+      error_code: connectErrorCategory(lastError),
+      ...replayAttrs,
+      remaining_ms: left,
+      fallback_skipped_reason: "deadline",
     });
-    return execute<T>(primaryPool, statement, options);
+    throw new SearchStatementTimeoutError("search deadline, no time left for the primary fallback", { cause: lastError });
   }
+  recordTraceEvent("server.db.search_replica_fallback", {
+    reason,
+    error_code: connectErrorCategory(lastError),
+    ...replayAttrs,
+    ...budgetAttrs(),
+  });
+  return execute<T>(primaryPool, statement, options);
 }
 
 export async function executeSearchSql<T extends pg.QueryResultRow = pg.QueryResultRow>(
@@ -1061,10 +1469,11 @@ export async function executeSearchSql<T extends pg.QueryResultRow = pg.QueryRes
   refuseInsideExecutorOnly("executeSearchSql()");
   recordSecondConnectionInsideTransaction("executeSearchSql");
   const primaryPool = _pool;
+  const bounded = { ...options, deadlineAt: options.deadlineAt ?? Date.now() + SEARCH_DEADLINE_MS };
   if (!primaryPool || primaryPool === searchPool) {
-    return executeCancellablePgPoolSql<T>(searchPool, statement, options);
+    return executeCancellablePgPoolSql<T>(searchPool, statement, bounded);
   }
-  return executeSearchSqlWithPrimaryFallback<T>(searchPool, primaryPool, statement, options);
+  return executeSearchSqlWithPrimaryFallback<T>(searchPool, primaryPool, statement, bounded);
 }
 
 function isPgliteUrl(connectionString: string) {
@@ -1135,19 +1544,28 @@ function recordConnectAttemptFailure(label: string, gate: ConnectGate, failure: 
 
 export function createPool(
   connectionString: string,
-  options: { min?: number; label?: string; connectConcurrency?: number } = {},
+  options: { min?: number; max?: number; label?: string; connectConcurrency?: number; reconnectJitterMs?: number; reconnectBurst?: number } = {},
 ) {
   const isNeon = connectionString.includes("neon.tech");
   const label = options.label ?? "pg";
   // At most this many handshakes in flight per pool; the rest queue (./connectGate).
-  const connectGate = createConnectGate(options.connectConcurrency ?? resolveConnectConcurrency(process.env));
+  // After a burst of lost connections (PG_RECONNECT_BURST within 1 s, a database
+  // restart), new handshakes wait a random PG_RECONNECT_JITTER_MS first, so all
+  // tasks do not refill their pools in the same second. Single losses only count.
+  const connectGate = createConnectGate(options.connectConcurrency ?? resolveConnectConcurrency(process.env), Date.now, {
+    reconnectJitterMs: options.reconnectJitterMs ?? resolveReconnectJitterMs(process.env),
+    reconnectBurst: options.reconnectBurst ?? resolveReconnectBurst(process.env),
+    onReconnectWindow: (jitterMs, windowMs, losses, spanMs) => {
+      console.warn(`[db] ${label}: lost ${losses} connections within ${spanMs / 1000}s; new connections wait a random 0-${jitterMs}ms for the next ${windowMs / 1000}s`);
+    },
+  });
   connectGatesByPool.set(label, connectGate);
   const pool = new pg.Pool({
     Client: gatedClientClass(connectGate, (waitMs) => {
       dbPoolConnectPermitWait.labels(label).observe(waitMs / 1000);
     }, (failure) => recordConnectAttemptFailure(label, connectGate, failure), resolveConnectTransportTimeoutMs(process.env)),
     connectionString,
-    max: pgMaxConnections(),
+    max: options.max ?? pgMaxConnections(),
     // Idle clients up to `min` are not closed by idleTimeoutMillis. Set only on
     // the primary pool, to the pre-warm count (see ./poolPrewarm).
     min: options.min ?? 0,
@@ -1165,9 +1583,20 @@ export function createPool(
   pool.on("error", (err) => {
     console.error("Unexpected pg pool error (likely a disconnected idle client):", err.message);
   });
+  // A connection dropped by the server, idle or checked out, counts as one loss
+  // (once per client, however many errors it emits). On a database restart
+  // every client gets here in the same second, which opens the reconnect window.
+  pool.on("connect", (client) => {
+    let lost = false;
+    client.on("error", () => {
+      if (lost) return;
+      lost = true;
+      connectGate.noteConnectionLost();
+    });
+  });
   // Checked-out clients lose pg-pool's idle 'error' listener; without our own,
   // a server-side connection drop between queries kills the process (task #269).
-  attachPoolClientErrorHandler(pool, "pg");
+  attachPoolClientErrorHandler(pool, label);
   return pool;
 }
 
@@ -1183,6 +1612,7 @@ export async function initDatabase(
   _authUrl = databaseUrl;
   _pool = createPool(databaseUrl, { min: resolvePoolPrewarmCount(process.env, pgMaxConnections()), label: "primary" });
   instrumentPool("primary", _pool);
+  _livenessPool = createPool(databaseUrl, { min: 1, max: 1, label: "liveness" });
   _rootDb = drizzleNodePg(_pool, { schema });
   _db = scopeTransactions(_rootDb);
   _pglite = null;
@@ -1222,6 +1652,7 @@ export function attachPgliteDatabase(client: PGlite): Database {
   _rootDb = drizzlePglite(client, { schema }) as unknown as Database;
   _db = scopeTransactions(_rootDb);
   _pool = null;
+  _livenessPool = null;
   _searchPool = null;
   _searchDb = _db;
   return _db;
@@ -1265,6 +1696,7 @@ export function getDb() {
  * Say why at the call site.
  */
 export function getRootDb(): Database {
+  refuseHistoryReplicaEscape("getRootDb");
   if (!_rootDb) throw new Error("Database not initialized. Call initDatabase() first.");
   refuseInsideExecutorOnly("getRootDb()");
   recordSecondConnectionInsideTransaction("getRootDb");
@@ -1287,6 +1719,7 @@ export function getPoolMetrics(): { waitingCount: number; totalCount: number; id
 }
 
 export function getSearchDb() {
+  refuseHistoryReplicaEscape("getSearchDb");
   if (!_searchDb) throw new Error("Database not initialized. Call initDatabase() first.");
   // When a separate read replica is configured, getSearchDb() reaches a connection
   // outside the ambient transaction — a second connection. The no-replica case is
@@ -1300,9 +1733,11 @@ function pgMaxConnections(): number {
 }
 
 /**
- * Open PG_POOL_PREWARM (default 10) primary connections before the server
- * listens. Primary pool only; the search pool stays on demand. Never throws and
- * is bounded (2s per connect, 5s overall), so it cannot hold startup.
+ * Open PG_POOL_PREWARM (default 5) primary connections before the server
+ * listens, after a random delay of up to PG_POOL_PREWARM_JITTER_MS (default 2s)
+ * so tasks starting together do not pre-warm together. Primary pool only; the
+ * search pool stays on demand. Never throws and is bounded (the delay, then 2s
+ * per connect and 5s overall), so it cannot hold startup.
  */
 export async function prewarmPrimaryPool(): Promise<void> {
   const pool = _pool;
@@ -1310,15 +1745,48 @@ export async function prewarmPrimaryPool(): Promise<void> {
   const count = resolvePoolPrewarmCount(process.env, pgMaxConnections());
   if (count === 0) return;
   try {
-    await prewarmPool(pool, { count });
+    await prewarmPool(pool, { count, startJitterMs: resolvePoolPrewarmJitterMs(process.env) });
   } catch (error) {
     console.warn("[db] pool pre-warm skipped:", error instanceof Error ? error.message : String(error));
   }
 }
 
+/**
+ * Expose the boundary between local pool wait and a ping on a connection. The
+ * ping runs on its own one-connection pool, not the primary pool, so a long
+ * primary queue cannot make the database look unreachable to /livez.
+ */
+export async function pingPrimaryAvailability(onCheckout: () => void) {
+  const pool = _livenessPool ?? _pool;
+  if (!pool) {
+    onCheckout();
+    return pingDatabase();
+  }
+  await withPrimaryProbe(async () => {
+    const client = await pool.connect();
+    let discard = false;
+    try {
+      onCheckout();
+      const clock = historyClock();
+      if (clock) {
+        const sent = performance.now();
+        const result = await client.query("SELECT (extract(epoch from clock_timestamp()) * 1000000)::bigint::text AS clock_us");
+        clock.observePrimaryClock(BigInt(result.rows[0].clock_us), sent, performance.now());
+      } else {
+        await client.query("SELECT 1");
+      }
+    } catch (error) {
+      discard = true;
+      throw error;
+    } finally {
+      client.release(discard);
+    }
+  });
+}
+
 export async function pingDatabase() {
   const db = getDb();
-  await db.execute(sql`SELECT 1`);
+  await withPrimaryProbe(async () => { await db.execute(sql`SELECT 1`); });
 }
 
 let _poolMetricsTimer: ReturnType<typeof setInterval> | null = null;
@@ -1366,6 +1834,7 @@ export function stopPoolMetricsReporting(): void {
  * connection of the content pool. Null on PGlite or before initDatabase.
  */
 export function getBoundedAuthDb(timeoutMs: number): Database | null {
+  refuseHistoryReplicaEscape("getBoundedAuthDb");
   if (!_authUrl) return null;
   if (!_authDb) {
     _authPool = new pg.Pool({
@@ -1385,6 +1854,7 @@ export function getBoundedAuthDb(timeoutMs: number): Database | null {
       console.error("Unexpected pg auth pool error:", err.message);
     });
     attachPoolClientErrorHandler(_authPool, "pg-auth");
+    instrumentPool("auth", _authPool);
     _authDb = drizzleNodePg(_authPool, { schema });
   }
   return _authDb;
@@ -1413,6 +1883,7 @@ export async function closeDatabase(options: {
     closeRisingWavePool,
     ...(_pool ? [() => _pool!.end()] : []),
     ...(_searchPool && _searchPool !== _pool ? [() => _searchPool!.end()] : []),
+    ...(_livenessPool ? [() => _livenessPool!.end()] : []),
     ...(_authPool ? [() => _authPool!.end()] : []),
     // Last, so a detach only happens when every closer before it succeeded.
     ...(_pglite ? [async () => {
@@ -1435,6 +1906,7 @@ export async function closeDatabase(options: {
     _rootDb = null;
     _searchDb = null;
     _pool = null;
+    _livenessPool = null;
     _pglite = null;
     _searchPool = null;
     _authPool = null;

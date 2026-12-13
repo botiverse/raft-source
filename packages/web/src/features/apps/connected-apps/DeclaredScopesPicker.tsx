@@ -4,13 +4,13 @@ import { useIntl } from "react-intl";
 import Tooltip from "../../../components/ui/Tooltip";
 import { DeclaredScopeToggle } from "../../../components/settings/DeclaredScopeToggle";
 import {
-  AGENT_DIRECTORY_OAUTH_SCOPES,
   APP_DIRECTORY_OAUTH_SCOPES,
   AGENT_INBOUND_OAUTH_SCOPES,
   IDENTITY_OAUTH_SCOPES,
   OPTIONAL_IDENTITY_OAUTH_SCOPES,
   OAUTH_SCOPE_PRESENTATION,
   hasAgentInboundOAuthScope,
+  nextDeclaredScopes,
   scopeGroupLabelId,
 } from "../../../lib/oauthScopePresentation";
 import type { RaftOAuthScopeId } from "../../../lib/oauthScopePresentation";
@@ -27,17 +27,8 @@ export function DeclaredScopesPicker({
   const { formatMessage } = useIntl();
   const selected = new Set<RaftOAuthScopeId>([...IDENTITY_OAUTH_SCOPES, ...value]);
   const updateScope = useCallback((scope: RaftOAuthScopeId, checked: boolean) => {
-    if (IDENTITY_OAUTH_SCOPES.includes(scope)) return;
-    const next = new Set<RaftOAuthScopeId>([...IDENTITY_OAUTH_SCOPES, ...value]);
-    if (checked) next.add(scope);
-    else next.delete(scope);
-    onChange([
-      ...IDENTITY_OAUTH_SCOPES,
-      ...OPTIONAL_IDENTITY_OAUTH_SCOPES.filter((item) => next.has(item)),
-      ...AGENT_DIRECTORY_OAUTH_SCOPES.filter((item) => next.has(item)),
-      ...APP_DIRECTORY_OAUTH_SCOPES.filter((item) => next.has(item)),
-      ...AGENT_INBOUND_OAUTH_SCOPES.filter((item) => next.has(item)),
-    ]);
+    const next = nextDeclaredScopes(value, scope, checked);
+    if (next) onChange(next);
   }, [onChange, value]);
 
   return (

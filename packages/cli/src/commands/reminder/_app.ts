@@ -3,7 +3,7 @@
 // show-reminder, update-reminder, snooze-reminder, cancel-reminder) and print
 // the app's reply text. Everywhere else they keep the legacy reminder API.
 
-import { appReplyText, asMessageId, parseRaftRefTarget } from "@botiverse/raft-shared/src/agentCliSurface";
+import { appReplyText, asMessageId, parseRaftRefTarget, raftHoldsLineBreak, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import type { AgentContext } from "../../auth/env";
@@ -14,6 +14,7 @@ import { AppReplyTextError, appActionFailureStatus } from "../integration/invoke
 import { parseReminderIdInput } from "../../apps/reminder/sealGuard";
 import { formatReminderAppAnswer, formatReminderAppReply } from "./_format";
 import { callReminderApp } from "./_triggerApp";
+import { outside, outsideOneLine } from "../../core/outsideText";
 
 /** The legacy write routes' 409 code once the server's reminders moved to the app (nothing was changed). */
 export const REMINDERS_MOVED_TO_APP = "reminders_moved_to_app";
@@ -106,6 +107,8 @@ export function reminderAppFailure(error: unknown, opts: { write: boolean }): un
     return new CliError({
       code: "REMINDER_APP_FAILED",
       message: `${error.message}\n${MAYBE_APPLIED}`,
+      // The wrapped sentence keeps its outside values' places through `cause`.
+      cause: error,
       details: error.details,
       retryable: false,
     });
@@ -271,7 +274,7 @@ export async function resolveMessageAnchor(
   if (!res.ok || !message || !name) {
     throw cliError(
       res.status >= 500 ? "SERVER_5XX" : "INVALID_ARG",
-      `Could not find message ${messageId} to anchor the reminder to${res.error ? ` (${res.error})` : ""}; nothing was scheduled.`,
+      outside`Could not find message ${messageId} to anchor the reminder to${res.error ? outside` (${outsideOneLine(res.error)})` : ""}; nothing was scheduled.`,
       { suggestedNextAction: "Pass a message id from a message header you can see (raft message search finds one)." },
     );
   }
@@ -287,8 +290,9 @@ export async function resolveMessageAnchor(
   if (channel && !channelMatches(channel, place)) {
     throw cliError(
       "INVALID_ARG",
-      `Message ${messageId} is in ${address}, not ${channel}; nothing was scheduled.`,
-      { suggestedNextAction: `Pass --channel ${address}, or leave --channel out.` },
+      // The message's place holds a channel's name as the Server stores it: with a line break in it the sentence says `?` (raftOneLineValue) and no flag is built from it.
+      `Message ${messageId} is in ${raftOneLineValue(address)}, not ${raftOneLineValue(channel)}; nothing was scheduled.`,
+      raftHoldsLineBreak(address) ? {} : { suggestedNextAction: `Pass --channel ${address}, or leave --channel out.` },
     );
   }
   return address;

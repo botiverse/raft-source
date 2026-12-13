@@ -4,8 +4,6 @@ import { useIntl } from "react-intl";
 import { ArrowDownUp, CircleDot, Columns3, LayoutList, Plus, User as UserIcon, UserCircle2, X } from "lucide-react";
 import {
   DropdownMenuSeparator,
-  Popover,
-  PopoverTrigger,
   Select,
   SelectContent,
   SelectItem,
@@ -27,7 +25,8 @@ import type { MessageId } from "../../../i18n/messages";
 import { useAuthStore } from "../../../store/authStore";
 import { LIST_TOOLBAR_STEP } from "../../ui/listToolbar";
 import { ListScope, ListToolbarMore, ListViewSwitch, MoreMenuChoices } from "../../ui/ListToolbarParts";
-import SelectionPopover from "../../ui/SelectionPopover";
+import { ListToolbarTagFilter } from "../../ui/ListToolbarTagFilter";
+import { useFilterMenuHold, useHeldWhile, useStableAppliedFirstOrder } from "../../ui/useStableAppliedFirstOrder";
 import { ChannelFilterChip, IdentityFilterChip } from "../TasksPanel";
 import { TASK_STATUS_UI, toRuiTaskStatus } from "../taskStatusUi";
 import type { ViewMode } from "../tasksViewMode";
@@ -54,9 +53,11 @@ type OpenFilter = "channel" | "status" | "creator" | "assignee" | null;
  * The Tasks page's toolbar, the toolbar over a list (Raft DS › Patterns ›
  * Responsive), on raft-ui's FitToolbar: 我的 / 全部 with their numbers, the
  * search filling the line, the filters 频道, 状态, 创建人, 负责人 (the
- * applied first, 清除筛选 pinned at their end), then the sort, 列表 / 看板
+ * applied first, 清除筛选 pinned at their end; both settle only once no
+ * filter menu is open), then the sort, 列表 / 看板
  * and 新建任务. As the page narrows they give way in the rule's steps
- * (LIST_TOOLBAR_STEP): the sort and the view to icons, the filters to icons,
+ * (LIST_TOOLBAR_STEP): the sort and the view to icons, the filters' tags to
+ * their first and +N and then the filters to icons (each a TagFilter),
  * the filters to a scrolling second line with their words back, 新建任务 to
  * +, the scope to a Select, the sort and the view into ⋯, and last an empty
  * search to its button. Both tabs take every filter.
@@ -135,7 +136,6 @@ export const TasksPageToolbar = memo(function TasksPageToolbar({ tab, onTabChang
           onChange={setChannelIds}
           isOpen={openFilter === "channel"}
           onOpenChange={handleFilterOpen("channel")}
-          labelOrder={LIST_TOOLBAR_STEP.filterLabels}
           testId="tasks-page-filter-channel"
         />
       ),
@@ -167,7 +167,6 @@ export const TasksPageToolbar = memo(function TasksPageToolbar({ tab, onTabChang
           selfOption={creatorSelfOption}
           isOpen={openFilter === "creator"}
           onOpenChange={handleFilterOpen("creator")}
-          labelOrder={LIST_TOOLBAR_STEP.filterLabels}
           testId="tasks-page-filter-creator"
         />
       ),
@@ -187,13 +186,15 @@ export const TasksPageToolbar = memo(function TasksPageToolbar({ tab, onTabChang
           selfOption={assigneeSelfOption}
           isOpen={openFilter === "assignee"}
           onOpenChange={handleFilterOpen("assignee")}
-          labelOrder={LIST_TOOLBAR_STEP.filterLabels}
           testId="tasks-page-filter-assignee"
         />
       ),
     },
   ];
-  const orderedFilters = [...filterItems.filter((item) => item.applied), ...filterItems.filter((item) => !item.applied)];
+  // While a filter's menu is open the chips hold their places and Clear all holds; closing it changes both at once.
+  const held = useFilterMenuHold(openFilter !== null);
+  const orderedFilters = useStableAppliedFirstOrder(filterItems, held);
+  const showClear = useHeldWhile(hasToolbarFilter(filters), held);
 
   return (
     <div ref={toolbarRef} className={className} data-testid="tasks-page-toolbar">
@@ -215,7 +216,7 @@ export const TasksPageToolbar = memo(function TasksPageToolbar({ tab, onTabChang
           wrapOrder={LIST_TOOLBAR_STEP.filtersWrap}
           className="gap-2"
           data-testid="tasks-page-filters"
-          end={hasToolbarFilter(filters) ? (
+          end={showClear ? (
             <FitToolbarButton
               variant="ghost"
               collapsedIcon={<X />}
@@ -280,46 +281,36 @@ function useDebouncedSearch(value: string, onChange: (value: string) => void) {
 }
 
 /**
- * 状态: a multi-select of the task statuses, in the same picker as the other
- * filters (SelectionPopover), each with its status pixel; no search (five
- * options).
+ * 状态: the task statuses (Raft DS › TagFilter), each row with its status
+ * pixel; no search (five values). Its tags say the statuses' names.
  */
 function StatusFilterChip({ selected, onChange, isOpen, onOpenChange }: {
   selected: readonly BoardStatus[];
-  onChange: (next: string[]) => void;
+  onChange: (next: BoardStatus[]) => void;
   isOpen: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
   const { formatMessage } = useIntl();
-  const label = formatMessage({ id: "task.properties.status" });
-  const options = useMemo(() => BOARD_STATUSES.map((status) => ({
-    key: status,
-    checked: selected.includes(status),
-    label: formatMessage({ id: TASK_STATUS_UI[status].labelId }),
-    reserveLeadingSlot: true,
-    leading: <TaskStatusIcon status={toRuiTaskStatus(status)} aria-hidden />,
-    onClick: () => onChange(selected.includes(status) ? selected.filter((value) => value !== status) : [...selected, status]),
-  })), [formatMessage, onChange, selected]);
-  const clear = useCallback(() => onChange([]), [onChange]);
+  const labelOf = useCallback((status: BoardStatus) => formatMessage({ id: TASK_STATUS_UI[status].labelId }), [formatMessage]);
+  const renderItem = useCallback((status: BoardStatus) => (
+    <span className="flex min-w-0 items-center gap-2" data-testid={`tasks-page-filter-status-${status}`}>
+      <TaskStatusIcon status={toRuiTaskStatus(status)} aria-hidden />
+      <span className="truncate">{labelOf(status)}</span>
+    </span>
+  ), [labelOf]);
   return (
-    <Popover open={isOpen} onOpenChange={onOpenChange}>
-      <FitToolbarPicker
-        trigger={<PopoverTrigger />}
-        icon={<CircleDot />}
-        value={selected.length > 0 ? selected.length : undefined}
-        labelOrder={LIST_TOOLBAR_STEP.filterLabels}
-        data-active={selected.length > 0 ? "" : undefined}
-        data-testid="tasks-page-filter-status"
-      >
-        {label}
-      </FitToolbarPicker>
-      <SelectionPopover
-        title={label}
-        options={options}
-        showClear={selected.length > 0}
-        onClear={clear}
-      />
-    </Popover>
+    <ListToolbarTagFilter<BoardStatus>
+      name={formatMessage({ id: "task.properties.status" })}
+      icon={<CircleDot />}
+      items={BOARD_STATUSES}
+      value={selected}
+      onValueChange={onChange}
+      labelOf={labelOf}
+      renderItem={renderItem}
+      open={isOpen}
+      onOpenChange={onOpenChange}
+      testId="tasks-page-filter-status"
+    />
   );
 }
 

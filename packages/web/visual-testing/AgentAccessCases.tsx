@@ -15,15 +15,16 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // "Who can use it" on an installed App's detail (#proj-apps:#102, design `App 详情「使用范围」可编辑`),
 // over the real IntegrationsSection opened by the page's own link (`?installed_app=`), with fixture
 // answers to every read. Raft Tips, another Server's App, on a server of ten agents. The detail keeps
-// one card, Available to (or the vouch) with a summary of the agents and Choose agents
-// (#wg-apps-ux:#20); the states' interaction presses Choose agents, so they show the list's dialog
-// over it. `all`: All agents, Pika turned off by Mia Chen. `selected`: Selected agents, three on,
-// Juno asking to sign in (her request also waits on the detail, above the card). `member`:
+// one card (App detail v6): who can use it, their faces, and Edit, whose dialog holds the range (or
+// the vouch) and the agents (cindyz 2026-11-30); the states' interaction presses Edit, so they show
+// that dialog over it. `all`: All agents, Pika turned off by Mia Chen. `selected`: Selected agents,
+// three on, Juno asking to sign in (her request also waits on the detail, above the card). `member`:
 // `selected` read by Lee, a member who created Atlas, Mira and Rook (an admin turned Rook off; Mira
-// and Rook asking; the dialog lists his agents only). `own`: an App built here, the server vouch
-// off, three on.
-// `confirm-off` / `confirm-on`: the range's confirmations (the case's interaction presses the other
-// option). `confirm-vouch`: `own`'s server vouch turned on, its confirmation. `uninstall`: Uninstall pressed. `install`: the install confirmation, the App suggesting
+// and Rook asking): the card alone, no Edit, Mira's request above it. `own`: an App built here, the
+// server vouch off, three on.
+// `confirm-off` / `confirm-on`: the range's confirmations (the case's interactions press Edit, then
+// the other option). `confirm-vouch`: `own`'s server vouch turned on in Edit's dialog, its
+// confirmation. `uninstall`: Uninstall pressed. `install`: the install confirmation, the App suggesting
 // Selected agents. `.dark`: the dark theme. `.phone`: a 390px window.
 
 const STATES = ["all", "selected", "member", "own"] as const;

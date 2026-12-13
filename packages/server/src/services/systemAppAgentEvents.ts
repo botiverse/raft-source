@@ -19,6 +19,7 @@ import { coalesceWakeIntoUnreadItem } from "./appItemWakeCoalescing";
 import { createHash } from "node:crypto";
 import { AGENT_INBOX_OBJECT_REF_MAX_CHARS, AGENT_INBOX_OBJECT_REF_PATTERN, currentDate } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
+import { appEventPayloadForAgent } from "../platform/appEventSummary";
 import { thirdPartyAgentEvents } from "../db/schema";
 import type { AgentMessageDeliveryResult, AgentOrchestrator } from "./agentOrchestrator";
 import {
@@ -73,7 +74,11 @@ export async function createSystemAppAgentEvent(input: {
     kind: input.kind ?? "event",
     summary: input.summary,
     payload: input.payload,
-    payloadHash: createHash("sha256").update(JSON.stringify(input.payload)).digest("hex"),
+    // The hash of the payload as an agent is sent it (what only the Server reads left out), in the key order the writer built it in.
+    // The row gives the payload back in the database's key order (jsonb), so a reader that hashes the JSON it prints gets this hash
+    // only for a payload whose keys are already in that order, as before. Nothing reads a system row's hash but the print of it
+    // (an App's receipt lookup is by its OAuth client, which a system row has none of).
+    payloadHash: createHash("sha256").update(JSON.stringify(appEventPayloadForAgent(input.payload))).digest("hex"),
     resource: getAgentInboundOAuthResource(input.serverId),
     status: "queued",
     expiresAt: new Date(now.getTime() + input.ttlMs),

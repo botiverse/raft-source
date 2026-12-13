@@ -1,8 +1,9 @@
 import type { SubagentLineage } from "@botiverse/raft-shared";
 import { claudeQuotaHitModelWindow } from "../claudeModelQuota";
-import { PROVIDER_LIMIT_RESET_MAX_AHEAD_MS } from "../runtimeErrorDeliveryPolicy";
-import { CREDENTIAL_PROBLEM_MESSAGES, isRuntimeInputTooLargeErrorText, RUNTIME_MODEL_REFUSAL_MESSAGE, type CredentialProblemCode } from "../runtimeErrorDiagnostics";
+import { isRuntimeUsageLimitText, PROVIDER_LIMIT_RESET_MAX_AHEAD_MS } from "../runtimeErrorDeliveryPolicy";
+import { CREDENTIAL_PROBLEM_MESSAGES, isRuntimeBillingErrorText, isRuntimeInputTooLargeErrorText, isRuntimePlanAccessErrorText, RUNTIME_MODEL_REFUSAL_MESSAGE, type CredentialProblemCode } from "../runtimeErrorDiagnostics";
 import { SendIntentArgumentScanner } from "./sendIntentScanner";
+import { inspectClaudeZeroUsageEmptyResult } from "../claudeZeroUsageEmptyTurn";
 import type { ParsedEvent, ProviderQuotaObservation, ProviderQuotaRateLimitType } from "./types";
 
 type TelemetryAttrs = Extract<ParsedEvent, { kind: "telemetry" }>["attrs"];
@@ -243,7 +244,17 @@ function classifyClaudeProviderLimit(
   nowMs: number,
   apiErrorLimit?: ClaudeApiErrorLimit,
 ): ClaudeProviderLimit | undefined {
-  if (sdkError === "billing_error") return { kind: "quota_exhausted" };
+  // #proj-runtime:#152: model-specific access/usage-credits refusals (e.g.
+  // "Fable 5.2 requires usage credits. Switch to another model, or manage usage
+  // credits...") need user action (`credential_invalid: user_model_access`), not
+  // a retryable provider-limit backoff.
+  if (isRuntimePlanAccessErrorText(text)) return undefined;
+  if (sdkError === "billing_error") {
+    // #proj-runtime:#139: real credit/billing exhaustion ("Credit balance is too low",
+    // HTTP 402, etc.) is a BillingError (`credential_invalid: billing`), not a
+    // subscription usage-limit window (`quota_exhausted`).
+    return isRuntimeBillingErrorText(text) ? undefined : { kind: "quota_exhausted" };
+  }
   // A rejected window is evidence only until its reported reset: after that
   // the same session can hit an ordinary throttle, which must stay transient.
   const rejectedWindowCurrent = lastRateLimit?.status === "rejected"
@@ -268,7 +279,7 @@ function classifyClaudeProviderLimit(
       text,
     });
   }
-  if (CLAUDE_QUOTA_EXHAUSTED_TEXT.some((pattern) => pattern.test(text))) {
+  if (CLAUDE_QUOTA_EXHAUSTED_TEXT.some((pattern) => pattern.test(text)) || isRuntimeUsageLimitText(text)) {
     return quotaExhausted(reportedResetsAt, apiErrorLimit?.rateLimitType, { rawRateLimitType: apiErrorLimit?.rawRateLimitType, text });
   }
   return { kind: "transient_rate_limit" };
@@ -509,6 +520,16 @@ export class ClaudeEventNormalizer {
   // task #379: set when this turn's assistant message already reported a
   // runtime-declared API error, so the turn's `result` does not count it twice.
   private turnApiErrorReported = false;
+  // #proj-runtime:#148: track whether this turn produced any real model output
+  // or work (text, thinking, tool_use, tool_result, compaction, subagent task)
+  // so a zero-usage `subtype: "success"` turn with no output is surfaced as a
+  // runtime error rather than silently returning to idle.
+  private turnModelOutputObserved = false;
+  // Informational `<synthetic>` assistant messages (e.g. "No response
+  // requested.") stay out of model output (never falsely resetting error
+  // fences) while preserving clean completion when `result.is_error !== true`.
+  private turnSyntheticInfoObserved = false;
+  private lastSyntheticAssistantText: string | null = null;
   // #triage:#484: Claude Code can emit an input-too-large assistant error line
   // while compacting and then retry and recover with `compact_boundary`. Hold
   // that error until either `compact_boundary` / normal output discards it or
@@ -562,6 +583,9 @@ export class ClaudeEventNormalizer {
         // to one session; another session must not inherit them.
         this.lastRateLimit = null;
         this.turnApiErrorReported = false;
+        this.turnModelOutputObserved = false;
+        this.turnSyntheticInfoObserved = false;
+        this.lastSyntheticAssistantText = null;
         this.compacting = false;
         this.deferredCompactionError = null;
       }
@@ -655,6 +679,7 @@ export class ClaudeEventNormalizer {
             ...(before !== undefined ? { contextBeforeTokens: before } : {}),
             ...(after !== undefined ? { contextAfterTokens: after } : {}),
           });
+          this.turnModelOutputObserved = true;
         }
         // Subagent (Claude `Agent` tool) lifecycle envelopes. These carry no
         // content rows of their own — the inner subagent assistant/user rows
@@ -688,6 +713,7 @@ export class ClaudeEventNormalizer {
               ...(finiteString(event.last_tool_name) ? { lastToolName: finiteString(event.last_tool_name)! } : {}),
               payloadBytes: Buffer.byteLength(line, "utf8"),
             });
+            this.turnModelOutputObserved = true;
           }
         }
         break;
@@ -726,15 +752,19 @@ export class ClaudeEventNormalizer {
           const sdkError = !hasToolUse && !subagent && typeof event.error === "string" && event.error
             ? event.error
             : null;
-          const accountProblem = sdkError ? classifyClaudeAccountProblem(claudeApiErrorCodes(event)) : null;
-          const providerError = sdkError ? claudeProviderError(event) : undefined;
+          const isApiErrorMessage = !hasToolUse && !subagent && event.is_api_error_message === true;
+          const syntheticAssistant = !hasToolUse && !subagent && event.message?.model === "<synthetic>";
+          const accountProblem = (sdkError || isApiErrorMessage) ? classifyClaudeAccountProblem(claudeApiErrorCodes(event)) : null;
+          const providerError = (sdkError || isApiErrorMessage) ? claudeProviderError(event) : undefined;
           // A refusal (see `modelRefusalError`): the CLI's notice is not
           // shown; the turn's one error is the fixed refusal error. A main
           // agent's message only: a sub-agent's refusal reaches it as a tool result.
           const refusal = !subagent && event.message?.stop_reason === "refusal";
           const refusalNotice = refusal && (sdkError !== null || event.is_api_error_message === true);
+          let assistantFrameErrorEmitted = false;
           for (const block of content) {
             if (block.type === "thinking" && block.thinking) {
+              this.turnModelOutputObserved = true;
               events.push({ kind: "thinking", text: block.thinking, ...withLineage });
             } else if (block.type === "text" && block.text) {
               if (refusalNotice) continue;
@@ -751,6 +781,7 @@ export class ClaudeEventNormalizer {
                   ...(providerError ? { providerError } : {}),
                 });
               } else if (sdkError) {
+                if (assistantFrameErrorEmitted) continue;
                 const providerLimit = classifyClaudeProviderLimit(sdkError, block.text, this.lastRateLimit, this.nowMs(), claudeApiErrorLimit(event));
                 const errorEvent: Extract<ParsedEvent, { kind: "error" }> = {
                   kind: "error",
@@ -762,10 +793,41 @@ export class ClaudeEventNormalizer {
                 };
                 if (this.compacting && !providerLimit && isClaudeCompactionInputTooLargeError(block.text)) {
                   this.deferredCompactionError = errorEvent;
+                  assistantFrameErrorEmitted = true;
                 } else {
                   this.compacting = false;
                   this.deferredCompactionError = null;
                   this.turnApiErrorReported = true;
+                  assistantFrameErrorEmitted = true;
+                  events.push(errorEvent);
+                }
+              } else if (isApiErrorMessage) {
+                if (assistantFrameErrorEmitted) continue;
+                // #proj-runtime:#148: Claude Code's `is_api_error_message: true`
+                // frames can arrive without a top-level `error` field. Emit them
+                // as runtime errors, never as model `text`, so they cannot mark
+                // turn progress and wipe out the fingerprint fence / backoff at
+                // `turn_end`.
+                const apiErrorLimit = claudeApiErrorLimit(event);
+                const providerLimit = apiErrorLimit?.usageLimitReached
+                  ? classifyClaudeProviderLimit("rate_limit", block.text, this.lastRateLimit, this.nowMs(), apiErrorLimit)
+                  : undefined;
+                const errorEvent: Extract<ParsedEvent, { kind: "error" }> = {
+                  kind: "error",
+                  message: block.text,
+                  nativeReasonPresent: true,
+                  reasonProvenance: "runtime_error_event",
+                  ...(providerLimit ? { providerLimit } : {}),
+                  ...(providerError ? { providerError } : {}),
+                };
+                if (this.compacting && !providerLimit && isClaudeCompactionInputTooLargeError(block.text)) {
+                  this.deferredCompactionError = errorEvent;
+                  assistantFrameErrorEmitted = true;
+                } else {
+                  this.compacting = false;
+                  this.deferredCompactionError = null;
+                  this.turnApiErrorReported = true;
+                  assistantFrameErrorEmitted = true;
                   events.push(errorEvent);
                 }
               } else if (isProviderApiFailureText(block.text, hasToolUse)) {
@@ -776,21 +838,40 @@ export class ClaudeEventNormalizer {
                   if (!subagent) {
                     this.compacting = false;
                     this.deferredCompactionError = null;
+                    // #proj-runtime:#139: the assistant message already reported this
+                    // turn's provider API error; mark it so the turn's `result`
+                    // (`is_error: true`) does not emit a second identical error event
+                    // and prematurely trip the 3/3 fingerprint fence.
+                    this.turnApiErrorReported = true;
                   }
                   events.push(errorEvent);
+                }
+              } else if (syntheticAssistant) {
+                // Keep `<synthetic>` CLI notices out of model `text` (matching
+                // OAR `claudeSyntheticAssistant`): if `result` has `is_error: true`,
+                // `result` reports the failure without fake model progress resetting
+                // the fence; if `is_error !== true` (e.g. "No response requested."),
+                // the turn stays a clean completion.
+                if (block.text.trim().length > 0) {
+                  this.turnSyntheticInfoObserved = true;
+                  this.lastSyntheticAssistantText = block.text.trim();
                 }
               } else {
                 if (!subagent) {
                   this.compacting = false;
                   this.deferredCompactionError = null;
                 }
-                events.push({ kind: "text", text: block.text, ...withLineage });
+                if (block.text.trim().length > 0) {
+                  this.turnModelOutputObserved = true;
+                  events.push({ kind: "text", text: block.text, ...withLineage });
+                }
               }
             } else if (block.type === "tool_use") {
               if (!subagent) {
                 this.compacting = false;
                 this.deferredCompactionError = null;
               }
+              this.turnModelOutputObserved = true;
               events.push({
                 kind: "tool_call",
                 name: block.name || "unknown_tool",
@@ -817,6 +898,7 @@ export class ClaudeEventNormalizer {
         if (Array.isArray(content)) {
           for (const block of content) {
             if (block.type === "tool_result") {
+              this.turnModelOutputObserved = true;
               events.push({
                 kind: "tool_output",
                 name: block.name || block.tool_use_id || "tool_result",
@@ -844,10 +926,17 @@ export class ClaudeEventNormalizer {
         // error; the generic result failure is the same fact, not a second one.
         const apiErrorAlreadyReported = this.turnApiErrorReported;
         this.turnApiErrorReported = false;
+        const turnHadModelOutput = this.turnModelOutputObserved;
+        this.turnModelOutputObserved = false;
+        const turnHadSyntheticInfo = this.turnSyntheticInfoObserved;
+        this.turnSyntheticInfoObserved = false;
+        const syntheticAssistantFallback = this.lastSyntheticAssistantText;
+        this.lastSyntheticAssistantText = null;
         const deferredCompactionError = this.deferredCompactionError;
         this.compacting = false;
         this.deferredCompactionError = null;
-        const interrupted = this.interruptRequested && subtype !== "success";
+        const wasInterruptRequested = this.interruptRequested;
+        const interrupted = wasInterruptRequested && subtype !== "success";
         this.interruptRequested = false;
         if (interrupted) {
           if (usageTelemetry) events.push(usageTelemetry);
@@ -883,12 +972,27 @@ export class ClaudeEventNormalizer {
               } else if (event.is_error) {
                 if (deferredCompactionError) {
                   if (shouldPreferResultErrorOverDeferredCompaction(event)) {
-                    pushResultError(event, "Execution failed");
+                    pushResultError(event, syntheticAssistantFallback || "Execution failed");
                   } else {
                     events.push(deferredCompactionError);
                   }
                 } else if (!apiErrorAlreadyReported) {
-                  pushResultError(event, "Execution failed");
+                  pushResultError(event, syntheticAssistantFallback || "Execution failed");
+                }
+              } else if (!apiErrorAlreadyReported && !wasInterruptRequested && !turnHadModelOutput && !turnHadSyntheticInfo) {
+                const emptyTurn = inspectClaudeZeroUsageEmptyResult(event, collectResultErrorDetail(event, ""));
+                if (emptyTurn) {
+                  if (deferredCompactionError && !emptyTurn.metadata.resultTextPresent) {
+                    events.push(deferredCompactionError);
+                  } else {
+                    events.push({
+                      kind: "error",
+                      message: emptyTurn.message,
+                      nativeReasonPresent: emptyTurn.metadata.resultTextPresent,
+                      reasonProvenance: emptyTurn.metadata.resultTextPresent ? "runtime_error_event" : "daemon_fallback",
+                      zeroUsageEmptyTurn: emptyTurn.metadata,
+                    });
+                  }
                 }
               }
               break;

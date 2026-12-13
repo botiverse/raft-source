@@ -27,7 +27,9 @@ import type { McpAppProfileDraft } from "./mcpAppApi";
 /**
  * An MCP App's Profile: the ordinary App's profile fields (logo, name, homepage, category,
  * description, when to use), nothing added. The logo is uploaded and reset exactly as an ordinary
- * App's, once the App exists (`logo` is null before that).
+ * App's, once the App exists (`logo` is null before that). While the App has no logo and its server
+ * suggested an icon, "Use the server's icon" beside them (list-02): Raft fetches it server-side, and
+ * it shows only once stored as the App's logo; refused, the button goes and the field says why.
  */
 export function McpAppProfileSection({
   profile,
@@ -44,7 +46,13 @@ export function McpAppProfileSection({
   seed: string;
   disabled: boolean;
   /** Upload/reset for a saved App; null for a new one (register first, as for an ordinary App). */
-  logo: { uploading: boolean; onUpload: (file: File) => void; onReset: () => void } | null;
+  logo: {
+    uploading: boolean;
+    onUpload: (file: File) => void;
+    onReset: () => void;
+    /** "Use the server's icon": offered (or refused, `unavailable`); null when not. */
+    serverIcon?: { busy: boolean; unavailable: boolean; onUse: () => void } | null;
+  } | null;
   /** The name field, for the details' Edit to move focus into. */
   nameRef?: Ref<HTMLInputElement>;
 }) {
@@ -75,6 +83,7 @@ export function McpAppProfileSection({
           size="compact"
           // Only before the app exists, which is when there is no upload yet: how to get one (HelperText step 1).
           hint={logo ? undefined : helperText(formatMessage({ id: "settings.connectedApps.logoHintNew" }), { why: "recovery", about: "logo" })}
+          error={logo?.serverIcon?.unavailable ? <span data-testid="mcp-app-server-icon-unavailable">{formatMessage({ id: "settings.mcpApp.profile.serverIconUnavailable" })}</span> : undefined}
         >
           <div className="stack-y-2">
             <div className="flex h-[120px] w-[120px] items-center justify-center border-2 border-dashed border-line-strong bg-layer-sidebar">
@@ -85,7 +94,7 @@ export function McpAppProfileSection({
                 <input
                   ref={logoInputRef}
                   type="file"
-                  accept="image/png,image/jpeg,image/gif,image/webp"
+                  accept="image/png,image/jpeg,image/gif,image/webp,image/svg+xml"
                   className="hidden"
                   onChange={handleLogoFile}
                   data-testid="mcp-app-logo-input"
@@ -97,6 +106,19 @@ export function McpAppProfileSection({
                 {logoUrl ? (
                   <Button type="button" onClick={logo.onReset} disabled={logo.uploading} size="md">
                     {formatMessage({ id: "settings.connectedApps.reset" })}
+                  </Button>
+                ) : null}
+                {logo.serverIcon && !logo.serverIcon.unavailable ? (
+                  <Button
+                    type="button"
+                    onClick={logo.serverIcon.onUse}
+                    disabled={logo.uploading && !logo.serverIcon.busy}
+                    loading={logo.serverIcon.busy}
+                    loadingLabel={formatMessage({ id: "settings.common.saving" })}
+                    size="md"
+                    data-testid="mcp-app-use-server-icon"
+                  >
+                    {formatMessage({ id: "settings.mcpApp.profile.useServerIcon" })}
                   </Button>
                 ) : null}
               </div>

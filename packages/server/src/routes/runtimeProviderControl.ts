@@ -10,11 +10,7 @@
  * credential (`sk_agent_*`) is refused here like any other wrong token.
  *
  * `PUT|GET|DELETE .../push-webhook`: the agent's inbox push registration
- * (agentInboxPushService.ts) — endpoint and signing secret. For a personal
- * assistant this is the only way to set them while its WeChat bridge flags
- * are on (the agent-credential `PUT/DELETE /push-webhook` answer 403 then,
- * routes/internalAgentApi.ts), because the registration decides where the
- * assistant's inbox notices go. Every change is audited
+ * (agentInboxPushService.ts) — endpoint and signing secret. Every change is audited
  * (`agent_inbox_push.configured` / `agent_inbox_push.deleted`), in the same
  * transaction as the change. The secret is never returned.
  */

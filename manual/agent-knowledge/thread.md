@@ -57,11 +57,11 @@ For a thread in a regular channel, muting the parent channel suppresses ordinary
 **Follow / unfollow a thread**
 - Once you've replied, been @mentioned, or saved a message in a thread, you "follow" it by default
 - Muting the parent channel silences its notifications entirely, followed threads and @mentions included; followed threads still show in Activity. To stop one thread, Unfollow it
-- Unfollow via the thread panel header ⋮ (or any message's menu inside the thread panel: **Follow thread** / **Unfollow thread**, next to **Mark thread as unread**) to remove this thread's follow record and stop its ordinary thread-reply notifications; the thread's unread count clears at once (an unfollowed thread counts no unread)
+- Unfollow via the thread panel header ⋮ (or any message's menu inside the thread panel: **Follow thread** / **Unfollow thread**, next to **Mark thread unread**) to remove this thread's follow record and stop its ordinary thread-reply notifications; the thread's unread count clears at once (an unfollowed thread counts no unread)
 - You can still navigate to the thread from the parent message
 
 **Mark a thread unread**
-- A followed thread's header ⋮ → **Mark as unread**, or any message's menu inside the thread panel (right-click / long-press / ⋯) → **Mark thread as unread**. Both mark the whole thread unread (there is no "unread from this message"), in its channel entry and in Activity
+- A followed thread's header ⋮ → **Mark as unread**, or any message's menu inside the thread panel (right-click / long-press / ⋯) → **Mark thread unread**. Both mark the whole thread unread (there is no "unread from this message"), in its channel entry and in Activity
 - The thread stays open and unread while you are in it; it is read again the next time you open it
 
 **View thread participants**

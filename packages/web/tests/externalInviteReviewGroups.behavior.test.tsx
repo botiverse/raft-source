@@ -112,7 +112,7 @@ test("step 1: one sentence of who gets what, no servers to check; the footer's C
   assert.ok(screen.queryByTestId("external-invite-emails-join-by-link") === null, "the one sentence replaces the link line");
   assert.ok(screen.queryByTestId("external-invite-servers") === null, "no servers to check beside the emails");
   const link = screen.getByTestId("external-invite-connect-servers");
-  assert.equal(link.textContent, "Connect your servers");
+  assert.equal(link.textContent, "Connect your other servers");
   fireEvent.click(link);
   assert.equal(onConnectServers.mock.calls.length, 1);
 });

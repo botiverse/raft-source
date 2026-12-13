@@ -6,6 +6,7 @@ import type { Message } from "./messageStore";
 import { useAuthStore } from "./authStore";
 import { shouldHideTranslationIndicator } from "../utils/translationContract";
 import {
+  isAttachmentsOnlyPlaceholder,
   normalizeTimeFormatPreference,
   normalizeTranslationLanguageCode,
   SUPPORTED_TRANSLATION_LANGUAGES,
@@ -18,6 +19,7 @@ import { detectBrowserTimeFormat, detectBrowserTimezone } from "../utils/timeFor
 import { DEFAULT_LOCALE, resolveInitialLocale } from "../i18n/locale";
 import type { Locale } from "../i18n/locale";
 import { shownLocaleMessages } from "../i18n/messages";
+import { localStorageOrNull } from "./userLocalStore";
 
 const translationIntlCache = createIntlCache();
 
@@ -116,13 +118,11 @@ const LEGACY_BROWSER_TRANSLATION_TARGET = "browser";
 
 // The display locale the no-preference target follows. Seeded like
 // LocaleProvider's first render; App keeps it current (followDisplayLanguage).
-let displayLanguageTarget: Locale = typeof window === "undefined"
-  ? DEFAULT_LOCALE
-  : resolveInitialLocale({
-    storage: window.localStorage,
-    languages: window.navigator?.languages,
-    search: window.location?.search,
-  });
+let displayLanguageTarget: Locale = typeof window === "undefined" ? DEFAULT_LOCALE : resolveInitialLocale({
+  storage: localStorageOrNull() ?? undefined,
+  languages: window.navigator?.languages,
+  search: window.location?.search,
+});
 
 const COMMON_TIMEZONE_IDS = [
   "UTC",
@@ -299,9 +299,9 @@ function serverTranslationSettings(settings: TranslationSettings) {
 }
 
 function readPublicTranslationPreferences(): Record<string, unknown> {
-  if (typeof localStorage === "undefined") return {};
   try {
-    const parsed = JSON.parse(localStorage.getItem(PUBLIC_TRANSLATION_PREFERENCES_KEY) ?? "{}");
+    const raw = localStorageOrNull()?.getItem(PUBLIC_TRANSLATION_PREFERENCES_KEY);
+    const parsed = JSON.parse(raw ?? "{}");
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
     return {};
@@ -309,14 +309,15 @@ function readPublicTranslationPreferences(): Record<string, unknown> {
 }
 
 function writePublicTranslationPreferences(settings: TranslationSettings) {
-  if (typeof localStorage === "undefined") return;
-  localStorage.setItem(PUBLIC_TRANSLATION_PREFERENCES_KEY, JSON.stringify({
-    preferredLanguage: settings.preferredLanguage,
-    preferredTimezone: settings.preferredTimezone,
-    preferredTranslationMode: settings.preferredTranslationMode,
-    preferredTranslationDisplay: settings.preferredTranslationDisplay,
-    preferredTimeFormat: settings.preferredTimeFormat,
-  }));
+  try {
+    localStorageOrNull()?.setItem(PUBLIC_TRANSLATION_PREFERENCES_KEY, JSON.stringify({
+      preferredLanguage: settings.preferredLanguage,
+      preferredTimezone: settings.preferredTimezone,
+      preferredTranslationMode: settings.preferredTranslationMode,
+      preferredTranslationDisplay: settings.preferredTranslationDisplay,
+      preferredTimeFormat: settings.preferredTimeFormat,
+    }));
+  } catch { /* storage blocked or full: keep in-memory preferences */ }
 }
 
 function normalizeReason(raw: any): TranslationReason | null {
@@ -347,12 +348,11 @@ function normalizeEntry(raw: any, originalContent?: string, showOriginal?: boole
   return entry;
 }
 
-function shouldSkipClientSide(
-  message: Message,
-  viewerUserId?: string | null,
-  allowOwnMessage = false,
-) {
+function shouldSkipClientSide(message: Message, viewerUserId?: string | null, allowOwnMessage = false) {
   if (message.messageType === "system") return true;
+  // The stored attachments-only placeholder is not words: nothing to
+  // translate (attachmentsOnlyPlaceholder.ts).
+  if ((message.attachments?.length ?? 0) > 0 && isAttachmentsOnlyPlaceholder(message.content)) return true;
   return !allowOwnMessage
     && message.senderType === "user"
     && !!viewerUserId

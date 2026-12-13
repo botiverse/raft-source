@@ -4,7 +4,8 @@
 // - the talk bar's mic opens the reply box, focuses it and starts dictation in the same press, and works as the box's
 //   mic does: a tap dictates until the next tap, a hold until the finger lifts (Jasper, raft-design #1486), a keyboard
 //   press until the next;
-// - Send waits for dictation's late final and sends the words as they are then.
+// - Send uses Option A (#wg-live:#71): 0 ms WYSIWYG when settled or already finishing, and a bounded <= 700 ms tail
+//   flush with busy/spinner feedback when an active mic has in-flight speech/transcript; keepInBackground stays 0 ms WYSIWYG.
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { useRef } from "react";
@@ -14,25 +15,39 @@ import { ToastProvider } from "@botiverse/raft-ui";
 import { asArtifactCommentId, asArtifactId, asChannelId } from "@botiverse/raft-shared";
 import type { ArtifactComment, ArtifactViewerData } from "@botiverse/raft-shared";
 
-// One fake stream for every box (the hook's module-level default transport), driven by the test.
+// One fake stream for every box (the SDK's direct transport), driven by the test.
 const fake = vi.hoisted(() => {
   const state = {
+    lastChannelId: undefined as string | undefined,
     connects: [] as Array<{ channelId: string | undefined; mode: unknown }>,
     callbacks: null as null | {
+      onSessionMeta?: (meta: { sessionId: string }) => void;
       onReady: () => void;
       onPartial: (text: string) => void;
       onFinal: (text: string, id?: number) => void;
-      onFinished: () => void;
+      onFinished: (detail?: { reason: "done" | "stop_timeout" | "stop_disconnected" }) => void;
     },
     resolveFinish: null as null | (() => void),
   };
   return state;
 });
 
-vi.mock("../src/features/composer/voiceDictationDirectTransport", () => ({
-  createDirectVoiceDictationTransport: () => ({
-    connect: async (params: { channelId?: string; mode?: unknown }, callbacks: typeof fake.callbacks) => {
-      fake.connects.push({ channelId: params.channelId, mode: params.mode });
+vi.mock("../src/features/composer/voiceDictationDirectPermit", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/features/composer/voiceDictationDirectPermit")>();
+  return {
+    ...actual,
+    createRaftDictationPermitRequester: (context: { serverId: string; channelId?: string }) => {
+      fake.lastChannelId = context.channelId;
+      return actual.createRaftDictationPermitRequester(context);
+    },
+  };
+});
+
+vi.mock("@holtjs/live/dictation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@holtjs/live/dictation")>();
+  const fakeTransport = {
+    connect: async (params: { mode?: unknown }, callbacks: typeof fake.callbacks) => {
+      fake.connects.push({ channelId: fake.lastChannelId, mode: params.mode });
       fake.callbacks = callbacks;
       return {
         sendAudio: () => undefined,
@@ -41,15 +56,16 @@ vi.mock("../src/features/composer/voiceDictationDirectTransport", () => ({
         abort: () => { fake.resolveFinish?.(); fake.resolveFinish = null; },
       };
     },
-  }),
-}));
-
-vi.mock("../src/features/composer/voiceDictationMic", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../src/features/composer/voiceDictationMic")>();
+  };
   return {
     ...actual,
-    prewarmVoiceDictationMic: async () => undefined,
-    startVoiceDictationMicCapture: async () => ({ flushAndStop: async () => undefined, stopImmediately: () => undefined }),
+    prewarmDictationMic: async () => undefined,
+    prewarmDictationOpus: async () => undefined,
+    startDictationMicCapture: async () => ({ flushAndStop: async () => undefined, stopImmediately: () => undefined }),
+    createDictationClient: (options: Parameters<typeof actual.createDictationClient>[0]) => actual.createDictationClient({
+      ...options,
+      transport: options.transport ?? (fakeTransport as NonNullable<Parameters<typeof actual.createDictationClient>[0]["transport"]>),
+    }),
   };
 });
 
@@ -59,16 +75,21 @@ vi.mock("../src/apps/artifacts/useWorkspaceArtifactsEnabled", () => ({
 
 const { TestIntlProvider } = await import("./helpers/intl");
 const { useServerStore } = await import("../src/store/serverStore");
-const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, VOICE_DICTATION_FEATURE_FLAG_KEY } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY } = await import("../src/store/serverFeatureFlags");
+const { resetPrivacyModeForTests, setPrivacyMode } = await import("../src/store/privacyMode");
+const { __setVoiceDictationOutcomeSenderForTest } = await import("../src/features/composer/voiceDictationOutcome");
+const { resetVoiceDictationFeedbackPolicyForTest } = await import("../src/features/composer/voiceDictationFeedbackPolicy");
+import type { VoiceDictationOutcomeReport } from "../src/features/composer/voiceDictationOutcome";
 const { ArtifactCommentsProvider } = await import("../src/apps/artifacts/ArtifactCommentsContext");
 const { ArtifactReviewProvider, TOUCH_QUERY } = await import("../src/apps/artifacts/ArtifactReviewContext");
 const { ArtifactPhoneTalkBar, ArtifactPhoneTalkComposer, ArtifactPhoneTalkProvider } = await import("../src/apps/artifacts/ArtifactPhoneTalkBar");
 const { ArtifactConversationProvider } = await import("../src/apps/artifacts/ArtifactConversationProvider");
 const { default: ArtifactCommentBox } = await import("../src/apps/artifacts/ArtifactCommentBox");
+import type { ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep } from "../src/apps/artifacts/ArtifactCommentBox";
 const { LIST_ON_ARTIFACT } = await import("../src/apps/artifacts/artifactListCompose");
 const { PHONE_QUERY } = await import("../src/apps/artifacts/artifactPhoneHistory");
 const { setArtifactSourceForTests } = await import("../src/apps/artifacts/artifactSource");
-const { __resetPrewarmedVoiceDictationMicForTest } = await import("../src/features/composer/voiceDictationMic");
+const { releasePrewarmedDictationMic } = await import("@holtjs/live/dictation");
 import type { ArtifactSource } from "../src/apps/artifacts/artifactSource";
 
 const ARTIFACT_ID = asArtifactId("pt_voice_462");
@@ -99,9 +120,10 @@ function installMicApis() {
   Object.defineProperty(window, "AudioContext", { configurable: true, value: function FakeAudioContext() {} });
 }
 
-function seed({ flag, role = "member" }: { flag: boolean; role?: "member" | "guest" }) {
+function seed({ flag, sampleFlag = false, role = "member" }: { flag: boolean; sampleFlag?: boolean; role?: "member" | "guest" }) {
   useServerStore.setState({ current: { id: SERVER_ID, name: "Server", slug: "server", ownerId: "u_me", role, plan: "free" }, members: [] } as never);
   setServerFeatureFlagForTests(SERVER_ID, VOICE_DICTATION_FEATURE_FLAG_KEY, flag);
+  setServerFeatureFlagForTests(SERVER_ID, VOICE_FEEDBACK_SAMPLE_FLAG_KEY, sampleFlag);
 }
 
 function makeViewerData(): ArtifactViewerData {
@@ -157,13 +179,20 @@ function useSource(posted: Array<{ body: unknown }>) {
   } as unknown as ArtifactSource);
 }
 
-function DesktopBox() {
+function DesktopBox(props: {
+  draftOption?: ArtifactCommentBoxDraftOption;
+  keepRef?: { current: (() => ArtifactCommentBoxKeep) | null };
+} = {}) {
   return (
     <TestIntlProvider>
       <ToastProvider>
         <ArtifactConversationProvider conversationId={CONVERSATION_ID} name="#proj-workspace">
           <ArtifactCommentsProvider data={makeViewerData()}>
-            <ArtifactCommentBox mode={{ kind: "new", target: LIST_ON_ARTIFACT, replyTo: null }} />
+            <ArtifactCommentBox
+              mode={{ kind: "new", target: LIST_ON_ARTIFACT, replyTo: null }}
+              draftOption={props.draftOption}
+              keepRef={props.keepRef}
+            />
           </ArtifactCommentsProvider>
         </ArtifactConversationProvider>
       </ToastProvider>
@@ -205,7 +234,11 @@ afterEach(() => {
   else delete (window.navigator as { mediaDevices?: unknown }).mediaDevices;
   if (originalAudioContext) Object.defineProperty(window, "AudioContext", originalAudioContext);
   else delete (window as { AudioContext?: unknown }).AudioContext;
-  __resetPrewarmedVoiceDictationMicForTest();
+  releasePrewarmedDictationMic();
+  fake.lastChannelId = undefined;
+  __setVoiceDictationOutcomeSenderForTest(null);
+  resetVoiceDictationFeedbackPolicyForTest();
+  resetPrivacyModeForTests();
   useServerStore.setState(useServerStore.getInitialState(), true);
   resetServerFeatureFlagsForTests();
   localStorage.clear();
@@ -239,7 +272,7 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
     assert.ok(mic.closest("[data-slot='composer-actions']"), "the mic sits in the toolbar's actions, after the image button");
   });
 
-  it("starts with the Artifact's conversation as context, and Send posts visible text immediately (WYSIWYG) while cancelling late finals", async () => {
+  it("starts with the Artifact's conversation as context, sends post-stop in 0 ms WYSIWYG, and short-flushes active-mic in-flight tail words (#wg-live:#71)", async () => {
     installMedia({ phone: false, touch: false });
     installMicApis();
     seed({ flag: true });
@@ -250,6 +283,7 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
 
     const input = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
     const mic = screen.getByTestId("composer-voice-dictation-button");
+    const sendBtn = screen.getByTestId("artifact-comment-send") as HTMLButtonElement;
     input.focus();
     fireEvent.click(mic);
     // The dictation engine loads on first use (voiceDictationLazyHost), then connects with immediate "tap" mode.
@@ -259,19 +293,210 @@ describe("#462 Raft's dictation in the Artifact comment box", () => {
       fake.callbacks?.onPartial("Please ship");
     });
     assert.equal(input.value, "Please ship");
-    // Stop: background refinement is still in flight.
+    // Stop: background refinement is still in flight -> Send stays 0 ms synchronous WYSIWYG.
     fireEvent.click(mic);
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 150)); });
 
-    fireEvent.click(screen.getByTestId("artifact-comment-send"));
+    fireEvent.click(sendBtn);
     await waitFor(() => assert.equal(posted.length, 1));
-    assert.match(JSON.stringify(posted[0]!.body), /Please ship/, "Send immediately posts what is currently visible");
+    assert.match(JSON.stringify(posted[0]!.body), /Please ship/, "post-stop Send immediately posts what is currently visible");
+    assert.equal(sendBtn.getAttribute("aria-busy"), null);
 
     // Late final arriving after submit must not write into the cleared box.
     await act(async () => {
       fake.callbacks?.onFinal("Please ship it on Friday.", 1);
     });
     assert.equal(input.value, "");
+
+    // Active-mic Send with provisional text triggers Option A short tail flush with Spinner/busy feedback.
+    fireEvent.click(mic);
+    await waitFor(() => assert.equal(fake.connects.length, 2));
+    await act(async () => {
+      fake.callbacks?.onReady();
+      fake.callbacks?.onPartial("Ship right now");
+    });
+    assert.equal(input.value, "Ship right now");
+    assert.equal(mic.getAttribute("aria-pressed"), "true");
+
+    fireEvent.click(sendBtn);
+    await waitFor(() => assert.ok(fake.resolveFinish !== null, "active-mic in-flight Send triggers short tail flush via finish()"));
+    assert.equal(posted.length, 1, "waits briefly for tail words before posting");
+    assert.equal(sendBtn.getAttribute("aria-disabled"), "true");
+    assert.equal(sendBtn.getAttribute("aria-busy"), "true");
+    assert.ok(sendBtn.querySelector("[role='presentation']"), "Send button renders compact Spinner while flushing");
+    assert.equal(mic.getAttribute("aria-pressed"), "false");
+    assert.ok(screen.getByTestId("composer-voice-dictation-spinner"), "Mic exits yellow halo into neutral finishing ring");
+
+    await act(async () => {
+      fake.callbacks?.onFinal("Ship right now please.", 2);
+      fake.callbacks?.onFinished({ reason: "done" });
+      fake.resolveFinish?.();
+      fake.resolveFinish = null;
+    });
+    await waitFor(() => assert.equal(posted.length, 2));
+    assert.match(JSON.stringify(posted[1]!.body), /Ship right now please\./, "active-mic Send posts newly arrived tail words");
+    assert.equal(sendBtn.getAttribute("aria-busy"), null);
+    assert.equal(input.value, "");
+  });
+
+  it("keeps settled listening and keepInBackground 0 ms WYSIWYG, and cancels pending comment send on Esc (#wg-live:#71)", async () => {
+    installMedia({ phone: false, touch: false });
+    installMicApis();
+    seed({ flag: true });
+    const posted: Array<{ body: unknown }> = [];
+    const savedDrafts: unknown[] = [];
+    const keepRef = { current: null as (() => ArtifactCommentBoxKeep) | null };
+    useSource(posted);
+    render(
+      <DesktopBox
+        draftOption={{
+          onSave: async (body) => { savedDrafts.push(body); },
+        }}
+        keepRef={keepRef}
+      />,
+    );
+    await act(async () => {});
+
+    const input = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
+    const mic = screen.getByTestId("composer-voice-dictation-button");
+    const sendBtn = screen.getByTestId("artifact-comment-send") as HTMLButtonElement;
+    input.focus();
+
+    // 1. Settled listening (> 600 ms since final, no provisional, no speech) sends in 0 ms WYSIWYG without waiting on finish().
+    fireEvent.click(mic);
+    await waitFor(() => assert.equal(fake.connects.length, 1));
+    await act(async () => {
+      fake.callbacks?.onReady();
+      fake.callbacks?.onFinal("Settled comment", 1);
+    });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 650)); });
+    fireEvent.click(sendBtn);
+    await waitFor(() => assert.equal(posted.length, 1));
+    assert.match(JSON.stringify(posted[0]!.body), /Settled comment/);
+    assert.equal(fake.resolveFinish, null, "settled listening does not wait on finish()");
+
+    // 2. Mouse pointerDown + click on Send keeps textarea focus (focusableWhenDisabled + tooltip) so Esc cancels posting cleanly.
+    fireEvent.click(mic);
+    await waitFor(() => assert.equal(fake.connects.length, 2));
+    await act(async () => {
+      fake.callbacks?.onReady();
+      fake.callbacks?.onPartial("Cancel comment send");
+    });
+    input.focus();
+    const downNotCancelled = fireEvent.pointerDown(sendBtn);
+    assert.equal(downNotCancelled, false, "mouse press on Send preserves textarea focus for Esc cancellation");
+    fireEvent.click(sendBtn);
+    await waitFor(() => assert.equal(sendBtn.getAttribute("aria-busy"), "true"));
+    assert.equal(sendBtn.getAttribute("aria-disabled"), "true", "focusableWhenDisabled keeps disabled Send focusable for tooltip");
+    fireEvent.focus(sendBtn);
+    await waitFor(() => assert.ok(screen.getByText("Finishing dictation…", { selector: "[data-slot='tooltip-content'], [role='tooltip'], div, span" })));
+    input.focus();
+    fireEvent.keyDown(input, { key: "Escape", code: "Escape" });
+    await waitFor(() => assert.equal(sendBtn.getAttribute("aria-busy"), null));
+    assert.equal(posted.length, 1, "Esc cancels pending comment post");
+    assert.equal(input.value, "Cancel comment send");
+
+    // 3. keepInBackground() stays 0 ms synchronous WYSIWYG even when an active mic has in-flight partial text.
+    fireEvent.change(input, { target: { value: "" } });
+    fireEvent.click(mic);
+    await waitFor(() => assert.equal(fake.connects.length, 3));
+    await act(async () => {
+      fake.callbacks?.onReady();
+      fake.callbacks?.onPartial("Keep draft synchronously");
+    });
+    let keepOutcome: ArtifactCommentBoxKeep | undefined;
+    act(() => { keepOutcome = keepRef.current?.(); });
+    assert.equal(keepOutcome, "kept", "keepInBackground returns synchronously");
+    assert.equal(fake.resolveFinish, null, "keepInBackground aborts transport immediately without waiting on finish()");
+    await waitFor(() => assert.equal(savedDrafts.length, 1));
+    assert.match(JSON.stringify(savedDrafts[0]), /Keep draft synchronously/);
+  });
+
+  // shortcut-test: voice-dictation
+  it("toggles tap dictation via Ctrl+Shift+S inside the Artifact comment box textarea (#triage:#708)", async () => {
+    installMedia({ phone: false, touch: false });
+    installMicApis();
+    seed({ flag: true });
+    useSource([]);
+
+    render(<DesktopBox />);
+    await act(async () => {});
+
+    const input = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
+    const mic = screen.getByTestId("composer-voice-dictation-button");
+    assert.equal(mic.getAttribute("aria-keyshortcuts"), "Control+Shift+S");
+    input.focus();
+
+    const startEvent = new KeyboardEvent("keydown", {
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => { input.dispatchEvent(startEvent); });
+    assert.equal(startEvent.defaultPrevented, true);
+    await waitFor(() => assert.deepEqual(fake.connects, [{ channelId: CONVERSATION_ID, mode: "tap" }]));
+    await act(async () => {
+      fake.callbacks?.onReady();
+      fake.callbacks?.onPartial("Dictated in comment box");
+    });
+    assert.equal(mic.getAttribute("aria-pressed"), "true");
+    assert.equal(input.value, "Dictated in comment box");
+
+    const stopEvent = new KeyboardEvent("keydown", {
+      key: "s",
+      code: "KeyS",
+      ctrlKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => { input.dispatchEvent(stopEvent); });
+    assert.equal(stopEvent.defaultPrevented, true);
+    assert.equal(mic.getAttribute("aria-pressed"), "false");
+    await waitFor(() => assert.ok(fake.resolveFinish !== null, "second shortcut press stops cleanly rather than aborting"));
+  });
+
+  it("reports submitted dictation outcome (not abandoned) and portals the floating feedback popover outside the comment box", async () => {
+    installMedia({ phone: false, touch: false });
+    installMicApis();
+    seed({ flag: true, sampleFlag: true });
+    setPrivacyMode(false);
+    const posted: Array<{ body: unknown }> = [];
+    const outcomes: VoiceDictationOutcomeReport[] = [];
+    __setVoiceDictationOutcomeSenderForTest((report) => outcomes.push(report));
+    useSource(posted);
+
+    render(<DesktopBox />);
+    await act(async () => {});
+
+    const box = screen.getByTestId("artifact-comment-box");
+    const input = screen.getByTestId("artifact-comment-input") as HTMLTextAreaElement;
+    const mic = screen.getByTestId("composer-voice-dictation-button");
+    input.focus();
+    fireEvent.click(mic);
+    await waitFor(() => assert.equal(fake.connects.length, 1));
+    await act(async () => {
+      fake.callbacks?.onSessionMeta?.({ sessionId: "jti_artifact_comment_1" });
+      fake.callbacks?.onReady();
+      fake.callbacks?.onFinal("Looks good to ship", 1);
+      fake.callbacks?.onFinished({ reason: "done" });
+    });
+    await waitFor(() => assert.equal(input.value, "Looks good to ship"));
+    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") === null, "feedback waits until comment is sent");
+
+    fireEvent.click(screen.getByTestId("artifact-comment-send"));
+    await waitFor(() => assert.equal(posted.length, 1));
+    await waitFor(() => assert.equal(outcomes.length, 1));
+    assert.equal(outcomes[0]!.sessionId, "jti_artifact_comment_1");
+    assert.equal(outcomes[0]!.clientMetrics.abandoned, false, "posted Artifact comment must report submitted, not abandoned");
+    assert.equal(outcomes[0]!.clientMetrics.sentAsIs, true);
+
+    const popover = await screen.findByTestId("composer-voice-dictation-feedback-popover");
+    assert.ok(screen.queryByTestId("composer-voice-dictation-feedback") !== null);
+    assert.ok(!box.contains(popover), "feedback popover must portal outside the comment box to avoid Popover/ScrollArea clipping");
   });
 });
 

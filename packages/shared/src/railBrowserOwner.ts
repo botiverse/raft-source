@@ -17,3 +17,30 @@ export function railBrowserOwner(serverId: string, clientId: string): string {
 export function isRailBrowserOwner(owner: unknown): owner is string {
   return typeof owner === "string" && owner.startsWith(RAIL_BROWSER_OWNER_PREFIX);
 }
+
+/**
+ * A web page tab's own browser (workspace tabs, #proj-workspace:#478): `page:<tabId>`, the workspace tab's id, never
+ * a UUID, so it is never taken for a conversation's. Like a rail-owned browser it is one page alone with no strip of
+ * its own (the workspace tab is its tab): the pinned tabs never lead it, it never counts against a pin, and none of
+ * the tab menu's intents apply to it; what its page opens in a new window the web opens as a workspace tab. Only a
+ * shell whose list says `pageTabs` keeps such browsers by these rules; an older one keeps them as a conversation's.
+ */
+export const PAGE_TAB_OWNER_PREFIX = "page:";
+
+/** The web page tab `tabId`'s own browser. */
+export function pageTabOwner(tabId: string): string {
+  return `${PAGE_TAB_OWNER_PREFIX}${tabId}`;
+}
+
+/** Whether `owner` is a web page tab's own browser (pageTabOwner), not a conversation's. */
+export function isPageTabOwner(owner: unknown): owner is string {
+  return typeof owner === "string" && owner.startsWith(PAGE_TAB_OWNER_PREFIX);
+}
+
+/**
+ * Whether `owner`'s browser is one page alone with no strip (a rail-owned App's, or a web page tab's), kept by the
+ * rail's rules (apps/desktop webPreviewTabList.ts), not a conversation's.
+ */
+export function isOneTabBrowserOwner(owner: unknown): owner is string {
+  return isRailBrowserOwner(owner) || isPageTabOwner(owner);
+}

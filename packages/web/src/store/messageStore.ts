@@ -7,6 +7,7 @@ import {
   hasRecentExplicitAutoReadUserActivity,
   isCompanionDocumentVisibleAndFocused,
   isCurrentBrowserTabActiveForAutoRead,
+  isHostPageInForeground,
   markCurrentBrowserTabActiveForAutoRead,
   releaseCurrentBrowserTabForAutoRead,
   rememberExplicitAutoReadUserActivity,
@@ -24,15 +25,19 @@ import { useProfileStore } from "./profileStore";
 import { create } from "zustand";
 import { isThreadMaximized, useUIStore } from "./uiStore";
 import { clearHiddenHistory, clearHiddenTarget, readHistoryLimitedError, recordHiddenHistory, recordHiddenTarget } from "./hiddenHistoryStore";
-import type { ActionCardMetadata, ArtifactReference, CanonicalReactionFact, ExternalMessageAuthorProjection, LegacyReactionRosterDto, ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
+import type { ActionCardMetadata, ArtifactReference, CanonicalReactionFact, ExternalMessageAuthorProjection, LegacyReactionRosterDto, MessageSyncTrigger, ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import { reportMessagesSyncGap } from "../utils/messageDeliveryTrace";
-import { captureMessageNotFoundLocation, isFinalNotFound, isReplayedMessageNotFound, noteMessageOpenIntent, reportMessageNotFound } from "../utils/messageNotFoundTrace";
+import { captureMessageNotFoundLocation, isFinalNotFound, noteMessageOpenIntent, reportMessageNotFound } from "../utils/messageNotFoundTrace";
+import { chatWindowNotFound, landedPageHoldsMessage } from "./chatWindowNotFound";
 import { traceIdFromError } from "../utils/requestTraceId";
 import { resolveMarkUnreadOutcome } from "@botiverse/raft-shared";
 import { isOlderCardRevision, isRegressingActionCardState, messageCardRevision } from "./messageCardRevision";
+import { isOlderBodyRevision } from "../components/message/messageMutation";
+import { shadowMessageMerge } from "./messageMergeShadow";
 import { flushPendingDraftSnapshot, loadDrafts, loadDraftTimes, onDraftsForgotten, persistDraftSnapshotImmediately, scheduleDraftSnapshot } from "./draftStorage";
 import api from "../api/client";
 import { bootWindowRead } from "../boot/bootTiming";
+import { noteCachedFirstPaintPage } from "../boot/cachedFirstPaint/hooks";
 import { getRwRead } from "../api/overloadRetry";
 import { saveLastCounts } from "./lastCounts";
 import { detectBrowserTimezone } from "../utils/timeFormatting";
@@ -56,8 +61,7 @@ import {
 } from "./receiverPrivateIngress";
 import type { ReceiverPrivateIngressContext } from "./receiverPrivateIngress";
 import { hydrateThreadRepliesSnapshotWithSyncCore } from "./threadRepliesSyncDomain";
-import { latestPageRequest, messageWindowRequest, takeInFlightMessagePage, takeMessagePage, withLiveRowsAfter } from "./messagePagePrefetch";
-import { holdsIdlePrefetchedPage, openIdlePrefetchedPage, takeIdlePrefetchedPage } from "./idlePrefetchedPages";
+import { latestPageRequest, messageWindowRequest, takeInFlightMessagePage, takeMessagePage, wasOnlyHistoryRead, withLiveRowsAfter } from "./messagePagePrefetch";
 import { LATEST_PAGE_LIMIT, latestPagePath, olderPagePath } from "./channelPageQuery";
 import type { ThreadRepliesScope } from "./threadRepliesReadModel";
 import { registerServerReset } from "./serverResetRegistry";
@@ -103,9 +107,7 @@ export interface MessageAttachment {
   sizeBytes: number;
   width?: number | null;
   height?: number | null;
-  thumbnailUrl?: string | null;
-  rasterPreviewUrl?: string | null;
-  localPreviewUrl?: string | null;
+  thumbnailUrl?: string | null; rasterPreviewUrl?: string | null; hasThumbnail?: boolean; localPreviewUrl?: string | null;
   /** Scoped attachment-comment count (attachment-comments MVP §5 chip badge). */
   commentCount?: number;
   /**
@@ -503,7 +505,7 @@ export interface MessageState {
   loadMessageWindowSilent: (channelId: string, messageId: string, options?: ChannelWindowLoadOptions) => Promise<void>;
   /** A jump's target is behind the history window: the first messages the window shows after it, under the paywall. */
   loadWindowAfterHiddenTarget: (channelId: string, targetSeq: number, requestGeneration: number, options?: ChannelWindowLoadOptions) => Promise<void>;
-  syncGap: (channelId?: string, options?: { sinceSeq?: number }) => Promise<void>;
+  syncGap: (channelId?: string, options?: { sinceSeq?: number; trigger?: MessageSyncTrigger }) => Promise<void>;
   setCurrentChannelId: (channelId: string | null) => void;
   setCurrentUserId: (userId: string | null) => void;
   setHighlightedMessageId: (messageId: string | null) => void;
@@ -868,7 +870,7 @@ export function canAutoMarkCurrentChannelRead(
       thread.openParentChannelId, useMessageStore.getState().currentChannelId, !!useProfileStore.getState().profileId)) return false;
   }
   if (doc.visibilityState && doc.visibilityState !== "visible") return false;
-  if (typeof doc.hasFocus === "function" && !doc.hasFocus()) return false;
+  if ((typeof doc.hasFocus === "function" && !doc.hasFocus()) || !isHostPageInForeground()) return false;
   return isCurrentBrowserTabActive();
 }
 
@@ -1127,7 +1129,7 @@ export function loadedProjectionCountsMessage(message: Pick<Message, "id" | "cha
   const readState = getAcceptedReadState(useServerStore.getState().current?.id, message.channelId);
   if (!readState) return false;
   const bucket = state.channelMessages[message.channelId];
-  if (!bucket?.some((known) => known.id === message.id) || holdsIdlePrefetchedPage(message.channelId)) return false;
+  if (!bucket?.some((known) => known.id === message.id)) return false;
   return canProjectCompleteReadState(bucket, selectChannelWindowMeta(state, message.channelId), readState.maxReadSeq);
 }
 
@@ -1135,15 +1137,15 @@ function applyAcceptedReadStateProjection(
   state: MessageState,
   channelId: string,
   // Stryker disable next-line OptionalChaining: missing-current-server is a defensive direct-call fallback; normal server-scoped behavior is covered by reset/other-server tests.
-  readState: { maxReadSeq: number; readStateVersion: number } | null = getAcceptedReadState(useServerStore.getState().current?.id, channelId),
+  readState: { maxReadSeq: number; readStateVersion: number; markedUnread?: boolean } | null = getAcceptedReadState(useServerStore.getState().current?.id, channelId),
 ): { state: MessageState; projection: ReadStateProjection } {
-  if (holdsIdlePrefetchedPage(channelId)) return { state, projection: incompleteReadStateProjection() }; // an unopened idle-prefetched page is not this scope's window
   const projection = projectReadStateFromMessages(
     state.channelMessages[channelId],
     selectChannelWindowMeta(state, channelId),
     state.currentUserId,
     // Stryker disable next-line OptionalChaining: when readState is null, projection is not applied; zero is a defensive no-op placeholder.
     readState?.maxReadSeq ?? 0,
+    { markedUnread: readState?.markedUnread === true },
   );
   if (!readState || !projection.complete) return { state, projection };
 
@@ -1410,23 +1412,21 @@ function getMaxSeq(messages: Message[]): number {
 }
 
 /**
- * RFC 077: who sent a message for its owner (`delegatedBy`,
- * `delegatedByAgentId`) and its retraction (`deletedAt`) never go away once
- * known. A copy of the same message that lacks them (a `/messages/sync` page
- * whose rows don't carry them, an update from a producer that doesn't) must
- * not erase them, or a live "sent by" label vanishes until a reload.
+ * RFC 077's delegation (`delegatedBy`, `delegatedByAgentId`) and deletion (`deletedAt`), and #proj-chat:#55's
+ * `deletedBy` and `editedAt` (components/message/messageMutation.ts), never go away once known: a copy lacking
+ * them (a `/messages/sync` page, another producer's update) must not erase a live "sent by" or "(edited)".
  */
-const DELEGATION_FACT_KEYS = ["delegatedBy", "delegatedByAgentId", "deletedAt"] as const;
+const STICKY_MESSAGE_FACT_KEYS = ["delegatedBy", "delegatedByAgentId", "deletedAt", "deletedBy", "editedAt"] as const;
 
-function delegationFact(message: object, key: (typeof DELEGATION_FACT_KEYS)[number]): unknown {
+function stickyMessageFact(message: object, key: (typeof STICKY_MESSAGE_FACT_KEYS)[number]): unknown {
   return (message as Record<string, unknown>)[key];
 }
 
-export function keepDelegationFacts<T extends object>(next: T, known: object): T {
+export function keepStickyMessageFacts<T extends object>(next: T, known: object): T {
   let patch: Record<string, unknown> | null = null;
-  for (const key of DELEGATION_FACT_KEYS) {
-    if (delegationFact(next, key) == null && delegationFact(known, key) != null) {
-      patch = { ...(patch ?? {}), [key]: delegationFact(known, key) };
+  for (const key of STICKY_MESSAGE_FACT_KEYS) {
+    if (stickyMessageFact(next, key) == null && stickyMessageFact(known, key) != null) {
+      patch = { ...(patch ?? {}), [key]: stickyMessageFact(known, key) };
     }
   }
   return patch ? { ...next, ...patch } : next;
@@ -1436,22 +1436,20 @@ export function mergeIncomingMessage(
   existing: Message,
   incoming: Pick<Message, "id" | "channelId"> & Partial<Message>,
 ): Message {
-  if (isOlderCardRevision(messageCardRevision(existing.actionMetadata), messageCardRevision(incoming.actionMetadata))) return existing; // RFC 082
+  if (isOlderCardRevision(messageCardRevision(existing.actionMetadata), messageCardRevision(incoming.actionMetadata)) || isOlderBodyRevision(existing, incoming)) return shadowMessageMerge(existing, incoming, existing); // RFC 082; #proj-chat:#55
   const keepTerminalActionCard = isRegressingActionCardState(existing.actionMetadata, incoming.actionMetadata);
   const contentChanged = incoming.content !== undefined && incoming.content !== existing.content;
   let changed = false;
   for (const [key, value] of Object.entries(incoming) as Array<[keyof Message, unknown]>) {
-    if (key === "actionMetadata" && keepTerminalActionCard) {
-      continue;
-    }
+    if (key === "actionMetadata" && keepTerminalActionCard) continue;
     if (key === "commentRef" && existing.commentRef && value == null) {
       continue;
     }
     if (key === "resolvedQuotes" && existing.resolvedQuotes && value == null && !contentChanged) {
       continue;
     }
-    if ((DELEGATION_FACT_KEYS as readonly string[]).includes(key) && value == null
-      && delegationFact(existing, key as (typeof DELEGATION_FACT_KEYS)[number]) != null) {
+    if ((STICKY_MESSAGE_FACT_KEYS as readonly string[]).includes(key) && value == null
+      && stickyMessageFact(existing, key as (typeof STICKY_MESSAGE_FACT_KEYS)[number]) != null) {
       continue;
     }
     if (existing[key] !== value) {
@@ -1459,7 +1457,7 @@ export function mergeIncomingMessage(
       break;
     }
   }
-  if (!changed) return existing;
+  if (!changed) return shadowMessageMerge(existing, incoming, existing);
 
   const merged: Message = { ...existing, ...incoming };
   if (keepTerminalActionCard) {
@@ -1473,7 +1471,7 @@ export function mergeIncomingMessage(
   if (existing.resolvedQuotes && incoming.resolvedQuotes == null && !contentChanged) {
     merged.resolvedQuotes = existing.resolvedQuotes;
   }
-  return keepDelegationFacts(merged, existing);
+  return shadowMessageMerge(existing, incoming, keepStickyMessageFacts(merged, existing)); // Sync Core 1B (messageMergeShadow.ts)
 }
 
 function getCreatedAtDistanceMs(left: Message, right: Message): number {
@@ -1987,7 +1985,6 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const previousChannelId = get().currentChannelId;
     if (takeCurrent && previousChannelId && previousChannelId !== channelId) forgetManualUnread(previousChannelId);
     if (!isAutoReadHeld(channelId) && canAutoMarkDocumentRead(ownerDocument, "channel")) get().clearUnread(channelId);
-    const idlePage = takeIdlePrefetchedPage(channelId); // a page the idle prefetch kept: shown below as the cached page, refreshed as any
 
     const opening = get();
     const cached = opening.channelMessages[channelId];
@@ -1995,7 +1992,6 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const canReuseCachedTail = !!cached && cached.length > 0 && !meta.hasNewer && !!opening.historyFetchedChannels[channelId];
     traceChannelOpen(opening, channelId, "latest", canReuseCachedTail);
     if (canReuseCachedTail) {
-      if (idlePage) openIdlePrefetchedPage(channelId, idlePage, hydrateBundledThreadSummaries);
       set((state) => ({
         ...(takeCurrent ? getCachedChannelWindowState(channelId, cached, meta) : {}),
         channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, toWindowMeta(meta)),
@@ -2011,11 +2007,10 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const ingressContext = prefetched?.ingressContext ?? captureReceiverPrivateIngressContext(get().currentUserId);
     const stillOwned = () => (takeCurrent ? get().currentChannelId === channelId && requestMatches() : requestMatches());
     try {
-      const limit = LATEST_PAGE_LIMIT;
-      const firstHistoryRead = messageHistoryRequestsSent() === 0;
+      const historyReadsBefore = messageHistoryRequestsSent();
       noteMessageHistoryRequest();
       const { data, headers } = await bootWindowRead(prefetched?.request ?? api.get(latestPagePath(channelId)));
-      const onlyHistoryRead = !prefetched && firstHistoryRead && messageHistoryRequestsSent() === 1;
+      const onlyHistoryRead = wasOnlyHistoryRead(historyReadsBefore, prefetched);
       const pageSyncStart = onlyHistoryRead ? readPageSyncStart(headers) : null;
       if (!stillOwned() && (!takeCurrent || get().currentChannelId === channelId)) return;
       const coerced = coerceCurrentReceiverPrivateMessages(data.messages ?? data, ingressContext);
@@ -2024,9 +2019,10 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       }
       hydrateBundledThreadSummaries(data, ingressContext);
       const historyLimited: boolean = data.historyLimited ?? false;
+      const hasMore = coerced.length >= LATEST_PAGE_LIMIT;
+      if (takeCurrent) noteCachedFirstPaintPage(channelId, coerced, hasMore, historyLimited); // Raft Desktop's cached first paint: the server's rows, before the store
       recordHiddenHistory(channelId, data);
       const msgs = reuseUnchangedMessages(get().channelMessages[channelId], prefetched ? withLiveRowsAfter(coerced, get().channelMessages[channelId], prefetched.seqAtSend) : coerced);
-      const hasMore = coerced.length >= limit;
       const maxSeq = Math.max(...msgs.map((m) => m.seq || 0), 0);
 
       set((state) => withAcceptedReadStateProjection(state, {
@@ -2505,7 +2501,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         if (!arr) { arr = []; byChannel.set(m.channelId, arr); }
         // As in syncGap: a held-back live copy may know who sent it (RFC 077).
         const live = getPendingGapMessages(m.channelId).find((pending) => pending.id === m.id);
-        arr.push(live ? keepDelegationFacts(m, live) : m);
+        arr.push(live ? keepStickyMessageFacts(m, live) : m);
       }
 
       // Merge into channel buckets
@@ -2692,10 +2688,9 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const requestMatches = () => (takeCurrent ? requestGeneration === messageWindowRequestGeneration : ownsCompanionChannelRequest(channelId, requestGeneration));
     const stillOwned = () => (takeCurrent ? ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, requestGeneration));
     clearPendingGapMessages(channelId);
-    const idlePage = takeIdlePrefetchedPage(channelId); // a kept idle-prefetch page is never a cache hit here (which reads nothing)
     const state = get();
     const cached = state.channelMessages[channelId];
-    const cacheHit = !idlePage && !!state.historyFetchedChannels[channelId] && !!cached?.some((message) => message.id === messageId);
+    const cacheHit = !!state.historyFetchedChannels[channelId] && !!cached?.some((message) => message.id === messageId);
     traceChannelOpen(state, channelId, "context", cacheHit);
     if (cached && cacheHit) {
       const meta = state.currentChannelId === channelId ? { hasMore: state.hasMore, hasNewer: state.hasNewer, historyLimited: state.historyLimited } : getChannelMeta(state, channelId);
@@ -2748,19 +2743,14 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     } catch (error) {
       const owned = stillOwned();
       const hidden = readHistoryLimitedError(error);
-      const notFound = isFinalNotFound(error) && !hidden?.hiddenTarget;
-      // An address the app knows it replayed by itself (reload, restored tab,
-      // desktop resume, Back/Forward, server switch): nobody asked for this
-      // message just now, so the channel opens at the latest messages with no
-      // toast (bug #555). An open it can't tell (`other`) keeps the toast; a
-      // landed link is a person's (external_link), never a replay.
-      const replayed = notFound && isReplayedMessageNotFound(messageId, requestLocation);
-      if (notFound) {
-        reportMessageNotFound({ surface: "chat_window", messageId, error, shown: owned && !replayed, superseded: !owned, prefetched: !!prefetched, location: requestLocation });
+      const { notFound, replayed, report } = chatWindowNotFound({ messageId, error, hiddenTarget: !!hidden?.hiddenTarget, owned, prefetched: !!prefetched, location: requestLocation });
+      if (!owned || !requestMatches()) {
+        report(owned && !replayed);
+        return;
       }
-      if (!owned || !requestMatches()) return;
       const hiddenThreadTarget = hidden?.canonicalTarget;
       if (hiddenThreadTarget?.kind === "thread" && hiddenThreadTarget.channelId && hiddenThreadTarget.messageId && hiddenThreadTarget.threadParentMessageId) {
+        report(!replayed);
         if (takeCurrent) {
           await useThreadStore.getState().openThread({ parentChannelId: hiddenThreadTarget.channelId, parentMessageId: hiddenThreadTarget.threadParentMessageId, focusedMessageId: hiddenThreadTarget.messageId });
           if (stillOwned()) await get().loadMessages(channelId, undefined, options);
@@ -2783,6 +2773,11 @@ export const useMessageStore = create<MessageState>((set, get) => ({
       const fallbackGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
       await get().loadMessages(channelId, fallbackGeneration, options);
       const fallbackStillOwned = takeCurrent ? ownsMessageWindowRequest(fallbackGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, fallbackGeneration);
+      if (notFound && takeCurrent && fallbackStillOwned && landedPageHoldsMessage(latestPageLanded(channelId, fallbackGeneration), get().channelMessages[channelId], messageId)) {
+        report(false);
+        return set((s) => ({ highlightedMessageId: messageId, highlightNonce: s.highlightNonce + 1 }));
+      }
+      report(fallbackStillOwned && !replayed, !fallbackStillOwned);
       if (fallbackStillOwned) {
         const contextLoadError = isFinalNotFound(error) ? CONTEXT_NOT_FOUND_ERROR : CONTEXT_LOAD_FAILED_ERROR;
         set((s) => ({
@@ -2798,7 +2793,6 @@ export const useMessageStore = create<MessageState>((set, get) => ({
     const requestGeneration = takeCurrent ? claimMessageWindowRequest() : claimCompanionChannelRequest(channelId);
     const stillOwned = () => (takeCurrent ? ownsMessageWindowRequest(requestGeneration, channelId, get().currentChannelId) : ownsCompanionChannelRequest(channelId, requestGeneration));
     clearPendingGapMessages(channelId);
-    takeIdlePrefetchedPage(channelId);
     traceChannelOpen(get(), channelId, "remembered", false);
     set((state) => ({
       channelWindowMeta: updateWindowMetaRecord(state.channelWindowMeta, channelId, { loading: true, loadingOlder: false, loadingNewer: false, contextLoadError: null }),
@@ -2941,6 +2935,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
           limit: String(limit),
         });
         if (targetChannelId) params.set("channel_id", targetChannelId);
+        if (options?.trigger) params.set("trigger", options.trigger);
 
         noteMessageHistoryRequest();
         const { data } = await api.get(`/messages/sync?${params}`, channelRead.config);
@@ -2967,7 +2962,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
           // The live copy of a message shown across this gap may know more
           // than the sync row (RFC 077: who sent it for its owner); keep it.
           const live = getPendingGapMessages(m.channelId).find((pending) => pending.id === m.id);
-          arr.push(live ? keepDelegationFacts(m, live) : m);
+          arr.push(live ? keepStickyMessageFacts(m, live) : m);
         }
 
         // Older rows the read returns interleave with the live rows already
@@ -3047,7 +3042,7 @@ export const useMessageStore = create<MessageState>((set, get) => ({
         });
       }
       reportMessagesSyncGap(syncedNewCount, outcome, pendingSince !== null);
-      finishGapRead(readKey, read, targetChannelId, outcome, (rerunSince) => void get().syncGap(targetChannelId, { sinceSeq: rerunSince }));
+      finishGapRead(readKey, read, targetChannelId, outcome, (rerunSince) => void get().syncGap(targetChannelId, { sinceSeq: rerunSince, trigger: "rerun" }));
     }
   },
 
@@ -3152,7 +3147,7 @@ onDraftsForgotten((userId) => {
   if (userId === null || currentUserId === null || currentUserId === userId) useMessageStore.setState({ drafts: {}, draftUpdatedAt: {} });
 });
 
-setGapFillReader((channelId, sinceSeq) => void useMessageStore.getState().syncGap(channelId, { sinceSeq }));
+setGapFillReader((channelId, sinceSeq) => void useMessageStore.getState().syncGap(channelId, { sinceSeq, trigger: "live_gap" }));
 
 // Reset server-scoped state when the user switches servers.
 // channelMessages and drafts are intentionally kept: channelMessages becomes

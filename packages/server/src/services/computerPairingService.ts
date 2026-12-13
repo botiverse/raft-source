@@ -24,11 +24,19 @@
  *   pairing in the same transaction.
  * - A bad pairing never fails the Computer's authorize: it proceeds as a
  *   normal device authorization, traced.
+ * - #171: when the command runs on a machine already attached to the
+ *   pairing's server, `raft-computer setup` starts no authorization; it
+ *   reports "already attached" with its own Computer key instead
+ *   (reportComputerPairingAlreadyAttached). The machine is the key's, never
+ *   the request's; it must belong to the pairing's server. That ends the
+ *   pairing (`already_attached`): it grants or approves nothing. It counts as
+ *   a use of the id: a report on a pairing another request or machine used,
+ *   or a request on a reported one, voids it as a conflict.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { and, count, eq, gt, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, count, eq, gt, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { computerPairings, deviceAuthorizations, servers, type ComputerPairingVoidReason, type DeviceLoginGrantKind } from "../db/schema";
+import { computerPairings, deviceAuthorizations, machines, servers, type ComputerPairingVoidReason, type DeviceLoginGrantKind } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { attachableServer } from "./deviceLoginGrantChoices";
 
@@ -79,7 +87,7 @@ function parsePairingId(raw: unknown): string | null {
   return typeof raw === "string" && PAIRING_ID_RE.test(raw) ? raw : null;
 }
 
-export type ComputerPairingState = "waiting" | "requested" | "conflict" | "voided" | "expired" | "approved" | "denied";
+export type ComputerPairingState = "waiting" | "requested" | "conflict" | "voided" | "expired" | "approved" | "denied" | "already_attached";
 
 type PairingRow = typeof computerPairings.$inferSelect;
 type LinkedAuthorization = { status: string; expiresAt: Date };
@@ -89,8 +97,10 @@ type LinkedAuthorization = { status: string; expiresAt: Date };
  * authorization resolved anywhere (through the pairing, or its user code on the
  * device page) ends the pairing with it.
  */
-export function computerPairingState(row: Pick<PairingRow, "voidedAt" | "voidReason" | "expiresAt">, linked: LinkedAuthorization | null, now: Date): ComputerPairingState {
+export function computerPairingState(row: Pick<PairingRow, "voidedAt" | "voidReason" | "expiresAt" | "alreadyAttachedAt">, linked: LinkedAuthorization | null, now: Date): ComputerPairingState {
   if (row.voidedAt) return row.voidReason === "conflict" ? "conflict" : "voided";
+  // Reported by a machine already attached (#171): ended, whatever the time.
+  if (row.alreadyAttachedAt) return "already_attached";
   if (linked) {
     if (linked.status === "approved" || linked.status === "consumed") return "approved";
     if (linked.status === "denied") return "denied";
@@ -117,6 +127,7 @@ export async function createComputerPairing(input: { userId: string; serverId: s
     gt(computerPairings.expiresAt, now),
     isNull(computerPairings.voidedAt),
     isNull(computerPairings.consumedAt),
+    isNull(computerPairings.alreadyAttachedAt),
   ));
   if ((active?.n ?? 0) >= MAX_ACTIVE_COMPUTER_PAIRINGS) return { ok: false, error: "too_many_pairings" };
   const pairingId = randomBytes(PAIRING_ID_BYTES).toString("base64url");
@@ -177,6 +188,7 @@ export async function renewComputerPairing(pairing: OwnComputerPairing, now = ne
     gt(computerPairings.expiresAt, now),
     isNull(computerPairings.voidedAt),
     isNull(computerPairings.consumedAt),
+    isNull(computerPairings.alreadyAttachedAt),
   )).returning({ id: computerPairings.id });
   return renewed ? expiresAt : null;
 }
@@ -187,6 +199,7 @@ export async function cancelComputerPairing(pairing: OwnComputerPairing, now = n
     eq(computerPairings.id, pairing.row.id),
     isNull(computerPairings.voidedAt),
     isNull(computerPairings.consumedAt),
+    isNull(computerPairings.alreadyAttachedAt),
   )).returning({ id: computerPairings.id });
   if (voided) addTraceEvent("computer_pairing.voided", { pairing_ref: pairing.row.id, reason: "cancelled" satisfies ComputerPairingVoidReason });
 }
@@ -206,6 +219,7 @@ export function claimComputerPairing(pairingRef: string, linkedAuthorizationId: 
       isNull(computerPairings.voidedAt),
       isNull(computerPairings.conflictAt),
       isNull(computerPairings.consumedAt),
+      isNull(computerPairings.alreadyAttachedAt),
     )).returning({ id: computerPairings.id });
     return Boolean(claimed);
   };
@@ -264,21 +278,126 @@ export async function linkComputerPairing(input: {
   // First request: link it (CAS on an unlinked, live pairing).
   const [linked] = await db.update(computerPairings)
     .set({ linkedDeviceAuthorizationId: input.authorizationId })
-    .where(and(live, isNull(computerPairings.linkedDeviceAuthorizationId)))
+    .where(and(live, isNull(computerPairings.linkedDeviceAuthorizationId), isNull(computerPairings.alreadyAttachedAt)))
     .returning({ id: computerPairings.id });
   if (linked) {
     addTraceEvent("computer_pairing.linked", refAttrs);
     return { outcome: "linked", pairingRef: pairing.id, userId: pairing.userId };
   }
-  // Any later request while it is still live: the id was seen by another
-  // machine too. Void it; neither request is approvable through it.
+  // Any later request while it is still live, or after an attached machine
+  // reported it (#171): the id was seen by another machine too. Void it;
+  // neither request is approvable through it.
   const [conflicted] = await db.update(computerPairings)
     .set({ conflictAt: now, voidedAt: now, voidReason: "conflict" })
-    .where(and(live, isNotNull(computerPairings.linkedDeviceAuthorizationId), ne(computerPairings.linkedDeviceAuthorizationId, input.authorizationId)))
+    .where(and(live, or(
+      and(isNotNull(computerPairings.linkedDeviceAuthorizationId), ne(computerPairings.linkedDeviceAuthorizationId, input.authorizationId)),
+      isNotNull(computerPairings.alreadyAttachedAt),
+    )))
     .returning({ id: computerPairings.id });
   if (conflicted) {
     addTraceEvent("computer_pairing.voided", { ...refAttrs, reason: "conflict" satisfies ComputerPairingVoidReason });
     return { outcome: "conflict", pairingRef: pairing.id, userId: pairing.userId };
   }
   return ignored("not_live", refAttrs);
+}
+
+/** What an attached Computer's "already attached" report did (#171). */
+export type ComputerPairingAlreadyAttachedOutcome =
+  | { outcome: "recorded"; pairingRef: string; userId: string }
+  /** The same machine had already reported it (setup run twice): nothing changed. */
+  | { outcome: "unchanged"; pairingRef: string }
+  | { outcome: "conflict"; pairingRef: string; userId: string }
+  | { outcome: "ignored" };
+
+type AlreadyAttachedIgnoredReason = "malformed" | "unknown" | "server_mismatch" | "machine_missing" | "not_live";
+
+function alreadyAttachedIgnored(reason: AlreadyAttachedIgnoredReason, attrs: Record<string, string>): ComputerPairingAlreadyAttachedOutcome {
+  addTraceEvent("computer_pairing.ignored", { reason, report: "already_attached", ...attrs });
+  return { outcome: "ignored" };
+}
+
+/**
+ * `raft-computer setup /<slug> --pair <id>` on a machine already attached to
+ * that server (#171): its Computer key reports it, so the window that holds
+ * the pairing stops waiting for a new connection.
+ *
+ * `reporter` is the presenting key's own live Computer (internalComputer's
+ * ownComputerOrRefuse): its server and machine come from the key, never from
+ * the request. Recorded only when that server is the pairing's and the machine
+ * is that server's, while the pairing is live and unused. A pairing another
+ * request or another machine already used is voided as a conflict (the id was
+ * seen by two machines); the same machine reporting again changes nothing.
+ * It grants nothing and approves nothing: the pairing just ends, and its
+ * owner's window reads the machine's name from it.
+ */
+export async function reportComputerPairingAlreadyAttached(input: {
+  rawPairingId: unknown;
+  reporter: { serverId: string; machineId: string; computerId: string };
+}, now = new Date()): Promise<ComputerPairingAlreadyAttachedOutcome> {
+  const reporterAttrs = { computer_id: input.reporter.computerId, machine_id: input.reporter.machineId };
+  const pairingId = parsePairingId(input.rawPairingId);
+  if (!pairingId) return alreadyAttachedIgnored("malformed", reporterAttrs);
+  const pairingHash = hashComputerPairingId(pairingId);
+  const db = getDb();
+  const [pairing] = await db
+    .select({ id: computerPairings.id, userId: computerPairings.userId, serverId: computerPairings.serverId })
+    .from(computerPairings)
+    .innerJoin(servers, and(eq(servers.id, computerPairings.serverId), isNull(servers.deletedAt)))
+    .where(eq(computerPairings.pairingHash, pairingHash));
+  if (!pairing) return alreadyAttachedIgnored("unknown", { pairing_hash_prefix: hashPrefix(pairingHash), ...reporterAttrs });
+  const refAttrs = { pairing_ref: pairing.id, ...reporterAttrs };
+  if (pairing.serverId !== input.reporter.serverId) return alreadyAttachedIgnored("server_mismatch", refAttrs);
+  const [machine] = await db.select({ id: machines.id }).from(machines)
+    .where(and(eq(machines.id, input.reporter.machineId), eq(machines.serverId, pairing.serverId)))
+    .limit(1);
+  if (!machine) return alreadyAttachedIgnored("machine_missing", refAttrs);
+  const live = and(
+    eq(computerPairings.id, pairing.id),
+    gt(computerPairings.expiresAt, now),
+    isNull(computerPairings.voidedAt),
+    isNull(computerPairings.consumedAt),
+  );
+  // First use of the id: record it (CAS on a live pairing no request linked).
+  const [recorded] = await db.update(computerPairings)
+    .set({ alreadyAttachedMachineId: machine.id, alreadyAttachedAt: now })
+    .where(and(live, isNull(computerPairings.linkedDeviceAuthorizationId), isNull(computerPairings.alreadyAttachedAt)))
+    .returning({ id: computerPairings.id });
+  if (recorded) {
+    addTraceEvent("computer_pairing.already_attached", refAttrs);
+    return { outcome: "recorded", pairingRef: pairing.id, userId: pairing.userId };
+  }
+  // The same machine again (setup run twice): already recorded, nothing to do.
+  const [sameMachine] = await db.select({ id: computerPairings.id }).from(computerPairings)
+    .where(and(eq(computerPairings.id, pairing.id), isNull(computerPairings.voidedAt), eq(computerPairings.alreadyAttachedMachineId, machine.id)));
+  if (sameMachine) return { outcome: "unchanged", pairingRef: pairing.id };
+  // A request linked, or another machine reported: the id was seen by two
+  // machines. Void it, as a second request does; but not over a linked
+  // request already resolved elsewhere (approved, denied or expired on the
+  // device page), which ended the pairing as it is.
+  const [linkedRequest] = await db
+    .select({ status: deviceAuthorizations.status, expiresAt: deviceAuthorizations.expiresAt })
+    .from(computerPairings)
+    .innerJoin(deviceAuthorizations, eq(deviceAuthorizations.id, computerPairings.linkedDeviceAuthorizationId))
+    .where(eq(computerPairings.id, pairing.id));
+  if (linkedRequest && (linkedRequest.status !== "pending" || linkedRequest.expiresAt <= now)) {
+    return alreadyAttachedIgnored("not_live", refAttrs);
+  }
+  const [conflicted] = await db.update(computerPairings)
+    .set({ conflictAt: now, voidedAt: now, voidReason: "conflict" })
+    .where(and(live, or(isNotNull(computerPairings.linkedDeviceAuthorizationId), isNotNull(computerPairings.alreadyAttachedAt))))
+    .returning({ id: computerPairings.id });
+  if (conflicted) {
+    addTraceEvent("computer_pairing.voided", { ...refAttrs, reason: "conflict" satisfies ComputerPairingVoidReason });
+    return { outcome: "conflict", pairingRef: pairing.id, userId: pairing.userId };
+  }
+  return alreadyAttachedIgnored("not_live", refAttrs);
+}
+
+/** The reported machine's id and name, for the owner's window (null when it has none, or the machine is gone). */
+export async function alreadyAttachedMachineOf(row: Pick<PairingRow, "alreadyAttachedMachineId" | "serverId">): Promise<{ id: string; name: string } | null> {
+  if (!row.alreadyAttachedMachineId) return null;
+  const [machine] = await getDb().select({ id: machines.id, name: machines.name }).from(machines)
+    .where(and(eq(machines.id, row.alreadyAttachedMachineId), eq(machines.serverId, row.serverId)))
+    .limit(1);
+  return machine ?? null;
 }

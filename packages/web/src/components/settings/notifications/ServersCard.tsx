@@ -11,6 +11,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
+import type { IntlShape } from "react-intl";
 import { Building2 } from "lucide-react";
 import { Button, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle, TextLink } from "@botiverse/raft-ui";
 import api from "../../../api/client";
@@ -22,14 +23,16 @@ import type { Server } from "../../../store/serverStore";
 import { NOTIFICATION_LEVEL_LABEL_ID, NotificationLevelSelect } from "../../notifications/NotificationLevelMenu";
 import type { NotificationLevelTarget } from "../../notifications/NotificationLevelMenu";
 import SectionHeader from "../../ui/SectionHeader";
+import { channelDisplayName } from "../../agent/channelDisplayName";
 
-function channelLabel(channel: Pick<Channel, "name" | "type" | "peerDisplayName" | "peerName">): string {
+function channelLabel(channel: Pick<Channel, "id" | "name" | "type" | "peerDisplayName" | "peerName" | "loungeAgentId">, formatMessage: IntlShape["formatMessage"]): string {
   if (channel.type === "dm") return channel.peerDisplayName || channel.peerName || channel.name;
-  return `#${channel.name}`;
+  return channelDisplayName(channel, { formatMessage }).label;
 }
 
 /** Names for a server's channels: the store's for the current server, else fetched once when shown. */
 function useChannelNames(serverId: string, isCurrent: boolean, enabled: boolean): Record<string, string> {
+  const { formatMessage } = useIntl();
   const channels = useChannelStore((s) => s.channels);
   const dmChannels = useChannelStore((s) => s.dmChannels);
   const [fetched, setFetched] = useState<Record<string, string> | null>(null);
@@ -43,17 +46,17 @@ function useChannelNames(serverId: string, isCurrent: boolean, enabled: boolean)
     ]).then(([list, dms]) => {
       if (!live) return;
       const names: Record<string, string> = {};
-      for (const channel of [...list, ...dms]) if (channel?.id) names[channel.id] = channelLabel(channel);
+      for (const channel of [...list, ...dms]) if (channel?.id) names[channel.id] = channelLabel(channel, formatMessage);
       setFetched(names);
     });
     return () => { live = false; };
-  }, [enabled, fetched, isCurrent, serverId]);
+  }, [enabled, fetched, formatMessage, isCurrent, serverId]);
   return useMemo(() => {
     if (!isCurrent) return fetched ?? {};
     const names: Record<string, string> = {};
-    for (const channel of [...channels, ...dmChannels]) names[channel.id] = channelLabel(channel);
+    for (const channel of [...channels, ...dmChannels]) names[channel.id] = channelLabel(channel, formatMessage);
     return names;
-  }, [channels, dmChannels, fetched, isCurrent]);
+  }, [channels, dmChannels, fetched, formatMessage, isCurrent]);
 }
 
 /**

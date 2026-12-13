@@ -1,3 +1,5 @@
+import { vi } from "vitest";
+vi.mock("./personalMessageVisibility", () => ({ hiddenUserRooms: async () => ["user:hidden"] }));
 import assert from "node:assert/strict";
 import {
   emitTaskCreated,
@@ -238,9 +240,11 @@ test("assigned todo first realtime state is exact and storage-safe", () => {
   assert.equal("searchVector" in payload, false);
 });
 
-test("task message update emission uses the row channel and projected payload", () => {
+test("task message update emission uses the row channel and projected payload", async () => {
   const events: Array<{ room: string; event: string; payload: Record<string, unknown> }> = [];
+  const excluded: string[] = [];
   const io = {
+    except(rooms: string[]) { excluded.push(...rooms); return this; },
     to(room: string) {
       return {
         emit(event: string, payload: Record<string, unknown>) {
@@ -274,7 +278,8 @@ test("task message update emission uses the row channel and projected payload", 
     updatedAt: now,
   };
 
-  emitTaskMessageUpdated(io as never, row, "Human author");
+  await emitTaskMessageUpdated(io as never, row, "Human author");
+  assert.deepEqual(excluded, ["user:hidden"]);
 
   assert.equal(events.length, 1);
   assert.equal(events[0]?.room, "channel:channel-2");

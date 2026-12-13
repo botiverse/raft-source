@@ -50,9 +50,10 @@ export function RuntimeVersionLine({ runtimeId, provider, version, auth }: { run
   const outcome = upgrade ? runtimeUpgradeCopy(upgrade.state) : null;
   const tooOld = auth?.status?.kind === "unavailable" && auth.status.reason === "version_unsupported";
   const running = upgrade?.state.kind === "running";
-  const offerUpgrade = upgrade !== null && (outcome
+  const offered = upgrade !== null && (upgrade.offered ?? true);
+  const offerUpgrade = upgrade !== null && (running || (offered && (outcome
     ? upgradeAgainAfter(upgrade.state)
-    : runtimeUpgradeButtonShown(auth?.update ?? null, upgrade.state, tooOld));
+    : runtimeUpgradeButtonShown(auth?.update ?? null, upgrade.state, tooOld))));
   const text = outcome ? (
     <span className={outcome.tone === "success" ? "text-foreground" : "text-warning-strong"} data-testid="runtime-upgrade-outcome">
       {formatMessage({ id: outcome.id }, { runtime: getRuntimeDisplayName(runtimeId), ...outcome.values })}

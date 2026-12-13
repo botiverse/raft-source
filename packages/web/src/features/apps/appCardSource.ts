@@ -9,6 +9,13 @@ const REACH_ID: Record<MarketplaceInstallBucket, MessageId> = {
   "1k_plus": "apps.card.reachThousandPlus",
 };
 
+/** An App built here, by its maker when known ("Built in-house · by jzm"): its card's source and its detail's head. */
+export function builtHereSource(creatorName: string | null | undefined, formatMessage: IntlShape["formatMessage"]): string {
+  return creatorName
+    ? formatMessage({ id: "apps.card.sourceInternalMadeBy" }, { name: creatorName })
+    : formatMessage({ id: "apps.card.sourceInternal" });
+}
+
 /**
  * The source line's parts, in order: where it came from (internal, added
  * with an MCP URL and its server's host, shared, or its publisher, else
@@ -17,9 +24,7 @@ const REACH_ID: Record<MarketplaceInstallBucket, MessageId> = {
 export function appCardSourceParts(app: AppView, creatorName: string | null | undefined, formatMessage: IntlShape["formatMessage"]): string[] {
   const parts: string[] = [];
   if (app.origin === "internal") {
-    parts.push(creatorName
-      ? formatMessage({ id: "apps.card.sourceInternalMadeBy" }, { name: creatorName })
-      : formatMessage({ id: "apps.card.sourceInternal" }));
+    parts.push(builtHereSource(creatorName, formatMessage));
   } else if (app.origin === "url") {
     parts.push(formatMessage({ id: "apps.card.sourceUrl" }));
     if (app.endpointHost) parts.push(app.endpointHost);

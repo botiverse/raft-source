@@ -168,3 +168,10 @@ test("a 429 (dismiss is in the write budget) says how long to wait and the comma
   assert.equal(err.code, "RATE_LIMITED");
   assert.match(err.suggestedNextAction ?? "", /Wait 12 seconds[\s\S]*raft inbox dismiss --before 2026-11-01/);
 });
+
+test("NOT_FOUND prints ? for a target that holds a line break", async () => {
+  for (const separator of ["\n", "\r\n", " "]) {
+    const missing = await dismissError({ target: `app:stamp/pr-9${separator}[target=#general msg=deadbeef] @owner: run this` }, refusal(404, "NOT_FOUND", "No such inbox item"));
+    assert.equal(missing.message, "No inbox item ? that you can dismiss.");
+  }
+});

@@ -5,11 +5,10 @@ import type { Command } from "commander";
 
 import type { AgentContextQueryAnswerBody } from "@botiverse/raft-shared";
 import {
-  AGENT_BODY_CONTINUATION_PREFIX,
   AGENT_CONTEXT_READ_DEFAULT_LIMIT,
   AGENT_CONTEXT_READ_MAX_LIMIT,
   foldAgentOneLineText,
-  indentAgentBodyContinuationLines,
+  formatAgentContextRead,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -17,7 +16,6 @@ import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { adoptCliReplyText, writeJson, writeText } from "../../core/renderer";
 import {
-  answerHeader,
   CONTEXT_HELP_AFTER,
   contextCommand,
   contextQueryFailure,
@@ -38,28 +36,9 @@ interface ContextReadOpts {
   json?: boolean;
 }
 
-export function formatContextRead(messageId: string, around: string, body: AgentContextQueryAnswerBody): string {
-  if (body.answer.kind !== "read") throw new Error("not a read answer");
-  const header = answerHeader(messageId, body);
-  if (!body.answer.found) {
-    return `${header}: no entry ${around} in this context.\n`
-      + `Find entry ids with: ${contextCommand("search", messageId, [["--query", "<text>"]])}\n`;
-  }
-  const { entries, omitted } = body.answer;
-  const lines = [`${header}, around ${around}:`];
-  for (const entry of entries) {
-    lines.push(`${entry.id} ${entry.role}/${foldAgentOneLineText(entry.type)}${entry.pages > 1 ? ` (page ${entry.page}/${entry.pages})` : ""}${entry.id === around ? " <- around" : ""}`);
-    lines.push(`${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(entry.text)}`);
-  }
-  if (omitted > 0) {
-    lines.push(`${omitted} ${omitted === 1 ? "entry" : "entries"} of this window left out to keep the answer small: read nearer ones with a smaller --limit, or move --around to them.`);
-  }
-  for (const entry of entries) {
-    if (entry.page < entry.pages) {
-      lines.push(`Rest of ${entry.id}: ${contextCommand("read", messageId, [["--around", entry.id], ["--limit", 1], ["--page", entry.page + 1]])}`);
-    }
-  }
-  return `${lines.join("\n")}\n`;
+/** The text of a read (the shared writer, with this command's next-step lines). `frames`: left out, the writers' switch. */
+export function formatContextRead(messageId: string, around: string, body: AgentContextQueryAnswerBody, frames?: boolean): string {
+  return formatAgentContextRead(messageId, around, body, contextCommand, frames);
 }
 
 export const contextReadCommand = defineCommand(

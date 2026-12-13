@@ -1,6 +1,9 @@
+import { historyRuntimeEnabled, startHistoryReplica } from "./db/historyReplicaRuntime";
 import { jointDepartureRegistry, configureJointDepartureEffects } from "./services/jointMembershipDeparture";
 import { jointMembershipDepartureEffects } from "./services/jointMembershipDepartureEffects";
 import { configureJointHostSideArchiveEffects, jointHostSideArchiveRegistry } from "./services/jointHostSideArchive";
+import { agentMigrationChunkCleanupRegistry } from "./services/agentMigrationChunkCleanup";
+import { managedMcpOAuthAppAttemptCleanupRegistry } from "./services/managedMcpOAuthAppAttemptCleanup";
 import { serverAdminNoticeRegistry } from "./services/serverAdminNoticeService";
 import { appAdminReviewDigestRegistry, checkAppAdminReviewDigest } from "./services/appAdminReviewDigest";
 import { getServerPlan } from "./services/planService";
@@ -8,6 +11,7 @@ import { setAppSumoPlanChangeSink } from "./services/appSumoLifecycleService";
 import { startAppSumoReconciliationWorker } from "./services/appSumoReconciliationWorker";
 import { startRaftbenchWorker } from "./raftbench/worker";
 import { runChangeLogMaintenance } from "./services/changeLogMaintenance";
+import { startReadModelHeartbeatWriter } from "./services/readModelHeartbeat";
 import { startMaintenanceCycle } from "./services/maintenanceCycle";
 import { sweepRecoveryRequests } from "./services/secondFactor/recovery";
 import { runAccountDeletionCleanup } from "./services/accountDeletion/cleanup";
@@ -31,14 +35,18 @@ process.on("unhandledRejection", (reason, promise) => {
 });
 
 import { createServer } from "node:http";
+import { createGaIngressListener } from "./lib/gaIngressListener";
+import { captureServerUpgradeListeners, mountServerUpgradeRouter } from "./lib/httpUpgradeRouter";
+import { loadGeoIpDatabase } from "./lib/geoIp";
 import { initDatabase, prewarmPrimaryPool, setDbTracer, startPoolMetricsReporting } from "./db/index";
 import { startMachineLivenessMetrics } from "./services/machineLivenessMetrics";
 import { getDbLivenessTracker } from "./dbLiveness";
 import { installAuditedGlobalFetch } from "./db/ambientTransaction";
 import { createApp, webCorsOptions } from "./app";
 import { countSocketClients, setupSocket } from "./socket/index";
-import { setupMachineWebSocket } from "./routes/daemon";
-import { AgentOrchestrator } from "./services/agentOrchestrator";
+import { createMachineWebSocketUpgradeHandler } from "./routes/daemon";
+import { createVoiceLiveStreamUpgradeHandler } from "./routes/voiceLive";
+import { AGENT_RUNTIME_READY_EVENT, AgentOrchestrator } from "./services/agentOrchestrator";
 import { assertAgentSecretKeyConfigured } from "./services/agentSecretCrypto";
 import { refreshReplicaAgentConfigSealMode, startReplicaAgentConfigSealModeSync } from "./services/agentSecretFlags";
 import { startOnboardingBriefingOnActivation } from "./services/onboardingBriefingOnActivation";
@@ -48,7 +56,15 @@ import { startMachineFirstConnectRecorder, startOnboardingFunnelWorker } from ".
 import { triggerOwnerOnboardingOnAgentActivation } from "./services/onboardingService";
 import { startOnboardingHeldWakeRelease } from "./services/onboardingHeldWakes";
 import { setIO as setBillingIO, cleanupWebhookEvents, sweepStaleSubscriptions } from "./services/billingService";
+import {
+  setAgentFailedTurnIO,
+  startFailedTurnExpirySweeper,
+  sweepExpiredAgentFailedTurns,
+  triggerQuotaAutoResumeForMachine,
+  type FailedTurnAutoResumeDeps,
+} from "./services/agentFailedTurnService";
 import { setActivityRealtimeIO } from "./services/activityRealtime";
+import { setBadgeEventsIO } from "./services/notifications/badgeEvents";
 import { setObjectWatchRealtimeIO } from "./services/objectWatchRealtime";
 import { setListChangedRealtimeIO, setPermissionUpdatesCommittedHook } from "./services/listChangedRealtime";
 import { scheduleAppPermissionUpdateNotices } from "./services/appPermissionUpdateNotices";
@@ -65,17 +81,29 @@ import { cleanupExpiredSessions } from "./services/sessionService";
 import { firstPartyAppMaintenanceJobs, startFirstPartyAppIntervalJobs } from "./services/firstPartyAppJobs";
 import { pruneObjectEvents } from "./services/objectEventRetention";
 import { pruneAgentWorkerEvents } from "./services/workerEventsService";
+import { pruneExpiredMessageRevisions } from "./services/messageRevisionRetention";
 import { pruneMessageCardRevisions } from "./services/messageCardService";
 import { sweepObjectFiles } from "./services/objectFiles";
 import { pruneExpiredAgentApiIdempotencyKeys } from "./services/agentApiIdempotencyService";
 import { pruneRevokedRunnerAgentCredentials } from "./services/agentCredentialRetention";
 import { pruneExpiredAppInstallationTokens } from "./services/appInstallationTokenRetention";
+import { pruneExpiredVoiceDictationSettlements } from "./services/voiceLive/store";
+import {
+  DEFAULT_VOICE_LIVE_DRAIN_GRACE_MS,
+  drainRaftVoiceLiveCore,
+  getRaftVoiceLiveCore,
+  initRaftVoiceLiveCore,
+  shutdownRaftVoiceLiveCore,
+} from "./services/voiceLive/core";
 import { pruneCompletedJointMembershipRemovals } from "./services/jointMembershipRemovalRetention";
 import { pruneClosedComputerOutageOccurrences } from "./services/computerOutageRetention";
+import { pruneFeishuIngress } from "./services/feishuBridgeIngressRetention";
+import { pruneExternalOutboundRenderSnapshots } from "./services/externalOutboundSnapshotRetention";
 import { pruneAgentUsage } from "./services/agentUsageService";
-import { pruneExpiredAgentAppEvents } from "./services/agentAppEventsService";
+import { expireUndeliveredAgentAppEvents, pruneExpiredAgentAppEvents } from "./services/agentAppEventsService";
 import { pruneLapsedAppTopicChoices } from "./services/agentAppNotificationChoices";
 import { messageFailureAttrs } from "./tracing/queryTrace";
+import { sqlState } from "./tracing/queryTrace";
 import { serializeErrorForLog } from "./tracing/safeErrorLog";
 import { clientIpHashSaltProblem } from "./tracing/clientIpHash";
 import { recheckServerSsoDomains } from "./services/sso/ssoDomains";
@@ -99,22 +127,26 @@ import {
   DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY,
   startDirectUploadThumbnailWorker,
 } from "./services/attachmentDirectUploadThumbnailService";
+import { startDirectUploadContentHashWorker } from "./services/attachmentDirectUploadContentHashService";
 import { emitAttachmentPreviewMessageUpdate } from "./routes/messages";
-import { startAssistantDoorbellWorker } from "./services/assistantService";
-import { startWeChatBridgeWorker } from "./services/wechatBridgeWorker";
 import { startSeatRequestExpiryWorker } from "./services/seatRequestService";
+import { startResetIdleRevokeWorker } from "./services/resetIdleRevoke";
 import { startQuestionCardExpiryWorker } from "./services/actionCardsService";
 import { startReadMutationWorker } from "./services/readMutationSequencer";
 import { startAppNotificationDeliveryWorker } from "./services/appNotificationDeliveryService";
 import { startAppLinkPreviewRecheckWorker } from "./services/appLinkPreviewRecheckWorker";
 import { startLinkCardSweepWorker } from "./services/linkCardSweeps";
-import { socketIoFeaturesChangedTransport, startFeatureFlagChangeNotifier } from "./services/featureFlagChangeNotifier";
+import { machineSpreadMsFromEnv, socketIoFeaturesChangedTransport, startFeatureFlagChangeNotifier } from "./services/featureFlagChangeNotifier";
+import { mcpAccountModelFlagChangeHandler } from "./services/mcpAccountModelFlagPush";
 import { postAgentActionRequiredNotice } from "./services/agentActionRequiredNoticeService";
 import { startAgentInboxPushWorker } from "./services/agentInboxPushService";
 import { startThirdPartyEventRedeliveryWorker } from "./services/thirdPartyAgentEventRedelivery";
 import { startComputerOutageNotificationWorker } from "./services/computerOutageNotificationService";
 import { startAgentMigrationReceiptOutboxWorker } from "./services/agentMigrationReceiptService";
 import { startAgentMigrationRemediationWorker } from "./services/agentMigrationRemediationWorker";
+import { createAgentMigrationBatchExecutor } from "./services/agentMigrationBatchExecutor";
+import { threadReplyBatchReporter } from "./services/agentMigrationBatchReports";
+import { migrationTransferProvisionerOf } from "./routes/agentMigrationStart";
 import { startHostedAgentMigrationImporterWorker } from "./services/hostedAgentMigrationImporter";
 import { startDurableTaskRecovery } from "./services/durableTasks";
 import { getProductEventSink, getPublicVisitorSink } from "./services/productEventIngest";
@@ -141,6 +173,7 @@ import { startContinuousCpuProfilerFromEnv, stopContinuousCpuProfiler } from "./
 import { cpuProfileSaturationUtilization, cpuProfileSummaryEnabled, startCpuProfileSummarySampler } from "./tracing/cpuProfileSummary";
 import { startEventLoopDelaySampler } from "./tracing/eventLoopDelay";
 import { startProcessMemorySampler } from "./tracing/processMemory";
+import { startNodeDiagFromEnv } from "./tracing/nodeDiag";
 import { startEventLoopStallDetector, trackHttpServer } from "./tracing/eventLoopStall";
 import { startDbLatencyProbe } from "./db/latencyProbe";
 import { startPgActivityMonitor } from "./db/pgActivityMonitor";
@@ -152,7 +185,10 @@ import { recordTraceEvent, setDefaultTraceTracer, startDroppedTraceEventReporter
 import { getFramedByOrigins } from "./config/appUrl";
 import { readWebauthnRelyingParty } from "./services/secondFactor/webauthn";
 import { createSlackBridgeServerRuntimeFromEnv } from "./services/slackBridgeServerRuntime";
+import { createFeishuBridgeServerRuntimeFromEnv } from "./services/feishuBridgeServerRuntime";
+import { FEISHU_PAIR_STATE_FACT_REASON, FEISHU_PAIR_STATE_PRODUCER } from "./services/feishuBridgeControlPlane";
 import {
+  broadcastSystemMessage,
   deliverExternalInboundCommittedMessageToAgents,
   emitExternalProjectionMessageToFrontend,
   emitExternalLinkedMessageUpdateToFrontend,
@@ -160,9 +196,15 @@ import {
 } from "./services/messageService";
 import { shutdownServerRuntime } from "./serverShutdown";
 import { startDrainCoordinator, type DrainSignalSourceName } from "./services/drainCoordinator";
+import { drainDetachedSendChains, readSendEarlyResponseMode } from "./services/sendEarlyResponse";
 import { DEFAULT_DRAIN_CLOSE_SPREAD_MS, spreadClosesForDrain } from "./services/machineDrain";
 import { sharedSseStreamRegistry } from "./services/sseStreamRegistry";
 import { markDraining, setDrainRefusalSink } from "./services/drainState";
+import {
+  configureReconnectAdmission,
+  readReconnectAdmissionConfig,
+  setAdmissionRefusalSink,
+} from "./services/reconnectAdmission";
 import { isRisingWaveConfigured } from "./db/risingwave";
 import { DAEMON_CAPABILITY_AGENT_FOCUS_V1, warmContractSchemas } from "@botiverse/raft-shared";
 
@@ -237,6 +279,8 @@ if (process.env.NODE_ENV === "production" && !isRisingWaveConfigured()) {
   process.exit(1);
 }
 
+import { initializeMessageShadowWrites } from "./services/messageShadowRole";
+
 async function bootstrap() {
   // The shared Agent API contract schemas are built on first use (so a short
   // `raft` CLI call builds only its own route's). The server builds them all
@@ -256,6 +300,9 @@ async function bootstrap() {
   // Initialize PostgreSQL database
   await initDatabase(DATABASE_URL!, DATABASE_URL_READ_REPLICA);
   console.log("[Slock] Database connected");
+  if (historyRuntimeEnabled(process.env) && process.env.REDIS_URL) initRedis(process.env.REDIS_URL);
+  const historyReplica = await startHistoryReplica(process.env);
+  await initializeMessageShadowWrites();
 
   // Seed the cross-replica agent-config seal flag before serving traffic so new
   // replicas never send unsealed frames under `strict`, then refresh in the
@@ -265,7 +312,7 @@ async function bootstrap() {
 
   // Initialize Redis (optional — enables multi-replica support)
   const REDIS_URL = process.env.REDIS_URL;
-  if (REDIS_URL) {
+  if (REDIS_URL && !historyReplica) {
     initRedis(REDIS_URL);
     console.log("[Slock] Redis initialized");
   }
@@ -295,8 +342,10 @@ async function bootstrap() {
   // The thumbnail worker starts once sockets exist (below); completions before
   // that are picked up by its first run.
   let kickDirectUploadThumbnails = () => {};
+  let kickDirectUploadContentHashes = () => {};
   const attachmentUploadSessionService = createDurableAttachmentUploadSessionService({
     onThumbnailPending: () => kickDirectUploadThumbnails(),
+    onContentHashPending: () => kickDirectUploadContentHashes(),
   });
   let slackBridgeSocket: ReturnType<typeof setupSocket> | null = null;
   // Error-system boundary: background bridge errors must surface in telemetry,
@@ -362,9 +411,42 @@ async function bootstrap() {
       await emitExternalLinkedMessageUpdateToFrontend(slackBridgeSocket, messageId);
     },
   });
+  // The Feishu bridge (behind feishu_bridge_v0): settings routes, the event callback, and the inbound loops
+  // that turn stored callbacks into Raft messages (F4). Its committed messages reach clients and Agents the
+  // way a Slack message's do.
+  const feishuBridge = createFeishuBridgeServerRuntimeFromEnv(process.env, {
+    onInboundMessageCommitted: async ({ messageId }) => {
+      await runExternalInboundCommitSideEffects(
+        async () => {
+          if (!slackBridgeSocket) throw new Error("Socket.IO runtime is unavailable");
+          await emitExternalProjectionMessageToFrontend(slackBridgeSocket, messageId);
+        },
+        async () => {
+          const agentOrchestrator = app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+          if (agentOrchestrator) await deliverExternalInboundCommittedMessageToAgents(agentOrchestrator, messageId);
+        },
+      );
+    },
+    onInboundReactionCommitted: async ({ messageId }) => {
+      if (!slackBridgeSocket) throw new Error("Socket.IO runtime is unavailable");
+      await emitExternalLinkedMessageUpdateToFrontend(slackBridgeSocket, messageId);
+    },
+    onInboundNotices: async (notices) => {
+      const agentOrchestrator = app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+      if (!slackBridgeSocket || !agentOrchestrator) return;
+      for (const notice of notices) {
+        await broadcastSystemMessage(slackBridgeSocket, agentOrchestrator, notice.channelId, notice.content, {
+          inboxFactPolicy: { mode: "record", producer: FEISHU_PAIR_STATE_PRODUCER, reason: FEISHU_PAIR_STATE_FACT_REASON },
+          persistedMessage: notice,
+        });
+      }
+    },
+  });
   const app = createApp({
+    beforePrimaryRoutes: historyReplica?.middleware,
     attachmentUploadSessionService: attachmentUploadSessionService ?? undefined,
     slackBridge,
+    feishuBridge: feishuBridge.routes,
     serviceInstanceId: traceDeploymentIdentity.serviceInstanceId,
   });
   app.set("slackBridgePrivacyRevalidator", slackBridge?.revalidateChannelPrivacy);
@@ -394,7 +476,7 @@ async function bootstrap() {
   logProductFeedbackTriageNoticeConfig();
 
   // Initialize cross-replica routing (Redis pub/sub) if Redis is available
-  const { initReplicaRouter, setAgentTypingPostedHandler, setMachineConnectionDropHandler } = await import("./replicaRouter");
+  const { initReplicaRouter, setAgentTypingPostedHandler, setAgentDeliveryHoldChangeHandler, setMachineConnectionDropHandler } = await import("./replicaRouter");
   const replicaReplayEndpoint = await resolveReplicaReplayEndpoint(PORT);
   await initReplicaRouter(
     (machineId, message) => {
@@ -437,32 +519,68 @@ async function bootstrap() {
   );
   // Agent typing line: another replica served the agent's send.
   setAgentTypingPostedHandler((signal) => agentOrchestrator.handleRoutedAgentTypingPosted(signal));
-  setMachineConnectionDropHandler(async (machineId, reason) => {
+  setAgentDeliveryHoldChangeHandler((signal) => agentOrchestrator.handleRoutedDeliveryHoldChange(signal));
+  setMachineConnectionDropHandler(async (machineId, reason, options) => {
     try {
       await runBackgroundWork(
         "server.background.routed_handler",
         { site: "machine_connection_drop", machine_id: machineId, reason },
-        () => agentOrchestrator.dropMachineConnectionForCredentialChange(machineId, reason),
+        () => agentOrchestrator.dropMachineConnectionForCredentialChange(machineId, reason, options),
       );
     } catch (err) {
       console.error(`[ReplicaRouter] Failed to drop the connection for ${machineId}:`, err);
     }
   });
 
-  // Setup Machine WebSocket BEFORE Socket.io (since Socket.io intercepts all upgrade events)
-  setupMachineWebSocket(server, agentOrchestrator, serverTracer.tracer);
+  // Reconnect admission (services/reconnectAdmission.ts): configured before
+  // either connection entry point exists; off unless the slots are set.
+  const reconnectAdmission = readReconnectAdmissionConfig(process.env);
+  configureReconnectAdmission(reconnectAdmission);
+  // One `slock.server.admission_refused` event per refusal, like drain_refused.
+  setAdmissionRefusalSink((refusal) => {
+    serverTracer.tracer.emitEvent("slock.server.admission_refused", {
+      surface: "server",
+      attrs: { reason: refusal.reason, source: refusal.source, ...(refusal.cause ? { cause: refusal.cause } : {}), slots_in_use: refusal.slotsInUse, slots: refusal.slots },
+    });
+  });
+  if (reconnectAdmission.webSlots > 0 || reconnectAdmission.daemonSlots > 0) {
+    console.log(`[Slock] Reconnect admission on: web slots ${reconnectAdmission.webSlots || "off"}, computer slots ${reconnectAdmission.daemonSlots || "off"}, web tail ${reconnectAdmission.webTailMs}ms`);
+  }
 
-  // Setup Socket.io with auth (must be after machine WS to avoid intercepting /daemon/connect)
-  const io = setupSocket(server, webCorsOptions());
+  // Single authoritative HTTP Upgrade router (#wg-live:#67):
+  // - Socket.IO runs with `destroyUpgrade: false` and only receives `/socket.io/*`.
+  // - `/daemon/connect` and `/api/voice/live/v1/stream` own their paths and per-path
+  //   pre-upgrade timeouts (no cross-protocol 1 s kill timer).
+  // - Unrecognized upgrade paths immediately receive 404 Not Found + close.
+  // - `gaIngressListener.ts` forwards upgrades to `server.emit("upgrade", ...)`, so GA
+  //   traffic flows through the exact same dispatcher.
+  const machineUpgrade = createMachineWebSocketUpgradeHandler(agentOrchestrator, serverTracer.tracer);
+  const voiceLiveRuntime = initRaftVoiceLiveCore({ tracer: serverTracer.tracer });
+  if (voiceLiveRuntime?.configured) {
+    console.log(`[Slock] Raft internal voice dictation enabled (refine=${voiceLiveRuntime.refineConfigured ? "on" : "off"})`);
+  }
+  const voiceLiveUpgrade = createVoiceLiveStreamUpgradeHandler({ getCore: getRaftVoiceLiveCore });
+
+  const { result: io, upgradeListeners: socketIoUpgradeListeners } = captureServerUpgradeListeners(
+    server,
+    () => setupSocket(server, webCorsOptions()),
+  );
+  mountServerUpgradeRouter(server, {
+    socketIoListeners: socketIoUpgradeListeners,
+    machineHandler: machineUpgrade.handleUpgrade,
+    voiceLiveHandler: voiceLiveUpgrade.handleUpgrade,
+  });
   slackBridgeSocket = io;
   app.set("io", io);
   agentOrchestrator.setIO(io);
   setBillingIO(io, agentOrchestrator);
+  setAgentFailedTurnIO(io);
   setAppSumoPlanChangeSink(async serverId => {
     const plan = await getServerPlan(serverId);
     io.to(`server:${serverId}`).emit("server:plan-updated", { serverId, plan });
   });
   setActivityRealtimeIO(io);
+  setBadgeEventsIO(io);
   setObjectWatchRealtimeIO(io);
   setListChangedRealtimeIO(io);
   // Every committed permission-updates:changed also tells the Server's owners
@@ -496,6 +614,10 @@ async function bootstrap() {
   const onboardingFunnelWorker = startOnboardingFunnelWorker({ tracer: serverTracer.tracer });
 
   // Hourly maintenance — downgrade enforcement + webhook event cleanup
+  const failedTurnAutoResumeDeps: FailedTurnAutoResumeDeps = {
+    checkComputer: (machineId) => agentOrchestrator.checkFailedTurnRetryComputer(machineId),
+    dispatchRetry: (dispatchInput) => agentOrchestrator.dispatchFailedTurnRetry(dispatchInput),
+  };
   const runMaintenance = () => {
     runBackgroundWork(
       "server.background.maintenance",
@@ -611,6 +733,14 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] SSO transaction sweep failed:", serializeErrorForLog(err));
     });
+    // Failed turn notices past their 24-hour TTL or eligible for quota auto-resume (#proj-runtime:#139, #151).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "sweep_expired_agent_failed_turns" },
+      () => sweepExpiredAgentFailedTurns(Date.now(), failedTurnAutoResumeDeps),
+    ).catch((err) => {
+      console.error("[Slock] Failed turn notice sweep failed:", serializeErrorForLog(err));
+    });
     // SAML assertion IDs past the moment they could still be accepted (services/sso/ssoSaml.ts).
     runBackgroundWork(
       "server.background.maintenance",
@@ -677,6 +807,15 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] App installation token cleanup failed:", serializeErrorForLog(err));
     });
+    // Voice dictation per-stream settlement idempotency rows are deleted after
+    // 7 days (bounded batches per tick, advisory-locked across replicas).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_voice_dictation_settlements" },
+      () => pruneExpiredVoiceDictationSettlements(),
+    ).catch((err) => {
+      console.error("[Slock] Voice dictation settlement cleanup failed:", serializeErrorForLog(err));
+    });
     // Who a joint disconnect removed (joint_membership_removals) is kept 90
     // days after its cleanup completed, then deleted; an unfinished
     // departure's rows never are (bounded batches per tick, one replica at a time).
@@ -686,6 +825,25 @@ async function bootstrap() {
       () => pruneCompletedJointMembershipRemovals(),
     ).catch((err) => {
       console.error("[Slock] Joint membership removal cleanup failed:", serializeErrorForLog(err));
+    });
+    // The Feishu callback inbox (feishuBridgeIngressRetention.ts, design 2.4): finished rows compact to
+    // dedupe after 30 days, dedupe and erased quarantine after 30 more, discard receipts after 7 days.
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_feishu_ingress" },
+      () => pruneFeishuIngress(),
+    ).catch((err) => {
+      console.error("[Slock] Feishu ingress cleanup failed:", serializeErrorForLog(err));
+    });
+    // IM bridge outbound (Slack and Feishu; externalOutboundSnapshotRetention.ts): the message text in a
+    // delivery's render snapshot is cleared 7 days after a final state (card messages: 21 days after sending);
+    // also samples the gauges of deliveries waiting for a person (bounded batches per tick, one replica at a time).
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_external_outbound_render_snapshots" },
+      () => pruneExternalOutboundRenderSnapshots(),
+    ).catch((err) => {
+      console.error("[Slock] External outbound snapshot cleanup failed:", serializeErrorForLog(err));
     });
     // Computer outage occurrences, once closed (recovered or suppressed), are
     // deleted 30 days later; an open one never is (bounded batches per tick,
@@ -734,6 +892,11 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] Worker timeline cleanup failed:", serializeErrorForLog(err));
     });
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "prune_message_revisions" },
+      () => pruneExpiredMessageRevisions(),
+    ).catch((err) => console.error("[Slock] Message revision cleanup failed:", serializeErrorForLog(err)));
     // Card messages' revisions (RFC 082 §4.5) are kept 44 days after the
     // message was sent; the message keeps its current card (bounded batches per tick).
     runBackgroundWork(
@@ -752,6 +915,21 @@ async function bootstrap() {
     ).catch((err) => {
       console.error("[Slock] Agent app event cleanup failed:", serializeErrorForLog(err));
     });
+    // Events apps send to agents still undelivered 7 days after creation are
+    // marked expired (#proj-apps:#141; APP_EVENT_STALE_EXPIRY_MODE: dry_run
+    // by default, counts only; apply marks them). Status only, bounded batches.
+    runBackgroundWork(
+      "server.background.maintenance",
+      { site: "expire_undelivered_agent_app_events" },
+      async () => {
+        const result = await expireUndeliveredAgentAppEvents();
+        if (result.events > 0) {
+          console.log(`[Slock] Undelivered agent app events past 7 days (${result.mode}): ${result.events} events, ${result.agents} agents${result.capped ? ", more next run" : ""}`);
+        }
+      },
+    ).catch((err) => {
+      console.error("[Slock] Undelivered agent app event expiry failed:", serializeErrorForLog(err));
+    });
     // An agent's follow or unfollow of an App Topic is kept 30 days after the
     // Topic's last event expires; then a reused ref is a new Topic (RFC 081 §15.10).
     runBackgroundWork(
@@ -768,7 +946,7 @@ async function bootstrap() {
       { site: "change_log_maintain" },
       () => runChangeLogMaintenance(),
     ).catch((err) => {
-      console.error("[Slock] change_log maintenance failed:", serializeErrorForLog(err));
+      console.error("[Slock] change_log maintenance failed:", { ...serializeErrorForLog(err), sqlstate: sqlState(err) });
     });
     // Account deletions whose grace period is over: retire and scrub the
     // account, then delete the person's data in bounded batches, resuming
@@ -809,11 +987,22 @@ async function bootstrap() {
   // One replica runs each cycle, about once an hour, at a random point
   // (services/maintenanceCycle.ts, #proj-deploy:#14); before, every replica
   // ran all of it at start and then hourly from its own start.
-  startMaintenanceCycle({ run: runMaintenance, tracer: serverTracer.tracer });
+  const maintenanceCycle = startMaintenanceCycle({ run: runMaintenance, tracer: serverTracer.tracer });
 
   const stopAttachmentUploadSessionCleanup = attachmentUploadSessionService
     ? startAttachmentUploadSessionCleanup(attachmentUploadSessionService, serverTracer.tracer)
     : () => {};
+  const onMachineReadyAcceptedQuotaResume = (event: { machineId: string; serverId: string }) => {
+    void triggerQuotaAutoResumeForMachine(event.machineId, failedTurnAutoResumeDeps).catch((err) => {
+      console.error("[Slock] Quota auto-resume on machine ready failed:", serializeErrorForLog(err));
+    });
+  };
+  agentOrchestrator.on("machine:ready-accepted", onMachineReadyAcceptedQuotaResume);
+  const stopFailedTurnExpirySweeper = startFailedTurnExpirySweeper(serverTracer.tracer, failedTurnAutoResumeDeps);
+  // The read model's position (#raft-architecture:#70): about one
+  // read_model_heartbeats row a second, deduplicated across instances, for
+  // RisingWave to ingest. Only where this server reads RisingWave.
+  const stopReadModelHeartbeatWriter = isRisingWaveConfigured() ? startReadModelHeartbeatWriter() : () => {};
   // Thumbnails for direct uploads (task #57); concurrency bounded by the
   // peak-memory measurement (DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY).
   const thumbnailSourceStorage = getStorage();
@@ -831,6 +1020,12 @@ async function bootstrap() {
     }, { concurrency: DIRECT_UPLOAD_THUMBNAIL_CONCURRENCY, tracer: serverTracer.tracer })
     : null;
   if (directUploadThumbnailWorker) kickDirectUploadThumbnails = directUploadThumbnailWorker.kick;
+  // sha256 of agents' direct uploads, read back after completion
+  // (#wg-agent-migration:#32); streams, so bounded by concurrency and a read timeout.
+  const directUploadContentHashWorker = attachmentUploadSessionService && thumbnailSourceStorage
+    ? startDirectUploadContentHashWorker({ storage: thumbnailSourceStorage }, { tracer: serverTracer.tracer })
+    : null;
+  if (directUploadContentHashWorker) kickDirectUploadContentHashes = directUploadContentHashWorker.kick;
   // Disabled by default until artifact inventory/parity and the rollout
   // capability authorize physical lifecycle work.
   const stopAttachmentLifecycleSweep = startAttachmentLifecycleSweep({ tracer: serverTracer.tracer });
@@ -860,8 +1055,18 @@ async function bootstrap() {
   const linkCardSweepWorker = startLinkCardSweepWorker({ tracer: serverTracer.tracer, io });
   // `server:features-changed`: polls the feature-flag config cursor that Feature Flag Admin bumps on
   // every write and tells this replica's sockets and Computers whose flags may have changed.
+  // Computers get theirs spread over SLOCK_FEATURES_CHANGED_MACHINE_SPREAD_MS (default 5 min;
+  // whole ms in [1, 1 h], anything else -> default): each re-fetch may restart idle agents, so
+  // a change for every Server must not reach every Computer at once (#proj-raft-computer:#184).
   const featureFlagChangeNotifier = startFeatureFlagChangeNotifier({
     transport: socketIoFeaturesChangedTransport(io, agentOrchestrator),
+    machineSpreadMs: machineSpreadMsFromEnv(),
+    // `mcp_account_model` flipped for a Server: its running agents here get their config again
+    // (#wg-apps-ux:#61; mcpAccountModelFlagPush.ts).
+    onLocalChanges: mcpAccountModelFlagChangeHandler({
+      listLocalMachineServers: () => agentOrchestrator.listLocalMachineServers(),
+      applyAgentConfig: (agentId) => agentOrchestrator.applyAgentConfig(agentId),
+    }),
   });
   const agentInboxPushWorker = startAgentInboxPushWorker({
     agentOrchestrator,
@@ -877,11 +1082,6 @@ async function bootstrap() {
   // THIRD_PARTY_EVENT_REDELIVERY_SWEEP_ENABLED=true (and not THIRD_PARTY_EVENT_REDELIVERY_ENABLED=false).
   const thirdPartyEventRedeliveryWorker = startThirdPartyEventRedeliveryWorker({ agentOrchestrator });
   const raftbenchWorker = startRaftbenchWorker(agentOrchestrator);
-  const assistantDoorbellWorker = startAssistantDoorbellWorker({ agentOrchestrator, tracer: serverTracer.tracer });
-  // The personal assistant's WeChat bridge: one long poll per active binding
-  // across replicas (a lease per binding), mirroring WeChat-turn replies back.
-  // Idle without WECHAT_BRIDGE_CREDENTIAL_ENCRYPTION_KEY; WECHAT_BRIDGE_WORKER_DISABLED=1 turns it off.
-  const wechatBridgeWorker = startWeChatBridgeWorker({ io, orchestrator: agentOrchestrator, tracer: serverTracer.tracer });
   // First-party apps' interval jobs (apps/firstPartyApps.ts: FirstPartyApp.jobs.every),
   // their notices pushed through this orchestrator. One run per job at a time;
   // shutdown waits for the runs in flight, so their pushes don't run against
@@ -889,7 +1089,9 @@ async function bootstrap() {
   const firstPartyAppJobs = startFirstPartyAppIntervalJobs(agentOrchestrator);
   // Seat requests open longer than 7 days end, and what they held is cleared (task #10).
   const seatRequestExpiryWorker = startSeatRequestExpiryWorker(io, agentOrchestrator);
-  // Question cards past their expiresAt end as expired, and each agent is told (question-card spec §4.4);
+  // #wg-rbac:#79: completes a reset whose new launch never used its key.
+  const resetIdleRevokeWorker = startResetIdleRevokeWorker();
+  // Question cards past their expiresAt: each agent is told once, and the card stays open (soft expiry, #triage:#763);
   // other agents' cards past their 30 days are announced to their agents once (sweepExpiredActionCards).
   const questionCardExpiryWorker = startQuestionCardExpiryWorker(io, agentOrchestrator);
   const computerOutageNotificationWorker = startComputerOutageNotificationWorker();
@@ -902,6 +1104,19 @@ async function bootstrap() {
     orchestrator: agentOrchestrator,
   });
   const hostedAgentMigrationImporterWorker = startHostedAgentMigrationImporterWorker({ io, orchestrator: agentOrchestrator });
+  // Batch migration cards (#wg-agent-migration:#31): confirmed batches' moves, one at a time, under a lease per batch;
+  // a move is done when the target reports the agent up (agent:runtime:ready, on the replica holding the target).
+  const agentMigrationBatchExecutor = createAgentMigrationBatchExecutor({
+    io,
+    orchestrator: agentOrchestrator,
+    provisioner: () => migrationTransferProvisionerOf(app),
+    reporter: threadReplyBatchReporter({ io, orchestrator: agentOrchestrator }),
+  });
+  agentOrchestrator.on(AGENT_RUNTIME_READY_EVENT, ({ agentId, machineId }: { agentId: string; machineId: string }) => {
+    void agentMigrationBatchExecutor.onAgentRuntimeReady(agentId, machineId)
+      .catch((err) => console.error("[migration-batch] runtime-ready handling failed:", err instanceof Error ? err.message : err));
+  });
+  const agentMigrationBatchWorker = agentMigrationBatchExecutor.start();
   // RFC 073: recover durable tasks whose inline run was lost. Off unless DURABLE_TASKS_ENABLED=true.
   const durableTaskRecovery = startDurableTaskRecovery({ registry: durableTaskRegistry, tracer: serverTracer.tracer });
   configureJointDepartureEffects(jointMembershipDepartureEffects(agentOrchestrator));
@@ -911,6 +1126,10 @@ async function bootstrap() {
   // A joint whose host side emptied is archived for every side (same rule: always recovered).
   configureJointHostSideArchiveEffects({ io, orchestrator: agentOrchestrator });
   const jointHostSideArchiveRecovery = startDurableTaskRecovery({ registry: jointHostSideArchiveRegistry, tracer: serverTracer.tracer, enabled: true });
+  // Ended migrations' bundle chunks deleted from object storage (services/agentMigrationChunkCleanup.ts): always, as above.
+  const agentMigrationChunkCleanupRecovery = startDurableTaskRecovery({ registry: agentMigrationChunkCleanupRegistry, tracer: serverTracer.tracer, enabled: true });
+  // Desktop app MCP sign-ins nobody finished (services/managedMcpOAuthAppAttemptCleanup.ts, #proj-desktop:#63): always, as above.
+  const managedMcpOAuthAppAttemptCleanupRecovery = startDurableTaskRecovery({ registry: managedMcpOAuthAppAttemptCleanupRegistry, tracer: serverTracer.tracer, enabled: true });
   // Retired server-admin notices: queued rows are drained (completed, nothing sent), always, as above.
   const serverAdminNoticeRecovery = startDurableTaskRecovery({ registry: serverAdminNoticeRegistry, tracer: serverTracer.tracer, enabled: true });
   // App Admin review digest emails whose send failed or was lost, one per recipient (services/appAdminReviewDigest.ts): always, as above.
@@ -959,10 +1178,29 @@ async function bootstrap() {
     serviceInstanceId: traceDeploymentIdentity.serviceInstanceId,
   });
 
+  // GeoIP for `ga` and `relay` visitors (lib/geoIp.ts): started in the
+  // background without blocking `listen`, so S3 download latency never eats
+  // into ECS's 60s health_check_grace_period_seconds or slows rolling deploys.
+  // Until the verified `.mmdb` opens and swaps in the reader, lookups return
+  // null (`unknown` -> `ask`) and the build-timestamp gauge stays 0.
+  void loadGeoIpDatabase().catch((err) => {
+    console.warn("[GeoIP] unexpected background load failure:", err);
+  });
+
+  // The Global Accelerator listener (lib/gaIngressListener.ts): the same app
+  // and upgrade handlers on GA_INGRESS_LOCAL_PORT, where requests are `ga`.
+  // Unset: only PORT, as before.
+  const gaIngress = createGaIngressListener(server, PORT);
+
   // Start server
   trackHttpServer(server);
+  gaIngress?.server.listen(gaIngress.port, () => {
+    console.log(`[Slock] GA ingress listening on http://localhost:${gaIngress.port}`);
+  });
   server.listen(PORT, () => {
     slackBridge?.start();
+    feishuBridge.inbound?.start();
+    feishuBridge.outbound?.start();
     console.log(`[Slock] Server listening on http://localhost:${PORT}`);
     serverTracer.tracer.emitEvent("slock.server.started", { surface: "server" });
     const cpuProfileSampler = !continuousCpuProfiler && cpuProfileSummaryEnabled(process.env, traceDeploymentIdentity.serviceInstanceId)
@@ -976,6 +1214,8 @@ async function bootstrap() {
       ...countSocketClients(io.of("/").sockets.values()),
     }), cpuProfileSampler?.observe);
     startProcessMemorySampler(serverTracer.tracer);
+    // Staging trial only; refuses to load in production (see tracing/nodeDiag.ts).
+    startNodeDiagFromEnv(serverTracer.tracer);
     startEventLoopStallDetector(serverTracer.tracer);
     startDbLatencyProbe(serverTracer.tracer);
     startReplicationSlotMonitor();
@@ -1019,11 +1259,18 @@ async function bootstrap() {
   let backgroundWorkersStopped: Promise<void> | null = null;
   const stopBackgroundWorkers = (): Promise<void> => {
     if (backgroundWorkersStopped) return backgroundWorkersStopped;
+    maintenanceCycle.stop();
+    agentOrchestrator.stopGlobalSweeps();
     stopAttachmentUploadSessionCleanup();
+    agentOrchestrator.off("machine:ready-accepted", onMachineReadyAcceptedQuotaResume);
+    stopFailedTurnExpirySweeper();
+    stopReadModelHeartbeatWriter();
     directUploadThumbnailWorker?.stop();
+    directUploadContentHashWorker?.stop();
     stopAttachmentLifecycleSweep();
     reminderArmWatchdog.stop();
     seatRequestExpiryWorker.stop();
+    resetIdleRevokeWorker.stop();
     questionCardExpiryWorker.stop();
     agentRuntimeApprovalWorker.stop();
     reminderAppMigrationWorker.stop();
@@ -1041,15 +1288,17 @@ async function bootstrap() {
     // Stops the timer now; shutdown waits (bounded) for the sweep pass in flight.
     const thirdPartyEventRedeliveryStopped = thirdPartyEventRedeliveryWorker.stop();
     raftbenchWorker.stop();
-    assistantDoorbellWorker.stop();
     const firstPartyAppJobsStopped = firstPartyAppJobs.stop();
     computerOutageNotificationWorker.stop();
     agentMigrationReceiptOutboxWorker.stop();
     agentMigrationRemediationWorker.stop();
+    agentMigrationBatchWorker.stop();
     hostedAgentMigrationImporterWorker.stop();
     durableTaskRecovery.stop();
     jointDepartureRecovery.stop();
     jointHostSideArchiveRecovery.stop();
+    agentMigrationChunkCleanupRecovery.stop();
+    managedMcpOAuthAppAttemptCleanupRecovery.stop();
     serverAdminNoticeRecovery.stop();
     appAdminReviewDigestRecovery.stop();
     dataExportRecovery.stop();
@@ -1059,14 +1308,16 @@ async function bootstrap() {
     backgroundWorkersStopped = Promise.all([
       notificationSweepStopped,
       agentRuntimeProvisionWorker.stop(),
-      // Aborts the WeChat long polls and sends in flight, then releases the leases (bounded).
-      wechatBridgeWorker.stop(),
       thirdPartyEventRedeliveryStopped,
       appSumoStopped,
       productFeedbackUnreadReconcileStopped,
       // App-event reconnect passes started by a `ready` (bounded wait).
       agentOrchestrator.awaitThirdPartyEventReconnectPasses(),
       firstPartyAppJobsStopped,
+      // Stop bridge polling loops at drain start while keeping HTTP admission/reaction handlers alive until SIGTERM (#proj-deploy:#71).
+      slackBridge?.stopWorkers(),
+      feishuBridge.inbound?.stopWorkers(),
+      feishuBridge.outbound?.stopWorkers(),
     ]).then(() => undefined);
     conversionWorker.stop();
     conversionTaskLane.stop();
@@ -1077,9 +1328,10 @@ async function bootstrap() {
   };
 
   let goingAwayStarted = false;
-  // The browser (Socket.IO + SSE) going-away spreads; shutdown waits for them
-  // before closing what is still open. They never reject (each is observed).
+  // The browser (Socket.IO + SSE) going-away spreads and voice dictation two-tier drain;
+  // shutdown waits for them before closing what is still open. They never reject (each is observed).
   let browserDrainSpreads: Promise<unknown> = Promise.resolve();
+  let voiceLiveDrain: Promise<unknown> = Promise.resolve();
   const beginGoingAway = (trigger: "ecs_drain" | "signal", source: DrainSignalSourceName | "sigterm") => {
     if (goingAwayStarted) return;
     goingAwayStarted = true;
@@ -1090,6 +1342,15 @@ async function bootstrap() {
     // outside every snapshot and got hard-cut at deregistration expiry
     // (deployment thread 3f292dc3).
     markDraining();
+    // Two-tier drain for Raft-internal voice dictation (#wg-live:#67): close idle
+    // warm v3 sockets with 1001 immediately, refuse new streams with 503, and let
+    // active speaking utterances finish cleanly within the grace window.
+    const voiceLiveGraceMs = trigger === "ecs_drain"
+      ? DEFAULT_VOICE_LIVE_DRAIN_GRACE_MS
+      : Math.min(DEFAULT_VOICE_LIVE_DRAIN_GRACE_MS, Math.max(0, shutdownDeadlineMs - 5_000));
+    voiceLiveDrain = drainRaftVoiceLiveCore({ graceMs: voiceLiveGraceMs }).catch((err: unknown) => {
+      console.warn("[Slock] Drain going-away: voice dictation drain failed:", err);
+    });
     // The SIGTERM fallback must finish its stagger before the deadline;
     // the ECS-drain trigger fires minutes early and can afford the full
     // configured spread.
@@ -1235,17 +1496,40 @@ async function bootstrap() {
     // for the close below and the Redis shutdown after it.
     const closeRemainingBy = Date.now() + Math.max(0, shutdownDeadlineMs - 5_000);
     shutdownServerRuntime({
-      stopAcceptingHttp: () => new Promise<void>((resolve) => {
-        server.close((error) => {
-          if (error) console.warn("[Slock] Failed to drain HTTP server:", error);
-          resolve();
+      stopAcceptingHttp: async () => {
+        const drain = (httpServer: typeof server) => new Promise<void>((resolve) => {
+          httpServer.close((error) => {
+            if (error) console.warn("[Slock] Failed to drain HTTP server:", error);
+            resolve();
+          });
         });
-      }),
-      settleWorkers: () => provisionWorkerStopped,
+        // The main port and, when configured, the GA port: both drain together.
+        await Promise.all([drain(server), gaIngress ? drain(gaIngress.server) : undefined]);
+      },
+      // Early-answered sends' post-commit chains (#proj-deploy:#67): waited for
+      // within the deadline, before traces flush so their spans are written.
+      // Those still running at the deadline are committed sends whose rest is
+      // left to the existing recovery; the count says how many.
+      settleWorkers: () => Promise.all([
+        provisionWorkerStopped,
+        drainDetachedSendChains(closeRemainingBy).then(({ pendingAtStart, pendingAtDeadline }) => {
+          // Recorded on every shutdown while the switch is on, zero included:
+          // a drain readout must tell "nothing was left" from "not recorded"
+          // (#proj-deploy:#67 staging drill: an absent event was unreadable).
+          if (readSendEarlyResponseMode() === "off" && pendingAtStart === 0) return;
+          console.log(`[Slock] Shutdown: ${pendingAtStart} detached send chain(s) in flight, ${pendingAtDeadline} still pending at the deadline`);
+          serverTracer.tracer.emitEvent("slock.server.send_detached_chains_drained", {
+            surface: "server",
+            attrs: { pending_at_shutdown: pendingAtStart, pending_after_drain: pendingAtDeadline },
+          });
+        }),
+      ]).then(() => undefined),
       releaseMachineOwnership: async () => {
         const [orchestratorResult, slackBridgeResult] = await Promise.allSettled([
           agentOrchestrator.shutdown(),
           slackBridge?.stop() ?? Promise.resolve(),
+          feishuBridge.inbound?.stop() ?? Promise.resolve(),
+          feishuBridge.outbound?.stop() ?? Promise.resolve(),
         ]);
         if (orchestratorResult.status === "rejected") {
           console.warn("[Slock] Failed to shutdown agent orchestrator:", orchestratorResult.reason);
@@ -1274,12 +1558,15 @@ async function bootstrap() {
       closeRemainingConnections: async () => {
         let waitTimer: NodeJS.Timeout | undefined;
         await Promise.race([
-          browserDrainSpreads,
+          Promise.all([browserDrainSpreads, voiceLiveDrain]),
           new Promise<void>((resolve) => {
             waitTimer = setTimeout(resolve, Math.max(0, closeRemainingBy - Date.now()));
           }),
         ]);
         clearTimeout(waitTimer);
+        await shutdownRaftVoiceLiveCore().catch((err: unknown) => {
+          console.warn("[Slock] Shutdown: failed to destroy voice dictation runtime:", err);
+        });
         let sockets = 0;
         for (const socket of io.of("/").sockets.values()) {
           if (!socket.connected) continue;
@@ -1293,7 +1580,7 @@ async function bootstrap() {
         }
         console.log(`[Slock] Shutdown: closed ${sockets} remaining browser socket transport(s) and ${streams} SSE stream(s) before Redis shutdown`);
       },
-      shutdownSharedState: shutdownRedis,
+      shutdownSharedState: async () => { await historyReplica?.close(); await shutdownRedis(); },
       warn: (message, reason) => console.warn(`[Slock] ${message}:`, reason),
     }).then(() => {
       process.exit(0);

@@ -153,7 +153,7 @@ test("markRead's ack settles a held local_read lowering for that scope as correc
       servedFrontiers: [{ kind: "present", readStateVersion: 1, maxReadSeq: "3", latestActivity: { messageId: "message-a-1", seq: "9" } }],
       before: [unread],
       stages: [["local_read", [{ ...unread, unreadCount: 0 }]]],
-      reason: "realtime_fallback", trigger: undefined, rowPosition: true,
+      reason: "realtime_fallback", trigger: undefined,
     });
     assert.equal(events.length, 0);
     await useInboxStore.getState().markRead(unread);

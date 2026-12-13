@@ -74,6 +74,7 @@ test("startup dependencies that change often, or are large and stable, get their
       code: 'import { a } from "x";',
       importedIds: [
         `${nm}/lucide-react@1/node_modules/lucide-react/dist/icon.js`,
+        `${nm}/@pika-lab+icons@0.0.8/node_modules/@pika-lab/icons/dist/index.js`,
         `${nm}/@base-ui+react@1/node_modules/@base-ui/react/button.js`,
         `${nm}/zod@4/node_modules/zod/index.js`,
         `${nm}/axios@1/node_modules/axios/index.js`,
@@ -94,6 +95,7 @@ test("startup dependencies that change often, or are large and stable, get their
     return null;
   };
   assert.equal(chunkOf(`${nm}/lucide-react@1/node_modules/lucide-react/dist/icon.js`), "vendor-icons-base-ui");
+  assert.equal(chunkOf(`${nm}/@pika-lab+icons@0.0.8/node_modules/@pika-lab/icons/dist/index.js`), "vendor-icons-base-ui");
   assert.equal(chunkOf(`${nm}/@base-ui+react@1/node_modules/@base-ui/react/button.js`), "vendor-icons-base-ui");
   assert.equal(chunkOf(`${nm}/zod@4/node_modules/zod/index.js`), "vendor-zod-axios");
   assert.equal(chunkOf(`${nm}/axios@1/node_modules/axios/index.js`), "vendor-zod-axios");
@@ -165,18 +167,18 @@ test("a module that declares an export of its own is not a barrel: all of its im
 test("on the web the app's slow-moving startup code (small workspace packages, generated data) gets app-stable, ahead of app-shell", () => {
   const graph: Record<string, { code: string; importedIds: string[] }> = {
     "/repo/packages/web/src/main.tsx": {
-      code: 'import { a } from "@botiverse/raft-sync-core"; import { b } from "../../shared/src/piBuiltinModels.generated"; import { c } from "./generated/composerPinyinData"; import d from "../../shared/assets/pixelAvatars.json"; import { e } from "./App";',
+      code: 'import { a } from "@botiverse/raft-sync-core"; import { b } from "../../shared/src/piBuiltinModels.generated"; import { c } from "../../shared/src/generated/composerPinyinData"; import d from "../../shared/assets/pixelAvatars.json"; import { e } from "./App";',
       importedIds: [
         "/repo/packages/sync-core/src/index.ts",
         "/repo/packages/shared/src/piBuiltinModels.generated.ts",
-        "/repo/packages/web/src/generated/composerPinyinData.ts",
+        "/repo/packages/shared/src/generated/composerPinyinData.ts",
         "/repo/packages/shared/assets/pixelAvatars.json",
         "/repo/packages/web/src/App.tsx",
       ],
     },
     "/repo/packages/sync-core/src/index.ts": { code: "export const a = 1;", importedIds: [] },
     "/repo/packages/shared/src/piBuiltinModels.generated.ts": { code: "export const b = 1;", importedIds: [] },
-    "/repo/packages/web/src/generated/composerPinyinData.ts": { code: "export const c = 1;", importedIds: [] },
+    "/repo/packages/shared/src/generated/composerPinyinData.ts": { code: "export const c = 1;", importedIds: [] },
     "/repo/packages/shared/assets/pixelAvatars.json": { code: "export default {};", importedIds: [] },
     "/repo/packages/web/src/App.tsx": { code: "export const e = 1;", importedIds: [] },
   };

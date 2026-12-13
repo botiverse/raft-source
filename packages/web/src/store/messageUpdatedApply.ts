@@ -4,7 +4,7 @@
 // `message` entity (GET /api/sync/changes, RFC 082 §4.4), which is how a tab
 // that was asleep catches up on a card message's update.
 
-import { LOCAL_MESSAGE_PATCH_SOURCES } from "@botiverse/raft-shared";
+import { extractSameConversationQuoteBlocks, hasSameConversationQuoteRef, LOCAL_MESSAGE_PATCH_SOURCES } from "@botiverse/raft-shared";
 import type { LocalMessagePatchSource } from "@botiverse/raft-shared";
 import { isRetractedMessage } from "../components/message/delegatedMessage";
 import { emitStateViolationTrace } from "../utils/stateViolationTrace";
@@ -113,12 +113,51 @@ export function applyLocalMessagePatch(
   return ctx.matched;
 }
 
+/** Whether a quote block's `msg=<id>` (an 8-character short id or the full id) names this message. */
+function quoteRefNames(refId: string, messageId: string): boolean {
+  const id = messageId.toLowerCase();
+  return refId === id || (refId.length === 8 && id.startsWith(refId));
+}
+
+/**
+ * A quoted message was deleted or edited (#proj-chat:#64, Lagoon c4c576f2):
+ * the loaded replies in its conversation that quote it ask the server again
+ * for their quotes (`GET /messages/:id/resolved-quotes`), whose answer
+ * (`resolvedQuotes`, and `quoteStatuses` once the server sends them) says
+ * what each quote shows now. Same-conversation quotes only, so only the
+ * conversation's own loaded rows are looked at.
+ */
+export function refreshQuotesOfChangedMessage(msg: Pick<Message, "id" | "channelId" | "deletedAt"> & { editedAt?: unknown }): void {
+  if (!isRetractedMessage(msg) && msg.editedAt == null) return;
+  refreshQuotesNaming(msg.id, msg.channelId);
+}
+
+/**
+ * The loaded replies that quote this message ask the server again for their
+ * quotes: in its conversation, and, for a thread root, in its thread (a reply
+ * there may quote the root it hangs under).
+ */
+export function refreshQuotesNaming(messageId: string, channelId: string): void {
+  const { channelMessages } = useMessageStore.getState();
+  const root = channelMessages[channelId]?.find((row) => row.id === messageId);
+  const thread = root?.threadId || useThreadStore.getState().summaries[messageId]?.threadChannelId || null;
+  for (const conversation of thread && thread !== channelId ? [channelId, thread] : [channelId]) {
+    for (const row of channelMessages[conversation] ?? []) {
+      if (row.id === messageId || !hasSameConversationQuoteRef(row.content ?? "")) continue;
+      if (extractSameConversationQuoteBlocks(row.content).some((block) => quoteRefNames(block.refId, messageId))) {
+        hydrateLiveMessageResolvedQuotes(row, { force: true });
+      }
+    }
+  }
+}
+
 /** A message's new copy: the conversation's rows, its thread's replies, (RFC 077) a retraction's Activity preview, and its listeners. */
 export function applyMessageUpdated(msg: Message, ingressContext: ReceiverPrivateIngressContext): void {
   useMessageStore.getState().updateMessage(msg);
   noteOutlineMessageUpdated(msg);
   applyThreadReplyUpdate(msg, ingressContext);
   hydrateLiveMessageResolvedQuotes(msg, { force: true });
+  refreshQuotesOfChangedMessage(msg);
   if (isRetractedMessage(msg)) useInboxStore.getState().retractPreview(msg.id, msg.content);
   for (const listener of [...messageUpdatedListeners]) listener(msg);
 }

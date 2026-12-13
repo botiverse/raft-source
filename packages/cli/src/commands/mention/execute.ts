@@ -14,6 +14,7 @@ import {
   normalizeMentionActionResults,
   type MentionActionKind,
 } from "./_format";
+import { joinOutside, outside, outsideOneLine, type OutsideSentence } from "../../core/outsideText";
 
 interface ExecuteOpts {
   json?: boolean;
@@ -27,15 +28,16 @@ function formatFailedMentionActions(
   action: MentionActionKind,
   requestedIds: string[],
   results: ReturnType<typeof normalizeMentionActionResults>,
-): string | null {
+): OutsideSentence | null {
   const returnedIds = new Set(results.map((result) => result.resolutionId));
   const failures = results
     .filter((result) => !resultSucceeded(action, result.status))
-    .map((result) => `${result.resolutionId}: ${result.status}${result.reason ? ` (${result.reason})` : ""}`);
+    // The id, the status and the reason are the Server's.
+    .map((result) => outside`${outsideOneLine(result.resolutionId)}: ${outsideOneLine(result.status)}${result.reason ? outside` (${outsideOneLine(result.reason)})` : ""}`);
   for (const id of requestedIds) {
-    if (!returnedIds.has(id)) failures.push(`${id}: missing_result`);
+    if (!returnedIds.has(id)) failures.push(outside`${id}: missing_result`);
   }
-  return failures.length > 0 ? failures.join(", ") : null;
+  return failures.length > 0 ? joinOutside(failures, ", ") : null;
 }
 
 function normalizeResolutionIds(rawIds: string[] | undefined): string[] {
@@ -73,7 +75,7 @@ export function buildMentionExecuteCommand(action: MentionActionKind) {
       if (failure) {
         throw cliError(
           "MENTION_ACTION_FAILED",
-          `Mention ${action} did not complete for every requested target: ${failure}`,
+          outside`Mention ${action} did not complete for every requested target: ${failure}`,
         );
       }
       if (opts.json) {

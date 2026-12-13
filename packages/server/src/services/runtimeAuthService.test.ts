@@ -115,12 +115,12 @@ test("#proj-runtime:#126: online machine heartbeat keepalive refreshes 24h TTL o
   assert.equal(await service.touchOnlineMachineStatus(onlineId), false);
   assert.equal(backend.expireCalls.length, 0);
 
-  // Advance 6h: first keepalive runs and extends all 5 keys by 24h.
+  // Advance 6h: first keepalive runs and extends all 6 keys by 24h.
   nowMs += STATUS_TTL_KEEPALIVE_INTERVAL_MS;
   assert.equal(await service.touchOnlineMachineStatus(onlineId), true);
   assert.equal(backend.expireCalls.length, 1);
   assert.equal(backend.expireCalls[0]!.ttlSeconds, STATUS_TTL_SECONDS);
-  assert.equal(backend.expireCalls[0]!.keys.length, 5);
+  assert.equal(backend.expireCalls[0]!.keys.length, 6);
 
   // Calls within the next 6h window are throttled (no extra Redis calls).
   nowMs += 30_000;
@@ -160,4 +160,28 @@ test("#proj-runtime:#126: online machine heartbeat keepalive refreshes 24h TTL o
   assert.equal(await service.touchOnlineMachineStatus(offlineId), true);
   assert.deepEqual(await service.getInstallable(offlineId), []);
   assert.equal(await service.getStatus(offlineId), null);
+});
+
+test("#proj-runtime:#155: recordDefiniteStatusAndDetectSignInRecovery preserves last definite status across unknown probes", async () => {
+  const backend = memoryBackend({ now: () => 1_700_000_000_000 });
+  const service = new RuntimeAuthService(backend, () => 1_700_000_000_000);
+  const id = "machine-def";
+  const report = (runtimes: Record<string, { kind: "logged_in" | "logged_out" | "unknown" | "unavailable" }>) => ({
+    collectedAt: "2026-12-09T07:00:00.000Z",
+    runtimes,
+  });
+
+  // (none) -> unknown -> logged_in: not a recovery.
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ claude: { kind: "unknown" } })), []);
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ claude: { kind: "logged_in" } })), []);
+
+  // logged_in -> unknown -> logged_in: not a recovery.
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ claude: { kind: "unknown" } })), []);
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ claude: { kind: "logged_in" } })), []);
+
+  // logged_out -> unknown -> logged_in: recovery detected once, then cleared.
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ antigravity: { kind: "logged_out" } })), []);
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ antigravity: { kind: "unknown" } })), []);
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ antigravity: { kind: "logged_in" } })), ["antigravity"]);
+  assert.deepEqual(await service.recordDefiniteStatusAndDetectSignInRecovery(id, report({ antigravity: { kind: "logged_in" } })), []);
 });

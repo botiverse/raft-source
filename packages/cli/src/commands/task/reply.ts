@@ -21,7 +21,7 @@ import { adoptCliReplyText, writeJson, writeText, NL } from "../../core/renderer
 import { apiFailureError } from "../_apiFailure";
 import {
   classifyMessageSendOutcome,
-  isPreResponseTransportAmbiguity,
+  isReconcilableSendFailure,
   normalizeAttachmentIdFlags,
   parseMentionSelectors,
   resolveSendContent,
@@ -82,7 +82,7 @@ export const taskReplyCommand = defineCommand(
       },
       {
         flags: "--mention <actor>",
-        description: "Bind an @handle to one actor (repeatable): human:<uuid>:<handle> or agent:<uuid>:<handle>.",
+        description: "Bind an @handle to one actor (repeatable): human:<uuid>:<handle> or agent:<uuid>:<handle>; or a Slack/Feishu member the reply receipt listed for a shared name: external:<projection-id>:<name>.",
         parse: (value, prev: string[] = []) => prev.concat(value),
       },
       { flags: "--json", description: "Emit the Agent API reply response as JSON" },
@@ -93,7 +93,7 @@ export const taskReplyCommand = defineCommand(
     let mentions: AgentApiStructuredMention[];
     let attachmentIds: string[];
     try {
-      mentions = parseMentionSelectors(opts.mention);
+      mentions = parseMentionSelectors(opts.mention, { allowExternal: true });
       // Checked before stdin is consumed, so a bad id costs no reply body.
       attachmentIds = normalizeAttachmentIdFlags(opts.attachmentId ?? [], address.channel);
     } catch (err) {
@@ -127,7 +127,7 @@ export const taskReplyCommand = defineCommand(
     try {
       res = await agentApi.tasks.reply(body);
     } catch (err) {
-      if (!isPreResponseTransportAmbiguity(err)) throw err;
+      if (!isReconcilableSendFailure(err)) throw err;
       transportFailure = err;
     }
     if (transportFailure !== undefined || (res && !res.ok && res.status >= 500)) {
@@ -165,7 +165,7 @@ export const taskReplyCommand = defineCommand(
       writeText(ctx.io, adoptCliReplyText(formatAgentTaskReplyCommitted(address.ref, outcome.data.messageId)), NL);
       return;
     }
-    writeText(ctx.io, adoptCliReplyText(formatAgentTaskReplyReceipt(address.ref, outcome.data)), NL);
+    writeText(ctx.io, adoptCliReplyText(formatAgentTaskReplyReceipt(address.ref, outcome.data, "cli", (ctx.now ?? Date.now)())), NL);
   },
 );
 

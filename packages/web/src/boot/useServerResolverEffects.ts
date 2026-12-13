@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import type { IntlShape } from "react-intl";
-import { UNSAFE_NavigationContext as NavigationContext, useNavigate } from "react-router-dom";
+import { UNSAFE_NavigationContext as NavigationContext, matchPath, useNavigate } from "react-router-dom";
 import type { Location, NavigateFunction } from "react-router-dom";
 import api from "../api/client";
 import { artifactLinkLeaveServer } from "../apps/artifacts";
@@ -28,7 +28,6 @@ import {
   useServerPageDocumentLabelValue,
 } from "../utils/browserDocumentTitle";
 import { jointInviteAcceptErrorMessage } from "../utils/jointChannelLimit";
-import { serverSlugOfPath } from "../utils/serverSlugOfPath";
 
 export function useServerResolverDocumentTitle({
   pathname,
@@ -55,6 +54,7 @@ export function useServerResolverDocumentTitle({
     agent: formatMessage({ id: "title.agentFallback" }),
     computer: formatMessage({ id: "title.computerFallback" }),
     computers: formatMessage({ id: "title.computers" }),
+    apps: formatMessage({ id: "apps.page.title" }),
   }), [formatMessage]);
   const routeDocumentTitle = useMemo(
     () =>
@@ -183,14 +183,22 @@ export function useServerResolverSync({
   const { navigator } = useContext(NavigationContext);
   useLayoutEffect(() => {
     if (loading || !serverSlug || !server) return;
-    // A switch made the server of the URL being navigated to current at the
-    // click (navigation/serverSwitch.ts); this render is still the old URL's
-    // (the router renders the new one in a transition). Switching back to the
-    // old server here would undo it: the new URL's render follows. The
-    // router's own history, as DefaultRoute reads it (MemoryRouter too).
+    // This render is of a URL the router has already left (it renders the new
+    // one in a transition): whatever was decided at the input stands, and the
+    // new URL's render follows. Making this URL's server current here would
+    // undo it:
+    // - a switch made the server being navigated to current at the click
+    //   (navigation/serverSwitch.ts);
+    // - setup's Switch server cleared the current server on its way to
+    //   /servers (SetupSessionFooter). Re-adopting the server being left made
+    //   the picker treat it as this page's own, so on Raft Desktop with one
+    //   page per server the pick was handed to another page and this one went
+    //   back to the setup step it had just left.
+    // The router's own history, as DefaultRoute reads it (MemoryRouter too),
+    // matched the way the route itself matches (case-insensitive, decoded),
+    // so a URL this route renders is never mistaken for one it has left.
     const live = (navigator as { location?: { pathname?: string } }).location?.pathname;
-    const liveSlug = live === undefined ? null : serverSlugOfPath(live);
-    if (current && current.id !== server.id && liveSlug !== null && liveSlug !== serverSlug && liveSlug === current.slug) return;
+    if (live !== undefined && matchPath("/s/:serverSlug/*", live)?.params.serverSlug !== serverSlug) return;
     const pinnedId = getPinnedServerViewId();
     const needsSwitch = pinnedId !== null ? server.id !== pinnedId : server.id !== current?.id;
     if (!needsSwitch) {

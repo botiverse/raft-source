@@ -1,7 +1,7 @@
 import { publishChannelUpdate } from "./channelRealtimeEvents";
 import { AGENT_KIND_RULES, agentKindOf } from "./agentMemberListPolicy";
 import { socketUserServerRoom } from "../socket/platformScope";
-import { ALL_CHANNEL_TEAM_THRESHOLD, currentDate, isExternalAgentRuntime, referralSourceLabel, signupRoleLabel } from "@botiverse/raft-shared";
+import { ALL_CHANNEL_TEAM_THRESHOLD, currentDate, foldAgentOneLineText, isExternalAgentRuntime, referralSourceLabel, signupRoleLabel } from "@botiverse/raft-shared";
 import type { AgentMessage } from "@botiverse/raft-shared";
 import type { Server as SocketServer } from "socket.io";
 import { createHash } from "node:crypto";
@@ -1196,8 +1196,9 @@ export async function deliverOwnerFactsContext(
 
   const lines = [
     "Onboarding context for this server (re-sent on every start; not a message to reply to):",
-    `owner_name=${owner.name}`,
-    owner.displayName ? `owner_display_name=${owner.displayName}` : null,
+    // The owner's names are their own text on a line that starts with Raft's key: kept to one line, so neither starts a line of this block.
+    `owner_name=${foldAgentOneLineText(owner.name)}`,
+    owner.displayName ? `owner_display_name=${foldAgentOneLineText(owner.displayName)}` : null,
     roleLabel ? `owner_role=${roleLabel}` : null,
     referralLabel ? `owner_found_us_via=${referralLabel}` : null,
     "",

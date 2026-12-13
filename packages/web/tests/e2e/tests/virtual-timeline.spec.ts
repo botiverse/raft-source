@@ -442,7 +442,7 @@ scenarioTest.describe("virtual message timeline, in a channel of its own", () =>
 
     const atBottom = `[virtual-timeline] at bottom ${Date.now()}`;
     await postMessage(request, seedState, login.accessToken, atBottom);
-    await expect(scroller.getByText(atBottom)).toBeInViewport();
+    await expect(scroller.getByRole("paragraph").filter({ hasText: atBottom })).toBeInViewport();
     await expect.poll(() => bottomGap(scroller)).toBeLessThan(40);
 
     await scroller.hover();

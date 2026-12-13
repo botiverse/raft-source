@@ -33,6 +33,7 @@ import {
   reconcileOfficialDefaultAppForExistingServers,
 } from "./officialAppAutoInstallService";
 import { listMarketplaceOAuthClients } from "./oauthService";
+import { appPermissionUpdateInstallRows } from "./appNotificationManagementService";
 import { expectedAppPermissionsJson } from "../test/integration/appPermissions";
 
 const test = createApiTest();
@@ -220,6 +221,52 @@ test("Server provisioning auto-installs an official default with a unique system
     eq(officialAppAutoInstallTransitions.clientId, client.id),
   ));
   assert.equal(transitions.length, 1, "duplicate default events must not create audit ambiguity");
+});
+
+// #proj-apps:#137 (Tenny 5b15d531): no first-party shortcut. An official App
+// that declares server_admins is auto-installed without it; the new Server's
+// admins see it as an update to approve.
+test("auto-install never grants server_admins: it waits for an admin's Approve update", async ({ app: _app }) => {
+  const owner = await seedUser("official-admins");
+  const source = await createServer("Botiverse", `botiverse-${randomUUID()}`, owner.id);
+  const client = await seedPublishedApp({ sourceServerId: source.id, createdByUserId: owner.id });
+  process.env.RAFT_OFFICIAL_PUBLISHER_SERVER_ID = source.id;
+  await seedRegistry(client);
+  await getDb().update(oauthClients).set({ outboundCurrentGroups: ["server", "server_admins"] }).where(eq(oauthClients.id, client.id));
+
+  const target = await createServer("Target", `official-admins-${randomUUID()}`, owner.id);
+  const [install] = await getDb().select().from(oauthClientInstalls).where(and(
+    eq(oauthClientInstalls.serverId, target.id),
+    eq(oauthClientInstalls.clientId, client.id),
+  ));
+  assert.ok(install, "fixture: the official default installed");
+  assert.deepEqual(install.approvedGroups, ["server"]);
+  const [row] = await appPermissionUpdateInstallRows(target.id, { clientId: client.id });
+  assert.equal(row?.approvalRequired, true, "the withheld group is an update for this Server's admins to approve");
+  assert.equal((await getDb().select().from(integrationAuditEvents).where(and(
+    eq(integrationAuditEvents.clientId, client.id),
+    eq(integrationAuditEvents.eventType, "installation.server_admins_granted"),
+  ))).length, 0);
+});
+
+// #raft-feature-flag:#50 (Tenny 5efb1aba): bot_tasks likewise waits for an admin of the new Server.
+test("auto-install never grants bot_tasks: it waits for an admin's Approve update", async ({ app: _app }) => {
+  const owner = await seedUser("official-bot-tasks");
+  const source = await createServer("Botiverse", `botiverse-${randomUUID()}`, owner.id);
+  const client = await seedPublishedApp({ sourceServerId: source.id, createdByUserId: owner.id });
+  process.env.RAFT_OFFICIAL_PUBLISHER_SERVER_ID = source.id;
+  await seedRegistry(client);
+  await getDb().update(oauthClients).set({ outboundCurrentGroups: ["server", "bot_tasks"] }).where(eq(oauthClients.id, client.id));
+
+  const target = await createServer("Target", `official-bot-tasks-${randomUUID()}`, owner.id);
+  const [install] = await getDb().select().from(oauthClientInstalls).where(and(
+    eq(oauthClientInstalls.serverId, target.id),
+    eq(oauthClientInstalls.clientId, client.id),
+  ));
+  assert.ok(install, "fixture: the official default installed");
+  assert.deepEqual(install.approvedGroups, ["server"]);
+  const [row] = await appPermissionUpdateInstallRows(target.id, { clientId: client.id });
+  assert.equal(row?.approvalRequired, true, "the withheld group is an update for this Server's admins to approve");
 });
 
 test("an official App that ships a bot comes with it: provisioning adds the bot as the system; a taken handle leaves it undecided and still installs", async ({ app: _app }) => {

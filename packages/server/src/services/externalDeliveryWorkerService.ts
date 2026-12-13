@@ -16,6 +16,7 @@ import {
   applySlackBridgeProviderAttemptResult,
   currentDate,
   currentRandomUnit,
+  externalProviderCapabilities,
   planSlackBridgePartitionWork,
   needsSlackBridgeManualRetry,
   SLACK_BRIDGE_MAX_DELIVERY_AGE_MS,
@@ -42,10 +43,10 @@ import {
   serverMembers,
 } from "../db/schema";
 import type {
+  ExternalOutboundRenderSnapshot,
   ProviderNeutralOutboundBindingAuthority,
-  SlackBridgeRenderSnapshot,
 } from "./externalDeliveryOutboxService";
-import { EXTERNAL_AVATAR_ALLOWED_HOSTS } from "./externalDeliveryOutboxService";
+import { isSlackShapedRenderSnapshot, parseExternalOutboundFrozenSnapshot } from "./externalDeliveryOutboxService";
 import { finalizeAcceptedOutboundAttachmentFacts } from "./externalOutboundAttachmentCoordinator";
 import { CONFIRMED_THREAD_ROOT_MISSING, type ExternalProviderPreparation } from "./externalProviderPreparation";
 import { isSlackBotRecoveryWaitReason, listSlackPairRecoveryWaits, SLACK_BOT_RECOVERY_WAIT_REASONS } from "./slackBridgePairQueue";
@@ -127,7 +128,7 @@ export type ExternalDeliveryProviderResult =
 export interface ExternalDeliveryWorkerDependencies {
   resolveCurrentRuntime(input: {
     deliveryId: string;
-    frozenSnapshot: SlackBridgeRenderSnapshot;
+    frozenSnapshot: ExternalOutboundRenderSnapshot;
   }): Promise<ActiveExternalDeliveryRuntime | { blockedReason: string } | null>;
   prepareBeforeCredential?(input: {
     deliveryId: string;
@@ -137,28 +138,39 @@ export interface ExternalDeliveryWorkerDependencies {
     leaseGeneration: number;
     runtime: ActiveExternalDeliveryRuntime;
     reconcileUnknownOutcome: boolean;
-    frozenSnapshot: SlackBridgeRenderSnapshot;
+    /** A person's persisted retry decision authorizes this claim (the attempt start still consumes it once). */
+    auditedRetry?: boolean;
+    frozenSnapshot: ExternalOutboundRenderSnapshot;
   }): Promise<{ ready: true } | { ready: false; reason: string }>;
   leaseCredential(input: {
     deliveryId: string;
     runtime: ActiveExternalDeliveryRuntime;
   }): Promise<ExternalDeliveryCredentialLease | null>;
+  /** True once this replica's outbound worker is stopping; releases in-flight claims without writing partition backoff. */
+  isStopped?(): boolean;
   prepareProvider?(input: {
     deliveryId: string;
     leaseOwner: string;
     leaseGeneration: number;
     reconciliationMarker: string;
     payloadFingerprint: string;
-    frozenSnapshot: SlackBridgeRenderSnapshot;
+    frozenSnapshot: ExternalOutboundRenderSnapshot;
     runtime: ActiveExternalDeliveryRuntime;
     credentialHandle: unknown;
     reconcileUnknownOutcome: boolean;
+    /** As prepareBeforeCredential's. */
+    auditedRetry?: boolean;
+    /**
+     * The head's state reason before this claim (a claim clears it; a preparation that is not ready writes its
+     * reason back): lets a provider keep its own wait across claims and replicas.
+     */
+    priorStateReason?: string | null;
   }): Promise<ExternalProviderPreparation<ExternalDeliveryProviderResult>>;
   dispatchProvider?(input: {
     deliveryId: string;
     reconciliationMarker: string;
     payloadFingerprint: string;
-    frozenSnapshot: SlackBridgeRenderSnapshot;
+    frozenSnapshot: ExternalOutboundRenderSnapshot;
     runtime: ActiveExternalDeliveryRuntime;
     credentialHandle: unknown;
   }): Promise<ExternalDeliveryProviderResult>;
@@ -167,6 +179,19 @@ export interface ExternalDeliveryWorkerDependencies {
     runtime: ActiveExternalDeliveryRuntime;
     credentialHandle: unknown;
     reason: string;
+  }): Promise<void>;
+  /**
+   * In the transaction that accepts the delivery (a provider acceptance or a
+   * reconciled receipt), after its link is written and before the queue cursor
+   * moves: everything commits together, and a throw rolls all of it back.
+   */
+  onAcceptedInTransaction?(input: {
+    executor: DatabaseExecutor;
+    deliveryId: string;
+    frozenSnapshot: ExternalOutboundRenderSnapshot;
+    providerMessageId: string;
+    providerThreadId: string | null;
+    acceptedAt: Date;
   }): Promise<void>;
   now?(): Date;
   jitterUnit?(): number;
@@ -323,239 +348,14 @@ function positiveInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  const actual = Object.keys(value);
-  return actual.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-}
-
-function validIsoDate(value: unknown): value is string {
-  return typeof value === "string"
-    && Number.isFinite(Date.parse(value))
-    && new Date(value).toISOString() === value;
-}
-
-function parseFrozenSnapshot(delivery: Delivery): SlackBridgeRenderSnapshot | null {
-  const value = delivery.renderSnapshot;
-  if (!isRecord(value) || !isRecord(value.bindingAuthority)) return null;
-  const authority = value.bindingAuthority;
-  const topLevelKeys = [
-    "schema",
-    "sourceMessageId",
-    "sourceMessageSeq",
-    "canonicalConversationId",
-    "level",
-    "canonicalRootMessageId",
-    "sourcePermalink",
-    "senderType",
-    "senderId",
-    "authorName",
-    "authorPresentation",
-    "sanitizedText",
-    "externalMentions",
-    "attachments",
-    "bindingAuthority",
-    "enqueueRuntimeRevision",
-  ] as const;
-  // raftMentionSubstitutions is optional on every schema version: v5 writers
-  // always emit it, earlier rows and hand-built fixtures may omit it.
-  const snapshotV5 = value.schema === "slack-bridge-render-snapshot.v5";
-  const strippedValue = Object.fromEntries(
-    Object.entries(value).filter(([key]) => key !== "raftMentionSubstitutions"),
-  );
-  const requiredAuthorityStrings = [
-    "provider",
-    "environment",
-    "appRegistrationId",
-    "installId",
-    "workspaceId",
-    "bindingId",
-    "privacyClass",
-    "raftChannelId",
-    "providerAuthorityId",
-    "providerConversationId",
-  ] as const;
-  const requiredAuthorityRevisions = [
-    "connectionEpoch",
-    "bindingEpoch",
-    "memberRevision",
-    "contextRevision",
-  ] as const;
-  const authorPresentation = isRecord(value.authorPresentation) ? value.authorPresentation : null;
-  const snapshotV3 = value.schema === "slack-bridge-render-snapshot.v3";
-  const snapshotV4 = value.schema === "slack-bridge-render-snapshot.v4"
-    || snapshotV5;
-  const authorAvatar = snapshotV4 && authorPresentation && isRecord(authorPresentation.avatar)
-    ? authorPresentation.avatar
-    : null;
-  let authorAvatarValid = snapshotV3 || authorPresentation?.avatar === null;
-  if (authorAvatar) {
-    try {
-      const url = new URL(String(authorAvatar.publicUrl));
-      const digest = typeof authorAvatar.contentDigest === "string"
-        ? authorAvatar.contentDigest
-        : "";
-      authorAvatarValid = hasExactKeys(authorAvatar, ["publicUrl", "contentDigest"])
-        && url.protocol === "https:"
-        && !url.username
-        && !url.password
-        && !url.search
-        && !url.hash
-        && /^[0-9a-f]{32}$/u.test(digest)
-        && (url.pathname.endsWith(`/${digest}.webp`) || EXTERNAL_AVATAR_ALLOWED_HOSTS.has(url.hostname));
-    } catch {
-      authorAvatarValid = false;
-    }
-  }
-  const mentionsValid = Array.isArray(value.externalMentions)
-    && value.externalMentions.every((mention) => {
-      if (!isRecord(mention)) return false;
-      const requiredStrings = [
-        "projectionId",
-        "provider",
-        "appRegistrationId",
-        "installId",
-        "workspaceId",
-        "externalActorId",
-        "bindingId",
-        "conversationId",
-        "handleSnapshot",
-      ] as const;
-      const requiredRevisions = [
-        "connectionEpoch",
-        "bindingEpoch",
-        "memberRevision",
-        "contextRevision",
-      ] as const;
-      return hasExactKeys(mention, [
-        ...requiredStrings,
-        ...requiredRevisions,
-        "freshnessObservedAt",
-        "freshnessExpiresAt",
-        "resolutionReason",
-      ])
-        && requiredStrings.every((key) => validBoundedString(mention[key], 320))
-        && requiredRevisions.every((key) => positiveInteger(mention[key]))
-        && validIsoDate(mention.freshnessObservedAt)
-        && validIsoDate(mention.freshnessExpiresAt)
-        && Date.parse(mention.freshnessExpiresAt) > Date.parse(mention.freshnessObservedAt)
-        && (mention.resolutionReason === "explicit_projection"
-          || mention.resolutionReason === "unique_dangling_handle")
-        && mention.provider === authority.provider
-        && mention.appRegistrationId === authority.appRegistrationId
-        && mention.installId === authority.installId
-        && mention.workspaceId === authority.workspaceId
-        && mention.connectionEpoch === authority.connectionEpoch
-        && mention.bindingId === authority.bindingId
-        && mention.bindingEpoch === authority.bindingEpoch
-        && mention.conversationId === authority.providerConversationId
-        && mention.memberRevision === authority.memberRevision
-        && mention.contextRevision === authority.contextRevision;
-    });
-  const substitutions = Array.isArray(value.raftMentionSubstitutions)
-    ? value.raftMentionSubstitutions
-    : [];
-  const substitutionsValid = (value.raftMentionSubstitutions === undefined
-    || Array.isArray(value.raftMentionSubstitutions))
-    && substitutions.every((substitution) => {
-      if (!isRecord(substitution)) return false;
-      return hasExactKeys(substitution, [
-        "kind",
-        "handle",
-        "token",
-        "installId",
-        "bindingId",
-        "bindingEpoch",
-      ])
-        && (substitution.kind === "user" || substitution.kind === "usergroup")
-        && validBoundedString(substitution.handle, 160)
-        && (substitution.kind === "user"
-          ? /^<@[UW][A-Z0-9_]{2,}>$/u.test(String(substitution.token))
-          : /^<!subteam\^S[A-Z0-9_]{2,}>$/u.test(String(substitution.token)))
-        && substitution.installId === authority.installId
-        && substitution.bindingId === authority.bindingId
-        && substitution.bindingEpoch === authority.bindingEpoch;
-    });
-  const attachments = value.attachments;
-  const attachmentsValid = Array.isArray(attachments)
-    && attachments.length <= 10
-    && attachments.every((attachment, messagePosition) => (
-      isRecord(attachment)
-      && hasExactKeys(attachment, [
-        "sourceAttachmentId",
-        "objectId",
-        "originServerId",
-        "storageKey",
-        "filename",
-        "mimeType",
-        "sizeBytes",
-        "contentDigest",
-        "messagePosition",
-      ])
-      && validBoundedString(attachment.sourceAttachmentId, 320)
-      && validBoundedString(attachment.objectId, 320)
-      && validBoundedString(attachment.originServerId, 320)
-      && validBoundedString(attachment.storageKey, 1_024)
-      && validBoundedString(attachment.filename, 1_024)
-      && validBoundedString(attachment.mimeType, 255)
-      && positiveInteger(attachment.sizeBytes)
-      && (attachment.contentDigest === null
-        || (typeof attachment.contentDigest === "string" && /^[0-9a-f]{64}$/.test(attachment.contentDigest)))
-      && attachment.messagePosition === messagePosition
-    ));
-  if (
-    !hasExactKeys(strippedValue, topLevelKeys)
-    || !hasExactKeys(authority, [...requiredAuthorityStrings, ...requiredAuthorityRevisions])
-    || (!snapshotV3 && !snapshotV4)
-    || delivery.renderSnapshotSchema !== value.schema
-    || value.sourceMessageId !== delivery.sourceMessageId
-    || !positiveInteger(value.sourceMessageSeq)
-    || !validBoundedString(value.canonicalConversationId, 320)
-    || (value.level !== "top_level" && value.level !== "thread")
-    || (value.level === "top_level" && value.canonicalRootMessageId !== null)
-    || (value.level === "thread" && !validBoundedString(value.canonicalRootMessageId, 320))
-    || !validBoundedString(value.sourcePermalink, 2_048)
-    || !value.sourcePermalink.startsWith("https://app.slock.ai/s/")
-    || (value.senderType !== "user" && value.senderType !== "agent")
-    || !validBoundedString(value.senderId, 320)
-    || !validBoundedString(value.authorName, 320)
-    || !(validBoundedString(value.sanitizedText, 40_000)
-      || (value.sanitizedText === "" && attachmentsValid && attachments.length > 0))
-    || value.enqueueRuntimeRevision !== delivery.enqueueRuntimeRevision
-    || authority.bindingId !== delivery.bindingId
-    || authority.bindingEpoch !== delivery.bindingEpoch
-    || !requiredAuthorityStrings.every((key) => validBoundedString(authority[key], 320))
-    || !requiredAuthorityRevisions.every((key) => positiveInteger(authority[key]))
-    || !authorPresentation
-    || !hasExactKeys(authorPresentation, snapshotV4
-      ? ["displayName", "fallbackKind", "avatar"]
-      : ["displayName", "fallbackKind"])
-    || !validBoundedString(authorPresentation.displayName, 320)
-    || authorPresentation.displayName !== value.authorName
-    || (authorPresentation.fallbackKind !== "human" && authorPresentation.fallbackKind !== "agent")
-    || !authorAvatarValid
-    || !mentionsValid
-    || !substitutionsValid
-    || !attachmentsValid
-  ) return null;
-  return {
-    ...value,
-    schema: value.schema,
-    authorPresentation: {
-      ...authorPresentation,
-      avatar: snapshotV4 ? authorPresentation.avatar : null,
-    },
-    raftMentionSubstitutions: substitutions,
-    attachments,
-  } as unknown as SlackBridgeRenderSnapshot;
-}
-
 /** The delivery's frozen send snapshot, validated as the worker validates it; null when it is not one. */
-export function parseExternalDeliveryFrozenSnapshot(delivery: Delivery): SlackBridgeRenderSnapshot | null {
-  return parseFrozenSnapshot(delivery);
+export function parseExternalDeliveryFrozenSnapshot(delivery: Delivery): ExternalOutboundRenderSnapshot | null {
+  return parseExternalOutboundFrozenSnapshot(delivery);
+}
+
+/** Read through the row's own delivery contract (parseExternalOutboundFrozenSnapshot). */
+function parseFrozenSnapshot(delivery: Delivery): ExternalOutboundRenderSnapshot | null {
+  return parseExternalOutboundFrozenSnapshot(delivery);
 }
 
 /**
@@ -582,15 +382,48 @@ function sameHardAuthority(
   return keys.every((key) => left[key] === right[key]);
 }
 
-async function frozenRenderAuthorityIsCurrent(
+/**
+ * Whether a message's stored mention fact is exactly the mention its snapshot froze. Shared with the Feishu summary's
+ * batched check (feishuDeliveriesSendableNow), so both compare the same fields.
+ */
+export function frozenMentionFactMatches(
+  fact: typeof externalMentionFacts.$inferSelect,
+  mention: ExternalOutboundRenderSnapshot["externalMentions"][number],
+): boolean {
+  return fact.provider === mention.provider
+    && fact.appRegistrationId === mention.appRegistrationId
+    && fact.installId === mention.installId
+    && fact.workspaceId === mention.workspaceId
+    && fact.externalActorId === mention.externalActorId
+    && fact.connectionEpoch === mention.connectionEpoch
+    && fact.bindingId === mention.bindingId
+    && fact.bindingEpoch === mention.bindingEpoch
+    && fact.conversationId === mention.conversationId
+    && fact.memberRevision === mention.memberRevision
+    && fact.contextRevision === mention.contextRevision
+    && fact.freshnessObservedAt.toISOString() === mention.freshnessObservedAt
+    // freshnessExpiresAt is a directory-refresh TTL, not a delivery
+    // boundary: an overdue refresh degrades to the last observed mapping
+    // rather than revoking an already-frozen mention.
+    && fact.freshnessExpiresAt.toISOString() === mention.freshnessExpiresAt
+    && fact.handleAtSendTime === mention.handleSnapshot
+    && fact.resolutionReason === mention.resolutionReason;
+}
+
+/**
+ * Whether the frozen send's own authority still holds: the binding's channel (not deleted or archived), the sender
+ * (a server member, in a private channel its member; an agent still in the channel) and, by provider, its frozen
+ * mentions. Exported for a provider that checks it again before a further request of one attempt (Feishu, F5a).
+ */
+export async function frozenRenderAuthorityIsCurrent(
   executor: DatabaseExecutor,
-  snapshot: SlackBridgeRenderSnapshot,
+  snapshot: ExternalOutboundRenderSnapshot,
   _now: Date,
 ): Promise<boolean | "sender_removed"> {
   // A published Slack-bound message is an established fact. Its frozen author
   // survives later departure, deletion or archive; notifications are rechecked
   // separately at publication and may degrade to literal text.
-  if (snapshot.bindingAuthority.provider === "slack") return true;
+  if (externalProviderCapabilities(snapshot.bindingAuthority.provider).frozenSnapshotIsEstablishedFact) return true;
   const [bindingChannel] = await executor.select({
     serverId: channels.serverId,
     type: channels.type,
@@ -635,30 +468,13 @@ async function frozenRenderAuthorityIsCurrent(
   const factsByProjection = new Map(frozenFacts.map((fact) => [fact.projectionId, fact]));
   for (const mention of snapshot.externalMentions) {
     const fact = factsByProjection.get(mention.projectionId);
-    if (
-      !fact
-      || fact.provider !== mention.provider
-      || fact.appRegistrationId !== mention.appRegistrationId
-      || fact.installId !== mention.installId
-      || fact.workspaceId !== mention.workspaceId
-      || fact.externalActorId !== mention.externalActorId
-      || fact.connectionEpoch !== mention.connectionEpoch
-      || fact.bindingId !== mention.bindingId
-      || fact.bindingEpoch !== mention.bindingEpoch
-      || fact.conversationId !== mention.conversationId
-      || fact.memberRevision !== mention.memberRevision
-      || fact.contextRevision !== mention.contextRevision
-      || fact.freshnessObservedAt.toISOString() !== mention.freshnessObservedAt
-      || fact.freshnessExpiresAt.toISOString() !== mention.freshnessExpiresAt
-      || fact.handleAtSendTime !== mention.handleSnapshot
-      || fact.resolutionReason !== mention.resolutionReason
-      // freshnessExpiresAt is a directory-refresh TTL, not a delivery
-      // boundary: an overdue refresh degrades to the last observed mapping
-      // rather than revoking an already-frozen mention.
-    ) return false;
+    if (!fact || !frozenMentionFactMatches(fact, mention)) return false;
     // Slack rendering checks the current pair membership and falls back to literal
     // text. Frozen mention facts prove original intent, not present membership.
-    if (snapshot.bindingAuthority.provider !== "slack") {
+    // A provider that decides mentions when it renders (Feishu, design 5.3) is the
+    // same: a member no longer addressable becomes literal text, not a blocked head.
+    const capabilities = externalProviderCapabilities(snapshot.bindingAuthority.provider);
+    if (!capabilities.frozenSnapshotIsEstablishedFact && !capabilities.mentionAddressabilityAtRender) {
     const [addressability] = await executor.select({ id: externalAddressabilityProjections.id })
       .from(externalAddressabilityProjections)
       .where(and(
@@ -941,7 +757,7 @@ async function advanceRecoveredCursor(
 
 function linkValues(
   delivery: Delivery,
-  frozenSnapshot: SlackBridgeRenderSnapshot,
+  frozenSnapshot: ExternalOutboundRenderSnapshot,
   outcome: {
     state: "unknown";
     reason: string;
@@ -978,7 +794,7 @@ function linkValues(
 async function upsertLink(
   executor: DatabaseExecutor,
   delivery: Delivery,
-  frozenSnapshot: SlackBridgeRenderSnapshot,
+  frozenSnapshot: ExternalOutboundRenderSnapshot,
   outcome: Parameters<typeof linkValues>[2],
 ): Promise<void> {
   const values = linkValues(delivery, frozenSnapshot, outcome);
@@ -1021,7 +837,7 @@ async function upsertLink(
 async function existingLinkMatchesFrozenDelivery(
   executor: DatabaseExecutor,
   delivery: Delivery,
-  frozenSnapshot: SlackBridgeRenderSnapshot,
+  frozenSnapshot: ExternalOutboundRenderSnapshot,
 ): Promise<boolean> {
   const [existing] = await executor.select().from(externalMessageLinks)
     .where(eq(externalMessageLinks.deliveryId, delivery.id))
@@ -1051,7 +867,7 @@ async function existingLinkMatchesFrozenDelivery(
 async function acceptedLinkMatchesFrozenDelivery(
   executor: DatabaseExecutor,
   delivery: Delivery,
-  frozenSnapshot: SlackBridgeRenderSnapshot,
+  frozenSnapshot: ExternalOutboundRenderSnapshot,
 ): Promise<boolean> {
   if (!delivery.providerMessageId) return false;
   const [existing] = await executor.select().from(externalMessageLinks)
@@ -1146,7 +962,7 @@ async function releaseClaim(
   leaseOwner: string,
   leaseGeneration: number,
   now: Date,
-  reason: string,
+  reason: string | null,
   retryDelayMs = 0,
 ): Promise<void> {
   await db.transaction(async (executor) => {
@@ -1172,6 +988,66 @@ async function releaseClaim(
         ? `reconciliation_wait:${now.getTime() + retryDelayMs}:${reason}`.slice(0, 160) : reason,
       updatedAt: now,
     }).where(eq(externalOutboundDeliveries.id, delivery.id));
+  });
+}
+
+/**
+ * The one way a claim ends when its provider refuses, for good, the person's retry decision the claim carries (only a
+ * person can settle the reason; peng, Tenny #17905). One transaction:
+ *   1. lock the delivery row;
+ *   2. check it is still this claim's: dispatching, this lease owner and generation, and its lease not expired at a
+ *      time read after the lock (and no attempt started at this generation);
+ *   3. use up exactly that decision, at this generation, with no attempt;
+ *   4. hand the head back for a person, with the refusal's reason;
+ *   5. release the lease.
+ * If 2 fails nothing changes, and nothing else releases this claim afterwards: a replica that lost the head never
+ * touches a decision a person made since, and one taking over reads the whole result, never a used-up decision on a
+ * head still marked as in flight.
+ */
+async function refuseRetryDecisionAndRelease(input: {
+  db: Database;
+  deliveryId: string;
+  leaseOwner: string;
+  leaseGeneration: number;
+  decisionId: string;
+  reason: string;
+  retryDelayMs: number;
+  now: () => Date;
+}): Promise<boolean> {
+  return input.db.transaction(async (executor) => {
+    await markSlackAttachmentPlanWriter(executor);
+    const [delivery] = await executor.select().from(externalOutboundDeliveries)
+      .where(and(
+        eq(externalOutboundDeliveries.id, input.deliveryId),
+        eq(externalOutboundDeliveries.state, "dispatching"),
+        eq(externalOutboundDeliveries.leaseOwner, input.leaseOwner),
+        eq(externalOutboundDeliveries.leaseGeneration, input.leaseGeneration),
+      )).for("update").limit(1);
+    if (!delivery) return false;
+    const at = input.now();
+    if (!delivery.leaseExpiresAt || delivery.leaseExpiresAt <= at) return false;
+    const [attempt] = await executor.select({ id: externalDeliveryAttempts.id }).from(externalDeliveryAttempts)
+      .where(and(
+        eq(externalDeliveryAttempts.deliveryId, delivery.id),
+        eq(externalDeliveryAttempts.leaseGeneration, delivery.leaseGeneration),
+      )).limit(1);
+    if (attempt) return false;
+    const [refused] = await executor.update(externalDeliveryOperatorDecisions).set({
+      consumedAt: at, consumedLeaseGeneration: input.leaseGeneration,
+    }).where(and(
+      eq(externalDeliveryOperatorDecisions.id, input.decisionId),
+      eq(externalDeliveryOperatorDecisions.deliveryId, delivery.id),
+      eq(externalDeliveryOperatorDecisions.action, "retry_in_place"),
+      isNull(externalDeliveryOperatorDecisions.consumedAt),
+    )).returning({ id: externalDeliveryOperatorDecisions.id });
+    if (!refused) return false;
+    await executor.update(externalOutboundDeliveries).set({
+      ...restoreLeaseOrigin(delivery),
+      stateReason: delivery.leaseOriginState === "outcome_unknown" && input.retryDelayMs > 0
+        ? `reconciliation_wait:${at.getTime() + input.retryDelayMs}:${input.reason}`.slice(0, 160) : input.reason,
+      updatedAt: at,
+    }).where(eq(externalOutboundDeliveries.id, delivery.id));
+    return true;
   });
 }
 
@@ -1351,7 +1227,7 @@ export async function processExternalDeliveryPartitionHead(
         kind: "claimed";
         delivery: Delivery;
         leaseGeneration: number;
-        frozenSnapshot: SlackBridgeRenderSnapshot;
+        frozenSnapshot: ExternalOutboundRenderSnapshot;
         priorStateReason: string | null;
       }
   > => {
@@ -1549,6 +1425,17 @@ export async function processExternalDeliveryPartitionHead(
     frozenSnapshot: claim.frozenSnapshot,
   });
   if (resolvedRuntime && "blockedReason" in resolvedRuntime) {
+    if (resolvedRuntime.blockedReason === "runtime_stopped") {
+      await releaseClaim(
+        input.db,
+        claim.delivery.id,
+        input.leaseOwner,
+        claim.leaseGeneration,
+        dependencies.now?.() ?? now,
+        claim.priorStateReason,
+      );
+      return { kind: "blocked", reason: "runtime_stopped", deliveryId: claim.delivery.id };
+    }
     return releaseAuthorityBlockedClaim({
       db: input.db,
       deliveryId: claim.delivery.id,
@@ -1621,6 +1508,7 @@ export async function processExternalDeliveryPartitionHead(
         bindingId: claim.delivery.bindingId, bindingEpoch: claim.delivery.bindingEpoch,
         leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration, runtime,
         reconcileUnknownOutcome: claim.delivery.leaseOriginState === "outcome_unknown",
+        auditedRetry: !!retryDecisionId,
       });
     } catch {
       preflight = { ready: false, reason: "pre_credential_preflight_exception" };
@@ -1634,6 +1522,17 @@ export async function processExternalDeliveryPartitionHead(
   }
 
   const credential = await dependencies.leaseCredential({ deliveryId: claim.delivery.id, runtime });
+  if (!credential && dependencies.isStopped?.()) {
+    await releaseClaim(
+      input.db,
+      claim.delivery.id,
+      input.leaseOwner,
+      claim.leaseGeneration,
+      dependencies.now?.() ?? now,
+      claim.priorStateReason,
+    );
+    return { kind: "blocked", reason: "runtime_stopped", deliveryId: claim.delivery.id };
+  }
   if (!credential || !sameCredentialAuthority(credential, runtime)) {
     return releaseAuthorityBlockedClaim({
       db: input.db,
@@ -1661,6 +1560,8 @@ export async function processExternalDeliveryPartitionHead(
         runtime,
         credentialHandle: credential.handle,
         reconcileUnknownOutcome: claim.delivery.leaseOriginState === "outcome_unknown",
+        auditedRetry: !!retryDecisionId,
+        priorStateReason: claim.priorStateReason,
       });
     } catch {
       preparation = { ready: false, reason: "provider_preflight_exception" };
@@ -1710,6 +1611,14 @@ export async function processExternalDeliveryPartitionHead(
           return { kind: "skipped", deliveryId: claim.delivery.id };
         }
       }
+      const retryDelayMs = Number.isFinite(preparation.retryAfterMs) ? Math.max(30_000, preparation.retryAfterMs!) : 30_000;
+      if (preparation.disposition !== "discard" && preparation.refusesRetryDecision && retryDecisionId) {
+        await refuseRetryDecisionAndRelease({
+          db: input.db, deliveryId: claim.delivery.id, leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration,
+          decisionId: retryDecisionId, reason, retryDelayMs, now: () => dependencies.now?.() ?? currentDate(),
+        });
+        return { kind: "blocked", reason, deliveryId: claim.delivery.id };
+      }
       await releaseClaim(
         input.db,
         claim.delivery.id,
@@ -1717,7 +1626,7 @@ export async function processExternalDeliveryPartitionHead(
         claim.leaseGeneration,
         dependencies.now?.() ?? now,
         reason,
-        Number.isFinite(preparation.retryAfterMs) ? Math.max(30_000, preparation.retryAfterMs!) : 30_000,
+        retryDelayMs,
       );
       return { kind: "blocked", reason, deliveryId: claim.delivery.id };
     }
@@ -1738,7 +1647,9 @@ export async function processExternalDeliveryPartitionHead(
           || !delivery.leaseExpiresAt || delivery.leaseExpiresAt <= recoveredAt) return false;
         await upsertLink(executor, delivery, claim.frozenSnapshot, { state: "accepted", reason: "provider_reconciled",
           providerMessageId: receipt.providerMessageId, providerThreadId: receipt.providerThreadId ?? null });
-        if (claim.frozenSnapshot.attachments.length > 0) {
+        await dependencies.onAcceptedInTransaction?.({ executor, deliveryId: delivery.id, frozenSnapshot: claim.frozenSnapshot,
+          providerMessageId: receipt.providerMessageId, providerThreadId: receipt.providerThreadId ?? null, acceptedAt: recoveredAt });
+        if (isSlackShapedRenderSnapshot(claim.frozenSnapshot) && claim.frozenSnapshot.attachments.length > 0) {
           await finalizeAcceptedOutboundAttachmentFacts(executor, delivery.id, claim.frozenSnapshot, recoveredAt,
             await readSlackAttachmentSelection(executor, delivery, claim.frozenSnapshot));
         }
@@ -1760,6 +1671,7 @@ export async function processExternalDeliveryPartitionHead(
   try {
     let attemptStartAt = now;
     let attemptStartBlockReason = "attempt_start_authority_lost";
+    let refusedRetryDecisionId: string | undefined;
     const attempt = await input.db.transaction(async (executor) => {
       const locked = await lockOwnedPartitionAndHead(executor, claim.delivery.bindingId, claim.delivery.bindingEpoch);
       const delivery = locked?.delivery;
@@ -1860,6 +1772,19 @@ export async function processExternalDeliveryPartitionHead(
         }
       }
 
+      // The provider's request shape, decided here after every check above and stored with the attempt: a
+      // provider that cannot record it starts no attempt (no provider I/O).
+      let providerRequest: Record<string, unknown> | null = null;
+      if (preparedProvider?.requestRecord) {
+        const record = await preparedProvider.requestRecord(executor);
+        if (record.kind === "blocked") {
+          attemptStartBlockReason = validBoundedString(record.reason, 160) ? record.reason : "provider_request_not_recorded";
+          if (record.refusesRetryDecision && decision) refusedRetryDecisionId = decision.id;
+          return null;
+        }
+        providerRequest = record.providerRequest;
+      }
+
       const attemptNumber = delivery.providerAttempts + 1;
       const startedAt = attemptStartAt;
       if (decision) {
@@ -1891,6 +1816,7 @@ export async function processExternalDeliveryPartitionHead(
         operatorDecisionId: decision?.id ?? null,
         operatorDecisionAction: decision ? "retry_in_place" : null,
         providerIoStartedAt: startedAt,
+        providerRequest,
       }).returning();
       return inserted;
     }).catch((error) => {
@@ -1918,6 +1844,15 @@ export async function processExternalDeliveryPartitionHead(
           priorStateReason: claim.priorStateReason,
         });
       }
+      if (refusedRetryDecisionId) {
+        await refuseRetryDecisionAndRelease({
+          db: input.db, deliveryId: claim.delivery.id, leaseOwner: input.leaseOwner, leaseGeneration: claim.leaseGeneration,
+          decisionId: refusedRetryDecisionId, reason: attemptStartBlockReason,
+          retryDelayMs: claim.delivery.leaseOriginState === "outcome_unknown" && preparedProvider ? 30_000 : 0,
+          now: () => dependencies.now?.() ?? currentDate(),
+        });
+        return { kind: "blocked", reason: attemptStartBlockReason, deliveryId: claim.delivery.id };
+      }
       await releaseClaim(
         input.db,
         claim.delivery.id,
@@ -1933,7 +1868,7 @@ export async function processExternalDeliveryPartitionHead(
     let providerResult: ExternalDeliveryProviderResult;
     try {
       providerResult = preparedProvider
-        ? await preparedProvider.dispatch()
+        ? await preparedProvider.dispatch({ attemptId: attempt.id, leaseGeneration: attempt.leaseGeneration })
         : await dependencies.dispatchProvider!({
             deliveryId: claim.delivery.id,
             reconciliationMarker: claim.delivery.reconciliationMarker,
@@ -2022,7 +1957,10 @@ export async function processExternalDeliveryPartitionHead(
           providerMessageId: providerResult.providerMessageId,
           providerThreadId: providerResult.providerThreadId ?? null,
         });
-        if (claim.frozenSnapshot.attachments.length > 0) {
+        await dependencies.onAcceptedInTransaction?.({ executor, deliveryId: delivery.id, frozenSnapshot: claim.frozenSnapshot,
+          providerMessageId: providerResult.providerMessageId, providerThreadId: providerResult.providerThreadId ?? null,
+          acceptedAt: outcomeAt });
+        if (isSlackShapedRenderSnapshot(claim.frozenSnapshot) && claim.frozenSnapshot.attachments.length > 0) {
           await finalizeAcceptedOutboundAttachmentFacts(
             executor,
             delivery.id,
@@ -2125,6 +2063,10 @@ export async function recordExternalDeliveryRetryDecision(input: {
     eq(externalDeliveryOperatorDecisions.bindingEpoch, input.bindingEpoch),
     eq(externalDeliveryOperatorDecisions.action, "retry_in_place"),
     eq(externalDeliveryOperatorDecisions.decisionRevision, input.expectedProviderAttempts + 1),
+    // A retry a provider refused before any attempt (used up with no attempt; refuseRetryDecisionAndRelease, peng
+    // #17905) is over: the person decides again. Every other retry is consumed only by its attempt.
+    sql`(${externalDeliveryOperatorDecisions.consumedAt} IS NULL OR EXISTS (SELECT 1 FROM external_delivery_attempts a
+      WHERE a.operator_decision_id = ${externalDeliveryOperatorDecisions}.id))`,
   )).limit(1);
   // A replay remains the same operation even after its attempt finished or the
   // FIFO advanced. A fresh UI observation is required to authorize another one.

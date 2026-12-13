@@ -11,6 +11,7 @@ import type { SpawnContext } from "./types";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { __resetManagedMcpRuntimeProxyForTest } from "../managedMcpRuntimeProxy";
+import { parseWorkerName, workerKey } from "../worker/workerIdentity";
 
 const driver = new ClaudeDriver();
 const config = {
@@ -150,6 +151,63 @@ setTimeout(() => {
     assert.equal(stdinMessage.type, "user");
     assert.deepEqual(stdinMessage.message.content, [{ type: "text", text: "hello" }]);
   } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("claude driver launches a Worker with Claude Code's silent-turn reminder off and leaves an agent's own launch as it was", async () => {
+  // #raft-airwing-1:#35: "The user hasn't heard from you in a while" has no audience inside a Worker.
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-claude-worker-reminder-"));
+  const fakeClaudePath = path.join(tmp, "fake-claude.mjs");
+  const inherited = process.env.CLAUDE_CODE_SILENT_TURN_REMINDER;
+  delete process.env.CLAUDE_CODE_SILENT_TURN_REMINDER;
+  try {
+    writeFileSync(
+      fakeClaudePath,
+      `#!/usr/bin/env node
+import { writeFileSync } from "node:fs";
+process.stdin.on("data", () => {
+  writeFileSync(process.env.CAPTURE_PATH, JSON.stringify({ reminder: process.env.CLAUDE_CODE_SILENT_TURN_REMINDER ?? null }));
+  process.exit(0);
+});
+`,
+      { mode: 0o755 },
+    );
+    const launchAndCapture = async (name: string, worker: SpawnContext["worker"]) => {
+      const workDir = path.join(tmp, name);
+      mkdirSync(workDir);
+      const capturePath = path.join(tmp, `${name}.json`);
+      const ctx = makeSpawnContext(workDir, {
+        runtimeConfig: {
+          version: 1,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "sonnet" },
+          mode: { kind: "default" },
+          command: fakeClaudePath,
+          envVars: { CAPTURE_PATH: capturePath },
+        },
+      });
+      const result = await driver.spawn(worker ? { ...ctx, worker } : ctx);
+      await once(result.process, "exit");
+      return (JSON.parse(readFileSync(capturePath, "utf8")) as { reminder: string | null }).reminder;
+    };
+
+    assert.equal(await launchAndCapture("agent", undefined), null, "an agent's own launch is left to Claude Code");
+    assert.equal(
+      await launchAndCapture("worker", { key: workerKey("agent-1", parseWorkerName("w1")!), cliStateDir: path.join(tmp, "w1-cli-state") }),
+      "0",
+      "a Worker's launch turns the reminder off",
+    );
+    process.env.CLAUDE_CODE_SILENT_TURN_REMINDER = "1";
+    assert.equal(
+      await launchAndCapture("worker-operator", { key: workerKey("agent-1", parseWorkerName("w2")!), cliStateDir: path.join(tmp, "w2-cli-state") }),
+      "1",
+      "the operator's own value is never overridden",
+    );
+  } finally {
+    if (inherited === undefined) delete process.env.CLAUDE_CODE_SILENT_TURN_REMINDER;
+    else process.env.CLAUDE_CODE_SILENT_TURN_REMINDER = inherited;
     rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -647,37 +705,7 @@ test("claude default provider launch keeps host Claude account state available",
 import { chmodSync as chmodSyncLC, existsSync as existsSyncLC, mkdirSync as mkdirSyncLC, mkdtempSync as mkdtempSyncLC, rmSync as rmSyncLC, writeFileSync as writeFileSyncLC } from "node:fs";
 import osLC from "node:os";
 import pathLC from "node:path";
-import { resolveClaudeLaunchCommandAsync } from "./claudeLaunch";
-import { ProbeChildError, type runProbeChild } from "./probeChild";
-
-test("task #1277: resolveClaudeLaunchCommandAsync returns a configured command without any lookup, and otherwise the async PATH lookup (with the darwin desktop fallback)", async () => {
-  const calls: string[] = [];
-  const runChild: typeof runProbeChild = async (command, args) => { calls.push([command, ...args].join(" ")); return { stdout: "/opt/claude/bin/claude\n", stderr: "" }; };
-  const base = makeSpawnContext("/tmp/claude-work").config;
-  const configured = await resolveClaudeLaunchCommandAsync({
-    ...base,
-    runtimeConfig: {
-      version: 1,
-      runtime: "claude",
-      provider: { kind: "default" },
-      model: { kind: "preset", id: "sonnet" },
-      mode: { kind: "default" },
-      command: " /custom/claude ",
-    },
-  } as unknown as typeof base, { platform: "linux", runProbeChildFn: runChild });
-  assert.equal(configured, "/custom/claude");
-  assert.deepEqual(calls, [], "a configured command needs no lookup");
-  const looked = await resolveClaudeLaunchCommandAsync(base, { platform: "linux", runProbeChildFn: runChild, homeDir: "/nonexistent" });
-  assert.equal(looked, "/opt/claude/bin/claude");
-  assert.deepEqual(calls, ["which claude"]);
-  const desktop = await resolveClaudeLaunchCommandAsync(base, { platform: "darwin", homeDir: "/nonexistent", existsSyncFn: (p) => p === "/Applications/Claude Code URL Handler.app/Contents/MacOS/claude", runProbeChildFn: async () => { throw new ProbeChildError("not found", { status: 1 }); } });
-  assert.equal(desktop, "/Applications/Claude Code URL Handler.app/Contents/MacOS/claude");
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(resolveClaudeLaunchCommandAsync(base, { platform: "linux", signal: controller.signal, runProbeChildFn: async () => { throw new ProbeChildError("aborted", { code: "ABORT_ERR" }); } }), (e: unknown) => e instanceof ProbeChildError && e.code === "ABORT_ERR");
-});
-
-test("task #1277 (launch): a claude spawn with an already-cancelled launch signal creates no child; a cancel during a slow lookup does the same", async () => {
+test("task #1277 (launch): a claude spawn with an already-cancelled launch signal creates no child; a cancel during a slow installation probe does the same", async () => {
   if (process.platform === "win32") return;
   const root = mkdtempSyncLC(pathLC.join(osLC.tmpdir(), "claude-launch-cancel-"));
   const previousPath = process.env.PATH;
@@ -685,10 +713,9 @@ test("task #1277 (launch): a claude spawn with an already-cancelled launch signa
     const binDir = pathLC.join(root, "bin");
     mkdirSyncLC(binDir, { recursive: true });
     const argvFile = pathLC.join(root, "argv.txt");
-    writeFileSyncLC(pathLC.join(binDir, "claude"), `#!/bin/sh\nprintf '%s\\n' "$@" > '${argvFile}'\n`);
+    // OAR's installation probe runs `claude --version` (slowly here); any other run records its argv.
+    writeFileSyncLC(pathLC.join(binDir, "claude"), `#!/bin/sh\nif [ "$1" = "--version" ]; then sleep 0.4; echo '2.1.300 (Claude Code)'; exit 0; fi\nprintf '%s\\n' "$@" > '${argvFile}'\n`);
     chmodSyncLC(pathLC.join(binDir, "claude"), 0o755);
-    writeFileSyncLC(pathLC.join(binDir, "which"), `#!/bin/sh\nsleep 0.4\nexec /usr/bin/which "$@"\n`);
-    chmodSyncLC(pathLC.join(binDir, "which"), 0o755);
     process.env.PATH = `${binDir}${pathLC.delimiter}${previousPath ?? ""}`;
     const workDir = pathLC.join(root, "work");
     mkdirSyncLC(workDir, { recursive: true });
@@ -766,4 +793,20 @@ test("#oar-raft:#67: ClaudeDriver auto-declines MCP elicitation control_request 
   assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "r4" } })), null);
   assert.equal(driver.encodeControlResponse("not json with \"control_request\""), null);
   assert.equal(driver.encodeControlResponse(JSON.stringify({ type: "system", subtype: "init" })), null);
+});
+
+test("ClaudeDriver.probeAsync reports OAR's installation: a Claude Code install is available, a claude that is not Claude Code is not", async () => {
+  const available = new ClaudeDriver({ readInstallation: async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/claude", version: "2.1.300 (Claude Code)" }) });
+  assert.deepEqual(await available.probeAsync(), { available: true, version: "2.1.300 (Claude Code)" });
+  const missing = new ClaudeDriver({ readInstallation: async () => ({ kind: "not_found" }) });
+  assert.deepEqual(await missing.probeAsync(), { available: false, unavailableReason: "not_installed" });
+  // #oar-raft:#83: the URL handler's `claude` was a symlink to Node.
+  const node = await new ClaudeDriver({
+    readInstallation: async () => ({ kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/Applications/Claude Code URL Handler.app/Contents/MacOS/claude", reason: "did not identify as Claude Code" }),
+  }).probeAsync();
+  assert.equal(node.available, false);
+  assert.equal(node.unavailableReason, "probe_failed");
+  const thrown = await new ClaudeDriver({ readInstallation: async () => { throw new Error("boom"); } }).probeAsync();
+  assert.equal(thrown.available, false);
+  assert.equal(thrown.unavailableReason, "probe_failed");
 });

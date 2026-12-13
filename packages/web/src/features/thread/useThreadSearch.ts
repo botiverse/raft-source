@@ -231,7 +231,7 @@ export function useThreadSearch({
   useShortcut("search-thread", (event) => {
     if (event.target === document.body && !threadSearchScopeActiveRef.current) return false;
     openThreadSearch(getThreadPanelSelectedSearchText(panelRef.current));
-  }, { enabled: !!conversationKey && !picPreview, scopeRef: panelRef });
+  }, { enabled: !!conversationKey && !picPreview, scopeRef: panelRef, phase: "bubble" });
 
   const goToThreadSearchMatch = useCallback((direction: 1 | -1) => {
     if (threadSearchMatches.length === 0) return;

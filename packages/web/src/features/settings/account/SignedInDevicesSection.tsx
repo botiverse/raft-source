@@ -25,6 +25,7 @@ import type { MySession, MySessionCascade, MySessionList, MySessionRevokeReason 
 import { SignedInDeviceRow } from "./SignedInDeviceRow";
 import { SignOutDeviceDialog } from "./SignOutDeviceDialog";
 import { signedInDeviceLabel } from "./signedInDeviceLabel";
+import { primaryUnavailableMessageId } from "../../../api/primaryUnavailable";
 
 type Target = { scope: "one"; session: MySession } | { scope: "others" };
 
@@ -171,6 +172,9 @@ export function SignedInDevicesSection({ passwordConfigured }: { passwordConfigu
     } catch (err) {
       // Closed "Verify it's you" or the password: nothing happened; the choice stays open.
       if (isSecondFactorStepUpCancelled(err) || err instanceof SignOutAbandoned) return;
+      // The database outage: not signed out as far as anyone can tell; the dialog says so (#proj-deploy:#50).
+      const outageId = primaryUnavailableMessageId(err, "signOut");
+      if (outageId) throw new Error(formatMessage({ id: outageId }));
       const failure = secondFactorFailureOf(err);
       // refusal-ok: a 404 is that sign-in gone meanwhile (signed out elsewhere, expired; one
       // neutral 404, session_not_found only names it): the list catches up, nothing to say.

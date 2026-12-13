@@ -8,6 +8,7 @@ import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import { cliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { isReminderDueItem, matchesReminderId, parseReminderIdInput, readLocalReminderState } from "./sealGuard";
+import { oneLineValue, outside, outsideOneLine } from "../../core/outsideText";
 
 interface AckOpts {
   id: string;
@@ -99,10 +100,11 @@ function findReminderSeal(
 function sealedReminderError(seal: AgentInboxSourceSeal): Error {
   const identity = seal.sourceRef.revision === undefined
     ? "id-only"
-    : `registered revision ${seal.sourceRef.revision}`;
+    : outside`registered revision ${outsideOneLine(String(seal.sourceRef.revision))}`;
   return cliError(
     undefined,
-    `Reminder ${seal.sourceRef.id} is sealed (${identity}) by ${seal.owner} until ${seal.until}; run raft reminder unseal explicitly first`,
+    // A seal's values come from the daemon's store: whoever sealed it wrote the owner and the condition.
+    outside`Reminder ${outsideOneLine(seal.sourceRef.id)} is sealed (${identity}) by ${outsideOneLine(seal.owner)} until ${outsideOneLine(seal.until)}; run raft reminder unseal explicitly first`,
   );
 }
 
@@ -159,7 +161,7 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
         if (!forwarded.ok && !(forwarded.status === 404 && forwarded.errorCode === "item_not_found")) {
           throw ackFailure(forwarded);
         }
-        writeText(ctx.io, adoptCliReplyText(`Reminder ${acknowledged.sourceRef.id} revision ${revision} was already acknowledged for this fired item.\n`));
+        writeText(ctx.io, adoptCliReplyText(`Reminder ${oneLineValue(acknowledged.sourceRef.id)} revision ${revision} was already acknowledged for this fired item.\n`));
         return;
       }
       if (distinctReminderIds.size === 0 && !FULL_REMINDER_ID.test(id)) {
@@ -200,13 +202,13 @@ async function runReminderAck(ctx: CommandContext, opts: AckOpts): Promise<void>
       }
       const refreshedAcknowledgements = (refreshed.data?.acknowledged_app_sources ?? []) as AcknowledgedAppSource[];
       if (!refreshedAcknowledgements.some((acknowledged) => isExactAcknowledgement(acknowledged, exact))) {
-        throw cliError(undefined, `No durable acknowledgement was recorded for reminder ${exact.sourceRef.id} revision ${revision}`);
+        throw cliError(undefined, outside`No durable acknowledgement was recorded for reminder ${outsideOneLine(exact.sourceRef.id)} revision ${revision}`);
       }
     } else if (!ack.ok) {
       throw ackFailure(ack);
     }
 
-    writeText(ctx.io, adoptCliReplyText(`Reminder ${exact.sourceRef.id} revision ${revision} fired item acknowledged.\n`));
+    writeText(ctx.io, adoptCliReplyText(`Reminder ${oneLineValue(exact.sourceRef.id)} revision ${revision} fired item acknowledged.\n`));
 }
 
 const reminderAckOptions = [

@@ -82,6 +82,7 @@ export function looksLikeJsonTrace(buf: Uint8Array): boolean {
 }
 
 export const DEFAULT_OS_LOG_DAEMONS = [
+  "ShipIt",
   "syspolicyd",
   "amfid",
   "XProtectService",
@@ -93,9 +94,10 @@ export const DEFAULT_OS_LOG_DAEMONS = [
   "kernel",
 ] as const;
 
-/** macOS `log show --predicate` targeting launch, notarization, Gatekeeper, XProtect, and LaunchServices daemons. */
+/** macOS `log show --predicate` targeting ShipIt/Squirrel, launch, notarization, Gatekeeper, XProtect, and LaunchServices daemons. */
 export const DEFAULT_OS_LOG_PREDICATE =
-  'process IN {"syspolicyd","amfid","XProtectService","XProtectRemediator","lsd","launchservicesd","runningboardd","trustd","kernel"} ' +
+  'process IN {"ShipIt","syspolicyd","amfid","XProtectService","XProtectRemediator","lsd","launchservicesd","runningboardd","trustd","kernel"} ' +
+  'OR subsystem CONTAINS[c] "Squirrel" ' +
   'OR subsystem BEGINSWITH "com.apple.syspolicy" ' +
   'OR subsystem BEGINSWITH "com.apple.MobileFileIntegrity" ' +
   'OR subsystem BEGINSWITH "com.apple.launchservices" ' +
@@ -121,8 +123,22 @@ export interface DesktopWaterfallInput {
   clickToRelaunchMs?: number | null;
   /** From `update.relaunched`: old process quit -> new `app.ready`. */
   quitToRelaunchMs?: number | null;
-  /** Known bundle swap duration (ms), when measured inside the update flow. */
+  /** Known bundle swap duration (ms), when measured inside the update flow (e.g. ShipIt install or Mac self-swap `swap_ms`). */
   swapMs?: number | null;
+  /** Mac self-swap pre-swap verification duration (ms) from `update.swap_result.verify_ms`. */
+  swapVerifyMs?: number | null;
+  /** Mac self-swap wait for old process exit (ms) from `update.swap_result.exit_wait_ms`. */
+  swapExitWaitMs?: number | null;
+  /** Mac self-swap post-swap verification duration (ms) from `update.swap_result.post_verify_ms`. */
+  swapPostVerifyMs?: number | null;
+  /** Windows self-swap rename wait duration (ms) from `update.swap_result.rename_wait_ms`. */
+  winRenameWaitMs?: number | null;
+  /** Duration (ms) from ShipIt install completion to the second ShipIt receiving its launch request (Gatekeeper / OS launch scan on newly swapped bundle). */
+  shipitWaitForLaunchMs?: number | null;
+  /** Duration (ms) inside the second ShipIt from launch request to LaunchServices reporting app launched. */
+  shipitLaunchMs?: number | null;
+  /** Duration (ms) from ShipIt install completion to its LaunchServices relaunch call completing, when logged in ShipIt_stderr.log. */
+  shipitRelaunchMs?: number | null;
   /** From `--launch` external harness: `open` -> `pgrep` first saw process. */
   launchProcessPollMs?: number | null;
   /** From `--launch` external harness: `open` -> `app.ready` appeared in `desktop.log`. */
@@ -164,6 +180,18 @@ export interface DesktopStartupWaterfall {
     windowVisibleToDidFinishLoadMs: number | null;
     mainJsToWorkspaceReadyMs: number | null;
   };
+  /** End-to-end user-facing milestones derived strictly from the waterfall stages. */
+  milestones: {
+    processCreatedToWindowVisibleMs: number | null;
+    processCreatedToWorkspaceReadyMs: number | null;
+    processCreatedToContentMs: number | null;
+    openToWindowVisibleMs: number | null;
+    openToWorkspaceReadyMs: number | null;
+    openToContentMs: number | null;
+    clickToWindowVisibleMs: number | null;
+    clickToWorkspaceReadyMs: number | null;
+    clickToContentMs: number | null;
+  };
   stages: DesktopWaterfallStage[];
   largestStage: { id: string; durationMs: number; pctOfTotal: number; attributed: boolean } | null;
   blindSpots: string[];
@@ -197,7 +225,10 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
   const marks: Record<string, number> = {};
   if (input.marks) {
     for (const [k, v] of Object.entries(input.marks)) {
-      if (typeof v === "number" && Number.isFinite(v) && v >= 0) marks[k] = round1(v);
+      if (typeof v === "number" && Number.isFinite(v) && v >= 0) {
+        const key = k === "content-ready" ? "content" : k;
+        if (marks[key] === undefined) marks[key] = round1(v);
+      }
     }
   }
   const contentDelta = finiteNonNeg(input.rendererContentDeltaMs);
@@ -222,6 +253,12 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
   const clickToRelaunchMs = finiteNonNeg(input.clickToRelaunchMs);
   const quitToRelaunchMs = finiteNonNeg(input.quitToRelaunchMs);
   const swapMs = finiteNonNeg(input.swapMs);
+  const swapExitWaitMs = finiteNonNeg(input.swapExitWaitMs);
+  const swapPostVerifyMs = finiteNonNeg(input.swapPostVerifyMs);
+  const winRenameWaitMs = finiteNonNeg(input.winRenameWaitMs);
+  const shipitWaitForLaunchMs = finiteNonNeg(input.shipitWaitForLaunchMs);
+  const shipitLaunchMs = finiteNonNeg(input.shipitLaunchMs);
+  const shipitRelaunchMs = finiteNonNeg(input.shipitRelaunchMs);
   const launchProcessPollMs = finiteNonNeg(input.launchProcessPollMs);
   const launchReadyMs = finiteNonNeg(input.launchReadyMs);
 
@@ -258,21 +295,123 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
     const relaunchToReady = quitToRelaunchMs ?? clickToRelaunchMs!;
     const readyPart = appReadyMs ?? 0;
     const preJsTotal = Math.max(0, relaunchToReady - readyPart);
+    const relaunchStart = zeroAnchor === "click" && clickToOldExitMs === null ? "click" : "old_exit";
+
+    const pushShipItSegments = (budgetMs: number, tailId: string, tailTo: string, tailNote: string, tailBlindSpot: string): void => {
+      pushStage("old_exit_to_swap", relaunchStart, "swap_done", swapMs!, true);
+      if (
+        shipitWaitForLaunchMs !== null &&
+        shipitLaunchMs !== null &&
+        swapMs! + shipitWaitForLaunchMs + shipitLaunchMs <= budgetMs
+      ) {
+        pushStage(
+          "swap_to_launch_shipit",
+          "swap_done",
+          "launch_shipit_ready",
+          shipitWaitForLaunchMs,
+          true,
+          "Waiting for new bundle's ShipIt (macOS Gatekeeper / notarization scan on swapped app)",
+        );
+        pushStage(
+          "launch_shipit_to_app_launched",
+          "launch_shipit_ready",
+          "relaunch_called",
+          shipitLaunchMs,
+          true,
+          "Second ShipIt LaunchServices relaunch call",
+        );
+        const tailMs = round1(budgetMs - swapMs! - shipitWaitForLaunchMs - shipitLaunchMs);
+        pushStage(tailId, "relaunch_called", tailTo, tailMs, false, tailNote);
+        if (tailMs > UNATTRIBUTED_GAP_ALERT_MS) blindSpots.push(tailBlindSpot.replace("{ms}", String(tailMs)));
+      } else if (shipitRelaunchMs !== null && swapMs! + shipitRelaunchMs <= budgetMs) {
+        pushStage("swap_to_relaunch_call", "swap_done", "relaunch_called", shipitRelaunchMs, true, "ShipIt LaunchServices relaunch call");
+        const tailMs = round1(budgetMs - swapMs! - shipitRelaunchMs);
+        pushStage(tailId, "relaunch_called", tailTo, tailMs, false, tailNote);
+        if (tailMs > UNATTRIBUTED_GAP_ALERT_MS) blindSpots.push(tailBlindSpot.replace("{ms}", String(tailMs)));
+      } else {
+        const swapToTail = round1(budgetMs - swapMs!);
+        pushStage(
+          tailTo === "process_created" ? "swap_to_process_created" : "swap_to_main_js",
+          "swap_done",
+          tailTo,
+          swapToTail,
+          false,
+          tailTo === "process_created"
+            ? "OS launch / codesign / XProtect before process creation"
+            : "OS launch + Electron init before main_js_entry (startup.summary not logged)",
+        );
+        if (swapToTail > UNATTRIBUTED_GAP_ALERT_MS) {
+          blindSpots.push(
+            tailTo === "process_created"
+              ? `swap_to_process_created is ${swapToTail} ms without OS-level attribution — capture --capture-os-log or xctrace System Trace`
+              : `swap_to_main_js is ${swapToTail} ms without preMainJsMs — let app flush startup.summary or capture --os-log`,
+          );
+        }
+      }
+    };
+
+    const hasSelfSwapBreakdown =
+      shipitWaitForLaunchMs === null &&
+      shipitLaunchMs === null &&
+      shipitRelaunchMs === null &&
+      (swapExitWaitMs !== null || swapPostVerifyMs !== null || winRenameWaitMs !== null);
+
+    const pushSelfSwapSegments = (budgetMs: number, tailTo: string): boolean => {
+      const pieces: Array<{ id: string; from: string; to: string; ms: number; note: string }> = [];
+      let prev = relaunchStart;
+      if (swapExitWaitMs !== null) {
+        pieces.push({ id: "swap_exit_wait", from: prev, to: "swap_exit_done", ms: swapExitWaitMs, note: "Waiting for old app processes to exit" });
+        prev = "swap_exit_done";
+      }
+      if (winRenameWaitMs !== null) {
+        pieces.push({ id: "swap_rename_wait", from: prev, to: "swap_done", ms: winRenameWaitMs, note: "Windows folder rename swap" });
+        prev = "swap_done";
+      } else if (swapMs !== null) {
+        pieces.push({ id: "old_exit_to_swap", from: prev, to: "swap_done", ms: swapMs, note: "Atomic app folder swap" });
+        prev = "swap_done";
+      }
+      if (swapPostVerifyMs !== null) {
+        pieces.push({ id: "swap_post_verify", from: prev, to: "swap_verified", ms: swapPostVerifyMs, note: "Post-swap bundle code-signature verification" });
+        prev = "swap_verified";
+      }
+      const sum = pieces.reduce((acc, p) => acc + p.ms, 0);
+      if (pieces.length === 0 || sum > budgetMs) return false;
+      for (const p of pieces) pushStage(p.id, p.from, p.to, p.ms, true, p.note);
+      const tailMs = round1(budgetMs - sum);
+      const tailId = tailTo === "process_created" ? "swap_to_process_created" : "swap_to_main_js";
+      pushStage(
+        tailId,
+        prev,
+        tailTo,
+        tailMs,
+        false,
+        tailTo === "process_created"
+          ? "OS launch / codesign / Defender before new process creation"
+          : "OS launch + Electron init before main_js_entry (startup.summary not logged)",
+      );
+      if (tailMs > UNATTRIBUTED_GAP_ALERT_MS) {
+        blindSpots.push(`${tailId} is ${tailMs} ms without OS-level attribution`);
+      }
+      return true;
+    };
 
     if (preMainJsMs !== null && preMainJsMs <= preJsTotal) {
       const beforeProc = round1(preJsTotal - preMainJsMs);
       oldExitToProcessCreatedMs = beforeProc;
-      if (swapMs !== null && swapMs <= beforeProc) {
-        pushStage("old_exit_to_swap", zeroAnchor === "click" && clickToOldExitMs === null ? "click" : "old_exit", "swap_done", swapMs, true);
-        const swapToProc = round1(beforeProc - swapMs);
-        pushStage("swap_to_process_created", "swap_done", "process_created", swapToProc, false, "OS launch / codesign / XProtect before process creation");
-        if (swapToProc > UNATTRIBUTED_GAP_ALERT_MS) {
-          blindSpots.push(`swap_to_process_created is ${swapToProc} ms without OS-level attribution — capture --capture-os-log or xctrace System Trace`);
-        }
+      if (hasSelfSwapBreakdown && pushSelfSwapSegments(beforeProc, "process_created")) {
+        // attributed via Mac/Windows self-swap breakdown
+      } else if (swapMs !== null && swapMs <= beforeProc) {
+        pushShipItSegments(
+          beforeProc,
+          "relaunch_to_process_created",
+          "process_created",
+          "LaunchServices / runningboard / Gatekeeper / XProtect before process creation",
+          "relaunch_to_process_created is {ms} ms without OS-level attribution — capture --os-log with ShipIt/launchservicesd/runningboardd",
+        );
       } else {
         pushStage(
           "old_exit_to_process_created",
-          zeroAnchor === "click" && clickToOldExitMs === null ? "click" : "old_exit",
+          relaunchStart,
           "process_created",
           beforeProc,
           false,
@@ -283,10 +422,20 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
         }
       }
       pushStage("process_created_to_main_js", "process_created", "main_js_entry", preMainJsMs, true, "dyld + Electron native init + V8 snapshot");
+    } else if (hasSelfSwapBreakdown && pushSelfSwapSegments(preJsTotal, "main_js_entry")) {
+      // attributed via Mac/Windows self-swap breakdown without preMainJsMs
+    } else if (swapMs !== null && swapMs <= preJsTotal) {
+      pushShipItSegments(
+        preJsTotal,
+        "relaunch_to_main_js",
+        "main_js_entry",
+        "LaunchServices + dyld / Electron init to main_js_entry (startup.summary not flushed)",
+        "relaunch_to_main_js is {ms} ms (includes Electron native init because startup.summary did not flush)",
+      );
     } else {
       pushStage(
         "old_exit_to_main_js",
-        zeroAnchor === "click" && clickToOldExitMs === null ? "click" : "old_exit",
+        relaunchStart,
         "main_js_entry",
         preJsTotal,
         false,
@@ -312,19 +461,20 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
       pushStage("open_to_process_created", "open", "process_created", openToProcessCreatedMs, true, "LaunchServices / codesign / XProtect before process creation");
       if (preMainJsMs !== null) {
         pushStage("process_created_to_main_js", "process_created", "main_js_entry", preMainJsMs, true, "dyld + Electron native init + V8 snapshot");
+        // External `launchReadyMs` comes from polling `desktop.log` on disk (25-100 ms lag on
+        // Windows with Defender + 15.6 ms timer ticks), so a positive excess over the exact
+        // OS/Electron wall anchors is harness polling lag — never inject it into startup stages.
+        // Only flag a negative discrepancy (system clock moved backwards between open and ready).
+        if (totalPreJs !== null) {
+          const accountedPreJs = openToProcessCreatedMs + preMainJsMs;
+          const clockDrift = round1(totalPreJs - accountedPreJs);
+          if (clockDrift < -UNATTRIBUTED_GAP_ALERT_MS) {
+            blindSpots.push(`pre-main-js anchors exceed launch_ready_ms - app-ready by ${Math.abs(clockDrift)} ms (clock skew)`);
+          }
+        }
       } else if (totalPreJs !== null) {
         const rem = Math.max(0, totalPreJs - openToProcessCreatedMs);
         pushStage("process_created_to_main_js", "process_created", "main_js_entry", rem, true, "derived from launch_ready_ms - app-ready");
-      }
-      if (totalPreJs !== null) {
-        const accountedPreJs = openToProcessCreatedMs + (preMainJsMs ?? Math.max(0, totalPreJs - openToProcessCreatedMs));
-        const clockDrift = round1(totalPreJs - accountedPreJs);
-        if (Math.abs(clockDrift) > UNATTRIBUTED_GAP_ALERT_MS) {
-          if (clockDrift > 0) {
-            pushStage("pre_main_js_clock_gap", "process_created_to_main_js", "main_js_entry", clockDrift, false, "discrepancy between open->ready and wall anchors");
-          }
-          blindSpots.push(`pre-main-js anchors differ from launch_ready_ms - app-ready by ${clockDrift} ms`);
-        }
       }
     } else if (totalPreJs !== null) {
       if (preMainJsMs !== null && preMainJsMs <= totalPreJs) {
@@ -392,6 +542,15 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
   const windowVisibleMs = marks["window-visible"] ?? null;
   const didFinishLoadMs = marks["did-finish-load"] ?? null;
   const workspaceReadyMs = marks["workspace-ready"] ?? null;
+  const contentMs = marks["content"] ?? null;
+
+  const endAt = (toLabel: string): number | null => {
+    const found = stages.find((s) => s.to === toLabel);
+    return found ? found.endMs : null;
+  };
+  const winEnd = endAt("window-visible");
+  const wsEnd = endAt("workspace-ready");
+  const contentEnd = endAt("content");
 
   return {
     zeroAnchor,
@@ -410,6 +569,17 @@ export function buildDesktopStartupWaterfall(input: DesktopWaterfallInput): Desk
       windowVisibleToDidFinishLoadMs:
         windowVisibleMs !== null && didFinishLoadMs !== null && didFinishLoadMs >= windowVisibleMs ? round1(didFinishLoadMs - windowVisibleMs) : null,
       mainJsToWorkspaceReadyMs: workspaceReadyMs,
+    },
+    milestones: {
+      processCreatedToWindowVisibleMs: preMainJsMs !== null && windowVisibleMs !== null ? round1(preMainJsMs + windowVisibleMs) : null,
+      processCreatedToWorkspaceReadyMs: preMainJsMs !== null && workspaceReadyMs !== null ? round1(preMainJsMs + workspaceReadyMs) : null,
+      processCreatedToContentMs: preMainJsMs !== null && contentMs !== null ? round1(preMainJsMs + contentMs) : null,
+      openToWindowVisibleMs: zeroAnchor === "open" ? winEnd : null,
+      openToWorkspaceReadyMs: zeroAnchor === "open" ? wsEnd : null,
+      openToContentMs: zeroAnchor === "open" ? contentEnd : null,
+      clickToWindowVisibleMs: zeroAnchor === "click" ? winEnd : null,
+      clickToWorkspaceReadyMs: zeroAnchor === "click" ? wsEnd : null,
+      clickToContentMs: zeroAnchor === "click" ? contentEnd : null,
     },
     stages,
     largestStage: largest ? { id: largest.id, durationMs: largest.durationMs, pctOfTotal: largest.pctOfTotal, attributed: largest.attributed } : null,
@@ -476,6 +646,12 @@ export interface StartupThreadAnalysis {
   lastEventMs: number;
   spanMs: number;
   sliceCount: number;
+  /** Longest top-level task on this thread (ms), matching W3C main-thread blocking duration. */
+  maxTaskMs: number;
+  /** Number of top-level tasks >= 50 ms on this thread. */
+  longTaskCount: number;
+  /** Total blocking time (sum of max(0, taskMs - 50)) across top-level tasks >= 50 ms. */
+  totalBlockingTimeMs: number;
   breakdown: StartupCategoryBreakdown;
   topSelf: TraceSliceHotspot[];
   topWall: TraceSliceHotspot[];
@@ -720,6 +896,9 @@ function analyzeThreadSpans(
     detail?: string;
   }
   const bySliceKey = new Map<string, SliceAgg>();
+  let maxTopLevelTaskUs = 0;
+  let longTaskCount = 0;
+  let totalBlockingTimeUs = 0;
 
   const finishFrame = (frame: StackFrame): void => {
     const wallUs = Math.max(0, frame.span.endUs - frame.span.startUs);
@@ -756,6 +935,12 @@ function analyzeThreadSpans(
       if (e > parent.childCoveredUntilUs) {
         parent.childBusyUs += e - Math.max(s, parent.childCoveredUntilUs);
         parent.childCoveredUntilUs = e;
+      }
+    } else {
+      if (wallUs > maxTopLevelTaskUs) maxTopLevelTaskUs = wallUs;
+      if (wallUs >= 50_000) {
+        longTaskCount += 1;
+        totalBlockingTimeUs += wallUs - 50_000;
       }
     }
   };
@@ -795,6 +980,9 @@ function analyzeThreadSpans(
     lastEventMs: round1((lastUs - traceOriginUs) / 1000),
     spanMs: round1((lastUs - firstUs) / 1000),
     sliceCount: sorted.length,
+    maxTaskMs: round1(maxTopLevelTaskUs / 1000),
+    longTaskCount,
+    totalBlockingTimeMs: round1(totalBlockingTimeUs / 1000),
     breakdown: {
       v8CompileMs: round1(catUs.v8Compile / 1000),
       v8ExecuteMs: round1(catUs.v8Execute / 1000),
@@ -1063,7 +1251,7 @@ const COMPACT_LOG_RE =
   /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3,6}(?:[+-]\d{2}:?\d{2}|Z)?)\s+([A-Za-z?]{1,3})\s+([^\s\[:]+)\[\d+:[0-9a-fA-Fx]+\]\s*(?:\[([^\]]+)\])?\s*(.*)$/;
 
 const SUSPICIOUS_RE =
-  /\b(?:quarantine|notariz\w*|gatekeeper|xprotect|scan(?:ning|ned)?|cdhash|codesign\w*|signature|trust|revocation|ocsp|launchservices|dyld|sandbox|deny|denied|timeout|blocked|verify|verification|assessment|evaluate|evaluating|ticket)\b/i;
+  /\b(?:quarantine|notariz\w*|gatekeeper|xprotect|scan(?:ning|ned)?|cdhash|codesign\w*|signature|trust|revocation|ocsp|launchservices|runningboard|dyld|sandbox|deny|denied|timeout|blocked|verify|verification|assessment|evaluate|evaluating|ticket|shipit|squirrel|relaunch\w*|install(?:ation|ing)?|moved bundle|replacing bundle)\b/i;
 
 function parseLogTimestampMs(raw: string): number | null {
   const trimmed = raw.trim();
@@ -1250,5 +1438,233 @@ export function parseMacOsLaunchLog(content: string, options: { openWallMs?: num
     windowSpanMs,
     daemons,
     topSuspects,
+  };
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 4. Squirrel.Mac ShipIt stderr/stdout log parser (`ShipIt_stderr.log`)
+// ────────────────────────────────────────────────────────────────────────────
+
+export interface ShipItRun {
+  pid: number | null;
+  /** Child ShipIt PID spawned on macOS 11+ to launch the newly swapped bundle, when observed. */
+  launchPid: number | null;
+  firstAt: string;
+  lastAt: string;
+  detectedAt: string | null;
+  beginInstallAt: string | null;
+  movedBundleAt: string | null;
+  installCompletedAt: string | null;
+  /** Timestamp when the second ShipIt logged `Detected this as a launch request`. */
+  launchRequestAt: string | null;
+  appLaunchedAt: string | null;
+  quittingAt: string | null;
+  /** Informational pre-click wait from `Detected this as an install request` to `Beginning installation` (excluded from `totalMs`). */
+  detectToInstallMs: number | null;
+  /** Time from `Beginning installation` to `Installation completed successfully` (bundle verify + swap). */
+  installMs: number | null;
+  /** Time from `Installation completed successfully` to second ShipIt's `Detected this as a launch request` (macOS Gatekeeper scan on newly swapped app). */
+  waitForLaunchShipItMs: number | null;
+  /** Time inside second ShipIt from `Detected this as a launch request` to `Successfully launched application`. */
+  launchMs: number | null;
+  /** Total time from `Installation completed successfully` to `Successfully launched application` / `Application launched at` (`waitForLaunchShipItMs + launchMs` on 2-process ShipIt). */
+  relaunchMs: number | null;
+  /** Active ShipIt execution duration from `Beginning installation` (when present, else first line) to quit/launch — excludes pre-click `detectToInstallMs` idle wait. */
+  totalMs: number;
+  succeeded: boolean;
+  eventCount: number;
+  errorCount: number;
+  errors: string[];
+}
+
+export interface ShipItLogAnalysis {
+  totalLines: number;
+  parsedEvents: number;
+  runs: ShipItRun[];
+  succeededRuns: number;
+  failedRuns: number;
+}
+
+// Standard macOS NSLog line from ShipIt (`YYYY-MM-DD HH:MM:SS.SSS ShipIt[pid:tid] ...`)
+// Also tolerates `log show --style compact` lines for ShipIt.
+const SHIPIT_NSLOG_RE =
+  /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3,6}(?:[+-]\d{2}:?\d{2}|Z)?)\s+(?:[A-Za-z?]{1,3}\s+)?ShipIt\[(\d+):[0-9a-fA-Fx]+\]\s*(?:\[[^\]]+\]\s*)?(.*)$/;
+
+const SHIPIT_NEW_PID_RE = /New ShipIt pid:\s*(\d+)/i;
+
+const SHIPIT_ERROR_RE = /\b(?:error|failed|abort(?:ed|ing)?|permission denied|not permitted|signature|still running|could not|unable to|exception)\b/i;
+
+const SHIPIT_RUN_GAP_MS = 30_000;
+
+/**
+ * Parse Squirrel.Mac `ShipIt_stderr.log` / `ShipIt_stdout.log` into per-update cycles.
+ * Keeps parent installer ShipIt and its spawned child launch ShipIt (`New ShipIt pid: <pid>`,
+ * `Detected this as a launch request` -> `Successfully launched application`) in a single
+ * cycle, and excludes pre-click prestaged wait (`detectToInstallMs`) from `totalMs`.
+ * All returned durations are relative differences between ShipIt's own timestamps, so
+ * macOS NSLog local time vs UTC analysis host never distorts measured durations.
+ */
+export function parseShipItLog(content: string): ShipItLogAnalysis {
+  const lines = content.split("\n");
+  interface RawShipItEvent {
+    tsMs: number;
+    tsRaw: string;
+    pid: number;
+    msg: string;
+  }
+  const events: RawShipItEvent[] = [];
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = SHIPIT_NSLOG_RE.exec(line);
+    if (!m) continue;
+    const tsRaw = m[1]!;
+    const tsMs = parseLogTimestampMs(tsRaw);
+    if (tsMs === null) continue;
+    events.push({
+      tsMs,
+      tsRaw,
+      pid: Number(m[2]!),
+      msg: m[3] ?? "",
+    });
+  }
+
+  if (events.length === 0) {
+    return { totalLines: lines.length, parsedEvents: 0, runs: [], succeededRuns: 0, failedRuns: 0 };
+  }
+
+  // Group events into per-update cycles, tracking the spawned child launch ShipIt PID
+  // (`New ShipIt pid: <pid>`) and keeping prestaged wait (`Detected this as an install
+  // request` -> `Beginning installation` on the same PID) attached even across >30 s idle.
+  interface RawShipItGroup {
+    parentPid: number;
+    childPid: number | null;
+    events: RawShipItEvent[];
+  }
+  const grouped: RawShipItGroup[] = [];
+
+  for (const ev of events) {
+    const cur = grouped.at(-1);
+    const isInstallRequest = /Detected this as an install request/i.test(ev.msg);
+    const isLaunchRequest = /Detected this as a launch request/i.test(ev.msg);
+    const isBeginInstall = /Beginning installation/i.test(ev.msg);
+
+    if (!cur) {
+      grouped.push({ parentPid: ev.pid, childPid: null, events: [ev] });
+      const newPidMatch = SHIPIT_NEW_PID_RE.exec(ev.msg);
+      if (newPidMatch) grouped.at(-1)!.childPid = Number(newPidMatch[1]!);
+      continue;
+    }
+
+    const lastEv = cur.events.at(-1)!;
+    const gapMs = ev.tsMs - lastEv.tsMs;
+    const curHasBeginInstall = cur.events.some((e) => /Beginning installation/i.test(e.msg));
+    const curHasCompleted = cur.events.some((e) => /Installation completed successfully/i.test(e.msg));
+    const curHasInstallLifecycle = curHasBeginInstall || curHasCompleted || cur.events.some((e) => /ShipIt (?:quitting|exiting)/i.test(e.msg));
+    const curExpectingLaunchChild = cur.childPid !== null || cur.events.some((e) => /Launching new ShipIt|Installation completed successfully/i.test(e.msg));
+
+    // Attach child launch ShipIt when PID matches recorded `New ShipIt pid`, or when a launch
+    // request arrives immediately after the parent finished installing / launching new ShipIt.
+    const isChildEvent =
+      (cur.childPid !== null && ev.pid === cur.childPid && gapMs <= SHIPIT_RUN_GAP_MS) ||
+      (isLaunchRequest && cur.childPid === null && curExpectingLaunchChild && ev.pid !== cur.parentPid && gapMs >= 0 && gapMs <= SHIPIT_RUN_GAP_MS);
+
+    if (isChildEvent) {
+      if (cur.childPid === null) cur.childPid = ev.pid;
+      cur.events.push(ev);
+      continue;
+    }
+
+    // Same parent PID waiting between prestaged `Detected this as an install request` and user click `Beginning installation`:
+    // never split on idle gap because the user can wait minutes before clicking "Restart to update".
+    const isSamePidClickAfterPrestage =
+      ev.pid === cur.parentPid && !curHasBeginInstall && !curHasCompleted && isBeginInstall;
+
+    const shouldSplit =
+      !isSamePidClickAfterPrestage &&
+      (ev.pid !== cur.parentPid ||
+        gapMs > SHIPIT_RUN_GAP_MS ||
+        (isInstallRequest && curHasInstallLifecycle) ||
+        (isBeginInstall && curHasCompleted));
+
+    if (shouldSplit) {
+      grouped.push({ parentPid: ev.pid, childPid: null, events: [ev] });
+    } else {
+      cur.events.push(ev);
+    }
+
+    const target = grouped.at(-1)!;
+    const newPidMatch = SHIPIT_NEW_PID_RE.exec(ev.msg);
+    if (newPidMatch && target.childPid === null) {
+      target.childPid = Number(newPidMatch[1]!);
+    }
+  }
+
+  const runs: ShipItRun[] = grouped.map((group) => {
+    const first = group.events[0]!;
+    const last = group.events.at(-1)!;
+    let detected: RawShipItEvent | null = null;
+    let beginInstall: RawShipItEvent | null = null;
+    let movedBundle: RawShipItEvent | null = null;
+    let installCompleted: RawShipItEvent | null = null;
+    let launchRequest: RawShipItEvent | null = null;
+    let appLaunched: RawShipItEvent | null = null;
+    let quitting: RawShipItEvent | null = null;
+    const errors: string[] = [];
+
+    for (const ev of group.events) {
+      if (!detected && /Detected this as an (?:install|relaunch) request/i.test(ev.msg)) detected = ev;
+      if (!beginInstall && /Beginning installation/i.test(ev.msg)) beginInstall = ev;
+      if (!movedBundle && /Moved bundle(?: contents)? from|Moving bundle from|Replacing bundle|Copying bundle/i.test(ev.msg)) movedBundle = ev;
+      if (!installCompleted && /Installation completed successfully/i.test(ev.msg)) installCompleted = ev;
+      if (!launchRequest && /Detected this as a launch request/i.test(ev.msg)) launchRequest = ev;
+      if (!appLaunched && /Successfully launched application at|Application launched at|Launched application/i.test(ev.msg)) appLaunched = ev;
+      if (/ShipIt (?:quitting|exiting)/i.test(ev.msg)) quitting = ev;
+      if (SHIPIT_ERROR_RE.test(ev.msg)) {
+        errors.push(ev.msg.length > 200 ? `${ev.msg.slice(0, 197)}...` : ev.msg);
+      }
+    }
+
+    const diffMs = (a: RawShipItEvent | null, b: RawShipItEvent | null): number | null =>
+      a && b && b.tsMs >= a.tsMs ? round1(b.tsMs - a.tsMs) : null;
+
+    // Active update execution time starts at `Beginning installation` when present so pre-click
+    // prestaged wait (`detectToInstallMs`) never pollutes `totalMs`.
+    const activeStart = beginInstall ?? first;
+    const activeEnd = quitting ?? appLaunched ?? last;
+
+    return {
+      pid: group.parentPid,
+      launchPid: group.childPid,
+      firstAt: first.tsRaw,
+      lastAt: last.tsRaw,
+      detectedAt: detected?.tsRaw ?? null,
+      beginInstallAt: beginInstall?.tsRaw ?? null,
+      movedBundleAt: movedBundle?.tsRaw ?? null,
+      installCompletedAt: installCompleted?.tsRaw ?? null,
+      launchRequestAt: launchRequest?.tsRaw ?? null,
+      appLaunchedAt: appLaunched?.tsRaw ?? null,
+      quittingAt: quitting?.tsRaw ?? null,
+      detectToInstallMs: diffMs(detected, beginInstall),
+      installMs: diffMs(beginInstall, installCompleted),
+      waitForLaunchShipItMs: diffMs(installCompleted, launchRequest),
+      launchMs: diffMs(launchRequest, appLaunched),
+      relaunchMs: diffMs(installCompleted, appLaunched),
+      totalMs: round1(Math.max(0, activeEnd.tsMs - activeStart.tsMs)),
+      succeeded: installCompleted !== null,
+      eventCount: group.events.length,
+      errorCount: errors.length,
+      errors: errors.slice(0, 5),
+    };
+  });
+
+  const succeededRuns = runs.filter((r) => r.succeeded).length;
+  return {
+    totalLines: lines.length,
+    parsedEvents: events.length,
+    runs,
+    succeededRuns,
+    failedRuns: runs.length - succeededRuns,
   };
 }

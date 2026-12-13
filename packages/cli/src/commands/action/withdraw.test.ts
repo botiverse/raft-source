@@ -201,6 +201,25 @@ test("raft action withdraw: closed by the person first — says who closed it an
   assert.deepEqual(payload.details, { metadata });
 });
 
+test("raft action withdraw: a plain card closed by a person first — a no naming who closed it, CARD_CLOSED with the card, exit 1", async () => {
+  const metadata = { kind: "action-card", state: "closed", closedAt: "2026-10-30T09:12:00.000Z", closedBy: { userId: TENNY.userId, handle: "tenny" }, action: { type: "channel:create", name: "launch-room", visibility: "public" } };
+  const closed = refused(409, "CARD_CLOSED", "A person closed this card before it could be withdrawn: that is a no, and nothing ran",
+    "Treat it as a no for this request: nothing ran. Don't prepare the same card again unless they ask for it.", { metadata });
+  const run = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [closed]);
+  assert.equal(run.exitCode, 1);
+  assert.equal(run.stderr, [
+    "Error: The action card (message 1a2b3c4d) was closed by @tenny before it could be withdrawn: that is a no, and nothing ran or was withdrawn.",
+    "Code: CARD_CLOSED",
+    "Retryable: no",
+    "Next action: Treat it as a no for this request: nothing ran. Don't prepare the same card again unless they ask for it.",
+    "",
+  ].join("\n"));
+  const json = await runPinned(["action", "withdraw", "--message", "1a2b3c4d", "--json"], [closed]);
+  const payload = JSON.parse(json.stderr);
+  assert.equal(payload.error.code, "CARD_CLOSED");
+  assert.deepEqual(payload.details, { metadata });
+});
+
 test("raft action withdraw: expired — says it expired unanswered, WITHDRAW_FAILED, exit 1", async () => {
   const run = await runPinned(["action", "withdraw", "--message", "1a2b3c4d"], [refused(409, "QUESTION_EXPIRED", "This question already expired unanswered")]);
   assert.equal(run.exitCode, 1);
@@ -222,7 +241,7 @@ test("raft action withdraw: another agent's card, no such card, a prefix of two 
     "Code: WITHDRAW_FAILED",
     "Retryable: no",
     // The Server sends no step here: the CLI's own.
-    "Next action: Check the message id: you can withdraw only a question or request card you posted, by the id raft action prepare printed for it.",
+    "Next action: Check the message id: you can withdraw only a card you posted yourself, by the id raft action prepare printed for it.",
     "",
   ].join("\n"));
 

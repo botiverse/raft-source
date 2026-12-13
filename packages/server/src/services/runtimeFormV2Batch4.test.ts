@@ -63,22 +63,76 @@ import { RUNTIME_FORM_V2_REASON_RETRYABLE } from "./runtimeFormV2SourceStatus";
 
 // Frozen from the retired web legacy form (task #8, PR #11812): the runtimes whose
 // model field accepted a typed custom name. The v2 forms must keep matching it.
-const LEGACY_CUSTOM_MODEL_NAME_RUNTIMES = new Set(["builtin", "claude", "codex", "cursor", "copilot", "pi"]);
+const LEGACY_CUSTOM_MODEL_NAME_RUNTIMES = new Set(["builtin", "claude", "codex", "cursor", "copilot", "pi", "pi-sdk"]);
 const supportsRuntimeCustomModelName = (runtime: string) => LEGACY_CUSTOM_MODEL_NAME_RUNTIMES.has(runtime);
-// The retired legacy form offered Pi's provider picker for Pi only; its model
-// lists and defaults came straight from the shared Pi catalog.
-const supportsRuntimePiProvider = (runtime: string) => runtime === "pi";
+// After Phase 3 (#proj-runtime:#124), inline pi-builtin provider selection lives on `pi-sdk` only;
+// external `pi` CLI uses the Computer's own pi auth.json.
+const supportsRuntimePiProvider = (runtime: string) => runtime === "pi-sdk";
 const piBuiltinProviderModels = (providerId: string) => PI_BUILTIN_PROVIDER_MODELS[providerId] ?? null;
 const piBuiltinProviderDefaultModel = (providerId: string) =>
   PI_BUILTIN_PROVIDER_DEFAULT_MODELS[providerId as keyof typeof PI_BUILTIN_PROVIDER_DEFAULT_MODELS] ?? null;
 
 const wire = (value: unknown) => JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
-const piForm = () => parseRuntimeFormV2(wire(buildRuntimeFormV2("pi")))!;
+const piSdkForm = () => parseRuntimeFormV2(wire(buildRuntimeFormV2("pi-sdk")))!;
+const piCliForm = () => parseRuntimeFormV2(wire(buildRuntimeFormV2("pi")))!;
 
-// ── The form: fields and capabilities follow the legacy Pi branch ──
+// ── External pi CLI form: model + reasoningEffort + envVars only (no inline pi-builtin provider) ──
 
-test("pi form: fields by kind, in order, each model/effort pair shown for its provider", () => {
-  const parsed = piForm();
+test("pi (external CLI) form hides inline pi-builtin provider/apiKey and emits default provider", async () => {
+  const parsed = piCliForm();
+  assert.ok(parsed);
+  assert.deepEqual(parsed.fields.map((field) => [field.key, field.kind, field.required, field.advanced]), [
+    ["model", "select", true, false],
+    ["reasoningEffort", "derived_select", false, false],
+    ["envVars", "string_map", false, true],
+  ]);
+  assert.deepEqual(parsed.blockingFieldKeys, []);
+  assert.deepEqual(runtimeFormV2Entry("pi")!.validateProjection(), []);
+  assert.equal(runtimeFormV1Entry("pi"), null);
+  assert.deepEqual((buildRuntimeFormV2("pi").capabilities as { writeOnlyPointers: string[] }).writeOnlyPointers, []);
+  assert.deepEqual(buildRuntimeFormV2("pi").requiredClientCapabilities, ["select.custom_value"]);
+  // Rejects inline pi-builtin provider choices if a stale/crafted caller sends one.
+  for (const badProvider of ["deepseek", "pi-builtin", "openai-compatible"]) {
+    const res = buildRuntimeConfigFromFormValues("pi", { provider: badProvider, model: "default" });
+    assert.equal(res.ok, false, badProvider);
+    if (!res.ok) assert.deepEqual(res.issue, { code: "select_valid_provider", pointer: "/formValues/provider" });
+  }
+  // No provider / providerModel option sources on external pi CLI.
+  const noProv = await runtimeFormV2Entry("pi")!.resolveOptionSource(sourceContext(neverProbe, "confirmed_local", "provider").context);
+  assert.deepEqual(noProv, { kind: "source", source: null });
+  // Submits default provider and round-trips values cleanly.
+  const built = buildRuntimeConfigFromFormValues("pi", { model: "my-org/pi-custom", reasoningEffort: "high", envVars: { K: "v" } });
+  assert.ok(built.ok);
+  assert.deepEqual(built.runtimeConfig, {
+    version: 1,
+    runtime: "pi",
+    provider: { kind: "default" },
+    model: { kind: "custom", name: "my-org/pi-custom" },
+    mode: { kind: "default" },
+    reasoningEffort: "high",
+    envVars: { K: "v" },
+  });
+  assert.deepEqual(
+    runtimeFormValuesFromRuntimeConfig(built.runtimeConfig as unknown as RuntimeConfig),
+    { model: "my-org/pi-custom", reasoningEffort: "high", envVars: { K: "v" } },
+  );
+  // Legacy v1 agent reads still redact pi-builtin apiKey if present.
+  const legacyRedacted = redactWriteOnlyRuntimeConfig({
+    version: 1,
+    runtime: "pi",
+    provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-legacy-secret" },
+    model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+    mode: { kind: "default" },
+    reasoningEffort: null,
+    envVars: null,
+  } as unknown as RuntimeConfig) as { provider: { apiKey: string } };
+  assert.equal(legacyRedacted.provider.apiKey, "");
+});
+
+// ── The pi-sdk form: fields and capabilities follow the legacy Pi branch ──
+
+test("pi-sdk form: fields by kind, in order, each model/effort pair shown for its provider", () => {
+  const parsed = piSdkForm();
   assert.ok(parsed);
   assert.deepEqual(parsed.fields.map((field) => [field.key, field.kind, field.required, field.advanced]), [
     ["provider", "select", true, false],
@@ -90,9 +144,9 @@ test("pi form: fields by kind, in order, each model/effort pair shown for its pr
     ["envVars", "string_map", false, true],
   ]);
   assert.deepEqual(parsed.blockingFieldKeys, []);
-  assert.deepEqual(runtimeFormV2Entry("pi")!.validateProjection(), []);
+  assert.deepEqual(runtimeFormV2Entry("pi-sdk")!.validateProjection(), []);
   // A v2-only form: the v1 routes and the admission row's v1 ref never see it.
-  assert.equal(runtimeFormV1Entry("pi"), null);
+  assert.equal(runtimeFormV1Entry("pi-sdk"), null);
   const builtIn = { key: "provider", in: [...PI_BUILTIN_PROVIDER_IDS] };
   const configured = { key: "provider", in: [PI_PROVIDER_CONFIGURED] };
   const visibility = Object.fromEntries(parsed.fields.map((field) => [field.key, field.visibleWhen]));
@@ -105,7 +159,7 @@ test("pi form: fields by kind, in order, each model/effort pair shown for its pr
     providerReasoningEffort: [builtIn],
     envVars: [],
   });
-  assert.deepEqual((buildRuntimeFormV2("pi").capabilities as { writeOnlyPointers: string[] }).writeOnlyPointers, ["/apiKey"]);
+  assert.deepEqual((buildRuntimeFormV2("pi-sdk").capabilities as { writeOnlyPointers: string[] }).writeOnlyPointers, ["/apiKey"]);
   const effort = parsed.fields.find((field) => field.key === "reasoningEffort")!;
   const providerEffort = parsed.fields.find((field) => field.key === "providerReasoningEffort")!;
   assert.deepEqual(effort.derivedFrom, { key: "model", attribute: "supportedReasoningEfforts", defaultAttribute: "defaultReasoningEffort" });
@@ -113,22 +167,22 @@ test("pi form: fields by kind, in order, each model/effort pair shown for its pr
   assert.equal(parsed.fields.find((field) => field.key === "providerModel")!.dependsOn, "provider");
 });
 
-test("pi declares exactly the capabilities its legacy form needs", () => {
-  const form = buildRuntimeFormV2("pi");
-  const parsed = piForm();
+test("pi-sdk declares exactly the capabilities its legacy form needs", () => {
+  const form = buildRuntimeFormV2("pi-sdk");
+  const parsed = piSdkForm();
   // Custom model (supportsRuntimeCustomModelName) → select.custom_value. Its
   // effort labels (choice.labels) and probed model list (option_source.status)
   // are always on and never listed.
-  assert.equal(supportsRuntimeCustomModelName("pi"), true);
-  assert.equal(REASONING_EFFORT_RUNTIMES.has("pi"), true);
+  assert.equal(supportsRuntimeCustomModelName("pi-sdk"), true);
+  assert.equal(REASONING_EFFORT_RUNTIMES.has("pi-sdk"), true);
   assert.deepEqual(form.requiredClientCapabilities, ["select.custom_value"]);
   // Nothing the legacy form lacks: no fast mode, API URL or command for Pi.
   const keys = parsed.fields.map((field) => field.key);
-  assert.equal(RUNTIME_FAST_MODE_RUNTIMES.has("pi"), false);
+  assert.equal(RUNTIME_FAST_MODE_RUNTIMES.has("pi-sdk"), false);
   assert.equal(keys.includes("fastMode"), false);
-  assert.equal(supportsRuntimeApiUrl("pi") || keys.includes("apiUrl"), false);
-  assert.equal(supportsRuntimeCommand("pi") || keys.includes("command"), false);
-  assert.equal(supportsRuntimePiProvider("pi") && keys.includes("provider") && keys.includes("apiKey"), true);
+  assert.equal(supportsRuntimeApiUrl("pi-sdk") || keys.includes("apiUrl"), false);
+  assert.equal(supportsRuntimeCommand("pi-sdk") || keys.includes("command"), false);
+  assert.equal(supportsRuntimePiProvider("pi-sdk") && keys.includes("provider") && keys.includes("apiKey"), true);
   // English effort labels on both effort fields.
   for (const key of ["reasoningEffort", "providerReasoningEffort"]) {
     assert.deepEqual(parsed.fields.find((field) => field.key === key)?.choices, reasoningEffortChoices(), key);
@@ -160,7 +214,7 @@ function sourceContext(detect: () => Promise<RuntimeModelSourceOutcome>, routing
 
 async function resolved(sourceId: string, detect: () => Promise<RuntimeModelSourceOutcome>, routing?: "confirmed_local" | "handled" | "not_routed") {
   const { context, calls } = sourceContext(detect, routing, sourceId);
-  const resolution = await runtimeFormV2Entry("pi")!.resolveOptionSource(context);
+  const resolution = await runtimeFormV2Entry("pi-sdk")!.resolveOptionSource(context);
   assert.equal(resolution.kind, "source");
   return { source: wire((resolution as { source: unknown }).source), calls };
 }
@@ -223,7 +277,7 @@ const LIVE: RuntimeModelInfo[] = [
 
 test("the Configured model source: the Pi probe's list when live, else the bundled list with the table's reason", async () => {
   const live = await resolved("model", async () => ({ kind: "live", value: { models: LIVE, default: LIVE[1]!.id } }));
-  assert.deepEqual(live.calls, ["route", "pi"]);
+  assert.deepEqual(live.calls, ["route", "pi-sdk"]);
   assert.equal(live.source.status, "live");
   assert.equal("reason" in live.source, false);
   assert.equal("retryable" in live.source, false);
@@ -247,7 +301,7 @@ test("the Configured model source: the Pi probe's list when live, else the bundl
     assert.deepEqual((source.options as Array<{ value: string }>).map((option) => option.value), RUNTIME_MODELS.pi!.map((model) => model.id), label);
     assert.equal(source.defaultValue, "default", label);
   }
-  const replayed = await runtimeFormV2Entry("pi")!.resolveOptionSource(sourceContext(neverProbe, "handled").context);
+  const replayed = await runtimeFormV2Entry("pi-sdk")!.resolveOptionSource(sourceContext(neverProbe, "handled").context);
   assert.deepEqual(replayed, { kind: "handled" });
   const unknown = await resolved("nope", neverProbe);
   assert.deepEqual(unknown.calls, []);
@@ -265,7 +319,7 @@ async function servedSources(detect: () => Promise<RuntimeModelSourceOutcome> = 
 }
 
 test("client state: switching to a built-in provider shows its key, list and default model; a typed Configured model hides the effort", async () => {
-  const form = piForm();
+  const form = piSdkForm();
   const sources = await servedSources();
   const field = (key: string) => form.fields.find((candidate) => candidate.key === key)!;
   let values = initialRuntimeFormV2Values(form, sources);
@@ -308,7 +362,7 @@ function legacy(input: {
   envVars?: Record<string, string> | null;
 }) {
   return buildRuntimeConfig({
-    runtime: "pi",
+    runtime: "pi-sdk",
     model: input.model,
     customModelMode: input.custom === true,
     customModelName: input.custom ? input.model : undefined,
@@ -320,7 +374,7 @@ function legacy(input: {
 }
 
 function submitted(values: Record<string, unknown>, options: Parameters<typeof buildRuntimeConfigFromFormValues>[2] = {}) {
-  const built = buildRuntimeConfigFromFormValues("pi", values, options);
+  const built = buildRuntimeConfigFromFormValues("pi-sdk", values, options);
   assert.ok(built.ok, JSON.stringify(built));
   return built.runtimeConfig;
 }
@@ -350,7 +404,7 @@ test("pi: v2 values assemble exactly the legacy runtimeConfig", () => {
 
 test("submit errors point at the field the user sees", () => {
   const issue = (values: Record<string, unknown>, options: Parameters<typeof buildRuntimeConfigFromFormValues>[2] = {}) => {
-    const built = buildRuntimeConfigFromFormValues("pi", values, options);
+    const built = buildRuntimeConfigFromFormValues("pi-sdk", values, options);
     return built.ok ? null : built.issue;
   };
   for (const provider of [undefined, "", "default", "pi-builtin", "openai-compatible", 1]) {
@@ -366,7 +420,7 @@ test("submit errors point at the field the user sees", () => {
     issue({ provider: "deepseek", apiKey: "k", providerModel: "deepseek/deepseek-v4-pro", providerReasoningEffort: "turbo" }),
     { code: "invalid_reasoning_effort", pointer: "/formValues/providerReasoningEffort" },
   );
-  assert.equal(formValuesPointerForRuntimeConfigPointer("pi", "/runtimeConfig/provider/apiKey"), "/formValues/apiKey");
+  assert.equal(formValuesPointerForRuntimeConfigPointer("pi-sdk", "/runtimeConfig/provider/apiKey"), "/formValues/apiKey");
 });
 
 // ── Edit, and the write-only API key ──
@@ -392,9 +446,9 @@ test("edit values round-trip the stored config; the API key is never part of the
     provider: "deepseek", providerModel: "deepseek/deepseek-v4-pro", providerReasoningEffort: "high", envVars: { KEEP: "1" },
   });
   assert.deepEqual(runtimeFormValuesFromRuntimeConfig(stored[1]!), { provider: "configured", model: "my-org/pi-custom", reasoningEffort: "low", envVars: {} });
-  // A stored Pi config without a provider (older agents) is Configured.
+  // A stored Pi (Legacy SDK) config without a provider (older agents) is Configured.
   assert.deepEqual(
-    runtimeFormValuesFromRuntimeConfig({ runtime: "pi", model: { kind: "preset", id: "default" } }),
+    runtimeFormValuesFromRuntimeConfig({ runtime: "pi-sdk", model: { kind: "preset", id: "default" } }),
     { provider: "configured", model: "default", reasoningEffort: "", envVars: {} },
   );
 });
@@ -409,7 +463,7 @@ test("edit with a blank API key keeps the stored key only while the provider is 
   assert.deepEqual(kept.model, { kind: "preset", id: "deepseek/deepseek-flash" });
 
   const issue = (options: Parameters<typeof buildRuntimeConfigFromFormValues>[2]) => {
-    const result = buildRuntimeConfigFromFormValues("pi", values, options);
+    const result = buildRuntimeConfigFromFormValues("pi-sdk", values, options);
     return result.ok ? null : result.issue;
   };
   const keyRequired = { code: "api_key_required", pointer: "/formValues/apiKey" };
@@ -429,7 +483,7 @@ test("v1 agent reads blank Pi's key (redactOnAgentRead: true), while legacy v1 b
   const stored = deepseek("sk-stored");
   const redacted = redactWriteOnlyRuntimeConfig(stored) as { provider: { apiKey: string } };
   assert.equal(redacted.provider.apiKey, "");
-  assert.deepEqual(runtimeFormV2Entry("pi")!.writeOnlySecrets?.map((secret) => [secret.path, secret.redactOnAgentRead]), [[["provider", "apiKey"], true]]);
+  assert.deepEqual(runtimeFormV2Entry("pi-sdk")!.writeOnlySecrets?.map((secret) => [secret.path, secret.redactOnAgentRead]), [[["provider", "apiKey"], true]]);
   // Legacy v1 client sending blank apiKey on the same provider preserves the stored key.
   const blankSameProvider = { ...stored, provider: { ...(stored as { provider: Record<string, unknown> }).provider, apiKey: "" } };
   const keptBlank = retainLegacyBlankWriteOnlySecrets(blankSameProvider, stored) as { provider: { apiKey: string } };
@@ -450,7 +504,7 @@ test("v1 agent reads blank Pi's key (redactOnAgentRead: true), while legacy v1 b
     }
   }
   // The secret applies only to a built-in provider.
-  const secret = runtimeFormV2Entry("pi")!.writeOnlySecrets![0]!;
+  const secret = runtimeFormV2Entry("pi-sdk")!.writeOnlySecrets![0]!;
   assert.equal(secret.appliesTo(stored as unknown as Record<string, unknown>), true);
   assert.equal(secret.appliesTo(configured as unknown as Record<string, unknown>), false);
 });

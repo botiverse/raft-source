@@ -13,6 +13,7 @@
 // not use up the retry.
 import {
   AGENT_MIGRATION_AGENT_RETRY_WINDOW_MS,
+  agentMigrationMovedTotals,
   agentMigrationWorkspaceSizeErrorCode,
   type AgentMigrationRetryRefusalCode,
   type AgentMigrationWorkspaceSizeErrorCode,
@@ -179,6 +180,7 @@ export function agentMigrationRetryComparison(
   previous: Pick<AgentMigrationRow, "transportErrorCode" | "transportErrorMessage"> | null,
 ): AgentMigrationRetryComparison {
   const measure = previous ? agentMigrationSizeFailureMeasure(previous) : null;
+  const packedTotals = retry.transferSummary ? agentMigrationMovedTotals(retry.transferSummary) : null;
   const progress = retry.sourceBuildProgress && "files" in retry.sourceBuildProgress && "bytes" in retry.sourceBuildProgress
     ? retry.sourceBuildProgress
     : null;
@@ -186,8 +188,8 @@ export function agentMigrationRetryComparison(
     previousFailure: measure
       ? { ...measure, bytesIsLowerBound: measure.code === "MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE" }
       : null,
-    packed: retry.transferSummary
-      ? { files: retry.transferSummary.includedFileCount, bytes: retry.transferSummary.includedBytes, final: true }
+    packed: packedTotals
+      ? { files: packedTotals.fileCount, bytes: packedTotals.bytes, final: true }
       : progress
         ? { files: progress.files, bytes: progress.bytes, final: false }
         : null,

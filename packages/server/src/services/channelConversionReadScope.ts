@@ -68,7 +68,7 @@ export function resolvedConversionReadChannelPredicate(
 }
 
 /**
- * Online move (channel_conversion_online_move_v1): while a conversion job is
+ * Online move: while a conversion job is
  * in one of ONLINE_MOVE_ROUTED_PHASES, the source channel stays an ordinary channel that
  * takes writes, but its new root messages are stored in the job's canonical
  * channel; its not yet moved messages stay in the source. This is the ONE

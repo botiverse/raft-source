@@ -65,6 +65,11 @@ const RUNTIME_BILLING_EXHAUSTED_PATTERNS: RegExp[] = [
 // plan, not a limit that waiting ends, so it is the same plan-access fact.
 const RUNTIME_PLAN_ACCESS_PATTERNS: RegExp[] = [
   /\busage not included in your plan\b/i,
+  // #proj-runtime:#152: model-specific usage-credits refusal (e.g. Claude
+  // "Fable 5.2 requires usage credits. Switch to another model, or manage usage
+  // credits at https://claude.ai/settings/usage"). Not a quota window that
+  // resets by waiting; other models on the same login still work.
+  /\brequires\s+(?:extra\s+)?usage\s+credits?\b/i,
   /\b(?:subscription|plan|tier)\b[^.\n]{0,80}\b(?:does not|doesn't|do not|don't|not)\b[^.\n]{0,40}\b(?:include|allow|support|grant)\b[^.\n]{0,40}\b(?:access|model)\b/i,
   /\b(?:model|access)\b[^.\n]{0,80}\b(?:not|isn't|is not)\b[^.\n]{0,20}\b(?:included|available|enabled|allowed)\b[^.\n]{0,40}\b(?:subscription|plan|tier)\b/i,
 ];
@@ -164,7 +169,7 @@ const PROVIDER_ERROR_CODE_CLASSES: Readonly<Record<string, string>> = {
 // trace class only (see `runtimeErrorTraceClassAttrs`).
 const TRACE_TEXT_CLASSES: ReadonlyArray<[RegExp, string]> = [
   [/\bprompt is too long\b|\bconversation too long\b|\b(?:auto-?compact(?:ion)?|compaction)\b[^.\n]{0,60}\bfail/i, "InputTooLargeError"],
-  [/\b(?:usage|weekly|daily|session|hourly|\d+-hour|opus|sonnet) limit\b|\bhit your\b[^.\n]{0,60}\blimit\b|\bquota (?:exceeded|limit)\b|\bbudget limit exceeded\b/i, "RateLimitError"],
+  [/\b(?:usage|weekly|daily|session|hourly|\d+-hour|opus|sonnet) limit\b|\bhit your\b[^.\n]{0,60}\blimit\b|\bquota (?:exceeded|limit|reached|exhausted)\b|\bbudget limit exceeded\b/i, "RateLimitError"],
   [/\bconnection error\b|\bsocket hang up\b|\bfetch failed\b|\bECONNABORTED\b/i, "ProviderConnectionError"],
 ];
 
@@ -207,10 +212,12 @@ export function runtimeErrorTraceClassAttrs(
     ? reportedStatus
     : typeof parsedStatus === "number" ? parsedStatus : undefined;
   const codeClass = providerErrorCodeClass(providerError);
-  const runtimeErrorClass = codeClass
-    ?? (textClass !== "RuntimeError" ? textClass : undefined)
-    ?? TRACE_TEXT_CLASSES.find(([pattern]) => pattern.test(message))?.[1]
-    ?? (httpStatus !== undefined ? runtimeErrorClassForHttpStatus(httpStatus, message) : "RuntimeError");
+  const runtimeErrorClass = isRuntimePlanAccessText(message)
+    ? "ModelConfigError"
+    : codeClass
+      ?? (textClass !== "RuntimeError" ? textClass : undefined)
+      ?? TRACE_TEXT_CLASSES.find(([pattern]) => pattern.test(message))?.[1]
+      ?? (httpStatus !== undefined ? runtimeErrorClassForHttpStatus(httpStatus, message) : "RuntimeError");
   return {
     runtime_error_class: runtimeErrorClass,
     turn_reason: classifyRuntimeErrorReason(runtimeErrorClass),
@@ -549,6 +556,9 @@ function immediateStartFailureNextStep(runtimeId: string, customClaudeProvider: 
   if (runtimeId === "dsh") {
     return "Check the API key configured for `dsh` on this machine, or run `dsh` locally to inspect the failure, then retry.";
   }
+  if (runtimeId === "bottega") {
+    return "Run `bottega models --json` on this machine to check which models bottega has a key for, then retry.";
+  }
   const binary = RUNTIMES.find((entry) => entry.id === runtimeId)?.binary?.trim() || "";
   if (binary) {
     return `Run \`${binary}\` on this machine to check login and usage limits, then retry.`;
@@ -598,6 +608,10 @@ export function formatRuntimeLoginRequiredMessage(runtimeId: string): string {
   // DeepSeek Harness has no login: it reads the API key configured in dsh itself or its environment, for whichever provider the agent's model uses.
   if (runtimeId === "dsh") {
     return "DeepSeek Harness's model provider rejected the request: its API key is missing or wrong. Check the key dsh uses on this machine: one saved in dsh's own settings comes first (dsh needs that credentials file readable by its owner only, mode 600), then the provider's key variable (DEEPSEEK_API_KEY for DeepSeek) in this agent's environment variables or the machine's environment. Then retry starting this agent.";
+  }
+  // Bottega has no login: it reads provider keys from its own home (.env, settings.json), the provider's key variables, or a Codex sign-in.
+  if (runtimeId === "bottega") {
+    return "Bottega's model provider rejected the request, or bottega has no key for it on this machine. Add the provider's key to bottega on that machine (its own settings, or the provider's key variable in this agent's environment variables or the machine's environment), then retry starting this agent.";
   }
   const runtimeLabel = runtimeDisplayName(runtimeId);
   return `${runtimeLabel} is not logged in on this machine. Please log in to ${runtimeLabel} locally, then retry starting this agent.`;
@@ -860,6 +874,12 @@ function classifyRuntimeError(message: string, httpStatus: number | null, rules:
   if (ANTIGRAVITY_NO_CAPACITY.test(message)) return "RateLimitError";
   if (/\brate.?limit|too many requests\b/i.test(message)) return "RateLimitError";
   if (/\bnot found\b/i.test(message)) return "NotFoundError";
+  // #triage:#744: Mistral SSE stream error / premature end fallback. Checked
+  // after more specific status/auth/billing/rate-limit/timeout/not-found rules
+  // so mid-stream upstream detail still resolves to its specific class when present.
+  if (/\binvalid mistral streaming event\b|\bmistral stream ended without a finish reason\b/i.test(message)) {
+    return "ProviderStreamError";
+  }
   return "RuntimeError";
 }
 

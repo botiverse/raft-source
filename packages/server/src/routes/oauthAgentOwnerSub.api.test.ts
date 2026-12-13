@@ -13,7 +13,7 @@ import { addMember, createServer, removeMember } from "../services/serverService
 
 // #proj-apps:#75: an Agent's ID token and userinfo carry `owner_sub`, the
 // `sub` its owner gets at login, from Raft's one owner rule (findAgentOwner):
-// a personal assistant's person, else the person who created it. Absent when
+// the person who created it (a legacy personal assistant row gets no identity). Absent when
 // an agent created it, or that person is retired or off the Agent's Server.
 // `sub` keeps its meaning (the Agent's id), and discovery lists the claim.
 const test = createApiTest({ skipAuthRateLimit: true });
@@ -100,9 +100,9 @@ test("an Agent's ID token and userinfo carry owner_sub only while it has an owne
   assert.equal(login.claims.owner_sub, creator.id);
   assert.equal((await userinfo(app, server, login.accessToken)).owner_sub, creator.id);
 
-  // A personal assistant: the person it assists, ahead of its creator.
+  // A legacy personal assistant row gets no identity at all (until P5): its login is refused.
   await getDb().update(agents).set({ assistantOwnerUserId: assisted.id }).where(eq(agents.id, made.id));
-  assert.equal((await agentLogin(app, client, server, made.id)).claims.owner_sub, assisted.id);
+  await assert.rejects(agentLogin(app, client, server, made.id), /invalid_grant/);
   await getDb().update(agents).set({ assistantOwnerUserId: null }).where(eq(agents.id, made.id));
 
   // Created by an agent: no owner, no claim.
@@ -121,4 +121,27 @@ test("an Agent's ID token and userinfo carry owner_sub only while it has an owne
   assert.equal((await agentLogin(app, client, server, made.id)).claims.owner_sub, creator.id);
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, creator.id));
   assert.equal("owner_sub" in (await agentLogin(app, client, server, made.id)).claims, false);
+});
+
+// Until P5 (#proj-assistant:#41 P5): an access token whose subject is a legacy
+// personal assistant row is no live identity, answered as an unknown token.
+test("an access token whose Agent is a legacy personal assistant is refused as an invalid token", async ({ app }) => {
+  const suffix = randomUUID().slice(0, 8);
+  const admin = await seedUser("owner-sub-pa-admin");
+  const assisted = await seedUser("owner-sub-pa-assisted");
+  const server = await createServer(`Owner Sub PA ${suffix}`, `owner-sub-pa-${suffix}`, admin.id);
+  await addMember(server.id, assisted.id, "member");
+  const client = await registerApp(server, admin, `pa-${suffix}`, server);
+  const made = await createAgent(server.id, `pa-made-${suffix}`, { runtime: "external", model: "external", creatorType: "user", creatorId: assisted.id });
+  const login = await agentLogin(app, client, server, made.id);
+  assert.equal((await userinfo(app, server, login.accessToken)).sub, made.id);
+
+  await getDb().update(agents).set({ assistantOwnerUserId: assisted.id }).where(eq(agents.id, made.id));
+  const call = async (token: string) => {
+    const res = await fetch(`${app.baseUrl}/oidc/${server.slug}/api/oauth/userinfo`, { headers: { Authorization: `Bearer ${token}` } });
+    return { status: res.status, body: await res.text() };
+  };
+  const refused = await call(login.accessToken);
+  assert.equal(refused.status, 401, refused.body);
+  assert.deepEqual(refused, await call(`slock_at_${randomUUID().replace(/-/g, "")}`), "as a token that names nothing");
 });

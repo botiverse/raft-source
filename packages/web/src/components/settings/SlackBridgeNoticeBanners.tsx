@@ -98,17 +98,18 @@ export function PairInvalidNote({ reason }: { reason: SlackBridgeProvisioningFai
 
 type StalledDelivery = NonNullable<NonNullable<SlackBridgeSetupSnapshot["rawHealth"]>["outboundDeliveries"]>[number];
 
-export function DeliveryRetryButton({ delivery, onRetry, disabled, channelName }: {
+export function DeliveryRetryButton({ delivery, onRetry, disabled, channelLabel }: {
   delivery: StalledDelivery;
   onRetry: (delivery: StalledDelivery) => void;
   disabled: boolean;
-  channelName: string;
+  /** The Raft channel as channelDisplayName labels it (`#name`), or the words for one this client can't name. */
+  channelLabel: string;
 }) {
   const { formatMessage } = useIntl();
   const retry = useCallback(() => onRetry(delivery), [delivery, onRetry]);
   return (
     <div className="min-w-0 max-w-full stack-y-2">
-      <div className="text-callout [overflow-wrap:anywhere]">{formatMessage({ id: "settings.slackBridge.retryChannel" }, { channel: channelName })}</div>
+      <div className="text-callout [overflow-wrap:anywhere]">{formatMessage({ id: "settings.slackBridge.retryChannel" }, { channel: channelLabel })}</div>
       <Button size="md" variant="outline" disabled={disabled || delivery.retryRequested} onClick={retry}>
         {formatMessage({ id: delivery.retryRequested ? "settings.slackBridge.retryDeliveryRequested" : "settings.slackBridge.retryDelivery" })}
       </Button>

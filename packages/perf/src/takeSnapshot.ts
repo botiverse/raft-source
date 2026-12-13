@@ -75,11 +75,23 @@ async function getOk(url: string, kind: RequestKind): Promise<Got> {
   return r;
 }
 
-export async function takeSnapshot(originArg: string): Promise<FirstScreenSnapshot> {
+export interface TakeSnapshotOptions {
+  /** Branch of `<script id="raft-boot-entries">` to measure (default: `"full"` when present). */
+  bootEntry?: string;
+}
+
+export async function takeSnapshot(originArg: string, options: TakeSnapshotOptions = {}): Promise<FirstScreenSnapshot> {
   const origin = new URL(originArg).origin;
   const htmlGot = await getOk(origin + "/", "document");
   const htmlBuf = htmlGot.body;
-  const { release, assets } = parseIndexHtml(htmlBuf.toString("utf8"), origin);
+  const { release, assets, bootEntries } = parseIndexHtml(htmlBuf.toString("utf8"), origin, options);
+  if (options.bootEntry !== undefined) {
+    if (!bootEntries) throw new Error(`${origin}/ has no <script id="raft-boot-entries"> (requested --boot-entry ${options.bootEntry})`);
+    if (!bootEntries[options.bootEntry]) {
+      throw new Error(`${origin}/ has no boot entry "${options.bootEntry}" in raft-boot-entries (available: ${Object.keys(bootEntries).join(", ") || "none"})`);
+    }
+  }
+  const selectedBootEntry = bootEntries ? (options.bootEntry ?? (bootEntries.full ? "full" : undefined)) : undefined;
   // A server-rendered page may start its module from preloads or inline code; only a page with no script or stylesheet at all is refused.
   if (!assets.length) throw new Error(`${origin}/ names no module script, modulepreload or stylesheet`);
   const found = new Map<string, { url: string; kind: FirstScreenFile["kind"]; via: FirstScreenFile["via"]; got?: Got }>();
@@ -120,6 +132,7 @@ export async function takeSnapshot(originArg: string): Promise<FirstScreenSnapsh
     origin,
     takenAt: new Date().toISOString(),
     release,
+    ...(selectedBootEntry ? { bootEntry: selectedBootEntry } : {}),
     html: { bytes: htmlBuf.length, brBytes: br(htmlBuf), cacheControl: htmlGot.cacheControl },
     files,
     skipped,

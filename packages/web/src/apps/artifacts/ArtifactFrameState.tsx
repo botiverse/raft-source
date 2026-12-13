@@ -1,10 +1,12 @@
 import type { HelperText } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { ArrowUpRight, Clock, Download, FileX, LogIn, RefreshCw, ShieldOff } from "lucide-react";
+import { ArrowUpRight, Clock, FileX, LogIn, RefreshCw, ShieldOff } from "lucide-react";
 import { Button, helperText } from "@botiverse/raft-ui";
 
 import EmptyState from "../../components/ui/EmptyState";
+import { ArtifactDownloadButton } from "./ArtifactDownloadButton";
+import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
 import type { ViewState } from "./ArtifactFrame";
 import { artifactOpenLabelId } from "./artifactWindow";
 
@@ -27,7 +29,7 @@ export function ArtifactFrameFallback({ state, retry, openInTab, onDownload, onO
   state: Exclude<ViewState, { status: "locating" | "ready" }>;
   retry: () => void;
   openInTab: () => void;
-  onDownload?: () => void;
+  onDownload?: ArtifactDownloadAction;
   onOpenInRaft?: () => void;
 }) {
   const { formatMessage } = useIntl();
@@ -46,7 +48,6 @@ export function ArtifactFrameFallback({ state, retry, openInTab, onDownload, onO
             testId="artifact-frame-needs-tab"
             icon={<ArrowUpRight size={36} />}
             title={formatMessage({ id: "artifacts.frame.needsTabTitle" })}
-            description={helperText(formatMessage({ id: "artifacts.frame.needsTabBody" }), { why: "recovery", about: "artifact preview" })}
             action={action(formatMessage({ id: artifactOpenLabelId("artifacts.frame.openInNewTab") }), <ArrowUpRight />, openInTab, "artifact-frame-open-tab")}
           />
         );
@@ -103,7 +104,7 @@ export function ArtifactFrameFallback({ state, retry, openInTab, onDownload, onO
           icon={<FileX size={36} />}
           title={formatMessage({ id: "artifacts.viewer.noPreview" })}
           action={onDownload
-            ? action(formatMessage({ id: "artifacts.menu.download" }), <Download />, onDownload, "artifact-frame-download")
+            ? <ArtifactDownloadButton onDownload={onDownload} testId="artifact-frame-download" />
             : onOpenInRaft ? action(formatMessage({ id: "artifacts.public.openInRaft" }), <LogIn />, onOpenInRaft, "artifact-frame-open-in-raft") : undefined}
         />
       );

@@ -329,7 +329,7 @@ test("b sends the new message from stdin; a sends nothing and says so", async ()
   const quiet = fakeServer(["held"]);
   const dropped = continuationIdOf(await send(quiet));
   const notSent = await cont(quiet, dropped, "a");
-  assert.deepEqual(notSent, { stdout: "Not sent.\n", stderr: "", exitCode: 0 });
+  assert.deepEqual(notSent, { stdout: "Not sent: nothing was sent.\n", stderr: "", exitCode: 0 });
   assert.equal(quiet.bodies.length, 1, "nothing more was sent");
   assert.equal(quiet.booked.size, 0);
 });
@@ -522,7 +522,8 @@ test("held for a channel description alone: the question says so, the descriptio
   const id = continuationIdOf(run);
   assert.equal(run.stdout, [
     "The description of #ops is not in your current context yet.",
-    "  Channel #ops (public): Release coordination. Post go/no-go here.",
+    "  Channel #ops (public):",
+    "  │ Release coordination. Post go/no-go here.",
     '  Equivalent: raft channel info "#ops"',
     `Answer with one of these (continuation ${id}, expires at 13:12 UTC):`,
     ...options(id, false, true),
@@ -588,7 +589,7 @@ test("a sends it in the thread, b at top level, c sends nothing", async () => {
   readThread();
   const quiet = fakeServer();
   const c = await cont(quiet, continuationIdOf(await send(quiet)), "c");
-  assert.deepEqual(c, { stdout: "Not sent.\n", stderr: "", exitCode: 0 });
+  assert.deepEqual(c, { stdout: "Not sent: nothing was sent.\n", stderr: "", exitCode: 0 });
   assert.equal(quiet.bodies.length, 0);
   assert.equal(getSavedDraft(agentId, TARGET), null);
 });

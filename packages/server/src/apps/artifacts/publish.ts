@@ -118,7 +118,6 @@ import {
 import { dmHumanPeers, resolveConversationTarget, threadInitiatorHumans } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import { checkArtifactStorageReuse, checkFileUploadQuota, FileUploadQuotaExceededError } from "../../platform/fileUploadQuota";
-import { agentManagerOf } from "../../platform/visibility";
 import {
   advanceReadPosition,
   agentActor,
@@ -876,9 +875,7 @@ export type PublishLocation = { existing: ArtifactItemRow } | { home: NewHome };
  * agent API's: the Artifact it sees and may push to, or the conversation its
  * `target` names that it may place into; a person's: publishAs.ts);
  * `summaryOf`, the answer's Artifact as the caller may see it named;
- * `assistantAgentId`, the personal assistant publishing (publishAs.ts): a
- * new Artifact's mark, and a repeated create replays only an Artifact with
- * that mark; `holdMovesReadPosition`, whether a 409 UNSEEN_CHANGES counts the
+ * `holdMovesReadPosition`, whether a 409 UNSEEN_CHANGES counts the
  * comments it lists as seen (default yes: the agent API shows them, so the
  * same request again goes through). The person door says no: its caller
  * doesn't show them (an assistant publishing as its owner, Tenny #33), so
@@ -890,7 +887,6 @@ export type PublishLocation = { existing: ArtifactItemRow } | { home: NewHome };
 export interface PublishDoor {
   locate(): Promise<PublishLocation | ArtifactApiError>;
   summaryOf(items: readonly ArtifactItemRow[]): Promise<AgentApiArtifactSummary[]>;
-  assistantAgentId: string | undefined;
   holdMovesReadPosition?: boolean;
   holdNamesSettler?: boolean;
 }
@@ -1062,8 +1058,7 @@ export function createPublishOperations() {
 
   /**
    * Step 2 for a new Artifact: this publisher made one in this home from the
-   * same request; through a personal assistant, only one carrying that
-   * assistant's mark (another assistant's, or none, is another Artifact).
+   * same request.
    */
   async function replayOfCreate(publisher: Publisher, door: PublishDoor, home: NewHome, request: PublishRequest, digest: string, title: string) {
     const [row] = await getDb().select({ item: artifactItems, version: artifactVersions }).from(artifactItems)
@@ -1075,7 +1070,6 @@ export function createPublishOperations() {
         isNull(artifactItems.revokedAt),
         eq(artifactItems.createdByType, publisher.actor.type),
         eq(artifactItems.createdById, publisher.actor.id),
-        door.assistantAgentId === undefined ? undefined : eq(artifactItems.publishedByAssistantAgentId, door.assistantAgentId),
         eq(artifactVersions.number, 1),
         isNull(artifactVersions.baseId),
         eq(artifactVersions.publishDigest, digest),
@@ -1092,8 +1086,6 @@ export function createPublishOperations() {
     outbox: ArtifactNoticeOutbox;
     /** A new version of this item (or its title alone), or a new item. */
     target: PublishTarget;
-    /** The personal assistant a new item is published by (publishAs.ts). */
-    assistantAgentId: string | undefined;
   }): Promise<Committed> {
     const { publisher, request } = input;
     const { actor } = publisher;
@@ -1153,7 +1145,6 @@ export function createPublishOperations() {
           originalHomeChannelId: home.channelId,
           createdByType: actor.type,
           createdById: actor.id,
-          publishedByAssistantAgentId: input.assistantAgentId ?? null,
         }).returning();
         item = inserted!;
       }
@@ -1213,8 +1204,7 @@ export function createPublishOperations() {
       if (!("existing" in input.target) && actor.type === "agent") {
         const localConversationId = input.target.home.conversationId ?? input.target.home.channelId;
         const fromThread = input.target.home.fromThread ?? null;
-        const [ownerId, dmUsers, threadUsers] = await Promise.all([
-          agentManagerOf({ id: actor.id, serverId: publisher.serverId }, { executor: tx }),
+        const [dmUsers, threadUsers] = await Promise.all([
           dmHumanPeers(publisher.serverId, localConversationId, { executor: tx }),
           fromThread
             ? threadInitiatorHumans(
@@ -1229,7 +1219,7 @@ export function createPublishOperations() {
               )
             : Promise.resolve([] as string[]),
         ]);
-        const candidates = [...new Set([ownerId, ...dmUsers, ...threadUsers].filter((uid): uid is string => Boolean(uid)))];
+        const candidates = [...new Set([...dmUsers, ...threadUsers].filter((uid): uid is string => Boolean(uid)))];
         for (const userId of candidates) {
           const [sees] = await canViewArtifacts({ type: "user", id: userId, serverId: publisher.serverId }, [updated!], { executor: tx });
           if (sees) await autoSubscribe(tx, item.id, { type: "user", id: userId }, "followed");
@@ -1315,7 +1305,7 @@ export function createPublishOperations() {
         const refused = await storeBytes(publisher, request, evaluation, target, claims);
         if (refused) return refused;
       }
-      committed = await commit({ publisher, request, digest, outbox, target, assistantAgentId: door.assistantAgentId });
+      committed = await commit({ publisher, request, digest, outbox, target });
     } catch (error) {
       if (!(error instanceof FileUploadQuotaExceededError)) throw error;
       // Capacity can change after preflight. Only return storage occupied by
@@ -1359,9 +1349,7 @@ export function createPublishOperations() {
   }), { onSuccess: publishOutcomeAttrs, statusOf: answerStatus });
 
   return {
-    /** `as`: through a personal assistant (publishAs.ts, which checks what it may push to): a new Artifact is marked as published by it. */
-    publish: (agent: ArtifactAgent, body: AgentApiArtifactPublishBody, outbox: ArtifactNoticeOutbox, as?: { assistantAgentId: string }): Promise<ArtifactApiResult<AgentApiArtifactPublishResponse>> => publishWith(agentPublisher(agent), body, outbox, {
-      assistantAgentId: as?.assistantAgentId,
+    publish: (agent: ArtifactAgent, body: AgentApiArtifactPublishBody, outbox: ArtifactNoticeOutbox): Promise<ArtifactApiResult<AgentApiArtifactPublishResponse>> => publishWith(agentPublisher(agent), body, outbox, {
       summaryOf: (items) => summarize(agent, items),
       // Step 1 as the agent API has it: an Artifact the agent sees and may push to, or the conversation its `target` names.
       locate: async () => {

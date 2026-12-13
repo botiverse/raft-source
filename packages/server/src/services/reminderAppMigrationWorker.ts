@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { noopTracer, type Tracer } from "@botiverse/raft-shared";
 import {
   listDueReminderAppInstalls,
@@ -95,7 +96,9 @@ export function startReminderAppMigrationWorker(opts: ReminderAppMigrationWorker
     recordTraceEvent("server.reminder_app_migration.tick", summary, tracer);
   };
 
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running) return;
     running = true;
     try {

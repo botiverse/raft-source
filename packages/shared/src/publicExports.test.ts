@@ -117,6 +117,10 @@ const expectedExports = {
     default: "./src/computerCliContract.ts",
   },
   // Raft Desktop's main process validates migration telemetry without loading the root.
+  "./src/primaryUnavailable": {
+    types: "./src/primaryUnavailable.ts",
+    default: "./src/primaryUnavailable.ts",
+  },
   "./src/productEvents": {
     types: "./src/productEvents.ts",
     default: "./src/productEvents.ts",
@@ -246,6 +250,15 @@ const expectedExports = {
     types: "./src/artifactContentTicket.ts",
     default: "./src/artifactContentTicket.ts",
   },
+  // Shared media CDN URL signer/verifier and read-only R2 SigV4 client for Server, content-worker, and raft-media.
+  "./src/mediaSignedUrl": {
+    types: "./src/mediaSignedUrl.ts",
+    default: "./src/mediaSignedUrl.ts",
+  },
+  "./src/r2Read": {
+    types: "./src/r2Read.ts",
+    default: "./src/r2Read.ts",
+  },
   // The content Worker reads a file's kind and its page's path without loading the root.
   "./src/artifactFiles": {
     types: "./src/artifactFiles.ts",
@@ -290,6 +303,15 @@ const expectedExports = {
     types: "./src/sealedInputsVectors.testkit.ts",
     default: "./src/sealedInputsVectors.testkit.ts",
   },
+  // Search's one matching rule (#triage:#774): web's local ranker and the server's core search read it without the root.
+  "./src/composerSuggestionSearch": {
+    types: "./src/composerSuggestionSearch.ts",
+    default: "./src/composerSuggestionSearch.ts",
+  },
+  "./src/searchEntityRanking": {
+    types: "./src/searchEntityRanking.ts",
+    default: "./src/searchEntityRanking.ts",
+  },
   // Lazy web/desktop ActionCard chunks read the card spec without pulling it into app-shell via root.
   "./src/actionCardSpec": {
     types: "./src/actionCardSpec.ts",
@@ -299,6 +321,16 @@ const expectedExports = {
   "./src/runtimeConfigEngine": {
     types: "./src/runtimeConfigEngine.ts",
     default: "./src/runtimeConfigEngine.ts",
+  },
+  // Zero-dependency leaf for voice dictation clientPolicy clamping & fallback switching without loading Zod schemas.
+  "./src/voiceDictationPolicy": {
+    types: "./src/voiceDictationPolicy.ts",
+    default: "./src/voiceDictationPolicy.ts",
+  },
+  // Zero-dependency leaf for personal voice dictation dictionary validation & conservative edit-diff candidate extraction.
+  "./src/voiceDictationDictionary": {
+    types: "./src/voiceDictationDictionary.ts",
+    default: "./src/voiceDictationDictionary.ts",
   },
   "./src/appRuntimeTrace": {
     types: "./src/appRuntimeTrace.ts",
@@ -342,6 +374,10 @@ const expectedExports = {
     types: "./src/noProxy.ts",
     default: "./src/noProxy.ts",
   },
+  "./src/publicNetworkAddress": {
+    types: "./src/publicNetworkAddress.ts",
+    default: "./src/publicNetworkAddress.ts",
+  },
   "./src/agentLeftovers": {
     types: "./src/agentLeftovers.ts",
     default: "./src/agentLeftovers.ts",
@@ -376,6 +412,10 @@ const expectedExports = {
     "./src/testVectors/threadRepliesReadModel.vectors.json",
   "./src/testVectors/appObjectKeys.vectors.json":
     "./src/testVectors/appObjectKeys.vectors.json",
+  "./src/testVectors/voiceDictationClientPolicy.vectors.json":
+    "./src/testVectors/voiceDictationClientPolicy.vectors.json",
+  "./src/testVectors/voiceDictationDictionaryDiff.vectors.json":
+    "./src/testVectors/voiceDictationDictionaryDiff.vectors.json",
   "./assets/pixelAvatars.json": "./assets/pixelAvatars.json",
   "./assets/humanAvatarLayers.json": "./assets/humanAvatarLayers.json",
   "./src/settingsSearch.v1.json": "./src/settingsSearch.v1.json",

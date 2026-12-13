@@ -40,7 +40,7 @@ import {
   BannerTitle,
 } from "@botiverse/raft-ui";
 import { AGENT_CONTEXT_VIEW_DEFAULT_RETENTION_DAYS, getRuntimeDisplayName } from "@botiverse/raft-shared";
-import type { AgentContextViewSourceKind, AgentContextViewTooLargeCause } from "@botiverse/raft-shared";
+import type { AgentContextViewSourceKind } from "@botiverse/raft-shared";
 
 import type { MessageId } from "../../i18n/messages/en";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
@@ -65,6 +65,7 @@ import { AgentContextViewContent } from "./AgentContextViewContent";
 import { AgentContextViewOpenComputerAction } from "./AgentContextViewOpenComputerAction";
 import { AgentContextViewVerifiedMark } from "./AgentContextViewVerifiedMark";
 import { AgentContextViewViewedBy } from "./AgentContextViewViewedBy";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /** A view with no verification says how far it can be trusted, by where it was restored from. */
 const UNVERIFIED_COPY: Record<AgentContextViewSourceKind, MessageId> = {
@@ -85,13 +86,6 @@ const BANNER_COPY: Record<AgentContextViewBannerReason, MessageId> = {
   media_removed: "agentContextView.mediaRemoved",
   newer_session_format: "agentContextView.newerSessionFormat",
   not_recorded: "agentContextView.notRecorded",
-};
-
-/** Why it was too large, where the Computer said (newer Computers); otherwise BANNER_COPY's general sentence. */
-const TOO_LARGE_COPY: Record<AgentContextViewTooLargeCause, MessageId> = {
-  session_file: "agentContextView.tooLarge.sessionFile",
-  request: "agentContextView.tooLarge.request",
-  restore_limit: "agentContextView.tooLarge.restoreLimit",
 };
 
 type EmptyReason = Extract<AgentContextViewBodyState, { kind: "empty" }>["reason"];
@@ -125,7 +119,7 @@ function TheMessage({ view }: { view: OpenAgentContextView }) {
         <MessageItemContent>
           <MessageItemHeader>
             <MessageItemSender>{view.agentName}</MessageItemSender>
-            {hostLoungeTitle ? <MessageItemMeta>{hostLoungeTitle}</MessageItemMeta> : channelName ? <MessageItemMeta>{formatMessage({ id: "message.threadPanel.channelContext" }, { name: channelName })}</MessageItemMeta> : null}
+            {hostLoungeTitle ? <MessageItemMeta>{hostLoungeTitle}</MessageItemMeta> : channelName ? <MessageItemMeta>{formatMessage({ id: "message.threadPanel.channelContext" }, { channel: channelDisplayName({ id: host?.id, name: channelName }, { formatMessage }).label })}</MessageItemMeta> : null}
             <MessageItemTime>{formatMessageTime(view.createdAt)}</MessageItemTime>
           </MessageItemHeader>
           <MessageItemBody>
@@ -201,7 +195,6 @@ export function AgentContextViewBody({ view }: { view: OpenAgentContextView }) {
   };
   const bannerCopy = (banner: Extract<AgentContextViewBodyState, { kind: "banner" }>): MessageId => {
     if (banner.reason === "read_failed" && !owner) return "agentContextView.readFailedNoOwner";
-    if (banner.reason === "too_large" && banner.tooLargeCause) return TOO_LARGE_COPY[banner.tooLargeCause];
     return BANNER_COPY[banner.reason];
   };
   const pending = entry?.pending || answer?.kind === "loading";

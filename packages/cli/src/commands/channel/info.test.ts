@@ -89,7 +89,7 @@ test("channel info command returns narrow visible channel facts and member count
   assert.match(output, /Visibility: private/);
   assert.match(output, /Joined: yes/);
   assert.match(output, /Muted: yes/);
-  assert.match(output, /Description: Runtime work/);
+  assert.match(output, /\nDescription:\n  │ Runtime work\nMembers: 3 /);
   assert.match(output, /Members: 3 \(1 agents, 2 humans\)/);
   assert.match(output, /More: raft channel members "#proj-runtime"/);
 });

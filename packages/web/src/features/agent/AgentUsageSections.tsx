@@ -6,6 +6,7 @@ import { getRuntimeDisplayName } from "@botiverse/raft-shared";
 import { getModelLabel } from "@botiverse/raft-shared/src/runtimeConfigEngine";
 import { ChartColumn } from "lucide-react";
 import EmptyState from "../../components/ui/EmptyState";
+import { ModelVendorIcon, RuntimeBrandIcon } from "../../components/icons/RuntimeBrandIcon";
 import { useOpenAgentComputer } from "../../components/agent/useOpenAgentComputer";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { UsageSwatch } from "./AgentUsageDayBars";
@@ -157,20 +158,27 @@ export function AgentUsageModels({ summary }: { summary: ReadyUsageSummary }) {
   const modelsTotal = summary.models.reduce((sum, model) => sum + (model.tokens ?? 0), 0);
   return (
     <div className="flex flex-col gap-2.5" data-testid="agent-usage-models">
-      {summary.models.map((model) => (
-        <div key={`${model.runtime}:${model.model}`} className="flex min-w-0 items-center gap-3">
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-callout font-semibold text-foreground">
-              {model.model ? getModelLabel(model.runtime ?? "", model.model) : formatMessage({ id: "agent.usage.unknownModel" })}
+      {summary.models.map((model) => {
+        const modelLabel = model.model ? getModelLabel(model.runtime ?? "", model.model) : formatMessage({ id: "agent.usage.unknownModel" });
+        return (
+          <div key={`${model.runtime}:${model.model}`} className="flex min-w-0 items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-1.5 text-callout font-semibold text-foreground">
+                <ModelVendorIcon modelId={model.model} label={modelLabel} className="size-3.5 text-foreground-muted" />
+                <span className="truncate">{modelLabel}</span>
+              </div>
+              <div className="flex min-w-0 items-center gap-1.5 font-mono text-mono-meta text-foreground-hint">
+                {model.runtime ? <RuntimeBrandIcon runtimeId={model.runtime} className="size-3" /> : null}
+                <span className="truncate">{model.runtime ? getRuntimeDisplayName(model.runtime) : dash}</span>
+              </div>
             </div>
-            <div className="truncate font-mono text-mono-meta text-foreground-hint">{model.runtime ? getRuntimeDisplayName(model.runtime) : dash}</div>
+            <span className="font-mono text-mono-meta text-foreground-muted tabular-nums">{model.tokens === null ? dash : formatTokens(model.tokens)}</span>
+            <span className="w-12 text-right font-mono text-mono-meta text-foreground tabular-nums">
+              {model.tokens === null ? dash : formatPercent(modelsTotal > 0 ? model.tokens / modelsTotal : 0, 0)}
+            </span>
           </div>
-          <span className="font-mono text-mono-meta text-foreground-muted tabular-nums">{model.tokens === null ? dash : formatTokens(model.tokens)}</span>
-          <span className="w-12 text-right font-mono text-mono-meta text-foreground tabular-nums">
-            {model.tokens === null ? dash : formatPercent(modelsTotal > 0 ? model.tokens / modelsTotal : 0, 0)}
-          </span>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

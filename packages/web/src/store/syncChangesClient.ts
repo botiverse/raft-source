@@ -16,7 +16,9 @@
  * A `message` change (RFC 082 §4.4: a card message's update, a Slack-bridged
  * edit) carries the message as the viewer's message list holds it: it
  * replaces that message in the store by id (applyMessage), newest per id;
- * a message the store does not hold is left alone.
+ * a message the store does not hold is left alone. A `message` delete is a
+ * message this person hid for themselves (delete for me, #proj-chat:#65): it
+ * leaves this device's lists (hideMessage).
  *
  * Order (contract): take the cursor first, then the snapshots, then pull from
  * the cursor. A failed pull keeps or drops the cursor by the contract's
@@ -69,6 +71,8 @@ export type SyncChangesPlan = {
   channelScopes: Map<string, "added" | "removed">;
   /** Messages changed in place (`message` upserts), their current row, newest per id. */
   messages: Map<string, Message>;
+  /** Messages this person hid for themselves (`message` deletes, scoped to them). */
+  hiddenMessageIds: Set<string>;
 };
 
 /**
@@ -160,7 +164,7 @@ function addSnapshotNames(plan: SyncChangesPlan, names: unknown): void {
 }
 
 export function emptySyncChangesPlan(): SyncChangesPlan {
-  return { snapshots: new Set(), channelIds: new Set(), memberChannelIds: new Set(), conversations: new Map(), reasons: new Map(), channelScopes: new Map(), messages: new Map() };
+  return { snapshots: new Set(), channelIds: new Set(), memberChannelIds: new Set(), conversations: new Map(), reasons: new Map(), channelScopes: new Map(), messages: new Map(), hiddenMessageIds: new Set() };
 }
 
 /** What a page of changes asks the client to reload. Pure. */
@@ -199,8 +203,14 @@ export function planSyncChanges(changes: readonly SyncChange[], plan: SyncChange
       continue;
     }
     if (change.entity === "message") {
-      // Upserts only (contract), each the message list's row. A row that is
-      // not this message's is dropped: the live update or the next read brings it.
+      // A delete: this person hid it for themselves (delete for me).
+      if (change.op === "delete") {
+        plan.messages.delete(change.id);
+        plan.hiddenMessageIds.add(change.id);
+        continue;
+      }
+      // Upserts, each the message list's row. A row that is not this
+      // message's is dropped: the live update or the next read brings it.
       const row = change.op === "upsert" ? asRecord((change as { row?: unknown }).row) : null;
       if (row && row.id === change.id && typeof row.channelId === "string") {
         plan.messages.delete(change.id);
@@ -296,6 +306,8 @@ export type SyncChangesSessionDeps = {
   applyConversation?: (channelId: string, state: SyncConversationState) => boolean;
   /** Replace a message the store holds by id with its current row (`message` changes). Absent: they are skipped. */
   applyMessage?: (row: Message) => void;
+  /** Take a message this person hid for themselves out of this device's lists (`message` deletes). Absent: they are skipped. */
+  hideMessage?: (messageId: string) => void;
   /**
    * Run a reset's snapshots later. A reset can reach every client at once
    * (forced, or the server recovering), so the bridge spreads it (0–20 s).
@@ -535,6 +547,7 @@ export class SyncChangesSession {
     for (const [channelId, op] of plan.channelScopes) (this.deps.channelScopeChanged ?? applyChannelScopeChange)(channelId, op);
     for (const name of plan.snapshots) void this.runner.request(name, plan.reasons.get(name));
     for (const row of plan.messages.values()) this.deps.applyMessage?.(row);
+    for (const messageId of plan.hiddenMessageIds) this.deps.hideMessage?.(messageId);
     if (!plan.snapshots.has("channels")) {
       for (const channelId of plan.channelIds) void this.deps.refreshChannel(channelId);
     }

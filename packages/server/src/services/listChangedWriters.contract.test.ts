@@ -38,14 +38,23 @@ import ts from "typescript";
  * the server's worker delivers (services/marketplaceReviewOutbox.ts), so App
  * Admin's app_admin_* entries, which run them straight against Postgres, ping
  * too.
+ *
+ * rail_places:apps_changed (the Apps a member may put in their places,
+ * railPlaceApps) is held to the same tie over the columns railPlaceApps reads
+ * (RAIL_PLACE_APPS_TABLES): every permission-updates:changed brings it along,
+ * so a permission-updates announce counts too, and the writes that one
+ * doesn't cover (an App created, its homepage, return URL, name or icon)
+ * announce it themselves.
  */
 
-type ListName = "permission-updates" | "joint-invites" | "seat-join-blocks";
+type ListName = "permission-updates" | "joint-invites" | "seat-join-blocks" | "rail-place-apps";
 
 const HELPERS: Record<ListName, readonly string[]> = {
   "permission-updates": ["announcePermissionUpdatesChanged", "announcePermissionUpdatesForApp"],
   "joint-invites": ["announceJointInvitesChanged", "announceJointInvitesForJoints"],
   "seat-join-blocks": ["announceSeatJoinBlocksChanged", "announceSeatJoinBlocksForSeatChange"],
+  // A permission-updates announce sends rail_places:apps_changed too (listChangedRealtime.ts).
+  "rail-place-apps": ["announceRailPlaceAppsChanged", "announceRailPlaceAppsForApp", "announcePermissionUpdatesChanged", "announcePermissionUpdatesForApp"],
 };
 
 type TableRule = {
@@ -92,6 +101,28 @@ const TABLES: Record<string, TableRule> = {
 };
 
 /**
+ * What railPlaceApps reads (usableAppOrigins, serverAppOrigins;
+ * railPlacesService.ts): an App's active installation here, or a server-local
+ * App of this server with none; the App enabled, with a web entry (its
+ * homepage, on an origin it proved: its return URL's or its link-preview
+ * registration's); its name and icon are what its place shows. Inserts
+ * count: a server-local App stands in its server's places from its creation.
+ * Scanned apart from TABLES (a table is on one list there), with its own
+ * ALLOWED. Not held here: a link-preview registration made, moved, suspended
+ * or taken over (oauth_app_link_previews) can give or take an App's web
+ * entry, and reaches the places through the 5-minute safety poll unless it
+ * announces permission-updates anyway.
+ */
+const RAIL_PLACE_APPS_TABLES: Record<string, TableRule> = {
+  oauthClientInstalls: { list: "rail-place-apps", sqlName: "oauth_client_installs", listed: new Set(["clientId", "serverId", "status"]) },
+  oauthClients: {
+    list: "rail-place-apps",
+    sqlName: "oauth_clients",
+    listed: new Set(["serverId", "enabled", "appType", "homepageUrl", "returnUrl", "name", "logoUrl"]),
+  },
+};
+
+/**
  * Database functions that write a table behind a list (their latest
  * definition in drizzle/): a call from this server is a write of `table`.
  * The server calls none today (App Admin decides marketplace reviews); a
@@ -116,9 +147,9 @@ const ALLOWED: Record<string, string> = {
   "services/appPromptTextService.ts#ensureCurrentTextRevision#oauthClients":
     "lazily gives an App with no text revision (rows from before migration 0382) its first one; the backfill must find none before app_prompt_text_consent is on anywhere, and with it off text is on no list",
   "services/appPromptTextService.ts#advanceConfirmationsOfUnchangedAgentText#oauthClientInstalls":
-    "both callers (recordPromptTextEdit, reviewPendingPromptText) announce after it, in the same transaction",
+    "its caller (recordPromptTextEdit) announces after it, in the same transaction",
   "services/appPromptTextService.ts#advanceConfirmationsOfUnchangedAgentText#oauthClients":
-    "both callers (recordPromptTextEdit, reviewPendingPromptText) announce after it, in the same transaction",
+    "its caller (recordPromptTextEdit) announces after it, in the same transaction",
   "services/appPromptTextService.ts#advanceConfirmationsWhereConsentOff#oauthClientInstalls":
     "confirms only on servers where app_prompt_text_consent is off, where text is on no list; its callers announce the App's servers anyway",
   "services/appPromptTextService.ts#advanceConfirmationsWhereConsentOff#oauthClients":
@@ -133,6 +164,12 @@ const ALLOWED: Record<string, string> = {
     "the Slack Bridge's OAuth client is platform-managed (external_app_registrations): never user-managed, so on neither list",
   "services/slackBridgeProvisioningControlPlane.ts#reconcileSlackBridgeOAuthIdentityAppType#oauthClients":
     "the Slack Bridge's OAuth client is platform-managed (external_app_registrations): never user-managed, so on neither list",
+  "services/feishuBridgeControlPlane.ts#connect#oauthClientInstalls":
+    "the Feishu bridge's OAuth client is platform-managed (its external_app_registrations row names it, oauthClientManagementPolicy.ts): never user-managed, so on neither list",
+  "services/feishuBridgeControlPlane.ts#disconnect#oauthClientInstalls":
+    "the Feishu bridge's OAuth client is platform-managed (its external_app_registrations row names it, oauthClientManagementPolicy.ts): never user-managed, so on neither list",
+  "services/closedServerPurgeFinish.ts#removeFeishuBridge#oauthClients":
+    "deletes a closed server's Feishu bridge OAuth client in the transaction that deletes the registration naming it: platform-managed until then, on no list, and the closed server has no readers",
   // joint-invites
   "services/accountDeletion/cleanup.ts#expire_pending_invites#jointChannelInvites":
     "the invitee's own account is being deleted: their sessions end, and an invite is listed only to its invitee",
@@ -142,6 +179,28 @@ const ALLOWED: Record<string, string> = {
   "services/serverService.ts#updateMemberOnboardingPreferences#serverMembers": "its payload is built in the function from onboarding fields only, never role",
   "services/serverService.ts#updateMemberSidebarOrder#serverMembers": "its payload is built in the function from sidebar order fields only, never role",
   "services/notifications/settings.ts#bumpPrefsVersion#serverMembers": "its callers pass serverPushMode or nothing, never role",
+};
+
+/** `file#function#table` -> why this write can't change the Apps a member may put in their places. */
+const RAIL_PLACE_APPS_ALLOWED: Record<string, string> = {
+  "services/appSourceInstallationService.ts#ensureLocalAppSourceInstallation#oauthClientInstalls":
+    "gives a server-local App its own server's installation: the App stood in that server's places already (with no installation) and stays",
+  "services/slackBridgeProvisioningControlPlane.ts#connect#oauthClients":
+    "the Slack Bridge's OAuth client is platform-managed (external_app_registrations) and has no homepage: never in anyone's places",
+  "services/slackBridgeProvisioningControlPlane.ts#connect#oauthClientInstalls":
+    "the Slack Bridge's OAuth client is platform-managed (external_app_registrations) and has no homepage: never in anyone's places",
+  "services/slackBridgeProvisioningControlPlane.ts#disconnect#oauthClientInstalls":
+    "the Slack Bridge's OAuth client is platform-managed (external_app_registrations) and has no homepage: never in anyone's places",
+  "services/slackBridgeProvisioningControlPlane.ts#reconcileSlackBridgeOAuthIdentityAppType#oauthClients":
+    "the Slack Bridge's OAuth client is platform-managed (external_app_registrations) and has no homepage: never in anyone's places",
+  "services/feishuBridgeControlPlane.ts#connect#oauthClients":
+    "the Feishu bridge's OAuth client is platform-managed (its external_app_registrations row names it) and has no homepage: never in anyone's places",
+  "services/feishuBridgeControlPlane.ts#connect#oauthClientInstalls":
+    "the Feishu bridge's OAuth client is platform-managed (its external_app_registrations row names it) and has no homepage: never in anyone's places",
+  "services/feishuBridgeControlPlane.ts#disconnect#oauthClientInstalls":
+    "the Feishu bridge's OAuth client is platform-managed (its external_app_registrations row names it) and has no homepage: never in anyone's places",
+  "services/closedServerPurgeFinish.ts#removeFeishuBridge#oauthClients":
+    "deletes a closed server's Feishu bridge OAuth client in the transaction that deletes the registration naming it: platform-managed until then, on no list, and the closed server has no readers",
 };
 
 const SERVER_SRC = resolve(import.meta.dirname, "..");
@@ -216,12 +275,12 @@ function setKeys(updateCall: ts.CallExpression): string[] | null {
 
 type Write = { at: string; key: string; list: ListName; announces: boolean };
 
-function findWrites(path: string, source: string): Write[] {
+function findWrites(path: string, source: string, tables: Record<string, TableRule> = TABLES): Write[] {
   const tree = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const file = relative(SERVER_SRC, path);
   const writes: Write[] = [];
   const record = (node: ts.Node, table: string) => {
-    const rule = TABLES[table]!;
+    const rule = tables[table]!;
     const fn = nearestNamedFunction(node, tree);
     writes.push({
       at: `${file}:${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}`,
@@ -231,13 +290,13 @@ function findWrites(path: string, source: string): Write[] {
     });
   };
   const sqlWrite = (text: string): string | null => {
-    for (const [table, rule] of Object.entries(TABLES)) {
+    for (const [table, rule] of Object.entries(tables)) {
       const target = `(?:"?${rule.sqlName}"?|\\$\\{${table}\\})`;
       const verbs = rule.insertsSkipped ? "update|delete\\s+from" : "insert\\s+into|update|delete\\s+from";
       if (new RegExp(`\\b(?:${verbs})\\s+${target}(?![\\w])`, "i").test(text)) return table;
     }
     for (const [fn, table] of Object.entries(DB_FUNCTIONS)) {
-      if (new RegExp(`\\b${fn}\\s*\\(`, "i").test(text)) return table;
+      if (table in tables && new RegExp(`\\b${fn}\\s*\\(`, "i").test(text)) return table;
     }
     return null;
   };
@@ -245,7 +304,7 @@ function findWrites(path: string, source: string): Write[] {
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.arguments.length >= 1) {
       const verb = node.expression.name.text;
       const target = unwrap(node.arguments[0]!);
-      const rule = ts.isIdentifier(target) ? TABLES[target.text] : undefined;
+      const rule = ts.isIdentifier(target) ? tables[target.text] : undefined;
       if (rule && (verb === "insert" || verb === "update" || verb === "delete")) {
         const table = (target as ts.Identifier).text;
         const keys = verb === "update" ? setKeys(node) : null;
@@ -264,27 +323,46 @@ function findWrites(path: string, source: string): Write[] {
   return writes;
 }
 
-test("every write behind a polled list announces its *:changed ping, or says why it needs none", () => {
-  const writes = productionFiles(SERVER_SRC).flatMap((path) => {
+function scanWrites(tables: Record<string, TableRule>): Write[] {
+  return productionFiles(SERVER_SRC).flatMap((path) => {
     const source = readFileSync(path, "utf8");
     const mayWrite = /insert|update|delete/i.test(source) || Object.keys(DB_FUNCTIONS).some((fn) => source.includes(fn));
-    return mayWrite ? findWrites(path, source) : [];
+    return mayWrite ? findWrites(path, source, tables) : [];
   });
+}
+
+/** The writes of `writes` that neither announce nor are in `allowed`, and the `allowed` entries that match none. */
+function unannounced(writes: Write[], allowed: Record<string, string>): { offenders: string[]; stale: string[] } {
+  const offenders = writes
+    .filter((write) => !write.announces && !(write.key in allowed))
+    .map((write) => `${write.at} ${write.key}: call ${HELPERS[write.list].join(" or ")} in this function, or add it to ALLOWED with the reason`);
+  const used = new Set(writes.filter((write) => !write.announces).map((write) => write.key));
+  return { offenders, stale: Object.keys(allowed).filter((key) => !used.has(key)) };
+}
+
+test("every write behind a polled list announces its *:changed ping, or says why it needs none", () => {
+  const writes = scanWrites(TABLES);
   const perList = (list: ListName) => writes.filter((write) => write.list === list).length;
   // The scan sees the known writers (a broken scan finding nothing must fail).
   assert.ok(perList("permission-updates") >= 25, `permission-updates writes found: ${perList("permission-updates")}`);
   assert.ok(perList("joint-invites") >= 10, `joint-invites writes found: ${perList("joint-invites")}`);
   assert.ok(perList("seat-join-blocks") >= 7, `seat-join-blocks writes found: ${perList("seat-join-blocks")}`);
 
-  const offenders = writes
-    .filter((write) => !write.announces && !(write.key in ALLOWED))
-    .map((write) => `${write.at} ${write.key}: call ${HELPERS[write.list].join(" or ")} in this function, or add it to ALLOWED with the reason`);
+  const { offenders, stale } = unannounced(writes, ALLOWED);
   assert.deepEqual(offenders, []);
 
   assert.deepEqual(Object.keys(ALLOWED).filter((key) => key.includes("#<module>#")), [], "ALLOWED cannot name <module>: announce in the handler");
-  const used = new Set(writes.filter((write) => !write.announces).map((write) => write.key));
-  const stale = Object.keys(ALLOWED).filter((key) => !used.has(key));
   assert.deepEqual(stale, [], "ALLOWED entries that match no unannounced write: remove them");
+});
+
+test("every write that may change the Apps a member may put in their places announces rail_places:apps_changed, or says why it needs none", () => {
+  const writes = scanWrites(RAIL_PLACE_APPS_TABLES);
+  // The scan sees the known writers: installs, uninstalls, App edits, creation, icons, deletion.
+  assert.ok(writes.length >= 20, `rail-place-apps writes found: ${writes.length}`);
+  const { offenders, stale } = unannounced(writes, RAIL_PLACE_APPS_ALLOWED);
+  assert.deepEqual(offenders, []);
+  assert.deepEqual(Object.keys(RAIL_PLACE_APPS_ALLOWED).filter((key) => key.includes("#<module>#")), [], "ALLOWED cannot name <module>: announce in the handler");
+  assert.deepEqual(stale, [], "RAIL_PLACE_APPS_ALLOWED entries that match no unannounced write: remove them");
 });
 
 test("the scan recognizes each write shape, and a listed column", () => {

@@ -50,13 +50,14 @@ async function subagentHarness(options: { runtime?: "codex" | "grok"; holdFirst?
 }
 
 const idle = (h: Harness) => h.sessions[0]?.status().value.kind === "idle" && h.framesOf("agent:activity").at(-1)?.detailKind === "idle";
+const waitingForBackground = (h: Harness) => h.sessions[0]?.status().value.kind === "idle" && h.framesOf("agent:activity").at(-1)?.detailKind === "subagent_activity";
 
 test("Codex: the last sub-agent ends after the turn ended: the agent is woken once with the sub-agents-finished input", async () => {
   const { h, task } = await subagentHarness();
   const sink = new MemoryTraceSink();
   h.host.setTracer(new BasicTracer({ sink }));
   try {
-    await until(() => idle(h), "the turn ended");
+    await until(() => waitingForBackground(h), "the turn ended");
     assert.equal(h.inputs.length, 1);
     task().end("completed");
     await until(() => wakes(h) === 1, "the wake");
@@ -106,7 +107,7 @@ test("Codex: a sub-agent that ends while the turn still runs: no wake (the turn 
 test("Codex: only a person-stopped sub-agent ended: no wake, stopped_by_user", async () => {
   const { h, task } = await subagentHarness();
   try {
-    await until(() => idle(h), "the turn ended");
+    await until(() => waitingForBackground(h), "the turn ended");
     const agent = (h.host as unknown as { agents: Map<string, { session: object }> }).agents.get(agentId)!;
     Object.defineProperty(agent.session, "stopTask", { value: async () => ({ kind: "accepted" }), configurable: true });
     assert.equal(await h.host.interruptSubagent(agentId, task().taskId), "interrupted");
@@ -124,7 +125,7 @@ test("Codex: only a person-stopped sub-agent ended: no wake, stopped_by_user", a
 test("Codex: a held inbox message carries the results: messages_pending, and no wake beside it", async () => {
   const { h, task } = await subagentHarness();
   try {
-    await until(() => idle(h), "the turn ended");
+    await until(() => waitingForBackground(h), "the turn ended");
     // Reconciler step 13: the drain holds the message in the idle session
     // (it holds until endDrain; the running sub-agent keeps it at its deadline).
     await h.host.beginDrain({ deadlineMs: 20 });
@@ -147,7 +148,7 @@ test("Codex: a held inbox message carries the results: messages_pending, and no 
 test("Codex: an agent being stopped is not woken", async () => {
   const { h, task } = await subagentHarness();
   try {
-    await until(() => idle(h), "the turn ended");
+    await until(() => waitingForBackground(h), "the turn ended");
     const stopped = h.host.stopAgent(agentId, { wait: true });
     task().end("completed");
     await stopped;
@@ -163,7 +164,7 @@ test("Codex: an agent being stopped is not woken", async () => {
 test("a runtime that continues by itself (not needsWakeAfterSubagents) is never woken", async () => {
   const { h, task } = await subagentHarness({ runtime: "grok" });
   try {
-    await until(() => idle(h), "the turn ended");
+    await until(() => waitingForBackground(h), "the turn ended");
     task().end("completed");
     await until(() => ended(h) === 1, "its end");
     await sleep(30);
@@ -208,7 +209,7 @@ test("#proj-runtime:#87: Codex wakes when its last sub-agent ends even while a n
   });
   try {
     await h.host.start(request({ config: codexShared() }));
-    await until(() => idle(h), "the first turn ended");
+    await until(() => waitingForBackground(h), "the first turn ended");
     assert.equal(h.host.idleNoticeFacts(agentId)?.backgroundTasks, 2);
     agentTask.end("completed");
     await until(() => wakes(h) === 1, "Codex woken for sub-agent even though shell task is still running");

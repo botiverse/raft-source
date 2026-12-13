@@ -21,7 +21,12 @@ export const PAIRING_POLL_MS = 10_000;
 
 type Pairing = { pairingId: string; pairingRef: string };
 
-type PairingState = "waiting" | "requested" | "conflict" | "voided" | "expired" | "approved" | "denied";
+type PairingState = "waiting" | "requested" | "conflict" | "voided" | "expired" | "approved" | "denied" | "already_attached";
+
+/** The machine already attached to this server that ran the command (#171). */
+export type AlreadyAttachedMachine = { id: string; name: string };
+/** The command ran on a machine already attached here; `machine` null when it is gone since. */
+export type AlreadyAttached = { machine: AlreadyAttachedMachine | null };
 
 /** What `POST /computer-pairings/status` answers. */
 type PairingStatus = {
@@ -30,6 +35,8 @@ type PairingStatus = {
   request?: Omit<DeviceLoginRequest, "grant" | "pairingId"> & {
     grant: Pick<DeviceLoginGrant, "machineName" | "hostname" | "os"> & { kind: "computer_attach" | "computer_migrate" };
   };
+  /** Only while `already_attached`; absent when the machine is gone. */
+  machine?: AlreadyAttachedMachine;
 };
 
 type Failure = { response?: { status?: number; data?: { code?: string } } };
@@ -39,8 +46,10 @@ const codeOf = (err: unknown) => (err as Failure).response?.data?.code ?? null;
  * The window's pairing while `active` (the command is on screen) for
  * `server`: created on open, renewed while open, cancelled on close, a server
  * change or leaving the command. Returns the id for the command (null: none,
- * the command goes without `--pair`) and whether the last one was voided
- * because the command was run more than once (`conflict`).
+ * the command goes without `--pair`), whether the last one was voided
+ * because the command was run more than once (`conflict`), and the machine
+ * when the command ran on one already attached to this server
+ * (`alreadyAttached`, #171: its own key told the server; nothing to approve).
  */
 export function useComputerPairing({ active, server, channel, approval }: {
   active: boolean;
@@ -56,6 +65,8 @@ export function useComputerPairing({ active, server, channel, approval }: {
   const [conflict, setConflict] = useState(false);
   // The pairing's request was approved: nothing more to pair.
   const [done, setDone] = useState(false);
+  // The command ran on a machine already attached here (#171): the window is done.
+  const [alreadyAttached, setAlreadyAttached] = useState<AlreadyAttached | null>(null);
   const serverId = server?.id ?? null;
   const live = active && serverId !== null && !done;
 
@@ -118,6 +129,10 @@ export function useComputerPairing({ active, server, channel, approval }: {
       voidedByConflict(current.pairingId);
     } else if (status.state === "approved") {
       setDone(true);
+    } else if (status.state === "already_attached") {
+      if (showsThisPairing(current.pairingId)) approval.reset();
+      setAlreadyAttached({ machine: status.machine ?? null });
+      setDone(true);
     } else if (status.state !== "waiting" && status.state !== "requested") {
       // Expired, cancelled, or its request denied: quietly a new command.
       if (showsThisPairing(current.pairingId)) approval.reset();
@@ -159,15 +174,21 @@ export function useComputerPairing({ active, server, channel, approval }: {
       else poll.request();
     };
     socket.on("computer_pairing:requested", onRequested);
+    socket.on("computer_pairing:already_attached", onRequested);
     socket.on("computer_pairing:voided", onVoided);
     return () => {
       current = false;
       clearInterval(renew);
       poll.stop();
       socket.off("computer_pairing:requested", onRequested);
+      socket.off("computer_pairing:already_attached", onRequested);
       socket.off("computer_pairing:voided", onVoided);
     };
   }, [pairing]);
 
-  return { pairingId: live ? pairing?.pairingId ?? null : null, conflict: live && conflict };
+  return {
+    pairingId: live ? pairing?.pairingId ?? null : null,
+    conflict: live && conflict,
+    alreadyAttached: active ? alreadyAttached : null,
+  };
 }

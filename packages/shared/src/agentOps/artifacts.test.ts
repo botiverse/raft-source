@@ -175,7 +175,8 @@ test("push: bytes are listed by sha256; missing ones are uploaded and the same r
   assert.equal(out.state, "pushed");
   assert.deepEqual(uploads, [[SHA, 3]]);
   assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [`POST ${BASE}/push`, `POST ${BASE}/push`]);
-  assert.ok(out.text.startsWith(`Pushed v13 of "Proto" (pt_abc): changed a.png.`));
+  // The title stands under the line, behind `│`.
+  assert.ok(out.text.startsWith("Pushed v13 of pt_abc: changed a.png.\n  │ Proto\n"), out.text);
 });
 
 test("push: a file with two or no bodies, a bad path, or a missing upload is refused before or without guessing", async () => {
@@ -401,7 +402,7 @@ test("push: a new title alone is sent as a push, and the answer says the title c
   const out = await artifactsPublish(api, { artifact: "Proto", base: 12, title: "Proto (final)", files: [] });
   assert.ok(out.ok, out.ok ? "" : out.text);
   assert.deepEqual(bodies, [{ artifact: "Proto", base: 12, title: "Proto (final)", files: [] }]);
-  assert.ok(out.text.startsWith(`Title changed to "Proto (final)" (was "Proto") on pt_abc; no new version: v12 is still the current one.\n`), out.text);
+  assert.ok(out.text.startsWith("Title changed on pt_abc; no new version: v12 is still the current one.\n  title:\n  │ Proto (final)\n  was:\n  │ Proto\n"), out.text);
 });
 
 test("push: BASE_MOVED and UNSEEN_CHANGES come back in the Artifacts' words, with the details", async () => {
@@ -422,9 +423,9 @@ test("push: BASE_MOVED and UNSEEN_CHANGES come back in the Artifacts' words, wit
 test("push: FILE_UPLOAD_QUOTA_EXCEEDED with the Server's upgrade card offers it as the CLI's next action; the tool style keeps the billing line", async () => {
   const billingUrl = "https://app.raft.build/s/team/settings/billing";
   const upgradeHint = [
-    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put what the files are for in place of the <…>):",
+    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     `raft action prepare --target "#ops" <<'RAFTACTION'`,
-    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the files are for>"}',
+    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}',
     "RAFTACTION",
   ].join("\n");
   const details = { requestedBytes: 1, quota: { plan: "free", limitBytes: 100 * 1024 * 1024, usedBytes: 100 * 1024 * 1024 }, billingUrl, upgradeHint };
@@ -532,8 +533,8 @@ test("follow / unfollow: PUT and DELETE, the state as text", async () => {
   const on = await artifactsFollow(client(answer(true), calls), { artifact: "pt_abc" });
   const off = await artifactsUnfollow(client(answer(false), calls), { artifact: "pt_abc" });
   assert.deepEqual(calls.map((c) => `${c.method} ${c.path}`), [`PUT ${BASE}/pt_abc/subscription`, `DELETE ${BASE}/pt_abc/subscription`]);
-  assert.ok(on.ok && on.state === "following" && on.text.startsWith(`You follow "Proto" (pt_abc)`));
-  assert.ok(off.ok && off.state === "not_following" && off.text.startsWith(`You no longer follow "Proto" (pt_abc).`));
+  assert.ok(on.ok && on.state === "following" && on.text.startsWith("You follow pt_abc: ") && on.text.endsWith("To stop: raft artifact unfollow pt_abc\n  │ Proto\n"), JSON.stringify(on));
+  assert.ok(off.ok && off.state === "not_following" && off.text.startsWith("You no longer follow pt_abc. ") && off.text.endsWith("To follow it again: raft artifact follow pt_abc\n  │ Proto\n"), JSON.stringify(off));
 });
 
 test("comment: an empty or over-long body is refused before any request, naming the body", async () => {
@@ -638,7 +639,8 @@ test("review: under an idempotency key; a lost answer says to repeat with it, an
   assert.equal(replayed.data.idempotencyKey, "key-1");
   assert.equal((sent[0] as { idempotencyKey?: string }).idempotencyKey, "key-1");
   assert.equal(replayed.text, [
-    `Already posted: an earlier attempt of this same review went through, so nothing was posted or told again. It is rv_1, on v12 of "Proto" (pt_abc): 1 comment on a.html, with a summary.`,
+    "Already posted: an earlier attempt of this same review went through, so nothing was posted or told again. It is rv_1, on v12 of pt_abc: 1 comment on a.html, with a summary.",
+    "  │ Proto",
     "Comments, in order: c_9.",
     `To read it back: artifacts_comments({ artifact: "pt_abc", review: "rv_1" })`,
     "",
@@ -652,7 +654,7 @@ test("review: under an idempotency key; a lost answer says to repeat with it, an
   // Replayed after its comments were deleted: says so, lists none.
   const gone = await artifactsReview(client(() => Response.json({ ...posted, comments: [] }, { status: 200 })), request);
   assert.ok(gone.ok && gone.state === "replayed");
-  assert.ok(gone.text.includes(`It is rv_1, on v12 of "Proto" (pt_abc): its comments since deleted.`) && !gone.text.includes("Comments, in order"), gone.text);
+  assert.ok(gone.text.includes("It is rv_1, on v12 of pt_abc: its comments since deleted.\n  │ Proto\n") && !gone.text.includes("Comments, in order"), gone.text);
 });
 
 const SUMMARY = { id: "pt_abc", url: "https://app.raft.build/artifacts/pt_abc", name: "workspace-prototype", title: "Workspace prototype", description: null, kind: "html", home: { kind: "server" }, currentVersion: 12, author: { type: "agent", name: "Remy" }, createdAt: "2026-10-20T08:00:00.000Z", updatedAt: "2026-10-22T14:02:00.000Z" };
@@ -676,10 +678,14 @@ test("list with a query: sent as query, most relevant first, a line for a match 
   assert.equal(calls[0]?.path, `${BASE}?query=workspace&limit=2`);
   assert.equal(out.text, [
     `Artifacts you can see with "workspace" in the title, most relevant first:`,
-    `- pt_abc "Workspace prototype" · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: the whole server`,
+    "- pt_abc · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: the whole server",
+    "  title:",
+    "  │ Workspace prototype",
     // The title match repeats the row's title: no line. A match elsewhere (not searched today) keeps one.
-    "  in notes/plan.md: 🚀 the <match>workspace</match> rollout; ask user:Kirby",
-    `- pt_def "Q4 report" · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: the whole server`,
+    "  match in notes/plan.md:",
+    "  │ 🚀 the <match>workspace</match> rollout; ask user:Kirby",
+    "- pt_def · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: the whole server",
+    "  │ Q4 report",
     "More: raft artifact list --query 'workspace' --cursor c2 --limit 2",
     `Next: raft artifact read pt_abc; the file it matched in: raft artifact download pt_abc 'notes/plan.md' --output <file>`,
     "",
@@ -774,15 +780,18 @@ test("list text: a highlight on a quoted @handle or #channel covers it whole and
   const line = async (snippet: string, highlights: Array<{ start: number; length: number }>) => {
     const out = await artifactsList(client(() => Response.json(page(snippet, highlights))), { query: "x" });
     assert.ok(out.ok);
-    return out.text.split("\n")[2];
+    // The match's text stands under its own label line, behind `│`.
+    const lines = out.text.split("\n");
+    assert.deepEqual(lines.slice(1, 5), ["- pt_abc · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: the whole server", "  title:", "  │ Workspace prototype", "  match in description:"]);
+    return lines[5];
   };
-  assert.equal(await line("ask @Kirby in #ops", [{ start: 5, length: 5 }, { start: 15, length: 3 }]), "  description: ask <match>user:Kirby</match> in <match>channel:ops</match>");
-  assert.equal(await line("dm:@bob said so", [{ start: 4, length: 3 }]), "  description: <match>dm:user:bob</match> said so");
+  assert.equal(await line("ask @Kirby in #ops", [{ start: 5, length: 5 }, { start: 15, length: 3 }]), "  │ ask <match>user:Kirby</match> in <match>channel:ops</match>");
+  assert.equal(await line("dm:@bob said so", [{ start: 4, length: 3 }]), "  │ <match>dm:user:bob</match> said so");
   // One highlight across two refs covers both whole.
-  assert.equal(await line("ask @alice in dm:@bob x", [{ start: 5, length: 14 }]), "  description: ask <match>user:alice in dm:user:bob</match> x");
+  assert.equal(await line("ask @alice in dm:@bob x", [{ start: 5, length: 14 }]), "  │ ask <match>user:alice in dm:user:bob</match> x");
   // Unsorted and overlapping merge into one; past the end is clamped; one wholly outside drops.
-  assert.equal(await line("rollout plan", [{ start: 8, length: 4 }, { start: 0, length: 9 }, { start: 40, length: 2 }]), "  description: <match>rollout plan</match>");
-  assert.equal(await line("plan", [{ start: 2, length: 10 }]), "  description: pl<match>an</match>");
+  assert.equal(await line("rollout plan", [{ start: 8, length: 4 }, { start: 0, length: 9 }, { start: 40, length: 2 }]), "  │ <match>rollout plan</match>");
+  assert.equal(await line("plan", [{ start: 2, length: 10 }]), "  │ pl<match>an</match>");
 });
 
 test("list text: a Server that ignored the query (no matches) is said so, not called a match", async () => {
@@ -814,9 +823,9 @@ test("move / delete: POST …/home { to: server } and DELETE, a link sent as its
   });
   const moved = await artifactsMove(recording(() => Response.json({ artifact: summaryRow, from: { kind: "conversation", conversation: { id: "c-1", type: "channel", target: "#ops" } } })), { artifact: "https://app.raft.build/artifacts/pt_abc", to: "server" });
   assert.ok(moved.ok && moved.state === "moved", JSON.stringify(moved));
-  assert.ok(moved.text.startsWith(`Moved "Proto" (pt_abc) to the whole server:`) && moved.text.includes("An agent can't move it back; a person can, from the web, to #ops, unless that conversation is shared with another server or has guests."), moved.text);
+  assert.ok(moved.text.startsWith("Moved pt_abc to the whole server:") && moved.text.includes("An agent can't move it back; a person can, from the web, to #ops, unless that conversation is shared with another server or has guests.\n  │ Proto\n"), moved.text);
   const deleted = await artifactsDelete(recording(() => Response.json({ artifact: { id: "pt_abc", name: "proto", title: "Proto", currentVersion: 13 }, deleted: true })), { artifact: "proto" });
-  assert.ok(deleted.ok && deleted.state === "deleted" && deleted.text.startsWith(`Deleted "Proto" (pt_abc):`), JSON.stringify(deleted));
+  assert.ok(deleted.ok && deleted.state === "deleted" && deleted.text.startsWith("Deleted pt_abc:") && deleted.text.endsWith("This can't be undone.\n  │ Proto\n"), JSON.stringify(deleted));
   assert.deepEqual(sent, [
     { method: "POST", path: `${BASE}/pt_abc/home`, body: { to: "server" } },
     { method: "DELETE", path: `${BASE}/proto`, body: undefined },
@@ -866,7 +875,7 @@ test("save an attachment: POST …/save-attachment { attachmentId } trimmed, sav
     },
   });
   const made = await artifactsSaveAttachment(answering(true), { attachmentId: ` ${id} ` });
-  assert.ok(made.ok && made.state === "saved" && made.text.startsWith(`Saved proto.html as "Proto" (pt_abc) in #ops: whoever can see #ops can open it`), JSON.stringify(made));
+  assert.ok(made.ok && made.state === "saved" && made.text.startsWith("Saved proto.html as pt_abc in #ops: whoever can see #ops can open it") && made.text.includes("\n  │ Proto\nOpen: https://app.raft.build/artifacts/pt_abc\n"), JSON.stringify(made));
   const again = await artifactsSaveAttachment(answering(false), { attachmentId: id }, { hints: "tool" });
   assert.ok(again.ok && again.state === "already_saved" && again.text.includes(`artifacts_read({ artifact: "pt_abc" })`), JSON.stringify(again));
   assert.deepEqual(sent, [
@@ -879,7 +888,7 @@ test("save an attachment: POST …/save-attachment { attachmentId } trimmed, sav
   const missing = await artifactsSaveAttachment(client(refuse(404, "ATTACHMENT_NOT_FOUND", { attachmentId: id })), { attachmentId: id }, { hints: "tool" });
   assert.ok(!missing.ok);
   assert.deepEqual([missing.error.code, missing.error.serverCode], ["NOT_FOUND", "ATTACHMENT_NOT_FOUND"]);
-  assert.equal(missing.error.nextAction, `Check the id: it is the one after the file name, (id:…), when you read the conversation: messages_read({ target: "<conversation>" }). If the id is right, attachments_download_url({ attachmentId: "${id}" }) answers HISTORY_LIMITED when its message is older than the history limit.`);
+  assert.equal(missing.error.nextAction, `Check the id: it is the one on the file's line under its message, [raft attachment id=…], when you read the conversation: messages_read({ target: "<conversation>" }). If the id is right, attachments_download_url({ attachmentId: "${id}" }) answers HISTORY_LIMITED when its message is older than the history limit.`);
   const hidden = await artifactsSaveAttachment(client(refuse(409, "ALREADY_SAVED", { attachmentId: id })), { attachmentId: id });
   assert.ok(!hidden.ok && hidden.error.serverCode === "ALREADY_SAVED" && hidden.error.message === "That attachment was already saved as an artifact you can't see; nothing new was made.", JSON.stringify(hidden));
   // Storage that can't take it now (a deliberate 503): the Server's sentence, which says whether to try again; no command in tool style.

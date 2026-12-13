@@ -1,0 +1,123 @@
+{
+  "formatVersion": 1,
+  "id": "pull_held_keeps_cursor",
+  "rule": "sync_inbox_pull",
+  "title": "A held answer keeps the cursor and the rows, and pulls again after retryAfterMs with no list read",
+  "why": "The server could not read the rows (read model down or overloaded): it returns `since` unchanged with no changes. Nothing was skipped, so the next good pull from the same cursor rebuilds everything; a list read would hit the same read model. The client keeps the cursor it held even when a held answer's cursor differs from `since` (step 2): a held answer read nothing, so its cursor is not taken.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/services/syncInboxRows.ts (#triage:#801, slock#18683: held on a failed rows read)",
+      "packages/server/src/routes/sync.ts (inboxRows state held); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c1",
+      "inboxRows": {
+        "version": 2,
+        "state": "held"
+      },
+      "changes": [],
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "pull",
+      "cursor": "c1x",
+      "inboxRows": {
+        "version": 2,
+        "state": "held"
+      },
+      "changes": [],
+      "retryAfterMs": 2000
+    },
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [
+        {
+          "op": "upsert",
+          "id": "a",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "105",
+          "unreadCount": 1
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c1",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 2000
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "cursor": "c1",
+        "next": {
+          "request": "pull",
+          "afterMs": 2000
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "rows": [
+        {
+          "id": "a",
+          "position": "105"
+        }
+      ],
+      "next": {
+        "request": "none",
+        "afterMs": 0
+      }
+    }
+  }
+}

@@ -20,7 +20,9 @@ import AttachmentTooltip from "./attachmentTooltip";
 
 /**
  * One of the conversation's Artifacts among its files: the kind's icon, the
- * title, the version and when it was last updated. The whole row opens the
+ * title and when it was last updated. No version: the row opens the latest,
+ * and the latest says nothing about its version (#proj-mobile:#440, raft-design
+ * artifact-in-lists.md); no place either, it is this conversation. The whole row opens the
  * viewer. `compact`: the Files card's row (raft-design patterns/tasks.md,
  * "Rows in a compact list"), as a file's; else the legacy tab's FileRow card
  * (raft-ui files.md), as the file rows beside it.
@@ -34,9 +36,8 @@ export function ConversationArtifactRow({ card, conversationId, compact }: { car
   // The row opens the latest version.
   const target = useMemo(() => ({ id: card.id, version: null }), [card.id]);
   const intent = useArtifactOpenIntent(target, card);
-  const version = formatMessage({ id: "artifacts.card.version" }, { version: card.latestVersion });
-  // Read as "Artifact <title>, v<n>": the row says what it is among the files; the visible parts aren't read twice.
-  const name = <span className="sr-only">{formatMessage({ id: "artifacts.filesTab.rowName" }, { title: card.title, version: card.latestVersion })}</span>;
+  // Read as "Artifact <title>": the row says what it is among the files; the visible parts aren't read twice.
+  const name = <span className="sr-only">{formatMessage({ id: "artifacts.filesTab.rowName" }, { title: card.title })}</span>;
 
   if (compact) {
     return (
@@ -50,7 +51,6 @@ export function ConversationArtifactRow({ card, conversationId, compact }: { car
           <AttachmentTooltip content={card.title}>
             <span aria-hidden="true" className={`relative z-raised ${COMPACT_ROW_TITLE}`} data-testid="conversation-artifact-title">{card.title}</span>
           </AttachmentTooltip>
-          <span aria-hidden="true" className={COMPACT_ROW_MONO} data-testid="conversation-artifact-version">{version}</span>
         </span>
         <span className={COMPACT_ROW_TRAILING}>
           <time dateTime={card.updatedAt} title={formatMediumDateTime(card.updatedAt)} className={COMPACT_ROW_MONO} data-testid="conversation-artifact-time">
@@ -72,7 +72,6 @@ export function ConversationArtifactRow({ card, conversationId, compact }: { car
         <FileContent>
           <FileName>{name}<span aria-hidden="true" data-testid="conversation-artifact-title">{card.title}</span></FileName>
           <FileMeta>
-            <FileMetaItem aria-hidden="true" data-testid="conversation-artifact-version">{version}</FileMetaItem>
             <FileMetaItem>
               <Clock size={12} aria-hidden="true" />
               <time dateTime={card.updatedAt} title={formatMediumDateTime(card.updatedAt)} data-testid="conversation-artifact-time">{formatShortDateTime(card.updatedAt)}</time>

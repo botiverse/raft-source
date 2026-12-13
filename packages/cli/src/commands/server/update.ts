@@ -2,6 +2,7 @@
 // -> PATCH /internal/agent/:id/server and/or POST /internal/agent/:id/server/avatar
 
 import type { Command } from "commander";
+import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -22,7 +23,7 @@ interface ServerProfile {
 }
 
 export function formatServerUpdateResult(server: ServerProfile): string {
-  return `Updated server ${server.name ?? server.id ?? "profile"}.`;
+  return `Updated server ${foldAgentOneLineText(server.name ?? server.id ?? "profile")}.`;
 }
 
 export const serverUpdateCommand = defineCommand(

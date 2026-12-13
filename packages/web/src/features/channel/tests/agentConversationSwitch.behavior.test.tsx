@@ -224,7 +224,8 @@ test("a status changing length leaves the avatar's button where it is", async ()
   assert.ok(after.button === before.button, "the same button, not remounted");
   assert.deepEqual({ ...after, button: null }, { ...before, button: null }, "same slot, same classes");
   // The status lives in the name row, which truncates; the button is outside it.
-  const status = [...heading.querySelectorAll("span")].find((node) => node.textContent === "Running pnpm --filter @botiverse/raft-web test:dom");
+  // The innermost span with the words (the dot and the words are grouped in one span, #proj-raft-ui:#335).
+  const status = [...heading.querySelectorAll("span")].filter((node) => node.textContent === "Running pnpm --filter @botiverse/raft-web test:dom").at(-1);
   assert.ok(status && !after.button.contains(status));
   assert.ok(status.classList.contains("truncate") && status.classList.contains("min-w-0"), "the status truncates");
 });
@@ -279,6 +280,7 @@ test("the other conversation's unread shows as the count on its menu item and on
   const loungeItem = screen.getByTestId("agent-conversation-menu-lounge");
   assert.equal(privateItem.querySelector('[data-testid="agent-conversation-menu-unread"]')?.textContent, "33 unread", "the count, and the same as words for a screen reader");
   assert.ok(loungeItem.querySelector('[data-testid="agent-conversation-menu-unread"]') === null, "the open side shows none");
+  assert.match(privateItem.querySelector('[data-testid="agent-conversation-menu-unread"]')?.className ?? "", /\bbg-attention\b/, "pink, like every unread count");
   cleanup();
 
   // In the DM: the Lounge's live count; none once it is read.

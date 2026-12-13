@@ -133,6 +133,21 @@ test("serverBadge travels on alert, sync and retract data", () => {
   assert.equal(retract.data.serverBadge, "2");
 });
 
+test("computedAt and readSeq travel as strings beside serverBadge on alert, sync and retract (badge contract §6)", () => {
+  const alert = fcmAlertMessage(channelNotification(), 7, { serverBadge: 3, computedAt: 1_764_300_000_123, readSeq: 41 }).data;
+  assert.equal(alert.computedAt, "1764300000123");
+  assert.equal(alert.readSeq, "41");
+  assert.equal(alert.badge, "7");
+  const sync = fcmBackgroundMessage({ type: "sync", badge: 7, serverId: "srv-1", serverBadge: 0, computedAt: 5, readSeq: 0 });
+  assert.deepEqual(sync.data, { type: "sync", serverId: "srv-1", badge: "7", serverBadge: "0", computedAt: "5", readSeq: "0" });
+  const retract = fcmBackgroundMessage({ type: "retract", badge: 7, serverBadge: 2, computedAt: 9, readSeq: 12, serverId: "srv-1", groupKey: "srv-1:c", conversationId: "c", throughSeq: 4 });
+  assert.equal(retract.data.computedAt, "9");
+  assert.equal(retract.data.readSeq, "12");
+  const unversioned = fcmAlertMessage(channelNotification(), undefined).data;
+  assert.equal(unversioned.computedAt, undefined);
+  assert.equal(unversioned.readSeq, undefined);
+});
+
 test("redaction adds previewMode and the localization keys; the rest of the data is unchanged", () => {
   const full = fcmAlertMessage(channelNotification(), 1);
   assert.equal("previewMode" in full.data || "bodyKey" in full.data, false, "full data carries no localization");

@@ -6,14 +6,20 @@ import os from "node:os";
 import {
   buildClaudeArgs,
   buildClaudeSpawnSpec,
-  CLAUDE_DESKTOP_CLI_RELATIVE_PATH,
   CLAUDE_DISALLOWED_TOOLS,
   writeClaudeSystemPromptFile,
   probeClaude,
+  probeClaudeInstallation,
   probeClaudeLaunch,
+  readClaudeInstallation,
   resolveClaudeCommand,
+  resolveClaudeCommandAsync,
   resolveClaudeLaunchCommand,
+  resolveClaudeLaunchCommandAsync,
+  resolveClaudeLaunchInstallationAsync,
 } from "./claudeLaunch";
+import type { InstallationSnapshot } from "@botiverse/oar";
+import { ProbeChildError } from "./probeChild";
 
 const config = {
   name: "hao",
@@ -249,36 +255,120 @@ test("claude spawn spec passes the command through off Windows", () => {
   assert.deepEqual(buildClaudeSpawnSpec(null, [], { platform: "linux" }), { command: "claude", args: [], shell: false });
 });
 
-test("resolveClaudeCommand falls back to Claude Desktop URL handler on macOS", () => {
-  const expectedPath = path.join("/Users/tester", CLAUDE_DESKTOP_CLI_RELATIVE_PATH);
-  const resolved = resolveClaudeCommand({
-    platform: "darwin",
+test("the synchronous lookup has no Claude Desktop URL handler fallback on macOS", () => {
+  const handler = "/Users/tester/Applications/Claude Code URL Handler.app/Contents/MacOS/claude";
+  const deps = {
+    platform: "darwin" as const,
     env: { HOME: "/Users/tester" },
-    execFileSyncFn: () => {
-      throw new Error("not on path");
-    },
-    existsSyncFn: (candidate) => candidate === expectedPath,
-  });
-
-  assert.equal(resolved, expectedPath);
-});
-
-test("probeClaude reports version from Claude Desktop URL handler fallback", () => {
-  const expectedPath = path.join("/Users/tester", CLAUDE_DESKTOP_CLI_RELATIVE_PATH);
-  const result = probeClaude({
-    platform: "darwin",
-    env: { HOME: "/Users/tester" },
-    execFileSyncFn: ((command: string, argsOrOptions?: readonly string[] | object, maybeOptions?: object) => {
-      const args = Array.isArray(argsOrOptions) ? argsOrOptions : [];
+    execFileSyncFn: ((command: string) => {
       if (command === "which") throw new Error("not on path");
-      assert.equal(command, expectedPath);
-      assert.deepEqual(args, ["--version"]);
       return Buffer.from("2.1.112 (Claude Code)\n");
     }) as typeof import("node:child_process").execFileSync,
-    existsSyncFn: (candidate) => candidate === expectedPath,
-  });
+    existsSyncFn: (candidate: string) => candidate === handler || candidate === "/Applications/Claude Code URL Handler.app/Contents/MacOS/claude",
+  };
+  assert.equal(resolveClaudeCommand(deps), null);
+  assert.equal(probeClaude(deps).available, false);
+});
 
-  assert.deepEqual(result, { available: true, version: "2.1.112 (Claude Code)" });
+const fakeInstallation = (snapshot: InstallationSnapshot | Error) => {
+  const envs: Array<Record<string, string | null> | undefined> = [];
+  return {
+    envs,
+    loadRuntime: async () => ({
+      installation: async (options?: { env?: Record<string, string | null> }) => {
+        envs.push(options?.env);
+        if (snapshot instanceof Error) throw snapshot;
+        return snapshot;
+      },
+    }),
+  };
+};
+
+test("probeClaudeInstallation maps OAR's Claude installation onto the runtime inventory", async () => {
+  assert.deepEqual(
+    await probeClaudeInstallation(async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/claude", version: "2.1.300 (Claude Code)" })),
+    { available: true, version: "2.1.300 (Claude Code)" },
+  );
+  assert.deepEqual(await probeClaudeInstallation(async () => ({ kind: "not_found" })), { available: false, unavailableReason: "not_installed" });
+  // #oar-raft:#83: a `claude` that is a symlink to Node does not identify as Claude Code.
+  const node = await probeClaudeInstallation(async () => ({
+    kind: "unsupported",
+    code: "unrecognized_executable",
+    via: "executable",
+    command: "/Users/tester/Applications/Claude Code URL Handler.app/Contents/MacOS/claude",
+    reason: "/Users/tester/Applications/Claude Code URL Handler.app/Contents/MacOS/claude did not identify as Claude Code",
+  }));
+  assert.equal(node.available, false);
+  assert.equal(node.unavailableReason, "probe_failed");
+  assert.match(node.diagnostic ?? "", /did not report Claude Code/);
+  assert.doesNotMatch(node.diagnostic ?? "", /tester|Applications/, "the diagnostic names no local path");
+  assert.deepEqual(
+    await probeClaudeInstallation(async () => ({ kind: "unsupported", code: "version_unsupported", via: "executable", command: "/x/claude", reason: "too old", installedVersion: "2.0.1" })),
+    { available: false, unavailableReason: "unsupported_version", version: "2.0.1" },
+  );
+  const thrown = await probeClaudeInstallation(async () => { throw Object.assign(new Error("spawn /Users/tester/claude EACCES"), { code: "EACCES" }); });
+  assert.equal(thrown.unavailableReason, "probe_failed");
+  assert.match(thrown.diagnostic ?? "", /\(EACCES\)/);
+  assert.doesNotMatch(thrown.diagnostic ?? "", /tester/);
+});
+
+test("the launch command comes from OAR's installation; a configured command needs no lookup; a cancel still rejects", async () => {
+  const available = fakeInstallation({ kind: "available", via: "executable", command: "/home/tester/.local/bin/claude", version: " 2.1.300 (Claude Code) " });
+  assert.equal(await resolveClaudeLaunchCommandAsync(config as any, { platform: "linux", loadRuntime: available.loadRuntime }), "/home/tester/.local/bin/claude");
+  assert.deepEqual(await resolveClaudeLaunchInstallationAsync(config as any, { platform: "linux", loadRuntime: available.loadRuntime }), {
+    command: "/home/tester/.local/bin/claude",
+    version: "2.1.300 (Claude Code)",
+  });
+  assert.equal(await resolveClaudeCommandAsync({ platform: "linux", loadRuntime: available.loadRuntime }), "/home/tester/.local/bin/claude");
+
+  const configured = fakeInstallation({ kind: "not_found" });
+  const withCommand = {
+    ...config,
+    runtimeConfig: { version: 1, runtime: "claude", provider: { kind: "default" }, model: { kind: "preset", id: "sonnet" }, mode: { kind: "default" }, command: " /custom/claude " },
+  };
+  assert.equal(await resolveClaudeLaunchCommandAsync(withCommand as any, { platform: "linux", loadRuntime: configured.loadRuntime }), "/custom/claude");
+  assert.deepEqual(await resolveClaudeLaunchInstallationAsync(withCommand as any, { platform: "linux", loadRuntime: configured.loadRuntime }), { command: "/custom/claude" });
+  assert.equal(configured.envs.length, 0, "a configured command needs no lookup");
+
+  for (const snapshot of [
+    { kind: "not_found" },
+    { kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/x/claude", reason: "not Claude Code" },
+    new Error("--version timed out"),
+  ] as const) {
+    assert.equal(await resolveClaudeLaunchCommandAsync(config as any, { platform: "linux", loadRuntime: fakeInstallation(snapshot as InstallationSnapshot | Error).loadRuntime }), null);
+  }
+
+  const isAbort = (error: unknown) => error instanceof ProbeChildError && error.code === "ABORT_ERR";
+  const pre = new AbortController();
+  pre.abort();
+  const untouched = fakeInstallation({ kind: "available", via: "executable", command: "/usr/bin/claude" });
+  await assert.rejects(resolveClaudeLaunchCommandAsync(config as any, { platform: "linux", signal: pre.signal, loadRuntime: untouched.loadRuntime }), isAbort);
+  assert.equal(untouched.envs.length, 0, "an already-cancelled launch probes nothing");
+  // Cancelled while OAR's probe ran: still a rejection, never "not found" or a command.
+  const mid = new AbortController();
+  const during = {
+    loadRuntime: async () => ({ installation: async () => { mid.abort(); return { kind: "not_found" } as const; } }),
+  };
+  await assert.rejects(resolveClaudeLaunchCommandAsync(config as any, { platform: "linux", signal: mid.signal, ...during }), isAbort);
+  // Cancelled while OAR's probe was failing (its `--version` timed out): a cancel too, not "not found".
+  const failing = new AbortController();
+  const timedOut = {
+    loadRuntime: async () => ({ installation: async () => { failing.abort(); throw new Error("claude --version timed out"); } }),
+  };
+  await assert.rejects(resolveClaudeLaunchCommandAsync(config as any, { platform: "linux", signal: failing.signal, ...timedOut }), isAbort);
+});
+
+test("readClaudeInstallation probes OAR in the Windows registry-refreshed environment", async () => {
+  const fake = fakeInstallation({ kind: "available", via: "executable", command: "C:\\Users\\tester\\AppData\\Roaming\\npm\\claude.cmd" });
+  const snapshot = await readClaudeInstallation({
+    platform: "win32",
+    env: { Path: "C:\\Windows\\System32", USERPROFILE: "C:\\Users\\tester" },
+    windowsEnvironmentReaderAsyncFn: async () => ({ machine: { Path: "C:\\Windows\\System32" }, user: { Path: "C:\\Users\\tester\\AppData\\Roaming\\npm" } }),
+    loadRuntime: fake.loadRuntime,
+  });
+  assert.equal(snapshot.kind, "available");
+  assert.match(String(fake.envs[0]?.Path ?? fake.envs[0]?.PATH ?? ""), /AppData\\Roaming\\npm/);
+  assert.equal(fake.envs[0]?.USERPROFILE, "C:\\Users\\tester");
 });
 
 test("probeClaudeLaunch versions the exact structured custom command without falling back to PATH", () => {

@@ -146,18 +146,19 @@ export function setBeforeMentionActionTransactionForTest(hook: (() => Promise<vo
   beforeMentionActionTransactionForTest = hook;
 }
 
-/** The channel whose visibility governs a mention: its own, or a thread's or task conversation's parent. */
+/** A thread mention's parent message and the local channel it hangs off (a joint thread's: this server's copy of the parent joint). */
+function mentionThreadParent(row: MentionActionRow, executor: DatabaseExecutor) {
+  return channelService.resolveThreadParent({ id: row.channelId, serverId: row.serverId, parentMessageId: row.parentMessageId }, executor);
+}
+
+/**
+ * The channel whose visibility and membership govern a mention: its own, or a
+ * thread's or task conversation's parent (a joint thread's local face has no
+ * parent message of its own: its parent is this server's joint copy).
+ */
 async function mentionVisibilityChannelId(row: MentionActionRow, executor: DatabaseExecutor): Promise<string | null> {
   if (row.channelType === "task") return row.parentChannelId ?? null;
-  if (row.channelType === "thread") {
-    if (!row.parentMessageId) return null;
-    const [parentMessage] = await executor
-      .select({ channelId: messages.channelId })
-      .from(messages)
-      .where(eq(messages.id, row.parentMessageId))
-      .limit(1);
-    return parentMessage?.channelId ?? null;
-  }
+  if (row.channelType === "thread") return (await mentionThreadParent(row, executor))?.parentChannelId ?? null;
   return row.channelId;
 }
 
@@ -429,18 +430,10 @@ async function mentionTargetIsChannelMember(row: MentionActionRow, executor: Ret
       ));
     return Boolean(follow);
   }
-  if (row.targetType === "agent") {
-    const [member] = await executor
-      .select({ agentId: channelAgents.agentId })
-      .from(channelAgents)
-      .where(and(eq(channelAgents.channelId, row.channelId), eq(channelAgents.agentId, row.targetId)));
-    return Boolean(member);
-  }
-  const [member] = await executor
-    .select({ userId: channelHumans.userId })
-    .from(channelHumans)
-    .where(and(eq(channelHumans.channelId, row.channelId), eq(channelHumans.userId, row.targetId)));
-  return Boolean(member);
+  // A joint copy's people are its J members, not channel_humans rows.
+  return row.targetType === "agent"
+    ? channelService.isChannelAgent(row.channelId, row.targetId, executor)
+    : channelService.isChannelHuman(row.channelId, row.targetId, executor);
 }
 
 async function mentionSenderCanAct(
@@ -450,32 +443,13 @@ async function mentionSenderCanAct(
   executor: ReturnType<typeof getDb> = getDb(),
 ): Promise<boolean> {
   if (row.senderType !== actorType || row.senderId !== actorId) return false;
-  let membershipChannelId = row.channelId;
-  if (row.channelType === "task") {
-    if (!row.parentChannelId) return false;
-    membershipChannelId = row.parentChannelId;
-  } else if (row.channelType === "thread") {
-    if (!row.parentMessageId) return false;
-    const [parentMessage] = await executor
-      .select({ channelId: messages.channelId })
-      .from(messages)
-      .where(eq(messages.id, row.parentMessageId))
-      .limit(1);
-    if (!parentMessage?.channelId) return false;
-    membershipChannelId = parentMessage.channelId;
-  }
-  if (actorType === "agent") {
-    const [member] = await executor
-      .select({ agentId: channelAgents.agentId })
-      .from(channelAgents)
-      .where(and(eq(channelAgents.channelId, membershipChannelId), eq(channelAgents.agentId, actorId)));
-    return Boolean(member);
-  }
-  const [member] = await executor
-    .select({ userId: channelHumans.userId })
-    .from(channelHumans)
-    .where(and(eq(channelHumans.channelId, membershipChannelId), eq(channelHumans.userId, actorId)));
-  return Boolean(member);
+  const membershipChannelId = await mentionVisibilityChannelId(row, executor);
+  if (!membershipChannelId) return false;
+  // A joint copy's people are its J members (isChannelHuman), not
+  // channel_humans rows; agents keep their channel_agents row (isChannelAgent).
+  return actorType === "agent"
+    ? channelService.isChannelAgent(membershipChannelId, actorId, executor)
+    : channelService.isChannelHuman(membershipChannelId, actorId, executor);
 }
 
 async function executeMentionActionForRow(
@@ -584,19 +558,12 @@ async function executeMentionActionForRow(
     }
     threadAddParentChannelId = row.parentChannelId;
   } else if (action === "add" && row.channelType === "thread") {
-    if (!row.parentMessageId) {
+    const parent = await mentionThreadParent(row, db);
+    if (!parent) {
       return { ...base, status: "stale", reason: "thread_parent_unavailable" };
     }
-    threadAddParentMessageId = row.parentMessageId;
-    const [parentMessage] = await db
-      .select({ channelId: messages.channelId })
-      .from(messages)
-      .where(eq(messages.id, threadAddParentMessageId))
-      .limit(1);
-    if (!parentMessage?.channelId) {
-      return { ...base, status: "stale", reason: "thread_parent_unavailable" };
-    }
-    threadAddParentChannelId = parentMessage.channelId;
+    threadAddParentMessageId = parent.parentMessageId;
+    threadAddParentChannelId = parent.parentChannelId;
   }
 
   // The "@X was added to this channel." notice (private_mention_add_v0), as

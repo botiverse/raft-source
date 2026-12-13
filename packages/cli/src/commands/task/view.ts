@@ -7,6 +7,7 @@ import type { Command } from "commander";
 import { formatAgentTaskView } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
+import { cliDeclaresMessageFrames } from "../../client";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
@@ -49,7 +50,8 @@ export const taskViewCommand = defineCommand(
     if (!res.data) {
       throw new CliError({ code: "INVALID_JSON_RESPONSE", message: "Agent API taskView returned an empty response body" });
     }
-    writeText(ctx.io, adoptCliReplyText(`${formatAgentTaskView(res.data)}\n`));
+    // The writing this CLI declared on the request (`message-frames@1`), not the writers' compiled switch.
+    writeText(ctx.io, adoptCliReplyText(`${formatAgentTaskView(res.data, "cli", cliDeclaresMessageFrames())}\n`));
   },
 );
 

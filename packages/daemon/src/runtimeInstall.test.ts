@@ -7,6 +7,7 @@ import type { RuntimeInstallPlan, RuntimeInstallResult } from "@botiverse/raft-s
 
 import { RuntimeAuthHost } from "./runtimeAuth/runtimeAuthHost";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
+import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
 import { answeredOutputTail, failureTrace, installResultForServer, installTarget, oarEventReason, OUTPUT_TAIL_CHARS, outputTail, redactInstallOutput, RuntimeInstallHost, runtimeInstallable } from "./runtimeInstall";
 import type { InstallFailureTrace } from "./runtimeInstall";
 
@@ -156,14 +157,12 @@ test("the installer gets the 10 min bound and, for a runtime without release lin
   assert.deepEqual(given, [{ timeoutMs: 10 * 60_000 }]);
 });
 
-test("Kimi Code and Pi answer unsupported without loading anything; so does a runtime with no installer or not run on this platform", async () => {
-  for (const runtime of ["kimi", "pi"] as const) {
-    const t = host(async () => assert.fail("nothing to load"));
-    await t.installHost.plan("p", runtime);
-    await t.installHost.install("i", runtime);
-    assert.deepEqual(t.sent.map((message) => message.result), [{ kind: "unsupported", reason: "bundled" }, { kind: "unsupported", reason: "bundled" }], runtime);
-    assert.equal(t.rescans(), 0);
-  }
+test("Kimi Code answers unsupported without loading anything; so does a runtime with no installer or not run on this platform", async () => {
+  const t = host(async () => assert.fail("nothing to load"));
+  await t.installHost.plan("p", "kimi");
+  await t.installHost.install("i", "kimi");
+  assert.deepEqual(t.sent.map((message) => message.result), [{ kind: "unsupported", reason: "bundled" }, { kind: "unsupported", reason: "bundled" }], "kimi");
+  assert.equal(t.rescans(), 0);
 
   const noInstaller = host({ installation: notFound });
   await noInstaller.installHost.install("i", "codex");
@@ -208,11 +207,11 @@ test("a version that is not a plain release version is left out", () => {
   );
 });
 
-test("installable: an installer, a planner and a probe, and no release lines or the one Raft installs; never Kimi Code or Pi", () => {
+test("installable: an installer, a planner and a probe, and no release lines or the one Raft installs; never Kimi Code", () => {
   const full = { installation: notFound, installPlan: async () => PLAN, install: async () => assert.fail("never run") };
   assert.equal(runtimeInstallable("claude", full), true);
   assert.equal(runtimeInstallable("kimi", full), false);
-  assert.equal(runtimeInstallable("pi", full), false);
+  assert.equal(runtimeInstallable("pi", full), true);
   assert.equal(runtimeInstallable("codex", { installation: notFound }), false);
   assert.equal(runtimeInstallable("opencode", { ...full, installLines: [{ line: "v1", description: "OpenCode 1" }, { line: "v2", description: "OpenCode 2" }] }), true);
   assert.equal(runtimeInstallable("opencode", { ...full, installLines: [{ line: "v3", description: "OpenCode 3" }] }), false, "not the line Raft installs");
@@ -225,6 +224,7 @@ function authHost(serverReadsInstallable: boolean, platform: NodeJS.Platform = "
   const runtimes: Record<string, Partial<Runtime>> = {
     claude: { ...full, installation: async () => executable, authStatus: async () => ({ kind: "logged_out", source: "x" }) },
     grok: { ...full, authStatus: async () => ({ kind: "logged_out", source: "x" }) },
+    pi: { ...full },
     qwen: { ...full },
     // Detection missed it, but OAR's probe finds it: not offered.
     qoder: { ...full, installation: async () => executable },
@@ -252,12 +252,12 @@ test("a status report names the not-installed runtimes this Computer can install
   const all = ["claude", "codex", "kimi", "grok", "qwen", "qoder", "opencode", "antigravity", "pi"] as const;
   const reading = authHost(true);
   const report = await reading.instance.collectStatus(all, ["claude", "kimi-sdk"]);
-  assert.deepEqual(report.installable, ["grok", "qwen", "opencode"], "claude is installed, codex has no installer, Kimi Code and Pi never, qoder's probe finds it, opencode on its 2.x line, antigravity's lines are none Raft installs");
-  assert.ok(!reading.loads.includes("kimi") && !reading.loads.includes("pi"), "Kimi Code and Pi are never loaded for it");
+  assert.deepEqual(report.installable, ["grok", "qwen", "opencode", "pi"], "claude is installed, codex has no installer, Kimi Code never, qoder's probe finds it, opencode on its 2.x line, antigravity's lines are none Raft installs, pi external CLI is installable");
+  assert.ok(!reading.loads.includes("kimi"), "Kimi Code is never loaded for it");
 
   const windows = authHost(true, "win32");
   const onWindows = await windows.instance.collectStatus(all, ["claude", "kimi-sdk"]);
-  assert.deepEqual(onWindows.installable, ["grok", "opencode"], "Qwen Code does not run on Windows; OpenCode does");
+  assert.deepEqual(onWindows.installable, ["grok", "opencode", "pi"], "Qwen Code does not run on Windows; OpenCode and Pi do");
 
   const older = authHost(false);
   const plain = await older.instance.collectStatus(["claude", "grok"], ["claude"]);
@@ -287,6 +287,33 @@ test("DeepSeek Harness (OAR's real dsh runtime: an npm installer, no release lin
     assert.deepEqual((await host("win32").collectStatus(["dsh"], [])).installable, [], "the OAR host, and so DSH, does not run on Windows");
   } finally {
     if (previous === undefined) delete process.env.OAR_DSH_BIN; else process.env.OAR_DSH_BIN = previous;
+  }
+});
+
+test("Bottega (OAR's real bottega runtime: npm's global @botiverse/bottega, as DSH) is offered for Install where OAR finds no bottega; never on Windows", async () => {
+  assert.equal(runtimeInstallable("bottega", bottegaRuntime), true);
+  // Pinned to a path that does not exist: OAR looks nowhere else (no bundled copy, PATH or npm global bin).
+  const previous = process.env.OAR_BOTTEGA_BIN;
+  process.env.OAR_BOTTEGA_BIN = path.join(os.tmpdir(), `raft-no-such-bottega-${process.pid}`);
+  const host = (platform: NodeJS.Platform) => new RuntimeAuthHost({
+    loadRuntime: async (id) => (id === "bottega" ? bottegaRuntime : assert.fail(`only bottega is read here, not ${id}`)),
+    loadProviderAuth: async () => null,
+    kimiStatus: async () => ({ kind: "logged_out" }),
+    loadKimiAuth: async () => assert.fail("no Kimi sign-in here"),
+    send: () => {},
+    recordEvent: () => {},
+    now: () => 1_000,
+    serverReads: () => ["bottega"],
+    serverReadsInstallable: () => true,
+    platform,
+  });
+  try {
+    const report = await host("linux").collectStatus(["bottega"], []);
+    assert.deepEqual(report.runtimes.bottega, { kind: "unavailable", reason: "not_installed" });
+    assert.deepEqual(report.installable, ["bottega"]);
+    assert.deepEqual((await host("win32").collectStatus(["bottega"], [])).installable, [], "the OAR host, and so Bottega, does not run on Windows");
+  } finally {
+    if (previous === undefined) delete process.env.OAR_BOTTEGA_BIN; else process.env.OAR_BOTTEGA_BIN = previous;
   }
 });
 

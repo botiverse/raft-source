@@ -24,7 +24,13 @@ export function artifactReaderScope(): string | null {
  * (no server of the reader's stands behind it). Null without a person.
  */
 export function artifactReaderScopeIn(serverId: string | null): string | null {
-  const person = accessTokenSubject(localStorage.getItem("slock_access_token"));
+  let token: string | null = null;
+  try {
+    token = localStorage.getItem("slock_access_token");
+  } catch {
+    token = null;
+  }
+  const person = accessTokenSubject(token);
   // Not knowing who reads (no readable token here, e.g. a cookie session) is never one shared scope (Tenny).
   return person === null ? null : `${serverId ?? OUTSIDER}|${person}`;
 }

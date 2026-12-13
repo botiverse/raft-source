@@ -5,7 +5,7 @@
 // survives `stop --jobs`.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROC_JOB_LEDGER_FILE, type ProcJobLedgerEntry } from "@botiverse/raft-shared";
@@ -18,6 +18,7 @@ import {
   formatProcJobsStopped,
   listRunningProcJobs,
   readProcJobIdentity,
+  removeProcJobSpecs,
   stopRunningProcJobs,
   type RunningProcJob,
 } from "./procJobs";
@@ -220,4 +221,34 @@ test.skipIf(!posix)("stop --jobs kills a job that ignores SIGTERM after the grac
   const result = await stopRunningProcJobs(home, { graceMs: 300 });
   assert.deepEqual(result.killed.map((job) => job.name), ["stubborn"]);
   assert.equal(groupAlive(child.pid!), false);
+});
+
+// #proj-raft-computer:#166: stop --jobs ends restart policies too. RED proof
+// (reverse-verified by reading): drop removeProcJobSpecs from
+// stopRunningProcJobs and the next daemon starts the stopped job again.
+test.skipIf(!posix)("stop --jobs removes every restarting job's spec (running, exited or about to start again) before it signals, so no daemon starts them again", async () => {
+  const home = newHome();
+  const pid = startJob();
+  const plainPid = startJob();
+  const now = Date.now();
+  writeLedger(home, "machine-a", [
+    await entry(AGENT, "watcher", pid, now, { restart: "always" }),
+    { ...(await entry(AGENT, "due", pid, now)), pid: 999_999, pgid: 999_999, startIdentity: "linux:1", state: "exited", restart: "on-failure:3", restartAtMs: now + 1_000 },
+    await entry(OTHER, "plain", plainPid, now),
+  ]);
+  const specDir = join(home, "machines", "machine-a", "proc", AGENT);
+  mkdirSync(specDir, { recursive: true });
+  for (const name of ["watcher", "due"]) writeFileSync(join(specDir, `${name}.spec.json`), "{}");
+  const order: string[] = [];
+  const result = await stopRunningProcJobs(home, {
+    graceMs: 2_000,
+    removeFile: (file) => { order.push(`rm ${file.slice(home.length)}`); rmSync(file, { force: true }); },
+    kill: (target, signal) => { if (signal !== 0) order.push(`kill ${signal}`); process.kill(target, signal); },
+  });
+  assert.equal(result.stopped.length + result.killed.length, 2, "both running jobs");
+  assert.equal(existsSync(join(specDir, "watcher.spec.json")), false);
+  assert.equal(existsSync(join(specDir, "due.spec.json")), false);
+  assert.ok(order.indexOf("kill SIGTERM") > order.findIndex((step) => step.startsWith("rm ")), order.join(", "));
+  assert.equal(order.filter((step) => step.startsWith("rm ")).length, 2, "only entries with a policy");
+  assert.equal(removeProcJobSpecs(newHome()), 0, "no machines: nothing");
 });

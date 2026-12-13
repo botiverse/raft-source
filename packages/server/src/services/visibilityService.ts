@@ -8,17 +8,13 @@
 //   batched canUserAccessChannel: guests, #all, DMs, joint, threads);
 // - conversations, agents: channelService.filterAgentAccessibleChannelIds (the
 //   batched canAgentAccessChannel, pinned to the agent's own server);
-// - conversations, an assistant acting for its owner (RFC 080 `delegated`):
-//   the owner's human rules, minus the DMs the owner's assistant may not read
-//   (assistantDmScope, RFC 077 §3.1);
 // - the server: its non-guest members (the actor's server role, through lib/actorPermissions) and its
 //   live agents (channelService.isLiveAgentOfServer, the same pin). Guests
 //   never see a server home, nor does anyone through another server;
 // - public: everyone.
 // Objects that name their own home (Artifacts) go through canViewHomedObjects:
 // the same answers, plus the actor's standing in the server, top-level homes
-// only, and the orphan rule (its author, the author agent's manager, the
-// server's owners and admins) for an object whose home conversation is gone:
+// only, and the orphan rule (its author, the server's owners and admins) for an object whose home conversation is gone:
 // soft-deleted, or hard-deleted (the app's foreign key set its channel to
 // NULL; an `orphan` home). An object homed in a joint channel names the
 // joint's canonical channel, and each server sees it through its own
@@ -45,24 +41,17 @@ import {
 } from "./channelService";
 import { resolveActorContext } from "../lib/actorPermissions";
 import { onlineMoveCanonicalsForRoots } from "./channelConversionReadScope";
-import { dmScopeOf, readableOwnerDmPolicy } from "./assistantDmScope";
 
 /**
- * Who is looking, and through which server.
- *
- * `delegated` (RFC 080): an assistant acting for its owner. `id` is the
- * owner, whose visibility applies; `agentId` is the assistant, whose owner's
- * DM switch and own DM with the owner narrow it. Branch on `type` with a
- * `switch` ending in `assertNeverViewActor`, never a two-way `=== "user"`
- * test: a `delegated` actor must not fall into the user or agent branch.
+ * Who is looking, and through which server. Branch on `type` with a `switch`
+ * ending in `assertNeverViewActor`.
  */
 export type ViewActor =
   | { type: "user"; id: string; serverId: ServerId }
-  | { type: "agent"; id: string; serverId: ServerId }
-  | { type: "delegated"; id: string; agentId: string; serverId: ServerId };
+  | { type: "agent"; id: string; serverId: ServerId };
 
-/** A person or an agent looking for themselves (not `delegated`): the actors named as people of a server. */
-export type ServerViewActor = Exclude<ViewActor, { type: "delegated" }>;
+/** A person or an agent looking for themselves: the actors named as people of a server. */
+export type ServerViewActor = ViewActor;
 
 export function assertNeverViewActor(actor: never): never {
   throw new Error(`unhandled ViewActor type: ${(actor as { type?: unknown }).type}`);
@@ -153,11 +142,6 @@ async function serverStanding(actor: ViewActor, executor: DatabaseExecutor): Pro
       return { type: "user", role: (await resolveActorContext(actor.serverId, "user", actor.id, executor)).serverRole };
     case "agent":
       return { type: "agent", live: await isLiveAgentOfServer(actor.id, actor.serverId, executor) };
-    case "delegated":
-      // RFC 080 hasn't decided what an assistant acting for its owner may do with
-      // objects that name their own home: no standing of its own (not a member),
-      // so server homes, orphans and managing them stay closed to it.
-      return { type: "user", role: null };
     default:
       return assertNeverViewActor(actor);
   }
@@ -377,9 +361,7 @@ const TOP_LEVEL_CONVERSATION_TYPES: ReadonlySet<string> = new Set(["channel", "p
  *   that was soft-deleted, or a joint the object's server was in and has
  *   left: disconnected, its projection deleted, the joint closed;
  *   jointHomeRecords) is seen only by its author (a non-guest member or
- *   live agent), the human who manages an agent author (the owner of a
- *   personal assistant, otherwise its human creator; a non-guest member) and
- *   the server's owners and admins. Guests never. Another server's orphan:
+ *   live agent) and the server's owners and admins. Guests never. Another server's orphan:
  *   nobody.
  */
 export async function canViewHomedObjects(
@@ -447,26 +429,10 @@ export async function canViewHomedObjects(
     return orphaned ? [{ index, object }] : [];
   });
   if (orphans.length === 0 || !isFullMember(actor, standing)) return visible;
-  // A full member here: a person has a role (a delegated actor stands as no member, so never gets here), an agent none.
-  const role = roleOf(standing);
-  const admin = isAdminOrOwner(role);
-  const managedAgentIds = new Set<string>();
-  const authorAgentIds = role !== null && !admin
-    ? [...new Set(orphans.flatMap(({ object }) => agentIdOf(object.author) ?? []))]
-    : [];
-  if (authorAgentIds.length > 0) {
-    const authorAgents = await executor
-      .select({ id: agents.id, assistantOwnerUserId: agents.assistantOwnerUserId })
-      .from(agents)
-      .where(and(sql`${agents.id} = ANY(${uuidArray(authorAgentIds)})`, eq(agents.serverId, actor.serverId)));
-    for (const agent of authorAgents) {
-      if (agentManager(agent) === actor.id) managedAgentIds.add(agent.id);
-    }
-  }
+  // A full member here: a person has a role, an agent none.
+  const admin = isAdminOrOwner(roleOf(standing));
   for (const { index, object } of orphans) {
-    visible[index] = (object.author.type === actor.type && object.author.id === actor.id)
-      || admin
-      || managedAgentIds.has(agentIdOf(object.author) ?? "");
+    visible[index] = (object.author.type === actor.type && object.author.id === actor.id) || admin;
   }
   return visible;
 }
@@ -474,23 +440,21 @@ export async function canViewHomedObjects(
 /**
  * What canManageHomedObject is asked for: moving the object to a larger
  * home, deleting it, or moderating it (taking it down and restoring it: the
- * server's owners and admins only, never its author or an agent's manager as
- * such).
+ * server's owners and admins only, never its author as such).
  */
 export type HomedObjectManagement = "widen" | "delete" | "moderate";
 
 /**
  * Whether the actor may manage an object homed in `object.serverId` (move it
- * to a larger home, delete it): its author, the human who manages a live
- * agent author (agentManager), and the server's owners and admins. Only
+ * to a larger home, delete it): its author and the server's owners and
+ * admins. Only
  * through the object's own server (another server of a joint conversation
  * never may) and only while the actor stands in it: an author who left loses
- * it and the owners and admins take over, as does a deleted agent author's
- * manager. Deleting needs a member of any role (a guest deletes their own)
+ * it and the owners and admins take over. Deleting needs a member of any role (a guest deletes their own)
  * or a live agent; widening shows the object to more people, so it needs a
  * non-guest member or a live agent (a guest never widens, not even their
  * own). Moderating (`moderate`: taking it down, restoring it) is the
- * owners' and admins' alone, its author or an agent's manager never as such.
+ * owners' and admins' alone, its author never as such.
  * Seeing the object is not part of it: a caller that needs both checks
  * canViewHomedObjects too. Two queries at most.
  */
@@ -505,8 +469,8 @@ export async function canManageHomedObject(
 
 /**
  * canManageHomedObject for several actions at once, one answer per action in
- * input order, by the same rule in the same two queries at most (the actor's
- * standing and an agent author's manager read once for all of them).
+ * input order, by the same rule in the same query (the actor's standing,
+ * read once for all of them).
  */
 export async function canManageHomedObjectActions(
   actor: ViewActor,
@@ -551,77 +515,11 @@ async function manageAnswers(
   if (actions.length === 0) return none;
   const stands = actions.map((action) => (action === "delete" ? standsInServer(standing) : isFullMember(actor, standing)));
   if (!stands.some(Boolean)) return none;
-  // Moderating is the owners' and admins' alone: as its author or an agent's manager, never.
+  // Moderating is the owners' and admins' alone: as its author, never.
   const unlessModerating = (allowed: boolean, index: number) => allowed && actions[index] !== "moderate";
-  const role = roleOf(standing);
-  if (isAdminOrOwner(role)) return stands;
+  if (isAdminOrOwner(roleOf(standing))) return stands;
   if (object.author.type === actor.type && object.author.id === actor.id) return stands.map(unlessModerating);
-  // Beyond its author, only people: a member's role (an agent, and a delegated actor, have none here).
-  if (role === null) return none;
-  const authorAgent = agentIdOf(object.author);
-  if (authorAgent === null) return none;
-  const manages = (await agentManagerOf(authorAgent, actor.serverId, { executor })) === actor.id;
-  return stands.map((allowed, index) => unlessModerating(allowed && manages, index));
-}
-
-/** The human who manages an agent: the owner of a personal assistant; an ordinary agent has none. */
-function agentManager(agent: { assistantOwnerUserId: string | null }): string | null {
-  return agent.assistantOwnerUserId;
-}
-
-/**
- * The human who manages a live agent of `serverId` (agentManager), by user
- * id; null when it has none (any agent that is not a personal assistant) or
- * is no live agent of that server. One query.
- */
-export async function agentManagerOf(agentId: string, serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<string | null> {
-  const [agent] = await (opts?.executor ?? getDb())
-    .select({ assistantOwnerUserId: agents.assistantOwnerUserId })
-    .from(agents)
-    .where(and(eq(agents.id, agentId), eq(agents.serverId, serverId), isNull(agents.deletedAt)))
-    .limit(1);
-  return agent ? agentManager(agent) : null;
-}
-
-/**
- * agentManagerOf turned the other way: the live agents of `serverId` whose
- * manager (agentManager) is `userId`, by id (their personal assistant). One
- * query (idx_agents_server_assistant_owner).
- */
-export async function agentsManagedBy(userId: string, serverId: ServerId, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
-  const rows = await (opts?.executor ?? getDb())
-    .select({ id: agents.id })
-    .from(agents)
-    .where(and(
-      eq(agents.serverId, serverId),
-      isNull(agents.deletedAt),
-      eq(agents.assistantOwnerUserId, userId),
-    ));
-  return rows.map((row) => row.id);
-}
-
-/**
- * Live personal assistants and their human owners (optionally scoped to one server),
- * for backfilling subscriptions on existing assistant-authored Artifacts (#386).
- */
-export async function liveAssistantOwners(
-  opts?: { serverId?: ServerId; executor?: DatabaseExecutor },
-): Promise<Array<{ agentId: string; serverId: ServerId; ownerUserId: string }>> {
-  const rows = await (opts?.executor ?? getDb())
-    .select({
-      agentId: agents.id,
-      serverId: agents.serverId,
-      ownerUserId: agents.assistantOwnerUserId,
-    })
-    .from(agents)
-    .where(and(
-      isNull(agents.deletedAt),
-      isNotNull(agents.assistantOwnerUserId),
-      opts?.serverId ? eq(agents.serverId, opts.serverId) : undefined,
-    ));
-  return rows
-    .filter((row): row is { agentId: string; serverId: string; ownerUserId: string } => row.ownerUserId !== null)
-    .map((row) => ({ agentId: row.agentId, serverId: row.serverId as ServerId, ownerUserId: row.ownerUserId }));
+  return none;
 }
 
 /**
@@ -690,8 +588,8 @@ export async function homeMatchesServerAudience(
  * server's actors through that server's active projection of the joint
  * (jointHomeProjections) while the object's server is in it too; an orphan
  * (an `orphan` home, a joint the object's server has left, or a soft-deleted home
- * conversation of the object's server) is seen by its author, the author
- * agent's manager and the object's server's owners and admins, guests never.
+ * conversation of the object's server) is seen by its author and the
+ * object's server's owners and admins, guests never.
  * visibility.db.test.ts holds both forms to the same matrix.
  * `requireStanding`: only actors who stand in the object's server, whatever
  * the home (as standsInOwnServer), for callers that name people of the
@@ -821,16 +719,9 @@ async function viewersInServer(
     }
   }
   // An orphan of `serverId`, the object's server.
-  let manager: string | null = null;
-  const authorAgent = agentIdOf(object.author);
-  if (authorAgent !== null) {
-    const [author] = await db.select({ assistantOwnerUserId: agents.assistantOwnerUserId })
-      .from(agents).where(and(eq(agents.id, authorAgent), eq(agents.serverId, serverId))).limit(1);
-    manager = author ? agentManager(author) : null;
-  }
   return actors.map((actor) => fullMember(actor) && (
     (actor.type === object.author.type && actor.id === object.author.id)
-    || (agentIdOf(actor) === null && (isAdminOrOwner(roles.get(actor.id)) || (authorAgent !== null && manager === actor.id)))
+    || (agentIdOf(actor) === null && isAdminOrOwner(roles.get(actor.id)))
   ));
 }
 
@@ -840,40 +731,9 @@ async function filterVisibleChannelIds(actor: ViewActor, channelIds: readonly st
       return filterUserAccessibleChannelIds(channelIds, actor.id, actor.serverId, { executor });
     case "agent":
       return filterAgentAccessibleChannelIds(channelIds, actor.id, actor.serverId, { executor });
-    case "delegated": {
-      const ownerVisible = await filterUserAccessibleChannelIds(channelIds, actor.id, actor.serverId, { executor });
-      return withoutUnreadableOwnerDms(actor, ownerVisible, executor);
-    }
     default:
       return assertNeverViewActor(actor);
   }
-}
-
-/**
- * The owner-visible ids a delegated actor may still read: DM-scoped ones
- * (a DM, or a thread or task conversation under one) only when the owner lets
- * the assistant read DMs, and never the assistant's own DM with the owner.
- * Read live on every call (the owner's switch takes effect on the next read).
- * An unresolvable DM scope fails closed (dmScopeOf).
- */
-async function withoutUnreadableOwnerDms(
-  actor: Extract<ViewActor, { type: "delegated" }>,
-  visible: Set<string>,
-  executor: DatabaseExecutor,
-): Promise<Set<string>> {
-  if (visible.size === 0) return visible;
-  const policy = await readableOwnerDmPolicy({ agentId: actor.agentId, serverId: actor.serverId, ownerUserId: actor.id });
-  const rows = await executor
-    .select({ id: channels.id, serverId: channels.serverId, type: channels.type, parentMessageId: channels.parentMessageId, parentChannelId: channels.parentChannelId })
-    .from(channels)
-    .where(inArray(channels.id, [...visible]));
-  const kept = new Set<string>();
-  for (const row of rows) {
-    const scope = await dmScopeOf(row);
-    if (!scope.dm) { kept.add(row.id); continue; }
-    if (policy !== null && scope.rootChannelId !== null && scope.rootChannelId !== policy.excludedRootChannelId) kept.add(row.id);
-  }
-  return kept;
 }
 
 /**
@@ -900,8 +760,7 @@ export async function visibleRootChannelIds(
   const includeThreads = opts?.includeThreads ?? true;
   // Reject absent humans before reading candidates, matching canView's
   // current server-membership requirement. Agents are pinned to their own
-  // server by filterAgentAccessibleChannelIds. A delegated actor's
-  // candidates are its owner's.
+  // server by filterAgentAccessibleChannelIds.
   const { membership, actorInServer } = candidateScope(actor);
   const result = await db.execute(sql`
     SELECT candidate.id::text AS id, candidate.type, candidate.name, candidate.archived_at
@@ -960,7 +819,7 @@ export async function visibleRootChannelIds(
       ));
     for (const row of rows) jointStorageByLocalId.set(row.localChannelId, row.canonicalChannelId);
   }
-  // An ordinary root in an online move (channel_conversion_online_move_v1)
+  // An ordinary root in an online move
   // keeps its id; its new and moved messages are in its canonical channel.
   if (includeThreads) {
     const ordinaryRootIds = roots.filter((root) => root.type === "channel" || root.type === "private").map((root) => root.id);
@@ -972,7 +831,6 @@ export async function visibleRootChannelIds(
 function candidateScope(actor: ViewActor): { membership: SQL; actorInServer: SQL } {
   switch (actor.type) {
     case "user":
-    case "delegated":
       return {
         membership: sql`SELECT member.channel_id FROM ${channelHumans} member WHERE member.user_id = ${actor.id}`,
         actorInServer: sql`EXISTS (SELECT 1 FROM ${serverMembers} sm WHERE sm.server_id = ${actor.serverId} AND sm.user_id = ${actor.id})`,

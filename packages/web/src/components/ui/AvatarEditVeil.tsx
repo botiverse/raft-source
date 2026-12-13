@@ -26,7 +26,7 @@ export default function AvatarEditVeil({
     <span
       aria-hidden="true"
       data-avatar-edit-veil=""
-      className={`absolute inset-0 flex items-center justify-center rounded-sticker bg-layer-backdrop text-foreground-on-hud transition-opacity ${
+      className={`absolute inset-0 flex items-center justify-center rounded-sticker bg-layer-backdrop text-foreground-on-hud selection-on-dark transition-opacity ${
         busy
           ? "opacity-100"
           : "opacity-0 group-hover/avatar-edit:opacity-100 group-focus-visible/avatar-edit:opacity-100 peer-focus-visible/avatar-edit:opacity-100"

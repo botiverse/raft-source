@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import type { PointerEventHandler, ReactNode, RefObject, TouchEventHandler } from "react";
+import { useCallback, useMemo } from "react";
+import type { MouseEvent, PointerEventHandler, ReactNode, RefObject, TouchEventHandler } from "react";
 import { useIntl } from "react-intl";
 import { Ellipsis, PanelTop } from "lucide-react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
@@ -33,6 +33,11 @@ import { longPressOwnerProps } from "../../lib/longPressOwner";
  * click still opens it. With a pointer, a place is dragged out of it onto the
  * rail, and More and its open menu take a place dragged off the rail
  * (RailPlacesNav): `open` is the nav's, which a drag opens and keeps open.
+ * Choosing a place closes More (`choose`): Base UI's own close on an item's
+ * click doesn't reach it, since each place sits inside its PlaceMenu's
+ * ContextMenu, whose menu is the one the item's click closes. Left open, More
+ * would cover the page the place opened (an App's page in Raft Desktop hides
+ * while a popup overlaps it, useNativeViewPlaceholder).
  * The places scroll inside the menu when they don't fit the window's height
  * (the popup is capped at its available height), with Edit navigation bar
  * kept below them.
@@ -83,6 +88,7 @@ export function RailMore({
   const label = formatMessage({ id: "layout.railPlaces.more" });
   const morePlaces = notOnListBuiltIns.length > 0 || notOnListApps.length > 0;
   const menuProps = { onEdit, onAdd: ready ? onAdd : undefined };
+  const choose = useCallback(() => onOpenChange(false), [onOpenChange]);
   // Below the places, kept in view however many there are; with none, the menu's one item, with no separator.
   const places = overflow.length > 0 || morePlaces;
   const edit = (
@@ -100,7 +106,7 @@ export function RailMore({
             <RailTabButton
               icon={<Ellipsis size={18} />}
               label={label}
-              active={active || open}
+              active={active}
               showDot={dot}
               dotInactiveOnly
               onClick={noop}
@@ -142,8 +148,8 @@ export function RailMore({
               >
                 <MoreDragItem id={place.key} disabled={!ready} held={held === place.key}>
                   {(drag) => (place.kind === "app"
-                    ? <MoreAppItem app={place.app} selected={isSelectedApp(place.app)} drag={drag} />
-                    : <MoreBuiltInItem tab={tab!} drag={drag} />)}
+                    ? <MoreAppItem app={place.app} selected={isSelectedApp(place.app)} drag={drag} onChosen={choose} />
+                    : <MoreBuiltInItem tab={tab!} drag={drag} onChosen={choose} />)}
                 </MoreDragItem>
               </PlaceMenu>
             );
@@ -155,14 +161,14 @@ export function RailMore({
               {notOnListBuiltIns.map((tab) => (
                 <PlaceMenu key={tab.id} label={tab.label} placeKey={tab.id as RailBuiltInPlaceId} onList={false} {...menuProps}>
                   <MoreDragItem id={tab.id as RailBuiltInPlaceId} disabled={!ready} held={held === tab.id}>
-                    {(drag) => <MoreBuiltInItem tab={tab} drag={drag} />}
+                    {(drag) => <MoreBuiltInItem tab={tab} drag={drag} onChosen={choose} />}
                   </MoreDragItem>
                 </PlaceMenu>
               ))}
               {notOnListApps.map((app) => (
                 <PlaceMenu key={app.clientId} label={app.name} app={app} placeKey={`app:${app.clientId}`} onList={false} {...menuProps}>
                   <MoreDragItem id={`app:${app.clientId}`} disabled={!ready} held={held === `app:${app.clientId}`}>
-                    {(drag) => <MoreAppItem app={app} selected={isSelectedApp(app)} drag={drag} />}
+                    {(drag) => <MoreAppItem app={app} selected={isSelectedApp(app)} drag={drag} onChosen={choose} />}
                   </MoreDragItem>
                 </PlaceMenu>
               ))}
@@ -200,13 +206,18 @@ function DraggableMoreItem({ id, disabled, children }: { id: RailPlaceKey; disab
   return <>{children(drag)}</>;
 }
 
-function MoreBuiltInItem({ tab, drag }: { tab: RailBuiltInTab; drag?: MoreItemDrag }) {
+function MoreBuiltInItem({ tab, drag, onChosen }: { tab: RailBuiltInTab; drag?: MoreItemDrag; onChosen: () => void }) {
+  const { onSelect } = tab;
+  const onClick = useCallback((event: MouseEvent) => {
+    onSelect(event);
+    onChosen();
+  }, [onChosen, onSelect]);
   return (
     <DropdownMenuItem
       ref={drag?.setNodeRef}
       onPointerDown={drag?.onPointerDown}
       onTouchStart={drag?.onTouchStart}
-      onClick={tab.onSelect}
+      onClick={onClick}
       data-testid={`left-rail-more-${tab.id}`}
       data-rail-more-place=""
       data-selected={tab.active ? "true" : undefined}

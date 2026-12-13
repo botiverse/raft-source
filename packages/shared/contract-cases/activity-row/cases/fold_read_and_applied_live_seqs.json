@@ -1,0 +1,66 @@
+{
+  "formatVersion": 1,
+  "id": "fold_read_and_applied_live_seqs",
+  "rule": "read_state_fold",
+  "title": "A folded read covering a live message applied since the answer also reads that applied seq",
+  "why": "The fold's events go through the row reducer, so the read clears the applied seq it covers, and an answer below it does not count it again. Web and the app both do this (app: ActivityRowPositionLedger.foldLedgerRead calls readAppliedLocked, mobile#4924). Settled as agreed in #raft-architecture:#60.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "100",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "liveMessage",
+      "seq": "101",
+      "counts": true,
+      "mentionsViewer": false
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 1,
+      "maxReadSeq": "101"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 0,
+        "hasMention": false,
+        "position": "100",
+        "mentionOnly": false
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "events": [
+        "read"
+      ],
+      "row": {
+        "unreadCount": 0,
+        "readSeq": "101"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 0,
+      "position": "101",
+      "readSeq": "101"
+    }
+  }
+}

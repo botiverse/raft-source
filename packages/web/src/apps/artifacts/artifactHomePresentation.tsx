@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import type { IntlShape } from "react-intl";
-import { Globe, Hash, Lock, Users } from "lucide-react";
-import { DirectMessageIcon } from "@botiverse/ricons";
+import { Globe, Hash, Users } from "lucide-react";
+import { DirectMessageIcon, PrivateIcon } from "@botiverse/ricons";
 import type { ArtifactHome } from "@botiverse/raft-shared";
 
 import AvatarSlot from "../../components/ui/AvatarSlot";
@@ -33,7 +33,7 @@ export function artifactHomeIcon(home: ArtifactHome): ReactNode {
   // A Lounge (loungeNamedHome) by the Lounge's glyph, not a #.
   if (isLoungeHome(home)) return <HostLoungeIcon aria-hidden />;
   const type = home.conversation.type;
-  if (type === "private") return <Lock aria-hidden />;
+  if (type === "private") return <PrivateIcon aria-hidden />;
   if (type === "dm") return <DirectMessageIcon aria-hidden />;
   return <Hash aria-hidden />;
 }

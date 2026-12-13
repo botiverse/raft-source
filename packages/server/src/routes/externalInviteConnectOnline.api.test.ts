@@ -9,8 +9,6 @@ import {
   channelExternalInvites,
   channelHumans,
   channels,
-  featureFlagRules,
-  featureFlags,
   jointChannelServers,
   messages,
   serverMembers,
@@ -29,22 +27,16 @@ import { setBeforeOnlineMoveBatchCommitForTest } from "../services/channelConver
 import { setOnlineMoveStepObserverForTest } from "../services/channelConversionPreparation";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { setExternalConnectWorkerProductEventSink } from "../services/externalConnectProductEvents";
-import * as featureFlagService from "../services/featureFlagService";
-import {
-  CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY,
-  EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY,
-} from "../services/featureFlagService";
 import { createMessage } from "../services/messageService";
 import type { ProductEventRow, ProductEventSink } from "../services/productEventScopeDbWriter";
 import { createServer } from "../services/serverService";
 import { createApiTest } from "../test/integration/apiTest";
 import { captureEmails, login, seedUser, sha256 } from "../test/externalInviteFixture";
 
-// An external invite's connection of a private channel on the online move
-// (external_connect_online_move_v1 with channel_conversion_online_move_v1, on
-// the host): through the real routes and the real worker. Either flag off, or
-// a failed read: today's fenced conversion. The online move's failure bound
-// (ONLINE_MOVE_MAX_FAILURES) and how the reservation it carries settles.
+// An external invite's connection of a private channel on the online move:
+// through the real routes and the real worker. The online move's failure
+// bound (ONLINE_MOVE_MAX_FAILURES) and how the reservation it carries
+// settles; a restored failed move's retry is fenced.
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -54,15 +46,6 @@ type Person = Awaited<ReturnType<typeof seedUser>> & { token: string };
 async function person(baseUrl: string, label: string): Promise<Person> {
   const user = await seedUser(`${label}-${randomBytes(4).toString("hex")}`);
   return { ...user, token: await login(baseUrl, user.email) };
-}
-
-/** Allow rules for the host server: the online move's flag, the connect's, or both. */
-async function enableFlags(serverId: string, which: { onlineMove: boolean; externalConnect: boolean }) {
-  for (const [key, on] of [[CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, which.onlineMove], [EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY, which.externalConnect]] as const) {
-    if (!on) continue;
-    await getDb().insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
-    await getDb().insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [serverId] });
-  }
 }
 
 /** A pro host with its owner (the inviter) and an admin, both in a private room holding `history` messages. */
@@ -212,9 +195,8 @@ async function reserveOnline(baseUrl: string, host: Host) {
   return { invitee, target, invite, job };
 }
 
-test("both flags on for the host: the connect rides the online move (no fence, the channel takes writes), shows connecting until the switch, then the worker connects the server", async ({ app }) => {
+test("the connect rides the online move (no fence, the channel takes writes), shows connecting until the switch, then the worker connects the server", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const invitee = await person(app.baseUrl, "cxo-a");
   const target = await seedTarget(invitee);
   const invite = await seedInvite(host, invitee.email);
@@ -261,48 +243,8 @@ test("both flags on for the host: the connect rides the online move (no fence, t
   assert.deepEqual(pageAfter.servers?.map((server) => [server.serverId, server.state]), [[target.id, "connected"]]);
 });
 
-for (const flags of [
-  { label: "only channel_conversion_online_move_v1 on", onlineMove: true, externalConnect: false, readFails: false },
-  { label: "only external_connect_online_move_v1 on", onlineMove: false, externalConnect: true, readFails: false },
-  { label: "both on, the connect flag's read failing", onlineMove: true, externalConnect: true, readFails: true },
-] as const) {
-  test(`${flags.label}: the connect rides today's fenced conversion`, async ({ app }) => {
-    const host = await seedHost(app.baseUrl);
-    await enableFlags(host.server.id, flags);
-    const real = featureFlagService.evaluateFeatureFlag;
-    const spy = flags.readFails
-      ? vi.spyOn(featureFlagService, "evaluateFeatureFlag").mockImplementation(async (input, ...rest) => {
-        if (input.key === EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY) throw new Error("flag store unavailable");
-        return real(input, ...rest);
-      })
-      : null;
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const invitee = await person(app.baseUrl, "cxo-fenced");
-      const target = await seedTarget(invitee);
-      const invite = await seedInvite(host, invitee.email);
-      await expectStatus(await connect(app.baseUrl, invitee, invite.token, target.id), 202);
-      const job = await jobOf(invite.id);
-      assert.deepEqual({ status: job.status, phase: job.phase, state: job.state }, { status: "pending", phase: "prepare", state: "fenced" });
-      assert.ok(await activeFence(job.id), "fenced: the source's fence row");
-      const refused = await call(app.baseUrl, host.admin, "POST", "messages", { channelId: host.room.id, content: "fenced" }, host.server.id);
-      assert.equal(refused.status, 409, "the fence refuses writers");
-      if (spy) assert.ok(spy.mock.calls.some(([input]) => input.key === EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY), "the connect flag was read");
-      spy?.mockRestore();
-      await driveWorker(invite.id);
-      assert.equal((await inviteRow(invite.id)).status, "accepted");
-      assert.equal(await channelType(host.room.id), "joint");
-      assert.equal((await projectionOn(host.room.id, target.id))?.status, "active");
-    } finally {
-      spy?.mockRestore();
-      warn.mockRestore();
-    }
-  });
-}
-
 test("cancel during the online move (the admin's cancel route): the move runs back, the invite rests pending, the invitee is emailed it failed, outcome other", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const { invitee, target, invite, job } = await reserveOnline(app.baseUrl, host);
 
   const canceled = await expectStatus(await call(app.baseUrl, host.owner, "POST", `channels/conversion-jobs/${job.id}/cancel`, {}, host.server.id), 200) as { conversionJob: { status: string } };
@@ -329,7 +271,6 @@ test("cancel during the online move (the admin's cancel route): the move runs ba
 
 test(`the online move's failure bound: ${ONLINE_MOVE_MAX_FAILURES} errors in a row (a busy batch not counted, a batch that commits resetting it) run the move back; the job ends failed and restored, the invite settles revocable, the invitee is emailed; a later connect retries it fenced and size-limited`, async ({ app }) => {
   const host = await seedHost(app.baseUrl);
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const busy = Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
   const failing = (steps: readonly string[]) => setOnlineMoveFailureForTest((step) => steps.includes(step) ? new Error("injected online move failure") : null);
   const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -387,7 +328,7 @@ test(`the online move's failure bound: ${ONLINE_MOVE_MAX_FAILURES} errors in a r
     assert.equal(mail.deliveries.filter((delivery) => delivery.to === invitee.email && /couldn't be connected/.test(delivery.subject)).length, 1);
     assert.deepEqual(events.map((event) => event.result), ["error"]);
 
-    // Connecting again, flags still on: the restored job's retry, which is
+    // Connecting again: the restored job's retry, which is
     // fenced and size-limited (over the limit: 409, nothing reserved).
     setConversionScopeLimitsForTest({ subconversations: 100, messages: 1 });
     try {
@@ -402,6 +343,8 @@ test(`the online move's failure bound: ${ONLINE_MOVE_MAX_FAILURES} errors in a r
     assert.equal((await inviteRow(invite.id)).connectConversionJobId, job.id, "the same job, retried");
     assert.deepEqual({ status: retried.status, phase: retried.phase, state: retried.state }, { status: "pending", phase: "prepare", state: "fenced" });
     assert.ok(await activeFence(job.id), "fenced");
+    const refused = await call(app.baseUrl, host.admin, "POST", "messages", { channelId: host.room.id, content: "fenced" }, host.server.id);
+    assert.equal(refused.status, 409, "the fence refuses writers");
     await driveWorker(invite.id);
     assert.equal((await inviteRow(invite.id)).status, "accepted");
     assert.equal((await projectionOn(host.room.id, target.id))?.status, "active");
@@ -415,7 +358,6 @@ test(`the online move's failure bound: ${ONLINE_MOVE_MAX_FAILURES} errors in a r
 test(`the online move's busy bound (Cody, #wg-rbac:#100 cacec885): a move that only ever answers busy is bounded too; ${ONLINE_MOVE_MAX_BUSY} busy steps in a row forward run it back, ${ONLINE_MOVE_MAX_BUSY} more running back fail it with the channel not restored, and the host may then withdraw the invite`, async ({ app }) => {
   // More history than one batch moves (ONLINE_MOVE_BATCH_INITIAL_ROWS), within the size limit.
   const host = await seedHost(app.baseUrl, { history: 80 });
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const busy = Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
   const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
@@ -456,7 +398,6 @@ test(`the online move's busy bound (Cody, #wg-rbac:#100 cacec885): a move that o
 
 test("a failed online move whose channel is not restored (writers refused): a member still reads the channel's whole history through the message route, each message once, part on each side; a non-member reads none", async ({ app }) => {
   const host = await seedHost(app.baseUrl, { history: 80 });
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const busy = Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
   const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
   const contentsOf = (value: unknown, into: string[] = []): string[] => {
@@ -507,7 +448,6 @@ test("a failed online move whose channel is not restored (writers refused): a me
 
 test("the online move's failure bound when running back fails too: the job is failed with the channel not restored (writers refused), the invite stays connecting but becomes revocable; the admin's Retry resumes the run back, which then restores it and settles the invite", async ({ app }) => {
   const host = await seedHost(app.baseUrl);
-  await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
   const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
   try {
     const { invitee, invite, job } = await reserveOnline(app.baseUrl, host);
@@ -556,8 +496,7 @@ for (const abort of [
 ] as const) {
   test(`an online reservation whose tail (after the start's work) meets ${abort.label}: 409 ${abort.code}, nothing reserved, no job`, async ({ app }) => {
     const host = await seedHost(app.baseUrl);
-    await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
-    const invitee = await person(app.baseUrl, "cxo-busy");
+      const invitee = await person(app.baseUrl, "cxo-busy");
     const target = await seedTarget(invitee);
     const invite = await seedInvite(host, invitee.email);
     const steps: string[] = [];
@@ -591,8 +530,7 @@ for (const refusal of [
 ] as const) {
   test(`an online reservation ${refusal.label}: 409 channel_conversion_too_large, nothing reserved, no job; the next connect goes through`, async ({ app }) => {
     const host = await seedHost(app.baseUrl);
-    await enableFlags(host.server.id, { onlineMove: true, externalConnect: true });
-    // One thread: the online cap of 0 is over at once.
+      // One thread: the online cap of 0 is over at once.
     const parent = await createMessage(host.room.id, "user", host.owner.id, "a parent");
     await getOrCreateThread(parent.id, host.owner.id, "user");
     const invitee = await person(app.baseUrl, "cxo-too-large");

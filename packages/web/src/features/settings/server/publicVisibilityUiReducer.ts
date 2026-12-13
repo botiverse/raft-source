@@ -1,6 +1,5 @@
 export interface PublicVisibilityReadback {
   publiclyVisible: boolean;
-  publicSearchEnabled: boolean;
   slug: string;
   exposedChannels: Array<{ id: string; name: string; description: string | null }>;
 }
@@ -19,7 +18,6 @@ export type PublicVisibilityUiAction =
   | { type: "failed"; error: string }
   | { type: "saving" }
   | { type: "saved"; publiclyVisible: boolean }
-  | { type: "searchSaved"; publicSearchEnabled: boolean }
   | { type: "confirm"; open: boolean };
 
 export function publicVisibilityUiReducer(state: PublicVisibilityUiState, action: PublicVisibilityUiAction): PublicVisibilityUiState {
@@ -32,11 +30,6 @@ export function publicVisibilityUiReducer(state: PublicVisibilityUiState, action
       ...state,
       saving: false,
       readback: state.readback ? { ...state.readback, publiclyVisible: action.publiclyVisible } : null,
-    };
-    case "searchSaved": return {
-      ...state,
-      saving: false,
-      readback: state.readback ? { ...state.readback, publicSearchEnabled: action.publicSearchEnabled } : null,
     };
     case "confirm": return { ...state, confirmOpen: action.open };
   }

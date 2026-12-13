@@ -229,6 +229,25 @@ test("APM runtime tool diagnostic projection keeps generic investigation only fo
   assert.equal(projectRuntimeToolDiagnosticActivity([
     { classification: "runtime_inactive_without_pending_tool" },
   ], "legacy generic"), "Runtime is inactive; no pending tool call was found.");
+  assert.equal(projectRuntimeToolDiagnosticActivity([
+    { classification: "runtime_inactive_without_pending_tool" },
+  ], "legacy generic", { outstandingToolUses: 0 }), "Runtime is inactive; no pending tool call was found.");
+  // Non-bash open tools (e.g. Pi subagents) are invisible to the bash-only observer;
+  // never claim "no pending tool call was found" while APM has open tool calls.
+  assert.equal(projectRuntimeToolDiagnosticActivity([
+    { classification: "runtime_inactive_without_pending_tool" },
+  ], "Runtime stalled: no runtime events for 15m (tools=1)", { outstandingToolUses: 1 }), "Runtime stalled: no runtime events for 15m (tools=1)");
+  assert.equal(projectRuntimeToolDiagnosticActivity([
+    { classification: "not_pending" },
+  ], "Runtime stalled: no runtime events for 15m (tools=1)", { outstandingToolUses: 1 }), "Runtime stalled: no runtime events for 15m (tools=1)");
+  // Concrete tracked bash diagnostics are preserved even with outstandingToolUses > 0.
+  assert.equal(projectRuntimeToolDiagnosticActivity([
+    {
+      classification: "running_with_recent_progress",
+      toolAgeMs: 70_000,
+      lastProgressAgeMs: 5_000,
+    },
+  ], "legacy generic", { outstandingToolUses: 1 }), "Bash tool has been running for 1m; process is alive; progress observed 5s ago.");
   assert.equal(projectRuntimeToolDiagnosticActivity([], "legacy generic"), "legacy generic");
 });
 

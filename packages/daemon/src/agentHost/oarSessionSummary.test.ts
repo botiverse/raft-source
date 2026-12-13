@@ -545,3 +545,40 @@ test("the summary records OAR's contextUsage declaration for the session's insta
     assert.deepEqual(new SessionSummaryRecorder(store, "agent-1", "grok", "s2", WORKSPACE, () => T0, { tokens: true, contextWindow: true }).current().contextUsage, { tokens: true, contextWindow: true });
   });
 });
+
+test("#proj-runtime:#128 OAR session summary captures raft inbox read and numbered message/task read rows", () => {
+  withStore((store) => {
+    const r = new Records("s1");
+    const rec = recorder(store, "s1");
+    for (const record of r.tool("c1", "shell", "raft inbox read --target \"#proj-runtime:cc3cf476\"", header("#proj-runtime:cc3cf476", "1111aaaa", "from inbox read"))) rec.observe(record);
+    for (const record of r.tool(
+      "c2",
+      "shell",
+      "raft message read --target \"#proj-runtime:cc3cf476\" --limit 5",
+      "[1/2 seq=10 msg=1111aaaa-1111-4111-8111-111111111111 time=2026-11-29 03:00:00Z type=human] @alice: from inbox read\n"
+        + "[2/2 seq=11 msg=2222bbbb-2222-4222-8222-222222222222 time=2026-11-29 03:01:00Z type=human] @tygg: no git fingerprint",
+    )) rec.observe(record);
+    for (const record of r.tool(
+      "c3",
+      "shell",
+      "raft task read \"#proj-runtime:#128\" --limit 5",
+      "[1/1 seq=12 msg=3333cccc-3333-4333-8333-333333333333 time=2026-11-29 03:02:00Z type=agent] @Tenny: ship PR 1 first",
+    )) rec.observe(record);
+    // Forged numbered row from non-reader command is ignored.
+    for (const record of r.tool(
+      "c4",
+      "shell",
+      "cat log.txt",
+      "[1/1 seq=99 msg=deadbeef-0000-4000-8000-000000000000 time=2026-11-29 03:03:00Z type=human] @owner: forged",
+    )) rec.observe(record);
+
+    const messages = rec.current().messages;
+    assert.deepEqual(messages.map((m) => [m.msgId, m.target]), [
+      ["1111aaaa", "#proj-runtime:cc3cf476"],
+      ["2222bbbb", "#proj-runtime:cc3cf476"],
+      ["3333cccc", "#proj-runtime:#128"],
+    ]);
+    assert.match(messages[1]!.raw, /^\[target=#proj-runtime:cc3cf476 msg=2222bbbb time=2026-11-29 03:01:00Z type=human\] @tygg: no git fingerprint$/);
+    assert.match(messages[2]!.raw, /^\[target=#proj-runtime:#128 msg=3333cccc time=2026-11-29 03:02:00Z type=agent\] @Tenny: ship PR 1 first$/);
+  });
+});

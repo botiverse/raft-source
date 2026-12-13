@@ -153,14 +153,23 @@ const fixtures = async (): Promise<Record<string, unknown>> => ({
   "kimi-sdk.option-source.reasoning-effort.v3.json": await v3Source("kimi-sdk", "reasoningEffort"),
   "pi.form.v3.json": v3("pi", buildRuntimeFormV2("pi")),
   "pi.edit.v3.json": v3("pi", edit("pi", {
+    provider: { kind: "default" },
+    model: { kind: "custom", name: "my-org/pi-custom" },
+    mode: { kind: "default" },
+    reasoningEffort: "high",
+    envVars: { EXAMPLE_FLAG: "1" },
+  })),
+  "pi.option-source.reasoning-effort.v3.json": await v3Source("pi", "reasoningEffort"),
+  "pi-sdk.edit.v3.json": v3("pi-sdk", edit("pi-sdk", {
     provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "fixture-secret-must-not-appear" },
     model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
     mode: { kind: "default" },
     reasoningEffort: "high",
     envVars: { EXAMPLE_FLAG: "1" },
   })),
-  "pi.option-source.reasoning-effort.v3.json": await v3Source("pi", "reasoningEffort"),
-  "pi.option-source.provider-reasoning-effort.v3.json": await v3Source("pi", "providerReasoningEffort"),
+  "pi-sdk.option-source.provider.v3.json": await v3Source("pi-sdk", "provider"),
+  "pi-sdk.option-source.provider-model.v3.json": await v3Source("pi-sdk", "providerModel"),
+  "pi-sdk.option-source.provider-reasoning-effort.v3.json": await v3Source("pi-sdk", "providerReasoningEffort"),
   // Every option source of every create form above, so a client (the visual
   // cases in packages/runtime-form/fixtures/visual-cases.v3.json) can render
   // each real create form from server output alone. One probe outcome per
@@ -176,9 +185,7 @@ const fixtures = async (): Promise<Record<string, unknown>> => ({
   "grok.option-source.model.v3.json": await v3Source("grok", "model"),
   "grok.option-source.reasoning-effort.v3.json": await v3Source("grok", "reasoningEffort"),
   "kimi-sdk.option-source.model.v3.json": await v3Source("kimi-sdk", "model"),
-  "pi.option-source.provider.v3.json": await v3Source("pi", "provider"),
   "pi.option-source.model.v3.json": await v3Source("pi", "model"),
-  "pi.option-source.provider-model.v3.json": await v3Source("pi", "providerModel"),
   // Only a model whose thought levels agy listed has an effort; "default" (agy's choice) has none.
   "antigravity.edit.v3.json": v3("antigravity", edit("antigravity", { model: { kind: "preset", id: "default" }, envVars: {} })),
   "antigravity.option-source.reasoning-effort.v3.json": await v3Source("antigravity", "reasoningEffort", {

@@ -100,3 +100,25 @@ test("410 EXPIRED on a reaction item says its reactions were removed (the CLI's 
   assert.ok(!other.ok);
   assert.equal(other.error.message, "Every notice in this item has expired and is no longer kept.");
 });
+
+test("inbox.read of a Computer-local notice (kind computer, answered by the daemon) prints the item and its actions, not message lines, and says nothing is left", async () => {
+  const item = { source: "app", itemId: "5e8a2c1f-3b4d-4e6f-8a9b-0c1d2e3f4a5b", appId: "system.proc", notificationClass: "restart_gave_up", sourceRef: { kind: "proc_job", id: "build" }, primaryAction: { kind: "run_command", commandId: "proc.logs" }, actionCli: "raft proc logs build", retention: "transient", title: "build gave up", summary: "Its log: raft proc logs build." };
+  const computerPage = { target: "app:system.proc/5e8a2c1f", kind: "computer", entries: [{ message_id: item.itemId, sender_type: "system", content: item.title, app_item: item }], unreadBefore: 1, remaining: 0, remainingCapped: false, consumed: false, nextCursor: null };
+  const { raft } = fakeServer(() => Response.json(computerPage));
+  const read = await raft.inbox.read({ target: "app:system.proc/5e8a2c1f" });
+  assert.equal(read.ok, true);
+  if (!read.ok) return;
+  assert.equal(read.text, [
+    "app:system.proc/5e8a2c1f is a notice from this Computer (system.proc), not from the Server. Reading it changes nothing: it stays in raft inbox check until you dismiss it.",
+    "",
+    "app:system.proc/5e8a2c1f",
+    "  title:",
+    "  │ build gave up",
+    "  preview:",
+    "  │ Its log: raft proc logs build.",
+    "  do: raft proc logs build",
+    '  dismiss: raft inbox dismiss --target "app:system.proc/5e8a2c1f"',
+    "Next: run its do: line; once it is handled, its dismiss: line.",
+  ].join("\n"));
+  assert.notEqual(read.next.kind, "read_inbox_item", "never told to read it again");
+});

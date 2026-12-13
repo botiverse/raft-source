@@ -6174,6 +6174,41 @@ test("the turn span counts the sends into the conversation its delivered message
   }, { tracer });
 });
 
+// #wg-worker-agent:#3: the legacy host's turn span lists what the turn handled,
+// a message told to it while it ran included, as conversation and task ids.
+test("the turn span lists the conversations and tasks delivered into the turn, a busy inbox update's too", async () => {
+  const { sink, tracer, traceId } = makeDeterministicTracer();
+  const driver = new FakeCodexDriver({ id: "codex", supportsStdinNotification: true, busyDeliveryMode: "direct" });
+
+  await withManager(async ({ driver, manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ runtime: "codex", sessionId: "session-1" }), makeMessage("secret wake", { message_id: "wake-1", channel_id: "77777777-7777-4777-8777-777777777777" }));
+    manager.deliverMessage("agent-1", makeMessage("secret task body", {
+      message_id: "task-msg-1",
+      channel_id: "33333333-3333-4333-8333-333333333333",
+      channel_name: "task-7",
+      channel_type: "thread",
+      parent_channel_id: "77777777-7777-4777-8777-777777777777",
+      parent_channel_name: "general",
+      parent_channel_type: "channel",
+      task_conversation_number: 7,
+    }));
+    await flush();
+    assert.equal((manager as any).sendStdinNotification("agent-1"), true);
+
+    driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-1" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end\n"));
+    await flush();
+
+    const span = traceRows(sink, traceId).find((candidate) => candidate.name === "daemon.runtime.turn");
+    assert.equal(span?.attrs?.outcome, "turn-completed");
+    assert.equal(span?.attrs?.turn_input_count, 2);
+    assert.equal(span?.attrs?.turn_targets, "channel:77777777-7777-4777-8777-777777777777,task:77777777-7777-4777-8777-777777777777#7");
+    assert.equal(span?.attrs?.turn_task_refs, "77777777-7777-4777-8777-777777777777#7");
+    assert.equal(span?.attrs?.turn_targets_capped, false);
+    assert.equal(JSON.stringify(span?.attrs).includes("secret"), false);
+  }, { driver, tracer });
+});
+
 test("runtime tracing records normal tool continuation through turn completion", async () => {
   const { sink, tracer, traceId } = makeDeterministicTracer();
 
@@ -7454,7 +7489,7 @@ test("direct busy stdin delivery does not overwrite current activity with Messag
 // output discarded, which also marks unseen replies as seen (#wg-ax:#6).
 test("busy notice: a message its preview shows whole counts as seen for a reply and stays pending; a cut one or one with attachments does not", async () => {
   const driver = new FakeCodexDriver({ id: "claude", supportsStdinNotification: true, busyDeliveryMode: "direct" });
-  await withManager(async ({ manager }) => {
+  await withManager(async ({ manager, sent }) => {
     await manager.startAgent("agent-1", makeConfig({ runtime: "claude", sessionId: "session-1" }));
     const whole = makeMessage("Please hold the rollout.", { seq: 8801, message_id: "whole-1" });
     const cut = makeMessage("Hold the rollout. The second sentence is cut from the preview.", {
@@ -7471,6 +7506,7 @@ test("busy notice: a message its preview shows whole counts as seen for a reply 
     assert.equal(driver.encodedCalls.length, 1);
     assert.equal(driver.encodedCalls[0].mode, "busy");
     assertBodyOnlyInInboxPreview(driver.encodedCalls[0].text, /Please hold the rollout\./);
+    assert.deepEqual(sent.filter(frame => frame.type === "agent:inbox:previews_shown").flatMap(frame => frame.messageIds).sort(), ["cut-1", "file-1", "whole-1"]);
     const view = (manager as any).visibleFreshnessView("agent-1");
     assert.deepEqual(view.getExactSeenSeqs("#general"), [8801], "shown whole: a reply to #general is not held for it");
     assert.equal(view.getBoundary("#general"), undefined, "exact id only, never a boundary");
@@ -7572,8 +7608,8 @@ test("direct stdin runtimes do not re-contribute identified pending messages on 
 
 test("idle notice: a message its preview shows whole counts as seen for a reply and stays pending", async () => {
   const driver = new FakeCodexDriver({ id: "direct", supportsStdinNotification: true, busyDeliveryMode: "direct" });
-  await withManager(async ({ manager }) => {
-    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+  await withManager(async ({ manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1", inboxItems: true }));
     driver.parsedLines.set("turn-end", [{ kind: "turn_end", sessionId: "session-1" }]);
     driver.processes[0].stdout.emit("data", Buffer.from("turn-end\n"));
     await flush();
@@ -7583,7 +7619,10 @@ test("idle notice: a message its preview shows whole counts as seen for a reply 
 
     assert.equal(driver.encodedCalls.length, 1);
     assert.equal(driver.encodedCalls[0].mode, "idle");
-    assertBodyOnlyInInboxPreview(driver.encodedCalls[0].text, /Please hold the rollout\./);
+    assert.match(driver.encodedCalls[0].text, /Please hold the rollout\./);
+    assert.deepEqual(sent.filter(frame => frame.type === "agent:inbox:previews_shown"), [
+      { type: "agent:inbox:previews_shown", agentId: "agent-1", messageIds: ["idle-whole-1"] },
+    ]);
     assert.deepEqual((manager as any).visibleFreshnessView("agent-1").getExactSeenSeqs("#general"), [9901]);
     assert.deepEqual((manager as any).agents.get("agent-1").inbox.map((message: AgentMessage) => message.message_id), ["idle-whole-1"]);
   }, { driver });
@@ -7626,6 +7665,9 @@ test("idle stdin delivery pushes a content-free inbox update without consuming t
     assert.doesNotMatch(driver.encodedCalls[0].text, /#older-target/);
     assert.doesNotMatch(driver.encodedCalls[0].text, /older unrelated pending body/);
     assertBodyOnlyInInboxPreview(driver.encodedCalls[0].text, /new turn from idle/);
+    assert.deepEqual(sent.filter(frame => frame.type === "agent:inbox:previews_shown"), [
+      { type: "agent:inbox:previews_shown", agentId: "agent-1", messageIds: ["message-idle-1"] },
+    ]);
     assert.doesNotMatch(driver.encodedCalls[0].text, /producerFactId=fact-stdin-readout/);
     // Task #387: the latest message shows only as a labelled preview line, and
     // seeing it reads nothing: the message stays pending and unconsumed.
@@ -12718,6 +12760,73 @@ test("inbox purge drops revoked channel messages without marking them visible", 
   });
 });
 
+test("purgeInboxMessages drops deleted messageIds and updates edited messages in place in active inbox, pendingIdleInboxHold, and starting buffer", async () => {
+  await withManager(async ({ manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    const ap = (manager as any).agents.get("agent-1");
+    assert.ok(ap);
+    const delMsg = makeMessage("secret before delete", {
+      channel_id: "public-channel",
+      channel_name: "general",
+      channel_type: "channel",
+      message_id: "msg-del-1",
+      seq: 20,
+    });
+    const editMsg = makeMessage("old before edit", {
+      channel_id: "public-channel",
+      channel_name: "general",
+      channel_type: "channel",
+      message_id: "msg-edit-1",
+      seq: 21,
+    });
+    ap.inbox.push(delMsg, editMsg);
+    ap.pendingIdleInboxHold = {
+      sessionId: "session-1",
+      messages: [delMsg, editMsg],
+      tracked: [{ message: editMsg, context: {} }],
+      timer: setTimeout(() => {}, 60_000),
+    };
+    ap.notifications.add(2);
+
+    // Seed a queued starting agent in startingInboxes as well.
+    markAgentStarting(manager, "agent-starting");
+    (manager as any).startingInboxes.bufferMessagesDuringStart("agent-starting", [
+      makeMessage("starting secret", { channel_id: "public-channel", message_id: "msg-del-start", seq: 30 }),
+      makeMessage("starting old", { channel_id: "public-channel", message_id: "msg-edit-start", seq: 31 }),
+    ]);
+
+    const res = manager.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageIds: ["msg-del-1"],
+      messageUpdates: [{ messageId: "msg-edit-1", content: "new edited text", editedAt: "2026-12-02T20:08:00.000Z" }],
+      reason: "message_edited",
+    });
+
+    assert.deepEqual(res, { removedCount: 1, updatedCount: 1 });
+    assert.deepEqual(ap.inbox.map((m: AgentMessage) => [m.message_id, m.content, m.edited_at]), [
+      ["msg-edit-1", "new edited text", "2026-12-02T20:08:00.000Z"],
+    ]);
+    assert.equal(ap.pendingIdleInboxHold.messages.length, 1, "deleted message removed from pendingIdleInboxHold");
+    assert.equal(ap.pendingIdleInboxHold.messages[0], ap.inbox[0], "pendingIdleInboxHold holds updated AgentMessage reference");
+    assert.equal(ap.pendingIdleInboxHold.tracked[0].message, ap.inbox[0], "pendingIdleInboxHold.tracked holds updated reference");
+    assert.equal(ap.notifications.pendingCount, 1);
+    clearTimeout(ap.pendingIdleInboxHold.timer);
+    ap.pendingIdleInboxHold = null;
+
+    const startRes = manager.purgeInboxMessages("agent-starting", {
+      channelIds: [],
+      messageIds: ["msg-del-start"],
+      messageUpdates: [{ messageId: "msg-edit-start", content: "starting edited", editedAt: "2026-12-02T20:08:30.000Z" }],
+      reason: "message_edited",
+    });
+    assert.deepEqual(startRes, { removedCount: 1, updatedCount: 1 });
+    assert.deepEqual(
+      (manager as any).startingInboxes.values("agent-starting").map((m: AgentMessage) => [m.message_id, m.content, m.edited_at]),
+      [["msg-edit-start", "starting edited", "2026-12-02T20:08:30.000Z"]],
+    );
+  });
+});
+
 test("freshness forward decision does not create held activity log entry", async () => {
   await withManager(async ({ manager, sent }) => {
     await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
@@ -17313,4 +17422,122 @@ test("notice hold: another runtime (claude) is told of each busy batch as before
     assert.equal(traceRowsNamed(sink, "daemon.agent.notice_hold.released").length, 0);
     assert.equal((manager as any).agents.get("agent-1").notifications.isNoticeHeld("session-1"), false);
   }, { driver, tracer });
+});
+
+test("legacy host disconnect hold: turn_end while disconnected releases nothing; reconnect drops revoked and releases edited", async () => {
+  const driver = new FakeCodexDriver({ id: "claude", supportsStdinNotification: true, busyDeliveryMode: "none" });
+  await withManager(async ({ manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ runtime: "claude", sessionId: "session-1" }));
+    manager.deliverMessage("agent-1", makeMessage("revoked secret", { message_id: "msg-drop-1", seq: 11001 }));
+    manager.deliverMessage("agent-1", makeMessage("pre-edit secret", { message_id: "msg-edit-1", seq: 11002 }));
+    assert.equal(driver.encodedCalls.length, 0, "held behind active turn");
+    assert.deepEqual(manager.getAgentsWithHeldInboxMessages(), ["agent-1"]);
+    assert.deepEqual(manager.listHeldInboxMessages("agent-1").map((m) => m.message_id), ["msg-drop-1", "msg-edit-1"]);
+
+    // Disconnect, then end the turn while offline -> nothing may be released.
+    manager.setServerDisconnected(true);
+    driver.parsedLines.set("turn-end-offline", [{ kind: "turn_end", sessionId: "session-1" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end-offline\n"));
+    await flush();
+    assert.equal(driver.encodedCalls.length, 0, "turn_end while disconnected must release nothing");
+
+    // Reconnect: hold per-agent revalidation before clearing serverDisconnected.
+    manager.setReconnectRevalidating("agent-1", true);
+    manager.setServerDisconnected(false);
+    await flush();
+    assert.equal(driver.encodedCalls.length, 0, "still held while reconnect revalidation is in progress");
+
+    // Server answers: drop msg-drop-1, replace msg-edit-1 with edited text.
+    const res = manager.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageIds: ["msg-drop-1"],
+      messageUpdates: [{ messageId: "msg-edit-1", content: "safe edited text", editedAt: "2026-12-02T20:10:00.000Z" }],
+      reason: "reconnect_revalidated",
+    });
+    assert.deepEqual(res, { removedCount: 1, updatedCount: 1 });
+
+    // Lift revalidation hold -> only the edited survivor is written to stdin.
+    manager.setReconnectRevalidating("agent-1", false);
+    await flush();
+    assert.equal(driver.encodedCalls.length, 1);
+    assert.match(driver.encodedCalls[0]!.text, /safe edited text/);
+    assert.doesNotMatch(driver.encodedCalls[0]!.text, /revoked secret/);
+    assert.doesNotMatch(driver.encodedCalls[0]!.text, /pre-edit secret/);
+  }, { driver });
+});
+
+test("legacy host disconnect hold: per_turn turn exit while disconnected holds restart until reconnect revalidation", async () => {
+  const driver = new FakeCodexDriver({ id: "execlike", supportsStdinNotification: false });
+  await withManager(async ({ manager }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    assert.equal(driver.spawnCalls.length, 1);
+
+    manager.deliverMessage("agent-1", makeMessage("offline queued secret", { message_id: "msg-pt-1", seq: 11101 }));
+    manager.setServerDisconnected(true);
+
+    // Turn exits cleanly while disconnected -> must NOT spawn a continuation process.
+    endPerTurnTurn(driver, 0);
+    await flush();
+    await flush();
+    assert.equal(driver.spawnCalls.length, 1, "per_turn exit while disconnected must not spawn offline");
+    assert.deepEqual(manager.getAgentsWithHeldInboxMessages(), ["agent-1"]);
+    assert.deepEqual(manager.listHeldInboxMessages("agent-1").map((m) => m.message_id), ["msg-pt-1"]);
+
+    // Reconnect: hold per-agent revalidation, drop the revoked wake message -> queued start cancels, no spawn.
+    manager.setReconnectRevalidating("agent-1", true);
+    manager.setServerDisconnected(false);
+    await flush();
+    assert.equal(driver.spawnCalls.length, 1);
+
+    const dropped = manager.purgeInboxMessages("agent-1", {
+      channelIds: [],
+      messageIds: ["msg-pt-1"],
+      reason: "reconnect_revalidated",
+    });
+    assert.equal(dropped.removedCount, 1);
+
+    manager.setReconnectRevalidating("agent-1", false);
+    await flush();
+    await flush();
+    assert.equal(driver.spawnCalls.length, 1, "dropped wake message must cancel queued restart without spawning");
+  }, { driver });
+});
+
+test("legacy host disconnect hold: Computer-local system.reminder (app-inbox) held while disconnected delivers on reconnect", async () => {
+  const driver = new FakeCodexDriver({ id: "claude", supportsStdinNotification: true, busyDeliveryMode: "none" });
+  const store = createAgentAppInboxStore({ registry: REMINDER_AGENT_INBOX_REGISTRY });
+  await withManager(async ({ manager }) => {
+    await manager.startAgent("agent-1", makeConfig({
+      runtime: "claude",
+      sessionId: "session-1",
+      inboxItems: true,
+      inboxItemsLaunchAt: "2026-01-01T00:00:00.000Z",
+    }));
+    // Move agent to idle first.
+    driver.parsedLines.set("turn-end-idle", [{ kind: "turn_end", sessionId: "session-1" }]);
+    driver.processes[0].stdout.emit("data", Buffer.from("turn-end-idle\n"));
+    await flush();
+
+    // Disconnect, then mint and notify a due reminder while offline -> held, not written yet.
+    manager.setServerDisconnected(true);
+    const mint = store.mint({
+      appId: "system.reminder",
+      notificationClass: "due",
+      sourceRef: { kind: "reminder", id: "44444444-4444-4444-8444-444444444444", revision: "1" },
+      title: "Legacy reconnect reminder",
+      summary: "Reminder due",
+    });
+    assert.equal(mint.ok, true);
+    if (!mint.ok) return;
+
+    await manager.notifyAgentAppInbox("agent-1", mint.item);
+    await flush();
+    assert.equal(driver.encodedCalls.length, 0, "reminder must stay held while disconnected");
+
+    // Reconnect -> flushHeldInboxAfterReconnect drains the app inbox item to stdin.
+    manager.setServerDisconnected(false);
+    await flush();
+    assert.equal(driver.encodedCalls.length, 1, "reminder delivered after reconnect");
+    assert.match(driver.encodedCalls[0]!.text, /Legacy reconnect reminder/);
+  }, { driver, appInboxForAgent: () => store });
 });

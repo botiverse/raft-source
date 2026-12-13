@@ -8,7 +8,7 @@
 
 import type { Command } from "commander";
 import type { AgentApiTaskClaimBody, AgentApiTaskClaimSuccessResponse } from "@botiverse/raft-shared";
-import { TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU, TASK_V2_USE_CREATE_ERROR_CODE } from "@botiverse/raft-shared/src/agentCliSurface";
+import { claimConflictFormerHolder, TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU, TASK_V2_USE_CREATE_ERROR_CODE } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -26,6 +26,7 @@ import { formatClaimResults } from "./_format";
 import { NO_TASK_NAMED_MESSAGE, resolveTaskAddress, TASK_REF_ARGUMENT } from "./_taskAddress";
 import { exitIfHeldTaskWrite } from "../freshness/_taskHold";
 import { defineTaskWrite, runTaskWrite, taskWriteGuidanceAsks, taskViewCheck, taskWriteFlags } from "./_taskWriteContinuation";
+import { joinOutside, outside, outsideOneLine } from "../../core/outsideText";
 
 interface ClaimOpts extends TargetAliasOpts, ReviewerIsolationOpts {
   number?: string[];
@@ -70,8 +71,9 @@ export const TASK_CLAIM_WRITE = defineTaskWrite({
         );
       }
       if (res.errorCode === TASK_V2_USE_CREATE_ERROR_CODE) {
-        // Nothing was claimed; the server's text lists the commands to use instead.
-        throw cliError(TASK_V2_USE_CREATE_ERROR_CODE, res.error ?? `HTTP ${res.status}`);
+        // Nothing was claimed; the server's text lists the commands to use instead:
+        // whole in `error` today, or a one-line sentence with the commands in the next step.
+        throw cliError(TASK_V2_USE_CREATE_ERROR_CODE, res.error ?? `HTTP ${res.status}`, res.suggestedNextAction ? { suggestedNextAction: res.suggestedNextAction } : {});
       }
       if (res.status >= 500 && res.errorCode === "agent_proxy_failed") {
         // Next action comes from the shared per-failure_class default.
@@ -128,16 +130,19 @@ export const TASK_CLAIM_WRITE = defineTaskWrite({
       const anyLock = conflicts.some((r) => r.conflict?.kind === "claim_conflict");
       const summary = conflicts
         .map((r) => {
-          const label = r.taskNumber ? `#${r.taskNumber}` : `msg:${r.messageId}`;
+          // The message id, the holder's name and the reason are the Server's.
+          const label = r.taskNumber ? `#${r.taskNumber}` : outside`msg:${outsideOneLine(String(r.messageId))}`;
+          // A holder the Server marks as not a live account reads as the fixed word, never `@name`.
+          const former = r.conflict?.kind === "claim_conflict" ? claimConflictFormerHolder(r.conflict) : null;
           const holder = r.conflict?.kind === "claim_conflict" && r.conflict.currentAssignee?.name
-            ? `held by @${r.conflict.currentAssignee.name}`
-            : (r.reason || "refused");
-          return `${label} ${holder}`;
-        })
-        .join("; ");
+            ? outside`held by ${former ?? outside`@${outsideOneLine(r.conflict.currentAssignee.name)}`}`
+            : outside`${outsideOneLine(r.reason || "refused")}`;
+          return outside`${label} ${holder}`;
+        });
       throw cliError(
         anyLock ? "CLAIM_CONFLICT" : "CLAIM_FAILED",
-        `Claim refused — ${summary}. This is a concurrency lock or refusal, not a tool error and not a ruling on lane ownership.`,
+        // \u2014, not the character: see "a tagged template holds only Latin-1" in errorSentenceValues.structure.test.ts.
+        outside`Claim refused \u2014 ${joinOutside(summary, "; ")}. This is a concurrency lock or refusal, not a tool error and not a ruling on lane ownership.`,
         {
           suggestedNextAction:
             "Do not retry the identical claim and do not start conflicting execution. If you are this lane's canonical owner, correct the routing in the original thread.",

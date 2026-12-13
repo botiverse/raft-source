@@ -13,19 +13,21 @@ export interface ThreadTaskSummary {
   total: number;
   /** Open and the reader's (utils/taskWaiting.ts), where "Waiting on you" is on. */
   waitingOnYou: number;
+  /** Those tasks, in list order: the waiting count opens the one, or the list for several (#triage:#818). */
+  waitingTasks: readonly Task[];
 }
 
 const COMPLETED: ReadonlySet<string> = new Set(["done", "closed"]);
 
 export function summarizeThreadTasks(tasks: readonly Task[], viewerId: string | null | undefined, waitingShown: boolean): ThreadTaskSummary {
   let open = 0;
-  let waitingOnYou = 0;
+  const waitingTasks: Task[] = [];
   for (const task of tasks) {
     if (COMPLETED.has(task.status)) continue;
     open += 1;
-    if (waitingShown && liveTaskWaitsOn(task, viewerId)) waitingOnYou += 1;
+    if (waitingShown && liveTaskWaitsOn(task, viewerId)) waitingTasks.push(task);
   }
-  return { open, total: tasks.length, waitingOnYou };
+  return { open, total: tasks.length, waitingOnYou: waitingTasks.length, waitingTasks };
 }
 
 /** The subtitle's task parts after the reply count, only those that apply: none without tasks. */

@@ -3,7 +3,8 @@
 // the server's External Agent inbox notice push, so both render the same rows.
 import type { AgentInboxFlag, AgentInboxTargetRow } from "./agentInbox";
 import type { AttentionHint } from "./attentionDependencyOracle";
-import { formatAgentMessageTaskRef, parseAgentExternalSender, type AgentExternalSender } from "./agentMessageText";
+import { parseOpenCardHint, type OpenCardHint } from "./openCardHint";
+import { agentFormerSenderOf, formatAgentMessageTaskRef, parseAgentExternalSender, type AgentExternalSender, type AgentFormerSender } from "./agentMessageText";
 
 export type AgentInboxProjectionMessage = {
   seq?: number;
@@ -21,6 +22,9 @@ export type AgentInboxProjectionMessage = {
   senderType?: string;
   sender_name?: string;
   senderName?: string;
+  /** The Server's mark: the sender is not a live account, so its name is not printed as a handle (sent only as true). */
+  sender_no_current_handle?: boolean;
+  senderNoCurrentHandle?: boolean;
   /** The author is not a Raft account (AgentExternalSender); read through parseAgentExternalSender. */
   external_sender?: unknown;
   task_number?: number | null;
@@ -34,6 +38,8 @@ export type AgentInboxProjectionMessage = {
   personal_mention?: boolean;
   non_member_mention?: boolean;
   attention_hint?: AttentionHint;
+  /** Open-card hint (openCardHint.ts), as the delivered message carries it; read through parseOpenCardHint. */
+  open_card_hint?: OpenCardHint;
   /**
    * `inbox_item_unread` (#wg-ax:#24): how many unread events the Server counts
    * on that inbox item when it pushed this one. Events that joined the item
@@ -62,6 +68,8 @@ export type AgentInboxLatestPreview = {
   senderName?: string;
   /** The sender is not a Raft account; printed `slack:"Cindy Z"`, never `@…`. */
   externalSender?: AgentExternalSender;
+  /** The Server marks the sender as not a live account (agentFormerSenderOf): printed as that fixed word, never `@name`. */
+  former?: AgentFormerSender;
   text: string;
   truncated: boolean;
 };
@@ -102,15 +110,20 @@ function latestPreviewedMessageByTarget<T extends AgentInboxProjectionMessage>(
 
 export function projectAgentInboxLatestPreviews(
   messages: readonly AgentInboxProjectionMessage[],
+  sources?: Map<string, string>,
 ): Map<string, AgentInboxLatestPreview> {
   const previews = new Map<string, AgentInboxLatestPreview>();
   for (const [target, message] of latestPreviewedMessageByTarget(messages)) {
     if (typeof message.content !== "string") continue;
     const preview = formatAgentInboxPreviewText(message.content);
     if (!preview) continue;
+    const sourceId = message.message_id ?? message.id;
+    if (sourceId) sources?.set(target, sourceId);
     const senderName = message.sender_name ?? message.senderName;
     const externalSender = parseAgentExternalSender(message.external_sender);
-    previews.set(target, { ...(senderName ? { senderName } : {}), ...(externalSender ? { externalSender } : {}), ...preview });
+    // A sender the Server marks as not a live account: the fixed word goes with the preview, so its line prints no `@name`.
+    const former = agentFormerSenderOf(message);
+    previews.set(target, { ...(senderName ? { senderName } : {}), ...(externalSender ? { externalSender } : {}), ...(former ? { former } : {}), ...preview });
   }
   return previews;
 }
@@ -311,6 +324,8 @@ function projectBucket(target: string, messages: readonly AgentInboxProjectionMe
     if (message.non_member_mention === true) flags.add("non_member_mention");
   }
   const attentionHint = [...sorted].reverse().find((message) => message.attention_hint)?.attention_hint;
+  // Each held message's own hint (a card is hinted once, so they name different cards), oldest first.
+  const openCardHints = sorted.flatMap((message) => parseOpenCardHint(message.open_card_hint) ?? []);
   const waiting = sorted.find(isPersonWaitingMessage);
   return stripUndefined({
     target,
@@ -324,9 +339,12 @@ function projectBucket(target: string, messages: readonly AgentInboxProjectionMe
     latestSenderName: latest.sender_name ?? latest.senderName,
     latestExternalSender: parseAgentExternalSender(latest.external_sender) ?? undefined,
     latestSenderType: normalizeSenderType(latest.sender_type ?? latest.senderType),
+    // The Server's mark on the latest message's sender (not a live account's own name), carried with the name.
+    latestSenderNoCurrentHandle: latest.sender_no_current_handle === true || latest.senderNoCurrentHandle === true ? true : undefined,
     waitingSince: waiting ? waitingTimestamp(waiting) : undefined,
     flags: [...flags].sort(),
     attentionHint,
+    openCardHints: openCardHints.length > 0 ? openCardHints : undefined,
   });
 }
 

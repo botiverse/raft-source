@@ -172,7 +172,7 @@ test("pattern lines the reader applies are written in its own form, so they read
   assert.deepEqual(written, ["wt-*/", "work/x/*", "**/packages/server/drizzle", "logs", "**/drizzle"]);
   for (const line of written) {
     // Each written line parses back to itself: what Raft wrote is what the reader applies.
-    const parsed = parseAgentMigrationIgnoreLine(line, workspace, true);
+    const parsed = parseAgentMigrationIgnoreLine(line, workspace);
     const text = parsed.kind === "pattern" ? parsed.pattern.text
       : parsed.kind === "path" ? parsed.path
         : parsed.kind === "directoryName" ? `**/${parsed.name}` : null;
@@ -182,6 +182,12 @@ test("pattern lines the reader applies are written in its own form, so they read
   const again = await write(workspace, { paths: ["wt-*", "wt-*/", "logs/"] });
   assert.equal(again?.receipt.written, 1, "wt-* (files too) is another line than wt-*/");
   assert.equal(again?.receipt.alreadyPresent, 2);
+}));
+
+test("a path holding [ or ] is not written: the reader would apply it as a [...] class matching other names", withWorkspace(async (workspace) => {
+  const outcome = await write(workspace, { paths: ["shots[1]", "data/[ab]*", "x]", "ok"] });
+  assert.equal(outcome?.receipt.written, 1);
+  assert.deepEqual(outcome?.receipt.rejected.map((entry) => entry.reason), ["invalid_line", "invalid_line", "invalid_line"]);
 }));
 
 test("the receipt lists at most 20 rejected paths but counts them all", withWorkspace(async (workspace) => {

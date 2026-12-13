@@ -1,8 +1,7 @@
 /**
  * Whether the request this code runs in is a person's own full sign-in
- * (#wg-rbac:#133): their own `full` session, not their personal assistant
- * acting as them (`assistant_as_owner`), not a device login's session, and not
- * a confirmed action card's dispatched request (ownerDispatchContext). Set by
+ * (#wg-rbac:#133): their own `full` session, not a device login's session,
+ * and not a confirmed action card's dispatched request (ownerDispatchContext). Set by
  * requireAuth for the rest of the request; absent everywhere else (agent and
  * App credentials, machine and Computer keys, OAuth tokens, attachment links,
  * background jobs and services called directly), which therefore read as "not

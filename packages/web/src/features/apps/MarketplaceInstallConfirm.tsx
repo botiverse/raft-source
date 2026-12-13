@@ -1,20 +1,21 @@
-import { useCallback, useId, useState } from "react";
+import { useCallback, useId, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { Button, Dialog, DialogBody, DialogClose, DialogDescription, DialogFooter, DialogHeader, DialogTitle, helperText } from "@botiverse/raft-ui";
 import { effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
 import type { AppAgentAccessMode } from "@botiverse/raft-shared";
-import { AppPermissionSetList } from "../../components/integrations/AppPermissionSetList";
 import { AppPromptTextSection } from "../../components/integrations/AppPromptText";
 import { ConnectedAppBotInstallOption } from "../../components/settings/ConnectedAppBot";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../../components/ui/NarrowDialog";
 import type { ConnectedAppListing } from "./connected-apps/connectedAppTypes";
 import { InstallAgentAccessChoice } from "./InstallAgentAccessChoice";
+import { AppAddApproves } from "./InstalledAppPrivacy";
 import { revealAgentListOnOpen } from "./agentListReveal";
 
 /**
  * A Raft App's install confirmation, opened by its card's Add (Discover and
- * its Recommended cards): what installing approves on this Server, exactly
+ * its Recommended cards) and by its details' Add (#wg-apps-ux:#24, so who can
+ * use it is asked wherever it is added): what installing approves on this Server, exactly
  * as the Marketplace detail's "Installing approves" section lists it and
  * Add sends it (the permissions, "Also add @bot to …" when the App ships a
  * bot, and the agent text with the consent flag on), then which agents can
@@ -60,6 +61,8 @@ export function MarketplaceInstallConfirm({
     onConfirm(agentAccess);
   }, [agentAccess, listing.id, onConfirm]);
   const titleId = useId();
+  // Its bot, joining with the add, reads where it is invited: Messages and Files say so while it is checked.
+  const sender = useMemo(() => (listing.bot && installWithBot ? { handle: listing.bot.handle } : null), [installWithBot, listing.bot]);
   const title = formatMessage({ id: "apps.addDialog.title" }, { name: listing.name });
   const handleOpenChange = useCallback((open: boolean) => {
     if (!open && !saving) onCancel();
@@ -82,8 +85,9 @@ export function MarketplaceInstallConfirm({
         )}
       >
         <DialogBody className="grid gap-4">
-          <DialogDescription>{helperText(formatMessage({ id: "settings.connectedApps.detail.installApprovesDescription" }), { why: "consequence", about: "app install" })}</DialogDescription>
-          <AppPermissionSetList scopes={effectiveAllowedOAuthScopes(listing.allowedScopes)} groups={listing.appNotificationGroups} />
+          <DialogDescription>{helperText(formatMessage({ id: "apps.detail.addApproves" }), { why: "consequence", about: "app install" })}</DialogDescription>
+          {/* Exactly what Add sends as expected_scopes / expected_groups (#wg-apps-ux:#29: the chat card's dialog draws the same). */}
+          <AppAddApproves scopes={effectiveAllowedOAuthScopes(listing.allowedScopes)} groups={listing.appNotificationGroups} sender={sender} />
           {listing.bot ? (
             <ConnectedAppBotInstallOption
               appName={listing.name}
@@ -121,7 +125,7 @@ export function MarketplaceInstallConfirm({
                 onClick={handleConfirm}
                 data-testid="apps-install-confirm-add"
               >
-                {formatMessage({ id: "apps.card.add" })}
+                {formatMessage({ id: "apps.addDialog.add" }, { name: listing.name })}
               </Button>
             )}
           </DialogCommit>

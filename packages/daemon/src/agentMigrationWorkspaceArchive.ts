@@ -3,6 +3,7 @@ import { cp, lstat, mkdir, readdir, readlink, realpath, rename, rm, stat, utimes
 import path from "node:path";
 import { currentDate } from "@botiverse/raft-shared";
 import { sha256File } from "./agentMigrationExport";
+import { removeTree } from "./removeTree";
 import { readVolumeCapacity } from "./volumeCapacity";
 
 export const AGENT_MIGRATION_WORKSPACE_BACKUP_DIRECTORY = "migration-workspace-backups";
@@ -91,13 +92,19 @@ export interface AgentMigrationWorkspaceBackupEntry {
  * every backup older than the first one removed for size; the newest is never
  * removed for size. A short (bounded) measurement only keeps more.
  * Removals run one at a time so a sweep never deletes several workspaces
- * concurrently.
+ * concurrently; read-only directories inside a backup do not stop a removal
+ * (removeTree). Without `onRemoveFailed` a failed removal throws; with it, the
+ * failure is reported and the sweep goes on to the next backup.
  */
 export async function pruneAgentMigrationWorkspaceBackups(input: {
   agentBackupRoot: string;
   now: Date;
   measureBytes?: (backupPath: string) => Promise<number>;
+  /** Entries to leave alone this sweep (neither measured nor removed). */
+  skip?: (entry: AgentMigrationWorkspaceBackupEntry) => boolean;
   beforeRemove?: (entry: AgentMigrationWorkspaceBackupEntry, measuredBytes: number | null) => Promise<void>;
+  afterRemove?: (entry: AgentMigrationWorkspaceBackupEntry) => void;
+  onRemoveFailed?: (entry: AgentMigrationWorkspaceBackupEntry, error: unknown) => void;
 }): Promise<void> {
   const entries = await readdir(input.agentBackupRoot, { withFileTypes: true });
   const directories: AgentMigrationWorkspaceBackupEntry[] = await Promise.all(entries
@@ -113,6 +120,7 @@ export async function pruneAgentMigrationWorkspaceBackups(input: {
   let overCap = false;
   for (const [index, entry] of directories.entries()) {
     const entryPath = path.join(input.agentBackupRoot, entry.name);
+    if (input.skip?.(entry)) continue;
     let measuredBytes: number | null = null;
     if (!overCap && index < AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_PER_AGENT && entry.modifiedAtMs >= cutoffMs) {
       if (!input.measureBytes) continue;
@@ -124,7 +132,14 @@ export async function pruneAgentMigrationWorkspaceBackups(input: {
       overCap = true;
     }
     await input.beforeRemove?.(entry, measuredBytes);
-    await rm(entryPath, { recursive: true, force: true });
+    try {
+      await removeTree(entryPath);
+    } catch (error) {
+      if (!input.onRemoveFailed) throw error;
+      input.onRemoveFailed(entry, error);
+      continue;
+    }
+    input.afterRemove?.(entry);
   }
 }
 

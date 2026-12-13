@@ -1,3 +1,4 @@
+import { personallyHiddenIds } from "../services/personalMessageVisibility";
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
 import { UUID_RE } from "../lib/messageId";
@@ -9,15 +10,13 @@ import {
 import jwt from "jsonwebtoken";
 import multer from "multer";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
-import sharp, { type Sharp } from "sharp";
-import { withImageDecodeSlot } from "../lib/imageDecodeLimit";
 import { eq, inArray, and, isNull, isNotNull } from "drizzle-orm";
 import {
   replaceAgentLineBreaks,
   FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES,
   type AttachmentPreviewResponse,
+  type AttachmentVideoInfoResponse,
   summarizeAttachmentPreviewResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
@@ -32,7 +31,9 @@ import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { getAttachmentPreviewProvider } from "../services/attachmentPreviews/registry";
 import { getAttachmentPreviewWithCache, type AttachmentPreviewCacheOutcome } from "../services/attachmentPreviews/previewCache";
 import { withTraceChildSpan } from "../tracing/semanticTrace";
-import { getStorage, getCdnStorage, isStorageNotFoundError, isStorageTimeoutError, resolvePublicAssetUrl } from "../services/storageService";
+import { getStorage, getCdnStorage, isStorageNotFoundError, isStorageRangeNotSatisfiableError, isStorageTimeoutError, resolvePublicAssetUrl } from "../services/storageService";
+import { readVideoFrameRate } from "../services/videoFrameRate";
+import { createVideoInfoReads } from "../services/videoInfoReads";
 import {
   streamStorageResponse,
   streamStorageResponseThrough,
@@ -50,6 +51,11 @@ import {
   getAttachmentFileSizeLimitBytes,
   getLegacyAttachmentFileSizeLimitBytes,
 } from "../services/attachmentUploadPolicy";
+import {
+  resolveAttachmentReadSignedUrl,
+  resolveAttachmentSvgRasterPreviewUrl,
+  resolveAttachmentThumbnailUrl,
+} from "../services/mediaSignedUrlService";
 import { resolveReadableAttachmentAuthorityContext } from "../services/attachmentAuthorityService";
 import {
   type AttachmentObjectMetadata,
@@ -63,25 +69,17 @@ import { reconcileConversionUploadBlocker } from "../services/channelConversionU
 import { uploadAttachmentBuffers } from "../services/attachmentUploadWriterService";
 import { buildSvgRasterTransferKey } from "../services/attachmentTransferIntentService";
 import { sendJsonServerError } from "./errorResponse";
+import {
+  renderAttachmentSvgRasterPreview,
+  renderAttachmentThumbnail,
+  type AttachmentImageDecodeContext,
+} from "../services/attachmentImageDecode/nativeThumbnail";
 
 export {
   getAttachmentFileSizeLimitBytes,
   getLegacyAttachmentFileSizeLimitBytes,
 } from "../services/attachmentUploadPolicy";
 
-const THUMBNAIL_MAX_WIDTH = 320;
-const THUMBNAIL_QUALITY = 75;
-const SVG_RASTER_PREVIEW_MAX_WIDTH = 2048;
-const SVG_RASTER_PREVIEW_QUALITY = 85;
-const SVG_RASTER_DENSITY = 192;
-const SVG_RASTER_MAX_PIXELS = 4096 * 4096;
-const HEIC_DECODE_MAX_PIXELS = 64 * 1024 * 1024;
-/**
- * The pixel cap for a direct upload's thumbnail (task #57): sharp reads the
- * dimensions from the header and refuses a larger image before decoding its
- * pixels, the same bound HEIC uses.
- */
-export const DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS = HEIC_DECODE_MAX_PIXELS;
 const HTML_PREVIEW_TOKEN_TTL_SECONDS = 300;
 export const ATTACHMENT_PRESIGNED_URL_TTL_SECONDS = 300;
 // Inline video/audio previews use the presigned URL as a long-lived
@@ -112,147 +110,27 @@ export function getThumbnailUrl(thumbnailKey: string | null): string | null {
   return resolvePublicAssetUrl(thumbnailKey);
 }
 
-interface HeicDecodableImage {
-  width: number;
-  height: number;
-  decode: () => Promise<{ width: number; height: number; data: Uint8ClampedArray }>;
-}
-
-interface HeicImageCollection extends Array<HeicDecodableImage> {
-  dispose: () => void;
-}
-
-async function createHeicSharp(buffer: Buffer): Promise<Sharp> {
-  // libheif's WASM bundle is several megabytes and most requests never need it.
-  // Load it only for HEIC/HEIF thumbnails rather than extending server startup.
-  const { default: decodeHeic } = await import("heic-decode");
-  const images = await decodeHeic.all({ buffer }) as unknown as HeicImageCollection;
-  try {
-    const image = images[0];
-    if (!image) throw new Error("HEIC image not found");
-    const { width, height } = image;
-    if (
-      !Number.isSafeInteger(width)
-      || !Number.isSafeInteger(height)
-      || width <= 0
-      || height <= 0
-      || width > Math.floor(HEIC_DECODE_MAX_PIXELS / height)
-    ) {
-      throw new Error(`HEIC dimensions exceed preview limit: ${width}x${height}`);
-    }
-
-    const decoded = await image.decode();
-    if (decoded.width !== width || decoded.height !== height || decoded.data.byteLength !== width * height * 4) {
-      throw new Error("HEIC decoder returned inconsistent pixel data");
-    }
-    const pixels = Buffer.from(decoded.data.buffer, decoded.data.byteOffset, decoded.data.byteLength);
-    return sharp(pixels, {
-      raw: { width, height, channels: 4 },
-      limitInputPixels: HEIC_DECODE_MAX_PIXELS,
-    });
-  } finally {
-    images.dispose();
-  }
-}
-
-async function createImageSharp(buffer: Buffer, mimeType?: string | null): Promise<Sharp> {
-  if (isHeicAttachmentMimeType(mimeType)) return createHeicSharp(buffer);
-  return isSvgAttachmentMimeType(mimeType)
-    ? sharp(buffer, { density: SVG_RASTER_DENSITY, limitInputPixels: SVG_RASTER_MAX_PIXELS })
-    : sharp(buffer).rotate();
-}
-
 /**
- * Budgets for an animated GIF thumbnail (#triage:#139). Decoding costs the
- * input's width x height x frames; encoding costs the output's, and sets the
- * thumbnail's size. Over either, too many frames, an output over the byte cap,
- * or a frame that fails to decode, and the GIF keeps a still first-frame
- * thumbnail; the lightbox still plays the original.
+ * A WebP thumbnail of an image attachment, made by a native libvips process
+ * per image (services/attachmentImageDecode, #raft-architecture:#72), never
+ * decoded in this process. `mimeType` is the attachment's type as detected
+ * from its bytes (normalizeUploadedMimeType), so a HEIC named .png decodes as
+ * HEIC; the decoder reads the format from the bytes again and only passes
+ * HEIC/HEIF, JPEG, PNG, WebP and GIF (or, for an SVG type, SVG text) on.
+ * Rejects with AttachmentImageDecodeFailed (final; `over_limit` and
+ * `unsupported` are skips) or AttachmentImageDecodeUnavailable (retryable).
  */
-export const ANIMATED_GIF_THUMBNAIL_MAX_PIXELS = 16 * 1024 * 1024;
-export const ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS = 4 * 1024 * 1024;
-export const ANIMATED_GIF_THUMBNAIL_MAX_FRAMES = 120;
-export const ANIMATED_GIF_THUMBNAIL_MAX_BYTES = 1024 * 1024;
-
-function isGifMimeType(mimeType?: string | null): boolean {
-  return mimeType?.toLowerCase() === "image/gif";
+export async function generateThumbnail(
+  buffer: Buffer,
+  mimeType: string | null | undefined,
+  context: AttachmentImageDecodeContext = {},
+): Promise<Buffer> {
+  return renderAttachmentThumbnail(buffer, { svg: isSvgAttachmentMimeType(mimeType) }, context);
 }
 
-/**
- * A GIF's thumbnail animates, like Slack's and Discord's previews: all frames
- * resized to the thumbnail width, as an animated WebP. Null when it is a single
- * frame or over a budget, so the caller renders the still thumbnail.
- */
-async function renderAnimatedGifThumbnail(buffer: Buffer): Promise<Buffer | null> {
-  try {
-    const { pages, width, pageHeight, height } = await sharp(buffer).metadata();
-    const frames = pages ?? 1;
-    const frameHeight = pageHeight ?? height ?? 0;
-    if (frames < 2 || frames > ANIMATED_GIF_THUMBNAIL_MAX_FRAMES || !width || !frameHeight) return null;
-    if (width * frameHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_PIXELS) return null;
-    const outWidth = Math.min(width, THUMBNAIL_MAX_WIDTH);
-    const outHeight = Math.ceil(frameHeight * outWidth / width);
-    if (outWidth * outHeight * frames > ANIMATED_GIF_THUMBNAIL_MAX_OUTPUT_PIXELS) return null;
-    const thumbnail = await sharp(buffer, { animated: true, limitInputPixels: ANIMATED_GIF_THUMBNAIL_MAX_PIXELS })
-      .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
-      .webp({ quality: THUMBNAIL_QUALITY, effort: 2 })
-      .toBuffer();
-    return thumbnail.byteLength > ANIMATED_GIF_THUMBNAIL_MAX_BYTES ? null : thumbnail;
-  } catch {
-    // A frame browsers still play may fail to decode here: the still thumbnail
-    // (first frame) is what the GIF had before, not a missing one.
-    return null;
-  }
-}
-
-/** The animated GIF thumbnail, or null for the caller's still one. */
-async function renderGifThumbnailIfAnimated(buffer: Buffer, mimeType?: string | null): Promise<Buffer | null> {
-  return isGifMimeType(mimeType) ? renderAnimatedGifThumbnail(buffer) : null;
-}
-
-async function renderThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
-  const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
-  if (animated) return animated;
-  return (await createImageSharp(buffer, mimeType))
-    .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
-    .webp({ quality: THUMBNAIL_QUALITY })
-    .toBuffer();
-}
-
-/** Generate a WebP thumbnail from an image buffer, in an image-decode slot. SVG input is rasterized first. */
-export async function generateThumbnail(buffer: Buffer, mimeType?: string | null): Promise<Buffer> {
-  return withImageDecodeSlot(() => renderThumbnail(buffer, mimeType));
-}
-
-/**
- * A direct upload's thumbnail (task #57): the multipart thumbnail, with the
- * raster formats also held to DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS (HEIC and SVG
- * already carry their own caps). The caller bounds the bytes it reads.
- */
-export async function generateDirectUploadThumbnail(buffer: Buffer, mimeType: string): Promise<Buffer> {
-  return withImageDecodeSlot(async () => {
-    if (isHeicAttachmentMimeType(mimeType) || isSvgAttachmentMimeType(mimeType)) return renderThumbnail(buffer, mimeType);
-    const animated = await renderGifThumbnailIfAnimated(buffer, mimeType);
-    if (animated) return animated;
-    return sharp(buffer, { limitInputPixels: DIRECT_UPLOAD_THUMBNAIL_MAX_PIXELS }).rotate()
-      .resize(THUMBNAIL_MAX_WIDTH, undefined, { withoutEnlargement: true })
-      .webp({ quality: THUMBNAIL_QUALITY })
-      .toBuffer();
-  });
-}
-
-/** Whether a thumbnail failure is the image itself being over the pixel caps (no retry helps). */
-export function isThumbnailPixelLimitError(err: unknown): boolean {
-  const message = err instanceof Error ? err.message : String(err);
-  return /pixel limit|dimensions exceed preview limit/i.test(message);
-}
-
-/** Generate the larger safe bitmap used by the image lightbox for SVG attachments, in an image-decode slot. */
-export async function generateSvgRasterPreview(buffer: Buffer): Promise<Buffer> {
-  return withImageDecodeSlot(async () => (await createImageSharp(buffer, "image/svg+xml"))
-    .resize(SVG_RASTER_PREVIEW_MAX_WIDTH, SVG_RASTER_PREVIEW_MAX_WIDTH, { fit: "inside", withoutEnlargement: true })
-    .webp({ quality: SVG_RASTER_PREVIEW_QUALITY })
-    .toBuffer());
+/** The larger safe bitmap the image lightbox shows for an SVG attachment, made by a native libvips process. */
+export async function generateSvgRasterPreview(buffer: Buffer, context: AttachmentImageDecodeContext = {}): Promise<Buffer> {
+  return renderAttachmentSvgRasterPreview(buffer, context);
 }
 
 export const attachmentRouter: RouterType = Router();
@@ -473,11 +351,6 @@ export function canGenerateImagePreview(mimeType: string | null | undefined): bo
 
 export function buildSvgRasterPreviewKey(thumbnailKey: string): string {
   return buildSvgRasterTransferKey(thumbnailKey);
-}
-
-function getSvgRasterPreviewUrl(thumbnailKey: string | null, mimeType: string | null | undefined): string | null {
-  if (!thumbnailKey || !isSvgAttachmentMimeType(mimeType)) return null;
-  return resolvePublicAssetUrl(buildSvgRasterPreviewKey(thumbnailKey));
 }
 
 export function isHtmlAttachmentMimeType(mimeType: string | null | undefined): boolean {
@@ -811,8 +684,8 @@ function buildAttachmentResponse(attachment: {
     sizeBytes: attachment.sizeBytes,
     width: attachment.width,
     height: attachment.height,
-    thumbnailUrl: getThumbnailUrl(attachment.thumbnailKey),
-    rasterPreviewUrl: getSvgRasterPreviewUrl(attachment.thumbnailKey, resolvedMimeType),
+    thumbnailUrl: resolveAttachmentThumbnailUrl(attachment.thumbnailKey),
+    rasterPreviewUrl: resolveAttachmentSvgRasterPreviewUrl(attachment.thumbnailKey, resolvedMimeType),
   };
 }
 
@@ -840,6 +713,9 @@ async function resolveReadableAttachmentForRequest(
 ): Promise<ResolvedAttachment | null> {
   const readable = await resolveReadableAttachmentAccess(projection, req, principalOverride);
   if (!readable) return null;
+  const userId = principalOverride ? (principalOverride.type === "user" ? principalOverride.id : null) : req.userId;
+  const messageId = readable.attachment.messageId;
+  if (userId && messageId && (await personallyHiddenIds(userId, [messageId])).has(messageId)) return null;
   // A file posted in a message behind the plan's history window is behind it
   // too (services/historyWindow.ts); the web never shows that message. The
   // window is read once per request (batch routes resolve many files), and a
@@ -983,8 +859,11 @@ attachmentRouter.post(
         return;
       }
 
-      // Verify channel access
-      const canAccess = await channelService.canUserAccessChannel(channelId, req.userId!, req.serverId!);
+      // Verify channel access. An id that is no uuid names no channel: it
+      // answers as one the caller can't access (no lookup, whose uuid cast
+      // would fail as a 500).
+      const canAccess = typeof channelId === "string" && UUID_RE.test(channelId)
+        && await channelService.canUserAccessChannel(channelId, req.userId!, req.serverId!);
       if (!canAccess || !await channelService.canUserPostToChannel(channelId, req.userId!)) {
         refuse(res, 403, { code: "forbidden", error: "You do not have access to this channel" });
         return;
@@ -1024,7 +903,6 @@ attachmentRouter.post(
             buffer: file.buffer,
             filename,
             mimeType: normalizeUploadedMimeType(filename, file.mimetype, file.buffer),
-            contentHash: createHash("sha256").update(file.buffer).digest("hex"),
           };
         }),
         storage,
@@ -1139,6 +1017,7 @@ attachmentRouter.get("/:id/comments", async (req, res) => {
     }
     const limit = typeof req.query.limit === "string" ? Number(req.query.limit) : undefined;
     const result = await attachmentCommentService.listAttachmentComments(attachment.id, {
+      viewer: { userId: req.userId!, serverId: req.serverId!, historyCutoff: (await getRequestHistoryWindow(req, req.serverId!)).cutoff },
       limit: Number.isFinite(limit) ? limit : undefined,
     });
     // Viewer write-state so the panel can gate affordances honestly (§5b
@@ -1286,26 +1165,50 @@ attachmentPublicRouter.post("/urls", async (req, res) => {
       return;
     }
 
+    const nowMs = Date.now();
     const results = await Promise.all(projections.map(async (projection) => {
       const attachment = await resolveReadableAttachmentForRequest(projection, req);
       // Denied entries are simply omitted; the caller learns nothing about them
       // beyond "no url", exactly as a per-attachment 403 would leave it.
       if (!attachment) return null;
+      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+      const thumbnailUrl = resolveAttachmentThumbnailUrl(attachment.thumbnailKey, { alwaysEmitSigned: true, nowMs });
+      const rasterPreviewUrl = resolveAttachmentSvgRasterPreviewUrl(attachment.thumbnailKey, resolvedMimeType, {
+        alwaysEmitSigned: true,
+        nowMs,
+      });
+      const previewFields = {
+        ...(thumbnailUrl ? { thumbnailUrl } : {}),
+        ...(rasterPreviewUrl ? { rasterPreviewUrl } : {}),
+      };
       if (storage.getPresignedUrl && !shouldStreamAttachmentThroughServerForRequest(req)) {
+        const inlinePreviewDisposition = buildAttachmentInlinePreviewContentDisposition(attachment.filename, attachment.mimeType);
+        const mediaSigned = resolveAttachmentReadSignedUrl({
+          storageKey: attachment.storageKey,
+          filename: normalizeAttachmentFilename(attachment.filename),
+          mimeType: resolvedMimeType,
+          disposition: inlinePreviewDisposition.startsWith("inline") ? "inline" : "attachment",
+          nowMs,
+        });
+        if (mediaSigned) {
+          return { id: attachment.id, url: mediaSigned.url, expiresAt: mediaSigned.expiresAt, ...previewFields };
+        }
         const expiresIn = ATTACHMENT_PRESIGNED_URL_TTL_SECONDS;
+        const issuedAtMs = Date.now();
         const url = await storage.getPresignedUrl(attachment.storageKey, {
           expiresIn,
-          responseContentDisposition: buildAttachmentInlinePreviewContentDisposition(attachment.filename, attachment.mimeType),
+          responseContentDisposition: inlinePreviewDisposition,
         });
-        // expiresAt is intentionally omitted: the caller treats a missing value
-        // as "no client-side expiry" and refetches on load failure, which keeps
-        // this route free of an ambient clock read.
-        return { id: attachment.id, url, expiresAt: null };
+        return {
+          id: attachment.id,
+          url,
+          expiresAt: new Date(issuedAtMs + expiresIn * 1000).toISOString(),
+          ...previewFields,
+        };
       }
       if (!req.userId || !req.sessionFamilyId || !req.serverId) return null;
       const serverUrl = getAttachmentStreamingBaseUrl(req);
       const url = new URL(`${serverUrl}/api/attachments/${attachment.id}`);
-      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
       const ttlSeconds = isVideoPreviewAttachmentMimeType(resolvedMimeType) || isAudioPreviewAttachmentMimeType(resolvedMimeType)
         ? ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS
         : ATTACHMENT_PRESIGNED_URL_TTL_SECONDS;
@@ -1319,7 +1222,7 @@ attachmentPublicRouter.post("/urls", async (req, res) => {
       url.searchParams.set("downloadToken", downloadToken);
       url.searchParams.set("serverId", req.serverId);
       url.searchParams.set("disposition", "inline");
-      return { id: attachment.id, url: url.toString(), expiresAt };
+      return { id: attachment.id, url: url.toString(), expiresAt, ...previewFields };
     }));
 
     res.json({ urls: results.filter((r): r is NonNullable<typeof r> => r !== null) });
@@ -1355,11 +1258,24 @@ attachmentPublicRouter.get("/:id/url", async (req, res) => {
     }
 
     if (storage.getPresignedUrl && !shouldStreamAttachmentThroughServerForRequest(req)) {
+      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+      const responseContentDisposition = buildAttachmentContentDispositionForRequest(req, attachment.filename, attachment.mimeType);
+      const responseContentType = buildAttachmentResponseContentType(resolvedMimeType);
+      const mediaSigned = resolveAttachmentReadSignedUrl({
+        storageKey: attachment.storageKey,
+        filename: normalizeAttachmentFilename(attachment.filename),
+        mimeType: resolvedMimeType,
+        disposition: responseContentDisposition.startsWith("inline") ? "inline" : "attachment",
+      });
+      if (mediaSigned) {
+        res.json(mediaSigned);
+        return;
+      }
       const expiresIn = attachmentUrlTtlSecondsForRequest(req, attachment.filename, attachment.mimeType);
       const url = await storage.getPresignedUrl(attachment.storageKey, {
         expiresIn,
-        responseContentDisposition: buildAttachmentContentDispositionForRequest(req, attachment.filename, attachment.mimeType),
-        responseContentType: buildAttachmentResponseContentType(resolveAttachmentMimeType(attachment.filename, attachment.mimeType)),
+        responseContentDisposition,
+        responseContentType,
       });
       res.json({
         url,
@@ -1465,6 +1381,68 @@ attachmentPublicRouter.get("/:id/preview", async (req, res) => {
       return;
     }
     sendJsonServerError(req, res, { error: "Failed to build attachment preview", logPrefix: "[Attachments] Failed to preview attachment", err });
+  }
+});
+
+// A video's frame rate from its own container, for the web player's frame step before
+// anything has played (task #proj-raft-ui:#364). Read on request from the file's headers
+// with bounded byte ranges (services/videoFrameRate.ts), so every upload, old or new, has
+// it without a stored column. Access as for /preview. A file that doesn't say gives null.
+// A few reads at once per process, each answer remembered by id (services/videoInfoReads.ts).
+let videoInfoReads = createVideoInfoReads();
+
+/** A fresh read limiter and memory (tests). */
+export function resetVideoInfoReadsForTests(options?: Parameters<typeof createVideoInfoReads>[0]): void {
+  videoInfoReads = createVideoInfoReads(options);
+}
+
+attachmentPublicRouter.get("/:id/video-info", async (req, res) => {
+  if (rejectMalformedAttachmentId(req, res)) return;
+  const answer = (frameRate: number | null, cache: "long" | "none") => {
+    // The bytes behind an attachment id never change; a day keeps a parser fix reaching clients.
+    // A busy or slow store is no answer about the file: the next open asks again.
+    res.setHeader("Cache-Control", cache === "long" ? "private, max-age=86400" : "no-store");
+    const body: AttachmentVideoInfoResponse = { frameRate };
+    res.json(body);
+  };
+  try {
+    const [projection] = await getDb()
+      .select()
+      .from(attachments)
+      .where(eq(attachments.id, req.params.id as string))
+      .limit(1);
+    const attachment = projection ? await resolveReadableAttachmentForRequest(projection, req) : null;
+    if (!attachment) {
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
+      return;
+    }
+    const storage = getStorage();
+    const readRange = storage?.readRange?.bind(storage);
+    const mimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+    if (!readRange || !isVideoPreviewAttachmentMimeType(mimeType)) {
+      answer(null, "long");
+      return;
+    }
+    const read = await videoInfoReads.frameRate(attachment.id, async () => {
+      try {
+        return await readVideoFrameRate(attachment.sizeBytes, (start, end) => readRange(attachment.storageKey, start, end));
+      } catch (err) {
+        // The stored size is past the object's end: the file can't be read this way, as a malformed one.
+        if (isStorageRangeNotSatisfiableError(err)) return null;
+        throw err;
+      }
+    });
+    answer(read.frameRate, read.outcome === "busy" ? "none" : "long");
+  } catch (err) {
+    if (isStorageNotFoundError(err)) {
+      refuse(res, 404, ATTACHMENT_NOT_FOUND_REFUSAL);
+      return;
+    }
+    if (isStorageTimeoutError(err)) {
+      answer(null, "none");
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to read video info", logPrefix: "[Attachments] Failed to read video info", err });
   }
 });
 
@@ -1637,10 +1615,23 @@ attachmentPublicRouter.get("/:id", async (req, res) => {
     // Download-as-image captures need same-origin readable bytes so the web
     // client can inline protected images as data URLs before rasterizing.
     if (storage.getPresignedUrl && !shouldStreamAttachmentThroughServerForRequest(req)) {
+      const resolvedMimeType = resolveAttachmentMimeType(attachment.filename, attachment.mimeType);
+      const responseContentDisposition = buildAttachmentContentDispositionForRequest(req, attachment.filename, attachment.mimeType);
+      const responseContentType = buildAttachmentResponseContentType(resolvedMimeType);
+      const mediaSigned = resolveAttachmentReadSignedUrl({
+        storageKey: attachment.storageKey,
+        filename: normalizeAttachmentFilename(attachment.filename),
+        mimeType: resolvedMimeType,
+        disposition: responseContentDisposition.startsWith("inline") ? "inline" : "attachment",
+      });
+      if (mediaSigned) {
+        res.redirect(302, mediaSigned.url);
+        return;
+      }
       const presignedUrl = await storage.getPresignedUrl(attachment.storageKey, {
         expiresIn: ATTACHMENT_PRESIGNED_URL_TTL_SECONDS,
-        responseContentDisposition: buildAttachmentContentDispositionForRequest(req, attachment.filename, attachment.mimeType),
-        responseContentType: buildAttachmentResponseContentType(resolveAttachmentMimeType(attachment.filename, attachment.mimeType)),
+        responseContentDisposition,
+        responseContentType,
       });
       res.redirect(302, presignedUrl);
       return;

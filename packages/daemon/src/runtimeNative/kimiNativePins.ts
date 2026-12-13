@@ -1,6 +1,11 @@
 // The one native standalone `kimi` CLI this Computer installs, pinned per
 // OS/arch. Never a dist-tag or "latest": changing what is installed means
-// changing this file (version, URL, zip and binary size + sha256 together).
+// changing this file (version, URLs, zip and binary size + sha256 together).
+//
+// Download order: Hands first (app `raft-kimi-code-native`, a byte-identical
+// mirror of the GitHub release, reachable where GitHub is slow), then the
+// GitHub release itself. Both serve the same zip; the pinned sha256 and size
+// decide, not the host.
 //
 // Each zip holds exactly one entry at its root: `kimi` (`kimi.exe` on
 // Windows). Values were taken from the release assets themselves (downloaded,
@@ -13,8 +18,8 @@ export type KimiNativeTarget = "linux-x64" | "linux-arm64" | "darwin-arm64" | "d
 export interface KimiNativePin {
   version: string;
   target: KimiNativeTarget;
-  /** https, no query string (it is traced as host + path only). */
-  url: string;
+  /** Candidates tried in order; https, no query string (traced as host only). */
+  urls: readonly string[];
   zipSha256: string;
   zipSize: number;
   /** The single entry's name in the zip, and the file name it is placed under. */
@@ -24,6 +29,18 @@ export interface KimiNativePin {
 }
 
 export type KimiNativePinTable = Readonly<Partial<Record<KimiNativeTarget, KimiNativePin>>>;
+
+/**
+ * Hands release 77e1009d of `raft-kimi-code-native` is version
+ * 2.7.2-botiverse.1, uploaded from the GitHub release assets after checking
+ * every zip against the pins below. The release-bound `/dl/` URL is stable and
+ * redirects to a short-lived storage URL.
+ */
+const HANDS_RELEASE_ID = "77e1009d-4e09-4340-804b-79957fa3e469";
+
+function handsUrl(target: KimiNativeTarget): string {
+  return `https://hands.build/dl/raft-kimi-code-native/releases/${HANDS_RELEASE_ID}/${target}`;
+}
 
 function releaseUrl(target: KimiNativeTarget): string {
   return `https://github.com/botiverse/kimi-code-sdk/releases/download/native%2Fv${KIMI_NATIVE_VERSION}/kimi-code-${target}.zip`;
@@ -39,7 +56,7 @@ function pin(
   return {
     version: KIMI_NATIVE_VERSION,
     target,
-    url: releaseUrl(target),
+    urls: [handsUrl(target), releaseUrl(target)],
     zipSha256,
     zipSize,
     binaryName: target === "win32-x64" ? "kimi.exe" : "kimi",

@@ -10,12 +10,21 @@ type Assert<Condition extends true> = Condition;
 type ExpectedState = "pending" | "verifying" | "completed" | "canceled" | "expired" | "failed";
 type ExpectedOperations =
   | "cancelAttachmentUploadSession"
+  | "clearVoiceDictationDictionary"
   | "completeAttachmentUploadSession"
   | "createAttachmentUploadSession"
+  | "deleteVoiceDictationDictionaryEntry"
   | "getAttachmentUploadCapabilities"
   | "getAttachmentUploadSession"
+  | "getVoiceDictationDictionary"
+  | "issueAgentCodexRealtimeIceServers"
+  | "issueVoiceDictationPermit"
   | "listAttachmentUploadSessions"
-  | "markConversationUnread";
+  | "markConversationUnread"
+  | "startAgentCodexRealtimeCall"
+  | "stopAgentCodexRealtimeCall"
+  | "updateVoiceDictationDictionarySettings"
+  | "upsertVoiceDictationDictionaryEntry";
 
 type CapabilitiesBody = operations["getAttachmentUploadCapabilities"]["responses"][200]["content"]["application/json"];
 type StatusBody = operations["getAttachmentUploadSession"]["responses"][200]["content"]["application/json"];
@@ -24,9 +33,12 @@ type CompleteBody = operations["completeAttachmentUploadSession"]["responses"][2
 type RateLimitedBody = operations["createAttachmentUploadSession"]["responses"][429]["content"]["application/json"];
 type ObjectNotFoundBody = operations["completeAttachmentUploadSession"]["responses"][404]["content"]["application/json"];
 type RecoveryListBody = operations["listAttachmentUploadSessions"]["responses"][200]["content"]["application/json"];
+type CodexIceServersBody = operations["issueAgentCodexRealtimeIceServers"]["responses"][200]["content"]["application/json"];
 
 export type AttachmentUploadConsumerAssertions = [
   Assert<Equal<keyof operations, ExpectedOperations>>,
+  Assert<Equal<CodexIceServersBody["iceServers"][number]["urls"], string[]>>,
+  Assert<Equal<CodexIceServersBody["expiresAt"], string | null>>,
   Assert<Equal<CapabilitiesBody["directUploadThresholdBytes"], number | null>>,
   Assert<Equal<CapabilitiesBody["maxBytes"], number>>,
   Assert<Equal<StatusBody["state"], ExpectedState>>,

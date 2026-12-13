@@ -5,6 +5,7 @@ import {
   CreditCard,
   FlaskConical,
   Languages,
+  Mic,
   ArrowLeftRight,
   Palette,
   Shield,
@@ -24,6 +25,7 @@ const IM_BRIDGES_LABEL = "IM Bridges";
 const THEME_LABEL = "Theme";
 const SERVER_NOTIFICATIONS_LABEL = "Notifications";
 const APP_AUTHORIZATIONS_LABEL = "App authorizations";
+const VOICE_DICTATION_LABEL = "Voice dictation";
 
 /** A lucide or raft-ui icon component. */
 type SettingsTabIcon = ComponentType<SVGProps<SVGSVGElement>>;
@@ -33,6 +35,7 @@ export const SETTINGS_TABS = [
   { id: "language-region", label: "Language & Region", title: "Language & Region", icon: Languages },
   { id: "appearance", label: "Appearance", title: "Appearance", icon: Type },
   { id: "notifications", label: "Notifications", title: "Notifications", icon: Bell },
+  { id: "voice-dictation", label: VOICE_DICTATION_LABEL, title: VOICE_DICTATION_LABEL, icon: Mic },
   // The member's own settings in the current server (its theme, its mute).
   { id: "theme", label: THEME_LABEL, title: THEME_LABEL, icon: Palette },
   { id: "server-notifications", label: SERVER_NOTIFICATIONS_LABEL, title: SERVER_NOTIFICATIONS_LABEL, icon: BellDot },
@@ -122,6 +125,7 @@ export const SETTINGS_TAB_TITLE_ID: Record<SettingsTabId, MessageId> = {
   "language-region": "settings.tabs.languageRegion",
   appearance: "settings.tabs.appearance",
   notifications: "settings.tabs.notifications",
+  "voice-dictation": "settings.tabs.voiceDictation",
   theme: "settings.tabs.theme",
   "server-notifications": "settings.tabs.notifications",
   server: "settings.tabs.server",

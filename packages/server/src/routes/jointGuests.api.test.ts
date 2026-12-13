@@ -452,7 +452,7 @@ test("converting a channel with a bound Guest carries it into the joint channel 
   const host = await seed.server({ owner });
   const room = await seed.channel({ server: host, members: [owner], visibility: "private" });
   await seedBoundGuest({ serverId: host.id, userId: guest.id, channelId: room.id });
-  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id, mode: "fenced" });
   const jobId = (job as { jobId?: string; id?: string }).jobId ?? (job as { id?: string }).id
     ?? (await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, room.id)))[0]!.id;
   assert.equal((await runChannelConversionJob(jobId)).status, "done");
@@ -572,13 +572,13 @@ test("a conversion that would put the channel over the party cap is refused and 
   };
   // Host + guests + the server it is shared with: 1 + 29 + 1 = 31 > 30.
   const over = await seedRoom(EXTERNAL_CHANNEL_MAX_SLOTS - 1);
-  await assert.rejects(() => startChannelToJointConversion({ serverId: host.id, sourceChannelId: over.id, createdByUserId: owner.id }), { code: "joint_party_limit" });
+  await assert.rejects(() => startChannelToJointConversion({ serverId: host.id, sourceChannelId: over.id, createdByUserId: owner.id, mode: "fenced" }), { code: "joint_party_limit" });
   assert.equal((await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, over.id))).length, 0, "no job");
   const [still] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, over.id));
   assert.equal(still?.type, "private");
   // 1 + 28 + 1 = 30: exactly the cap, converts.
   const atCap = await seedRoom(EXTERNAL_CHANNEL_MAX_SLOTS - 2);
-  const started = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: atCap.id, createdByUserId: owner.id });
+  const started = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: atCap.id, createdByUserId: owner.id, mode: "fenced" });
   assert.ok(started);
 });
 

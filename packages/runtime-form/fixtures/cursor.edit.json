@@ -44,8 +44,7 @@
         "hint": "Models Cursor can use on this computer. You can also type a model ID."
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     }
   },

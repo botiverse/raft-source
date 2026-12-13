@@ -265,3 +265,18 @@ test("respondAsync: 202 with an operation id, then the Computer's answer from th
   }
   assert.deepEqual(view, { state: "done", status: 200, body: { result: { kind: "unsupported", reason: "requires_terminal" } } });
 });
+
+test("a broken outcome passes through when the caller opts in (brokenOutcome: true) and downgrades to failed for older tabs", async ({ app }) => {
+  const { server, machine, tokens } = await seedComputer("rtu-broken");
+  const fake = fakeOrchestrator({ upgrade: async () => ({ kind: "broken", exitCode: null }) });
+  app.app.set("agentOrchestrator", fake.orchestrator);
+  const api = routes(app.baseUrl, server.id, machine.id);
+
+  const optedIn = await api.upgrade(tokens.attacher, "claude", { brokenOutcome: true });
+  assert.equal(optedIn.status, 200);
+  assert.deepEqual(await optedIn.json(), { result: { kind: "broken", exitCode: null } });
+
+  const legacy = await api.upgrade(tokens.attacher, "claude", {});
+  assert.equal(legacy.status, 200);
+  assert.deepEqual(await legacy.json(), { result: { kind: "failed", exitCode: null } });
+});

@@ -17,11 +17,11 @@ import {
 import { CONVERSION_RESOURCE_DESCRIPTORS, parseConversionProgress, type ConversionProgress, type ConversionResourceDescriptor, type OnlineMoverProgress } from "./channelConversionContracts";
 import { lockChannelConversionResourceSharedInTransaction, recordConversionPhaseCommit } from "./channelConversionFenceService";
 import { stableStringify, type ChannelConversionJob } from "./channelConversionPhaseContext";
-import { prepareOnlineMoveThreadsBatch } from "./channelConversionPreparation";
+import { lockConversionCreatorFirst, prepareOnlineMoveThreadsBatch } from "./channelConversionPreparation";
 import { addTraceEvent } from "../tracing/semanticTrace";
 
 /**
- * The online move's mover (channel_conversion_online_move_v1, step 4).
+ * The online move's mover (step 4).
  *
  * After the start (phase `online_prepare_threads`) the mover first pairs the
  * source's threads and task conversations in batches (runOnlineMoveBatch:
@@ -459,14 +459,23 @@ export function onlineMoveCountsReset(progress: { onlineMoveFailures?: number; o
 }
 
 export async function runOnlineMoveBatch(jobId: string): Promise<OnlineMoveBatchResult> {
-  const [routing] = await getDb().select({ serverId: channelConversionJobs.serverId, sourceChannelId: channelConversionJobs.sourceChannelId })
-    .from(channelConversionJobs).where(eq(channelConversionJobs.id, jobId)).limit(1);
+  const [routing] = await getDb().select({
+    serverId: channelConversionJobs.serverId, sourceChannelId: channelConversionJobs.sourceChannelId,
+    phase: channelConversionJobs.phase, createdByUserId: channelConversionJobs.createdByUserId,
+  }).from(channelConversionJobs).where(eq(channelConversionJobs.id, jobId)).limit(1);
   if (!routing) return { kind: "idle" };
   const startedAt = performance.now();
   try {
     return await getDb().transaction(async (tx) => {
       await tx.execute(sql`SELECT set_config('lock_timeout', ${ONLINE_MOVE_BATCH_LOCK_TIMEOUT}, true),
         set_config('statement_timeout', ${ONLINE_MOVE_BATCH_STATEMENT_TIMEOUT}, true)`);
+      // A thread-pairing batch: the creator's users row, then the host's
+      // servers row, before the fence and the job row (lockConversionCreatorFirst),
+      // under this batch's lock_timeout (a busy row is this batch's busy). Read
+      // unlocked: a job found in that phase below that was not read in it here
+      // (a phase changed meanwhile) waits for the next batch.
+      const pairs = routing.phase === "online_prepare_threads";
+      if (pairs) await lockConversionCreatorFirst(tx, routing);
       await lockChannelConversionResourceSharedInTransaction(tx, routing.serverId, routing.sourceChannelId);
       const [job] = await tx.select().from(channelConversionJobs)
         .where(and(eq(channelConversionJobs.id, jobId), eq(channelConversionJobs.status, "running")))
@@ -476,6 +485,7 @@ export async function runOnlineMoveBatch(jobId: string): Promise<OnlineMoveBatch
           .where(and(eq(channelConversionJobs.id, jobId), eq(channelConversionJobs.status, "running"))).limit(1);
         return exists ? { kind: "busy" } : { kind: "idle" };
       }
+      if (job.phase === "online_prepare_threads" && !pairs) return { kind: "idle" };
       if (job.phase === "online_prepare_threads" && job.canonicalChannelId) {
         return await runOnlineThreadsBatch(tx, job, startedAt);
       }

@@ -5,6 +5,8 @@ import { onExternalLeave } from "../../utils/externalLeave";
 import type { ExternalLeave } from "../../utils/externalLeave";
 import { docOf, useOwnerDocument } from "../../utils/ownerDocument";
 import { dismissalHearsLeave } from "./artifactPageSignals";
+import { useArtifactDismissScope } from "./useArtifactDismiss";
+import type { ArtifactDismissScope } from "./useArtifactDismiss";
 
 /**
  * Whether a popover drawn in `doc` closes on this leave: one the dismissal layer hears
@@ -24,9 +26,16 @@ export function popoverClosesOn(leave: ExternalLeave, doc: Document): boolean {
  * nothing else: this began listening after any card under the popover opened, and the bus asks the
  * newest listener first.
  */
-export function closeOnExternalLeave(doc: Document, close: () => void): () => void {
+export function closeOnExternalLeave(
+  doc: Document,
+  close: () => void,
+  scope: ArtifactDismissScope | null = null,
+): () => void {
   return onExternalLeave((leave) => {
     if (!popoverClosesOn(leave, doc)) return false;
+    // Scope only Escape per pane so pressing Escape in pane B never closes pane A's popover;
+    // a pointer press in pane B's frame is a click outside pane A's popover and still closes it.
+    if (leave.kind === "escape" && scope?.ownsHost && leave.host && !scope.ownsHost(leave.host)) return false;
     close();
     return leave.kind === "escape";
   });
@@ -46,12 +55,13 @@ export function closeOnExternalLeave(doc: Document, close: () => void): () => vo
  */
 export function useCloseOnExternalLeave(open: boolean, onClose: () => void): void {
   const doc = useOwnerDocument();
+  const scope = useArtifactDismissScope();
   const latest = useRef(onClose);
   useEffect(() => {
     latest.current = onClose;
   });
   useEffect(() => {
     if (!open) return;
-    return closeOnExternalLeave(doc, () => latest.current());
-  }, [open, doc]);
+    return closeOnExternalLeave(doc, () => latest.current(), scope);
+  }, [open, doc, scope]);
 }

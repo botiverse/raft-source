@@ -1,0 +1,92 @@
+{
+  "formatVersion": 1,
+  "id": "snapshot_null_sync_cursor_rereads_first_window",
+  "rule": "sync_inbox_pull",
+  "title": "A cold start whose first window has syncCursor null reads the first window again after retryAfterMs, then pulls from its cursor",
+  "why": "null: the server has no cursor the content has reached (an older server path, a stale read-model heartbeat, option b behind). Taking a cursor first and reading the list second could hand out a cursor newer than the rows; the client re-reads instead and never pulls without one.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/channels.ts (GET /api/channels/inbox first window: syncCursor null with retryAfterMs when the heartbeat is missing or older than 15 s, #raft-architecture:#70); pinned by packages/server/src/routes/channels.inbox.syncCursor.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": null,
+      "rows": []
+    }
+  },
+  "steps": [
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "retryAfterMs": 3000,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c5",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": null,
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 3000
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c5",
+      "rows": [
+        {
+          "id": "a",
+          "position": "101"
+        }
+      ],
+      "next": {
+        "request": "pull",
+        "afterMs": 0
+      }
+    }
+  }
+}

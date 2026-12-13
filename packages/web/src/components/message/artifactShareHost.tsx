@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo } from "react";
 import { useMatch } from "react-router-dom";
-import type { ChannelId, MessageId } from "@botiverse/raft-shared";
+import type { ChannelId, ChannelLoungeAgent, MessageId } from "@botiverse/raft-shared";
 
+import { Button, Text } from "@botiverse/raft-ui";
+import { X } from "lucide-react";
+import { useIntl } from "react-intl";
 import { requestArtifactHostOpen, setArtifactShareHost } from "../../apps/artifacts";
-import type { ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "../../apps/artifacts";
+import type { ArtifactAgentFollowerRowProps, ArtifactHostConversation, ArtifactMessagePlace, ArtifactOpenMessageOptions, ArtifactPerson, ArtifactShareHost, ArtifactUploadLimitsHost } from "../../apps/artifacts";
 import { deferredDialog } from "../../boot/deferredUi";
 import { hostOpensMessages } from "../../embed";
 import { buildMessagePath } from "../../utils/messagePath";
@@ -23,8 +26,14 @@ import { openMessagePlace } from "../../utils/messagePlace";
 import { openConversationAgentProfile } from "../../utils/profilePanelUrl";
 import { directTaskConversationChannelId } from "../../utils/taskConversation";
 import { AgentLoungeIcon, useLoungeRefName, useLoungeRefNameLookup, useLoungeTitleForChannel, useLoungeTitleLookup } from "../agent/agentLounge";
+import { AgentActivityInfo, agentStatusFallbackActivity } from "../agent/channelMemberParts";
+import { useChannelDisplayName, useChannelDisplayNameOf } from "../agent/channelDisplayName";
 import { ChannelIcon } from "../channel/channelKindIcon";
+import { ChannelMemberRow } from "../channel/ChannelMemberList";
+import { setCachedAgentProfile } from "../profile/profileFallbackCache";
+import type { Agent } from "../../store/agentStore";
 import AvatarSlot from "../ui/AvatarSlot";
+import Tooltip from "../ui/Tooltip";
 import { DirectMessageIcon } from "@botiverse/ricons";
 
 // Core's side of workspace Artifacts' "Send to conversation" (S5, F29): the
@@ -263,9 +272,108 @@ function ConversationScopeIcon({
   );
 }
 
+/**
+ * The app's useLoungeTitle: channelDisplayName's title for a Lounge (by the server's `loungeAgent`, its id, or its
+ * slug when not held here), else null.
+ */
+function useLoungeTitleOf(conversationId: string | null, name?: string | null, loungeAgent?: ChannelLoungeAgent | null): string | null {
+  const named = useChannelDisplayNameOf(conversationId ? { id: conversationId, name: name ?? "", loungeAgent } : null);
+  return named?.isLounge ? named.text : null;
+}
+
+/** useLoungeTitleOf for a list's rows. */
+function useLoungeTitlesOf(): (conversationId: string, name?: string | null, loungeAgent?: ChannelLoungeAgent | null) => string | null {
+  const displayName = useChannelDisplayName();
+  return useCallback((conversationId: string, name?: string | null, loungeAgent?: ChannelLoungeAgent | null) => {
+    const named = displayName({ id: conversationId, name: name ?? "", loungeAgent });
+    return named.isLounge ? named.text : null;
+  }, [displayName]);
+}
+
+function followerAgentStatus(status: string | null | undefined): Agent["status"] {
+  return status === "active" || status === "online"
+    ? "active"
+    : status === "stopped" ? "stopped" : "inactive";
+}
+
+/** Core's member-list row for an Artifact's following agent (#proj-workspace:#515): reuses ChannelMemberRow + AgentActivityInfo, omitting × when !canRemove. */
+function CoreArtifactAgentFollowerRow({ agent, removing, onRemove, onOpenProfile }: ArtifactAgentFollowerRowProps) {
+  const { formatMessage } = useIntl();
+  const currentServerId = useServerStore((state) => state.current?.id);
+  const agentLabel = agent.displayName || agent.name;
+  const serverLabel = agent.serverName || agent.serverSlug;
+  const removeLabel = formatMessage({ id: "thread.followers.remove" }, { agent: agentLabel });
+
+  const handleRowClick = useCallback(() => {
+    if (!onOpenProfile) return;
+    setCachedAgentProfile(currentServerId, {
+      ...agent,
+      status: followerAgentStatus(agent.status),
+      description: null,
+      model: "",
+      runtime: "",
+      serverRole: null,
+      reasoningEffort: null,
+      executionMode: "cloud",
+      envVars: null,
+      machineId: null,
+      creatorType: null,
+      creatorId: null,
+      creator: null,
+      createdAgents: [],
+      deletedAt: null,
+      createdAt: "",
+    });
+    onOpenProfile();
+  }, [agent, currentServerId, onOpenProfile]);
+
+  const handleRemoveClick = useCallback(() => {
+    if (!agent.canRemove) return;
+    onRemove(agent.id, agentLabel);
+  }, [agent.canRemove, agent.id, agentLabel, onRemove]);
+
+  return (
+    <div data-testid="artifact-follower-row">
+      <ChannelMemberRow
+        type="agent"
+        agentId={agent.id}
+        agentAvatarUrl={agent.avatarUrl}
+        agentFallbackActivity={agentStatusFallbackActivity(followerAgentStatus(agent.status))}
+        name={(
+          <span className="flex min-w-0 items-baseline gap-1.5">
+            <span className="min-w-0 shrink truncate">{agentLabel}</span>
+            {agent.isCurrentServer === false && serverLabel ? (
+              <Text.Sans render={<span />} size="caption" variant="note" data-testid="artifact-follower-origin-server" className="min-w-0 shrink-[999] truncate font-normal">
+                {serverLabel}
+              </Text.Sans>
+            ) : null}
+          </span>
+        )}
+        secondary={<AgentActivityInfo agentId={agent.id} fallbackStatus={followerAgentStatus(agent.status)} />}
+        onRowClick={onOpenProfile ? handleRowClick : undefined}
+        trailing={agent.canRemove ? (
+          <Tooltip content={removeLabel}>
+            <Button
+              type="button"
+              size="icon-md"
+              variant="ghost"
+              disabled={removing}
+              onClick={handleRemoveClick}
+              aria-label={removeLabel}
+              data-testid="artifact-follower-remove"
+            >
+              <X size={14} />
+            </Button>
+          </Tooltip>
+        ) : undefined}
+      />
+    </div>
+  );
+}
+
 export const coreArtifactShareHost: ArtifactShareHost = { ForwardDialog, LinkSendDialog, useOpenMessage, useOpenPerson, useConversation, useConversationNames, conversationOf, uploadLimits, startNote,
   // Agent Lounge: a Lounge named after its agent and drawn with its glyph, never by its reserved slug.
-  useLoungeTitle: useLoungeTitleForChannel, useLoungeTitles: useLoungeTitleLookup, LoungeIcon: AgentLoungeIcon, ConversationIcon: ConversationScopeIcon };
+  useLoungeTitle: useLoungeTitleOf, useLoungeTitles: useLoungeTitlesOf, LoungeIcon: AgentLoungeIcon, ConversationIcon: ConversationScopeIcon, AgentFollowerRow: CoreArtifactAgentFollowerRow };
 
 /** Registered once, when the channel panel's module loads (ChatPanel imports this). */
 export function installArtifactShareHost(): void {

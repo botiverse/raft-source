@@ -64,7 +64,7 @@ test("an invitee who connects a server they own with an external invite may add 
   const host = await createServer("PC Host", `pc-host-${tag}`, owner.id);
   const target = await createServer("PC Target", `pc-target-${tag}`, invitee.id);
   const room = await createChannel(host.id, `pc-room-${tag}`, undefined, "private", { type: "user", id: owner.id });
-  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: room.id, createdByUserId: owner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
   const token = randomBytes(32).toString("hex");
   await getDb().insert(channelExternalInvites).values({ channelId: room.id, hostServerId: host.id, email: invitee.email, tokenHash: sha256(token),

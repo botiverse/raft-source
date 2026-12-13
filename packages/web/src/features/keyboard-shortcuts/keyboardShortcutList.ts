@@ -20,12 +20,10 @@ export interface ShortcutRow {
   otherOnly?: true;
   /** The desktop app only: in a browser the key is the browser's (Chrome and Safari switch or close tabs with it). */
   desktopAppOnly?: true;
-  /**
-   * The assistant otter's hide-or-show shortcut (#proj-assistant:#21): the person's own, set in
-   * Settings › Appearance › Assistant. `keys` is the default; the panel shows the person's
-   * binding instead, and no row while they have no assistant, its switch is off or the shortcut is.
-   */
-  assistantOtter?: true;
+  /** The workspace tabs shell's: listed only while the shell is mounted (registry `workspaceTabs`). */
+  workspaceTabs?: true;
+  /** Composer voice dictation (`voice_dictation_v1`): listed only while voice dictation is available. */
+  voiceDictation?: true;
   /** The file that handles the key, from the repository root. The list's test checks each one still exists. */
   handler: string;
   /** The app's matcher, where the key goes through one: the list's test presses the row's keys through it and checks the handler file calls it. */
@@ -48,6 +46,7 @@ const PANEL_GROUPS: ReadonlyArray<{ id: ShortcutGroupId; title: MessageId }> = [
   { id: "channels-threads", title: "keyboardShortcuts.group.channelsThreads" },
   { id: "previews-comments", title: "keyboardShortcuts.group.previewsComments" },
   { id: "artifacts", title: "keyboardShortcuts.group.artifacts" },
+  { id: "tabs", title: "keyboardShortcuts.group.tabs" },
   { id: "other", title: "keyboardShortcuts.group.other" },
   { id: "workspaces", title: "keyboardShortcuts.group.workspaces" },
 ];
@@ -56,9 +55,9 @@ const PANEL_GROUPS: ReadonlyArray<{ id: ShortcutGroupId; title: MessageId }> = [
 function rowOf(command: ShortcutCommand): ShortcutRow {
   const mac = defaultCombos(command, "mac").length > 0;
   const other = defaultCombos(command, "other").length > 0;
-  const { id, label, where, desktopAppOnly, assistantOtter, handler, matches } = command;
+  const { id, label, where, desktopAppOnly, workspaceTabs, voiceDictation, handler, matches } = command;
   return {
-    id, label, where, handler, matches, desktopAppOnly, assistantOtter,
+    id, label, where, handler, matches, desktopAppOnly, workspaceTabs, voiceDictation,
     keys: command.display ?? defaultCombos(command, mac ? "mac" : "other"),
     appleOnly: mac && !other ? true : undefined,
     otherOnly: other && !mac ? true : undefined,
@@ -74,8 +73,6 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = PANEL_GROUPS.map(({ id,
   title,
   rows: SHORTCUT_COMMANDS.filter((command) => command.group === id).map(rowOf),
 }));
-
-export { assistantOtterCombo } from "../shortcuts/overridesState";
 
 /**
  * The message box's rows when the account sends with ⌘/Ctrl+Enter (#triage:#210,
@@ -96,21 +93,25 @@ function isSendKeyRowId(id: string): id is SendKeyRowId {
 
 /**
  * The groups and rows this platform and host have; a group left empty is dropped.
- * `assistantOtter`: the person's otter shortcut where it works (useOtterShortcutRowKeys),
- * else null, which drops its row. `composerSendKey`: the account's send key (default Enter).
+ * `composerSendKey`: the account's send key (default Enter).
+ * `workspaceTabs`: the workspace tabs shell is mounted (its rows show only then).
+ * `voiceDictation`: composer voice dictation is available on the current server (its row shows only then).
  */
-export function visibleShortcutGroups({ apple, desktopApp, assistantOtter, composerSendKey = "enter" }: {
+export function visibleShortcutGroups({ apple, desktopApp, composerSendKey = "enter", workspaceTabs = false, voiceDictation = false }: {
   apple: boolean;
   desktopApp: boolean;
-  assistantOtter: ShortcutCombo | null;
   composerSendKey?: ComposerSendKey;
+  workspaceTabs?: boolean;
+  voiceDictation?: boolean;
 }): ShortcutGroup[] {
   return SHORTCUT_GROUPS
     .map((group) => ({
       ...group,
       rows: group.rows
-        .filter((row) => (apple ? !row.otherOnly : !row.appleOnly) && (desktopApp || !row.desktopAppOnly) && (!row.assistantOtter || assistantOtter))
-        .map((row) => (row.assistantOtter && assistantOtter ? { ...row, keys: [assistantOtter] } : row))
+        .filter((row) => (apple ? !row.otherOnly : !row.appleOnly)
+          && (desktopApp || !row.desktopAppOnly)
+          && (workspaceTabs || !row.workspaceTabs)
+          && (voiceDictation || !row.voiceDictation))
         .map((row) => (group.id === "message-box" && composerSendKey === "mod_enter" && isSendKeyRowId(row.id) ? { ...row, ...MOD_ENTER_SEND_ROWS[row.id] } : row)),
     }))
     .filter((group) => group.rows.length > 0);

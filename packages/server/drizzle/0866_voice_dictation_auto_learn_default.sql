@@ -1,0 +1,1 @@
+ALTER TABLE "user_voice_dictation_settings" ALTER COLUMN "auto_learn_enabled" SET DEFAULT true;

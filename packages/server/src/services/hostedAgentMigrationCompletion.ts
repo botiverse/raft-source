@@ -13,17 +13,17 @@
  * is the backstop for a lost hook, a restart, and the cases with no hook.
  */
 import { lockMachineIfTakesAgents } from "./computerAgents";
+import { clearAllFailedTurnsForAgent } from "./agentFailedTurnService";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
-import {
-  normalizeLegacyPiRuntimeConfig,
-  normalizeLegacyPiRuntimeId,
-} from "./piRuntimeWriteNormalizer";
 import { openAgentEnvVars, openAgentRuntimeConfig, sealAgentEnvVars, sealAgentRuntimeConfig } from "./agentSecretCrypto";
 import { isAgentSecretWriteEncryptionEnabled } from "./agentSecretFlags";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
+import { createFeishuSyncClaims, type FeishuSyncClaims } from "./feishuBridgeSyncClaims";
+import { isRedisAvailable } from "../redis";
 import { and, asc, eq, gt, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { currentDate, type RuntimeConfig, type LegacyColumnReasoningEffort } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
+import { broadcastAgentCredentialRevocation } from "../replicaRouter";
 import {
   agentCredentials,
   agentMigrationHostedTargets,
@@ -33,6 +33,7 @@ import {
   agents,
 } from "../db/schema";
 import {
+  recordAgentMigrationCompletedTrace,
   recordAgentMigrationSourceArchiveAttemptFailed,
   recordAgentMigrationSourceWorkspaceArchivedById,
   type AgentMigrationRow,
@@ -73,6 +74,30 @@ export interface HostedMigrationCompletionDeps {
   probeProvider?: typeof probeProviderAgent;
 }
 
+/**
+ * One sweep per interval across replicas (#wg-agent-migration:#45): every
+ * replica runs the importer loop on its own 5 s timer, and without this each
+ * one would probe the provider and delete the same leftover file sets, N times
+ * per interval. A pass takes the lock (SET NX EX, holder token,
+ * compare-and-delete release); after it, a short `rested` marker is set before
+ * the lock is given back, and a replica that takes the lock while the marker
+ * is set skips its pass. The lock's TTL only caps a pass whose replica died.
+ * Without Redis there is one replica and no claim; a Redis error sweeps as
+ * before the claim (every step below is safe to repeat).
+ */
+export type HostedMigrationSweepClaim = Pick<FeishuSyncClaims, "lock" | "unlock" | "mark" | "isMarked">;
+const SWEEP_LOCK_KEY = "slock:hosted-agent-migration:sweep:v1";
+const SWEEP_RESTED_KEY = "slock:hosted-agent-migration:sweep-rested:v1";
+const SWEEP_LOCK_SECONDS = 60;
+/** A little under the importer's 5 s interval: the next tick anywhere may sweep. */
+const SWEEP_REST_SECONDS = 4;
+let redisSweepClaim: HostedMigrationSweepClaim | null = null;
+function defaultSweepClaim(): HostedMigrationSweepClaim | null {
+  if (!isRedisAvailable()) return null;
+  redisSweepClaim ??= createFeishuSyncClaims();
+  return redisSweepClaim;
+}
+
 function arrivingHostedFor(agentId: string) {
   return and(
     eq(agentMigrations.agentId, agentId),
@@ -89,6 +114,19 @@ function arrivingHostedFor(agentId: string) {
  */
 export async function completeHostedAgentMigration(input: { agentId: string; now?: Date }): Promise<AgentMigrationRow | null> {
   const now = input.now ?? currentDate();
+  const completed = await completeHostedAgentMigrationRow(input.agentId, now);
+  // #wg-agent-migration:#32 Phase 0 downtime, after the commit; never fails the completion.
+  if (completed) {
+    recordAgentMigrationCompletedTrace(completed);
+    await clearAllFailedTurnsForAgent(completed.agentId, "migrated", completed.serverId).catch((err) => {
+      console.warn(`[HostedAgentMigration] failed-turn clear after migration ${completed.id} failed:`, err instanceof Error ? err.message : String(err));
+    });
+  }
+  return completed;
+}
+
+async function completeHostedAgentMigrationRow(agentId: string, now: Date): Promise<AgentMigrationRow | null> {
+  const input = { agentId };
   return await getDb().transaction(async (tx) => {
     const [row] = await tx.select({ migration: agentMigrations, hosted: agentMigrationHostedTargets, importedAt: agentRuntimeProvisions.importedAt })
       .from(agentMigrations)
@@ -200,7 +238,7 @@ export async function markHostedAgentMigrationNeedsAttention(input: { agentId: s
  */
 export async function revertHostedAgentMigration(input: { agentId: string; now?: Date }): Promise<AgentMigrationRow | null> {
   const now = input.now ?? currentDate();
-  return await getDb().transaction(async (tx) => {
+  const reverted = await getDb().transaction(async (tx) => {
     const [row] = await tx.select({ migration: agentMigrations, hosted: agentMigrationHostedTargets, provision: agentRuntimeProvisions })
       .from(agentMigrations)
       .innerJoin(agentMigrationHostedTargets, eq(agentMigrationHostedTargets.migrationId, agentMigrations.id))
@@ -214,11 +252,8 @@ export async function revertHostedAgentMigration(input: { agentId: string; now?:
       runtimeConfig: RuntimeConfig | null;
       envVars: Record<string, string> | null;
     };
-    const openedRuntimeConfig = normalizeLegacyPiRuntimeConfig(
-      openAgentRuntimeConfig(row.migration.agentId, secret.runtimeConfig),
-    );
+    const openedRuntimeConfig = openAgentRuntimeConfig(row.migration.agentId, secret.runtimeConfig);
     const openedEnvVars = openAgentEnvVars(row.migration.agentId, secret.envVars);
-    const restoredRuntime = normalizeLegacyPiRuntimeId(snapshot.runtime);
     const [before] = await tx.select({ serverId: agents.serverId, runtime: agents.runtime, model: agents.model, reasoningEffort: agents.reasoningEffort })
       .from(agents).where(eq(agents.id, row.migration.agentId)).limit(1).for("update");
     // Back onto the source Computer only while it still takes agents: one whose
@@ -228,7 +263,7 @@ export async function revertHostedAgentMigration(input: { agentId: string; now?:
     const encryptOnWrite = await isAgentSecretWriteEncryptionEnabled(before?.serverId ?? null, tx);
     const [restored] = await tx.update(agents)
       .set({
-        runtime: restoredRuntime,
+        runtime: snapshot.runtime,
         model: snapshot.model,
         runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(row.migration.agentId, openedRuntimeConfig) : openedRuntimeConfig,
         // The snapshot copied this legacy column, so it holds a legacy value.
@@ -274,6 +309,9 @@ export async function revertHostedAgentMigration(input: { agentId: string; now?:
     await enqueueAgentMigrationFailedReceipt(tx, failed, now);
     return failed;
   });
+  // The minted hosted key was revoked: end its cached auth now (#proj-deploy:#47).
+  if (reverted) await broadcastAgentCredentialRevocation(reverted.agentId);
+  return reverted;
 }
 
 /** The import hook: complete as soon as the provider confirmed the import. */
@@ -289,7 +327,38 @@ export async function onHostedMigrationImported(agentId: string, deps: HostedMig
  * One pass over `arriving` hosted rows (plus completed rows whose file set is
  * still stored). Returns how many rows it changed.
  */
-export async function sweepHostedAgentMigrations(deps: HostedMigrationCompletionDeps & { now?: Date } = {}): Promise<number> {
+export async function sweepHostedAgentMigrations(
+  deps: HostedMigrationCompletionDeps & { now?: Date; sweepClaim?: HostedMigrationSweepClaim | null } = {},
+): Promise<number> {
+  const claims = deps.sweepClaim === undefined ? defaultSweepClaim() : deps.sweepClaim;
+  if (!claims) return sweepHostedAgentMigrationsClaimed(deps);
+  const lock = await claims.lock(SWEEP_LOCK_KEY, SWEEP_LOCK_SECONDS);
+  // Another replica is sweeping: it does this pass.
+  if (lock.kind === "held") return 0;
+  if (lock.kind === "locked" && await claims.isMarked(SWEEP_RESTED_KEY).catch(() => null) === true) {
+    // Another replica swept less than an interval ago.
+    await releaseSweepClaim(claims, lock.token, false);
+    return 0;
+  }
+  try {
+    return await sweepHostedAgentMigrationsClaimed(deps);
+  } finally {
+    if (lock.kind === "locked") await releaseSweepClaim(claims, lock.token, true);
+  }
+}
+
+/** Best effort (both expire on their own): never replaces the pass's own result or error. */
+async function releaseSweepClaim(claims: HostedMigrationSweepClaim, token: string, swept: boolean): Promise<void> {
+  try {
+    // The marker goes up before the lock comes down, so whoever takes the lock next sees it.
+    if (swept) await claims.mark(SWEEP_RESTED_KEY, SWEEP_REST_SECONDS);
+    await claims.unlock(SWEEP_LOCK_KEY, token);
+  } catch (error) {
+    console.warn("[HostedMigration] Sweep claim release failed:", serializeErrorForLog(error));
+  }
+}
+
+async function sweepHostedAgentMigrationsClaimed(deps: HostedMigrationCompletionDeps & { now?: Date }): Promise<number> {
   const now = deps.now ?? currentDate();
   const probe = deps.probeProvider ?? probeProviderAgent;
   let changed = 0;

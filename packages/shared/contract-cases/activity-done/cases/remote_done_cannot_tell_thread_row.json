@@ -1,0 +1,37 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_cannot_tell_thread_row",
+  "rule": "remote_done",
+  "title": "A thread row for the conversation: read the lists",
+  "why": "Thread Done comes as follow.threadDone, not as done (Ray, #11670).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "thread",
+        "latestActivitySeq": "41"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": "41"
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

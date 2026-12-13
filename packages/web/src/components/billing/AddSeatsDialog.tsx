@@ -28,6 +28,8 @@ import { showToast } from "../toastBridge";
 import { purposeCopyValues } from "./seatRequestCopy";
 import BillingWaiting from "./BillingWaiting";
 import { billingServerError } from "./billingServerError";
+import { traceIdFromError } from "../../utils/requestTraceId";
+import { TraceIdNote } from "../errors/TraceIdNote";
 import { PayingView, PriceRow, RoomLine, SeatsFrame } from "./AddSeatsParts";
 import { PrepaidSeatsPart } from "./PrepaidSeatsPart";
 
@@ -71,7 +73,7 @@ interface SeatPreview {
 }
 
 interface SeatUpdate {
-  status: "unchanged" | "updated" | "reactivated" | "pending_payment" | "pending_webhook" | "scheduled_period_end";
+  status: "unchanged" | "updated" | "reactivated" | "pending_payment" | "pending_webhook" | "scheduled_period_end" | "processing";
   heldPayment?: { url: string | null; action: "authenticate" | "update_payment_method" | null };
 }
 
@@ -92,11 +94,12 @@ interface PreviewState {
   code: string;
   data: SeatPreview | null;
   error: string;
+  errorTraceId: string | null;
   refused: string;
   refusedError: string;
 }
 
-const NO_PREVIEW: PreviewState = { seats: 0, code: "", data: null, error: "", refused: "", refusedError: "" };
+const NO_PREVIEW: PreviewState = { seats: 0, code: "", data: null, error: "", errorTraceId: null, refused: "", refusedError: "" };
 /** Plan & Billing's promotion code: the field shown, what is typed, and the code applied. */
 const NO_PROMO = { open: false, input: "", code: "" };
 
@@ -178,6 +181,7 @@ function OwnerSeatsPart({
   const paid = stage.kind === "choose" ? null : stage.paid;
   const [committing, setCommitting] = useState(false);
   const [error, setError] = useState("");
+  const [errorTraceId, setErrorTraceId] = useState<string | null>(null);
   const [preview, setPreview] = useState<PreviewState>(NO_PREVIEW);
   /** Bumped to ask Stripe again for the same count: a retry, a refused token, or one about to expire. */
   const [previewRound, setPreviewRound] = useState(0);
@@ -194,7 +198,7 @@ function OwnerSeatsPart({
     const timer = window.setTimeout(() => {
       api.post<SeatPreview>("/billing/seat-pack-quantity/preview", { seatQuantity: requested, ...(promoCode ? { promotionCode: promoCode } : {}) })
         .then(({ data }) => {
-          if (!ignore) setPreview((state) => ({ ...state, seats: requested, code: promoCode, data, error: "" }));
+          if (!ignore) setPreview((state) => ({ ...state, seats: requested, code: promoCode, data, error: "", errorTraceId: null }));
         })
         .catch((err: unknown) => {
           if (ignore) return;
@@ -204,7 +208,7 @@ function OwnerSeatsPart({
           // refusal-ok: status only: a 400 is Stripe refusing the code.
           setPreview((state) => promoCode && (err as { response?: { status?: number } }).response?.status === 400
             ? { ...state, refused: promoCode, refusedError: billingServerError(err) || formatMessage({ id: "addSeats.promoFailed" }) }
-            : { ...state, seats: requested, code: promoCode, data: null, error: billingServerError(err) || formatMessage({ id: "addSeats.previewFailed" }) });
+            : { ...state, seats: requested, code: promoCode, data: null, error: billingServerError(err) || formatMessage({ id: "addSeats.previewFailed" }), errorTraceId: traceIdFromError(err) });
         });
     }, PREVIEW_SETTLE_MS);
     return () => {
@@ -227,6 +231,7 @@ function OwnerSeatsPart({
   const current = preview.seats === requested && preview.code === promoCode;
   const price = current ? preview.data : null;
   const previewError = current ? preview.error : "";
+  const previewErrorTraceId = current ? preview.errorTraceId : null;
   // Stripe's reason for a refused code, while that code is still what's typed.
   const promoError = preview.refused && promo.input.trim() === preview.refused ? preview.refusedError : "";
   const handlePromoInput = useCallback((event: ChangeEvent<HTMLInputElement>) => {
@@ -292,6 +297,7 @@ function OwnerSeatsPart({
     if (!price) return;
     setCommitting(true);
     setError("");
+    setErrorTraceId(null);
     if (need.gate) trackPaywallAction(need.gate, "upgrade");
     try {
       const { data } = await api.post<SeatUpdate>("/billing/seat-pack-quantity", {
@@ -304,7 +310,8 @@ function OwnerSeatsPart({
       void loadBilling();
       const held = data.heldPayment;
       if (data.status !== "pending_payment") {
-        onPaid?.();
+        // `processing`: Stripe has not said it took the change, so it is not recorded as paid.
+        if (data.status !== "processing") onPaid?.();
         setStage({ kind: "paying", paid: paidFor });
       } else if (held?.url && held.action === "authenticate") {
         // Most browsers let this through; if not, the bank view's link opens it.
@@ -317,6 +324,7 @@ function OwnerSeatsPart({
       }
     } catch (err: unknown) {
       setError(billingServerError(err) || formatMessage({ id: "addSeats.failed" }));
+      setErrorTraceId(traceIdFromError(err));
       // The token may be spent, expired or out of date: price it again before another try.
       askPriceAgain();
     } finally {
@@ -369,13 +377,14 @@ function OwnerSeatsPart({
       // The right column scrolls on its own from md, in a raft-ui ScrollArea; below md it is
       // only as tall as its content and the frame's body scrolls (SetupStepFrame).
       <ScrollArea className="md:min-h-0" contentClassName="flex flex-col gap-4 px-6 py-5 sm:px-7">
-        {error ? <Banner intent="warning">{error}</Banner> : null}
+        {error ? <Banner intent="warning">{error}<ErrorTraceId traceId={errorTraceId} /></Banner> : null}
         {!error && previewError ? (
           <Banner intent="warning">
             {previewError}{" "}
             <TextLink variant="strong" onClick={askPriceAgain} data-testid={`${TEST_ID}-preview-retry`}>
               {formatMessage({ id: "addSeats.previewRetry" })}
             </TextLink>
+            <ErrorTraceId traceId={previewErrorTraceId} />
           </Banner>
         ) : null}
         <div className="flex items-center gap-4">
@@ -505,6 +514,7 @@ function AskSeatsPart({ need, ask, onClose, onSent }: { need: AddSeatsNeed; ask:
   const [reason, setReason] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
+  const [errorTraceId, setErrorTraceId] = useState<string | null>(null);
   const usage: SeatUsage = ask.usage ?? {
     seats: Math.max(0, billing?.capacity?.maxUniversalSeats ?? 0),
     humans: billing?.usage?.humans ?? 0,
@@ -518,6 +528,7 @@ function AskSeatsPart({ need, ask, onClose, onSent }: { need: AddSeatsNeed; ask:
     if (recipient === undefined) return;
     setSending(true);
     setError("");
+    setErrorTraceId(null);
     if (need.gate) trackPaywallAction(need.gate, "message_owner");
     try {
       const { data } = await api.post<{ channelId: string }>("/actions/seat-requests", {
@@ -541,6 +552,7 @@ function AskSeatsPart({ need, ask, onClose, onSent }: { need: AddSeatsNeed; ask:
       });
     } catch (err: unknown) {
       setError(billingServerError(err) || formatMessage({ id: "upgradeDialog.sendFailed" }));
+      setErrorTraceId(traceIdFromError(err));
       setSending(false);
     }
   }, [ask.purpose, formatMessage, nav, need.gate, onClose, onSent, reason, recipient]);
@@ -548,7 +560,7 @@ function AskSeatsPart({ need, ask, onClose, onSent }: { need: AddSeatsNeed; ask:
 
   const right = (
     <div className="flex flex-col gap-3 px-6 py-5 sm:px-7" data-testid={`${TEST_ID}-ask-owner`}>
-      {error ? <Banner intent="warning">{error}</Banner> : null}
+      {error ? <Banner intent="warning">{error}<ErrorTraceId traceId={errorTraceId} /></Banner> : null}
       <p className="text-callout text-foreground" data-testid={`${TEST_ID}-ask-intro`}>{formatMessage({ id: "addSeats.askIntro" }, purposeCopyValues(ask.purpose))}</p>
       {recipient === null ? null : <OwnerPicker state={ownerState} disabled={sending} testIdPrefix={TEST_ID} />}
       <Field>
@@ -649,4 +661,9 @@ function PromoField({
       {error ? <FieldError match role="alert" data-testid={`${TEST_ID}-promo-error`}>{error}</FieldError> : null}
     </Field>
   );
+}
+
+/** The failed request's trace id under a billing error, so a report can be found in the logs (#triage:#706). */
+function ErrorTraceId({ traceId }: { traceId: string | null }) {
+  return traceId ? <span className="mt-1 block"><TraceIdNote traceId={traceId} /></span> : null;
 }

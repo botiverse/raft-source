@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, mkdir, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -244,6 +244,9 @@ test("classifyTerminalHandshakeRejection: non-member reasons and non-401 statuse
   assert.equal(classifyTerminalHandshakeRejection(401, null), null);
   assert.equal(classifyTerminalHandshakeRejection(403, "computer_revoked"), null);
   assert.equal(classifyTerminalHandshakeRejection(0, "computer_machine_unlinked"), null);
+  // A busy or draining task's 503 (reconnect admission, #raft-botiverse-deployment:#304) is never terminal.
+  assert.equal(classifyTerminalHandshakeRejection(503, "server_busy"), null);
+  assert.equal(classifyTerminalHandshakeRejection(503, "server_draining"), null);
 });
 
 test("markTerminalUnlinked: records computer_revoked reason distinctly (setup-reset orphan attribution)", async () => {
@@ -255,6 +258,88 @@ test("markTerminalUnlinked: records computer_revoked reason distinctly (setup-re
     assert.equal(marker?.statusCode, 401);
     assert.equal(marker?.at, new Date(5_678).toISOString());
     assert.equal(await isDegraded(home, SERVER_A), false);
+  });
+});
+
+// task #432: a Server may refuse a Computer below its version floor as
+// computer_revoked. Upgrading keeps the key and the marker, so the marker
+// records the rejected version and another version gets one new handshake.
+async function writeRawMarker(home: string, marker: Record<string, unknown>): Promise<void> {
+  await writeFile(serverHealthPath(home, SERVER_A), JSON.stringify({ crashes: [], terminalUnlinked: marker }));
+}
+
+async function readServiceLogEvents(home: string): Promise<Array<Record<string, unknown>>> {
+  const raw = await readFile(serviceLogPath(home), "utf8").catch(() => "");
+  return raw.split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+test("markTerminalUnlinked: records the rejected Computer version (task #432)", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_revoked", 1, null, "1.54.0");
+    const raw = JSON.parse(await readFile(serverHealthPath(home, SERVER_A), "utf8")) as { terminalUnlinked: Record<string, unknown> };
+    assert.equal(raw.terminalUnlinked.computerVersion, "1.54.0");
+    // Unknown version: the field is left out.
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_revoked", 2, null, null);
+    const unknown = JSON.parse(await readFile(serverHealthPath(home, SERVER_A), "utf8")) as { terminalUnlinked: Record<string, unknown> };
+    assert.equal("computerVersion" in unknown.terminalUnlinked, false);
+  });
+});
+
+test("readTerminalUnlinked: a computer_revoked marker from the same Computer version is kept (task #432)", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_revoked", 1, null, "1.54.0");
+    const marker = await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.54.0" });
+    assert.equal(marker?.reason, "computer_revoked");
+    assert.equal(marker?.computerVersion, "1.54.0");
+    assert.deepEqual(await readServiceLogEvents(home), []);
+  });
+});
+
+test("readTerminalUnlinked: a computer_revoked marker from another Computer version is stale, cleared and logged (task #432)", async () => {
+  await withHome(async (home) => {
+    await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, "computer_revoked", 1, null, "1.54.0");
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.55.0" }), null);
+    // Cleared on disk: the same version now reads nothing either.
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.54.0" }), null);
+    const events = await readServiceLogEvents(home);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event, "terminal_unlinked_cleared_for_version_change");
+    assert.equal(events[0].serverId, SERVER_A);
+    assert.equal(events[0].markerComputerVersion, "1.54.0");
+    assert.equal(events[0].computerVersion, "1.55.0");
+  });
+});
+
+test("readTerminalUnlinked: a computer_revoked marker without a version (Computer < 1.54.0) is stale (task #432)", async () => {
+  await withHome(async (home) => {
+    // The shape Computer 1.0.4-1.0.52 writes.
+    await writeRawMarker(home, { at: new Date(1).toISOString(), reason: "computer_revoked", serverMachineId: SERVER_MACHINE_A, statusCode: 401 });
+    assert.equal(await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.54.0" }), null);
+    await assert.rejects(stat(serverHealthPath(home, SERVER_A)), { code: "ENOENT" });
+    const events = await readServiceLogEvents(home);
+    assert.equal(events[0]?.event, "terminal_unlinked_cleared_for_version_change");
+    assert.equal(events[0]?.markerComputerVersion, null);
+  });
+});
+
+test("readTerminalUnlinked: an unknown current Computer version keeps a computer_revoked marker (task #432)", async () => {
+  await withHome(async (home) => {
+    await writeRawMarker(home, { at: new Date(1).toISOString(), reason: "computer_revoked", serverMachineId: SERVER_MACHINE_A, statusCode: 401 });
+    const marker = await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: null });
+    assert.equal(marker?.reason, "computer_revoked");
+  });
+});
+
+test("readTerminalUnlinked: computer_machine_unlinked and deleted-server markers do not depend on the Computer version (task #432)", async () => {
+  await withHome(async (home) => {
+    for (const reason of ["computer_machine_unlinked", "server_not_found"] as const) {
+      // Without a version (older Computer) and with another version.
+      await writeRawMarker(home, { at: new Date(1).toISOString(), reason, serverMachineId: SERVER_MACHINE_A, statusCode: 401 });
+      assert.equal((await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.54.0" }))?.reason, reason);
+      await markTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, 401, reason, 1, null, "1.53.0");
+      assert.equal((await readTerminalUnlinked(home, SERVER_A, SERVER_MACHINE_A, null, { currentComputerVersion: "1.54.0" }))?.reason, reason);
+    }
+    assert.deepEqual(await readServiceLogEvents(home), []);
   });
 });
 

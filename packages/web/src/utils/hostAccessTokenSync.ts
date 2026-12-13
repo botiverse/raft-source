@@ -1,3 +1,5 @@
+import { parseArtifactId } from "@botiverse/raft-shared";
+
 export const HOST_ACCESS_TOKEN_UPDATED_EVENT = "raft:host-access-token-updated";
 export const HOST_ACCESS_TOKEN_BINDING_STORAGE_KEY = "slock_host_auth_binding";
 
@@ -6,7 +8,12 @@ export type HostAccessTokenSurface =
   | "billing"
   | "marketplace"
   | "administration"
-  | "agent";
+  | "agent"
+  | "artifact";
+
+const ARTIFACT_VERSION_SEGMENT = /^[1-9]\d{0,8}$/;
+const CANONICAL_ARTIFACT_VIEWER_PATH = /^\/artifacts\/([^/]+)(?:\/v\/([^/]+))?$/;
+const SERVER_ARTIFACT_VIEWER_PATH = /^\/s\/[^/]+\/artifacts\/([^/]+)(?:\/v\/([^/]+))?$/;
 
 export interface HostAccessTokenEventDetail {
   accountId: string;
@@ -26,6 +33,8 @@ export interface HostAccessTokenContext {
   surface: HostAccessTokenSurface | null;
   accountId: string | null;
   serverId: string | null;
+  /** False when running inside an iframe (`window.top !== window`); omitted defaults to true. */
+  topWindow?: boolean;
 }
 
 type PendingUpdate = {
@@ -108,6 +117,7 @@ export function parseHostAccessTokenBindingStorage(raw: string | null): HostAcce
 function contextKey(context: HostAccessTokenContext): string | null {
   if (
     !context.hostShell
+    || context.topWindow === false
     || context.surface === null
     || context.accountId === null
     || context.serverId === null
@@ -115,6 +125,51 @@ function contextKey(context: HostAccessTokenContext): string | null {
     return null;
   }
   return `${context.surface}\u0000${context.accountId}\u0000${context.serverId}`;
+}
+
+function isValidArtifactViewerSegments(rawId: string, rawVersion: string | undefined): boolean {
+  let id: string;
+  try {
+    id = decodeURIComponent(rawId);
+  } catch {
+    return false;
+  }
+  if (parseArtifactId(id) === null) return false;
+  if (rawVersion !== undefined && !ARTIFACT_VERSION_SEGMENT.test(rawVersion)) return false;
+  return true;
+}
+
+/**
+ * True only for the server-less canonical Artifact viewer route (`/artifacts/:id`
+ * and `/artifacts/:id/v/:n` with a valid Artifact id and version). Excludes the
+ * list route (`/artifacts`) and mobile's warm-slot placeholder (`/artifacts/raft-app-warm`).
+ */
+export function isCanonicalArtifactViewerPathname(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, "") || "/";
+  const match = CANONICAL_ARTIFACT_VIEWER_PATH.exec(normalized);
+  return match !== null && isValidArtifactViewerSegments(match[1]!, match[2]);
+}
+
+/**
+ * Resolves the live serverId used for host access-token binding validation.
+ *
+ * Server-scoped pages (`/s/:slug/...`) require `useServerStore.current.id` to
+ * match the host binding so navigating to another server fails closed. The
+ * canonical `/artifacts/:id` viewer carries no server in its URL (mobile opens
+ * it for same-server, joint-channel, cross-server, and public Artifacts where
+ * `current` may be null or another server), so it uses the latched document-start
+ * binding's `serverId` while still enforcing exact account/generation/sequence
+ * fences.
+ */
+export function resolveHostAccessTokenServerId(
+  pathname: string,
+  currentServerId: string | null,
+  expectedBinding: HostAccessTokenBinding | null,
+): string | null {
+  if (isCanonicalArtifactViewerPathname(pathname)) {
+    return expectedBinding?.serverId ?? null;
+  }
+  return currentServerId;
 }
 
 export function hostAccessTokenSurfaceForPathname(
@@ -127,6 +182,13 @@ export function hostAccessTokenSurfaceForPathname(
   // The agent page (/agent/:agentId) hosts the native Apps entry; its
   // activity-only page (/agent/:agentId/activity) is the app's Activity tab.
   if (/^(?:\/s\/[^/]+)?\/agent\/[^/]+(?:\/activity)?$/.test(normalized)) return "agent";
+  // App-origin Artifact viewer routes only (#triage:#756); list pages,
+  // warm-slot placeholders, content origins, and embed routes stay excluded.
+  if (isCanonicalArtifactViewerPathname(normalized)) return "artifact";
+  const serverArtifactMatch = SERVER_ARTIFACT_VIEWER_PATH.exec(normalized);
+  if (serverArtifactMatch !== null && isValidArtifactViewerSegments(serverArtifactMatch[1]!, serverArtifactMatch[2])) {
+    return "artifact";
+  }
   const match = /^(?:\/s\/[^/]+)?\/settings\/(billing|applications|integrations|administration)$/.exec(normalized);
   if (!match) return null;
   if (match[1] === "billing") return "billing";
@@ -250,4 +312,45 @@ export function createHostAccessTokenSync(params: {
   params.eventTarget.addEventListener("pagehide", close, { once: true });
 
   return { close };
+}
+
+function isTopBrowserWindow(win: Window): boolean {
+  try {
+    return win.top === undefined || win.top === win;
+  } catch {
+    return false;
+  }
+}
+
+export function installWindowHostAccessTokenSync(params: {
+  readHostShell: () => boolean;
+  readAccountId: () => string | null;
+  readCurrentServerId: () => string | null;
+  readAccessToken: () => string | null;
+  commitAccessOnlyToken: (accessToken: string) => void;
+}) {
+  if (typeof window === "undefined") return null;
+  let rawBinding: string | null = null;
+  try {
+    rawBinding = localStorage.getItem(HOST_ACCESS_TOKEN_BINDING_STORAGE_KEY);
+  } catch {
+    rawBinding = null;
+  }
+  const expectedBinding = parseHostAccessTokenBindingStorage(rawBinding);
+  return createHostAccessTokenSync({
+    eventTarget: window,
+    expectedBinding,
+    readContext: () => {
+      const pathname = window.location.pathname;
+      return {
+        hostShell: params.readHostShell(),
+        surface: hostAccessTokenSurfaceForPathname(pathname),
+        accountId: params.readAccountId(),
+        serverId: resolveHostAccessTokenServerId(pathname, params.readCurrentServerId(), expectedBinding),
+        topWindow: isTopBrowserWindow(window),
+      };
+    },
+    readAccessToken: params.readAccessToken,
+    commitAccessOnlyToken: params.commitAccessOnlyToken,
+  });
 }

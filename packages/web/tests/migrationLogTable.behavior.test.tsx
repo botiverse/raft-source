@@ -209,3 +209,45 @@ test("filters that match nothing show the filtered empty state in the table view
   await waitFor(() => assert.ok(screen.getByText(en["agent.migrationLog.empty.filteredTitle"])));
   assert.ok(screen.queryByTestId("migration-log-table") === null);
 });
+
+test("a filter of several values shows a tag per value, names them all, and clears with its ×", async () => {
+  const { OutcomeFilter } = await import("../src/components/agentMigration/log/MigrationLogFilters");
+  const changes: string[][] = [];
+  render(
+    <TestIntlProvider>
+      <OutcomeFilter value={["completed", "failed", "canceled"]} onChange={(v) => { changes.push(v); }} />
+    </TestIntlProvider>,
+  );
+  const group = screen.getByRole("group", { name: "Result" });
+  assert.equal(group.getAttribute("data-has-value"), "");
+  // jsdom has no layout: the responsive fit keeps one tag, the trigger still names every value, with the list mark, never "and".
+  assert.equal(screen.getByRole("combobox").getAttribute("aria-label"), "Result: Succeeded, Failed, Canceled");
+  fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+  assert.deepEqual(changes.at(-1), []);
+});
+
+test("a computer's tag says its code; its ×, title and the trigger keep its code and name", async () => {
+  const { ListFilter } = await import("../src/components/agentMigration/log/MigrationLogFilters");
+  const names: Record<string, string> = { m1: "A1 Alpha", m2: "B2 Bravo" };
+  render(
+    <TestIntlProvider>
+      <ListFilter
+        icon={null}
+        name="Computers"
+        search="Search computers"
+        ids={["m1", "m2"]}
+        labelOf={(id) => names[id] ?? id}
+        tagLabelOf={(id) => (names[id] ?? id).split(" ")[0]!}
+        value={["m1", "m2"]}
+        onChange={() => {}}
+        renderItem={(id) => <span>{names[id]}</span>}
+        testId="migration-log-filter-computers"
+      />
+    </TestIntlProvider>,
+  );
+  assert.equal(screen.getByRole("combobox").getAttribute("aria-label"), "Computers: A1 Alpha, B2 Bravo");
+  const tag = screen.getByTestId("migration-log-filter-computers").querySelector("[data-slot=tag-filter-tag]");
+  assert.equal(tag?.textContent, "A1");
+  assert.equal(tag?.getAttribute("title"), "A1 Alpha");
+  assert.ok(screen.getByRole("button", { name: "Remove A1 Alpha" }));
+});

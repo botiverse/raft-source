@@ -36,6 +36,8 @@ type Props = {
   sendForwardNote: (note: string) => Promise<void>;
   /** Above the search: the server the destinations are from, where there is a choice. */
   scope?: ReactNode;
+  /** Under the search: the filter by kind of destination. */
+  filter?: ReactNode;
 };
 
 export default function ForwardComposerDesktop({
@@ -58,6 +60,7 @@ export default function ForwardComposerDesktop({
   submitDisabledReason,
   sendForwardNote,
   scope,
+  filter,
 }: Props) {
   const { formatMessage } = useIntl();
   const { sendLabel, note } = source;
@@ -129,6 +132,7 @@ export default function ForwardComposerDesktop({
                 autoFocus
               />
             </InputGroup>
+            {filter ? <div className="mb-2 flex min-w-0 shrink-0">{filter}</div> : null}
             <SectionEyebrow as="div" className="mb-1 flex h-6 shrink-0 items-center justify-between px-1">
               <span data-testid="forward-selected-count">{formatMessage({ id: "message.forwardComposer.selectedCount" }, { count: selectedCount })}</span>
               {selectedCount > 0 && <TextLink onClick={clearSelection} disabled={joinInFlight}>{formatMessage({ id: "message.forwardComposer.clear" })}</TextLink>}

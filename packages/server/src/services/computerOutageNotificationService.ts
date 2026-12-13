@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { clearClockInterval, currentDate, setClockInterval } from "@botiverse/raft-shared";
 import { and, asc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import { getDb, type Database, type DatabaseExecutor } from "../db/index";
@@ -273,14 +274,30 @@ export function startComputerOutageNotificationWorker(input: {
   batchSize?: number;
   scheduleEvery?: (fn: () => void, intervalMs: number) => unknown;
   clear?: (handle: unknown) => void;
+  /** Test seam: replaces the drain the worker runs on each tick. */
+  drain?: () => Promise<unknown>;
 } = {}) {
   const intervalMs = input.intervalMs ?? 15_000;
   const batchSize = input.batchSize ?? COMPUTER_OUTAGE_DRAIN_BATCH_SIZE;
+  const ready = primaryJobReady();
+  const drain = input.drain ?? (() => drainDueComputerOutageNotifications({ batchSize }));
+  // A tick that finds the previous drain still running is skipped, not queued.
+  // Without this, a drain slowed by cold pages (up to the 15 s statement
+  // timeout) gained a sibling every 15 s on every task, all promoting the same
+  // due rows: on 2026-12-05 about 230 of them stalled together on the primary
+  // (#o11y-alerts:2acd2ca7).
+  let inFlight = false;
   const run = () => {
-    drainDueComputerOutageNotifications({ batchSize }).catch((error) => {
-      const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-      console.error("[ComputerOutageNotifications] drain failed", message.slice(0, 500));
-    });
+    if (inFlight || !ready()) return;
+    inFlight = true;
+    drain()
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        console.error("[ComputerOutageNotifications] drain failed", message.slice(0, 500));
+      })
+      .finally(() => {
+        inFlight = false;
+      });
   };
   run();
   const handle = (input.scheduleEvery ?? setClockInterval)(run, intervalMs);

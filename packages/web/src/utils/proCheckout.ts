@@ -32,6 +32,18 @@ type ProCheckoutEntryArgs =
   | { entry: Exclude<ProCheckoutEntry, "paywall_panel">; billingEntry?: BillingEntry }
   | { entry: "paywall_panel"; billingEntry: PaywallGate | typeof GENERAL_UPGRADE_GATE };
 
+/**
+ * A Checkout to send the owner to. `closedEarlier`: starting it closed an
+ * earlier one of this server that was still open, so that page no longer
+ * works (task #proj-commercial:#40). An older server answers without it.
+ */
+export interface CheckoutStarted {
+  url: string;
+  closedEarlier: boolean;
+}
+
+type CheckoutAnswer = { url: string; closedEarlierCheckout?: boolean };
+
 export async function startProCheckout({
   entry,
   billingInterval,
@@ -60,11 +72,11 @@ export async function startProCheckout({
   openedFrom?: CheckoutOpenedFrom;
   /** The surface the paywall that opened the dialog was on (`checkout_started.surface`, and the server's events). */
   surface?: PaywallSurface;
-}): Promise<string> {
+}): Promise<CheckoutStarted> {
   // Capture before the request: the active server can change while Stripe
   // Checkout is being created.
   const checkoutServerId = serverId ?? getProductEventServerId();
-  const { data } = await api.post<{ url: string }>("/billing/checkout", {
+  const { data } = await api.post<CheckoutAnswer>("/billing/checkout", {
     targetPlan: "pro",
     ...(promotionCode ? { promotionCode } : {}),
     billingInterval,
@@ -90,7 +102,7 @@ export async function startProCheckout({
     ...(surface ? { surface } : {}),
   }, { serverId: checkoutServerId });
   await flushProductEventsBeforeNavigation();
-  return data.url;
+  return { url: data.url, closedEarlier: data.closedEarlierCheckout === true };
 }
 
 /** GET /billing/prepaid/offer (owners and admins): prices from Stripe, the seat minimum, a renewal's start. */
@@ -101,7 +113,7 @@ export async function fetchPrepaidOffer(serverId: string): Promise<PrepaidOffer>
 
 /**
  * Create an Alipay Checkout for 1 or 12 months of Pro, paid once (task
- * #19), and return its URL. The server prices it from Stripe and records
+ * #19), and return it. The server prices it from Stripe and records
  * `billing_prepaid_checkout_started`; there is no web checkout event for it.
  */
 export async function startPrepaidCheckout({
@@ -126,8 +138,8 @@ export async function startPrepaidCheckout({
   openedFrom?: CheckoutOpenedFrom;
   /** The surface the paywall that opened the dialog was on, for the server's events. */
   surface?: PaywallSurface;
-}): Promise<string> {
-  const { data } = await api.post<{ url: string }>("/billing/prepaid/checkout", {
+}): Promise<CheckoutStarted> {
+  const { data } = await api.post<CheckoutAnswer>("/billing/prepaid/checkout", {
     months,
     seatQuantity,
     successUrl: returnUrl,
@@ -138,7 +150,7 @@ export async function startPrepaidCheckout({
     ...(surface ? { surface } : {}),
   }, { headers: { "X-Server-Id": serverId } });
   await flushProductEventsBeforeNavigation();
-  return data.url;
+  return { url: data.url, closedEarlier: data.closedEarlierCheckout === true };
 }
 
 /** The API's reason a checkout could not start, for display. */

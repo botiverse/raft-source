@@ -1,5 +1,6 @@
 import {
   runtimeAuthRuntimeFor,
+  runtimeAuthStatusOnly,
   type RuntimeAuthRuntime,
   type RuntimeAuthStatus,
   type RuntimePreflightResult,
@@ -18,16 +19,18 @@ import { providerLimitPoolForConfig, sharedProviderLimitCredentialKey, type Prov
  *   requests for the same runtime that arrive while it runs;
  * - the provider-limit ledger's records on the machine login (in memory).
  *
- * The answer is one of five kinds and a usage limit's end: never an account,
+ * The answer is one of six kinds and a usage limit's end: never an account,
  * a credential, a reason text or a path. Order: signed out first (the
  * actionable fix), then a recorded rejection, then a usage limit, then
- * signed in; anything the query could not decide is `unverified`.
+ * signed in; a runtime with no sign-in on the Computer (`runtimeAuthStatusOnly`:
+ * DeepSeek Harness, Bottega) that can run here (status `unknown`) is
+ * `no_sign_in`; anything else the query could not decide is `unverified`.
  */
 export type RuntimePreflightHostMessage = { type: "machine:runtime:preflight:result"; requestId: string; result: RuntimePreflightResult };
 
 export interface RuntimePreflightHostDeps {
   /** The runtime's sign-in status, freshly queried, without reporting it (RuntimeAuthHost.readStatus). */
-  readStatus(runtime: RuntimeAuthRuntime): Promise<RuntimeAuthStatus>;
+  readStatus(runtime: RuntimeAuthRuntime, raftRuntime?: string): Promise<RuntimeAuthStatus>;
   /** The provider-limit ledger both hosts share; absent when this daemon keeps none. */
   ledger(): ProviderLimitLedger | undefined;
   send(message: RuntimePreflightHostMessage): void;
@@ -36,8 +39,8 @@ export interface RuntimePreflightHostDeps {
 }
 
 export class RuntimePreflightHost {
-  /** One status query per runtime at a time: requests during it share its answer. */
-  private readonly reading = new Map<RuntimeAuthRuntime, Promise<RuntimeAuthStatus>>();
+  /** One status query per (authRuntime, mode) at a time: requests during it share its answer. */
+  private readonly reading = new Map<string, Promise<RuntimeAuthStatus>>();
 
   constructor(private readonly deps: RuntimePreflightHostDeps) {}
 
@@ -59,7 +62,7 @@ export class RuntimePreflightHost {
   }
 
   private async check(authRuntime: RuntimeAuthRuntime, runtime: string, model: string | undefined): Promise<RuntimePreflightResult> {
-    const status = await this.statusOf(authRuntime);
+    const status = await this.statusOf(authRuntime, runtime === "pi-sdk" ? "pi-sdk" : undefined);
     if (status.kind === "logged_out") return { kind: "needs_login" };
     const ledger = this.deps.ledger();
     if (ledger) {
@@ -72,7 +75,10 @@ export class RuntimePreflightHost {
         return { kind: "usage_limit", untilMs: Math.floor(limit.untilMs) };
       }
     }
-    return status.kind === "logged_in" ? { kind: "usable" } : { kind: "unverified" };
+    if (status.kind === "logged_in") return { kind: "usable" };
+    // Its status is never signed in or out: `unknown` is one it can run, with no sign-in to verify
+    // (`unavailable`, not installed or too old, stays `unverified`).
+    return runtimeAuthStatusOnly(authRuntime) && status.kind === "unknown" ? { kind: "no_sign_in" } : { kind: "unverified" };
   }
 
   /**
@@ -87,13 +93,14 @@ export class RuntimePreflightHost {
     return this.statusOf(authRuntime);
   }
 
-  private statusOf(authRuntime: RuntimeAuthRuntime): Promise<RuntimeAuthStatus> {
-    const running = this.reading.get(authRuntime);
+  private statusOf(authRuntime: RuntimeAuthRuntime, raftRuntime?: string): Promise<RuntimeAuthStatus> {
+    const key = raftRuntime ? `${authRuntime}:${raftRuntime}` : authRuntime;
+    const running = this.reading.get(key);
     if (running) return running;
-    const read = this.deps.readStatus(authRuntime).finally(() => {
-      this.reading.delete(authRuntime);
+    const read = this.deps.readStatus(authRuntime, raftRuntime).finally(() => {
+      this.reading.delete(key);
     });
-    this.reading.set(authRuntime, read);
+    this.reading.set(key, read);
     return read;
   }
 }

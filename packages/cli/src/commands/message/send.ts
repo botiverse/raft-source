@@ -26,6 +26,9 @@ import {
   stripLeadingBom,
   TASK_TARGET_USE_TASK_COMMAND_ERROR_CODE,
   CONTINUATIONS_PILOT_RUNTIMES,
+  raftHoldsLineBreak,
+  quoteAgentOneLineText,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import { detectThreadTargetMismatch, type ThreadTargetMismatch } from "@botiverse/raft-shared/src/agentOps/seenPolicy/index";
 
@@ -49,7 +52,7 @@ import { countRendered } from "../../ax/renderCounts";
 import { cliTraceRuntime } from "../../transportTrace";
 import { attachOnEverySend, fetchSendAttachment } from "../../ax/sendAttachment";
 import { rateLimitedCliError, rateLimitedResponse } from "../../core/apiFailure";
-import { CliError, CliExit, cliError, listedCliErrorCode } from "../../core/errors";
+import { carriedText, CliError, CliExit, cliError, listedCliErrorCode } from "../../core/errors";
 import { adoptCliReplyText, writeDiagnostic, writeJson, writeText, NL, type CliReplyText } from "../../core/renderer";
 import { elideSeenSenders } from "./_senderElision";
 import {
@@ -126,6 +129,7 @@ export {
   formatDraftReplacedWarning,
   formatSendDraftStdinDeadlineDiagnostic,
 } from "./_format";
+import { exceptionText, outside, joinOutside, oneLineValue, outsideBlock, outsideOneLine } from "../../core/outsideText";
 
 interface SendOpts extends ReviewerIsolationOpts {
   target: string;
@@ -200,7 +204,19 @@ export function normalizeAttachmentIdFlags(values: readonly string[], target?: s
   return ids;
 }
 
-export function parseMentionSelector(value: string): AgentApiStructuredMention {
+const EXTERNAL_MENTION_SELECTOR = /^external:([0-9a-f-]{36}):([^\r\n]{1,128})$/iu;
+
+/**
+ * `--mention`: a Raft member or agent (`human:<uuid>:<handle>`, `agent:<uuid>:<handle>`), or, on a send
+ * or a task reply (`allowExternal`), a Slack/Feishu member of the channel's bridged IM conversation:
+ * `external:<projection-id>:<name>`, the projection id a send receipt lists for members who share a name,
+ * and the name as the message writes it (`@Bob Smith（Slack）`). The Server checks the member.
+ */
+export function parseMentionSelector(value: string, opts: { allowExternal?: boolean } = {}): AgentApiStructuredMention {
+  const external = opts.allowExternal ? EXTERNAL_MENTION_SELECTOR.exec(value) : null;
+  if (external && UUID_PATTERN.test(external[1]!) && external[2]!.trim()) {
+    return { type: "external", id: external[1]!, name: external[2]!.trim() };
+  }
   const [rawType, id, name, ...extra] = value.split(":");
   const type = rawType === "human" ? "user" : rawType;
   if (
@@ -214,14 +230,16 @@ export function parseMentionSelector(value: string): AgentApiStructuredMention {
   ) {
     throw new SendContentError(
       "INVALID_MENTION_SELECTOR",
-      "--mention must be human:<actor-uuid>:<handle> or agent:<actor-uuid>:<handle>.",
+      opts.allowExternal
+        ? "--mention must be human:<actor-uuid>:<handle>, agent:<actor-uuid>:<handle> or external:<projection-id>:<name>."
+        : "--mention must be human:<actor-uuid>:<handle> or agent:<actor-uuid>:<handle>.",
     );
   }
   return { type, id, name };
 }
 
-export function parseMentionSelectors(values: string[] | undefined): AgentApiStructuredMention[] {
-  const mentions = (values ?? []).map(parseMentionSelector);
+export function parseMentionSelectors(values: string[] | undefined, opts: { allowExternal?: boolean } = {}): AgentApiStructuredMention[] {
+  const mentions = (values ?? []).map((value) => parseMentionSelector(value, opts));
   const targetByName = new Map<string, string>();
   for (const mention of mentions) {
     const key = `${mention.type}:${mention.id}`;
@@ -253,7 +271,7 @@ export function classifyMessageSendOutcome(data: unknown): MessageSendOutcome {
   }
   throw cliError(
     "INVALID_JSON_RESPONSE",
-    `Agent API messageSend returned unsupported state ${typeof state === "string" ? JSON.stringify(state) : String(state)}`,
+    `Agent API messageSend returned unsupported state ${typeof state === "string" ? quoteAgentOneLineText(state) : oneLineValue(String(state))}`,
   );
 }
 
@@ -507,6 +525,8 @@ export function formatDriveByJoinedToPostTip(target: string, data: AgentApiSendS
   if (!attention) return "";
 
   const muteCommand = attention.muteCommand?.trim() || `raft channel mute "${target}"`;
+  // The tip is its command, and the command holds the channel's name: with a line break in it there is no tip.
+  if (raftHoldsLineBreak(muteCommand)) return "";
   const stillArrives = attention.stillArrives?.[0]?.trim() ||
     "@mentions still reach you, and threads you started stay followed.";
   return [
@@ -535,7 +555,8 @@ export function formatThreadContextParentSendMessage(
 ): string {
   return formatAgentThreadTargetCheck(target, latestThread.target, {
     toThread: [
-      `  raft message send --target "${latestThread.target}" <<'${MESSAGE_HEREDOC_DELIMITER}'`,
+      // The thread's target is the Server's, kept in the local ledger: on one line in the command.
+      `  raft message send --target "${oneLineValue(latestThread.target)}" <<'${MESSAGE_HEREDOC_DELIMITER}'`,
       "  message body",
       `  ${MESSAGE_HEREDOC_DELIMITER}`,
     ],
@@ -552,7 +573,7 @@ export function markSendFailureDraftSaved(
   forceDeliveryUnknown = false,
 ): Error {
   const transportAmbiguous = forceDeliveryUnknown || (err instanceof CliError
-    ? err.fault_domain === "agent_api_transport"
+    ? err.fault_domain === "agent_api_transport" || err.code === "PROXY_5XX"
     : true);
   const suggestedNextAction = draftSaved && transportAmbiguous
     ? "Delivery state is UNKNOWN: the send failed after the draft was saved, so the message may or may not have been committed. Reading CANNOT settle this. Only an authoritative identity reconciliation can — an idempotency/request/correlation identity bound by the failed request or by a server receipt, confirmed committed by an authoritative record. The CLI attempted its keyed reconciliation, but the lookup was unavailable or did not return an authoritative result, so the honest state is CANNOT_CONFIRM. Reading is still worth doing, but it settles nothing on its own: `raft message read --target <target>` can only show that A message matching what you looked for is present, which is not the same as YOUR send having been committed unless you identified it by an authoritative identity. Wait about 90s before looking, because delivery to readable lags; that is a hint against looking too early, not a bound on visibility and not a safety gate. Not seeing it proves nothing: absence is equally consistent with committed-but-not-yet-visible, however many times and however far apart you read, and however wide the window. Matching your own text is not identity either: a hit can be someone else quoting the same string, and a miss can be a committed message you cannot see yet. So the outcome stays unknown and not retryable. Do not resend on this evidence. You may keep waiting, or reconcile out of band. Sending the draft again is a decision by a person to accept a duplicate, not a finding that the original failed, so this guidance does not direct you to it."
@@ -561,10 +582,11 @@ export function markSendFailureDraftSaved(
     if (err.draftSaved !== undefined && !forceDeliveryUnknown) return err;
     return new CliError({
       code: err.code,
-      message: err.message,
+      // A copy of the error with other flags: its sentence and next step keep the places of their outside values.
+      message: carriedText(err, "message")!,
       exitCode: err.exitCode,
       cause: err.cause,
-      suggestedNextAction: forceDeliveryUnknown ? suggestedNextAction : (err.suggestedNextAction ?? suggestedNextAction),
+      suggestedNextAction: forceDeliveryUnknown ? suggestedNextAction : (carriedText(err, "suggestedNextAction") ?? suggestedNextAction),
       textDetailMode: err.textDetailMode,
       draftSaved: err.draftSaved ?? draftSaved,
       effect: err.effect,
@@ -585,10 +607,9 @@ export function markSendFailureDraftSaved(
     });
   }
 
-  const message = err instanceof Error ? err.message : String(err);
   return new CliError({
     code: "INTERNAL_BUG",
-    message: `Unexpected error: ${message}`,
+    message: outside`Unexpected error: ${exceptionText(err)}`,
     cause: err,
     suggestedNextAction,
     draftSaved,
@@ -613,9 +634,10 @@ function rateLimitedSendError(
   const draftSaved = getSavedDraft(agentId, target)?.idempotencyKey === idempotencyKey;
   if (!draftSaved) return rateLimitedCliError(rateLimited, null);
   const seconds = rateLimited.retryAfterSeconds;
+  // The key and the target may come back from the local draft store or a continuation's record: one line each.
   const command = reviewerIsolation
-    ? `raft message send --reviewer-isolation --send-draft --expected-draft-key "${idempotencyKey}" --target "${target}"`
-    : `raft message send --send-draft --target "${target}"`;
+    ? `raft message send --reviewer-isolation --send-draft --expected-draft-key "${oneLineValue(idempotencyKey)}" --target "${oneLineValue(target)}"`
+    : `raft message send --send-draft --target "${oneLineValue(target)}"`;
   return new CliError({
     code: "RATE_LIMITED",
     message: rateLimited.message,
@@ -625,9 +647,31 @@ function rateLimitedSendError(
   });
 }
 
-export function isPreResponseTransportAmbiguity(err: unknown): boolean {
-  return err instanceof CliError
-    && err.fault_domain === "agent_api_transport"
+/**
+ * Whether a thrown CLI/proxy error leaves an idempotency-keyed write's server
+ * outcome ambiguous and safe to reconcile/replay under the same key:
+ * - Direct transport failures (`fault_domain === "agent_api_transport"` before
+ *   any response started), or
+ * - Local daemon proxy `PROXY_5XX` envelopes (`apiFailureError` sets
+ *   `layer: "local_daemon_proxy"`, so `fault_domain` is `"local_daemon_proxy"`,
+ *   not `"agent_api_transport"`) for pre/mid-response transport drops, missing
+ *   diagnostics, or relayed upstream 5xx gateway responses (e.g. ALB 504/502).
+ * Excludes `post_response_local`, where the upstream response completed in full
+ * and a local daemon step failed afterward.
+ */
+export function isReconcilableSendFailure(err: unknown): boolean {
+  if (!(err instanceof CliError)) return false;
+  if (err.code === "PROXY_5XX") {
+    if (err.proxyFailureClass === undefined) return true;
+    if (err.proxyFailureClass === "pre_response_transport" || err.proxyFailureClass === "mid_response_transport") {
+      return true;
+    }
+    if (err.proxyFailureClass === "upstream_http_response") {
+      return err.proxyUpstreamStatus === undefined || err.proxyUpstreamStatus >= 500;
+    }
+    return false;
+  }
+  return err.fault_domain === "agent_api_transport"
     && err.proxyResponseStarted !== true
     && (err.proxyFailureClass === undefined || err.proxyFailureClass === "pre_response_transport");
 }
@@ -641,7 +685,7 @@ function markIdempotentReplayFailure(
   const suggestedNextAction = originalDraftStillSaved
     ? "Delivery is still UNKNOWN after the server authoritatively reported the idempotency key absent and the same-key replay then failed. "
       + "The saved draft retains that same key, so retrying the saved draft cannot create a second message: "
-      + `\`raft message send --send-draft --expected-draft-key "${idempotencyKey}" --target "${target}"\`. `
+      + `\`raft message send --send-draft --expected-draft-key "${oneLineValue(idempotencyKey)}" --target "${oneLineValue(target)}"\`. `
       + "The command verifies the expected key again before making any request and refuses if another send replaced the draft."
     : "Delivery is still UNKNOWN after the server authoritatively reported the idempotency key absent and the same-key replay then failed. "
       + "The saved draft slot no longer contains this send's idempotency key, so the CLI cannot preserve or safely retry this logical send. "
@@ -649,7 +693,7 @@ function markIdempotentReplayFailure(
   if (err instanceof CliError) {
     return new CliError({
       code: err.code,
-      message: err.message,
+      message: carriedText(err, "message")!,
       exitCode: err.exitCode,
       cause: err.cause,
       suggestedNextAction,
@@ -672,7 +716,7 @@ function markIdempotentReplayFailure(
       outputMode: err.outputMode,
     });
   }
-  return cliError("CHECK_FAILED", err instanceof Error ? err.message : String(err), {
+  return cliError("CHECK_FAILED", outside`${exceptionText(err)}`, {
     cause: err,
     suggestedNextAction,
     draftSaved: originalDraftStillSaved,
@@ -703,7 +747,7 @@ function discardSavedDraft(
     else writeText(ctx.io, adoptCliReplyText(`${text}\n`));
   };
   if (!draft) {
-    report("no_draft", `No saved draft for ${target}; nothing was discarded.`);
+    report("no_draft", `No saved draft for ${raftOneLineValue(target)}; nothing was discarded.`);
     return;
   }
   const identityChanged = () => cliError(
@@ -735,7 +779,7 @@ function discardSavedDraft(
   }
   if (!deleted) throw identityChanged();
   emitDraftResolved(traceScope, draft, "discarded");
-  report("discarded", `Discarded the saved draft for ${target}. Nothing was sent.`);
+  report("discarded", `Discarded the saved draft for ${raftOneLineValue(target)}. Nothing was sent.`);
 }
 
 function draftTraceScope(
@@ -769,12 +813,17 @@ async function sendWithReconciliation(
     try {
       res = await agentApi.messages.sendV2(body);
     } catch (err) {
-      if (!isPreResponseTransportAmbiguity(err)) throw err;
+      if (!isReconcilableSendFailure(err)) throw err;
       initialFailure = err;
     }
 
     if (initialFailure !== undefined || (res && !res.ok && res.status >= 500)) {
       const originalResponse = res;
+      const throwUnconfirmedInitialFailure = (): never => {
+        const originalDraftStillSaved =
+          getSavedDraft(agentId, target)?.idempotencyKey === idempotencyKey;
+        throw markSendFailureDraftSaved(initialFailure, originalDraftStillSaved, true);
+      };
       let reconciliation;
       try {
         reconciliation = await agentApi.messages.sendV2({
@@ -783,11 +832,11 @@ async function sendWithReconciliation(
           reconcileOnly: true,
         });
       } catch {
-        if (initialFailure !== undefined) throw initialFailure;
+        if (initialFailure !== undefined) throwUnconfirmedInitialFailure();
       }
 
       if (!reconciliation?.ok || !reconciliation.data) {
-        if (initialFailure !== undefined) throw initialFailure;
+        if (initialFailure !== undefined) throwUnconfirmedInitialFailure();
         throw markSendFailureDraftSaved(
           cliError(
             originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : undefined,
@@ -820,7 +869,7 @@ async function sendWithReconciliation(
           );
         }
       } else {
-        if (initialFailure !== undefined) throw initialFailure;
+        if (initialFailure !== undefined) throwUnconfirmedInitialFailure();
         throw markSendFailureDraftSaved(
           cliError(
             originalResponse && originalResponse.status >= 500 ? "SERVER_5XX" : undefined,
@@ -842,7 +891,7 @@ async function sendWithReconciliation(
           draftSaved: retryable ? true : undefined,
           retryable: retryable ? true : undefined,
           suggestedNextAction: retryable
-            ? `The saved draft retains the same idempotency key, so retrying it cannot create a second message: \`raft message send --reviewer-isolation --send-draft --expected-draft-key "${idempotencyKey}" --target "${target}"\`. The command verifies the expected key again before making any request and refuses if another send replaced the draft.`
+            ? `The saved draft retains the same idempotency key, so retrying it cannot create a second message: \`raft message send --reviewer-isolation --send-draft --expected-draft-key "${oneLineValue(idempotencyKey)}" --target "${oneLineValue(target)}"\`. The command verifies the expected key again before making any request and refuses if another send replaced the draft.`
             : undefined,
         },
       );
@@ -1087,7 +1136,7 @@ async function writeSentOutput(
     writeText(
       ctx.io,
       adoptCliReplyText(
-        `Message commit confirmed for ${target}. Message ID: ${data.messageId}\n`
+        `Message commit confirmed for ${raftOneLineValue(target)}. Message ID: ${data.messageId}\n`
         + "The original response was lost, so delivery-side receipt details (including mention delivery warnings and recent unread context) are unavailable; no message was replayed."
         + cardSection(data.messageId, data.messageCard)
         + replacementSection,
@@ -1099,7 +1148,8 @@ async function writeSentOutput(
   const data = outcome.data;
   const shortId = data.messageId ? data.messageId.slice(0, 8) : null;
   const threadHint = shortId
-    ? `. Thread: "${isThreadTargetRef(target) ? target : `${target}:${shortId}`}"`
+    // The receipt names the target twice: one that holds a line break is `?` both times (raftOneLineValue).
+    ? `. Thread: "${raftOneLineValue(isThreadTargetRef(target) ? target : `${target}:${shortId}`)}"`
     : "";
 
   let unreadSection = "";
@@ -1120,10 +1170,10 @@ async function writeSentOutput(
       }).trimEnd()
     : "";
   const sentStatusLine = undeliveredMentionCount > 0
-    ? `Message queued to ${target}. Message ID: ${data.messageId}`
-    : `Message sent to ${target}. Message ID: ${data.messageId}`;
+    ? `Message queued to ${raftOneLineValue(target)}. Message ID: ${data.messageId}`
+    : `Message sent to ${raftOneLineValue(target)}. Message ID: ${data.messageId}`;
   // Who it was delivered to, then each agent it reached that can't start.
-  const deliveredLine = formatAgentSendDeliveryLines(data);
+  const deliveredLine = formatAgentSendDeliveryLines(data, { membersTarget: target });
   const deliveredSection = deliveredLine ? `\n${deliveredLine}` : "";
   // The target's name was another channel's before a rename: name that channel (once, until the agent posts here).
   const formerChannel = typeof data.reusedNameNote?.formerChannel === "string" ? data.reusedNameNote.formerChannel : null;
@@ -1247,7 +1297,7 @@ async function handleMessageSend(
   }
   let explicitMentions: AgentApiStructuredMention[];
   try {
-    explicitMentions = parseMentionSelectors(opts.mention);
+    explicitMentions = parseMentionSelectors(opts.mention, { allowExternal: true });
   } catch (err) {
     if (err instanceof SendContentError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
     throw err;
@@ -1343,7 +1393,8 @@ async function handleMessageSend(
     if (draftLookup.status === "expired") {
       throw cliError(
         "SEND_DRAFT_EXPIRED",
-        [
+        // The body is what was typed for the message, which may quote someone else: every line of it stands behind the gutter (the error and --json keep it as it was).
+        joinOutside([
           `The saved draft for this target expired and was discarded: drafts are kept for ${LOCAL_DRAFT_TTL_MINUTES} minutes, `
           + `and this one was saved at ${new Date(draftLookup.savedAt).toISOString()}.`,
           "This command did not send anything.",
@@ -1355,9 +1406,9 @@ async function handleMessageSend(
           `  ${MESSAGE_HEREDOC_DELIMITER}`,
           "The discarded draft body is no longer stored anywhere; this is its last copy:",
           "---",
-          draftLookup.content.replace(/\n$/u, ""),
+          outside`${outsideBlock(draftLookup.content.replace(/\n$/u, ""))}`,
           "---",
-        ].join("\n"),
+        ], "\n"),
       );
     }
     const savedDraft = draftLookup.status === "found" ? draftLookup.draft : null;
@@ -1425,7 +1476,8 @@ async function handleMessageSend(
     if (!structuredRaftMentionStillAppears(outgoingContent, mention.name)) {
       throw cliError(
         undefined,
-        `Structured mention @${mention.name} is not present in the message body.`,
+        // The name may come back from the saved draft.
+        outside`Structured mention @${outsideOneLine(mention.name)} is not present in the message body.`,
       );
     }
   }
@@ -1494,7 +1546,7 @@ async function handleMessageSend(
         }),
         {
           suggestedNextAction:
-            `No message was sent. Send to ${confirmation.threadTarget} if this belongs in the thread, or confirm the saved top-level draft with \`raft message send --send-draft --target "${target}"\`.`,
+            `No message was sent. Send to ${raftOneLineValue(confirmation.threadTarget)} if this belongs in the thread, or confirm the saved top-level draft with \`raft message send --send-draft --target "${target}"\`.`,
         },
       );
     }
@@ -1681,6 +1733,7 @@ export const messageSendCommand = defineCommand(
     // Declared only so positional content gets the stdin guidance error
     // (rejectArgContent) instead of a generic parser error; usage hides it.
     arguments: ["[content...]"],
+    argumentsMayHoldLines: ["[content...]"],
     usage: "--target <target> [options] < message body on stdin",
     helpAfter:
       "\nThe message body is read from stdin, never from arguments. Use a quoted heredoc so the shell leaves quotes, $vars and backticks alone:\n" +
@@ -1713,7 +1766,7 @@ export const messageSendCommand = defineCommand(
       },
       reviewerIsolationOption,
       { flags: "--json", description: "Emit the Agent API send response as JSON" },
-      { flags: "--content <content>", description: "Unsupported. Pipe message content to stdin instead.", hidden: true },
+      { flags: "--content <content>", mayHoldLines: true, description: "Unsupported. Pipe message content to stdin instead.", hidden: true },
       {
         flags: "--attachment-id <id>",
         description: "Attachment ID to link (repeatable). Get one from `raft attachment upload`. Several IDs in one value, separated by spaces or commas, are split.",
@@ -1721,7 +1774,7 @@ export const messageSendCommand = defineCommand(
       },
       {
         flags: "--mention <actor>",
-        description: "Bind an @handle to one actor (repeatable): human:<uuid>:<handle> or agent:<uuid>:<handle>.",
+        description: "Bind an @handle to one actor (repeatable): human:<uuid>:<handle> or agent:<uuid>:<handle>; or a Slack/Feishu member the send receipt listed for a shared name: external:<projection-id>:<name>.",
         parse: (value, prev: string[] = []) => prev.concat(value),
       },
       {
@@ -1994,7 +2047,8 @@ function heldCopyNotCleared(cause: unknown, target: string, answering: Continued
       cause,
       draftSaved: true,
       retryable: false,
-      suggestedNextAction: `Read the new messages (raft message read --target "${target}"), then send what still needs saying.`,
+      // On `cont` the target comes back from the continuation's record.
+      suggestedNextAction: `Read the new messages (raft message read --target "${oneLineValue(target)}"), then send what still needs saying.`,
     });
   }
   const command = `cont ${answering.id}${answering.choice === undefined ? "" : ` ${answering.choice}`}`;

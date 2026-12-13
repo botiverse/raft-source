@@ -260,13 +260,23 @@ dbTest("timeline: a report's text only for a progress line; the last 7 days by t
     event(w.agent.id, LAUNCH, 3, "reported", { reportKind: "needs_decision", text: "Which window?" }),
     event(w.agent.id, LAUNCH, 4, "reported", { reportKind: "needs_parent", text: "Only for you" }),
     event(w.agent.id, LAUNCH, 5, "reported", { reportKind: "out_of_scope", text: "Not mine" }),
+    // #31: accepted (the enum it shares with the daemon), its text hidden as the others'.
+    event(w.agent.id, LAUNCH, 6, "reported", { reportKind: "delivered", text: "agent/private @ 3f9c2ab ready" }),
+    event(w.agent.id, LAUNCH, 7, "reported", { reportKind: "out_of_scope", text: "becomes a kind this server does not know" }),
+    // #39: accepted the same way (appended to the enum), its text hidden: an allow-list, progress only.
+    event(w.agent.id, LAUNCH, 8, "reported", { reportKind: "heads_up", text: "main broken at 9e1f2a0 on agent/private" }),
   ]), allowed, Date.now());
+  // #31 (Tenny): a kind this server does not name (a row a newer server stored before a rollback) is hidden too: text shown only for the kinds named.
+  await db.update(agentWorkerEvents).set({ data: { reportKind: "handed_over", text: "a newer kind" } as never }).where(and(eq(agentWorkerEvents.agentId, w.agent.id), eq(agentWorkerEvents.seq, 7)));
   const timeline = await readWorkerTimeline(w.agent.id, LAUNCH);
   assert.deepEqual(timeline!.events.filter((each) => each.kind === "reported").map((each) => each.data), [
     { reportKind: "progress", text: "Reading the plan" },
     { reportKind: "needs_decision" },
     { reportKind: "needs_parent" },
     { reportKind: "out_of_scope" },
+    { reportKind: "delivered" },
+    { reportKind: "handed_over" },
+    { reportKind: "heads_up" },
   ]);
   const [stored] = await db.select({ data: agentWorkerEvents.data }).from(agentWorkerEvents).where(and(eq(agentWorkerEvents.agentId, w.agent.id), eq(agentWorkerEvents.seq, 4)));
   assert.equal((stored!.data as { text?: string }).text, "Only for you", "stored as it came");

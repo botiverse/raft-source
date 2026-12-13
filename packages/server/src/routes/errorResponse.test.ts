@@ -4,11 +4,19 @@ import type { AddressInfo } from "node:net";
 
 import express from "express";
 
+import { observePrimaryError } from "../db/primaryAvailability";
 import { RisingWaveOverloadedError } from "../db/risingwave";
-import { globalJsonServerErrorHandler, respondToRisingWaveOverload, routeFailureAttrs, sendJsonServerError } from "./errorResponse";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { runWithTraceSpan } from "../tracing/semanticTrace";
+import { addRouteFailureEvent, globalJsonServerErrorHandler, respondToRisingWaveOverload, routeFailureAttrs, sendJsonServerError } from "./errorResponse";
 
 async function withErrorBoundaryApp<T>(fn: (baseUrl: string) => Promise<T>): Promise<T> {
   const app = express();
+  app.get("/primary-down", () => {
+    const err = Object.assign(new Error("connection lost"), { code: "ECONNRESET" });
+    observePrimaryError(err);
+    throw new Error("wrapped query", { cause: err });
+  });
   app.get("/boom", () => {
     throw new Error('Failed query: select * from "server_members" where "server_members"."server_id" = $1 params: private-server-id');
   });
@@ -98,6 +106,7 @@ test("routeFailureAttrs reads the pg error under drizzle's wrapper and never the
     name: "error",
     code: "23503",
     constraint: "read_mutations_channel_id_fk",
+    table: "read_mutations",
   });
   const attrs = routeFailureAttrs(new Error("Failed query: params: secret@example.com", { cause: pg }));
   assert.deepEqual(attrs, {
@@ -106,18 +115,20 @@ test("routeFailureAttrs reads the pg error under drizzle's wrapper and never the
     sqlstate: "23503",
     error_code: "none",
     constraint: "read_mutations_channel_id_fk",
+    table: "read_mutations",
   });
   assert.doesNotMatch(JSON.stringify(attrs), /secret/);
 });
 
 test("routeFailureAttrs separates connection codes from SQLSTATEs and drops anything else", () => {
-  const reset = Object.assign(new Error("reset"), { code: "ECONNRESET", constraint: "not an identifier; drop" });
+  const reset = Object.assign(new Error("reset"), { code: "ECONNRESET", constraint: "not an identifier; drop", table: "x'; drop" });
   assert.deepEqual(routeFailureAttrs(reset), {
     error_class: "Error",
     cause_class: "Error",
     sqlstate: "none",
     error_code: "ECONNRESET",
     constraint: "none",
+    table: "none",
   });
   const pipe = routeFailureAttrs(Object.assign(new Error("pipe"), { code: "EPIPE" }));
   assert.equal(pipe.sqlstate, "none");
@@ -126,7 +137,45 @@ test("routeFailureAttrs separates connection codes from SQLSTATEs and drops anyt
   assert.equal(routeFailureAttrs("boom").sqlstate, "none");
 });
 
+test("addRouteFailureEvent: a bare catch's 500 (GET /messages/sync, /tasks/server) records the SQLSTATE, constraint and table, never the text", () => {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const pg = Object.assign(new Error('invalid input syntax for type uuid: "secret-param"'), { name: "error", code: "22P02", table: "channels" });
+  const root = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  runWithTraceSpan(root, () => {
+    addRouteFailureEvent("messages_sync", new Error("Failed query: select ... params: secret-param", { cause: pg }));
+  }, tracer);
+  root.end();
+  const event = sink.getAllSpans().flatMap((span) => span.events).find((e) => e.name === "server.route.failure");
+  assert.equal(event?.attrs?.operation, "messages_sync");
+  assert.equal(event?.attrs?.sqlstate, "22P02");
+  assert.equal(event?.attrs?.table, "channels");
+  assert.equal(event?.attrs?.constraint, "none");
+  assert.doesNotMatch(JSON.stringify(sink.getAllSpans()), /secret-param/);
+});
+
 test("routeFailureAttrs names a pool that gave no connection in time", () => {
   const attrs = routeFailureAttrs(new Error("wrapped", { cause: new Error("timeout exceeded when trying to connect") }));
   assert.equal(attrs.error_code, "acquire_timeout");
+});
+
+test("a primary transport failure returns the same contract even before the breaker trips", async () => {
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "true");
+  await withErrorBoundaryApp(async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/primary-down`);
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("retry-after"), "5");
+    assert.deepEqual(await res.json(), { code: "primary_unavailable", error: "Primary database temporarily unavailable" });
+  });
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+test("observe-only preserves the ordinary 500 for a primary transport error", async () => {
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "false");
+  await withErrorBoundaryApp(async (baseUrl) => {
+    const res = await fetch(`${baseUrl}/primary-down`);
+    assert.equal(res.status, 500);
+    assert.equal(res.headers.get("retry-after"), null);
+  });
 });

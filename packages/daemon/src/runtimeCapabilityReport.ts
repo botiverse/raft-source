@@ -96,7 +96,7 @@ export function oarRuntimeHostCapabilities(facts: OarHostFacts): string[] {
  */
 export const SUBAGENTS_FROM_EVENTS: Readonly<Record<RuntimeCapabilityHostRoute, ReadonlySet<string>>> = {
   legacy: new Set(["kimi-sdk"]),
-  oar: new Set(["grok", "kimi-sdk", "qwen", "qoder", "dsh"]),
+  oar: new Set(["grok", "kimi-sdk", "qwen", "qoder", "dsh", "muse"]),
 };
 
 /** Whether the OAR host can run `runtimeId` on this Computer, at the version this ready detected. */

@@ -34,6 +34,7 @@ import { recordComputerConnectAttached } from "../services/computerConnectProgre
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
+import { sanitizeComputerName } from "../services/computerName";
 
 export const computerAttachRouter: RouterType = Router();
 
@@ -120,7 +121,8 @@ computerAttachRouter.post("/attach", attachTokenOrUserAuth, async (req, res) => 
         refuse(res, 400, { code: "name_invalid", error: "name must be a non-empty string up to 200 chars" });
         return;
       }
-      name = body.name;
+      // A name the Computer chose for itself: made to follow the name rule (computerName.ts), not refused.
+      name = sanitizeComputerName(body.name) ?? "raft-computer";
     }
     const deviceSessionFamilyId = grant ? null : deviceSessionFamilyOf(req);
     const webSessionFamilyId = grant ? null : webSessionFamilyOf(req);

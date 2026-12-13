@@ -6,7 +6,7 @@ import { Skeleton, TaskBoardColumnEmpty } from "@botiverse/raft-ui";
 import type { MessageId } from "../../../i18n/messages";
 import type { Task } from "../../../store/taskStore";
 import { SkeletonTextBar } from "../../ui/Skeleton";
-import { COMPACT_LIST_PAGE, COMPACT_ROW_BODY, COMPACT_ROW_DIVIDER, COMPACT_ROW_SELECT_GUTTER, COMPACT_ROW_TRAILING } from "../compactRow";
+import { COMPACT_LIST_PAGE, COMPACT_ROW_BODY, COMPACT_ROW_DIVIDER, COMPACT_ROW_SELECT_GUTTER, COMPACT_ROW_SELECTABLE_START, COMPACT_ROW_TRAILING } from "../compactRow";
 import { StatusBadge, TASK_STATUS_UI } from "../StatusBadge";
 import TaskChipList from "../TaskChipList";
 import type { TaskRowSelection } from "../TaskChipList";
@@ -43,7 +43,7 @@ function RowSkeleton() {
   return (
     <div className={`relative flex w-full min-w-0 items-stretch ${COMPACT_ROW_DIVIDER}`} data-testid="tasks-page-row-loading">
       <span className={COMPACT_ROW_SELECT_GUTTER}><span className="size-5" /></span>
-      <div className={`${COMPACT_ROW_BODY} min-w-0 flex-1 pl-2`}>
+      <div className={`${COMPACT_ROW_BODY} ${COMPACT_ROW_SELECTABLE_START} min-w-0 flex-1`}>
         <span className="min-w-0 flex-[1_1_10rem] text-callout"><SkeletonTextBar className="w-2/3" /></span>
         {/* The loaded row's trailing group: a text bar, then the status
             chip's own box (an invisible StatusBadge under a block), which

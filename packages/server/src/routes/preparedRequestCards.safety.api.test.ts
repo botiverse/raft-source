@@ -21,7 +21,7 @@ import * as channelService from "../services/channelService";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { prepareActionCard } from "../services/actionCardsService";
-import { setOwnerRouteDispatcherForTest } from "../services/assistantOwnerActionCards";
+import { setOwnerRouteDispatcherForTest } from "../services/ownerRouteDispatch";
 import { setDelegableCardRegistryForTest } from "../services/delegableCardRegistry";
 import {
   PREPARED_REQUEST_PER_DAY,
@@ -161,6 +161,7 @@ test("path params are ids: `.`, `..` and `/` are refused at prepare and, stored 
       assert.equal(row.state, "prepared", "not unknown: nothing ran");
       assert.equal(row.result, null);
       assert.deepEqual([(row.payload as PreparedRequestAction).attempt, (row.payload as PreparedRequestAction).refusal?.code], [2, "request_not_runnable"]);
+      assert.equal((row.payload as PreparedRequestAction).refusal?.message, refused.body.error, "the card says why, as the person who pressed was told");
       await decide(app.baseUrl, w, "owner", card.messageId, "decline");
     }
     assert.equal(calls.length, 0);
@@ -355,6 +356,7 @@ test("the runtime backstop refuses the escalating classes too: a listed server-r
       "POST /api/channels/:id/joint-invites",
       "POST /api/channels/:id/convert-to-joint",
       "POST /api/slack-bridge/provisioning/enable",
+      "POST /api/im-bridges/slack/provisioning/enable",
       "DELETE /api/channels/:id",
       "DELETE /api/servers/:id",
     ]) {

@@ -254,7 +254,7 @@ test("client events: registered events are stored under the analytics id only", 
   assert.equal(JSON.stringify(store.rows).includes(ORIGIN_SECRET), false, "the origin secret must not reach the store");
 });
 
-test("client events: once the origin secret is configured, a country header without it is not kept (before that, kept as today)", async ({ app }) => {
+test("client events: a country header is kept only with the origin secret (none configured: never)", async ({ app }) => {
   const user = await seedVerifiedUser("client-events-country@slock.test", "client-events-country");
   const server = await createServer("Client Events Country", "client-events-country", user.id);
   await getDb().update(users).set({ shareUsageData: true }).where(eq(users.id, user.id));
@@ -269,13 +269,13 @@ test("client events: once the origin secret is configured, a country header with
     });
     assert.equal(res.status, 202);
   };
-  // No secret configured (production today): kept as before, the transition branch.
+  // No secret configured: nothing CloudFront sends is believed.
   await send({ "X-Origin-Verify": ORIGIN_SECRET });
   vi.stubEnv(ORIGIN_VERIFY_HEADER_VALUES_ENV, ORIGIN_SECRET);
   await send({});
   await send({ "X-Origin-Verify": "not-the-secret" });
   await send({ "X-Origin-Verify": ORIGIN_SECRET });
-  assert.deepEqual(store.rows.map((row) => row.properties.$country ?? null), ["DE", null, null, "DE"]);
+  assert.deepEqual(store.rows.map((row) => row.properties.$country ?? null), [null, null, null, "DE"]);
 });
 
 test("client events: a malformed batch is rejected", async ({ app }) => {

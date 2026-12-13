@@ -1,0 +1,2 @@
+# scripts/deploy-config.ts render output (the deploy workflow writes it beside wrangler.jsonc).
+wrangler.*.generated.json

@@ -47,6 +47,7 @@ export type ChannelAgent = Agent & {
   activityErrorCode?: RuntimeErrorCode;
   deliveryHold?: DeliveryHoldActivityDiagnostic;
   serviceTier?: string;
+  appliedReasoningEffort?: string;
   /** Its Workers working (another server's agent: 1 for some, never the count). */
   runningWorkers?: number;
   serverRole?: ServerRole | null;
@@ -59,14 +60,14 @@ export type ChannelAgent = Agent & {
 
 export interface ChannelExternalMember {
   id: string;
-  provider: "slack";
+  provider: "slack" | "feishu";
   displayName: string;
   handles: string[];
   actorKind: "human" | "guest" | "remote" | "bot" | "unknown";
   mentionable?: boolean;
   avatarUrl: string | null;
-  /** Slack workspace display name for the external-identity panel
-   *  ("from <workspace>" line). Provider-side ids stay server-side. */
+  /** The member's workspace (Slack) or tenant (Feishu) name for the external-identity panel
+   *  ("from <workspace>" line) and the @ picker. Provider-side ids stay server-side. */
   workspaceName: string | null;
 }
 
@@ -136,8 +137,8 @@ function hydrateChannelAgentActivities(agents: ChannelAgent[]) {
   seedExternalSeenFromRoster(agents);
   for (const agent of agents) {
     if (typeof agent.activity === "string") {
-      // #wg-rbac:#57: the roster's code, hold, live serviceTier and running Workers, so channel hydration never wipes them.
-      updateActivity(agent.id, agent.activity, { activityDetail: agent.activityDetail || "", errorCode: agent.activityErrorCode, deliveryHold: agent.deliveryHold, serviceTier: agent.serviceTier, runningWorkers: agent.runningWorkers });
+      // #wg-rbac:#57: the roster's code, hold, live serviceTier, live appliedReasoningEffort, and running Workers, so channel hydration never wipes them.
+      updateActivity(agent.id, agent.activity, { activityDetail: agent.activityDetail || "", errorCode: agent.activityErrorCode, deliveryHold: agent.deliveryHold, serviceTier: agent.serviceTier, appliedReasoningEffort: agent.appliedReasoningEffort, runningWorkers: agent.runningWorkers });
     }
   }
 }

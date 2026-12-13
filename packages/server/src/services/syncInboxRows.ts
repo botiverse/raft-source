@@ -69,18 +69,50 @@
 //   SYNC_INBOX_NEWS_CAP conversations in one walk, more late rows than the
 //   cap, more late conversations than one page, or more held rows than one page;
 // - held_too_long: a held row's newest candidate message is older than
-//   SYNC_INBOX_HOLD_MS.
+//   SYNC_INBOX_HOLD_MS;
+// - rows_unavailable: the row read failed while the log change it would hold
+//   back is older than SYNC_INBOX_HOLD_MS (below).
 // A pull without `since` and a full `reset` mint the position too (no
 // inboxReset: the client takes every snapshot then anyway).
 //
-// A failed row read (RisingWave down or overloaded) does not fail the pull:
-// the response is the log's changes as without the capability (the
-// `conversation` changes say what to refresh), the message position
-// unchanged (nothing is skipped), no inbox_row change, and a trace event.
+// A failed row read (RisingWave down or overloaded) does not fail the pull,
+// and does not degrade silently either (the log's changes without their rows
+// would lose a Done or a mute for good): the whole cursor is held (the
+// response is `since` unchanged, no changes, retryAfterMs; the viewer's
+// `conversation` changes wait with it), until the oldest log change it holds
+// back is older than SYNC_INBOX_HOLD_MS: then the log's changes go as without
+// the capability, with inboxReset rows_unavailable. The retry is
+// SYNC_INBOX_HELD_RETRY_MS while a log change waits (bounded by the hold), and
+// SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS when none does (nothing to protect, so
+// no fast polling of a read model in trouble). Each is a trace event.
 //
 // Staging only, a testing aid: with `stagingHeld` (the route's answer of the
 // staging-only sync_inbox_staging_held_v0 flag for the server) every row is
 // held (retryAfterMs, then held_too_long).
+//
+// inbox_row.v2 (`version: 2`; #raft-architecture:#67 §3, server step 2
+// #raft-architecture:#69), on top of the above (a v1 pull is unchanged):
+// - `not_listed` deletes (`position` null): a log arm row re-read for a change
+//   and no longer listed, with neither `done` nor `left` to say (unfollowed
+//   for good, an undone Done, a task deleted or moved, a row under a lost
+//   channel). The re-read decides: a row is an upsert, never a delete.
+// - More rows re-read (v2ExtraTargets): a task's delete from a channel (a
+//   move) reads its conversation's row; a thread / task conversation gone in
+//   the read (a deleted task's, soft-deleted with no task change naming it);
+//   the viewer's followed or mentioning thread / task rows under a channel
+//   they lost (`left`). Past one pull's rows: inboxReset too_many.
+// - Nothing about joint rows (`inboxRows.excludes`, the route): no upsert or
+//   delete names one; the client keeps them from its list reads.
+// - The heartbeat gate (#raft-architecture:#70): every log-arm re-read reads
+//   the read model's heartbeat in the same RisingWave statement as its rows
+//   (./readModelHeartbeat), and goes only for the log rows that heartbeat
+//   covers: past the first row it does not cover, the log stops, as for a held row, and the response asks
+//   for a pull in SYNC_INBOX_HELD_RETRY_MS; past SYNC_INBOX_HOLD_MS (the oldest
+//   uncovered row's created_at) it resets held_too_long. Under RisingWave lag
+//   a re-read could otherwise delete a row Postgres still lists (not_listed)
+//   or miss an upsert, and a v2 client has no list read to cover either
+//   (Tenny, #raft-architecture:#69 msg 28c3e601). See heartbeatGate.
+// The history window ageing has no change: the route states `historyCutoff`.
 //
 // Only where the viewer's Activity read is served by RisingWave (the routes'
 // check: never a guest, whose read is the canonical Postgres one, and not
@@ -95,6 +127,7 @@ import type {
   SyncInboxReset,
   SyncInboxResetReason,
   SyncInboxRowChange,
+  SyncInboxRowsExcluded,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { getActivityReadSourceOverride } from "./activityReadSource";
@@ -102,6 +135,7 @@ import { canonicalInboxSourceStates, INBOX_SOURCE_SUPPRESSION_KINDS, type InboxI
 import { inboxPersonalMentionSql } from "./inboxUnreadEligibility";
 import { getHistoryCutoff, getServerPlan } from "./planService";
 import { formatSyncChangesCursor, type ParsedSyncCursor, type SyncChangesRead, type SyncInboxRowEntry, type SyncMessagePosition, type SyncViewer } from "./syncChanges";
+import { freshHeartbeat, heartbeatCovers, type ReadModelHeartbeat } from "./readModelHeartbeat";
 import { syncHorizonFromDatabase, syncLateCap } from "./syncHorizon";
 import { uuidArray } from "./visibilityService";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
@@ -117,13 +151,26 @@ export const SYNC_INBOX_SCAN_CAP = 5000;
 export const SYNC_INBOX_BACKLOG_CAP = 2_000;
 /** More messages (every server's) finished in the late window [mh, H) than this: inboxReset too_many, before the late scan. */
 export const SYNC_INBOX_LATE_BACKLOG_CAP = 20_000;
-/** A held row whose newest candidate message is older than this: inboxReset held_too_long. */
+/** A held row whose newest candidate message is older than this: inboxReset held_too_long (a failed row read holding back a log change older than this: rows_unavailable). */
 export const SYNC_INBOX_HOLD_MS = 30_000;
 /** While a row is held: the response's retryAfterMs (pull again then; not hasMore, which would loop). */
 export const SYNC_INBOX_HELD_RETRY_MS = 2_000;
+/** A failed row read with no log change held back: the response's retryAfterMs (nothing waits, so no fast polling of a read model in trouble). */
+export const SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS = 15_000;
+
+/**
+ * inbox_row.v2 (#raft-architecture:#67 §0): the rows a v2 answer says nothing
+ * about (`inboxRows.excludes`). Joint conversations and object rows stay
+ * list-read exceptions (Tenny 1577829c): no v2 change names them.
+ */
+export const SYNC_INBOX_ROWS_V2_EXCLUDES: readonly SyncInboxRowsExcluded[] = ["joint", "object"];
 
 /** The rows-only Activity read (routes/channels.ts readInboxRowsForSync), injected by the route. */
-export type SyncInboxRowsReader = (ids: readonly string[], options?: { sourceStateIds?: readonly string[] }) => Promise<Pick<InboxItemsResult, "backend" | "targetLatestSeqs" | "sourceStates"> & { items: InboxItem[] }>;
+/**
+ * `readModelHeartbeat` (inbox_row.v2's log arm): also the read model's latest
+ * heartbeat, from the statement that read the rows (./readModelHeartbeat).
+ */
+export type SyncInboxRowsReader = (ids: readonly string[], options?: { sourceStateIds?: readonly string[]; readModelHeartbeat?: boolean }) => Promise<Pick<InboxItemsResult, "backend" | "targetLatestSeqs" | "sourceStates" | "readModelHeartbeat"> & { items: InboxItem[] }>;
 
 /**
  * Test seams. The API tests drive this module through the route, so they set
@@ -403,8 +450,7 @@ type MessageArm =
   | { reset: SyncInboxResetReason }
   | { reset: null; rows: Map<string, InboxItem>; next: SyncMessagePosition; hasMore: boolean; held: ReadonlySet<string> };
 
-async function runMessageArm(viewer: SyncViewer, position: SyncMessagePosition, readRows: SyncInboxRowsReader, traceQuery: DbQueryTracer, now: Date, stagingHeld: boolean): Promise<MessageArm> {
-  const historyCutoff = getHistoryCutoff(await getServerPlan(viewer.serverId));
+async function runMessageArm(viewer: SyncViewer, position: SyncMessagePosition, readRows: SyncInboxRowsReader, traceQuery: DbQueryTracer, now: Date, stagingHeld: boolean, historyCutoff: Date | undefined): Promise<MessageArm> {
   const holdMs = holdMsNow();
   const read = await readMessageArm(viewer, position, historyCutoff, traceQuery);
   if (read.serverRows > backlogCap() || read.lateBacklog > lateBacklogCap()) return { reset: "too_many" };
@@ -473,6 +519,7 @@ async function runMessageArm(viewer: SyncViewer, position: SyncMessagePosition, 
   return { reset: null, rows, next: { seq: nextSeq, horizon: nextHorizon }, hasMore, held: heldIds };
 }
 
+/** `after`: the index in the log's changes this row's change goes after (-1: before them all). */
 type LogTarget = { id: string; seq: number; after: number; kind: "done" | "left" | "stale"; position: string | null };
 
 /**
@@ -494,10 +541,15 @@ function logTargets(
   changes: readonly SyncChange[],
   inboxRowEntries: ReadonlyMap<string, SyncInboxRowEntry>,
   taskConversations: ReadonlyMap<string, string>,
-): LogTarget[] {
+  v2: boolean,
+): { targets: LogTarget[]; dropped: boolean } {
   const targets = new Map<string, LogTarget>();
+  let dropped = false;
   const add = (target: LogTarget) => {
-    if (!targets.has(target.id) && targets.size >= SYNC_INBOX_ROWS_PER_PULL) return;
+    if (!targets.has(target.id) && targets.size >= SYNC_INBOX_ROWS_PER_PULL) {
+      dropped = true;
+      return;
+    }
     targets.set(target.id, target);
   };
   changes.forEach((change, index) => {
@@ -520,7 +572,9 @@ function logTargets(
     if (change.entity === "channel") {
       id = change.id;
       if (change.op === "delete") kind = "left";
-    } else if (change.entity === "task" && change.op === "upsert") {
+    } else if (change.entity === "task" && (change.op === "upsert" || (v2 && change.op === "delete"))) {
+      // v2 also a task's delete from a channel (moved out of it, or gone from its list):
+      // its conversation's row is read again, and a row no longer listed is `not_listed`.
       id = taskConversations.get(change.id.toLowerCase());
     }
     if (id === undefined) return;
@@ -532,7 +586,7 @@ function logTargets(
     if (before && !(before.kind === "stale" && kind === "left")) return;
     add({ id, seq: change.seq, after: index, kind, position: null });
   });
-  return [...targets.values()];
+  return { targets: [...targets.values()], dropped };
 }
 
 /**
@@ -541,8 +595,10 @@ function logTargets(
  * message's thread. A task without either has no row. Primary keys and
  * idx_channels_task_id / idx_channels_active_thread_parent only.
  */
-async function taskConversationIds(changes: readonly SyncChange[], viewer: SyncViewer, traceQuery: DbQueryTracer): Promise<Map<string, string>> {
-  const ids = [...new Set(changes.filter((change) => change.entity === "task" && change.op === "upsert").map((change) => change.id.toLowerCase()))];
+async function taskConversationIds(changes: readonly SyncChange[], viewer: SyncViewer, traceQuery: DbQueryTracer, v2: boolean): Promise<Map<string, string>> {
+  const ids = [...new Set(changes
+    .filter((change) => change.entity === "task" && (change.op === "upsert" || (v2 && change.op === "delete")))
+    .map((change) => change.id.toLowerCase()))];
   if (ids.length === 0) return new Map();
   const result = await traceQuery("sync.inbox_rows.task_conversations", () => getDb().execute(sql`
     SELECT t.id::text AS id, COALESCE(
@@ -638,7 +694,122 @@ async function behindOwnChanges(
   return new Set(ids.filter((id) => served.suppression.get(id) !== authority.suppression.get(id) || served.mute.get(id) !== authority.mute.get(id)));
 }
 
-type LogArm = { after: Map<number, SyncInboxRowChange[]>; donePositions: Map<string, string>; held: Set<string> };
+/** The index of the last of the log's changes at or below `seq` (-1: none), for a row with no change of its own. */
+function afterIndexOf(changes: readonly SyncChange[], seq: number): number {
+  let at = -1;
+  changes.forEach((change, index) => { if (change.seq <= seq) at = index; });
+  return at;
+}
+
+/**
+ * inbox_row.v2 (#raft-architecture:#67 §3): the rows a log change re-reads
+ * with no change of their own, after the targets of logTargets:
+ * - a thread or task conversation gone (deleted or archived) in this read
+ *   (`subConversations`): a deleted task's conversation is soft-deleted with
+ *   its task_id cleared, so no task change can name it;
+ * - the viewer's thread and task rows under a channel they lost (a `left`
+ *   target: left, lost access, archived or deleted): the ones they follow or
+ *   are personally mentioned in (an Activity thread / task row is one or the
+ *   other), by idx_channels_parent_channel.
+ * Each is `stale`: the re-read decides (a row: an upsert; none: not_listed).
+ * null: more than the room left in this pull. A row no change removes would
+ * stay on the client, so the caller resets too_many (the snapshot) instead.
+ */
+async function v2ExtraTargets(
+  targets: readonly LogTarget[],
+  changes: readonly SyncChange[],
+  subConversations: ReadonlyArray<{ seq: number; id: string }>,
+  viewer: SyncViewer,
+  traceQuery: DbQueryTracer,
+): Promise<LogTarget[] | null> {
+  const taken = new Set(targets.map((target) => target.id));
+  const room = SYNC_INBOX_ROWS_PER_PULL - taken.size;
+  const extra: LogTarget[] = [];
+  const add = (target: LogTarget) => {
+    if (taken.has(target.id)) return;
+    taken.add(target.id);
+    extra.push(target);
+  };
+  const sub = subConversations.filter((entry) => !taken.has(entry.id));
+  if (sub.length > 0) {
+    const result = await traceQuery("sync.inbox_rows.gone_conversations", () => getDb().execute(sql`
+      SELECT c.id::text AS id FROM channels c
+      WHERE c.id = ANY(${uuidArray(sub.map((entry) => entry.id))})
+        AND (c.deleted_at IS NOT NULL OR c.archived_at IS NOT NULL)
+    `), (r) => ({ rows_count: r.rows.length }));
+    const gone = new Set((result.rows as Array<{ id: string }>).map((row) => row.id.toLowerCase()));
+    for (const entry of sub) {
+      if (gone.has(entry.id)) add({ id: entry.id, seq: entry.seq, after: afterIndexOf(changes, entry.seq), kind: "stale", position: null });
+    }
+  }
+  const lost = targets.filter((target) => target.kind === "left");
+  if (lost.length > 0) {
+    const result = await traceQuery("sync.inbox_rows.lost_children", () => getDb().execute(sql`
+      SELECT c.id::text AS id, c.parent_channel_id::text AS parent_id
+      FROM channels c
+      WHERE c.parent_channel_id = ANY(${uuidArray(lost.map((target) => target.id))})
+        AND c.type IN ('thread', 'task')
+        AND NOT (c.id = ANY(${uuidArray([...taken])}))
+        AND (
+          EXISTS (
+            SELECT 1 FROM thread_follows f
+            WHERE f.thread_channel_id = c.id AND f.follower_type = 'user' AND f.follower_id = ${viewer.userId}::uuid
+              AND NOT (f.unfollowed_at IS NOT NULL AND f.done_at IS NOT NULL)
+          )
+          -- idx_message_mentions_inbox (target_type, target_id, channel_id, ...): one probe per child.
+          OR EXISTS (
+            SELECT 1 FROM message_mentions mm
+            WHERE mm.target_type = 'user' AND mm.target_id = ${viewer.userId}::uuid AND mm.channel_id = c.id
+              AND ${inboxPersonalMentionSql(sql`mm`, viewer.userId)}
+          )
+        )
+      ORDER BY c.id
+      LIMIT ${Math.max(room, 0) + 1}
+    `), (r) => ({ rows_count: r.rows.length }));
+    const byId = new Map(lost.map((target) => [target.id, target]));
+    for (const row of result.rows as Array<{ id: string; parent_id: string }>) {
+      const parent = byId.get(row.parent_id.toLowerCase());
+      if (parent) add({ id: row.id.toLowerCase(), seq: parent.seq, after: parent.after, kind: "stale", position: null });
+    }
+  }
+  return extra.length > room ? null : extra;
+}
+
+/**
+ * inbox_row.v2: of these rows, the joint ones (a joint channel, a channel
+ * projecting one, or a thread / task under either), which a v2 answer says
+ * nothing about (SYNC_INBOX_ROWS_V2_EXCLUDES). By primary key.
+ */
+async function jointConversationIds(ids: readonly string[], traceQuery: DbQueryTracer): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  const result = await traceQuery("sync.inbox_rows.joint_rows", () => getDb().execute(sql`
+    SELECT c.id::text AS id
+    FROM channels c
+    LEFT JOIN channels pc ON pc.id = c.parent_channel_id
+    WHERE c.id = ANY(${uuidArray(ids)})
+      AND (c.type = 'joint' OR pc.type = 'joint'
+        OR EXISTS (
+          SELECT 1 FROM joint_channel_servers p
+          WHERE p.local_channel_id IN (c.id, pc.id) AND p.status = 'active'
+        ))
+  `), (r) => ({ rows_count: r.rows.length }));
+  return new Set((result.rows as Array<{ id: string }>).map((row) => row.id.toLowerCase()));
+}
+
+/**
+ * `overflow` (v2): more rows to re-read than one pull holds (v2ExtraTargets): reset too_many.
+ * `gate` (v2, a RisingWave read of at least one row): the heartbeat read with
+ * the rows (null: none, or the view is not built yet) and the seq of each
+ * target re-read; withSyncInboxRows delivers a re-read only for the log rows
+ * that heartbeat covers.
+ */
+type LogArm = {
+  after: Map<number, SyncInboxRowChange[]>;
+  donePositions: Map<string, string>;
+  held: Set<string>;
+  overflow: boolean;
+  gate: { heartbeat: ReadModelHeartbeat | null; targetSeqs: number[] } | null;
+};
 
 async function logArmChanges(
   changes: readonly SyncChange[],
@@ -647,19 +818,42 @@ async function logArmChanges(
   readRows: SyncInboxRowsReader,
   traceQuery: DbQueryTracer,
   stagingHeld: boolean,
+  /** inbox_row.v2 only (null: v1): the read's thread and task conversation rows. */
+  v2: { subConversations: SyncChangesRead["subConversations"] } | null,
 ): Promise<LogArm> {
-  const targets = logTargets(changes, inboxRowEntries, await taskConversationIds(changes, viewer, traceQuery));
-  const arm: LogArm = { after: new Map(), donePositions: new Map(), held: new Set() };
+  const { targets, dropped } = logTargets(changes, inboxRowEntries, await taskConversationIds(changes, viewer, traceQuery, v2 !== null), v2 !== null);
+  const arm: LogArm = { after: new Map(), donePositions: new Map(), held: new Set(), overflow: false, gate: null };
+  if (v2) {
+    // v1 sends only the `conversation` changes past the page (the client re-reads them); a v2
+    // client reads no list, so a row left out could miss its not_listed: retake the snapshot.
+    if (dropped) {
+      arm.overflow = true;
+      return arm;
+    }
+    const extra = await v2ExtraTargets(targets, changes, v2.subConversations, viewer, traceQuery);
+    if (extra === null) {
+      arm.overflow = true;
+      return arm;
+    }
+    targets.push(...extra);
+  }
   if (targets.length === 0) return arm;
   const ownIds = targets.filter((target) => inboxRowEntries.get(target.id)?.own === true).map((target) => target.id);
   // Their read model inputs only for the rows with the viewer's own changes (the other reads skip them).
-  const answer = await readRows(targets.map((target) => target.id), ownIds.length > 0 ? { sourceStateIds: ownIds } : undefined);
+  const answer = await readRows(targets.map((target) => target.id), {
+    ...(ownIds.length > 0 ? { sourceStateIds: ownIds } : {}),
+    ...(v2 ? { readModelHeartbeat: true } : {}),
+  });
+  if (v2 && answer.backend === "risingwave") arm.gate = { heartbeat: answer.readModelHeartbeat ?? null, targetSeqs: targets.map((target) => target.seq) };
   arm.held = await behindOwnChanges(answer, ownIds, viewer, traceQuery, stagingHeld);
   const rows = new Map(answer.items.map((item) => [inboxRowId(item), item]));
   const positions = await latestSeqs(targets.filter((target) => target.kind === "done" && target.position === null).map((target) => target.id), traceQuery);
+  const joint = v2 ? await jointConversationIds(targets.map((target) => target.id), traceQuery) : new Set<string>();
   for (const target of targets) {
     // Held (its read model is behind the viewer's change): withSyncInboxRows stops the log before it.
     if (arm.held.has(target.id)) continue;
+    // v2 says nothing about a joint row (excludes): the client keeps it from its list reads.
+    if (joint.has(target.id)) continue;
     const row = rows.get(target.id);
     // No position known: no delete (never an unconditional one for a Done).
     const donePosition = target.kind === "done" ? target.position ?? positions.get(target.id) ?? null : null;
@@ -669,9 +863,53 @@ async function logArmChanges(
       arm.donePositions.set(target.id, donePosition);
     } else if (row) change = { seq: target.seq, entity: "inbox_row", id: target.id, op: "upsert", row, source: "log" };
     else if (target.kind === "left") change = { seq: target.seq, entity: "inbox_row", id: target.id, op: "delete", position: null, reason: "left" };
+    // v2 only: re-read for a change and not listed any more (unfollowed, an undone Done, a task
+    // deleted or moved, a row under a lost channel): removed whatever it shows. v1 never gets one.
+    else if (v2) change = { seq: target.seq, entity: "inbox_row", id: target.id, op: "delete", position: null, reason: "not_listed" };
     if (change) arm.after.set(target.after, [...(arm.after.get(target.after) ?? []), change]);
   }
   return arm;
+}
+
+/**
+ * inbox_row.v2's heartbeat gate (#raft-architecture:#70; Tenny,
+ * #raft-architecture:#69 msg 28c3e601): a log-arm re-read is valid only once
+ * the read model has applied the change that triggered it. The heartbeat read
+ * with the rows covers a log row when its seq is at or below the heartbeat's
+ * log seq and its transaction is visible in the heartbeat's snapshot (it
+ * committed before the heartbeat, so RisingWave has it at that epoch; a long
+ * transaction leaves only its own rows uncovered: heartbeatCovers). No
+ * fresh heartbeat (none, the view not built, or older than
+ * READ_MODEL_HEARTBEAT_MAX_AGE_MS) covers nothing.
+ *
+ * Any uncovered row in a pull that re-reads rows stops the log before the
+ * first uncovered row (`first`; a late one keeps the cursor's position), and
+ * the rest comes again next pull. Not narrowed to the targets' own seqs: one
+ * target stands for every change of its row (logTargets keeps the first,
+ * v2ExtraTargets skips a row already taken), so a covered target's seq says
+ * nothing about a later, uncovered change of the same row (say a covered read
+ * of thread T, then T's channel deleted): re-read at the heartbeat, T would
+ * go as an upsert and its not_listed would be lost past the cursor.
+ * `oldestAt`: the oldest uncovered row's time, for the hold bound. null:
+ * nothing gated.
+ */
+function heartbeatGate(
+  gate: LogArm["gate"],
+  rows: SyncChangesRead["rowPositions"],
+  now: Date,
+): { first: bigint; late: boolean; rows: number; oldestAt: Date | null } | null {
+  if (!gate || gate.targetSeqs.length === 0) return null;
+  const heartbeat = freshHeartbeat(gate.heartbeat, now);
+  const uncovered = rows.filter((row) => !heartbeat || !heartbeatCovers(heartbeat, row));
+  if (uncovered.length === 0) return null;
+  const first = uncovered.reduce((low, row) => (row.seq < low ? row.seq : low), uncovered[0]!.seq);
+  const oldestAt = uncovered.reduce<Date | null>((oldest, row) => (row.createdAt && (!oldest || row.createdAt < oldest) ? row.createdAt : oldest), null);
+  addTraceEvent("sync.inbox_rows.heartbeat_gated", {
+    uncovered_rows: uncovered.length,
+    heartbeat: heartbeat ? "fresh" : gate.heartbeat ? "stale" : "none",
+    ...(gate.heartbeat ? { heartbeat_age_ms: now.getTime() - gate.heartbeat.createdAt.getTime() } : {}),
+  });
+  return { first, late: uncovered.some((row) => row.late), rows: uncovered.length, oldestAt };
 }
 
 /** Keep the last change per inbox_row id (the highest seq: the order is by seq). */
@@ -688,7 +926,8 @@ export type SyncInboxRowsResult = {
   inboxReset: SyncInboxReset | null;
   /** Set while a row is held: pull again after this long. */
   retryAfterMs: number | null;
-  stats: { messageRows: number; logRows: number; held: number; failed: boolean };
+  /** `gated`: log rows the read model's heartbeat did not cover while a re-read needed them (v2; the log stopped before the first). */
+  stats: { messageRows: number; logRows: number; held: number; gated: number; failed: boolean };
 };
 
 /**
@@ -712,65 +951,102 @@ export async function withSyncInboxRows(input: {
    * SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY, read only on DEPLOYMENT_ENV=staging.
    */
   stagingHeld?: boolean;
+  /**
+   * The capability version served (default 1). 2 (inbox_row.v2): `not_listed`
+   * deletes (a v1 client only ever gets `done` and `left`), task deletes and
+   * gone conversations re-read, the viewer's rows under a lost channel
+   * re-read, and nothing about joint rows.
+   */
+  version?: 1 | 2;
+  /**
+   * The viewer's history cutoff, read once by the caller with its plan (null:
+   * no window). Undefined: read here.
+   */
+  historyCutoff?: Date | null;
 }): Promise<SyncInboxRowsResult> {
   const { since, read } = input;
   const traceQuery = input.traceQuery ?? untracedDbQuery;
-  const stats = { messageRows: 0, logRows: 0, held: 0, failed: false };
-  const cursorWith = (messages: SyncMessagePosition) => formatSyncChangesCursor(read.position.seq, read.position.horizon, read.position.counted, messages);
-  const asBefore = (messages: SyncMessagePosition, reason: SyncInboxResetReason | null): SyncInboxRowsResult => ({
-    cursor: cursorWith(messages),
-    hasMore: read.hasMore,
-    changes: [...input.changes],
-    inboxReset: reason ? { reason, snapshots: ["inbox"] } : null,
-    // The read model is behind: retake the snapshot after a short delay, not from it at once.
-    retryAfterMs: reason === "held_too_long" ? SYNC_INBOX_HELD_RETRY_MS : null,
-    stats,
-  });
-  const minted = async (reason: SyncInboxResetReason | null) => asBefore(await mintMessagePosition(traceQuery), reason);
+  const stats = { messageRows: 0, logRows: 0, held: 0, gated: 0, failed: false };
+  // The log's changes as without the capability, with a fresh message position (and the inbox snapshot retaken).
+  const minted = async (reason: SyncInboxResetReason | null): Promise<SyncInboxRowsResult> => {
+    const messages = await mintMessagePosition(traceQuery);
+    return {
+      cursor: formatSyncChangesCursor(read.position.seq, read.position.horizon, read.position.counted, messages),
+      hasMore: read.hasMore,
+      changes: [...input.changes],
+      inboxReset: reason ? { reason, snapshots: ["inbox"] } : null,
+      // The read model is behind or failing: retake the snapshot after a short delay, not from it at once.
+      retryAfterMs: reason === "held_too_long" || reason === "rows_unavailable" ? SYNC_INBOX_HELD_RETRY_MS : null,
+      stats,
+    };
+  };
   // A first pull, or a full reset: the client takes every snapshot (inbox included) from here.
   if (!since || read.reset) return minted(null);
   if (!since.messages) return minted("init");
   const position = since.messages;
+  const now = input.now ?? new Date();
+  const holdMs = holdMsNow();
 
   try {
     // The log arm first: the message arm reads its rows after, so a row both read is the newer read's.
-    const now = input.now ?? new Date();
-    const log = await logArmChanges(input.changes, read.inboxRowEntries, input.viewer, input.readRows, traceQuery, input.stagingHeld === true);
+    const log = await logArmChanges(
+      input.changes, read.inboxRowEntries, input.viewer, input.readRows, traceQuery, input.stagingHeld === true,
+      input.version === 2 ? { subConversations: read.subConversations } : null,
+    );
+    if (log.overflow) return minted("too_many");
     // A log-held row past the hold (aged from its newest inbox_row row: an older
     // one the read model has long applied does not count): retake the snapshot,
     // the log goes on as without the capability.
-    const holdMs = holdMsNow();
     const logHeld = [...log.held].map((id) => read.inboxRowEntries.get(id)!).filter(Boolean);
     if (logHeld.some((entry) => now.getTime() - entry.lastAt.getTime() > holdMs)) return minted("held_too_long");
-    const arm = await runMessageArm(input.viewer, position, input.readRows, traceQuery, now, input.stagingHeld === true);
+    const gate = heartbeatGate(log.gate, read.rowPositions, now);
+    // Gated past the hold (the read model, or its heartbeat, has been behind that long): retake the snapshot.
+    if (gate && gate.oldestAt && now.getTime() - gate.oldestAt.getTime() > holdMs) return minted("held_too_long");
+    const historyCutoff = input.historyCutoff === undefined ? getHistoryCutoff(await getServerPlan(input.viewer.serverId)) : input.historyCutoff ?? undefined;
+    const arm = await runMessageArm(input.viewer, position, input.readRows, traceQuery, now, input.stagingHeld === true, historyCutoff);
     if (arm.reset) return minted(arm.reset);
     stats.held = arm.held.size + log.held.size;
+    stats.gated = gate?.rows ?? 0;
     // Log-held rows: the response's log part stops before the first of their
     // inbox_row rows (every change from there on comes again next pull, rebuilt
     // then), or, for a late one, stays at the cursor's (seq and horizon), so
-    // the next pull reads it again; nothing of the log goes now.
+    // the next pull reads it again; nothing of the log goes now. The heartbeat
+    // gate (v2) cuts the same way, before its first uncovered row.
+    let cutFirst: bigint | null = null;
+    let cutLate = false;
+    const cutAt = (first: bigint, late: boolean) => {
+      if (late || first <= since.seq) cutLate = true;
+      else if (cutFirst === null || first < cutFirst) cutFirst = first;
+    };
+    if (logHeld.length > 0) {
+      cutAt(logHeld.reduce((low, entry) => (entry.firstSeq < low ? entry.firstSeq : low), logHeld[0]!.firstSeq), logHeld.some((entry) => entry.late));
+    }
+    if (gate) cutAt(gate.first, gate.late);
     let logPosition = read.position;
     let logCut: number | null = null;
-    if (logHeld.length > 0) {
-      const first = logHeld.reduce((low, entry) => (entry.firstSeq < low ? entry.firstSeq : low), logHeld[0]!.firstSeq);
-      if (logHeld.some((entry) => entry.late) || first <= since.seq) {
-        logPosition = { seq: since.seq, horizon: since.horizon, counted: false };
-        logCut = Number.NEGATIVE_INFINITY;
-      } else {
-        logPosition = { seq: first - 1n, horizon: read.position.horizon, counted: false };
-        logCut = Number(first);
-      }
+    if (cutLate) {
+      logPosition = { seq: since.seq, horizon: since.horizon, counted: false };
+      logCut = Number.NEGATIVE_INFINITY;
+    } else if (cutFirst !== null) {
+      logPosition = { seq: cutFirst - 1n, horizon: read.position.horizon, counted: false };
+      logCut = Number(cutFirst);
     }
     const changes: SyncChange[] = [];
-    input.changes.forEach((change, index) => {
-      if (logCut !== null && change.seq >= logCut) return;
-      changes.push(change);
-      for (const row of log.after.get(index) ?? []) {
+    const pushLogRows = (after: number) => {
+      for (const row of log.after.get(after) ?? []) {
+        // Past the cut (a v2 row with no change of its own may sit after it): it comes again next pull.
+        if (logCut !== null && row.seq >= logCut) continue;
         // A held row is not sent by either arm: its read model is behind its newest message.
         if (row.op === "upsert" && arm.held.has(row.id)) continue;
         changes.push(row);
         stats.logRows += 1;
       }
+    };
+    pushLogRows(-1);
+    input.changes.forEach((change, index) => {
+      if (logCut !== null && change.seq >= logCut) return;
+      changes.push(change);
+      pushLogRows(index);
     });
     // After the log's changes, at the response's cursor seq.
     const seq = Number(logPosition.seq);
@@ -787,14 +1063,34 @@ export async function withSyncInboxRows(input: {
       hasMore: (logCut === null && read.hasMore) || arm.hasMore,
       changes: oneChangePerRow(changes),
       inboxReset: null,
-      retryAfterMs: arm.held.size > 0 || log.held.size > 0 ? SYNC_INBOX_HELD_RETRY_MS : null,
+      retryAfterMs: arm.held.size > 0 || log.held.size > 0 || gate !== null ? SYNC_INBOX_HELD_RETRY_MS : null,
       stats,
     };
   } catch (error) {
-    // The rows could not be read (RisingWave down or overloaded): the log's
-    // changes as without the capability, nothing skipped (the position stays).
+    // The rows could not be read (RisingWave down or overloaded). Sending the
+    // log's changes without their rows would lose the log-derived inbox_row
+    // changes (a Done, a mute) for good, so the whole cursor is held (nothing
+    // goes, pull again soon), until the oldest change it holds back is older
+    // than the hold: then the log goes on and the client retakes the inbox
+    // snapshot (rows_unavailable).
     stats.failed = true;
-    addTraceEvent("sync.inbox_rows.read_failed", { error: error instanceof Error ? error.message : String(error) });
-    return asBefore(position, null);
+    const waitedMs = read.oldestAt ? now.getTime() - read.oldestAt.getTime() : null;
+    const tooLong = waitedMs !== null && waitedMs > holdMs;
+    addTraceEvent("sync.inbox_rows.read_failed", {
+      error: error instanceof Error ? error.message : String(error),
+      outcome: tooLong ? "rows_unavailable" : "held",
+      ...(waitedMs === null ? {} : { held_ms: waitedMs }),
+    });
+    if (tooLong) return minted("rows_unavailable");
+    return {
+      cursor: formatSyncChangesCursor(since.seq, since.horizon, since.counted, position),
+      hasMore: false,
+      changes: [],
+      inboxReset: null,
+      // A log change waits: pull again soon (the hold bounds it). None does:
+      // pull slowly, the read model is in trouble and nothing is held back.
+      retryAfterMs: waitedMs === null ? SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS : SYNC_INBOX_HELD_RETRY_MS,
+      stats,
+    };
   }
 }

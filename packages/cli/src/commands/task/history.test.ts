@@ -64,8 +64,7 @@ test("task history reads the exact task and renders ordered actor-bound audit ev
   }]);
   const output = stdout.join("");
   assert.match(output, /## Task #99 history — revision 3/);
-  assert.match(output, /^Current title: Current title$/m);
-  assert.match(output, /^Current description: Current criteria$/m);
+  assert.match(output, /^Current title:\n {2}│ Current title\nCurrent description:\n {2}│ Current criteria$/m);
   assert.match(output, /seq=123 time=2026-08-05T00:00:00.000Z actor=@cross type=amended/);
-  assert.match(output, /"from":"Old","to":"Current title"/);
+  assert.match(output, /\n {2}│ \{"revision":3,"changes":\{"title":\{"from":"Old","to":"Current title"\}\}\}\n/);
 });

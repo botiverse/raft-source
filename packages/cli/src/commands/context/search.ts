@@ -9,7 +9,7 @@ import {
   AGENT_CONTEXT_SEARCH_MAX_LIMIT,
   AGENT_CONTEXT_SEARCH_MAX_QUERY_CHARS,
   AGENT_BODY_LINE_SEPARATOR,
-  foldAgentOneLineText,
+  formatAgentContextSearch,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -17,7 +17,6 @@ import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { adoptCliReplyText, writeJson, writeText } from "../../core/renderer";
 import {
-  answerHeader,
   CONTEXT_HELP_AFTER,
   contextCommand,
   contextQueryFailure,
@@ -35,29 +34,9 @@ interface ContextSearchOpts {
   json?: boolean;
 }
 
-export function formatContextSearch(messageId: string, query: string, offset: number, limit: number, body: AgentContextQueryAnswerBody): string {
-  if (body.answer.kind !== "search") throw new Error("not a search answer");
-  const { total, matches } = body.answer;
-  const quoted = JSON.stringify(query);
-  const lines = [`${answerHeader(messageId, body)}:`];
-  if (total === 0) {
-    lines.push(`No entry matches ${quoted}. The search is literal and ignores case; try a shorter or different word.`);
-    return `${lines.join("\n")}\n`;
-  }
-  if (matches.length === 0) {
-    lines.push(`${total} ${total === 1 ? "entry matches" : "entries match"} ${quoted}, none at --offset ${offset}.`);
-    lines.push(`From the first: ${contextCommand("search", messageId, [["--query", query]])}`);
-    return `${lines.join("\n")}\n`;
-  }
-  lines.push(`${total} ${total === 1 ? "entry matches" : "entries match"} ${quoted}; showing ${offset + 1}-${offset + matches.length}:`);
-  for (const match of matches) {
-    lines.push(`${match.id} ${match.role}/${foldAgentOneLineText(match.type)} (${match.hits} ${match.hits === 1 ? "hit" : "hits"}): ${foldAgentOneLineText(match.line)}`);
-  }
-  if (offset + matches.length < total) {
-    lines.push(`More: ${contextCommand("search", messageId, [["--query", query], ...(limit !== AGENT_CONTEXT_SEARCH_DEFAULT_LIMIT ? [["--limit", limit] as [string, number]] : []), ["--offset", offset + matches.length]])}`);
-  }
-  lines.push(`Read one with the entries around it: ${contextCommand("read", messageId, [["--around", matches[0]!.id]])}`);
-  return `${lines.join("\n")}\n`;
+/** The text of a search (the shared writer, with this command's next-step lines). `frames`: left out, the writers' switch. */
+export function formatContextSearch(messageId: string, query: string, offset: number, limit: number, body: AgentContextQueryAnswerBody, frames?: boolean): string {
+  return formatAgentContextSearch(messageId, query, offset, limit, body, contextCommand, frames);
 }
 
 export const contextSearchCommand = defineCommand(

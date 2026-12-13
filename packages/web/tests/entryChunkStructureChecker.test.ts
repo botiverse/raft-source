@@ -126,4 +126,5 @@ test("the deferred modules are found in src/ with their files", async () => {
   assert.ok(found.includes("src/features/webPreview/BrowserPanel.tsx"), found.join(", "));
   assert.ok(found.includes("src/features/webPreview/WebPreviewPanel.tsx"), found.join(", "));
   assert.ok(found.includes("src/utils/builtinModelLabels.ts"), found.join(", "));
+  assert.ok(found.includes("src/features/composer/voiceDictationEngine.ts"), found.join(", "));
 });

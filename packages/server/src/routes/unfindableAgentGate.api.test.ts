@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enablePersonalAssistants, withHostedRuntime } from "../test/hostedAssistantFixture";
+import { seedLegacyAssistant, withHostedRuntime } from "../test/hostedAssistantFixture";
 import { addMember } from "../services/serverService";
 import { createServer, headers, seedUser } from "./channels.api.fixtures";
 import { unknownRouteBody } from "../lib/unknownRoute";
@@ -20,14 +20,7 @@ async function seed(baseUrl: string) {
   const owner = await seedUser(`uag-owner-${suffix}@slock.test`, `uag-owner-${suffix}`);
   const server = await createServer("Unfindable Agent Gate", `uag-${suffix}`, serverOwner.id);
   await addMember(server.id, owner.id);
-  await enablePersonalAssistants(server.id);
-  const created = await fetch(`${baseUrl}/api/servers/${server.id}/assistant`, {
-    method: "POST",
-    headers: headers(await tokenForHuman(owner.email), server.id),
-    body: JSON.stringify({ name: "Ada" }),
-  });
-  assert.equal(created.status, 201);
-  const assistantId = (await created.json() as { assistant: { agentId: string } }).assistant.agentId;
+  const { agentId: assistantId } = await seedLegacyAssistant({ serverId: server.id, ownerUserId: owner.id });
   return { serverOwner, owner, server, assistantId };
 }
 
@@ -55,9 +48,9 @@ test("a percent-encoded id of another person's assistant is answered as no agent
         assert.deepEqual(got, expected, `${method} /api/agents/${id}${sub} answers as an unknown agent`);
       }
     }
-    // The owner still reaches their assistant through an encoded id.
+    // Its former owner finds it no more than anyone (the personal assistant was removed).
     const own = await answer(app.baseUrl, "GET", `/api/agents/${encodedIds[0]}`, s.owner.email, s.server.id);
-    assert.equal(own.status, 200, own.body);
+    assert.equal(own.status, 404, own.body);
   });
 });
 

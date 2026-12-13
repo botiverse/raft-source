@@ -78,7 +78,6 @@ function Surfaces({ machine }: { machine: Machine }) {
         canControl
         cardState={upgrade.cardState}
         versionTier={upgrade.versionTier}
-        webUpgradeOn={upgrade.webUpgradeOn}
         upgradeRefusal={upgrade.upgradeRefusal}
         recommendRepair={upgrade.recommendRepair}
         upgradeRequest={upgrade.upgradeRequest}

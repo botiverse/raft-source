@@ -1,14 +1,18 @@
 import type { NextFunction, Request, Response } from "express";
 import {
+  PREFETCH_REQUEST_HEADER,
+  prefetchRequestTier,
   ACTION_CARD_ACTION_TYPES,
   isActionCardIssueTraceField,
   isActionCardIssueTraceRule,
   createTraceScopeTracer,
+  hasMessageFramesCapability,
   parseTraceparent,
   projectTraceScopeAttrs,
   noopTracer,
   RAFT_CLI_ENTRY_HEADER,
   RAFT_CLI_STABLE_ENTRY,
+  RAFT_CLIENT_CAPABILITIES_HEADER,
   RAFT_CLIENT_VERSION_HEADER,
   RAFT_COMPUTER_VERSION_HEADER,
   RAFT_DAEMON_VERSION_HEADER,
@@ -20,13 +24,14 @@ import {
   type Tracer,
   type TraceStatus,
 } from "@botiverse/raft-shared";
-import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal } from "../metrics";
-import { normalizeRequestRoutePattern } from "./requestRoutePattern";
+import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal, httpResponseBytesByIngressTotal } from "../metrics";
+import { normalizeRequestRoutePattern, refusedRouteHint } from "./requestRoutePattern";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
+import { runWithPoolHolder } from "../db/poolQueueSnapshot";
 import { agentIdHashAttrs, serverIdHashAttrs, traceAgentIdHash, traceMachineIdHash } from "../tracing/traceIdentity";
 import { cachedTraceUserId } from "../tracing/traceUserId";
 import { clientIpHashAttrs } from "../tracing/clientIpHash";
-import { requestIngress } from "../lib/requestIngress";
+import { countryMetricLabel, requestIngress } from "../lib/requestIngress";
 import { CLIENT_PLATFORM_HEADER_VALUES, raftVersionFromUserAgent } from "../services/productEventContext";
 import { classifyPublicRequester, classifyRequesterUserAgent } from "./publicRequester";
 
@@ -115,6 +120,10 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   // Whose limit refused a channel between two servers (setRequestTraceLimitSide):
   // the channel's host or the connecting side. Never which server.
   "limit_side",
+  // A route's own reason for a refusal, finer than its error_code
+  // (setRequestTraceRefusalReason), e.g. a data export download's expired vs
+  // failed. A fixed word per case, never an id or content.
+  "refusal_reason",
   // A multi-connect's refused servers (setRequestTraceRefusedCodes): it answers
   // 200 with each server's outcome, so it has no error_code of its own.
   "refused_codes",
@@ -124,6 +133,17 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   "batch_size",
   "batch_refused_count",
   "batch_failed_count",
+  // How many people an agent's task reply named as not following the task
+  // (setRequestTraceTaskReplyNotFollowingWriters): 0 when counted and none.
+  // Absent when not counted (flag off, a Joint task, a failure). Count only.
+  "task.reply.not_following_writers",
+  // A message-page read that is a prefetch (setRequestTracePrefetch,
+  // X-Raft-Prefetch: the web's idle, an App's p1/p2/p3): prefetch=true and the
+  // tier. Absent on every other read; an unknown header value is dropped.
+  // Counts prefetches per client, e.g. before the App's prefetch queue ships
+  // wider (#triage:#776, #proj-mobile:7ef72ead).
+  "prefetch",
+  "prefetch_tier",
   // Why a managed MCP route's upstream step failed (setRequestTraceManagedMcpFailure).
   ...MANAGED_MCP_FAILURE_ATTR_KEYS,
   // What the caller says it is (requestClientAttrs): its client and version,
@@ -134,14 +154,25 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   "client_computer_version",
   "client_daemon_version",
   "client_runtime",
+  // true when the caller declares the attached-frames writing
+  // (`message-frames@1` in X-Raft-Client-Capabilities, requestMessageFrames);
+  // absent otherwise. Counts which clients read the new writing (#wg-ax:#81).
+  "client_message_frames",
+  // `stable_entry` for a call through an agent's stable CLI entry (requestClientAttrs).
+  "via",
   // A signed-out public route's caller, as a fixed class of its User-Agent
   // (publicRequester.ts): counting only, never the raw User-Agent.
   "public_requester",
   // Every caller, as a fixed class of its User-Agent (classifyRequesterUserAgent):
   // a Raft App, an HTTP library, an AI fetcher, a bot or a browser. Never the raw value.
   "user_agent_class",
-  // Where a 5xx, 401 or 403 that matched no route was headed (unmatchedPrefixAttrs).
+  // Where a 5xx, or a request refused before routing (401, 403, 429 or with an
+  // error_code), that matched no route was headed (unmatchedPrefixAttrs).
   "unmatched_prefix",
+  // Where a request refused before routing (401, 403, 429 or with an
+  // error_code, below 500) was going, as an id-free sub-route of up to four
+  // segments (refusedRouteHint), e.g. /api/servers/:id/machine-operations.
+  "refused_route_hint",
   // The IP-keyed rate limiters' key, as a salted HMAC (tracing/clientIpHash.ts):
   // the hash, the salt's version, and whether the key is the visitor's address
   // or the CloudFront edge's. Rate limiting and abuse only; never the address.
@@ -152,6 +183,10 @@ const HTTP_REQUEST_SCOPE_ATTR_KEYS = [
   // CloudFront's origin secret), `ga` (the Global Accelerator port) or `direct`.
   // Never the secret itself.
   "ingress",
+  // Where the visitor's country came from (requestIngress geoSource):
+  // `cloudfront` (its viewer headers), `geoip` (the GeoLite2 lookup on `ga`
+  // and `relay`) or `none`. The country itself is never on the span.
+  "geo_source",
 ] as const;
 
 // How the request span treated the caller's traceparent (see
@@ -275,6 +310,8 @@ export type AuthTraceIdentityReason =
   | "user_missing"
   | "password_mismatch"
   | "user_retired"
+  // The password verified on an account ops suspended for a Terms of Service violation (403 account_suspended_tos).
+  | "user_suspended_tos"
   // The first factor passed and two-step verification is on: a challenge, no session.
   | "second_factor_required"
   // ...but the web page is older than the second step (secondFactor/oldWebClient.ts): told to reload, no challenge.
@@ -532,6 +569,26 @@ function requestTraceInvalidRuleAttrs(res: { locals?: Record<string, unknown> })
   return typeof rule === "string" ? { invalid_rule: rule } : {};
 }
 
+const REQUEST_TRACE_PREFETCH_TIER_LOCAL = "tracePrefetchTier";
+
+/**
+ * Marks a read as a prefetch when it sent PREFETCH_REQUEST_HEADER with a
+ * prefetch tier (shared prefetchRequest.ts: the web's `idle`, an App's `p1`-`p3`;
+ * #triage:#776). Any other value is ignored and never written. Tracing only.
+ */
+export function setRequestTracePrefetch(
+  req: { header?: (name: string) => string | undefined },
+  res: { locals?: Record<string, unknown> },
+): void {
+  const tier = prefetchRequestTier(req.header?.(PREFETCH_REQUEST_HEADER));
+  if (tier && res.locals) res.locals[REQUEST_TRACE_PREFETCH_TIER_LOCAL] = tier;
+}
+
+function requestTracePrefetchAttrs(res: { locals?: Record<string, unknown> }): { prefetch?: true; prefetch_tier?: string } {
+  const tier = res.locals?.[REQUEST_TRACE_PREFETCH_TIER_LOCAL];
+  return typeof tier === "string" ? { prefetch: true, prefetch_tier: tier } : {};
+}
+
 const REQUEST_TRACE_RATE_LIMITER_LOCAL = "traceRateLimiter";
 
 /** Names the limiter that refused this request (a fixed limiter name, never a key). */
@@ -558,6 +615,22 @@ export function setRequestTraceLimitSide(res: { locals?: Record<string, unknown>
 function requestTraceLimitSideAttrs(res: { locals?: Record<string, unknown> }): { limit_side?: string } {
   const side = res.locals?.[REQUEST_TRACE_LIMIT_SIDE_LOCAL];
   return side === "host" || side === "connecting" ? { limit_side: side } : {};
+}
+
+const REQUEST_TRACE_REFUSAL_REASON_LOCAL = "traceRefusalReason";
+
+/**
+ * A route's own reason for a refusal, finer than its error_code where one
+ * code covers several cases (a data export download's `data_export_not_ready`:
+ * still running, failed or expired). A fixed word per case, never an id or content.
+ */
+export function setRequestTraceRefusalReason(res: { locals?: Record<string, unknown> }, reason: string): void {
+  if (res.locals) res.locals[REQUEST_TRACE_REFUSAL_REASON_LOCAL] = reason;
+}
+
+function requestTraceRefusalReasonAttrs(res: { locals?: Record<string, unknown> }): { refusal_reason?: string } {
+  const reason = res.locals?.[REQUEST_TRACE_REFUSAL_REASON_LOCAL];
+  return typeof reason === "string" ? { refusal_reason: reason } : {};
 }
 
 const REQUEST_TRACE_REFUSED_CODES_LOCAL = "traceRefusedCodes";
@@ -600,6 +673,22 @@ export function setRequestTraceBatchCounts(
 function requestTraceBatchCountsAttrs(res: { locals?: Record<string, unknown> }): Record<string, number> {
   const counts = res.locals?.[REQUEST_TRACE_BATCH_COUNTS_LOCAL];
   return counts && typeof counts === "object" ? counts as Record<string, number> : {};
+}
+
+const REQUEST_TRACE_TASK_REPLY_NOT_FOLLOWING_WRITERS_LOCAL = "traceTaskReplyNotFollowingWriters";
+
+/**
+ * How many people `raft task reply`'s receipt named in `notFollowingWriters`
+ * (services/taskReplyNotFollowingWriters.ts), 0 when it counted none. Not set
+ * when it did not count. A count only, never a name or an id.
+ */
+export function setRequestTraceTaskReplyNotFollowingWriters(res: { locals?: Record<string, unknown> }, count: number): void {
+  if (res.locals) res.locals[REQUEST_TRACE_TASK_REPLY_NOT_FOLLOWING_WRITERS_LOCAL] = count;
+}
+
+function requestTraceTaskReplyNotFollowingWritersAttrs(res: { locals?: Record<string, unknown> }): Record<string, number> {
+  const count = res.locals?.[REQUEST_TRACE_TASK_REPLY_NOT_FOLLOWING_WRITERS_LOCAL];
+  return typeof count === "number" ? { "task.reply.not_following_writers": count } : {};
 }
 
 const REQUEST_TRACE_MANAGED_MCP_FAILURE_LOCAL = "traceManagedMcpFailure";
@@ -698,6 +787,7 @@ export function requestClientAttrs(req: Pick<Request, "header">): TraceAttribute
   // Set by the daemon's agent proxy for a call through the agent's stable CLI
   // entry (#proj-raft-computer:#58) rather than its launch's own wrapper.
   read("via", RAFT_CLI_ENTRY_HEADER, (value) => value === RAFT_CLI_STABLE_ENTRY);
+  if (hasMessageFramesCapability(req.header?.(RAFT_CLIENT_CAPABILITIES_HEADER))) attrs.client_message_frames = true;
   return attrs;
 }
 
@@ -764,8 +854,16 @@ function traceParentAttrs(req: Request, inbound: InboundTraceParent): TraceAttri
 /** Response header carrying the request's trace id (see requestObservabilityMiddleware). */
 export const TRACE_ID_RESPONSE_HEADER = "X-Trace-Id";
 
+function socketBytesWritten(req: Request): number | undefined {
+  const written = (req.socket as { bytesWritten?: unknown } | undefined)?.bytesWritten;
+  return typeof written === "number" && Number.isFinite(written) ? written : undefined;
+}
+
 export function requestObservabilityMiddleware(req: Request, res: Response, next: NextFunction): void {
   const endTimer = httpRequestDuration.startTimer();
+  // A keep-alive socket serves one request at a time, so the bytes it wrote
+  // while this request was open are this response's.
+  const bytesWrittenAtStart = socketBytesWritten(req);
   const baseTracer = (req.app?.get?.("serverTracer") as Tracer | undefined) ?? noopTracer;
   const tracer = createTraceScopeTracer(baseTracer, buildInitialRequestTraceScope(req), {
     spanAttrContracts: HTTP_REQUEST_TRACE_ATTR_CONTRACTS,
@@ -796,7 +894,7 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
     const routePattern = normalizeObservedRoutePattern(req);
     const callerKind = inferHttpCallerKind(req, routePattern);
     const agentIdPresent = hasAgentIdHint(req, routePattern);
-    const { ingress } = requestIngress(req);
+    const { ingress, country, geoSource } = requestIngress(req);
     const requestScopeAttrs = {
       ...projectTraceScopeAttrs(buildRequestTraceScope(req, routePattern, callerKind, agentIdPresent)),
       ...projectAuthTraceIdentityAttrs(req),
@@ -814,15 +912,21 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
       ...requestTraceInvalidRuleAttrs(res),
       ...requestTraceRateLimiterAttrs(res),
       ...requestTraceLimitSideAttrs(res),
+      ...requestTraceRefusalReasonAttrs(res),
       ...requestTraceRefusedCodesAttrs(res),
       ...requestTraceBatchCountsAttrs(res),
+      ...requestTraceTaskReplyNotFollowingWritersAttrs(res),
       ...requestTraceManagedMcpFailureAttrs(res),
+      ...requestTracePrefetchAttrs(res),
       ...clientAttrs,
       ...publicRequesterAttrs(req),
       ...userAgentClassAttrs(req),
       ...clientIpHashAttrs(req),
       ingress,
-      ...unmatchedPrefixAttrs(req, routePattern, res.statusCode),
+      // Where the country came from (cloudfront headers, a GeoIP lookup, none);
+      // the country itself stays off the span (Tenny, #17426).
+      geo_source: geoSource,
+      ...unmatchedPrefixAttrs(req, res, routePattern, res.statusCode),
     };
     const labels = {
       route_pattern: routePattern,
@@ -833,7 +937,12 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
     const reason = eventName === "http.response.closed" ? "response_closed" : httpReasonForStatusBucket(labels.status_bucket);
     if (recordMetrics) {
       httpRequestsTotal.labels(labels.route_pattern, labels.method, labels.status_bucket).inc();
-      httpRequestsByIngressTotal.labels(ingress).inc();
+      const ingressLabels = { ingress, country: countryMetricLabel(country) };
+      httpRequestsByIngressTotal.labels(ingressLabels).inc();
+      const bytesWrittenNow = socketBytesWritten(req);
+      if (bytesWrittenAtStart !== undefined && bytesWrittenNow !== undefined && bytesWrittenNow >= bytesWrittenAtStart) {
+        httpResponseBytesByIngressTotal.labels(ingressLabels).inc(bytesWrittenNow - bytesWrittenAtStart);
+      }
       endTimer(labels);
     }
     span.addEvent(eventName, {
@@ -873,28 +982,58 @@ export function requestObservabilityMiddleware(req: Request, res: Response, next
     endHttpSpan("http.response.closed", "cancelled", false);
   });
 
-  runWithTraceSpan(span, next, tracer);
+  // Names this request as the holder of the DB connections it checks out, for
+  // the pool queue snapshot (db/poolQueueSnapshot.ts). Resolved only when a
+  // snapshot is written: by then the route has usually matched; before that
+  // (auth and other app-level middleware) only a safe path prefix is named.
+  runWithPoolHolder({ describe: () => requestPoolHolderLabel(req) }, () => runWithTraceSpan(span, next, tracer));
+}
+
+/** `GET /api/channels/:id`, or `GET pre-route /api/*` before a route matched. No ids, no query. */
+export function requestPoolHolderLabel(req: Request): string {
+  const routePattern = normalizeObservedRoutePattern(req);
+  return routePattern === "unmatched"
+    ? `${req.method} pre-route ${safeUnmatchedPrefix(req)}`
+    : `${req.method} ${routePattern}`;
 }
 
 const SAFE_PATH_SEGMENT = /^(?:[a-z][a-z_-]{0,39}|v\d{1,3})$/i;
 
 /**
  * A 5xx that matched no route says nothing about where it came from, and neither
- * does a 401/403 refused by auth before routing (#proj-o11y:#46: ~270k agent 401s
- * a day with no path, so a restarting bridge and a polling script look the same).
- * This names the first three path segments. Anything that could be an id or
- * other caller input (digits, encoded bytes, a long value) is recorded as `*`.
+ * does a request refused before routing (#proj-o11y:#46: ~270k agent 401s a day
+ * with no path, so a restarting bridge and a polling script look the same; the
+ * same for a 400 server_id_header_missing or a 429 from a limiter ahead of the
+ * routes). Refused means a 401, 403 or 429, or any status that a middleware
+ * answered with an error_code (refuse()); the catch-all 404 sets none, so
+ * scanners' paths stay off the span. This names the first three path segments.
+ * Anything that could be an id or other caller input (digits, encoded bytes, a
+ * long value) is recorded as `*`. A refusal (not a 5xx) also gets
+ * refused_route_hint: up to four segments with ids as `:id`, so a refusal
+ * behind a server-scoped mount (`/api/servers/:id/*`, requireServerMatchesParam)
+ * names its endpoint, e.g. /api/servers/:id/machine-operations (#proj-o11y:#62).
  */
 function unmatchedPrefixAttrs(
   req: Request,
+  res: { locals?: Record<string, unknown> },
   routePattern: string,
   statusCode: number,
-): { unmatched_prefix?: string } {
-  const pathWorthNaming = statusCode >= 500 || statusCode === 401 || statusCode === 403;
-  if (routePattern !== "unmatched" || !pathWorthNaming) return {};
+): { unmatched_prefix?: string; refused_route_hint?: string } {
+  if (routePattern !== "unmatched") return {};
+  const refused =
+    statusCode < 500 &&
+    (statusCode === 401 || statusCode === 403 || statusCode === 429 || requestTraceErrorCode(res) !== null);
+  if (statusCode < 500 && !refused) return {};
+  return {
+    unmatched_prefix: safeUnmatchedPrefix(req),
+    ...(refused ? { refused_route_hint: refusedRouteHint(req.originalUrl ?? req.url ?? "") } : {}),
+  };
+}
+
+function safeUnmatchedPrefix(req: Request): string {
   const path = (req.originalUrl ?? req.url ?? "").split("?")[0] ?? "";
   const segments = path.split("/").filter(Boolean).slice(0, 3);
-  return { unmatched_prefix: `/${segments.map((segment) => (SAFE_PATH_SEGMENT.test(segment) ? segment : "*")).join("/")}` };
+  return `/${segments.map((segment) => (SAFE_PATH_SEGMENT.test(segment) ? segment : "*")).join("/")}`;
 }
 
 function projectAuthTraceIdentityAttrs(req: Request): TraceAttributes {

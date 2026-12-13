@@ -30,6 +30,7 @@ import {
 import { ensureCurrentTextRevision } from "./appPromptTextService";
 import { ensureLocalAppSourceInstallation } from "./appSourceInstallationService";
 import * as integrationAuditService from "./integrationAuditService";
+import { recordServerAdminsGrantIfAdded } from "./appServerAdminsGrant";
 import { announcePermissionUpdatesChanged, announcePermissionUpdatesForApp } from "./listChangedRealtime";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { hasOfficialAppRegistryEntry, isApprovedOfficialAppClient } from "./officialAppAutoInstallService";
@@ -351,6 +352,17 @@ export async function createAppOutboundPermissionRevision(input: {
           updatedAt: now,
         }).where(eq(oauthClientInstalls.id, installation.id));
         if (groupsChanged) changedSourceInstallIds.push(installation.id);
+        await recordServerAdminsGrantIfAdded(tx, {
+          serverId: client.serverId,
+          clientId: client.id,
+          clientKey: client.clientKey,
+          installationId: installation.id,
+          grantRevision: groupsChanged ? installation.grantRevision + 1 : installation.grantRevision,
+          priorGroups: knownAppNotificationGroups(installation.approvedGroups),
+          nextGroups: currentGroups,
+          actor: input.actor.type === "human" && input.actor.id ? { type: "human", id: input.actor.id } : { type: "system" },
+          via: "source_server",
+        });
       }
       await revokeInstallationTokens(tx, changedSourceInstallIds, now);
     }
@@ -530,6 +542,17 @@ export async function updateAppInstallationGrant(input: {
       updatedAt: now,
     }).where(eq(oauthClientInstalls.id, row.installation.id)).returning();
     if (groupsChanged) await revokeInstallationTokens(tx, [row.installation.id], now);
+    await recordServerAdminsGrantIfAdded(tx, {
+      serverId: row.installation.serverId,
+      clientId: row.installation.clientId,
+      clientKey: row.clientKey,
+      installationId: row.installation.id,
+      grantRevision: nextGrantRevision,
+      priorGroups: knownAppNotificationGroups(row.installation.approvedGroups),
+      nextGroups: currentGroups,
+      actor: { type: "human", id: input.actorUserId },
+      via: "approve_update",
+    });
 
     await integrationAuditService.recordIntegrationAuditEvent({
       serverId: row.installation.serverId,

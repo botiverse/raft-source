@@ -123,11 +123,22 @@ export async function drainInbox(
     const query: AgentApiRequestQueryByRoute["events"] = requestCursorAck
       ? { since: sentCursor ?? "latest", ack: "cursor" }
       : { since: "latest" };
-    const res = leaseThirdPartyAck
-      ? await client.request<AgentApiEventsResponse>("GET", buildAgentApiEventsPath(query), undefined, {
-          headers: { [AGENT_API_EVENTS_ACK_HEADER]: AGENT_API_EVENTS_ACK_LEASE },
-        })
-      : await agentApi.events.get(query);
+    let res: Awaited<ReturnType<typeof agentApi.events.get>>;
+    try {
+      res = leaseThirdPartyAck
+        ? await client.request<AgentApiEventsResponse>("GET", buildAgentApiEventsPath(query), undefined, {
+            headers: { [AGENT_API_EVENTS_ACK_HEADER]: AGENT_API_EVENTS_ACK_LEASE },
+          })
+        : await agentApi.events.get(query);
+    } catch (err) {
+      // A later round over the read budget (#triage:#707): the rounds before
+      // it may have acknowledged what they returned, so print it, as for any
+      // failed round, rather than "run it again" with those messages gone.
+      if (err instanceof CliError && err.code === "RATE_LIMITED" && allMessages.length > 0) {
+        return result(allMessages, { drainedMore: sawHasMore, hasMore: true, inboxHint, thirdPartyLeases: leases });
+      }
+      throw err;
+    }
     if (!res.ok) {
       if (allMessages.length > 0) {
         return result(allMessages, { drainedMore: sawHasMore, hasMore: true, inboxHint, thirdPartyLeases: leases });

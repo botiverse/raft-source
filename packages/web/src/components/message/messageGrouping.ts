@@ -26,10 +26,16 @@
  *      (system messages have their own grouping in `systemMessageGrouping.ts`
  *      and never act as a chat continuation), and
  *   3. same local calendar day (a day boundary always starts a new group so the
- *      date divider sits between groups, never inside one).
+ *      date divider sits between groups, never inside one), and
+ *   4. with message edit/delete on (`opensOwnGroup`), this message is neither
+ *      edited nor deleted: its header carries "(edited)" or its notice keeps
+ *      the avatar, name and time (#proj-chat:#55).
  */
 import { useMemo, useRef } from "react";
+import { MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { delegatedGroupKey } from "./delegatedMessage";
+import { opensOwnGroupAfterMutation } from "./messageMutation";
+import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { cachedDateTimeFormat } from "../../utils/timeFormatting";
 
 export interface MessageGroupState {
@@ -101,6 +107,7 @@ export interface GroupableMessage {
   externalAuthor?: { displayName: string; avatarUrl: string | null; avatarDigest: string | null } | null;
   messageType?: "chat" | "system";
   createdAt: string;
+  deletedAt?: string | null;
 }
 
 /**
@@ -156,6 +163,8 @@ export function computeMessageGrouping(
   // field yields a fresh object so that row correctly re-renders. Threaded in by
   // `useStableMessageGrouping`; omit it for a one-shot compute.
   previous?: ReadonlyMap<string, MessageGroupState>,
+  // Rule 4: messages that start their own group (not their successor's).
+  opensOwnGroup?: (message: GroupableMessage) => boolean,
 ): Map<string, MessageGroupState> {
   const states = new Map<string, MessageGroupState>();
   let prevDayKey: string | null = null;
@@ -175,6 +184,7 @@ export function computeMessageGrouping(
       !isSystem(prev) &&
       !standaloneIds?.has(message.id) &&
       !standaloneIds?.has(prev.id) &&
+      !opensOwnGroup?.(message) &&
       isSameSender(message, prev);
 
     const isFirstInGroup = !continuesPrev;
@@ -227,9 +237,11 @@ export function useStableMessageGrouping(
   standaloneIds?: ReadonlySet<string>,
 ): ReadonlyMap<string, MessageGroupState> {
   const prevRef = useRef<Map<string, MessageGroupState> | undefined>(undefined);
+  const mutations = useServerFeatureFlag(MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
   return useMemo(() => {
-    const next = computeMessageGrouping(messages, timeZone, standaloneIds, prevRef.current);
+    const opensOwnGroup = mutations ? opensOwnGroupAfterMutation : undefined;
+    const next = computeMessageGrouping(messages, timeZone, standaloneIds, prevRef.current, opensOwnGroup);
     prevRef.current = next;
     return next;
-  }, [messages, timeZone, standaloneIds]);
+  }, [messages, timeZone, standaloneIds, mutations]);
 }

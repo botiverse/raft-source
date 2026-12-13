@@ -32,13 +32,14 @@ function recorderStep(
   event: KeyboardEvent,
   overrides: ShortcutOverrides,
   platform: KeyboardPlatform,
+  voiceDictation?: boolean,
 ): { editing: ShortcutEditing | null; save?: Record<string, readonly ShortcutCombo[]> } | undefined {
   if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) return { editing: null };
   if (event.repeat) return undefined;
   if (isModifierKey(event)) return { editing: { id, phase: "recording", held: heldModifiers(event, platform), refused: null } };
   const combo = comboFromKeydown(event, platform);
   if (!combo) return undefined;
-  const problem = checkRecordedBinding(id, combo, overrides, platform);
+  const problem = checkRecordedBinding(id, combo, overrides, platform, { voiceDictation });
   if (problem && (problem.kind === "conflict" || problem.kind === "desktop" || problem.kind === "locked")) {
     return { editing: { id, phase: "conflict", combos: bindingFromRecorded(getShortcutCommand(id), combo, platform)!, problem } };
   }
@@ -55,7 +56,7 @@ export interface ShortcutEditor {
   cancel: () => void;
   resolve: (how: "replace" | "swap") => void;
   reset: (id: string) => void;
-  resetAll: () => void;
+  resetAll: (ids?: readonly string[]) => void;
 }
 
 /**
@@ -64,7 +65,11 @@ export interface ShortcutEditor {
  * another try; a taken one waits for Cancel / Swap / Replace. While recording, every key is the recorder's: the
  * registry's dispatcher is suspended, so the keys pressed never run their commands.
  */
-export function useShortcutEditor(platform: KeyboardPlatform): ShortcutEditor {
+export function useShortcutEditor(
+  platform: KeyboardPlatform,
+  options?: { voiceDictation?: boolean },
+): ShortcutEditor {
+  const voiceDictation = options?.voiceDictation;
   const overrides = useShortcutOverrides();
   const [editing, setEditing] = useState<ShortcutEditing | null>(null);
   const [saveFailed, setSaveFailed] = useState(false);
@@ -89,7 +94,7 @@ export function useShortcutEditor(platform: KeyboardPlatform): ShortcutEditor {
   // What one key does to the row being recorded: the next editing state, and the change to save (if any).
   const recordKey = useEffectEvent((event: KeyboardEvent) => {
     if (!recordingId) return;
-    const result = recorderStep(recordingId, event, overridesRef.current, platform);
+    const result = recorderStep(recordingId, event, overridesRef.current, platform, voiceDictation);
     if (result === undefined) return;
     setEditing(result.editing);
     if (result.save) save(result.save);
@@ -148,9 +153,11 @@ export function useShortcutEditor(platform: KeyboardPlatform): ShortcutEditor {
     save({ [id]: null });
   }, [save]);
 
-  const resetAll = useCallback(() => {
+  const resetAll = useCallback((ids?: readonly string[]) => {
     setEditing(null);
-    save(Object.fromEntries(Object.keys(overridesRef.current).map((id) => [id, null])));
+    const targets = ids ?? Object.keys(overridesRef.current);
+    if (targets.length === 0) return;
+    save(Object.fromEntries(targets.map((id) => [id, null])));
   }, [save]);
 
   return { editing, saveFailed, start, cancel, resolve, reset, resetAll };

@@ -3,14 +3,18 @@ import type { ComponentProps } from "react";
 import { lazyDeferred } from "../../boot/deferredUi";
 import { loadedModule } from "../../boot/sharedModule";
 import { loadComposerFormatBar } from "./composerFormatBarChunk";
-import { ComposerVoiceDictationNotice } from "./ComposerVoiceDictationNotice";
+import { ComposerVoiceDictationBanner } from "./ComposerVoiceDictationBanner";
+import type { ComposerVoiceDictationNoticeProps } from "./ComposerVoiceDictationBanner";
+import { hasVoiceDictationBanner } from "./voiceDictationPresentation";
 import type { ComposerFormatBar as ComposerFormatBarType } from "./ComposerFormatBar";
 import type { ComposerVoiceDictationComposingOverlay as ComposerVoiceDictationComposingOverlayType } from "./ComposerVoiceDictationComposingOverlay";
-import type { ComposerVoiceDictationNoticeProps } from "./ComposerVoiceDictationNotice";
 
 const LazyComposerFormatBar = lazy(loadComposerFormatBar);
 const LazyComposerVoiceDictationComposingOverlay = lazyDeferred(() =>
   import("./ComposerVoiceDictationComposingOverlay").then((mod) => ({ default: mod.ComposerVoiceDictationComposingOverlay })),
+);
+const LazyDictationFeedbackOverlay = lazyDeferred(() =>
+  import("./ComposerVoiceDictationFeedbackOverlay").then((mod) => ({ default: mod.DictationFeedbackOverlay })),
 );
 
 export function DeferredComposerFormatBar(props: ComponentProps<typeof ComposerFormatBarType>) {
@@ -30,9 +34,24 @@ export function DeferredComposerVoiceDictationComposingOverlay(props: ComponentP
   );
 }
 
-// Keep the tiny notice banner (0.6 KiB gzip) synchronous so a failed deferred
-// engine chunk load always surfaces its recovery notice even offline.
+// Keep the lightweight banners synchronous so a failed deferred engine chunk
+// load always surfaces its recovery notice even offline, while deferring the
+// post-dictation feedback popover out of cold boot.
 export function DeferredComposerVoiceDictationNotice(props: ComposerVoiceDictationNoticeProps) {
-  if (!props.error && !props.lowQuota && !props.feedbackTarget) return null;
-  return <ComposerVoiceDictationNotice {...props} />;
+  if (hasVoiceDictationBanner(props)) {
+    return <ComposerVoiceDictationBanner {...props} />;
+  }
+  if (props.feedbackTarget && props.onDismissFeedback && props.onSubmitFeedback) {
+    return (
+      <Suspense fallback={null}>
+        <LazyDictationFeedbackOverlay
+          key={props.feedbackTarget.sessionId}
+          target={props.feedbackTarget}
+          onDismiss={props.onDismissFeedback}
+          onSubmit={props.onSubmitFeedback}
+        />
+      </Suspense>
+    );
+  }
+  return null;
 }

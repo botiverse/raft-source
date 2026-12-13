@@ -2,7 +2,9 @@
 // timeline and activity (workerActivity.ts, workerEventLog.ts): turns, tokens, quiet.
 import assert from "node:assert/strict";
 import { until } from "../testing/oarAgentHostHarness";
+import { SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_OBSERVED_V1, WORKER_NO_OUTPUT_AFTER_DEFAULT_MS, workersSnapshotRowSchema } from "@botiverse/raft-shared";
 import { WorkerHost } from "./workerHost";
+import { WorkerObservedHub, type WorkerObserved } from "./workerObserved";
 import { eventsHost, fixture, human, parseName, proxyCall, task7 } from "../testing/workerHost.fixture";
 
 // ── Phase 1b: delegations and routing ──
@@ -172,6 +174,86 @@ test("the snapshot's observability fields go only when asked for (a server that 
     assert.deepEqual(rest, plain);
   } finally {
     f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+/** A hub that hands the test each Worker's observer, on a 4-core Computer at load 7.8. */
+function observingHub(platform: NodeJS.Platform = "linux") {
+  const opened: WorkerObserved[] = [];
+  const hub = new (class extends WorkerObservedHub {
+    override open(...args: Parameters<WorkerObservedHub["open"]>): WorkerObserved {
+      const observed = super.open(...args);
+      opened.push(observed);
+      return observed;
+    }
+  })({ platform, cores: () => 4, loadavg: () => 7.84 });
+  return { hub, opened };
+}
+
+test("what the daemon saw goes only to a server with machine:worker-observed-v1: last output, CPU and memory, steps by name only; an older server gets the old row", async () => {
+  const f = await fixture();
+  const { hub, opened } = observingHub();
+  const { workers } = eventsHost(f, { observedHub: hub });
+  try {
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    await until(() => workers.snapshotRows(false, true)[0]?.doing === "model", "its turn");
+    const observed = opened[0]!;
+    observed.noteToolCall("Edit", { file_path: "/somewhere/src/bench.ts" }, "c-1");
+    observed.noteToolCall("Bash", { command: "npm test -- --grep secret" }, "c-2");
+    observed.noteToolCall("Bash ls", {}, "c-3");
+    observed.noteOutput("message", "#general:#7");
+    observed.usage = { cpuPct: 95.4, rssBytes: 1_400_000_000 };
+    const reads = [SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_OBSERVED_V1];
+    const row = workers.snapshotRows(false, true, reads)[0]!;
+    assert.ok(workersSnapshotRowSchema.safeParse(row).success);
+    assert.equal(row.outputKind, "message");
+    assert.ok(row.lastOutputAt && Math.abs(Date.parse(row.lastOutputAt) - Date.now()) < 5_000, row.lastOutputAt);
+    assert.deepEqual([row.cpuPct, row.rssBytes], [95, 1_400_000_000]);
+    // Newest first, names only: no path, no command, and a name that is not one is left out.
+    assert.deepEqual(row.steps!.map((step) => step.tool), ["Bash", "Edit"]);
+    assert.ok(row.steps!.every((step) => Object.keys(step).sort().join() === "at,tool"), JSON.stringify(row.steps));
+    assert.ok(!JSON.stringify(row).includes("bench") && !JSON.stringify(row).includes("npm"), JSON.stringify(row));
+    assert.ok(!("noOutputForMs" in row), "the daemon sends no duration");
+    assert.equal(row.noOutputAfterMs, WORKER_NO_OUTPUT_AFTER_DEFAULT_MS, "its notice's threshold: the default when not given");
+    assert.deepEqual(workers.snapshotComputer(), { cores: 4, load1: 7.8 });
+
+    // Privacy mode: no steps (as no `tool`); the times and the usage stay.
+    const quiet = workers.snapshotRows(true, true, reads)[0]!;
+    assert.equal(quiet.steps, undefined);
+    assert.equal(quiet.outputKind, "message");
+
+    // An older server (events, not observed), or one not known yet: the row as before, field for field.
+    const older = workers.snapshotRows(false, true, [SERVER_CAPABILITY_WORKER_EVENTS_V1])[0]!;
+    for (const field of ["lastOutputAt", "outputKind", "cpuPct", "rssBytes", "steps", "noOutputAfterMs"]) {
+      assert.ok(!(field in older), field);
+      assert.ok(!(field in workers.snapshotRows(false, true, null)[0]!), `${field}, unknown server`);
+    }
+    const { lastOutputAt: _a, outputKind: _k, cpuPct: _c, rssBytes: _r, steps: _s, noOutputAfterMs: _n, ...rest } = row;
+    assert.deepEqual(rest, older);
+    // Without the events capability nothing observed goes at all, even with this one.
+    assert.ok(!("outputKind" in workers.snapshotRows(false, false, reads)[0]!));
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("CPU and memory go only while a turn runs (a sample from a finished turn is not now's); nothing observed is sent as none", async () => {
+  const f = await fixture();
+  const { hub, opened } = observingHub("win32");
+  const { workers } = eventsHost(f, { observedHub: hub });
+  try {
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: task7, noOutputAfterMs: 0 });
+    await until(() => workers.snapshotRows(false, true)[0]?.doing === "idle", "its turn ended");
+    opened[0]!.usage = { cpuPct: 50, rssBytes: 1_000 };
+    const row = workers.snapshotRows(false, true, [SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_OBSERVED_V1])[0]!;
+    for (const field of ["cpuPct", "rssBytes", "lastOutputAt", "outputKind"]) assert.ok(!(field in row), field);
+    assert.equal(row.noOutputAfterMs, 0, "`--no-output-after off` goes as 0; a setting, not an observation: sent between turns too");
+    assert.deepEqual(workers.snapshotComputer(), { cores: 4 }, "no load on Windows");
+  } finally {
     await workers.stopAll();
     await f.cleanup();
   }

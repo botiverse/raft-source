@@ -16,6 +16,7 @@ import { parseStrictJson, type StrictJsonValue } from "../lib/strictJson";
 import { linkCardOpenOperations } from "../metrics";
 import { recordTraceEvent } from "../tracing/semanticTrace";
 import { PreviewNotSentError } from "./appLinkPreviewHttp";
+import type { AppOutboundFetchContext } from "./appOutboundRefusals";
 import { linkPreviewAudienceKey, previewTransport } from "./appLinkPreviewService";
 import { recordAppCardExecute } from "./appCardExecutors";
 import { admitLinkCardAction, admitLinkCardAppExecute } from "./linkCardActionLimits";
@@ -259,12 +260,12 @@ type CallResult = LinkCardCallResult;
  * every call). The answer is raw text for the strict parser. Never logs the
  * endpoint, assertion, body or answer.
  */
-export async function callLinkCardActionEndpoint(endpoint: string, body: string, assertion: string, locale: string): Promise<CallResult> {
+export async function callLinkCardActionEndpoint(endpoint: string, body: string, assertion: string, locale: string, context?: AppOutboundFetchContext): Promise<CallResult> {
   const budgetMs = hooks.budgetMs ?? LINK_CARD_ACTION_BUDGET_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<CallResult>((resolve) => { timer = setTimeout(() => resolve({ kind: "timeout" }), budgetMs); });
   const call = Promise.resolve()
-    .then(() => previewTransport()(endpoint, body, assertion, { response: "text", acceptLanguage: locale, timeoutMs: budgetMs }))
+    .then(() => previewTransport()(endpoint, body, assertion, { response: "text", acceptLanguage: locale, timeoutMs: budgetMs, context }))
     .then((text): CallResult => (typeof text === "string" ? { kind: "answered", text } : { kind: "failed" }))
     .catch((error: unknown): CallResult => (error instanceof PreviewNotSentError ? { kind: "not_sent" } : { kind: "failed" }));
   try { return await Promise.race([call, timeout]); } finally { clearTimeout(timer); }
@@ -352,7 +353,7 @@ export async function prepareLinkCardAction(input: {
     phase: "prepare", clientKey: linkPreviewAudienceKey(live.entry), userId: input.viewerId, serverId: input.serverId, serverRole: live.entry.serverRole,
     installationId: live.entry.installationId, messageId: claims.binding.messageId, urlSha256: claims.binding.urlSha256, body, jti, now: currentDate(),
   });
-  const result = await callLinkCardActionEndpoint(live.actionEndpoint, body, assertion, input.locale);
+  const result = await callLinkCardActionEndpoint(live.actionEndpoint, body, assertion, input.locale, { appId: live.entry.app.id, serverId: input.serverId });
   // read_at is Raft's receive time (T3); the App's own read_at stays inside the digested description.
   const receivedAt = currentDate();
   const outcome = readPrepareAnswer(result, { preparedActionId, actionId: claims.actionId });
@@ -905,7 +906,7 @@ async function dispatchExecute(op: AdmittedOperation, locale: string): Promise<D
     // says "may have been sent", so the operation converges to unknown.
     return byRaft(await getDb().transaction((tx) => settle(tx, op, "unknown", "past_deadline")));
   }
-  const result = await callLinkCardActionEndpoint(live.actionEndpoint, body, assertion, locale);
+  const result = await callLinkCardActionEndpoint(live.actionEndpoint, body, assertion, locale, { appId: live.entry.app.id, serverId: op.serverId });
   const { next, outcome, by, toast, droppedFields } = readExecuteAnswer(result);
   if (droppedFields.length) recordExecuteAnswerFieldsDropped(live.entry.app.id, droppedFields);
   const settled = await getDb().transaction((tx) => settle(tx, op, next, outcome, by));

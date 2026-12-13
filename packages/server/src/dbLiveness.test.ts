@@ -132,3 +132,30 @@ test("start() marks the tracker monitored before the first ping resolves, and a 
   assert.deepEqual(tracker.verdict(), { ok: false, db: "starting", msSinceDbSuccess: null });
   tracker.stop();
 });
+
+test.each([true, false])("confirmation shares the scheduled ping, checkout=%s", async (checkedOut) => {
+  vi.useFakeTimers();
+  try {
+    let finish!: () => void;
+    const onProbe = vi.fn();
+    const ping = vi.fn((onCheckout: () => void) => {
+      if (checkedOut) onCheckout();
+      return new Promise<void>(resolve => { finish = resolve; });
+    });
+    const tracker = createDbLivenessTracker({ ping, onProbe });
+    const pending = tracker.probeOnce();
+    tracker.confirm();
+    tracker.confirm();
+    await vi.advanceTimersByTimeAsync(1500);
+    assert.equal(onProbe.mock.calls.length, 1);
+    assert.equal(onProbe.mock.calls[0][0], false);
+    assert.equal(onProbe.mock.calls[0][1] instanceof Error, checkedOut);
+    tracker.confirm();
+    await tracker.probeOnce();
+    assert.equal(ping.mock.calls.length, 1);
+    finish();
+    await pending;
+    assert.equal(tracker.verdict().db, "ok");
+    assert.equal(onProbe.mock.calls.length, checkedOut ? 1 : 2);
+  } finally { vi.useRealTimers(); }
+});

@@ -1,3 +1,4 @@
+import { primaryAvailability, PrimaryUnavailableError, withPrimaryRequestGuard } from "./primaryAvailability";
 import assert from "node:assert/strict";
 import { sql } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink, noopTracer, traceSpanFactRowForSpan } from "@botiverse/raft-shared";
@@ -9,10 +10,17 @@ import {
   executeCancellablePgPoolSql,
   executeSearchSqlWithPrimaryFallback,
   getSqlTraceHash,
+  queryIdentityCacheForTests,
   instrumentPool,
   isReadOnlyTransactionError,
+  SEARCH_DEADLINE_GATED_MS,
+  SEARCH_DEADLINE_MS,
+  SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS,
+  SEARCH_REPLICA_REPLAY_WAIT_MS,
   searchReplicaFallbackReason,
+  type SearchReplicaReplayWaiter,
   setDbTracer,
+  waitForSearchReplicaReplay,
   withDbTraceAttributes,
 } from "./index";
 import { withLockOrderRecording } from "./lockOrderRecorder";
@@ -46,6 +54,25 @@ test("getSqlTraceHash includes normalized SQL beyond the displayed fingerprint p
   const second = getSqlTraceHash(sql.raw(`${sharedPrefix} second_suffix FROM messages`));
 
   assert.notEqual(first, second, "SQL shapes that diverge after byte 240 must have distinct exact hashes");
+});
+
+test("query identity cache returns the uncached identity and stays bounded", () => {
+  const cache = queryIdentityCacheForTests;
+  const { maxEntries, maxText } = cache.stats();
+  const text = "SELECT * FROM messages WHERE channel_id = $1 AND body = 'x' -- note";
+  for (const input of [undefined, "", "   ", text]) {
+    assert.deepEqual(cache.cached(input), cache.fresh(input), `first call equals a fresh build: ${JSON.stringify(input)}`);
+    assert.deepEqual(cache.cached(input), cache.fresh(input), `cached call equals a fresh build: ${JSON.stringify(input)}`);
+  }
+
+  for (let i = 0; i < maxEntries + 50; i += 1) cache.cached(`SELECT cache_fill_${i} FROM messages`);
+  assert.equal(cache.stats().size, maxEntries);
+  assert.deepEqual(cache.cached(text), cache.fresh(text), "an evicted text rebuilds the same identity");
+
+  const longText = `SELECT ${"x, ".repeat(maxText)} y FROM messages`;
+  const sizeBefore = cache.stats().size;
+  assert.deepEqual(cache.cached(longText), cache.fresh(longText));
+  assert.equal(cache.stats().size, sizeBefore, "texts over the cap are not cached");
 });
 
 class FakeClient {
@@ -842,6 +869,72 @@ test("executeCancellablePgPoolSql ignores aborts after the search query has comp
   assert.deepEqual(client.releaseArgs, [[]]);
 });
 
+test("executeCancellablePgPoolSql cancels a statement past deadlineAt and fails it as a 57014 statement timeout", async () => {
+  const client = new CancellableFakeClient();
+  const pool = new CancellableFakePool(client) as unknown as pg.Pool;
+  const cancelCalls: unknown[] = [];
+
+  const queryPromise = executeCancellablePgPoolSql(pool, sql`SELECT ${"slow"}::text AS value`, {
+    deadlineAt: Date.now() + 20,
+    cancelQuery: (context) => {
+      cancelCalls.push(context);
+      client.reject(Object.assign(new Error("canceling statement due to user request"), { code: "57014" }));
+    },
+  });
+
+  await assert.rejects(queryPromise, (error) => {
+    assert.equal((error as Error).name, "SearchStatementTimeoutError");
+    assert.equal((error as { code?: string }).code, "57014");
+    assert.match((error as Error).message, /statement timeout/);
+    // Not a fallback reason: a search too slow for the replica must not run again on the primary.
+    assert.equal(searchReplicaFallbackReason(error), null);
+    return true;
+  });
+  assert.equal(cancelCalls.length, 1);
+  assert.equal(client.releaseArgs.length, 1);
+  assert.equal((client.releaseArgs[0][0] as Error).name, "SearchStatementTimeoutError");
+});
+
+test("executeCancellablePgPoolSql leaves a statement that finishes before deadlineAt alone", async () => {
+  const client = new CancellableFakeClient();
+  const pool = new CancellableFakePool(client) as unknown as pg.Pool;
+  const cancelCalls: unknown[] = [];
+
+  const queryPromise = executeCancellablePgPoolSql<{ value: string }>(pool, sql`SELECT 1`, {
+    deadlineAt: Date.now() + 50,
+    cancelQuery: (context) => { cancelCalls.push(context); },
+  });
+  await waitForSubmittedQuery(client);
+  client.resolve([{ value: "ok" }]);
+
+  assert.deepEqual((await queryPromise).rows, [{ value: "ok" }]);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.deepEqual(cancelCalls, []);
+  assert.deepEqual(client.releaseArgs, [[]]);
+  // One deadline per search, just under the HTTP request's 30 s cancel.
+  assert.equal(SEARCH_DEADLINE_MS, 28_000);
+  // search_text_match_count_gate_v0 on: under the mobile client's 20 s abort (#raft-architecture:#73).
+  assert.equal(SEARCH_DEADLINE_GATED_MS, 18_000);
+  assert.equal(SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS, 5_000);
+});
+
+test("executeCancellablePgPoolSql does not send a statement once the deadline has passed", async () => {
+  const client = new CancellableFakeClient();
+  const pool = new CancellableFakePool(client) as unknown as pg.Pool;
+
+  await assert.rejects(
+    executeCancellablePgPoolSql(pool, sql`SELECT 1`, { deadlineAt: Date.now() - 1, cancelQuery: () => {} }),
+    (error) => {
+      assert.equal((error as Error).name, "SearchStatementTimeoutError");
+      assert.equal((error as { code?: string }).code, "57014");
+      return true;
+    },
+  );
+  assert.equal(client.submittedQuery, undefined);
+  // Nothing was sent, so nothing can be cancelled later: the client goes back to the pool.
+  assert.deepEqual(client.releaseArgs, [[]]);
+});
+
 async function statementCount(pool: string, statement: string): Promise<number> {
   const json = await dbQueryDuration.get();
   const match = json.values.find((value) =>
@@ -1160,7 +1253,176 @@ test("searchReplicaFallbackReason retries replica connection failures and recove
   assert.equal(searchReplicaFallbackReason(Object.assign(new Error("aborted"), { name: "SearchQueryAbortedError", code: "SEARCH_QUERY_ABORTED" })), null);
 });
 
-test("executeSearchSqlWithPrimaryFallback runs a failed replica query once on the primary and records the fallback", async () => {
+const recoveryConflict = () => Object.assign(new Error("canceling statement due to conflict with recovery"), { code: "40001" });
+const replayCaughtUp: SearchReplicaReplayWaiter = async () => ({ caughtUp: true, waitMs: 400, lagBytes: 8192 });
+const replayStillBehind: SearchReplicaReplayWaiter = async () => ({ caughtUp: false, waitMs: 2000, lagBytes: 1048576 });
+
+test("executeSearchSqlWithPrimaryFallback retries a recovery conflict once on the replica, not the primary", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  let replicaCalls = 0;
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === replica && ++replicaCalls === 1) throw recoveryConflict();
+    return { rows: [{ id: pool === replica ? "from-replica" : "from-primary" }] };
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp);
+
+  assert.deepEqual(result.rows, [{ id: "from-replica" }]);
+  assert.deepEqual(calls, [replica, replica]);
+  const retries = sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_retry");
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0]!.attrs?.reason, "recovery_conflict");
+  assert.equal(retries[0]!.attrs?.error_code, "40001");
+  assert.equal(retries[0]!.attrs?.wait_ms, 400);
+  assert.equal(retries[0]!.attrs?.replay_caught_up, true);
+  assert.equal(retries[0]!.attrs?.replay_lag_bytes, 8192);
+  assert.equal(sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_fallback").length, 0);
+});
+
+test("executeSearchSqlWithPrimaryFallback sends a conflict to the primary without a retry when replay does not catch up", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  const waited: unknown[] = [];
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === replica) throw recoveryConflict();
+    return { rows: [{ id: "m1" }] };
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  const waiter: SearchReplicaReplayWaiter = async (pool, options) => {
+    waited.push(pool);
+    return replayStillBehind(pool, options);
+  };
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, waiter);
+
+  assert.deepEqual(result.rows, [{ id: "m1" }]);
+  assert.deepEqual(calls, [replica, primary]);
+  assert.deepEqual(waited, [replica]);
+  assert.equal(sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_retry").length, 0);
+  const fallbacks = sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_fallback");
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0]!.attrs?.reason, "recovery_conflict");
+  assert.equal(fallbacks[0]!.attrs?.wait_ms, 2000);
+  assert.equal(fallbacks[0]!.attrs?.replay_caught_up, false);
+  assert.equal(fallbacks[0]!.attrs?.replica_retried, false);
+});
+
+test("executeSearchSqlWithPrimaryFallback retries at most once on the replica, however many conflicts", async () => {
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  let waits = 0;
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  const waiter: SearchReplicaReplayWaiter = async (pool, options) => {
+    waits += 1;
+    return replayCaughtUp(pool, options);
+  };
+
+  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, waiter), { code: "40001" });
+  // The primary's own error is not retried either.
+  assert.deepEqual(calls, [replica, replica, primary]);
+  assert.equal(waits, 1);
+});
+
+test("executeSearchSqlWithPrimaryFallback does not retry or fall back when the caller aborts during the replay wait", async () => {
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const abort = new AbortController();
+  const calls: unknown[] = [];
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  const waiter: SearchReplicaReplayWaiter = async () => {
+    abort.abort();
+    return { caughtUp: false, waitMs: 10, lagBytes: null };
+  };
+
+  await assert.rejects(
+    executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { signal: abort.signal }, execute, waiter),
+    { name: "SearchQueryAbortedError" },
+  );
+  assert.deepEqual(calls, [replica]);
+});
+
+/** A replica connection whose n-th LSN check reports `behindByPoll[n]` bytes not yet replayed (the last value repeats). */
+function replayClient(behindByPoll: Array<number | null>, target: string | null = "0/16B3748") {
+  const queries: Array<{ text: string; values?: unknown[] }> = [];
+  let releases = 0;
+  const client = {
+    async query(text: string, values?: unknown[]) {
+      queries.push({ text, values });
+      const behind = behindByPoll[Math.min(queries.length - 1, behindByPoll.length - 1)];
+      return { rows: [queries.length === 1 ? { target, behind } : { behind }] };
+    },
+    release() { releases += 1; },
+  };
+  const pool = { connect: async () => client } as unknown as pg.Pool;
+  return { pool, queries, releases: () => releases };
+}
+
+test("waitForSearchReplicaReplay polls the same connection until replay reaches the WAL received at the conflict", async () => {
+  const replica = replayClient([4096, 2048, 0]);
+
+  const wait = await waitForSearchReplicaReplay(replica.pool, { pollMs: 5, maxWaitMs: 1_000 });
+
+  assert.equal(wait.caughtUp, true);
+  assert.equal(wait.lagBytes, 4096);
+  assert.equal(replica.queries.length, 3);
+  assert.match(replica.queries[0]!.text, /pg_last_wal_receive_lsn\(\)/);
+  // Later polls compare replay with the LSN received at the first look, not a moving target.
+  assert.deepEqual(replica.queries[1]!.values, ["0/16B3748"]);
+  assert.deepEqual(replica.queries[2]!.values, ["0/16B3748"]);
+  assert.equal(replica.releases(), 1);
+});
+
+test("waitForSearchReplicaReplay gives up after its budget when replay stays behind", async () => {
+  const replica = replayClient([4096]);
+
+  const started = Date.now();
+  const wait = await waitForSearchReplicaReplay(replica.pool, { pollMs: 10, maxWaitMs: 60 });
+
+  assert.equal(wait.caughtUp, false);
+  assert.ok(Date.now() - started < 1_000);
+  assert.ok(wait.waitMs >= 40, `waited ${wait.waitMs} ms`);
+  assert.ok(replica.queries.length >= 3 && replica.queries.length <= 8, `${replica.queries.length} polls`);
+  assert.equal(replica.releases(), 1);
+});
+
+test("waitForSearchReplicaReplay counts an unknown LSN or a failed check as not caught up", async () => {
+  const unknown = await waitForSearchReplicaReplay(replayClient([null], null).pool, { pollMs: 5, maxWaitMs: 100 });
+  assert.deepEqual({ caughtUp: unknown.caughtUp, lagBytes: unknown.lagBytes }, { caughtUp: false, lagBytes: null });
+
+  const failing = { connect: async () => { throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }); } } as unknown as pg.Pool;
+  const failed = await waitForSearchReplicaReplay(failing, { pollMs: 5, maxWaitMs: 100 });
+  assert.equal(failed.caughtUp, false);
+});
+
+test("waitForSearchReplicaReplay stops waiting when the caller aborts", async () => {
+  const replica = replayClient([4096]);
+  const abort = new AbortController();
+  setTimeout(() => abort.abort(), 20);
+
+  const started = Date.now();
+  const wait = await waitForSearchReplicaReplay(replica.pool, { signal: abort.signal, pollMs: 10, maxWaitMs: 5_000 });
+
+  assert.equal(wait.caughtUp, false);
+  assert.ok(Date.now() - started < 1_000);
+  assert.equal(replica.releases(), 1);
+});
+
+test("executeSearchSqlWithPrimaryFallback moves to the primary only after a second recovery conflict", async () => {
   const sink = new MemoryTraceSink();
   setDefaultTraceTracer(new BasicTracer({ sink }));
   const replica = { name: "replica" } as unknown as pg.Pool;
@@ -1168,18 +1430,89 @@ test("executeSearchSqlWithPrimaryFallback runs a failed replica query once on th
   const calls: unknown[] = [];
   const execute = (async (pool: pg.Pool) => {
     calls.push(pool);
-    if (pool === replica) throw Object.assign(new Error("canceling statement due to conflict with recovery"), { code: "40001" });
+    if (pool === replica) throw recoveryConflict();
     return { rows: [{ id: "m1" }] };
   }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
 
-  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute);
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp);
+
+  assert.deepEqual(result.rows, [{ id: "m1" }]);
+  assert.deepEqual(calls, [replica, replica, primary]);
+  const names = sink.getAllLogEvents()
+    .map((event) => event.name)
+    .filter((name) => name === "server.db.search_replica_retry" || name === "server.db.search_replica_fallback");
+  assert.deepEqual(names, ["server.db.search_replica_retry", "server.db.search_replica_fallback"]);
+});
+
+test("executeSearchSqlWithPrimaryFallback takes a retry's connection failure to the primary", async () => {
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  let replicaCalls = 0;
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === primary) return { rows: [{ id: "m1" }] };
+    throw ++replicaCalls === 1 ? recoveryConflict() : Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp);
+
+  assert.deepEqual(result.rows, [{ id: "m1" }]);
+  assert.deepEqual(calls, [replica, replica, primary]);
+});
+
+test("executeSearchSqlWithPrimaryFallback does not retry a conflict once the caller has aborted", async () => {
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const abort = new AbortController();
+  const calls: unknown[] = [];
+  const conflict = recoveryConflict();
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    abort.abort();
+    throw conflict;
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { signal: abort.signal }, execute, replayCaughtUp), conflict);
+  assert.deepEqual(calls, [replica]);
+});
+
+test("executeSearchSqlWithPrimaryFallback sends a replica connection failure straight to the primary", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === replica) throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+    return { rows: [{ id: "m1" }] };
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp);
 
   assert.deepEqual(result.rows, [{ id: "m1" }]);
   assert.deepEqual(calls, [replica, primary]);
   const events = sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_fallback");
   assert.equal(events.length, 1);
-  assert.equal(events[0]!.attrs?.reason, "recovery_conflict");
-  assert.equal(events[0]!.attrs?.error_code, "40001");
+  assert.equal(events[0]!.attrs?.reason, "connection");
+  assert.equal(sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_retry").length, 0);
+});
+
+test("executeSearchSqlWithPrimaryFallback does not take a replica retry's other errors to the primary", async () => {
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+  let replicaCalls = 0;
+  let primaryCalls = 0;
+  const execute = (async (pool: pg.Pool) => {
+    if (pool === primary) { primaryCalls += 1; return { rows: [] }; }
+    throw ++replicaCalls === 1 ? recoveryConflict() : timeout;
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp), timeout);
+  assert.equal(replicaCalls, 2);
+  assert.equal(primaryCalls, 0);
 });
 
 test("executeSearchSqlWithPrimaryFallback does not retry statement timeouts or aborted searches", async () => {
@@ -1192,14 +1525,176 @@ test("executeSearchSqlWithPrimaryFallback does not retry statement timeouts or a
   }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
 
   const timeout = Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
-  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, failWith(timeout)), timeout);
+  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, failWith(timeout), replayCaughtUp), timeout);
 
   const abort = new AbortController();
   abort.abort();
   const reset = Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
   await assert.rejects(
-    executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { signal: abort.signal }, failWith(reset)),
+    executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { signal: abort.signal }, failWith(reset), replayCaughtUp),
     reset,
   );
   assert.equal(primaryCalls, 0);
 });
+
+/** A fake clock for the search deadline: each executor call or replay wait advances it. */
+function deadlineClock(start = 1_000_000) {
+  let now = start;
+  Date.now = () => now;
+  return { advance: (ms: number) => { now += ms; }, now: () => now };
+}
+
+test("executeSearchSqlWithPrimaryFallback shares one deadline across the first try, replay wait, retry and fallback", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const clock = deadlineClock();
+  const deadlineAt = clock.now() + SEARCH_DEADLINE_MS;
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const seen: Array<{ pool: unknown; remainingMs: number }> = [];
+  const execute = (async (pool: pg.Pool, _statement: unknown, options: { deadlineAt?: number }) => {
+    seen.push({ pool, remainingMs: options.deadlineAt! - clock.now() });
+    if (pool === primary) return { rows: [{ id: "m1" }] };
+    clock.advance(6_000);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  const waiter: SearchReplicaReplayWaiter = async () => {
+    clock.advance(2_000);
+    return { caughtUp: true, waitMs: 2_000, lagBytes: 4096 };
+  };
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { deadlineAt }, execute, waiter);
+
+  assert.deepEqual(result.rows, [{ id: "m1" }]);
+  // Every step gets what is left, not a fresh budget: 28 s, then 28 - 6 - 2, then 20 - 6.
+  assert.deepEqual(seen, [
+    { pool: replica, remainingMs: 28_000 },
+    { pool: replica, remainingMs: 20_000 },
+    { pool: primary, remainingMs: 14_000 },
+  ]);
+  const retry = sink.getAllLogEvents().find((event) => event.name === "server.db.search_replica_retry");
+  assert.equal(retry?.attrs?.remaining_ms, 20_000);
+  const fallback = sink.getAllLogEvents().find((event) => event.name === "server.db.search_replica_fallback");
+  assert.equal(fallback?.attrs?.remaining_ms, 14_000);
+  assert.equal(fallback?.attrs?.fallback_skipped_reason, undefined);
+});
+
+test("executeSearchSqlWithPrimaryFallback takes the replay wait out of the deadline and never waits past it", async () => {
+  const clock = deadlineClock();
+  const deadlineAt = clock.now() + SEARCH_DEADLINE_MS;
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const waits: Array<number | undefined> = [];
+  const execute = (async (pool: pg.Pool) => {
+    if (pool === primary) return { rows: [] };
+    clock.advance(SEARCH_DEADLINE_MS - 1_500);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  const waiter: SearchReplicaReplayWaiter = async (_pool, options) => {
+    waits.push(options.maxWaitMs);
+    return { caughtUp: false, waitMs: 0, lagBytes: null };
+  };
+  await assert.rejects(executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { deadlineAt }, execute, waiter));
+  // 1.5 s left: the wait is cut to it instead of the usual 2 s.
+  assert.deepEqual(waits, [1_500]);
+
+  // Plenty left: the replay wait keeps its own 2 s budget.
+  waits.length = 0;
+  const roomy = (async (pool: pg.Pool) => {
+    if (pool === primary) return { rows: [] };
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+  await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { deadlineAt: clock.now() + SEARCH_DEADLINE_MS }, roomy, waiter);
+  assert.deepEqual(waits, [undefined]);
+  assert.ok(SEARCH_REPLICA_REPLAY_WAIT_MS < SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS);
+});
+
+test("executeSearchSqlWithPrimaryFallback fails a late recovery conflict as a 57014 timeout instead of falling back to the primary", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const clock = deadlineClock();
+  const deadlineAt = clock.now() + SEARCH_DEADLINE_MS;
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === primary) return { rows: [] };
+    // The production case: the replica ran ~23+ s before reporting the conflict.
+    clock.advance(SEARCH_DEADLINE_MS - SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS + 100);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  await assert.rejects(
+    executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { deadlineAt }, execute, replayStillBehind),
+    (error) => {
+      assert.equal((error as Error).name, "SearchStatementTimeoutError");
+      assert.equal((error as { code?: string }).code, "57014");
+      assert.equal(((error as Error).cause as { code?: string }).code, "40001");
+      return true;
+    },
+  );
+  assert.deepEqual(calls, [replica]);
+  const fallbacks = sink.getAllLogEvents().filter((event) => event.name === "server.db.search_replica_fallback");
+  assert.equal(fallbacks.length, 1);
+  assert.equal(fallbacks[0]!.attrs?.reason, "recovery_conflict");
+  assert.equal(fallbacks[0]!.attrs?.fallback_skipped_reason, "deadline");
+  assert.equal(fallbacks[0]!.attrs?.remaining_ms, SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS - 100);
+  assert.equal(fallbacks[0]!.attrs?.replica_retried, false);
+});
+
+test("executeSearchSqlWithPrimaryFallback still falls back on a conflict with enough of the deadline left", async () => {
+  const clock = deadlineClock();
+  const deadlineAt = clock.now() + SEARCH_DEADLINE_MS;
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  const calls: unknown[] = [];
+  const execute = (async (pool: pg.Pool) => {
+    calls.push(pool);
+    if (pool === primary) return { rows: [{ id: "m1" }] };
+    clock.advance(SEARCH_DEADLINE_MS - SEARCH_PRIMARY_FALLBACK_MIN_REMAINING_MS);
+    throw recoveryConflict();
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, { deadlineAt }, execute, replayStillBehind);
+  assert.deepEqual(result.rows, [{ id: "m1" }]);
+  assert.deepEqual(calls, [replica, primary]);
+});
+
+test("executeSearchSqlWithPrimaryFallback without a deadline behaves as before and records no remaining_ms", async () => {
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
+  const replica = { name: "replica" } as unknown as pg.Pool;
+  const primary = { name: "primary" } as unknown as pg.Pool;
+  let replicaCalls = 0;
+  const execute = (async (pool: pg.Pool) => {
+    if (pool === replica && ++replicaCalls === 1) throw recoveryConflict();
+    return { rows: [{ id: "from-replica" }] };
+  }) as Parameters<typeof executeSearchSqlWithPrimaryFallback>[4];
+
+  const result = await executeSearchSqlWithPrimaryFallback(replica, primary, sql`SELECT 1`, {}, execute, replayCaughtUp);
+  assert.deepEqual(result.rows, [{ id: "from-replica" }]);
+  const retry = sink.getAllLogEvents().find((event) => event.name === "server.db.search_replica_retry");
+  assert.equal(retry?.attrs?.remaining_ms, undefined);
+});
+
+test("open breaker bypasses primary checkout for requests and permits the recovery probe", async () => {
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "true");
+  const available = primaryAvailability.available;
+  const fake = new FakePool(new FakeClient());
+  const connect = vi.spyOn(fake, "connect");
+  const pool = fake as unknown as pg.Pool;
+  instrumentPool("primary", pool);
+  try {
+    primaryAvailability.available = false;
+    await withPrimaryRequestGuard(async () => {
+      await assert.rejects(pool.query("SELECT 1"), PrimaryUnavailableError);
+      await assert.rejects(pool.connect(), PrimaryUnavailableError);
+    });
+    assert.equal(connect.mock.calls.length, 0);
+    await pool.query("SELECT 1");
+    assert.equal(connect.mock.calls.length, 1);
+  } finally { primaryAvailability.available = available; }
+});
+
+afterEach(() => vi.unstubAllEnvs());

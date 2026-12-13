@@ -14,13 +14,6 @@
       "compose/shared/src/commonMain/kotlin/build/raft/app/RaftHomeComponents.kt (homeChannelRowMarks)"
     ]
   },
-  "knownGaps": [
-    {
-      "client": "app",
-      "reason": "The app parses hasNew but does not show it (inventory S2).",
-      "followUp": "#proj-mobile:#70 PR 8 (shared display reducer)"
-    }
-  ],
   "given": {
     "conversation": {
       "id": "channel-1",

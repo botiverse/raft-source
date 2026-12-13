@@ -343,12 +343,41 @@ test("RisingWave briefly unreachable (restart) serves the remembered body like a
       load: async () => { throw unreachable; },
     });
     assert.deepEqual(pick(during), { value: { n: 1 }, stale: true });
-    assert.equal(during.staleReason, "rw_overloaded");
+    assert.equal(during.staleReason, "rw_unreachable");
+    assert.ok(typeof during.staleAgeSeconds === "number");
+    const cached = await readWithStaleOnOverload({
+      surface: "channels_unread_summary", userId: "u1", scope: "s1",
+      load: async () => { throw unreachable; },
+    });
+    assert.equal(cached.staleReason, "rw_unreachable");
+    await assert.rejects(readWithStaleOnOverload({
+      surface: "channels_unread_summary", userId: "u1", scope: "s1", clientMaxAge: "0",
+      load: async () => { throw unreachable; },
+    }), (err: unknown) => err === unreachable);
     // With nothing remembered, the overload itself propagates (503 + Retry-After at the route).
     await assert.rejects(readWithStaleOnOverload({
       surface: "channels_unread_summary", userId: "u9", scope: "s1",
       load: async () => { throw unreachable; },
     }), (err: unknown) => err === unreachable);
+  } finally {
+    __setStaleReadStoreForTests(undefined);
+  }
+});
+
+test("only explicit unreachable reads may serve a ten-minute-old body", async () => {
+  const age = 600_000;
+  __setStaleReadStoreForTests(storeWith("rw-stale:v2:channels_unread:u1:s", { n: 1 }, age).store);
+  const read = (clientMaxAge?: string, reason: "rw_unreachable" | "pool_acquire_timeout" = "rw_unreachable") =>
+    readWithStaleOnOverload({
+      surface: "channels_unread", userId: "u1", scope: "s", clientMaxAge,
+      load: async () => { throw new RisingWaveOverloadedError(new Error("offline"), reason); },
+    });
+  try {
+    for (const limit of [undefined, "300", "0", "bogus"]) await assert.rejects(read(limit), RisingWaveOverloadedError);
+    const stale = await read("1800");
+    assert.equal(stale.staleReason, "rw_unreachable");
+    assert.ok(stale.staleAgeSeconds! >= age / 1000);
+    await assert.rejects(read("1800", "pool_acquire_timeout"), RisingWaveOverloadedError);
   } finally {
     __setStaleReadStoreForTests(undefined);
   }

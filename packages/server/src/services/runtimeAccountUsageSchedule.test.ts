@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY } from "@botiverse/raft-shared";
+import {
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
+} from "@botiverse/raft-shared";
 
 import {
   runtimeAccountUsageIntervalMs,
@@ -55,12 +58,18 @@ test("scheduled usage collection skips detected runtimes no agent on the Compute
   assert.deepEqual(
     runtimeAccountUsageProvidersForScheduledRefresh(["codex", "antigravity"], ["codex", "antigravity"], caps),
     ["codex"],
-    "Antigravity is excluded from periodic background polling while usage reads go through agy -p (#oar-raft:d4df26f6)",
+    "older Computers (1.25.19/1.48.0) without ANTIGRAVITY_AUTO stay manual-only for Antigravity",
+  );
+  const autoCaps = new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY, DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO]);
+  assert.deepEqual(
+    runtimeAccountUsageProvidersForScheduledRefresh(["codex", "antigravity"], ["codex", "antigravity"], autoCaps),
+    ["codex", "antigravity"],
+    "Antigravity participates in periodic background polling once the daemon advertises ANTIGRAVITY_AUTO (#oar-raft:#93)",
   );
   assert.deepEqual(
-    runtimeAccountUsageProvidersForScheduledRefresh(["antigravity"], ["antigravity"], caps),
-    [],
-    "Antigravity-only Computer runs no scheduled usage polling",
+    runtimeAccountUsageProvidersForScheduledRefresh(["antigravity"], ["antigravity"], autoCaps),
+    ["antigravity"],
+    "Antigravity-only Computer with ANTIGRAVITY_AUTO polls Antigravity when an agent uses it",
   );
 });
 

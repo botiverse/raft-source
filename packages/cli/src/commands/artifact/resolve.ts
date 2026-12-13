@@ -60,7 +60,7 @@ function resolutionCommand(reopen: boolean) {
       ].join("\n"),
       options: [
         artifactOption,
-        ...(reopen ? [] : [{ flags: "--note <text>", description: "A short note, posted first as your reply in the thread: what answered it, such as the version" }]),
+        ...(reopen ? [] : [{ flags: "--note <text>", mayHoldLines: true, description: "A short note, posted first as your reply in the thread: what answered it, such as the version" }]),
       ],
     },
     async (ctx, ...args: unknown[]) => {

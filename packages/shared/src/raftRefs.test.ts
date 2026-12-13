@@ -10,6 +10,7 @@ import {
   createRaftDmThreadRefRegex,
   createRaftUserRefRegex,
   extractRaftMentionHandles,
+  extractRaftMentionHandlePlaces,
   extractRaftRefTargets,
   formatRaftRefTarget,
   parseRaftRefTarget,
@@ -647,4 +648,27 @@ test("lounge refs are detected in text: task, thread and the lounge itself", () 
       { target: L("ops", 3), slice: L("ops", 3) },
     ],
   );
+});
+
+test("extractRaftMentionHandlePlaces reads what extractRaftMentionHandles reads, with where each @handle is written", () => {
+  for (const source of [
+    "hi @Bob and <@Alice> plus [@Carol](<@Dave>)",
+    "hi \\<@Nope> `@Code`\n```txt\n@Fence\n```\n<@Yes>",
+    "review@example.com; cc @Taylor",
+    "@Code Reviewer 请看，另请 @Code助手 和 草案@Code",
+    "Code>0 时问 @Taylor",
+    "$5 for @alice and $10",
+    "> quoted @Hidden\n\n@Shown twice @Shown",
+    "[early](<@Early>) then @Middle and [late](<@Late>) and @Tail",
+  ]) {
+    const places = extractRaftMentionHandlePlaces(source);
+    // The same handles in the same order (prose first, then links): a caller capping them keeps the same ones.
+    assert.deepEqual([...new Set(places.map((place) => place.handle))], extractRaftMentionHandles(source), source);
+    for (const place of places) {
+      const written = source.slice(place.start, place.end);
+      assert.ok(written === `@${place.handle}` || written.includes(`@${place.handle}`), `${source}: ${written}`);
+    }
+  }
+  assert.deepEqual(extractRaftMentionHandlePlaces("@Shown twice @Shown").map((place) => place.start), [0, 13]);
+  assert.deepEqual(extractRaftMentionHandlePlaces("草案@Code @Code助手").map((place) => [place.handle, place.start]), [["Code助手", 8]]);
 });

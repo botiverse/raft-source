@@ -23,10 +23,13 @@
  * on every replica, whichever one the delete or edit went to.
  */
 import {
+  countCodePoints,
   normalizeVoiceDictationContactHints,
   normalizeVoiceDictationDraftAfter,
   normalizeVoiceDictationDraftBefore,
+  sanitizeVoiceDictationPersonalTermForInjection,
   VOICE_DICTATION_CONTEXT_LIMITS,
+  VOICE_DICTATION_DICTIONARY_LIMITS,
   VOICE_DICTATION_FIXED_GLOSSARY,
   VOICE_DICTATION_HOTWORD_LIMITS,
   type ServerId,
@@ -81,6 +84,8 @@ export type BuildVoiceDictationHintsInput = {
   draftAfter?: string;
   /** Optional caller-supplied contact/channel vocabulary hints (per-request only, NEVER cached). */
   contactHints?: readonly string[];
+  /** Optional user personal dictionary terms ordered by `updated_at DESC` (per-request only, NEVER cached). */
+  personalTerms?: readonly string[];
 };
 
 export type BuiltVoiceDictationHints = {
@@ -90,12 +95,15 @@ export type BuiltVoiceDictationHints = {
 
 /**
  * Conversation-derived DB inputs cached per `(serverId, userId, channelId)`.
- * Caller-supplied `draftBefore`, `draftAfter`, and `contactHints` are excluded
- * by type and merged per request on every lookup so nothing from a user's
- * unsent draft or contact list ever enters `contextCache` and priority order
- * holds on cache hits.
+ * Caller-supplied `draftBefore`, `draftAfter`, `contactHints`, and user
+ * `personalTerms` are excluded by type and merged per request on every lookup
+ * so nothing from a user's unsent draft, contact list, or personal dictionary
+ * ever enters `contextCache` and priority order & deletions hold immediately.
  */
-type CachedConversationBaseInput = Omit<BuildVoiceDictationHintsInput, "draftBefore" | "draftAfter" | "contactHints">;
+type CachedConversationBaseInput = Omit<
+  BuildVoiceDictationHintsInput,
+  "draftBefore" | "draftAfter" | "contactHints" | "personalTerms"
+>;
 
 /** A message the cached `context.text` quotes, as it was read. */
 type QuotedMessageVersion = {
@@ -189,23 +197,17 @@ function cleanSingleLine(raw: string | null | undefined): string {
   return raw.replace(/\s+/g, " ").trim();
 }
 
-function truncateText(raw: string, maxLen: number): string {
-  if (raw.length <= maxLen) return raw;
-  let end = maxLen;
-  if (end > 0) {
-    const prev = raw.charCodeAt(end - 1);
-    const next = raw.charCodeAt(end);
-    if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
-      end -= 1;
-    }
-  }
-  return raw.slice(0, end).trimEnd();
+function truncateText(raw: string, maxCodePoints: number): string {
+  const cps = Array.from(raw);
+  if (cps.length <= maxCodePoints) return raw;
+  return cps.slice(0, maxCodePoints).join("").trimEnd();
 }
 
 /** True when a term is long enough to be a useful ASR hint (skip 1-char ASCII noise). */
-function isUsefulTerm(term: string, maxLen: number): boolean {
-  if (term.length === 0 || term.length > maxLen) return false;
-  if (term.length === 1 && /^[\x00-\x7f]$/.test(term)) return false;
+function isUsefulTerm(term: string, maxCodePoints: number): boolean {
+  const cpLen = countCodePoints(term);
+  if (cpLen === 0 || cpLen > maxCodePoints) return false;
+  if (cpLen === 1 && /^[\x00-\x7f]$/.test(term)) return false;
   return true;
 }
 
@@ -225,9 +227,27 @@ function extractTaskHotwords(title: string): string[] {
   return out;
 }
 
+function normalizePersonalTerms(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    const cleaned = sanitizeVoiceDictationPersonalTermForInjection(entry);
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(cleaned);
+  }
+  return out;
+}
+
 /**
  * Pure assembly of `permit.hot` and `start.context` under all holt-live limits.
  * Fixed glossary entries are always inserted first and never evicted.
+ * User personal dictionary entries are sanitized defense-in-depth and injected
+ * within their approved budget (`<= 40` hot `<= 20` cp weight 4 after active
+ * speakers/channel name weight 5; `<= 80` context.terms `<= 60` cp).
  */
 export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): BuiltVoiceDictationHints {
   const hot: Record<string, number> = {};
@@ -237,11 +257,17 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
   const tryAddHot = (raw: string | null | undefined, weight: number, fixed = false): boolean => {
     const cleaned = cleanSingleLine(raw);
     if (!isUsefulTerm(cleaned, VOICE_DICTATION_HOTWORD_LIMITS.maxLength)) return false;
+    if (countCodePoints(cleaned) > VOICE_DICTATION_HOTWORD_LIMITS.maxLength) return false;
     const key = cleaned.toLowerCase();
     if (hotSeen.has(key)) return false;
     if (!fixed && hotCount >= VOICE_DICTATION_HOTWORD_LIMITS.maxCount) return false;
 
-    hot[cleaned] = weight;
+    Object.defineProperty(hot, cleaned, {
+      value: weight,
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
     if (!fixed && Buffer.byteLength(JSON.stringify(hot), "utf8") > VOICE_DICTATION_HOTWORD_LIMITS.maxBytes) {
       delete hot[cleaned];
       return false;
@@ -254,6 +280,7 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
   const draftBefore = normalizeVoiceDictationDraftBefore(input.draftBefore);
   const draftAfter = normalizeVoiceDictationDraftAfter(input.draftAfter);
   const contactHints = normalizeVoiceDictationContactHints(input.contactHints);
+  const personalTerms = normalizePersonalTerms(input.personalTerms);
 
   // 1. Fixed Raft glossary (never trimmed).
   for (const term of VOICE_DICTATION_FIXED_GLOSSARY) {
@@ -262,23 +289,47 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
 
   const terms: string[] = [];
   const termSeen = new Set<string>();
-  const pushTerm = (raw: string | null | undefined) => {
-    if (terms.length >= VOICE_DICTATION_CONTEXT_LIMITS.maxTerms) return;
+  const pushTerm = (raw: string | null | undefined): boolean => {
+    if (terms.length >= VOICE_DICTATION_CONTEXT_LIMITS.maxTerms) return false;
     const cleaned = truncateText(cleanSingleLine(raw), VOICE_DICTATION_CONTEXT_LIMITS.maxTermLength);
-    if (!isUsefulTerm(cleaned, VOICE_DICTATION_CONTEXT_LIMITS.maxTermLength)) return;
+    if (!isUsefulTerm(cleaned, VOICE_DICTATION_CONTEXT_LIMITS.maxTermLength)) return false;
+    if (countCodePoints(cleaned) > VOICE_DICTATION_CONTEXT_LIMITS.maxTermLength) return false;
     const key = cleaned.toLowerCase();
-    if (termSeen.has(key)) return;
+    if (termSeen.has(key)) return false;
     termSeen.add(key);
     terms.push(cleaned);
+    return true;
+  };
+
+  const addPersonalHotwords = () => {
+    let added = 0;
+    for (const term of personalTerms) {
+      if (added >= VOICE_DICTATION_DICTIONARY_LIMITS.maxInjectedHot) break;
+      if (countCodePoints(term) > VOICE_DICTATION_DICTIONARY_LIMITS.hotwordMaxCodePoints) continue;
+      if (tryAddHot(term, 4)) added += 1;
+    }
+  };
+
+  const addPersonalContextTerms = () => {
+    let added = 0;
+    for (const term of personalTerms) {
+      if (added >= VOICE_DICTATION_DICTIONARY_LIMITS.maxInjectedTerms) break;
+      if (countCodePoints(term) > VOICE_DICTATION_DICTIONARY_LIMITS.maxTermCodePoints) continue;
+      if (pushTerm(term)) added += 1;
+    }
   };
 
   if (!input.hasConversation) {
+    addPersonalHotwords();
     if (contactHints) {
       for (const hint of contactHints) {
         tryAddHot(hint, 4);
       }
+    }
+    if (personalTerms.length > 0 || contactHints) {
       for (const fixed of VOICE_DICTATION_FIXED_GLOSSARY) pushTerm(fixed);
-      for (const hint of contactHints) pushTerm(hint);
+      addPersonalContextTerms();
+      for (const hint of contactHints ?? []) pushTerm(hint);
     }
     const globalContext: VoiceDictationContext = {
       ...(terms.length > 0 ? { terms } : {}),
@@ -292,7 +343,7 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
     };
   }
 
-  // 2. Dynamic conversation terms ranked by priority (most frequent recent speakers first).
+  // 2. Active conversation speakers & channel name (weight 5, highest priority).
   const speakerFreq = new Map<string, { label: string; count: number }>();
   const countSpeaker = (msg: DictationContextMessage | null | undefined) => {
     const label = cleanSingleLine(msg?.speaker);
@@ -314,6 +365,12 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
   if (channelLabel && !input.isDm) {
     tryAddHot(channelLabel, 5);
   }
+
+  // 3. User personal dictionary (up to 40 <= 20 cp entries, weight 4, after
+  //    active speakers/channel name and alongside fixed glossary; ahead of
+  //    server/tasks/contactHints/roster).
+  addPersonalHotwords();
+
   if (input.serverName) {
     tryAddHot(input.serverName, 4);
   }
@@ -331,12 +388,12 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
     }
   }
 
-  // 3. Caller-supplied local contact hints (vocabulary only; ahead of remaining channel members).
+  // 4. Caller-supplied local contact hints (vocabulary only; ahead of remaining channel members).
   for (const hint of contactHints ?? []) {
     tryAddHot(hint, 4);
   }
 
-  // 4. Remaining channel members.
+  // 5. Remaining channel members.
   for (const member of input.members ?? []) {
     tryAddHot(member.displayName, 4);
     tryAddHot(member.name, 4);
@@ -397,11 +454,13 @@ export function buildVoiceDictationHints(input: BuildVoiceDictationHintsInput): 
   const text = keptLines.length > 0 ? keptLines.join("\n") : undefined;
 
   // `context.terms` allows up to 150 entries, each <= 60 chars.
-  // Priority: 1) fixed glossary, 2) recent speakers / channel / server / tasks,
-  // 3) caller contactHints, 4) remaining channel members.
+  // Priority: 1) fixed glossary, 2) recent speakers & channel name,
+  // 3) personal dictionary (up to 80 <= 60 cp entries),
+  // 4) server / tasks, 5) caller contactHints, 6) remaining channel members.
   for (const fixed of VOICE_DICTATION_FIXED_GLOSSARY) pushTerm(fixed);
   for (const s of rankedSpeakers) pushTerm(s.label);
   if (channelLabel && !input.isDm) pushTerm(channelLabel);
+  addPersonalContextTerms();
   pushTerm(input.serverName);
   pushTerm(input.currentTaskTitle);
   for (const title of input.unfinishedTaskTitles ?? []) pushTerm(title);
@@ -445,29 +504,39 @@ export async function loadVoiceDictationHints(input: {
   draftBefore?: string;
   draftAfter?: string;
   contactHints?: readonly string[];
+  personalTerms?: readonly string[] | Promise<readonly string[]>;
   plan: Parameters<typeof getHistoryCutoff>[0] | Promise<Parameters<typeof getHistoryCutoff>[0]>;
   nowMs?: number;
 }): Promise<LoadedVoiceDictationHints> {
   const callerDraftBefore = normalizeVoiceDictationDraftBefore(input.draftBefore);
   const callerDraftAfter = normalizeVoiceDictationDraftAfter(input.draftAfter);
   const callerContactHints = normalizeVoiceDictationContactHints(input.contactHints);
-  const callerHints: Pick<BuildVoiceDictationHintsInput, "draftBefore" | "draftAfter" | "contactHints"> = {
-    ...(callerDraftBefore ? { draftBefore: callerDraftBefore } : {}),
-    ...(callerDraftAfter ? { draftAfter: callerDraftAfter } : {}),
-    ...(callerContactHints ? { contactHints: callerContactHints } : {}),
+  const personalTermsPromise = input.personalTerms !== undefined
+    ? Promise.resolve(input.personalTerms)
+    : Promise.resolve<readonly string[]>([]);
+  const buildCallerHints = async (): Promise<
+    Pick<BuildVoiceDictationHintsInput, "draftBefore" | "draftAfter" | "contactHints" | "personalTerms">
+  > => {
+    const resolvedPersonalTerms = await personalTermsPromise;
+    return {
+      ...(callerDraftBefore ? { draftBefore: callerDraftBefore } : {}),
+      ...(callerDraftAfter ? { draftAfter: callerDraftAfter } : {}),
+      ...(callerContactHints ? { contactHints: callerContactHints } : {}),
+      ...(resolvedPersonalTerms.length > 0 ? { personalTerms: resolvedPersonalTerms } : {}),
+    };
   };
 
   if (!input.channelId) {
-    return { ...buildVoiceDictationHints({ hasConversation: false, ...callerHints }), scope: "global" };
+    return { ...buildVoiceDictationHints({ hasConversation: false, ...(await buildCallerHints()) }), scope: "global" };
   }
 
   const channel = await getChannel(input.channelId);
   if (!channel || channel.serverId !== input.serverId) {
-    return { ...buildVoiceDictationHints({ hasConversation: false, ...callerHints }), scope: "denied" };
+    return { ...buildVoiceDictationHints({ hasConversation: false, ...(await buildCallerHints()) }), scope: "denied" };
   }
   const allowed = await canUserAccessChannel(input.channelId, input.userId, input.serverId);
   if (!allowed) {
-    return { ...buildVoiceDictationHints({ hasConversation: false, ...callerHints }), scope: "denied" };
+    return { ...buildVoiceDictationHints({ hasConversation: false, ...(await buildCallerHints()) }), scope: "denied" };
   }
 
   const nowMs = input.nowMs ?? Date.now();
@@ -476,7 +545,7 @@ export async function loadVoiceDictationHints(input: {
   if (cached) {
     if (await cachedMessagesStillReadable(cached.quoted, input)) {
       return {
-        ...buildVoiceDictationHints({ ...cached.baseInput, ...callerHints }),
+        ...buildVoiceDictationHints({ ...cached.baseInput, ...(await buildCallerHints()) }),
         scope: "conversation",
         cached: true,
       };
@@ -632,6 +701,6 @@ export async function loadVoiceDictationHints(input: {
   };
 
   setCachedBaseInput(cacheKey, baseInput, { messages: quoted, otherChannelId }, nowMs);
-  const built = buildVoiceDictationHints({ ...baseInput, ...callerHints });
+  const built = buildVoiceDictationHints({ ...baseInput, ...(await buildCallerHints()) });
   return { ...built, scope: "conversation" };
 }

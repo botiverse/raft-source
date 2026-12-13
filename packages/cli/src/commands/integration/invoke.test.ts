@@ -22,6 +22,7 @@ import { answeredServiceId, CleanupOutcome, integrationInvokeCommand, invokeAppA
 import { IntegrationV1Error } from "./invokeV1";
 import type { AgentManifestV0 } from "./manifest";
 import { validateAgentManifestV1, type AgentManifestV1 } from "./manifestV1";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
 
 const agentContext: AgentContext = {
   agentId: "agent-123",
@@ -668,6 +669,11 @@ async function withFeedbackAdminFileFetch<T>(
   }
 }
 
+// No real DNS for App hosts: each answers one public address (example.com's), which the
+// manifest's address rule accepts; the faked fetch never connects to it.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
+
 test("integration invoke sends feedback-admin id in URL and param content in POST JSON body", async () => {
   const { io, stdout } = memoryIo();
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -1077,6 +1083,94 @@ test("integration invoke preserves typed v0 arrays and objects from --data-json"
     assert.equal(calls.at(-1)?.url, "https://pr-diff-viewer.botiverse.workers.dev/api/render-patch");
     assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)), expectedActionBody);
   }, { manifest: typedManifest, expectedActionBody });
+});
+
+test("integration invoke sends a required v0 JSON null from --data-json as null", async () => {
+  const typedManifest = manifest();
+  typedManifest.actions = [{
+    name: "render-patch",
+    endpoint: { method: "POST", path: "/api/render-patch" },
+    parameters: {
+      expectedUpdatedAt: { type: "string", required: true },
+      patchText: { type: "string", required: true },
+    },
+  }];
+  const expectedActionBody = { expectedUpdatedAt: null, patchText: "diff" };
+  const { io } = memoryIo();
+
+  await withMockFetch(async (calls) => {
+    await parseCommand([
+      "integration",
+      "invoke",
+      "--service",
+      "pr-diff-viewer-3c05bd",
+      "--action",
+      "render-patch",
+      "--data-json",
+      JSON.stringify(expectedActionBody),
+    ], { io });
+
+    assert.equal(calls.at(-1)?.url, "https://pr-diff-viewer.botiverse.workers.dev/api/render-patch");
+    assert.deepEqual(JSON.parse(String(calls.at(-1)?.init?.body)), expectedActionBody);
+  }, { manifest: typedManifest, expectedActionBody });
+});
+
+test("integration invoke refuses a required v0 null on a GET before login, since a query cannot carry it", async () => {
+  const { io } = memoryIo();
+  const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+
+  await withFeedbackAdminFileFetch(async () => assert.rejects(
+    async () => {
+      await integrationInvokeCommand.handler(
+        commandContext({ io, requests, service: feedbackAdminService() }),
+        undefined,
+        undefined,
+        {
+          service: "slock-feedback-admin-58bdf6",
+          action: "download_feedback_transcript",
+          dataJson: JSON.stringify({ id: null }),
+        },
+      );
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.code, "INVALID_ARG");
+      assert.match(err.message, /required parameter id is null, but download_feedback_transcript is a GET/);
+      return true;
+    },
+  ));
+  assert.deepEqual(requests, [
+    { method: "GET", path: "/internal/agent-api/integrations", body: undefined },
+  ]);
+});
+
+test("integration invoke refuses a required v0 null path parameter before login", async () => {
+  const { io } = memoryIo();
+  const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+
+  await withFeedbackAdminFetch(async () => assert.rejects(
+    async () => {
+      await integrationInvokeCommand.handler(
+        commandContext({ io, requests, service: feedbackAdminService() }),
+        undefined,
+        undefined,
+        {
+          service: "slock-feedback-admin-58bdf6",
+          action: "add_feedback_note",
+          dataJson: JSON.stringify({ id: null, content: "x" }),
+        },
+      );
+    },
+    (err: unknown) => {
+      assert.ok(err instanceof CliError);
+      assert.equal(err.code, "INVALID_ARG");
+      assert.match(err.message, /required parameter id is null, but it is a path segment/);
+      return true;
+    },
+  ), { manifest: feedbackAdminManifest("/api/feedback/{id}/notes") });
+  assert.deepEqual(requests, [
+    { method: "GET", path: "/internal/agent-api/integrations", body: undefined },
+  ]);
 });
 
 test("integration invoke file response rejects non-POSIX platform for default temp", async () => {

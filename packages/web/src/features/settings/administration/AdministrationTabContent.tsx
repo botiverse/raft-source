@@ -8,6 +8,7 @@ import { OnboardingAgentSection } from "./OnboardingAgentSection";
 import { ServerTranslationSection } from "./ServerTranslationSection";
 import { MemberPermissionsSection } from "./MemberPermissionsSection";
 import { ContextViewGrantsSection } from "./ContextViewGrantsSection";
+import { AgentStateReadsSection } from "./AgentStateReadsSection";
 import { ServerSsoSection } from "../sso/ServerSsoSection";
 import { WorkspaceProductAnalyticsSection } from "../../../components/settings/UsageDataSettings";
 import { ServerDataPrivacySection } from "./ServerDataPrivacySection";
@@ -30,6 +31,7 @@ export function AdministrationTabContent() {
         : capabilities.editServerSettings && <WorkspaceProductAnalyticsSection />}
       <MemberPermissionsSection />
       <ContextViewGrantsSection />
+      <AgentStateReadsSection />
     </>
   );
 }

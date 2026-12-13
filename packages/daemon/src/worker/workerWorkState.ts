@@ -27,6 +27,7 @@ import { execFile } from "node:child_process";
 import { lstatSync, readdirSync, realpathSync, type Stats } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { defaultProcessTreeOps } from "../drivers/processTree";
 import { workerRepoHoldsWork, type WorkerRepoState, type WorkerWorkState } from "@botiverse/raft-shared";
 
 export type { WorkerRepoState, WorkerWorkState };
@@ -115,12 +116,28 @@ export const runGit: RunGit = (args, cwd, timeoutMs, options) => new Promise((re
   Object.assign(env, { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "none" });
   // The user's and the system's config hold commands too (an LFS filter, a pager): only the repo's own is read.
   if (!options?.userConfig) Object.assign(env, { GIT_CONFIG_GLOBAL: os.devNull, GIT_CONFIG_NOSYSTEM: "1" });
-  execFile("git", safeGitArgs(args), { cwd, env, timeout: Math.max(1, timeoutMs), killSignal: "SIGKILL", maxBuffer: GIT_OUTPUT_MAX_BYTES, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+  // POSIX: git leads its own process group, so a timeout ends what it started too (a helper, a filter);
+  // Windows: `taskkill /T` walks its tree (killing git.exe alone leaves its children running).
+  const posix = process.platform !== "win32";
+  let timedOut = false;
+  // `detached` is spawn's (execFile passes its options on); its typings leave it out, so it comes in a spread.
+  const spawnOnly: object = { detached: posix };
+  const child = execFile("git", safeGitArgs(args), { ...spawnOnly, cwd, env, maxBuffer: GIT_OUTPUT_MAX_BYTES, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+    clearTimeout(timer);
     if (!error) return resolve({ stdout, timedOut: false });
-    const timedOut = (error as NodeJS.ErrnoException & { killed?: boolean }).killed === true;
     const code = (error as NodeJS.ErrnoException).code;
-    resolve({ stdout: null, timedOut, ...(typeof code === "number" ? { exitCode: code } : {}) });
+    resolve({ stdout: null, timedOut, ...(typeof code === "number" && !timedOut ? { exitCode: code } : {}) });
   });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      if (typeof child.pid === "number") defaultProcessTreeOps.forceKill(child.pid, { descendants: [], rootLeadsGroup: posix });
+    } catch {
+      // Already gone.
+    }
+    child.kill("SIGKILL");
+  }, Math.max(1, timeoutMs));
+  timer.unref?.();
 });
 
 /** A directory candidate the Worker named, with where it was (its shell's directory after this input). */
@@ -432,7 +449,7 @@ export function hasRepoUnder(root: string): boolean {
 }
 
 /** The repos under `root`, itself and two levels down: a `.git` directory or file (a worktree), never through a link, never into a repo. */
-function scanRepos(root: string): string[] {
+export function scanRepos(root: string): string[] {
   const found: string[] = [];
   let looked = 0;
   const walk = (dir: string, depth: number) => {
@@ -471,7 +488,7 @@ function isDirectory(dir: string): boolean {
   return lstatOrNull(dir)?.isDirectory() === true;
 }
 
-function realOrNull(dir: string): string | null {
+export function realOrNull(dir: string): string | null {
   try {
     return realpathSync(dir);
   } catch {

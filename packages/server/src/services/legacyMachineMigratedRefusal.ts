@@ -27,6 +27,7 @@ import { and, count, desc, eq, isNull } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agents, computers, integrationAuditEvents, servers, users } from "../db/schema";
 import type { ComputerKeyRevoker, MemberDepartureReason } from "./computerKeyRevocation";
+import { oneLineValue } from "../lib/refusal";
 import { sanitizeClientName } from "./deviceAuthService";
 
 export type LegacyMachineMigratedReason = "computer_revoked" | "attached_by_other";
@@ -132,7 +133,11 @@ async function personName(userId: string | null): Promise<string | null> {
 const ATTACH_WARNING = "Don't run attach: it creates a new machine, and the agents on this one don't follow.";
 
 /** The 409's `error` sentence: never "use attach" (it would leave the machine's agents behind). */
-export function legacyMachineMigratedMessage(refusal: LegacyMachineMigratedRefusal): string {
+export function legacyMachineMigratedMessage(stored: LegacyMachineMigratedRefusal): string {
+  // The names are cleaned where they are loaded (sanitizeClientName); folded here too, so no caller's name can break the sentence.
+  const refusal = stored.detail
+    ? { ...stored, detail: { ...stored.detail, serverName: oneLineValue(stored.detail.serverName), computerName: oneLineValue(stored.detail.computerName), attachedByName: stored.detail.attachedByName === null ? null : oneLineValue(stored.detail.attachedByName) } } as LegacyMachineMigratedRefusal
+    : stored;
   if (refusal.reason === null) {
     return `This machine has already been moved to a Computer, so its old key is no longer accepted. ${ATTACH_WARNING}`;
   }

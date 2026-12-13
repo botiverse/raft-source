@@ -20,7 +20,6 @@ import {
   type AgentApiInboxItemRow,
 } from "./agentApiContract";
 import { AGENT_API_ROUTE_META, getAgentApiRetryPolicy } from "./agentApiRouteMeta";
-import { assistantDelegationCategory } from "./assistantDelegationPolicy";
 import { AGENT_API_ROUTE_MANIFEST } from "./generated/agentApiRoutes";
 
 const REMINDER_ID = "76d9397d-1111-4222-8333-444444444444";
@@ -253,11 +252,6 @@ describe("RFC 081 inbox routes", () => {
     expect(AGENT_API_ROUTE_META.inboxRead).toEqual({ sideEffect: "destructive_read", idempotency: "none", destructive: true, audience: "both" });
     expect(AGENT_API_ROUTE_META.inboxDismiss).toMatchObject({ sideEffect: "write", destructive: true, audience: "both" });
     expect(getAgentApiRetryPolicy(AGENT_API_ROUTE_META.inboxRead)).toBe("single_attempt");
-  });
-
-  it("delegates neither to an assistant", () => {
-    expect(assistantDelegationCategory("inboxRead")).toBeNull();
-    expect(assistantDelegationCategory("inboxDismiss")).toBeNull();
   });
 
   it("declares rows as a POST that only reads: the named conversations by channel id and newest seq, at most the cap", () => {

@@ -4,9 +4,14 @@
 // window, which comes forward. Components that navigate with the router
 // (Links, useNavigate: the portal shares the main window's BrowserRouter)
 // already do; what reaches the child document's own click unhandled is an
-// anchor, routed here. Anything else (an outside link, a link within the
-// page) keeps its default, which the shell's rules for the child window
-// decide (the system browser).
+// anchor, routed here. A content link (`data-web-link`, webLinkRouting.ts) is
+// handed to the one link decision (openWebLink: openObject, pageLinkOpener),
+// which the main window's WebLinkRouter never hears from this document: it
+// sends a web page to the system browser from here, never asking
+// (#proj-workspace:#506). Anything else (an outside link the decision leaves,
+// a link within the page) keeps its default, which the shell's rules for the
+// child window decide (the system browser).
+import { WEB_LINK_ATTRIBUTE } from "../webPreview/webLinkRouting";
 
 import { isTextEditableElement } from "../../utils/keyboardShortcuts";
 import { isElementNode } from "../../utils/ownerDocument";
@@ -85,6 +90,11 @@ export interface ObjectWindowLinkRouting {
   raiseMain: () => void;
   /** The main window's address, for what counts as this app's page. */
   appHref: () => string;
+  /**
+   * A click or middle click on a content link (`data-web-link`) nothing handled: the one link decision's (openObject),
+   * which prevents the click's default where it took it. Absent: the link keeps its default.
+   */
+  openWebLink?: (anchor: HTMLAnchorElement, event: MouseEvent) => void;
 }
 
 /**
@@ -92,8 +102,8 @@ export interface ObjectWindowLinkRouting {
  * Link or a button there navigating the main router raises the main window:
  * ObjectWindowLocationRaise), and a click or middle click on a link to this
  * app's own page that nothing handled (bubble phase, after React's handlers
- * on the portal root) navigates the main window there and raises it. Returns
- * the stop.
+ * on the portal root) navigates the main window there and raises it; one on a
+ * content link goes to `openWebLink`. Returns the stop.
  */
 export function installObjectWindowLinkRouting(doc: Document, routing: ObjectWindowLinkRouting): () => void {
   const onPress = () => noteObjectWindowNavigationIntent();
@@ -109,7 +119,10 @@ export function installObjectWindowLinkRouting(doc: Document, routing: ObjectWin
     const anchor = anchorOf(event.target);
     if (!anchor || anchor.hasAttribute("download") || isInPageLink(anchor)) return;
     const path = ownAppPathOf(anchor.href, routing.appHref());
-    if (path === null) return;
+    if (path === null) {
+      if (anchor.hasAttribute(WEB_LINK_ATTRIBUTE)) routing.openWebLink?.(anchor, event);
+      return;
+    }
     event.preventDefault();
     const delegated = routing.navigate(path) === true;
     // Raised here, also for a link to where the main window already is; the press's intent is used up so the

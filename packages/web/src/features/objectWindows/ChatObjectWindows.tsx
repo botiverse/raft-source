@@ -31,6 +31,7 @@ import { useLoungeTitle } from "../../components/agent/agentLounge";
 import { showToast } from "../../components/toastBridge";
 import { ChatPanel } from "../channel/ChatPanel";
 import type { AgentConversationSide } from "../channel/AgentConversationHeading";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 /**
  * Tracks each open Chat object window's local side-thread state and last known
@@ -152,7 +153,7 @@ function ChatWindowView({ name, payload, server }: ObjectWindowRenderProps<unkno
     }
     return {
       kind: "channel",
-      conversationName: `#${channel.name}`,
+      conversationName: channelDisplayName(channel, { formatMessage }).label,
       channel: {
         id: channel.id,
         type: channel.type,
@@ -164,7 +165,7 @@ function ChatWindowView({ name, payload, server }: ObjectWindowRenderProps<unkno
       },
       serverPublicPageLive: currentServer?.publicPageLive === true,
     };
-  }, [agents, channel, currentServer?.publicPageLive, liveDmAvatarUrl, loungeTitle]);
+  }, [agents, channel, currentServer?.publicPageLive, formatMessage, liveDmAvatarUrl, loungeTitle]);
 
   const keyed: object = typeof payload === "object" && payload !== null ? payload : NO_PAYLOAD;
   useEffect(() => {

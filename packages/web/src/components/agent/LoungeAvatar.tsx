@@ -1,4 +1,4 @@
-import { Lock } from "lucide-react";
+import { PrivateIcon } from "@botiverse/ricons";
 import type { AgentConversationSide } from "../../features/channel/AgentConversationHeading";
 import { useAgentStore } from "../../store/agentStore";
 import AvatarSlot from "../ui/AvatarSlot";
@@ -96,7 +96,7 @@ export function AgentConversationAvatar({ agentId, side, context }: {
       agentAvatarUrl={avatarUrl}
       badge={(
         <span className="flex items-center justify-center" aria-hidden="true" data-testid="agent-conversation-avatar-mark" data-side={side}>
-          {side === "lounge" ? <AgentLoungeIcon strokeWidth={3} /> : <Lock strokeWidth={3} />}
+          {side === "lounge" ? <AgentLoungeIcon strokeWidth={3} /> : <PrivateIcon />}
         </span>
       )}
       badgeClassName={side === "lounge" ? LOUNGE_BADGE_CLASS : PRIVATE_BADGE_CLASS}

@@ -1,25 +1,29 @@
 /**
  * Server-authoritative session ownership & feedback proxy for composer voice
- * dictation and agent voice calls (#wg-call:#6).
+ * dictation (#wg-call:#6).
  *
  * Security & privacy boundaries (Tenny #wg-call:907b9061 msg=b7b29fa3):
  * 1. Session ownership is strictly verified by Raft server before forwarding:
- *    dictation binds `permit.jti` -> `{ userId, serverId, traceId, streamUrlSource }`
- *    when the permit is minted; voice calls verify DB ownership on
- *    `agent_voice_calls`. Clients cannot forge another user's session or trace ID.
+ *    single-use permits bind `permit.jti` -> `{ userId, serverId, traceId, streamUrlSource }`
+ *    at permit issuance, and internal reusable streams bind each utterance's
+ *    server-generated `ready.session_id` -> `{ userId, serverId, traceId, streamUrlSource }`
+ *    from the cryptographically verified reusable permit on `{ deck: "start" }`.
+ *    Clients cannot forge another user's session or trace ID.
  * 2. Transcript `sample` payloads are gated by server feature flag
  *    `voice_feedback_sample_v0` (default off) + `rating === "bad"` +
  *    `sample.consent === true`; non-internal servers strip `sample` on Raft
  *    server BEFORE forwarding to holt-live.
  * 3. Neither `note` nor `sample` text is ever written to Raft logs or traces
  *    (boolean `has_note` / `has_sample` flags only).
- * 4. Reuses existing separated credentials (`HOLT_LIVE_DICTATION_API_TOKEN`
- *    for dictation `voice:permit`, `HOLT_LIVE_API_TOKEN` for calls `voice:agents`).
+ * 4. External fallback sessions forward with `HOLT_LIVE_DICTATION_API_TOKEN`
+ *    (`voice:permit`); built-in dictation sessions (`streamUrlSource === "internal"`)
+ *    stay inside Raft and never forward to `holt-live`.
  */
 import {
   VOICE_DICTATION_FEATURE_FLAG_KEY,
   VOICE_FEEDBACK_BURST_LIMIT,
   VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+  VOICE_STREAM_URL_SOURCES,
   type ServerId,
   type VoiceDictationClientMetrics,
   type VoiceFeedbackRating,
@@ -35,12 +39,14 @@ import { evaluateFeatureFlag } from "./featureFlagService";
 import {
   HoltLiveError,
   type HoltLiveFeedbackClientMetrics,
+  type HoltLiveFeedbackKind,
   type HoltLiveFeedbackPayload,
+  type HoltLiveFeedbackTag,
 } from "./holtLiveClient";
 import type { HoltLiveDictationClient } from "./holtLiveDictationClient";
+import { normalizeViewerCountry } from "./voiceDictationAccelRouting";
 
 const DICTATION_SESSION_TTL_SECONDS = 2 * 60 * 60;
-const VOICE_CALL_TRACE_TTL_SECONDS = 24 * 60 * 60;
 const SESSION_FEEDBACK_CAP_TTL_SECONDS = 24 * 60 * 60;
 const MAX_FEEDBACK_UPDATES_PER_SESSION = 8;
 const MAX_MEMORY_ENTRIES = 1_000;
@@ -56,12 +62,13 @@ export type DictationSessionOwner = {
   serverId: string;
   traceId: string;
   streamUrlSource: VoiceStreamUrlSource;
+  /** Trusted viewer ISO-3166 alpha-2 country captured at permit issuance (#wg-live:#27). */
+  viewerCountry?: string;
 };
 
 type MemoryTimed<T> = { value: T; expiresAtMs: number };
 
 const memoryDictationSessions = new Map<string, MemoryTimed<DictationSessionOwner>>();
-const memoryCallTraces = new Map<string, MemoryTimed<string>>();
 const memoryFeedbackBurst = new Map<string, { count: number; resetAtMs: number }>();
 const memorySessionUpdates = new Map<string, { count: number; resetAtMs: number }>();
 
@@ -89,22 +96,28 @@ function getBoundedMemory<T>(map: Map<string, MemoryTimed<T>>, key: string): T |
   return entry.value;
 }
 
-/** Test seam: reset all in-memory voice feedback session/trace/rate-limit stores. */
+/** Test seam: reset all in-memory voice feedback session and rate-limit stores. */
 export function resetVoiceFeedbackStateForTests(): void {
   memoryDictationSessions.clear();
-  memoryCallTraces.clear();
   memoryFeedbackBurst.clear();
   memorySessionUpdates.clear();
 }
 
 export async function recordDictationSessionOwner(
   input: DictationSessionOwner & { sessionId: string },
-): Promise<void> {
+): Promise<boolean> {
   const { sessionId, userId, serverId, traceId, streamUrlSource } = input;
-  const payload: DictationSessionOwner = { userId, serverId, traceId, streamUrlSource };
+  const viewerCountry = normalizeViewerCountry(input.viewerCountry) ?? undefined;
+  const payload: DictationSessionOwner = {
+    userId,
+    serverId,
+    traceId,
+    streamUrlSource,
+    ...(viewerCountry ? { viewerCountry } : {}),
+  };
   if (!isRedisAvailable()) {
     setBoundedMemory(memoryDictationSessions, sessionId, payload, DICTATION_SESSION_TTL_SECONDS);
-    return;
+    return true;
   }
   try {
     await getRedis().set(
@@ -113,8 +126,10 @@ export async function recordDictationSessionOwner(
       "EX",
       DICTATION_SESSION_TTL_SECONDS,
     );
+    return true;
   } catch {
-    // Best-effort: permit issuance must not fail on telemetry ownership cache errors.
+    // Best-effort: permit issuance and live stream ready paths must not fail on telemetry ownership cache errors.
+    return false;
   }
 }
 
@@ -130,40 +145,19 @@ export async function loadDictationSessionOwner(sessionId: string): Promise<Dict
       typeof parsed.userId !== "string"
       || typeof parsed.serverId !== "string"
       || typeof parsed.traceId !== "string"
-      || (parsed.streamUrlSource !== "direct" && parsed.streamUrlSource !== "raft_edge")
+      || typeof parsed.streamUrlSource !== "string"
+      || !(VOICE_STREAM_URL_SOURCES as readonly string[]).includes(parsed.streamUrlSource)
     ) {
       return null;
     }
+    const viewerCountry = normalizeViewerCountry(parsed.viewerCountry) ?? undefined;
     return {
       userId: parsed.userId,
       serverId: parsed.serverId,
       traceId: parsed.traceId,
-      streamUrlSource: parsed.streamUrlSource,
+      streamUrlSource: parsed.streamUrlSource as VoiceStreamUrlSource,
+      ...(viewerCountry ? { viewerCountry } : {}),
     };
-  } catch {
-    return null;
-  }
-}
-
-export async function recordVoiceCallTraceId(callId: string, traceId: string): Promise<void> {
-  if (!isRedisAvailable()) {
-    setBoundedMemory(memoryCallTraces, callId, traceId, VOICE_CALL_TRACE_TTL_SECONDS);
-    return;
-  }
-  try {
-    await getRedis().set(`voice:call:trace:${callId}`, traceId, "EX", VOICE_CALL_TRACE_TTL_SECONDS);
-  } catch {
-    // Best-effort: call startup must not fail on trace cache errors.
-  }
-}
-
-export async function loadVoiceCallTraceId(callId: string): Promise<string | null> {
-  if (!isRedisAvailable()) {
-    return getBoundedMemory(memoryCallTraces, callId);
-  }
-  try {
-    const raw = await getRedis().get(`voice:call:trace:${callId}`);
-    return typeof raw === "string" && /^[0-9a-f]{32}$/i.test(raw) ? raw.toLowerCase() : null;
   } catch {
     return null;
   }
@@ -251,14 +245,48 @@ function mapDictationClientMetrics(
     ...(metrics.clientConnectMs !== undefined ? { client_connect_ms: metrics.clientConnectMs } : {}),
     ...(metrics.clientFirstPartialMs !== undefined ? { client_first_partial_ms: metrics.clientFirstPartialMs } : {}),
     ...(metrics.clientPlatform !== undefined ? { client_platform: metrics.clientPlatform } : {}),
+    ...(metrics.usedFallback !== undefined ? { used_fallback: metrics.usedFallback } : {}),
     stream_url_source: streamUrlSource,
   };
 }
 
-export function normalizeFeedbackTags(tags: readonly VoiceFeedbackTag[] | undefined): VoiceFeedbackTag[] | undefined {
+const DICTATION_TAG_TO_HOLT_LIVE: Readonly<Record<VoiceFeedbackTag, HoltLiveFeedbackTag>> = {
+  wrong_word: "wrong_words",
+  bad_refine: "refine_worse",
+  too_slow: "slow",
+  wrong_answer: "wrong_answer",
+  cut_off: "dropped",
+  interrupted: "interrupted_wrong",
+  other: "other",
+};
+
+const CALL_TAG_TO_HOLT_LIVE: Readonly<Record<VoiceFeedbackTag, HoltLiveFeedbackTag>> = {
+  wrong_word: "wrong_words",
+  bad_refine: "refine_worse",
+  too_slow: "slow_reply",
+  wrong_answer: "wrong_answer",
+  cut_off: "dropped",
+  interrupted: "interrupted_wrong",
+  other: "other",
+};
+
+/**
+ * Maps client-facing Raft `VOICE_FEEDBACK_TAGS` into holt-live's strict
+ * `FEEDBACK_TAGS` enum (deduped, preserving first-seen order; #wg-live:#33).
+ */
+export function mapFeedbackTagsForHoltLive(
+  tags: readonly VoiceFeedbackTag[] | undefined,
+  kind: HoltLiveFeedbackKind,
+): HoltLiveFeedbackTag[] | undefined {
   if (!tags || tags.length === 0) return undefined;
-  const deduped = Array.from(new Set(tags));
-  return deduped.length > 0 ? deduped : undefined;
+  const table = kind === "dictation" ? DICTATION_TAG_TO_HOLT_LIVE : CALL_TAG_TO_HOLT_LIVE;
+  const deduped = new Set<HoltLiveFeedbackTag>();
+  for (const tag of tags) {
+    if (Object.hasOwn(table, tag)) {
+      deduped.add(table[tag]);
+    }
+  }
+  return deduped.size > 0 ? Array.from(deduped) : undefined;
 }
 
 export function normalizeFeedbackNote(note: string | undefined): string | undefined {
@@ -276,6 +304,8 @@ export async function submitVoiceDictationFeedback(input: {
   serverId: ServerId;
   userId: string;
   sessionId: string;
+  /** Trusted viewer country from `requestIngress(req).country` as fallback when the permit predates country storage. */
+  viewerCountry?: string | null;
   rating?: VoiceFeedbackRating;
   tags?: VoiceFeedbackTag[];
   note?: string;
@@ -313,11 +343,6 @@ export async function submitVoiceDictationFeedback(input: {
     return { ok: false, code: "voice_feedback_rate_limited", retryAfterSeconds: limitCheck.retryAfterSeconds };
   }
 
-  if (!client?.submitFeedback) {
-    trace("unavailable", { reason: "not_configured" });
-    return { ok: false, code: "voice_feedback_unavailable" };
-  }
-
   const sampleFlag = input.sample
     ? await evaluateFeatureFlag({ key: VOICE_FEEDBACK_SAMPLE_FLAG_KEY, serverId, userId }).catch(() => ({ enabled: false as const }))
     : { enabled: false as const };
@@ -329,12 +354,41 @@ export async function submitVoiceDictationFeedback(input: {
   );
   const sampleStripped = Boolean(input.sample && !allowSample);
 
-  const tags = normalizeFeedbackTags(input.tags);
+  const tags = mapFeedbackTagsForHoltLive(input.tags, "dictation");
   const note = normalizeFeedbackNote(input.note);
+  const country = owner.viewerCountry ?? normalizeViewerCountry(input.viewerCountry) ?? undefined;
+
+  // Sessions minted by Raft's built-in voice dictation engine (`dictation_internal_v0`,
+  // #wg-live:#67) stay 100% inside Raft: record sanitized privacy-safe telemetry in Raft's
+  // own OTel sink (never raw note or sample text) and NEVER forward to external `holt-live`.
+  if (owner.streamUrlSource === "internal") {
+    trace("submitted", {
+      has_rating: Boolean(rating),
+      ...(rating ? { rating } : {}),
+      ...(tags && tags.length > 0 ? { tags: tags.join(",") } : {}),
+      has_client_metrics: Boolean(clientMetrics),
+      has_note: Boolean(note),
+      has_sample: allowSample,
+      sample_stripped: sampleStripped,
+      stream_url_source: "internal",
+      ...(country ? { country } : {}),
+      ...(clientMetrics?.usedFallback !== undefined ? { used_fallback: clientMetrics.usedFallback } : {}),
+      ...(clientMetrics?.sentAsIs !== undefined ? { sent_as_is: clientMetrics.sentAsIs } : {}),
+      ...(clientMetrics?.abandoned !== undefined ? { abandoned: clientMetrics.abandoned } : {}),
+      ...(clientMetrics?.clientPlatform !== undefined ? { client_platform: clientMetrics.clientPlatform } : {}),
+    });
+    return { ok: true };
+  }
+
+  if (!client?.submitFeedback) {
+    trace("unavailable", { reason: "not_configured" });
+    return { ok: false, code: "voice_feedback_unavailable" };
+  }
   const payload: HoltLiveFeedbackPayload = {
     kind: "dictation",
     session_id: sessionId,
     trace_id: owner.traceId,
+    ...(country ? { country } : {}),
     ...(rating ? { rating } : {}),
     ...(tags ? { tags } : {}),
     ...(note ? { note } : {}),
@@ -371,6 +425,7 @@ export async function submitVoiceDictationFeedback(input: {
     has_sample: allowSample,
     sample_stripped: sampleStripped,
     stream_url_source: owner.streamUrlSource,
+    ...(clientMetrics?.usedFallback !== undefined ? { used_fallback: clientMetrics.usedFallback } : {}),
   });
   return { ok: true };
 }

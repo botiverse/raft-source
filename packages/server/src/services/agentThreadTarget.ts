@@ -9,6 +9,7 @@ import { and, eq, gte, isNotNull, isNull, lt } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { channels, messages } from "../db/schema";
 import { UUID_RE, messageIdShortPrefixConditions, uuidShortIdRange } from "../lib/messageId";
+import { conversationPersonAccountGone } from "../platform/actors";
 import * as channelService from "./channelService";
 import { assertDmMainTimelineThreadAllowed } from "./dmMainTimelineLab";
 import { isAppId } from "./rapRegistry";
@@ -125,7 +126,9 @@ export async function findThreadTargetParentMessage(
  * server's projection of it. The root must be in the channel or DM the target
  * names and the agent must be able to post there (thread post authority =
  * parent membership). "forbidden": it exists but the agent may not post
- * there; null: not a thread target, or no such message there.
+ * there; "person-account-gone": it is in a DM whose person's account no
+ * longer exists (conversationPersonAccountGone), so no thread is created; null: not a
+ * thread target, or no such message there.
  * `agentSend`: the agent's message send asks, so a DM under the
  * DMs-without-threads Lab refuses a thread its person has not written in
  * (throws, dmMainTimelineLab.ts) before one is created.
@@ -135,7 +138,7 @@ export async function resolveOrCreateThreadTarget(
   agentId: string,
   target: string,
   opts: { agentSend?: boolean } = {},
-): Promise<string | "forbidden" | null> {
+): Promise<{ threadId: string } | "forbidden" | "person-account-gone" | null> {
   const parsed = parseThreadTarget(target);
   if (!parsed) return null;
 
@@ -207,10 +210,14 @@ export async function resolveOrCreateThreadTarget(
   // grants listen access only; it must not grant send rights.
   const canPostToParent = await channelService.canAgentPostToChannel(localParentChannelId ?? parentMsg.channelId, agentId);
   if (!canPostToParent) return "forbidden";
+  // First "may you write here", then "no one is here": an agent that is not in
+  // the DM learns nothing about its person. Before a thread is created; an
+  // existing one is judged again where the target is resolved.
+  if (parsed.kind === "dm" && await conversationPersonAccountGone(parentMsg.channelId)) return "person-account-gone";
   if (opts.agentSend && parsed.kind === "dm") {
     await assertDmMainTimelineThreadAllowed({ serverId, agentId, dmChannelId: parentMsg.channelId, parentMessageId: parentMsg.id });
   }
 
   const thread = await channelService.getOrCreateThreadForChannel(localParentChannelId ?? parentMsg.channelId, parentMsg.id, agentId, "agent");
-  return thread.id;
+  return { threadId: thread.id };
 }

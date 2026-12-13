@@ -4,6 +4,7 @@ import { trackWebPreviewOpened } from "../../analytics/webPreview";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { useBrowserTabsStore } from "./browserTabsStore";
 import { installedAppFor } from "./installedApps";
+import { webPreviewUrl } from "./webPreviewAddress";
 import { openWebPreviewInNewTab } from "./webPreviewStore";
 
 /**
@@ -33,32 +34,44 @@ export function setRailAppPageOpener(open: ((url: string) => boolean) | null): (
 const startAt = new Map<string, string>();
 
 /**
- * Sends the App's page (the rail-owned browser `owner`) to `url`, one of the App's own pages (a link from another App
- * to it): where it has a page, its tab goes there (a navigation within the App's origin, which keeps the tab the
- * App's); where it has none yet, its page opens there instead of its homepage, when it next shows (railAppStartUrl).
+ * Sends the App's page (the rail-owned browser `owner`) to `url`, one of the App's own pages (a link to it): where it
+ * has a page, its tab goes there (a navigation within the App's origin, which keeps the tab the App's); where this
+ * page knows of none yet, its page opens there, when it next shows (railAppStart), as a link's open (`explicit`): the
+ * shell may keep its browser still (a list not mirrored here yet), and it goes there too.
  */
 export function openRailAppAt(owner: string, url: string): void {
   const tab = railAppFrontTab(owner);
   if (tab) {
     startAt.delete(owner);
+    // Already on that address (or still on the load that asked for it): nothing, no reload (#proj-workspace:#513).
+    const asked = webPreviewUrl(url)?.href ?? url;
+    if (tab.url === asked || tab.askedUrl === asked) return;
     useBrowserTabsStore.getState().navigate(owner, tab.id, url);
   } else {
     startAt.set(owner, url);
   }
 }
 
+/** The App's page left the main area without opening (its RailAppPage gone): a deep link it kept is not for later. */
+export function forgetRailAppStart(owner: string): void {
+  startAt.delete(owner);
+}
+
 /**
  * Where the App's page opens as it comes to the main area: the deep link it was sent to (openRailAppAt), once, where
- * that is on the App's own origin (`appOrigin`); else its homepage.
+ * that is on the App's own origin (`appOrigin`), an `explicit` open (the link's address, even where its browser is
+ * still on another page); else its homepage, which an App's browser already there doesn't load (its rail icon: where
+ * the person left it).
  */
-export function railAppStartUrl(owner: string, homepageUrl: string, appOrigin: string): string {
+export function railAppStart(owner: string, homepageUrl: string, appOrigin: string): { url: string; explicit: boolean } {
   const url = startAt.get(owner);
   startAt.delete(owner);
-  if (!url) return homepageUrl;
+  const home = { url: homepageUrl, explicit: false };
+  if (!url) return home;
   try {
-    return new URL(url).origin === appOrigin ? url : homepageUrl;
+    return new URL(url).origin === appOrigin ? { url, explicit: true } : home;
   } catch {
-    return homepageUrl;
+    return home;
   }
 }
 
@@ -66,30 +79,43 @@ export function railAppStartUrl(owner: string, homepageUrl: string, appOrigin: s
  * What a rail-owned App's page asks of the browser (the shell's request, browserViews). It has no tab strip, no
  * address row and no find row, so a browser key pressed in it (close or new tab, the next tab, find) does nothing.
  * A link out of the App (`outsideApp`: the outbound rule, apps/desktop appTabLeaves) never takes the App's page: a
- * link to another installed App with a page opens that App's page in the main area, any other site the system
- * browser (there is no conversation for a tab beside it). The link's own page, not only that App: its page goes there,
+ * link to another installed App with a page opens that App's page in the main area. Any other site was decided first
+ * by the one link decision (pageLinkOpener, How web links open; #proj-workspace:#506): with workspace tabs, in Raft is
+ * a tab in front and never gets here; without them, in Raft has no conversation beside the App to open it beside, so
+ * it goes to the system browser (a layout fallback, raft-design navigation.md desktop rule 5). The link's own page, not only that App: its page goes there,
  * or opens there where it had none (openRailAppAt). A window of the App's own page (a link to open in a new
  * tab, on its own origin) loads in the App's page, its only tab.
  */
 export function handleRailBrowserRequest(owner: string, request: DesktopWebPreviewTabRequest): void {
   if (request.type !== "open-tab" || typeof request.url !== "string") return;
-  if (request.outsideApp === true) {
-    const app = installedAppFor(request.url);
-    if (app && openAppPage?.(request.url)) {
+  openRailAppRequest(owner, request.url, {
+    background: request.background === true,
+    opener: typeof request.openerTabId === "string" ? request.openerTabId : null,
+    leavesApp: request.outsideApp === true,
+  });
+}
+
+/**
+ * handleRailBrowserRequest's open, by its parts (the page opener's, through openObject: browserViews). `opener`: the
+ * tab that asked, null where the request didn't say; `leavesApp`: the shell's `outsideApp`.
+ */
+export function openRailAppRequest(owner: string, url: string, { background, opener, leavesApp }: { background: boolean; opener: string | null; leavesApp: boolean }): void {
+  if (leavesApp) {
+    const app = installedAppFor(url);
+    if (app && openAppPage?.(url)) {
       // Another installed App's page, opened in the main area from a rail App's page.
       trackWebPreviewOpened("page_link", "main");
       return;
     }
-    openWebPreviewInNewTab(request.url);
+    openWebPreviewInNewTab(url);
     return;
   }
-  const opener = typeof request.openerTabId === "string" ? request.openerTabId : null;
-  if (opener && request.background !== true) useBrowserTabsStore.getState().navigate(owner, opener, request.url);
-  else openWebPreviewInNewTab(request.url);
+  if (opener && !background) useBrowserTabsStore.getState().navigate(owner, opener, url);
+  else openWebPreviewInNewTab(url);
 }
 
 /** The tab in front of the App's rail-owned browser, or null: the App has no page yet (never opened, or closed). */
-export function railAppFrontTab(owner: string): { id: string; url: string | null } | null {
+export function railAppFrontTab(owner: string): { id: string; url: string | null; askedUrl: string | null } | null {
   const browser = useBrowserTabsStore.getState().browsers[owner];
   return browser?.tabs.find((tab) => tab.id === browser.activeId) ?? null;
 }

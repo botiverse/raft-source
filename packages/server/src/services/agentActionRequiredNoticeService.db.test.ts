@@ -98,3 +98,44 @@ test("#proj-notification:#8: postAgentActionRequiredNotice skips former members 
   const afterCount = (await db.select({ id: messages.id }).from(messages).where(eq(messages.channelId, dmRow!.id))).length;
   assert.equal(afterCount, beforeCount);
 });
+
+test("the delivery-hold owner notices post their English text with the facts as actionMetadata (shared DeliveryHoldNotice)", async ({ db, seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const [row] = await db.insert(agents).values({ serverId: server.id, name: "alice", runtime: "claude", creatorType: "user", creatorId: owner.id }).returning({ id: agents.id });
+  const agentId = row!.id;
+  const untilMs = Date.UTC(2026, 10, 24, 15, 30);
+  const noticeAtMs = Date.UTC(2026, 10, 24, 9, 5);
+  const heldAgents = [{ id: agentId, name: "alice", runtime: "claude", model: "opus" }];
+  assert.equal(await postAgentActionRequiredNotice(noopIo as never, noopOrchestrator as never, {
+    agentId,
+    ownerUserId: owner.id,
+    notice: { kind: "delivery_held_long", computerName: "Studio", agents: heldAgents, reason: "provider_limit", detail: "quota_exhausted", window: null, model: null, untilMs },
+  }), true);
+  assert.equal(await postAgentActionRequiredNotice(noopIo as never, noopOrchestrator as never, {
+    agentId,
+    ownerUserId: owner.id,
+    notice: { kind: "delivery_hold_recovered", computerName: "Studio", agents: [{ id: agentId, name: "alice" }], noticeAtMs },
+  }), true);
+  const [dm] = await db
+    .select({ id: channels.id })
+    .from(channels)
+    .innerJoin(channelHumans, eq(channelHumans.channelId, channels.id))
+    .where(and(eq(channels.serverId, server.id), eq(channels.type, "dm"), eq(channelHumans.userId, owner.id)));
+  const posted = await db.select({ content: messages.content, actionMetadata: messages.actionMetadata }).from(messages)
+    .where(eq(messages.channelId, dm!.id)).orderBy(messages.seq);
+  assert.deepEqual(posted, [
+    {
+      content: [
+        "@alice on the computer \"Studio\" has not been able to reply for over an hour: the account they use has reached its usage limit.",
+        "Model: Claude Code opus.",
+        "The limit should reset around 2026-11-24 15:30 UTC. Messages are kept and will be delivered then; or move the agents to another computer.",
+      ].join("\n"),
+      actionMetadata: { kind: "delivery-hold-notice", version: 1, notice: "held_long", computerName: "Studio", agents: heldAgents, reason: "provider_limit", detail: "quota_exhausted", window: null, model: null, untilMs },
+    },
+    {
+      content: "Update on the notice of 2026-11-24 09:05 UTC: @alice on the computer \"Studio\" can reply again.",
+      actionMetadata: { kind: "delivery-hold-notice", version: 1, notice: "recovered", computerName: "Studio", agents: [{ id: agentId, name: "alice" }], noticeAtMs },
+    },
+  ]);
+});

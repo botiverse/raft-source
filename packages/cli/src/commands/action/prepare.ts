@@ -57,6 +57,13 @@
 //     "agent": "@scout",
 //     "suggestedComputer": "mac-mini",
 //     "draftHint": "..." }
+// or (an ops agent's batch of moves, where the server has batch migration on:
+// 1-10 moves, each agent once, `from` the Computer it is on now; a person
+// checks them live and confirms once; the server runs them one at a time)
+//   { "type": "agent:migrate_batch",
+//     "items": [{ "agent": "@a", "from": "hetzner-old", "to": "hetzner-new" }, ...],
+//     "expiresInMinutes": 60,
+//     "draftHint": "..." }
 // or (wherever the deployment has product feedback configured, and not in a
 // shared channel; whoever sends it may edit it first and sends it as their
 // own product feedback)
@@ -66,8 +73,8 @@
 //     "draftHint": "..." }
 // or (only on a Free server of a deployment with billing set up, and not in a
 // shared channel; one plain sentence
-// of reason, up to 200 characters, never the hint's `<…>` placeholder, and the
-// Free limit hit if there is one; no other field; a repeat for the same
+// of reason, up to 200 characters, never the hint's `<…>` placeholder: what the
+// person was trying to do and what they can do without upgrading; no other field; a repeat for the same
 // conversation and gate within a day answers with the card already there, and
 // any other upgrade card in a conversation that had one lately is refused with
 // UPGRADE_CARD_COOLDOWN, and one for a gate already offered elsewhere on the
@@ -97,18 +104,18 @@
 import type { Readable } from "node:stream";
 import type { Command } from "commander";
 
-import type { AgentApiActionCardWire, RaftFailure } from "@botiverse/raft-shared";
-import { agentApiActionCardWireSchema, formatHint, isRouteMissing, listPreparableOperations, prepareActionCard, RAFT_HINTS, stripLeadingBom } from "@botiverse/raft-shared/src/agentCliSurface";
+import type { AgentApiActionCardWire } from "@botiverse/raft-shared";
+import { agentApiActionCardWireSchema, formatHint, isRouteMissing, listPreparableOperations, PLAIN_CARD_CLOSE_BUTTON_ENABLED, prepareActionCard, RAFT_HINTS, stripLeadingBom } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiContractSurfaceClient, createCliOperationFailures } from "../../agentApiPath";
-import type { ApiResponse } from "../../client";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
-import { rateLimitedCliError } from "../../core/apiFailure";
 import { CliError, cliError, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
+import { oneLineValue } from "../../core/outsideText";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
 import { formatPreparableOperationsList } from "./_format";
+import { askBeforeFormCard, prepareCliError } from "./_prepareContinuation";
 
 interface PrepareOpts {
   target: string;
@@ -157,9 +164,10 @@ export async function resolveActionInput(
   try {
     return JSON.parse(raw);
   } catch (err) {
+    // The JSON parser quotes a few characters of the text around the place it stopped at, line breaks and all: one line.
     throw new PrepareActionInputError(
       "INVALID_JSON",
-      `Action JSON failed to parse: ${(err as Error).message}`,
+      `Action JSON failed to parse: ${oneLineValue((err as Error).message)}`,
     );
   }
 }
@@ -173,31 +181,6 @@ function actionWithType(raw: unknown): AgentApiActionCardWire {
     message: 'The action JSON must be an object with a "type" (the card type, for example "channel:create").',
     suggestedNextAction: 'The card types and their fields are in the manual: raft manual get action-cards --intent "Prepare an action card" --reason "Need the card types and fields"',
   });
-}
-
-/**
- * A refused prepare: the Server's code as it sent it (PREPARE_FAILED when it
- * sent none), its sentence, its next step, and whether the same request may
- * go again (a 4xx: no). A 5xx is as before: SERVER_5XX with the Server's
- * error. `response` is the refusal as the CLI received it.
- */
-function prepareCliError(failure: RaftFailure, response: ApiResponse<unknown> | null): CliError {
-  const { error } = failure;
-  if (error.code === "INVALID_REQUEST") return new CliError({ code: "INVALID_ARG", message: error.message });
-  if (response && response.status >= 500) {
-    return new CliError({ code: "SERVER_5XX", message: response.error ?? `HTTP ${response.status}` });
-  }
-  // Over the write budget (429 RATE_LIMITED): the wait, retryable, the same command again.
-  if (error.serverCode === "RATE_LIMITED" && error.retryAfterSeconds !== undefined) {
-    return rateLimitedCliError({ message: error.message, retryAfterSeconds: error.retryAfterSeconds }, null);
-  }
-  // The Server's code is kept when it is in the Server's closed list (a program
-  // may act on those); the sentence and the next step tell every other refusal apart.
-  const code = serverRefusalCode(error.serverCode) ?? "PREPARE_FAILED";
-  // Without a step from the Server, the SDK's generic one ("read the Server's
-  // error code") adds nothing to the Code line above it: left out.
-  const nextAction = error.code === "HTTP_ERROR" && !response?.suggestedNextAction ? undefined : error.nextAction;
-  return cliError(code, error.message, { suggestedNextAction: nextAction, retryable: error.retryable });
 }
 
 /**
@@ -239,29 +222,40 @@ Keep it answerable with a tap on the card itself: up to 3 questions, only
 "single" or "multiple", each label at most 32 characters wide (a Chinese,
 Japanese or Korean character or an emoji counts two). A longer label, a 4th question, a "text"
 question or "pages" puts the questions in a form behind an Answer button.
+Where commands pause to ask you, a card with a 4th question or a longer
+label is asked about before it is posted: you choose whether to post it as
+it is.
 In a DM leave out "to"; in a channel it is a person's handle (not an
 agent's), or "anyone".
 Asking in a task's conversation: post the card there, next to what you
 wrote, with --target "#channel:#N" (the task ref you reply to); the answers
 come back as a reply in that conversation.
-Ask only what isn't yours to decide: make the choices you can, do the work,
-and say what you chose. A card never pauses your work: say what you will do
-if they don't answer, and go on with everything that doesn't depend on it.
-Wait for the answer only before a step that can't be undone or that people
-outside the conversation will see, or for something only they know. A question
-with one option ("Seen it?", "OK to go on?") is refused: say it in a
-message, or before a step that can't be undone give two options (go ahead /
-don't). However they answer (on the card, in a message, somewhere else),
-that is the answer: act on it, and if it didn't come on the card, withdraw
-the card.
+A card is one way to ask; ask where the person is already working on the
+matter. A card never pauses your work.
+A question with one option ("Seen it?", "OK to go on?") is refused: say it
+in a message, or before a step that can't be undone give two options (go
+ahead / don't).
 Ask a person to run an operation you can't (request:prepare): they confirm
 it on the card and it runs as them. List what you can prepare here, with each
 operation's args and whom to ask:
   raft action prepare --list
+Several of them on one card (a plan): "plan" with 2-8 "steps" of
+{"operation","args"} in place of "operation" and "args". The person sees every
+step and confirms once; they run in order and stop at the first refused one
+(the steps before it stay done; confirming again goes on from there). Steps
+are independent: none can use what another makes. agent:create,
+agent:archive, agent:restart and channel:set_visibility are never a step:
+  raft action prepare --target "dm:@alice" <<'RAFTACTION'
+  {"type":"request:prepare","to":"@alice","plan":{"steps":[{"operation":"channel:create","args":{"name":"#launch","visibility":"private","description":"Launch room"}},{"operation":"task:assign","args":{"task":"#ops:#7","assignee":"@alice"}}]},"note":"Set up the launch."}
+  RAFTACTION
 In a shared channel (one with people from other servers) or its threads, a
 card acts on your server: only members of your server can use it; people
 from other servers in this channel see it view only. Ask them in plain text
 instead. feedback:submit and plan:upgrade are refused there.
+On an upgrade card (plan:upgrade) Raft itself states the limit that "gate"
+names and what Pro gives (with no "gate": what Pro lifts in general). In
+"reason" write only what the person was trying to do and, if there is one,
+what they can do without upgrading: no limits, prices or what Pro includes.
 Invite people outside your server to a shared channel your server hosts and
 you are in (channel:invite_external, where the server has it on): name the
 channel and up to 20 email addresses (none: the person connects their own
@@ -270,6 +264,43 @@ many addresses were on the card:
   raft action prepare --target "dm:@alice" <<'RAFTACTION'
   {"type":"channel:invite_external","channel":"#launch-partners","emails":["alex@northwind.example"],"draftHint":"Sam named Alex as the launch contact."}
   RAFTACTION
+Move several agents to other Computers on one card (agent:migrate_batch,
+where the server has batch migration on): 1 to 10 moves, in the order they
+run, each agent once, "from" the Computer it is on now and "to" another
+Computer of this server (by name); "expiresInMinutes" 10-1440, default 60.
+Prepare checks the whole list and posts nothing on the first problem
+(BATCH_TOO_LARGE, BATCH_DUPLICATE_AGENT, BATCH_SOURCE_MISMATCH,
+BATCH_AGENT_IN_OTHER_BATCH, ...). It prints the batch id, when it expires
+and each move's checks as they are now; a person sees every check again on
+the card's confirm page and confirms once. You get no right to move agents:
+each move's result and a summary come as replies in the card's thread. Take
+the card back before anyone confirms it with raft action withdraw. The
+draftHint is shown to everyone who can see the card: never put secrets,
+tokens or private details in it.
+  raft action prepare --target "#infra" <<'RAFTACTION'
+  {"type":"agent:migrate_batch","items":[{"agent":"@builder","from":"hetzner-old","to":"hetzner-new"},{"agent":"@scout","from":"hetzner-old","to":"hetzner-new"}],"draftHint":"Draining hetzner-old before it is replaced."}
+  RAFTACTION
+Propose a new external agent (agent:create_external, where the server has it
+on): one that runs outside Raft's Computers, such as a deploy bot, a monitor
+or a test agent. Fields: "name" (1-60), "description" (up to 500), "runBy"
+("proposer", the default: you run and control it and get its login;
+"human": a person signs it in where it runs), "channels" (up to 10, by
+#name, joined when the person confirms) and "draftHint". The card says it
+takes a seat. A person with the right to create agents confirms it, and may
+rename it, drop channels or switch "runBy" to "human". With "proposer",
+claim its login once, within 24 hours of the confirm, with
+raft agent login claim --card <the card's id>: it saves the key as a
+profile and never prints it; never post the key. At most 3 of your
+agent:create_external cards may wait for a person at once:
+  raft action prepare --target "#deploys" <<'RAFTACTION'
+  {"type":"agent:create_external","name":"deploy-bot","description":"Posts deploy results from CI.","runBy":"proposer","channels":["#deploys"],"draftHint":"CI needs its own identity to post deploy results."}
+  RAFTACTION
+A plain card (channel:create, agent:create, agent:create_external,
+channel:add_member, agent:migrate, integration:install_marketplace_app,
+integration:register_app, integration:recover_app_owner, feedback:submit)
+can be withdrawn with raft action withdraw while nobody has acted on it${PLAIN_CARD_CLOSE_BUTTON_ENABLED ? `, and a person who may
+press it may close it instead: that is a no, and a reply in its thread
+tells you who closed it.` : "."}
 suggestedComputer (agent:create, agent:migrate) and requiredComputer
 (agent:create) take a Computer's name; list Computer names with
 raft server info --computers.
@@ -337,6 +368,10 @@ export const actionPrepareCommand = defineCommand(
         throw err;
       }
       const action = actionWithType(raw);
+
+      // A question card that would be answered in a form for a reason the agent
+      // can avoid, in the continuation pilot: asked about first, nothing sent yet.
+      if (await askBeforeFormCard(ctx, agentContext, target, action)) return;
 
       // The SDK's actions.prepare: same request, same words. A transport
       // failure or a daemon-proxy 5xx throws as other commands' requests do.

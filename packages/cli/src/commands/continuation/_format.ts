@@ -15,6 +15,7 @@ import {
   type ContinuationRefusalView,
 } from "@botiverse/raft-shared/src/agentText/continuations";
 
+import { oneLineValue } from "../../core/outsideText";
 import { axSurface } from "../../core/renderer";
 
 const FRESH_REPLIES_ASK = {
@@ -83,10 +84,10 @@ export const formatContinuationPausedOutput = axSurface(
         }],
       },
       {
-        title: "a task write held for unread messages in the conversation it lands in (the continuation pilot; here a claim): don't claim it, or claim it as is",
+        title: "a task write held for unread messages in the conversation it lands in (the continuation pilot; here a claim): what was held, don't claim the task, or claim it as given, and the line for doing something else first",
         args: [{
           id: "k7q2m3x9ab",
-          ask: heldTaskWriteContinuationAsk("#ops:#7", { cardOnlyLead: null, preview: "1 unread message.\n├ Latest 1 ────────────────────────────\n│ richard 13:01  I'm on #7 already.\n└ ────────────────────────────────────────" }, "claim"),
+          ask: heldTaskWriteContinuationAsk("#ops:#7", { cardOnlyLead: null, preview: "1 unread message.\n├ Latest 1 ────────────────────────────\n│ richard 13:01  I'm on #7 already.\n└ ────────────────────────────────────────" }, "claim", { name: "task #7" }),
           expiresAt: EXPIRES_AT,
         }],
       },
@@ -105,9 +106,28 @@ export const formatContinuationPausedOutput = axSurface(
   },
 );
 
+/**
+ * The refusal echoes what was typed after `cont` (the id, the option): each on
+ * one line, so a line break in an argument starts no line of the paragraph.
+ * The paragraph bypasses the error envelope (the error's typedText).
+ */
+/** The refusal's paragraph with what was typed as it was typed: the error's own message and its `--json` form. */
+export function continuationRefusalRaw(view: ContinuationRefusalView): string {
+  return formatContinuationRefusal(view);
+}
+
+function typedOnOneLine(view: ContinuationRefusalView): ContinuationRefusalView {
+  const id = view.id === null ? null : oneLineValue(view.id);
+  if (view.code === "INVALID_ANSWER") return { ...view, id: id!, ...(view.choice === undefined ? {} : { choice: oneLineValue(view.choice) }) };
+  if (view.code === "ALREADY_ANSWERED") {
+    return { ...view, id: id!, previous: { ...view.previous, ...(view.previous.choice === undefined ? {} : { choice: oneLineValue(view.previous.choice) }) } };
+  }
+  return { ...view, id } as ContinuationRefusalView;
+}
+
 export const formatContinuationRefusalOutput = axSurface(
   "Answering a continuation was refused (stderr): what happened, in one paragraph, and the command to run next; never the command's arguments or an answer's text.",
-  (view: ContinuationRefusalView): string => formatContinuationRefusal(view),
+  (view: ContinuationRefusalView): string => formatContinuationRefusal(typedOnOneLine(view)),
   {
     examples: [
       { title: "unknown id", args: [{ code: "UNKNOWN", id: "k7q2m3x9ab" }] },

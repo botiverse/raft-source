@@ -400,3 +400,22 @@ rl.on("line", (line) => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Auto with a Worker's --cwd (#40): the session starts there; its own directory is a root and holds the caches; no root for a worktree's git common directory; a Codex home in --cwd or its own directory is refused", () => {
+  const worker = { ...ctx("auto"), workingDirectory: "/agents/agent-1/workers/w1", sessionCwd: "/work/wt" };
+  const launch = codexOarLaunch(worker, prep(), {}, opts());
+  assert.equal(launch.options.cwd, "/work/wt");
+  const args = launch.options.launchArgs ?? [];
+  const values = args.filter((_, i) => args[i - 1] === "-c");
+  const roots = JSON.parse(values.find((value) => value.startsWith("sandbox_workspace_write.writable_roots="))!.slice("sandbox_workspace_write.writable_roots=".length)) as string[];
+  assert.equal(roots[0], "/agents/agent-1/workers/w1");
+  // Codex keeps a worktree's resolved gitdir read-only whatever the roots: a root for the main .git would only make its hooks writable.
+  assert.equal(roots.some((root) => root.includes(".git") || root === "/work/wt"), false);
+  assert.equal(launch.options.env?.XDG_CACHE_HOME, "/agents/agent-1/workers/w1/.cache");
+  // A Codex home the sandbox could write: relative (resolved against --cwd), in --cwd, or in its own directory.
+  for (const home of [".codex", "/work/wt/.codex", "/agents/agent-1/workers/w1/codex"]) {
+    const refused = refusal(() => codexAccessLaunchPlan(worker, { ...prep({ CODEX_HOME: home }).appServerEnv, HOME: "/home/u" }, { facts: linux(), prepareRoot: identityRoot }));
+    assert.match(refused.userMessage ?? "", /^Codex Auto can't start/u, home);
+  }
+  assert.equal(codexAccessLaunchPlan(worker, { ...prep().appServerEnv, HOME: "/home/u" }, { facts: linux(), prepareRoot: identityRoot }).access, "auto");
+});

@@ -51,11 +51,12 @@ import {
   REACTION_NOTICE_TTL_MS,
   formatReactionNoticeSummary,
   reactionNoticeExcerpt,
+  reactionNoticeReactor,
   reactionNoticeObjectRef,
   type ReactionAgentNotice,
   type ServerId,
 } from "@botiverse/raft-shared";
-import { actorKey, actorNames, agentServers } from "../../platform/actors";
+import { actorKey, agentServers, liveActorNames } from "../../platform/actors";
 import type { AppActor, AppMessageReactionContext, AppMessageReactionRequest, AppMessageReactionWrite, AppNoticeEvent } from "../../platform/apps";
 import { agentConversationTargets, localConversationIds, topLevelConversationOf } from "../../platform/conversations";
 import { agentInboxItemsEnabled, appEnabled, appEnabledOnCached } from "../../platform/flags";
@@ -148,13 +149,16 @@ export async function prepareReactionNotice(
   // The conversation as the author addresses it now; one it can no longer open tells it nothing.
   const where = await authorConversation({ agentId: author.id, serverId }, request.message);
   if (!where) return;
-  const reactorName = (await actorNames([request.reactor])).get(actorKey(request.reactor))
-    ?? (request.reactor.type === "agent" ? "an agent" : "someone");
+  // A reactor that is not a live account (no name, retired, deleted) gets the stand-in word and the `no_current_handle` mark: no reader writes it as a handle.
+  const reactor = reactionNoticeReactor(
+    { id: request.reactor.id, kind: request.reactor.type === "agent" ? "agent" : "human" },
+    (await liveActorNames([request.reactor])).get(actorKey(request.reactor)),
+  );
   const { excerpt, truncated } = reactionNoticeExcerpt(request.message.content, REACTION_NOTICE_EXCERPT_MAX_CHARS);
   return async ({ executor, at }) => {
     const notice: ReactionAgentNotice = {
       message: { id: request.message.id, channelId: where.conversationId, conversation: where.target, replyTarget: where.replyTarget, excerpt, excerptTruncated: truncated },
-      reactor: { id: request.reactor.id, kind: request.reactor.type === "agent" ? "agent" : "human", name: reactorName },
+      reactor,
       emoji: request.emoji,
       reactedAt: at.toISOString(),
     };

@@ -53,6 +53,7 @@ import { loadOarRuntime } from "../oarLoader";
 import { RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions, prepareOarManagedMcp } from "./oarManagedMcp";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 export { isGrokNpmWindowsWrapper, resolveWindowsGrokHomeFromEnv };
 
@@ -229,7 +230,7 @@ export function grokOarLaunch(
       ...(version ? { version } : {}),
     },
     options: {
-      cwd: ctx.workingDirectory,
+      cwd: launchSessionCwd(ctx),
       env: launchEnvOverlay(plan.env, inherited, platform),
       systemPrompt: ctx.standingPrompt,
       ...(plan.model ? { model: plan.model } : {}),
@@ -270,7 +271,7 @@ export async function prepareGrokOarLaunch(
     return grokOarLaunch(ctx, { ...plan, managedMcp }, process.env, platform);
   }
   const base = await prepareGrokLaunchEnvironment(ctx);
-  const resolved = await resolveGrokOarInstallation(base.env, ctx.workingDirectory, {
+  const resolved = await resolveGrokOarInstallation(base.env, launchSessionCwd(ctx), {
     platform,
     lookupOnPath: (env, cmd) => lookupGrokCommandOnPathAsync(env, ctx.launchSignal, cmd),
   });

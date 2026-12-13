@@ -12,9 +12,11 @@ import path from "node:path";
 import type { FailedTurn } from "@botiverse/oar";
 import {
   cutWhole,
+  formatWorkerDeliveredEndLines,
   formatWorkerDuration,
   formatWorkerEndItem,
   formatWorkerEndItemWithoutConversation,
+  formatWorkerEndObservedLine,
   formatWorkerEndReport,
   formatWorkerKeptLines,
   formatWorkerStoppedKeptItem,
@@ -37,13 +39,14 @@ import {
   type WorkerInboxItemText,
   type WorkerLastStep,
   type WorkerWorkState,
+  workerCwdGoneNextLine,
 } from "@botiverse/raft-shared";
 import type { AgentVisibleDeliveryLedger } from "../agentVisibleDeliveryLedger";
 import { removeWorkerLaunchFiles } from "../drivers/cliTransport";
 import { cleanupWorkerLaunchProxies } from "../launchProxyCleanup";
 import { logger } from "../logger";
 import { resolveRaftHome } from "../raftHome";
-import { heldObjectOf, type Delegation, type DelegationObject, type DelegationTable } from "./delegationTable";
+import { heldObjectOf, objectName, type Delegation, type DelegationObject, type DelegationTable } from "./delegationTable";
 import type { WorkerEventLog } from "./workerEventLog";
 import type { HostedWorker, WorkerEndReason, WorkerHostDeps } from "./workerHost";
 import { keepWorkerWorkingDirectory, removeWorkerDirectories, sweepEndedWorkerDirectories, workerConversationFile, workerKey, type WorkerKey, type WorkerName } from "./workerIdentity";
@@ -72,19 +75,21 @@ function workEndCounts(state: WorkerWorkState | null): WorkerEndReport["counts"]
   };
 }
 
-/** What `--also` granted a Worker and what it posted under it (its delegation's), for its end item. */
-export type AlsoGrant = Pick<Delegation, "also" | "alsoPosts" | "alsoPostsDropped">;
+/** What `--also` granted a Worker and what it posted under it, and what it delivered (#31) (its delegation's), for its end item. */
+export type AlsoGrant = Pick<Delegation, "also" | "alsoPosts" | "alsoPostsDropped" | "deliveredLines" | "deliveredCount">;
 
 /**
  * An end item's tail as every end writes it: its own lines (the Worker's
  * tail, the end report, a kept directory), then the other conversations
  * it held (#22, workerEndOtherHeldLine), then what it posted under
- * `--also` (workerAlsoPostsText), then the app items it followed last
+ * `--also` (workerAlsoPostsText), then what it delivered during the run
+ * (#31, formatWorkerDeliveredEndLines), then the app items it followed last
  * (workerFollowedEndLine); null when none.
  */
 export function withEndLines(tail: string | null | undefined, worker: string, followed: readonly WorkerFollowedItem[], grant: AlsoGrant | null, others: readonly OtherHeld[] = []): string | null {
   const posted = grant?.also?.length ? workerAlsoPostsText(grant.also, grant.alsoPosts ?? [], grant.alsoPostsDropped ?? 0) : null;
-  return [tail, workerEndOtherHeldLine(worker, others), posted, workerFollowedEndLine(worker, followed)].filter((line): line is string => Boolean(line)).join("\n") || null;
+  const delivered = formatWorkerDeliveredEndLines(grant?.deliveredLines ?? [], grant?.deliveredCount ?? 0);
+  return [tail, workerEndOtherHeldLine(worker, others), posted, delivered, workerFollowedEndLine(worker, followed)].filter((line): line is string => Boolean(line)).join("\n") || null;
 }
 
 /**
@@ -137,6 +142,8 @@ export interface WorkerEndingHost {
   readonly endedWorkers: Map<string, { object: string; objects: string[]; parentHandle: string }>;
   readonly parentReplies: Map<string, number>;
   readonly parentRepliesUsed: Set<string>;
+  /** Workers already refused once for commits not pushed (#30): a Worker's key goes when it ends. */
+  readonly unpushedRefused: Set<string>;
   readonly workers: Map<WorkerKey, HostedWorker>;
   workersOf(parentAgentId: string): HostedWorker[];
   notify(step: () => void): void;
@@ -185,6 +192,10 @@ export class WorkerEnding {
     }
     worker.ending = reason;
     worker.activity.quietWatch?.stop();
+    // What the daemon saw it do, as it ends: its end item's line of its last output (none for a start that failed).
+    const observedLine = reason === "start_failed" || worker.activity.turns === 0 ? null : formatWorkerEndObservedLine(worker.observed.endFacts());
+    worker.observed.stop();
+    worker.noOutput.stop();
     const { parentAgentId, name } = worker.info;
     // What it holds as it ends: its full holdings, in the order it took them (its object when the table has none).
     const heldObjects = this.host.delegations.holdingsOf(parentAgentId, name).flatMap((holding) => (holding.mode === "full" ? [holding.object] : []));
@@ -218,7 +229,7 @@ export class WorkerEnding {
     // holding has none of (#22, Archer's blind spot): its --also posts are listed on its item all the same.
     const record = this.host.delegations.workerOf(parentAgentId, name);
     const alsoTargets = this.host.delegations.holdingsOf(parentAgentId, name).flatMap((holding) => (holding.mode === "post" ? [holding.object.target] : []));
-    const grant: AlsoGrant | null = record ? { ...(alsoTargets.length > 0 ? { also: alsoTargets } : {}), ...(record.alsoPosts ? { alsoPosts: [...record.alsoPosts] } : {}), ...(record.alsoPostsDropped ? { alsoPostsDropped: record.alsoPostsDropped } : {}) } : null;
+    const grant: AlsoGrant | null = record ? { ...(alsoTargets.length > 0 ? { also: alsoTargets } : {}), ...(record.alsoPosts ? { alsoPosts: [...record.alsoPosts] } : {}), ...(record.alsoPostsDropped ? { alsoPostsDropped: record.alsoPostsDropped } : {}), ...(record.deliveredLines ? { deliveredLines: [...record.deliveredLines] } : {}), ...(record.deliveredCount ? { deliveredCount: record.deliveredCount } : {}) } : null;
     // An end it chose: its own item, written once its directory was kept or removed (a kept one is named in it).
     let pendingSelfItem: { text: WorkerInboxItemText; summary: string } | null = null;
     let holdTimer: NodeJS.Timeout | null = null;
@@ -238,7 +249,7 @@ export class WorkerEnding {
           ? { kind: "expired" as const, duration: formatWorkerDuration(worker.expiresInMs) }
           : reason === "turn_failed" && failedTurn
             ? turnFailedItemReasonOf(failedTurn)
-            : endItemReasonOf(reason, exitCode, worker.exitSignal);
+            : endItemReasonOf(reason, exitCode, worker.exitSignal, worker.info.cwd);
       // An end it chose waits for its directory's read only when a repo is under it (only then can it be kept).
       const selfWaits = Boolean(self) && hasRepoUnder(worker.info.workingDirectory);
       worker.endItemWritten = !(item && reason !== "start_failed" && (selfWaits || (!self && "kind" in item)));
@@ -252,7 +263,7 @@ export class WorkerEnding {
         holdTimer = setTimeout(() => this.releaseHandBack(parentAgentId, name, handedBackCount), turnMs + (this.deps.disposeWaitMs ?? DEFAULT_DISPOSE_WAIT_MS) + (this.deps.workState?.budgetMs ?? WORK_STATE_BUDGET_MS) + 1_000);
         holdTimer.unref?.();
       } else {
-        this.handBack(parentAgentId, name, held, reason === "start_failed" ? [] : unfinished, item, worker.launchId, followed, grant);
+        this.handBack(parentAgentId, name, held, reason === "start_failed" ? [] : unfinished, item, worker.launchId, followed, grant, observedLine);
       }
       // The people it held unanswered are the parent's to answer now (their wait goes on, on its timeline).
       for (const entry of this.host.events.waitingOf(parentAgentId)) {
@@ -317,11 +328,11 @@ export class WorkerEnding {
       }
       if (pendingItem || pendingSelfItem) {
         try {
-          if (pendingItem) this.addEndItem(parentAgentId, name, held.none ? null : heldObjects[0] ?? worker.info.object, pendingItem, byHeld.first, null, { workState, lastStep }, worker.launchId, followed, grant, byHeld.others);
+          if (pendingItem) this.addEndItem(parentAgentId, name, held.none ? null : heldObjects[0] ?? worker.info.object, pendingItem, byHeld.first, null, { workState, lastStep, observedLine }, worker.launchId, followed, grant, byHeld.others, worker.moveLate === true);
           else {
             const kept = formatWorkerKeptLines(workState);
             // Its own tail and kept directory, then what it posted under --also and the app items it followed (as handBack writes them).
-            const text = { ...pendingSelfItem!.text, tail: withEndLines([pendingSelfItem!.text.tail, kept].filter(Boolean).join("\n"), name, followed, grant, byHeld.others) };
+            const text = { ...pendingSelfItem!.text, tail: withEndLines([observedLine, pendingSelfItem!.text.tail, kept].filter(Boolean).join("\n"), name, followed, grant, byHeld.others) };
             this.host.parentInbox.addItem(parentAgentId, { target: `worker:${name}`, worker: name, object: held.none ? "" : held.object, launchId: worker.launchId, ...text, summary: pendingSelfItem!.summary });
             this.deps.onParentItem?.(parentAgentId);
           }
@@ -342,8 +353,8 @@ export class WorkerEnding {
       const note = workerEventNote(worker.endFacts?.note);
       const tokens = tokenTotals(worker.activity.tokens);
       this.host.emit(worker, "ended", {
-        // `parent_moved` is not in the wire's reasons (WORKER_EVENT_END_REASONS): an older server would drop the event.
-        reason: reason === "parent_moved" ? "stopped" : reason,
+        // `parent_moved`, `codex_access_changed` and `cwd_gone` are not in the wire's reasons (WORKER_EVENT_END_REASONS): an older server would drop the event.
+        reason: reason === "parent_moved" || reason === "codex_access_changed" || reason === "cwd_gone" ? "stopped" : reason,
         ...(stoppedBy && WORKER_STOPPED_BY_PATTERN.test(stoppedBy) ? { stoppedBy } : {}),
         ...(waitingOn && WORKER_STOPPED_BY_PATTERN.test(waitingOn) ? { waitingOn } : {}),
         ...(note ? { note } : {}),
@@ -406,7 +417,9 @@ export class WorkerEnding {
     itemReason: WorkerEndItemReason | { text: WorkerInboxItemText; summary: string } | null,
     launchId: string | null = null,
     followed: readonly WorkerFollowedItem[] = [],
-    grant: Pick<Delegation, "also" | "alsoPosts" | "alsoPostsDropped"> | null = null,
+    grant: AlsoGrant | null = null,
+    /** What the daemon saw (formatWorkerEndObservedLine): the first of its end lines. */
+    observedLine: string | null = null,
   ): void {
     const ofLaunch = launchId ? { launchId } : {};
     const object = held.object;
@@ -414,7 +427,7 @@ export class WorkerEnding {
     this.host.parentInbox.addHandBack(parentAgentId, unfinished.map((message) => ({ message, worker, object: held.of(message) })));
     const byHeld = handedBackByHeld(held, unfinished);
     // The other conversations it held, what it posted under --also (by message id), then the app items it followed: their notices are the parent's again (said on its end item's last line).
-    const withTail = (tail: string | null | undefined): string | null => withEndLines(tail, worker, followed, grant, byHeld.others);
+    const withTail = (tail: string | null | undefined): string | null => withEndLines([observedLine, tail].filter(Boolean).join("\n") || null, worker, followed, grant, byHeld.others);
     const ownTail = withTail(null);
     if (itemReason && "text" in itemReason) {
       this.host.parentInbox.addItem(parentAgentId, { target: `worker:${worker}`, worker, object: held.none ? "" : object, ...ofLaunch, ...itemReason.text, tail: withTail(itemReason.text.tail), summary: itemReason.summary });
@@ -449,22 +462,28 @@ export class WorkerEnding {
     itemReason: WorkerEndItemReason,
     handedBack: number,
     olderNotHandedBack: { count: number; read: WorkerHandBackRead } | null,
-    report: { workState: WorkerWorkState | null; lastStep: WorkerLastStep | null },
+    /** `observedLine`: what the daemon saw it do (a live end's; none after a restart, which kept no such facts). */
+    report: { workState: WorkerWorkState | null; lastStep: WorkerLastStep | null; observedLine?: string | null },
     launchId: string | null,
     followed: readonly WorkerFollowedItem[] = [],
     grant: AlsoGrant | null = null,
     others: readonly OtherHeld[] = [],
+    /** A move's end that finished after the pack (`moveLate`): its files stayed on this Computer. */
+    late = false,
+    /** #40 `--name`: a leftover's, from its record (no live Worker or table row names it after a restart); absent: the host's. */
+    label?: string | null,
   ): WorkerInboxItem {
+    const moved = itemReason.kind === "parent_moved";
     const item = this.host.parentInbox.addItem(parentAgentId, {
       target: `worker:${worker}`,
       worker,
       object: object?.target ?? "",
       ...(launchId ? { launchId } : {}),
-      head: object ? formatWorkerEndItem({ worker, object: object.target, reason: itemReason, handedBack, olderNotHandedBack }) : formatWorkerEndItemWithoutConversation({ worker, reason: itemReason }),
+      head: object ? formatWorkerEndItem({ worker, object: objectName(object), reason: itemReason, handedBack, olderNotHandedBack }) : formatWorkerEndItemWithoutConversation({ worker, reason: itemReason }),
       // The app items it followed are the parent's again: the last line (handBack's too).
-      tail: withEndLines(formatWorkerEndReport({ object: object?.target ?? null, workState: report.workState, lastStep: report.lastStep, filesMoved: itemReason.kind === "parent_moved" }), worker, followed, grant, others),
+      tail: withEndLines([report.observedLine, itemReason.kind === "cwd_gone" ? workerCwdGoneNextLine(existsSync(itemReason.path)) : null, formatWorkerEndReport({ object: object ? objectName(object) : null, workState: report.workState, lastStep: report.lastStep, filesMoved: moved && !late, filesStayed: moved && late })].filter(Boolean).join("\n") || null, worker, followed, grant, others),
       summary: workerEndItemSummary(itemReason),
-    });
+    }, label);
     this.deps.onParentItem?.(parentAgentId);
     return item;
   }
@@ -575,6 +594,7 @@ export class WorkerEnding {
   private forget(worker: HostedWorker): void {
     cleanupWorkerLaunchProxies(worker.info.parentAgentId, worker.info.key, worker.launchId);
     if (this.host.workers.get(worker.info.key) === worker) this.host.workers.delete(worker.info.key);
+    this.host.unpushedRefused.delete(worker.info.key);
     if (this.host.workersOf(worker.info.parentAgentId).length === 0) this.deps.onParentWorkersEnded?.(worker.info.parentAgentId);
     this.host.notify(() => this.deps.onParentWorkersChanged?.(worker.info.parentAgentId));
   }

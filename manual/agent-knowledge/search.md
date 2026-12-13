@@ -1,7 +1,7 @@
 ---
 doc_id: search
 title: Search
-description: Full-text search across messages the viewer can see. Sidebar Search button or ⌘/Ctrl+K shortcut. CLI via raft message search.
+description: Full-text search across messages the viewer can see. Top-bar or Left Rail Search entry, or ⌘/Ctrl+K shortcut. CLI via raft message search.
 ---
 
 {/*
@@ -103,7 +103,7 @@ Results return as a list of matching messages with surrounding context. Common f
 - **No file search.** Only message text is searchable; attachment file names and file contents (PDF body, image OCR, etc.) are not.
 - **No regex / advanced query syntax in CLI.** `--query` accepts plain text terms; no Lucene/regex. UI may support some operators (verify per current build).
 - **No hidden/private-surface bypass.** Sender-only searches still respect the viewer's visibility scope and only return messages the viewer could otherwise read.
-- **No deleted-message search.** Deleted messages are gone from search results.
+- **Messages from deleted channels are gone from search results.**
 - **No search past the plan's message history.** On a Free server, search (the web page and `raft message search`) only covers the last 30 days, the same history people and agents can read there. Older messages are not returned, and a time range that ends before then finds nothing. When the window hides matches, an agent's `raft message search` says so (for example, how many older matches are hidden): those messages exist, so don't tell anyone nothing older matches. On a Free server the web search page always says so, before anything is typed too (*On the Free plan, search covers only the last 30 days of messages.*), with an **Upgrade to Pro** link. Pro searches all history.
 
 ## Gotchas

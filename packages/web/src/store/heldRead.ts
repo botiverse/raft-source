@@ -43,8 +43,6 @@ interface Held extends TakenRead {
   failed: boolean;
   /** Sent on intent (a mouse resting on a sidebar row), not by a click: joined only while in flight. */
   intent: boolean;
-  /** Sent by the idle prefetch of unread conversations (navigation/idleUnreadPrefetch.ts), an intent read too. */
-  idle: boolean;
 }
 
 /** A read in flight its view has not joined by then is not joined. */
@@ -75,19 +73,14 @@ function readKey(request: HeldReadRequest, userId: string | null): string {
 export interface HeldIntentRead {
   ageMs: number;
   answer: Promise<unknown>;
-  /** Sent by the idle prefetch, not a hover. */
-  idle: boolean;
 }
 
 export interface HeldReadSlot {
   /**
    * `intent`: sent before any click (fetch-on-intent); a click's send of the same read joins it only while in flight.
-   * `idle`: an intent read sent by the idle prefetch. Returns the read the slot now holds for this request (the one
-   * joined or the one sent), or null when none was sent.
+   * Returns the read the slot now holds for this request (the one joined or the one sent), or null when none was sent.
    */
-  send(request: HeldReadRequest, userId: string | null, seqAtSend?: number, intent?: boolean, idle?: boolean): TakenRead | null;
-  /** Whether the slot holds any read in flight (a new send would replace it). */
-  busy(): boolean;
+  send(request: HeldReadRequest, userId: string | null, seqAtSend?: number, intent?: boolean): TakenRead | null;
   take(request: HeldReadRequest, userId: string | null): TakenRead | null;
   /** As take, only while it is unanswered: an answer already in may predate changes made since (it is dropped). */
   takeInFlight(request: HeldReadRequest, userId: string | null): TakenRead | null;
@@ -99,7 +92,7 @@ export interface HeldReadSlot {
 export function createHeldRead(): HeldReadSlot {
   let held: Held | null = null;
   return {
-    send(request, userId, seqAtSend = 0, intent = false, idle = false) {
+    send(request, userId, seqAtSend = 0, intent = false) {
       try {
         const key = readKey(request, userId);
         if (held?.key === key && !held.failed) {
@@ -114,7 +107,7 @@ export function createHeldRead(): HeldReadSlot {
         }
         const ingressContext = captureReceiverPrivateIngressContext(userId);
         const sent = api.get(request.url, request.config);
-        const entry: Held = { key, request: sent, ingressContext, seqAtSend, sentAt: clock(), answeredAt: null, failed: false, intent, idle: intent && idle };
+        const entry: Held = { key, request: sent, ingressContext, seqAtSend, sentAt: clock(), answeredAt: null, failed: false, intent };
         // Its failure is its taker's to report (and not an unhandled rejection).
         sent.then(() => {
           entry.answeredAt = clock();
@@ -128,9 +121,6 @@ export function createHeldRead(): HeldReadSlot {
         held = null;
         return null;
       }
-    },
-    busy() {
-      return !!held && !held.failed && held.answeredAt === null && usable(held);
     },
     take(request, userId) {
       const entry = held;
@@ -149,7 +139,7 @@ export function createHeldRead(): HeldReadSlot {
     intentInFlight(request, userId) {
       const entry = held;
       if (!entry || !entry.intent || entry.answeredAt !== null || !usable(entry) || entry.key !== readKey(request, userId)) return null;
-      return { ageMs: clock() - entry.sentAt, answer: entry.request, idle: entry.idle };
+      return { ageMs: clock() - entry.sentAt, answer: entry.request };
     },
     reset() {
       held = null;

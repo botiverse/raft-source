@@ -1,9 +1,8 @@
-import type { MouseEvent } from "react";
-import type { ArtifactCard } from "@botiverse/raft-shared";
+import type { MouseEvent as ReactMouseEvent } from "react";
 
 import type { ArtifactOpenSource } from "./artifactAnalytics";
 import type { ArtifactLinkTarget } from "./artifactLinks";
-import { artifactCardSeed, rememberArtifactCard } from "./artifactOpenIntent";
+import { artifactCardSeed } from "./artifactOpenIntent";
 import { openArtifactInWindow } from "./artifactWindowOpening";
 import { findArtifactPlace, setArtifactReturnFocus, useArtifactViewerStore } from "./artifactViewerStore";
 import type { ArtifactCommentsOpening } from "./artifactViewerStore";
@@ -65,7 +64,7 @@ export function openArtifactInPlace(target: ArtifactLinkTarget, from: HTMLElemen
 }
 
 /** A plain primary click: Cmd/Ctrl, Shift and middle clicks are the browser's own (a new tab or window: its own page). */
-export function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
+export function isPlainPrimaryClick(event: Pick<ReactMouseEvent | MouseEvent, "button" | "metaKey" | "ctrlKey" | "shiftKey">): boolean {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey;
 }
 
@@ -76,28 +75,3 @@ export function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
  * In a conversation Activity opened it is `activity`, as for any opener.
  */
 export const ARTIFACT_CHIP_OPEN_SOURCE: ArtifactOpenSource = "message_chip";
-
-/**
- * A click on an Artifact link (its chip in a message's text, "Saved as
- * Artifact"): a plain primary click opens it in place (openArtifactInPlace)
- * instead of following the link, whose address is the Artifact's page
- * (`artifactUrl`), what Cmd/Ctrl, Shift and middle clicks open. The chip and
- * the card are separate elements, each with its own click: one click opens once.
- */
-export function openArtifactOnPlainClick(event: MouseEvent<HTMLElement>, target: ArtifactLinkTarget, source: ArtifactOpenSource = ARTIFACT_CHIP_OPEN_SOURCE): void {
-  if (!isPlainPrimaryClick(event)) return;
-  if (openArtifactInPlace(target, event.currentTarget, source)) event.preventDefault();
-}
-
-/**
- * A message's Artifact card (ArtifactMessageCard): in place, at its pinned
- * version, its card the viewer's header until its data is in. With comments
- * new to the reader, or from its comment count (`toComments`), on its
- * comments: the list open, on the first new one (xxchan, #proj-workspace:72934211).
- */
-export function openArtifactCardInPlace(card: ArtifactCard, from: HTMLElement, toComments = false): boolean {
-  rememberArtifactCard(card);
-  const firstNew = card.unseen && card.unseen.newComments > 0 ? card.unseen.firstNewComment ?? null : null;
-  const comments = toComments || firstNew !== null ? { at: firstNew } : undefined;
-  return openArtifactInPlace({ id: card.id, version: card.pinned ? card.version : null }, from, "message_card", null, comments);
-}

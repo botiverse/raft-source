@@ -161,3 +161,42 @@ test("every server module that runs sharp goes through withImageDecodeSlot", () 
   walk(src);
   assert.deepEqual(offenders, []);
 });
+
+// Attachment bytes are decoded by a native libvips process per image
+// (services/attachmentImageDecode, #raft-architecture:#72), never in this
+// process: incident 12-09, a malformed HEIC took the whole server down
+// through an in-process decoder.
+const ATTACHMENT_DECODE_MODULES = [
+  "routes/attachments.ts",
+  "services/attachmentUploadWriterService.ts",
+  "services/attachmentDirectUploadThumbnailService.ts",
+  "services/attachmentImageDecode/nativeThumbnail.ts",
+  "services/attachmentImageDecode/webpContainer.ts",
+  "lib/svgRaster.ts",
+];
+const importsModule = (source: string, name: string) =>
+  new RegExp(`(?:from|import|require)\\s*\\(?\\s*["']${name}["']`).test(source);
+
+test("the attachment thumbnail path never decodes in the server process", () => {
+  const src = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  for (const file of ATTACHMENT_DECODE_MODULES) {
+    const source = readFileSync(path.join(src, file), "utf8");
+    for (const decoder of ["sharp", "heic-decode"]) {
+      assert.equal(importsModule(source, decoder), false, `${file} must not import ${decoder}`);
+    }
+  }
+
+  // heic-decode (libheif as WASM) is gone from the server altogether.
+  const offenders: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|mts|js|mjs)$/.test(entry.name) && importsModule(readFileSync(full, "utf8"), "heic-decode")) {
+        offenders.push(path.relative(src, full));
+      }
+    }
+  };
+  walk(src);
+  assert.deepEqual(offenders, []);
+});

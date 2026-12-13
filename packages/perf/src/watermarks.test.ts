@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildCohort } from "./cohort";
 import { checkWatermarks, parseWatermarkFile, readCohort, readValues } from "./watermarks";
@@ -19,6 +21,26 @@ describe("checkWatermarks", () => {
   });
   it("no watermarks at all is not ok", () => {
     expect(checkWatermarks({ a: 1 }, { marks: {} }).ok).toBe(false);
+  });
+  it("supports min lower-bound watermarks (e.g. under_1s_pct pass rate) and combined min+max bounds", () => {
+    const passRateFile = parseWatermarkFile({
+      marks: {
+        "cold_routine.under_1s_pct": { min: 60 },
+        "cold_routine.open_to_content_p50_ms": { min: 100, max: 1000 },
+      },
+    });
+    expect(checkWatermarks({ "cold_routine.under_1s_pct": 60, "cold_routine.open_to_content_p50_ms": 850 }, passRateFile)).toMatchObject({
+      ok: true,
+      checked: 2,
+      breaches: [],
+    });
+    const breached = checkWatermarks({ "cold_routine.under_1s_pct": 42.5, "cold_routine.open_to_content_p50_ms": 1120 }, passRateFile);
+    expect(breached.ok).toBe(false);
+    expect(breached.breaches).toEqual([
+      { metric: "cold_routine.under_1s_pct", value: 42.5, min: 60, underBy: 17.5 },
+      { metric: "cold_routine.open_to_content_p50_ms", value: 1120, max: 1000, overBy: 120 },
+    ]);
+    expect(() => parseWatermarkFile({ marks: { a: { min: 200, max: 100 } } })).toThrow(/min \(200\) > max \(100\)/);
   });
 });
 
@@ -132,7 +154,14 @@ describe("readValues and readCohort", () => {
 describe("parseWatermarkFile", () => {
   it("reads the page and cohort the lines were set on, and refuses malformed ones", () => {
     expect(parseWatermarkFile({ page: { server: "qa", channel: "busy" }, marks: { a: { max: 1 } } }).page).toEqual({ server: "qa", channel: "busy" });
-    expect(parseWatermarkFile({ cohort: { browserWhere: "browser-run", edgeColo: "sin" }, marks: { a: { max: 1 } } }).cohort).toEqual({ browserWhere: "browser-run", edgeColo: "SIN" });
+    expect(parseWatermarkFile({ cohort: { browserWhere: "browser-run", edgeColo: "sin", maxBenchmarkMs: 7.5, minBenchmarkMs: 4 }, marks: { a: { max: 1 } } }).cohort).toEqual({
+      browserWhere: "browser-run",
+      edgeColo: "SIN",
+      maxBenchmarkMs: 7.5,
+      minBenchmarkMs: 4,
+    });
+    expect(() => parseWatermarkFile({ cohort: { maxBenchmarkMs: 0 }, marks: { a: { max: 1 } } })).toThrow(/maxBenchmarkMs must be > 0/);
+    expect(() => parseWatermarkFile({ cohort: { minBenchmarkMs: 8, maxBenchmarkMs: 7.5 }, marks: { a: { max: 1 } } })).toThrow(/minBenchmarkMs \(8\) > cohort\.maxBenchmarkMs \(7\.5\)/);
     expect(() => parseWatermarkFile({ cohort: {}, marks: { a: { max: 1 } } })).toThrow(/at least one constraint/);
     expect(() => parseWatermarkFile({ cohort: { browserWhere: "cloud" }, marks: { a: { max: 1 } } })).toThrow(/browserWhere/);
     expect(() => parseWatermarkFile({ page: {}, marks: { a: { max: 1 } } })).toThrow(/"page" must be/);
@@ -150,5 +179,41 @@ describe("parseWatermarkFile", () => {
     expect(() => parseWatermarkFile({ marks: { a: { max: "160ms" } } })).toThrow(/numeric "max"/);
     expect(() => parseWatermarkFile({ marks: { a: null } })).toThrow(/numeric "max"/);
     expect(() => parseWatermarkFile({})).toThrow(/no "marks"/);
+  });
+  it("Browser Run watermark files enforce maxBenchmarkMs=7.5 so slow-tier sessions return NOT COMPARABLE instead of false breaches", () => {
+    const slowCohort = buildCohort({
+      browserWhere: "browser-run",
+      edgeColo: "HKG",
+      hostCpuCount: 4,
+      hostBenchmarkMs: 9.0,
+      device: { browserCpuCount: 4, browserMemoryGb: 2, browserBenchmarkMs: 8.0 },
+    });
+    const ordinaryCohort = buildCohort({
+      browserWhere: "browser-run",
+      edgeColo: "TPE",
+      hostCpuCount: 4,
+      hostBenchmarkMs: 9.0,
+      device: { browserCpuCount: 4, browserMemoryGb: 2, browserBenchmarkMs: 6.6 },
+    });
+    for (const filename of [
+      "raft-web-pages-cold.browser-run.json",
+      "raft-web-pages-repeat.browser-run.json",
+      "raft-web-tasks-paginate.browser-run.json",
+    ]) {
+      const fullPath = resolve(import.meta.dirname, "../watermarks", filename);
+      const wf = parseWatermarkFile(JSON.parse(readFileSync(fullPath, "utf8")), filename);
+      expect(wf.cohort?.maxBenchmarkMs).toBe(7.5);
+      const slowRes = checkWatermarks({}, wf, wf.page, slowCohort);
+      expect(slowRes.ok).toBe(false);
+      expect(slowRes.checked).toBe(0);
+      expect(slowRes.breaches).toEqual([]);
+      expect(slowRes.cohortMatch).toBe("different");
+      expect(slowRes.cohortDiffers?.map((d) => d.field)).toEqual(["maxBenchmarkMs"]);
+
+      const okValues = Object.fromEntries(Object.keys(wf.marks).map((k) => [k, 1]));
+      const okRes = checkWatermarks(okValues, wf, wf.page, ordinaryCohort);
+      expect(okRes.ok).toBe(true);
+      expect(okRes.cohortMatch).toBe("same");
+    }
   });
 });

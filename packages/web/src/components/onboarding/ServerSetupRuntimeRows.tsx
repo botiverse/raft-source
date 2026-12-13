@@ -1,12 +1,11 @@
 import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { setClockTimeout } from "@botiverse/raft-shared";
+import { setClockTimeout, RUNTIME_INSTALL_COMMANDS } from "@botiverse/raft-shared";
 import { Check, ChevronRight, Copy, KeyRound } from "lucide-react";
 import { Badge, Separator, Status, TextLink } from "@botiverse/raft-ui";
 import SectionEyebrow from "../ui/SectionEyebrow";
 import RuntimeSignInNotice from "../machine/RuntimeSignInNotice";
-import { RUNTIME_INSTALL_COMMANDS } from "../machine/runtimeInstallCommands";
 import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import type { RuntimeSignInState } from "../../utils/runtimeSignInState";
 import type { ServerSetupRuntimeCatalogEntry } from "./ServerSetupComputerRuntimeStep";
@@ -18,11 +17,10 @@ export type ServerSetupRuntimeSignInTarget = {
   client?: RuntimeAuthClient;
 };
 
-export function RuntimeGroupLabel({ children, note }: { children: ReactNode; note?: string }) {
+export function RuntimeGroupLabel({ children }: { children: ReactNode }) {
   return (
     <div className="px-3.5 pb-1 pt-3">
       <SectionEyebrow>{children}</SectionEyebrow>
-      {note ? <span className="ml-2 text-caption text-foreground-hint">{note}</span> : null}
     </div>
   );
 }
@@ -126,15 +124,8 @@ export function RuntimeRow({
             />
           ) : runtime.detected ? (
             <p>
-              {/* Was a sentence plus a leading-space fragment concatenated in JSX.
-                  Two whole messages instead: a translation cannot be expected to
-                  produce a trailing clause that happens to start with a space. */}
               {formatMessage(
-                {
-                  id: runtime.id === "claude" && !signedOut
-                    ? "onboarding.computerRuntime.runtimeFoundBestTested"
-                    : "onboarding.computerRuntime.runtimeFound",
-                },
+                { id: "onboarding.computerRuntime.runtimeFound" },
                 {
                   computer: computerLabel,
                   b: (chunks: ReactNode) => <strong key="b" className="text-foreground">{chunks}</strong>,

@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import * as reminderService from "../apps/reminder/service";
 import type { TimeProvider } from "../apps/reminder/service";
 import { noopTracer, type Tracer } from "@botiverse/raft-shared";
@@ -111,7 +112,9 @@ export function startReminderArmWatchdog(
     }
   };
 
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running) return;
     running = true;
     try {

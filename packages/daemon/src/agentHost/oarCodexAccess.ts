@@ -354,7 +354,7 @@ export function codexAutoCacheEnv(workspace: string): Record<string, string> {
  * writable); repositories cloned into a folder inside the workspace commit.
  */
 export function codexAccessLaunchPlan(
-  ctx: Pick<SpawnContext, "agentId" | "config" | "workingDirectory" | "slockHome" | "worker">,
+  ctx: Pick<SpawnContext, "agentId" | "config" | "workingDirectory" | "sessionCwd" | "slockHome" | "worker">,
   appServerEnv: Readonly<Record<string, string | undefined>>,
   options: { facts?: CodexSandboxHostFacts; nativePermissionsSupported?: boolean; prepareRoot?: PrepareCodexWritableRoot; forbiddenBases?: readonly string[]; warn?: (line: string) => void } = {},
 ): CodexAccessLaunchPlan {
@@ -370,6 +370,13 @@ export function codexAccessLaunchPlan(
   const unavailable = codexSandboxUnavailableText(options.facts ?? { platform: process.platform });
   if (unavailable) throw codexAccessRefusal("codex_sandbox_unavailable", unavailable);
   const workspace = path.resolve(ctx.workingDirectory);
+  // #40 `raft worker start --cwd`: the session starts there, so it is Codex's own writable cwd, and the Worker's own
+  // directory (Raft's files for it, its caches) is added as a root. No root for a git worktree's common directory:
+  // Codex keeps the worktree's resolved gitdir read-only whatever the roots (probed on codex 0.174.0 with
+  // `codex sandbox`: index.lock "Read-only file system" with `<main>/.git` a writable root), so that root would make
+  // the main repository's hooks writable and still not let a commit through.
+  const sessionCwd = ctx.sessionCwd ? path.resolve(ctx.sessionCwd) : null;
+  const cwdRoots = sessionCwd ? [workspace] : [];
   const prepareRoot = options.prepareRoot ?? prepareCodexWritableRoot;
   const candidatesFor = codexAutoRaftWritableRootCandidates({
     agentId: ctx.agentId,
@@ -377,15 +384,15 @@ export function codexAccessLaunchPlan(
     ...(ctx.slockHome ? { fallbackRaftHome: ctx.slockHome } : {}),
     workerCliStateDir: ctx.worker?.cliStateDir ?? null,
   });
-  const guard: CodexWritableRootGuard = { forbiddenBases: options.forbiddenBases ?? [workspace, "/tmp", os.tmpdir()] };
-  const writableRoots: string[] = [];
+  const guard: CodexWritableRootGuard = { forbiddenBases: options.forbiddenBases ?? [workspace, ...(sessionCwd ? [sessionCwd, ...cwdRoots] : []), "/tmp", os.tmpdir()] };
+  const writableRoots: string[] = [...cwdRoots];
   for (const candidate of candidatesFor) {
     const root = prepareRoot(candidate, guard);
     if (root) writableRoots.push(root);
     // Dropped: the agent's raft commands that write there will fail on a read-only folder.
     else options.warn?.(`Raft folder ${path.join(candidate.base, ...candidate.parts)} wasn't made writable for Codex Auto (it failed the link, owner or location check); raft commands that write to it will fail.`);
   }
-  const writableHome = codexHomeInsideWritable(appServerEnv, workspace, [...guard.forbiddenBases, ...writableRoots]);
+  const writableHome = codexHomeInsideWritable(appServerEnv, sessionCwd ?? workspace, [...guard.forbiddenBases, ...(sessionCwd ? [sessionCwd] : []), ...writableRoots]);
   if (writableHome) throw codexAccessRefusal("codex_home_writable", codexHomeWritableText(writableHome));
   const env = codexAutoCacheEnv(workspace);
   const launchArgs = [

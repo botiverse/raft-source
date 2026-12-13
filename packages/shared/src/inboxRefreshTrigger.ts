@@ -30,6 +30,12 @@ export const INBOX_REFRESH_TRIGGERS = [
   "catch_up_retry",
   /** Not a socket event: `sync:resume` brought missed messages for a scope with a listed Activity row (#244). */
   "resume_gap",
+  /**
+   * Not a socket event: `sync:resume` answered `hasMore` (more missed than one
+   * answer carries, or a bounded catch-up that carried none, #proj-o11y:#61):
+   * the web re-reads its visible scopes and its Activity list.
+   */
+  "resume_has_more",
   /** `thread:updated` whose `replyCount` is more than one past the listed thread row's: replies it never saw (#244). */
   "reply_gap",
   /** Not a socket event: a row's set of live messages counted since its last served answer is full (#244). */
@@ -37,8 +43,8 @@ export const INBOX_REFRESH_TRIGGERS = [
   /**
    * The rows below re-read one row, never the list (`GET /api/channels/inbox?ids=`,
    * `X-Raft-Fetch-Reason: position_reread`): the per-row position rule
-   * (shared activityRowPosition.ts, inbox redesign step 2, web flag
-   * `inbox_row_position_v1`). A batched read carries its first row's trigger.
+   * (shared activityRowPosition.ts, inbox redesign step 2; the web flag
+   * `inbox_row_position_v1` is retired, always on). A batched read carries its first row's trigger.
    */
   /** A live message at or below its row's delivered position that this client had not applied: it may have committed after a higher seq. */
   "ambiguous_seq",
@@ -95,11 +101,29 @@ export const INBOX_REFRESH_TRIGGERS = [
    * `task:updated`: a task with a listed Activity row now waits on the reader
    * and the row doesn't say so, or says an older hand-over (it went to
    * someone else and back). Its `waiting` (shared taskWaitingOnYou.ts) is read
-   * only with the row: that one row is re-read (`?ids=`) where
-   * `inbox_row_position_v1` is on, else the list. Only where
+   * only with the row: that one row is re-read (`?ids=`;
+   * older webs with `inbox_row_position_v1` off re-read the list). Only where
    * `task_waiting_on_you_v0` is on.
    */
   "task_waiting",
+  /**
+   * The app's list re-reads (#raft-architecture:#67, mobile#6626, 1.38.0),
+   * split out of its `other`: an off-page `inbox_row` upsert or delete left
+   * the total unread count unknown (`hasMore`).
+   */
+  "offpage_unread_uncertain",
+  /** App: a remote Done for a row not on the loaded page. */
+  "remote_done_offpage",
+  /** App: a remote read for a row not on the loaded page. */
+  "remote_read_offpage",
+  /** App: a conversation's notification level changed. */
+  "notification_level",
+  /** App: a thread's followers changed (`thread:followers_updated`). */
+  "thread_followers",
+  /** App: a task with an Activity row was deleted. */
+  "task_deleted",
+  /** App: reminders changed. */
+  "reminders",
 ] as const;
 
 export type InboxRefreshTrigger = (typeof INBOX_REFRESH_TRIGGERS)[number];
@@ -121,7 +145,7 @@ export const INBOX_REFRESH_REFUSALS = [
   "not_listed",
   /** The list is not settled (not the plain All list, loading, a read in flight), or the row's facet group is not loaded. */
   "not_settled",
-  /** The patch would not leave the row complete (livePatchComplete), no live unread came with it, or the row has no seq yet. */
+  /** A listed row the per-row position rule does not take (a joint conversation), no live unread came with it, or the row has no seq yet. */
   "patch_incomplete",
   /** The incoming message has no safe seq (fail-closed). */
   "no_seq",
@@ -131,7 +155,7 @@ export const INBOX_REFRESH_REFUSALS = [
   "repeat",
   /** The row already shows this message and this delivery counted it again (a late count): the re-read confirms the count (#triage:#618). */
   "repeat_counted",
-  /** The patch was complete, but `inbox_message_inplace_v1` is off for this server (`eligible_sent`). */
+  /** Older webs only: the patch was complete, but `inbox_message_inplace_v1` was off for this server (`eligible_sent`); the flag is retired. */
   "flag_off",
   /** The row's set of live messages counted since its last served answer is full. */
   "counted_cap",
@@ -160,7 +184,7 @@ export const INBOX_INSERT_REFUSALS = [
   "reply_gap",
   /** The frame is another server's than the one on screen. */
   "other_server",
-  /** `inbox_row_position_v1` is off for the server. */
+  /** `inbox_row_position_v1` was off for the server (older webs only: the flag check is retired). */
   "flag_off",
   /** The list is not settled for an in-place change (a filter, facet, scope or search; loading; the saved page). */
   "not_settled",

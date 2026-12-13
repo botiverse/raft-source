@@ -13,6 +13,7 @@ import {
   parseAgentApiRateLimitedBody,
   refusalSentenceProblem,
   REFUSAL_CODE_PATTERN,
+  replaceAgentLineBreaks,
   type RaftHint,
   type RefusalBody,
 } from "@botiverse/raft-shared";
@@ -87,11 +88,34 @@ function problemsOf(input: RefusalInput): string[] {
 }
 
 /**
+ * A stored value or an App's text inside a sentence or a next step of
+ * Raft's: each line break in it (every character a reader may split a line
+ * on, RAFT_FRAME_BREAKS, and CRLF as one) becomes a space, so the rest of the
+ * value can't start a line of what a client prints (#wg-ax:#81). A value
+ * without a break is unchanged. refusalBody does this for a whole sentence,
+ * before it checks it, so a stored value never makes a refusal malformed;
+ * use it for a value that goes into `suggestedNextAction`, which may hold a
+ * command of Raft's on a later line and so is sent as it was composed, and in
+ * a sentence that is answered without refuse() (guard:
+ * services/columnZeroRefusalGuard.test.ts).
+ */
+export function oneLineValue(value: string): string {
+  return replaceAgentLineBreaks(String(value), " ");
+}
+
+/**
  * The body for a refusal: the envelope, `errorCode` for clients that read
  * that name, and `suggestedNextAction` written from `next` (the CLI form) for
  * clients that predate `next`.
  */
-export function refusalBody(input: RefusalInput): RefusalBody {
+export function refusalBody(given: RefusalInput): RefusalBody {
+  // One line, whatever a stored name or an App's answer inside it holds: a
+  // sentence has no line break of Raft's own, so every break in it came with
+  // a value. Folded first, then trimmed and checked: a stored value with a
+  // break makes a longer sentence, not a malformed refusal (outside production
+  // too, where a problem throws). A break written in a refusal's own source is
+  // caught where it is written: lib/refusalSentenceSource.structure.test.ts.
+  const input: RefusalInput = { ...given, error: oneLineValue(given.error).trim() };
   const problems = problemsOf(input);
   if (problems.length > 0) {
     const message = `[refusal] ${input.code}: ${problems.join("; ")}`;
@@ -100,7 +124,7 @@ export function refusalBody(input: RefusalInput): RefusalBody {
   }
   const step = input.suggestedNextAction ?? (input.next ? formatHint(input.next, "cli") : undefined);
   return {
-    error: input.error.trim(),
+    error: input.error,
     code: input.code,
     errorCode: input.code,
     ...(input.retryAfterSeconds !== undefined ? { retryAfterSeconds: Math.ceil(input.retryAfterSeconds) } : {}),

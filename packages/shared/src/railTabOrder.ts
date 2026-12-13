@@ -3,17 +3,13 @@
  * into their own order; that order is stored on their account (one order for
  * every server) and both server and web normalize it here.
  *
- * `assistant` is the personal assistant (RFC 075). It shows only where the
- * server's `personal_assistant` flag is on; elsewhere it keeps its place in the
- * saved order without being drawn, like a guest's Members.
- *
  * `apps` (2026-10-28, #proj-apps task #22): the server's Apps page, after
  * Computers; guests don't see it.
  *
  * `artifacts` (2026-11-04, #proj-workspace:#133): the Artifacts home page,
  * after Tasks; shown only where the server's `workspace_artifacts_v0` flag is on.
  */
-export const RAIL_TAB_IDS = ["search", "chat", "activity", "tasks", "artifacts", "members", "computers", "apps", "assistant"] as const;
+export const RAIL_TAB_IDS = ["search", "chat", "activity", "tasks", "artifacts", "members", "computers", "apps"] as const;
 
 export type RailTabId = (typeof RAIL_TAB_IDS)[number];
 

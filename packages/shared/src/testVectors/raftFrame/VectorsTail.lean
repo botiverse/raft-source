@@ -1,10 +1,24 @@
 /-
   The tail the vectors are printed with. Not a file Lean checks on its own:
   scripts/generate-raft-frame-vectors.ts writes RaftFrame.lean, then
-  `RaftFrame.vecInputs : List (List Nat)` (the inputs of
-  raftFrame.vectors.json), then this file, into one temporary file and runs
-  Lean on it. It evaluates the definitions; the only things proved here are
-  the two `example`s about `vecHead`.
+  `RaftFrame.vecInputs : List (List Nat)` and `RaftFrame.vecHeaderInputs :
+  List (List Nat)` (the inputs and headerInputs of raftFrame.vectors.json),
+  then this file, into one temporary file and runs Lean on it. It evaluates
+  the definitions; the only things proved here are the two `example`s about
+  `vecHead`.
+
+  Three things are printed, each under a line naming it:
+
+  `#valueCharExcluded`: every Unicode scalar value `valueChar` is false for,
+  in order.
+
+  `#headers`: for each header input `l` (one line, code points), what
+  `readValueHeader l` gives: [[0]] when it is refused, else
+  [1, a, b] followed by the key and the value of each field in order, where
+  a is 1 when `renderValueHeader` of what was read is `l` again, and b is 1
+  when the closed-alphabet reader `readHeader` reads `l` too.
+
+  `#vectors`, as follows.
 
   For each input `s` (code points), with one frame whose head is `vecHead` and
   whose body is `splitLines s`, seven outputs, every line a list of code points:
@@ -44,5 +58,24 @@ def vecOne (i : List Nat) : List (List (List Nat)) :=
     (splitLines s).map (fun l => match stripGutter l with
       | some c => 1 :: nats c
       | none => [0]) ]
+/-- Every scalar value `valueChar` is false for, in order. -/
+def valueCharExcluded : List Nat := Id.run do
+  let mut out : Array Nat := #[]
+  for n in [0:0x110000] do
+    if n < 0xD800 || 0xDFFF < n then
+      if !valueChar (Char.ofNat n) then out := out.push n
+  return out.toList
+def vecHeader (i : List Nat) : List (List Nat) :=
+  let l := toChars i
+  match readValueHeader l with
+  | none => [[0]]
+  | some h =>
+    [1, if renderValueHeader h == l then 1 else 0, if (readHeader l).isSome then 1 else 0]
+      :: (h.fields.map (fun f => [nats f.key.chars, nats f.val.chars])).flatten
 end RaftFrame
+#eval IO.println "#valueCharExcluded"
+#eval IO.println (repr RaftFrame.valueCharExcluded)
+#eval IO.println "#headers"
+#eval IO.println (repr (RaftFrame.vecHeaderInputs.map RaftFrame.vecHeader))
+#eval IO.println "#vectors"
 #eval IO.println (repr (RaftFrame.vecInputs.map RaftFrame.vecOne))

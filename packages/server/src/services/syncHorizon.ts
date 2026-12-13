@@ -40,6 +40,18 @@
 // client with more than the cap sends none and gets the full late arm. An
 // invalid list (not an array of UUIDs, or over the cap) is ignored as a whole;
 // held ids without since_horizon mean nothing and are ignored.
+//
+// Bounded catch-up (socket `sync:resume` only, #proj-o11y:#61; gate in
+// ./syncResumeCatchUp): a resume far behind on a server with many channels,
+// from a client that sent `catchUp: "refresh"` or a valid since_horizon, runs
+// the same statement without the page arm. It returns the late rows as above,
+// the horizon, and the largest seq its own snapshot sees; the cursor moves to
+// that seq (never below since_seq), and `hasMore: true` with
+// `horizonReset: true` sends the client to refetch its visible scope. So a
+// reset may also come with an empty page and its late rows, not only when the
+// late arm overflowed. A row at or below that seq whose transaction had not
+// finished has insert_xid >= H, so the next round's late arm returns it, as
+// for any page.
 
 import { sql, type SQL } from "drizzle-orm";
 import { getDb } from "../db/index";
@@ -172,6 +184,14 @@ export type SyncStartSnapshot = SyncHorizonSnapshot & {
   seq: number | null;
 };
 
+// messages.seq's sequence and its last value (text), NULL when the sequence
+// is missing or the role may not read it (pg_sequence_last_value needs SELECT
+// or USAGE; nextval alone can run on UPDATE). One catalog lookup and the
+// sequence's own page, no index or table read.
+const MESSAGES_SEQ_SOURCE = sql`(SELECT pg_get_serial_sequence('messages', 'seq')::regclass AS seq)`;
+const MESSAGES_SEQ_LAST_VALUE = sql`CASE WHEN q.seq IS NOT NULL AND has_sequence_privilege(q.seq, 'SELECT,USAGE')
+          THEN pg_sequence_last_value(q.seq)::text END`;
+
 /**
  * The latest page's starting horizon and, in the same statement, the seq it
  * goes with (SyncStartSnapshot.seq). The seq is an optimization: reading it
@@ -197,10 +217,9 @@ export async function readSyncStart(): Promise<SyncStartSnapshot> {
   try {
     const result = await getDb().execute(sql`
       SELECT pg_snapshot_xmin(s.snap)::text AS "horizon", pg_snapshot_xmax(s.snap)::text AS "xmax",
-        CASE WHEN q.seq IS NOT NULL AND has_sequence_privilege(q.seq, 'SELECT,USAGE')
-          THEN pg_sequence_last_value(q.seq)::text END AS "seq"
+        ${MESSAGES_SEQ_LAST_VALUE} AS "seq"
       FROM (SELECT pg_current_snapshot() AS snap) s,
-        (SELECT pg_get_serial_sequence('messages', 'seq')::regclass AS seq) q
+        ${MESSAGES_SEQ_SOURCE} q
     `);
     const row = result.rows[0] as { horizon?: unknown; xmax?: unknown; seq?: unknown } | undefined;
     const horizon = syncHorizonFromDatabase(row?.horizon);
@@ -208,6 +227,23 @@ export async function readSyncStart(): Promise<SyncStartSnapshot> {
   } catch (err) {
     console.warn("[syncHorizon] sync start seq unavailable:", serializeErrorForLog(err));
     return { ...(await readSyncHorizon()), seq: null };
+  }
+}
+
+/**
+ * The newest seq handed out to any message, on any server (messages_seq_seq
+ * has CACHE 1, so this is the global max seq allocated, committed or not);
+ * null when it is not known. Telemetry only (socket resume's seq_gap): it
+ * never throws, and a failed read is just null. Primary (getDb), like the
+ * sync statement it is read next to; on the replica it was 0.08 ms against
+ * 0.5-1 ms for SELECT max(seq) FROM messages, and the two agreed.
+ */
+export async function readMessagesSeqLastValue(): Promise<number | null> {
+  try {
+    const result = await getDb().execute(sql`SELECT ${MESSAGES_SEQ_LAST_VALUE} AS "seq" FROM ${MESSAGES_SEQ_SOURCE} q`);
+    return syncSeqFromDatabase((result.rows[0] as { seq?: unknown } | undefined)?.seq);
+  } catch {
+    return null;
   }
 }
 

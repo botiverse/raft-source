@@ -16,7 +16,7 @@ import type {
 import type { CreatorSummary } from "./agentStore";
 import type { AcceptedComputerUpgrade } from "../utils/computerUpgradeInFlight";
 import { currentTimeMs, normalizeComputerReleaseNotes } from "@botiverse/raft-shared";
-import type { ComputerReadiness, ReadinessAttention, ComputerInstallerRepairHint, ComputerUpgradeScopeUnavailable, ComputerReleaseNotes, ComputerRevocation, ComputerUpgradeDiskFull, ComputerUpgradeFailureHint, ComputerVersionGate, MachineDiskStatus, MachineMemoryStatus, MachineListRefusalFields, MachineWorkerRuntimesFields } from "@botiverse/raft-shared";
+import type { ComputerReadiness, ReadinessAttention, ComputerInstallerRepairHint, ComputerUpgradeScopeUnavailable, ComputerReleaseNotes, ComputerRevocation, ComputerUpgradeDiskFull, ComputerUpgradeFailureHint, ComputerVersionGate, MachineDiskStatus, MachineMemoryStatus, MachineListRefusalFields, MachineVoiceWorkerFields, MachineCodexRealtimeVoiceFields, MachineWorkerRuntimesFields } from "@botiverse/raft-shared";
 
 export interface MachineRuntimeDetection {
   status: "pending" | "complete" | "incomplete";
@@ -25,7 +25,7 @@ export interface MachineRuntimeDetection {
   updatedAtMs?: number;
 }
 
-export interface Machine extends MachineListRefusalFields, MachineWorkerRuntimesFields {
+export interface Machine extends MachineListRefusalFields, MachineWorkerRuntimesFields, MachineVoiceWorkerFields, MachineCodexRealtimeVoiceFields {
   id: string;
   name: string;
   description: string | null;
@@ -428,7 +428,7 @@ export const useMachineStore = create<MachineState>((set, get) => {
       if (!serverId) return;
       // Fire-and-forget: the daemon answers by re-emitting its capabilities, which
       // land through the normal machine:capabilities push. Nothing to await here.
-      await api.post(`/servers/${serverId}/machines/${machineId}/runtimes/rescan`);
+      await api.post(`/servers/${serverId}/machines/${machineId}/runtimes/rescan`, undefined, { headers: { "X-Server-Id": serverId } }); // `forServerId` may not be current (#141)
     },
 
     completeComputerRestart: (machineId, requestId, ok, error) => {
@@ -660,7 +660,7 @@ export const useMachineStore = create<MachineState>((set, get) => {
       const serverId = useServerStore.getState().current?.id;
       if (!serverId) throw new Error("No server selected");
       const { data } = await withSecondFactorStepUp(() => api.post(
-        `/servers/${serverId}/machines/${machineId}/rotate-key`,
+        `/servers/${serverId}/machines/${machineId}/rotate-key`, undefined, { headers: { "X-Server-Id": serverId } },
       ), "other");
       const newPrefix = data.apiKey.slice(0, 20);
       set((state) => ({

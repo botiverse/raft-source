@@ -4,14 +4,15 @@ import { isRailBrowserOwner, railBrowserOwner } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewRaftSignInBridge } from "@botiverse/raft-shared";
 
 import { lazyDialog } from "../../boot/deferredUi";
-import { showToast } from "../../components/toastBridge";
 import { useAuthStore } from "../../store/authStore";
 import { useRailPlacesStore } from "../../store/railPlacesStore";
 import { useServerStore } from "../../store/serverStore";
-import { afterShownPageLoads, shownBrowserOwner } from "../webPreview/browserViews";
+import { shownBrowserOwner } from "../webPreview/browserViews";
+import { browserOf, useBrowserTabsStore } from "../webPreview/browserTabsStore";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { desktopBrowserSignInRequest, isRegisteredReturnAddress, lookUpSignInAppFirst, registeredReturnAddresses } from "./desktopBrowserSignInRequest";
 import { approveWithoutConfirm, firstSignInLookupServer, signInDecidedBy, signInSkipTarget } from "./desktopBrowserSignInSkip";
+import { SIGNED_IN_NOTICE_MS, useSignedInNoticeStore } from "./signedInNoticeStore";
 import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest";
 import type { SignInLookup } from "./desktopBrowserSignInSkip";
 
@@ -39,9 +40,20 @@ function railAppAsking(fallback: string | null): string | null {
   return app?.name ?? fallback;
 }
 
+/**
+ * Where "signed in with Raft" shows for the page that shows now (the one that asked): an App in the main area on its
+ * rail item (its owner), a page beside a conversation in its tab's address row (the tab's id); null where none shows.
+ */
+function signedInNoticePlace(): string | null {
+  const owner = shownBrowserOwner();
+  if (owner === null) return null;
+  if (isRailBrowserOwner(owner)) return owner;
+  return browserOf(useBrowserTabsStore.getState(), owner)?.activeId ?? null;
+}
+
 function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
   const { formatMessage } = useIntl();
-  // The toast is worded in the language at the time of the sign-in; read through a ref so the listener stays put.
+  // The announcement is worded in the language at the time of the sign-in; read through a ref so the listener stays put.
   const formatRef = useRef(formatMessage);
   useEffect(() => {
     formatRef.current = formatMessage;
@@ -52,8 +64,9 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
   const [shown, setShown] = useState<ShownRequest | null>(null);
   /** The request whose App is being looked up before anything is shown, if any. */
   const checking = useRef<string | null>(null);
-  /** A sign-in toast waiting for the page it signed in to load (afterShownPageLoads), cancelled on unmount. */
-  const toastWait = useRef<(() => void) | null>(null);
+  /** What the screen reader is told once, after a sign-in without the sheet (a live region always there, so it is heard). */
+  const [announced, setAnnounced] = useState("");
+  const announceEnd = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Listening before the shell is armed: no request can arrive unheard.
   useEffect(() => {
@@ -95,13 +108,14 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
           if (url && useAuthStore.getState().user?.id === account) {
             checking.current = null;
             bridge.complete(request.requestId, url);
-            // Once the page it signed in has loaded: a toast over the page shows a still of it for the toast's life,
-            // and taken now that still is the page on its way, blank (afterShownPageLoads).
-            toastWait.current?.();
-            toastWait.current = afterShownPageLoads(() => {
-              toastWait.current = null;
-              showToast({ type: "success", title: formatRef.current({ id: "desktopBrowserSignIn.signedInWithoutAsking" }, { app: skip.name }) });
-            });
+            // Said beside the page, never over it (#proj-workspace:#496): a toast over the page hid its native view
+            // for the toast's life, so the page took no press. The address row of its tab, or the App's rail item
+            // for an App in the main area; the screen reader hears it once.
+            const place = signedInNoticePlace();
+            if (place !== null) useSignedInNoticeStore.getState().show(place, skip.name);
+            setAnnounced(formatRef.current({ id: "desktopBrowserSignIn.signedInWithoutAsking" }, { app: skip.name }));
+            if (announceEnd.current) clearTimeout(announceEnd.current);
+            announceEnd.current = setTimeout(() => setAnnounced(""), SIGNED_IN_NOTICE_MS);
             return;
           }
         }
@@ -123,8 +137,8 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
       offRequest();
       offClosed();
       checking.current = null;
-      toastWait.current?.();
-      toastWait.current = null;
+      if (announceEnd.current) clearTimeout(announceEnd.current);
+      announceEnd.current = null;
     };
   }, [bridge]);
 
@@ -157,17 +171,21 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
     setShown(null);
   }, [bridge, requestId]);
 
+  const announcement = <span role="status" className="sr-only" data-testid="desktop-browser-signed-in-announcement">{announced}</span>;
   // A request raised for another account is never shown to this one (the shell has dropped it too).
-  if (!shown || shown.accountId !== accountId) return null;
+  if (!shown || shown.accountId !== accountId) return announcement;
   return (
-    <DesktopBrowserSignInSheet
-      key={shown.requestId}
-      request={shown}
-      preferredServerId={shown.serverId}
-      railApp={shown.railApp}
-      onResult={handleResult}
-      onClose={handleClose}
-    />
+    <>
+      {announcement}
+      <DesktopBrowserSignInSheet
+        key={shown.requestId}
+        request={shown}
+        preferredServerId={shown.serverId}
+        railApp={shown.railApp}
+        onResult={handleResult}
+        onClose={handleClose}
+      />
+    </>
   );
 }
 
@@ -179,8 +197,8 @@ function SignInHost({ bridge }: { bridge: DesktopWebPreviewRaftSignInBridge }) {
  * tells it when nobody is signed in (`signedOut`), and
  * shows the consent sheet for each request the shell raises, unless the person
  * already consented to that App for everything it asks, where the sheet would
- * sign them in: that one is approved without the sheet, and a toast says so
- * (desktopBrowserSignInSkip.ts). In a browser, or
+ * sign them in: that one is approved without the sheet (desktopBrowserSignInSkip.ts), said beside the page, never
+ * over it: in its tab's address row, or on the App's rail item (SignedInWithRaftNotice). In a browser, or
  * on a shell without `webPreview.raftSignIn`, it is nothing.
  */
 export function DesktopBrowserSignInHost() {

@@ -75,6 +75,13 @@ const KNOWN_DRIFT: ReadonlyArray<readonly [string, readonly string[]]> = [
   // label–value card (#wg-apps-ux:#33), so no "Account" string drifts any more. @Hasaki's ruling of
   // 2026-11-26 (#proj-i18n:91e67fce) stands: Raft's own account is 账户, an external service's 账号.
   ["Back", ["上一步", "返回"]],
+  // @Hasaki 2026-12-02 (zh-cn copy owner, dm Kate↔Hasaki 7ff16278 / e9cf1273), ruled: "Discard" has two senses.
+  // 放弃 = give up unsaved edits (the agent profile editor, under its 「放弃更改？」 title);
+  // 丢弃 = throw away something that already exists: a just-created external agent and its
+  // credential, or a retained voice recording that failed to transcribe (wording confirmed by
+  // Kirby). Ruled-permanent. agent.scopes.discard (放弃更改) left the row: its English became
+  // "Discard changes", matching message.chatPanel.overflow.discardChanges.
+  ["Discard", ["丢弃", "放弃"]],
   // @artin/@AngLee 2026-08-04 ruled REVERSAL: reasoning-effort VALUES are model
   // parameter enums and stay English (Low/Medium/...), reversing the F1
   // translation (低/中/...). "Medium" now diverges: effort value -> Medium

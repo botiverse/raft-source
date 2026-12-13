@@ -7,6 +7,7 @@ import type { AuthRestoreEvent, AuthRestoreState } from "../utils/authRestoreMac
 import { authTokenSync } from "../utils/authTokenSync";
 import { accessTokenSubject } from "../utils/hostAccessTokenSync";
 import { forgetActionCardFormDrafts } from "./actionCardFormDrafts";
+import { notifyVoiceDictationSessionCleared } from "./voiceDictationReusablePoolSignals";
 import { useAnnouncementStore } from "./announcementStore";
 import { forgetDrafts } from "./draftStorage";
 import { resetActorResolve } from "./localTables/actorResolve";
@@ -104,6 +105,7 @@ export function purgePreviousAccountState(
   forgetLocalUser(previousPersonId);
   forgetDrafts(previousPersonId);
   forgetActionCardFormDrafts();
+  notifyVoiceDictationSessionCleared("account_switch");
   clearUnpurgedPersonId(nextPersonId);
 }
 
@@ -254,6 +256,7 @@ export function installAuthCrossTabSync<TState extends AuthCrossTabState>(
     resetStoresForAccountSwitch();
     forgetDrafts(previousPersonId);
     forgetActionCardFormDrafts();
+    notifyVoiceDictationSessionCleared("cross_tab_logout");
     clearUnpurgedPersonId(null);
     useAuthStore.setState((state) => ({
       ...state,

@@ -1,5 +1,6 @@
 import { createTextSelectionAnchor } from "@botiverse/raft-ui";
 import type { TextSelectionAnchor } from "@botiverse/raft-ui";
+import { selectedSource } from "./quoteSourceRange";
 import { getTextSelectionWithinElement } from "./messageScopedSelection";
 
 export const MESSAGE_SELECTION_SHORTCUT_ATTR = "data-message-selectable";
@@ -12,6 +13,9 @@ export interface MessageSelectionShortcutTarget {
   authorType?: "user" | "agent" | "external_projection" | "system";
   createdAt?: string;
   text: string;
+  quoteText: string;
+  quoteIsCurrent: () => boolean;
+  hasSource: boolean;
   messageBody: HTMLElement;
   anchor: TextSelectionAnchor;
 }
@@ -73,6 +77,8 @@ export function getMessageSelectionShortcutTarget(selection: Selection | null): 
   }
   const messageBody = resolveSingleMessageBody(range);
   if (!messageBody) return null;
+  const previews = messageBody.querySelectorAll("[data-quote-reply-preview='true']");
+  if ([...previews].some((preview) => rangeIntersectsNode(range, preview))) return null;
 
   const quoteChannelId = messageBody.dataset.quoteChannelId;
   if (!quoteChannelId) return null;
@@ -90,13 +96,25 @@ export function getMessageSelectionShortcutTarget(selection: Selection | null): 
       ? rawAuthorType
       : undefined;
 
+  const selectedRange = range.cloneRange();
+  if (!messageBody.contains(selectedRange.startContainer)) selectedRange.setStart(messageBody, 0);
+  if (!messageBody.contains(selectedRange.endContainer)) selectedRange.setEnd(messageBody, messageBody.childNodes.length);
+  const source = selectedSource(selectedRange, messageBody);
+  const messageId = messageBody.dataset.messageId;
+  const visible = selectedRange.toString();
   return {
-    messageId: messageBody.dataset.messageId ?? null,
+    messageId: messageId ?? null,
     quoteChannelId,
     authorName: messageBody.dataset.quoteAuthorName || undefined,
     authorType,
     createdAt: messageBody.dataset.quoteCreatedAt || undefined,
     text,
+    quoteText: source ?? text,
+    hasSource: source !== null,
+    quoteIsCurrent: () => messageBody.isConnected && messageBody.matches(MESSAGE_SELECTION_SHORTCUT_SELECTOR)
+      && messageBody.dataset.messageId === messageId
+      && messageBody.dataset.quoteChannelId === quoteChannelId && selectedRange.toString() === visible
+      && selectedSource(selectedRange, messageBody) === source,
     messageBody,
     anchor,
   };

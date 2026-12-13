@@ -1,6 +1,7 @@
-import { memo, useMemo } from "react";
+import { memo, Suspense, useEffect, useMemo, useRef } from "react";
 import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
+import { lazyDeferred } from "../../boot/deferredUi";
 import { selectTypingAgentIds, useAgentTyping, useAgentTypingStore } from "../../store/agentTypingStore";
 import { useAgentStore } from "../../store/agentStore";
 import { useAppearanceStore } from "../../store/appearanceStore";
@@ -13,6 +14,12 @@ import { useConversationWorkerLineAgentIds } from "./conversationWorkerState";
 import { WorkerConversationLine } from "./WorkerConversationLine";
 import type { WorkerLineAgent } from "./WorkerConversationLine";
 import type { WorkerConversationTarget } from "./conversationWorkerState";
+import { useConversationFailedTurns, useHasConversationFailedTurns, useResolvedFailedTurnRows } from "./conversationFailedTurnState";
+import { failedTurnHintSeparator, formatFailedTurnNotice } from "./failedTurnCopy";
+
+const AgentFailedTurnSegment = lazyDeferred(() =>
+  import("./AgentFailedTurnLine").then((mod) => ({ default: mod.AgentFailedTurnSegment })),
+);
 
 /**
  * Agent typing line (raft-design 0042, stdrc #proj-chat:ce40cff2): who is
@@ -102,22 +109,26 @@ function useAgentTypingShown(channelId: string | null | undefined, parentMessage
  * bottom, the list's container sets `--select-mode-reserve` (the toolbar's
  * room, SELECT_MODE_LIST_RESERVE_CLASS) and both sit that much higher.
  */
+/** CSS variable written onto the list container by ResizeObserver so multi-line failed notices never cover the last message. */
+const TYPING_LINE_HEIGHT_VAR = "--agent-typing-line-height";
+
 export const ABOVE_AGENT_TYPING_LINE_CLASS = [
   "[--message-list-bottom-inset:var(--select-mode-reserve,0px)]",
-  "peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+--spacing(6))]",
+  "peer-data-[agent-typing=shown]/agent-typing:[--message-list-bottom-inset:calc(var(--select-mode-reserve,0px)+var(--agent-typing-line-height,--spacing(6)))]",
 ].join(" ");
 
 /**
  * For the list's end fade (raft-ui MessageListEndFade, rendered after
  * AgentTypingLine in the same container): while the line shows, the fade
- * grows by the line's 24px row and that row is solid panel colour, so the
- * line gets its own ground and the same fade runs above it. A message
- * scrolled under the line no longer shows through it. CSS only, like the
- * jump controls above; no motion, like the line itself.
+ * grows by the line's actual height (24px for one line, taller when a failed
+ * turn sentence wraps) and that band is solid panel colour, so the line gets
+ * its own ground and the same fade runs above it. A message scrolled under
+ * the line no longer shows through it. CSS only, like the jump controls above;
+ * no motion, like the line itself.
  */
 export const END_FADE_UNDER_AGENT_TYPING_LINE_CLASS = [
-  "peer-data-[agent-typing=shown]/agent-typing:h-[calc(var(--spacing-timeline-section)-(--spacing(2))+(--spacing(6)))]",
-  "peer-data-[agent-typing=shown]/agent-typing:[--tw-gradient-from-position:--spacing(6)]",
+  "peer-data-[agent-typing=shown]/agent-typing:h-[calc(var(--spacing-timeline-section)-(--spacing(2))+var(--agent-typing-line-height,--spacing(6)))]",
+  "peer-data-[agent-typing=shown]/agent-typing:[--tw-gradient-from-position:var(--agent-typing-line-height,--spacing(6))]",
 ].join(" ");
 
 /**
@@ -162,6 +173,8 @@ export const AgentTypingLine = memo(function AgentTypingLine({
   const { formatMessage } = useIntl();
   const typing = useTypingAgents(channelId, parentMessageId);
   const working = useChannelWorkingAgents(workingAgentIdKey);
+  const { notices: failedNotices, nowMs: failedNowMs } = useConversationFailedTurns(channelId, parentMessageId);
+  const failedRows = useResolvedFailedTurnRows(failedNotices, workerAgents);
   const typingSentence = formatAgentTypingSentence(formatMessage, "typing", typing.map((agent) => agent.agentName));
   const inChannel = workingAgentIdKey !== undefined;
   const { faces, rows, typingIds } = useMemo(() => {
@@ -182,19 +195,88 @@ export const AgentTypingLine = memo(function AgentTypingLine({
       ? formatMessage({ id: "message.agentTyping.workingHere" }, { count: faces.length })
       : formatMessage({ id: "message.agentTyping.typingAndOthers" }, { typing: typingSentence, others });
   const shown = shownFaces.length > 0;
-  // Worker v1: one line in this slot (Kirby): while anyone types here the typing line has it; the Worker line
-  // comes back once the message lands.
-  const workerLineShown = useWorkerLineShown(workerConversation, typingIds) && !shown;
+  const failedShown = failedRows.length > 0;
+  const failedAnnouncement = useMemo(() => {
+    if (failedRows.length === 0) return "";
+    if (failedRows.length === 1) {
+      const row = failedRows[0]!;
+      const formatted = formatFailedTurnNotice(formatMessage, row.notice, row.agentName, failedNowMs);
+      return formatted.othersHint
+        ? `${formatted.sentence}${failedTurnHintSeparator(formatted.sentence)}${formatted.othersHint}`
+        : formatted.sentence;
+    }
+    return formatMessage({ id: "message.failedTurn.multipleTrigger" }, { count: failedRows.length });
+  }, [failedNowMs, failedRows, formatMessage]);
+  const statusAnnouncement = failedAnnouncement && typingSentence
+    ? `${failedAnnouncement} · ${typingSentence}`
+    : failedAnnouncement || typingSentence;
+  // Worker v1: one line in this slot (Kirby): while anyone types or a failed-turn notice shows here,
+  // they have the slot; the Worker line comes back once cleared.
+  const workerLineShown = useWorkerLineShown(workerConversation, typingIds) && !shown && !failedShown;
+  const anyLineShown = shown || failedShown;
+  const outerRef = useRef<HTMLDivElement | null>(null);
+  const lineRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const host = outerRef.current?.parentElement;
+    const line = lineRef.current;
+    if (!host) return;
+    if (!anyLineShown || !line) {
+      host.style.removeProperty(TYPING_LINE_HEIGHT_VAR);
+      return;
+    }
+    const syncHeight = () => {
+      const measured = Math.ceil(line.getBoundingClientRect().height || line.offsetHeight);
+      if (measured > 0) host.style.setProperty(TYPING_LINE_HEIGHT_VAR, `${measured}px`);
+    };
+    syncHeight();
+    if (typeof ResizeObserver === "undefined") {
+      return () => { host.style.removeProperty(TYPING_LINE_HEIGHT_VAR); };
+    }
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(line);
+    return () => {
+      observer.disconnect();
+      host.style.removeProperty(TYPING_LINE_HEIGHT_VAR);
+    };
+  }, [anyLineShown, failedRows, sentence]);
   return (
     <div
-      data-agent-typing={shown || workerLineShown ? "shown" : undefined}
+      ref={outerRef}
+      data-agent-typing={anyLineShown || workerLineShown ? "shown" : undefined}
       className="peer/agent-typing pointer-events-none absolute inset-x-0 bottom-[var(--select-mode-reserve,0px)] z-float"
     >
-      <span role="status" data-testid="agent-typing-status" className="sr-only">{typingSentence}</span>
-      {/* Always mounted (it reads and listens); it draws nothing while someone types here. */}
-      <WorkerConversationLine target={workerConversation} typingAgentIds={typingIds} agentById={workerAgents} inkClassName={LINE_INK} hidden={shown} />
-      <div data-testid="agent-typing-line" className="relative h-6" hidden={!shown}>
-        {shown && inChannel ? (
+      <span role="status" data-testid="agent-typing-status" className="sr-only">{statusAnnouncement}</span>
+      {/* Always mounted (it reads and listens); it draws nothing while someone types or failed here. */}
+      <WorkerConversationLine target={workerConversation} typingAgentIds={typingIds} agentById={workerAgents} inkClassName={LINE_INK} hidden={anyLineShown} />
+      <div ref={lineRef} data-testid="agent-typing-line" className={failedShown ? "relative min-h-6" : "relative h-6"} hidden={!anyLineShown}>
+        {failedShown ? (
+          <div className="flex min-h-6 min-w-0 flex-wrap items-start gap-x-1.5 gap-y-0.5 px-5 py-0.5">
+            <Suspense fallback={null}>
+              <AgentFailedTurnSegment rows={failedRows} nowMs={failedNowMs} mutedInkClassName={LINE_INK} />
+            </Suspense>
+            {shown && inChannel ? (
+              <>
+                <span aria-hidden="true" className={`${LINE_INK} shrink-0`}>·</span>
+                <WorkingNowPopover
+                  items={rows}
+                  typingAgentIds={typingIds}
+                  label={sentence}
+                  side="top"
+                  align="start"
+                  testId="agent-typing-trigger"
+                  className={`group pointer-events-auto -mx-1 inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left ${LINE_INK} outline-none focus-visible:shadow-focus open-popup:bg-fill-medium`}
+                >
+                  <span className="min-w-0 truncate decoration-[1.5px] underline-offset-[3px] group-hover:underline">{sentence}</span>
+                </WorkingNowPopover>
+              </>
+            ) : shown ? (
+              <>
+                <span aria-hidden="true" className={`${LINE_INK} shrink-0`}>·</span>
+                <span aria-hidden="true" className={`min-w-0 truncate ${LINE_INK}`}>{sentence}</span>
+              </>
+            ) : null}
+          </div>
+        ) : shown && inChannel ? (
           <div className="absolute inset-x-5 bottom-0 flex h-6 min-w-0 items-center">
             <WorkingNowPopover
               items={rows}
@@ -203,7 +285,7 @@ export const AgentTypingLine = memo(function AgentTypingLine({
               side="top"
               align="start"
               testId="agent-typing-trigger"
-              className={`group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left ${LINE_INK} outline-none focus-visible:shadow-focus`}
+              className={`group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left ${LINE_INK} outline-none focus-visible:shadow-focus open-popup:bg-fill-medium`}
             >
               <WorkingFaces items={faces} still testId="agent-typing-faces" />
               <span className="min-w-0 truncate decoration-[1.5px] underline-offset-[3px] group-hover:underline">{sentence}</span>
@@ -259,8 +341,11 @@ export const AgentTypingListEnd = memo(function AgentTypingListEnd({
   const typingIds = useAgentTyping(visible ? channelId : null, parentMessageId);
   const typingIdSet = useMemo(() => new Set(typingIds), [typingIds]);
   const workerLine = useWorkerLineShown(workerConversation, typingIdSet);
-  // One line in the slot, whichever it is.
-  return typing || working || workerLine ? <div aria-hidden="true" data-testid="agent-typing-list-end" className="h-7.5" /> : null;
+  const failedTurns = useHasConversationFailedTurns(channelId, parentMessageId);
+  // One line in the slot, whichever it is; tracks wrapped failed-turn height via --agent-typing-line-height.
+  return typing || working || workerLine || failedTurns ? (
+    <div aria-hidden="true" data-testid="agent-typing-list-end" className="min-h-7.5 h-[calc(var(--agent-typing-line-height,24px)+6px)]" />
+  ) : null;
 });
 
 /** Whether the conversation's Worker line shows: an agent with a Worker state there that is not typing there. */

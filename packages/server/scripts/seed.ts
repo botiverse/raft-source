@@ -17,6 +17,8 @@ import argon2 from "argon2";
 import * as schema from "../src/db/schema";
 import { AGENT_FOCUS_FEATURE_FLAG_KEY, APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY, CONTINUATIONS_PILOT_FEATURE_FLAG_KEY, INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { buildSearchText } from "../src/services/searchTokenizer";
+import type { DatabaseExecutor } from "../src/db";
+import { fillJointMembersFromChannelHumans } from "../src/test/jointMemberFill";
 import { getStorage } from "../src/services/storageService";
 import { applyDevSeedOnboardingFixture } from "./devSeedOnboarding";
 import { explicitSeedPassword, resetExistingSeedUserPassword, seedPassword } from "./devSeedPassword";
@@ -47,7 +49,6 @@ const {
   userSaved,
   announcements,
   featureFlags,
-  dmChannelIdentities,
   rapAppConfigs,
   inboxNotificationFacts,
   jointChannels,
@@ -1389,6 +1390,11 @@ async function main() {
       await addHumanToChannel(hostJointChannel.id, seededUser.id);
       await addHumanToChannel(partnerJointChannel.id, seededUser.id);
     }
+    // A joint's people are its J members (joint_channel_members), which the
+    // services' own joins write beside channel_humans; a channel_humans row alone
+    // admits no one to a joint copy since #17764, so without this the Postgres
+    // inbox leaves qa-joint out and the seeded RisingWave parity check fails.
+    await fillJointMembersFromChannelHumans([jointChannel.id], db as unknown as DatabaseExecutor);
     await addAgentToChannel(hostJointChannel.id, codexAgent.id);
     await addAgentToChannel(partnerJointChannel.id, isolationNoMachineAgent.id);
     await ensureMessage({
@@ -2417,8 +2423,6 @@ async function main() {
       { key: AGENT_FOCUS_FEATURE_FLAG_KEY, description: "Focus: an agent keeps up to three threads, DMs or task conversations in focus with raft focus and raft unfocus", randomizationUnit: "server" as const, defaultEnabled: false },
       // As migration app_notification_wake_rules_flag inserts it: off until a server rule turns it on.
       { key: APP_NOTIFICATION_WAKE_RULES_FEATURE_FLAG_KEY, description: "App notification wake rules: Raft decides whether an App event wakes the agent, from its follow and mute choices, the relation and the categories its App declares", randomizationUnit: "server" as const, defaultEnabled: false },
-      // On here: the seeded owner has a personal assistant (step 12), so a preview shows its otter.
-      { key: "personal_assistant", description: "Personal assistant (Ottie) for each person", randomizationUnit: "server" as const, defaultEnabled: true },
     ];
     for (const flag of devFeatureFlags) {
       const [existing] = await db.select().from(featureFlags).where(eq(featureFlags.key, flag.key)).limit(1);
@@ -2433,47 +2437,6 @@ async function main() {
           salt: flag.key,
         });
         console.error(`Seeded feature flag: ${flag.key}`);
-      }
-    }
-
-    // 12. The dev owner's personal assistant (#proj-assistant:#24): Ottie and
-    // its DM with the owner, as createMyAssistant makes them, so a preview
-    // opens with the otter on the composer. Stopped like the other seeded
-    // agents, and never provisioned on a hosted runtime: opening it shows the
-    // DM; nothing answers unless someone starts it.
-    {
-      const ASSISTANT_NAME = "developer-assistant";
-      let [assistant] = await db.select().from(agents).where(and(eq(agents.serverId, server.id), eq(agents.assistantOwnerUserId, user.id), isNull(agents.deletedAt))).limit(1);
-      if (!assistant) {
-        [assistant] = await db.insert(agents).values({
-          serverId: server.id,
-          name: ASSISTANT_NAME,
-          displayName: "Ottie",
-          avatarUrl: "pixel:ottie",
-          description: `Personal assistant of @${user.name}.`,
-          creatorType: "user",
-          creatorId: user.id,
-          assistantOwnerUserId: user.id,
-          assistantSendAsOwner: true,
-          status: "stopped",
-          model: "sonnet",
-          runtime: "claude",
-          // Never on a Computer (agents_assistant_not_on_machine, #13384).
-        }).returning();
-        console.error(`Created personal assistant: ${assistant.name}`);
-      } else {
-        console.error(`Personal assistant already exists: ${assistant.name}`);
-      }
-      await db.insert(serverAgentMembers).values({ serverId: server.id, agentId: assistant.id, role: "member", joinedAt: assistant.createdAt ?? new Date(), updatedAt: new Date() }).onConflictDoNothing();
-      // The DM, found as channelService.findHumanAgentDmChannelId finds it: by its identity row.
-      const peerKey = [user.id, assistant.id].sort().join(":");
-      const [identity] = await db.select().from(dmChannelIdentities).where(and(eq(dmChannelIdentities.serverId, server.id), eq(dmChannelIdentities.kind, "human_agent"), eq(dmChannelIdentities.peerKey, peerKey))).limit(1);
-      if (!identity) {
-        const [dm] = await db.insert(channels).values({ serverId: server.id, name: `dm-${assistant.name}`, type: "dm" }).returning();
-        await db.insert(dmChannelIdentities).values({ channelId: dm.id, serverId: server.id, kind: "human_agent", peerKey });
-        await db.insert(channelHumans).values({ channelId: dm.id, userId: user.id, joinedAt: SEED_JOINED_AT }).onConflictDoNothing();
-        await db.insert(channelAgents).values({ channelId: dm.id, agentId: assistant.id }).onConflictDoNothing();
-        console.error(`Created DM with the personal assistant: ${dm.name}`);
       }
     }
 

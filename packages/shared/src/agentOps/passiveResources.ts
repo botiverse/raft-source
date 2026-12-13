@@ -27,8 +27,11 @@
 //   context (or after the version moved) and a short form, or nothing,
 //   after that.
 
-import { foldAgentOneLineText, formatAgentSenderRef, type AgentExternalSender } from "../agentMessageText";
-import { agentChannelRef, channelVisibility } from "../agentText/server";
+import { foldAgentOneLineText, formatAgentSenderRef, type AgentExternalSender, type AgentFormerSender } from "../agentMessageText";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "../agentText/attachedFrames";
+import { raftHoldsLineBreak, raftOneLineValue } from "../agentText/attachedFramesWrite";
+import { AGENT_ROW_UNPRINTABLE, formatAgentRowTextsUnder, hasAgentRowText, type AgentRowText } from "../agentText/rowText";
+import { agentChannelRef, channelVisibility, framedAccount, framedChannel } from "../agentText/server";
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "./hint";
 
 export type PassiveResourcePolicy = "hold" | "once";
@@ -175,6 +178,8 @@ export function elideSeenSenderDescriptions<T>(
   const claimed: Array<{ id: string; rev: string }> = [];
   const out = messages.map((m) => {
     const { type, name, description, timezone } = access.get(m);
+    // A sender with no name to key by is left as it is: so is one the Server marks as not a live account, whose
+    // description is never printed (the caller's `get` gives it no name), so it claims nothing for that name.
     if (!name || (!description && !timezone)) return m;
     const id = senderObservationId(type, name);
     const rev = senderRev(description, timezone);
@@ -197,6 +202,8 @@ export interface ThreadWindowMessage {
   sender?: string | null;
   /** The sender is not a Raft account (the message's `external_sender`, narrowed); the preview then reads `slack:"Cindy Z"`, never `@…`. */
   externalSender?: AgentExternalSender | null;
+  /** The Server marks the sender as not a live account (agentFormerSenderOf): the preview reads that fixed word, never `@name`. */
+  former?: AgentFormerSender | null;
   /** ISO time, shown as UTC `MM-DD HH:MMZ`. */
   timestamp?: string | null;
   content?: string | null;
@@ -249,7 +256,8 @@ function threadWindowPreview(message: ThreadWindowMessage): string {
   const hidden = points.length - Math.min(points.length, THREAD_WINDOW_PREVIEW_CHARS);
   const date = message.timestamp ? new Date(message.timestamp) : null;
   const time = date && !Number.isNaN(date.getTime()) ? `${date.toISOString().slice(5, 10)} ${date.toISOString().slice(11, 16)}Z` : "";
-  const head = [message.sender ? formatAgentSenderRef(message.sender, message.externalSender) : "", time].filter(Boolean).join(" ");
+  // The sender's name is kept to one line: a break in it would start a line of the window (the daemon's columnZeroGuard.test.ts).
+  const head = [message.sender || message.former ? formatAgentSenderRef(foldAgentOneLineText(message.sender ?? ""), message.externalSender, message.former) : "", time].filter(Boolean).join(" ");
   const marker = hidden > 0 ? `…⟨${hidden} more chars⟩` : "";
   const files = message.attachmentCount ?? 0;
   const attached = files > 0 ? `${shown || marker ? " " : ""}⟨${files} attachment${files === 1 ? "" : "s"}⟩` : "";
@@ -266,6 +274,8 @@ function threadWindowPreview(message: ThreadWindowMessage): string {
  */
 export function renderThreadWindow(form: ThreadWindow, style: RaftHintStyle = "cli"): string[] {
   const { target, start, messages } = form;
+  // A target that holds a line break names no command (it could not be typed): each line keeps its sentence.
+  const typable = !raftHoldsLineBreak(target);
   const seqs = messages.map((m) => Number(m.seq)).filter((s) => Number.isFinite(s) && s > 0);
   const firstShownSeq = form.firstShownSeq ?? (seqs.length > 0 ? Math.min(...seqs) : undefined);
   const lines: string[] = [];
@@ -278,7 +288,7 @@ export function renderThreadWindow(form: ThreadWindow, style: RaftHintStyle = "c
     const older = formatHint(RAFT_HINTS.messageRead({ target, before: firstShownSeq }), style);
     lines.push(
       `  ├ ⋯ ${form.omittedCount} earlier message${form.omittedCount === 1 ? "" : "s"} skipped in this notice. `
-      + `Older: ${older} ⋯`,
+      + (typable ? `Older: ${older} ⋯` : "⋯"),
     );
   }
   if (messages.length > 0) {
@@ -288,11 +298,11 @@ export function renderThreadWindow(form: ThreadWindow, style: RaftHintStyle = "c
   const read = PASSIVE_RESOURCES.thread.activeCommand(target, style);
   const gap = threadWindowGap(form);
   lines.push(gap === "none_shown"
-    ? `  └ Not shown here. Read them: ${read}`
+    ? `  └ Not shown here.${typable ? ` Read them: ${read}` : ""}`
     : gap === "cut"
-    ? `  └ Previews are truncated. Full text: ${read}`
+    ? `  └ Previews are truncated.${typable ? ` Full text: ${read}` : ""}`
     : gap === "left_out"
-    ? `  └ Not all of it is shown here. Read it: ${read}`
+    ? `  └ Not all of it is shown here.${typable ? ` Read it: ${read}` : ""}`
     : `  └ ${"─".repeat(40)}`);
   return lines;
 }
@@ -364,7 +374,8 @@ export function channelCardRev(card: ChannelCard): string {
  * card carries the whole description and no pointer.
  * `changed`: the agent saw an older version of this card in this context.
  */
-export function renderChannelCard(card: ChannelCard, options: { changed?: boolean; descriptionChars?: number; style?: RaftHintStyle } = {}): string[] {
+export function renderChannelCard(card: ChannelCard, options: { changed?: boolean; descriptionChars?: number; style?: RaftHintStyle; frames?: boolean } = {}): string[] {
+  if (options.frames ?? RAFT_MESSAGE_FRAMES_WRITING) return framedChannelCard(card, options);
   const ref = agentChannelRef(card.name, card.type);
   const archived = card.archived === true;
   // Archived: say it is read-only here, where the agent reads before it replies.
@@ -375,9 +386,11 @@ export function renderChannelCard(card: ChannelCard, options: { changed?: boolea
   const description = points.length > 0
     ? `${points.slice(0, cap).join("")}${hidden > 0 ? `…⟨${hidden} more chars⟩` : ""}`
     : "no description.";
-  const lead = options.changed ? `Channel ${ref} (${status}), changed since you last saw it:` : `Channel ${ref} (${status}):`;
+  // The name is the Server's stored value: a ref that holds a line break is `?` (raftOneLineValue) and names no command.
+  const named = raftOneLineValue(ref);
+  const lead = options.changed ? `Channel ${named} (${status}), changed since you last saw it:` : `Channel ${named} (${status}):`;
   const line = `${lead} ${description}`;
-  return archived ? [line] : [line, `Equivalent: ${PASSIVE_RESOURCES.channel.activeCommand(ref, options.style)}`];
+  return archived || raftHoldsLineBreak(ref) ? [line] : [line, `Equivalent: ${PASSIVE_RESOURCES.channel.activeCommand(ref, options.style)}`];
 }
 
 // ---- DM peer card (the `sender` resource, read and send) ----
@@ -418,7 +431,8 @@ export function peerCardHasContent(card: PeerCard): boolean {
  * context has seen nothing of the peer; it has no "changed" form, because
  * the zone travels with each message (a message from them shows the change).
  */
-export function renderPeerCard(card: PeerCard, options: { descriptionChars?: number; style?: RaftHintStyle } = {}): string[] {
+export function renderPeerCard(card: PeerCard, options: { descriptionChars?: number; style?: RaftHintStyle; frames?: boolean } = {}): string[] {
+  if (options.frames ?? RAFT_MESSAGE_FRAMES_WRITING) return framedPeerCard(card, options);
   const status = [card.kind, ...(card.timezone ? [card.timezone] : [])].join(", ");
   const cap = options.descriptionChars ?? CHANNEL_CARD_DESCRIPTION_CHARS;
   const points = Array.from(foldAgentOneLineText(card.description ?? ""));
@@ -427,6 +441,81 @@ export function renderPeerCard(card: PeerCard, options: { descriptionChars?: num
     ? `${points.slice(0, cap).join("")}${hidden > 0 ? `…⟨${hidden} more chars⟩` : ""}`
     : "no description.";
   return [`DM peer @${card.name} (${status}): ${description}`, `Equivalent: ${PASSIVE_RESOURCES.sender.activeCommand(peerCardId(card), options.style)}`];
+}
+
+// ---- the cards in the frames writing (RAFT_MESSAGE_FRAMES_WRITING on, #wg-ax:#106) ----
+//
+// A card's own line is Raft's: the channel or the peer as a row names it
+// (`?` when the name is not one a line can print, the name then quoted under
+// its label), its closed facts, and nothing of the description. The
+// description stands under that line, every line behind `  │ `, unchanged up
+// to the cap (not folded to one line); that it was cut is a line of Raft's
+// after it. The equivalent command is printed when its target is one a line
+// can print.
+
+/** An IANA zone name (`Asia/Shanghai`): the format's `tz` type. */
+const FRAMED_TIMEZONE_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/;
+const FRAMED_TIMEZONE_MAX_CHARS = 64;
+/** One character of whitespace or of a line break (every break a reader may split on; `\s` misses four of them). */
+const FRAMED_CARD_BLANK_RE = /^[\s\x1c\x1d\x1e\x85]$/;
+
+/** The text's code points from its first to its last visible one. Walked from both ends, one character at a time: no pattern runs over the text. */
+function framedCardPoints(text: string): string[] {
+  const points = Array.from(text);
+  let start = 0;
+  let end = points.length;
+  while (start < end && FRAMED_CARD_BLANK_RE.test(points[start]!)) start += 1;
+  while (end > start && FRAMED_CARD_BLANK_RE.test(points[end - 1]!)) end -= 1;
+  return points.slice(start, end);
+}
+
+/**
+ * The description as a card's text: from its first to its last visible
+ * character (as today's card, which trims it), the first `cap` code points of
+ * that, and how many it leaves out. So what is shown always starts with
+ * something to read, and a cut is always said. A cut never falls between the
+ * two characters of a `\r\n`. Nothing for a description with nothing to show.
+ */
+function framedCardDescription(description: unknown, cap: number): AgentRowText[] {
+  if (!hasAgentRowText(description as string | null | undefined)) return [];
+  const points = framedCardPoints(description as string);
+  // At least one character is shown, whatever the cap is (a cap that is no number included).
+  let shown = Math.min(points.length, cap >= 1 ? Math.floor(cap) : 1);
+  if (shown < points.length && points[shown - 1] === "\r" && points[shown] === "\n") shown -= 1;
+  const hidden = points.length - shown;
+  return [{ label: "description", text: points.slice(0, shown).join(""), ...(hidden > 0 ? { cut: true, cutNote: `${hidden} more chars` } : {}) }];
+}
+
+function framedChannelCard(card: ChannelCard, options: { changed?: boolean; descriptionChars?: number; style?: RaftHintStyle }): string[] {
+  const type = typeof card.type === "string" ? card.type : null;
+  const named = framedChannel({ name: card.name, type });
+  const archived = card.archived === true;
+  const status = [channelVisibility({ type }), ...(archived ? ["archived", "read-only"] : [])].join(", ");
+  const description = framedCardDescription(card.description, archived ? Number.POSITIVE_INFINITY : (options.descriptionChars ?? CHANNEL_CARD_DESCRIPTION_CHARS));
+  const lead = options.changed ? `Channel ${named.label} (${status}), changed since you last saw it:` : `Channel ${named.label} (${status}):`;
+  const lines = [
+    description.length > 0 ? lead : `${lead} no description.`,
+    ...formatAgentRowTextsUnder([...named.texts, ...description], "description"),
+  ];
+  return archived || named.label === AGENT_ROW_UNPRINTABLE ? lines : [...lines, `Equivalent: ${PASSIVE_RESOURCES.channel.activeCommand(named.label, options.style)}`];
+}
+
+function framedPeerCard(card: PeerCard, options: { descriptionChars?: number; style?: RaftHintStyle }): string[] {
+  const named = framedAccount(card.name);
+  const kind: unknown = card.kind;
+  const timezone: unknown = card.timezone;
+  const status = [
+    kind === "human" || kind === "agent" ? kind : AGENT_ROW_UNPRINTABLE,
+    // A zone the Server sent and the line cannot print is `?`, not left out: today's card shows that the peer has one.
+    ...(timezone ? [typeof timezone === "string" && timezone.length <= FRAMED_TIMEZONE_MAX_CHARS && FRAMED_TIMEZONE_RE.test(timezone) ? timezone : AGENT_ROW_UNPRINTABLE] : []),
+  ].join(", ");
+  const description = framedCardDescription(card.description, options.descriptionChars ?? CHANNEL_CARD_DESCRIPTION_CHARS);
+  const lead = `DM peer ${named.label} (${status}):`;
+  const lines = [
+    description.length > 0 ? lead : `${lead} no description.`,
+    ...formatAgentRowTextsUnder([...named.texts, ...description], "description"),
+  ];
+  return named.label === AGENT_ROW_UNPRINTABLE || (kind !== "human" && kind !== "agent") ? lines : [...lines, `Equivalent: ${PASSIVE_RESOURCES.sender.activeCommand(peerCardId(card), options.style)}`];
 }
 
 // ---- the push budget (glimpse §1.3, acceptance G1-11) ----
@@ -497,7 +586,7 @@ export function renderSendAttachment(attachment: SendAttachment, budget = GLIMPS
     peerCard: attachment.peerCard && peerCardHasContent(attachment.peerCard) ? attachment.peerCard : null,
   };
   if (!cards.channelCard && !cards.peerCard && attachment.messages.length === 0) return [];
-  const header = `Not part of your message: the latest in ${attachment.target} before it (shown after every send because this runtime does not report context compaction):`;
+  const header = `Not part of your message: the latest in ${raftOneLineValue(attachment.target)} before it (shown after every send because this runtime does not report context compaction):`;
   const all = attachment.messages;
   const assemble = (cardLines: string[], dropped: number) => {
     const messages = all.slice(dropped);

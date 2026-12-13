@@ -1,10 +1,10 @@
 /**
- * #244 (inbox_row_position_v1): a `thread:updated` for a thread this person
+ * #244 (formerly flag inbox_row_position_v1): a `thread:updated` for a thread this person
  * does not follow, that the loaded Activity list does not show and that the
  * reply cannot list (inboxUnfollowedThreadReply.ts), sends no list re-read;
  * the summary and followed-list updates still happen. Each case where the
- * server could list it, an unknown follow state, a followed thread (#15286)
- * and flag off re-read as before (`X-Raft-Fetch-Refused: not_listed`).
+ * server could list it, an unknown follow state, and a followed thread (#15286)
+ * re-read as before (`X-Raft-Fetch-Refused: not_listed`).
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -30,7 +30,7 @@ const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { useThreadStore } = await import("../src/store/threadStore");
 const { buildMainLayoutSocketBindings, __cancelFollowedThreadsRefreshForTests } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { __setStateTransitionEmitterForTest } = await import("../src/utils/stateTransitionTrace");
 const { default: api } = await import("../src/api/client");
 
@@ -135,14 +135,13 @@ function summary(followed: boolean | null = false) {
   return { "parent-1": { threadChannelId: "thread-244", replyCount: 1, lastReplyAt: "2026-11-11T08:00:00.000Z", participantIds: ["user-2"], unreadCount: 0, firstUnreadMessageId: null, ...(followed === null ? {} : { followed }) } };
 }
 
-function reset(opts: { flagOn?: boolean; followed?: FollowedThread[]; inbox?: Record<string, unknown>; channels?: unknown[]; summaries?: Record<string, unknown>; parent?: Message | null } = {}) {
+function reset(opts: { followed?: FollowedThread[]; inbox?: Record<string, unknown>; channels?: unknown[]; summaries?: Record<string, unknown>; parent?: Message | null } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   // Another channel is open, so a live reply counts unread.
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: (opts.channels ?? [{ id: "channel-244", name: "general", type: "channel", description: null, createdAt: "2026-01-01T00:00:00.000Z" }]) as never, dmChannels: [] });
@@ -250,12 +249,10 @@ const keeps: Array<[string, () => void, Partial<Message>?]> = [
   ["unfollowed in this session (an overlay row)", () => { reset(); useThreadStore.setState({ followOverrides: { "parent-1": false } }); }],
   ["the list not settled (a read in flight)", () => reset({ inbox: { loading: true } })],
   ["the saved page", () => reset({ inbox: { savedWindow: true } })],
-  ["flag off", () => reset({ flagOn: false })],
-  ["the flag on for another server only", () => { reset({ flagOn: false }); setServerFeatureFlagForTests("server-other", INBOX_ROW_POSITION_FLAG_KEY, true); }],
 ];
 
-/** #triage:#618: where the list is settled and the flag on, the row the reply may list is asked for alone (inboxUnlistedRow.ts). */
-const LIST_KEPT = new Set(["a joint parent", "the list not settled (a read in flight)", "the saved page", "flag off", "the flag on for another server only"]);
+/** #triage:#618: where the list is settled, the row the reply may list is asked for alone (inboxUnlistedRow.ts). */
+const LIST_KEPT = new Set(["a joint parent", "the list not settled (a read in flight)", "the saved page"]);
 
 for (const [name, setUp, overrides] of keeps) {
   test(`${LIST_KEPT.has(name) ? "keeps the list re-read" : "asks for the thread's row alone"} (not_listed): ${name}`, async () => {

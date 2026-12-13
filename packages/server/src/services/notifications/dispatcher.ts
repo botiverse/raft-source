@@ -1,9 +1,15 @@
+import { primaryJobReady } from "../../db/primaryAvailability";
+import { personalMessageHides } from "../../db/schema";
+import { hasSameConversationQuoteRef, extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
+import { getServerHistoryWindow } from "../planService";
+import { attachResolvedInlineQuotesForViewer } from "../quoteReplyService";
 /**
  * Drains notification_outbox (design §3.6): one dispatcher for every
  * transport.
  *
- *   claim (by ids after the sending transaction, or a batch every 15 s;
- *          FOR UPDATE SKIP LOCKED, several replicas drain concurrently)
+ *   claim (by ids after the sending transaction, or a batch every 15 s,
+ *          at most NOTIFICATION_CLAIM_BATCH rows per claim; FOR UPDATE SKIP
+ *          LOCKED, several replicas drain concurrently and share a large fan-out)
  *   group by event (and source channel)
  *   load once per event: message / sender / channel / parent / server,
  *          prefs (settings.ts), presence (one MGET), devices, badges
@@ -22,7 +28,6 @@ import { mapWithConcurrency } from "../../lib/mapWithConcurrency";
 import { oncePushLagObserver } from "../../metrics";
 import {
   DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS,
-  isAgentLoungeSlug,
   isNotificationCategory,
   noopTracer,
   notificationMobileDelayMs,
@@ -53,12 +58,24 @@ import {
 import { UUID_RE } from "../../lib/messageId";
 import { addTraceEvent, errorClassOf, getCurrentTraceSpan, runWithTraceSpan } from "../../tracing/semanticTrace";
 import { getLoungeAgentDisplayNames } from "../agentLoungeService";
+import { onNotificationDrainWake, requestNotificationDrainWake } from "./drainWakeBus";
 import { withChannelWriterFence } from "../channelConversionFenceService";
 import { getJointThreadProjectionByLocalThread, getMessageStorageChannelIdWithExecutor, resolveConversationRoot } from "../channelService";
 import { onlineMoveOtherChannelSql } from "../channelConversionReadScope";
 import { resolveJointHumanEntrySql } from "../jointHumanMembershipAccess";
 import { systemMessageNotificationEvent } from "../systemMessageBornReadRegistry";
-import { alertBadge, badgeTraceAttrs, loadLastSentBadges, loadNotificationBadges, rememberSentBadge, serverBadgeOf, type NotificationBadge } from "./badge";
+import { emitBadgeSnapshot, requestBadgeSnapshot } from "./badgeEvents";
+import {
+  alertBadge,
+  badgeTraceAttrs,
+  loadLastSentBadges,
+  loadNotificationBadges,
+  pushBadgeFields,
+  rememberSentBadge,
+  type BadgeLoadDetail,
+  type BadgeTrigger,
+  type NotificationBadge,
+} from "./badge";
 import {
   buildNotification,
   parseNotificationNoticePayload,
@@ -104,6 +121,17 @@ import {
 export const NOTIFICATION_MAX_ATTEMPTS = 3;
 const RETRY_BASE_MS = 250;
 const OUTBOX_BATCH_SIZE = 100;
+/**
+ * Most rows one claim takes, for the post-commit kick and the periodic worker
+ * alike. A claim is processed by the task that made it, one group after
+ * another, and its rows are `processing` for everyone else, so a claim of a
+ * whole large-channel fan-out (4,051 rows, 36.5 s on one task, 2026-12-06
+ * 15:10Z) leaves the other tasks unable to help. Bounded rounds leave the
+ * rest `pending` for every task's worker to pick up (#o11y-alerts:#8).
+ */
+export const NOTIFICATION_CLAIM_BATCH = 200;
+/** Rounds one periodic run keeps claiming while it gets full batches, before waiting for the next tick. */
+const OUTBOX_MAX_ROUNDS_PER_RUN = 20;
 const OUTBOX_LOCK_TIMEOUT_MS = 5 * 60 * 1000;
 /** An event older than this at claim only syncs the badge (it would alert far too late). */
 export const NOTIFICATION_STALE_AFTER_MS = 10 * 60 * 1000;
@@ -116,7 +144,7 @@ const BADGE_HEAD_START_MS = 250;
 export const NOTIFICATION_OUTBOX_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 export const NOTIFICATION_REGISTRATION_STALE_MS = 30 * 24 * 60 * 60 * 1000;
 const SWEEP_DELETE_BATCH = 1_000;
-/** Ids per IN list (claim kick, access checks): far under the bind-parameter limit. */
+/** Ids per IN list (access checks): far under the bind-parameter limit. */
 const ID_CHUNK = 5_000;
 /** A pass stops starting batches after this long; a backlog drains over several passes. */
 const SWEEP_BUDGET_MS = 30_000;
@@ -224,10 +252,16 @@ export function notificationSocketServer(): SocketServer | null {
 
 let drainTracer: Tracer = noopTracer;
 
-/** Drain exactly these rows after the current turn (enqueue's post-commit kick). */
+/**
+ * Drain exactly these rows after the current turn (enqueue's post-commit
+ * kick). A fan-out larger than one claim also wakes the other replicas'
+ * workers, so they start on the pending rest within about a second instead of
+ * at their next 15 s tick (drainWakeBus.ts; a lost wake falls back to the tick).
+ */
 export function scheduleNotificationDrain(ids: readonly string[]): void {
   const claimIds = [...ids];
   if (claimIds.length === 0) return;
+  if (claimIds.length > NOTIFICATION_CLAIM_BATCH) requestNotificationDrainWake();
   runtime.schedule(async () => {
     await runTracedDrain("post_commit_kick", () => drainNotificationRows(claimIds));
   });
@@ -543,7 +577,8 @@ export async function sendMobileBackgroundPush(
   /** The last badge the user's phones were sent (Redis `notif-badge:`), for the trace only. */
   badgePrevSent?: number,
 ): Promise<ExternalDeliveryOutcome> {
-  const trace = { push_type: push.type, ...badgeTraceAttrs(push.type, push.badge, push.badge, badgePrevSent) };
+  const version = push.computedAt !== undefined && push.badge !== undefined ? { computedAt: push.computedAt, total: push.badge } : undefined;
+  const trace = { push_type: push.type, ...badgeTraceAttrs(push.type, push.badge, push.badge, badgePrevSent, version) };
   const outcome = registration.provider === "apns"
     ? await deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsBackgroundRequest(push)), apnsTransport, trace, mobileTargetContext(registration))
     : await deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmBackgroundMessage(push)), fcmTransport, trace, mobileTargetContext(registration));
@@ -613,6 +648,50 @@ interface LoadedEvent {
   accessChannel: { id: string; type: ChannelRow["type"] } | null;
   /** A security notice (policy.ts): its payload says so; messages never are. */
   securityNotice?: boolean;
+  /** A message event: the message as the Activity count sees it (badgeTriggerFor). */
+  activityMessage?: ActivityMessage;
+}
+
+/** The columns of a message that decide whether it is Activity unread for a receiver (rw_inbox_normal_v5). */
+interface ActivityMessage {
+  /** The conversation it was sent to (the row's source channel: channel, DM, thread or task conversation). */
+  targetId: string;
+  /** Its conversation is a task conversation (counted on the reply basis: chat messages only). */
+  taskConversation: boolean;
+  seq: number;
+  messageType: string;
+  senderType: string;
+  senderId: string;
+  causalActorType: string | null;
+  causalActorId: string | null;
+  systemSubtype: string | null;
+}
+
+/** System lines the Activity count never counts (rw_inbox_normal_v5's filter). */
+const ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES = new Set(["channel.self_unfollow_thread", "task.deleted_summary"]);
+
+/**
+ * The message of a phone alert as its receiver's badge trigger (badge.ts):
+ * the unread it adds to their Activity once RisingWave has it, by the same
+ * per-message rules as the Activity chain (rw_inbox_normal_v5, and
+ * rw_task_conversation_unread_v1 for a task conversation): not the receiver's
+ * own message or a system line they caused, not an uncounted system line,
+ * and in a task conversation only chat messages. Whether the receiver has a
+ * counted Activity row for the conversation (membership, follow, mute, Done)
+ * is read from RisingWave in the same statement as the total. None for
+ * events without a message (reminders, notices: not Activity).
+ */
+function badgeTriggerFor(event: LoadedEvent, serverId: string, receiverId: string): BadgeTrigger | undefined {
+  const message = event.activityMessage;
+  if (!message) return undefined;
+  if (message.senderType === "user" && message.senderId === receiverId) return undefined;
+  if (message.taskConversation) {
+    if (message.messageType !== "chat") return undefined;
+  } else {
+    if (message.messageType === "system" && message.causalActorType === "user" && message.causalActorId === receiverId) return undefined;
+    if (message.systemSubtype && ACTIVITY_UNCOUNTED_SYSTEM_SUBTYPES.has(message.systemSubtype)) return undefined;
+  }
+  return { serverId, targetId: message.targetId, seq: message.seq, unread: 1 };
 }
 
 async function loadChannel(executor: DatabaseExecutor, channelId: string): Promise<ChannelRow | null> {
@@ -645,7 +724,7 @@ async function loadSenderName(executor: DatabaseExecutor, senderType: string, se
 /** A task conversation push lands on a message in the parent channel: the task's source message, else the latest. */
 async function loadTaskAnchorMessageId(executor: DatabaseExecutor, parentChannelId: string, taskId: string | null): Promise<string | null> {
   const storageChannelId = await getMessageStorageChannelIdWithExecutor(executor, parentChannelId);
-  // During an online move (channel_conversion_online_move_v1) the root's
+  // During an online move the root's
   // messages are in it and its canonical channel: the other channel of the
   // pair, NULL (matching nothing) otherwise. Folded into each statement.
   const otherChannel = onlineMoveOtherChannelSql(sql`${storageChannelId}::uuid`);
@@ -792,21 +871,34 @@ async function loadMessageEvent(executor: DatabaseExecutor, row: NotificationOut
     threadChannelId,
     levelChannelSeq,
     accessChannel,
+    activityMessage: {
+      targetId: channel.id,
+      taskConversation: channel.type === "task",
+      seq,
+      messageType: message.messageType,
+      senderType: message.senderType,
+      senderId: message.senderId,
+      causalActorType: message.causalActorType,
+      causalActorId: message.causalActorId,
+      systemSubtype: message.systemSubtype,
+    },
   };
 }
 
 /**
  * An Agent Lounge (the conversation, or a thread's / task's parent) is
- * labelled by its agent's display name, not its `_lounge-…` slug: one lookup,
- * made only when that channel's name is in the reserved lounge form.
+ * labelled by its agent's display name, not its slug: one primary-key lookup
+ * in agent_lounges for a channel (never a DM). By the agent_lounges row, not
+ * the name: a lounge still under its legacy `<agent>-lounge` name is one too
+ * (#triage:#789).
  */
 async function withLoungeAgentName(executor: DatabaseExecutor, conversation: NotificationConversation): Promise<void> {
-  const loungeName = async (channel: { id: string; name: string | null } | null) =>
-    channel?.name && isAgentLoungeSlug(channel.name)
+  const loungeName = async (channel: { id: string; type?: string } | null) =>
+    channel && channel.type !== "dm"
       ? (await getLoungeAgentDisplayNames([channel.id], executor)).get(channel.id) ?? null
       : null;
   if (conversation.surface === "channel") {
-    const agentName = await loungeName({ id: conversation.channelId, name: conversation.channelName });
+    const agentName = await loungeName({ id: conversation.channelId });
     if (agentName) conversation.loungeAgentName = agentName;
   } else if (conversation.surface === "thread" || conversation.surface === "task") {
     const agentName = await loungeName(conversation.parent);
@@ -887,9 +979,13 @@ async function receiversWithoutAccess(
   executor: DatabaseExecutor,
   accessChannel: LoadedEvent["accessChannel"],
   userIds: readonly string[],
+  messageId: string | null,
 ): Promise<Set<string>> {
-  if (!accessChannel || userIds.length === 0) return new Set();
-  if (accessChannel.type !== "dm" && accessChannel.type !== "private" && accessChannel.type !== "joint") return new Set();
+  const hidden = messageId ? await executor.select({ userId: personalMessageHides.userId }).from(personalMessageHides)
+    .where(eq(personalMessageHides.messageId, messageId)) : [];
+  const denied = new Set(hidden.map(row => row.userId));
+  if (!accessChannel || userIds.length === 0) return denied;
+  if (accessChannel.type !== "dm" && accessChannel.type !== "private" && accessChannel.type !== "joint") return denied;
   const jointEntry = accessChannel.type === "joint"
     ? await resolveJointHumanEntrySql({ localChannelIds: [accessChannel.id] }, executor)
     : null;
@@ -903,7 +999,8 @@ async function receiversWithoutAccess(
         .where(and(eq(channelHumans.channelId, accessChannel.id), inArray(channelHumans.userId, chunk)));
     for (const row of rows) members.add(row.userId);
   }
-  return new Set(userIds.filter((userId) => !members.has(userId)));
+  for (const userId of userIds) if (!members.has(userId)) denied.add(userId);
+  return denied;
 }
 
 /**
@@ -979,6 +1076,16 @@ async function dispatchGroup(rows: NotificationOutboxRow[]): Promise<void> {
   }
 }
 
+async function notificationQuoteContext(event: LoadedEvent, row: NotificationOutboxRow) {
+  const { context } = event;
+  if (context.type !== "message" || !row.sourceChannelId || !hasSameConversationQuoteRef(context.message.content)) return context;
+  const { cutoff } = await getServerHistoryWindow(row.serverId);
+  const [projected] = await attachResolvedInlineQuotesForViewer([{
+    id: context.message.id, channelId: row.sourceChannelId, content: context.message.content,
+  }], { userId: row.receiverId, serverId: row.serverId, historyCutoff: cutoff });
+  return { ...context, message: { ...context.message, content: extractQuoteReplyPreviewText(projected.content) } };
+}
+
 async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: DispatchPhases): Promise<void> {
   const db = getDb();
   const now = runtime.now();
@@ -998,13 +1105,13 @@ async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: Dispat
       channelIds: event.levelChannelId ? [event.levelChannelId] : [],
       threadChannelIds: event.threadChannelId ? [event.threadChannelId] : [],
     }),
-    receiversWithoutAccess(db, event.accessChannel, userIds),
+    receiversWithoutAccess(db, event.accessChannel, userIds, first.messageId),
     // Who is in 2+ servers: only they see the server label (envelope.ts).
     loadMultiServerUserIds(db, userIds),
   ]);
   phases.mark("policy");
   const nowDate = new Date(now);
-  const prepared: PreparedRow[] = rows.map((row) => {
+  const prepared = await mapWithConcurrency(rows, 4, async (row): Promise<PreparedRow> => {
     const category = outboxRowCategory(row);
     const account = prefs.account.get(row.receiverId) ?? DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS;
     if (noAccess.has(row.receiverId)) {
@@ -1026,7 +1133,7 @@ async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: Dispat
     };
     const decision = decide(policyRow, prefs, nowDate, DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS);
     const built = decision.kind === "notify"
-      ? buildNotification(event.context, { category, personal: row.personalMention, multiServer: multiServer.has(row.receiverId) }, account)
+      ? buildNotification(await notificationQuoteContext(event, row), { category, personal: row.personalMention, multiServer: multiServer.has(row.receiverId) }, account)
       : null;
     return { row, decision, account, built };
   });
@@ -1044,6 +1151,15 @@ async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: Dispat
   phases.mark("devices");
   const badgeUsers = mobileUserIds.filter((userId) => (registrations.get(userId)?.length ?? 0) > 0);
   const lastBadges = await loadLastSentBadges(badgeUsers);
+  // The alerted receivers' badges count the alert's own message even before
+  // RisingWave has it (badge.ts, BadgeTrigger). Quiet and stale rows sync the
+  // badge as it reads.
+  const badgeTriggers = new Map<string, BadgeTrigger>();
+  for (const entry of prepared) {
+    if (entry.decision.kind !== "notify") continue;
+    const trigger = badgeTriggerFor(event, entry.row.serverId, entry.row.receiverId);
+    if (trigger) badgeTriggers.set(entry.row.receiverId, trigger);
+  }
   phases.mark("last_badges");
 
   await afterClaimHookForTests?.(rows);
@@ -1067,7 +1183,7 @@ async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: Dispat
       && currentEvent.accessChannel?.type === event.accessChannel?.type
       && currentEvent.threadChannelId === event.threadChannelId;
     const noAccess = eventPresent
-      ? await receiversWithoutAccess(executor, currentEvent.accessChannel, userIds)
+      ? await receiversWithoutAccess(executor, currentEvent.accessChannel, userIds, first.messageId)
       : new Set<string>();
     return { ids: new Set(current.map((entry) => entry.id)), eventPresent, noAccess };
   };
@@ -1095,6 +1211,7 @@ async function dispatchLeasedGroup(rows: NotificationOutboxRow[], phases: Dispat
     registrations,
     subscriptions,
     badgeUsers,
+    badgeTriggers,
     lastBadges,
     now,
   }, phases);
@@ -1108,6 +1225,8 @@ interface DeliveryInputs {
   subscriptions: Map<string, WebPushSubscriptionTarget[]>;
   /** Receivers with a phone: their badges load while the sends go out. */
   badgeUsers: string[];
+  /** Per alerted receiver, the alert's message as their badge trigger. */
+  badgeTriggers: ReadonlyMap<string, BadgeTrigger>;
   lastBadges: Map<string, number>;
   now: number;
 }
@@ -1164,8 +1283,24 @@ async function deliverPrepared(
   // Badges load while the sends go out; an alert carries the badge when it is
   // ready, otherwise the badge follows in a sync.
   const badges = new Map<string, NotificationBadge | undefined>();
-  const badgeLoad = loadNotificationBadges(inputs.badgeUsers, db, (userId, badge) => { badges.set(userId, badge); })
-    .catch((err) => { console.warn("[Notifications] badge load failed:", err instanceof Error ? err.message : String(err)); });
+  const badgeDetails = new Map<string, BadgeLoadDetail>();
+  // The whole load failed (e.g. the membership read): no user's badge comes.
+  let badgeLoadFailed = false;
+  // Each badge also goes to the person's own clients as their full snapshot
+  // (`notification:badge`, badgeEvents.ts): the same computation, no second read.
+  // A badge left out because RisingWave had not caught up with the alert's
+  // message (rw_behind) is asked for again through the coalesced snapshot
+  // (1 s later), so the person's clients still get it.
+  const badgeLoad = loadNotificationBadges(inputs.badgeUsers, db, (userId, badge, detail) => {
+    badges.set(userId, badge);
+    badgeDetails.set(userId, detail);
+    emitBadgeSnapshot(userId, badge, "activity", io);
+    if (detail.omittedReason === "rw_behind") requestBadgeSnapshot(userId, "activity", io);
+  }, { triggers: inputs.badgeTriggers })
+    .catch((err) => {
+      badgeLoadFailed = true;
+      console.warn("[Notifications] badge load failed:", err instanceof Error ? err.message : String(err));
+    });
   // Phone alerts give the badges a short head start (sockets and Web Push do
   // not wait at all); after it, an alert goes without its badge and the badge
   // follows in a sync, so a large fan-out never waits on every badge.
@@ -1356,7 +1491,13 @@ async function deliverPrepared(
         await badgeHeadStart;
         const userBadge = badges.get(userId);
         const badge = alertBadge(userBadge?.total);
-        const serverBadge = serverBadgeOf(userBadge, row.serverId);
+        const badgeFields = pushBadgeFields(userBadge, row.serverId);
+        // Not ready after the head start: say so, rather than an unmarked
+        // missing badge (badges are set before the head start can resolve
+        // on the load, so a set entry here is never a timeout).
+        const alertBadgeDetail: BadgeLoadDetail | undefined = badges.has(userId)
+          ? badgeDetails.get(userId)
+          : { omittedReason: badgeLoadFailed ? "load_error" : "load_timeout" };
         const outcome = await sendOnce(row.id, registration.provider, registration.id, () => {
           const deliveryId = sampled ? runtime.randomUuid() : undefined;
           const traceAttrs = {
@@ -1364,11 +1505,11 @@ async function deliverPrepared(
             sampled,
             deferred: false,
             ...(deliveryId ? { delivery_id: deliveryId } : {}),
-            ...badgeTraceAttrs("alert", userBadge?.total, badge, inputs.lastBadges.get(userId)),
+            ...badgeTraceAttrs("alert", userBadge?.total, badge, inputs.lastBadges.get(userId), userBadge, alertBadgeDetail),
           };
           return registration.provider === "apns"
-            ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
-            : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
+            ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { ...badgeFields, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
+            : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { ...badgeFields, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
         });
         if (!outcome) return;
         if (outcome.outcome === "sent") {
@@ -1461,10 +1602,10 @@ async function deliverPrepared(
     const targets = sync.registrations.filter((registration) => !alertedWithBadge.has(registration.id));
     if (targets.length === 0) continue;
     sentBadgeByUser.set(sync.userId, badge);
-    const serverBadge = serverBadgeOf(userBadge, sync.serverId);
+    const badgeFields = pushBadgeFields(userBadge, sync.serverId);
     for (const registration of targets) {
       syncs.push({ lane: registration.provider, task: async () => {
-        const outcome = await sendMobileBackgroundPush(registration, { type: "sync", badge, serverId: sync.serverId, serverBadge }, db, inputs.lastBadges.get(sync.userId));
+        const outcome = await sendMobileBackgroundPush(registration, { type: "sync", badge, serverId: sync.serverId, ...badgeFields }, db, inputs.lastBadges.get(sync.userId));
         if (outcome.outcome === "sent") sync.result.counts.sync += 1;
         else if (outcome.outcome === "terminal") { sync.result.counts.revoked += 1; sync.result.firstFailure ??= outcome.failure; }
         else if (outcome.outcome === "failed") noteFailure(sync.result, outcome.failure);
@@ -1594,13 +1735,17 @@ async function timedClaim(claim: () => Promise<NotificationOutboxRow[]>): Promis
   return rows;
 }
 
-/** Claim and dispatch exactly these rows (those still pending). */
+/**
+ * Claim and dispatch these rows (those still pending), at most
+ * NOTIFICATION_CLAIM_BATCH per claim. Rows another task's worker claimed in
+ * the meantime are skipped (claimRows: SKIP LOCKED plus the claimable
+ * predicate), so a large fan-out is shared instead of held by this task.
+ */
 export async function drainNotificationRows(ids: readonly string[]): Promise<{ claimed: number; processed: number }> {
   let claimed = 0;
   let processed = 0;
-  // Chunked like the insert: a large fan-out's ids would pass the bind-parameter limit in one IN list.
-  for (let start = 0; start < ids.length; start += ID_CHUNK) {
-    const chunk = ids.slice(start, start + ID_CHUNK);
+  for (let start = 0; start < ids.length; start += NOTIFICATION_CLAIM_BATCH) {
+    const chunk = ids.slice(start, start + NOTIFICATION_CLAIM_BATCH);
     const rows = await timedClaim(() => claimRows(chunk, chunk.length));
     claimed += rows.length;
     processed += await processClaimed(rows);
@@ -1608,14 +1753,29 @@ export async function drainNotificationRows(ids: readonly string[]): Promise<{ c
   return { claimed, processed };
 }
 
-/** Claim and dispatch the oldest claimable rows (the periodic worker). */
+/**
+ * Claim and dispatch the oldest claimable rows (the periodic worker): another
+ * claim right away while the last one came back full, up to
+ * OUTBOX_MAX_ROUNDS_PER_RUN, so a backlog does not wait a tick per batch.
+ */
 export async function drainNotificationOutbox(batchSize = OUTBOX_BATCH_SIZE): Promise<{ claimed: number; processed: number }> {
-  const rows = await timedClaim(() => claimRows(null, batchSize));
-  return { claimed: rows.length, processed: await processClaimed(rows) };
+  const limit = Math.min(batchSize, NOTIFICATION_CLAIM_BATCH);
+  let claimed = 0;
+  let processed = 0;
+  for (let round = 0; round < OUTBOX_MAX_ROUNDS_PER_RUN; round += 1) {
+    const rows = await timedClaim(() => claimRows(null, limit));
+    const done = await processClaimed(rows);
+    claimed += rows.length;
+    processed += done;
+    // A short batch means the backlog is gone; a failed group was released
+    // for a later retry, which must not come round again in this run.
+    if (rows.length < limit || done < rows.length) break;
+  }
+  return { claimed, processed };
 }
 
 async function runTracedDrain(
-  trigger: "startup" | "interval_worker" | "post_commit_kick",
+  trigger: "startup" | "interval_worker" | "post_commit_kick" | "wake",
   drain: () => Promise<{ claimed: number; processed: number }>,
 ) {
   const span = drainTracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal", attrs: { trigger } });
@@ -1821,7 +1981,7 @@ async function fireMobileDeferral(deferral: MobileDeferralRow): Promise<void> {
       channelIds: event.levelChannelId ? [event.levelChannelId] : [],
       threadChannelIds: event.threadChannelId ? [event.threadChannelId] : [],
     }),
-    receiversWithoutAccess(db, event.accessChannel, [userId]),
+    receiversWithoutAccess(db, event.accessChannel, [userId], row.messageId),
     loadMultiServerUserIds(db, [userId]),
   ]);
   if (noAccess.has(userId)) return skip("suppressed:no_access");
@@ -1840,7 +2000,7 @@ async function fireMobileDeferral(deferral: MobileDeferralRow): Promise<void> {
     securityNotice: event.securityNotice,
   }, prefs, new Date(now), DEFAULT_NOTIFICATION_ACCOUNT_SETTINGS);
   if (decision.kind !== "notify") return skip(notificationDecisionLabel(decision));
-  const built = buildNotification(event.context, { category, personal: row.personalMention, multiServer: multiServer.has(userId) }, account);
+  const built = buildNotification(await notificationQuoteContext(event, row), { category, personal: row.personalMention, multiServer: multiServer.has(userId) }, account);
   if (await isNotificationReadThrough(db, userId, built.envelope.conversationId, built.envelope.seq)) return skip("read");
 
   const [presenceMap, subscriptions] = await Promise.all([
@@ -1862,10 +2022,17 @@ async function fireMobileDeferral(deferral: MobileDeferralRow): Promise<void> {
 
   const registrations = ((await loadMobileRegistrations([userId], db)).get(userId) ?? []).filter(mobileDeviceAlertsAllowed);
   if (registrations.length === 0) return skip("no_device");
-  const [badges, lastBadges] = await Promise.all([loadNotificationBadges([userId], db), loadLastSentBadges([userId])]);
+  // The held alert's message as the badge trigger too: usually long in
+  // RisingWave by now (then it changes nothing), but a short hold may not be.
+  const trigger = badgeTriggerFor(event, row.serverId, userId);
+  let badgeDetail: BadgeLoadDetail = {};
+  const [badges, lastBadges] = await Promise.all([
+    loadNotificationBadges([userId], db, (_userId, _badge, detail) => { badgeDetail = detail; }, trigger ? { triggers: new Map([[userId, trigger]]) } : {}),
+    loadLastSentBadges([userId]),
+  ]);
   const userBadge = badges.get(userId);
   const badge = alertBadge(userBadge?.total);
-  const serverBadge = serverBadgeOf(userBadge, row.serverId);
+  const badgeFields = pushBadgeFields(userBadge, row.serverId);
   const pushSampleRates = await resolvePushDeliverySampleRates([{ userId, serverId: row.serverId }]);
   const sampled = traceSampled(pushSampleRates.get(pushDeliverySampleTargetKey(userId, row.serverId)) ?? 0, runtime.random);
   let sent = 0;
@@ -1878,11 +2045,11 @@ async function fireMobileDeferral(deferral: MobileDeferralRow): Promise<void> {
         sampled,
         deferred: true,
         ...(deliveryId ? { delivery_id: deliveryId } : {}),
-        ...badgeTraceAttrs("alert", userBadge?.total, badge, lastBadges.get(userId)),
+        ...badgeTraceAttrs("alert", userBadge?.total, badge, lastBadges.get(userId), userBadge, badgeDetail),
       };
       return registration.provider === "apns"
-        ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
-        : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { serverBadge, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
+        ? deliverExternalWithRetry("apns", () => apnsTransport.send(registration, apnsAlertRequest(built, badge, { ...badgeFields, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), apnsTransport, traceAttrs, mobileTargetContext(registration))
+        : deliverExternalWithRetry("fcm", () => fcmTransport.send(registration, fcmAlertMessage(built, badge, { ...badgeFields, previewKeySet: registration.previewKeySet, ...(deliveryId ? { deliveryId } : {}) })), fcmTransport, traceAttrs, mobileTargetContext(registration));
     });
     if (!outcome) continue;
     if (outcome.outcome === "sent") sent += 1;
@@ -2003,13 +2170,25 @@ export function startNotificationDispatcher(opts: {
   // The outbox and the held phone alerts drain side by side: a held alert
   // never queues behind an outbox group's desktop ack wait.
   let firingDeferrals = false;
+  const ready = primaryJobReady();
+  // A wake that lands while a drain runs is kept and run right after it: the
+  // running drain may already be on its last, short batch.
+  let wakeWhileDraining = false;
+  const drain = (trigger: "startup" | "interval_worker" | "wake") => {
+    draining = true;
+    runTracedDrain(trigger, () => drainNotificationOutbox(batchSize))
+      .catch((err) => { console.error("[Notifications] Failed to drain the notification outbox:", err); })
+      .finally(() => {
+        draining = false;
+        if (wakeWhileDraining && !stopped && ready()) {
+          wakeWhileDraining = false;
+          drain("wake");
+        }
+      });
+  };
   const run = (trigger: "startup" | "interval_worker") => {
-    if (!draining) {
-      draining = true;
-      runTracedDrain(trigger, () => drainNotificationOutbox(batchSize))
-        .catch((err) => { console.error("[Notifications] Failed to drain the notification outbox:", err); })
-        .finally(() => { draining = false; });
-    }
+    if (!ready()) return;
+    if (!draining) drain(trigger);
     if (!firingDeferrals) {
       firingDeferrals = true;
       drainMobileDeferrals()
@@ -2020,6 +2199,7 @@ export function startNotificationDispatcher(opts: {
   let stopped = false;
   let sweeping: Promise<void> | null = null;
   const sweep = () => {
+    if (!ready()) return;
     if (sweeping) return;
     sweeping = sweepNotificationOutbox(runtime.now(), { shouldStop: () => stopped })
       .then(() => undefined, (err) => { console.error("[Notifications] Notification outbox sweep failed:", err); })
@@ -2029,12 +2209,18 @@ export function startNotificationDispatcher(opts: {
   // At start (so it never depends on one replica's uptime) and every 6 hours.
   sweep();
   const timer = clock.scheduleEvery(() => run("interval_worker"), opts.intervalMs ?? 15_000);
+  const stopWake = onNotificationDrainWake(() => {
+    if (stopped || !ready()) return;
+    if (draining) wakeWhileDraining = true;
+    else drain("wake");
+  });
   unrefTimer(timer);
   const sweepTimer = clock.scheduleEvery(sweep, opts.sweepIntervalMs ?? NOTIFICATION_SWEEP_INTERVAL_MS);
   unrefTimer(sweepTimer);
   return {
     async stop() {
       stopped = true;
+      stopWake();
       clock.clearInterval(timer);
       clock.clearInterval(sweepTimer);
       // The pass is short steps now: stop between them rather than leave one

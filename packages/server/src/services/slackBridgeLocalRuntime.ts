@@ -44,6 +44,7 @@ import {
 import {
   installOrdinaryMessageOutboundRuntime,
   mintSlackBridgeReconciliationMarker,
+  slackShapedRenderSnapshot,
   type OrdinaryMessageOutboundAuthorizationResolver,
   type ProviderNeutralOutboundBindingAuthority,
 } from "./externalDeliveryOutboxService";
@@ -2953,7 +2954,7 @@ function createLocalOutboundRuntime(input: {
 
   const threadAuthority = {
     async resolve({ canonicalRootMessageId, authority }: { canonicalRootMessageId: string; authority: SlackProviderAuthorityFence }) {
-      const receipt = await resolveExternalThreadReceipt({ executor: input.db, canonicalRootMessageId, authority });
+      const receipt = await resolveExternalThreadReceipt({ executor: input.db, provider: "slack", canonicalRootMessageId, authority });
       if (receipt.kind !== "found") return { active: false as const,
         reason: receipt.kind === "absent" ? "missing" as const : receipt.kind };
       return {
@@ -3075,7 +3076,7 @@ function createLocalOutboundRuntime(input: {
     const prepared = await prepareSlackProvider({
       deliveryId: request.deliveryId,
       reconciliationMarker: request.reconciliationMarker,
-      renderSnapshot: request.frozenSnapshot,
+      renderSnapshot: slackShapedRenderSnapshot(request.frozenSnapshot),
       credentialHandle: handle,
     });
     if (!prepared.ready) return prepared;
@@ -3488,6 +3489,7 @@ export async function createSlackBridgeLocalRuntimeFromEnv(
       started = true;
       if (!outboundRuntime) return;
       uninstallOutbound = installOrdinaryMessageOutboundRuntime({
+        provider: "slack",
         authorizationResolver: outboundRuntime.authorizationResolver,
         reconciliationMarkerMinter: ({ deliveryId }) =>
           mintSlackBridgeReconciliationMarker(key, deliveryId),

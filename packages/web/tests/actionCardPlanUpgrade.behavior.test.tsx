@@ -23,8 +23,8 @@ import { TestIntlProvider } from "./helpers/intl";
 
 // An agent's upgrade card (`plan:upgrade`, task #6), drawn from the spec the
 // server built: the fixed title "Upgrade to Pro", the agent's reason as plain
-// text, the upgrade dialog's note for the limit hit (none without a gate:
-// `general`), and a button (no property table: it executes nothing) that opens
+// text, the upgrade dialog's note for the limit hit (without a gate,
+// `general`, its note on what Pro lifts), and a button (no property table: it executes nothing) that opens
 // that dialog for the card's server. Guests and a peer server's copy get no
 // button; past Free (plan state is the client frame's, never the spec's) it is
 // done: on Pro it reads "Upgraded to Pro", on another paid plan "No longer
@@ -170,7 +170,7 @@ test("the agent's reason is plain text: markup and links show as typed, never as
   assert.ok(container.querySelector("a") === null, "the URL is not a link");
 });
 
-test("without a gate the card has no note, and its button opens the general upgrade dialog", async () => {
+test("without a gate the card notes what Pro lifts, and its button opens the general upgrade dialog", async () => {
   seed("owner");
   recordPosts();
   const reason = "Your team keeps running into Free limits this week.";
@@ -178,7 +178,8 @@ test("without a gate the card has no note, and its button opens the general upgr
   const card = within(container);
   assert.equal(card.getAllByText("Upgrade to Pro").length, 2, "title and button");
   assert.ok(card.getByText(reason));
-  assert.deepEqual(notices(container), [], "no Raft note without a specific limit");
+  const generalNote = "Pro lifts the Free limits on message history and external channels and raises the file upload limits.";
+  assert.deepEqual(notices(container), [generalNote], "Raft's note on what Pro lifts, not the agent's words");
 
   fireEvent.click(card.getByRole("button", { name: "Upgrade to Pro" }));
   assert.deepEqual(useUpgradeDialogStore.getState().request, {
@@ -189,7 +190,7 @@ test("without a gate the card has no note, and its button opens the general upgr
     cardMessageId: messageId,
   });
   await waitFor(() => assert.ok(screen.getByRole("dialog", { name: "Upgrade Acme to Pro" })));
-  assert.ok(screen.getByText("Pro lifts the Free limits on message history, file uploads and external channels."));
+  assert.ok(within(screen.getByRole("dialog", { name: "Upgrade Acme to Pro" })).getByText(generalNote));
   // The dialog's list doesn't explain external channels (cindyz, #proj-commercial:ba39bee1); Plan & billing does.
   assert.ok(screen.queryByText(/people outside your server/) === null, "absent");
   assert.ok(screen.getByTestId("upgrade-dialog-checkout"));
@@ -197,10 +198,10 @@ test("without a gate the card has no note, and its button opens the general upgr
   // `general` named outright reads the same as no gate.
   cleanup();
   const { container: named } = renderCard(cardMetadata("general", {}, reason));
-  assert.deepEqual(notices(named), []);
+  assert.deepEqual(notices(named), [generalNote]);
   assert.deepEqual(upgradeGateCopy(intl.formatMessage, "general", "Acme"), {
     title: "Upgrade Acme to Pro",
-    hint: "Pro lifts the Free limits on message history, file uploads and external channels.",
+    hint: "Pro lifts the Free limits on message history and external channels and raises the file upload limits.",
   });
   // After a downgrade the dialog names every Free limit, not "Pro features are off".
   assert.equal(

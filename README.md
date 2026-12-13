@@ -49,7 +49,9 @@ Names, logos and badges of other companies and products in this repository
 (for example the app logos under `packages/web/public/app-logos/` and the app
 store badges) belong to their owners. They appear only to identify those
 products, and the Raft License does not cover them. Bundled fonts carry their
-own license files.
+own license files. Optional server-side IP geolocation (`GEOIP_CITY_DB_PATH`)
+uses IP Geolocation by DB-IP (https://db-ip.com), licensed under CC BY 4.0,
+merged with APNIC delegated registry ranges.
 
 ## Contributions and history
 

@@ -35,6 +35,8 @@ import {
   managedMcpServers,
   oauthAccessRequests,
   oauthClientInstalls,
+  oauthClientInstallSources,
+  oauthClientShareLinks,
   oauthAppWebhookConfigs,
   oauthClients,
   oauthTransactions,
@@ -48,7 +50,7 @@ import { configureAppWebhook } from "../services/appWebhookConfigService";
 import { createManagedMcpServer } from "../services/managedMcpService";
 import { createOAuthClient, createOAuthClientShareLink, installMarketplaceOAuthClient } from "../services/oauthService";
 import { expectedAppPermissionsBody } from "../test/integration/appPermissions";
-import { addMember } from "../services/serverService";
+import { addMember, createServer } from "../services/serverService";
 import { registerMachine } from "../services/machineService";
 import { STEP_UP_ACTIONS, STEP_UP_WINDOW_MS } from "../services/secondFactor/stepUpGate";
 import { proofForDeviceLogin } from "../services/sessionIssueGate";
@@ -144,6 +146,29 @@ function appOf(p: Person) {
       return { id: client.id, clientKey: client.clientId };
     })();
     appsOf.set(p, made);
+  }
+  return made;
+}
+
+/**
+ * The person's App shared by a link that another Server of theirs used
+ * (#wg-apps-ux:#48): the link id, for the maker's removal. Made once per person.
+ */
+const sharedInstallsOf = new WeakMap<Person, Promise<{ clientId: string; linkId: string; otherServerId: string }>>();
+function sharedInstallOf(p: Person) {
+  let made = sharedInstallsOf.get(p);
+  if (!made) {
+    made = (async () => {
+      const app = await appOf(p);
+      const other = await createServer("Shared With", `shared-${randomUUID().slice(0, 8)}`, p.human.id);
+      const share = await createOAuthClientShareLink({ serverId: p.serverId, clientId: app.id, targetServerSlug: other.slug, createdByUserId: p.human.id });
+      const now = new Date();
+      await getDb().update(oauthClientShareLinks).set({ consumedAt: now, revokedAt: now }).where(eq(oauthClientShareLinks.id, share!.link.id));
+      await getDb().insert(oauthClientInstalls).values({ serverId: other.id, clientId: app.id, installedByUserId: p.human.id, createdAt: now });
+      await getDb().insert(oauthClientInstallSources).values({ clientId: app.id, serverId: other.id, shareLinkId: share!.link.id, installedAt: now });
+      return { clientId: app.id, linkId: share!.link.id, otherServerId: other.id };
+    })();
+    sharedInstallsOf.set(p, made);
   }
   return made;
 }
@@ -288,6 +313,20 @@ const GATED: GatedRoute[] = [
     send: async (baseUrl, p, token) => call(baseUrl, "POST", `/api/integrations/clients/${(await appOf(p)).id}/app-notifications/webhook/rotate-secret`, token, {}, { "X-Server-Id": p.serverId }),
     okStatus: 200,
     sideEffects: async (p) => (await getDb().select({ revision: oauthAppWebhookConfigs.revision }).from(oauthAppWebhookConfigs).where(eq(oauthAppWebhookConfigs.clientId, (await appOf(p)).id)))[0]!.revision,
+  },
+  {
+    name: "POST /api/integrations/clients/:clientId/share-links/:linkId/remove (the App removed from the Server that used the link)",
+    action: "app_remove_from_server",
+    send: async (baseUrl, p, token) => {
+      const shared = await sharedInstallOf(p);
+      return call(baseUrl, "POST", `/api/integrations/clients/${shared.clientId}/share-links/${shared.linkId}/remove`, token, undefined, { "X-Server-Id": p.serverId });
+    },
+    okStatus: 200,
+    sideEffects: async (p) => {
+      const shared = await sharedInstallOf(p);
+      return (await getDb().select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
+        .where(and(eq(oauthClientInstalls.clientId, shared.clientId), eq(oauthClientInstalls.serverId, shared.otherServerId)))).length;
+    },
   },
 ];
 

@@ -79,7 +79,16 @@ export type AgentApiWriteAdmission =
   /** One request larger than a whole minute's budget: refused outright, never charged at the limit. */
   | { admitted: false; scope: "request"; limit: number };
 
-const counter = createFixedWindowCounter();
+/**
+ * Every budgeted agent write (sends, task changes, reactions) waits on these
+ * counts, two in a row (the agent's, then its Server's), so they must never
+ * wait on Redis (Tenny, #triage:#707; #triage:#712): the bounded client, and
+ * past this deadline (a failover, a slow Redis) the count is this server's
+ * memory, as the read budgets do (agentApiReadLimits.ts).
+ */
+export const AGENT_API_WRITE_COUNT_DEADLINE_MS = 150;
+
+const counter = createFixedWindowCounter({ deadlineMs: AGENT_API_WRITE_COUNT_DEADLINE_MS });
 let budgetsForTests: Partial<Record<AgentApiWriteBudgetClass, Partial<AgentApiWriteBudget>>> | null = null;
 
 // The pglite harness (Playwright shards share one server and one seeded

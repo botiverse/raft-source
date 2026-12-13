@@ -5,6 +5,8 @@ import {
   LEGACY_MOBILE_OAUTH_UPGRADE_REQUIRED_FEATURE_FLAG_KEY,
 } from "./featureFlagService";
 import { runtimeFormCopyLocale } from "./runtimeFormV2Copy";
+import { isDesktopMobileOAuthHandoffCode, isDesktopMobileOAuthReturnUri } from "./socialAuthService";
+import { WEB_CLIENT_PLATFORMS } from "./webClientVersion";
 
 /**
  * Old mobile apps (1.14.x and earlier) sign in and create accounts through the
@@ -12,6 +14,10 @@ import { runtimeFormCopyLocale } from "./runtimeFormV2Copy";
  * legal version they hard-code. Current apps sign in through the browser
  * (`/api/auth/app-login/*`), where the web shows the current terms. With this
  * flag on, the two native sign-in routes answer "update the app" instead.
+ *
+ * Raft Desktop signs in through the same pair (packages/web/src/utils/desktopOAuth.ts),
+ * so a request is refused only when nothing marks it as Raft Desktop or the web
+ * build: see {@link isNotLegacyMobileOAuthRequest}.
  *
  * The same flag also gates `POST /api/auth/register` when it carries the privacy
  * version those apps hard-code ({@link LEGACY_APP_PRIVACY_VERSION}) and the server's
@@ -82,16 +88,40 @@ function answerUpdateRequired(res: Response, message: string) {
   res.status(426).json({ error: message, message, code: APP_UPDATE_REQUIRED_CODE });
 }
 
+export type MobileOAuthLeg = "start" | "complete";
+
 /**
- * Answers 426 when the flag is on and returns true; otherwise leaves the request alone.
+ * True when the request is certainly not an old mobile app (an allowlist; anything
+ * else is treated as one):
+ * - it names the web build in `X-Raft-Client-Platform` (`browser`, `pwa`,
+ *   `desktop_app`; the web sends it since 2026-10-22, old apps never do), or
+ * - the flow is Raft Desktop's by its return URI, which the server validates:
+ *   the start's `returnUri` is the 127.0.0.1 loopback, or the complete's code
+ *   belongs to a flow started with it. This covers desktop builds from before
+ *   the header; old apps can only use their own `raft*://oauth/callback`.
+ */
+export async function isNotLegacyMobileOAuthRequest(req: Request, leg: MobileOAuthLeg): Promise<boolean> {
+  const platform = req.get("x-raft-client-platform")?.trim();
+  if (platform && WEB_CLIENT_PLATFORMS.has(platform)) return true;
+  const body = req.body as { returnUri?: unknown; code?: unknown } | undefined;
+  return leg === "start"
+    ? isDesktopMobileOAuthReturnUri(body?.returnUri)
+    : await isDesktopMobileOAuthHandoffCode(body?.code);
+}
+
+/**
+ * Answers 426 when the flag is on and the request may be an old mobile app
+ * ({@link isNotLegacyMobileOAuthRequest}), and returns true; otherwise leaves the request alone.
  * Old apps show `error` verbatim (they read `error` before `message`), so both carry the text.
  */
 export async function rejectLegacyMobileOAuthLogin(
   req: Request,
   res: Response,
+  leg: MobileOAuthLeg,
   evaluateFlag: typeof evaluateFeatureFlag = evaluateFeatureFlag,
 ): Promise<boolean> {
   if (!(await flagEnabled(evaluateFlag))) return false;
+  if (await isNotLegacyMobileOAuthRequest(req, leg)) return false;
   answerUpdateRequired(res, appUpdateRequiredMessage(req.get("accept-language")));
   return true;
 }

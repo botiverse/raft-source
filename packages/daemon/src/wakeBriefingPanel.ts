@@ -1,7 +1,7 @@
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
-import type { AxSurfaceText } from "@botiverse/raft-shared";
-import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_BODY_LINE_SEPARATOR, foldAgentOneLineText, formatAgentReplyAffordance, indentAgentBodyContinuationLines, linesInsideRaftBlocks, RAFT_BLOCK_TAG_LINE_RE, RAFT_BLOCK_TAG_NAMES, RAFT_MESSAGE_HEADER_RE, raftMessageHeaderHasFrames, readRaftAttached } from "@botiverse/raft-shared";
+import type { AgentStartActiveWorkbench, AxSurfaceText } from "@botiverse/raft-shared";
+import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_BODY_LINE_SEPARATOR, agentRaftLineText, foldAgentOneLineText, formatAgentReplyAffordance, indentAgentBodyContinuationLines, linesInsideRaftBlocks, RAFT_BLOCK_TAG_LINE_RE, RAFT_BLOCK_TAG_NAMES, RAFT_MESSAGE_HEADER_RE, raftMessageHeaderHasFrames, raftMessageHeaderTakesRaftLines, readRaftAttached } from "@botiverse/raft-shared";
 import { axSurface } from "./agentRuntimeInput";
 import type { SessionSummary } from "./agentHost/oarSessionSummary";
 
@@ -70,6 +70,12 @@ const WARM_MESSAGES_SECTION_CAP_TOKENS = 2_500;
 const WARM_OBJECTS_FLOOR_TOKENS = 1_500;
 /** A lone note that must give way is first cut to this length. */
 const WARM_NOTE_SHRUNK_CHARS = 1_000;
+/** Max newest messages from priority wake/focus targets pinned ahead of older targets in `<recent-messages>`. */
+export const PRIORITY_TARGET_RECENT_MAX = 5;
+/** Max omitted targets listed in the compact overflow pointer at the bottom of `<recent-messages>`. */
+const DROPPED_TARGETS_MAX = 8;
+/** Max running Workers or `raft proc` jobs shown per category in `<active-state>`. */
+const ACTIVE_STATE_MAX_ITEMS = 8;
 
 /** Token-shaped values an agent may type into a command or a note; masked in
  * the OAR summary's action summaries and in the warm panel's own additions. */
@@ -80,9 +86,20 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   // AWS access key ids; JWTs (three base64url parts, the first a JSON header).
   [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "***"],
   [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "***"],
-  [/(\bBearer\s+)[A-Za-z0-9._~+/=-]{12,}/g, "$1***"],
+  [/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{12,}/g, "$1***"],
   [/\b((?:sk|pk|rk|ghp|gho|ghs|github_pat|xox[abpr])[-_][A-Za-z0-9_-]{12,})/g, "***"],
-  [/((?:token|api[_-]?key|secret|password|passwd)\s*[=:]\s*)[^\s&'"]{6,}/gi, "$1***"],
+  // A key naming a secret, then its value, quoted or not: `password=…`,
+  // `token: "…"`, JSON `{"apiKey": "…"}`, `"client_secret": "…"`.
+  [/((?:token|api[_-]?key|secret|password|passwd|private[_-]?key|access[_-]?key)["']?\s*[=:]\s*["']?)[^\s&'"]{6,}/gi, "$1***"],
+  // An env-style assignment whose upper-case name carries a secret word
+  // (`AWS_SECRET_ACCESS_KEY=…`, `DB_PASS="…"`, `export STRIPE_KEY=…`): no
+  // space around `=`, as in a .env or a shell line, so code constants stay.
+  [/(\b[A-Z][A-Z0-9_]{0,40}(?:KEY|SECRET|TOKEN|PASS|PASSWORD|PASSWD|PWD|CREDENTIALS?|AUTH)[A-Z0-9_]{0,40}=["']?)[^\s'"]{6,}/g, "$1***"],
+  // A lower-case name with secret/password in it (`aws_secret_access_key = …`,
+  // `secret_key_base: …`), as in ~/.aws/credentials or a YAML config.
+  [/(\b[a-z0-9_]{0,40}(?:secret|passw(?:or)?d)[a-z0-9_]{0,40}\s*[=:]\s*["']?)[^\s&'"]{6,}/g, "$1***"],
+  // The password in a URL's userinfo (`postgres://user:pass@host`).
+  [/(\b[a-z][a-z0-9+.-]{0,15}:\/\/[^\s:/@]{1,64}:)[^\s/@]{1,128}@/gi, "$1***@"],
 ];
 
 /** Mask token-shaped values (shared with the OAR host's session summary). */
@@ -92,8 +109,35 @@ export function maskSecrets(text: string): string {
 
 /** Never inject these files' contents into a constructed panel, from either
  * source (live re-read or transcript residue): a workspace routinely holds
- * credentials the retired session read legitimately in place. */
-const SENSITIVE_PATH_RE = /(secret|credential|password|token|\.key$|\.pem$)/i;
+ * credentials the retired session read legitimately in place. A second guard:
+ * every body that does reach the panel also goes through `maskSecrets`. */
+const SENSITIVE_WORD_RE = /(secret|credential|password|token)/i;
+const SENSITIVE_DIR_WORD_RE = /^\.?(secrets?|credentials?|passwords?|tokens?)$/;
+/** Committed templates of a `.env`, by convention free of real values. */
+const ENV_TEMPLATE_NAMES = new Set([".env.example", ".env.sample", ".env.template"]);
+const SENSITIVE_BASENAMES = new Set([".npmrc", ".netrc", ".pgpass", ".git-credentials", "credentials.json", ".envrc", ".htpasswd"]);
+const SENSITIVE_EXTENSION_RE = /\.(p12|pfx|jks|keystore|key|pem)$/;
+const SENSITIVE_DIRS = new Set([".aws", ".ssh", ".gnupg"]);
+/** Shown in place of a withheld file's body, so the agent knows it exists. */
+const WITHHELD_NOTE = "contents withheld (looks like a secret file)";
+
+/** Whether a path names a file whose contents must never enter a panel. */
+export function isSensitivePath(filePath: string): boolean {
+  const segments = filePath.toLowerCase().split(/[\\/]+/).filter(Boolean);
+  const base = segments.at(-1) ?? "";
+  // A public key is public, wherever it lives.
+  if (base.endsWith(".pub")) return false;
+  // The words count in the file's own name, or as a whole directory name
+  // (`secrets/`): a workspace under `~/tokenizer-work/` is not withheld whole.
+  if (SENSITIVE_WORD_RE.test(base)) return true;
+  if (segments.slice(0, -1).some((segment) => SENSITIVE_DIR_WORD_RE.test(segment))) return true;
+  if (segments.slice(0, -1).some((segment) => SENSITIVE_DIRS.has(segment))) return true;
+  if (/^\.env(\..+)?$/.test(base) || base.endsWith(".env")) return !ENV_TEMPLATE_NAMES.has(base);
+  if (SENSITIVE_BASENAMES.has(base) || SENSITIVE_EXTENSION_RE.test(base)) return true;
+  if (/^id_(rsa|ed25519|ecdsa|dsa)$/.test(base) || /^service-account.*\.json$/.test(base)) return true;
+  const parent = segments.at(-2);
+  return (parent === ".docker" && base === "config.json") || (parent === ".kube" && base === "config");
+}
 
 const FAIL_RE = /(exit code [1-9]|error|Error|ERROR|not found|No such file|failed|Failed|Traceback|refus)/;
 const MUTATING_RE = new RegExp(
@@ -154,9 +198,10 @@ export function escapePanelBlockTags(text: string): string {
  * uploaded attachment, a fetched page, a repository file), so every line is
  * quoted like a message body, the first one too, and the panel's closing tags
  * in it are escaped: a file can neither end the block nor start a line that
- * reads as the panel's own, or as a received message's header.
+ * reads as the panel's own, or as a received message's header. The startup
+ * memory block shows MEMORY.md's head the same way in the frames writing.
  */
-function quotePanelObjectBody(body: string): string {
+export function quotePanelObjectBody(body: string): string {
   return `${AGENT_BODY_CONTINUATION_PREFIX}${indentAgentBodyContinuationLines(escapePanelClosingTags(body))}`;
 }
 
@@ -165,11 +210,15 @@ function panelAttribute(value: string): string {
   return foldAgentOneLineText(value).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
 
+// One line whatever the call holds: a value is folded and cut (elide), and
+// the tool's name and an input's key (a runtime's, an MCP server's, the
+// model's own) are folded too, so nothing of a call starts a line of the
+// panel (columnZeroGuard.test.ts).
 function callForm(action: TranscriptAction, valueWidth = 44): string {
   const parts = Object.entries(action.input)
     .filter(([key]) => key !== "description")
-    .map(([key, value]) => `${key}=${elide(typeof value === "string" ? value : JSON.stringify(value ?? ""), valueWidth)}`);
-  return `${action.tool}(${parts.join(" ")})`;
+    .map(([key, value]) => `${foldAgentOneLineText(key)}=${elide(typeof value === "string" ? value : JSON.stringify(value ?? ""), valueWidth)}`);
+  return `${foldAgentOneLineText(String(action.tool))}(${parts.join(" ")})`;
 }
 
 /** The raft CLI's display clock ("YYYY-MM-DD HH:MM:SSZ"). Every timestamp
@@ -192,7 +241,7 @@ function actionLine(action: TranscriptAction): string {
 }
 
 /** Read the transcript tail as JSONL lines (partial first record dropped). */
-async function readTranscriptTailLines(
+export async function readTranscriptTailLines(
   transcriptPath: string,
   tailBytes: number,
 ): Promise<string[] | null> {
@@ -511,25 +560,155 @@ export interface PanelMessage {
 }
 
 const SEND_COMMAND_RE = /\braft\s+message\s+send\b/;
+const TASK_REPLY_PREFIX_RE = /^\s*raft\s+task\s+reply\b/;
+const TASK_REPLY_HEREDOC_RE = /<<-?\s*['"]?([A-Za-z_]\w*)['"]?[^\n]*\n([\s\S]*?)\n\1(?:\s|$)/;
+/** Matches a confirmed commit from `raft message send` or `raft task reply` (including `queued` when a mention is unresolved). */
+export const RAFT_DELIVERED_SEND_RE = /\b(?:Message|Reply) (?:sent|queued)\b/;
 /**
- * The one command whose output lists received messages as `[target=…]`
- * lines: `raft message check`, run on its own (a trailing `2>&1` allowed).
+ * Commands whose whole output is a raft CLI listing of received messages as
+ * `[target=…]` lines: `raft message check`, `raft message read`,
+ * `raft inbox read`, and `raft task read` (a task ref as the one positional
+ * argument). One line, plain flags and refs only, no `$`, backtick, quote
+ * nesting, `;`, `|`, `&` or newline, so nothing else can print into the output.
  * Any other tool output (a file, a web page, another program, a pipeline
  * around the CLI) is never read for messages: a line in it can look like a
  * header without being one.
  */
-const MESSAGE_CHECK_COMMAND_RE = /^\s*raft\s+message\s+check(?:\s+--?[\w-]+(?:[ =][\w"'#:@.-]+)?)*\s*(?:2>&1\s*)?$/;
-/**
- * The same rule for the OAR host's session summary, which also reads
- * `raft message read` and `raft task read` (a task ref as the one positional
- * argument): one line, plain flags and refs only, no `$`, backtick, quote
- * nesting, `;`, `|`, `&` or newline, so nothing else can print into the output.
- */
-const RAFT_MESSAGE_READER_COMMAND_RE = /^[ \t]*raft[ \t]+(?:message[ \t]+(?:check|read)|task[ \t]+read)(?:[ \t]+(?:--?[\w-]+(?:[ =](?:"[\w#:@.~ -]+"|'[\w#:@.~ -]+'|[\w#:@.~-]+))?|"[\w#:@.~-]+"|'[\w#:@.~-]+'|[\w#:@.~-]+))*[ \t]*(?:2>&1[ \t]*)?$/;
+const RAFT_MESSAGE_READER_COMMAND_RE = /^[ \t]*raft[ \t]+(?:message[ \t]+(?:check|read)|inbox[ \t]+read|task[ \t]+read)(?:[ \t]+(?:--?[\w-]+(?:[ =](?:"[\w#:@.~ -]+"|'[\w#:@.~ -]+'|[\w#:@.~-]+))?|"[\w#:@.~-]+"|'[\w#:@.~-]+'|[\w#:@.~-]+))*[ \t]*(?:2>&1[ \t]*)?$/;
 
 /** Whether a command's whole output is a raft CLI listing of received messages. */
 export function isRaftMessageReaderCommand(command: string): boolean {
   return RAFT_MESSAGE_READER_COMMAND_RE.test(command);
+}
+
+const READER_SUBCOMMAND_RE = /^[ \t]*raft[ \t]+(message[ \t]+(?:check|read)|inbox[ \t]+read|task[ \t]+read)\b/;
+const READER_VALUE_FLAGS = new Set(["--target", "-t", "--channel", "--number", "-n", "--peer-kind", "--before", "--after", "--around", "--limit", "--view", "--cursor"]);
+const TASK_REPLY_VALUE_FLAGS = new Set(["--target", "-t", "--channel", "--number", "-n", "--peer-kind", "--attachment-id", "--mention", "--message", "--body"]);
+/** Keeps `--flag="a b"` / `--flag='a b'` as a single token so whitespace inside a quoted flag value is never split. */
+const CLI_TOKEN_RE = /(?:--?[\w-]+=)?(?:"[^"]*"|'[^']*'|\S+)/g;
+
+function unquoteCliToken(raw: string): string {
+  if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+    return raw.slice(1, -1);
+  }
+  return raw;
+}
+
+function validSingleTokenTarget(value: string | null | undefined): string | null {
+  if (!value || /[\s\]]/.test(value)) return null;
+  return value;
+}
+
+function parseTargetAndNumber(
+  rest: string,
+  valueFlags: ReadonlySet<string>,
+  positionalIsTaskRef: boolean,
+): string | null {
+  const tokens: string[] = [];
+  for (const match of rest.matchAll(CLI_TOKEN_RE)) {
+    tokens.push(match[0]);
+  }
+  let targetFlag: string | null = null;
+  let numberFlag: string | null = null;
+  let positional: string | null = null;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    const eq = token.startsWith("-") ? token.indexOf("=") : -1;
+    const flagName = eq > 0 ? token.slice(0, eq) : token;
+    const inlineValue = eq > 0 ? unquoteCliToken(token.slice(eq + 1)) : null;
+    if (flagName === "--target" || flagName === "-t" || flagName === "--channel") {
+      const val = inlineValue ?? (i + 1 < tokens.length ? unquoteCliToken(tokens[++i]!) : null);
+      targetFlag = validSingleTokenTarget(val);
+      if (targetFlag === null) return null;
+      continue;
+    }
+    if (flagName === "--number" || flagName === "-n") {
+      const val = inlineValue ?? (i + 1 < tokens.length ? unquoteCliToken(tokens[++i]!) : null);
+      numberFlag = validSingleTokenTarget(val);
+      continue;
+    }
+    if (eq > 0) continue;
+    if (valueFlags.has(flagName)) {
+      i += 1;
+      continue;
+    }
+    if (token.startsWith("-")) continue;
+    if (positionalIsTaskRef && positional === null) {
+      positional = validSingleTokenTarget(unquoteCliToken(token));
+    }
+  }
+  if (positionalIsTaskRef) {
+    if (positional) return positional;
+    if (targetFlag && numberFlag) {
+      const num = numberFlag.replace(/^#/, "");
+      return /^\d+$/.test(num) ? `${targetFlag}:#${num}` : null;
+    }
+    return null;
+  }
+  return targetFlag;
+}
+
+/**
+ * Extract the target named by a verified `raft message read`, `raft inbox read`,
+ * or `raft task read` command, so numbered history rows (`[1/4 seq=… msg=…]`)
+ * can be attributed to their conversation target. Returns null if the command is
+ * not a safe reader command or names no valid target.
+ */
+export function raftMessageReaderTarget(command: string): string | null {
+  if (!isRaftMessageReaderCommand(command)) return null;
+  const sub = READER_SUBCOMMAND_RE.exec(command);
+  if (!sub) return null;
+  const isTaskRead = /^task[ \t]+read$/.test(sub[1]!);
+  const rest = command.slice(sub[0].length).replace(/[ \t]+2>&1[ \t]*$/, "");
+  return parseTargetAndNumber(rest, READER_VALUE_FLAGS, isTaskRead);
+}
+
+/**
+ * Numbered history row printed by `raft message read` and `raft task read`
+ * (`formatAgentHistoryMessageLine`): `[1/4 seq=42 msg=<uuid> time=… type=…] `.
+ * Used ONLY on verified reader command outputs where the command supplies the target.
+ */
+const RAFT_HISTORY_ROW_PREFIX_RE = /^\[\d+\/\d+ seq=(?:\d+|-) msg=([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})? (?=time=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z type=(?:human|agent|system|third_party_app)(?: [^\]\n]*)?\] )/;
+
+function formatSentPanelMessage(targetName: string, body: string, ts: string | null): PanelMessage | null {
+  const trimmed = body.trim();
+  if (trimmed.length === 0) return null;
+  // The CLI display clock, not raw transcript ISO: a sent line whose clock
+  // format differs from its received neighbors reads as a timezone mismatch
+  // and makes a correct interleave look mis-sorted (R2 bench, b0).
+  const displayTs = cliClock(ts) ?? ts;
+  // Only the reconstructed body (and the target token) are ours to prefix.
+  // Received lines elsewhere in this panel are copied from earlier tool output
+  // that the CLI already rendered; prefixing them again would double the
+  // marker and would not repair pre-fix lines (HaoHao, task #362 review).
+  return {
+    raw: `[target=${indentAgentBodyContinuationLines(targetName)}${displayTs ? ` time=${displayTs}` : ""}] you sent: ${indentAgentBodyContinuationLines(trimmed)}`,
+    msgId: null,
+    ts,
+    self: true,
+  };
+}
+
+/** Extract the target and heredoc body of a `raft task reply "<ref>" <<'EOF'` command. */
+export function parseTaskReplyMessage(
+  command: string,
+  ts: string | null,
+): { target: string; message: PanelMessage | null } | null {
+  const prefix = TASK_REPLY_PREFIX_RE.exec(command);
+  if (!prefix) return null;
+  const firstLineEnd = command.indexOf("\n");
+  const headLine = (firstLineEnd === -1 ? command : command.slice(0, firstLineEnd)).slice(prefix[0].length);
+  const beforeRedirect = headLine.replace(/\s*<<-?.*$/, "").replace(/[ \t]+2>&1[ \t]*$/, "");
+  const target = parseTargetAndNumber(beforeRedirect, TASK_REPLY_VALUE_FLAGS, true);
+  if (!target || target.includes("$")) return null;
+  const body = TASK_REPLY_HEREDOC_RE.exec(command)?.[2] ?? null;
+  const message = body !== null ? formatSentPanelMessage(target, body, ts) : null;
+  return { target, message };
+}
+
+/** Extract the `[target=…]` identifier from a rendered panel message, if present. */
+export function messageTargetOf(message: Pick<PanelMessage, "raw">): string | null {
+  return /^\[target=([^\s\]]+)/.exec(message.raw)?.[1] ?? null;
 }
 const MSG_ATTR_RE = /\bmsg=([\w-]+)/;
 const TIME_ATTR_RE = /\btime=([0-9T:\- ]+Z?)/;
@@ -608,19 +787,27 @@ const MESSAGE_CHUNK_MAX_LINES = 80;
  * whole, its content lines and its `Download:` sentence included, or not at
  * all: one that would pass the chunk's line cap is left out with every frame
  * after it. A `│` content line under no frame is not Raft's and ends the
- * chunk. Nothing inside one of
+ * chunk. Directly under a `type=system` header that says `frames=1`, before
+ * any other line of the chunk, a `  ↳ ` line is the next line of Raft's own
+ * text for that message and stays in the chunk, and the frames after it are
+ * still read; anywhere else the lead means nothing and such a line ends the
+ * chunk as it always did. Nothing inside one of
  * Raft's blocks (the memory block, a wake panel section) is read: what stands
  * there is quoted, not delivered.
  */
-export function parseMessageChunks(text: string): PanelMessage[] {
+export function parseMessageChunks(text: string, options?: { defaultTarget?: string | null }): PanelMessage[] {
+  const defaultTarget = validSingleTokenTarget(options?.defaultTarget);
   const out: PanelMessage[] = [];
   let current: string[] | null = null;
   // Whether the current chunk's header says `frames=1`: the only thing that lets a line under it be read as a frame.
   let framed = false;
+  // Whether the next line may be a later line of Raft's own (`  ↳ `): only the header and such lines stand in the chunk so far, under a framed `type=system` header.
+  let raftLines = false;
   // Inside the pretty-printed JSON under `payload:`: `{`, indented lines, `}`.
   let payload: "label" | "open" | null = null;
   const finalize = () => {
     payload = null;
+    raftLines = false;
     if (!current) return;
     let raw = current.join("\n").replace(/\s*No more new (?:inbox )?messages\.\s*$/, "").trimEnd();
     if (raw.length > 0
@@ -646,6 +833,7 @@ export function parseMessageChunks(text: string): PanelMessage[] {
     const attached = current && framed && payload !== "open" ? readRaftAttached(lines, index, { sender: null }) : null;
     if (current && attached) {
       payload = null;
+      raftLines = false;
       attachedUntil = attached.end;
       for (const unit of attached.units) {
         if (current.length + (unit.end - unit.start) > MESSAGE_CHUNK_MAX_LINES) {
@@ -666,9 +854,23 @@ export function parseMessageChunks(text: string): PanelMessage[] {
       finalize();
       current = [line];
       framed = raftMessageHeaderHasFrames(line);
+      raftLines = raftMessageHeaderTakesRaftLines(line);
+    } else if (defaultTarget && RAFT_HISTORY_ROW_PREFIX_RE.test(line)) {
+      const normalized = line.replace(RAFT_HISTORY_ROW_PREFIX_RE, (_match, shortId: string) => `[target=${defaultTarget} msg=${shortId} `);
+      if (RAFT_MESSAGE_HEADER_RE.test(normalized)) {
+        finalize();
+        current = [normalized];
+        framed = raftMessageHeaderHasFrames(normalized);
+        raftLines = raftMessageHeaderTakesRaftLines(normalized);
+      } else {
+        finalize();
+      }
     } else if (!current || current.length >= MESSAGE_CHUNK_MAX_LINES) {
       finalize();
+    } else if (raftLines && agentRaftLineText(line) !== null) {
+      current.push(line);
     } else if (payload === "label" && line === "{") {
+      raftLines = false;
       payload = "open";
       current.push(line);
     } else if (payload === "open" && (line === "}" || line.startsWith("} [") || line.startsWith("  "))) {
@@ -676,9 +878,11 @@ export function parseMessageChunks(text: string): PanelMessage[] {
       if (line.startsWith("}")) payload = null;
       current.push(line);
     } else if (line === "payload:") {
+      raftLines = false;
       payload = "label";
       current.push(line);
     } else if (isRaftMessageFollowOnLine(line)) {
+      raftLines = false;
       payload = null;
       current.push(line);
     } else {
@@ -736,22 +940,9 @@ export function parseSentMessage(command: string, ts: string | null): PanelMessa
     }
     body = longest.length > 0 ? longest : null;
   }
-  if (body === null || body.trim().length === 0) return null;
+  if (body === null) return null;
   const targetName = target[1] ?? target[2] ?? target[3] ?? "?";
-  // The CLI display clock, not raw transcript ISO: a sent line whose clock
-  // format differs from its received neighbors reads as a timezone mismatch
-  // and makes a correct interleave look mis-sorted (R2 bench, b0).
-  const displayTs = cliClock(ts) ?? ts;
-  // Only the reconstructed body (and the target token) are ours to prefix.
-  // Received lines elsewhere in this panel are copied from earlier tool output
-  // that the CLI already rendered; prefixing them again would double the
-  // marker and would not repair pre-fix lines (HaoHao, task #362 review).
-  return {
-    raw: `[target=${indentAgentBodyContinuationLines(targetName)}${displayTs ? ` time=${displayTs}` : ""}] you sent: ${indentAgentBodyContinuationLines(body.trim())}`,
-    msgId: null,
-    ts,
-    self: true,
-  };
+  return formatSentPanelMessage(targetName, body, ts);
 }
 
 /**
@@ -765,6 +956,7 @@ export async function collectRecentMessages(
   transcriptPath: string,
   max: number,
   tailBytes: number = MESSAGE_SCAN_TAIL_BYTES,
+  priorityTargets?: readonly string[],
 ): Promise<PanelMessage[]> {
   const lines = await readTranscriptTailLines(transcriptPath, tailBytes);
   if (lines === null) return [];
@@ -772,9 +964,10 @@ export async function collectRecentMessages(
   // Send attempts pair with their tool results: a guard-blocked attempt holds
   // the body, the follow-up `--send-draft` confirms delivery. Only confirmed
   // sends are listed as the agent's own words.
-  const sendAttempts = new Map<string, { message: PanelMessage | null; target: string | null }>();
-  // Tool calls whose output may list received messages (MESSAGE_CHECK_COMMAND_RE).
-  const messageCheckCalls = new Set<string>();
+  const sendAttempts = new Map<string, { message: PanelMessage | null; target: string | null; discard?: boolean }>();
+  // Tool calls whose output may list received messages (isRaftMessageReaderCommand),
+  // mapped to the target named on the command line (if any) for numbered history rows.
+  const messageReadCalls = new Map<string, string | null>();
   const pendingDraftByTarget = new Map<string, PanelMessage>();
   const found: PanelMessage[] = [];
   for (const line of lines) {
@@ -798,19 +991,38 @@ export async function collectRecentMessages(
         const id = typeof b.id === "string" ? b.id : null;
         const input = (b.input && typeof b.input === "object" ? b.input : {}) as Record<string, unknown>;
         const command = typeof input.command === "string" ? input.command : "";
-        if (id && MESSAGE_CHECK_COMMAND_RE.test(command)) messageCheckCalls.add(id);
-        if (!id || !command || !SEND_COMMAND_RE.test(command)) continue;
-        const targetMatch = /--target[=\s]+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
-        sendAttempts.set(id, {
-          message: parseSentMessage(command, ts),
-          target: targetMatch ? targetMatch[1] ?? targetMatch[2] ?? targetMatch[3] ?? null : null,
-        });
+        if (!id || !command) continue;
+        if (isRaftMessageReaderCommand(command)) {
+          messageReadCalls.set(id, raftMessageReaderTarget(command));
+          continue;
+        }
+        if (SEND_COMMAND_RE.test(command)) {
+          const targetMatch = /--target[=\s]+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(command);
+          const target = targetMatch ? targetMatch[1] ?? targetMatch[2] ?? targetMatch[3] ?? null : null;
+          sendAttempts.set(id, {
+            message: parseSentMessage(command, ts),
+            target,
+            discard: /--discard-draft\b/.test(command),
+          });
+          continue;
+        }
+        const taskReply = parseTaskReplyMessage(command, ts);
+        if (taskReply) {
+          sendAttempts.set(id, {
+            message: taskReply.message,
+            target: taskReply.target,
+          });
+        }
       }
     } else if (record.type === "user") {
       const handleResult = (id: string | null, resultText: string) => {
         if (id !== null && sendAttempts.has(id)) {
           const attempt = sendAttempts.get(id)!;
-          const delivered = /Message sent/.test(resultText);
+          if (attempt.discard) {
+            if (attempt.target) pendingDraftByTarget.delete(attempt.target);
+            return;
+          }
+          const delivered = RAFT_DELIVERED_SEND_RE.test(resultText);
           if (attempt.message) {
             if (delivered) found.push(attempt.message);
             else if (attempt.target) pendingDraftByTarget.set(attempt.target, attempt.message);
@@ -825,7 +1037,12 @@ export async function collectRecentMessages(
           }
           return;
         }
-        if (id !== null && messageCheckCalls.has(id) && resultText.includes("[target=")) found.push(...parseMessageChunks(resultText));
+        if (id !== null && messageReadCalls.has(id)) {
+          const defaultTarget = messageReadCalls.get(id) ?? null;
+          if (resultText.includes("[target=") || (defaultTarget && resultText.includes(" seq="))) {
+            found.push(...parseMessageChunks(resultText, defaultTarget ? { defaultTarget } : undefined));
+          }
+        }
       };
       if (Array.isArray(content)) {
         for (const block of content) {
@@ -849,16 +1066,23 @@ export async function collectRecentMessages(
     }
   }
 
-  return orderRecentMessages(found, max);
+  return orderRecentMessages(found, max, priorityTargets);
 }
 
 /**
  * The recent-messages window from messages in encounter order, shared by the
  * transcript and the session-summary builds: deduped by message id (falling
  * back to sender side + body), longest body deciding content, sorted by the
- * messages' own timestamps, newest `max` kept.
+ * messages' own timestamps, newest `max` kept (with newest messages from
+ * `priorityTargets` pinned ahead of older targets when the window trims).
  */
-export function orderRecentMessages(found: readonly PanelMessage[], max: number): PanelMessage[] {
+export function orderRecentMessages(
+  found: readonly PanelMessage[],
+  max: number,
+  priorityTargets?: readonly string[],
+): PanelMessage[] {
+  const limit = Math.max(0, max);
+  if (limit === 0) return [];
   // Dedupe by message id (falling back to target+body), newest occurrence
   // deciding order, longest body deciding content.
   const byKey = new Map<string, { message: PanelMessage; order: number }>();
@@ -884,10 +1108,22 @@ export function orderRecentMessages(found: readonly PanelMessage[], max: number)
     }
     return entry.order; // ts-less entries keep encounter order at the epoch floor
   };
-  return [...byKey.values()]
+  const sorted = [...byKey.values()]
     .sort((a, b) => sortValue(a) - sortValue(b) || a.order - b.order)
-    .slice(-Math.max(0, max))
     .map((entry) => entry.message);
+  if (sorted.length <= limit) return sorted;
+  const prioritySet = priorityTargets && priorityTargets.length > 0 ? new Set(priorityTargets) : null;
+  if (!prioritySet) return sorted.slice(-limit);
+  const picked = new Set<number>();
+  const priorityCap = Math.min(PRIORITY_TARGET_RECENT_MAX, limit);
+  for (let i = sorted.length - 1; i >= 0 && picked.size < priorityCap; i -= 1) {
+    const target = messageTargetOf(sorted[i]!);
+    if (target !== null && prioritySet.has(target)) picked.add(i);
+  }
+  for (let i = sorted.length - 1; i >= 0 && picked.size < limit; i -= 1) {
+    picked.add(i);
+  }
+  return [...picked].sort((a, b) => a - b).map((index) => sorted[index]!);
 }
 
 interface HotObject {
@@ -979,12 +1215,83 @@ export interface ResolvedPanelObject {
   inPlay: boolean;
 }
 
+export interface PanelActiveWorker {
+  name: string;
+  object: string;
+  since?: string | null;
+}
+
+export interface PanelActiveProcJob {
+  name: string;
+  command: string;
+  startedAt?: string | null;
+}
+
+export interface PanelActiveState {
+  workbench?: AgentStartActiveWorkbench | null;
+  workers?: readonly PanelActiveWorker[];
+  procJobs?: readonly PanelActiveProcJob[];
+}
+
+export function hasActiveState(state: PanelActiveState | null | undefined): boolean {
+  const wb = state?.workbench;
+  return Boolean(
+    (wb?.tasks && wb.tasks.tasks.length > 0)
+    || (wb?.actionCards && wb.actionCards.items.length > 0)
+    || (wb?.reminders && wb.reminders.items.length > 0)
+    || (state?.workers && state.workers.length > 0)
+    || (state?.procJobs && state.procJobs.length > 0),
+  );
+}
+
+/**
+ * Combine Computer-local live state (Workers, `raft proc`) with the server's
+ * `activeWorkbench` snapshot. When `omitTasks` is true (an empty-wake start
+ * whose prompt already renders `openTasks`), drop `workbench.tasks` so the
+ * panel does not repeat the same task list right above the prompt.
+ */
+export function buildPanelActiveState(input: {
+  workers?: readonly PanelActiveWorker[];
+  procJobs?: readonly PanelActiveProcJob[];
+  workbench?: AgentStartActiveWorkbench | null;
+  omitTasks?: boolean;
+}): PanelActiveState | null {
+  const wb = input.workbench;
+  let workbench: AgentStartActiveWorkbench | undefined;
+  if (wb) {
+    const tasks = input.omitTasks ? undefined : wb.tasks;
+    const actionCards = wb.actionCards;
+    const reminders = wb.reminders;
+    if (
+      (tasks && tasks.tasks.length > 0)
+      || (actionCards && actionCards.items.length > 0)
+      || (reminders && reminders.items.length > 0)
+    ) {
+      workbench = {
+        ...(tasks && tasks.tasks.length > 0 ? { tasks } : {}),
+        ...(actionCards && actionCards.items.length > 0 ? { actionCards } : {}),
+        ...(reminders && reminders.items.length > 0 ? { reminders } : {}),
+      };
+    }
+  }
+  const state: PanelActiveState = {
+    ...(workbench ? { workbench } : {}),
+    ...(input.workers && input.workers.length > 0 ? { workers: input.workers } : {}),
+    ...(input.procJobs && input.procJobs.length > 0 ? { procJobs: input.procJobs } : {}),
+  };
+  return hasActiveState(state) ? state : null;
+}
+
 export interface ConstructedPanelInput {
   messages: PanelMessage[];
   objects: ResolvedPanelObject[];
   tail: TranscriptAction[];
   totalActions: number;
   budgetTokens: number;
+  /** Targets of the triggering wake/focus messages: their newest messages are pinned first inside `<recent-messages>`. */
+  priorityTargets?: readonly string[];
+  /** Live authoritative state on this Computer (running Workers, `raft proc` jobs). */
+  activeState?: PanelActiveState | null;
   /** The agent's own final text of a recent turn (the OAR session summary's `lastNote`); delivered to no one. */
   lastNote?: { at: string; text: string } | null;
   /** Warm path only (§6.5): the last assistant text of each of the last turns, oldest first; delivered to no one. */
@@ -1007,17 +1314,222 @@ function messageLine(message: PanelMessage): string {
   return `${raw.slice(0, messageChunkCutLength(raw, MESSAGE_MAX_TOKENS * 4))}\n[… truncated — read the channel for the rest]`;
 }
 
-function messagesSection(lines: readonly string[]): string[] {
+function normalizeMessageTs(ts: string | null | undefined): string | null {
+  if (!ts) return null;
+  return cliClock(ts.includes("T") ? ts : ts.replace(" ", "T"));
+}
+
+interface PreparedPanelMessage {
+  index: number;
+  message: PanelMessage;
+  line: string;
+  target: string | null;
+  priority: boolean;
+}
+
+function droppedTargetsFooter(
+  entries: readonly PreparedPanelMessage[],
+  keptIndices: ReadonlySet<number>,
+): string | null {
+  const keptTargets = new Set<string>();
+  for (const entry of entries) {
+    if (keptIndices.has(entry.index) && entry.target) keptTargets.add(entry.target);
+  }
+  const omitted: Array<{ target: string; ts: string | null }> = [];
+  const seen = new Set<string>();
+  let totalOmitted = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i]!;
+    if (keptIndices.has(entry.index) || !entry.target) continue;
+    if (keptTargets.has(entry.target) || seen.has(entry.target)) continue;
+    seen.add(entry.target);
+    totalOmitted += 1;
+    if (omitted.length < DROPPED_TARGETS_MAX) {
+      omitted.push({ target: entry.target, ts: entry.message.ts });
+    }
+  }
+  if (omitted.length === 0) return null;
+  const parts = omitted.map((item) => {
+    const target = foldAgentOneLineText(item.target);
+    const when = normalizeMessageTs(item.ts);
+    return when ? `${target} (latest ${when})` : target;
+  });
+  const extra = totalOmitted > omitted.length ? `, +${totalOmitted - omitted.length} more` : "";
+  return escapePanelClosingTags(
+    `[Not shown here, earlier messages in: ${parts.join(", ")}${extra}. To read one: raft message read --target "<conversation>"]`,
+  );
+}
+
+function renderPreparedMessages(
+  entries: readonly PreparedPanelMessage[],
+  keptIndices: ReadonlySet<number>,
+): { lines: string[]; footer: string | null } {
+  const lines = entries.filter((entry) => keptIndices.has(entry.index)).map((entry) => entry.line);
+  const footer = lines.length > 0 ? droppedTargetsFooter(entries, keptIndices) : null;
+  return { lines, footer };
+}
+
+/**
+ * Select which messages fit inside `capTokens`: when `priorityTargets` is set,
+ * pin up to `PRIORITY_TARGET_RECENT_MAX` newest messages matching those targets
+ * first, then fill the remaining budget chronologically from newest to oldest.
+ * Any targets completely dropped for budget appear in one compact fact-only
+ * footer line.
+ */
+export function selectRecentMessages(
+  messages: readonly PanelMessage[],
+  capTokens: number,
+  priorityTargets?: readonly string[],
+): { entries: PreparedPanelMessage[]; kept: Set<number> } {
+  const prioritySet = priorityTargets && priorityTargets.length > 0 ? new Set(priorityTargets) : null;
+  const entries: PreparedPanelMessage[] = messages.map((message, index) => {
+    const target = messageTargetOf(message);
+    return {
+      index,
+      message,
+      line: messageLine(message),
+      target,
+      priority: Boolean(prioritySet && target !== null && prioritySet.has(target)),
+    };
+  });
+  const kept = new Set<number>();
+  if (entries.length === 0) return { entries, kept };
+  const fits = (candidate: number): boolean => {
+    const next = new Set(kept);
+    next.add(candidate);
+    const { lines, footer } = renderPreparedMessages(entries, next);
+    const body = footer ? [...lines, footer].join("\n\n") : lines.join("\n\n");
+    return tokens(body) <= capTokens;
+  };
+  let pickedPriority = 0;
+  if (prioritySet) {
+    const blockedTargets = new Set<string>();
+    for (let i = entries.length - 1; i >= 0 && pickedPriority < PRIORITY_TARGET_RECENT_MAX; i -= 1) {
+      const entry = entries[i]!;
+      if (!entry.priority || (entry.target && blockedTargets.has(entry.target))) continue;
+      if (kept.size === 0 || fits(i)) {
+        kept.add(i);
+        pickedPriority += 1;
+      } else if (entry.target) {
+        blockedTargets.add(entry.target);
+      }
+    }
+  }
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (kept.has(i)) continue;
+    if (kept.size === 0 || fits(i)) {
+      kept.add(i);
+    } else {
+      break;
+    }
+  }
+  return { entries, kept };
+}
+
+function messagesSection(lines: readonly string[], footer?: string | null): string[] {
   if (lines.length === 0) return [];
   // The note is a fact, not advice: "re-read channels for authority" was
   // cited by two of three R1 judges as inviting a history-reconstruction
   // ritual before the trigger. The panel states what it holds and stops.
+  const body = footer ? [...lines, footer].join("\n\n") : lines.join("\n\n");
   return [
     '<recent-messages order="newest last" note="recent tail only; older messages not shown">',
-    lines.join("\n\n"),
+    body,
     "</recent-messages>",
     "",
   ];
+}
+
+function activeStateSection(state: PanelActiveState | null | undefined): string[] {
+  if (!hasActiveState(state)) return [];
+  const workbench = state?.workbench;
+  const tasks = workbench?.tasks;
+  const actionCards = workbench?.actionCards;
+  const reminders = workbench?.reminders;
+  const workers = state?.workers ?? [];
+  const procJobs = state?.procJobs ?? [];
+  const hasServerState = Boolean(
+    (tasks && tasks.tasks.length > 0)
+    || (actionCards && actionCards.items.length > 0)
+    || (reminders && reminders.items.length > 0),
+  );
+  const note = hasServerState ? "live state right now" : "live state on this Computer right now";
+  const lines = [`<active-state note="${note}">`];
+  if (tasks && tasks.tasks.length > 0) {
+    lines.push("tasks assigned to you:");
+    const shown = tasks.tasks.slice(0, ACTIVE_STATE_MAX_ITEMS);
+    for (const task of shown) {
+      const ref = elide(maskSecrets(task.ref), 64);
+      const title = elide(maskSecrets(task.title), 100);
+      lines.push(quotePanelObjectBody(`${ref} [${task.status}] ${title}`));
+    }
+    const extraTasks = Math.max(0, tasks.more) + (tasks.tasks.length - shown.length);
+    if (extraTasks > 0) {
+      lines.push(`more: ${extraTasks} ${extraTasks === 1 ? "open task" : "open tasks"}. List them: raft task list --mine`);
+    }
+  }
+  if (actionCards && actionCards.items.length > 0) {
+    lines.push("cards you sent, not answered yet:");
+    const shown = actionCards.items.slice(0, ACTIVE_STATE_MAX_ITEMS);
+    for (const card of shown) {
+      const shortId = elide(maskSecrets(card.shortId), 16);
+      const type = elide(maskSecrets(card.type), 48);
+      const conv = card.conversation ? ` in ${elide(maskSecrets(card.conversation), 64)}` : "";
+      const meta: string[] = [];
+      if (card.waitsOn) meta.push(`waiting on ${elide(maskSecrets(card.waitsOn), 48)}`);
+      const sent = normalizeMessageTs(card.createdAt);
+      if (sent) meta.push(`sent ${sent}`);
+      const suffix = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+      lines.push(quotePanelObjectBody(`${shortId} · ${type}${conv}${suffix}`));
+    }
+    if (actionCards.hasMore || actionCards.items.length > shown.length) {
+      lines.push("more: open cards. List them: raft action list");
+    }
+  }
+  if (reminders && reminders.items.length > 0) {
+    lines.push("reminders due within 24h:");
+    const shown = reminders.items.slice(0, ACTIVE_STATE_MAX_ITEMS);
+    for (const reminder of shown) {
+      const shortId = elide(maskSecrets(reminder.shortId), 16);
+      const when = normalizeMessageTs(reminder.fireAt) ?? elide(maskSecrets(reminder.fireAt), 32);
+      const timing = reminder.overdue ? `overdue since ${when}` : `due ${when}`;
+      const summary = elide(maskSecrets(reminder.summary), 100);
+      lines.push(quotePanelObjectBody(`${shortId} · ${timing} — ${summary}`));
+    }
+    if (reminders.hasMore || reminders.items.length > shown.length) {
+      lines.push("more: reminders. List them: raft reminder list");
+    }
+  }
+  if (workers.length > 0) {
+    lines.push("workers:");
+    const shown = workers.slice(0, ACTIVE_STATE_MAX_ITEMS);
+    for (const worker of shown) {
+      const name = elide(maskSecrets(worker.name), 32);
+      const object = elide(maskSecrets(worker.object), 80);
+      const since = normalizeMessageTs(worker.since);
+      lines.push(quotePanelObjectBody(`${name} · ${object}${since ? ` (since ${since})` : ""}`));
+    }
+    const extraWorkers = workers.length - shown.length;
+    if (extraWorkers > 0) {
+      lines.push(`more: ${extraWorkers} ${extraWorkers === 1 ? "Worker" : "Workers"}. List them: raft worker list`);
+    }
+  }
+  if (procJobs.length > 0) {
+    lines.push("proc jobs:");
+    const shown = procJobs.slice(0, ACTIVE_STATE_MAX_ITEMS);
+    for (const job of shown) {
+      const name = elide(maskSecrets(job.name), 48);
+      const command = elide(maskSecrets(job.command), 64);
+      const started = normalizeMessageTs(job.startedAt);
+      lines.push(quotePanelObjectBody(`${name} · ${command}${started ? ` (since ${started})` : ""}`));
+    }
+    const extraJobs = procJobs.length - shown.length;
+    if (extraJobs > 0) {
+      lines.push(`more: ${extraJobs} ${extraJobs === 1 ? "job" : "jobs"}. List them: raft proc list`);
+    }
+  }
+  lines.push("</active-state>", "");
+  return lines;
 }
 
 function lastNoteSection(lastNote: ConstructedPanelInput["lastNote"]): string[] {
@@ -1088,19 +1600,22 @@ function objectsSection(objects: readonly ResolvedPanelObject[], budgetLeft: num
   const objectLines: string[] = ["<objects-in-play>"];
   for (const object of objects.slice(0, MAX_PANEL_OBJECTS)) {
     if (left <= 80) break;
-    if (!object.inPlay) {
+    const withheld = isSensitivePath(object.name);
+    if (!object.inPlay || withheld) {
       // Bare pointer, no body, no advice: hours-old note files carry
-      // imperative residue ("Next step: …") that reads as a live agenda.
+      // imperative residue ("Next step: …") that reads as a live agenda. A
+      // secret file is named, never shown, whichever source holds its body.
       const pointer = `<object name="${panelAttribute(object.name)}" touched="${object.touches}x"`
-        + `${object.lastTs ? ` last-observed="${object.lastTs}"` : ""}/>`;
+        + `${object.lastTs ? ` last-observed="${object.lastTs}"` : ""}${withheld ? ` note="${WITHHELD_NOTE}"` : ""}/>`;
       objectLines.push(pointer);
       left -= tokens(pointer);
       continue;
     }
-    let body = SENSITIVE_PATH_RE.test(object.name) ? null : object.transcriptBody;
+    // Masked before the cut, so a cut can't leave a value its pattern misses.
+    let body = object.transcriptBody === null ? null : maskSecrets(object.transcriptBody);
     let freshness = object.lastTs ? `last observed ${object.lastTs}` : "last observed earlier";
     if (object.rereadBody !== null) {
-      body = object.rereadBody;
+      body = maskSecrets(object.rereadBody);
       freshness = "current — re-read just now";
     } else if (object.isFile && body) {
       freshness += "; could not re-read, may be stale";
@@ -1153,14 +1668,29 @@ function renderPanel(sections: readonly string[], objectLines: readonly string[]
  */
 function formatWarmPanel(input: ConstructedPanelInput): string {
   const budget = input.budgetTokens;
-  const messageLines = input.messages.map(messageLine);
-  while (messageLines.length > 1 && tokens(messageLines.join("\n\n")) > WARM_MESSAGES_SECTION_CAP_TOKENS) messageLines.shift();
+  const { entries, kept } = selectRecentMessages(input.messages, WARM_MESSAGES_SECTION_CAP_TOKENS, input.priorityTargets);
   let notes = [...(input.notes ?? [])];
   let noteCap = WARM_NOTE_MAX_CHARS;
   let todoMax = WARM_TODOS_MAX;
   let tail = [...input.tail];
   let lastNote = input.lastNote ?? null;
+  let activeState: PanelActiveState | null = hasActiveState(input.activeState) ? input.activeState! : null;
   const floor = input.objects.length > 0 ? Math.min(WARM_OBJECTS_FLOOR_TOKENS, Math.floor(budget / 4)) : 0;
+  const dropOneMessage = (): boolean => {
+    if (kept.size === 0) return false;
+    // Drop oldest non-priority message first, keeping the wake/focus target's context intact longest.
+    const oldestNonPriority = entries.find((entry) => kept.has(entry.index) && !entry.priority);
+    if (oldestNonPriority) {
+      kept.delete(oldestNonPriority.index);
+      return true;
+    }
+    const oldestAny = entries.find((entry) => kept.has(entry.index));
+    if (oldestAny) {
+      kept.delete(oldestAny.index);
+      return true;
+    }
+    return false;
+  };
   const shrink = (): boolean => {
     const openTodos = input.todos?.open.length ?? 0;
     if (todoMax > 5 && openTodos > 5) todoMax = 5;
@@ -1170,7 +1700,8 @@ function formatWarmPanel(input: ConstructedPanelInput): string {
     else if (notes.length === 1) notes = [];
     else if (tail.length > RECENT_ACTIONS) tail = tail.slice(-RECENT_ACTIONS);
     else if (lastNote) lastNote = null;
-    else if (messageLines.length > 0) messageLines.shift();
+    else if (activeState) activeState = null;
+    else if (dropOneMessage()) return true;
     else if (tail.length > 0) tail = tail.slice(Math.ceil(tail.length / 2));
     else return false;
     return true;
@@ -1178,7 +1709,14 @@ function formatWarmPanel(input: ConstructedPanelInput): string {
   let text = "";
   // Each pass either fits or shrinks one step; the steps are finite.
   for (;;) {
-    const sections = [...messagesSection(messageLines), ...lastNoteSection(lastNote), ...notesSection(notes, noteCap), ...todosSection(input.todos, todoMax)];
+    const { lines: messageLines, footer } = renderPreparedMessages(entries, kept);
+    const sections = [
+      ...messagesSection(messageLines, footer),
+      ...activeStateSection(activeState),
+      ...lastNoteSection(lastNote),
+      ...notesSection(notes, noteCap),
+      ...todosSection(input.todos, todoMax),
+    ];
     const tailSection = actionsSection(tail, input.totalActions, input.actionLineMaxChars);
     let left = budget - tokens(sections.join("\n")) - tokens(tailSection.join("\n")) - 60;
     if (left < floor && shrink()) continue;
@@ -1193,7 +1731,7 @@ function formatWarmPanel(input: ConstructedPanelInput): string {
 }
 
 export const formatConstructedPanel = axSurface(
-  "Constructed wake panel: XML-delimited sections — recent messages (verbatim CLI rendering), objects in play with live re-read freshness, and the recent-actions tail — rendered into a token budget",
+  "Constructed wake panel: XML-delimited sections — recent messages (verbatim CLI rendering), live local active state, objects in play with live re-read freshness, and the recent-actions tail — rendered into a token budget",
   (input: ConstructedPanelInput): string => {
     // XML section boundaries throughout: message bodies and file contents are
     // markdown themselves, so markdown headings cannot delimit them. No
@@ -1202,12 +1740,11 @@ export const formatConstructedPanel = axSurface(
     // failure in their next burst — the `!` marks in <recent-actions> keep
     // that information discoverable without front-loading it as an agenda.
     if (input.warm === true) return formatWarmPanel(input);
-    const messageLines = input.messages.map(messageLine);
-    // Whole oldest messages drop first when the section overruns its cap;
-    // the ones that stay are complete.
-    while (messageLines.length > 1 && tokens(messageLines.join("\n\n")) > MESSAGES_SECTION_CAP_TOKENS) messageLines.shift();
+    const { entries, kept } = selectRecentMessages(input.messages, MESSAGES_SECTION_CAP_TOKENS, input.priorityTargets);
+    const { lines: messageLines, footer } = renderPreparedMessages(entries, kept);
     const sections = [
-      ...messagesSection(messageLines),
+      ...messagesSection(messageLines, footer),
+      ...activeStateSection(input.activeState),
       ...lastNoteSection(input.lastNote),
       ...notesSection(input.notes ?? [], WARM_NOTE_MAX_CHARS),
       ...todosSection(input.todos, WARM_TODOS_MAX),
@@ -1248,6 +1785,10 @@ export async function buildConstructedPanel(args: {
   budgetTokens?: number;
   /** Max messages in the recent-messages section; 0 disables the section. */
   recentMessagesMax?: number;
+  /** Triggering wake/focus targets pinned first inside `<recent-messages>`. */
+  priorityTargets?: readonly string[];
+  /** Live authoritative state on this Computer (running Workers, `raft proc` jobs). */
+  activeState?: PanelActiveState | null;
   /** A warm recycle (§6.5): add the last notes and open todos, and a longer action tail. */
   warm?: boolean;
   /** #proj-runtime:#80: allow short sessions (<5 tool actions) to still render messages/notes/todos, matching `buildConstructedPanelFromSummary`. */
@@ -1258,7 +1799,7 @@ export async function buildConstructedPanel(args: {
   if (!args.allowShortSession && actions.length < 5) return null;
   const recentMessagesMax = args.recentMessagesMax ?? RECENT_MESSAGES_DEFAULT;
   const messages = recentMessagesMax > 0
-    ? await collectRecentMessages(args.transcriptPath, recentMessagesMax)
+    ? await collectRecentMessages(args.transcriptPath, recentMessagesMax, MESSAGE_SCAN_TAIL_BYTES, args.priorityTargets)
     : [];
 
   const maxIndex = Math.max(1, ...actions.map((a) => a.i));
@@ -1286,7 +1827,7 @@ export async function buildConstructedPanel(args: {
     const rereadable = inPlay && object.isFile
       && (path.isAbsolute(object.name) || args.workspacePath !== undefined)
       && !/(^|\/)MEMORY\.md$/.test(object.name)
-      && !SENSITIVE_PATH_RE.test(object.name);
+      && !isSensitivePath(object.name);
     if (rereadable) {
       rereadBody = await rereadFile(
         path.isAbsolute(object.name) ? object.name : path.join(args.workspacePath ?? "", object.name),
@@ -1307,9 +1848,11 @@ export async function buildConstructedPanel(args: {
     return formatConstructedPanel({
       messages,
       objects,
-      tail: actions.slice(-RECENT_ACTIONS),
+      tail: actions.slice(-RECENT_ACTIONS).map(maskedAction),
       totalActions: actions.length,
       budgetTokens: budget,
+      priorityTargets: args.priorityTargets,
+      activeState: args.activeState,
     });
   }
   // Warm (§6.5): the agent's own working state, kept to the in-play window
@@ -1322,13 +1865,15 @@ export async function buildConstructedPanel(args: {
   };
   const notes = state.notes.filter((note) => inWindow(note.at));
   const todos = state.todos && inWindow(state.todos.at) ? state.todos : null;
-  if (messages.length === 0 && actions.length === 0 && notes.length === 0 && !todos) return null;
+  if (messages.length === 0 && actions.length === 0 && notes.length === 0 && !todos && !hasActiveState(args.activeState)) return null;
   return formatConstructedPanel({
     messages,
     objects,
     tail: actions.slice(-WARM_RECENT_ACTIONS).map(maskedAction),
     totalActions: actions.length,
     budgetTokens: budget,
+    priorityTargets: args.priorityTargets,
+    activeState: args.activeState,
     notes,
     todos,
     actionLineMaxChars: WARM_ACTION_LINE_MAX_CHARS,
@@ -1336,12 +1881,33 @@ export async function buildConstructedPanel(args: {
   });
 }
 
-/** An action as the warm panel shows it: token-shaped values in its input and result masked. */
+/** Inputs that name the file an action works on; the only ones a withheld action shows. */
+const PATH_INPUT_KEYS = ["file_path", "path", "notebook_path"];
+
+/** Whether an action read or wrote a secret file: a path input, or a
+ * path-shaped word of its command (`cat .env`, `cat ~/.ssh/id_rsa`). */
+function touchesSensitivePath(action: TranscriptAction): boolean {
+  if (PATH_INPUT_KEYS.some((key) => {
+    const value = action.input[key];
+    return typeof value === "string" && isSensitivePath(value);
+  })) return true;
+  const command = typeof action.input.command === "string" ? action.input.command : "";
+  return command.split(/[\s'"`<>|;&()=]+/).some((word) => /[./]/.test(word) && isSensitivePath(word));
+}
+
+/** An action as a panel shows it: token-shaped values in its input and result
+ * masked. An action on a secret file shows its tool and path only: its
+ * command (a heredoc may carry the values), other inputs and result withheld. */
 function maskedAction(action: TranscriptAction): TranscriptAction {
+  const withheld = touchesSensitivePath(action);
   const input: Record<string, unknown> = {};
   // callForm shows a non-string value as its JSON; masked in that form.
-  for (const [key, value] of Object.entries(action.input)) input[key] = maskSecrets(typeof value === "string" ? value : JSON.stringify(value ?? ""));
-  return { ...action, input, result: maskSecrets(action.result) };
+  for (const [key, value] of Object.entries(action.input)) {
+    input[key] = withheld && !PATH_INPUT_KEYS.includes(key)
+      ? "[withheld]"
+      : maskSecrets(typeof value === "string" ? value : JSON.stringify(value ?? ""));
+  }
+  return { ...action, input, result: withheld && action.result ? "[withheld]" : maskSecrets(action.result) };
 }
 
 /**
@@ -1358,6 +1924,10 @@ export async function buildConstructedPanelFromSummary(args: {
   budgetTokens?: number;
   /** Max messages in the recent-messages section; 0 disables the section. */
   recentMessagesMax?: number;
+  /** Triggering wake/focus targets pinned first inside `<recent-messages>`. */
+  priorityTargets?: readonly string[];
+  /** Live authoritative state on this Computer (running Workers, `raft proc` jobs). */
+  activeState?: PanelActiveState | null;
   /** A warm recycle (§6.5): add the last notes and open todos, and a longer action tail. */
   warm?: boolean;
 }): Promise<AxSurfaceText | null> {
@@ -1370,7 +1940,7 @@ export async function buildConstructedPanelFromSummary(args: {
       msgId: message.msgId,
       ts: message.at,
       self: message.direction === "sent",
-    })), recentMessagesMax)
+    })), recentMessagesMax, args.priorityTargets)
     : [];
   const actions: TranscriptAction[] = summary.actions.map((action, index) => ({
     i: index + 1,
@@ -1401,7 +1971,7 @@ export async function buildConstructedPanelFromSummary(args: {
   const todos = args.warm && summary.todos && summary.todos.sessionId === summary.sessionId && isInPlay(summary.todos.at)
     ? openTodos(summary.todos.items, summary.todos.at)
     : null;
-  if (messages.length === 0 && actions.length === 0 && !lastNote && notes.length === 0 && !todos) return null;
+  if (messages.length === 0 && actions.length === 0 && !lastNote && notes.length === 0 && !todos && !hasActiveState(args.activeState)) return null;
   const ranked = [...summary.files].sort((a, b) =>
     Number(isInPlay(b.lastAt)) - Number(isInPlay(a.lastAt)) || Date.parse(b.lastAt) - Date.parse(a.lastAt));
   const objects: ResolvedPanelObject[] = [];
@@ -1412,7 +1982,7 @@ export async function buildConstructedPanelFromSummary(args: {
     const rereadable = inPlay
       && (path.isAbsolute(file.path) || args.workspacePath !== undefined)
       && !/(^|\/)MEMORY\.md$/.test(file.path)
-      && !SENSITIVE_PATH_RE.test(file.path);
+      && !isSensitivePath(file.path);
     const rereadBody = rereadable
       ? await rereadFile(path.isAbsolute(file.path) ? file.path : path.join(args.workspacePath ?? "", file.path))
       : null;
@@ -1423,9 +1993,11 @@ export async function buildConstructedPanelFromSummary(args: {
     return formatConstructedPanel({
       messages,
       objects,
-      tail: actions.slice(-RECENT_ACTIONS),
+      tail: actions.slice(-RECENT_ACTIONS).map(maskedAction),
       totalActions: actions.length,
       budgetTokens: budget,
+      priorityTargets: args.priorityTargets,
+      activeState: args.activeState,
       lastNote,
     });
   }
@@ -1437,6 +2009,8 @@ export async function buildConstructedPanelFromSummary(args: {
     tail: actions.slice(-WARM_RECENT_ACTIONS).map(maskedAction),
     totalActions: actions.length,
     budgetTokens: budget,
+    priorityTargets: args.priorityTargets,
+    activeState: args.activeState,
     lastNote: notes.length > 0 ? null : lastNote,
     notes,
     todos,

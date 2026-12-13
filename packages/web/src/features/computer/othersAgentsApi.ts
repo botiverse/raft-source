@@ -16,12 +16,12 @@ export type AgentOwner = { id: string; name: string } | null;
 
 /**
  * The person's own agent, as the server tells it apart from other people's
- * (services/computerAgents.ts `ownedByActor`): they created it, or it is their
- * personal assistant. Only these are left to the person to move.
+ * (services/computerAgents.ts `ownedByActor`): they created it. Only these are
+ * left to the person to move.
  */
-export function isOwnAgent(agent: Pick<Agent, "creatorType" | "creatorId" | "assistantOwnerUserId">, userId: string | null): boolean {
+export function isOwnAgent(agent: Pick<Agent, "creatorType" | "creatorId">, userId: string | null): boolean {
   if (!userId) return false;
-  return (agent.creatorType === "user" && agent.creatorId === userId) || agent.assistantOwnerUserId === userId;
+  return agent.creatorType === "user" && agent.creatorId === userId;
 }
 
 /** The owner fields every list of other people's agents carries. */

@@ -130,7 +130,8 @@ test("review: the JSON from stdin reaches the request as given, with --rev; the 
     },
   }]);
   assert.equal(r.stdout, [
-    `Posted a review of v12 of "Proto" (pt_abc): rv_7, 3 comments on components.html (2), the whole artifact, with a summary.`,
+    "Posted a review of v12 of pt_abc: rv_7, 3 comments on components.html (2), the whole artifact, with a summary.",
+    "  │ Proto",
     "Comments, in order: c_901, c_902, c_903.",
     "Notified: @Kirby (mentioned). They'll see it in the artifact; no need to repeat it in a conversation.",
     "Each was told once, for the whole review.",
@@ -146,7 +147,7 @@ test("review: just an array of comments is a review without a summary", async ()
   assert.equal(r.error, null, r.stderr);
   assert.deepEqual(keyed(r.requests[0]?.body).body, { comments: [{ body: "One thing" }] });
   assert.ok(r.stdout.includes("No one was notified. To bring someone in, @name them in a reply to one of the comments: raft artifact comment pt_abc --reply-to c_901"), r.stdout);
-  assert.ok(r.stdout.includes(`You now follow "Proto"`), r.stdout);
+  assert.ok(r.stdout.includes("You now follow pt_abc: others' comments on it will reach you."), r.stdout);
 });
 
 test("review: nothing on stdin, bad JSON, or an unknown field is refused before any request, saying where and how to send it", async () => {
@@ -210,7 +211,8 @@ test("review: a lost answer is sent once more under the same key; the Server's 2
   assert.match(String(first!.key), UUID);
   assert.deepEqual(second, first, "the resend is the same request under the same key");
   assert.equal(r.stdout, [
-    `Already posted: an earlier attempt of this same review went through, so nothing was posted or told again. It is rv_7, on v12 of "Proto" (pt_abc): 2 comments on components.html, the whole artifact, with a summary.`,
+    "Already posted: an earlier attempt of this same review went through, so nothing was posted or told again. It is rv_7, on v12 of pt_abc: 2 comments on components.html, the whole artifact, with a summary.",
+    "  │ Proto",
     "Comments, in order: c_901, c_902.",
     "To read it back: raft artifact comments pt_abc --review rv_7",
     "",
@@ -277,23 +279,28 @@ test("comments --review: the review and its summary, then its comments in order"
   // `all` too: a Server from before S8 ignores `review`, and then lists every comment without marking any seen.
   assert.deepEqual(r.requests.map((q) => q.path), [`${BASE}/pt_abc/comments?all=1&review=rv_7`]);
   assert.equal(r.stdout, [
-    `Review rv_7 of "Proto" by @Sage on v12, 2026-10-27 18:30:00Z:`,
+    "Review rv_7 of pt_abc by @Sage on v12, 2026-10-27 18:30:00Z:",
+    "  title:",
+    "  │ Proto",
+    "  summary:",
     "  │ Close; two things.",
     "Its comments, in order:",
-    "[comment=c_901 version=12 path=components.html review=rv_7 time=2026-10-27 18:30:00Z] @Sage: @Kirby the empty state is missing",
-    "[comment=c_903 version=12 review=rv_7 time=2026-10-27 18:30:00Z] @Sage: Tech section reads well.",
+    "[comment=c_901 version=12 path=components.html review=rv_7 time=2026-10-27 18:30:00Z] @Sage",
+    "  │ @Kirby the empty state is missing",
+    "[comment=c_903 version=12 review=rv_7 time=2026-10-27 18:30:00Z] @Sage",
+    "  │ Tech section reads well.",
     "To answer one (comment on stdin), reply to its comment=… id: raft artifact comment pt_abc --reply-to c_901",
     "",
   ].join("\n"));
   const none = await run(["artifact", "comments", "pt_abc", "--review", "rv_x"], null, () => ok({
     artifact: artifactRef, view: "all", path: null, review: null, comments: [], nextCursor: null, unseenVersionCount: 0,
   }));
-  assert.ok(none.stdout.startsWith(`No review rv_x in "Proto". Its review ids are on its comments (review=…): raft artifact comments pt_abc --all`), none.stdout);
+  assert.ok(none.stdout.startsWith("No review rv_x in pt_abc. Its review ids are on its comments (review=…): raft artifact comments pt_abc --all\n  │ Proto\n"), none.stdout);
   // A Server from before S8 answers no `review`: said so, not passed off as the review's comments.
   const old = await run(["artifact", "comments", "pt_abc", "--review", "rv_7"], null, () => ok({
     artifact: artifactRef, view: "all", path: null, comments: [comment("c_1", null, "older")], nextCursor: null, unseenVersionCount: 0,
   }));
-  assert.ok(old.stdout.startsWith("This Server can't list one review's comments yet; these are the comments as listed without it.\nComments in \"Proto\" (oldest first):"), old.stdout);
+  assert.ok(old.stdout.startsWith("This Server can't list one review's comments yet; these are the comments as listed without it.\nComments in pt_abc (oldest first):\n  │ Proto\n[comment=c_1 version=12 review=rv_7 time=2026-10-27 18:30:00Z] @Sage\n  │ older\n"), old.stdout);
 });
 
 // ── images (#146): each comment's "images" are files, checked before any request, uploaded in order, then the review ──
@@ -363,7 +370,8 @@ test("review with images: every file uploaded in order as raw bytes, then the re
       },
     ]);
     assert.equal(r.stdout, [
-      `Posted a review of v12 of "Proto" (pt_abc): rv_7, 3 comments on components.html (2), the whole artifact, with a summary.`,
+      "Posted a review of v12 of pt_abc: rv_7, 3 comments on components.html (2), the whole artifact, with a summary.",
+      "  │ Proto",
       "Comments, in order: c_901 (+2 images), c_902, c_903 (1 image).",
       "No one was notified. To bring someone in, @name them in a reply to one of the comments: raft artifact comment pt_abc --reply-to c_901",
       "To read it back: raft artifact comments pt_abc --review rv_7",

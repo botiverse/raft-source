@@ -1,5 +1,5 @@
 import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { FocusEvent, FormEvent, KeyboardEvent, ReactElement, RefObject, SyntheticEvent } from "react";
+import type { FocusEvent, FormEvent, KeyboardEvent, PointerEvent, ReactElement, SyntheticEvent } from "react";
 import { useIntl } from "react-intl";
 import { matchesShortcut } from "../../features/shortcuts";
 import { ArrowUp, AtSign, X } from "lucide-react";
@@ -13,10 +13,12 @@ import {
   ComposerRoot,
   ComposerSubmit,
   ComposerToolbar,
+  Spinner,
+  useToast,
 } from "@botiverse/raft-ui";
 import { focusField } from "@botiverse/porthole";
 import { ARTIFACT_COMMENT_MAX_MENTIONS, ARTIFACT_DRAFT_MAX_PER_ARTIFACT } from "@botiverse/raft-shared";
-import type { ArtifactActor, ArtifactComment, ArtifactCommentImage, ArtifactCommentPart, ArtifactCommentPlace, ArtifactWebCommentInput } from "@botiverse/raft-shared";
+import type { ArtifactActor, ArtifactCommentImage, ArtifactCommentPart, ArtifactWebCommentInput } from "@botiverse/raft-shared";
 
 import { asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, COMPOSER_SUGGESTION_MAX_RESULTS, MentionSuggestionList, useMentionPicker } from "../../components/mention";
 import type { MentionCandidate, MentionSource, MentionSuggestionGroup } from "../../components/mention";
@@ -39,7 +41,6 @@ import {
 import { useArtifactComments } from "./ArtifactCommentsContext";
 import { requestFocus, watchFocusIntent } from "../../utils/focusRequest";
 import { TOUCH_QUERY } from "./ArtifactReviewContext";
-import type { SentFrom } from "./ArtifactCommentsContext";
 import { CommentImageChips, CommentMentionChips, KeptCommentImages } from "./ArtifactCommentImageChips";
 import { CommentImageAttachButton, CommentImageDropOverlay, CommentImageRefusedBanner, CommentImageUnresolvedNote } from "./ArtifactCommentImages";
 import { artifactSource } from "./artifactSource";
@@ -61,9 +62,9 @@ const NO_IMAGES: readonly ArtifactCommentImage[] = [];
 // Enter saves a draft.
 const COMPOSER_TEXT_BUTTON = "rounded-chip";
 
-export type { ArtifactCommentBoxBatch, ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep, ArtifactCommentBoxMode } from "./artifactCommentBoxShapes";
-import { actorOf, formatCommentBoxError, mentionOptionTestId } from "./artifactCommentBoxShapes";
-import type { ArtifactCommentBoxBatch, ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep, ArtifactCommentBoxMode, BoxAction, BoxError } from "./artifactCommentBoxShapes";
+export type { ArtifactCommentBoxBatch, ArtifactCommentBoxDraftOption, ArtifactCommentBoxKeep, ArtifactCommentBoxMode, ArtifactCommentBoxProps } from "./artifactCommentBoxShapes";
+import { actorOf, formatCommentBoxError, mentionOptionTestId, saveCommentDraftInBackground } from "./artifactCommentBoxShapes";
+import type { ArtifactCommentBoxKeep, ArtifactCommentBoxProps, BoxAction, BoxError } from "./artifactCommentBoxShapes";
 
 /**
  * The comment box (raft-ui Composer): plain text, `@` mention picker over Artifact audience
@@ -96,81 +97,10 @@ export default function ArtifactCommentBox({
   barClose,
   placeholder,
   onPosted,
-}: {
-  mode: ArtifactCommentBoxMode;
-  /**
-   * Done (sent, saved). An edit's saved after the server answered: `wanted`, watched from the save (watchFocusIntent),
-   * says whether a focus move is still wanted then (focus plan rule 3); ask it, so it stops watching.
-   */
-  onDone?: (wanted?: () => boolean) => void;
-  /**
-   * Leave the box (its words dropped): a reply by the × of its "Replying to" line; an edit or a
-   * draft edited by Cancel at the start of its toolbar (Kirby). A reply's, an edit's and a draft's
-   * by Esc too, while it holds no typed words. A new comment's card passes none: its own × is its
-   * Cancel (ArtifactComposeCard).
-   */
-  onCancel?: () => void;
-  /** Focus the box whenever this changes (a comment started from the page). */
-  autoFocusKey?: string | number | null;
-  /** The page's button opened this box (P108): with the text it starts with (null: empty). Read on mount. */
-  pageOpen?: { draft: string | null; key: number } | null;
-  /** A draft being edited: the box saves it (ArtifactCommentBoxBatch). */
-  batch?: ArtifactCommentBoxBatch | null;
-  /** A new comment or reply that may also be kept as a draft: Send and Save Draft (ArtifactCommentBoxDraftOption). */
-  draftOption?: ArtifactCommentBoxDraftOption | null;
-  /**
-   * Whether the person's words here keep a page's button from opening its box (true): false for
-   * the box at the comment list's foot, a place of its own the page's box never takes.
-   */
-  guardsPagePlace?: boolean;
-  /** Whether the box holds the person's own words, as they change (comment mode's A Comment box). */
-  onOwnText?: (own: boolean) => void;
-  /**
-   * Once posted, the new comment shows where it landed, marked Sent (ArtifactCommentsContext
-   * `revealSent`), for a box that closes or clears when it sends, where it would otherwise seem
-   * to vanish. A card at a place (`SentFrom`: a selection's Comment; a new comment's card, which
-   * leaves closing itself to `revealSent`, no `onDone`) becomes the comment's thread card there
-   * when the place gets a marker; `"list"` (the list's foot, under the list) marks it in the list.
-   * Shown from what is open when the answer comes (ArtifactCommentsContext reads it then), not
-   * what was open when this box last rendered: a marker pressed meanwhile keeps its card.
-   * Not a reply in a thread's card or the list: it shows there already.
-   */
-  revealSent?: "list" | SentFrom | null;
-  /** The list's foot box, always there: only focus or words make it count as the person writing (`boxEngaged`). */
-  standing?: boolean;
-  /**
-   * A new comment's box whose card keeps its words as a draft when it closes with them
-   * (SelectionBox, #proj-workspace:#229): set to what does it, through Save Draft's own path
-   * (`draftOption`, the same checks, the box's `onDone` once saved).
-   */
-  keepRef?: RefObject<(() => Promise<ArtifactCommentBoxKeep>) | null>;
-  /** A new comment's card, whose × is this box's Cancel (ArtifactComposeCard): set to what drops its words. */
-  discardRef?: RefObject<(() => void) | null>;
-  /** In the open thread's card: while it holds words or focus, the card stays when its passage is gone. */
-  inCard?: boolean;
-  /**
-   * The list's foot: another box's kept words it takes (an unsent comment whose place can't be
-   * shown after a reload, useUnsentCommentOffer), by their key, after its own. Read on mount; once
-   * kept here, gone from there.
-   */
-  adoptKey?: string | null;
-  /** Words to put in the box once per `key`, after any it holds (a new comment's box); none: just focus it. */
-  insert?: { key: number; text: string } | null;
-  /**
-   * Where in the page the reader was (Porthole P155), read when a new comment is posted: a selection's
-   * (`selected.place`), the list foot's (`annotations.place()` as it opened). Null or none: no place. A
-   * reply has its thread's (the server's).
-   */
-  pagePlace?: () => ArtifactCommentPlace | null;
-  /** Touch one-line reply bar (#423, #366): close button before the field, Send after it; closing keeps words as a draft. */
-  barClose?: () => void;
-  /** Optional placeholder override (e.g. phone talk bar naming the author agent). */
-  placeholder?: string;
-  /** Called once a new comment is posted. */
-  onPosted?: (comment: ArtifactComment) => void;
-}) {
+}: ArtifactCommentBoxProps) {
   const intl = useIntl();
   const { formatMessage } = intl;
+  const toast = useToast();
   const comments = useArtifactComments();
   const hold = useContext(ArtifactCardHoldContext);
   const phone = useArtifactPhoneLayout();
@@ -336,7 +266,7 @@ export default function ArtifactCommentBox({
     setPickerOn(true);
     syncQuery(event);
   }, [write, syncQuery]);
-  const { dictation, settle } = useCommentBoxDictation({ artifactId, inputRef, write, disabled: Boolean(hold) });
+  const { dictation, settle, settleForSubmit, reportSubmitted } = useCommentBoxDictation({ artifactId, inputRef, write, disabled: Boolean(hold) });
   // Leaving the box closes the picker; coming back to the same caret opens it again. Its words are
   // written at once (a phone's keyboard closing may be the last thing before the page goes).
   const blurred = useCallback(() => {
@@ -458,14 +388,14 @@ export default function ArtifactCommentBox({
   // What Enter does; Cmd/Ctrl+Enter does the other where the box offers both.
   const enterAction: BoxAction = batch || keeps?.enterSaves ? "draft" : "post";
   // `words`: the field's, read once dictation settled (`send`); this render's `text` may be behind them.
-  const sendNow = useCallback(async (action: BoxAction, words?: string): Promise<ArtifactCommentBoxKeep> => {
+  const sendNow = useCallback(async (action: BoxAction, words?: string): Promise<void> => {
     const body = words === undefined ? shownBody : bodyFromDraft(words, picked);
-    if (waiting || sending) return "busy";
-    if (!comments || (body.length === 0 && images.ready.length === 0 && keptImages.length === 0) || !mayPost()) return "unavailable";
-    if (action === "draft" && (!draftSaver || draftSaver.blocked || draftSaver.busy)) return "unavailable";
+    if (waiting || sending) return;
+    if (!comments || (body.length === 0 && images.ready.length === 0 && keptImages.length === 0) || !mayPost()) return;
+    if (action === "draft" && (!draftSaver || draftSaver.blocked || draftSaver.busy)) return;
     if (hold) {
       hold();
-      return "unavailable";
+      return;
     }
     const id = comments.data.card.id;
     setSending(true);
@@ -513,8 +443,8 @@ export default function ArtifactCommentBox({
         setPicked([]);
         dismiss();
       }
+      reportSubmitted(words ?? text);
       onDone?.(saved);
-      return "kept";
     } catch (caught) {
       saved?.();
       const code = artifactErrorCode(caught);
@@ -534,16 +464,68 @@ export default function ArtifactCommentBox({
         // An image gone since it was uploaded (an hour unclaimed) shows as expired, to remove.
         setError({ kind: "failed", draft: action === "draft" });
       }
-      return "failed";
     } finally {
       setSending(false);
     }
-  }, [comments, waiting, sending, mayPost, hold, mode, shownBody, keptImages, onDone, onPosted, tellOwnText, dismiss, draftSaver, picked, revealSent, discardLocal, images, pagePlace]);
-  // Dictation's last words first (useCommentBoxDictation), as the message composer does.
-  const send = useCallback(async (action: BoxAction): Promise<ArtifactCommentBoxKeep> => {
-    const words = await settle();
-    return words === null ? "busy" : sendNow(action, words);
-  }, [settle, sendNow]);
+  }, [comments, waiting, sending, mayPost, hold, mode, shownBody, keptImages, onDone, onPosted, tellOwnText, dismiss, draftSaver, picked, revealSent, discardLocal, images, pagePlace, reportSubmitted, text]);
+  const sendNowRef = useRef(sendNow);
+  useLayoutEffect(() => { sendNowRef.current = sendNow; }, [sendNow]);
+  const keepFocusOnSubmitPress = useCallback((e: PointerEvent<HTMLButtonElement>) => { e.preventDefault(); }, []);
+  // Option A submit gate (#wg-live:#71): 0 ms sync WYSIWYG unless active mic has in-flight speech/transcript.
+  const send = useCallback((action: BoxAction): Promise<void> => {
+    if (waiting || sending || !comments || !mayPost()) return Promise.resolve();
+    if (action === "draft" && (!draftSaver || draftSaver.blocked || draftSaver.busy)) return Promise.resolve();
+    if (hold) { hold(); return Promise.resolve(); }
+    const settled = settleForSubmit();
+    if ("then" in settled) {
+      return settled.then((res) => (res.status === "ready" ? sendNowRef.current(action, res.words) : undefined));
+    }
+    if (settled.status === "cancelled") return Promise.resolve();
+    return sendNow(action, settled.words);
+  }, [waiting, sending, comments, mayPost, draftSaver, hold, settleForSubmit, sendNow]);
+  // Closing a card via Escape or outside press closes the card immediately: flush the local draft
+  // synchronously so nothing is lost, then persist the review draft in the background with a
+  // retryable error toast if the server POST fails (#proj-workspace:#479 A4).
+  const keepInBackground = useCallback((): ArtifactCommentBoxKeep => {
+    const words = settle();
+    const body = words === undefined ? shownBody : bodyFromDraft(words, picked);
+    if (waiting || sending) return "busy";
+    if (!comments || (body.length === 0 && images.ready.length === 0 && keptImages.length === 0) || !mayPost()) return "unavailable";
+    if (!draftSaver || draftSaver.blocked || draftSaver.busy) return "unavailable";
+    if (hold) {
+      hold();
+      return "unavailable";
+    }
+    const savedText = words ?? text;
+    const savedImages = [...images.ready];
+    const imageIds = savedImages.map((image) => image.fileId);
+    keepWords(savedText, picked, savedImages);
+    flushArtifactLocalDrafts();
+    reportSubmitted(savedText);
+    const byKey = new Map(picked.map((a) => [actorKey(a), a]));
+    const parts = body.flatMap((part): ArtifactCommentPart[] => {
+      if (part.type === "text") return [part];
+      const actor = byKey.get(actorKey(part.actor));
+      return actor ? [{ type: "mention", actor }] : [];
+    });
+    saveCommentDraftInBackground({
+      saveDraftNow: draftSaver.onSave,
+      parts,
+      imageIds,
+      savedText,
+      localScope,
+      localPlace,
+      discardLocal,
+      mentioned,
+      intl,
+      toast,
+    });
+    return "kept";
+  }, [
+    settle, shownBody, picked, waiting, sending, comments, images.ready, keptImages.length,
+    mayPost, draftSaver, hold, text, keepWords, reportSubmitted, localScope, localPlace,
+    discardLocal, mentioned, intl, toast,
+  ]);
 
   // The form's submit is its submit button's: Send, or the one action of a box that only keeps drafts.
   const submit = useCallback((event: FormEvent<HTMLFormElement>) => {
@@ -554,9 +536,9 @@ export default function ArtifactCommentBox({
   // A card closing with the person's words keeps them as a draft (keepRef): a new comment's only.
   useLayoutEffect(() => {
     if (!keepRef) return;
-    keepRef.current = mode.kind === "new" && keeps ? () => send("draft") : null;
+    keepRef.current = mode.kind === "new" && keeps ? keepInBackground : null;
     return () => { keepRef.current = null; };
-  }, [keepRef, mode.kind, keeps, send]);
+  }, [keepRef, mode.kind, keeps, keepInBackground]);
 
   const keyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.defaultPrevented || isInputMethodKey(event)) return;
@@ -589,7 +571,11 @@ export default function ArtifactCommentBox({
     ? serverRecipients === null ? null : willNotifyText(recipients, intl)
     : editRecipients.length > 0 ? willNotifyText(editRecipients, intl) : null;
   const describedBy = [pageNote ? pageNoteId : null, error ? errorId : null, notifyText ? notifyId : null].filter(Boolean).join(" ") || undefined;
-  const withNotify = (button: ReactElement) => (notifyText ? <Tooltip content={notifyText}>{button}</Tooltip> : button);
+  const submitFlushing = dictation.isSubmitFlushing;
+  const submitting = sending || submitFlushing;
+  const sendTooltip = submitFlushing ? formatMessage({ id: "message.composer.dictation.finishing" }) : notifyText;
+  const withNotify = (button: ReactElement) => (sendTooltip ? <Tooltip content={sendTooltip}>{button}</Tooltip> : button);
+  const submitIcon = submitFlushing ? <Spinner size="sm" aria-hidden role="presentation" aria-label={undefined} /> : <ArrowUp />;
   // In a bottom sheet on a phone (no tooltip on touch), the sheet's description says it instead.
   const tellSheet = useContext(SheetNotifyContext);
   const sheetNotify = phone && mode.kind === "new" ? notifyText : null;
@@ -650,7 +636,7 @@ export default function ArtifactCommentBox({
     <div
       // A floor for the app's toast (toastViewportBottom): a toast sits above the box, never over its Save Draft (wider than a phone, only where the box reaches the page's bottom).
       ref={toastFloor}
-      className="flex flex-col gap-1.5"
+      className="relative flex flex-col gap-1.5"
       data-testid={mode.kind === "edit" ? "artifact-comment-edit-box" : "artifact-comment-box"}
       data-arming={arming || undefined}
       data-artifact-typed={typed || undefined}
@@ -704,11 +690,14 @@ export default function ArtifactCommentBox({
               <ComposerSubmit
                 size="icon-md"
                 className="shrink-0"
+                onPointerDown={keepFocusOnSubmitPress}
                 aria-label={formatMessage({ id: "artifacts.comments.send" })}
-                disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                aria-busy={submitFlushing || undefined}
+                disabled={empty || waiting || submitting || arming || !theirs}
+                focusableWhenDisabled
                 data-testid="artifact-comment-send"
               >
-                <ArrowUp />
+                {submitIcon}
               </ComposerSubmit>,
             )}
           </div>
@@ -730,7 +719,8 @@ export default function ArtifactCommentBox({
                     variant="outline"
                     size="md"
                     className={COMPOSER_TEXT_BUTTON}
-                    disabled={empty || waiting || sending || !theirs || offDraft}
+                    aria-busy={submitFlushing || undefined}
+                    disabled={empty || waiting || submitting || !theirs || offDraft}
                     data-testid="artifact-comment-save-edit"
                   >
                     {batch.label}
@@ -744,7 +734,8 @@ export default function ArtifactCommentBox({
                       size="md"
                       className={COMPOSER_TEXT_BUTTON}
                       onClick={saveDraft}
-                      disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs || offDraft}
+                      aria-busy={submitFlushing || undefined}
+                      disabled={empty || waiting || submitting || arming || !theirs || offDraft}
                       data-testid="artifact-comment-save-draft"
                       data-enter={keeps.enterSaves ? "" : undefined}
                     >
@@ -756,7 +747,10 @@ export default function ArtifactCommentBox({
                         variant={keeps.enterSaves ? "outline" : "primary"}
                         size="md"
                         className={COMPOSER_TEXT_BUTTON}
-                        disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                        onPointerDown={keepFocusOnSubmitPress}
+                        aria-busy={submitFlushing || undefined}
+                        disabled={empty || waiting || submitting || arming || !theirs}
+                        focusableWhenDisabled
                         data-testid="artifact-comment-send"
                         data-enter={keeps.enterSaves ? undefined : ""}
                       >
@@ -767,11 +761,14 @@ export default function ArtifactCommentBox({
                 ) : withNotify(
                   <ComposerSubmit
                     size="icon-md"
+                    onPointerDown={keepFocusOnSubmitPress}
                     aria-label={formatMessage({ id: mode.kind === "edit" ? "artifacts.comments.save" : "artifacts.comments.send" })}
-                    disabled={empty || waiting || sending || dictation.awaitingSubmitFinal || arming || !theirs}
+                    aria-busy={submitFlushing || undefined}
+                    disabled={empty || waiting || submitting || arming || !theirs}
+                    focusableWhenDisabled
                     data-testid="artifact-comment-send"
                   >
-                    <ArrowUp />
+                    {submitIcon}
                   </ComposerSubmit>,
                 )}
               </ComposerMeta>

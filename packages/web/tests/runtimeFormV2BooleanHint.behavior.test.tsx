@@ -10,7 +10,7 @@ import { TestIntlProvider } from "./helpers/intl";
 
 afterEach(() => cleanup());
 
-const HINT = "Launch this runtime with higher speed at a higher cost per token.";
+const HINT = "Faster replies, at a higher cost per token.";
 
 test("a boolean field's hint appears exactly once", () => {
   const field = { key: "fastMode", kind: "boolean", label: "Fast mode", hint: HINT } as RuntimeFormV2Field;

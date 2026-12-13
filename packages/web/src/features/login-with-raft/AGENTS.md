@@ -12,9 +12,12 @@ view (RFC 079 phase 3a, design §4.1).
 - `useAccountAuthorization.ts`: POST `/oauth/authorize/account` (never a
   `serverId` or `server`) through the `appAccess` step-up, then on to the App.
 - `AccountLoginPanel.tsx`: the account-mode card that replaces the Server
-  picker and commit zone; `LoginAppDetailsCard.tsx`,
+  picker and commit zone; `LoginAppHead.tsx` (logo, name, one sentence: no
+  homepage), `LoginConsentFacts.tsx` (Returns to, Account, Server),
+  `returnOrigin.ts` (`http://` kept when not https),
   `LoginScopeConfigurationAlert.tsx`, `appInitials.ts` and
-  `loginSetupClassNames.ts` are shared with the page.
+  `loginSetupClassNames.ts` are shared with the page and Raft Desktop's
+  sheet (#wg-apps-ux:#22).
 - `LoginLookupLoadingCard.tsx`: the page's card while the App is looked up
   (its mode unknown): `aria-busy`, a skeleton after 1 second (held unseen
   before, so the card is its own height, not the FAQ card's), never the
@@ -70,7 +73,11 @@ view (RFC 079 phase 3a, design §4.1).
   it, for that long after it can first be pressed, which is after the
   lookups and not when the sheet mounts, and again after the window regains
   the focus).
-- `loginServerSelectItems.tsx`: the Server picker's rows.
+- `loginServerSelectItems.tsx`: the Server field's rows (avatar and name) and,
+  in its own file,
+  `LoginServerAvatar`: one Server is a line, several a raft-ui Select
+  (`chrome="field"`), never radios: a person can be in many Servers
+  (#wg-apps-ux:#22).
 - Tests: `packages/web/tests/desktopBrowserSignIn.behavior.test.tsx` (the
   sheet: what it shows, the press, cancel, step-up, the answer to the shell;
   a consented request approved without it, `confirmSkipped`);

@@ -172,7 +172,7 @@ export function buildPendingQuoteFromEvent(
 ): PendingComposerQuote | null {
   const source = detail.source;
   if (!source?.messageId || source.messageId.startsWith("optimistic-")) return null;
-  const raw = (detail.rawText ?? "").trim();
+  const raw = detail.rawText ?? "";
   const isPartial = source.isPartial ?? true;
   const excerpt = isPartial ? raw : (buildWholeMessageQuoteExcerpt(raw).excerpt || raw);
   return {

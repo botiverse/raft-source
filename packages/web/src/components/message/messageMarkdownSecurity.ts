@@ -1,4 +1,5 @@
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import { rehypeQuoteSourceRuns } from "./quoteSourceRange";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
@@ -113,6 +114,8 @@ export const messageMarkdownSanitizeSchema: RehypeSanitizeOptions = {
 // in a message comes from markdown syntax or from a message token node, and
 // the sanitize schema above is the one allowlist they all pass.
 export const MESSAGE_MARKDOWN_REHYPE_PLUGINS: PluggableList = [[rehypeSanitize, messageMarkdownSanitizeSchema]];
+
+export const QUOTE_REHYPE_PLUGINS: PluggableList = [...MESSAGE_MARKDOWN_REHYPE_PLUGINS, rehypeQuoteSourceRuns];
 
 // remark-cjk-friendly: `**` next to CJK punctuation opens and closes emphasis
 // (`中文**“重点”**中文`), which strict CommonMark refuses when the `**` sits

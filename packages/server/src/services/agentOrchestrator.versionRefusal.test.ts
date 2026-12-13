@@ -1,6 +1,7 @@
 import { dbTest as test } from "../test/integration/dbTest";
 import { closeTestDatabase } from "../test/integration/database";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 
@@ -8,10 +9,11 @@ import { getDb } from "../db/index";
 import { machines, users } from "../db/schema";
 import { eq } from "drizzle-orm";
 import { AgentOrchestrator } from "./agentOrchestrator";
+import { ParkedRefusedConnections } from "./parkedRefusedConnections";
 import { __resetMachineConnectRateLimitForTests, bindMachineConnectFingerprint, isMachineConnectVersionRefused } from "./machineConnectRateLimit";
 import { clearMachineVersionRefused, getRecordedMachineComputerVersion, listMachines, recordMachineVersionRefused, registerMachine } from "./machineService";
 import type { ReplicaStateStore } from "./replicaStateStore";
-import { refusedComputerVersionOf } from "./computerVersionFloorService";
+import { machineListVersionGate, refusedComputerVersionOf } from "./computerVersionFloorService";
 import { buildMachineReadModel } from "./machineReadModel";
 import { createServer } from "./serverService";
 
@@ -52,18 +54,26 @@ function store(): ReplicaStateStore {
   } as ReplicaStateStore;
 }
 
-type FakeWs = { readyState: number; OPEN: number; closes: Array<[number, string]>; send: () => void; close: (code?: number, reason?: string) => void; terminate: () => void };
+class FakeWs extends EventEmitter {
+  readyState = 1;
+  readonly OPEN = 1;
+  closes: Array<[number, string]> = [];
+  sent: string[] = [];
+  send(data: string) { this.sent.push(data); }
+  close(code = 1000, reason = "") {
+    this.closes.push([code, reason]);
+    this.readyState = 3;
+    this.emit("close", code, Buffer.from(reason));
+  }
+  terminate() { this.readyState = 3; this.emit("close", 1006, Buffer.alloc(0)); }
+}
 
 function fakeWs(): FakeWs {
-  return {
-    readyState: 1,
-    OPEN: 1,
-    closes: [],
-    send: () => {},
-    close(code = 1000, reason = "") { this.closes.push([code, reason]); this.readyState = 3; },
-    terminate() { this.readyState = 3; },
-  };
+  return new FakeWs();
 }
+
+type ParkedInternals = { parkedRefusedConnections: { has(ws: object): boolean; size: number } };
+const parkedOf = (orchestrator: AgentOrchestrator) => (orchestrator as unknown as ParkedInternals).parkedRefusedConnections;
 
 async function seedMachine(label: string) {
   const [user] = await getDb()
@@ -99,8 +109,9 @@ async function connectAndReady(label: string, computerVersion: string | undefine
 
 test("a Computer below 1.0.53 is refused on ready with computer_version_unsupported; its version is stored for the notice", async ({ db: _db }) => {
   const { orchestrator, ws, machineId, sink, connected } = await connectAndReady("old", "1.0.52");
-  assert.deepEqual(ws.closes, [[4005, "computer_version_unsupported"]]);
-  assert.equal(connected, false, "no connection is kept");
+  assert.deepEqual(ws.closes, [], "parked, not closed: it would reconnect at once");
+  assert.equal(parkedOf(orchestrator).has(ws), true);
+  assert.equal(connected, false, "the machine is released all the same");
   assert.equal(await getRecordedMachineComputerVersion(machineId), "1.0.52", "the web reads the stored version while it is offline");
   const [row] = await getDb().select({ at: machines.versionRefusedAt, serverId: machines.serverId }).from(machines).where(eq(machines.id, machineId));
   assert.ok(row?.at instanceof Date, "the refusal is recorded, for the Notification Center");
@@ -112,9 +123,67 @@ test("a Computer below 1.0.53 is refused on ready with computer_version_unsuppor
   await orchestrator.shutdown();
 });
 
+test("a parked socket drops every frame but answers {type:ping}; its late close never reaches a newer connection", async ({ db: _db }) => {
+  const seeded = await seedMachine("parked-late");
+  const old = await connectAndReady("parked-late", "1.0.40", seeded);
+  assert.equal(parkedOf(old.orchestrator).has(old.ws), true);
+  const sentBefore = old.ws.sent.length;
+
+  // The daemon's watchdog probe is answered by the registry ...
+  old.ws.emit("message", Buffer.from(JSON.stringify({ type: "ping" })), false);
+  assert.deepEqual(old.ws.sent.slice(sentBefore).map((data) => JSON.parse(data).type), ["pong"]);
+  // ... and nothing reaches the orchestrator: not a second ready (already queued or new).
+  await old.ready();
+  assert.deepEqual(old.readyAccepted, []);
+  assert.equal((old.orchestrator as unknown as { machineConnections: Map<string, unknown> }).machineConnections.has(old.machineId), false);
+
+  // The same machine reconnects on a new socket (a reinstalled Computer) and is accepted.
+  const newer = fakeWs();
+  await old.orchestrator.registerMachine(old.machineId, old.serverId, newer as never);
+  await old.orchestrator.handleMachineMessage(old.machineId, {
+    type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.60", computerVersion: "1.0.60", daemonInstanceId: "inst-parked-late-2",
+  } as never, newer as never);
+  const current = () => (old.orchestrator as unknown as { machineConnections: Map<string, { ws: unknown }> }).machineConnections.get(old.machineId);
+  assert.equal(current()?.ws, newer);
+
+  // The parked socket's close (the daemon route skips it; even if it ran) leaves the newer one alone.
+  assert.equal(old.orchestrator.isParkedRefusedSocket(old.ws), true);
+  await old.orchestrator.handleMachineDisconnect(old.machineId, old.ws as never, { cause: "socket_close", closeCode: 1006 });
+  old.ws.terminate();
+  assert.equal(parkedOf(old.orchestrator).has(old.ws), false, "removed on close");
+  assert.equal(old.orchestrator.isParkedRefusedSocket(old.ws), true, "still known as parked, so its close is skipped");
+  assert.equal(current()?.ws, newer);
+  assert.deepEqual(newer.closes, []);
+  await old.orchestrator.shutdown();
+});
+
+test("over the park cap a version refusal closes with 4005 as before", async ({ db: _db }) => {
+  const { serverId, machineId } = await seedMachine("park-cap");
+  const orchestrator = new AgentOrchestrator(store(), undefined, new BasicTracer({ sink: new MemoryTraceSink() }));
+  (orchestrator as unknown as { parkedRefusedConnections: ParkedRefusedConnections }).parkedRefusedConnections = new ParkedRefusedConnections({ maxConnections: 0 });
+  const ws = fakeWs();
+  await orchestrator.registerMachine(machineId, serverId, ws as never);
+  await orchestrator.handleMachineMessage(machineId, {
+    type: "ready", runtimes: [], runningAgents: [], daemonVersion: "1.0.40", computerVersion: "1.0.40", daemonInstanceId: "inst-park-cap",
+  } as never, ws as never);
+  assert.deepEqual(ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.equal(orchestrator.isParkedRefusedSocket(ws), false);
+  await orchestrator.shutdown();
+});
+
+test("the drain going-away closes parked sockets too (1001)", async ({ db: _db }) => {
+  const old = await connectAndReady("park-drain", "1.0.40");
+  assert.equal(parkedOf(old.orchestrator).size, 1);
+  await old.orchestrator.closeMachineConnectionsForDrain({ spreadMs: 0 });
+  assert.deepEqual(old.ws.closes, [[1001, "server_draining"]]);
+  assert.equal(parkedOf(old.orchestrator).size, 0);
+  await old.orchestrator.shutdown();
+});
+
 test("a Computer that reports no version is refused on ready", async ({ db: _db }) => {
   const { orchestrator, ws, connected } = await connectAndReady("unknown", undefined);
-  assert.deepEqual(ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(ws.closes, []);
+  assert.equal(parkedOf(orchestrator).has(ws), true);
   assert.equal(connected, false);
   await orchestrator.shutdown();
 });
@@ -133,7 +202,7 @@ test("a refusal remembers the key for the handshake short-circuit; a supported r
   const seeded = await seedMachine("remember");
   const fingerprint = "0123456789abcdef";
   const old = await connectAndReady("remember", "1.0.40", seeded, fingerprint);
-  assert.deepEqual(old.ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(old.ws.closes, []);
   assert.equal(await isMachineConnectVersionRefused(fingerprint), true);
   await old.orchestrator.shutdown();
 
@@ -148,7 +217,7 @@ test("a refusal remembers the key for the handshake short-circuit; a supported r
 test("a supported ready after a refusal records its version and clears versionRefusedAt (the web's reinstall notice ends)", async ({ db: _db }) => {
   const seeded = await seedMachine("cleared");
   const refused = await connectAndReady("cleared", undefined, seeded);
-  assert.deepEqual(refused.ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(refused.ws.closes, []);
   const refusedAt = async () => (await getDb().select({ at: machines.versionRefusedAt }).from(machines).where(eq(machines.id, seeded.machineId)))[0]?.at ?? null;
   assert.ok(await refusedAt() instanceof Date, "no version: refused and recorded");
   await refused.orchestrator.shutdown();
@@ -169,6 +238,13 @@ test("refusedComputerVersion for the list: the version an offline machine was re
   };
   const refused = await connectAndReady("listed", "1.0.40", seeded);
   assert.deepEqual(await listed(refused.orchestrator), { computerVersion: null, refused: "1.0.40", status: "offline" }, "computerVersion stays null offline");
+  const policy = { minVersion: "1.0.53", enforceAt: null, enforcementEnabled: false, alwaysEnforcedMinVersion: "1.0.53" };
+  const listedRefused = await listed(refused.orchestrator);
+  assert.equal(
+    machineListVersionGate({ computerVersion: listedRefused.computerVersion, refusedComputerVersion: listedRefused.refused }, policy, Date.now())?.reason,
+    "computer_version_unsupported",
+    "the list's versionGate names the reported version as unsupported, not unknown",
+  );
   await refused.orchestrator.shutdown();
 
   const reinstalled = await connectAndReady("listed", "1.0.60", seeded);
@@ -189,7 +265,7 @@ test("a refusal with no version after a supported report clears it and sends no 
   const ok = await connectAndReady("stale", "1.0.60", seeded);
   await ok.orchestrator.shutdown();
   const refused = await connectAndReady("stale", undefined, seeded);
-  assert.deepEqual(refused.ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(refused.ws.closes, []);
   const row = (await listMachines(seeded.serverId)).find((m) => m.id === seeded.machineId)!;
   assert.equal(row.computerVersion, null, "the earlier 1.0.60 report is not what runs now");
   assert.ok(row.versionRefusedAt instanceof Date);
@@ -203,7 +279,7 @@ test("refused at 1.0.40, then refused with no version (within the write throttle
   await old.orchestrator.shutdown();
   assert.equal(await getRecordedMachineComputerVersion(seeded.machineId), "1.0.40");
   const none = await connectAndReady("then-none", undefined, seeded);
-  assert.deepEqual(none.ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(none.ws.closes, []);
   const row = (await listMachines(seeded.serverId)).find((m) => m.id === seeded.machineId)!;
   assert.equal(row.computerVersion, null, "the 1.0.40 report is not what runs now");
   assert.ok(row.versionRefusedAt instanceof Date, "still refused (the hold and legacy-key auth count no version as refused)");
@@ -222,11 +298,38 @@ test("the accept-time clear keeps a refusal stamped after the accept (another da
   assert.equal(await refusedAt(), null, "one at or before the accept is cleared");
 });
 
+test("a parked socket's refresh moves a recorded refusal (throttled) but never re-sets one a supported ready cleared", async ({ db: _db }) => {
+  const { machineId } = await seedMachine("still-refused");
+  const refusedAt = async () => (await getDb().select({ at: machines.versionRefusedAt }).from(machines).where(eq(machines.id, machineId)))[0]?.at ?? null;
+  const t0 = new Date("2026-11-24T12:00:00.000Z");
+  await recordMachineVersionRefused(machineId, t0);
+  await recordMachineVersionRefused(machineId, new Date(t0.getTime() + 60_000), { stillRefused: true });
+  assert.equal((await refusedAt())?.getTime(), t0.getTime(), "within the 10-minute write throttle: unchanged");
+  const t1 = new Date(t0.getTime() + 60 * 60_000);
+  await recordMachineVersionRefused(machineId, t1, { stillRefused: true });
+  assert.equal((await refusedAt())?.getTime(), t1.getTime(), "an hour later: refreshed");
+  await clearMachineVersionRefused(machineId, t1);
+  await recordMachineVersionRefused(machineId, new Date(t1.getTime() + 2 * 60 * 60_000), { stillRefused: true });
+  assert.equal(await refusedAt(), null, "cleared by a supported ready: stays cleared");
+});
+
+test("the orchestrator's parked sockets refresh their machine's refusal through machineService", async ({ db: _db }) => {
+  const parked = await connectAndReady("parked-refresh", "1.0.40");
+  assert.equal(parkedOf(parked.orchestrator).has(parked.ws), true);
+  const onStillRefused = (parkedOf(parked.orchestrator) as unknown as { onStillRefused: (machineId: string) => Promise<unknown> }).onStillRefused;
+  const old = new Date(Date.now() - 30 * 24 * 60 * 60_000);
+  await getDb().update(machines).set({ versionRefusedAt: old }).where(eq(machines.id, parked.machineId));
+  await onStillRefused(parked.machineId);
+  const [row] = await getDb().select({ at: machines.versionRefusedAt }).from(machines).where(eq(machines.id, parked.machineId));
+  assert.ok(row?.at && row.at.getTime() > Date.now() - 60_000, "refreshed to now");
+  await parked.orchestrator.shutdown();
+});
+
 // #149: `machine:online` fires at the handshake, before this refusal; the onboarding owner
 // facts woke Cindy on every refused reconnect. Work for a running Computer waits for this event.
 test("machine:ready-accepted: not emitted for a refused ready; once per connection for an accepted one", async ({ db: _db }) => {
   const refused = await connectAndReady("ra-old", "1.0.13");
-  assert.deepEqual(refused.ws.closes, [[4005, "computer_version_unsupported"]]);
+  assert.deepEqual(refused.ws.closes, []);
   assert.deepEqual(refused.readyAccepted, [], "a below-floor Computer is told nothing");
   await refused.orchestrator.shutdown();
 

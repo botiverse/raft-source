@@ -7,10 +7,13 @@ import { PiProviderCallTracker } from "./piProviderCallTracker";
 import { PI_ANTHROPIC_REQUEST_SOURCE, PiAnthropicRequestMeter } from "./piAnthropicRequests";
 import { readGatewayModelLimits, type GatewayModelLimits, type GatewayModelLimitsResult } from "../gatewayModelLimits";
 import "../bundledPiOAuth";
-import { createBuiltInSettingsManager, createPiRuntimeSettingsManager, ignoredWorkspacePiCode } from "./piBuiltInSessionInputs";
+import { createBuiltInSettingsManager, createPiModelDetectionSettingsManager, createPiRuntimeSettingsManager, ignoredWorkspacePiCode } from "./piBuiltInSessionInputs";
+import { detectPiModelsInChild } from "./piModelDetectionRunner";
+import { PI_BUILTIN_SUPPLEMENTAL_MODELS } from "./piSupplementalModels";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -688,13 +691,13 @@ export interface AnthropicGatewayThinkingContract {
   source: string;
 }
 
-const MINIMAX_M31_FLASH_PREVIEW_CONTRACT: AnthropicGatewayThinkingContract = {
+const MINIMAX_ADAPTIVE_THINKING_CONTRACT: AnthropicGatewayThinkingContract = {
   forceAdaptiveThinking: true,
   thinkingLevelMap: { off: null, minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max" },
-  // "MiniMax-M3.1-Flash-Preview always thinks and returns 400 if `disabled` is
-  // sent"; "omitting `effort` defaults to `max`"; effort accepts
-  // low|medium|high|xhigh|max — platform.minimax.io/docs/api-reference/text-anthropic-api
-  // (Built-in Pi × MiniMax M3.1 report, 2026-10-13).
+  // "MiniMax-M3.1-Flash-Preview" and "MiniMax-M4" always think and return 400
+  // if `disabled` is sent; "omitting `effort` defaults to `max`"; effort
+  // accepts low|medium|high|xhigh|max —
+  // platform.minimax.io/docs/api-reference/text-anthropic-api.
   defaultThinkingLevel: "max",
   source: "https://platform.minimax.io/docs/api-reference/text-anthropic-api",
 };
@@ -706,10 +709,59 @@ const MINIMAX_M31_FLASH_PREVIEW_CONTRACT: AnthropicGatewayThinkingContract = {
  */
 const ANTHROPIC_GATEWAY_THINKING_CONTRACTS: ReadonlyArray<{ endpoint: string; modelId: string; contract: AnthropicGatewayThinkingContract }> = [
   // China site: platform.minimax.cn/docs/api-reference/text-anthropic-api lists this base URL and the model with the same rule.
-  { endpoint: "https://api.minimax.cn/anthropic", modelId: "MiniMax-M3.1-Flash-Preview", contract: MINIMAX_M31_FLASH_PREVIEW_CONTRACT },
+  { endpoint: "https://api.minimax.cn/anthropic", modelId: "MiniMax-M3.1-Flash-Preview", contract: MINIMAX_ADAPTIVE_THINKING_CONTRACT },
   // International site: platform.minimax.io/docs/api-reference/text-anthropic-api.
-  { endpoint: "https://api.minimax.io/anthropic", modelId: "MiniMax-M3.1-Flash-Preview", contract: MINIMAX_M31_FLASH_PREVIEW_CONTRACT },
+  { endpoint: "https://api.minimax.io/anthropic", modelId: "MiniMax-M3.1-Flash-Preview", contract: MINIMAX_ADAPTIVE_THINKING_CONTRACT },
+  // MiniMax-M4 (released 2026-12-03): same mandatory adaptive-thinking rule on
+  // global (https://platform.minimax.io/docs/api-reference/text-anthropic-api -> api.minimax.io/anthropic),
+  // China docs (https://platform.minimax.cn/docs/api-reference/text-anthropic-api -> api.minimax.cn/anthropic),
+  // and pi-ai's minimax-cn preset host (api.minimaxi.com/anthropic).
+  { endpoint: "https://api.minimax.io/anthropic", modelId: "MiniMax-M4", contract: MINIMAX_ADAPTIVE_THINKING_CONTRACT },
+  { endpoint: "https://api.minimax.cn/anthropic", modelId: "MiniMax-M4", contract: MINIMAX_ADAPTIVE_THINKING_CONTRACT },
+  { endpoint: "https://api.minimaxi.com/anthropic", modelId: "MiniMax-M4", contract: MINIMAX_ADAPTIVE_THINKING_CONTRACT },
 ];
+
+/**
+ * Register Raft-supplemental Built-in Pi preset models (for example a newly
+ * released model ahead of the next `@earendil-works/pi-ai` bump) into Pi's
+ * `ModelRegistry`. Skips any `(provider, id)` already present in the registry
+ * so upstream Pi catalog updates automatically take precedence, and preserves
+ * all existing chat models and `models.json` `baseUrl` overrides of that
+ * provider. Targets chat-only providers (`modelRegistry.getAll()` is chat-only).
+ *
+ * Callers running under Built-in host-env isolation MUST call this inside the
+ * scrubbed `withProcessEnvPatch` scope and `await modelRuntime.refresh({ allowNetwork: false })`
+ * before exiting that scope, because `registerProvider` schedules an unawaited
+ * availability refresh against `process.env`.
+ */
+export function configureBuiltInSupplementalModels(
+  modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "registerProvider">,
+): void {
+  const missingByProvider = new Map<string, Array<Model<"anthropic-messages">>>();
+  for (const entry of PI_BUILTIN_SUPPLEMENTAL_MODELS) {
+    if (modelRegistry.find(entry.provider, entry.id)) continue;
+    const bucket = missingByProvider.get(entry.provider) ?? [];
+    bucket.push(entry);
+    missingByProvider.set(entry.provider, bucket);
+  }
+  for (const [providerId, missing] of missingByProvider) {
+    const existing = modelRegistry.getAll().filter((candidate) => candidate.provider === providerId);
+    const providerBaseUrl = existing[0]?.baseUrl ?? missing[0]!.baseUrl;
+    const providerApi = existing[0]?.api ?? missing[0]!.api;
+    modelRegistry.registerProvider(providerId, {
+      baseUrl: providerBaseUrl,
+      api: providerApi,
+      models: [
+        ...existing.map((candidate) => {
+          if (candidate.baseUrl !== providerBaseUrl) return candidate;
+          const { baseUrl: _baseUrl, provider: _provider, ...rest } = candidate;
+          return rest;
+        }),
+        ...missing.map(({ baseUrl: _baseUrl, provider: _provider, ...rest }) => rest),
+      ],
+    });
+  }
+}
 
 function normalizeGatewayEndpointForContract(baseUrl: string): string | null {
   try {
@@ -1284,6 +1336,74 @@ function addPiServiceTraceEvent(
   }
 }
 
+export interface PiModelDetectionDiagnostics {
+  result: RuntimeModelSet | null;
+  agentDir: string;
+  availableModelsCount: number;
+  diagnosticAttrs: Record<string, number>;
+  extensionLoadErrorCount: number;
+  extensionLoadedCount: number;
+}
+
+/**
+ * In-process isolated Pi model detection (#proj-runtime:#141 / cs36).
+ *
+ * Uses an isolated empty temporary directory as `cwd` (never `process.cwd()`),
+ * a `projectTrusted: false` settings manager with code-loading/install keys
+ * stripped so `createAgentSessionServices()` cannot invoke `npm`/`git`, and
+ * explicit host-only `additionalExtensionPaths` resolved with `onMissing: "skip"`
+ * plus `noExtensions`/`noSkills`/`noPromptTemplates`/`noThemes`/`noContextFiles`.
+ * When launched via `detectPiModelsInChild()`, the parent creates and owns the
+ * empty temp dir (`RAFT_PI_MODEL_DETECT_ISOLATED_CWD`) so it is always cleaned
+ * up even if a broken extension calls `process.exit(1)` or is killed by SIGKILL.
+ */
+export async function detectPiModelsWithDiagnostics(): Promise<PiModelDetectionDiagnostics> {
+  const agentDir = getAgentDir();
+  const parentOwnedCwd = process.env.RAFT_PI_MODEL_DETECT_ISOLATED_CWD?.trim() || "";
+  const ownedCwd = parentOwnedCwd && existsSync(parentOwnedCwd)
+    ? null
+    : mkdtempSync(path.join(os.tmpdir(), "raft-pi-detect-cwd-"));
+  const isolatedCwd = ownedCwd ?? parentOwnedCwd;
+  try {
+    const settingsManager = createPiModelDetectionSettingsManager(isolatedCwd, agentDir);
+    const hostSettings = SettingsManager.create(isolatedCwd, agentDir, { projectTrusted: false });
+    const hostPackages = new DefaultPackageManager({
+      cwd: isolatedCwd,
+      agentDir,
+      settingsManager: hostSettings,
+    });
+    const resources = await hostPackages.resolve(async () => "skip");
+    const localExtensionPaths = resources.extensions.filter((entry) => entry.enabled).map((entry) => entry.path);
+    const services = await createAgentSessionServices({
+      cwd: isolatedCwd,
+      agentDir,
+      settingsManager,
+      resourceLoaderOptions: {
+        additionalExtensionPaths: localExtensionPaths,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+      },
+    });
+    const detectedModelRegistry = new ModelRegistry(services.modelRuntime);
+    logPiServiceDiagnostics("detect_models", services);
+    const result = detectPiModelsFromRegistry(detectedModelRegistry);
+    const extensions = piExtensionLoadResult(services);
+    return {
+      result,
+      agentDir,
+      availableModelsCount: detectedModelRegistry.getAvailable().length,
+      diagnosticAttrs: piServiceDiagnosticTraceAttrs(services),
+      extensionLoadErrorCount: extensions.errors.length,
+      extensionLoadedCount: extensions.extensions.length,
+    };
+  } finally {
+    if (ownedCwd) rmSync(ownedCwd, { recursive: true, force: true });
+  }
+}
+
 export async function detectPiModels(
   modelRegistry?: PiModelRegistryLike,
   traceContext: RuntimeModelDetectionContext = {},
@@ -1292,28 +1412,30 @@ export async function detectPiModels(
     return detectPiModelsFromRegistry(modelRegistry);
   }
 
-  const agentDir = getAgentDir();
-  const services = await createAgentSessionServices({
-    cwd: process.cwd(),
-    agentDir,
+  const diagnostics = await detectPiModelsWithDiagnostics();
+  traceContext.span?.addEvent("daemon.pi.models.services_ready", {
+    available_models_count: diagnostics.availableModelsCount,
+    ...diagnostics.diagnosticAttrs,
   });
-  const detectedModelRegistry = new ModelRegistry(services.modelRuntime);
-  logPiServiceDiagnostics("detect_models", services);
-  addPiServiceTraceEvent(traceContext.span, "daemon.pi.models.services_ready", services);
-  const result = detectPiModelsFromRegistry(detectedModelRegistry);
+  if (diagnostics.extensionLoadErrorCount > 0) {
+    traceContext.span?.addEvent("daemon.pi.models.extension_load_failed", {
+      extension_load_error_count: diagnostics.extensionLoadErrorCount,
+      extension_loaded_count: diagnostics.extensionLoadedCount,
+    });
+  }
   traceContext.span?.addEvent("daemon.pi.models.result", {
-    available_models_count: detectedModelRegistry.getAvailable().length,
-    returned_models_count: result?.models?.length ?? 0,
-    outcome: result ? "models_returned" : "no_models",
-    ...piServiceDiagnosticTraceAttrs(services),
+    available_models_count: diagnostics.availableModelsCount,
+    returned_models_count: diagnostics.result?.models?.length ?? 0,
+    outcome: diagnostics.result ? "models_returned" : "no_models",
+    ...diagnostics.diagnosticAttrs,
   });
   console.info(
     "[pi-driver] detect_models agentDir=%s available=%d returned=%d",
-    agentDir,
-    detectedModelRegistry.getAvailable().length,
-    result?.models?.length ?? 0,
+    diagnostics.agentDir,
+    diagnostics.availableModelsCount,
+    diagnostics.result?.models?.length ?? 0,
   );
-  return result;
+  return diagnostics.result;
 }
 
 function piErrorMessage(error: unknown): string {
@@ -1825,11 +1947,20 @@ export function mapPiSdkEventToParsedEvents(
       return events;
     case "turn_start":
     case "turn_end":
-    case "tool_execution_update":
     case "queue_update":
     case "session_info_changed":
     case "thinking_level_changed":
     case "auto_retry_start":
+      return events;
+    case "tool_execution_update":
+      // Active tool / subagent streaming updates prove liveness even when a
+      // long call runs past the stuck-tool or runtime-inactivity thresholds
+      // without emitting assistant text (#proj-runtime:#142).
+      events.push({
+        kind: "internal_progress",
+        source: "pi_tool_execution_update",
+        itemType: "tool_execution_update",
+      });
       return events;
     case "auto_retry_end":
       if (!event.success) {
@@ -2268,6 +2399,13 @@ export async function openPiAgentSessionForContext(
         // ModelRuntime's initial refresh from snapshotting forbidden host
         // provider credentials for Built-in.
         await seedPiSessionModelRuntime(modelRuntime, runtimeConfig);
+        if (builtIn) {
+          configureBuiltInSupplementalModels(new ModelRegistry(modelRuntime));
+          // registerProvider schedules an unawaited availability refresh against
+          // process.env; await it here while host provider keys are scrubbed so
+          // Built-in's snapshot never leaks forbidden host env credentials.
+          await modelRuntime.refresh({ allowNetwork: false });
+        }
         const services = await createAgentSessionServices({
           cwd: ctx.workingDirectory,
           agentDir,
@@ -2418,7 +2556,17 @@ export async function openPiAgentSessionForContext(
       }),
       ...managedMcpTools,
     ];
-    const thinkingLevel = resolveBuiltInThinkingLevel(launchRuntimeFields.reasoningEffort, gatewayRegistration.thinkingContract);
+    const supplementalPresetEntry = model
+      ? PI_BUILTIN_SUPPLEMENTAL_MODELS.find((entry) => entry.provider === model.provider && entry.id === model.id)
+      : undefined;
+    const modelThinkingContract = gatewayRegistration.thinkingContract
+      ?? (model?.api === "anthropic-messages"
+        ? (findAnthropicGatewayThinkingContract(model.baseUrl, model.id, contractDeps)
+          ?? (supplementalPresetEntry
+            ? findAnthropicGatewayThinkingContract(supplementalPresetEntry.baseUrl, supplementalPresetEntry.id, contractDeps)
+            : undefined))
+        : null);
+    const thinkingLevel = resolveBuiltInThinkingLevel(launchRuntimeFields.reasoningEffort, modelThinkingContract);
     // A value Raft had to default is only a web warning for humans; the agent
     // is told in its system prompt how to declare the real one (models.json).
     const modelLimitsNote = registeredModelLimits && model
@@ -3548,7 +3696,7 @@ export class PiDriver implements RuntimeDriver {
   }
 
   async detectModels(ctx?: RuntimeModelDetectionContext): Promise<RuntimeModelSourceOutcome> {
-    return runtimeModelSourceOutcomeFromSet(await detectPiModels(undefined, ctx));
+    return detectPiModelsInChild(ctx);
   }
 
   createSession(ctx: SpawnContext): RuntimeSession {

@@ -33,7 +33,7 @@ function install(socketConnected: () => boolean = () => true) {
   useMessageStore.setState({ loadUnreadCounts: async () => undefined, markCurrentChannelRead: () => undefined } as never);
   useInboxStore.setState({ loaded: true, loading: false, loadInbox: async (opts: { reason?: unknown }) => { reads.push(opts.reason); } } as never);
   const uninstall = createMainLayoutRealtimeBridgeDriver({
-    getSocket: () => socket as never, reconnectSocket: () => undefined, ensureSocketConnected: () => undefined, isSocketConnected: socketConnected,
+    getSocket: () => socket as never, reconnectSocket: () => undefined, ensureSocketConnected: () => undefined, isSocketConnected: socketConnected, socketDownForMs: () => null,
   }).install();
   return {
     reads,

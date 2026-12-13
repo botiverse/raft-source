@@ -3,49 +3,47 @@ import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { ArrowUpRight } from "lucide-react";
 import {
-  Badge,
   FilePreview,
-  FilePreviewBadge,
   FilePreviewCode,
   FilePreviewDocument,
   FilePreviewMedia,
   MarkdownLink,
-  MessageAttachmentCommentSummary,
-  MessageAttachmentSummary,
   MessageEmbed,
-  MessageEmbedContent,
-  MessageEmbedFooter,
-  MessageEmbedHeader,
   PanelAction,
   messageCard,
 } from "@botiverse/raft-ui";
-import { ArtifactVersionBadge } from "./ArtifactVersionBadge";
 export { ArtifactVersionBadge } from "./ArtifactVersionBadge";
 export { ArtifactMessageCardLoading } from "./ArtifactMessageCardSkeleton";
-import { CommentIcon, OpenInNewWindowIcon } from "@botiverse/ricons";
+import { OpenInNewWindowIcon } from "@botiverse/ricons";
 import { parseArtifactRef } from "@botiverse/raft-shared";
 import type { ArtifactCard, ArtifactReference } from "@botiverse/raft-shared";
 
-import { ARTIFACT_KIND_BADGE, artifactDeletedOf, formatArtifactDeleted, formatArtifactFacts, formatArtifactUpdated } from "./artifactFacts";
+import { artifactDeletedOf, formatArtifactDeleted } from "./artifactFacts";
+import { ARTIFACT_CARD_COVER_BOX_CLASS, ARTIFACT_TITLE_CLASS } from "./artifactCardClasses";
+import { ArtifactCardCoverFrame, ArtifactCardCoverPending } from "./ArtifactCardCover";
+import { ArtifactTitleLine } from "./ArtifactTitleLine";
+import { ArtifactMetaLine } from "./ArtifactMetaLine";
 import type { ArtifactDeletedShown } from "./artifactFacts";
 import { artifactUrl } from "./artifactLinks";
+import { artifactCardDragSource, openArtifactCardClick, openArtifactCardInPlace } from "./artifactLegacyOpener";
+import { useObjectDragSource } from "../../workspace/objectDragSource";
 import { rememberArtifactCard, useArtifactOpenIntent } from "./artifactOpenIntent";
 import { isNewWindowClick, openArtifactInWindow, useArtifactMiniWindows } from "./artifactWindowOpening";
-import { isPlainPrimaryClick, openArtifactCardInPlace } from "./openArtifactInPlace";
+import { isPlainPrimaryClick } from "./openArtifactInPlace";
 import { artifactOpenLabelId, isStandaloneMobileWebApp, openArtifactWindow, opensArtifactWindows } from "./artifactWindow";
-import ArtifactScopeLabel from "./ArtifactScopeLabel";
 import { useArtifactMessageCardPicture } from "./artifactCardPicture";
 import { ArtifactCardExcerpt } from "./ArtifactCardExcerpt";
+import { excerptWithoutTitle } from "./artifactExcerptTitle";
 import { ArtifactSettledTag } from "./ArtifactSettledParts";
 import { ArtifactCardMenu } from "./ArtifactCardMenu";
 import Tooltip from "../../components/ui/Tooltip";
 
-// The file badge on the glyph: the file type as people know it, not a word
-// for the kind. A card has no file name (AttachmentTypeBadge reads one), so
-// the badge comes from the kind.
+/**
+ * The kind's glyph alone, for a home row's or tile's placeholder picture when the Artifact has no cover or excerpt.
+ * The type is said once (#proj-mobile:#440; raft-design products/raft-chat/artifact-in-lists.md): by the type chip
+ * before the title (ArtifactTitleLine), so the glyph carries no label of its own.
+ */
 export function KindGlyph({ card }: { card: ArtifactCard }) {
-  const badge = ARTIFACT_KIND_BADGE[card.kind];
-  // The picture itself is the card's preview above; the glyph only names the type.
   return (
     <FilePreview>
       {card.kind === "html" ? (
@@ -55,7 +53,6 @@ export function KindGlyph({ card }: { card: ArtifactCard }) {
       ) : (
         <FilePreviewDocument />
       )}
-      {badge ? <FilePreviewBadge>{badge}</FilePreviewBadge> : null}
     </FilePreview>
   );
 }
@@ -78,44 +75,18 @@ function unseenMarks(card: ArtifactCard, preview: boolean): { newerVersion: bool
   };
 }
 
-/** Between the sticker's parts, as the thread replies summary reads "4 replies · 1 new". */
-const STICKER_SEPARATOR = " · ";
-
-/**
- * What is new on the card, as ONE pink sticker beside the title (xxchan, #proj-workspace:72934211: one "new" signal;
- * Kirby's option B): the DS Badge for new activity, `accent`, saying what it is: "Updated", "2 new comments", or both
- * ("Updated · 2 new comments"), after "Mentions you" where the card knows it (`mentioned`, the home page's rows). The
- * comment count in the footer stays the plain gray count. It may shrink: its words truncate before the title gives
- * way (the title row wraps first), or, `twoLines` (a home tile, as narrow as 150px on a phone), take a second line first.
- */
-export function NewSticker({ mentioned = false, newerVersion, newComments, twoLines = false }: { mentioned?: boolean; newerVersion: boolean; newComments: number; twoLines?: boolean }) {
-  const { formatMessage } = useIntl();
-  if (!mentioned && !newerVersion && newComments === 0) return null;
-  const parts = [
-    mentioned ? { key: "mention", text: formatMessage({ id: "artifacts.card.mentioned" }), label: formatMessage({ id: "artifacts.card.mentionedLabel" }), testId: "artifact-card-mentioned" } : null,
-    newerVersion ? { key: "version", text: formatMessage({ id: "artifacts.card.newVersion" }), label: formatMessage({ id: "artifacts.card.newVersionLabel" }), testId: "artifact-card-new-version" } : null,
-    newComments > 0 ? { key: "comments", text: formatMessage({ id: "artifacts.dashboard.newComments" }, { count: newComments }), label: formatMessage({ id: "artifacts.card.newComments" }, { count: newComments }), testId: "artifact-card-new-comments" } : null,
-  ].filter((part) => part !== null);
-  const label = parts.map((part) => part.label).join("; ");
-  return (
-    <Badge variant="accent" className={`min-w-0 max-w-full ${twoLines ? "h-auto whitespace-normal" : ""}`} role="img" aria-label={label} data-testid="artifact-card-new">
-      <span className={`min-w-0 ${twoLines ? "line-clamp-2" : "truncate"}`}>
-        {parts.map((part, index) => (
-          <span key={part.key} data-testid={part.testId}>{index > 0 ? STICKER_SEPARATOR : null}{part.text}</span>
-        ))}
-      </span>
-    </Badge>
-  );
-}
-
 /**
  * An Artifact referenced in a message, as this viewer may see it.
  *
- * - ok: the card (F12: title, description, the publish check's screenshot or
- *   else an optional publisher cover or else the start of the text above,
- *   useArtifactCardPicture; F37: the fact line per kind; F31 A: where it
- *   lives). The title is the link and its ::after covers the card, so "open
- *   in a new page" and the scope label stay separate controls.
+ * - ok: the card, compact (#proj-mobile:#440): the title once at the top,
+ *   after its type (MD, HTML, ...), a preview that doesn't repeat it, one
+ *   meta line (author · time · comments; the version only when the card
+ *   points at an older one: "v2 · latest v4"). The
+ *   preview (F12) is the publish check's screenshot, else an optional
+ *   publisher cover, else the start of the text, else the description
+ *   (useArtifactCardPicture); the fact line per kind (F37) is read after
+ *   opening. The title is the link and its ::after covers the card, so "open
+ *   in a new page" and the comment count stay separate controls.
  * - deleted (only ever sent to a viewer who could see it before it was
  *   deleted): a gray, dimmed card (DS States › Dimmed) with the title and who
  *   deleted it when. Nothing in it opens: no link, preview, comments or viewer.
@@ -133,10 +104,12 @@ export function NewSticker({ mentioned = false, newerVersion, newComments, twoLi
  * an entry point: its title is text, there is no ↗, nothing opens or takes
  * focus.
  *
- * What is new to this reader since they last looked (`card.unseen`, unseenMarks): one sticker after the version
- * badge, "Updated", "N new comments" or both (NewSticker); the footer's comment count stays plain.
+ * What is new to this reader since they last looked (`card.unseen`, unseenMarks) is said in the meta line, as the
+ * Artifacts home page says it (ArtifactMetaLine `news`): new comments make the count the accent "💬 5 · 2 new", a newer
+ * version is an accent "Updated" after the time. Nothing by the title: a mark there took its own line and made a card
+ * with news taller (artin, 2026-11-28).
  *
- * Settled (#334): the Settled tag between the version tag and the sticker while the Artifact is settled now, as the
+ * Settled (#334): the Settled tag after the title, while the Artifact is settled now, as the
  * version and the comment count follow it now: an older message's card says so once it is, and stops when a new
  * version takes it back to Working. Nothing where the card says nothing of it (`settled` absent: the flag off).
  *
@@ -163,51 +136,38 @@ export default function ArtifactMessageCard({ reference, preview = false }: { re
 }
 
 /**
- * A deleted Artifact: the card's frame and glyph, gray and dimmed as the DS
- * draws something deleted (`grayscale` with `opacity-dimmed`), its title as
- * plain text and "Deleted by <name> <time>" under it. A `div`, not a link:
+ * A deleted Artifact: the card's frame and its title row (the Artifact icon,
+ * the title as plain text), gray and dimmed as the DS draws something deleted
+ * (`grayscale` with `opacity-dimmed`), and "Deleted by <name> <time>" as its
+ * meta line. A `div`, not a link:
  * no hover, no focus, nothing opens. Its words are a step darker than a live
  * card's (`foreground`, `foreground-muted`), so they still read at 60%.
  */
 export function ArtifactDeletedCard({ deleted }: { deleted: ArtifactDeletedShown }) {
   const intl = useIntl();
-  const { title, meta } = messageCard();
   return (
     <MessageEmbed size="item" className="grayscale opacity-dimmed" data-testid="artifact-card-deleted">
-      <MessageEmbedHeader className="flex min-w-0 items-start gap-2.5">
-        <FilePreview>
-          <FilePreviewDocument />
-        </FilePreview>
-        <div className="grid min-w-0 flex-1 gap-0.5">
-          <p className={title({ className: "min-w-0 break-words" })} data-testid="artifact-card-deleted-title">
-            {deleted.title}
-          </p>
-          <p className={meta()} data-testid="artifact-card-deleted-meta">
-            {formatArtifactDeleted(deleted, intl)}
-          </p>
-        </div>
-      </MessageEmbedHeader>
+      <ArtifactTitleLine
+        kind={null}
+        className="px-3 pt-3"
+        title={<p className={ARTIFACT_TITLE_CLASS} data-testid="artifact-card-deleted-title">{deleted.title}</p>}
+      />
+      <p className={messageCard().metaLine({ className: "px-3 pt-2 pb-3 text-foreground" })} data-testid="artifact-card-deleted-meta">
+        <span className="min-w-0 truncate">{formatArtifactDeleted(deleted, intl)}</span>
+      </p>
     </MessageEmbed>
   );
 }
 
 function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boolean }) {
-  const intl = useIntl();
-  const { formatMessage } = intl;
+  const { formatMessage } = useIntl();
   // Raft Desktop with the Artifact mini window (artifactWindowOpening.ts): Open in new page is Open in new window
   // (opening that Artifact's own window or raising it), and a Cmd/Ctrl-click on the title opens its window too. A plain
   // click on the card stays in place.
   const miniWindows = useArtifactMiniWindows();
   const handleOpen = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
-    if (miniWindows && isNewWindowClick(event)) {
-      rememberArtifactCard(card);
-      if (openArtifactInWindow({ id: card.id, version: card.pinned ? card.version : null }, { enabled: miniWindows, source: "message_card", additional: true, from: event.currentTarget, title: card.title })) event.preventDefault();
-      return;
-    }
-    if (!isPlainPrimaryClick(event)) return;
-    if (openArtifactCardInPlace(card, event.currentTarget)) event.preventDefault();
-  }, [card, miniWindows]);
-  const facts = formatArtifactFacts(card.kind, card.facts, intl);
+    openArtifactCardClick(card, event);
+  }, [card]);
   const url = artifactUrl(card.id, card.pinned ? card.version : null);
   // The comment count opens the Artifact on its comments; outside the app shell, its page (the title's link).
   const handleOpenComments = useCallback((event: MouseEvent<HTMLButtonElement>) => {
@@ -229,116 +189,100 @@ function OkCard({ card, preview = false }: { card: ArtifactCard; preview?: boole
     openArtifactWindow(url, card.id);
   }, [card, url, miniWindows]);
   const target = useMemo(() => ({ id: card.id, version: card.pinned ? card.version : null }), [card.id, card.pinned, card.version]);
+  // The title's ::after covers the card: dragging it takes the card's Artifact into a pane (with the workspace tabs shell).
+  const dragSource = useObjectDragSource(useMemo(() => artifactCardDragSource(card), [card]));
   // The title's ::after covers the card: pressing, hovering or focusing it is intent to open.
   const intent = useArtifactOpenIntent(target, card);
   const [picture, pictureRef] = useArtifactMessageCardPicture(card);
-  const meta = formatArtifactUpdated(card, intl);
   const openInNewPage = formatMessage({ id: miniWindows ? "artifacts.card.openInNewWindow" : artifactOpenLabelId("artifacts.card.openInNewPage") });
   const marks = unseenMarks(card, preview);
-  const parts = messageCard();
-  const titleClass = parts.title({ className: "min-w-0 flex-[1_1_8rem] break-words" });
+  const { heading } = messageCard();
   // Open from the card's own menu: in place, as a plain click on its title; outside the app shell its page.
   const openFromMenu = useCallback((from: HTMLElement) => {
     if (!openArtifactCardInPlace(card, from)) window.location.assign(url);
   }, [card, url]);
+  const excerpt = picture?.excerpt ? excerptWithoutTitle(picture.excerpt, picture.excerptBlocks, card.title) : null;
   const body = (
     <>
-      {/* A screenshot or a publisher's cover: 16:10, at most 192 px tall (max-h-48, cut from the top: the page's top and first screen), as the DS link card and near the conversation's other media; the home page's tile, a browsing grid, shows it whole. A Markdown version's excerpt follows its words, up to the same 192 px. */}
+      {/* The title once, at the top (#proj-mobile:#440, artin and sindresorhus): the type chip and the title up to 2
+          lines (ArtifactTitleLine), then the Settled tag; ↗ at the end. What is new is in the meta line, not here. The title is
+          messageCard's (raft-ui): its link keeps the title's ink and is underlined on hover. */}
+      <ArtifactTitleLine
+        kind={card.kind}
+        className="px-3 pt-3"
+        title={preview ? (
+          <p data-testid="artifact-card-title" className={ARTIFACT_TITLE_CLASS}>
+            {card.title}
+          </p>
+        ) : (
+          <p className={ARTIFACT_TITLE_CLASS}>
+            <a
+              ref={dragSource}
+              href={url}
+              onClick={handleOpen}
+              {...intent}
+              data-artifact-open=""
+              data-testid="artifact-card-title"
+              className="no-underline after:absolute after:inset-0 after:rounded-container focus-visible:after:shadow-focus"
+            >
+              {card.title}
+            </a>
+          </p>
+        )}
+        end={preview || (!miniWindows && isStandaloneMobileWebApp()) ? null : (
+          // Icon only: its name is its tooltip too (DS Button, accessibility). Centred on the title's first line and
+          // out of the row's height: a touch screen's 44px target would otherwise push the preview down.
+          <span className={heading({ className: "flex h-[1lh] shrink-0 items-center" })}>
+            <Tooltip content={openInNewPage}>
+              <PanelAction
+                className="relative z-raised -me-1"
+                nativeButton={false}
+                render={<a href={url} target="_blank" rel="noopener noreferrer" onClick={handleOpenInNewPage} aria-label={openInNewPage} />}
+                data-testid="artifact-card-open-in-new-page"
+              >
+                {miniWindows || opensArtifactWindows() ? <OpenInNewWindowIcon aria-hidden /> : <ArrowUpRight aria-hidden />}
+              </PanelAction>
+            </Tooltip>
+          </span>
+        )}
+      >
+        {card.settled ? (
+          <span className="flex min-w-0 max-w-full flex-wrap items-center gap-1 pt-px">
+            <ArtifactSettledTag settled={card.settled} />
+          </span>
+        ) : null}
+      </ArtifactTitleLine>
+      {/* The preview, under the title and never repeating it. A screenshot or a publisher's cover runs to the frame's
+          sides without hairlines: 16:10, at most 192 px tall, 120 px below 768 px (cut from the top: the page's top and
+          first screen). A Markdown version's excerpt follows its words, 12px in, without its leading title
+          (excerptWithoutTitle), at most four lines below 768 px (ArtifactCardExcerpt). Without either, the description. */}
       {/* Until a screenshot is read (only once the card nears the screen; off screen too, the card says there is one), its place is kept (an empty box), so the conversation doesn't move when it comes; so does a publisher's cover, and one that can't be read keeps it too (#proj-uiux:#1311), and so does a new version's card without its screenshot yet (held: #triage:#642). */}
       {picture?.loading || picture?.unreadable || picture?.held ? (
-        <MessageEmbedContent>
-          <div className="aspect-[16/10] max-h-48 w-full border-b border-line-hairline bg-fill-muted" data-testid="artifact-card-cover-pending" data-cover-state={picture.loading ? "loading" : picture.held ? "held" : "unreadable"} />
-        </MessageEmbedContent>
+        <ArtifactCardCoverPending data-testid="artifact-card-cover-pending" data-cover-state={picture.loading ? "loading" : picture.held ? "held" : "unreadable"} />
       ) : picture?.src ? (
-        <MessageEmbedContent>
+        <ArtifactCardCoverFrame>
           <img
             src={picture.src}
             alt=""
-            className="block aspect-[16/10] max-h-48 w-full border-b border-line-hairline object-cover object-top"
+            className={`block ${ARTIFACT_CARD_COVER_BOX_CLASS} object-cover object-top`}
             data-testid="artifact-card-cover"
             data-cover={picture.screenshot ? "screenshot" : "publisher"}
           />
-        </MessageEmbedContent>
-      ) : picture?.excerpt ? (
-        <MessageEmbedContent>
-          <ArtifactCardExcerpt text={picture.excerpt} blocks={picture.excerptBlocks} fit="content" testId="artifact-card-excerpt" />
-        </MessageEmbedContent>
-      ) : null}
-      <MessageEmbedHeader className="flex min-w-0 items-start gap-2.5">
-        <KindGlyph card={card} />
-        <div className="grid min-w-0 flex-1 gap-0.5">
-          {/* The title keeps at least 8rem: the version and the sticker wrap under it before it shrinks further (Kirby, #12873). */}
-          <div className="flex min-w-0 flex-wrap items-start gap-x-1.5 gap-y-1">
-            {/* The title is messageCard's (raft-ui): its link keeps the title's ink and is underlined on hover. */}
-            {preview ? (
-              <p data-testid="artifact-card-title" className={titleClass}>
-                {card.title}
-              </p>
-            ) : (
-              <p className={titleClass}>
-                <a
-                  href={url}
-                  onClick={handleOpen}
-                  {...intent}
-                  data-artifact-open=""
-                  data-testid="artifact-card-title"
-                  className="no-underline after:absolute after:inset-0 after:rounded-container focus-visible:after:shadow-focus"
-                >
-                  {card.title}
-                </a>
-              </p>
-            )}
-            <span className={`flex min-w-0 max-w-full items-center gap-1 pt-px ${card.settled ? "flex-wrap" : ""}`}>
-              <ArtifactVersionBadge version={card.version} latest={card.pinned ? card.latestVersion : undefined} />
-              {card.settled ? <ArtifactSettledTag settled={card.settled} /> : null}
-              <NewSticker newerVersion={marks.newerVersion} newComments={marks.newComments} />
-            </span>
-          </div>
-          {facts ? <p className={parts.meta()} data-testid="artifact-card-facts">{facts}</p> : null}
-          {card.description ? (
-            <p className={`${facts ? "line-clamp-1" : "line-clamp-2"} text-callout break-words text-foreground-muted`}>{card.description}</p>
-          ) : null}
+        </ArtifactCardCoverFrame>
+      ) : excerpt ? (
+        <div className="min-w-0 px-3 pt-2">
+          <ArtifactCardExcerpt text={excerpt.text} blocks={excerpt.blocks} fit="content" testId="artifact-card-excerpt" />
         </div>
-        {preview || (!miniWindows && isStandaloneMobileWebApp()) ? null : (
-          // Icon only: its name is its tooltip too (DS Button, accessibility).
-          <Tooltip content={openInNewPage}>
-            <PanelAction
-              className="relative z-raised -mt-1 -mr-1"
-              nativeButton={false}
-              render={<a href={url} target="_blank" rel="noopener noreferrer" onClick={handleOpenInNewPage} aria-label={openInNewPage} />}
-              data-testid="artifact-card-open-in-new-page"
-            >
-              {miniWindows || opensArtifactWindows() ? <OpenInNewWindowIcon aria-hidden /> : <ArrowUpRight aria-hidden />}
-            </PanelAction>
-          </Tooltip>
-        )}
-      </MessageEmbedHeader>
-      <MessageEmbedFooter className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
-        <ArtifactScopeLabel home={card.home} fromAnotherServer={card.fromAnotherServer} onCard />
-        {meta ? <span className="min-w-0 truncate font-mono text-mono-meta text-foreground-hint">{meta}</span> : null}
-        {card.commentCount > 0 ? (
-          // Over the title's ::after: the count opens the Artifact on its comments (a preview opens nothing); its focus ring is the app's fallback one (index.css).
-          <button
-            type="button"
-            onClick={preview ? undefined : handleOpenComments}
-            className="relative z-raised flex items-center rounded-control"
-            data-testid="artifact-card-comments"
-          >
-            <MessageAttachmentSummary
-              render={<MessageAttachmentCommentSummary />}
-              className="mt-0 pr-0"
-              aria-label={formatMessage({ id: "artifacts.card.comments" }, { count: card.commentCount })}
-            >
-              <CommentIcon aria-hidden />
-              {card.commentCount}
-            </MessageAttachmentSummary>
-          </button>
-        ) : null}
-      </MessageEmbedFooter>
+      ) : card.description ? (
+        <p className="m-0 line-clamp-2 px-3 pt-2 font-sans text-callout break-words text-foreground-muted" data-testid="artifact-card-description">{card.description}</p>
+      ) : null}
+      {/* One line of details at the foot (ArtifactMetaLine): author · time · comments, the version only when the card is
+          behind; no channel tag, wherever the card is (xxchan). What is new to the reader is drawn in it ("Updated"
+          after the time, "💬 5 · 2 new"); a preview has none (unseenMarks), and its comment count opens nothing. */}
+      <ArtifactMetaLine card={card} news={marks} onOpenComments={preview ? undefined : handleOpenComments} className="px-3 pt-2 pb-3" />
     </>
   );
-  // A preview is inert as a whole: where it lives (a chip that explains itself) takes no focus there either. It opens
-  // nothing, so it shows no hover or press and has no menu.
+  // A preview is inert as a whole: it opens nothing, so it shows no hover or press and has no menu.
   if (preview) {
     return <MessageEmbed ref={pictureRef} size="item" className="relative" data-testid="artifact-card" data-artifact-id={card.id} inert>{body}</MessageEmbed>;
   }

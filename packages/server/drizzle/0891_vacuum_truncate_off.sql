@@ -1,0 +1,35 @@
+-- Stop autovacuum from truncating the end of read_mutations and
+-- computer_outage_occurrences.
+--
+-- Why: when VACUUM finds empty pages at the end of a table it takes an
+-- ACCESS EXCLUSIVE lock to cut them off, which blocks every reader of the
+-- table, plain SELECTs included. On 2026-12-05 at 17:18:28Z, as autovacuum of
+-- read_mutations (50 GB, ~27M rows) was finishing (its analyze ended
+-- 17:18:28Z, its vacuum 17:19:59Z), all 24 read-mutation poll connections
+-- (claimNextFairReadMutation, 2 per ECS task) stalled in the same second on
+-- their read of read_mutations and were released only by the 15 s statement
+-- timeout. No other statement was affected (#o11y-alerts:2acd2ca7).
+--
+-- Both tables delete old rows (read-mutation tombstone cleanup; the 30-day
+-- prune of closed outage occurrences) while new rows reuse the freed space,
+-- so their tails empty out and each autovacuum may try to truncate. The
+-- outage table now vacuums at 2% (0890), i.e. every few hours.
+--
+-- read_mutations also has a TOAST table (693 MB on 2026-12-05) holding its
+-- jsonb and long text values, and VACUUM truncates it separately under its own
+-- ACCESS EXCLUSIVE lock; readers that fetch those columns (the claim's
+-- select of the whole row) would wait on it the same way, so it gets
+-- toast.vacuum_truncate too. The outage table's TOAST table is empty.
+--
+-- Cost: space at the end of these tables is no longer returned to storage;
+-- it stays in the table and is reused by later inserts. VACUUM FULL or a
+-- manual VACUUM (TRUNCATE) still returns it when wanted.
+--
+-- Storage parameters only: this does not run VACUUM or touch data. ALTER
+-- TABLE ... SET takes SHARE UPDATE EXCLUSIVE (conflicts only with VACUUM,
+-- ANALYZE and DDL, not with reads or writes); it waits at most 2 s, and a
+-- timeout fails the migration, which is safe to re-run. Other reloptions
+-- (0890's autovacuum thresholds) are kept.
+SET LOCAL lock_timeout = '2s';--> statement-breakpoint
+ALTER TABLE "read_mutations" SET (vacuum_truncate = false, toast.vacuum_truncate = false);--> statement-breakpoint
+ALTER TABLE "computer_outage_occurrences" SET (vacuum_truncate = false);

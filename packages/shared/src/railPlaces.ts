@@ -4,8 +4,8 @@ import type { RailTabId } from "./railTabOrder";
 /**
  * A person's places on one server (task #415): the rail / tab bar list of
  * places they return to, which they pick and order themselves. Chat,
- * Activity, Tasks, Artifacts, Members, Computers, the Apps page, the
- * assistant and any installed App stand as equals in it (raft-design
+ * Activity, Tasks, Artifacts, Members, Computers, the Apps page and any
+ * installed App stand as equals in it (raft-design
  * navigation.md).
  *
  * Chat and Activity (RAIL_KEPT_PLACE_IDS) are on every list: first unless the
@@ -21,9 +21,21 @@ import type { RailTabId } from "./railTabOrder";
  *
  * A phone or tablet has a list of its own (`mobilePlaces`,
  * `mobilePlacesVersion`; `server_members.mobile_rail_places`): the
- * RAIL_MOBILE_PLACE_IDS built-ins (Search among them, no assistant) and
+ * RAIL_MOBILE_PLACE_IDS built-ins (Search among them) and
  * Apps, read always complete. Its keys parse with
  * canonicalRailMobilePlaceKey; the desktop list's never hold Search.
+ * `mobileBarCount` (stored with that list in `server_members.mobile_rail_places`)
+ * says how many of them, from the first, the person put in the phone's
+ * bottom bar: their choice, a whole number from RAIL_MOBILE_BAR_MIN to
+ * RAIL_PLACES_MAX (a sanity bound, not a display size), or null: never saved
+ * (read as RAIL_MOBILE_BAR_DEFAULT). It is written with that list, under its
+ * version. The server holds only the choice and encodes no device's bar size:
+ * each client clamps it to its own bar when it draws it (Android's App shows
+ * up to 5, an iPhone 4; Kirby, design v12 §7, #proj-mobile:#463), and never
+ * writes it back because of a read, so a 5 saved on Android stays 5 while an
+ * iPhone shows 4 of it. A client tells a change or reset from elsewhere by
+ * `mobilePlacesVersion`, never by comparing the count's presence or value. A
+ * tablet's rail doesn't read it.
  */
 export const RAIL_FIXED_TAB_IDS = ["search"] as const satisfies readonly RailTabId[];
 
@@ -33,21 +45,21 @@ export const RAIL_KEPT_PLACE_IDS = ["chat", "activity"] as const satisfies reado
 export type RailKeptPlaceId = (typeof RAIL_KEPT_PLACE_IDS)[number];
 
 /** The built-in places, in their default order: the rail tabs that are not fixed, Chat and Activity first. */
-export const RAIL_BUILT_IN_PLACE_IDS = [...RAIL_KEPT_PLACE_IDS, "tasks", "artifacts", "members", "computers", "apps", "assistant"] as const satisfies readonly RailTabId[];
+export const RAIL_BUILT_IN_PLACE_IDS = [...RAIL_KEPT_PLACE_IDS, "tasks", "artifacts", "members", "computers", "apps"] as const satisfies readonly RailTabId[];
 
 export type RailBuiltInPlaceId = (typeof RAIL_BUILT_IN_PLACE_IDS)[number];
 
 /**
  * Places that were, kept so an older bundle that sends its whole list back
  * still saves: a write drops them rather than refusing it. `code`: Raft Code,
- * listed by 1.40.0 servers, removed 2026-11-26.
+ * listed by 1.40.0 servers, removed 2026-11-26. `assistant`: the personal
+ * assistant (RFC 075), removed (#proj-assistant:#41).
  */
-export const RETIRED_RAIL_PLACE_IDS: ReadonlySet<string> = new Set(["code"]);
+export const RETIRED_RAIL_PLACE_IDS: ReadonlySet<string> = new Set(["code", "assistant"]);
 
 /**
  * The built-in places of the phone-and-tablet list, in its default order
- * (Home is `chat`). Search is a place here, moved like the others; the
- * assistant is not on this list.
+ * (Home is `chat`). Search is a place here, moved like the others.
  */
 export const RAIL_MOBILE_PLACE_IDS = ["chat", "activity", "tasks", "search", "artifacts", "members", "computers", "apps"] as const satisfies readonly RailTabId[];
 
@@ -61,7 +73,13 @@ export type RailPlaceKey = RailBuiltInPlaceId | RailAppPlaceKey;
 /** A key of the phone-and-tablet list. */
 export type RailMobilePlaceKey = RailMobilePlaceId | RailAppPlaceKey;
 
-/** Most keys one list may hold. */
+/** What a never-saved `mobileBarCount` (null) reads as. A default, not a limit: each client caps the bar it draws itself. */
+export const RAIL_MOBILE_BAR_DEFAULT = 4;
+
+/** Fewest places in the phone's bottom bar: it always keeps one. */
+export const RAIL_MOBILE_BAR_MIN = 1;
+
+/** Most keys one list may hold; also the sanity bound on `mobileBarCount`. */
 export const RAIL_PLACES_MAX = 50;
 
 const BUILT_IN_SET: ReadonlySet<string> = new Set(RAIL_BUILT_IN_PLACE_IDS);
@@ -97,7 +115,7 @@ export function canonicalRailPlaceKey(value: unknown): RailPlaceKey | null {
   return clientId ? `${RAIL_APP_PLACE_PREFIX}${clientId}` : null;
 }
 
-/** A known key of the phone-and-tablet list in its canonical form (search included; assistant not), or null. */
+/** A known key of the phone-and-tablet list in its canonical form (search included), or null. */
 export function canonicalRailMobilePlaceKey(value: unknown): RailMobilePlaceKey | null {
   if (typeof value !== "string") return null;
   if (isRailMobilePlaceId(value)) return value;
@@ -137,6 +155,13 @@ export interface RailPlaceApp {
   name: string;
   /** The App's logo, or null when it has none. */
   iconUrl: string | null;
+  /**
+   * The App's monochrome icon (#proj-apps:#152), or null when it has none: a
+   * 96x96 WebP, white plus the shape's alpha (8px clear a side), for a client
+   * to tint with the theme's colour. Absent from older servers: read a missing
+   * one as null.
+   */
+  monochromeIconUrl: string | null;
   /** Where the place opens: the App's homepage (https, or http on loopback). */
   homepageUrl: string;
 }

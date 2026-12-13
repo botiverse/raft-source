@@ -112,12 +112,13 @@ export interface DismissableInstance {
  * The layer's entry for an instance, read live (`latest.current`: the latest render's, read only
  * when the layer asks), its policy from the registry alone: what useDismissable puts on the layer.
  */
-export function surfaceEntry(latest: { readonly current: DismissableInstance }): Dismissable {
+export function surfaceEntry(latest: { readonly current: DismissableInstance }, scope?: symbol): Dismissable {
   const read = () => latest.current;
   const policy = () => dismissPolicy(read().surface);
   return {
     element: () => read().element(),
     close: (by, event) => read().close(by, event),
+    ...(scope !== undefined ? { scope } : {}),
     get card() { return policy().card; },
     get mark() { return policy().mark ? read().mark ?? null : null; },
     get presses() { return policy().presses; },

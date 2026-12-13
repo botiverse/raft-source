@@ -90,6 +90,25 @@ test("an explicit logout beats the dev auto-login, and signing in again retires 
   };
   markSlockdevManualLogout(broken);
   assert.equal(hasSlockdevManualLogout(broken), false);
+  clearSlockdevManualLogout(broken);
+
+  // Even accessing the globalThis.sessionStorage getter itself can throw SecurityError
+  // (e.g. Chrome "Block all cookies" / restricted WebViews); default-arg evaluation must not throw.
+  const originalSession = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("denied", "SecurityError");
+    },
+  });
+  try {
+    assert.equal(hasSlockdevManualLogout(), false);
+    markSlockdevManualLogout();
+    clearSlockdevManualLogout();
+  } finally {
+    if (originalSession) Object.defineProperty(globalThis, "sessionStorage", originalSession);
+    else delete (globalThis as { sessionStorage?: unknown }).sessionStorage;
+  }
 });
 
 test("initialAuthView opens Create Account on /signup and Sign In everywhere else", () => {

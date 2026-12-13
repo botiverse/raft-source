@@ -8,7 +8,8 @@ RUN corepack enable \
   && corepack prepare pnpm@${RUNTIME_PNPM_VERSION} --activate \
   && test "$(pnpm --version)" = "$RUNTIME_PNPM_VERSION"
 
-# Sharp rasterizes download-only SVG attachments through libvips/librsvg.
+# SVG attachments are rasterized through librsvg (the native decoder below,
+# and sharp for App logos).
 # The slim Node image contains neither fontconfig nor fonts, so otherwise even
 # ordinary Mermaid `font-family="sans-serif"` labels become tofu/blank pixels
 # while shapes still render. Keep small Latin and CJK baseline fonts and fail
@@ -81,6 +82,24 @@ RUN mkdir -p /out-app/packages /out-dependencies/packages \
   && find /out-app /out-dependencies -exec touch --no-dereference --date=@0 {} +
 
 FROM base AS runtime
+# Attachment thumbnails are made by a native libvips process per image, never
+# decoded in the server process (#raft-architecture:#72,
+# src/services/attachmentImageDecode/nativeThumbnail.ts): vipsheader and
+# vips from libvips-tools (bookworm's libheif decodes HEVC
+# HEIC through libde265, no plugin package), run under choom, prlimit and
+# setpriv (util-linux, in the base) and GNU time for their peak RSS.
+# check-server-image.sh decodes a HEIC with them, so an upgrade that cannot
+# fails the image check.
+#
+# These libraries parse untrusted bytes, and their security updates reach
+# production only when this layer is rebuilt: nothing updates a running image,
+# and a cached layer keeps the revisions it was built with. The image check
+# lists the oldest revisions allowed and fails on an older one; raise them
+# there after a Debian security advisory for libde265, libheif, vips or librsvg.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends libvips-tools time \
+  && for tool in vipsheader vips choom prlimit setpriv time; do command -v "$tool" || exit 1; done \
+  && rm -rf /var/lib/apt/lists/*
 # Corepack supplies the migration CLI independently of npm. Remove the unused
 # npm/npx distribution (including its bundled undici) from the final image.
 RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx

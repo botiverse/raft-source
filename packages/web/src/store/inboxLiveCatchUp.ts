@@ -13,7 +13,7 @@ import { isInboxCounted } from "./inboxCountedIds";
 import { liveActivityUnread } from "./inboxInPlaceUnread";
 import type { InboxLiveUnread } from "./inboxInPlaceUnread";
 import { inboxItemChannelId } from "./inboxItem";
-import { requestRowReread, rowPositionOn } from "./inboxRowPosition";
+import { requestRowReread } from "./inboxRowPosition";
 import { useInboxStore } from "./inboxStore";
 import { useMessageStore } from "./messageStore";
 import type { Message } from "./messageStore";
@@ -49,22 +49,11 @@ export function isThreadReplyGap(threadChannelId: string, replyCount: number): b
 }
 
 /**
- * `message:new` for a message the store already had (my own send, a
- * catch-up): its rows took it (`taken`, inboxStore receive*) by the per-row
- * position rule (#244 step 2, inbox_row_position_v1), so no list re-read.
- * Flag off: never (it re-reads, as before).
- */
-export function echoTakenByPosition(taken: boolean): boolean {
-  return taken && rowPositionOn();
-}
-
-/**
- * A thread:updated reply gap (isThreadReplyGap) on a listed thread row, flag
- * on: that row is re-read (`row_reply_gap`), not the list. False: re-read the
+ * A thread:updated reply gap (isThreadReplyGap) on a listed thread row:
+ * that row is re-read (`row_reply_gap`), not the list. False: re-read the
  * list (`reply_gap`), as before.
  */
 export function rereadThreadRowOnGap(threadChannelId: string): boolean {
-  if (!rowPositionOn()) return false;
   const row = useInboxStore.getState().items.find((item) => item.kind === "thread" && item.threadChannelId === threadChannelId);
   if (row?.kind !== "thread" || row.parentChannelType === "joint") return false;
   requestRowReread(threadChannelId, "row_reply_gap");

@@ -150,6 +150,8 @@ export const messageReadCommand = defineCommand(
       "  --after 0 --limit 100      a long thread from its start; continue with the command after \"Newer:\"\n" +
       "  --around <id|seq>          the messages around one; never moves your read position\n" +
       "  raft message resolve <id>  one message by id, in any conversation\n" +
+      "\nDon't poll a target with --after on a timer to see whether something new arrived: such reads are\n" +
+      "rate-limited (RATE_LIMITED). New messages reach you through your inbox: raft inbox check.\n" +
       "\nWhat this prints counts as seen by you, so a later send is not held for it.\n" +
       "Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.\n",
   },

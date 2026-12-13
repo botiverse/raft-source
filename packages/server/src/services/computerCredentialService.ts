@@ -16,7 +16,8 @@
 // This module returns the raw key exactly once at attach time; subsequent
 // reads return the row WITHOUT it.
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { assertComputerName } from "./computerName";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import argon2 from "argon2";
 import { timedArgon2Verify, type Argon2VerifyStats } from "./argon2VerifyStats";
 import { DeviceSessionRevokedError, lockLiveSessionFamily } from "./sessionService";
@@ -40,6 +41,17 @@ export function isComputerApiKey(token: string): boolean {
 
 export function extractComputerApiKeyPrefix(apiKey: string): string {
   return apiKey.slice(0, COMPUTER_API_KEY_PREFIX_LENGTH);
+}
+
+/**
+ * Names which `sk_computer_*` key a live connection authenticated with, so a
+ * rotation can close the old key's socket and keep the new key's
+ * (dropMachineConnectionEverywhere `computer_key_rotated`). A digest of a
+ * 32-byte random key: it identifies the key and proves nothing; it never
+ * leaves the server's own memory and its replica broadcast.
+ */
+export function computerApiKeyFingerprint(apiKey: string): string {
+  return createHash("sha256").update(apiKey).digest("hex").slice(0, 32);
 }
 
 /**
@@ -553,6 +565,8 @@ export async function attachComputer(input: {
         );
 
       if (existing) return { ok: false, error: "computer_name_collision" };
+      // The name rule (computerName.ts): the attach route cleaned it; checked here too, where `computers.name` is written.
+      assertComputerName(input.name);
 
       const [row] = await tx
         .insert(computers)

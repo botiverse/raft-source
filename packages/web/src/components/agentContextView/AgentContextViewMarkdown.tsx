@@ -1,9 +1,11 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import type { Components } from "react-markdown";
 import { CodeBlock, CodeBlockBody, CodeBlockPre, InlineCode, MarkdownLink, MessageItemSearchMatch, TextLinkExternalIcon } from "@botiverse/raft-ui";
 
+import { useOpensInRaft } from "../../features/webPreview/useOpensInRaft";
+import { webLinkProps } from "../../features/webPreview/webLinkRouting";
 import MarkdownContent from "../markdown/MarkdownContent";
 import { AGENT_CONTEXT_VIEW_MATCH_PROPERTY, AGENT_CONTEXT_VIEW_REHYPE_PLUGINS, agentContextViewRemarkPlugins } from "./agentContextViewMarkdownSubset";
 import type { AgentContextViewMarkdownSearch } from "./agentContextViewMarkdownSubset";
@@ -18,20 +20,25 @@ function hostOf(href: string | undefined): string | null {
 }
 
 /**
- * A link leaves Raft in a new tab (↗), its site after it, unless the text is
- * itself a URL on exactly that host (a bare link): text that only mentions a
- * host (`paypal.com?evil.example`) never hides where the link goes.
+ * A link an agent was given or wrote: content, decided like a message's
+ * (`webLinkProps`, the one link decision, #proj-workspace:#506). It leaves
+ * Raft in a new tab (↗) unless it opens in Raft (useOpensInRaft), its site
+ * after it either way, unless the text is itself a URL on exactly that host
+ * (a bare link): text that only mentions a host (`paypal.com?evil.example`)
+ * never hides where the link goes.
  */
 function ContextLink({ href, children }: { href?: string; children?: ReactNode }) {
   const { formatMessage } = useIntl();
+  const ref = useRef<HTMLAnchorElement>(null);
+  const inRaft = useOpensInRaft(href, ref);
   const host = hostOf(href);
   const text = typeof children === "string" ? children : null;
   const showsWhere = text !== null && host !== null && hostOf(text) === host;
   return (
     <>
-      <MarkdownLink href={href} target="_blank" rel="noopener noreferrer">
+      <MarkdownLink ref={ref} href={href} target="_blank" rel="noopener noreferrer" {...webLinkProps}>
         {children}
-        <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />
+        {inRaft ? null : <TextLinkExternalIcon label={formatMessage({ id: "common.opensInNewTab" })} />}
       </MarkdownLink>
       {host && !showsWhere ? <span className="ms-1 text-foreground-hint" data-testid="agent-context-view-link-host">{host}</span> : null}
     </>

@@ -61,6 +61,7 @@ import {
   COMPUTER_CONNECT_STAGES,
   COMPUTER_CONNECT_VIA,
   CONFIRM_DIALOGS,
+  DEVICE_LOGIN_PAGE_ENTRIES,
   CONVERSATION_HEADER_ACTIONS,
   CONVERSATION_HEADER_CONVERSATIONS,
   CONVERSATION_HEADER_SURFACES,
@@ -74,6 +75,7 @@ import {
   DESKTOP_COMPUTER_MIGRATION_STEPS,
   DESKTOP_DOWNLOAD_FROM_APP,
   DESKTOP_DOWNLOAD_TARGETS,
+  DESKTOP_INSTALL_SOURCE_REASONS,
   DRAFT_COUNT_BUCKETS,
   DRAFT_PLACES,
   EXTERNAL_AGENT_SETUP_ACTIONS,
@@ -825,12 +827,17 @@ export const PRODUCT_EVENT_REGISTRY = {
   // outcome is read from the stores' rating counts. Not sent for accounts on an
   // internal server (they are never asked). The platform and app version are on
   // every row already. iOS and Android only: the HarmonyOS app has no rating prompt.
+  // Mobile 1.33 on: `agent_reply_received` (a live agent reply arrived in the open
+  // conversation while the person was not typing) and `distribution`, the store
+  // that served the install (app_store / google_play); TestFlight, debug and
+  // sideloaded installs are never asked, so they send nothing.
   app_rating_prompt_requested: {
-    question: "How many people does the app ask for a store rating, and after which moment (a finished task's result, an approved card)?",
-    requestedBy: "Ginny/huxijin via Lagoon (2026-11-12, #proj-mobile:66f15a50)",
+    question: "How many people does the app ask for a store rating, and after which moment (a finished task's result, an approved card, an agent's reply)?",
+    requestedBy: "Ginny/huxijin via Lagoon (2026-11-12, #proj-mobile:66f15a50; 1.33 additions #proj-seo:#1)",
     sources: ["ios", "android"],
     properties: {
-      trigger: { type: "enum", values: ["task_result_viewed", "action_card_approved"], required: true },
+      trigger: { type: "enum", values: ["task_result_viewed", "action_card_approved", "agent_reply_received"], required: true },
+      distribution: { type: "enum", values: ["app_store", "google_play"] },
     },
   },
   // Where an Android install came from (Google Play Install Referrer), mobile 1.25
@@ -846,14 +853,16 @@ export const PRODUCT_EVENT_REGISTRY = {
   // (gclid), an install or click time, or a device identifier. iOS has no
   // equivalent the app can read.
   // Raft Desktop too (Nova, 2026-11-22, #proj-analytics:#52): `raft_download` when
-  // Windows kept the installer's own download link and it is Raft's, else
-  // `unknown` (always on macOS and Linux, which keep none: sent so that installs
-  // can be counted by `os`, which Desktop always sends and Android never does:
-  // optional because an existing event's contract is not tightened).
+  // the installer that put the app there is Raft's download (a Mac dmg or a
+  // Windows installer, read from its file name), else `unknown` (always on Linux,
+  // which reads nothing: sent so that installs can be counted by `os`, which
+  // Desktop always sends and Android never does: optional because an existing
+  // event's contract is not tightened).
   // `referrer_domain`: the site before Raft's, as in account_created.
-  // `reason` (macOS, Nova 2026-11-23): why a Mac install has no values, read from
-  // the dmg's file name (`dmg_not_mounted`, `name_no_token`, `token_unknown`,
-  // `lookup_unanswered`).
+  // `reason` (macOS, Nova 2026-11-23; Windows, #proj-analytics:#65 2026-12-03):
+  // why a Desktop install has no values (DESKTOP_INSTALL_SOURCE_REASONS:
+  // `dmg_not_mounted` macOS, `installer_path_unreadable` Windows, then
+  // `name_no_token`, `token_unknown`, `lookup_unanswered` on either).
   app_install_source_read: {
     question: "Where do Android installs come from: which site or campaign sent people to Google Play, and how many install outside it? For how many Raft Desktop installs on Windows can the download link be read back?",
     requestedBy: "cindyz via Nova and Lagoon (2026-11-13, user source work, #proj-mobile:16766892)",
@@ -862,7 +871,7 @@ export const PRODUCT_EVENT_REGISTRY = {
       store: { type: "enum", values: ["google_play", "direct", "raft_download", "unknown"], required: true },
       fresh_install: { type: "boolean", required: true },
       os: { type: "enum", values: ["windows", "macos", "linux"] },
-      reason: { type: "enum", values: ["dmg_not_mounted", "name_no_token", "token_unknown", "lookup_unanswered"] },
+      reason: { type: "enum", values: DESKTOP_INSTALL_SOURCE_REASONS },
       utm_source: CAMPAIGN_TOKEN,
       utm_medium: CAMPAIGN_TOKEN,
       utm_campaign: { type: "campaign_path" },
@@ -1837,6 +1846,12 @@ export const PRODUCT_EVENT_REGISTRY = {
   // stage (COMPUTER_CONNECT_ELAPSED_BUCKETS); absent on `requested`.
   // An approval that was never used, or a request never approved, writes no
   // row: read it as the stage that did not follow.
+  // Nova (2026-12-08, #raft-botiverse-user-analytics:#38): `request_viewed`,
+  // describe showed the pending request to a signed-in person (the confirm
+  // screen), once per grant; it carries that person, no server (none picked
+  // yet). With device_login_page_viewed it splits requested →
+  // sign_in_completed into: never reached the page, reached it but never got
+  // to the request (wrong or no code), saw it and did not confirm.
   computer_connect_progress: {
     question: "Between copying the connect command and a computer attaching, where do people stop: does the Computer ever ask, does the person approve it, does it then attach; on the CLI or in Raft Desktop, and how long does each step take?",
     requestedBy: "Nova (2026-11-28, #raft-botiverse-user-analytics:#38, after the connect-step drop-off report #35)",
@@ -1845,6 +1860,24 @@ export const PRODUCT_EVENT_REGISTRY = {
       stage: { type: "enum", values: COMPUTER_CONNECT_STAGES, required: true },
       via: { type: "enum", values: COMPUTER_CONNECT_VIA, required: true },
       since_requested: { type: "enum", values: COMPUTER_CONNECT_ELAPSED_BUCKETS },
+    },
+  },
+  // Nova (2026-12-08, #raft-botiverse-user-analytics:#38): the device login
+  // page (/login/device) opened, once per mount, so a computer_connect_progress
+  // `requested` that never gets to `request_viewed` can be told apart: the
+  // page was never opened, or it was and no request was shown. The page shows
+  // only signed in, and a signed-out tab has no server to send to, so every
+  // row is a signed-in person; `signed_in`: they were already signed in when
+  // the tab opened the page (false: it opened signed out and they signed in
+  // first). `entry`: `code` (type the code) or `loopback` (`?request=`).
+  // Never the code, the request id or anything the request describes.
+  device_login_page_viewed: {
+    question: "Of the people a Computer or the CLI sends to the device login page, how many reach it, already signed in or after signing in, and by a typed code or a loopback link?",
+    requestedBy: "Nova (2026-12-08, #raft-botiverse-user-analytics:#38)",
+    sources: WEB_CLIENTS,
+    properties: {
+      signed_in: { type: "boolean", required: true },
+      entry: { type: "enum", values: DEVICE_LOGIN_PAGE_ENTRIES, required: true },
     },
   },
 } as const satisfies Record<string, ProductEventSpec>;

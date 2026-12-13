@@ -73,23 +73,90 @@ export function shouldActivateServerView(
   return currentServerId !== null && currentServerId !== targetServerId;
 }
 
+const SERVER_VIEW_MRU_STORAGE_KEY = "raft:server-views:mru:v1";
+const PREWARM_INTENT_COOLDOWN_MS = 1_500;
+const MAX_SERVER_VIEW_MRU = 12;
+const prewarmAttemptedAt = new Map<string, number>();
+
+export function __resetServerViewPrewarmForTest(): void {
+  prewarmAttemptedAt.clear();
+}
+
+export function readServerViewMru(): string[] {
+  if (typeof localStorage === "undefined") return [];
+  try {
+    const raw = localStorage.getItem(SERVER_VIEW_MRU_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((id): id is string => typeof id === "string" && id.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function recordServerViewVisit(serverId: string | null | undefined): void {
+  if (!serverId || typeof localStorage === "undefined") return;
+  try {
+    const next = [serverId, ...readServerViewMru().filter((id) => id !== serverId)].slice(0, MAX_SERVER_VIEW_MRU);
+    localStorage.setItem(SERVER_VIEW_MRU_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Storage unavailable: MRU ordering falls back to the server list order.
+  }
+}
+
 /**
  * Ask the desktop shell to bring `server`'s page to the front (creating it if
- * needed) and optionally navigate it to `route`. Records `server.slug` as the
- * last-active workspace when handled so the next cold launch starts there.
+ * needed) and optionally navigate it to `route`. `initialRoute` applies only
+ * when creating a cold view so an existing warm view keeps its route. Records
+ * `server.slug` as the last-active workspace when handled so the next cold
+ * launch starts there.
  */
 export async function activateServerView(
   server: ServerViewTarget,
   route?: string,
+  initialRoute?: string,
 ): Promise<boolean> {
   const views = getServerViewsBridge();
   if (!views) return false;
   try {
-    const handled = await views.activate(server.id, route);
-    if (handled) serverPersistence.writeLastServerSlug(server.slug);
+    const handled = initialRoute !== undefined
+      ? await views.activate(server.id, route, initialRoute)
+      : await views.activate(server.id, route);
+    if (handled) {
+      serverPersistence.writeLastServerSlug(server.slug);
+      recordServerViewVisit(server.id);
+    }
     return handled;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Speculatively warm `server`'s desktop page behind the active view before a
+ * click completes or shortly after startup. Never warms this page's own
+ * server, and throttles repeated hover intents per server.
+ */
+export function prewarmServerView(
+  server: ServerViewTarget,
+  currentServerId: string | null,
+  initialRoute?: string,
+  kind: "intent" | "startup" = "intent",
+): void {
+  if (!shouldActivateServerView(server.id, currentServerId)) return;
+  const views = getServerViewsBridge();
+  if (!views?.prewarm) return;
+  if (kind === "intent") {
+    const now = Date.now();
+    const last = prewarmAttemptedAt.get(server.id) ?? -Infinity;
+    if (now - last < PREWARM_INTENT_COOLDOWN_MS) return;
+    prewarmAttemptedAt.set(server.id, now);
+  }
+  try {
+    views.prewarm(server.id, initialRoute ?? placeFor(server.slug), kind);
+  } catch {
+    // Speculative prewarm failures must not affect navigation.
   }
 }
 
@@ -117,12 +184,14 @@ export function switchOrNavigateServer({
   server,
   currentServerId,
   route,
+  initialRoute,
   navigateInPlace,
   onDelegated,
 }: {
   server: ServerViewTarget;
   currentServerId: string | null;
   route?: string;
+  initialRoute?: string;
   navigateInPlace: () => void;
   onDelegated?: () => void;
 }): void {
@@ -130,7 +199,7 @@ export function switchOrNavigateServer({
     navigateInPlace();
     return;
   }
-  void activateServerView(server, route).then((handled) => {
+  void activateServerView(server, route, initialRoute).then((handled) => {
     if (handled) {
       onDelegated?.();
       return;

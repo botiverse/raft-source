@@ -20,6 +20,8 @@ export interface RuntimeTraceCounters {
    * `runtime_raft_messages_sent_to_delivered_count` off rather than say 0.
    */
   deliveredConversations: DeliveredConversations | null;
+  /** What the turn handled: the messages delivered into it, as conversation and task ids (`turnInputTraceAttrs`). */
+  turnInputs: TurnInputs;
   raftMessageSendsHeld: number;
   tokens: TurnTokenAccumulator;
   compactionStarts: number;
@@ -47,6 +49,7 @@ export function createRuntimeTraceCounters(): RuntimeTraceCounters {
     raftMessagesSent: 0,
     raftMessagesSentToDelivered: 0,
     deliveredConversations: null,
+    turnInputs: createTurnInputs(),
     raftMessageSendsHeld: 0,
     tokens: createTurnTokenAccumulator(),
     compactionStarts: 0,
@@ -149,6 +152,7 @@ export function runtimeTraceCounterAttrs(
     runtime_text_events_count: counters.textEvents,
     runtime_thinking_events_count: counters.thinkingEvents,
     runtime_internal_progress_count: counters.internalProgress,
+    ...turnInputTraceAttrs(counters.turnInputs),
     runtime_span_events_dropped_count: counters.spanEventsDropped,
     ...(counters.spanEventsDropped > 0 ? { runtime_span_event_bytes_dropped: counters.spanEventBytesDropped } : {}),
     ...turnTokenTraceAttrs(counters.tokens),
@@ -235,6 +239,7 @@ export function deliveredConversationsOf(messages: readonly AgentMessage[] | und
 
 /** Adds more delivered messages to the turn's set (a retry into a turn still open names its messages again). */
 export function noteDeliveredConversations(counters: RuntimeTraceCounters, messages: readonly AgentMessage[] | undefined): void {
+  noteTurnInputs(counters.turnInputs, messages);
   const more = deliveredConversationsOf(messages);
   if (!more) return;
   const current = counters.deliveredConversations;
@@ -310,5 +315,111 @@ export function codexCommunicationGapAttrs(
     runtime_raft_message_send_attempts_count: counters.raftMessageSendAttempts,
     runtime_text_events_count: counters.textEvents,
     runtime_thinking_events_count: counters.thinkingEvents,
+  };
+}
+
+/** How many distinct conversations / task refs `daemon.runtime.turn` lists; past it, `turn_targets_capped`. */
+export const TURN_TARGETS_MAX = 20;
+/** Message ids a turn remembers to count each delivered message once; past it every message counts. */
+const TURN_INPUT_IDS_MAX = 1000;
+
+/**
+ * What a turn handled, for joining turns to conversations and tasks
+ * (#wg-worker-agent:#3): the messages delivered into it, at its start and
+ * while it ran (a steer, a busy inbox update). Ids only, never a name or
+ * content: a DM is its conversation id, never the peer.
+ */
+export interface TurnInputs {
+  /** Distinct delivered messages (by message id; one without an id counts each time), made-up inputs (an app item, a Worker item, a notice) included. */
+  count: number;
+  readonly messageIds: Set<string>;
+  /** Each conversation once, in delivery order: `channel:<id>`, `dm:<id>`, `thread:<id>`, `task:<channel id>#<n>`. */
+  readonly targets: Set<string>;
+  /** Each task once: `<channel id>#<n>` (a task conversation, or a message that is a task). */
+  readonly taskRefs: Set<string>;
+}
+
+export function createTurnInputs(): TurnInputs {
+  return { count: 0, messageIds: new Set(), targets: new Set(), taskRefs: new Set() };
+}
+
+function positiveInt(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+function nonEmpty(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * A Server conversation id (a UUID). The inputs the daemon or Server make up
+ * carry a fixed label instead (`system`, `app-inbox`, `worker-item`,
+ * `first-input`, `action-cards`, ...): no conversation, so no target.
+ */
+function conversationId(value: unknown): string | null {
+  const id = nonEmpty(value);
+  return id && CONVERSATION_ID_RE.test(id) ? id.toLowerCase() : null;
+}
+
+/** The conversation one delivered message is in, and the tasks it names, as ids (none for a made-up input). */
+export function turnInputRefsOf(message: AgentMessage): { target: string | null; taskRefs: string[] } {
+  if (message.third_party_event) return { target: null, taskRefs: [] };
+  const channelId = conversationId(message.channel_id);
+  const parentId = conversationId(message.parent_channel_id);
+  const taskRefs: string[] = [];
+  let target: string | null = null;
+  const taskConversation = positiveInt(message.task_conversation_number);
+  if (message.channel_type === "thread") {
+    if (taskConversation !== null && parentId) {
+      taskRefs.push(`${parentId}#${taskConversation}`);
+      target = `task:${parentId}#${taskConversation}`;
+    } else if (channelId) {
+      target = `thread:${channelId}`;
+    }
+  } else if (channelId) {
+    target = `${message.channel_type === "dm" ? "dm" : "channel"}:${channelId}`;
+    // A message that is a task (its host message, an assignment) names it in its channel.
+    const own = positiveInt(message.task_number);
+    if (own !== null) taskRefs.push(`${channelId}#${own}`);
+    for (const task of message.source_tasks ?? []) {
+      const number = positiveInt(task?.number);
+      if (number !== null) taskRefs.push(`${channelId}#${number}`);
+    }
+  }
+  return { target, taskRefs };
+}
+
+/** Adds messages delivered into the turn; a message already counted (a retry names it again) is not counted twice. */
+export function noteTurnInputs(inputs: TurnInputs, messages: readonly AgentMessage[] | undefined): void {
+  for (const message of messages ?? []) {
+    const id = nonEmpty(message.message_id);
+    if (id && inputs.messageIds.has(id)) continue;
+    if (id && inputs.messageIds.size < TURN_INPUT_IDS_MAX) inputs.messageIds.add(id);
+    inputs.count++;
+    const { target, taskRefs } = turnInputRefsOf(message);
+    if (target) inputs.targets.add(target);
+    for (const ref of taskRefs) inputs.taskRefs.add(ref);
+  }
+}
+
+/**
+ * `daemon.runtime.turn` attributes of what the turn handled: nothing for a
+ * turn no message was delivered into. Lists are comma-joined strings (the
+ * daemon trace sink keeps only a count of an array), first `TURN_TARGETS_MAX`
+ * in delivery order.
+ */
+export function turnInputTraceAttrs(inputs: TurnInputs): Record<string, unknown> {
+  if (inputs.count === 0) return {};
+  const targets = [...inputs.targets];
+  const taskRefs = [...inputs.taskRefs];
+  return {
+    turn_input_count: inputs.count,
+    turn_targets: targets.slice(0, TURN_TARGETS_MAX).join(","),
+    turn_targets_count: targets.length,
+    turn_task_refs: taskRefs.slice(0, TURN_TARGETS_MAX).join(","),
+    turn_task_refs_count: taskRefs.length,
+    turn_targets_capped: targets.length > TURN_TARGETS_MAX || taskRefs.length > TURN_TARGETS_MAX,
   };
 }

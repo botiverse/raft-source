@@ -7,8 +7,7 @@ import { useOfflineSessionStore } from "./store/offlineSession";
 import { useIntl } from "react-intl";
 import { useLocale } from "./i18n/LocaleProvider";
 import { shouldReconcileAccountLocale } from "./i18n/locale";
-import { requestServerListEarly, useServerStore } from "./store/serverStore";
-import { loadClientConfig } from "./store/clientConfig";
+import { useServerStore } from "./store/serverStore";
 import { preloadServerRoute } from "./store/preloadServerRoute";
 import { startRwRecovery } from "./store/rwStaleCounts";
 import { clearAllLastCounts } from "./store/lastCounts";
@@ -28,7 +27,7 @@ import { useThreadStore } from "./store/threadStore";
 import InAppBrowserGuide from "./components/deeplinks/InAppBrowserGuide";
 import { OpenInAppOffers } from "./components/deeplinks/OpenInAppOffers";
 import { startServerFeatureFlagRefreshOnFocus } from "./store/serverFeatureFlags";
-import { startIdleUnreadPrefetch } from "./navigation/idleUnreadPrefetch";
+import { installMcpLegacyWriteRetiredNotice } from "./components/settings/mcpApps/accountModel/mcpLegacyWriteRetired";
 import { startProactiveAuthRefresh } from "./utils/proactiveAuthRefresh";
 import { startDesktopServerViewsFlagReport } from "./host/serverViewsFlag";
 import { landingAfterVerify } from "./components/auth/verificationLanding";
@@ -71,8 +70,10 @@ import {
 import { isChangePasswordIntentPath, serverEntryPath } from "./utils/changePasswordNavigation";
 import { NavigationDepthTracker, useAppNavigate, useHasInAppPageBehind } from "./hooks/useAppNavigate";
 import { useJoinCommunityFlow } from "./hooks/useJoinCommunityFlow";
-import { bootRequestsServerListEarly, isAuthHandoffPage, opensServerFrame } from "./boot/serverFrame";
-import { ArtifactLinkLoading, backPastArtifactFrame, artifactPermalinkTargetOf, artifactShortAddressOf, loadArtifactPermalink, loadPublicArtifactPage } from "./apps/artifacts";
+import { opensServerFrame } from "./boot/serverFrame";
+import { getConsumedFullAppArtifactDismissId } from "./boot/bootRouteDecision";
+import { isBootTimingReported, markBootMilestone } from "./boot/bootTiming";
+import { ArtifactLinkLoading, backPastArtifactFrame, artifactShortAddressOf, loadArtifactPermalink, loadPublicArtifactPage } from "./apps/artifacts";
 import {
   CHINESE_COMMUNITY_SERVER_SLUG,
   CHINESE_COMMUNITY_PAGE_PATH,
@@ -104,6 +105,7 @@ import { HIDE_LOCAL_DEV_TOOLS_EVENT } from "./components/dev/devOverlayEvents";
 import Tooltip from "./components/ui/Tooltip";
 import { ServerOff, Settings, X } from "lucide-react";
 import { PendingServerLayout } from "./components/layout/PendingServerLayout";
+import { OtherServerMessageLinkGate } from "./components/deeplinks/otherServerMessageLink";
 import { APP_UPGRADE_ROUTE } from "./utils/appUpgradeLink";
 import { OfflineServerLayout } from "./components/layout/OfflineServerLayout";
 import { AuthBootstrapStatus, Landing } from "./components/auth/AuthBootstrapStatus";
@@ -146,14 +148,16 @@ import {
   shouldActivateServerView,
   switchOrNavigateServer,
 } from "./host/serverViews";
+import { useAppShellBootstrap } from "./boot/serverViewBootstrap";
+import { signalServerViewContentReady } from "./observability/viewSwitchSpan";
 import { isNativeOnboardingPath, readNativeOnboardingGeneration } from "./embed/nativeOnboarding";
 import {
   serverRouteChannelId,
   serverRouteDmId,
   serverRouteAgentId,
   serverRouteMachineId,
-  documentTitleChannelLabel,
 } from "./utils/browserDocumentTitle";
+import { documentTitleChannelLabel } from "./utils/documentTitleChannelLabel";
 
 // Dev-only preview routes: lazy, so a production build drops them (the route
 // renders a redirect there).
@@ -499,6 +503,8 @@ export function ServerAccessDeniedPage() {
     navigate("/", { replace: true });
   }, [fallbackServer, navigate]);
 
+  useEffect(signalServerViewContentReady, []);
+
   return (
     <div className="flex min-h-0 flex-1 items-center justify-center bg-layer-sidebar px-4 font-display safe-top safe-bottom">
       <EmptyState data-testid="server-not-found">
@@ -554,6 +560,7 @@ export function ServerResolver() {
     return documentTitleChannelLabel(
       findStoredChannel(state, scopedChannelId),
       routeLoungeTitle,
+      formatMessage,
     );
   });
   const threadChannelTitleLabel = useChannelStore((state) => {
@@ -561,6 +568,7 @@ export function ServerResolver() {
     return documentTitleChannelLabel(
       findStoredChannel(state, openThreadParentChannelId),
       threadLoungeTitle,
+      formatMessage,
     );
   });
   const missingCommunitySlug = routeCommunitySlug(server ? undefined : serverSlug);
@@ -673,10 +681,10 @@ export function ServerResolver() {
       );
     }
     return (
-      <>
+      <OtherServerMessageLinkGate loading={<PendingServerLayout />}>
         <ServerAccessDeniedPage />
         {communityJoinFlow.agreementDialog}
-      </>
+      </OtherServerMessageLinkGate>
     );
   }
 
@@ -772,6 +780,10 @@ const PublicArtifactPage = lazyPanel(loadPublicArtifactPage);
  * the same Back, and Go to Raft, which goes to the reader's last server
  * rather than the server chooser.
  */
+function markArtifactBootSettled() {
+  if (!isBootTimingReported()) markBootMilestone("content");
+}
+
 export function ArtifactPermalinkRoute() {
   const { artifactId, version } = useParams<{ artifactId: string; version: string }>();
   const navigate = useNavigate();
@@ -816,6 +828,7 @@ export function ArtifactPermalinkRoute() {
         account={account}
         onSwitchAccount={switchAccount}
         onGoBack={pageBehind ? goBack : undefined}
+        onSettled={markArtifactBootSettled}
       />
     </Suspense>
     <OpenInAppOffers slot="bottom" />
@@ -945,7 +958,7 @@ export function AppShell() {
   const [externalInviteLandingDismissed, setExternalInviteLandingDismissed] = useState(false);
   // The canonical Artifact link (`/artifacts/<id>`, `/v/<n>`) whose public
   // page gave way to sign-in: not public (its one 404), or Sign In chosen.
-  const [publicArtifactDismissedFor, setPublicArtifactDismissedFor] = useState<string | null>(null);
+  const [publicArtifactDismissedFor, setPublicArtifactDismissedFor] = useState<string | null>(() => getConsumedFullAppArtifactDismissId());
   const [devAutoLoginAttempted, setDevAutoLoginAttempted] = useState(false);
 
   // Read URL params once on mount, but inviteToken is stateful so it can be cleared
@@ -958,22 +971,6 @@ export function AppShell() {
   const desktopConsentPending = useDesktopSocialConsentPending();
   // Raft Desktop: once a signed-in account has a passkey, its sign-in page offers one (design D8).
   useRememberDesktopPasskeyAccount(user?.id ?? null);
-
-  // Load user on mount. On a server page the server list goes out alongside
-  // (requestServerListEarly), held until the gate below lets loadServers run.
-  // The deployment's client config (Raft's app hosts) too, signed in or not:
-  // once per page load (store/clientConfig).
-  useEffect(() => {
-    loadUser();
-    void loadClientConfig();
-    // A canonical Artifact link's page enters the server `open` names from the list too (ArtifactPermalinkRoute).
-    // Same gate as main.tsx after an early token refresh (boot/serverFrame), plus Artifact links.
-    if (bootRequestsServerListEarly(window.location)
-      || (!isAuthHandoffPage(window.location) && artifactPermalinkTargetOf(window.location.pathname) !== null)) {
-      requestServerListEarly();
-    }
-  // oxlint-disable-next-line react-hooks/exhaustive-deps -- boot only: the first location decides
-  }, [loadUser]);
 
   // Reconcile the UI display language to the signed-in user's server-persisted
   // preference once auth bootstrap settles (login / cold-load restore).
@@ -1167,22 +1164,18 @@ export function AppShell() {
   // the user object: a profile write (the boot's timezone observation) must not
   // read the list, members and sidebar order again (boot-requests.md).
   const userEmailVerified = user?.emailVerified ?? null;
-  useEffect(() => {
-    if (authenticatedUserId && !profileSetupRequired && !deferServerBootstrap) {
-      loadServers();
-    }
-  }, [authenticatedUserId, userEmailVerified, profileSetupRequired, deferServerBootstrap, loadServers]);
-
-  // Single boot entry for the cross-server unread summary. Components keep
-  // only their event/interval triggers (LeftRail: prefs + local-unread edge;
-  // Sidebar: interval/focus/visibility/prefs/eager edge) — previously each
-  // mount issued its own boot fetch (the unread-summary boot wave).
   const serversCount = useServerStore((s) => s.servers.length);
   const loadServerUnreadSummary = useServerStore((s) => s.loadServerUnreadSummary);
-  useEffect(() => { // by person, as above
-    if (!authenticatedUserId || serversCount === 0 || deferServerBootstrap) return;
-    void loadServerUnreadSummary();
-  }, [authenticatedUserId, serversCount, deferServerBootstrap, loadServerUnreadSummary]);
+  useAppShellBootstrap({
+    loadUser,
+    authenticatedUserId,
+    userEmailVerified,
+    profileSetupRequired,
+    deferServerBootstrap,
+    loadServers,
+    serversCount,
+    loadServerUnreadSummary,
+  });
 
   // Task #164: while the unread or Activity reads are stale or unavailable,
   // read them again with backoff until a clean answer (store/rwStaleCounts).
@@ -1198,6 +1191,7 @@ export function AppShell() {
     if (!signedIn) return;
     return startServerFeatureFlagRefreshOnFocus();
   }, [signedIn]);
+  useEffect(() => (signedIn ? installMcpLegacyWriteRetiredNotice() : undefined), [signedIn]);
 
   // Raft Desktop keeps the signed-in person's desktop_server_views_v0 for its next launch (host/serverViewsFlag.ts).
   // Settled with nobody signed in (not merely unreachable): forget any kept answer, even one whose sign-out was missed.
@@ -1207,12 +1201,6 @@ export function AppShell() {
     if (initialized && !restoreUnreachable) clearDesktopServerViewsFlag();
     return undefined;
   }, [signedIn, initialized, restoreUnreachable]);
-
-  // Idle prefetch of unread conversations (navigation/idleUnreadPrefetch.ts; flag idle_unread_prefetch_web, default off).
-  useEffect(() => {
-    if (!signedIn) return;
-    return startIdleUnreadPrefetch();
-  }, [signedIn]);
 
   // Decoupled background refresh by access-token age (utils/proactiveAuthRefresh.ts; #proj-desktop:#54).
   useEffect(() => {
@@ -1408,6 +1396,7 @@ export function AppShell() {
               version={publicArtifactVersion}
               reader={publicArtifactReader}
               onUnavailable={dismissPublicArtifact}
+              onSettled={markArtifactBootSettled}
             />
           </Suspense>
           <OpenInAppOffers slot="bottom" />
@@ -1460,16 +1449,15 @@ export function AppShell() {
     );
   } else if (publicServerSlug && !publicViewDismissed && !servers.some((server) => server.slug === publicServerSlug)) {
     content = (
-      <Suspense fallback={<PublicServerLoading />}>
+      <OtherServerMessageLinkGate loading={<PublicServerLoading />}><Suspense fallback={<PublicServerLoading />}>
         <PublicServerPage
           slug={publicServerSlug}
           initialChannelId={publicChannelId}
           authenticated
-          onSignIn={ignoreAuthEntry}
-          onRegister={ignoreAuthEntry}
+          onSignIn={ignoreAuthEntry} onRegister={ignoreAuthEntry}
           onUnavailable={dismissPublicView}
         />
-      </Suspense>
+      </Suspense></OtherServerMessageLinkGate>
     );
   } else {
     // Authenticated + servers loaded → URL-based server routing

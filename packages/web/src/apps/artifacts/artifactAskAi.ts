@@ -4,7 +4,7 @@ import type { ArtifactId } from "@botiverse/raft-shared";
 
 import { showToast } from "../../components/toastBridge";
 import { opensInNewTabAriaLabel } from "../../components/ui/LeavingRaftMark";
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { artifactUrl } from "./artifactLinks";
 
 /**

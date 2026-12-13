@@ -31,8 +31,8 @@ export const OBJECT_WATCH_MAX_PER_SOCKET = 20;
 /** Most watch requests one socket makes in a minute (each one reads the object's visibility). */
 export const OBJECT_WATCH_MAX_PER_MINUTE = 60;
 
-/** What part of an object's page changed: its comments (written, edited, deleted, resolved, reopened, a review), a new version, or the author agent's comment-triggered working state. */
-export const OBJECT_CHANGED_PARTS = ["comments", "version", "working"] as const;
+/** What part of an object's page changed: its comments (written, edited, deleted, resolved, reopened, a review), a new version, the author agent's comment-triggered working state, or its agent followers (#proj-workspace:#515). */
+export const OBJECT_CHANGED_PARTS = ["comments", "version", "working", "followers"] as const;
 export type ObjectChangedPart = (typeof OBJECT_CHANGED_PARTS)[number];
 
 export interface ObjectWatchInput {

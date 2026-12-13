@@ -191,3 +191,23 @@ test("no conversation's Server among the person's, or a request naming more than
   await host(BASE, null);
   assert.deepEqual([...asked].sort(), [...IDS].sort());
 });
+
+test("an App with several return URLs: the request may name any of them, exactly; an older server's answer is its one returnUrl", () => {
+  const lookup = (client: Partial<SignInLookup["client"]>): SignInLookup => ({ serverId: "s1", client: { name: "App", returnUrl: null, ...client } as SignInLookup["client"] });
+  const several = [lookup({ returnUrl: "https://a.example.test/cb", returnUrls: ["https://a.example.test/cb", "https://b.example.test/cb"] })];
+  assert.equal(isRegisteredReturnAddress("https://b.example.test/cb", registeredReturnAddresses(several)), true);
+  assert.equal(isRegisteredReturnAddress("https://b.example.test/cb/more", registeredReturnAddresses(several)), false);
+  const older = [lookup({ returnUrl: "https://a.example.test/cb" })];
+  assert.equal(isRegisteredReturnAddress("https://a.example.test/cb", registeredReturnAddresses(older)), true);
+  assert.equal(isRegisteredReturnAddress("https://b.example.test/cb", registeredReturnAddresses(older)), false);
+});
+
+test("the request and the registered address are compared in canonical form, as the server compares them", () => {
+  // The server stores `http://localhost:3000` as `http://localhost:3000/`; the App keeps sending its own spelling.
+  assert.equal(isRegisteredReturnAddress("http://localhost:3000", ["http://localhost:3000/"]), true);
+  assert.equal(isRegisteredReturnAddress("https://APP.example.test:443/cb", ["https://app.example.test/cb"]), true);
+  assert.equal(isRegisteredReturnAddress("https://app.example.test/cb", ["https://app.example.test/cb/"]), false, "a path is never a prefix");
+  assert.equal(isRegisteredReturnAddress("https://app.example.test/cb/more", ["https://app.example.test/cb"]), false);
+  assert.equal(isRegisteredReturnAddress("not a url", ["not a url"]), true, "a text that is no URL compares as itself");
+  assert.equal(isRegisteredReturnAddress("", [""]), false);
+});

@@ -1,4 +1,5 @@
 import { HowWebLinksOpenSetting } from "../../webPreview/HowWebLinksOpenSetting";
+import { DownloadsSettings } from "../../downloads/DownloadsSettings";
 import { Card, Switch, ListRowGroup, ListRow, ListRowBody, ListRowTitle } from "@botiverse/raft-ui";
 import { useMemo, useState } from "react";
 import { Type } from "lucide-react";
@@ -15,7 +16,6 @@ import { useAppearanceStore } from "../../../store/appearanceStore";
 import { MessageBodyFontSizeSegmentedControl } from "../../../components/settings/SettingsSegmentedControls";
 import { AppearanceThemeSettingsControl } from "../../../components/settings/AppearanceThemePicker";
 import { ServerThemeLink } from "./ServerThemeLink";
-import { AssistantOtterSettingsSection } from "../../../assistant/AssistantOtterSettings";
 import { ComposerSendKeySetting } from "./ComposerSendKeySetting";
 
 const APPEARANCE_PREVIEW_AGENT: Agent = {
@@ -211,7 +211,8 @@ export function AppearanceSection({ publicSurface = false }: { publicSurface?: b
         </ListRowGroup>
       </div>
         <ComposerSendKeySetting />
-        <AssistantOtterSettingsSection />
+        {/* Raft Desktop only: where downloads go and whether each asks (#triage:#786). */}
+        <DownloadsSettings />
         </>
       )}
     </div>

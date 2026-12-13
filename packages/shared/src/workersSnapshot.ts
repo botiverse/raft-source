@@ -11,15 +11,20 @@ import { z } from "zod";
 
 import { lazySchema } from "./lazySchema";
 import { PROC_STOPPED_BY_PATTERN } from "./procJobs";
-import { cutWhole, storableText, WORKER_TOOL_NAME_PATTERN, workerHoldingSchema, workerHoldingsShapeIssue, type WorkerHolding } from "./workerEvents";
+import { cutWhole, SERVER_CAPABILITY_WORKER_OBSERVED_V1, storableText, WORKER_TOOL_NAME_PATTERN, workerLabelSchema, workerHoldingSchema, workerHoldingsShapeIssue, type WorkerHolding } from "./workerEvents";
 import { SERVER_CAPABILITY_WORKER_HOLDINGS_V1, WORKER_HOLDINGS_MAX } from "./workerHoldings";
 
 export const WORKERS_SNAPSHOT_PROTOCOL_VERSION = 1 as const;
 
-/** Workers of one agent the server keeps from a snapshot (`capWorkersSnapshotRows`). */
-export const WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT = 10;
-/** Workers of one Computer the server keeps from a snapshot. */
-export const WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE = 50;
+/**
+ * Workers of one agent the server keeps from a snapshot (`capWorkersSnapshotRows`). Nothing on the Computer limits
+ * how many Workers an agent runs, and a parent running 20–30 at once is ordinary: at 10, the panel showed w1–w10 of
+ * an agent's 23 and nothing said the rest were cut. Every row past this is dropped, so it stays well
+ * above what an agent runs; the read says how many were dropped (`omitted`).
+ */
+export const WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT = 50;
+/** Workers of one Computer the server keeps from a snapshot (several agents' Workers; under WORKERS_SNAPSHOT_MAX_WIRE_ROWS). */
+export const WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE = 200;
 /** A snapshot with more rows than this is not read at all (a well-behaved daemon sends far fewer). */
 export const WORKERS_SNAPSHOT_MAX_WIRE_ROWS = 500;
 /** A rule, a progress line or a task title in a row: one line, at most this many characters (the daemon cuts it). */
@@ -58,6 +63,22 @@ const workersAgentIdSchema = lazySchema("workersAgentIdSchema", () => z.string()
 const isoInstantSchema = lazySchema("workersIsoInstantSchema", () => z.string().datetime({ offset: true }));
 const oneLineTextSchema = lazySchema("workersOneLineTextSchema", () => z.string().min(1).max(WORKERS_SNAPSHOT_TEXT_MAX_CHARS).regex(/^[^\r\n]*$/));
 
+/** A row's `steps`, at most (the daemon's ring: WORKER_OBSERVED_STEPS_MAX). */
+export const WORKERS_SNAPSHOT_STEPS_MAX = 5;
+/** What a Worker's last output was (docs/contracts/worker-events.md, "What the daemon saw"). */
+/** A row's `noOutputAfterMs`, at most (`--no-output-after`'s limit, WORKER_MAX_EXPIRES_MS). */
+export const WORKERS_NO_OUTPUT_AFTER_MAX_MS = 24 * 3_600_000;
+export const WORKER_OUTPUT_KINDS = ["commit", "files", "message", "task"] as const;
+export type WorkerOutputKindWire = (typeof WORKER_OUTPUT_KINDS)[number];
+/**
+ * One step: a tool call's name (as the row's `tool`: WORKER_TOOL_NAME_PATTERN) and when it started. Never a target
+ * (a path, a command): the strict schema refuses one, so a row carrying `target` is not kept.
+ */
+const workersStepSchema = lazySchema("workersStepSchema", () => z.strictObject({
+  tool: z.string().regex(WORKER_TOOL_NAME_PATTERN),
+  at: isoInstantSchema,
+}));
+
 export const workersSnapshotRowSchema = lazySchema("workersSnapshotRowSchema", () => z.strictObject({
   /** The parent agent. */
   agentId: workersAgentIdSchema,
@@ -79,6 +100,13 @@ export const workersSnapshotRowSchema = lazySchema("workersSnapshotRowSchema", (
   model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/).nullable().optional(),
   /** The rule it was handed out by (`raft worker start --rule`), cut to one line; absent when none, and in privacy mode. */
   rule: oneLineTextSchema.nullable().optional(),
+  /**
+   * #40 `raft worker start --name`: its parent's name for it, shown next to
+   * its id (`w3 reviewer`); display only, never an identifier. Absent when
+   * none, in privacy mode, and to a server without
+   * SERVER_CAPABILITY_WORKER_LABEL_V1. Read by the same viewers as `rule`.
+   */
+  label: workerLabelSchema.optional(),
   /** When it took the conversation. */
   since: isoInstantSchema,
   /** `starting` until its first input was taken. */
@@ -108,6 +136,23 @@ export const workersSnapshotRowSchema = lazySchema("workersSnapshotRowSchema", (
    * SERVER_CAPABILITY_WORKER_HOLDINGS_V1.
    */
   conversations: z.array(workerHoldingSchema).max(WORKER_HOLDINGS_MAX).optional(),
+  // What the daemon saw it do (docs/contracts/worker-events.md, "What the daemon saw"): only to a server with
+  // SERVER_CAPABILITY_WORKER_OBSERVED_V1. Each is optional both ways; absent means "not observed", never "no output".
+  /** When the daemon last saw it make output (a commit, changed files, a post, a task status change); absent when none was seen. */
+  lastOutputAt: isoInstantSchema.optional(),
+  /** What that output was; with `lastOutputAt` only. */
+  outputKind: z.enum(WORKER_OUTPUT_KINDS).optional(),
+  /** Its runtime's processes' CPU, % of one core (over 100 on several), at the last sample of its running turn; absent when not read. */
+  cpuPct: z.number().int().nonnegative().max(100_000).optional(),
+  /** Their resident memory, bytes, at the same sample. */
+  rssBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  /** Its last tool calls, newest first: names only (absent in privacy mode, as `tool`). */
+  steps: z.array(workersStepSchema).max(WORKERS_SNAPSHOT_STEPS_MAX).optional(),
+  /**
+   * Its no-output notice's threshold (`--no-output-after`, 20 min by default; 0: off), so a reader can tell when
+   * `noOutputForMs` passed it. At most 24 h (the flag's limit). Absent: not known (no mark), never "off".
+   */
+  noOutputAfterMs: z.number().int().nonnegative().max(WORKERS_NO_OUTPUT_AFTER_MAX_MS).optional(),
 }).superRefine((row, context) => {
   const issue = workerHoldingsShapeIssue(row);
   if (issue) context.addIssue({ code: "custom", message: issue, path: ["object"] });
@@ -153,7 +198,21 @@ export const workersSnapshotSchema = lazySchema("workersSnapshotSchema", () => z
    * it. Only to a server with SERVER_CAPABILITY_WORKER_EVENTS_V1.
    */
   waiting: z.array(workersSnapshotWaitingSchema).max(WORKERS_SNAPSHOT_MAX_WIRE_ROWS).optional(),
+  /**
+   * The Computer the Workers run on: its cores and its 1-minute load (absent on Windows). Only to a server with
+   * SERVER_CAPABILITY_WORKER_OBSERVED_V1; the read returns it only to a viewer who may see Computers.
+   */
+  computer: lazySchema("workersComputerSchema", () => z.strictObject({
+    cores: z.number().int().positive().max(65_536),
+    load1: z.number().nonnegative().max(1_000_000).optional(),
+  })).optional(),
 }));
+export type WorkersSnapshotComputer = NonNullable<z.infer<typeof workersSnapshotSchema>["computer"]>;
+
+/** The daemon sends what it saw (rows' observed fields, `computer`, `no_output`) to a server of these capabilities only. */
+export function serverReadsWorkerObserved(serverCapabilities: readonly string[] | null | undefined): boolean {
+  return serverCapabilities?.includes(SERVER_CAPABILITY_WORKER_OBSERVED_V1) === true;
+}
 /** A snapshot as it crosses the wire (#22: a row may name no `object`). */
 export type WorkersSnapshotWire = z.infer<typeof workersSnapshotSchema>;
 /** A snapshot whose rows all name a conversation: what the server keeps (`workersSnapshotRowsWithObject`). */
@@ -204,16 +263,29 @@ function compareRows(a: Pick<WorkersSnapshotWireRow, "worker">, b: Pick<WorkersS
 }
 
 /**
+ * Per agent, how many of its rows the caps dropped (only agents that lost
+ * some): rows past WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT, and, once the
+ * Computer's WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE is reached, the rest of its
+ * rows (an agent late in id order can lose all of them). Only a count: no
+ * name or conversation of a dropped row is kept. The server keeps it beside
+ * the snapshot (`StoredWorkersSnapshot.omitted`, never in it: the stored
+ * snapshot is read with the strict schema, by older replicas too) and the read
+ * returns the agent's as `omitted`.
+ */
+export type WorkersSnapshotOmitted = Record<string, number>;
+
+/**
  * The rows a server keeps from a snapshot: only those of `allowedAgentIds`
  * (agents assigned to this Computer now), one per agent and Worker name, at
  * most WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT per agent and
- * WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE in all. Deterministic: agents in id
- * order, each agent's Workers by name.
+ * WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE in all, and how many each agent lost
+ * to those caps (`omitted`). Deterministic: agents in id order, each agent's
+ * Workers by name.
  */
-export function capWorkersSnapshotRows<Row extends Pick<WorkersSnapshotWireRow, "agentId" | "worker">>(
+export function capWorkersSnapshot<Row extends Pick<WorkersSnapshotWireRow, "agentId" | "worker">>(
   rows: readonly Row[],
   allowedAgentIds: ReadonlySet<string>,
-): Row[] {
+): { kept: Row[]; omitted: WorkersSnapshotOmitted } {
   const byAgent = new Map<string, Row[]>();
   for (const row of rows) {
     if (!allowedAgentIds.has(row.agentId)) continue;
@@ -223,14 +295,34 @@ export function capWorkersSnapshotRows<Row extends Pick<WorkersSnapshotWireRow, 
     byAgent.set(row.agentId, list);
   }
   const kept: Row[] = [];
+  const omitted: WorkersSnapshotOmitted = {};
   for (const agentId of [...byAgent.keys()].sort()) {
-    const list = byAgent.get(agentId)!.sort(compareRows).slice(0, WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT);
-    for (const row of list) {
-      if (kept.length >= WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE) return kept;
-      kept.push(row);
-    }
+    const all = byAgent.get(agentId)!;
+    const room = Math.max(0, Math.min(WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT, WORKERS_SNAPSHOT_MAX_ROWS_PER_MACHINE - kept.length));
+    kept.push(...all.sort(compareRows).slice(0, room));
+    if (all.length > room) omitted[agentId] = all.length - room;
   }
-  return kept;
+  return { kept, omitted };
+}
+
+/** `capWorkersSnapshot`'s kept rows only. */
+export function capWorkersSnapshotRows<Row extends Pick<WorkersSnapshotWireRow, "agentId" | "worker">>(
+  rows: readonly Row[],
+  allowedAgentIds: ReadonlySet<string>,
+): Row[] {
+  return capWorkersSnapshot(rows, allowedAgentIds).kept;
+}
+
+/** An `omitted` as read back from storage: only whole positive counts of bounded agent ids; anything else is none. */
+export function workersSnapshotOmittedFrom(value: unknown): WorkersSnapshotOmitted {
+  const omitted: WorkersSnapshotOmitted = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return omitted;
+  for (const [agentId, count] of Object.entries(value as Record<string, unknown>)) {
+    if (!workersAgentIdSchema.safeParse(agentId).success) continue;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count <= 0) continue;
+    omitted[agentId] = count;
+  }
+  return omitted;
 }
 
 /**
@@ -260,10 +352,12 @@ export function capWorkersSnapshotWaiting(
 
 /**
  * One agent's rows as a short stable digest (FNV-1a over their JSON), the
- * nudge's `digest`: the web reads again only when it changed.
+ * nudge's `digest`: the web reads again only when it changed. `omitted` (rows
+ * the caps dropped) counts only when above 0, so the digest of an agent that
+ * lost none is the one an older server computes.
  */
-export function workersRowsDigest(rows: readonly WorkersSnapshotWireRow[]): string {
-  const text = JSON.stringify(rows);
+export function workersRowsDigest(rows: readonly WorkersSnapshotWireRow[], omitted = 0): string {
+  const text = JSON.stringify(omitted > 0 ? { rows, omitted } : rows);
   let hash = 0x811c9dc5;
   for (let index = 0; index < text.length; index += 1) {
     hash ^= text.charCodeAt(index);
@@ -281,10 +375,13 @@ export const RUNNING_WORKERS_FRESH_MS = 3 * WORKERS_SNAPSHOT_LIVE_INTERVAL_MS;
 
 /**
  * How many Workers each agent has starting or running in these rows (only
- * `agentId` and `state` are read). An agent with none is not in the map.
+ * `agentId` and `state` are read), plus the rows the caps dropped (`omitted`:
+ * a snapshot row is always starting or running). An agent with none is not in
+ * the map.
  */
-export function runningWorkersByAgent(rows: readonly Pick<WorkersSnapshotRow, "agentId" | "state">[]): Map<string, number> {
+export function runningWorkersByAgent(rows: readonly Pick<WorkersSnapshotRow, "agentId" | "state">[], omitted?: Readonly<WorkersSnapshotOmitted>): Map<string, number> {
   const counts = new Map<string, number>();
+  for (const [agentId, count] of Object.entries(omitted ?? {})) if (count > 0) counts.set(agentId, count);
   for (const row of rows) {
     if (row.state !== "starting" && row.state !== "running") continue;
     counts.set(row.agentId, (counts.get(row.agentId) ?? 0) + 1);
@@ -306,12 +403,14 @@ export function agentRunningWorkersCount(input: {
   receivedAtMs: number | null | undefined;
   nowMs: number;
   machineConnected: boolean;
+  /** The snapshot's rows the caps dropped, per agent (they run too). */
+  omitted?: Readonly<WorkersSnapshotOmitted>;
 }): number {
   if (!input.agentMachineId || input.agentMachineId !== input.snapshotMachineId) return 0;
   if (!input.machineConnected || !input.rows || input.receivedAtMs == null || !Number.isFinite(input.receivedAtMs)) return 0;
   const ageMs = input.nowMs - input.receivedAtMs;
   if (ageMs > RUNNING_WORKERS_FRESH_MS) return 0;
-  return runningWorkersByAgent(input.rows).get(input.agentId) ?? 0;
+  return runningWorkersByAgent(input.rows, input.omitted).get(input.agentId) ?? 0;
 }
 
 /** What a joint channel's viewers get of a count: 1 (some) or 0, never the count. */
@@ -325,10 +424,19 @@ export function runningWorkersPresence(count: number | undefined): 0 | 1 {
  * snapshot, by the server's clock; `stale` past WORKERS_SNAPSHOT_STALE_MS.
  * `digest`: workersRowsDigest of all the agent's rows (before rows the viewer
  * cannot read are left out), the one a nudge names: the web skips a nudge for
- * rows it already has.
+ * rows it already has (with `omitted` when above 0: workersRowsDigest).
  */
 export type WorkersReadResponse =
-  | { status: "known"; receivedAt: string; ageMs: number; stale: boolean; digest: string; workers: WorkersReadRow[] }
+  | {
+    status: "known"; receivedAt: string; ageMs: number; stale: boolean; digest: string; workers: WorkersReadRow[];
+    /**
+     * How many of the agent's Workers the server's caps dropped from the snapshot (WorkersSnapshotOmitted): the
+     * panel says "N more not shown". 0 normally; absent from an older server (read as 0).
+     */
+    omitted?: number;
+    /** The snapshot's `computer`, only to a viewer who may see Computers (`viewMachines`); absent otherwise, or when not sent. */
+    computer?: WorkersSnapshotComputer;
+  }
   | { status: "unknown" };
 
 /**
@@ -343,6 +451,11 @@ export type WorkersReadResponse =
 export type WorkersReadRow = WorkersSnapshotWireRow & {
   stalled?: boolean;
   inToolForMs?: number;
+  /**
+   * How long since its `lastOutputAt`, by the server's clock (skew-corrected as `stalled`); absent without
+   * `lastOutputAt` (not observed, never "no output") and while the snapshot is stale. The daemon sends no duration.
+   */
+  noOutputForMs?: number;
   /**
    * The sender (a handle) of the oldest person's message this Worker holds
    * unanswered, from the snapshot's `waiting` (its launch); absent when none,

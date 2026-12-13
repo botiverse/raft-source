@@ -7,6 +7,7 @@ import { users } from "../db/schema";
 import { addMember, createServer as createServerService } from "../services/serverService";
 import { createChannel as createChannelService, getOrCreateThread, addHuman } from "../services/channelService";
 import { createMessage } from "../services/messageService";
+import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -41,7 +42,7 @@ function headers(token: string, serverId: string) {
 
 type ThreadSummary = {
   replyCount: number;
-  latestReplies?: Array<{ preview?: string; truncated?: boolean; senderDisplayName?: string }>;
+  latestReplies?: Array<{ preview?: string; truncated?: boolean; senderDisplayName?: string; attachmentCount?: number }>;
 };
 
 type MessagesPage = {
@@ -138,6 +139,52 @@ test("long reply previews are cut only when the client asks with threadPreviewCh
   assert.equal(capped.find((reply) => reply.preview?.startsWith("长"))?.preview, `${"长".repeat(199)}…`);
   const ignored = await page("&threadPreviewChars=lots");
   assert.equal(ignored.find((reply) => reply.preview?.startsWith("长"))?.preview, longReply);
+});
+
+test("reply previews carry the reply's visible attachment count, and none without attachments", async ({ app }) => {
+  const owner = await seedUser("summary-attach@slock.test", "summary-attach");
+  const server = await createServerService("Attach Summary Server", "summary-attach-server", owner.id);
+  const channel = await createChannelService(server.id, "attach-summaries", "test channel");
+  await addHuman(channel.id, owner.id);
+
+  const parent = await createMessage(channel.id, "user", owner.id, "parent with attachment replies");
+  const thread = await getOrCreateThread(parent.id, owner.id, "user");
+  await createMessage(thread.id, "user", owner.id, "words only");
+  const withFiles = await createMessage(thread.id, "user", owner.id, "see the mocks");
+  const fileOnly = await createMessage(thread.id, "user", owner.id, "[1 attachment]");
+  const attachment = (n: number, messageId: string, extra: { revokedAt?: Date; revokedById?: string; revokedByType?: "user" } = {}) => ({
+    messageId,
+    channelId: thread.id,
+    uploaderId: owner.id,
+    uploaderType: "user" as const,
+    filename: `mock-${n}.png`,
+    mimeType: "image/png",
+    sizeBytes: 64,
+    storageKey: `attachments/summary-attach-${n}.png`,
+    messagePosition: n,
+    ...extra,
+  });
+  await insertAttachmentsWithObjects(getDb(), [
+    attachment(0, withFiles.id),
+    attachment(1, withFiles.id),
+    // A revoked attachment is not shown, so it is not counted.
+    attachment(2, withFiles.id, { revokedAt: new Date(), revokedById: owner.id, revokedByType: "user" }),
+    attachment(0, fileOnly.id),
+  ]);
+
+  const token = await tokenForHuman(owner.email);
+  const res = await fetch(`${app.baseUrl}/api/messages/channel/${channel.id}?limit=50&threadPreviewChars=200`, {
+    headers: headers(token, server.id),
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json() as MessagesPage;
+  const replies = body.threadSummariesByParentMessageId[parent.id]?.latestReplies ?? [];
+  const byPreview = new Map(replies.map((reply) => [reply.preview, reply]));
+  assert.equal(byPreview.get("see the mocks")?.attachmentCount, 2);
+  assert.equal(byPreview.get("[1 attachment]")?.attachmentCount, 1);
+  const wordsOnly = byPreview.get("words only");
+  assert.ok(wordsOnly, "the words-only reply is previewed");
+  assert.equal("attachmentCount" in wordsOnly, false, "no attachments: the field is left out, as for older servers");
 });
 
 test("message context carries thread summaries for its window in the same response", async ({ app }) => {

@@ -40,9 +40,7 @@ function SearchResultsBoundaryFallback({ onRetry }: { onRetry: () => void }) {
             {formatMessage({ id: "search.retry" })}
           </Button>
         )}
-      >
-        {formatMessage({ id: "search.boundaryBody" })}
-      </AppBanner>
+      />
     </div>
   );
 }

@@ -1,8 +1,8 @@
 // What `raft context search` and `raft context read` share: the flags both
-// take, the request's refusals, and the answer's check and header.
+// take, the request's refusals, and the answer's check.
 
 import type { AgentContextQueryAnswerBody } from "@botiverse/raft-shared";
-import { AGENT_API_RATE_LIMITED_CODE, foldAgentOneLineText, parseAgentContextQueryAnswerBody } from "@botiverse/raft-shared/src/agentCliSurface";
+import { AGENT_API_RATE_LIMITED_CODE, parseAgentContextQueryAnswerBody } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiResponse } from "../../client";
 import { apiFailureError, rateLimitedCliError } from "../../core/apiFailure";
@@ -12,7 +12,7 @@ import { CliError } from "../../core/errors";
 /** Both commands' help: whose context it reads, who sees the query, and the rate limit. */
 export const CONTEXT_HELP_AFTER =
   "\n--message-id is a message you sent, or, if a server owner or admin gave you a View Context grant, another agent's message"
-  + "\nyou can see (never a personal assistant's). Each search or read is recorded, query included,"
+  + "\nyou can see. Each search or read is recorded, query included,"
   + "\nand people who can view that message's context see it in its \"Viewed by\" list on the web."
   + "\nSearches and reads are rate-limited; a refusal says how many seconds to wait.\n";
 
@@ -67,9 +67,4 @@ export function requireAnswer(data: unknown, kind: "search" | "read"): AgentCont
     throw new CliError({ code: "INVALID_JSON_RESPONSE", message: `The Server's answer to a context ${kind} has an unexpected shape` });
   }
   return body;
-}
-
-export function answerHeader(messageId: string, body: AgentContextQueryAnswerBody): string {
-  const runtime = [foldAgentOneLineText(body.runtime), ...(body.model ? [foldAgentOneLineText(body.model)] : [])].join(", ");
-  return `Context of message ${foldAgentOneLineText(messageId)} (${runtime}; ${body.entryCount} ${body.entryCount === 1 ? "entry" : "entries"})`;
 }

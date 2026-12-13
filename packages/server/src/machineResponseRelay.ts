@@ -6,6 +6,7 @@ export type RelayedMachineResponse = Extract<MachineToServerMessage, {
   type:
     | "machine:runtime_models:result"
     | "machine:migration:source_workspace_archive_result"
+    | "machine:workspace:scan_result"
     | "machine:runtime_account_usage:snapshot"
     | "machine:runtime_account_usage:limit_reset:result"
     | "machine:runtime_account_usage:limit_resets:read:result"
@@ -14,6 +15,7 @@ export type RelayedMachineResponse = Extract<MachineToServerMessage, {
     | "machine:proc_job:stop:result"
     | "agent:worker:stop:result"
     | "agent:side-ask:result"
+    | "agent:codex-realtime:start:result"
     | "machine:runtime_auth:logout:result"
     | "machine:runtime:upgrade:result"
     | "machine:runtime:install_plan:result"

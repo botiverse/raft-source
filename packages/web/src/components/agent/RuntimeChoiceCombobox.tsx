@@ -141,7 +141,12 @@ export function RuntimeChoiceCombobox({
     return [
       ...(emptyOption && runtimeChoiceMatches(emptyOption, query) ? [emptyOption] : []),
       ...(unlisted && runtimeChoiceMatches({ value, label: unavailableSelected?.label ?? value }, query)
-        ? [{ value, label: unavailableSelected?.label ?? value, description: unavailableSelected?.description ?? notListedLabel }]
+        ? [{
+            value,
+            label: unavailableSelected?.label ?? value,
+            description: unavailableSelected?.description ?? notListedLabel,
+            ...(unavailableSelected?.icon ? { icon: unavailableSelected.icon } : {}),
+          }]
         : []),
       ...matches,
       ...unavailable.map((option) => ({ ...option, disabled: true })),
@@ -156,7 +161,9 @@ export function RuntimeChoiceCombobox({
   // "" is the runtime default: the client's own Default row (v2 derived), else a
   // listed "" option (v3: the server-sent Default), else nothing chosen yet.
   const selectedValue = value === "" ? (emptyOption?.value ?? (listed ? "" : null)) : value;
-  const selectedLabel = selectedValue === null ? "" : (byValue.get(selectedValue)?.label ?? unavailableSelected?.label ?? selectedValue);
+  const selectedOption = selectedValue === null ? undefined : (byValue.get(selectedValue) ?? unavailableSelected);
+  const selectedLabel = selectedValue === null ? "" : (selectedOption?.label ?? selectedValue);
+  const selectedIcon = selectedOption?.icon ?? null;
   const itemLabel = useCallback(
     (item: string) => (item.startsWith(CUSTOM_ITEM_PREFIX) ? item.slice(CUSTOM_ITEM_PREFIX.length) : byValue.get(item)?.label ?? (item === unavailableSelected?.value ? unavailableSelected.label : item)),
     [byValue, unavailableSelected],
@@ -201,6 +208,7 @@ export function RuntimeChoiceCombobox({
             select fields beside it (RuntimeSelectControl's chrome="field"); only
             the width is the page's. */}
         <ComboboxControl ref={controlRef} className="w-full">
+          {!open && selectedIcon}
           <ComboboxInput
             className="text-field font-field"
             placeholder={open && selectedLabel ? selectedLabel : placeholder}
@@ -264,18 +272,26 @@ export function RuntimeChoiceCombobox({
 
 function renderOption(option: RuntimeOption) {
   const id = shownOptionId(option.value, option.label);
+  const text = (
+    <span className="flex min-w-0 flex-col">
+      <span className="truncate">{option.label}</span>
+      {/* A description (e.g. "Not in the current list") is part of the
+          option's name; the id line is visual help only. A disabled
+          option's description is why it can't be picked (the runtime's
+          reason), so it wraps instead of truncating. */}
+      {option.description
+        ? <span className={`${option.disabled ? "" : "truncate "}text-caption font-normal text-foreground-hint`}>{option.description}</span>
+        : id && <span aria-hidden className="truncate font-mono text-mono-meta font-normal text-foreground-hint">{id}</span>}
+    </span>
+  );
   return (
     <ComboboxItem key={option.value} value={option.value} disabled={option.disabled}>
-      <span className="flex min-w-0 flex-col">
-        <span className="truncate">{option.label}</span>
-        {/* A description (e.g. "Not in the current list") is part of the
-            option's name; the id line is visual help only. A disabled
-            option's description is why it can't be picked (the runtime's
-            reason), so it wraps instead of truncating. */}
-        {option.description
-          ? <span className={`${option.disabled ? "" : "truncate "}text-caption font-normal text-foreground-hint`}>{option.description}</span>
-          : id && <span aria-hidden className="truncate font-mono text-mono-meta font-normal text-foreground-hint">{id}</span>}
-      </span>
+      {option.icon ? (
+        <span className="flex min-w-0 items-center gap-2">
+          {option.icon}
+          {text}
+        </span>
+      ) : text}
       <ComboboxItemIndicator />
     </ComboboxItem>
   );

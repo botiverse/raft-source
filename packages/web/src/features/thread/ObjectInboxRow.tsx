@@ -10,7 +10,7 @@ import type { ArtifactActivityRowParts } from "../../apps/artifacts";
 import { IconTile, InboxItemBody, InboxItemContent, InboxItemHeading, InboxItemHoverTarget, InboxItemLeading, InboxItemMarks, InboxItemSender, InboxItemTitle, InboxItemTrigger, InboxItem as RaftInboxItem, SidebarItemCount, SidebarItemIndicator } from "@botiverse/raft-ui";
 import { InboxItemLine } from "@botiverse/raft-ui/wip";
 import { useAgentStore } from "../../store/agentStore";
-import { useLoungeTitleForChannel } from "../../components/agent/agentLounge";
+import { useChannelDisplayNameOf } from "../../components/agent/channelDisplayName";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
@@ -25,7 +25,7 @@ import { ROW_SWIPE_ACTION_ATTR, ROW_SWIPE_BUTTON_WIDTH, useRowSwipe } from "../.
 import { ActivityRowTime } from "./ActivityRowTime";
 import { InboxRowDone } from "./InboxRowDone";
 import { trackActivityAction } from "../../analytics/entries";
-import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_ROW_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, itemKey, useMergedRowRef } from "./inboxRowShared";
+import { SWIPE_DONE_BUTTON_CLASS, SWIPE_LAYER_CLASS, SWIPE_ROW_CLASS, TOUCH_NO_DONE_ROOM_CLASS, UNREAD_BODY_CLASS, activityMentionsOnly, itemKey, useMergedRowRef } from "./inboxRowShared";
 import type { RowSwipeProps } from "./inboxRowShared";
 import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 
@@ -57,11 +57,14 @@ function renderObjectRowActor(name: string): ReactNode {
   return <InboxItemSender key="actor" data-testid="object-card-actor">{name}</InboxItemSender>;
 }
 
-/** Where an object lives, as its row's second line names it: `#channel`, `@peer`; nothing for the server, public or a deleted conversation. */
-function objectRowHome(item: ObjectActivityItem): string | null {
+/**
+ * Where an object lives when it is not a channel, as its row's second line
+ * names it: `@peer`; nothing for the server, public or a deleted conversation.
+ * A channel is named by useChannelDisplayNameOf (`#name`, a Lounge by its agent).
+ */
+function objectRowDmHome(item: ObjectActivityItem): string | null {
   const { kind, label, peerDisplayName } = item.home;
   if (!label) return null;
-  if (kind === "channel") return `#${label}`;
   // A DM by the other person as the sidebar names them: the display name, else the handle (no "@").
   if (kind === "dm") return peerDisplayName || label;
   return null;
@@ -73,7 +76,7 @@ function objectRowHome(item: ObjectActivityItem): string | null {
  * tile, the object's title, then who did what, or a comment's text as a
  * message row's excerpt (their face and name, as a conversation row's
  * sender), and where it lives; the time ends its first line and the unread
- * marks its second, as a conversation row's. Opening it goes to the object; Done takes it out (a phone: the left swipe, with Undo), and
+ * marks its second, as a conversation row's. Opening it goes to the object; Done takes it out (a touch screen: the left swipe, with Undo), and
  * the menu reads it while it is unread.
  */
 function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onContextMenu, onLongPress, focused, active, located, focusRef }: {
@@ -114,9 +117,12 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
   const actorName = actorAgent?.displayName ?? actorAgent?.name ?? actorMember?.displayName ?? actorMember?.name
     ?? actorFallback?.displayName ?? actorFallback?.name ?? actor.name;
   const parts = objectRowParts(item, actorName, intl);
-  // An object in an agent's Lounge names the Lounge after its agent, not by its reserved slug.
-  const loungeHome = useLoungeTitleForChannel(item.home.kind === "channel" ? item.home.channelId : null);
-  const home = loungeHome ?? objectRowHome(item);
+  // An object in an agent's Lounge names the Lounge after its agent (the home's `loungeAgent` first, else the stores),
+  // never by its reserved slug (the server's `label`), also with no `label`; any other channel without one names nothing.
+  const channelHome = useChannelDisplayNameOf(item.home.kind === "channel"
+    ? { id: item.home.channelId, name: item.home.label ?? "", loungeAgent: item.home.loungeAgent }
+    : null);
+  const home = channelHome ? (channelHome.isLounge || item.home.label ? channelHome.label : null) : objectRowDmHome(item);
   const target = useMemo(() => artifactActivityTarget(item), [item]);
   const intent = useArtifactOpenIntent(target, item.summary);
   const actorAvatar = actor.type === "agent" ? (
@@ -163,7 +169,7 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
     onContextMenu(event, item);
   }, [item, longPressSuppressClickRef, onContextMenu]);
   const handleDone = useCallback(() => onDone(item), [item, onDone]);
-  // A phone: Done is its one swipe button, as a conversation row's outer one.
+  // A touch screen: Done is its one swipe button, as a conversation row's outer one.
   // No right swipe: an object row can be read but not marked unread again
   // (the contract has no such route), so a swipe couldn't switch it back.
   const swipeEnabled = rowSwipe !== undefined;
@@ -235,7 +241,7 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
       <InboxItemLeading data-testid="conversation-card-avatar" data-kind="object">
         <IconTile>{parts.icon}</IconTile>
       </InboxItemLeading>
-      <InboxItemContent data-testid="conversation-card-content">
+      <InboxItemContent data-testid="conversation-card-content" className={TOUCH_NO_DONE_ROOM_CLASS}>
         <InboxItemHeading>
           <InboxItemTitle id={titleId} data-testid="conversation-card-primary">{parts.title}</InboxItemTitle>
           <ActivityRowTime at={item.lastActivityAt} wordsId={timeId} />
@@ -306,7 +312,7 @@ function ObjectInboxRowImpl({ item, filter, onOpen, onDone, swipe: rowSwipe, onC
             ) : null}
           </InboxItemMarks>
         </InboxItemLine>
-        <InboxRowDone phone={swipeEnabled} label={doneLabel} onDone={handleDone} />
+        <InboxRowDone label={doneLabel} onDone={handleDone} />
       </InboxItemContent>
     </RaftInboxItem>
   );

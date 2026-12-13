@@ -1,4 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
+import { TASK_V2_USE_CREATE_ERROR_CODE } from "@botiverse/raft-shared";
+import { oneLineValue } from "../lib/refusal";
 import { requestTraceErrorCode, requestTraceReasonClassForStatus, setRequestTraceErrorCode } from "../middleware/requestObservability";
 
 // Every 4xx an agent gets from /internal/agent-api is classified on the
@@ -36,6 +38,60 @@ export function agentApiErrorTrace(_req: Request, res: Response, next: NextFunct
     return json(body);
   }) as Response["json"];
   next();
+}
+
+/**
+ * The sentence of a failed agent API answer, on one line (#wg-ax:#81; also
+ * mounted on the legacy machine routes `/internal/agent/:id/*`, app.ts): the
+ * CLI prints `error` (or `message`, where a route answers `{ code, message }`)
+ * after `Error:` as it comes, so a line break inside a stored name or an App's
+ * text in it would start a line of the agent's own. refuse() already sends
+ * one line; this covers the answers that are written without it (a service
+ * error's own status, a 5xx). Only a body whose sentence holds a break is
+ * copied; every other answer goes out as it was. `suggestedNextAction` is not
+ * touched: it may hold a command of Raft's on a later line, so each builder
+ * folds the values it embeds (oneLineValue). For the same reason an answer
+ * whose code is in OWN_LINES_SENTENCE_CODES goes out as written.
+ */
+export function agentApiErrorOneLine(_req: Request, res: Response, next: NextFunction): void {
+  const json = res.json.bind(res);
+  res.json = ((body?: unknown) => json(res.statusCode >= 400 ? errorBodyOneLine(body) : body)) as Response["json"];
+  next();
+}
+
+/**
+ * Codes whose sentence is Raft's own text on several lines, with a command on
+ * a line of its own, written without refuse(). Folding it would put the
+ * command in the middle of the sentence. A code is listed only when its one
+ * builder folds every value it embeds, and has rows in
+ * services/columnZeroRefusalGuard.test.ts that print it through this wrapper.
+ * `task_v2_use_create`: services/taskV2UseCreate.ts (shared
+ * formatTaskV2ConvertRefusal, formatTaskV2ClaimByMessageRefusal). The
+ * exemption now applies only to a caller that does not declare
+ * `column-zero@1`: a CLI from before that token prints only `error` for this
+ * code, so the whole text still travels there for it. A caller that declares
+ * the token is answered through refuse() in two parts (a one-line sentence,
+ * the commands in `suggestedNextAction`; services/taskV2UseCreate.ts), and
+ * its `error` has no break for this list to keep. The list is deleted when
+ * the task routes get a minimum CLI version, and no second code is added to
+ * it: a new several-line refusal is written in two parts from the start.
+ */
+export const OWN_LINES_SENTENCE_CODES: ReadonlySet<string> = new Set([TASK_V2_USE_CREATE_ERROR_CODE]);
+
+/** `body` with its `error` and `message` sentences on one line; the same object when neither holds a break. */
+export function errorBodyOneLine(body: unknown): unknown {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return body;
+  const code = (body as { code?: unknown }).code;
+  if (typeof code === "string" && OWN_LINES_SENTENCE_CODES.has(code)) return body;
+  const sentences = body as { error?: unknown; message?: unknown };
+  const folded: { error?: string; message?: string } = {};
+  for (const key of ["error", "message"] as const) {
+    const value = sentences[key];
+    if (typeof value !== "string") continue;
+    const oneLine = oneLineValue(value);
+    if (oneLine !== value) folded[key] = oneLine;
+  }
+  return Object.keys(folded).length > 0 ? { ...body, ...folded } : body;
 }
 
 /** The span code for a task status change the task service refused (its message is free text). */

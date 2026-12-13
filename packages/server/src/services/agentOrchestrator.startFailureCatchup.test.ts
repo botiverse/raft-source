@@ -17,11 +17,12 @@ import { eq } from "drizzle-orm";
 import { DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1, DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1, type AgentMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { agents, machines, serverMembers, servers, tasks, users } from "../db/schema";
+import { agents, machines, reminders, serverMembers, servers, tasks, users } from "../db/schema";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { AgentOrchestrator, RESUME_CATCHUP_UNAVAILABLE_PROMPT } from "./agentOrchestrator";
 import * as agentRuntimeProfileService from "./agentRuntimeProfileService";
 import * as channelService from "./channelService";
+import { createFeatureFlag, WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY } from "./featureFlagService";
 import * as messageService from "./messageService";
 import { createMessage, deliverMessageToAgent } from "./messageService";
 import { seedRunningConnection } from "../test/machineConnectionFixture";
@@ -475,6 +476,67 @@ test("#wg-ax:#60: cold-start catch-up uses newest-first only for Computers adver
       before_seq: posted[3]!.seq,
     });
     assert.equal(newestStart.resumeMessages?.[1]?.catchup_skipped_earlier, undefined);
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("#proj-runtime:#128: activeWorkbench is gated behind default-off wake_recycle_workbench and bounds reminders in SQL", async ({ db: _db }) => {
+  const { owner, server, machine, agent, dm, handle } = await seedWithOpenTasks("kimi-session-128-wb");
+  const now = Date.now();
+  await getDb().insert(reminders).values([
+    ...Array.from({ length: 6 }, (_, i) => ({
+      serverId: server.id,
+      ownerAgentId: agent.id,
+      title: `Upcoming reminder ${i + 1}`,
+      fireAt: new Date(now + (i + 1) * 600_000),
+      status: "scheduled" as const,
+      createdByType: "agent" as const,
+      createdById: agent.id,
+    })),
+    {
+      serverId: server.id,
+      ownerAgentId: agent.id,
+      title: "Far future reminder",
+      fireAt: new Date(now + 72 * 3600_000),
+      status: "scheduled",
+      createdByType: "agent",
+      createdById: agent.id,
+    },
+  ]);
+
+  const orchestrator = new CapturingOrchestrator();
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    const [ownerRow] = await getDb().select({ id: users.id, name: users.name }).from(users).where(eq(users.id, owner.id));
+    const msg1 = await createMessage(dm.id, "user", owner.id, "flag off check");
+    assert.equal((await orchestrator.startAgent(agent.id, { wakeMessage: wakeFor(dm.id, ownerRow!, msg1) })).outcome, "dispatched");
+    const offStart = orchestrator.starts.at(-1)!;
+    assert.equal("openTasks" in offStart, false);
+    assert.equal("activeWorkbench" in offStart, false, "default-off wake_recycle_workbench must not attach activeWorkbench");
+
+    await createFeatureFlag({
+      key: WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY,
+      randomizationUnit: "server",
+      defaultEnabled: true,
+    });
+    await orchestrator.stopAgent(agent.id);
+    await getDb().update(agents).set({ status: "inactive" }).where(eq(agents.id, agent.id));
+    (orchestrator as any).updateCache(agent.id, { status: "inactive" });
+    const msg2 = await createMessage(dm.id, "user", owner.id, "flag on check");
+    assert.equal((await orchestrator.startAgent(agent.id, { wakeMessage: wakeFor(dm.id, ownerRow!, msg2) })).outcome, "dispatched");
+    const onStart = orchestrator.starts.at(-1)!;
+    assert.equal("openTasks" in onStart, false, "openTasks stays empty-wake only");
+    assert.deepEqual(onStart.activeWorkbench?.tasks, {
+      tasks: [
+        { ref: `dm:@${handle}:#1`, title: "Finish the rollout", status: "in_progress" },
+        { ref: `dm:@${handle}:#2`, title: "Write the follow-up", status: "todo" },
+      ],
+      more: 0,
+    });
+    assert.equal(onStart.activeWorkbench?.reminders?.items.length, 5, "SQL limit caps upcoming reminders to 5");
+    assert.equal(onStart.activeWorkbench?.reminders?.items[0]?.summary, "Upcoming reminder 1");
+    assert.equal(onStart.activeWorkbench?.reminders?.hasMore, true, "6th upcoming reminder flips hasMore via LIMIT+1");
   } finally {
     await orchestrator.shutdown();
   }

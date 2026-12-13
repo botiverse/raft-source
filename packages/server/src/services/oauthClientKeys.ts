@@ -1,8 +1,7 @@
 import { eq, sql, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { oauthClientKeyAliases, oauthClients, officialAppRegistry } from "../db/schema";
+import { oauthAccessTokens, oauthClientKeyAliases, oauthClients, officialAppRegistry } from "../db/schema";
 import { RefusalError } from "../lib/refusal";
-import { assistantAllowedIntegrationClientId } from "./assistantIntegrations";
 import { enforceOAuthClientKeyRenameRate } from "./oauthClientKeyRenameLimits";
 
 // RFC 084 §4: an App's client key resolves to that App, and a key once used is
@@ -51,18 +50,12 @@ export const LEGACY_OAUTH_SCOPE_ALLOWLIST: Record<string, readonly string[]> = {
  * tombstone, even by its own Server.
  */
 function clientKeyCarriesStringTrust(key: string): boolean {
-  return Object.hasOwn(LEGACY_OAUTH_SCOPE_ALLOWLIST, key) || key === assistantAllowedIntegrationClientId();
+  return Object.hasOwn(LEGACY_OAUTH_SCOPE_ALLOWLIST, key) || key === reminderAppClientKey();
 }
 
-/**
- * The uuid of the App the deployment names as Reminder, or null when it has
- * none. The key resolves through its aliases, so the trust follows the App
- * through a rename while the deployment's setting keeps the old id.
- */
-export async function assistantAllowedOAuthClientUuid(env: NodeJS.ProcessEnv = process.env, executor: DatabaseExecutor = getDb()): Promise<string | null> {
-  const key = assistantAllowedIntegrationClientId(env);
-  if (!key) return null;
-  return (await resolveOAuthClientByKey(key, executor))?.id ?? null;
+/** The client id this deployment names the Reminder app by (REMINDER_APP_CLIENT_ID), or null when it has none. */
+function reminderAppClientKey(env: NodeJS.ProcessEnv = process.env): string | null {
+  return env.REMINDER_APP_CLIENT_ID?.trim() || null;
 }
 
 /** The App holding `key`: as a current key first, then as an alias. A tombstone holds nothing. */
@@ -76,6 +69,25 @@ function keyHolderId(key: string): SQL<string | null> {
 /** The WHERE condition of a lookup by key, for one that needs joins, more conditions or a row lock. */
 export function oauthClientHasKey(key: string): SQL {
   return sql`${oauthClients.id} = ${keyHolderId(key)}`;
+}
+
+/**
+ * The client id an access token was issued under, for a select that joins the
+ * token's App (`oauth_clients` on `oauth_access_tokens.client_id`): the id the
+ * App presented at issue (`issued_client_key`, the ID token's `aud`) while it
+ * is still one of this App's ids, else the App's current id. A token from
+ * before the column has none and answers the current id. A used key stays the
+ * App's alias for good, so the fallback is only a guard: it never answers an
+ * id another App holds.
+ */
+export function tokenIssuedClientKey(): SQL<string> {
+  const issued = oauthAccessTokens.issuedClientKey;
+  return sql<string>`coalesce(
+    case when ${issued} = ${oauthClients.clientId}
+      or exists (select 1 from oauth_client_key_aliases issued_alias where issued_alias.key = ${issued} and issued_alias.client_id = ${oauthClients.id})
+    then ${issued} end,
+    ${oauthClients.clientId}
+  )`;
 }
 
 export interface ResolvedOAuthClientKey {
@@ -288,13 +300,13 @@ export async function renameOAuthClientKey(tx: DatabaseExecutor, input: {
 
   // The key the deployment names Reminder by: only the App it names may hold it,
   // and that App always keeps it as an alias, or the deployment would lose its Reminder.
-  const assistantKey = assistantAllowedIntegrationClientId();
-  if (newKey === assistantKey) {
+  const reminderKey = reminderAppClientKey();
+  if (newKey === reminderKey) {
     const [alias] = await tx.select({ clientId: oauthClientKeyAliases.clientId }).from(oauthClientKeyAliases).where(eq(oauthClientKeyAliases.key, newKey)).limit(1);
     if (alias?.clientId !== input.clientId) throw renameRefusal(409, "CLIENT_KEY_CARRIES_TRUST", CLIENT_KEY_CARRIES_TRUST_MESSAGE);
   }
 
-  const keepsOldKey = client.firstUsedAt !== null || oldKey === assistantKey;
+  const keepsOldKey = client.firstUsedAt !== null || oldKey === reminderKey;
   try {
     await tx.execute(sql`SELECT public.oauth_client_change_key(
       ${input.clientId}::uuid, ${newKey}, ${keepsOldKey}, ${input.actor.type}, ${input.actor.id}::uuid, 'api', NULL

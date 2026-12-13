@@ -109,6 +109,33 @@ test("links within the page, outside links, downloads and handled clicks keep th
   }
 });
 
+test("a content link (data-web-link) nothing handled goes to the one link decision (openWebLink); its own-app, unmarked and handled links do not (#proj-workspace:#506)", () => {
+  const { win, doc } = child([
+    "<a id='web' href='https://example.com/spec' target='_blank' data-web-link>spec</a>",
+    "<a id='own' href='/s/acme/c/random' data-web-link>random</a>",
+    "<a id='plain' href='https://example.com/plain' target='_blank'>plain</a>",
+    "<a id='handled' href='https://example.com/handled' target='_blank' data-web-link>handled</a>",
+  ].join(""));
+  const { navigated, routing: deps } = routing();
+  const handed: Array<[string, string]> = [];
+  doc.getElementById("handled")!.addEventListener("click", (event) => event.preventDefault());
+  const stop = installObjectWindowLinkRouting(doc, { ...deps, openWebLink: (anchor, event) => {
+    handed.push([anchor.id, event.type]);
+    event.preventDefault();
+  } });
+  try {
+    assert.equal(click(win, doc.getElementById("web")!), true);
+    assert.equal(click(win, doc.getElementById("web")!, { button: 1 }), true, "a middle click too");
+    click(win, doc.getElementById("own")!);
+    assert.equal(click(win, doc.getElementById("plain")!), false, "an unmarked link keeps its default");
+    click(win, doc.getElementById("handled")!);
+    assert.deepEqual(handed, [["web", "click"], ["web", "auxclick"]]);
+    assert.deepEqual(navigated, ["/s/acme/c/random"], "an own-app link is still the main window's");
+  } finally {
+    stop();
+  }
+});
+
 test("a press in the object window notes a navigation intent, used up once and only for a short while", () => {
   const { win, doc } = child("<button id='open'>Open</button><input id='field'>");
   const { routing: deps } = routing();

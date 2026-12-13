@@ -2,7 +2,6 @@ import { useCallback, useRef, useMemo } from "react";
 import { trackNavEntrySelected } from "../../../analytics/navigation";
 import { useMobileBack } from "../../../hooks/useAppNavigate";
 import { useTabRootScroll } from "../../../hooks/useTabRootScroll";
-import { useRememberedAssistantShown } from "../../../components/layout/useRememberedSidebarEntry";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import type { SidebarRoute } from "./useSidebarRoute";
@@ -12,12 +11,12 @@ import type { SidebarRoute } from "./useSidebarRoute";
  * of earlier Sidebar hooks, which are stable across renders. */
 /**
  * The phone Home bar's state (server switcher, Back on a pushed page) and the
- * Saved, Drafts and Assistant entries.
+ * Saved and Drafts entries.
  */
 export function useSidebarHomeEntries(mobileInline: boolean | undefined, data: SidebarData, view: SidebarViewState, route: SidebarRoute) {
-  const { formatMessage, navigate, nav, location, sidebarScrollRef } = data;
+  const { formatMessage, nav, location, sidebarScrollRef } = data;
   const { setShowServerMenu, railMode } = view;
-  const { serverSlug, pathBase } = route;
+  const { pathBase } = route;
 
   const closeServerMenu = useCallback(() => setShowServerMenu(false), []);
   // The phone workspace switcher hangs from the whole Home bar.
@@ -46,16 +45,9 @@ export function useSidebarHomeEntries(mobileInline: boolean | undefined, data: S
     else trackNavEntrySelected("saved", "sidebar", location.pathname.endsWith("/saved"));
     nav.toSaved();
   }, [location.pathname, mobileInline, nav]);
-  // Until the assistant API answers, as last time here (useRememberedSidebarEntry).
-  const showAssistantEntry = useRememberedAssistantShown();
-  // Only the phone's Home shows this row (the rail has the desktop entry).
-  const openAssistantEntry = useCallback(() => {
-    trackNavEntrySelected("assistant", "mobile_home_shortcuts", false);
-    if (serverSlug) navigate(`/s/${serverSlug}/assistant`);
-  }, [navigate, serverSlug]);
   return {
     closeServerMenu, mobileHeadRef, isServerPushedPage, backFromServerPage, backFromServerPageProps,
-    openDrafts, openSaved, showAssistantEntry, openAssistantEntry,
+    openDrafts, openSaved,
   };
 }
 

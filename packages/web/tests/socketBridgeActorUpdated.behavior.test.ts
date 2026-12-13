@@ -50,11 +50,15 @@ afterEach(() => {
   useAgentStore.setState(useAgentStore.getInitialState(), true);
 });
 
-function pushActorUpdated(payload: unknown) {
+function push(event: string, payload: unknown) {
   const bindings = buildMainLayoutSocketBindings(socket, () => undefined, async () => undefined, () => undefined, () => undefined);
-  const binding = bindings.find((candidate) => candidate.event === "actor:updated");
-  assert.ok(binding, "missing actor:updated binding");
+  const binding = bindings.find((candidate) => candidate.event === event);
+  assert.ok(binding, `missing ${event} binding`);
   binding.handler(payload);
+}
+
+function pushActorUpdated(payload: unknown) {
+  push("actor:updated", payload);
 }
 
 const valid = {
@@ -105,5 +109,11 @@ test("actor:updated ignores malformed payloads and humans", () => {
 test("actor:updated without a signed-in scope writes nothing", () => {
   setActorScopeUserIdGetter(null);
   pushActorUpdated(valid);
+  assert.equal(actorsTable.get(scope, actorKey("agent", AGENT_ID)), undefined);
+});
+
+test("actor:invalidated drops the agent's row in the current scope", () => {
+  actorsTable.upsert(scope, [{ kind: "agent", id: AGENT_ID, homeServerId: PEER_SERVER_ID, name: "peer-bot", displayName: "Peer Bot", avatarUrl: null }]);
+  push("actor:invalidated", { actors: [{ kind: "agent", id: AGENT_ID }] });
   assert.equal(actorsTable.get(scope, actorKey("agent", AGENT_ID)), undefined);
 });

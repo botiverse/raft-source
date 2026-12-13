@@ -13,6 +13,7 @@ import {
   type RuntimeInstallPlan,
   type RuntimeInstallResult,
 } from "@botiverse/raft-shared";
+import { withRaftRuntimeFloor } from "./raftRuntimeFloor";
 
 /**
  * Installs a runtime that is not on this Computer when a person pressed
@@ -248,10 +249,10 @@ function raftFailureReason(exitCode: number | null, output: string, after: Insta
 
 /**
  * Runtimes with nothing to install from the web: Kimi Code runs on the
- * bundled SDK (it moves with the Computer), Pi signs in per provider on its
- * own store and is not a CLI Raft installs.
+ * bundled SDK (it moves with the Computer). Pi runs on the user-installed
+ * `pi` CLI (`@earendil-works/pi-coding-agent`), which OAR 0.139+ installs.
  */
-const NOT_INSTALLABLE: ReadonlySet<RuntimeAuthRuntime> = new Set(["kimi", "pi"]);
+const NOT_INSTALLABLE: ReadonlySet<RuntimeAuthRuntime> = new Set(["kimi"]);
 
 /** The release line Install puts on a runtime that has several (OAR `installLines`): new OpenCode installs are 2.x (tygg, #oar-raft:#41). */
 const INSTALL_LINES: Readonly<Partial<Record<RuntimeAuthRuntime, string>>> = { opencode: "v2" };
@@ -263,7 +264,7 @@ function installLineOf(id: RuntimeAuthRuntime, runtime: Pick<Runtime, "installLi
   return line && runtime.installLines.some((entry) => entry.line === line) ? line : null;
 }
 
-/** Whether to load the runtime at all to ask `runtimeInstallable` (Kimi Code and Pi never are). */
+/** Whether to load the runtime at all to ask `runtimeInstallable` (Kimi Code never is). */
 export function runtimeMayBeInstallable(id: RuntimeAuthRuntime): boolean {
   return !NOT_INSTALLABLE.has(id);
 }
@@ -352,7 +353,7 @@ export class RuntimeInstallHost {
     if (!runtime.install || !runtime.installPlan) return { ok: false, unsupported: { kind: "unsupported", reason: "bundled" } };
     // Lines but not the one Raft installs: no line, so OAR answers `line_required` (Raft never picks another).
     const line = installLineOf(runtimeId, runtime) ?? undefined;
-    return { ok: true, installPlan: runtime.installPlan.bind(runtime), install: runtime.install.bind(runtime), installation: runtime.installation?.bind(runtime), line };
+    return { ok: true, installPlan: runtime.installPlan.bind(runtime), install: runtime.install.bind(runtime), installation: installationWithRaftFloor(runtimeId, runtime), line };
   }
 
   private async readPlan(runtimeId: RuntimeAuthRuntime): Promise<RuntimeInstallPlan> {
@@ -408,6 +409,12 @@ export class RuntimeInstallHost {
     });
     this.deps.send({ type: "machine:runtime:install:result", requestId, result });
   }
+}
+
+/** OAR's probe of this runtime with Raft's own floors applied (withRaftRuntimeFloor), for the trace of a failed install. */
+function installationWithRaftFloor(runtimeId: RuntimeAuthRuntime, runtime: Runtime): InstallationProbe | undefined {
+  const probe = runtime.installation?.bind(runtime);
+  return probe ? async (options) => withRaftRuntimeFloor(runtimeId, await probe(options)) : undefined;
 }
 
 /**

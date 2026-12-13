@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { useIntl } from "react-intl";
 import { Navigate, useNavigate } from "react-router-dom";
 import { Button } from "@botiverse/raft-ui";
@@ -6,6 +6,7 @@ import { MessageIcon } from "@botiverse/ricons";
 import AppEmptyState from "../../components/ui/EmptyState";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useServerStore } from "../../store/serverStore";
+import { signalServerViewContentReady } from "../../observability/viewSwitchSpan";
 import { ChannelAccessLost } from "./ChannelAccessLost";
 import { ChatPanel } from "./ChatPanel";
 
@@ -19,12 +20,19 @@ import { ChatPanel } from "./ChatPanel";
  * draft or a path remembered from before goes to the server's root, which
  * opens that channel (or, with none, GuestNoChannel).
  */
+function NoChannelFallback() {
+  useEffect(() => {
+    signalServerViewContentReady();
+  }, []);
+  return <ChatPanel channel={null} />;
+}
+
 export function NoConversation({ unavailable = false }: { unavailable?: boolean }) {
   const guest = useServerPermissions().role === "guest";
   const slug = useServerStore((s) => s.current?.slug);
   if (guest && slug) return <Navigate to={`/s/${slug}`} replace />;
   if (unavailable) return <ChannelAccessLost unavailable />;
-  return <ChatPanel channel={null} />;
+  return <NoChannelFallback />;
 }
 
 /**
@@ -44,6 +52,9 @@ export function GuestNoChannel() {
     if (slug) navigate(`/s/${slug}/settings`);
   }, [navigate, slug]);
   const name = server?.name ?? "";
+  useEffect(() => {
+    signalServerViewContentReady();
+  }, []);
 
   return (
     <AppEmptyState

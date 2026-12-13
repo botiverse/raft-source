@@ -40,10 +40,10 @@ export function socketUserServerRoom(userId: string, serverId: string): string {
  * The room for every server-wide event about one agent: directory events
  * (`agent:created`, `agent:updated`, `agent:deleted`, the archive's update),
  * `agent:activity`, `agent:session` and `agent:seen`. The whole server's
- * members, except for a personal assistant, whose events reach only its
- * owner's sockets on this server. Nobody else may find another person's
- * assistant (agentFindableBy), not even by an id in an event, nor learn when
- * its owner is using it.
+ * members, except for a legacy personal assistant row (assistantOwnerUserId
+ * set), whose events reach only its owner's sockets on this server: nobody
+ * else may learn of it, not even by an id in an event. Until P5 drops the
+ * column (#proj-assistant:#41 P5), pass the agent's assistantOwnerUserId.
  */
 export function agentEventRoom(serverId: string, assistantOwnerUserId: string | null | undefined): string {
   return assistantOwnerUserId ? socketUserServerRoom(assistantOwnerUserId, serverId) : `server:${serverId}`;
@@ -52,8 +52,8 @@ export function agentEventRoom(serverId: string, assistantOwnerUserId: string | 
 /**
  * agentEventRoom for the coarse activity state (AGENT_ACTIVITY_STATE_EVENT),
  * which goes to the capable clients only: the server's capable room, or for a
- * personal assistant its owner's sockets on this server (Socket.IO has no
- * intersection of rooms; a client without the capability ignores the event).
+ * legacy personal assistant row its owner's sockets on this server (Socket.IO
+ * has no intersection of rooms; a client without the capability ignores it).
  */
 export function agentActivityStateRoom(serverId: string, assistantOwnerUserId: string | null | undefined): string {
   return assistantOwnerUserId ? agentEventRoom(serverId, assistantOwnerUserId) : agentActivityCapableServerRoom(serverId);

@@ -6,7 +6,7 @@ import { holdTestSlotForThisRun, runsOnce } from "../../scripts/vitest/testSlot"
 import { useDevRunEnv } from "../../scripts/dev/raftdev-cache";
 import { defaultTestIncludes } from "./scripts/testLocations";
 import { reactCompilerPlugins } from "./scripts/reactCompilerSwitch";
-import { sharedDepsOptimizer } from "./scripts/sharedDepsOptimizer";
+import { sharedDepsOptimizerPlugin } from "./scripts/sharedDepsOptimizer";
 
 // Dev trace (scripts/vitest/devTraceReporter.ts): loaded lazily so that a
 // problem in it can never stop this config from loading.
@@ -77,7 +77,15 @@ export default defineConfig({
   root: webRoot,
   // RAFT_WEB_REACT_COMPILER=1 runs the tests against compiled components, as the
   // staging web build ships them (scripts/reactCompilerSwitch.ts); nothing otherwise.
-  plugins: [...devTrace, ...(ci ? [] : [runRecord]), reactCompilerPlugins(process.env, webRoot, { everyEnvironment: true })],
+  // sharedDepsOptimizerPlugin pre-bundles @botiverse/raft-shared and raft-ui once per run
+  // unless watch mode or module-graph test selection (--changed, related,
+  // --since-last-run, recordDependencies) is active (scripts/sharedDepsOptimizer.ts).
+  plugins: [
+    ...devTrace,
+    ...(ci ? [] : [runRecord]),
+    sharedDepsOptimizerPlugin({ webRoot, watching: !runsOnce() }),
+    reactCompilerPlugins(process.env, webRoot, { everyEnvironment: true }),
+  ],
   resolve: {
     alias: [{ find: /^\.\/fakeArtifactSourceSlot$/, replacement: testFakeArtifactSourceSlot }, ...assertAliases],
   },
@@ -93,9 +101,6 @@ export default defineConfig({
     restoreMocks: true,
     pool: "forks",
     isolate: true,
-    // @botiverse/raft-shared pre-bundled once per run; off in watch mode
-    // (scripts/sharedDepsOptimizer.ts, which says how vi.mock is affected).
-    deps: sharedDepsOptimizer({ webRoot, watching: !runsOnce() }),
     // CodeMirror's packages share one @codemirror/state by identity (instanceof
     // checks): run them all through Vite, never half of them as Node's own
     // imports, or a test sees two copies (the live Markdown editor, #triage:#671).

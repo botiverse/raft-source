@@ -5,8 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 
 const PG_URL = process.env.SLACK_VERIFIED_INGRESS_REAL_PG_URL;
 const REQUIRED = process.env.SLACK_VERIFIED_INGRESS_REAL_PG_REQUIRED === "1";
@@ -31,7 +30,7 @@ test("migration waits on inbound before locking hot author tables (real PG)", { 
     await admin.query(`CREATE DATABASE "${name}"`);
     const target = new URL(PG_URL); target.pathname = `/${name}`;
     const pool = new pg.Pool({ connectionString: target.toString() });
-    try { await migrate(drizzle(pool), { migrationsFolder: dir }); } finally { await pool.end(); }
+    try { await migrateRealPgTestDatabase(pool, dir); } finally { await pool.end(); }
     const sql = readFileSync(join(MIGRATIONS, "0506_slack_verified_ingress.sql"), "utf8");
     const statements = sql.split("--> statement-breakpoint").filter(item => item.trim());
     const authorStatements = statements.filter(item => /ALTER TABLE "external_(?:actor_projections|message_author_facts)" (?:DROP CONSTRAINT|ADD COLUMN)/u.test(item));

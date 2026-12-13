@@ -66,6 +66,7 @@ export async function runDiagnosticsExport(opts: {
     info(`Included ${manifest.files.length} file(s) plus status and manifest; ${manifest.skipped.length} left out (reasons in manifest.json).`);
     info("Secrets are masked on a best-effort basis. The bundle holds log lines from every agent on this Computer, including runtime error output; check it before you share it.");
     if (result.pruned.length > 0) info(`Removed ${result.pruned.length} older bundle(s); the newest 5 are kept.`);
+    info("To send it to the Raft team, attach this file in Raft under Settings → Feedback → New feedback:");
     info(result.path);
   });
 }

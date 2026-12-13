@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 // The channel → joint conversion's scheduling (RFC 073 durable tasks; design
 // #wg-rbac:#114). channel_conversion_jobs keeps the business state (phase,
 // progress, epoch); a durable task `channel_conversion.drive` per job, payload
@@ -378,14 +379,15 @@ export function startChannelConversionTaskLane(input: {
   onSliceEnd?: (changed: boolean) => void;
 }): { stop(): void; wake(): void } {
   const registry = createChannelConversionTaskRegistry({ onProgress: input.onProgress, onSliceEnd: input.onSliceEnd, rule: CHANNEL_CONVERSION_LANE_RULE });
-  // Always on, as the other registered lanes: channel_conversion_online_move_v1
-  // stays the kill switch for how a conversion starts, not for driving one.
+  // Always on, as the other registered lanes.
   const recovery = startDurableTaskRecovery({
     registry, tracer: input.tracer, enabled: true,
     intervalMs: CHANNEL_CONVERSION_LANE_INTERVAL_MS, maintenanceIntervalMs: CHANNEL_CONVERSION_LANE_MAINTENANCE_MS,
   });
   let backfilling = false;
+  const ready = primaryJobReady();
   const backfill = async () => {
+    if (!ready()) return;
     if (backfilling) return;
     backfilling = true;
     try {

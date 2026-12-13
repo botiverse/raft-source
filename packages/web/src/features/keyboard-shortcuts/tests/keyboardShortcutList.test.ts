@@ -1,13 +1,10 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { SHORTCUT_GROUPS, assistantOtterCombo, visibleShortcutGroups } from "../keyboardShortcutList";
+import { SHORTCUT_GROUPS, visibleShortcutGroups } from "../keyboardShortcutList";
 import type { ShortcutKeys } from "../keyboardShortcutList";
 import { formatShortcut, isCommentOtherActionShortcut, isDraftRedoShortcut, isDraftUndoShortcut, isShortcutHelpShortcut, keyboardPlatform, shortcutKeyNames } from "../../../utils/keyboardShortcuts";
 import type { KeyboardShortcutEvent, ShortcutCombo } from "../../../utils/keyboardShortcuts";
-import { ASSISTANT_OTTER_SHORTCUT_DEFAULT, matchesAssistantOtterShortcut, parseAssistantOtterShortcut } from "@botiverse/raft-shared";
-import { matchComboPhysical } from "../../shortcuts/match";
-import { getShortcutCommand } from "../../shortcuts/registry";
 
 // The panel's list is the one place the app says which keys do what. These
 // checks keep it honest against the code that handles the keys.
@@ -67,23 +64,6 @@ test("a row's matcher is the one its handler file calls, or the handler takes th
   }
 });
 
-test("the otter row shows the account's default otter shortcut, and its handler matches it by the physical key", () => {
-  // matchesAssistantOtterShortcut reads KeyboardEvent.code (Period), not the
-  // character, so the row is checked against the shared default here.
-  const row = rows.find((candidate) => candidate.id === "assistant-otter")!;
-  assert.deepEqual(row.keys, [{ mod: true, shift: true, key: "." }]);
-  const shortcut = parseAssistantOtterShortcut(ASSISTANT_OTTER_SHORTCUT_DEFAULT)!;
-  assert.deepEqual(shortcut, { modifiers: ["Mod", "Shift"], code: "Period" });
-  assert.equal(matchesAssistantOtterShortcut({ code: "Period", metaKey: true, shiftKey: true }, shortcut, true), true, "⌘⇧. on a Mac");
-  assert.equal(matchesAssistantOtterShortcut({ code: "Period", ctrlKey: true, shiftKey: true }, shortcut, false), true, "Ctrl+Shift+. elsewhere");
-  // Through the registry since #proj-frontend:#37: its command matches by the physical key (matchComboPhysical).
-  const source = readFileSync(resolve(REPO_ROOT, row.handler), "utf8");
-  assert.match(source, /\buseShortcut\(\s*"assistant-otter"/, `${row.handler} no longer takes useShortcut("assistant-otter")`);
-  assert.equal(getShortcutCommand("assistant-otter").physical, true);
-  assert.equal(matchComboPhysical({ key: ":", code: "Period", ctrlKey: true, shiftKey: true }, row.keys[0] as ShortcutCombo, "other"), true, "German ⇧. types :");
-  assert.equal(matchComboPhysical({ key: ".", code: "Comma", ctrlKey: true, shiftKey: true }, row.keys[0] as ShortcutCombo, "other"), false, "a key typing . elsewhere isn't it");
-});
-
 test("an Artifact's draft undo and redo, and a comment box's other action, keep apart from their neighbours", () => {
   // ArtifactReviewParts: either modifier on every platform (its handler never read the platform).
   for (const mod of ["metaKey", "ctrlKey"] as const) {
@@ -101,24 +81,12 @@ test("an Artifact's draft undo and redo, and a comment box's other action, keep 
   assert.equal(isCommentOtherActionShortcut({ key: "Enter" }), false, "Enter alone does the box's Enter action");
 });
 
-test("the otter row draws the person's own shortcut: a letter, a digit or punctuation, with its modifiers", () => {
-  assert.deepEqual(assistantOtterCombo({ modifiers: ["Mod", "Shift"], code: "Period" }), { mod: true, alt: false, shift: true, key: "." });
-  assert.deepEqual(assistantOtterCombo({ modifiers: ["Mod", "Alt"], code: "KeyO" }), { mod: true, alt: true, shift: false, key: "O" });
-  assert.deepEqual(assistantOtterCombo({ modifiers: ["Mod", "Shift"], code: "Digit8" }), { mod: true, alt: false, shift: true, key: "8" });
-  assert.deepEqual(assistantOtterCombo({ modifiers: ["Mod", "Shift"], code: "Backslash" }), { mod: true, alt: false, shift: true, key: "\\" });
-  assert.equal(assistantOtterCombo({ modifiers: ["Mod"], code: "F13" }), null);
-  const otterRow = (assistantOtter: Parameters<typeof visibleShortcutGroups>[0]["assistantOtter"]) => visibleShortcutGroups({ apple: true, desktopApp: false, assistantOtter })
-    .flatMap((group) => group.rows).find((row) => row.id === "assistant-otter");
-  assert.equal(otterRow(null), undefined, "no row without an assistant, with its switch off or the shortcut off");
-  assert.deepEqual(otterRow({ mod: true, alt: true, key: "O" })?.keys, [{ mod: true, alt: true, key: "O" }], "the person's binding, not the default");
-});
-
 test("the desktop app's rows are the accelerators its menus set", () => {
   const source = (id: string) => readFileSync(resolve(REPO_ROOT, rows.find((row) => row.id === id)!.handler), "utf8");
   assert.match(source("open-settings"), /accelerator: "CmdOrCtrl\+,"/, "Settings… is ⌘, / Ctrl+,");
   assert.match(source("history"), /back: "CmdOrCtrl\+\[", forward: "CmdOrCtrl\+\]"/, "History on a Mac: ⌘[ / ⌘]");
   assert.match(source("history-other"), /back: "Alt\+Left", forward: "Alt\+Right"/, "elsewhere: Alt+← / Alt+→");
-  const ids = (apple: boolean) => visibleShortcutGroups({ apple, desktopApp: true, assistantOtter: null }).flatMap((group) => group.rows.map((row) => row.id));
+  const ids = (apple: boolean) => visibleShortcutGroups({ apple, desktopApp: true }).flatMap((group) => group.rows.map((row) => row.id));
   assert.equal(ids(true).includes("history") && !ids(true).includes("history-other"), true);
   assert.equal(ids(false).includes("history-other") && !ids(false).includes("history"), true);
 });
@@ -153,7 +121,7 @@ test("a row's keys are KbdShortcut key names, a cap each; the keys are KeyboardE
   assert.deepEqual(keysOf("resize-big-steps"), [[["shift", "ArrowLeft"], ["shift", "ArrowRight"]], [["shift", "ArrowUp"], ["shift", "ArrowDown"]]]);
   for (const row of rows) {
     for (const combo of row.keys.flatMap(combosOf)) {
-      assert.ok(combo.key.length === 1 || /^(Enter|Arrow(Up|Down|Left|Right)|F\d{1,2})$/.test(combo.key), `${row.id}: ${combo.key} is not a key name KbdShortcut and the browser share`);
+      assert.ok(combo.key.length === 1 || /^(Enter|Tab|Arrow(Up|Down|Left|Right)|F\d{1,2})$/.test(combo.key), `${row.id}: ${combo.key} is not a key name KbdShortcut and the browser share`);
     }
   }
 });
@@ -174,9 +142,9 @@ test("a menu's shortcut is one string the platform's way: symbols on Apple platf
 
 test("the web hides the desktop app's rows (workspaces, ⌘W); ⌘↑ / ⌘↓ is on Apple platforms only", () => {
   const ids = (groups: ReturnType<typeof visibleShortcutGroups>) => groups.flatMap((group) => group.rows.map((row) => row.id));
-  const webMac = visibleShortcutGroups({ apple: true, desktopApp: false, assistantOtter: null });
-  const webWindows = visibleShortcutGroups({ apple: false, desktopApp: false, assistantOtter: null });
-  const desktopWindows = visibleShortcutGroups({ apple: false, desktopApp: true, assistantOtter: null });
+  const webMac = visibleShortcutGroups({ apple: true, desktopApp: false });
+  const webWindows = visibleShortcutGroups({ apple: false, desktopApp: false });
+  const desktopWindows = visibleShortcutGroups({ apple: false, desktopApp: true });
 
   assert.equal(webMac.some((group) => group.id === "workspaces"), false, "an empty group is dropped, its title too");
   assert.equal(ids(webMac).includes("switch-workspace"), false);
@@ -184,14 +152,21 @@ test("the web hides the desktop app's rows (workspaces, ⌘W); ⌘↑ / ⌘↓ i
   assert.equal(ids(webWindows).includes("jump-ends"), false);
   assert.equal(ids(webMac).includes("close-preview"), false, "⌘W closes the browser tab on the web (Artea: desktop app only)");
   assert.equal(ids(desktopWindows).includes("close-preview"), true);
-  assert.equal(ids(webMac).length, 21, "21 rows on the web on a Mac, without an assistant");
-  assert.equal(ids(webWindows).length, 20, "and 20 on Windows / Linux");
-  assert.equal(ids(visibleShortcutGroups({ apple: true, desktopApp: false, assistantOtter: { mod: true, shift: true, key: "." } })).length, 22, "22 with the otter's row");
+  assert.equal(ids(webMac).length, 27, "27 rows on the web on a Mac");
+  assert.equal(ids(webWindows).length, 26, "and 26 on Windows / Linux");
+  assert.equal(ids(webMac).includes("voice-dictation"), false, "voice dictation row is hidden when voice_dictation_v1 is off");
+  const withDictation = visibleShortcutGroups({ apple: true, desktopApp: false, voiceDictation: true });
+  const dictationRow = withDictation.find((group) => group.id === "message-box")?.rows.find((row) => row.id === "voice-dictation");
+  assert.ok(dictationRow, "voice dictation row shows under Message box when voice_dictation_v1 is on");
+  assert.deepEqual(dictationRow.keys, [{ mod: true, shift: true, key: "S" }]);
+  assert.equal(dictationRow.label, "keyboardShortcuts.voiceDictation");
+  assert.equal(dictationRow.where, "keyboardShortcuts.voiceDictation.where");
+  assert.match(readFileSync(resolve(REPO_ROOT, dictationRow.handler), "utf8"), /\bmatchesShortcut\([^)]*"voice-dictation"/);
   assert.deepEqual(desktopWindows.at(-1)?.rows.map((row) => row.id), ["switch-workspace", "step-workspace"]);
 });
 
 test("the message box's rows follow the account's send key (#triage:#210)", () => {
-  const messageBox = (composerSendKey?: "enter" | "mod_enter") => visibleShortcutGroups({ apple: true, desktopApp: false, assistantOtter: null, composerSendKey })
+  const messageBox = (composerSendKey?: "enter" | "mod_enter") => visibleShortcutGroups({ apple: true, desktopApp: false, composerSendKey })
     .find((group) => group.id === "message-box")!.rows;
   const row = (rowsOf: ReturnType<typeof messageBox>, id: string) => rowsOf.find((candidate) => candidate.id === id)!;
   for (const mode of [undefined, "enter"] as const) {
@@ -204,4 +179,18 @@ test("the message box's rows follow the account's send key (#triage:#210)", () =
   assert.deepEqual(row(modEnter, "send").keys, [{ mod: true, key: "Enter" }]);
   assert.equal(row(modEnter, "send").where, "keyboardShortcuts.send.whereModEnter");
   assert.deepEqual(row(modEnter, "send-as-task").keys, row(messageBox(), "send-as-task").keys, "send as task is the same in both");
+});
+
+test("the message box lists the format shortcuts, the format bar's inline tools; link is ⌘⇧U, ⌘K stays search", () => {
+  const messageBox = visibleShortcutGroups({ apple: true, desktopApp: false }).find((group) => group.id === "message-box")!.rows;
+  const format = messageBox.filter((row) => row.id.startsWith("format-"));
+  assert.deepEqual(format.map((row) => [row.id, row.label, formatShortcut(combosOf(row.keys[0]!)[0]!, "MacIntel")]), [
+    ["format-bold", "message.composer.format.bold", "⌘B"],
+    ["format-italic", "message.composer.format.italic", "⌘I"],
+    ["format-strikethrough", "message.composer.format.strikethrough", "⌘⇧X"],
+    ["format-code", "message.composer.format.code", "⌘E"],
+    ["format-link", "message.composer.format.link", "⌘⇧U"],
+  ]);
+  const source = readFileSync(resolve(REPO_ROOT, format[0]!.handler), "utf8");
+  for (const row of format) assert.ok(source.includes(`"${row.id}"`) && /\bmatchesShortcut\(/.test(source), `${row.id}: its handler matches it through the registry`);
 });

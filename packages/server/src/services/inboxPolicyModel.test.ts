@@ -38,6 +38,7 @@ import {
   type InboxPolicyNotificationClass,
 } from "./inboxPolicyModel";
 import { recordInboxNotificationFacts } from "./inboxNotificationService";
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 
 
 const USER = "user-a";
@@ -726,6 +727,9 @@ test("PGlite differential: joint multi-projection serving read matches legacy SQ
     { channelId: localA.id, userId: ownerA.id },
     { channelId: localB.id, userId: ownerB.id },
   ]);
+  // Membership is computed (J) only: seed J from the copies' channel_humans,
+  // as production's joint member path always does.
+  await fillJointMembersFromChannelHumans([joint.id]);
 
   const [fromA] = await db.insert(messages).values({
     channelId: canonical.id,

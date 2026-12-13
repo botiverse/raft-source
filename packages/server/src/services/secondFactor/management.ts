@@ -38,7 +38,15 @@
  * 401 `session_revoked`, their access tokens stop at once, their sockets are
  * evicted after commit): turning two-step verification on, new backup codes,
  * a re-bound authenticator app (while on), turning it off (its authenticator
- * app and backup codes go), removing a passkey (passkeyManagement.ts).
+ * app and backup codes go). Removing a passkey (passkeyManagement.ts) signs
+ * out only the other sign-ins that used it: signed in with it
+ * (`session_families.sign_in_passkey_id`), last stepped up with it
+ * (`step_up_passkey_id`, stepUpVerification), or, created before those were
+ * recorded (SESSION_FAMILY_PASSKEY_IDS_CUTOFF), verified with a passkey since
+ * it was registered
+ * (sessionService webFamiliesThatUsedPasskey; a passkey proves nothing about
+ * a sign-in that never used it). The person may ask for every other one
+ * instead (`signOutAll`, a lost device), which is this rule unchanged.
  * Adding or confirming something new (a first authenticator app, a passkey)
  * signs nobody out. Device sign-ins (Computers, the raft CLI) always stay. A
  * password change signs out every sign-in, the one that made it too
@@ -55,7 +63,7 @@ import { currentDate } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../../db/index";
 import { sessionFamilies, userBackupCodes, users, userTotp, type SecondFactorMethod } from "../../db/schema";
 import { revokeSocketAccess } from "../../socket/accessRevocation";
-import { sendSecondFactorChangeEmail, type SecondFactorChangeEmailEvent } from "../emailService";
+import { sendSecondFactorChangeEmail, type SecondFactorChangeEmailEvent, type SecondFactorChangeEmailExtra } from "../emailService";
 import { recordIntegrationAuditEvent, type IntegrationAuditEventType } from "../integrationAuditService";
 import {
   DeviceSessionRevokedError,
@@ -285,6 +293,19 @@ export async function lockLiveSetupSession(tx: DatabaseExecutor, userId: string,
   }
 }
 
+/** What `action` of withSecondFactorAnswer learns about the right answer: `passkeyId` is the passkey's when method is `passkey`. */
+export type SecondFactorAnswerContext = { user: LockedUser; method: SecondFactorMethod; step: number | null; passkeyId: string | null };
+
+/**
+ * A step-up that marks a sign-in verified records what it was answered with:
+ * `second_factor_verified_at` / `_method`, and `step_up_passkey_id` (the
+ * passkey; cleared by an answer without one, since only the latest step-up
+ * counts for passkey removal, passkeyManagement.ts).
+ */
+export function stepUpVerification(now: Date, ctx: SecondFactorAnswerContext) {
+  return { secondFactorVerifiedAt: now, secondFactorMethod: ctx.method, stepUpPasskeyId: ctx.method === "passkey" ? ctx.passkeyId : null };
+}
+
 /**
  * Checks one second-factor answer and, only when it is right, runs `action`
  * in the same transaction (design §3 step-up, inline):
@@ -320,7 +341,7 @@ export async function withSecondFactorAnswer<T>(
     /** With allowBackupCode: what a backup code answers here and for which sign-in (audit and email). */
     backupCodeUse?: { context: BackupCodeUseContext; sessionFamilyId: string };
   },
-  action: (tx: DatabaseExecutor, ctx: { user: LockedUser; method: SecondFactorMethod; step: number | null }) => Promise<T>,
+  action: (tx: DatabaseExecutor, ctx: SecondFactorAnswerContext) => Promise<T>,
 ): Promise<T> {
   const usePasskey = !answer.code && Boolean(options.passkey && answer.webauthn);
   const useBackupCode = !answer.code && !usePasskey && options.allowBackupCode && Boolean(answer.backupCode);
@@ -384,7 +405,7 @@ export async function withSecondFactorAnswer<T>(
       }
       await releaseSecondFactorAttempt(tx, userId, now);
       recoveryCancelled = await autoCancelRecoveryInTransaction(tx, userId, now);
-      const acted = await action(tx, { user, method, step: verifiedStep });
+      const acted = await action(tx, { user, method, step: verifiedStep, passkeyId: passkey?.passkeyId ?? null });
       if (useBackupCode) {
         // Counted after `action`: turning two-step verification off removes the rest.
         backupCodeUsed = {
@@ -432,10 +453,12 @@ export async function audit(
 }
 
 /** Best effort after commit: the change stands even if the email fails. */
-export async function notify(user: LockedUser, userId: string, event: SecondFactorChangeEmailEvent): Promise<void> {
+export async function notify<E extends SecondFactorChangeEmailEvent>(
+  user: LockedUser, userId: string, event: E, ...extra: SecondFactorChangeEmailExtra<E>
+): Promise<void> {
   if (!user.email) return;
   try {
-    await sendSecondFactorChangeEmail(user.email, user.name, event);
+    await sendSecondFactorChangeEmail(user.email, user.name, event, ...extra);
   } catch (err) {
     console.error(`[second-factor] ${event} email to ${userId} failed:`, err);
   }
@@ -645,7 +668,7 @@ export async function enableSecondFactor(input: { userId: string; familyId: stri
     }
     await tx.update(users).set({ secondFactorRequiredAt: now, updatedAt: now }).where(eq(users.id, userId));
     const marked = await tx.update(sessionFamilies)
-      .set({ secondFactorVerifiedAt: now, secondFactorMethod: ctx.method })
+      .set(stepUpVerification(now, ctx))
       .where(and(eq(sessionFamilies.id, familyId), eq(sessionFamilies.userId, userId), eq(sessionFamilies.scope, "full"), isNull(sessionFamilies.revokedAt), isNull(sessionFamilies.retiredAt)))
       .returning({ id: sessionFamilies.id });
     if (marked.length !== 1) throw new SecondFactorError("session_family_required", "Sign in again to continue.");
@@ -730,7 +753,7 @@ export async function stepUpSession(input: { userId: string; familyId: string; a
   const method = await withSecondFactorAnswer(userId, input.answer, now, answerOptions, async (tx, ctx) => {
     if (!ctx.user.requiredAt) throw new SecondFactorError("second_factor_not_enabled", "Two-step verification is off.");
     const marked = await tx.update(sessionFamilies)
-      .set({ secondFactorVerifiedAt: now, secondFactorMethod: ctx.method })
+      .set(stepUpVerification(now, ctx))
       .where(and(eq(sessionFamilies.id, familyId), eq(sessionFamilies.userId, userId), eq(sessionFamilies.scope, "full"), isNull(sessionFamilies.revokedAt), isNull(sessionFamilies.retiredAt)))
       .returning({ id: sessionFamilies.id });
     if (marked.length !== 1) throw new SecondFactorError("session_family_required", "Sign in again to continue.");

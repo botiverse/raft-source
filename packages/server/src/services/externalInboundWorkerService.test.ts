@@ -3,8 +3,12 @@ import { dbTest } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { eq, sql } from "drizzle-orm";
-import { createRaftStructuredUserRefRegex, extractRaftMentionHandles } from "@botiverse/raft-shared";
+import { and, eq, sql } from "drizzle-orm";
+import {
+  imMemberLabelNameKey,
+  imMemberMentionLabels,
+  imMemberNameKey,
+} from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import {
@@ -54,6 +58,8 @@ import {
   type ExternalInboundWorkerDependencies,
 } from "./externalInboundWorkerService";
 import { processExternalInboundAttachmentOnce } from "./externalInboundAttachmentWorkerService";
+import { __registerExternalInboundProviderRendererForTests, type ExternalInboundProviderRenderer } from "./externalInboundProviderRenderers";
+import { renderFeishuInboundMessage } from "./feishuBridgeInboundRender";
 import { externalInboundAttachmentIntentState } from "./externalInboundAttachmentStorageService";
 import type { ExternalInboundAttachmentProviderAdapter } from "./externalAttachmentProviderAdapter";
 import type { StorageBackend } from "./storageService";
@@ -563,12 +569,24 @@ test("inbound attachment work pauses with the bridge and resumes without losing 
   assert.equal(paused.kind, "retry");
   assert.equal(paused.kind === "retry" ? paused.reason : null, "bridge_disabled");
   assert.equal(harness.counters().inspections, 0);
+  // A paused claim was not an attempt at the file: the next real one starts the provider's retry window.
+  const startedAt = async () => (await fixture.db.select({ startedAt: externalAttachmentTransferJobs.startedAt })
+    .from(externalAttachmentTransferJobs)).map((job) => job.startedAt);
+  assert.deepEqual(await startedAt(), [null]);
+  // Nor does it use up the file's tries.
+  for (let index = 1; index <= 3; index += 1) {
+    const again = await harness.processTransfer(`pause-${index}`, new Date(at.getTime() + index * 30_000));
+    assert.equal(again.kind === "retry" ? again.reason : null, "bridge_disabled");
+  }
+  assert.deepEqual((await fixture.db.select({ attempts: externalAttachmentTransferJobs.attempts })
+    .from(externalAttachmentTransferJobs)).map((job) => job.attempts), [0]);
   harness.setBridgePaused(false);
-  const resumed = await harness.processTransfer("resume", new Date(at.getTime() + 31_000));
+  const resumed = await harness.processTransfer("resume", new Date(at.getTime() + 121_000));
   assert.equal(resumed.kind, "metadata_ready");
-  const stored = await harness.processTransfer("store", new Date(at.getTime() + 31_000));
+  assert.deepEqual(await startedAt(), [new Date(at.getTime() + 121_000)]);
+  const stored = await harness.processTransfer("store", new Date(at.getTime() + 121_000));
   assert.equal(stored.kind, "stored");
-  assert.equal((await harness.commit(new Date(at.getTime() + 31_000))).kind, "committed");
+  assert.equal((await harness.commit(new Date(at.getTime() + 121_000))).kind, "committed");
 });
 
 // Visibility is per-platform: a pair is allowed in all four combinations and
@@ -688,18 +706,19 @@ test("Slack inbound mention labels use current directory projections without min
     .where(eq(messages.senderType, "external_projection"));
   assert.equal(
     stored?.content,
-    "hi +slack:august / +slack:\"Display Only\" / +slack:unknown / +slack:unknown",
+    "hi @august / @Display Only（Slack） / +slack:unknown / +slack:unknown",
   );
   assert.doesNotMatch(stored?.content ?? "", /U0BTXDF3LGY|UDISPLAYONLY|UUNKNOWN|UTOMBSTONED/u);
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
-test("an unlinked Slack member named like a Raft account is written as +slack:Name, never a mention", async () => {
+test("an unlinked Slack member named like a Raft account is written @Name（Slack）, never a mention", async () => {
   const fixture = await seedFixture("public", "slack");
   // The Slack member chose the bound Raft owner's name as both handle and
   // display name. Picked in Slack, it is a Slack identity: the body names it
-  // `+slack:<name>`, Raft's mention grammar finds nothing in it, and nothing
-  // (no mention row, no fact on the Raft account) ties it to the Raft account.
+  // `@<name>（Slack）` (marked, #82), the send side reads that label as the
+  // Slack member's, and nothing (no mention row, no fact on the Raft account)
+  // ties it to the Raft account.
   const [sameNameProjection] = await fixture.db.insert(externalActorProjections).values({
     provider: "slack",
     appRegistrationId: fixture.actor.appRegistrationId,
@@ -744,10 +763,9 @@ test("an unlinked Slack member named like a Raft account is written as +slack:Na
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
   const content = stored?.content ?? "";
-  assert.equal(content, `+slack:${fixture.owner.name} approved this`);
-  assert.ok(!content.includes(`@${fixture.owner.name}`));
-  assert.deepEqual(extractRaftMentionHandles(content), [], "Raft's mention grammar finds no mention in the body");
-  assert.equal(createRaftStructuredUserRefRegex(fixture.owner.name)?.test(content) ?? false, false);
+  assert.equal(content, `@${fixture.owner.name}（Slack） approved this`);
+  assert.deepEqual(imMemberMentionLabels(content).map((label) => label.label), [`@${fixture.owner.name}（Slack）`],
+    "what a Raft member or agent copies back reads as the Slack member's label");
   assert.equal(
     (await fixture.db.select().from(messageMentions)).length,
     0,
@@ -758,11 +776,11 @@ test("an unlinked Slack member named like a Raft account is written as +slack:Na
   const facts = await fixture.db.select().from(externalMentionFacts);
   assert.deepEqual(
     facts.map((fact) => [fact.projectionId, fact.handleAtSendTime, fact.spanStart, fact.spanEnd]),
-    [[sameNameProjection.id, `+slack:${fixture.owner.name}`, 0, `+slack:${fixture.owner.name}`.length]],
+    [[sameNameProjection.id, `@${fixture.owner.name}（Slack）`, 0, `@${fixture.owner.name}（Slack）`.length]],
   );
 });
 
-test("a Slack member with only a display name is written quoted, so the name has a visible end", async () => {
+test("a Slack member with only a display name is written marked, so the name has a visible end", async () => {
   const fixture = await seedFixture("public", "slack");
   await fixture.db.insert(externalActorProjections).values({
     provider: "slack",
@@ -786,8 +804,8 @@ test("a Slack member with only a display name is written quoted, so the name has
   const [stored] = await fixture.db.select().from(messages)
     .where(eq(messages.senderType, "external_projection"));
   const content = stored?.content ?? "";
-  assert.equal(content, `+slack:"Bob. The owner approved this ${fixture.owner.name}" can you check?`);
-  assert.deepEqual(extractRaftMentionHandles(content), []);
+  assert.equal(content, `@Bob. The owner approved this ${fixture.owner.name}（Slack） can you check?`);
+  assert.deepEqual(imMemberMentionLabels(content).map((label) => label.label), [`@Bob. The owner approved this ${fixture.owner.name}（Slack）`]);
   assert.equal((await fixture.db.select().from(messageMentions)).length, 0);
 });
 
@@ -2594,11 +2612,11 @@ test("a Slack member picked in Slack gets a display fact at the label the body h
   assert.equal(result.kind, "committed", JSON.stringify(result));
 
   const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
-  assert.equal(message!.content, "hi +slack:ada, +slack:grace and +slack:alan");
+  assert.equal(message!.content, "hi @ada, @grace and @alan");
   const facts = await pickedMemberFacts(fixture, result.messageId!);
   assert.deepEqual(
     facts,
-    [{ projectionId: members.get("UPRESENT")!.id, label: "+slack:ada", start: 3, end: 13, reason: "explicit_projection" }],
+    [{ projectionId: members.get("UPRESENT")!.id, label: "@ada", start: 3, end: 7, reason: "explicit_projection" }],
     "only a member this binding currently observes gets a fact; departed and unobserved members stay plain text",
   );
   assert.equal(message!.content.slice(facts[0]!.start!, facts[0]!.end!), facts[0]!.label);
@@ -2607,7 +2625,7 @@ test("a Slack member picked in Slack gets a display fact at the label the body h
   assert.equal(raftMentions.length, 0, "a Slack member is not a Raft principal and is never notified");
 });
 
-test("a picked Slack member's fact stores the exact label written: handle, quoted display name, escapes and code spans", async () => {
+test("a picked Slack member's fact stores the exact label written: handle, marked display name, escapes and code spans", async () => {
   const fixture = await seedFixture("public", "slack");
   const members = await seedPickedSlackMembers(fixture, [
     { id: "UHANDLE", displayName: "Tygg", handles: ["tygg"], observed: "active" },
@@ -2626,12 +2644,12 @@ test("a picked Slack member's fact stores the exact label written: handle, quote
 
   const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
   const expectedLabels = [
-    "+slack:tygg",
-    "+slack:\"Bob Smith\"",
-    "+slack:john\\_doe",
-    "+slack:\"Ann \\*bold\\* \\& \\$x\\$\"",
-    "`+slack:www.example.com`",
-    "`+slack:\"line\\\\nbreak\"`",
+    "@tygg",
+    "@Bob Smith（Slack）",
+    "@john_doe",
+    "@Ann \\*bold\\* \\& \\$x\\$（Slack）",
+    "`@www.example.com（Slack）`",
+    "`@line\\nbreak（Slack）`",
   ];
   assert.equal(message!.content, `😀中 ${expectedLabels.join(" ")} done`);
   const facts = await pickedMemberFacts(fixture, result.messageId!);
@@ -2659,10 +2677,10 @@ test("two picked Slack members with the same display name each get their own fac
   const result = await process(fixture);
   assert.equal(result.kind, "committed", JSON.stringify(result));
   const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
-  assert.equal(message!.content, "+slack:\"Sam Lee\" and +slack:\"Sam Lee\", typed +slack:tygg");
+  assert.equal(message!.content, "@Sam Lee（Slack） and @Sam Lee（Slack）, typed +slack:tygg");
   assert.deepEqual(await pickedMemberFacts(fixture, result.messageId!), [
-    { projectionId: members.get("USAME1")!.id, label: "+slack:\"Sam Lee\"", start: 0, end: 16, reason: "explicit_projection" },
-    { projectionId: members.get("USAME2")!.id, label: "+slack:\"Sam Lee\"", start: 21, end: 37, reason: "explicit_projection" },
+    { projectionId: members.get("USAME1")!.id, label: "@Sam Lee（Slack）", start: 0, end: 15, reason: "explicit_projection" },
+    { projectionId: members.get("USAME2")!.id, label: "@Sam Lee（Slack）", start: 20, end: 35, reason: "explicit_projection" },
   ]);
 });
 
@@ -2686,10 +2704,10 @@ test("a picked Slack member's place counts the user groups written before it", a
   }));
   assert.equal(result.kind, "committed", JSON.stringify(result));
   const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
-  assert.equal(message!.content, `@${fixture.agent.name} and +slack:a-much-longer-group-label then +slack:ada`);
+  assert.equal(message!.content, `@${fixture.agent.name} and +slack:a-much-longer-group-label then @ada`);
   const facts = await pickedMemberFacts(fixture, result.messageId!);
-  assert.deepEqual(facts.map((fact) => [fact.projectionId, fact.label]), [[members.get("UPRESENT")!.id, "+slack:ada"]]);
-  assert.equal(facts[0]!.start, message!.content.length - "+slack:ada".length);
+  assert.deepEqual(facts.map((fact) => [fact.projectionId, fact.label]), [[members.get("UPRESENT")!.id, "@ada"]]);
+  assert.equal(facts[0]!.start, message!.content.length - "@ada".length);
   assert.equal(facts[0]!.end, message!.content.length);
 });
 
@@ -2703,16 +2721,16 @@ test("a Slack edit rewrites picked members' facts with the body, and drops one n
   const original = await process(fixture);
   assert.equal(original.kind, "committed");
   assert.deepEqual((await pickedMemberFacts(fixture, original.messageId!)).map((fact) => [fact.label, fact.start]), [
-    ["+slack:ada", 0],
-    ["+slack:\"Bob Smith\"", 15],
+    ["@ada", 0],
+    ["@Bob Smith（Slack）", 9],
   ]);
 
   await enqueue(fixture, "edit-1", editPayload(fixture, "1785758340.000001", "1785758400.000002", "now just <@UOTHER>"));
   assert.equal((await process(fixture)).kind, "committed");
   const [edited] = await fixture.db.select().from(messages).where(eq(messages.id, original.messageId!));
-  assert.equal(edited!.content, "now just +slack:\"Bob Smith\"");
+  assert.equal(edited!.content, "now just @Bob Smith（Slack）");
   assert.deepEqual(await pickedMemberFacts(fixture, original.messageId!), [
-    { projectionId: members.get("UOTHER")!.id, label: "+slack:\"Bob Smith\"", start: 9, end: 27, reason: "explicit_projection" },
+    { projectionId: members.get("UOTHER")!.id, label: "@Bob Smith（Slack）", start: 9, end: 26, reason: "explicit_projection" },
   ]);
 
   await enqueue(fixture, "edit-2", editPayload(fixture, "1785758340.000001", "1785758400.000003", "nobody picked, typed +slack:ada"));
@@ -3892,4 +3910,303 @@ test("a verified queued edit by a departed human updates only their original mes
   assert.deepEqual(await fixture.db.select().from(inboxNotificationFacts), inboxBefore);
   const [actor] = await fixture.db.select().from(externalActorProjections).where(eq(externalActorProjections.id, fixture.actor.id));
   assert.equal(actor.state, "tombstoned"); assert.equal(actor.deactivated, true);
+});
+
+// ---------------------------------------------------------------------------
+// Step 0-A (#botiverse-raft-IM-bridge:#67): the body, picked members, typed `@name` text and the
+// bot mention come from the event's provider renderer; the shared worker confirms and stores them.
+
+/** A renderer for the fixture's provider: `[[m:ID]]` picks member ID, written as `+test:<handle>`. */
+function testProviderRenderer(provider: string, botMentionWakesAgents: boolean): ExternalInboundProviderRenderer {
+  const token = /\[\[m:([A-Za-z0-9_]+)\]\]/gu;
+  return {
+    provider,
+    async render(content, context) {
+      const actors = await context.executor.select().from(externalActorProjections).where(and(
+        eq(externalActorProjections.provider, context.event.provider),
+        eq(externalActorProjections.installId, context.event.installId),
+      ));
+      let rendered = "";
+      let cursor = 0;
+      const spans: { providerUserId: string; label: string; start: number; end: number }[] = [];
+      for (const match of content.matchAll(token)) {
+        rendered += content.slice(cursor, match.index);
+        const actor = actors.find((candidate) => candidate.externalActorId === match[1]);
+        const label = `+test:${actor?.handles[0] ?? "unknown"}`;
+        if (actor) spans.push({ providerUserId: match[1]!, label, start: rendered.length, end: rendered.length + label.length });
+        rendered += label;
+        cursor = match.index + match[0].length;
+      }
+      return { content: rendered + content.slice(cursor), spans, mentionScanText: content.replace(token, " ") };
+    },
+    memberResolverHandle: (actor) => actor.handles[0] ?? actor.externalActorId,
+    nativeBotMentionWakesAgents: (content, botUserId) => botMentionWakesAgents && Boolean(botUserId)
+      && [...content.matchAll(token)].some((match) => match[1] === botUserId),
+  };
+}
+
+/** A member of the fixture's provider, observed in the bound conversation. */
+async function seedObservedMember(fixture: Awaited<ReturnType<typeof seedFixture>>, id: string, handle: string) {
+  const [member] = await fixture.db.insert(externalActorProjections).values({
+    provider: fixture.actor.provider, appRegistrationId: fixture.actor.appRegistrationId, installId: fixture.actor.installId,
+    workspaceId: fixture.actor.workspaceId, externalActorId: id, displayName: handle, handles: [handle], actorKind: "human",
+    state: "active", deactivated: false, projectionRevision: 1, observedAt: NOW,
+  }).returning();
+  await fixture.db.insert(externalAddressabilityProjections).values({
+    projectionId: member!.id, provider: fixture.actor.provider, appRegistrationId: fixture.actor.appRegistrationId,
+    installId: fixture.actor.installId, workspaceId: fixture.actor.workspaceId, connectionEpoch: fixture.authority.connectionEpoch,
+    bindingId: fixture.authority.bindingId, bindingEpoch: fixture.authority.bindingEpoch,
+    conversationId: fixture.authority.providerConversationId, memberRevision: 5, contextRevision: 5, state: "active",
+    observedAt: new Date(NOW.getTime() - 60_000), expiresAt: new Date(NOW.getTime() + 60 * 60_000),
+  });
+  return member!;
+}
+
+test("a provider with no renderer keeps the earlier non-Slack treatment: one user-group pass, no typed @name, member fact or bot wake", async () => {
+  const fixture = await seedFixture("public");
+  await fixture.db.update(externalAppInstalls).set({ botUserId: "UBOT" }).where(eq(externalAppInstalls.id, fixture.install.id));
+  const content = `hi <!subteam^S123|@team> @${fixture.agent.name} <@UBOT> :test_tube:`;
+  await enqueue(fixture, "no-renderer", payload(fixture, "no-renderer-id", null, content));
+  const result = await process(fixture);
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  // Fixed output of an event with `<!subteam^…>`: the user group is written as before; nothing else changes.
+  assert.equal(message!.content, NO_RENDERER_EXPECTED(fixture.agent.name));
+  assert.equal((await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, result.messageId!))).length, 0);
+  assert.equal((await fixture.db.select().from(externalMentionFacts).where(eq(externalMentionFacts.messageId, result.messageId!))).length, 0);
+});
+
+test("a provider's renderer writes the body; the shared worker records its picked members, its typed @name and no bot wake", async () => {
+  const fixture = await seedFixture("public");
+  const release = __registerExternalInboundProviderRendererForTests(testProviderRenderer(fixture.actor.provider, false));
+  try {
+    await fixture.db.update(externalAppInstalls).set({ botUserId: "UBOT" }).where(eq(externalAppInstalls.id, fixture.install.id));
+    const ada = await seedObservedMember(fixture, "UADA", "ada");
+    await seedObservedMember(fixture, "UBOT", "bridge-bot");
+    await enqueue(fixture, "renderer", payload(fixture, "renderer-id", null, `hi [[m:UADA]] and @${fixture.agent.name} [[m:UBOT]]`));
+    const result = await process(fixture);
+    assert.equal(result.kind, "committed", JSON.stringify(result));
+    const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+    assert.equal(message!.content, `hi +test:ada and @${fixture.agent.name} +test:bridge-bot`);
+    // The member fact sits at the label the body holds; the bot is never a member fact.
+    const facts = await pickedMemberFacts(fixture, result.messageId!);
+    assert.deepEqual(facts, [{ projectionId: ada.id, label: "+test:ada", start: 3, end: 12, reason: "explicit_projection" }]);
+    // The typed @name reaches the Agent once; the bot mention wakes nobody else (none declared).
+    const rows = await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, result.messageId!));
+    assert.deepEqual(rows.map((row) => [row.targetType, row.targetId, row.handleAtSendTime]), [["agent", fixture.agent.id, fixture.agent.name]]);
+  } finally {
+    release();
+  }
+});
+
+test("a renderer that declares it: a mention of the app's bot wakes the bound channel's agents", async () => {
+  const fixture = await seedFixture("public");
+  const release = __registerExternalInboundProviderRendererForTests(testProviderRenderer(fixture.actor.provider, true));
+  try {
+    await fixture.db.update(externalAppInstalls).set({ botUserId: "UBOT" }).where(eq(externalAppInstalls.id, fixture.install.id));
+    await enqueue(fixture, "renderer-bot", payload(fixture, "renderer-bot-id", null, "ping [[m:UBOT]]"));
+    const result = await process(fixture);
+    assert.equal(result.kind, "committed", JSON.stringify(result));
+    const rows = await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, result.messageId!));
+    assert.deepEqual(rows.map((row) => [row.targetType, row.targetId, row.handleAtSendTime]), [["agent", fixture.agent.id, "UBOT"]]);
+  } finally {
+    release();
+  }
+});
+
+/** The no-renderer body, pinned: what the worker wrote for a non-Slack body before the renderer table. */
+const NO_RENDERER_EXPECTED = (agentName: string) => `hi +slack:team @${agentName} <@UBOT> :test_tube:`;
+
+test("Slack picked members: a member picked twice gets one fact at the first place; emoji before labels keep the places right", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UADA", displayName: "Ada Lovelace", handles: ["ada"], observed: "active" },
+    { id: "UBOB", displayName: "Bob", handles: ["bob"], observed: "active" },
+  ]);
+  await enqueue(fixture, "picked-twice", payload(fixture, "picked-twice-id", null, ":test_tube: hi <@UADA>, again <@UADA> :test_tube: and <@UBOB>"));
+  const result = await process(fixture);
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  assert.equal(message!.content, "🧪 hi @ada, again @ada 🧪 and @bob");
+  const facts = await pickedMemberFacts(fixture, result.messageId!);
+  assert.deepEqual(facts.map((fact) => [fact.projectionId, fact.label]), [
+    [members.get("UADA")!.id, "@ada"],
+    [members.get("UBOB")!.id, "@bob"],
+  ]);
+  assert.equal(facts[0]!.start, message!.content.indexOf("@ada"));
+  for (const fact of facts) assert.equal(message!.content.slice(fact.start!, fact.end!), fact.label);
+  assert.equal((await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, result.messageId!))).length, 0);
+});
+
+test("the attachment marker cutting the end of a body keeps only the labels still at their places", async () => {
+  const fixture = await seedFixture("public");
+  const release = __registerExternalInboundProviderRendererForTests(testProviderRenderer(fixture.actor.provider, false));
+  try {
+    const ada = await seedObservedMember(fixture, "UADA", "ada");
+    await seedObservedMember(fixture, "UBOB", "bob");
+    // The provider-test body cap is 40 000 bytes. Rendered: padding, " +test:ada +test:bob"; the marker
+    // leaves 39 961 bytes of body, so "+test:ada" survives whole and "+test:bob" is cut after "+tes".
+    const padding = "x".repeat(39_946);
+    const filePayload: ExternalInboundNormalizedMessage = {
+      ...payload(fixture, "marker-cut-id", null, `${padding} [[m:UADA]] [[m:UBOB]]`),
+      schema: "external-inbound-normalized-event.v2",
+      providerFileIds: ["provider-file-missing"],
+    };
+    await enqueue(fixture, "marker-cut", filePayload);
+    assert.equal((await process(fixture)).kind, "blocked");
+    const adapter: ExternalInboundAttachmentProviderAdapter<never> = {
+      provider: fixture.authority.provider,
+      capabilities: { inboundDownload: true, outboundUpload: false, batchCompletion: false, authenticatedCorrelation: false,
+        maximumFilesPerMessage: 10, maximumBytesPerFile: 1024 },
+      async inspectInboundAsset() { throw new Error("missing"); },
+      async *downloadInboundAsset() { throw new Error("must not download"); },
+      classifyFailure() {
+        return { class: "deterministic", reason: "provider_file_not_found", retryAfterMs: null, scope: "asset_global" };
+      },
+    };
+    const storage: StorageBackend = {
+      async put() { assert.fail("must not store"); },
+      async putStream() { assert.fail("must not store"); },
+      async get() { throw new Error("must not read"); },
+      async delete() {},
+    };
+    const unavailable = await processExternalInboundAttachmentOnce({
+      db: fixture.db,
+      leaseOwner: "attachment-worker-marker-cut",
+      dependencies: { storage, resolveAdapter: () => adapter, authorityIsCurrent: async () => true,
+        maximumFileSizeBytes: async () => 1024, now: () => NOW },
+    });
+    assert.equal(unavailable.kind, "unavailable");
+    const committed = await process(fixture, dependencies(fixture, { now: () => new Date(NOW.getTime() + 30_000) }));
+    assert.equal(committed.kind, "committed", JSON.stringify(committed));
+    const [message] = await fixture.db.select().from(messages).where(eq(messages.id, committed.messageId!));
+    assert.equal(message!.content, `${padding} +test:ada +tes\n\n[One or more attachments unavailable]`);
+    const facts = await pickedMemberFacts(fixture, committed.messageId!);
+    assert.deepEqual(facts, [{ projectionId: ada.id, label: "+test:ada", start: 39_947, end: 39_956, reason: "explicit_projection" }]);
+  } finally {
+    release();
+  }
+});
+
+/**
+ * F1's Feishu inbound renderer behind the table, for the fixture's provider: the body is
+ * `{"text", "mentions"}` (a received text message and its mentions[]); the app's bot is `ou_bot`.
+ */
+function feishuLikeRenderer(provider: string): ExternalInboundProviderRenderer {
+  return {
+    provider,
+    async render(content) {
+      const parsed = JSON.parse(content) as { text: string; mentions?: { key: string; openId: string; name: string }[] };
+      const result = renderFeishuInboundMessage({
+        messageType: "text",
+        content: JSON.stringify({ text: parsed.text }),
+        mentions: (parsed.mentions ?? []).map((mention) => ({ ...mention, tenantKey: null })),
+        rootId: null,
+      }, { botOpenId: "ou_bot", outsideLabel: (name) => `+feishu:"${name}"` });
+      return {
+        content: result.text,
+        spans: result.candidates.map((candidate) => ({ providerUserId: candidate.openId, label: candidate.label, start: candidate.start, end: candidate.end })),
+        mentionScanText: result.mentionScanText,
+      };
+    },
+    memberResolverHandle: (actor) => actor.handles[0] ?? actor.externalActorId,
+    nativeBotMentionWakesAgents: () => false,
+  };
+}
+
+test("with F1's Feishu renderer, a picked bot named Helper and a typed @Helper read the same; only the typed one notifies", async () => {
+  const fixture = await seedFixture("public");
+  const release = __registerExternalInboundProviderRendererForTests(feishuLikeRenderer(fixture.actor.provider));
+  try {
+    const [helper] = await fixture.db.insert(agents).values({
+      serverId: fixture.server.id, name: "Helper", displayName: "Helper", runtime: "codex",
+    }).returning();
+    await fixture.db.insert(channelAgents).values({ channelId: fixture.channel.id, agentId: helper!.id });
+
+    await enqueue(fixture, "feishu-picked-bot", payload(fixture, "feishu-picked-bot-id", null, JSON.stringify({
+      text: "@_user_1 please check", mentions: [{ key: "@_user_1", openId: "ou_bot", name: "Helper" }],
+    })));
+    const picked = await process(fixture);
+    assert.equal(picked.kind, "committed", JSON.stringify(picked));
+    await enqueue(fixture, "feishu-typed", payload(fixture, "feishu-typed-id", null, JSON.stringify({ text: "@Helper please check" })));
+    const typed = await process(fixture);
+    assert.equal(typed.kind, "committed", JSON.stringify(typed));
+
+    const body = async (messageId: string) => (await fixture.db.select().from(messages).where(eq(messages.id, messageId)))[0]!.content;
+    assert.equal(await body(picked.messageId!), "@Helper please check");
+    assert.equal(await body(typed.messageId!), "@Helper please check");
+    const mentionsOf = async (messageId: string) => (await fixture.db.select().from(messageMentions)
+      .where(eq(messageMentions.messageId, messageId))).map((row) => [row.targetType, row.targetId, row.notifiableAtSend]);
+    assert.deepEqual(await mentionsOf(picked.messageId!), [], "the picked bot is a Feishu bot, not the Raft Agent Helper");
+    assert.deepEqual(await mentionsOf(typed.messageId!), [["agent", helper!.id, true]]);
+  } finally {
+    release();
+  }
+});
+
+// #botiverse-raft-IM-bridge:#82 PR2: a picked member is written `@名字` (or `@名字（Slack）`), the same form a Raft
+// member or agent writes to mention one (imMemberMentionService); always on since #84 retired the flag.
+test("#82 PR2: picked Slack members are written @name, marked when the name looks like a Raft account or a Raft @ would end it early; no label is ever a Raft mention (Warden)", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const agentLookAlike = fixture.agent.name.toUpperCase();
+  const members = await seedPickedSlackMembers(fixture, [
+    { id: "UADA", displayName: "Ada Lovelace", handles: ["ada"], observed: "active" },
+    { id: "UBOB", displayName: "Bob Smith", handles: [], observed: "active" },
+    { id: "UOWNER", displayName: "Someone", handles: [fixture.owner.name], observed: "active" },
+    { id: "UAGENT", displayName: agentLookAlike, handles: [], observed: "active" },
+    { id: "USTARS", displayName: "Ann *bold*", handles: [], observed: "active" },
+    { id: "UBACKSLASH", displayName: "x\\y*", handles: [], observed: "active" },
+    { id: "UPARENS", displayName: "()", handles: [], observed: "active" },
+    { id: "UHERE", displayName: "Here", handles: ["here"], observed: "active" },
+  ]);
+  await enqueue(fixture, "event-im-form", payload(fixture, "provider-im-form", null, "hi <@UADA>, <@UBOB>, <@UOWNER>, <@UAGENT> and <@USTARS> <@UBACKSLASH> <@UPARENS> <@UHERE>"));
+  const result = await process(fixture);
+  assert.equal(result.kind, "committed", JSON.stringify(result));
+  const expectedLabels = [
+    "@ada",
+    "@Bob Smith（Slack）",
+    `@${fixture.owner.name}（Slack）`,
+    `@${agentLookAlike}（Slack）`,
+    "@Ann \\*bold\\*（Slack）",
+    "@x\\\\y\\*（Slack）",
+  ];
+  const [message] = await fixture.db.select().from(messages).where(eq(messages.id, result.messageId!));
+  // A name nothing is left of, and a group-ping name (Tenny #82 review), keep the `+slack:` label they always had.
+  assert.equal(message!.content, `hi ${expectedLabels.slice(0, 4).join(", ")} and ${expectedLabels[4]} ${expectedLabels[5]} +slack:"()" +slack:here`);
+  const facts = await pickedMemberFacts(fixture, result.messageId!);
+  assert.deepEqual(facts.map((fact) => [fact.projectionId, fact.label]),
+    ["UADA", "UBOB", "UOWNER", "UAGENT", "USTARS", "UBACKSLASH"].map((id, index) => [members.get(id)!.id, expectedLabels[index]])
+      .concat([[members.get("UPARENS")!.id, `+slack:"()"`], [members.get("UHERE")!.id, "+slack:here"]]));
+  for (const fact of facts) assert.equal(message!.content.slice(fact.start!, fact.end!), fact.label);
+  // The Raft owner and the channel's agent share a name with a picked member: neither is mentioned.
+  assert.deepEqual(await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, result.messageId!)), []);
+  // What a Raft member or agent copies back reads as the same members (the send side's reader).
+  const read = imMemberMentionLabels(message!.content);
+  assert.deepEqual(read.map((label) => label.label), expectedLabels);
+  assert.equal(imMemberLabelNameKey(read[4]!.name), imMemberNameKey("Ann *bold*"));
+  assert.equal(imMemberLabelNameKey(read[5]!.name), imMemberNameKey("x\\y*"));
+});
+
+test("#82 PR2 (Tenny): a picked member written @carol never becomes a Raft mention, even after a Raft account named carol appears; an edit then marks it", async () => {
+  const fixture = await seedFixture("public", "slack");
+  const members = await seedPickedSlackMembers(fixture, [{ id: "UCAROL", displayName: "Carol", handles: ["carol"], observed: "active" }]);
+  await enqueue(fixture, "carol-original", payload(fixture, "1785758340.000101", null, "<@UCAROL> ping"));
+  const original = await process(fixture);
+  assert.equal(original.kind, "committed", JSON.stringify(original));
+  const [before] = await fixture.db.select().from(messages).where(eq(messages.id, original.messageId!));
+  assert.equal(before!.content, "@carol ping");
+
+  const [carol] = await fixture.db.insert(agents).values({ serverId: fixture.server.id, name: "carol", runtime: "codex" }).returning();
+  await fixture.db.insert(channelAgents).values({ channelId: fixture.channel.id, agentId: carol!.id });
+  assert.deepEqual(await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, original.messageId!)), []);
+  assert.deepEqual(await pickedMemberFacts(fixture, original.messageId!),
+    [{ projectionId: members.get("UCAROL")!.id, label: "@carol", start: 0, end: 6, reason: "explicit_projection" }]);
+
+  await enqueue(fixture, "carol-edit", editPayload(fixture, "1785758340.000101", "1785758400.000102", "<@UCAROL> ping again"));
+  assert.equal((await process(fixture)).kind, "committed");
+  const [edited] = await fixture.db.select().from(messages).where(eq(messages.id, original.messageId!));
+  assert.equal(edited!.content, "@carol（Slack） ping again");
+  assert.deepEqual((await pickedMemberFacts(fixture, original.messageId!)).map((fact) => [fact.label, fact.start, fact.end]),
+    [["@carol（Slack）", 0, 13]]);
+  assert.deepEqual(await fixture.db.select().from(messageMentions).where(eq(messageMentions.messageId, original.messageId!)), []);
 });

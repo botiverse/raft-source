@@ -18,6 +18,7 @@ import { attachmentObjects, attachments, channels, messages, servers } from "../
 import { createChannel } from "../../services/channelService";
 import { createMessage } from "../../services/messageService";
 import { dbTest as test } from "../../test/integration/dbTest";
+import { deleteAuditRowsOfServersForDisposableDatabase } from "../../test/auditRowsOfServers";
 import { artifactAttachmentSaves, artifactAudit, artifactBlobs, artifactCommentDrafts, artifactComments, artifactItems, artifactVersionChecks, artifactVersions, artifactVersionTexts } from "./schema";
 
 const newId = (prefix: string) => `${prefix}_${randomUUID().replaceAll("-", "").slice(0, 16)}`;
@@ -382,6 +383,8 @@ test("version_checks: one per version, its states' columns held together, and go
   const doomedItem = await makeItem(doomed.id);
   const doomedVersion = await makeVersion(doomedItem, 1);
   await db.insert(artifactVersionChecks).values(check(doomedVersion, { status: "running" }));
+  // The audit tables' keys to servers are RESTRICT (production only soft-deletes): their rows go first.
+  await deleteAuditRowsOfServersForDisposableDatabase(db, [doomed.id]);
   await db.delete(servers).where(eq(servers.id, doomed.id));
   assert.equal(await checksOf(doomedVersion), 0);
 });

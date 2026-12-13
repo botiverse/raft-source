@@ -23,14 +23,17 @@
 //   their own next push isn't held for it) and the notices to its following
 //   agents and its agent author (queued, never pushed). After the commit,
 //   people's Activity is told (`activity:changed`).
-import { and, eq, max } from "drizzle-orm";
-import { currentDate } from "@botiverse/raft-shared";
+import { and, eq, inArray, isNull, max } from "drizzle-orm";
+import { currentDate, type ArtifactWebSettleOpenComments } from "@botiverse/raft-shared";
 import { announceObjectEvents } from "../../platform/activity";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
+import type { ServerViewActor } from "../../platform/visibility";
 import { currentVersionOf, type ArtifactActorRef, type ArtifactNoticeOutbox } from "./apiCommon";
 import { followerRecipients, recordArtifactEvent } from "./events";
-import { autoSubscribe, followersOf, noticeSettlement } from "./notices";
-import { artifactItems, artifactSettledHolds, artifactVersions, type ArtifactItemRow } from "./schema";
+import { announceArtifactChanged } from "./live";
+import { autoSubscribe, followersOf, noticeResolved, noticeSettlement } from "./notices";
+import { countUnresolvableThreads, threadAuthorOf } from "./resolutions";
+import { artifactComments, artifactItems, artifactSettledHolds, artifactVersions, type ArtifactItemRow } from "./schema";
 import { settledOf, type SettledState } from "./settledState";
 
 /**
@@ -66,6 +69,10 @@ export type SettlementOutcome =
   | { kind: "gone" }
   /** No readable current version: nothing to settle at. */
   | { kind: "no_version" }
+  /** `openComments: "require_none"` refused because unresolved threads exist (#516). */
+  | { kind: "open_comments"; openThreadCount: number; canResolveAll: boolean }
+  /** `openComments: "resolve_all"` refused because at least one open thread cannot be resolved by `by` (#516). */
+  | { kind: "resolve_forbidden"; openThreadCount: number; unresolvableCount: number }
   | {
     kind: "done";
     /** The item as it stands now. */
@@ -74,6 +81,8 @@ export type SettlementOutcome =
     newlySubscribed: boolean;
     /** Agents told (queued, never pushed). */
     told: string[];
+    /** Open comment threads atomically resolved during this settle (present when `openComments === "resolve_all"`). */
+    resolvedCount?: number;
   };
 
 /**
@@ -86,13 +95,24 @@ export async function changeSettlement(input: {
   item: ArtifactItemRow;
   by: ArtifactActorRef;
   settle: boolean;
+  /** How to handle unresolved comment threads on settle (#516); defaults to `"ignore"`. */
+  openComments?: ArtifactWebSettleOpenComments;
+  /** Required when `openComments` is `"require_none"` or `"resolve_all"` so `mayResolve` is checked under lock. */
+  viewActor?: ServerViewActor;
 }): Promise<SettlementOutcome> {
-  const { by, settle } = input;
-  const outcome = await getDb().transaction(async (tx): Promise<SettlementOutcome & { eventId?: string }> => {
+  const { by, settle, openComments = "ignore" } = input;
+  const outcome = await getDb().transaction(async (tx): Promise<SettlementOutcome & { eventIds?: string[] }> => {
     const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, input.item.id)).for("update");
     if (!locked || locked.deletedAt || locked.revokedAt) return { kind: "gone" };
     const standing = settledOf(locked);
-    const unchanged = { kind: "done" as const, item: locked, changed: false, newlySubscribed: false, told: [] };
+    const unchanged = {
+      kind: "done" as const,
+      item: locked,
+      changed: false,
+      newlySubscribed: false,
+      told: [],
+      ...(openComments === "resolve_all" ? { resolvedCount: 0 } : {}),
+    };
     if (settle && standing !== null) return unchanged;
     if (!settle && standing === null) {
       if (locked.settledAt === null) return unchanged;
@@ -107,11 +127,53 @@ export async function changeSettlement(input: {
 
     let version: number;
     let updated: ArtifactItemRow;
+    const eventIds: string[] = [];
+    let resolvedCount: number | undefined = openComments === "resolve_all" ? 0 : undefined;
     if (settle) {
       const current = await currentVersionOf(locked, tx);
       if (!current) return { kind: "no_version" };
-      version = current.number;
       const now = currentDate();
+      if (openComments === "require_none" || openComments === "resolve_all") {
+        const openRoots = await tx.select().from(artifactComments).where(and(
+          eq(artifactComments.itemId, locked.id),
+          isNull(artifactComments.replyTo),
+          isNull(artifactComments.resolvedAt),
+        ));
+        if (openRoots.length > 0) {
+          const unresolvableCount = await countUnresolvableThreads(input.viewActor!, locked, openRoots, tx);
+          if (openComments === "require_none") {
+            return { kind: "open_comments", openThreadCount: openRoots.length, canResolveAll: unresolvableCount === 0 };
+          }
+          if (unresolvableCount > 0) {
+            return { kind: "resolve_forbidden", openThreadCount: openRoots.length, unresolvableCount };
+          }
+          const resolvedRows = await tx.update(artifactComments)
+            .set({ resolvedAt: now, resolvedByType: by.type, resolvedById: by.id })
+            .where(and(
+              eq(artifactComments.itemId, locked.id),
+              inArray(artifactComments.id, openRoots.map((root) => root.id)),
+              isNull(artifactComments.resolvedAt),
+            ))
+            .returning();
+          for (const root of resolvedRows) {
+            const threadAuthor = threadAuthorOf(root);
+            const tellsAuthor = !(threadAuthor.type === by.type && threadAuthor.id === by.id);
+            const resolveEvent = await recordArtifactEvent(tx, {
+              item: locked,
+              eventKind: "comment_resolved",
+              actor: by,
+              data: { comment: root.id, position: root.position },
+              recipients: tellsAuthor && threadAuthor.type === "user" ? [{ actor: threadAuthor, reason: "following" as const, read: true as const }] : [],
+            });
+            eventIds.push(resolveEvent.id);
+            if (tellsAuthor && threadAuthor.type === "agent") {
+              await noticeResolved({ executor: tx, outbox: input.outbox, item: locked, root, by, note: null, now });
+            }
+          }
+          resolvedCount = resolvedRows.length;
+        }
+      }
+      version = current.number;
       [updated] = await tx.update(artifactItems)
         .set({ settledAt: now, settledByType: by.type, settledById: by.id, settledVersionNumber: version, settledLapsedVersion: null })
         .where(eq(artifactItems.id, locked.id))
@@ -136,13 +198,23 @@ export async function changeSettlement(input: {
       data: { position: updated.lastPosition, version },
       recipients: followerRecipients(updated, following).map((recipient) => ({ ...recipient, read: true as const })),
     });
+    eventIds.push(event.id);
     // Settling follows it, as commenting does (unless the settler stopped following it).
     const newlySubscribed = settle ? await autoSubscribe(tx, locked.id, by, "followed") : false;
     const told = await noticeSettlement({ executor: tx, outbox: input.outbox, item: updated, by, settled: settle, version, following, now: currentDate() });
-    return { kind: "done", item: updated, changed: true, newlySubscribed, told, eventId: event.id };
+    return {
+      kind: "done",
+      item: updated,
+      changed: true,
+      newlySubscribed,
+      told,
+      ...(resolvedCount !== undefined ? { resolvedCount } : {}),
+      eventIds,
+    };
   });
   if (outcome.kind !== "done") return outcome;
-  const { eventId, ...done } = outcome;
-  if (eventId) await announceObjectEvents([eventId]);
+  const { eventIds = [], ...done } = outcome;
+  if (eventIds.length > 0) await announceObjectEvents(eventIds);
+  if (done.resolvedCount && done.resolvedCount > 0) announceArtifactChanged(input.item.id, "comments");
   return done;
 }

@@ -117,9 +117,12 @@ export function gatherSelectedMessagesWithMeta(opts?: {
   // because messageStore doesn't keep a bucket for the thread channel.
   // (Falling back to messageStore.channelMessages[channelId] is harmless
   // — it's almost always empty in thread mode — but exists for callers
-  // that don't pass threadReplyMessages.)
-  if (sel.threadRootId && opts?.threadReplyMessages) {
-    pushFrom(opts.threadReplyMessages);
+  // that don't pass threadReplyMessages.) A task v2 conversation's select is
+  // channel-mode on its own channel, and its messages live in that same
+  // ThreadPanel local state.
+  const threadReplies = opts?.threadReplyMessages;
+  if (threadReplies && (sel.threadRootId || (sel.channelId && threadReplies.some((m) => m.channelId === sel.channelId)))) {
+    pushFrom(threadReplies);
   }
 
   // Tag thread-children. In thread mode any non-root selected id is a child.

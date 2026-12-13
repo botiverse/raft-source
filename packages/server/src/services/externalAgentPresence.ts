@@ -10,8 +10,7 @@
 // `recordAgentCredentialUse`). `GET /agents` serves it as `lastSeenAt`, and the
 // client decides online vs. "last active" from the timestamp. When a write
 // actually lands for an external agent we push `agent:seen` to the agent's
-// server room (a personal assistant's: its owner only, agentEventRoom;
-// cross-replica via the socket.io Redis adapter) so open clients
+// server room (agentEventRoom; cross-replica via the socket.io Redis adapter) so open clients
 // update without a refetch, and to each other server's projection room of an
 // active joint channel the agent is in, so people there see it too (their
 // roster, `GET /channels/:id/members`, serves the same `lastSeenAt`). The push
@@ -32,7 +31,7 @@ type SeenEmitter = Pick<SocketServer, "to">;
 
 export function emitAgentSeen(
   io: SeenEmitter | null | undefined,
-  input: { agentId: string; serverId: string; assistantOwnerUserId: string | null; lastSeenAt: Date },
+  input: { agentId: string; serverId: string; lastSeenAt: Date },
 ): void {
   if (!io) return;
   const payload: AgentSeenEvent = {
@@ -40,7 +39,9 @@ export function emitAgentSeen(
     lastSeenAt: input.lastSeenAt.toISOString(),
   };
   try {
-    io.to(agentEventRoom(input.serverId, input.assistantOwnerUserId)).emit("agent:seen", payload);
+    // null: an assistant's credential is refused whole by the auth middleware, so
+    // no write of its use ever lands here.
+    io.to(agentEventRoom(input.serverId, null)).emit("agent:seen", payload);
   } catch {
     // Best-effort realtime hint; `GET /agents` is the convergence path.
   }
@@ -71,7 +72,6 @@ export function recordAgentApiSeen(req: Request): Promise<void> {
   const serverId = req.serverId;
   if (!credentialId || !agentId || !serverId) return Promise.resolve();
   const isExternal = req.actingAgentIsExternal === true;
-  const assistantOwnerUserId = req.actingAgentAssistantOwnerUserId ?? null;
   const io = isExternal ? (req.app?.get("io") as SeenEmitter | undefined) : undefined;
   const use = {
     credentialId,
@@ -89,6 +89,6 @@ export function recordAgentApiSeen(req: Request): Promise<void> {
     })
     : recordAgentCredentialUse(use);
   return written.then((writtenAt) => {
-    if (writtenAt && isExternal) emitAgentSeen(io, { agentId, serverId, assistantOwnerUserId, lastSeenAt: writtenAt });
+    if (writtenAt && isExternal) emitAgentSeen(io, { agentId, serverId, lastSeenAt: writtenAt });
   }, () => {});
 }

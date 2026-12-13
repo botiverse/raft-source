@@ -6,6 +6,8 @@ import DialogCard from "../ui/DialogCard";
 import Banner from "../ui/Banner";
 import api from "../../api/client";
 import { DialogActions, DialogCommit } from "../ui/NarrowDialog";
+import { channelDisplayName } from "../agent/channelDisplayName";
+import { channelRefText } from "../../utils/channelSigil";
 
 type Phase = "confirm" | "stopped" | "resuming";
 
@@ -60,7 +62,7 @@ export default function SOSDialog({
     if (!guidance.trim()) return;
     setResuming(true);
     try {
-      const prompt = `[SOS] The user has emergency-stopped all agents in #${channelName} because they were going off-track. Here is the user's correction and new guidance:\n\n${guidance.trim()}\n\nRead this carefully, acknowledge the correction, and adjust your approach accordingly. Use check_messages and read_history to understand the current state before taking any action.`;
+      const prompt = `[SOS] The user has emergency-stopped all agents in ${channelRefText(channelName)} because they were going off-track. Here is the user's correction and new guidance:\n\n${guidance.trim()}\n\nRead this carefully, acknowledge the correction, and adjust your approach accordingly. Use check_messages and read_history to understand the current state before taking any action.`;
       const { data } = await api.post<ResumeAllResponse>(
         `/channels/${channelId}/resume-all-agents`,
         resumeShortfall ? { prompt, agentIds: resumeShortfall.agentIds } : { prompt },
@@ -96,7 +98,7 @@ export default function SOSDialog({
         {phase === "confirm" && (
           <>
             <p className="mb-5 text-subhead text-foreground-muted" data-slot="sos-dialog-content">
-              {formatMessage({ id: "message.sos.confirmWarning" }, { channel: channelName })}
+              {formatMessage({ id: "message.sos.confirmWarning" }, { channel: channelDisplayName({ id: channelId, name: channelName }, { formatMessage }).label })}
             </p>
 
             {/* Actions */}

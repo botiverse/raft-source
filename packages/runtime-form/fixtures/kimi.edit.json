@@ -41,8 +41,7 @@
         "hint": "Models available from this computer's Kimi CLI configuration."
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     }
   },

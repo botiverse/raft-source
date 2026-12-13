@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { SidebarSection, SidebarSectionDisclosure, SidebarSectionHeader, SidebarSectionTitle } from "@botiverse/raft-ui";
 import { SkeletonTextBar } from "../../../components/ui/Skeleton";
-import { readSidebarEntryShown, readSidebarSectionRowCounts } from "../../../components/layout/sidebarSectionRowCounts";
+import { readSidebarSectionRowCounts } from "../../../components/layout/sidebarSectionRowCounts";
 import { readSidebarCollapsedSections } from "../../../components/layout/sidebarCollapsedSections";
 import { useAppearanceStore } from "../../../store/appearanceStore";
 import { SidebarCellList } from "../rows/SidebarCellList";
@@ -41,8 +41,7 @@ function SectionSkeleton({ testId, children, empty, collapsed }: { testId: strin
  * The Chat sidebar while its server is still on its way (PendingServerLayout
  * and the boot shell prerendered from it): the loaded sidebar's shape, so its
  * rows replace these without moving (skeleton-vs-layout audit,
- * #proj-raft-ui:#231). Saved and Drafts (and on a phone Assistant, when it
- * showed last time here) in the entries' list of cells, then the system
+ * #proj-raft-ui:#231). Saved and Drafts in the entries' list of cells, then the system
  * sections in their default order, each with as many rows as it had the last
  * time it loaded on this server (sidebarSectionRowCounts) or the loaded
  * Sidebar's own defaults; Pinned with none keeps its empty hint's box, as the
@@ -56,15 +55,11 @@ function SectionSkeleton({ testId, children, empty, collapsed }: { testId: strin
  * Sidebar reads the same per-person setting (sidebarCollapsedSections) on
  * every server, so this one does too.
  */
-export function PendingSidebarSkeleton({ userId, serverId, phone }: {
+export function PendingSidebarSkeleton({ userId, serverId }: {
   userId: string | null | undefined;
   serverId: string | null | undefined;
-  /** Phone Home: Assistant is one of its entries. */
-  phone: boolean;
 }) {
   const remembered = useMemo(() => readSidebarSectionRowCounts(userId, serverId), [userId, serverId]);
-  const entries = useMemo(() => 2
-    + (phone && readSidebarEntryShown(userId, serverId, "assistant") === true ? 1 : 0), [userId, serverId, phone]);
   const collapsed = useMemo(() => readSidebarCollapsedSections(userId ?? undefined), [userId]);
   const hideEmpty = useAppearanceStore((s) => s.hideEmptySidebarSections);
   const pinned = remembered.pinned ?? 0;
@@ -74,7 +69,7 @@ export function PendingSidebarSkeleton({ userId, serverId, phone }: {
   return (
     <div aria-busy="true" data-testid="pending-sidebar-skeleton">
       <SidebarCellList>
-        <SidebarRowsSkeleton lead="icon" rows={entries} />
+        <SidebarRowsSkeleton lead="icon" rows={2} />
       </SidebarCellList>
       <div className="flex flex-col">
         {hideEmpty && pinned === 0 ? null : (

@@ -107,12 +107,16 @@ export function isExternalFreezeActiveAt(freezeAt: Date | null | undefined, now:
  * unfreezes at once, whether or not that path reconciled; deleting the stale
  * row is the reconcile's or the sweep's. Only called for a server with a row.
  */
+let cachedFreeServerIds: typeof import("./jointChannelLimitService").freeServerIds | null = null;
+
 async function externalChannelsWhileOver(executor: DatabaseExecutor, serverId: string, now: Date): Promise<ExternalChannelOfServer[] | null> {
   const external = await listExternalChannelsOfServer(executor, serverId);
   if (external.length <= 1) return null;
   // freeServerIds lives in jointChannelLimitService, loaded on first use: it imports planService.
-  const { freeServerIds } = await import("./jointChannelLimitService");
-  if (!(await freeServerIds(executor, [serverId], now)).has(serverId)) return null;
+  if (!cachedFreeServerIds) {
+    ({ freeServerIds: cachedFreeServerIds } = await import("./jointChannelLimitService"));
+  }
+  if (!(await cachedFreeServerIds(executor, [serverId], now)).has(serverId)) return null;
   return external;
 }
 

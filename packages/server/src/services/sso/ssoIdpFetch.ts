@@ -13,7 +13,7 @@ import { lookup } from "node:dns/promises";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isPublicWebhookAddress } from "../appWebhookConfigService";
-import { createAppWebhookPinnedLookup } from "../appNotificationDeliveryService";
+import { createAppWebhookPinnedLookup, pickPinnedWebhookAddress } from "../appNotificationDeliveryService";
 
 const BUDGET_MS = 5_000;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -104,7 +104,7 @@ export async function ssoIdpFetch(input: string | URL | Request, init: FetchInit
       path: url.pathname + url.search,
       method: init.method ?? "GET",
       headers,
-      lookup: createAppWebhookPinnedLookup(addresses[0]!) as never,
+      lookup: createAppWebhookPinnedLookup(pickPinnedWebhookAddress(addresses)) as never,
       timeout: remaining,
       ...(url.protocol === "https:" ? { servername: url.hostname, rejectUnauthorized: true } : {}),
     }, (res) => {

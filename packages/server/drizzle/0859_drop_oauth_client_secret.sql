@@ -1,0 +1,35 @@
+-- Retire oauth_clients.client_secret (#proj-stamp:#177), step 2 of 2: drop
+-- the column.
+--
+-- schema-snapshot: unchanged (oauth_client_secret_undeclared's snapshot already lacks the column)
+--
+-- What it held: the plaintext client secret of built-in ("slock_builtin")
+-- Apps. App Admin wrote it from 2026-06-06 (the commit that created the
+-- column, migration romantic_nebula) and the App Admin Worker until
+-- 2026-09-22, when built-in Apps were retired; every other path wrote null
+-- and authentication only ever checks client_secret_hash. No value is left:
+-- production 223 rows, 0 non-null (AndyLok, read-only replica, 2026-12-01);
+-- staging 89 rows, 0 non-null (Tenny, 2026-12-01). Dropping the column
+-- removes the plaintext slot itself, so no future code can write a secret
+-- there again.
+--
+-- Safe for the serving and rollback images: #17209
+-- (oauth_client_secret_undeclared) stopped declaring, reading and writing
+-- the column and shipped in v1.45.0; release/v1.46.0 and release/v1.47.0
+-- do not name it either (no Drizzle column, no raw SQL on it, no
+-- `SELECT *` on oauth_clients), and both the serving release and the
+-- rollback image are v1.45.0 or later (docs/operations/aws-ecs-canary-release.md).
+-- No trigger, view, index, constraint, column grant or SQL function names
+-- the column. oauth_clients is not in slock_rw_publication, the only
+-- publication (puballtables = false), on production or staging (Tenny,
+-- 2026-11-29, both; AndyLok, 2026-12-01, production), so RisingWave has no
+-- copy of it.
+--
+-- Locks: ACCESS EXCLUSIVE on oauth_clients for a catalog change only
+-- (dropping a column rewrites and scans nothing). oauth_clients is not a hot
+-- table, but OAuth and App requests read it: give up after 2 s rather
+-- than queue reads behind a long transaction (the deploy runner retries a
+-- lock timeout). IF EXISTS: a database made from another history may not
+-- have the column.
+SET LOCAL lock_timeout = '2s';--> statement-breakpoint
+ALTER TABLE "oauth_clients" DROP COLUMN IF EXISTS "client_secret";

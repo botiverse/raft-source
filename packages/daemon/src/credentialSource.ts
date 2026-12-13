@@ -13,7 +13,13 @@ import { readdirSync, readFileSync, statSync, type Dirent, type Stats } from "no
 import os from "node:os";
 import path from "node:path";
 import { ambientProcessEnv } from "./processEnvPatch";
-import { hydrateRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig, type RuntimeAuthRuntime } from "@botiverse/raft-shared";
+import {
+  RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV,
+  hydrateRuntimeConfig,
+  runtimeConfigToLaunchFields,
+  type AgentConfig,
+  type RuntimeAuthRuntime,
+} from "@botiverse/raft-shared";
 
 /** The env a runtime of an agent sees: the daemon's, under the agent's own env vars. */
 export type CredentialEnv = Readonly<Record<string, string | undefined>>;
@@ -59,6 +65,11 @@ const RAFT_RUNTIME_BY_AUTH_RUNTIME: Readonly<Record<RuntimeAuthRuntime, string>>
   grok: "grok",
   opencode: "opencode",
   dsh: "dsh",
+  // No shared sign-in to watch: bottega's agents each run on their own home
+  // and key (CREDENTIAL_SOURCE_RESOLVERS has no `bottega`).
+  bottega: "bottega",
+  muse: "muse",
+  devin: "devin",
 };
 
 export function raftRuntimeOfAuthRuntime(authRuntime: RuntimeAuthRuntime): string {
@@ -98,6 +109,10 @@ export function claudeKeychainService(env: CredentialEnv): string {
   return `Claude Code-credentials-${suffix}`;
 }
 
+function hasClaudeDirectCredentialEnv(env: CredentialEnv): boolean {
+  return RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV.claude.some((name) => envValue(env, name) !== null);
+}
+
 /**
  * Per runtime: where its credential lives for an agent with env `ctx.env`
  * (the agent's own homes honoured, B8), or null when it is not covered: a key
@@ -107,7 +122,7 @@ export function claudeKeychainService(env: CredentialEnv): string {
  */
 const CREDENTIAL_SOURCE_RESOLVERS: Readonly<Record<string, (ctx: CredentialLocationContext) => CredentialSourcePart[] | null>> = {
   claude: (ctx) => {
-    if (envValue(ctx.env, "ANTHROPIC_AUTH_TOKEN")) return null;
+    if (hasClaudeDirectCredentialEnv(ctx.env)) return null;
     const configDir = resolvedEnvDir(ctx, "CLAUDE_CONFIG_DIR") ?? path.join(homeOf(ctx), ".claude");
     const file: CredentialSourcePart = { kind: "file", path: path.join(configDir, ".credentials.json") };
     // macOS keeps the sign-in in the Keychain; Claude Code falls back to the
@@ -146,7 +161,30 @@ const CREDENTIAL_SOURCE_RESOLVERS: Readonly<Record<string, (ctx: CredentialLocat
     const dshHome = resolvedEnvDir(ctx, "DSH_HOME") ?? path.join(homeOf(ctx), ".dsh");
     return [{ kind: "file", path: path.join(dshHome, ".credentials.yaml") }];
   },
+  // Antigravity's plain-file OAuth token ($GEMINI_HOME/antigravity-cli/antigravity-oauth-token,
+  // ~/.gemini by default). `agy acp` ignores env-only GOOGLE_API_KEY/GEMINI_API_KEY, so it is
+  // always watched; desktop OS keyring stores are not read here (see CREDENTIAL_ACCOUNT_READERS).
+  antigravity: (ctx) => [{ kind: "file", path: antigravityTokenFile(ctx) }],
+  // Meta Muse Code's local credential store ($XDG_CONFIG_HOME/muse/auth.json,
+  // ~/.config/muse/auth.json by default; skipped when META_API_KEY is set).
+  muse: (ctx) => {
+    if (envValue(ctx.env, "META_API_KEY")) return null;
+    const xdgConfig = resolvedEnvDir(ctx, "XDG_CONFIG_HOME") ?? path.join(homeOf(ctx), ".config");
+    return [{ kind: "file", path: path.join(xdgConfig, "muse", "auth.json") }];
+  },
+  // Devin CLI's local credential store ($XDG_DATA_HOME/devin/credentials.toml,
+  // ~/.local/share/devin/credentials.toml by default; skipped when WINDSURF_API_KEY is set).
+  devin: (ctx) => {
+    if (envValue(ctx.env, "WINDSURF_API_KEY")) return null;
+    const xdgData = resolvedEnvDir(ctx, "XDG_DATA_HOME") ?? path.join(homeOf(ctx), ".local", "share");
+    return [{ kind: "file", path: path.join(xdgData, "devin", "credentials.toml") }];
+  },
 };
+
+function antigravityTokenFile(ctx: CredentialLocationContext): string {
+  const geminiDir = resolvedEnvDir(ctx, "GEMINI_HOME") ?? path.join(homeOf(ctx), ".gemini");
+  return path.join(geminiDir, "antigravity-cli", "antigravity-oauth-token");
+}
 
 /**
  * The account folder a Codex or Claude usage read signs in from under
@@ -367,12 +405,68 @@ function knownAccount(id: unknown): CredentialAccount {
   return typeof id === "string" && id.trim().length > 0 ? { kind: "known", digest: sha256(id.trim()) } : { kind: "unknown" };
 }
 
+function validEmail(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.includes("@") ? trimmed.toLowerCase() : null;
+}
+
+/** Decode ONLY the unverified payload segment of a JWT for account-change hashing (never verifies or exposes secrets). */
+function jwtPayloadEmail(token: unknown): string | null {
+  if (typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? validEmail((parsed as Record<string, unknown>).email)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function antigravityTokenEmail(payload: Record<string, unknown> | null): string | null {
+  if (!payload) return null;
+  return validEmail(payload.id_token_email)
+    ?? jwtPayloadEmail(payload.id_token)
+    ?? jwtPayloadEmail(recordAt(payload, "token")?.id_token);
+}
+
+/**
+ * Matches OAR's `isPlainTokenFileAuthoritative` boundary: `agy`'s
+ * `compositeTokenStorage` reads the OS keyring FIRST on macOS, Windows, and
+ * Linux desktops with Secret Service, and falls back to the plain token file
+ * only when no keyring is available. A leftover plain file on a keyring host
+ * can hold a stale account, so it is treated as authoritative ONLY on headless
+ * Linux where no D-Bus session bus is present (fail-closed otherwise).
+ */
+function isAntigravityPlainTokenFileAuthoritative(ctx: CredentialLocationContext, fs: CredentialFs): boolean {
+  if (ctx.platform !== "linux") return false;
+  if (envValue(ctx.env, "DBUS_SESSION_BUS_ADDRESS")) return false;
+  const runtimeDir = envValue(ctx.env, "XDG_RUNTIME_DIR")
+    ?? (typeof process.getuid === "function" ? `/run/user/${String(process.getuid())}` : null);
+  if (runtimeDir) {
+    try {
+      fs.statSync(path.join(runtimeDir, "bus"));
+      return false;
+    } catch (error) {
+      if (!isMissing(error)) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Per runtime: where the account of the sign-in is, read locally:
  * - Codex: `tokens.account_id` in `<CODEX_HOME or ~/.codex>/auth.json`;
  * - Claude: `oauthAccount.accountUuid` in `$CLAUDE_CONFIG_DIR/.claude.json`,
  *   else `~/.claude.json` (on every platform: on macOS the token is in the
- *   Keychain, the account still in this file).
+ *   Keychain, the account still in this file);
+ * - Antigravity: `id_token_email` (or unverified `id_token` JWT `email`) in
+ *   `<GEMINI_HOME or ~/.gemini>/antigravity-cli/antigravity-oauth-token`, only
+ *   on headless Linux with no D-Bus session bus (desktop keyring hosts return
+ *   null so a stale plain file is never trusted).
  * Other runtimes: not read (null).
  */
 const CREDENTIAL_ACCOUNT_READERS: Readonly<Record<string, (ctx: CredentialLocationContext, fs: CredentialFs) => CredentialAccount | null>> = {
@@ -382,10 +476,19 @@ const CREDENTIAL_ACCOUNT_READERS: Readonly<Record<string, (ctx: CredentialLocati
     return knownAccount(recordAt(readJsonObject(path.join(codexHome, "auth.json"), fs), "tokens")?.account_id);
   },
   claude: (ctx, fs) => {
-    if (envValue(ctx.env, "ANTHROPIC_AUTH_TOKEN")) return null;
+    if (hasClaudeDirectCredentialEnv(ctx.env)) return null;
     const configDir = resolvedEnvDir(ctx, "CLAUDE_CONFIG_DIR");
     const file = configDir ? path.join(configDir, ".claude.json") : path.join(homeOf(ctx), ".claude.json");
     return knownAccount(recordAt(readJsonObject(file, fs), "oauthAccount")?.accountUuid);
+  },
+  antigravity: (ctx, fs) => {
+    if (!isAntigravityPlainTokenFileAuthoritative(ctx, fs)) return null;
+    // Security: `knownAccount` stores an unsalted SHA-256 of the lowercased
+    // email, which can be dictionary-guessed (unlike opaque Codex/Claude
+    // account UUIDs). Keep this digest strictly in daemon memory for local
+    // equality checks; never emit it in logs, traces, events, or server
+    // messages.
+    return knownAccount(antigravityTokenEmail(readJsonObject(antigravityTokenFile(ctx), fs)));
   },
 };
 

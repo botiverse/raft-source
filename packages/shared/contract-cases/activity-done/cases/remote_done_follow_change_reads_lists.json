@@ -1,0 +1,41 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_follow_change_reads_lists",
+  "rule": "remote_done",
+  "title": "A follow change with the Done: read the lists",
+  "why": "A follow change needs the row as the server has it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "channel",
+        "latestActivitySeq": "41"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": "41"
+      },
+      "follow": {
+        "followed": true,
+        "threadDone": false
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

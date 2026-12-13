@@ -39,7 +39,10 @@ import * as channelService from "../services/channelService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createMessage } from "../services/messageService";
 import { seedJointChannel } from "../test/integration/jointFixture";
-import { billingUsageMonth, FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE } from "../services/fileUploadQuotaService";
+import { billingUsageMonth } from "../services/fileUploadQuotaService";
+
+/** The quota refusal's sentence once useUpQuota used the month up: the request, what is left and used, the reset (#customer-support:#135). */
+const usedUpMessage = (subject: string) => new RegExp(`^Monthly file upload quota exceeded: ${subject}, but only 0 B of this server's 100 MB monthly quota is left \\(100 MB used\\)\\. It resets on [A-Z][a-z]{2} 1, \\d{4} at 00:00 UTC\\. See usage in Settings > Plan & billing\\. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit${subject.startsWith("this file") ? ", and single files can be up to 200 MB" : ""}\\.$`);
 import { resetStorageForTests } from "../services/storageService";
 import { getLegacyAttachmentFileSizeLimitBytes } from "../services/attachmentUploadPolicy";
 import type { AttachmentUploadSessionService } from "./attachmentUploadSessions";
@@ -94,9 +97,9 @@ function assertBillingLine(refused: Refusal, serverSlug: string) {
 function uploadCardHint(gate: "upload_monthly_quota" | "upload_file_size", target: string): string {
   const limit = gate === "upload_monthly_quota" ? "has used this month's upload allowance" : "the file is over the Free plan's per-file limit";
   return [
-    `The file was not uploaded: this server is on the Free plan and ${limit}. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):`,
+    `The file was not uploaded: this server is on the Free plan and ${limit}. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):`,
     `raft action prepare --target "${target}" <<'RAFTACTION'`,
-    `{"type":"plan:upgrade","gate":"${gate}","reason":"<one sentence: what the file is for>"}`,
+    `{"type":"plan:upgrade","gate":"${gate}","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}`,
     "RAFTACTION",
   ].join("\n");
 }
@@ -191,7 +194,7 @@ test("an upload over the monthly quota offers the upgrade card for the channel o
 
     const inRoom = await refusal(await upload(app.baseUrl, apiKey, room.id), 403);
     assert.equal(inRoom.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
-    assert.equal(inRoom.error, FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE);
+    assert.match(inRoom.error ?? "", usedUpMessage("this upload is 13 B"));
     const roomHint = uploadCardHint("upload_monthly_quota", `#${room.name}`);
     assert.equal(inRoom.suggestedNextAction, roomHint);
 
@@ -243,7 +246,7 @@ test("over the quota, a person's web upload is told to ask a server owner; the a
       body: form,
     }), 403);
     assert.equal(web.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
-    assert.equal(web.error, FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE);
+    assert.match(web.error ?? "", usedUpMessage("this upload is 13 B"));
     assert.match(web.billingUrl ?? "", new RegExp(`/s/${server.slug}/settings/billing$`));
     assert.equal(web.suggestedNextAction, `Ask a server owner to open Settings > Plan & billing and upgrade to Pro: ${web.billingUrl}`);
 
@@ -299,7 +302,7 @@ test("an upload session refused by a Free limit says which one and offers the ca
   const overQuota = await refusal(await createSession(app.baseUrl, apiKey, room.id, 1024), 403);
   assert.equal(overQuota.code, "UPLOAD_FORBIDDEN");
   assert.equal(overQuota.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
-  assert.equal(overQuota.error, FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE);
+  assert.match(overQuota.error ?? "", usedUpMessage("this file is 1\\.0 KB"));
   assert.equal(overQuota.suggestedNextAction, uploadCardHint("upload_monthly_quota", `#${room.name}`));
 
   // A channel the agent can't post to stays a plain refusal, now with an `error` the CLI shows.

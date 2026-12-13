@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import api from "../api/client";
 import { currentTimeMs, isExternalAgentRuntime, normalizeActivity, normalizeActivityDetailKind } from "@botiverse/raft-shared";
-import type { AgentActivity, AgentArchiveWorkspaceChoice, DescriptionLinkWarning, Readiness, AgentActivityDetailKind, AgentHostedRuntimeSummary, AgentBlockedReason, ExternalAgentDiagnosticsView, AgentRuntimeErrorState, RuntimeErrorCode, AgentRuntimeProviderKind, AgentStatus, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, ReasoningEffort, RuntimeConfig, RuntimeFormDefinitionRef, ServerRole, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
+import type { AgentActivity, AgentArchiveWorkspaceChoice, DescriptionLinkWarning, Readiness, AgentActivityDetailKind, AgentHostedRuntimeSummary, AgentBlockedReason, ExternalAgentCardOrigin, ExternalAgentCardOriginView, ExternalAgentDiagnosticsView, AgentRuntimeErrorState, RuntimeErrorCode, AgentRuntimeProviderKind, AgentStatus, CredentialHoldActivityDiagnostic, DeliveryConsumptionActivityDiagnostic, ReasoningEffort, RuntimeConfig, RuntimeFormDefinitionRef, ServerRole, SpawnFailureActivityDiagnostic, ToolStuckActivityDiagnostic, TrajectoryEntry, WakeCrashLoopActivityDiagnostic } from "@botiverse/raft-shared";
 import type { RuntimeFormV2SubmitRef } from "@botiverse/raft-runtime-form";
 import { bootListKey, noteFreshLoad, useServerStore } from "./serverStore";
 import { runtimeFormV2SubmitRequestConfig } from "../utils/runtimeFormV2ClientCapabilities";
@@ -48,6 +48,16 @@ export type AgentConfigApply = "applied" | "when_idle" | "restarted" | "saved";
 export type { AgentActivity } from "@botiverse/raft-shared";
 export type { TrajectoryEntry } from "@botiverse/raft-shared";
 
+/**
+ * Where an agent made from an `agent:create_external` card came from (the agent payload's `cardOrigin`): the shared
+ * ExternalAgentCardOrigin as `agent:created` carries it, with the fields of ExternalAgentCardOriginView that
+ * GET /api/agents/:id adds for the person viewing the page (where the login handoff stands, until when, and whether
+ * this person may cancel it now). `cardMessageId` may be sent only to who can cancel the login (Tenny, #64
+ * 4a58f9be): nothing on screen depends on it.
+ */
+export type AgentCardOrigin = Omit<ExternalAgentCardOrigin, "cardMessageId">
+  & Partial<Pick<ExternalAgentCardOriginView, "cardMessageId" | "loginState" | "loginClaimExpiresAt" | "canCancelLogin">>;
+
 export interface Agent {
   id: string;
   serverId?: string;
@@ -90,6 +100,12 @@ export interface Agent {
   creatorId: string | null;
   creator: CreatorSummary | null;
   createdAgents: AgentCreatedSummary[];
+  /**
+   * Detail payloads only, an external agent a person created from an agent's `agent:create_external` card: who
+   * proposed it, who confirmed it and who runs it (#raft-architecture:#63). Absent for every other agent and on a
+   * server that does not send it yet.
+   */
+  cardOrigin?: AgentCardOrigin | null;
   /** Non-null when this agent is an app-managed bot (design-v3 app-bot). */
   managedByAppInstallId?: string | null;
   /** Detail payloads only: the app that owns this bot. */
@@ -111,17 +127,6 @@ export interface Agent {
    * so it is present without being a named part of the contract.
    */
   assistantOwnerUserId?: string | null;
-  /**
-   * A personal assistant a server owner/admin paused (#10654), as an ISO time;
-   * null otherwise. While set nothing wakes it; only its owner's Start
-   * (`POST /agents/:id/start`) lifts it. Pause and resume emit `agent:updated`.
-   */
-  assistantPausedAt?: string | null;
-  /**
-   * Who paused it. Sent only to the owner and to server owners/admins; absent
-   * for everyone else, who see the pause without a name.
-   */
-  assistantPausedBy?: { id: string; name: string } | null;
 }
 
 export type OnboardingIdentityField = "name" | "displayName" | "role" | "serverRole" | "avatarUrl";
@@ -252,8 +257,6 @@ export interface AgentDisplayState extends RunningWorkersDisplay {
   lastSeenAt?: string | null;
   /** The agent is held from running; this replaces its activity in the status UI. */
   blocked?: AgentBlockedState;
-  /** A personal assistant a server owner/admin paused (#10654): offline, worded "Paused". */
-  paused?: true;
   /**
    * No state for this agent yet, only `status: "active"` (#triage:#97): shown
    * green as "Likely online" (artin), kept apart from a state the server sent.
@@ -265,7 +268,7 @@ export interface AgentDisplayState extends RunningWorkersDisplay {
   activityErrorCode?: RuntimeErrorCode; // #wg-rbac:#57: the error's code, while the activity is an error
 }
 
-type AgentDisplayFallback = Pick<Agent, "status"> & Partial<Pick<Agent, "runtime" | "external" | "lastSeenAt" | "blockedReason" | "assistantPausedAt" | "machineId" | "serverId" | "readiness" | "lastRuntimeError" | "model">>;
+type AgentDisplayFallback = Pick<Agent, "status"> & Partial<Pick<Agent, "runtime" | "external" | "lastSeenAt" | "blockedReason" | "machineId" | "serverId" | "readiness" | "lastRuntimeError" | "model">>;
 
 /** The status words of each held state (`AgentDisplayState.blocked`). */
 const BLOCKED_STATUS_TEXT_IDS = {
@@ -276,7 +279,7 @@ const BLOCKED_STATUS_TEXT_IDS = {
 } as const satisfies Record<AgentBlockedState, keyof typeof enFallback>;
 
 export function resolveAgentDisplayState(
-  agent: (Pick<Agent, "status"> & Partial<Pick<Agent, "lastSeenAt" | "blockedReason" | "assistantPausedAt" | "runtime" | "serverId" | "readiness" | "lastRuntimeError" | "model">>) | null | undefined,
+  agent: (Pick<Agent, "status"> & Partial<Pick<Agent, "lastSeenAt" | "blockedReason" | "runtime" | "serverId" | "readiness" | "lastRuntimeError" | "model">>) | null | undefined,
   activityState: AgentActivityState | null | undefined,
   isExternal?: boolean,
   nowMs: number = currentTimeMs(),
@@ -284,20 +287,6 @@ export function resolveAgentDisplayState(
   /** The server the viewer is on, and their role there: another server's agent, or any agent to a Guest, shows its Workers as presence only. */
   viewer: { id: string; role: ServerRole } | null | undefined = useServerStore.getState().current,
 ): AgentDisplayState {
-  // A paused personal assistant (#10654) runs nothing until its owner starts
-  // it: whatever its credential's recent presence or last activity says, it
-  // is offline and every status surface (dot, chip, sidebar) reads "Paused".
-  // The offline light, not the external one, matches the Paused chip.
-  if (agent?.assistantPausedAt) {
-    return {
-      activity: "offline",
-      activityDetail: "",
-      activityDetailKind: "none",
-      activityText: enFallback["assistant.paused.chip"],
-      isOnline: false,
-      paused: true,
-    };
-  }
   // External agents have no daemon: presence (credential seen within the
   // online window) is only the floor for agents that go silent. While seen,
   // the dot shows the same activity-derived state as a managed agent —
@@ -477,21 +466,6 @@ interface AgentState {
   stopAgent: (agentId: string) => Promise<void>;
   /** Interrupt the agent's running turn (the agent stays). Throws when the stop failed. */
   stopAgentTurn: (agentId: string) => Promise<AgentTurnStopOutcome>;
-  /**
-   * A server owner/admin's Stop on someone else's personal assistant: the same
-   * `interrupt-turn` route, which the server turns into a lasting pause and
-   * answers `{ outcome, paused }`. When `paused` the record shows the pause at
-   * once (`by` is the person pausing); a refetch confirms it. Throws when the
-   * request failed.
-   */
-  pauseAssistant: (agentId: string, by: { id: string; name: string }) => Promise<{ outcome: AgentTurnStopOutcome; paused: boolean }>;
-  /**
-   * The owner's Start on a paused assistant (`POST /agents/:id/start`, which
-   * lifts the pause). Clears the pause as soon as the route answers, ahead of
-   * the agent:updated push and the refetch that confirm it. Throws (and keeps
-   * the pause) when the request failed.
-   */
-  resumeAssistant: (agentId: string) => Promise<void>;
   /** Archive the agent (the former delete); `workspace` decides what happens to its workspace. */
   deleteAgent: (agentId: string, workspace?: AgentArchiveWorkspaceChoice) => Promise<void>;
   resetAgent: (agentId: string, mode: "restart" | "session" | "full") => Promise<void>;
@@ -587,7 +561,7 @@ function nextActivityVersion(state: Pick<AgentState, "agentActivityVersions">, a
 }
 
 export function stripActivityFields(agent: ApiAgent): Agent {
-  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, deliveryHold: _dh, activityErrorCode: _aec, serviceTier: _st, runningWorkers: _rw, ...rest } = agent;
+  const { activity: _a, activityKind: _ak, activityDetail: _d, activityDetailKind: _dk, deliveryConsumption: _dc, wakeCrashLoop: _wcl, spawnFailure: _sf, toolStuck: _ts, credentialHold: _ch, deliveryHold: _dh, activityErrorCode: _aec, serviceTier: _st, appliedReasoningEffort: _are, runningWorkers: _rw, ...rest } = agent;
   return rest;
 }
 
@@ -678,6 +652,7 @@ const AGENT_COMPARED_KEYS: Record<AgentComparedKey, true> = {
   creatorId: true,
   creator: true,
   createdAgents: true,
+  cardOrigin: true,
   managedByAppInstallId: true,
   managedByApp: true,
   inMemberLists: true,
@@ -685,8 +660,6 @@ const AGENT_COMPARED_KEYS: Record<AgentComparedKey, true> = {
   createdAt: true,
   profileProjection: true,
   assistantOwnerUserId: true,
-  assistantPausedAt: true,
-  assistantPausedBy: true,
 };
 
 const AGENT_COMPARED_KEY_LIST = Object.keys(AGENT_COMPARED_KEYS) as (keyof Agent)[];
@@ -1074,7 +1047,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
       ...(opts.actionCardMessageId ? { actionCardMessageId: opts.actionCardMessageId } : {}),
       ...(opts.actionCardConfirmationVersion !== undefined ? { actionCardConfirmationVersion: opts.actionCardConfirmationVersion } : {}),
     }, runtimeFormV2SubmitRequestConfig(opts.formDefinitionRef));
-    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, ...rest } = data as ApiAgent;
+    const { activity: rawActivity, activityKind: rawActivityKind, activityDetail: rawDetail, activityDetailKind: rawDetailKind, deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort, ...rest } = data as ApiAgent;
     const agent: Agent = rest;
     set((state) => ({
       // Upsert: a failed hosted Cindy converted to a computer Cindy comes back with her existing id.
@@ -1087,7 +1060,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
           activity: normalizeActivity(rawActivityKind ?? rawActivity, agent.status),
           activityDetail: rawDetail || "",
           detailKind: normalizeActivityDetailKind(rawDetailKind),
-        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier }),
+        }, { deliveryConsumption: rawDeliveryConsumption, wakeCrashLoop: rawWakeCrashLoop, spawnFailure: rawSpawnFailure, credentialHold: rawCredentialHold, deliveryHold: rawDeliveryHold, activityErrorCode: rawActivityErrorCode, serviceTier: rawServiceTier, appliedReasoningEffort: rawAppliedReasoningEffort }),
       },
       agentActivityTraceJoins: clearAgentActivityTraceJoin(state.agentActivityTraceJoins, agent.id),
       agentActivityObservedAt: {
@@ -1207,37 +1180,6 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     return outcome === "interrupted" || outcome === "restarted" ? outcome : "not_running";
   },
 
-  pauseAssistant: async (agentId, by) => {
-    const { data } = await api.post(`/agents/${agentId}/interrupt-turn`);
-    const body = data as { outcome?: string; paused?: unknown };
-    const outcome: AgentTurnStopOutcome = body.outcome === "interrupted" || body.outcome === "restarted" ? body.outcome : "not_running";
-    const paused = body.paused === true;
-    if (paused) {
-      set((state) => ({
-        agents: state.agents.map((a) =>
-          a.id === agentId && !a.assistantPausedAt
-            ? { ...a, assistantPausedAt: new Date().toISOString(), assistantPausedBy: by }
-            : a
-        ),
-      }));
-      // agent:updated confirms it too; this covers a socket that missed it.
-      void reloadAgentsAfterServerChange();
-    }
-    return { outcome, paused };
-  },
-
-  resumeAssistant: async (agentId) => {
-    await api.post(`/agents/${agentId}/start`);
-    // Clear on the server's yes, without waiting for agent:updated or the
-    // refetch below to confirm it.
-    set((state) => ({
-      agents: state.agents.map((a) =>
-        a.id === agentId && a.assistantPausedAt ? { ...a, assistantPausedAt: null, assistantPausedBy: null } : a
-      ),
-    }));
-    void reloadAgentsAfterServerChange();
-  },
-
   stopAgent: async (agentId) => {
     await api.post(`/agents/${agentId}/stop`);
     set((state) => ({
@@ -1353,7 +1295,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
 
   updateActivity: (agentId, activity, options = {}) =>
     set((state) => {
-      const { activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, errorCode, deliveryHold, serviceTier, runningWorkers } = options;
+      const { activityDetail = "", serverSeq, timestamp = Date.now(), joinKeys, activityKind, detailKind, traceJoin, isHeartbeat, isRefreshOnly, deliveryConsumption, wakeCrashLoop, spawnFailure, toolStuck, credentialHold, errorCode, deliveryHold, serviceTier, appliedReasoningEffort, runningWorkers } = options;
       const { state: next, transition } = applyAgentActivityEvent(pickAgentActivityDomainState(state), {
         kind: "patch:socket-activity",
         agentId,
@@ -1372,7 +1314,7 @@ export const useAgentStore = create<AgentState>((set, get) => ({
         ...(spawnFailure ? { spawnFailure } : {}),
         ...(toolStuck ? { toolStuck } : {}),
         ...(credentialHold ? { credentialHold } : {}),
-        ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}), ...(runningWorkers ? { runningWorkers } : {}),
+        ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}), ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}), ...(runningWorkers ? { runningWorkers } : {}),
         ...(errorCode ? { activityErrorCode: errorCode } : {}),
       });
       traceAgentActivityTransition(state, transition, { activity, activityKind, detail: activityDetail, detailKind, joinKeys, traceJoin, isHeartbeat, isRefreshOnly });

@@ -3,6 +3,7 @@ import { formatWorkerProgressPart, WORKER_ROW_PROGRESS_MAX_CHARS } from "@botive
 import {
   AGENT_INBOX_REMINDER_TARGET_PREFIX,
   agentInboxItemRowFromPendingTarget,
+  agentInboxItemRowNamesReadCommand,
   agentInboxReadCommand,
   foldAgentOneLineText,
   formatAgentInboxAppItems as sharedFormatAgentInboxAppItems,
@@ -17,6 +18,7 @@ import {
   layoutAgentInboxRowGroups,
   isThirdPartyEventsTarget,
   RAFT_HINTS,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 export type {
   AgentInboxTargetRow as InboxTargetRow,
@@ -95,7 +97,8 @@ function plural(n: number, one: string, many = `${one}s`): string {
 }
 
 /** `next`: null for a row with nothing to run (inbox items on, the grouped pre-launch events row). */
-type RenderedRow = { lines: string[]; next: string | null };
+/** `unreadable`: the row names no read command of its own (a target it cannot print), so the page has no `Next:` to give for it. */
+type RenderedRow = { lines: string[]; next: string | null; unreadable?: true };
 
 /**
  * The rows in the inbox order (shared groupAgentInboxRows, as the wake-up
@@ -130,9 +133,11 @@ function renderGroupedRows(rows: readonly AgentInboxItemRow[], nowMs: number, in
  */
 function renderDelegatedRow(target: string, delegated: { worker: string; object: string; newCount: number; progress?: { text: string; ageMs: number } | null }): RenderedRow {
   const progress = delegated.progress ? ` · ${formatWorkerProgressPart(delegated.progress, WORKER_ROW_PROGRESS_MAX_CHARS)}` : "";
-  const object = delegated.object.toLowerCase() === target.toLowerCase() ? "" : ` (${delegated.object})`;
+  // The target is the Server's and the object comes with it: one holding a line break is `?` (raftOneLineValue), as in the other rows, and an object that does names no `see:` command.
+  const object = delegated.object.toLowerCase() === target.toLowerCase() ? "" : ` (${raftOneLineValue(delegated.object)})`;
+  const head = `${raftOneLineValue(target)} · with ${delegated.worker}${object} · ${delegated.newCount} new${progress}`;
   return {
-    lines: [`${target} · with ${delegated.worker}${object} · ${delegated.newCount} new${progress}`, `  see: raft worker list "${delegated.object}"`],
+    lines: raftOneLineValue(delegated.object) === delegated.object ? [head, `  see: raft worker list "${delegated.object}"`] : [head],
     next: null,
   };
 }
@@ -141,16 +146,16 @@ function renderRow(row: AgentInboxItemRow, nowMs: number, inboxRead: boolean): R
   if (row.delegated) return renderDelegatedRow(row.target, row.delegated);
   const lines = formatAgentInboxItemRow(row, { nowMs, inboxRead });
   const read = agentInboxReadCommand(row.target, { inboxRead });
-  const next = isThirdPartyEventsTarget(row.target)
-    ? inboxRead
-      // `message check` is gone where items are listed (RFC 081 D10): these
-      // pre-launch events can't be read, so the Next step is another row's.
-      ? null
-      : "fetch the third-party app events above: raft message check"
-    : inboxRead
-      ? `read the first item above: ${read}`
-      : `read the first conversation above: ${read}`;
-  return { lines, next };
+  if (isThirdPartyEventsTarget(row.target)) {
+    // `message check` is gone where items are listed (RFC 081 D10): these
+    // pre-launch events can't be read, so the Next step is another row's.
+    return { lines, next: inboxRead ? null : "fetch the third-party app events above: raft message check" };
+  }
+  // `Next:` names a row's read command only when the row does: a row leaves
+  // it out for a target it cannot print (in either writing), and the command
+  // built from that target here would put the target's own lines on the page.
+  if (!agentInboxItemRowNamesReadCommand(row)) return { lines, next: null, unreadable: true };
+  return { lines, next: inboxRead ? `read the first item above: ${read}` : `read the first conversation above: ${read}` };
 }
 
 /** The fields a conversation row has that a server without inbox items does not send. */
@@ -158,9 +163,19 @@ function conversationRowDefaults(target: string): Pick<AgentApiInboxItemRow, "ta
   return { target, kind: "conversation", preview: null, previewTruncated: false, firstUnreadAt: null, preLaunch: false };
 }
 
-/** The sender's kind only matters for app rows, which a conversation row never is. */
-function latestSenderOf(name: string | null | undefined): AgentApiInboxItemRow["latestSender"] {
-  return name ? { name, type: "user" } : null;
+/**
+ * A conversation row's latest sender as the item row carries it. The Server names its kind (`latestSenderType`) beside
+ * the name: an agent reads `@name (agent)`, as on an item row. From a Server that sends no kind (or sent it only with
+ * the mark) the sender reads as a person's, as before. Its mark (`latestSenderNoCurrentHandle`: the name is not a live
+ * account's own handle) picks the fixed word the row prints instead of `@name`.
+ */
+function latestSenderOf(name: string | null | undefined, row?: { latestSenderType?: unknown; latestSenderNoCurrentHandle?: unknown }): AgentApiInboxItemRow["latestSender"] {
+  if (!name) return null;
+  return {
+    name,
+    type: row?.latestSenderType === "agent" ? "agent" : "user",
+    ...(row?.latestSenderNoCurrentHandle === true ? { no_current_handle: true } : {}),
+  };
 }
 
 function conversationRow(item: AgentApiInboxConversation, pending: AgentInboxTargetRow | undefined): AgentInboxItemRow {
@@ -170,7 +185,10 @@ function conversationRow(item: AgentApiInboxConversation, pending: AgentInboxTar
     unread: item.unread,
     mentions: item.mentions,
     notDelivered: pending?.pendingCount ?? 0,
-    latestSender: latestSenderOf((isThirdPartyEventsTarget(item.target) ? pending?.latestSenderName : undefined) ?? item.latestSenderName),
+    // The grouped app-events row is named from the daemon's pending row when it has a name (nullish, as before the mark: an empty one is kept).
+    latestSender: isThirdPartyEventsTarget(item.target) && pending?.latestSenderName != null
+      ? latestSenderOf(pending.latestSenderName)
+      : latestSenderOf(item.latestSenderName, item),
     latestAt: item.latestAt,
     ...(item.delegated ? { delegated: item.delegated } : {}),
     ...(typeof item.waitingSince === "string" ? { waitingSince: item.waitingSince } : {}),
@@ -284,6 +302,8 @@ function formatTrailer(input: InboxCheckInput, rows: readonly RenderedRow[]): st
   const firstNext = rows.find((row) => row.next !== null)?.next;
   if (firstNext) {
     trailer.push(`Next: ${firstNext}`);
+  } else if (rows.some((row) => row.unreadable)) {
+    // A row whose target cannot be printed has no command to name, and the lines below are not about it.
   } else if (rows.length > 0) {
     trailer.push("Next: nothing to read; those app events expire within 7 days.");
   } else if (input.before !== undefined && (list.totals.conversations > 0)) {
@@ -525,7 +545,7 @@ export type InboxReadInput = {
 function formatInboxReadText(input: InboxReadInput): string {
   // Worker v1: a `worker:<name>` page, answered by the Computer: each item as the daemon wrote it.
   if (input.response.kind === "worker") {
-    if (input.entries.length === 0) return `Nothing unread on ${input.response.target}.`;
+    if (input.entries.length === 0) return `Nothing unread on ${raftOneLineValue(input.response.target)}.`;
     return input.entries.map((entry) => formatWorkerInboxReadEntry({
       target: input.response.target,
       itemId: entry.message_id ?? "-",
@@ -574,7 +594,7 @@ export const formatInboxRead = axSurface(
       {
         title: "conversation, more left",
         args: [{
-          response: { ...EXAMPLE_READ_BASE, target: "#general", kind: "conversation", entries: [], unreadBefore: 5, remaining: 2, consumed: false },
+          response: { ...EXAMPLE_READ_BASE, target: "#general", kind: "conversation", measured_writing: "frames", entries: [], unreadBefore: 5, remaining: 2, consumed: false },
           entries: [
             { seq: 1201, message_id: "aaaabbbb-1111-4222-8333-444455556666", channel_type: "channel", channel_name: "general", sender_type: "human", sender_name: "alice", timestamp: "2026-09-25T11:40:00.000Z", content: "deploy is green" },
             { seq: 1202, message_id: "ccccdddd-1111-4222-8333-444455556666", channel_type: "channel", channel_name: "general", sender_type: "human", sender_name: "bob", timestamp: "2026-09-25T11:41:00.000Z", content: "thanks" },
@@ -591,8 +611,21 @@ export const formatInboxRead = axSurface(
         }],
       },
       {
+        title: "a notice from this Computer (system.proc), answered by the Computer",
+        args: [{
+          response: { ...EXAMPLE_READ_BASE, target: "app:system.proc/5e8a2c1f", kind: "computer", entries: [], unreadBefore: 1, remaining: 0, consumed: false },
+          entries: [{
+            message_id: "5e8a2c1f-3b4d-5e6f-8a9b-0c1d2e3f4a5b",
+            sender_type: "system",
+            timestamp: "2026-09-25T11:00:00.000Z",
+            content: "build gave up after 3 restarts; it is not restarted",
+            app_item: { source: "app", itemId: "5e8a2c1f-3b4d-5e6f-8a9b-0c1d2e3f4a5b", appId: "system.proc", notificationClass: "restart_gave_up", sourceRef: { kind: "proc_job", id: "build" }, primaryAction: { kind: "run_command", commandId: "proc.logs" }, actionCli: "raft proc logs build", retention: "transient", title: "build gave up after 3 restarts; it is not restarted", summary: "--restart 3 used up. Its log: raft proc logs build. Fix it, then start it again.", createdAtMs: 1_790_000_000_000 },
+          } as InboxReadEntry],
+        }],
+      },
+      {
         title: "already read",
-        args: [{ response: { ...EXAMPLE_READ_BASE, target: "#general", kind: "conversation", entries: [], unreadBefore: 0, remaining: 0, consumed: true }, entries: [] }],
+        args: [{ response: { ...EXAMPLE_READ_BASE, target: "#general", kind: "conversation", measured_writing: "frames", entries: [], unreadBefore: 0, remaining: 0, consumed: true }, entries: [] }],
       },
       {
         title: "reactions to your message (system.reaction-notices), with its reply in its thread",

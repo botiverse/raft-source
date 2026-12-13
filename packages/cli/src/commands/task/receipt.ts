@@ -1,6 +1,7 @@
 import type { Command } from "commander";
 import type { AgentApiTaskResourceReceiptBody } from "@botiverse/raft-shared";
 
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
@@ -36,13 +37,13 @@ export const taskReceiptCommand = defineCommand(
       { flags: "--channel <target>", description: "Legacy alias for --target (accepted during transition)" },
       PEER_KIND_OPTION,
       { flags: "--number <n>", description: "Task number" },
-      { flags: "--object <description>", description: "Exact resource object or identity" },
-      { flags: "--purpose <description>", description: "Why the resource exists" },
+      { flags: "--object <description>", mayHoldLines: true, description: "Exact resource object or identity" },
+      { flags: "--purpose <description>", mayHoldLines: true, description: "Why the resource exists" },
       { flags: "--teardown-owner <@agent>", description: "Agent responsible for teardown" },
-      { flags: "--security-privacy <summary>", description: "Security/privacy classification and controls (never include secrets)" },
+      { flags: "--security-privacy <summary>", mayHoldLines: true, description: "Security/privacy classification and controls (never include secrets)" },
       { flags: "--expiry <iso>", description: "Future ISO-8601 expiry timestamp" },
-      { flags: "--runbook <reference>", description: "Teardown/operations runbook reference" },
-      { flags: "--tracking <reference>", description: "Authoritative tracking reference" },
+      { flags: "--runbook <reference>", mayHoldLines: true, description: "Teardown/operations runbook reference" },
+      { flags: "--tracking <reference>", mayHoldLines: true, description: "Authoritative tracking reference" },
     ],
     helpAfter: [
       "All seven receipt fields are required and nonblank.",
@@ -95,7 +96,8 @@ export const taskReceiptCommand = defineCommand(
       });
     }
     writeText(ctx.io, adoptCliReplyText([
-      `Resource receipt recorded for task #${res.data.taskNumber} in ${channel}.`,
+      // The board as the sentence names it: `?` when it holds a line break (raftOneLineValue).
+      `Resource receipt recorded for task #${res.data.taskNumber} in ${raftOneLineValue(channel)}.`,
       `Expiry follow-up ${res.data.expiryFollowup.id.slice(0, 8)} owned by ${res.data.expiryFollowup.owner} fires ${res.data.expiryFollowup.fireAt}.`,
       `Follow-up anchor: msg=${res.data.expiryFollowup.msgId.slice(0, 8)} targetChannelId=${res.data.expiryFollowup.targetChannelId}.`,
     ].join("\n") + "\n"));

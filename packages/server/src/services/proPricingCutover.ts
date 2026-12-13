@@ -2,15 +2,18 @@
  * Moving existing Stripe subscriptions to per-person Pro pricing (person_v2,
  * task #proj-commercial:#35). Owners' rules (cindyz, #proj-commercial:64009574):
  *
- * - Cheaper under person_v2: moved now. Monthly: Stripe credits the rest of the
- *   period on the next invoice (proration). Annual: no proration; the difference
- *   for the rest of the year is refunded to the card.
+ * - Cheaper under person_v2: moved now without proration; the difference for
+ *   the rest of the period (month or year) is refunded to the card, so an owner
+ *   who cancels still gets it (cindyz, card 0dc53c39, 11-30).
  * - The same: moved now, nothing charged or credited.
  * - Dearer: moved now without proration, so this period stays as paid and the
  *   next renewal charges the new price; but only when that renewal is at least 30
  *   days after the notice email. One renewing sooner waits for a second run.
+ * - Set to end at period end and cheaper: moved and refunded like any cheaper
+ *   one, and it still ends (cindyz 11-30, card c9b1c5c1: its letter promised
+ *   the refund). Set to end and the same or dearer is left for a person.
  * - Anything unusual is listed for a person, never moved by the script: past
- *   due, trialing, cancelling (at period end or on a date), a schedule, a held
+ *   due, trialing, cancelling (at period end, but see above, or on a date), a schedule, a held
  *   update, paused collection, a discount (a refund must never exceed what was
  *   paid), tax (automatic or a tax rate: the refund below is the pre-tax
  *   difference, made without a credit note, so it is only right untaxed), other
@@ -120,9 +123,9 @@ export type CutoverDecision =
   | {
     kind: "move";
     change: "down" | "same" | "up";
-    /** Stripe's proration on the price change: credit the rest of a monthly period that got cheaper, else none. */
+    /** Stripe's proration on the price change: always none (a cheaper one is refunded instead). Kept in the report and the idempotency key. */
     proration: "create_prorations" | "none";
-    /** An annual subscription that got cheaper: the difference for the rest of the period, refunded. */
+    /** A subscription that got cheaper, monthly or annual: the difference for the rest of the period, refunded. */
     refundCents: number;
     /** The Pro item the write changes. */
     itemId: string;
@@ -133,6 +136,12 @@ export type CutoverDecision =
     newCents: number;
     /** Annual moves wait for --include-annual; listed apart until then. */
     held: boolean;
+    /**
+     * Set to end at period end (only ever a cheaper one): the move keeps it
+     * ending, and the invoice checks preview it as if kept. Absent otherwise,
+     * so reports from before 2026-12-01 read the same.
+     */
+    ending?: true;
   }
   | { kind: "wait"; renewsAt: Date; currentCents: number; newCents: number }
   /** `reason` is the first of `reasons`, every reason that applies, in the order below (older reports had `reason` only). */
@@ -163,7 +172,10 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
   if (sub.marker) return sub.refundPendingCents ? { kind: "finish_refund", refundCents: sub.refundPendingCents } : { kind: "done", reason: "marked" };
   if (sub.pricing === "person_v2") return { kind: "done", reason: "already_person" };
   const reasons = manualReasons(sub);
-  if (reasons.length > 0) return { kind: "manual", reason: reasons[0], reasons };
+  // Set to end at period end and nothing else. Stripe fills `cancel_at` (the period end) whenever
+  // `cancel_at_period_end` is set, so that pair is one "ending" (as the notice reads it).
+  const ending = sub.cancelAtPeriodEnd && reasons.every((reason) => reason === "cancel_at_period_end" || reason === "cancel_at");
+  if (reasons.length > 0 && !ending) return { kind: "manual", reason: reasons[0], reasons };
   // manualReasons ruled these out; repeated for the type checker.
   if (!sub.itemId || !sub.interval || sub.unitAmountCents === null || !sub.periodStart || !sub.periodEnd) return { kind: "manual", reason: "unknown_price", reasons: ["unknown_price"] };
 
@@ -172,6 +184,9 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
   const currentCents = sub.seatQuantity * sub.unitAmountCents;
   const newCents = newQuantity * price.unitAmountCents;
   const change = newCents < currentCents ? "down" : newCents === currentCents ? "same" : "up";
+  // Only a cheaper one set to end is moved: its letter promised the refund. The same or dearer stays with a person, as before
+  // (the owners decided the cheaper one only, card c9b1c5c1).
+  if (ending && change !== "down") return { kind: "manual", reason: reasons[0], reasons };
   if (change === "up" && options.notified && !options.notified.has(sub.stripeSubscriptionId)) {
     return { kind: "manual", reason: "not_notified", reasons: ["not_notified"] };
   }
@@ -179,11 +194,11 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
     return { kind: "wait", renewsAt: sub.periodEnd, currentCents, newCents };
   }
   const annual = sub.interval === "annual";
-  const refundCents = change === "down" && annual ? remainingShareCents(currentCents - newCents, sub.periodStart, sub.periodEnd, options.now) : 0;
+  const refundCents = change === "down" ? remainingShareCents(currentCents - newCents, sub.periodStart, sub.periodEnd, options.now) : 0;
   return {
     kind: "move",
     change,
-    proration: change === "down" && !annual ? "create_prorations" : "none",
+    proration: "none",
     refundCents,
     itemId: sub.itemId,
     newPriceId: price.id,
@@ -191,6 +206,7 @@ export function decideProPricingCutover(sub: CutoverSubscription, prices: Cutove
     currentCents,
     newCents,
     held: annual && !options.includeAnnual,
+    ...(ending ? { ending: true as const } : {}),
   };
 }
 
@@ -332,5 +348,6 @@ export function matchesApprovedRow(approved: CutoverReportRow | undefined, now: 
     && a.currentCents === b.currentCents
     && a.newCents === b.newCents
     && b.refundCents <= a.refundCents
-    && (a.refundCents > 0) === (b.refundCents > 0);
+    && (a.refundCents > 0) === (b.refundCents > 0)
+    && (a.ending === true) === (b.ending === true);
 }

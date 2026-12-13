@@ -174,6 +174,12 @@ export function appNameReservedMessage(brand: ReservedAppNameBrand): string {
   return `An App's name can't read as "${word}"; that name and its look-alikes are kept for Raft's own Apps, so choose a name of your own.`;
 }
 
-/** An App's name with a line break in it (oauthService.assertAppNameOneLine): a name is one line. */
+/**
+ * An App's name that breaks the one-line rule (oauthService.assertAppNameOneLine):
+ * a line break or an invisible character in it, or longer than APP_NAME_MAX_LENGTH.
+ */
 export const APP_NAME_INVALID_CODE = "APP_NAME_INVALID";
-export const APP_NAME_NOT_ONE_LINE_MESSAGE = "An App's name must be one line: remove the line break.";
+export const APP_NAME_NOT_ONE_LINE_MESSAGE = "An App's name must be one line, without line breaks or invisible characters";
+/** An App's name is at most this many characters (code points). */
+export const APP_NAME_MAX_LENGTH = 80;
+export const APP_NAME_TOO_LONG_MESSAGE = `An App's name can be at most ${APP_NAME_MAX_LENGTH} characters`;

@@ -17,7 +17,7 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { isAgentCredentialRefusal } from "../../core/apiFailure";
 import { CliError } from "../../core/errors";
-import { writeDiagnostic, writeText, NL, adoptCliReplyText } from "../../core/renderer";
+import { jsonText, writeDiagnostic, writeText, NL, adoptCliReplyText } from "../../core/renderer";
 import { formatBridgeRecovered, formatBridgeStreamFallback, formatBridgeTransientFailure } from "./_format";
 import { createDaemonApiSurfaceClient } from "../../daemonApiPath";
 import {
@@ -32,6 +32,7 @@ import {
   type AgentCommsWakeHintFetchResult,
 } from "../../agentCommsCore/bridge";
 import { createRaftChannelWakeAdapter } from "../../external/raftChannelWakeAdapter";
+import { outside, outsideOneLine, outsidePath } from "../../core/outsideText";
 
 interface BridgeOptions {
   expectedAgent?: string;
@@ -112,7 +113,8 @@ export const agentBridgeCommand = defineCommand(
     if (expectedAgentId !== agentContext.agentId) {
       throw new CliError({
         code: "BRIDGE_IDENTITY_MISMATCH",
-        message: `The selected profile resolves to Agent ${agentContext.agentId}, but this bridge was started for Agent ${expectedAgentId}. No request was sent.`,
+        // One id is the credential file's, the other may be the env's (RAFT_EXPECTED_AGENT_ID).
+        message: outside`The selected profile resolves to Agent ${outsideOneLine(agentContext.agentId)}, but this bridge was started for Agent ${outsideOneLine(expectedAgentId)}. No request was sent.`,
         suggestedNextAction: "Select the profile for the expected Agent, then restart the bridge.",
       });
     }
@@ -146,7 +148,7 @@ export const agentBridgeCommand = defineCommand(
         throw new CliError({
           code: err.code,
           message: "raft agent bridge is already running for this profile/agent/adapter state.",
-          suggestedNextAction: `Stop the existing bridge or use a different --adapter-instance. Lock: ${err.lockPath}`,
+          suggestedNextAction: outside`Stop the existing bridge or use a different --adapter-instance. Lock: ${outsidePath(err.lockPath)}`,
         });
       }
       throw err;
@@ -164,7 +166,7 @@ export const agentBridgeCommand = defineCommand(
     const emit = (value: unknown) => {
       logStore.appendLog(value as Record<string, unknown>);
       if (options.json) {
-        writeText(ctx.io, adoptCliReplyText(JSON.stringify(value)), NL);
+        writeText(ctx.io, adoptCliReplyText(jsonText(value)), NL);
       }
     };
 

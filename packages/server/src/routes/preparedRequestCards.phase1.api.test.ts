@@ -339,8 +339,13 @@ test("the operations list: the production entries while request cards are on, fr
     const res = await listOperations(app.baseUrl, w.agentKey);
     assert.equal(res.status, 200, res.text);
     assert.equal(res.body.enabled, true);
-    assert.deepEqual(res.body.operations.map((op: Body) => op.operation), ["agent:start", "agent:stop", "channel:remove_admin"]);
-    const [start, stop, removeAdmin] = res.body.operations as Body[];
+    assert.deepEqual(res.body.operations.map((op: Body) => op.operation), ["agent:start", "agent:stop", "agent:restart", "channel:remove_admin", "channel:archive", "channel:unarchive", "channel:update", "channel:set_visibility", "channel:add_members", "channel:leave", "channel:remove_member", "channel:remove_agent", "thread:remove_follower", "agent:update_profile", "task:assign", "channel:create", "agent:create", "agent:archive"]);
+    const archive = res.body.operations.find((op: Body) => op.operation === "channel:archive");
+    assert.deepEqual(archive!.personSees, { title: "Archive <channel>", button: "Archive channel" });
+    assert.deepEqual(archive!.args.map((arg: Body) => [arg.name, arg.required]), [["channel", true]]);
+    const [start, stop, restart, removeAdmin] = res.body.operations as Body[];
+    assert.deepEqual(restart!.personSees, { title: "Restart <agent>", button: "Restart agent" });
+    assert.deepEqual([restart!.summary, restart!.confirmer, restart!.example], ["Restart an agent (same session and workspace).", "any server member except a guest", { agent: "@builder" }]);
     assert.deepEqual(stop!.personSees, { title: "Stop <agent>", button: "Stop agent" });
     assert.deepEqual(start!.args, [{ name: "agent", description: "the agent's handle, as `raft server info --agents` lists it", required: true }]);
     assert.deepEqual(removeAdmin!.personSees, { title: "Remove channel admin from <member> in <channel>", button: "Remove channel admin" });

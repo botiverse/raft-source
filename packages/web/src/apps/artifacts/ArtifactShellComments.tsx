@@ -234,7 +234,7 @@ export default function ArtifactShellComments({ kind, path, units, children }: {
   }, [unsentAt, reopenUnsent, path, kind, units, doc]);
   // ⌘⌥M / Ctrl+Alt+M (or the person's keys) while text in the file is selected. After a mouse selection focus is on
   // the viewer (or the page), not in the file, so the shortcut is heard wherever the focus is while a selection exists.
-  useShortcut("comment-selection", () => { commentOnSelection(); }, { enabled: !!selection, ambient: true });
+  useShortcut("comment-selection", () => { commentOnSelection(); }, { enabled: !!selection, ambient: true, phase: "bubble" });
   const commentShortcut = useShortcutBinding("comment-selection");
   // Keep the selection while the button is pressed.
   const keepSelection = useCallback((event: PointerEvent<HTMLButtonElement>) => event.preventDefault(), []);

@@ -7,7 +7,7 @@ import { RuntimePreflightHost, type RuntimePreflightHostMessage } from "./runtim
 
 // #proj-raft-computer:#135 item 4: the migration preflight is read only (one
 // status query, shared while it runs; no session, no model call, no usage
-// read), answers one of five kinds and a usage limit's end, and never carries
+// read), answers one of six kinds and a usage limit's end, and never carries
 // an account.
 
 const NOW = 1_000_000;
@@ -115,6 +115,28 @@ test("a status the query cannot decide, a runtime not here, an unknown runtime o
   assert.deepEqual(outcomes, [["unverified", 1], ["unverified", 1], ["unverified", 0], ["unverified", 1]]);
 });
 
+test("a runtime with no sign-in on the Computer (dsh, bottega) answers no_sign_in, not unverified; a recorded rejection still wins", async () => {
+  const outcomes = [];
+  for (const runtime of ["dsh", "bottega"]) {
+    const { preflight, sent, reads } = host({ kind: "unknown" } as RuntimeAuthStatus, new ProviderLimitLedger());
+    await preflight.answer("r", runtime, undefined);
+    outcomes.push([sent[0]!.result.kind, reads[0]]);
+    assert.equal(runtimePreflightResultSchema.safeParse(sent[0]!.result).success, true);
+  }
+  assert.deepEqual(outcomes, [["no_sign_in", "dsh"], ["no_sign_in", "bottega"]]);
+  const ledger = new ProviderLimitLedger();
+  ledger.recordInvalid("shared:dsh", { invalidReason: "user_reauth", recordedAtMs: NOW - 10 }, { host: "oar" });
+  const { preflight, sent } = host({ kind: "unknown" } as RuntimeAuthStatus, ledger);
+  await preflight.answer("r", "dsh", undefined);
+  assert.deepEqual(sent[0]!.result, { kind: "credential_invalid" });
+  const failing = host(() => Promise.reject(new Error("boom")));
+  await failing.preflight.answer("r", "dsh", undefined);
+  assert.deepEqual(failing.sent[0]!.result, { kind: "unverified" });
+  const missing = host({ kind: "unavailable", reason: "not_installed" } as RuntimeAuthStatus, new ProviderLimitLedger());
+  await missing.preflight.answer("r", "dsh", undefined);
+  assert.deepEqual(missing.sent[0]!.result, { kind: "unverified" });
+});
+
 test("requests for one runtime during a status query share it: one query, every request answered", async () => {
   let resolve!: (status: RuntimeAuthStatus) => void;
   const { preflight, sent, reads } = host(() => new Promise((done) => { resolve = done; }));
@@ -134,7 +156,7 @@ test("requests for one runtime during a status query share it: one query, every 
   assert.deepEqual(sent[2]!.result, { kind: "needs_login" });
 });
 
-test("the shared schema refuses anything beyond the five kinds and a limit's end", () => {
+test("the shared schema refuses anything beyond the six kinds and a limit's end", () => {
   assert.equal(runtimePreflightResultSchema.safeParse({ kind: "usable", account: "x" }).success, false);
   assert.equal(runtimePreflightResultSchema.safeParse({ kind: "credential_invalid", reason: "billing" }).success, false);
   assert.equal(runtimePreflightResultSchema.safeParse({ kind: "maybe" }).success, false);

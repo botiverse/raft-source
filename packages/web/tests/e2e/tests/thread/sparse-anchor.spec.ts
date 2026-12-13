@@ -322,7 +322,7 @@ test.describe("thread sparse-anchor", () => {
     await expect(threadScroller.getByText(seededReplyContents[124]!)).toBeVisible();
     await expect(threadScroller.getByText(seededReplyContents[0]!)).toHaveCount(0);
 
-    // The title opens the pull-down (#17200); its Jump to this message link is
+    // The title opens the pull-down (#17200); its Jump to this message button is
     // the old one-click jump to the parent.
     // aria-expanded appears once the title has swapped and can pull down.
     const threadTitle = page.getByTestId("thread-scroll-to-top");

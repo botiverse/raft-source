@@ -143,7 +143,7 @@ test("read: unknown until the Computer reports, an empty list once it reports no
   assert.equal((await routes(app.baseUrl, server.id, other.machine.id).read(tokens.owner)).status, 404);
 });
 
-test("read: a personal assistant's jobs only for its owner; everyone else sees the other agents' jobs", async ({ app }) => {
+test("read: a legacy personal assistant's jobs are shown to nobody, its owner included; everyone sees the other agents' jobs", async ({ app }) => {
   const { server, machine, agents: seeded, tokens } = await seedComputer("pj-view");
   const api = routes(app.baseUrl, server.id, machine.id);
   await procJobsCacheService.write(machine.id, {
@@ -152,7 +152,7 @@ test("read: a personal assistant's jobs only for its owner; everyone else sees t
     jobs: [job(seeded.worker.id, "web"), job(seeded.assistant.id, "secret-job")],
   });
   const namesFor = async (token: string) => ((await (await api.read(token)).json()) as { jobs: Array<{ name: string }> }).jobs.map((entry) => entry.name);
-  assert.deepEqual(await namesFor(tokens.attacher), ["web", "secret-job"], "the assistant's owner");
+  assert.deepEqual(await namesFor(tokens.attacher), ["web"], "the assistant's owner");
   assert.deepEqual(await namesFor(tokens.admin), ["web"]);
   assert.deepEqual(await namesFor(tokens.owner), ["web"]);
   assert.deepEqual(await namesFor(tokens.bystander), ["web"]);

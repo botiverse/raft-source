@@ -122,3 +122,66 @@ test("RFC 077: a delegated-send receipt never folds into a system-message group"
   const states = buildSystemMessageRenderStates([receipt("r1"), receipt("r2")], (descriptor) => String(descriptor.id));
   assert.deepEqual(states, [null, null]);
 });
+
+const zhIntl = createIntl({
+  locale: "zh-cn",
+  defaultLocale: "en",
+  messages: mergedMessages("zh-cn"),
+});
+
+function amend(title: string, opts: { actorId?: string; displayName?: string; taskNumber?: number; description?: boolean; titleChanged?: boolean } = {}): Message {
+  const actorId = opts.actorId ?? "agent-well";
+  const displayName = opts.displayName ?? "Well";
+  const taskNumber = opts.taskNumber ?? 132;
+  const titleChanged = opts.titleChanged ?? true;
+  const description = opts.description ?? false;
+  return {
+    ...system(titleChanged ? `✏️ ${displayName} renamed #${taskNumber} to "${title}"` : `✏️ ${displayName} edited the description of #${taskNumber} "${title}"`),
+    actionMetadata: {
+      kind: "task-amend",
+      taskNumber,
+      actor: { type: "agent", id: actorId, name: displayName.toLowerCase(), displayName },
+      changed: { title: titleChanged, description },
+      title,
+      foldKey: `task-amend:${taskNumber}:agent:${actorId}`,
+    },
+  } as Message;
+}
+
+test("a run of one actor's renames of one task folds into what happened, in the reader's language", () => {
+  const run = [amend("Steps (18 Nov)"), amend("Steps: 1) go"), amend("Steps (19 Nov)")];
+  const en = buildSystemMessageRenderStates(run, enIntl.formatMessage);
+  assert.equal(en[0]?.kind === "summary" ? en[0].content : "", "✏️ Well renamed #132 3 times, now \"Steps (19 Nov)\"");
+  const zh = buildSystemMessageRenderStates(run, zhIntl.formatMessage);
+  assert.equal(zh[0]?.kind === "summary" ? zh[0].content : "", "✏️ Well 改了 3 次 #132 的标题，现在是「Steps (19 Nov)」");
+});
+
+test("a run with a description edit says edited; another actor or task in the run keeps the generic summary", () => {
+  const edited = buildSystemMessageRenderStates([amend("A"), amend("A", { titleChanged: false, description: true })], enIntl.formatMessage);
+  assert.equal(edited[0]?.kind === "summary" ? edited[0].content : "", "✏️ Well edited #132 2 times, now \"A\"");
+
+  const mixed = buildSystemMessageRenderStates([amend("A"), amend("B", { actorId: "agent-cody", displayName: "Cody" })], enIntl.formatMessage);
+  assert.equal(mixed[0]?.kind === "summary" ? mixed[0].content : "", "There are 2 task updates");
+});
+
+test("lines written before the structure fold by their English text", () => {
+  const states = buildSystemMessageRenderStates(
+    [
+      system('✏️ Well changed the title of #132 "Steps (18 Nov)"'),
+      system('✏️ Well changed the title of #132 "Steps: 1) go"'),
+    ],
+    enIntl.formatMessage,
+  );
+  assert.equal(states[0]?.kind === "summary" ? states[0].content : "", "✏️ Well renamed #132 2 times, now \"Steps: 1) go\"");
+});
+
+test("lines with today's wording but no structure (a task whose channel is gone) fold by their text", () => {
+  const states = buildSystemMessageRenderStates(
+    [
+      system('✏️ Well renamed #132 to "Steps (18 Nov)"'),
+      system('✏️ Well renamed #132 to "Steps: 1) go" and edited its description'),
+    ],
+    enIntl.formatMessage,
+  );
+  assert.equal(states[0]?.kind === "summary" ? states[0].content : "", "✏️ Well edited #132 2 times, now \"Steps: 1) go\"");
+});

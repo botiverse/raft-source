@@ -1,11 +1,14 @@
 // One bound on sharp work for the whole server process (task #158). sharp
 // decodes, resizes and encodes on libuv's thread pool, holding the decoded
 // pixels in memory while it does; every place the server runs sharp (comment
-// images and publish-check screenshots through objectFileImages.ts,
-// attachment thumbnails and SVG previews, avatars,
+// images and publish-check screenshots through objectFileImages.ts, avatars,
 // App logos) shares this one limit, so a burst of uploads plus check results
 // can't run many decodes at once and spike memory and CPU. Over the limit a
 // call waits its turn, in call order; nothing is refused.
+//
+// Attachment thumbnails and SVG previews are not decoded here at all: each
+// is made by its own native libvips process (services/attachmentImageDecode,
+// #raft-architecture:#72), bounded there.
 //
 // Sized by IMAGE_DECODE_CONCURRENCY, read once when this module loads (a
 // restart applies a change). sharp's own settings (sharp.concurrency(), its

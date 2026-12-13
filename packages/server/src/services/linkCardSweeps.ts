@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import type { Server as SocketServer } from "socket.io";
 import { and, eq, sql } from "drizzle-orm";
 import { clearClockInterval, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
@@ -194,7 +195,9 @@ export function startLinkCardSweepWorker(opts: LinkCardSweepWorkerOptions = {}):
   let running = false;
   let stopped = false;
 
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running || stopped) return;
     running = true;
     try {

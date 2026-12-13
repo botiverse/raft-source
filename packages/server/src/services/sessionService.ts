@@ -21,9 +21,11 @@ import {
   sessionTokenPredecessors,
   sessions,
   users,
+  webauthnCredentials,
   type SessionScope,
   type RequestSessionScope,
 } from "../db/schema";
+import { SESSION_FAMILY_PASSKEY_IDS_CUTOFF } from "../db/sessionFamilyPasskeyIds";
 import { getRedis, isRedisAvailable } from "../redis";
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import { revokeKeysOfRevokedDeviceSessions } from "./deviceSessionKeys";
@@ -628,6 +630,10 @@ export async function createSession(
       ...(proof.secondFactor === "verified"
         ? { secondFactorVerifiedAt: proof.flow === "app_login" ? proof.verifiedAt : currentDate(), secondFactorMethod: proof.method }
         : {}),
+      // The passkey this sign-in used (removing it signs this one out: secondFactor/passkeyManagement.ts).
+      ...(proof.secondFactor === "verified" && proof.method === "passkey" && "passkeyId" in proof && proof.passkeyId
+        ? { signInPasskeyId: proof.passkeyId }
+        : {}),
       // Signed in by a Server's SSO connection just now (rfcs/083-server-sso.md §5.4), or approved
       // from a session that was: a device or app login carries the approver's SSO facts unchanged,
       // so it ages out with it (RFC 083 §5.2).
@@ -1013,11 +1019,58 @@ export async function revokeOtherWebSessionFamiliesInTransaction(
   tx: DatabaseExecutor, userId: string, keepFamilyId: string, now = currentDate(),
   reason: OtherSessionsRevokedReason = SECOND_FACTOR_ENABLED_REVOKED_REASON,
 ): Promise<string[]> {
+  return revokeOtherWebSessionFamiliesMatching(tx, userId, keepFamilyId, now, reason, undefined);
+}
+
+/**
+ * The other live `full` sign-ins of the person that used passkey `passkeyId`
+ * (secondFactor/passkeyManagement.ts removePasskey):
+ *   - signed in with it (`sign_in_passkey_id`), or last stepped up with it
+ *     (`step_up_passkey_id`);
+ *   - or "old": created before SESSION_FAMILY_PASSKEY_IDS_CUTOFF with no
+ *     recorded sign-in passkey (it may have signed in with this one), and
+ *     last verified with a passkey or stepped up with one since, unless that
+ *     verification was before the passkey was registered (read from its row
+ *     in SQL). An old sign-in stays old whatever happens to it later.
+ * An app login inherits its approver's passkey (createSession), so removing
+ * that passkey ends the app login too.
+ */
+export function webFamiliesThatUsedPasskey(passkeyId: string): SQL {
+  const registeredAt = sql`(SELECT ${webauthnCredentials.createdAt} FROM ${webauthnCredentials} WHERE ${webauthnCredentials.id} = ${passkeyId})`;
+  return or(
+    eq(sessionFamilies.signInPasskeyId, passkeyId),
+    eq(sessionFamilies.stepUpPasskeyId, passkeyId),
+    and(
+      isNull(sessionFamilies.signInPasskeyId),
+      lt(sessionFamilies.createdAt, SESSION_FAMILY_PASSKEY_IDS_CUTOFF),
+      or(eq(sessionFamilies.secondFactorMethod, "passkey"), isNotNull(sessionFamilies.stepUpPasskeyId)),
+      sql`NOT (${sessionFamilies.secondFactorVerifiedAt} < ${registeredAt})`,
+    ),
+  )!;
+}
+
+/**
+ * revokeOtherWebSessionFamiliesInTransaction narrowed to the sign-ins that
+ * used one passkey (webFamiliesThatUsedPasskey): same lock, reason, session
+ * cleanup and return value.
+ */
+export async function revokeOtherWebSessionFamiliesUsingPasskeyInTransaction(
+  tx: DatabaseExecutor, userId: string, keepFamilyId: string, passkeyId: string,
+  now = currentDate(), reason: OtherSessionsRevokedReason = SECOND_FACTOR_CHANGED_REVOKED_REASON,
+): Promise<string[]> {
+  return revokeOtherWebSessionFamiliesMatching(tx, userId, keepFamilyId, now, reason, webFamiliesThatUsedPasskey(passkeyId));
+}
+
+/** Both revokers above: the person's other live `full` families, narrowed by `filter` when given. */
+async function revokeOtherWebSessionFamiliesMatching(
+  tx: DatabaseExecutor, userId: string, keepFamilyId: string, now: Date,
+  reason: OtherSessionsRevokedReason, filter: SQL | undefined,
+): Promise<string[]> {
   await lockActiveUser(tx, userId);
   const revoked = await tx.update(sessionFamilies).set({
     revokedAt: now, revokedReason: reason,
     capabilityRetainUntil: new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
-  }).where(otherLiveWebFamiliesOf(userId, keepFamilyId)).returning({ id: sessionFamilies.id });
+  }).where(and(otherLiveWebFamiliesOf(userId, keepFamilyId), filter)).returning({ id: sessionFamilies.id });
   const ids = revoked.map((family) => family.id);
   await deleteRevokedSessionsInTransaction(tx, userId, ids);
   await denyLoginCodesApprovedBy(tx, userId, ids, now);

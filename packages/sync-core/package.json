@@ -24,9 +24,9 @@
     "@typespec/http": "1.17.0",
     "@typespec/json-schema": "1.17.0",
     "@typespec/openapi3": "1.17.0",
-    "@vitest/coverage-v8": "^5.0.3",
+    "@vitest/coverage-v8": "^5.1.2",
     "ajv": "8.20.0",
     "typescript": "6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   }
 }

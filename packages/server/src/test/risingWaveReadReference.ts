@@ -34,7 +34,7 @@
  * from a vitest setup file does not load the service graph before a test file
  * has set its environment.
  */
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { __setActivityReadSourceForTests, type ActivityReadSource } from "../services/activityReadSource";
 import {
   __setConversationUnreadSourceForTests,
@@ -53,7 +53,7 @@ export const referenceActivityReadSource: ActivityReadSource = {
   },
 
   async activityUnreadTotals(inputs, userId, opts) {
-    const [{ getDb }, { serverMembers }, { getInboxItems }] = await Promise.all([
+    const [{ getDb }, { serverMembers, userChannelReadCursors, channels }, { getInboxItems }] = await Promise.all([
       import("../db/index"),
       import("../db/schema"),
       import("../services/channelService"),
@@ -70,6 +70,15 @@ export const referenceActivityReadSource: ActivityReadSource = {
         inArray(serverMembers.serverId, inputs.map((input) => input.serverId)),
       ));
     const memberServerIds = new Set(memberRows.map((row) => row.serverId));
+    // readSeq (badge contract §2): the third arm of the RisingWave statement,
+    // max(last_applied_authority_seq) over the person's cursor rows per server.
+    const readSeqRows = memberServerIds.size === 0 || opts.withReadSeq !== true ? [] : await getDb()
+      .select({ serverId: channels.serverId, readSeq: sql<string | null>`max(${userChannelReadCursors.lastAppliedAuthoritySeq})` })
+      .from(userChannelReadCursors)
+      .innerJoin(channels, eq(channels.id, userChannelReadCursors.channelId))
+      .where(and(eq(userChannelReadCursors.userId, userId), inArray(channels.serverId, [...memberServerIds])))
+      .groupBy(channels.serverId);
+    const readSeqByServer = new Map(readSeqRows.map((row) => [row.serverId, Number(row.readSeq ?? 0)]));
     const totalsByServer = new Map<string, ActivityUnreadTotals>();
     for (const input of inputs) {
       if (!memberServerIds.has(input.serverId)) continue;
@@ -84,6 +93,7 @@ export const referenceActivityReadSource: ActivityReadSource = {
       totalsByServer.set(input.serverId, {
         totalUnreadCount: result.totalUnreadCount,
         activeUnreadCount: result.activeUnreadCount,
+        ...(opts.withReadSeq === true ? { readSeq: readSeqByServer.get(input.serverId) ?? 0 } : {}),
       });
     }
     return totalsByServer;

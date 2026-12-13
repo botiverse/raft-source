@@ -900,6 +900,10 @@ test("SecretInput handle read: none without card.form.v1 and card.form.secret.v1
   assert.deepEqual(claimsOf(approve).messageCard, { elementId: "approve", encryptionKid: "vault-1" }, "the handle binds the kid");
   // What the client needs for the sealed header (RFC 086 §5.3): the App's client key (aud) and the handle's expiry (exp), only for a SecretInput button.
   assert.equal(answer.app?.client_key, fx.client.clientId);
+  // A renamed App that still proves its old key in its domain file: the execute JWT's audience is that key, so client_key is too.
+  await db.update(oauthAppLinkPreviews).set({ provedClientKey: "vault-old-key" }).where(eq(oauthAppLinkPreviews.clientId, fx.client.id));
+  assert.equal((await readCard(app.baseUrl, alice, messageId, FORM_CAPABILITIES)).body.message_card!.app?.client_key, "vault-old-key", "the key the execute JWT's aud names");
+  await db.update(oauthAppLinkPreviews).set({ provedClientKey: null }).where(eq(oauthAppLinkPreviews.clientId, fx.client.id));
   assert.equal(answer.actions.find((action) => action.element_id === "approve")!.handle_exp, claimsOf(approve).exp);
   assert.equal(answer.actions.find((action) => action.element_id === "deny")!.handle_exp, undefined);
   assert.deepEqual(claimsOf(answer.actions.find((action) => action.element_id === "deny")!.handle).messageCard, { elementId: "deny" }, "no kid on a button without a SecretInput");

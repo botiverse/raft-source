@@ -20,6 +20,8 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
+import { formatAgentHistoryMessageLine, MESSAGE_FRAMES_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER, type AgentHistoryMessageLike, type AgentSystemPart } from "@botiverse/raft-shared";
+
 import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
@@ -450,6 +452,42 @@ test("web create without a source (task v2): agents get the posted message with 
   assert.ok(delivered.some((payload) => payload.includes("Posted automatically as the source of the task")), JSON.stringify(delivered));
   const posted = (await chatMessagesIn(fx.channel.id)).at(-1)!;
   assert.equal(posted.content, "draft the release notes", "people see the titles only");
+});
+
+// Message format slice 2 (P7): the "created … from this message" line of several tasks. Each title is a
+// stored span of its own, and an agent reads the line with a numbered placeholder and a frame per title.
+test("several tasks created from one message: a stored span per title, and the agent reads each title as its own numbered frame", async ({ app }) => {
+  const fx = await setup("req-parts");
+  installRecordingOrchestrator(app.app);
+  const token = await login(app.baseUrl, fx.owner.email);
+  const titles = ["Ship the launch page", "Write the changelog", "Tell support"];
+  const created = await webCreate(app.baseUrl, token, fx.server.id, fx.channel.id, { tasks: titles.map((title) => ({ title })) });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const posted = (await chatMessagesIn(fx.channel.id)).at(-1)!;
+  let line: typeof messages.$inferSelect | undefined;
+  for (let attempt = 0; attempt < 60 && !line; attempt += 1) {
+    const [thread] = await getDb().select().from(channels).where(eq(channels.parentMessageId, posted.id));
+    [line] = thread ? await getDb().select().from(messages).where(and(eq(messages.channelId, thread.id), eq(messages.messageType, "system"))) : [];
+    if (!line) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.ok(line, "the created line");
+  assert.ok(line.content.endsWith(" from this message"), line.content);
+  assert.deepEqual(line.systemParts?.map((part) => [part.key, line!.content.slice(part.start, part.end)]), titles.map((title) => ["title", title]));
+
+  // The agent's read of the thread: the parts in order, and the line as it prints in the frames writing.
+  const read = await fetch(`${app.baseUrl}/internal/agent-api/history?${new URLSearchParams({ channel: `${fx.board}:${posted.id.slice(0, 8)}`, consume: "false" })}`, {
+    headers: { Authorization: `Bearer ${fx.key}`, [RAFT_CLIENT_CAPABILITIES_HEADER]: MESSAGE_FRAMES_CAPABILITY },
+  });
+  assert.equal(read.status, 200, await read.clone().text());
+  const row = ((await read.json()) as { messages: Array<AgentHistoryMessageLike & { id: string; system_parts?: AgentSystemPart[] }> }).messages.find((message) => message.id === line!.id);
+  assert.ok(row, "the line is on the page");
+  assert.equal(row.content, line.content);
+  assert.deepEqual(row.system_parts?.filter((part) => part.kind === "quoted"), titles.map((title) => ({ kind: "quoted", key: "title", text: title })));
+  assert.equal(row.system_parts?.map((part) => part.text).join(""), line.content);
+  const printed = formatAgentHistoryMessageLine(`${fx.board}:${posted.id.slice(0, 8)}`, row, 0, 1, { frames: true });
+  assert.ok(printed.includes("\"<title 1>\"") && printed.includes("\"<title 2>\"") && printed.includes("\"<title 3>\" from this message"), printed);
+  assert.ok(printed.includes(titles.map((title, index) => `[raft value of=msg key=title n=${index + 1}]\n│ ${title}`).join("\n")), printed);
+  assert.ok(!formatAgentHistoryMessageLine(`${fx.board}:${posted.id.slice(0, 8)}`, row, 0, 1, { frames: false }).includes("[raft value"));
 });
 
 // ── a message sent as a task (the composer's "As task") ──

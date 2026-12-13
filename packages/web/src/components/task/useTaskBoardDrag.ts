@@ -1,11 +1,13 @@
 import { TASK_STATUSES } from "@botiverse/raft-shared";
 import type { TaskDropData, TaskMoveDetails } from "@botiverse/raft-ui";
-import type { DragCancelEvent, DragEndEvent, DragStartEvent } from "@dnd-kit/core";
+import type { DragCancelEvent, DragEndEvent, DragOverEvent, DragStartEvent } from "@dnd-kit/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 
 import { useTaskStore } from "../../store/taskStore";
 import type { Task, TaskStatus } from "../../store/taskStore";
+import { showToast } from "../toastBridge";
+import { moveTaskOptimistically } from "./taskBoardOptimisticMove";
 import { useTaskChannelWriteCheck } from "./taskChannelWrite";
 import { TASK_STATUS_UI, canEditTaskStatus, getTaskStatusOptions } from "./taskStatusUi";
 
@@ -33,11 +35,22 @@ function isBoardDropData(value: TaskDropData | undefined): value is BoardDropDat
   return value != null && (TASK_STATUSES as readonly unknown[]).includes(value.status);
 }
 
+/** A card the person dropped in another column, until that column has shown it (BoardColumnCards). */
+export type TaskBoardOwnMove = { taskId: string; status: TaskStatus };
+
 /**
  * Board drag and drop (raft-ui TaskDnd). The dragged card is drawn in the
- * overlay; its column hides it until the drop lands. A drop on Backlog from
- * another column asks for a reason first (`backlogDrop`): the card is back in
- * its own column meanwhile, and stays there unless the person confirms.
+ * overlay (`previewTask`: with the status of the column it is over, while that
+ * column takes it) and stays in its own column, dimmed, until the drop. A drop
+ * moves the card at once (moveTaskOptimistically), so the overlay glides into
+ * its new place, and moves it back if the server refuses. A drop on Backlog
+ * from another column asks for a reason first (`backlogDrop`): the card is
+ * back in its own column meanwhile, and stays there unless the person confirms.
+ *
+ * `ownMoveRef` names the card the person just dropped and the column it went
+ * to: that column scrolls the card into view once it is there
+ * (BoardColumnCards). The person's own scroll, press or key on the board
+ * before then (`cancelRevealProps`) leaves it where it lands.
  */
 export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
   tasks: Task[];
@@ -49,7 +62,14 @@ export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
   const canWriteChannel = useTaskChannelWriteCheck();
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [moveAnnouncement, setMoveAnnouncement] = useState("");
+  // The status of the column the dragged card is over, while that column takes it.
+  const [overStatus, setOverStatus] = useState<TaskStatus | null>(null);
+  const ownMoveRef = useRef<TaskBoardOwnMove | null>(null);
   const activeTask = activeTaskId == null ? undefined : tasks.find((task) => task.id === activeTaskId);
+  const previewTask = useMemo(
+    () => (activeTask && overStatus && overStatus !== activeTask.status ? { ...activeTask, status: overStatus } : activeTask),
+    [activeTask, overStatus],
+  );
   // Each status the dragged card may move to; its own column takes it back.
   const allowedDropStatuses = useCallback((task: Task): Set<TaskStatus> => {
     if (!canEditTaskStatus(task, currentUserId, canManageServer, canWriteChannel(task.channelId))) return new Set();
@@ -90,10 +110,17 @@ export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
   const [focusRequest, setFocusRequest] = useState<{ taskId: string; status: TaskStatus } | null>(null);
   const handleDragStart = useCallback(({ active, activatorEvent }: DragStartEvent) => {
     keyboardDragRef.current = activatorEvent instanceof KeyboardEvent;
+    ownMoveRef.current = null;
     setActiveTaskId(String(active.id));
+    setOverStatus(null);
   }, []);
+  const handleDragOver = useCallback(({ active, over }: DragOverEvent) => {
+    const data = over?.data.current as TaskDropData | undefined;
+    setOverStatus(over && isDropAllowed(active.id, over.id, data) && isBoardDropData(data) ? data.status : null);
+  }, [isDropAllowed]);
   const handleDragFinish = useCallback(({ active }: DragEndEvent | DragCancelEvent) => {
     setActiveTaskId(null);
+    setOverStatus(null);
     if (!keyboardDragRef.current) return;
     keyboardDragRef.current = false;
     const task = tasks.find((t) => t.id === String(active.id));
@@ -121,8 +148,9 @@ export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
   const [backlogPrompt, setBacklogPrompt] = useState<{ taskId: string; fromKeyboard: boolean; open: boolean } | null>(null);
 
   /**
-   * Turns an allowed drop into a status update. A drop in the card's own
-   * column is a no-op. The move is announced once the server accepts it.
+   * Turns an allowed drop into a status update, shown at once and undone if
+   * the server refuses it. A drop in the card's own column is a no-op. The
+   * move is announced once the server accepts it.
    */
   const handleMove = useCallback(
     async ({ activeId, overData }: TaskMoveDetails) => {
@@ -137,15 +165,35 @@ export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
         setBacklogPrompt({ taskId: task.id, fromKeyboard, open: true });
         return;
       }
+      // The write first: it reads the task as it is to choose its path (an
+      // unassigned To-do to In progress is the viewer's claim), then the card moves.
+      const write = updateTaskStatus(task.channelId, task.id, targetStatus);
+      const move = moveTaskOptimistically(task.id, targetStatus, {
+        beforeWrite: () => {
+          const own = { taskId: task.id, status: targetStatus };
+          ownMoveRef.current = own;
+          // The card lands in its column in this change; one that doesn't show it by then (folded, filtered out) is
+          // not chased later, when a re-read or an unfolded column brings the card in.
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (ownMoveRef.current === own) ownMoveRef.current = null;
+          }));
+        },
+      });
       try {
-        await updateTaskStatus(task.channelId, task.id, targetStatus);
+        await write;
+        move?.accept();
         announceMove(task, targetStatus);
         if (fromKeyboard) setFocusRequest({ taskId: task.id, status: targetStatus });
       } catch (err) {
+        // A refused move is not revealed: the card goes home where it was.
+        if (ownMoveRef.current?.taskId === task.id) ownMoveRef.current = null;
+        move?.undo();
         console.error("Drag-drop status update failed:", err);
+        // The card goes back to its own column: say why it moved back (#wg-task-v2:#41).
+        showToast({ title: formatMessage({ id: "task.board.moveFailed" }), type: "error" });
       }
     },
-    [tasks, updateTaskStatus, announceMove],
+    [tasks, updateTaskStatus, announceMove, formatMessage],
   );
 
   const backlogPromptTask = backlogPrompt ? tasks.find((task) => task.id === backlogPrompt.taskId) : undefined;
@@ -159,13 +207,25 @@ export function useTaskBoardDrag({ tasks, currentUserId, canManageServer }: {
     }
   }, [backlogPrompt, backlogPromptTask, announceMove]);
 
+  // The person scrolls, presses or types on the board: a dropped card not shown yet is left where it lands.
+  const cancelRevealProps = useMemo(() => {
+    const cancel = () => {
+      ownMoveRef.current = null;
+    };
+    return { onWheelCapture: cancel, onPointerDownCapture: cancel, onTouchStartCapture: cancel, onKeyDownCapture: cancel };
+  }, []);
+
   return {
     activeTaskId,
     activeTask,
+    previewTask,
+    ownMoveRef,
+    cancelRevealProps,
     moveAnnouncement,
     blockedReasons,
     isDropAllowed,
     handleDragStart,
+    handleDragOver,
     handleDragFinish,
     handleMove,
     backlogPrompt: backlogPromptTask ? { task: backlogPromptTask, open: !!backlogPrompt?.open } : null,

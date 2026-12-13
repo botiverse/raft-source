@@ -1,3 +1,5 @@
+import { isHistoryReplicaRequest } from "../db/ambientTransaction";
+import { primaryAvailabilityEnforced, isPrimaryUnavailableError, primaryAdmissionOpen } from "../db/primaryAvailability";
 import { randomUUID } from "node:crypto";
 import type { ErrorRequestHandler, Request, Response } from "express";
 import { normalizeObservedRoutePattern } from "../middleware/requestObservability";
@@ -8,7 +10,7 @@ import { errorDiagnosisAttrs } from "../tracing/queryTrace";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { RisingWaveNotConfiguredError, RisingWaveOverloadedError, RisingWaveReadError } from "../db/risingwave";
 import { setRequestTraceErrorCode } from "../middleware/requestObservability";
-import { risingWaveUnavailableResponsesTotal } from "../metrics";
+import { primaryUnavailableResponses, risingWaveUnavailableResponsesTotal } from "../metrics";
 import { refuse, RefusalError } from "../lib/refusal";
 
 /** Seconds a client should wait before retrying a RisingWave-overloaded read. */
@@ -37,6 +39,7 @@ export function respondToRisingWaveOverload(err: unknown, res: Response): boolea
   sendRisingWaveUnavailable(res, {
     status: 503,
     code: "rw_overloaded",
+    traceCode: overload.reason === "rw_unreachable" ? "rw_unreachable" : "rw_overloaded",
     retryable: true,
     error: "Temporarily overloaded, retry shortly",
     errorClass: "RisingWaveOverloadedError",
@@ -84,23 +87,25 @@ function respondToRisingWaveUnconfigured(err: unknown, res: Response): boolean {
 function sendRisingWaveUnavailable(res: Response, response: {
   status: 502 | 503;
   code: "rw_overloaded" | "rw_unconfigured" | "rw_read_failed";
+  traceCode?: string;
   retryable: boolean;
   error: string;
   errorClass: string;
 }): void {
-  addTraceEvent(`server.route.${response.code}`, {
+  const traceCode = response.traceCode ?? response.code;
+  addTraceEvent(`server.route.${traceCode}`, {
     event_kind: "route_error_response",
     outcome: "error",
-    reason: response.code,
+    reason: traceCode,
     http_status: response.status,
     error_class: response.errorClass,
   });
   // Also on the request's own span (server.http.request error_code), so
   // dashboards filter these by column instead of expanding span events.
-  setRequestTraceErrorCode(res, response.code);
+  setRequestTraceErrorCode(res, traceCode);
   risingWaveUnavailableResponsesTotal.inc({
     route_pattern: normalizeObservedRoutePattern(res.req),
-    code: response.code,
+    code: traceCode,
     retryable: String(response.retryable),
   });
   res.status(response.status).json({
@@ -159,7 +164,7 @@ const PG_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_$]{0,62}$/;
 /**
  * What a bare route catch can safely say about a failure: the outer and innermost
  * error classes (pg's own errors have the class name "error"), and the SQLSTATE,
- * connection error code and constraint name from anywhere in the cause chain,
+ * connection error code, constraint and table name from anywhere in the cause chain,
  * since drizzle wraps the pg error. A pool that gave no connection in time has no
  * code of its own, so it reads as acquire_timeout. Never the message: it can carry
  * user data.
@@ -170,23 +175,26 @@ export function routeFailureAttrs(err: unknown): {
   sqlstate: string;
   error_code: string;
   constraint: string;
+  table: string;
 } {
   let sqlstate = "none";
   let errorCode = "none";
   let constraint = "none";
+  let table = "none";
   let innermost = err;
   for (let current = err, depth = 0; current && depth < 5; depth += 1) {
     innermost = current;
-    const { code, constraint: name, cause } = current as { code?: unknown; constraint?: unknown; cause?: unknown };
+    const { code, constraint: name, table: tableName, cause } = current as { code?: unknown; constraint?: unknown; table?: unknown; cause?: unknown };
     if (sqlstate === "none" && typeof code === "string" && SQLSTATE_RE.test(code)) sqlstate = code;
     if (errorCode === "none") {
       if (typeof code === "string" && NODE_ERROR_CODE_RE.test(code)) errorCode = code;
       else if (isPoolAcquireTimeoutError(current)) errorCode = "acquire_timeout";
     }
     if (constraint === "none" && typeof name === "string" && PG_IDENTIFIER_RE.test(name)) constraint = name;
+    if (table === "none" && typeof tableName === "string" && PG_IDENTIFIER_RE.test(tableName)) table = tableName;
     current = cause;
   }
-  return { error_class: errorClassOf(err), cause_class: errorClassOf(innermost), sqlstate, error_code: errorCode, constraint };
+  return { error_class: errorClassOf(err), cause_class: errorClassOf(innermost), sqlstate, error_code: errorCode, constraint, table };
 }
 
 /** For a catch that answers its own 500: leaves the response alone, records why. */
@@ -197,6 +205,19 @@ export function addRouteFailureEvent(operation: string, err: unknown): void {
     operation,
     ...routeFailureAttrs(err),
   }));
+}
+
+export function sendPrimaryUnavailable(res: Response): void {
+  setRequestTraceErrorCode(res, "primary_unavailable");
+  primaryUnavailableResponses.inc();
+  res.setHeader("Retry-After", "5");
+  res.status(503).json({ code: "primary_unavailable", error: "Primary database temporarily unavailable" });
+}
+
+export function refuseIfPrimaryUnavailable(res: Response): boolean {
+  if (primaryAdmissionOpen()) return false;
+  sendPrimaryUnavailable(res);
+  return true;
 }
 
 export function sendJsonServerError(
@@ -214,6 +235,7 @@ export function sendJsonServerError(
   // the caller how to fix an ambiguous or malformed DM target.
   if (respondToDmTargetResolutionError(options.err, res)) return;
   if (respondToRisingWaveOverload(options.err, res)) return;
+  if (primaryAvailabilityEnforced() && isPrimaryUnavailableError(options.err)) return sendPrimaryUnavailable(res);
   const correlationId = getCurrentTraceContext()?.traceId ?? randomUUID();
   const errorClass = errorClassOf(options.err);
   const rawMessage = options.err instanceof Error ? options.err.message : String(options.err ?? "");
@@ -293,6 +315,7 @@ export function respondToBodyReadError(err: unknown, res: Response): boolean {
 }
 
 export const globalJsonServerErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
+  if (isHistoryReplicaRequest()) res.locals.historyReadError = err;
   if (res.headersSent) {
     next(err);
     return;

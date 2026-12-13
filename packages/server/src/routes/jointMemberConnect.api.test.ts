@@ -9,8 +9,6 @@ import {
   channelHumans,
   channels,
   computers,
-  featureFlagRules,
-  featureFlags,
   inboxTargetMuteStates,
   integrationAuditEvents,
   jointChannelAdmissions,
@@ -24,13 +22,11 @@ import {
   userChannelReadCursors,
 } from "../db/schema";
 import { acceptJointChannelInvite, addHuman, canUserAccessChannel, createChannel, createJointChannel } from "../services/channelService";
-import { runChannelConversionJob, runOnlineMoveJob } from "../services/channelConversionService";
+import { runOnlineMoveJob } from "../services/channelConversionService";
 import { runChannelConversionWorkerPass } from "../services/channelConversionWorker";
 import { __setSelfConnectHookForTests } from "../services/externalInviteConnectService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
 import { addMember, removeMember } from "../services/serverService";
-import { matchAssistantOwnerActionRoute } from "../services/assistantOwnerActions";
 import { createApiTest } from "../test/integration/apiTest";
 import { createHttpClient } from "../test/integration/http";
 import type { createSeed } from "../test/integration/seed";
@@ -38,6 +34,7 @@ import { storeRetiredExternalChannelsFlagKilled, storeRetiredMemberConnectFlag }
 import { seedBoundGuest } from "../test/guestFixture";
 import { setJointFlags } from "../test/jointSourceExitScenario";
 import { assertNoDmNotice, channelSystemLines, storedSystemMessages, workerPublish } from "../test/externalChannelSystemMessages";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 /**
  * A channel member connects a server they own or administer to the channel
@@ -292,11 +289,6 @@ test("GET connect-my-servers, on opening: the member's servers they own or admin
   }
 });
 
-test("an agent never reaches the route: a personal assistant's key acting as its owner is refused before it (not an owner action)", () => {
-  assert.deepEqual(matchAssistantOwnerActionRoute("POST", `/api/channels/${randomUUID()}/connect-my-servers`), []);
-  assert.deepEqual(matchAssistantOwnerActionRoute("POST", `/api/channels/${randomUUID()}/connect-new-server`), []);
-});
-
 // ── A Guest of the host ──
 
 for (const sourceExit of [false, true]) {
@@ -483,7 +475,7 @@ test("a Guest of the host's private channel: the reservation binds their members
   assert.equal(revokeDuring.status, 409, "its conversion runs: not revocable");
   assert.deepEqual(await seat(db, w.h.id, w.g.id), { role: "guest", guestChannelId: w.room.id }, "the seat is kept while it runs");
 
-  assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(op.connectConversionJobId!)).status, "done");
   const jointId = (await jointOfRoom(db, w.room.id))!;
   const gMember = await member(db, jointId, w.g.id);
   assert.ok(gMember, "the conversion carried the Guest into the joint");
@@ -519,7 +511,7 @@ for (const when of ["after the reservation", "after the reservation, then back a
     const w = await privateWorld(db, seed);
     const op = await reserve(app.baseUrl, db, w);
     if (when !== "after the conversion's finalize") await removeMember(w.h.id, w.g.id, { reason: "left", actorUserId: w.g.id });
-    assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+    assert.equal((await runConversionJobToEnd(op.connectConversionJobId!)).status, "done");
     const jointId = (await jointOfRoom(db, w.room.id))!;
     if (when === "after the conversion's finalize") {
       assert.equal((await opRow(db, op.id)).sourceState, "member_at_start");
@@ -542,12 +534,8 @@ for (const when of ["after the reservation", "after the reservation, then back a
   });
 }
 
-test("on the online move (both flags on for the host): a private channel's Guest who leaves during the move is refused (membership_changed), never (re)joined by the operation, SG not connected", async ({ app, db, seed }) => {
+test("on the online move: a private channel's Guest who leaves during the move is refused (membership_changed), never (re)joined by the operation, SG not connected", async ({ app, db, seed }) => {
   const w = await privateWorld(db, seed);
-  for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
-    await db.insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [w.h.id] });
-  }
   const op = await reserve(app.baseUrl, db, w);
   // The job's lane runs the move's first batch after the connect request.
   await runOnlineMoveJob(op.connectConversionJobId!, { maxBatches: 1 });
@@ -569,7 +557,7 @@ for (const matches of [true, false]) {
   test(`an older release's finalize (it moves connecting reservations only): this release's worker makes up the step from what the conversion wrote; ${matches ? "the same stint: connected" : "a different stint: refused, the seat kept"}`, async ({ app, db, seed }) => {
     const w = await privateWorld(db, seed);
     const op = await reserve(app.baseUrl, db, w);
-    assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+    assert.equal((await runConversionJobToEnd(op.connectConversionJobId!)).status, "done");
     // What an older finalize leaves: still phase conversion, the membership unresolved.
     await db.execute(sql`UPDATE channel_external_invites SET connect_phase = 'conversion', source_state = 'awaiting_joint_creation', source_generation = NULL
       ${matches ? sql`` : sql`, self_member_joined_at = self_member_joined_at - interval '1 second'`} WHERE id = ${op.id}::uuid`);
@@ -591,7 +579,7 @@ test("a self_connecting reservation revoked (as an older release's revoke writes
   for (const end of ["revoked", "expired"] as const) {
     const w = await privateWorld(db, seed);
     const op = await reserve(app.baseUrl, db, w);
-    assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+    assert.equal((await runConversionJobToEnd(op.connectConversionJobId!)).status, "done");
     if (end === "revoked") {
       // An older release's revoke: its own CLEARED_CONNECT_STATE and status revoked.
       await db.execute(sql`UPDATE channel_external_invites SET status = 'revoked', decided_at = now(), connect_phase = NULL, connect_server_id = NULL,
@@ -798,7 +786,7 @@ test("connect-new-server, a Guest of the host's private channel with no server o
   assert.equal(op.status, "self_connecting");
   assert.deepEqual(await seat(db, h.id, g.id), { role: "guest", guestChannelId: room.id }, "the seat is kept while it runs");
 
-  assert.equal((await runChannelConversionJob(op.connectConversionJobId!)).status, "done");
+  assert.equal((await runConversionJobToEnd(op.connectConversionJobId!)).status, "done");
   await drainWorker(db, op.id, app.app);
   const jointId = (await jointOfRoom(db, room.id))!;
   assert.equal((await opRow(db, op.id)).status, "accepted");

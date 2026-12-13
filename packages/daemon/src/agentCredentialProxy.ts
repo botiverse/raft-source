@@ -12,6 +12,8 @@ import {
   AGENT_API_EVENTS_ACK_HEADER,
   AGENT_API_EVENTS_ACK_LEASE,
   agentInboxAppItemDismissTarget,
+  agentInboxAppItemReadTargets,
+  computerLocalInboxAppOfTarget,
   agentApiHistoryConsumptionScopeSchema,
   type AgentApiHistoryConsumptionScope,
   type AgentApiInboxDismissResponse,
@@ -23,6 +25,7 @@ import {
   parseAgentApiAppSourceAckReject,
   parseTraceparent,
   RAFT_CLIENT_CAPABILITIES_HEADER,
+  messageFramesClientCapabilities,
   RAFT_COMPUTER_VERSION_HEADER,
   RAFT_DAEMON_VERSION_HEADER,
   RAFT_RUNTIME_HEADER,
@@ -30,7 +33,7 @@ import {
   RAFT_CLI_STABLE_ENTRY,
   RAFT_NO_SESSION_HEADER,
   NO_SESSION_LAUNCH_LIVE_CODE,
-  PROC_CAPABILITY,
+  PROC_CAPABILITIES,
   sourceRefIdentityKey,
   type ActiveSpan,
   type AgentInboxSourceRef,
@@ -46,6 +49,11 @@ import {
   WORKERS_NOT_ON,
   type AgentGatedWriteAction,
   agentHoldMessageShownWhole,
+  AGENT_API_RATE_LIMITED_CODE,
+  parseAgentApiRateLimitedBody,
+  replaceAgentLineBreaks,
+  workerOneLine as one,
+  type AgentApiRateLimitedBody,
 } from "@botiverse/raft-shared";
 import type { ApmHeldFreshnessEnvelopeBody } from "./apmStateMachine";
 import {
@@ -78,6 +86,7 @@ import {
   RecentSentFrontierStore,
   type SendAttachmentFrontier,
 } from "./sendAttachmentObservability";
+import { appSourceNotAcknowledgedText, freshnessCheckRateLimitedText, inboxSourceSealedText, noInboxItemText } from "./agentProxyRefusalText";
 import { handleProcRequest, type ProcJobManager } from "./procJobs";
 import { proxyCallerRouteClass, type ProxyCallerCheck } from "./agentProxyCallerCheck";
 import { workerEndedText } from "./worker/workerText";
@@ -93,6 +102,7 @@ import {
   stableEntryAgentMismatchRefusal,
   type LocalProxyRefusal,
 } from "./agentProxyLaunchLifecycle";
+import { isAgentApiRequestSafeToRepeat, PRIMARY_UNAVAILABLE_CODE } from "@botiverse/raft-shared/src/primaryUnavailable";
 import type { WorkerKey } from "./worker/workerIdentity";
 import {
   createThirdPartyEventDeliveryReporter,
@@ -648,7 +658,7 @@ export function setAgentProcJobManager(manager: ProcJobManager | null): void {
 
 /** What this daemon runs for its agents, as `runtime-version` and the proc routes name it. */
 function daemonRunCapabilities(): string[] {
-  return procJobManager ? [PROC_CAPABILITY] : [];
+  return procJobManager ? [...PROC_CAPABILITIES] : [];
 }
 
 const WORKER_API_PREFIX = "/internal/agent-api/worker/";
@@ -1054,6 +1064,9 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
       // route_family folds v1 and v2 send together; keep the version visible
       // so a client route change cannot hide behind the family (task #360).
       route_path_version: localPathname.startsWith("/internal/agent-api/v2/") ? "v2" : "v1",
+      // route_family folds every inbox call together; this names which one, so
+      // `inbox check` calls per turn can be counted apart from reads (R6-2, #proj-deploy:#41).
+      ...(routeFamilyForPath(localPathname) === "agent-api/inbox" ? { inbox_route: inboxRouteForPath(localPathname) } : {}),
       method: normalizedProxyMethod(method),
       trace_context_state: traceContextState,
       proxy_launch_id_present: registration.launchId !== null,
@@ -1082,6 +1095,8 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
   // Set when the upstream request was retried after a pre-response connection
   // failure; `outcome` is whether the retry got a response.
   let retry: { firstCauseCode: string; outcome: "ok" | "failed" } | undefined;
+  // Set when a send's first-touch freshness check could not confirm what is new.
+  let freshnessCheckIncomplete: FreshnessCheckIncomplete | undefined;
   // The CLI gives up on its own timeout (300 s) and may retry. An upstream
   // request it no longer waits for must not reach the Server later (a
   // connection that was still being set up can succeed after the CLI left),
@@ -1182,6 +1197,7 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     setOrDeleteHeader(headers, RAFT_DAEMON_VERSION_HEADER, registration.daemonVersion);
     setOrDeleteHeader(headers, RAFT_RUNTIME_HEADER, registration.runtime);
     headers.set("X-Slock-Agent-Active-Capabilities", registration.activeCapabilities);
+    // Only what this daemon does for the caller; never the writing: the caller declares its own (appendDaemonClientCapabilities).
     appendDaemonClientCapabilities(headers);
     // The caller-supplied context is only a parent. Always create a daemon
     // child span and overwrite the carrier so the server/preflight requests
@@ -1350,10 +1366,6 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
       return;
     }
 
-    // `raft inbox dismiss --target <the target a Computer-local app item's row
-    // prints>`: the item exists only in this daemon's store, so the daemon
-    // removes it and answers as the Server answers one dismissed app item.
-    // Every other dismiss is the Server's and is forwarded below unchanged.
     if (method === "POST" && target.pathname === INBOX_READ_PATH) {
       const localWorkerRead = localWorkerInboxReadResponse(registration, rawBodyBuffer ?? Buffer.alloc(0));
       if (localWorkerRead) {
@@ -1365,6 +1377,25 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
       }
     }
 
+    // `raft inbox read --target <a Computer-local app item's row target>`
+    // (`app:system.proc/…`, `app:system.cleaner/…`): the item exists only in
+    // this daemon's store, so the Server would answer NOT_FOUND. The daemon
+    // answers with the item itself; reading it leaves it listed.
+    if (method === "POST" && target.pathname === INBOX_READ_PATH) {
+      const localAppRead = localAppItemInboxReadResponse(registration, rawBodyBuffer ?? Buffer.alloc(0));
+      if (localAppRead) {
+        proxySpanStatus = "ok";
+        proxySpanEndAttrs = { outcome: "local_response", local_response_kind: "app_item_inbox_read", http_status: localAppRead.status };
+        res.writeHead(localAppRead.status, { "content-type": "application/json" });
+        res.end(JSON.stringify(localAppRead.body));
+        return;
+      }
+    }
+
+    // `raft inbox dismiss --target <the target a Computer-local app item's row
+    // prints>`: the item exists only in this daemon's store, so the daemon
+    // removes it and answers as the Server answers one dismissed app item.
+    // Every other dismiss is the Server's and is forwarded below unchanged.
     if (method === "POST" && target.pathname === INBOX_DISMISS_PATH) {
       const localDismiss = localAgentApiInboxDismissResponse(registration, rawBodyBuffer ?? Buffer.alloc(0));
       if (localDismiss) {
@@ -1449,6 +1480,23 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     } else if (method === "POST" && sideEffectAction) {
       const rawBody = rawBodyBuffer?.toString("utf8") ?? "";
       const prepared = await prepareAgentApiSideEffectForward(registration, headers, rawBody, sideEffectAction);
+      freshnessCheckIncomplete = prepared.freshnessCheckIncomplete;
+      if (freshnessCheckIncomplete) noteFreshnessCheckIncomplete(proxySpan, target.pathname, freshnessCheckIncomplete);
+      if (prepared.refusal) {
+        proxySpanStatus = "ok";
+        proxySpanEndAttrs = {
+          outcome: "local_response",
+          local_response_kind: "freshness_check_rate_limited",
+          http_status: prepared.refusal.status,
+          normalized_code: prepared.refusal.body.code,
+        };
+        res.writeHead(prepared.refusal.status, {
+          "content-type": "application/json",
+          ...(prepared.refusal.retryAfterSeconds === undefined ? {} : { "retry-after": String(prepared.refusal.retryAfterSeconds) }),
+        });
+        res.end(JSON.stringify(prepared.refusal.body));
+        return;
+      }
       if (prepared.localResponse) {
         proxySpanStatus = "ok";
         proxySpanEndAttrs = {
@@ -1479,6 +1527,8 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
       // still feeds the ledger (held context, own commit) exactly as v1 does.
       const rawBody = rawBodyBuffer?.toString("utf8") ?? "";
       const prepared = await prepareAgentApiSideEffectForward(registration, headers, rawBody, "send", { localHold: false });
+      freshnessCheckIncomplete = prepared.freshnessCheckIncomplete;
+      if (freshnessCheckIncomplete) noteFreshnessCheckIncomplete(proxySpan, target.pathname, freshnessCheckIncomplete);
       body = prepared.bodyText;
       sendTarget = prepared.target;
       sendFrontier = prepared.sendFrontier;
@@ -1640,7 +1690,14 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
         registration.inboxCoordinator?.recordTransportNormalizedError?.(transportError);
         if (isDeliberateServerErrorAnswer(upstream.headers, responseText) && !res.headersSent) {
           proxySpanEndAttrs.relayed_server_answer = true;
-          res.writeHead(upstream.status, { "content-type": "application/json", "x-raft-correlation-id": correlationId });
+          // `Retry-After` goes with it (a 503 primary_unavailable's wait, R5 1d):
+          // the CLI waits that long before it sends a safe request again.
+          const retryAfter = upstream.headers.get("retry-after");
+          res.writeHead(upstream.status, {
+            "content-type": "application/json",
+            "x-raft-correlation-id": correlationId,
+            ...(retryAfter ? { "retry-after": retryAfter } : {}),
+          });
           res.end(responseText);
           return;
         }
@@ -1781,6 +1838,14 @@ async function handleProxyRequest(req: http.IncomingMessage, res: http.ServerRes
     if (requestBodyBytes !== undefined) {
       proxySpanEndAttrs = { ...proxySpanEndAttrs, body_size_bucket: bodySizeBucket(requestBodyBytes) };
     }
+    if (freshnessCheckIncomplete) {
+      proxySpanEndAttrs = {
+        ...proxySpanEndAttrs,
+        freshness_check_incomplete: true,
+        freshness_check_reason: freshnessCheckIncomplete.reason,
+        freshness_check_blocked: freshnessCheckIncomplete.blocked,
+      };
+    }
     if (retry) {
       proxySpanEndAttrs = {
         ...proxySpanEndAttrs,
@@ -1811,6 +1876,21 @@ function createCredentialExpiredTap(): (chunk: Uint8Array) => boolean {
     carry = text.slice(-CREDENTIAL_EXPIRED_SSE_EVENT.length);
     return false;
   };
+}
+
+/**
+ * A send whose freshness check could not confirm what is new, on its proxy
+ * span: why (`reason`), the look's status or cause code, and whether the send
+ * was refused for it. Never a target or message content.
+ */
+function noteFreshnessCheckIncomplete(span: ActiveSpan, pathname: string, incomplete: FreshnessCheckIncomplete): void {
+  span.addEvent("daemon.agent_proxy.freshness_check_incomplete", {
+    route_family: routeFamilyForPath(pathname),
+    reason: incomplete.reason,
+    blocked: incomplete.blocked,
+    ...(incomplete.httpStatus === undefined ? {} : { http_status: incomplete.httpStatus }),
+    ...(incomplete.causeCode === undefined ? {} : { cause_code: incomplete.causeCode }),
+  });
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1854,51 +1934,12 @@ function isConnectPhaseError(err: unknown): boolean {
   return false;
 }
 
-/**
- * Agent API writes whose Server handler honours a body `idempotencyKey`: a
- * repeat with the same key replays the first answer and writes nothing, and a
- * unique index makes concurrent repeats land once (messages.agent_send_key,
- * message_card_revisions.idempotency_key, agent_api_idempotency_keys).
- * `POST /assistant/notify` takes an `idempotency_key` but the Server does not
- * use it yet, so it is not here.
- */
-const IDEMPOTENCY_KEYED_WRITES: ReadonlyArray<{ method: string; path: RegExp }> = [
-  { method: "POST", path: /^\/internal\/agent-api\/send$/ },
-  { method: "POST", path: /^\/internal\/agent-api\/v2\/send$/ },
-  { method: "POST", path: /^\/internal\/agent-api\/tasks\/reply$/ },
-  { method: "POST", path: /^\/internal\/agent-api\/tasks$/ },
-  { method: "POST", path: /^\/internal\/agent-api\/prepare-action$/ },
-  { method: "PUT", path: /^\/internal\/agent-api\/messages\/[^/]+\/card$/ },
-];
-
-/** Only a small body the proxy already holds in memory is sent again. */
-const PROXY_RETRY_MAX_BODY_BYTES = 1024 * 1024;
-
 function isProxyRequestSafeToRepeat(method: string, target: URL, body: BodyInit | undefined): boolean {
-  if (method === "GET" || method === "HEAD") {
-    // GETs that consume on the Server: a repeat after a lost answer would
-    // hand over the next batch (or nothing) instead of failing visibly.
-    if (target.pathname === "/internal/agent-api/events") return false;
-    // Any `unread=true` read (history, a task's conversation, the next route on
-    // the shared history read) moves the read position: a repeat after a lost
-    // answer would come back "no unread" and the agent would never see them.
-    if (target.searchParams.get("unread") === "true") return false;
-    return true;
-  }
-  if (!IDEMPOTENCY_KEYED_WRITES.some((route) => route.method === method && route.path.test(target.pathname))) return false;
-  let text: string;
+  let text: string | null = null;
   if (typeof body === "string") text = body;
   else if (body instanceof ArrayBuffer) text = Buffer.from(body).toString("utf8");
-  else return false;
-  if (Buffer.byteLength(text, "utf8") > PROXY_RETRY_MAX_BODY_BYTES) return false;
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    const key = (parsed as { idempotencyKey?: unknown }).idempotencyKey;
-    return typeof key === "string" && key.trim().length > 0;
-  } catch {
-    return false;
-  }
+  else if (body !== undefined) return method === "GET" || method === "HEAD" ? isAgentApiRequestSafeToRepeat(method, target, null) : false;
+  return isAgentApiRequestSafeToRepeat(method, target, text);
 }
 
 const MIB = 1024 * 1024;
@@ -2146,7 +2187,6 @@ function truncateProxyErrorMessage(message: string): string {
  * proxy's failure envelope, which never repeats an upstream body.
  */
 function isDeliberateServerErrorAnswer(headers: Headers, responseText: string): boolean {
-  if (headers.get("x-slock-error-id")) return false;
   let body: unknown;
   try {
     body = JSON.parse(responseText);
@@ -2155,7 +2195,12 @@ function isDeliberateServerErrorAnswer(headers: Headers, responseText: string): 
   }
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
   const { error, code } = body as { error?: unknown; code?: unknown };
-  return typeof error === "string" && typeof code === "string";
+  if (typeof error !== "string" || typeof code !== "string") return false;
+  // The Server's primary database unavailable (R5): its catch-all maps a lost
+  // connection to this answer too, so it is relayed even when marked with an
+  // error id; the CLI judges it by status and code.
+  if (code === PRIMARY_UNAVAILABLE_CODE) return true;
+  return !headers.get("x-slock-error-id");
 }
 
 function transportNormalizedErrorForHttpStatus(target: URL, status: number, launchId: string | null): AgentProxyTransportNormalizedError {
@@ -2256,6 +2301,17 @@ export function __transportNormalizedErrorForErrorForTest(
   phase: { responseStarted?: boolean; responseComplete?: boolean } = {},
 ): AgentProxyTransportNormalizedError {
   return transportNormalizedErrorForError(target, err, launchId, phase);
+}
+
+/** The inbox calls the proxy span names apart (`inbox_route`); a closed set, anything else is `other`. */
+const INBOX_ROUTES = ["conversations", "read", "rows", "dismiss", "ack", "seal", "unseal", "revalidate", "app-follow", "app-mute"] as const;
+export type InboxRoute = (typeof INBOX_ROUTES)[number] | "pending" | "other";
+
+/** Which inbox call a proxied path is: `pending` is the daemon-answered `GET /inbox` that `inbox check` sends beside `conversations`. */
+export function inboxRouteForPath(pathname: string): InboxRoute {
+  if (pathname === "/internal/agent-api/inbox") return "pending";
+  const rest = pathname.startsWith("/internal/agent-api/inbox/") ? pathname.slice("/internal/agent-api/inbox/".length) : "";
+  return (INBOX_ROUTES as readonly string[]).includes(rest) ? rest as InboxRoute : "other";
 }
 
 export function routeFamilyForPath(pathname: string): AgentProxyTransportRouteFamily {
@@ -2501,14 +2557,14 @@ async function postServerAppSourceAck(
   headers.set("content-type", "application/json");
   headers.delete("content-length");
   const url = new URL("/internal/agent-api/app-sources/ack", registration.serverUrl);
-  const notAcknowledged = (reason: string) =>
-    `${reason}; ${describeAppInboxItemForAgent(target)} is still not acknowledged.`;
+  const notAcknowledged = (reason: string) => appSourceNotAcknowledgedText(reason, target);
   // The app may word the next step (a reminder names its full-id ack command
   // and, refused, where its current ack lines are); else a generic one.
-  const nextAction = (outcome: "refused" | "unavailable") => store.ackFailureNextAction(target, outcome)
+  // One line, whoever worded it (the app's own step names the source's id).
+  const nextAction = (outcome: "refused" | "unavailable") => one(store.ackFailureNextAction(target, outcome)
     ?? (outcome === "refused"
       ? "Nothing was acknowledged."
-      : `Retry in a few seconds; it is safe to run the same ack again${target.actionCli ? `: ${target.actionCli}` : ""}`);
+      : `Retry in a few seconds; it is safe to run the same ack again${target.actionCli ? `: ${target.actionCli}` : ""}`));
   let upstream: Response;
   let upstreamText: string;
   const body = JSON.stringify({
@@ -2554,8 +2610,9 @@ async function postServerAppSourceAck(
   }
   if (upstream.status >= 400) {
     const authoritativeReject = parseAgentApiAppSourceAckReject(upstream.status, upstreamJson);
+    // The upstream's words (a body that is not JSON comes whole): one line of them, and not more than a sentence's length.
     const serverSaid = typeof upstreamJson.error === "string" && upstreamJson.error.length > 0
-      ? upstreamJson.error
+      ? replaceAgentLineBreaks(upstreamJson.error, " ").slice(0, 300)
       : `HTTP ${upstream.status}`;
     if (!authoritativeReject) {
       return {
@@ -2565,12 +2622,12 @@ async function postServerAppSourceAck(
           status: upstream.status,
           body: upstream.status >= 500
             ? {
-              ...upstreamJson,
+              ...ackFailureFieldsKept(upstreamJson),
               error: notAcknowledged(`The Server could not take the ack (${serverSaid})`),
               suggested_next_action: nextAction("unavailable"),
             }
             : {
-              ...upstreamJson,
+              ...ackFailureFieldsKept(upstreamJson),
               error: notAcknowledged(`The Server refused the ack (${serverSaid})`),
               suggested_next_action: nextAction("refused"),
             },
@@ -2583,7 +2640,7 @@ async function postServerAppSourceAck(
       response: {
         status: upstream.status,
         body: {
-          ...authoritativeReject,
+          ...ackFailureFieldsKept(authoritativeReject),
           error: notAcknowledged(`The Server refused the ack (${authoritativeReject.error})`),
           suggested_next_action: nextAction("refused"),
         },
@@ -2604,6 +2661,25 @@ async function postServerAppSourceAck(
   };
 }
 
+/** A stable code as the CLI reads one: a short word, no spaces and no line break. */
+const ACK_FAILURE_CODE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+
+/**
+ * What an ack failure keeps of the Server's own answer. The sentence and the next step are the Computer's
+ * (`error`, `suggested_next_action`), so nothing of the Server's that the CLI would print instead goes on: not its
+ * `suggestedNextAction` (the CLI reads that name before the Computer's), not `message`, `requiredScope`, `reason`,
+ * `details` or anything else. Kept: `code` and `errorCode` when they are code words (the CLI's exit code and
+ * `Code:` line, and what the Computer records of a refusal), and the two numbers a caller acts on
+ * (`retryAfterSeconds`, `latestFiredSourceVersion`).
+ */
+export function ackFailureFieldsKept(upstream: Record<string, unknown>): { code?: string; errorCode?: string; requiredScope?: string; retryAfterSeconds?: number; latestFiredSourceVersion?: number } {
+  const code = (value: unknown) => (typeof value === "string" && ACK_FAILURE_CODE.test(value) ? value : undefined);
+  const number = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+  // `requiredScope`: a scope name is a code word too, and the CLI reads it to say which permission is missing.
+  const kept = { code: code(upstream.code), errorCode: code(upstream.errorCode), requiredScope: code(upstream.requiredScope), retryAfterSeconds: number(upstream.retryAfterSeconds), latestFiredSourceVersion: number(upstream.latestFiredSourceVersion) };
+  return Object.fromEntries(Object.entries(kept).filter(([, value]) => value !== undefined));
+}
+
 const INVALID_APP_SOURCE_ACK_RESPONSE = {
   status: 502,
   body: {
@@ -2616,16 +2692,6 @@ const INVALID_APP_SOURCE_ACK_RESPONSE = {
 export const INBOX_DISMISS_PATH = "/internal/agent-api/inbox/dismiss";
 
 /**
- * A dismiss whose `target` is the one a Computer-local app item's row prints
- * (agentInboxAppItemDismissTarget, the one rule for what an agent may
- * dismiss: never a reminder or a sealed item), among the calling agent's own
- * items. Exactly one such item: it is removed here and the answer is the
- * Server's for one dismissed app item (handleInboxDismiss's `deps.answer`).
- * Undefined for everything else (no item or more than one with that target,
- * `before`, any other target or body): the request is the Server's, forwarded
- * as it came, and its answer is the agent's.
- */
-/**
  * Worker v1: `raft inbox read --target worker:<name>` for a parent, answered
  * here from its Workers' items (never the Server's): every unread item, oldest
  * first, then read. Undefined for any other target: the Server's read.
@@ -2636,7 +2702,7 @@ function localWorkerInboxReadResponse(registration: ProxyRegistration, bodyRaw: 
   if (typeof target !== "string" || !target.trim().toLowerCase().startsWith("worker:")) return undefined;
   const key = target.trim().toLowerCase();
   const page = workerScopeProvider?.workerInbox?.(registration.agentId).read(key) ?? null;
-  if (!page) return { status: 404, body: { error: `No inbox item ${key}.`, code: "not_found" } };
+  if (!page) return { status: 404, body: { error: noInboxItemText(key), code: "not_found" } };
   return {
     status: 200,
     body: {
@@ -2658,6 +2724,67 @@ function localWorkerInboxReadResponse(registration: ProxyRegistration, bodyRaw: 
   };
 }
 
+/**
+ * `raft inbox read` of a target that names the calling agent's own
+ * Computer-local app items (COMPUTER_LOCAL_INBOX_APP_IDS; agentInboxAppItemReadTargets:
+ * the address a row starts with, or `app:<appId>/<source id>`, which names
+ * every item of one proc job): each item as a `computer` entry. Nothing is
+ * consumed: an item leaves the list by a dismiss (or its app withdrawing it),
+ * as `inbox check` says, so `consumed` is false, nothing is left to read
+ * (`remaining: 0`) and the store is not touched. Undefined for everything
+ * else (no such item, a cursor, another app, any other body): the Server's read.
+ */
+function localAppItemInboxReadResponse(registration: ProxyRegistration, bodyRaw: Buffer): { status: number; body: Record<string, unknown> } | undefined {
+  const store = registration.appInbox;
+  if (!store) return undefined;
+  let request: { target?: unknown; cursor?: unknown } | null;
+  try {
+    request = JSON.parse(bodyRaw.toString("utf8")) as { target?: unknown; cursor?: unknown } | null;
+  } catch {
+    return undefined;
+  }
+  if (!request || typeof request.target !== "string" || request.cursor !== undefined) return undefined;
+  const wanted = request.target.trim();
+  if (!computerLocalInboxAppOfTarget(wanted)) return undefined;
+  const matches = store.list().filter((item) => agentInboxAppItemReadTargets(item).includes(wanted));
+  if (matches.length === 0) return undefined;
+  const address = matches.length === 1 ? agentInboxAppItemReadTargets(matches[0]!)[0] ?? wanted : wanted;
+  return {
+    status: 200,
+    body: {
+      target: address,
+      kind: "computer",
+      entries: matches.map((item) => {
+        const createdAt = typeof item.createdAtMs === "number" && Number.isFinite(new Date(item.createdAtMs).getTime())
+          ? new Date(item.createdAtMs).toISOString()
+          : undefined;
+        return {
+          message_id: item.itemId,
+          ...(createdAt ? { timestamp: createdAt } : {}),
+          sender_type: "system",
+          content: item.title ?? item.summary ?? "",
+          app_item: item,
+        };
+      }),
+      unreadBefore: matches.length,
+      remaining: 0,
+      remainingCapped: false,
+      consumed: false,
+      nextCursor: null,
+    },
+  };
+}
+
+/**
+ * A dismiss whose `target` is the one a Computer-local app item's row prints
+ * (agentInboxAppItemDismissTarget, the one rule for what an agent may
+ * dismiss: never a reminder or a sealed item), among the calling agent's own
+ * items. Exactly one such item: it is removed here and the answer is the
+ * Server's for one dismissed app item (handleInboxDismiss's `deps.answer`).
+ * Undefined for everything else (no item or more than one with that target,
+ * `before`, any other target or body): the request is the Server's, forwarded
+ * as it came, and its answer is the agent's.
+ */
 function localAgentApiInboxDismissResponse(
   registration: ProxyRegistration,
   bodyRaw: Buffer,
@@ -2719,7 +2846,7 @@ async function localAgentApiInboxAckResponse(
     return {
       status: 409,
       body: {
-        error: `Inbox source ${item.sourceRef.id} is sealed by ${protectingSeal.owner} until ${protectingSeal.until}; unseal it explicitly before acknowledging`,
+        error: inboxSourceSealedText(item.sourceRef.id, protectingSeal),
         code: "item_sealed",
       },
     };
@@ -2832,7 +2959,7 @@ async function serverAckOfSourceNotHeld(
     return {
       status: 409,
       body: {
-        error: `Inbox source ${target.sourceRef.id} is sealed by ${protectingSeal.owner} until ${protectingSeal.until}; unseal it explicitly before acknowledging`,
+        error: inboxSourceSealedText(target.sourceRef.id, protectingSeal),
         code: "item_sealed",
       },
     };
@@ -2854,11 +2981,6 @@ async function serverAckOfSourceNotHeld(
   };
 }
 
-/** `reminder cccccccc-… revision 1`: the item as its source names it, for agent-facing errors. */
-function describeAppInboxItemForAgent(item: { sourceRef: AgentInboxSourceRef }): string {
-  const { kind, id, revision } = item.sourceRef;
-  return revision === undefined ? `${kind} ${id}` : `${kind} ${id} revision ${revision}`;
-}
 
 function localAgentApiInboxSealResponse(
   registration: ProxyRegistration,
@@ -3289,11 +3411,56 @@ function sideEffectTarget(
   return (source && coordinator.getThreadTargetOfMessage({ parentTarget, messageId: source })) || landing;
 }
 
+/**
+ * Why the first-touch look (loadRecentTargetMessages) could not confirm
+ * what is new: an error answer by its status (`http_5xx`, `http_<status>`),
+ * no answer (`network_error`, `timeout`), or a 200 that wasn't a page.
+ */
+export type FreshnessCheckIncompleteReason = "http_5xx" | `http_${number}` | "network_error" | "timeout" | "invalid_response";
+
+/**
+ * The first-touch look at a send's target: its latest messages (a 404 too:
+ * see below), the Server's 429 (the agent's history reads are rate limited,
+ * so nothing can be confirmed and a send it guards is refused, retryable),
+ * or a look that could not confirm anything else (`incomplete`).
+ */
+type RecentTargetMessagesLook =
+  | { kind: "loaded"; messages: AgentProxyVisibleMessage[] }
+  | { kind: "rate_limited"; retryAfterSeconds?: number; limited: AgentApiRateLimitedBody | null }
+  | { kind: "incomplete"; reason: FreshnessCheckIncompleteReason; httpStatus?: number; causeCode?: string };
+
+const UNDICI_TIMEOUT_CODES = new Set(["UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "ETIMEDOUT"]);
+
+/** A thrown fetch as `timeout` or `network_error`, with its scrubbed cause code. */
+function freshnessLookFailure(err: unknown): Extract<RecentTargetMessagesLook, { kind: "incomplete" }> {
+  const code = errorCode(err).toUpperCase();
+  const name = err instanceof Error ? err.name : "";
+  const timedOut = UNDICI_TIMEOUT_CODES.has(code) || name === "TimeoutError";
+  return { kind: "incomplete", reason: timedOut ? "timeout" : "network_error", causeCode: scrubbedProxyCauseCode(err) };
+}
+
+/** Whole seconds from a `Retry-After` header (delta-seconds or an HTTP date), at least 1; undefined when absent or unreadable. */
+function retryAfterHeaderSeconds(value: string | null, nowMs = Date.now()): number | undefined {
+  const raw = value?.trim();
+  if (!raw) return undefined;
+  if (/^\d+$/.test(raw)) return Math.max(1, Number(raw));
+  const at = Date.parse(raw);
+  return Number.isFinite(at) ? Math.max(1, Math.ceil((at - nowMs) / 1000)) : undefined;
+}
+
+/**
+ * The first-touch look at a send's target (prepareAgentApiSideEffectForward).
+ * A 404 stays an empty page, as before: the Server answers 404 for a thread
+ * whose anchor has no replies yet (`thread_has_no_replies`, the first reply
+ * of a new thread: there is genuinely nothing new) and for a target the
+ * agent cannot see (the send is refused by the Server for the same reason).
+ * Never throws.
+ */
 async function loadRecentTargetMessages(
   registration: ProxyRegistration,
   headers: Headers,
   target: string,
-): Promise<AgentProxyVisibleMessage[]> {
+): Promise<RecentTargetMessagesLook> {
   const historyUrl = new URL("/internal/agent-api/history", registration.serverUrl);
   historyUrl.searchParams.set("channel", target);
   historyUrl.searchParams.set("limit", "3");
@@ -3302,16 +3469,82 @@ async function loadRecentTargetMessages(
   const historyHeaders = new Headers(headers);
   historyHeaders.delete("content-length");
   historyHeaders.delete("content-type");
-  const res = await daemonFetch(
-    historyUrl,
-    { method: "GET", headers: historyHeaders },
-    process.env,
-    { isolationKey: AGENT_CREDENTIAL_PROXY_FETCH_ISOLATION_KEY },
-  );
-  if (!res.ok) return [];
-  const parsed = await res.json().catch(() => null) as { messages?: AgentProxyVisibleMessage[]; target?: unknown; conversation_id?: unknown } | null;
+  let res: Response;
+  try {
+    res = await daemonFetch(
+      historyUrl,
+      { method: "GET", headers: historyHeaders },
+      process.env,
+      { isolationKey: AGENT_CREDENTIAL_PROXY_FETCH_ISOLATION_KEY },
+    );
+  } catch (err) {
+    return freshnessLookFailure(err);
+  }
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => undefined);
+    return { kind: "loaded", messages: [] };
+  }
+  if (res.status === 429) {
+    const limited = parseAgentApiRateLimitedBody(await res.json().catch(() => null));
+    return {
+      kind: "rate_limited",
+      retryAfterSeconds: limited?.details.retryAfterSeconds ?? retryAfterHeaderSeconds(res.headers.get("retry-after")),
+      limited,
+    };
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
+    return { kind: "incomplete", reason: res.status >= 500 ? "http_5xx" : `http_${res.status}`, httpStatus: res.status };
+  }
+  let parsed: { messages?: AgentProxyVisibleMessage[]; target?: unknown; conversation_id?: unknown } | null;
+  try {
+    parsed = await res.json() as typeof parsed;
+  } catch (err) {
+    // The body never arrived whole (a reset, a body timeout) or wasn't JSON.
+    const failure = freshnessLookFailure(err);
+    return err instanceof SyntaxError ? { kind: "incomplete", reason: "invalid_response", httpStatus: res.status } : failure;
+  }
   if (registration.inboxCoordinator) learnConversationId(registration.inboxCoordinator, parsed?.conversation_id, { typed: target, server: parsed?.target });
-  return Array.isArray(parsed?.messages) ? normalizeInboxVisibleMessages(parsed!.messages, target) : [];
+  if (!Array.isArray(parsed?.messages)) return { kind: "incomplete", reason: "invalid_response", httpStatus: res.status };
+  return { kind: "loaded", messages: normalizeInboxVisibleMessages(parsed!.messages, target) };
+}
+
+/** A send's freshness check that could not confirm what is new (traced on the proxy span: `freshness_check_incomplete`). */
+export type FreshnessCheckIncomplete = {
+  reason: FreshnessCheckIncompleteReason;
+  httpStatus?: number;
+  causeCode?: string;
+  /** Whether the send was refused for it (only a 429 on a send the daemon holds locally). */
+  blocked: boolean;
+};
+
+/**
+ * A send refused because its freshness check was rate limited: the Server's
+ * 429 for the look, so nothing is known about what is new and holding is
+ * impossible. Answered in the agent API's 429 shape the agent clients already
+ * read (shared agentApiRateLimit.ts: RATE_LIMITED, the wait in details and
+ * Retry-After) when the Server's body was one, else the refusal envelope with
+ * `retryAfterSeconds` when the wait is known. Nothing was sent.
+ */
+function freshnessCheckRateLimitedRefusal(
+  target: string,
+  look: Extract<RecentTargetMessagesLook, { kind: "rate_limited" }>,
+): { status: 429; body: Record<string, unknown>; retryAfterSeconds?: number } {
+  const wait = look.retryAfterSeconds;
+  const error = freshnessCheckRateLimitedText(target, wait);
+  const { limited } = look;
+  if (limited) {
+    return {
+      status: 429,
+      body: { error, code: AGENT_API_RATE_LIMITED_CODE, retryAfterSeconds: limited.details.retryAfterSeconds, details: limited.details },
+      retryAfterSeconds: limited.details.retryAfterSeconds,
+    };
+  }
+  return {
+    status: 429,
+    body: { error, code: "freshness_check_rate_limited", ...(wait === undefined ? {} : { retryAfterSeconds: wait }) },
+    ...(wait === undefined ? {} : { retryAfterSeconds: wait }),
+  };
 }
 
 function requestBodyTarget(rawBody: Buffer | undefined): string | undefined {
@@ -3512,6 +3745,10 @@ async function prepareAgentApiSideEffectForward(
     localResponse?: ApmHeldFreshnessEnvelopeBody<AgentProxyVisibleMessage>;
     /** Merged CLI + daemon seen frontier forwarded on a message send (`#oar-raft:#57`). */
     sendFrontier?: SendAttachmentFrontier;
+    /** The first-touch look could not confirm what is new (traced; `blocked` with `refusal`). */
+    freshnessCheckIncomplete?: FreshnessCheckIncomplete;
+    /** Answer this instead of forwarding: the look was rate limited on a send held locally. */
+    refusal?: ReturnType<typeof freshnessCheckRateLimitedRefusal>;
   }
 > {
   let body: Record<string, unknown>;
@@ -3587,7 +3824,35 @@ async function prepareAgentApiSideEffectForward(
     && pending.length === 0
     && !continueAnyway
     && Math.max(existingBoundary ?? 0, coordinator.getBoundary(target) ?? 0) <= 0;
-  const recent = shouldLoadRecent ? await loadRecentTargetMessages(registration, headers, target) : [];
+  let recent: AgentProxyVisibleMessage[] = [];
+  let freshnessCheckIncomplete: FreshnessCheckIncomplete | undefined;
+  if (shouldLoadRecent) {
+    const look = await loadRecentTargetMessages(registration, headers, target);
+    if (look.kind === "loaded") {
+      recent = look.messages;
+    } else if (look.kind === "rate_limited") {
+      // Rate limited: nothing can be confirmed. A send this daemon holds
+      // locally is refused, retryable, rather than forwarded as if nothing
+      // were new (with no boundary the Server does not check it either).
+      // A v2 send (`localHold: false`) forwards whatever the look found, held
+      // context included, so refusing it would be stricter than a look that
+      // found unseen messages: it goes, traced.
+      freshnessCheckIncomplete = { reason: "http_429", httpStatus: 429, blocked: options.localHold };
+      if (options.localHold) {
+        return { bodyText: rawBody, target, freshnessContextMode, freshnessCheckIncomplete, refusal: freshnessCheckRateLimitedRefusal(target, look) };
+      }
+    } else {
+      // An outage of history reads must not become an outage of sends: the
+      // send goes as when nothing was found, and the span says the check was
+      // incomplete and why.
+      freshnessCheckIncomplete = {
+        reason: look.reason,
+        ...(look.httpStatus === undefined ? {} : { httpStatus: look.httpStatus }),
+        ...(look.causeCode === undefined ? {} : { causeCode: look.causeCode }),
+        blocked: false,
+      };
+    }
+  }
   const plan = planAgentInboxSideEffect({
     agentId: registration.agentId,
     action,
@@ -3604,7 +3869,7 @@ async function prepareAgentApiSideEffectForward(
   if (!options.localHold && plan.localResponse) {
     // A hold the agent will not see must not record its context as consumed.
     mergeDaemonExactSeenSeqs(body, coordinator.getExactSeenSeqs?.(target) ?? []);
-    return { bodyText: JSON.stringify(body), target, freshnessContextMode, sendFrontier: extractSendFrontierFromBody(body) };
+    return { bodyText: JSON.stringify(body), target, freshnessContextMode, sendFrontier: extractSendFrontierFromBody(body), freshnessCheckIncomplete };
   }
   await applyAgentInboxStateMachineEffects(coordinator, plan.effects);
   if (typeof plan.forwardSeenUpToSeq === "number") body.seenUpToSeq = plan.forwardSeenUpToSeq;
@@ -3615,6 +3880,7 @@ async function prepareAgentApiSideEffectForward(
     freshnessContextMode,
     localResponse: plan.localResponse,
     ...(!plan.localResponse ? { sendFrontier: extractSendFrontierFromBody(body) } : {}),
+    freshnessCheckIncomplete,
   };
 }
 
@@ -4039,14 +4305,21 @@ function inboxItemsOn(registration: ProxyRegistration): boolean {
  * declares these). `reminder-server-ack@1` is unconditional: reminders are
  * acked through the Server, which this build always does. `proc@1` only while
  * this daemon runs jobs (`setAgentProcJobManager`; not on Windows in v1).
+ *
+ * `own`: what the daemon declares only on a request it makes itself, as the
+ * reader of the answer (daemonAsAgentHeaders): MESSAGE_FRAMES_CAPABILITY
+ * while this build prints the frames writing. A request the proxy forwards
+ * for a CLI or an SDK gets none of these: that caller is the reader, and an
+ * older or separately installed CLI behind a newer Computer must keep the
+ * writing it declared (or none). A token the caller sent is forwarded once.
  */
-function appendDaemonClientCapabilities(headers: Headers): void {
+function appendDaemonClientCapabilities(headers: Headers, own: readonly string[] = []): void {
   const declared = (headers.get(RAFT_CLIENT_CAPABILITIES_HEADER) ?? "")
     .split(",")
     .map((value) => value.trim())
-    .filter((value) => value.length > 0);
+    .filter((value, index, all) => value.length > 0 && all.indexOf(value) === index);
   if (!declared.includes(REMINDER_SERVER_ACK_CAPABILITY)) declared.push(REMINDER_SERVER_ACK_CAPABILITY);
-  for (const capability of daemonRunCapabilities()) {
+  for (const capability of [...daemonRunCapabilities(), ...own]) {
     if (!declared.includes(capability)) declared.push(capability);
   }
   headers.set(RAFT_CLIENT_CAPABILITIES_HEADER, declared.join(","));
@@ -4107,7 +4380,10 @@ export async function fetchAgentApiAsAgent(
   pathname: string,
   init: { method: "POST"; body: unknown; signal?: AbortSignal; traceparent?: string },
 ): Promise<Response | null> {
-  const latest = latestRegistrationOf(agentId);
+  // Prefer the agent's own newest launch registration; if the parent is cold-idle
+  // while one of its Workers is running, fall back to the Worker's registration
+  // (which carries the parent agent's runner credential, as thirdPartyEventDeliveryReporter does).
+  const latest = latestRegistrationOf(agentId) ?? latestRegistrationForAgent(agentId);
   if (!latest) return null;
   return fetchWithRunnerCredential(latest.apiKey, (key) => daemonFetch(new URL(pathname, latest.serverUrl), {
     method: init.method,
@@ -4129,7 +4405,8 @@ function daemonAsAgentHeaders(registration: ProxyRegistration, apiKey: string = 
   if (registration.launchId) headers.set("X-Agent-Launch-Id", registration.launchId);
   // The caller's own trace, so its event joins the Server's for this request.
   if (traceparent) headers.set("traceparent", traceparent);
-  appendDaemonClientCapabilities(headers);
+  // The daemon reads this answer itself (the idle task notice it delivers as it is): it declares the writing it prints.
+  appendDaemonClientCapabilities(headers, messageFramesClientCapabilities());
   setOrDeleteHeader(headers, RAFT_COMPUTER_VERSION_HEADER, registration.computerVersion);
   setOrDeleteHeader(headers, RAFT_DAEMON_VERSION_HEADER, registration.daemonVersion);
   setOrDeleteHeader(headers, RAFT_RUNTIME_HEADER, registration.runtime);
@@ -4160,6 +4437,8 @@ export interface AgentProxyWorkerScopeProvider {
   workerSent?(owner: string, sent: { target: string; messageId: string | null; content: string | null }): void;
   /** A Worker's reaction landed (`raft message react`, the message id as it gave it): a person's message it reacted to is answered. */
   workerReacted?(owner: string, messageId: string): void;
+  /** A Worker's task status change landed (`raft task update`, its task's ref): output, as a post is (Worker observability). */
+  workerTaskStatus?(owner: string, target: string): void;
   /** A parent's own send landed (its message id): a person waiting for an answer there is answered (Worker observability). */
   parentSent?(agentId: string, sent: { target: string; messageId: string }): void;
   /** A parent's own reaction landed (the message id as it gave it): a person's message waiting for an answer is settled. */
@@ -4232,6 +4511,25 @@ function workerScopeDecision(registration: ProxyRegistration, method: string, ta
               workerScopeProvider?.workerReacted?.(owner, reacted);
             } catch {
               // Bookkeeping only: the reaction itself went through.
+            }
+          }
+          return checked;
+        },
+      };
+    }
+    const statusOf = decision.kind === "allow" ? workerTaskStatusOf(method, target.pathname, request.body) : null;
+    if (statusOf !== null && decision.kind === "allow") {
+      const inner = decision.checkResponse;
+      const owner = registration.owner;
+      return {
+        ...decision,
+        checkResponse: (status, text) => {
+          const checked = inner ? inner(status, text) : { status, text };
+          if (checked.status >= 200 && checked.status < 300) {
+            try {
+              workerScopeProvider?.workerTaskStatus?.(owner, statusOf);
+            } catch {
+              // Bookkeeping only: the status change itself went through.
             }
           }
           return checked;
@@ -4349,6 +4647,13 @@ function landedSendId(text: string): string | null {
   const id = answer && (typeof answer.messageId === "string" ? answer.messageId : typeof answer.message_id === "string" ? answer.message_id : null);
   const landed = answer && (answer.state === undefined || answer.state === "sent" || answer.state === "committed");
   return id && landed ? id : null;
+}
+
+/** `raft task update --status` (its task's ref), for a Worker's output. */
+function workerTaskStatusOf(method: string, pathname: string, body: Record<string, unknown>): string | null {
+  if (method !== "POST" || pathname !== "/internal/agent-api/tasks/update-status" || typeof body.channel !== "string") return null;
+  const number = Number(body.task_number);
+  return Number.isInteger(number) && number > 0 ? formatAgentTaskRef(body.channel, number) : null;
 }
 
 /** A Worker's post (message send v1/v2, task reply): where it goes and its text. */

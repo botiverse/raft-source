@@ -5,7 +5,7 @@
  * Moved out of the former registry service when the official-registry import was removed
  * (#wg-mcp, 2026-10-14). Behaviour is unchanged by the move.
  */
-import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { ActionCardAction } from "@botiverse/raft-shared";
 import { ACTION_CARD_EXPIRY_MS, currentDate, type ActionCardMetadata } from "@botiverse/raft-shared";
 import { actionCardPresentationFor, storedActionCardSpecNames } from "./actionCardPresentation";
@@ -39,12 +39,22 @@ import {
 } from "./managedMcpPersonalAccounts";
 import { admittedMcpAccount, admittedMcpConnectionId } from "./managedMcpService";
 import {
+  mcpAccountRequestAddressee,
+  mcpAccountRequestCardEnabled,
+  mcpAccountRequestDmPerson,
+  mcpAccountRequestEligible,
+  mcpAccountRequestExpiresAt,
+  mcpAccountRequestHeld,
+} from "./managedMcpAccountRequests";
+import {
   liveUserDisplayName,
+  readSignedInAt,
   readSignedInByDeparted,
   signedInByView,
   type ManagedMcpSignedInBy,
   type SignedInByLookup,
 } from "./managedMcpSignedInBy";
+import { visibleManagedMcpAccountLabel } from "./managedMcpAccountLabel";
 
 /**
  * Drizzle wraps driver errors, so the Postgres SQLSTATE lives on the cause chain rather than on the
@@ -265,7 +275,8 @@ export async function projectMcpConnectionAuthorization(opts: {
   const [agent] = await db
     .select({ id: agents.id, creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
     .from(agents)
-    .where(and(eq(agents.id, opts.agentId), eq(agents.serverId, opts.serverId)))
+    // A leftover personal assistant is managed by nobody here, its owner included (#proj-assistant:#41).
+    .where(and(eq(agents.id, opts.agentId), eq(agents.serverId, opts.serverId), isNull(agents.assistantOwnerUserId)))
     .limit(1);
 
   const viewerRole = await resolveMcpConnectionViewerRole(opts.serverId, opts.viewerUserId, agent ?? null);
@@ -406,11 +417,12 @@ async function withAccountChoices(view: McpConnectionAuthorizationView, ctx: {
   const shared = isServerManager
     ? rows.filter((row) => row.ownerKind === "shared" && (row.authStatus === "ready" || row.isServerDefault))
     : [];
-  const [agentsOf, signedInPeople] = await Promise.all([
+  const [agentsOf, signedInPeople, signedInAt] = await Promise.all([
     agentsGivenConnections(db, ctx.serverId, ctx.viewerUserId, myPersonalRows.map((row) => row.id), shared.map((row) => row.id)),
     shared.length === 0
       ? Promise.resolve(new Map<string, SignedInByLookup>())
       : readSignedInByDeparted(db, ctx.serverId, shared.map((row) => row.signedInByUserId)),
+    readSignedInAt(db, ctx.serverId, shared),
   ]);
   // Include the viewer's own ready personal Connections, plus any non-ready personal Connection
   // currently granted to this Agent so the drawer can show its status and take it back via DELETE.
@@ -435,7 +447,7 @@ async function withAccountChoices(view: McpConnectionAuthorizationView, ctx: {
             connections: shared.map((row) => ({
               ...option(row),
               allAgents: row.isServerDefault,
-              signedInBy: signedInByView(row.signedInByUserId, signedInPeople),
+              signedInBy: signedInByView(row.signedInByUserId, signedInPeople, { connectionId: row.id, at: signedInAt }),
             })),
             canConnectShared: ctx.canAuthorizeNew,
           },
@@ -499,7 +511,8 @@ async function currentAccount(
     kind: admitted.kind,
     ...(seeId ? { connectionId: used.id } : {}),
     name: seeLabel ? used.name : null,
-    label: seeLabel ? used.accountLabel : null,
+    // A personal account's label only to its owner and server managers (visibleManagedMcpAccountLabel).
+    label: seeLabel ? visibleManagedMcpAccountLabel(used, { userId: ctx.viewerUserId, isServerManager: ctx.viewerRole === "server_manager" }) : null,
     ...owner,
   };
 }
@@ -700,13 +713,16 @@ export async function resolveOpenMcpConnectionCard(
     .limit(1);
   const result = { kind: "mcp-connection" as const, mcpServerId: opts.mcpServerId, agentId: opts.agentId };
   const executedAt = new Date();
-  await tx.update(actionCards).set({
+  // Only while still open: an answer recorded meanwhile (a request card's decline, under its row
+  // lock) is never overwritten.
+  const [closed] = await tx.update(actionCards).set({
     state: "executed",
     executedAt,
     executedByUserId: opts.userId,
     result: result as unknown as object,
     updatedAt: executedAt,
-  }).where(eq(actionCards.id, open.id));
+  }).where(and(eq(actionCards.id, open.id), eq(actionCards.state, "prepared"))).returning({ id: actionCards.id });
+  if (!closed) return null;
   await tx.update(messages).set({
     actionMetadata: {
       ...existing,
@@ -741,7 +757,7 @@ export async function ensureMcpConnectionCard(opts: {
     targetChannelId: string;
     action: ActionCardAction;
   }) => Promise<{ messageId: string }>;
-}): Promise<{ cardMessageId: string | null; reused: boolean }> {
+}): Promise<{ cardMessageId: string | null; reused: boolean; held?: boolean }> {
   const db = getDb();
 
   // Reuse first, and BEFORE resolving the origin: an already-open card is the answer regardless of
@@ -764,12 +780,30 @@ export async function ensureMcpConnectionCard(opts: {
   // The next call that carries a valid foreground origin is what materialises the card.
   if (!resolved) return { cardMessageId: null, reused: false };
 
+  // #wg-apps-ux:#49 item 4: a refused call's card asks the person whose message the Agent was
+  // handling for their own account, when they could lend one (mcpAccountRequestAddressee; never
+  // whether they have one). A `raft integration login --target` card stays the open one.
+  // `raft integration login --target` into a DM with one person: that person's answers hold it too
+  // (an open card there would otherwise let the Agent ask them again), and it asks them when they
+  // could lend their account. Into any other conversation it stays the open card.
+  const dmPerson = opts.targetChannelId ? await mcpAccountRequestDmPerson(db, opts.targetChannelId) : null;
+  const addresseeUserId = opts.targetChannelId
+    ? dmPerson && await mcpAccountRequestEligible(db, { serverId: opts.serverId, mcpServerId: opts.mcpServerId, userId: dmPerson }) ? dmPerson : null
+    : await mcpAccountRequestAddressee(db, { serverId: opts.serverId, mcpServerId: opts.mcpServerId, originMessageId: opts.origin?.sourceMessageId });
+  const askedPerson = addresseeUserId ?? dmPerson;
+  // "Not now", "stop asking" and the Agent's rate limit: no card, and the same refusal for each.
+  if (askedPerson && await mcpAccountRequestCardEnabled(opts.serverId, db) && await mcpAccountRequestHeld(db, { serverId: opts.serverId, agentId: opts.agentId, mcpServerId: opts.mcpServerId, userId: askedPerson })) {
+    return { cardMessageId: null, reused: false, held: true };
+  }
   const action: ActionCardAction = {
     type: "integration:connect_mcp",
     mcpServerId: opts.mcpServerId,
     agentId: opts.agentId,
     reason: "login_required",
     revision: opts.revision,
+    ...(addresseeUserId
+      ? { addressee: { kind: "user" as const, userId: addresseeUserId }, expiresAt: mcpAccountRequestExpiresAt(new Date()) }
+      : {}),
   };
   // ⭐ The dedupe key makes "one open card per (server, Agent, MCP)" a DATABASE fact. The read above
   // is only a fast path; it cannot be the guarantee, because it runs in a different transaction from
@@ -780,7 +814,7 @@ export async function ensureMcpConnectionCard(opts: {
   await db.update(actionCards).set({ dedupeKey: null }).where(and(
     eq(actionCards.dedupeKey, dedupeKey),
     eq(actionCards.state, "prepared"),
-    lt(actionCards.createdAt, connectionCardCutoff()),
+    or(lt(actionCards.createdAt, connectionCardCutoff()), addressedCardPastExpiry()),
   ));
   try {
     const prepared = await (deps?.prepare ?? prepareActionCard)({
@@ -832,8 +866,14 @@ function openConnectionCardWhere(opts: { serverId: string; agentId: string; mcpS
     eq(actionCards.actionType, "integration:connect_mcp"),
     eq(actionCards.state, "prepared"),
     gte(actionCards.createdAt, connectionCardCutoff()),
+    sql`NOT (${addressedCardPastExpiry()})`,
     sql`${actionCards.payload} ->> 'mcpServerId' = ${opts.mcpServerId}`,
   );
+}
+
+/** A card asking one person past its own `expiresAt` (MCP_ACCOUNT_REQUEST_CARD_TTL_MS): neither reused nor resolved. */
+function addressedCardPastExpiry() {
+  return sql`(${actionCards.payload} ->> 'expiresAt' IS NOT NULL AND (${actionCards.payload} ->> 'expiresAt')::timestamptz <= now())`;
 }
 
 /**

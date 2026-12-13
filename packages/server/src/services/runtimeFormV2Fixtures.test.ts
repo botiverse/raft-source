@@ -26,13 +26,13 @@
  *   Copilot's declared static catalog as the Computer reports it. Copilot CLI is
  *   deprecated (edit-only, like the batch 2 deprecated runtimes), so it has
  *   `copilot.edit.json` (a stored custom model) and no `.form.json`.
- * - batch 4 (Pi): `pi.form.json`; `pi.edit.json` is a built-in provider
- *   (DeepSeek; its stored API key is never in `values`) and
- *   `pi.edit.configured.json` the Configured provider with a typed custom
- *   model; `pi.option-source.provider.json` the static provider select,
- *   `pi.option-source.provider-model.json` the built-in providers' model lists
- *   (a dependent_select), and `pi.option-source.fallback.json` the Configured
- *   model list when the Pi probe says missing_config.
+ * - batch 4 (Pi & Pi Legacy SDK): `pi.form.json`, `pi.edit.json`,
+ *   `pi.edit.configured.json`, and `pi.option-source.fallback.json` cover the
+ *   external Pi CLI form (model + reasoning + envVars, using the Computer's own
+ *   Pi auth.json); `pi-sdk.edit.json` (DeepSeek; stored API key omitted),
+ *   `pi-sdk.option-source.provider.json`, and
+ *   `pi-sdk.option-source.provider-model.json` cover the legacy SDK's inline
+ *   `pi-builtin` provider contract.
  * - Antigravity: `antigravity.edit.json` and
  *   `antigravity.option-source.live.json`, the Computer's agy models (the one
  *   agy starts on preselected; an edit of a stored `default` shows no model),
@@ -202,12 +202,12 @@ const batch3bFixtures = async (): Promise<Record<string, unknown>> => ({
   }),
 });
 
-// Batch 4: Pi (create and edit).
+// Batch 4: Pi (external CLI, create and edit) and Pi (Legacy SDK) with inline pi-builtin provider.
 const batch4Fixtures = async (): Promise<Record<string, unknown>> => ({
   "pi.form.json": buildRuntimeFormV2("pi"),
   "pi.edit.json": editFixture("pi", {
-    provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "fixture-secret-must-not-appear" },
-    model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+    provider: { kind: "default" },
+    model: { kind: "custom", name: "my-org/pi-custom" },
     mode: { kind: "default" },
     reasoningEffort: "high",
     envVars: { EXAMPLE_FLAG: "1" },
@@ -219,9 +219,16 @@ const batch4Fixtures = async (): Promise<Record<string, unknown>> => ({
     reasoningEffort: null,
     envVars: {},
   }),
-  "pi.option-source.provider.json": await staticOptionSource("pi", "provider"),
-  "pi.option-source.provider-model.json": await staticOptionSource("pi", "providerModel"),
   "pi.option-source.fallback.json": await nonLiveOptionSource("pi"),
+  "pi-sdk.edit.json": editFixture("pi-sdk", {
+    provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "fixture-secret-must-not-appear" },
+    model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+    mode: { kind: "default" },
+    reasoningEffort: "high",
+    envVars: { EXAMPLE_FLAG: "1" },
+  }),
+  "pi-sdk.option-source.provider.json": await staticOptionSource("pi-sdk", "provider"),
+  "pi-sdk.option-source.provider-model.json": await staticOptionSource("pi-sdk", "providerModel"),
 });
 
 const fixtures: Record<string, unknown> = {
@@ -258,7 +265,7 @@ test("shared v2 runtime form fixtures match what the server sends", async () => 
 });
 
 test("edit fixtures never carry a writeOnly value", () => {
-  for (const name of ["builtin.edit.json", "kimi-sdk.edit.json", "opencode.edit.json", "kimi.edit.json", "gemini.edit.json", "antigravity.edit.json", "codex.edit.json", "claude.edit.json", "cursor.edit.json", "copilot.edit.json", "pi.edit.json", "pi.edit.configured.json"]) {
+  for (const name of ["builtin.edit.json", "kimi-sdk.edit.json", "opencode.edit.json", "kimi.edit.json", "gemini.edit.json", "antigravity.edit.json", "codex.edit.json", "claude.edit.json", "cursor.edit.json", "copilot.edit.json", "pi.edit.json", "pi.edit.configured.json", "pi-sdk.edit.json"]) {
     const text = readFileSync(`${FIXTURES_DIR}${name}`, "utf8");
     assert.doesNotMatch(text, /fixture-secret-must-not-appear/, name);
     const parsed = JSON.parse(text) as { values?: Record<string, unknown> | null };

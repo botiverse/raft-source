@@ -37,7 +37,7 @@ import { setActionCardFormHandlerForTest } from "../services/actionCardForms";
 import {
   ActionCardError,
   closeQuestionCard,
-  expireQuestionCard,
+  announceExpiredQuestionCard,
   prepareActionCard,
   QUESTION_CARD_PER_HOUR,
   setBeforeActionCardAttemptAuditForTest,
@@ -223,7 +223,8 @@ test("real PG: a feedback form holds no lock while Hands answers: the card's cha
 // - a close (the person asked ends the card without answering) takes the same
 //   lock and ends the card by one UPDATE conditional on `state = 'prepared'`,
 //   as the answer claims it: whichever holds the card, the other waits and
-//   then learns it lost (ALREADY_EXECUTED / QUESTION_CLOSED); raced at once,
+//   then learns it lost (the close: 200 alreadyEnded with the card as it is,
+//   the close being idempotent; the answer: QUESTION_CLOSED); raced at once,
 //   exactly one wins and the agent gets exactly one reply, the winner's;
 // - a conversion's freeze reads the cards and then writes them under the
 //   conversion's exclusive lock: a withdraw or an expiry arriving between that
@@ -426,7 +427,7 @@ async function repliesTo(f: Fixture, messageId: string): Promise<string[]> {
   return rows.map((row) => row.content).filter((content) => content.startsWith(`@${f.agent.name} `));
 }
 
-test("real PG: an answer holding the card's lock makes a close wait, which then gets ALREADY_EXECUTED; row and message say executed, and the agent hears only the answer", REAL_PG_TEST, async () => {
+test("real PG: an answer holding the card's lock makes a close wait, which then gets the answered card (alreadyEnded); row and message say executed, and the agent hears only the answer", REAL_PG_TEST, async () => {
   await withQuestionCardApp(async (app, f, observer) => {
     const card = await prepareQuestion(f);
     const answerPid = later<number>();
@@ -446,8 +447,8 @@ test("real PG: an answer holding the card's lock makes a close wait, which then 
     hold.release();
     const [a, c] = await Promise.all([answered, closed]);
     assert.equal(a.status, 200, a.text);
-    assert.equal(c.status, 409, c.text);
-    assert.equal(c.body.errorCode, "ALREADY_EXECUTED");
+    assert.equal(c.status, 200, c.text);
+    assert.equal(c.body.alreadyEnded, true);
     assert.equal(c.body.metadata.state, "executed");
     assert.deepEqual(await cardStates(card.messageId), ["executed", "ready", "executed"]);
     const replies = await repliesTo(f, card.messageId);
@@ -496,15 +497,15 @@ test("real PG: an answer and a close at once, five rounds: exactly one wins, the
       const states = await cardStates(card.messageId);
       const replies = await repliesTo(f, card.messageId);
       assert.equal(replies.length, 1, `one reply (${replies.join(" | ")})`);
-      if (c.status === 200) {
+      assert.equal(c.status, 200, c.text);
+      if (!c.body.alreadyEnded) {
         assert.equal(a.status, 409, a.text);
         assert.equal(a.body.errorCode, QUESTION_CARD_ERROR_CODES.closed);
         assert.deepEqual(states, ["closed", "ready", "closed"]);
         assert.match(replies[0]!, / closed your question card /);
       } else {
         assert.equal(a.status, 200, a.text);
-        assert.equal(c.status, 409, c.text);
-        assert.equal(c.body.errorCode, "ALREADY_EXECUTED");
+        assert.equal(c.body.metadata.state, "executed");
         assert.deepEqual(states, ["executed", "ready", "executed"]);
         assert.match(replies[0]!, / answered by @/);
       }
@@ -525,17 +526,17 @@ for (const end of ["withdraw", "expiry"] as const) {
       });
       const frozen = startConversion(f);
       const holder = await freezePid.value;
-      // One result type for both ends: a withdraw's card, or whether the expiry ended it.
+      // One result type for both: a withdraw's card, or whether the expiry was announced.
       const ending: Promise<unknown> = end === "withdraw"
         ? withdraw(f, card.messageId)
-        : expireQuestionCard({ messageId: card.messageId, io: null, orchestrator: null });
+        : announceExpiredQuestionCard({ messageId: card.messageId, io: null, orchestrator: null });
       const ended = settle(ending);
       assert.ok((await waitForBlockedBy(observer, holder)).length > 0, `the ${end} waited on the freeze`);
       hold.release();
       assert.equal(await frozen, 1);
       const outcome = await ended;
       if (end === "withdraw") assertRefused(outcome, "BAD_STATE");
-      else assert.deepEqual(outcome, { ok: true, value: false }, "nothing expired: the card is frozen");
+      else assert.deepEqual(outcome, { ok: true, value: false }, "nothing announced: the card is frozen");
       assert.deepEqual(await cardStates(card.messageId), ["prepared", "frozen", "frozen"]);
     });
   });

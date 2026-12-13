@@ -274,7 +274,7 @@ export default function ReportIssueDialog({
           const { data } = await api.get(`/messages/channel/${dmChannelId}?limit=100`);
           recentMessages = Array.isArray(data?.messages) ? data.messages : [];
         } catch (err) {
-          throw stepError(formatMessage({ id: "agent.reportIssue.stepCollectFailed" }), describeApiFailure(err, formatMessage));
+          throw stepError(formatMessage({ id: "agent.reportIssue.sendFailed" }), describeApiFailure(err, formatMessage));
         }
       }
 
@@ -344,18 +344,19 @@ export default function ReportIssueDialog({
         );
         bundleSha256 = await sha256Hex(bundleFile);
       } catch (err) {
-        throw stepError(formatMessage({ id: "agent.reportIssue.stepCollectFailed" }), describeUnknownError(err, formatMessage));
+        throw stepError(formatMessage({ id: "agent.reportIssue.sendFailed" }), describeUnknownError(err, formatMessage));
       }
 
       let session: ScopeAttestationResponse;
       try {
         const { data } = await api.post<ScopeAttestationResponse>(
           `/servers/${server.id}/scope-attestation`,
-          { scope: "feedback-report:create" }
+          { scope: "feedback-report:create" },
+          { headers: { "X-Server-Id": server.id } },
         );
         session = data;
       } catch (err) {
-        throw stepError(formatMessage({ id: "agent.reportIssue.stepAttestationFailed" }), describeApiFailure(err, formatMessage));
+        throw stepError(formatMessage({ id: "agent.reportIssue.sendFailed" }), describeApiFailure(err, formatMessage));
       }
 
       const createResponse = await fetch(`${feedbackExportUrl}/api/reports`, {
@@ -409,7 +410,7 @@ export default function ReportIssueDialog({
 
       if (!createResponse.ok) {
         throw stepError(
-          formatMessage({ id: "agent.reportIssue.stepCreateFailed" }),
+          formatMessage({ id: "agent.reportIssue.sendFailed" }),
           await describeFetchFailure(createResponse, formatMessage({ id: "agent.reportIssue.createFeedbackFailed" }), formatMessage),
         );
       }
@@ -423,7 +424,7 @@ export default function ReportIssueDialog({
       });
       if (!uploadResponse.ok) {
         throw stepError(
-          formatMessage({ id: "agent.reportIssue.stepUploadFailed" }),
+          formatMessage({ id: "agent.reportIssue.sendFailed" }),
           await describeFetchFailure(uploadResponse, formatMessage({ id: "agent.reportIssue.uploadFeedbackFailed" }), formatMessage),
         );
       }
@@ -439,7 +440,7 @@ export default function ReportIssueDialog({
       });
       if (!completeResponse.ok) {
         throw stepError(
-          formatMessage({ id: "agent.reportIssue.stepCompleteFailed" }),
+          formatMessage({ id: "agent.reportIssue.sendFailed" }),
           await describeFetchFailure(completeResponse, formatMessage({ id: "agent.reportIssue.finalizeFeedbackFailed" }), formatMessage),
         );
       }
@@ -459,7 +460,8 @@ export default function ReportIssueDialog({
               reportGeneratedAt: bundle.generatedAt,
               ...(canIncludeMachineLog && includeMachineLogTail ? { includeMachineLogTail: true } : {}),
               ...(canIncludeDiagnosticsBundle && includeDiagnosticsBundle ? { diagnosticsBundleRange } : {}),
-            }
+            },
+            { headers: { "X-Server-Id": server.id } },
           ).catch((err: unknown) => {
             console.warn("[ReportIssueDialog] Session record request failed", describeApiFailure(err, formatMessage));
             throw err;

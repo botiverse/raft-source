@@ -14,6 +14,7 @@ import {
   attachmentObjectArtifacts,
   attachmentObjectCharges,
   attachmentObjectGcJobs,
+  attachmentObjectHolds,
   attachmentObjects,
   attachmentStorageArtifacts,
   attachmentUploadReservations,
@@ -28,6 +29,7 @@ import {
   expireAttachmentReservation,
   getAttachmentFoundationReadiness,
   runAttachmentLifecycleSweep,
+  runPriorityAttachmentGcJobs,
 } from "./attachmentLifecycleService";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
 import { createPendingAttachmentProjectionWithExecutor } from "./attachmentProjectionWriterService";
@@ -43,14 +45,27 @@ const CHANNEL_ID = "33333333-3333-4333-8333-333333333333";
 const MESSAGE_ID = "44444444-4444-4444-8444-444444444444";
 const COMPLETED_AT = new Date("2026-08-12T00:00:00.000Z");
 const EXPIRED_AT = new Date("2026-08-12T01:00:00.000Z");
+const QUARANTINE_GC_ENABLED_ENV: NodeJS.ProcessEnv = {
+  ATTACHMENT_UNHELD_QUARANTINE_GC_ENABLED: "1",
+  S3_BUCKET: "raft-active",
+  S3_ATTACHMENT_QUARANTINE_BUCKET: "raft-quarantine-14d",
+  S3_ATTACHMENT_QUARANTINE_ENDPOINT: "https://acct.r2.cloudflarestorage.com",
+  S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID: "ak",
+  S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY: "sk",
+  CF_MEDIA_ZONE_ID: "0123456789abcdef0123456789abcdef",
+  CF_MEDIA_PURGE_TOKEN: "purge-token-test",
+};
+const QUARANTINE_GC_DISABLED_ENV: NodeJS.ProcessEnv = {};
 
 class FakeStorage implements StorageBackend {
   readonly deletes: string[] = [];
   failDeletes = 0;
+  onDelete?: (key: string) => Promise<void>;
 
   async put(): Promise<void> {}
   async get(): Promise<Readable> { return Readable.from([]); }
   async delete(key: string): Promise<void> {
+    if (this.onDelete) await this.onDelete(key);
     this.deletes.push(key);
     if (this.failDeletes > 0) {
       this.failDeletes -= 1;
@@ -479,6 +494,11 @@ test("an expired GC worker cannot finalize after another worker owns the durable
       .where(eq(attachmentObjectGcJobs.objectId, projection.objectId!));
     assert.equal(object?.lifecycleState, "gc_pending");
     assert.equal(job?.state, "leased");
+    assert.deepEqual(
+      storage.deletes,
+      [],
+      "expired worker must detect lost job lease before deleting from storage",
+    );
 
     releaseSecond.resolve();
     assert.deepEqual(await secondSweep, {
@@ -545,6 +565,449 @@ test("historical shared artifacts remain blocked while any sibling object is act
     assert.equal(job?.state, "blocked");
     assert.deepEqual(storage.deletes, []);
     assert.equal((await db.select().from(attachmentStorageArtifacts))[0]?.lifecycleState, "active");
+  } finally {
+    await client.close();
+  }
+});
+
+test("priority GC drains targeted objects immediately ahead of older FIFO backlog and pending reservations", async () => {
+  const { client, db } = await fixture();
+  try {
+    const olderIds = [
+      "10101010-1010-4010-8010-101010101010",
+      "20202020-2020-4020-8020-202020202020",
+    ];
+    const olderObjectIds: string[] = [];
+    for (const id of olderIds) {
+      const proj = await upload(db, id);
+      await expireAttachmentReservation(id, EXPIRED_AT, db);
+      olderObjectIds.push(proj.objectId!);
+    }
+
+    // Leave another expired reservation still pending to confirm priority GC does not expire reservations.
+    const pendingExpiredId = "30303030-3030-4030-8030-303030303030";
+    await upload(db, pendingExpiredId);
+
+    // Target object queued much later (and with +5s nextAttemptAt to simulate minor app-vs-DB clock skew).
+    const priorityId = "40404040-4040-4040-8040-404040404040";
+    const priorityProj = await upload(db, priorityId);
+    const laterTime = new Date("2026-08-12T02:00:05.000Z");
+    await expireAttachmentReservation(priorityId, laterTime, db);
+
+    const storage = new FakeStorage();
+    const res = await runPriorityAttachmentGcJobs({
+      db,
+      now: new Date("2026-08-12T02:00:00.000Z"),
+      objectIds: [priorityProj.objectId!],
+      storage,
+      cdnStorage: null,
+    });
+    assert.deepEqual(res, { gcCompleted: 1 });
+    assert.deepEqual(storage.deletes, [`${SERVER_ID}/${priorityId}`]);
+
+    const [priorityJob] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, priorityProj.objectId!));
+    assert.equal(priorityJob?.state, "completed");
+
+    for (const oldObjId of olderObjectIds) {
+      const [oldJob] = await db.select().from(attachmentObjectGcJobs)
+        .where(eq(attachmentObjectGcJobs.objectId, oldObjId));
+      assert.equal(oldJob?.state, "ready", "older FIFO backlog stays untouched by priority run");
+    }
+    const [pendingRes] = await db.select().from(attachmentUploadReservations)
+      .where(eq(attachmentUploadReservations.id, pendingExpiredId));
+    assert.equal(pendingRes?.state, "pending", "pending expired reservation stays untouched by priority run");
+  } finally {
+    await client.close();
+  }
+});
+
+test("expiring a legacy reservation without artifact inventory converges artifacts and completes GC", async () => {
+  const { client, db } = await fixture();
+  try {
+    const reservationId = "50505050-5050-4050-8050-505050505050";
+    const objectId = "51515151-5151-4151-8151-515151515151";
+    const storageKey = `${SERVER_ID}/legacy-expired.png`;
+    await db.insert(attachmentObjects).values({
+      id: objectId,
+      originServerId: SERVER_ID,
+      uploaderId: USER_ID,
+      uploaderType: "user",
+      storageKey,
+      mimeType: "image/png",
+      sizeBytes: 128,
+      createdAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentUploadReservations).values({
+      id: reservationId,
+      objectId,
+      originServerId: SERVER_ID,
+      channelId: CHANNEL_ID,
+      creatorId: USER_ID,
+      creatorType: "user",
+      filename: "legacy-expired.png",
+      state: "pending",
+      expiresAt: EXPIRED_AT,
+      createdAt: COMPLETED_AT,
+      updatedAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentObjectHolds).values({
+      holderType: "upload_reservation",
+      holderId: reservationId,
+      objectId,
+      createdAt: COMPLETED_AT,
+    });
+
+    const expired = await expireAttachmentReservation(
+      reservationId,
+      EXPIRED_AT,
+      db,
+      {},
+      false,
+      QUARANTINE_GC_ENABLED_ENV,
+    );
+    assert.equal(expired?.state, "expired");
+
+    const storage = new FakeStorage();
+    const sweep = await runAttachmentLifecycleSweep({
+      db,
+      now: new Date("2026-08-12T01:01:00.000Z"),
+      storage,
+      cdnStorage: null,
+      env: QUARANTINE_GC_ENABLED_ENV,
+    });
+    assert.equal(sweep.gcCompleted, 1);
+    assert.deepEqual(storage.deletes, [storageKey]);
+    const [job] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, objectId));
+    assert.equal(job?.state, "completed");
+  } finally {
+    await client.close();
+  }
+});
+
+test("already-blocked ARTIFACT_INVENTORY_MISSING jobs self-heal on sweep while still protecting active shared siblings", async () => {
+  const { client, db } = await fixture();
+  try {
+    // Case A: unshared legacy gc_pending object stuck blocked on ARTIFACT_INVENTORY_MISSING
+    const unsharedObjId = "60606060-6060-4060-8060-606060606060";
+    const unsharedToken = "61616161-6161-4161-8161-616161616161";
+    const unsharedKey = `${SERVER_ID}/legacy-blocked-unshared.png`;
+    await db.insert(attachmentObjects).values({
+      id: unsharedObjId,
+      originServerId: SERVER_ID,
+      uploaderId: USER_ID,
+      uploaderType: "user",
+      storageKey: unsharedKey,
+      mimeType: "image/png",
+      sizeBytes: 64,
+      lifecycleState: "gc_pending",
+      gcToken: unsharedToken,
+      gcStartedAt: COMPLETED_AT,
+      createdAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentObjectGcJobs).values({
+      objectId: unsharedObjId,
+      gcToken: unsharedToken,
+      state: "blocked",
+      nextAttemptAt: EXPIRED_AT,
+      attempts: 1,
+      lastErrorClass: "ARTIFACT_INVENTORY_MISSING",
+      createdAt: COMPLETED_AT,
+      updatedAt: COMPLETED_AT,
+    });
+
+    // Case B: legacy gc_pending object sharing storageKey with an active sibling (neither has inventory rows yet)
+    const sharedBlockedObjId = "62626262-6262-4262-8262-626262626262";
+    const sharedBlockedToken = "63636363-6363-4363-8363-636363636363";
+    const activeSiblingObjId = "64646464-6464-4464-8464-646464646464";
+    const sharedKey = `${SERVER_ID}/legacy-blocked-shared.png`;
+    await db.insert(attachmentObjects).values([
+      {
+        id: sharedBlockedObjId,
+        originServerId: SERVER_ID,
+        uploaderId: USER_ID,
+        uploaderType: "user",
+        storageKey: sharedKey,
+        mimeType: "image/png",
+        sizeBytes: 64,
+        lifecycleState: "gc_pending",
+        gcToken: sharedBlockedToken,
+        gcStartedAt: COMPLETED_AT,
+        createdAt: COMPLETED_AT,
+      },
+      {
+        id: activeSiblingObjId,
+        originServerId: SERVER_ID,
+        uploaderId: USER_ID,
+        uploaderType: "user",
+        storageKey: sharedKey,
+        mimeType: "image/png",
+        sizeBytes: 64,
+        lifecycleState: "active",
+        createdAt: COMPLETED_AT,
+      },
+    ]);
+    await db.insert(attachmentObjectGcJobs).values({
+      objectId: sharedBlockedObjId,
+      gcToken: sharedBlockedToken,
+      state: "blocked",
+      nextAttemptAt: EXPIRED_AT,
+      attempts: 1,
+      lastErrorClass: "ARTIFACT_INVENTORY_MISSING",
+      createdAt: COMPLETED_AT,
+      updatedAt: COMPLETED_AT,
+    });
+
+    const storage = new FakeStorage();
+    const sweep = await runAttachmentLifecycleSweep({
+      db,
+      now: new Date("2026-08-12T01:01:00.000Z"),
+      storage,
+      cdnStorage: null,
+      env: QUARANTINE_GC_ENABLED_ENV,
+    });
+    assert.equal(sweep.gcCompleted, 1);
+    assert.deepEqual(storage.deletes, [unsharedKey], "only unshared legacy object is deleted");
+
+    const [unsharedJob] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, unsharedObjId));
+    assert.equal(unsharedJob?.state, "completed");
+
+    const [sharedJob] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, sharedBlockedObjId));
+    assert.equal(sharedJob?.state, "blocked");
+    assert.equal(sharedJob?.lastErrorClass, "ARTIFACT_STILL_SHARED");
+  } finally {
+    await client.close();
+  }
+});
+
+test("sweep mints a fresh per-job lease expiry when explicit now is not pinned", async () => {
+  const { client, db } = await fixture();
+  try {
+    const id1 = "70707070-7070-4070-8070-707070707070";
+    const id2 = "71717171-7171-4171-8171-717171717171";
+    const p1 = await upload(db, id1);
+    const p2 = await upload(db, id2);
+    await expireAttachmentReservation(id1, EXPIRED_AT, db);
+    await expireAttachmentReservation(id2, EXPIRED_AT, db);
+
+    const observedLeases: number[] = [];
+    const storage = new FakeStorage();
+    const sweep = await runAttachmentLifecycleSweep({
+      db,
+      storage,
+      cdnStorage: null,
+      hooks: {
+        afterGcJobLease: async ({ objectId }) => {
+          const [job] = await db.select({ leaseExpiresAt: attachmentObjectGcJobs.leaseExpiresAt })
+            .from(attachmentObjectGcJobs)
+            .where(eq(attachmentObjectGcJobs.objectId, objectId));
+          if (job?.leaseExpiresAt) observedLeases.push(job.leaseExpiresAt.getTime());
+          if (observedLeases.length === 1) {
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+        },
+      },
+    });
+    assert.equal(sweep.gcCompleted, 2);
+    assert.equal(observedLeases.length, 2);
+    assert.ok(
+      observedLeases[1]! > observedLeases[0]!,
+      `expected job 2 lease (${observedLeases[1]}) > job 1 lease (${observedLeases[0]})`,
+    );
+    assert.deepEqual(
+      new Set(storage.deletes),
+      new Set([`${SERVER_ID}/${id1}`, `${SERVER_ID}/${id2}`]),
+    );
+    assert.ok(p1.objectId && p2.objectId);
+  } finally {
+    await client.close();
+  }
+});
+
+test("legacy convergence and self-heal are gated on quarantine GC switch", async () => {
+  const { client, db } = await fixture();
+  try {
+    // Legacy reservation without inventory rows
+    const reservationId = "72727272-7272-4272-8272-727272727272";
+    const expiredObjId = "73737373-7373-4373-8373-737373737373";
+    await db.insert(attachmentObjects).values({
+      id: expiredObjId,
+      originServerId: SERVER_ID,
+      uploaderId: USER_ID,
+      uploaderType: "user",
+      storageKey: `${SERVER_ID}/legacy-gated-expired.png`,
+      mimeType: "image/png",
+      sizeBytes: 64,
+      createdAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentUploadReservations).values({
+      id: reservationId,
+      objectId: expiredObjId,
+      originServerId: SERVER_ID,
+      channelId: CHANNEL_ID,
+      creatorId: USER_ID,
+      creatorType: "user",
+      filename: "legacy-gated-expired.png",
+      state: "pending",
+      expiresAt: EXPIRED_AT,
+      createdAt: COMPLETED_AT,
+      updatedAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentObjectHolds).values({
+      holderType: "upload_reservation",
+      holderId: reservationId,
+      objectId: expiredObjId,
+      createdAt: COMPLETED_AT,
+    });
+
+    // Already-blocked legacy gc_pending job without inventory rows
+    const blockedObjId = "74747474-7474-4474-8474-747474747474";
+    const blockedToken = "75757575-7575-4575-8575-757575757575";
+    await db.insert(attachmentObjects).values({
+      id: blockedObjId,
+      originServerId: SERVER_ID,
+      uploaderId: USER_ID,
+      uploaderType: "user",
+      storageKey: `${SERVER_ID}/legacy-gated-blocked.png`,
+      mimeType: "image/png",
+      sizeBytes: 64,
+      lifecycleState: "gc_pending",
+      gcToken: blockedToken,
+      gcStartedAt: COMPLETED_AT,
+      createdAt: COMPLETED_AT,
+    });
+    await db.insert(attachmentObjectGcJobs).values({
+      objectId: blockedObjId,
+      gcToken: blockedToken,
+      state: "blocked",
+      nextAttemptAt: EXPIRED_AT,
+      attempts: 1,
+      lastErrorClass: "ARTIFACT_INVENTORY_MISSING",
+      createdAt: COMPLETED_AT,
+      updatedAt: COMPLETED_AT,
+    });
+
+    const storage = new FakeStorage();
+    const sweep = await runAttachmentLifecycleSweep({
+      db,
+      now: new Date("2026-08-12T01:01:00.000Z"),
+      storage,
+      cdnStorage: null,
+      env: QUARANTINE_GC_DISABLED_ENV,
+    });
+    assert.equal(sweep.expired, 1);
+    assert.equal(sweep.gcCompleted, 0);
+    assert.deepEqual(
+      storage.deletes,
+      [],
+      "legacy jobs must not be hard-deleted when quarantine/purge switch is disabled",
+    );
+
+    const [expiredJob] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, expiredObjId));
+    const [blockedJob] = await db.select().from(attachmentObjectGcJobs)
+      .where(eq(attachmentObjectGcJobs.objectId, blockedObjId));
+    assert.equal(expiredJob?.state, "blocked");
+    assert.equal(expiredJob?.lastErrorClass, "ARTIFACT_INVENTORY_MISSING");
+    assert.equal(blockedJob?.state, "blocked");
+    assert.equal(blockedJob?.lastErrorClass, "ARTIFACT_INVENTORY_MISSING");
+  } finally {
+    await client.close();
+  }
+});
+
+test("per-artifact claim refreshes DB time and extends parent job lease across multi-artifact deletes", async () => {
+  const { client, db } = await fixture();
+  try {
+    const id = "76767676-7676-4676-8676-767676767676";
+    const projection = await upload(db, id, {
+      mimeType: "image/png",
+      thumbnailKey: `thumbs/${SERVER_ID}/${id}.webp`,
+    });
+    await expireAttachmentReservation(id, EXPIRED_AT, db, {}, false, QUARANTINE_GC_ENABLED_ENV);
+
+    let initialJobLeaseMs = 0;
+    const jobLeaseAtDeleteMs: number[] = [];
+    const storage = new FakeStorage();
+    storage.onDelete = async () => {
+      const [job] = await db.select({ leaseExpiresAt: attachmentObjectGcJobs.leaseExpiresAt })
+        .from(attachmentObjectGcJobs)
+        .where(eq(attachmentObjectGcJobs.objectId, projection.objectId!));
+      if (job?.leaseExpiresAt) jobLeaseAtDeleteMs.push(job.leaseExpiresAt.getTime());
+      if (jobLeaseAtDeleteMs.length === 1) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+
+    const sweep = await runAttachmentLifecycleSweep({
+      db,
+      storage,
+      cdnStorage: storage,
+      env: QUARANTINE_GC_ENABLED_ENV,
+      hooks: {
+        afterGcJobLease: async ({ objectId }) => {
+          const [job] = await db.select({ leaseExpiresAt: attachmentObjectGcJobs.leaseExpiresAt })
+            .from(attachmentObjectGcJobs)
+            .where(eq(attachmentObjectGcJobs.objectId, objectId));
+          initialJobLeaseMs = job?.leaseExpiresAt?.getTime() ?? 0;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        },
+      },
+    });
+    assert.equal(sweep.gcCompleted, 1);
+    assert.equal(storage.deletes.length, 2);
+    assert.equal(jobLeaseAtDeleteMs.length, 2);
+    assert.ok(
+      jobLeaseAtDeleteMs[0]! > initialJobLeaseMs,
+      `expected first artifact claim to extend job lease (${jobLeaseAtDeleteMs[0]} > ${initialJobLeaseMs})`,
+    );
+    assert.ok(
+      jobLeaseAtDeleteMs[1]! > jobLeaseAtDeleteMs[0]!,
+      `expected second artifact claim to extend job lease (${jobLeaseAtDeleteMs[1]} > ${jobLeaseAtDeleteMs[0]})`,
+    );
+  } finally {
+    await client.close();
+  }
+});
+
+test("expired job lease aborts before destructive artifact delete even without a takeover", async () => {
+  const { client, db } = await fixture();
+  try {
+    const id = "77777777-7777-4777-8777-777777777777";
+    const projection = await upload(db, id);
+    await expireAttachmentReservation(id, EXPIRED_AT, db);
+
+    const outcomes: string[] = [];
+    const storage = new FakeStorage();
+    const res = await runPriorityAttachmentGcJobs({
+      db,
+      now: new Date("2026-08-12T01:01:00.000Z"),
+      objectIds: [projection.objectId!],
+      storage,
+      cdnStorage: null,
+      metrics: { onGcOutcome: (o) => outcomes.push(o) },
+      hooks: {
+        afterGcJobLease: async ({ objectId }) => {
+          // Force the job lease to look already expired before artifact deletion begins.
+          await db.update(attachmentObjectGcJobs).set({
+            leaseExpiresAt: new Date("2026-08-12T01:00:30.000Z"),
+          }).where(eq(attachmentObjectGcJobs.objectId, objectId));
+        },
+      },
+    });
+    assert.equal(res.gcCompleted, 0);
+    assert.deepEqual(outcomes, ["lease_lost"]);
+    assert.deepEqual(
+      storage.deletes,
+      [],
+      "worker with expired job lease must not delete bytes from storage",
+    );
+    const [object] = await db.select().from(attachmentObjects)
+      .where(eq(attachmentObjects.id, projection.objectId!));
+    assert.equal(object?.lifecycleState, "gc_pending");
   } finally {
     await client.close();
   }

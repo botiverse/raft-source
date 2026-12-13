@@ -1,13 +1,12 @@
 import { Button } from "@botiverse/raft-ui";
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
 import type { ManagedMcpAgentConnectionView, ManagedMcpAgentGrant, ManagedMcpServerView } from "@botiverse/raft-shared";
-import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import type { MessageId } from "../../i18n/messages";
 import { useAuthStore } from "../../store/authStore";
-import { mcpAgentAccountLine, mcpAgentAccountWho } from "../settings/mcpApps/mcpAccountView";
+import { mcpAgentAccountOwnerName, mcpAgentAccountWho } from "../settings/mcpApps/mcpAccountView";
+import { MCP_APP_REASON_COPY, mcpAgentConnectionReason } from "../../features/apps/mcpAppStatusReason";
 import { AgentAppRow } from "./AgentAppRow";
-import { AgentViewServiceLink } from "./AgentViewServiceLink";
 
 /** The states an MCP App row can be in for one Agent that has it. */
 export type AgentMcpAppRowState = "default" | "pinned" | "no_connection" | "login_required" | "authorization_expired" | "disabled" | "off";
@@ -43,74 +42,76 @@ export function agentMcpRowState(connection: ManagedMcpAgentConnectionView): Age
   return connection.mode;
 }
 
-// An Agent that has the App is "Active", as with an ordinary App, unless its Connection needs attention.
-const STATUS_MESSAGE_ID: Record<AgentMcpAppRowState, MessageId> = {
-  default: "agent.detail.active",
-  pinned: "agent.detail.active",
-  no_connection: "agent.mcpApps.status.noConnection",
-  login_required: "agent.mcpApps.status.loginRequired",
-  authorization_expired: "agent.mcpApps.status.authorizationExpired",
-  disabled: "agent.mcpApps.status.disabled",
-  off: "agent.mcpApps.status.off",
-};
-
-const STATUS_VARIANT: Record<AgentMcpAppRowState, "success" | "warning" | "muted"> = {
-  default: "success",
-  pinned: "success",
-  no_connection: "warning",
-  login_required: "warning",
-  authorization_expired: "warning",
-  // The App is switched off for the whole server: nothing about this Agent can fix it here.
-  disabled: "muted",
-  off: "muted",
-};
-
-const GRANT_SOURCE_ID: Partial<Record<ManagedMcpAgentGrant, MessageId>> = {
-  automatic: "agent.apps.grantSource.appRequest",
-  person: "agent.apps.grantSource.person",
-};
+// What the row says beside the account when it needs attention; a working one says nothing (v33 D2: no "Active"). A
+// sign-in, a key or the App turned off say it in the Apps list's words (mcpAppStatusReason, #wg-apps-ux:#51): expired,
+// never signed in and a missing key each their own.
+function attentionMessageId(state: AgentMcpAppRowState, authMode: ManagedMcpServerView["authMode"]): MessageId | null {
+  const reason = mcpAgentConnectionReason(state, authMode);
+  if (reason) return MCP_APP_REASON_COPY[reason].status;
+  if (state === "no_connection") return "agent.mcpApps.status.noConnection";
+  if (state === "off") return "agent.mcpApps.status.off";
+  return null;
+}
 
 /**
- * One MCP App this Agent has, on its Apps tab: the same row as an ordinary App's grant (logo, how
- * access was granted, status, Revoke, View service), plus what only an MCP App has -- which
- * Connection this Agent uses (the server default or a pinned one), its tools and last use, and
- * Change connection. The actions are there only for someone who may grant this Agent Apps; the
- * Connection's name only reaches them too (the server sends `null` to everyone else).
+ * One MCP App this Agent has, on its Apps tab (v33 D2 agent-penny, accounts-14): the account it uses ("Team account",
+ * "Bob's account", "Your account") with its label and who gave it under it, a badge only when it needs attention, then
+ * Change account and Revoke. The actions are there only for someone who may grant this Agent Apps; the account's label
+ * only reaches an admin or the personal account's owner (the server sends whose it is to everyone else). Without
+ * accounts (the Server flag off, an older server) the account cell says what it said before: the server default or a
+ * pinned Connection.
  */
 export function AgentMcpAppRow({
   server,
+  agentName,
   canChange,
   onChange,
   onRevoke,
 }: {
   server: ManagedMcpServerView;
+  /** Who the row is for, as "Bob gave it to Penny" names it. */
+  agentName: string;
   canChange: boolean;
   onChange: (server: ManagedMcpServerView) => void;
   onRevoke: (server: ManagedMcpServerView) => void;
 }) {
   const { formatMessage } = useIntl();
-  const { formatShortDateTime } = useTimeFormatter();
   const viewerUserId = useAuthStore((state) => state.user?.id ?? null);
   const connection = agentMcpConnection(server);
   const state = agentMcpRowState(connection);
-  const sourceId = GRANT_SOURCE_ID[agentMcpGrant(server)];
   const name = connection.connectionName;
-  // RFC 087 (Server flag `mcp_personal_accounts` on): the account in use, "Team account · team@acme.com",
-  // "Your account · …", "Bob's account · …". Its label and Connection come only to an admin or the
-  // personal account's owner (`connectionId` present); anyone else gets whose it is, never the
-  // Connection's name in the label's place. Absent (flag off) or null (refused, or not this
-  // viewer's to know): the line below as before.
+  // RFC 087 (Server flag `mcp_personal_accounts` on): the account in use. Absent (flag off) or null (refused, or not
+  // this viewer's to know): the Connection line as before.
   const account = connection.account ?? null;
-  const accountLine = account === null
-    ? null
-    : account.connectionId !== undefined ? mcpAgentAccountLine(account, viewerUserId, formatMessage) : mcpAgentAccountWho(account, viewerUserId, formatMessage);
-  const connectionLine = server.authMode === "none"
-    ? formatMessage({ id: "agent.mcpApps.row.noConnectionNeeded" })
-    : accountLine ?? (connection.connectionMissing
-      ? formatMessage({ id: "agent.mcpApps.row.noConnection" })
-      : connection.mode === "pinned"
+  const legacyLine = connection.connectionMissing
+    ? formatMessage({ id: "agent.mcpApps.row.noConnection" })
+    : connection.mode === "pinned"
       ? name ? formatMessage({ id: "agent.mcpApps.row.pinnedNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.pinned" })
-      : name ? formatMessage({ id: "agent.mcpApps.row.usesDefaultNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.usesDefault" }));
+      : name ? formatMessage({ id: "agent.mcpApps.row.usesDefaultNamed" }, { name }) : formatMessage({ id: "agent.mcpApps.row.usesDefault" });
+  const title = server.authMode === "none"
+    ? formatMessage({ id: "agent.mcpApps.row.noConnectionNeeded" })
+    : account !== null
+      ? mcpAgentAccountWho(account, viewerUserId, formatMessage)
+      : connection.account === null && connection.status !== "ready" && !connection.connectionMissing
+        ? formatMessage({ id: "settings.mcpApp.memberAccounts.noAccount" })
+        : legacyLine;
+  // Under it: the account's label, and for a member's own who gave it ("bob@acme.com · Bob gave it to Penny").
+  const label = account?.label?.trim() || null;
+  const gave = account?.kind === "personal"
+    ? formatMessage({ id: "agent.mcpApps.accounts.gaveIt" }, {
+      owner: viewerUserId !== null && account.ownerUserId === viewerUserId
+        ? formatMessage({ id: "agent.mcpApps.row.you" })
+        : mcpAgentAccountOwnerName(account, formatMessage),
+      agent: agentName,
+    })
+    : null;
+  const accountLine = [label, gave].filter(Boolean).join(" · ") || null;
+  const attentionId = attentionMessageId(state, server.authMode);
+  const attentionLabel = attentionId ? formatMessage({ id: attentionId }) : null;
+  const attention = useMemo(
+    () => (attentionLabel ? { label: attentionLabel, variant: state === "disabled" || state === "off" ? "muted" as const : "warning" as const } : null),
+    [attentionLabel, state],
+  );
   const handleChange = useCallback(() => onChange(server), [onChange, server]);
   const handleRevoke = useCallback(() => onRevoke(server), [onRevoke, server]);
 
@@ -121,19 +122,13 @@ export function AgentMcpAppRow({
       name={server.name}
       logoUrl={server.logoUrl ?? null}
       logoSeed={server.id}
-      source={sourceId ? formatMessage({ id: sourceId }) : null}
-      statusLabel={formatMessage({ id: STATUS_MESSAGE_ID[state] })}
-      statusVariant={STATUS_VARIANT[state]}
-      statusTestId="agent-mcp-app-status"
-      description={server.description}
-      actions={canChange || server.homepageUrl ? (
+      homepageUrl={server.homepageUrl ?? null}
+      account={title}
+      accountLine={accountLine}
+      attention={attention}
+      actions={canChange ? (
         <>
-          {canChange ? (
-            <Button variant="outline" size="md" onClick={handleRevoke} data-testid={`agent-mcp-app-revoke-${server.id}`}>
-              {formatMessage({ id: "agent.detail.revoke" })}
-            </Button>
-          ) : null}
-          {canChange && server.authMode !== "none" ? (
+          {server.authMode !== "none" ? (
             <Button
               variant="outline"
               size="md"
@@ -144,27 +139,17 @@ export function AgentMcpAppRow({
               {formatMessage({ id: "agent.mcpApps.row.change" })}
             </Button>
           ) : null}
-          {server.homepageUrl ? (
-            <AgentViewServiceLink href={server.homepageUrl} />
-          ) : null}
+          <Button
+            variant="ghost"
+            size="md"
+            onClick={handleRevoke}
+            aria-label={formatMessage({ id: "agent.apps.revokeAccessFor" }, { app: server.name })}
+            data-testid={`agent-mcp-app-revoke-${server.id}`}
+          >
+            {formatMessage({ id: "agent.detail.revoke" })}
+          </Button>
         </>
       ) : null}
-    >
-      <div className="flex flex-wrap items-center gap-2 text-caption text-foreground-hint">
-        <span data-testid="agent-mcp-app-subtitle">{connectionLine}</span>
-        <span>{formatMessage({ id: "agent.mcpApps.row.tools" }, { count: server.toolCatalog.length })}</span>
-        {server.usage ? (
-          <span>{formatMessage({ id: "agent.mcpApps.row.lastUsed" }, { time: formatShortDateTime(server.usage.lastInvokedAt) })}</span>
-        ) : null}
-      </div>
-      {/* How the shared binding behaves; a member's own account comes before it, so it says nothing about that. */}
-      {server.authMode !== "none" && connection.mode !== "off" && account?.kind !== "personal" ? (
-        <p className="text-caption text-foreground-muted" data-testid="agent-mcp-connection-behavior">
-          {formatMessage({ id: connection.connectionMissing
-            ? "agent.mcpApps.connection.noConnectionHint"
-            : connection.mode === "pinned" ? "agent.mcpApps.connection.pinnedHint" : "agent.mcpApps.connection.followsDefaultHint" })}
-        </p>
-      ) : null}
-    </AgentAppRow>
+    />
   );
 }

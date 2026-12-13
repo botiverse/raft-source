@@ -18,6 +18,12 @@ export interface QuoteReplyPreviewProps {
   quote: ResolvedInlineQuote;
   /** Read-only share screenshot projection renders non-interactively. */
   readOnly?: boolean;
+  /**
+   * What the chip says instead of the reply's own excerpt (#proj-chat:#64,
+   * quoteBlockStatus.ts): "The quoted text was edited", for a passage edited
+   * out of the message; the jump then goes to the message, nothing highlighted.
+   */
+  excerptOverride?: { text: string; passageGone: true };
 }
 
 /**
@@ -39,20 +45,22 @@ export function QuoteReplyPreview({
   excerpt,
   quote,
   readOnly = false,
+  excerptOverride,
 }: QuoteReplyPreviewProps) {
   const { formatMessage } = useIntl();
   const { jumpToQuotedMessage, jumping } = useJumpToQuotedMessage();
 
-  const chipExcerpt = quoteChipExcerpt(excerpt, quote.isPartial)
+  const chipExcerpt = (excerptOverride ? excerptOverride.text : quoteChipExcerpt(excerpt, quote.isPartial))
     || formatMessage({ id: "message.quoteReply.emptyExcerpt" });
+  const highlightPassage = quote.isPartial && !excerptOverride;
   const testId = blockIndex === 0
     ? `message-quote-reply-${messageId}`
     : `message-quote-reply-${messageId}-${blockIndex}`;
   const labelValues = { author: quote.author.name, excerpt: chipExcerpt.slice(0, 120) };
 
   const handleJump = useCallback(() => {
-    void jumpToQuotedMessage(quote.messageId, quote.isPartial ? excerpt : undefined);
-  }, [excerpt, jumpToQuotedMessage, quote.isPartial, quote.messageId]);
+    void jumpToQuotedMessage(quote.messageId, highlightPassage ? excerpt : undefined);
+  }, [excerpt, highlightPassage, jumpToQuotedMessage, quote.messageId]);
 
   const content = (
     <QuoteChipContent

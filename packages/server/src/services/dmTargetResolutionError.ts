@@ -1,6 +1,6 @@
 import { formatDmPeerRef } from "@botiverse/raft-shared";
 
-import { sentenceQuoting, type RefusalInput } from "../lib/refusal";
+import { oneLineValue, sentenceQuoting, type RefusalInput } from "../lib/refusal";
 import { AGENT_REMINDERS_NOT_SENDABLE_MESSAGE } from "./agentPrivateSurfaces";
 
 export type DmTargetResolutionErrorCode =
@@ -37,7 +37,9 @@ export class DmTargetResolutionError extends Error {
     return { code: this.code, error: this.message, suggestedNextAction: this.suggestedNextAction };
   }
 
-  static ambiguous(peerName: string): DmTargetResolutionError {
+  static ambiguous(storedName: string): DmTargetResolutionError {
+    // In the next step too, which is sent as it is composed.
+    const peerName = oneLineValue(storedName);
     const agentRef = `dm:@${formatDmPeerRef(peerName, "agent")}`;
     const humanRef = `dm:@${formatDmPeerRef(peerName, "human")}`;
     return new DmTargetResolutionError(

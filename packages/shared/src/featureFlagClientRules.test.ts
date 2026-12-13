@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import {
+  canonicalClientGate,
+  clientGateError,
+  clientGateSatisfied,
   clientRuleConstraintsSatisfied,
   clientRuleShapeError,
   findClientRuleBypassConflicts,
   parseFeatureFlagClientFacts,
+  storedClientGate,
 } from "./featureFlagClientRules";
 
 const X = "10000000-0000-4000-8000-000000000001";
@@ -100,4 +104,40 @@ test("conflicts: a client allow and a server allow for the same server", () => {
     { kind: "server_allow", clientRuleId: "c1", bypassRuleId: "s1", serverId: Y },
   ]);
   assert.deepEqual(findClientRuleBypassConflicts({ rules: rules.filter((rule) => rule.id !== "s1") }), []);
+});
+
+test("client gate: shape (mirrors the feature_flags_client_gate_valid CHECK)", () => {
+  assert.equal(clientGateError(null), null);
+  assert.equal(clientGateError({ android: 13_100_000 }), null);
+  assert.equal(clientGateError({ android: 0, ios: 5, ohos: 7 }), null);
+  for (const bad of [{}, [], "android", 3, { web: 1 }, { android: -1 }, { android: 1.5 }, { android: "13100000" }, { android: null }, { android: 2 ** 53 }]) {
+    assert.notEqual(clientGateError(bad), null, JSON.stringify(bad));
+  }
+  assert.notEqual(clientGateError(undefined), null);
+});
+
+test("client gate: a listed OS at or above its floor passes; anything else or unreported fails", () => {
+  const gate = { android: 13_100_000 };
+  assert.equal(clientGateSatisfied(gate, { os: "android", buildNumber: 13_100_000 }), true);
+  assert.equal(clientGateSatisfied(gate, { os: "android", buildNumber: 13_100_001, buildType: "alpha" }), true);
+  assert.equal(clientGateSatisfied(gate, { os: "android", buildNumber: 13_099_999 }), false);
+  assert.equal(clientGateSatisfied(gate, { os: "ios", buildNumber: 13_100_000 }), false);
+  assert.equal(clientGateSatisfied(gate, { os: "android" }), false);
+  assert.equal(clientGateSatisfied(gate, { buildNumber: 13_100_000 }), false);
+  assert.equal(clientGateSatisfied(gate, null), false);
+  assert.equal(clientGateSatisfied({}, { os: "android", buildNumber: 1 }), false);
+  // Facts parsed from a request body, as the evaluate route does.
+  assert.equal(clientGateSatisfied(gate, parseFeatureFlagClientFacts({ os: "android", buildNumber: "13100000" })), true);
+  assert.equal(clientGateSatisfied(gate, parseFeatureFlagClientFacts({ os: "android", buildNumber: "1.31.0" })), false);
+});
+
+test("client gate: canonical OS order and stored values", () => {
+  assert.equal(JSON.stringify(canonicalClientGate({ ohos: 3, android: 1, ios: 2 })), "{\"android\":1,\"ios\":2,\"ohos\":3}");
+  assert.equal(canonicalClientGate(null), null);
+  assert.equal(storedClientGate(null), null);
+  assert.equal(storedClientGate(undefined), null);
+  assert.deepEqual(storedClientGate({ android: 5 }), { android: 5 });
+  // Malformed stored values pass nobody.
+  assert.deepEqual(storedClientGate("android"), {});
+  assert.deepEqual(storedClientGate([1]), {});
 });

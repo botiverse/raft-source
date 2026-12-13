@@ -18,8 +18,6 @@ import type { Readable } from "node:stream";
 import type { SQL } from "drizzle-orm";
 import type { Request, RequestHandler, Router } from "express";
 import type {
-  AgentApiAssistantOwnerArtifactPublishBody,
-  ArtifactReadAsUser,
   AgentApiRequestBodyByRoute,
   AgentApiRequestParamsByRoute,
   AgentApiRequestQueryByRoute,
@@ -36,6 +34,7 @@ import type {
   ServerId,
   ServerPlan,
   SummarizedObjectKind,
+  SystemText,
   WebSearchApp,
   WebSearchItemsByApp,
 } from "@botiverse/raft-shared";
@@ -975,58 +974,6 @@ export interface AppObjectHome {
   author: AppActor;
 }
 
-/** One Artifact read as a person, for a caller acting for them (FirstPartyApp.actingFor). */
-export interface AppReadAsUserInput {
-  /** The server the person reads from; the caller checks they are a member of it (core's requireServer is not on this path). */
-  serverId: ServerId;
-  userId: string;
-  /** An id or a link; a link's `/v/<n>` is the version unless `version` is given. */
-  ref: string;
-  version?: number;
-  path?: string;
-  /** Also the newest page of comments the person can read. */
-  comments?: boolean;
-  /** With `comments`: the page before this cursor (a previous answer's `olderCursor`) instead of the newest. */
-  commentsBefore?: string;
-  /**
-   * Whether the caller may read an Artifact living there, asked right after the person's own visibility check and
-   * before any version, path or content work: false answers the one not-visible, so nothing past it tells the
-   * Artifact exists (Warden, #14494). `channelId` is the conversation home's, null for a server or public home.
-   */
-  homeAllowed?: (home: { kind: "conversation" | "server" | "public"; channelId: string | null }) => Promise<boolean>;
-}
-
-/** The read's answer: the person's view, or the web's refusal (its `code`, `error` shown as sent). */
-export type AppReadAsUserAnswer =
-  | { kind: "json"; status: number; body: ArtifactReadAsUser }
-  | { kind: "error"; status: number; body: { code: string; error: string } };
-
-/** A publish by a personal assistant, as itself, for its owner (FirstPartyApp.actingFor.publishAs). */
-export interface AppPublishAsInput {
-  serverId: ServerId;
-  /**
-   * Who the Artifact and its version are by: the assistant itself (step 2 of #proj-assistant:#31), or its owner
-   * (#proj-assistant:#33). A person author is the caller's to vouch for: the owner from the assistant's own record,
-   * with "send as me" on, never a person the request names. The app checks a person by their own rules.
-   */
-  author: { type: "agent" | "user"; id: string };
-  /** The assistant publishing: a new Artifact's mark, and the mark a new version's Artifact must carry. */
-  publishedByAssistantAgentId: string;
-  /**
-   * The one conversation the assistant may publish into (checked by the caller): a new Artifact's home, and the
-   * home an existing one must still have for a new version (else the one not-visible). For a person author, a
-   * new Artifact's home must be one they may post in now (else 404 TARGET_NOT_FOUND).
-   */
-  home: string;
-  request: AgentApiAssistantOwnerArtifactPublishBody;
-  outbox: AppNoticeOutbox;
-}
-
-/** The publish's answer: what it made, or the refusal (its `code`, `error` shown as sent, `details` when it has them). */
-export type AppPublishAsAnswer =
-  | { kind: "json"; status: number; body: { itemId: string; version: number; url: string; homeConversationId: string | null; unchanged: boolean } }
-  | { kind: "error"; status: number; body: { code: string; error: string; details?: Record<string, unknown> }; retryAfterSeconds?: number; paywallHit?: AppPaywallHit };
-
 /** Follow or unfollow one inbox Topic of a first-party app (`POST /inbox/app-follow`, RFC 081 §15.10.5). */
 export interface AppTopicFollowInput {
   agent: AppAgentCaller;
@@ -1065,6 +1012,22 @@ export interface FirstPartyApp {
    */
   agentNotice?: {
     schema: AppEventSchema;
+    /** Route this notice to the Worker holding its related conversation even
+     * where app inbox listing is unavailable. Uses existing daemon fields. */
+    routeToRelatedConversation?: boolean;
+    /**
+     * The summary of its notices is several lines, and an `inbox read` entry
+     * keeps every one of them (inboxReadAppEntry), each after the first
+     * behind the body prefix. The rule an app must meet to set this: every
+     * value it puts into its summary is closed (a handle, an id, a target, a
+     * UTC time, an enum word) or folded to one line, so no line after the
+     * first can be text someone else chose. No length cap for the same
+     * reason: such a summary is bounded by its template. Absent: the entry
+     * is the first line of the summary, as an external app's is; being
+     * Raft's own app is not enough, since a summary may carry a name a
+     * member set.
+     */
+    multiLineSummary?: boolean;
     deliverable(events: readonly AppNoticeEvent[]): Promise<ReadonlyMap<string, boolean>>;
     /**
      * Kinds its notices may be about besides its own object kinds: an object
@@ -1078,6 +1041,24 @@ export interface FirstPartyApp {
      * routes, and answers with the canonical `objectRef` (`inbox check`'s target).
      */
     topicFollow?(input: AppTopicFollowInput): Promise<AppTopicFollowAnswer>;
+    /**
+     * The summary of one of its notices as a text with its marks (shared
+     * systemText.ts): which later lines are Raft's own and which values
+     * someone else wrote. Core calls it when it builds an event's message for
+     * an agent (services/systemAppEventText.ts), with the `app_event` the
+     * event's row stored, as stored. Core finds this function by the row's
+     * system app, in the registry: never by a field inside the event.
+     *
+     * A pure function of that stored object and constants. It must not look
+     * anything up (a handle, a channel's name, an App's name as it is now): a
+     * text that needs a value the event did not store has no marks (null)
+     * until its events store it, under APP_EVENT_SUMMARY_FIELDS_KEY
+     * (platform/appEventSummary.ts). Null
+     * too for an event stored before they did, and for a value no token
+     * names. Core sends the marks only when the text's string is the row's
+     * stored summary, byte for byte, and counts the times it is not.
+     */
+    summaryText?(appEvent: Readonly<Record<string, unknown>>): SystemText | null;
   };
   /**
    * Reactions to messages (core's services/messageReactionService.ts
@@ -1123,17 +1104,6 @@ export interface FirstPartyApp {
    */
   releaseNoteReviews?: {
     decided(decision: AppReleaseNoteReviewDecision, context: AppReleaseNoteReviewContext): Promise<void>;
-  };
-  /**
-   * Reads for a caller acting for a person and not their browser: a personal
-   * assistant for its owner (#proj-assistant:#31, services/assistantOwnerArtifacts.ts).
-   * The web's own checks with that person as reader; reads only (no read
-   * position, no follow). Artifacts only, for now.
-   */
-  actingFor?: {
-    readAsUser(input: AppReadAsUserInput): Promise<AppReadAsUserAnswer>;
-    /** A personal assistant publishing as itself; its own Artifacts only for a new version. */
-    publishAs?(input: AppPublishAsInput): Promise<AppPublishAsAnswer>;
   };
   /** Where core mounts the app's routes. */
   routes?: {

@@ -218,6 +218,22 @@ export const machineRowTakesAgentsSql: SQL = sql`(
   )
 )`;
 
+/**
+ * The machine a new agent created without one is put on (createAgent): the
+ * server's earliest-attached machine that still takes agents
+ * (machineRowTakesAgentsSql), else null. A request card to create an agent
+ * shows it from here too, so the card names the machine the route picks.
+ */
+export async function firstMachineTakingAgents(executor: DatabaseExecutor, serverId: string): Promise<string | null> {
+  const [first] = await executor
+    .select({ id: machines.id })
+    .from(machines)
+    .where(and(eq(machines.serverId, serverId), machineRowTakesAgentsSql))
+    .orderBy(machines.createdAt, machines.id)
+    .limit(1);
+  return first?.id ?? null;
+}
+
 /** Refused: binding an agent to a machine whose Computer key was revoked (machineRowTakesAgentsSql). */
 export class MachineKeyRevokedError extends Error {
   readonly code = "computer_key_revoked";

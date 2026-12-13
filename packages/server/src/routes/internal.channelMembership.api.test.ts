@@ -832,7 +832,7 @@ test("CLI e2e: parent-muted followed thread travels from message send through se
     const baseline = await runSlockCli(["message", "check"], receiverProfile.env);
     assert.equal(baseline.stderr, "");
     assert.match(baseline.stdout, new RegExp(
-      `\\[target=#focus-room msg=${parentMessage.id.slice(0, 8)} time=.* type=human\\] @${owner.name}: parent message`,
+      `\\[target=#focus-room msg=${parentMessage.id.slice(0, 8)} time=.* type=human frames=1\\] @${owner.name}: parent message`,
     ));
     assert.match(baseline.stdout, /No more new inbox messages\./);
 
@@ -861,7 +861,7 @@ test("CLI e2e: parent-muted followed thread travels from message send through se
     const delivered = await runSlockCli(["message", "check"], receiverProfile.env);
     assert.equal(delivered.stderr, "");
     assert.match(delivered.stdout, new RegExp(
-      `\\[target=${threadTarget} msg=[0-9a-f]{8} time=.* type=agent\\] @${sender.name}: ${threadContent}`,
+      `\\[target=${threadTarget} msg=[0-9a-f]{8} time=.* type=agent frames=1\\] @${sender.name}: ${threadContent}`,
     ));
     assert.match(delivered.stdout, /No more new inbox messages\./);
     assert.doesNotMatch(delivered.stdout, new RegExp(mutedRootContent));

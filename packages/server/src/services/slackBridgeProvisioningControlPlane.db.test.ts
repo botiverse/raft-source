@@ -22,6 +22,7 @@ import {
   externalAppServerGrants,
   externalChannelBindings,
   externalDeliveryPartitions,
+  integrationAuditEvents,
   externalOutboundDeliveries,
   externalDeliveryOperatorDecisions,
   externalCardEditPairNotices,
@@ -32,12 +33,25 @@ import {
 import { refreshSlackCardEditPairNotices } from "./slackCardEditSync";
 import { canUserAccessChannel, addHuman } from "./channelService";
 import { asServerId } from "@botiverse/raft-shared";
-import { SLACK_BRIDGE_REQUIRED_BOT_SCOPES } from "../routes/slackBridge";
+import type { Response } from "express";
+import { SLACK_BRIDGE_REQUIRED_BOT_SCOPES, sendSlackBridgeControlPlaneRefusal, type SlackBridgeRouteDependencies } from "../routes/slackBridge";
+import { sendFeishuBridgeRefusal } from "../routes/feishuBridge";
+import { sendImBridgeRefusal } from "../routes/imBridges";
+import { ExternalAppControlPlaneError } from "./externalAppControlPlaneService";
+import { FeishuBridgeError } from "./feishuBridgeControlPlane";
 import { dbTest } from "../test/integration/dbTest";
+import type { createSeed } from "../test/integration/seed";
+import { createImBridgeChannelLinks } from "./imBridgeChannelLinks";
+import { createFeishuImBridgeAdapter, createSlackImBridgeAdapter } from "./imBridgeProviderAdapters";
+import { createImBridgeProviderRegistry, ImBridgeError } from "./imBridgeProviderRegistry";
+import { createFakeFeishuServer } from "./feishuBridgeFakeServer.testkit";
+import { createFeishuTestRuntime, fakeAppCredentials } from "../test/feishuBridgeFixture";
 import { seedBoundGuest } from "../test/guestFixture";
 import {
   createSlackBridgeProvisioningControlPlane,
   listSlackBridgeMentionCandidates,
+  SlackBridgeBindingChangedError,
+  SlackBridgeEnableWaitError,
   slackBridgeProvisioningManifestHash,
   SLACK_BRIDGE_PROVISIONING_CAPABILITIES,
   type SlackBridgeProvisioningProvider,
@@ -1156,4 +1170,450 @@ dbTest("connect confirms the App's current prompt text; a reconnect fills a miss
   assert.equal(kept.confirmedTextRevisionId, first.confirmedTextRevisionId);
   assert.equal(kept.textConfirmedByUserId, null);
   assert.equal(kept.textConfirmedAt?.toISOString(), earlier.toISOString());
+});
+
+dbTest("one channel, one IM: Slack's save refuses a channel paired with Feishu, and Feishu refuses a channel Slack paired, in either order", async ({ seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const feishuFirst = await seed.channel({ server, members: [owner], name: "feishu-first" });
+  const slackFirst = await seed.channel({ server, members: [owner], name: "slack-first" });
+  const { provider } = fakeProvider();
+  const control = createSlackBridgeProvisioningControlPlane({ db: getDb(), bootstrap: BOOTSTRAP, provider });
+  const request = { serverId: server.id, requestingUserId: owner.id, now: new Date() };
+  await control.connect(request);
+  await seedActiveInstall(server.id, owner.id, request.now);
+  const fake = await createFakeFeishuServer();
+  fake.addChat({ chatId: "oc_one_im", name: "One IM", external: false, chatType: "public", chatMode: "group", members: [] });
+  fake.addChat({ chatId: "oc_two_im", name: "Two IM", external: false, chatType: "public", chatMode: "group", members: [] });
+  try {
+    const feishu = createFeishuTestRuntime(getDb(), fake).controlPlane;
+    const as = { serverId: server.id, requestingUserId: owner.id };
+    await feishu.connect({ ...as, request: { ...fakeAppCredentials(fake) } });
+    // Feishu first, then Slack: 409 (install_conflict), no Slack binding written.
+    await feishu.pair({ ...as, raftChannelId: feishuFirst.id, feishuChatId: "oc_one_im" });
+    await assert.rejects(control.saveChannelPairs({ ...request, pairs: [{ raftChannelId: feishuFirst.id, slackChannelId: "C_GENERAL" }] }),
+      (error: unknown) => (error as { code?: unknown }).code === "external_app_install_conflict");
+    assert.deepEqual(await getDb().select().from(externalChannelBindings).where(and(
+      eq(externalChannelBindings.channelId, feishuFirst.id), eq(externalChannelBindings.registrationId, REGISTRATION_ID))), []);
+    // Slack first, then Feishu: refused the same way.
+    await control.saveChannelPairs({ ...request, pairs: [{ raftChannelId: slackFirst.id, slackChannelId: "C_UNPAIRED" }] });
+    await assert.rejects(feishu.pair({ ...as, raftChannelId: slackFirst.id, feishuChatId: "oc_two_im" }),
+      (error: unknown) => (error as { code?: unknown }).code === "channel_already_bridged");
+  } finally {
+    await fake.close();
+  }
+});
+
+dbTest("a channel's own Slack link (#87): adding one pair keeps every other pair, and its preflight and enable turn on only that binding", async ({ seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const first = await seed.channel({ server, members: [owner], name: "first-link" });
+  const second = await seed.channel({ server, members: [owner], name: "second-link" });
+  const waiting = await seed.channel({ server, members: [owner], name: "page-pending" });
+  const provider = fakeProvider().provider;
+  const control = createSlackBridgeProvisioningControlPlane({ db: getDb(), bootstrap: BOOTSTRAP, provider });
+  const now = new Date();
+  const request = { serverId: server.id, requestingUserId: owner.id, now };
+  await control.connect(request);
+  const { bindingFor } = await seedActiveInstall(server.id, owner.id, now);
+  // A pair saved from the settings page, waiting for its own enable.
+  const [pagePending] = await getDb().insert(externalChannelBindings).values(bindingFor(waiting.id, "C_SECRET", "private")).returning();
+  provider.readInstallGrant = async () => ({ kind: "fact", fact: {
+    providerAppId: BOOTSTRAP.providerAppId,
+    providerAuthorityId: "T_MEMBER_READ",
+    botUserId: "U_MEMBER_READ_BOT",
+    providerBotId: "B_MEMBER_READ_BOT",
+    grantedScopes: [...SLACK_BRIDGE_REQUIRED_BOT_SCOPES],
+  } });
+  provider.readConversationAudience = async () => ({ kind: "fact", fact: {
+    providerMemberIds: ["U_MEMBER_READ_BOT", "U_OBSERVED_MEMBER"],
+    users: [{ id: "U_OBSERVED_MEMBER", displayName: "Observed member", handle: null, actorKind: "human" }],
+  } });
+
+  // Two channels linked at the same moment: each adds only its own pair, so both stand (no omitted-pair revoke).
+  const [a, b] = await Promise.all([
+    control.addChannelPair!({ ...request, pair: { raftChannelId: first.id, slackChannelId: "C_GENERAL" } }),
+    control.addChannelPair!({ ...request, pair: { raftChannelId: second.id, slackChannelId: "C_UNPAIRED" } }),
+  ]);
+  const rows = async () => new Map((await getDb().select().from(externalChannelBindings)
+    .where(eq(externalChannelBindings.serverId, server.id))).map((row) => [row.id, row]));
+  let stored = await rows();
+  for (const [added, channelId] of [[a, first.id], [b, second.id]] as const) {
+    const row = stored.get(added.binding.id)!;
+    assert.equal(row.channelId, channelId);
+    assert.equal(row.bindingEpoch, added.binding.bindingEpoch);
+    assert.deepEqual([row.state, row.stateReason], ["paused", "provisioning_preflight_pending"]);
+  }
+  assert.equal(stored.get(pagePending.id)!.state, "paused", "a page-saved pair is not revoked by a channel's add");
+  assert.equal(stored.get(pagePending.id)!.bindingEpoch, pagePending.bindingEpoch);
+
+  // Its own preflight's reason is its own: Slack can't confirm this channel's members right now, while another saved
+  // channel's members don't match (the bot left it): this pair waits as `membership_unverified`, not `preflight_audience`.
+  const audience = provider.readConversationAudience;
+  provider.readConversationAudience = async (input) => input.providerConversationId === "C_GENERAL"
+    ? { kind: "unverified" }
+    : { kind: "fact", fact: { providerMemberIds: ["U_OBSERVED_MEMBER"], users: [{ id: "U_OBSERVED_MEMBER", displayName: "Observed member", handle: null, actorKind: "human" }] } };
+  await control.runPreflight(request).catch(() => undefined);
+  await assert.rejects(control.runPreflight({ ...request, binding: { bindingId: a.binding.id, expectedBindingEpoch: a.binding.bindingEpoch } }),
+    (error: unknown) => error instanceof SlackBridgeEnableWaitError && error.waitingReason === "membership_unverified");
+  provider.readConversationAudience = audience;
+
+  // A stale epoch is refused before anything is checked.
+  await assert.rejects(control.runPreflight({ ...request, binding: { bindingId: a.binding.id, expectedBindingEpoch: a.binding.bindingEpoch + 1 } }),
+    (error: unknown) => (error as { code?: unknown }).code === "external_app_invalid_state");
+
+  await control.runPreflight({ ...request, binding: { bindingId: a.binding.id, expectedBindingEpoch: a.binding.bindingEpoch } });
+  stored = await rows();
+  assert.equal(stored.get(a.binding.id)!.stateReason, "provisioning_preflight_passed");
+  assert.equal(stored.get(b.binding.id)!.stateReason, "provisioning_preflight_pending", "another channel's pair is not checked");
+  assert.equal(stored.get(pagePending.id)!.stateReason, "provisioning_preflight_pending");
+
+  await control.enable({ ...request, binding: { bindingId: a.binding.id, expectedBindingEpoch: a.binding.bindingEpoch } });
+  stored = await rows();
+  assert.equal(stored.get(a.binding.id)!.state, "active");
+  for (const other of [b.binding.id, pagePending.id]) {
+    assert.deepEqual([stored.get(other)!.state, stored.get(other)!.stateReason], ["paused", "provisioning_preflight_pending"], "only the chosen pair is turned on");
+  }
+  const partitions = await getDb().select({ bindingId: externalDeliveryPartitions.bindingId }).from(externalDeliveryPartitions);
+  assert.deepEqual(partitions.filter((row) => stored.has(row.bindingId)).map((row) => row.bindingId), [a.binding.id]);
+
+  // An active pair can't be enabled again through the channel scope, and adding the same pair again answers it as it is.
+  await assert.rejects(control.enable({ ...request, binding: { bindingId: a.binding.id, expectedBindingEpoch: a.binding.bindingEpoch } }));
+  const again = await control.addChannelPair!({ ...request, pair: { raftChannelId: first.id, slackChannelId: "C_GENERAL" } });
+  assert.equal(again.binding.id, a.binding.id);
+  assert.equal((await rows()).get(a.binding.id)!.state, "active");
+});
+
+dbTest("a channel's own Slack link names its pair's epoch throughout: a pair removed and added again is a new incarnation, never enabled by the old request (peng)", async ({ seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner], name: "relinked" });
+  const provider = fakeProvider().provider;
+  const control = createSlackBridgeProvisioningControlPlane({ db: getDb(), bootstrap: BOOTSTRAP, provider });
+  const now = new Date();
+  const request = { serverId: server.id, requestingUserId: owner.id, now };
+  await control.connect(request);
+  await seedActiveInstall(server.id, owner.id, now);
+  provider.readInstallGrant = async () => ({ kind: "fact", fact: {
+    providerAppId: BOOTSTRAP.providerAppId,
+    providerAuthorityId: "T_MEMBER_READ",
+    botUserId: "U_MEMBER_READ_BOT",
+    providerBotId: "B_MEMBER_READ_BOT",
+    grantedScopes: [...SLACK_BRIDGE_REQUIRED_BOT_SCOPES],
+  } });
+  provider.readConversationAudience = async () => ({ kind: "fact", fact: {
+    providerMemberIds: ["U_MEMBER_READ_BOT", "U_OBSERVED_MEMBER"],
+    users: [{ id: "U_OBSERVED_MEMBER", displayName: "Observed member", handle: null, actorKind: "human" }],
+  } });
+  const pair = { raftChannelId: channel.id, slackChannelId: "C_GENERAL" };
+  const first = await control.addChannelPair!({ ...request, pair });
+  const firstScope = { bindingId: first.binding.id, expectedBindingEpoch: first.binding.bindingEpoch };
+  await control.runPreflight({ ...request, binding: firstScope });
+
+  // Removed by its own binding id and epoch (another id is refused as changed), answered as the removal wrote it.
+  await assert.rejects(control.removeChannelPair!({ ...request, pair: { ...pair, expectedBindingEpoch: first.binding.bindingEpoch, expectedBindingId: randomUUID() } }),
+    (error: unknown) => error instanceof SlackBridgeBindingChangedError);
+  const removed = await control.removeChannelPair!({ ...request, pair: { ...pair, expectedBindingEpoch: first.binding.bindingEpoch, expectedBindingId: first.binding.id } });
+  assert.deepEqual(removed.binding, { id: first.binding.id, bindingEpoch: first.binding.bindingEpoch + 1 });
+  // Added again: the same row, revived at a higher epoch, waiting again.
+  const again = await control.addChannelPair!({ ...request, pair });
+  assert.equal(again.binding.id, first.binding.id);
+  assert.ok(again.binding.bindingEpoch > first.binding.bindingEpoch);
+
+  // The first request's preflight and enable name the old epoch: refused, nothing marked or turned on.
+  for (const operation of [control.runPreflight({ ...request, binding: firstScope }), control.enable({ ...request, binding: firstScope })]) {
+    await assert.rejects(operation, (error: unknown) => error instanceof SlackBridgeBindingChangedError);
+  }
+  const [row] = await getDb().select().from(externalChannelBindings).where(eq(externalChannelBindings.id, again.binding.id));
+  assert.deepEqual([row!.state, row!.stateReason, row!.bindingEpoch], ["paused", "provisioning_preflight_pending", again.binding.bindingEpoch]);
+
+  // The new incarnation, named at its own epoch, is checked and turned on.
+  const scope = { bindingId: again.binding.id, expectedBindingEpoch: again.binding.bindingEpoch };
+  await control.runPreflight({ ...request, binding: scope });
+  // Slack's authorization can't be confirmed at that moment: the pair still waits, and the enable says why.
+  const grant = provider.readInstallGrant;
+  provider.readInstallGrant = async () => ({ kind: "unverified" });
+  await assert.rejects(control.enable({ ...request, binding: scope }),
+    (error: unknown) => error instanceof SlackBridgeEnableWaitError && error.waitingReason === "authorization_unverified");
+  const [stillWaiting] = await getDb().select().from(externalChannelBindings).where(eq(externalChannelBindings.id, again.binding.id));
+  assert.deepEqual([stillWaiting!.state, stillWaiting!.bindingEpoch], ["paused", again.binding.bindingEpoch]);
+  provider.readInstallGrant = grant;
+  await control.runPreflight({ ...request, binding: scope });
+  await control.enable({ ...request, binding: scope });
+  const [active] = await getDb().select().from(externalChannelBindings).where(eq(externalChannelBindings.id, again.binding.id));
+  assert.deepEqual([active!.state, active!.bindingEpoch], ["active", again.binding.bindingEpoch]);
+});
+
+// Changing a channel's link across providers (#87 option A): both providers keep their pairs in this database, so
+// the old link's removal and the new pair are one transaction whichever providers they are (imBridgeChannelLinks.ts
+// `replace`). Through the channel-link service with both real control planes.
+
+/** Slack and Feishu both connected on one server, behind the channel-link service with their real adapters. */
+async function withBothProviders(seed: ReturnType<typeof createSeed>, run: (env: {
+  links: ReturnType<typeof createImBridgeChannelLinks>;
+  authority: { serverId: string; requestingUserId: string; now: Date };
+  channelId: string;
+  otherChannelId: string;
+  slack: ReturnType<typeof createSlackBridgeProvisioningControlPlane>;
+  /** The Slack channels the authorizer's inventory shows, read at each call (remove one to hide it). */
+  slackChannels: FakeProviderChannel[];
+  feishu: ReturnType<typeof createFeishuTestRuntime>["controlPlane"];
+  fake: Awaited<ReturnType<typeof createFakeFeishuServer>>;
+  bindings: () => Promise<Array<typeof externalChannelBindings.$inferSelect>>;
+}) => Promise<void>) {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner], name: "changing-im" });
+  const slackChannels: FakeProviderChannel[] = [
+    { id: "C_GENERAL", name: "slack-general", privacyClass: "public", isMember: true },
+    { id: "C_UNPAIRED", name: "slack-unpaired", privacyClass: "public", isMember: true },
+    // The bot is not in it: Slack's own save refuses it, inside its write.
+    { id: "C_OUTSIDE", name: "slack-outside", privacyClass: "private", isMember: false },
+  ];
+  const { provider } = fakeProvider(slackChannels);
+  provider.readInstallGrant = async () => ({ kind: "fact", fact: {
+    providerAppId: BOOTSTRAP.providerAppId,
+    providerAuthorityId: "T_MEMBER_READ",
+    botUserId: "U_MEMBER_READ_BOT",
+    providerBotId: "B_MEMBER_READ_BOT",
+    grantedScopes: [...SLACK_BRIDGE_REQUIRED_BOT_SCOPES],
+  } });
+  const slack = createSlackBridgeProvisioningControlPlane({ db: getDb(), bootstrap: BOOTSTRAP, provider });
+  const now = new Date();
+  const authority = { serverId: server.id, requestingUserId: owner.id, now };
+  await slack.connect(authority);
+  await seedActiveInstall(server.id, owner.id, now);
+  const fake = await createFakeFeishuServer();
+  fake.addChat({ chatId: "oc_change_a", name: "Change A", external: false, chatType: "public", chatMode: "group", members: [] });
+  try {
+    const feishu = createFeishuTestRuntime(getDb(), fake).controlPlane;
+    const as = { serverId: server.id, requestingUserId: owner.id };
+    const connected = await feishu.connect({ ...as, request: { ...fakeAppCredentials(fake) } });
+    await feishu.stateGroupMsgApproval({
+      ...as, expectedRegistrationId: connected.response.connection!.registrationId, expectedConnectionEpoch: connected.response.connection!.connectionEpoch,
+    });
+    const unused = async (): Promise<never> => {
+      throw new Error("not used");
+    };
+    const slackRoutes = {
+      environment: "test",
+      oauthRedirectUri: OAUTH_REDIRECT_URI,
+      eventsRequestUrl: EVENTS_REQUEST_URL,
+      appOrigin: "https://app.raft.test",
+      isLaunchEnabled: async () => true,
+      resolveOAuthCompletionRedirectPath: async () => null,
+      leaseOAuthAppCredential: unused,
+      captureAuthorizationCode: unused,
+      exchangeOAuth: unused,
+      secretResolver: { resolveSigningSecret: unused },
+      payloadSealer: { sealNormalizedPayload: unused },
+      provisioning: slack,
+    } as unknown as SlackBridgeRouteDependencies;
+    const registry = createImBridgeProviderRegistry({ adapters: [
+      createSlackImBridgeAdapter(slackRoutes),
+      createFeishuImBridgeAdapter({ controlPlane: feishu, isLaunchEnabled: async () => true }),
+    ] });
+    const bindings = () => getDb().select().from(externalChannelBindings).where(eq(externalChannelBindings.channelId, channel.id));
+    const other = await seed.channel({ server, members: [owner], name: "second-channel" });
+    await run({ links: createImBridgeChannelLinks({ registry }), authority, channelId: channel.id, otherChannelId: other.id, slack, slackChannels, feishu, fake, bindings });
+  } finally {
+    await fake.close();
+  }
+}
+
+const liveOf = (rows: Array<typeof externalChannelBindings.$inferSelect>) => rows.filter((row) => row.state !== "revoked");
+
+dbTest("changing a channel's link from Slack to Feishu and back: each change is one transaction, the old pair removed and the new one saved; audited with the binding it replaced", async ({ seed }) => {
+  await withBothProviders(seed, async ({ links, authority, channelId, bindings }) => {
+    await links.link(authority, channelId, { provider: "slack", conversationId: "C_GENERAL" });
+    const [slackPair] = liveOf(await bindings());
+    assert.equal(slackPair!.providerConversationId, "C_GENERAL");
+
+    const toFeishu = await links.link(authority, channelId, {
+      provider: "feishu", conversationId: "oc_change_a", replaces: { bindingId: slackPair!.id, bindingEpoch: slackPair!.bindingEpoch },
+    });
+    // Saved; its first enable waits after commit (Feishu has not verified the callback), as for any new link.
+    assert.deepEqual([toFeishu.outcome, toFeishu.waitingReason], ["waiting", "callback_unverified"]);
+    let rows = new Map((await bindings()).map((row) => [row.id, row]));
+    assert.deepEqual([rows.get(slackPair!.id)!.state, rows.get(slackPair!.id)!.stateReason, rows.get(slackPair!.id)!.bindingEpoch],
+      ["revoked", "provisioning_pair_removed", slackPair!.bindingEpoch + 1]);
+    const [feishuPair] = liveOf([...rows.values()]);
+    assert.deepEqual([feishuPair!.providerConversationId, feishuPair!.state, feishuPair!.bindingEpoch], ["oc_change_a", "paused", 1]);
+
+    const back = await links.link(authority, channelId, {
+      provider: "slack", conversationId: "C_UNPAIRED", replaces: { bindingId: feishuPair!.id, bindingEpoch: feishuPair!.bindingEpoch },
+    });
+    assert.equal(back.outcome, "waiting");
+    rows = new Map((await bindings()).map((row) => [row.id, row]));
+    assert.deepEqual([rows.get(feishuPair!.id)!.state, rows.get(feishuPair!.id)!.bindingEpoch], ["revoked", 2]);
+    const [slackAgain] = liveOf([...rows.values()]);
+    assert.equal(slackAgain!.providerConversationId, "C_UNPAIRED");
+
+    const audits = await getDb().select().from(integrationAuditEvents).where(eq(integrationAuditEvents.serverId, authority.serverId));
+    const metadataOf = (eventType: string) => audits.filter((row) => row.eventType === eventType).map((row) => row.metadata);
+    assert.deepEqual(metadataOf("im_bridge.link_removed").map((metadata) => [metadata.provider, metadata.bindingId]).sort(),
+      [["feishu", feishuPair!.id], ["slack", slackPair!.id]].sort());
+    assert.deepEqual(metadataOf("im_bridge.link_created").map((metadata) => [metadata.provider, metadata.replacedBindingId ?? null]).sort(),
+      [["feishu", slackPair!.id], ["slack", null], ["slack", feishuPair!.id]].sort());
+  });
+});
+
+dbTest("a change across providers that the new provider refuses inside the transaction rolls back the old link's removal: the channel keeps its link", async ({ seed }) => {
+  await withBothProviders(seed, async ({ links, authority, channelId, bindings }) => {
+    await links.link(authority, channelId, { provider: "feishu", conversationId: "oc_change_a" });
+    const before = await bindings();
+    const [feishuPair] = liveOf(before);
+    const auditsBefore = (await getDb().select().from(integrationAuditEvents).where(eq(integrationAuditEvents.serverId, authority.serverId))).length;
+    // Feishu's removal is written first in the transaction; Slack's save then refuses a channel its bot is not in.
+    await assert.rejects(links.link(authority, channelId, {
+      provider: "slack", conversationId: "C_OUTSIDE", replaces: { bindingId: feishuPair!.id, bindingEpoch: feishuPair!.bindingEpoch },
+    }), (error: unknown) => (error as { code?: unknown }).code === "external_app_invalid_state");
+    assert.deepEqual(await bindings(), before, "the Feishu pair is as it was, and no Slack pair");
+    assert.equal((await getDb().select().from(integrationAuditEvents).where(eq(integrationAuditEvents.serverId, authority.serverId))).length, auditsBefore);
+  });
+});
+
+dbTest("changing a Slack channel for another is one transaction too; naming an old epoch is link_changed and writes nothing", async ({ seed }) => {
+  await withBothProviders(seed, async ({ links, authority, channelId, bindings }) => {
+    await links.link(authority, channelId, { provider: "slack", conversationId: "C_GENERAL" });
+    const [first] = liveOf(await bindings());
+    const before = await bindings();
+    await assert.rejects(links.link(authority, channelId, {
+      provider: "slack", conversationId: "C_UNPAIRED", replaces: { bindingId: first!.id, bindingEpoch: first!.bindingEpoch + 1 },
+    }), (error: unknown) => error instanceof ImBridgeError && error.code === "link_changed");
+    assert.deepEqual(await bindings(), before);
+
+    await links.link(authority, channelId, { provider: "slack", conversationId: "C_UNPAIRED", replaces: { bindingId: first!.id, bindingEpoch: first!.bindingEpoch } });
+    const rows = await bindings();
+    assert.deepEqual(rows.find((row) => row.id === first!.id)!.state, "revoked");
+    assert.deepEqual(liveOf(rows).map((row) => [row.providerConversationId, row.stateReason]), [["C_UNPAIRED", "provisioning_preflight_pending"]]);
+  });
+});
+
+/** What a change answered, as a code: its outcome (and waiting reason), or its refusal's code. */
+async function changeOutcome(run: () => Promise<unknown>): Promise<string> {
+  try {
+    const result = await run();
+    if (result && typeof result === "object" && "outcome" in result) {
+      return [result.outcome, "waitingReason" in result ? result.waitingReason : null].filter(Boolean).join("/");
+    }
+    return "success";
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error) {
+      return [String(error.code), "reason" in error && error.reason ? String(error.reason) : null].filter(Boolean).join("/");
+    }
+    throw error;
+  }
+}
+
+for (const timing of ["already reconnected", "reconnect while preparing the destination", "reconnect after the destination is prepared"] as const) {
+  dbTest(`a Feishu connection that changed after its statement was checked replaces nothing: the Slack link stays (peng #18680): ${timing}`, async ({ seed }) => {
+    await withBothProviders(seed, async ({ links, authority, channelId, feishu, fake, bindings }) => {
+      await links.link(authority, channelId, { provider: "slack", conversationId: "C_GENERAL" });
+      const before = await bindings();
+      const [old] = liveOf(before);
+      assert.ok(old && old.providerConversationId === "C_GENERAL");
+      const current = (await feishu.load(authority)).connection!;
+      const reconnect = async () => {
+        await feishu.disconnect({ ...authority, expectedRegistrationId: current.registrationId, expectedConnectionEpoch: current.connectionEpoch });
+        const next = (await feishu.connect({ ...authority, request: fakeAppCredentials(fake) })).response.connection!;
+        assert.notDeepEqual([next.registrationId, next.connectionEpoch], [current.registrationId, current.connectionEpoch]);
+      };
+      if (timing === "already reconnected") {
+        await reconnect();
+      } else {
+        // Before the pair is prepared (its own check refuses it), or after (the write's locked check does).
+        const prepare = feishu.preparePair.bind(feishu);
+        feishu.preparePair = async (...input) => {
+          feishu.preparePair = prepare;
+          if (timing === "reconnect while preparing the destination") await reconnect();
+          const prepared = await prepare(...input);
+          if (timing === "reconnect after the destination is prepared") await reconnect();
+          return prepared;
+        };
+      }
+      const outcome = await changeOutcome(() => links.link(authority, channelId, {
+        provider: "feishu", conversationId: "oc_change_a",
+        replaces: { bindingId: old.id, bindingEpoch: old.bindingEpoch },
+      }));
+      const after = await bindings();
+      assert.deepEqual(liveOf(after).map(row => [row.providerConversationId, row.id, row.bindingEpoch]),
+        [[old.providerConversationId, old.id, old.bindingEpoch]],
+        "Keep the existing Slack link until the new Feishu installation has its own confirmation. Outcome was " + outcome);
+      assert.deepEqual(after, before);
+      // Already reconnected: the new connection has no statement yet. Meanwhile: the connection changed (Kirby's words).
+      assert.equal(outcome, timing === "already reconnected" ? "feishu_group_msg_statement_required" : "link_changed/connection_changed");
+    });
+  });
+}
+
+/** What the channel's route answers for this outcome: its status and body (routes/imBridgeChannel.ts's refusals). */
+async function routeAnswer(run: () => Promise<unknown>): Promise<{ status: number; body: unknown }> {
+  const answer = { status: 200, body: null as unknown };
+  const res = {
+    setHeader: () => res,
+    status: (status: number) => { answer.status = status; return res; },
+    json: (body: unknown) => { answer.body = body; return res; },
+  } as unknown as Response;
+  try {
+    answer.body = await run();
+  } catch (error) {
+    if (error instanceof ImBridgeError) sendImBridgeRefusal(error, res);
+    else if (error instanceof FeishuBridgeError) sendFeishuBridgeRefusal(error, res);
+    else if (error instanceof ExternalAppControlPlaneError) sendSlackBridgeControlPlaneRefusal(error, res);
+    else throw error;
+  }
+  return answer;
+}
+
+dbTest("a Slack channel hidden from the authorized inventory answers exactly as one that does not exist, even when another channel links it; a visible taken one says choose another (Tenny, peng #18680)", async ({ seed }) => {
+  await withBothProviders(seed, async ({ links, authority, channelId, otherChannelId, slack, slackChannels, bindings }) => {
+    slackChannels.push({ id: "C_HIDDEN", name: "slack-hidden", privacyClass: "public", isMember: true });
+    await slack.addChannelPair!({ ...authority, pair: { raftChannelId: otherChannelId, slackChannelId: "C_HIDDEN" } });
+    await links.link(authority, channelId, { provider: "feishu", conversationId: "oc_change_a" });
+    const before = await bindings();
+    const [old] = liveOf(before);
+    const changeTo = (conversationId: string) => routeAnswer(() => links.link(authority, channelId, {
+      provider: "slack", conversationId, replaces: { bindingId: old!.id, bindingEpoch: old!.bindingEpoch },
+    }));
+
+    const visible = await changeTo("C_HIDDEN");
+    assert.equal(visible.status, 409);
+    assert.equal((visible.body as { code: string }).code, "im_bridge_conversation_linked_elsewhere");
+
+    // The authorizer no longer sees it (e.g. a private channel they left): no word of who links it.
+    slackChannels.splice(slackChannels.findIndex((channel) => channel.id === "C_HIDDEN"), 1);
+    const hidden = await changeTo("C_HIDDEN");
+    const missing = await changeTo("C_NO_SUCH_CHANNEL");
+    assert.deepEqual(hidden, missing);
+    assert.deepEqual([hidden.status, (hidden.body as { code: string }).code], [409, "im_bridge_conversation_unavailable"]);
+    assert.deepEqual(await bindings(), before, "the Feishu link stays");
+  });
+});
+
+dbTest("a Slack channel another channel takes while the change is prepared answers as when it was taken before: choose another (peng #18680)", async ({ seed }) => {
+  await withBothProviders(seed, async ({ links, authority, channelId, otherChannelId, slack, bindings }) => {
+    await links.link(authority, channelId, { provider: "feishu", conversationId: "oc_change_a" });
+    const before = await bindings();
+    const [old] = liveOf(before);
+    assert.ok(old && old.providerConversationId === "oc_change_a");
+    const prepare = slack.prepareAddChannelPair!.bind(slack);
+    slack.prepareAddChannelPair = async (...args) => {
+      const candidate = await prepare(...args);
+      slack.prepareAddChannelPair = prepare;
+      await slack.addChannelPair!({ ...authority, pair: { raftChannelId: otherChannelId, slackChannelId: "C_UNPAIRED" } });
+      return candidate;
+    };
+    const change = () => links.link(authority, channelId, {
+      provider: "slack", conversationId: "C_UNPAIRED",
+      replaces: { bindingId: old.id, bindingEpoch: old.bindingEpoch },
+    });
+    const during = await changeOutcome(change);
+    assert.deepEqual(await bindings(), before, "the Feishu link survives the losing change");
+    const winner = await getDb().select().from(externalChannelBindings).where(eq(externalChannelBindings.channelId, otherChannelId));
+    assert.deepEqual(liveOf(winner).map(row => row.providerConversationId), ["C_UNPAIRED"]);
+    const after = await changeOutcome(change);
+    assert.equal(after, "conversation_linked_elsewhere");
+    assert.equal(during, after, "the target and the client's next action are the same at both points");
+  });
 });

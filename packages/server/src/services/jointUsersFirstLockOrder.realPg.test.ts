@@ -38,15 +38,15 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Database } from "../db";
 import { getDb } from "../db";
 import { isInTransaction } from "../db/ambientTransaction";
-import { channelConversionJobs, channelExternalInvites, channelHumans, channels, channelServerConnectRequests, featureFlagRules, featureFlags, jointChannelInvites, jointChannelServers, messageMentions, serverMembers, servers } from "../db/schema";
+import { channelConversionJobs, channelExternalInvites, channelHumans, channels, channelServerConnectRequests, featureFlags, jointChannelInvites, jointChannelServers, messageMentions, serverMembers, servers, tasks } from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
 import { installRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
+import { createJointRealPgClient, skipJointRealPg, withJointRealPgDatabase } from "../test/jointRealPgDatabase";
 import { installQueryPauseHook, pauseQuery, uninstallQueryPauseHook } from "../test/pgQueryPause";
 import { setJointFlags } from "../test/jointSourceExitScenario";
-import { USERS_FIRST, usersFirstViolation, type Statement } from "../test/jointUsersFirstGuard";
-import { acceptJointChannelInvite, addHuman, archiveBoundGuestIds, archiveChannel, createChannel, createJointChannel, deleteChannel, disconnectJointChannel, disconnectParticipantServerByHost, getChannel, inviteServerToJointChannel, removeHuman, resendPendingJointChannelInvites, type EndedChannelGuest } from "./channelService";
+import { progressOnlyTransaction, statementWrites, USERS_FIRST, USERS_FIRST_PROGRESS_ONLY_TRANSACTIONS, usersFirstViolation, writesAnyOf, type Statement, type UsersFirstProgressOnlyTransaction } from "../test/jointUsersFirstGuard";
+import { acceptJointChannelInvite, addHuman, archiveBoundGuestIds, archiveChannel, createChannel, createJointChannel, deleteChannel, disconnectJointChannel, disconnectParticipantServerByHost, getChannel, getOrCreateThread, inviteServerToJointChannel, removeHuman, resendPendingJointChannelInvites, type EndedChannelGuest } from "./channelService";
 import { withLockedChannelActorCapability } from "../lib/channelActorPermissions";
 import {
   JOINT_WRITE_TABLES,
@@ -55,8 +55,8 @@ import {
 } from "../test/jointUsersFirstEntryPoints";
 import { retireDueAccounts } from "./accountDeletion/cleanup";
 import { requestAccountDeletion } from "./accountDeletion/requests";
-import { finishOnlineMoveSwitch, runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion } from "./channelConversionService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { finishOnlineMoveSwitch, runChannelConversionJob, runOnlineMoveJob, setOnlineDrainGateHooksForTest, startChannelToJointConversion } from "./channelConversionService";
+import { runOnlineMoveBatch } from "./channelConversionOnlineMover";
 import { PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { CHANNEL_CONVERSION_LOCK_NAMESPACE } from "./channelConversionFenceService";
 import {
@@ -73,7 +73,9 @@ import { connectMyServersToChannel, resolveMemberConnectEntry } from "./jointMem
 import { removeMember, transitionMemberRole } from "./serverService";
 import { executeMentionActionId } from "./mentionActionService";
 import { createMessage } from "./messageService";
+import { createTaskConversationsInTransaction } from "./taskConversationService";
 import { JointActorUnavailableError } from "./jointHumanMembershipMirror";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // ── World ──
 
@@ -208,19 +210,31 @@ async function mentionAdd(w: World, mention: { mentionId: string }) {
   return executeMentionActionId(mention.mentionId, w.h.id, "user", w.hostOwner.id, "add");
 }
 /** The room's conversion started and run up to its audience cutover (the worker's next transaction). */
+/** A fenced conversion (the phases a restored failed conversion's retry runs), parked before its audience cutover. */
 async function conversionAtCutover(w: World) {
-  const job = await convertRoom(w);
+  const job = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: w.room, createdByUserId: w.hostOwner.id, mode: "fenced" });
   for (let current = job; current.phase !== "audience_cutover"; current = await runChannelConversionJob(job.id, { maxPhases: 1 })) {
     assert.ok(current.status !== "failed" && current.phase !== "done", `the conversion stopped before its audience cutover: ${current.status} ${current.phase} ${current.error ?? ""}`);
   }
   return job.id;
 }
-/** An online move of the room (channel_conversion_online_move_v1 on for H), moved and parked before its switch. */
+/** A fenced conversion of the room, with a thread to pair, run up to (not through) `phase`. */
+async function fencedConversionAt(w: World, phase: string) {
+  const parent = await createMessage(w.room, "user", w.hostOwner.id, "a thread to pair");
+  await getOrCreateThread(parent.id, w.hostOwner.id, "user");
+  const job = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: w.room, createdByUserId: w.hostOwner.id, mode: "fenced" });
+  for (let current = job; current.phase !== phase; current = await runChannelConversionJob(job.id, { maxPhases: 1 })) {
+    assert.ok(current.status !== "failed" && current.phase !== "done", `the conversion stopped before ${phase}: ${current.status} ${current.phase} ${current.error ?? ""}`);
+  }
+}
+/** That phase, once. */
+async function runFencedPhase(w: World, phase: string) {
+  const [job] = await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.sourceChannelId, w.room));
+  const after = await runChannelConversionJob(job!.id, { maxPhases: 1 });
+  assert.ok(after.status !== "failed" && after.phase !== phase, `${phase} did not run: ${after.status} ${after.phase} ${after.error ?? ""}`);
+}
+/** An online move of the room, moved and parked before its switch. */
 async function onlineMovedRoom(w: World) {
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "users-first",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [w.h.id] });
   const job = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: w.room, createdByUserId: w.hostOwner.id });
   assert.equal(job.phase, "online_prepare_threads", job.error ?? "");
   for (let pass = 0; pass < 50; pass += 1) {
@@ -229,7 +243,7 @@ async function onlineMovedRoom(w: World) {
   throw new Error("the online move did not finish moving");
 }
 async function finishConversion(jobId: string) {
-  const job = await runChannelConversionJob(jobId);
+  const job = await runConversionJobToEnd(jobId);
   assert.equal(job.status, "done", job.error ?? "");
   return job;
 }
@@ -309,7 +323,7 @@ const ENTRY_POINTS: Record<JointUsersFirstEntryPoint, Scenario> = {
     prepare: async (w) => {
       connected(await connectOwnServersToChannel(w.room, w.a.id, [w.s.id], {}));
       const [invite] = await getDb().select().from(channelExternalInvites).where(eq(channelExternalInvites.channelId, w.room));
-      assert.equal((await runChannelConversionJob(invite!.connectConversionJobId!)).status, "done");
+      assert.equal((await runConversionJobToEnd(invite!.connectConversionJobId!)).status, "done");
     },
     run: async (w) => {
       const [invite] = await getDb().select().from(channelExternalInvites).where(eq(channelExternalInvites.channelId, w.room));
@@ -341,6 +355,27 @@ const ENTRY_POINTS: Record<JointUsersFirstEntryPoint, Scenario> = {
   },
   // The route's admission, then its execution (the start): the job names the requester.
   convertToJoint: { users: (w) => [w.hostOwner.id], run: convertRoom },
+  // The command's first online batch, with a thread in the room to pair.
+  conversionPairsThreads: {
+    users: (w) => [w.hostOwner.id],
+    prepare: async (w) => {
+      const parent = await createMessage(w.room, "user", w.hostOwner.id, "a thread to pair");
+      await getOrCreateThread(parent.id, w.hostOwner.id, "user");
+    },
+    run: convertRoom,
+  },
+  // A fenced conversion's prepare phase (what a restored failed conversion's retry runs first).
+  conversionFencedPrepare: {
+    users: (w) => [w.hostOwner.id],
+    prepare: async (w) => { await fencedConversionAt(w, "prepare"); },
+    run: async (w) => { await runFencedPhase(w, "prepare"); },
+  },
+  // Its prepare_threads phase, a thread to pair.
+  conversionFencedPrepareThreads: {
+    users: (w) => [w.hostOwner.id],
+    prepare: async (w) => { await fencedConversionAt(w, "prepare_threads"); },
+    run: async (w) => { await runFencedPhase(w, "prepare_threads"); },
+  },
   // An emailed invite's row names its inviter.
   sendExternalInvites: { users: (w) => [w.hostOwner.id], run: inviteOutside },
   // The creator, the initial member and the invitee (T's owner).
@@ -425,22 +460,18 @@ const ENTRY_POINTS: Record<JointUsersFirstEntryPoint, Scenario> = {
   },
 };
 
-/** JOINT_USERS_FIRST_KNOWN_EXCEPTIONS (none left): each an expected failure of the guard until fixed. */
+/** JOINT_USERS_FIRST_KNOWN_EXCEPTIONS: each an expected failure of the guard until fixed. */
 const KNOWN_EXCEPTIONS: Record<JointUsersFirstKnownException, Scenario> = {};
 // Not users-first and not scenarios yet (open follow-ups; the static check
 // allowlists their writers with the reason): a joint invite's accept
 // (acceptJointChannelInvite[s]), deleteServer and the departure worker. Account deletion's own retirement reaches softDeleteServerInTransaction
 // and transitionMemberRoleInTransaction while it holds the users row itself.
 
-const sqlTable = (name: string) => `"?${name}"?[\\s(]`;
-const tables = Object.values(JOINT_WRITE_TABLES);
-/** Rows a joint membership or connection transaction writes (JOINT_WRITE_TABLES). */
-const JOINT_WRITE = new RegExp([
-  `^\\s*(?:insert\\s+into|update|delete\\s+from)\\s+(?:${tables.filter((table) => !("insertsOnly" in table)).map((table) => sqlTable(table.sqlName)).join("|")})`,
-  `^\\s*insert\\s+into\\s+(?:${tables.filter((table) => "insertsOnly" in table).map((table) => sqlTable(table.sqlName)).join("|")})`,
-].join("|"), "i");
+/** Rows a joint membership or connection transaction writes (JOINT_WRITE_TABLES), anywhere in a statement (a CTE's writes too). */
+const JOINT_WRITE_SQL = new Map(Object.values(JOINT_WRITE_TABLES).map((table) => [table.sqlName as string, { insertsOnly: "insertsOnly" in table }]));
+const JOINT_WRITE = { test: (text: string) => writesAnyOf(text, JOINT_WRITE_SQL) };
 /** A DM's creation (a person's own DM, made on first use under its server's DM lock): never a joint write. */
-const DM_CREATE = /^\s*insert\s+into\s+"?dm_channel_identities"?[\s(]/i;
+const DM_CREATE = { test: (text: string) => statementWrites(text).some((write) => write.kind === "insert" && write.table === "dm_channel_identities") };
 type Recorder = { transactions: Statement[][]; open: Map<pg.Client, Statement[]> };
 const recording = new AsyncLocalStorage<Recorder>();
 
@@ -470,8 +501,13 @@ function installRecorder(): () => void {
 
 const conversionKey = (channelId: string) => createHash("sha256").update(`${CHANNEL_CONVERSION_LOCK_NAMESPACE}:${channelId}`).digest().readInt32BE(0);
 
-/** Each scenario on a fresh world, its transactions recorded: what breaks the rule. */
-async function guardFailures(label: string, scenarios: Record<string, Scenario>): Promise<string[]> {
+/**
+ * Each scenario on a fresh world, its transactions recorded: what breaks the
+ * rule. A USERS_FIRST_PROGRESS_ONLY_TRANSACTIONS transaction of its entry
+ * point is not held to it (its proof is its own test below); `exempted`
+ * collects which were seen.
+ */
+async function guardFailures(label: string, scenarios: Record<string, Scenario>, exempted = new Set<UsersFirstProgressOnlyTransaction>()): Promise<string[]> {
   const db = getDb();
   const failures: string[] = [];
   {
@@ -487,6 +523,11 @@ async function guardFailures(label: string, scenarios: Record<string, Scenario>)
         && !tx.some((statement) => DM_CREATE.test(statement.text)));
       if (writers.length === 0) failures.push(`${name}: no transaction wrote joint rows (the scenario no longer exercises it)`);
       for (const tx of writers) {
+        const progressOnly = progressOnlyTransaction(name, tx);
+        if (progressOnly) {
+          exempted.add(progressOnly);
+          continue;
+        }
         const violation = usersFirstViolation(tx, scenario.users(w), fenceKeys);
         const wrote = tx.find(writes)!.text.replace(/\s+/g, " ").slice(0, 80);
         if (violation) failures.push(`${name} (transaction writing "${wrote}"): ${violation}`);
@@ -496,14 +537,14 @@ async function guardFailures(label: string, scenarios: Record<string, Scenario>)
   return failures;
 }
 
-async function withGuardDatabase(label: string, body: () => Promise<void>) {
+async function withGuardDatabase(label: string, body: (url: string) => Promise<void>) {
   await withJointRealPgDatabase(label, async (url) => {
     installRisingWaveReadReferences();
     const app = await openTestApp(url, 0);
     // Before any connection is checked out: the pool binds each one's query on its first checkout.
     const uninstall = installRecorder();
     try {
-      await body();
+      await body(url);
     } finally {
       uninstall();
       await app.close();
@@ -513,7 +554,212 @@ async function withGuardDatabase(label: string, body: () => Promise<void>) {
 
 test.skipIf(skipJointRealPg)("every joint membership / connection entry point takes its users rows as its first lock (ENTRY_POINTS)", async () => {
   await withGuardDatabase("joint_users_first_guard", async () => {
-    assert.deepEqual(await guardFailures("uf-guard", ENTRY_POINTS), []);
+    const exempted = new Set<UsersFirstProgressOnlyTransaction>();
+    assert.deepEqual(await guardFailures("uf-guard", ENTRY_POINTS, exempted), []);
+    // Each exemption still names a transaction its entry point runs (none rots).
+    assert.deepEqual([...exempted].sort(), Object.keys(USERS_FIRST_PROGRESS_ONLY_TRANSACTIONS).sort());
+  });
+}, 300_000);
+
+// The proof behind USERS_FIRST_PROGRESS_ONLY_TRANSACTIONS. Another session
+// holds every users row and every servers row FOR UPDATE, which conflicts
+// with every row lock Postgres can take on them, the FOR KEY SHARE of a
+// foreign-key check included (pg_locks shows row locks only while someone
+// waits, so a blocker is what makes any of them observable). Each exempted
+// transaction then runs under its own lock_timeout (the gate's 2 s, the
+// verify's 1 s): one that needed a users or servers row
+// would wait on the blocker and give up (busy), never complete. Each must
+// complete, and its recorded statements must be exactly its exemption.
+test.skipIf(skipJointRealPg)("the exempted progress-only transactions take no users or servers row lock (USERS_FIRST_PROGRESS_ONLY_TRANSACTIONS)", async () => {
+  await withGuardDatabase("joint_users_first_progress_only", async (url) => {
+    const db = getDb();
+    const w = await seedWorld(db, "uf-progress-only");
+    const blocker = createJointRealPgClient({ connectionString: url }, "uf-progress-only-blocker");
+    await blocker.connect();
+    let blocking = false;
+    const block = async () => {
+      await blocker.query("BEGIN");
+      const users = await blocker.query("SELECT id FROM users ORDER BY id FOR UPDATE");
+      const held = await blocker.query("SELECT id FROM servers ORDER BY id FOR UPDATE");
+      assert.ok(users.rowCount! > 0 && held.rowCount! > 0);
+      blocking = true;
+    };
+    const unblock = async () => {
+      if (!blocking) return;
+      blocking = false;
+      await blocker.query("ROLLBACK");
+    };
+    const exemptionsOf = (transactions: Statement[][], entryPoint: string) =>
+      transactions.filter((tx) => tx.some((statement) => /^\s*(?:insert|update|delete)\b/i.test(statement.text)))
+        .map((tx) => progressOnlyTransaction(entryPoint, tx) ?? `not exempt: ${tx.map((statement) => statement.text.replace(/\s+/g, " ").slice(0, 80)).join(" | ")}`);
+    try {
+      // Not exempt any more: the command's first online_prepare_threads batch
+      // takes the creator's users row first (lockConversionCreatorFirst), so
+      // under the blocker it gives up within its lock_timeout as busy (the
+      // retryable outcome), nothing changed; then it runs.
+      const started = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: w.room, createdByUserId: w.hostOwner.id });
+      assert.equal(started.phase, "online_prepare_threads");
+      await block();
+      assert.equal((await runOnlineMoveBatch(started.id)).kind, "busy", "the creator's users row, held: busy");
+      assert.equal((await getDb().select({ phase: channelConversionJobs.phase }).from(channelConversionJobs).where(eq(channelConversionJobs.id, started.id)))[0]!.phase, "online_prepare_threads");
+      await unblock();
+      assert.equal((await runOnlineMoveBatch(started.id)).kind, "prepared_all");
+
+      // B and C: the gated switch's gate and verify, the blocker held until the verify is done.
+      for (let pass = 0; pass < 20 && (await getDb().select({ phase: channelConversionJobs.phase }).from(channelConversionJobs).where(eq(channelConversionJobs.id, started.id)))[0]!.phase !== "online_moved"; pass += 1) {
+        await runOnlineMoveJob(started.id, { throttleMs: 0, stopBefore: "switch" });
+      }
+      const gated: Recorder = { transactions: [], open: new Map() };
+      let beforeSwitch: Statement[][] | null = null;
+      setOnlineDrainGateHooksForTest({
+        afterVerify: async () => {
+          beforeSwitch = [...gated.transactions];
+          await unblock();
+        },
+      });
+      await block();
+      let outcome: string;
+      try {
+        outcome = await recording.run(gated, () => finishOnlineMoveSwitch(started.id));
+      } finally {
+        setOnlineDrainGateHooksForTest(null);
+      }
+      assert.ok(beforeSwitch, `the gate and the verify did not complete under the blocker (${outcome})`);
+      assert.equal(outcome, "switched");
+      const seen = exemptionsOf(beforeSwitch!, "conversionOnlineSwitch");
+      assert.equal(seen[0], "onlineDrainGate");
+      assert.ok(seen.length >= 2 && seen.slice(1).every((name) => name === "onlineDrainVerify"), JSON.stringify(seen));
+    } finally {
+      await unblock();
+      await blocker.end();
+    }
+  });
+}, 300_000);
+
+// Thread pairing names the job's creator and the host server, and nobody
+// else (lockConversionCreatorFirst): the source's thread and task
+// conversation are another member's (A). A second session holds FOR UPDATE
+// every users row but the creator's and every servers row but the host's.
+//  A. With the joint storage namespace's row held too, the online pairing
+//     batch may wait on that row and on nothing else, then answers busy
+//     within its lock_timeout (nothing changed). The canonical copies'
+//     server_id FK check takes it FOR KEY SHARE, which conflicts only with
+//     FOR UPDATE or a delete of that row, and no product path does either
+//     (account deletion skips kind joint_storage; the namespace is never
+//     handed over or deleted), so it is not locked explicitly. This
+//     assertion is where it shows if that ever changes.
+//  B. With the storage namespace's row left free, the batch pairs them
+//     (prepared_all) under its lock_timeout and the fenced prepare_threads
+//     phase (a retry's) runs through, with no session waiting.
+// What a session waited on is resolved to its row (pg_blocking_pids, the
+// waiter's tuple lock), never retried.
+test.skipIf(skipJointRealPg)("thread pairing locks no other person's users row and no other server's row (another member's thread and task conversation)", async () => {
+  await withGuardDatabase("joint_users_first_pairing_other_member", async (url) => {
+    const db = getDb();
+    const blocker = createJointRealPgClient({ connectionString: url }, "uf-pairing-blocker");
+    const observer = createJointRealPgClient({ connectionString: url }, "uf-pairing-observer");
+    await blocker.connect();
+    await observer.connect();
+    let blocking = false;
+    const block = async (creatorId: string, hostId: string, storage: "held" | "free") => {
+      await blocker.query("BEGIN");
+      const users = await blocker.query("SELECT id FROM users WHERE id <> $1::uuid ORDER BY id FOR UPDATE", [creatorId]);
+      const held = await blocker.query(`SELECT id FROM servers WHERE id <> $1::uuid ${storage === "free" ? "AND kind <> 'joint_storage'" : ""} ORDER BY id FOR UPDATE`, [hostId]);
+      assert.ok(users.rowCount! > 0 && held.rowCount! > 0);
+      blocking = true;
+    };
+    const unblock = async () => {
+      if (!blocking) return;
+      blocking = false;
+      await blocker.query("ROLLBACK");
+    };
+    // While `work` runs: any session waiting on the blocker, and on what row.
+    const watched = async <T>(work: Promise<T>): Promise<{ result: T | "timeout"; waits: string[] }> => {
+      const waits = new Set<string>();
+      let done = false;
+      const result = work.then((value) => value).finally(() => { done = true; });
+      const deadline = Date.now() + 10_000;
+      while (!done && Date.now() < deadline) {
+        // One pg_locks snapshot, this test's database only (CI runs other real-PG files on the same
+        // cluster at once, and their waits, such as the shared migration lock, are not ours). A
+        // row-lock wait shows as an ungranted lock (the holder's transactionid, or the tuple itself for
+        // a later waiter) beside the waiter's tuple lock (the row).
+        const rows = (await observer.query(`
+          WITH l AS MATERIALIZED (SELECT * FROM pg_locks),
+               ours AS (SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())
+          SELECT w.pid, t.relation::regclass::text AS relation, t.page, t.tuple
+            FROM l w
+            JOIN ours o ON o.pid = w.pid
+            LEFT JOIN LATERAL (
+              SELECT x.relation, x.page, x.tuple FROM l x
+               WHERE x.pid = w.pid AND x.locktype = 'tuple' AND (x.granted OR x.relation = w.relation)
+               ORDER BY x.granted DESC LIMIT 1
+            ) t ON true
+           WHERE NOT w.granted`)).rows as Array<{ pid: number; relation: string | null; page: number | null; tuple: number | null }>;
+        for (const row of rows) {
+          if (row.relation === null) { waits.add("a wait with no tuple lock shown"); continue; }
+          const [named] = (await observer.query(`SELECT id::text AS id, to_jsonb(r) ->> 'kind' AS kind, to_jsonb(r) ->> 'slug' AS slug FROM ${row.relation} r WHERE ctid = $1::tid`, [`(${row.page},${row.tuple})`])).rows as Array<{ id: string; kind: string | null; slug: string | null }>;
+          waits.add(`${row.relation} ${named?.id ?? "?"}${named?.kind ? ` (${named.kind} ${named.slug})` : ""}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      if (!done) return { result: "timeout", waits: [...waits] };
+      return { result: await result, waits: [...waits] };
+    };
+    const seedRoom = async (w: World, label: string) => {
+      const room = await createChannel(w.h.id, `pair-${label}-${randomUUID().slice(0, 8)}`, undefined, "private", { type: "user", id: w.hostOwner.id });
+      await addHuman(room.id, w.a.id);
+      const parent = await createMessage(room.id, "user", w.a.id, "A's thread");
+      await getOrCreateThread(parent.id, w.a.id, "user");
+      const [task] = await db.insert(tasks).values({ channelId: room.id, taskNumber: 1, title: "A's task", createdByType: "user", createdById: w.a.id }).returning();
+      await createTaskConversationsInTransaction(db, {
+        tasks: [{ id: task!.id, channelId: room.id }],
+        storageChannel: { id: room.id, serverId: w.h.id, type: "private" },
+        initiatingServerId: w.h.id,
+        createdByUserId: w.a.id,
+      });
+      return room.id;
+    };
+    try {
+      const w = await seedWorld(db, "uf-pairing-other");
+
+      const [storage] = await db.select({ id: servers.id, slug: servers.slug }).from(servers).where(eq(servers.kind, "joint_storage"));
+      assert.ok(storage, "the joint storage namespace exists");
+
+      // A: the storage namespace's row held too: the only row the batch waits on, then busy.
+      const online = await seedRoom(w, "online");
+      const started = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: online, createdByUserId: w.hostOwner.id });
+      assert.equal(started.phase, "online_prepare_threads");
+      await block(w.hostOwner.id, w.h.id, "held");
+      const held = await watched(runOnlineMoveBatch(started.id));
+      await unblock();
+      assert.deepEqual(held.waits, [`servers ${storage.id} (joint_storage ${storage.slug})`], "the storage namespace's row and nothing else");
+      assert.equal(held.result === "timeout" ? "timeout" : held.result.kind, "busy");
+      assert.equal((await db.select({ phase: channelConversionJobs.phase }).from(channelConversionJobs).where(eq(channelConversionJobs.id, started.id)))[0]!.phase, "online_prepare_threads", "nothing changed");
+
+      // B: the storage namespace's row free: the batch pairs them, no wait.
+      await block(w.hostOwner.id, w.h.id, "free");
+      const batch = await watched(runOnlineMoveBatch(started.id));
+      await unblock();
+      assert.deepEqual(batch.waits, [], "waited on another person's or server's row");
+      assert.equal(batch.result === "timeout" ? "timeout" : batch.result.kind, "prepared_all");
+
+      // The fenced prepare_threads phase (a retry's).
+      const fenced = await seedRoom(w, "fenced");
+      const job = await startChannelToJointConversion({ serverId: w.h.id, sourceChannelId: fenced, createdByUserId: w.hostOwner.id, mode: "fenced" });
+      for (let current = job; current.phase !== "prepare_threads"; current = await runChannelConversionJob(job.id, { maxPhases: 1 })) {
+        assert.ok(current.status !== "failed" && current.phase !== "done", `${current.status} ${current.phase} ${current.error ?? ""}`);
+      }
+      await block(w.hostOwner.id, w.h.id, "free");
+      const phase = await watched(runChannelConversionJob(job.id, { maxPhases: 1 }));
+      await unblock();
+      assert.deepEqual(phase.waits, [], "waited on another person's or server's row");
+      assert.equal(phase.result === "timeout" ? "timeout" : phase.result.phase, "move_thread_messages");
+    } finally {
+      await unblock();
+      await blocker.end();
+      await observer.end();
+    }
   });
 }, 300_000);
 

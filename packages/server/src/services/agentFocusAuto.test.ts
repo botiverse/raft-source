@@ -518,7 +518,7 @@ dbTest("the assignment line that hands an agent a task focuses the task's conver
   await taskService.assignTask(task.id, { type: "agent", id: agent.id }, "user", owner.id, { serverId: server.id });
   const notice = await buildTaskAssignmentNotice({ actor, assignee: { type: "agent", id: agent.id }, taskNumber: task.taskNumber, title: task.title });
   await postTaskConversationNotice(io, orchestrator, {
-    taskId: task.id, localChannel, actor, content: notice.content, attention: notice.attention, follower: notice.follower, actionMetadata: notice.actionMetadata,
+    taskId: task.id, localChannel, actor, content: notice, attention: notice.attention, follower: notice.follower, actionMetadata: notice.actionMetadata,
   });
   const conversationId = (await getTaskConversation(task.id))?.canonicalChannelId;
   assert.ok(conversationId);
@@ -628,7 +628,7 @@ dbTest("in a joint channel the assignee's own server's copy of the task conversa
   const notice = await buildTaskAssignmentNotice({ actor, assignee: { type: "agent", id: peerAgent.id }, taskNumber: task.taskNumber, title: task.title });
   await postTaskConversationNotice(io, orchestrator, {
     taskId: task.id, localChannel: { id: made.channel.id, serverId: host.id, deletedAt: null }, actor,
-    content: notice.content, attention: notice.attention, follower: notice.follower, actionMetadata: notice.actionMetadata,
+    content: notice, attention: notice.attention, follower: notice.follower, actionMetadata: notice.actionMetadata,
   });
   const conversation = await getTaskConversation(task.id);
   const peerLocal = conversation?.localByServer.get(peer.id)?.localChannelId;

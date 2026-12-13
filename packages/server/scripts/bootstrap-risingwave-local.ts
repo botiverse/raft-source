@@ -313,7 +313,14 @@ async function main(): Promise<void> {
         `bootstrap composition did not create CDC relations: ${[...pendingCdcRelations].join(", ")}`,
       );
     }
-    const artifactCdcCounts = await waitForExactSourceCounts(postgres, risingwave, RISINGWAVE_ARTIFACT_CDC_TABLES);
+    // read_model_heartbeats is a rolling table (about one insert a second from a
+    // running server, rows pruned after 1 h): exact count parity is meaningless
+    // there and could chase a moving target. assertRequiredRelations covers it.
+    const artifactCdcCounts = await waitForExactSourceCounts(
+      postgres,
+      risingwave,
+      RISINGWAVE_ARTIFACT_CDC_TABLES.filter((table) => table.upstream !== "read_model_heartbeats"),
+    );
     await assertRequiredRelations(risingwave);
 
     console.log(JSON.stringify({

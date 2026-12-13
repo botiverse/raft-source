@@ -63,7 +63,9 @@ beforeEach(async () => {
       return "REDIRECT";
     },
     complete: async (_endpoint, provider, code) => {
-      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer", workspace_name: "Acme" } as never);
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer" });
+      // The real gateway reads it from a copy of the raw token answer (the SDK strips it from the tokens).
+      return { workspaceName: "Acme" };
     },
     listTools: async () => catalog,
   });
@@ -176,8 +178,13 @@ test("signedInBy.departed is read from membership: still a member, left, rejoine
   const work = await signIn(f, f.admin.id);
   const key = await addKey(f, f.otherAdmin.id);
   await getDb().update(managedMcpCredentials).set({ signedInByUserId: null }).where(eq(managedMcpCredentials.id, (await defaultOf(f.headerAppId)).id));
-  const signedInBy = async (appId: string, id: string) =>
-    (await listManagedMcpConnections(f.server.id, appId)).find((connection) => connection.id === id)!.signedInBy;
+  // `signedInAt` has its own test below.
+  const signedInBy = async (appId: string, id: string) => {
+    const view = (await listManagedMcpConnections(f.server.id, appId)).find((connection) => connection.id === id)!.signedInBy;
+    if (!view) return view;
+    const { signedInAt: _signedInAt, ...rest } = view;
+    return rest;
+  };
 
   assert.deepEqual(await signedInBy(f.oauthAppId, work), { userId: f.admin.id, departed: false, displayName: "Ada" });
   assert.equal(await signedInBy(f.headerAppId, (await defaultOf(f.headerAppId)).id), null);
@@ -447,6 +454,8 @@ test("RFC 087 §7.3 leave in-tx fence: bumps credentialVersion (blocking stale r
     serverId: f.server.id, agentId: agent.id, mcpServerId: f.oauthAppId, connectionId: personalId, grantedByUserId: f.member.id,
   });
 
+  // The account's own tool list (#wg-apps-ux:#61, Tenny 2d723785): cleared in the same commit.
+  await db.update(managedMcpCredentials).set({ toolCatalog: [{ name: "search", inputSchema: { type: "object" } }] }).where(eq(managedMcpCredentials.id, personalId));
   const beforeConn = await row(personalId);
   const revBefore = (await db.select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agent.id)))[0]!.rev;
 
@@ -462,6 +471,7 @@ test("RFC 087 §7.3 leave in-tx fence: bumps credentialVersion (blocking stale r
   const afterConn = await row(personalId);
   assert.equal(afterConn.authStatus, "needs_auth");
   assert.equal(afterConn.credentialVersion, beforeConn.credentialVersion + 1, "credentialVersion bumped in-tx");
+  assert.equal(afterConn.toolCatalog, null, "the departed owner's account keeps no tool list");
 
   // A stale in-flight tool-call write-back carrying the pre-removal credentialVersion cannot flip the row back to ready.
   const [appRow] = await db.select().from(managedMcpServers).where(eq(managedMcpServers.id, f.oauthAppId));
@@ -471,4 +481,32 @@ test("RFC 087 §7.3 leave in-tx fence: bumps credentialVersion (blocking stale r
   });
   assert.equal(wrote, false, "stale write-back rejected by bumped credentialVersion");
   assert.equal((await row(personalId)).authStatus, "needs_auth");
+});
+
+test("#wg-apps-ux:#49 item 2: an expired shared sign-in keeps who signed in and when, for those who see the row", async () => {
+  const f = await seedServer();
+  const work = await signIn(f, f.admin.id);
+  const [event] = await getDb().select().from(integrationAuditEvents)
+    .where(and(eq(integrationAuditEvents.eventType, "mcp_connection.signed_in"), eq(integrationAuditEvents.targetId, work)));
+  assert.ok(event, "the sign-in is audited");
+  // The token stops working: the Connection expires; nothing about who signed in is cleared.
+  await getDb().update(managedMcpCredentials).set({ authStatus: "expired", lastError: "Sign in again" }).where(eq(managedMcpCredentials.id, work));
+  const viewOf = async (viewerId: string) => (await getMcpAppView(f.server.id, f.oauthAppId, viewerId)).connections.find((connection) => connection.id === work);
+  const managerSees = await viewOf(f.owner.id);
+  assert.equal(managerSees?.status, "expired");
+  assert.deepEqual(managerSees?.signedInBy, { userId: f.admin.id, departed: false, displayName: "Ada", signedInAt: event.createdAt.toISOString() });
+  assert.equal(await viewOf(f.member.id), undefined, "a member doesn't see the shared row at all");
+
+  // A newer sign-in by someone else names them and their time; an older event of the first person doesn't count.
+  await getDb().update(managedMcpCredentials).set({ authStatus: "ready" }).where(eq(managedMcpCredentials.id, work));
+  await signIn(f, f.otherAdmin.id, work);
+  const again = (await viewOf(f.owner.id))?.signedInBy;
+  assert.equal(again?.userId, f.otherAdmin.id);
+  assert.ok(again?.signedInAt && again.signedInAt >= event.createdAt.toISOString());
+
+  // A sign-in older than its audit record: who, but not when.
+  await getDb().delete(integrationAuditEvents).where(and(eq(integrationAuditEvents.eventType, "mcp_connection.signed_in"), eq(integrationAuditEvents.targetId, work)));
+  assert.deepEqual((await viewOf(f.owner.id))?.signedInBy, { userId: f.otherAdmin.id, departed: false, displayName: "Bea", signedInAt: null });
+  // A personal Connection's owner never carries a time.
+  assert.equal("signedInAt" in ((await viewOf(f.owner.id))?.owner ?? {}), false);
 });

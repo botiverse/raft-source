@@ -859,12 +859,18 @@ test("a person's comment: stored as the contract returns it, at the item's next 
   const agentBody = await agentView.json() as { comments: Array<{ id: string; body: string; author: unknown; anchor: unknown }> };
   assert.deepEqual(agentBody.comments.map((c) => [c.id, c.body, c.author, c.anchor]), [[row!.id, row!.body, { type: "user", name: world.reader.name }, anchor]]);
 
-  // A reply on the whole Artifact takes its parent's file and place; the parent's author hears of it only by following.
+  // A reply on the whole Artifact takes its parent's file and place; A hears as author and B now hears as a follower from the earlier @mention.
   const reply = await post(app, world, world.who.owner, commentInput([text("on it")], { replyTo: row!.id }));
   assert.equal(reply.status, 201, JSON.stringify(reply.body));
   assert.deepEqual(reply.body.comment.target, { scope: "file", path: "notes.txt", anchor });
   assert.equal(reply.body.comment.replyTo, row!.id);
-  assert.deepEqual(reply.body.notified, [{ actor: agentActor(world.agentA), reason: "author" }]);
+  assert.deepEqual(
+    (reply.body.notified as Array<{ actor: { id: string }; reason: string }>).sort((x, y) => x.actor.id.localeCompare(y.actor.id)),
+    [
+      { actor: agentActor(world.agentA), reason: "author" },
+      { actor: agentActor(world.agentB), reason: "subscribed" },
+    ].sort((x, y) => x.actor.id.localeCompare(y.actor.id)),
+  );
 });
 
 test("a mention in a block quote, in code or in a link is its words, as in a message: drawn only where it counts, and a mention part that only stands there names nobody", async ({ app, seed }) => {
@@ -886,16 +892,19 @@ test("a mention in a block quote, in code or in a link is its words, as in a mes
   const listed = await call(app, "GET", artifactWebPaths.comments(id(page)), world.who.reader);
   assert.deepEqual(listed.body.comments.map((entry: { body: unknown }) => entry.body), [said.body.comment.body]);
 
-  // Only quoted: the words stay, nobody is mentioned, stored or told as mentioned.
+  // Only quoted: the words stay, nobody is mentioned, stored or told as mentioned (C, not following, gets no notice and is not auto-followed).
   world.delivered.length = 0;
-  const quoted = await post(app, world, world.who.reader, commentInput([text("> "), b, text(" said so\n\nagreed")]));
+  const c = mention(world.agentC, "agent");
+  const handleC = `@${world.agentC.name}`;
+  const quoted = await post(app, world, world.who.reader, commentInput([text("> "), c, text(" said so\n\nagreed")]));
   assert.equal(quoted.status, 201, JSON.stringify(quoted.body));
-  assert.deepEqual(quoted.body.comment.body, [text(`> ${handle} said so\n\nagreed`)]);
+  assert.deepEqual(quoted.body.comment.body, [text(`> ${handleC} said so\n\nagreed`)]);
   const [quotedRow] = await getDb().select().from(artifactComments).where(eq(artifactComments.id, quoted.body.comment.id));
-  assert.equal(quotedRow!.body, `> ${handle} said so\n\nagreed`);
+  assert.equal(quotedRow!.body, `> ${handleC} said so\n\nagreed`);
   assert.deepEqual(quotedRow!.mentions, []);
   assert.deepEqual(quoted.body.notified.filter((entry: { reason: string }) => entry.reason === "mentioned"), []);
-  assert.deepEqual(noticesTo(world, world.agentB.id), []);
+  assert.deepEqual(noticesTo(world, world.agentC.id), []);
+  assert.equal(await subscriptionOf(page.id, { type: "agent", id: world.agentC.id }), null);
 
   // Someone who can't see the Artifact, only quoted: not a mention, so nothing to refuse.
   const hidden = await post(app, world, world.who.reader, commentInput([text("> "), mention(world.agentOut, "agent"), text(" wrote this\n\nnoted")]));

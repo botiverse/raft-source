@@ -37,26 +37,58 @@ export interface WarmRecycleConfig {
   minWindowTokens: number;
   quietMs: number;
   ceilingTokens: number;
+  /**
+   * Per-agent opt-in (`RAFT_WAKE_RECYCLE_WARM_INCLUDE_EXCLUDED=1` in agent
+   * `envVars` only — never inherited from daemon process env) to include a
+   * runtime in `WARM_RECYCLE_EXCLUDED_RUNTIMES` (currently `antigravity`).
+   * The agent's owner accepts that a warm stop may terminate an active
+   * background sub-agent whose lifecycle OAR cannot observe yet.
+   */
+  includeExcludedRuntime?: boolean;
+}
+
+function parseWarmOptIn(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "1" || normalized === "true" || normalized === "on";
 }
 
 /**
  * The knobs for one agent: the Server's flag, then per-agent env over the
  * daemon's env. The local `RAFT_WAKE_RECYCLE=0` turns it off even with the
  * flag on (the stop would be answered by a resume); nothing local turns it on.
+ *
+ * `RAFT_WAKE_RECYCLE_WARM_INCLUDE_EXCLUDED=1` is strictly per-agent (`config.envVars`
+ * only, never daemon process env) so opting one excluded-runtime agent in never
+ * lifts `WARM_RECYCLE_EXCLUDED_RUNTIMES` globally across the Computer.
+ *
+ * When `RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS` is set below the default
+ * `minContextTokens` (without an explicit `RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS`),
+ * `minContextTokens` clamps down to the configured ceiling so a bare ceiling
+ * cap (e.g. 150k for Gemini's 200k tier) takes effect immediately past the cap.
  */
 export function resolveWarmRecycleConfig(
   config: { envVars?: AgentConfig["envVars"]; wakeRecycleWarm?: AgentConfig["wakeRecycleWarm"] },
   processEnv: NodeJS.ProcessEnv = process.env,
 ): WarmRecycleConfig {
   const pick = (key: string): string | undefined => config.envVars?.[key] ?? processEnv[key];
-  const minContextTokens = parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS")) ?? DEFAULT_WARM_RECYCLE_MIN_CONTEXT_TOKENS;
+  const configuredMinContext = parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS"));
+  const configuredCeiling = parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS"));
+  const rawCeiling = configuredCeiling ?? DEFAULT_WARM_RECYCLE_CEILING_TOKENS;
+  const minContextTokens = configuredMinContext !== undefined
+    ? configuredMinContext
+    : configuredCeiling !== undefined
+      ? Math.min(DEFAULT_WARM_RECYCLE_MIN_CONTEXT_TOKENS, rawCeiling)
+      : DEFAULT_WARM_RECYCLE_MIN_CONTEXT_TOKENS;
+  const includeExcludedRuntime = parseWarmOptIn(config.envVars?.RAFT_WAKE_RECYCLE_WARM_INCLUDE_EXCLUDED);
   return {
     enabled: config.wakeRecycleWarm === true && resolveWakeRecycleConfig(config.envVars, processEnv).enabled,
     minContextTokens,
     minWindowTokens: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_MIN_WINDOW_TOKENS")) ?? DEFAULT_WARM_RECYCLE_MIN_WINDOW_TOKENS,
     quietMs: parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_QUIET_MS")) ?? DEFAULT_WARM_RECYCLE_QUIET_MS,
-    // A ceiling below the threshold would stop every marked session at once: never below it.
-    ceilingTokens: Math.max(minContextTokens, parsePositiveInteger(pick("RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS")) ?? DEFAULT_WARM_RECYCLE_CEILING_TOKENS),
+    // A ceiling below an explicit threshold would stop every marked session at once: never below minContextTokens.
+    ceilingTokens: Math.max(minContextTokens, rawCeiling),
+    ...(includeExcludedRuntime ? { includeExcludedRuntime: true } : {}),
   };
 }
 
@@ -84,8 +116,9 @@ export function warmRecycleCoversRuntime(
   host: WarmRecycleHost,
   runtime: string,
   contextUsage?: ContextUsageCapability | null,
+  options?: { includeExcludedRuntime?: boolean },
 ): boolean {
-  if (WARM_RECYCLE_EXCLUDED_RUNTIMES.has(runtime)) return false;
+  if (WARM_RECYCLE_EXCLUDED_RUNTIMES.has(runtime) && options?.includeExcludedRuntime !== true) return false;
   return host === "legacy" ? runtimeSessionTranscriptReadable(runtime) : summarySuppliesResumeFacts(runtime, contextUsage);
 }
 

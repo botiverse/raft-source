@@ -8,12 +8,13 @@
  */
 import assert from "node:assert/strict";
 import { dbTest as test } from "../test/integration/dbTest";
-import type { Database } from "../db/index";
+import { getDb, type Database } from "../db/index";
 import { eq } from "drizzle-orm";
 import { agents, channels, messages, serverMembers, servers, users } from "../db/schema";
 import {
   findOrCreateAgentDM,
   findOrCreateDM,
+  getChannel,
   resolveAgentFacingChannelRef,
   resolveAgentFacingDmRefs,
   resolveChannelByName,
@@ -151,6 +152,43 @@ test("agent-facing DM targets carry the kind only for names a human and an agent
   assert.equal(batched.get(agentDm.id), "dm:@Twin~agent");
   assert.equal(batched.get(humanDm.id), "dm:@Twin~human");
   assert.equal(batched.get(soloDm.id), "dm:@Solo");
+});
+
+type PgliteLike = { query: (...args: unknown[]) => Promise<unknown> };
+
+async function countQueries<T>(fn: () => Promise<T>): Promise<{ result: T; count: number }> {
+  const client = (getDb() as unknown as { $client: PgliteLike }).$client;
+  const originalQuery = client.query.bind(client);
+  let count = 0;
+  client.query = ((...args: unknown[]) => {
+    count += 1;
+    return originalQuery(...args);
+  }) as PgliteLike["query"];
+  try {
+    return { result: await fn(), count };
+  } finally {
+    client.query = originalQuery;
+  }
+}
+
+test("an already-read channel row and access decision give the same target with fewer statements", async ({ db }) => {
+  const { server, grace, bystander, humanDm, agentDm, soloDm } = await seedTwins(db);
+  for (const dm of [humanDm, agentDm, soloDm]) {
+    const channel = await getChannel(dm.id);
+    const plain = await countQueries(() => resolveAgentFacingChannelRef(server.id, grace.id, dm.id));
+    const rowOnly = await countQueries(() => resolveAgentFacingChannelRef(server.id, grace.id, dm.id, { channelId: dm.id, channel }));
+    const withAccess = await countQueries(() => resolveAgentFacingChannelRef(server.id, grace.id, dm.id, { channelId: dm.id, channel, agentHasAccess: true }));
+    assert.equal(rowOnly.result, plain.result);
+    assert.equal(withAccess.result, plain.result);
+    assert.ok(rowOnly.count < plain.count, `${rowOnly.count} < ${plain.count}`);
+    assert.ok(withAccess.count < rowOnly.count, `${withAccess.count} < ${rowOnly.count}`);
+  }
+  // A row and access decision for another channel are not trusted: re-read and
+  // re-checked, so an agent without access to agentDm is still refused.
+  const other = await getChannel(humanDm.id);
+  assert.equal(await resolveAgentFacingChannelRef(server.id, bystander.id, agentDm.id, { channelId: other!.id, channel: other, agentHasAccess: true }), null);
+  // A refused agent stays refused when only the row is passed.
+  assert.equal(await resolveAgentFacingChannelRef(server.id, bystander.id, agentDm.id, { channelId: agentDm.id, channel: await getChannel(agentDm.id) }), null);
 });
 
 test("every rendered target resolves back to the same DM (round trip)", async ({ db }) => {

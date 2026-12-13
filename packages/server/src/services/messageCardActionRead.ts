@@ -71,6 +71,7 @@ export async function readMessageCardActions(input: {
   const [registration] = app
     ? await getDb().select({
       revision: oauthAppLinkPreviews.revision, cardEncryptionKey: oauthAppLinkPreviews.cardEncryptionKey, cardEncryptionKid: oauthAppLinkPreviews.cardEncryptionKid,
+      provedClientKey: oauthAppLinkPreviews.provedClientKey,
     }).from(oauthAppLinkPreviews).where(eq(oauthAppLinkPreviews.clientId, app.clientId)).limit(1)
     : [];
   if (!app || !registration) return { message_card: answer, prompts: [] };
@@ -115,7 +116,9 @@ export async function readMessageCardActions(input: {
     answer.app = {
       ...appView, ...(basis !== null && basis !== "official" ? { reviewed: false as const } : {}),
       // RFC 086 §5.2: from Raft's registration of the App, never from the card; only beside a handle for a SecretInput button.
-      ...(sealsTo ? { encryption_key: sealsTo, client_key: app.clientKey } : {}),
+      // client_key is the execute JWT's audience key (linkCardLiveState: the key the App proved in its domain file, else its
+      // current key), so a renamed App that still proves its old key gets a header `aud` that matches its execute JWT.
+      ...(sealsTo ? { encryption_key: sealsTo, client_key: registration.provedClientKey ?? app.clientKey } : {}),
     };
   }
   if (consent) {

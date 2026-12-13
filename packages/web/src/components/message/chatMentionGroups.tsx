@@ -1,7 +1,7 @@
 import type { IntlShape } from "react-intl";
 import { ArrowLeftRight, UserX } from "lucide-react";
 
-import { COMPOSER_SUGGESTION_MAX_RESULTS } from "../../utils/composerSuggestionSearch";
+import { COMPOSER_SUGGESTION_MAX_RESULTS } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import type { MentionSuggestionGroup } from "../mention/useMentionPicker";
 import type { MentionCandidateGroups } from "./mentionCandidates";
 

@@ -141,7 +141,7 @@ test("the scenarios reach every state", () => {
   assert.deepEqual([...seenKinds].sort(), [...all].sort());
 });
 
-test("not installed: Install on the embedded page, Add on the standalone one; attachments left (Windows): Finish moving; no installer: Install on another computer and Open logs", () => {
+test("not installed: Install on the embedded page, Add on the standalone one; attachments left (Windows): Finish updating; no installer: Install on another computer and Open logs", () => {
   const can = { updateComputer: true, retryMigration: true, runDiagnostics: true, openLogs: true, retryRead: true };
   const ids = (host: DesktopComputerHostState, variant: "embedded" | "standalone", canAdd: boolean) =>
     thisDeviceActions(deriveThisDeviceState(input({ host })), { hostState: host, management: "host", running: false, canAdd, can }, variant, host.installSupported, host.capabilities)

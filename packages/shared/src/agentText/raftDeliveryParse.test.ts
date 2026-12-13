@@ -303,7 +303,7 @@ test("a memory block holding a header-shaped line yields no message", () => {
 });
 
 test("no block of Raft's is a source of messages: wake panel sections, the interrupted-turn note, a standing prompt update", () => {
-  for (const name of ["recent-messages", "objects-in-play", "last-notes", "turn-note", "open-todos", "interrupted-turn", "raft-standing-prompt-update"]) {
+  for (const name of ["recent-messages", "objects-in-play", "last-notes", "turn-note", "open-todos", "active-state", "interrupted-turn", "raft-standing-prompt-update"]) {
     const text = [`<${name}>`, HEADER_SHAPED, "  │ more", `</${name}>`, "", HEADER].join("\n");
     const delivery = parseRaftDelivery(text)!;
     assert.deepEqual(kinds(delivery.segments), ["text", "message"], name);

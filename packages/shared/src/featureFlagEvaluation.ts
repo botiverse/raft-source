@@ -38,7 +38,12 @@ export {
   DEPLOYMENT_ANSWERED_FEATURE_FLAG_KEYS,
   isDeploymentAnsweredFeatureFlagKey,
 } from "./featureFlags";
-import { clientRuleConstraintsSatisfied, type FeatureFlagClientFacts } from "./featureFlagClientRules";
+import {
+  clientGateSatisfied,
+  clientRuleConstraintsSatisfied,
+  type FeatureFlagClientFacts,
+  type FeatureFlagClientGate,
+} from "./featureFlagClientRules";
 import {
   describeEffectiveDefault,
   type EffectiveDefault,
@@ -65,6 +70,7 @@ export type FeatureFlagEvaluationReason =
   | "missing_flag"
   | "kill_switch"
   | "flag_disabled"
+  | "client_gate"
   | "missing_user_unit"
   | "missing_server_unit"
   | "user_rule"
@@ -96,6 +102,8 @@ export type FeatureFlagRowInput = {
   defaultVariant?: string | null;
   salt: string;
   preAuthEvaluable?: boolean;
+  /** Flag-level client gate (see FeatureFlagClientGate); null or absent means no gate. */
+  clientGate?: FeatureFlagClientGate | null;
 };
 
 export type FeatureFlagRuleRowInput = {
@@ -196,6 +204,7 @@ export type PreAuthFeatureFlagRowEvaluation = {
     | "not_pre_auth_evaluable"
     | "kill_switch"
     | "flag_disabled"
+    | "client_gate"
     | "platform_rule"
     | "default";
   fallback?: EffectiveDefault;
@@ -454,6 +463,10 @@ export function evaluateFeatureFlagRow(params: {
   if (flag.enabled !== true) {
     return { key, decision: "disabled", enabled: false, reason: "flag_disabled", matchedRule: null };
   }
+  // The client gate comes before every rule stage and the default: a client that fails it is off.
+  if (flag.clientGate != null && !clientGateSatisfied(flag.clientGate, input.client)) {
+    return { key, decision: "disabled", enabled: false, reason: "client_gate", matchedRule: null };
+  }
 
   const userRule = matchExplicitValueRule(key, rules, "user", input.userId);
   if (userRule) return userRule;
@@ -559,7 +572,7 @@ export function evaluateFeatureFlagRow(params: {
 
 export function evaluatePreAuthFeatureFlagRow(params: {
   key: string;
-  flag: Pick<FeatureFlagRowInput, "key" | "enabled" | "killSwitch" | "defaultEnabled" | "preAuthEvaluable"> | null;
+  flag: Pick<FeatureFlagRowInput, "key" | "enabled" | "killSwitch" | "defaultEnabled" | "preAuthEvaluable" | "clientGate"> | null;
   platformRules: readonly FeatureFlagRuleRowInput[];
   platform: FeatureFlagPlatform | null | undefined;
   defaultPolicy: FeatureFlagDefaultPolicy;
@@ -576,6 +589,10 @@ export function evaluatePreAuthFeatureFlagRow(params: {
   }
   if (flag.enabled !== true) {
     return { key, decision: "disabled", enabled: false, reason: "flag_disabled", matchedRule: null };
+  }
+  // Pre-auth reads carry no client facts, so a gated flag is always off here.
+  if (flag.clientGate != null) {
+    return { key, decision: "disabled", enabled: false, reason: "client_gate", matchedRule: null };
   }
   if (platform) {
     const matched = matchExplicitValueRule(key, platformRules, "platform", platform);

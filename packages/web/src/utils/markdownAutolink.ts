@@ -171,9 +171,7 @@ function withSourcePositions<T extends PositionedPiece>(nodes: T[], original: Pa
   let cursor = 0;
   for (const node of nodes) {
     const length = (node.type === "text" ? node.value : node.children?.[0]?.value)?.length ?? 0;
-    if (node.type === "text") {
-      node.position = { start: pointAt(source, offsets[cursor]), end: pointAt(source, offsets[cursor + length]) };
-    }
+    node.position = { start: pointAt(source, offsets[cursor]), end: pointAt(source, offsets[cursor + length]) };
     cursor += length;
   }
   return nodes;

@@ -256,6 +256,61 @@ test("setup: existing attachment skips sign-in/attach and starts target server",
   });
 });
 
+test("setup --pair on an attached Computer reports already attached with its own key, then only starts (#171)", async () => {
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttach(home);
+    const calls: string[] = [];
+    const reports: unknown[][] = [];
+    const cap = captureOut();
+    try {
+      await runSetup(
+        { serverSlug: "/alpha", yes: true, pairingId: "pair_from_the_window" },
+        {
+          isTty: false,
+          runLogin: async () => { calls.push("login"); },
+          runAttach: async () => { calls.push("attach"); },
+          runStart: async (opts) => { calls.push(`start:${opts?.serverId}`); },
+          readComputerSelf: async () => ({ status: "route_unavailable" }),
+          reportPairingAlreadyAttached: async (...args) => { reports.push(args); return true; },
+        },
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.deepEqual(reports, [["https://api.example.test", `sk_computer_${SERVER_A}`, "pair_from_the_window"]], "this machine's key, the window's id");
+    assert.deepEqual(calls, [`start:${SERVER_A}`], "no approval, no attach");
+    assert.match(cap.text(), /already attached/);
+    assert.match(cap.text(), /Add Computer: told the window on \/alpha that this Computer is already connected/);
+  });
+});
+
+test("setup --pair on an attached Computer: a report the server didn't record prints nothing more and still only starts (#171)", async () => {
+  await withHome(async (home) => {
+    await writeSession(home);
+    await writeAttach(home);
+    const calls: string[] = [];
+    const cap = captureOut();
+    try {
+      await runSetup(
+        { serverSlug: "/alpha", yes: true, pairingId: "pair_from_the_window" },
+        {
+          isTty: false,
+          runLogin: async () => { calls.push("login"); },
+          runAttach: async () => { calls.push("attach"); },
+          runStart: async (opts) => { calls.push(`start:${opts?.serverId}`); },
+          readComputerSelf: async () => ({ status: "route_unavailable" }),
+          reportPairingAlreadyAttached: async () => { throw new Error("older server"); },
+        },
+      );
+    } finally {
+      cap.restore();
+    }
+    assert.deepEqual(calls, [`start:${SERVER_A}`]);
+    assert.doesNotMatch(cap.text(), /Add Computer:/);
+  });
+});
+
 test("setup: an attached Computer with a pending handover points at raft-computer handover accept and still only starts", async () => {
   await withHome(async (home) => {
     await writeSession(home);
@@ -731,7 +786,7 @@ test("setup (legacy-daemon branch): a server too old for computer_migrate (it re
         if (req.url === "/api/auth/device/authorize") {
           authorizeBodies.push(JSON.parse(body) as Record<string, unknown>);
           res.statusCode = 400;
-          res.end(JSON.stringify({ error: "grant.kind must be computer_attach or agent_key", code: "grant_invalid" }));
+          res.end(JSON.stringify({ error: "This server does not support that grant kind; grant.kind must be computer_attach or agent_key", code: "grant_kind_unsupported" }));
           return;
         }
         res.statusCode = 404;
@@ -781,6 +836,60 @@ test("setup (legacy-daemon branch): a server too old for computer_migrate (it re
   });
 });
 
+test("setup (legacy-daemon branch): a migrate grant refused as grant_invalid (a name over 200 chars) is a hard error naming the field; no user-session sign-in", async () => {
+  await withHome(async () => {
+    let authorizeCount = 0;
+    const server = createServer((req, res) => {
+      req.resume();
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/api/auth/device/authorize") {
+          authorizeCount += 1;
+          res.statusCode = 400;
+          res.end(JSON.stringify({ error: "grant.machineName, grant.hostname and grant.os must be strings up to 200 chars", code: "grant_invalid" }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end("{}");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const calls: string[] = [];
+    try {
+      await assert.rejects(
+        setupCore(
+          resolveHomeForCore(),
+          { serverSlug: "/alpha", serverUrl: baseUrl, name: "n".repeat(201) },
+          {
+            isTty: true,
+            requestMigrateApproval: undefined,
+            detectLegacyMigration: detectWithLegacyEvidence(calls),
+            buildRosterClient: emptyRosterClient,
+            refreshUserSession: async () => false,
+            runLogin: async () => { calls.push("login"); },
+            runAttach: async () => { calls.push("attach"); },
+            runStart: async () => { calls.push("start"); },
+          },
+          () => {},
+        ),
+        (err: unknown) => {
+          assert.ok(err instanceof ComputerError);
+          assert.equal(err.code, "MIGRATE_APPROVAL_GRANT_INVALID");
+          assert.match(err.message, /the Computer name is 201 characters long; the server allows at most 200\. To fix it, pass a shorter `--name <name>`, then run `raft-computer setup \/alpha` again\./);
+          return true;
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+    }
+    assert.equal(authorizeCount, 1);
+    assert.deepEqual(calls, ["detect"], "no user-session sign-in, no attach");
+  });
+});
+
 test("setup (legacy-daemon branch, terminal): on a server too old for computer_migrate, the sign-in goes to the saved session's server, where the approval was asked", async () => {
   await withHome(async (home) => {
     let authorizeCount = 0;
@@ -791,7 +900,7 @@ test("setup (legacy-daemon branch, terminal): on a server too old for computer_m
         if (req.url === "/api/auth/device/authorize") {
           authorizeCount += 1;
           res.statusCode = 400;
-          res.end(JSON.stringify({ error: "grant.kind must be computer_attach or agent_key", code: "grant_invalid" }));
+          res.end(JSON.stringify({ error: "This server does not support that grant kind; grant.kind must be computer_attach or agent_key", code: "grant_kind_unsupported" }));
           return;
         }
         res.statusCode = 404;

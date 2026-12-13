@@ -15,9 +15,13 @@ import {
   getAppServerProjection,
   getAppHumanMemberRole,
   canAppHumanManageAgent,
+  AppServerAdminListError,
+  listAppServerAdmins,
   listAppAgentDirectory,
   listAppComputerProjections,
   listAppPublicChannelProjections,
+  withAppAgentActivity,
+  type AppAgentActivityReader,
 } from "../services/appOutboundProjectionService";
 import { AGENT_REMINDERS_DM_PEER, AGENT_REMINDERS_DM_TARGET } from "../services/agentPrivateSurfaces";
 import {
@@ -43,6 +47,7 @@ const MEMBER_ROLE_CACHE_CONTROL = "private, max-age=60";
 
 export const APP_INSTALLATION_READ_PATTERNS: readonly RegExp[] = [
   /^\/server$/i,
+  /^\/members$/i,
   /^\/members\/[^/]+\/role$/i,
   /^\/members\/[^/]+\/agents\/[^/]+\/manage$/i,
   /^\/agents$/i,
@@ -187,6 +192,33 @@ appInstallationRouter.get("/members/:sub/role", async (req, res) => {
   }
 });
 
+// Who holds owner or admin on the installation's Server (#proj-apps:#137,
+// Tenny 5b15d531): `?role=owner,admin` (owner, admin, or both; anything else
+// is 400 invalid_role), people only, signed in to the App or not: `role` and
+// `sub` for who signed in, `member_ref` for the rest (Tenny 51edd2d5). Needs
+// the installer-approved `server_admins` group (403
+// server_admins_not_granted until an admin of this Server approves it). For
+// routing a request only: when someone approves, the App checks that
+// person's role then with GET /members/:sub/role. Rate-limited per
+// installation as every read here; a success is `private, max-age=60` like
+// the per-person read, a refusal `private, no-store`.
+appInstallationRouter.get("/members", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const result = await readInstallationProjection(req, res, (credential, tx) =>
+      listAppServerAdmins(credential, req.query.role, tx));
+    if (!result) return;
+    res.setHeader("Cache-Control", MEMBER_ROLE_CACHE_CONTROL);
+    res.json({ installation_id: result.credential.installationId, members: result.projection });
+  } catch (error) {
+    if (error instanceof AppServerAdminListError && !res.headersSent) {
+      refuse(res, error.status, { code: error.code, error: error.message });
+      return;
+    }
+    handleProjectionError(req, error, res, "List installation server owners and admins");
+  }
+});
+
 appInstallationRouter.get("/members/:sub/agents/:agentId/manage", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
   try {
@@ -212,15 +244,27 @@ function renderAppAgentProjection<T extends { avatar_url: string | null }>(req: 
   return { ...agent, avatar_url: avatarUrl };
 }
 
+/**
+ * Where `activity` is read from (#proj-runtime:#129): this replica's
+ * orchestrator, or none (every active agent then reads `unknown`).
+ */
+function appAgentActivityReader(req: Request): AppAgentActivityReader | null {
+  return (req.app.get("agentOrchestrator") ?? null) as AgentOrchestrator | null;
+}
+
+// The directory, each entry with a best-effort live `activity` (#proj-runtime:#129):
+// a point-in-time read, so every response is `private, no-store`.
 appInstallationRouter.get("/agents", async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
   try {
     const result = await readInstallationProjection(req, res, listAppAgentDirectory);
     if (!result) return;
+    const entries = await withAppAgentActivity(result.projection.agents, appAgentActivityReader(req));
     res.json({
       installation_id: result.credential.installationId,
       // Which agents this installation reaches: `all`, or `selected` ones only (#proj-apps:#102).
       agent_access: result.projection.agent_access,
-      agents: result.projection.agents.map((agent) => renderAppAgentProjection(req, agent)),
+      agents: entries.map((agent) => renderAppAgentProjection(req, agent)),
     });
   } catch (error) {
     handleProjectionError(req, error, res, "List installation agent projections");
@@ -241,7 +285,8 @@ appInstallationRouter.get("/agents/:agentId", async (req, res) => {
       refuse(res, 404, { code: "AGENT_NOT_FOUND", error: "This Agent isn't in this installation's Agent directory on its Server." });
       return;
     }
-    res.json({ installation_id: result.credential.installationId, agent: renderAppAgentProjection(req, result.projection) });
+    const [entry] = await withAppAgentActivity([result.projection], appAgentActivityReader(req));
+    res.json({ installation_id: result.credential.installationId, agent: renderAppAgentProjection(req, entry!) });
   } catch (error) {
     handleProjectionError(req, error, res, "Read installation agent projection");
   }

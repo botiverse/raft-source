@@ -10,18 +10,18 @@ import { PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES } from "@botiverse/raft-shared";
 import type { ServerId } from "@botiverse/raft-shared";
 import {
   attachmentUploadContract,
-  attachmentUploadPathParamsSchema,
   createAttachmentUploadSessionRequestSchema,
   getAttachmentUploadResponseSchema,
   listAttachmentUploadSessionsPathParamsSchema,
 } from "@botiverse/raft-shared/src/attachmentUploadContract";
 import * as channelService from "../services/channelService";
+import { findNulCharacter } from "../middleware/nulCharacterRefusal";
 import {
   getAttachmentFileSizeLimitBytes,
   getLegacyAttachmentFileSizeLimitBytes,
 } from "../services/attachmentUploadPolicy";
 import {
-  FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE,
+  fileUploadQuotaExceededMessage,
   FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE,
   getFileUploadQuotaSummary,
   type FileUploadQuotaSummary,
@@ -202,8 +202,8 @@ async function canCreateUploadSession(
       status: 403,
       body: {
         code: "FILE_UPLOAD_QUOTA_EXCEEDED",
-        // The legacy route's sentence, which older web builds already recognise.
-        message: quota.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE,
+        // The legacy route's sentence (same start, which older web builds already recognise), with the numbers.
+        message: quota.appsumo ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE : fileUploadQuotaExceededMessage(quota, sizeBytes, "this file"),
         retryable: false,
         monthlyUpload: monthlyUpload(quota)!,
       },
@@ -246,9 +246,16 @@ const cancelPath = uuidContractRoute("cancel", "delete");
 const statusPath = uuidContractRoute("status", "get");
 const listPath = contractRoute("list", "get").replace("{channelId}", ":channelId");
 
-function parsedUploadId(req: Request): string | null {
-  const result = attachmentUploadPathParamsSchema.safeParse({ uploadId: req.params[0] });
-  return result.success ? result.data.uploadId : null;
+/**
+ * The route's uploadId, lower-cased. The route regex is the server's uuid
+ * shape (UUID_RE: any version and variant, what the Postgres uuid column
+ * takes), so every id that reaches a handler is one the service can look up;
+ * an id no upload has (a nil uuid, a non-RFC one) answers as any unknown
+ * upload does. Validating it again with the contract's stricter z.uuid()
+ * turned those ids into a contract-violation 500.
+ */
+function routeUploadId(req: Request): string {
+  return String(req.params[0]).toLowerCase();
 }
 
 export function createAttachmentUploadSessionRouter(
@@ -281,7 +288,11 @@ export function createAttachmentUploadSessionRouter(
       return;
     }
     const parsed = createAttachmentUploadSessionRequestSchema.safeParse(req.body);
-    if (!parsed.success) {
+    // A NUL in the filename or mimeType (stored as text) failed the insert as
+    // a 500. Refused here in the contract's own 400 body (it has no
+    // `content_contains_nul`, and its readers parse it strictly), not by the
+    // shared NUL middleware.
+    if (!parsed.success || findNulCharacter(parsed.data)) {
       sendContractResponse(res, "create", { status: 400, body: invalidRequestBody });
       return;
     }
@@ -299,12 +310,7 @@ export function createAttachmentUploadSessionRouter(
       sendContractResponse(res, "complete", { status: 403, body: forbiddenBody });
       return;
     }
-    const uploadId = parsedUploadId(req);
-    if (!uploadId) {
-      sendInternalContractViolation(res, "complete");
-      return;
-    }
-    sendContractResponse(res, "complete", await service.complete(requestContext(req), uploadId));
+    sendContractResponse(res, "complete", await service.complete(requestContext(req), routeUploadId(req)));
   });
 
   router.delete(cancelPath, ...securityMiddleware, async (req, res) => {
@@ -312,12 +318,7 @@ export function createAttachmentUploadSessionRouter(
       sendContractResponse(res, "cancel", { status: 403, body: forbiddenBody });
       return;
     }
-    const uploadId = parsedUploadId(req);
-    if (!uploadId) {
-      sendInternalContractViolation(res, "cancel");
-      return;
-    }
-    sendContractResponse(res, "cancel", await service.cancel(requestContext(req), uploadId));
+    sendContractResponse(res, "cancel", await service.cancel(requestContext(req), routeUploadId(req)));
   });
 
   router.get(statusPath, ...securityMiddleware, async (req, res) => {
@@ -325,12 +326,7 @@ export function createAttachmentUploadSessionRouter(
       sendContractResponse(res, "status", { status: 403, body: forbiddenBody });
       return;
     }
-    const uploadId = parsedUploadId(req);
-    if (!uploadId) {
-      sendInternalContractViolation(res, "status");
-      return;
-    }
-    sendContractResponse(res, "status", await service.status(requestContext(req), uploadId));
+    sendContractResponse(res, "status", await service.status(requestContext(req), routeUploadId(req)));
   });
 
   return router;

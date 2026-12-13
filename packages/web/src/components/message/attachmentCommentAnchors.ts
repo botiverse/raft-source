@@ -11,6 +11,7 @@
 // (task #16).
 
 import type { IntlShape } from "react-intl";
+import { formatTimecode } from "@botiverse/raft-ui/wip";
 import { focusJumpTarget, lastInputWasKeyboard } from "../../hooks/useKeyboardJumpFocus";
 import { locateElement } from "../../utils/locateElement";
 
@@ -169,10 +170,8 @@ export function anchorLabel(anchor: StoredAnchor, formatMessage: FormatMessage):
   if (anchor.type === "video-timestamp") {
     const time = Number(anchor.data.time);
     if (!Number.isFinite(time)) return formatMessage({ id: "message.attachment.timestampFallback" });
-    const h = Math.floor(time / 3600);
-    const m = Math.floor((time % 3600) / 60);
-    const s = Math.floor(time % 60);
-    return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+    // To the millisecond, as the player shows it (raft-design patterns/video.md).
+    return formatTimecode(time);
   }
   return anchor.type;
 }

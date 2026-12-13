@@ -29,7 +29,8 @@ import {
   PreviewCardFooter,
   useTruncated,
 } from "@botiverse/raft-ui/wip";
-import { ArtifactLinkPreview, ArtifactUnavailableLinkPreview, artifactKindIcon, artifactUrl, openArtifactOnPlainClick, useArtifactsAppName } from "../../apps/artifacts";
+import { ArtifactLinkPreview, ArtifactUnavailableLinkPreview, artifactKindIcon, artifactLinkDragSource, artifactUrl, openArtifactOnPlainClick, useArtifactsAppName } from "../../apps/artifacts";
+import { useObjectDragSource } from "../../workspace/objectDragSource";
 import type { ArtifactLinkTarget } from "../../apps/artifacts";
 import { appLinkDomain, appLinkOpenHref, appLinkShortAddress } from "../../utils/appLinkAddress";
 import { useAuthStore } from "../../store/authStore";
@@ -124,9 +125,11 @@ function MessageAppLinkDrawn({ href, text, children }: { href: string | undefine
  * modified or middle click is the link's own (a new tab).
  */
 function ObjectLabelledLink({ link, children }: { link: Extract<ObjectLinkCard, { state: "ok" }>; children: ReactNode }) {
-  const { target } = link.data;
+  const { target, summary } = link.data;
   const onClickCapture = useCallback((event: MouseEvent<HTMLElement>) => openArtifactOnPlainClick(event, target), [target]);
-  return <span className="contents" onClickCapture={onClickCapture} data-artifact-labelled-link="">{children}</span>;
+  // Dragged into the workspace tabs shell's panes, it takes the Artifact its click opens (not the link's page).
+  const dragSource = useObjectDragSource(useMemo(() => artifactLinkDragSource(target, summary.title), [target, summary.title]));
+  return <span ref={dragSource} className="contents" onClickCapture={onClickCapture} data-artifact-labelled-link="">{children}</span>;
 }
 
 /**
@@ -283,27 +286,32 @@ export function ObjectLinkChip({ link }: { link: Extract<ObjectLinkCard, { state
   const { target, summary } = link.data;
   const onClick = useCallback((event: MouseEvent<HTMLAnchorElement>) => openArtifactOnPlainClick(event, target), [target]);
   const open = useMemo<InRaftLink>(() => ({ href: artifactUrl(target.id, target.version), onClick }), [target, onClick]);
+  // Dragged into the workspace tabs shell's panes, it takes the Artifact its click opens: registered on a wrapper
+  // with no box (`contents`), as the chip's link is drawn inside the hover card.
+  const dragSource = useObjectDragSource(useMemo(() => artifactLinkDragSource(target, summary.title), [target, summary.title]));
   const href = appLinkOpenHref(link.url);
   if (!href) return null;
   // No domain, on the chip (touch included) or in the footer: the link is
   // Raft's own (xxchan, Remy; #proj-workspace:fbc76200).
   return (
-    <AppLinkHoverCard
-      label={summary.title}
-      chip={
-        <>
-          {artifactKindIcon(summary.kind)}
-          <MessageReferenceLabel>{summary.title}</MessageReferenceLabel>
-        </>
-      }
-      href={href}
-      open={open}
-      kind="object"
-      owner={owner}
-    >
-      <ArtifactLinkPreview card={summary} />
-      <LinkCardFooter app={appName} />
-    </AppLinkHoverCard>
+    <span ref={dragSource} className="contents">
+      <AppLinkHoverCard
+        label={summary.title}
+        chip={
+          <>
+            {artifactKindIcon(summary.kind)}
+            <MessageReferenceLabel>{summary.title}</MessageReferenceLabel>
+          </>
+        }
+        href={href}
+        open={open}
+        kind="object"
+        owner={owner}
+      >
+        <ArtifactLinkPreview card={summary} />
+        <LinkCardFooter app={appName} />
+      </AppLinkHoverCard>
+    </span>
   );
 }
 
@@ -317,8 +325,8 @@ export function ObjectLinkChip({ link }: { link: Extract<ObjectLinkCard, { state
  * shell as ObjectLinkChip, its body only what to do
  * (ArtifactUnavailableLinkPreview). It is still the
  * Artifact's link, as an unanswered link in a message body stays the
- * author's: a plain click opens it in place, where the viewer's "can't open"
- * state says why (artifactLinkNoAccess.behavior); Cmd/Ctrl, Shift and middle
+ * author's: a plain click opens it in place, on the viewer's "can't open"
+ * state (artifactLinkNoAccess.behavior); Cmd/Ctrl, Shift and middle
  * clicks follow `artifactUrl`. `url` is the author's link (share images).
  */
 export function UnavailableObjectChip({ url, target, label }: { url: string; target: ArtifactLinkTarget; label: string }) {

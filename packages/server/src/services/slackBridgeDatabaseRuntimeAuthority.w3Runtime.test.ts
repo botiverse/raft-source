@@ -42,6 +42,11 @@ for (const scenario of [
   { missingCount: 0, hashless: false, unknown: false, ticketDeniedOnce: true },
   { missingCount: 0, hashless: false, unknown: false, emptyBody: true },
   { missingCount: 2, hashless: false, unknown: false, emptyBody: true },
+  // The web composer's attachments-only placeholder is not words: no initial_comment (#botiverse-raft-IM-bridge:#81).
+  { missingCount: 0, hashless: false, unknown: false, emptyBody: true, placeholderBody: "[2 attachments]" },
+  { missingCount: 2, hashless: false, unknown: false, emptyBody: true, placeholderBody: "[2 个附件]" },
+  // Placeholder-shaped words with another count than the files (typed by hand, peng #18182) are kept as written.
+  { missingCount: 0, hashless: false, unknown: false, keptBody: "[3 attachments]" },
   { missingCount: 1, hashless: false, unknown: false, transient: false, missingLast: false },
   { missingCount: 1, hashless: false, unknown: false, transient: true, missingLast: false },
   { missingCount: 1, hashless: false, unknown: false, transient: false, missingLast: true },
@@ -73,7 +78,7 @@ for (const scenario of [
   assert.ok(deploymentConfig);
   if (scenario.deploymentRepair) await surface.db.execute(sql`alter table external_attachment_transfer_jobs disable trigger slack_attachment_plan_job_write_fence`);
   const [message, following] = await surface.db.insert(messages).values([
-    { channelId: surface.channel.id, senderType: "user", senderId: author.id, content: scenario.emptyBody ? "" : "caption & <preserve>", messageType: "chat" },
+    { channelId: surface.channel.id, senderType: "user", senderId: author.id, content: scenario.keptBody ?? scenario.placeholderBody ?? (scenario.emptyBody ? "" : "caption & <preserve>"), messageType: "chat" },
     { channelId: surface.channel.id, senderType: "user", senderId: author.id, content: "following continues", messageType: "chat" },
   ]).returning();
   const bodies = [Buffer.from("missing-or-first"), Buffer.from("second-file")];
@@ -129,8 +134,8 @@ for (const scenario of [
     mintReconciliationMarker: ({ deliveryId }) => mintSlackBridgeReconciliationMarker("w3-actual-runtime", deliveryId),
   })));
   clock = new Date(Date.now() + 1_000); // All inserted jobs must be due at the first tick.
-  const expectedCaption = scenario.missingCount === 0 ? (scenario.emptyBody ? "" : "caption &amp; &lt;preserve&gt;")
-    : scenario.emptyBody ? "[One or more attachments unavailable]" : "caption &amp; &lt;preserve&gt;\n\n[One or more attachments unavailable]";
+  const expectedCaption = scenario.keptBody ?? (scenario.missingCount === 0 ? (scenario.emptyBody ? "" : "caption &amp; &lt;preserve&gt;")
+    : scenario.emptyBody ? "[One or more attachments unavailable]" : "caption &amp; &lt;preserve&gt;\n\n[One or more attachments unavailable]");
   const sentTexts: string[] = [];
   const completedFileSets: string[][] = [];
   let lastTextBody: Record<string, unknown> | undefined;

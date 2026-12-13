@@ -24,6 +24,7 @@ export default function MediaPreviewHost() {
       filename: entry.attachment.filename,
       commentCount: entry.attachment.commentCount ?? 0,
       parentMessage: entry.commentContext.parentMessage,
+      messageLink: entry.commentContext.messageLink,
     } : undefined),
     [entry],
   );
@@ -49,6 +50,7 @@ export default function MediaPreviewHost() {
       <VideoAttachmentPreviewModal
         filename={entry.attachment.filename}
         url={entry.url}
+        fileId={entry.attachment.id}
         onClose={close}
         onDownload={onDownload}
         comments={comments}

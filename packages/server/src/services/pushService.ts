@@ -5,7 +5,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { currentDate } from "@botiverse/raft-shared";
 import { and, eq, exists, gt, isNull, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { pushRegistrations, pushSubscriptions, serverMembers, sessionFamilies, sessions } from "../db/schema";
+import { pushRegistrations, pushSubscriptions, serverMembers, sessionFamilies, sessions, users } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { fcmTransport } from "./notifications/transports/fcm";
 import { isWebPushEnabled } from "./notifications/transports/webPush";
@@ -94,6 +94,13 @@ export async function ensureFamilyRevokeCapability(
   input: { familyId: string; userId: string },
   executor: DatabaseExecutor = getDb(),
 ): Promise<string | null> {
+  // Lock order users -> session_families, as every family revoker and refresh
+  // take it (see lockLiveSessionFamily). Without this, a registration that
+  // updates the family first and then writes a row whose foreign key takes
+  // `users` FOR KEY SHARE deadlocks with a refresh or revoke that already holds
+  // `users` and is waiting for the family (an app cold start sends refresh
+  // and push registration together).
+  await executor.select({ id: users.id }).from(users).where(eq(users.id, input.userId)).for("key share");
   const candidateNonce = randomBytes(16).toString("base64url");
   const [family] = await executor
     .update(sessionFamilies)

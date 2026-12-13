@@ -3,7 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import postcss from "postcss";
 import type { Plugin, ResolvedConfig } from "vite";
-import { BOOT_LOCALE_CATALOGS_ID, BOOT_LOCALE_RULES, BOOT_PREFETCH_CONFIG_ID, BOOT_SIGN_IN_FILES_ID, buildBootInlineScript } from "../src/boot/bootInlineScript";
+import { BOOT_ENTRY_FILES_ID, BOOT_LOCALE_CATALOGS_ID, BOOT_LOCALE_RULES, BOOT_PREFETCH_CONFIG_ID, BOOT_SIGN_IN_FILES_ID, buildBootInlineScript } from "../src/boot/bootInlineScript";
 import { deriveRuntimeEndpoints } from "../src/runtimeEndpoints";
 import { resolveWebAppVersion } from "../src/utils/webAppVersion";
 import { COLUMN_BOUNDS } from "../src/lib/panelBounds";
@@ -327,6 +327,47 @@ export function injectLocaleCatalogMap(html: string, map: Record<string, string>
 
 type ManifestChunk = { file: string; isEntry?: boolean; imports?: string[] };
 const SIGN_IN_PAGE_SOURCE = "src/components/auth/SignInPage.tsx";
+const FULL_APP_ENTRY_SOURCE = "src/boot/fullAppEntry.tsx";
+const PUBLIC_ARTIFACT_ENTRY_SOURCE = "src/boot/publicArtifactEntry.tsx";
+
+function manifestImportClosure(manifest: Record<string, ManifestChunk>, roots: string[]): Set<string> {
+  const seen = new Set<string>();
+  const pending = [...roots];
+  while (pending.length > 0) {
+    const key = pending.pop()!;
+    if (seen.has(key) || !manifest[key]) continue;
+    seen.add(key);
+    pending.push(...(manifest[key].imports ?? []));
+  }
+  return seen;
+}
+
+/**
+ * The two dynamically branched boot entries (`fullAppEntry.tsx` and
+ * `publicArtifactEntry.tsx`) and their static imports outside `index.html`'s
+ * own first download, which the boot script modulepreloads right in `<head>`
+ * (BOOT_ENTRY_PRELOAD_STATEMENT) so signed-in loads pay zero waterfall hop and
+ * anonymous `/artifacts/:id` loads preload only the lightweight public entry.
+ */
+export function entryPreloadFiles(manifest: Record<string, ManifestChunk>): { full: string[]; publicArtifact: string[] } {
+  if (!manifest[FULL_APP_ENTRY_SOURCE]) throw new Error(`boot shell: ${FULL_APP_ENTRY_SOURCE} has no chunk of its own in the manifest`);
+  if (!manifest[PUBLIC_ARTIFACT_ENTRY_SOURCE]) throw new Error(`boot shell: ${PUBLIC_ARTIFACT_ENTRY_SOURCE} has no chunk of its own in the manifest`);
+  const first = manifestImportClosure(manifest, Object.keys(manifest).filter((key) => manifest[key]!.isEntry));
+  const filesFor = (root: string) =>
+    [...manifestImportClosure(manifest, [root])]
+      .filter((key) => !first.has(key))
+      .map((key) => `/${manifest[key]!.file}`)
+      .filter((file) => file.endsWith(".js"));
+  return {
+    full: filesFor(FULL_APP_ENTRY_SOURCE),
+    publicArtifact: filesFor(PUBLIC_ARTIFACT_ENTRY_SOURCE),
+  };
+}
+
+/** The boot entry preload map (entryPreloadFiles), for the boot script. */
+export function injectEntryFiles(html: string, entries: { full: readonly string[]; publicArtifact: readonly string[] }): string {
+  return injectHeadJson(html, BOOT_ENTRY_FILES_ID, entries);
+}
 
 /**
  * The sign-in page's JS files outside the first download (its chunk and the
@@ -335,20 +376,11 @@ const SIGN_IN_PAGE_SOURCE = "src/components/auth/SignInPage.tsx";
  * (BOOT_SIGN_IN_PRELOAD_STATEMENT). A build without the page fails.
  */
 export function signInPreloadFiles(manifest: Record<string, ManifestChunk>): string[] {
-  const closure = (roots: string[]) => {
-    const seen = new Set<string>();
-    const pending = [...roots];
-    while (pending.length > 0) {
-      const key = pending.pop()!;
-      if (seen.has(key) || !manifest[key]) continue;
-      seen.add(key);
-      pending.push(...(manifest[key].imports ?? []));
-    }
-    return seen;
-  };
   if (!manifest[SIGN_IN_PAGE_SOURCE]) throw new Error(`boot shell: ${SIGN_IN_PAGE_SOURCE} has no chunk of its own in the manifest`);
-  const first = closure(Object.keys(manifest).filter((key) => manifest[key]!.isEntry));
-  const files = [...closure([SIGN_IN_PAGE_SOURCE])].filter((key) => !first.has(key)).map((key) => `/${manifest[key]!.file}`);
+  const firstRoots = Object.keys(manifest).filter((key) => manifest[key]!.isEntry);
+  if (manifest[FULL_APP_ENTRY_SOURCE]) firstRoots.push(FULL_APP_ENTRY_SOURCE);
+  const first = manifestImportClosure(manifest, firstRoots);
+  const files = [...manifestImportClosure(manifest, [SIGN_IN_PAGE_SOURCE])].filter((key) => !first.has(key)).map((key) => `/${manifest[key]!.file}`);
   return files.filter((file) => file.endsWith(".js"));
 }
 
@@ -373,7 +405,10 @@ export async function renderBootShellPage(root: string, configFile: string | fal
   const shell = `<div data-boot-shell="" class="contents">${markup}</div>`;
   const parts = JSON.parse(await readFile(join(outDir, CATALOG_PARTS_FILE), "utf8")) as Record<string, unknown>;
   const manifest = JSON.parse(await readFile(join(outDir, ".vite", "manifest.json"), "utf8")) as Record<string, ManifestChunk>;
-  const withCatalogs = injectSignInFiles(injectLocaleCatalogMap(html, localeCatalogMap(parts)), signInPreloadFiles(manifest));
+  const withCatalogs = injectEntryFiles(
+    injectSignInFiles(injectLocaleCatalogMap(html, localeCatalogMap(parts)), signInPreloadFiles(manifest)),
+    entryPreloadFiles(manifest),
+  );
   const page = injectMetaCsp(injectBootShell(withCatalogs, markup, criticalCss(appCss, shell) + BOOT_SHELL_CSS));
   assertMetaCsp(page);
   await writeFile(indexPath, page);

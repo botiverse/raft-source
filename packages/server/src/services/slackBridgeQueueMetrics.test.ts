@@ -60,7 +60,7 @@ async function openQueueFixture() {
       ambiguity_budget_provider_attempts integer NOT NULL DEFAULT 0, dispatched_failure_attempts integer NOT NULL DEFAULT 0,
       first_dispatched_at timestamptz, state_reason text, created_at timestamptz NOT NULL
     );
-    CREATE TABLE external_inbound_events (id uuid, app_registration_id text NOT NULL, status text NOT NULL, received_at timestamptz NOT NULL);
+    CREATE TABLE external_inbound_events (id uuid, app_registration_id text NOT NULL, status text NOT NULL, received_at timestamptz NOT NULL, excluded_reaction_origin text);
     CREATE TABLE slack_verified_ingress_events (app_registration_id text NOT NULL, state text NOT NULL,
       first_parse_failure_at timestamptz, received_at timestamptz NOT NULL, materialized_inbound_event_id uuid);
     INSERT INTO external_app_registrations VALUES

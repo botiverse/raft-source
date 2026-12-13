@@ -6,7 +6,7 @@ import Banner from "../ui/Banner";
  * (a `feedback:submit` card the person reviews and confirms). It promotes one
  * feature at the top of a list page, so it is an info Banner (Raft Design
  * System › Banner: information, `status="info"` with its Info icon): one line
- * with a bold lead, no button, so New feedback stays the page's one action.
+ * of plain text, no button, so New feedback stays the page's one action.
  * Part of the page rather than news, so it is not announced as live. Only on
  * the inbox: someone who opened the composer already chose to write it.
  *
@@ -24,10 +24,7 @@ export function FeedbackAgentHint() {
   const { formatMessage } = useIntl();
   return (
     <Banner intent="info" density="sm" withIcon live={false} data-testid="settings-feedback-agent-hint">
-      {formatMessage(
-        { id: "settings.about.feedbackAgentHint" },
-        { strong: (chunks) => <strong key="lead">{chunks}</strong> },
-      )}
+      {formatMessage({ id: "settings.about.feedbackAgentHint" })}
     </Banner>
   );
 }

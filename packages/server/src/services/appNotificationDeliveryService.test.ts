@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/pglite";
 import type { Database } from "../db/index";
 import { migratePglite } from "../db/pgliteMigrations";
+import { referenceVerifyStandardWebhook } from "../test/standardWebhooksReference";
 import * as schema from "../db/schema";
 import {
   agents,
@@ -132,7 +133,7 @@ test("webhook delivery errors persist only closed, non-sensitive codes", () => {
   assert.equal(appWebhookDeliveryErrorCode(new WebhookPostError(new AppNotificationDeliveryError("private"), { dnsMs: 3, socketReused: false }, null)), "ssrf_blocked");
 });
 
-test("webhook DNS pinning supports scalar and all-address lookup callbacks", () => {
+test("webhook DNS pinning supports scalar and all-address lookup callbacks", async () => {
   const pinned = { address: "203.0.113.10", family: 4 };
   const lookup = createAppWebhookPinnedLookup(pinned);
 
@@ -140,12 +141,13 @@ test("webhook DNS pinning supports scalar and all-address lookup callbacks", () 
   lookup("hooks.example.com", { all: false }, (...args) => {
     scalar = args;
   });
-  assert.deepEqual(scalar, [null, pinned.address, pinned.family]);
 
   let all: unknown[] = [];
   lookup("hooks.example.com", { all: true }, (...args) => {
     all = args;
   });
+  await new Promise<void>((resolve) => process.nextTick(resolve));
+  assert.deepEqual(scalar, [null, pinned.address, pinned.family]);
   assert.deepEqual(all, [null, [pinned]]);
 });
 
@@ -264,6 +266,24 @@ test("canonical fanout signs exact bodies and revalidates authority before retri
       `v1=${createHmac("sha256", webhook.secret).update(`${posts[0]!.headers["x-raft-timestamp"]}.${posts[0]!.body}`).digest("hex")}`,
       "a delivery queued before normal rotation must use the previous secret during grace",
     );
+    // Standard Webhooks beside the old headers (#proj-apps:#153): the same
+    // delivery id, timestamp and key (whsec_ + base64 of the secret's UTF-8).
+    const graceHeaders = posts[0]!.headers;
+    const graceNowSeconds = Math.floor(graceDeliveryNow.getTime() / 1000);
+    assert.equal(graceHeaders["webhook-id"], envelope.delivery_id);
+    assert.equal(graceHeaders["webhook-timestamp"], graceHeaders["x-raft-timestamp"]);
+    assert.equal(graceHeaders["webhook-timestamp"], String(graceNowSeconds));
+    assert.equal(referenceVerifyStandardWebhook({
+      secret: `whsec_${Buffer.from(webhook.secret, "utf8").toString("base64")}`, headers: graceHeaders, body: posts[0]!.body, nowSeconds: graceNowSeconds,
+    }), true, "a Standard Webhooks receiver verifies the delivery with the whsec_ form of the secret");
+    assert.equal(referenceVerifyStandardWebhook({
+      secret: `whsec_${Buffer.from(rotated.secret, "utf8").toString("base64")}`, headers: graceHeaders, body: posts[0]!.body, nowSeconds: graceNowSeconds,
+    }), false, "signed with the previous secret during grace, like x-raft-signature");
+    assert.deepEqual(Object.keys(graceHeaders).sort(), [
+      "content-length", "content-type", "traceparent", "user-agent",
+      "webhook-id", "webhook-signature", "webhook-timestamp",
+      "x-raft-delivery", "x-raft-signature", "x-raft-timestamp",
+    ], "the old headers stay; only the three webhook-* headers are new");
 
     const retryEventId = "77777777-7777-4777-8777-777777777777";
     await emitAppFacingNotificationEvent({
@@ -274,24 +294,38 @@ test("canonical fanout signs exact bodies and revalidates authority before retri
       subjectId: SERVER_ID,
     }, db);
     const retryDeliveryIds: string[] = [];
+    const retryStandardIds: string[] = [];
+    const retryAttempts: Array<{ body: string; headers: Record<string, string>; now: Date }> = [];
     assert.deepEqual(await drainAppNotificationDeliveries({
       executor: db,
-      post: async ({ headers }) => {
+      post: async ({ body, headers }) => {
         retryDeliveryIds.push(headers["x-raft-delivery"]!);
+        retryStandardIds.push(headers["webhook-id"]!);
+        retryAttempts.push({ body, headers, now: afterGraceDelivery(1) });
         return { status: 503 };
       },
       now: afterGraceDelivery(1),
     }), { claimed: 1, delivered: 0, retried: 1, suppressed: 0, deadLettered: 0 });
     assert.deepEqual(await drainAppNotificationDeliveries({
       executor: db,
-      post: async ({ headers }) => {
+      post: async ({ body, headers }) => {
         retryDeliveryIds.push(headers["x-raft-delivery"]!);
+        retryStandardIds.push(headers["webhook-id"]!);
+        retryAttempts.push({ body, headers, now: afterGraceDelivery(3) });
         return { status: 204 };
       },
       now: afterGraceDelivery(3),
     }), { claimed: 1, delivered: 1, retried: 0, suppressed: 0, deadLettered: 0 });
     assert.equal(retryDeliveryIds.length, 2);
     assert.equal(retryDeliveryIds[0], retryDeliveryIds[1], "retry idempotency key must remain stable");
+    assert.deepEqual(retryStandardIds, retryDeliveryIds, "webhook-id is the delivery id, the same on every retry");
+    for (const attempt of retryAttempts) {
+      const nowSeconds = Math.floor(attempt.now.getTime() / 1000);
+      assert.equal(attempt.headers["webhook-timestamp"], String(nowSeconds), "each attempt is stamped when it is sent");
+      assert.equal(referenceVerifyStandardWebhook({
+        secret: `whsec_${Buffer.from(rotated.secret, "utf8").toString("base64")}`, headers: attempt.headers, body: attempt.body, nowSeconds,
+      }), true, "a delivery queued after rotation is signed with the new secret");
+    }
 
     const authorityRetryEventId = "78787878-7878-4787-8787-787878787878";
     await emitAppFacingNotificationEvent({

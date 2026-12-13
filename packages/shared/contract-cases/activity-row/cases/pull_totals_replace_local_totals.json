@@ -1,0 +1,144 @@
+{
+  "formatVersion": 1,
+  "id": "pull_totals_replace_local_totals",
+  "rule": "sync_inbox_pull",
+  "title": "A pull's inboxTotals replace the client's totals as they are, with no arithmetic from the changes it applied",
+  "why": "Contract §4, option (i) (Tenny 547281f9): a pull with at least one inbox_row change carries the totals at its cursor or later. The client holds only some rows (a first window, the rows changes touched), so counting from them, or subtracting a removed row's unread, drifts: here the removed row had 3 unread and the upserted one went from 2 to 4, which would give 5 - 3 + 2 = 4, while the server's count is 6 (rows the client does not hold changed too). The client shows what the server sent.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "not yet: inboxTotals on GET /api/sync/changes, #raft-architecture:#67 server step 4"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100",
+          "unreadCount": 3
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101",
+          "unreadCount": 2
+        }
+      ],
+      "totals": {
+        "totalCount": 12,
+        "totalUnreadCount": 5,
+        "activeUnreadCount": 5,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 8,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [
+        {
+          "op": "delete",
+          "id": "a",
+          "position": "100",
+          "reason": "not_listed"
+        },
+        {
+          "op": "upsert",
+          "id": "b",
+          "activityAt": "2026-12-01T10:05:00.000Z",
+          "position": "105",
+          "unreadCount": 4
+        }
+      ],
+      "inboxTotals": {
+        "totalCount": 11,
+        "totalUnreadCount": 6,
+        "activeUnreadCount": 6,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 4
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "rows": [
+        {
+          "id": "b",
+          "position": "105"
+        }
+      ],
+      "totals": {
+        "totalCount": 11,
+        "totalUnreadCount": 6,
+        "activeUnreadCount": 6,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 4
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 2
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "next": {
+        "request": "none",
+        "afterMs": 0
+      }
+    }
+  }
+}

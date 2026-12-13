@@ -79,6 +79,7 @@ function entryView(entry: InstalledConnectedApp, context: AppViewContext): AppVi
     reach: null,
     added: true,
     state: waits ? "updateNeedsApproval" : "normal",
+    step: waits ? "review" : null,
     needsAttention: waits,
   };
 }
@@ -122,10 +123,10 @@ export function buildYoursApps({ installedApps, appEntries, serviceItems, servic
   return [...installed, ...services, ...built].sort((a, b) => compareAppViews(a.view, b.view));
 }
 
-/** Yours' search (name, description, maker, client id, as today's lists) and its origin filter. */
+/** Yours' search (name, description, the one line its card shows, maker, client id) and its origin filter. */
 export function filterYoursApps(apps: readonly YoursApp[], search: string, origin: AppOrigin | "all"): YoursApp[] {
   const normalizedSearch = search.trim().toLowerCase();
   return apps.filter(({ view, app }) => (
-    (origin === "all" || view.origin === origin) && matchesConnectedAppFilter(app, normalizedSearch, "all")
+    (origin === "all" || view.origin === origin) && matchesConnectedAppFilter({ ...app, summary: view.summary }, normalizedSearch, "all")
   ));
 }

@@ -1,21 +1,50 @@
 // Pure per-session pause, timing, and pre-ready audio buffer accumulator for
 // composer voice dictation (#raft-feature-flag:#24). Zero transcript text is
 // stored or emitted.
-import type { VoiceStreamUrlSource } from "@botiverse/raft-shared";
 import type {
+  VoiceDictationAudioCodec,
+  VoiceDictationConnectMode,
+  VoiceDictationFallbackAttempt,
+  VoiceDictationFallbackReason,
+  VoiceDictationFallbackResult,
+  VoiceDictationMicFailureStep,
   VoiceDictationSessionMode,
   VoiceDictationSessionSummary,
   VoiceDictationStopReason,
+  VoiceDictationTransportKind,
 } from "../../utils/voiceDictationTrace";
-import type { VoiceDictationErrorCode } from "./voiceDictationTransport";
+import type {
+  VoiceDictationConnectStageTimings,
+  VoiceDictationErrorCode,
+} from "./voiceDictationTransport";
 
 export interface VoiceDictationSessionMetrics {
   mode: VoiceDictationSessionMode;
+  sessionSeq: number;
+  enginePreloaded: boolean;
+  engineLoadMs: number;
+  micWarmed: boolean | null;
   startedAt: number;
   micReadyAt: number | null;
+  connectMode: VoiceDictationConnectMode | null;
+  micFailedAfterConnect: boolean;
+  micFailureStep: VoiceDictationMicFailureStep | null;
+  rawErrorName: string | null;
+  permitMs: number | null;
+  wsOpenMs: number | null;
+  readyWaitMs: number | null;
   connectedAt: number | null;
   firstPartialAt: number | null;
-  streamUrlSource: VoiceStreamUrlSource | null;
+  streamUrlSource: string | null;
+  usedFallback: boolean;
+  audioCodec: VoiceDictationAudioCodec | null;
+  wireAudioBytes: number;
+  transport: VoiceDictationTransportKind;
+  fallbackReason: VoiceDictationFallbackReason | null;
+  fallbackAttempt: VoiceDictationFallbackAttempt | null;
+  fallbackResult: VoiceDictationFallbackResult | null;
+  releaseToTextMs: number | null;
+  bufferedMs: number | null;
   stopRequestedAt: number | null;
   stoppedBy: VoiceDictationStopReason | null;
   durationMs: number | null;
@@ -43,14 +72,41 @@ function maxNullable(current: number | null, candidate: number): number {
 export function createVoiceDictationSessionMetrics(
   mode: VoiceDictationSessionMode,
   startedAt: number,
+  options?: {
+    sessionSeq?: number;
+    enginePreloaded?: boolean;
+    engineLoadMs?: number;
+  },
 ): VoiceDictationSessionMetrics {
+  const enginePreloaded = options?.enginePreloaded ?? true;
+  const engineLoadMs = enginePreloaded ? 0 : Math.max(0, options?.engineLoadMs ?? 0);
   return {
     mode,
+    sessionSeq: options?.sessionSeq ?? 1,
+    enginePreloaded,
+    engineLoadMs,
+    micWarmed: null,
     startedAt,
     micReadyAt: null,
+    connectMode: null,
+    micFailedAfterConnect: false,
+    micFailureStep: null,
+    rawErrorName: null,
+    permitMs: null,
+    wsOpenMs: null,
+    readyWaitMs: null,
     connectedAt: null,
     firstPartialAt: null,
     streamUrlSource: null,
+    usedFallback: false,
+    audioCodec: null,
+    wireAudioBytes: 0,
+    transport: "ws",
+    fallbackReason: null,
+    fallbackAttempt: null,
+    fallbackResult: null,
+    releaseToTextMs: null,
+    bufferedMs: null,
     stopRequestedAt: null,
     stoppedBy: null,
     durationMs: null,
@@ -69,6 +125,15 @@ export function createVoiceDictationSessionMetrics(
     lastSnapshotStableLen: 0,
     emitted: false,
   };
+}
+
+export function recordConnectStageTimings(
+  metrics: VoiceDictationSessionMetrics,
+  timings: VoiceDictationConnectStageTimings,
+): void {
+  if (timings.permitMs !== undefined) metrics.permitMs = timings.permitMs;
+  if (timings.wsOpenMs !== undefined) metrics.wsOpenMs = timings.wsOpenMs;
+  if (timings.readyWaitMs !== undefined) metrics.readyWaitMs = timings.readyWaitMs;
 }
 
 export function recordPartialSessionMetrics(
@@ -194,11 +259,31 @@ export function buildVoiceDictationSessionSummary(
     maxGapBetweenFinalsMs: metrics.maxGapBetweenFinalsMs,
     preReadyChunksQueued: metrics.preReadyChunksQueued,
     preReadyChunksSent: metrics.preReadyChunksSent,
+    sessionSeq: metrics.sessionSeq,
+    enginePreloaded: metrics.enginePreloaded,
+    engineLoadMs: metrics.engineLoadMs,
+    micWarmed: metrics.micWarmed,
     micStartMs: metrics.micReadyAt !== null ? Math.max(0, metrics.micReadyAt - metrics.startedAt) : null,
+    connectMode: metrics.connectMode,
+    micFailedAfterConnect: metrics.micFailedAfterConnect,
+    permitMs: metrics.permitMs,
+    wsOpenMs: metrics.wsOpenMs,
+    readyWaitMs: metrics.readyWaitMs,
     connectMs: metrics.connectedAt !== null ? Math.max(0, metrics.connectedAt - metrics.startedAt) : null,
     firstPartialMs: metrics.firstPartialAt !== null ? Math.max(0, metrics.firstPartialAt - metrics.startedAt) : null,
     finishingMs,
     streamUrlSource: metrics.streamUrlSource,
+    usedFallback: metrics.usedFallback,
+    audioCodec: metrics.audioCodec,
+    wireAudioBytes: metrics.wireAudioBytes,
+    transport: metrics.transport,
+    fallbackReason: metrics.fallbackReason,
+    fallbackAttempt: metrics.fallbackAttempt,
+    fallbackResult: metrics.fallbackResult,
+    releaseToTextMs: metrics.releaseToTextMs,
+    bufferedMs: metrics.bufferedMs,
     errorCode,
+    micFailureStep: metrics.micFailureStep,
+    rawErrorName: metrics.rawErrorName,
   };
 }

@@ -62,6 +62,7 @@ import { CompatibilityReadMutationPendingError } from "../readMutationSequencer"
 import { isReceiverStatePushEnabled } from "../receiverStatePushService";
 import { emitThreadFollowersUpdated } from "../threadFollowerRealtimeService";
 import { followedThreadRepliesSwitchOnFor, type ClientNotificationAccountSettings } from "./followedThreadRepliesSwitch";
+import { requestBadgeSnapshot } from "./badgeEvents";
 
 export type { NotificationAccountSettings } from "@botiverse/raft-shared";
 
@@ -563,6 +564,17 @@ async function resolveConversation(scope: "channel" | "thread", id: string, user
  * follow state, and thread_follows.notification_level is left as it is.
  */
 export async function setLevel(input: SetLevelInput): Promise<SetLevelResult> {
+  const result = await writeLevel(input);
+  // The badge counts servers not at `none` and the person's followed threads
+  // (badge contract §6): a changed server level or follow state sends the
+  // person a new full snapshot. A channel level does not move the badge.
+  if (result.changed && result.scope !== "channel") {
+    requestBadgeSnapshot(input.userId, result.scope === "server" ? "push_mode" : "follow");
+  }
+  return result;
+}
+
+async function writeLevel(input: SetLevelInput): Promise<SetLevelResult> {
   const { userId, scope, id, level, accessChecked = false } = input;
   const db = getDb();
 

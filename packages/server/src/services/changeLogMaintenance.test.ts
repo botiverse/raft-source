@@ -1,7 +1,7 @@
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { sql } from "drizzle-orm";
-import { changeLogDropAllowed, maintainChangeLog, runChangeLogMaintenance } from "./changeLogMaintenance";
+import { CHANGE_LOG_AHEAD_DAYS, CHANGE_LOG_KEEP_DAYS, changeLogDropAllowed, maintainChangeLog, runChangeLogMaintenance } from "./changeLogMaintenance";
 
 const at = (hourUtc: number) => new Date(Date.UTC(2026, 9, 27, hourUtc, 30));
 
@@ -54,4 +54,31 @@ test("change_log creates a missing day by ATTACH, keeps the default partition an
   assert.equal(reported.defaultRows, 1);
   assert.equal(errors.length, 1);
   assert.match(errors[0]!, /change_log_default holds rows \(1\)/);
+});
+
+test("the runtime can maintain partitions without CREATE and other roles cannot execute the definer", async ({ db }) => {
+  // The change_log_maintenance_privileges migration enforces this window before running owner DDL.
+  assert.equal(CHANGE_LOG_AHEAD_DAYS, 14);
+  assert.equal(CHANGE_LOG_KEEP_DAYS, 8);
+  await catchUpToToday();
+  const result = await db.transaction(async (tx) => {
+    const [day] = (await tx.execute(sql`
+      SELECT to_char((now() AT TIME ZONE 'UTC')::date + 14, 'YYYYMMDD') AS suffix
+    `)).rows;
+    const partition = `change_log_p${day!.suffix}`;
+    assert.match(partition, /^change_log_p[0-9]{8}$/);
+    await tx.execute(sql.raw(`DROP TABLE public.${partition}`));
+    await tx.execute(sql`CREATE TABLE public.change_log_p20000101 PARTITION OF public.change_log
+      FOR VALUES FROM ('2000-01-01 00:00:00+00') TO ('2000-01-02 00:00:00+00')`);
+    await tx.execute(sql`SET LOCAL ROLE slock_server_rw`);
+    const [acl] = (await tx.execute(sql`
+      SELECT has_schema_privilege(current_user, 'public', 'CREATE') AS can_create,
+        has_function_privilege('pg_monitor', 'public.change_log_maintain(integer,integer,boolean)', 'EXECUTE') AS other_execute
+    `)).rows;
+    assert.equal(acl!.can_create, false);
+    assert.equal(acl!.other_execute, false);
+    return (await tx.execute(sql`SELECT action, partition_name FROM public.change_log_maintain(14, 8, true)`)).rows;
+  });
+  assert.ok(result.some(row => row.action === "created"));
+  assert.ok(result.some(row => row.action === "dropped" && row.partition_name === "change_log_p20000101"));
 });

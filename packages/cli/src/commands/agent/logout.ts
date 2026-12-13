@@ -21,6 +21,7 @@ import { AgentBootstrapError, resolveProfileDir, type AgentContext } from "../..
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError, cliError, listedCliErrorCode } from "../../core/errors";
+import { outside, outsideOneLine } from "../../core/outsideText";
 import { writeText } from "../../core/renderer";
 import {
   describeLogoutRevokeFailure,
@@ -56,7 +57,7 @@ Profile:
     try {
       profileDir = resolveProfileDir(profileSlug, ctx.env);
     } catch (err) {
-      if (err instanceof AgentBootstrapError) throw cliError(listedCliErrorCode(err.code), err.message, { cause: err });
+      if (err instanceof AgentBootstrapError) throw cliError(listedCliErrorCode(err.code), outside`${outsideOneLine(err.message)}`, { cause: err });
       throw err;
     }
     const paths: LoginProfilePaths = { profileSlug, profileDir, credentialPath: path.join(profileDir, "credential.json") };

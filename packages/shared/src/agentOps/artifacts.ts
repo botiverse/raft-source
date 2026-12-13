@@ -1283,7 +1283,7 @@ export function artifactsFollow(client: Pick<AgentApiClient, "artifacts">, reque
   return setFollowing(client, request, true, options);
 }
 
-/** Stop following an Artifact (mentions still reach you; pushing or commenting won't follow it again). */
+/** Stop following an Artifact (a direct @mention still reaches you and follows it again; pushing or commenting won't). */
 export function artifactsUnfollow(client: Pick<AgentApiClient, "artifacts">, request: { artifact: string }, options: RaftHintOptions = {}) {
   return setFollowing(client, request, false, options);
 }
@@ -1434,7 +1434,7 @@ export async function artifactsDelete(
 // ---- saving an attachment ---------------------------------------------------------
 
 export const artifactsSaveAttachmentRequestSchema = lazySchema("artifactsSaveAttachmentRequestSchema", () => requestSchema<{ attachmentId: string }>()(z.object({
-  attachmentId: z.string().trim().min(1).describe("The attachment's id, as a message shows it after the file name: (id:<id>)."),
+  attachmentId: z.string().trim().min(1).describe("The attachment's id, as a message shows it on the file's line: [raft attachment id=<id>]."),
 })));
 
 /**

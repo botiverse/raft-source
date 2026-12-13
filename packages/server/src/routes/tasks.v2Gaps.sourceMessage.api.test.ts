@@ -23,7 +23,7 @@ import { getDb } from "../db/index";
 import { messages, serverMembers, servers, tasks, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent } from "../services/agentService";
-import { RETRACTED_DELEGATED_MESSAGE_CONTENT } from "../services/assistantSendAsOwnerService";
+import { RETRACTED_DELEGATED_MESSAGE_CONTENT } from "../services/delegatedMessageRetraction";
 import { addAgent, addHuman, createChannel } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { createServer } from "../services/serverService";

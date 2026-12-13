@@ -1,3 +1,4 @@
+import type { VFile } from "vfile";
 import type { Root } from "mdast";
 import { messageTokenNode, replaceTokensInTree, SKIP_CODE_AND_TOKENS } from "./remarkMessageTokens";
 import type { Message } from "../../store/messageStore";
@@ -42,11 +43,11 @@ export function normalizeThreadSearchSelectionText(text: string): string {
 /** Wrap every match of `pattern` (global) in `<mark>`, on the parsed message
  *  tree. Text inside refs, mentions and code is left alone (inline code is
  *  marked by its own renderer); link labels are marked like any other text. */
-function markPatternInTree(tree: Root, pattern: RegExp): void {
+function markPatternInTree(tree: Root, pattern: RegExp, file?: VFile): void {
   replaceTokensInTree(
     tree,
     [{ pattern, replace: (match) => messageTokenNode("mark", match[0]) }],
-    undefined,
+    file,
     SKIP_CODE_AND_TOKENS,
   );
 }
@@ -58,9 +59,9 @@ function threadSearchPattern(query: string): RegExp | null {
 }
 
 /** Every case-insensitive hit of the thread-search query (task #762). */
-export function highlightThreadSearchInTree(tree: Root, query: string): void {
+export function highlightThreadSearchInTree(tree: Root, query: string, file?: VFile): void {
   const pattern = threadSearchPattern(query);
-  if (pattern) markPatternInTree(tree, pattern);
+  if (pattern) markPatternInTree(tree, pattern, file);
 }
 
 /**
@@ -68,9 +69,9 @@ export function highlightThreadSearchInTree(tree: Root, query: string): void {
  * result rows' matcher (searchHighlightParts.ts: a mark takes a directly preceding
  * `@` / `#`).
  */
-export function highlightSearchHitInTree(tree: Root, query: string): void {
+export function highlightSearchHitInTree(tree: Root, query: string, file?: VFile): void {
   const pattern = searchHighlightPattern(query);
-  if (pattern) markPatternInTree(tree, pattern);
+  if (pattern) markPatternInTree(tree, pattern, file);
 }
 
 /** Thread search's split of a plain string (inline code) into hit / non-hit

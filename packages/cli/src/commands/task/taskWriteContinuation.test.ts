@@ -2,8 +2,8 @@
 // flag and a Claude runtime, the same gate as `raft message send`), through
 // the real `raft` program against a fake Server that holds each task write
 // while its script says so. Off, a held write is today's hold and
-// TASK_WRITE_HELD; on, it asks: don't do it (a) or do it as is (c), and "as
-// is" sends the identical request again.
+// TASK_WRITE_HELD; on, it asks: don't do it (a) or do it as given (c), and
+// "as given" sends the identical request again.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -223,13 +223,13 @@ const CLAIM = ["task", "claim", `${BOARD}:#7`];
 
 /** Every command that asks, the question's verbs, and what it prints when applied. */
 const WRITES = [
-  { command: "task create", argv: ["task", "create", "--target", BOARD, "--message-id", SOURCE, "--title", "Ship it"], verb: ["create", "Create"], landing: `${BOARD}:${SOURCE}`, applied: /^Created 1 task\(s\) in #proj:\n#proj:#7 /m },
-  { command: "task claim", argv: CLAIM, verb: ["claim", "Claim"], landing: `${BOARD}:#7`, applied: /^#proj:#7: claimed$/m },
-  { command: "task assign", argv: ["task", "assign", `${BOARD}:#7`, "@akko", "--reason", "Your call on the copy"], verb: ["assign", "Assign"], landing: `${BOARD}:#7`, applied: /@akko/ },
-  { command: "task unassign", argv: ["task", "unassign", `${BOARD}:#7`], verb: ["unassign", "Unassign"], landing: `${BOARD}:#7`, applied: /unassigned|no assignee|Unassigned/i },
-  { command: "task unclaim", argv: ["task", "unclaim", `${BOARD}:#7`], verb: ["release", "Release"], landing: `${BOARD}:#7`, applied: /#7/ },
-  { command: "task update", argv: ["task", "update", `${BOARD}:#7`, "--status", "in_progress"], verb: ["update", "Update"], landing: `${BOARD}:#7`, applied: /in_progress/ },
-  { command: "task amend", argv: ["task", "amend", `${BOARD}:#7`, "--title", "Renamed"], verb: ["amend", "Amend"], landing: `${BOARD}:#7`, applied: /#7|Renamed/ },
+  { command: "task create", argv: ["task", "create", "--target", BOARD, "--message-id", SOURCE, "--title", "Ship it"], verb: ["create", "Create", "created", "it"], landing: `${BOARD}:${SOURCE}`, applied: /^Created 1 task\(s\) in #proj:\n#proj:#7 /m },
+  { command: "task claim", argv: CLAIM, verb: ["claim", "Claim", "claimed", "task #7"], landing: `${BOARD}:#7`, applied: /^#proj:#7: claimed$/m },
+  { command: "task assign", argv: ["task", "assign", `${BOARD}:#7`, "@akko", "--reason", "Your call on the copy"], verb: ["assign", "Assign", "assigned", "task #7"], landing: `${BOARD}:#7`, applied: /@akko/ },
+  { command: "task unassign", argv: ["task", "unassign", `${BOARD}:#7`], verb: ["unassign", "Unassign", "unassigned", "task #7"], landing: `${BOARD}:#7`, applied: /unassigned|no assignee|Unassigned/i },
+  { command: "task unclaim", argv: ["task", "unclaim", `${BOARD}:#7`], verb: ["release", "Release", "released", "task #7"], landing: `${BOARD}:#7`, applied: /#7/ },
+  { command: "task update", argv: ["task", "update", `${BOARD}:#7`, "--status", "in_progress"], verb: ["update", "Update", "updated", "task #7"], landing: `${BOARD}:#7`, applied: /in_progress/ },
+  { command: "task amend", argv: ["task", "amend", `${BOARD}:#7`, "--title", "Renamed"], verb: ["amend", "Amend", "amended", "task #7"], landing: `${BOARD}:#7`, applied: /#7|Renamed/ },
 ] as const;
 
 test("pilot off, an older Server, another runtime: a held task write is today's hold and TASK_WRITE_HELD", async () => {
@@ -255,16 +255,17 @@ test("on: a held claim asks with a held send's question and preview (exit 10); n
   const run = await runRaft(CLAIM, server);
   const id = continuationIdOf(run);
   assert.equal(run.stdout, [
-    "New messages arrived in #proj:#7 since you last read it.",
+    "Not claimed yet: new messages arrived in #proj:#7 since you last read it.",
     "  1 unread message.",
     "  ├ Latest 1 ────────────────────────────",
     `  │ @ana  ${PRIVATE_HELD}`,
     "  └ ────────────────────────────────────────",
     `Answer with one of these (continuation ${id}, expires at 13:12 UTC):`,
-    "  a) Don't claim it",
+    "  a) Don't claim task #7",
     `     cont ${id} a`,
-    "  c) Claim it as is",
+    "  c) Claim it as given",
     `     cont ${id} c`,
+    "To do something else first, don't answer: nothing was changed.",
     "",
   ].join("\n"));
   assert.equal(run.stderr, "");
@@ -280,9 +281,11 @@ for (const write of WRITES) {
     const server = fakeServer(1);
     const run = await runRaft([...write.argv], server);
     const id = continuationIdOf(run);
-    assert.ok(run.stdout.startsWith(`New messages arrived in ${write.landing} since you last read it.\n`), run.stdout);
-    assert.ok(run.stdout.includes(`  a) Don't ${write.verb[0]} it\n`), run.stdout);
-    assert.ok(run.stdout.includes(`  c) ${write.verb[1]} it as is\n`), run.stdout);
+    // The question names what was held, the options the task, and the last line the way out that is neither.
+    assert.ok(run.stdout.startsWith(`Not ${write.verb[2]} yet: new messages arrived in ${write.landing} since you last read it.\n`), run.stdout);
+    assert.ok(run.stdout.includes(`  a) Don't ${write.verb[0]} ${write.verb[3]}\n`), run.stdout);
+    assert.ok(run.stdout.includes(`  c) ${write.verb[1]} it as given\n`), run.stdout);
+    assert.ok(run.stdout.endsWith("\nTo do something else first, don't answer: nothing was changed.\n"), run.stdout);
     assert.ok(!/\n {2}b\)/.test(run.stdout), "no b");
     assert.equal(spansNamed("cli.continuation.created").at(-1)?.attrs.command, write.command);
 
@@ -298,7 +301,8 @@ for (const write of WRITES) {
     const dropped = continuationIdOf(await runRaft([...write.argv], other));
     const none = await cont(other, dropped, "a");
     assert.equal(none.exitCode, 0, none.stderr);
-    assert.match(none.stdout, /^Your task (was not created|.+ was not applied)\.\n$/);
+    // By the command's own verb (an unassign is "Not unassigned", never the assignment's sentence), as the agent's choice.
+    assert.equal(none.stdout, `Not ${write.verb[2]}: nothing was changed.\n`);
     assert.equal(other.writes.length, 1, "no second request");
   });
 }
@@ -309,7 +313,7 @@ test("held again: asks again (fresh#2), journaled; the same answer again replays
   const again = await cont(server, first, "c");
   const second = continuationIdOf(again);
   assert.notEqual(second, first);
-  assert.match(again.stdout, /^New messages arrived in #proj:#7 since you last read it\./);
+  assert.match(again.stdout, /^Not claimed yet: new messages arrived in #proj:#7 since you last read it\./);
   const record = await journalOf(second);
   assert.deepEqual(record.journal.map((entry) => `${entry.kind}:${entry.id}`), ["step:write", "ask:fresh#1", "step:write#2"]);
   assert.equal(record.pending.askId, "fresh#2");
@@ -426,8 +430,8 @@ test("on: first-use guidance asks whether to run it (exit 10, nothing sent); c s
   // Run it: the claim is sent now and held, so the chain asks its second question.
   const held = await cont(server, id, "c");
   const again = continuationIdOf(held);
-  assert.ok(held.stdout.startsWith("New messages arrived in #proj:#7 since you last read it.\n"), held.stdout);
-  assert.ok(held.stdout.includes("  c) Claim it as is\n"), held.stdout);
+  assert.ok(held.stdout.startsWith("Not claimed yet: new messages arrived in #proj:#7 since you last read it.\n"), held.stdout);
+  assert.ok(held.stdout.includes("  c) Claim it as given\n"), held.stdout);
   assert.equal(server.writes.length, 1);
   const record = await journalOf(again);
   assert.deepEqual(record.journal.map((entry) => entry.id), ["guidance", "write"], "one chain: the guidance answer, then the write");

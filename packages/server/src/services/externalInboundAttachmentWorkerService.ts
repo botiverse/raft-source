@@ -17,10 +17,12 @@ import type {
 import {
   beginInboundExternalAttachmentMaterialization,
   claimExternalAttachmentTransferJob,
+  EXTERNAL_ATTACHMENT_TRANSFER_LEASE_MS,
   recordInboundExternalAttachmentMetadata,
   recordInboundExternalAttachmentStored,
   releaseExternalAttachmentTransferClaimQueued,
   releaseExternalAttachmentTransferClaimForRetry,
+  renewInboundExternalAttachmentTransferLease,
   terminalizeInboundExternalAttachmentUnavailable,
 } from "./externalAttachmentTransferService";
 import {
@@ -56,7 +58,8 @@ export type ExternalInboundAttachmentWorkerResult =
   | { kind: "retry"; jobId: string; reason: string; retryAt: Date }
   | { kind: "unavailable"; jobId: string; reason: string };
 
-function safeMimeType(value: string): boolean {
+/** Whether an inbound file's content type may be stored (adapters may refuse earlier with the same rule). */
+export function safeExternalInboundMimeType(value: string): boolean {
   const mime = value.split(";", 1)[0]?.trim().toLowerCase();
   return Boolean(mime)
     && mime !== "text/html"
@@ -165,13 +168,18 @@ export async function processExternalInboundAttachmentOnce(input: {
   db: Database;
   leaseOwner: string;
   dependencies: ExternalInboundAttachmentWorkerDependencies;
+  /** Claim only this provider's files (each bridge runs its own worker); absent: any provider's. */
+  provider?: string;
   signal?: AbortSignal;
+  /** How often the lease is renewed while the file is inspected and downloaded (default a third of the lease). */
+  leaseRenewIntervalMs?: number;
 }): Promise<ExternalInboundAttachmentWorkerResult> {
   const claimAt = input.dependencies.now?.() ?? currentDate();
   if (!validClock(claimAt)) throw new Error("External inbound attachment worker clock is invalid");
   const claim = await input.db.transaction((tx) => claimExternalAttachmentTransferJob(tx, {
     leaseOwner: input.leaseOwner,
     direction: "provider_inbound",
+    ...(input.provider !== undefined ? { provider: input.provider } : {}),
     now: claimAt,
   }));
   if (!claim) return { kind: "empty" };
@@ -251,6 +259,23 @@ export async function processExternalInboundAttachmentOnce(input: {
 
   let activeClaim = claim;
 
+  // A download may take longer than the lease (a large file, a slow link): the lease is renewed while this worker
+  // works on the job, so no other worker takes it mid-download. A lost lease aborts the work.
+  const leaseLost = new AbortController();
+  const signal = input.signal ? AbortSignal.any([input.signal, leaseLost.signal]) : leaseLost.signal;
+  let renewing: Promise<void> | null = null;
+  const renewal = setClockInterval(() => {
+    if (renewing) return;
+    renewing = input.db.transaction((tx) => renewInboundExternalAttachmentTransferLease(tx, claim, {
+      now: input.dependencies.now?.() ?? currentDate(),
+    })).then((held) => {
+      if (!held) leaseLost.abort();
+    }, () => undefined).finally(() => {
+      renewing = null;
+    });
+  }, input.leaseRenewIntervalMs ?? Math.floor(EXTERNAL_ATTACHMENT_TRANSFER_LEASE_MS / 3)) as ReturnType<typeof setInterval>;
+  renewal.unref?.();
+
   try {
     await requireCurrentAuthority();
     if (
@@ -284,15 +309,16 @@ export async function processExternalInboundAttachmentOnce(input: {
       }));
       return { kind: "metadata_ready", jobId: claim.job.id, assetId: work.asset.id };
     }
-    const inspected = await adapter.inspectInboundAsset({
-      authority: work.authority,
-      providerFileId: work.asset.providerFileId,
-      signal: input.signal ?? new AbortController().signal,
-    });
     const maximumFileSizeBytes = await input.dependencies.maximumFileSizeBytes(
       work.serverId,
       claimAt,
     );
+    const inspected = await adapter.inspectInboundAsset({
+      authority: work.authority,
+      providerFileId: work.asset.providerFileId,
+      signal,
+      ...(Number.isSafeInteger(maximumFileSizeBytes) && maximumFileSizeBytes > 0 ? { maximumBytes: maximumFileSizeBytes } : {}),
+    });
     if (
       !Number.isSafeInteger(maximumFileSizeBytes)
       || maximumFileSizeBytes <= 0
@@ -300,7 +326,7 @@ export async function processExternalInboundAttachmentOnce(input: {
     ) {
       throw new Error("recipient_plan_file_limit_exceeded");
     }
-    if (!safeMimeType(inspected.metadata.mimeType)) {
+    if (!safeExternalInboundMimeType(inspected.metadata.mimeType)) {
       throw new Error("provider_file_mime_disallowed");
     }
     if (claim.job.phase === "metadata") {
@@ -385,7 +411,7 @@ export async function processExternalInboundAttachmentOnce(input: {
         authority: work.authority,
         handle: inspected.downloadHandle,
         maximumBytes: Math.min(maximumFileSizeBytes, adapter.capabilities.maximumBytesPerFile),
-        signal: input.signal ?? new AbortController().signal,
+        signal,
       }),
       storage: input.dependencies.storage,
       db: input.db,
@@ -434,13 +460,20 @@ export async function processExternalInboundAttachmentOnce(input: {
             ? "occurrence_local"
             : "asset_global",
         }
-        : adapter.classifyFailure(error);
+        : adapter.classifyFailure(error, {
+          jobCreatedAt: activeClaim.job.createdAt,
+          firstAttemptAt: activeClaim.job.startedAt,
+          attempts: activeClaim.job.attempts,
+          now,
+        });
     if (failure.class === "rate_limited" || failure.class === "transient") {
       const nextAttempt = retryAt(now, failure);
       await input.db.transaction((tx) => releaseExternalAttachmentTransferClaimForRetry(tx, activeClaim, {
         errorClass: failure.reason,
         retryAt: nextAttempt,
         retryPhase: activeClaim.job.phase === "store" ? "store" : "metadata",
+        // A paused bridge's wait is not the file's: its next real attempt starts the retry window afresh.
+        ...(error instanceof InboundAttachmentPausedError ? { restartAttemptWindow: true } : {}),
         now,
       }));
       return { kind: "retry", jobId: claim.job.id, reason: failure.reason, retryAt: nextAttempt };
@@ -452,6 +485,9 @@ export async function processExternalInboundAttachmentOnce(input: {
       now,
     }));
     return { kind: "unavailable", jobId: claim.job.id, reason: failure.reason };
+  } finally {
+    clearClockInterval(renewal);
+    await renewing;
   }
 }
 
@@ -459,6 +495,8 @@ export function createExternalInboundAttachmentWorkerRuntime(input: {
   db: Database;
   leaseOwner: string;
   dependencies: ExternalInboundAttachmentWorkerDependencies;
+  /** Claim only this provider's files. */
+  provider?: string;
   intervalMs?: number;
   onResult?(result: ExternalInboundAttachmentWorkerResult): void;
   /** A tick that throws; a tick aborted by stop() is not reported. */
@@ -479,6 +517,7 @@ export function createExternalInboundAttachmentWorkerRuntime(input: {
       db: input.db,
       leaseOwner: input.leaseOwner,
       dependencies: input.dependencies,
+      ...(input.provider !== undefined ? { provider: input.provider } : {}),
       signal: tickController.signal,
     }).then((result) => input.onResult?.(result)).catch((error: unknown) => {
       if (!tickController.signal.aborted) input.onError?.(error);

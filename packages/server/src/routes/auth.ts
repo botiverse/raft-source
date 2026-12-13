@@ -1,3 +1,4 @@
+import { requestBadgeSnapshot } from "../services/notifications/badgeEvents";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import {
   completionBindingCookie,
@@ -61,7 +62,7 @@ import {
   recordAuthRefreshTrace,
   recordAuthSessionIssuedTrace,
 } from "./authRefreshTrace";
-import { sendJsonServerError } from "./errorResponse";
+import { refuseIfPrimaryUnavailable, sendJsonServerError } from "./errorResponse";
 import { previewSecurityRevoke } from "../services/securityRevokePreview";
 import {
   PROFILE_DESCRIPTION_MAX_LENGTH,
@@ -74,7 +75,6 @@ import {
   normalizeTimeFormatPreference,
   normalizeTranslationLanguageCode,
   normalizeRailTabOrder,
-  parseAssistantOtterShortcutPreference,
   refusalSentenceProblem,
   securityRevokePreviewTotals,
   parseComposerSendKeyPreference,
@@ -91,6 +91,7 @@ import {
   MAX_PROFILE_AVATAR_BYTES,
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
   PROFILE_AVATAR_TOO_LARGE_MESSAGE,
+  AVATAR_UPLOAD_FIELD,
   runSingleAvatarUpload,
   deleteReplacedUserAvatar,
   storedUserAvatarContentHash,
@@ -144,6 +145,7 @@ import {
 import type { SocialAuthMode, SocialAuthProfile, SocialAuthProvider } from "../services/socialAuthService";
 import { socialLoginAllowed } from "../edition";
 import { refuse } from "../lib/refusal";
+import { imageUploadFormRefusal } from "../lib/imageUploadFormRefusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { parseCanonicalBrowserTimezone } from "../lib/ianaTimezone";
 import { parseDisplayLanguage, parsePreferredTimezone } from "../lib/accountPreferenceParsers";
@@ -577,13 +579,6 @@ function parsePreferredTimeFormat(raw: unknown): TimeFormatPreference | null | u
 }
 
 type MessageBodyFontSizePreference = "sm" | "md" | "lg";
-
-/** #proj-assistant:#21: show the assistant's otter over every page. */
-function parseAssistantOtterVisible(raw: unknown): boolean | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "boolean") throw new Error("assistantOtterVisible must be a boolean");
-  return raw;
-}
 
 // The rail tab order: null resets to the default; an array is stored complete
 // (unknown ids dropped, missing tabs appended in their default place).
@@ -1174,7 +1169,7 @@ authRouter.post("/mobile/oauth/apple/native/authorize", async (req, res) => {
 
 authRouter.post("/mobile/oauth/start", async (req, res) => {
   try {
-    if (await rejectLegacyMobileOAuthLogin(req, res)) return;
+    if (await rejectLegacyMobileOAuthLogin(req, res, "start")) return;
     await startMobileOAuthResponse(req, res, {
       providerId: typeof req.body?.provider === "string" ? req.body.provider : "",
       mode: req.body?.mode,
@@ -1224,7 +1219,7 @@ authRouter.post("/mobile/oauth/:provider/link/start", requireAuth, async (req, r
 authRouter.post("/mobile/oauth/complete", async (req, res) => {
   if (refuseWithoutSocialLogin(res)) return;
   try {
-    if (await rejectLegacyMobileOAuthLogin(req, res)) return;
+    if (await rejectLegacyMobileOAuthLogin(req, res, "complete")) return;
     const pendingLinkToken = parsePendingLinkToken(req.body, res);
     if (pendingLinkToken === null) return;
     await completeMobileOAuthResponse(req, res, {
@@ -1611,6 +1606,7 @@ authRouter.post("/:provider/complete", async (req, res, next) => {
 
 // Login
 authRouter.post("/login", async (req, res) => {
+  if (refuseIfPrimaryUnavailable(res)) return;
   const body = parseEmailLoginRequest(req.body, res);
   if (!body) return;
   req.body = body;
@@ -1653,7 +1649,17 @@ authRouter.post("/login", async (req, res) => {
     await sendPasswordSignIn(req, res, { user: signedIn.user, session: signedIn.session, linkedProvider });
   } catch (err: any) {
     if (pendingSocialLinkErrorResponse(res, err)) return;
-    if (err instanceof userService.EmailLoginRejectedError) {
+    if (err instanceof userService.AccountSuspendedTosError) {
+      // The password verified (authenticateUser): the person is told why. 403,
+      // not 401: who they are is settled, the account is refused (like
+      // account_deletion_pending). An older client shows the sentence too.
+      attachAuthTraceIdentity(req, { userId: err.userId, source: "email_login", reason: "user_suspended_tos" });
+      const traceId = recordEmailLoginRejectedTrace("user_suspended_tos");
+      if (traceId) {
+        res.setHeader("X-Slock-Trace-Id", traceId);
+      }
+      refuse(res, 403, { code: err.code, error: err.message });
+    } else if (err instanceof userService.EmailLoginRejectedError) {
       attachAuthTraceIdentity(req, { source: "email_login", reason: err.reason });
       const traceId = recordEmailLoginRejectedTrace(err.reason);
       if (traceId) {
@@ -1859,6 +1865,7 @@ authRouter.post("/pending-link/cancel", async (req, res) => {
 
 // Refresh token
 authRouter.post("/refresh", async (req, res) => {
+  if (refuseIfPrimaryUnavailable(res)) return;
   try {
     const { refreshToken } = req.body;
     if (!refreshToken) {
@@ -1932,8 +1939,8 @@ authRouter.post("/refresh", async (req, res) => {
     });
 
     res.json({ accessToken, refreshToken: newRefreshToken });
-  } catch {
-    res.status(500).json({ error: "Token refresh failed" });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Token refresh failed", logPrefix: "[auth]", err });
   }
 });
 
@@ -2200,8 +2207,6 @@ authRouter.patch("/me", requireAuth, async (req, res) => {
       preferredTimeFormat?: TimeFormatPreference | null;
       preferredMessageBodyFontSize?: MessageBodyFontSizePreference | null;
       railTabOrder?: string[] | null;
-      assistantOtterVisible?: boolean;
-      assistantOtterShortcut?: string | null;
       composerSendKey?: StoredComposerSendKey;
       shortcutOverrides?: StoredShortcutOverrides | null;
       shareUsageData?: boolean | null;
@@ -2211,8 +2216,18 @@ authRouter.patch("/me", requireAuth, async (req, res) => {
       signupRole?: string | null;
       signupSurveyCompletedAt?: Date | null;
     } = {};
-    // Free text other people's agents read: a display name has no line break, a description only `\n`.
-    if (displayName !== undefined) profileFields.displayName = typeof displayName === "string" ? replaceAgentLineBreaks(displayName, " ") : displayName;
+    // Free text other people's agents read: a display name is one line of visible text (oneLineName.ts; refused,
+    // as at complete-profile, unless it is the stored name kept as it is), a description has only `\n`.
+    if (displayName !== undefined) {
+      if (typeof displayName === "string") {
+        const notOneLine = await userService.displayNameChangeRefusal(req.userId!, displayName);
+        if (notOneLine) {
+          refuse(res, 400, { code: "profile_display_name_invalid", error: notOneLine });
+          return;
+        }
+      }
+      profileFields.displayName = displayName;
+    }
     if (description !== undefined) {
       if (description !== null && typeof description !== "string") {
         refuse(res, 400, { code: "profile_description_invalid", error: `Description must be a string of at most ${PROFILE_DESCRIPTION_MAX_LENGTH} characters` });
@@ -2256,10 +2271,6 @@ authRouter.patch("/me", requireAuth, async (req, res) => {
       if (preferredMessageBodyFontSize !== undefined) profileFields.preferredMessageBodyFontSize = preferredMessageBodyFontSize;
       const railTabOrder = parseRailTabOrder(req.body?.railTabOrder);
       if (railTabOrder !== undefined) profileFields.railTabOrder = railTabOrder;
-      const assistantOtterVisible = parseAssistantOtterVisible(req.body?.assistantOtterVisible);
-      if (assistantOtterVisible !== undefined) profileFields.assistantOtterVisible = assistantOtterVisible;
-      const assistantOtterShortcut = parseAssistantOtterShortcutPreference(req.body?.assistantOtterShortcut);
-      if (assistantOtterShortcut !== undefined) profileFields.assistantOtterShortcut = assistantOtterShortcut;
       const composerSendKey = parseComposerSendKeyPreference(req.body?.composerSendKey);
       if (composerSendKey !== undefined) profileFields.composerSendKey = composerSendKey;
       const shortcutOverrides = parseShortcutOverridesPreference(req.body?.shortcutOverrides);
@@ -2403,6 +2414,7 @@ authRouter.post("/me/avatar", requireAuth, async (req, res) => {
       return;
     }
     await announceProfileChange(req, user);
+    void deleteReplacedUserAvatar(currentUser.avatarUrl, user.avatarUrl);
 
     res.json(user);
   } catch (err: any) {
@@ -2413,6 +2425,11 @@ authRouter.post("/me/avatar", requireAuth, async (req, res) => {
         errorCode: "PROFILE_AVATAR_TOO_LARGE",
         maxBytes: MAX_PROFILE_AVATAR_BYTES,
       });
+      return;
+    }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
       return;
     }
     if (err.message?.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
@@ -2640,6 +2657,7 @@ authRouter.post("/accept-invite", requireAuth, requireVerified, async (req, res)
           userId: req.userId!,
         });
       }
+      requestBadgeSnapshot(req.userId, "membership", io);
       if (agentOrchestrator) {
         // A promoted Guest is onboarded now: Guests skip it.
         void onboardingService.triggerNewMemberOnboarding(io, agentOrchestrator, result.serverId, req.userId!).catch((err: unknown) => {
@@ -2754,6 +2772,7 @@ invitesRouter.post("/seat-blocked", requireAuth, requireProfileSetupComplete, as
  * passive local-state cleanup.
  */
 authRouter.post("/logout", async (req, res) => {
+  if (refuseIfPrimaryUnavailable(res)) return;
   try {
     const refreshToken = typeof req.body?.refreshToken === "string" ? req.body.refreshToken : null;
     let revokedByRefresh = false;
@@ -2796,8 +2815,8 @@ authRouter.post("/logout", async (req, res) => {
       }
     }
     res.json({ ok: true });
-  } catch {
-    res.status(500).json({ error: "Logout failed" });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Logout failed", logPrefix: "[auth]", err });
   }
 });
 

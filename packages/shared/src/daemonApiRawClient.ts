@@ -189,6 +189,7 @@ const knownDaemonApiPathSegments = new Set([
   "latestExternalSender",
   "latestMsgId",
   "latestSenderName",
+  "latestSenderNoCurrentHandle",
   "latestSenderType",
   "latestSeq",
   "limit",

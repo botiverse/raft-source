@@ -156,7 +156,7 @@ test("each way out of the Agent directory queues one agent.removed for each inst
   const ordinary = await createAgent(server.id, `ordinary-${randomUUID().slice(0, 6)}`, { creatorType: "user", creatorId: owner.id });
   const foreignAgent = await createAgent(foreign.id, `foreign-${randomUUID().slice(0, 6)}`, { creatorType: "user", creatorId: owner.id });
   const assistant = await createAgent(server.id, `pa-${randomUUID().slice(0, 6)}`, {
-    creatorType: "user", creatorId: owner.id, kind: "personal_assistant",
+    creatorType: "user", creatorId: owner.id,
     afterInsert: async (tx, created) => {
       await tx.update(agents).set({ assistantOwnerUserId: owner.id }).where(eq(agents.id, created.id));
     },

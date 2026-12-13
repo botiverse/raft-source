@@ -76,6 +76,7 @@ import {
   listAgentCredentials,
   revokeAgentCredentialWithOutcome,
   resolveRequestedAgentCapabilities,
+  raftbenchScopeRefusal,
 } from "../services/agentCredentialService";
 import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMetadata } from "../services/integrationAuditService";
 import { isExternalAgentRuntime } from "@botiverse/raft-shared";
@@ -279,6 +280,11 @@ export async function agentCredentialsHandler(
       return;
     }
     const scopes = requested.scopes;
+    const raftbenchRefusal = await raftbenchScopeRefusal(agent.id, scopes);
+    if (raftbenchRefusal) {
+      refuse(res, 400, raftbenchRefusal);
+      return;
+    }
 
     let replacesCredentialId: string | null = null;
     if (body.replacesCredentialId !== undefined && body.replacesCredentialId !== null) {

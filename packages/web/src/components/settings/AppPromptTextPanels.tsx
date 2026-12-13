@@ -1,6 +1,7 @@
 // Connected Apps surfaces for the text apps add to agent prompts (#proj-apps
-// task #4): Raft's review of a published app's text edit, the developer's view
-// of that review, and an admin confirming a self-built app's agent-made edit.
+// task #4): the developer's view of platform review of a published app's text
+// edit (decided in App Admin, #proj-apps:#147), and an admin confirming a
+// self-built app's agent-made edit.
 // Both read GET /integrations/clients/:id/prompt-text. Rendered only with
 // app_prompt_text_consent on; the callers gate them.
 //
@@ -8,19 +9,14 @@
 // and confirmed text reaches each agent the next time it starts.
 
 import { useCallback, useEffect, useEffectEvent, useState } from "react";
-import type { ChangeEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Badge, Button, Textarea, helperText } from "@botiverse/raft-ui";
+import { Badge, Button } from "@botiverse/raft-ui";
 import api from "../../api/client";
-import ConfirmDialog from "../ConfirmDialog";
 import Banner from "../ui/Banner";
-import FormField from "../ui/FormField";
 import { AppPromptTextBlock, AppPromptTextComparison } from "../integrations/AppPromptText";
 import {
   appTextChangedCurrent,
   clientPromptTextPath,
-  isPromptTextReviewGoneError,
-  isPromptTextReviewStaleError,
   readClientPromptTextState,
 } from "../../lib/appPromptText";
 import type { AppPromptTextFields, ClientPromptTextState } from "../../lib/appPromptText";
@@ -58,143 +54,8 @@ function useClientPromptText(clientId: string, onFirstLoad?: (state: ClientPromp
 }
 
 /**
- * Raft's reviewer, in a Marketplace app's detail beside the data-permission
- * review: the live text against the submitted one, Approve, and Reject with a
- * required reason. Both bind to the revision shown.
- */
-export function MarketplacePromptTextReview({
-  clientId,
-  service,
-  frame,
-  onReviewed,
-}: {
-  clientId: string;
-  service: string;
-  /** The detail section to draw the review in (only when there is one). */
-  frame: (children: ReactNode) => ReactNode;
-  onReviewed?: () => Promise<void> | void;
-}) {
-  const { formatMessage } = useIntl();
-  const { state, reload } = useClientPromptText(clientId);
-  const pending = state?.canReview ? state.pending : null;
-  const [approving, setApproving] = useState(false);
-  const [rejectOpen, setRejectOpen] = useState(false);
-  const [reason, setReason] = useState("");
-  const [error, setError] = useState("");
-
-  const review = useCallback(async (decision: "approve" | "reject", rejectReason?: string) => {
-    if (!pending) return;
-    await api.post(`${clientPromptTextPath(clientId)}/review`, {
-      decision,
-      expected_revision_id: pending.id,
-      ...(decision === "reject" ? { reason: rejectReason } : {}),
-    });
-  }, [clientId, pending]);
-
-  // A stale or vanished revision: reload so the reviewer sees what is there now.
-  const staleMessage = useCallback(async (err: unknown): Promise<string | null> => {
-    if (isPromptTextReviewStaleError(err)) {
-      await reload();
-      return formatMessage({ id: "appPromptText.revisionChanged" });
-    }
-    if (isPromptTextReviewGoneError(err)) {
-      await reload();
-      return formatMessage({ id: "appPromptText.reviewGone" });
-    }
-    return null;
-  }, [formatMessage, reload]);
-
-  const handleApprove = useCallback(async () => {
-    setApproving(true);
-    setError("");
-    try {
-      await review("approve");
-      await reload();
-      await onReviewed?.();
-    } catch (err) {
-      setError((await staleMessage(err)) ?? errorText(err) ?? formatMessage({ id: "appPromptText.reviewFailed" }));
-    } finally {
-      setApproving(false);
-    }
-  }, [formatMessage, onReviewed, reload, review, staleMessage]);
-
-  const handleConfirmReject = useCallback(async () => {
-    try {
-      await review("reject", reason.trim());
-    } catch (err) {
-      throw new Error((await staleMessage(err)) ?? errorText(err) ?? formatMessage({ id: "appPromptText.reviewFailed" }));
-    }
-    setReason("");
-    await reload();
-    await onReviewed?.();
-  }, [formatMessage, onReviewed, reason, reload, review, staleMessage]);
-
-  const openReject = useCallback(() => {
-    setError("");
-    setRejectOpen(true);
-  }, []);
-  const closeReject = useCallback(() => setRejectOpen(false), []);
-  const handleReasonChange = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => setReason(event.target.value), []);
-
-  if (!pending) {
-    return error ? frame(<Banner intent="warning" density="sm">{error}</Banner>) : null;
-  }
-
-  return frame(
-    <div className="stack-y-3" data-testid="app-prompt-text-review">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="text-footnote text-foreground-muted">{formatMessage({ id: "appPromptText.reviewDescription" })}</div>
-        <Badge appearance="soft" variant="warning">{formatMessage({ id: "appPromptText.pendingReview" })}</Badge>
-      </div>
-      <AppPromptTextComparison
-        before={state?.current ?? null}
-        after={pending}
-        beforeTitle={formatMessage({ id: "appPromptText.liveNow" })}
-        afterTitle={formatMessage({ id: "appPromptText.submittedForReview" })}
-        service={service}
-      />
-      {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
-      <div className="flex flex-wrap justify-end gap-2">
-        <Button type="button" size="md" variant="outline" onClick={openReject} disabled={approving}>
-          {formatMessage({ id: "appPromptText.rejectTextUpdate" })}
-        </Button>
-        <Button type="button" size="md" variant="primary" onClick={handleApprove} loading={approving} disabled={approving}>
-          {approving
-            ? formatMessage({ id: "settings.connectedApps.appNotifications.approving" })
-            : formatMessage({ id: "appPromptText.approveTextUpdate" })}
-        </Button>
-      </div>
-      {rejectOpen ? (
-        <ConfirmDialog
-          // A dialog opened by a button takes that button's label.
-          title={formatMessage({ id: "appPromptText.rejectTextUpdate" })}
-          plainMessage
-          message={(
-            <FormField
-              label={formatMessage({ id: "appPromptText.rejectReasonLabel" })}
-              hint={helperText(formatMessage({ id: "appPromptText.rejectReasonHint" }), { why: "audience", about: "rejection reason" })}
-            >
-              <Textarea aria-required="true" value={reason} onChange={handleReasonChange} rows={3} maxLength={2000} className="resize-none" data-testid="app-prompt-text-reject-reason" />
-            </FormField>
-          )}
-          confirmLabel={formatMessage({ id: "appPromptText.rejectConfirm" })}
-          loadingLabel={formatMessage({ id: "appPromptText.rejecting" })}
-          confirmVariant="warning"
-          confirmDisabled={!reason.trim()}
-          confirmTestId="app-prompt-text-reject-confirm"
-          layer={1}
-          maxWidthClass="max-w-md"
-          onClose={closeReject}
-          onConfirm={handleConfirmReject}
-        />
-      ) : null}
-    </div>,
-  );
-}
-
-/**
  * The developer's editor. A published app: edits to the three fields go
- * through Raft review, then each Server's admins; shows the pending or the
+ * through platform review (App Admin), then each Server's admins; shows the pending or the
  * rejected revision. Any app whose current text this (source) Server hasn't
  * confirmed (an agent made the edit): a Confirm Text button, since a human
  * admin's own save counts as confirmed.

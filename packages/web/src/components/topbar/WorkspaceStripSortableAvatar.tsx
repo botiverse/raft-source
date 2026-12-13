@@ -9,7 +9,7 @@ import { WorkspaceStripCurrentMark } from "./WorkspaceStripCurrentMark";
 import { longPressOwnerProps } from "../../lib/longPressOwner";
 
 /** A strip avatar that can be dragged to reorder (a plain click still switches). */
-export function WorkspaceStripSortableAvatar({ server, isCurrent, hasUnread, otherUnread = false, shortcut, sortable, hideTooltip, onPick }: {
+export function WorkspaceStripSortableAvatar({ server, isCurrent, hasUnread, otherUnread = false, shortcut, sortable, hideTooltip, onPick, onPrewarm }: {
   server: Server;
   isCurrent: boolean;
   hasUnread: boolean;
@@ -18,6 +18,7 @@ export function WorkspaceStripSortableAvatar({ server, isCurrent, hasUnread, oth
   sortable: boolean;
   hideTooltip: boolean;
   onPick: (server: Server) => void;
+  onPrewarm?: (server: Server) => void;
 }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: server.id, disabled: !sortable });
   const dragProps = useMemo<HTMLAttributes<HTMLButtonElement> | undefined>(
@@ -36,7 +37,7 @@ export function WorkspaceStripSortableAvatar({ server, isCurrent, hasUnread, oth
       // A hold on a sortable avatar arms its drag: the avatar's tooltip leaves it alone (DS Tooltip › Touch screens).
       {...longPressOwnerProps(sortable)}
     >
-      <WorkspaceStripButton server={server} isCurrent={isCurrent} hasUnread={hasUnread} otherUnread={otherUnread} shortcut={shortcut} hideTooltip={hideTooltip} onPick={onPick} dragProps={dragProps} />
+      <WorkspaceStripButton server={server} isCurrent={isCurrent} hasUnread={hasUnread} otherUnread={otherUnread} shortcut={shortcut} hideTooltip={hideTooltip} onPick={onPick} onPrewarm={onPrewarm} dragProps={dragProps} />
       <WorkspaceStripCurrentMark on={isCurrent && !isDragging} />
     </div>
   );

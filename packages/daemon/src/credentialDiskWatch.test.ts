@@ -7,7 +7,7 @@ import path from "node:path";
 import { promptConfig } from "./testing/promptFixture";
 import { CredentialDiskWatch, limitsReleaseFor, SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS, type CredentialDiskWatchDeps } from "./credentialDiskWatch";
 import { credentialTrialsFor } from "./credentialTrials";
-import { claudeKeychainService, NODE_CREDENTIAL_FS, securityCommandEnv, type CredentialFs, type SecurityCommandRunner } from "./credentialSource";
+import { claudeKeychainService, credentialSourceFor, NODE_CREDENTIAL_FS, readCredentialAccount, securityCommandEnv, type CredentialFs, type SecurityCommandRunner } from "./credentialSource";
 import { ProviderLimitLedger, type ProviderLimitCredentialKey } from "./providerLimitLedger";
 import { writeKimiStoredToken } from "./runtimeAccountUsage/kimiTokenRefresh";
 import type { AgentConfig } from "@botiverse/raft-shared";
@@ -573,4 +573,104 @@ test("PR 3: macOS Claude's shared Keychain item is read by attributes only; its 
   await watch.check();
   expect(changes).toEqual(["claude"]);
   expect(argv.every((args) => args.join(" ") === `find-generic-password -s ${claudeKeychainService({})}`)).toBe(true);
+});
+
+// #triage:#699: Antigravity plain-file credential source & account-change detection.
+function fakeJwtWithEmail(email: string): string {
+  const header = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ email })).toString("base64url");
+  return `${header}.${payload}.sig`;
+}
+
+test("#triage:#699: Antigravity credentialSourceFor watches antigravity-oauth-token (default and GEMINI_HOME)", () => {
+  const def = credentialSourceFor("antigravity", { env: {}, homeDir: home, platform: "linux", cwd: home });
+  expect(def).toEqual({
+    runtime: "antigravity",
+    parts: [{ kind: "file", path: path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token") }],
+  });
+  const customDir = path.join(home, "custom-gemini");
+  const custom = credentialSourceFor("antigravity", { env: { GEMINI_HOME: customDir }, homeDir: home, platform: "linux", cwd: home });
+  expect(custom).toEqual({
+    runtime: "antigravity",
+    parts: [{ kind: "file", path: path.join(customDir, "antigravity-cli", "antigravity-oauth-token") }],
+  });
+});
+
+test("#triage:#699: Antigravity account reader is authoritative only on headless Linux (no D-Bus session bus) and hashes email", () => {
+  const tokenFile = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const xdgNoBus = path.join(home, "xdg-no-bus");
+  mkdirSync(xdgNoBus, { recursive: true });
+  write(tokenFile, JSON.stringify({ id_token_email: "Alice@Example.com", access_token: "ya29.secret" }));
+
+  const a1 = readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "linux", cwd: home });
+  expect(a1?.kind).toBe("known");
+  if (a1?.kind === "known") expect(a1.digest).not.toContain("alice");
+
+  // Case-insensitive match via JWT id_token fallback produces the same digest.
+  write(tokenFile, JSON.stringify({ id_token: fakeJwtWithEmail("alice@example.com") }));
+  const a2 = readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "linux", cwd: home });
+  expect(a2).toEqual(a1);
+
+  // Different email produces a different digest.
+  write(tokenFile, JSON.stringify({ id_token_email: "bob@example.com" }));
+  const b = readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "linux", cwd: home });
+  expect(b?.kind).toBe("known");
+  expect(b).not.toEqual(a1);
+
+  // Desktop keyring hosts (macOS, Windows, Linux with D-Bus session bus) fail closed (null / not_read).
+  expect(readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "darwin", cwd: home })).toBeNull();
+  expect(readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "win32", cwd: home })).toBeNull();
+  expect(readCredentialAccount("antigravity", { env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/bus" }, homeDir: home, platform: "linux", cwd: home })).toBeNull();
+  write(path.join(xdgNoBus, "bus"), "");
+  expect(readCredentialAccount("antigravity", { env: { XDG_RUNTIME_DIR: xdgNoBus }, homeDir: home, platform: "linux", cwd: home })).toBeNull();
+});
+
+test("#triage:#699: headless Linux Antigravity account switch on disk releases shared provider limit; same-account refresh keeps it", async () => {
+  const tokenFile = path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token");
+  const xdgNoBus = path.join(home, "xdg-no-bus");
+  mkdirSync(xdgNoBus, { recursive: true });
+  write(tokenFile, JSON.stringify({ id_token_email: "acct-a@example.com", access_token: "t1" }));
+
+  const h = sharedSetup({ baseEnv: () => ({ XDG_RUNTIME_DIR: xdgNoBus }), platform: "linux" });
+  h.watch.setSharedHomes(["antigravity"]);
+  h.watch.setSharedHomesActive(true);
+  const now = Date.now();
+  h.ledger.record("shared:antigravity", { attempts: 1, reason: "rate_limited", untilMs: now + 3_600_000, providerLimitKind: "quota_exhausted", recordedAtMs: now }, { host: "oar", agentId: "a1" });
+
+  // Same-account token refresh keeps the quota hold.
+  write(tokenFile, JSON.stringify({ id_token_email: "acct-a@example.com", access_token: "t2" }));
+  bumpMtime(tokenFile, 10);
+  await h.watch.check();
+  expect(h.ledger.get("shared:antigravity", now)).toBeDefined();
+
+  // Different-account login releases the quota hold after the min gap.
+  h.advance(SHARED_CREDENTIALS_CHANGE_MIN_GAP_MS);
+  write(tokenFile, JSON.stringify({ id_token_email: "acct-b@example.com", access_token: "t3" }));
+  bumpMtime(tokenFile, 20);
+  await h.watch.check();
+  expect(h.ledger.get("shared:antigravity", now)).toBeUndefined();
+});
+
+test("#proj-runtime:#146: Claude agents with CLAUDE_CODE_OAUTH_TOKEN bypass on-disk credential watch and account reader", () => {
+  write(path.join(home, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "default-acct-uuid" } }));
+  const customDir = path.join(home, "custom-claude");
+  write(path.join(customDir, ".claude.json"), JSON.stringify({ oauthAccount: { accountUuid: "custom-acct-uuid" } }));
+
+  // Baseline without direct token env (or whitespace-only) watches disk/Keychain and reads .claude.json.
+  expect(credentialSourceFor("claude", { env: {}, homeDir: home, platform: "linux", cwd: home })).not.toBeNull();
+  expect(readCredentialAccount("claude", { env: {}, homeDir: home, platform: "linux", cwd: home })?.kind).toBe("known");
+  expect(credentialSourceFor("claude", { env: { CLAUDE_CODE_OAUTH_TOKEN: "   " }, homeDir: home, platform: "linux", cwd: home })).not.toBeNull();
+  expect(readCredentialAccount("claude", { env: { CLAUDE_CODE_OAUTH_TOKEN: "   " }, homeDir: home, platform: "linux", cwd: home })?.kind).toBe("known");
+
+  for (const tokenEnv of [
+    { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" },
+    { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test", CLAUDE_CONFIG_DIR: customDir },
+    { CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort01-test" },
+    { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" },
+  ] as const) {
+    for (const platform of ["linux", "darwin"] as const) {
+      expect(credentialSourceFor("claude", { env: tokenEnv, homeDir: home, platform, cwd: home })).toBeNull();
+      expect(readCredentialAccount("claude", { env: tokenEnv, homeDir: home, platform, cwd: home })).toBeNull();
+    }
+  }
 });

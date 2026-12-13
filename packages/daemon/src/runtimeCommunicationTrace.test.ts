@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "vitest";
+import { BasicTracer } from "@botiverse/raft-shared";
+import { LocalRotatingTraceSink } from "@botiverse/raft-trace-client";
 import {
   TURN_SPAN_EVENT_BYTES_BUDGET,
   TURN_SPAN_EVENT_MAX_BYTES,
+  TURN_TARGETS_MAX,
   admitTurnSpanEvent,
   createRuntimeTraceCounters,
   deliveredConversationsOf,
   noteDeliveredConversations,
   noteRaftMessageSendOutcome,
+  noteTurnInputs,
   rootConversationTarget,
   runtimeTraceCounterAttrs,
 } from "./runtimeCommunicationTrace";
@@ -157,4 +164,89 @@ test("a retry into the open turn adds its messages' conversations", () => {
   noteDeliveredConversations(counters, [inChannel("ch-2", "random")]);
   assert.deepEqual([...(counters.deliveredConversations?.conversationIds ?? [])], ["ch-1", "ch-2"]);
   assert.deepEqual(deliveredConversationsOf([inChannel("ch-3", "ops")])?.rootTargets, new Set(["#ops"]));
+});
+
+// #wg-worker-agent:#3: a turn's span says which conversations and tasks it
+// handled, as ids only, so turns join to tasks for work-time analysis.
+test("a turn records the conversations and task refs delivered into it, ids only, capped", () => {
+  const threadMessage: AgentMessage = {
+    ...exampleMessage,
+    message_id: "aaaa0000-0000-4000-8000-000000000001",
+    channel_id: "22222222-2222-4222-8222-222222222222",
+    channel_name: "thread-aaaa0000",
+    channel_type: "thread",
+    parent_channel_id: "11111111-1111-4111-8111-111111111111",
+    parent_channel_name: "eng-secret-name",
+    parent_channel_type: "channel",
+    content: "secret thread body",
+  };
+  const taskMessage: AgentMessage = {
+    ...exampleMessage,
+    message_id: "aaaa0000-0000-4000-8000-000000000002",
+    channel_id: "33333333-3333-4333-8333-333333333333",
+    channel_name: "task-7",
+    channel_type: "thread",
+    parent_channel_id: "11111111-1111-4111-8111-111111111111",
+    parent_channel_name: "eng-secret-name",
+    parent_channel_type: "channel",
+    task_conversation_number: 7,
+    content: "secret task body",
+  };
+  const dmMessage: AgentMessage = {
+    ...exampleMessage,
+    message_id: "aaaa0000-0000-4000-8000-000000000003",
+    channel_id: "44444444-4444-4444-8444-444444444444",
+    channel_name: "peer-secret-name",
+    channel_type: "dm",
+    content: "secret dm body",
+  };
+  const taskHost: AgentMessage = { ...exampleMessage, channel_id: "55555555-5555-4555-8555-555555555555", message_id: "aaaa0000-0000-4000-8000-000000000004", task_number: 9, source_tasks: [{ number: 9, status: "todo", assignee_type: null, assignee_id: null, assignee_name: null }, { number: 11, status: "todo", assignee_type: null, assignee_id: null, assignee_name: null }] };
+
+  const counters = createRuntimeTraceCounters();
+  assert.deepEqual(runtimeTraceCounterAttrs({ runtimeTraceCounters: counters }).turn_input_count, undefined, "no delivered message, no attributes");
+  noteDeliveredConversations(counters, [threadMessage, taskMessage]);
+  // A retry into the open turn names its messages again; a steer adds more.
+  noteDeliveredConversations(counters, [threadMessage]);
+  const madeUp: AgentMessage = { ...exampleMessage, message_id: undefined, channel_id: "worker-item", channel_type: "dm", sender_type: "system", content: "secret worker item" };
+  noteTurnInputs(counters.turnInputs, [dmMessage, taskHost, exampleThirdPartyEvent(5), madeUp]);
+
+  const attrs = runtimeTraceCounterAttrs({ runtimeTraceCounters: counters });
+  assert.equal(attrs.turn_input_count, 6, "made-up inputs and app events count, and name no target");
+  assert.equal(attrs.turn_targets, "thread:22222222-2222-4222-8222-222222222222,task:11111111-1111-4111-8111-111111111111#7,dm:44444444-4444-4444-8444-444444444444,channel:55555555-5555-4555-8555-555555555555");
+  assert.equal(attrs.turn_targets_count, 4);
+  assert.equal(attrs.turn_task_refs, "11111111-1111-4111-8111-111111111111#7,55555555-5555-4555-8555-555555555555#9,55555555-5555-4555-8555-555555555555#11");
+  assert.equal(attrs.turn_task_refs_count, 3);
+  assert.equal(attrs.turn_targets_capped, false);
+  const text = JSON.stringify(attrs);
+  for (const secret of ["secret", "eng-secret-name", "peer-secret-name", "richard", "general"]) assert.equal(text.includes(secret), false, secret);
+
+  const many = createRuntimeTraceCounters();
+  noteTurnInputs(many.turnInputs, Array.from({ length: TURN_TARGETS_MAX + 5 }, (_, i) => ({ ...taskMessage, message_id: `m-${i}`, task_conversation_number: i + 1 })));
+  const capped = runtimeTraceCounterAttrs({ runtimeTraceCounters: many });
+  assert.equal(String(capped.turn_targets).split(",").length, TURN_TARGETS_MAX);
+  assert.equal(String(capped.turn_task_refs).split(",").length, TURN_TARGETS_MAX);
+  assert.equal(capped.turn_targets_count, TURN_TARGETS_MAX + 5);
+  assert.equal(capped.turn_targets_capped, true);
+  assert.equal(capped.turn_input_count, TURN_TARGETS_MAX + 5);
+});
+
+test("the turn's target attributes pass the daemon trace sink as written", () => {
+  const machineDir = mkdtempSync(path.join(os.tmpdir(), "raft-turn-targets-sink-"));
+  try {
+    const sink = new LocalRotatingTraceSink({ machineDir });
+    const tracer = new BasicTracer({ sink });
+    const counters = createRuntimeTraceCounters();
+    noteTurnInputs(counters.turnInputs, [{ ...exampleMessage, channel_type: "thread", channel_id: "66666666-6666-4666-8666-666666666666", parent_channel_id: "11111111-1111-4111-8111-111111111111", task_conversation_number: 3 }]);
+    tracer.startSpan("daemon.runtime.turn", { surface: "daemon" }).end("ok", { attrs: runtimeTraceCounterAttrs({ runtimeTraceCounters: counters }) });
+    assert.deepEqual(sink.getWriteFailureStats().droppedAttrNames, {});
+    const traceDir = path.join(machineDir, "traces");
+    const file = readdirSync(traceDir).find((f) => f.endsWith(".jsonl"))!;
+    const record = JSON.parse(readFileSync(path.join(traceDir, file), "utf8").trim());
+    assert.equal(record.attrs.turn_targets, "task:11111111-1111-4111-8111-111111111111#3");
+    assert.equal(record.attrs.turn_task_refs, "11111111-1111-4111-8111-111111111111#3");
+    assert.equal(record.attrs.turn_input_count, 1);
+    assert.equal(record.attrs.turn_targets_capped, false);
+  } finally {
+    rmSync(machineDir, { recursive: true, force: true });
+  }
 });

@@ -8,6 +8,7 @@ import type { CliContinuationOptions } from "../commands/continuation/_runtime";
 import type { CliIo } from "./io";
 import { defaultCliIo } from "./io";
 import { CliError, listedCliErrorCode } from "./errors";
+import { outside, outsideOneLine } from "./outsideText";
 
 export interface CommandContext {
   io: CliIo;
@@ -75,7 +76,8 @@ export function createCommandContext(options: CommandRuntimeOptions = {}): Comma
         if (err instanceof AgentBootstrapError) {
           throw new CliError({
             code: listedCliErrorCode(err.code),
-            message: err.message,
+            // One sentence of Raft's around a path, an env value (RAFT_PROFILE) or what the file system said: shown on one line.
+            message: outside`${outsideOneLine(err.message)}`,
             cause: err,
             suggestedNextAction: bootstrapSuggestedNextAction(err.code),
           });

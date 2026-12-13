@@ -443,7 +443,7 @@ export async function verifySecondFactorSignIn<T>(
       }
       await releaseSecondFactorAttempt(tx, userId, now);
       recoveryCancelled = await autoCancelRecoveryInTransaction(tx, userId, now);
-      const result = await finish(tx, proofForSecondFactorVerified(consumed, method));
+      const result = await finish(tx, proofForSecondFactorVerified(consumed, method, passkey?.passkeyId));
       return { context, userId, method, result, backupCodesRemaining };
     });
     if (counterRegressed) await sendPasskeyCounterWarning(userId);

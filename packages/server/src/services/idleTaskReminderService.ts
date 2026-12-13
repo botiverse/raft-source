@@ -65,6 +65,7 @@ import {
 
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, agentTaskNudges, agentTaskNudgeSends, channels, servers, users } from "../db/schema";
+import { isLiveAgentRow, isLiveUserRow } from "../platform/actors";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { resolveAgentTaskSurfaces, type AgentTaskSurface } from "./agentAssignedTaskSurfaces";
 import * as agentService from "./agentService";
@@ -652,14 +653,18 @@ async function loadActorHandles(keys: readonly ActorKey[], executor: DatabaseExe
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   const validUserIds = userIds.filter((id) => uuid.test(id));
   const validAgentIds = agentIds.filter((id) => uuid.test(id));
+  // Only a live account's name is a handle (platform/actors.ts): anyone else is not named, and the line reads as it does for no actor.
   if (validUserIds.length > 0) {
-    for (const row of await executor.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, validUserIds))) {
-      if (row.name) handles.set(`user:${row.id}`, row.name);
+    for (const row of await executor.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(inArray(users.id, validUserIds))) {
+      if (isLiveUserRow(row)) handles.set(`user:${row.id}`, row.name);
     }
   }
   if (validAgentIds.length > 0) {
-    for (const row of await executor.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, validAgentIds))) {
-      if (row.name) handles.set(`agent:${row.id}`, row.name);
+    const rows = await executor.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+      .innerJoin(servers, eq(servers.id, agents.serverId))
+      .where(inArray(agents.id, validAgentIds));
+    for (const row of rows) {
+      if (row.name && isLiveAgentRow(row)) handles.set(`agent:${row.id}`, row.name);
     }
   }
   return handles;
@@ -699,8 +704,16 @@ export async function computeIdleTaskReminder(input: {
   rulesShown?: boolean;
   /** Worker v1: the agent's running Workers and what each holds (a task conversation, or a thread). */
   runningWorkers?: ReadonlyArray<{ name: string; object: string }>;
+  /**
+   * The writing of the notice and of each item's `why`: what the Computer
+   * that asks declared on its request (requestMessageFrames). The notice
+   * exists only as the answer to that request; a caller without one passes
+   * false (the writing from before).
+   */
+  messageFrames: boolean;
   now?: Date;
 }): Promise<IdleTaskReminderResult> {
+  const frames = input.messageFrames;
   const freshSession = input.freshSession === true;
   const backgroundTasks = Math.max(0, Math.floor(input.backgroundTasks ?? 0));
   const runningWorkers = input.runningWorkers ?? [];
@@ -840,7 +853,7 @@ export async function computeIdleTaskReminder(input: {
     title: task.title,
     status: task.status,
     reason: decision.reason,
-    why: formatIdleTaskReminderWhy(decision.why),
+    why: formatIdleTaskReminderWhy(decision.why, frames),
   }));
   const backlog: AgentApiTaskIdleNudgeBacklogItem[] = (await listAssignedTasks(surfaces, input.agentId, activeSince, BACKLOG_STATUS))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -857,7 +870,7 @@ export async function computeIdleTaskReminder(input: {
     backlogActive: IDLE_TASK_REMINDER_BACKLOG_ACTIVE,
     rules: input.rulesShown !== true,
   };
-  const text = formatIdleTaskReminderNotice(noticeInput);
+  const text = formatIdleTaskReminderNotice(noticeInput, frames);
   return trace({ send: true, items, backlog, text, rules: idleTaskReminderNoticeHasRules(noticeInput) }, {
     openTasks: open.length,
     taskIds: listed.map(({ task }) => task.id),

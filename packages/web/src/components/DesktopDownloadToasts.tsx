@@ -6,6 +6,7 @@ import type { DesktopDownloadId, DesktopDownloadState, DesktopDownloadsBridge } 
 import { getDesktopBridge } from "../utils/desktopBridge";
 import { desktopDownloads, noteDesktopDownloadState } from "../utils/desktopDownloads";
 import { closeToast, isOtherToastShowing, showToast, updateToast } from "./toastBridge";
+import { downloadsPanelAvailable, openDownloadsPanel } from "../features/downloads/downloadsPanelStore";
 
 // How Raft Desktop says what happens to a download it saves itself.
 //
@@ -93,10 +94,18 @@ export function desktopDownloadToast(
       close();
       void downloads.open(state.id);
     } : undefined;
+    // The Downloads panel (#triage:#786), where every download is: a link under the text, on a desktop that has it.
+    const moreLink = downloadsPanelAvailable() ? {
+      label: formatMessage({ id: "desktop.download.viewAll" }),
+      onClick: () => {
+        close();
+        openDownloadsPanel();
+      },
+    } : undefined;
     return {
       type: "success",
       title: formatMessage({ id: "desktop.download.done" }, { file }),
-      data: { fileTitle: { messageId: "desktop.download.done", file, ...(open ? { open } : {}) } },
+      data: { fileTitle: { messageId: "desktop.download.done", file, ...(open ? { open } : {}) }, ...(moreLink ? { moreLink } : {}) },
       actionProps: {
         children: formatMessage({ id: showInFolderMessageId(options.platform) }),
         onClick: () => {

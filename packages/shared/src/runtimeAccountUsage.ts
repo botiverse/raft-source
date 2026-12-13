@@ -28,6 +28,16 @@ export function isRuntimeAccountUsageProvider(value: unknown): value is RuntimeA
  */
 export const DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY = "machine:runtime-account-usage:antigravity";
 
+/**
+ * Capability advertised by a Computer daemon whose Antigravity usage reader
+ * serves automatic background refreshes (`scheduled`, `stale_or_missing`,
+ * post-login) in addition to explicit `manual` checks (OAR 0.142.0+, #oar-raft:#93).
+ * Older Computers (1.25.19 / 1.48.0) advertise only
+ * `DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY` and refuse non-manual
+ * Antigravity refreshes, so the server keeps them manual-only until upgraded.
+ */
+export const DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO = "machine:runtime-account-usage:antigravity-auto";
+
 /** The daemon capability a provider's usage read needs; none for the providers every current Computer reads. */
 const RUNTIME_ACCOUNT_USAGE_PROVIDER_CAPABILITIES: Partial<Record<RuntimeAccountUsageProvider, string>> = {
   antigravity: DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
@@ -39,6 +49,20 @@ export function runtimeAccountUsageReadableWith(provider: RuntimeAccountUsagePro
   if (!needed) return true;
   for (const capability of daemonCapabilities) if (capability === needed) return true;
   return false;
+}
+
+/**
+ * Whether a Computer with these daemon capabilities accepts automatic
+ * background refreshes (`scheduled`, `stale_or_missing`, post-login) for this
+ * provider. Older Computers without `DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO`
+ * stay manual-only for Antigravity so they neither wipe cache (`1.25.19`) nor
+ * burn a 2-minute refresh cooldown on a dropped check (`1.48.0`).
+ */
+export function runtimeAccountUsageAutoRefreshableWith(provider: RuntimeAccountUsageProvider, daemonCapabilities: Iterable<string>): boolean {
+  const caps = [...daemonCapabilities];
+  if (!runtimeAccountUsageReadableWith(provider, caps)) return false;
+  if (provider !== "antigravity") return true;
+  return caps.includes(DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO);
 }
 
 /**
@@ -55,11 +79,28 @@ export function isRuntimeAccountUsageFolderProvider(value: unknown): value is Ru
   return value === "codex" || value === "claude";
 }
 
-/** The env var that gives such an agent a key instead of a signed-in account: it has no account folder to read. */
+/**
+ * Legacy single-key map kept for export compatibility; superseded by
+ * `RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV`.
+ */
 export const RUNTIME_ACCOUNT_USAGE_API_KEY_ENV = {
   codex: "OPENAI_API_KEY",
   claude: "ANTHROPIC_AUTH_TOKEN",
 } as const satisfies Record<RuntimeAccountUsageFolderProvider, string>;
+
+/**
+ * Env vars that give such an agent a direct credential (API key or OAuth token)
+ * instead of a signed-in account folder: it has no on-disk account folder to read.
+ */
+export const RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV = {
+  codex: ["OPENAI_API_KEY"],
+  claude: [
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+  ],
+} as const satisfies Record<RuntimeAccountUsageFolderProvider, readonly string[]>;
 
 /** The env var names an `accountHomes` entry may carry for a provider: `HOME` and its folder key, nothing else. */
 export function runtimeAccountUsageFolderEnvNames(provider: RuntimeAccountUsageFolderProvider): readonly [string, string] {
@@ -73,8 +114,8 @@ const ACCOUNT_HOME_ENV_VALUE_MAX = 4096;
 /**
  * One account folder the server asks a Computer to read on a refresh: the
  * agents (on that Computer, on this provider, on its default provider and
- * without an API key) whose env vars set `HOME` or the folder key, and those
- * env vars as the agents set them (only those two names).
+ * without a direct credential env) whose env vars set `HOME` or the folder key,
+ * and those env vars as the agents set them (only those two names).
  */
 export type RuntimeAccountUsageAccountHome = {
   agentIds: string[];
@@ -773,6 +814,33 @@ export function allModelsUsageAccount(account: RuntimeAccountUsageAccount): { ac
     && !kept.some((window) => window.status === "limit_reached")
     && account.windows.some((window) => !kept.includes(window) && window.status === "limit_reached");
   return { account: { ...account, ...(limitOnlyLeftOut ? { health: "ok" as const } : {}), windows: kept }, modelLine };
+}
+
+/**
+ * What is left of a Computer's account for one agent: its one account
+ * without `agentIds` (never an agent's own folder's), with the windows that agent counts
+ * against. An Antigravity agent whose model group Raft can tell
+ * (runtimeUsageModelGroupOf) gets that group's windows when the account
+ * reports them; otherwise the windows every usage summary counts
+ * (allModelsUsageAccount). Claude windows from Computers before window scope
+ * are read with their model first (inferClaudeUsageWindowScopes). The
+ * windows keep the Computer's names and order: a reader shows them as given,
+ * never picks them by name (#wg-agent-migration:#46). Null: not exactly one
+ * account without `agentIds`.
+ */
+export function agentRuntimeUsageAccount(
+  snapshot: RuntimeAccountUsageSnapshot,
+  agent: { runtime: string; model?: string | null },
+): RuntimeAccountUsageAccount | null {
+  // Exactly one account without `agentIds`: never an agent's own folder's
+  // (another agent's usage, and agent ids the viewer may not see), and never
+  // defaultRuntimeUsageAccount's fallback to the first account.
+  const defaults = inferClaudeUsageWindowScopes(snapshot).accounts.filter((entry) => entry.agentIds === undefined);
+  if (defaults.length !== 1) return null;
+  const account = defaults[0]!;
+  const group = runtimeUsageModelGroupOf(agent.runtime, agent.model);
+  const groupWindows = group ? account.windows.filter((window) => isRuntimeUsageModelGroupWindow(window, group)) : [];
+  return groupWindows.length > 0 ? { ...account, windows: groupWindows } : allModelsUsageAccount(account).account;
 }
 
 /**

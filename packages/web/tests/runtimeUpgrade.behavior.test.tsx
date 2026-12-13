@@ -10,10 +10,15 @@
 // A press runs it once, says "Upgrading…" meanwhile, then one plain sentence per outcome.
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { IntlProvider } from "react-intl";
 import type { RuntimeAuthStatus, RuntimeUpdateCheck, RuntimeUpgradeResult } from "@botiverse/raft-shared";
 
+import { mergedMessages } from "../src/i18n/messages";
 import { TestIntlProvider } from "./helpers/intl";
+import MachineRuntimeChips from "../src/components/machine/MachineRuntimeChips";
+import { MuseTrainingNotice } from "../src/components/machine/MuseTrainingNotice";
+import { museTrainingNoticeMessageId } from "../src/components/machine/museTrainingNoticeCopy";
 import RuntimeSignInNotice from "../src/components/machine/RuntimeSignInNotice";
 import { RuntimeUsageSurface } from "../src/components/machine/RuntimeUsageSurface";
 import type { SurfaceAuth } from "../src/components/machine/RuntimeUsageSurface";
@@ -244,6 +249,7 @@ test("one plain sentence per outcome", () => {
     [{ kind: "done", result: { kind: "current", version: "1.1.0" } }, "machine.runtimeUpgrade.currentVersion", "success"],
     [{ kind: "done", result: { kind: "unchanged", version: "1.0.0" } }, "machine.runtimeUpgrade.unchanged", "warning"],
     [{ kind: "done", result: { kind: "failed", exitCode: 1 } }, "machine.runtimeUpgrade.failed", "warning"],
+    [{ kind: "done", result: { kind: "broken", exitCode: null } }, "machine.runtimeUpgrade.broken", "warning"],
     [{ kind: "done", result: { kind: "unsupported", reason: "unsupported_installation" } }, "machine.runtimeUpgrade.unsupportedInstallation", "warning"],
     [{ kind: "done", result: { kind: "unsupported", reason: "requires_terminal" } }, "machine.runtimeUpgrade.requiresTerminal", "warning"],
     [{ kind: "done", result: { kind: "not_installed" } }, "machine.runtimeAuth.error.notInstalled", "warning"],
@@ -258,4 +264,244 @@ test("one plain sentence per outcome", () => {
     assert.equal(copy?.tone, tone, id);
   }
   assert.equal(runtimeUpgradeCopy({ kind: "running" }), null, "nothing is said while it runs");
+});
+
+test("a broken outcome tells the person to reinstall and stays visible on the card, form, and picker even after rescan drops upgradableRuntimes", async () => {
+  // 1. Computer page card: orange reinstall guidance, no Upgrade link.
+  card({ state: { kind: "done", result: { kind: "broken", exitCode: null } }, onUpgrade: () => {} });
+  assert.equal(
+    screen.getByTestId("runtime-upgrade-outcome").textContent,
+    "Claude Code's updater failed and Claude Code can no longer run. Reinstall Claude Code on this Computer.",
+  );
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "reinstall cannot be fixed by pressing Upgrade again");
+  cleanup();
+
+  // 2. Agent form: stays visible after client.invalidate() refreshes view with upgradableRuntimes: [].
+  let currentView: RuntimeAuthView = OFFERED;
+  const http = {
+    get: async <T,>() => currentView as T,
+    post: async <T,>() => {
+      currentView = {
+        ...OFFERED,
+        upgradableRuntimes: [],
+        status: { collectedAt: "2026-11-16T10:05:00.000Z", runtimes: { claude: { kind: "unavailable", reason: "not_installed" } } },
+      };
+      return { result: { kind: "broken", exitCode: null } } as T;
+    },
+  };
+  const socket = { current: () => null, onReplaced: () => () => {} };
+  const client = new RuntimeAuthClient(http, socket);
+  sourceLine(client);
+  fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
+  const formOutcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.equal(
+    formOutcome.textContent,
+    "Upgrade didn't finish and Claude Code can no longer run; reinstall Claude Code on this Computer.",
+  );
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "broken outcome is not retryable");
+  cleanup();
+
+  // 3. Runtime picker notice: upgrading a too-old CLI that breaks keeps the reinstall guidance + install command.
+  let pickerView: RuntimeAuthView = {
+    ...OFFERED,
+    status: { collectedAt: "2026-11-16T10:00:00.000Z", runtimes: { claude: { kind: "unavailable", reason: "version_unsupported" } } },
+  };
+  const pickerClient = new RuntimeAuthClient({
+    get: async <T,>() => pickerView as T,
+    post: async <T,>() => {
+      pickerView = {
+        ...OFFERED,
+        upgradableRuntimes: [],
+        status: { collectedAt: "2026-11-16T10:05:00.000Z", runtimes: { claude: { kind: "unavailable", reason: "not_installed" } } },
+      };
+      return { result: { kind: "broken", exitCode: null } } as T;
+    },
+  }, socket);
+  render(
+    <TestIntlProvider>
+      <RuntimeSignInNotice serverId="s1" machineId="m1" machineName="studio" runtimeId="claude" enabled client={pickerClient} />
+    </TestIntlProvider>,
+  );
+  fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
+  const pickerOutcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.equal(
+    pickerOutcome.textContent,
+    "Claude Code's updater failed and Claude Code can no longer run. Reinstall Claude Code on this Computer.",
+  );
+  assert.ok(screen.queryByTestId("runtime-picker-install-line") !== null, "install command is shown beside the reinstall guidance");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null);
+});
+
+test("RuntimeSignInNotice suppresses Upgrade + too-old copy during the stale async rescan window and clears broken after reinstall", async () => {
+  const socket = { current: () => null, onReplaced: () => () => {} };
+  const bodies: unknown[] = [];
+  let pickerView: RuntimeAuthView = {
+    ...OFFERED,
+    status: { collectedAt: "2026-11-16T10:00:00.000Z", runtimes: { claude: { kind: "unavailable", reason: "version_unsupported" } } },
+  };
+  const pickerClient = new RuntimeAuthClient({
+    get: async <T,>() => pickerView as T,
+    post: async <T,>(_url: string, body?: unknown) => {
+      bodies.push(body);
+      // Stale window: view has NOT updated from rescan yet, still reports version_unsupported + upgradable.
+      return { result: { kind: "broken", exitCode: null } } as T;
+    },
+  }, socket);
+  render(
+    <TestIntlProvider>
+      <RuntimeSignInNotice serverId="s1" machineId="m1" machineName="studio" runtimeId="claude" enabled client={pickerClient} />
+    </TestIntlProvider>,
+  );
+  fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
+  const outcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.equal((bodies[0] as { brokenOutcome?: boolean })?.brokenOutcome, true, "client opts into brokenOutcome");
+  assert.match(outcome.textContent ?? "", /Reinstall Claude Code/);
+  const bannerText = screen.getByTestId("runtime-picker-cli-unavailable").textContent ?? "";
+  assert.doesNotMatch(bannerText, /too old to sign in from here/, "stale version_unsupported line must not appear beside broken");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "Upgrade button must not remain clickable beside broken");
+  assert.ok(screen.queryByTestId("runtime-picker-install-line") !== null);
+
+  // User reinstalls Claude and rescans -> view recovers to logged_in -> broken warning clears.
+  pickerView = {
+    ...OFFERED,
+    status: { collectedAt: "2026-11-16T10:10:00.000Z", runtimes: { claude: { kind: "logged_in" } } },
+  };
+  await act(async () => { pickerClient.invalidate("s1", "m1"); });
+  assert.ok(screen.queryByTestId("runtime-picker-cli-unavailable") === null, "broken banner clears once runtime recovers");
+});
+
+test("when offered flips false after a retryable failure, the outcome stays visible without a clickable Retry or Upgrade button", async () => {
+  // Card: error/internal normally allows retry, but not once offered is false.
+  card({ state: { kind: "done", result: { kind: "error", code: "internal" } }, onUpgrade: () => {}, offered: false });
+  assert.equal(screen.getByTestId("runtime-upgrade-outcome").textContent, "Couldn't upgrade Claude Code. Try again.");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "Upgrade link hidden once offered is false");
+  cleanup();
+
+  // Form: failed (e.g. rolling-deploy downgraded broken -> failed) drops Retry once rescan removes runtime from upgradableRuntimes.
+  let currentView: RuntimeAuthView = OFFERED;
+  const client = new RuntimeAuthClient({
+    get: async <T,>() => currentView as T,
+    post: async <T,>() => {
+      currentView = { ...OFFERED, upgradableRuntimes: [] };
+      return { result: { kind: "failed", exitCode: null } } as T;
+    },
+  }, { current: () => null, onReplaced: () => () => {} });
+  sourceLine(client);
+  fireEvent.click(await screen.findByTestId("runtime-upgrade-action"));
+  const outcome = await screen.findByTestId("runtime-upgrade-outcome");
+  assert.equal(outcome.textContent, "Upgrade didn't finish.");
+  assert.ok(screen.queryByTestId("runtime-upgrade-action") === null, "Retry hidden once offered flips false");
+});
+
+test("MachineRuntimeChips keeps showing the broken reinstall warning after rescan removes the broken runtime from machineRuntimeIds", async () => {
+  const client = new RuntimeAuthClient({
+    get: async <T,>() => OFFERED as T,
+    post: async <T,>() => ({ result: { kind: "broken", exitCode: null } }) as T,
+  }, { current: () => null, onReplaced: () => () => {} });
+  await client.upgradeRuntime("s1", "m1", "claude");
+  const { rerender } = render(
+    <TestIntlProvider>
+      <MachineRuntimeChips
+        machineId="m1"
+        machineRuntimeIds={["codex"]}
+        serverId="s1"
+        canViewRuntimeAccountUsage
+        runtimeAuthClient={client}
+      />
+    </TestIntlProvider>,
+  );
+  assert.equal(
+    screen.getByTestId("runtime-upgrade-outcome").textContent,
+    "Claude Code's updater failed and Claude Code can no longer run. Reinstall Claude Code on this Computer.",
+  );
+
+  // Once Claude is reinstalled and returns in machineRuntimeIds, the chips-level warning clears.
+  rerender(
+    <TestIntlProvider>
+      <MachineRuntimeChips
+        machineId="m1"
+        machineRuntimeIds={["claude", "codex"]}
+        serverId="s1"
+        canViewRuntimeAccountUsage
+        runtimeAuthClient={client}
+      />
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.queryByTestId("runtime-upgrade-outcome") === null);
+});
+
+test("MuseTrainingNotice (#oar-raft:#102) always renders Meta training copy and appends local-off only when trainingOptIn === false", async () => {
+  assert.equal(museTrainingNoticeMessageId(undefined), "runtime.muse.trainingNotice");
+  assert.equal(museTrainingNoticeMessageId(true), "runtime.muse.trainingNotice");
+  assert.equal(museTrainingNoticeMessageId(false), "runtime.muse.trainingNoticeLocalOff");
+
+  const { rerender } = render(
+    <IntlProvider locale="en" messages={mergedMessages("en")}>
+      <MuseTrainingNotice />
+    </IntlProvider>,
+  );
+  const defaultText = screen.getByTestId("muse-training-notice").textContent ?? "";
+  assert.match(defaultText, /Meta uses your code and context for training/i);
+  assert.doesNotMatch(defaultText, /turned off locally/i);
+
+  rerender(
+    <IntlProvider locale="en" messages={mergedMessages("en")}>
+      <MuseTrainingNotice trainingOptIn={false} />
+    </IntlProvider>,
+  );
+  const localOffText = screen.getByTestId("muse-training-notice").textContent ?? "";
+  assert.match(localOffText, /Meta uses your code and context for training/i);
+  assert.match(localOffText, /turned off locally/i);
+
+  rerender(
+    <IntlProvider locale="zh-cn" messages={mergedMessages("zh-cn")}>
+      <MuseTrainingNotice trainingOptIn={false} />
+    </IntlProvider>,
+  );
+  const zhText = screen.getByTestId("muse-training-notice").textContent ?? "";
+  assert.match(zhText, /Meta 训练/);
+  assert.match(zhText, /本机已关闭/);
+  cleanup();
+
+  // Inside RuntimeSignInNotice: always shown for muse even when enabled=false or local trainingOptIn=false, never for other runtimes.
+  const viewLocalOff: RuntimeAuthView = {
+    status: {
+      collectedAt: "2026-12-08T00:00:00Z",
+      runtimes: {
+        muse: { kind: "logged_in", account: { methodLabel: "accountLogin", trainingOptIn: false } },
+      },
+    },
+    availability: "ok",
+    runtimes: ["muse"],
+    logoutRuntimes: ["muse"],
+    canAct: true,
+  };
+  const museClient = new RuntimeAuthClient(
+    { get: async <T,>() => viewLocalOff as T, post: async <T,>() => ({} as T) },
+    { current: () => null, onReplaced: () => () => {} },
+  );
+  const picker = render(
+    <TestIntlProvider>
+      <RuntimeSignInNotice serverId="s1" machineId="m1" machineName="dev-box" runtimeId="muse" enabled={false} client={museClient} />
+    </TestIntlProvider>,
+  );
+  assert.match(screen.getByTestId("muse-training-notice").textContent ?? "", /Meta uses your code and context for training/i);
+
+  picker.rerender(
+    <TestIntlProvider>
+      <RuntimeSignInNotice serverId="s1" machineId="m1" machineName="dev-box" runtimeId="muse" enabled={true} client={museClient} />
+    </TestIntlProvider>,
+  );
+  await waitFor(() => {
+    const text = screen.getByTestId("muse-training-notice").textContent ?? "";
+    assert.match(text, /Meta uses your code and context for training/i);
+    assert.match(text, /turned off locally/i);
+  });
+
+  picker.rerender(
+    <TestIntlProvider>
+      <RuntimeSignInNotice serverId="s1" machineId="m1" machineName="dev-box" runtimeId="codex" enabled={false} client={museClient} />
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.queryByTestId("muse-training-notice") === null, "no Muse training notice for codex");
 });

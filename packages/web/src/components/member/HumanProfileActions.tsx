@@ -153,6 +153,7 @@ function RemoveMemberConfirmDialog({
       confirmDisabled={impact.kind === "loading"}
       confirmTestId="human-remove-member-confirm"
       chromeLocale="active"
+      outageCopy="revoke"
       onConfirm={confirm}
       onClose={onClose}
     />

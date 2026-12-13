@@ -13,13 +13,6 @@
       "compose/shared/src/commonMain/kotlin/build/raft/app/RaftHomeComponents.kt (homeChannelRowMarks quietLabel)"
     ]
   },
-  "knownGaps": [
-    {
-      "client": "app",
-      "reason": "adopt decision (artin 10-29): the app's grey count shows one number (the unread, else the threads).",
-      "followUp": "#proj-mobile:#70 (decision #proj-mobile:966d7abd)"
-    }
-  ],
   "given": {
     "conversation": {
       "id": "channel-1",

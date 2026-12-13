@@ -5,8 +5,11 @@ import { getDb, isDatabaseInitialized, type DatabaseExecutor } from "../db/index
 import {
   agents,
   managedMcpAssignments,
+  managedMcpCredentials,
+  managedMcpPersonalGrants,
   managedMcpServers,
 } from "../db/schema";
+import { loadMcpAccountModelIds, mcpAccountModelEnabled } from "./managedMcpAccountModel";
 
 /**
  * Reconciler step 11b: `agents.config_revision`, the revision of the config
@@ -52,13 +55,42 @@ export async function agentManagedMcpFingerprint(
       eq(managedMcpAssignments.enabled, true),
     ))
     .orderBy(asc(managedMcpAssignments.mcpServerId));
-  const canonical = rows.map((row) => [
+  const canonical: unknown[] = rows.map((row) => [
     row.mcpServerId,
     row.allowedTools === null ? null : [...row.allowedTools].sort(),
     row.connectionMode,
     row.boundConnectionId,
     row.catalogVersion,
   ]);
+  // A member's own account given to the Agent carries its own tool list, offered while the App has
+  // none (managedMcpAccountTools.ts): a sign-in that records or changes it rebuilds the Agent's tools.
+  // Added only when such a list exists, so every other fingerprint is unchanged.
+  const personalLists = await db.select({
+    mcpServerId: managedMcpPersonalGrants.mcpServerId,
+    connectionId: managedMcpPersonalGrants.connectionId,
+    toolCatalog: managedMcpCredentials.toolCatalog,
+  })
+    .from(managedMcpPersonalGrants)
+    .innerJoin(managedMcpCredentials, eq(managedMcpCredentials.id, managedMcpPersonalGrants.connectionId))
+    .where(and(eq(managedMcpPersonalGrants.serverId, serverId), eq(managedMcpPersonalGrants.agentId, agentId)))
+    .orderBy(asc(managedMcpPersonalGrants.mcpServerId));
+  const withList = personalLists.filter((row) => row.toolCatalog !== null);
+  if (withList.length > 0) {
+    canonical.push(["personal_tools", withList.map((row) => [
+      row.mcpServerId,
+      row.connectionId,
+      createHash("sha256").update(JSON.stringify(row.toolCatalog)).digest("hex"),
+    ])]);
+  }
+  // The account model (#wg-apps-ux:#61): while `mcp_account_model` is on, which Apps the Agent is
+  // excluded from (and whether by its creator or an admin) and the shared accounts it is named on
+  // decide too, so the next config the daemon gets differs from the old model's and its tool list is
+  // rebuilt. Off: the fingerprint is exactly the old one. (Round 2: "members can connect" no longer
+  // decides anything for an excluded Agent, so it is not part of it.)
+  if (await mcpAccountModelEnabled(serverId, db)) {
+    const model = await loadMcpAccountModelIds(db, serverId, { agentId });
+    canonical.push(["account_model", model.fingerprintFor(agentId)]);
+  }
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 

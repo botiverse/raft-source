@@ -14,28 +14,30 @@ import { parseArgs } from "node:util";
 import { cliArgs } from "./args";
 import { takeSnapshot, toRows } from "./takeSnapshot";
 
-const HELP = `raft-perf snapshot --origin <url> [--out <file>] [--jsonl --project <name> [--env <env>] [--run-id <id>]]
+const HELP = `raft-perf snapshot --origin <url> [--boot-entry <name>] [--out <file>] [--jsonl --project <name> [--env <env>] [--run-id <id>]]
 
-  --origin   a deployed web, e.g. https://raft-app-staging.botiverse.dev
-  --out      write to this file instead of stdout
-  --jsonl    one JSON row per file (ScopeDB perf.first_screen_files columns)
-             instead of one snapshot document
-  --project  with --jsonl, required: the product this web belongs to (raft-web, landing, ...)
-  --env      with --jsonl: overrides the environment read from the page (required when the page names none)
-  --run-id   with --jsonl: shared by every row of one collection run (default: a new UUID)
+  --origin      a deployed web, e.g. https://raft-app-staging.botiverse.dev
+  --boot-entry  branch of <script id="raft-boot-entries"> to include when the page splits its boot loader
+                (default: "full" when present, e.g. pass "publicArtifact" for the lightweight public Artifact entry)
+  --out         write to this file instead of stdout
+  --jsonl       one JSON row per file (ScopeDB perf.first_screen_files columns)
+                instead of one snapshot document
+  --project     with --jsonl, required: the product this web belongs to (raft-web, landing, ...)
+  --env         with --jsonl: overrides the environment read from the page (required when the page names none)
+  --run-id      with --jsonl: shared by every row of one collection run (default: a new UUID)
 `;
 
 const toolVersion = (): string => JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
 async function main() {
-  const { values } = parseArgs({ args: cliArgs(), options: { origin: { type: "string" }, out: { type: "string" }, jsonl: { type: "boolean" }, project: { type: "string" }, env: { type: "string" }, "run-id": { type: "string" }, help: { type: "boolean" } } });
+  const { values } = parseArgs({ args: cliArgs(), options: { origin: { type: "string" }, "boot-entry": { type: "string" }, out: { type: "string" }, jsonl: { type: "boolean" }, project: { type: "string" }, env: { type: "string" }, "run-id": { type: "string" }, help: { type: "boolean" } } });
   if (values.help || !values.origin) {
     process.stdout.write(HELP);
     process.exitCode = values.help ? 0 : 2;
     return;
   }
   if (values.jsonl && !values.project) throw new Error("--jsonl needs --project (which product this web belongs to)");
-  const snap = await takeSnapshot(values.origin);
+  const snap = await takeSnapshot(values.origin, values["boot-entry"] ? { bootEntry: values["boot-entry"] } : {});
   if (values.jsonl && !values.env && !snap.release.deploymentEnvironment) throw new Error(`${snap.origin} names no environment in its page; pass --env`);
   const text = values.jsonl
     ? toRows(snap, { project: values.project!, env: values.env, runId: values["run-id"] ?? randomUUID(), toolVersion: toolVersion() }).map((r) => JSON.stringify(r)).join("\n") + "\n"
@@ -43,8 +45,9 @@ async function main() {
   if (values.out) writeFileSync(values.out, text);
   else process.stdout.write(text);
   const t = snap.totals;
+  const boot = snap.bootEntry ? ` [${snap.bootEntry}]` : "";
   const skipped = snap.skipped?.length ? `; skipped ${snap.skipped?.length} 404 import(s)` : "";
-  process.stderr.write(`snapshot ${snap.origin} ${snap.release.commitSha?.slice(0, 8) ?? "?"}: ${t.files} files, js ${t.jsBrBytes} br, css ${t.cssBrBytes} br${skipped}\n`);
+  process.stderr.write(`snapshot ${snap.origin} ${snap.release.commitSha?.slice(0, 8) ?? "?"}${boot}: ${t.files} files, js ${t.jsBrBytes} br, css ${t.cssBrBytes} br${skipped}\n`);
 }
 
 main().catch((e) => {

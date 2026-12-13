@@ -4,6 +4,7 @@ import { useOpenAddComputer } from "../../../components/machine/localComputer/us
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import { trackSidebarAction } from "../../../analytics/entries";
+import { NEW_CHANNEL_SIDEBAR_HOME, newChannelSidebarCustomSection } from "../../../components/channel/newChannelSidebarSection";
 
 /* oxlint-disable react-hooks/exhaustive-deps -- the dependency arrays are the single Sidebar component's,
  * unchanged (#proj-frontend:#27). What the rule misses here are the useState setters and useRef objects
@@ -13,12 +14,12 @@ import { trackSidebarAction } from "../../../analytics/entries";
  * buttons and menus.
  */
 export function useSidebarCreateActions(data: SidebarData, view: SidebarViewState) {
-  const { setShowCreateChannel, setShowCreateJointChannel } = data;
-  const { setSectionCtxMenu, canCreateJointChannel, gateExternalCreate, setOpenSortMenu } = view;
+  const { setShowCreateChannel, setShowCreateJointChannel, customSections } = data;
+  const { setSectionCtxMenu, sectionCtxMenu, canCreateJointChannel, gateExternalCreate, setOpenSortMenu, setSectionDialog } = view;
 
   const openCreateChannelDialog = useCallback(() => {
     setSectionCtxMenu(null);
-    setShowCreateChannel(true);
+    setShowCreateChannel(NEW_CHANNEL_SIDEBAR_HOME);
   }, []);
 
   // The External section's "+" and both menus' Create External Channel open
@@ -53,11 +54,34 @@ export function useSidebarCreateActions(data: SidebarData, view: SidebarViewStat
     setOpenSortMenu(null);
     openCreateJointChannel("sidebar_section_button");
   }, [openCreateJointChannel]);
+  // A custom section's + menu, its right-click menu and its empty line (task #589):
+  // Add conversations… (the New section dialog's step 2, on its own) and Create
+  // channel… (Create channel, placed in this section).
+  const openAddToSection = useCallback((sectionId: string) => {
+    const section = customSections.find((candidate) => candidate.id === sectionId);
+    setSectionCtxMenu(null);
+    if (!section) return;
+    setSectionDialog({ mode: "add", sectionId, sectionName: section.name, initialKeys: [], standalone: true });
+  }, [customSections]);
+  const openCreateChannelInSection = useCallback((sectionId: string, surface: "section_header" | "section_menu") => {
+    trackSidebarAction("create_channel", surface);
+    setSectionCtxMenu(null);
+    setShowCreateChannel(newChannelSidebarCustomSection(sectionId));
+  }, []);
+  // The same two from the custom section's right-click menu.
+  const contextSectionId = sectionCtxMenu?.section.startsWith("custom:") ? sectionCtxMenu.section.slice("custom:".length) : null;
+  const addToContextSection = useCallback(() => {
+    if (contextSectionId) openAddToSection(contextSectionId);
+  }, [contextSectionId, openAddToSection]);
+  const createChannelInContextSection = useCallback(() => {
+    if (contextSectionId) openCreateChannelInSection(contextSectionId, "section_menu");
+  }, [contextSectionId, openCreateChannelInSection]);
   // Add Computer asks where the computer is first (useOpenAddComputer).
   const openAddMachineDialog = useOpenAddComputer();
   return {
     openCreateChannelDialog, openCreateJointChannelDialog, openCreateChannelFromSectionMenu, openCreateChannelFromSectionButton,
-    openCreateJointChannelFromSectionButton, openAddMachineDialog,
+    openCreateJointChannelFromSectionButton, openAddMachineDialog, openAddToSection, openCreateChannelInSection,
+    addToContextSection, createChannelInContextSection,
   };
 }
 

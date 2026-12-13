@@ -25,6 +25,7 @@ import {
   FORWARDED_RESOLVE_CAPABILITY,
   RESOLVE_BODY_PAGES_CAPABILITY,
   guideAppCapabilities,
+  hasMessageFramesCapability,
   MANUAL_CONTEXT_CAPABILITY,
   PLAN_UPGRADE_CARD_CAPABILITY,
   INBOX_ITEMS_CAPABILITY,
@@ -32,6 +33,7 @@ import {
   RAFT_CLI_ENTRY_HEADER,
   RAFT_CLI_STABLE_ENTRY,
   RAFT_CLIENT_CAPABILITIES_HEADER,
+  messageFramesClientCapabilities,
   RAFT_CLIENT_VERSION_HEADER,
   opError,
   scopeDeniedSentence,
@@ -40,9 +42,21 @@ import {
 import { CliError } from "./core/errors";
 import { buildAgentApiEventsPath } from "./agentApiPath";
 import type { AgentContext } from "./auth/env";
-import { agentCredentialRefusedError, apiFailureError, localProxyLifecycleError } from "./core/apiFailure";
+import { agentCredentialRefusedError, apiFailureError, localProxyLifecycleError, readRateLimitedResponseError } from "./core/apiFailure";
+import { forgetCredentialRefusal, rememberCredentialRefusal, rememberedCredentialRefusal } from "./state/credentialRefusalMemory";
 import { isHttpRedirect, requestJsonOverHttp, type JsonTransportInit, type TransportResponse } from "./httpTransport";
 import { buildFetchDispatcher, describeFetchFailure, fetchWithDispatcher } from "./proxy";
+import { isAgentApiRequestSafeToRepeat, isPrimaryUnavailableAnswer } from "@botiverse/raft-shared/src/primaryUnavailable";
+import {
+  PRIMARY_UNAVAILABLE_CONSUMING_READ_NEXT,
+  PRIMARY_UNAVAILABLE_CONSUMING_READ_SENTENCE,
+  PRIMARY_UNAVAILABLE_WRITE_UNKNOWN_NEXT,
+  PRIMARY_UNAVAILABLE_WRITE_UNKNOWN_SENTENCE,
+  PrimaryUnavailableRetry,
+  isPrimaryUnavailableConsumingRead,
+  primaryUnavailableBody,
+  primaryUnavailableCliError,
+} from "./core/primaryUnavailable";
 import {
   boundedOriginalMessage,
   emitCliTransportNormalizedError,
@@ -58,7 +72,33 @@ import { normalizeVersion, readCliVersion } from "./version";
  * the Server may hint one), that `raft message resolve` takes `--forwarded`
  * (so a cut forwarded message may name it), that `raft reminder` calls the
  * Reminder app where reminders moved (so an external agent's guide may teach
- * it), and the guide-app tokens.
+ * it), the guide-app tokens, and, while this CLI is built with the frames
+ * writing on (messageFramesClientCapabilities), that it prints and reads that
+ * writing (so the Server measures its read pages, and writes the texts it
+ * composes itself, in it).
+ *
+ * Not declared yet: `column-zero@1` (COLUMN_ZERO_CAPABILITY in shared), the
+ * claim that this CLI's printers never put someone else's text at the start
+ * of a line, except the output of the program `raft integration exec` runs.
+ * The Server already reads it: an external agent's guide says where a
+ * `[Raft …]` notice counts only to a CLI that declares it (with the frames
+ * writing), and `task convert` / `task claim --message-id` are refused in two
+ * parts only to such a CLI. Declare it here only when no row of
+ * src/columnZeroGuard.test.ts is marked `todo` and every guard behind the
+ * claim holds: that file, src/quotedTextGuard.test.ts,
+ * src/argumentLinesGuard.test.ts (an argument of the command line),
+ * src/errorSentenceValues.structure.test.ts (a value inside an error) and
+ * src/childOutputPassthrough.structure.test.ts (a child program's output) for
+ * this package, packages/daemon/src/columnZeroGuard.test.ts for the printers
+ * shared with the Computer, and for what the Server composes
+ * packages/server/src/services/columnZeroGuard.test.ts and
+ * columnZeroRefusalGuard.test.ts.
+ * One row is open today: a failed answer's sentence is printed as it comes
+ * (the daemon's Worker refusals hold two lines by design, so it cannot be
+ * folded where it is read), and a value inside the daemon's sentence can start
+ * a line. client.test.ts asserts the token is not
+ * sent, and columnZeroGuard.test.ts fails if it is sent while a row is open
+ * (or left out once none is).
  */
 const CLI_CLIENT_CAPABILITIES = [
   MANUAL_CONTEXT_CAPABILITY,
@@ -68,7 +108,21 @@ const CLI_CLIENT_CAPABILITIES = [
   RESOLVE_BODY_PAGES_CAPABILITY,
   REMINDER_APP_CLI_CAPABILITY,
   ...guideAppCapabilities(),
+  ...messageFramesClientCapabilities(),
 ].join(",");
+
+/** What this CLI declares, for the guard that ties `column-zero@1` to its rows (columnZeroGuard.test.ts). */
+export const CLI_CLIENT_CAPABILITIES_FOR_TEST = CLI_CLIENT_CAPABILITIES;
+
+/**
+ * Whether this CLI declares the frames writing on its requests
+ * (`message-frames@1` in CLI_CLIENT_CAPABILITIES). A command that composes a
+ * text from a response's fields prints it in the writing this says, so what
+ * the CLI prints is what it told the Server it reads.
+ */
+export function cliDeclaresMessageFrames(): boolean {
+  return hasMessageFramesCapability(CLI_CLIENT_CAPABILITIES);
+}
 
 let cliVersionHeaderValue: string | null | undefined;
 
@@ -92,6 +146,23 @@ export function setJsonTransportForTests(transport: JsonTransport): JsonTranspor
   const previous = jsonTransport;
   jsonTransport = transport;
   return previous;
+}
+
+/**
+ * Whether this process has sent a request that is not a GET through an
+ * ApiClient (a write, or a POST that only reads). A read's 429 RATE_LIMITED is thrown as the CLI's own
+ * error (ApiClient.throwReadRateLimited) only before one: its next step, run
+ * the same command again, must never repeat a write the command already made.
+ */
+let sentNonGetRequest = false;
+
+function noteRequestMethod(method: string): void {
+  if (method.toUpperCase() !== "GET") sentNonGetRequest = true;
+}
+
+/** Test-only: forget the requests this process has sent (sentNonGetRequest). */
+export function resetSentRequestsForTests(): void {
+  sentNonGetRequest = false;
 }
 
 /** A JsonTransport that sends through the current `globalThis.fetch`. */
@@ -350,6 +421,18 @@ export class ApiClient {
     this.throwAgentCredentialRefusal(response);
   }
 
+  // #triage:#707: a GET over the agent's read budget (the Server's
+  // agentApiReadBudget) is RATE_LIMITED, retryable, with the wait, from every
+  // read command alike, as a write's 429 is (core/apiFailure.ts). Only a GET:
+  // a non-GET may be a write, whose command words its own wait. Only before
+  // this process sent anything but a GET: "run the same command again" must
+  // not repeat a write; a command past its writes keeps its own refusal.
+  private throwReadRateLimited(method: string, response: Parameters<typeof readRateLimitedResponseError>[0]): void {
+    if (!this.usesAgentApiSurface() || method.toUpperCase() !== "GET" || sentNonGetRequest) return;
+    const limited = readRateLimitedResponseError(response);
+    if (limited) throw limited;
+  }
+
   // #proj-o11y:#47: the Server will not take this agent's key again (revoked,
   // unknown, or refused so often it is no longer checked). No command can do
   // anything with it, so every command stops the same way, not retryable, with
@@ -361,6 +444,51 @@ export class ApiClient {
       ...(this.ctx.profileSlug ? { profileSlug: this.ctx.profileSlug } : {}),
     });
     if (refused) throw refused;
+  }
+
+  // #proj-o11y:#47: a profile's key goes straight to the Server (managed-runner
+  // sends a proxy token to the daemon, which remembers refusals of the key it
+  // holds itself). A refusal the Server gave another `raft` process is answered
+  // here, without a request, until it is time to check again
+  // (state/credentialRefusalMemory.ts).
+  private sendsAgentKeyDirectly(): boolean {
+    return this.ctx.clientMode === "self-hosted-runner";
+  }
+
+  private throwRememberedCredentialRefusal(): void {
+    if (!this.sendsAgentKeyDirectly()) return;
+    const remembered = rememberedCredentialRefusal(this.ctx.agentId, this.ctx.token);
+    if (!remembered) return;
+    this.throwAgentCredentialRefusal({
+      status: remembered.status,
+      errorCode: remembered.code,
+      errorBody: remembered.status === 429 ? { code: remembered.code, retryAfterSeconds: remembered.retryAfterSeconds } : { code: remembered.code },
+    });
+  }
+
+  /**
+   * Remember a refusal of the key for good, or forget one once the Server took
+   * the key: any answer below 500 but a 401 or 407 (a 403 or 404 is the Server
+   * answering an agent it authenticated). A 5xx or a lost connection proves
+   * nothing, so the record is kept.
+   */
+  private noteCredentialAnswer(
+    response: { status: number; errorCode?: string | null; errorBody?: unknown },
+    retryAfterHeader: string | null,
+  ): void {
+    if (!this.sendsAgentKeyDirectly()) return;
+    const refused = agentCredentialRefusedError(response, { clientMode: this.ctx.clientMode });
+    if (!refused || !response.errorCode) {
+      if (response.status < 500 && response.status !== 401 && response.status !== 407) {
+        forgetCredentialRefusal(this.ctx.agentId, this.ctx.token);
+      }
+      return;
+    }
+    const header = retryAfterHeader === null ? NaN : Number(retryAfterHeader);
+    const body = response.errorBody && typeof response.errorBody === "object" ? response.errorBody as Record<string, unknown> : {};
+    const fromBody = typeof body.retryAfterSeconds === "number" ? body.retryAfterSeconds : NaN;
+    const retryAfterSeconds = Math.max(Number.isFinite(header) ? header : 0, Number.isFinite(fromBody) ? fromBody : 0);
+    rememberCredentialRefusal(this.ctx.agentId, this.ctx.token, { status: response.status, code: response.errorCode, retryAfterSeconds });
   }
 
   // The launch this CLI ran from has ended (or the agent has none): no
@@ -453,6 +581,7 @@ export class ApiClient {
     body?: unknown,
     options?: { headers?: Record<string, string>; signal?: AbortSignal },
   ): Promise<ApiResponse<T>> {
+    this.throwRememberedCredentialRefusal();
     pathname = this.rewriteAgentCredentialPath(pathname);
     const url = new URL(pathname, this.ctx.serverUrl);
     const headers = this.buildAuthHeaders();
@@ -476,6 +605,7 @@ export class ApiClient {
       headers["X-Slock-Agent-Active-Capabilities"] = this.ctx.activeCapabilities.join(",");
     }
     const dispatcher = await buildFetchDispatcher(url.toString());
+    noteRequestMethod(method);
     const init: JsonTransportInit = {
       method,
       headers,
@@ -483,15 +613,58 @@ export class ApiClient {
       signal: options?.signal,
     };
     // Through an HTTP proxy the request stays on fetch + the undici dispatcher.
-    const res = dispatcher
-      ? await this.fetchWithTransportTrace(url, pathname, { ...init, dispatcher })
-      : await this.requestJsonWithTransportTrace(url, pathname, init);
-    const parsed = await this.parseJsonResponse<T>(res);
+    const send = () => dispatcher
+      ? this.fetchWithTransportTrace(url, pathname, { ...init, dispatcher })
+      : this.requestJsonWithTransportTrace(url, pathname, init);
+    const safeToRepeat = isAgentApiRequestSafeToRepeat(method, url, typeof init.body === "string" ? init.body : null);
+    let { res, parsed } = await this.sendParsed<T>(send);
+    const retry = new PrimaryUnavailableRetry();
+    while (safeToRepeat && isPrimaryUnavailableAnswer(parsed.status, parsed.errorCode) && await retry.waitBeforeNext(res.headers.get("retry-after"), options?.signal)) {
+      ({ res, parsed } = await this.sendParsed<T>(send));
+    }
+    this.noteCredentialAnswer(parsed, res.headers.get("retry-after"));
+    this.answerPrimaryUnavailable(method, url, parsed, safeToRepeat, retry);
     this.throwProxyFailure(parsed);
+    this.throwReadRateLimited(method, parsed);
     if (parsed.ok && parsed.data !== null) {
       parsed.data = this.normalizeAgentCredentialResponse(pathname, parsed.data);
     }
     return parsed;
+  }
+
+  private async sendParsed<T>(send: () => Promise<TransportResponse>): Promise<{ res: TransportResponse; parsed: ApiResponse<T> }> {
+    const res = await send();
+    return { res, parsed: await this.parseJsonResponse<T>(res) };
+  }
+
+  /**
+   * The Server's `503 primary_unavailable` (R5 1d) once no more retries will be
+   * made. A read was sent again up to PRIMARY_UNAVAILABLE_MAX_RETRIES times and
+   * still refused: it is thrown as one sentence, retryable, nothing changed.
+   * A write is not thrown: the same answer can come after its commit was lost
+   * (even a keyed write sent again whose repeats were refused too), so its
+   * result is unknown. The response keeps going to the command (a send
+   * reconciles by its key and saves a draft) with that said in its sentence,
+   * never "failed". A read that moves the read position was not sent again
+   * either: it says the position may have moved and to read without --unread.
+   */
+  private answerPrimaryUnavailable(
+    method: string,
+    url: URL,
+    parsed: Pick<ApiResponse<unknown>, "status" | "errorCode" | "error" | "suggestedNextAction">,
+    safeToRepeat: boolean,
+    retry: PrimaryUnavailableRetry,
+  ): void {
+    if (!isPrimaryUnavailableAnswer(parsed.status, parsed.errorCode)) return;
+    const upper = method.toUpperCase();
+    if (safeToRepeat && (upper === "GET" || upper === "HEAD")) throw primaryUnavailableCliError(retry);
+    if (isPrimaryUnavailableConsumingRead(method, url)) {
+      parsed.error = PRIMARY_UNAVAILABLE_CONSUMING_READ_SENTENCE;
+      parsed.suggestedNextAction = PRIMARY_UNAVAILABLE_CONSUMING_READ_NEXT;
+      return;
+    }
+    parsed.error = PRIMARY_UNAVAILABLE_WRITE_UNKNOWN_SENTENCE;
+    parsed.suggestedNextAction = PRIMARY_UNAVAILABLE_WRITE_UNKNOWN_NEXT;
   }
 
   // Multipart upload. Caller builds the FormData (file part + any text fields).
@@ -502,6 +675,7 @@ export class ApiClient {
     pathname: string,
     form: FormData,
   ): Promise<ApiResponse<T>> {
+    this.throwRememberedCredentialRefusal();
     pathname = this.rewriteAgentCredentialPath(pathname);
     const url = new URL(pathname, this.ctx.serverUrl);
     const dispatcher = await buildFetchDispatcher(url.toString());
@@ -511,6 +685,7 @@ export class ApiClient {
     if (this.ctx.activeCapabilities && this.ctx.activeCapabilities.length > 0) {
       headers["X-Slock-Agent-Active-Capabilities"] = this.ctx.activeCapabilities.join(",");
     }
+    noteRequestMethod(method);
     const init: ProxyAwareRequestInit = {
       method,
       headers,
@@ -519,6 +694,7 @@ export class ApiClient {
     if (dispatcher) init.dispatcher = dispatcher;
     const res = await this.fetchWithTransportTrace(url, pathname, init);
     const parsed = await this.parseJsonResponse<T>(res);
+    this.noteCredentialAnswer(parsed, res.headers.get("retry-after"));
     this.throwProxyFailure(parsed);
     return parsed;
   }
@@ -530,6 +706,7 @@ export class ApiClient {
     bytes: Uint8Array,
     contentType = "application/octet-stream",
   ): Promise<ApiResponse<T>> {
+    this.throwRememberedCredentialRefusal();
     pathname = this.rewriteAgentCredentialPath(pathname);
     const url = new URL(pathname, this.ctx.serverUrl);
     const dispatcher = await buildFetchDispatcher(url.toString());
@@ -540,10 +717,12 @@ export class ApiClient {
     headers["Content-Type"] = contentType;
     const body = new Uint8Array(bytes.byteLength);
     body.set(bytes);
+    noteRequestMethod(method);
     const init: ProxyAwareRequestInit = { method, headers, body };
     if (dispatcher) init.dispatcher = dispatcher;
     const res = await this.fetchWithTransportTrace(url, pathname, init);
     const parsed = await this.parseJsonResponse<T>(res);
+    this.noteCredentialAnswer(parsed, res.headers.get("retry-after"));
     this.throwProxyFailure(parsed);
     return parsed;
   }
@@ -553,6 +732,7 @@ export class ApiClient {
     pathname: string,
     redirect: RequestRedirect = "follow",
   ): Promise<BodyResponse> {
+    this.throwRememberedCredentialRefusal();
     pathname = this.rewriteAgentCredentialPath(pathname);
     const url = new URL(pathname, this.ctx.serverUrl);
     const dispatcher = await buildFetchDispatcher(url.toString());
@@ -560,13 +740,21 @@ export class ApiClient {
     if (this.ctx.activeCapabilities && this.ctx.activeCapabilities.length > 0) {
       headers["X-Slock-Agent-Active-Capabilities"] = this.ctx.activeCapabilities.join(",");
     }
+    noteRequestMethod(method);
     const init: ProxyAwareRequestInit = {
       method,
       headers,
       redirect,
     };
     if (dispatcher) init.dispatcher = dispatcher;
-    const res = await this.fetchWithTransportTrace(url, pathname, init);
+    let res = await this.fetchWithTransportTrace(url, pathname, init);
+    // A read refused with `503 primary_unavailable` (R5 1d): sent again after
+    // the Server's wait, a few times, then said as one sentence (below).
+    const safeToRepeat = isAgentApiRequestSafeToRepeat(method, url, null);
+    const retry = new PrimaryUnavailableRetry();
+    while (safeToRepeat && res.status === 503 && await primaryUnavailableBody(res.clone()) && await retry.waitBeforeNext(res.headers.get("retry-after"))) {
+      res = await this.fetchWithTransportTrace(url, pathname, init);
+    }
     let error: string | null = null;
     let errorCode: string | null = null;
     let errorBody: unknown;
@@ -582,6 +770,7 @@ export class ApiClient {
         // Same machine code the JSON path reads, so a binary route's refusal keeps it.
         const code = parsed?.errorCode ?? parsed?.code;
         errorCode = typeof code === "string" ? code : null;
+        this.answerPrimaryUnavailable(method, url, { status: res.status, errorCode, error, suggestedNextAction }, safeToRepeat, retry);
         this.throwLaunchLifecycleRefusal({
           status: res.status,
           error,
@@ -589,10 +778,15 @@ export class ApiClient {
           suggestedNextAction,
           errorBody: parsed,
         });
+        this.noteCredentialAnswer({ status: res.status, errorCode, errorBody: parsed }, res.headers.get("retry-after"));
         this.throwAgentCredentialRefusal({ status: res.status, errorCode, errorBody: parsed });
+        this.throwReadRateLimited(method, { status: res.status, errorBody: parsed });
       } else {
         error = `HTTP ${res.status}`;
+        this.noteCredentialAnswer({ status: res.status }, null);
       }
+    } else {
+      this.noteCredentialAnswer({ status: res.status }, null);
     }
     return {
       ok: res.ok,

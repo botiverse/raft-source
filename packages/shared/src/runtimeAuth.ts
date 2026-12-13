@@ -23,9 +23,12 @@ import { runtimeUpdateCheckSchema, type RuntimeUpdateCheck } from "./runtimeUpgr
  * server (OAR 0.100 `createOpencodeProviderAuth`). DeepSeek Harness (`dsh`)
  * has no sign-in at all (OAR has none for it: its DeepSeek key is configured
  * in dsh itself): it is here for its card's status (installed, too old) and
- * Install, with no action (`runtimeAuthStatusOnly`).
+ * Install, with no action (`runtimeAuthStatusOnly`). So is Bottega
+ * (`bottega`, OAR-only, behind `agent_runtime_oar_bottega`): Raft gives each
+ * agent its own provider and key (its own BOTTEGA_HOME), so there is nothing
+ * to sign in on the Computer.
  */
-export const RUNTIME_AUTH_RUNTIMES = ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh"] as const;
+export const RUNTIME_AUTH_RUNTIMES = ["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"] as const;
 export type RuntimeAuthRuntime = (typeof RUNTIME_AUTH_RUNTIMES)[number];
 
 export function isRuntimeAuthRuntime(value: unknown): value is RuntimeAuthRuntime {
@@ -64,6 +67,7 @@ export type RuntimeAuthAction = "login" | "logout" | "connect_provider";
  * (`DAEMON_CAPABILITY_RUNTIME_AUTH_GROK`); so did OpenCode's per-provider
  * sign-in, sign-out and keys (OAR 0.100, `DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE`).
  * DeepSeek Harness has none: OAR has no sign-in, status or provider facade for it.
+ * Neither has Bottega: its providers are each agent's own, set by Raft.
  */
 export const RUNTIME_AUTH_ACTIONS: Readonly<Record<RuntimeAuthRuntime, readonly RuntimeAuthAction[]>> = {
   claude: ["login", "logout"],
@@ -76,6 +80,9 @@ export const RUNTIME_AUTH_ACTIONS: Readonly<Record<RuntimeAuthRuntime, readonly 
   grok: ["login", "logout"],
   opencode: ["login", "logout", "connect_provider"],
   dsh: [],
+  bottega: [],
+  muse: ["login", "logout"],
+  devin: [],
 };
 
 export function runtimeAuthSupports(runtime: RuntimeAuthRuntime, action: RuntimeAuthAction): boolean {
@@ -84,7 +91,7 @@ export function runtimeAuthSupports(runtime: RuntimeAuthRuntime, action: Runtime
 
 /**
  * A runtime Raft neither signs in nor connects to a provider (DeepSeek
- * Harness): its card shows whether it is installed and usable here, and
+ * Harness, Bottega): its card shows whether it is installed and usable here, and
  * Install, and says how its credentials are configured outside Raft. Its
  * status is never `logged_in` or `logged_out`: the Computer reports
  * `unknown` for one it can run.
@@ -114,6 +121,9 @@ export const RUNTIME_AUTH_LOGIN_REGION_CHOICES: Readonly<Record<RuntimeAuthRunti
   grok: [],
   opencode: [],
   dsh: [],
+  bottega: [],
+  muse: [],
+  devin: [],
 };
 
 /**
@@ -159,6 +169,18 @@ const AUTH_RUNTIME_BY_RAFT_RUNTIME = new Map<string, RuntimeAuthRuntime>([
   // (`runtimeAuthStatusOnly`). Its agents start the same `dsh` in the daemon's
   // environment, on the DeepSeek key dsh resolves there.
   ["dsh", "dsh"],
+  // Bottega, OAR-only (behind `agent_runtime_oar_bottega`): no sign-in either,
+  // only its card's status and Install. Its agents never run on a Computer-wide
+  // credential: each gets its own BOTTEGA_HOME and provider key from Raft
+  // (`sharedCredentialsAuthRuntime` is null for them).
+  ["bottega", "bottega"],
+  // Meta Muse Code, OAR-only (behind `agent_runtime_oar_muse`): OAuth device
+  // code login + logout on the Computer's own Muse config (`$XDG_CONFIG_HOME/muse`).
+  ["muse", "muse"],
+  // Devin CLI, OAR-only (behind `agent_runtime_oar_devin`): no web sign-in
+  // (`runtimeAuthStatusOnly`), status read via `devin auth status` and Install
+  // on macOS/Linux; users sign in natively (`devin auth login` or `WINDSURF_API_KEY`).
+  ["devin", "devin"],
 ]);
 
 export function runtimeAuthRuntimeFor(raftRuntimeId: string): RuntimeAuthRuntime | null {
@@ -298,6 +320,12 @@ export const runtimeAuthAccountSchema = lazySchema("runtimeAuthAccountSchema", (
   maskedLabel: maskedLabelSchema.optional(),
   planLabel: safeTextSchema(80).optional(),
   methodLabel: safeTextSchema(40).optional(),
+  /**
+   * Optional read-only local training opt-in signal from OAR (`LoginAccount.trainingOptIn`,
+   * currently Muse Code local config/env only). Absence means local config didn't specify it;
+   * never reflects account-level cloud settings.
+   */
+  trainingOptIn: z.boolean().optional(),
 }));
 export type RuntimeAuthAccount = z.infer<typeof runtimeAuthAccountSchema>;
 
@@ -429,6 +457,9 @@ export const runtimeAuthStatusReportSchema = lazySchema("runtimeAuthStatusReport
     grok: runtimeAuthStatusSchema.optional(),
     opencode: runtimeAuthStatusSchema.optional(),
     dsh: runtimeAuthStatusSchema.optional(),
+    bottega: runtimeAuthStatusSchema.optional(),
+    muse: runtimeAuthStatusSchema.optional(),
+    devin: runtimeAuthStatusSchema.optional(),
   } satisfies Record<RuntimeAuthRuntime, z.ZodType>),
   /**
    * Upgrade on the web (SERVER_CAPABILITY_RUNTIME_UPGRADE_V1 only): the

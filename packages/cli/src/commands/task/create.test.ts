@@ -104,8 +104,10 @@ test("task create command uses injected ApiClient and writes canonical text", as
     stdout.join(""),
     [
       "Created 2 task(s) in #proj-runtime:",
-      "#8 [todo] assignee=unassigned claimedAt=null msg=abcdef12 \"Ship typed surface\"",
-      "#9 [todo] assignee=unassigned claimedAt=null msg=fedcba65 \"Add drift tests\"",
+      "#8 [todo] assignee=unassigned claimedAt=null msg=abcdef12",
+      "  │ Ship typed surface",
+      "#9 [todo] assignee=unassigned claimedAt=null msg=fedcba65",
+      "  │ Add drift tests",
       "",
       "To follow up in each task's thread:",
       "#8 → raft message send --target \"#proj-runtime:abcdef12\"",
@@ -141,7 +143,7 @@ test("task create sends one atomic create-and-assign request", async () => {
               requiresResourceReceipt: false,
             }],
             assignmentReceipt: {
-              messageId: "receipt123456",
+              messageId: "5ece1b71-0000-4000-8000-000000000000",
               content: "📌 Assigned @ApplePI to task #10 \"Atomic dispatch\"",
               assignee: "@ApplePI",
               state: "assigned",
@@ -170,8 +172,7 @@ test("task create sends one atomic create-and-assign request", async () => {
   assert.deepEqual(stderr, []);
   assert.match(stdout.join(""), /Created 1 task\(s\) in #proj-runtime/);
   assert.match(stdout.join(""), /#10 \[todo\] assignee=@ApplePI claimedAt=null/);
-  assert.match(stdout.join(""), /Assignment receipt \(msg=receipt1\):/);
-  assert.match(stdout.join(""), /📌 Assigned @ApplePI to task #10 "Atomic dispatch"/);
+  assert.match(stdout.join(""), /\n\nAssignment receipt \(msg=5ece1b71\):\n {2}│ 📌 Assigned @ApplePI to task #10 "Atomic dispatch"\n/);
   assert.doesNotMatch(stdout.join(""), /can't start/);
 });
 
@@ -207,7 +208,7 @@ test("task create --assignee an agent on a retired runtime: the line under the t
 
   assert.match(
     stdout.join(""),
-    /^Created 1 task\(s\) in #proj-runtime:\n#10 \[todo\] assignee=@Kimmy claimedAt=null[^\n]*\n@Kimmy can't start: Kimi CLI is no longer supported, so it won't pick up this task until its owner switches its runtime\. To give it to someone else: raft task assign "#proj-runtime:#10" @<other>\n/,
+    /^Created 1 task\(s\) in #proj-runtime:\n#10 \[todo\] assignee=@Kimmy claimedAt=null[^\n]*\n {2}│ Atomic dispatch\n@Kimmy can't start: Kimi CLI is no longer supported, so it won't pick up this task until its owner switches its runtime\. To give it to someone else: raft task assign "#proj-runtime:#10" @<other>\n/,
   );
 });
 

@@ -16,7 +16,6 @@ import {
   GITHUB_RELEASES_BASE,
   resetDesktopDownloadCacheForTest,
   installerRedirect,
-  installerUrlWithCampaign,
   isDesktopTarget,
   lookupDesktopAsset,
   lookupDesktopPlatforms,
@@ -249,29 +248,6 @@ test("upstream failures are errors, distinct from a missing build", async () => 
   assert.equal((await lookupDesktopAsset("mac", { fetch: failing, source: GITHUB })).outcome, "upstream_error");
   const throwing = (async () => { throw new Error("offline"); }) as typeof fetch;
   assert.equal((await lookupDesktopAsset("mac", { fetch: throwing, source: GITHUB })).outcome, "upstream_error");
-});
-
-test("the installer URL carries the link's cleaned campaign and nothing else (#proj-analytics:#52)", () => {
-  const exe = `${HANDS_FEED_BASE}/Raft-Desktop-1.36.0-x64.exe`;
-  assert.equal(installerUrlWithCampaign(exe, {}), exe, "no campaign: unchanged");
-  assert.equal(installerUrlWithCampaign(exe, { target: "windows", from: "app" }), exe, "target and from never go through");
-  const url = new URL(installerUrlWithCampaign(exe, {
-    target: "windows",
-    utm_source: "twitter",
-    utm_medium: "social",
-    utm_campaign: "launch-week",
-    ref_domain: "news.ycombinator.com",
-    from: "app",
-    click_id: "abc123",
-  }));
-  assert.equal(`${url.origin}${url.pathname}`, exe);
-  assert.deepEqual([...url.searchParams.keys()].sort(), ["ref_domain", "utm_campaign", "utm_medium", "utm_source"]);
-  assert.equal(url.searchParams.get("utm_source"), "twitter");
-  assert.equal(url.searchParams.get("ref_domain"), "ycombinator.com", "the registrable site, as the event records it");
-  // A value the event would not record is not copied either; an array is not a plain string.
-  const dropped = new URL(installerUrlWithCampaign(exe, { utm_source: ["a", "b"], utm_medium: "x".repeat(500), utm_campaign: "ok" }));
-  assert.deepEqual([...dropped.searchParams.keys()], ["utm_campaign"]);
-  assert.equal(installerUrlWithCampaign("not a url", { utm_source: "twitter" }), "not a url", "an unparsable URL is left alone");
 });
 
 test("only known targets are accepted", () => {
@@ -549,7 +525,7 @@ test("source token: only when every campaign value the link carries passes the r
   }
 });
 
-test("dmg redirect: only the token goes to Hands; other installers keep the campaign", () => {
+test("dmg and exe redirect: only the token goes to Hands; other installers get the plain URL (#proj-analytics:#65)", () => {
   const query = { target: "mac", utm_source: "newsletter", utm_campaign: "autumn", ref_domain: "example.com", gclid: "secret" };
   const { location, source } = installerRedirect(DMG, query);
   const url = new URL(location);
@@ -559,7 +535,12 @@ test("dmg redirect: only the token goes to Hands; other installers keep the camp
   assert.deepEqual(installerRedirect(DMG, { target: "mac" }), { location: DMG, source: null }, "no campaign: unchanged");
   assert.deepEqual(installerRedirect(DMG, { utm_source: "Has Space" }), { location: DMG, source: null }, "a value that does not pass: no token, no values");
   const exe = `${HANDS_FEED_BASE}/Raft-Desktop-1.37.0-x64.exe`;
-  assert.deepEqual(installerRedirect(exe, query), { location: installerUrlWithCampaign(exe, query), source: null });
+  const windows = installerRedirect(exe, { ...query, target: "windows" });
+  assert.equal(windows.location, `${exe}?name=${source?.token}`, "the same token as the dmg: it names the campaign, not the platform");
+  assert.deepEqual(windows.source, source);
+  assert.deepEqual(installerRedirect(exe, { target: "windows" }), { location: exe, source: null }, "no campaign: unchanged");
+  const deb = `${HANDS_FEED_BASE}/Raft-Desktop-1.37.0-amd64.deb`;
+  assert.deepEqual(installerRedirect(deb, query), { location: deb, source: null }, "Linux reads nothing: no token, no values");
 });
 
 test("source endpoint: a redirect keeps the token's values; the app reads them back; anything else is 404", async ({ app }) => {
@@ -569,6 +550,8 @@ test("source endpoint: a redirect keeps the token's values; the app reads them b
       const response = await request(`${app.baseUrl}/api/desktop-download?target=mac&utm_source=newsletter&utm_medium=email&utm_campaign=autumn&ref_domain=example.com`);
       const token = new URL(response.headers.get("location") ?? "").searchParams.get("name");
       assert.match(token ?? "", /^[a-z0-9]{8}$/);
+      const windows = await request(`${app.baseUrl}/api/desktop-download?target=windows&utm_source=newsletter&utm_medium=email&utm_campaign=autumn&ref_domain=example.com`);
+      assert.equal(new URL(windows.headers.get("location") ?? "").searchParams.get("name"), token, "a Windows installer is named after the same token");
       let read: Response | null = null;
       for (let i = 0; i < 50; i++) { // the row is written after the redirect, never awaited by it
         read = await request(`${app.baseUrl}/api/desktop-download/source/${token}`);

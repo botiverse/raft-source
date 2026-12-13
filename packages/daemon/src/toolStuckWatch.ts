@@ -73,9 +73,9 @@ export class ToolStuckWatch {
   }
 
   /** The oldest call still open, if any. */
-  oldestOpenCall(): { toolName: string; startedAtMs: number } | undefined {
+  oldestOpenCall(): { toolName: string; callId: string | null; startedAtMs: number } | undefined {
     const oldest = this.open.values().next().value;
-    return oldest ? { toolName: oldest.toolName, startedAtMs: oldest.startedAtMs } : undefined;
+    return oldest ? { toolName: oldest.toolName, callId: oldest.callId, startedAtMs: oldest.startedAtMs } : undefined;
   }
 
   /**

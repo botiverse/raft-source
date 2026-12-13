@@ -23,7 +23,7 @@ import {
   channels,
   channelHumans,
   channelAgents,
-  messages, threadFollows, userChannelReadCursors, inboxNotificationFacts,
+  messages, messageMutationStates, threadFollows, userChannelReadCursors, inboxNotificationFacts,
   inboxSuppressionStates, tasks, featureFlags, agentActivityEvents, messageMentions, notificationOutbox
 } from "../db/schema";
 import { addMember, removeMember } from "../services/serverService";
@@ -1196,7 +1196,9 @@ test("GET /api/channels/:id/threads keeps system history in the count but out of
   const parent = await createMessage(channel.id, "user", owner.id, "parent");
   const thread = await getOrCreateThread(parent.id, owner.id, "user");
   await createMessage(thread.id, "user", owner.id, "human reply one");
-  await createMessage(thread.id, "user", owner.id, "human reply two");
+  const edited = await createMessage(thread.id, "user", owner.id, "human reply two");
+  await getDb().insert(messageMutationStates).values({ messageId: edited.id, bodyRevision: 9007199254740993n });
+  await getDb().update(messages).set({ updatedAt: new Date() }).where(eq(messages.id, edited.id));
   await createMessage(thread.id, "user", owner.id, "human reply three");
   await createMessage(thread.id, "user", owner.id, "system receipt", "system");
 
@@ -1207,10 +1209,11 @@ test("GET /api/channels/:id/threads keeps system history in the count but out of
   assert.equal(res.status, 200);
   const body = await res.json() as Record<string, {
     replyCount: number;
-    latestReplies: Array<{ preview: string; senderType: string }>;
+    latestReplies: Array<{ preview: string; senderType: string; bodyRevision: string }>;
   }>;
   const summary = body[parent.id];
   assert.ok(summary);
+  assert.deepEqual(summary.latestReplies.map(reply => reply.bodyRevision), ["1", "9007199254740993", "1"]);
   assert.equal(summary.replyCount, 4, "system events remain part of the truthful thread total");
   assert.deepEqual(
     summary.latestReplies.map((reply) => reply.preview),

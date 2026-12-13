@@ -202,6 +202,9 @@ export type MobileBackgroundPush =
     /** Set when the sync is for one server: that server's term of the badge. */
     serverId?: string;
     serverBadge?: number;
+    /** With the badge (badge contract §6): when it was computed, and the server's read revision. */
+    computedAt?: number;
+    readSeq?: number;
   }
   | {
     type: "retract";
@@ -212,6 +215,9 @@ export type MobileBackgroundPush =
     /** null = every notification of the group. */
     throughSeq: number | null;
     serverBadge?: number;
+    /** With the badge (badge contract §6): when it was computed, and the server's read revision. */
+    computedAt?: number;
+    readSeq?: number;
   };
 
 /** Per-transport counters written to `notification_outbox.transports`. */

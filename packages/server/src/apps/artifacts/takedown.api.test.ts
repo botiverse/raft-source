@@ -160,7 +160,7 @@ async function untouched(id: string, message: string) {
 
 // ---- who may ----------------------------------------------------------------------
 
-test("who may moderate: the server's owners and admins only; never its author, an agent's manager, a member, a guest, an agent or another server", async ({ seed }) => {
+test("who may moderate: the server's owners and admins only; never its author, a legacy personal assistant's former owner, a member, a guest, an agent or another server", async ({ seed }) => {
   const world = await seedWorld(seed);
   const { item } = await world.make({ author: world.byAuthor });
   const { item: byAgent } = await world.make({ author: world.byAgent, homeChannelId: world.room.id });
@@ -168,15 +168,15 @@ test("who may moderate: the server's owners and admins only; never its author, a
   assert.equal(await may(world.view(world.owner.id)), true, "owner");
   assert.equal(await may(world.view(world.admin.id)), true, "admin");
   assert.equal(await may(world.view(world.author.id)), false, "its author");
-  assert.equal(await may(world.view(world.author.id), byAgent), false, "its agent author's manager");
+  assert.equal(await may(world.view(world.author.id), byAgent), false, "its agent author's former personal-assistant owner");
   assert.equal(await may(world.view(world.member.id)), false, "a member");
   assert.equal(await may(world.view(world.guest.id)), false, "a guest");
   assert.equal(await may({ type: "agent", id: world.assistant.id, serverId: world.serverId }, byAgent), false, "an agent, its own Artifact");
   assert.equal(await may({ type: "user", id: world.peerUser.id, serverId: asServerId(world.peer.id) }), false, "another server's owner");
   assert.equal(await may({ type: "user", id: world.author.id, serverId: asServerId(world.peer.id) }), false, "its author, through another server");
-  // Witness: the same people's delete is unchanged for a personal assistant's owner, while a plain agent's creator manages nothing.
+  // Witness: its author may delete their own; neither a legacy personal assistant's former owner nor a plain agent's creator manages the agent's.
   assert.equal(await mayManageArtifact(world.view(world.author.id), item, "delete"), true);
-  assert.equal(await mayManageArtifact(world.view(world.author.id), byAgent, "delete"), true);
+  assert.equal(await mayManageArtifact(world.view(world.author.id), byAgent, "delete"), false);
   const { item: byPlain } = await world.make({ author: world.byPlainAgent, homeChannelId: world.room.id });
   assert.equal(await mayManageArtifact(world.view(world.author.id), byPlain, "delete"), false);
 });

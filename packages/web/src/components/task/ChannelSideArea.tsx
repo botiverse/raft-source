@@ -14,7 +14,7 @@ import type { LiveRowResizeHandler } from "../layout/rowLayout";
 import { useRowFacts } from "../layout/rowFacts";
 import { stackExpanded, useColumnAfter, useRowPlanStore } from "../layout/rowPlanStore";
 import { RowRegionChrome } from "../layout/RowRegionChrome";
-import { sideColumnKey, withAppsPageAppColumn, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn } from "../layout/rowPlan";
+import { sideColumnKey, withAppsPageAppColumn, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn, withWorkspaceShellColumns } from "../layout/rowPlan";
 import type { PlanColumn } from "../layout/rowPlan";
 import type { ColumnWidthSource, MainColumnLookup } from "../ui/ColumnResizeHandle";
 import { useChannelSideLayoutStore } from "../../store/channelSideLayoutStore";
@@ -775,6 +775,8 @@ export default function ChannelSideArea() {
   const artifactsPageOpen = useRowPlanStore((s) => s.artifactsPageOpen);
   // The Apps page's open App beside its list (ConnectedAppDetail): a column right of the list, at the detail column's width.
   const appsPageOpen = useRowPlanStore((s) => s.appsPageOpen);
+  // The workspace tabs shell's columns (workspace_tabs_v0), while it shows tabs: the rightmost, each at its saved width.
+  const workspaceShellColumns = useRowPlanStore((s) => s.workspaceShellColumns);
   const artifactSavedWidth = layout.columns.find((c) => c.sections.includes("artifact"))?.width ?? channelSideSectionWidth("artifact");
   const columnsForPlan = useMemo<PlanColumn[]>(() => {
     if (!planned) return NO_PLAN_COLUMNS;
@@ -782,8 +784,9 @@ export default function ChannelSideArea() {
     if (artifactsPageOpen) columns = withArtifactsPageArtifactColumn(columns, { saved: artifactSavedWidth, contentMin: CHANNEL_SIDE_SECTION_MIN_WIDTH.artifact });
     if (taskColumn) columns = withTasksPageTaskColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin });
     if (appsPageOpen) columns = withAppsPageAppColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin });
+    if (workspaceShellColumns.length > 0) columns = withWorkspaceShellColumns(columns, workspaceShellColumns, COLUMN_BOUNDS.detail.contentMin);
     return helpBeside ? withShortcutHelpColumn(columns, { saved: helpWidth, contentMin: COLUMN_BOUNDS.detail.contentMin }) : columns;
-  }, [appsPageOpen, artifactSavedWidth, artifactsPageOpen, helpBeside, helpWidth, layout, open, planned, taskColumn, threadWidth]);
+  }, [appsPageOpen, artifactSavedWidth, artifactsPageOpen, helpBeside, helpWidth, layout, open, planned, taskColumn, threadWidth, workspaceShellColumns]);
   const threadForPlan = open.has("thread") && !helpBeside;
   const plan = useRowPlan({ active: planned, available: room.rowWidth, columns: columnsForPlan, thread: threadForPlan, forceFold: room.touchPortrait, threadExpanded: room.threadMaximized && !helpBeside, taskExpanded: taskColumn && taskExpanded }, row);
   const fold = plan?.fold ?? false;

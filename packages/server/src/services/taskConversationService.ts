@@ -77,7 +77,7 @@ export async function createTaskConversationsInTransaction(
 ): Promise<Map<string, CreatedTaskConversation>> {
   const created = new Map<string, CreatedTaskConversation>();
   if (input.tasks.length === 0) return created;
-  // An ordinary root in an online move (channel_conversion_online_move_v1):
+  // An ordinary root in an online move:
   // its not yet moved tasks' conversations start in the shape the move's
   // start gave the existing ones: canonical under its canonical channel, the
   // host's local face under the root. The caller's writer fence (shared

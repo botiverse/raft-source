@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { isModalLayerOpen, useShortcutLayer } from "../../features/shortcuts";
 import { onExternalLeave } from "../../utils/externalLeave";
@@ -7,7 +7,31 @@ import { createDismissLayer } from "./artifactDismissLayer";
 import type { Dismissable, DismissBy, DismissLayer } from "./artifactDismissLayer";
 import { dismissPolicy, surfaceEntry } from "./artifactDismissSurfaces";
 import type { DismissableInstance } from "./artifactDismissSurfaces";
+import { useArtifactFind } from "./artifactFind";
 import { dismissalHearsLeave, isArtifactFrame } from "./artifactPageSignals";
+
+/** Native `KeyboardEvent` IME composition check (works for both DOM `KeyboardEvent` and Safari's `keyCode === 229`). */
+function isNativeInputMethodKey(event: Event | null): boolean {
+  if (!event || !("keyCode" in event)) return false;
+  const key = event as KeyboardEvent;
+  return key.isComposing === true || key.keyCode === 229;
+}
+
+/**
+ * Optional per-pane dismissal scope (used by multi-pane workspace Artifact tabs) so Escape pressed
+ * in pane A (either in Raft or inside pane A's Porthole frame) never closes a card open in pane B.
+ */
+export interface ArtifactDismissScope {
+  id: symbol;
+  /** True when a cross-origin frame host element belongs to this pane. */
+  ownsHost?: (host: Element) => boolean;
+}
+
+const DismissScopeContext = createContext<ArtifactDismissScope | null>(null);
+export const ArtifactDismissScopeProvider = DismissScopeContext.Provider;
+export function useArtifactDismissScope(): ArtifactDismissScope | null {
+  return useContext(DismissScopeContext);
+}
 
 /**
  * The dismissal layers (artifactDismissLayer: the rule and who is open) and what they hear:
@@ -64,7 +88,7 @@ function wireDocument(doc: Document, layer: DismissLayer): () => void {
  * that layer hears while anything is open. Returns its removal. What useDismissable does as it
  * opens (and tests, without React).
  */
-export function openDismissable(entry: Dismissable, doc: Document): () => void {
+export function openDismissable(entry: Dismissable, doc: Document, scope: ArtifactDismissScope | null = null): () => void {
   const layer = dismissLayerOf(doc);
   const remove = layer.add(entry);
   const wired = wiredDocuments.get(doc);
@@ -73,7 +97,8 @@ export function openDismissable(entry: Dismissable, doc: Document): () => void {
   const offEscape = onExternalLeave((leave) => {
     if (leave.kind !== "escape" || !dismissalHearsLeave(leave)) return false;
     if (docOf(leave.host ?? leave.view) !== doc || isModalLayerOpen(doc)) return false;
-    return layer.externalEscape();
+    if (scope?.ownsHost && leave.host && !scope.ownsHost(leave.host)) return false;
+    return layer.externalEscape(scope?.id);
   });
   let closed = false;
   return () => {
@@ -101,9 +126,13 @@ export const sameMarkAgain = (mark: string, doc: Document) => layers.get(doc)?.s
 /** Raft's own Esc, taken by nothing under the focus: closes the card on top of its window's layer (the surface's key handler). */
 export const escapeTopCard = (event: Event) => layers.get(docOf(event.target))?.escape(event) ?? false;
 
+/** Closes the card on top of `doc`'s dismissal layer belonging strictly to `scope` (a workspace tab pane). */
+export const escapeTopCardInScope = (doc: Document, scope: symbol, event: Event | null = null): boolean =>
+  layers.get(doc)?.escape(event, scope) ?? false;
+
 export interface DismissableHandle {
   /** A raft-ui Popover's or Drawer's `onOpenChange`: Esc and a press outside go through the rule, its other ways out close it. */
-  change: (next: boolean, details?: { reason?: string; event?: Event }) => void;
+  change: (next: boolean, details?: { reason?: string; event?: Event; cancel?: () => void }) => void;
   /** What its own handlers heard (Esc in an in-flow card), through the rule. True: it answered. */
   signal: (by: DismissBy, event?: Event | null) => boolean;
 }
@@ -116,24 +145,54 @@ export interface DismissableHandle {
  */
 export function useDismissable(isOpen: boolean, options: DismissableInstance): DismissableHandle {
   const latest = useRef(options);
-  useEffect(() => {
+  const find = useArtifactFind();
+  const findRef = useRef(find);
+  useLayoutEffect(() => {
     latest.current = options;
+    findRef.current = find;
   });
+  const scope = useContext(DismissScopeContext);
   // The latest options, read only when the layer asks (a press, a key), never while rendering.
-  const [entry] = useState(() => surfaceEntry({ get current() { return latest.current; } }));
+  // Pass `scope?.id` directly into `surfaceEntry` (never spread its return value) so its live getters stay live.
+  const [entry] = useState(() => surfaceEntry({ get current() { return latest.current; } }, scope?.id));
   const { card, inFlow } = dismissPolicy(options.surface);
   const doc = useOwnerDocument();
   // After the effect above (in order), so the entry, and a card the layer closes as this one opens,
   // read the latest options.
   useEffect(() => {
     if (!isOpen) return;
-    return openDismissable(entry, doc);
-  }, [entry, isOpen, doc]);
-  const signal = useCallback((by: DismissBy, event: Event | null = null) => dismissLayerOf(doc).signal(entry, by, event), [entry, doc]);
-  const change = useCallback((next: boolean, details?: { reason?: string; event?: Event }) => {
+    return openDismissable(entry, doc, scope);
+  }, [entry, isOpen, doc, scope]);
+  // Find bar takes Escape ahead of comment cards even when focus sits inside a portaled comment box
+  // (where Base UI Popover handles Escape before the event bubbles to the surface/shell; #proj-workspace:#479 A4).
+  const closeOpenFindFirst = useCallback((event: Event | null, cancel?: () => void): boolean => {
+    if (latest.current.surface === "find-bar") return false;
+    const activeFind = findRef.current;
+    if (!activeFind?.open) return false;
+    if (event?.defaultPrevented || isModalLayerOpen(doc) || isNativeInputMethodKey(event)) return false;
+    cancel?.();
+    event?.preventDefault();
+    activeFind.close();
+    return true;
+  }, [doc]);
+  const signal = useCallback((by: DismissBy, event: Event | null = null) => {
+    if (by === "escape") {
+      if (isNativeInputMethodKey(event)) return true;
+      if (closeOpenFindFirst(event)) return true;
+    }
+    return dismissLayerOf(doc).signal(entry, by, event);
+  }, [closeOpenFindFirst, entry, doc]);
+  const change = useCallback((next: boolean, details?: { reason?: string; event?: Event; cancel?: () => void }) => {
     if (next) return;
     const event = details?.event ?? null;
-    if (details?.reason === "escape-key") signal("escape", event);
+    if (details?.reason === "escape-key") {
+      if (isNativeInputMethodKey(event)) {
+        details.cancel?.();
+        return;
+      }
+      if (closeOpenFindFirst(event, details.cancel)) return;
+      signal("escape", event);
+    }
     else if (details?.reason === "outside-press") {
       // raft-ui closes a non-modal Popover (ArtifactCardShell) as on a press outside when its window blurs
       // with the focus gone into an <iframe> (raft-design #1405). Into an Artifact's frame, that is the layer's
@@ -150,7 +209,7 @@ export function useDismissable(isOpen: boolean, options: DismissableInstance): D
       }
       signal("press", event);
     } else entry.close("closed", event);
-  }, [doc, entry, signal]);
+  }, [closeOpenFindFirst, doc, entry, signal]);
   // A card in the page's flow has no Popover to hear Esc with the focus nowhere (dropped by a press
   // on blank ground): Esc closes it then too. With the focus on something, the key is that thing's,
   // or the surface's (`escapeTopCard`).

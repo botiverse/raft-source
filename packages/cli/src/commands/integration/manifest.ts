@@ -8,7 +8,7 @@ import type { AgentContext } from "../../auth/env";
 import { resolveRaftHome } from "../../state/raftHome";
 import {
   credentialFreeDiagnosticUrl,
-  fetchWithCanonicalProxy,
+  fetchWithChosenDispatcher,
   type FetchTransportCauseClass,
 } from "../../proxy";
 import { ACTION_RESULT_CHILD_ENV, normalizeActionResult, type ActionResultKind } from "./childEnvContract";
@@ -18,6 +18,7 @@ import {
   validateAgentManifestV1,
   type AgentManifestV1,
 } from "./manifestV1";
+import { manifestRedirectError, resolveManifestRoute } from "./manifestRoute";
 
 export {
   AGENT_MANIFEST_SCHEMA_V1,
@@ -25,6 +26,7 @@ export {
   validateAgentManifestV1,
 };
 export type { AgentManifestActionV1, AgentManifestV1 } from "./manifestV1";
+export { AgentManifestPolicyError } from "./manifestRoute";
 
 export const AGENT_MANIFEST_MAX_BYTES = 1024 * 1024;
 export const AGENT_MANIFEST_SCHEMA_V0 = "slock-agent-manifest.v0";
@@ -406,12 +408,22 @@ export function validateAgentManifestV0(value: unknown): AgentManifestV0 {
   };
 }
 
+/**
+ * The one way a manifest is validated, v0 or v1. A validation message names where the manifest is wrong (`actions[2].name`,
+ * a key the App wrote): it is kept to one line before it leaves here, so no caller has to fold it (v1 folds its own as well).
+ * The validators below throw plain Errors and are not checked one by one: errorSentenceValues.structure.test.ts runs this seam.
+ */
 export function validateAgentManifest(value: unknown): AgentManifest {
-  if (!isRecord(value)) throw new Error("manifest must be a JSON object");
-  if (value.schema === AGENT_MANIFEST_SCHEMA_V1 || value.schema === RAFT_AGENT_MANIFEST_SCHEMA_V1) {
-    return validateAgentManifestV1(value);
+  try {
+    if (!isRecord(value)) throw new Error("manifest must be a JSON object");
+    if (value.schema === AGENT_MANIFEST_SCHEMA_V1 || value.schema === RAFT_AGENT_MANIFEST_SCHEMA_V1) {
+      return validateAgentManifestV1(value);
+    }
+    return validateAgentManifestV0(value);
+  } catch (error) {
+    if (error instanceof Error) error.message = foldAgentOneLineText(error.message);
+    throw error;
   }
-  return validateAgentManifestV0(value);
 }
 
 export async function fetchAgentManifest(
@@ -425,14 +437,23 @@ export async function fetchAgentManifest(
   if (parsed.username || parsed.password) {
     throw new Error("agent behavior manifest URL must not include credentials");
   }
-  const response = await fetchWithCanonicalProxy(parsed, {
-    headers: { accept: "application/json" },
-    redirect: "follow",
-    signal: AbortSignal.timeout(AGENT_MANIFEST_FETCH_TIMEOUT_MS),
-  }, env);
-  const finalUrl = new URL(response.url);
-  if (finalUrl.protocol !== "https:" || finalUrl.username || finalUrl.password) {
-    throw new Error("manifest redirects must remain on credential-free HTTPS URLs");
+  // The public-address rule, a pinned connection and no redirects (manifestRoute.ts).
+  const route = await resolveManifestRoute(parsed, env);
+  try {
+    return await readAgentManifestResponse(parsed, await fetchWithChosenDispatcher(parsed, {
+      headers: { accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(AGENT_MANIFEST_FETCH_TIMEOUT_MS),
+    }, route));
+  } finally {
+    route.close();
+  }
+}
+
+async function readAgentManifestResponse(parsed: URL, response: Response): Promise<AgentManifest> {
+  if (response.status >= 300 && response.status < 400) {
+    void response.body?.cancel().catch(() => {});
+    throw manifestRedirectError(response.status, response.headers.get("location"), parsed);
   }
   if (!response.ok) {
     throw new AgentManifestFetchError(
@@ -563,13 +584,17 @@ export function buildLocalCliProfileEnv(input: {
   }
 
   const root = resolveExpandedRaftHome(input.env ?? process.env, input.homeDir);
-  const profileHome = path.join(
-    root,
-    "integration-profiles",
-    sanitizePathSegment(input.ctx.serverId ?? "server"),
-    sanitizePathSegment(input.ctx.agentId),
-    sanitizePathSegment(input.serviceId),
-  );
+  const profilesRoot = path.join(root, "integration-profiles");
+  const agentServiceSegments = [sanitizePathSegment(input.ctx.agentId), sanitizePathSegment(input.serviceId)];
+  let profileHome = path.join(profilesRoot, sanitizePathSegment(input.ctx.serverId ?? "server"), ...agentServiceSegments);
+  // Managed runners had no serverId until the CLI read SLOCK_CURRENT_SERVER_ID,
+  // so their profiles sit under the "server" placeholder. Keep using that
+  // directory when it is the only one, so a local CLI's stored login is not
+  // orphaned (agent ids are unique, so the placeholder names no other server).
+  if (input.ctx.serverId && !fs.existsSync(profileHome)) {
+    const legacyProfileHome = path.join(profilesRoot, "server", ...agentServiceSegments);
+    if (fs.existsSync(legacyProfileHome)) profileHome = legacyProfileHome;
+  }
   fs.mkdirSync(profileHome, { recursive: true, mode: 0o700 });
   fs.chmodSync(profileHome, 0o700);
 
@@ -596,7 +621,7 @@ function shellQuote(value: string): string {
 export function formatShellExports(profile: LocalCliProfileEnv): string {
   const lines = [
     `# Raft integration profile for ${profile.serviceId}`,
-    `# command: ${profile.command}`,
+    `# command: ${foldAgentOneLineText(profile.command)}`,
     "# This only exports env; Raft does not execute manifest commands.",
     "# Apply these exports before invoking the local CLI yourself.",
   ];

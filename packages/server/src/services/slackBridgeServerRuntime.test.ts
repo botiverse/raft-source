@@ -18,6 +18,9 @@ import {
   externalAppRegistrations,
   externalAppRegistrationSecrets,
   externalAppServerGrants,
+  externalAttachmentAssets,
+  externalAttachmentMessageFacts,
+  externalAttachmentTransferJobs,
   externalBindingAudienceSnapshots,
   externalChannelBindings,
   externalHumanIdentityLinks,
@@ -492,6 +495,97 @@ test("attachment authority rejects a stale server-grant epoch with the canonical
   assert.deepEqual(canonical, { active: false, reason: "epoch_mismatch" });
   assert.equal(await authorityIsCurrent(authority, seeded.projection.id, getDb()), false);
   await runtime.stop();
+});
+
+test("the started Slack attachment worker claims only Slack's files: a Feishu file waiting first is left alone", async () => {
+  const seeded = await seedManagedAudience();
+  const db = getDb();
+  const authority: ExternalInboundRuntimeAuthority = {
+    runtimeRevision: "managed-attachment-scope-test",
+    provider: "slack",
+    environment: "production",
+    appRegistrationId: seeded.registration.id,
+    installId: seeded.install.id,
+    workspaceId: seeded.install.providerAuthorityId,
+    providerAuthorityId: seeded.install.providerAuthorityId,
+    providerConversationId: seeded.binding.providerConversationId,
+    bindingId: seeded.binding.id,
+    bindingEpoch: seeded.binding.bindingEpoch,
+    connectionEpoch: seeded.install.connectionEpoch,
+    raftChannelId: seeded.channel.id,
+    privacyClass: seeded.binding.privacyClass,
+  };
+  const { event } = await enqueueExternalInboundEvent({
+    db,
+    authority,
+    providerEventId: "Ev-managed-attachment-scope",
+    normalizedPayloadDigest: sha256("attachment scope"),
+    encryptedPayload: "sealed-elsewhere",
+    envelopeKeyId: "test-key",
+    payloadExpiresAt: new Date(NOW.getTime() + 5 * 60_000),
+    receivedAt: NOW,
+  });
+  // Held by another worker: the event loop leaves it, only the files are in play.
+  await db.update(externalInboundEvents).set({
+    status: "processing", leaseOwner: "elsewhere", leaseExpiresAt: new Date(NOW.getTime() + 60 * 60_000), leaseGeneration: 1,
+  }).where(eq(externalInboundEvents.id, event.id));
+  const file = async (provider: string, position: number, nextAttemptAt: Date) => {
+    const [asset] = await db.insert(externalAttachmentAssets).values({
+      originDirection: "provider_inbound",
+      provider,
+      appRegistrationId: authority.appRegistrationId,
+      installId: authority.installId,
+      workspaceId: authority.workspaceId,
+      providerAuthorityId: authority.providerAuthorityId,
+      providerFileId: `${provider}-file-${position}`,
+    }).returning();
+    const [fact] = await db.insert(externalAttachmentMessageFacts).values({
+      direction: "provider_inbound",
+      inboundEventId: event.id,
+      assetId: asset!.id,
+      sourceActorProjectionId: seeded.projection.id,
+      providerAuthorityId: authority.providerAuthorityId,
+      connectionEpoch: authority.connectionEpoch,
+      bindingId: authority.bindingId,
+      bindingEpoch: authority.bindingEpoch,
+      orderedPosition: position,
+    }).returning();
+    const [job] = await db.insert(externalAttachmentTransferJobs).values({
+      direction: "provider_inbound",
+      assetId: asset!.id,
+      messageFactId: fact!.id,
+      phase: "metadata",
+      nextAttemptAt,
+      createdAt: nextAttemptAt,
+      updatedAt: nextAttemptAt,
+    }).returning();
+    return job!;
+  };
+  // Without the provider filter the Feishu file, due first, would be claimed first (and quarantined: no adapter).
+  const feishuJob = await file("feishu", 0, new Date(NOW.getTime() - 120_000));
+  const slackJob = await file("slack", 1, new Date(NOW.getTime() - 60_000));
+  const jobOf = async (id: string) => (await db.select().from(externalAttachmentTransferJobs)
+    .where(eq(externalAttachmentTransferJobs.id, id)))[0]!;
+  const runtime = await createSlackBridgeServerRuntimeFromEnv(MANAGED_ENV, {
+    db,
+    now: () => NOW,
+    lifecycleIntervalMs: 60_000,
+    inboundWorkerIntervalMs: 60_000,
+    inboundAttachmentWorkerIntervalMs: 10,
+    inboundAttachmentWorkerLeaseOwner: "managed-attachment-scope-test",
+    onInboundAttachmentError: () => undefined,
+    fetch: (async () => { throw new Error("no Slack request in this test"); }) as typeof fetch,
+  });
+  assert.ok(runtime);
+  runtime.start();
+  try {
+    await waitFor(async () => (await jobOf(slackJob.id)).attempts > 0, "the Slack attachment worker took Slack's file");
+  } finally {
+    await runtime.stop();
+  }
+  const feishu = await jobOf(feishuJob.id);
+  assert.equal(feishu.state, "queued");
+  assert.equal(feishu.attempts, 0, "the Feishu file was never claimed by Slack's worker");
 });
 
 test("managed server lifecycle consumes the database human resolver on start, event, periodic, and stop", async () => {

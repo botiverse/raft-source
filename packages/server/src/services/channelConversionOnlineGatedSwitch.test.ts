@@ -2,27 +2,26 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { channelAgents, channelConversionJobs, channelHumans, channels, featureFlagRules, featureFlags, messages, serverMembers, servers as serversTable, users } from "../db/schema";
+import { channelAgents, channelConversionJobs, channelHumans, channels, messages, serverMembers, servers as serversTable, users } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import {
   cancelChannelConversionJob, conversionJobView, finishOnlineMoveSwitch, getChannelConversionJob, runOnlineMoveJob,
-  setBeforeOnlineMoveSwitchCommitForTest, setOnlineDrainGateHooksForTest, setOnlineDrainVerifyChunkForTest, setOnlineGatedSwitchForTest,
+  setBeforeOnlineMoveSwitchCommitForTest, setOnlineDrainGateHooksForTest, setOnlineDrainVerifyChunkForTest,
   ONLINE_MOVE_SWITCH_LATE_ROWS_MAX,
 } from "./channelConversionService";
 import { assertChannelConversionWritable, ChannelConversionDrainGateError, CHANNEL_WRITER_GATE_RETRY_MS, onlineDrainGateHolds } from "./channelConversionFenceService";
 import { addAgent, addHuman, createChannel, getOrCreateThread } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 import { createAgent } from "./agentService";
 import { conversionRevokedScopeIds } from "./conversionRevokedScope";
 import { startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// channel_conversion_online_gated_switch_v1 (#wg-rbac:#114 PR c): the switch
-// sets a writer gate, verifies the move in chunks, then switches with a fixed
-// amount of work. The one-transaction switch's behaviour (with the flag off)
-// is channelConversionOnlineSwitch.test.ts's; lock interleavings are in
+// The gated switch (#wg-rbac:#114 PR c): the switch sets a writer gate,
+// verifies the move in chunks, then switches with a fixed amount of work.
+// The switch's audience, membership and hand-off are
+// channelConversionOnlineSwitch.test.ts's; lock interleavings are in
 // channelConversionOnlineGatedSwitch.realPg.test.ts.
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -44,10 +43,6 @@ async function seed(prefix: string, threadCount = 1) {
   await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, server.id));
   await getDb().insert(serverMembers).values([{ serverId: server.id, userId: member.id, role: "member" }, { serverId: server.id, userId: outsider.id, role: "member" }]);
   const agent = await createAgent(server.id, `Gate${randomUUID().slice(0, 6)}`, { runtime: "claude", model: "sonnet" });
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "gate",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   const channel = await createChannel(server.id, `${prefix}-room-${randomUUID().slice(0, 6)}`, "gate me", "channel");
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
@@ -85,13 +80,11 @@ type Report = { outcome: string; refusalMs: number; verifyTransactions: number; 
 
 function gated(hooks: { afterGate?: () => Promise<void>; afterVerify?: () => Promise<void> } = {}) {
   const reports: Report[] = [];
-  setOnlineGatedSwitchForTest(true);
   setOnlineDrainGateHooksForTest({ ...hooks, report: (report) => reports.push(report) });
   return reports;
 }
 
 function ungate() {
-  setOnlineGatedSwitchForTest(null);
   setOnlineDrainGateHooksForTest(null);
   setOnlineDrainVerifyChunkForTest(null);
   setBeforeOnlineMoveSwitchCommitForTest(null);
@@ -336,21 +329,4 @@ test("gated: a row a writer put in a thread's local face after the switch is mov
   const progress = progressOf(await jobRow(s.job.id));
   assert.equal(progress.onlineLateRowsAfterSwitch, 1);
   assert.equal(typeof progress.onlineLateRowsBackstopAt, "string");
-});
-
-test("the flag off (the default): today's switch in one transaction, no gate, the threads recorded in the switch", async ({ app: _app }) => {
-  const f = await seed("gate-off", 1);
-  const s = await startAndMove(f);
-  let gateSeen = false;
-  setOnlineDrainGateHooksForTest({ afterGate: async () => { gateSeen = true; } });
-  try {
-    assert.equal(await finishOnlineMoveSwitch(s.job.id), "switched");
-  } finally {
-    ungate();
-  }
-  assert.equal(gateSeen, false);
-  const progress = progressOf(await jobRow(s.job.id));
-  assert.equal(progress.onlineSwitchGated, undefined);
-  assert.ok(progress.audienceCutover!.threadIds.includes(f.threads[0]!.id));
-  assert.equal(progress.audienceCutover!.threadIdsDeferred, undefined);
 });

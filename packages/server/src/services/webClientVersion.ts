@@ -7,7 +7,8 @@
  */
 import { compareComputerVersions, isComputerSemver, RAFT_CLIENT_VERSION_HEADER } from "@botiverse/raft-shared";
 
-const WEB_PLATFORMS: ReadonlySet<string> = new Set(["browser", "pwa", "desktop_app"]);
+/** The X-Raft-Client-Platform values the web build sends (a browser tab, the installed web app, Raft Desktop). */
+export const WEB_CLIENT_PLATFORMS: ReadonlySet<string> = new Set(["browser", "pwa", "desktop_app"]);
 
 /** The release part only, so a staging build of 1.21.44 meets a 1.21.44 floor. */
 const release = (version: string) => version.split("+", 1)[0]!.split("-", 1)[0]!;
@@ -16,7 +17,7 @@ const release = (version: string) => version.split("+", 1)[0]!.split("-", 1)[0]!
 export function webClientRelease(header: (name: string) => string | undefined): string | null {
   const platform = header("X-Raft-Client-Platform")?.trim();
   const version = header(RAFT_CLIENT_VERSION_HEADER)?.trim();
-  if (!platform || !WEB_PLATFORMS.has(platform) || !version || !isComputerSemver(version)) return null;
+  if (!platform || !WEB_CLIENT_PLATFORMS.has(platform) || !version || !isComputerSemver(version)) return null;
   return release(version);
 }
 

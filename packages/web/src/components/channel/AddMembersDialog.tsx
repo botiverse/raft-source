@@ -29,6 +29,7 @@ import { Button, Card, IconTile } from "@botiverse/raft-ui";
 import MemberPicker, { agentCandidate, serverMemberCandidate } from "../pickers/MemberPicker";
 import type { MemberKind } from "../pickers/MemberPicker";
 import { DialogCardFooter, DialogCommit } from "../ui/NarrowDialog";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 const MEMBER_KINDS: readonly MemberKind[] = ["human", "agent"];
 
@@ -253,7 +254,7 @@ export default function AddMembersDialog({
           <IconTile size="sm">
             <ChannelIcon channel={channel} type={channel?.type} />
           </IconTile>
-          <span className="truncate font-bold">{channel?.name ?? formatMessage({ id: "channel.addMembers.unknownChannel" })}</span>
+          <span className="truncate font-bold">{channel ? channelDisplayName(channel, { formatMessage }).text : formatMessage({ id: "channel.addMembers.unknownChannel" })}</span>
           <span className="shrink-0 text-foreground-muted">{formatMessage({ id: "channel.addMembers.targetChannelSuffix" })}</span>
         </div>
 

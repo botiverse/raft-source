@@ -11,11 +11,15 @@ import { agents } from "../db/schema";
  * - `member`: in lists read from memberships (activeAppBotOrOrdinaryAgent).
  *   `while_bound`: only while its App binding and installation are active.
  * - `listed`: in server-wide sets (listedServerAgent).
- * - `findable`: who finds it at all (agentFindableBy): anyone, or its owner and
- *   itself.
+ * - `findable`: who finds it at all (agentFindableBy): anyone, or only itself.
  * - `seat`: takes a billing seat and counts against the free limit (seatAgent).
  * - `headcount`: in the shown agent count and the `#all` threshold
  *   (headcountAgent). An App's Bot is counted here but takes no seat.
+ *
+ * `personal_assistant`: a row left from the removed personal assistant
+ * (`assistant_owner_user_id` set; archived by
+ * scripts/archive-personal-assistants.ts, its credentials refused whole). It
+ * stays out of every list, count and lookup until the column is dropped.
  *
  * RaftBench service agents are not a kind here: nothing on the row says so
  * (raftbench_service_agents), and they are listed, findable and counted as
@@ -23,12 +27,12 @@ import { agents } from "../db/schema";
  */
 export const AGENT_KIND_RULES = {
   ordinary: { member: "always", listed: "always", findable: "anyone", seat: true, headcount: true },
-  personal_assistant: { member: "always", listed: "never", findable: "owner", seat: false, headcount: false },
+  personal_assistant: { member: "always", listed: "never", findable: "self", seat: false, headcount: false },
   app_bot: { member: "while_bound", listed: "while_bound", findable: "anyone", seat: false, headcount: true },
 } as const satisfies Record<string, {
   member: "always" | "while_bound";
   listed: "always" | "never" | "while_bound";
-  findable: "anyone" | "owner";
+  findable: "anyone" | "self";
   seat: boolean;
   headcount: boolean;
 }>;
@@ -126,10 +130,11 @@ export function listedServerAgent(
 
 /**
  * Who may find an agent at all (tygg, Tenny, #proj-assistant 5cc12a51): a
- * personal assistant is found only by its owner (and by itself); nobody else,
- * a server owner or admin included, finds it in any list, by name or by id.
- * Every other agent passes. Unlike listedServerAgent this keeps the viewer's
- * own assistant and removed App Bots, which still resolve for history.
+ * removed personal assistant's row is found by nobody (but itself), a server
+ * owner or admin and its former owner included, in any list, by name or by
+ * id. Every other agent passes. Unlike listedServerAgent this keeps removed
+ * App Bots, which still resolve for history. A person (`userId`) finds what
+ * anyone finds.
  *
  * Old messages an assistant sent for its owner still show it: they are the
  * owner's messages and carry `delegatedBy` (name, avatar) on the row itself.
@@ -140,9 +145,8 @@ export function agentFindableBy(
   finder: AgentFinder,
   agent: { id: SQLWrapper; assistantOwnerUserId: SQLWrapper } = agents,
 ): SQL<boolean> {
-  const own = finder.userId ? sql` or ${agent.assistantOwnerUserId} = ${finder.userId}` : sql``;
   const self = finder.agentId ? sql` or ${agent.id} = ${finder.agentId}` : sql``;
-  return sql<boolean>`(${agent.assistantOwnerUserId} is null${own}${self})`;
+  return sql<boolean>`(${agent.assistantOwnerUserId} is null${self})`;
 }
 
 /** agentFindableBy for a row already read. */
@@ -151,6 +155,5 @@ export function isAgentFindableBy(
   agent: { id: string; assistantOwnerUserId?: string | null },
 ): boolean {
   if (AGENT_KIND_RULES[agentKindOf(agent)].findable === "anyone") return true;
-  return (!!finder.userId && agent.assistantOwnerUserId === finder.userId)
-    || (!!finder.agentId && agent.id === finder.agentId);
+  return !!finder.agentId && agent.id === finder.agentId;
 }

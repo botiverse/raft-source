@@ -54,6 +54,8 @@ const GATED_ROUTES: Record<string, { file: string; action: StepUpAction; onlyFor
   "POST /api/integrations/clients": { file: "routes/integrations.ts", action: "integration_app_register" },
   "POST /api/integrations/clients/:clientId/regenerate-secret": { file: "routes/integrations.ts", action: "integration_client_secret_regenerate" },
   "POST /api/integrations/clients/:clientId/app-notifications/webhook/rotate-secret": { file: "routes/integrations.ts", action: "integration_webhook_secret_rotate" },
+  // Uninstalls the app from the server that used the link: other people's sign-ins end (#wg-apps-ux:#48).
+  "POST /api/integrations/clients/:clientId/share-links/:linkId/remove": { file: "routes/integrations.ts", action: "app_remove_from_server" },
   // Signing out the person's other sign-ins, by reason (#triage:#386): `lost_device` (disconnects
   // what they approved) needs the second factor; `sign_out` (logout-like: what they approved keeps
   // working) only the recent re-authentication on this sign-in both reasons need.
@@ -153,12 +155,13 @@ const SENSITIVE_ROUTE_PATTERNS: Array<{ kind: string; pattern: RegExp }> = [
   { kind: "sign-ins", pattern: /^(?:POST|DELETE|PATCH|PUT) \/api\/me\/sessions(?:\/|$)/ },
   // Starting a data export: copies data out of Raft (routes/dataExports.ts).
   { kind: "data export", pattern: /^POST \/api\/(?:me|servers\/:id)\/data-exports$/ },
+  // An App removed from another Server by its maker: that Server's sign-ins and agent logins end (#wg-apps-ux:#48).
+  { kind: "app uninstall elsewhere", pattern: /^POST \/api\/integrations\/clients\/:clientId\/share-links\/:linkId\/remove$/ },
 ];
 
 /** Matching routes that need no step-up, and why. */
 const EXEMPTIONS: Record<string, string> = {
   "POST /api/servers/:id/machines/:machineId/runtimes/:runtime/install": "runs a runtime's official installer on the Computer (OAR's, never a command from the web), for the same people and with no step-up, as that runtime's Upgrade (`.../upgrade`); installs no app and grants no access or credential (#oar-raft:#24)",
-  "POST /api/agents/:id/voice/calls/:callId/token": "renews a short-lived media room token for the caller's own running call (start rule re-read); not an account credential or a sensitive action (Tenny, #14860)",
   "POST /api/auth/:provider/callback": "provider redirect; a link is bound to its gated /:provider/link/start (signed state)",
   "POST /api/auth/:provider/complete": "link mode is bound to a gated start; login mode is a sign-in (its pending link waits for the second step)",
   "POST /api/auth/mobile/oauth/complete": "link mode is bound to a gated start's transaction and user; login mode is a sign-in",
@@ -177,6 +180,11 @@ const EXEMPTIONS: Record<string, string> = {
   "DELETE /internal/computer/runners/:agentId/credentials/:credentialId": "a Computer with its own key revokes; mints nothing",
   "POST /internal/agent-api/credentials/self/revoke": "an agent key revokes itself (its own key, no person's session); mints nothing",
   "POST /api/servers/:id/machines/:machineId/revoke-computer-key": "revokes a Computer key; mints nothing",
+  // The Feishu bridge (routes/feishuBridge.ts): an owner or admin enters their own Feishu app's credentials.
+  // Design "飞书 bridge MVP" v5, section 9 item 10 (Tenny): no second factor for the MVP; owner/admin, a
+  // rate limit per server and person, an audit event, and a notice in each channel paired later.
+  "POST /api/im-bridges/feishu/provisioning/credentials": "stores the server's own Feishu app credentials sealed and never returns them; mints no Raft credential, token or secret; owner/admin only, rate limited, audited (Feishu bridge design v5 section 9 item 10: no step-up for the MVP)",
+  "PUT /api/im-bridges/feishu/provisioning/credentials": "replaces the server's own Feishu app credentials, sealed, never returned; mints no Raft credential, token or secret; owner/admin only, rate limited, audited (Feishu bridge design v5 section 9 item 10: no step-up for the MVP)",
   // Email.
   "POST /api/auth/verify-email": "unauthenticated; redeems the emailed verification token for the address already on the account",
   "POST /api/auth/resend-verification": "re-sends the verification email to the address already on the account; changes nothing",

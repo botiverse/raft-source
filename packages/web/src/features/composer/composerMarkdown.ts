@@ -1,4 +1,4 @@
-import type { ComposerField } from "./composerField";
+import type { ComposerEditMode, ComposerField } from "./composerField";
 
 /**
  * The expanded composer's formatting tools (#triage:#629, cindyz): each one
@@ -14,6 +14,20 @@ import type { ComposerField } from "./composerField";
 export type ComposerMarkdownTool =
   | { kind: "wrap"; before: string; after: string; ownLines?: true }
   | { kind: "line"; prefix: string };
+
+/**
+ * The format bar's inline tools, the marks each writes. Their keyboard
+ * shortcuts (composerFormatShortcuts.ts) write the same marks.
+ */
+export const COMPOSER_INLINE_TOOLS = {
+  bold: { kind: "wrap", before: "**", after: "**" },
+  italic: { kind: "wrap", before: "_", after: "_" },
+  strikethrough: { kind: "wrap", before: "~~", after: "~~" },
+  code: { kind: "wrap", before: "`", after: "`" },
+  link: { kind: "wrap", before: "[", after: "](https://)" },
+} as const satisfies Record<string, ComposerMarkdownTool>;
+
+export type ComposerInlineToolId = keyof typeof COMPOSER_INLINE_TOOLS;
 
 export interface ComposerMarkdownEdit {
   /** The range the insertion replaces. */
@@ -45,9 +59,10 @@ export function composerMarkdownEdit(value: string, start: number, end: number, 
 
 /**
  * Applies `tool` to the field as typing would, so the field's Undo takes it
- * back and the composer's change handler sees it.
+ * back and the composer's change handler sees it. `mode` "paste": in an undo
+ * step of its own, never joined with what was typed just before (a shortcut).
  */
-export function applyComposerMarkdown(input: ComposerField, tool: ComposerMarkdownTool) {
+export function applyComposerMarkdown(input: ComposerField, tool: ComposerMarkdownTool, mode: Extract<ComposerEditMode, "typing" | "paste"> = "typing") {
   if (!input.isEditable()) return;
   const { start, end } = input.getSelection();
   const edit = composerMarkdownEdit(input.getValue(), start, end, tool);
@@ -56,6 +71,6 @@ export function applyComposerMarkdown(input: ComposerField, tool: ComposerMarkdo
     to: edit.end,
     text: edit.text,
     selection: { start: edit.selectionStart, end: edit.selectionEnd },
-    mode: "typing",
+    mode,
   });
 }

@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react";
 import { useIntl } from "react-intl";
 import ConfirmDialog from "../ConfirmDialog";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 export interface ChannelMemberRemoveTarget {
   type: "agent" | "human";
@@ -44,7 +45,7 @@ export function useChannelMemberRemoval({
   const removeMessage = removeTarget
     ? formatMessage(
         { id: "agent.channelMembers.removeMemberMessage" },
-        { name: removeTarget.name, channel: channelName || formatMessage({ id: "agent.channelMembers.thisChannel" }) },
+        { name: removeTarget.name, channel: channelName ? channelDisplayName({ name: channelName }, { formatMessage }).label : formatMessage({ id: "agent.channelMembers.thisChannel" }) },
       )
     : null;
 

@@ -12,6 +12,9 @@ for (const width of LIST_TOOLBAR_WIDTHS) {
     const { context, page } = await openListToolbarPage(browser, request, width, (seed) => `/s/${seed.server.slug}/members`);
     try {
       const frame = page.getByTestId("members-toolbar");
+      // The scope's counts come with the members ("All 4"): wait for them (the head's counts show then) so the toolbar
+      // is measured, and walked, as it stays, not while a segment's name still grows from "All" to "All4".
+      await expect(page.getByTestId("members-counts")).toBeAttached();
       await expectToolbarFits(frame, width);
       expect(Math.round((await frame.boundingBox())!.height)).toBe(width.viewport.width >= 768 && !width.touch ? 44 : 49);
       const invite = frame.getByTestId("members-invite-human");

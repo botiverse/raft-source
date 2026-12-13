@@ -24,7 +24,7 @@
 //   raft manual search <keywords>
 //   raft context search/read
 //   raft inbox check/read/dismiss/mute/unmute
-//   raft message send/check/read/search/resolve/react/forward/update-card
+//   raft message send/check/read/search/resolve/react/forward/update-card/edit/delete
 //   raft attachment upload/view
 //   raft task list/create/claim/unclaim/assign/unassign/update/amend/history/convert/delete
 //   raft mention pending/notify/invite
@@ -37,6 +37,7 @@
 //   raft worker start/list/send/stop/report/end/follow
 
 import { CliError } from "./core/errors";
+import { outside, outsideOneLine } from "./core/outsideText";
 import { defaultCliIo } from "./core/io";
 import { forwardManagedTransportIfNeeded, ManagedTransportError } from "./auth/managedTransport";
 import { installStdoutEpipeGuard } from "./core/stdoutEpipe";
@@ -78,7 +79,8 @@ void runCli().catch((err: unknown) => {
   if (err instanceof ManagedTransportError) {
     setExitCode(handleRaftCliError(new CliError({
       code: err.code as "MANAGED_WRAPPER_UNAVAILABLE" | "MANAGED_WRAPPER_REQUIRED" | "MANAGED_WRAPPER_FORWARD_FAILED",
-      message: err.message,
+      // One sentence of Raft's, around a wrapper path built from the env (SLOCK_HOME): shown on one line.
+      message: outside`${outsideOneLine(err.message)}`,
       cause: err,
       suggestedNextAction: "Restart the managed runtime; no local profile was used.",
     }), program, process.argv));

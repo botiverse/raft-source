@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { hasColumnZeroCapability } from "@botiverse/raft-shared";
+import { sdkRequestHeaders } from "./client";
 import { createRaftClient, RaftSdkConfigurationError } from "./index";
 
 test("createRaftClient sends through the typed Agent API without CLI state", async () => {
@@ -44,7 +46,17 @@ test("createRaftClient sends through the typed Agent API without CLI state", asy
   assert.equal(headers.get("authorization"), `Bearer ${credential}`);
   assert.equal(headers.get("x-sdk-test"), "rss");
   assert.equal(headers.get("x-raft-client"), "sdk");
-  assert.equal(headers.get("x-raft-client-capabilities"), "manual-context-v1,message-resolve-body-pages@1");
+  // Built with the frames writing on, the SDK declares that the texts it prints are in it (derived from the switch: clientMessageFramesOff.test.ts).
+  assert.equal(headers.get("x-raft-client-capabilities"), "manual-context-v1,message-resolve-body-pages@1,message-frames@1");
+});
+
+test("the SDK does not declare column-zero, at any version", () => {
+  // The SDK builds its own capability list (sdkRequestHeaders), apart from the CLI's. The claim of `column-zero@1`
+  // (shared COLUMN_ZERO_CAPABILITY: no text of someone else's starts a line of what is printed) is the CLI's to make
+  // once its guards hold; the SDK's printers have no such guard, so it must not send the token. Read as the Server
+  // reads the header (hasColumnZeroCapability: this version or any later one).
+  assert.equal(hasColumnZeroCapability(sdkRequestHeaders()["x-raft-client-capabilities"]), false);
+  assert.equal(hasColumnZeroCapability(`${sdkRequestHeaders()["x-raft-client-capabilities"]},column-zero@2`), true, "the predicate reads a later version too");
 });
 
 test("createRaftClient resolves and joins a visible public channel by target", async () => {

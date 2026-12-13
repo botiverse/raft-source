@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
-import * as schema from "../db/schema";
 import { openTestApp } from "../test/integration/app";
 import {
   assertNoChannelsCapabilityParity,
@@ -56,7 +54,7 @@ test(
         application_name: "user-channels-real-pg-setup",
         max: 2,
       });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
 

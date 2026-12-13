@@ -10,6 +10,12 @@
 // refs as asked, so nothing retries in a loop. Callers ask only for senders
 // that are plausibly another server's (joint channels); a ref a local roster
 // knows by flush time is dropped from the batch.
+//
+// Staleness: another server's actor with a row (from the device, or from an
+// earlier connection) is asked once more the first time it is shown, per
+// scope and per socket connection (forgetAskedActors on reconnect), so a
+// deletion or change whose push was missed still arrives. `actor:invalidated`
+// drops the row outright; whatever shows it then asks again.
 
 import { isAxiosError } from "axios";
 import { ACTOR_RESOLVE_MAX_ACTORS } from "@botiverse/raft-shared";
@@ -138,8 +144,18 @@ function resolveStateOf(scope: ServerScope): ScopeResolveState {
 }
 
 /**
- * Asks the server for actors this scope has no row for. Cheap to call from
- * render effects: refs with a row, already asked, or already queued are skipped.
+ * A row this scope may not keep without asking once: another server's actor
+ * not asked for since the scope's resolver started (boot, server switch,
+ * reconnect). This server's own actors are kept current by its rosters.
+ */
+function unconfirmedExternal(state: ScopeResolveState, key: string, row: ActorRow | undefined): boolean {
+  return row !== undefined && row.homeServerId !== state.scope.serverId && !state.asked.has(key);
+}
+
+/**
+ * Asks the server for actors this scope has no row for, or holds only an
+ * unconfirmed row of another server's actor for (refreshed in place). Cheap to
+ * call from render effects: refs already asked or queued are skipped.
  */
 export function requestActors(scope: ServerScope, refs: readonly ActorRef[]): void {
   const state = resolveStateOf(scope);
@@ -148,7 +164,8 @@ export function requestActors(scope: ServerScope, refs: readonly ActorRef[]): vo
     if (!UUID_RE.test(ref.id)) continue;
     const key = actorKey(ref.kind, ref.id);
     if (state.asked.has(key) || state.pending.has(key)) continue;
-    if (actorsTable.get(scope, key)) continue;
+    const row = actorsTable.get(scope, key);
+    if (row && !unconfirmedExternal(state, key, row)) continue;
     state.pending.set(key, { kind: ref.kind, id: ref.id });
   }
   if (state.pending.size === 0 || state.timer) return;
@@ -166,7 +183,8 @@ function flush(state: ScopeResolveState) {
   for (const [key, ref] of state.pending) {
     // A roster may have filled it while the batch waited; it is not asked
     // either, so it stays askable if that roster later drops it.
-    if (actorsTable.get(state.scope, key) || knownLocally(ref)) continue;
+    const row = actorsTable.get(state.scope, key);
+    if ((row && !unconfirmedExternal(state, key, row)) || knownLocally(ref)) continue;
     state.asked.add(key);
     refs.push(ref);
   }
@@ -185,15 +203,19 @@ function nullableString(value: unknown): value is string | null {
  * dropped. Not the shared `resolvedActorSchema`: it is strict, so a field a
  * newer server adds would make this client drop the row. The deprecated
  * `gravatarHash` an older server sends is ignored, whatever its value.
+ * `deletedAt` is kept for agents only (the row then reads as deleted).
  */
 function parseResolvedActor(value: unknown): ActorRow | null {
   if (typeof value !== "object" || value === null) return null;
   const actor = value as Record<string, unknown>;
-  const { kind, id, homeServerId, name, displayName, avatarUrl } = actor;
+  const { kind, id, homeServerId, name, displayName, avatarUrl, deletedAt } = actor;
   if (kind !== "human" && kind !== "agent") return null;
   if (typeof id !== "string" || !id || typeof homeServerId !== "string" || (kind === "agent" && !homeServerId)) return null;
   if (typeof name !== "string" || !nullableString(displayName) || !nullableString(avatarUrl)) return null;
-  return { kind, id, homeServerId, name, displayName, avatarUrl };
+  const row: ActorRow = { kind, id, homeServerId, name, displayName, avatarUrl };
+  // Agents only; an older server omits it. A malformed value reads as live.
+  if (kind === "agent" && typeof deletedAt === "string" && deletedAt) row.deletedAt = deletedAt;
+  return row;
 }
 
 /**
@@ -211,6 +233,44 @@ export function applyActorUpdatedEvent(payload: unknown): void {
   if (typeof name !== "string" || !nullableString(displayName) || !nullableString(avatarUrl)) return;
   const event: ActorUpdatedEvent = { kind, id, homeServerId, name, displayName, avatarUrl };
   upsertActorsIfCurrent(currentActorScope(), [agentActorRow({ ...event, serverId: event.homeServerId })]);
+}
+
+/**
+ * `actor:invalidated`: what this client holds for these actors (another
+ * server's agent, deleted) is out of date. The current scope drops their rows
+ * and forgets having asked, so whatever shows them resolves them again and
+ * gets what the server now allows (a deleted agent's `deletedAt`). Malformed
+ * refs are skipped; the payload is read leniently (a newer server may add fields).
+ */
+export function applyActorInvalidatedEvent(payload: unknown): void {
+  if (typeof payload !== "object" || payload === null) return;
+  const actors = (payload as { actors?: unknown }).actors;
+  if (!Array.isArray(actors)) return;
+  const scope = currentActorScope();
+  if (!scope) return;
+  const keys: string[] = [];
+  for (const actor of actors) {
+    if (typeof actor !== "object" || actor === null) continue;
+    const { kind, id } = actor as Record<string, unknown>;
+    if ((kind !== "agent" && kind !== "human") || typeof id !== "string" || !UUID_RE.test(id)) continue;
+    keys.push(actorKey(kind, id));
+  }
+  if (keys.length === 0) return;
+  const state = resolveStates.get(localTableScopeKey(scope));
+  for (const key of keys) {
+    state?.asked.delete(key);
+    state?.pending.delete(key);
+  }
+  actorsTable.remove(scope, keys);
+}
+
+/**
+ * After a socket reconnect: pushes may have been missed while it was down, so
+ * every scope forgets what it asked. Rows are kept; another server's actor is
+ * asked once more when next shown (requestActors).
+ */
+export function forgetAskedActors(): void {
+  for (const state of resolveStates.values()) state.asked.clear();
 }
 
 async function resolveChunk(state: ScopeResolveState, refs: ActorRef[]) {

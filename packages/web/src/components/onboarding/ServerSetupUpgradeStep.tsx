@@ -51,14 +51,14 @@ export default function ServerSetupUpgradeStep({
     trackEvent("upgrade_prompt_interacted", { surface: SURFACE, action: "upgrade" }, { serverId });
     let checkoutUrl: string;
     try {
-      checkoutUrl = await startProCheckout({
+      ({ url: checkoutUrl } = await startProCheckout({
         entry: SURFACE,
         billingInterval,
         seatQuantity: seats,
         returnUrl: `${shareableWebOrigin()}/s/${serverSlug}`,
         serverId,
         defaultSeatQuantity: minimumSeats,
-      });
+      }));
     } catch (checkoutError) {
       setError(checkoutErrorMessage(checkoutError, formatMessage) ?? formatMessage({ id: "layout.onboarding.proCheckoutFailed" }));
       setStatus("idle");

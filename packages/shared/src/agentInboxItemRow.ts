@@ -1,6 +1,6 @@
 import type { AgentApiInboxItemRow } from "./agentApiContract";
 import { formatHint, RAFT_HINTS, type RaftHint, type RaftHintStyle } from "./agentOps/hint";
-import { foldAgentOneLineText, formatAgentSenderRef, parseAgentExternalSender } from "./agentMessageText";
+import { foldAgentOneLineText, formatAgentFormerSender, formatAgentSenderRef, parseAgentExternalSender } from "./agentMessageText";
 import {
   formatAgentReplyAffordance,
   isThirdPartyEventsTarget,
@@ -8,8 +8,12 @@ import {
   type AgentInboxTargetRow,
 } from "./agentInbox";
 import type { AttentionHint } from "./attentionDependencyOracle";
+import { formatOpenCardHintRowLines, type OpenCardHint } from "./openCardHint";
 import { parseAgentTaskRef } from "./agentText/taskRef";
 import { formatAgentInboxWaitSince, isAgentInboxWaitingRow } from "./agentInboxWaiting";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
+import { raftHoldsLineBreak, raftOneLineValue } from "./agentText/attachedFramesWrite";
+import { AGENT_ROW_UNPRINTABLE, agentRowHandle, formatAgentRowTexts, hasAgentRowText, isAgentRowPlainSentence, isAgentRowTarget, type AgentRowText } from "./agentText/rowText";
 
 /**
  * RFC 081 D16: the one row an inbox item renders as, wherever the agent sees
@@ -33,6 +37,8 @@ export type AgentInboxItemRow = AgentApiInboxItemRow & {
    * sentence and its command, formatAttentionHintLine),
    */
   attentionHint?: AttentionHint;
+  /** the open-card hints of the held messages, a `  hint:` line each (formatOpenCardHintRowLines), */
+  openCardHints?: OpenCardHint[];
   /** and the non-member guidance on its own line under the row. */
   nonMemberMention?: true;
   /**
@@ -101,9 +107,7 @@ export function agentInboxItemRowFromPendingTarget(
     unread: asUnread ? row.pendingCount : 0,
     mentions: row.flags.includes("mention") ? 1 : 0,
     notDelivered: asUnread ? 0 : row.pendingCount,
-    latestSender: row.latestSenderName
-      ? { name: row.latestSenderName, type: pendingSenderType(row.latestSenderType), ...(row.latestExternalSender ? { external_sender: row.latestExternalSender } : {}) }
-      : null,
+    latestSender: pendingLatestSender(row),
     preview: preview ? preview.text : null,
     previewTruncated: preview?.truncated === true,
     firstUnreadAt: null,
@@ -111,6 +115,39 @@ export function agentInboxItemRowFromPendingTarget(
     preLaunch: false,
     ...(row.waitingSince ? { waitingSince: row.waitingSince } : {}),
   };
+}
+
+/**
+ * The held latest message's sender as the item row carries it. A sender the
+ * Server marked on the delivered message as not a live account keeps the mark
+ * (`no_current_handle: true`, as the Server's own rows carry it), so no
+ * writing prints its name as a handle.
+ */
+function pendingLatestSender(row: AgentInboxTargetRow): AgentInboxItemRow["latestSender"] {
+  const marked = row.latestSenderNoCurrentHandle === true;
+  if (!row.latestSenderName && !marked) return null;
+  const sender: NonNullable<AgentInboxItemRow["latestSender"]> = {
+    name: row.latestSenderName ?? "",
+    type: pendingSenderType(row.latestSenderType),
+    ...(row.latestExternalSender ? { external_sender: row.latestExternalSender } : {}),
+    ...(marked ? { no_current_handle: true as const } : {}),
+  };
+  return sender;
+}
+
+/**
+ * A row's latest sender in today's writing: `@name`, `slack:"Cindy Z"`, and
+ * ` (agent)` when asked for; the fixed word alone for a sender marked
+ * `no_current_handle` (formatAgentFormerSender); null when there is no one
+ * to name.
+ */
+function plainLatestSender(sender: AgentInboxItemRow["latestSender"], options: { agentSuffix: boolean }): string | null {
+  if (!sender) return null;
+  const former = formatAgentFormerSender(hasNoCurrentHandle(sender), sender.type);
+  if (former) return former;
+  if (!sender.name) return null;
+  const ref = formatAgentSenderRef(foldAgentOneLineText(sender.name), parseAgentExternalSender(sender.external_sender));
+  return options.agentSuffix && sender.type === "agent" ? `${ref} (agent)` : ref;
 }
 
 /** The held message's sender kind as the item row names it (a person is `user`); unknown reads as a person, as before. */
@@ -144,6 +181,13 @@ export type AgentInboxItemRowOptions = {
    * `task read --unread`), for a server that does not.
    */
   inboxRead?: boolean;
+  /**
+   * The writing (default: the writers' switch, RAFT_MESSAGE_FRAMES_WRITING).
+   * On: the row's own line holds only closed values, and every text someone
+   * else wrote (a preview, a task's title, an App's name, a hand-over's
+   * reason) stands on its own lines under it, behind `  │ ` (rowText.ts).
+   */
+  frames?: boolean;
 };
 
 /** A hint with no SDK operation yet keeps the CLI form in the tool style, rather than printing "no tool for this". */
@@ -202,7 +246,8 @@ function formatThirdPartyEventsRow(row: AgentInboxItemRow, options: AgentInboxIt
   const parts = options.inboxRead
     ? [THIRD_PARTY_EVENTS_LABEL, `${count} not in this list`, "from before inbox items, expiring within 7 days"]
     : [THIRD_PARTY_EVENTS_LABEL, `${count} pending`];
-  if (row.latestSender?.name) parts.push(`latest ${formatAgentSenderRef(foldAgentOneLineText(row.latestSender.name), parseAgentExternalSender(row.latestSender.external_sender))}`);
+  const latestSender = plainLatestSender(row.latestSender, { agentSuffix: false });
+  if (latestSender) parts.push(`latest ${latestSender}`);
   if (!options.inboxRead) parts.push("fetch with raft message check");
   return [parts.join(" · ")];
 }
@@ -227,7 +272,9 @@ function fullReasonHint(target: string, options: AgentInboxItemRowOptions): stri
 
 /**
  * A task the agent holds (`waiting`, taskWaitingOnYou.ts): how it reached
- * the agent, then the hand-over's reason. `assigned to you 2h ago by @alice`,
+ * the agent, then the hand-over's reason. `assigned to you 2h ago by @alice`
+ * (`by former agent` / `by former member` for an assigner the Server marks
+ * `no_current_handle`),
  * `you took it 1h ago`, `assigned to you 5m ago` (Raft gave it); no age
  * without `waitingNowMs` or `nowMs`. A cut reason ends in `…` and names
  * `raft task history`, which prints each hand-over's whole reason (`task
@@ -243,7 +290,9 @@ function formatTaskHoldParts(row: AgentInboxItemRow, options: AgentInboxItemRowO
   const when = ago ? ` ${ago}` : "";
   const assigner = hold.via === "assign" ? hold.assignedBy : null;
   const name = assigner?.name ? foldAgentOneLineText(assigner.name) : "";
-  const by = assigner && name ? ` by @${name}${assigner.type === "agent" ? " (agent)" : ""}` : "";
+  // An assigner the Server marks as not a live account reads as the fixed word, never `@name`.
+  const former = formatAgentFormerSender(hasNoCurrentHandle(assigner), assigner?.type);
+  const by = assigner && name ? ` by ${former ?? `@${name}${assigner.type === "agent" ? " (agent)" : ""}`}` : "";
   const parts = [hold.via === "claim" ? `you took it${when}` : `assigned to you${when}${by}`];
   const reason = hold.via === "assign" ? foldAgentOneLineText(hold.reason ?? "") : "";
   if (reason) {
@@ -272,9 +321,7 @@ function formatConversationSummary(row: AgentInboxItemRow, options: AgentInboxIt
   const mentions = row.mentions ?? 0;
   if (mentions > 0) parts.push(mentions === 1 ? "mentions you" : `mentions you ${mentions}x`);
   if (counted && row.notDelivered && row.notDelivered > 0) parts.push(`${row.notDelivered} new, not yet delivered`);
-  const sender = row.latestSender?.name
-    ? `${formatAgentSenderRef(foldAgentOneLineText(row.latestSender.name), parseAgentExternalSender(row.latestSender.external_sender))}${row.latestSender.type === "agent" ? " (agent)" : ""}`
-    : null;
+  const sender = plainLatestSender(row.latestSender, { agentSuffix: true });
   const latest = [sender, formatAgo(row, options)].filter(Boolean).join(" ");
   if (latest) parts.push(`latest ${latest}`);
   return parts.join(" · ");
@@ -310,7 +357,7 @@ function formatAppSummary(row: AgentInboxItemRow, options: AgentInboxItemRowOpti
   const parts = [row.target, `${row.unread} unread`];
   const appName = row.app && !agentInboxAppNameRepeatsKey(row.app) ? foldAgentOneLineText(row.app.name) : "";
   if (appName) parts.push(`from ${appName}`);
-  if (row.related?.target) parts.push(`about ${row.related.target}`);
+  if (row.related?.target) parts.push(`about ${raftOneLineValue(row.related.target)}`);
   const ago = formatAgo(row, options);
   if (ago) parts.push(`latest ${ago}`);
   return parts.join(" · ");
@@ -356,7 +403,7 @@ function formatAppTopicSummary(row: AgentInboxItemRow & { latestTitle: string },
     if (row.followedAgain === true && row.choiceCommands) parts.push("followed again");
   }
   parts.push(JSON.stringify(formatCutLine(row.latestTitle, row.latestTitleTruncated)));
-  if (row.related?.target) parts.push(`about ${row.related.target}`);
+  if (row.related?.target) parts.push(`about ${raftOneLineValue(row.related.target)}`);
   const ago = formatAgo(row, options);
   if (ago) parts.push(`latest ${ago}`);
   return parts.join(" · ");
@@ -402,11 +449,52 @@ function formatSummary(row: AgentInboxItemRow, options: AgentInboxItemRowOptions
  *   app:stamp/pr-123 · 2 unread · Stamp · PR #123 fix login redirect · "checks failed: unit-fast"
  *     read: raft inbox read --target "app:stamp/pr-123"
  *     unfollow: raft thread unfollow --target "app:stamp/pr-123"
+ *
+ * A target that holds a line break (the Server sends a conversation's name as
+ * it is stored) is `?` on the row's line, as in a message header, and the row
+ * names none of the commands built from it (`read:` and the like): the rest
+ * of it would start lines of its own, and the command could not be typed.
+ * The same for the `about` target. Its other lines stay, and one line under
+ * the row says why it names no command (agentInboxUnprintableTargetLine).
  */
+/**
+ * Whether a row names its read command (`  read: …`, agentInboxReadCommand):
+ * the one decision, for the row's writer and for a caller that names the same
+ * command again (`raft inbox check`'s `Next:`). Not for the grouped
+ * third-party events row (it is no conversation), and not for a target the
+ * row cannot print: one that holds a line break in today's writing, one that
+ * is not of the row's closed type in the frames writing.
+ */
+export function agentInboxItemRowNamesReadCommand(row: AgentInboxItemRow, options: Pick<AgentInboxItemRowOptions, "frames"> = {}): boolean {
+  if (isThirdPartyEventsTarget(row.target)) return false;
+  return options.frames ?? RAFT_MESSAGE_FRAMES_WRITING ? isAgentRowTarget(row.target) : !raftHoldsLineBreak(row.target);
+}
+
+/**
+ * The line under a row whose target cannot be printed (in the writing from
+ * before the frames switch: one that holds a line break; in the frames
+ * writing: one that is not of the row's closed type, shown as a text below):
+ * what the `?` is, and that the row names no command for that reason. Where
+ * inbox items are listed (`inboxRead`) and the row is not a reminder, the one
+ * command that clears an item without naming it: `inbox dismiss --before
+ * <time>`, with what it needs (24 hours without activity) and what else it
+ * takes. There is no command that reads such an item.
+ */
+function agentInboxUnprintableTargetLine(row: AgentInboxItemRow, options: AgentInboxItemRowOptions, frames = false): string {
+  // The frames writing prints the target as a text under the row: the sentence names no cause (any target outside the row's closed type).
+  const why = frames ? "  Its target can't be printed on this line, so no command that names it is shown." : "  Its name can't be printed (it holds a line break), so no command that names it is shown.";
+  if (options.inboxRead !== true || row.kind === "reminder") return why;
+  const dismiss = formatCliOnlyHint(RAFT_HINTS.inboxDismiss({ before: "<time>" }), options.hints ?? "cli");
+  return `${why} Once it has had no activity for 24 hours, ${dismiss} clears it, together with every other item with no activity since that time.`;
+}
+
 export function formatAgentInboxItemRow(row: AgentInboxItemRow, options: AgentInboxItemRowOptions = {}): string[] {
+  if (options.frames ?? RAFT_MESSAGE_FRAMES_WRITING) return formatFramedItemRow(row, options);
   if (isThirdPartyEventsTarget(row.target)) return formatThirdPartyEventsRow(row, options);
   const style = options.hints ?? "cli";
-  const lines = [formatSummary(row, options)];
+  const printable = agentInboxItemRowNamesReadCommand(row, { frames: false });
+  const lines = [formatSummary(printable ? row : { ...row, target: AGENT_ROW_UNPRINTABLE }, options)];
+  if (!printable) lines.push(agentInboxUnprintableTargetLine(row, options));
   if (row.nonMemberMention) lines.push(`  ${formatAgentReplyAffordance({ non_member_mention: true })}`);
   // A Topic row's latest title is on its first line: it has no preview line.
   if (row.preview && !isAppTopicRow(row)) {
@@ -414,26 +502,235 @@ export function formatAgentInboxItemRow(row: AgentInboxItemRow, options: AgentIn
     lines.push(`  ${JSON.stringify(row.previewTruncated ? `${text}…` : text)} (${row.previewTruncated ? "truncated preview" : "preview"})`);
   }
   const hasMutedPeriodUnread = row.kind === "conversation" && !row.unreadUnknown && (row.mutedPeriodUnread ?? 0) > 0 && row.unread > 0;
-  const readCommand = agentInboxReadCommand(row.target, { style, inboxRead: options.inboxRead === true });
-  lines.push(hasMutedPeriodUnread ? `  read: ${readCommand}  (oldest first)` : `  read: ${readCommand}`);
-  if (hasMutedPeriodUnread) {
-    lines.push(`  latest: ${formatCliOnlyHint(RAFT_HINTS.messageRead({ target: row.target, limit: 10 }), style)}`);
-    lines.push(`  skip all: ${formatCliOnlyHint(RAFT_HINTS.inboxDismiss({ target: row.target }), style)}`);
-  }
-  if (isAppTopicRow(row)) {
-    const choice = formatAppChoiceLine(row, style);
-    if (choice) lines.push(choice);
+  if (printable) {
+    const readCommand = agentInboxReadCommand(row.target, { style, inboxRead: options.inboxRead === true });
+    lines.push(hasMutedPeriodUnread ? `  read: ${readCommand}  (oldest first)` : `  read: ${readCommand}`);
+    if (hasMutedPeriodUnread) {
+      lines.push(`  latest: ${formatCliOnlyHint(RAFT_HINTS.messageRead({ target: row.target, limit: 10 }), style)}`);
+      lines.push(`  skip all: ${formatCliOnlyHint(RAFT_HINTS.inboxDismiss({ target: row.target }), style)}`);
+    }
+    if (isAppTopicRow(row)) {
+      const choice = formatAppChoiceLine(row, style);
+      if (choice) lines.push(choice);
+    }
   }
   if (row.attentionHint) {
     const hint = formatAttentionHintLine(row.attentionHint);
     if (hint) lines.push(`  hint: ${hint}`);
   }
+  for (const line of formatOpenCardHintRowLines(row.openCardHints, style)) lines.push(`  hint: ${line}`);
   if (row.kind === "reminder") {
     for (const ack of row.ack ?? []) {
       lines.push(`  ack: ${formatCliOnlyHint(RAFT_HINTS.reminderAck({ id: ack.id, revision: ack.revision }), style)}`);
     }
   }
   return lines;
+}
+
+// ---- The frames writing (#wg-ax:#102): the same rows, no text of someone else's on the row's own line.
+
+/** A row's first line and the texts that go under it. */
+type FramedSummary = { line: string; texts: AgentRowText[] };
+
+/**
+ * `@alice`, `@builder (agent)`, or `slack sender` with the outside name as a
+ * text under the row. A Raft account whose name is not a handle, or which
+ * the Server marked `no_current_handle`, is not named (null): the row then
+ * says only how long ago.
+ */
+function framedSender(sender: AgentInboxItemRow["latestSender"]): { part: string | null; texts: AgentRowText[] } {
+  if (!sender?.name) return { part: null, texts: [] };
+  const external = parseAgentExternalSender(sender.external_sender);
+  if (external) return { part: `${external.source} sender`, texts: [{ label: "sender", text: external.display_name }] };
+  const handle = hasNoCurrentHandle(sender) ? null : agentRowHandle(sender.name);
+  return { part: handle ? `${handle}${sender.type === "agent" ? " (agent)" : ""}` : null, texts: [] };
+}
+
+/** The Server's mark on a name that is not a live account's own (`no_current_handle: true`, sent only as true): such a name is never printed as a handle. */
+function hasNoCurrentHandle(named: unknown): boolean {
+  return (named as { no_current_handle?: unknown } | null | undefined)?.no_current_handle === true;
+}
+
+/** `about #proj:#232`, only for a target the line may print. */
+function framedAbout(row: AgentInboxItemRow): string[] {
+  return isAgentRowTarget(row.related?.target) ? [`about ${row.related!.target}`] : [];
+}
+
+/** formatTaskHoldParts without the assigner's name unless it is a handle, the reason as a text under the row. */
+function framedTaskHold(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): { parts: string[]; texts: AgentRowText[] } {
+  const hold = row.waiting;
+  if (!hold) return { parts: [], texts: [] };
+  const nowMs = options.waitingNowMs ?? options.nowMs;
+  const ago = nowMs === undefined ? null : formatAgentInboxAgo(hold.since, nowMs);
+  const when = ago ? ` ${ago}` : "";
+  const assigner = hold.via === "assign" ? hold.assignedBy : null;
+  const handle = hasNoCurrentHandle(assigner) ? null : agentRowHandle(assigner?.name);
+  const by = assigner && handle ? ` by ${handle}${assigner.type === "agent" ? " (agent)" : ""}` : "";
+  const parts = [hold.via === "claim" ? `you took it${when}` : `assigned to you${when}${by}`];
+  if (hold.via !== "assign" || !hasAgentRowText(hold.reason)) return { parts, texts: [] };
+  const task = hold.reasonTruncated === true && isAgentRowTarget(row.target) ? parseAgentTaskRef(row.target) : null;
+  const full = task ? `full: ${formatCliOnlyHint(RAFT_HINTS.taskHistory(task), options.hints ?? "cli")}` : undefined;
+  return { parts, texts: [{ label: "reason", text: hold.reason, cut: hold.reasonTruncated === true, ...(full ? { cutNote: full } : {}) }] };
+}
+
+function framedConversationSummary(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): FramedSummary {
+  const taskRef = parseAgentTaskRef(row.target);
+  const texts: AgentRowText[] = [];
+  const parts = [taskRef ? `task ${taskRef.ref}` : row.target];
+  if (taskRef && hasAgentRowText(row.title)) texts.push({ label: "title", text: row.title });
+  const waiting = formatWaitingPart(row, options);
+  if (waiting) parts.push(waiting);
+  const hold = framedTaskHold(row, options);
+  parts.push(...hold.parts);
+  const counted = !row.unreadUnknown;
+  const mutedPeriodUnread = row.kind === "conversation" && (row.mutedPeriodUnread ?? 0) > 0 && row.unread > 0
+    ? Math.min(row.mutedPeriodUnread!, row.unread)
+    : 0;
+  if (counted && (row.unread > 0 || !row.notDelivered)) {
+    parts.push(mutedPeriodUnread > 0
+      ? `${row.unread} unread (${mutedPeriodUnread} from while muted)`
+      : `${row.unread} unread`);
+  }
+  const mentions = row.mentions ?? 0;
+  if (mentions > 0) parts.push(mentions === 1 ? "mentions you" : `mentions you ${mentions}x`);
+  if (counted && row.notDelivered && row.notDelivered > 0) parts.push(`${row.notDelivered} new, not yet delivered`);
+  const sender = framedSender(row.latestSender);
+  const latest = [sender.part, formatAgo(row, options)].filter(Boolean).join(" ");
+  if (latest) parts.push(`latest ${latest}`);
+  return { line: parts.join(" · "), texts: [...texts, ...hold.texts, ...sender.texts] };
+}
+
+/** An App's name as a text under its row; `always` for a Topic row, which names the App even when the address shows it. */
+function framedAppName(row: AgentInboxItemRow, always: boolean): AgentRowText[] {
+  if (!row.app || !hasAgentRowText(row.app.name)) return [];
+  return always || !agentInboxAppNameRepeatsKey(row.app) ? [{ label: "app", text: row.app.name }] : [];
+}
+
+function framedAppSummary(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): FramedSummary {
+  const parts = [row.target, `${row.unread} unread`, ...framedAbout(row)];
+  const ago = formatAgo(row, options);
+  if (ago) parts.push(`latest ${ago}`);
+  return { line: parts.join(" · "), texts: framedAppName(row, false) };
+}
+
+function framedAppTopicSummary(row: AgentInboxItemRow & { latestTitle: string }, options: AgentInboxItemRowOptions): FramedSummary {
+  const parts = [row.target, `${row.unread} unread`];
+  const texts = framedAppName(row, true);
+  if (row.kind === "app") {
+    if (hasAgentRowText(row.objectTitle)) texts.push({ label: "topic", text: row.objectTitle, cut: row.objectTitleTruncated === true });
+    if (row.objectState === "closed") parts.push("closed");
+    if (row.followedAgain === true && row.choiceCommands) parts.push("followed again");
+  }
+  texts.push({ label: "latest event", text: row.latestTitle, cut: row.latestTitleTruncated === true });
+  parts.push(...framedAbout(row));
+  const ago = formatAgo(row, options);
+  if (ago) parts.push(`latest ${ago}`);
+  return { line: parts.join(" · "), texts };
+}
+
+function framedSummary(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): FramedSummary {
+  switch (row.kind) {
+    case "app":
+    case "app_fallback":
+      return isAppTopicRow(row) ? framedAppTopicSummary(row, options) : framedAppSummary(row, options);
+    case "reminder":
+      return { line: formatReminderSummary(row, options), texts: [] };
+    case "conversation":
+    default:
+      return framedConversationSummary(row, options);
+  }
+}
+
+/** formatThirdPartyEventsRow, its latest sender named only as a handle. */
+function framedThirdPartyEventsRow(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): string[] {
+  const count = Math.max(row.unread, row.notDelivered ?? 0);
+  const parts = options.inboxRead
+    ? [THIRD_PARTY_EVENTS_LABEL, `${count} not in this list`, "from before inbox items, expiring within 7 days"]
+    : [THIRD_PARTY_EVENTS_LABEL, `${count} pending`];
+  const sender = framedSender(row.latestSender);
+  if (sender.part) parts.push(`latest ${sender.part}`);
+  if (!options.inboxRead) parts.push("fetch with raft message check");
+  return [parts.join(" · "), ...formatAgentRowTexts(sender.texts)];
+}
+
+/**
+ * One item as list lines in the frames writing:
+ *
+ *   #general · 3 unread · mentions you · latest @alice 5m ago
+ *     │ first line of the latest message
+ *     (preview cut)
+ *     read: raft inbox read --target "#general"
+ *
+ *   task #proj:#7 · 2 unread · latest @alice
+ *     title:
+ *     │ Fix the login redirect
+ *     preview:
+ *     │ Can you look today?
+ *     read: raft inbox read --target "#proj:#7"
+ *
+ * The row's line holds closed values only: the target (isAgentRowTarget),
+ * counts, ages, a sender or an assigner that is a handle. The texts follow,
+ * each unchanged behind `  │ `: one text alone is the preview and has no
+ * label line; any other text, and every text of a row that has several, has
+ * its label line above it. Then the command lines, as before. A target that
+ * is not one the line may print is `?` on the line and a text under it, and
+ * the row names none of the commands built from it (`read:` and the like);
+ * its other lines stay. A reminder's `ack:` is printed only for an id and a
+ * revision of their closed types (isAckRef).
+ */
+function formatFramedItemRow(row: AgentInboxItemRow, options: AgentInboxItemRowOptions): string[] {
+  if (isThirdPartyEventsTarget(row.target)) return framedThirdPartyEventsRow(row, options);
+  const style = options.hints ?? "cli";
+  // A target the line cannot print: `?` on the line, the target as a text, and none of the commands that are built from it.
+  const printable = agentInboxItemRowNamesReadCommand(row, { frames: true });
+  const summary = framedSummary(printable ? row : { ...row, target: AGENT_ROW_UNPRINTABLE }, options);
+  const texts: AgentRowText[] = [...(printable ? [] : [{ label: "target", text: String(row.target) }]), ...summary.texts];
+  // A Topic row's latest title is one of its texts: it has no preview.
+  if (hasAgentRowText(row.preview) && !isAppTopicRow(row)) texts.push({ label: "preview", text: row.preview, cut: row.previewTruncated === true });
+  const lines = [summary.line];
+  // Raft's own fixed line: why the row names no command, and the one command that clears an item without naming it.
+  if (!printable) lines.push(agentInboxUnprintableTargetLine(row, options, true));
+  if (row.nonMemberMention) lines.push(`  ${formatAgentReplyAffordance({ non_member_mention: true })}`);
+  const onlyPreview = texts.length === 1 && texts[0]!.label === "preview";
+  lines.push(...formatAgentRowTexts(texts, onlyPreview ? "several" : "always"));
+  const hasMutedPeriodUnread = row.kind === "conversation" && !row.unreadUnknown && (row.mutedPeriodUnread ?? 0) > 0 && row.unread > 0;
+  if (printable) {
+    const readCommand = agentInboxReadCommand(row.target, { style, inboxRead: options.inboxRead === true });
+    lines.push(hasMutedPeriodUnread ? `  read: ${readCommand}  (oldest first)` : `  read: ${readCommand}`);
+    if (hasMutedPeriodUnread) {
+      lines.push(`  latest: ${formatCliOnlyHint(RAFT_HINTS.messageRead({ target: row.target, limit: 10 }), style)}`);
+      lines.push(`  skip all: ${formatCliOnlyHint(RAFT_HINTS.inboxDismiss({ target: row.target }), style)}`);
+    }
+    if (isAppTopicRow(row)) {
+      const choice = formatAppChoiceLine(row, style);
+      if (choice) lines.push(choice);
+    }
+  }
+  if (row.attentionHint) {
+    // The hint's sentence and command are strings off the wire: on Raft's line only as one plain sentence each, else under it, behind the gutter.
+    const { copy, suggested_command: command } = row.attentionHint as { copy?: unknown; suggested_command?: unknown };
+    const plain = (value: unknown) => value === undefined || value === null || value === "" || isAgentRowPlainSentence(value, 600);
+    if (plain(copy) && plain(command)) {
+      const hint = formatAttentionHintLine(row.attentionHint);
+      if (hint) lines.push(`  hint: ${hint}`);
+    } else {
+      lines.push(...formatAgentRowTexts([copy, command].filter((value) => hasAgentRowText(value as string)).map((value) => ({ label: "hint", text: String(value) }))));
+    }
+  }
+  for (const line of formatOpenCardHintRowLines(row.openCardHints, style)) lines.push(`  hint: ${line}`);
+  if (row.kind === "reminder") {
+    for (const ack of row.ack ?? []) {
+      // An ack is named only by an id and a revision the command can hold as they are.
+      if (!isAckRef(ack)) continue;
+      lines.push(`  ack: ${formatCliOnlyHint(RAFT_HINTS.reminderAck({ id: ack.id, revision: ack.revision }), style)}`);
+    }
+  }
+  return lines;
+}
+
+/** A reminder's ack as a command's line may print it: an id of letters, digits and `-`, a revision of letters, digits and `. _ : -` (each at most 64). */
+function isAckRef(ack: { id: unknown; revision: unknown }): boolean {
+  return typeof ack.id === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/.test(ack.id) && typeof ack.revision === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/.test(ack.revision);
 }
 
 /** Rows in list order; an empty list renders as no lines. */

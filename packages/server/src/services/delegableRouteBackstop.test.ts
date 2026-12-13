@@ -84,6 +84,8 @@ test("body fields that make content public, carry a secret, or set a role or sco
   for (const body of [
     {}, { role: "member" }, { name: "ops", description: "public notes" }, { reason: "stop" }, null, "visitorVisible", [1, 2],
     { name: "ops", visibility: "private" }, { visibility: "channel" }, { note: "joint" },
+    // channel:set_visibility, channel:update's pinned Artifact and channel:add_members.
+    { visibility: "public" }, { announcement: "pt_abc123" }, { announcement: null }, { userIds: [ID], agentIds: [ID] },
   ]) {
     assert.equal(delegableBodyBackstopKey(body), null, JSON.stringify(body));
   }
@@ -106,4 +108,35 @@ test("a request card still never invites outside the server: the routes the chan
     assert.equal(delegableRouteBackstopRule(entry.routeKey), null, entry.routeKey);
     assert.doesNotMatch(entry.routeKey, /external-|connect-my-servers|connect-new-server|joint-invites$/, entry.routeKey);
   }
+});
+
+test("a request card never configures an IM bridge, under either prefix of the Slack bridge's settings API", () => {
+  for (const prefix of ["/api/slack-bridge", "/api/im-bridges/slack"]) {
+    for (const route of [
+      `POST ${prefix}/oauth/start`,
+      `GET ${prefix}/provisioning`,
+      `POST ${prefix}/provisioning/connect`,
+      `PUT ${prefix}/provisioning/channel-pairs`,
+      `DELETE ${prefix}/provisioning/channel-pairs`,
+      `POST ${prefix}/provisioning/preflight`,
+      `POST ${prefix}/provisioning/enable`,
+      `POST ${prefix}/provisioning/retry-delivery`,
+      `POST ${prefix}/provisioning/replay-inbound`,
+      `POST ${prefix}/provisioning/disconnect`,
+    ]) {
+      // OAuth start is caught first by an earlier rule; every route is caught, and the alias by the same rule.
+      assert.ok(delegableRouteBackstopRule(route), route);
+      const original = route.replace("/api/im-bridges/slack/", "/api/slack-bridge/");
+      assert.equal(delegableRouteBackstopRule(route)?.name, delegableRouteBackstopRule(original)?.name, route);
+    }
+  }
+  // Any later provider's routes sit under /api/im-bridges too.
+  assert.equal(delegableRouteBackstopRule("POST /api/im-bridges/:provider/provisioning/enable")?.name, "channel content outside the server");
+  // A channel's own IM link routes, any provider (#botiverse-raft-IM-bridge:#87).
+  for (const route of [
+    "PUT /api/channels/:id/im-bridge",
+    "DELETE /api/channels/:id/im-bridge",
+    "POST /api/channels/:id/im-bridge/pause",
+    "POST /api/channels/:id/im-bridge/resume",
+  ]) assert.equal(delegableRouteBackstopRule(route)?.name, "channel content outside the server", route);
 });

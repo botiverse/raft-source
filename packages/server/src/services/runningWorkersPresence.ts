@@ -18,6 +18,7 @@
 import {
   RUNNING_WORKERS_FRESH_MS,
   runningWorkersByAgent,
+  type WorkersSnapshotOmitted,
   type WorkersSnapshotRow,
 } from "@botiverse/raft-shared";
 
@@ -41,8 +42,9 @@ export class RunningWorkersPresence {
   constructor(private readonly now: () => number) {}
 
   /** A snapshot of `machineId` was stored (its rows already capped and filtered). */
-  record(machineId: string, rows: readonly Pick<WorkersSnapshotRow, "agentId" | "state">[], receivedAtMs: number): void {
-    this.machines.set(machineId, { counts: runningWorkersByAgent(rows), receivedAtMs });
+  /** `omitted`: the rows the snapshot's caps dropped, per agent (they run too). */
+  record(machineId: string, rows: readonly Pick<WorkersSnapshotRow, "agentId" | "state">[], receivedAtMs: number, omitted?: Readonly<WorkersSnapshotOmitted>): void {
+    this.machines.set(machineId, { counts: runningWorkersByAgent(rows, omitted), receivedAtMs });
   }
 
   /** The Computer disconnected from this replica: nothing of its snapshot counts any more. */

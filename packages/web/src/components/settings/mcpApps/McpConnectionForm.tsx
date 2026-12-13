@@ -8,7 +8,7 @@ import { useIntl } from "react-intl";
 import Banner from "../../ui/Banner";
 import FormField from "../../ui/FormField";
 
-function HeaderValueInput({
+export function HeaderValueInput({
   name,
   value,
   onChange,

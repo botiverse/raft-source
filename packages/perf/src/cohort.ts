@@ -68,6 +68,10 @@ export interface CohortExpectation {
   fixture?: string | null;
   /** Reference browser (or local host) benchmark ms; differences past 1.5x and 5 ms (or missing actual) fail comparability. */
   benchmarkMs?: number;
+  /** Optional hard upper bound on browser (or local host) CPU benchmark ms (e.g. 7.5 ms to exclude slow Browser Run machine tiers where >= 1.5x and >= 5 ms is too coarse); missing actual fails comparability. */
+  maxBenchmarkMs?: number;
+  /** Optional hard lower bound on browser (or local host) CPU benchmark ms; missing actual fails comparability. */
+  minBenchmarkMs?: number;
   /** Reference TCP handshake 1-RTT ms; differences past 2x and 40 ms fail comparability. */
   connectRttMs?: number;
 }
@@ -427,6 +431,40 @@ export function compareCohorts(expected: CohortExpectation, actual: Partial<Coho
         expected: expected.benchmarkMs,
         actual: actualBench,
         reason: `CPU benchmark stepped from ${expected.benchmarkMs} ms to ${actualBench} ms (>= ${BENCHMARK_STEP_RATIO}x and >= ${BENCHMARK_STEP_MS} ms: different machine)`,
+      });
+    }
+  }
+  if (expected.maxBenchmarkMs !== undefined) {
+    if (actualBench == null) {
+      differences.push({
+        field: "maxBenchmarkMs",
+        expected: expected.maxBenchmarkMs,
+        actual: null,
+        reason: `CPU benchmark is missing on the measured cohort, expected <= ${expected.maxBenchmarkMs} ms`,
+      });
+    } else if (actualBench > expected.maxBenchmarkMs) {
+      differences.push({
+        field: "maxBenchmarkMs",
+        expected: expected.maxBenchmarkMs,
+        actual: actualBench,
+        reason: `CPU benchmark ${actualBench} ms exceeds cohort ceiling ${expected.maxBenchmarkMs} ms (slower machine tier)`,
+      });
+    }
+  }
+  if (expected.minBenchmarkMs !== undefined) {
+    if (actualBench == null) {
+      differences.push({
+        field: "minBenchmarkMs",
+        expected: expected.minBenchmarkMs,
+        actual: null,
+        reason: `CPU benchmark is missing on the measured cohort, expected >= ${expected.minBenchmarkMs} ms`,
+      });
+    } else if (actualBench < expected.minBenchmarkMs) {
+      differences.push({
+        field: "minBenchmarkMs",
+        expected: expected.minBenchmarkMs,
+        actual: actualBench,
+        reason: `CPU benchmark ${actualBench} ms is below cohort floor ${expected.minBenchmarkMs} ms (faster machine tier)`,
       });
     }
   }

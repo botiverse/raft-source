@@ -6,8 +6,9 @@
 // (`workerChoice`). It reads the WorkerHost's deps, never its Workers or
 // delegations.
 
-import { formatWorkerDuration, getRuntimeInfo, hydrateRuntimeConfig, workerChoicePinnedRefusal, workerComputerPinnedRefusal, workerEffortUnknownRefusal, workerModelUnknownRefusal, workerRuntimeRefusal, workerRuntimeVerdict, workerTopLevelRefusal, WORKERS_NOT_ON, type AgentConfig, type DaemonApiResponseByRoute, type RuntimeModelSet, type WorkerRuntimeRefusalReason } from "@botiverse/raft-shared";
+import { formatWorkerDuration, getRuntimeInfo, hydrateRuntimeConfig, runtimeConfigCodexAccess, runtimeConfigToLaunchFields, RUNTIME_MODELS, workerChoicePinnedRefusal, workerComputerPinnedRefusal, workerEffortUnknownRefusal, workerModelUnknownRefusal, workerCodexAccessPendingRefusal, workerRuntimeCodexAccessRefusal, workerRuntimeRefusal, workerRuntimeVerdict, workerOneLine as one, workerOneLineValues, workerTopLevelRefusal, WORKERS_NOT_ON, type AgentConfig, type CodexAccess, type DaemonApiResponseByRoute, type RuntimeModelSet, type WorkerRuntimeRefusalReason } from "@botiverse/raft-shared";
 import { OAR_HOSTED_RUNTIMES, type WorkerParentLaunch } from "../agentHost/oarAgentHost";
+import { startCodexAccess } from "../procRuntimeAccess";
 import type { DelegationConflict, DelegationParseRefusal } from "./delegationTable";
 import type { WorkerHostDeps, WorkerStartRequest } from "./workerHost";
 import { launchEffortOf, workerChoicePin, workerChoicePinValue, workerCrossRuntimeLaunchConfig, workerModeFor, workerModelOf, type WorkerChoice } from "./workerLaunchConfig";
@@ -33,7 +34,11 @@ export type WorkerStartRefusalCode =
   | "worker_effort_unknown"
   /** The parent's environment sets a variable that would override `--model` or `--effort` (`workerChoicePin`). */
   | "worker_choice_pinned"
+  /** S-8: the parent, on another runtime, has taken a Codex config with an access choice it has not restarted into (`codexAccessRefusal`). */
+  | "worker_codex_access_pending"
   // Worker v1 step 2, `--runtime`, in the order they are checked (each with its own text, `workerRuntimeRefusal`):
+  /** S-8: the parent runs with a Codex access choice (Auto, or this Computer's Codex config); a Worker on another runtime would run outside it (`codexAccessRefusal`). */
+  | "worker_runtime_codex_access"
   /** Not a runtime Raft runs. */
   | "worker_runtime_unknown"
   /** Not installed on this Computer (not among the runtimes it reported ready). */
@@ -51,7 +56,11 @@ export type WorkerStartRefusalCode =
   /** Its sign-in reads signed in, but the ledger holds a rejection of it (runtimePreflight.ts's second check). */
   | "worker_runtime_credential_invalid"
   /** An `--also` that is not a conversation, is with another Worker, or one too many; or the object is in a running Worker's `--also` (its own text). */
-  | "worker_also_refused";
+  | "worker_also_refused"
+  /** #40 `--cwd`: a directory a Worker may not start in, or a runtime that cannot start elsewhere (its own text, workerCwd.ts). */
+  | "worker_cwd_refused"
+  /** #40 `--name`: outside the charset, reserved, or another live Worker's (its own text). */
+  | "worker_label_refused";
 
 /**
  * What the parent is told (the lines the CLI prints after `Error: `), with its
@@ -62,7 +71,7 @@ const REFUSAL_TEXT: Record<WorkerStartRefusalCode, (object: string) => string> =
   worker_v1_off: () => WORKERS_NOT_ON,
   parent_not_running: () => "You have no running session on this Computer to start a Worker beside.",
   // Reviewed text (Sage): exactly these two lines.
-  parent_on_legacy_host: (object) => `Workers are not available to you: you run on an older runtime host.\nNext: handle ${object} yourself.`,
+  parent_on_legacy_host: (object) => `Workers are not available to you: you run on an older runtime host.\nNext: handle ${one(object)} yourself.`,
   daemon_shutting_down: () => "This Computer is shutting down; no Worker can start now.",
   object_not_delegable: () => "This conversation cannot be given to a Worker",
   holdings_upgrade_required: () => "A Worker with no conversation needs an upgrade first.",
@@ -71,7 +80,9 @@ const REFUSAL_TEXT: Record<WorkerStartRefusalCode, (object: string) => string> =
   worker_model_unknown: () => "That model is not one this Computer lists for your runtime.",
   worker_effort_unknown: () => "That effort is not one the model takes.",
   worker_choice_pinned: () => "Your environment sets the model or effort the Worker would run on.",
-  // Always thrown with their own text (`workerRuntimeRefusal`).
+  // Always thrown with their own text (`workerRuntimeCodexAccessRefusal`, `workerRuntimeRefusal`).
+  worker_codex_access_pending: () => "Your Codex access changed; start Workers once you have restarted into it.",
+  worker_runtime_codex_access: () => "Your Codex access keeps your Workers on your own runtime.",
   worker_runtime_unknown: () => "That is not a runtime Raft runs.",
   worker_runtime_not_installed: () => "That runtime is not installed on this Computer.",
   worker_runtime_not_allowed: () => "This server does not run that runtime's Workers on this Computer.",
@@ -81,6 +92,10 @@ const REFUSAL_TEXT: Record<WorkerStartRefusalCode, (object: string) => string> =
   worker_runtime_credential_invalid: () => "That runtime's sign-in on this Computer no longer works.",
   worker_runtime_quota_used_up: () => "That runtime's quota on this Computer is used up.",
   worker_also_refused: () => "That --also cannot be given to a Worker.",
+  // Always thrown with its own text (`workerCwdRefusal`).
+  worker_cwd_refused: () => "A Worker cannot start in that directory. No Worker was started.",
+  // Always thrown with its own text (`workerLabelRefusal`, `workerLabelTakenRefusal`).
+  worker_label_refused: () => "That --name cannot be given. No Worker was started.",
 };
 
 export class WorkerStartRefused extends Error {
@@ -92,7 +107,7 @@ export class WorkerStartRefused extends Error {
     super(detail.text ?? (detail.conflict
       ? delegationConflictText(detail.conflict)
       : detail.topLevel
-        ? workerTopLevelRefusal(detail.topLevel.target, detail.topLevel.kind)
+        ? workerTopLevelRefusal(one(detail.topLevel.target), detail.topLevel.kind)
         : `${REFUSAL_TEXT[code](detail.object ?? "it")}${detail.reason ? ` (${detail.reason})` : code === "object_not_delegable" ? "." : ""}`));
   }
 }
@@ -109,9 +124,9 @@ export class WorkerStartFailed extends Error {
   constructor(readonly target: string | null, readonly reason: string, options?: { cause?: unknown }) {
     super(
       target === null
-        ? `The Worker did not start (${reason}). Nothing was handed out.\nNext: do the work of its brief yourself, or try again: raft worker start`
-        : `The Worker for ${target} did not start (${reason}). Nothing was handed out.\n`
-          + `Next: handle ${target} yourself, or try again: raft worker start --target "${target}"`,
+        ? `The Worker did not start (${one(reason)}). Nothing was handed out.\nNext: do the work of its brief yourself, or try again: raft worker start`
+        : `The Worker for ${one(target)} did not start (${one(reason)}). Nothing was handed out.\n`
+          + `Next: handle ${one(target)} yourself, or try again: raft worker start --target "${one(target)}"`,
       options,
     );
   }
@@ -159,6 +174,41 @@ export class WorkerStartChecks {
     if (provider && provider.kind !== "default") return null;
     const catalog = this.deps.runtimeModels?.(base.runtimeId) ?? null;
     return catalog && catalog.models.length > 0 ? catalog : null;
+  }
+
+  /**
+   * A base whose models come from the runtime's own provider: no list of
+   * Raft's (live or suggested) serves it.
+   */
+  private ownProvider(base: WorkerBase): boolean {
+    const provider = (hydrateRuntimeConfig(base.launchConfig) as { provider?: { kind?: string } }).provider;
+    return Boolean(provider && provider.kind !== "default");
+  }
+
+  /**
+   * The env a launch on the parent's own runtime adds to the Computer's (its
+   * Environment Variables), when it has any: `raft worker runtimes` lists
+   * with it when the Computer's own list is empty. Null for another
+   * runtime's base (its Worker runs without the parent's env) or a provider
+   * of its own.
+   */
+  launchEnvOf(base: WorkerBase): Record<string, string> | null {
+    if (base.cross || this.ownProvider(base)) return null;
+    const env = runtimeConfigToLaunchFields(hydrateRuntimeConfig(base.launchConfig)).envVars ?? {};
+    return Object.keys(env).length > 0 ? env : null;
+  }
+
+  /**
+   * Raft's built-in model names for a runtime, for `raft worker runtimes`
+   * only when no live list was read: a suggestion, never checked on this
+   * Computer, and never used to refuse a --model (`modelUnlisted` reads
+   * `catalogFor` only). Without `default` (no model named). Null: none, or a
+   * provider of its own.
+   */
+  suggestedModelsFor(base: WorkerBase): RuntimeModelSet | null {
+    if (this.ownProvider(base)) return null;
+    const models = (RUNTIME_MODELS[base.runtimeId] ?? []).filter((entry) => entry.id.trim().toLowerCase() !== "default");
+    return models.length > 0 ? { models } : null;
   }
 
   /** A start's --model is not in the list this Computer last read for the Worker's runtime (none read: not unlisted). */
@@ -260,7 +310,7 @@ export class WorkerStartChecks {
       expiresIn: request.expiresInMs !== undefined ? formatWorkerDuration(request.expiresInMs) : null,
     };
     const ready = this.readyOf(await this.runtimeRows(parent).catch(() => [{ id: parent.runtimeId, state: "yours" as const }]));
-    throw new WorkerStartRefused(code, { text: workerRuntimeRefusal(start, reason, ready) });
+    throw new WorkerStartRefused(code, { text: workerRuntimeRefusal(workerOneLineValues(start), workerOneLineValues(reason), workerOneLineValues(ready)) });
   }
 
   /** The state checks for `runtimeId`, in their order: the first that fails (synchronous, so a start can ask again without yielding), or null for `ready`. */
@@ -278,6 +328,59 @@ export class WorkerStartChecks {
   }
 
   /**
+   * S-8: the Codex access choice a new Worker of the parent stays within, on
+   * the rule `raft proc` uses (`startCodexAccess`): the one the config the
+   * parent has taken names (a push it has not restarted into yet), else the
+   * one its running launch has; null for none.
+   */
+  startCodexAccess(parent: WorkerParentLaunch): CodexAccess | null {
+    return startCodexAccess({ runtime: parent.runtimeId, codexAccess: runtimeConfigCodexAccess(hydrateRuntimeConfig(parent.launchConfig)) }, parent.taken);
+  }
+
+  /**
+   * A Worker on the parent's own runtime: the parent's running config, on
+   * Codex with the access a start stays within (S-8: a choice the parent has
+   * taken but not restarted into, so a Worker started after an
+   * `agent:config` push to Auto never runs with the All Access its parent's
+   * session still has).
+   */
+  ownRuntimeBase(parent: WorkerParentLaunch): WorkerBase {
+    const access = this.startCodexAccess(parent);
+    if (parent.runtimeId !== "codex" || !access || runtimeConfigCodexAccess(hydrateRuntimeConfig(parent.launchConfig)) === access) {
+      return { runtimeId: parent.runtimeId, launchConfig: parent.launchConfig, cross: false };
+    }
+    const runtimeConfig = { ...hydrateRuntimeConfig(parent.launchConfig), codexAccess: access } as AgentConfig["runtimeConfig"];
+    return { runtimeId: parent.runtimeId, launchConfig: { ...parent.launchConfig, runtimeConfig }, cross: false };
+  }
+
+  /**
+   * S-8: a start from a parent with a Codex access choice (task #113), in its
+   * running config or in one it has taken but not restarted into
+   * (`startCodexAccess`). `--runtime` another than the parent's is refused
+   * before anything starts, whatever that runtime's state: a Worker there
+   * runs with that runtime's own access, outside the mode the parent's owner
+   * chose. One on Codex, the parent's runtime, runs with that choice
+   * (`ownRuntimeBase`). A parent on another runtime that has taken a Codex
+   * config with a choice starts none until it restarts into it. Synchronous,
+   * so a start asks again after its awaits.
+   */
+  codexAccessRefusal(parent: WorkerParentLaunch, request: WorkerStartRequest, runtimeId: string): void {
+    const codexAccess = this.startCodexAccess(parent);
+    if (!codexAccess) return;
+    if (runtimeId === parent.runtimeId) {
+      if (parent.runtimeId === "codex") return;
+      throw new WorkerStartRefused("worker_codex_access_pending", { text: workerCodexAccessPendingRefusal({ codexAccess }) });
+    }
+    const start = {
+      target: request.object?.target ?? "<conversation>",
+      runtime: runtimeId,
+      rule: request.rule?.trim() || null,
+      expiresIn: request.expiresInMs !== undefined ? formatWorkerDuration(request.expiresInMs) : null,
+    };
+    throw new WorkerStartRefused("worker_runtime_codex_access", { text: workerRuntimeCodexAccessRefusal(workerOneLineValues(start), { runtime: one(parent.runtimeId), codexAccess }) });
+  }
+
+  /**
    * `--runtime` another than the parent's: the checks in their order, each
    * refused with its own text before anything starts, for that one runtime
    * (the full list only to word a refusal); then its sign-in. The caller
@@ -285,6 +388,7 @@ export class WorkerStartChecks {
    * builds the Worker's config from the parent's config then.
    */
   async checkedCrossRuntime(parent: WorkerParentLaunch, request: WorkerStartRequest, runtimeId: string): Promise<void> {
+    this.codexAccessRefusal(parent, request, runtimeId);
     const refusal = this.crossRuntimeStateRefusal(parent, runtimeId);
     if (refusal) return this.refuseCrossRuntime(parent, request, runtimeId, refusal.code, refusal.reason);
     // The preflight's order (runtimePreflight.ts): signed out, then a rejection the ledger holds; the quota comes last (startWorker).
@@ -312,18 +416,18 @@ export class WorkerStartChecks {
       const pin = workerChoicePin(base.launchConfig, { model, effort: effort !== null }, env);
       if (pin) {
         throw new WorkerStartRefused("worker_choice_pinned", {
-          text: workerComputerPinnedRefusal({ runtime: base.runtimeId, flag: pin.flag, value: workerChoicePinValue(base.launchConfig, pin.variable, env) }),
+          text: workerComputerPinnedRefusal(workerOneLineValues({ runtime: base.runtimeId, flag: pin.flag, value: workerChoicePinValue(base.launchConfig, pin.variable, env) })),
         });
       }
     } else {
       const pin = workerChoicePin(base.launchConfig, { model, effort: effort !== null });
-      if (pin) throw new WorkerStartRefused("worker_choice_pinned", { text: workerChoicePinnedRefusal(pin) });
+      if (pin) throw new WorkerStartRefused("worker_choice_pinned", { text: workerChoicePinnedRefusal(workerOneLineValues(pin)) });
     }
     const known = this.catalogFor(base);
     const parentModel = workerModelOf(base.launchConfig.model);
     if (model !== null && known && this.modelUnlisted(base, request)) {
       throw new WorkerStartRefused("worker_model_unknown", {
-        text: workerModelUnknownRefusal({ target, runtime: base.runtimeId, model, available: known.models.map((entry) => entry.id), own: parentModel ?? known.default ?? null, chosenRuntime: base.cross ? base.runtimeId : null }),
+        text: workerModelUnknownRefusal(workerOneLineValues({ target, runtime: base.runtimeId, model, available: known.models.map((entry) => entry.id), own: parentModel ?? known.default ?? null, chosenRuntime: base.cross ? base.runtimeId : null })),
       });
     }
     // The model it will run: the chosen one, else the parent's (Raft's `default` is the list's own default).
@@ -337,7 +441,7 @@ export class WorkerStartChecks {
     if (effort !== null) {
       if (accepted && !accepted.includes(effort)) {
         throw new WorkerStartRefused("worker_effort_unknown", {
-          text: workerEffortUnknownRefusal({ target, runtime: base.runtimeId, model: runs!, effort, accepted, chosenModel: model, chosenRuntime: base.cross ? base.runtimeId : null }),
+          text: workerEffortUnknownRefusal(workerOneLineValues({ target, runtime: base.runtimeId, model: runs!, effort, accepted, chosenModel: model, chosenRuntime: base.cross ? base.runtimeId : null })),
         });
       }
       return withMode({ model, reasoningEffort: effort });

@@ -66,6 +66,21 @@ drop. One component per file, named exports, no index files.
   row, section heads and columns with remembered row counts; a section the
   person folded is its folded head alone, from the same per-person setting
   the loaded sidebar reads, `sidebarCollapsedSections`).
+- A custom section's + (task #589): `sections/SidebarCustomSectionAddMenu` (a
+  leaf with its own open state, as `SidebarSortMenu`): a menu of Add
+  conversations… and Create channel… (a raft-ui DropdownMenu; a Drawer bottom
+  sheet on a phone; without the right to create a channel the + opens Add
+  conversations… directly). The section's right-click menu starts with the
+  same two, and an empty custom section's line is the button
+  `sections/SidebarCustomSectionEmptyLine`. Add conversations… is the New
+  section dialog's step 2 on its own (`sectionDialog` `add` with `standalone`:
+  Cancel, no step line, only what is shown elsewhere, each saying where:
+  `sectionAddCandidates.ts`); Create channel… is Create channel with "Place in
+  sidebar" chosen on that section (`showCreateChannel` holds the section;
+  `components/channel/newChannelSidebarSection.ts` writes the placement once
+  the channel exists). Channels' + still only creates; Pinned has none.
+  Guards: `tests/sidebarCustomSectionAdd.test.ts`,
+  `tests/sidebarContextMenus.behavior.test.tsx`.
 - `dnd/`: `SortableSidebarItem`, `SidebarDndContainer`,
   `SidebarDndProjectionMeasurements`, the drag ids and collision/drop-edge
   helpers (`sidebarDragIds.ts`) and the drag transforms

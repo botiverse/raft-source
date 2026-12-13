@@ -33,6 +33,7 @@ export function SidebarDialogs({ data, view, menuActions }: {
     <>
       {showCreateChannel && (
         <CreateChannelDialog
+          sidebarSection={showCreateChannel}
           onClose={closeCreateChannelDialog}
         />
       )}
@@ -108,6 +109,7 @@ export function SidebarDialogs({ data, view, menuActions }: {
           sectionName={sectionDialog.sectionName}
           candidates={sectionAddCandidates}
           initialSelectedKeys={sectionDialog.initialKeys}
+          standalone={sectionDialog.standalone}
           onSubmit={submitAddToSection}
           onClose={closeSectionDialog}
         />

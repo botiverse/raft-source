@@ -7,6 +7,7 @@ import { showToast } from "../toastBridge";
 import Tooltip from "../ui/Tooltip";
 import api from "../../api/client";
 import { useChannelStore } from "../../store/channelStore";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /** POST /channels/:id/joint-servers/:serverId/disconnect, then the channel read again for its Connected servers. */
 async function disconnectJointServer(channelId: string, serverId: string): Promise<void> {
@@ -40,7 +41,8 @@ export function JointServerDisconnectAction({
   const [confirming, setConfirming] = useState(false);
   const openConfirm = useCallback(() => setConfirming(true), []);
   const closeConfirm = useCallback(() => setConfirming(false), []);
-  const values = { server: serverName, channel: channelName };
+  const channelLabel = channelDisplayName({ id: channelId, name: channelName }, { formatMessage }).label;
+  const values = { server: serverName, channel: channelLabel };
 
   // Every refusal (no permission, no channel, flag off) answers as the same
   // neutral error: the dialog shows one generic line and stays open.
@@ -50,8 +52,8 @@ export function JointServerDisconnectAction({
     } catch {
       throw new Error(formatMessage({ id: "channel.edit.disconnectServerFailed" }, { server: serverName }));
     }
-    showToast({ title: formatMessage({ id: "channel.edit.disconnectedServerToast" }, { server: serverName, channel: channelName }), type: "success" });
-  }, [channelId, channelName, formatMessage, serverId, serverName]);
+    showToast({ title: formatMessage({ id: "channel.edit.disconnectedServerToast" }, { server: serverName, channel: channelLabel }), type: "success" });
+  }, [channelId, channelLabel, formatMessage, serverId, serverName]);
 
   return (
     <>

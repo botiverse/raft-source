@@ -52,7 +52,7 @@ function renderLinks(where: HTMLElement) {
     <TestIntlProvider>
       <ConnectedAppUrlLink url={`${INSTALLED}/home`} label="deck.example.test" />
       <AgentAppGrantsRow app={{ clientId: "deck", name: "Deck", description: null, homepageUrl: `${INSTALLED}/about`, logoUrl: null, since: "2026-11-01T00:00:00.000Z", grants: [] }} canManageAgentAccess={false} onRevoke={() => {}} />
-      <AgentMcpAppRow server={mcp} canChange={false} onChange={() => {}} onRevoke={() => {}} />
+      <AgentMcpAppRow server={mcp} agentName="Penny" canChange={false} onChange={() => {}} onRevoke={() => {}} />
     </TestIntlProvider>,
     { container: where },
   );
@@ -107,9 +107,17 @@ it("in Raft Desktop on the Apps page (no conversation to open beside) they keep 
   const where = container(false);
   renderLinks(where);
   expect(marks(where)).toEqual(all(true));
-  const click = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
-  where.querySelector<HTMLAnchorElement>(`a[href="${INSTALLED}/home"]`)!.dispatchEvent(click);
-  expect(click.defaultPrevented).toBe(false);
+  // Decided in Raft (the App rule, #proj-workspace:#506), with nowhere on screen to lay it out: the system browser.
+  const opened: string[] = [];
+  const realOpen = window.open;
+  window.open = ((url?: string | URL) => { opened.push(String(url)); return null; }) as typeof window.open;
+  try {
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    where.querySelector<HTMLAnchorElement>(`a[href="${INSTALLED}/home"]`)!.dispatchEvent(click);
+    expect(opened).toEqual([`${INSTALLED}/home`]);
+  } finally {
+    window.open = realOpen;
+  }
 });
 
 it("in Raft Desktop a link to an App not installed on this Server keeps ↗", () => {

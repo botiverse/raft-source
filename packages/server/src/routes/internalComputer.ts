@@ -38,6 +38,8 @@ import { postAgentActionRequiredNotice } from "../services/agentActionRequiredNo
 import { newAuditOperationId, recordIntegrationAuditEvent, serverAuditContextMetadata } from "../services/integrationAuditService";
 import { closeDeviceSessionKeys } from "../services/deviceSessionKeys";
 import { addTraceEvent } from "../tracing/semanticTrace";
+import { reportComputerPairingAlreadyAttached } from "../services/computerPairingService";
+import { surfaceDisabled } from "./deviceAuth";
 import {
   mintAgentCredential,
   normalizeAgentCapabilities,
@@ -80,6 +82,25 @@ import {
   recordAgentMigrationSourceWorkspaceArchived,
   recordAgentMigrationSourceBuildProgress,
   recordAgentMigrationSourceQuiesced,
+  registerAgentMigrationTargetKey,
+  getAgentMigrationTargetKey,
+  recordAgentMigrationPrecopyBegin,
+  AgentMigrationPrecopyClosedError,
+  recordAgentMigrationPrecopyEnd,
+  prepareAgentMigrationPrecopyStreamedChunk,
+  recordAgentMigrationPrecopyChunkReceipt,
+  registerAgentMigrationPrecopyControlManifest,
+  getAgentMigrationPrecopyControl,
+  planAgentMigrationPrecopyChunkDownloads,
+  completeAgentMigrationPrecopyUpload,
+  recordAgentMigrationPrecopyTargetStaged,
+  recordAgentMigrationPrecopyTargetFailed,
+  requestAgentMigrationPrecopyRetransmit,
+  getAgentMigrationPrecopyRetransmitRequest,
+  prepareAgentMigrationPrecopyRetransmitChunk,
+  completeAgentMigrationPrecopyRetransmit,
+  getAgentMigrationPrecopyRetransmit,
+  sourceDrainUntil,
   registerAgentMigrationControlManifest,
   recordAgentMigrationAutoStartFailure,
   startAgentMigrationTargetImport,
@@ -185,7 +206,18 @@ function sendMigrationError(res: Response, err: unknown): void {
     MIGRATION_SOURCE_NOT_QUIESCED: { status: 409, code: "migration_source_not_quiesced", error: "Source runtime is not quiesced" },
     MIGRATION_SOURCE_QUIESCE_RECEIPT_INVALID: { status: 400, code: "migration_source_quiesce_receipt_invalid", error: "Source quiesce receipt is invalid" },
     MIGRATION_SOURCE_PROGRESS_INVALID: { status: 400, code: "migration_source_progress_invalid", error: "Source build progress is invalid" },
+    MIGRATION_PRECOPY_REPORT_INVALID: { status: 400, code: "migration_precopy_report_invalid", error: "Pass-1 report is invalid" },
+    MIGRATION_PRECOPY_NOT_OFFERED: { status: 409, code: "migration_precopy_not_offered", error: "This migration moves the workspace in one pass" },
+    MIGRATION_PRECOPY_CLOSED: { status: 409, code: "migration_precopy_closed", error: "Pass 1 is over for this migration; move the workspace in one pass" },
+    MIGRATION_PRECOPY_CONTROL_MISMATCH: { status: 409, code: "migration_precopy_control_mismatch", error: "The pass-1 control named is not the one this migration's target staged" },
+    MIGRATION_PRECOPY_RETRANSMIT_INVALID: { status: 409, code: "migration_precopy_retransmit_invalid", error: "This retransmit round was not asked for, is out of turn, or differs from the one recorded" },
     MIGRATION_SOURCE_QUIESCE_RECEIPT_CONFLICT: { status: 409, code: "migration_source_quiesce_receipt_conflict", error: "Source quiesce receipt conflicts with the active generation" },
+    MIGRATION_TARGET_KEY_INVALID: { status: 400, code: "migration_target_key_invalid", error: "The receiving Computer's public key is not a 32-byte X25519 key" },
+    MIGRATION_TARGET_KEY_CONFLICT: { status: 409, code: "migration_target_key_conflict", error: "Another public key is already registered for this transfer" },
+    MIGRATION_TARGET_KEY_PENDING: { status: 409, code: "migration_target_key_pending", error: "The receiving Computer has not registered its public key yet" },
+    MIGRATION_BUNDLE_ENCRYPTION_NOT_OFFERED: { status: 422, code: "migration_bundle_encryption_not_offered", error: "This migration moves its workspace unencrypted" },
+    MIGRATION_BUNDLE_ENCRYPTION_REQUIRED: { status: 409, code: "migration_bundle_encryption_required", error: "This migration's workspace must be encrypted" },
+    MIGRATION_BUNDLE_RECIPIENT_MISMATCH: { status: 409, code: "migration_bundle_recipient_mismatch", error: "The bundle is not encrypted to the receiving Computer's registered key" },
     MIGRATION_CONTROL_MANIFEST_INVALID: { status: 400, code: "migration_control_manifest_invalid", error: "Migration control manifest is invalid" },
     MIGRATION_CONTROL_MANIFEST_TOO_LARGE: { status: 413, code: "migration_control_manifest_too_large", error: "Migration control manifest exceeds its fixed budget" },
     MIGRATION_CONTROL_MANIFEST_CONFLICT: { status: 409, code: "migration_control_manifest_conflict", error: "Migration control manifest conflicts with the active generation" },
@@ -202,7 +234,9 @@ function sendMigrationError(res: Response, err: unknown): void {
     res.status(mapped.status).json({ error: mapped.error, code: mapped.code });
     return;
   }
-  console.error("internal.computer.agent-migrations error:", err);
+  // Never the raw error: a failed query's message carries its params (a
+  // posted public key, a control's `encryption` block).
+  console.error("internal.computer.agent-migrations error:", serializeErrorForLog(err));
   res.status(500).json({ error: "Failed to drive migration target import", code: "migration_target_import_failed" });
 }
 
@@ -461,6 +495,61 @@ internalComputerRouter.get("/self", async (req, res) => {
       error: "Failed to read this Computer",
       code: "computer_self_failed",
       logPrefix: "[internal.computer] self failed",
+      err,
+    });
+  }
+});
+
+/**
+ * POST /internal/computer/pairings/already-attached `{ pairingId }` (#171)
+ *
+ * `raft-computer setup /<slug> --pair <id>` on a machine already attached to
+ * that server: no device login starts, so the Add Computer window holding the
+ * pairing would wait forever. This Computer's own key reports it instead. The
+ * machine and server come from the key's live computers row
+ * (ownComputerOrRefuse), never from the body; the pairing id only names which
+ * window. Recorded only for a live, unused pairing of the key's own server
+ * (computerPairingService reportComputerPairingAlreadyAttached); it grants
+ * and approves nothing. Always 200 `{ recorded }` for a Computer key: a
+ * pairing that doesn't qualify is traced, never an error for setup.
+ */
+const pairingReportLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: false,
+  keyGenerator: (req) => `pairing-report:${req.computerId ?? req.machineId ?? "unknown"}`,
+  handler: rateLimitRefusal(
+    "computer_pairing_report_rate_limited",
+    "This Computer reported to Add Computer windows too often: wait, then try again.",
+  ),
+});
+
+internalComputerRouter.post("/pairings/already-attached", pairingReportLimiter, async (req, res) => {
+  try {
+    if (surfaceDisabled(res)) return;
+    const own = await ownComputerOrRefuse(req, res);
+    if (!own) return;
+    const outcome = await reportComputerPairingAlreadyAttached({
+      rawPairingId: jsonBody(req).pairingId,
+      reporter: { serverId: own.serverId, machineId: own.machineId, computerId: own.computerId },
+    });
+    // The pairing's owner only (`user:<id>`), by its row id, never the raw id.
+    const io = req.app.get("io") as SocketServer | undefined;
+    if (io && outcome.outcome === "recorded") {
+      io.to(`user:${outcome.userId}`).emit("computer_pairing:already_attached", { pairingRef: outcome.pairingRef });
+    } else if (io && outcome.outcome === "conflict") {
+      io.to(`user:${outcome.userId}`).emit("computer_pairing:voided", { pairingRef: outcome.pairingRef, reason: "conflict" });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    // Recorded now, or already by this same machine (setup run twice).
+    res.status(200).json({ recorded: outcome.outcome === "recorded" || outcome.outcome === "unchanged" });
+  } catch (err) {
+    sendJsonServerError(req, res, {
+      error: "Failed to report to the Add Computer window",
+      code: "computer_pairing_report_failed",
+      logPrefix: "[internal.computer] pairing already-attached failed",
       err,
     });
   }
@@ -815,6 +904,465 @@ internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/sour
     });
     await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, migration);
     res.status(200).json({ ok: true, migrationGeneration: migration.transportGeneration, leaseId: migration.transportLeaseId });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+// Bundle encryption (#wg-agent-migration:#35 §4.2): the target posts its
+// X25519 public key for the generation (first one stands), the source reads
+// it before it stops the agent. Only an encrypted migration has one; only
+// public keys pass here.
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/target-key", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const registered = await registerAgentMigrationTargetKey({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    res.status(200).json({ ok: true, migrationGeneration: registered.migration.transportGeneration, changed: registered.changed });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/target-key", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token || req.query.role !== "source") {
+      res.status(!token ? 401 : req.query.role !== "source" ? 400 : 500).json({ error: !token ? "Migration transport token missing" : req.query.role !== "source" ? "Only the sending Computer reads the receiving Computer's key. Upgrade Raft on this Computer, then try again." : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : req.query.role !== "source" ? "migration_role_required" : "machine_binding_missing" });
+      return;
+    }
+    const key = await getAgentMigrationTargetKey({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+    });
+    res.status(200).json({ ok: true, migrationGeneration: key.migrationGeneration, publicKey: key.publicKey });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+// Two-pass move (#wg-agent-migration:#32 §C2): the source starts and ends
+// pass 1 while the agent still runs. Only for a migration whose lease carries
+// `precopy`; the end answers with the drain window the source has from now.
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/begin", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const migration = await recordAgentMigrationPrecopyBegin({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    res.status(200).json({
+      ok: true,
+      precopyStartedAt: migration.precopyStartedAt!.toISOString(),
+      precopyDeadlineAt: migration.precopyDeadlineAt!.toISOString(),
+    });
+  } catch (err) {
+    if (err instanceof AgentMigrationPrecopyClosedError) {
+      // Pass 1 is over (begin timeout included): the source moves the
+      // workspace in one pass and drains until `sourceDrainUntil` (as the
+      // end answers; null: stop at once), not to its lease's budget end.
+      if (err.changed) await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, err.migration);
+      // refusal-ok: top-level `sourceDrainUntil`, read by the daemon as /precopy/end's
+      res.status(409).json({
+        error: "Pass 1 is over for this migration; move the workspace in one pass",
+        code: "migration_precopy_closed",
+        sourceDrainUntil: err.sourceDrainUntil?.toISOString() ?? null,
+      });
+      return;
+    }
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/end", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const ended = await recordAgentMigrationPrecopyEnd({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    if (ended.changed) await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, ended.migration);
+    const drainUntil = sourceDrainUntil(ended.migration);
+    res.status(200).json({
+      ok: true,
+      precopyEndedAt: ended.migration.precopyEndedAt?.toISOString() ?? null,
+      // Replaces the lease's `sourceDrainUntil` for this migration; null: stop at once.
+      sourceDrainUntil: drainUntil?.toISOString() ?? null,
+      prepDeadlineAt: ended.migration.prepDeadlineAt.toISOString(),
+    });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+// Two-pass move, pass 1's own transfer (#wg-agent-migration:#32 §C2, §C8):
+// the same steps as the single-pass routes below, under /resumable/precopy/,
+// with pass 1's control and chunk set. Source writes only while pass 1 is
+// open; the target downloads and reports it staged once the upload is complete.
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/stream-chunks/:chunkIndex", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const body = jsonBody(req);
+    const migrationGeneration = requiredString(body, "migrationGeneration");
+    const leaseId = requiredString(body, "leaseId");
+    const sha256 = requiredString(body, "sha256");
+    if (!ctx || !token || !migrationGeneration || !leaseId || !sha256) {
+      res.status(!token ? 401 : 400).json({ error: !token ? "Migration transport token missing" : "Streamed chunk is invalid", code: !token ? "migration_transport_token_missing" : "migration_streamed_chunk_invalid" });
+      return;
+    }
+    const result = await prepareAgentMigrationPrecopyStreamedChunk({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      migrationGeneration,
+      leaseId,
+      chunkIndex: Number(req.params.chunkIndex),
+      sizeBytes: body.sizeBytes as number,
+      sha256,
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/chunks/:chunkIndex/receipt", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const body = jsonBody(req);
+    const role = body.role === "source" || body.role === "target" ? body.role : null;
+    const chunkIndex = Number(req.params.chunkIndex);
+    const migrationGeneration = requiredString(body, "migrationGeneration");
+    const leaseId = requiredString(body, "leaseId");
+    const sha256 = requiredString(body, "sha256");
+    const sizeBytes = body.sizeBytes;
+    if (!ctx || !token || !role || !migrationGeneration || !leaseId || !sha256 || !Number.isSafeInteger(chunkIndex) || chunkIndex < 0 || !Number.isSafeInteger(sizeBytes) || (sizeBytes as number) <= 0) {
+      res.status(!token ? 401 : 400).json({ error: !token ? "Migration transport token missing" : "Chunk receipt is invalid", code: !token ? "migration_transport_token_missing" : "migration_chunk_receipt_invalid" });
+      return;
+    }
+    const result = await recordAgentMigrationPrecopyChunkReceipt({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      machineId: ctx.machineId,
+      role,
+      transportToken: token,
+      migrationGeneration,
+      leaseId,
+      chunkIndex,
+      sizeBytes: sizeBytes as number,
+      sha256,
+      etag: typeof body.etag === "string" ? body.etag.slice(0, 256) : null,
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/control", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const control = jsonBody(req).control;
+    if (!control || typeof control !== "object" || Array.isArray(control)) {
+      refuse(res, 400, { code: "migration_control_manifest_required", error: "Raft couldn't read the list of files for this move. Upgrade Raft on this Computer, then try again." });
+      return;
+    }
+    const registered = await registerAgentMigrationPrecopyControlManifest({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      control: control as AgentMigrationControlManifest,
+    });
+    res.status(200).json({
+      ok: true,
+      controlSha256: registered.controlSha256,
+      missingChunkIndexes: registered.missingChunkIndexes,
+    });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/precopy/control", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const role = req.query.role === "source" || req.query.role === "target" ? req.query.role : null;
+    if (!ctx || !token || !role) {
+      res.status(!token ? 401 : !role ? 400 : 500).json({ error: !token ? "Migration transport token missing" : !role ? "Raft couldn't read whether this Computer is sending or receiving the agent. Upgrade Raft on this Computer, then try again." : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : !role ? "migration_role_required" : "machine_binding_missing" });
+      return;
+    }
+    const result = await getAgentMigrationPrecopyControl({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      machineId: ctx.machineId,
+      role,
+      transportToken: token,
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/precopy/chunks", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const cursor = req.query.cursor === undefined ? undefined : Number(req.query.cursor);
+    if (!ctx || !token || (cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0))) {
+      res.status(!token ? 401 : cursor !== undefined ? 400 : 500).json({ error: !token ? "Migration transport token missing" : cursor !== undefined ? "Raft couldn't read where to continue the file list for this move. Upgrade Raft on this Computer, then try again." : "Computer machine binding missing", code: !token ? "migration_transport_token_missing" : cursor !== undefined ? "migration_cursor_invalid" : "machine_binding_missing" });
+      return;
+    }
+    const plan = await planAgentMigrationPrecopyChunkDownloads({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      cursor,
+    });
+    res.status(200).json({ ok: true, ...plan });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/upload-complete", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const body = jsonBody(req);
+    const migrationGeneration = requiredString(body, "migrationGeneration");
+    const leaseId = requiredString(body, "leaseId");
+    const controlSha256 = requiredString(body, "controlSha256");
+    if (!ctx || !token || !migrationGeneration || !leaseId || !controlSha256) {
+      res.status(!token ? 401 : 400).json({ error: !token ? "Migration transport token missing" : "Upload completion is invalid", code: !token ? "migration_transport_token_missing" : "migration_upload_completion_invalid" });
+      return;
+    }
+    const completed = await completeAgentMigrationPrecopyUpload({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      migrationGeneration,
+      leaseId,
+      controlSha256,
+    });
+    res.status(200).json({ ok: true, uploadCompletedAt: completed.migration.precopyUploadCompletedAt!.toISOString() });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/target-staged", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const staged = await recordAgentMigrationPrecopyTargetStaged({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    // null: too late (pass 2 is already under way); the target merges nothing.
+    res.status(200).json({ ok: true, targetStagedAt: staged.migration.precopyTargetStagedAt?.toISOString() ?? null });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+// The target could not stage pass 1: pass 1 ends now (the move goes single
+// pass), so the source stops waiting for target-staged.
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/target-failed", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const failed = await recordAgentMigrationPrecopyTargetFailed({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    if (failed.changed) await emitAgentMigrationUpdated(req.app.get("io") as SocketServer | undefined, failed.migration);
+    // targetStagedAt set: an earlier staged report stands (its response was
+    // lost), and the target keeps its staging for pass 2 (Tenny on #17750).
+    res.status(200).json({
+      ok: true,
+      precopyEndedAt: failed.migration.precopyEndedAt?.toISOString() ?? null,
+      targetStagedAt: failed.migration.precopyTargetStagedAt?.toISOString() ?? null,
+    });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+// Two-pass move, pass 2's retransmit rounds (PLAN-twopass PR 5): the target
+// asks for the final-manifest entries its merged staging does not match; the
+// source, polling, uploads them as a small bundle of their own; the target
+// downloads it. Between the upload's completion and the flip only.
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit-request", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const requested = await requestAgentMigrationPrecopyRetransmit({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      body: jsonBody(req),
+    });
+    res.status(200).json({ ok: true, round: requested.round.round, requestedAt: requested.round.requestedAt });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit-request", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const result = await getAgentMigrationPrecopyRetransmitRequest({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round/stream-chunks/:chunkIndex", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const body = jsonBody(req);
+    const migrationGeneration = requiredString(body, "migrationGeneration");
+    const leaseId = requiredString(body, "leaseId");
+    const sha256 = requiredString(body, "sha256");
+    if (!ctx || !token || !migrationGeneration || !leaseId || !sha256) {
+      res.status(!token ? 401 : 400).json({ error: !token ? "Migration transport token missing" : "Streamed chunk is invalid", code: !token ? "migration_transport_token_missing" : "migration_streamed_chunk_invalid" });
+      return;
+    }
+    const result = await prepareAgentMigrationPrecopyRetransmitChunk({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      migrationGeneration,
+      leaseId,
+      round: Number(req.params.round),
+      chunkIndex: Number(req.params.chunkIndex),
+      sizeBytes: body.sizeBytes as number,
+      sha256,
+    });
+    res.status(200).json({ ok: true, ...result });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.post("/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round/control", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    const body = jsonBody(req);
+    const migrationGeneration = requiredString(body, "migrationGeneration");
+    const leaseId = requiredString(body, "leaseId");
+    const control = body.control;
+    if (!ctx || !token || !migrationGeneration || !leaseId || !control || typeof control !== "object") {
+      res.status(!token ? 401 : 400).json({ error: !token ? "Migration transport token missing" : "Migration control manifest is invalid", code: !token ? "migration_transport_token_missing" : "migration_control_manifest_invalid" });
+      return;
+    }
+    const completed = await completeAgentMigrationPrecopyRetransmit({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      sourceMachineId: ctx.machineId,
+      transportToken: token,
+      migrationGeneration,
+      leaseId,
+      round: Number(req.params.round),
+      control: control as AgentMigrationControlManifest,
+    });
+    res.status(200).json({ ok: true, controlSha256: completed.controlSha256 });
+  } catch (err) {
+    sendMigrationError(res, err);
+  }
+});
+
+internalComputerRouter.get("/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round", async (req, res) => {
+  try {
+    const ctx = await computerMigrationContext(req, res);
+    const token = migrationTransportToken(req);
+    if (!ctx || !token) {
+      res.status(token ? 500 : 401).json({ error: token ? "Computer machine binding missing" : "Migration transport token missing", code: token ? "machine_binding_missing" : "migration_transport_token_missing" });
+      return;
+    }
+    const result = await getAgentMigrationPrecopyRetransmit({
+      migrationId: req.params.migrationId,
+      serverId: ctx.serverId,
+      targetMachineId: ctx.machineId,
+      transportToken: token,
+      round: Number(req.params.round),
+    });
+    res.status(200).json({ ok: true, ...result });
   } catch (err) {
     sendMigrationError(res, err);
   }

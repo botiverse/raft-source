@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { test } from "vitest";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { closeDatabase, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { getOrCreateThread } from "./channelService";
 
 // Slack inbound creates a root's canonical thread by locking the root message
@@ -57,7 +55,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       const setupPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName), max: 1 });
       setupPool.on("error", () => {});
       try {
-        await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+        await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       } finally {
         await setupPool.end();
       }

@@ -1,7 +1,7 @@
 import { expect, vi } from "vitest";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
-import { agents, channels, channelAgents, channelHumans, featureFlags, messages, raftbenchConfigs, serverAgentMembers, serverMembers, servers } from "../db/schema";
+import { agents, channels, channelAgents, channelHumans, featureFlags, messages, raftbenchConfigs, serverAgentMembers, serverMembers, servers, raftbenchServiceAgents } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 
 // Staging timed out this count at 15 s and the whole settings page failed.
@@ -31,6 +31,8 @@ test("a failed or slow source count leaves the settings page loadable with unkno
   await db.insert(channelAgents).values({ channelId: source.id, agentId: service.id });
   await db.insert(messages).values({ channelId: source.id, senderId: owner.id, senderType: "user", content: "Synthetic coverage" });
   await db.insert(raftbenchConfigs).values({ serverId, configuredByUserId: owner.id, enabled: true, agentId: service.id, channelIds: [source.id], revision: 1 });
+  // A raftbench key is issued only to a registered service agent (raftbench/controls.ts registers it first).
+  await db.insert(raftbenchServiceAgents).values({ serverId, agentId: service.id });
   await mintAgentCredential({ agentId: service.id, scopes: ["read", "raftbench"], name: "Service", issuedVia: "human", createdByUserId: owner.id });
   const headers = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, "X-Server-Id": serverId };
   const load = async () => {

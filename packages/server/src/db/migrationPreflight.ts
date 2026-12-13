@@ -42,6 +42,15 @@ import path from "node:path";
 import pg from "pg";
 import { readMigrationFiles } from "drizzle-orm/migrator";
 
+// Architecture task #44, PR #17726: staging applied the original owner-key
+// DDL before this slot became a no-op. Only this exact replacement is equivalent.
+const deferredOwnerKeys = {
+  tag: "0844_message_owner_keys",
+  when: 1796004526240,
+  originalHash: "83d707aa0fe0215b57ee8cd538f08b18cd52e932ad34c415a2901d1dc5535588",
+  replacementHash: "ffd0f5d45df80180e51912f126c7edc1031fec5be63eeb99f4c6f518bd1e56cb",
+} as const;
+
 const MIN_MS = 1_000;
 const MAX_MS = 3_600_000;
 const MIGRATIONS_SCHEMA = "drizzle";
@@ -139,7 +148,12 @@ export function classifyAdmission(
     if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash) || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
       return { admit: false, code: "HEAD_MALFORMED" };
     }
-    const idx = manifest.findIndex((m) => m.hash === hash && m.folderMillis === createdAt);
+    const idx = manifest.findIndex((entry) => {
+      if (entry.folderMillis !== createdAt) return false;
+      if (entry.hash === hash) return true;
+      return createdAt === deferredOwnerKeys.when && hash === deferredOwnerKeys.originalHash
+        && entry.tag === deferredOwnerKeys.tag && entry.hash === deferredOwnerKeys.replacementHash;
+    });
     if (idx === -1) {
       // last-applied is not a known migration of this exact
       return {

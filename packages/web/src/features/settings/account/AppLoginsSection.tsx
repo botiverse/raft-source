@@ -9,6 +9,7 @@ import SectionHeader from "../../../components/ui/SectionHeader";
 import { AppLoginRow } from "./AppLoginRow";
 import { listAppLogins, revokeAppLogin } from "./appLoginsApi";
 import type { AppLogin } from "./appLoginsApi";
+import { primaryUnavailableMessageId } from "../../../api/primaryUnavailable";
 
 /**
  * Settings › Account › Apps you signed in to with Raft (RFC 079 phase 3a,
@@ -59,9 +60,12 @@ export function AppLoginsSection({ emptiedFocus }: {
     if (!pending) return;
     try {
       await revokeAppLogin(pending.clientId);
-    } catch {
+    } catch (err) {
       // The dialog shows this and stays open; the row stays.
-      throw new Error(formatMessage({ id: "settings.account.appLogins.revokeFailed" }, { appName: pending.name }));
+      throw new Error(formatMessage(
+        { id: primaryUnavailableMessageId(err, "revoke") ?? "settings.account.appLogins.revokeFailed" },
+        { appName: pending.name },
+      ));
     }
     const index = logins.findIndex((login) => login.clientId === pending.clientId);
     const neighbour = logins[index + 1] ?? logins[index - 1];

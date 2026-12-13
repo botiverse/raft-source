@@ -13,12 +13,37 @@
  * restarted Computer, which holds nothing yet) clears it, and the new daemon
  * states its real holds again.
  *
+ * It is also the only source the server tells clients from whether the
+ * agent is held (`deliveryHoldActivityOf`; contract "Server"): it keeps what
+ * the activity carrier names that the hold frame does not, and for a daemon
+ * that states holds only on activity frames it is written from them
+ * (`source: "activity"`: shown, never a gate).
+ *
  * Writes are compare-and-set on a version, like the wake crash-loop breaker,
  * so a `held` and a `released` handled by two replicas at once never leave a
  * record neither of them wrote. A cleared record keeps its version (state
  * null), so a stale writer that read the held record cannot bring it back.
  */
-import { isDeliveryHoldReason, type DeliveryHoldReason } from "@botiverse/raft-shared";
+import {
+  DELIVERY_HOLD_MODEL_MAX_LENGTH,
+  isCredentialHoldReason,
+  isDeliveryHoldReason,
+  isProviderLimitHoldKind,
+  isProviderLimitWindow,
+  type DeliveryHoldActivityDiagnostic,
+  type DeliveryHoldDetail,
+  type DeliveryHoldReason,
+  type ProviderLimitWindow,
+} from "@botiverse/raft-shared";
+
+/**
+ * Who wrote the record: `hold_frame`, an `agent:delivery:hold` frame of a
+ * Computer that acks on take (the record gates its deliveries); `activity`,
+ * the activity carrier of a daemon that states holds only there
+ * (DAEMON_CAPABILITY_DELIVERY_HOLD_V1 without ack on take, 1.25.15): shown,
+ * never a gate (that daemon keeps custody of what it holds).
+ */
+export type AgentDeliveryHoldSource = "hold_frame" | "activity";
 
 export interface AgentDeliveryHold {
   machineId: string;
@@ -33,6 +58,72 @@ export interface AgentDeliveryHold {
   nextTrialAtMs: number | null;
   /** When this server recorded the latest `held` (server clock). */
   heldAtMs: number;
+  /**
+   * What the daemon's activity carrier says about the hold (it names what the
+   * hold frame does not): the sub-reason, and for a provider limit the model
+   * whose own window is used up, the window and the reported reset (daemon
+   * clock). Null: not named (or a record written before these fields).
+   */
+  detail: DeliveryHoldDetail | null;
+  model: string | null;
+  window: ProviderLimitWindow | null;
+  resetsAtMs: number | null;
+  source: AgentDeliveryHoldSource;
+  /**
+   * An `activity`-source record re-written as it was, so the store keeps it
+   * past its TTL while the hold stands (the server's periodic recheck): when.
+   * Absent: never renewed (`heldAtMs` is its last write).
+   */
+  renewedAtMs?: number;
+}
+
+/** The descriptive fields of a hold, from the daemon's activity carrier (none for another reason). */
+export type AgentDeliveryHoldDescription = Pick<AgentDeliveryHold, "detail" | "model" | "window" | "resetsAtMs">;
+
+export const NO_DELIVERY_HOLD_DESCRIPTION: AgentDeliveryHoldDescription = { detail: null, model: null, window: null, resetsAtMs: null };
+
+/** The carrier's description of a hold of `reason`; none when the carrier is of another reason (or absent). */
+export function deliveryHoldDescription(carrier: DeliveryHoldActivityDiagnostic | null | undefined, reason: DeliveryHoldReason): AgentDeliveryHoldDescription {
+  if (!carrier || carrier.reason !== reason) return NO_DELIVERY_HOLD_DESCRIPTION;
+  if (carrier.reason === "credential_invalid") return { ...NO_DELIVERY_HOLD_DESCRIPTION, detail: carrier.detail ?? null };
+  return { detail: carrier.detail ?? null, model: carrier.model ?? null, window: carrier.window ?? null, resetsAtMs: carrier.resetsAtMs ?? null };
+}
+
+/**
+ * The hold as clients show it (the activity carrier's shape, on every
+ * status surface): `since` is when the server recorded the latest `held`; a
+ * provider limit's `untilMs` and `resetsAtMs` are dropped once passed (the
+ * agent stays held until the daemon releases it, shown with no end).
+ */
+export function deliveryHoldActivityOf(hold: AgentDeliveryHold, nowMs: number): DeliveryHoldActivityDiagnostic {
+  if (hold.reason === "credential_invalid") {
+    return { reason: "credential_invalid", ...(isCredentialHoldReason(hold.detail) ? { detail: hold.detail } : {}), since: hold.heldAtMs };
+  }
+  const untilMs = hold.untilMs !== null && hold.untilMs > nowMs ? hold.untilMs : null;
+  const resetsAtMs = hold.resetsAtMs !== null && hold.resetsAtMs > nowMs ? hold.resetsAtMs : null;
+  return {
+    reason: "provider_limit",
+    ...(isProviderLimitHoldKind(hold.detail) ? { detail: hold.detail } : {}),
+    ...(untilMs !== null ? { untilMs } : {}),
+    since: hold.heldAtMs,
+    ...(hold.model ? { model: hold.model } : {}),
+    ...(hold.window ? { window: hold.window } : {}),
+    ...(resetsAtMs !== null ? { resetsAtMs } : {}),
+  };
+}
+
+/**
+ * Whether `next` is another hold than `previous` for the agent's activity
+ * log (a "Paused" row): it starts one (none before, or another machine's),
+ * or names another cause (reason, or a sub-reason, model or window both name
+ * differently). A re-statement (a later trial, a new end) is the same hold,
+ * and so is one that only names what the earlier left unnamed (the activity
+ * carrier arriving after the hold frame).
+ */
+export function isNewDeliveryHold(previous: AgentDeliveryHold | null, next: AgentDeliveryHold): boolean {
+  if (!previous || previous.machineId !== next.machineId || previous.reason !== next.reason) return true;
+  const differs = <T>(a: T | null, b: T | null) => a !== null && b !== null && a !== b;
+  return differs(previous.detail, next.detail) || differs(previous.model, next.model) || differs(previous.window, next.window);
 }
 
 export interface AgentDeliveryHoldRecord {
@@ -66,6 +157,11 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+function detailOrNull(reason: DeliveryHoldReason, value: unknown): DeliveryHoldDetail | null {
+  if (reason === "credential_invalid") return isCredentialHoldReason(value) ? value : null;
+  return isProviderLimitHoldKind(value) ? value : null;
+}
+
 /** The stored form of a hold; `decodeAgentDeliveryHold` is its inverse. */
 export function encodeAgentDeliveryHold(hold: AgentDeliveryHold | null): string {
   return JSON.stringify(hold);
@@ -91,6 +187,8 @@ export function decodeAgentDeliveryHold(raw: unknown): AgentDeliveryHold | null 
   if (typeof record.machineId !== "string" || !record.machineId || !isDeliveryHoldReason(record.reason) || heldAtMs === null) {
     return undefined;
   }
+  const providerLimit = record.reason === "provider_limit";
+  const model = providerLimit && typeof record.model === "string" && record.model && record.model.length <= DELIVERY_HOLD_MODEL_MAX_LENGTH ? record.model : null;
   return {
     machineId: record.machineId,
     // Absent on a record stated without one: no instance matches it, so the next `ready` clears it.
@@ -100,6 +198,13 @@ export function decodeAgentDeliveryHold(raw: unknown): AgentDeliveryHold | null 
     untilMs: finiteOrNull(record.untilMs),
     nextTrialAtMs: finiteOrNull(record.nextTrialAtMs),
     heldAtMs,
+    // A record written before these fields names none of them; only hold frames wrote records then.
+    detail: detailOrNull(record.reason, record.detail),
+    model,
+    window: providerLimit && isProviderLimitWindow(record.window) ? record.window : null,
+    resetsAtMs: providerLimit ? finiteOrNull(record.resetsAtMs) : null,
+    source: record.source === "activity" ? "activity" : "hold_frame",
+    ...(finiteOrNull(record.renewedAtMs) !== null ? { renewedAtMs: finiteOrNull(record.renewedAtMs)! } : {}),
   };
 }
 
@@ -122,21 +227,30 @@ export class InMemoryAgentDeliveryHoldStore implements AgentDeliveryHoldStore {
 
 const CAS_MAX_ATTEMPTS = 8;
 
+/** What a write changed: the hold before and after it, and the record's version after it. */
+export interface AgentDeliveryHoldWrite {
+  previous: AgentDeliveryHold | null;
+  next: AgentDeliveryHold | null;
+  version: number;
+}
+
 /**
  * Read → change → compare-and-set until it lands (or nothing changes).
  * `change` returns the next hold, or `undefined` to leave the record as it is.
- * True when this call wrote.
+ * What this call wrote, or null when it wrote nothing.
  */
 export async function updateAgentDeliveryHold(
   store: AgentDeliveryHoldStore,
   agentId: string,
   change: (current: AgentDeliveryHold | null) => AgentDeliveryHold | null | undefined,
-): Promise<boolean> {
+): Promise<AgentDeliveryHoldWrite | null> {
   for (let attempt = 0; attempt < CAS_MAX_ATTEMPTS; attempt += 1) {
     const record = await store.getAgentDeliveryHold(agentId);
-    const next = change(record?.hold ?? null);
-    if (next === undefined) return false;
-    if (await store.compareAndSetAgentDeliveryHold(agentId, record?.version ?? 0, next)) return true;
+    const previous = record?.hold ?? null;
+    const next = change(previous);
+    if (next === undefined) return null;
+    const version = record?.version ?? 0;
+    if (await store.compareAndSetAgentDeliveryHold(agentId, version, next)) return { previous, next, version: version + 1 };
   }
   throw new Error(`agent delivery hold for ${agentId}: compare-and-set did not land after ${CAS_MAX_ATTEMPTS} attempts`);
 }

@@ -119,3 +119,26 @@ test("a ratio change no reading saw (zoom in full screen) still lets a smaller c
   w.move({ x: 43, width: 600 - 43 }, 600);
   assert.equal(root.props.get(STEADY_TITLE_BAR_START_VAR), "43px");
 });
+
+test("initialInset pre-seeds steady titlebar start before the first positive overlay rect and onSteady reports spanning changes", () => {
+  const root = {
+    ...fakeRoot(),
+    hasAttribute: (name: string) => name === "data-fullscreen" && root.dataset.fullscreen !== undefined,
+  };
+  const w = fakeWindow(1200, { x: 0, width: 0 });
+  const reported: Array<{ x: number; ratio: number }> = [];
+  installSteadyMacTitleBarArea(root as unknown as HTMLElement, w.win, {
+    initialInset: { x: GOOD, ratio: 2 },
+    onSteady: (inset) => reported.push(inset),
+  });
+  assert.equal(root.props.get(STEADY_TITLE_BAR_START_VAR), `${GOOD}px`);
+  assert.equal(root.dataset.titleBarSteady, "");
+  assert.deepEqual(reported, []);
+
+  // Same spanning value does not re-emit onSteady; zoom change updates & emits.
+  w.move({ x: GOOD, width: 1200 - GOOD }, 1200);
+  assert.deepEqual(reported, []);
+  w.move({ x: 68, width: 960 - 68 }, 960, 2.5);
+  assert.equal(root.props.get(STEADY_TITLE_BAR_START_VAR), "68px");
+  assert.deepEqual(reported, [{ x: 68, ratio: 2.5 }]);
+});

@@ -140,6 +140,7 @@ async function eventually(check: () => Promise<boolean>): Promise<void> {
 
 const MODELS_ROUTE = "/api/servers/:id/machines/:machineId/runtime-models/:runtime";
 const V2_SOURCE_ROUTE = "/api/servers/:id/machines/:machineId/runtime-forms/v2/:runtimeId/option-sources/:sourceId";
+const V3_CAPS_QUERY = "clientCapabilities=runtime_form.v3";
 
 test("owner: a Computer slower than the wait answers unavailable, its late list is cached, the next open gets it stale, and a fresh answer wins", async ({ app }) => {
   const { requestSpan, sink } = useTracer(app);
@@ -159,7 +160,7 @@ test("owner: a Computer slower than the wait answers unavailable, its late list 
     return await res.json() as Record<string, unknown>;
   };
   const codexSource = async () => {
-    const res = await fetch(`${base}/runtime-forms/v2/codex/option-sources/model`, { headers });
+    const res = await fetch(`${base}/runtime-forms/v2/codex/option-sources/model?${V3_CAPS_QUERY}`, { headers });
     assert.equal(res.status, 200);
     return await res.json() as Record<string, unknown> & { options: Array<{ value: string }> };
   };
@@ -256,7 +257,7 @@ test("front replica: a failed replay answers these reads from the shared cache, 
     assert.equal(grokRes.status, 200);
     assert.deepEqual(await grokRes.json(), { kind: "error", retryable: true, code: "detect_timeout", state: "unavailable" });
 
-    const v2Res = await fetch(`${base}/runtime-forms/v2/codex/option-sources/model`, { headers });
+    const v2Res = await fetch(`${base}/runtime-forms/v2/codex/option-sources/model?${V3_CAPS_QUERY}`, { headers });
     assert.equal(v2Res.status, 200);
     const v2 = await v2Res.json() as Record<string, unknown> & { options: Array<{ value: string }> };
     assert.deepEqual([v2.status, v2.reason, v2.state], ["fallback", "probe_timeout", "stale"]);
@@ -307,7 +308,7 @@ test("front replica: a failed replay answers these reads from the shared cache, 
     const offlineSkills = await fetch(`${app.baseUrl}/api/agents/${agent.id}/skills`, { headers });
     assert.equal(offlineSkills.status, 409);
     assert.equal((await offlineSkills.json() as { code?: string }).code, "machine_offline");
-    const offlineSource = await (await fetch(`${base}/runtime-forms/v2/codex/option-sources/model`, { headers })).json() as Record<string, unknown>;
+    const offlineSource = await (await fetch(`${base}/runtime-forms/v2/codex/option-sources/model?${V3_CAPS_QUERY}`, { headers })).json() as Record<string, unknown>;
     assert.deepEqual([offlineSource.reason, "state" in offlineSource], ["machine_offline", false]);
   } finally {
     replay.endpoint = null;

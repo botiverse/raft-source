@@ -5,8 +5,11 @@
 // snapshot tests). The text is an AX contract, not an implementation detail.
 
 import type { RaftHintStyle } from "../agentOps/hint";
-import { agentChannelRef } from "./server";
-import { parseAgentExternalSender } from "../agentMessageText";
+import { agentChannelRef, framedAccount, framedChannel } from "./server";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./attachedFrames";
+import { raftOneLineValue } from "./attachedFramesWrite";
+import { AGENT_ROW_UNPRINTABLE } from "./rowText";
+import { agentFormerSenderOf, parseAgentExternalSender } from "../agentMessageText";
 import {
   codePointLength,
   fitCards,
@@ -51,6 +54,9 @@ export interface AgentHoldData {
     seq: number;
     messageId?: string;
     senderName?: string | null;
+    /** With `senderNoCurrentHandle: true` the start reads the fixed word of formatAgentFormerSender (by `senderType`), never `@name`. */
+    senderType?: string | null;
+    senderNoCurrentHandle?: boolean;
     createdAt?: string | null;
     content?: string;
   };
@@ -78,6 +84,7 @@ function heldWindowMessage(message: Record<string, unknown>): ThreadWindowMessag
     seq: Number(message.seq),
     sender: (message.sender_name ?? message.senderName ?? null) as string | null,
     externalSender: parseAgentExternalSender(message.external_sender),
+    former: agentFormerSenderOf(message),
     timestamp: (message.timestamp ?? message.createdAt ?? null) as string | null,
     content: (message.content ?? "") as string,
     attachmentCount: windowAttachmentCount(message),
@@ -142,7 +149,7 @@ function fitHoldWindow(
   const parent = data.threadParentMessage;
   const windowForm = (withStart: boolean): ThreadWindow => ({
     target,
-    ...(parent && withStart ? { start: { seq: parent.seq, sender: parent.senderName, timestamp: parent.createdAt ?? null, content: parent.content } } : {}),
+    ...(parent && withStart ? { start: { seq: parent.seq, sender: parent.senderName, former: agentFormerSenderOf(parent), timestamp: parent.createdAt ?? null, content: parent.content } } : {}),
     omittedCount: data.omittedMessageCount ?? 0,
     ...(data.firstShownSeq !== undefined ? { firstShownSeq: data.firstShownSeq } : {}),
     shownCount: data.shownMessageCount ?? data.heldMessages?.length ?? 0,
@@ -181,16 +188,28 @@ function isContextFirstTouch(data: AgentHoldData): boolean {
 function holdMessagesOpening(target: string, data: AgentHoldData): string {
   const count = data.newMessageCount ?? 0;
   if (isContextFirstTouch(data)) {
-    return `Your current context doesn't show the latest messages in ${target}. You may have read them before this context started (for example, before a compaction). The latest ${count === 1 ? "one is" : `${count} are`} below.`;
+    return `Your current context doesn't show the latest messages in ${raftOneLineValue(target)}. You may have read them before this context started (for example, before a compaction). The latest ${count === 1 ? "one is" : `${count} are`} below.`;
   }
   return `${count} unread ${count === 1 ? "message" : "messages"}.`;
 }
 
 /** What a hold for a card alone is about ("the description of #ops"), or undefined when it holds for unread messages. */
-function holdCardOnlyLead(data: AgentHoldData): string | undefined {
+function holdCardOnlyLead(data: AgentHoldData, frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string | undefined {
   const holdReasons = data.holdReasons ?? [];
   if (holdReasons.includes("unread_messages")) return undefined;
-  if (data.channelCard && holdReasons.includes("channel_card")) return `the description of ${agentChannelRef(data.channelCard.name, data.channelCard.type)}`;
+  if (frames) {
+    // The frames writing: the channel or the peer is named only as a row names it; the card under this lead shows the name it could not print.
+    if (data.channelCard && holdReasons.includes("channel_card")) {
+      const named = framedChannel({ name: data.channelCard.name, type: typeof data.channelCard.type === "string" ? data.channelCard.type : null });
+      return `the description of ${named.label === AGENT_ROW_UNPRINTABLE ? "this channel" : named.label}`;
+    }
+    if (data.peerCard && holdReasons.includes("peer_card")) {
+      const named = framedAccount(data.peerCard.name);
+      return named.label === AGENT_ROW_UNPRINTABLE ? "this DM peer's profile" : `${named.label}'s profile`;
+    }
+    return undefined;
+  }
+  if (data.channelCard && holdReasons.includes("channel_card")) return `the description of ${raftOneLineValue(agentChannelRef(data.channelCard.name, data.channelCard.type))}`;
   if (data.peerCard && holdReasons.includes("peer_card")) return `@${data.peerCard.name}'s profile`;
   return undefined;
 }
@@ -296,7 +315,7 @@ export function renderAgentHold(
 
   const opening = isContextFirstTouch(data)
     ? `Held — ${holdMessagesOpening(target, data)} ${opts.heldAction}${mentionNote}`
-    : `Held — ${newMessageCount} unread ${newMessageNoun} in ${target}. ${opts.heldAction}${mentionNote}`;
+    : `Held — ${newMessageCount} unread ${newMessageNoun} in ${raftOneLineValue(target)}. ${opts.heldAction}${mentionNote}`;
   const { window, cardLines } = fitHoldWindow(target, data, opening, style);
   const pushedText = holdPushedText(opening, cardLines, renderThreadWindow(window, style));
 
@@ -327,7 +346,7 @@ export function formatAgentTaskWriteUnseen(
     omittedMessageCount: unseen.omittedMessageCount,
   }, style);
   return [
-    `Applied. Meanwhile ${unseen.target} has messages you had not seen; if they change what you just did, change it again:`,
+    `Applied. Meanwhile ${raftOneLineValue(unseen.target)} has messages you had not seen; if they change what you just did, change it again:`,
     preview,
   ].join("\n");
 }

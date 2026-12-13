@@ -100,7 +100,7 @@ test("read: a link is parsed to its id (and pinned version) before it is sent; t
   const h = harness({ data: readBody });
   await artifactReadCommand.handler(h.ctx, "https://app.raft.build/artifacts/pt_abc", {});
   assert.deepEqual(h.requests, [`GET ${BASE}/artifacts/pt_abc`]);
-  assert.ok(h.stdout.join("").startsWith(`"Workspace prototype" (pt_abc) · v12 by @Remy`));
+  assert.ok(h.stdout.join("").startsWith("Artifact pt_abc · v12 by @Remy, 2026-10-22 14:02:00Z · home: #proj-workspace\n  │ Workspace prototype\nOpen: "), h.stdout.join(""));
   assert.ok(h.stdout.join("").endsWith("Next: to change files, raft artifact pull pt_abc (to read one file: raft artifact download pt_abc <path> --output <file>)\n"));
 
   const pinned = harness({ data: readBody });
@@ -189,7 +189,7 @@ test("comments: path and --all go to the query; a path with .. is refused withou
   });
   await artifactCommentsCommand.handler(h.ctx, "pt_abc", { path: "docs/a.md", all: true });
   assert.deepEqual(h.requests, [`GET ${BASE}/artifacts/pt_abc/comments?path=docs%2Fa.md&all=1`]);
-  assert.equal(h.stdout.join(""), `No comments on docs/a.md in "Workspace prototype" yet.\n`);
+  assert.equal(h.stdout.join(""), "No comments on docs/a.md in pt_abc yet.\n  │ Workspace prototype\n");
 
   const refused = harness({ data: {} });
   const e = await rejects(artifactCommentsCommand.handler(refused.ctx, "pt_abc", { path: "../secret" }));
@@ -264,7 +264,7 @@ test("argv: read with --artifact, --rev and --files reaches the request and the 
   const run = await runArgv(["artifact", "read", "--artifact", "https://app.raft.build/artifacts/pt_abc", "--rev", "v9", "--files"], { data: readBody });
   assert.equal(run.error, null);
   assert.deepEqual(run.requests, [`GET ${BASE}/artifacts/pt_abc?version=9`]);
-  assert.ok(run.stdout.startsWith(`"Workspace prototype" (pt_abc) · v12 by @Remy`));
+  assert.ok(run.stdout.startsWith("Artifact pt_abc · v12 by @Remy, 2026-10-22 14:02:00Z · home: #proj-workspace\n  │ Workspace prototype\nOpen: "), run.stdout);
 });
 
 test("argv: comments sends --path, --all and --cursor", async () => {
@@ -391,8 +391,11 @@ test("argv: list --query sends the query and prints where each matched, the next
   assert.deepEqual(run.requests, [`GET ${BASE}/artifacts?query=rollout+plan&limit=1`]);
   assert.equal(run.stdout, [
     `Artifacts you can see with "rollout plan" in the title, most relevant first:`,
-    `- pt_abc "Workspace prototype" · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: #proj-workspace`,
-    "  in notes/plan.md: the <match>rollout</match> <match>plan</match>",
+    "- pt_abc · v12, updated 2026-10-22 14:02:00Z · created by @Remy · home: #proj-workspace",
+    "  title:",
+    "  │ Workspace prototype",
+    "  match in notes/plan.md:",
+    "  │ the <match>rollout</match> <match>plan</match>",
     "More: raft artifact list --query 'rollout plan' --cursor c2 --limit 1",
     `Next: raft artifact read pt_abc; the file it matched in: raft artifact download pt_abc 'notes/plan.md' --output <file>`,
     "",

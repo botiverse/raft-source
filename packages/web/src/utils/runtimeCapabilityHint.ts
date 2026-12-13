@@ -50,6 +50,24 @@ export function runtimeCapabilityHintId(
 }
 
 /**
+ * A deprecated runtime's hint in the pickers, for one that has somewhere
+ * specific to move: Pi (Legacy SDK) was the bundled Pi runtime before Pi
+ * moved to the user's own pi CLI (cs87, #triage:#793).
+ */
+const DEPRECATED_RUNTIME_HINTS: Readonly<Record<string, MessageId>> = {
+  "pi-sdk": "runtime.deprecatedHint.piSdk",
+};
+
+/**
+ * The profile's warning for an agent on a deprecated (not retired) runtime:
+ * Pi (Legacy SDK) says nothing changed and how to move; any other one says
+ * new agents can't pick it.
+ */
+export function deprecatedRuntimeWarningId(runtimeId: string): MessageId {
+  return runtimeId === "pi-sdk" ? "agent.detail.piSdkRuntimeWarning" : "agent.detail.deprecatedRuntimeWarning";
+}
+
+/**
  * Limited: the runtime can't take new messages while it is working (no
  * mid-turn steering), so the pickers badge it where Recommended goes (cindyz,
  * #triage:#524). From the live capabilities (or bundled fallback), not a list;
@@ -81,7 +99,8 @@ export function isMachineReportedCapabilities(
  * for any non-recommended runtime with missing capabilities, or for a
  * recommended runtime whose Computer explicitly reported missing capabilities
  * (`source === "machine"`). A runtime this server lists as deprecated keeps
- * its deprecated label alone.
+ * its deprecated label alone, except Pi (Legacy SDK), whose hint says it still
+ * runs and how to move to Pi or Built-in Pi (cs87, #triage:#793).
  */
 export function runtimePickerGuidance(
   runtimeId: string,
@@ -89,7 +108,10 @@ export function runtimePickerGuidance(
   formatMessage: (descriptor: { id: MessageId }) => string,
   capabilities?: ResolvedRuntimeRaftCapabilities | RuntimeRaftCapabilities | null,
 ): { recommended?: true; limited?: true; hint?: string } {
-  if (deprecated) return {};
+  if (deprecated) {
+    const deprecatedHintId = DEPRECATED_RUNTIME_HINTS[runtimeId];
+    return deprecatedHintId ? { hint: formatMessage({ id: deprecatedHintId }) } : {};
+  }
   const hintId = runtimeCapabilityHintId(runtimeId, capabilities);
   if (isRecommendedRuntime(runtimeId)) {
     return {

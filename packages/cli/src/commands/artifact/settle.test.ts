@@ -72,7 +72,7 @@ test("settle: the artifact reaches the request; the answer says it is settled at
   }));
   assert.equal(settled.stderr, "");
   assert.deepEqual(settled.requests, [{ method: "POST", path: `${BASE}/pt_abc/settle` }]);
-  assert.equal(settled.stdout, `Settled "Proto" at v12.\n`);
+  assert.equal(settled.stdout, "Settled pt_abc at v12.\n  │ Proto\n");
 
   const again = await run(["artifact", "settle", "--artifact", "pt_abc"], () => ok({
     artifact: { ...summary, settled: { by: xxchan, at: "2026-11-18T16:20:00.000Z", version: 12 }, reopened: null },
@@ -80,15 +80,15 @@ test("settle: the artifact reaches the request; the answer says it is settled at
     newlySubscribed: false,
     notified: [],
   }));
-  assert.equal(again.stdout, `"Proto" was settled already by @xxchan on 2026-11-18 at v12: nothing changed.\n`);
+  assert.equal(again.stdout, "pt_abc was settled already by @xxchan on 2026-11-18 at v12: nothing changed.\n  │ Proto\n");
 });
 
 test("unsettle: Working again, or already", async () => {
   const working = await run(["artifact", "unsettle", "pt_abc"], () => ok({ artifact: { ...summary, settled: null, reopened: null }, changed: true, newlySubscribed: false, notified: [] }));
   assert.deepEqual(working.requests, [{ method: "POST", path: `${BASE}/pt_abc/unsettle` }]);
-  assert.equal(working.stdout, `"Proto" is Working again.\n`);
+  assert.equal(working.stdout, "pt_abc is Working again.\n  │ Proto\n");
   const already = await run(["artifact", "unsettle", "pt_abc"], () => ok({ artifact: { ...summary, settled: null, reopened: null }, changed: false, newlySubscribed: false, notified: [] }));
-  assert.equal(already.stdout, `"Proto" is Working already: nothing changed.\n`);
+  assert.equal(already.stdout, "pt_abc is Working already: nothing changed.\n  │ Proto\n");
 });
 
 test("a server without Settled: the flag off, or no route at all, both say so", async () => {

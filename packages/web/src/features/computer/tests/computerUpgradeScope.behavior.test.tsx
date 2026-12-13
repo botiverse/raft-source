@@ -79,7 +79,6 @@ function Surfaces({ machine }: { machine: Machine }) {
         canControl
         cardState={upgrade.cardState}
         versionTier={upgrade.versionTier}
-        webUpgradeOn={upgrade.webUpgradeOn}
         upgradeRefusal={upgrade.upgradeRefusal}
         recommendRepair={upgrade.recommendRepair}
         upgradeRequest={upgrade.upgradeRequest}
@@ -114,7 +113,7 @@ function renderFor(machine: Machine) {
   return render(<Surfaces machine={machine} />);
 }
 
-const EXPLANATION = /runs as a system service, so upgrading from the web would stop it mid-upgrade/;
+const EXPLANATION = /stop its systemd service, run the install command below, then start the service again/;
 
 test("unknown (no upgradeScope): Upgrade is offered on the card and the row, as before", () => {
   renderFor(computer());

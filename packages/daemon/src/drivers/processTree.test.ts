@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { calibratedBootTimeMs, containerOffsetMs, readSelfStart, createProcessTreeOps, entriesStartedSince, killProcessTreeSnapshot, linuxClockTicksPerSecond, readDescendants, readProcessStartIdentity, readProcessStartIdentitySync, readProcessStartTimeMsSync, snapshotDescendants, snapshotProcessTree, taskkillTreeArgs } from "./processTree";
+import { calibratedBootTimeMs, containerOffsetMs, listOwnGroupLeaderChildren, parseWindowsChildPids, readSelfStart, createProcessTreeOps, entriesStartedSince, killProcessTreeSnapshot, linuxClockTicksPerSecond, readDescendants, readProcessStartIdentity, readProcessStartIdentitySync, readProcessStartTimeMsSync, snapshotDescendants, snapshotProcessTree, taskkillTreeArgs, windowsChildPidsCommand } from "./processTree";
 
 const rows = [
   { pid: 1, ppid: 0, pgid: 1 },
@@ -372,4 +372,71 @@ test("readProcessStartIdentity (async) runs the same command and yields the same
 
 test.skipIf(process.platform === "win32" || process.platform === "linux")("readProcessStartIdentity (async, real ps) equals the sync read for this process", async () => {
   assert.deepEqual(await readProcessStartIdentity(process.pid), readProcessStartIdentitySync(process.pid));
+});
+
+test("#proj-raft-computer:#151: listOwnGroupLeaderChildren (Windows) queries Win32_Process direct children, excluding self and console hosts", async () => {
+  const calls: Array<{ command: string; args: readonly string[] }> = [];
+  const pids = await listOwnGroupLeaderChildren({
+    platform: "win32",
+    ownPid: 100,
+    runCommand: async (command, args) => {
+      calls.push({ command, args });
+      return " 502 \r\n503\r\n502\r\n100\r\n0\r\ngarbage\r\n\r\n";
+    },
+  });
+
+  assert.deepEqual(pids, [502, 503]);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.command, "powershell.exe");
+  assert.deepEqual(calls[0]!.args, windowsChildPidsCommand(100));
+  assert.match(calls[0]!.args.at(-1)!, /ParentProcessId=100/);
+  assert.match(calls[0]!.args.at(-1)!, /\$_\.ProcessId -ne \$PID/);
+  assert.match(calls[0]!.args.at(-1)!, /conhost\.exe/);
+  assert.match(calls[0]!.args.at(-1)!, /openconsole\.exe/);
+
+  assert.deepEqual(parseWindowsChildPids("", 100), []);
+  assert.deepEqual(parseWindowsChildPids("501\n502\n", 100), [501, 502]);
+  assert.deepEqual(
+    await listOwnGroupLeaderChildren({
+      platform: "win32",
+      ownPid: 100,
+      runCommand: async () => { throw new Error("powershell unavailable"); },
+    }),
+    [],
+    "command failure returns empty instead of rejecting",
+  );
+  for (const invalidPid of [0, -5, 1.5, Number.NaN]) {
+    assert.throws(() => windowsChildPidsCommand(invalidPid), RangeError);
+    assert.deepEqual(
+      await listOwnGroupLeaderChildren({
+        platform: "win32",
+        ownPid: invalidPid,
+        runCommand: async () => { throw new Error("must not run"); },
+      }),
+      [],
+    );
+  }
+  assert.deepEqual(
+    await listOwnGroupLeaderChildren({
+      platform: "win32",
+      ownPid: 100,
+      listProcesses: async () => [
+        { pid: 100, ppid: 100, pgid: 100 }, // self: excluded
+        { pid: 501, ppid: 100, pgid: 100 }, // direct child
+        { pid: 502, ppid: 100, pgid: 502 }, // direct child
+        { pid: 503, ppid: 502, pgid: 502 }, // grandchild: excluded
+      ],
+    }),
+    [501, 502],
+  );
+});
+
+test.skipIf(process.platform !== "win32")("#proj-raft-computer:#151: listOwnGroupLeaderChildren (real Windows PowerShell) finds a live spawned child", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true });
+  onTestFinished(() => {
+    try { child.kill(); } catch {}
+  });
+  assert.ok(child.pid, "precondition: child pid");
+  const pids = await listOwnGroupLeaderChildren();
+  assert.ok(pids.includes(child.pid), `expected child pid ${child.pid} in ${JSON.stringify(pids)}`);
 });

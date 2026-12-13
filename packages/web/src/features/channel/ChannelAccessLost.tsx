@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useEffect } from "react";
 import { useIntl } from "react-intl";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@botiverse/raft-ui";
@@ -6,6 +6,7 @@ import { MessageIcon } from "@botiverse/ricons";
 import AppEmptyState from "../../components/ui/EmptyState";
 import { useIsDesktopShell } from "../../components/layout/ShellFrame";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
+import { signalServerViewContentReady } from "../../observability/viewSwitchSpan";
 import { useChannelAccessRecheck } from "../../store/channelAccessLoss";
 import { useServerStore } from "../../store/serverStore";
 
@@ -45,6 +46,9 @@ export function ChannelAccessLost({ unavailable = false, channelId }: { unavaila
   const backLabel = guest
     ? "layout.main.guestNoChannelSettings"
     : phoneList ? "layout.main.conversationUnavailableBackPhone" : "layout.main.channelAccessLostBack";
+  useEffect(() => {
+    signalServerViewContentReady();
+  }, []);
   return (
     <AppEmptyState
       className="flex h-full flex-1 flex-col items-center justify-center p-6"

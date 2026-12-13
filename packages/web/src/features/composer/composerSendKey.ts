@@ -1,6 +1,6 @@
 // How the message box sends (#triage:#210): the account's choice (shared
 // composerSendKey.ts), read by every MessageInput (channel, thread, DM, task
-// conversation, the assistant's popover, attachment comments, forward) through
+// conversation, attachment comments, forward) through
 // `composerEnterAction`, the one place that decides what Enter does.
 //
 // - "enter" (default): Enter sends, Shift+Enter is a new line.
@@ -46,7 +46,7 @@ export interface ComposerKeyEvent {
  * handling reads of either.
  */
 export type ComposerKeyboardEvent = Pick<KeyboardEvent, "key" | "keyCode" | "shiftKey" | "metaKey" | "ctrlKey" | "altKey" | "type" | "preventDefault">
-  & Pick<ComposerKeyEvent, "isComposing" | "nativeEvent"> & { code?: string };
+  & Pick<ComposerKeyEvent, "isComposing" | "nativeEvent"> & { code?: string; repeat?: boolean };
 
 /** An IME is composing (Chinese, Japanese, Korean input): Enter picks a candidate, never sends. */
 export function isImeComposing(event: ComposerKeyEvent): boolean {

@@ -63,6 +63,8 @@ export type SessionIssueSecondFactor =
       readonly method: SecondFactorMethod;
       /** The second_factor_login challenge this proof consumed. */
       readonly challengeId: string;
+      /** With method `passkey`: the passkey that answered (the new family's `sign_in_passkey_id`). */
+      readonly passkeyId?: string;
     };
 
 declare const sessionIssueProofBrand: unique symbol;
@@ -103,6 +105,12 @@ export type SessionIssueProof = {
           readonly method: SecondFactorMethod;
           /** The approver family's `second_factor_verified_at`: the new family's, unchanged. */
           readonly verifiedAt: Date;
+          /**
+           * With method `passkey`: the passkey behind the approver's
+           * verification (its step-up's, else its sign-in's), so removing
+           * that passkey signs this login out as well; absent when unknown.
+           */
+          readonly passkeyId?: string;
         }
     ))
   | {
@@ -189,7 +197,7 @@ function ssoConnectionOf(consumed: AuthChallengeRow): { ssoConnectionId: string 
  * second_factor_login challenge the caller just consumed (in the transaction
  * that issues the session), `method` what answered it.
  */
-export function proofForSecondFactorVerified(consumed: AuthChallengeRow, method: SecondFactorMethod): SessionIssueProof {
+export function proofForSecondFactorVerified(consumed: AuthChallengeRow, method: SecondFactorMethod, passkeyId?: string): SessionIssueProof {
   if (consumed.kind !== "second_factor_login" || !consumed.userId || !isFirstFactorFlow(consumed.flow)) {
     throw new Error("proofForSecondFactorVerified: not a second-factor sign-in challenge");
   }
@@ -200,6 +208,7 @@ export function proofForSecondFactorVerified(consumed: AuthChallengeRow, method:
     secondFactor: "verified",
     method,
     challengeId: consumed.id,
+    ...(method === "passkey" && passkeyId ? { passkeyId } : {}),
   } as SessionIssueProof;
 }
 
@@ -290,6 +299,8 @@ export async function proofForAppLogin(
   const [approver] = await executor.select({
     verifiedAt: sessionFamilies.secondFactorVerifiedAt,
     method: sessionFamilies.secondFactorMethod,
+    signInPasskeyId: sessionFamilies.signInPasskeyId,
+    stepUpPasskeyId: sessionFamilies.stepUpPasskeyId,
   }).from(sessionFamilies)
     .where(and(
       eq(sessionFamilies.id, approverFamilyId),
@@ -301,6 +312,9 @@ export async function proofForAppLogin(
     .limit(1)
     .for("share");
   if (!approver?.verifiedAt || !approver.method) return notRequired;
+  // A step-up with a passkey is the approver's latest verification when
+  // recorded (a step-up without one clears it); else its sign-in's.
+  const passkeyId = approver.method === "passkey" ? approver.stepUpPasskeyId ?? approver.signInPasskeyId : null;
   return {
     flow: "app_login",
     userId,
@@ -308,6 +322,7 @@ export async function proofForAppLogin(
     secondFactor: "verified",
     method: approver.method,
     verifiedAt: approver.verifiedAt,
+    ...(passkeyId ? { passkeyId } : {}),
   } as SessionIssueProof;
 }
 

@@ -41,6 +41,8 @@ type Props = {
   sendForwardNote: (note: string) => Promise<void>;
   /** Above the search: the server the destinations are from, where there is a choice. */
   scope?: ReactNode;
+  /** Under the search: the filter by kind of destination. */
+  filter?: ReactNode;
   /** The list leads with its own "Threads & tasks" and "Recent" titles: the bar above names no section. */
   hasConversationGroup?: boolean;
   onClose: () => void;
@@ -71,6 +73,7 @@ export default function ForwardComposerMobile({
   openMobileDetail,
   sendForwardNote,
   scope,
+  filter,
   hasConversationGroup = false,
   onClose,
 }: Props) {
@@ -295,6 +298,7 @@ export default function ForwardComposerMobile({
                 autoFocus={autoFocusSearch}
               />
             </InputGroup>
+            {filter ? <div className="mb-3 flex min-w-0 shrink-0">{filter}</div> : null}
             {mobileMultiSelect || !hasConversationGroup || query.trim() ? (
               <SectionEyebrow as="div" className="mb-1 flex h-6 shrink-0 items-center justify-between px-1">
                 <span>{mobileMultiSelect

@@ -55,7 +55,6 @@
       },
       "reasoningEffort": {
         "label": "Reasoning",
-        "hint": "Available values depend on the selected model.",
         "choices": {
           "off": {
             "label": "No reasoning",
@@ -92,8 +91,7 @@
         }
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     }
   },

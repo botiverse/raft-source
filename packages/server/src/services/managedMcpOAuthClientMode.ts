@@ -18,16 +18,23 @@ export async function managedMcpOAuthClientModeForApp(app: ModeApp): Promise<Man
 }
 
 /**
- * The client mode above plus the template's guidance for registering a client by hand, from one
- * catalog read. No guidance for an App added by URL, for a provider whose policy is in code (Google
- * has its own steps), or while the row cannot be read (sign-in is refused then anyway).
+ * The client mode above plus the template's guidance for registering a client by hand and its
+ * setup note, from one catalog read. No guidance for an App added by URL, for a provider whose
+ * policy is in code (Google has its own steps), or while the row cannot be read (sign-in is refused
+ * then anyway).
  */
-export async function managedMcpOAuthClientSettingsForApp(app: ModeApp): Promise<{ mode: ManagedMcpOAuthClientMode | null; setup: ManagedMcpOAuthClientSetup | null }> {
-  if (managedMcpOAuthClientPolicy(app.endpointUrl)) return { mode: "registered", setup: null };
+export async function managedMcpOAuthClientSettingsForApp(app: ModeApp): Promise<{
+  mode: ManagedMcpOAuthClientMode | null;
+  setup: ManagedMcpOAuthClientSetup | null;
+  setupNote: string | null;
+}> {
+  if (managedMcpOAuthClientPolicy(app.endpointUrl)) return { mode: "registered", setup: null, setupNote: null };
   const templateKey = app.templateKey ?? (mcpAppSourceKind(app) === "template" ? app.provider : null);
-  if (!templateKey) return { mode: "either", setup: null };
+  if (!templateKey) return { mode: "either", setup: null, setupNote: null };
   const template = await findMcpAppTemplateRow(templateKey);
-  return template === "unavailable" || !template ? { mode: null, setup: null } : { mode: template.oauthClientMode, setup: template.oauthClientSetup };
+  return template === "unavailable" || !template
+    ? { mode: null, setup: null, setupNote: null }
+    : { mode: template.oauthClientMode, setup: template.oauthClientSetup, setupNote: template.setupNote ?? null };
 }
 
 /** The mode a sign-in must follow: an unconfirmed one refuses new sign-ins; existing tokens keep refreshing. */

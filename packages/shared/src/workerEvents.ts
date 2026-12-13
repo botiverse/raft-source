@@ -13,6 +13,7 @@ import { WORKER_REPORT_KINDS } from "./agentText/workerCli";
 import { lazySchema } from "./lazySchema";
 import { WORKER_HOLDINGS_MAX } from "./workerHoldings";
 import { PROC_STOPPED_BY_PATTERN } from "./procJobs";
+import { quoted, systemText, type SystemText } from "./systemText";
 
 export const WORKER_EVENTS_PROTOCOL_VERSION = 1 as const;
 /** Events in one `agent:worker:events` frame, at most. */
@@ -56,6 +57,51 @@ export const DAEMON_CAPABILITY_WORKER_EVENTS = "agent:worker-events";
  * `machine:context` the daemon sends neither.
  */
 export const SERVER_CAPABILITY_WORKER_EVENTS_V1 = "machine:worker-events-v1";
+/**
+ * Worker observability, what the daemon saw a Worker do (docs/contracts/worker-events.md, "What the daemon saw"):
+ * the server accepts a snapshot row's `lastOutputAt`, `outputKind`, `cpuPct`, `rssBytes` and `steps`, the
+ * snapshot's top-level `computer`, and the `no_output` event. Without it in `machine:context` the daemon sends
+ * none of them (an older server's strict parse would drop the whole snapshot, or skip the event). One capability
+ * for all of it (Tenny, 506e2c62); no daemon side: every field is optional, so an older daemon simply sends none.
+ */
+export const SERVER_CAPABILITY_WORKER_OBSERVED_V1 = "machine:worker-observed-v1";
+/**
+ * #40 `raft worker start --name`: the server accepts a snapshot row's `label`
+ * and a `handed_out` event's `label` (the parent's name for the Worker, shown
+ * next to its id to the viewers who see `rule`; display only, never an
+ * identifier). Without it in `machine:context` the daemon sends neither (an
+ * older server's strict parse would drop the whole snapshot or event).
+ */
+export const SERVER_CAPABILITY_WORKER_LABEL_V1 = "machine:worker-label-v1";
+
+/**
+ * #40: a Worker's name of its parent's (`--name`): lower-case letters, digits,
+ * `.`, `_` and `-`, starting with a letter or a digit, at most 24. So it holds
+ * no space, quote, line break, `@`, `#` or `:` (it never reads as a
+ * conversation and fits a comma list), and needs no quoting in a row.
+ */
+export const WORKER_LABEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,23}$/;
+/** Names a Worker cannot have: `all` and `parent` (`--all`, `worker:parent`), and anything that reads as an id (`w3`). */
+export const WORKER_LABEL_RESERVED = /^(?:all|parent|w[0-9]+)$/;
+
+/** `--name` as given: folded to lower case, then the name, or why it is refused. */
+export function parseWorkerLabel(given: string): { ok: true; label: string } | { ok: false; reason: "charset" | "reserved" } {
+  const label = given.trim().toLowerCase();
+  if (!WORKER_LABEL_PATTERN.test(label)) return { ok: false, reason: "charset" };
+  if (WORKER_LABEL_RESERVED.test(label)) return { ok: false, reason: "reserved" };
+  return { ok: true, label };
+}
+
+/** A label as a reader keeps it: one the pattern takes, else none (an older or odd writer's value is dropped, never shown). */
+export function workerLabelOrNull(value: unknown): string | null {
+  return typeof value === "string" && WORKER_LABEL_PATTERN.test(value) && !WORKER_LABEL_RESERVED.test(value) ? value : null;
+}
+/**
+ * #40: a label on the wire (a snapshot row's, a `handed_out` event's): the same rule as the CLI and the daemon
+ * (`workerLabelOrNull`), so the server never stores a reserved name (`all`, `parent`, an id-lookalike `w9`) for a
+ * reader that does not filter (Tenny, b5e7e338).
+ */
+export const workerLabelSchema = lazySchema("workerLabelSchema", () => z.string().regex(WORKER_LABEL_PATTERN).refine((value) => workerLabelOrNull(value) !== null, { message: "a Worker's name: the pattern, and not all, parent or an id" }));
 /**
  * The server keeps a Worker's end report (`ended.report`), reads
  * `end_report_taken`, and hands untaken reports to the parent's next start on
@@ -101,6 +147,11 @@ export const WORKER_EVENT_KINDS = [
    */
   "delegated",
   "undelegated",
+  /**
+   * The daemon told the parent that a running turn made no output for its threshold (the no-output notice).
+   * Only to a server with SERVER_CAPABILITY_WORKER_OBSERVED_V1.
+   */
+  "no_output",
 ] as const;
 export type WorkerEventKind = (typeof WORKER_EVENT_KINDS)[number];
 
@@ -221,6 +272,8 @@ export const workerEventDataSchemas = {
     model: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/).optional(),
     /** Not in privacy mode. */
     rule: oneLineTextSchema.optional(),
+    /** #40 `--name`: display only, never an identifier; not in privacy mode; only to a server with SERVER_CAPABILITY_WORKER_LABEL_V1. */
+    label: workerLabelSchema.optional(),
     /** #22: what the start handed it (none or more); only to a server with SERVER_CAPABILITY_WORKER_HOLDINGS_V1. */
     conversations: z.array(workerHoldingSchema).max(WORKER_HOLDINGS_MAX).optional(),
   }).superRefine(holdingsShapeRefinement)),
@@ -295,6 +348,19 @@ export const workerEventDataSchemas = {
   delegated: lazySchema("workerEventDelegatedSchema", () => workerHoldingSchema),
   /** #22: the holding it gave back (the rest stay). */
   undelegated: lazySchema("workerEventUndelegatedSchema", () => workerHoldingSchema),
+  /**
+   * The no-output notice went to the parent. No target, path or Worker text: as `quiet`, what it was doing is
+   * `model` / `tool` and the open call's name only (not in privacy mode).
+   */
+  no_output: lazySchema("workerEventNoOutputSchema", () => z.strictObject({
+    /** Since when it made no output: its last output, else its turn's start (or the daemon's restart, if later). */
+    sinceAt: isoInstantSchema,
+    /** Its runtime's last event of any kind; absent when none was seen. */
+    lastActionAt: isoInstantSchema.optional(),
+    doing: z.enum(["model", "tool"]).optional(),
+    /** Not in privacy mode. */
+    tool: toolSchema.optional(),
+  })),
 } as const;
 
 export type WorkerEventData<K extends WorkerEventKind> = z.infer<(typeof workerEventDataSchemas)[K]>;
@@ -334,6 +400,7 @@ export const workerEventSchema = lazySchema("workerEventSchema", () => z.discrim
   eventSchemaOf("end_report"),
   eventSchemaOf("delegated"),
   eventSchemaOf("undelegated"),
+  eventSchemaOf("no_output"),
 ]));
 export type WorkerEvent = z.infer<typeof workerEventSchema>;
 
@@ -376,7 +443,7 @@ export function safeParseWorkerEventsAck(value: unknown) {
 export function workerEventForPrivacy(event: WorkerEvent): WorkerEvent {
   switch (event.kind) {
     case "handed_out": {
-      const { rule: _rule, ...data } = event.data;
+      const { rule: _rule, label: _label, ...data } = event.data;
       return { ...event, data };
     }
     case "reported": {
@@ -384,7 +451,8 @@ export function workerEventForPrivacy(event: WorkerEvent): WorkerEvent {
       return { ...event, data };
     }
     case "quiet":
-    case "active": {
+    case "active":
+    case "no_output": {
       const { tool: _tool, ...data } = event.data;
       return { ...event, data } as WorkerEvent;
     }
@@ -545,20 +613,23 @@ export function workerEndedRecordReason(reason: WorkerEventEndReason, stoppedBy:
 
 /**
  * The note as the record carries it: at most 500 characters, cut at a word
- * boundary, then the cut line naming where the whole note went.
+ * boundary, then the cut line naming where the whole note went. The note is
+ * the Worker's text, a quoted value of the record (systemText.ts); the cut
+ * line is Raft's.
  */
-export function workerEndedRecordNote(note: string, parentHandle: string): string {
+export function workerEndedRecordNote(note: string, parentHandle: string): SystemText {
   const parent = parentHandle.startsWith("@") ? parentHandle : `@${parentHandle}`;
   // Characters as people count them: code points (an emoji is one), never half of a pair.
   const chars = Array.from(storableText(note).trim());
-  if (chars.length <= WORKER_ENDED_RECORD_NOTE_MAX_CHARS) return chars.join("");
+  if (chars.length <= WORKER_ENDED_RECORD_NOTE_MAX_CHARS) return systemText`${quoted("note", chars.join(""))}`;
   const head = chars.slice(0, WORKER_ENDED_RECORD_NOTE_MAX_CHARS).join("");
   // At a word: whole when the next character is a space, else without the word the cut went through
   // (unless that would leave less than half).
   const nextIsSpace = /\s/u.test(chars[WORKER_ENDED_RECORD_NOTE_MAX_CHARS]!);
   const atWord = nextIsSpace ? head : head.replace(/\s+\S*$/u, "");
   const kept = Array.from(atWord).length >= WORKER_ENDED_RECORD_NOTE_MAX_CHARS / 2 ? atWord : head;
-  return `${kept.trimEnd()}… (cut at ${WORKER_ENDED_RECORD_NOTE_MAX_CHARS} characters; the full note went to ${parent})`;
+  // \u2026, not the character: a tagged template holds only Latin-1 in its source (taggedTemplateLatin1.structure.test.ts).
+  return systemText`${quoted("note", kept.trimEnd())}\u2026 (cut at ${WORKER_ENDED_RECORD_NOTE_MAX_CHARS} characters; the full note went to ${parent})`;
 }
 
 /**
@@ -582,17 +653,18 @@ export function formatWorkerEndedRecord(input: {
   note: string | null;
   handedBack: number;
   formatDuration(ms: number): string;
-}): string {
+}): SystemText {
   const parent = input.parentHandle.startsWith("@") ? input.parentHandle : `@${input.parentHandle}`;
   const duration = input.formatDuration(input.durationMs);
-  const note = input.note ? workerEndedRecordNote(input.note, parent) : "";
+  const written = input.note ? workerEndedRecordNote(input.note, parent) : null;
+  const note = written && written.content ? written : "no note";
   const head = input.reason === "done"
-    ? `Worker ${input.worker} of ${parent} finished (ran ${duration}): ${note || "no note"}`
+    ? systemText`Worker ${input.worker} of ${parent} finished (ran ${duration}): ${note}`
     : input.reason === "waiting_on"
-      ? `Worker ${input.worker} of ${parent} paused, waiting on ${input.waitingOn ? `@${input.waitingOn}` : "someone else"} (ran ${duration}): ${note || "no note"}`
-      : `Worker ${input.worker} of ${parent} stopped (${workerEndedRecordReason(input.reason, input.stoppedBy, parent)}) after ${duration}: ${note || "no note"}`;
+      ? systemText`Worker ${input.worker} of ${parent} paused, waiting on ${input.waitingOn ? `@${input.waitingOn}` : "someone else"} (ran ${duration}): ${note}`
+      : systemText`Worker ${input.worker} of ${parent} stopped (${workerEndedRecordReason(input.reason, input.stoppedBy, parent)}) after ${duration}: ${note}`;
   const handedBack = input.handedBack > 0 ? ` · ${input.handedBack} ${input.handedBack === 1 ? "message" : "messages"} handed back to ${parent}` : "";
-  return `${head}${handedBack}`;
+  return systemText`${head}${handedBack}`;
 }
 
 /**

@@ -1,6 +1,7 @@
 export { verifyBundledPiBedrock, verifyBundledPiOAuth } from "./bundledPiOAuth";
 export { verifyBundledKimiSdk } from "./drivers/index";
 export { verifyBundledOarHost } from "./oarLoader";
+import { forgetVoiceSessions, sweepIdleVoiceSessions, VOICE_SESSION_START_SWEEP_DELAY_MS, VOICE_SESSION_SWEEP_INTERVAL_MS } from "./agentVoiceSession";
 import { isComputerUpgradeTargetVersion } from "./computerUpgradeTarget";
 import { ComputerUpgradePrefetchWaiter } from "./computerUpgradePrefetch";
 import { collectFeedbackDiagnosticsBundle, type ComputerReportIssueDiagnosticsExporter } from "./feedbackDiagnosticsBundle";
@@ -19,7 +20,7 @@ import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { accessSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Readable } from "node:stream";
 import type { AccountUsageSnapshot } from "@botiverse/oar";
@@ -60,6 +61,7 @@ import {
   isComputerMigratedFrom,
   type LegacyCredentialExposureReport,
   type ComputerLifecycleExecutionAck,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME,
   type AgentMigrationTransportLeaseMessage,
   type AgentMigrationTransportReady,
   type MachineToServerMessage,
@@ -78,19 +80,24 @@ import {
   DAEMON_CAPABILITY_INTERRUPT_SUBAGENT,
   DAEMON_CAPABILITY_INTERRUPT_TURN,
   DAEMON_CAPABILITY_AGENT_SIDE_ASK,
+  DAEMON_CAPABILITY_AGENT_VOICE_WORKER,
+  DAEMON_CAPABILITY_CODEX_REALTIME_VOICE,
   DAEMON_CAPABILITY_RUNTIME_AUTH,
   DAEMON_CAPABILITY_RUNTIME_AUTH_V2,
   DAEMON_CAPABILITY_RUNTIME_AUTH_QWEN_PROVIDER,
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY,
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT,
   DAEMON_CAPABILITY_RUNTIME_UPGRADE,
+  DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK,
   DAEMON_CAPABILITY_RUNTIME_INSTALL,
   DAEMON_CAPABILITY_RUNTIME_PREFLIGHT,
   DAEMON_CAPABILITY_RUNTIME_AUTH_PI,
   DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
   DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
+  DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
   DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET_CLAUDE_KINDS,
   DAEMON_CAPABILITY_STARTUP_READINESS,
   SERVER_CAPABILITY_RUNTIME_ACCOUNT_USAGE_LIMIT_RESETS_V1,
@@ -136,11 +143,13 @@ import {
   DAEMON_CAPABILITY_AGENT_FOCUS_V1,
   DAEMON_CAPABILITY_CODEX_SERVICE_TIER_V1,
   DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+  DAEMON_CAPABILITY_BOTTEGA_CONTEXT_V1,
   DAEMON_CAPABILITY_RUNTIME_PI_SDK,
   DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1,
   DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
   DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
   DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
+  DAEMON_CAPABILITY_FAILED_TURN_NOTICE,
   DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1,
   DAEMON_CAPABILITY_TURN_END_COMPACTION_V2,
   DAEMON_CAPABILITY_WAKE_RECYCLE_WARM_V2,
@@ -148,6 +157,7 @@ import {
   DAEMON_CAPABILITY_PROC_STOP,
   DAEMON_CAPABILITY_COMPUTER_CHECKS,
   isValidProcName,
+  type ProcExitReason,
   type ProcJobStopOutcome,
   PROC_JOBS_SNAPSHOT_PROTOCOL_VERSION,
   DAEMON_CAPABILITY_WORKER_STOP,
@@ -159,6 +169,9 @@ import {
   SERVER_CAPABILITY_WORKER_END_REPORT,
   DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS,
   SERVER_CAPABILITY_WORKER_EVENTS_V1,
+  serverReadsWorkerObserved,
+  SERVER_CAPABILITY_WORKER_LABEL_V1,
+  SERVER_CAPABILITY_AGENT_SCREEN_V2,
   safeParseWorkerEventsAck,
   WORKERS_SNAPSHOT_CHANGE_DELAY_MS,
   WORKERS_SNAPSHOT_IDLE_INTERVAL_MS,
@@ -172,6 +185,7 @@ import {
   SERVER_CAPABILITY_STICKY_FAILURE_REASONS_V1,
   SERVER_CAPABILITY_RUNTIME_CREDENTIALS_CHANGED_V1,
   SERVER_CAPABILITY_RUNTIME_UPGRADE_V1,
+  SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1,
   SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1,
   SERVER_CAPABILITY_RUNTIME_AUTH_LAST_ACCOUNT_V1,
   SERVER_CAPABILITY_RUNTIME_INSTALL_V1,
@@ -185,10 +199,15 @@ import {
   type RuntimeDetectionReport,
   SERVER_CAPABILITY_START_SPAWN_ERROR_V1,
   SERVER_CAPABILITY_SERVER_FEATURES_V1,
+  SERVER_CAPABILITY_SCOPE_ATTESTATION_WS_V1,
   SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1,
   SERVER_CAPABILITY_MIGRATION_IGNORED_PARTIAL_V1,
   SERVER_CAPABILITY_MIGRATION_SKIPPED_UNREADABLE_V1,
   SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1,
+  SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1,
+  SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1,
+  SERVER_CAPABILITY_MIGRATION_PRECOPY_V1,
+  type AgentMigrationTransferSummary,
   SERVER_CAPABILITY_MIGRATION_USER_IGNORE_RECEIPT_V1,
   SERVER_CAPABILITY_MIGRATION_SOURCE_DRAIN_PROGRESS_V1,
   type AgentMigrationSourceDrainWaitingFor,
@@ -196,6 +215,8 @@ import {
   type AgentMigrationUserIgnoreAdditionsReceipt,
   type AgentStartNotSpawnedReason,
   type AgentMessage,
+  agentMigrationTargetDiskFullWireMessage,
+  agentMigrationTargetDiskShortfall,
 } from "@botiverse/raft-shared";
 import {
   RUNTIME_OUTCOME_OUTBOX_DIR_NAME,
@@ -234,6 +255,7 @@ import {
 } from "./runnerCredentialRenewal";
 import { revokeRunnerCredentialById } from "./runnerCredentialRevoke";
 import { daemonRunsProcJobs, ProcJobManager, procStopReasonForAgentStop, readProcMemoryMaxBytes, type ProcStopReason } from "./procJobs";
+import type { CodexAccessSide } from "./procRuntimeAccess";
 import { AgentProcessManager, classifySpawnFailure, StaleDispatchError, type RuntimeProcessGate } from "./agentProcessManager";
 import { AgentEnvVarsNotAllowedError, OarOnlyStartError } from "./spawnFailureErrors";
 import type { AgentConfigRevisions } from "./agentConfigRevisions";
@@ -255,11 +277,12 @@ import type { AgentDeliveryContext, AgentLifecycleHost } from "./agentHost/agent
 import { isOarRuntimeSupportedOnPlatform, oarHostSwitchStartupRefusal, OarAgentHost, type OpenOarSession } from "./agentHost/oarAgentHost";
 import { formatAgentMessageVisibleTarget } from "./agentVisibleDeliveryLedger";
 import { WorkerHost } from "./worker/workerHost";
+import { VoiceWorkers } from "./worker/voiceWorkers";
 import { workerProxyScopeProvider } from "./worker/workerProxyScopeProvider";
 import { WorkerItemWake } from "./worker/workerItemWake";
 import { WorkerFocus } from "./worker/workerFocus";
 import { WorkerHandBackRelay } from "./worker/workerHandBackRelay";
-import { getDriver, resolveKimiHome, runtimeIdsShippedWithComputer, tryGetDriver } from "./drivers/index";
+import { CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS, getDriver, resolveKimiHome, runtimeIdsShippedWithComputer, tryGetDriver } from "./drivers/index";
 import type { RuntimeDriver, RuntimeProbeResult, RuntimeProbeUnavailableReason } from "./drivers/types";
 import { readCommandVersion, resolveCommandOnPath } from "./drivers/probe";
 import {
@@ -270,7 +293,7 @@ import {
 } from "./connection";
 import { createAgentAppInboxStore, type AgentAppInboxStore } from "./agentAppInbox";
 import { isServerContextMessage } from "./agentRuntimeInput";
-import { normalizeAgentStartOpenTasks } from "./startOpenTasks";
+import { normalizeAgentStartActiveWorkbench, normalizeAgentStartOpenTasks } from "./startOpenTasks";
 import {
   createScopedAppStorageFactory,
   type ScopedAppStorageFactory,
@@ -308,6 +331,8 @@ import { flushWithinBound, isStartFailureFrame, StartFailureFlushScheduler, stop
 import { acceptServerTraceUploadUrl, resolveMachineTraceUploadUrl, resolveTraceUploadUrl, type ServerTraceUploadUrlRejection } from "./traceUploadUrl";
 import { ProbeGate } from "./probeGate";
 import { ServerFeaturesRefresh, type ServerFeaturesRefreshOptions } from "./serverFeaturesRefresh";
+import { ScopeAttestationSocket } from "./scopeAttestationSocket";
+import { releaseScopeAttestationSocket, setScopeAttestationSocket } from "./directUploadCapability";
 import { oarRuntimeHostCapabilities, runtimeCapabilityReport, type OarHostFacts } from "./runtimeCapabilityReport";
 import { cursorSdkAdvertised, cursorSdkAvailable, loadOarOpencodeProviderAuth, loadOarPiProviderAuth, loadOarQwenProviderAuth, loadOarRuntime, piRpcAvailable } from "./oarLoader";
 import { OPENCODE_LOGIN_TIMEOUT_MS, OPENCODE_SIGN_IN_IDLE_MS, OPENCODE_SIGN_IN_TIMEOUT_MS, OpencodeSignIn } from "./runtimeAuth/opencodeProviderSignIn";
@@ -324,13 +349,28 @@ import { loadKimiSdkAuth, readKimiCodeSignInStatus } from "./runtimeAuth/kimiSdk
 import { readKimiSdkUsage } from "./runtimeAccountUsage/kimiSdkUsage";
 import { RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME, RuntimeModelSourceCache, type RuntimeModelCacheRead } from "./runtimeModels/modelSourceCache";
 import { OarSkillCatalog } from "./runtimeSkills/oarSkills";
-import { RAFT_HOME_ENV, SLOCK_HOME_ENV, listLegacyRaftStatePaths, resolveRaftHome, resolveRaftHomePath } from "./raftHome";
+import { RAFT_HOME_ENV, SLOCK_HOME_ENV, configureOarFallbackTempDirEnv, listLegacyRaftStatePaths, resolveRaftHome, resolveRaftHomePath } from "./raftHome";
 import { buildRuntimeErrorDiagnosticEnvelope } from "./runtimeErrorDiagnostics";
-import { regenerateExistingOpencliWrappers, removeStaleAgentTokenFiles } from "./drivers/cliTransport";
+import { agentLaunchEnvLayer, forgetAgentLaunchEnvLayer, onAgentLaunchEnvLayerNoted } from "./agentLaunchEnvLayer";
+import { buildCliStableEntryDir, RAFT_CURRENT_RUNTIME_ENV, regenerateExistingOpencliWrappers, removeStaleAgentTokenFiles } from "./drivers/cliTransport";
 import { migrateAllLegacyBridgeArtifacts } from "./legacyBridgeArtifacts";
 import { isLegacyMachineKey, legacyCredentialExposureForReady, recordLegacyCredentialExposure } from "./legacyCredentialExposure";
 import { daemonFetch } from "./daemonFetch";
-import { COMPUTER_UPGRADE_ALREADY_RUNNING_CODE, computerUpgradeAlreadyRunningOfError, computerUpgradeInstallerReportOfError, parseComputerUpgradeInstallerReport } from "@botiverse/raft-shared";
+import {
+  AGENT_INBOX_REVALIDATE_MAX_ITEMS,
+  COMPUTER_UPGRADE_ALREADY_RUNNING_CODE,
+  UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+  applyInboxMessageMutation,
+  collectHeldInboxMessageRefs,
+  computerUpgradeAlreadyRunningOfError,
+  computerUpgradeInstallerReportOfError,
+  isNonConversationSystemNotice,
+  normalizeAgentInboxPurgeFilter,
+  parseComputerUpgradeInstallerReport,
+  type AgentInboxMessageUpdate,
+  type AgentInboxRevalidateItem,
+  type AgentInboxRevalidateResponse,
+} from "@botiverse/raft-shared";
 import { assertLegacyDaemonKeyNotAdoptedByComputer } from "./computerMigrationGuard";
 import { PROCESS_MEMORY_TRACE_ATTRS, serviceMemoryAttrs, startProcessMemoryReporter } from "./processMemory";
 import { readMachineMemoryStatus } from "./machineMemory";
@@ -349,9 +389,44 @@ import {
   scheduleRaftDiskJanitor,
   type RaftDiskFootprint,
 } from "./raftDiskJanitor";
+import { fsErrorCode } from "./removeTree";
 import type { AgentMigrationExportProgress } from "./agentMigrationExport";
 import { AgentMigrationObjectStoreEntryCountLimitError } from "./agentMigrationObjectStoreBundle";
+import { AGENT_MIGRATION_CHANGE_LISTING_FILE, removeAgentMigrationChangeListing } from "./agentMigrationPhase0Measure";
+import {
+  beginAgentMigrationPrecopy,
+  removeAgentMigrationPrecopyManifest,
+  removeAgentMigrationPrecopySourceMarker,
+  runAgentMigrationPrecopyPass1,
+  type AgentMigrationPrecopyBeginAnswer,
+  type AgentMigrationPrecopyEndAnswer,
+  type AgentMigrationPrecopyManifestWriter,
+  type AgentMigrationPrecopyResult,
+  type AgentMigrationPrecopySourceDeps,
+} from "./agentMigrationPrecopySource";
+import {
+  removeAgentMigrationPrecopyStaging,
+  agentMigrationPrecopyStagingPath,
+  voidAgentMigrationPrecopyStaging,
+  removeOtherGenerationPrecopyStaging,
+  stageAgentMigrationPrecopy,
+  type AgentMigrationPrecopyTargetControlRead,
+  type AgentMigrationPrecopyTargetDeps,
+} from "./agentMigrationPrecopyTarget";
+import {
+  AGENT_MIGRATION_PRECOPY_FINAL_FILE,
+  AgentMigrationPrecopyDeltaPlanner,
+  readAgentMigrationPrecopyFinalPaths,
+  type AgentMigrationPrecopyDeltaCounts,
+} from "./agentMigrationPrecopyDelta";
+import {
+  AgentMigrationPrecopyStagingMissingError,
+  mergeAgentMigrationPrecopyStaging,
+  readAgentMigrationPrecopyStagingFor,
+  type AgentMigrationPrecopyRetransmitBundle,
+} from "./agentMigrationPrecopyMerge";
 import { AgentMigrationUserIgnoreWriteError, writeAgentMigrationUserIgnoreAdditions } from "./agentMigrationUserIgnore";
+import { assertAgentMigrationObjectUrl } from "./agentMigrationObjectUrl";
 import {
   AgentMigrationChunkDigestMismatchError,
   classifyAgentMigrationTargetResidue,
@@ -360,14 +435,35 @@ import {
   migrationStatePathSegment,
   missingAgentMigrationChunks,
   stageAndCommitAgentMigrationResumableBundle,
+  commitAgentMigrationStagedWorkspace,
+  streamAgentMigrationPathListBundle,
+  type StageAgentMigrationResumableBundleResult,
   streamAgentMigrationResumableBundle,
   assertAgentMigrationWorkspaceMayFit,
+  agentMigrationGenerationRootPath,
   validateAgentMigrationControlManifest,
+  type AgentMigrationPhase0MeasureStart,
+  type AgentMigrationPhase0Measures,
   verifyAndStoreAgentMigrationChunk,
   type AgentMigrationControlChunk,
   type AgentMigrationControlManifest,
   type AgentMigrationPlacementStep,
 } from "./agentMigrationResumableBundle";
+import {
+  AgentMigrationBundleKeyWrapError,
+  createAgentMigrationBundleSealer,
+  openAgentMigrationBundleEncryption,
+  type AgentMigrationBundleOpener,
+  type AgentMigrationBundleSealer,
+  type AgentMigrationTargetKeyPair,
+} from "@botiverse/raft-shared/src/agentMigrationBundleReader";
+import {
+  AgentMigrationTargetKeyLostError,
+  agentMigrationTransportKeyPath,
+  loadOrCreateAgentMigrationTargetKey,
+  removeAgentMigrationTargetKey,
+  removeOtherGenerationTargetKeys,
+} from "./agentMigrationTransportKey";
 
 export * from "./legacySupervisor";
 import { hostOsVariant } from "./osVariant";
@@ -381,7 +477,7 @@ import { RUNTIME_READINESS_FILE, RuntimeReadinessStore } from "./runtimeReadines
 import { credentialTrialsFor, credentialTrialVerdictOfHealth, type CredentialTrialProbe } from "./credentialTrials";
 import { runSecurityCommand } from "./credentialSource";
 import { ambientProcessEnv } from "./processEnvPatch";
-import { DAEMON_MIGRATION_TRANSPORT_CAPABILITIES } from "./migrationTransportCapabilities";
+import { DAEMON_MIGRATION_TRANSPORT_CAPABILITIES, DAEMON_REQUIRES_MIGRATION_BUNDLE_ENCRYPTION } from "./migrationTransportCapabilities";
 import { isAccountUsageQuotaLookupEligible, isKimiManagedQuotaPool, ownProviderLimitCredentialKey, providerLimitPoolForConfig, sharedProviderLimitCredentialKey, type ProviderLimitCredentialKey, type ProviderLimitLedger } from "./providerLimitLedger";
 import { providerLimitBackoffDelayMs } from "./runtimeErrorDeliveryPolicy";
 import { wireAccountQuotaStatus, type AccountUsageQuotaStatus } from "./runtimeAccountUsage/oarAdapter";
@@ -605,11 +701,10 @@ const DEVICE_SESSION_RETIRE_LATE_FLUSHES_MS = [60_000, 11 * 60_000] as const;
 
 export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   // #proj-runtime:#125: Antigravity (`agy acp`) synthetic `⚠` CLI notice on a
-  // zero-usage `end_turn`. Privacy boundary: `warning_text` (<= 256 chars,
-  // redacted via redactDiagnosticText) is populated ONLY when runtime is
-  // `antigravity`, zero model usage (no positive usage on `session/prompt` and
-  // no trailing `usage_update`), zero thought/toApp frames, bounded length, and
-  // text starts with `⚠`. Never carries normal conversation content.
+  // zero-usage `end_turn`. Privacy boundary (Warden + Tenny, `a37fc4c5` /
+  // `1580c38d`): trace carries ONLY `warning_fingerprint` (16-char SHA-256 hex
+  // of the normalized notice) and structural metadata — NEVER raw warning text
+  // or any text prefix. Raw text + fingerprint go only to the local daemon log.
   "daemon.agent.antigravity.synthetic_warning_turn": {
     spanAttrs: [
       "agentId",
@@ -621,7 +716,29 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "classification",
       "text_length",
       "turn_duration_ms",
-      "warning_text",
+      "warning_fingerprint",
+      "status",
+    ],
+  },
+  // #proj-runtime:#148: Claude Code zero-usage empty `subtype: "success"` turn
+  // (`num_turns >= 1`, explicit all-zero usage, zero real model output). Same
+  // privacy boundary: structural metadata only — raw `result` text never enters
+  // trace attributes.
+  "daemon.agent.claude.zero_usage_empty_turn": {
+    spanAttrs: [
+      "agentId",
+      "worker",
+      "launchId",
+      "runtime",
+      "model",
+      "cli_version",
+      "host",
+      "num_turns",
+      "stop_reason",
+      "duration_ms",
+      "duration_api_ms",
+      "result_text_present",
+      "result_char_count",
       "status",
     ],
   },
@@ -653,7 +770,9 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
     ],
   },
   // A move's stop on its source: how many of the agent's Workers ended
-  // `parent_moved`, whether the 20 s bound cut the wait, and how long it took.
+  // `parent_moved`, whether the 20 s bound cut the wait, how long it took, and
+  // how many handed-back messages, unread Worker items and notes were packed
+  // into the workspace to move with it.
   "daemon.migration_transport.source_workers_ended": {
     spanAttrs: [
       "migration_ref",
@@ -663,6 +782,9 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "count",
       "timed_out",
       "waited_ms",
+      "hand_back_packed_count",
+      "items_packed_count",
+      "notes_packed_count",
     ],
   },
   // The early workspace size check on a migration source: outcome, walk time
@@ -685,13 +807,16 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   // closed sets only, never the account). These four were emitted since #11069
   // but missing here, so the filter dropped them (#oar-raft:eea998ea).
   "daemon.runtime_auth.status.reported": {
-    spanAttrs: ["trigger", ...(["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh"] as const).flatMap((runtime) => [
+    spanAttrs: ["trigger", ...(["claude", "codex", "kimi", "qoder", "qwen", "antigravity", "pi", "grok", "opencode", "dsh", "bottega", "muse", "devin"] as const).flatMap((runtime) => [
       runtime,
       `${runtime}_method`,
       `${runtime}_plan`,
       `${runtime}_sign_in_kind`,
       `${runtime}_billing_kind`,
     ])],
+  },
+  "daemon.runtime_auth.status.partial": {
+    spanAttrs: ["trigger", "settled_count", "pending_count", "elapsed_ms"],
   },
   "daemon.runtime_auth.message_dropped": { spanAttrs: ["type"] },
   // provider_id: Pi's provider (pi's /login id, a short checked pattern), never anything signed in.
@@ -703,9 +828,10 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
   "daemon.runtime_auth.login.result": { spanAttrs: ["runtime", "provider_id", "outcome", "reason", "error_kind", "code_prompts", "duration_ms"] },
   "daemon.runtime_auth.logout.result": { spanAttrs: ["runtime", "provider_id", "outcome", "reason", "error_kind", "duration_ms"] },
   "daemon.runtime_auth.rescan_models.failed": { spanAttrs: ["runtime"] },
-  // Upgrade on the web (runtimeUpgrade.ts): the outcome's kind, versions and
-  // the updater output's length only. Never the output, a path or a detail.
-  "daemon.runtime.upgrade": { spanAttrs: ["runtime", "outcome", "from_version", "to_version", "version", "exit_code", "reason", "code", "duration_ms", "output_length"] },
+  // Upgrade on the web (runtimeUpgrade.ts): the outcome's kind, versions,
+  // post-failure check (`ok`/`fallback`/`broken`), platform target, and the
+  // updater output's length only. Never the output, a path or a detail.
+  "daemon.runtime.upgrade": { spanAttrs: ["runtime", "target", "outcome", "from_version", "to_version", "version", "exit_code", "reason", "code", "post_check", "broken_downgraded", "duration_ms", "output_length"] },
   "daemon.runtime.upgrade.message_dropped": { spanAttrs: ["type"] },
   // Install on the web (runtimeInstall.ts): the Computer's target (platform-arch),
   // the plan's kind, reason and step count; the outcome's kind, version and the
@@ -1134,6 +1260,8 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "agentId",
       "route_family",
       "route_path_version",
+      // Closed set (inboxRouteForPath): which inbox call, on agent-api/inbox only (#proj-deploy:#41).
+      "inbox_route",
       "method",
       "trace_context_state",
       "proxy_launch_id_present",
@@ -1442,6 +1570,9 @@ export const DAEMON_CORE_TRACE_ATTR_CONTRACTS = {
       "duration_ms",
       "chunks_removed",
       "chunks_freed_bytes",
+      // aead-v1 | none (#wg-agent-migration:#35). Never key material, not even public keys.
+      "bundle_encryption",
+      "peer_accepts_bundle_encryption",
     ],
   },
   "daemon.migration_transport.lease": {
@@ -1848,6 +1979,16 @@ const RESUMABLE_MIGRATION_SPECIFIC_ERROR_CODES = new Set([
   "MIGRATION_TRANSFER_SUMMARY_CONFLICT",
   // MEMORY.md, notes/ or the workspace could not be read; the message names the path.
   "MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE",
+  // The target's free disk cannot fit the workspace plus the headroom (checkMigrationWorkspaceMayFit).
+  "MIGRATION_TARGET_DISK_FULL",
+  // Bundle encryption (#wg-agent-migration:#35). Codes only: never key bytes.
+  "MIGRATION_TARGET_KEY_WAIT_TIMEOUT",
+  "MIGRATION_TARGET_KEY_CONFLICT",
+  "MIGRATION_TARGET_KEY_LOST",
+  "MIGRATION_BUNDLE_KEY_WRAP_FAILED",
+  "MIGRATION_BUNDLE_DECRYPT_FAILED",
+  "MIGRATION_BUNDLE_TRUNCATED",
+  "MIGRATION_BUNDLE_ENCRYPTION_REQUIRED",
 ]);
 
 function normalizeResumableMigrationSpecificErrorCode(value: string): string | null {
@@ -1861,6 +2002,10 @@ type MigrationTraceStage =
   | "source_drain"
   | "source_workers_ended"
   | "size_check"
+  | "phase0_measure"
+  | "precopy"
+  | "target_key_wait"
+  | "target_key_register"
   | "source_quiesce"
   | "control_register"
   | "control_wait"
@@ -1954,6 +2099,14 @@ async function migrationStepResponseError(
  * walk starts after it whatever is left.
  */
 export const MIGRATION_SOURCE_WORKERS_END_MAX_MS = 20_000;
+
+/**
+ * #wg-agent-migration:#44: after a source run uploaded, how long the moved
+ * agent's kept hold release and its deliveries wait for the cutover (the
+ * target places the bundle, the Server moves the agent) before they are let
+ * go here anyway (migrationSourceMoving).
+ */
+export const MIGRATION_SOURCE_CUTOVER_WAIT_MS = 15 * 60_000;
 
 /** Size failures thrown by the early check (assertAgentMigrationWorkspaceMayFit), before the source agent stopped. */
 const earlySizeCheckFailures = new WeakSet<object>();
@@ -2170,7 +2323,7 @@ export interface DaemonCoreOptions {
   runtimeDetectionRound?: (options: RuntimeDetectionRoundOptions) => RuntimeDetectionRoundHandle;
   /** task #1268: whole-round deadline passed to the child runner (default: runner's own). */
   runtimeDetectionDeadlineMs?: number;
-  connectionOptions?: Partial<Pick<ConnectionOptions, "inboundWatchdogMs" | "minReconnectDelayMs" | "wsFactory" | "proxyEnv" | "clock">>;
+  connectionOptions?: Partial<Pick<ConnectionOptions, "inboundWatchdogMs" | "minReconnectDelayMs" | "reconnectDelayFor" | "wsFactory" | "proxyEnv" | "clock">>;
   connectionFactory?: (options: ConnectionOptions) => DaemonConnection;
   /**
    * Tests: builds the legacy host. Pass the shared services in `options` on
@@ -2213,6 +2366,14 @@ export interface DaemonCoreOptions {
   runtimeAbsentRedetectDelayMs?: number;
   /** Test seam for RUNTIME_VERSION_RECHECK_INTERVAL_MS. */
   runtimeVersionRecheckIntervalMs?: number;
+  /** #proj-runtime:#144 PR 2: test seam for agent-credential reconnect inbox revalidation (defaults to `fetchAgentApiAsAgent`). */
+  revalidateHeldInboxMessages?: (
+    agentId: string,
+    items: readonly AgentInboxRevalidateItem[],
+    signal: AbortSignal,
+  ) => Promise<AgentInboxRevalidateResponse | null>;
+  /** #proj-runtime:#144 PR 2: timeout per reconnect inbox revalidation request (defaults to 10_000 ms). */
+  reconnectRevalidateTimeoutMs?: number;
   /**
    * Reconciler step 13: the Computer service's drain files for this runner
    * (computerUpgradeDrain.ts). Set only by a Computer runner; with it the
@@ -2237,6 +2398,12 @@ export interface DaemonCoreOptions {
   exportComputerReportIssueDiagnostics?: ComputerReportIssueDiagnosticsExporter;
   /** The Computer service's memory sample, carried on this process's memory event. */
   serviceMemorySamplePath?: string | null;
+  /**
+   * Tests only: overrides DAEMON_REQUIRES_MIGRATION_BUNDLE_ENCRYPTION, the
+   * phase-2 switch that refuses every plaintext migration lease and manifest.
+   * It ships with the daemon build, never with a Server flag.
+   */
+  requireMigrationBundleEncryption?: boolean;
   tracer?: Tracer;
   /**
    * This daemon's own RAFT_PRIVACY_MODE, read once at startup by the entry
@@ -2525,7 +2692,9 @@ export interface MigrationTargetImportView {
 /** A `system.proc` Inbox notice waiting for, or sent through, the agents' Inboxes (apps/proc/definition.ts). */
 type ProcNotice =
   | { kind: "memory_limit"; agentId: string; name: string; memoryMaxBytes: number }
-  | { kind: "owner_stop"; agentId: string; name: string; stoppedBy: string | null };
+  | { kind: "owner_stop"; agentId: string; name: string; stoppedBy: string | null }
+  | { kind: "restart_gave_up"; agentId: string; name: string; restart: string; restartCount: number; exitCode: number | null; exitSignal: string | null; exitReason: ProcExitReason | null; memoryMaxBytes: number | null }
+  | { kind: "restart_waiting"; agentId: string; name: string; exitCode: number | null; exitSignal: string | null; exitReason: ProcExitReason | null; memoryMaxBytes: number | null };
 
 type AgentMigrationCancelMessage = Extract<ServerToMachineMessage, { type: "machine:migration:cancel" }>;
 
@@ -2809,8 +2978,8 @@ export function detectRuntimes(tracer: Tracer = noopTracer, hooks: RuntimeDetect
 
 /**
  * The detection round as the `__detect-runtimes` child runs it: a driver's
- * asynchronous probe where it has one (`probeAsync`: OpenCode, from OAR's
- * installation), else its synchronous probe, one runtime after another.
+ * asynchronous probe where it has one (`probeAsync`: Claude, OpenCode and
+ * Bottega, from OAR's installation), else its synchronous probe, one runtime after another.
  */
 export async function detectRuntimesAsync(tracer: Tracer = noopTracer, hooks: RuntimeDetectionHooks = {}): Promise<RuntimeDetection> {
   const round = startRuntimeDetection(tracer, hooks);
@@ -2864,14 +3033,20 @@ function summarizeIncomingMessage(msg: ServerToMachineMessage): string {
     case "agent:side-ask":
       // Never the question or the asker: the kind only.
       return `(agent=${msg.agentId}, kind=${msg.kind}, request=${msg.requestId.slice(0, 8)})`;
+    case "agent:voice-worker:start":
+    case "agent:voice-worker:end":
+      // Never the caller or the thread: the call only.
+      return `(agent=${msg.agentId}, call=${String(msg.callId).slice(0, 8)})`;
     case "agent:wake:outcome":
       return `(agent=${msg.agentId}, wake=${msg.wakeRequestId.slice(0, 8)}, outcome=${msg.outcome}${msg.reason ? `, reason=${msg.reason}` : ""})`;
     case "agent:reset-workspace":
       return `(agent=${msg.agentId})`;
     case "agent:deliver":
       return `(agent=${msg.agentId}, seq=${msg.seq}, from=@${msg.message.sender_name}, target=${formatChannelTarget(msg)})`;
+    case "agent:retry_turn":
+      return `(agent=${msg.agentId}, turn=${msg.turnId.slice(0, 8)}, targets=${msg.targets.length}, partial=${msg.partialOutput ? "yes" : "no"}${msg.reason ? `, reason=${msg.reason}` : ""})`;
     case "agent:inbox:purge":
-      return `(agent=${msg.agentId}, channels=${msg.channelIds.length}, reason=${msg.reason || "server_purge"})`;
+      return `(agent=${msg.agentId}, channels=${Array.isArray(msg.channelIds) ? msg.channelIds.length : 0}, messages=${Array.isArray(msg.messageIds) ? msg.messageIds.length : 0}, updates=${Array.isArray(msg.messageUpdates) ? msg.messageUpdates.length : 0}, reason=${msg.reason || "server_purge"})`;
     case "agent:runtime_profile:migration":
       return `(agent=${msg.agentId}, migration=${msg.migrationKey})`;
     case "agent:runtime_profile:daemon_release_notice":
@@ -3047,6 +3222,123 @@ export function migrationSummaryMayReportIgnoreLinesNotApplied(
 }
 
 /**
+ * Whether a migration source may name the largest paths it moved
+ * (`includedLargest`). Both ends must accept it, as with
+ * migrationSummaryMayReportSkippedUnreadable: the Server (capability
+ * `migration:included-largest-v1`) and the target (the source lease's
+ * `targetAcceptsIncludedLargest`).
+ */
+export function migrationSummaryMayReportIncludedLargest(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "targetAcceptsIncludedLargest">,
+): boolean {
+  return serverAccepts && lease.targetAcceptsIncludedLargest === true;
+}
+
+/**
+ * Whether a migration source measures, and reports, the Phase 0 measures
+ * (`changeMeasure`, `classBytes`, `hashMeasure`; #wg-agent-migration:#32).
+ * Both ends must accept them, as with migrationSummaryMayReportIncludedLargest:
+ * the Server (capability `migration:phase0-measure-v1`) and the target (the
+ * source lease's `targetAcceptsPhase0Measure`).
+ */
+export function migrationSummaryMayReportPhase0Measure(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "targetAcceptsPhase0Measure">,
+): boolean {
+  return serverAccepts && lease.targetAcceptsPhase0Measure === true;
+}
+
+/**
+ * Whether a migration source runs pass 1 of a two-pass move
+ * (#wg-agent-migration:#32 §C, PLAN-twopass PR 3): its lease carries
+ * `precopy` with no `endedAt` (the Server offered it: flag on, both Computers
+ * capable, and pass 1 not already over), the lease has a drain deadline (the
+ * Server only offers precopy to a draining source), and the Server has the
+ * precopy routes (SERVER_CAPABILITY_MIGRATION_PRECOPY_V1). Anything else is a
+ * single-pass move, as before.
+ */
+export function migrationSourceRunsPrecopy(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "role" | "precopy" | "sourceDrainUntil">,
+): boolean {
+  return serverAccepts
+    && lease.role === "source"
+    && lease.precopy !== undefined
+    && lease.precopy.endedAt === undefined
+    && Number.isFinite(Date.parse(lease.precopy.deadlineAt))
+    && lease.sourceDrainUntil !== undefined
+    && Number.isFinite(Date.parse(lease.sourceDrainUntil));
+}
+
+/**
+ * Whether a migration target stages pass 1 of a two-pass move
+ * (#wg-agent-migration:#32 §C4, PLAN-twopass PR 4): its lease carries
+ * `precopy` with no `endedAt` and a readable deadline, and the Server has the
+ * precopy routes. The Server sends `precopy` to a target only when it
+ * advertises AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY (since PR 5, with pass
+ * 2's merge into the staging).
+ */
+export function migrationTargetStagesPrecopy(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "role" | "precopy">,
+): boolean {
+  return serverAccepts
+    && lease.role === "target"
+    && lease.precopy !== undefined
+    && lease.precopy.endedAt === undefined
+    && Number.isFinite(Date.parse(lease.precopy.deadlineAt));
+}
+
+/**
+ * The summary's `precopy` (§C9) of a move whose source ran pass 1, when both
+ * ends accept it: the lease's `precopy` (its target advertises
+ * target-precopy, whose strict summary schema has the field) and the Server
+ * (SERVER_CAPABILITY_MIGRATION_PRECOPY_V1). `used: true` when this bundle is
+ * a delta of the staged pass 1 (`delta`: its planner's counts once the walk
+ * is over), with what pass 2 came to (PLAN-twopass PR 6: kept from pass 1,
+ * sent again, deleted); `used: false` and why when pass 1 was given up, or
+ * staged but pass 2 could not build on it (its manifest unreadable: `error`,
+ * the bundle is whole).
+ */
+export function migrationSummaryPrecopy(
+  serverAccepts: boolean,
+  lease: Pick<AgentMigrationTransportLeaseMessage, "precopy">,
+  precopy: Pick<AgentMigrationPrecopyResult, "abandonedReason" | "staged"> | null,
+  delta: Pick<AgentMigrationPrecopyDeltaCounts, "sentByReason" | "keptCount" | "keptBytes" | "deletedCount" | "finalFileBytes"> | null = null,
+): AgentMigrationTransferSummary["precopy"] | undefined {
+  if (!serverAccepts || lease.precopy === undefined || !precopy) return undefined;
+  if (precopy.abandonedReason) return { used: false, abandonedReason: precopy.abandonedReason };
+  if (!precopy.staged) return undefined;
+  if (!delta) return { used: false, abandonedReason: "error" };
+  return {
+    used: true,
+    keptFileCount: delta.keptCount,
+    keptBytes: delta.keptBytes,
+    resentFileCount: Object.values(delta.sentByReason).reduce((sum, count) => sum + count, 0),
+    // The final manifest's file bytes are the kept ones plus the ones sent again.
+    resentBytes: Math.max(0, delta.finalFileBytes - delta.keptBytes),
+    deletedCount: delta.deletedCount,
+  };
+}
+
+/**
+ * The lease the drain reads after pass 1: the drain deadline pass 1 left (the
+ * Server's answer to /precopy/end or a CLOSED begin; with the end not
+ * recorded, min(the lease's, now + the ordinary drain window)) replaces the
+ * lease's, which ran to the pass-1 budget's end; null there means stop at
+ * once (no `sourceDrainUntil`). Undefined: the lease as it is.
+ */
+export function migrationLeaseAfterPrecopy(
+  lease: AgentMigrationTransportLeaseMessage,
+  precopy: Pick<AgentMigrationPrecopyResult, "sourceDrainUntil"> | null,
+): AgentMigrationTransportLeaseMessage {
+  if (!precopy || precopy.sourceDrainUntil === undefined) return lease;
+  const { sourceDrainUntil: _previous, ...rest } = lease;
+  return precopy.sourceDrainUntil === null ? rest : { ...rest, sourceDrainUntil: precopy.sourceDrainUntil };
+}
+
+/**
  * A feedback request's `sessionLookup`, read as untrusted JSON: null unless
  * it names a runtime and a model; a session id that is not a string, and any
  * env var the runtime's session directory does not depend on, is dropped.
@@ -3108,6 +3400,8 @@ export class DaemonCore {
   private readonly agentHosts: AgentLifecycleHost;
   /** Worker v1: the agents' Workers and their delegations, beside the OAR host their parents run on; null without it. */
   readonly workerHost: WorkerHost | null = null;
+  /** #proj-raft-computer:#180: voice calls answered by the agent's voice Worker (with the OAR host's Workers only). */
+  private voiceWorkers: VoiceWorkers | null = null;
   private uninstallRunnerCredentialRenewer: (() => void) | null = null;
   private uninstallDormantLaunches: (() => void) | null = null;
   /** Reconciler step 13: a Computer runner's half of a drained web upgrade. */
@@ -3118,6 +3412,8 @@ export class DaemonCore {
   private readonly oarHostEnabled: boolean;
   /** #116: the OAR host's agents waiting for the SEA's Cursor SDK install (set once the host exists). */
   private cursorSdkWaitingAgents: CursorSdkWaitingAgents | null = null;
+  /** S-8: the Codex access of the config an agent took on the OAR host but has not restarted into (`raft proc` starts stay within it). */
+  private oarTakenCodexAccess: ((agentId: string) => CodexAccessSide | null) | null = null;
   private readonly connection: DaemonConnection;
   private readonly runtimeOutcomeOutbox: RuntimeOutcomeOutbox;
   /** RFC 071 outbox: whether the current connection's server acknowledges outbox frames. */
@@ -3133,6 +3429,10 @@ export class DaemonCore {
   private lastReadyRuntimeSignature = "";
   /** task #1268: capabilities from this connection's `machine:context` (authoritative); null until it arrives. */
   private serverContextCapabilities: Set<string> | null = null;
+  /** #proj-runtime:#144 PR 2: monotonic epoch + abort controller + active agents for fail-closed disconnect/reconnect revalidation. */
+  private inboxReconnectEpoch = 0;
+  private inboxReconnectAbortController: AbortController | null = null;
+  private readonly reconnectRevalidatingAgents = new Set<string>();
   /** task #1268: the in-flight detection round, bound to the connection generation that started it. */
   private detectionRound: DetectionRoundRecord | null = null;
   private detectionRoundSeq = 0;
@@ -3165,11 +3465,54 @@ export class DaemonCore {
   /** Per-runtime throttle for `model_unsupported`-triggered catalog refreshes. */
   private readonly lastModelUnsupportedRefreshAtMs = new Map<string, number>();
   private closedCatalogRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private voiceSessionSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private voiceSessionStartSweepTimer: ReturnType<typeof setTimeout> | null = null;
   private lifecycleOriginRetryTimer: unknown = null;
   private readonly localScheduleRuntime: ReturnType<typeof createBuiltInLocalScheduleRuntime>;
   private readonly appInboxes = new Map<string, AgentAppInboxStore>();
   private migrationTransferLease: AgentMigrationTransportLeaseMessage | null = null;
   private readonly migrationTransferRuns = new Map<string, MigrationTransferRunState>();
+  /**
+   * #wg-agent-migration:#44 (mig_gjRanQwjpZpz4-64-BEJXA): agents being moved
+   * off this Computer, from the move's stop (`stopMovingAgent`) on, by the
+   * source runs that stopped them. While an agent is here:
+   * - a `released` delivery hold frame (either host's) is kept, not sent. The
+   *   stop ended the hold, the Server sent the held messages again, the
+   *   stopping agent refused one (`no_process`), the Server started it here
+   *   again, and the quiesce failed (MIGRATION_SOURCE_QUIESCE_FAILED);
+   * - a delivery to it is neither taken nor refused (the Server sends it
+   *   again where the agent runs next), so no host starts it for it.
+   * A run that fails (or a stop that fails) ends this at once. A run that
+   * uploaded does not know the cutover: the entry stays (no run left,
+   * `cutoverWait`) until the agent is started here, the move is cancelled, or
+   * MIGRATION_SOURCE_CUTOVER_WAIT_MS passed. Every end sends the kept release:
+   * the agent may stay here, and a hold nothing here states any more must not
+   * keep holding it; after the cutover the Server drops a release from the
+   * Computer the agent left.
+   */
+  private readonly migrationSourceMoving = new Map<string, {
+    runs: Set<string>;
+    release: Extract<MachineToServerMessage, { type: "agent:delivery:hold" }> | null;
+    cutoverWait: ReturnType<typeof setTimeout> | null;
+    /** The run that uploaded (`migrationSourceRunKey`), while the cutover is awaited: only its cancel lets the agent go. */
+    uploadedRun: string | null;
+  }>();
+  /**
+   * #wg-agent-migration:#44 (Tenny): a kept release sent when its agent was let
+   * go, until the next `ready`. `sentOn`: the hold connection it went out on
+   * (`migrationSourceHoldConnection`), null when it could not be sent (no
+   * connection, or one not reading holds yet). After the next `ready` one not
+   * sent on that connection is sent again, once, as the hosts do with their own
+   * releases (`unsentReleases`): a release sent while disconnected, or into a
+   * socket that was already dead, still reaches the Server. A later hold frame
+   * of the agent supersedes it; a new move keeps it again.
+   */
+  private readonly migrationSourceUnsentReleases = new Map<string, {
+    release: Extract<MachineToServerMessage, { type: "agent:delivery:hold" }>;
+    sentOn: number | null;
+  }>();
+  /** Counts the connections that read delivery holds (each `machine:context` that turns them on). */
+  private migrationSourceHoldConnection = 0;
   private tracer: Tracer;
   private readonly injectedTracer: boolean;
   private machineLock: DaemonMachineLockHandle | null = null;
@@ -3217,7 +3560,11 @@ export class DaemonCore {
     }
     const sent = input.kind === "memory_limit"
       ? this.localScheduleRuntime.notifyProcMemoryLimit({ agentId: input.agentId, name: input.name, memoryMaxBytes: input.memoryMaxBytes })
-      : this.localScheduleRuntime.notifyProcOwnerStop({ agentId: input.agentId, name: input.name, stoppedBy: input.stoppedBy });
+      : input.kind === "owner_stop"
+        ? this.localScheduleRuntime.notifyProcOwnerStop({ agentId: input.agentId, name: input.name, stoppedBy: input.stoppedBy })
+        : input.kind === "restart_gave_up"
+          ? this.localScheduleRuntime.notifyProcRestartGaveUp(input)
+          : this.localScheduleRuntime.notifyProcRestartWaiting(input);
     void sent
       .catch(() => false)
       .then((notified) => {
@@ -3296,9 +3643,11 @@ export class DaemonCore {
     const observability = this.serverReadsWorkerEvents;
     const workers = host.snapshotRows(this.privacyModeOn(), observability, this.workerServerCapabilities);
     const waiting = observability ? host.snapshotWaiting() : null;
+    // What the daemon saw (the Computer's cores and load) only to a server that reads it (SERVER_CAPABILITY_WORKER_OBSERVED_V1).
+    const computer = observability && serverReadsWorkerObserved(this.workerServerCapabilities) ? host.snapshotComputer() : null;
     this.connection.send({
       type: "machine:workers:snapshot",
-      snapshot: { protocolVersion: WORKERS_SNAPSHOT_PROTOCOL_VERSION, reportedAt: new Date().toISOString(), workers, ...(waiting ? { waiting } : {}) },
+      snapshot: { protocolVersion: WORKERS_SNAPSHOT_PROTOCOL_VERSION, reportedAt: new Date().toISOString(), workers, ...(waiting ? { waiting } : {}), ...(computer ? { computer } : {}) },
     });
     this.recordDaemonEvent("daemon.worker.snapshot_sent", { worker_count: workers.length, ...(waiting ? { waiting_count: waiting.length } : {}) });
   }
@@ -3336,6 +3685,8 @@ export class DaemonCore {
 
   /** `raft proc` jobs of this runner's agents (procJobs.ts); null on Windows (v1) or before the lock. */
   private procJobManager: ProcJobManager | null = null;
+  /** #166: removes the launch-layer listener that runs a manager's waiting restarts. */
+  private stopProcLaunchListener: (() => void) | null = null;
 
   /**
    * `raft proc` at stop: the manager's sweep ends and it writes the ledger no
@@ -3346,6 +3697,8 @@ export class DaemonCore {
     const manager = this.procJobManager;
     if (!manager) return;
     this.procJobManager = null;
+    this.stopProcLaunchListener?.();
+    this.stopProcLaunchListener = null;
     setAgentProcJobManager(null);
     await manager.close();
   }
@@ -3415,6 +3768,9 @@ export class DaemonCore {
   /** View Context v0 for every host (agentContextView/agentContextViewService.ts); the legacy host binds what it knows of the agents. */
   private readonly agentContextViewService: AgentContextViewService;
   private readonly coreStartPendingDeliveries = new Map<string, AgentDeliverMessage[]>();
+  /** #proj-runtime:#144 PR 2: start-in-flight replay deliveries & wakeBehindHandBack kept visible to purge and reconnect revalidation while `await startPromise` runs. */
+  private readonly coreInFlightStartReplayDeliveries = new Map<string, AgentDeliverMessage[]>();
+  private readonly coreInFlightWakeBehindHandBack = new Map<string, AgentMessage>();
   private readonly recentlyAckedDeliveryIds = new RecentDeliveryIds();
   private readonly acceptedStartDispatches = new Map<string, AgentStartAckMessage>();
   private readonly acceptingStartDispatches = new Map<string, Promise<AgentStartAckMessage>>();
@@ -3451,6 +3807,8 @@ export class DaemonCore {
   private serverRuntimeAuthRuntimes: readonly RuntimeAuthRuntime[] | null = null;
   /** The server answers `server:features:request` (SERVER_CAPABILITY_SERVER_FEATURES_V1). */
   private serverFeaturesCapable = false;
+  /** #431: scope attestations over this connection's socket, HTTP otherwise (scopeAttestationSocket.ts). */
+  private scopeAttestationSocket!: ScopeAttestationSocket;
   /** Worker observability: the server reads `agent:worker:events` and the snapshot's new fields (SERVER_CAPABILITY_WORKER_EVENTS_V1). */
   private serverReadsWorkerEvents = false;
   /**
@@ -3475,6 +3833,8 @@ export class DaemonCore {
   private serverReadsRuntimeCredentialsChanged = false;
   /** Upgrade on the web: the server reads `upgradable` in a status report (SERVER_CAPABILITY_RUNTIME_UPGRADE_V1). */
   private serverReadsRuntimeUpgradable = false;
+  /** Upgrade on the web: the server reads `kind: "broken"` on `machine:runtime:upgrade:result` (SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1). */
+  private serverReadsRuntimeUpgradeBroken = false;
   /** Install on the web: the server reads `installable` in a status report (SERVER_CAPABILITY_RUNTIME_INSTALL_V1). */
   private serverReadsRuntimeInstallable = false;
   /** Upgrade on the web: the server reads `updates` in a status report (SERVER_CAPABILITY_RUNTIME_UPDATE_CHECK_V1). */
@@ -3513,6 +3873,9 @@ export class DaemonCore {
       process.env[SLOCK_HOME_ENV] = this.slockHome;
       if (!this.raftHomeExplicit) slockHomesSetByDaemon.add(this.slockHome);
     }
+    // #raft-feature-flag:#82 / OAR #1332: let OAR spill private temp files under
+    // `<RAFT_HOME>/tmp/oar` if `os.tmpdir()` and `/tmp` hit EDQUOT/ENOSPC.
+    configureOarFallbackTempDirEnv(this.slockHome);
     this.injectedTracer = Boolean(options.tracer);
     this.tracer = this.withDaemonTraceScope(options.tracer ?? noopTracer);
     this.runtimeDetector = options.runtimeDetector ?? (() => detectRuntimes(this.tracer));
@@ -3565,8 +3928,10 @@ export class DaemonCore {
       },
     });
     this.runtimeAuth = options.runtimeAuthHost ?? new RuntimeAuthHost({
-      // Pi signs in through its provider facade (loadPiAuth), never a Runtime's login.
-      loadRuntime: (id) => (id === "pi" ? Promise.reject(new Error("Pi signs in per provider")) : loadOarRuntime(id)),
+      // Every runtime loads through OAR (including external `pi` CLI for
+      // installation probing, install/upgrade, and update checks; Pi's per-
+      // provider sign-ins still use `loadPiAuth`).
+      loadRuntime: (id) => loadOarRuntime(id),
       // Kimi Code signs in on the SDK its agents run on, not OAR's kimi (no Kimi Code CLI needed), in
       // the home they read. Its status reads the stored tokens: the SDK loads for a login or logout only.
       kimiStatus: () => readKimiCodeSignInStatus(resolveKimiHome(ambientProcessEnv())),
@@ -3612,20 +3977,21 @@ export class DaemonCore {
       onCredentialsChanged: (runtime, reason) => this.providerLimitLedgerService.noteRuntimeCredentialsChanged(runtime, reason),
     });
     this.runtimeUpgrade = options.runtimeUpgradeHost ?? new RuntimeUpgradeHost({
-      // The same OAR runtimes the sign-ins load; Pi has none (it answers unsupported before loading).
-      loadRuntime: (id) => (id === "pi" ? Promise.reject(new Error("Pi has no OAR runtime")) : loadOarRuntime(id)),
+      // The same OAR runtimes the sign-ins load; Kimi Code answers unsupported before loading.
+      loadRuntime: (id) => loadOarRuntime(id),
       send: (message) => this.connection.send(message),
       // The same work as the server's `machine:runtimes:rescan`: versions, sign-in status and models re-reported.
       rescan: () => this.rescanRuntimes(),
       // The update check kept for this runtime is stale after an updater ran; `current` keeps the check it ran (the rescan that follows reports it).
       forgetUpdateCheck: (runtime) => this.runtimeAuth.forgetUpdateChecks(runtime),
       keepUpdateCheck: (runtime, installation, check) => this.runtimeAuth.keepUpdateCheck(runtime, installation, check),
+      serverReadsBroken: () => this.serverReadsRuntimeUpgradeBroken,
       recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
       now: currentTimeMs,
     });
     this.runtimeInstall = options.runtimeInstallHost ?? new RuntimeInstallHost({
-      // The same OAR runtimes the sign-ins and Upgrade load; Kimi Code and Pi answer unsupported before loading.
-      loadRuntime: (id) => (id === "pi" ? Promise.reject(new Error("Pi has no OAR runtime")) : loadOarRuntime(id)),
+      // The same OAR runtimes the sign-ins and Upgrade load; Kimi Code answers unsupported before loading.
+      loadRuntime: (id) => loadOarRuntime(id),
       send: (message) => this.connection.send(message),
       // Installed: re-detected and re-reported, so the card leaves "not installed" (sign-in stays the person's).
       rescan: () => this.rescanRuntimes(),
@@ -3634,7 +4000,7 @@ export class DaemonCore {
       runsHere: (id) => runtimeAuthRunsOn(id, this.platform),
     });
     this.runtimePreflight = options.runtimePreflightHost ?? new RuntimePreflightHost({
-      readStatus: (id) => this.runtimeAuth.readStatus(id),
+      readStatus: (id, raftRuntime) => this.runtimeAuth.readStatus(id, raftRuntime),
       ledger: () => this.providerLimitLedgerService.ledger,
       send: (message) => this.connection.send(message),
       recordEvent: (name, attrs) => this.recordDaemonEvent(name, attrs),
@@ -3681,6 +4047,8 @@ export class DaemonCore {
         this.runtimeOutcomeOutbox.processNotStarted(agentId, processInstanceId),
       startRefusal: (agentId: string, launchId: string | null, recoveryGrant: RecoveryGrant | null) =>
         this.runtimeOutcomeOutbox.startDecision(agentId, launchId, recoveryGrant),
+      restoreRecoveryGrant: (grant: RecoveryGrant | null | undefined) =>
+        this.runtimeOutcomeOutbox.restoreRecoveryGrant(grant),
       waitForCapability: () => this.runtimeOutcomeOutbox.waitForCapability(),
     };
     // One per-agent session state for both hosts (agentSessionState.ts): an
@@ -3805,6 +4173,7 @@ export class DaemonCore {
       onRuntimeAbsentLocalStop: (runtime: string) => this.scheduleRuntimeRedetectAfterAbsent(runtime),
       detectedRuntimeCliVersion: (runtimeId: string) => this.lastReadyRuntimeVersions[runtimeId],
       cachedRuntimeModels: (runtimeId: string) => this.runtimeModelCache.peek(runtimeId),
+      runningProcJobs: (agentId: string) => this.procJobManager?.runningJobsForAgent(agentId) ?? [],
       // RFC 071 outbox: every spawn/rebind first durably records the process as open.
       runtimeProcessGate,
       activitySnapshotPath: options.turnActivitySnapshotPath ?? null,
@@ -3815,7 +4184,7 @@ export class DaemonCore {
     this.runtimeOutcomeOutbox = new RuntimeOutcomeOutbox({
       dir: options.runtimeOutcomeOutboxDir ?? path.join(this.agentsDataDir, RUNTIME_OUTCOME_OUTBOX_DIR_NAME),
       daemonInstanceId: this.daemonInstanceId,
-      send: (msg) => connection.send(msg),
+      send: (msg, onLeave) => connection.send(msg, onLeave),
       fs: options.runtimeOutcomeOutboxFs,
       trace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
     });
@@ -3888,6 +4257,8 @@ export class DaemonCore {
         exitStreaks: sessionState.exitStreaks,
         // Worker v1: a parent's launch given up ends its Workers (they run on its credential).
         onAgentReleased: (agentId, release) => this.workerHost?.parentReleased(agentId, release),
+        // S-8: a new config with a Codex access choice ends the Workers that run outside it at once.
+        onAgentConfigTaken: (agentId, config) => this.workerHost?.parentConfigChanged(agentId, config),
         // Worker v1: a parent's new session takes what its Workers handed back, and lets go of
         // the Focus a crash left behind.
         onAgentCommitted: (agentId) => {
@@ -3903,6 +4274,7 @@ export class DaemonCore {
         liveCrossRuntimeWorkerCount: (agentId) => this.workerHost?.liveCrossRuntimeWorkerCount(agentId) ?? 0,
         runningWorkers: (agentId) => this.workerHost?.runningWorkersOf(agentId) ?? [],
         holdingWorkers: (agentId) => this.workerHost?.holdingWorkersOf(agentId) ?? [],
+        runningProcJobs: (agentId) => this.procJobManager?.runningJobsForAgent(agentId) ?? [],
         ...(options.openOarSession ? { openSession: options.openOarSession } : {}),
       });
       this.workerItemWake = new WorkerItemWake({
@@ -3940,6 +4312,22 @@ export class DaemonCore {
         // A Worker's --model and --effort are checked against the list this Computer last read (none read: taken as given).
         runtimeModels: (runtimeId) => this.runtimeModelCache.peek(runtimeId),
         // A --model that list lacks: it is read once more before the refusal (not a runtime whose listing is costly to repeat).
+        // `raft worker runtimes` with no list read for the parent's own OAR-only runtime (dsh with its key only in the
+        // agent's Environment Variables): one listing with that env, on the full OAR deadline (the Worker host waits 5 s,
+        // and a later answer serves its next read). The span names the runtime and outcome, never the env.
+        listRuntimeModelsWithEnv: async (runtimeId, env) => {
+          const driver = tryGetDriver(runtimeId);
+          if (!driver?.detectModelsTakesEnv || typeof driver.detectModels !== "function") return null;
+          const span = this.tracer.startSpan("daemon.runtime_models.worker_env", { surface: "daemon", kind: "internal", attrs: { runtime: runtimeId } });
+          try {
+            const outcome = await driver.detectModels({ tracer: this.tracer, span, env });
+            span.end("ok", { attrs: { outcome: outcome.kind } });
+            return outcome.kind === "live" ? outcome.value : null;
+          } catch (err) {
+            span.end("error", { attrs: { outcome: "error", error_class: errorClassOf(err) } });
+            return null;
+          }
+        },
         refreshRuntimeModels: async (runtimeId) => {
           if (RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME[runtimeId] !== undefined) return;
           const span = this.tracer.startSpan("daemon.runtime_models.refresh", { surface: "daemon", kind: "internal", attrs: { runtime: runtimeId, reason: "worker_model_unlisted" } });
@@ -3956,7 +4344,13 @@ export class DaemonCore {
         onParentItem: (agentId) => this.workerHandBack.flush(agentId),
         // Its object is in the parent's Focus while it holds it (workerFocus.ts).
         onDelegated: (agentId, worker, object) => { void this.workerFocus?.delegated(agentId, worker, object); },
-        onDelegationEnded: (agentId) => { void this.workerFocus?.ended(agentId); },
+        onDelegationEnded: (agentId, worker, target) => {
+          void this.workerFocus?.ended(agentId);
+          // A voice call's thread given back by its Worker ends the call's grace.
+          this.voiceWorkers?.onDelegationEnded(agentId, worker, target);
+        },
+        // A voice Worker that ended ends its open calls; the next call's start says why it is new.
+        onWorkerEnded: (ended) => this.voiceWorkers?.onWorkerEnded(ended),
         // #22: what the server advertises, for the holdings gate (a Worker with none, or with several).
         serverCapabilities: () => this.workerServerCapabilities,
         // The Workers panel's rows changed: one snapshot within 2 s (coalesced).
@@ -3969,17 +4363,34 @@ export class DaemonCore {
           opened: (key, launchId) => runtimeProcessLedgerService.noteOarRuntimeOpened(key, launchId),
           closed: (key) => runtimeProcessLedgerService.noteOarRuntimeClosed(key),
         },
+        // Its CPU and memory: only a runtime root the ledger recorded for this Worker alone (a host other sessions share
+        // was recorded under whoever opened it first, so a Worker on it has none: no sum of every session is shown).
+        runtimeRootOf: (key) => {
+          const roots = runtimeProcessLedgerService.proxyCallerLaunchRoots().filter((root) => root.owner === key);
+          return roots.length === 1 ? roots[0]!.pid : null;
+        },
+        privacyMode: () => this.privacyModeOn(),
         recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
         ...(options.openOarSession ? { openSession: options.openOarSession } : {}),
       });
       // Worker v1, phase 1c: the proxy scopes each Worker to its object and keeps parents out of delegated ones.
       const workerHost = this.workerHost;
+      this.voiceWorkers = new VoiceWorkers({
+        workers: workerHost,
+        usageLimited: (agentId) => oarHost.voiceUsageLimited(agentId),
+        agentOf: (agentId) => {
+          const parent = oarHost.workerParent(agentId);
+          return parent ? { handle: parent.launchConfig.name, runtime: parent.runtimeId } : null;
+        },
+        computerVersion: this.computerVersion,
+        recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
+      });
       // Worker observability: the timeline goes to this connection's server once it says it reads it.
       workerHost.events.setTransport({
-        send: (frame) => {
+        send: (frame, onLeave) => {
           if (!this.connection.connected) return false;
-          this.connection.send({ type: "agent:worker:events", frame });
-          return true;
+          // #185: held until this socket's ready; the log's ack wait starts when it leaves the hold.
+          return this.connection.send({ type: "agent:worker:events", frame }, onLeave) === "held" ? "held" : true;
         },
         privacy: () => this.privacyModeOn(),
       });
@@ -3989,11 +4400,13 @@ export class DaemonCore {
         agentIds: () => oarHost.hostedAgentIds(),
       });
       this.cursorSdkWaitingAgents = oarHost;
+      this.oarTakenCodexAccess = (agentId) => oarHost.takenCodexAccess(agentId);
       this.agentHosts = new AgentHostRouter(agentManager, oarHost, {
         specHandbacks: sessionState.specHandbacks,
         recordEvent: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
         settleNotSpawned: (agentId, launchId, reason) => serverStartLedgerService.settleServerStartNotSpawned(agentId, launchId, reason),
         releaseUnusedCredential: (agentId, config, launchId) => agentManager.releaseUnheldRunnerCredential(agentId, config, launchId),
+        restoreRecoveryGrant: (grant) => this.runtimeOutcomeOutbox.restoreRecoveryGrant(grant),
         serverWakes: {
           take: (agentId) => serverStartLedgerService.takePendingServerWake(agentId),
           restore: (agentId, pending) => serverStartLedgerService.restorePendingServerWake(agentId, pending),
@@ -4102,6 +4515,7 @@ export class DaemonCore {
     connection = connectionFactory({
       serverUrl: options.serverUrl,
       apiKey: options.apiKey,
+      ...(this.computerVersion ? { computerVersion: this.computerVersion } : {}),
       ...options.connectionOptions,
       onMessage: (msg) => this.handleMessage(msg),
       onConnect: () => this.handleConnect(),
@@ -4116,6 +4530,14 @@ export class DaemonCore {
     });
 
     this.connection = connection;
+    this.scopeAttestationSocket = new ScopeAttestationSocket({
+      serverUrl: options.serverUrl,
+      apiKey: options.apiKey,
+      send: (msg) => this.connection.send(msg),
+      readySent: () => this.connection.readySent,
+      trace: (name, attrs) => this.recordDaemonEvent(name, attrs),
+    });
+    setScopeAttestationSocket(this.scopeAttestationSocket);
     this.localScheduleRuntime.start();
   }
 
@@ -4339,10 +4761,24 @@ export class DaemonCore {
       for (const removal of result.backupsRemoved) {
         this.recordDaemonEvent("daemon.disk_janitor.backup_removed", {
           owner_agent_id: removal.ownerAgentId,
+          backup_id: removal.backupId,
           backup_kind: removal.backupKind,
           age_days: removal.ageDays,
           freed_bytes: removal.freedBytes,
         });
+      }
+      // Failures never stop the pass (raftDiskJanitor.ts); each failed backup
+      // is its own event so stuck backups are countable per agent.
+      for (const failure of result.failures) {
+        if (failure.kind === "migration_generation") continue;
+        this.recordDaemonEvent("daemon.disk_janitor.backup_remove_failed", {
+          owner_agent_id: failure.ownerAgentId,
+          ...(failure.backupId ? { backup_id: failure.backupId } : {}),
+          failure_kind: failure.kind,
+          ...(failure.backupKind ? { backup_kind: failure.backupKind } : {}),
+          ...(failure.ageDays !== undefined ? { age_days: failure.ageDays } : {}),
+          error_code: failure.errorCode,
+        }, "error");
       }
       // A fresh measurement after the sweep, so reports compare before/after.
       this.raftDiskFootprint = null;
@@ -4350,9 +4786,20 @@ export class DaemonCore {
       this.recordDaemonEvent("daemon.disk_janitor.run", {
         outcome: "ok",
         migration_generations_cleaned: result.migrationGenerationsCleaned,
+        migration_transport_keys_removed: result.migrationTransportKeysRemoved,
+        migration_precopy_stagings_removed: result.migrationPrecopyStagingsRemoved,
         migration_freed_bytes: result.migrationFreedBytes,
         backups_removed: result.backupsRemoved.length,
         backups_freed_bytes: result.backupsFreedBytes,
+        backups_failed: result.failures.filter((failure) => failure.kind !== "migration_generation").length,
+        migration_generations_failed: result.failures.filter((failure) => failure.kind === "migration_generation").length,
+        ...(result.failures[0] ? {
+          first_error_code: result.failures[0].errorCode,
+          first_failure_kind: result.failures[0].kind,
+          ...(result.failures[0].ownerAgentId ? { first_failed_owner_agent_id: result.failures[0].ownerAgentId } : {}),
+          ...(result.failures[0].backupId ? { first_failed_backup_id: result.failures[0].backupId } : {}),
+          ...(result.failures[0].migrationId ? { first_failed_migration_id: result.failures[0].migrationId } : {}),
+        } : {}),
         sweep_outcome: result.sweepOutcome,
         duration_ms: currentTimeMs() - startedAtMs,
         ...footprint,
@@ -4361,6 +4808,8 @@ export class DaemonCore {
       this.recordDaemonEvent("daemon.disk_janitor.run", {
         outcome: "failed",
         error_class: errorClassOf(error),
+        // errno code only (EACCES, ...): never the message, which names paths.
+        error_code: fsErrorCode(error),
         duration_ms: currentTimeMs() - startedAtMs,
       }, "error");
     }
@@ -4440,6 +4889,8 @@ export class DaemonCore {
           machineDir: this.machineLock.machineDir,
           trace: (name, attrs, status) => this.recordDaemonEvent(name, attrs, status),
           runtimeRoots: (agentId) => this.runtimeProcessLedgerService.runtimeProcessesForAgent(agentId),
+          // S-8: a config the agent took but has not restarted into restricts a start too.
+          takenCodexAccess: (agentId) => this.oarTakenCodexAccess?.(agentId) ?? null,
           // The owner's cap (`<Raft home>/computer/proc.json`), read at each start.
           memoryMaxBytes: () => readProcMemoryMaxBytes(this.slockHome),
           onMemoryLimit: (job) => {
@@ -4450,9 +4901,61 @@ export class DaemonCore {
           onChange: () => this.scheduleProcJobsSnapshot(PROC_JOBS_SNAPSHOT_DEBOUNCE_MS),
           // #154: the agent's last job exited: a credential kept for its jobs goes.
           onJobExited: (agentId) => noteProcJobExited(agentId),
+          // #166: what this daemon set on the agent's latest launch; a start
+          // with a restart policy leaves those variables out of the spec.
+          launchEnvLayer: (agentId) => agentLaunchEnvLayer(agentId),
+          providerCredentialEnvNames: CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS,
+          // #166: a job its policy starts again gets what the daemon sets on
+          // the agent's runtime from what it holds now, never from the job's
+          // spec file: the agent's latest launch layer (configured env vars,
+          // provider credentials, runtime context; PATH stays the job's), its
+          // identity, home, server and runtime, and the stable entry whose
+          // `raft` reads the agent's current credential at each call.
+          restartEnvironment: (agentId) => {
+            const runtime = this.knownAgentRuntimes.get(agentId) ?? null;
+            const layer = { ...(agentLaunchEnvLayer(agentId) ?? {}) };
+            for (const name of Object.keys(layer)) if (name.toUpperCase() === "PATH") delete layer[name];
+            return {
+              env: {
+                ...layer,
+                [SLOCK_HOME_ENV]: this.slockHome,
+                SLOCK_AGENT_ID: agentId,
+                SLOCK_SERVER_URL: this.options.serverUrl,
+                ...(runtime ? { [RAFT_CURRENT_RUNTIME_ENV]: runtime } : {}),
+              },
+              stableEntryDir: buildCliStableEntryDir(this.slockHome, agentId),
+              runtime,
+            };
+          },
+          onRestartGaveUp: (job) => this.noticeProcJob({
+            kind: "restart_gave_up",
+            agentId: job.agentId,
+            name: job.name,
+            restart: job.restart ?? "on-failure",
+            restartCount: job.restartCount ?? 0,
+            exitCode: job.exitCode,
+            exitSignal: job.exitSignal,
+            exitReason: job.exitReason ?? null,
+            memoryMaxBytes: job.memoryMaxBytes ?? null,
+          }),
+          // #166: a due restart waits for the agent's next session: the
+          // notice wakes the agent, and that launch runs it (agentLaunched).
+          onRestartWaiting: (job) => this.noticeProcJob({
+            kind: "restart_waiting",
+            agentId: job.agentId,
+            name: job.name,
+            exitCode: job.exitCode,
+            exitSignal: job.exitSignal,
+            exitReason: job.exitReason ?? null,
+            memoryMaxBytes: job.memoryMaxBytes ?? null,
+          }),
         });
         this.runtimeProcessLedgerService.setProcJobPidFilter((pid) => this.procJobManager?.ownsPid(pid) ?? false);
         setAgentProcJobManager(this.procJobManager);
+        // #166: the agent's launch layer is known now: restarts waiting for it run.
+        const manager = this.procJobManager;
+        this.stopProcLaunchListener?.();
+        this.stopProcLaunchListener = onAgentLaunchEnvLayerNoted((agentId) => manager.agentLaunched(agentId));
       }
       this.installLocalTraceSink(this.machineLock.machineDir);
       this.installTraceBundleUploader(this.machineLock.machineDir);
@@ -4491,10 +4994,12 @@ export class DaemonCore {
     }
     this.upgradeDrain?.start();
     this.startClosedModelCatalogRefreshTimer();
+    this.startVoiceSessionSweep();
     try {
       this.connection.connect();
     } catch (err) {
       this.stopClosedModelCatalogRefreshTimer();
+      this.stopVoiceSessionSweep();
       this.upgradeDrain?.stop();
       lifecycleSpan?.end("error", { attrs: { error_class: errorClassOf(err) } });
       this.traceBundleUploader?.stop();
@@ -4510,11 +5015,17 @@ export class DaemonCore {
 
   async stop(options: DaemonStopOptions = {}) {
     const stopStartedAtMs = currentTimeMs();
+    // Cancel any in-flight reconnect inbox revalidation so it never outlives shutdown.
+    this.holdInboxesOnDisconnect();
     // Every login stopped, and OpenCode's sign-in server with them (its own watchdog is the backstop).
     await this.runtimeAuth.close();
     this.serverFeaturesRefresh.reset();
     // task #1268: a detection child must not outlive the daemon.
     this.abandonDetectionRound("stop");
+    // #wg-agent-migration:#44: no cutover wait sends on a stopped daemon (a new instance's ready clears its holds).
+    for (const moving of this.migrationSourceMoving.values()) if (moving.cutoverWait) clearTimeout(moving.cutoverWait);
+    this.migrationSourceMoving.clear();
+    this.migrationSourceUnsentReleases.clear();
     logger.info("[Slock Daemon] Shutting down...");
     const shutdownReason = this.resolveMachineShutdownReason();
     const span = this.tracer.startSpan("daemon.lifecycle.stop", {
@@ -4532,6 +5043,7 @@ export class DaemonCore {
     });
     this.localScheduleRuntime.stop();
     this.stopClosedModelCatalogRefreshTimer();
+    this.stopVoiceSessionSweep();
     this.upgradeDrain?.stop();
     this.upgradePrefetch?.stop();
     this.invalidateLifecycleOriginReconcile();
@@ -4566,13 +5078,18 @@ export class DaemonCore {
       // #154: no credential kept for a job outlives the daemon that could revoke it.
       endAllDormancy("shutdown");
       // Workers first, so each ends as `daemon_shutdown` rather than with its parent.
+      this.voiceWorkers?.dispose();
       await this.workerHost?.stopAll();
       // A graceful stop stores every exit (closing the open-launch records) before the outbox stops.
       await this.agentHosts.stopAll();
       span.addEvent("daemon.agents.stopped");
     } finally {
       this.runtimeOutcomeOutbox.stop();
-      if (this.connection.connected) {
+      // #185: not before this socket's ready. The server drops a
+      // machine:shutdown that comes before it (it is off the pre-ready list),
+      // and holding it is pointless: the disconnect right below ends the
+      // socket. The server sees the close instead.
+      if (this.connection.readySent) {
         const lifecycleAcks = this.options.getComputerLifecycleAcks?.()
           .filter((ack) => ack.phase === "shutdown");
         this.connection.send({
@@ -4587,12 +5104,14 @@ export class DaemonCore {
       } else {
         span.addEvent("daemon.connection.shutdown_notice_sent", {
           outcome: "skipped",
-          reason: "not_connected",
+          reason: this.connection.connected ? "before_ready" : "not_connected",
           shutdown_reason: shutdownReason,
         });
       }
       this.connection.disconnect();
       span.addEvent("daemon.connection.disconnect_requested");
+      this.scopeAttestationSocket.connectionClosed();
+      releaseScopeAttestationSocket(this.scopeAttestationSocket);
       // The runtime process ledger is written in the machine dir: its last
       // updates land before the stop resolves and the lock is released.
       await this.runtimeProcessLedgerService.settle();
@@ -4987,6 +5506,43 @@ export class DaemonCore {
     ) {
       throw new Error("MIGRATION_TRANSFER_LEASE_INVALID");
     }
+    // A scheme this daemon does not know is refused rather than sent plaintext.
+    if (
+      lease.bundleEncryption !== undefined
+      && (
+        !lease.bundleEncryption
+        || typeof lease.bundleEncryption !== "object"
+        || lease.bundleEncryption.scheme !== AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME
+      )
+    ) {
+      throw new Error("MIGRATION_TRANSFER_LEASE_INVALID");
+    }
+  }
+
+  /** The phase-2 switch (DAEMON_REQUIRES_MIGRATION_BUNDLE_ENCRYPTION); options only in tests. */
+  private migrationBundleEncryptionRequired(): boolean {
+    return this.options.requireMigrationBundleEncryption ?? DAEMON_REQUIRES_MIGRATION_BUNDLE_ENCRYPTION;
+  }
+
+  /**
+   * Phase 2 (§6.2): a plaintext lease or manifest fails with
+   * MIGRATION_BUNDLE_ENCRYPTION_REQUIRED, decided here alone. The lease's word
+   * about the other Computer only picks the log line's wording and the trace
+   * attribute; it never lets a plaintext migration through.
+   */
+  private refusePlaintextMigration(lease: AgentMigrationTransportLeaseMessage, what: "lease" | "manifest"): Error {
+    const peer = lease.peerAcceptsBundleEncryption;
+    logger.warn(
+      `[Daemon] Migration ${lease.migrationRef}: refused a plaintext ${what}; this Computer requires an encrypted bundle`
+      + (peer === false ? " (the other Computer needs a Raft update)" : ""),
+    );
+    this.recordDaemonEvent("daemon.migration_transport.resumable", {
+      ...migrationTraceIdentityAttrs(lease, "transfer"),
+      outcome: "plaintext_refused",
+      bundle_encryption: "none",
+      ...(typeof peer === "boolean" ? { peer_accepts_bundle_encryption: peer } : {}),
+    }, "error");
+    return new Error("MIGRATION_BUNDLE_ENCRYPTION_REQUIRED");
   }
 
   private handleMigrationTransportLease(lease: AgentMigrationTransportLeaseMessage): void {
@@ -5111,6 +5667,16 @@ export class DaemonCore {
         }, "error", span.context);
         try {
           await this.reportMigrationTransportLost(lease, err);
+          if (lease.role === "target" && lease.bundleEncryption) {
+            // Only once the report landed: the Server then fails the migration
+            // and never re-issues this generation, so the key has nothing left
+            // to open. An undelivered report leaves the migration active, and
+            // a reconnect re-issues the same generation (reissue_target_lease),
+            // which needs this key; the janitor removes it if that never comes.
+            await removeAgentMigrationTargetKey(
+              agentMigrationTransportKeyPath(this.slockHome, lease.migrationId, lease.transportGeneration),
+            ).catch(() => undefined);
+          }
         } catch (reportErr) {
           logger.error("[Slock Daemon] Failed to report migration transport loss", reportErr);
           this.recordDaemonEvent("daemon.migration_transport.object_store", {
@@ -5133,8 +5699,18 @@ export class DaemonCore {
     lease: AgentMigrationTransportLeaseMessage,
     run: MigrationTransferRunState,
   ): Promise<void> {
+    // Before anything else: a source refused here has not stopped its agent.
+    if (!lease.bundleEncryption && this.migrationBundleEncryptionRequired()) {
+      throw this.refusePlaintextMigration(lease, "lease");
+    }
     if (lease.role === "source") {
-      await this.uploadResumableMigrationBundle(lease, run.controller.signal);
+      let uploaded = false;
+      try {
+        await this.uploadResumableMigrationBundle(lease, run.controller.signal);
+        uploaded = true;
+      } finally {
+        this.endMigrationSourceRun(lease, uploaded);
+      }
       return;
     }
     await this.downloadAndCommitResumableMigrationBundle(lease, run);
@@ -5264,84 +5840,572 @@ export class DaemonCore {
     const launchId = this.agentHosts.getAgentLaunchId(lease.agentId) ?? "none";
     const sessionId = this.agentHosts.getAgentSessionId(lease.agentId) ?? "none";
     const workspacePath = path.join(this.agentsDataDir, lease.agentId);
-    // Before the export reads the ignore files (and before the size check
-    // below), so it applies the new lines.
-    const userIgnoreReceipt = await this.writeMigrationUserIgnoreAdditions(lease, workspacePath);
-    signal.throwIfAborted();
-    // A move that cannot fit fails here, while the agent still runs, instead of
-    // after the stop and a long pack. Same error and wire format as the checks
-    // while packing (the largest paths for the "leave out" choice included).
-    await this.checkMigrationWorkspaceMayFit(lease, workspacePath, signal);
-    await this.stopMigrationSourceAgent(lease, signal);
-    if (this.agentHosts.getRunningAgentIds().includes(lease.agentId)) {
-      throw new Error("MIGRATION_SOURCE_QUIESCE_FAILED");
-    }
-    const quiesceResponse = await daemonFetch(
-      this.migrationResumableControlUrl(lease, "/source-quiesced"),
-      {
-        method: "POST",
-        headers: {
-          ...this.migrationResumableControlHeaders(lease),
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          receipt: {
-            schemaVersion: "agent-migration-quiesce/v1",
-            migrationId: lease.migrationId,
-            migrationGeneration: lease.transportGeneration,
-            agentId: lease.agentId,
-            sourceMachineId: lease.sourceMachineId,
-            sourceRuntimeState: "stopped",
-            stoppedAt: currentDate().toISOString(),
-            actor: "migration",
-            launchSessionIdentity: `launch:${launchId}:session:${sessionId}`,
-            expectedRuntimeRevision: String(lease.expectedMigrationRevision),
+    // Two-pass move: /precopy/begin is the first step on the lease (the
+    // Server ends a pass 1 not begun within the ordinary prep window). A
+    // result here already means single pass (closed, not offered, restarted).
+    const precopyDeps = migrationSourceRunsPrecopy(this.serverAcceptsMigrationPrecopy(), lease)
+      ? this.migrationSourcePrecopyDeps(lease, workspacePath)
+      : null;
+    let precopy: AgentMigrationPrecopyResult | null = null;
+    // Phase 0 (#wg-agent-migration:#32), measuring only: the size check's
+    // listing goes to the generation's state directory, outside the workspace,
+    // and is removed when this run ends (with the generation otherwise).
+    const phase0ChangeListingPath = migrationSummaryMayReportPhase0Measure(this.serverAcceptsMigrationPhase0Measure(), lease)
+      ? path.join(agentMigrationGenerationRootPath(this.slockHome, lease.migrationId, lease.transportGeneration), AGENT_MIGRATION_CHANGE_LISTING_FILE)
+      : undefined;
+    let phase0Measure: AgentMigrationPhase0MeasureStart | undefined;
+    let sealer: AgentMigrationBundleSealer | null = null;
+    let precopyDelta: AgentMigrationPrecopyDeltaPlanner | null = null;
+    try {
+      if (precopyDeps) precopy = await beginAgentMigrationPrecopy(precopyDeps, signal);
+      // Before the export reads the ignore files (and before the size check
+      // below), so it applies the new lines.
+      const userIgnoreReceipt = await this.writeMigrationUserIgnoreAdditions(lease, workspacePath);
+      signal.throwIfAborted();
+      // A move that cannot fit fails here, while the agent still runs, instead of
+      // after the stop and a long pack. Same error and wire format as the checks
+      // while packing (the largest paths for the "leave out" choice included).
+      phase0Measure = await this.checkMigrationWorkspaceMayFit(lease, workspacePath, signal, phase0ChangeListingPath);
+      // Pass 1 (§C2): after the size check, before the drain, with the agent
+      // running and its messages delivered. It never fails the move; given
+      // up, the move is single pass.
+      if (precopyDeps && !precopy) precopy = await runAgentMigrationPrecopyPass1(precopyDeps, signal);
+      // Encrypted generation: the target's public key comes first, while the
+      // agent still runs; a target that never posts one, or a key that cannot
+      // be wrapped to, fails the move here with the agent untouched. Pass 2
+      // gets its own DK and runSalt (§00.6 (2)), to the same target key.
+      sealer = lease.bundleEncryption ? await this.createMigrationBundleSealer(lease, signal) : null;
+      // Pass 2 of a two-pass move whose target staged pass 1 is a delta of
+      // it, with every file hashed after the stop (§00.6 (1)). Its planner
+      // opens here, before the stop: it reads pass 1's whole manifest and
+      // checks that the deletion list cannot outgrow what the target takes
+      // (Archer, #17755 3 and 4). A manifest it cannot vouch for makes the
+      // bundle whole (no `precopy` ref): the target then drops its staging
+      // and places it as a single pass.
+      precopyDelta = precopy?.staged && precopy.manifestPath && precopy.controlSha256
+        ? await this.openMigrationPrecopyDelta(lease, workspacePath, precopy.manifestPath, precopy.controlSha256)
+        : null;
+      // A delta packs only part of the workspace, so the Phase 0 measure
+      // (measuring only) cannot run beside it and the bundle refuses both:
+      // pass 2 drops it (Archer, #17755 1).
+      if (precopyDelta && phase0Measure) {
+        phase0Measure.regenerable?.stop.abort();
+        phase0Measure = undefined;
+      }
+      await this.stopMigrationSourceAgent(migrationLeaseAfterPrecopy(lease, precopy), signal);
+      if (this.agentHosts.getRunningAgentIds().includes(lease.agentId)) {
+        throw new Error("MIGRATION_SOURCE_QUIESCE_FAILED");
+      }
+      const quiesceResponse = await daemonFetch(
+        this.migrationResumableControlUrl(lease, "/source-quiesced"),
+        {
+          method: "POST",
+          headers: {
+            ...this.migrationResumableControlHeaders(lease),
+            "Content-Type": "application/json",
           },
-        }),
-        signal,
-      },
-    );
-    if (!quiesceResponse.ok) {
-      throw await migrationStepResponseError(
-        "MIGRATION_SOURCE_QUIESCE_REPORT_FAILED",
-        quiesceResponse,
-        "source_quiesce",
+          body: JSON.stringify({
+            receipt: {
+              schemaVersion: "agent-migration-quiesce/v1",
+              migrationId: lease.migrationId,
+              migrationGeneration: lease.transportGeneration,
+              agentId: lease.agentId,
+              sourceMachineId: lease.sourceMachineId,
+              sourceRuntimeState: "stopped",
+              stoppedAt: currentDate().toISOString(),
+              actor: "migration",
+              launchSessionIdentity: `launch:${launchId}:session:${sessionId}`,
+              expectedRuntimeRevision: String(lease.expectedMigrationRevision),
+            },
+          }),
+          signal,
+        },
       );
-    }
+      if (!quiesceResponse.ok) {
+        throw await migrationStepResponseError(
+          "MIGRATION_SOURCE_QUIESCE_REPORT_FAILED",
+          quiesceResponse,
+          "source_quiesce",
+        );
+      }
 
-    signal.throwIfAborted();
-    const streamed = await streamAgentMigrationResumableBundle({
-      agentId: lease.agentId,
+      signal.throwIfAborted();
+      const streamed = await streamAgentMigrationResumableBundle({
+        agentId: lease.agentId,
+        migrationId: lease.migrationId,
+        migrationGeneration: lease.transportGeneration,
+        leaseId: lease.leaseId,
+        sourceMachineId: lease.sourceMachineId,
+        targetMachineId: lease.targetMachineId,
+        workspacePath,
+        maxBytes: lease.maxBytes,
+        signal,
+        onProgress: this.createMigrationSourceProgressReporter(lease, signal, userIgnoreReceipt),
+        reportIgnoredBySource: () => migrationSummaryMayReportIgnoreSources(this.serverAcceptsMigrationIgnoreSources(), lease),
+        reportIgnoredPartial: () => migrationSummaryMayReportIgnoredPartial(this.serverAcceptsMigrationIgnoredPartial(), lease),
+        reportSkippedUnreadable: () => migrationSummaryMayReportSkippedUnreadable(this.serverAcceptsMigrationSkippedUnreadable(), lease),
+        reportIgnoreLinesNotApplied: () => migrationSummaryMayReportIgnoreLinesNotApplied(this.serverAcceptsMigrationIgnoreLinesNotApplied(), lease),
+        reportIncludedLargest: () => migrationSummaryMayReportIncludedLargest(this.serverAcceptsMigrationIncludedLargest(), lease),
+        ...(phase0Measure ? { phase0Measure } : {}),
+        reportPhase0Measure: () => migrationSummaryMayReportPhase0Measure(this.serverAcceptsMigrationPhase0Measure(), lease),
+        // Read once the packing walk is over (the planner has finished: every count is final).
+        precopySummary: () => migrationSummaryPrecopy(this.serverAcceptsMigrationPrecopy(), lease, precopy, precopyDelta?.summary() ?? null),
+        ...(precopyDelta ? { precopyDelta } : {}),
+        ...(sealer ? { encryption: sealer } : {}),
+        uploadChunk: (chunk, bytes) => this.uploadStreamedMigrationChunk(lease, chunk, bytes, signal),
+      });
+      if (precopyDelta) this.recordMigrationPrecopyDelta(lease, precopyDelta, streamed.control);
+      if (streamed.resizedEntryCount > 0) {
+        logger.warn(
+          `[Daemon] Migration ${lease.migrationRef}: ${streamed.resizedEntryCount} file(s) changed size while packing `
+          + `and were cut or zero-padded to their listed size: ${streamed.resizedEntries.join(", ")}`,
+        );
+      }
+      if (streamed.ignoreLinesNotApplied.length > 0) {
+        const shown = streamed.ignoreLinesNotApplied.slice(0, 10)
+          .map((entry) => `${entry.source}:${entry.reason}:${JSON.stringify(entry.line)}`);
+        logger.warn(
+          `[Daemon] Migration ${lease.migrationRef}: ${streamed.ignoreLinesNotApplied.length} ignore-file line(s) were not applied: `
+          + `${shown.join(", ")}${streamed.ignoreLinesNotApplied.length > shown.length ? ", ..." : ""}`,
+        );
+      }
+      if (streamed.includedLargest.length > 0) {
+        logger.info(
+          `[Daemon] Migration ${lease.migrationRef}: largest moved paths: `
+          + streamed.includedLargest.map((entry) => `${JSON.stringify(entry.path)}=${entry.bytes}B/${entry.fileCount}f`).join(", "),
+        );
+      }
+      if (streamed.phase0Measure) this.recordMigrationPhase0Measure(lease, streamed.phase0Measure);
+      await this.registerAndCompleteResumableUpload(lease, streamed, signal);
+      // A delta's target checks it against the final manifest and may ask
+      // for entries again before the flip (§00.6 (1)); this run answers.
+      if (precopyDelta) {
+        const metadata = await precopyDelta.finish();
+        await this.serveMigrationPrecopyRetransmits(lease, workspacePath, precopyDelta.finalManifestPath, metadata.final.manifestSha256, signal);
+      }
+    } finally {
+      // DK and CK go with the run; nothing of them was written anywhere.
+      sealer?.dispose();
+      phase0Measure?.regenerable?.stop.abort();
+      if (phase0ChangeListingPath) await removeAgentMigrationChangeListing(phase0ChangeListingPath);
+      // Both manifests go with the run; the planner first closes its cursor
+      // over pass 1's (an open file cannot be removed on Windows).
+      if (precopyDelta) await precopyDelta.discard();
+      if (precopy?.manifestPath) await removeAgentMigrationPrecopyManifest(precopy.manifestPath);
+      // Only a crash leaves the restart marker behind (a lease re-issued to
+      // this process is not a restart).
+      if (precopyDeps) await removeAgentMigrationPrecopySourceMarker(precopyDeps.stateDir);
+    }
+  }
+
+  /**
+   * Pass 2's planner over pass 1's manifest (agentMigrationPrecopyDelta.ts),
+   * or null when that manifest cannot be read (traced; the bundle is whole).
+   */
+  private async openMigrationPrecopyDelta(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+    manifestPath: string,
+    pass1ControlSha256: string,
+  ): Promise<AgentMigrationPrecopyDeltaPlanner | null> {
+    try {
+      const workspace = await lstat(workspacePath, { bigint: true });
+      return await AgentMigrationPrecopyDeltaPlanner.open({
+        manifestPath,
+        pass1ControlSha256,
+        migrationId: lease.migrationId,
+        migrationGeneration: lease.transportGeneration,
+        workspaceDev: workspace.dev,
+        finalManifestPath: path.join(
+          agentMigrationGenerationRootPath(this.slockHome, lease.migrationId, lease.transportGeneration),
+          AGENT_MIGRATION_PRECOPY_FINAL_FILE,
+        ),
+      });
+    } catch (error) {
+      this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome: "delta_unavailable",
+        error_class: errorClassOf(error),
+      }, "error");
+      return null;
+    }
+  }
+
+  /** Pass 2's delta, traced (counts only, never a path). */
+  private recordMigrationPrecopyDelta(
+    lease: AgentMigrationTransportLeaseMessage,
+    delta: AgentMigrationPrecopyDeltaPlanner,
+    control: AgentMigrationControlManifest,
+  ): void {
+    const counts = delta.summary();
+    this.recordDaemonEvent("daemon.migration_transport.precopy", {
+      ...migrationTraceIdentityAttrs(lease, "precopy"),
+      outcome: "delta_packed",
+      final_entry_count: counts.finalEntryCount,
+      final_file_bytes: counts.finalFileBytes,
+      kept_count: counts.keptCount,
+      kept_bytes: counts.keptBytes,
+      deleted_count: counts.deletedCount,
+      ...Object.fromEntries(Object.entries(counts.sentByReason).map(([reason, count]) => [`sent_${reason}_count`, count])),
+      hashed_bytes: counts.hashedBytes,
+      hash_ms: counts.hashMs,
+      delta_entry_count: control.archive.entryCount,
+      delta_bytes: control.archive.expandedBytes,
+    });
+  }
+
+  /**
+   * Pass 1 of a two-pass move, wired to this daemon (agentMigrationPrecopySource.ts):
+   * its routes under /resumable/precopy/ and its own bundle. Pass-1 retries
+   * and waits stop at the budget's end (`precopy.deadlineAt`), not the lease's.
+   */
+  private migrationSourcePrecopyDeps(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+  ): AgentMigrationPrecopySourceDeps {
+    const deadlineAtMs = Date.parse(lease.precopy!.deadlineAt);
+    const pass1Lease: AgentMigrationTransportLeaseMessage = {
+      ...lease,
+      expiresAt: new Date(Math.min(Date.parse(lease.expiresAt), deadlineAtMs)).toISOString(),
+    };
+    return {
       migrationId: lease.migrationId,
       migrationGeneration: lease.transportGeneration,
-      leaseId: lease.leaseId,
-      sourceMachineId: lease.sourceMachineId,
-      targetMachineId: lease.targetMachineId,
       workspacePath,
-      maxBytes: lease.maxBytes,
+      stateDir: agentMigrationGenerationRootPath(this.slockHome, lease.migrationId, lease.transportGeneration),
+      deadlineAtMs,
+      // migrationSourceRunsPrecopy: a precopy lease has one.
+      leaseSourceDrainUntilMs: Date.parse(lease.sourceDrainUntil!),
+      begin: (signal) => this.postMigrationPrecopyBegin(lease, signal),
+      buildAndUpload: (manifest, signal) => this.uploadMigrationPrecopyBundle(pass1Lease, workspacePath, manifest, signal),
+      readStaged: (signal) => this.readMigrationPrecopyStaged(lease, signal),
+      end: (body, signal) => this.postMigrationPrecopyEnd(lease, body, signal),
+      trace: (outcome, attrs) => this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome,
+        ...attrs,
+      }, outcome.endsWith("_failed") ? "error" : "ok"),
+      nowMs: currentTimeMs,
+    };
+  }
+
+  private async postMigrationPrecopyBegin(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<AgentMigrationPrecopyBeginAnswer> {
+    const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/begin"), {
+      method: "POST",
+      headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+      body: JSON.stringify({ migrationGeneration: lease.transportGeneration }),
       signal,
-      onProgress: this.createMigrationSourceProgressReporter(lease, signal, userIgnoreReceipt),
-      reportIgnoredBySource: () => migrationSummaryMayReportIgnoreSources(this.serverAcceptsMigrationIgnoreSources(), lease),
-      reportIgnoredPartial: () => migrationSummaryMayReportIgnoredPartial(this.serverAcceptsMigrationIgnoredPartial(), lease),
-      reportSkippedUnreadable: () => migrationSummaryMayReportSkippedUnreadable(this.serverAcceptsMigrationSkippedUnreadable(), lease),
-      reportIgnoreLinesNotApplied: () => migrationSummaryMayReportIgnoreLinesNotApplied(this.serverAcceptsMigrationIgnoreLinesNotApplied(), lease),
-      uploadChunk: (chunk, bytes) => this.uploadStreamedMigrationChunk(lease, chunk, bytes, signal),
     });
-    if (streamed.resizedEntryCount > 0) {
-      logger.warn(
-        `[Daemon] Migration ${lease.migrationRef}: ${streamed.resizedEntryCount} file(s) changed size while packing `
-        + `and were cut or zero-padded to their listed size: ${streamed.resizedEntries.join(", ")}`,
-      );
+    if (response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return { kind: "begun" };
     }
-    if (streamed.ignoreLinesNotApplied.length > 0) {
-      const shown = streamed.ignoreLinesNotApplied.slice(0, 10)
-        .map((entry) => `${entry.source}:${entry.reason}:${JSON.stringify(entry.line)}`);
-      logger.warn(
-        `[Daemon] Migration ${lease.migrationRef}: ${streamed.ignoreLinesNotApplied.length} ignore-file line(s) were not applied: `
-        + `${shown.join(", ")}${streamed.ignoreLinesNotApplied.length > shown.length ? ", ..." : ""}`,
-      );
+    if (response.status === 409) {
+      const body = await response.clone().json().catch(() => null) as { code?: unknown; sourceDrainUntil?: unknown } | null;
+      if (body?.code === "migration_precopy_not_offered") return { kind: "not_offered" };
+      if (body?.code === "migration_precopy_closed") {
+        const drainUntil = typeof body.sourceDrainUntil === "string" && Number.isFinite(Date.parse(body.sourceDrainUntil))
+          ? body.sourceDrainUntil
+          : null;
+        return { kind: "closed", sourceDrainUntil: drainUntil };
+      }
     }
-    await this.registerAndCompleteResumableUpload(lease, streamed, signal);
+    throw await migrationStepResponseError("MIGRATION_PRECOPY_BEGIN_FAILED", response, "precopy");
+  }
+
+  private async postMigrationPrecopyEnd(
+    lease: AgentMigrationTransportLeaseMessage,
+    body: Parameters<AgentMigrationPrecopySourceDeps["end"]>[0],
+    signal: AbortSignal,
+  ): Promise<AgentMigrationPrecopyEndAnswer> {
+    const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/end"), {
+      method: "POST",
+      headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+      body: JSON.stringify({ migrationGeneration: lease.transportGeneration, ...body }),
+      signal,
+    });
+    if (!response.ok) throw await migrationStepResponseError("MIGRATION_PRECOPY_END_FAILED", response, "precopy");
+    const answer = await response.json() as { sourceDrainUntil?: unknown };
+    const drainUntil = typeof answer.sourceDrainUntil === "string" && Number.isFinite(Date.parse(answer.sourceDrainUntil))
+      ? answer.sourceDrainUntil
+      : null;
+    return { sourceDrainUntil: drainUntil };
+  }
+
+  /** GET /precopy/control?role=source: whether the target staged pass 1; null to poll again. */
+  private async readMigrationPrecopyStaged(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<{ targetStagedAt: string | null; precopyEndedAt: string | null } | null> {
+    const url = this.migrationResumableControlUrl(lease, "/precopy/control");
+    url.searchParams.set("role", "source");
+    const response = await daemonFetch(url, { method: "GET", headers: this.migrationResumableControlHeaders(lease), signal });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    const body = await response.json() as { targetStagedAt?: unknown; precopyEndedAt?: unknown };
+    return {
+      targetStagedAt: typeof body.targetStagedAt === "string" ? body.targetStagedAt : null,
+      precopyEndedAt: typeof body.precopyEndedAt === "string" ? body.precopyEndedAt : null,
+    };
+  }
+
+  /**
+   * Pass 1's bundle (§C2, §C8): the same streaming packer as pass 2, with the
+   * manifest recorded as it packs, uploaded to pass 1's own chunk set, sealed
+   * with its own DK and runSalt when the generation is encrypted (§00.6 (2):
+   * one target key per generation, a fresh sealer per pass). Then its control
+   * (/precopy/control: every chunk must already have its receipt) and
+   * /precopy/upload-complete. The summary flags are left off: pass 2's
+   * summary is the move's.
+   */
+  private async uploadMigrationPrecopyBundle(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+    manifest: AgentMigrationPrecopyManifestWriter,
+    signal: AbortSignal,
+  ): Promise<{ controlSha256: string }> {
+    const sealer = lease.bundleEncryption ? await this.createMigrationBundleSealer(lease, signal) : null;
+    try {
+      const streamed = await streamAgentMigrationResumableBundle({
+        agentId: lease.agentId,
+        migrationId: lease.migrationId,
+        migrationGeneration: lease.transportGeneration,
+        leaseId: lease.leaseId,
+        sourceMachineId: lease.sourceMachineId,
+        targetMachineId: lease.targetMachineId,
+        workspacePath,
+        maxBytes: lease.maxBytes,
+        signal,
+        precopyManifest: manifest,
+        ...(sealer ? { encryption: sealer } : {}),
+        uploadChunk: (chunk, bytes) => this.uploadStreamedMigrationChunk(lease, chunk, bytes, signal, "/precopy"),
+      });
+      signal.throwIfAborted();
+      const controlResponse = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/control"), {
+        method: "POST",
+        headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+        body: JSON.stringify({ control: streamed.control }),
+        signal,
+      });
+      if (!controlResponse.ok) {
+        throw await migrationStepResponseError("MIGRATION_CONTROL_REGISTER_FAILED", controlResponse, "precopy");
+      }
+      const registered = await controlResponse.json() as { controlSha256?: unknown; missingChunkIndexes?: unknown };
+      if (registered.controlSha256 !== streamed.controlSha256) throw new Error("MIGRATION_CONTROL_DIGEST_MISMATCH");
+      if (!Array.isArray(registered.missingChunkIndexes) || registered.missingChunkIndexes.length > 0) {
+        throw new Error("MIGRATION_CHUNKS_MISSING");
+      }
+      signal.throwIfAborted();
+      const completed = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/upload-complete"), {
+        method: "POST",
+        headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          migrationGeneration: lease.transportGeneration,
+          leaseId: lease.leaseId,
+          controlSha256: streamed.controlSha256,
+        }),
+        signal,
+      });
+      if (!completed.ok) throw await migrationStepResponseError("MIGRATION_UPLOAD_COMPLETE_FAILED", completed, "precopy");
+      await completed.body?.cancel().catch(() => undefined);
+      this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome: "upload_complete",
+        bundle_encryption: streamed.control.encryption ? "aead-v1" : "none",
+        chunk_count: streamed.control.bundle.chunks.length,
+        bundle_size_bucket: migrationObjectStoreBundleSizeBucket(streamed.control.bundle.totalBytes),
+        resized_count: streamed.resizedEntryCount,
+      });
+      return { controlSha256: streamed.controlSha256 };
+    } finally {
+      // Pass 1's DK goes with it; pass 2 makes its own.
+      sealer?.dispose();
+    }
+  }
+
+  /** The Phase 0 measures, traced whether or not the summary carries them (counts only, never a path). */
+  private recordMigrationPhase0Measure(lease: AgentMigrationTransportLeaseMessage, measures: AgentMigrationPhase0Measures): void {
+    const change = measures.changeMeasure;
+    const classes = measures.classBytes;
+    const hashes = measures.hashMeasure;
+    this.recordDaemonEvent("daemon.migration_transport.phase0_measure", {
+      ...migrationTraceIdentityAttrs(lease, "phase0_measure"),
+      outcome: change ? "measured" : "measured_without_change",
+      ...(change
+        ? {
+          change_window_ms: change.windowMs,
+          ...(change.finishMs !== undefined ? { change_finish_ms: change.finishMs } : {}),
+          changed_file_count: change.changedFileCount,
+          changed_bytes: change.changedBytes,
+          new_file_count: change.newFileCount,
+          new_bytes: change.newBytes,
+          deleted_file_count: change.deletedFileCount,
+          renamed_likely_file_count: change.renamedLikelyFileCount,
+          renamed_likely_bytes: change.renamedLikelyBytes,
+          ...Object.fromEntries(change.lookback.flatMap((window) => [
+            [`lookback_${window.minutes}m_file_count`, window.fileCount],
+            [`lookback_${window.minutes}m_bytes`, window.bytes],
+          ])),
+        }
+        : {}),
+      ...(classes
+        ? {
+          regenerable_bytes: classes.regenerable.bytes,
+          regenerable_file_count: classes.regenerable.fileCount,
+          regenerable_partial: classes.regenerable.partial === true,
+          ignored_bytes: classes.ignored.bytes,
+          ignored_file_count: classes.ignored.fileCount,
+          git_metadata_bytes: classes.gitMetadata.bytes,
+          git_metadata_file_count: classes.gitMetadata.fileCount,
+          unique_bytes: classes.unique.bytes,
+          unique_file_count: classes.unique.fileCount,
+        }
+        : {}),
+      ...(hashes ? { hashed_bytes: hashes.bytes, hashed_file_count: hashes.fileCount, hash_ms: hashes.ms } : {}),
+    });
+  }
+
+  /**
+   * Source, encrypted generation (§4.2 step 3): waits for the target's public
+   * key (GET /target-key, 409 until the target posted it; until the lease
+   * expires: MIGRATION_TARGET_KEY_WAIT_TIMEOUT), then makes this run's fresh
+   * DK, runSalt and ephemeral key and wraps DK to it. A key that is not 32
+   * bytes of X25519, or gives an all-zero shared secret, is
+   * MIGRATION_BUNDLE_KEY_WRAP_FAILED. Both before the agent is stopped.
+   */
+  private async createMigrationBundleSealer(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<AgentMigrationBundleSealer> {
+    const startedAtMs = currentTimeMs();
+    let recipientPublicKey: string;
+    try {
+      recipientPublicKey = await pollMigrationResumableControl({
+        expiresAtMs: Date.parse(lease.expiresAt),
+        signal,
+        poll: () => this.fetchMigrationTargetKeyOnce(lease, signal),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.message === "MIGRATION_LEASE_EXPIRED") {
+        throw new Error("MIGRATION_TARGET_KEY_WAIT_TIMEOUT");
+      }
+      throw error;
+    }
+    this.recordDaemonEvent("daemon.migration_transport.resumable", {
+      ...migrationTraceIdentityAttrs(lease, "target_key_wait"),
+      outcome: "target_key_received",
+      bundle_encryption: "aead-v1",
+      duration_ms: currentTimeMs() - startedAtMs,
+    });
+    try {
+      return createAgentMigrationBundleSealer({
+        identity: {
+          migrationId: lease.migrationId,
+          migrationGeneration: lease.transportGeneration,
+          leaseId: lease.leaseId,
+          agentId: lease.agentId,
+          sourceMachineId: lease.sourceMachineId,
+          targetMachineId: lease.targetMachineId,
+        },
+        recipientPublicKey,
+      });
+    } catch (error) {
+      if (error instanceof AgentMigrationBundleKeyWrapError) throw error;
+      // Whatever else went wrong, nothing of the key is in the message.
+      throw new AgentMigrationBundleKeyWrapError();
+    }
+  }
+
+  /** One target-key poll: the public key once the target posted it, null to poll again; throws to stop. */
+  private async fetchMigrationTargetKeyOnce(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    const url = this.migrationResumableControlUrl(lease, "/target-key");
+    url.searchParams.set("role", "source");
+    const response = await daemonFetch(url, {
+      method: "GET",
+      headers: this.migrationResumableControlHeaders(lease),
+      signal,
+    });
+    if (response.ok) {
+      const body = await response.json() as { publicKey?: unknown; migrationGeneration?: unknown };
+      // The Server always names the generation; a missing one is not a match.
+      if (body.migrationGeneration !== lease.transportGeneration) {
+        throw new Error("MIGRATION_GENERATION_STALE");
+      }
+      // Checked (length, X25519) when the sealer is made.
+      if (typeof body.publicKey !== "string") throw new AgentMigrationBundleKeyWrapError();
+      return body.publicKey;
+    }
+    // Only "not posted yet" is worth waiting for among 409s; any other (the
+    // move ended, or is not encrypted after all) fails now with its own code
+    // instead of at the lease's end as a wait timeout.
+    if (response.status === 409) {
+      const answer = await response.clone().json().catch(() => null) as { code?: unknown } | null;
+      if (typeof answer?.code === "string" && answer.code.toUpperCase() === "MIGRATION_TARGET_KEY_PENDING") {
+        await response.body?.cancel().catch(() => undefined);
+        return null;
+      }
+    } else if (isRetryableMigrationObjectStoreDownloadStatus(response.status)) {
+      await response.body?.cancel().catch(() => undefined);
+      return null;
+    }
+    throw await migrationStepResponseError("MIGRATION_TARGET_KEY_WAIT_FAILED", response, "target_key_wait");
+  }
+
+  /**
+   * Target, encrypted generation (§4.2 step 2, §5.4, §5.7): this generation's
+   * key pair, read back after a restart or made now (written to its 0600 file
+   * before it is posted), and posted to the Server (idempotent for the same
+   * key). The key files of the migration's other generations go. A key made
+   * now that the Server refuses as a conflict means the one it holds was lost:
+   * MIGRATION_TARGET_KEY_LOST.
+   */
+  private async prepareMigrationTargetKey(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<{ keyPair: AgentMigrationTargetKeyPair; keyPath: string }> {
+    const identity = {
+      slockHome: this.slockHome,
+      migrationId: lease.migrationId,
+      migrationGeneration: lease.transportGeneration,
+    };
+    await removeOtherGenerationTargetKeys(identity);
+    const { keyPair, created, keyPath } = await loadOrCreateAgentMigrationTargetKey(identity);
+    const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/target-key"), {
+      method: "POST",
+      headers: {
+        ...this.migrationResumableControlHeaders(lease),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        migrationGeneration: lease.transportGeneration,
+        leaseId: lease.leaseId,
+        publicKey: keyPair.publicKey,
+      }),
+      signal,
+    });
+    if (!response.ok) {
+      const error = await migrationStepResponseError("MIGRATION_TARGET_KEY_REGISTER_FAILED", response, "target_key_register");
+      if (created && error.message === "MIGRATION_TARGET_KEY_CONFLICT") {
+        await removeAgentMigrationTargetKey(keyPath).catch(() => undefined);
+        throw new AgentMigrationTargetKeyLostError();
+      }
+      throw error;
+    }
+    await response.body?.cancel().catch(() => undefined);
+    this.recordDaemonEvent("daemon.migration_transport.resumable", {
+      ...migrationTraceIdentityAttrs(lease, "target_key_register"),
+      outcome: created ? "target_key_created" : "target_key_reused",
+      bundle_encryption: "aead-v1",
+    });
+    return { keyPair, keyPath };
   }
 
   /**
@@ -5386,22 +6450,126 @@ export class DaemonCore {
   private async stopMovingAgent(lease: AgentMigrationTransportLeaseMessage): Promise<void> {
     const { agentId } = lease;
     const workerHost = this.workerHost;
+    this.beginMigrationSourceRun(lease);
     workerHost?.parentMoving(agentId, MIGRATION_SOURCE_WORKERS_END_MAX_MS);
     try {
       await this.agentHosts.stopAgent(agentId, { wait: true, silent: true });
     } catch (err) {
       workerHost?.parentMoveCancelled(agentId);
+      this.endMigrationSourceRun(lease, false);
       throw err;
     }
+    // Stopped for the move: its reminders no longer fire or retry here (the
+    // Server refuses them while it moves and once it has moved). The move's
+    // end asks for them again if it stays (endMigrationSourceMoving).
+    this.localScheduleRuntime.onAgentMovingAway(agentId);
     if (!workerHost) return;
     const ended = await workerHost.endWorkersForMove(agentId);
-    if (ended.count === 0) return;
+    // What its Workers handed back, its unread Worker items and their notes move with its workspace
+    // (workerMovedHandBack.ts); a Worker whose end ran past the deadline writes after this, and that stays here.
+    let packed = { handBack: 0, items: 0, notes: 0 };
+    try {
+      packed = workerHost.packHandBackForMove(agentId);
+    } catch (err) {
+      logger.warn(`[Agent ${agentId}] Worker hand-back not packed for the move: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (ended.count === 0 && packed.handBack + packed.items + packed.notes === 0) return;
     this.recordDaemonEvent("daemon.migration_transport.source_workers_ended", {
       ...migrationTraceIdentityAttrs(lease, "source_workers_ended"),
       count: ended.count,
       timed_out: ended.timedOut,
       waited_ms: ended.waitedMs,
+      hand_back_packed_count: packed.handBack,
+      items_packed_count: packed.items,
+      notes_packed_count: packed.notes,
     }, ended.timedOut ? "error" : "ok");
+  }
+
+  private migrationSourceRunKey(lease: Pick<AgentMigrationTransportLeaseMessage, "migrationId" | "transportGeneration">): string {
+    return `${lease.migrationId}\u0000${lease.transportGeneration}`;
+  }
+
+  /** The move's stop begins (migrationSourceMoving). */
+  private beginMigrationSourceRun(lease: AgentMigrationTransportLeaseMessage): void {
+    const moving = this.migrationSourceMoving.get(lease.agentId) ?? { runs: new Set<string>(), release: null, cutoverWait: null, uploadedRun: null };
+    if (moving.cutoverWait) clearTimeout(moving.cutoverWait);
+    moving.cutoverWait = null;
+    moving.uploadedRun = null;
+    moving.runs.add(this.migrationSourceRunKey(lease));
+    // Let go and moved again: this move owns it now (no re-send after a ready while it is moving). One not sent on
+    // this hold connection is kept for this move's end.
+    const unsent = this.migrationSourceUnsentReleases.get(lease.agentId);
+    this.migrationSourceUnsentReleases.delete(lease.agentId);
+    if (unsent && unsent.sentOn !== this.migrationSourceHoldConnection) moving.release ??= unsent.release;
+    this.migrationSourceMoving.set(lease.agentId, moving);
+  }
+
+  /**
+   * A source run (or the move's stop) ended. Another run of the agent still
+   * holds it; otherwise a run that uploaded waits for the cutover, any other
+   * end lets the agent go at once (it stays here).
+   */
+  private endMigrationSourceRun(lease: AgentMigrationTransportLeaseMessage, uploaded: boolean): void {
+    const moving = this.migrationSourceMoving.get(lease.agentId);
+    if (!moving || !moving.runs.delete(this.migrationSourceRunKey(lease)) || moving.runs.size > 0) return;
+    if (!uploaded) {
+      this.endMigrationSourceMoving(lease.agentId, "stayed");
+      return;
+    }
+    moving.uploadedRun = this.migrationSourceRunKey(lease);
+    moving.cutoverWait = setTimeout(() => this.endMigrationSourceMoving(lease.agentId, "cutover_wait_over"), MIGRATION_SOURCE_CUTOVER_WAIT_MS);
+    moving.cutoverWait.unref?.();
+  }
+
+  /**
+   * The agent is no longer being moved here: the kept hold release is sent,
+   * and what its Workers left goes to it once if it runs here (the flush
+   * hands over only to a running agent). `onlyAfterRuns`: only once no run
+   * holds it any more (a start here, a cancel, after the upload).
+   */
+  private endMigrationSourceMoving(agentId: string, outcome: "stayed" | "cutover_wait_over" | "started_here" | "cancelled", { onlyAfterRuns = false }: { onlyAfterRuns?: boolean } = {}): void {
+    const moving = this.migrationSourceMoving.get(agentId);
+    if (!moving || (onlyAfterRuns && moving.runs.size > 0)) return;
+    this.migrationSourceMoving.delete(agentId);
+    if (moving.cutoverWait) clearTimeout(moving.cutoverWait);
+    // Only the cutover wait running out reads as moved; any other end keeps the agent here.
+    this.localScheduleRuntime.onAgentMoveEnded(
+      agentId,
+      outcome !== "cutover_wait_over" || this.agentHosts.getRunningAgentIds().includes(agentId),
+    );
+    if (moving.release) {
+      this.recordDaemonEvent("daemon.agent.delivery_hold.release_deferred", {
+        agentId,
+        launchId: moving.release.launchId,
+        delivery_hold_reason: moving.release.reason,
+        outcome: `sent_${outcome}`,
+      });
+      // As the hosts: sent only to a connection that reads holds, else after the next ready.
+      const sendNow = this.connection.connected && this.serverReadsDeliveryHolds;
+      this.migrationSourceUnsentReleases.set(agentId, { release: moving.release, sentOn: sendNow ? this.migrationSourceHoldConnection : null });
+      if (sendNow) this.connection.send(moving.release);
+    }
+    this.workerHandBack.flush(agentId);
+  }
+
+  /**
+   * After a `ready` (as the hosts' `restateDeliveryHolds`): a let-go release
+   * not sent on this hold connection is sent now, once; every one is then
+   * forgotten (a new move took its agent's already: beginMigrationSourceRun).
+   */
+  private restateMigrationSourceReleases(): void {
+    if (!this.serverReadsDeliveryHolds || !this.connection.connected) return;
+    for (const [agentId, unsent] of this.migrationSourceUnsentReleases) {
+      if (unsent.sentOn === this.migrationSourceHoldConnection) continue;
+      this.recordDaemonEvent("daemon.agent.delivery_hold.release_deferred", {
+        agentId,
+        launchId: unsent.release.launchId,
+        delivery_hold_reason: unsent.release.reason,
+        outcome: "sent_after_ready",
+      });
+      this.connection.send(unsent.release);
+    }
+    this.migrationSourceUnsentReleases.clear();
   }
 
   private async drainAndStopMigrationSourceAgent(lease: AgentMigrationTransportLeaseMessage, signal: AbortSignal): Promise<void> {
@@ -5521,19 +6689,24 @@ export class DaemonCore {
     lease: AgentMigrationTransportLeaseMessage,
     workspacePath: string,
     signal: AbortSignal,
-  ): Promise<void> {
+    phase0ChangeListingPath?: string,
+  ): Promise<AgentMigrationPhase0MeasureStart | undefined> {
     const startedMs = currentTimeMs();
-    const trace = (outcome: "fits" | "too_large" | "entry_limit" | "unmeasured" | "aborted", attrs: Record<string, unknown> = {}) => {
+    const trace = (outcome: "fits" | "too_large" | "entry_limit" | "target_disk_full" | "unmeasured" | "aborted", attrs: Record<string, unknown> = {}) => {
       this.recordDaemonEvent("daemon.migration_transport.size_check", {
         ...migrationTraceIdentityAttrs(lease, "size_check"),
         outcome,
         duration_ms: currentTimeMs() - startedMs,
         ...attrs,
-      }, outcome === "too_large" || outcome === "entry_limit" ? "error" : "ok");
+      }, outcome === "too_large" || outcome === "entry_limit" || outcome === "target_disk_full" ? "error" : "ok");
     };
     let measured: Awaited<ReturnType<typeof assertAgentMigrationWorkspaceMayFit>>;
     try {
-      measured = await assertAgentMigrationWorkspaceMayFit({ workspacePath, signal });
+      measured = await assertAgentMigrationWorkspaceMayFit({
+        workspacePath,
+        signal,
+        ...(phase0ChangeListingPath ? { phase0ChangeListingPath } : {}),
+      });
     } catch (err) {
       if (signal.aborted) {
         trace("aborted");
@@ -5545,9 +6718,24 @@ export class DaemonCore {
     }
     if (!measured) {
       trace("unmeasured");
-      return;
+      return undefined;
+    }
+    // #wg-agent-migration:#30: the target's free disk (from the lease) must fit
+    // the workspace plus the headroom. Failed here only while the agent still
+    // runs: a re-provisioned lease after the stop (the target may hold the old
+    // generation's chunks) goes ahead, so the move never fails on disk after the
+    // stop. A lease without targetDisk (an older Server, no report) is not checked.
+    const agentRunning = this.agentHosts.getRunningAgentIds().includes(lease.agentId);
+    const shortfall = agentRunning
+      ? agentMigrationTargetDiskShortfall({ disk: lease.targetDisk, workspaceBytes: measured.bytes })
+      : null;
+    if (shortfall) {
+      measured.phase0Measure?.regenerable?.stop.abort();
+      trace("target_disk_full", { entry_count: measured.entries, bytes: measured.bytes });
+      throw new Error(agentMigrationTargetDiskFullWireMessage(shortfall));
     }
     trace("fits", { entry_count: measured.entries, bytes: measured.bytes });
+    return measured.phase0Measure;
   }
 
   private async writeMigrationUserIgnoreAdditions(
@@ -5576,18 +6764,20 @@ export class DaemonCore {
   }
 
   /** Streamed bundles: records the chunk with the server, then uploads it unless it is already there. */
+  /** `routePrefix` "/precopy": pass 1's chunk set (two-pass move), else the bundle's. */
   private async uploadStreamedMigrationChunk(
     lease: AgentMigrationTransportLeaseMessage,
     chunk: AgentMigrationControlChunk,
     bytes: Buffer,
     signal: AbortSignal,
+    routePrefix: "" | "/precopy" = "",
   ): Promise<void> {
     const prepareResponse = await this.fetchResumableTransferWithRetry(
       lease,
       "chunk_plan",
       false,
       signal,
-      () => daemonFetch(this.migrationResumableControlUrl(lease, `/stream-chunks/${chunk.index}`), {
+      () => daemonFetch(this.migrationResumableControlUrl(lease, `${routePrefix}/stream-chunks/${chunk.index}`), {
         method: "POST",
         headers: {
           ...this.migrationResumableControlHeaders(lease),
@@ -5608,7 +6798,7 @@ export class DaemonCore {
     const prepared = await prepareResponse.json() as { uploaded?: boolean; url?: string | null };
     if (prepared.uploaded === true) return;
     if (typeof prepared.url !== "string" || !prepared.url) throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
-    const uploadUrl = prepared.url;
+    const uploadUrl = assertAgentMigrationObjectUrl(prepared.url);
     const upload = await this.fetchResumableTransferWithRetry(
       lease,
       "chunk_upload",
@@ -5625,7 +6815,7 @@ export class DaemonCore {
       }),
     );
     if (!upload.ok) throw new Error(`MIGRATION_CHUNK_UPLOAD_FAILED:${upload.status}`);
-    await this.reportResumableChunkReceipt(lease, "source", chunk, upload.headers.get("etag"), signal);
+    await this.reportResumableChunkReceipt(lease, "source", chunk, upload.headers.get("etag"), signal, routePrefix);
   }
 
   /** Registers the control and completes the upload; every chunk was already streamed up. */
@@ -5688,6 +6878,7 @@ export class DaemonCore {
     this.recordDaemonEvent("daemon.migration_transport.resumable", {
       ...migrationTraceIdentityAttrs(lease, "upload_complete"),
       outcome: "uploaded",
+      bundle_encryption: built.control.encryption ? "aead-v1" : "none",
       chunk_count: built.control.bundle.chunks.length,
       bundle_size_bucket: migrationObjectStoreBundleSizeBucket(built.control.bundle.totalBytes),
       control_bytes: built.controlBytes,
@@ -5701,10 +6892,243 @@ export class DaemonCore {
     if (lease.transferKind !== "download") throw new Error("MIGRATION_RESUMABLE_TARGET_LEASE_INVALID");
     const signal = run.controller.signal;
     signal.throwIfAborted();
+    // Encrypted: the public key goes to the Server before the wait, so the
+    // source (waiting for it with its agent running) can go on.
+    const targetKey = lease.bundleEncryption ? await this.prepareMigrationTargetKey(lease, signal) : null;
+    const generationRootPath = agentMigrationGenerationRootPath(this.slockHome, lease.migrationId, lease.transportGeneration);
+    // A reprovision voids the old generation's pass 1, as it does its key (§C5).
+    await removeOtherGenerationPrecopyStaging({
+      slockHome: this.slockHome,
+      migrationId: lease.migrationId,
+      migrationGeneration: lease.transportGeneration,
+    }).catch(() => 0);
+    // Two-pass move: pass 1 is staged while this run waits for pass 2's
+    // control (the source sends pass 2 only after pass 1 ended), with the same
+    // target key. It never fails the move.
+    const precopyStaging = migrationTargetStagesPrecopy(this.serverAcceptsMigrationPrecopy(), lease)
+      ? this.startMigrationTargetPrecopy(lease, targetKey, generationRootPath, signal)
+      : null;
+    try {
+      await this.downloadAndCommitResumableMigrationBundleAfterKey(lease, run, targetKey, precopyStaging);
+    } finally {
+      if (precopyStaging) {
+        await precopyStaging.stop();
+        await removeAgentMigrationPrecopyStaging(generationRootPath).catch(() => undefined);
+      }
+    }
+  }
+
+  /**
+   * Pass 1 on the target (agentMigrationPrecopyTarget.ts), wired to this
+   * daemon's routes under /resumable/precopy/ and the generation's target
+   * key, running beside the run. `stop()` aborts it (when pass 2's control
+   * has arrived, or the run ended) and resolves once it no longer writes.
+   * Retries and waits stop at pass 1's budget end (`precopy.deadlineAt`).
+   */
+  private startMigrationTargetPrecopy(
+    lease: AgentMigrationTransportLeaseMessage,
+    targetKey: { keyPair: AgentMigrationTargetKeyPair; keyPath: string } | null,
+    generationRootPath: string,
+    signal: AbortSignal,
+  ): { stop(): Promise<void> } {
+    const deadlineAtMs = Date.parse(lease.precopy!.deadlineAt);
+    const pass1Lease: AgentMigrationTransportLeaseMessage = {
+      ...lease,
+      expiresAt: new Date(Math.min(Date.parse(lease.expiresAt), deadlineAtMs)).toISOString(),
+    };
+    const controller = new AbortController();
+    const onAbort = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    const deps: AgentMigrationPrecopyTargetDeps = {
+      migrationId: lease.migrationId,
+      migrationGeneration: lease.transportGeneration,
+      leaseId: lease.leaseId,
+      agentId: lease.agentId,
+      targetMachineId: lease.targetMachineId,
+      generationRoot: generationRootPath,
+      deadlineAtMs,
+      readControl: (pass1Signal) => this.readMigrationPrecopyTargetControl(lease, pass1Signal),
+      downloadChunks: (control, chunksDirectory, pass1Signal) =>
+        this.downloadMigrationPrecopyChunks(pass1Lease, control, chunksDirectory, pass1Signal),
+      openBundle: (control) => this.openMigrationBundle(lease, control, targetKey),
+      reportStaged: (controlSha256, pass1Signal) => this.postMigrationPrecopyTargetStaged(lease, controlSha256, pass1Signal),
+      reportFailed: (reason, pass1Signal) => this.postMigrationPrecopyTargetFailed(lease, reason, pass1Signal),
+      trace: (outcome, attrs) => this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome,
+        ...attrs,
+      }, outcome.endsWith("_failed") ? "error" : "ok"),
+      nowMs: currentTimeMs,
+    };
+    const promise = stageAgentMigrationPrecopy(deps, controller.signal).then(
+      () => undefined,
+      (error: unknown) => {
+        // Stopped (pass 2's control arrived, or the run ended): nothing to report.
+        if (!controller.signal.aborted) logger.warn(`[Slock Daemon] Migration pass-1 staging stopped: ${errorClassOf(error)}`);
+      },
+    ).finally(() => signal.removeEventListener("abort", onAbort));
+    return {
+      async stop() {
+        controller.abort(new Error("MIGRATION_PRECOPY_TARGET_STOPPED"));
+        await promise;
+      },
+    };
+  }
+
+  /** GET /precopy/control?role=target: pass 1's control once its upload is complete. */
+  private async readMigrationPrecopyTargetControl(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<AgentMigrationPrecopyTargetControlRead> {
+    const url = this.migrationResumableControlUrl(lease, "/precopy/control");
+    url.searchParams.set("role", "target");
+    const response = await daemonFetch(url, { method: "GET", headers: this.migrationResumableControlHeaders(lease), signal });
+    if (response.ok) {
+      const body = await response.json() as {
+        control?: AgentMigrationControlManifest;
+        controlSha256?: unknown;
+        uploadComplete?: unknown;
+        precopyEndedAt?: unknown;
+      };
+      if (body.uploadComplete === true && body.control && typeof body.controlSha256 === "string") {
+        return { kind: "ready", control: body.control, controlSha256: body.controlSha256 };
+      }
+      // The source gave pass 1 up before its upload completed.
+      return typeof body.precopyEndedAt === "string" ? { kind: "over", detail: "ended" } : { kind: "wait" };
+    }
+    const answer = await response.json().catch(() => null) as { code?: unknown } | null;
+    if (answer?.code === "migration_precopy_not_offered") return { kind: "over", detail: "not_offered" };
+    if (answer?.code === "migration_precopy_closed") return { kind: "over", detail: "closed" };
+    // No control yet (the source is still packing), or a transient answer.
+    if (response.status === 409 || isRetryableMigrationObjectStoreDownloadStatus(response.status)) return { kind: "wait" };
+    return { kind: "over", detail: "unavailable" };
+  }
+
+  /**
+   * Pass 1's chunks (GET /precopy/chunks, receipts under /precopy), as pass
+   * 2's download: chunks already on disk (a restart) are receipted first.
+   */
+  private async downloadMigrationPrecopyChunks(
+    lease: AgentMigrationTransportLeaseMessage,
+    control: AgentMigrationControlManifest,
+    chunksDirectory: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const missing = new Set(await missingAgentMigrationChunks({ control, chunksDirectory }).catch((error: unknown) => {
+      if (error instanceof AgentMigrationChunkDigestMismatchError) return control.bundle.chunks.map((chunk) => chunk.index);
+      throw error;
+    }));
+    if (missing.size === control.bundle.chunks.length) await rm(chunksDirectory, { recursive: true, force: true });
+    for (const chunk of control.bundle.chunks) {
+      if (!missing.has(chunk.index)) await this.reportResumableChunkReceipt(lease, "target", chunk, null, signal, "/precopy");
+    }
+    while (true) {
+      signal.throwIfAborted();
+      const plan = await this.fetchMigrationPrecopyChunkPlan(lease, signal);
+      if (plan.complete) break;
+      if (plan.chunks.length === 0) {
+        await waitForAmbientBackoff(MIGRATION_OBJECT_STORE_DOWNLOAD_RETRY_INITIAL_MS, signal);
+        continue;
+      }
+      const planned = plan.chunks.map((chunk) => {
+        const expected = control.bundle.chunks[chunk.index];
+        if (!expected || chunk.method !== "GET" || chunk.sizeBytes !== expected.sizeBytes || chunk.sha256 !== expected.sha256) {
+          throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
+        }
+        return { chunk, expected };
+      });
+      await forEachWithConcurrency(planned, MIGRATION_TARGET_CHUNK_DOWNLOAD_CONCURRENCY, async ({ chunk, expected }) => {
+        await this.downloadResumableChunkWithRetry(lease, control, chunk, chunksDirectory, signal);
+        await this.reportResumableChunkReceipt(lease, "target", expected, null, signal, "/precopy");
+      });
+    }
+  }
+
+  /** GET /precopy/chunks (target only): pass 1's chunks this target has no receipt for. */
+  private async fetchMigrationPrecopyChunkPlan(
+    lease: AgentMigrationTransportLeaseMessage,
+    signal: AbortSignal,
+  ): Promise<{
+    complete: boolean;
+    chunks: Array<{ index: number; sizeBytes: number; sha256: string; method: "PUT" | "GET"; url: string }>;
+  }> {
+    const url = this.migrationResumableControlUrl(lease, "/precopy/chunks");
+    url.searchParams.set("cursor", "0");
+    const response = await this.fetchResumableTransferWithRetry(lease, "chunk_plan", false, signal, () => daemonFetch(url, {
+      method: "GET",
+      headers: this.migrationResumableControlHeaders(lease),
+      signal,
+    }));
+    if (!response.ok) throw await migrationStepResponseError("MIGRATION_CHUNK_PLAN_FAILED", response, "precopy");
+    const body = await response.json() as {
+      complete?: boolean;
+      migrationGeneration?: string;
+      leaseId?: string;
+      chunks?: Array<{ index: number; sizeBytes: number; sha256: string; method: "PUT" | "GET"; url: string }>;
+    };
+    if (
+      body.migrationGeneration !== lease.transportGeneration
+      || body.leaseId !== lease.leaseId
+      || typeof body.complete !== "boolean"
+      || !Array.isArray(body.chunks)
+    ) {
+      throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
+    }
+    return { complete: body.complete, chunks: body.chunks };
+  }
+
+  /** POST /precopy/target-staged; `recorded` false when the Server answers null (too late). */
+  private async postMigrationPrecopyTargetStaged(
+    lease: AgentMigrationTransportLeaseMessage,
+    controlSha256: string,
+    signal: AbortSignal,
+  ): Promise<{ recorded: boolean }> {
+    const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/target-staged"), {
+      method: "POST",
+      headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+      body: JSON.stringify({ migrationGeneration: lease.transportGeneration, controlSha256 }),
+      signal,
+    });
+    if (!response.ok) throw await migrationStepResponseError("MIGRATION_PRECOPY_TARGET_STAGED_FAILED", response, "precopy");
+    const body = await response.json() as { targetStagedAt?: unknown };
+    return { recorded: typeof body.targetStagedAt === "string" };
+  }
+
+  /** POST /precopy/target-failed: pass 1 ends on the Server, so the source stops waiting. Best effort. */
+  private async postMigrationPrecopyTargetFailed(
+    lease: AgentMigrationTransportLeaseMessage,
+    reason: Parameters<AgentMigrationPrecopyTargetDeps["reportFailed"]>[0],
+    signal: AbortSignal,
+  ): Promise<{ targetStagedAt: string | null }> {
+    const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/target-failed"), {
+      method: "POST",
+      headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+      body: JSON.stringify({ migrationGeneration: lease.transportGeneration, reason }),
+      signal,
+    });
+    if (!response.ok) throw await migrationStepResponseError("MIGRATION_PRECOPY_TARGET_FAILED_REPORT_FAILED", response, "precopy");
+    const body = await response.json().catch(() => null) as { targetStagedAt?: unknown } | null;
+    return { targetStagedAt: typeof body?.targetStagedAt === "string" ? body.targetStagedAt : null };
+  }
+
+  private async downloadAndCommitResumableMigrationBundleAfterKey(
+    lease: AgentMigrationTransportLeaseMessage,
+    run: MigrationTransferRunState,
+    targetKey: { keyPair: AgentMigrationTargetKeyPair; keyPath: string } | null,
+    precopyStaging: { stop(): Promise<void> } | null,
+  ): Promise<void> {
+    const signal = run.controller.signal;
     // Both durations are measured on this machine's clock, so they can be
     // read without subtracting timestamps taken on the source computer.
     const waitStartedAtMs = currentTimeMs();
     const { control, controlSha256 } = await this.waitForResumableControl(lease, signal);
+    const generationRootPath = agentMigrationGenerationRootPath(this.slockHome, lease.migrationId, lease.transportGeneration);
+    // Pass 2 names the pass 1 it is a delta of (`precopy`): it merges into
+    // the staging. Otherwise it is whole, and the staging goes before pass 2's
+    // chunks come, so the disk holds one copy.
+    if (precopyStaging) await precopyStaging.stop();
+    const precopyMerge = control.precopy !== undefined;
+    if (precopyStaging && !precopyMerge) await removeAgentMigrationPrecopyStaging(generationRootPath);
     const controlReceivedAtMs = currentTimeMs();
     this.recordDaemonEvent("daemon.migration_transport.resumable", {
       ...migrationTraceIdentityAttrs(lease, "control_wait"),
@@ -5721,6 +7145,8 @@ export class DaemonCore {
     ) {
       throw new Error("MIGRATION_CONTROL_IDENTITY_MISMATCH");
     }
+    const bundleOpener = this.openMigrationBundle(lease, control, targetKey);
+    const bundleEncryption = bundleOpener ? "aead-v1" : "none";
     const finalWorkspacePath = path.join(this.agentsDataDir, lease.agentId);
     let residue = await classifyAgentMigrationTargetResidue({
       control,
@@ -5728,6 +7154,22 @@ export class DaemonCore {
       slockHome: this.slockHome,
       finalWorkspacePath,
     });
+    const alreadyCommitted = residue.classification === "complete-old-copy"
+      && residue.committed !== undefined
+      && commitMarkerMatches(residue.committed, control, controlSha256);
+    // Tenny on #17750: the Server can hold "staged" while this target has no
+    // staging (a lost staged answer, the janitor, a lost disk, a restart
+    // mid-merge). A delta is never placed as a whole workspace: refused here,
+    // before anything is downloaded or moved aside, and the move fails before
+    // the flip with the source's workspace as it was.
+    if (precopyMerge && !alreadyCommitted && !(await readAgentMigrationPrecopyStagingFor(generationRootPath, control))) {
+      this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome: "delta_refused",
+        reason: "staging_missing",
+      }, "error");
+      throw new AgentMigrationPrecopyStagingMissingError();
+    }
     const staleWorkspace = residue.classification === "user-owned"
       || (residue.classification === "complete-old-copy"
         && residue.committed
@@ -5793,6 +7235,7 @@ export class DaemonCore {
     this.recordDaemonEvent("daemon.migration_transport.resumable", {
       ...migrationTraceIdentityAttrs(lease, "chunk_download"),
       outcome: "chunks_downloaded",
+      bundle_encryption: bundleEncryption,
       chunk_count: control.bundle.chunks.length,
       duration_ms: currentTimeMs() - controlReceivedAtMs,
     });
@@ -5810,16 +7253,28 @@ export class DaemonCore {
     );
     run.workspacePlacementStarted = true;
     await this.writeMigrationCancellationMarker(lease, run, finalWorkspacePath);
-    const committed = await stageAndCommitAgentMigrationResumableBundle({
-      control,
-      controlSha256,
-      slockHome: this.slockHome,
-      chunksDirectory,
-      finalWorkspacePath,
-    }, {
-      traceStep: (step, work) => this.traceMigrationPlacementStep(lease, control, step, work),
-    });
+    const committed = precopyMerge && !alreadyCommitted
+      ? await this.mergeAndCommitMigrationPrecopy(lease, control, controlSha256, {
+        chunksDirectory,
+        generationRootPath,
+        finalWorkspacePath,
+        targetKey,
+        ...(bundleOpener ? { bundleOpener } : {}),
+      }, signal)
+      : await stageAndCommitAgentMigrationResumableBundle({
+        control,
+        controlSha256,
+        slockHome: this.slockHome,
+        chunksDirectory,
+        finalWorkspacePath,
+        ...(bundleOpener ? { bundleOpener } : {}),
+      }, {
+        traceStep: (step, work) => this.traceMigrationPlacementStep(lease, control, step, work),
+      });
     run.workspacePlaced = true;
+    // Placed: a restart takes the already-committed path, which needs no key
+    // (§5.5), so the key goes now and the chunks left on disk are ciphertext only.
+    if (targetKey) await removeAgentMigrationTargetKey(targetKey.keyPath);
     await this.writeMigrationCancellationMarker(lease, run, finalWorkspacePath);
     signal.throwIfAborted();
     const flipped = await this.postMigrationTargetImportStep(
@@ -5868,11 +7323,305 @@ export class DaemonCore {
     this.recordDaemonEvent("daemon.migration_transport.resumable", {
       ...migrationTraceIdentityAttrs(lease, "arrival_report"),
       outcome: "committed",
+      bundle_encryption: bundleEncryption,
       chunk_count: control.bundle.chunks.length,
       commit_outcome: committed.outcome,
       residue_class: residue.classification,
       ...(chunksFreedBytes === null ? { chunks_removed: false } : { chunks_removed: true, chunks_freed_bytes: chunksFreedBytes }),
     });
+  }
+
+  /**
+   * Two-pass move, target (agentMigrationPrecopyMerge.ts): pass 2's chunks are
+   * verified, merged into the pass-1 staging and checked against the source's
+   * final manifest (retransmit rounds through the Server), then the staging
+   * is committed as a single pass's is. Same placement steps and traces.
+   */
+  private async mergeAndCommitMigrationPrecopy(
+    lease: AgentMigrationTransportLeaseMessage,
+    control: AgentMigrationControlManifest,
+    controlSha256: string,
+    input: {
+      chunksDirectory: string;
+      generationRootPath: string;
+      finalWorkspacePath: string;
+      targetKey: { keyPair: AgentMigrationTargetKeyPair; keyPath: string } | null;
+      bundleOpener?: AgentMigrationBundleOpener;
+    },
+    signal: AbortSignal,
+  ): Promise<StageAgentMigrationResumableBundleResult> {
+    await this.traceMigrationPlacementStep(lease, control, "verify", async () => {
+      const missing = await missingAgentMigrationChunks({ control, chunksDirectory: input.chunksDirectory });
+      if (missing.length > 0) throw new Error(`MIGRATION_CHUNKS_MISSING:${missing.join(",")}`);
+    });
+    const merged = await this.traceMigrationPlacementStep(lease, control, "unpack", () => mergeAgentMigrationPrecopyStaging({
+      control,
+      chunksDirectory: input.chunksDirectory,
+      ...(input.bundleOpener ? { bundleOpener: input.bundleOpener } : {}),
+      generationRoot: input.generationRootPath,
+      retransmit: (round, entries, finalManifestSha256) =>
+        this.fetchMigrationPrecopyRetransmit(lease, input.targetKey, input.generationRootPath, round, entries, finalManifestSha256, signal),
+      trace: (outcome, attrs) => this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome,
+        ...attrs,
+      }, outcome.endsWith("_failed") ? "error" : "ok"),
+    }));
+    return await this.traceMigrationPlacementStep(lease, control, "commit", () => commitAgentMigrationStagedWorkspace({
+      control,
+      controlSha256,
+      stagingWorkspacePath: merged.stagingWorkspacePath,
+      finalWorkspacePath: input.finalWorkspacePath,
+      extraction: { entries: merged.entries, bytes: merged.bytes },
+      precopyControlSha256: merged.pass1ControlSha256,
+    }));
+  }
+
+  /**
+   * One retransmit round, target side: asks for these final-manifest entries
+   * (POST /precopy/retransmit-request), waits for the source's upload (GET
+   * /precopy/retransmit/:round, until the lease ends), and downloads its
+   * chunks. In the same downtime window: the move is past the stop and
+   * before the flip.
+   */
+  private async fetchMigrationPrecopyRetransmit(
+    lease: AgentMigrationTransportLeaseMessage,
+    targetKey: { keyPair: AgentMigrationTargetKeyPair; keyPath: string } | null,
+    generationRootPath: string,
+    round: number,
+    entries: number[],
+    finalManifestSha256: string,
+    signal: AbortSignal,
+  ): Promise<AgentMigrationPrecopyRetransmitBundle> {
+    const asked = await this.fetchResumableTransferWithRetry(lease, "chunk_plan", false, signal, () => daemonFetch(
+      this.migrationResumableControlUrl(lease, "/precopy/retransmit-request"),
+      {
+        method: "POST",
+        headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+        body: JSON.stringify({ migrationGeneration: lease.transportGeneration, round, finalManifestSha256, entries }),
+        signal,
+      },
+    ));
+    if (!asked.ok) throw await migrationStepResponseError("MIGRATION_PRECOPY_RETRANSMIT_REQUEST_FAILED", asked, "precopy");
+    await asked.body?.cancel().catch(() => undefined);
+    this.recordDaemonEvent("daemon.migration_transport.precopy", {
+      ...migrationTraceIdentityAttrs(lease, "precopy"),
+      outcome: "retransmit_requested",
+      round,
+      asked_count: entries.length,
+    });
+    type RoundRead = {
+      control: AgentMigrationControlManifest;
+      controlSha256: string;
+      chunks: Array<{ index: number; sizeBytes: number; sha256: string; method: "PUT" | "GET"; url: string }>;
+    };
+    const ready = await pollMigrationResumableControl<RoundRead>({
+      expiresAtMs: Date.parse(lease.expiresAt),
+      signal,
+      poll: async () => {
+        const response = await daemonFetch(this.migrationResumableControlUrl(lease, `/precopy/retransmit/${round}`), {
+          method: "GET",
+          headers: this.migrationResumableControlHeaders(lease),
+          signal,
+        });
+        if (!response.ok) {
+          if (isRetryableMigrationObjectStoreDownloadStatus(response.status)) {
+            await response.body?.cancel().catch(() => undefined);
+            return null;
+          }
+          throw await migrationStepResponseError("MIGRATION_PRECOPY_RETRANSMIT_READ_FAILED", response, "precopy");
+        }
+        const body = await response.json() as { complete?: unknown } & Partial<RoundRead>;
+        return body.complete === true && body.control && typeof body.controlSha256 === "string" && Array.isArray(body.chunks)
+          ? { control: body.control, controlSha256: body.controlSha256, chunks: body.chunks }
+          : null;
+      },
+    });
+    const { control } = ready;
+    if (validateAgentMigrationControlManifest(control).sha256 !== ready.controlSha256) throw new Error("MIGRATION_CONTROL_DIGEST_MISMATCH");
+    if (
+      control.identity.migrationId !== lease.migrationId
+      || control.identity.migrationGeneration !== lease.transportGeneration
+      || control.identity.leaseId !== lease.leaseId
+      || control.identity.agentId !== lease.agentId
+      || control.identity.targetMachineId !== lease.targetMachineId
+      || control.precopy !== undefined
+    ) {
+      throw new Error("MIGRATION_CONTROL_IDENTITY_MISMATCH");
+    }
+    // Before any download, as for pass 1 and pass 2: an encrypted
+    // generation's plaintext round is refused with nothing written.
+    const bundleOpener = this.openMigrationBundle(lease, control, targetKey);
+    const chunksDirectory = path.join(agentMigrationPrecopyStagingPath(generationRootPath), `retransmit-${round}-chunks`);
+    await rm(chunksDirectory, { recursive: true, force: true });
+    if (ready.chunks.length !== control.bundle.chunks.length) throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
+    await forEachWithConcurrency(ready.chunks, MIGRATION_TARGET_CHUNK_DOWNLOAD_CONCURRENCY, async (chunk) => {
+      const expected = control.bundle.chunks[chunk.index];
+      if (!expected || chunk.method !== "GET" || chunk.sizeBytes !== expected.sizeBytes || chunk.sha256 !== expected.sha256) {
+        throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
+      }
+      await this.downloadResumableChunkWithRetry(lease, control, chunk, chunksDirectory, signal);
+    });
+    return { control, chunksDirectory, ...(bundleOpener ? { bundleOpener } : {}) };
+  }
+
+  /**
+   * Two-pass move, source: after pass 2's upload, answers the target's
+   * retransmit rounds (§00.6 (1)) until the Server says none can come any
+   * more (past the flip, the move ended, or the lease ran out). The workspace
+   * is only read. A round asked about another final manifest, or one that
+   * cannot be uploaded, fails this run (and so the move, before the flip).
+   */
+  private async serveMigrationPrecopyRetransmits(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+    finalManifestPath: string,
+    finalManifestSha256: string,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const expiresAtMs = Date.parse(lease.expiresAt);
+    const served = new Set<number>();
+    let delayMs = MIGRATION_CONTROL_WAIT_RETRY_INITIAL_MS;
+    while (currentTimeMs() < expiresAtMs) {
+      signal.throwIfAborted();
+      const response = await daemonFetch(this.migrationResumableControlUrl(lease, "/precopy/retransmit-request"), {
+        method: "GET",
+        headers: this.migrationResumableControlHeaders(lease),
+        signal,
+      }).catch((error: unknown) => {
+        signal.throwIfAborted();
+        return error instanceof Error ? error : new Error(String(error));
+      });
+      if (!(response instanceof Error)) {
+        // 410: the move ended (failed, cancelled or completed); 409: not
+        // offered or not open. Either way nothing more can be asked.
+        if (response.status === 410 || response.status === 409 || response.status === 404) {
+          await response.body?.cancel().catch(() => undefined);
+          return;
+        }
+        if (response.ok) {
+          const body = await response.json() as {
+            open?: unknown;
+            request?: { round?: unknown; finalManifestSha256?: unknown; entries?: unknown } | null;
+          };
+          if (body.open !== true) return;
+          const request = body.request;
+          if (request && typeof request.round === "number" && !served.has(request.round)) {
+            if (request.finalManifestSha256 !== finalManifestSha256 || !Array.isArray(request.entries)) {
+              throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+            }
+            await this.uploadMigrationPrecopyRetransmit(lease, workspacePath, finalManifestPath, request.round, request.entries as number[], signal);
+            served.add(request.round);
+            delayMs = MIGRATION_CONTROL_WAIT_RETRY_INITIAL_MS;
+            continue;
+          }
+        } else {
+          await response.body?.cancel().catch(() => undefined);
+        }
+      }
+      await waitForAmbientBackoff(Math.min(delayMs, Math.max(1, expiresAtMs - currentTimeMs())), signal);
+      delayMs = Math.min(delayMs * 2, MIGRATION_CONTROL_WAIT_RETRY_MAX_MS);
+    }
+  }
+
+  /** One retransmit round, source side: the entries' current bytes, sealed afresh, uploaded, then the round's control. */
+  private async uploadMigrationPrecopyRetransmit(
+    lease: AgentMigrationTransportLeaseMessage,
+    workspacePath: string,
+    finalManifestPath: string,
+    round: number,
+    entries: number[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const paths = await readAgentMigrationPrecopyFinalPaths(finalManifestPath, entries);
+    const sealer = lease.bundleEncryption ? await this.createMigrationBundleSealer(lease, signal) : null;
+    try {
+      const built = await streamAgentMigrationPathListBundle({
+        agentId: lease.agentId,
+        migrationId: lease.migrationId,
+        migrationGeneration: lease.transportGeneration,
+        leaseId: lease.leaseId,
+        sourceMachineId: lease.sourceMachineId,
+        targetMachineId: lease.targetMachineId,
+        workspacePath,
+        paths,
+        maxBytes: lease.maxBytes,
+        signal,
+        ...(sealer ? { encryption: sealer } : {}),
+        uploadChunk: (chunk, bytes) => this.uploadMigrationPrecopyRetransmitChunk(lease, round, chunk, bytes, signal),
+      });
+      const response = await daemonFetch(this.migrationResumableControlUrl(lease, `/precopy/retransmit/${round}/control`), {
+        method: "POST",
+        headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+        body: JSON.stringify({ migrationGeneration: lease.transportGeneration, leaseId: lease.leaseId, control: built.control }),
+        signal,
+      });
+      if (!response.ok) throw await migrationStepResponseError("MIGRATION_PRECOPY_RETRANSMIT_CONTROL_FAILED", response, "precopy");
+      const answer = await response.json() as { controlSha256?: unknown };
+      if (answer.controlSha256 !== built.controlSha256) throw new Error("MIGRATION_CONTROL_DIGEST_MISMATCH");
+      this.recordDaemonEvent("daemon.migration_transport.precopy", {
+        ...migrationTraceIdentityAttrs(lease, "precopy"),
+        outcome: "retransmit_uploaded",
+        round,
+        asked_count: entries.length,
+        packed_count: built.packedCount,
+        unsafe_parent_count: built.unsafeParentCount,
+        chunk_count: built.control.bundle.chunks.length,
+      });
+    } finally {
+      sealer?.dispose();
+    }
+  }
+
+  private async uploadMigrationPrecopyRetransmitChunk(
+    lease: AgentMigrationTransportLeaseMessage,
+    round: number,
+    chunk: AgentMigrationControlChunk,
+    bytes: Buffer,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const prepareResponse = await this.fetchResumableTransferWithRetry(lease, "chunk_plan", false, signal, () => daemonFetch(
+      this.migrationResumableControlUrl(lease, `/precopy/retransmit/${round}/stream-chunks/${chunk.index}`),
+      {
+        method: "POST",
+        headers: { ...this.migrationResumableControlHeaders(lease), "Content-Type": "application/json" },
+        body: JSON.stringify({ migrationGeneration: lease.transportGeneration, leaseId: lease.leaseId, sizeBytes: chunk.sizeBytes, sha256: chunk.sha256 }),
+        signal,
+      },
+    ));
+    if (!prepareResponse.ok) throw await migrationStepResponseError("MIGRATION_CHUNK_PLAN_FAILED", prepareResponse, "chunk_plan");
+    const prepared = await prepareResponse.json() as { uploaded?: boolean; url?: string | null };
+    if (prepared.uploaded === true) return;
+    if (typeof prepared.url !== "string" || !prepared.url) throw new Error("MIGRATION_CHUNK_PLAN_MISMATCH");
+    const uploadUrl = assertAgentMigrationObjectUrl(prepared.url);
+    const upload = await this.fetchResumableTransferWithRetry(lease, "chunk_upload", false, signal, () => daemonFetch(uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/octet-stream", "Content-Length": String(chunk.sizeBytes) },
+      body: bytes as Uint8Array<ArrayBuffer>,
+      signal,
+    }));
+    if (!upload.ok) throw new Error(`MIGRATION_CHUNK_UPLOAD_FAILED:${upload.status}`);
+    await upload.body?.cancel().catch(() => undefined);
+  }
+
+  /**
+   * Target: the lease and the manifest must agree. An encrypted generation's
+   * manifest without an `encryption` block is a downgrade and is refused
+   * whatever the phase; a plaintext generation's encrypted manifest cannot be
+   * opened (no key was made). Opening checks the recipient key is this
+   * generation's and unwraps DK (MIGRATION_BUNDLE_DECRYPT_FAILED otherwise).
+   */
+  private openMigrationBundle(
+    lease: AgentMigrationTransportLeaseMessage,
+    control: AgentMigrationControlManifest,
+    targetKey: { keyPair: AgentMigrationTargetKeyPair; keyPath: string } | null,
+  ): AgentMigrationBundleOpener | null {
+    if (!control.encryption) {
+      if (targetKey || this.migrationBundleEncryptionRequired()) throw this.refusePlaintextMigration(lease, "manifest");
+      return null;
+    }
+    if (!targetKey) throw new Error("MIGRATION_BUNDLE_DECRYPT_FAILED");
+    return openAgentMigrationBundleEncryption({ control, keyPair: targetKey.keyPair });
   }
 
   private async traceMigrationPlacementStep<T>(
@@ -6003,6 +7752,7 @@ export class DaemonCore {
     chunk: { index: number; sizeBytes: number; sha256: string },
     etag: string | null,
     signal: AbortSignal,
+    routePrefix: "" | "/precopy" = "",
   ): Promise<void> {
     const response = await this.fetchResumableTransferWithRetry(
       lease,
@@ -6010,7 +7760,7 @@ export class DaemonCore {
       false,
       signal,
       () => daemonFetch(
-        this.migrationResumableControlUrl(lease, `/chunks/${chunk.index}/receipt`),
+        this.migrationResumableControlUrl(lease, `${routePrefix}/chunks/${chunk.index}/receipt`),
         {
           method: "POST",
           headers: {
@@ -6054,6 +7804,8 @@ export class DaemonCore {
     chunksDirectory: string,
     signal: AbortSignal,
   ): Promise<void> {
+    // Refused before the first request: a plaintext URL fails the transfer, not retried.
+    const chunkUrl = assertAgentMigrationObjectUrl(chunk.url);
     const expiresAtMs = Date.parse(lease.expiresAt);
     let attempt = 0;
     let digestMismatches = 0;
@@ -6066,7 +7818,7 @@ export class DaemonCore {
         "chunk_download",
         true,
         signal,
-        () => daemonFetch(chunk.url, { method: "GET", signal }),
+        () => daemonFetch(chunkUrl, { method: "GET", signal }),
       );
       if (!response.ok || !response.body) {
         throw new Error(`MIGRATION_CHUNK_DOWNLOAD_FAILED:${response.status}`);
@@ -6268,6 +8020,12 @@ export class DaemonCore {
       },
     });
     const cleaned = await runWithActiveSpan(span, () => this.cleanUpCancelledMigration(message));
+    // The move that uploaded is cancelled (this very move, the cancel taken): the agent stays here. A run still
+    // under way ends it itself.
+    const moving = this.migrationSourceMoving.get(message.agentId);
+    if (cleaned && message.role === "source" && moving?.uploadedRun === this.migrationSourceRunKey(message)) {
+      this.endMigrationSourceMoving(message.agentId, "cancelled", { onlyAfterRuns: true });
+    }
     span.end(cleaned ? "ok" : "error");
   }
 
@@ -6355,12 +8113,15 @@ export class DaemonCore {
       // migration-owned after the authority flip, so both Computers must
       // remove this exact root before acknowledging cancellation. Keep the
       // target workspace separate: post-flip authority stays on the target.
-      await rm(path.join(
+      const cancelledGenerationRoot = path.join(
         this.slockHome,
         "migrations",
         migrationStatePathSegment(message.migrationId),
         migrationStatePathSegment(message.transportGeneration),
-      ), { recursive: true, force: true });
+      );
+      // A pass-1 staging's record goes before its files (Archer, #17756 1).
+      await voidAgentMigrationPrecopyStaging(agentMigrationPrecopyStagingPath(cancelledGenerationRoot));
+      await rm(cancelledGenerationRoot, { recursive: true, force: true });
       if (message.stopAgent) {
         // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
         endAgentDormancy(message.agentId, "stop");
@@ -6985,6 +8746,25 @@ export class DaemonCore {
    * storage cannot be stored either, so it is sent best effort.
    */
   private routeAgentManagerFrame(msg: MachineToServerMessage, connection: DaemonConnection): void {
+    // Being moved away: the hold's release is kept until the move lets the agent go (migrationSourceMoving).
+    const moving = msg.type === "agent:delivery:hold" && msg.state === "released" ? this.migrationSourceMoving.get(msg.agentId) : undefined;
+    if (moving && msg.type === "agent:delivery:hold") {
+      moving.release = msg;
+      this.recordDaemonEvent("daemon.agent.delivery_hold.release_deferred", {
+        agentId: msg.agentId,
+        launchId: msg.launchId,
+        delivery_hold_reason: msg.reason,
+        outcome: "deferred",
+      });
+      return;
+    }
+    // A newer hold frame of the agent (a host's re-send after a ready, a new hold) supersedes a kept or let-go
+    // release: an older release sent after a newer `held` would end that hold.
+    if (msg.type === "agent:delivery:hold") {
+      this.migrationSourceUnsentReleases.delete(msg.agentId);
+      const keeping = this.migrationSourceMoving.get(msg.agentId);
+      if (keeping) keeping.release = null;
+    }
     // Both hosts' start failures reach the server through here, after the
     // failure's own trace records: flush them now rather than at the next
     // rotation, which a short session never reaches.
@@ -7172,6 +8952,14 @@ export class DaemonCore {
         runtime_cli_version: this.lastReadyRuntimeVersions[msg.config.runtime || "claude"] ?? undefined,
       },
     });
+    // What its Workers left for it on the Computer it moved from, packed in its workspace (workerMovedHandBack.ts):
+    // back in its record first, so a server end report of a launch whose item came in the pack is skipped below,
+    // and the start's flush hands the items over, then the deliveries.
+    try {
+      this.workerHost?.adoptMovedHandBack(msg.agentId);
+    } catch (err) {
+      logger.warn(`[Agent ${msg.agentId}] Moved Worker hand-back not adopted: ${err instanceof Error ? err.message : String(err)}`);
+    }
     // Worker v1: end reports of its Workers it has not taken, wherever they ran (a move took it here): its
     // worker:<name> items (an item of the same launch here already wins), handed over with the start's flush.
     if (Array.isArray(msg.workerEndReports) && msg.workerEndReports.length > 0) {
@@ -7310,7 +9098,15 @@ export class DaemonCore {
       // counts) is left out of the agent's input and notice. Only filtered
       // (read-only, never throws): the Worker gets its own deliveries from the
       // Server, and nothing here can make the start fail.
-      const delegated = (message: AgentMessage) => this.workerHost?.isDelegated(msg.agentId, message) === true;
+      // A message still waiting in its Workers' hand-back is left out too: the
+      // hand-back brings it, in order, and the Server's read position has not
+      // moved over it (a Worker's reads are never the parent's), so the
+      // catch-up would bring it a second time. One handed back already is not
+      // left out: the host may have taken it without the model being shown it
+      // (a stop in between), and its read position moves only when the model
+      // is shown it or the agent reads it, as for any delivery.
+      const delegated = (message: AgentMessage) => this.workerHost?.isDelegated(msg.agentId, message) === true
+        || this.workerHost?.parentInbox.handBackWaits(msg.agentId, message.message_id) === true;
       let wakeMessage = msg.wakeMessage && !delegated(msg.wakeMessage) ? msg.wakeMessage : undefined;
       const resumeMessages = msg.resumeMessages?.filter((message) => !delegated(message));
       const unreadSummary = this.workerHost ? this.workerHost.withoutDelegatedTargets(msg.agentId, msg.unreadSummary) : msg.unreadSummary;
@@ -7344,6 +9140,16 @@ export class DaemonCore {
       if (typeof config.runtime === "string" && config.runtime) {
         this.knownAgentRuntimes.set(msg.agentId, config.runtime);
       }
+      if (replayDeliveries.length > 0) {
+        this.coreInFlightStartReplayDeliveries.set(msg.agentId, replayDeliveries);
+      } else {
+        this.coreInFlightStartReplayDeliveries.delete(msg.agentId);
+      }
+      if (wakeBehindHandBack) {
+        this.coreInFlightWakeBehindHandBack.set(msg.agentId, wakeBehindHandBack);
+      } else {
+        this.coreInFlightWakeBehindHandBack.delete(msg.agentId);
+      }
       const startPromise = this.agentHosts.startAgent(
         msg.agentId,
         config,
@@ -7359,6 +9165,7 @@ export class DaemonCore {
         recoveryGrant,
         claimedEpoch ?? null,
         normalizeAgentStartOpenTasks(msg.openTasks),
+        normalizeAgentStartActiveWorkbench(msg.activeWorkbench),
       );
       if (msg.startDispatchId) {
         const acceptance = this.agentHosts.getAgentStartAcceptance(msg.agentId);
@@ -7382,12 +9189,18 @@ export class DaemonCore {
       const startOutcome = await startPromise;
 
       this.coreStartingAgentIds.delete(msg.agentId);
+      // Re-read in-flight replay deliveries & wakeBehindHandBack after `await startPromise`
+      // so any purge or reconnect revalidation that ran while starting takes effect.
+      const survivingReplayDeliveries = this.coreInFlightStartReplayDeliveries.get(msg.agentId) || [];
+      this.coreInFlightStartReplayDeliveries.delete(msg.agentId);
+      const survivingWakeBehindHandBack = this.coreInFlightWakeBehindHandBack.get(msg.agentId);
+      this.coreInFlightWakeBehindHandBack.delete(msg.agentId);
       // Deliveries that landed while startAgent ran were buffered after the
       // list above was taken; they are routed with the rest, never left in
       // the buffer unacked (#wg-ax:#41 6c: two held-for-start sends lost).
       const lateDeliveries = this.coreStartPendingDeliveries.get(msg.agentId) || [];
       this.coreStartPendingDeliveries.delete(msg.agentId);
-      replayDeliveries.push(...lateDeliveries);
+      survivingReplayDeliveries.push(...lateDeliveries);
       // A start a stop or the shutdown cancelled (one a drain held, say) never
       // gave its wake to a process: that delivery stays the server's.
       if (wakeDeliveryAck && !wakeDeliveryAck.mentionDelivery && startOutcome !== "cancelled") {
@@ -7396,19 +9209,23 @@ export class DaemonCore {
       // Worker v1: what its Workers handed back first (a host that commits a session asks again itself),
       // then what arrived meanwhile, so nothing newer of a conversation overtakes its hand-back.
       this.workerHandBack.flush(msg.agentId);
-      if (wakeBehindHandBack && startOutcome !== "cancelled") {
-        this.agentHosts.deliverMessage(msg.agentId, wakeBehindHandBack, { transient: msg.wakeMessageTransient ?? false });
+      if (survivingWakeBehindHandBack && startOutcome !== "cancelled") {
+        this.agentHosts.deliverMessage(msg.agentId, survivingWakeBehindHandBack, { transient: msg.wakeMessageTransient ?? false });
       }
-      for (const delivery of replayDeliveries) {
+      for (const delivery of survivingReplayDeliveries) {
         this.handleMessage(delivery);
       }
     } catch (err) {
       this.coreStartPendingDeliveries.delete(msg.agentId);
+      this.coreInFlightStartReplayDeliveries.delete(msg.agentId);
+      this.coreInFlightWakeBehindHandBack.delete(msg.agentId);
       // A start that failed before its gate cannot keep its grant.
       this.runtimeOutcomeOutbox.releaseRecoveryGrant(recoveryGrant);
       throw err;
     } finally {
       this.coreStartingAgentIds.delete(msg.agentId);
+      this.coreInFlightStartReplayDeliveries.delete(msg.agentId);
+      this.coreInFlightWakeBehindHandBack.delete(msg.agentId);
     }
   }
 
@@ -7476,12 +9293,19 @@ export class DaemonCore {
         this.agentHosts.setServerTurnEndedCapable?.(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_TURN_ENDED_V1));
         // #136: ack on take, hold frames, pending renewals and held rejections: only to a server that reads them.
+        const readDeliveryHolds = this.serverReadsDeliveryHolds;
         this.serverReadsDeliveryHolds = !this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_DELIVERY_HOLD_V1);
+        if (this.serverReadsDeliveryHolds && !readDeliveryHolds) this.migrationSourceHoldConnection += 1;
         this.agentHosts.setServerDeliveryHoldCapable?.(this.serverReadsDeliveryHolds);
+        // After the hosts' re-sends (which supersede it): a let-go migration release the Server may not have heard.
+        if (this.serverReadsDeliveryHolds && !readDeliveryHolds) this.restateMigrationSourceReleases();
         // Reconciler step 12: the start-failure reasons of a runtime that failed after it started.
         this.agentHosts.setServerStickyFailureReasonsCapable?.(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_STICKY_FAILURE_REASONS_V1));
+        // The Screen view: `agent:screen` only to a server that reads it (an older one never gets it).
+        this.agentHosts.setServerAgentScreenCapable?.(!this.machineContextConflict
+          && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_AGENT_SCREEN_V2));
         // Idle task reminder: asked only of a server that has the route.
         this.localScheduleRuntime.setServerIdleTaskReminderCapable(!this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_IDLE_TASK_REMINDER_V1));
@@ -7492,6 +9316,8 @@ export class DaemonCore {
           const reads = runtimeAuthRuntimesReadBy(this.machineContextConflict ? [] : (msg.capabilities ?? []));
           this.serverReadsRuntimeUpgradable = !this.machineContextConflict
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPGRADE_V1);
+          this.serverReadsRuntimeUpgradeBroken = !this.machineContextConflict
+            && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_UPGRADE_BROKEN_V1);
           this.serverReadsRuntimeInstallable = !this.machineContextConflict
             && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_RUNTIME_INSTALL_V1);
           this.serverReadsRuntimeUpdates = !this.machineContextConflict
@@ -7514,6 +9340,9 @@ export class DaemonCore {
         if (!this.machineContextConflict) this.workerHost?.events.setServerAdvertises((msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_EVENTS_V1));
         // An end report and its end_report_taken go only to a server that keeps them.
         if (!this.machineContextConflict) this.workerHost?.events.setServerEndReports((msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_END_REPORT));
+        // `no_output` goes only to a server that reads what the daemon saw (an older one's strict schema refuses it).
+        if (!this.machineContextConflict) this.workerHost?.events.setServerObserved(serverReadsWorkerObserved(msg.capabilities ?? []));
+        if (!this.machineContextConflict) this.workerHost?.events.setServerLabels((msg.capabilities ?? []).includes(SERVER_CAPABILITY_WORKER_LABEL_V1));
         this.workerHost?.events.setServerReads(this.serverReadsWorkerEvents);
         // #proj-raft-computer:#68: the readiness snapshot on every connect to a server that reads it.
         this.serverReadsRuntimeReadiness = !this.machineContextConflict
@@ -7534,6 +9363,9 @@ export class DaemonCore {
         );
         // Flag changes are not replayed after a disconnect, so every
         // (re)connect to a server that answers asks once (after a random delay).
+        // #431: attestations over the socket only to a server that answers them.
+        this.scopeAttestationSocket.setServerCapable(!this.machineContextConflict
+          && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_SCOPE_ATTESTATION_WS_V1));
         this.serverFeaturesCapable = !this.machineContextConflict
           && (msg.capabilities ?? []).includes(SERVER_CAPABILITY_SERVER_FEATURES_V1);
         this.agentManager.setServerFeaturesCapable?.(this.serverFeaturesCapable);
@@ -7551,6 +9383,10 @@ export class DaemonCore {
       // ask for the current values. Only for the server this connection is bound to.
       case "server:features-changed":
         if (this.serverFeaturesCapable && msg.serverId === this.boundServerId()) this.serverFeaturesRefresh.schedule();
+        break;
+
+      case "machine:scope_attestation:result":
+        this.scopeAttestationSocket.acceptResult(msg);
         break;
 
       case "server:features": {
@@ -7581,6 +9417,8 @@ export class DaemonCore {
 
       case "agent:start":
         this.observeRuntimeContext(msg.config);
+        // A moved agent started here again (its move failed after the upload): it stays here.
+        this.endMigrationSourceMoving(msg.agentId, "started_here", { onlyAfterRuns: true });
         logger.info(`[Agent ${msg.agentId}] Start requested (runtime=${msg.config.runtime}, model=${msg.config.model}, session=${msg.config.sessionId || "new"}${msg.wakeMessage ? ", wake=true" : ""})`);
         this.stopProcJobsOutsideCodexAccess(msg.agentId, msg.config);
         this.handleAgentStartMessage(msg);
@@ -7599,12 +9437,17 @@ export class DaemonCore {
         logger.info(`[Agent ${msg.agentId}] Stop requested${stopReason ? ` (${stopReason})` : ""}`);
         if (rawReason === "deleted" || rawReason === "migrated") {
           this.sessionState.wakeRecycleFailures.clear(msg.agentId);
+          // #166: nothing of the agent's launch outlives it here.
+          forgetAgentLaunchEnvLayer(msg.agentId);
         }
         if (rawReason === "owner_stop" || rawReason === "deleted" || rawReason === "migrated") {
           this.sessionState.interruptedTurns.delete(msg.agentId);
         }
         // #154: any stop (a person's, a delete, a move off this Computer, a lifecycle stop) ends a credential kept for the agent's jobs.
         endAgentDormancy(msg.agentId, "stop");
+        // #proj-deploy:#39: an owner stop, a delete or a move ends the
+        // Reminder's retries to wake the agent.
+        this.localScheduleRuntime.onAgentStopped(msg.agentId, rawReason);
         this.knownAgentRuntimes.delete(msg.agentId);
         this.agentHosts.stopAgent(msg.agentId);
         // `raft proc`: the owner's Stop, a delete or a migration ends the
@@ -7639,6 +9482,67 @@ export class DaemonCore {
         );
         break;
       }
+
+      case "agent:voice-worker:start": {
+        // #proj-raft-computer:#180: a call's thread to the agent's voice Worker; the server decided who may call.
+        const { agentId, requestId, callId } = msg;
+        if (!this.voiceWorkers || typeof agentId !== "string" || !agentId || typeof requestId !== "string" || !requestId || typeof callId !== "string" || !callId
+          || typeof msg.target !== "string" || !msg.caller || typeof msg.caller.displayName !== "string" || typeof msg.caller.userId !== "string") {
+          this.recordDaemonEvent("daemon.agent.voice_worker.start", { outcome: "message_dropped" }, "error");
+          if (typeof agentId === "string" && typeof requestId === "string" && typeof callId === "string") {
+            this.connection.send({ type: "agent:voice-worker:start:result", agentId, requestId, callId, outcome: "failed" });
+          }
+          break;
+        }
+        void this.voiceWorkers.start(msg).then(
+          (result) => this.connection.send({ type: "agent:voice-worker:start:result", agentId, requestId, callId, ...result }),
+          (error: unknown) => {
+            logger.warn(`[Agent ${agentId}] Voice call start failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.connection.send({ type: "agent:voice-worker:start:result", agentId, requestId, callId, outcome: "failed" });
+          },
+        );
+        break;
+      }
+
+      case "agent:voice-worker:end":
+        // #proj-raft-computer:#180: the call ended; its Worker gives the thread back and runs on.
+        if (typeof msg.agentId === "string" && typeof msg.callId === "string") this.voiceWorkers?.end(msg);
+        break;
+
+      case "agent:codex-realtime:start": {
+        // #oar-raft:#97: start a Codex Realtime WebRTC sideband on a live OAR Codex session; the server decided who may call.
+        const { agentId, requestId, callId, sdp } = msg;
+        if (typeof agentId !== "string" || !agentId || typeof requestId !== "string" || !requestId || typeof callId !== "string" || !callId || typeof sdp !== "string" || !sdp.trim()) {
+          if (typeof agentId === "string" && typeof requestId === "string" && typeof callId === "string") {
+            this.connection.send({ type: "agent:codex-realtime:start:result", agentId, requestId, callId, outcome: "failed", error: "Malformed start request" });
+          }
+          break;
+        }
+        const start = this.agentHosts.startCodexRealtime
+          ? this.agentHosts.startCodexRealtime(msg)
+          : Promise.resolve({ outcome: "unsupported_runtime" as const });
+        void start.then(
+          (result) => {
+            if (result.outcome !== "ready") {
+              const detail = "error" in result && typeof result.error === "string" && result.error ? `: ${result.error}` : "";
+              logger.warn(`[Agent ${agentId}] Codex realtime start ${result.outcome}${detail}`);
+            }
+            this.connection.send({ type: "agent:codex-realtime:start:result", agentId, requestId, callId, ...result });
+          },
+          (error: unknown) => {
+            logger.warn(`[Agent ${agentId}] Codex realtime start failed: ${error instanceof Error ? error.message : String(error)}`);
+            this.connection.send({ type: "agent:codex-realtime:start:result", agentId, requestId, callId, outcome: "failed" });
+          },
+        );
+        break;
+      }
+
+      case "agent:codex-realtime:stop":
+        // #oar-raft:#97: stop an active Codex Realtime WebRTC call.
+        if (typeof msg.agentId === "string" && typeof msg.callId === "string") {
+          this.agentHosts.stopCodexRealtime?.(msg);
+        }
+        break;
 
       case "computer:upgrade:prefetch":
         // #140: download it once the agents are quiet; runs nothing. Ignored without the hook (no capability advertised).
@@ -7716,16 +9620,39 @@ export class DaemonCore {
         void this.agentWorkspaceService.resetWorkspace(msg.agentId);
         break;
 
-      case "agent:inbox:purge":
-        logger.info(`[Agent ${msg.agentId}] Inbox purge requested (${msg.channelIds.length} channels, reason=${msg.reason || "server_purge"})`);
-        this.agentHosts.purgeInboxMessagesForChannels(msg.agentId, msg.channelIds, msg.reason || "server_purge");
+      case "agent:inbox:purge": {
+        const channelIds = Array.isArray(msg.channelIds) ? msg.channelIds : [];
+        const messageIds = Array.isArray(msg.messageIds) ? msg.messageIds : [];
+        const messageUpdates = Array.isArray(msg.messageUpdates) ? msg.messageUpdates : [];
+        const reason = msg.reason || "server_purge";
+        logger.info(`[Agent ${msg.agentId}] Inbox purge requested (${channelIds.length} channels, ${messageIds.length} messages, ${messageUpdates.length} updates, reason=${reason})`);
+        const purgeRequest = {
+          channelIds,
+          messageIds,
+          messageUpdates,
+          ...(msg.deletedAt ? { deletedAt: msg.deletedAt } : {}),
+          ...(reason === "message_edited_access_revoked"
+            ? { contextDropPlaceholder: UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER }
+            : {}),
+          reason,
+        };
+        this.mutateCoreStartPendingDeliveries(msg.agentId, purgeRequest);
+        if (this.agentHosts.purgeInboxMessages) {
+          this.agentHosts.purgeInboxMessages(msg.agentId, purgeRequest);
+        } else {
+          this.agentHosts.purgeInboxMessagesForChannels(msg.agentId, channelIds, reason);
+        }
+        this.workerHost?.purgeInboxMessages(msg.agentId, purgeRequest);
         // Worker observability: the agent is out of these channels, so nobody there waits on it any more.
         // The server sends this purge for a non-public channel left or removed from, and for a joint
         // departure; for a public channel, an archive and a deletion it sends agent:worker:waits:end
         // (both end in settleFromServer, which is idempotent). A channel or agent deleted sends neither:
         // those waits end at 24 h (expired_24h).
-        this.workerHost?.events.settleFromServer(msg.agentId, { channelIds: msg.channelIds }, "agent_left");
+        if (channelIds.length > 0) {
+          this.workerHost?.events.settleFromServer(msg.agentId, { channelIds }, "agent_left");
+        }
         break;
+      }
 
       case "agent:worker:waits:end": {
         // Worker observability: a waiting message deleted, or the agent out of its channel (an archive, a public channel left).
@@ -7733,6 +9660,30 @@ export class DaemonCore {
         const ids = (value: unknown) => (Array.isArray(value) ? value.filter((each): each is string => typeof each === "string" && each.length > 0 && each.length <= 128).slice(0, 1_000) : []);
         const settled = this.workerHost?.events.settleFromServer(msg.agentId, { messageIds: ids(msg.messageIds), channelIds: ids(msg.channelIds) }, msg.how) ?? [];
         this.recordDaemonEvent("daemon.worker.waits_ended", { agentId: msg.agentId, how: msg.how, settled_count: settled.length });
+        break;
+      }
+
+      case "agent:retry_turn": {
+        if (typeof msg.agentId !== "string" || !msg.agentId || typeof msg.turnId !== "string" || !msg.turnId || !Array.isArray(msg.targets)) {
+          break;
+        }
+        const retryAgentId = msg.agentId;
+        const retryFrame = msg;
+        const retryCall = this.agentHosts.retryFailedTurn?.(retryAgentId, retryFrame);
+        if (retryCall) {
+          void retryCall.then((outcome) => {
+            this.recordDaemonEvent("daemon.agent.failed_turn_retry", {
+              agentId: retryAgentId,
+              turnId: retryFrame.turnId,
+              targets_count: retryFrame.targets.length,
+              partial_output: retryFrame.partialOutput,
+              reason: retryFrame.reason === "quota_reset" ? "quota_reset" : "manual",
+              outcome,
+            }, outcome === "send_failed" ? "error" : "ok");
+          }).catch((error) => {
+            logger.error(`[Agent ${retryAgentId}] Failed to handle agent:retry_turn:`, error);
+          });
+        }
         break;
       }
 
@@ -7778,6 +9729,13 @@ export class DaemonCore {
               span.end("ok", { attrs: { outcome: "mention-identity-rejected" } });
               break;
             }
+          }
+          if (this.migrationSourceMoving.has(msg.agentId)) {
+            // Being moved away (stopping or stopped): no host takes it or refuses it (a `no_process` asks the Server
+            // for a start; the legacy host would start the agent for it). Not acked, as a delivery held back for a
+            // Worker: the Server sends it again where the agent runs next (the target, or here after a failed move).
+            span.end("ok", { attrs: { outcome: "held-for-move" } });
+            break;
           }
           const context: AgentDeliveryContext = {
             deliveryId: msg.deliveryId,
@@ -8128,8 +10086,12 @@ export class DaemonCore {
 
       case "machine:workspace:scan": {
         const requestId = typeof msg.requestId === "string" ? msg.requestId.slice(0, 128) : undefined;
-        logger.info(`[Daemon] Scanning workspace directories (req=${requestId?.slice(0, 12) ?? "legacy"}, refresh=${msg.refresh === true ? "yes" : "no"})`);
-        this.agentWorkspaceService.scanAllWorkspaces({ refresh: msg.refresh === true }).then((directories) => {
+        // A migration precheck names its agents: only their workspaces are measured.
+        const agentIds = Array.isArray(msg.agentIds)
+          ? msg.agentIds.filter((id): id is string => typeof id === "string").slice(0, 1_000).map((id) => id.slice(0, 128))
+          : undefined;
+        logger.info(`[Daemon] Scanning workspace directories (req=${requestId?.slice(0, 12) ?? "legacy"}, refresh=${msg.refresh === true ? "yes" : "no"}, agents=${agentIds ? agentIds.length : "all"})`);
+        this.agentWorkspaceService.scanAllWorkspaces({ refresh: msg.refresh === true, ...(agentIds ? { agentIds } : {}) }).then((directories) => {
           this.connection.send({ type: "machine:workspace:scan_result", directories, ...(requestId ? { requestId } : {}) });
         }, (err) => {
           logger.error("[Daemon] Workspace scan failed", err);
@@ -8154,6 +10116,10 @@ export class DaemonCore {
             this.workerHost?.parentInbox.forgetParent(msg.directoryName);
             this.workerFocus?.forgetParent(msg.directoryName);
             this.agentHosts.stopSideAsk(msg.directoryName);
+            this.agentHosts.stopCodexRealtimeForAgent?.(msg.directoryName, "agent_deleted");
+            // #proj-raft-computer:#180: its voice sessions go with it, their
+            // transcripts looked up under the homes the hosts made them in.
+            forgetVoiceSessions(this.agentsDataDir, msg.directoryName, this.agentHosts.voiceSessionHomeDirs?.() ?? []);
           }
           this.connection.send({ type: "machine:workspace:delete_result", directoryName: msg.directoryName, success });
         });
@@ -8357,25 +10323,25 @@ export class DaemonCore {
 
       case "machine:runtime_account_usage:refresh": {
         const provider: RuntimeAccountUsageProvider = msg.provider;
-        // #triage:#681: print-mode usage reads (e.g. `agy -p "/usage"`) stay off
-        // for all refresh reasons, manual included, so Raft never spawns them.
         // A server that knows agents' own account folders sends them (Codex, Claude);
         // without them the read is the default account's, exactly as before.
         const accountHomes = parseRuntimeAccountUsageAccountHomes(provider, (msg as { accountHomes?: unknown }).accountHomes);
         let folderCounts: { folders: number; dropped: number } | null = null;
         const read = accountHomes
           ? () => this.runtimeAccountUsageCollector(provider, {
-            accountHomes,
-            onFolders: (counts) => {
-              folderCounts = counts;
-              if (counts.dropped > 0) {
-                logger.warn(`[Daemon] Runtime account usage (${provider}): ${counts.folders} agent account folder(s) read, ${counts.dropped} past the cap left unread`);
-              }
-            },
-          })
+              accountHomes,
+              onFolders: (counts) => {
+                folderCounts = counts;
+                if (counts.dropped > 0) {
+                  logger.warn(`[Daemon] Runtime account usage (${provider}): ${counts.folders} agent account folder(s) read, ${counts.dropped} past the cap left unread`);
+                }
+              },
+            })
           : () => this.runtimeAccountUsageCollector(provider);
-        // A read for other folders never joins an in-flight default read.
-        const gateKey = `runtime_account_usage:${provider}${accountHomes ? `:${createHash("sha256").update(JSON.stringify(accountHomes)).digest("hex").slice(0, 16)}` : ""}`;
+        // A read for other folders never joins an in-flight default-only read.
+        const gateKey = accountHomes
+          ? `runtime_account_usage:${provider}:${createHash("sha256").update(JSON.stringify(accountHomes)).digest("hex").slice(0, 16)}`
+          : `runtime_account_usage:${provider}`;
         void this.probeGate.run(gateKey, read).then((snapshot: RuntimeAccountUsageSnapshot) => {
           this.reconcileQuotaLimitsFromAccountUsage(provider, snapshot, {});
           this.connection.send({
@@ -8583,7 +10549,10 @@ export class DaemonCore {
     const driver = tryGetDriver(runtime);
     const staticSource = driver ? getStaticRuntimeModelSourceSet(runtime) : undefined;
     if (typeof driver?.detectModels === "function") {
-      return this.probeGate.run(`runtime_models:${runtime}`, () => driver.detectModels!({ tracer: this.tracer, span }));
+      const runtimeVersion = this.lastReadyRuntimeVersions[runtime];
+      return this.probeGate.run(`runtime_models:${runtime}`, () =>
+        driver.detectModels!({ tracer: this.tracer, span, ...(runtimeVersion ? { runtimeVersion } : {}) }),
+      );
     }
     return Promise.resolve(staticSource ? { kind: "live", value: staticSource } : { kind: "unsupported" });
   }
@@ -8634,6 +10603,47 @@ export class DaemonCore {
       this.requestRuntimeModelCatalogPublish(true, targets);
     }, intervalMs);
     this.closedCatalogRefreshTimer.unref?.();
+  }
+
+  /**
+   * #proj-raft-computer:#180: voice sessions idle for 7 days are dropped with
+   * their transcripts (agentVoiceSession.ts): shortly after start (off the
+   * connect path: each transcript lookup scans the runtime's projects), then daily.
+   */
+  private startVoiceSessionSweep(): void {
+    this.stopVoiceSessionSweep();
+    this.voiceSessionStartSweepTimer = setTimeout(() => {
+      this.voiceSessionStartSweepTimer = null;
+      this.sweepIdleVoiceSessions();
+    }, VOICE_SESSION_START_SWEEP_DELAY_MS);
+    this.voiceSessionStartSweepTimer.unref?.();
+    this.voiceSessionSweepTimer = setInterval(() => this.sweepIdleVoiceSessions(), VOICE_SESSION_SWEEP_INTERVAL_MS);
+    this.voiceSessionSweepTimer.unref?.();
+  }
+
+  private stopVoiceSessionSweep(): void {
+    if (this.voiceSessionStartSweepTimer) {
+      clearTimeout(this.voiceSessionStartSweepTimer);
+      this.voiceSessionStartSweepTimer = null;
+    }
+    if (this.voiceSessionSweepTimer) {
+      clearInterval(this.voiceSessionSweepTimer);
+      this.voiceSessionSweepTimer = null;
+    }
+  }
+
+  private sweepIdleVoiceSessions(): void {
+    try {
+      const { expired, agents } = sweepIdleVoiceSessions({
+        agentsDir: this.agentsDataDir,
+        homeDirs: this.agentHosts.voiceSessionHomeDirs?.() ?? [],
+        nowMs: currentTimeMs(),
+        busy: (agentId) => this.agentHosts.sideAskRunning?.(agentId) ?? false,
+      });
+      if (expired > 0) this.recordDaemonEvent("daemon.agent.voice_session.expired", { count: expired, agents });
+    } catch {
+      // Best effort: the next sweep tries again.
+    }
   }
 
   private stopClosedModelCatalogRefreshTimer(): void {
@@ -8776,6 +10786,25 @@ export class DaemonCore {
     if (this.machineContextConflict) return false;
     const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
     return capabilities.has(SERVER_CAPABILITY_MIGRATION_IGNORE_LINES_NOT_APPLIED_V1);
+  }
+  /** The server's migration summary accepts `includedLargest`. Context wins over the handshake header. */
+  private serverAcceptsMigrationIncludedLargest(): boolean {
+    if (this.machineContextConflict) return false;
+    const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
+    return capabilities.has(SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1);
+  }
+  /** The server's migration summary accepts the Phase 0 measures. Context wins over the handshake header. */
+  private serverAcceptsMigrationPhase0Measure(): boolean {
+    if (this.machineContextConflict) return false;
+    const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
+    return capabilities.has(SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1);
+  }
+
+  /** The server has the two-pass move's routes and summary field. Context wins over the handshake header. */
+  private serverAcceptsMigrationPrecopy(): boolean {
+    if (this.machineContextConflict) return false;
+    const capabilities = this.serverContextCapabilities ?? new Set(this.connection.handshakeServerCapabilities);
+    return capabilities.has(SERVER_CAPABILITY_MIGRATION_PRECOPY_V1);
   }
 
 
@@ -9358,6 +11387,11 @@ export class DaemonCore {
         ...(daemonRunsProcJobs() ? [DAEMON_CAPABILITY_PROC_STOP] : []),
         // Worker v1: a person's Stop of one Worker from its Workers panel (agent:worker:stop); only with the OAR host's Workers.
         ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_STOP] : []),
+        // #proj-raft-computer:#180: voice calls answered by a voice Worker (agentVoiceWorker.ts); with the OAR host's
+        // Workers, whatever the server's worker_v1 says (the voice flag gates it).
+        ...(this.workerHost ? [DAEMON_CAPABILITY_AGENT_VOICE_WORKER] : []),
+        // #oar-raft:#97: experimental Codex Realtime WebRTC voice calls on live OAR Codex sessions (agentCodexRealtime.ts).
+        DAEMON_CAPABILITY_CODEX_REALTIME_VOICE,
         // Worker observability: `agent:worker:events` and the snapshot's new fields (sent only to a server that reads them).
         ...(this.workerHost ? [DAEMON_CAPABILITY_WORKER_EVENTS] : []),
         // Its Workers are told their ending note is posted in the conversation; it reads agent:worker:waits:end.
@@ -9375,8 +11409,10 @@ export class DaemonCore {
         // Antigravity's status and login (OAR 0.97), and its logout (OAR 0.98).
         DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY,
         DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT,
-        // A runtime's own updater when a person presses Upgrade (OAR `Runtime.upgrade`), then a rescan.
+        // A runtime's own updater when a person presses Upgrade (OAR `Runtime.upgrade`),
+        // with post-failure broken-CLI detection (#18017) and rescan.
         DAEMON_CAPABILITY_RUNTIME_UPGRADE,
+        DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK,
         // A runtime's own installer when a person presses Install and confirms its plan (OAR `Runtime.installPlan` / `install`), then a rescan.
         DAEMON_CAPABILITY_RUNTIME_INSTALL,
         // Migration preflight: whether an agent moved here could answer, read only (runtimePreflight.ts).
@@ -9387,11 +11423,15 @@ export class DaemonCore {
         DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
         // OpenCode 2's sign-ins per provider: status, OAuth login, logout, API key (OAR 0.100 createOpencodeProviderAuth).
         DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
+        // Meta Muse Code's status, device-code login and logout (OAR 0.147).
+        DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
         // Spends an account's limit reset from the web (OAR `redeemLimitReset`, Codex).
         DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
-        // Reads Antigravity's account usage: the bundled OAR (0.103+) has
-        // `antigravityRuntime.accountUsage` (collector.test.ts pins it).
+        // Reads Antigravity's account usage: the bundled OAR (0.142.0+) reads
+        // `antigravityRuntime.accountUsage` directly for both manual and
+        // automatic background refreshes (#oar-raft:#93).
         DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+        DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
         // Claude's limit resets by kind, and reading them (OAR 0.102
         // `inspectLimitResets` / `redeemLimitReset` with a `resetId`): only
         // where OAR drives Claude Code (Linux). Elsewhere (macOS) the card
@@ -9433,6 +11473,9 @@ export class DaemonCore {
         // Task #113: reads `runtimeConfig.codexAccess` and runs Codex in that mode
         // or refuses the start (agentHost/oarCodexAccess.ts), never with full access.
         DAEMON_CAPABILITY_CODEX_ACCESS_V1,
+        // #oar-raft:#82: writes `runtimeConfig.context` as a Bottega agent's
+        // `defaults.context` (agentHost/bottegaProviderHome.ts).
+        DAEMON_CAPABILITY_BOTTEGA_CONTEXT_V1,
         // #proj-runtime:#124: registers the deprecated in-process `pi-sdk` driver directly.
         DAEMON_CAPABILITY_RUNTIME_PI_SDK,
         // RFC 071 F9: a runtime-profile control start also renders its
@@ -9451,6 +11494,10 @@ export class DaemonCore {
         // (`agent:delivery:hold`, again after every ready), hand held
         // deliveries back and renew pending ones.
         DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
+        // #proj-runtime:#139: both hosts emit `agent:turn_failed` after any
+        // auto-rewake fails/skips, handle `agent:retry_turn`, and emit
+        // `agent:retry_turn_started` once the retried turn starts.
+        DAEMON_CAPABILITY_FAILED_TURN_NOTICE,
         // task #1357 item 1: `agent:model_limits` for every Pi session built,
         // each live session's last one sent again after a reconnect.
         DAEMON_CAPABILITY_MODEL_LIMITS_REPORT_V1,
@@ -9541,7 +11588,10 @@ export class DaemonCore {
     // #136: a ready from a new daemon instance clears this machine's holds on
     // the server, so every ready is followed by the current ones (the ready
     // carries `daemonInstanceId`, which the server's hold record names).
-    if (this.serverReadsDeliveryHolds) this.agentHosts.restateDeliveryHolds?.();
+    if (this.serverReadsDeliveryHolds) {
+      this.agentHosts.restateDeliveryHolds?.();
+      this.restateMigrationSourceReleases();
+    }
     this.reportedInstallerRepairHint = JSON.stringify(installerRepairHint);
     // Fresh disk and memory reports shortly after every (re)connect, then
     // hourly (disk) and every 5 minutes (memory).
@@ -9658,7 +11708,21 @@ export class DaemonCore {
     } catch (error) {
       logger.warn(`[Daemon] Runtime auth status after a credential change failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-    const signedIn = runtimeAuthStatusOnly(runtime) ? status?.kind !== "unavailable" : status?.kind === "logged_in";
+    let signedIn = runtimeAuthStatusOnly(runtime)
+      ? status?.kind !== "unavailable" && status?.kind !== "logged_out"
+      : status?.kind === "logged_in";
+    // #proj-runtime:#124: bundled `pi-sdk` shares `~/.pi/agent/auth.json` with
+    // `pi` without needing the external `pi` CLI installed. When `pi`'s status
+    // is `unavailable` (CLI absent or too old) while `pi-sdk` is present here,
+    // check the Pi auth store directly so disk sign-in fixes still wake paused
+    // `pi-sdk` agents.
+    if (!signedIn && runtime === "pi" && status?.kind === "unavailable" && this.runtimeAuthInventory?.includes("pi-sdk")) {
+      const storeStatus = await this.runtimeAuth.readStatus("pi", "pi-sdk").catch(() => null);
+      if (storeStatus?.kind === "logged_in") {
+        status = storeStatus;
+        signedIn = true;
+      }
+    }
     const sent = signedIn && this.connection.connected && this.serverReadsRuntimeCredentialsChanged;
     if (sent) this.connection.send({ type: "machine:runtime_credentials:changed", runtime });
     this.recordDaemonEvent("daemon.runtime_credentials.changed", {
@@ -9921,6 +11985,7 @@ export class DaemonCore {
     // Reconciler step 13 (Tenny f8ae3b79 condition 2): the upgrade intent of
     // the old connection is gone; a drain still holding lets go.
     this.upgradeDrain?.onConnected();
+    this.beginReconnectInboxRevalidation();
     try {
       this.options.lifecycleHooks?.onConnect?.();
     } catch (err) {
@@ -10115,11 +12180,13 @@ export class DaemonCore {
   }
 
   private handleDisconnect() {
+    this.holdInboxesOnDisconnect();
     this.serverAcksRuntimeOutcomes = false;
     this.agentManager.setServerSendIntentCapable?.(false);
     this.agentManager.setServerInboxRowsCapable?.(false);
     this.agentHosts.setServerTurnEndedCapable?.(false);
     this.agentHosts.setServerStickyFailureReasonsCapable?.(false);
+    this.agentHosts.setServerAgentScreenCapable?.(false);
     this.serverReadsDeliveryHolds = false;
     this.agentHosts.setServerDeliveryHoldCapable?.(false);
     this.localScheduleRuntime.setServerIdleTaskReminderCapable(false);
@@ -10127,6 +12194,8 @@ export class DaemonCore {
     // context asks again.
     this.serverFeaturesCapable = false;
     this.serverFeaturesRefresh.reset();
+    // #431: what waits for an attestation goes over HTTP now.
+    this.scopeAttestationSocket.connectionClosed();
     this.agentManager.setServerFeaturesCapable?.(false);
     // The next connection's server sends its own check switches first.
     this.computerChecks.reset();
@@ -10139,6 +12208,7 @@ export class DaemonCore {
     // The shared homes keep their last state; checks resume with the next context and ready.
     this.serverReadsRuntimeCredentialsChanged = false;
     this.serverReadsRuntimeUpgradable = false;
+    this.serverReadsRuntimeUpgradeBroken = false;
     this.serverReadsRuntimeInstallable = false;
     this.serverReadsRuntimeUpdates = false;
     this.serverReadsRuntimeLastAccount = false;
@@ -10150,6 +12220,7 @@ export class DaemonCore {
     this.serverContextCapabilities = null;
     this.abandonDetectionRound("disconnect");
     this.cancelRuntimeVersionRecheck();
+    this.agentHosts.stopAllCodexRealtime?.("computer_disconnected");
     this.runtimeOutcomeOutbox.onDisconnected();
     this.invalidateLifecycleOriginReconcile();
     logger.warn("[Daemon] Lost connection — agents continue running locally");
@@ -10162,6 +12233,322 @@ export class DaemonCore {
 
   private handleHandshakeRejected(event: { statusCode: number; reason: string | null; code?: string | null }) {
     this.options.lifecycleHooks?.onHandshakeRejected?.(event);
+  }
+
+  /**
+   * #proj-runtime:#144 PR 2: Fail-closed disconnect hold. While disconnected
+   * from the server, no host or Worker may release held/pending updates into a
+   * model (even if a turn ends while offline).
+   */
+  private holdInboxesOnDisconnect(): void {
+    this.inboxReconnectEpoch += 1;
+    this.inboxReconnectAbortController?.abort();
+    this.inboxReconnectAbortController = null;
+    this.agentHosts.setServerDisconnected?.(true);
+    this.workerHost?.setServerDisconnected(true);
+    for (const agentId of [...this.reconnectRevalidatingAgents]) {
+      this.reconnectRevalidatingAgents.delete(agentId);
+      this.agentHosts.setReconnectRevalidating?.(agentId, false);
+      this.workerHost?.setReconnectRevalidating(agentId, false);
+    }
+  }
+
+  /**
+   * #proj-runtime:#144 PR 2: On reconnect, hold any agent that still has
+   * unreleased inbox updates until the server revalidates those message IDs
+   * under the agent's own credential. Only after revalidation completes (or
+   * fails closed by dropping them) are the remaining updates released.
+   */
+  private beginReconnectInboxRevalidation(): void {
+    const epoch = ++this.inboxReconnectEpoch;
+    this.inboxReconnectAbortController?.abort();
+    const controller = new AbortController();
+    this.inboxReconnectAbortController = controller;
+
+    const agentIds = new Set<string>();
+    for (const [agentId, pending] of this.coreStartPendingDeliveries) {
+      if (pending.length > 0) agentIds.add(agentId);
+    }
+    for (const [agentId, pending] of this.coreInFlightStartReplayDeliveries) {
+      if (pending.length > 0) agentIds.add(agentId);
+    }
+    for (const agentId of this.coreInFlightWakeBehindHandBack.keys()) {
+      agentIds.add(agentId);
+    }
+    for (const id of this.agentHosts.getAgentsWithHeldInboxMessages?.() ?? []) agentIds.add(id);
+    for (const id of this.workerHost?.getAgentsWithHeldInboxMessages() ?? []) agentIds.add(id);
+
+    // Clear any stale per-agent flags before establishing this epoch's set.
+    for (const staleId of [...this.reconnectRevalidatingAgents]) {
+      if (!agentIds.has(staleId)) {
+        this.reconnectRevalidatingAgents.delete(staleId);
+        this.agentHosts.setReconnectRevalidating?.(staleId, false);
+        this.workerHost?.setReconnectRevalidating(staleId, false);
+      }
+    }
+    for (const agentId of agentIds) {
+      this.reconnectRevalidatingAgents.add(agentId);
+      this.agentHosts.setReconnectRevalidating?.(agentId, true);
+      this.workerHost?.setReconnectRevalidating(agentId, true);
+    }
+
+    // Lift the global disconnect gate only AFTER per-agent revalidation holds
+    // are in place so no held updates escape before their check finishes.
+    this.agentHosts.setServerDisconnected?.(false);
+    this.workerHost?.setServerDisconnected(false);
+
+    for (const agentId of agentIds) {
+      void this.revalidateHeldInboxAfterReconnect(agentId, epoch, controller.signal);
+    }
+  }
+
+  private async requestHeldInboxRevalidation(
+    agentId: string,
+    items: readonly AgentInboxRevalidateItem[],
+    signal: AbortSignal,
+  ): Promise<AgentInboxRevalidateResponse | null> {
+    if (this.options.revalidateHeldInboxMessages) {
+      return this.options.revalidateHeldInboxMessages(agentId, items, signal);
+    }
+    const response = await fetchAgentApiAsAgent(agentId, "/internal/agent-api/inbox/revalidate", {
+      method: "POST",
+      body: { items },
+      signal,
+    });
+    if (!response || !response.ok) return null;
+    const body = await response.json() as Record<string, unknown> | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+    if (!Array.isArray(body.dropMessageIds) || !body.dropMessageIds.every((id) => typeof id === "string" && id.length > 0)) {
+      return null;
+    }
+    if (!Array.isArray(body.messageUpdates)) return null;
+    const messageUpdates: AgentInboxMessageUpdate[] = [];
+    for (const entry of body.messageUpdates) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+      const rec = entry as Record<string, unknown>;
+      if (typeof rec.messageId !== "string" || rec.messageId.length === 0 || typeof rec.content !== "string") return null;
+      if (rec.editedAt !== undefined && (typeof rec.editedAt !== "string" || rec.editedAt.length === 0)) return null;
+      messageUpdates.push({
+        messageId: rec.messageId,
+        content: rec.content,
+        ...(typeof rec.editedAt === "string" ? { editedAt: rec.editedAt } : {}),
+      });
+    }
+    let deletedAtByMessageId: Record<string, string> | undefined;
+    if (body.deletedAtByMessageId !== undefined) {
+      if (!body.deletedAtByMessageId || typeof body.deletedAtByMessageId !== "object" || Array.isArray(body.deletedAtByMessageId)) {
+        return null;
+      }
+      deletedAtByMessageId = {};
+      for (const [id, iso] of Object.entries(body.deletedAtByMessageId as Record<string, unknown>)) {
+        if (!id || typeof iso !== "string" || iso.length === 0) return null;
+        deletedAtByMessageId[id] = iso;
+      }
+    }
+    return {
+      dropMessageIds: body.dropMessageIds as string[],
+      messageUpdates,
+      ...(deletedAtByMessageId ? { deletedAtByMessageId } : {}),
+    };
+  }
+
+  private mutateCoreStartPendingDeliveries(
+    agentId: string,
+    request: Parameters<NonNullable<AgentLifecycleHost["purgeInboxMessages"]>>[1],
+  ): { removedCount: number; updatedCount: number } {
+    const filter = normalizeAgentInboxPurgeFilter(request);
+    if (filter.isEmpty) return { removedCount: 0, updatedCount: 0 };
+    let removedCount = 0;
+    let updatedCount = 0;
+
+    const mutateMap = (map: Map<string, AgentDeliverMessage[]>) => {
+      const pending = map.get(agentId);
+      if (!pending || pending.length === 0) return;
+      const retained: AgentDeliverMessage[] = [];
+      let mapRemoved = 0;
+      let mapUpdated = 0;
+      for (const delivery of pending) {
+        const outcome = applyInboxMessageMutation(delivery.message, filter);
+        if (outcome.kind === "drop") {
+          mapRemoved += 1;
+          if (delivery.mentionDelivery) {
+            this.sendMentionDeliveryTerminalError(delivery, "DELIVERY_REJECTED", delivery.traceparent);
+          }
+          continue;
+        }
+        if (outcome.kind === "update") {
+          retained.push({ ...delivery, message: outcome.message });
+          mapUpdated += 1;
+          continue;
+        }
+        retained.push(delivery);
+      }
+      removedCount += mapRemoved;
+      updatedCount += mapUpdated;
+      if (retained.length === 0) map.delete(agentId);
+      else if (mapRemoved > 0 || mapUpdated > 0) map.set(agentId, retained);
+    };
+
+    mutateMap(this.coreStartPendingDeliveries);
+    mutateMap(this.coreInFlightStartReplayDeliveries);
+
+    const wakeBehind = this.coreInFlightWakeBehindHandBack.get(agentId);
+    if (wakeBehind) {
+      const outcome = applyInboxMessageMutation(wakeBehind, filter);
+      if (outcome.kind === "drop") {
+        this.coreInFlightWakeBehindHandBack.delete(agentId);
+        removedCount += 1;
+      } else if (outcome.kind === "update") {
+        this.coreInFlightWakeBehindHandBack.set(agentId, outcome.message);
+        updatedCount += 1;
+      }
+    }
+    return { removedCount, updatedCount };
+  }
+
+  private async revalidateHeldInboxAfterReconnect(
+    agentId: string,
+    epoch: number,
+    connectionSignal: AbortSignal,
+  ): Promise<void> {
+    const wakeBehind = this.coreInFlightWakeBehindHandBack.get(agentId);
+    const held = [
+      ...(this.coreStartPendingDeliveries.get(agentId)?.map((delivery) => delivery.message) ?? []),
+      ...(this.coreInFlightStartReplayDeliveries.get(agentId)?.map((delivery) => delivery.message) ?? []),
+      ...(wakeBehind ? [wakeBehind] : []),
+      ...(this.agentHosts.listHeldInboxMessages?.(agentId) ?? []),
+      ...(this.workerHost?.listHeldInboxMessages(agentId) ?? []),
+    ];
+    const refs = collectHeldInboxMessageRefs(held);
+    const hasUnverifiableIdlessMessage = held.some((message) => {
+      if (isNonConversationSystemNotice(message)) return false;
+      const effectiveId = message.third_party_event
+        ? ((typeof message.third_party_event.id === "string" && message.third_party_event.id.length > 0)
+          ? message.third_party_event.id
+          : message.message_id)
+        : message.message_id;
+      return typeof effectiveId !== "string" || effectiveId.length === 0;
+    });
+
+    const releaseHold = () => {
+      if (this.inboxReconnectEpoch !== epoch) return;
+      this.reconnectRevalidatingAgents.delete(agentId);
+      this.agentHosts.setReconnectRevalidating?.(agentId, false);
+      this.workerHost?.setReconnectRevalidating(agentId, false);
+    };
+
+    const applyPurge = (request: Parameters<NonNullable<AgentLifecycleHost["purgeInboxMessages"]>>[1]) => {
+      const startRes = this.mutateCoreStartPendingDeliveries(agentId, request);
+      const hostRes = this.agentHosts.purgeInboxMessages
+        ? this.agentHosts.purgeInboxMessages(agentId, request)
+        : { removedCount: 0, updatedCount: 0 };
+      const workerRes = this.workerHost?.purgeInboxMessages(agentId, request) ?? { removedCount: 0, updatedCount: 0 };
+      return {
+        removedCount: startRes.removedCount + hostRes.removedCount + workerRes.removedCount,
+        updatedCount: startRes.updatedCount + hostRes.updatedCount + workerRes.updatedCount,
+      };
+    };
+
+    const failClosed = (failureReason: string) => {
+      if (this.inboxReconnectEpoch !== epoch) return;
+      const purgeRes = applyPurge({
+        channelIds: [],
+        messageIds: refs.map((ref) => ref.messageId),
+        ...(hasUnverifiableIdlessMessage ? { dropWithoutMessageId: true } : {}),
+        contextDropPlaceholder: UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+        reason: "reconnect_revalidation_failed",
+      });
+      logger.warn(
+        `[Agent ${agentId}] Reconnect inbox revalidation failed (${failureReason}); dropped ${purgeRes.removedCount} held message(s) fail-closed`,
+      );
+      this.recordDaemonEvent("daemon.agent.inbox.reconnect_revalidated", {
+        agentId,
+        outcome: "failed_closed",
+        reason: failureReason,
+        checked_count: refs.length,
+        removed_count: purgeRes.removedCount,
+        updated_count: purgeRes.updatedCount,
+      }, "error");
+    };
+
+    try {
+      if (held.length === 0) return;
+      if (refs.length === 0) {
+        if (hasUnverifiableIdlessMessage) failClosed("missing_message_ids");
+        return;
+      }
+
+      const dropMessageIds = new Set<string>();
+      const messageUpdates = new Map<string, AgentInboxMessageUpdate>();
+      const deletedAtByMessageId: Record<string, string> = {};
+      const timeoutMs = Math.max(100, this.options.reconnectRevalidateTimeoutMs ?? 10_000);
+
+      for (let start = 0; start < refs.length; start += AGENT_INBOX_REVALIDATE_MAX_ITEMS) {
+        if (this.inboxReconnectEpoch !== epoch) return;
+        const batch = refs.slice(start, start + AGENT_INBOX_REVALIDATE_MAX_ITEMS);
+        const batchSignal = AbortSignal.any([connectionSignal, AbortSignal.timeout(timeoutMs)]);
+        let answer: AgentInboxRevalidateResponse | null;
+        try {
+          answer = await this.requestHeldInboxRevalidation(agentId, batch, batchSignal);
+        } catch (err) {
+          if (this.inboxReconnectEpoch !== epoch) return;
+          const reason = err instanceof Error ? err.name || err.message : String(err);
+          failClosed(`request_error:${reason}`);
+          return;
+        }
+        if (this.inboxReconnectEpoch !== epoch) return;
+        if (!answer) {
+          failClosed("unavailable_or_rejected");
+          return;
+        }
+        for (const id of answer.dropMessageIds) {
+          if (typeof id === "string" && id.length > 0) dropMessageIds.add(id);
+        }
+        for (const update of answer.messageUpdates) {
+          if (
+            update
+            && typeof update.messageId === "string"
+            && update.messageId.length > 0
+            && typeof update.content === "string"
+          ) {
+            messageUpdates.set(update.messageId, update);
+          }
+        }
+        if (answer.deletedAtByMessageId) {
+          for (const [id, iso] of Object.entries(answer.deletedAtByMessageId)) {
+            if (typeof id === "string" && id.length > 0 && typeof iso === "string" && iso.length > 0) {
+              deletedAtByMessageId[id] = iso;
+            }
+          }
+        }
+      }
+
+      if (this.inboxReconnectEpoch !== epoch) return;
+      let removedCount = 0;
+      let updatedCount = 0;
+      if (dropMessageIds.size > 0 || messageUpdates.size > 0 || hasUnverifiableIdlessMessage) {
+        const res = applyPurge({
+          channelIds: [],
+          messageIds: [...dropMessageIds],
+          messageUpdates: [...messageUpdates.values()],
+          ...(Object.keys(deletedAtByMessageId).length > 0 ? { deletedAtByMessageId } : {}),
+          ...(hasUnverifiableIdlessMessage ? { dropWithoutMessageId: true } : {}),
+          contextDropPlaceholder: UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+          reason: "reconnect_revalidated",
+        });
+        removedCount = res.removedCount;
+        updatedCount = res.updatedCount;
+      }
+      this.recordDaemonEvent("daemon.agent.inbox.reconnect_revalidated", {
+        agentId,
+        outcome: "ok",
+        checked_count: refs.length,
+        removed_count: removedCount,
+        updated_count: updatedCount,
+      });
+    } finally {
+      releaseHold();
+    }
   }
 }
 

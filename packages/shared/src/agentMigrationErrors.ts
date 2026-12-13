@@ -42,6 +42,14 @@ export const AGENT_MIGRATION_TERMINAL_FAILURE_CODES = [
    * (`:path=<URI-encoded>`). Other unreadable paths are skipped, not failed.
    */
   "MIGRATION_WORKSPACE_KEY_PATH_UNREADABLE",
+  /**
+   * The target Computer's free disk is under the workspace plus the headroom
+   * (./agentMigrationTargetDisk). A start refusal (409, `details`:
+   * AgentMigrationTargetDiskShortfall), or the source's failure after its early
+   * size walk, before the agent stopped; the raw message carries the sizes
+   * (agentMigrationTargetDiskFullWireMessage).
+   */
+  "MIGRATION_TARGET_DISK_FULL",
 ] as const;
 
 export type AgentMigrationTerminalFailureCode =

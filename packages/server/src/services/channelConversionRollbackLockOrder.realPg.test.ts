@@ -3,11 +3,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dbTest as test } from "../test/integration/dbTest";
 import { and, eq, inArray } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { channels, jointChannels, jointChannelServers, messages, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { addHuman, createChannel, getOrCreateThread } from "./channelService";
@@ -85,7 +83,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "conversion-rollback-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       // Scan order must follow the heap (rewritten below), not an index whose
       // HOT-updated entries still point at insertion order: only then does an
       // unordered rollback deterministically visit threads against key order.
@@ -125,6 +123,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         serverId: server.id,
         sourceChannelId: channel.id,
         createdByUserId: owner.id,
+        mode: "fenced",
       });
       let job = started;
       while (job.phase !== "verify") {

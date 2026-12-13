@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 
-import { ARTIFACTS_PAGE_ARTIFACT, buildUnits, decideFold, groupUnits, planRow, ROW_PAIR_WIDTH, SHORTCUT_HELP, splitPair, TASKS_PAGE_TASK, unitWidths, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn } from "../src/components/layout/rowPlan";
+import { ARTIFACTS_PAGE_ARTIFACT, buildUnits, decideFold, groupUnits, planRow, ROW_PAIR_WIDTH, SHORTCUT_HELP, splitPair, TASKS_PAGE_TASK, unitWidths, withArtifactsPageArtifactColumn, withShortcutHelpColumn, withTasksPageTaskColumn, withWorkspaceShellColumns, workspaceShellHosts } from "../src/components/layout/rowPlan";
+import { rowTabsOf } from "../src/components/layout/rowPlanStore";
 import type { PlanColumn, PlanInput } from "../src/components/layout/rowPlan";
 
 // #proj-raft-ui:#189, the design lead's prototype (pt_141adb2e): its decideFold, buildUnits, groupUnits and layout.
@@ -258,4 +259,34 @@ test("the Artifacts home page's open Artifact beside its list shares the 480px a
   assert.ok(clipped.widths[0]! < 360 && clipped.widths[0]! >= 160 && clipped.widths[1]! < 480 && clipped.widths[1]! >= 160);
   // Rule 5: expanding the `"artifact"` region fills the row, leaving the list as a 160px strip.
   assert.deepEqual(rounded(planRow(artifactsRow(1440, { expanded: "artifact" })).widths), [160, 1216]);
+});
+
+test("the workspace tabs shell's columns give way by the same steps; at the last a shell column merges into the shell column left of it, and the first never joins the conversation's (tabs-and-panes.md, Squeezed panes keep their titles)", () => {
+  const shell = (count: number) => withWorkspaceShellColumns([], ["workspace-shell", "workspace-shell-2", "workspace-shell-3"].slice(0, count).map((key) => ({ key, saved: 400 })), 320);
+  const shellRow = (available: number, columns: PlanColumn[]): PlanInput => ({ available, conversation: { saved: 600, contentMin: 360 }, thread: null, columns, expanded: null, expandFold: false, wasFolded: false });
+  // Room for every column at 160 or more: none merges, each shell column shows itself.
+  const wide = planRow(shellRow(640, shell(3)));
+  assert.deepEqual(wide.groups, [[0], [1], [2], [3]]);
+  assert.deepEqual(workspaceShellHosts(wide, 3), [0, 1, 2]);
+  // One step short: the rightmost merges into its left neighbour; two short: both into the first.
+  const one = planRow(shellRow(639, shell(3)));
+  assert.deepEqual(one.groups, [[0], [1], [2, 3]]);
+  assert.deepEqual(workspaceShellHosts(one, 3), [0, 1, 1]);
+  const two = planRow(shellRow(479, shell(3)));
+  assert.deepEqual(two.groups, [[0], [1, 2, 3]]);
+  assert.deepEqual(workspaceShellHosts(two, 3), [0, 0, 0]);
+  // The last shell column standing never joins the conversation's column, however narrow.
+  assert.deepEqual(planRow(shellRow(200, shell(3))).groups, [[0], [1, 2, 3]]);
+  assert.deepEqual(groupUnits(2, 100, (index) => index === 1), [[0], [1]]);
+  assert.deepEqual(groupUnits(3, 100, (index) => index === 2), [[0], [1, 2]], "a column holding it as a tab stays apart too");
+  assert.deepEqual(groupUnits(3, 100, (index) => index === 9), [[0, 1, 2]]);
+  // No plan: every column is its own.
+  assert.deepEqual(workspaceShellHosts(null, 2), [0, 1]);
+  // A side column's head lists no merged shell column as a tab of its own: only the shell's first, which holds it.
+  const side = col("col:1", ["tasks"], [280], 340);
+  const mixed = planRow(shellRow(479, [side, ...shell(2)]));
+  assert.deepEqual(mixed.groups, [[0], [1, 2, 3]]);
+  assert.deepEqual(rowTabsOf(mixed, {}, "tasks")?.units.map((unit) => unit.key), ["col:1", "workspace-shell"]);
+  // The shell's own columns merged with each other: no row tabs at all (their tabs are in the host's tab bar).
+  assert.equal(rowTabsOf(two, {}, "workspace-shell"), null);
 });

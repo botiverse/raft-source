@@ -12,7 +12,6 @@ import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
 import { agents, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
-import { assistantHandleCandidates } from "../services/assistantService";
 
 const test = createApiTest();
 const tag = () => randomUUID().slice(0, 6);
@@ -91,7 +90,7 @@ test("agent create refuses a mixed-script handle; channel names keep their own r
   assert.equal(channel.status, 200, "a channel name is not a handle");
 });
 
-test("an existing mixed-script agent keeps its handle and stays editable; a Cyrillic owner's assistant is created", async ({ seed, http }) => {
+test("an existing mixed-script agent keeps its handle and stays editable", async ({ seed, http }) => {
   const owner = await seed.human({ name: `владелец${cyrillicTag()}` });
   const server = await seed.server({ owner });
   // Written before the rule (an internal write; the routes would refuse it now).
@@ -100,15 +99,4 @@ test("an existing mixed-script agent keeps its handle and stays editable; a Cyri
   const edited = await http.as(owner, server).request(`/api/agents/${legacy!.id}`, { ...post({ displayName: "Legacy renamed" }), method: "PATCH" });
   assert.equal(edited.status, 200, "an existing handle is not rechecked");
   assert.equal((await getDb().select({ name: agents.name }).from(agents).where(eq(agents.id, legacy!.id)))[0]!.name, legacyName);
-
-  // createMyAssistant's create (assistantHandleCandidates): the Latin suffix Raft adds is not the owner's choice.
-  const assistantHandle = assistantHandleCandidates(owner.name)[0]!;
-  assert.equal(assistantHandle, `${owner.name}-assistant`);
-  const assistant = await createAgent(server.id, assistantHandle, { runtime: "external", model: "external", kind: "personal_assistant", creatorType: "user", creatorId: owner.id });
-  assert.equal(assistant.name, assistantHandle);
-  await assert.rejects(
-    createAgent(server.id, `${CYRILLIC_O}wner-assistant`, { runtime: "external", model: "external", kind: "personal_assistant" }),
-    /one script only/,
-    "the owner's part is still checked",
-  );
 });

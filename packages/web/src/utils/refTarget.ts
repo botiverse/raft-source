@@ -33,6 +33,7 @@ import {
   createLoungeThreadRefRegex,
 } from "./messageReferencePatterns";
 import type { MessageId } from "../i18n/messages";
+import { channelRefText } from "./channelSigil";
 
 export type RefKind = "channel" | "channel-thread" | "dm" | "dm-thread" | "lounge" | "lounge-thread" | "task";
 
@@ -169,6 +170,43 @@ export function findJointTaskRefChannel(
   ));
 }
 
+/**
+ * Where a channel thread ref in a message opens for this reader. A ref written
+ * on another server (a joint channel's remote author) names that server's
+ * channel; when it is one of the reader's joint channels the thread opens in
+ * the reader's own copy, in the server they are in: the author's server may be
+ * one the reader isn't a member of (#triage:#799). Otherwise it stays scoped to
+ * the author's server (a handoff there, never a same-named local channel).
+ * `localParentChannelId`: the reader's channel the ref names on a same-server
+ * read. A DM is never joint: another server's stays on that server.
+ * Null when there is no server to open it under.
+ */
+export function threadRefRouteForReader({
+  refAuthorityServerSlug,
+  currentServerSlug,
+  channels,
+  parentChannelName,
+  parentChannelType = "channel",
+  localParentChannelId,
+}: {
+  refAuthorityServerSlug?: string;
+  currentServerSlug?: string;
+  channels: Channel[];
+  parentChannelName: string;
+  parentChannelType?: "channel" | "dm";
+  localParentChannelId?: string | null;
+}): { serverSlug: string; parentChannelName: string; parentChannelId: string | null } | null {
+  const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
+  if (!routeServerSlug) return null;
+  const crossServerAuthority = !!refAuthorityServerSlug && !!currentServerSlug && refAuthorityServerSlug !== currentServerSlug;
+  if (!crossServerAuthority) {
+    return { serverSlug: routeServerSlug, parentChannelName, parentChannelId: localParentChannelId ?? null };
+  }
+  const joint = parentChannelType === "dm" ? undefined : findJointTaskRefChannel(channels, { channelName: parentChannelName }, refAuthorityServerSlug);
+  if (joint) return { serverSlug: currentServerSlug, parentChannelName: joint.name, parentChannelId: joint.id };
+  return { serverSlug: refAuthorityServerSlug, parentChannelName, parentChannelId: null };
+}
+
 /** Lookup key for a task by (local channel id, task number). Task numbers are
  *  unique only inside a channel, so a number alone must never key a task. */
 export function taskRefKey(channelId: string, taskNumber: number): string {
@@ -188,9 +226,7 @@ function buildLabel(parts: RefParts): string {
   if (parts.dmPeer) {
     return parts.threadShortId ? `dm:@${parts.dmPeer}:${parts.threadShortId}` : `dm:@${parts.dmPeer}`;
   }
-  return parts.threadShortId
-    ? `#${parts.channelName}:${parts.threadShortId}`
-    : `#${parts.channelName}`;
+  return channelRefText(parts.channelName ?? "", parts.threadShortId);
 }
 
 function makeUnresolvable(kind: RefKind, label: string): ResolvedRef {

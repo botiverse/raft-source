@@ -158,15 +158,9 @@ test("existing collisions stay: both rows load and stay editable, a new handle c
   assert.equal(refused.status, 409);
 });
 
-test("personal assistants of two people whose handles collided before the rule are both created", async ({ seed }) => {
+test("an ordinary agent may not take a handle ending in -assistant: refused by the name alone", async ({ seed }) => {
   const t = tag();
   const first = await keyedHuman(seed, `wren${t}`);
-  const second = await keyedHuman(seed, `Wren${t}`, true);
-  const server = await seed.server({ owner: first, members: [second] });
-  for (const owner of [first, second]) {
-    const assistant = await createAgent(server.id, `${owner.name}-assistant`, { runtime: "external", model: "external", kind: "personal_assistant", creatorType: "user", creatorId: owner.id });
-    assert.equal(assistant.name, `${owner.name}-assistant`);
-  }
-  // An ordinary agent may not take a handle confusable with an assistant's: refused by the name alone.
+  const server = await seed.server({ owner: first });
   await assert.rejects(createAgent(server.id, `Wren${t}-Assistant`, { runtime: "external", model: "external" }), /reserved/);
 });

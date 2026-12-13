@@ -1,3 +1,4 @@
+import { personalMessageHides } from "../db/schema";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
@@ -12,6 +13,8 @@ import {
   jointChannels,
   jointChannelServers,
   messages,
+  messageRevisions,
+  messageMutationStates,
   serverMembers,
   servers,
   tasks,
@@ -31,6 +34,8 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 import { createApiTest } from "../test/integration/apiTest";
 import { accessTokenForTest, fixturePasswordHash } from "../test/integration/credentials";
 import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
+
+import { threadDoneBody } from "./channels.api.fixtures";
 
 const test = createApiTest();
 
@@ -178,6 +183,29 @@ test("same-conversation single, multi-point interleaved, whole-message, thread (
   assert.equal(threadRow?.resolvedQuotes?.["0"]?.messageId, longRoot.id);
   assert.equal(threadRow?.resolvedQuotes?.["1"]?.messageId, firstThreadReply.id);
 
+  // Chromium Selection.toString() adds line breaks around the inline task chip.
+  // Both the send response and a fresh thread read must use the source's text.
+  const passage = "归档（#41）要先做完。";
+  const update = await createMessage(thread.id, "user", alice.id, `@Bob 更新如下：\n\n- **发布**：已准备。\n\n${passage}`);
+  const selected = passage.replace("#41", "\n#41\n");
+  const replyResponse = await fetch(`${app.baseUrl}/api/messages`, {
+    method: "POST",
+    headers: humanHeaders(bobToken, server.id),
+    body: JSON.stringify({ channelId: thread.id, content: serializeInlineQuoteReply(selected, update.id, "还差多少？") }),
+  });
+  assert.equal(replyResponse.status, 200);
+  type QuoteRead = { content: string; resolvedQuotes?: ResolvedInlineQuotesMap };
+  const reply = await replyResponse.json() as QuoteRead & { id: string };
+  const reread = await fetch(`${app.baseUrl}/api/messages/${reply.id}/resolved-quotes`, {
+    headers: humanHeaders(bobToken, server.id),
+  });
+  assert.equal(reread.status, 200);
+  for (const projected of [reply, await reread.json() as QuoteRead]) {
+    assert.equal(projected.resolvedQuotes?.["0"]?.messageId, update.id);
+    assert.equal(projected.resolvedQuotes?.["0"]?.isPartial, true);
+    assert.equal(projected.content, serializeInlineQuoteReply(passage, update.id, "还差多少？"));
+  }
+
   // 3. Task conversation quoting task sourceMessageId AND same-task reply
   const taskId = randomUUID();
   const [taskRowCreated] = await db.insert(tasks).values({
@@ -316,6 +344,9 @@ test("RBAC & anti-spoofing: mismatch, cross-conv, private, retracted, nonexisten
   for (const item of postedIds) {
     const row = page.messages.find((m) => m.id === item.id);
     assert.ok(row, `${item.name}: row must exist`);
+    const status = item.name === "retracted same-channel target" ? "deleted" : "unavailable";
+    assert.equal((row.quoteStatuses as Record<string, {status: string}>)["0"].status, status);
+    assert.ok(String(row.content).startsWith(`> (quoted message ${status})\n> msg=`));
     assert.equal(Object.hasOwn(row, "resolvedQuotes"), false, `${item.name}: GET /channel must omit resolvedQuotes identically`);
 
     const singleRes = await fetch(`${app.baseUrl}/api/messages/${item.id}/resolved-quotes`, {
@@ -424,6 +455,7 @@ test("real-time WS broadcast carries NO resolvedQuotes, and out-of-window viewer
   assert.ok(broadcasts.length >= 1, "expected at least one message:new broadcast");
   for (const b of broadcasts) {
     const payload = b.payload as Record<string, unknown>;
+    assert.ok(!JSON.stringify(payload).includes("Old joint architecture decision"));
     assert.equal(
       Object.hasOwn(payload, "resolvedQuotes"),
       false,
@@ -621,10 +653,12 @@ test("human previews (threadPreviewChars, Activity inbox, human search, DM list)
   });
   assert.equal(inboxRes.status, 200);
   const inboxBody = await inboxRes.json() as {
-    items: Array<{ kind: string; channelId?: string; threadChannelId?: string; latestActivityPreview?: string; lastMessagePreview?: string }>;
+    items: Array<{ kind: string; channelId?: string; threadChannelId?: string; latestActivityPreview?: string; parentMessageBodyRevision?: string; latestActivityBodyRevision?: string; lastMessagePreview?: string }>;
   };
   const threadRow = inboxBody.items.find((item) => item.kind === "thread" && item.threadChannelId === thread.id);
   assert.ok(threadRow, "thread row must appear in human Activity inbox");
+  assert.equal(threadRow.parentMessageBodyRevision, "1");
+  assert.equal(threadRow.latestActivityBodyRevision, "1");
   assert.equal(threadRow.latestActivityPreview, "Can we move it to 8:30 so it's up before the flags flip?");
   const dmInboxRow = inboxBody.items.find((item) => item.kind === "dm" && item.channelId === dm.id);
   assert.ok(dmInboxRow, "DM row must appear in human Activity inbox");
@@ -660,4 +694,86 @@ test("human previews (threadPreviewChars, Activity inbox, human search, DM list)
   assert.ok(agentHit, "quote reply must be searchable by agent");
   assert.equal(agentHit.content, rawQuote, "agent search content stays verbatim");
   assert.ok(agentHit.snippet.includes(`msg=${target.id.slice(0, 8)}`), "agent search snippet stays verbatim");
+
+  // Same stored reply through the actual history, refresh, search and preview routes.
+  // Use the same state and revision rows as an authored edit.
+  await db.insert(messageRevisions).values({
+    messageId: target.id, revision: 1n, content: "Status page banner goes live at 9:00 PT",
+    editorUserId: bob.id, requestId: randomUUID(), requestHash: "fixture", readAgentCount: 0, createdAt: new Date(),
+  });
+  await db.insert(messageMutationStates).values({ messageId: target.id, bodyRevision: 2n, editedAt: new Date() });
+  await db.update(messages).set({ content: "Revised announcement" }).where(eq(messages.id, target.id));
+  const refresh = async () => {
+    const res = await fetch(`${app.baseUrl}/api/messages/${quoteReply.id}/resolved-quotes`, { headers: humanHeaders(aliceToken, server.id) });
+    assert.equal(res.status, 200);
+    return res.json() as Promise<{ content: string; quoteStatuses: Record<string, { index: number; status: string; msgId: string }> }>;
+  };
+  await db.insert(personalMessageHides).values({ userId: alice.id, messageId: target.id });
+  const hidden = await refresh();
+  assert.equal(hidden.quoteStatuses["0"].status, "hidden");
+  assert.ok(!hidden.content.includes("Revised announcement"));
+  assert.ok(!("resolvedQuotes" in hidden) || Object.keys(hidden.resolvedQuotes ?? {}).length === 0);
+  await db.delete(personalMessageHides).where(eq(personalMessageHides.messageId, target.id));
+  assert.ok((await refresh()).content.startsWith("> Revised announcement\n"));
+  const partial = await createMessage(thread.id, "user", alice.id,
+    serializeInlineQuoteReply("banner goes live", target.id, "Earlier passage").replace(/^>/, "\u00a0>"));
+  const partialResponse = await fetch(`${app.baseUrl}/api/messages/${partial.id}/resolved-quotes`, {
+    headers: humanHeaders(aliceToken, server.id),
+  });
+  assert.equal(partialResponse.status, 200);
+  const partialRead = await partialResponse.json();
+  assert.equal(partialRead.quoteStatuses["0"].status, "edited");
+  assert.ok(partialRead.content.startsWith("> (quoted text was edited)\n"));
+  assert.equal(partialRead.resolvedQuotes["0"].messageId, target.id);
+  await db.update(messages).set({ deletedAt: new Date(), content: "(deleted)" }).where(eq(messages.id, target.id));
+  const deleted = await refresh();
+  assert.ok(deleted.content.startsWith("> (quoted message deleted)\n"));
+  assert.deepEqual(deleted.quoteStatuses["0"], { index: 0, msgId: target.id.slice(0, 8), status: "deleted" });
+  const replyReads = [
+    { path: `/api/messages/channel/${thread.id}`, headers: humanHeaders(aliceToken, server.id) },
+    { path: `/internal/agent-api/history?channel=${encodeURIComponent("#launch-week:" + parent.id.slice(0, 8))}&consume=false`, headers: { Authorization: `Bearer ${apiKey}` } },
+    { path: "/api/messages/search?q=move", headers: humanHeaders(aliceToken, server.id) },
+    { path: "/internal/agent-api/search?q=move", headers: { Authorization: `Bearer ${apiKey}` } },
+    { path: "/api/channels/inbox?filter=all&limit=30", headers: humanHeaders(aliceToken, server.id) },
+  ];
+  for (const read of replyReads) {
+    const response = await fetch(app.baseUrl + read.path, { headers: read.headers });
+    assert.equal(response.status, 200, read.path);
+    const json = await response.text();
+    assert.ok(json.includes(quoteReply.id) || (read.path.includes("/channels/inbox") && json.includes(partial.id)), read.path);
+    assert.ok(!json.includes("Status page banner"), read.path);
+  }
+  const oldHit = await fetch(app.baseUrl + "/api/messages/search?q=banner", { headers: humanHeaders(aliceToken, server.id) });
+  assert.equal(oldHit.status, 200);
+  assert.ok(!(await oldHit.text()).includes(quoteReply.id));
+  const headers = humanHeaders(aliceToken, server.id);
+  const checkActivity = async (path: string) => {
+    for (const [q, expected] of [["banner", false], ["move", true], ["launch-week", true]] as const) {
+      const response = await fetch(`${app.baseUrl}/api/channels/inbox${path}?q=${q}`, { headers });
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.equal(page.items.some((item: { threadChannelId?: string }) => item.threadChannelId === thread.id), expected, `${path}?q=${q}`);
+      if (!expected) {
+        assert.equal(page.hasMore, false);
+        if (!path) {
+          assert.equal(page.totalCount, 0);
+          assert.equal(page.totalUnreadCount, 0);
+          assert.deepEqual(page.groups, []);
+        }
+      }
+    }
+  };
+  await checkActivity("");
+  const done = await fetch(app.baseUrl + "/api/channels/threads/done", {
+    method: "POST", headers, body: JSON.stringify(await threadDoneBody(thread.id)),
+  });
+  assert.equal(done.status, 200);
+  await checkActivity("/done");
+  const unfollow = await fetch(app.baseUrl + "/api/channels/threads/unfollow", {
+    method: "POST", headers, body: JSON.stringify({ threadChannelId: thread.id }),
+  });
+  assert.equal(unfollow.status, 200);
+  await checkActivity("/unfollowed");
+  const [stored] = await db.select({ content: messages.content }).from(messages).where(eq(messages.id, quoteReply.id));
+  assert.equal(stored.content, rawQuote);
 });

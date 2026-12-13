@@ -1,8 +1,9 @@
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import type { ChangeEvent } from "react";
+import { externalMemberMentionDescription } from "../../components/message/externalIdentityPresentation";
 import { useIntl } from "react-intl";
 import { Send, Paperclip, ImagePlus } from "lucide-react";
-import { CheckboxIndicator, Composer, ComposerActions, ComposerAttachments, ComposerDropOverlay, ComposerDropOverlayLabel, ComposerIconButton, ComposerInput, ComposerRoot, ComposerSubmit, ComposerToolbar, ComposerToolbarLabel, Spinner } from "@botiverse/raft-ui";
+import { CheckboxIndicator, Composer, ComposerActions, ComposerAttachments, ComposerDropOverlay, ComposerDropOverlayLabel, ComposerIconButton, ComposerInput, ComposerRoot, ComposerSubmit, ComposerToolbar, ComposerToolbarLabel, Spinner, helperText } from "@botiverse/raft-ui";
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors } from "@dnd-kit/core";
 import type { DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, horizontalListSortingStrategy, arrayMove } from "@dnd-kit/sortable";
@@ -42,9 +43,11 @@ import { isShortcutOverridden } from "../shortcuts/overrides";
 import { useShortcutBinding } from "../shortcuts/useShortcutBinding";
 import { MOD_ENTER_SEND_SHORTCUT, composerEnterAction, isImeComposing, useComposerSendKey } from "./composerSendKey";
 import type { ComposerKeyboardEvent } from "./composerSendKey";
+import { handleComposerFormatShortcut } from "./composerFormatShortcuts";
 import { ComposerSendKeyHint } from "./ComposerSendKeyHint";
 import api from "../../api/client";
 import { getApiErrorResponse, refusalSentenceOf } from "../../utils/apiErrorResponse";
+import { primaryUnavailableMessageId } from "../../api/primaryUnavailable";
 import {
   buildMentionCandidateGroupsFromRankedCandidates,
   channelAgentMentionCandidate,
@@ -54,10 +57,8 @@ import {
   mentionsServerWide,
 } from "../../components/message/mentionCandidates";
 import type { MentionCandidate } from "../../components/message/mentionCandidates";
-import { decideMessageAttachmentSelection } from "../../utils/messageAttachmentLimits";
 import { currentServerIsFree, resolveAttachmentUploadLimits } from "../../utils/attachmentUploadLimit";
-import { attachmentRejectionPlan, notAttachedCopy } from "../../utils/attachmentLimitPresentation";
-import type { NotAttachedReason } from "../../utils/attachmentLimitPresentation";
+import { notAttachedCopy } from "../../utils/attachmentLimitPresentation";
 import { openUploadUpgrade, openUpgradeIfMonthUsedUp } from "../../utils/uploadUpgrade";
 import { trackUploadLimitHit } from "../../analytics/paywall";
 import { uploadQuotaRefusal } from "../../utils/monthlyUploadQuota";
@@ -65,6 +66,7 @@ import { noteMonthlyUploadQuota } from "../../store/monthlyUploadQuotaStore";
 import { AttachmentUploadClientError, cancelAttachmentUploadSession, listActiveAttachmentUploads, uploadAttachmentFile } from "../../utils/directAttachmentUpload";
 import type { PreparedAttachmentFile } from "../../utils/attachmentImageResize";
 import { boundChannelResolve } from "./boundedChannelResolve";
+import { useAttachmentSelectionValidation } from "./useAttachmentSelectionValidation";
 import type { AttachmentUploadRoute, RecoveryView, UploadPhaseTimings } from "../../utils/directAttachmentUpload";
 import { reportAttachmentUploadFinished } from "../../utils/attachmentUploadOutcomeTrace";
 import { formatComposerUploadError } from "../../utils/attachmentUploadErrorPresentation";
@@ -79,15 +81,14 @@ import { createOptimisticMessageDraft } from "../../components/message/optimisti
 import { CHANNEL_TRIGGER } from "../../components/message/autocompleteTriggers";
 import { COMPOSER_EXPANDED, COMPOSER_FULL_EDGE_CLASS } from "../../components/message/composerHost";
 import { registerComposerFocusTarget } from "../../components/message/composerFocusRequest";
-import { COMPOSER_SUGGESTION_MAX_RESULTS } from "../../utils/composerSuggestionSearch";
-import type { ComposerSuggestionSearchEntry } from "../../utils/composerSuggestionSearch";
+import { COMPOSER_SUGGESTION_MAX_RESULTS } from "@botiverse/raft-shared/src/composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import { getSenderMentionInsertDetail, insertMentionAtCursor, SENDER_MENTION_INSERT_EVENT } from "../../components/message/senderMentionInsert";
 import { useOwnerDocument, useOwnerWindow } from "../../utils/ownerDocument";
 import { useObjectWindow } from "../objectWindows";
 import { useToastViewportFloor } from "../../components/toastViewportBottom";
 import { discardDraftAttachment } from "./discardDraftAttachment";
-import type { ComposerReference, PendingFile } from "./composerTypes";
-import { withComposerReference } from "./composerTypes";
+import type { PendingFile } from "./composerTypes";
 import { holdReload } from "../../utils/reloadHolds";
 import { adoptDraftPendingFiles, adoptFailedSendMentions, failedSendMentionsByDraftKey, getDraftPendingFiles, getDraftPendingFilesAuthScope, getDraftPendingFilesKey, markInterruptedUploads, mergeFailedSendMentions, saveDraftPendingFiles } from "./draftPendingFilesCache";
 import { formatMentionActionStatusNotice, mentionActionSucceeded, mentionStillAppears, mergeFailedSendIntoDraft, releaseSubmittedDraftIntent } from "./pendingMentionActions";
@@ -95,10 +96,15 @@ import type { MentionUndoSnapshot, PendingMentionActionExecuteResponse } from ".
 import { getPendingFileDisplayPreview, getPendingFileLocalPreview, isPreviewableImageFile, pendingFileWithResizedUpload, readLocalImageDimensions } from "./pendingFilePreview";
 import { ComposerFilePickers } from "./ComposerFilePickers";
 import { RecoverableUploadsBanner } from "./RecoverableUploadsBanner";
+import { ComposerSendRefusal } from "./composerSendRefusal";
+import { mergeHandoffIntoDraft, subscribeComposerHandoff } from "../../store/messageEditStore";
+import type { ComposerHandoff } from "../../store/messageEditStore";
 import { ComposerExpandButton } from "./ComposerExpandButton";
 import { useComposerExpand } from "./useComposerExpand";
 import { SortableAttachment } from "./SortableAttachment";
 import { UploadFailureBanner } from "./UploadFailureBanner";
+import { FailedSendAsideBanner } from "./FailedSendAsideBanner";
+import { useFailedSendAside } from "./useFailedSendAside";
 import { isDeadAttachmentSendError, markDeadAttachmentsForReupload } from "./deadAttachmentSend";
 import { isSendAlreadyEchoed } from "./echoedSend";
 import { preventSendButtonPointerDownBlur, preventTaskTogglePointerDownBlur, preventToolbarButtonPointerDownBlur } from "./composerPointerHandlers";
@@ -116,41 +122,7 @@ import { isQuoteBlockField, textareaComposerField } from "./composerField";
 import type { ComposerField } from "./composerField";
 import { insertPastedText } from "./composerPaste";
 
-export function MessageInput({
-  channelId,
-  channelName,
-  showTaskButton,
-  asTaskShortcutDisabled = false,
-  onWillSend,
-  resolveChannelId,
-  onChannelResolved,
-  mentionChannelId,
-  mentionScopeChannelType,
-  loadMentionMembers = true,
-  deferUntilFirstPage = false,
-  migrateDraftFromChannelId,
-  isChannelThread,
-  threadMessages,
-  autoFocus,
-  autoFocusMode = "desktop",
-  variant = "full",
-  onSendOverride,
-  accessoryRow,
-  activationBanner,
-  placeholder,
-  allowEmptySubmit = false,
-  submitDisabled = false,
-  submitBusy = false,
-  submitDisabledReason,
-  submitTitleOverride,
-  submitLabelOverride,
-  textareaId,
-  maxLength,
-  plainText = false,
-  frameEdge,
-  composerReference,
-  expandable = false,
-}: {
+export interface MessageInputProps {
   channelId: string;
   channelName: string;
   showTaskButton?: boolean;
@@ -200,8 +172,9 @@ export function MessageInput({
    * row). File attachments are unsupported with an override.
    */
   onSendOverride?: (content: string, mentions: MessageMention[]) => Promise<void>;
-  /** Rendered inside the composer card above the textarea (e.g. scope chips). */
+  /** Rendered above the composer card (e.g. scope chips). */
   accessoryRow?: React.ReactNode;
+  /** Inside the card, before the input: a ComposerAnchor (the time in a video a comment is about). */ anchor?: React.ReactNode;
   /** Primary mobile composer-only activation surface, rendered above all composer notices. */
   activationBanner?: React.ReactNode;
   /** Overrides the default `Message {channelName}` placeholder. */
@@ -219,18 +192,46 @@ export function MessageInput({
   maxLength?: number;
   /** Plain text: typing @ or # opens no picker (a note the server resolves no mentions in, e.g. an Artifact's). */
   plainText?: boolean;
-  /**
-   * Drawn on the frame's top edge (the personal assistant's otter,
-   * assistant/AssistantOtter.tsx). It sits in the frame's own positioned box
-   * (`data-composer-frame-edge`), which carries `data-composing` while there
-   * is text or an attachment, so the edge can react in CSS alone.
-   */
-  frameEdge?: React.ReactNode;
-  /** A reference appended to the next message sent (see ComposerReference). */
-  composerReference?: ComposerReference | null;
   /** A conversation's own composer (channel, DM, Lounge, thread, task): Expand grows it over the message list (#triage:#615). */
   expandable?: boolean;
-}) {
+  /** Esc in the box (no picker open): the host closes it (the in-place message edit). */
+  onEscape?: () => void;
+}
+
+export function MessageInput({
+  channelId,
+  channelName,
+  showTaskButton,
+  asTaskShortcutDisabled = false,
+  onWillSend,
+  resolveChannelId,
+  onChannelResolved,
+  mentionChannelId,
+  mentionScopeChannelType,
+  loadMentionMembers = true,
+  deferUntilFirstPage = false,
+  migrateDraftFromChannelId,
+  isChannelThread,
+  threadMessages,
+  autoFocus,
+  autoFocusMode = "desktop",
+  variant = "full",
+  onSendOverride,
+  accessoryRow, anchor,
+  activationBanner,
+  placeholder,
+  allowEmptySubmit = false,
+  submitDisabled = false,
+  submitBusy = false,
+  submitDisabledReason,
+  submitTitleOverride,
+  submitLabelOverride,
+  textareaId,
+  maxLength,
+  plainText = false,
+  expandable = false,
+  onEscape,
+}: MessageInputProps) {
   const { formatMessage } = useIntl();
   const ownerDocument = useOwnerDocument();
   const ownerWindow = useOwnerWindow();
@@ -418,6 +419,9 @@ export function MessageInput({
   const pendingMentionActionBatchInFlightRef = useRef(false);
   const pendingMentionActionRemovalTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>[]>>(new Map());
   const pendingFilesRef = useRef<PendingFile[]>([]);
+  // Before the draft restore and the unmount save below: an aside leaving with its draft is folded into them first.
+  const failedSendAside = useFailedSendAside({ channelId, draftCacheKey: draftPendingFilesCacheKey, migrateDraftFromChannelId, contentRef, fieldRef, pendingFilesRef, setContent, setSelectedMentions, setPendingFiles });
+  const { keepAside: keepFailedSendAside } = failedSendAside;
   const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
   const attachmentSelectionQueueRef = useRef<Promise<void>>(Promise.resolve());
   const attachmentSelectionGenerationRef = useRef(0);
@@ -756,6 +760,26 @@ export function MessageInput({
   useEffect(() => {
     setDraft(channelId, content);
   }, [channelId, content, setDraft]);
+  // An edit that couldn't be saved (#proj-chat:#55) hands its text here: first, a blank line, then the
+  // draft that was there, the caret at the end, and its notice above the box until it is sent or emptied.
+  const [handoffNotice, setHandoffNotice] = useState<{ channelId: string; text: string } | null>(null);
+  // Emptied, or another conversation's draft now in the box: the notice is done (adjusted while rendering).
+  if (handoffNotice && (handoffNotice.channelId !== channelId || !content.trim())) setHandoffNotice(null);
+  const takeHandoff = useCallback((handoff: ComposerHandoff) => {
+    // Into the stored draft too, at once: a draft restore before the next sync must find the merged text.
+    const merged = mergeHandoffIntoDraft(handoff.text, useMessageStore.getState().drafts[channelId] ?? "");
+    setDraft(channelId, merged);
+    setContent(merged);
+    setHandoffNotice({ channelId, text: handoff.notice });
+    setTimeout(() => {
+      const input = fieldRef.current;
+      if (!input) return;
+      input.focus({ preventScroll: true });
+      const end = input.getValue().length;
+      input.setSelection({ start: end, end });
+    }, 0);
+  }, [channelId, setDraft]);
+  useEffect(() => subscribeComposerHandoff(channelId, takeHandoff), [channelId, takeHandoff]);
 
   const agents = useAgentStore((s) => s.agents);
   const humans = useServerStore((s) => s.members);
@@ -874,7 +898,7 @@ export function MessageInput({
       addCandidate(channelAgentMentionCandidate(agent, currentServer?.id, mentionScopeChannel));
     }
     for (const external of channelExternalMembers.filter(member => member.mentionable !== false)) {
-      // Slack-side participant — pick the first handle; when the projection
+      // A participant on the IM side — pick the first handle; when the projection
       // has no usable handle fall back to the display name. The composer
       // token must satisfy Raft's `\p{L}\p{N}_-` handle charset
       // (structuredRaftMentionStillAppears rejects a token containing
@@ -889,12 +913,10 @@ export function MessageInput({
         displayName: external.displayName,
         type: "external",
         avatarUrl: external.avatarUrl,
-        // Team label disambiguates same-name members across linked Slack
-        // workspaces: two installs can surface identical "Name · @handle"
-        // rows otherwise (#231).
-        description: external.workspaceName
-          ? `${formatMessage({ id: "settings.slackBridge.providerBadge" })} · ${external.workspaceName}`
-          : formatMessage({ id: "settings.slackBridge.providerBadge" }),
+        // The member's own provider, then its workspace: the workspace tells
+        // same-name members of two linked workspaces apart (#231).
+        description: externalMemberMentionDescription(external, formatMessage),
+        externalProvider: external.provider,
       });
     }
     return [...byKey.values()];
@@ -1228,6 +1250,18 @@ export function MessageInput({
     }
   }, [channelId, draftPendingFilesCacheKey, isCommittedComposerOwner, resolveDeliveryChannelId]);
 
+  const { queueAttachmentValidation, recheckAttachment } = useAttachmentSelectionValidation({
+    pendingFilesRef,
+    setPendingFiles,
+    setError,
+    submittedDraftIntentRef,
+    generationRef: attachmentSelectionGenerationRef,
+    abortRef: attachmentSelectionAbortRef,
+    queueRef: attachmentSelectionQueueRef,
+    uploadOnAccept: !resolveChannelId,
+    startAttachmentUpload,
+  });
+
   const addFiles = useCallback((files: FileList | File[], entry: "picker" | "drop" | "paste") => {
     // Compact comment composer: comments are text + anchor, never files —
     // drop drags/pastes/picker input at the single entry point.
@@ -1248,10 +1282,6 @@ export function MessageInput({
       uploadProgress: 0,
       uploadClientRequestId: crypto.randomUUID(),
     }));
-    const provisionalIds = new Set(provisionalFiles.map((file) => file.id));
-    const selectionGeneration = attachmentSelectionGenerationRef.current;
-    const selectionSignal = attachmentSelectionAbortRef.current.signal;
-    const attachmentLimitsPromise = resolveAttachmentUploadLimits();
 
     submittedDraftIntentRef.current = null;
     pendingFilesRef.current = [...pendingFilesRef.current, ...provisionalFiles];
@@ -1271,79 +1301,8 @@ export function MessageInput({
       }
     }
 
-    const validateSelection = async () => {
-      let handleAbort: (() => void) | null = null;
-      const aborted = new Promise<"aborted">((resolve) => {
-        if (selectionSignal.aborted) resolve("aborted");
-        else {
-          handleAbort = () => resolve("aborted");
-          selectionSignal.addEventListener("abort", handleAbort, { once: true });
-        }
-      });
-      const attachmentLimits = await Promise.race([attachmentLimitsPromise, aborted]);
-      if (handleAbort) selectionSignal.removeEventListener("abort", handleAbort);
-      if (
-        attachmentLimits === "aborted"
-        || selectionSignal.aborted
-        || selectionGeneration !== attachmentSelectionGenerationRef.current
-      ) return;
-
-      const currentFiles = pendingFilesRef.current;
-      const currentProvisionalFiles = currentFiles.filter((file) => (
-        provisionalIds.has(file.id) && file.uploadStatus === "validating"
-      ));
-      if (currentProvisionalFiles.length === 0) return;
-
-      // Validation batches are applied in selection order. Later provisional
-      // rows do not consume earlier batches' slots, and a rejected/removed row
-      // releases its slot before the next batch is decided.
-      const existingCount = currentFiles.filter((file) => (
-        !provisionalIds.has(file.id) && file.uploadStatus !== "validating" && !file.notAttached
-      )).length;
-      // Stryker disable next-line all: pass-through into the tested selection decision.
-      const decision = decideMessageAttachmentSelection(
-        existingCount,
-        currentProvisionalFiles.map((file) => file.file),
-        attachmentLimits,
-      );
-      const remainingAccepted = [...decision.accepted];
-      const acceptedFiles = currentProvisionalFiles.filter((pending) => {
-        const index = remainingAccepted.indexOf(pending.file);
-        if (index < 0) return false;
-        remainingAccepted.splice(index, 1);
-        return true;
-      });
-      const acceptedIds = new Set(acceptedFiles.map((file) => file.id));
-      // Pro would take it: the upgrade dialog. No plan would: it stays, failed, saying why.
-      const plan = decision.rejection ? attachmentRejectionPlan(decision.rejection, currentServerIsFree()) : null;
-      const keptReason = new Map<File, NotAttachedReason>(plan?.keep.map(({ file, reason }) => [file, reason]) ?? []);
-      const maxBytes = decision.rejection?.limits?.maxBytes ?? null;
-      for (const rejected of currentProvisionalFiles) {
-        if (!acceptedIds.has(rejected.id) && !keptReason.has(rejected.file) && rejected.preview) URL.revokeObjectURL(rejected.preview);
-      }
-
-      const applyDecision = (filesToUpdate: PendingFile[]) => filesToUpdate.flatMap((file) => {
-        if (!provisionalIds.has(file.id) || file.uploadStatus !== "validating") return [file];
-        const reason = keptReason.get(file.file);
-        if (reason) return [{ ...file, uploadStatus: "error" as const, uploadCanRetry: false, notAttached: { reason, maxBytes } }];
-        if (!acceptedIds.has(file.id)) return [];
-        return [{ ...file, uploadStatus: "queued" as const }];
-      });
-      pendingFilesRef.current = applyDecision(currentFiles);
-      setPendingFiles(applyDecision);
-      setError("");
-      for (const hit of plan?.hits ?? []) trackUploadLimitHit({ ...hit, entry });
-      if (plan?.upgradeGate) openUploadUpgrade(plan.upgradeGate, plan.upgradeContext ?? undefined);
-
-      if (!resolveChannelId) {
-        for (const pending of acceptedFiles) void startAttachmentUpload(pending);
-      }
-    };
-    attachmentSelectionQueueRef.current = attachmentSelectionQueueRef.current.then(
-      validateSelection,
-      validateSelection,
-    );
-  }, [resolveChannelId, startAttachmentUpload, variant]);
+    queueAttachmentValidation(new Map(provisionalFiles.map((file) => [file.id, entry])), "pick");
+  }, [queueAttachmentValidation, variant]);
 
   const handleAttachmentPickerChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.currentTarget.files;
@@ -1375,12 +1334,24 @@ export function MessageInput({
     uploadControllersRef.current.delete(pendingId);
 
     const updateDraft = (update: (files: PendingFile[]) => PendingFile[]) => {
-      if (isCommittedComposerOwner(channelId, draftPendingFilesCacheKey)) setPendingFiles(update);
-      else saveDraftPendingFiles(draftPendingFilesCacheKey, update(getDraftPendingFiles(draftPendingFilesCacheKey)));
+      if (isCommittedComposerOwner(channelId, draftPendingFilesCacheKey)) {
+        // The ref too, at once: a check of this file answering before the
+        // state effect runs reads the ref, and would upload a removed file.
+        pendingFilesRef.current = update(pendingFilesRef.current);
+        setPendingFiles(update);
+      } else saveDraftPendingFiles(draftPendingFilesCacheKey, update(getDraftPendingFiles(draftPendingFilesCacheKey)));
     };
     if (!await discardDraftAttachment(removed, channelId, discardsInFlight.current, updateDraft, formatMessage)) return;
     updateDraft(files => files.filter(file => file.id !== pendingId));
   }, [channelId, draftPendingFilesCacheKey, formatMessage, isCommittedComposerOwner]);
+
+  // Retry on a file whose ceiling couldn't be checked: the button goes away
+  // while it is checked, so a keyboard press on it (a mouse press never takes
+  // focus) hands focus back to the text box rather than dropping it to the page.
+  const handleRecheckAttachment = useCallback((id: string, retryHadFocus: boolean) => {
+    recheckAttachment(id);
+    if (retryHadFocus) fieldRef.current?.focus();
+  }, [recheckAttachment]);
 
   const retryFile = useCallback((id: string) => {
     const pending = pendingFilesRef.current.find((pf) => pf.id === id);
@@ -1448,7 +1419,7 @@ export function MessageInput({
   const syncVoiceDictationValue = useCallback((val: string, caret: number) => (quoteCtrl.isSegmented ? replaceActiveTextBlock(val, caret) : syncPlainValue(val)), [quoteCtrl.isSegmented, replaceActiveTextBlock, syncPlainValue]);
   const getVoiceDictationTextarea = useCallback(() => textareaRef.current, []);
   const getVoiceDictationValue = useCallback(() => (quoteCtrl.isSegmented ? getActiveTextValue() : (fieldRef.current?.getValue() ?? contentRef.current)), [getActiveTextValue, quoteCtrl.isSegmented]);
-  const voiceDictation = useComposerVoiceDictation({ channelId, variant, disabled: submitDisabled || conversionBlocked, maxLength, fieldRef, getValue: getVoiceDictationValue, syncComposerValue: syncVoiceDictationValue, onAfterCompositionEnd: adoptBypassedComposerValue, ownerWindow });
+  const voiceDictation = useComposerVoiceDictation({ channelId, adoptedFromChannelId: migrateDraftFromChannelId, variant, disabled: submitDisabled || conversionBlocked, maxLength, fieldRef, getValue: getVoiceDictationValue, syncComposerValue: syncVoiceDictationValue, onAfterCompositionEnd: adoptBypassedComposerValue, ownerWindow });
 
   const handleSegmentedActiveTextChange = useCallback((val: string, cursorPos: number) => {
     const undoSnapshot = mentionUndoSnapshotRef.current;
@@ -1627,7 +1598,8 @@ export function MessageInput({
     failedMentions: MessageMention[],
     targetChannelId: string,
     targetDraftCacheKey: string,
-  ) => {
+    failedFiles: PendingFile[] = [],
+  ): "restored" | "aside" | "elsewhere" => {
     // The request may settle after the user has switched threads. Restore into
     // the channel that owned the send, never into whichever composer happens
     // to be visible when the failure callback runs.
@@ -1636,6 +1608,10 @@ export function MessageInput({
     const currentDraft = isCurrentComposer
       ? contentRef.current
       : useMessageStore.getState().drafts[targetChannelId] ?? "";
+    if (isCurrentComposer && currentDraft && committedOwner) { // Typed since: aside, never merged (#triage:#791).
+      keepFailedSendAside({ channelId: committedOwner.channelId, draftCacheKey: committedOwner.draftCacheKey, text: failedContent, mentions: failedMentions, files: failedFiles });
+      return "aside";
+    }
     const restoredContent = mergeFailedSendIntoDraft(failedContent, currentDraft);
     if (isCurrentComposer && committedOwner && committedOwner.channelId !== targetChannelId) {
       useMessageStore.getState().setDraft(committedOwner.channelId, restoredContent);
@@ -1650,7 +1626,7 @@ export function MessageInput({
         targetDraftCacheKey,
         mergedMentions.filter((mention) => mentionStillAppears(restoredContent, mention)),
       );
-      return false;
+      return "elsewhere";
     }
     failedSendMentionsByDraftKey.delete(targetDraftCacheKey);
     const currentDraftCacheKey = committedOwner?.draftCacheKey;
@@ -1666,26 +1642,41 @@ export function MessageInput({
       return mergeFailedSendMentions(mergedMentions, currentMentions)
         .filter((mention) => mentionStillAppears(restoredContent, mention));
     });
-    return true;
-  }, [isCommittedComposerOwner]);
+    return "restored";
+  }, [isCommittedComposerOwner, keepFailedSendAside]);
 
   const handleSubmit = useCallback(async (e: React.FormEvent | ComposerKeyboardEvent, options?: { forceAsTask?: boolean }) => {
     // Taken before any await: a tap on Send set it just before this submit.
     const sentByTouch = touchSendRef.current;
     touchSendRef.current = false;
     e.preventDefault();
-    if (submitDisabled || submitBusy || voiceDictation.awaitingSubmitFinal || readChannelConversionBlocked(membershipChannelId)) return;
-    const waitDictation = voiceDictation.waitForPendingFinal(); if (waitDictation === false || (waitDictation && !(await waitDictation))) return; const flushedDictation = voiceDictation.endOnSubmit();
+    if (submitDisabled || submitBusy || readChannelConversionBlocked(membershipChannelId)) return;
+    const blockingFileErrorId = (files: readonly PendingFile[]) =>
+      files.some((pf) => pf.uploadStatus === "validating") ? "message.composer.waitForAttachmentChecks"
+      : files.some((pf) => pf.uploadStatus === "uploading") ? "message.composer.waitForUploads"
+      : files.some((pf) => pf.notAttached) ? "message.composer.removeNotAttached"
+      : files.some((pf) => pf.uploadStatus === "error") ? "message.composer.removeOrRetryBeforeSend"
+      : null;
+    const preFlushFileErrorId = blockingFileErrorId(pendingFilesRef.current);
+    if (preFlushFileErrorId) { setError(formatMessage({ id: preFlushFileErrorId })); return; }
+    const submittedComposerChannelId = channelId;
+    const submittedDraftPendingFilesCacheKey = draftPendingFilesCacheKey;
+    const preparedDictation = voiceDictation.flushBeforeSubmit();
+    const submitDictation = "then" in preparedDictation ? await preparedDictation : preparedDictation;
+    if (submitDictation.status === "cancelled") return;
+    if (submitDictation.waited && (!isCommittedComposerOwner(submittedComposerChannelId, submittedDraftPendingFilesCacheKey) || readChannelConversionBlocked(membershipChannelId))) return;
+    const flushedDictation = submitDictation.flushedDeferredFinal || submitDictation.waited;
     // Send what the box shows. Text written into it without an input event
     // since the last sync (a dictation tool that writes without one) is not in
     // `content` yet; sending `content` alone would leave that text in the box
     // and the clear below would adopt it back together with what was just sent,
     // which then rode along with the next message (#triage:#501).
     const boxValue = fieldRef.current?.getValue();
-    const hasFiles = pendingFiles.length > 0;
+    const currentPendingFiles = submitDictation.waited ? pendingFilesRef.current : pendingFiles;
+    const hasFiles = currentPendingFiles.length > 0;
     const segmentedPayload = quoteCtrl.isSegmented
       ? buildQuoteSendPayload(
-          formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: pendingFiles.length }),
+          formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: currentPendingFiles.length }),
           hasFiles,
         )
       : null;
@@ -1695,31 +1686,12 @@ export function MessageInput({
     const hasContent = segmentedPayload ? segmentedPayload.hasReplyText : sendContent.trim().length > 0;
     if (!hasContent && !hasFiles && !(allowEmptySubmit && onSendOverride)) return;
     const submitAsTask = alsoCreateTask || options?.forceAsTask === true;
-    if (pendingFiles.some((pf) => pf.uploadStatus === "validating")) {
-      setError(formatMessage({ id: "message.composer.waitForAttachmentChecks" }));
-      return;
-    }
-    if (pendingFiles.some((pf) => pf.uploadStatus === "uploading")) {
-      setError(formatMessage({ id: "message.composer.waitForUploads" }));
-      return;
-    }
-    if (pendingFiles.some((pf) => pf.notAttached)) {
-      setError(formatMessage({ id: "message.composer.removeNotAttached" }));
-      return;
-    }
-    if (pendingFiles.some((pf) => pf.uploadStatus === "error")) {
-      setError(formatMessage({ id: "message.composer.removeOrRetryBeforeSend" }));
-      return;
-    }
+    const postFlushFileErrorId = blockingFileErrorId(currentPendingFiles);
+    if (postFlushFileErrorId) { setError(formatMessage({ id: postFlushFileErrorId })); return; }
 
     const msg = sendContent;
-    // Only a message with text carries the reference: it is never sent alone.
-    const sentReference = hasContent ? composerReference ?? null : null;
-    const textToSend = withComposerReference(msg, sentReference);
-    const submittedComposerChannelId = channelId;
-    const submittedDraftPendingFilesCacheKey = draftPendingFilesCacheKey;
     const mentionsToSend = selectedMentions.filter((selected) => mentionStillAppears(msg, selected));
-    let filesToSend = [...pendingFiles];
+    let filesToSend = [...currentPendingFiles];
     // Stryker disable all: source contract pins this stale-render duplicate-submit guard; the duplicate window is same-draft event replay before React state flush.
     const submittedDraftIntent = JSON.stringify({
       channelId,
@@ -1741,7 +1713,8 @@ export function MessageInput({
         submittedDraftIntentRef.current,
         submittedDraftIntent,
       );
-      const errorMessage =
+      const outageId = primaryUnavailableMessageId(err, "write");
+      const errorMessage = outageId ? formatMessage({ id: outageId }) :
         typeof err === "object" &&
         err !== null &&
         "response" in err &&
@@ -1814,7 +1787,9 @@ export function MessageInput({
     // The box's text is taken (above): the clear below empties it rather than adopting it back.
     if (submittedInput) lastSyncedValueRef.current = submittedInput.getValue();
     voiceDictation.reportSubmitted(msg); resetQuoteBlocks();
+    contentRef.current = "";
     setContent("");
+    setHandoffNotice(null);
     setSelectedMentions([]);
     clearDraft(channelId);
     // Stryker disable next-line ArrayDeclaration: clearing the draft-pending cache is pinned by the remount/send DOM test; `setPendingFiles([])` also keeps the in-memory chip state clear.
@@ -1840,8 +1815,7 @@ export function MessageInput({
         await onWillSend?.();
         if (readChannelConversionBlocked(membershipChannelId)) throw new Error(conversionBlockedMessage);
         setError("");
-        await onSendOverride(textToSend, mentionsToSend);
-        sentReference?.onSent();
+        await onSendOverride(msg, mentionsToSend);
       } catch (err) {
         submittedDraftIntentRef.current = releaseSubmittedDraftIntent(
           submittedDraftIntentRef.current,
@@ -1852,10 +1826,12 @@ export function MessageInput({
           mentionsToSend,
           submittedComposerChannelId,
           submittedDraftPendingFilesCacheKey,
-        );
+        ) !== "elsewhere";
         if (isCurrentComposer && submittedInput && mayTakeFocus(submittedInput.element)) submittedInput.focus();
         // The server's sentence (peer_not_member only picked wording), else the generic line.
-        const errorMessage = refusalSentenceOf(err) ?? formatMessage({ id: "message.composer.failedToSend" });
+        const errorMessage = err instanceof ComposerSendRefusal
+          ? err.sentence
+          : refusalSentenceOf(err) ?? formatMessage({ id: primaryUnavailableMessageId(err, "write") ?? "message.composer.failedToSend" });
         if (isCurrentComposer) setError(errorMessage);
       }
       return;
@@ -1863,9 +1839,9 @@ export function MessageInput({
 
     // Stryker disable next-line all: attachment-only fallback copy predates the stale-submit guard; this source oracle is not a DOM copy test.
     const messageContent = segmentedPayload
-      ? withComposerReference(segmentedPayload.messageContent, sentReference)
+      ? segmentedPayload.messageContent
       : (hasContent
-          ? textToSend
+          ? msg
           : formatMessage({ id: "message.composer.attachmentsOnlyBody" }, { count: filesToSend.length }));
     const optimisticResolvedQuotes = segmentedPayload?.optimisticResolvedQuotes;
     const optimisticDraft = createOptimisticMessageDraft();
@@ -1913,7 +1889,6 @@ export function MessageInput({
       // Stryker disable next-line MethodExpression: the preceding missing-id guard makes the defensive filter equivalent for UI submits; behavior tests pin the forwarded ids.
       const sendResult = await sendMessage(deliveryChannelId, messageContent, attachmentIds.filter((id): id is string => Boolean(id)), submitAsTask || undefined, optimisticId, optimisticDraft.randomId, hasContent ? mentionsToSend : undefined);
       onChannelResolved?.(deliveryChannelId);
-      sentReference?.onSent();
       setPendingMentionActions(sendResult.pendingMentionActions);
       setUnresolvedMentionHandles(sendResult.unresolvedMentionHandles ?? []);
       setDeliveryWarnings(sendResult.deliveryWarnings ?? []);
@@ -1935,7 +1910,6 @@ export function MessageInput({
       if (isSendAlreadyEchoed(deliveryChannelId, optimisticDraft.randomId)) {
         removeOptimisticMessage(optimisticId, deliveryChannelId); // no-op once the echo swapped it; never leaves a row stuck sending
         onChannelResolved?.(deliveryChannelId);
-        sentReference?.onSent();
         if (alsoCreateTask) setAlsoCreateTask(false);
         console.error("Send reply failed after its echo landed:", err);
         return;
@@ -1946,17 +1920,20 @@ export function MessageInput({
         submittedDraftIntent,
       );
       removeOptimisticMessage(optimisticId, deliveryChannelId);
-      const isCurrentComposer = restoreFailedSendDraft(
+      const response = getApiErrorResponse(err);
+      // A dead attachment id fails every resend: those files come back as failed uploads to re-upload.
+      const restoredFiles = markDeadAttachmentsForReupload(filesToSend, response, formatMessage);
+      // Kept aside (text typed since): its files stay with its text, out of the box (#triage:#791).
+      const restored = restoreFailedSendDraft(
         msg,
         mentionsToSend,
         submittedComposerChannelId,
         submittedDraftPendingFilesCacheKey,
+        restoredFiles,
       );
-      const response = getApiErrorResponse(err);
-      // A dead attachment id fails every resend: those files come back as failed uploads to re-upload.
-      const restoredFiles = markDeadAttachmentsForReupload(filesToSend, response, formatMessage);
+      const isCurrentComposer = restored !== "elsewhere";
       if (isCurrentComposer) {
-        setPendingFiles(restoredFiles);
+        if (restored === "restored") setPendingFiles(restoredFiles);
         const focusInput = fieldRef.current ?? submittedInput;
         if (focusInput && mayTakeFocus(focusInput.element)) focusInput.focus();
       } else {
@@ -1965,16 +1942,17 @@ export function MessageInput({
           restoredFiles,
         );
       }
+      // 503 primary_unavailable: the send may have landed, so "unconfirmed", not "failed"; the draft is back either way.
       const errorMessage = isDeadAttachmentSendError(response)
         ? formatMessage({ id: "message.composer.attachmentsNeedReupload" })
-        : refusalSentenceOf(err) ?? formatMessage({ id: "message.composer.failedToSendMessage" });
+        : refusalSentenceOf(err) ?? formatMessage({ id: primaryUnavailableMessageId(err, "write") ?? "message.composer.failedToSendMessage" });
       if (isCurrentComposer) setError(errorMessage);
       console.error("Failed to send message:", err);
     }
   }, [
     submitDisabled, submitBusy, membershipChannelId, content, pendingFiles,
     allowEmptySubmit, onSendOverride, alsoCreateTask, formatMessage, channelId,
-    composerReference, draftPendingFilesCacheKey, selectedMentions, resolveDeliveryChannelId,
+    draftPendingFilesCacheKey, selectedMentions, resolveDeliveryChannelId,
     isCommittedComposerOwner, startAttachmentUpload, restoreFailedSendDraft,
     clearDraft, dismissMentionPopover, dismissChannelPopover, collapseExpanded,
     cancelScheduledAutoResize, onWillSend, addOptimisticMessage, currentUser,
@@ -2208,12 +2186,18 @@ export function MessageInput({
       return;
     }
 
+    if (handleComposerFormatShortcut(e, fieldRef.current)) return; // ⌘B, ⌘I…: the format bar's inline tools, in either field
     if (handleMentionKeyDown(e, doInsertMention)) return;
 
     if (handleChannelKeyDown(e, filteredChannels.length, () => {
       const item = filteredChannels[channel.index];
       if (item) doInsertChannel(item);
     })) return;
+    if (onEscape && e.key === "Escape") {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
 
     // What Enter does is the account's choice (composerSendKey.ts, #triage:#210):
     // Cmd/Ctrl+Shift+Enter sends as a task (cindyz #proj-uiux:306ce5ff; Task v2
@@ -2233,7 +2217,7 @@ export function MessageInput({
       e.preventDefault();
       handleSubmit(e, action === "sendAsTask" ? { forceAsTask: true } : undefined);
     }
-  }, [handleMentionKeyDown, handleChannelKeyDown, filteredChannels, channel.index, doInsertMention, doInsertChannel, handleSubmit, asTaskShortcutDisabled, activeSendKey, getActiveTextValue, replaceActiveTextBlock, voiceDictation]);
+  }, [handleMentionKeyDown, handleChannelKeyDown, filteredChannels, channel.index, doInsertMention, doInsertChannel, handleSubmit, asTaskShortcutDisabled, activeSendKey, getActiveTextValue, replaceActiveTextBlock, voiceDictation, onEscape]);
 
   const handleSegmentedKeyDown = useCallback((blockId: string, blockIndex: number, e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     handleQuoteTextBlockKeyDown(blockId, blockIndex, e, handleKeyDown);
@@ -2274,12 +2258,14 @@ export function MessageInput({
   }, [pendingFiles, recoverableUploads]);
   const composing = quoteCtrl.hasReplyText || pendingFiles.length > 0;
   const canSubmit = composing || (allowEmptySubmit && Boolean(onSendOverride));
-  const submitBlocked = !canSubmit || hasValidatingAttachments || hasUploadingAttachments || hasFailedAttachments || submitDisabled || submitBusy || voiceDictation.awaitingSubmitFinal || conversionBlocked;
+  const submitBlocked = !canSubmit || hasValidatingAttachments || hasUploadingAttachments || hasFailedAttachments || submitDisabled || submitBusy || conversionBlocked || voiceDictation.isSubmitFlushing;
   // Stryker disable next-line ConditionalExpression,LogicalOperator: spinner state is covered by MessageInput DOM tests; generated mutants hang tsx.
-  const showSubmitSpinner = submitBusy || voiceDictation.awaitingSubmitFinal || hasValidatingAttachments || hasUploadingAttachments;
+  const showSubmitSpinner = submitBusy || hasValidatingAttachments || hasUploadingAttachments || voiceDictation.isSubmitFlushing;
   // As task on: the send button and the input say the next message becomes a task (screen readers too).
   const sendLabel = alsoCreateTask ? formatMessage({ id: "message.composer.sendAsTaskTooltip" }) : formatMessage({ id: "message.composer.send" });
-  const submitTitle = conversionBlocked ? conversionBlockedMessage : (submitBusy || voiceDictation.awaitingSubmitFinal)
+  const submitTitle = conversionBlocked ? conversionBlockedMessage : voiceDictation.isSubmitFlushing
+    ? formatMessage({ id: "message.composer.dictation.finishing" })
+    : submitBusy
     ? formatMessage({ id: "message.composer.sending" })
     : submitDisabled
       ? submitDisabledReason ?? formatMessage({ id: "message.composer.sendDisabled" })
@@ -2346,13 +2332,19 @@ export function MessageInput({
       {/* `relative`: the suggestion lists below anchor here, so they span the
           composer's own column (the frame's width), not the padded root. */}
       <div className={`relative flex w-full flex-col gap-2 ${expanded ? COMPOSER_EXPANDED.column : ""}`}>
-        {/* Marked as the composer's notices: the assistant's otter lies on top of them (composerTopEdge). */}
+        {/* Marked as the composer's notices (data-composer-notices). */}
         {activationBanner ? <div className="empty:hidden" data-composer-notices="">{activationBanner}</div> : null}
         {error && (
           <Banner intent="warning" density="sm">
             {error}
           </Banner>
         )}
+        <FailedSendAsideBanner aside={failedSendAside.controls} />
+        {handoffNotice ? (
+          <Banner intent="info" density="sm" data-testid="composer-handoff-notice">
+            {helperText(handoffNotice.text, { why: "recovery", about: "message edit" })}
+          </Banner>
+        ) : null}
 
         {mentionActionNotice && (
           <div className="rounded-control bg-fill-muted px-2.5 py-1.5 text-caption font-semibold text-foreground-muted">
@@ -2428,6 +2420,7 @@ export function MessageInput({
                       ? notAttachedCopy({ ...pf.notAttached, size: pf.file.size, freePlan }, formatMessage)
                       : undefined}
                     onRemove={handleRemovePendingFile}
+                    onRecheck={pf.notAttached?.reason === "unchecked" ? handleRecheckAttachment : undefined}
                     onPreview={
                       getPendingFileDisplayPreview(pf) && pf.uploadStatus === "ready" && pf.attachmentId
                         ? handlePreviewDraftImage
@@ -2455,14 +2448,12 @@ export function MessageInput({
         ))}
         {voiceDictation.enabled ? <ComposerVoiceDictationNotice {...voiceDictation.noticeProps} /> : null}
 
-        {/* Composer shell — single bordered card holding the textarea AND
-            the action toolbar. */}
+        {/* Composer shell — single bordered card holding the textarea AND the action toolbar. */}
         {/* Accessory chips ride ABOVE the composer card — the same slot as
             pending attachments — so the input itself stays clean. */}
-        {accessoryRow || composerReference ? (
+        {accessoryRow ? (
           <div className="flex flex-wrap items-center gap-1.5">
             {accessoryRow}
-            {composerReference?.chip}
           </div>
         ) : null}
 
@@ -2483,21 +2474,18 @@ export function MessageInput({
             frame's own focus ring, for keyboard focus only: raft-ui rings the
             frame while a field inside has focus-visible, and the frame itself
             matches that ring here. */}
-        {/* Always this box, with or without `frameEdge`: the frame must not
-            remount (and lose the caret) when the edge comes or goes. */}
         <div
           className={`group/composer-frame relative ${expanded ? COMPOSER_EXPANDED.frameBox : ""}`}
           data-composer-frame-edge=""
           data-composing={composing ? "" : undefined}
         >
-        {frameEdge}
         <Composer
           ref={composerFrameCallbackRef}
           tabIndex={-1}
           className={`outline-none focus-visible:shadow-focus ${expanded ? COMPOSER_EXPANDED.frame : ""}`}
           data-testid="composer-frame" data-composer-autocomplete={mention.show ? "mention" : channel.show ? "channel" : undefined}
         >
-          {expanded ? <ComposerFormatBar fieldRef={fieldRef} onCollapse={toggleExpanded} /> : null}
+          {expanded ? <ComposerFormatBar fieldRef={fieldRef} onCollapse={toggleExpanded} /> : null}{anchor}
           {quoteCtrl.isSegmented ? (
             <ComposerQuoteBlocks
               controller={quoteCtrl}

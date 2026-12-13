@@ -69,7 +69,8 @@ test("resolve --note: the thread and the note reach the request; the answer says
   assert.equal(r.stderr, "");
   assert.deepEqual(r.requests, [{ method: "POST", path: `${BASE}/pt_abc/comments/c_1/resolve`, body: { note: "Done in v13." } }]);
   assert.equal(r.stdout, [
-    `Resolved @Kirby's thread c_1 on a.html (v12) of "Proto" (pt_abc).`,
+    "Resolved @Kirby's thread c_1 on a.html (v12) of pt_abc.",
+    "  │ Proto",
     "Your note is reply c_9 in the thread.",
     "@Kirby gets a notice with its next wake-up; this does not wake it. If you need it to act, @mention it.",
     "To reopen it: raft artifact reopen pt_abc c_1",
@@ -84,13 +85,14 @@ test("#proj-workspace:#340: resolve says how its author hears of it, by the Serv
   const xxchan = { type: "user" as const, name: "xxchan" };
   const person = await resolvedBy(sage, [{ actor: xxchan, reason: "resolved", delivery: "activity" }], xxchan);
   assert.equal(person.stdout, [
-    `Resolved @xxchan's thread c_1 on a.html (v12) of "Proto" (pt_abc).`,
+    "Resolved @xxchan's thread c_1 on a.html (v12) of pt_abc.",
+    "  │ Proto",
     "@xxchan sees it in Activity; it is not marked unread.",
     "To reopen it: raft artifact reopen pt_abc c_1",
     "",
   ].join("\n"));
   const own = await resolvedBy(kirby, []);
-  assert.equal(own.stdout, `Resolved @Kirby's thread c_1 on a.html (v12) of "Proto" (pt_abc).\nTo reopen it: raft artifact reopen pt_abc c_1\n`);
+  assert.equal(own.stdout, `Resolved @Kirby's thread c_1 on a.html (v12) of pt_abc.\n  │ Proto\nTo reopen it: raft artifact reopen pt_abc c_1\n`);
   const cantSee = await resolvedBy(sage, []);
   assert.ok(cantSee.stdout.includes("\n@Kirby gets no notice: it can't see the artifact.\n"), cantSee.stdout);
   // A Server before #340 gives no `delivery` (it pushed the notice): the line it always had.
@@ -114,7 +116,7 @@ test("comments --held: the range reaches the request (with all and its start as 
   const url = new URL(`https://raft.example${r.requests[0]!.path}`);
   assert.equal(url.pathname, `${BASE}/pt_abc/comments`);
   assert.deepEqual(Object.fromEntries(url.searchParams), { all: "1", cursor: "41", held: "41..57" });
-  assert.ok(r.stdout.startsWith(`The comments in "Proto" that a held command marked seen, again (oldest first):\n`), r.stdout);
+  assert.ok(r.stdout.startsWith("The comments in pt_abc that a held command marked seen, again (oldest first):\n  │ Proto\n[comment=c_1 version=12 path=a.html time=2026-10-22 00:00:00Z] @Kirby\n  │ Put the states side by side.\n"), r.stdout);
   assert.ok(r.stdout.includes("More: raft artifact comments pt_abc --held 41..57 --cursor 57"), r.stdout);
   // A Server before it ignores `held`: said so.
   const older = await run(["artifact", "comments", "pt_abc", "--held", "41..57"], () => ok(listed));
@@ -130,8 +132,8 @@ test("resolve again: already resolved, nothing changed and no note; reopen witho
     artifact: artifactRef, comment: { ...root, resolvedAt: "2026-10-23T09:00:00.000Z", resolvedBy: sage }, note: null, changed: false, notified: [], notNotified: [],
   }));
   assert.deepEqual(again.requests, [{ method: "POST", path: `${BASE}/pt_abc/comments/c_1/resolve`, body: {} }]);
-  assert.ok(again.stdout.startsWith(`@Kirby's thread c_1 on a.html (v12) of "Proto" (pt_abc) was resolved already by @Sage at `), again.stdout);
-  assert.ok(again.stdout.includes("nothing changed, and no note was posted.\nTo reopen it: raft artifact reopen pt_abc c_1\n"), again.stdout);
+  assert.ok(again.stdout.startsWith("@Kirby's thread c_1 on a.html (v12) of pt_abc was resolved already by @Sage at "), again.stdout);
+  assert.ok(again.stdout.includes("nothing changed, and no note was posted.\n  │ Proto\nTo reopen it: raft artifact reopen pt_abc c_1\n"), again.stdout);
 
   const reopened = await run(["artifact", "reopen", "pt_abc", "c_1"], () => ok({
     artifact: artifactRef, comment: { ...root, resolvedAt: null, resolvedBy: null }, note: null, changed: true, notified: [], notNotified: [],
@@ -140,8 +142,8 @@ test("resolve again: already resolved, nothing changed and no note; reopen witho
   const open = await run(["artifact", "reopen", "pt_abc", "c_1"], () => ok({
     artifact: artifactRef, comment: { ...root, resolvedAt: null, resolvedBy: null }, note: null, changed: false, notified: [], notNotified: [],
   }));
-  assert.ok(open.stdout.startsWith(`@Kirby's thread c_1 on a.html (v12) of "Proto" (pt_abc) is open already: nothing changed.\n`), open.stdout);
-  assert.equal(reopened.stdout, `Reopened @Kirby's thread c_1 on a.html (v12) of "Proto" (pt_abc). No one was told.\nWhen it's answered: raft artifact resolve pt_abc c_1 --note "<what answered it>"\n`);
+  assert.ok(open.stdout.startsWith("@Kirby's thread c_1 on a.html (v12) of pt_abc is open already: nothing changed.\n  │ Proto\n"), open.stdout);
+  assert.equal(reopened.stdout, `Reopened @Kirby's thread c_1 on a.html (v12) of pt_abc. No one was told.\n  │ Proto\nWhen it's answered: raft artifact resolve pt_abc c_1 --note "<what answered it>"\n`);
 });
 
 test("resolve: no comment is refused before any request; a reply and someone else's thread are refused with a next step", async () => {

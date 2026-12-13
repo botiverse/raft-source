@@ -93,6 +93,11 @@ export function useArtifactFind(): ArtifactFind | null {
   return useContext(FindContext);
 }
 
+/** The frame bridge context; null outside an ArtifactFindProvider (used to mirror context into workspace tab slots). */
+export function useArtifactFindFrameBridge(): ArtifactFindFrame | null {
+  return useContext(FindFrameContext);
+}
+
 /** The find bar's state: one per opening (ArtifactFindProvider: the surface's, the public page's). */
 export function useArtifactFindState(): { find: ArtifactFind; frame: ArtifactFindFrame } {
   const [target, setTarget] = useState<ArtifactFindTarget | null>(null);
@@ -277,5 +282,6 @@ export function useArtifactFindBodyShortcut(surface: HTMLElement | null, { whole
     enabled: surface !== null,
     scopeRef: surfaceRef,
     ambient: wholePage,
+    phase: "bubble",
   });
 }

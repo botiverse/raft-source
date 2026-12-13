@@ -6,8 +6,10 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
+import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
 import {
   ACTION_CARD_TYPES_WITHOUT_AUTHORITY,
+  getServerCapabilities,
   isActionCardReadOnlyInServer,
 } from "@botiverse/raft-shared";
 import {
@@ -22,13 +24,14 @@ import type {
   ActionCardFormIssue,
   ActionCardFormSubmission,
   ActionCardMetadata,
+  ActionCardSpecEntityRef,
   ActionCardState,
 } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import { markAgentFeedbackSent } from "../../feedback/agentFeedbackSentFlag";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import { isOutsideActionCardCarrier } from "./actionCardCarrierAccess";
+import { PEER_VIEW_OPERABLE_ACTION_TYPES, isOutsideActionCardCarrier, isPeerServerCarrierEligible } from "./actionCardCarrierAccess";
 import { useAgentStore } from "../../store/agentStore";
 import { useAuthStore } from "../../store/authStore";
 import { useChannelStore } from "../../store/channelStore";
@@ -38,7 +41,8 @@ import { withSecondFactorStepUp } from "../settings/secondFactorStepUp";
 import { useServerStore } from "../../store/serverStore";
 import { useThreadStore } from "../../store/threadStore";
 import { canViewAgentPrivateSurfaces } from "../../utils/agentVisibility";
-import { questionAddresseeId, useQuestionAddresseeName } from "./questionCardAddressee";
+import { questionAddresseeId, questionAddresseeUserId, useQuestionAddresseeName } from "./questionCardAddressee";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /**
  * The states this build draws. States are additive: a card in one it doesn't
@@ -221,7 +225,10 @@ export type ActionCardFormSubmitFailure =
   // A question card's answer that waited for an Undo while the card changed (ended, froze): not sent.
   | { kind: "card_changed" }
   | { kind: "already_executed"; metadata: ActionCardMetadata }
+  // 409 CARD_WITHDRAWN / CARD_CLOSED: its agent withdrew it or a person closed it; nothing ran. Redrawn from `metadata`.
+  | { kind: "ended"; metadata: ActionCardMetadata; message: string }
   | { kind: "failed"; message: string };
+
 
 export function readActionCardFormSubmitFailure(err: unknown, fallback: string): ActionCardFormSubmitFailure {
   const response = (err as { response?: { status?: number; data?: unknown } } | null)?.response;
@@ -233,6 +240,8 @@ export function readActionCardFormSubmitFailure(err: unknown, fallback: string):
   if (response?.status === ACTION_CARD_ALREADY_EXECUTED_STATUS && data?.errorCode === ACTION_CARD_ALREADY_EXECUTED_ERROR_CODE && data.metadata) {
     return { kind: "already_executed", metadata: data.metadata };
   }
+  const ended = readActionCardEndedRefusal(err);
+  if (ended) return { kind: "ended", metadata: ended, message: actionCardErrorText(err, fallback) };
   return { kind: "failed", message: actionCardErrorText(err, fallback) };
 }
 
@@ -250,7 +259,10 @@ export function actionCardErrorText(err: unknown, fallback: string): string {
 
 /**
  * Whether this viewer may operate the card, and why not. Read-only when the
- * card belongs to another server (a joint projection), else blocked in an
+ * card belongs to another server (a joint projection), unless the viewer is
+ * also a member there and the card is one that may be run from a peer's view
+ * (isActionCardOperableFromPeerServer), when every check below is judged by
+ * their role on the card's target server, as the server judges it; else blocked in an
  * archived channel, for a guest outside its own channel, outside the channel, or without the
  * capability the action's type needs, whoever asked for it (an agent or a
  * person): agent:create takes Create Agents, agent:migrate its Agent's
@@ -290,19 +302,41 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
   const addresseeId = questionAddresseeId(metadata);
   const addresseeName = useQuestionAddresseeName(metadata);
   const sourceReadOnly = isActionCardReadOnlyInServer(metadata.sourceServerId, currentServerId);
+  // The viewer's role on the card's target server when it is another server's card: from their own server list
+  // (null: not a member there).
+  const targetServerRole = useServerStore((state) => (sourceReadOnly && metadata.sourceServerId
+    ? state.servers.find((server) => server.id === metadata.sourceServerId)?.role ?? null
+    : null));
+  // A member of the target server (not a Guest there) on a joint carrier the target is an active side of: the
+  // server would let them operate the card from this view. Operable here only for the types this client sends
+  // through the card's own routes (isActionCardOperableFromPeerServer); the server runs it on the target server.
+  const peerCarrierEligible = sourceReadOnly && isPeerServerCarrierEligible({
+    targetServerId: metadata.sourceServerId,
+    targetServerRole,
+    carrierChannel,
+  });
+  const peerViewOperable = peerCarrierEligible && PEER_VIEW_OPERABLE_ACTION_TYPES.has(metadata.action.type);
+  // Whose role and capabilities decide: the target server's on a card run from a peer view, else this server's.
+  const operatingRole = peerViewOperable ? targetServerRole ?? undefined : currentServerRole;
+  const operatingServerRole = peerViewOperable ? targetServerRole : role;
+  const operatingCapabilities = peerViewOperable ? getServerCapabilities(targetServerRole) : capabilities;
   // A migrate card's Agent, as this viewer's store has it (the migration route's rule: actionCardAuthority's `agent`).
   const migrateAgentId = metadata.action.type === "agent:migrate" ? metadata.action.agentId ?? null : null;
   const migrateAgent = useAgentStore((state) => (migrateAgentId
     ? state.agents.find((agent) => agent.id.toLowerCase() === migrateAgentId.toLowerCase() && !agent.deletedAt) ?? null
     : null));
-  const canMigrateAgent = migrateAgent !== null && (migrateAgent.assistantOwnerUserId
+  // This store holds the viewed server's Agents only: never judged for another server's card.
+  const canMigrateAgent = !sourceReadOnly && migrateAgent !== null && (migrateAgent.assistantOwnerUserId
     ? migrateAgent.assistantOwnerUserId === viewerId
     : canViewAgentPrivateSurfaces(migrateAgent, viewerId, capabilities.migrateAgents));
   // Joint carriers are shared with peer servers; the action always runs on
   // the card's target server (fixed at prepare time), never the viewer's.
   const targetServerName = metadata.targetServerName ?? null;
-  const blockedReason = sourceReadOnly
-    ? targetServerName
+  const blockedReason = sourceReadOnly && !peerViewOperable
+    // Eligible there, on a card that runs only from the target server's own view: go there.
+    ? targetServerName && peerCarrierEligible
+      ? { id: "actionCard.blocked.switchToTargetServer" as const }
+      : targetServerName
       ? { id: "actionCard.blocked.targetServer" as const }
       : { id: "actionCard.blocked.sourceWorkspace" as const }
     : carrierChannel?.archivedAt
@@ -310,38 +344,37 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
     // A Guest runs cards in its own channel by its own permissions (matrix
     // §1): only the types the shared authority table marks `none`, as a Guest
     // holds no server capability; it never joins another channel.
-    : currentServerRole === "guest"
+    : operatingRole === "guest"
         && (carrierChannel?.joined !== true || !ACTION_CARD_TYPES_WITHOUT_AUTHORITY.has(metadata.action.type))
       ? { id: "actionCard.blocked.guest" as const }
-      : isOutsideActionCardCarrier(carrierChannel, currentServerRole)
+      : isOutsideActionCardCarrier(carrierChannel, operatingRole)
         ? { id: "actionCard.blocked.notMember" as const }
-        : metadata.action.type === "agent:create" && !capabilities.createAgents
+        // Both make an Agent (actionCardAuthority: createAgents), as the Create Agent and Connect external agent dialogs.
+        : (metadata.action.type === "agent:create" || metadata.action.type === "agent:create_external") && !operatingCapabilities.createAgents
           ? { id: "actionCard.blocked.needCreateAgents" as const }
           : metadata.action.type === "agent:migrate" && !canMigrateAgent
             ? { id: "actionCard.blocked.needMigrateAgents" as const }
           // Invites outside the server go from its owners and admins (actionCardAuthority: federateChannels).
-          : metadata.action.type === "channel:invite_external" && !capabilities.federateChannels
+          : metadata.action.type === "channel:invite_external" && !operatingCapabilities.federateChannels
             ? { id: "actionCard.blocked.needFederateChannels" as const }
-          : metadata.action.type === "seats:add" && !(role === "owner" && capabilities.manageBilling)
+          : metadata.action.type === "seats:add" && !(operatingServerRole === "owner" && operatingCapabilities.manageBilling)
             ? { id: "actionCard.blocked.ownerOnly" as const }
             // Asked of someone else: the person asked answers, by their id (never the handle the agent wrote).
-            // A request card for someone else: they decide.
+            // A request card for someone else: they decide. Every such card says it alike (ActionCardWaitingOnRow).
             : addresseeId && addresseeId !== viewerId?.toLowerCase()
-              ? metadata.action.type === "request:prepare"
-                ? { id: "actionCard.preparedRequest.waiting" as const }
-                : { id: "actionCard.question.waiting" as const }
+              ? { id: "actionCard.question.waiting" as const, waitsOnAddressee: true as const }
             // Whoever sent a card doesn't answer it (an agent never runs its own).
             : metadata.requesterUserId && metadata.requesterUserId === viewerId
               ? { id: "actionCard.blocked.ownRequest" as const }
               : null;
-  const blockedReasonText = blockedReason?.id === "actionCard.blocked.targetServer"
+  const blockedReasonText = blockedReason?.id === "actionCard.blocked.targetServer" || blockedReason?.id === "actionCard.blocked.switchToTargetServer"
     ? formatMessage({ id: blockedReason.id }, { server: targetServerName ?? "" })
     : blockedReason?.id === "actionCard.blocked.notMember"
     ? formatMessage(
         { id: blockedReason.id },
-        { channel: carrierChannel?.name ?? formatMessage({ id: "actionCard.title.channelFallback" }) },
+        { channel: carrierChannel ? channelDisplayName(carrierChannel, { formatMessage }).label : formatMessage({ id: "actionCard.title.channelFallback" }) },
       )
-    : blockedReason?.id === "actionCard.question.waiting" || blockedReason?.id === "actionCard.preparedRequest.waiting"
+    : blockedReason?.id === "actionCard.question.waiting"
     ? formatMessage({ id: blockedReason.id }, { person: addresseeName ?? "" })
     : blockedReason?.id === "actionCard.blocked.needMigrateAgents"
     ? formatMessage(
@@ -351,6 +384,14 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
     : blockedReason
       ? formatMessage({ id: blockedReason.id })
       : null;
+  // Asked of, or a request for, someone else: the card waits on them (cards-in-messages.md, Phases:
+  // Waiting, open, no buttons; the action row says whom): a reference to them by their id as stored,
+  // its fallback the addressee's display name, or "Someone" when this viewer's store doesn't have
+  // them. Every other reason reads View only.
+  const addresseeUserId = questionAddresseeUserId(metadata);
+  const waitingOn: (ActionCardSpecEntityRef & { kind: "user" }) | null = blockedReason !== null && "waitsOnAddressee" in blockedReason && addresseeUserId && addresseeName
+    ? { kind: "user", id: addresseeUserId, fallback: addresseeName }
+    : null;
   return {
     carrierChannel,
     currentServerId,
@@ -359,12 +400,13 @@ export function useActionCardAccess({ messageId, metadata, channelId, parentChan
     targetServerName,
     canOperateCard: blockedReason === null,
     blockedReasonText,
+    waitingOn,
     blockedReasonId: `action-card-blocked-${messageId}`,
   };
 }
 
 /**
- * "Committed by <user> · <time>" on a done card, with a spec or not (DS
+ * "Handled by <user> · <time>" on a done card, with a spec or not (DS
  * `.rf-action__done`): the name in ink, the time in Space Mono. A question
  * card says "Answered by <user>" (question-card spec §8), an invite card
  * "Handled by <user>", whatever was sent or connected (#wg-rbac:#123).
@@ -377,7 +419,10 @@ export function CommittedByLine({ metadata }: { metadata: ActionCardMetadata }) 
   return (
     <>
       {formatMessage(
-        { id: metadata.action.type === "question:ask" ? "actionCard.question.answeredBy" : metadata.action.type === "channel:invite_external" ? "actionCard.inviteExternal.handledBy" : "actionCard.committedBy" },
+        // An account-request connect card reads "Answered by" whatever the answer (mcpAccountRequestCard.tsx).
+        { id: metadata.action.type === "question:ask" || (metadata.action.type === "integration:connect_mcp" && metadata.action.addressee)
+          ? "actionCard.question.answeredBy"
+          : metadata.action.type === "channel:invite_external" ? "actionCard.inviteExternal.handledBy" : "actionCard.committedBy" },
         {
           user: metadata.executedByUserName,
           n: (c: ReactNode) => <span key="n" className="font-semibold text-foreground">{c}</span>,

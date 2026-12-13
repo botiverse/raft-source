@@ -16,10 +16,14 @@ function fakeRedis(options: { failing?: boolean } = {}) {
   const client = {
     async eval(script: string, numKeys: number, key: string, windowSeconds: string, units = "1") {
       if (options.failing) throw new Error("redis down");
-      assert.match(script, /INCR/);
       assert.equal(numKeys, 1);
       let entry = keys.get(key);
       if (entry && entry.expiresAtMs <= clock.now) entry = undefined;
+      if (!/INCR/.test(script)) {
+        // The peek script: GET and TTL, spending nothing (-2: no key).
+        assert.match(script, /GET/);
+        return entry ? [entry.count, Math.ceil((entry.expiresAtMs - clock.now) / 1000)] : [0, -2];
+      }
       const next = { count: (entry?.count ?? 0) + Number(units), expiresAtMs: entry?.expiresAtMs ?? clock.now + Number(windowSeconds) * 1000 };
       keys.set(key, next);
       return [next.count, Math.ceil((next.expiresAtMs - clock.now) / 1000)];
@@ -124,4 +128,26 @@ test("grantWithReset returns partial grant and window reset time in memory and R
   assert.deepEqual(await replica.grantWithReset("g:r1", 10, 60, 3, 1_000_000), { granted: 0, resetInMs: 59_500 });
   mockedTtl = 60; // Capped at the full window duration.
   assert.deepEqual(await replica.grantWithReset("g:r1", 10, 60, 3, 1_000_000), { granted: 0, resetInMs: 60_000 });
+});
+
+test("peek reads a window's spend without spending: from Redis, and from memory when Redis fails", async () => {
+  const fake = fakeRedis();
+  restore = fake.restore;
+  const counter = createFixedWindowCounter();
+  assert.deepEqual(await counter.peek("peek-key", 10), { spent: 0, retryAfterSeconds: 0 });
+  await counter.admit("peek-key", 5, 10);
+  await counter.admit("peek-key", 5, 10);
+  fake.clock.now = 3_000;
+  assert.deepEqual(await counter.peek("peek-key", 10), { spent: 2, retryAfterSeconds: 7 });
+  assert.deepEqual(await counter.peek("peek-key", 10), { spent: 2, retryAfterSeconds: 7 }, "peeking spent nothing");
+  fake.clock.now = 10_000;
+  assert.deepEqual(await counter.peek("peek-key", 10), { spent: 0, retryAfterSeconds: 0 }, "the window ended");
+  fake.restore();
+
+  const failing = fakeRedis({ failing: true });
+  restore = failing.restore;
+  const fallback = createFixedWindowCounter();
+  await fallback.admit("peek-mem", 5, 10, 1_000);
+  assert.deepEqual(await fallback.peek("peek-mem", 10, 4_000), { spent: 1, retryAfterSeconds: 7 });
+  assert.deepEqual(await fallback.peek("peek-mem", 10, 11_000), { spent: 0, retryAfterSeconds: 0 });
 });

@@ -40,6 +40,47 @@
 // capability `intent.migrate_agent` (the agent:migrate card's Move agent), as
 // add_seats was added in 5: a reader without it opens the button in web, one
 // that does not know the intent reads it as unsupported first.
+//
+// schemaVersion 10 (additive over 9): the open intent `migrate_agent_batch`
+// and its capability `intent.migrate_agent_batch` (the agent:migrate_batch
+// card's Check and confirm: its confirm page), as migrate_agent was added in
+// 9: a reader without it opens the button in web, one that does not know the
+// intent reads it as unsupported first.
+//
+// schemaVersion 11 (additive over 10; #proj-apps:#144, Tenny 5303722f): the
+// buttons clients drew by card type move into the spec. (1) The Button action
+// kind `close` ({kind: "close"}, capability `close.v1`): end the card without
+// acting, worded by the Button's label; in spec only; idempotent press (see
+// ActionCardSpecAction). (2) The open intent `invite_external` (capability
+// `intent.invite_external`): an invite card's Invite people. (3) The result
+// intent `migrate_agent_batch_progress` (capability
+// `intent.migrate_agent_batch_progress`): a running batch's View progress. A
+// new name rather than `migrate_agent_batch` in the result, because a reader
+// rejects the whole card for a known non-result intent in a result tree, and
+// reads an unknown one as unsupported (Open in web). An older reader reads an
+// unknown kind or intent as unsupported, which strip makes `open_web`.
+//
+// schemaVersion 12 (additive over 11; #wg-apps-ux:#63): the open intent
+// `mcp_account_connect` (capability `intent.mcp_account_connect`): an MCP
+// account request card's Connect my account, in the card body only, as
+// invite_external was added in 11: a reader without it opens the button in
+// web, one that does not know the intent reads it as unsupported first. Not a
+// result intent: a reader that knows it rejects a card with it in a result.
+//
+// schemaVersion 13 (additive over 12; #raft-architecture:#64): the open intent
+// `create_external_agent` (capability `intent.create_external_agent`): an
+// agent:create_external card's Create agent, in the card body only, as
+// mcp_account_connect was added in 12: a reader without it opens the button
+// in web, one that does not know the intent reads it as unsupported first.
+// Not a result intent.
+//
+// schemaVersion 14 (additive over 13; #raft-architecture:#64, Tenny on #63
+// cd557273): the result intent `cancel_external_agent_login` (capability
+// `intent.cancel_external_agent_login`): a done agent:create_external card's
+// Cancel login, drawn by the server only while the login handoff waits, as
+// migrate_agent_batch_progress was added in 11: a reader without it opens the
+// button in web, one that does not know the intent reads it as unsupported,
+// which a result allows. Only in a result.
 
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
@@ -67,7 +108,9 @@ export const ACTION_CARD_SPEC_CAPABILITIES = [
   "field.text_input", "field.text_area", "field.select", "field.toggle", "field.member_picker", "field.channel_picker", "field.agent_picker",
   "field.choice",
   "intent.create_channel", "intent.add_members", "intent.create_agent", "intent.feedback_form", "intent.upgrade_dialog",
-  "intent.feedback_ticket", "intent.add_seats", "intent.migrate_agent",
+  "intent.feedback_ticket", "intent.add_seats", "intent.migrate_agent", "intent.migrate_agent_batch",
+  "close.v1", "intent.invite_external", "intent.migrate_agent_batch_progress",
+  "intent.mcp_account_connect", "intent.create_external_agent", "intent.cancel_external_agent_login",
 ] as const;
 export type ActionCardSpecCapability = typeof ACTION_CARD_SPEC_CAPABILITIES[number];
 
@@ -84,8 +127,51 @@ export type ActionCardSpecIcon = typeof ACTION_CARD_SPEC_ICONS[number];
  * `migrate_agent`: the migration dialog for an agent:migrate card's Agent
  * (schemaVersion 9), as the agent page opens it; the card is marked executed
  * once the migration starts.
+ * `migrate_agent_batch`: the confirm page of an agent:migrate_batch card
+ * (schemaVersion 10): its moves, every check run live, and Confirm; the
+ * server marks the card executed when a person confirms.
+ * `invite_external` (schemaVersion 11): a channel:invite_external card's
+ * Invite people: at the press the client reads the card's addresses
+ * (GET /api/actions/:messageId/external-invite-addresses, answered only to
+ * someone who may send them) and opens "Invite people outside" with them, or,
+ * on a card with no addresses, that dialog's "Connect your servers"; what the
+ * person sends or connects there marks the card executed (mark-executed).
+ * `migrate_agent_batch_progress` (schemaVersion 11, result only): a running
+ * batch's View progress, the same confirm page with each move's state.
+ * `mcp_account_connect` (schemaVersion 12, #wg-apps-ux:#63): an MCP account
+ * request card's (an integration:connect_mcp card with an `addressee`)
+ * Connect my account: the native Connect dialog for the card's App
+ * (`action.mcpServerId`), as a personal account, with the card's agent
+ * (`action.agentId`) ticked, prefilled from `metadata.action` like the other
+ * dialogs; the button carries no parameters. In the card body only.
+ *
+ * `create_external_agent` (schemaVersion 13, #raft-architecture:#64): an
+ * agent:create_external card's Create agent: the external agent dialog
+ * prefilled from `metadata.action` (name, description, runBy, channels),
+ * which confirms through POST /api/actions/:messageId/create-external-agent
+ * (externalAgentLoginHandoff.ts); the button carries no parameters. In the
+ * card body only.
+ *
+ * `cancel_external_agent_login` (schemaVersion 14, #raft-architecture:#64):
+ * a done agent:create_external card's Cancel login, in the result only, drawn
+ * while the login handoff to the proposing agent waits. The press asks the
+ * viewer to confirm, then POST /api/actions/:messageId/external-agent-login/
+ * cancel with no body (externalAgentLoginHandoff.ts); the server decides who
+ * may (the person who confirmed the card, or a server owner/admin), so a
+ * client draws it for every viewer of the card. Outcomes: 200 (cancelled, or
+ * already cancelled): read the card again; 404 `handoff_not_found` (this
+ * viewer may not, or nothing waits) and 409 `handoff_claimed` /
+ * `handoff_expired`: show the server's sentence and read the card again; any
+ * other answer: `open_web`. The button carries no parameters.
+ *
+ * An intent whose press asks the server what happens next must name a closed
+ * set of outcomes and say that a client treats an outcome it does not know as
+ * `open_web` (Tenny, #proj-apps:#144 5303722f).
  */
-export const ACTION_CARD_SPEC_INTENTS = ["create_channel", "add_members", "create_agent", "feedback_form", "upgrade_dialog", "feedback_ticket", "add_seats", "migrate_agent"] as const;
+export const ACTION_CARD_SPEC_INTENTS = [
+  "create_channel", "add_members", "create_agent", "feedback_form", "upgrade_dialog", "feedback_ticket", "add_seats", "migrate_agent", "migrate_agent_batch",
+  "invite_external", "migrate_agent_batch_progress", "mcp_account_connect", "create_external_agent", "cancel_external_agent_login",
+] as const;
 export type ActionCardSpecIntent = typeof ACTION_CARD_SPEC_INTENTS[number];
 
 /**
@@ -96,8 +182,13 @@ export type ActionCardSpecIntent = typeof ACTION_CARD_SPEC_INTENTS[number];
  * `feedback_ticket`: the sender's own ticket in Settings › Feedback, from
  * `metadata.result` (`product-feedback`: `ticketId`, `source`); the card
  * carries no ticket id.
+ * `migrate_agent_batch_progress`: a running batch's progress page, from the
+ * card's `action.batchId`; the server draws it only while the batch runs.
+ * `cancel_external_agent_login`: cancel the login handoff the done
+ * agent:create_external card's result names; the server draws it only while
+ * that login waits.
  */
-export const ACTION_CARD_SPEC_RESULT_INTENTS = ["feedback_ticket"] as const satisfies readonly ActionCardSpecIntent[];
+export const ACTION_CARD_SPEC_RESULT_INTENTS = ["feedback_ticket", "migrate_agent_batch_progress", "cancel_external_agent_login"] as const satisfies readonly ActionCardSpecIntent[];
 
 export const ACTION_CARD_SPEC_FIELD_TYPES = ["TextInput", "TextArea", "Select", "Toggle", "MemberPicker", "ChannelPicker", "AgentPicker", "Choice"] as const;
 export type ActionCardSpecFieldType = typeof ACTION_CARD_SPEC_FIELD_TYPES[number];
@@ -166,13 +257,14 @@ export const ACTION_CARD_CHOICE_OTHER_MAX_LENGTH = 500;
  */
 const BLANK = /^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*$/;
 /** `open_web` comes only from strip, and `unsupported` only from a read; neither may arrive. */
-const KNOWN_ACTION_KINDS: readonly string[] = ["execute", "open_form", "open", "navigate", "open_web", "unsupported"];
+const KNOWN_ACTION_KINDS: readonly string[] = ["execute", "open_form", "open", "navigate", "close", "open_web", "unsupported"];
 /** The keys each action kind takes. A read takes one with any other key as unsupported (read leniency 7). */
 const ACTION_KEYS: Readonly<Record<string, readonly string[]>> = {
   execute: ["kind", "confirm"],
   open_form: ["kind", "form"],
   open: ["kind", "intent", "gate"],
   navigate: ["kind", "target", "url"],
+  close: ["kind"],
 };
 const INTENTS: readonly string[] = ACTION_CARD_SPEC_INTENTS;
 const RESULT_INTENTS: readonly string[] = ACTION_CARD_SPEC_RESULT_INTENTS;
@@ -231,14 +323,31 @@ export type ActionCardSpecNavigateTarget =
  *   the ACTION_CARD_SPEC_RESULT_INTENTS, which view what `metadata.result`
  *   names (feedback_ticket: the sender's ticket);
  * - `navigate`: open the entity natively, or a public HTTPS URL outside Raft
- *   with noopener/noreferrer [card.v1].
+ *   with noopener/noreferrer [card.v1];
+ * - `close` (schemaVersion 11): end the card without doing what it asks, in
+ *   the words of the Button's own `label` (Decline, Not now, ...) [close.v1].
+ *   POST /api/actions/:messageId/close with no body; the server decides by
+ *   the card's type what ending it means and who may (the same rule as acting
+ *   on it), so the spec says nothing about either and a client shows the
+ *   button only to a viewer its access check lets act on the card. In `spec`
+ *   only, never in a result; it is not the card's execute. The press is
+ *   idempotent: on a card that already ended (by anyone, any way) the route
+ *   answers 200 with the card as it is now (`alreadyEnded: true`), and the
+ *   client draws that; 403: the viewer may not, so show the server's sentence
+ *   and no longer offer the button; 409: the card is held by a move of its
+ *   conversation (frozen) or is of a type that cannot be closed, so show the
+ *   server's sentence and read the card again. A client may wait for an Undo
+ *   before sending, as for an answer, only if the send still happens when the
+ *   page or the app goes away during the wait (a keepalive request, a
+ *   background task); otherwise it sends at once.
  */
 export type ActionCardSpecAction =
   | { kind: "execute"; confirm?: string }
   | { kind: "open_form"; form: string }
   | { kind: "open"; intent: ActionCardSpecIntent; gate?: string }
   | { kind: "navigate"; target: ActionCardSpecNavigateTarget }
-  | { kind: "navigate"; url: string };
+  | { kind: "navigate"; url: string }
+  | { kind: "close" };
 /**
  * A read client's marker for an action it cannot trust itself to perform: a
  * kind or `open` intent it does not know, or a press a key it does not know
@@ -595,6 +704,7 @@ function actionCardSpecSchema(mode: ActionCardSpecParseMode) {
       .refine((action) => action.gate === undefined || action.intent === "upgrade_dialog", "Only upgrade_dialog takes a gate"),
     z.object({ kind: z.literal("navigate"), target: navigateTarget }).strict(),
     z.object({ kind: z.literal("navigate"), url: z.string().max(2000).refine((url) => !!publicPreviewUrl(url), "Expected a public HTTPS URL") }).strict(),
+    z.object({ kind: z.literal("close") }).strict(),
   ] as const;
   const knownAction = z.union(knownActions);
   const lenientActions = [
@@ -970,6 +1080,7 @@ export function stripActionCardSpec(card: ActionCardSpecReadCard, capabilities: 
       }
       case "open": return has(`intent.${action.intent}`);
       case "navigate": return true;
+      case "close": return has("close.v1");
       default: return false;
     }
   };

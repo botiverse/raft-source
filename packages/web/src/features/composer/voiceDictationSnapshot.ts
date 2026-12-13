@@ -153,19 +153,6 @@ function hasSelectionMoved(
   return s !== state.lastAppliedCaret || e !== state.lastAppliedCaret;
 }
 
-/** True while a post-stop late v2 snapshot could still write into `[0, spanEnd)`. */
-export function canAcceptLateV2Snapshot(
-  state: V2SnapshotSessionState,
-  currentValue: string,
-): boolean {
-  if (!state.active || !state.finishing || state.finishingRangeModified || state.lastAppliedValue === null) {
-    return false;
-  }
-  return state.spanEnd <= state.lastAppliedValue.length
-    && state.spanEnd <= currentValue.length
-    && currentValue.slice(0, state.spanEnd) === state.lastAppliedValue.slice(0, state.spanEnd);
-}
-
 /** Where an undo entry starting at the last committed text goes back to. */
 function committedUndoStart(state: V2SnapshotSessionState): Pick<DictationUndoSnapshot, "beforeValue" | "beforeStart" | "beforeEnd"> {
   const atBase = state.lastCommittedValue === state.baseValue;

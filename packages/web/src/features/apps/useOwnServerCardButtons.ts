@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import api from "../../api/client";
-import { readCardButtons } from "./connected-apps/ownServerCardButtons";
-import type { AllowCardButtonsOutcome, CardButtonsRead } from "./connected-apps/ownServerCardButtons";
+import { readCardButtons, readLinkPreviewRegistration } from "./connected-apps/ownServerCardButtons";
+import type { AllowCardButtonsOutcome, CardButtonsRead, LinkPreviewRegistration } from "./connected-apps/ownServerCardButtons";
+
+/** One read of GET .../action-endpoint: the Card buttons section's view, and the link-preview registration beside it. */
+type ActionEndpointRead = { view: CardButtonsRead; linkPreviews: LinkPreviewRegistration | null };
 
 const pathOf = (clientRowId: string) => `/integrations/clients/${clientRowId}/action-endpoint`;
 
@@ -31,16 +34,19 @@ function isConflict(error: unknown): boolean {
  * that is approved in Approve update only, so the allow is `gone`. `withdraw` withdraws the allow (or switches an
  * own-Server App's buttons off). Both read the section again after; other
  * failures throw.
+ *
+ * `linkPreviews`: the App's link-preview registration from the same read (its origin and paths, read-only), for its
+ * Cards and links tab; null where the read gives none (no registration, not this Server's admin, any failure).
  */
 export function useOwnServerCardButtons(clientRowId: string | null, { installed = false, reloadToken }: { installed?: boolean; reloadToken?: number } = {}) {
-  const [loaded, setLoaded] = useState<{ clientRowId: string; view: CardButtonsRead } | null>(null);
+  const [loaded, setLoaded] = useState<{ clientRowId: string } & ActionEndpointRead | null>(null);
 
-  const read = useCallback(async (id: string): Promise<CardButtonsRead> => {
+  const read = useCallback(async (id: string): Promise<ActionEndpointRead> => {
     try {
       const { data } = await api.get(pathOf(id));
-      return readCardButtons(data, { installed });
+      return { view: readCardButtons(data, { installed }), linkPreviews: readLinkPreviewRegistration(data) };
     } catch {
-      return null;
+      return { view: null, linkPreviews: null };
     }
   }, [installed]);
 
@@ -49,14 +55,14 @@ export function useOwnServerCardButtons(clientRowId: string | null, { installed 
   useEffect(() => {
     if (!clientRowId) return;
     let live = true;
-    void read(clientRowId).then((view) => { if (live) setLoaded({ clientRowId, view }); });
+    void read(clientRowId).then((answer) => { if (live) setLoaded({ clientRowId, ...answer }); });
     return () => { live = false; };
   }, [clientRowId, read, reloadToken]);
 
   const reload = useCallback(async (id: string) => {
-    const view = await read(id);
-    setLoaded({ clientRowId: id, view });
-    return view;
+    const answer = await read(id);
+    setLoaded({ clientRowId: id, ...answer });
+    return answer.view;
   }, [read]);
 
   const allow = useCallback(async (actionEndpoint: string): Promise<AllowCardButtonsOutcome> => {
@@ -86,6 +92,7 @@ export function useOwnServerCardButtons(clientRowId: string | null, { installed 
 
   const settled = clientRowId !== null && loaded?.clientRowId === clientRowId;
   const view = settled ? loaded.view : null;
+  const linkPreviews = settled ? loaded.linkPreviews : null;
   // `settled`: the App's answer is in (a null view then means there is no section, not that it is still loading).
-  return { view, settled, allow, withdraw };
+  return { view, linkPreviews, settled, allow, withdraw };
 }

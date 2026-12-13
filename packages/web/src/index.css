@@ -35,12 +35,12 @@
 }
 
 /* raft-ui's mask-fade-b-edge, only once a box that follows its content has been
-   cut: a message card's excerpt (ArtifactCardExcerpt), whose frame is max-h-48,
-   so its box is at most 12rem less the frame's padding (1.5rem) and border (1px).
-   The fade's length is 0 until the box (100%, along the gradient) is that tall,
-   then --fade-edge, as --clip-fade below works; 1px of slack for rounding. */
+   cut: a message card's excerpt (ArtifactCardExcerpt), whose box is at most
+   --excerpt-max tall (168px, four lines below 768px). The fade's length is 0
+   until the box (100%, along the gradient) is that tall, then --fade-edge, as
+   --clip-fade below works; 1px of slack for rounding. */
 @utility mask-fade-b-edge-at-max {
-  mask-image: linear-gradient(to top, transparent, oklch(0 0 0) clamp(0px, (100% - 12rem + 1.5rem + 2px) * 1000, var(--fade-edge)));
+  mask-image: linear-gradient(to top, transparent, oklch(0 0 0) clamp(0px, (100% - var(--excerpt-max) + 1px) * 1000, var(--fade-edge)));
 }
 
 /* Every column head shares the shell height (raft-ui `header-height`: 44 with
@@ -84,6 +84,14 @@
   /* Prevent text selection on interactive elements (feels more app-like) */
   button, [role="button"], a {
     -webkit-touch-callout: none;
+    user-select: none;
+  }
+
+  /* A field's placeholder is a hint, not text anyone wrote. Chromium leaves it
+     out of the highlight but still copies it when a drag from the content above
+     runs past the field (#triage:#797, the composer below the last message). */
+  ::placeholder {
+    -webkit-user-select: none;
     user-select: none;
   }
 
@@ -446,81 +454,6 @@
     }
   }
 
-  /* The assistant's otter (assistant/AssistantOtter.tsx): once, when it
-     appears on a composer, it comes up out of the frame with one small
-     overshoot. A brand moment (Raft DS › Motion), never looped. Reduced
-     motion: it is simply there (and the component skips the running pose). */
-  @keyframes assistant-otter-pop {
-    0% { transform: translateY(105%); }
-    60% { transform: translateY(-8px); }
-    100% { transform: translateY(0); }
-  }
-
-  .assistant-otter-pop {
-    animation: assistant-otter-pop 620ms cubic-bezier(0.3, 1.5, 0.5, 1) both;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .assistant-otter-pop {
-      animation: none;
-    }
-  }
-
-  /* Asleep (nothing new, Artea #proj-assistant:#24) it breathes, its belly
-     on the edge, and z's float up from its head. Reduced motion: still, one z. */
-  @keyframes assistant-otter-breathe {
-    0%, 100% { transform: scale(1, 1); }
-    50% { transform: scale(1.015, 1.045); }
-  }
-
-  @keyframes assistant-otter-zzz {
-    0% { opacity: 0; transform: translate(0, 0) scale(0.7); }
-    20% { opacity: 0.9; }
-    100% { opacity: 0; transform: translate(12px, -24px) scale(1.15); }
-  }
-
-  .assistant-otter-breathe {
-    transform-origin: 50% 100%;
-    animation: assistant-otter-breathe 3.4s ease-in-out infinite;
-  }
-
-  .assistant-otter-zzz > span {
-    position: absolute;
-    bottom: 0;
-    left: 0;
-    opacity: 0;
-    animation: assistant-otter-zzz 2.7s ease-in infinite;
-  }
-
-  .assistant-otter-zzz > span:nth-child(1)::before { content: "z"; }
-  .assistant-otter-zzz > span:nth-child(2)::before { content: "z"; }
-  .assistant-otter-zzz > span:nth-child(3)::before { content: "Z"; }
-  .assistant-otter-zzz > span:nth-child(2) { animation-delay: 0.9s; }
-  .assistant-otter-zzz > span:nth-child(3) { animation-delay: 1.8s; }
-
-  /* Something new: out from behind its edge (--otter-tx/ty: one px toward
-     it), then two small bobs away from it. Never a sideways sway (Artea). */
-  @keyframes assistant-otter-wake {
-    0% { transform: translate(calc(var(--otter-tx) * 16), calc(var(--otter-ty) * 16)) scale(0.9); }
-    35% { transform: translate(calc(var(--otter-tx) * -6), calc(var(--otter-ty) * -6)) scale(1.06); }
-    50% { transform: none; }
-    62% { transform: translate(calc(var(--otter-tx) * -5), calc(var(--otter-ty) * -5)); }
-    75% { transform: none; }
-    87% { transform: translate(calc(var(--otter-tx) * -5), calc(var(--otter-ty) * -5)); }
-    100% { transform: none; }
-  }
-
-  .assistant-otter-wake {
-    animation: assistant-otter-wake 1.5s ease-in-out both;
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .assistant-otter-wake { animation: none; }
-    .assistant-otter-breathe { animation: none; }
-    .assistant-otter-zzz > span { animation: none; opacity: 0.7; }
-    .assistant-otter-zzz > span:nth-child(n + 2) { display: none; }
-  }
-
   .image-transparency-bg {
     background-color: #fff;
     background-image:
@@ -625,12 +558,18 @@
    below xl even when their full-width row happens to clear that bare geometric
    minimum (iPad mini is 744px wide in portrait). Keep browser resize CSS-only:
    crossing either boundary does not run a React resize listener or disturb
-   timeline anchoring. */
+   timeline anchoring.
+   `overflow: clip`, not hidden: a hidden box is still a scroll container, so
+   a focus() or scrollIntoView() of anything past the row's edge (a column
+   laid out past it for a frame as the row changes, a box kept out of sight)
+   scrolled the whole row sideways, and nothing scrolled it back (a narrow
+   window's workspace shifted 500px left, the right side blank). The row has
+   no scroll of its own on either axis: its columns scroll inside. */
 .thread-layout-container {
   container-type: inline-size;
   container-name: thread-layout;
   min-width: 0;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .thread-side-column-resizer {
@@ -1240,7 +1179,10 @@
    as a glow (raft-design spacing.md "Edges fade", responsive.md;
    #proj-raft-ui:#270; mobile #5016). A Markdown Artifact is a document, text:
    it fades. Media inside a list (a message's image) fades with the list.
-   The column itself does not clip: its resize handle stands over its edge. */
+   The column itself does not clip: its resize handle stands over its edge.
+   A hosted frame (FrameHostLayer: an Artifact's iframe and what it portals,
+   such as its loading splash) is not inside the column: the layer cuts it at
+   the column's edge (FrameSlot's measured cut), and these rules don't reach it. */
 [data-slot="thread-panel-root"] {
   --content-min: 360px;
 }
@@ -1402,16 +1344,6 @@
   padding-inline-end: calc(1rem + max(0px, var(--content-min, 0px) - var(--clip-width, 0px)));
 }
 
-@layer base {
-  /* Raft Design System: a text selection is painted with its own token
-     (raft-ui 0.23 `--selection`): brand-soft in light mode, brand at 22% in
-     dark, where brand-soft was too faint to see what was selected. brand-soft
-     stays the menu highlight. */
-  ::selection {
-    background-color: var(--selection);
-  }
-}
-
 /* Shiki retains both palettes so mode changes recolor existing token nodes. */
 :root.dark {
   --color-code-surface: #0a0c10;
@@ -1517,6 +1449,22 @@
 [data-slot="tooltip-portal"],
 [data-slot="tooltip-portal"] > * {
   pointer-events: none;
+}
+
+/* While something is dragged (raft-ui's DragLift sets data-dragging on the
+   root: a tab, an object picked up from a message, a side section), no
+   message's hover toolbar and no tooltip shows under the hand: the row the
+   object came from still has the pointer over it, and the hand crosses other
+   rows and their toolbars on its way to the panes (#proj-workspace:#486).
+   Pointer-free too, so nothing new opens; all back on the drop or Escape,
+   when DragLift takes the attribute off. Unlayered, so the toolbar's own
+   opacity and pointer-events utilities don't win. */
+:root[data-dragging] [data-slot="message-item-toolbar"] {
+  opacity: 0;
+  pointer-events: none;
+}
+:root[data-dragging] [data-slot="tooltip-portal"] {
+  display: none;
 }
 
 /* Keep both columns in flow at their ordinary widths. Only the thread

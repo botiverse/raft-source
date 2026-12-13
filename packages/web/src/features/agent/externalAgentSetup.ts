@@ -91,4 +91,9 @@ export type AgentCredentialRow = {
   createdAt: string;
   lastUsedAt: string | null;
   revokedAt: string | null;
+  /** Who issued it (server #raft-architecture:#64): `human` with the person, or a Computer, a provider, an App. Absent from an older server. */
+  issuedVia?: string | null;
+  issuedByUserId?: string | null;
+  /** A person's key handed to an agent instead (an agent:create_external card's login, claimed by the proposer). */
+  deliveredToAgentId?: string | null;
 };

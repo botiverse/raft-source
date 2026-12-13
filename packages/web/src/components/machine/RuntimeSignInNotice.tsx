@@ -1,5 +1,5 @@
 import { Button } from "@botiverse/raft-ui";
-import { getRuntimeDisplayName } from "@botiverse/raft-shared";
+import { getRuntimeDisplayName, RUNTIME_INSTALL_COMMANDS } from "@botiverse/raft-shared";
 import { LogIn } from "lucide-react";
 import { useCallback, useState } from "react";
 import type { FormEvent } from "react";
@@ -11,12 +11,12 @@ import type { RuntimeAuthClient } from "../../utils/runtimeAuthClient";
 import { useRuntimeAuthView } from "./RuntimeAccountUsageChip";
 import { RuntimeSignInDialog } from "../../features/computer/RuntimeSignInDialog";
 import { RackCommand } from "../../features/computer/RackCommand";
-import { RUNTIME_INSTALL_COMMANDS } from "./runtimeInstallCommands";
 import { runtimePickerCliProblem } from "./runtimePickerCliProblem";
 import { runtimeSignInOffered } from "./runtimeSignInGate";
 import { RuntimeUpgradeButton } from "../../features/computer/RuntimeUpgradeButton";
 import { runtimeUpgradeCopy } from "../../features/computer/runtimeUpgradeOutcomeCopy";
 import { useRuntimeUpgrade } from "../../features/computer/useRuntimeUpgrade";
+import { MuseTrainingNotice } from "./MuseTrainingNotice";
 
 function stopSubmit(event: FormEvent) {
   event.stopPropagation();
@@ -73,8 +73,14 @@ export default function RuntimeSignInNotice({
   const openSignIn = useCallback(() => setSigningIn(true), []);
   const closeSignIn = useCallback(() => setSigningIn(false), []);
   const upgrade = useRuntimeUpgrade(client, serverId ?? "", machineId ?? "", authRuntime);
-  if (!active || !authRuntime || !serverId || !machineId) return null;
-  const status = runtimeAuthStatusOf(view, authRuntime);
+  const status = active && authRuntime ? runtimeAuthStatusOf(view, authRuntime) : null;
+  // #oar-raft:#102: Meta Muse Code training notice is always visible whenever
+  // Muse Code is picked, even when runtime auth status is unreadable or local
+  // Contributor mode is turned off (`trainingOptIn === false` only appends).
+  const museTrainingNotice = runtimeId === "muse"
+    ? <MuseTrainingNotice trainingOptIn={status?.kind === "logged_in" ? status.account?.trainingOptIn : undefined} />
+    : null;
+  if (!active || !authRuntime || !serverId || !machineId) return museTrainingNotice;
   const signedOut = status?.kind === "logged_out";
   // Read, and no answer for this runtime: only where the caller asks for it.
   const signInUnknown = unknownNotice && view !== null && (status === null || status.kind === "unknown");
@@ -83,12 +89,15 @@ export default function RuntimeSignInNotice({
   const runtimeName = getRuntimeDisplayName(runtimeId);
   // Upgrade where the server offers it to this viewer on this Computer; an outcome stays after the rescan.
   const upgradeOffered = runtimeUpgradeOffered(view, authRuntime);
-  const offerUpgrade = upgradeOffered && cliProblem === "version_unsupported";
+  const isBrokenResult = upgrade.state.kind === "done" && upgrade.state.result.kind === "broken";
+  const brokenAfterUpgrade = isBrokenResult && (status === null || status.kind === "unavailable");
+  const offerUpgrade = upgradeOffered && cliProblem === "version_unsupported" && !brokenAfterUpgrade;
   const upgradeOutcome = runtimeUpgradeCopy(upgrade.state);
-  const showUpgrade = offerUpgrade || (upgradeOffered && upgrade.state.kind !== "idle" && cliProblem !== "not_installed");
-  const install = cliProblem ? RUNTIME_INSTALL_COMMANDS[runtimeId] : undefined;
+  const showUpgrade = offerUpgrade || brokenAfterUpgrade || (!isBrokenResult && upgradeOffered && upgrade.state.kind !== "idle" && cliProblem !== "not_installed");
+  const install = (cliProblem || brokenAfterUpgrade) ? RUNTIME_INSTALL_COMMANDS[runtimeId] : undefined;
   return (
     <>
+      {museTrainingNotice}
       {showUpgrade ? (
         // Raft DS Banner: warning while the CLI is too old or the upgrade did not help, success once it did;
         // its one button is Upgrade (`default`, `md`), shown while the Computer still reports it too old.
@@ -100,12 +109,13 @@ export default function RuntimeSignInNotice({
           actions={offerUpgrade ? <RuntimeUpgradeButton state={upgrade.state} onUpgrade={upgrade.start} /> : undefined}
         >
           <div className="stack-y-1 min-w-0">
-            {cliProblem === "version_unsupported" ? (
+            {cliProblem === "version_unsupported" && !brokenAfterUpgrade ? (
               <p>{formatMessage({ id: "runtime.picker.versionUnsupportedUpgrade" }, { runtime: runtimeName, computer: machineName })}</p>
             ) : null}
             {upgradeOutcome ? (
               <p data-testid="runtime-upgrade-outcome">{formatMessage({ id: upgradeOutcome.id }, { runtime: runtimeName, ...upgradeOutcome.values })}</p>
             ) : null}
+            {brokenAfterUpgrade && install ? <RackCommand command={install} testId="runtime-picker-install-line" /> : null}
           </div>
         </Banner>
       ) : cliProblem ? (

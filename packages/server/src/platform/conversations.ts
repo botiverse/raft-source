@@ -12,16 +12,40 @@
 // peers, guests' access and channel access are core's
 // (services/channelService).
 import { and, eq, gte, inArray, isNull, lt } from "drizzle-orm";
-import { isGuestRole, taskRefConversationTarget, type ServerId, type ServerRole } from "@botiverse/raft-shared";
+import { isGuestRole, taskRefConversationTarget, type ChannelLoungeAgent, type ServerId, type ServerRole } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { channelHumans, channels, messageMentions, messages, serverMembers, servers } from "../db/schema";
+import { channelActorHasCapability, jointRemovesAnyMember, resolveChannelActorContext } from "../lib/channelActorPermissions";
 import { UUID_RE, uuidShortIdRange } from "../lib/messageId";
+import { getAgentMemberRoles } from "../services/serverService";
 import * as channelService from "../services/channelService";
-import { getLoungeAgentNames } from "../services/agentLoungeService";
+import { getLoungeAgentNames, resolveLoungeRefs } from "../services/agentLoungeService";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { renderRelatedTargets } from "../services/agentInboxItems";
 import { isChannelReadOnlyByBillingFeature, isChannelReadOnlyByQuota } from "../services/planService";
 import { canView, jointHomeProjections, localConversationIds, type VisibleRootType } from "../services/visibilityService";
+
+/**
+ * Channel-tier authority for managing agent followers on a conversation-homed object (#proj-workspace:#515):
+ * reuses the exact thread follower management rule (`getChannelMembershipAuthorityChannelId`,
+ * `channelActorHasCapability("removeChannelMembers", "agent")`, and `jointRemovesAnyMember` for joint channels).
+ */
+export async function conversationAgentFollowerManagement(
+  reader: ConversationReader,
+  homeChannelId: string,
+  opts?: { executor?: DatabaseExecutor },
+): Promise<{ managesOwnServer: boolean; managesAnyServer: boolean }> {
+  const executor = opts?.executor;
+  const localChannelId = (await localConversationIds(reader.serverId, [homeChannelId])).get(homeChannelId) ?? null;
+  if (!localChannelId) return { managesOwnServer: false, managesAnyServer: false };
+  const authorityChannelId = await channelService.getChannelMembershipAuthorityChannelId(localChannelId, executor);
+  if (!authorityChannelId) return { managesOwnServer: false, managesAnyServer: false };
+  const authority = await resolveChannelActorContext(reader.serverId, authorityChannelId, "user", reader.userId, executor);
+  if (!authority) return { managesOwnServer: false, managesAnyServer: false };
+  const managesOwnServer = channelActorHasCapability(authority, "removeChannelMembers", "agent");
+  const managesAnyServer = managesOwnServer && (authority.channelType !== "joint" || jointRemovesAnyMember(authority));
+  return { managesOwnServer, managesAnyServer };
+}
 
 /** The top-level conversation types an object may be homed in. */
 export type ConversationType = VisibleRootType;
@@ -297,6 +321,19 @@ export function agentConversationTargets(agent: ConversationAgent, conversationI
   return renderRelatedTargets(agent.serverId, agent.agentId, conversationIds);
 }
 
+/** Local, live members who pass normal message delivery's channel check.
+ * A public channel remains readable after leaving its roster, but leaving
+ * the server itself revokes notices, including notices already queued. */
+export async function currentConversationNoticeRecipients(
+  serverId: string,
+  localChannelId: string,
+  agentIds: readonly string[],
+  executor?: DatabaseExecutor,
+): Promise<Set<string>> {
+  const members = await getAgentMemberRoles(serverId, agentIds, executor);
+  return channelService.filterAgentsWithChannelAccess(localChannelId, [...members.keys()]);
+}
+
 /** Each home's entry, by the conversation it is on the server. */
 function homeRefs<T>(local: ReadonlyMap<string, string>, byId: ReadonlyMap<string, T>): Map<string, T> {
   const refs = new Map<string, T>();
@@ -308,7 +345,7 @@ function homeRefs<T>(local: ReadonlyMap<string, string>, byId: ReadonlyMap<strin
 }
 
 /** A home as the reader names it; a DM also carries its peer's display name, as the sidebar labels it, and who the peer is. */
-export type ConversationName = { id: string; name: string; type: ConversationType; peerDisplayName?: string; peer?: { type: "user" | "agent"; id: string }; archived: boolean };
+export type ConversationName = { id: string; name: string; type: ConversationType; peerDisplayName?: string; peer?: { type: "user" | "agent"; id: string }; archived: boolean; loungeAgent?: ChannelLoungeAgent };
 
 /**
  * Id, name and type of homes as conversations of the reader's server
@@ -324,13 +361,17 @@ export async function conversationNames(
   const local = await localConversationIds(reader.serverId, homeChannelIds);
   const rows = local.size === 0 ? [] : await getDb().select({ id: channels.id, name: channels.name, type: channels.type, archivedAt: channels.archivedAt }).from(channels)
     .where(and(inArray(channels.id, [...new Set(local.values())]), eq(channels.serverId, reader.serverId)));
-  const peers = await channelService.getReadableDMPeersForUser(rows.filter((row) => row.type === "dm").map((row) => row.id), reader.userId);
+  const [peers, lounges] = await Promise.all([
+    channelService.getReadableDMPeersForUser(rows.filter((row) => row.type === "dm").map((row) => row.id), reader.userId),
+    // An Agent Lounge by its agent, never its slug (ChannelLoungeAgent, #triage:#789): one query for all.
+    resolveLoungeRefs(rows.filter((row) => row.type === "channel").map((row) => row.id)),
+  ]);
   const byId = new Map<string, ConversationName>();
   for (const row of rows) {
     if (!CONVERSATION_TYPES.has(row.type)) continue;
     const type = row.type as ConversationType;
     const peer = type === "dm" ? peers.get(row.id) : undefined;
-    byId.set(row.id, { id: row.id, name: peer?.name ?? row.name, type, ...(peer?.displayName ? { peerDisplayName: peer.displayName } : {}), ...(peer ? { peer: { type: peer.type, id: peer.id } } : {}), archived: row.archivedAt !== null });
+    byId.set(row.id, { id: row.id, name: peer?.name ?? row.name, type, ...(peer?.displayName ? { peerDisplayName: peer.displayName } : {}), ...(peer ? { peer: { type: peer.type, id: peer.id } } : {}), archived: row.archivedAt !== null, ...(lounges.has(row.id) ? { loungeAgent: lounges.get(row.id)! } : {}) });
   }
   return homeRefs(local, byId);
 }

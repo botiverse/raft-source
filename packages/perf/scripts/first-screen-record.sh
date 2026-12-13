@@ -20,7 +20,11 @@ perf src/snapshot.ts --origin "$origin" --out "$out/first-screen.json" || { rm -
 # A build that fails after the plugin wrote the graph leaves no graph: a graph is only of a build that finished.
 # Only when there is a dist to protect: in a fresh checkout those plugins need the build to write dist itself.
 elsewhere=(); if [ -d packages/web/dist ]; then elsewhere=(--out-dir "$out/second-build"); fi
-RAFT_BOOT_SHELL_AFTER_BUILD=1 perf src/graph.ts --build ../web --out "$out/build-graph.json" "${elsewhere[@]}" > "$out/graph-report.json" || { rm -f "$out/build-graph.json"; echo "first-screen record: the build-graph build failed"; }
+# When RAFT_BOOT_SHELL_AFTER_BUILD=1 skips bootShellPlugin.closeBundle(), index.html does not yet carry
+# <script id="raft-boot-entries">. Pass the full-app dynamic boot entry explicitly so the build graph's
+# initialFiles stay aligned with the deployed snapshot (packages/web/scripts/bootShellPlugin.ts).
+boot_entry=(); if [ -f packages/web/src/boot/fullAppEntry.tsx ]; then boot_entry=(--entry src/boot/fullAppEntry.tsx); fi
+RAFT_BOOT_SHELL_AFTER_BUILD=1 perf src/graph.ts --build ../web "${boot_entry[@]}" --out "$out/build-graph.json" "${elsewhere[@]}" > "$out/graph-report.json" || { rm -f "$out/build-graph.json"; echo "first-screen record: the build-graph build failed"; }
 rm -rf "$out/second-build"
 [ -s "$out/build-graph.json" ] && [ -n "$commit" ] && printf '%s\n' "$commit" > "$out/graph-commit"
 

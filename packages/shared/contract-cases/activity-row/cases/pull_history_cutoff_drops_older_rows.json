@@ -1,0 +1,75 @@
+{
+  "formatVersion": 1,
+  "id": "pull_history_cutoff_drops_older_rows",
+  "rule": "sync_inbox_pull",
+  "title": "historyCutoff drops the rows whose latest activity is before it; a row at the cutoff stays",
+  "why": "A row ageing out of the viewer's history window gets no change of its own. The client applies the window by time, so a long-lived client does not keep rows the list no longer has.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (historyCutoff: the viewer's plan window, getHistoryCutoff; rows carry lastMessageAt / lastActivityAt); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T11:00:00.000Z",
+          "position": "200"
+        },
+        {
+          "id": "c",
+          "activityAt": "2026-12-01T12:00:00.000Z",
+          "position": "300"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [],
+      "historyCutoff": "2026-12-01T11:00:00.000Z"
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "rows": [
+        {
+          "id": "b"
+        },
+        {
+          "id": "c"
+        }
+      ]
+    }
+  }
+}

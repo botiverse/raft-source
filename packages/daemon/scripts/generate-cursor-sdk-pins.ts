@@ -16,8 +16,7 @@
  *    sha256 of the canonical per-file manifest (cursorSdkManifest.ts) that the
  *    installer and the startup verify compare against;
  * 5. checks that each package's `dependencies` (and the SDK's `zod` peer) are
- *    in the pinned set at a version that satisfies the declared range (the SDK
- *    declares connect as `^1.6.1`: the pin fixes the exact version);
+ *    in the pinned set at a version that satisfies the declared range;
  * 6. downloads the same path from registry.npmmirror.com and checks it hashes
  *    to the same integrity (a warning only: the mirror is a fallback whose
  *    bytes the installer checks anyway).
@@ -39,14 +38,11 @@ import zlib from "node:zlib";
 import { manifestFilesFromEntries, manifestSha256 } from "../src/runtimeNative/cursorSdkManifest";
 import { StrictTarReader } from "../src/runtimeNative/strictTar";
 
-const SDK_VERSION = "1.4.1";
+const SDK_VERSION = "1.5.3";
 
 /** Every target's packages besides its companion. The SDK first. */
 const PACKAGES: ReadonlyArray<readonly [name: string, version: string]> = [
   ["@cursor/sdk", SDK_VERSION],
-  ["@bufbuild/protobuf", "1.10.0"],
-  ["@connectrpc/connect", "1.7.0"],
-  ["@connectrpc/connect-web", "1.7.0"],
   ["@statsig/js-client", "3.31.0"],
   ["@statsig/client-core", "3.31.0"],
   ["zod", "4.6.7"],

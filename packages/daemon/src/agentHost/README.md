@@ -19,14 +19,16 @@ it shares with it through narrow callbacks that `core.ts` wires
 `drivers/index` (`prepareGrokLaunch`, `prepareCodexLaunch`).
 
 Runtimes on the OAR host: **grok**, and the OAR-only **qwen** (Qwen Code),
-**qoder** (Qoder) and **dsh** (DeepSeek Harness). The OAR-only runtimes have no legacy driver: their driver
+**qoder** (Qoder), **dsh** (DeepSeek Harness), **bottega** (Bottega), **muse** (Muse Code) and **devin** (Devin CLI). The OAR-only runtimes have no legacy driver: their driver
 shell (`drivers/oarOnly.ts`, `oarOnly: true`) gives detection, OAR model
 listing and the standing prompt, and never spawns. The router sends every
 start of them to the OAR host whatever `runtimeHost` says, and a start the OAR
 host cannot run (Windows, a missing CLI, an RFC 071 refusal, an unresumable
 session) fails with `OarOnlyStartError` instead of reaching the legacy host.
 They have no server flag: whether one can be used for a new agent or a switch
-is what the Computer reports (server `runtimeAdmissionService.ts`).
+is what the Computer reports (server `runtimeAdmissionService.ts`), except
+bottega (`agent_runtime_oar_bottega`), muse (`agent_runtime_oar_muse`) and devin (`agent_runtime_oar_devin`),
+which the server admits only behind their default-off server flags.
 **dsh** (DeepSeek Harness, OAR `dshRuntime`, 0.2.1-rc.5 or later; detection
 reports it only for a `dsh` on PATH whose `--version` is a semver, so Debian's
 distributed shell `/usr/bin/dsh` is not taken for it; a launch then runs what
@@ -54,6 +56,74 @@ native child agents as `task_started`/`task_ended` with `childSessionId` and
 `nested` attribution; `canStopSubagentsOf` stays false because dsh's `stopTask`
 stops only background shell jobs). Compaction: reported
 (`installedSessionCapabilities().compactionEvents` is `{ started: true, ended: true }`).
+
+**bottega** (Bottega, OAR `bottegaRuntime` from 0.141, #oar-raft:#79; OAR's
+own notes are its `docs/runtimes/bottega.md`). OAR's floor is bottega 0.3.0;
+Raft's is 0.3.9 (`RAFT_BOTTEGA_MINIMUM_VERSION`, `raftRuntimeFloor.ts`): older
+bottega cannot read Raft's wake and inbox format (RFC 081 D16: 0.3.6 misses the inbox rows, 0.3.7 the reminder and app rows, 0.3.8 the stdout of a send held as a draft), a host
+requirement OAR leaves to its host. `withRaftRuntimeFloor` turns an executable
+bottega OAR reports below 0.3.9 into OAR's own `version_unsupported` wherever
+the daemon reads the installation (detection, launch, the card's status); a
+bundled copy (versionless, pinned by the lockfile) or an unreadable version
+passes as OAR says. Detection
+reports a `bottega` on PATH whose `--version` is a semver; a launch
+runs what OAR's lookup finds (`OAR_BOTTEGA_BIN`, the optional
+`@botiverse/bottega` package where the daemon runs under Node, never on the
+single-file Computer or the desktop app, PATH, then npm's global bin; so
+those two need a global install, which the Computer card's Install runs:
+`bottega` is a status-only runtime-auth runtime like dsh). OAR runs one `bottega serve` process per session. OAR refuses
+`systemPrompt` (bottega's own says how to read the screen its apps draw), so
+the standing prompt goes as `appendSystemPrompt`, decided from that refusal
+(`oarOnlyStandingPromptOption`), given on every open and applied on resume
+(`standingPromptRefreshesOnResume`). The model is `provider/model` from
+`bottega models --json --stale` (a bare name is refused; `default` passes no
+model); the effort is bottega's thinking level listed per model, `off` and
+`minimal` included (`keepReasoningEfforts`). Busy deliveries steer
+(`steer: true`). No managed MCP (`mcpTransports: []`, `mcpServers` refused),
+no images, no sub-agents (`taskEventTypes: []`), no compaction events.
+**Raft never reclaims its context**: bottega repaints its own screen from its
+apps and OAR declares `manualCompaction` unsupported, and bottega is in
+neither `WAKE_RECYCLE_ENABLED_RUNTIMES` (cold and warm wake recycle) nor
+`TURN_END_COMPACTION_OAR_ROLLOUT_RUNTIMES` (stdrc, #oar-raft:#79;
+`bottegaContextReclamation.test.ts`). Every delivery carries
+`origin: { kind: "notification", source: "raft" }`, which bottega takes as an
+event that turns on its Raft app (it needs `raft` on the session PATH, which
+the CLI transport gives). A preset provider's context size
+(`runtimeConfig.context`) is written to the agent's BOTTEGA_HOME as
+`defaults.context` (`bottegaProviderHome.ts`); the daemon advertises
+`DAEMON_CAPABILITY_BOTTEGA_CONTEXT_V1` for it, and the server saves a new or
+changed size only for an agent on a Computer that does (an older one drops the
+field; `bottegaContextGate.ts`). Not on Windows (OAR has not verified it there).
+
+**muse** (Meta Muse Code, OAR `museRuntime` from 0.147, #oar-raft:#102).
+Detection and launch both use OAR's own installation probe (`OAR_MUSE_BIN`,
+PATH, `MUSE_INSTALL_DIR`, `~/.local/bin/muse`). OAR runs one `muse serve`
+process per session over MSP stdio. OAR refuses `systemPrompt`, so the standing
+prompt goes as `appendSystemPrompt` (mapped to MSP `config.developerPrompt`,
+applied on resume too). Supports steering, images, sub-agents, streamable HTTP
+managed MCP, live model listing with per-model reasoning efforts, and web
+device-code login/logout (`DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE`, forwarding
+local `account.trainingOptIn` without hiding the always-visible Meta training
+notice). Compaction events and `manualCompaction` remain undeclared until
+verified on a real Meta account, so context reclamation stays off (not in
+`WAKE_RECYCLE_ENABLED_RUNTIMES` or `TURN_END_COMPACTION_OAR_ROLLOUT_RUNTIMES`).
+Not on Windows yet.
+
+**devin** (Devin CLI, OAR `devinRuntime`, #oar-raft:#105). Detection and launch
+both use OAR's own installation probe (`OAR_DEVIN_BIN`, PATH,
+`~/.local/bin/devin`). OAR runs one `devin acp` process per session over stdio.
+OAR refuses both `systemPrompt` and `appendSystemPrompt`, so the standing prompt
+is prepended to the first input (`standingPromptInFirstInput: true`) and resume
+updates go through `standingPromptRefresh`. Launch sets
+`endTurnProcessesOnAbort: true` so OAR stops hosted turn terminals on cancel.
+Supports native mid-turn steering (when `cognition.ai/midTurnPrompts` is
+advertised), live model listing, macOS/Linux Install (`curl -fsSL https://cli.devin.ai/install.sh | bash`),
+update checks (no `upgrade`), and read-only `devin auth status` on the Computer
+card (no web sign-in/sign-out: users run `devin auth login` locally or set
+`WINDSURF_API_KEY`; `$XDG_DATA_HOME/devin/credentials.toml` is watched for
+shared credential changes). OAR refuses `mcpServerCredentials`, so managed MCP
+is not attached. No subagent events, compaction events, or per-turn token totals
+yet; context reclamation stays off. Not on Windows yet.
 
 **antigravity** has an OAR launch (`oarAntigravityLaunch.ts`) behind
 `agent_runtime_oar_antigravity` (#oar-raft:#2; the flag only routes it, new
@@ -148,7 +218,7 @@ driver's does; OAR fails the open when that directory does not exist.
 that advertises `runtime-host:oar:cursor`
 (`DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR`: Linux, Node 22.13 or newer, and
 `@cursor/sdk` resolves beside the daemon, or a Linux x64/arm64 single-file SEA
-build; `cursorSdkAdvertised` in `oarLoader.ts`). `@cursor/sdk` (1.4.1, OAR's peer) is a
+build; `cursorSdkAdvertised` in `oarLoader.ts`). `@cursor/sdk` (1.5.3, OAR's peer) is a
 daemon dependency, so npm and Electron installs of the Computer ship it with
 its native companion; the daemon never imports it. OAR 0.101 runs it **in a
 Node child per session** (`execution: "subprocess"`, `envBase: "clean"`), and
@@ -172,7 +242,7 @@ On the single-file (SEA) Computer (#proj-runtime:#116), whose bundle aliases
   `isCursorSdkReady()` on a SEA).
 - Install (`runtimeNative/cursorSdk.ts`, pins `cursorSdkPins.ts` generated by
   `pnpm --filter @botiverse/raft-daemon generate:cursor-sdk-pins`): npm's own
-  tarballs of `@cursor/sdk` 1.4.1, its `@cursor/sdk-linux-<arch>` companion
+  tarballs of `@cursor/sdk` 1.5.3, its `@cursor/sdk-linux-<arch>` companion
   and its exact pure-JS dependencies, from registry.npmjs.org then
   registry.npmmirror.com, each checked against its pinned `dist.integrity`
   before the strict tar reader unpacks it into a flat
@@ -322,6 +392,27 @@ unresumable sessions (`SessionNotFoundError` or `ResumeCwdError` with
 `other_cwd` / `not_listed`) start a fresh Grok session while transient/unconfirmed
 directory reads (`cwd_unreported` / `listing_unavailable`) keep the session.
 Linux/macOS Grok keeps its existing fallback behavior unchanged.
+
+**claude**: both hosts, the runtime inventory and the model listing find
+Claude Code through OAR's installation (`readClaudeInstallation` in
+`drivers/claudeLaunch.ts`: `claude` on PATH, then the native installer's
+`~/.local/bin/claude`, on Windows after the registry PATH refresh), which
+counts a candidate only when its `--version` reports `(Claude Code)`; a
+`claude` that is something else (a symlink to Node, #oar-raft:#83) reads
+`probe_failed` in the detection round (`ClaudeDriver.probeAsync`), and the
+launch does not take it. A configured `runtimeConfig.command` is used as
+given. There is no macOS `Claude Code URL Handler.app` fallback. Only the
+synchronous paths (an older server's in-process inventory, the launch
+version policy's read, the side-question fork) keep Raft's PATH lookup, as
+they cannot await OAR. OAR's Claude adapter requires Claude Code `2.1.280`
+or newer (which introduced the `get_status` control request used to confirm
+resumed/forked session IDs; `#raft-feature-flag:#85`): `supports()` routes
+known-old host CLIs directly to legacy `ClaudeDriver` with
+`claude_version_unsupported` (no `daemon.agent.oar.fallback`), and
+`prepareClaudeOarLaunch` re-checks the resolved binary's version (covering
+boot-time pending detection, mid-run downgrades, custom `PATH`, and custom
+`command`) and routes `< 2.1.280` to legacy under `stage: "oar_prelaunch_route"`
+without emitting `daemon.agent.oar.fallback`.
 
 **opencode** has an OAR launch (`oarOpencodeLaunch.ts`) routed by default on
 Linux and macOS wherever the Computer advertises `runtime-host:oar:opencode`
@@ -525,8 +616,9 @@ runs the default); OAR sends `session/set_config_option` on Grok's
 without a model, and a resume without an effort keeps the level Grok saved. An
 effort the model does not offer is refused at open, so the start is handed
 back (`open_failed:Error`, open failure class `settings_not_confirmed`)
-before any prompt; a command in the grok slot without that option hands back
-any start with an effort (`open_failed:UnsupportedOptionError`)
+before any prompt; a grok without a `thought_level` option at all
+(`UnsupportedOptionError` on `effort`) is retried once on OAR with `effort`
+omitted (`daemon.agent.oar.effort_omitted`) rather than handed back
 (`oarGrokEffort.test.ts`, against a fake with Grok's documented shapes).
 
 If OAR cannot open the session (refused or missing resume, any open failure),
@@ -702,10 +794,23 @@ output or turn end in between, a third stall is not replaced
 "<runtime> stalled repeatedly with queued messages; restart it to retry"),
 until model output, a turn end or an explicit stop (the Retry) ends the streak
 (memory only, per agent, kept across replacements; one store per daemon,
-shared with the OAR host).
+shared with the OAR host). The open tool cap (#proj-raft-computer:#183, the
+Server's `openToolCap` from `open_tool_cap_v1`, read at each check): where an
+open tool call keeps the process (`runtime_not_restartable`) and
+`openToolCapVerdict` finds it silent for 3 hours with work queued, the stall
+deadline is armed for the cap and the turn, never the session, is stopped once
+by the turn interrupt (native, else a restart), traced as
+`daemon.runtime.stall.cap_interrupt` (`method` `native` or `restart`), and the
+agent's next input leads with one line saying the call's result is unknown.
 
 The OAR host has the same entry (`reconcile`: health, then the runtime spec)
-and the same rule, fed OAR's facts (`stalledWithWorkFacts`); a fact OAR cannot
+and the same rule, fed OAR's facts (`stalledWithWorkFacts`), including the
+open tool cap (#proj-raft-computer:#183 step 3: when `openToolCap` is on and
+`openToolCapVerdict` fires on `runtime_not_restartable`, `capInterruptTurn`
+calls `session.abort()`, emitting `daemon.runtime.stall.cap_interrupt` with
+`method: "abort"`, and if `abort()` is refused or the turn does not end within
+2 minutes, replaces the session resuming its session id with `method: "replace"`,
+prepending the same notice line to the agent's next turn); a fact OAR cannot
 give counts as not stalled, so a session is held longer rather than a long tool
 killed. Inbox: the deliveries the host holds for the session (`pending`). Turn:
 OAR's status is `running`. Stop underway: the host is ending the session, or a
@@ -1274,9 +1379,10 @@ sequence:
   usage read or refresh whose
   account reads `ok` with room, the machine login's or, for agents' own
   account folders, theirs), hands the held deliveries over.
-- A start carrying an RFC 071 recovery grant (an admitted human start) runs on
-  the legacy host (`recovery_grant`): the grant is spent at its spawn gate. A
-  rebind onto a running OAR session spends it at the OAR host's rebind gate.
+- A start carrying an RFC 071 recovery grant (an admitted human start) spends
+  its grant at the OAR host's start gate (and rebind gate on a running session),
+  restoring it only if that exact launch hands back to the legacy host without
+  starting or being refused.
 
 Not replicated: the legacy runtime-error fingerprint fence (E1
 `fingerprint_fence` after repeated identical errors) and the runtime-error
@@ -1297,13 +1403,12 @@ the daemon.
 | `runtime_not_hosted:<runtime>` | Of the runtimes with a legacy driver, only antigravity, codex, cursor and grok have an OAR launch. |
 | `platform_unsupported` | Windows: runtimes not yet CI-verified on Windows in OAR (`grok`, `cursor`). Cursor: any platform but Linux. |
 | `grok_cli_not_verified` | Grok: the Grok slot runs something other than Grok Build 1.0.70 or later. |
+| `claude_version_unsupported` | Claude Code: CLI older than `2.1.280` (required by OAR for `get_status` session confirmation; `#raft-feature-flag:#85`). Routed directly to legacy `ClaudeDriver` in `supports()` (`stage: "start"`) or pre-launch in `prepareClaudeOarLaunch` (`stage: "oar_prelaunch_route"`) without emitting `daemon.agent.oar.fallback`. |
 | `cursor_sdk_unavailable` | Cursor: this daemon cannot run the Cursor SDK's child (Node older than 22.13, or `@cursor/sdk` not installed beside it). |
 | `cursor_sdk_<cause>` | Cursor on a Linux single-file Computer before the pinned SDK is verified: `not_installed`, `verifying`, `installing`, `install_failed`, `verify_failed`, `start_failed` (the install is fired, the start runs on the CLI driver), or `unsupported_platform` / `unsupported_target` / `node_too_old`. An agent with an SDK session, or any agent when the Cursor CLI is not on the PATH the driver's spawn would get, instead stays on the OAR host and fails its start with the session kept (`cursor_sdk_installing`, `cursor_sdk_install_failed`, `cursor_sdk_start_failed`, router stage `oar_kept_failed`). |
 | `cursor_sdk_signed_out` | Cursor, at the launch (`fallback`, before anything opened): the SDK has no sign-in of its own. Silent to the user. |
 | `cursor_sdk_signed_out_no_cli` | Cursor, at the launch: signed out as above, and the Cursor CLI is not on the PATH the driver's spawn would get. The start fails (`oar_kept_failed`, `runtime_signed_out`, uncounted) with how to sign in. |
 | `cursor_sdk_status_unknown` | Cursor, at the launch: the SDK's sign-in could not be read. Handed back only when the agent has no SDK session; otherwise the start fails (`oar_kept_failed`). |
-| `runtime_profile_control` / `runtime_profile_message` | Deprecated runtime-profile migrations are completed by the legacy host. |
-| `recovery_grant` | See RFC 071 above. |
 | `legacy_holds_agent` | The legacy host has a process or a start for the agent. |
 
 ## Legacy features on the OAR host
@@ -1326,7 +1431,7 @@ the daemon.
 | Idle task reminder notice | Handed over as it is, only into an idle session with nothing held; never kept. Its running sub-agents count as background tasks, as they do for the OAR cold-idle stop. |
 | Tooling and instruction shape (`oarCodexTraces.ts`) | Codex on OAR records `daemon.runtime.tooling.exposure` when the launch commits and when the managed MCP server settles, and `daemon.codex.request_instruction_shape` at that commit, around each compaction and at the next request, as the legacy driver does, from the launch's options: OAR doesn't show the request it sent. |
 | Sub-agents (`oarTaskActivity.ts`) | An OAR task of type `agent` makes a Sub-agents `system` row, whichever session reports it, and the frame restates the agent's own status. Stop goes through `Session.stopTask` (Claude, Codex, Qoder; Grok and Qwen answer `unsupported`); accepted ends nothing, the row ends on `task_ended`, or on Codex on the child's aborted turn after a person asked. On a runtime that only queues sub-agent results for its next turn (`needsWakeAfterSubagents`: Codex), the last sub-agent's end while the main turn is over wakes the agent with the sub-agents-finished input as a host-written delivery, if any sub-agent ended on its own since the turn ended, as on the legacy host (`daemon.runtime.subagent.finished_wake`, `host: "oar"`: `written`, or skipped `stopped_by_user`, `stopping`, `not_deliverable`, `turn_stopped`, `messages_pending`, `blocked`; `write_failed`). Not done: the status line doesn't count running tasks, as on the legacy host. |
-| Silent background tasks (`backgroundTaskHealth.ts`) and long idle holds (`agentIdleHold.ts`) | Legacy host only. Its 10-minute sweep presumes a background task ended after an hour with no event naming it (its lifecycle envelopes, or its sub-agent's own rows matched by task id or by the one task of their call), unless the runtime's process tree is unreadable or holds a process started since the task did (Linux /proc, elsewhere `ps lstart`; an unknown start counts as the task's) (`daemon.runtime.background_task.presumed_ended`, `removed` true or false); a runtime spec restart (gate `spec_restart`), a cold-idle stop of a process past the cold gap (gate `cold_idle`) or pi rotation held 30 minutes by the same reason is traced (`daemon.agent.idle_hold_long`, `stage: "long"`). A spec restart held 2 hours (`stage: "cap"`, #proj-runtime:#108) goes ahead when only a delivery or mention in flight holds it (`daemon.agent.idle_hold_cap_restart`), and keeps waiting for a running turn, whose frames then carry `waitNotice` `config_waiting`. The OAR host counts no background tasks (0), so nothing is held by one; its spec restart is traced the same way (`host: "oar"`) and states `config_waiting` for a running turn past the cap, but never restarts at the cap (its in-flight deliveries are held deliveries with their own ends). |
+| Silent background tasks (`backgroundTaskHealth.ts`) and long idle holds (`agentIdleHold.ts`) | Legacy host only. Its 10-minute sweep presumes a background task ended after an hour with no event naming it (its lifecycle envelopes, or its sub-agent's own rows matched by task id or by the one task of their call), unless the runtime's process tree is unreadable or holds a process started since the task did (Linux /proc, elsewhere `ps lstart`; an unknown start counts as the task's) (`daemon.runtime.background_task.presumed_ended`, `removed` true or false). A removed sub-agent (`agent`) task with no live descendant marks its still-open `Agent` call (the task's `tool_use_id`) as ended: when every open call is such a call, a stall with queued messages replaces the process as with no open tool (`daemon.runtime.stall.open_tool_recovery`, `decision: "subagent_presumed_ended"`, #proj-raft-computer:#183); a runtime spec restart (gate `spec_restart`), a cold-idle stop of a process past the cold gap (gate `cold_idle`) or pi rotation held 30 minutes by the same reason is traced (`daemon.agent.idle_hold_long`, `stage: "long"`). A spec restart held 2 hours (`stage: "cap"`, #proj-runtime:#108) goes ahead when only a delivery or mention in flight holds it (`daemon.agent.idle_hold_cap_restart`), and keeps waiting for a running turn, whose frames then carry `waitNotice` `config_waiting`. The OAR host counts no background tasks (0), so nothing is held by one; its spec restart is traced the same way (`host: "oar"`) and states `config_waiting` for a running turn past the cap, but never restarts at the cap (its in-flight deliveries are held deliveries with their own ends). |
 | Server features (`server:features`, reconciler step 6) | Yes: the router hands every answer to both hosts. A committed session that started on values its runtime renders differently (`serverFeaturesDrift`; `agentContextView` never counts) is ended once it is idle (`reconcileSpec`, `agentNotIdleReason` from OAR's facts: the session's status is `idle`, nothing held or being handed over, no background tasks; never `queuedInputPending`, since nothing is written into a running turn behind OAR's status), with no status or activity, the way a stop that keeps the session ends it; the next delivery finds no process and the Server's next start carries the new values. Decided again at its turn end, when held deliveries are gone, and by a sweep that runs only while a session is held (`daemon.agent.spec_restart_stop`, `drift: "features"`, names the `trigger`). No "what changed" notice at the next start (the legacy host's `formatServerFeaturesNotice`), and no config is rewritten here. |
 | Runtime spec (reconciler step 7, `runtimeSpec.ts`) | Same rule as the legacy host, one entry (`reconcileSpec`, also the server features above). A rebind of a committed session replaces its request's config; a session whose launch's `runtimeConfig` differs from it on a whitelisted component (`runtime`, `model`, `runtime_config`: mode and reasoning effort, `env`, `provider`: provider and connection id and the Claude command, `execution_mode`; compared after `hydrateRuntimeConfig`, canonical JSON hashed, empty values and key order aside) is ended once idle, decided after the rebind's wake is held (so that wake's turn runs first). Anything else (prompt inputs, runtime context, credentials, a field added later) never ends a session. `daemon.agent.spec_restart_stop` carries `drift` (kinds only, never an env var's name or value), `trigger` and `host`. A session that started on another runtime, or a Codex session on another model, is not resumed by the next start on either host (`SessionSpecMemory`, shared, memory only; `daemon.agent.session_dropped_for_spec` with the `reason`). The runtime profile reports the launch's own config (`hostedSession`). |
 | Config push (`agent:config`, reconciler step 11, `DAEMON_CAPABILITY_AGENT_CONFIG_PUSH`) | Yes: the router hands it to the host that owns the agent. The core orders pushes first (`agentConfigRevisions.ts`: a push at or below the last applied revision, an `agent:start` `configRevision` included, is dropped). One rule for every config: none replaces a newer one. A start whose `configRevision` is older than the applied one still rebinds its launch, session and wake on either host, but the running config stays (an equal revision, or a start with none from an older server, replaces it as before); the latest push is kept for the next registration, so a stale start that registers a new process gets it applied. The session's request takes the config, keeping its session and runner credential, and the step 7 entry decides it: drift ends it once idle; the optional component `managed_mcp` counts only when both sides carry it. A push never wakes, rebinds a launch or reports a status; a rebind with a wake keeps the session busy until that wake's turn ends, a push only waits for the current turn and held deliveries. A push that arrives before a host registered the agent is held (shared with the legacy host) and applied at registration only if newer than that start (a start with no revision drops it); one naming another runtime before the launch is planned waits for the plan and is then drift. As every spec stop here, nothing starts the agent again on this host: the next delivery finds no agent and the server's start runs on the new config; the legacy host does the same for a spec stop whose config names another runtime or host (`specChangeNeedsServerStart`): it releases the process at once (a silent stop: no restart snapshot, the next start waits for its exit), so a delivery during the stop's grace is refused to the server (a tracked mention ends `IDENTITY_UNKNOWN` and the server redelivers it untracked) and never restarts it on the legacy host. On the legacy host a config naming another runtime than the process runs does not wait for idle: the runtime binding fence refuses that process's input and output from then on (`runtime_mismatch`, its turn end included), so it is stopped at once, busy or not (a per-turn process too). A start naming another runtime is never rebound onto the running process, whichever path takes it (a start while running, a queued or deferred one, one that arrives while the old process registers): it stops the process and starts its own runtime after that exit, with its wake (`daemon.agent.start.replaces_process`). A turn the stopped process was running is lost, as at a person's stop: messages it had not read stay unread on the server; ones it had already taken are not delivered again. Neither host reports a session its config drops (a Codex model or runtime change, `reportableSessionId`). |
@@ -1357,8 +1462,9 @@ fallbacks above:
   them up (OAR's terminal host).
 - **Busy deliveries** wait for the turn end (above); the driver interjects.
 - **Effort** goes through grok's `thought_level` config option, read back by
-  OAR; the driver sends it with `session/set_model`. A grok without that
-  option fails the open, and the start runs on the driver.
+  OAR; the driver sends it with `session/set_model`. When grok advertises no
+  `thought_level` option (`UnsupportedOptionError` on `effort`), OAR retries
+  the open once without `effort` (`daemon.agent.oar.effort_omitted`).
 - **Standing prompt** rides grok's `initialize` `_meta.systemPromptOverride`
   (OAR); the driver puts it in `session/new` / `session/load` `_meta`.
 - **Tool names** in activity are OAR's reading (the ACP `title`); the driver

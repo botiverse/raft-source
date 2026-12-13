@@ -1,4 +1,4 @@
-import { useEffect, useId } from "react";
+import { useEffect, useId, useMemo } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { Link } from "lucide-react";
@@ -27,15 +27,19 @@ function useLinkPreviewChoicesLoad(viewerKey: string) {
  * previews are, what turning them on sends the App, and a switch that
  * applies at once (on is Allow, off is Revoke, on the same list as Settings ›
  * App authorizations). When a change fails the switch goes back and the row says
- * so. Nothing when the viewer hasn't answered for this App: no endpoint says
- * whether an App has link previews before someone is asked, so the row shows
- * only for an App the viewer was asked about. `frame` draws the group around
- * the row, so the group goes with it.
+ * so. Nothing when the viewer hasn't answered for this App, unless the caller
+ * knows it has link previews (`registered`: its installed detail's
+ * `link_previews`, a member's read, with their answer as the server has it
+ * now): then the row shows that answer (not asked: off) until the list has
+ * one, and on answers as the first-view prompt's Allow does. `frame` draws the
+ * group around the row, so the group goes with it.
  */
-export function LinkPreviewAppSwitch({ appId, appName, frame }: {
+export function LinkPreviewAppSwitch({ appId, appName, frame, registered = null }: {
   appId: string;
   appName: string;
   frame: (row: ReactNode) => ReactNode;
+  /** The App has link previews, from its registration (`origin`), and the viewer's answer; null: unknown, the row waits for an answer. */
+  registered?: { origin: string; your_choice: "allowed" | "declined" | "not_asked" } | null;
 }) {
   const { viewerKey, known } = useLinkPreviewViewer();
   const load = useLinkPreviewChoicesLoad(viewerKey);
@@ -47,7 +51,17 @@ export function LinkPreviewAppSwitch({ appId, appName, frame }: {
     if (!store.byViewer[viewerKey]) void store.read(viewerKey);
   }, [known, viewerKey]);
 
-  const choice = load?.kind === "ready" ? findLinkPreviewChoice(load.choices, appId) : null;
+  const origin = registered?.origin ?? null;
+  const yourChoice = registered?.your_choice ?? null;
+  // The list's answer; without one (the list is read once, and an answer given elsewhere since isn't in it), the
+  // caller's: allowed reads as on, declined and not asked yet as off (the switch turns it on). Only once the list is
+  // read, so an answer in it isn't hidden.
+  const choice = useMemo((): LinkPreviewChoice | null => {
+    if (load?.kind !== "ready") return null;
+    const listed = findLinkPreviewChoice(load.choices, appId);
+    if (listed || origin === null) return listed;
+    return { kind: yourChoice === "allowed" ? "allowed" : "declined", app: { id: appId, name: appName, icon: null }, origin, at: "" };
+  }, [appId, appName, load, origin, yourChoice]);
   if (!choice) return null;
   return frame(<LinkPreviewAppSwitchRow choice={choice} viewerKey={viewerKey} appId={appId} appName={appName} />);
 }

@@ -75,7 +75,7 @@ test("comment: the body from stdin as written, --path, --reply-to and --rev reac
   }));
   assert.equal(r.error, null, r.stderr);
   assert.deepEqual(r.requests, [{ method: "POST", path: `${BASE}/pt_abc/comments`, body: { body: body.trim(), path: "a b.html", replyTo: "c_1", version: 12 } }]);
-  assert.ok(r.stdout.startsWith(`Replied to c_1 on a b.html (v12) of "Proto" (pt_abc): c_9.\nNotified: @Kirby (mentioned).`), r.stdout);
+  assert.ok(r.stdout.startsWith("Replied to c_1 on a file (v12) of pt_abc: c_9.\n  title:\n  │ Proto\n  file:\n  │ a b.html\nNotified: @Kirby (mentioned)."), r.stdout);
 });
 
 test("comment: nothing on stdin is refused before any request, with the heredoc to use", async () => {
@@ -92,8 +92,8 @@ test("follow and unfollow: PUT and DELETE, then where you stand and how to undo 
   const on = await run(["artifact", "follow", "pt_abc"], null, () => ({ artifact: artifactRef, following: true }));
   const off = await run(["artifact", "unfollow", "--artifact", "pt_abc"], null, () => ({ artifact: artifactRef, following: false }));
   assert.deepEqual([...on.requests, ...off.requests].map((q) => `${q.method} ${q.path}`), [`PUT ${BASE}/pt_abc/subscription`, `DELETE ${BASE}/pt_abc/subscription`]);
-  assert.ok(on.stdout.endsWith("To stop: raft artifact unfollow pt_abc\n"), on.stdout);
-  assert.ok(off.stdout.endsWith("To follow it again: raft artifact follow pt_abc\n"), off.stdout);
+  assert.ok(on.stdout.startsWith("You follow pt_abc: ") && on.stdout.endsWith("To stop: raft artifact unfollow pt_abc\n  │ Proto\n"), on.stdout);
+  assert.ok(off.stdout.startsWith("You no longer follow pt_abc. ") && off.stdout.endsWith("To follow it again: raft artifact follow pt_abc\n  │ Proto\n"), off.stdout);
 });
 
 test("comment: a link through --artifact, an extra argument refused, a hold shown by its sentence", async () => {
@@ -204,7 +204,8 @@ test("comment --image: each file uploaded in order as raw bytes, then the commen
       { method: "POST", path: `${BASE}/pt_abc/comments`, body: { body: "before and after", images: ["f-1", "f-2"] } },
     ]);
     assert.equal(r.stdout, [
-      `Commented on the whole artifact (v12) of "Proto" (pt_abc): c_9.`,
+      "Commented on the whole artifact (v12) of pt_abc: c_9.",
+      "  │ Proto",
       "  Images (2):",
       "    1. PNG 1280x800, 312 KiB: raft artifact download pt_abc --image f-1 --output comment-c_9-1.png",
       "    2. JPEG 4032x3024, 2.1 MiB: raft artifact download pt_abc --image f-2 --output comment-c_9-2.jpg",

@@ -262,6 +262,7 @@ export function ExternalAgentConnectionCard({ agent, status, canIssueCredentials
             onRevoke={handleRevoke}
           />
           {credentials.error === "revoke" ? <p role="alert" className="text-footnote font-semibold text-warning-strong">{formatMessage({ id: "agent.externalCard.revokeError" })}</p> : null}
+          {credentials.error === "revokeUnconfirmed" ? <p role="alert" className="text-footnote font-semibold text-warning-strong">{formatMessage({ id: "app.serviceNotice.revokeUnconfirmed" })}</p> : null}
           {credentials.error === "create" && connected ? <p role="alert" className="text-footnote font-semibold text-warning-strong">{formatMessage({ id: "agent.externalCard.createError" })}</p> : null}
           {credentials.secret && connected ? (
             <div className="stack-y-2" data-testid="external-agent-credential-step">

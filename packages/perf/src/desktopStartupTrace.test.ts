@@ -6,12 +6,15 @@ import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_OS_LOG_DAEMONS,
+  DEFAULT_OS_LOG_PREDICATE,
   analyzeDesktopStartupTrace,
   buildDesktopStartupWaterfall,
   buildElectronTraceStartupArgs,
   extractChromeTraceEvents,
   looksLikeJsonTrace,
   parseMacOsLaunchLog,
+  parseShipItLog,
   type RawChromeTraceEvent,
 } from "./desktopStartupTrace";
 
@@ -95,6 +98,29 @@ describe("buildDesktopStartupWaterfall", () => {
       ["window_visible_to_workspace_ready", 450],
     ]);
     expect(w.stages.every((s) => s.durationMs >= 0)).toBe(true);
+  });
+
+  it("does not inflate open->workspace_ready with external log-polling lag when exact OS/Electron wall anchors exist", () => {
+    // Reproduces real TestBed Win Server 2025 Run 3 (#proj-desktop:#65 msg=48f2b7bb):
+    // open->process_created = 5 ms, preMainJsMs = 77 ms, app-ready = 39.7 ms (true open->ready = 121.7 ms),
+    // while external disk polling did not observe `app.ready` until 212.47 ms (+90.8 ms poll lag).
+    const w = buildDesktopStartupWaterfall({
+      openWallMs: 1_796_281_105_485,
+      processCreatedWallMs: 1_796_281_105_490,
+      preMainJsMs: 77,
+      launchReadyMs: 212.47,
+      marks: {
+        "app-ready": 39.7,
+        "window-visible": 248.6,
+        "did-finish-load": 380.3,
+        "workspace-ready": 551,
+      },
+    });
+    expect(w.stages.some((s) => s.id === "pre_main_js_clock_gap")).toBe(false);
+    expect(w.unattributedGapMs).toBe(0);
+    expect(w.gapAlert).toBe(false);
+    expect(w.milestones.openToWindowVisibleMs).toBe(330.6); // 5 + 77 + 248.6
+    expect(w.milestones.openToWorkspaceReadyMs).toBe(633); // 5 + 77 + 551
   });
 });
 
@@ -257,6 +283,156 @@ describe("parseMacOsLaunchLog", () => {
     expect(parsed.daemons[0]?.firstOffsetMs).toBe(1100);
     expect(parsed.daemons[0]?.spanMs).toBe(1500);
   });
+
+  it("includes ShipIt and Squirrel in DEFAULT_OS_LOG_PREDICATE and parses ShipIt compact lines", () => {
+    expect(DEFAULT_OS_LOG_DAEMONS).toContain("ShipIt");
+    expect(DEFAULT_OS_LOG_PREDICATE).toContain('"ShipIt"');
+    expect(DEFAULT_OS_LOG_PREDICATE).toContain("Squirrel");
+
+    const openWallMs = Date.parse("2026-12-02T10:15:00.000Z");
+    const log = [
+      "2026-12-02 10:15:00.100 Df ShipIt[401:1a] [com.github.Squirrel:default] Beginning installation",
+      "2026-12-02 10:15:02.500 Df ShipIt[401:1a] [com.github.Squirrel:default] Installation completed successfully",
+      "2026-12-02 10:15:02.620 Df launchservicesd[91:2b] [com.apple.launchservices:default] Launching Raft Desktop Canary",
+      "2026-12-02 10:15:03.900 Df runningboardd[88:3c] [com.apple.runningboard:process] Acquiring assertion for Raft Desktop Canary",
+    ].join("\n");
+
+    const parsed = parseMacOsLaunchLog(log, { openWallMs });
+    const shipit = parsed.daemons.find((d) => d.daemon === "ShipIt");
+    expect(shipit).toBeDefined();
+    expect(shipit?.spanMs).toBe(2400);
+    expect(shipit?.suspiciousHits).toBe(2);
+    expect(parsed.daemons.some((d) => d.daemon === "launchservicesd")).toBe(true);
+    expect(parsed.daemons.some((d) => d.daemon === "runningboardd")).toBe(true);
+  });
+});
+
+describe("parseShipItLog & ShipIt waterfall split", () => {
+  it("parses multi-run Squirrel.Mac ShipIt_stderr.log into timezone-invariant install and relaunch durations", () => {
+    const shipItText = [
+      "2026-12-02 18:01:00.100 ShipIt[5001:11a] Detected this as an install request",
+      "2026-12-02 18:01:00.250 ShipIt[5001:11a] Beginning installation",
+      "2026-12-02 18:01:02.350 ShipIt[5001:11a] Moved bundle from /tmp/a to /Applications/Raft Desktop Canary.app",
+      "2026-12-02 18:01:02.650 ShipIt[5001:11a] Installation completed successfully",
+      "2026-12-02 18:01:03.050 ShipIt[5001:11a] Application launched at file:///Applications/Raft%20Desktop%20Canary.app/",
+      "2026-12-02 18:01:03.100 ShipIt[5001:11a] ShipIt quitting",
+      "2026-12-02 18:05:00.000 ShipIt[5102:22b] Beginning installation",
+      "2026-12-02 18:05:01.000 ShipIt[5102:22b] Installation error: Permission denied",
+      "2026-12-02 18:05:01.050 ShipIt[5102:22b] ShipIt quitting",
+    ].join("\n");
+
+    const parsed = parseShipItLog(shipItText);
+    expect(parsed.parsedEvents).toBe(9);
+    expect(parsed.runs).toHaveLength(2);
+    expect(parsed.succeededRuns).toBe(1);
+    expect(parsed.failedRuns).toBe(1);
+
+    expect(parsed.runs[0]).toMatchObject({
+      pid: 5001,
+      launchPid: null,
+      detectToInstallMs: 150,
+      installMs: 2400,
+      waitForLaunchShipItMs: null,
+      launchMs: null,
+      relaunchMs: 400,
+      totalMs: 2850,
+      succeeded: true,
+      errorCount: 0,
+    });
+    expect(parsed.runs[1]).toMatchObject({
+      pid: 5102,
+      succeeded: false,
+      errorCount: 1,
+    });
+  });
+
+  it("merges macOS 11+ two-process ShipIt install+launch handoffs and excludes pre-click prestaged wait from totalMs", () => {
+    const shipItText = [
+      // Round 1: prestaged 5m46s before click, then 2-process ShipIt handoff (71156 -> 72962 -> 71156)
+      "2026-12-02 19:55:20.022 ShipIt[71156:1] Detected this as an install request",
+      "2026-12-02 20:01:06.563 ShipIt[71156:2] Beginning installation",
+      "2026-12-02 20:01:09.046 ShipIt[71156:3] Moved bundle contents from file:///tmp/new.app to file:///Applications/Raft%20Desktop%20Canary.app/",
+      "2026-12-02 20:01:09.076 ShipIt[71156:4] Launching new ShipIt at /Applications/Raft Desktop Canary.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt",
+      "2026-12-02 20:01:09.077 ShipIt[71156:3] Installation completed successfully",
+      "2026-12-02 20:01:09.079 ShipIt[71156:4] New ShipIt pid: 72962",
+      "2026-12-02 20:01:10.830 ShipIt[72962:5] Detected this as a launch request",
+      "2026-12-02 20:01:10.915 ShipIt[72962:5] Successfully launched application at file:///Applications/Raft%20Desktop%20Canary.app/",
+      "2026-12-02 20:01:10.915 ShipIt[72962:5] ShipIt quitting",
+      "2026-12-02 20:01:10.917 ShipIt[71156:4] ShipIt status 0",
+      "2026-12-02 20:01:10.917 ShipIt[71156:4] New ShipIt exited",
+      "2026-12-02 20:01:10.917 ShipIt[71156:4] ShipIt quitting",
+      // Round 2: 5.7 s pre-click wait, 2-process handoff (74024 -> 74118 -> 74024)
+      "2026-12-02 20:02:50.447 ShipIt[74024:1] Detected this as an install request",
+      "2026-12-02 20:02:56.134 ShipIt[74024:2] Beginning installation",
+      "2026-12-02 20:02:58.472 ShipIt[74024:3] Installation completed successfully",
+      "2026-12-02 20:02:58.474 ShipIt[74024:4] New ShipIt pid: 74118",
+      "2026-12-02 20:03:00.484 ShipIt[74118:5] Detected this as a launch request",
+      "2026-12-02 20:03:00.572 ShipIt[74118:5] Successfully launched application at file:///Applications/Raft%20Desktop%20Canary.app/",
+      "2026-12-02 20:03:00.572 ShipIt[74118:5] ShipIt quitting",
+      "2026-12-02 20:03:00.574 ShipIt[74024:4] ShipIt quitting",
+    ].join("\n");
+
+    const parsed = parseShipItLog(shipItText);
+    expect(parsed.runs).toHaveLength(2);
+    expect(parsed.succeededRuns).toBe(2);
+    expect(parsed.failedRuns).toBe(0);
+    expect(parsed.runs[0]).toMatchObject({
+      pid: 71156,
+      launchPid: 72962,
+      detectToInstallMs: 346541,
+      installMs: 2514,
+      waitForLaunchShipItMs: 1753,
+      launchMs: 85,
+      relaunchMs: 1838,
+      totalMs: 4354,
+      succeeded: true,
+    });
+    expect(parsed.runs[1]).toMatchObject({
+      pid: 74024,
+      launchPid: 74118,
+      detectToInstallMs: 5687,
+      installMs: 2338,
+      waitForLaunchShipItMs: 2012,
+      launchMs: 88,
+      relaunchMs: 2100,
+      totalMs: 4440,
+      succeeded: true,
+    });
+  });
+
+  it("splits old_exit_to_process_created with swapMs + shipitRelaunchMs while conserving total time", () => {
+    const w = buildDesktopStartupWaterfall({
+      clickToRelaunchMs: 5600,
+      quitToRelaunchMs: 5300,
+      preMainJsMs: 300,
+      swapMs: 2400,
+      shipitRelaunchMs: 400,
+      marks: {
+        "app-ready": 400,
+        "window-visible": 700,
+        "did-finish-load": 900,
+      },
+      rendererContentDeltaMs: 1100,
+    });
+
+    expect(w.zeroAnchor).toBe("click");
+    expect(w.terminalMilestone).toBe("content");
+    expect(w.stages.map((s) => [s.id, s.durationMs, s.attributed])).toEqual([
+      ["click_to_old_exit", 300, true],
+      ["old_exit_to_swap", 2400, true],
+      ["swap_to_relaunch_call", 400, true],
+      ["relaunch_to_process_created", 1800, false],
+      ["process_created_to_main_js", 300, true],
+      ["main_js_entry_to_app_ready", 400, true],
+      ["app_ready_to_window_visible", 300, true],
+      ["window_visible_to_did_finish_load", 200, true],
+      ["did_finish_load_to_content", 1100, true],
+    ]);
+    expect(w.totalMs).toBe(7200);
+    expect(w.attributedMs).toBe(5400);
+    expect(w.unattributedGapMs).toBe(1800);
+    expect(w.gapAlert).toBe(true);
+  });
 });
 
 describe("raft-perf desktop-update offline CLI", () => {
@@ -351,6 +527,73 @@ describe("raft-perf desktop-update offline CLI", () => {
       expect(report.os_launch_log.topSuspects[0]?.daemon).toBe("syspolicyd");
       expect(report.cpu_profile.activeMs).toBe(60);
       expect(report.cpu_profile.topSelf[0]?.functionName).toBe("initMain");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  it("wires --shipit-log and --renderer-content-delta into multi-run update waterfalls and summaries", () => {
+    const dir = mkdtempSync(join(tmpdir(), "raft-perf-shipit-offline-"));
+    try {
+      const logPath = join(dir, "desktop.log");
+      const shipItPath = join(dir, "ShipIt_stderr.log");
+
+      writeFileSync(
+        logPath,
+        [
+          JSON.stringify({ ts: "2026-12-02T10:00:00.000Z", level: "info", event: "main.start", version: "1.47.0-canary.1040" }),
+          JSON.stringify({ ts: "2026-12-02T10:00:01.000Z", level: "info", event: "update.relaunched", from: "1.47.0-canary.1039", to: "1.47.0-canary.1040", clickToRelaunchMs: 5600, quitToRelaunchMs: 5300 }),
+          JSON.stringify({ ts: "2026-12-02T10:00:03.000Z", level: "info", event: "startup.summary", complete: true, preMainJsMs: 300, marks: { "app-ready": 400, "window-visible": 700, "did-finish-load": 900 } }),
+          JSON.stringify({ ts: "2026-12-02T10:10:00.000Z", level: "info", event: "main.start", version: "1.47.0-canary.1040" }),
+          JSON.stringify({ ts: "2026-12-02T10:10:01.000Z", level: "info", event: "update.relaunched", from: "1.47.0-canary.1039", to: "1.47.0-canary.1040", clickToRelaunchMs: 6000, quitToRelaunchMs: 5600 }),
+          JSON.stringify({ ts: "2026-12-02T10:10:03.000Z", level: "info", event: "startup.summary", complete: true, preMainJsMs: 320, marks: { "app-ready": 420, "window-visible": 720, "did-finish-load": 940 } }),
+        ].join("\n"),
+      );
+
+      writeFileSync(
+        shipItPath,
+        [
+          "2026-12-02 18:00:00.000 ShipIt[101:1] Beginning installation",
+          "2026-12-02 18:00:02.400 ShipIt[101:1] Installation completed successfully",
+          "2026-12-02 18:00:02.800 ShipIt[101:1] Application launched at file:///Applications/Raft%20Desktop%20Canary.app/",
+          "2026-12-02 18:10:00.000 ShipIt[202:1] Beginning installation",
+          "2026-12-02 18:10:02.600 ShipIt[202:1] Installation completed successfully",
+          "2026-12-02 18:10:03.100 ShipIt[202:1] Application launched at file:///Applications/Raft%20Desktop%20Canary.app/",
+        ].join("\n"),
+      );
+
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          BIN,
+          "desktop-update",
+          "--log",
+          logPath,
+          "--shipit-log",
+          shipItPath,
+          "--renderer-content-delta",
+          "1150",
+        ],
+        { encoding: "utf8" },
+      );
+
+      const report = JSON.parse(stdout) as {
+        recent_log_update: {
+          summary: { clickToRelaunchMs: { median: number; n: number } };
+          waterfall_summary: { scope: string; runs: number; stages: Record<string, { median: number }> };
+        };
+        shipit_log: { succeededRuns: number; summary: { installMs: { median: number }; relaunchMs: { median: number } } };
+      };
+
+      expect(report.recent_log_update.summary.clickToRelaunchMs).toMatchObject({ n: 2, median: 5800 });
+      expect(report.shipit_log.succeededRuns).toBe(2);
+      expect(report.shipit_log.summary.installMs.median).toBe(2500);
+      expect(report.shipit_log.summary.relaunchMs.median).toBe(450);
+      expect(report.recent_log_update.waterfall_summary.scope).toBe("update_relaunches");
+      expect(report.recent_log_update.waterfall_summary.runs).toBe(2);
+      expect(report.recent_log_update.waterfall_summary.stages.old_exit_to_swap?.median).toBe(2500);
+      expect(report.recent_log_update.waterfall_summary.stages.swap_to_relaunch_call?.median).toBe(450);
+      expect(report.recent_log_update.waterfall_summary.stages.did_finish_load_to_content?.median).toBe(1150);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

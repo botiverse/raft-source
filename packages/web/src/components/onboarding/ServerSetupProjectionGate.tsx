@@ -34,6 +34,7 @@ import { NATIVE_ONBOARDING_CONTRACT_VERSION } from "../../embed/nativeOnboarding
 import { serverSetupCopyAction, trackServerSetupAction, trackServerSetupBlocked, trackServerSetupStepShown } from "../../analytics/serverSetup";
 import type { ServerSetupStep } from "../../analytics/serverSetup";
 import { useStartOverConfirm } from "./useStartOverConfirm";
+import { useComputerRuntimeSetupSync } from "./useComputerRuntimeSetupSync";
 import type { CopyTarget } from "../machine/ComputerCommandGuide";
 import { useOnboardingAnnouncementGateStore } from "../../store/onboardingAnnouncementGateStore";
 import type { OnboardingAnnouncementGateState } from "../../store/onboardingAnnouncementGateStore";
@@ -228,6 +229,7 @@ export default function ServerSetupProjectionGate({
   const [hostingCindy, setHostingCindy] = useState(false);
   const [hostedCindyFailure, setHostedCindyFailure] = useState<HostedCindyTestEntryFailureCode | null>(null);
   const completionWakeSent = useRef(new Set<string>());
+  const projectionRequestSeqRef = useRef(0);
   const hostedOnboardingContext = readRaftHostOnboardingContext();
   const effectiveWakeGeneration = hostedOnboardingContext?.sourceServerId === serverId
     ? hostedOnboardingContext.generation
@@ -256,8 +258,10 @@ export default function ServerSetupProjectionGate({
   // browser. The old session-only flag was the reason reopening elsewhere forgot the click.
 
   const refreshProjection = useCallback(async (holdCreateAgent = false) => {
+    const requestSeq = ++projectionRequestSeqRef.current;
     try {
       const nextProjection = await getServerSetupProjection(serverId);
+      if (requestSeq !== projectionRequestSeqRef.current) return false;
       // A step is owed: every step's code now, so the next one is in when this one is done.
       if (projectionOwesSetupStep(nextProjection)) preloadServerSetupSteps();
       if (holdCreateAgent && nextProjection.surface === "create_agent") {
@@ -271,6 +275,7 @@ export default function ServerSetupProjectionGate({
       setError("");
       return true;
     } catch {
+      if (requestSeq !== projectionRequestSeqRef.current) return false;
       // Keep the last-good projection on a refetch failure. A transient error mid-setup (a
       // machine-change re-read that fails, a socket event during a redeploy, a tab waking
       // from sleep) must not wipe the projection and bounce the user out of the step they
@@ -283,7 +288,7 @@ export default function ServerSetupProjectionGate({
       setProjectionLoadFailed(true);
       return false;
     } finally {
-      setProjectionResolved(true);
+      if (requestSeq === projectionRequestSeqRef.current) setProjectionResolved(true);
     }
   }, [serverId]);
 
@@ -385,33 +390,17 @@ export default function ServerSetupProjectionGate({
     void refreshProjection();
   }, [setupRevision, refreshProjection]);
 
-  const machineSignature = machines
-    .map((machine) => `${machine.id}:${machine.status}:${machine.runtimes.join(",")}`)
-    .sort()
-    .join("|");
-
-  // Re-read the projection whenever the machines change OR the step we are standing on
-  // changes. Watching the machines alone had a hole: the effect also runs on mount, when
-  // the projection has not arrived yet, and its guard made it return without doing
-  // anything. If the computer was already online by then, the signature never changed
-  // again — so nothing ever re-fetched, and Next stayed dead while the log cheerfully
-  // ticked "connected / runtimes detected" (which reads the machine list, not the
-  // projection). Resuming a deferred setup lands in exactly that shape.
   const gateStep = projection?.surface ?? null;
-  useEffect(() => {
-    if (gateStep !== "computer_runtime") return;
-    void refreshProjection(true);
-  }, [machineSignature, gateStep, refreshProjection]);
+  // Read the server's VERDICT, never infer it from the shape of the response (@Dozy).
+  const authoritative = pendingCreateAgentProjection ?? projection;
+  const runtimeStatusFromProjection = authoritative?.runtimeStatus ?? "unknown";
 
   // The computer this setup attempt is bringing online, resolved by the same
-  // state machine the Add Computer dialog uses. The old code here just grabbed
-  // `machines.find(isComputer) ?? machines[0]`, which ignores ownership and any
-  // notion of "new since we showed the command" — on a server that already had
-  // a stale offline row it would latch onto that row and report it as the one
-  // being connected. The shared watch also polls as a fallback, so a dropped
-  // socket event no longer strands this screen on "waiting" forever.
+  // state machine the Add Computer dialog uses. The shared watch also polls as a
+  // fallback until the computer connects; once connected, `useComputerRuntimeSetupSync`
+  // keeps polling machines + setup-projection until runtime detection settles.
   const connectionProgress = useComputerConnectionWatch({
-    active: projection?.surface === "computer_runtime",
+    active: gateStep === "computer_runtime",
   });
 
   const canRescanRuntimes = useCanRescanRuntimes(connectionProgress.machine);
@@ -422,6 +411,16 @@ export default function ServerSetupProjectionGate({
         runtimeDetection: machine.runtimeDetection ?? null, canRescanRuntimes }
       : null;
   }, [canRescanRuntimes, connectionProgress.machine]);
+
+  useComputerRuntimeSetupSync({
+    gateStep,
+    machines,
+    computerConnected: connectionProgress.state === "connected" || authoritative?.computerStatus === "online",
+    runtimeStatus: runtimeStatusFromProjection,
+    runtimeDetectionStatus: computer?.runtimeDetection?.status,
+    loadMachines,
+    refreshProjection,
+  });
 
   // Every handler is declared here, above the early returns below, so the hook order
   // is the same on every render.
@@ -449,7 +448,9 @@ export default function ServerSetupProjectionGate({
     setLoading(true);
     setError("");
     try {
-      setProjection(await transitionServerSetup(serverId, "start"));
+      const nextProjection = await transitionServerSetup(serverId, "start");
+      projectionRequestSeqRef.current += 1;
+      setProjection(nextProjection);
     } catch (nextError) {
       setError(responseErrorMessage(nextError, formatMessage));
     } finally {
@@ -470,7 +471,9 @@ export default function ServerSetupProjectionGate({
     setLoading(true);
     setError("");
     try {
-      setProjection(await resetServerSetup(serverId));
+      const nextProjection = await resetServerSetup(serverId);
+      projectionRequestSeqRef.current += 1;
+      setProjection(nextProjection);
       closeStartOverConfirm();
     } catch (nextError) {
       setError(responseErrorMessage(nextError, formatMessage));
@@ -500,6 +503,7 @@ export default function ServerSetupProjectionGate({
   const handleComputerRuntimeNext = useCallback(() => {
     trackServerSetupAction(serverId, "computer_runtime", "next");
     if (pendingCreateAgentProjection) {
+      projectionRequestSeqRef.current += 1;
       setProjection(pendingCreateAgentProjection);
       setPendingCreateAgentProjection(null);
       return;
@@ -748,16 +752,7 @@ export default function ServerSetupProjectionGate({
     ) : <SetupStepDialog label={setupLabel} confirm={startOverConfirm}>{createAgentStep}</SetupStepDialog>;
   }
 
-  // Read the server's VERDICT, never infer it from the shape of the response.
-  //
-  // The first pass treated `pendingCreateAgentProjection !== null` as "ready", which is
-  // inferring a verdict from a surface — the same disease one layer up (@Dozy). A
-  // prefetched projection is still the server speaking, so we read ITS `runtimeStatus`;
-  // we do not conclude "ready" merely because a next-step projection exists.
-  const authoritative = pendingCreateAgentProjection ?? projection;
-  const runtimeStatusFromProjection = authoritative.runtimeStatus ?? "unknown";
-
-  if (projection.surface !== "computer_runtime") return null;
+  if (projection.surface !== "computer_runtime" || !authoritative) return null;
 
   const computerRuntimeStep = (
       <ServerSetupComputerRuntimeStep

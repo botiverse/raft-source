@@ -177,7 +177,7 @@ test("the page takes its dark scrollbars and controls from its own colours, not 
 
 test("the page's scripts compile (they are text to tsc)", () => {
   const scripts = scriptsOf(renderMarkdownToHtml(DOCUMENT, "Doc"));
-  assert.equal(scripts.length, 3);
+  assert.equal(scripts.length, 4);
   // Compiled, never run.
   for (const script of scripts) assert.doesNotThrow(() => new Script(script));
 });
@@ -194,6 +194,31 @@ test("markdown page supports parent margin-wheel forwarding and active Outline s
   assert.ok(surface.includes("window.scrollBy(0, dy)"), "scrolls page by forwarded deltaY");
   assert.ok(surface.includes('entry.link.setAttribute("aria-current", "location")'), "marks active outline heading");
   assert.doesNotThrow(() => new Script(surface));
+});
+
+test("markdown tables override overflow-wrap: anywhere so wide tables keep words and inline code intact", () => {
+  const css = styleOf(renderMarkdownToHtml(DOCUMENT, "Doc"));
+  assert.ok(css.includes(".doc {") && css.includes("overflow-wrap: anywhere;"), "body outside tables keeps overflow-wrap: anywhere");
+  assert.ok(
+    /\.doc table \{[^}]*overflow-x: auto;[^}]*overscroll-behavior-x: contain;/.test(css),
+    "table horizontal scroller contains sideways overscroll",
+  );
+  assert.ok(
+    /\.doc th, \.doc td \{[^}]*vertical-align: top;[^}]*overflow-wrap: break-word;/.test(css),
+    "table cells top-align and use overflow-wrap: break-word so auto table layout does not collapse min-content to 1 char",
+  );
+  assert.ok(
+    css.includes(".doc td { max-width: min(32rem, 70vw); }"),
+    "td caps long unbroken URLs and tokens inside a responsive max-width",
+  );
+  assert.ok(
+    css.includes(".doc table :not(pre) > code { overflow-wrap: break-word; }"),
+    "inline code inside tables overrides overflow-wrap: anywhere so prices/IDs do not crush column width",
+  );
+  assert.ok(
+    /@media \(max-width: 639px\) \{[\s\S]*\.doc table \{ font-size: 13px; line-height: 1\.45; \}[\s\S]*\.doc th \{ font-size: 12px; \}[\s\S]*\.doc th, \.doc td \{ padding: \.35rem \.6rem \.35rem 0; \}[\s\S]*\.doc td \{ max-width: min\(24rem, 62vw\); \}/.test(css),
+    "narrow viewports tighten table typography, cell padding, and max-width for mobile readability",
+  );
 });
 
 test("the theme's names are Raft's own, added to Porthole's, and colours", () => {

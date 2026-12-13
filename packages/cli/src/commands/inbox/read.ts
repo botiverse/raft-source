@@ -9,7 +9,9 @@
 import type { Command } from "commander";
 import {
   AGENT_INBOX_READ_MAX_ENTRIES,
+  computerLocalInboxAppOfTarget,
   formatHint,
+  raftOneLineValue,
   inboxReadEntriesWithTarget,
   inboxReadExpiredRefusal,
   RAFT_HINTS,
@@ -99,13 +101,27 @@ function mapReadFailure(res: ApiResponse<unknown>, target: string): CliError {
     });
   }
   switch (res.errorCode) {
-    case "NOT_FOUND":
-      return new CliError({ code: "NOT_FOUND", message: `No inbox item ${target} that you can read.`, suggestedNextAction: LIST_ITEMS });
+    case "NOT_FOUND": {
+      // A Computer-local app's item (system.proc, system.cleaner) is never the
+      // Server's: the Computer answers one it holds, so this one is gone
+      // (dismissed, or withdrawn by its app), its target is mistyped, or the
+      // daemon predates local reads (#17838) and the Server answered instead.
+      // The old-daemon case is told apart in the step, by what the agent can
+      // see (the item still listed), with the command that works there.
+      if (computerLocalInboxAppOfTarget(target)) {
+        return new CliError({
+          code: "NOT_FOUND",
+          message: `${raftOneLineValue(target)} is not a notice this Computer holds now: it was dismissed or withdrawn, or the target is mistyped.`,
+          suggestedNextAction: `${formatHint(RAFT_HINTS.inboxList())} lists the notices it holds, each with its do: line. If this one is still listed there, this Computer's daemon is too old to show it: run the command on its do: line instead.`,
+        });
+      }
+      return new CliError({ code: "NOT_FOUND", message: `No inbox item ${raftOneLineValue(target)} that you can read.`, suggestedNextAction: LIST_ITEMS });
+    }
     case "EXPIRED": {
       // A reaction notices item whose reactions were all removed before it was read (shared with the SDK's inbox.read).
       const withdrawn = inboxReadExpiredRefusal(target);
       if (withdrawn) return new CliError({ code: "EXPIRED", message: withdrawn.message, suggestedNextAction: withdrawn.nextAction });
-      return new CliError({ code: "EXPIRED", message: `What was unread on ${target} expired before it was read.`, suggestedNextAction: LIST_ITEMS });
+      return new CliError({ code: "EXPIRED", message: `What was unread on ${raftOneLineValue(target)} expired before it was read.`, suggestedNextAction: LIST_ITEMS });
     }
     case "AMBIGUOUS_ID":
     case "INVALID_TARGET":
@@ -136,6 +152,7 @@ export const inboxReadCommand = defineCommand(
     helpAfter:
       "\nEach run prints at most one page (20 entries, about 8 KB). When more is left, the first line says how many; run the same command again for the rest.\n" +
       "A reminder is shown but stays until you ack it (raft reminder ack).\n" +
+      "A notice from this Computer (app:system.proc/<item>, app:system.cleaner/<item>) is shown with its do: line and stays listed until you dismiss it (raft inbox dismiss).\n" +
       "To re-read something already read, use raft message read --target <target>.\n" +
       "\nWhat this prints counts as seen by you, so a later send is not held for it.\n" +
       "Never discard or filter the output (>/dev/null, | head, | grep): what you cut out still counts as seen.\n",

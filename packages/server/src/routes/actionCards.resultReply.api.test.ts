@@ -15,13 +15,13 @@ import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { withTraceRoot } from "../tracing/semanticTrace";
 import { createMessage } from "../services/messageService";
 import { getDb } from "../db/index";
-import { actionCards, channels, inboxNotificationFacts, jointChannels, jointChannelServers, messages, serverMembers, users } from "../db/schema";
+import { actionCards, channels, inboxNotificationFacts, jointChannels, jointChannelServers, messages, serverMembers, servers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { AgentOrchestrator } from "../services/agentOrchestrator";
-import { ActionCardError, prepareActionCard } from "../services/actionCardsService";
+import { ActionCardError, postActionCardResultReply, prepareActionCard } from "../services/actionCardsService";
 import { __setExternalAgentInboxChainSelectorForTests } from "../services/messageService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { createTasks } from "../services/taskService";
@@ -183,6 +183,15 @@ test("a managed preparer gets an unread @mention reply in the card thread when i
   assert.ok(failReply, "failure reply persisted in the failing card's thread");
   assert.match(failReply.content, /failed when/);
   assert.match(failReply.content, /\. The card is still open: @[\w-]+ can try again\.$/);
+  // Message format slice 2 (P29): why it failed is one stored span, `reason`, between Raft's own words; nothing else is quoted.
+  assert.equal(failReply.systemParts?.length, 1, JSON.stringify(failReply.systemParts));
+  const [reasonSpan] = failReply.systemParts!;
+  assert.equal(reasonSpan!.key, "reason");
+  assert.match(failReply.content.slice(0, reasonSpan!.start), /failed when @[\w-]+ tried to execute it(?: on .+)?: $/);
+  assert.match(failReply.content.slice(reasonSpan!.end), /^\. The card is still open: @[\w-]+ can try again\.$/);
+  assert.ok(reasonSpan!.end > reasonSpan!.start && !/^\s|\s$/.test(failReply.content.slice(reasonSpan!.start, reasonSpan!.end)), failReply.content);
+  // The executed reply above has Raft's words only: no span.
+  assert.equal(reply.systemParts, null);
 });
 
 test("an external preparer of a Joint card receives the result reply through /events from the canonical thread", async ({ app }) => {
@@ -416,4 +425,53 @@ test("an action card into a Joint thread face whose canonical root lost its thre
   await db.update(messages).set({ threadId: canonicalThreadId }).where(eq(messages.id, root.id));
   const repaired = await prepareIn(face.id, "card-face-repaired");
   assert.deepEqual(await storedIn([face.id, canonicalThreadId]), [{ id: repaired.messageId }]);
+});
+
+// The reply addresses whoever asked by handle (`@name`), where the conversation's agents read it: only a live account
+// is addressed (platform/actors.ts isLiveAgentRow, isLiveUserRow). An agent whose server was closed keeps its row
+// (`deleted_at` NULL), a retired person keeps theirs: neither is written as a handle.
+test("no result reply addresses a requester that is not a live account: an agent of a closed server, a retired person", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("card-reply-live-owner");
+  const server = await createServer("Card Reply Live", `card-reply-live-${randomUUID().slice(0, 8)}`, owner.id);
+  const channel = await channelService.createChannel(server.id, "card-reply-live-room");
+  await channelService.addHuman(channel.id, owner.id);
+  const agent = await createAgent(server.id, "card-reply-live-agent", { runtime: "claude" });
+  await channelService.addAgent(channel.id, agent.id);
+  const asker = await seedUser("card-reply-live-asker");
+  await db.insert(serverMembers).values({ serverId: server.id, userId: asker.id, role: "member" });
+  await channelService.addHuman(channel.id, asker.id);
+  installRecordingOrchestrator(app.app);
+  installFakeIo(app.app);
+
+  const prepare = () => prepareActionCard({ serverId: server.id, requesterAgentId: agent.id, targetChannelId: channel.id, action: { type: "channel:create", name: `live-${randomUUID().slice(0, 8)}`, visibility: "public" } });
+  const reply = (messageId: string, outcome: Parameters<typeof postActionCardResultReply>[0]["outcome"]) => postActionCardResultReply({
+    io: app.app.get("io"), orchestrator: app.app.get("agentOrchestrator"), messageId, confirmerUserId: owner.id, outcome,
+  });
+  const repliesIn = async (messageId: string) => {
+    const [thread] = await db.select().from(channels).where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, messageId)));
+    return thread ? db.select().from(messages).where(and(eq(messages.channelId, thread.id), eq(messages.systemSubtype, "action_card.result_reply"))) : [];
+  };
+  const failed = (action: unknown) => ({ kind: "failed" as const, action: action as never, reason: "the name is taken" });
+
+  // The agent that asked: its server closed since, then reopened.
+  const byAgent = await prepare();
+  const [stored] = await db.select({ actionMetadata: messages.actionMetadata }).from(messages).where(eq(messages.id, byAgent.messageId));
+  const action = (stored!.actionMetadata as { action: unknown }).action;
+  await db.update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, server.id));
+  await reply(byAgent.messageId, failed(action));
+  assert.deepEqual(await repliesIn(byAgent.messageId), [], "nothing is written to an agent of a closed server");
+  await db.update(servers).set({ deletedAt: null }).where(eq(servers.id, server.id));
+  await reply(byAgent.messageId, failed(action));
+  assert.equal((await repliesIn(byAgent.messageId)).filter((row) => row.content.startsWith(`@${agent.name} `)).length, 1, "reopened: the agent is a live account again");
+
+  // The person who asked: retired since, then not.
+  const byPerson = await prepare();
+  await db.update(actionCards).set({ requesterAgentId: null, requesterUserId: asker.id }).where(eq(actionCards.messageId, byPerson.messageId));
+  await db.update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, asker.id));
+  await reply(byPerson.messageId, { kind: "expired" });
+  assert.deepEqual(await repliesIn(byPerson.messageId), [], "nothing is written to a retired person");
+  await db.update(users).set({ retiredAt: null, retiredReason: null }).where(eq(users.id, asker.id));
+  await reply(byPerson.messageId, { kind: "expired" });
+  assert.equal((await repliesIn(byPerson.messageId)).filter((row) => row.content.includes(`@${asker.name}`)).length, 1);
 });

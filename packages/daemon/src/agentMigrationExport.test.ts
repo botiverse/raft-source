@@ -8,6 +8,7 @@ import {
   AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS,
   AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS,
   agentMigrationIgnorePatternMatches,
+  compareAgentMigrationWalkNames,
   listAgentMigrationWorkspace,
   parseAgentMigrationIgnoreLine,
   readAgentMigrationAgentIgnoreLinesNotApplied,
@@ -17,6 +18,7 @@ import {
   normalizeAgentMigrationSymlinkTarget,
   summarizeAgentMigrationTransfer,
 } from "./agentMigrationExport";
+import { compareAgentMigrationWalkOrder } from "./agentMigrationPhase0Measure";
 
 function tempRoot(): string {
   return path.join(os.tmpdir(), `agent-migration-export-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -561,7 +563,7 @@ test("an exact line outranks a wildcard from the same or a later file; an earlie
   }
 });
 
-test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/, an ignore file, or .raft/activity and its parents", async () => {
+test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/, an ignore file, .raft/activity, the Workers' moved hand-back, or their parents", async () => {
   const root = tempRoot();
   const workspace = path.join(root, "agent-forced-keeps");
   const lines = [
@@ -571,6 +573,9 @@ test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/,
     ".raftbackupignore.user",
     ".raft",
     ".raft/activity",
+    ".raft/worker-hand-back.json",
+    ".raft/*.json",
+    "**/worker-hand-back.json",
     "notes",
     "./notes/",
     "notes/domain.md",
@@ -586,6 +591,7 @@ test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/,
       "MEMORY.md": "memory\n",
       "notes/domain.md": "notes\n",
       ".raft/activity/1-1-s.jsonl": "{}\n",
+      ".raft/worker-hand-back.json": "{}\n",
       // Only the root .raft and notes are protected; nested ones are the agent's call.
       "sub/.raft/x": "x",
       "sub/notes/z": "z",
@@ -597,6 +603,7 @@ test("no ignore line, exact or wildcard, in any file excludes MEMORY.md, notes/,
     const listing = await listWorkspace(workspace);
     assert.deepEqual([...listing.listed].sort(), [
       ".raft/activity/1-1-s.jsonl",
+      ".raft/worker-hand-back.json",
       ".raftbackupignore",
       ".raftbackupignore.user",
       ".raftmigrateignore",
@@ -690,7 +697,7 @@ test("excludedIgnoredBySource is reported only when asked, and never without ign
   assert.equal("excludedIgnoredBySource" in none, false);
 });
 
-test("a **/<name> line in .raftmigrateignore is skipped like any pattern: older Computers read only that file, exact paths only", async () => {
+test("a **/<name> line in .raftmigrateignore applies as in .raftbackupignore (Computers before this one skip it)", async () => {
   const root = tempRoot();
   const workspace = path.join(root, "agent-legacy-wildcard");
   try {
@@ -702,14 +709,12 @@ test("a **/<name> line in .raftmigrateignore is skipped like any pattern: older 
       ".raftmigrateignore": "**/.git\n**/scratch\n",
     });
     const listing = await listWorkspace(workspace);
-    assert.deepEqual([...listing.listed].sort(), [
-      ".raftmigrateignore",
-      "other/.git/config",
-      "repo/.git/HEAD",
-      "repo/src/a.ts",
-      "scratch/s",
+    assert.deepEqual([...listing.listed].sort(), [".raftmigrateignore", "repo/src/a.ts"]);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "other/.git", source: "legacyFile", wildcard: true },
+      { path: "repo/.git", source: "legacyFile", wildcard: true },
+      { path: "scratch", source: "legacyFile", wildcard: true },
     ]);
-    assert.deepEqual(listing.excludedIgnored, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -878,7 +883,26 @@ test("#27: no pattern line ever excludes MEMORY.md, notes/, the ignore files or 
   }
 });
 
-test("#27: unsupported lines are reported, never applied; .raftmigrateignore stays exact-only", async () => {
+test("the CLI upload index (.raft/attachments-sent.jsonl) moves whatever the ignore files say", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-upload-index");
+  try {
+    writeTree(workspace, {
+      ".raft/attachments-sent.jsonl": "{}\n",
+      ".raft/other.jsonl": "not protected",
+      "shots/a.png": "png",
+      ".raftbackupignore": [".raft", ".raft/attachments-sent.jsonl", "**/*.jsonl", "shots"].join("\n"),
+    });
+    const listing = await listWorkspace(workspace);
+    assert.equal(listing.listed.includes(".raft/attachments-sent.jsonl"), true);
+    const excluded = listing.excludedIgnored.map((entry) => entry.path).sort();
+    assert.deepEqual(excluded, [".raft/other.jsonl", "shots"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#27: unsupported lines are reported, never applied, in .raftmigrateignore as in .raftbackupignore", async () => {
   const root = tempRoot();
   const workspace = path.join(root, "agent-unsupported");
   try {
@@ -886,8 +910,8 @@ test("#27: unsupported lines are reported, never applied; .raftmigrateignore sta
       "data/a/x": "x",
       "build-1/x": "x",
       "logs/a.log": "x",
-      ".raftbackupignore": ["data/[ab]", "!keep", "a/**/b", "dir\\*.txt", "../out/*", "/abs/*", "# comment", "", "build-*/", "build-*/"].join("\n"),
-      ".raftmigrateignore": ["**/logs", "*.log", "logs/*", "data"].join("\n"),
+      ".raftbackupignore": ["data/[ab", "!keep", "a/**/b", "dir\\*.txt", "../out/*", "/abs/*", "# comment", "", "build-*/", "build-*/"].join("\n"),
+      ".raftmigrateignore": ["logs/**/a.log", "logs/[z-a]*", "!logs", "data"].join("\n"),
     });
     const listing = await listWorkspace(workspace);
     assert.deepEqual(ignoredBySource(listing), [
@@ -895,15 +919,15 @@ test("#27: unsupported lines are reported, never applied; .raftmigrateignore sta
       { path: "data", source: "legacyFile", wildcard: false },
     ]);
     assert.deepEqual(listing.ignoreLinesNotApplied, [
-      { source: "agentFile", line: "data/[ab]", reason: "pattern" },
+      { source: "agentFile", line: "data/[ab", reason: "pattern" },
       { source: "agentFile", line: "!keep", reason: "pattern" },
       { source: "agentFile", line: "a/**/b", reason: "pattern" },
       { source: "agentFile", line: "dir\\*.txt", reason: "pattern" },
       { source: "agentFile", line: "../out/*", reason: "unsafe" },
       { source: "agentFile", line: "/abs/*", reason: "unsafe" },
-      { source: "legacyFile", line: "**/logs", reason: "pattern" },
-      { source: "legacyFile", line: "*.log", reason: "pattern" },
-      { source: "legacyFile", line: "logs/*", reason: "pattern" },
+      { source: "legacyFile", line: "logs/**/a.log", reason: "pattern" },
+      { source: "legacyFile", line: "logs/[z-a]*", reason: "pattern" },
+      { source: "legacyFile", line: "!logs", reason: "pattern" },
     ]);
     // The Cleaner names only the agent's own files' lines.
     writeFileSync(path.join(workspace, ".raftbackupignore.user"), "*\n");
@@ -967,8 +991,8 @@ test("#27: an earlier file's pattern wins over a later file's exact path, as for
 
 test("#27: the line parser: shapes, canonical text, and what stays unsupported", () => {
   const ws = "/w";
-  const text = (line: string, wildcards = true) => {
-    const parsed = parseAgentMigrationIgnoreLine(line, ws, wildcards);
+  const text = (line: string) => {
+    const parsed = parseAgentMigrationIgnoreLine(line, ws);
     return parsed.kind === "pattern" ? `pattern:${parsed.pattern.text}`
       : parsed.kind === "path" ? `path:${parsed.path}`
         : parsed.kind === "directoryName" ? `name:${parsed.name}`
@@ -986,9 +1010,6 @@ test("#27: the line parser: shapes, canonical text, and what stays unsupported",
   assert.equal(text("**/drizzle"), "name:drizzle");
   assert.equal(text("**/drizzle/**"), "name:drizzle", "everything under every drizzle directory: the directories");
   assert.equal(text("**/node_modules"), "skipped");
-  assert.equal(text("**/drizzle", false), "unsupported:pattern");
-  assert.equal(text("work/x/*", false), "unsupported:pattern");
-  assert.equal(text("logs", false), "path:logs");
   for (const broad of ["*", "**", "**/*", "*/*", "?", "*/", "**/**"]) {
     assert.match(text(broad), /^unsupported:(too_broad|pattern)$/, broad);
   }
@@ -1049,7 +1070,7 @@ test("#27: a pathological glob matches in linear time, not by backtracking", asy
 test("#27: segment globs: `*` and `?` within one name, one character for a surrogate pair", () => {
   const ws = "/w";
   const matches = (line: string, relativePath: string, isDirectory = false) => {
-    const parsed = parseAgentMigrationIgnoreLine(line, ws, true);
+    const parsed = parseAgentMigrationIgnoreLine(line, ws);
     assert.equal(parsed.kind, "pattern", line);
     return agentMigrationIgnorePatternMatches(parsed.kind === "pattern" ? parsed.pattern : null!, relativePath, isDirectory);
   };
@@ -1075,6 +1096,176 @@ test("#27: segment globs: `*` and `?` within one name, one character for a surro
   assert.equal(matches("wt-*/", "wt-a", true), true);
 });
 
+test("Kirby's lines: a [...] class in .raftbackupignore and patterns in .raftmigrateignore exclude what they match", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-kirby");
+  try {
+    writeTree(workspace, {
+      "work/anatomy-proto/shots1/a.png": "a".repeat(10),
+      "work/anatomy-proto/shots42-final/b.png": "b".repeat(20),
+      "work/anatomy-proto/shots/c.png": "shots without a digit: moves",
+      "work/anatomy-proto/shotsx/d.png": "moves",
+      "work/anatomy-proto/src/e.ts": "moves",
+      "hero-shots/f.png": "f".repeat(30),
+      "hero-shots-raw/g.png": "g".repeat(40),
+      "camera-raw/h.dng": "h".repeat(50),
+      "keep/i.txt": "moves",
+      ".raftbackupignore": "work/anatomy-proto/shots[0-9]*\n",
+      ".raftmigrateignore": "*-shots\n*-shots-raw\n*-raw\n",
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual(ignoredBySource(listing), [
+      { path: "camera-raw", source: "legacyFile", wildcard: true },
+      { path: "hero-shots", source: "legacyFile", wildcard: true },
+      { path: "hero-shots-raw", source: "legacyFile", wildcard: true },
+      { path: "work/anatomy-proto/shots1", source: "agentFile", wildcard: true },
+      { path: "work/anatomy-proto/shots42-final", source: "agentFile", wildcard: true },
+    ]);
+    assert.deepEqual([...listing.listed].sort(), [
+      ".raftbackupignore",
+      ".raftmigrateignore",
+      "keep/i.txt",
+      "work/anatomy-proto/shots/c.png",
+      "work/anatomy-proto/shotsx/d.png",
+      "work/anatomy-proto/src/e.ts",
+    ]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, []);
+    assert.deepEqual(await readAgentMigrationAgentIgnoreLinesNotApplied(workspace), []);
+    // The Cleaner reads the same rules.
+    const walkSkip = await readAgentMigrationWalkSkip(workspace);
+    assert.equal(walkSkip("work/anatomy-proto/shots7", true), true);
+    assert.equal(walkSkip("work/anatomy-proto/shots", true), false);
+    const topLevelSkip = await readAgentMigrationTopLevelSkip(workspace);
+    assert.equal(topLevelSkip("b-roll-raw"), true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("[...] classes: members, ranges, negation, a ] first, one character of one name", () => {
+  const ws = "/w";
+  const matches = (line: string, relativePath: string, isDirectory = false) => {
+    const parsed = parseAgentMigrationIgnoreLine(line, ws);
+    assert.equal(parsed.kind, "pattern", line);
+    return agentMigrationIgnorePatternMatches(parsed.kind === "pattern" ? parsed.pattern : null!, relativePath, isDirectory);
+  };
+  assert.equal(matches("log[abc].txt", "loga.txt"), true);
+  assert.equal(matches("log[abc].txt", "logd.txt"), false);
+  assert.equal(matches("log[abc].txt", "logab.txt"), false, "one character");
+  assert.equal(matches("log[abc].txt", "log.txt"), false, "exactly one character");
+  assert.equal(matches("run-[0-9a-f]", "run-7"), true);
+  assert.equal(matches("run-[0-9a-f]", "run-c"), true);
+  assert.equal(matches("run-[0-9a-f]", "run-g"), false);
+  assert.equal(matches("run-[0-9a-f]", "run-A"), false, "case-sensitive");
+  assert.equal(matches("run-[!0-9]", "run-x"), true);
+  assert.equal(matches("run-[!0-9]", "run-5"), false);
+  assert.equal(matches("run-[^0-9]", "run-x"), true);
+  assert.equal(matches("run-[^0-9]", "run-5"), false);
+  assert.equal(matches("x[]a]", "x]"), true, "a ] first is a member");
+  assert.equal(matches("x[]a]", "xa"), true);
+  assert.equal(matches("x[!]a]", "x]"), false);
+  assert.equal(matches("x[!]a]", "xb"), true);
+  assert.equal(matches("x[-a]", "x-"), true, "a - first is a member");
+  assert.equal(matches("x[a-]", "x-"), true, "a - last is a member");
+  assert.equal(matches("x[a-]", "xb"), false);
+  assert.equal(matches("x[*?]", "x*"), true, "* and ? in a class are members");
+  assert.equal(matches("x[*?]", "xy"), false);
+  assert.equal(matches("x[😀]", "x😀"), true, "a surrogate pair is one character");
+  assert.equal(matches("x[!a]", "x😀"), true);
+  assert.equal(matches("x[!a]y", "x😀y"), true);
+  assert.equal(matches("build-*[0-9]", "build-12"), true);
+  assert.equal(matches("build-*[0-9]", "build-1x"), false);
+  // A class matches one character of one name: never `/`, never across segments.
+  assert.equal(matches("a[!x]b", "a/b"), false);
+  assert.equal(matches("work/[!x]*", "work/a/b"), false);
+  assert.equal(matches("**/shots[0-9]*/", "p/q/shots3", true), true);
+  assert.equal(matches("**/shots[0-9]*/", "p/q/shots3", false), false);
+});
+
+test("[...] classes: what stays unsupported, too broad, or always moved", () => {
+  const ws = "/w";
+  const text = (line: string) => {
+    const parsed = parseAgentMigrationIgnoreLine(line, ws);
+    return parsed.kind === "pattern" ? `pattern:${parsed.pattern.text}`
+      : parsed.kind === "path" ? `path:${parsed.path}`
+        : parsed.kind === "unsupported" ? `unsupported:${parsed.reason}` : parsed.kind;
+  };
+  assert.equal(text("work/anatomy-proto/shots[0-9]*"), "pattern:work/anatomy-proto/shots[0-9]*");
+  assert.equal(text("./data/[ab]/"), "pattern:data/[ab]/");
+  assert.equal(text("**/run-[!0-9]"), "pattern:**/run-[!0-9]");
+  // Unterminated, nested, reversed, or `]` / `!` outside a class: not applied.
+  for (const line of ["data/[ab", "data/[", "x[]", "x[!]", "x[a/b]", "x[[:digit:]]", "x[[]", "x[z-a]", "x]", "a]b*", "x!*", "!x*", "[a-z]\\*"]) {
+    assert.equal(text(line), "unsupported:pattern", line);
+  }
+  // A class counts as a wildcard: alone with `*`, `?` and dots it matches nearly every name.
+  for (const broad of ["[a-z]*", "[a-z]", "**/[!.]*", "*.[ch]", "[0-9]*/*", "*/[a-z]*"]) {
+    assert.equal(text(broad), "unsupported:too_broad", broad);
+  }
+  assert.equal(text("work/[0-9]*"), "pattern:work/[0-9]*", "a literal segment narrows it");
+  assert.equal(text("x[0-9]*"), "pattern:x[0-9]*", "a literal in the segment narrows it");
+  // The per-segment caps count a class's characters too.
+  assert.equal(text(`x[${"a".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_CHARS)}]`), "unsupported:pattern");
+  // Matching only an always-moved name or a parent of one: reported as always moved.
+  for (const line of ["MEMORY.[m]d", "[M]EMORY.md", "MEMORY.m[a-z]", "[!x]EMORY.md", ".raftbackupignor[e]", ".raft/activit[y]", "[n]otes/*", "note[s]/x", ".raf[t]"]) {
+    assert.equal(text(line), "forcedKeep", line);
+  }
+  assert.equal(text("MEMORY.[m]*"), "pattern:MEMORY.[m]*", "with `*` it also matches other names; MEMORY.md is guarded at match time");
+  assert.equal(text("notes[0-9]"), "pattern:notes[0-9]", "matches no protected name");
+});
+
+test("[...] classes never exclude MEMORY.md, notes/ or .raft/activity at match time", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-class-protected");
+  try {
+    writeTree(workspace, {
+      "MEMORY.md": "memory\n",
+      "MEMORY.mdx": "not protected",
+      "notes/a.md": "note",
+      ".raft/activity/log.jsonl": "activity",
+      ".raft/cache/c.bin": "cache",
+      ".raftbackupignore": ["MEMORY.[m]*", "[n]o*", ".raft/[a-z]*", "**/[a]ctivity"].join("\n"),
+      ".raftmigrateignore": ["MEMORY.[m]d", "[n]otes/*"].join("\n"),
+    });
+    const listing = await listWorkspace(workspace);
+    assert.deepEqual(listing.excludedIgnored.map((entry) => entry.path).sort(), [".raft/cache", "MEMORY.mdx"]);
+    for (const moved of ["MEMORY.md", "notes/a.md", ".raft/activity/log.jsonl", ".raftbackupignore", ".raftmigrateignore"]) {
+      assert.equal(listing.listed.includes(moved), true, moved);
+    }
+    assert.deepEqual(listing.ignoreLinesNotApplied, [
+      { source: "legacyFile", line: "MEMORY.[m]d", reason: "always_moved" },
+      { source: "legacyFile", line: "[n]otes/*", reason: "always_moved" },
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a pathological class glob matches in linear time", async () => {
+  const root = tempRoot();
+  const workspace = path.join(root, "agent-class-pathological");
+  try {
+    const star = "*[a]".repeat(AGENT_MIGRATION_IGNORE_MAX_SEGMENT_STARS);
+    const wide = `[${"bcdefghijklmnopqrstuvwxyz".repeat(8)}]`;
+    const lines = [`**/${star}b`, `**/${star}${wide}c`];
+    const names = Array.from({ length: 200 }, (_, i) => `${"a".repeat(60 + (i % 40))}${i}`);
+    writeTree(workspace, {
+      ...Object.fromEntries(names.map((name) => [`d/${name}`, "x"])),
+      [`d/${"a".repeat(60)}b`]: "matches",
+      ".raftbackupignore": lines.join("\n"),
+    });
+    const started = performance.now();
+    const listing = await listWorkspace(workspace);
+    const skip = await readAgentMigrationWalkSkip(workspace);
+    for (let i = 0; i < 2_000; i += 1) skip(`d/${"a".repeat(250)}${i}`, false);
+    const elapsed = performance.now() - started;
+    assert.deepEqual(listing.excludedIgnored.map((entry) => entry.path), [`d/${"a".repeat(60)}b`]);
+    assert.deepEqual(listing.ignoreLinesNotApplied, []);
+    assert.ok(elapsed < 2_000, `took ${elapsed}ms`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("#27: the summary names the first lines not applied and counts them all, only when asked to", () => {
   const lines = Array.from({ length: 12 }, (_, i) => ({ source: "agentFile" as const, line: `bad-${i}/[x]`, reason: "pattern" as const }));
   const base = {
@@ -1091,3 +1282,30 @@ test("#27: the summary names the first lines not applied and counts them all, on
   assert.equal("ignoreLinesNotApplied" in summarizeAgentMigrationTransfer({ ...base, ignoreLinesNotApplied: [] }), false);
 });
 
+
+// Archer, #17755 2. RED proof (on Linux, where both names can exist): with the
+// walk sorting by bare localeCompare, the listed pair follows readdir's order.
+test("walk order: names localeCompare calls equal (NFC and NFD) are ordered by code unit, never by readdir", async () => {
+  const nfc = "caf\u00e9.md";
+  const nfd = "cafe\u0301.md";
+  assert.equal(nfc.localeCompare(nfd), 0, "the pair collates equal");
+  const expected = nfc < nfd ? [nfc, nfd] : [nfd, nfc];
+  assert.deepEqual([nfc, nfd].sort(compareAgentMigrationWalkNames), expected);
+  assert.deepEqual([nfd, nfc].sort(compareAgentMigrationWalkNames), expected);
+  assert.equal(Math.sign(compareAgentMigrationWalkNames(nfc, nfd)), -Math.sign(compareAgentMigrationWalkNames(nfd, nfc)));
+  // The walk and pass 2's merge order agree on whole paths too.
+  assert.equal(Math.sign(compareAgentMigrationWalkOrder(`d/${nfc}`, `d/${nfd}`)), Math.sign(compareAgentMigrationWalkNames(nfc, nfd)));
+
+  // On a file system that keeps both names apart (Linux ext4; not APFS), the walk lists them in that order.
+  const root = tempRoot();
+  mkdirSync(root, { recursive: true });
+  try {
+    writeFileSync(path.join(root, nfd), "nfd\n");
+    writeFileSync(path.join(root, nfc), "nfc\n");
+    const { listed } = await listWorkspace(root);
+    const pair = listed.filter((entry) => entry.normalize("NFC") === nfc);
+    if (pair.length === 2) assert.deepEqual(pair, expected);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

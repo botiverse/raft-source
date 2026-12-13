@@ -6,5 +6,5 @@
 import { handleRaftContent, type RaftContentEnv } from "./services/raftContentService";
 
 export default {
-  fetch: (request: Request, env: RaftContentEnv) => handleRaftContent(request, env),
+  fetch: (request: Request, env: RaftContentEnv, ctx?: ExecutionContext) => handleRaftContent(request, env, ctx),
 } satisfies ExportedHandler<RaftContentEnv>;

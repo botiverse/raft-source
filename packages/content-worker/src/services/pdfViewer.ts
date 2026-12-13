@@ -14,9 +14,9 @@
  *
  * pdf.js is the pinned pdfjs-dist, carried in the Worker's bundle
  * (pdfjsAssets.ts) and served on the Artifact's own origin at the unsealed,
- * version-pinned `/_raft/static/pdfjs@<version>/…` path (staticAssets.ts,
+ * version-pinned `/_raft/static/pdfjs@<version>-legacy/…` path (staticAssets.ts,
  * `public, max-age=31536000, immutable`) so browsers and WebViews cache the
- * 1.7 MB viewer across reopens: no CDN, no other origin, and the PDF bytes
+ * 1.8 MB viewer across reopens: no CDN, no other origin, and the PDF bytes
  * themselves stay behind the version's sealed path. PDF scripting (quickjs)
  * and XFA stay off. Code in a PDF could only ever run on the Artifact's own
  * origin, which runs the Artifact's code anyway.
@@ -32,8 +32,12 @@
  */
 import { PDFJS_ASSETS, PDFJS_VERSION } from "./pdfjsAssets";
 
-/** Immutable static prefix for the pinned pdfjs-dist assets on the Artifact's own origin. */
-export const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
+/**
+ * Immutable static prefix for the pinned pdfjs-dist legacy assets on the Artifact's own origin.
+ * The `-legacy` suffix keeps this prefix distinct from the prior modern `build/` assets cached
+ * with `immutable, max-age=31536000` on existing browsers and WebViews.
+ */
+export const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}-legacy/`;
 
 /** The viewer page of a PDF entry: `report.pdf` opens as `report.pdf.html`, beside it. */
 export const pdfViewerPath = (entry: string): string => `${entry}.html`;

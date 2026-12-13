@@ -1,0 +1,64 @@
+{
+  "formatVersion": 1,
+  "id": "fold_same_or_older_version_ignored",
+  "rule": "read_state_fold",
+  "title": "A read state at or below the folded version gives nothing",
+  "why": "Each accepted version folds once; a repeat or an older one is not a new fact.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "readState",
+      "readStateVersion": 2,
+      "maxReadSeq": "101"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 2,
+      "maxReadSeq": "90"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 1,
+      "maxReadSeq": "80"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "events": [
+        "read"
+      ]
+    },
+    {
+      "afterStep": 2,
+      "events": []
+    },
+    {
+      "afterStep": 3,
+      "events": []
+    }
+  ],
+  "expect": {
+    "row": {
+      "readSeq": "101",
+      "readSeqCeiling": null
+    }
+  }
+}

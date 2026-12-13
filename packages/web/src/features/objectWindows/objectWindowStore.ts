@@ -21,6 +21,7 @@ import { installInputModality } from "@botiverse/raft-ui";
 import { installLayerGuard } from "../../components/topbar/layerGuard";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { addPageCompanionDocument } from "../../utils/visiblePoll";
+import { routeMainAnimationFrames } from "./mainAnimationFrames";
 import { installObjectWindowChrome, installObjectWindowFullScreen, installObjectWindowTitleBarReporting } from "./objectWindowChrome";
 import { takeObjectWindowNavigationIntent } from "./objectWindowLinkRouting";
 import { resetObjectWindowServerLayoutForTests } from "./objectWindowServerLayout";
@@ -114,6 +115,8 @@ const teardowns = new Map<string, () => void>();
 let boundsOwner: string | null = null;
 let nextIndex = 1;
 let mainListenersInstalled = false;
+/** Stops routing this page's animation frames over its object windows (mainAnimationFrames.ts). */
+let stopFrameRouting: (() => void) | null = null;
 let adoptionTimers: ReturnType<typeof setTimeout>[] = [];
 
 /**
@@ -468,6 +471,14 @@ function installMainListeners(): void {
   window.addEventListener("pagehide", closeAllObjectWindows);
   window.addEventListener("focus", pruneClosedWindows);
   document.addEventListener("visibilitychange", onMainVisibilityChange);
+  // This page's frames come from a visible object window while the main window is hidden (macOS full screen):
+  // what the object windows wait a frame for (a menu's open) does not wait for the main window to show again.
+  stopFrameRouting = routeMainAnimationFrames(
+    () => [...useObjectWindowStore.getState().windows.values()].map((entry) => entry.win),
+    (onChange) => useObjectWindowStore.subscribe((state, previous) => {
+      if (state.windows !== previous.windows) onChange();
+    }),
+  );
 }
 
 /** Forget a window: its listeners, style sync and entry; the reusable one is reusable no more. */
@@ -601,6 +612,8 @@ export function resetObjectWindowsForTests(): void {
     window.removeEventListener("focus", pruneClosedWindows);
     document.removeEventListener("visibilitychange", onMainVisibilityChange);
   }
+  stopFrameRouting?.();
+  stopFrameRouting = null;
   mainListenersInstalled = false;
   useObjectWindowStore.setState({ windows: new Map(), reusable: null, kinds: new Map() });
 }

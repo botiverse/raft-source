@@ -95,7 +95,7 @@ test("an owner's link opens the server with the dialog naming Deck, and the chec
   const dialog = await screen.findByTestId("upgrade-dialog");
   assert.equal(screen.getByTestId("location").textContent, "/s/acme", "into the server; the link's address is gone");
   assert.ok(within(dialog).getByText("Upgrade Acme to Pro to use Deck"));
-  assert.ok(within(dialog).getByText("Deck is a Pro feature. Pro also lifts the Free limits on message history, file uploads and external channels."));
+  assert.ok(within(dialog).getByText("Deck is a Pro feature. Pro also lifts the Free limits on message history and external channels and raises the file upload limits."));
   const request = useUpgradeDialogStore.getState().request;
   assert.equal(request?.gate, "general");
   assert.equal(request?.source, "app:deck");
@@ -114,6 +114,24 @@ test("an owner's link opens the server with the dialog naming Deck, and the chec
     assert.equal(url.searchParams.get("upgradeSource"), "app:deck");
     assert.equal(url.searchParams.get("upgradeAppReturn"), DECK);
   }
+});
+
+// Task #proj-commercial:#40: a checkout that closed an earlier open one (Raft
+// Desktop leaves that page open in the browser) says the earlier page no longer works.
+test("an owner whose checkout closed an earlier open one is told that page no longer works", async () => {
+  seed("owner");
+  vi.spyOn(api, "post").mockImplementation(async (url: string) => ({
+    data: url === "/billing/checkout" ? { url: "#stripe-checkout", closedEarlierCheckout: true } : null,
+  }));
+  renderAt(deckLink);
+  const checkoutButton = await screen.findByTestId("upgrade-dialog-checkout");
+  await waitFor(() => assert.ok(!checkoutButton.hasAttribute("disabled") && checkoutButton.getAttribute("aria-disabled") !== "true", "checkout ready"));
+  await act(async () => { fireEvent.click(checkoutButton); });
+  const waiting = await screen.findByTestId("upgrade-dialog-waiting");
+  assert.equal(
+    within(waiting).getByTestId("upgrade-dialog-waiting-note").textContent,
+    "The checkout page you opened before this one no longer works, so you can't pay twice. Pay on the one that just opened.",
+  );
 });
 
 for (const role of ["admin", "member"] as const) {

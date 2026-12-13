@@ -131,3 +131,15 @@ test("mounted Create Cindy asks for a Computer before rendering dead runtime fie
   assert.equal(closeCalls, 1);
   assert.equal(useMachineStore.getState().showAddMachine, true);
 });
+
+test("on a phone the onboarding step scrolls once, in its page: the form has no scroller capped at the viewport's height (#onboarding-AAA-v3:#30)", async () => {
+  seedStores(true);
+  renderCindy();
+  const form = (await screen.findByTestId("create-cindy-screen-c")).querySelector("form");
+  assert.ok(form, "the step's form");
+  const capped = [...form.querySelectorAll("*")].filter((el) => /(^|\s)max-h-\[min\(70dvh/.test(el.getAttribute("class") ?? ""));
+  assert.equal(capped.length, 0, "a second scroller hid Create Cindy under a narrow strip on a portrait phone");
+  // In a phone browser's sheet, which clips at 90dvh and doesn't scroll itself, the form keeps its own scroll.
+  assert.ok([...form.querySelectorAll("*")].some((el) => (el.getAttribute("class") ?? "").includes("in-data-[narrow=sheet]:max-h-[min(70dvh")),
+    "the step in a sheet keeps Create Cindy in reach by scrolling the form");
+});

@@ -10,8 +10,7 @@ import type {
 
 const MOBILE_BREAKPOINT_QUERY = "(max-width: 767px)";
 
-/** The phone layout (the tab bar's breakpoint). */
-export function isMobileViewport(): boolean {
+function isMobileViewport(): boolean {
   if (typeof window === "undefined") return false;
   return window.matchMedia(MOBILE_BREAKPOINT_QUERY).matches;
 }

@@ -3,6 +3,7 @@
 // agentMigrationLog.ts.
 import {
   agentMigrationLogResponseSchema,
+  agentMigrationMovedTotals,
   type AgentMigrationLogEntry,
   type AgentMigrationLogFailureKind,
   type AgentMigrationLogOutcome,
@@ -56,6 +57,8 @@ export function toAgentMigrationLogEntry(row: AgentMigrationRow, initiatedBy: In
   const failed = outcome === "failed";
   const ended = row.completedAt ?? row.abortedAt ?? row.canceledAt ?? (failed ? (row.transportLostAt ?? row.transportTeardownAt ?? row.updatedAt) : null);
   const failureCode = failed ? (row.transportErrorCode ?? row.failureReason ?? row.abortReason ?? null) : null;
+  // A two-pass move's bundle is only pass 2: the log shows the whole workspace (agentMigrationMovedTotals).
+  const moved = row.transferSummary && typeof row.transferSummary === "object" ? agentMigrationMovedTotals(row.transferSummary) : null;
   return {
     migrationRef: row.supportRef,
     agentId: row.agentId,
@@ -69,8 +72,8 @@ export function toAgentMigrationLogEntry(row: AgentMigrationRow, initiatedBy: In
     startedAt: row.createdAt.toISOString(),
     endedAt: ended ? ended.toISOString() : null,
     cannotRespond: migrationCannotRespondReason(row),
-    bytes: finiteNumberField(row.transferSummary, "includedBytes") ?? finiteNumberField(row.sourceBuildProgress, "bytes"),
-    files: finiteNumberField(row.transferSummary, "includedFileCount") ?? finiteNumberField(row.sourceBuildProgress, "files"),
+    bytes: finiteNumberField(moved, "bytes") ?? finiteNumberField(row.sourceBuildProgress, "bytes"),
+    files: finiteNumberField(moved, "fileCount") ?? finiteNumberField(row.sourceBuildProgress, "files"),
     failureKind: failed ? classifyAgentMigrationFailure(failureCode, row.transportErrorMessage) : null,
     failureCode,
   };

@@ -27,6 +27,8 @@ export type AgentActivityUpdate = {
   deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** The live service tier. */
   serviceTier?: string;
+  /** The live applied reasoning effort. */
+  appliedReasoningEffort?: string;
   /** Its running Workers. */
   runningWorkers?: number;
 };

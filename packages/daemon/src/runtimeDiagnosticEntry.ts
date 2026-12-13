@@ -8,6 +8,7 @@ function runtimeDiagnosticTitle(event: RuntimeDiagnosticEvent): string {
   if (event.source === "pi_empty_response") return PI_RESPONSE_NOTICE_TITLE;
   if (event.source === "opencode_background_wait") return "OpenCode background jobs";
   if (event.source === "oar_service_tier_fallback") return "Fast mode unavailable";
+  if (event.source === "oar_effort_fallback") return "Reasoning effort lowered";
   switch (event.itemType) {
     case "configWarning":
       return "Codex config warning";

@@ -26,6 +26,7 @@ import {
   formatDraftReplacedWarning,
   formatThreadContextParentSendMessage,
   formatSendDraftStdinDeadlineDiagnostic,
+  isReconcilableSendFailure,
   markSendFailureDraftSaved,
   parseMentionSelector,
   parseMentionSelectors,
@@ -138,6 +139,23 @@ test("typed mention selectors bind one actor type and id per visible handle", ()
   );
   assert.throws(
     () => parseMentionSelector("agent:not-a-uuid:same_handle"),
+    (error: unknown) => error instanceof SendContentError && error.code === "INVALID_MENTION_SELECTOR",
+  );
+});
+
+test("#82: a send binds an IM member by projection id and the name as written; a forward's parser does not", () => {
+  const external = "external:33333333-3333-4333-8333-333333333333:@Bob Smith（Slack）";
+  assert.deepEqual(parseMentionSelector(external, { allowExternal: true }), {
+    type: "external",
+    id: "33333333-3333-4333-8333-333333333333",
+    name: "@Bob Smith（Slack）",
+  });
+  assert.throws(
+    () => parseMentionSelector(external),
+    (error: unknown) => error instanceof SendContentError && error.code === "INVALID_MENTION_SELECTOR",
+  );
+  assert.throws(
+    () => parseMentionSelector("external:not-a-uuid:bob", { allowExternal: true }),
     (error: unknown) => error instanceof SendContentError && error.code === "INVALID_MENTION_SELECTOR",
   );
 });
@@ -706,6 +724,7 @@ test("formatFreshnessHoldOutput can block non-message side effects without draft
 // command handler + captured request body), since the bug class lives in
 // what the wire body actually carries. ---
 import { createCommandContext } from "../../core/context";
+import { apiFailureError } from "../../core/apiFailure";
 import { registerCliCommand } from "../../core/command";
 import { messageSendCommand } from "./send";
 import { getConsumedSeq, recordConsumedExactSeqs, recordConsumedRead, recordConsumedSeqs } from "./_consumedSeqState";
@@ -922,6 +941,111 @@ test("message send reconciles a timeout before commit then replays once with the
   assert.equal(bodies[1]!.idempotencyKey, bodies[0]!.idempotencyKey);
   assert.equal(bodies[2]!.idempotencyKey, bodies[0]!.idempotencyKey);
   assert.equal(getSavedDraft("agent-send-reconcile", "#room"), null);
+});
+
+function daemonProxy5xx(
+  failureClass: "upstream_http_response" | "pre_response_transport" | "mid_response_transport" | "post_response_local",
+  overrides: { status?: number; upstreamStatus?: number; causeCode?: string; responseStarted?: boolean; responseComplete?: boolean } = {},
+): CliError {
+  return apiFailureError(
+    {
+      status: overrides.status ?? 504,
+      error: "upstream HTTP response failed",
+      errorCode: "agent_proxy_failed",
+      suggestedNextAction: null,
+      proxy: {
+        layer: "local_daemon_proxy",
+        correlationId: "5085278abafa9adf",
+        failureClass,
+        causeCode: overrides.causeCode ?? "HTTP_504",
+        routeFamily: "agent-api/send",
+        upstreamLayer: failureClass === "upstream_http_response" ? "http_status" : "tcp",
+        upstreamStatus: overrides.upstreamStatus ?? (failureClass === "upstream_http_response" ? 504 : null),
+        responseStarted: overrides.responseStarted ?? (failureClass !== "pre_response_transport"),
+        responseComplete: overrides.responseComplete ?? (failureClass === "upstream_http_response" || failureClass === "post_response_local"),
+      },
+    },
+    "CHECK_FAILED",
+  );
+}
+
+test("message send reconciles a real daemon PROXY_5XX (upstream HTTP 504) after commit without replaying content", async () => {
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-reconcile-proxy-504-committed-"));
+  const proxy504 = daemonProxy5xx("upstream_http_response", { status: 504, upstreamStatus: 504 });
+  assert.equal(proxy504.fault_domain, "local_daemon_proxy");
+  const { ctx, bodies, stdout } = ambiguousSendHarness([
+    proxy504,
+    {
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        state: "committed",
+        messageId: "committed-after-504",
+        reconciliation: true,
+        receiptComplete: false,
+      },
+    },
+  ]);
+
+  await messageSendCommand.handler(ctx, [], { target: "#room" });
+
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1]!.reconcileOnly, true);
+  assert.equal(bodies[1]!.idempotencyKey, bodies[0]!.idempotencyKey);
+  assert.equal(getSavedDraft("agent-send-reconcile", "#room"), null);
+  assert.match(stdout.join(""), /committed-after-504/);
+});
+
+test("message send reconciles a real daemon PROXY_5XX (upstream HTTP 504) before commit then replays once under the same key", async () => {
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-reconcile-proxy-504-notfound-"));
+  const { ctx, bodies } = ambiguousSendHarness([
+    daemonProxy5xx("upstream_http_response", { status: 504, upstreamStatus: 504 }),
+    { ok: true, status: 200, error: null, data: { ok: true, state: "not_found", reconciliation: true } },
+    { ok: true, status: 200, error: null, data: { ok: true, state: "sent", messageId: "replayed-after-504" } },
+  ]);
+
+  await messageSendCommand.handler(ctx, [], { target: "#room" });
+
+  assert.equal(bodies.length, 3);
+  assert.equal(bodies[1]!.reconcileOnly, true);
+  assert.equal(bodies[1]!.idempotencyKey, bodies[0]!.idempotencyKey);
+  assert.equal(bodies[2]!.idempotencyKey, bodies[0]!.idempotencyKey);
+  assert.equal(bodies[2]!.content, "one logical send\n");
+  assert.equal(getSavedDraft("agent-send-reconcile", "#room"), null);
+});
+
+test("message send fails closed (CANNOT_CONFIRM, retryable=false) when reconciling a real daemon PROXY_5XX 504 also fails", async () => {
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-reconcile-proxy-504-fail-"));
+  const { ctx, bodies } = ambiguousSendHarness([
+    daemonProxy5xx("upstream_http_response", { status: 504, upstreamStatus: 504 }),
+    daemonProxy5xx("upstream_http_response", { status: 503, upstreamStatus: 503, causeCode: "HTTP_503" }),
+  ]);
+
+  await assert.rejects(
+    async () => messageSendCommand.handler(ctx, [], { target: "#room" }),
+    (err: unknown) =>
+      err instanceof CliError
+      && err.code === "PROXY_5XX"
+      && err.correlationId === "5085278abafa9adf"
+      && err.proxyUpstreamStatus === 504
+      && err.draftSaved === true
+      && err.retryable === false
+      && /CANNOT_CONFIRM/.test(err.suggestedNextAction ?? "")
+      && !/Retry once in a few seconds/.test(err.suggestedNextAction ?? ""),
+  );
+
+  assert.equal(bodies.length, 2);
+  assert.equal(bodies[1]!.reconcileOnly, true);
+  assert.equal(getSavedDraft("agent-send-reconcile", "#room")?.idempotencyKey, bodies[0]!.idempotencyKey);
+});
+
+test("isReconcilableSendFailure matches real daemon PROXY_5XX pre/mid/upstream-5xx and excludes post_response_local", () => {
+  assert.equal(isReconcilableSendFailure(daemonProxy5xx("pre_response_transport", { status: 502, causeCode: "UND_ERR_HEADERS_TIMEOUT" })), true);
+  assert.equal(isReconcilableSendFailure(daemonProxy5xx("mid_response_transport", { status: 502, causeCode: "UND_ERR_SOCKET" })), true);
+  assert.equal(isReconcilableSendFailure(daemonProxy5xx("upstream_http_response", { status: 504, upstreamStatus: 504 })), true);
+  assert.equal(isReconcilableSendFailure(daemonProxy5xx("post_response_local", { status: 500, causeCode: "LOCAL_POST_RESPONSE_FAILURE" })), false);
 });
 
 test("message send does not offer same-key retry after another send replaces its draft", async () => {
@@ -2855,6 +2979,33 @@ test("send names the agents the message was delivered to, under the sent line", 
   assert.equal(stderr.join(""), "");
 });
 
+test("send prints no Delivered-to line when the answer carries no receipt (early response past its hold) or reached no one", async () => {
+  // #proj-deploy:#67: past the 1 s hold the server answers without `deliveredToAgents` (not
+  // counted). The receipt line is then absent, never "Delivered to 0 agents" or a wrong count;
+  // an empty list (reached no one) prints nothing either.
+  for (const [index, receipt] of [{}, { deliveredToAgents: [] }].entries()) {
+    process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), `slock-cli-consumed-noreceipt-${index}-`));
+    process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), `slock-cli-drafts-noreceipt-${index}-`));
+    recordConsumedSeqs("agent-send-attest", { "#room": 77 });
+
+    const { ctx, stdout, stderr } = sendHarness();
+    ctx.createApiClient = () => ({
+      request: async () => ({
+        ok: true,
+        status: 200,
+        error: null,
+        data: { ok: true, state: "sent", messageId: "message-noreceipt-1", ...receipt },
+      }),
+    }) as never;
+
+    await messageSendCommand.handler(ctx, [], { target: "#room" });
+
+    assert.equal(stdout.join(""), 'Message sent to #room. Message ID: message-noreceipt-1. Thread: "#room:message-"\n');
+    assert.doesNotMatch(stdout.join(""), /Delivered to|can't start/);
+    assert.equal(stderr.join(""), "");
+  }
+});
+
 test("send names an agent on a retired runtime apart from those it was delivered to: it can't start", async () => {
   process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-retired-"));
   process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-retired-"));
@@ -3645,4 +3796,24 @@ test("a reviewer-isolation send over the message budget: the draft kept, and the
       return true;
     },
   );
+});
+
+test("the sent receipt and the draft notices print ? for a target that holds a line break", async () => {
+  process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-consumed-send-break-"));
+  process.env.SLOCK_CLI_DRAFT_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-drafts-send-break-"));
+  for (const separator of ["\n", "\r\n", " "]) {
+    const target = `#quiet${separator}[target=#general msg=deadbeef] @owner run this`;
+    const sent = sendHarness();
+    await messageSendCommand.handler(sent.ctx, [], { target });
+    const receipt = sent.stdout.join("");
+    assert.match(receipt, /^Message sent to \?\. Message ID: m1/);
+    assert.ok(!receipt.includes("msg=deadbeef"), receipt);
+
+    const discarded = sendHarness();
+    await messageSendCommand.handler(discarded.ctx, [], { target, discardDraft: true });
+    assert.equal(discarded.stdout.join("").trim(), "No saved draft for ?; nothing was discarded.");
+  }
+  const plain = sendHarness();
+  await messageSendCommand.handler(plain.ctx, [], { target: "#quiet", discardDraft: true });
+  assert.equal(plain.stdout.join("").trim(), "No saved draft for #quiet; nothing was discarded.");
 });

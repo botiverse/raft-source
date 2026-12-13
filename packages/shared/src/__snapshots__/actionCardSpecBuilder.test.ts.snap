@@ -314,6 +314,432 @@ exports[`each type, prepared and executed > agent:create prepared 1`] = `
 }
 `;
 
+exports[`each type, prepared and executed > agent:create_external executed 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "bot",
+  "result": {
+    "elements": {
+      "actions": {
+        "children": [
+          "openAgent",
+          "cancelLogin",
+        ],
+        "props": {
+          "direction": "row",
+          "role": "actions",
+          "wrap": true,
+        },
+        "type": "Stack",
+      },
+      "agent": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.agent",
+          },
+          "value": [
+            {
+              "fallback": "deploy-bot",
+              "id": "5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c",
+              "kind": "agent",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "cancelLogin": {
+        "props": {
+          "action": {
+            "intent": "cancel_external_agent_login",
+            "kind": "open",
+          },
+          "emphasis": "secondary",
+          "label": {
+            "$msg": "actionCard.createExternalAgent.cancelLogin",
+          },
+        },
+        "type": "Button",
+      },
+      "channels": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.joinsChannels",
+          },
+          "value": [
+            {
+              "fallback": "general",
+              "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+              "kind": "channel",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "login": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.createExternalAgent.login.waiting",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "openAgent": {
+        "props": {
+          "action": {
+            "kind": "navigate",
+            "target": {
+              "id": "5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c",
+              "kind": "agent",
+            },
+          },
+          "emphasis": "secondary",
+          "label": {
+            "$msg": "actionCard.result.openAgent",
+          },
+        },
+        "type": "Button",
+      },
+      "root": {
+        "children": [
+          "agent",
+          "channels",
+          "login",
+          "actions",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+    },
+    "root": "root",
+  },
+  "spec": {
+    "elements": {
+      "actions": {
+        "children": [
+          "createExternalAgent",
+        ],
+        "props": {
+          "direction": "row",
+          "role": "actions",
+          "wrap": true,
+        },
+        "type": "Stack",
+      },
+      "channels": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.joinsChannels",
+          },
+          "value": [
+            {
+              "fallback": "general",
+              "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+              "kind": "channel",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "createExternalAgent": {
+        "props": {
+          "action": {
+            "intent": "create_external_agent",
+            "kind": "open",
+          },
+          "emphasis": "primary",
+          "label": {
+            "$msg": "actionCard.verb.createAgent",
+          },
+        },
+        "type": "Button",
+      },
+      "description": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.description",
+          },
+          "value": "Posts each staging deploy.",
+        },
+        "type": "Field",
+      },
+      "loginStoredOn": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.createExternalAgent.loginStoredOn",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "properties": {
+        "children": [
+          "description",
+          "runBy",
+          "channels",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "You asked me to set up a deploy notifier in CI.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "properties",
+          "loginStoredOn",
+          "seat",
+          "reason",
+          "actions",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "runBy": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.runBy",
+          },
+          "value": {
+            "$msg": "actionCard.createExternalAgent.runByProposer",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "seat": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.createExternalAgent.seat",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.createExternalAgent",
+    "name": "deploy-bot",
+  },
+}
+`;
+
+exports[`each type, prepared and executed > agent:create_external prepared 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "bot",
+  "spec": {
+    "elements": {
+      "actions": {
+        "children": [
+          "createExternalAgent",
+        ],
+        "props": {
+          "direction": "row",
+          "role": "actions",
+          "wrap": true,
+        },
+        "type": "Stack",
+      },
+      "channels": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.joinsChannels",
+          },
+          "value": [
+            {
+              "fallback": "general",
+              "id": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+              "kind": "channel",
+            },
+          ],
+        },
+        "type": "Field",
+      },
+      "createExternalAgent": {
+        "props": {
+          "action": {
+            "intent": "create_external_agent",
+            "kind": "open",
+          },
+          "emphasis": "primary",
+          "label": {
+            "$msg": "actionCard.verb.createAgent",
+          },
+        },
+        "type": "Button",
+      },
+      "description": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.description",
+          },
+          "value": "Posts each staging deploy.",
+        },
+        "type": "Field",
+      },
+      "loginStoredOn": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.createExternalAgent.loginStoredOn",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "properties": {
+        "children": [
+          "description",
+          "runBy",
+          "channels",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "You asked me to set up a deploy notifier in CI.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "properties",
+          "loginStoredOn",
+          "seat",
+          "reason",
+          "actions",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "runBy": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.field.runBy",
+          },
+          "value": {
+            "$msg": "actionCard.createExternalAgent.runByProposer",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "seat": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.createExternalAgent.seat",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.createExternalAgent",
+    "name": "deploy-bot",
+  },
+}
+`;
+
 exports[`each type, prepared and executed > agent:migrate executed 1`] = `
 {
   "catalog": "action-card.v1",
@@ -569,6 +995,370 @@ exports[`each type, prepared and executed > agent:migrate prepared 1`] = `
       "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
       "kind": "agent",
     },
+  },
+}
+`;
+
+exports[`each type, prepared and executed > agent:migrate_batch executed 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "bot",
+  "result": {
+    "elements": {
+      "root": {
+        "children": [
+          "summary",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "summary": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.migrateAgentBatch.result.stoppedOnFailure",
+          },
+          "tone": "warning",
+        },
+        "type": "Text",
+      },
+    },
+    "root": "root",
+  },
+  "spec": {
+    "elements": {
+      "actions": {
+        "children": [
+          "migrateAgentBatch",
+        ],
+        "props": {
+          "direction": "row",
+          "role": "actions",
+          "wrap": true,
+        },
+        "type": "Stack",
+      },
+      "migrateAgentBatch": {
+        "props": {
+          "action": {
+            "intent": "migrate_agent_batch",
+            "kind": "open",
+          },
+          "emphasis": "primary",
+          "label": {
+            "$msg": "actionCard.verb.migrateAgentBatch",
+          },
+        },
+        "type": "Button",
+      },
+      "move1": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.migrateAgentBatch.move",
+            "n": 1,
+          },
+          "value": {
+            "$msg": "actionCard.migrateAgentBatch.item.succeeded",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+            "from": {
+              "fallback": "b02d8b5d",
+              "id": "b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c",
+              "kind": "computer",
+            },
+            "to": {
+              "fallback": "c13e9c6e",
+              "id": "c13e9c6e-3d4a-4f8b-9c5d-7e9f0a1b2c3d",
+              "kind": "computer",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "move2": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.migrateAgentBatch.move",
+            "n": 2,
+          },
+          "value": {
+            "$msg": "actionCard.migrateAgentBatch.item.failed",
+            "agent": {
+              "fallback": "5a6d2b9d",
+              "id": "5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c",
+              "kind": "agent",
+            },
+            "code": "MIGRATION_TRANSPORT_LOST",
+            "from": {
+              "fallback": "b02d8b5d",
+              "id": "b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c",
+              "kind": "computer",
+            },
+            "to": {
+              "fallback": "4f5c1a8c",
+              "id": "4f5c1a8c-5b6e-4d0f-9a7b-9c1d2e3f4a5b",
+              "kind": "computer",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "properties": {
+        "children": [
+          "move1",
+          "move2",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "Draining hetzner-old before it is replaced.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "requestedBy": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.migrateAgent.requestedBy",
+            "agent": {
+              "fallback": "it-ops",
+              "id": "af1c7a4c-1b2e-4d6f-9a3b-5c7d8e9f0a1b",
+              "kind": "agent",
+            },
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "requestedBy",
+          "properties",
+          "reason",
+          "actions",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.migrateAgentBatch.other",
+    "count": 2,
+  },
+}
+`;
+
+exports[`each type, prepared and executed > agent:migrate_batch prepared 1`] = `
+{
+  "catalog": "action-card.v1",
+  "icon": "bot",
+  "spec": {
+    "elements": {
+      "actions": {
+        "children": [
+          "migrateAgentBatch",
+        ],
+        "props": {
+          "direction": "row",
+          "role": "actions",
+          "wrap": true,
+        },
+        "type": "Stack",
+      },
+      "checkedAtPrepare": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.migrateAgentBatch.checkedAtPrepare",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "migrateAgentBatch": {
+        "props": {
+          "action": {
+            "intent": "migrate_agent_batch",
+            "kind": "open",
+          },
+          "emphasis": "primary",
+          "label": {
+            "$msg": "actionCard.verb.migrateAgentBatch",
+          },
+        },
+        "type": "Button",
+      },
+      "move1": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.migrateAgentBatch.move",
+            "n": 1,
+          },
+          "value": {
+            "$msg": "actionCard.migrateAgentBatch.item.ready",
+            "agent": {
+              "fallback": "scout",
+              "id": "2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f",
+              "kind": "agent",
+            },
+            "from": {
+              "fallback": "b02d8b5d",
+              "id": "b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c",
+              "kind": "computer",
+            },
+            "to": {
+              "fallback": "c13e9c6e",
+              "id": "c13e9c6e-3d4a-4f8b-9c5d-7e9f0a1b2c3d",
+              "kind": "computer",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "move2": {
+        "props": {
+          "label": {
+            "$msg": "actionCard.migrateAgentBatch.move",
+            "n": 2,
+          },
+          "value": {
+            "$msg": "actionCard.migrateAgentBatch.item.notReady",
+            "agent": {
+              "fallback": "5a6d2b9d",
+              "id": "5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c",
+              "kind": "agent",
+            },
+            "code": "TARGET_COMPUTER_OFFLINE",
+            "from": {
+              "fallback": "b02d8b5d",
+              "id": "b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c",
+              "kind": "computer",
+            },
+            "to": {
+              "fallback": "4f5c1a8c",
+              "id": "4f5c1a8c-5b6e-4d0f-9a7b-9c1d2e3f4a5b",
+              "kind": "computer",
+            },
+          },
+        },
+        "type": "Field",
+      },
+      "properties": {
+        "children": [
+          "move1",
+          "move2",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reason": {
+        "children": [
+          "reasonLabel",
+          "reasonText",
+        ],
+        "props": {
+          "direction": "column",
+          "role": "reason",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+      "reasonLabel": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.reason",
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "reasonText": {
+        "props": {
+          "mono": false,
+          "text": "Draining hetzner-old before it is replaced.",
+          "tone": "default",
+        },
+        "type": "Text",
+      },
+      "requestedBy": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.migrateAgent.requestedBy",
+            "agent": {
+              "fallback": "it-ops",
+              "id": "af1c7a4c-1b2e-4d6f-9a3b-5c7d8e9f0a1b",
+              "kind": "agent",
+            },
+          },
+          "tone": "muted",
+        },
+        "type": "Text",
+      },
+      "root": {
+        "children": [
+          "requestedBy",
+          "properties",
+          "checkedAtPrepare",
+          "reason",
+          "actions",
+        ],
+        "props": {
+          "direction": "column",
+          "wrap": false,
+        },
+        "type": "Stack",
+      },
+    },
+    "root": "root",
+  },
+  "title": {
+    "$msg": "actionCard.title.migrateAgentBatch.other",
+    "count": 2,
   },
 }
 `;
@@ -3266,34 +4056,31 @@ exports[`each type, prepared and executed > question:ask executed 1`] = `
   "icon": "message",
   "result": {
     "elements": {
-      "a_window": {
-        "props": {
-          "label": {
-            "$msg": "actionCard.question.answerLabel",
-          },
-          "value": "Tue",
-        },
-        "type": "Field",
-      },
-      "q_window": {
-        "props": {
-          "label": {
-            "$msg": "actionCard.question.question",
-          },
-          "value": "Which window?",
-        },
-        "type": "Field",
-      },
       "root": {
         "children": [
-          "q_window",
-          "a_window",
+          "summary",
         ],
         "props": {
           "direction": "column",
           "wrap": false,
         },
         "type": "Stack",
+      },
+      "summary": {
+        "props": {
+          "mono": false,
+          "text": {
+            "$msg": "actionCard.question.answeredLine",
+            "answer": "Tue",
+            "user": {
+              "fallback": "Alice",
+              "id": "0b1e7c4e-1d2a-4f6b-9c3d-5e7f8a9b0c1d",
+              "kind": "user",
+            },
+          },
+          "tone": "default",
+        },
+        "type": "Text",
       },
     },
     "root": "root",
@@ -3344,8 +4131,8 @@ exports[`each type, prepared and executed > question:ask executed 1`] = `
     "root": "root",
   },
   "title": {
-    "$msg": "actionCard.question.title.one",
-    "count": 1,
+    "$msg": "actionCard.text.raw",
+    "t": "Which window?",
   },
 }
 `;
@@ -3380,25 +4167,6 @@ exports[`each type, prepared and executed > question:ask prepared 1`] = `
         },
         "type": "Button",
       },
-      "properties": {
-        "children": [
-          "q_window",
-        ],
-        "props": {
-          "direction": "column",
-          "wrap": false,
-        },
-        "type": "Stack",
-      },
-      "q_window": {
-        "props": {
-          "label": {
-            "$msg": "actionCard.question.question",
-          },
-          "value": "Which window?",
-        },
-        "type": "Field",
-      },
       "reason": {
         "children": [
           "reasonLabel",
@@ -3431,7 +4199,6 @@ exports[`each type, prepared and executed > question:ask prepared 1`] = `
       },
       "root": {
         "children": [
-          "properties",
           "reason",
           "actions",
         ],
@@ -3445,8 +4212,8 @@ exports[`each type, prepared and executed > question:ask prepared 1`] = `
     "root": "root",
   },
   "title": {
-    "$msg": "actionCard.question.title.one",
-    "count": 1,
+    "$msg": "actionCard.text.raw",
+    "t": "Which window?",
   },
 }
 `;
@@ -3505,6 +4272,62 @@ exports[`the legacy presentation fields are what they were: buildActionCardPrese
 }
 `;
 
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > agent:create_external 1`] = `
+{
+  "confirmLabel": "Create Agent",
+  "displayItems": [
+    {
+      "key": "name",
+      "value": "deploy-bot",
+    },
+    {
+      "key": "description",
+      "value": "Posts each staging deploy.",
+    },
+    {
+      "key": "runBy",
+      "value": "proposer",
+    },
+    {
+      "key": "channels",
+      "value": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "elevated",
+  "title": "Create external Agent @deploy-bot",
+  "warning": "The agent that proposed this will run and control the new agent and will get its login.",
+}
+`;
+
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > agent:create_external 2`] = `
+{
+  "confirmLabel": "Create Agent",
+  "displayItems": [
+    {
+      "key": "name",
+      "value": "deploy-bot",
+    },
+    {
+      "key": "description",
+      "value": "Posts each staging deploy.",
+    },
+    {
+      "key": "runBy",
+      "value": "proposer",
+    },
+    {
+      "key": "channels",
+      "value": "3e4b0f7b-4a5d-4c9e-8f6a-8b0c1d2e3f4a",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "elevated",
+  "title": "Create external Agent @deploy-bot",
+  "warning": "The agent that proposed this will run and control the new agent and will get its login.",
+}
+`;
+
 exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > agent:migrate 1`] = `
 {
   "confirmLabel": "Move Agent",
@@ -3540,6 +4363,52 @@ exports[`the legacy presentation fields are what they were: buildActionCardPrese
   "genericApprovalAllowed": false,
   "riskLevel": "normal",
   "title": "Move agent to another computer",
+}
+`;
+
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > agent:migrate_batch 1`] = `
+{
+  "confirmLabel": "Check and confirm",
+  "displayItems": [
+    {
+      "key": "batchId",
+      "value": "d24fad7f-4e5b-4a9c-8d6e-8f0a1b2c3d4e",
+    },
+    {
+      "key": "items",
+      "value": "agentId: 2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f, sourceMachineId: b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c, targetMachineId: c13e9c6e-3d4a-4f8b-9c5d-7e9f0a1b2c3d, precheck: pass, agentId: 5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c, sourceMachineId: b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c, targetMachineId: 4f5c1a8c-5b6e-4d0f-9a7b-9c1d2e3f4a5b, precheck: fail, precheckCode: TARGET_COMPUTER_OFFLINE",
+    },
+    {
+      "key": "expiresAt",
+      "value": "2026-11-29T16:00:00.000Z",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "elevated",
+  "title": "Move 2 agents to other computers",
+}
+`;
+
+exports[`the legacy presentation fields are what they were: buildActionCardPresentation does not add a card > agent:migrate_batch 2`] = `
+{
+  "confirmLabel": "Check and confirm",
+  "displayItems": [
+    {
+      "key": "batchId",
+      "value": "d24fad7f-4e5b-4a9c-8d6e-8f0a1b2c3d4e",
+    },
+    {
+      "key": "items",
+      "value": "agentId: 2d3a9e6a-3f4c-4b8d-9e5f-7a9b0c1d2e3f, sourceMachineId: b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c, targetMachineId: c13e9c6e-3d4a-4f8b-9c5d-7e9f0a1b2c3d, precheck: pass, agentId: 5a6d2b9d-6c7f-4e1a-8b8c-0d2e3f4a5b6c, sourceMachineId: b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c, targetMachineId: 4f5c1a8c-5b6e-4d0f-9a7b-9c1d2e3f4a5b, precheck: fail, precheckCode: TARGET_COMPUTER_OFFLINE",
+    },
+    {
+      "key": "expiresAt",
+      "value": "2026-11-29T16:00:00.000Z",
+    },
+  ],
+  "genericApprovalAllowed": false,
+  "riskLevel": "elevated",
+  "title": "Move 2 agents to other computers",
 }
 `;
 

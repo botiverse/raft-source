@@ -449,7 +449,7 @@ test("a provider-owned env var is refused on submit instead of being dropped", (
   const codex = buildRuntimeConfigFromFormValues("codex", { model: "default", envVars: { OPENAI_BASE_URL: "https://proxy.example.test/v1" } });
   assert.ok(!codex.ok);
   assert.equal(codex.issue.code, "controlled_env_var");
-  assert.match(codex.message ?? "", /OPENAI_BASE_URL .*computer's own Codex config/);
+  assert.match(codex.message ?? "", /OPENAI_BASE_URL .*this computer's Codex config/);
 });
 
 test("a stored config that once carried a provider-owned env var re-submits unchanged", () => {

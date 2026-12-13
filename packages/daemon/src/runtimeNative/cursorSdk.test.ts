@@ -499,6 +499,10 @@ describe("reportCursorSdkStartFailure", () => {
     const content = readFileSync(marker);
     rmSync(marker);
     writeFileSync(marker, content);
+    // Same bytes can reuse the inode within one mtime tick (identity is
+    // dev/ino/size/mtime), so give the new marker a distinct mtime.
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(marker, later, later);
     expect((await verifyCursorSdk()).kind).toBe("available");
     expect(isCursorSdkReady()).toBe(true);
   });
@@ -514,9 +518,6 @@ describe("cursorSdkPins", () => {
     for (const [target, targetPin] of Object.entries(CURSOR_SDK_PINS)) {
       expect(targetPin!.version).toBe(CURSOR_SDK_VERSION);
       expect(targetPin!.packages.map((p) => p.name).sort()).toEqual([
-        "@bufbuild/protobuf",
-        "@connectrpc/connect",
-        "@connectrpc/connect-web",
         "@cursor/sdk",
         `@cursor/sdk-${target}`,
         "@statsig/client-core",
@@ -534,7 +535,7 @@ describe("cursorSdkPins", () => {
         expect(p.entries).toBeGreaterThanOrEqual(p.files);
       }
       const sdk = targetPin!.packages.find((p) => p.name === "@cursor/sdk")!;
-      expect(sdk.version).toBe("1.4.1");
+      expect(sdk.version).toBe("1.5.3");
       const companion = targetPin!.packages.find((p) => p.name === `@cursor/sdk-${target}`)!;
       expect([...companion.executables].sort()).toEqual(["bin/cursorsandbox", "bin/rg"]);
       expect(targetPin!.packages.filter((p) => p !== companion).every((p) => p.executables.length === 0)).toBe(true);

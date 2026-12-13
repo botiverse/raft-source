@@ -12,6 +12,12 @@ import {
   isControlledRuntimeEnvKey,
   isBuiltInRuntimeConfigMissingProvider,
   runtimeConfigCodexAccess,
+  BOTTEGA_CONTEXT_MIN,
+  CUSTOM_MODEL_CONTEXT_WINDOW_MAX,
+  bottegaContextLabel,
+  bottegaContextSizes,
+  isBottegaContext,
+  piBuiltinModelContextWindow,
   type ReasoningEffort,
 } from "./index";
 
@@ -1191,6 +1197,85 @@ test("task #113: codexAccess is auto or inherit, Codex only, absent or null is A
   // A stored value the strict parse would refuse hydrates as All Access.
   assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig({ runtimeConfig: { ...base, codexAccess: "full" } })), undefined);
   assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig({ runtimeConfig: { ...base, runtime: "claude", codexAccess: "auto" } })), undefined);
+});
+
+test("Bottega context: an integer from 32K to the custom-window max, Bottega only, null is unset, hydration drops an unreadable one", () => {
+  const base = {
+    version: 1,
+    runtime: "bottega",
+    provider: { kind: "preset", providerId: "deepseek", apiKey: "sk-test" },
+    model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
+    mode: { kind: "default" },
+  };
+  for (const context of [undefined, null, BOTTEGA_CONTEXT_MIN, 200_000, CUSTOM_MODEL_CONTEXT_WINDOW_MAX] as const) {
+    const parsed = parseRuntimeConfig({ runtimeConfig: { ...base, ...(context !== undefined ? { context } : {}) } });
+    assert.equal(parsed.ok, true, JSON.stringify(parsed));
+    if (!parsed.ok || parsed.config.runtime !== "bottega") throw new Error("Expected Bottega config");
+    const expected = context ?? undefined;
+    assert.equal(parsed.config.context, expected);
+    assert.equal("context" in parsed.config, expected !== undefined, "the default stores no value");
+    assert.equal((hydrateRuntimeConfig({ runtimeConfig: parsed.config }) as { context?: number }).context, expected);
+  }
+  for (const bad of [BOTTEGA_CONTEXT_MIN - 1, CUSTOM_MODEL_CONTEXT_WINDOW_MAX + 1, 65_536.5, "65536", 0, -1, Number.NaN, true, {}]) {
+    const parsed = parseRuntimeConfig({ runtimeConfig: { ...base, context: bad } });
+    assert.equal(parsed.ok, false, JSON.stringify(bad));
+    if (!parsed.ok) assert.equal(parsed.trace.reason, "unknown_field", JSON.stringify(bad));
+  }
+  const codex = { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, mode: { kind: "default" } };
+  const builtin = { ...base, runtime: "builtin" };
+  for (const other of [codex, builtin]) {
+    const parsed = parseRuntimeConfig({ runtimeConfig: { ...other, context: 65_536 } });
+    assert.equal(parsed.ok, false, other.runtime);
+    if (!parsed.ok) assert.equal(parsed.trace.reason, "unknown_field", other.runtime);
+    assert.equal(parseRuntimeConfig({ runtimeConfig: { ...other, context: null } }).ok, true, `${other.runtime} null context is unset`);
+  }
+  // A stored value the strict parse would refuse hydrates as absent (bottega's default).
+  assert.equal("context" in hydrateRuntimeConfig({ runtimeConfig: { ...base, context: 1_000 } }), false);
+  assert.equal("context" in hydrateRuntimeConfig({ runtimeConfig: { ...base, context: "65536" } }), false);
+  assert.equal("context" in hydrateRuntimeConfig({ runtimeConfig: { ...codex, context: 65_536 } }), false);
+});
+
+test("isBottegaContext bounds", () => {
+  assert.equal(isBottegaContext(32_768), true);
+  assert.equal(isBottegaContext(32_767), false);
+  assert.equal(isBottegaContext(CUSTOM_MODEL_CONTEXT_WINDOW_MAX), true);
+  assert.equal(isBottegaContext(CUSTOM_MODEL_CONTEXT_WINDOW_MAX + 1), false);
+  assert.equal(isBottegaContext(Number.MAX_SAFE_INTEGER + 2), false);
+  assert.equal(isBottegaContext(null), false);
+});
+
+test("bottegaContextSizes doubles from 32K while below the window, then ends at the window", () => {
+  assert.deepEqual(bottegaContextSizes(262_144), [32_768, 65_536, 131_072, 262_144]);
+  assert.deepEqual(bottegaContextSizes(200_000), [32_768, 65_536, 131_072, 200_000]);
+  assert.deepEqual(bottegaContextSizes(1_048_576), [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]);
+  assert.deepEqual(bottegaContextSizes(65_537), [32_768, 65_536, 65_537]);
+  assert.deepEqual(bottegaContextSizes(40_960), [32_768, 40_960]);
+  // Edges: exactly 32K is the one choice; under it there is none.
+  assert.deepEqual(bottegaContextSizes(32_768), [32_768]);
+  assert.deepEqual(bottegaContextSizes(32_767), []);
+  assert.deepEqual(bottegaContextSizes(16_384), []);
+  assert.deepEqual(bottegaContextSizes(0), []);
+  assert.deepEqual(bottegaContextSizes(Number.NaN), []);
+  // A window over the largest storable size ends at that size.
+  const huge = bottegaContextSizes(CUSTOM_MODEL_CONTEXT_WINDOW_MAX * 2);
+  assert.equal(huge.at(-1), CUSTOM_MODEL_CONTEXT_WINDOW_MAX);
+  assert.ok(huge.every(isBottegaContext));
+});
+
+test("bottegaContextLabel: exact decimal, then binary multiples, else rounded", () => {
+  const cases: Array<[number, string]> = [
+    [32_768, "32K"], [65_536, "64K"], [131_072, "128K"], [262_144, "256K"], [524_288, "512K"],
+    [128_000, "128K"], [200_000, "200K"], [204_800, "200K"], [400_000, "400K"], [261_795, "262K"],
+    [1_000_000, "1M"], [1_048_576, "1M"], [2_000_000, "2M"], [1_050_000, "1.05M"], [1_024_000, "1.02M"],
+  ];
+  for (const [size, label] of cases) assert.equal(bottegaContextLabel(size), label, String(size));
+});
+
+test("piBuiltinModelContextWindow reads the catalog's window", () => {
+  const window = piBuiltinModelContextWindow("deepseek", "deepseek/deepseek-v4-pro");
+  assert.ok(typeof window === "number" && window >= BOTTEGA_CONTEXT_MIN, String(window));
+  assert.equal(piBuiltinModelContextWindow("deepseek", "deepseek/not-a-model"), undefined);
+  assert.equal(piBuiltinModelContextWindow("not-a-provider", "deepseek/deepseek-v4-pro"), undefined);
 });
 
 // artin 2026-09-27: every installed mobile client failed to save a model (PATCH

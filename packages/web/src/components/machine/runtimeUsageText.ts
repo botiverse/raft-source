@@ -1,5 +1,5 @@
-import { currentTimeMs, defaultRuntimeUsageAccount } from "@botiverse/raft-shared";
-import type { RuntimeAccountUsageSnapshot } from "@botiverse/raft-shared";
+import { currentTimeMs } from "@botiverse/raft-shared";
+import type { RuntimeAccountUsageAccount, RuntimeAccountUsageSnapshot } from "@botiverse/raft-shared";
 import type { IntlShape } from "react-intl";
 import { usageResetText } from "./rack/rackResetText";
 import { formatRuntimePlanName } from "../../features/computer/accountText";
@@ -38,8 +38,8 @@ type RuntimeUsageWindow = RuntimeAccountUsageSnapshot["accounts"][number]["windo
  * Claude: "Current session" (5 hours) and "Current week (all models)". Codex:
  * the duration, prefixed with its limit name ("Codex · 5 hours", "Codex · 1 week").
  * Grok: "Weekly included usage".
- * Only these two make the compact line; per-model and other windows belong to
- * the full usage card.
+ * These two are named in the reader's language; any other window keeps the
+ * name the Computer gave it.
  */
 const FIVE_HOUR_LABELS = new Set(["Current session", "5 hours", "Codex · 5 hours"]);
 const WEEK_LABELS = new Set(["Current week (all models)", "1 week", "Codex · 1 week", "Weekly included usage"]);
@@ -82,19 +82,22 @@ export interface RuntimeUsageLine {
 }
 
 /**
- * The account's plan with its 5-hour and weekly windows, in that order, e.g.
- * "Claude Max · 5h 28% used · Week 60% used"; a window used up while the
- * account runs on credits reads "Week on credits". An account that is not healthy
- * (other than being rate limited, which its windows already say) reads
- * "needs attention"; no account or neither window readable, no line.
+ * The account's plan with each of its windows, as given and in its order,
+ * e.g. "Claude Max · 5h 28% used · Week 60% used"; a window used up while the
+ * account runs on credits reads "Week on credits". `account` is already the
+ * agent's (agentRuntimeUsageAccount: the Server's target `usage`, or the same
+ * pick from a usage read): this line picks no window by its name
+ * (#wg-agent-migration:#46: Antigravity's "Gemini Models · Weekly" left every
+ * Antigravity row empty). Each is named as the usage card names it
+ * (runtimeUsageWindowLabel). An account that is not healthy (other than
+ * being rate limited, which its windows already say) reads "needs
+ * attention"; no account or no window readable, no line.
  */
 export function runtimeUsageWindowsLine(
-  snapshot: RuntimeAccountUsageSnapshot | null | undefined,
+  account: RuntimeAccountUsageAccount | null | undefined,
   formatMessage: IntlShape["formatMessage"],
   locale: string,
 ): RuntimeUsageLine | undefined {
-  // The Computer's default account, never an agent's own folder's (`agentIds`).
-  const account = defaultRuntimeUsageAccount(snapshot);
   if (!account) return undefined;
   const plan = formatRuntimePlanName(account.planLabel) ?? formatMessage({ id: "machine.runtimeUsage.accountFallback" });
   const attention = (): RuntimeUsageLine => ({
@@ -106,11 +109,8 @@ export function runtimeUsageWindowsLine(
   const onCredits = usageOnCredits(account);
   const windows = account.windows
     .filter((window) => window.status !== "parse_unavailable")
-    .map((window, index) => ({ window, index, rank: windowRank(window) }))
-    .filter(({ rank }) => rank < 2)
-    .sort((a, b) => a.rank - b.rank || a.index - b.index)
-    .map(({ window, rank }): RuntimeUsageLinePart | null => {
-      const name = windowName(rank, formatMessage);
+    .map((window): RuntimeUsageLinePart | null => {
+      const name = runtimeUsageWindowLabel(window, formatMessage);
       if (window.status === "limit_reached" && onCredits) {
         return { text: formatMessage({ id: "machine.runtimeUsage.line.credits" }, { window: name }), limitReached: false };
       }
@@ -131,9 +131,10 @@ export function runtimeUsageWindowsLine(
     .filter((part): part is RuntimeUsageLinePart => part !== null);
   if (windows.length === 0) return account.health === "ok" ? undefined : attention();
   return {
-    text: formatMessage({ id: "machine.runtimeUsage.line.all" }, { plan, windows: windows.length >= 2
-      ? formatMessage({ id: "machine.runtimeUsage.line.pair" }, { first: windows[0]!.text, second: windows[1]!.text })
-      : windows[0]!.text }),
+    text: formatMessage({ id: "machine.runtimeUsage.line.all" }, {
+      plan,
+      windows: windows.map((part) => part.text).reduce((first, second) => formatMessage({ id: "machine.runtimeUsage.line.pair" }, { first, second })),
+    }),
     plan,
     windows,
   };

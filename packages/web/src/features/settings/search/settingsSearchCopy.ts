@@ -55,6 +55,8 @@ export const SETTINGS_SEARCH_COPY: Readonly<Record<string, SettingsSearchCopy>> 
   "notification-preview": { nameId: "settings.notifications.preview.title", sectionId: "settings.notifications.content.sectionLabel" },
   "notification-sound": { nameId: "settings.notifications.sound.title", sectionId: "settings.notifications.content.sectionLabel" },
   "notification-followed-thread-replies": { nameId: "settings.notifications.followedThreadReplies.title", descriptionId: "settings.notifications.followedThreadReplies.description", sectionId: "settings.notifications.content.sectionLabel" },
+  "voice-dictation-microphone": { nameId: "settings.voiceDictation.mic.title", sectionId: "settings.voiceDictation.device.sectionLabel" },
+  "voice-dictation-personal-dictionary": { nameId: "settings.voiceDictation.dictionary.sectionLabel", descriptionId: "settings.voiceDictation.dictionary.description" },
   "server-theme": { nameId: "settings.tabs.theme", descriptionId: "settings.theme.description" },
   // The server's level, whose last choice is Mute.
   "mute-server": { nameId: "notifications.level.mute", descriptionId: "notifications.level.muteNote" },

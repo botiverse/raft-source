@@ -1,8 +1,7 @@
 import { useCallback } from "react";
 import type { MouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Globe } from "lucide-react";
-import { Badge, Button, MessageAttachmentCommentSummary, MessageAttachmentSummary } from "@botiverse/raft-ui";
+import { Badge, Button, MessageAttachmentCommentSummary, MessageAttachmentSummary, MessageEmbedCover } from "@botiverse/raft-ui";
 import { CommentIcon, OpenInNewWindowIcon } from "@botiverse/ricons";
 import type { ArtifactCard } from "@botiverse/raft-shared";
 
@@ -11,10 +10,7 @@ import { ArtifactCardExcerpt } from "./ArtifactCardExcerpt";
 import { useArtifactCardPicture } from "./artifactCardPicture";
 import { KindGlyph } from "./ArtifactMessageCard";
 import type { ArtifactNews } from "./artifactNews";
-import { artifactHomeIcon, artifactScopeText } from "./artifactHomePresentation";
-import { useLoungeNamedHome } from "./artifactHomeWords";
 import { rememberArtifactCard } from "./artifactOpenIntent";
-import { useArtifactServerName } from "./artifactServerName";
 import { ArtifactSettledTag } from "./ArtifactSettledParts";
 import { openArtifactInWindow, useArtifactMiniWindows } from "./artifactWindowOpening";
 
@@ -25,7 +21,8 @@ import { openArtifactInWindow, useArtifactMiniWindows } from "./artifactWindowOp
 
 /**
  * Cover or thumbnail visual: publish-check screenshot, publisher cover image,
- * Markdown excerpt, or kind-glyph placeholder inside a 16:10 frame.
+ * Markdown excerpt, or kind-glyph placeholder inside a 16:10 frame (the glyph
+ * alone: the type chip before the title says the type, #proj-mobile:#440).
  *
  * A tile's `corner` (its top-right group, ArtifactTile) is laid over a picture
  * or the placeholder, 6px from the top and right edges. On a Markdown excerpt
@@ -34,6 +31,11 @@ import { openArtifactInWindow, useArtifactMiniWindows } from "./artifactWindowOp
  * the same place. `cornerHoverOnly`: what it holds shows only on hover or focus
  * (the open-in-new-window button alone), so it stays laid over the excerpt too:
  * room made for it on hover would move the words.
+ *
+ * A tile's cover is the card's cover (raft-ui MessageEmbedCover): opaque, a screenshot, an excerpt's frame or the
+ * placeholder would hide the tile's hover and press tier, so the tile lays the same tier over it (#proj-raft-ui:#348).
+ * What is laid on it (the corner, the badges) stays above the tier, and so do an excerpt's words (their mask starts a
+ * stacking context): the tier tints the excerpt's frame behind them. The thumbnail (a list row, not a card) has none.
  */
 export function ArtifactCoverPicture({ card, variant, corner, cornerHoverOnly = false, overlay }: {
   card: ArtifactCard;
@@ -79,7 +81,7 @@ export function ArtifactCoverPicture({ card, variant, corner, cornerHoverOnly = 
 
   const cornerInWords = Boolean(picture?.excerpt) && !picture?.src && !cornerHoverOnly;
   return (
-    <div ref={pictureRef} className="relative overflow-hidden">
+    <MessageEmbedCover ref={pictureRef} className="overflow-hidden">
       {picture?.src ? (
         <img
           src={picture.src}
@@ -110,7 +112,7 @@ export function ArtifactCoverPicture({ card, variant, corner, cornerHoverOnly = 
         <div className="pointer-events-none absolute top-1.5 right-1.5 z-raised" data-testid="artifacts-tile-corner">{corner}</div>
       ) : null}
       {overlay}
-    </div>
+    </MessageEmbedCover>
   );
 }
 
@@ -135,29 +137,6 @@ export function ArtifactNewsPills({ news }: { news: ArtifactNews }) {
       ) : null}
     </>
   );
-}
-
-/**
- * Public-link badge shown ONLY when `card.home.kind === "public"`.
- * `onCover` backs the soft tint with `bg-layer-card` so dark mode stays opaque
- * over light page screenshots.
- */
-export function ArtifactPublicBadge({ onCover = false }: { onCover?: boolean }) {
-  const { formatMessage } = useIntl();
-  const badge = (
-    <Badge
-      appearance="soft"
-      variant="warning"
-      className="shrink-0 text-warning-strong inset-ring inset-ring-warning-muted"
-      data-testid="artifacts-public-badge"
-    >
-      <Globe aria-hidden />
-      {formatMessage({ id: "artifacts.dashboard.publicBadge" })}
-    </Badge>
-  );
-  return onCover ? (
-    <span className="inline-flex rounded-chip bg-layer-card md:pointer-fine:rounded-sticker">{badge}</span>
-  ) : badge;
 }
 
 /** Settled badge wrapper with opaque backing when placed over a cover image. */
@@ -223,7 +202,7 @@ export function ArtifactCombinedCommentBadge({ commentCount, newComments, surfac
   if (surface === "cover") {
     return (
       <span
-        className="inline-flex h-5 items-center gap-1 rounded-sticker bg-layer-hud/80 px-1.5 font-mono text-mono-meta text-foreground-on-hud tabular-nums [&_svg]:size-3"
+        className="inline-flex h-5 items-center gap-1 rounded-sticker bg-layer-hud/80 px-1.5 font-mono text-mono-meta text-foreground-on-hud selection-on-dark tabular-nums [&_svg]:size-3"
         aria-label={formatMessage({ id: "artifacts.card.comments" }, { count: total })}
         data-testid="artifacts-comment-count"
       >
@@ -243,28 +222,6 @@ export function ArtifactCombinedCommentBadge({ commentCount, newComments, surfac
       <CommentIcon aria-hidden />
       {total}
     </MessageAttachmentSummary>
-  );
-}
-
-/** Inline `[Home icon] Home name` segment for tile and row meta lines. */
-export function ArtifactHomeInline({ card, className = "", testId }: {
-  card: ArtifactCard;
-  className?: string;
-  testId?: string;
-}) {
-  const { formatMessage } = useIntl();
-  const server = useArtifactServerName();
-  // A Lounge by its agent's name, never its reserved slug.
-  const home = useLoungeNamedHome(card.home);
-  const label = artifactScopeText(formatMessage, home, server);
-  return (
-    <span
-      className={`inline-flex min-w-0 items-center gap-1 text-foreground-muted [&_svg]:size-3 [&_svg]:shrink-0 [&_svg]:text-foreground-hint ${className}`.trim()}
-      data-testid={testId}
-    >
-      {artifactHomeIcon(home)}
-      <span className="truncate">{label}</span>
-    </span>
   );
 }
 

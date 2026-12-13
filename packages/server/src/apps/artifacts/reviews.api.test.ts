@@ -9,7 +9,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
-import { AGENT_API_ARTIFACT_COMMENT_EXCERPT_CHARS, AGENT_API_ARTIFACT_READ_UNSEEN_SHOWN, ARTIFACT_COMMENT_MAX_CHARS, artifactWebPaths, asArtifactId, asArtifactReviewId, type AgentMessage, type ArtifactAgentAppEvent, type ArtifactId } from "@botiverse/raft-shared";
+import { AGENT_API_ARTIFACT_COMMENT_EXCERPT_CHARS, AGENT_API_ARTIFACT_READ_UNSEEN_SHOWN, ARTIFACT_COMMENT_MAX_CHARS, ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX, artifactWebPaths, asArtifactId, asArtifactReviewId, asObjectFileId, asServerId, type AgentMessage, type ArtifactAgentAppEvent, type ArtifactId } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
 import { objectEventRecipients, objectEvents, objectInboxStates } from "../../db/schema";
 import { accessTokenForTest } from "../../test/integration/credentials";
@@ -84,7 +84,7 @@ async function seedWorld(seed: ReturnType<typeof createSeed>, app: { baseUrl: st
 }
 type World = Awaited<ReturnType<typeof seedWorld>>;
 type Who = { token: string; serverId: string };
-type Reply = { status: number; body: any };
+type Reply = { status: number; body: any; headers?: Headers };
 
 async function agentCall(app: { baseUrl: string }, method: string, path: string, apiKey: string, body?: unknown): Promise<Reply> {
   const res = await fetch(`${app.baseUrl}/internal/agent-api${path}`, {
@@ -93,7 +93,7 @@ async function agentCall(app: { baseUrl: string }, method: string, path: string,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : null };
+  return { status: res.status, body: text ? JSON.parse(text) : null, headers: res.headers };
 }
 
 async function web(app: { baseUrl: string }, method: string, path: string, who: Who, body?: unknown): Promise<Reply> {
@@ -103,7 +103,7 @@ async function web(app: { baseUrl: string }, method: string, path: string, who: 
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : null };
+  return { status: res.status, body: text ? JSON.parse(text) : null, headers: res.headers };
 }
 
 const text = (value: string) => ({ type: "text" as const, text: value });
@@ -873,4 +873,170 @@ test("sending one draft on its own (#421): posts only that draft as a single com
   await removeHuman(world.priv.id, world.reader.id, { self: true });
   const lost = await web(app, "POST", artifactWebPaths.reviewDraftSend(world.site, d2.id), world.who.reader);
   assert.deepEqual([lost.status, lost.body.code], [404, "NOT_VISIBLE"]);
+});
+
+test("reviewDraftSummaries groups per visible Artifact in the current server, isolates authors/servers, hides revoked/deleted/expired items, and enforces cap (#proj-workspace:#508)", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+
+  // Empty initially, private no-store header.
+  const empty = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.equal(empty.status, 200);
+  assert.equal(empty.headers?.get("cache-control"), "private, no-store");
+  assert.deepEqual(empty.body, { drafts: [], hasMore: false });
+
+  // Publish a second Artifact in the same server (server-wide home).
+  const pub2 = await agentCall(app, "POST", "/artifacts/push", world.keys.a, {
+    target: `#${world.priv.name}`, title: "Second Doc", files: [{ path: "index.html", content: "<h1>two</h1>" }],
+  });
+  assert.equal(pub2.status, 201);
+  const site2 = asArtifactId(pub2.body.artifact.id as string);
+
+  // Reader saves 2 drafts on Site (second one newer, with a mention) and 1 image-bearing draft on Second Doc.
+  const d1 = await draft(app, world, world.who.reader, input([text("older note")]));
+  assert.equal(d1.status, 201);
+  const d2 = await draft(app, world, world.who.reader, input([text("latest "), mention(world.agentB, "agent")]));
+  assert.equal(d2.status, 201);
+  const d3 = await web(app, "POST", artifactWebPaths.reviewDrafts(site2), world.who.reader, {
+    version: 1, target: { scope: "artifact" }, body: [text("doc two draft")],
+  });
+  assert.equal(d3.status, 201);
+  // Make Site's second draft strictly newer than Second Doc's and add an image on d3 to verify latestHasImages.
+  const tOld = new Date(Date.now() - 10_000);
+  const tMid = new Date(Date.now() - 5_000);
+  const tNew = new Date(Date.now() - 1_000);
+  await getDb().update(artifactCommentDrafts).set({ updatedAt: tOld }).where(eq(artifactCommentDrafts.id, d1.body.draft.id));
+  await getDb().update(artifactCommentDrafts).set({ updatedAt: tNew }).where(eq(artifactCommentDrafts.id, d2.body.draft.id));
+  await getDb().update(artifactCommentDrafts).set({
+    updatedAt: tMid,
+    images: [{ fileId: asObjectFileId(randomUUID()), contentType: "image/png", sizeBytes: 120, width: 10, height: 10 }],
+  }).where(eq(artifactCommentDrafts.id, d3.body.draft.id));
+
+  // Author sees both grouped one row per Artifact, newest-edited Artifact first, mentions resolved.
+  const listed = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.equal(listed.status, 200, JSON.stringify(listed.body));
+  assert.equal(listed.headers?.get("cache-control"), "private, no-store");
+  assert.equal(listed.body.hasMore, false);
+  assert.equal(listed.body.drafts.length, 2);
+  assert.equal(listed.body.drafts[0].artifactId, world.site);
+  assert.equal(listed.body.drafts[0].title, "Site");
+  assert.equal(listed.body.drafts[0].draftCount, 2);
+  assert.equal(listed.body.drafts[0].latestHasImages, false);
+  assert.equal(listed.body.drafts[0].latestBody[0].text, "latest ");
+  assert.equal(listed.body.drafts[0].latestBody[1].actor.id, world.agentB.id);
+  assert.equal(listed.body.drafts[0].updatedAt, tNew.toISOString());
+  assert.equal(listed.body.drafts[1].artifactId, site2);
+  assert.equal(listed.body.drafts[1].title, "Second Doc");
+  assert.equal(listed.body.drafts[1].draftCount, 1);
+  assert.equal(listed.body.drafts[1].latestHasImages, true);
+  assert.equal(listed.body.drafts[1].updatedAt, tMid.toISOString());
+
+  // Strict author isolation: server owner and outsider never see reader's draft bodies or titles.
+  const ownerList = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.owner);
+  assert.equal(ownerList.status, 200);
+  assert.deepEqual(ownerList.body, { drafts: [], hasMore: false });
+  const outsiderList = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.outsider);
+  assert.equal(outsiderList.status, 200);
+  assert.deepEqual(outsiderList.body, { drafts: [], hasMore: false });
+
+  // Server isolation: a draft on an Artifact in another server (even public) never appears in this server's list.
+  const otherServer = await seed.server({ owner: world.reader });
+  const otherAgent = await createAgent(otherServer.id, `rv-other-${label()}`, { runtime: "claude", model: "sonnet" });
+  const otherKey = (await mintAgentCredential({ agentId: otherAgent.id, scopes: ["read", "send"], name: `rv-ok-${label()}`, issuedVia: "computer", createdByUserId: null })).apiKey;
+  const otherChan = await createChannel(otherServer.id, `rv-pub-${label()}`, undefined, "channel");
+  await addHuman(otherChan.id, world.reader.id);
+  await addAgent(otherChan.id, otherAgent.id);
+  const otherPub = await agentCall(app, "POST", "/artifacts/push", otherKey, {
+    target: `#${otherChan.name}`, title: "Other Server Doc", files: [{ path: "index.html", content: "<h1>other</h1>" }],
+  });
+  assert.equal(otherPub.status, 201, JSON.stringify(otherPub.body));
+  const otherSite = asArtifactId(otherPub.body.artifact.id as string);
+  const readerOnOther: Who = { token: world.who.reader.token, serverId: otherServer.id };
+  // Even widened to public on otherServer, its drafts never appear when listing world.server.
+  assert.equal((await web(app, "POST", artifactWebPaths.home(otherSite), readerOnOther, { to: "public" })).status, 200);
+  assert.equal((await web(app, "POST", artifactWebPaths.reviewDrafts(otherSite), readerOnOther, { version: 1, target: { scope: "artifact" }, body: [text("other server draft")] })).status, 201);
+
+  const stillOnlyCurrent = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.deepEqual(stillOnlyCurrent.body.drafts.map((d: { artifactId: string }) => d.artifactId), [world.site, site2]);
+  const otherServerList = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), readerOnOther);
+  assert.deepEqual(otherServerList.body.drafts.map((d: { artifactId: string }) => d.artifactId), [otherSite]);
+
+  // Expired draft (> 30 days) is excluded immediately from both count and latest body.
+  await getDb().update(artifactCommentDrafts).set({ updatedAt: new Date(Date.now() - 31 * DAY) }).where(eq(artifactCommentDrafts.id, d2.body.draft.id));
+  const afterExpiry = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.deepEqual(afterExpiry.body.drafts.map((d: { artifactId: string; draftCount: number }) => [d.artifactId, d.draftCount]), [[site2, 1], [world.site, 1]]);
+  assert.equal(afterExpiry.body.drafts[1].latestBody[0].text, "older note");
+
+  // Deleting an Artifact removes it immediately.
+  await getDb().update(artifactItems).set({ deletedAt: new Date() }).where(eq(artifactItems.id, site2));
+  const afterDelete = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.deepEqual(afterDelete.body.drafts.map((d: { artifactId: string }) => d.artifactId), [world.site]);
+
+  // Losing channel access removes the Artifact immediately.
+  await removeHuman(world.priv.id, world.reader.id, { self: true });
+  const afterRemoved = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.deepEqual(afterRemoved.body, { drafts: [], hasMore: false });
+
+  // Flag disabled returns 403 ARTIFACTS_NOT_ENABLED.
+  __answerFlagForTests(WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, false);
+  const disabled = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.deepEqual([disabled.status, disabled.body.code], [403, "ARTIFACTS_NOT_ENABLED"]);
+});
+
+test("reviewDraftSummaries caps results at ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX and excludes invisible items before capping (#proj-workspace:#508)", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const total = ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX + 3;
+  const baseMs = Date.now() - total * 1000;
+  const visibleIds: string[] = [];
+
+  // Seed 53 live server-home Artifacts + 2 revoked/deleted newer Artifacts (must not consume cap slots).
+  for (let i = 0; i < total; i++) {
+    const itemId = `pt_${randomUUID()}`;
+    visibleIds.push(itemId);
+    await getDb().insert(artifactItems).values({
+      id: itemId,
+      serverId: asServerId(world.server.id),
+      urlKey: randomUUID().replace(/-/g, "").slice(0, 22),
+      title: `Doc ${i}`,
+      homeKind: "server",
+      homeChannelId: null,
+      createdByType: "user",
+      createdById: world.owner.id,
+    });
+    await getDb().insert(artifactCommentDrafts).values({
+      id: randomUUID(),
+      itemId,
+      authorId: world.reader.id,
+      version: 1,
+      body: [{ type: "text", text: `draft ${i}` }],
+      updatedAt: new Date(baseMs + i * 1000),
+    });
+  }
+  const hiddenId = `pt_${randomUUID()}`;
+  await getDb().insert(artifactItems).values({
+    id: hiddenId,
+    serverId: asServerId(world.server.id),
+    urlKey: randomUUID().replace(/-/g, "").slice(0, 22),
+    title: "Revoked Doc",
+    homeKind: "server",
+    homeChannelId: null,
+    createdByType: "user",
+    createdById: world.owner.id,
+    revokedAt: new Date(),
+  });
+  await getDb().insert(artifactCommentDrafts).values({
+    id: randomUUID(),
+    itemId: hiddenId,
+    authorId: world.reader.id,
+    version: 1,
+    body: [{ type: "text", text: "must not appear or eat cap" }],
+    updatedAt: new Date(Date.now() + 10_000),
+  });
+
+  const res = await web(app, "GET", artifactWebPaths.reviewDraftSummaries(), world.who.reader);
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  assert.equal(res.body.hasMore, true);
+  assert.equal(res.body.drafts.length, ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX);
+  assert.equal(res.body.drafts[0].artifactId, visibleIds[total - 1], "newest visible Artifact first");
+  assert.equal(res.body.drafts[ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX - 1].artifactId, visibleIds[3], "oldest 3 truncated by cap");
+  assert.equal(res.body.drafts.some((d: { artifactId: string }) => d.artifactId === hiddenId), false);
 });

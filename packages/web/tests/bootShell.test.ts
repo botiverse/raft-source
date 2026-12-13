@@ -44,7 +44,13 @@ import { ROOT_CONVERSATION_STORAGE_PREFIX, ROOT_REDIRECT_MEDIA_QUERY } from "../
 import { deriveRuntimeEndpoints } from "../src/runtimeEndpoints";
 import { resolveWebAppVersion } from "../src/utils/webAppVersion";
 
-const CSP_HOSTS = ["public/_headers", "public/_worker.js", "nginx.conf", "vercel.json"];
+const CSP_HOSTS = [
+  "public/_headers",
+  "public/_worker.js",
+  "nginx.conf",
+  "vercel.json",
+  "../../scripts/deploy/release-qa-web-adapter.mjs",
+];
 
 test("every Web host's CSP allows the inline boot script by its hash, and only by its hash", async () => {
   const source = await bootInlineScriptCspSource(readBootInlineScript());

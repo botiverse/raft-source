@@ -24,8 +24,7 @@ export const MESSAGE_CHECK_INBOX_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * Whether the inbox replaces this command (RFC 081 D10). Only a positive answer
- * counts: the server lists inbox items (`rows`) and this agent's conversations
- * are in them (not `appRowsOnly`, a personal assistant). Anything else (an
+ * counts: the server lists inbox items (`rows`). Anything else (an
  * older server, 4xx, 5xx, `INBOX_UNAVAILABLE`, an answer outside the contract,
  * no answer within the timeout) keeps the drain: the probe decides whether to
  * refuse, and must never be able to stop an agent reading (Tenny, #wg-ax:4ee99a1f).
@@ -48,9 +47,8 @@ export async function inboxReplacesMessageCheck(
       timedOut,
     ]);
     if (!listing || !listing.ok) return false;
-    const data = listing.data as { rows?: unknown; appRowsOnly?: unknown } | null | undefined;
-    // A personal assistant lists app rows only; its owner DM still comes through /events.
-    return Array.isArray(data?.rows) && data?.appRowsOnly !== true;
+    const data = listing.data as { rows?: unknown } | null | undefined;
+    return Array.isArray(data?.rows);
   } catch {
     return false;
   } finally {

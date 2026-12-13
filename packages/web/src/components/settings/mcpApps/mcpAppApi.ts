@@ -1,13 +1,16 @@
 /**
- * What an MCP App's details (McpAppDetail) and the new-App form (McpAppEditor) read from and send to `/api/mcp` (server: routes/managedMcp.ts,
+ * What an MCP App's details (McpAppDetail) and the add dialog (AddServiceDialog) read from and send to `/api/mcp` (server: routes/managedMcp.ts,
  * services/managedMcpAppService.ts, managedMcpConnectionService.ts, managedMcpProbe.ts).
  *
  * These mirror the server's response shapes field for field. They live here, not in shared, until
  * the server's own interfaces move to shared (follow-up): the list item already did (S5).
  */
 import type { IntlShape } from "react-intl";
-import type { AppAgentAccess, ManagedMcpAuthMode, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientSetup, ManagedMcpToolCatalogEntry } from "@botiverse/raft-shared";
+import type { AppAgentAccess, ManagedMcpAuthMode, ManagedMcpOAuthClientMode, ManagedMcpOAuthClientSetup, ManagedMcpToolCatalogEntry, McpAppStatusReason } from "@botiverse/raft-shared";
 import { refusalCodeOf, refusalSentenceOf } from "../../../utils/apiErrorResponse";
+import { MCP_LEGACY_WRITE_RETIRED_CODE } from "./accountModel/mcpLegacyWriteRetired";
+import { MCP_APP_REASON_COPY, mcpAppStatusReason } from "../../../features/apps/mcpAppStatusReason";
+import { getDomainFromUrl } from "../../../features/apps/connected-apps/getDomainFromUrl";
 import type { MessageId } from "../../../i18n/messages";
 
 /** The parts an App view says it has (`sections`). */
@@ -21,10 +24,163 @@ export interface McpProbeResult {
   outcome: McpProbeOutcome;
   latencyMs: number | null;
   serverInfo?: { protocolVersion: string; name?: string; version?: string };
-  tools?: { count: number; names: string[] };
+  /**
+   * `items`: each tool as the App view's `server.tools` shows it (name; title and description only when the server
+   * sent them), optional because a server older than the field answers without it.
+   */
+  tools?: { count: number; names: string[]; items?: Array<{ name: string; title?: string; description?: string }> };
   oauth?: { issuer: string; registration: McpOAuthRegistration; scopes: string[] };
   suggestedHeaderNames?: string[];
+  /** What the server says about itself, present only when its handshake works without a sign-in (list-02). */
+  suggested?: McpServerSuggestion;
   error?: { code: string; message: string };
+}
+
+/**
+ * What an MCP server said about itself in its handshake (list-02), as the web keeps it: the probe's `suggested`, and
+ * an App manager's App view `server.suggested` (server: services/managedMcpServerSuggestion.ts `McpServerSuggestion`).
+ * Third-party text the server already made plain (one-line names, length caps, https only); shown only as React text,
+ * never as HTML or Markdown, and never written to the App's profile without a person's press.
+ *
+ * Two of the server's fields never get here (`mcpSuggestionForWeb` drops them where the answer arrives):
+ * - `instructions`: how to use the server, written for a model. Nothing in the web reads or shows it.
+ * - `iconUrl`: the browser never loads it (no img, CSS or link, https or data:). Only whether there is one is kept
+ *   (`hasIcon`); `POST /mcp/apps/:id/logo/server-icon` fetches it server-side and stores it as the App's logo.
+ */
+export interface McpServerSuggestion {
+  /** `serverInfo.name` (the server falls back to its title). One line. */
+  name: string;
+  /** `serverInfo.title`, when it differs from the name. One line. */
+  title?: string;
+  /** `serverInfo.description`. Plain text, line breaks kept. */
+  description?: string;
+  /** `serverInfo.websiteUrl`: an https URL, as the App's homepage takes it. */
+  websiteUrl?: string;
+  /** The server suggested an icon Raft may fetch for the App's logo. */
+  hasIcon: boolean;
+}
+
+/**
+ * `suggested` as the server sends it (services/managedMcpServerSuggestion.ts `McpServerSuggestion`). Only
+ * `mcpSuggestionForWeb` reads it: no component state holds this shape.
+ */
+export interface McpServerSuggestionWire {
+  name: string;
+  title?: string;
+  description?: string;
+  instructions?: string;
+  websiteUrl?: string;
+  iconUrl?: string;
+}
+
+/** An App view as the server sends it: its `server.suggested` not yet filtered. Pass it through `mcpAppViewForWeb`. */
+export type McpAppViewWire = Omit<McpAppView, "server"> & {
+  server: Omit<McpAppView["server"], "suggested"> & { suggested?: McpServerSuggestionWire | null };
+};
+
+/** `POST /mcp/probe`'s answer as the server sends it. Pass it through `mcpProbeForWeb`. */
+export type McpProbeWire = Omit<McpProbeResult, "suggested"> & { suggested?: McpServerSuggestionWire };
+
+// The server caps suggested text to the App profile's own limits (slock #17669), so the web takes it as given; a save
+// it still refuses says why in the details' error line.
+function suggestedString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text || undefined;
+}
+
+/** An https URL as the App's homepage stores it (the server refuses any other scheme there), else undefined. */
+function suggestedWebsite(value: unknown): string | undefined {
+  const text = suggestedString(value);
+  if (!text) return undefined;
+  try {
+    const url = new URL(text);
+    return url.protocol === "https:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The web's copy of a server's suggestion, from the server's answer: only the fields the web may use, so its
+ * `instructions` and its icon's address never reach a component's state. Null when it names nothing.
+ */
+export function mcpSuggestionForWeb(raw: unknown): McpServerSuggestion | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const answer = raw as Record<string, unknown>;
+  const name = suggestedString(answer.name);
+  if (!name) return null;
+  const title = suggestedString(answer.title);
+  const description = suggestedString(answer.description);
+  const websiteUrl = suggestedWebsite(answer.websiteUrl);
+  return {
+    name,
+    ...(title ? { title } : {}),
+    ...(description ? { description } : {}),
+    ...(websiteUrl ? { websiteUrl } : {}),
+    hasIcon: suggestedString(answer.iconUrl) !== undefined,
+  };
+}
+
+/** `POST /mcp/probe`'s answer with its suggestion as the web keeps it (`mcpSuggestionForWeb`). */
+export function mcpProbeForWeb(probe: McpProbeWire): McpProbeResult {
+  const { suggested, ...rest } = probe;
+  const kept = mcpSuggestionForWeb(suggested);
+  return kept ? { ...rest, suggested: kept } : rest;
+}
+
+/**
+ * An App view with its suggestion as the web keeps it (`mcpSuggestionForWeb`). Every call that answers an App view
+ * types its answer as `McpAppViewWire`, which isn't an `McpAppView` until it passes here.
+ */
+export function mcpAppViewForWeb(view: McpAppViewWire): McpAppView {
+  const { suggested, ...server } = view.server;
+  return { ...view, server: suggested === undefined ? server : { ...server, suggested: mcpSuggestionForWeb(suggested) } };
+}
+
+/** The name a suggestion gives the App: its title, else its name. */
+export function suggestedAppName(suggested: McpServerSuggestion | null | undefined): string | undefined {
+  return suggested?.title || suggested?.name || undefined;
+}
+
+/**
+ * What "Use its details" fills in from the server's suggestion (Kirby, #wg-apps-ux:#53): only what the App manager
+ * hasn't set themselves. Its `profile` fields are written in one PATCH (`name` in a request of its own, so a name
+ * that is refused leaves the others applied); `icon`: the server's icon is stored as the logo
+ * (`POST /mcp/apps/:id/logo/server-icon`).
+ */
+export interface McpSuggestionOffer {
+  /** The suggested name, while the App's name is still one the add flow fell back to (its handshake's name or its host). */
+  name?: string;
+  /** The suggested description, while the App has none. */
+  description?: string;
+  /** The suggested website, while the App has none. */
+  homepageUrl?: string;
+  /** The server suggested an icon, the App has no logo, and the icon wasn't refused as unusable (`iconUnavailable`). */
+  icon: boolean;
+}
+
+/** The names the add flow falls back to when the server suggests none: its handshake's `serverInfo.name`, else its host. */
+function fallbackAppNames(view: McpAppView): string[] {
+  return [view.server.serverInfo?.name?.trim(), getDomainFromUrl(view.server.endpointUrl)].filter((name): name is string => Boolean(name));
+}
+
+/**
+ * What an App manager's view offers to fill in from the server's suggestion (`McpSuggestionOffer`), or null when
+ * nothing is left to offer: a field the manager set themselves is never offered.
+ */
+export function mcpSuggestionOffer(view: McpAppView, { iconUnavailable = false }: { iconUnavailable?: boolean } = {}): McpSuggestionOffer | null {
+  const suggested = view.viewer.canManage ? view.server.suggested : null;
+  if (!suggested) return null;
+  const name = suggestedAppName(suggested);
+  const currentName = view.profile.name.trim();
+  const offer: McpSuggestionOffer = {
+    ...(name && name !== currentName && fallbackAppNames(view).includes(currentName) ? { name } : {}),
+    ...(suggested.description && !view.profile.description?.trim() ? { description: suggested.description } : {}),
+    ...(suggested.websiteUrl && !view.profile.homepageUrl?.trim() ? { homepageUrl: suggested.websiteUrl } : {}),
+    icon: suggested.hasIcon && !view.profile.logoUrl && !iconUnavailable,
+  };
+  return offer.name || offer.description || offer.homepageUrl || offer.icon ? offer : null;
 }
 
 export type McpConnectionStatus = "ready" | "pending" | "needs_auth" | "expired" | "error";
@@ -57,8 +213,12 @@ export interface McpConnectionView {
 /** RFC 087: a shared account (the admins') or a personal one (a member's own). */
 export type McpAccountKind = "shared" | "personal";
 
-/** A person on a Connection (who signed it in, whose own account it is), and whether they left the server. */
-export type McpUserRef = { userId: string; departed: boolean; displayName?: string | null } | null;
+/**
+ * A person on a Connection (who signed it in, whose own account it is), and whether they left the server.
+ * `signedInAt` (a `signedInBy` only): when they last signed it in or saved its key; kept while the sign-in is
+ * expired; null when no record says (absent from older servers).
+ */
+export type McpUserRef = { userId: string; departed: boolean; displayName?: string | null; signedInAt?: string | null } | null;
 
 /**
  * The account one Agent uses for an App now (App view `myAgents`, R15). `connectionId` only when the
@@ -96,6 +256,11 @@ export interface McpAppView {
     authKind: ManagedMcpAuthMode;
     requiredHeaderNames: string[];
     serverInfo: { protocolVersion: string; name?: string; version?: string } | null;
+    /**
+     * What the server said about itself in its last handshake (list-02): App managers only, null for anyone else or
+     * when it said nothing usable; absent from older servers. Read through `mcpAppViewForWeb`.
+     */
+    suggested?: McpServerSuggestion | null;
     authProbe: { issuer: string; registration: McpOAuthRegistration; scopes: string[] } | null;
     /** Raft has its own OAuth client for this provider here (absent from older servers: false). */
     raftOAuthClient?: boolean;
@@ -103,7 +268,16 @@ export interface McpAppView {
     oauthClientMode?: ManagedMcpOAuthClientMode | null;
     /** The template's steps for registering a client by hand (absent from older servers: none). */
     oauthClientSetup?: ManagedMcpOAuthClientSetup | null;
-    health: { status: "reachable" | "unreachable" | "unknown"; checkedAt: string | null; error: string | null; latencyMs: number | null };
+    /**
+     * A recommended App's setup note: what to know before signing in. Show it only where an account is connected,
+     * never as the App's description. Plain text. Null when there is none; absent from older servers.
+     */
+    setupNote?: string | null;
+    /**
+     * `reason`: why the App can't be used now, for every viewer (`McpAppStatusReason`, worded by
+     * features/apps/mcpAppStatusReason.ts); null when it can be or isn't checked yet; absent from older servers.
+     */
+    health: { status: "reachable" | "unreachable" | "unknown"; checkedAt: string | null; error: string | null; latencyMs: number | null; reason?: McpAppStatusReason | null };
     toolCount: number;
     /** `annotations`: the tool's boolean hints; absent when it declared none (or from older servers). */
     tools: Array<{ name: string; title?: string; description?: string; annotations?: ManagedMcpToolCatalogEntry["annotations"] }>;
@@ -285,6 +459,54 @@ export function sameHeaderNames(left: string[], right: string[]): boolean {
   return a.length === b.length && a.every((name, index) => name === b[index]);
 }
 
+/**
+ * Removal: once no web build can meet a server older than slock#17645 (the first release after it ships), delete this
+ * and mcpAppHealthReason's fallback, with the "older server" case in tests/mcpAppAutoCheck.behavior.test.tsx.
+ * For a server older than `health.reason` only (mcpAppHealthReason): an OAuth App whose server check has nothing to
+ * sign in with (accounts-03): no default team account, or one that needs signing in again, and no tools read by an
+ * earlier check. Its status then says to sign in, not that the server is down: the check signs in with that account,
+ * so it can't tell. Only an App manager's view can tell (the server sends the default account to them alone).
+ */
+export function mcpAppNeedsSignInToCheck(view: McpAppView): boolean {
+  if (!view.viewer.canManage || view.server.authKind !== "oauth") return false;
+  if (view.server.health.status === "reachable" || view.server.tools.length > 0) return false;
+  if (view.defaultConnectionId === null) return true;
+  const defaultAccount = view.connections.find((connection) => connection.id === view.defaultConnectionId);
+  return defaultAccount === undefined || defaultAccount.status !== "ready";
+}
+
+/**
+ * Why the App can't be used now, as its details say it: the server's `health.reason` (every viewer's; a reason this
+ * web has no words for reads as none). An older server sends none: an App manager's view that needs a sign-in to be
+ * checked reads as `needs_sign_in`, a failed check as `unreachable`, as before.
+ */
+export function mcpAppHealthReason(view: McpAppView): McpAppStatusReason | null {
+  const { health } = view.server;
+  if (health.reason !== undefined) return mcpAppStatusReason(health.reason);
+  if (mcpAppNeedsSignInToCheck(view)) return "needs_sign_in";
+  return health.status === "unreachable" ? "unreachable" : null;
+}
+
+const HEALTH_MESSAGE_ID: Record<McpAppView["server"]["health"]["status"], MessageId> = {
+  reachable: "settings.mcpApp.server.healthReachable",
+  unreachable: "settings.mcpApp.server.healthUnreachable",
+  unknown: "settings.mcpApp.server.healthUnknown",
+};
+
+/**
+ * The App's status in a word: why it can't be used (its reason, in the words the Apps list's card uses), else
+ * whether its server answered.
+ */
+export function mcpAppHealthWordId(view: McpAppView): MessageId {
+  const reason = mcpAppHealthReason(view);
+  if (reason) return MCP_APP_REASON_COPY[reason].status;
+  const { health } = view.server;
+  // The server says nothing stops it (the viewer's own account works, say) while its last check, made with the
+  // default, failed: not "Unreachable", which the reason would have said; the neutral word (Kirby, #wg-apps-ux:#51).
+  if (health.reason !== undefined && health.status === "unreachable") return HEALTH_MESSAGE_ID.unknown;
+  return HEALTH_MESSAGE_ID[health.status];
+}
+
 export function profileDraftFromView(view: McpAppView): McpAppProfileDraft {
   return {
     name: view.profile.name,
@@ -338,10 +560,29 @@ const OAUTH_START_SENTENCE_IDS: Readonly<Record<string, MessageId>> = {
 // The provider's OAuth error code as the server sends it (`oauthError`, a fixed list or `oauth_error`).
 const OAUTH_ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
 
+/** The sign-in start refusals a registered client is the only way past: automatic registration refused or unsupported. */
+const REGISTRATION_REFUSED_CODES: ReadonlySet<string> = new Set([
+  "managed_mcp_oauth_registration_rejected",
+  "managed_mcp_oauth_client_registration_unsupported",
+]);
+
+/**
+ * A sign-in that couldn't start because automatic registration can't be used: the provider refused it
+ * (`managed_mcp_oauth_registration_rejected`) or doesn't support it (`managed_mcp_oauth_client_registration_unsupported`).
+ * Both sentences say to use a registered client, which the Connect dialog then offers (cindyz, accounts-08). Any other
+ * failure, a closed popup included, is not this.
+ */
+export function mcpOAuthRegistrationRefused(error: unknown): boolean {
+  const code = refusalCodeOf((error as { response?: { data?: unknown } } | null)?.response?.data);
+  return code !== undefined && REGISTRATION_REFUSED_CODES.has(code);
+}
+
 export function mcpAppErrorMessage(error: unknown, formatMessage: IntlShape["formatMessage"]): string {
   if (error instanceof McpOAuthUnsafeUrlError) return formatMessage({ id: "settings.mcpApp.error.oauthUnsafeUrl" });
   const data = (error as { response?: { data?: unknown } } | null)?.response?.data;
   const code = refusalCodeOf(data);
+  // A retired older write already says where it went (mcpLegacyWriteRetired's notice): no error line of its own.
+  if (code === MCP_LEGACY_WRITE_RETIRED_CODE) return "";
   if (code === "managed_mcp_oauth_registration_rejected") {
     const oauthError = (data as { oauthError?: unknown }).oauthError;
     return typeof oauthError === "string" && OAUTH_ERROR_CODE.test(oauthError) && oauthError !== "oauth_error"

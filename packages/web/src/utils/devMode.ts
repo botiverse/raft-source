@@ -7,25 +7,25 @@ export const SLOCKDEV_EMAIL = import.meta.env?.VITE_SLOCKDEV_EMAIL?.trim() || "d
 // tab: a fresh tab still gets the convenience.
 export const SLOCKDEV_MANUAL_LOGOUT_KEY = "slockdev_manual_logout";
 
-export function markSlockdevManualLogout(storage: Pick<Storage, "setItem"> | undefined = globalThis.sessionStorage) {
+export function markSlockdevManualLogout(storage?: Pick<Storage, "setItem">) {
   try {
-    storage?.setItem(SLOCKDEV_MANUAL_LOGOUT_KEY, "1");
+    (storage ?? globalThis.sessionStorage)?.setItem(SLOCKDEV_MANUAL_LOGOUT_KEY, "1");
   } catch {
     // Storage can be unavailable (private mode); the auto-login is a convenience, not a contract.
   }
 }
 
-export function clearSlockdevManualLogout(storage: Pick<Storage, "removeItem"> | undefined = globalThis.sessionStorage) {
+export function clearSlockdevManualLogout(storage?: Pick<Storage, "removeItem">) {
   try {
-    storage?.removeItem(SLOCKDEV_MANUAL_LOGOUT_KEY);
+    (storage ?? globalThis.sessionStorage)?.removeItem(SLOCKDEV_MANUAL_LOGOUT_KEY);
   } catch {
     // ignore
   }
 }
 
-export function hasSlockdevManualLogout(storage: Pick<Storage, "getItem"> | undefined = globalThis.sessionStorage): boolean {
+export function hasSlockdevManualLogout(storage?: Pick<Storage, "getItem">): boolean {
   try {
-    return storage?.getItem(SLOCKDEV_MANUAL_LOGOUT_KEY) === "1";
+    return (storage ?? globalThis.sessionStorage)?.getItem(SLOCKDEV_MANUAL_LOGOUT_KEY) === "1";
   } catch {
     return false;
   }

@@ -4,8 +4,10 @@
 
 import type { SenderMentionDeliveryOutcome, SenderMentionDeliveryReasonCategory } from "../agentApiContract";
 import { formatAgentReplyAffordance } from "../agentInbox";
-import { formatHint, formatHintFlag, formatHintName, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
-import { foldAgentOneLineText } from "../agentMessageText";
+import { formatHint, formatHintFlag, formatHintName, RAFT_HINTS, shellWord, type RaftHintStyle } from "../agentOps/hint";
+import { foldAgentOneLineText, replaceAgentLineBreaks } from "../agentMessageText";
+import { raftHoldsLineBreak } from "./attachedFramesWrite";
+import { IM_MEMBER_MENTIONS_PER_MESSAGE_MAX } from "../externalMemberMentions";
 import { formatNotStartedAgentLine, formatNotStartedTaskAssigneeLine, formatRetiredRuntimeAgentLine } from "./server";
 
 export type AgentMentionActionKind = "notify" | "add";
@@ -84,6 +86,11 @@ function formatActionCommands(action: AgentPendingMentionAction, style: RaftHint
   return actionVerbs(action).map((verb) => `  ${verb}: ${formatHint(RAFT_HINTS.mentionAction(verb, action.resolutionId), style)}`);
 }
 
+/** A field of the Server's answer (a handle, a reason, an id), on one line: the receipts below print each on a line of Raft's. */
+function one(value: unknown): string {
+  return replaceAgentLineBreaks(String(value), " ");
+}
+
 function formatAuthoredMentionToken(targetHandle: string): string {
   return targetHandle.startsWith("@") ? targetHandle : `@${targetHandle}`;
 }
@@ -141,15 +148,15 @@ export function normalizeAgentPendingMentionActions(data: unknown): AgentPending
   return raw
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map((item) => ({
-      resolutionId: String(item.resolutionId ?? item.id ?? ""),
-      messageId: String(item.messageId ?? ""),
-      targetType: String(item.targetType ?? "unknown"),
-      targetHandle: String(item.targetHandle ?? ""),
-      reason: String(item.reason ?? "Mention target was not notified at send time."),
+      resolutionId: one(item.resolutionId ?? item.id ?? ""),
+      messageId: one(item.messageId ?? ""),
+      targetType: one(item.targetType ?? "unknown"),
+      targetHandle: one(item.targetHandle ?? ""),
+      reason: one(item.reason ?? "Mention target was not notified at send time."),
       availableActions: Array.isArray(item.availableActions)
-        ? item.availableActions.map(String)
+        ? item.availableActions.map(one)
         : [],
-      expiresAt: typeof item.expiresAt === "string" ? item.expiresAt : null,
+      expiresAt: typeof item.expiresAt === "string" ? one(item.expiresAt) : null,
     }))
     .filter((item) => item.resolutionId.length > 0);
 }
@@ -160,7 +167,7 @@ export function normalizeAgentUnresolvedMentionHandles(data: unknown): string[] 
   return Array.from(new Set(
     value.unresolvedMentionHandles
       .filter((handle): handle is string => typeof handle === "string")
-      .map((handle) => handle.trim())
+      .map((handle) => one(handle).trim())
       .filter(Boolean),
   ));
 }
@@ -249,15 +256,154 @@ export function formatAgentNotStartedTaskAssigneeLines(agents: readonly AgentNot
     .join("\n");
 }
 
+/** Where a receipt's IM member lines point for the channel's members: the send's own target, in the agent's style. */
+export interface AgentImMemberMentionLineOptions {
+  /** The conversation the message was sent to, as the sender named it; a placeholder when absent. */
+  membersTarget?: string | null;
+  style?: RaftHintStyle;
+}
+
 /**
  * A send receipt's delivery lines: the agents it was delivered to, then one
  * line per agent it reached that can't start. Empty when there is neither.
  */
-export function formatAgentSendDeliveryLines(data: unknown): string {
+export function formatAgentSendDeliveryLines(data: unknown, options: AgentImMemberMentionLineOptions = {}): string {
   return [
     formatAgentDeliveredToAgentsLine(normalizeAgentDeliveredToAgents(data)),
     formatAgentNotStartedAgentsLines(normalizeAgentNotStartedAgents(data)),
+    formatAgentImMemberMentionLines(normalizeAgentImMemberMentions(data), options),
   ].filter(Boolean).join("\n");
+}
+
+/**
+ * Where each `@` of a Slack/Feishu member in the sender's own send landed
+ * (`imMemberMentions`, design #botiverse-raft-IM-bridge:#82): told to the
+ * sender only. A member is named by display name (the projection id stays in
+ * the data, not the line), never by the IM's own id.
+ */
+export type AgentImMemberMention =
+  | { label: string; status: "notified"; provider: "slack" | "feishu"; member: { projectionId: string; displayName: string } }
+  | {
+    label: string;
+    status: "not_notified";
+    reason: "write_marked_form" | "no_current_member" | "ambiguous" | "per_message_limit" | "not_bridged_to_provider" | "label_not_in_message" | "old_label";
+    /** The provider this channel is bridged to (every reason but `ambiguous`; absent from older Servers). */
+    provider?: "slack" | "feishu";
+    candidates?: Array<{ projectionId: string; displayName: string }>;
+    /** `old_label`: the `@名字（Slack）` to write instead, when the name fits one current member. */
+    write?: string;
+  };
+
+const IM_PROVIDER_NAMES = { slack: "Slack", feishu: "Feishu" } as const;
+const IM_OTHER_PROVIDER = { slack: "feishu", feishu: "slack" } as const;
+/** `--im-query` takes at most this many characters (`raft channel members`). */
+const IM_QUERY_MAX = 80;
+
+/** The provider by name, or "Slack/Feishu" when the receipt does not say which (Sage c6: never "IM"). */
+function imProviderName(provider: "slack" | "feishu" | undefined): string {
+  return provider ? IM_PROVIDER_NAMES[provider] : "Slack/Feishu";
+}
+
+/** The name a label writes, without `@` and the `（Slack）` / `（飞书）` marker: what `--im-query` looks for. */
+function imLabelName(label: string): string {
+  return foldAgentOneLineText(label).trim().replace(/^@/u, "").replace(/[（(][^（）()]*[）)]$/u, "").trim();
+}
+const IM_MENTION_REASONS = new Set(["write_marked_form", "no_current_member", "ambiguous", "per_message_limit", "not_bridged_to_provider", "label_not_in_message", "old_label"]);
+
+function imMemberOf(value: unknown): { projectionId: string; displayName: string } | null {
+  const member = value as { projectionId?: unknown; displayName?: unknown } | null;
+  return typeof member?.projectionId === "string" && typeof member.displayName === "string"
+    ? { projectionId: member.projectionId, displayName: member.displayName }
+    : null;
+}
+
+export function normalizeAgentImMemberMentions(data: unknown): AgentImMemberMention[] {
+  const value = data as { imMemberMentions?: unknown } | null;
+  if (!Array.isArray(value?.imMemberMentions)) return [];
+  return value.imMemberMentions.flatMap((item): AgentImMemberMention[] => {
+    const entry = item as Record<string, unknown> | null;
+    if (!entry || typeof entry.label !== "string") return [];
+    if (entry.status === "notified" && (entry.provider === "slack" || entry.provider === "feishu")) {
+      const member = imMemberOf(entry.member);
+      return member ? [{ label: entry.label, status: "notified", provider: entry.provider, member }] : [];
+    }
+    if (entry.status === "not_notified" && typeof entry.reason === "string" && IM_MENTION_REASONS.has(entry.reason)) {
+      const candidates = Array.isArray(entry.candidates) ? entry.candidates.flatMap((candidate) => imMemberOf(candidate) ?? []) : [];
+      return [{
+        label: entry.label,
+        status: "not_notified",
+        reason: entry.reason as Extract<AgentImMemberMention, { status: "not_notified" }>["reason"],
+        ...(entry.provider === "slack" || entry.provider === "feishu" ? { provider: entry.provider } : {}),
+        ...(candidates.length > 0 ? { candidates } : {}),
+        ...(typeof entry.write === "string" && entry.write ? { write: entry.write } : {}),
+      }];
+    }
+    return [];
+  });
+}
+
+/** The label as inert text on one line: in code, so copying the line mentions no one. */
+function inertLabel(label: string): string {
+  return `\`${foldAgentOneLineText(label).replace(/`/gu, "'")}\``;
+}
+
+/**
+ * An IM member's display name, quoted on one line (Tenny #82 review): someone
+ * else's free text, so a line break or `"` in it cannot write a line of its
+ * own into the receipt the agent reads.
+ */
+export function quotedImName(name: string): string {
+  return `"${foldAgentOneLineText(name).replace(/"/gu, "'")}"`;
+}
+
+export function formatAgentImMemberMentionLines(mentions: readonly AgentImMemberMention[], options: AgentImMemberMentionLineOptions = {}): string {
+  const target = options.membersTarget && !raftHoldsLineBreak(options.membersTarget) ? options.membersTarget : "<channel>";
+  return mentions.map((mention) => {
+    const label = inertLabel(mention.label);
+    if (mention.status === "notified") {
+      return `${label} notified ${IM_PROVIDER_NAMES[mention.provider]} member ${quotedImName(mention.member.displayName)}.`;
+    }
+    switch (mention.reason) {
+      case "write_marked_form": {
+        const name = foldAgentOneLineText(mention.label).replace(/^@/u, "");
+        const marked = mention.provider === "feishu" ? [`@${name}（飞书）`] : mention.provider === "slack" ? [`@${name}（Slack）`] : [`@${name}（Slack）`, `@${name}（飞书）`];
+        return `${label} notified no one: a bare @name is a Raft account first, and this one looks like a Raft account's name. To mention the ${imProviderName(mention.provider)} member, write ${marked.map(inertLabel).join(" or ")}.`;
+      }
+      case "ambiguous": {
+        // Each candidate with the exact flag to call it (Sage #82 review): the follow-up writes the same @ again.
+        // The label is someone's IM name: one single-quoted shell word, so `$(…)`, backticks or `\` in it stay text.
+        const written = foldAgentOneLineText(mention.label);
+        const options = (mention.candidates ?? [])
+          .map((candidate) => `${quotedImName(candidate.displayName)}: --mention ${shellWord(`external:${candidate.projectionId}:${written}`)}`)
+          .join("; ");
+        return `${label} notified no one: several current members of this channel's ${imProviderName(mention.provider)} conversation have that name${options
+          ? `. To call one, send a follow-up whose text writes ${label} again, with one of: ${options}.`
+          : "."}`;
+      }
+      case "per_message_limit":
+        return `${label} notified no one: one message mentions at most ${IM_MEMBER_MENTIONS_PER_MESSAGE_MAX} ${imProviderName(mention.provider)} members. Mention the rest in a follow-up message.`;
+      case "not_bridged_to_provider":
+        // `provider` is the one this channel IS bridged to; the label named the other.
+        return mention.provider
+          ? `${label} notified no one: this channel is not bridged to ${IM_PROVIDER_NAMES[IM_OTHER_PROVIDER[mention.provider]]} (only to ${IM_PROVIDER_NAMES[mention.provider]}). Nothing to retry here.`
+          : `${label} notified no one: this channel is not bridged to the one that label names. Nothing to retry here.`;
+      case "old_label": {
+        // #botiverse-raft-IM-bridge:#86 (Sage): the old form is taught here, where it is used, not in the prompt.
+        const provider = IM_PROVIDER_NAMES[mention.provider ?? "slack"];
+        return mention.write
+          ? `${label} notified no one: that is the old way of writing a ${provider} member. If you meant to call them, send a follow-up that writes ${inertLabel(mention.write)}.`
+          : `${label} notified no one: that is the old way of writing a ${provider} member, and no one in this channel's ${provider} conversation has that name now. If you meant to call them, \`${formatHint(RAFT_HINTS.channelMembers(target), options.style)}\` lists who is there, each written the way to call them.`;
+      }
+      case "label_not_in_message":
+        return `--mention ${label} notified no one: the message does not write that name as a ${imProviderName(mention.provider)} member's @ (a bare @name that is a Raft account stays that account). Write it as @name（Slack） or @name（飞书）.`;
+      default: {
+        // The name comes from the sender's own text: a shell word via the hint (`shellWord`), on one line.
+        const name = imLabelName(mention.label);
+        const query = name && [...name].length <= IM_QUERY_MAX ? name : null;
+        return `${label} notified no one: no current member of this channel's ${imProviderName(mention.provider)} conversation has that name. To find the name to write: \`${formatHint(RAFT_HINTS.channelMembers(target, { imQuery: query }), options.style)}\``;
+      }
+    }
+  }).join("\n");
 }
 
 export function normalizeAgentMentionActionResults(data: unknown): AgentMentionActionResult[] {
@@ -271,18 +417,18 @@ export function normalizeAgentMentionActionResults(data: unknown): AgentMentionA
   return raw
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
     .map((item) => ({
-      resolutionId: String(item.resolutionId ?? item.id ?? ""),
-      status: String(item.status ?? "not_found") as AgentMentionActionResultStatus,
+      resolutionId: one(item.resolutionId ?? item.id ?? ""),
+      status: one(item.status ?? "not_found") as AgentMentionActionResultStatus,
       action: typeof item.action === "string" ? normalizeAgentMentionAction(item.action) : null,
       messageId: typeof item.messageId === "string" ? item.messageId : null,
       channelId: typeof item.channelId === "string" ? item.channelId : null,
       targetType: typeof item.targetType === "string" ? item.targetType : null,
       targetId: typeof item.targetId === "string" ? item.targetId : null,
-      targetHandle: typeof item.targetHandle === "string" ? item.targetHandle : null,
-      message: typeof item.message === "string" ? item.message : null,
-      reason: typeof item.reason === "string" ? item.reason : null,
+      targetHandle: typeof item.targetHandle === "string" ? one(item.targetHandle) : null,
+      message: typeof item.message === "string" ? one(item.message) : null,
+      reason: typeof item.reason === "string" ? one(item.reason) : null,
       dedupedResolutionIds: Array.isArray(item.dedupedResolutionIds)
-        ? item.dedupedResolutionIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        ? item.dedupedResolutionIds.filter((id): id is string => typeof id === "string" && id.length > 0).map(one)
         : [],
     }))
     .filter((item) => item.resolutionId.length > 0);
@@ -468,11 +614,12 @@ function describeDelivery(row: AgentSenderMentionDeliveryRow): string {
 /** Per-target mention delivery outcome for a message the bound agent sent. */
 export function formatAgentSenderMentionDeliveries(messageId: string, deliveries: AgentSenderMentionDeliveryRow[]): string {
   if (deliveries.length === 0) {
-    return `Message ${messageId}\n\nNo mention deliveries recorded for this message.\n`;
+    return `Message ${one(messageId)}\n\nNo mention deliveries recorded for this message.\n`;
   }
-  const lines = [`Message ${messageId} — mention delivery per target`, ""];
+  const lines = [`Message ${one(messageId)} — mention delivery per target`, ""];
   for (const row of deliveries) {
-    lines.push(`  ${row.targetHandle || "(unknown target)"}: ${describeDelivery(row)}`);
+    // The handle leads its line: as a handle (`@name`), on one line.
+    lines.push(`  ${row.targetHandle ? formatAuthoredMentionToken(one(row.targetHandle)) : "(unknown target)"}: ${describeDelivery(row)}`);
   }
   return `${lines.join("\n")}\n`;
 }

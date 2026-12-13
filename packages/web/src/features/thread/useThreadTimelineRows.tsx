@@ -29,6 +29,7 @@ import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { ParentSlotMount } from "./ParentSlotMount";
 import { THREAD_PANEL_PARENT_CLASS_NAME } from "./threadPanelChrome";
 import { threadComposerChannelId } from "./threadComposerChannel";
+import { useLocalMessageDeletesApplied } from "../../components/message/localMessageDeletes";
 
 /** Discriminator for HistoryTopState catalog keys — keep out of JSX string attrs. */
 const THREAD_HISTORY_NOUN = "replies" as const;
@@ -41,7 +42,7 @@ const THREAD_HISTORY_NOUN = "replies" as const;
  */
 // oxlint-disable react-doctor/no-adjust-state-on-prop-change, react-doctor/no-derived-state, react-doctor/no-event-handler
 export function useThreadTimelineRows({
-  messages,
+  messages: storedMessages,
   formatMessage,
   agentById,
   memberById,
@@ -115,6 +116,8 @@ export function useThreadTimelineRows({
   workerConversation?: WorkerConversationTarget | null;
   threadSelectScopedHere: boolean;
 }) {
+  // #proj-chat:#65: a delete waiting for its Undo reads as deleted; a reply hidden for me leaves the list.
+  const messages = useLocalMessageDeletesApplied(storedMessages);
   const [expandedSystemMessageGroups, setExpandedSystemMessageGroups] = useState<Set<string>>(() => new Set());
   // A task's own conversation has no first message to name; a thread does.
   const threadPaywallScope: "thread" | "task" = parentMessageId ? "thread" : "task";
@@ -314,7 +317,6 @@ export function useThreadTimelineRows({
             threadSummary={displayedParentThreadSummary}
             linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
             linkedTasks={parentSourceTasks}
-            foldDoneTasks
             previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
             previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
             channelParticipantExternalsById={externalById}

@@ -98,7 +98,7 @@ async function read(messages: unknown[]): Promise<string> {
         ok: true,
         status: 200,
         error: null,
-        data: { messages, has_more: false, has_older: false, has_newer: false },
+        data: { messages, has_more: false, has_older: false, has_newer: false, measured_writing: "frames" },
       }),
     }) as never,
   });
@@ -167,13 +167,16 @@ test("claimObservation is one-shot per (rev, context): a concurrent second claim
 test("message read: a second read in the same context prints @name only", async () => {
   context("ctx-A");
   const first = await read([maggie(1), maggie(2)]);
-  assert.match(first, /\] @Maggie — Writer\. Long profile description\.: message 1/);
-  assert.match(first, /\] @Maggie: message 2/);
+  // The description is the sender's `about` frame under the first message, and under no later one.
+  assert.match(first, /\] @Maggie: message 1\n\[raft about who=@Maggie by=self\]\n│ Writer\. Long profile description\.\n\[2\/2 /);
+  assert.match(first, /\] @Maggie: message 2\n$/);
+  assert.equal(first.split("[raft about ").length - 1, 1);
   const second = await read([maggie(1)]);
-  assert.match(second, /\] @Maggie: message 1/);
+  assert.match(second, /\] @Maggie: message 1\n$/);
+  assert.doesNotMatch(second, /\[raft about /);
   context("ctx-B");
   const third = await read([maggie(1)]);
-  assert.match(third, /\] @Maggie — Writer\. Long profile description\.: message 1/);
+  assert.match(third, /\] @Maggie: message 1\n\[raft about who=@Maggie by=self\]\n│ Writer\. Long profile description\.\n$/);
 });
 
 // task #266: a human web sender's time zone travels with the description and
@@ -184,15 +187,24 @@ const seoul = (seq: number, timezone: string | null = "Asia/Seoul") => ({ ...hum
 test("time zone: shown with the first message from a sender, then name only; a zone change shows it again", async () => {
   context("ctx-A");
   const first = await read([seoul(1), seoul(2)]);
-  assert.match(first, /\] @cindyz \(Asia\/Seoul\) — Founder: message 1/);
-  assert.match(first, /\] @cindyz: message 2/);
+  assert.match(first, /\] @cindyz \(Asia\/Seoul\): message 1\n\[raft about who=@cindyz by=self\]\n│ Founder\n\[2\/2 /);
+  assert.match(first, /\] @cindyz: message 2\n$/);
   const travelled = await read([seoul(3, "America/New_York")]);
-  assert.match(travelled, /\] @cindyz \(America\/New_York\) — Founder: message 3/);
+  assert.match(travelled, /\] @cindyz \(America\/New_York\): message 3\n\[raft about who=@cindyz by=self\]\n│ Founder\n$/);
 });
 
 test("time zone: with the gate off it is shown on every message", async () => {
   context("ctx-A", { passiveAx: false });
   const out = await read([seoul(1), seoul(2)]);
-  assert.match(out, /\] @cindyz \(Asia\/Seoul\) — Founder: message 1/);
-  assert.match(out, /\] @cindyz \(Asia\/Seoul\) — Founder: message 2/);
+  assert.match(out, /\] @cindyz \(Asia\/Seoul\): message 1\n\[raft about who=@cindyz by=self\]\n│ Founder\n\[2\/2 /);
+  assert.match(out, /\] @cindyz \(Asia\/Seoul\): message 2\n\[raft about who=@cindyz by=self\]\n│ Founder\n$/);
+});
+
+test("#wg-ax:#113: a sender marked as not a live account claims nothing for that name, in either key style", () => {
+  context("ctx-A");
+  // The deleted agent that held the name, with the very description the live one has: it is never printed, so it is not "shown".
+  const former = elideSeenSenders([{ ...maggie(1), senderNoCurrentHandle: true }, { sender_type: "agent", sender_name: "Maggie", sender_no_current_handle: true, sender_description: "Writer. Long profile description." }], AGENT);
+  assert.equal(former.messages.length, 2);
+  // The live agent of that name is still shown in full the first time, and only then by name.
+  assert.deepEqual(handles(elideSeenSenders([maggie(2), maggie(3)], AGENT).messages), ["Maggie — Writer. Long profile description.", "Maggie"]);
 });

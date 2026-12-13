@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { clearClockInterval, currentDate, setClockInterval } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { getAppSumoConfig } from "./appSumoConfig";
@@ -9,7 +10,9 @@ import { inspectStripeBillingForAppSumo } from "./billingService";
 export function startAppSumoReconciliationWorker() {
   let running: Promise<void> | null = null;
   let stopped = false;
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running || stopped) return;
     const config = getAppSumoConfig();
     if (!config) return;

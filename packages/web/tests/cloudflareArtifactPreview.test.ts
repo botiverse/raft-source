@@ -206,10 +206,12 @@ describe("public Artifact page preview head", () => {
       `<p>Markdown version: <a href="${base}/index.md">${base}/index.md</a></p>`,
       "</article>",
     ].join("\n"));
-    // The app mounts with createRoot (replacing the root's children), never hydrateRoot.
-    const main = readFileSync(resolve(webRoot, "src/main.tsx"), "utf8");
-    assert.match(main, /createRoot\(document\.getElementById\("root"\)!\)/);
-    assert.ok(!main.includes("hydrateRoot"));
+    // Both web boot entries mount with createRoot (replacing the root's children), never hydrateRoot.
+    for (const entryPath of ["src/boot/fullAppEntry.tsx", "src/boot/publicArtifactEntry.tsx"]) {
+      const entrySource = readFileSync(resolve(webRoot, entryPath), "utf8");
+      assert.match(entrySource, /createRoot\(document\.getElementById\("root"\)!\)/, entryPath);
+      assert.ok(!entrySource.includes("hydrateRoot"), entryPath);
+    }
     assert.match(readFileSync(resolve(webRoot, "index.html"), "utf8"), /<div id="root"[^>]*><\/div>/);
   });
 

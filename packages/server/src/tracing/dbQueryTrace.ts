@@ -1,4 +1,5 @@
 import type { TraceAttributes } from "@botiverse/raft-shared";
+import { runWithShadowQueryName } from "../db/risingwaveShadowContext";
 
 export type DbQueryTracer = <T>(
   queryName: string,
@@ -7,4 +8,5 @@ export type DbQueryTracer = <T>(
   onError?: (error: unknown) => TraceAttributes | undefined,
 ) => Promise<T>;
 
-export const untracedDbQuery: DbQueryTracer = (_queryName, work) => work();
+export const untracedDbQuery: DbQueryTracer = (queryName, work) =>
+  runWithShadowQueryName(queryName, work);

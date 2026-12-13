@@ -4,6 +4,7 @@ import {
   isSocketConnected,
   reconnectSocket,
 } from "../api/socket";
+import { socketDownForMs } from "../api/socketDowntime";
 import { createMainLayoutRealtimeBridgeDriver } from "./socketBridge";
 
 export const mainLayoutRealtimeBridgeDriver = createMainLayoutRealtimeBridgeDriver({
@@ -11,4 +12,5 @@ export const mainLayoutRealtimeBridgeDriver = createMainLayoutRealtimeBridgeDriv
   reconnectSocket,
   ensureSocketConnected,
   isSocketConnected,
+  socketDownForMs: () => socketDownForMs(),
 });

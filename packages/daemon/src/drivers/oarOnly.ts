@@ -1,5 +1,5 @@
-// Runtimes that run only on the OAR host (RFC 060): Qwen Code, Qoder and
-// DeepSeek Harness have no legacy driver, only OAR's runtime. The daemon still asks a driver for the
+// Runtimes that run only on the OAR host (RFC 060): Qwen Code, Qoder,
+// DeepSeek Harness, Bottega, Muse Code and Devin CLI have no legacy driver, only OAR's runtime. The daemon still asks a driver for the
 // runtime's detection probe, its model listing and its standing prompt (the
 // OAR host builds the first input from it, agentHost/oarAgentHost.ts), so each
 // gets this driver shell. It never spawns: `oarOnly` tells the router
@@ -13,10 +13,11 @@
 import type { AvailableInstallation, ModelEntry, Runtime, UnsupportedInstallation, VersionUnsupportedInstallation } from "@botiverse/oar";
 import type { AgentConfig, AxSurfaceText, RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 import { loadOarRuntime, type OarOnlyRuntimeId } from "../oarLoader";
+import { withRaftRuntimeFloor } from "../raftRuntimeFloor";
 import { detectModelSourceViaOar } from "../runtimeModels/oarListModels";
 import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTransport";
 import { lookupCommandOnPath, readCommandVersion, type ProbeDeps } from "./probe";
-import type { ParsedEvent, RuntimeCompactionReporting, RuntimeDriver, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
+import type { ParsedEvent, RuntimeCompactionReporting, RuntimeDriver, RuntimeModelDetectionContext, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
 
 /** The OAR-only runtimes: their ids are both Raft's and OAR's. */
 export type { OarOnlyRuntimeId };
@@ -29,8 +30,14 @@ const OAR_ONLY_MODEL_DETECTION_DEADLINE_MS = 18_000;
 interface OarOnlyRuntimeSpec {
   id: OarOnlyRuntimeId;
   displayName: string;
-  /** The executable OAR launches, looked up on PATH for detection. */
+  /** The executable OAR launches, looked up on PATH by the synchronous detection (`probe`). */
   binary: string;
+  /**
+   * The detection round (`probeAsync`) takes OAR's installation probe, the
+   * lookup the launch itself uses, instead of Raft's PATH lookup: OAR finds a
+   * copy Raft's lookup cannot see (Bottega's bundled `@botiverse/bottega`).
+   */
+  detectThroughOar?: true;
   /**
    * A resumed session takes the standing prompt of this launch: OAR passes it
    * on resume and these runtimes apply it (Qoder per OAR #466; Qwen Code 0.26
@@ -94,6 +101,68 @@ export const OAR_ONLY_RUNTIMES: Record<OarOnlyRuntimeId, OarOnlyRuntimeSpec> = {
     // Not Debian's distributed shell (`/usr/bin/dsh`), whose `--version` is no semver.
     requireSemverVersion: true,
   },
+  // #oar-raft:#79 (OAR 0.141 `bottegaRuntime`, bottega 0.3.0 or later).
+  bottega: {
+    id: "bottega",
+    displayName: "Bottega",
+    // Detection and the launch both take OAR's own lookup (OAR_BOTTEGA_BIN,
+    // the bundled `@botiverse/bottega`, PATH, then npm's global bin). The
+    // bundled copy counts only where the daemon runs under Node (from npm or
+    // source): the single-file Computer and the desktop app have no Node to
+    // run it with, so OAR skips it there and they need a global `bottega`
+    // (on PATH or in npm's global bin), which the web's Install puts there
+    // where Node and npm exist. Only an older server's in-process round still
+    // looks on PATH (`probe`).
+    binary: "bottega",
+    detectThroughOar: true,
+    // OAR refuses `systemPrompt` for bottega: the standing prompt goes as
+    // `appendSystemPrompt` (oarOnlyLaunch.ts), which a resume applies at once
+    // (`resumedSessionOptions.appendSystemPrompt.provided: "immediate"`).
+    standingPromptRefreshesOnResume: true,
+    // `bottega models --json` lists each model's own thinking levels.
+    keepReasoningEfforts: true,
+    // No compaction events: bottega repaints its own screen and OAR declares
+    // `manualCompaction: unsupported`. Raft's context reclamation stays off
+    // for it (not in wakeSessionRecycle.ts / turnEndCompaction.ts rollouts).
+    compaction: "unreported",
+    requireSemverVersion: true,
+  },
+  // #oar-raft:#102 (OAR 0.147 `museRuntime`, `muse serve` over MSP stdio).
+  muse: {
+    id: "muse",
+    displayName: "Muse Code",
+    // Detection and launch both take OAR's own lookup (`OAR_MUSE_BIN`, PATH,
+    // `MUSE_INSTALL_DIR`, `~/.local/bin/muse`); `muse --version` prints
+    // `Muse Code <semver> (<semver>-R<build>)` rather than a bare semver.
+    binary: "muse",
+    detectThroughOar: true,
+    // OAR refuses `systemPrompt` for muse: the standing prompt goes as
+    // `appendSystemPrompt` (mapped to MSP `config.developerPrompt`,
+    // oarOnlyLaunch.ts), which `session/resume` applies on every open.
+    standingPromptRefreshesOnResume: true,
+    // `museRuntime.listModels` lists each model's own reasoning efforts.
+    keepReasoningEfforts: true,
+    // OAR does not declare compaction events or `manualCompaction` for muse
+    // until verified on a real Meta account; context reclamation stays off.
+    compaction: "unreported",
+  },
+  // #oar-raft:#105 (OAR `devinRuntime`, `devin acp` over stdio).
+  devin: {
+    id: "devin",
+    displayName: "Devin CLI",
+    // Detection and launch both take OAR's own lookup (`OAR_DEVIN_BIN`, PATH,
+    // `~/.local/bin/devin`); `devin --version` prints `devin <semver>`.
+    binary: "devin",
+    detectThroughOar: true,
+    // OAR refuses both `systemPrompt` and `appendSystemPrompt` for Devin:
+    // the standing prompt rides in the first input (`standingPromptInFirstInput`),
+    // so resume updates go through `standingPromptRefresh` instead.
+    standingPromptRefreshesOnResume: false,
+    // `devinRuntime.listModels` reports `thought_level` effort options when present.
+    keepReasoningEfforts: true,
+    // OAR declares `manualCompaction: unsupported` and no compaction events for Devin.
+    compaction: "unreported",
+  },
 };
 
 /** The launch environment of an OAR-only start: Raft's CLI transport, as a driver's spawn would prepare it. */
@@ -120,11 +189,12 @@ export type OarInstallationSetupProblem = Exclude<UnsupportedInstallation, Versi
  * (`version_unsupported`, e.g. Qoder below 1.1.78 from OAR 0.115), so callers
  * say "update" rather than "not found"; one it refuses for a setup problem
  * (OarInstallationSetupProblem), so callers say what is wrong rather than
- * "not found" or "update"; or null when OAR finds none.
+ * "not found" or "update"; or null when OAR finds none. Raft's own floors
+ * apply on top of OAR's (withRaftRuntimeFloor: Bottega below 0.3.9 is too old).
  */
 export async function oarOnlyInstallation(runtime: Runtime): Promise<AvailableInstallation | UnsupportedInstallation | null> {
   if (!runtime.installation) return null;
-  const installation = await runtime.installation();
+  const installation = withRaftRuntimeFloor(runtime.id, await runtime.installation());
   return installation.kind === "not_found" ? null : installation;
 }
 
@@ -134,13 +204,47 @@ export function isOarInstallationSetupProblem(installation: AvailableInstallatio
 }
 
 /**
+ * What the runtime inventory reports for the installation OAR's probe finds
+ * (oarOnlyInstallation): availability and the version come from OAR alone.
+ * A bundled copy carries no version (OAR's `via: "bundled"` is deliberately
+ * versionless: it moves with the OAR that carries it). No diagnostic names a
+ * path (a home directory carries the user name).
+ */
+export async function probeOarOnlyInstallation(
+  id: OarOnlyRuntimeId,
+  deps: { loadRuntime?: (runtimeId: OarOnlyRuntimeId) => Promise<Runtime> } = {},
+): Promise<RuntimeProbeResult> {
+  const spec = OAR_ONLY_RUNTIMES[id];
+  let installation: AvailableInstallation | UnsupportedInstallation | null;
+  try {
+    installation = await oarOnlyInstallation(await (deps.loadRuntime ?? loadOarRuntime)(id));
+  } catch {
+    return { available: false, unavailableReason: "probe_failed", diagnostic: `${spec.displayName}'s installation could not be checked (OAR's lookup failed).` };
+  }
+  if (!installation) return { available: false, unavailableReason: "not_installed", diagnostic: `No ${spec.displayName} (${spec.binary}) was found on this machine.` };
+  if (installation.kind === "unsupported") {
+    if (installation.code === "version_unsupported") {
+      const required = installation.requiredVersion ? ` (requires ${installation.requiredVersion} or later)` : "";
+      return { available: false, unavailableReason: "unsupported_version", ...(installation.installedVersion ? { version: `${installation.installedVersion}${required}` } : {}) };
+    }
+    return { available: false, unavailableReason: "probe_failed", diagnostic: `The ${spec.displayName} found on this machine is not usable (${installation.code}).` };
+  }
+  const version = installation.via === "executable" ? installation.version : undefined;
+  return { available: true, ...(version ? { version } : {}) };
+}
+
+/**
  * Reads an OAR-only runtime's usable-now model list through OAR's `listModels`,
  * forwarding OAR's `default: true` selection so forms preselect the runtime's
  * configured default model (e.g. DSH's `agent-default-model`).
  */
 export async function detectOarOnlyModelSource(
   id: OarOnlyRuntimeId,
-  deps: { loadRuntime?: (runtimeId: OarOnlyRuntimeId) => Promise<Runtime> } = {},
+  deps: {
+    loadRuntime?: (runtimeId: OarOnlyRuntimeId) => Promise<Runtime>;
+    /** An env overlay for the listing (an agent's Environment Variables, as its launch adds them). */
+    env?: Readonly<Record<string, string>>;
+  } = {},
 ): Promise<RuntimeModelSourceOutcome> {
   const spec = OAR_ONLY_RUNTIMES[id];
   const runtime = await (deps.loadRuntime ?? loadOarRuntime)(id);
@@ -155,6 +259,7 @@ export async function detectOarOnlyModelSource(
     lister: runtime.listModels,
     installation,
     deadlineMs: OAR_ONLY_MODEL_DETECTION_DEADLINE_MS,
+    ...(deps.env ? { env: { ...deps.env } } : {}),
     label: (entry: ModelEntry) => entry.displayName ?? entry.id,
     keepReasoningEfforts: spec.keepReasoningEfforts,
     reportDefault: true,
@@ -180,11 +285,18 @@ export class OarOnlyDriver implements RuntimeDriver {
   /** OAR passes the standing prompt as the runtime's own system prompt. */
   readonly supportsNativeStandingPrompt = true;
   readonly standingPromptRefreshesOnResume: boolean;
+  /** OAR's installation probe, for a runtime detected through OAR (`detectThroughOar`); absent otherwise. */
+  readonly probeAsync?: () => Promise<RuntimeProbeResult>;
   private readonly spec: OarOnlyRuntimeSpec;
 
-  constructor(id: OarOnlyRuntimeId, private readonly probeDeps: ProbeDeps = {}) {
+  constructor(
+    id: OarOnlyRuntimeId,
+    private readonly probeDeps: ProbeDeps = {},
+    oarDeps: { loadRuntime?: (runtimeId: OarOnlyRuntimeId) => Promise<Runtime> } = {},
+  ) {
     this.spec = OAR_ONLY_RUNTIMES[id];
     this.id = id;
+    if (this.spec.detectThroughOar) this.probeAsync = () => probeOarOnlyInstallation(id, oarDeps);
     this.standingPromptRefreshesOnResume = this.spec.standingPromptRefreshesOnResume;
     this.session = {
       recovery: "resume_or_fresh",
@@ -193,6 +305,10 @@ export class OarOnlyDriver implements RuntimeDriver {
     };
   }
 
+  /**
+   * Raft's PATH lookup. The detection round prefers `probeAsync` where the
+   * runtime has it; this stays for an older server's in-process round.
+   */
   probe(): RuntimeProbeResult {
     const { command, missReason } = lookupCommandOnPath(this.spec.binary, this.probeDeps);
     if (!command) {
@@ -229,7 +345,9 @@ export class OarOnlyDriver implements RuntimeDriver {
     return buildCliTransportSystemPrompt(config, { extraCriticalRules: [] });
   }
 
-  async detectModels(): Promise<RuntimeModelSourceOutcome> {
-    return detectOarOnlyModelSource(this.id);
+  readonly detectModelsTakesEnv = true;
+
+  async detectModels(ctx?: RuntimeModelDetectionContext): Promise<RuntimeModelSourceOutcome> {
+    return detectOarOnlyModelSource(this.id, ctx?.env ? { env: ctx.env } : {});
   }
 }

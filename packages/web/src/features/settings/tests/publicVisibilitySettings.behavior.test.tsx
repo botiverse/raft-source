@@ -191,7 +191,7 @@ test("rollout flag off hides the owner surface and performs no API read", () => 
   assert.equal(reads, 0);
 });
 
-test("search access sits under 'Make this server public'; the channel list is a first-level heading after a divider", async () => {
+test("the channel list is a first-level heading after a divider, beside the 'Make this server public' group", async () => {
   // cindyz, #wg-rbac task #127: settings that only apply to a public server
   // are the public switch's second level; the channel list is about the whole
   // public server and sits beside the switch, after a divider.
@@ -201,11 +201,9 @@ test("search access sits under 'Make this server public'; the channel list is a 
   })) as typeof api.get;
 
   renderWithIntl(<PublicVisibilitySection />);
-  const searchSetting = await screen.findByTestId("public-search-setting");
-  const primary = screen.getByTestId("public-visibility-primary");
+  const primary = await screen.findByTestId("public-visibility-primary");
   const channels = screen.getByTestId("public-visibility-channels");
   assert.ok(primary.contains(screen.getByTestId("public-visibility-switch")), "the public switch heads the first group");
-  assert.ok(primary.contains(searchSetting), "search access belongs to the public switch's group");
   assert.ok(!primary.contains(channels), "the channel list is not inside that group");
   assert.ok(primary.parentElement === channels.parentElement, "the channel list is a sibling of the group: same level");
   assert.ok(primary.compareDocumentPosition(channels) & Node.DOCUMENT_POSITION_FOLLOWING, "after it");
@@ -213,11 +211,9 @@ test("search access sits under 'Make this server public'; the channel list is a 
   assert.ok(heading !== null && /Channels visible to anyone/i.test(heading.textContent ?? ""), "the channel list has a heading of the same rank as the public switch's");
   // stdrc / raft-design #703: each setting's switch centres on its whole row.
   const publicRow = screen.getByTestId("public-visibility-switch").parentElement;
-  for (const row of [publicRow, searchSetting]) {
-    assert.ok(row instanceof HTMLElement, "setting row exists");
-    assert.match(row.className, /\bitems-center\b/);
-    assert.doesNotMatch(row.className, /\bitems-start\b/);
-  }
+  assert.ok(publicRow instanceof HTMLElement, "setting row exists");
+  assert.match(publicRow.className, /\bitems-center\b/);
+  assert.doesNotMatch(publicRow.className, /\bitems-start\b/);
 });
 
 test("after the owner switches public access, the server list reloads so the public marks update at once", async () => {
@@ -237,37 +233,4 @@ test("after the owner switches public access, the server list reloads so the pub
   assert.equal(gets.filter((url) => url === "/servers").length, 0);
   fireEvent.click(toggle);
   await waitFor(() => assert.equal(gets.filter((url) => url === "/servers").length, 1, "one fresh server-list load"));
-});
-
-test("owner turns search engine access off under a public server; the switch is inert while private", async () => {
-  seed("owner");
-  let publiclyVisible = true;
-  api.get = (async () => ({
-    data: {
-      publiclyVisible,
-      publicGuestJoinEnabled: false,
-      publicSearchEnabled: true,
-      slug: "public-test",
-      exposedChannels: [],
-    },
-  })) as typeof api.get;
-  const writes: Array<{ url: string; body: unknown }> = [];
-  api.patch = (async (url: string, body: { publicSearchEnabled: boolean }) => {
-    writes.push({ url, body });
-    return { data: { publicSearchEnabled: body.publicSearchEnabled } };
-  }) as typeof api.patch;
-
-  renderWithIntl(<PublicVisibilitySection />);
-  const searchSwitch = await screen.findByTestId("public-search-switch");
-  await waitFor(() => assert.equal(searchSwitch.getAttribute("aria-checked"), "true"));
-  fireEvent.click(searchSwitch);
-  await waitFor(() => assert.equal(searchSwitch.getAttribute("aria-checked"), "false"));
-  assert.deepEqual(writes, [{ url: "/servers/server-1/public-search", body: { publicSearchEnabled: false } }]);
-
-  cleanup();
-  publiclyVisible = false;
-  renderWithIntl(<PublicVisibilitySection />);
-  const privateSwitch = await screen.findByTestId("public-search-switch");
-  await waitFor(() => assert.ok(privateSwitch.hasAttribute("disabled") || privateSwitch.getAttribute("aria-disabled") === "true"));
-  assert.equal(privateSwitch.getAttribute("aria-checked"), "false", "a private server is not shown as searchable");
 });

@@ -1,11 +1,16 @@
 import { SERVER_NAME_MAX_LENGTH, validateNewServerSlug } from "@botiverse/raft-shared";
 import { ensureHostedCindy } from "./hostedCindyService";
 import { enforceServerCreateRate } from "./serverCreateLimits";
-import { createServer } from "./serverService";
+import { oneLineNameBreakRefusal } from "./oneLineName";
+import { createServer, SERVER_NAME_NOUN } from "./serverService";
 
-/** The request is not a server that can be created: the status and message POST /api/servers answers with. */
+/**
+ * The request is not a server that can be created: the status and message POST /api/servers answers with.
+ * A name refusal carries `server_name_invalid`, as a rename's does, so a client shows the sentence under the
+ * name instead of reading an uncoded 400 as the slug's.
+ */
 export class ServerCreateInputError extends Error {
-  constructor(readonly status: 400 | 409, message: string) {
+  constructor(readonly status: 400 | 409, message: string, readonly code?: "server_name_invalid") {
     super(message);
     this.name = "ServerCreateInputError";
   }
@@ -22,9 +27,12 @@ export async function createServerAsOwner(body: unknown, ownerUserId: string): P
   const { name, slug } = (body ?? {}) as { name?: unknown; slug?: unknown };
   const trimmedName = typeof name === "string" ? name.trim() : "";
   if (!trimmedName || !slug) throw new ServerCreateInputError(400, "Name and slug are required");
+  // One line of visible text (oneLineName.ts): Raft prints a server's name into text agents read.
+  const notOneLine = oneLineNameBreakRefusal(trimmedName, SERVER_NAME_NOUN);
+  if (notOneLine) throw new ServerCreateInputError(400, notOneLine, "server_name_invalid");
   // The same bound as a rename (PATCH /api/servers/:id).
   if (trimmedName.length > SERVER_NAME_MAX_LENGTH) {
-    throw new ServerCreateInputError(400, `Name must be ${SERVER_NAME_MAX_LENGTH} characters or fewer`);
+    throw new ServerCreateInputError(400, `Name must be ${SERVER_NAME_MAX_LENGTH} characters or fewer`, "server_name_invalid");
   }
   const slugError = validateNewServerSlug(slug);
   if (slugError) throw new ServerCreateInputError(400, slugError);

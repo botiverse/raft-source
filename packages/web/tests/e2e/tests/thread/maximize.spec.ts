@@ -37,6 +37,17 @@ test("Expand (Focus Mode) fills the row with the thread, the channel at 160; Res
   const root = await side.locator('[data-slot="thread-panel-root"]').elementHandle();
   expect(root).not.toBeNull();
   const scroller = main.getByTestId("message-scroller");
+  // Where the reader is: the message first in view and its pixel offset from the view's top. Not
+  // `scrollTop`: the timeline is virtual, and rows above the view that were measured at 160 and are not
+  // mounted again at the restored width keep that size in the list's offsets until they come back into
+  // view, so `scrollTop` can differ (CI: 581 -> 607, runs 47258070190, 47275326429, 47296207761) while
+  // every pixel the reader sees is the same.
+  const viewTop = () => scroller.evaluate((node) => {
+    const top = node.getBoundingClientRect().top;
+    const row = Array.from(node.querySelectorAll<HTMLElement>("[data-timeline-message-id]"))
+      .find((el) => el.getBoundingClientRect().bottom > top + 1);
+    return row ? `${row.dataset.timelineMessageId} at ${Math.round(row.getBoundingClientRect().top - top)}px` : null;
+  });
   // The thread header can mount before the channel's initial tail layout.
   // Wait for loaded content and room for the upward gesture before sampling.
   await expect(scroller.getByText(latestMessage.content)).toBeVisible();
@@ -50,7 +61,8 @@ test("Expand (Focus Mode) fills the row with the thread, the channel at 160; Res
   await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).toBeLessThan(beforeWheel);
   await scroller.evaluate((node) => { node.scrollTop = Math.max(0, node.scrollHeight - node.clientHeight - 300); node.dispatchEvent(new Event("scroll")); });
   await page.waitForTimeout(250);
-  const originalScroll = await scroller.evaluate((node) => node.scrollTop);
+  const originalView = await viewTop();
+  expect(originalView).not.toBeNull();
   const originalWidth = (await side.boundingBox())!.width;
   const originalMain = (await main.boundingBox())!.width;
   const persistedWidth = await page.evaluate(() => localStorage.getItem("slock:threadPanelWidth"));
@@ -74,7 +86,7 @@ test("Expand (Focus Mode) fills the row with the thread, the channel at 160; Res
   await expand.click();
   await expect.poll(async () => (await side.boundingBox())!.width).toBe(originalWidth);
   expect((await main.boundingBox())!.width).toBe(originalMain);
-  await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).toBe(originalScroll);
+  await expect.poll(viewTop).toBe(originalView);
   expect(await side.locator('[data-slot="thread-panel-root"]').evaluate((node, original) => node === original, root)).toBe(true);
   expect(await page.evaluate(() => localStorage.getItem("slock:threadPanelWidth"))).toBe(persistedWidth);
   // Escape restores it too, to the pixel.

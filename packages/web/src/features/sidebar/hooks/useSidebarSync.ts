@@ -5,8 +5,8 @@ import { useHoldThenMoveTouchSensor } from "@botiverse/raft-ui/wip";
 import { sortableKeyboardCoordinates } from "@dnd-kit/sortable";
 import { useServerStore } from "../../../store/serverStore";
 import { useMessageStore } from "../../../store/messageStore";
-import { SERVER_NOTIFICATION_PREFS_UPDATED_EVENT } from "../../../store/events/notificationPrefsEvents";
 import { hasOtherServerActivityUnread } from "../../../utils/serverUnreadSummary";
+import { useServerUnreadSummaryTriggers } from "./useServerUnreadSummaryTriggers";
 import { isSidebarDisclosureRestoreState } from "../../../components/layout/sidebarChannelFocus";
 import { writeSidebarCollapsedSection, writeSidebarCustomSectionCollapsed } from "../../../components/layout/sidebarCollapsedSections";
 import type { SidebarCollapsedSection } from "../../../components/layout/sidebarCollapsedSections";
@@ -130,43 +130,7 @@ export function useSidebarSync(data: SidebarData, view: SidebarViewState) {
     });
   }, [userId]);
 
-  useEffect(() => {
-    if (!userId || serversCount === 0) return;
-
-    // No mount fetch here: App owns the single boot entry for the summary;
-    // this effect keeps only the interval + focus/visibility/prefs triggers.
-    // The 2-minute catch-all sweep below bounds OTHER servers' badge staleness
-    // (socket cannot tell us those; #8359) — live edges eager-refresh (#8294).
-    const intervalId = window.setInterval(() => {
-      loadServerUnreadSummary();
-    }, 120_000);
-    const handleFocus = () => {
-      loadServerUnreadSummary();
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        loadServerUnreadSummary();
-      }
-    };
-    const handleNotificationPrefsUpdated = () => {
-      loadServerUnreadSummary();
-    };
-
-    window.addEventListener("focus", handleFocus);
-    // Stryker disable next-line StringLiteral: pre-existing browser visibility wiring is outside the notification-prefs behavior slice.
-    document.addEventListener("visibilitychange", handleVisibility);
-    window.addEventListener(SERVER_NOTIFICATION_PREFS_UPDATED_EVENT, handleNotificationPrefsUpdated);
-    return () => {
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", handleFocus);
-      // Stryker disable next-line StringLiteral: cleanup mirrors the pre-existing browser visibility listener above.
-      document.removeEventListener("visibilitychange", handleVisibility);
-      window.removeEventListener(SERVER_NOTIFICATION_PREFS_UPDATED_EVENT, handleNotificationPrefsUpdated);
-    };
-    // Depend on the server count, not the servers array identity: a store update
-    // that merely re-hydrates the array used to tear this effect down and re-run
-    // it, re-triggering the summary fetch (the extra "wave" per refresh).
-  }, [userId, serversCount, loadServerUnreadSummary]);
+  useServerUnreadSummaryTriggers(userId, serversCount, loadServerUnreadSummary);
 
   // Refresh server unread summary eagerly when unread counters change
   // (e.g. incoming message or mark-read), instead of waiting for polling.

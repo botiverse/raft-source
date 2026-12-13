@@ -41,8 +41,10 @@ export function SsoDomainRow({ domain, canManage, onVerify, onRequestRemove }: {
 
   return (
     <div className="stack-y-3 py-3" data-testid={`sso-domain-${domain.domain}`}>
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0">
+      {/* Remove stays at the row's end on every width: the domain, its badge and its status wrap inside the
+          rest of the row instead of pushing Remove under them (one place on every row; Kirby, #triage:#710). */}
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-subhead font-semibold text-foreground break-all">{domain.domain}</span>
             {/* A live region that stays mounted, so the change to Verified is announced. */}
@@ -58,7 +60,7 @@ export function SsoDomainRow({ domain, canManage, onVerify, onRequestRemove }: {
             <div className="mt-1 flex flex-wrap items-center gap-2">
               {status ? <p className={warning ? "text-footnote text-warning-strong" : "text-footnote text-foreground-muted"}>{status}</p> : null}
               {canManage && !domain.verified ? (
-                <Button size="sm" variant="ghost" type="button" onClick={recheck} loading={checking}
+                <Button size="compact" variant="outline" type="button" onClick={recheck} loading={checking}
                   loadingLabel={formatMessage({ id: "statusLine.checking" })}
                   data-testid={`sso-domain-verify-${domain.domain}`}>
                   {formatMessage({ id: domain.lastCheckResult === "lookup_failed" ? "statusLine.retry" : "statusLine.recheck" })}
@@ -71,6 +73,7 @@ export function SsoDomainRow({ domain, canManage, onVerify, onRequestRemove }: {
           <Button
             variant="ghost" size="md"
             type="button"
+            className="shrink-0"
             onClick={handleRemove}
             data-testid={`sso-domain-remove-${domain.domain}`}
           >

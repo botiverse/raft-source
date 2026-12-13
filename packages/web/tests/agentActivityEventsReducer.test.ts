@@ -1216,3 +1216,48 @@ test("live serviceTier carrier is stored on AgentActivityState and a tier change
   assert.equal(offline.outcome, "applied");
   assert.equal(domain.store.getState().agentActivities["agent-1"]?.serviceTier, undefined);
 });
+
+test("live appliedReasoningEffort carrier is stored on AgentActivityState and a change counts as a state change", () => {
+  const domain = createAgentActivityDomain({ initialState: emptyState() });
+  const first = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 1,
+    timestamp: 100,
+    appliedReasoningEffort: "high",
+  });
+  assert.equal(first.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.appliedReasoningEffort, "high");
+
+  const second = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "working",
+    activityKind: "working",
+    activityDetail: "Starting…",
+    detailKind: "starting",
+    serverSeq: 2,
+    timestamp: 200,
+    appliedReasoningEffort: "medium",
+  });
+  assert.equal(second.outcome, "applied");
+  assert.equal(second.currentTouched, 1, "appliedReasoningEffort downgrade updates current state even when activity/detail stay the same");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.appliedReasoningEffort, "medium");
+
+  const offline = domain.store.dispatch({
+    kind: "patch:socket-activity",
+    agentId: "agent-1",
+    activity: "offline",
+    activityKind: "offline",
+    activityDetail: "",
+    detailKind: "other",
+    serverSeq: 3,
+    timestamp: 300,
+  });
+  assert.equal(offline.outcome, "applied");
+  assert.equal(domain.store.getState().agentActivities["agent-1"]?.appliedReasoningEffort, undefined);
+});

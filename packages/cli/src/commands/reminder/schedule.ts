@@ -182,7 +182,7 @@ export const reminderScheduleCommand = defineCommand(
       { flags: "--title <t>", description: "Short description of what the reminder is about" },
       { flags: "--delay-seconds <n>", description: "Preferred for relative times. Fires this many seconds from now (server-computed, timezone-safe)" },
       { flags: "--fire-at <iso>", description: "ISO-8601 UTC timestamp, e.g. 2026-04-21T09:00:00Z. Use only for absolute calendar times" },
-      { flags: "--repeat <rule>", description: "Recurrence rule: every:15m | every:2h | every:1d | daily@09:00 | weekly:mon,fri@09:00" },
+      { flags: "--repeat <rule>", description: "Recurrence rule: every:15m | every:2h | every:1d | daily@09:00 | weekly:mon,fri@09:00. A firing due on a whole minute (daily@09:00) comes a fixed delay after it, up to 5 minutes (a tenth of a short interval), so what you post for people when it fires (a 9:00 daily report) can reach them up to 5 minutes late; a snoozed firing comes at the snoozed time" },
       { flags: "--tz <iana>", description: "IANA timezone for --repeat (e.g. Asia/Shanghai). Overrides this host's timezone. In the Reminder app it also sets a one-time reminder's zone." },
       { flags: "--channel <ref>", description: "Where the --message-id message is: channel, DM, or thread (e.g. #general, dm:@alice, #general:<thread id>). Optional; in the Reminder app it is checked against the message. The fire notifies the author; to tell someone else, @mention them in a follow-up after it fires." },
       PEER_KIND_OPTION,

@@ -2497,6 +2497,16 @@ test("agent inbound token exchange requires RFC 8707 resource but identity token
 // The summary is the first line of the event's text, so
 // every universal line separator is folded, not only what `\s` matches
 // (\x1c–\x1e and NEL are not whitespace to it).
+test("an App's own agent request still takes sign-in scopes with agent:notification:write and names the resource at exchange", async ({ app }) => {
+  // Agent Login refuses this mix (dm:@Edgar:#4); POST /oauth/requests/agent keeps it.
+  const { accessToken } = await createAgentEventAccessToken(app, {
+    suffix: randomUUID(),
+    scopes: ["identity", "openid", "profile", "agent:notification:write"],
+  });
+  const posted = await postAgentEvent(app.baseUrl, accessToken, { kind: "notification", summary: "Checks passed" });
+  assert.equal(posted.status, 202, await posted.text());
+});
+
 test("a third-party event summary is folded to one line across every line separator", async ({ app }) => {
   const delivered: AgentMessage[] = [];
   app.app.set("agentOrchestrator", {

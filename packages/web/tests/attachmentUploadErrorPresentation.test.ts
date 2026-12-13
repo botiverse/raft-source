@@ -8,7 +8,7 @@ import {
 } from "../src/utils/attachmentUploadErrorPresentation";
 import { AttachmentUploadClientError } from "../src/utils/directAttachmentUpload";
 
-test("upload stall and storage-timeout reasons resolve through the active locale", () => {
+test("upload failure reasons resolve through the active locale", () => {
   const zh = createIntl({ locale: "zh-cn", messages: mergedMessages("zh-cn") }).formatMessage;
 
   assert.equal(
@@ -20,7 +20,15 @@ test("upload stall and storage-timeout reasons resolve through the active locale
   );
   assert.equal(
     formatAttachmentUploadServerError("Attachment storage timed out", zh),
-    "文件已传到 Raft，但保存超时。",
+    "没能上传这个文件。",
+  );
+  assert.equal(
+    formatAttachmentUploadClientError(
+      new AttachmentUploadClientError("UPLOAD_OBJECT_PUT_FAILED", "Direct upload failed with HTTP 403", true),
+      zh,
+    ),
+    "没能上传这个文件。",
+    "an upload step's own failure (and its HTTP status) stays off the screen",
   );
   assert.equal(
     formatAttachmentUploadServerError("A future server reason", zh),

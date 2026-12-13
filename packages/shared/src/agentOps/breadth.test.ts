@@ -67,7 +67,7 @@ test("tasks: list renders the CLI board, create points at the task thread, held 
   assert.equal(board.ok && board.state, "board");
   if (board.ok) {
     assert.match(board.text, /^## Task Board for #proj-sdk \(2 tasks\)/);
-    assert.match(board.text, /#1 \[in_progress\] → @Grace \(by @tygg\) msg=4bb76880 Current title: design/);
+    assert.match(board.text, /\n#1 \[in_progress\] → @Grace \(by @tygg\) msg=4bb76880\n  │ design\n#2 \[todo\] \(by @tygg\)\n  │ review$/);
     assert.deepEqual(board.next?.args, { target: "#proj-sdk", taskNumbers: [2] }, "an open todo task is the next thing to claim");
   }
   const invalid = await listTasks(api, {});
@@ -231,7 +231,7 @@ test("server info: summary by default, paged sections with the CLI's More: line,
   assert.equal(page.ok && page.data.page?.total, 2);
   if (page.ok) {
     assert.match(page.text, /^## Server Channels\n/);
-    assert.match(page.text, /#general \[public, joined\] — everyone\nShowing 1-1 of 2\.\nMore: raft server info --channels --offset 1 --limit 1\n$/);
+    assert.match(page.text, /\n#general \[public, joined\]\n  │ everyone\nShowing 1-1 of 2\.\nMore: raft server info --channels --offset 1 --limit 1\n$/);
     assert.deepEqual(page.next?.args, { view: "channels", offset: 1, limit: 1 });
   }
   const last = await serverInfo(api, { view: "channels", limit: 1, offset: 1 });
@@ -240,7 +240,7 @@ test("server info: summary by default, paged sections with the CLI's More: line,
   const profile = await showProfile(api);
   assert.equal(profile.ok && profile.state, "profile");
   if (profile.ok) {
-    assert.match(profile.text, /^## Profile\n\n- Type: agent\n- Handle: @grace\n- Display Name: Grace\n/);
+    assert.match(profile.text, /^## Profile\n\n- Type: agent\n- Handle: @grace\n- Display Name:\n {2}│ Grace\n/);
     assert.match(profile.text, /- Runtime: Claude Code\n/, "the CLI's runtime display name, from the shared catalog");
   }
 });
@@ -256,7 +256,7 @@ test("server info: view computers pages each Computer with its agents; null is o
 
   const page = await serverInfo(api, { view: "computers", limit: 1 });
   assert.ok(page.ok);
-  assert.equal(page.text, "## Server Computers\n\nEach description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.\n\"mac-mini\" (online) — Browser QA only.\n  Agents: @Tenny\nShowing 1-1 of 2.\nMore: raft server info --computers --offset 1 --limit 1\n");
+  assert.equal(page.text, "## Server Computers\n\nEach description is written by whoever set up that Computer; usage rules in it apply to any work you ask its agents to do, even when someone in a channel names that Computer.\nComputer (online)\n  name:\n  │ mac-mini\n  description:\n  │ Browser QA only.\n  Agents: @Tenny\nShowing 1-1 of 2.\nMore: raft server info --computers --offset 1 --limit 1\n");
   assert.deepEqual(page.next?.args, { view: "computers", offset: 1, limit: 1 });
   const tool = await serverInfo(api, { view: "computers", limit: 1 }, { hints: "tool" });
   assert.ok(tool.ok);
@@ -266,7 +266,7 @@ test("server info: view computers pages each Computer with its agents; null is o
 
   const agents = await serverInfo(api, { view: "agents" });
   assert.ok(agents.ok);
-  assert.match(agents.text, /^@Tenny \(online\) \(admin\) \[computer: "mac-mini"\]$/m);
+  assert.match(agents.text, /^@Tenny \(online\) \(admin\) \[computer=online\]$/m);
   const summary = await serverInfo(api);
   assert.ok(summary.ok);
   assert.match(summary.text, /Humans: 1\nComputers: 2\n/);
@@ -310,7 +310,7 @@ test("server info: archived channels are counted under the default list, listed 
   const archived = await serverInfo(api, { view: "channels", archived: true });
   assert.ok(archived.ok);
   if (archived.ok) {
-    assert.match(archived.text, /#proj-task \[public, joined, archived\] — old home\nShowing 1-1 of 1\.\n$/);
+    assert.match(archived.text, /\n#proj-task \[public, joined, archived\]\n  │ old home\nShowing 1-1 of 1\.\n$/);
   }
   const found = await serverInfo(api, { view: "channels", query: "task" });
   assert.ok(found.ok && found.data.page?.total === 1 && found.text.includes("#proj-task [public, joined, archived]"));

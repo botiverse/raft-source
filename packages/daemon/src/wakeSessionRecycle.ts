@@ -1,7 +1,8 @@
 import { open, stat } from "node:fs/promises";
 import os from "node:os";
 import type { ContextUsageCapability } from "@botiverse/oar";
-import type { AgentConfig, TrajectoryEntry } from "@botiverse/raft-shared";
+import { formatAgentMessageTaskRef, type AgentConfig, type AgentMessage, type TrajectoryEntry } from "@botiverse/raft-shared";
+import { formatAgentMessageVisibleTarget } from "./agentVisibleDeliveryLedger";
 import { resolveRuntimeSessionRef } from "./drivers/index";
 import { logger } from "./logger";
 import { compareRuntimeCliVersions } from "./runtimeCliVersionTracker";
@@ -9,7 +10,7 @@ import type { AxSurfaceText } from "@botiverse/raft-shared";
 import { axSurface, composeAxSurfaces, formatInterruptedTurnNote, type InterruptedTurnContinuity } from "./agentRuntimeInput";
 import type { InterruptedTurnRecord } from "./interruptedTurnStore";
 import { WAKE_SECTION_BREAK, applyStartupMemoryBlock, buildStartupMemoryBlock, resolveStartupMemoryBlockConfig } from "./startupMemoryBlock";
-import { buildConstructedPanel, buildConstructedPanelFromSummary } from "./wakeBriefingPanel";
+import { buildConstructedPanel, buildConstructedPanelFromSummary, type PanelActiveState } from "./wakeBriefingPanel";
 import type { SessionSummary } from "./agentHost/oarSessionSummary";
 
 /**
@@ -854,6 +855,56 @@ export function applyWakeRecycleBriefing(
   return { prompt: composeWakeSections(plan.briefing, prompt), promptSource: `recycled_${promptSource}` };
 }
 
+/**
+ * Pick conversation targets whose recent messages should be pinned first inside
+ * `<recent-messages>` on recycle / fresh constructed init:
+ * 1. The triggering `wakeMessage`'s target, when present.
+ * 2. Any `focused` message's target in `resumeMessages` or `startingInboxMessages`.
+ * 3. Only when neither (1) nor (2) exists, fall back to the batch's targets if
+ *    the batch touches at most 2 conversations (avoids marking every channel in
+ *    a broad multi-channel catch-up as priority).
+ */
+export function priorityTargetsFromStartupMessages(args: {
+  wakeMessage?: AgentMessage | null;
+  resumeMessages?: readonly AgentMessage[] | null;
+  startingInboxMessages?: readonly AgentMessage[] | null;
+}): string[] {
+  const targetOf = (message: AgentMessage | null | undefined): string | null => {
+    if (!message || message.third_party_event) return null;
+    const displayTarget = (message as { display_target?: string }).display_target;
+    if (typeof displayTarget === "string" && displayTarget.trim().length > 0) return displayTarget.trim();
+    if (!message.channel_name && !formatAgentMessageTaskRef(message)) return null;
+    if (message.channel_type === "thread" && !message.parent_channel_name && !formatAgentMessageTaskRef(message)) return null;
+    const target = formatAgentMessageVisibleTarget(message);
+    return target || null;
+  };
+  const pinned = new Set<string>();
+  const add = (message: AgentMessage | null | undefined) => {
+    const target = targetOf(message);
+    if (target) pinned.add(target);
+  };
+  if (args.wakeMessage) add(args.wakeMessage);
+  const others = [
+    ...(args.resumeMessages ?? []),
+    ...(args.startingInboxMessages ?? []),
+  ];
+  for (const message of others) {
+    if (message.focused === true) add(message);
+  }
+  if (pinned.size === 0 && others.length > 0) {
+    const distinct = new Set<string>();
+    for (const message of others) {
+      const target = targetOf(message);
+      if (target) distinct.add(target);
+      if (distinct.size > 2) break;
+    }
+    if (distinct.size <= 2) {
+      for (const target of distinct) pinned.add(target);
+    }
+  }
+  return [...pinned];
+}
+
 export interface PlanWakeSessionRecycleArgs {
   config: AgentConfig;
   hasResumePrompt: boolean;
@@ -866,6 +917,10 @@ export interface PlanWakeSessionRecycleArgs {
   warmStop?: WarmRecycleStop | null;
   /** #wg-ax:#3: a prior wake-recycle start from this session failed before readiness; skip recycling and resume it. */
   priorRecycleFailed?: boolean;
+  /** Triggering wake/focus targets pinned first inside `<recent-messages>`. */
+  priorityTargets?: readonly string[];
+  /** Live local state on this Computer (running Workers, `raft proc` jobs). */
+  activeState?: PanelActiveState | null;
 }
 
 /** Async entry point for AgentProcessManager: resolve knobs, read transcript
@@ -957,6 +1012,8 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
         workspacePath: workspacePath ?? undefined,
         budgetTokens: panelBudget,
         recentMessagesMax,
+        priorityTargets: args.priorityTargets,
+        activeState: args.activeState,
         ...(warm ? { warm } : {}),
       });
       if (panel) return { ...plan, briefing: composeWakeSections(briefing, panel), briefingParts: { memory, panel: true } };
@@ -971,6 +1028,8 @@ export async function planWakeSessionRecycle(args: PlanWakeSessionRecycleArgs): 
         workspacePath: workspacePath ?? undefined,
         budgetTokens: panelBudget,
         recentMessagesMax,
+        priorityTargets: args.priorityTargets,
+        activeState: args.activeState,
         ...(warm ? { warm } : {}),
       });
       if (panel) return { ...plan, briefing: composeWakeSections(briefing, panel), briefingParts: { memory, panel: true } };
@@ -991,6 +1050,10 @@ export interface BuildFreshConstructedInitArgs {
   priorSession?: { runtime: string; sessionId: string; updatedAtMs?: number } | null;
   /** Latest OAR `SessionSummary` for this agent, if any. */
   readSessionSummary?: () => SessionSummary | null;
+  /** Triggering wake/focus targets pinned first inside `<recent-messages>`. */
+  priorityTargets?: readonly string[];
+  /** Live local state on this Computer (running Workers, `raft proc` jobs). */
+  activeState?: PanelActiveState | null;
 }
 
 export interface FreshConstructedInitResult {
@@ -1067,6 +1130,8 @@ export async function buildFreshConstructedInit(args: BuildFreshConstructedInitA
         workspacePath: args.workspacePath || undefined,
         budgetTokens: panelBudget,
         recentMessagesMax,
+        priorityTargets: args.priorityTargets,
+        activeState: args.activeState,
         warm: true,
         allowShortSession: true,
       });
@@ -1084,6 +1149,8 @@ export async function buildFreshConstructedInit(args: BuildFreshConstructedInitA
         workspacePath: args.workspacePath || undefined,
         budgetTokens: panelBudget,
         recentMessagesMax,
+        priorityTargets: args.priorityTargets,
+        activeState: args.activeState,
         warm: true,
       });
     } catch (err) {

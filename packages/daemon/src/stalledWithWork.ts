@@ -134,6 +134,54 @@ export function stalledWithWork(
 }
 
 /**
+ * #proj-raft-computer:#183 step 2: the open tool cap. stalledWithWork never
+ * replaces a process whose open tool call may still be working (a
+ * direct-stdin runtime's tool not proven idle, any open tool of an alive
+ * non-stdin runtime), so queued messages could wait behind one silent call
+ * for hours. Past this much silence with work queued, the host stops the
+ * TURN (not the session) once, and tells the agent at its next turn.
+ */
+export const OPEN_TOOL_CAP_MS = 3 * 60 * 60_000;
+
+export type OpenToolCapVerdict =
+  | {
+    fire: true;
+    /** The silence that crossed the cap (stalledWithWork's clock). */
+    silentMs: number;
+    capMs: number;
+  }
+  | {
+    fire: false;
+    /**
+     * Set when only time is missing: how long until the cap is crossed if
+     * nothing changes (the host's deadline timer).
+     */
+    deadlineInMs?: number;
+  };
+
+/**
+ * Pure, host-agnostic (both hosts feed it the facts stalledWithWork reads):
+ * fires only with work queued, a turn under way, no delivery held on purpose,
+ * no stop underway, a tool call open, and silence of at least `capMs`.
+ * Whether the host acts (its feature switch, once per turn) is the host's.
+ */
+export function openToolCapVerdict(
+  facts: Pick<
+    StalledWithWorkFacts,
+    "inboxLength" | "appInboxNoticeWaiting" | "turnInProgress" | "deliveryHold" | "recoveryUnderway" | "outstandingToolUses" | "staleForMs"
+  >,
+  capMs: number = OPEN_TOOL_CAP_MS,
+): OpenToolCapVerdict {
+  if (facts.inboxLength === 0 && !facts.appInboxNoticeWaiting) return { fire: false };
+  if (!facts.turnInProgress) return { fire: false };
+  if (facts.deliveryHold !== null) return { fire: false };
+  if (facts.recoveryUnderway) return { fire: false };
+  if (facts.outstandingToolUses <= 0) return { fire: false };
+  if (facts.staleForMs < capMs) return { fire: false, deadlineInMs: capMs - facts.staleForMs };
+  return { fire: true, silentMs: facts.staleForMs, capMs };
+}
+
+/**
  * Stalled-with-work replacements in a row with no model output or turn end in
  * between, after which a process judged stalled again is no longer replaced:
  * the replacement resumes the same session, so one that stalls again would

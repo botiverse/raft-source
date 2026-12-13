@@ -2,7 +2,6 @@ import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { isHostShell } from "../embed";
 import { isEmbeddedBrowser } from "./embeddedBrowser";
-import type { Channel } from "../store/channelStore";
 
 const APP_DOCUMENT_TITLE = "Raft";
 
@@ -24,6 +23,8 @@ export type DocumentTitleFallbacks = {
   agent: string;
   computer: string;
   computers: string;
+  /** The Apps page's own name, for the host shell's header ("Apps" / 「应用」). */
+  apps?: string;
 };
 
 function titleSegment(value: string, fallback: string): string {
@@ -104,6 +105,12 @@ export function getServerRouteDocumentTitle(
     throw new Error("getServerRouteDocumentTitle requires localized fallbacks in hostShell mode");
   }
 
+  // A page that names what it shows (useServerPageDocumentLabel: an App's
+  // details on the Apps page) is the native header's title, alone: the shell
+  // shows it as the screen's name (#wg-apps-ux:#44).
+  const hostPageLabel = optionalTitleSegment(context.pageLabel);
+  if (hostPageLabel) return hostPageLabel;
+
   const pathBase = `/s/${encodeURIComponent(server.slug)}`;
   const agentId = serverRouteAgentId(pathname, server.slug);
   if (agentId) {
@@ -115,27 +122,15 @@ export function getServerRouteDocumentTitle(
     return titleSegment(context.machineLabel ?? "", fallbacks.computer);
   }
 
+  if (fallbacks.apps && (pathname === `${pathBase}/apps` || pathname.startsWith(`${pathBase}/apps/`))) {
+    return fallbacks.apps;
+  }
+
   if (pathname === `${pathBase}/computers` || pathname.startsWith(`${pathBase}/computers/`)) {
     return fallbacks.computers;
   }
 
   return fallbacks.computers;
-}
-
-/**
- * A channel's part of the page title: `#name`, `@peer` for a DM, and for an
- * agent's Lounge `loungeTitle` ("{Name}'s Lounge", useLoungeTitleForChannel),
- * never its reserved slug.
- */
-export function documentTitleChannelLabel(channel: Channel | null | undefined, loungeTitle: string | null): string | null {
-  if (!channel) return null;
-  if (channel.loungeAgentId) return loungeTitle;
-  if (channel.type === "dm") {
-    const peerLabel = (channel.peerDisplayName || channel.peerName || channel.name).trim();
-    return peerLabel ? `@${peerLabel}` : null;
-  }
-  const channelName = channel.name.trim();
-  return channelName ? `#${channelName}` : null;
 }
 
 export function genericAppDocumentTitle(): string {
@@ -245,7 +240,7 @@ export function useArtifactPageDocumentTitle(title: string | null, { server = nu
  */
 const usePageLabelStore = create<{ label: string | null; owner: object | null }>(() => ({ label: null, owner: null }));
 
-/** Name the page shown in the server for its title (`label`, or null for none) while it is mounted (the Artifacts home). */
+/** Name the page shown in the server for its title (`label`, or null for none) while it is mounted: the Artifacts home, an App's details. In the host shell the label is the whole title (the native header's). */
 export function useServerPageDocumentLabel(label: string | null): void {
   const owner = useRef<object>({});
   useEffect(() => {

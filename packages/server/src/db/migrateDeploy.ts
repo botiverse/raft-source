@@ -99,6 +99,9 @@ export function boundStatementSnippet(query: string | null): string | null {
   return sanitizeLogField(query, QUERY_SNIPPET_MAX);
 }
 
+export const clusterReaderPredicate = "WHERE rolcanlogin AND pg_has_role";
+export const trustedReaderPredicate = "WHERE rolcanlogin AND NOT (current_setting('raft.migration_trusted_readers')::jsonb ? rolname::text) AND pg_has_role";
+
 /**
  * Each deploy phase is applied by Drizzle in one transaction. A failed phase
  * rolls back its transient statements, while earlier completed phases retain
@@ -112,7 +115,7 @@ export function findFailingTag(
   appliedCount: number | null,
 ): string | null {
   if (!rawQuery) return null;
-  const needle = rawQuery.trim();
+  const needle = rawQuery.trim().replace(trustedReaderPredicate, clusterReaderPredicate);
   if (needle.length === 0) return null;
   // The current phase rolled back, so post-failure accounting rows = migrations
   // applied by earlier deploys and completed phases. Only PENDING tags can be

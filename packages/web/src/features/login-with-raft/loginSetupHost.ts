@@ -21,8 +21,14 @@ export interface LoginSetupHost {
    * page's header, side card, in-app links or standing explanations.
    */
   embedded: boolean;
-  /** In a sheet: what the host says first in the body (where the answer goes). */
+  /** In a sheet: what the host says first in the body (who asks, for what). */
   notice?: ReactNode;
+  /**
+   * Where the answer will be sent, as the host read it from the request (Raft Desktop: the shell's, checked before
+   * the sheet opens), worded by returnOriginLabel (host[:port], after `http://` when not https). Unset: the setup
+   * reads it from the request's own return address.
+   */
+  returnOrigin?: string;
   /** The Server to pick first when the App is ready or installable there; the person can change it. */
   preferredServerId?: string | null;
   /** Sent with the authorization, for its audit event only (`desktop_browser`). */

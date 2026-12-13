@@ -276,8 +276,8 @@ export async function getActiveChannelConversionFence(
  * Throws the typed writer-fence error when a source is actively converting.
  * Every writer fence (withChannelWriterFence, assertChannelWritableInTransaction,
  * the upload drain, assertChannelConversionSourceFence) asks this. One active
- * job admits writers: an online move (phase `online_move`,
- * channel_conversion_online_move_v1), which holds no fence row by design,
+ * job admits writers: an online move (phase `online_move`), which holds no
+ * fence row by design,
  * and the cleanup after its switch (`online_switched`).
  * Writers still take the shared conversion lock, so they wait for the
  * start, a cancel or the switch, which take it exclusively.
@@ -285,7 +285,7 @@ export async function getActiveChannelConversionFence(
 /**
  * Whether a channel's active conversion job, as stored, refuses its writers:
  * pending, running or failed (not one whose failure restored the source),
- * except an online move (channel_conversion_online_move_v1) that has not
+ * except an online move that has not
  * failed and the cleanup after its switch in any status (the channel is joint
  * already). The one rule: assertChannelConversionWritable applies it, and
  * the job view clients get carries it (conversionJobView's blocksSending).
@@ -303,7 +303,7 @@ export function conversionJobRefusesWriters(job: { status: string; phase: string
 }
 
 /**
- * Whether a job's writer gate holds (channel_conversion_online_gated_switch_v1,
+ * Whether a job's writer gate holds (the gated switch,
  * finishOnlineMoveSwitch): set, the job running in online_moved, and set on
  * this mover finish (progress.onlineMover.finishedAt). Any phase change voids
  * it (a job sent back to the mover finishes again with a new finishedAt), so a

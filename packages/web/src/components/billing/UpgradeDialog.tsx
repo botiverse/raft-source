@@ -46,6 +46,7 @@ import type { AppReturnUrl } from "../../utils/appUpgradeLink";
 import { useBillingReturnRefresh } from "../../hooks/useBillingReturnRefresh";
 import { readAlipayHintSources, showsAlipayOption } from "../../utils/alipayHint";
 import { checkoutErrorMessage, fetchPrepaidOffer, startPrepaidCheckout, startProCheckout } from "../../utils/proCheckout";
+import type { CheckoutStarted } from "../../utils/proCheckout";
 import { isPaywallGate, trackPaywallAction } from "../../analytics/paywall";
 import { trackPlanBillingDialogClosed } from "../../analytics/planBilling";
 import { FramedDialogContent } from "../ui/NarrowDialog";
@@ -243,6 +244,8 @@ function OwnerPart({
   // An error belongs to the way of paying that hit it: switching away hides it.
   const [errorPayment, setErrorPayment] = useState<CheckoutPayment>("card");
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
+  // Starting it closed an earlier checkout page of this server (task #proj-commercial:#40).
+  const [closedEarlier, setClosedEarlier] = useState(false);
   const [slow, setSlow] = useState(false);
 
   useEffect(() => {
@@ -266,9 +269,9 @@ function OwnerPart({
     setBusy(true);
     const page = shareableWebUrl();
     const returnServer = target?.id;
-    let url: string;
+    let started: CheckoutStarted;
     try {
-      url = prepaidServerId ? await startPrepaidCheckout({
+      started = prepaidServerId ? await startPrepaidCheckout({
         months: draft.months,
         seatQuantity: draft.seats,
         defaultSeatQuantity: draft.defaultSeats,
@@ -299,12 +302,13 @@ function OwnerPart({
     // Closed (× or Esc) while the session was being created: don't leave for Stripe.
     if (!useUpgradeDialogStore.getState().request) return;
     if (settingsEntry) trackPlanBillingDialogClosed("upgrade", "completed");
-    setCheckoutUrl(url);
+    setCheckoutUrl(started.url);
+    setClosedEarlier(started.closedEarlier);
     noteStripeOpened();
     // A browser leaves for Stripe in this tab; Raft Desktop's shell opens it in
     // the system browser and the page stays. Either way, wait for the plan
     // here (server:plan-updated, or the return refetch).
-    window.location.href = url;
+    window.location.href = started.url;
     setBusy(false);
     // The server is Pro already: the renewal is paid when its end moves past this.
     if (renewFrom) markRenewal(renewFrom);
@@ -325,6 +329,7 @@ function OwnerPart({
         testId={`${TEST_ID}-waiting`}
         title={formatMessage({ id: "upgradeDialog.payingTitle" })}
         body={formatMessage({ id: renewing ? "upgradeDialog.renew.payingBody" : "upgradeDialog.payingBody" }, { server: serverName })}
+        note={closedEarlier ? formatMessage({ id: "upgradeDialog.earlierCheckoutClosed" }) : undefined}
       >
         {checkoutUrl ? (
           <TextLink variant="muted" onClick={reopenCheckout} data-testid={`${TEST_ID}-reopen`}>

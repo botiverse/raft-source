@@ -90,7 +90,9 @@ test("raft profile update prints the description's link warnings on stdout after
   const lines = stdout.split("\n");
   const first = lines.findIndex((line) => line.startsWith("Warning: "));
   assert.ok(first > 0, "after the profile card");
-  assert.match(lines[first]!, new RegExp(`^Warning: your description was saved, but Artifact ${ARTIFACT_ID} \\(${LINK.replace(/[./]/g, "\\$&")}\\) is shared only in one conversation`));
+  // The link is what the description holds: it stands as a text under the warning, not on Raft's line.
+  assert.match(lines[first]!, new RegExp(`^Warning: your description was saved, but Artifact ${ARTIFACT_ID} is shared only in one conversation`));
+  assert.ok(lines.slice(first + 1, first + 3).includes(`  │ ${LINK}`), stdout);
   const fixes = lines.slice(first + 1).filter((line) => line.startsWith("  Fix: "));
   assert.equal(fixes.length, 3, "every fix, not only the move");
   assert.ok(!fixes[0]!.includes(`raft artifact move ${ARTIFACT_ID}`), "widening this one is not the first fix");

@@ -37,7 +37,8 @@ export interface TaskAssignmentNoticeMetadata {
   reason?: string;
 }
 
-function readParty(value: unknown): TaskAssignmentNoticeParty | null {
+/** A party (`actor`, `assignee`, …) of a task line's structure; null when it is malformed. */
+export function readTaskAssignmentNoticeParty(value: unknown): TaskAssignmentNoticeParty | null {
   if (!value || typeof value !== "object") return null;
   const party = value as Record<string, unknown>;
   if ((party.type !== "user" && party.type !== "agent") || typeof party.id !== "string" || !party.id) return null;
@@ -55,13 +56,13 @@ export function readTaskAssignmentNotice(actionMetadata: unknown): TaskAssignmen
   const metadata = actionMetadata as Record<string, unknown>;
   if (metadata.kind !== TASK_ASSIGNMENT_NOTICE_KIND) return null;
   if (typeof metadata.taskNumber !== "number") return null;
-  const actor = readParty(metadata.actor);
+  const actor = readTaskAssignmentNoticeParty(metadata.actor);
   if (!actor) return null;
-  const assignee = metadata.assignee === null ? null : readParty(metadata.assignee);
+  const assignee = metadata.assignee === null ? null : readTaskAssignmentNoticeParty(metadata.assignee);
   if (metadata.assignee !== null && !assignee) return null;
   const reason = typeof metadata.reason === "string" && metadata.reason.trim() ? metadata.reason : undefined;
   // Null (nobody held it) stays apart from absent (an older line).
-  const previousAssignee = metadata.previousAssignee === null ? null : readParty(metadata.previousAssignee) ?? undefined;
+  const previousAssignee = metadata.previousAssignee === null ? null : readTaskAssignmentNoticeParty(metadata.previousAssignee) ?? undefined;
   return {
     kind: TASK_ASSIGNMENT_NOTICE_KIND,
     taskNumber: metadata.taskNumber,

@@ -70,11 +70,11 @@ interface KnowledgeRegistryEntry {
   contentType: KnowledgeContentType;
   sourcePath: string;
   /**
-   * Client key of the App this page belongs to. A page with one exists only
-   * for a caller whose Server has that App installed; see
+   * Client keys the App this page belongs to has had. A page with them exists
+   * only for a caller whose Server has an App installed under any of them; see
    * APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS.
    */
-  requiresApp?: string;
+  requiresAnyApp?: readonly string[];
   /**
    * Server flag the page belongs to. A page with one exists only for a caller
    * whose Server has the flag on; see FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS.
@@ -289,6 +289,7 @@ const AGENT_KNOWLEDGE_SOURCE_PATHS = [
   "manual/agent-knowledge/server.md",
   "manual/agent-knowledge/raft-cli-overview.md",
   "manual/agent-knowledge/rename-slock-to-raft.md",
+  "manual/agent-knowledge/secrets.md",
   "manual/agent-knowledge/structural-enforcement.md",
   "manual/agent-knowledge/task.md",
   "manual/agent-knowledge/terminology-canon.md",
@@ -564,10 +565,13 @@ function recipeClassIsStrippedPrefixWhitelisted(relativePath: string): boolean {
 }
 
 /**
- * App-gated pages: doc id -> the client key (integration `service` id) of the
- * App the page belongs to. Such a page is served by get, returned by search
- * and offered as a not-found suggestion only when the caller's Server has that
- * App installed (the same set `raft integration list` and the agent's
+ * App-gated pages: doc id -> the client keys (integration `service` id) of the
+ * App the page belongs to: its current key first, then any earlier key a
+ * Server may still have it installed under (a renamed App keeps its install,
+ * and an install lists the App's current key, which differs between
+ * deployments until each has renamed it). Such a page is served by get,
+ * returned by search and offered as a not-found suggestion only when the
+ * caller's Server has the App installed under any of them (the same set `raft integration list` and the agent's
  * "Installed on this Server" list come from). Everywhere else it behaves as if
  * it did not exist, so no shared page may link to it or name the App.
  *
@@ -575,8 +579,10 @@ function recipeClassIsStrippedPrefixWhitelisted(relativePath: string): boolean {
  * built from paths at load time and never parses frontmatter; one table also
  * keeps every gate reviewable in one place.
  */
-const APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS: Readonly<Record<string, string>> = {
-  "aws-federation": "raft-aws-federation-ff2f12",
+const APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS: Readonly<Record<string, readonly string[]>> = {
+  "aws-federation": ["raft-aws-federation-ff2f12"],
+  // The Vault App was renamed Secrets (key `vault` -> `secrets`); an install may still list `vault`.
+  secrets: ["secrets", "vault"],
 };
 
 /**
@@ -592,7 +598,7 @@ const FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS: Readonly<Record<string, string>> 
 const GATING_SERVER_FLAGS: readonly string[] = [...new Set(Object.values(FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS))];
 
 function isGatedEntry(entry: KnowledgeRegistryEntry): boolean {
-  return Boolean(entry.requiresApp || entry.requiresServerFlag);
+  return Boolean(entry.requiresAnyApp || entry.requiresServerFlag);
 }
 
 /**
@@ -671,11 +677,11 @@ async function visibleKnowledgeEntries(
 ): Promise<KnowledgeRegistryEntry[]> {
   if (!entries.some(isGatedEntry)) return [...entries];
   const [installed, flags] = await Promise.all([
-    audience && entries.some((entry) => entry.requiresApp) ? audience.installedAppClientKeys() : NO_INSTALLED_APPS,
+    audience && entries.some((entry) => entry.requiresAnyApp) ? audience.installedAppClientKeys() : NO_INSTALLED_APPS,
     audience && entries.some((entry) => entry.requiresServerFlag) ? audience.enabledServerFlags() : NO_SERVER_FLAGS,
   ]);
   return entries.filter((entry) =>
-    (!entry.requiresApp || installed.has(entry.requiresApp))
+    (!entry.requiresAnyApp || entry.requiresAnyApp.some((key) => installed.has(key)))
     && (!entry.requiresServerFlag || flags.has(entry.requiresServerFlag)));
 }
 
@@ -1641,7 +1647,7 @@ function buildAgentKnowledgeRegistryEntry(sourcePath: string): KnowledgeRegistry
     .replace(/^manual\/agent-knowledge\//, "")
     .replace(/\.md$/, "");
   const docId = relativePath === "index" ? "index" : relativePath.replace(/\//g, ".");
-  const requiresApp = APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS[docId];
+  const requiresAnyApp = APP_GATED_AGENT_KNOWLEDGE_CLIENT_KEYS[docId];
   const requiresServerFlag = FLAG_GATED_AGENT_KNOWLEDGE_SERVER_FLAGS[docId];
   return {
     docId,
@@ -1649,7 +1655,7 @@ function buildAgentKnowledgeRegistryEntry(sourcePath: string): KnowledgeRegistry
     docState: "published",
     contentType: "text/markdown",
     sourcePath,
-    ...(requiresApp ? { requiresApp } : {}),
+    ...(requiresAnyApp ? { requiresAnyApp } : {}),
     ...(requiresServerFlag ? { requiresServerFlag } : {}),
   };
 }

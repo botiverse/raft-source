@@ -77,7 +77,7 @@ export const taskCreateCommand = defineCommand(
         parse: (value, prev: string[] = []) => prev.concat(value),
       },
       {
-        flags: "--description <text>",
+        flags: "--description <text>", mayHoldLines: true,
         description: "Task description (only with a single --title)",
       },
       {

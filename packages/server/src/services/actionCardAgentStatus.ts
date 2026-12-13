@@ -88,7 +88,13 @@ export function agentActionCardStatus(metadata: unknown, now: number = Date.now(
   // A prepared card past the deadline a read serves it with (`expiresAt`: 30 days, or an exempt type's own) has
   // ended for the agent, swept or not: the same word wherever it reads the card.
   const servedDeadline = typeof metadata.expiresAt === "string" ? Date.parse(metadata.expiresAt) : NaN;
-  const effective = state === "prepared" && Number.isFinite(servedDeadline) && now > servedDeadline ? "expired" : state;
+  const pastDeadline = state === "prepared" && Number.isFinite(servedDeadline) && now > servedDeadline;
+  // A question card's expiry is soft (#triage:#763): past it the card is still open and can still be answered.
+  if (pastDeadline && type === "question:ask") {
+    const waitsOn = waitsOnOf(type, action);
+    return { state: "expired", sentence: `Nobody answered it before it expired (a reply tells you so); ${waitsOn} can still answer it, and the answers would still come to you.`, open: true, waitsOn, endedAt: null, endedBy: null };
+  }
+  const effective = pastDeadline ? "expired" : state;
   switch (effective) {
     case "prepared": {
       const waitsOn = waitsOnOf(type, action);
@@ -110,6 +116,8 @@ export function agentActionCardStatus(metadata: unknown, now: number = Date.now(
         const by = handleOf(result?.answeredBy);
         return ended("answered", `${by ?? "The person"} answered it.`, result?.answeredAt ?? metadata.executedAt, by);
       }
+      // Closed when the server left Free (seatRequestService.completeUpgradeRequests): nobody pressed it.
+      if (type === "plan:upgrade") return ended("done", "The server moved to a paid plan.", metadata.executedAt, null);
       const name = typeof metadata.executedByUserName === "string" && metadata.executedByUserName.trim() ? `@${metadata.executedByUserName.trim()}` : null;
       return ended("done", `${name ?? "A person"} pressed it, and it ran with their permissions.`, metadata.executedAt, name);
     }
@@ -117,7 +125,10 @@ export function agentActionCardStatus(metadata: unknown, now: number = Date.now(
       return ended("withdrawn", type === "request:prepare" ? preparedRequestOutcomeSentence("withdrawn", person ?? "The person") : "You withdrew it.", metadata.withdrawnAt, "you");
     case "closed": {
       const by = handleOf(metadata.closedBy);
-      return ended("closed", `${by ?? "A person"} closed it without answering.`, metadata.closedAt, by);
+      // A question card closed unanswered; any other card closed instead of pressed, which is a no.
+      return ended("closed", type === "question:ask" || type === "channel:invite_external"
+        ? `${by ?? "A person"} closed it without answering.`
+        : `${by ?? "A person"} closed it without pressing it: a no. Nothing ran.`, metadata.closedAt, by);
     }
     case "expired": {
       if (type === "question:ask") return ended("expired", "Nobody answered it before it expired.", action.expiresAt, null);

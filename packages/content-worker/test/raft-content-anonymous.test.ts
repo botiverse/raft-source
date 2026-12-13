@@ -100,7 +100,7 @@ test("an anonymous issue is accepted only as viewer `anonymous` with the subject
   assert.equal(record.anonymous, true);
   assert.equal(record.viewer, "", "no viewer in an anonymous ticket");
   assert.equal(record.subject, good.subject);
-  assert.equal(record.sessionSeconds, 600, "a signed-out visitor's session: ten minutes");
+  assert.equal(record.sessionSeconds, 2 * 86_400, "a signed-out visitor's session: 48 hours for daily SIV caching across UTC midnight (live authorize still runs on every request)");
   assert.deepEqual(record.instance, { scope: published.artifact.slice(3), document: { kind: "artifact", id: published.artifact, version: published.version } });
 
   // A version Raft doesn't frame is the same 404 for nobody as for anyone.
@@ -112,7 +112,7 @@ test("a signed-in issue is unchanged: its grant is the viewer's, never anonymous
   const app = await setup(t);
   const tickets = await ticketsOf(app);
   const published = await app.publish({ "index.html": HTML });
-  for (const [family, session] of [[FAMILY_ID, undefined], ["-", 600]] as const) {
+  for (const [family, session] of [[FAMILY_ID, 2 * 86_400], ["-", 600]] as const) {
     await tickets.clear();
     const body = { ...app.bodyFor(published), subject: `v1:${SERVER_ID}:${USER_ID}:${family}` };
     const issued = await app.issue(body);
@@ -233,8 +233,8 @@ test("anonymous content is never shared-cacheable and is noindex", async (t) => 
     if (!response.bodyUsed) await response.body?.cancel();
   }
 
-  // Fixed build-time viewer assets (`/ _raft/static/…`, like `/__porthole/lib/`) carry no Artifact bytes and stay public + immutable + noindex.
-  const staticLib = await app.contentFetch(`${app.originOf(versions[2]!)}/_raft/static/pdfjs@${PDFJS_VERSION}/pdf.min.mjs`);
+  // Fixed build-time viewer assets (`/_raft/static/…`, like `/__porthole/lib/`) carry no Artifact bytes and stay public + immutable + noindex.
+  const staticLib = await app.contentFetch(`${app.originOf(versions[2]!)}/_raft/static/pdfjs@${PDFJS_VERSION}-legacy/pdf.min.mjs`);
   assert.equal(staticLib.status, 200);
   assert.equal(staticLib.headers.get("cache-control"), "public, max-age=31536000, immutable");
   assert.match(staticLib.headers.get("x-robots-tag") ?? "", /\bnoindex\b/);

@@ -1,10 +1,11 @@
-import { Badge, Button, Card, InlineCode, PanelScrollViewport, TextLink, ScrollArea } from "@botiverse/raft-ui";
+import { Badge, Button, Card, InlineCode, PanelScrollViewport, Text, TextLink, ScrollArea, helperText } from "@botiverse/raft-ui";
 import { useState, useEffect, useCallback } from "react";
 import { ChevronDown, ChevronRight, Globe, FolderOpen, Package, RefreshCw } from "lucide-react";
 import { useIntl } from "react-intl";
 import apiClient from "../../api/client";
 import type { SkillInfo } from "@botiverse/raft-shared";
 import SectionHeader from "../ui/SectionHeader";
+import { isMachineOfflineError } from "../../utils/machineOfflineError";
 import { skillSections } from "./skillSections";
 import type { SkillSection } from "./skillSections";
 
@@ -60,7 +61,7 @@ function SkillRow({ skill }: { skill: SkillInfo }) {
           <Chevron size={14} className="shrink-0 text-foreground-hint" />
           <span className="shrink-0 text-callout font-semibold text-foreground">{skill.displayName}</span>
           {skill.userInvocable && (
-            <Badge appearance="outline" className="shrink-0">
+            <Badge appearance="outline" className="shrink-0 select-text">
               /{skill.name}
             </Badge>
           )}
@@ -141,21 +142,59 @@ function SkillSubSection({ label, icon: Icon, skills }: {
   );
 }
 
-export default function AgentSkills({ agentId, embedded }: { agentId: string; embedded?: boolean }) {
+/**
+ * An agent with no Computer has no skills Raft can read: the server only lists
+ * them from the agent's Computer and refuses with 409 machine_offline otherwise.
+ * An external agent's skills live where it runs (a normal state); a Raft agent
+ * without one (released, unbound) is moved to a Computer to have any.
+ */
+function NoComputerNote({ external, embedded }: { external: boolean; embedded?: boolean }) {
+  const { formatMessage } = useIntl();
+  const body = (
+    <div className="px-(--surface-inset) py-4">
+      <SectionHeader className="mb-3" label={formatMessage({ id: "agent.skills.heading" })} />
+      <Text.Sans size="caption" variant="muted" data-testid="agent-skills-no-computer">
+        {helperText(
+          formatMessage({ id: external ? "agent.skills.noComputer" : "agent.skills.noComputerAssigned" }),
+          { why: "recovery", about: "agent skills" },
+        )}
+      </Text.Sans>
+    </div>
+  );
+  return embedded ? <div>{body}</div> : <PanelScrollViewport className="flex-1 bg-layer-canvas">{body}</PanelScrollViewport>;
+}
+
+/** The caller keys it on the agent's machineId, so a move to another Computer refetches. */
+export default function AgentSkills({ agentId, hasComputer, external = false, embedded }: {
+  agentId: string;
+  /** False when the agent has no Computer (no machineId): nothing is fetched. */
+  hasComputer: boolean;
+  /** An external-runtime agent (its skills are managed where it runs). */
+  external?: boolean;
+  embedded?: boolean;
+}) {
+  if (!hasComputer) return <NoComputerNote external={external} embedded={embedded} />;
+  return <AgentSkillsList agentId={agentId} embedded={embedded} />;
+}
+
+type Failure = "computerOffline" | "other";
+
+function AgentSkillsList({ agentId, embedded }: { agentId: string; embedded?: boolean }) {
   const { formatMessage } = useIntl();
   const [data, setData] = useState<SkillsData | null>(null);
   const [loading, setLoading] = useState(true);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<Failure | null>(null);
 
   const fetchSkills = useCallback(async () => {
     setLoading(true);
-    setFailed(false);
+    setFailed(null);
     try {
       const res = await apiClient.get<unknown>(`/agents/${agentId}/skills`);
       setData(parseSkillsData(res.data));
-    } catch {
-      // The server's error text is English diagnostics, never shown as copy.
-      setFailed(true);
+    } catch (error) {
+      // The server's error text is English diagnostics, never shown as copy;
+      // its code tells an offline Computer apart.
+      setFailed(isMachineOfflineError(error) ? "computerOffline" : "other");
     } finally {
       setLoading(false);
     }
@@ -181,7 +220,11 @@ export default function AgentSkills({ agentId, embedded }: { agentId: string; em
     return (
       <div className={embedded ? "px-(--surface-inset) py-4 flex flex-col items-center gap-3" : "flex flex-1 flex-col items-center justify-center gap-3 bg-layer-canvas"}>
         <span className="text-footnote font-semibold text-warning-strong" data-testid="agent-skills-error">
-          {formatMessage({ id: unavailable ? "agent.skills.unavailable" : "agent.skills.loadFailed" })}
+          {formatMessage({
+            id: unavailable
+              ? "agent.skills.unavailable"
+              : failed === "computerOffline" ? "agent.skills.computerOffline" : "agent.skills.loadFailed",
+          })}
         </span>
         <Button variant="outline" size="md" onClick={fetchSkills}>
           <RefreshCw size={16} />

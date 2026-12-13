@@ -45,7 +45,7 @@ afterEach(() => {
 });
 
 const richard = { kind: "human" as const, name: "richard", description: "Founder. Prefers short updates.", timezone: "Asia/Shanghai" };
-const CARD = "DM peer @richard (human, Asia/Shanghai): Founder. Prefers short updates.\nEquivalent: raft user info @richard\n\n";
+const CARD = "DM peer @richard (human, Asia/Shanghai):\n  │ Founder. Prefers short updates.\nEquivalent: raft user info @richard\n\n";
 type Reply = { ok: boolean; status: number; error: string | null; data: unknown };
 
 function harness(replies: Reply[], stdin: string[] = ["thanks\n"]) {
@@ -73,7 +73,7 @@ function harness(replies: Reply[], stdin: string[] = ["thanks\n"]) {
 
 const history = (messages: unknown[]): Reply => ({
   ok: true, status: 200, error: null,
-  data: { messages, has_more: false, has_older: false, has_newer: false, peer_card: richard },
+  data: { messages, has_more: false, has_older: false, has_newer: false, peer_card: richard, measured_writing: "frames" },
 });
 const own = { seq: 1, id: "00000001-0000-0000-0000-000000000000", createdAt: "2026-10-15T00:00:00.000Z", senderType: "agent", senderName: "me", content: "ping" };
 const fromPeer = { seq: 2, id: "00000002-0000-0000-0000-000000000000", createdAt: "2026-10-15T00:01:00.000Z", senderType: "human", senderName: "richard", senderDescription: richard.description, senderTimezone: richard.timezone, content: "pong" };
@@ -92,7 +92,7 @@ test("a message from the peer in the window carries the facts itself: no card", 
   const run = harness([history([own, fromPeer])]);
   await messageReadCommand.handler(run.ctx, { target: "dm:@richard" });
   assert.ok(!run.out().includes("DM peer @richard"), run.out());
-  assert.match(run.out(), /@richard \(Asia\/Shanghai\) — Founder\. Prefers short updates\./);
+  assert.match(run.out(), / frames=1\] @richard \(Asia\/Shanghai\): pong\n\[raft about who=@richard by=self\]\n│ Founder\. Prefers short updates\.\n/);
   // The message claimed the same ledger row, so a send now names that version.
   const send = harness([{ ok: true, status: 200, error: null, data: { ok: true, state: "sent", messageId: "m-1" } }]);
   await messageSendCommand.handler(send.ctx, [], { target: "dm:@richard" });
@@ -107,7 +107,7 @@ test("a send to a peer this context never saw is held once with their card", asy
   await assert.rejects(async () => { await messageSendCommand.handler(run.ctx, [], { target: "dm:@richard" }); }, { code: "SEND_HELD_AS_DRAFT" });
   assert.deepEqual(run.bodies[0]!.seenCards, { peer: null });
   assert.ok(run.out().startsWith("Held — @richard's profile is not in your current context yet."), run.out());
-  assert.match(run.out(), /\nDM peer @richard \(human, Asia\/Shanghai\): Founder\. Prefers short updates\.\nEquivalent: raft user info @richard\n/);
+  assert.match(run.out(), /\nDM peer @richard \(human, Asia\/Shanghai\):\n {2}│ Founder\. Prefers short updates\.\nEquivalent: raft user info @richard\n/);
   assert.equal(readObservation(AGENT, "sender", senderObservationId("human", "richard"))?.rev, peerCardRev(richard));
 });
 
@@ -154,9 +154,9 @@ test("the peer card on read and in a send's reply is counted for the daemon's tu
   assert.ok(read.out().startsWith(CARD), read.out());
   const send = harness([{ ok: true, status: 200, error: null, data: { ok: true, state: "sent", messageId: "m-1", peerCard: richard } }]);
   await messageSendCommand.handler(send.ctx, [], { target: "dm:@richard" });
-  const replyCard = "\nDM peer @richard (human, Asia/Shanghai): Founder. Prefers short updates.\nEquivalent: raft user info @richard\n";
+  const replyCard = "\nDM peer @richard (human, Asia/Shanghai):\n  │ Founder. Prefers short updates.\nEquivalent: raft user info @richard\n";
   assert.ok(send.out().endsWith(replyCard), send.out());
   assert.deepEqual(readPassiveRenderCountsForTest(AGENT), [
-    { contextId: "ctx-A", kind: "peer_card", renders: 2, chars: CARD.length + replyCard.length, bytes: CARD.length + replyCard.length },
+    { contextId: "ctx-A", kind: "peer_card", renders: 2, chars: CARD.length + replyCard.length, bytes: Buffer.byteLength(CARD + replyCard, "utf8") },
   ]);
 });

@@ -478,6 +478,7 @@ test("message upserts (RFC 082 §4.4) carry the row to replace by id, newest per
   ] as unknown as SyncChange[]);
   assert.deepEqual([...plan.messages.keys()], ["m1"], "a row that is not its message's, and a non-upsert, are dropped");
   assert.equal(plan.messages.get("m1")?.content, "r3");
+  assert.deepEqual([...plan.hiddenMessageIds], ["m3"], "a delete: hidden for me (#proj-chat:#65)");
   assert.equal(plan.snapshots.size, 0);
   assert.equal(plan.channelIds.size, 0);
 });
@@ -489,15 +490,17 @@ test("a pull hands each changed message to applyMessage once, after the page is 
     page([
       { seq: 1, entity: "message", id: "m1", op: "upsert", row: { id: "m1", channelId: "ch1", content: "r2" } },
       { seq: 2, entity: "message", id: "m1", op: "upsert", row: { id: "m1", channelId: "ch1", content: "r3" } },
+      { seq: 3, entity: "message", id: "m2", op: "delete" },
     ], "c1"),
   ];
   const { loaders } = counterLoaders();
   const session = new SyncChangesSession({
     serverId: "s1", loaders, refreshChannel: () => undefined, notifyChannelMembers: () => undefined,
     applyMessage: (row) => { applied.push(`${row.id}:${row.content}`); },
+    hideMessage: (id) => { applied.push(`hidden:${id}`); },
     fetch: async () => responses.shift()!,
   });
   assert.equal(await session.start(), true);
   assert.equal(await session.pull(), "applied");
-  assert.deepEqual(applied, ["m1:r3"]);
+  assert.deepEqual(applied, ["m1:r3", "hidden:m2"]);
 });

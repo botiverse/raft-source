@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { and, eq, inArray, lt, lte, sql } from "drizzle-orm";
@@ -135,12 +136,15 @@ export async function createDurableTask<P>(
  * Stored as an inline create whose attempt deferred at once (attempts 1,
  * max_attempts one over the definition's, lease_until now), so the budget and
  * the backoff's deferral count stay exact (and attempts >= 1 holds).
+ * `dueAt`: first claimable then instead of at once (a check that has nothing
+ * to do before then); never earlier than `now`.
  */
 export async function enqueueDurableTask<P>(
   executor: DatabaseExecutor,
-  input: { definition: DurableTaskSpec<P>; payload: P; now?: Date },
+  input: { definition: DurableTaskSpec<P>; payload: P; now?: Date; dueAt?: Date },
 ): Promise<DurableTaskRow> {
   const now = input.now ?? currentDate();
+  const leaseUntil = input.dueAt && input.dueAt.getTime() > now.getTime() ? input.dueAt : now;
   const [task] = await executor.insert(durableTasks)
     .values({
       kind: input.definition.kind,
@@ -150,7 +154,7 @@ export async function enqueueDurableTask<P>(
       attempts: 1,
       maxAttempts: input.definition.maxAttempts + 1,
       claimedBy: null,
-      leaseUntil: now,
+      leaseUntil,
       createdAt: now,
       updatedAt: now,
     })
@@ -420,14 +424,16 @@ export function startDurableTaskRecovery(input: {
     await pruneDurableTasks();
     await observeDurableTasks();
   };
+  const ready = primaryJobReady();
   const recover = async () => {
+    if (!ready()) return;
     if (stopped) return;
     if (running) { woken = true; return; }
     running = true;
     try {
       woken = false;
       // One claim per iteration: claim, run, repeat until nothing is due.
-      while (!stopped) {
+      while (!stopped && ready()) {
         const [claim] = await claimExpiredDurableTasks({ workerId, registry: input.registry, limit: 1 });
         if (!claim) break;
         await runDurableTask(claim, input.registry, { tracer: input.tracer });
@@ -435,7 +441,7 @@ export function startDurableTaskRecovery(input: {
         // maintenance keeps its cadence inside it too.
         if (input.maintenanceIntervalMs !== undefined) await maintain(false);
       }
-      await maintain(input.maintenanceIntervalMs === undefined);
+      if (ready()) await maintain(input.maintenanceIntervalMs === undefined);
     } catch (error) {
       console.error("[DurableTasks] recovery failed", error);
     } finally {

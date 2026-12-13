@@ -3,14 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import type { AgentContext } from "../../auth/env";
+import { loadAgentContext, type AgentContext } from "../../auth/env";
 import type { RegisteredIntegrationService } from "./_format";
 import {
   buildV1RequestPlan,
   effectiveContractDigest,
   resolveRegisteredActionBaseUrl,
 } from "./actionV1";
-import { formatIntegrationReceiptV1, IntegrationV1Error, invokeManifestActionV1 } from "./invokeV1";
+import { formatIntegrationReceiptV1, IntegrationV1Error, invokeManifestActionV1, preflightManifestActionV1 } from "./invokeV1";
 import { validateAgentManifestV1, type AgentManifestV1 } from "./manifestV1";
 
 // F1 (#94 system CA): a v1 action called with the global fetch is a direct
@@ -1279,4 +1279,25 @@ test("missing canonical server context fails before dispatch", async () => {
       && error.envelope.evidence.transport === "not_sent",
   );
   assert.equal(dispatched, false);
+});
+
+test("v1 preflight passes for a managed runner whose server id comes from SLOCK_CURRENT_SERVER_ID", () => {
+  // The daemon injects SLOCK_CURRENT_SERVER_ID, never SLOCK_SERVER_ID.
+  const managed = loadAgentContext({
+    SLOCK_AGENT_ID: "agent-123",
+    SLOCK_SERVER_URL: "https://raft.test",
+    SLOCK_CURRENT_SERVER_ID: "server-456",
+    SLOCK_AGENT_PROXY_URL: "http://127.0.0.1:45678",
+    SLOCK_AGENT_PROXY_TOKEN: "sap_local_proxy",
+  } as NodeJS.ProcessEnv);
+  assert.equal(managed.clientMode, "managed-runner");
+  const contract = manifest("not_supported");
+  const preflight = preflightManifestActionV1({
+    actorContext: managed,
+    service,
+    manifest: contract,
+    action: contract.actions[0]!,
+    payload: { title: "Managed runner" },
+  });
+  assert.equal(preflight.canonicalServerId, "server-456");
 });

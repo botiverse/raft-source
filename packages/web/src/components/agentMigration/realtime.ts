@@ -48,6 +48,9 @@ export interface AgentMigrationNotice {
   // REST only: what the draining source waits for, and until when (within
   // sourceDrainUntil). Null once quiesced or packing, or when it never reported.
   sourceDrain?: AgentMigrationSourceDrain | null;
+  // REST only (two-pass move): the source is copying the workspace ahead to
+  // the target while the agent keeps working (pass 1 begun, not ended).
+  precopyCopyingAhead?: boolean;
   sourceBuildProgress?: AgentMigrationSourceBuildProgress | null;
   // REST only: what the target has downloaded while the state is ready/in_transit.
   transferProgress?: AgentMigrationTransferProgress | null;

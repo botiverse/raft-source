@@ -61,6 +61,39 @@ test("a URL on another server than the current one still makes it current (a pas
   assert.deepEqual(switched.map((server) => server.id), [acme.id]);
 });
 
+test("a URL the route matches with a different case (/S/acme) is not taken for one the router has left", () => {
+  const switched: Server[] = [];
+  render(
+    <Router location="/S/acme/settings" navigator={fakeNavigator("/S/acme/settings")}>
+      <Harness server={acme} current={beta} setCurrent={(server) => switched.push(server)} />
+    </Router>,
+  );
+  assert.deepEqual(switched.map((server) => server.id), [acme.id]);
+});
+
+test("the old URL's render does not make its server current again while the router is on the way off any server (setup's Switch server)", () => {
+  const switched: Server[] = [];
+  function Left() {
+    useServerResolverSync({
+      loading: false,
+      serverSlug: acme.slug,
+      server: acme,
+      servers: [acme, beta],
+      current: null,
+      location: { pathname: "/s/acme", search: "", hash: "", state: null, key: "k" } as Location,
+      navigate: () => {},
+      setCurrent: (server) => switched.push(server),
+    });
+    return null;
+  }
+  render(
+    <Router location="/s/acme" navigator={fakeNavigator("/servers")}>
+      <Left />
+    </Router>,
+  );
+  assert.deepEqual(switched, [], "the server left stays left; /servers renders next");
+});
+
 test("adoptServerAtNavigation makes the navigated-to server current once the history entry is its path", () => {
   const switched: Server[] = [];
   useServerStore.setState({ servers: [acme, beta], current: acme, loading: false, setCurrent: (server: Server) => switched.push(server) });

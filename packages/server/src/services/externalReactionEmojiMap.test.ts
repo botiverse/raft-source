@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 
-import { externalReactionFromSlack, externalReactionToSlack } from "./externalReactionEmojiMap";
+import {
+  externalReactionFromFeishu,
+  externalReactionFromSlack,
+  externalReactionToFeishu,
+  externalReactionToSlack,
+} from "./externalReactionEmojiMap";
 
 test("versioned standard reaction mapping round-trips base and skin-tone emoji", () => {
   assert.deepEqual(externalReactionToSlack("👍"), {
@@ -55,4 +60,26 @@ test("all revision 1 canonical keys keep addressing the same stored reactions", 
     assert.equal(externalReactionToSlack(emoji)?.providerReactionKey, name);
     assert.equal(externalReactionFromSlack(name)?.canonicalEmoji, emoji);
   }
+});
+
+test("Feishu stickers map one-to-one to the Unicode Raft stores, and the rest stay unsynced (#81 ③)", () => {
+  for (const [emojiType, emoji] of [
+    ["THUMBSUP", "👍"], ["ThumbsDown", "👎"], ["OK", "👌"], ["HEART", "❤️"], ["PARTY", "🎉"], ["CRY", "😢"],
+    ["CheckMark", "✅"], ["Fire", "🔥"], ["WAVE", "👋"], ["Hundred", "💯"],
+  ] as const) {
+    const expected = { canonicalEmoji: emoji, providerReactionKey: emojiType, mappingRevision: 2 };
+    assert.deepEqual(externalReactionFromFeishu(emojiType), expected);
+    assert.deepEqual(externalReactionToFeishu(emoji), expected);
+  }
+  // The Raft side of every listed sticker is a Raft reaction the Slack map knows too (the same Unicode form).
+  for (const emoji of ["👍", "❤️", "🙂", "🎂", "☀️"]) {
+    assert.equal(externalReactionToSlack(emoji)?.canonicalEmoji, emoji);
+    assert.equal(externalReactionToFeishu(emoji)?.canonicalEmoji, emoji);
+  }
+  // Feishu's own faces and status stickers, a wrong case, and skin tones on the Raft side are not synced.
+  assert.equal(externalReactionFromFeishu("JIAYI"), null);
+  assert.equal(externalReactionFromFeishu("StatusInFlight"), null);
+  assert.equal(externalReactionFromFeishu("thumbsup"), null);
+  assert.equal(externalReactionToFeishu("👍🏽"), null);
+  assert.equal(externalReactionToFeishu("🚀"), null);
 });

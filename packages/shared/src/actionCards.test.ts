@@ -290,7 +290,7 @@ test("action cards: plan:upgrade takes the agent's reason and, optionally, one u
     { type: "plan:upgrade", reason: 42 },
     // The hint's placeholder posted as is.
     { type: "plan:upgrade", reason: "<why they need the older messages>", gate: "history_30d" },
-    { type: "plan:upgrade", reason: "  <one sentence: why they need Pro>  " },
+    { type: "plan:upgrade", reason: "  <one sentence: what they were trying to do, and what they can do without upgrading>  " },
     // Strict: anything else is refused, not dropped.
     { type: "plan:upgrade", reason, gate: "history_30d", draftHint: "Pro is great, upgrade now" },
     { type: "plan:upgrade", reason, message: "Upgrade!" },
@@ -318,17 +318,17 @@ test("action cards: plan:upgrade refusals say why, not only `Unrecognized key` o
     const refused = actionCardActionSchema.safeParse(action);
     assert.deepEqual(
       refused.error?.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
-      [{ path: "reason", message: 'plan:upgrade needs "reason": one plain sentence (up to 200 characters) saying why this person needs Pro.' }],
+      [{ path: "reason", message: 'plan:upgrade needs "reason": one plain sentence (up to 200 characters) saying what this person was trying to do and what they can do without upgrading.' }],
       JSON.stringify(action),
     );
     assert.equal(refused.error?.issues[0]?.message, PLAN_UPGRADE_REASON_MESSAGE);
   }
   // A reason still wrapped whole in <…> is the hint's placeholder: say so.
-  for (const placeholder of ["<why they need the older messages>", " <one sentence: why they need Pro> "]) {
+  for (const placeholder of ["<why they need the older messages>", " <one sentence: what they were trying to do, and what they can do without upgrading> "]) {
     const refused = actionCardActionSchema.safeParse({ type: "plan:upgrade", reason: placeholder, gate: "history_30d" });
     assert.deepEqual(
       refused.error?.issues.map((issue) => ({ path: issue.path.join("."), message: issue.message })),
-      [{ path: "reason", message: 'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.' }],
+      [{ path: "reason", message: 'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on what this person was trying to do and what they can do without upgrading.' }],
       placeholder,
     );
     assert.equal(refused.error?.issues[0]?.message, PLAN_UPGRADE_REASON_PLACEHOLDER_MESSAGE);
@@ -590,7 +590,7 @@ test("question:ask: the spec's input is a valid stored card, with its defaults",
   assert.deepEqual(parsed.questions.map((question) => question.required), [true, true, false]);
   const minimal = questionAskOperationSchema.parse({ type: "question:ask", questions: [{ id: "q", kind: "text", text: "  Why?  " }] });
   assert.equal(minimal.expiresInMinutes, QUESTION_ASK_LIMITS.expiresInMinutes.default);
-  assert.equal(minimal.expiresInMinutes, 10_080, "7 days");
+  assert.equal(minimal.expiresInMinutes, 1_440, "1 day (#triage:#763)");
   assert.equal(minimal.questions[0]!.required, true);
   assert.equal(minimal.questions[0]!.text, "Why?", "trimmed");
   // Other… is always there: `other` only sets it, as an object (`true` is not a form of it any more).
@@ -798,7 +798,7 @@ test("a card prepared more than 30 days ago is past its expiry; an exempt type k
   }
   // Exempt types keep their own deadline, however old, and serve it.
   const own = "2026-11-12T08:00:00.000Z";
-  for (const actionType of ["question:ask", "agent:approve_call", "assistant:owner_action", "seats:add"]) {
+  for (const actionType of ["question:ask", "agent:approve_call", "seats:add"]) {
     assert.equal(isActionCardExpiryExempt(actionType), true, actionType);
     assert.equal(isActionCardPastExpiry({ actionType, createdAt: ago(31) }, now), false, `${actionType} keeps its own deadline`);
     assert.equal(actionCardExpiresAt({ action: { type: actionType, expiresAt: own } as never, createdAt: ago(31) }), own, actionType);

@@ -101,3 +101,38 @@ test("Create Channel keeps an action card's prefill until members load, then sen
   await waitFor(() => assert.equal(createChannel.mock.calls.length, 1));
   assert.deepEqual(sentUserIds(createChannel), ["user-mei"], "the late-loaded member is sent, the Guest is not");
 });
+
+test("from a custom section, Create Channel shows Place in sidebar on that section and places the new channel there (task #589)", async () => {
+  const { createChannel } = setup();
+  const updateSidebarOrder = vi.fn(async () => {});
+  useServerStore.setState({
+    sidebarOrder: {
+      ...useServerStore.getState().sidebarOrder,
+      pinned: [],
+      sectionPlacements: [],
+      customSections: [{ id: "mobile", name: "Mobile", emoji: null, sortMode: "manual" }],
+    },
+    updateSidebarOrder,
+  } as never);
+  renderDialog(<CreateChannelDialog onClose={() => {}} prefilledName="launch-plan" sidebarSection="custom:mobile" />);
+
+  assert.equal((await screen.findByTestId("create-channel-sidebar-section")).textContent?.includes("Mobile"), true);
+  fireEvent.submit(await toPeopleStep());
+  await waitFor(() => assert.equal(updateSidebarOrder.mock.calls.length, 1));
+  assert.equal(createChannel.mock.calls.length, 1);
+  const [update] = updateSidebarOrder.mock.calls[0] as unknown as [{ sectionPlacements: { id: string; sectionId: string }[] }];
+  assert.deepEqual(update.sectionPlacements.map((p) => [p.id, p.sectionId]), [["channel-new", "mobile"]]);
+});
+
+test("Create Channel opened from anywhere but the sidebar has no Place in sidebar and writes no placement", async () => {
+  const { createChannel } = setup();
+  const updateSidebarOrder = vi.fn(async () => {});
+  useServerStore.setState({ updateSidebarOrder } as never);
+  renderDialog(<CreateChannelDialog onClose={() => {}} prefilledName="launch-plan" />);
+
+  await screen.findByTestId("create-channel-details");
+  assert.equal(screen.queryByTestId("create-channel-sidebar-section") === null, true);
+  fireEvent.submit(await toPeopleStep());
+  await waitFor(() => assert.equal(createChannel.mock.calls.length, 1));
+  assert.equal(updateSidebarOrder.mock.calls.length, 0);
+});

@@ -10,7 +10,7 @@ import type { RuntimeAccountUsageProvider } from "@botiverse/raft-shared";
 // while the list loads again it draws the same and the loaded page lands in
 // place (skeleton-vs-loaded audit of the Computers page): the rack's computer
 // rows or cards (`rows`), and the lines of the attention summary above it
-// (`attentionLines`, 0 to 2). One entry per (user, server, part):
+// (`attentionLines`, 0 to 6). One entry per (user, server, part):
 // `slock:computersRack:{userId}:{serverId}:{part}`. Counts only, never names.
 // Desktop only: the phone's panel counts its placeholders from the sidebar's
 // rows and draws each card in DEFAULT_CARD_SHAPE (the remembered card shapes

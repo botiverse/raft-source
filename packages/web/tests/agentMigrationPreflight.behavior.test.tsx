@@ -28,7 +28,7 @@ const OTHER_ID = "6b7c8d9e-0f1a-4b2c-9d4e-5f6071829304";
 
 const agent = { id: AGENT_ID, name: "atlas", displayName: "Atlas", runtime: "claude", machineId: SOURCE_ID, executionMode: "byoc" } as unknown as Agent;
 const machine = (id: string, name: string) => ({ id, name, status: "online", runtimes: ["claude"], isComputer: true }) as unknown as Machine;
-const machines = [machine(SOURCE_ID, "Source"), machine(TARGET_ID, "Target"), machine(OTHER_ID, "Other")];
+const machines = [machine(SOURCE_ID, "Source"), machine(TARGET_ID, "Target"), machine(OTHER_ID, "Workstation")];
 const onStarted = vi.fn(async () => {});
 const VIEWER = { agentName: "Atlas", formatClock: (value: string) => value };
 
@@ -94,7 +94,7 @@ test("choosing another target after a refusal asks again without the override", 
   renderDialog();
   fireEvent.submit(document.querySelector("form")!);
   await screen.findByRole("alert");
-  fireEvent.click(screen.getByText("Other"));
+  fireEvent.click(screen.getByText("Workstation"));
   expect(screen.queryByRole("button", { name: "Move anyway" })).toBeNull();
   fixture.api.post.mockResolvedValueOnce({ data: { migrationRef: "mig_y", state: "provisioning", sourceMachineId: SOURCE_ID, targetMachineId: OTHER_ID, preflight: { kind: "usable" } } });
   fireEvent.submit(document.querySelector("form")!);
@@ -125,4 +125,31 @@ test("a completed move whose agent can't answer on the target reads Moved, can't
   expect(present("not_ready")).toMatchObject({ intent: "warning", message: expect.stringContaining("agent.detail.migrationCannotRespond.notReady") });
   const done = present(null);
   expect(done).toMatchObject({ intent: "success" });
+});
+
+test("running Workers: the dialog reads the agent's Workers once and shows the shared warning line; none, stale or a failed read shows nothing, and the move is not blocked", async () => {
+  const workersRead = (stale: boolean) => ({
+    data: { status: "known", receivedAt: new Date().toISOString(), ageMs: 1_000, stale, digest: "d", workers: [
+      { agentId: AGENT_ID, worker: "w1", object: "#eng:#7", objectKind: "task", since: "2026-11-30T09:00:00.000Z", state: "running" },
+    ] },
+  });
+  fixture.api.get.mockImplementation(async (url: string) => (url === `/agents/${AGENT_ID}/workers` ? workersRead(false) : { data: {} }));
+  renderDialog();
+  const line = await screen.findByTestId("agent-migration-running-workers");
+  expect(line.textContent).toBe("1 Worker is running: w1 (#eng:#7). Moving ends it and cuts off its unfinished turn; work left in its directory and messages it had not finished go with the agent to the new Computer.");
+  fixture.api.post.mockResolvedValueOnce({ data: { migrationRef: "mig_w", state: "provisioning", sourceMachineId: SOURCE_ID, targetMachineId: TARGET_ID, preflight: { kind: "usable" } } });
+  fireEvent.submit(document.querySelector("form")!);
+  await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(1));
+  cleanup();
+
+  fixture.api.get.mockImplementation(async (url: string) => (url === `/agents/${AGENT_ID}/workers` ? workersRead(true) : { data: {} }));
+  renderDialog();
+  await waitFor(() => expect(fixture.api.get).toHaveBeenCalledWith(`/agents/${AGENT_ID}/workers`));
+  expect(screen.queryByTestId("agent-migration-running-workers")).toBeNull();
+  cleanup();
+
+  fixture.api.get.mockImplementation(async (url: string) => { if (url === `/agents/${AGENT_ID}/workers`) throw new Error("404"); return { data: {} }; });
+  renderDialog();
+  await waitFor(() => expect(fixture.api.get).toHaveBeenCalledWith(`/agents/${AGENT_ID}/workers`));
+  expect(screen.queryByTestId("agent-migration-running-workers")).toBeNull();
 });

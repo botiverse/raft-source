@@ -21,8 +21,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../../test/integration/realPgMigrate";
 import pg from "pg";
 import { AGENT_API_ARTIFACT_MAX_UNREFERENCED_UPLOAD_BYTES, asServerId } from "@botiverse/raft-shared";
 import { closeDatabase, getDb, initDatabase } from "../../db/index";
@@ -88,7 +87,7 @@ test(
       const url = new URL(REAL_PG_URL);
       url.pathname = `/${databaseName}`;
       setupPool = new pg.Pool({ connectionString: url.toString(), max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await initDatabase(url.toString());
       initialized = true;
       const db = getDb();

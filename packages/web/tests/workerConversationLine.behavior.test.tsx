@@ -10,6 +10,7 @@
 // Flag off: nothing read, nothing shown.
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { WORKER_V1_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { ConversationWorkerState } from "@botiverse/raft-shared";
 import "./helpers/domSetup";
 import { TestIntlProvider } from "./helpers/intl";
@@ -38,7 +39,10 @@ vi.mock("../src/hooks/useAppNavigate", async (importOriginal) => ({
 }));
 vi.mock("../src/store/serverFeatureFlags", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  useServerFeatureFlag: () => ({ resolved: true, enabled: fixture.flagOn, state: fixture.flagOn ? "enabled" : "disabled", variant: null }),
+  useServerFeatureFlag: (key: string) => {
+    const enabled = key === WORKER_V1_FEATURE_FLAG_KEY && fixture.flagOn;
+    return { resolved: true, enabled, state: enabled ? "enabled" : "disabled", variant: null };
+  },
 }));
 
 const NOW = Date.parse("2026-11-25T10:12:00.000Z");

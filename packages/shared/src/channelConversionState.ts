@@ -17,7 +17,7 @@ export interface ChannelConversionJobView {
   /**
    * Whether the server refuses writes to the channel while this job is its
    * active one (the fenced conversion's phases), by the same rule the server's
-   * writer fence applies. False for an online move (channel_conversion_online_move_v1)
+   * writer fence applies. False for an online move
    * in every phase, its switch's cleanup included. Absent from older servers.
    */
   blocksSending?: boolean;

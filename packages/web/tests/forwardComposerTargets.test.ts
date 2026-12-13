@@ -124,3 +124,52 @@ test("Forward diagnostics do not change the existing user-facing failure mapping
     );
   }
 });
+
+test("the forward toast names a Lounge and an agent's private chat as the picker rows do", async () => {
+  const { forwardDeliveryLabel } = await import("../src/components/message/forwardViewInChat");
+  const lounge = channel({ id: "lounge-1", name: "_lounge-agent-1", loungeAgentId: "agent-1" });
+  const agentDm = channel({ id: "dm-1", name: "dm-1", type: "dm", peerType: "agent", peerId: "agent-1", peerName: "nova" });
+  const humanDm = channel({ id: "dm-2", name: "dm-2", type: "dm", peerType: "user", peerId: "user-2", peerName: "mei" });
+  const general = channel({ id: "c-general", name: "general" });
+  const { channelDisplayName } = await import("../src/components/agent/channelDisplayName");
+  const { createIntl } = await import("react-intl");
+  const { mergedMessages } = await import("../src/i18n/messages");
+  const { formatMessage } = createIntl({ locale: "en", defaultLocale: "en", messages: mergedMessages("en") });
+  const nova = { id: "agent-1", name: "nova", displayName: "Nova" };
+  const nameChannel = (c: Pick<Channel, "id" | "name" | "loungeAgentId">) => channelDisplayName(c, { formatMessage, agents: [nova] });
+  const named = (c: Channel) => (c.id === "dm-1" ? "Nova (private chat)" : null);
+  assert.equal(forwardDeliveryLabel({ destination: lounge, messageId: "m1" }, nameChannel, named), "Nova's Lounge");
+  assert.equal(forwardDeliveryLabel({ destination: general, messageId: "m1" }, nameChannel, named), "#general");
+  assert.equal(forwardDeliveryLabel({ destination: agentDm, messageId: "m1" }, nameChannel, named), "Nova (private chat)");
+  assert.equal(forwardDeliveryLabel({ destination: humanDm, messageId: "m1" }, nameChannel, named), "DM");
+  // Without names (Lounges off): a DM is "DM", as before; a Lounge is still its title.
+  assert.equal(forwardDeliveryLabel({ destination: agentDm, messageId: "m1" }, nameChannel), "DM");
+  assert.equal(forwardDeliveryLabel({ destination: lounge, messageId: "m1" }, nameChannel), "Nova's Lounge");
+});
+
+test("the Forward kind filter sorts each destination into private chat, channel, thread or task, and Lounge", async () => {
+  const { channelForwardKind, forwardKindShown, searchTargetForwardKind } = await import("../src/components/message/forwardKinds");
+  assert.equal(channelForwardKind(channel({ id: "c", name: "general" })), "channel");
+  assert.equal(channelForwardKind(channel({ id: "p", name: "secret", type: "private" })), "channel");
+  assert.equal(channelForwardKind(channel({ id: "d", name: "d", type: "dm", peerType: "user" })), "private");
+  assert.equal(channelForwardKind(channel({ id: "a", name: "a", type: "dm", peerType: "agent" })), "private");
+  assert.equal(channelForwardKind(channel({ id: "l", name: "_lounge-x", loungeAgentId: "agent-1" })), "lounge");
+  const target = (type: "channel" | "dm" | "human" | "agent" | "thread" | "task") => ({ type }) as never;
+  assert.equal(searchTargetForwardKind(target("agent")), "private");
+  assert.equal(searchTargetForwardKind(target("human")), "private");
+  assert.equal(searchTargetForwardKind(target("task")), "conversation");
+  assert.equal(searchTargetForwardKind(target("channel")), "channel");
+  // No kind chosen shows every kind; chosen kinds show only themselves.
+  assert.equal(forwardKindShown([], "lounge"), true);
+  assert.equal(forwardKindShown(["private", "lounge"], "lounge"), true);
+  assert.equal(forwardKindShown(["private", "lounge"], "channel"), false);
+});
+
+test("two named kinds are listed with each locale's list mark, never joined with \"and\"", async () => {
+  const { zhCn } = await import("../src/i18n/messages/zh-cn");
+  const { zhTw } = await import("../src/i18n/messages/zh-tw");
+  const { en } = await import("../src/i18n/messages/en");
+  assert.equal(zhCn["message.forwardComposer.kindFilterList"], "{first}、{second}");
+  assert.equal(zhTw["message.forwardComposer.kindFilterList"], "{first}、{second}");
+  assert.equal(en["message.forwardComposer.kindFilterList"], "{first}, {second}");
+});

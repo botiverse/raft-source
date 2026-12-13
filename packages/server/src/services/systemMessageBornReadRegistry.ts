@@ -106,6 +106,10 @@ export const SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION = {
   "channel.archive": "history-only",
   "channel.joint_disconnect": "history-only",
   "channel.joint_connect": "history-only",
+  // A Feishu group paired with the channel, unpaired, paused or resumed by an
+  // owner or admin (feishuBridgeControlPlane.ts): the channel learns its
+  // messages now go to or stop going to Feishu; the actor reads it.
+  "im_bridge.feishu_pairing": "history-only",
   "channel.unarchive": "history-only",
   "task.created_summary": "born-read",
   "task.assignment_receipt": "born-read",
@@ -144,6 +148,10 @@ export const SYSTEM_MESSAGE_BORN_READ_CLASSIFICATION = {
   // A Slack Bridge pair paused on its first blocked send. No human caused it
   // at that moment; the configurer it mentions must see it unread.
   "slack_bridge.binding_paused": "notify-exclude",
+  // A Feishu pair paused or resumed by the Feishu group itself (the bot
+  // removed or added back, the group disbanded or made external;
+  // feishuBridgeInboundWorker.ts). No Raft person caused it: everyone reads it unread.
+  "im_bridge.feishu_pair_state": "notify-exclude",
   // A notice to a server's owners and admins in their own DM with themselves
   // (#13746; retired by #wg-rbac:#42, no longer sent, kept for the rows it
   // wrote): someone else, often on another server, caused it.
@@ -247,6 +255,7 @@ export const SYSTEM_MESSAGE_NOTIFICATION_EVENT = {
   "channel.archive": "none",
   "channel.joint_disconnect": "none",
   "channel.joint_connect": "none",
+  "im_bridge.feishu_pairing": "none",
   "channel.unarchive": "none",
   "task.created_summary": "none",
   "task.assignment_receipt": "task_assigned",
@@ -276,6 +285,7 @@ export const SYSTEM_MESSAGE_NOTIFICATION_EVENT = {
   "external_projection.inbound": "none",
   // Reaches the configurer as a personal mention in the channel's inbox.
   "slack_bridge.binding_paused": "none",
+  "im_bridge.feishu_pair_state": "none",
   // Retired (#wg-rbac:#42): it notified through its own `system_notice` outbox row.
   "server.admin_notice": "none",
   // A Worker's ended record: history only, no push (design 12.0 item 9: wakes no one).
@@ -335,6 +345,7 @@ export const SYSTEM_MESSAGE_AUDIENCE = {
   "channel.archive": "everyone",
   "channel.joint_disconnect": "everyone",
   "channel.joint_connect": "everyone",
+  "im_bridge.feishu_pairing": "everyone",
   "channel.unarchive": "everyone",
   "task.created_summary": "everyone",
   "task.assignment_receipt": "everyone",
@@ -359,6 +370,7 @@ export const SYSTEM_MESSAGE_AUDIENCE = {
   "task.body": "everyone",
   "external_projection.inbound": "everyone",
   "slack_bridge.binding_paused": "everyone",
+  "im_bridge.feishu_pair_state": "everyone",
   "server.admin_notice": "everyone",
   // A Worker's ended record is for the people of the conversation (design §7).
   "worker.ended": "everyone",
@@ -438,6 +450,7 @@ export const SYSTEM_MESSAGE_PEOPLE_DISPLAY = {
   "channel.archive": "default",
   "channel.joint_disconnect": "default",
   "channel.joint_connect": "default",
+  "im_bridge.feishu_pairing": "default",
   "channel.unarchive": "default",
   "task.created_summary": "people-quiet",
   // The assignee (and the one a task was taken from) is its reader: it
@@ -464,6 +477,7 @@ export const SYSTEM_MESSAGE_PEOPLE_DISPLAY = {
   "task.body": "default",
   "external_projection.inbound": "default",
   "slack_bridge.binding_paused": "default",
+  "im_bridge.feishu_pair_state": "default",
   "server.admin_notice": "default",
   // history-only (counts_unread=false) already: nothing to quiet for people.
   "worker.ended": "default",

@@ -3,7 +3,7 @@ import { beforeEach, test, vi } from "vitest";
 import { managedMcpOAuthClientModeForApp, managedMcpOAuthClientSettingsForApp, requireManagedMcpOAuthClientModeForApp } from "./managedMcpOAuthClientMode";
 import type { McpAppTemplate } from "./mcpAppTemplates";
 
-const catalog = vi.hoisted(() => ({ rows: {} as Record<string, Pick<McpAppTemplate, "oauthClientMode"> & Partial<Pick<McpAppTemplate, "oauthClientSetup">>>, readable: true, lookups: [] as string[] }));
+const catalog = vi.hoisted(() => ({ rows: {} as Record<string, Pick<McpAppTemplate, "oauthClientMode"> & Partial<Pick<McpAppTemplate, "oauthClientSetup" | "setupNote">>>, readable: true, lookups: [] as string[] }));
 
 vi.mock("./mcpAppTemplates", () => ({
   findMcpAppTemplateRow: async (key: string) => {
@@ -52,15 +52,15 @@ test("an App added by URL, or under a provider policy, needs no catalog", async 
 
 test("the setup guidance comes from the same catalog read as the mode, and only for a template App outside Google's policy", async () => {
   const setup = { consoleUrl: "https://app.asana.example.test/0/my-apps", scopes: ["default"] };
-  catalog.rows.asana = { oauthClientMode: "registered", oauthClientSetup: setup };
-  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app()), { mode: "registered", setup });
+  catalog.rows.asana = { oauthClientMode: "registered", oauthClientSetup: setup, setupNote: "Register an OAuth client before connecting." };
+  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app()), { mode: "registered", setup, setupNote: "Register an OAuth client before connecting." });
   assert.deepEqual(catalog.lookups, ["asana"], "one lookup for both");
 
-  catalog.rows["google-docs"] = { oauthClientMode: "registered", oauthClientSetup: setup };
-  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app({ endpointUrl: "https://docsmcp.googleapis.com/mcp/v1", templateKey: "google-docs" })), { mode: "registered", setup: null });
-  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app({ endpointUrl: "https://example.com/mcp", templateKey: null, sourceKind: "url" })), { mode: "either", setup: null });
+  catalog.rows["google-docs"] = { oauthClientMode: "registered", oauthClientSetup: setup, setupNote: "fixture note" };
+  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app({ endpointUrl: "https://docsmcp.googleapis.com/mcp/v1", templateKey: "google-docs" })), { mode: "registered", setup: null, setupNote: null });
+  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app({ endpointUrl: "https://example.com/mcp", templateKey: null, sourceKind: "url" })), { mode: "either", setup: null, setupNote: null });
 
   catalog.readable = false;
-  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app()), { mode: null, setup: null });
+  assert.deepEqual(await managedMcpOAuthClientSettingsForApp(app()), { mode: null, setup: null, setupNote: null });
 });
 

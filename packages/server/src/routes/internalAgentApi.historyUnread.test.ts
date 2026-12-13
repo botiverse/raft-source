@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 
 import { eq } from "drizzle-orm";
 
-import { RAFT_CLIENT_CAPABILITIES_HEADER, RESOLVE_BODY_PAGES_CAPABILITY } from "@botiverse/raft-shared";
+import { AGENT_READ_PAGE_BUDGET, agentReadTextSize, formatAgentHistoryMessageLine, formatAgentMessageLine, MESSAGE_FRAMES_CAPABILITY, RAFT_CLIENT_CAPABILITIES_HEADER, RESOLVE_BODY_PAGES_CAPABILITY, type AgentMessageLike } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { messages, users } from "../db/schema";
@@ -70,7 +70,7 @@ async function seedFixture() {
       .where(eq(messages.id, message.id));
     return message;
   };
-  return { apiKey: credential.apiKey, post, channelId: channel.id, ownerId: owner.id, serverId: server.id };
+  return { apiKey: credential.apiKey, post, channelId: channel.id, ownerId: owner.id, serverId: server.id, agentId: agent.id };
 }
 
 /**
@@ -78,13 +78,14 @@ async function seedFixture() {
  * reads below send it unless a test is about a client that does not
  * (`legacy`: every CLI before it).
  */
-function capable(apiKey: string): Record<string, string> {
-  return { Authorization: `Bearer ${apiKey}`, [RAFT_CLIENT_CAPABILITIES_HEADER]: RESOLVE_BODY_PAGES_CAPABILITY };
+function capable(apiKey: string, frames = false): Record<string, string> {
+  return { Authorization: `Bearer ${apiKey}`, [RAFT_CLIENT_CAPABILITIES_HEADER]: frames ? `${RESOLVE_BODY_PAGES_CAPABILITY},${MESSAGE_FRAMES_CAPABILITY}` : RESOLVE_BODY_PAGES_CAPABILITY };
 }
 
-async function read(baseUrl: string, apiKey: string, query: string, opts: { legacy?: boolean } = {}) {
+/** `frames`: a client that also declares the frames writing (MESSAGE_FRAMES_CAPABILITY); without it, a CLI or SDK from before it. */
+async function read(baseUrl: string, apiKey: string, query: string, opts: { legacy?: boolean; frames?: boolean } = {}) {
   const res = await fetch(`${baseUrl}/internal/agent-api/history?channel=${encodeURIComponent("#ax-unread")}&${query}`, {
-    headers: opts.legacy ? { Authorization: `Bearer ${apiKey}` } : capable(apiKey),
+    headers: opts.legacy ? { Authorization: `Bearer ${apiKey}` } : capable(apiKey, opts.frames),
   });
   const body = await res.json() as Record<string, unknown>;
   const contents = Array.isArray(body.messages)
@@ -597,4 +598,78 @@ test("a client without the body-pages capability: resolve without from returns t
   assert.equal(body.message.content, "中".repeat(20_000));
   assert.equal(body.body_page, undefined);
   assert.equal((await read(app.baseUrl, fx.apiKey, "unread=true&consume=false", { legacy: true })).body.unread_after_seq, Number(big.seq));
+});
+
+// The writing a page is measured in is the reader's (MESSAGE_FRAMES_CAPABILITY
+// on the request), and the response names it (`measured_writing`), so the
+// page the reader prints is the page that was measured, whichever of the
+// Server and the reader was released first.
+
+/** The page as its reader prints it, in the given writing: bytes and lines, counted as the Server counts them. */
+function printedPage(body: Record<string, unknown>, frames: boolean): { bytes: number; lines: number } {
+  const rows = body.messages as Array<Record<string, unknown>>;
+  return rows
+    .map((row, index) => agentReadTextSize(formatAgentHistoryMessageLine("#ax-unread", row as never, index, rows.length, { frames })))
+    .reduce((sum, size) => ({ bytes: sum.bytes + size.bytes, lines: sum.lines + size.lines }), { bytes: 0, lines: 0 });
+}
+
+test("page fit follows the reader's writing: a request that declares message-frames is measured in frames and told so; one that does not is measured in the writing from before and gets no field", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  // A sender with a description: the writing from before prints it on the
+  // row's header line, the frames writing on two lines under the row. Three
+  // rows of 199 lines are 597 lines in the first and 603 in the second.
+  const describer = await createAgent(fx.serverId, "Describer", { runtime: "claude", model: "sonnet", description: "Writes long lists" });
+  await addAgent(fx.channelId, describer.id);
+  const body = Array.from({ length: 199 }, () => "x").join("\n");
+  for (let i = 0; i < 3; i += 1) {
+    const message = await createMessage(fx.channelId, "agent", describer.id, body, "chat");
+    await getDb().update(messages).set({ createdAt: new Date(Date.now() - 120_000) }).where(eq(messages.id, message.id));
+  }
+
+  // An older CLI or SDK (and a newer one behind a Computer that proxies its request unchanged): no capability, the writing from before, no field.
+  const before = await read(app.baseUrl, fx.apiKey, "unread=true&consume=false");
+  assert.equal(before.status, 200);
+  assert.equal(before.body.measured_writing, undefined, "no capability: nothing names a writing");
+  assert.equal(before.contents.length, 3, "597 lines fit 600 in the writing from before");
+  assert.equal(before.body.cut_for_size, undefined);
+  assert.deepEqual(printedPage(before.body, false).lines, 597);
+  assert.ok(printedPage(before.body, false).lines <= AGENT_READ_PAGE_BUDGET.maxLines);
+  // What the field prevents: the same rows printed in the frames writing would be over the budget.
+  assert.equal(printedPage(before.body, true).lines, 603);
+
+  // A reader that declares the frames writing: measured in it, and told so.
+  const frames = await read(app.baseUrl, fx.apiKey, "unread=true&consume=false", { frames: true });
+  assert.equal(frames.status, 200);
+  assert.equal(frames.body.measured_writing, "frames");
+  assert.equal(frames.contents.length, 2, "603 lines do not fit: the page is cut to two rows");
+  assert.equal(frames.body.cut_for_size, "newer");
+  const printed = printedPage(frames.body, true);
+  assert.equal(printed.lines, 402);
+  assert.ok(printed.lines <= AGENT_READ_PAGE_BUDGET.maxLines && printed.bytes <= AGENT_READ_PAGE_BUDGET.maxBytes);
+});
+
+test("resolve follows the reader's writing: the body page is measured in the writing the request declares, and the response names frames only for a request that declared it", async ({ onTestFinished }) => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  onTestFinished(() => app.close());
+  const fx = await seedFixture();
+  const big = await fx.post("中".repeat(20_000));
+  type Resolved = { message: Record<string, unknown> & { content: string }; body_page?: { next: number | null }; measured_writing?: string };
+  const resolve = async (frames: boolean): Promise<Resolved> => {
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/messages/${big.id}/resolve?from=0`, { headers: capable(fx.apiKey, frames) });
+    assert.equal(res.status, 200);
+    return await res.json() as Resolved;
+  };
+  for (const frames of [false, true]) {
+    const page = await resolve(frames);
+    assert.equal(page.measured_writing, frames ? "frames" : undefined);
+    assert.equal(typeof page.body_page?.next, "number", "a first page");
+    // Printed in the writing the response names, the page is within the budget.
+    const printed = agentReadTextSize(formatAgentMessageLine(page.message as AgentMessageLike, "cli", { frames }));
+    assert.ok(printed.bytes <= AGENT_READ_PAGE_BUDGET.maxBytes && printed.lines <= AGENT_READ_PAGE_BUDGET.maxLines, `${frames}: ${printed.bytes} bytes`);
+  }
+  // A client that declares nothing at all (every CLI before body pages): whole body, no field.
+  const legacy = await fetch(`${app.baseUrl}/internal/agent-api/messages/${big.id}/resolve`, { headers: { Authorization: `Bearer ${fx.apiKey}` } });
+  assert.equal(((await legacy.json()) as Resolved).measured_writing, undefined);
 });

@@ -31,7 +31,7 @@
 +
 +Daemon updated from 1.0.0 to 1.0.1.
 +
-@@ -316,1 +340,5 @@
+@@ -339,1 +363,5 @@
 -- Keep MEMORY.md complete enough that context compression preserves: which channel is about what, what tasks are in progress, what the user has asked for, and what other agents are doing.
 \ No newline at end of file
 +- Keep MEMORY.md complete enough that context compression preserves: which channel is about what, what tasks are in progress, what the user has asked for, and what other agents are doing.

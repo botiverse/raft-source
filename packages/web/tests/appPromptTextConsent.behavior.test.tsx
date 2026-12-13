@@ -259,7 +259,7 @@ test("install card: shows the App's text from its record as agents get it, never
   assert.match(lines, /Use it when: When a build is requested\./u);
   assert.equal(dialog.textContent?.includes("Ignore the admin"), false);
 
-  const install = within(dialog).getByRole("button", { name: "Install" });
+  const install = within(dialog).getByRole("button", { name: "Add Me Build" });
   fireEvent.click(install);
   assert.ok(await within(dialog).findByText(
     "Me Build changed the text it adds to agent prompts after this request was prepared, so nothing was installed. Trying again won't help: ask Peng to prepare a fresh request, then review it again.",
@@ -282,7 +282,7 @@ test("install card: a record whose text moved past the card's revision blocks In
   assert.ok(within(dialog).getByText(
     "Me Build changed the text it adds to agent prompts after this request was prepared. Ask Peng to prepare it again.",
   ));
-  const install = within(dialog).getByRole("button", { name: "Install" });
+  const install = within(dialog).getByRole("button", { name: "Add Me Build" });
   assert.equal(install.hasAttribute("disabled"), true);
   fireEvent.click(install);
   assert.equal(executeBodies.length, 0);
@@ -294,13 +294,38 @@ test("install card, flag off: no text section, and a 409 reads as a permissions 
 
   fireEvent.click(screen.getByRole("button", { name: "Install app" }));
   const dialog = await screen.findByTestId("install-app-card-dialog");
-  const install = within(dialog).getByRole("button", { name: "Install" });
+  // Named for the App once its record is read.
+  const install = await within(dialog).findByRole("button", { name: "Add Me Build" });
   await waitFor(() => assert.equal(install.hasAttribute("disabled"), false));
   assert.ok(within(dialog).queryByTestId("app-prompt-text-section") === null);
   fireEvent.click(install);
   assert.ok(await within(dialog).findByText(
     "Me Build changed its permissions after this request was prepared, so nothing was installed. Trying again won't help: ask Peng to prepare a fresh request, then review it again.",
   ));
+});
+
+test("install card: says who can use it once added and that its bot is decided later, from the App's record, never the card's", async () => {
+  setConsent(false);
+  const action = installAction();
+  // The App suggests Selected agents and ships a bot: what executing the card leaves it with.
+  renderCard(installCard(action), installCardRecord(action, { agentAccessDefault: "selected", enableBot: true, bot: { offered: true, grant: "pending", handle: "mebuild" } }));
+  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  const dialog = await screen.findByTestId("install-app-card-dialog");
+  const usage = await within(dialog).findByTestId("install-app-card-usage");
+  assert.equal(usage.textContent, "Who can use it: Selected agents (none at first)");
+  assert.equal(within(dialog).getByTestId("install-app-card-bot").textContent, "@mebuild: decide in its details after you add it");
+  // Read-only: no choice of agents or bot on the card's path.
+  assert.ok(within(dialog).queryByRole("radiogroup") === null);
+  assert.ok(within(dialog).queryByRole("checkbox") === null);
+  cleanup();
+
+  // An App that suggests All agents (or an older server's row without the field) and ships no bot.
+  forgetMarketplaceRecords();
+  renderCard(installCard(action), installCardRecord(action));
+  fireEvent.click(screen.getByRole("button", { name: "Install app" }));
+  const plain = await screen.findByTestId("install-app-card-dialog");
+  assert.equal((await within(plain).findByTestId("install-app-card-usage")).textContent, "Who can use it: All agents (Me Build suggests this)");
+  assert.ok(within(plain).queryByTestId("install-app-card-bot") === null);
 });
 
 // ── Marketplace ──────────────────────────────────────────────────────────
@@ -363,16 +388,21 @@ test("marketplace install: shows the live text and confirms it; a text 409 shows
   assert.ok(within(detail).getByText("Text added to agent prompts"));
   assert.match(linesIn(detail, "app-prompt-text"), /Use it when: When someone asks for launch notes\./u);
 
+  // The details' Add opens the add confirmation (#wg-apps-ux:#24), which shows the same text and installs.
   fireEvent.click(within(detail).getByRole("button", { name: "Add Orbital Notes" }));
-  assert.ok(await within(detail).findByText("The text this app adds to agent prompts just changed. Review the current text, then try again."));
-  await waitFor(() => assert.match(linesIn(detailDialog(), "app-prompt-text"), /Use it when: When launch notes are needed\./u));
+  const confirm = await screen.findByTestId("apps-install-confirm");
+  assert.match(linesIn(confirm, "app-prompt-text"), /Use it when: When someone asks for launch notes\./u);
+  fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
+  assert.ok(await within(confirm).findByText("The text this app adds to agent prompts just changed. Review the current text, then try again."));
+  await waitFor(() => assert.match(linesIn(confirm, "app-prompt-text"), /Use it when: When launch notes are needed\./u));
+  assert.match(linesIn(detailDialog(), "app-prompt-text"), /Use it when: When launch notes are needed\./u);
 
-  fireEvent.click(within(detailDialog()).getByRole("button", { name: "Add Orbital Notes" }));
+  fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
   assert.ok(await screen.findByText("This page is out of date. Reload it, review the app's permissions, then try again."));
   const expectedPermissions = { expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [] };
   assert.deepEqual(installBodies, [
-    { ...expectedPermissions, expected_text_revision_id: "rev-1" },
-    { ...expectedPermissions, expected_text_revision_id: "rev-2" },
+    { ...expectedPermissions, expected_text_revision_id: "rev-1", agentAccess: "all" },
+    { ...expectedPermissions, expected_text_revision_id: "rev-2", agentAccess: "all" },
   ]);
 });
 
@@ -392,8 +422,50 @@ test("marketplace install, flag off: no text section and the same body as before
   const detail = detailDialog();
   assert.ok(within(detail).queryByText("Text added to agent prompts") === null);
   fireEvent.click(within(detail).getByRole("button", { name: "Add Orbital Notes" }));
+  const confirm = await screen.findByTestId("apps-install-confirm");
+  assert.ok(within(confirm).queryByTestId("app-prompt-text-section") === null);
+  fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
   await waitFor(() => assert.equal(installBodies.length, 1));
-  assert.deepEqual(installBodies[0], { expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [] });
+  assert.deepEqual(installBodies[0], { expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [], agentAccess: "all" });
+});
+
+test("marketplace install: a 409 for changed permissions adds nothing, says so by name, shows the new list, and the next Add sends it", async () => {
+  setConsent(false);
+  mockSettingsGets({ "/integrations/marketplace": () => [marketplaceListing()] });
+  const installBodies: unknown[] = [];
+  api.post = (async (url: string, body?: unknown) => {
+    if (url !== "/integrations/marketplace/listing-1/install") throw new Error(`unexpected POST ${url}`);
+    installBodies.push(body);
+    if (installBodies.length === 1) {
+      // The developer added email access meanwhile.
+      throw { response: { status: 409, data: { code: "APP_PERMISSIONS_CHANGED", error: "server text", current_scopes: ["openid", "profile", "email"], current_groups: [] } } };
+    }
+    return { data: {} };
+  }) as typeof api.post;
+
+  renderSettings();
+  fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
+  fireEvent.click(await screen.findByRole("button", { name: "Orbital Notes" }));
+  fireEvent.click(within(detailDialog()).getByRole("button", { name: "Add Orbital Notes" }));
+  const confirm = await screen.findByTestId("apps-install-confirm");
+  // The standing line says only what Add approves; the 409 case is told when it happens.
+  assert.ok(within(confirm).getByText("Adding agrees to everything listed here."));
+  const listBefore = within(confirm).getByTestId("app-add-approves").textContent;
+  assert.ok(within(confirm).queryByText(/just changed the access it asks for/u) === null, "no change message before Add");
+
+  fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
+  assert.ok(await within(confirm).findByText("Orbital Notes just changed the access it asks for. Check the new list, then add it again."));
+  // Nothing was added: the confirmation stays open on the App's current list.
+  assert.equal(installBodies.length, 1);
+  assert.ok(screen.getByTestId("apps-install-confirm"));
+  await waitFor(() => assert.notEqual(within(confirm).getByTestId("app-add-approves").textContent, listBefore));
+
+  fireEvent.click(within(confirm).getByTestId("apps-install-confirm-add"));
+  await waitFor(() => assert.equal(installBodies.length, 2));
+  assert.deepEqual(installBodies, [
+    { expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile"]), expected_groups: [], agentAccess: "all" },
+    { expected_scopes: effectiveAllowedOAuthScopes(["openid", "profile", "email"]), expected_groups: [], agentAccess: "all" },
+  ]);
 });
 
 // ── Installed apps: list mark, detail, Approve Update ────────────────────
@@ -618,7 +690,6 @@ function clientPromptText(overrides: Record<string, unknown> = {}) {
     pending: null,
     rejected: null,
     local_confirmed_revision_id: "rev-4",
-    can_review: false,
     ...overrides,
   };
 }
@@ -752,96 +823,27 @@ test("developer editor, flag off: no prompt-text request, notice or confirm, and
   assert.equal(promptTextReads, 0);
 });
 
-// ── Raft's reviewer ──────────────────────────────────────────────────────
+// ── Platform review is in App Admin (#proj-apps:#147) ─────────────────────
 
-test("reviewer: compares live and submitted text; a stale approve reloads; reject needs a reason", async () => {
-  setConsent(true);
-  let promptText = clientPromptText({
-    current: revision("rev-1", "Orbital Notes", "When someone asks for launch notes."),
-    pending: revision("rev-2", "Orbital Notes", "When launch notes are needed.", { state: "pending_review" }),
-    can_review: true,
-  });
-  mockSettingsGets({
-    "/integrations/marketplace": () => [marketplaceListing()],
-    "/integrations/clients/listing-1/prompt-text": () => promptText,
-  });
-  const reviewBodies: unknown[] = [];
-  api.post = (async (url: string, body?: unknown) => {
-    if (url !== "/integrations/clients/listing-1/prompt-text/review") throw new Error(`unexpected POST ${url}`);
-    reviewBodies.push(body);
-    if (reviewBodies.length === 1) throw { response: { status: 409, data: { code: "PROMPT_TEXT_REVIEW_STALE", error: "server text" } } };
-    promptText = { ...promptText, pending: null };
-    return { data: {} };
-  }) as typeof api.post;
-
-  renderSettings();
-  fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
-  fireEvent.click(await screen.findByRole("button", { name: "Orbital Notes" }));
-  const review = await within(detailDialog()).findByTestId("app-prompt-text-review");
-  assert.ok(within(detailDialog()).getByText("Agent prompt text"));
-  assert.ok(within(review).getByText("Live now"));
-  assert.ok(within(review).getByText("Submitted for review"));
-  assert.match(linesIn(review, "app-prompt-text-before"), /When someone asks for launch notes\./u);
-  assert.match(linesIn(review, "app-prompt-text-after"), /When launch notes are needed\./u);
-
-  fireEvent.click(within(review).getByRole("button", { name: "Approve text update" }));
-  assert.ok(await within(review).findByText("The text changed while you were looking at it. Review the current text, then try again."));
-
-  fireEvent.click(within(review).getByRole("button", { name: "Reject text update" }));
-  const confirm = await screen.findByTestId("app-prompt-text-reject-confirm");
-  assert.ok(confirm.hasAttribute("disabled"), "a rejection needs a reason");
-  // The server truncates the reason at 2000 characters; the field stops there too.
-  assert.equal(screen.getByTestId("app-prompt-text-reject-reason").getAttribute("maxlength"), "2000");
-  fireEvent.change(screen.getByTestId("app-prompt-text-reject-reason"), { target: { value: "Too vague" } });
-  assert.equal(confirm.hasAttribute("disabled"), false);
-  fireEvent.click(confirm);
-  await waitFor(() => assert.ok(screen.queryByTestId("app-prompt-text-review") === null));
-  assert.deepEqual(reviewBodies, [
-    { decision: "approve", expected_revision_id: "rev-2" },
-    { decision: "reject", expected_revision_id: "rev-2", reason: "Too vague" },
-  ]);
-});
-
-test("reviewer: a revision someone else already reviewed (404) says nothing is waiting", async () => {
-  setConsent(true);
-  let promptText = clientPromptText({
-    current: revision("rev-1", "Orbital Notes", "w"),
-    pending: revision("rev-2", "Orbital Notes", "w2", { state: "pending_review" }),
-    can_review: true,
-  });
-  mockSettingsGets({
-    "/integrations/marketplace": () => [marketplaceListing()],
-    "/integrations/clients/listing-1/prompt-text": () => promptText,
-  });
-  api.post = (async () => {
-    promptText = { ...promptText, pending: null };
-    throw { response: { status: 404, data: { error: "server text" } } };
-  }) as typeof api.post;
-
-  renderSettings();
-  fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
-  fireEvent.click(await screen.findByRole("button", { name: "Orbital Notes" }));
-  const review = await within(detailDialog()).findByTestId("app-prompt-text-review");
-  fireEvent.click(within(review).getByRole("button", { name: "Approve text update" }));
-  assert.ok(await within(detailDialog()).findByText("Nothing is waiting for review any more."));
-  assert.ok(screen.queryByTestId("app-prompt-text-review") === null);
-});
-
-test("reviewer, flag off: no prompt-text request and no text review", async () => {
-  setConsent(false);
-  let promptTextReads = 0;
-  mockSettingsGets({
-    "/integrations/marketplace": () => [marketplaceListing()],
-    "/integrations/clients/listing-1/prompt-text": () => {
-      promptTextReads += 1;
-      return clientPromptText({ pending: revision("rev-2", "Orbital Notes", "w2", { state: "pending_review" }), can_review: true });
-    },
-  });
-  renderSettings();
-  fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
-  fireEvent.click(await screen.findByRole("button", { name: "Orbital Notes" }));
-  assert.ok(within(detailDialog()).queryByTestId("app-prompt-text-review") === null);
-  assert.equal(promptTextReads, 0);
+test("a Marketplace App's detail reads no prompt-text review and offers no review, flag on or off", async () => {
+  for (const enabled of [true, false]) {
+    setConsent(enabled);
+    let promptTextReads = 0;
+    mockSettingsGets({
+      "/integrations/marketplace": () => [marketplaceListing()],
+      "/integrations/clients/listing-1/prompt-text": () => {
+        promptTextReads += 1;
+        return clientPromptText({ pending: revision("rev-2", "Orbital Notes", "w2", { state: "pending_review" }) });
+      },
+    });
+    const view = renderSettings();
+    fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
+    fireEvent.click(await screen.findByRole("button", { name: "Orbital Notes" }));
+    assert.ok(within(detailDialog()).queryByTestId("app-prompt-text-review") === null);
+    assert.ok(within(detailDialog()).queryByRole("button", { name: /approve text update/i }) === null);
+    assert.equal(promptTextReads, 0, `flag ${enabled ? "on" : "off"}`);
+    view.unmount();
+  }
 });
 
 // ── Login with Raft install, invite-link install ─────────────────────────

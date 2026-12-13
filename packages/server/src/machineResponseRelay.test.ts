@@ -68,6 +68,28 @@ test("different orchestrators return model and migration results to their exact 
   await orchestratorRoundtrip(memoryStore());
 });
 
+test("a workspace scan asked on a replica without the Computer's connection is answered by the replica holding it (batch migration checks)", async () => {
+  const { requester, owner } = pair(memoryStore());
+  const a = new Replica(requester);
+  const b = new Replica(owner);
+  const sent: ServerToMachineMessage[] = [];
+  const directories = [{ directoryName: "agent-1", totalSizeBytes: 4096, lastModified: "2026-11-29T00:00:00.000Z", fileCount: 3 }];
+  a.send = async (machineId, message) => {
+    sent.push(message);
+    if (message.type !== "machine:workspace:scan") return;
+    // Another request's answer first: never this one's.
+    await b.handleMachineMessage(machineId, { type: "machine:workspace:scan_result", requestId: randomUUID(), directories: [] });
+    await b.handleMachineMessage(machineId, { type: "machine:workspace:scan_result", requestId: message.requestId, directories });
+  };
+  assert.deepEqual(await a.scanMachineWorkspaces("machine-a"), directories);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.type, "machine:workspace:scan");
+  assert.equal(typeof (sent[0] as { requestId?: string }).requestId, "string");
+  // Held by no replica: the send fails, so does the scan (the batch check reads it as unmeasured).
+  a.send = async () => { throw new Error("no replica holds it"); };
+  await assert.rejects(a.scanMachineWorkspaces("machine-a"));
+});
+
 test("local connection keeps model authority and bypasses Redis reply storage", async () => {
   const store = memoryStore();
   store.open = async () => { throw new Error("local discovery must not use Redis"); };

@@ -20,6 +20,7 @@ export function workerProxyScopeProvider(host: WorkerHost, focus: () => Pick<Wor
     workerApi: (request) => handleWorkerApiRequest(host, request),
     workerSent: (owner, sent) => host.noteWorkerSent(owner, sent),
     workerReacted: (owner, messageId) => host.noteWorkerReacted(owner, messageId),
+    workerTaskStatus: (owner, target) => host.noteWorkerTaskStatus(owner, target),
     parentSent: (agentId, sent) => host.noteParentSent(agentId, sent),
     parentReacted: (agentId, messageId) => host.noteParentReacted(agentId, messageId),
     workerNote: (agentId) => ({ noteFor: (target) => host.parentInbox.noteFor(agentId, target), seen: (target) => { host.parentInbox.noteSeen(agentId, target); } }),

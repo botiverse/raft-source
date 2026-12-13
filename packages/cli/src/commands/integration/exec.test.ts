@@ -26,6 +26,7 @@ import { integrationInvokeCommand } from "./invoke";
 import { IntegrationV1Error } from "./invokeV1";
 import { validateAgentManifestV0 } from "./manifest";
 import { validateAgentManifestV1 } from "./manifestV1";
+import { setManifestAddressLookupForTests } from "./manifestRoute";
 
 const SECRET = "vlt-s3cr3t-9f8e7d6c5b4a";
 const SECRET_SHA256 = crypto.createHash("sha256").update(SECRET).digest("hex");
@@ -259,6 +260,11 @@ function renderedText(error: unknown): string {
 }
 
 const execOpts = { service: "vault-app", action: "proxy-env", param: ["profile=db"] };
+
+// No real DNS for App hosts: each answers one public address (example.com's), which the
+// manifest's address rule accepts; the faked fetch never connects to it.
+beforeEach(() => { setManifestAddressLookupForTests(async () => [{ address: "93.184.215.14", family: 4 }]); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 test("invoke refuses a child_env action before any login or action request and names exec", async () => {
   const { io } = memoryIo();

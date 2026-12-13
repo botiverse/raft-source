@@ -20,12 +20,28 @@ function overlayOf(win: Window): WindowControlsOverlay | undefined {
  * the traffic lights, so the clear area starts past them, titlebar-area-x > 0).
  * Kept in step with the overlay's geometry. Returns a disposer.
  */
-export function installWindowControlsOverlayAttributes(root: HTMLElement, win: Window = window): () => void {
+export interface TitleBarStartInsetOptions {
+  readonly initialInset?: { readonly x: number; readonly ratio: number } | null;
+  readonly onSteady?: (inset: { readonly x: number; readonly ratio: number }) => void;
+}
+
+export function installWindowControlsOverlayAttributes(
+  root: HTMLElement,
+  win: Window = window,
+  options?: Pick<TitleBarStartInsetOptions, "initialInset">,
+): () => void {
   const overlay = overlayOf(win);
   root.dataset.titleBar = "overlay";
+  let sawPositiveRect = false;
   const syncStart = () => {
-    const startsAfterControls = (overlay?.getTitlebarAreaRect?.().x ?? 0) > 0;
-    if (startsAfterControls) root.dataset.titleBarStart = "overlay";
+    const rectX = overlay?.getTitlebarAreaRect?.().x ?? 0;
+    if (rectX > 0) sawPositiveRect = true;
+    const ratio = win.devicePixelRatio || 1;
+    const initial = options?.initialInset;
+    const useInitial = !sawPositiveRect
+      && rectX <= 0
+      && Boolean(initial && initial.x > 0 && initial.ratio === ratio && !root.hasAttribute("data-fullscreen"));
+    if (rectX > 0 || useInitial) root.dataset.titleBarStart = "overlay";
     else delete root.dataset.titleBarStart;
   };
   syncStart();
@@ -74,10 +90,22 @@ export const STEADY_TITLE_BAR_START_VAR = "--raft-desktop-titlebar-start";
  * docked left x is 0 and the left corner is dropped as before. Returns a
  * disposer.
  */
-export function installSteadyMacTitleBarArea(root: HTMLElement, win: Window = window): () => void {
+export function installSteadyMacTitleBarArea(
+  root: HTMLElement,
+  win: Window = window,
+  options?: TitleBarStartInsetOptions,
+): () => void {
   const overlay = overlayOf(win);
   let held: { x: number; ratio: number } | null = null;
   let ratioQuery: MediaQueryList | null = null;
+  const initial = options?.initialInset;
+  const initialRatio = win.devicePixelRatio || 1;
+  if (initial && initial.x > 0 && initial.ratio === initialRatio && !root.hasAttribute("data-fullscreen")) {
+    held = { x: initial.x, ratio: initial.ratio };
+    const value = `${initial.x}px`;
+    if (root.style.getPropertyValue(STEADY_TITLE_BAR_START_VAR) !== value) root.style.setProperty(STEADY_TITLE_BAR_START_VAR, value);
+    root.dataset.titleBarSteady = "";
+  }
   const onRatioChange = () => {
     held = null;
     watchRatio();
@@ -94,10 +122,12 @@ export function installSteadyMacTitleBarArea(root: HTMLElement, win: Window = wi
     if (Math.abs(rect.x + rect.width - win.innerWidth) > 1) return;
     const ratio = win.devicePixelRatio || 1;
     if (held && held.ratio === ratio && rect.x < held.x) return;
+    const changed = !held || held.x !== rect.x || held.ratio !== ratio;
     held = { x: rect.x, ratio };
     const value = `${rect.x}px`;
     if (root.style.getPropertyValue(STEADY_TITLE_BAR_START_VAR) !== value) root.style.setProperty(STEADY_TITLE_BAR_START_VAR, value);
     root.dataset.titleBarSteady = "";
+    if (changed) options?.onSteady?.({ x: rect.x, ratio });
   };
   watchRatio();
   sync();

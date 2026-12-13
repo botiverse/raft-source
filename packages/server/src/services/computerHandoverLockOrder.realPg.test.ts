@@ -7,6 +7,9 @@
 //   removal then cancels the handover it committed (designee_left), so it is not live (handover_closed).
 // Each race is held at a known point by a session holding the Computer row, and every lock wait is proven to be
 // blocked by the expected backend (pg_blocking_pids).
+// No deadlock: every raced transaction is awaited and none of these paths retries 40P01, so a deadlock fails the
+// test as a rejected promise. Not pg_stat_database.deadlocks: that counts the whole database, which the other
+// realPg files in the same CI job share, and removeMemberLockOrder reproduces a deadlock on purpose.
 //
 // CI: `probe-concurrency-real-pg`, with ACTOR_MEMBERSHIP_FENCE_REAL_PG_URL (shared with the other fence teeth).
 import assert from "node:assert/strict";
@@ -54,16 +57,6 @@ async function withRealPg(run: (observer: pg.Pool) => Promise<void>): Promise<vo
   }
 }
 
-async function deadlockCount(observer: pg.Pool): Promise<number> {
-  const client = await observer.connect();
-  try {
-    await client.query("SELECT pg_stat_clear_snapshot()");
-    const { rows } = await client.query<{ n: string }>("SELECT deadlocks::text n FROM pg_stat_database WHERE datname = current_database()");
-    return Number(rows[0]?.n ?? 0);
-  } finally {
-    client.release();
-  }
-}
 
 /**
  * A backend (other than `except`) lock-waiting on a query like `queryLike` behind any of `blockedBy`. A second
@@ -142,7 +135,6 @@ async function holdComputerRow(observer: pg.Pool, computerId: string) {
 test("two designations of one Computer at once serialize on its row: both succeed, one stays open", { timeout: TEST_TIMEOUT_MS }, async () => {
   await withRealPg(async (observer) => {
     const seeded = await seed();
-    const deadlocksBefore = await deadlockCount(observer);
     const holder = await holdComputerRow(observer, seeded.computer.id);
     let first: ReturnType<typeof trackSettled<Awaited<ReturnType<typeof designateComputerHandover>>>> | undefined;
     let second: typeof first;
@@ -162,14 +154,12 @@ test("two designations of one Computer at once serialize on its row: both succee
     assert.equal(rows.length, 2);
     assert.equal(rows.filter((row) => row.canceledAt === null && row.consumedAt === null).length, 1);
     assert.equal(rows.filter((row) => row.cancelReason === "superseded").length, 1);
-    assert.equal(await deadlockCount(observer), deadlocksBefore);
   });
 });
 
 test("removing the designee while a designation holds their member row waits for it, and the handover is then not live", { timeout: TEST_TIMEOUT_MS }, async () => {
   await withRealPg(async (observer) => {
     const seeded = await seed();
-    const deadlocksBefore = await deadlockCount(observer);
     const holder = await holdComputerRow(observer, seeded.computer.id);
     let designation: ReturnType<typeof trackSettled<Awaited<ReturnType<typeof designateComputerHandover>>>> | undefined;
     let removal: ReturnType<typeof trackSettled<Awaited<ReturnType<typeof removeMember>>>> | undefined;
@@ -188,7 +178,6 @@ test("removing the designee while a designation holds their member row waits for
     const designated = await designation!.tracked;
     assert.equal(designated.ok, true, JSON.stringify(designated));
     await removal!.tracked;
-    assert.equal(await deadlockCount(observer), deadlocksBefore);
 
     const [row] = await getDb().select().from(computerAttacherHandovers).where(eq(computerAttacherHandovers.computerId, seeded.computer.id));
     const [computer] = await getDb().select().from(computers).where(eq(computers.id, seeded.computer.id));
@@ -224,7 +213,6 @@ test("accept racing the removal of its designee: the removal cancels the handove
   await withRealPg(async (observer) => {
     const seeded = await seed();
     const token = await pendingHandoverWithToken(seeded);
-    const deadlocksBefore = await deadlockCount(observer);
     // Hold the handover row: the removal locks the designee's member row FOR UPDATE, then waits here to cancel it.
     const holder = await observer.connect();
     await holder.query("BEGIN");
@@ -248,7 +236,6 @@ test("accept racing the removal of its designee: the removal cancels the handove
     const accepted = await accept!.tracked;
     assert.equal(accepted.ok, false, "accept refuses a handover its designee left");
     assert.equal((accepted as { reason: string }).reason, "handover_closed");
-    assert.equal(await deadlockCount(observer), deadlocksBefore);
     const [computer] = await getDb().select().from(computers).where(eq(computers.id, seeded.computer.id));
     assert.equal(computer!.attachedByUserId, seeded.attacher.id, "nothing changed hands");
     assert.equal(computer!.apiKeyHash, seeded.computerKey.keyHash, "the key was not rotated");
@@ -259,7 +246,6 @@ test("accept racing DELETE of the same Computer's machine: they serialize on the
   await withRealPg(async (observer) => {
     const seeded = await seed();
     const token = await pendingHandoverWithToken(seeded);
-    const deadlocksBefore = await deadlockCount(observer);
     const holder = await holdComputerRow(observer, seeded.computer.id);
     // DELETE /api/servers/:id/machines/:machineId's transaction: the remover's member row, the machine row, deleteMachine.
     const deleteAsRoute = () => withActorMembershipFence(seeded.server.id, seeded.owner.id, async (tx) => {
@@ -281,7 +267,6 @@ test("accept racing DELETE of the same Computer's machine: they serialize on the
     const [deleted, accepted] = await Promise.allSettled([deletion!.tracked, accept!.tracked]);
     assert.equal(deleted.status, "fulfilled", JSON.stringify(deleted));
     assert.equal(accepted.status, "fulfilled", JSON.stringify(accepted));
-    assert.equal(await deadlockCount(observer), deadlocksBefore);
     const [machine] = await getDb().select({ id: machinesTable.id }).from(machinesTable).where(eq(machinesTable.id, seeded.machine.id));
     assert.equal(machine, undefined, "the machine is deleted");
     const result = (accepted as PromiseFulfilledResult<Awaited<ReturnType<typeof acceptComputerHandover>>>).value;
@@ -298,7 +283,6 @@ test("accept racing a runner credential mint that holds the Computer row FOR SHA
     const seeded = await seed();
     const agent = await createAgent(seeded.server.id, "studio-bot", { runtime: "claude", model: "sonnet", machineId: seeded.machine.id, creatorType: "user", creatorId: seeded.attacher.id });
     const token = await pendingHandoverWithToken(seeded);
-    const deadlocksBefore = await deadlockCount(observer);
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     let mintPid!: number;
@@ -328,7 +312,6 @@ test("accept racing a runner credential mint that holds the Computer row FOR SHA
     assert.equal(accepted.status, "fulfilled", JSON.stringify(accepted));
     const result = (accepted as PromiseFulfilledResult<Awaited<ReturnType<typeof acceptComputerHandover>>>).value;
     assert.equal(result.ok, true, JSON.stringify(result));
-    assert.equal(await deadlockCount(observer), deadlocksBefore, "no deadlock");
     // The credential minted first is in the accept's 5-minute expiry.
     const credentialId = (minted as PromiseFulfilledResult<{ credentialId: string }>).value.credentialId;
     const [row] = await getDb().select({ expiresAt: agentCredentials.expiresAt }).from(agentCredentials).where(eq(agentCredentials.id, credentialId));

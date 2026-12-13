@@ -68,6 +68,13 @@ const REJECT_REASONS: Record<string, string> = {
   spec_open_feedback_ticket: "opens only from a result",
   result_open_other_intent: "only navigate",
   read_unknown_intent_in_result: "Invalid input",
+  close_in_result: "only navigate",
+  close_unknown_key: "Unrecognized key",
+  close_destructive: "can be destructive",
+  spec_open_migrate_agent_batch_progress: "opens only from a result",
+  result_open_mcp_account_connect: "only navigate",
+  result_open_create_external_agent: "only navigate",
+  spec_open_cancel_external_agent_login: "opens only from a result",
   limit_forms_3: "At most 2 entries",
   limit_confirms_3: "At most 2 entries",
   limit_fields_13: "Too big",
@@ -258,7 +265,7 @@ test("the vector file matches its recorded SHA-256 (the Kotlin App pins it)", ()
   assert.equal(createHash("sha256").update(vectorBytes).digest("hex"), recorded[0],
     "actionCard.v1.vector.json changed: re-record with `shasum -a 256 actionCard.v1.vector.json > actionCard.v1.vector.sha256` in packages/shared/src and tell the App owner (Lagoon) to re-sync.");
   assert.equal(vectors.contract, "action-card.v1");
-  assert.equal(vectors.schemaVersion, 9);
+  assert.equal(vectors.schemaVersion, 14);
   assert.deepEqual(vectors.capabilitySets.all, [...ACTION_CARD_SPEC_CAPABILITIES]);
 });
 
@@ -351,7 +358,9 @@ test("the vectors cover every limit at the boundary and one past it", () => {
 test("capabilities, field capabilities, icons and limits are the documented ones", () => {
   assert.deepEqual([...ACTION_CARD_SPEC_CAPABILITIES], ["card.v1", "confirm.v1", "form.v1", "field.text_input", "field.text_area", "field.select",
     "field.toggle", "field.member_picker", "field.channel_picker", "field.agent_picker", "field.choice", "intent.create_channel", "intent.add_members",
-    "intent.create_agent", "intent.feedback_form", "intent.upgrade_dialog", "intent.feedback_ticket", "intent.add_seats", "intent.migrate_agent"]);
+    "intent.create_agent", "intent.feedback_form", "intent.upgrade_dialog", "intent.feedback_ticket", "intent.add_seats", "intent.migrate_agent", "intent.migrate_agent_batch",
+    "close.v1", "intent.invite_external", "intent.migrate_agent_batch_progress", "intent.mcp_account_connect",
+    "intent.create_external_agent", "intent.cancel_external_agent_login"]);
   assert.equal(ACTION_CARD_SPEC_FIELD_CAPABILITIES.Choice, "field.choice");
   for (const type of ACTION_CARD_SPEC_FIELD_TYPES) assert.ok(ACTION_CARD_SPEC_CAPABILITIES.includes(ACTION_CARD_SPEC_FIELD_CAPABILITIES[type]), type);
   assert.deepEqual([...ACTION_CARD_SPEC_ICONS], ["hash", "bot", "user_plus", "key", "app", "package", "plug", "message", "sparkles", "shield", "credit_card"]);
@@ -416,30 +425,107 @@ test("parsing never throws: garbage, cycles and prototype keys are just invalid"
   assert.deepEqual(pressRead.confirms, {}, "the confirm with an unknown key is dropped");
 });
 
-test("result intents (S0.3): exactly feedback_ticket opens from a result, never from the body; without its capability it strips to Open in web", () => {
-  assert.deepEqual([...ACTION_CARD_SPEC_RESULT_INTENTS], ["feedback_ticket"], "an allowlist of exactly this one, never any open (Tenny)");
+test("result intents (S0.3, schemaVersion 11; 14 adds cancel_external_agent_login): exactly these open from a result, never from the body; without its capability each strips to Open in web", () => {
+  assert.deepEqual([...ACTION_CARD_SPEC_RESULT_INTENTS], ["feedback_ticket", "migrate_agent_batch_progress", "cancel_external_agent_login"], "an allowlist of exactly these, never any open (Tenny)");
   const viewTicket = (intent: string) => ({ type: "Button", props: { label: msg("View in Settings"), action: { kind: "open", intent } } });
   const done = (intent: string) => card({ t: { type: "Text", props: { text: "x" } } }, {
     result: { root: "root", elements: { root: { type: "Stack", props: {}, children: ["summary", "b"] }, summary: { type: "Text", props: { text: "Sent." } }, b: viewTicket(intent) } },
   });
   const inBody = (intent: string) => card({ b: viewTicket(intent) });
   const has = (raw: unknown, mode: "emit" | "read", message: string) => actionCardSpecIssues(raw, { mode }).some((issue) => issue.message === message);
+  const resultIntents: readonly string[] = ACTION_CARD_SPEC_RESULT_INTENTS;
   for (const mode of ["emit", "read"] as const) {
-    assert.ok(parseActionCardSpec(done("feedback_ticket"), { mode }).ok, `${mode}: in a result`);
-    assert.deepEqual(parseActionCardSpec(inBody("feedback_ticket"), { mode }), { ok: false }, `${mode}: in the body`);
-    assert.ok(has(inBody("feedback_ticket"), mode, "feedback_ticket opens only from a result"), mode);
+    for (const intent of ACTION_CARD_SPEC_RESULT_INTENTS) {
+      assert.ok(parseActionCardSpec(done(intent), { mode }).ok, `${mode}: ${intent} in a result`);
+      assert.deepEqual(parseActionCardSpec(inBody(intent), { mode }), { ok: false }, `${mode}: ${intent} in the body`);
+      assert.ok(has(inBody(intent), mode, "feedback_ticket, migrate_agent_batch_progress, cancel_external_agent_login opens only from a result"), `${mode}: ${intent}`);
+    }
     // Every other intent is still refused in a result (and stays allowed in the body).
-    for (const intent of ACTION_CARD_SPEC_INTENTS.filter((each) => each !== "feedback_ticket")) {
+    for (const intent of ACTION_CARD_SPEC_INTENTS.filter((each) => !resultIntents.includes(each))) {
       assert.deepEqual(parseActionCardSpec(done(intent), { mode }), { ok: false }, `${mode}: ${intent} in a result`);
-      assert.ok(has(done(intent), mode, "Result buttons only navigate or open feedback_ticket"), `${mode}: ${intent}`);
+      assert.ok(has(done(intent), mode, "Result buttons only navigate or open feedback_ticket, migrate_agent_batch_progress, cancel_external_agent_login"), `${mode}: ${intent}`);
       assert.ok(parseActionCardSpec(inBody(intent), { mode }).ok, `${mode}: ${intent} in the body`);
     }
   }
-  const parsed = read(done("feedback_ticket"));
-  assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES)!.result, parsed.result, "kept with intent.feedback_ticket");
   const openWeb = { type: "Button", props: { label: ACTION_CARD_OPEN_IN_WEB_LABEL, emphasis: "secondary", action: { kind: "open_web" } } };
-  for (const capabilities of [ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== "intent.feedback_ticket"), ["card.v1"]]) {
-    assert.deepEqual(stripActionCardSpec(parsed, capabilities)!.result!.elements.b, openWeb, "an older reader, or the web until it declares the intent");
+  for (const intent of ACTION_CARD_SPEC_RESULT_INTENTS) {
+    const parsed = read(done(intent));
+    assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES)!.result, parsed.result, `kept with intent.${intent}`);
+    for (const capabilities of [ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== `intent.${intent}`), ["card.v1"]]) {
+      assert.deepEqual(stripActionCardSpec(parsed, capabilities)!.result!.elements.b, openWeb, `${intent}: an older reader, or a client until it declares the intent`);
+    }
+  }
+});
+
+test("close (schemaVersion 11): a press in the body only, worded by its label, never the card's execute; without close.v1 it strips to Open in web", () => {
+  const decline = { type: "Button", props: { label: msg("Decline"), action: { kind: "close" } } };
+  const run = { type: "Button", props: { label: msg("Run"), action: { kind: "execute" } } };
+  for (const mode of ["emit", "read"] as const) {
+    assert.ok(parseActionCardSpec(card({ run, decline }), { mode }).ok, `${mode}: beside an execute (not a second execute)`);
+    assert.deepEqual(parseActionCardSpec(card({ t: { type: "Text", props: { text: "x" } } }, {
+      result: { root: "root", elements: { root: { type: "Stack", props: {}, children: ["b"] }, b: decline } },
+    }), { mode }), { ok: false }, `${mode}: in a result`);
+    assert.deepEqual(parseActionCardSpec(card({ b: { type: "Button", props: { label: msg("Decline"), action: { kind: "close" }, emphasis: "destructive" } } }), { mode }), { ok: false }, `${mode}: destructive`);
+    assert.deepEqual(parseActionCardSpec(card({ b: { type: "Button", props: { action: { kind: "close" } } } }), { mode }), { ok: false }, `${mode}: a label is required`);
+  }
+  const parsed = read(card({ decline }));
+  assert.deepEqual(parsed.spec.elements.decline, { type: "Button", props: { label: msg("Decline"), emphasis: "secondary", action: { kind: "close" } } });
+  assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES)!.spec.elements.decline, parsed.spec.elements.decline, "kept with close.v1");
+  assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== "close.v1"))!.spec.elements.decline,
+    { type: "Button", props: { label: ACTION_CARD_OPEN_IN_WEB_LABEL, emphasis: "secondary", action: { kind: "open_web" } } }, "a client that knows the kind but does not run it");
+  // A key close does not take: read reads the press as unsupported (it could change what the press does), emit refuses it.
+  const extra = card({ b: { type: "Button", props: { label: msg("Decline"), action: { kind: "close", stopAsking: true } } } });
+  assert.deepEqual(read(extra).spec.elements.b!.props, { label: msg("Decline"), emphasis: "secondary", action: { kind: "unsupported", originalKind: "close" } });
+  assert.deepEqual(parseActionCardSpec(extra, { mode: "emit" }), { ok: false });
+});
+
+test("mcp_account_connect (schemaVersion 12): an open in the body with no parameters, never a result intent; without its capability it strips to Open in web", () => {
+  assert.ok((ACTION_CARD_SPEC_INTENTS as readonly string[]).includes("mcp_account_connect"));
+  assert.equal((ACTION_CARD_SPEC_RESULT_INTENTS as readonly string[]).includes("mcp_account_connect"), false, "an action intent: never in a result tree");
+  const connect = { type: "Button", props: { label: msg("Connect my account"), emphasis: "primary", action: { kind: "open", intent: "mcp_account_connect" } } };
+  for (const mode of ["emit", "read"] as const) {
+    assert.ok(parseActionCardSpec(card({ connect }), { mode }).ok, `${mode}: in the body`);
+    assert.deepEqual(parseActionCardSpec(card({ t: { type: "Text", props: { text: "x" } } }, {
+      result: { root: "root", elements: { root: { type: "Stack", props: {}, children: ["connect"] }, connect } },
+    }), { mode }), { ok: false }, `${mode}: in a result`);
+    // An open takes no parameters: the client prefills from metadata.action (mcpServerId, agentId); only upgrade_dialog takes a gate.
+    assert.deepEqual(parseActionCardSpec(card({ b: { ...connect, props: { ...connect.props, action: { kind: "open", intent: "mcp_account_connect", gate: "x" } } } }), { mode }), { ok: false }, `${mode}: a gate`);
+  }
+  // A key an open does not take: read reads the press as unsupported (Open in web), emit refuses it.
+  const extra = card({ b: { ...connect, props: { ...connect.props, action: { kind: "open", intent: "mcp_account_connect", mcpServerId: "s" } } } });
+  assert.deepEqual(read(extra).spec.elements.b!.props,
+    { label: msg("Connect my account"), emphasis: "primary", action: { kind: "unsupported", originalKind: "open", originalIntent: "mcp_account_connect" } });
+  assert.deepEqual(parseActionCardSpec(extra, { mode: "emit" }), { ok: false });
+  const parsed = read(card({ connect }));
+  assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES)!.spec.elements.connect, parsed.spec.elements.connect, "kept with intent.mcp_account_connect");
+  const openWeb = { type: "Button", props: { label: ACTION_CARD_OPEN_IN_WEB_LABEL, emphasis: "primary", action: { kind: "open_web" } } };
+  for (const capabilities of [ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== "intent.mcp_account_connect"), ["card.v1"]]) {
+    assert.deepEqual(stripActionCardSpec(parsed, capabilities)!.spec.elements.connect, openWeb, "a client until it declares the intent");
+  }
+});
+
+test("create_external_agent (schemaVersion 13): an open in the body with no parameters, never a result intent; without its capability it strips to Open in web", () => {
+  assert.ok((ACTION_CARD_SPEC_INTENTS as readonly string[]).includes("create_external_agent"));
+  assert.equal((ACTION_CARD_SPEC_RESULT_INTENTS as readonly string[]).includes("create_external_agent"), false, "an action intent: never in a result tree");
+  const create = { type: "Button", props: { label: msg("Create agent"), emphasis: "primary", action: { kind: "open", intent: "create_external_agent" } } };
+  for (const mode of ["emit", "read"] as const) {
+    assert.ok(parseActionCardSpec(card({ create }), { mode }).ok, `${mode}: in the body`);
+    assert.deepEqual(parseActionCardSpec(card({ t: { type: "Text", props: { text: "x" } } }, {
+      result: { root: "root", elements: { root: { type: "Stack", props: {}, children: ["create"] }, create } },
+    }), { mode }), { ok: false }, `${mode}: in a result`);
+    // The client prefills the dialog from metadata.action (name, description, runBy, channels); the button takes nothing.
+    assert.deepEqual(parseActionCardSpec(card({ b: { ...create, props: { ...create.props, action: { kind: "open", intent: "create_external_agent", gate: "x" } } } }), { mode }), { ok: false }, `${mode}: a gate`);
+  }
+  const extra = card({ b: { ...create, props: { ...create.props, action: { kind: "open", intent: "create_external_agent", runBy: "proposer" } } } });
+  assert.deepEqual(read(extra).spec.elements.b!.props,
+    { label: msg("Create agent"), emphasis: "primary", action: { kind: "unsupported", originalKind: "open", originalIntent: "create_external_agent" } });
+  assert.deepEqual(parseActionCardSpec(extra, { mode: "emit" }), { ok: false });
+  const parsed = read(card({ create }));
+  assert.deepEqual(stripActionCardSpec(parsed, ACTION_CARD_SPEC_CAPABILITIES)!.spec.elements.create, parsed.spec.elements.create, "kept with intent.create_external_agent");
+  const openWeb = { type: "Button", props: { label: ACTION_CARD_OPEN_IN_WEB_LABEL, emphasis: "primary", action: { kind: "open_web" } } };
+  // An older reader (schemaVersion 12: every capability it knows, none of this one) opens it in web, never the hosted agent dialog.
+  for (const capabilities of [ACTION_CARD_SPEC_CAPABILITIES.filter((capability) => capability !== "intent.create_external_agent"), ["card.v1"]]) {
+    assert.deepEqual(stripActionCardSpec(parsed, capabilities)!.spec.elements.create, openWeb, "a client until it declares the intent");
   }
 });
 

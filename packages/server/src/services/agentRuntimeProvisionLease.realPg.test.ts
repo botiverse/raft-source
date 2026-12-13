@@ -8,8 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import { agentRuntimeProvisions, agents, servers, users } from "../db/schema";
@@ -31,7 +30,7 @@ async function withRealPg(run: () => Promise<void>): Promise<void> {
   process.env.SERVER_URL = "https://raft.realpg.test";
   process.env.ANTIPROTON_PROVISIONING_TOKEN = "pt-realpg-token";
   const pool = new pg.Pool({ connectionString: REAL_PG_URL, max: 12 });
-  await migrate(drizzle(pool), { migrationsFolder: MIGRATIONS_FOLDER });
+  await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
   await initDatabase(REAL_PG_URL);
   try {
     await run();

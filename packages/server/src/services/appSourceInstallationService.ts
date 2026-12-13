@@ -3,6 +3,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import { oauthClients, oauthClientInstalls } from "../db/schema";
 import { currentTextConfirmation } from "./appPromptTextService";
+import { recordServerAdminsGrantIfAdded } from "./appServerAdminsGrant";
 
 // Called only inside an authorized source-server mutation, or the explicit
 // legacy backfill. Lock the client before reading its current grant so a
@@ -33,6 +34,19 @@ export async function ensureLocalAppSourceInstallation(
     ...await currentTextConfirmation(tx, client.id),
   }).onConflictDoNothing({ target: [oauthClientInstalls.serverId, oauthClientInstalls.clientId] })
     .returning({ id: oauthClientInstalls.id });
+  if (created) {
+    await recordServerAdminsGrantIfAdded(tx, {
+      serverId: client.serverId,
+      clientId: client.id,
+      clientKey: client.clientId,
+      installationId: created.id,
+      grantRevision: client.outboundCurrentRevisionId ? 1 : 0,
+      priorGroups: [],
+      nextGroups: client.outboundCurrentGroups,
+      actor: { type: "system" },
+      via: "source_server",
+    });
+  }
   return created ?? null;
 }
 

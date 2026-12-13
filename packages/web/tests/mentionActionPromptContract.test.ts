@@ -297,7 +297,7 @@ test("every row names its target exactly as the sent message shows the mention, 
   for (const said of [
     ">@WA kirby was not notified because they are not in #general<",
     ">@WA kirby was added to #general<",
-    ">Notification queued for @WA kirby · still not in #general<",
+    ">Notification sent to @WA kirby · still not in #general<",
     loungeNotice("@WA kirby"),
     loungeNotice("@Nova the Agent"),
   ]) assert.ok(html.includes(said), `${said}: ${html}`);
@@ -383,8 +383,8 @@ test("PendingMentionActionStrip renders completed and removing states", () => {
   assert.doesNotMatch(addedHtml, />Add</);
 
   const notifiedHtml = renderStrip({ actionState: { "resolution-1": "notified" } });
-  assert.match(notifiedHtml, />Queued</);
-  assert.match(notifiedHtml, /Notification queued for @Noel · still not in #launch/);
+  assert.match(notifiedHtml, />Sent</);
+  assert.match(notifiedHtml, /Notification sent to @Noel · still not in #launch/);
   assert.doesNotMatch(notifiedHtml, />Notify</);
 
   const removingHtml = renderStrip({ actionRemoving: { "resolution-1": true } });

@@ -6,10 +6,11 @@ import type {
   ReminderJob,
   ReminderSummary,
   ReminderStatus,
+  ReminderUnseenFire,
   RaftTargetString,
   ServerId,
 } from "@botiverse/raft-shared";
-import { formatRaftChannelTaskRef, formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
+import { formatRaftChannelTaskRef, formatRaftLoungeTaskRef, REMINDER_UNSEEN_FIRE_WINDOW_MS } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../../db/index";
 import { agents, machines, reminders, reminderEvents, servers, messages, channels, tasks } from "../../db/schema";
 import { reminderSourceAcknowledgements } from "./sourceAckSchema";
@@ -338,6 +339,37 @@ export async function listReminders(
     .where(and(...conds))
     .orderBy(asc(reminders.fireAt), desc(reminders.createdAt));
   return rows as ReminderRow[];
+}
+
+/**
+ * Bounded read of one agent's scheduled/fired reminders due at or before
+ * `cutoff` (`#proj-runtime:#128`): pushes `fireAt <= cutoff` and `limit + 1`
+ * into SQL so unacknowledged fired rows cannot make `agent:start` unbounded.
+ */
+export async function listUpcomingAgentReminders(
+  args: { serverId: string; ownerAgentId: string; cutoff: Date; limit: number },
+  opts: ReminderServiceOptions = {},
+): Promise<{ rows: ReminderRow[]; hasMore: boolean }> {
+  const db = getExecutor(opts);
+  const safeLimit = Math.max(1, Math.floor(args.limit));
+  const rows = await db
+    .select()
+    .from(reminders)
+    .where(
+      and(
+        eq(reminders.serverId, args.serverId),
+        eq(reminders.ownerAgentId, args.ownerAgentId),
+        inArray(reminders.status, ["scheduled", "fired"]),
+        lte(reminders.fireAt, args.cutoff),
+      ),
+    )
+    .orderBy(asc(reminders.fireAt), desc(reminders.createdAt))
+    .limit(safeLimit + 1);
+  const hasMore = rows.length > safeLimit;
+  return {
+    rows: (hasMore ? rows.slice(0, safeLimit) : rows) as ReminderRow[],
+    hasMore,
+  };
 }
 
 // What Postgres reads as a uuid here: hyphenated, or the 32 hex digits without
@@ -837,6 +869,90 @@ export async function getSnapshotForAgent(
   return rows as ReminderRow[];
 }
 
+/** At most this many unacknowledged fires ride one reminder snapshot (#triage:#778). */
+export const REMINDER_UNSEEN_FIRES_MAX = 50;
+
+/**
+ * #triage:#778: the agent's fires the Server accepted that it has not
+ * acknowledged, to re-send in its reminder snapshot. The local copy (Inbox
+ * item, pending receipt) lives in the Computer's app storage, which an agent
+ * migration does not carry, so a fire accepted but unseen before a move was
+ * lost.
+ *
+ * Per reminder only its newest fire in the last REMINDER_UNSEEN_FIRE_WINDOW_MS
+ * (a recurring reminder asks for its newest fire only, RFC 081 D22), and only
+ * if that revision has no row in reminder_source_acknowledgements (a fired
+ * reminder's item is acknowledged only through the Server). Not a canceled
+ * reminder (D21), not one that changed owner since. One-time reminders count:
+ * they are no longer scheduled, so this reads the fire events, not the rows.
+ */
+export async function listUnseenReminderFiresForAgent(
+  agentId: string,
+  opts: ReminderServiceOptions = {},
+): Promise<ReminderUnseenFire[]> {
+  const db = getExecutor(opts);
+  const since = new Date(getClock(opts).now().getTime() - REMINDER_UNSEEN_FIRE_WINDOW_MS);
+  const newest = await db
+    .selectDistinctOn([reminderEvents.reminderId], {
+      reminderId: reminderEvents.reminderId,
+      occurredAt: reminderEvents.occurredAt,
+      metadata: reminderEvents.metadata,
+      row: getTableColumns(reminders),
+    })
+    .from(reminderEvents)
+    .innerJoin(reminders, eq(reminders.id, reminderEvents.reminderId))
+    .where(and(
+      eq(reminderEvents.ownerAgentId, agentId),
+      eq(reminderEvents.eventType, "fired"),
+      gte(reminderEvents.occurredAt, since),
+      eq(reminders.ownerAgentId, agentId),
+      eq(reminders.serverId, reminderEvents.serverId),
+      ne(reminders.status, "canceled"),
+    ))
+    .orderBy(reminderEvents.reminderId, desc(reminderEvents.occurredAt));
+  const candidates = newest.flatMap((event) => {
+    const metadata = event.metadata && typeof event.metadata === "object"
+      ? event.metadata as Record<string, unknown>
+      : null;
+    const sourceVersion = metadata?.sourceVersion;
+    const previousFireAt = typeof metadata?.previousFireAt === "string" ? metadata.previousFireAt : null;
+    if (!Number.isSafeInteger(sourceVersion) || (sourceVersion as number) <= 0 || !previousFireAt) return [];
+    return [{ event, metadata: metadata!, sourceVersion: sourceVersion as number, previousFireAt }];
+  });
+  if (candidates.length === 0) return [];
+  const acked = await db
+    .select({
+      reminderId: reminderSourceAcknowledgements.reminderId,
+      sourceVersion: reminderSourceAcknowledgements.sourceVersion,
+    })
+    .from(reminderSourceAcknowledgements)
+    .where(and(
+      eq(reminderSourceAcknowledgements.ownerAgentId, agentId),
+      inArray(reminderSourceAcknowledgements.reminderId, candidates.map((c) => c.event.reminderId)),
+    ));
+  const ackedKeys = new Set(acked.map((a) => `${a.reminderId}:${a.sourceVersion}`));
+  return candidates
+    .filter((c) => !ackedKeys.has(`${c.event.reminderId}:${c.sourceVersion}`))
+    .sort((a, b) => b.event.occurredAt.getTime() - a.event.occurredAt.getTime())
+    .slice(0, REMINDER_UNSEEN_FIRES_MAX)
+    .map((c) => {
+      const row = c.event.row as ReminderRow;
+      return {
+        job: {
+          reminderId: row.id,
+          ownerAgentId: row.ownerAgentId,
+          msgId: row.msgId,
+          title: row.title,
+          fireAt: c.previousFireAt,
+          version: c.sourceVersion,
+          recurrence: summarizeRecurrence(row.recurrence),
+        },
+        firedAt: c.event.occurredAt.toISOString(),
+        catchup: c.metadata.catchup === true,
+      };
+    });
+}
+
 /**
  * Machine-connect snapshot coverage: every non-deleted agent on this machine
  * that owns at least one scheduled reminder. The daemon cannot compute this
@@ -1021,7 +1137,40 @@ export async function listReminderEventsForOwner(
   return rows as ReminderEventRow[];
 }
 
-/** Durable replay fact for one Server-authorized due transition. */
+/** An event that settled a fire: `fired`, or the skip of a rule this server can't read. */
+function settledFireEvent() {
+  return or(
+    eq(reminderEvents.eventType, "fired"),
+    and(
+      eq(reminderEvents.eventType, "updated"),
+      sql`${reminderEvents.metadata} @> ${JSON.stringify({ fireOutcome: "unsupported_recurrence_skipped" })}::jsonb`,
+    ),
+  );
+}
+
+function settledFireAnswer(event: { eventType: string; metadata: unknown }): { fired: boolean; catchup: boolean } {
+  const metadata = event.metadata && typeof event.metadata === "object"
+    ? event.metadata as Record<string, unknown>
+    : {};
+  return { fired: event.eventType === "fired", catchup: metadata.catchup === true };
+}
+
+/**
+ * Durable replay fact for one Server-authorized due transition.
+ *
+ * Runs first on every fire request, and an old Computer re-sends a fire it
+ * could not present every minute (#proj-deploy:#39), so it must not read the
+ * reminder's whole history (reminder_events has no retention).
+ *
+ * 1. The newest settled fire of the reminder, one row off the
+ *    (reminder_id, occurred_at) index. A fire settles revision N and moves the
+ *    row to N+1, so revisions settle in order: newest == asked is the answer;
+ *    newest < asked means the asked one has not fired (the usual case: every
+ *    first fire request of a revision); none at all, the same.
+ * 2. Only when the newest is a later revision (a re-sent old fire) or carries
+ *    no sourceVersion (older rows) does it look for the asked revision itself,
+ *    newest first, limit 1.
+ */
 export async function findAuthorizedReminderFire(
   reminderId: string,
   serverId: string,
@@ -1029,23 +1178,36 @@ export async function findAuthorizedReminderFire(
   sourceVersion: number,
   opts: ReminderServiceOptions = {},
 ): Promise<{ fired: boolean; catchup: boolean } | null> {
-  const events = await listReminderEventsForOwner(reminderId, serverId, ownerAgentId, opts);
-  for (const event of events) {
-    const metadata = event.metadata && typeof event.metadata === "object"
-      ? event.metadata as Record<string, unknown>
-      : null;
-    if (metadata?.sourceVersion !== sourceVersion) continue;
-    if (event.eventType === "fired") {
-      return { fired: true, catchup: metadata.catchup === true };
-    }
-    if (
-      event.eventType === "updated"
-      && metadata.fireOutcome === "unsupported_recurrence_skipped"
-    ) {
-      return { fired: false, catchup: metadata.catchup === true };
-    }
+  if (!Number.isSafeInteger(sourceVersion)) return null;
+  const db = getExecutor(opts);
+  const scope = and(
+    eq(reminderEvents.reminderId, reminderId),
+    eq(reminderEvents.serverId, serverId),
+    eq(reminderEvents.ownerAgentId, ownerAgentId),
+  );
+  const [newest] = await db
+    .select({ eventType: reminderEvents.eventType, metadata: reminderEvents.metadata })
+    .from(reminderEvents)
+    .where(and(scope, settledFireEvent()))
+    .orderBy(desc(reminderEvents.occurredAt))
+    .limit(1);
+  if (!newest) return null;
+  const newestVersion = (newest.metadata as Record<string, unknown> | null)?.sourceVersion;
+  if (Number.isSafeInteger(newestVersion)) {
+    if (newestVersion === sourceVersion) return settledFireAnswer(newest);
+    if ((newestVersion as number) < sourceVersion) return null;
   }
-  return null;
+  const [event] = await db
+    .select({ eventType: reminderEvents.eventType, metadata: reminderEvents.metadata })
+    .from(reminderEvents)
+    .where(and(
+      scope,
+      settledFireEvent(),
+      sql`${reminderEvents.metadata} @> ${JSON.stringify({ sourceVersion })}::jsonb`,
+    ))
+    .orderBy(desc(reminderEvents.occurredAt))
+    .limit(1);
+  return event ? settledFireAnswer(event) : null;
 }
 
 export type ReminderSourceAckResult =
@@ -1246,13 +1408,99 @@ async function recordReminderEvent(
 
 // ── Shape helpers ──────────────────────────────────────────────────────────
 
+/**
+ * Largest delay between a round-time reminder's nominal time and the time its
+ * Computer arms the timer for (#triage:#704). On 2026-11-30 80 legacy reminders
+ * set for 03:00:00Z fired within 9 s and woke their agents together; their
+ * turns (inbox reads, then the idle task ask) queued the production database.
+ * 55 s keeps a 9:00 reminder inside 9:00 (by 9:00:55) while those 80 arrive at
+ * ~1.5 a second instead of ~9. Same hash as the Reminder app's delivery jitter
+ * (botiverse/reminder-app firingJitterMs, 0-30 s).
+ */
+export const REMINDER_ROUND_TIME_SPREAD_MAX_MS = 55_000;
+
+/**
+ * Largest delay of an agent's own recurring reminder (#proj-deploy:#46, Tenny
+ * #proj-deploy:#44). After the 55 s spread these still woke their agents in the
+ * first minute of the hour: recurring reminders were 18% of the turns at
+ * :00-:02 and 40% of the increase over :20-:40, every one set by an agent,
+ * mostly daily or weekly rules on minute 0. Spread over up to 5 minutes; what
+ * such a reminder produces for people (a 9:00 daily report) may arrive by 9:05.
+ */
+export const REMINDER_RECURRING_SPREAD_MAX_MS = 5 * 60_000;
+
+/** FNV-1a (32 bit) of the reminder id: from the id alone, so every firing of a reminder gets the same offset. */
+function reminderIdHash(reminderId: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < reminderId.length; i++) {
+    h ^= reminderId.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/**
+ * The offset of one reminder's round-time firings: the id's hash, 0 to
+ * REMINDER_ROUND_TIME_SPREAD_MAX_MS. From the id alone, so every firing of a
+ * reminder lands at the same offset and a re-sent job keeps its time.
+ */
+export function reminderRoundTimeSpreadMs(reminderId: string): number {
+  return reminderIdHash(reminderId) % (REMINDER_ROUND_TIME_SPREAD_MAX_MS + 1);
+}
+
+/**
+ * The widest offset an agent's own recurring reminder on a whole minute may take:
+ * min(REMINDER_RECURRING_SPREAD_MAX_MS, a tenth of its period), so a firing
+ * always lands well before the next one (every:15m by 90 s, every:30s by 3 s;
+ * a daily or weekly rule the full 5 minutes). Null for any other reminder: a
+ * person's, a one-time one, or a rule this server can't read.
+ */
+export function reminderRecurringSpreadWindowMs(row: Pick<ReminderRow, "recurrence" | "createdByType">): number | null {
+  if (row.createdByType !== "agent" || !isSupportedRecurrence(row.recurrence)) return null;
+  const rule = row.recurrence.rule;
+  const periodMs = rule.kind === "interval" ? rule.seconds * 1000 : 24 * 60 * 60_000;
+  return Math.min(REMINDER_RECURRING_SPREAD_MAX_MS, Math.floor(periodMs / 10));
+}
+
+/**
+ * When the Computer should fire this reminder.
+ *
+ * Only a fireAt on a whole minute moves (09:00:00.000: what people and agents
+ * pick, so they pile up on the hour). Off it (a delay from now, a snooze, an
+ * `every:` slot off the minute) it is already scattered and is kept: a snooze
+ * is a time someone chose (Tenny, #proj-deploy:#46).
+ *
+ * - An agent's own recurring reminder on a whole minute: a fixed offset within
+ *   reminderRecurringSpreadWindowMs (never narrower than the round-time spread,
+ *   so no reminder bunches more than before).
+ * - Any other reminder on a whole minute: spread over the next
+ *   REMINDER_ROUND_TIME_SPREAD_MAX_MS.
+ *
+ * Always later, never earlier. Only the Computer's timer moves. The row keeps
+ * the nominal fireAt, so the due check, the recurrence (which advances from the
+ * stored slot), lists and the arm watchdog are unchanged, and the fire
+ * request's catch-up check measures from this time (fireRequest.ts), so a
+ * spread firing is not late.
+ */
+export function reminderDeliveryFireAt(row: Pick<ReminderRow, "id" | "fireAt" | "recurrence" | "createdByType">): Date {
+  const nominal = row.fireAt.getTime();
+  // Off the whole minute (a delay from now, a snooze: a time someone chose,
+  // already scattered) it is kept as it is, recurring or not.
+  if (nominal % 60_000 !== 0) return row.fireAt;
+  const recurringWindow = reminderRecurringSpreadWindowMs(row);
+  const window = recurringWindow === null
+    ? REMINDER_ROUND_TIME_SPREAD_MAX_MS
+    : Math.max(recurringWindow, REMINDER_ROUND_TIME_SPREAD_MAX_MS);
+  return new Date(nominal + reminderIdHash(row.id) % (window + 1));
+}
+
 export function toReminderJob(row: ReminderRow): ReminderJob {
   return {
     reminderId: row.id,
     ownerAgentId: row.ownerAgentId,
     msgId: row.msgId,
     title: row.title,
-    fireAt: row.fireAt.toISOString(),
+    fireAt: reminderDeliveryFireAt(row).toISOString(),
     version: row.version,
     recurrence: summarizeRecurrence(row.recurrence),
   };

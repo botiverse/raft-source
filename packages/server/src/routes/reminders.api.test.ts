@@ -180,7 +180,7 @@ test("GET /api/reminders without ownerAgentId lists only reminders of agents the
   assert.deepEqual(await visibleTitles(creator, `?ownerAgentId=${agentY.id}`), ["y-review"]);
 });
 
-test("GET /api/reminders?ownerAgentId= answers another person's personal assistant exactly as an unknown id", async ({ app }) => {
+test("GET /api/reminders?ownerAgentId= answers a legacy personal assistant exactly as an unknown id, to its owner too", async ({ app }) => {
   const db = getDb();
   const [owner, assistantOwner] = await db
     .insert(users)
@@ -210,6 +210,7 @@ test("GET /api/reminders?ownerAgentId= answers another person's personal assista
   const unknown = await read(owner, "00000000-0000-4000-8000-000000000000");
   assert.equal(hidden.status, 404);
   assert.deepEqual(hidden, unknown);
-  // Its owner still reads it.
-  assert.equal((await read(assistantOwner, assistant.id)).status, 200);
+  // Its owner finds it no more than anyone else.
+  assert.deepEqual(await read(assistantOwner, assistant.id), await read(assistantOwner, "00000000-0000-4000-8000-000000000000"));
+  assert.equal((await read(assistantOwner, assistant.id)).status, 404);
 });

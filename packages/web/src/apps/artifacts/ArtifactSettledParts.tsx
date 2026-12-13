@@ -14,7 +14,7 @@ import type { ArtifactSettle } from "./useArtifactSettle";
  * The tag: one small tag, the same on every surface: after the version tag in the viewer's head and on a chat
  * card, after the title on the home page. Soft success, so it reads as done and stays quieter than the pink sticker,
  * the one "something is new for you" signal. Its tooltip says who, when and at which version, as the app's other tags
- * with a tooltip (AppBadge, ChannelSlackSyncBadge): no tab stop of its own on every settled tile and row; a screen
+ * with a tooltip (AppBadge, ChannelBridgeSyncBadge): no tab stop of its own on every settled tile and row; a screen
  * reader reads the same words with the tag, and the viewer's details say them in Status. Raised over a card's
  * covering link (`relative z-raised`), so hovering it shows the tooltip instead of opening the card.
  */
@@ -24,7 +24,7 @@ export function ArtifactSettledTag({ settled }: { settled: ArtifactSettled }) {
   const line = artifactSettledLine(settled, readerId, intl);
   return (
     <Tooltip content={line}>
-      <Badge appearance="soft" variant="success" className="relative z-raised shrink-0 cursor-default" data-testid="artifact-settled-tag">
+      <Badge appearance="soft" variant="success" className="relative z-raised shrink-0 cursor-default" data-artifact-settled-tag="" data-testid="artifact-settled-tag">
         <Check aria-hidden />
         {intl.formatMessage({ id: "artifacts.settled.tag" })}
         <span className="sr-only">{intl.formatMessage({ id: "artifacts.settled.tagDetail" }, { line })}</span>

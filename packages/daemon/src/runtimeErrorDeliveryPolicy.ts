@@ -77,7 +77,14 @@ export type RuntimeErrorProviderLimit = RuntimeProviderLimit & { source: "struct
  * usage limit; rate-limit and billing wording have their own classes and are
  * deliberately not matched here.
  */
-const RUNTIME_USAGE_LIMIT_PHRASES = ["usage limit", "quota exceeded", "quota limit", "budget limit exceeded"] as const;
+const RUNTIME_USAGE_LIMIT_PHRASES = [
+  "usage limit",
+  "quota exceeded",
+  "quota limit",
+  "quota reached",
+  "quota exhausted",
+  "budget limit exceeded",
+] as const;
 
 /**
  * A provider stream failure the error classes do not name (planExit's
@@ -88,9 +95,17 @@ export function isProviderStreamFailureText(text: string): boolean {
   return /stream closed before response\.completed|error decoding response body/i.test(text);
 }
 
+// #proj-runtime:#152: Chinese gateway/provider quota-exhausted wording (e.g.
+// ZCode "您已达到每周/每月使用上限，您的限额将在 2026-12-09 18:55:27 重置。").
+const RUNTIME_USAGE_LIMIT_PATTERNS = [
+  /已达到[^。.\n]{0,24}(?:使用|用量|额度|配额)上限/,
+  /(?:使用|用量|周|月|日)?(?:额度|配额)已(?:用尽|用完|耗尽|达到上限)/,
+] as const;
+
 export function isRuntimeUsageLimitText(text: string): boolean {
   const lower = text.toLowerCase();
-  return RUNTIME_USAGE_LIMIT_PHRASES.some((phrase) => lower.includes(phrase));
+  return RUNTIME_USAGE_LIMIT_PHRASES.some((phrase) => lower.includes(phrase))
+    || RUNTIME_USAGE_LIMIT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
 /**
@@ -272,4 +287,143 @@ export function recoverableRuntimeProcessCloseReason(
     default:
       return null;
   }
+}
+
+/**
+ * #triage:#744 (item 3): daemon-side single automatic re-wake after a turn
+ * fails with zero progress (no assistant text output and no tool calls) due to
+ * a strictly transient provider error (network, stream, upstream 5xx, timeout,
+ * or transient rate limit — never auth, billing, quota_exhausted, model config,
+ * input too large, refusal, abort, or unclassified RuntimeError).
+ */
+export type ZeroProgressTransientRewakeReason =
+  | "provider_connection_error"
+  | "provider_stream_error"
+  | "provider_server_error"
+  | "provider_timeout"
+  | "transient_rate_limit";
+
+export const ZERO_PROGRESS_TRANSIENT_REWAKE_JITTER_RATIO = 0.25;
+export const ZERO_PROGRESS_TRANSIENT_REWAKE_MAX_ORIGINAL_CHARS = 4_000;
+
+export interface ZeroProgressTransientRewakeOptions {
+  baseMs?: number;
+  maxMs?: number;
+  jitterRatio?: number;
+  jitterRandom?: () => number;
+}
+
+export interface ZeroProgressTransientRewakeInput {
+  turnHadProgress: boolean;
+  alreadyAutoRewoken: boolean;
+  errorClass: string;
+  oarFailure?: string | null;
+  rawMessage?: string | null;
+  providerLimit?: RuntimeProviderLimit | null;
+  modelRefusal?: boolean;
+  credentialInvalid?: boolean;
+  stickyOrTerminal?: boolean;
+  interruptedOrExited?: boolean;
+}
+
+const NON_TRANSIENT_OAR_FAILURES = new Set([
+  "auth",
+  "quota",
+  "billing",
+  "model_unavailable",
+  "input_too_large",
+  "model_refused",
+  "invalid_request",
+  "runtime_exited",
+  "limit_reached",
+  "output_schema",
+]);
+
+const NON_TRANSIENT_ERROR_CLASSES = new Set([
+  "AuthError",
+  "BillingError",
+  "ModelConfigError",
+  "ModelRefusalError",
+  "InputTooLargeError",
+  "MessageTooLargeError",
+  "OperationAbortedError",
+  "NotFoundError",
+  "LauncherError",
+  "ProviderApiError",
+]);
+
+function transientRewakeReasonForErrorClass(errorClass: string): ZeroProgressTransientRewakeReason | null {
+  switch (errorClass) {
+    case "ProviderConnectionError":
+      return "provider_connection_error";
+    case "ProviderStreamError":
+      return "provider_stream_error";
+    case "ProviderServerError":
+      return "provider_server_error";
+    case "TimeoutError":
+      return "provider_timeout";
+    case "RateLimitError":
+      return "transient_rate_limit";
+    default:
+      return null;
+  }
+}
+
+export function zeroProgressTransientRewakeReason(
+  input: ZeroProgressTransientRewakeInput,
+): ZeroProgressTransientRewakeReason | null {
+  if (
+    input.turnHadProgress
+    || input.alreadyAutoRewoken
+    || input.modelRefusal
+    || input.credentialInvalid
+    || input.stickyOrTerminal
+    || input.interruptedOrExited
+  ) {
+    return null;
+  }
+  if (input.providerLimit?.kind === "quota_exhausted") return null;
+  if (input.rawMessage && (
+    isRuntimeUsageLimitText(input.rawMessage)
+    || /\bprompt is too long\b|\bconversation too long\b|\bissue with the selected model\b/i.test(input.rawMessage)
+  )) {
+    return null;
+  }
+
+  if (input.oarFailure) {
+    if (NON_TRANSIENT_OAR_FAILURES.has(input.oarFailure)) return null;
+    if (input.oarFailure === "rate_limited" || input.oarFailure === "overloaded") {
+      return "transient_rate_limit";
+    }
+    if (input.oarFailure === "provider") {
+      const specific = transientRewakeReasonForErrorClass(input.errorClass);
+      if (specific) return specific;
+      return NON_TRANSIENT_ERROR_CLASSES.has(input.errorClass) ? null : "provider_server_error";
+    }
+    // OAR `unknown`: only strictly transient classified errors qualify.
+    return transientRewakeReasonForErrorClass(input.errorClass);
+  }
+
+  const fromClass = transientRewakeReasonForErrorClass(input.errorClass);
+  if (fromClass) return fromClass;
+  if (input.providerLimit?.kind === "transient_rate_limit") return "transient_rate_limit";
+  return null;
+}
+
+const ZERO_PROGRESS_TRANSIENT_REWAKE_FALLBACK_PROMPT =
+  "[Raft runtime recovery] Your previous turn failed with a transient provider error before producing any output or tool calls. Check the pending input from your previous turn (or run `raft inbox check` if needed) and respond now.";
+
+const ZERO_PROGRESS_TRANSIENT_REWAKE_PREFIX =
+  "[Raft runtime recovery] Your previous turn failed with a transient provider error before producing any output or tool calls. Retrying that input once:";
+
+export function buildZeroProgressTransientRewakePrompt(originalInputText?: string | null): string {
+  const trimmed = typeof originalInputText === "string" ? originalInputText.trim() : "";
+  if (
+    !trimmed
+    || trimmed.length > ZERO_PROGRESS_TRANSIENT_REWAKE_MAX_ORIGINAL_CHARS
+    || trimmed.startsWith("[Raft runtime recovery]")
+  ) {
+    return ZERO_PROGRESS_TRANSIENT_REWAKE_FALLBACK_PROMPT;
+  }
+  return `${ZERO_PROGRESS_TRANSIENT_REWAKE_PREFIX}\n\n${trimmed}`;
 }

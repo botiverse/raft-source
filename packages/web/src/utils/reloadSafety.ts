@@ -3,7 +3,7 @@ import { flushPendingDraftSnapshot, loadDrafts } from "../store/draftStorage";
 import { failedSendMentionsByDraftKey, hasDraftPendingFiles } from "../features/composer/draftPendingFilesCache";
 import { hasOpenLayer } from "../components/topbar/layerGuard";
 import { hasWritesInFlight } from "./inFlightWrites";
-import { hasReloadHolds, runBeforeReload } from "./reloadHolds";
+import { hasReloadHolds, registerReloadSafety, runBeforeReload } from "./reloadHolds";
 
 // Work a mounted surface holds and what it saves before a reload live in
 // reloadHolds (no store imports); re-exported for the reload's own callers.
@@ -105,3 +105,5 @@ export function canReloadWithoutLosingWork(doc: Document = document): boolean {
   if (text !== "" && !Object.values(drafts).some((draft) => draft.trim() === text)) return false;
   return !hasChangedField(doc);
 }
+
+registerReloadSafety({ canReloadWithoutLosingWork, prepareReload });

@@ -5,6 +5,8 @@ import type { AgentRuntimeProviderKind, HostedRuntimeModelsView } from "@botiver
 import api from "../../api/client";
 import { RuntimeChoiceCombobox } from "./RuntimeChoiceCombobox";
 import type { RuntimeOption } from "./RuntimeConfigFields";
+import { ModelVendorIcon } from "../icons/RuntimeBrandIcon";
+import { modelVendorIconId } from "../icons/aiBrandIconIds";
 
 export function hostedRuntimeModelsPath(kind: AgentRuntimeProviderKind): string {
   return `/agent-runtime-providers/${encodeURIComponent(kind)}/models`;
@@ -68,7 +70,13 @@ export function HostedModelChoice({
 }) {
   const { formatMessage } = useIntl();
   const view = state.kind === "ready" ? state.view : null;
-  const options = useMemo((): RuntimeOption[] => (view?.models ?? []).map((model) => ({ value: model.id, label: model.label })), [view]);
+  const options = useMemo((): RuntimeOption[] => (view?.models ?? []).map((model) => ({
+    value: model.id,
+    label: model.label,
+    ...(modelVendorIconId(model.id, { label: model.label })
+      ? { icon: <ModelVendorIcon modelId={model.id} label={model.label} className="size-4 text-foreground-muted" /> }
+      : {}),
+  })), [view]);
   const defaultLabel = view?.defaultLabel
     ? formatMessage({ id: "agent.detail.hostedModel.default" }, { label: view.defaultLabel })
     : formatMessage({ id: "agent.detail.hostedModel.defaultUnnamed" });

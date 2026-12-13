@@ -74,7 +74,8 @@ describe("Artifact tile corner (#proj-workspace:#424)", () => {
     assert.ok(corner.className.split(" ").includes("float-right"));
     // A click on a badge goes through to the title's link (its `::after` covers the tile), as over a screenshot.
     assert.ok(corner.className.split(" ").includes("pointer-events-none"), "the floated group lets clicks through");
-    assert.ok(within(corner).getByTestId("artifacts-public-badge"));
+    // Public is said by the meta line's place, not a corner pill (#proj-mobile:#440).
+    assert.ok(within(tile).queryByTestId("artifacts-public-badge") === null);
     assert.ok(within(corner).getByTestId("artifact-settled-tag"));
     // In the words' flow: the float comes first, then the words, in one block.
     const words = corner.nextElementSibling;
@@ -87,17 +88,17 @@ describe("Artifact tile corner (#proj-workspace:#424)", () => {
   });
 
   it("keeps the badges laid over a picture's top-right corner", async () => {
-    const tile = await renderTile(card("pic-public", { kind: "image", path: "cover.png" }, { kind: "html" }));
+    const tile = await renderTile(card("pic-public", { kind: "image", path: "cover.png" }, { kind: "html", settled: SETTLED }));
     assert.ok(within(tile).getByTestId("artifacts-tile-cover"));
     const corner = within(tile).getByTestId("artifacts-tile-corner");
     assert.ok(corner.className.split(" ").includes("absolute"));
     assert.ok(corner.className.split(" ").includes("pointer-events-none"), "the laid-over group lets clicks through");
-    assert.ok(within(corner).getByTestId("artifacts-public-badge"));
+    assert.ok(within(corner).getByTestId("artifact-settled-tag"));
     assert.ok(within(tile).queryByTestId("artifacts-tile-excerpt-corner") === null, "nothing floated in the words");
   });
 
   it("keeps the hover button's place in the floated group, so the words don't move on hover", () => withMiniWindows(async () => {
-    const tile = await renderTile(card("md-public-win", excerpt));
+    const tile = await renderTile(card("md-public-win", excerpt, { settled: SETTLED }));
     const corner = within(tile).getByTestId("artifacts-tile-excerpt-corner");
     assert.ok(within(corner).getByTestId("artifacts-open-in-new-window"));
     assert.ok(within(tile).queryByTestId("artifacts-tile-corner") === null, "nothing laid over the cover");

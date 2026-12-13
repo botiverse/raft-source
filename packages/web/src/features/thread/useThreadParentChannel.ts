@@ -7,6 +7,7 @@ import type { Channel } from "../../store/channelStore";
 import type { Server } from "../../store/serverStore";
 import { forwardAvailability } from "../../components/message/forwardSelectionUtils";
 import { isExternalFreezeActive } from "../../utils/jointChannelLimit";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 /**
  * The thread's parent channel or DM as the panel reads it: its route kind,
@@ -81,7 +82,7 @@ export function useThreadParentChannel({
       return `@${parentChannel.peerDisplayName || parentChannel.peerName || parentChannel.name}${threadSuffix}`;
     }
     if (parentChannel.loungeAgentId) return `${loungeTitle ?? formatMessage({ id: "agent.lounge.label" })}${threadSuffix}`;
-    return `#${parentChannel.name}${threadSuffix}`;
+    return `${channelDisplayName(parentChannel, { formatMessage }).label}${threadSuffix}`;
   }, [formatMessage, loungeTitle, parentChannel]);
   // Stryker restore all
   // Same tri-state contract as ChatPanel's channel composer: true means the

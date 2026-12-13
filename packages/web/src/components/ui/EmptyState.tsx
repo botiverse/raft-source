@@ -12,7 +12,7 @@ import type { HelperText } from "@botiverse/raft-ui";
 
 /**
  * Canonical empty-state primitive — used everywhere a surface needs to say
- * "nothing here yet" (ThreadPanel, SavedPanel, ChannelFilesPanel, TasksPanel,
+ * "nothing here yet" (ThreadPanel, SavedPanel, ChannelFilesPanel, TasksPage,
  * NotificationCenter, AgentDetailPanel, AgentActivityLog, MobileComputersPanel,
  * ThreadsInbox, ChatPanel).
  *

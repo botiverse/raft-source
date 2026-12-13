@@ -29,6 +29,21 @@ export function threadSelectableIds(parent: Message | null, replies: readonly Me
 }
 
 /**
+ * Whether the active selection belongs to this thread panel: a thread-mode
+ * select anchored at its root message, or, in a task v2 conversation (no root
+ * message), the channel-mode select its rows enter on the conversation's channel.
+ */
+export function isThreadSelectScopedHere(
+  selection: { active: boolean; threadRootId: string | null; channelId: string | null },
+  parentMessageId: string | null,
+  threadChannelId: string | null,
+): boolean {
+  if (!selection.active) return false;
+  if (parentMessageId) return selection.threadRootId === parentMessageId;
+  return selection.threadRootId === null && threadChannelId !== null && selection.channelId === threadChannelId;
+}
+
+/**
  * Thread-mode select: the select-share handlers, the Escape paths of the
  * panel, the forward composer (a selection or one row) and Copy
  * Links. Scoped to this thread root, as ChatPanel's is to its channel.
@@ -65,11 +80,18 @@ export function useThreadSelectionActions({
   // Selection / share state. The hook wraps capture / download / clipboard
   // plumbing so ChatPanel and ThreadPanel stay in lock-step. ThreadPanel
   // only renders the toolbar when select mode is anchored at *this* thread
-  // root — channel-mode select stays scoped to ChatPanel.
+  // root — channel-mode select stays scoped to ChatPanel. A task v2
+  // conversation has no root message (parentMessageId null): its rows enter
+  // a channel-mode select on the conversation's own channel (MessageItem's
+  // Select Message), and that selection is this panel's.
   const selectModeActive = useSelectionStore((s) => s.isActive);
   const selectModeThreadRootId = useSelectionStore((s) => s.threadRootId);
-  const threadSelectScopedHere =
-    selectModeActive && selectModeThreadRootId !== null && selectModeThreadRootId === parentMessageId;
+  const selectModeChannel = useSelectionStore((s) => s.channelId);
+  const threadSelectScopedHere = isThreadSelectScopedHere({
+    active: selectModeActive,
+    threadRootId: selectModeThreadRootId,
+    channelId: selectModeChannel,
+  }, parentMessageId, threadChannelId);
   const [forwardComposer, setForwardComposer] = useState<{
     messages: Message[];
     skippedCount: number;
@@ -111,13 +133,21 @@ export function useThreadSelectionActions({
   // ChatPanel below. (ChatPanel only renders the toolbar in channel mode,
   // but other surfaces could observe stale state.)
   useEffect(() => {
-    if (!parentMessageId) return;
+    if (!parentMessageId) {
+      // A task conversation: its select is a channel-mode one on its channel.
+      if (!threadChannelId) return;
+      const conversationChannelId = threadChannelId;
+      return () => {
+        const s = useSelectionStore.getState();
+        if (s.threadRootId === null && s.channelId === conversationChannelId) s.exit();
+      };
+    }
     const anchorId = parentMessageId;
     return () => {
       const s = useSelectionStore.getState();
       if (s.threadRootId === anchorId) s.exit();
     };
-  }, [parentMessageId]);
+  }, [parentMessageId, threadChannelId]);
   // ESC out of thread select.
   // A layer on the registry's stack while selecting here. Focus goes back into this thread (its reply composer, the
   // message the selection started on, or its replies), not to <body>; the share preview owns Esc while it is up.
@@ -206,8 +236,6 @@ export function useThreadSelectionActions({
   const copySelectedLinks = useCallback((): Promise<boolean> => {
     // Stryker disable next-line ConditionalExpression: this guard is a stale parent-channel resolution no-op; the visible behavior is no clipboard side effect.
     if (!parentChannel) return Promise.resolve(false);
-    // Stryker disable next-line ConditionalExpression: the select toolbar is anchored to a concrete parent message; this is a stale-callback guard.
-    if (!parentMessageId) return Promise.resolve(false);
     if (!serverSlug) return Promise.resolve(false);
     const { messages: selected, unresolvedCount } = gatherSelectedMessagesWithMeta({
       threadReplyMessages: messages,
@@ -221,6 +249,8 @@ export function useThreadSelectionActions({
     const links = selected.map((selectedMessage) =>
       buildMessagePermalink(serverSlug, parentChannel.id, selectedMessage.id, {
         routeKind,
+        // A task conversation has no root message: its links name the task's
+        // channel alone, as a row's Copy link does (MessageItem handleCopyLink).
         threadParentMessageId: selectedMessage.channelId === threadChannelId ? parentMessageId : null,
       })
     );

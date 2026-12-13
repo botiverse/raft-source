@@ -11,6 +11,7 @@
 
 import { COLUMN_BOUNDS } from "../lib/panelBounds";
 import { BOOT_FETCHES_GLOBAL } from "./bootPrefetch";
+import { FORCE_FULL_APP_BOOT_KEY, FORCE_FULL_APP_QUERY_PARAM } from "./bootRouteDecision";
 import { LATEST_PAGE_QUERY } from "../store/channelPageQuery";
 import { DM_LIST_PATH } from "../store/dmListQuery";
 import { LOCALE_CATALOGS_ELEMENT_ID } from "../i18n/messages/catalogParts";
@@ -114,6 +115,21 @@ for(j=0;j<W.length;j++){if(typeof W[j]!=="string"||!/^\/assets\/[^"<>]+\.js$/.te
 /** The `<script type="application/json">` the build writes with the sign-in page's files (scripts/bootShellPlugin.ts signInPreloadFiles). */
 export const BOOT_SIGN_IN_FILES_ID = "raft-boot-sign-in";
 
+/** The `<script type="application/json">` the build writes with `{ full, publicArtifact }` entry preload files (scripts/bootShellPlugin.ts entryPreloadFiles). */
+export const BOOT_ENTRY_FILES_ID = "raft-boot-entries";
+
+/** Global slot where the inline boot script stashes an anonymous public Artifact view prefetch for publicArtifactApi.ts. */
+export const BOOT_PUBLIC_ARTIFACT_GLOBAL = "__raftBootPublicArtifact";
+
+/**
+ * Modulepreloads the entry chunk (`fullAppEntry` or `publicArtifactEntry`) and
+ * its static imports right in `<head>`, in parallel with `index.js`, so signed-in
+ * loads pay zero extra waterfall hop and anonymous `/artifacts/:id` loads only
+ * fetch the lightweight public Artifact entry. Uses `am`, `isAnonArt` from the script around it.
+ */
+export const BOOT_ENTRY_PRELOAD_STATEMENT = String.raw`try{var E=JSON.parse(document.getElementById(${JSON.stringify(BOOT_ENTRY_FILES_ID)}).textContent||"null"),EW=E&&(isAnonArt?E.publicArtifact:E.full);
+if(EW)for(j=0;j<EW.length;j++){if(typeof EW[j]!=="string"||!/^\/assets\/[^"<>]+\.js$/.test(EW[j]))continue;x=document.createElement("link");x.rel="modulepreload";x.crossOrigin="";x.href=EW[j];document.head.appendChild(x)}}catch(e){}`;
+
 /** pages/landingPages.ts LANDING_QUERY_PARAMS, literal (a test compares them): a link with one opens its landing page, not sign-in. */
 export const BOOT_SIGN_IN_SKIP_PARAMS = [
   "reset", "revoke_device_login", "second_factor_recovery", "cancel_second_factor_recovery",
@@ -137,6 +153,20 @@ for(j=0;j<W.length;j++){if(typeof W[j]!=="string"||!/^\/assets\/[^"<>]+\.js$/.te
 
 /** The `<script type="application/json">` the build writes with what the boot prefetch needs (scripts/bootShellPlugin.ts: the API base and this build's version). */
 export const BOOT_PREFETCH_CONFIG_ID = "raft-boot-prefetch";
+
+/** Query param fallback when sessionStorage is unavailable (bootRouteDecision.ts FORCE_FULL_APP_QUERY_PARAM). */
+export const BOOT_FORCE_FULL_APP_QUERY_PARAM = FORCE_FULL_APP_QUERY_PARAM;
+
+/**
+ * Early signed-out public Artifact view prefetch at T=0ms (before JS finishes
+ * downloading), consumed once by `publicArtifactView` (`apps/artifacts/publicArtifactApi.ts`).
+ * Sends no Authorization, cookies (`credentials: "omit"`), or X-Server-Id.
+ */
+export const BOOT_PUBLIC_ARTIFACT_PREFETCH_STATEMENT = String.raw`if(isAnonArt)try{var PP=JSON.parse(document.getElementById(${JSON.stringify(BOOT_PREFETCH_CONFIG_ID)}).textContent||"null");
+if(PP&&typeof PP.api==="string"&&/^(https?:\/\/[^/?#]+)?\/api$/.test(PP.api)&&typeof fetch==="function"){
+var PA=PP.api.charAt(0)==="/"?location.origin+PP.api:PP.api,PR=decodeURIComponent(am[1]),PU=PA+"/public/artifacts/"+encodeURIComponent(PR),PH={"Accept":"application/json, text/plain, */*"};
+if(typeof PP.version==="string"&&PP.version)PH["X-Raft-Client-Version"]=PP.version;
+window[${JSON.stringify(BOOT_PUBLIC_ARTIFACT_GLOBAL)}]={rawId:PR,url:PU,promise:fetch(PU,{credentials:"omit",headers:PH})}}}catch(e){}`;
 
 
 /** rootConversation.ts's ROOT_CONVERSATION_STORAGE_PREFIX and ROOT_REDIRECT_MEDIA_QUERY, literal as above (tests compare them). */
@@ -199,7 +229,8 @@ if(!(y&&typeof y.exp==="number"&&isFinite(y.exp)&&y.exp*1000-30000<=Date.now()))
 A=P.api.charAt(0)==="/"?location.origin+P.api:P.api;Q=window[${JSON.stringify(BOOT_FETCHES_GLOBAL)}]=[];
 H={"Accept":"application/json, text/plain, */*","Authorization":"Bearer "+t,
 "X-Raft-Client-Platform":navigator.standalone===true||G("(display-mode: standalone)")||G("(display-mode: window-controls-overlay)")?"pwa":"browser",
-"X-Raft-Client-Version":P.version};
+"X-Raft-Client-Version":P.version,
+"X-Raft-Media-Capabilities":"signed_thumbnails_v1"};
 F=function(u,i,x){var h={},k,n=new Uint8Array(24),r="",e;for(k in H)h[k]=H[k];if(i)h["X-Server-Id"]=i;for(k in x)h[k]=x[k];
 crypto.getRandomValues(n);for(k=0;k<24;k++)r+=(n[k]<16?"0":"")+n[k].toString(16);h.traceparent="00-"+r.slice(0,32)+"-"+r.slice(32)+"-00";
 e={u:A+u,h:h,t:Date.now(),p:fetch(A+u,{headers:h})};e.p.then(function(z){e.d=Date.now();if(z&&z.ok)e.b=z.text().catch(function(){return null})},function(){e.d=Date.now()});Q.push(e);return e};
@@ -240,12 +271,15 @@ F("/auth/me");
 x=F("/servers");
 if(sid)S(sid);else Q.w=x.p.then(function(z){return z&&z.ok?(x.b||z.text()):null}).then(function(tx){var l=tx?JSON.parse(tx):null;for(j=0;l&&j<l.length;j++)if(l[j]&&l[j].slug===slug){S(l[j].id);break}}).catch(function(){})}}}catch(e){}`;
 
-export const BOOT_HINTS_SCRIPT = `(function(){var d=document.documentElement,s=null;try{s=localStorage}catch(e){}
-var p=location.pathname,m=/^\\/s\\/([^/?#]+)/.exec(p);
+export const BOOT_HINTS_SCRIPT = `(function(){var d=document.documentElement,s=null,tok=null;try{s=localStorage;tok=s&&s.getItem("slock_access_token")}catch(e){s=null;tok=null}
+var p=location.pathname,m=/^\\/s\\/([^/?#]+)/.exec(p),am=/^\\/artifacts\\/([^/]+)(?:\\/v\\/[^/]+)?\\/?$/.exec(p),ff=null;
+try{ff=sessionStorage.getItem(${JSON.stringify(FORCE_FULL_APP_BOOT_KEY)})}catch(e){}
+var isAnonArt=!!am&&!tok&&!(typeof window!=="undefined"&&window.raftDesktop)&&!/[?&](?:auth_callback|${BOOT_FORCE_FULL_APP_QUERY_PARAM})(=|&|$)/.test(location.search)&&!ff;
 ${BOOT_LOCALE_STATEMENT}
 ${BOOT_CATALOG_PRELOAD_STATEMENT}
+${BOOT_ENTRY_PRELOAD_STATEMENT}
 ${BOOT_SIGN_IN_PRELOAD_STATEMENT}
-if(/^\\/artifacts\\/[^/]+(\\/v\\/[^/]+)?\\/?$/.test(p)){d.classList.add("boot-artifact");try{x=new URLSearchParams(location.search);if(x.get("embed")===${JSON.stringify(BOOT_HOST_SHELL_EMBED)}&&x.get("shell")!=="web")d.classList.add("boot-embedded")}catch(e){}return}
+if(am){d.classList.add("boot-artifact");try{x=new URLSearchParams(location.search);if(x.get("embed")===${JSON.stringify(BOOT_HOST_SHELL_EMBED)}&&x.get("shell")!=="web")d.classList.add("boot-embedded")}catch(e){}${BOOT_PUBLIC_ARTIFACT_PREFETCH_STATEMENT}return}
 if(!s||!s.getItem("slock_access_token")||!(m||p==="/")){d.classList.add("boot-off");return}
 try{x=new URLSearchParams(location.search);if(x.get("embed")===${JSON.stringify(BOOT_HOST_SHELL_EMBED)}&&x.get("shell")!=="web"){d.classList.add("boot-off");return}}catch(e){}
 if(/[?&]thread=/.test(location.search))d.classList.add("boot-thread");

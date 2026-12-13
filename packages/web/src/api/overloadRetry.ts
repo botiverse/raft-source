@@ -2,6 +2,7 @@ import { INBOX_BACKEND_HEADER } from "@botiverse/raft-shared";
 import api from "./client";
 import { markRwFresh, markRwStale, markRwUnavailable } from "../store/rwFreshness";
 import type { RwSurface, RwUnavailableCode } from "../store/rwFreshness";
+import { parseRetryAfterMs, readHeader, waitUnlessAborted } from "./retryAfter";
 
 // Inbox and unread reads come from RisingWave. When its pool is saturated the
 // server answers 503 `rw_overloaded` with `Retry-After` (2 s); these waves last
@@ -15,27 +16,7 @@ const MAX_RETRY_AFTER_MS = 10_000;
 
 type ResponseLike = { status?: number; data?: unknown; headers?: unknown };
 
-/** A response header, from axios' AxiosHeaders or a plain (test) object; names are lower case. */
-function readHeader(headers: unknown, name: string): string | null {
-  if (!headers || typeof headers !== "object") return null;
-  const getter = (headers as { get?: unknown }).get;
-  const value = typeof getter === "function"
-    ? (getter as (key: string) => unknown).call(headers, name)
-    : (headers as Record<string, unknown>)[name];
-  if (typeof value === "string") return value;
-  if (typeof value === "number") return String(value);
-  return null;
-}
-
-/** `Retry-After` in ms (delta-seconds or an HTTP date), uncapped; null when missing or invalid. */
-export function parseRetryAfterMs(headers: unknown, nowMs = Date.now()): number | null {
-  const raw = readHeader(headers, "retry-after")?.trim();
-  if (!raw) return null;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds)) return seconds >= 0 ? seconds * 1_000 : null;
-  const at = Date.parse(raw);
-  return Number.isFinite(at) ? Math.max(0, at - nowMs) : null;
-}
+export { parseRetryAfterMs };
 
 /** The `X-Raft-Stale` reason (`rw_overloaded`, `rw_slow`) of an answer, else null. Readable since CORS exposes it (server app.ts). */
 export function rwStaleReason(response: { headers?: unknown } | undefined): string | null {
@@ -75,20 +56,6 @@ function isUnavailableFailure(error: unknown): boolean {
   return candidate.code === "ERR_NETWORK" || candidate.code === "ECONNABORTED" || candidate.code === "ETIMEDOUT";
 }
 
-const wait = (ms: number, signal: AbortSignal | undefined) =>
-  new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason);
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-
 /** `api.get` that retries once after `Retry-After` on a RisingWave overload 503. */
 export const getWithRwOverloadRetry = (async (url: string, config?: Parameters<typeof api.get>[1]) => {
   try {
@@ -96,7 +63,7 @@ export const getWithRwOverloadRetry = (async (url: string, config?: Parameters<t
   } catch (error) {
     const delayMs = rwOverloadRetryDelayMs(error);
     if (delayMs === null) throw error;
-    await wait(delayMs, config?.signal as AbortSignal | undefined);
+    await waitUnlessAborted(delayMs, config?.signal as AbortSignal | undefined);
     return api.get(url, config);
   }
 }) as typeof api.get;

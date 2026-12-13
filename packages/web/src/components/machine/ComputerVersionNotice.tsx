@@ -1,9 +1,13 @@
 import { Button } from "@botiverse/raft-ui";
+import { useCallback, useEffect } from "react";
 import { useIntl } from "react-intl";
 import Banner from "../ui/Banner";
 import type { ComputerCommandPlatform, ComputerCommands } from "../../utils/computerSetupCommand";
 import type { ResolvedComputerVersionTier } from "../../hooks/useComputerVersionTier";
 import { ComputerManualInstall } from "./ComputerManualInstall";
+import { computerVersionTierTitle } from "./computerVersionTierTitle";
+import { reportComputerVersionNoticeAction, reportComputerVersionNoticeShown } from "../../utils/computerVersionNoticeTrace";
+import type { ComputerVersionNoticeAction } from "../../utils/computerVersionNoticeTrace";
 
 type NoticeTier = Exclude<ResolvedComputerVersionTier, { kind: "none" }>;
 
@@ -30,8 +34,13 @@ type NoticeTier = Exclude<ResolvedComputerVersionTier, { kind: "none" }>;
  *
  * The Upgrade button stays after enforcement of a raised floor: a held
  * Computer at or above the built-in floor still takes web upgrade commands.
+ *
+ * The reinstall notice reports itself (slock.computer.version_notice, #proj-raft-computer:#148):
+ * shown once per page load per Computer, and each copy of its command or open
+ * of the install guide.
  */
 export default function ComputerVersionNotice({
+  machineId,
   tier,
   computerVersion,
   canManage,
@@ -41,6 +50,7 @@ export default function ComputerVersionNotice({
   manualUpgrade,
   onUpgrade,
 }: {
+  machineId: string;
   tier: NoticeTier;
   computerVersion: string | null;
   canManage: boolean;
@@ -54,20 +64,21 @@ export default function ComputerVersionNotice({
   manualUpgrade: boolean;
   onUpgrade: () => void;
 }) {
-  const { formatDate, formatMessage } = useIntl();
-  const date = tier.enforcedAt
-    ? formatDate(tier.enforcedAt, { year: "numeric", month: "short", day: "numeric" })
-    : null;
+  const intl = useIntl();
+  const { formatMessage } = intl;
   const unknown = tier.reason === "computer_version_unknown";
-  const title = tier.enforced
-    ? formatMessage({ id: unknown ? "machine.versionNotice.enforcedTitleUnknown" : "machine.versionNotice.enforcedTitle" })
-    : tier.kind === "upgrade"
-      ? date
-        ? formatMessage({ id: "machine.versionNotice.upgradeTitleScheduled" }, { date })
-        : formatMessage({ id: "machine.versionNotice.upgradeTitle" })
-      : date
-        ? formatMessage({ id: "machine.versionNotice.reinstallTitleScheduled" }, { date })
-        : formatMessage({ id: unknown ? "machine.versionNotice.unknownTitle" : "machine.versionNotice.reinstallTitle" });
+  const title = computerVersionTierTitle(tier, intl);
+
+  const reinstall = tier.kind === "reinstall";
+  const reason = tier.reason;
+  useEffect(() => {
+    if (!reinstall) return;
+    reportComputerVersionNoticeShown({ machineId, computerVersion, reason, canManage });
+  }, [reinstall, machineId, computerVersion, reason, canManage]);
+  const handleAction = useCallback((action: ComputerVersionNoticeAction) => {
+    if (!reinstall) return;
+    reportComputerVersionNoticeAction({ machineId, computerVersion, reason, canManage }, action);
+  }, [reinstall, machineId, computerVersion, reason, canManage]);
 
   const body = tier.kind === "upgrade"
     ? formatMessage(
@@ -109,7 +120,7 @@ export default function ComputerVersionNotice({
         </p>
       )}
       {canManage && (tier.kind === "reinstall" || manualUpgrade) && (
-        <ComputerManualInstall platform={platform} commands={commands} testId="computer-version-notice-reinstall" />
+        <ComputerManualInstall platform={platform} commands={commands} testId="computer-version-notice-reinstall" onAction={handleAction} />
       )}
     </Banner>
   );

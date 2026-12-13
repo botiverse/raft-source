@@ -13,15 +13,17 @@ import { useMergedRef } from "../../components/layout/appPanelHead";
 import { FrameSlot, HostedFramePortal, useFrameHost } from "../../components/layout/frameHost";
 import { FRAME_MOVED_ATTRIBUTE, FRAME_MOVED_EVENT } from "../../components/ui/moveNode";
 import { useArtifactFrameHostSlot } from "./artifactFrameHostContext";
+import { isArtifactOrientationBridgeEnabled, useArtifactOrientationBridge } from "./artifactOrientationBridge";
 import { isModalLayerOpen } from "../../features/shortcuts";
 import { docOf, isElementNode, useOwnerWindow } from "../../utils/ownerDocument";
+import { frameActivation, openLinkFromFrame } from "../../features/webPreview/frameLinks";
 import { useOptionalAppTheme } from "../../hooks/useAppTheme";
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { trackArtifactFrameLoaded } from "./artifactAnalytics";
 import { artifactErrorCode } from "./artifactApi";
 import { blockedNoticeNames } from "./artifactBlockedFile";
 import { useArtifactFileLinks } from "./artifactImageLink";
-import { useArtifactComments } from "./ArtifactCommentsContext";
+import { useArtifactComments } from "./artifactCommentsContextRef";
 import { withRefreshMark } from "./artifactCommentMarks";
 import { useMarginRef, useMarginRefresh } from "./artifactMarginEntries";
 import { parsePageCommentRequest } from "./artifactPageComments";
@@ -32,15 +34,15 @@ import { ArtifactPageErrorNotice } from "./ArtifactPageError";
 import { pageErrorsAreTheAgents } from "./artifactPageErrorRules";
 import { useArtifactPageErrors } from "./useArtifactPageErrors";
 import { useArtifactPageTheme } from "./useArtifactPageTheme";
-import { useArtifactReview } from "./ArtifactReviewContext";
+import { useArtifactReview } from "./artifactReviewContextRef";
 import { allowLoopbackContent, artifactsContentDomain, contentHostOf, scopeOf } from "./artifactContentDomain";
-import { artifactSource } from "./artifactSource";
 import { takeViewerFrame } from "./artifactViewerFrame";
 import { useArtifactFindFrame } from "./artifactFind";
 import type { ArtifactFindTarget } from "./artifactFind";
 import { findAllowed, withoutFind } from "./artifactFrameFind";
 import { ArtifactFrameConfirm } from "./ArtifactFrameConfirm";
 import { ArtifactFrameFallback } from "./ArtifactFrameState";
+import type { ArtifactDownloadAction } from "./ArtifactDownloadButton";
 import { openArtifactWindow } from "./artifactWindow";
 import { createEscapeDeduper, pageEscaped, pagePressed } from "./artifactPageSignals";
 import { sameMarkAgain } from "./useArtifactDismiss";
@@ -222,12 +224,14 @@ export function artifactFrameConfig(source: string): PortholeConfig | null {
 }
 
 /**
- * A link the page asked to open (`openLink`): the content's word, so untrusted input (Tenny,
- * #proj-workspace:4fb9afce 6b3014f9). Only an absolute http or https address opens, in a new tab with
- * noopener and noreferrer; anything else (javascript:, data:, blob:, file:, relative, unparsable) is
- * dropped without a word.
+ * A link the page asked to open (`openLink`, past Porthole's confirm in `view`): the content's word, so untrusted
+ * input (Tenny, #proj-workspace:4fb9afce 6b3014f9). Only an absolute http or https address goes on; anything else
+ * (javascript:, data:, blob:, file:, relative, unparsable) is dropped without a word. What it goes on to is the one
+ * link decision for a frame's link (frameLinks openLinkFromFrame, #proj-workspace:#506): in a browser a new tab with
+ * noopener and noreferrer, as before; in Raft Desktop In Raft or the system browser by How web links open, only on a
+ * real activation in the main window (the confirm's click).
  */
-export function openFrameLink(raw: unknown): boolean {
+export function openFrameLink(raw: unknown, view: Window = window, triggerEl: HTMLElement | null = null): boolean {
   if (typeof raw !== "string") return false;
   let url: URL;
   try {
@@ -236,8 +240,7 @@ export function openFrameLink(raw: unknown): boolean {
     return false;
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-  window.open(url.href, "_blank", "noopener,noreferrer");
-  return true;
+  return openLinkFromFrame(url.href, { source: "artifact", view, activated: frameActivation(view), triggerEl });
 }
 
 export type ViewState =
@@ -309,7 +312,7 @@ interface ArtifactFrameProps {
   title: string;
   /** Raft's own page for the Artifact (artifactUrl), for "Open in new tab". */
   pageUrl: string;
-  onDownload?: () => void;
+  onDownload?: ArtifactDownloadAction;
   /**
    * Where the frame comes from: the signed-in viewer's frame route
    * (`artifactSource().frame`) when absent; the signed-out public page passes
@@ -334,9 +337,11 @@ interface ArtifactFrameProps {
 }
 
 // The first frame of a version just opened takes the ticket its viewer answer carried; every other load asks the route.
-const signedInFrame = (id: ArtifactId, version: number): Promise<ArtifactWebFrame> => {
+const signedInFrame = async (id: ArtifactId, version: number): Promise<ArtifactWebFrame> => {
   const ticket = takeViewerFrame(id, version);
-  return ticket ? Promise.resolve(ticket) : artifactSource().frame(id, { version });
+  if (ticket) return ticket;
+  const { artifactSource } = await import("./artifactSource");
+  return artifactSource().frame(id, { version });
 };
 
 export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDownload, locate = signedInFrame, analytics = true, onOpenInRaft, files, onOpenFile, links = signedInArtifactLinks }: ArtifactFrameProps) {
@@ -454,7 +459,7 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   const frameWidth = useCallback(() => frameBox?.getBoundingClientRect().width ?? null, [frameBox]);
   const pageErrors = useArtifactPageErrors(id, version, frameWidth);
   const handlers = useMemo<CapabilityHandlers>(() => ({
-    openLink: ({ url }) => openFrameLink(url),
+    openLink: ({ url }) => openFrameLink(url, ownerWindow, frameBox),
     comments: (request) => {
       const checked = parsePageCommentRequest(request);
       // Past Porthole's click gate only: the question answers a click; the page hears false (it can't comment here).
@@ -642,13 +647,21 @@ export default function ArtifactFrame({ id, version, kind, title, pageUrl, onDow
   // `ArtifactFrame` instances viewing the same version never collide on one container.
   const hostedFrameId = `artifact:${id}@${version}#${attempt}:${frameInstanceId}`;
   const hostedBusy = !pageLoaded || review?.status === "reviewing";
+  useArtifactOrientationBridge(movedRoot, ownerWindow, isArtifactOrientationBridgeEnabled({ kind, ready: state.status === "ready", occluded: frameHost !== null && frameHostSlot.occluded }));
 
   // Stage 1 (the ticket) and stage 2 (the page starting) are one splash: the same element (keyed by
   // the attempt, the last child of the same root `div` in `locating` and in `ready`), so React keeps
   // the one instance when the frame mounts and only its line changes; its animations run on. A retry
   // is a new key, a new cover. A failure below draws its own screen instead; the cover never hides it.
+  // On FrameHost LRU eviction (8-hidden cap), clear any cached initial ticket and reload guards and
+  // advance `generation` so returning to the tab always requests a fresh one-time ticket + door and
+  // resets find-in-page state.
   const onHostedEvict = useCallback(() => {
+    located.current = null;
+    reloadedSinceLoad.current = false;
+    locatorFailed.current = false;
     setLoadedAttempt(-1);
+    setGeneration((n) => n + 1);
   }, []);
 
   const splash = (stage: "getting" | "starting") => (

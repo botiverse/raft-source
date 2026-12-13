@@ -22,7 +22,7 @@ import { APP_TAB_LINK_ATTRIBUTE, WEB_LINK_ATTRIBUTE } from "../src/features/webP
 import { useOverlayCovers } from "../src/features/webPreview/webPreviewOverlays";
 import { WEB_PREVIEW_HOST_ATTRIBUTE, webPreviewHostOf } from "../src/features/webPreview/webPreviewStore";
 import { useAnnouncementStore } from "../src/store/announcementStore";
-import { useLegacyTaskPanelStore } from "../src/store/legacyTaskPanelStore";
+import { openLegacyTaskPanel, useLegacyTaskPanelStore } from "../src/store/legacyTaskPanelStore";
 import type { Task } from "../src/store/taskStore";
 import { useThreadStore } from "../src/store/threadStore";
 import { writeWebLinkOpenPreference } from "../src/store/webLinkOpenPreference";
@@ -256,8 +256,10 @@ it("a link to another origin, a subdomain of the App's or another port follows H
   expect(intents).toEqual([{ type: "open", owner: CONVERSATION, url: "https://www.deck.example.test/y" }]);
 });
 
-it("a card button, an App's homepage link and an agent's View service link to an installed App open as its App tab", () => {
+it("a card button, an App's homepage link and an agent's View service link to an installed App open as its App tab (one link decision, #proj-workspace:#506)", () => {
   const intents = installShellMock([]);
+  // A card button is a content link now: WebLinkRouter routes its click.
+  render(<WebLinkRouter />);
   const wrapper = mountChannelHost();
   installApps(INSTALLED);
   writeWebLinkOpenPreference("browser");
@@ -266,7 +268,7 @@ it("a card button, an App's homepage link and an agent's View service link to an
     version: 1 as const, root: "row",
     elements: {
       row: { type: "Stack" as const, props: {}, children: ["tab", "other"] },
-      // `open: "tab"` is the author's rule for an ordinary page; an installed App's button still opens as its tab.
+      // `open` says nothing in Raft Desktop: an installed App's button opens as its tab, another page by How web links open.
       tab: { type: "Button" as const, props: { label: "Open board", open: "tab" as const, action: { kind: "navigate" as const, url: `${INSTALLED}/boards/1` } } },
       other: { type: "Button" as const, props: { label: "Docs", open: "tab" as const, action: { kind: "navigate" as const, url: "https://docs.example.test/" } } },
     },
@@ -292,7 +294,7 @@ it("a card button, an App's homepage link and an agent's View service link to an
     expect(intents.at(-1), url).toEqual({ type: "open", owner: CONVERSATION, url, app: { origin: INSTALLED } });
   }
   expect(intents).toHaveLength(3);
-  // The other card button keeps its `open: "tab"`: its own new tab, no intent.
+  // The other card button follows How web links open (Browser here): its own new tab, the system browser, no intent.
   const other = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
   buttons[1]!.dispatchEvent(other);
   expect(other.defaultPrevented).toBe(false);
@@ -414,7 +416,7 @@ it("openCardLinkBeside closes blocking modals inside an inert host, and null/dis
   expect(order[0]).toBe("dispatch:open:taskModal=false:ann=0");
 
   // Null / disconnected anchor must not misread `undefined !== null` and close a non-overlay side LegacyTaskPanel.
-  useLegacyTaskPanelStore.getState().openLegacyTask({ id: "legacy-1" } as unknown as Task);
+  openLegacyTaskPanel({ id: "legacy-1" } as unknown as Task);
   openWebLinkBeside("https://example.com/side", null, ["app.raft.build"]);
   expect(useLegacyTaskPanelStore.getState().task?.id).toBe("legacy-1");
 });

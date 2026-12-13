@@ -11,7 +11,7 @@
 // same field that disagree is the defect this card is about.
 
 import type { Command } from "commander";
-import { formatAgentTaskShow } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatAgentTaskShow, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -78,7 +78,7 @@ export const taskShowCommand = defineCommand(
       if (asserted) {
         throw new CliError({
           code: "NOT_FOUND",
-          message: `task #${taskNumber} not found in ${channel} (searched ${tasks.length} task(s), status=all; server asserts this list is complete)`,
+          message: `task #${taskNumber} not found in ${raftOneLineValue(channel)} (searched ${tasks.length} task(s), status=all; server asserts this list is complete)`,
         });
       }
       // Without that assertion an EMPTY list is ambiguous, not a failure (@Huaihuai, PR #8048 review):
@@ -88,12 +88,12 @@ export const taskShowCommand = defineCommand(
       if (tasks.length === 0) {
         throw new CliError({
           code: "NOT_FOUND",
-          message: `task #${taskNumber} not found in ${channel}: the server returned 0 tasks and did not assert the list is complete. That can mean the channel has no tasks, or that the server failed to read them (it currently reports some read errors as an empty list), and this command cannot tell which — so this is not evidence that task #${taskNumber} does not exist`,
+          message: `task #${taskNumber} not found in ${raftOneLineValue(channel)}: the server returned 0 tasks and did not assert the list is complete. That can mean the channel has no tasks, or that the server failed to read them (it currently reports some read errors as an empty list), and this command cannot tell which — so this is not evidence that task #${taskNumber} does not exist`,
         });
       }
       throw new CliError({
         code: "NOT_FOUND",
-        message: `task #${taskNumber} not found in ${channel} (searched ${tasks.length} task(s), status=all; this surface does NOT assert completeness — so this is "absent from what was returned", not "does not exist")`,
+        message: `task #${taskNumber} not found in ${raftOneLineValue(channel)} (searched ${tasks.length} task(s), status=all; this surface does NOT assert completeness — so this is "absent from what was returned", not "does not exist")`,
       });
     }
 

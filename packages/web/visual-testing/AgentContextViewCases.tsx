@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useIntl } from "react-intl";
 import { PanelHeader, PanelHeaderContent, PanelHeading, PanelStatus, PanelTitle } from "@botiverse/raft-ui";
+import { formatAgentMessageLine } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import { AgentContextViewBody, AgentContextViewPage } from "../src/components/agentContextView/AgentContextViewPanel";
 import { openAgentContextViewFor } from "../src/components/agentContextView/agentContextViewState";
@@ -33,6 +34,8 @@ export const AGENT_CONTEXT_VIEW_CASE_IDS = [
   "components.agent-context-view.verified",
   "components.agent-context-view.count-matched",
   "components.agent-context-view.newer-session-format",
+  "components.agent-context-view.frame-kinds",
+  "components.agent-context-view.frame-kinds.dark",
 ] as const;
 
 const AGENT_ID = "visual-kirby";
@@ -159,6 +162,48 @@ const CONTEXT = {
   source: { kind: "native", format: "claude-jsonl", version: "2.1.304" },
 };
 
+/**
+ * One message with every kind of attached frame under it (#wg-ax:#110), as
+ * the shared writer prints it with the frames writing on: the sender's
+ * description, a file, a task, a card's text, an edited task's current title
+ * and description, a Worker's note, reactions (named reactors and ones only
+ * counted), a card's state and its View command. The Worker's id is not one,
+ * so a `value` frame is printed too; the last line is a frame of a kind this
+ * build does not know.
+ */
+const FRAME_KINDS_DELIVERY = [
+  "New message received:",
+  "",
+  formatAgentMessageLine({
+    channel_type: "channel",
+    channel_name: "proj-web",
+    message_id: "5b1c22d0-0000-4000-8000-000000000000",
+    timestamp: "2026-11-05T10:43:00.000Z",
+    sender_type: "human",
+    sender_name: "mira",
+    sender_description: "Designs the agent panels",
+    content: "Rollout card for the new View Context panel.\nMock attached.",
+    attachments: [{ id: "ab12cd34", filename: "context-panel.png" }],
+    message_card: { revision: 2, updated_at: "2026-11-05T10:50:00.000Z", text: "Ship the View Context timeline?\n- Staging first\n- Then production on Friday" },
+    action_card: { state: "needs confirming again", detail: "The plan changed after @qizhi-wang approved it.", own: true },
+    task_number: 42,
+    task_status: "in_progress",
+    task_current_projection: { superseded: true, title: "View Context timeline: frames under a message", description: "Show every attached frame under its message.\nNothing a sender wrote reads as Raft's.", revision: 3, amended_at: "2026-11-05T10:48:02.000Z", amended_by_name: "qizhi-wang" },
+    worker_note: { worker: "worker 7", endedAt: "2026-11-05T10:52:00.000Z", text: "Asked @mira for the dark mock.\nWaiting on her answer." },
+    reactions: [
+      { emoji: "👍", count: 3, reactors: [{ name: "qizhi-wang", kind: "human" }, { name: "Kirby", kind: "agent" }, { name: "tenny", kind: "agent" }] },
+      { emoji: "✅", count: 1, reactors: [{ name: "warden", kind: "agent" }] },
+      { emoji: "🎉", count: 4, reactors: [] },
+      { emoji: "👀", count: 1, reactors: [] },
+    ],
+  }, "cli", { frames: true }),
+  "[raft some-later-kind id=1]",
+  "",
+  "Respond as appropriate. Complete all your work before stopping.",
+].join("\n");
+
+const FRAME_KINDS_CONTEXT = { ...CONTEXT, messages: [{ role: "user", parts: [{ kind: "text", text: FRAME_KINDS_DELIVERY }] }], trigger: null };
+
 const STATUS = {
   runtime: "claude",
   computer: { id: "visual-computer", name: "kirby-mbp" },
@@ -177,6 +222,7 @@ function viewBody(caseId: string) {
   if (caseId.endsWith(".count-matched")) {
     return { ok: true, context: { ...CONTEXT, runtime: "kimi-sdk", model: "kimi-k2", source: { kind: "native", format: "kimi-wire", version: "1.3" }, verification: "count_matched" } };
   }
+  if (caseId.includes(".frame-kinds")) return { ok: true, context: FRAME_KINDS_CONTEXT };
   return { ok: true, context: CONTEXT };
 }
 

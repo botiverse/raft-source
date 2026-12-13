@@ -242,9 +242,8 @@ export function SelectionBox({ selection, phone, viewer }: { selection: Artifact
     ownText.current = own;
     setComposerHasOwnText(own);
   }, [setComposerHasOwnText]);
-  const keep = useRef<(() => Promise<ArtifactCommentBoxKeep>) | null>(null);
+  const keep = useRef<(() => ArtifactCommentBoxKeep) | null>(null);
   const closedBy = useRef<ComposerClose>("raft");
-  const closing = useRef(false);
   // The composer's own document: an object window's has its own focus (#337 PR3).
   const ownDoc = useOwnerDocument();
   const portalRoot = usePortalContainer() ?? ownDoc.body;
@@ -270,21 +269,15 @@ export function SelectionBox({ selection, phone, viewer }: { selection: Artifact
     }
   }, [clearSelection, commentSent, touchBar, ownDoc, viewer]);
   const onDone = useCallback(() => (followed ? finish(closedBy.current) : commentSent()), [followed, finish, commentSent]);
-  const dismiss = useCallback(async (by: ComposerClose) => {
-    if (closing.current) return;
-    const keepNow = ownText.current ? keep.current : null;
-    if (!keepNow) {
-      finish(by);
-      return;
-    }
-    closing.current = true;
+  const dismiss = useCallback((by: ComposerClose) => {
+    if (finished.current) return;
     closedBy.current = by;
-    const kept = await keepNow();
-    closing.current = false;
-    if (kept === "unavailable") finish(by);
-    else if (kept !== "kept") closedBy.current = "raft";
+    // Close the card on this press immediately: keep.current flushes the local draft and starts
+    // saving the server review draft in the background with a failure toast + Try again (#479 A4).
+    if (ownText.current) keep.current?.();
+    finish(by);
   }, [finish]);
-  const dismissHere = useCallback(() => { void dismiss("raft"); }, [dismiss]);
+  const dismissHere = useCallback(() => { dismiss("raft"); }, [dismiss]);
   // Its place gone from the page (the frame's word of its selection, `orphaned`: a re-render took
   // it out, a reload): it closes as on Esc, its words kept as a draft. Heard as the word comes.
   // (The store is told only of the open composer's selection, and each composer is its own mount.)
@@ -292,7 +285,7 @@ export function SelectionBox({ selection, phone, viewer }: { selection: Artifact
   useEffect(() => {
     if (!followed) return;
     const heard = () => {
-      if (selectionPlaces.get()?.report.state === "orphaned") void dismiss("raft");
+      if (selectionPlaces.get()?.report.state === "orphaned") dismiss("raft");
     };
     return selectionPlaces.subscribe(heard);
   }, [followed, selectionPlaces, dismiss]);
@@ -305,7 +298,7 @@ export function SelectionBox({ selection, phone, viewer }: { selection: Artifact
     surface: selectionSurface(phone, followed, touchBar),
     element: () => (liftsFrame ? sheet : popup.current),
     close: (by) => {
-      if (followed) void dismiss(by === "externalPress" ? "page" : "raft");
+      if (followed) dismiss(by === "externalPress" ? "page" : "raft");
       else clearSelection();
     },
   });
@@ -315,7 +308,7 @@ export function SelectionBox({ selection, phone, viewer }: { selection: Artifact
     if (followed) finish("raft");
     else clearSelection();
   }, [followed, finish, clearSelection]);
-  const close = useCallback((open: boolean, details?: { reason?: string; event?: Event }) => {
+  const close = useCallback((open: boolean, details?: { reason?: string; event?: Event; cancel?: () => void }) => {
     if (open) return;
     // The Comment button (not the box yet) goes with any way out, as the selection it is for.
     if (!writing) {

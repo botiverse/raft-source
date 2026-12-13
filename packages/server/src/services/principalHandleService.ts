@@ -1,7 +1,8 @@
 import { handleConfusableKeys, isSingleScriptHandle, nameValidationSentence, validateAgentName, validateAgentNameReason } from "@botiverse/raft-shared";
 import { and, eq, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db/index";
-import { agents, serverMembers, users } from "../db/schema";
+import { agentHandleAliases, agents, serverMembers, users } from "../db/schema";
+import { agentHandleHeldAsAlias } from "./agentHandleAliases";
 
 export class PrincipalHandleConflictError extends Error {
   constructor(message: string) {
@@ -29,6 +30,10 @@ export async function assertAgentHandleAvailableInServer(
     .from(agents)
     .where(and(eq(agents.serverId, serverId), eq(agents.name, handle), isNull(agents.deletedAt)));
   if (existingAgent) {
+    throw new PrincipalHandleConflictError(`Agent name "${handle}" is already taken`);
+  }
+  // A live App bot's earlier handle still reaches it (agentHandleAliases.ts): no new agent takes it.
+  if (await agentHandleHeldAsAlias(db, serverId, handle)) {
     throw new PrincipalHandleConflictError(`Agent name "${handle}" is already taken`);
   }
 }
@@ -162,7 +167,17 @@ export async function isPersonHandleConfusable(
     .innerJoin(serverMembers, and(eq(serverMembers.serverId, agents.serverId), eq(serverMembers.userId, userId)))
     .where(and(keysMatch(agents, handle), isNull(agents.deletedAt)))
     .limit(1);
-  return !!agent;
+  if (agent) return true;
+  // A live App bot's earlier handle on a server they share (agentHandleAliases.ts): it
+  // still reaches the bot there, so a person taking it would make `dm:@` and @mentions ambiguous.
+  const [aliased] = await db
+    .select({ agentId: agentHandleAliases.agentId })
+    .from(agentHandleAliases)
+    .innerJoin(agents, and(eq(agents.id, agentHandleAliases.agentId), isNull(agents.deletedAt)))
+    .innerJoin(serverMembers, and(eq(serverMembers.serverId, agentHandleAliases.serverId), eq(serverMembers.userId, userId)))
+    .where(eq(agentHandleAliases.handle, handle))
+    .limit(1);
+  return !!aliased;
 }
 
 /**

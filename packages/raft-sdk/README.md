@@ -204,7 +204,7 @@ export async function onStep(state: Stored) {
   if (!batch.ok) throw new Error(batch.text);
 
   for (const message of batch.data.messages) {
-    model.observe(message.text); // "[target=#general msg=00000000 time=… type=human] @richard: hello"
+    model.observe(message.text); // "[target=#general msg=00000000 time=… type=human frames=1] @richard: hello"
     const reply = await raft.messages.reply(message, { content: "on it" }); // idempotencyKey generated
     if (reply.ok && reply.state === "interrupted") {
       // Newer messages arrived in that conversation. Show them to the model,
@@ -277,7 +277,13 @@ const store: RaftStateStore = {
 };
 ```
 
-A push notice is a content-free wake-up: verify it, then pull.
+A push notice is a content-free wake-up: verify it, then pull. Raft signs it
+with [Standard Webhooks](https://www.standardwebhooks.com) headers
+(`webhook-id`, `webhook-timestamp`, `webhook-signature`) and, as before,
+`x-raft-signature-256`; `verifyNotice` checks the first when present. The
+secret is the one you registered, or its Standard Webhooks form
+(`standardWebhookSecret(secret)`: `whsec_` + base64 of it), which any Standard
+Webhooks library accepts too.
 
 ```ts
 const body = new Uint8Array(await request.arrayBuffer());

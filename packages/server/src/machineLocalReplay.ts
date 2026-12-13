@@ -551,7 +551,7 @@ function sendReplayFailureHandled(attempt: ReplayAttempt, res: Response): "handl
  * CloudFront-Viewer-* headers as received. The replay goes straight to the
  * owner's private endpoint (no ALB appends a hop), so the owner's `req.ip`
  * (`trust proxy 1`, the rightmost X-Forwarded-For hop) is the first hop's:
- * a `cloudfront` or `direct` request keeps its ingress and visitor. A `ga`
+ * a `cloudfront`, `relay` or `direct` request keeps its ingress and visitor. A `ga`
  * request arrives on the owner's server port, not GA_INGRESS_LOCAL_PORT, so it
  * is `direct` there, with the same visitor and rate-limit address (with no
  * secret configured a `direct` request has no viewerIp; rateLimitIp still matches).

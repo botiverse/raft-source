@@ -1,9 +1,8 @@
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import * as schema from "../db/schema";
@@ -77,7 +76,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "task112-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await initDatabase(testUrl);
       initialized = true;
       const db = getDb();

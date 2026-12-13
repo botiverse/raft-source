@@ -1,18 +1,7 @@
-import {
-  canUseProBillingFeatures,
-  currentDate,
-} from "@botiverse/raft-shared";
-import type {
-  ServerPlan,
-} from "@botiverse/raft-shared";
+import { currentDate } from "@botiverse/raft-shared";
+import { serverPlanRequiresProUpgrade } from "../billing/proPlanGate";
 
 export const MIGRATION_PRO_PLAN_REQUIRED_CODE = "MIGRATION_PRO_PLAN_REQUIRED";
-
-const SERVER_PLANS = new Set<ServerPlan>(["free", "founder", "partner", "pro"]);
-
-function isServerPlan(value: unknown): value is ServerPlan {
-  return typeof value === "string" && SERVER_PLANS.has(value as ServerPlan);
-}
 
 /**
  * The billing projection is advisory UI state; the migration start route is
@@ -23,7 +12,7 @@ export function agentMigrationRequiresUpgrade(
   plan: unknown,
   now: Date = currentDate(),
 ): boolean {
-  return isServerPlan(plan) && !canUseProBillingFeatures(plan, now);
+  return serverPlanRequiresProUpgrade(plan, now);
 }
 
 export function isMigrationProPlanRequiredError(error: unknown): boolean {

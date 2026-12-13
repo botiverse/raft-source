@@ -10,6 +10,7 @@ import { lazySchema } from "../lazySchema";
 import type { AgentApiClient } from "../agentApiClient";
 import { joinRaftChannelByTarget, parseRaftRegularChannelTarget } from "../agentApiChannelJoin";
 import type { AgentApiChannelMembersResponse, AgentApiThreadListItem } from "../agentApiContract";
+import { raftHoldsLineBreak, raftOneLineValue } from "../agentText/attachedFramesWrite";
 import { formatAgentChannelInfo, formatAgentChannelMembers, formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL, type AgentChannelInfo } from "../agentText/server";
 import { formatAgentThreadList } from "../agentText/threadsProfile";
 import { formatHint, hintStep, RAFT_HINTS, type RaftHint, type RaftHintOptions, type RaftHintStyle } from "./hint";
@@ -33,8 +34,19 @@ export const channelLeaveRequestSchema = lazySchema("channelLeaveRequestSchema",
   deleteIfLast: z.boolean().optional().describe("Only when the channel and all its messages should go: if you are a private channel's last member, leaving deletes it, which can't be undone. Without it that leave is refused and nothing changes."),
 })));
 
-export const channelMembersRequestSchema = lazySchema("channelMembersRequestSchema", () => requestSchema<{ target: string }>()(z.object({
+/** `{ target, imOffset?, imLimit?, imQuery? }` for `channels.members`: the `im*` fields page a bridged channel's Slack/Feishu members. */
+export interface ChannelMembersRequest {
+  target: string;
+  imOffset?: number;
+  imLimit?: number;
+  imQuery?: string;
+}
+
+export const channelMembersRequestSchema = lazySchema("channelMembersRequestSchema", () => requestSchema<ChannelMembersRequest>()(z.object({
   target: z.string().describe("A channel, DM, or thread target."),
+  imOffset: z.number().int().nonnegative().optional().describe("In a channel bridged to Slack or Feishu: the first of its Slack/Feishu members to list (0 by default)."),
+  imLimit: z.number().int().positive().max(200).optional().describe("How many Slack/Feishu members to list (50 by default, at most 200)."),
+  imQuery: z.string().min(1).max(80).optional().describe("List only the Slack/Feishu members whose name contains this text."),
 })));
 
 /** `threads.list` takes no arguments. */
@@ -100,8 +112,9 @@ export async function joinChannel(
     ok: true,
     state,
     data: { target: result.data.target, channelId: result.data.channelId },
-    next: hintStep("read_target", RAFT_HINTS.messageRead({ target: result.data.target }), "Read the channel before posting.", options.hints, { target: result.data.target }),
-    text: state === "joined" ? `Joined ${result.data.target}.` : `Already a member of ${result.data.target}.`,
+    // The Server's own target (a join by link or id names a channel the request did not): no step is built from one that holds a line break.
+    next: raftHoldsLineBreak(result.data.target) ? null : hintStep("read_target", RAFT_HINTS.messageRead({ target: result.data.target }), "Read the channel before posting.", options.hints, { target: result.data.target }),
+    text: state === "joined" ? `Joined ${raftOneLineValue(result.data.target)}.` : `Already a member of ${raftOneLineValue(result.data.target)}.`,
   };
 }
 
@@ -114,7 +127,7 @@ export async function leaveChannel(
   const channel = await resolveRegularChannel(client, request.target, options);
   if ("ok" in channel) return channel;
   if (!channel.joined) {
-    return { ok: true, state: "not_joined", data: { target: request.target, channelId: channel.id }, next: null, text: `You are not a member of ${request.target}; nothing to leave.` };
+    return { ok: true, state: "not_joined", data: { target: request.target, channelId: channel.id }, next: null, text: `You are not a member of ${raftOneLineValue(request.target)}; nothing to leave.` };
   }
   const result = await client.channels.leave({ channelId: channel.id as never }, request.deleteIfLast ? { deleteIfLast: true } : {});
   if (!result.ok) {
@@ -126,7 +139,7 @@ export async function leaveChannel(
     return { ok: true, state: "left", data: { target: request.target, channelId: channel.id, channelDeleted: true }, next: null, text: formatChannelDeletedWithLastMember(request.target) };
   }
   const lines = [
-    `Left ${request.target}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
+    `Left ${raftOneLineValue(request.target)}. You can still inspect visible public channel history there, but you can no longer send or receive ordinary channel delivery until you join the public channel again or a member of the private channel adds you back.`,
   ];
   const attention = (result.data as { attention?: { ordinaryActivity?: string } }).attention;
   if (attention?.ordinaryActivity) lines.push(attention.ordinaryActivity);
@@ -175,11 +188,16 @@ function formatCliOrToolHint(hint: RaftHint, style: RaftHintStyle): string {
  * the latest-read and skip-all commands.
  */
 export function formatChannelMuteResult(
-  target: string,
+  named: string,
   data: ChannelMuteResponseLike,
   options: { hints?: RaftHintStyle } = {},
 ): string {
   const style = options.hints ?? "cli";
+  // The channel is named mid-line: a target that holds a line break is `?` (raftOneLineValue), and the commands built from it are left out,
+  // the Server's own command lines for it (below) among them.
+  const target = raftOneLineValue(named);
+  const typable = !raftHoldsLineBreak(named);
+  const command = (line: string | undefined): line is string => Boolean(line) && !raftHoldsLineBreak(line!);
   const wasNotMuted = !data.activityMuted && data.changed === false;
   const hasUnmuteCount = !data.activityMuted && typeof data.mutedPeriodUnread === "number";
   const suppressesAttentionSummary = wasNotMuted || hasUnmuteCount;
@@ -193,7 +211,7 @@ export function formatChannelMuteResult(
       const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
       const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
       const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
-      headline = `${target} is already unmuted. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+      headline = `${target} is already unmuted. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}.${typable ? ` Latest: ${latest}. ${skipLabel}: ${dismiss}` : ""}`;
     } else {
       headline = `${target} is already unmuted.`;
     }
@@ -206,7 +224,7 @@ export function formatChannelMuteResult(
       const inboxList = formatCliOrToolHint(RAFT_HINTS.inboxList(), style);
       const latest = formatCliOrToolHint(RAFT_HINTS.messageRead({ target, limit: 10 }), style);
       const dismiss = formatCliOrToolHint(RAFT_HINTS.inboxDismiss({ target }), style);
-      headline = `Unmuted ${target}: new activity here wakes you again. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}. Latest: ${latest}. ${skipLabel}: ${dismiss}`;
+      headline = `Unmuted ${target}: new activity here wakes you again. The ${n} ${noun} posted while it was muted won't be pushed to you, not even when you restart; ${inboxList} lists ${pronoun} until you read past ${pronoun}.${typable ? ` Latest: ${latest}. ${skipLabel}: ${dismiss}` : ""}`;
     } else {
       headline = `Unmuted ${target}: new activity here wakes you again. No unread messages from while it was muted.`;
     }
@@ -226,10 +244,10 @@ export function formatChannelMuteResult(
   }
   if (data.attention?.threadBoundary) lines.push(data.attention.threadBoundary);
   if (data.attention?.catchUp && !suppressesAttentionSummary) lines.push(data.attention.catchUp);
-  if (data.attention?.unmuteCommand) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
-  if (data.attention?.unmuteApi) lines.push(`Agent API: ${data.attention.unmuteApi}`);
-  if (data.attention?.muteCommand) lines.push(`To mute: ${data.attention.muteCommand}`);
-  if (data.attention?.muteApi) lines.push(`Agent API: ${data.attention.muteApi}`);
+  if (command(data.attention?.unmuteCommand)) lines.push(`To unmute: ${data.attention.unmuteCommand}`);
+  if (command(data.attention?.unmuteApi)) lines.push(`Agent API: ${data.attention.unmuteApi}`);
+  if (command(data.attention?.muteCommand)) lines.push(`To mute: ${data.attention.muteCommand}`);
+  if (command(data.attention?.muteApi)) lines.push(`Agent API: ${data.attention.muteApi}`);
   return lines.join("\n");
 }
 
@@ -273,13 +291,19 @@ export function unmuteChannel(client: Pick<AgentApiClient, "server" | "channels"
 
 export async function channelMembers(
   client: Pick<AgentApiClient, "channels">,
-  request: { target: string },
+  request: ChannelMembersRequest,
+  options: RaftHintOptions = {},
 ): Promise<RaftOutcome<AgentApiChannelMembersResponse, "members">> {
   const invalid = validateOpRequest(channelMembersRequestSchema, request); if (invalid) return invalid;
   if (!request.target?.trim()) return failureOutcome(opError("INVALID_REQUEST", { message: "A channel, DM, or thread target is required." }));
-  const result = await client.channels.members({ channel: request.target });
+  const result = await client.channels.members({
+    channel: request.target,
+    ...(request.imOffset === undefined ? {} : { im_offset: String(request.imOffset) }),
+    ...(request.imLimit === undefined ? {} : { im_limit: String(request.imLimit) }),
+    ...(request.imQuery === undefined ? {} : { im_query: request.imQuery }),
+  });
   if (!result.ok) return failureFromClientResult(result);
-  return { ok: true, state: "members", data: result.data, next: null, text: formatAgentChannelMembers(result.data) };
+  return { ok: true, state: "members", data: result.data, next: null, text: formatAgentChannelMembers(result.data, undefined, options.hints) };
 }
 
 export async function listThreads(
@@ -306,7 +330,7 @@ export async function unfollowThread(
     state: "unfollowed",
     data: { target: request.target },
     next: null,
-    text: `Unfollowed ${request.target}. Ordinary delivery from this thread stops; a direct @mention reactivates the follow.`,
+    text: `Unfollowed ${raftOneLineValue(request.target)}. Ordinary delivery from this thread stops; a direct @mention reactivates the follow.`,
   };
 }
 

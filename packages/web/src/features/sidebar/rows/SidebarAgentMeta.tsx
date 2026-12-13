@@ -1,11 +1,12 @@
 import { SidebarItemMeta } from "@botiverse/raft-ui";
 import { useIntl } from "react-intl";
-import { useAgentCurrentActivityState, useAgentDisplayState, useAgentStore } from "../../../store/agentStore";
+import { useAgentCurrentActivityState, useAgentDisplayState } from "../../../store/agentStore";
 import { useAgentRuntimeSignInNeeded } from "../../../components/agent/useAgentRuntimeSignInNeeded";
 import { useAgentRuntimeRetired } from "../../../components/agent/useAgentRuntimeRetired";
 import Tooltip from "../../../components/ui/Tooltip";
 import { formatActivityText, formatAgentAttentionParts, formatRunningWorkersText, isBusyThroughWorkers, membersStatusWordActivity } from "../../../utils/activity";
 import { getRuntimeDisplayName } from "@botiverse/raft-shared";
+import { SIDEBAR_AGENT_STATUS_META_CLASS } from "./sidebarRowClasses";
 
 const SIDEBAR_AGENT_LIVE_META_CLASS = "min-w-0 truncate font-sans text-footnote font-normal text-foreground-muted group-data-active/sidebar-item:text-sticker-ink";
 
@@ -30,13 +31,6 @@ export function SidebarAgentMeta({ agentId, runtime, external = false }: {
   const { formatMessage } = useIntl();
   const activityState = useAgentCurrentActivityState(agentId);
   const activity = activityState?.activity;
-  // A paused personal assistant (#10654) says so in place of its runtime.
-  // Not aria-hidden: the avatar light reads only "offline", this is the word.
-  const paused = useAgentStore((s) => Boolean(s.agents.find((a) => a.id === agentId)?.assistantPausedAt));
-  // A personal assistant has no runtime chip (DS Terminology): its hosted
-  // runtime is the "External agent" placeholder, which its messages never
-  // say. It reads as what it is, as its messages' "Personal assistant of …".
-  const isAssistant = useAgentStore((s) => Boolean(s.agents.find((a) => a.id === agentId)?.assistantOwnerUserId));
   // #triage:#494: a start waiting for the runtime's sign-in says so in place
   // of the runtime ("Sign-in needed": the row has no room for the runtime's
   // name), the sentence on hover. No Sign in here: the row is itself a
@@ -52,7 +46,7 @@ export function SidebarAgentMeta({ agentId, runtime, external = false }: {
     return (
       <>
         <Tooltip content={signIn.detail}>
-          <SidebarItemMeta className="whitespace-nowrap" data-testid={retired ? "sidebar-agent-runtime-retired" : "sidebar-agent-sign-in-needed"}>
+          <SidebarItemMeta className={SIDEBAR_AGENT_STATUS_META_CLASS} data-sidebar-agent-status="" data-testid={retired ? "sidebar-agent-runtime-retired" : "sidebar-agent-sign-in-needed"}>
             {signIn.shortText}
           </SidebarItemMeta>
         </Tooltip>
@@ -61,24 +55,19 @@ export function SidebarAgentMeta({ agentId, runtime, external = false }: {
     );
   }
   // #triage:#655: a blocked readiness or a failed start a person must fix:
-  // its short title in place of the runtime, the sentence on hover and to a
-  // screen reader, as the sign-in state above.
+  // its short form in place of the runtime (the step itself, "Verify
+  // account", where the title is a sentence: Kirby, #triage:#710), the
+  // sentence on hover and to a screen reader, as the sign-in state above.
+  // Either gives way before the name (SIDEBAR_ROW_TRAILING_CLASS).
   if (displayState.attention && !external) {
-    const { short, detail } = formatAgentAttentionParts(formatMessage, displayState.attention, displayState.activityDetail);
+    const { step, detail } = formatAgentAttentionParts(formatMessage, displayState.attention, displayState.activityDetail);
     return (
       <>
         <Tooltip content={detail}>
-          <SidebarItemMeta className="whitespace-nowrap" data-testid="sidebar-agent-attention">{short}</SidebarItemMeta>
+          <SidebarItemMeta className={SIDEBAR_AGENT_STATUS_META_CLASS} data-sidebar-agent-status="" data-testid="sidebar-agent-attention">{step}</SidebarItemMeta>
         </Tooltip>
         {detail ? <span className="sr-only" data-testid="sidebar-agent-attention-detail">{detail}</span> : null}
       </>
-    );
-  }
-  if (paused) {
-    return (
-      <SidebarItemMeta className="whitespace-nowrap" data-testid="sidebar-agent-paused">
-        {formatMessage({ id: "assistant.paused.chip" })}
-      </SidebarItemMeta>
     );
   }
   if (!external && activityState && (activity === "working" || activity === "thinking")) {
@@ -97,13 +86,6 @@ export function SidebarAgentMeta({ agentId, runtime, external = false }: {
       <span className={SIDEBAR_AGENT_LIVE_META_CLASS} data-testid="sidebar-agent-live-meta" title={title} aria-hidden="true">
         {formatActivityText(formatMessage, membersStatusWordActivity(displayState), "")}
       </span>
-    );
-  }
-  if (isAssistant) {
-    return (
-      <SidebarItemMeta className="whitespace-nowrap" data-testid="sidebar-agent-assistant" aria-hidden="true">
-        {formatMessage({ id: "layout.sidebar.assistantMeta" })}
-      </SidebarItemMeta>
     );
   }
   if (!runtime) return null;

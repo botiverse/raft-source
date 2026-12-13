@@ -23,15 +23,21 @@ export function initialLocaleLoadError(locale: Locale): unknown {
 /** The pending load of the initial locale's catalogs, or null when there is nothing to wait for. Never rejects. */
 export function preloadInitialLocaleMessages(): Promise<void> | null {
   if (typeof window === "undefined") return null;
+  let storage: Storage | undefined;
+  try {
+    storage = window.localStorage;
+  } catch {
+    storage = undefined;
+  }
   let locale: Locale = DEFAULT_LOCALE;
   try {
     locale = resolveInitialLocale({
-      storage: window.localStorage,
+      storage,
       languages: window.navigator?.languages,
       search: window.location?.search,
     });
   } catch {
-    // Storage or navigator unreadable: the default locale, as resolveInitialLocale would.
+    // Navigator or location unreadable: the default locale, as resolveInitialLocale would.
   }
   initialLocale = locale;
   initialLoadError = null;

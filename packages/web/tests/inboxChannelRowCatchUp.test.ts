@@ -178,7 +178,7 @@ test("#86: event arrives, the first re-read is stale, the row still shows the ne
     assert.equal(afterStale.lastMessageSenderName, "bot");
     assert.equal(afterStale.lastMessageAt, "2026-10-25T17:00:05.000Z");
     assert.equal(afterStale.senderAvatarUrl, null, "a new sender does not inherit the previous avatar");
-    assert.equal(afterStale.unreadCount, 2, "counts come from the server answer");
+    assert.equal(afterStale.unreadCount, 1, "a row shown at a newer message than the answer keeps what it shows (per-row position rule)");
     assert.equal(useInboxStore.getState().items[0], afterStale, "still on top, not back in the view's order");
 
     // The view catches up before the catch-up re-read.
@@ -295,7 +295,7 @@ test("#198: the first load replaces the saved list, but not a live message it ha
     const state = useInboxStore.getState();
     assert.equal(state.savedWindow, false);
     assert.equal(row().lastMessagePreview, "second", "the answer is behind the live message");
-    assert.equal(row().unreadCount, 2, "counts come from the server answer");
+    assert.equal(row().unreadCount, 1, "a row shown at a newer message than the answer keeps what it shows (per-row position rule)");
     assert.equal(state.items[0], row(), "still on top");
     assert.equal(row("channel-other").lastMessagePreview, "other (server)", "the other rows are the server's");
     assert.equal(state.items.length, 2, "a saved row the server no longer lists doesn't stay");

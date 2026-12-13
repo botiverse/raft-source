@@ -48,12 +48,18 @@ async function seedChannel(prefix: string) {
   return { owner: owner!, server, channel };
 }
 
-/** A fenced conversion started through its command (as the admin route does): the job and its task. */
-async function startByCommand(prefix: string) {
+/**
+ * A fenced conversion (the phases a restored failed conversion's retry runs)
+ * and its task, written in the start's transaction as its command writes them.
+ */
+async function startFenced(prefix: string) {
   const seeded = await seedChannel(prefix);
-  const job = await runConversionCommand({
-    id: conversionCommandId(undefined), serverId: seeded.server.id, sourceChannelId: seeded.channel.id,
-    requestedByUserId: seeded.owner.id, kind: "start",
+  const job = await getDb().transaction(async (tx) => {
+    const started = await startChannelToJointConversion({
+      serverId: seeded.server.id, sourceChannelId: seeded.channel.id, createdByUserId: seeded.owner.id, transaction: tx, mode: "fenced",
+    });
+    await ensureChannelConversionTask(tx, started.id);
+    return started;
   });
   return { ...seeded, job };
 }
@@ -75,7 +81,7 @@ test("a job is driven to done by its durable task's lane alone (no worker pass),
   void db;
   // Started directly (no command): no task yet; the lane's startup backfill gives it one.
   const { owner, server, channel } = await seedChannel(`lane-${randomUUID().slice(0, 8)}`);
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   assert.equal((await tasksOf(job.id)).length, 0);
   const told: string[] = [];
   const lane = startChannelConversionTaskLane({ onProgress: async (receipt) => { if (receipt.id === job.id) told.push(receipt.status); } });
@@ -101,8 +107,17 @@ test("a job is driven to done by its durable task's lane alone (no worker pass),
 
 test("a start writes one task in its transaction; slices defer by 0 and two jobs take turns", async ({ db }) => {
   void db;
-  const a = await startByCommand(`rr-a-${randomUUID().slice(0, 8)}`);
-  const b = await startByCommand(`rr-b-${randomUUID().slice(0, 8)}`);
+  // The admin route's start (its command): an online move, with its one task.
+  const seeded = await seedChannel(`rr-cmd-${randomUUID().slice(0, 8)}`);
+  const online = await runConversionCommand({
+    id: conversionCommandId(undefined), serverId: seeded.server.id, sourceChannelId: seeded.channel.id,
+    requestedByUserId: seeded.owner.id, kind: "start",
+  });
+  assert.ok(online.phase.startsWith("online_"), online.phase);
+  assert.deepEqual((await tasksOf(online.id)).map((task) => [task.payload, task.state]), [[{ jobId: online.id, epoch: online.conversionEpoch }, "open"]]);
+  await getDb().delete(durableTasks).where(sql`${durableTasks.payload}->>'jobId' = ${online.id}`);
+  const a = await startFenced(`rr-a-${randomUUID().slice(0, 8)}`);
+  const b = await startFenced(`rr-b-${randomUUID().slice(0, 8)}`);
   for (const job of [a.job, b.job]) {
     const tasks = await tasksOf(job.id);
     assert.equal(tasks.length, 1);
@@ -128,7 +143,7 @@ test("a start writes one task in its transaction; slices defer by 0 and two jobs
 
 test("a task deleted mid-slice stops the slice before its next step; a cancel ends the task after telling it", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`del-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`del-${randomUUID().slice(0, 8)}`);
   const [task] = await tasksOf(job.id);
   let steps = 0;
   const registry = createChannelConversionTaskRegistry(quick({
@@ -144,7 +159,7 @@ test("a task deleted mid-slice stops the slice before its next step; a cancel en
   assert.equal(await runDurableTask(claim!, registry), "fenced", "the finish writes nothing");
   assert.equal(steps, 1, "no step after the lease extension failed");
 
-  const other = await startByCommand(`cancel-${randomUUID().slice(0, 8)}`);
+  const other = await startFenced(`cancel-${randomUUID().slice(0, 8)}`);
   const canceled = await runConversionCommand({
     id: conversionCommandId(undefined), serverId: other.server.id, sourceChannelId: other.channel.id,
     requestedByUserId: other.owner.id, kind: "cancel", jobId: other.job.id,
@@ -161,7 +176,7 @@ test("a task deleted mid-slice stops the slice before its next step; a cancel en
 
 test("a task of another epoch is a no-op success", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`epoch-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`epoch-${randomUUID().slice(0, 8)}`);
   await getDb().delete(durableTasks).where(eq(durableTasks.kind, CHANNEL_CONVERSION_TASK_KIND));
   const stale = await enqueueDurableTask(getDb(), { definition: channelConversionTaskSpec, payload: { jobId: job.id, epoch: randomUUID() } });
   let told = 0;
@@ -178,7 +193,7 @@ test("the backfill gives a running job left without a task exactly one, and is i
   void db;
   const { owner, server, channel } = await seedChannel(`backfill-${randomUUID().slice(0, 8)}`);
   // As an older release (or a deploy mid-conversion) leaves it: a running job, no task.
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   await getDb().update(channelConversionJobs).set({ status: "running" }).where(eq(channelConversionJobs.id, job.id));
   assert.equal((await tasksOf(job.id)).length, 0);
   assert.ok(await backfillChannelConversionTasks() >= 1);
@@ -202,7 +217,7 @@ test("the backfill gives a running job left without a task exactly one, and is i
 
 test("after many slices a failure backs off as a first failure, not graphile's hours", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`backoff-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`backoff-${randomUUID().slice(0, 8)}`);
   // A failed job not told yet, and no broadcaster: every slice has nothing to do and defers.
   await getDb().update(channelConversionJobs).set({ status: "failed" }).where(eq(channelConversionJobs.id, job.id));
   const idle = createChannelConversionTaskRegistry(quick({ onProgress: undefined }));
@@ -225,7 +240,7 @@ test("after many slices a failure backs off as a first failure, not graphile's h
 
 test("a step that outlasts the lease extends it while it runs: no second claim, and no attempt spent", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`lease-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`lease-${randomUUID().slice(0, 8)}`);
   const [task] = await tasksOf(job.id);
   let claimedMeanwhile: unknown[] | null = null;
   let originalLease = 0;
@@ -290,7 +305,7 @@ for (const exhaust of [
 ] as const) {
   test(`a fenced job whose task ran out by ${exhaust.label} ends failed (driver_exhausted, fence kept), is told, and Retry drives it to done`, async ({ db }) => {
     void db;
-    const { job, owner, server, channel } = await startByCommand(`exh-${randomUUID().slice(0, 8)}`);
+    const { job, owner, server, channel } = await startFenced(`exh-${randomUUID().slice(0, 8)}`);
     await exhaust.run(job.id);
     assert.ok(await channelConversionDriverExhausted(getDb(), (await getChannelConversionJob(job.id))!));
     assert.equal(await failExhaustedChannelConversionJobs(), 1);
@@ -333,7 +348,7 @@ test("an online move whose task ran out ends failed and not restored (writers re
 
 test("re-checked under the lock: a job re-armed after the sweep read it (a Retry) is left alone", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`exh-race-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`exh-race-${randomUUID().slice(0, 8)}`);
   await exhaustByFailure(job.id);
   const before = (await getChannelConversionJob(job.id))!;
   // Another replica's sweep read it as exhausted; meanwhile an open task was written for its epoch.
@@ -345,7 +360,7 @@ test("re-checked under the lock: a job re-armed after the sweep read it (a Retry
 
 test("a finished job whose telling ran out has it given up, once", async ({ db }) => {
   void db;
-  const { job } = await startByCommand(`exh-told-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`exh-told-${randomUUID().slice(0, 8)}`);
   await getDb().update(channelConversionJobs).set({ status: "failed" }).where(eq(channelConversionJobs.id, job.id));
   await exhaustByFailure(job.id);
   // As the lane runs it: on a timer, outside any request span; the event must
@@ -372,7 +387,7 @@ test("events a slice emits are recorded with no request span: the lane's tracer 
   // As the lane runs a slice (startDurableTaskRecovery with serverTracer.tracer):
   // no request around it, only server.durable_task.run. The fenced step's job
   // event (and the online mover's batch events, the same addTraceEvent) land on that span.
-  const { job } = await startByCommand(`span-${randomUUID().slice(0, 8)}`);
+  const { job } = await startFenced(`span-${randomUUID().slice(0, 8)}`);
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({ sink });
   const registry = createChannelConversionTaskRegistry(quick());

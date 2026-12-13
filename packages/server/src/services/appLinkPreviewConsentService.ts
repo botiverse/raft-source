@@ -162,7 +162,11 @@ export async function declineLinkPreviews(input: Viewer): Promise<DeclineLinkPre
  * App's choice for every Server is listed on each Server where the App is
  * actively installed (where it can be changed), and wins over a row the
  * viewer left on this Server before the App switched; it is not listed while
- * the kill switch oauth_account_login is off for the viewer.
+ * the kill switch oauth_account_login is off for the viewer. Each row carries
+ * the App's link-preview registration origin (`origin`), whose links its
+ * switch is about (one per App: `oauth_app_link_previews` holds one row): the
+ * host of the links the viewer was shown, on a row they already see. It is the
+ * registration's current origin, suspended or not.
  */
 export async function listLinkPreviewChoices(input: { serverId: string; userId: string }) {
   const app = { id: oauthClients.id, name: oauthClients.name, icon: oauthClients.logoUrl };
@@ -181,6 +185,8 @@ export async function listLinkPreviewChoices(input: { serverId: string; userId: 
   const [rawAllowed, rawDeclined] = await Promise.all([
     getDb().select({
       app,
+      origin: oauthAppLinkPreviews.origin,
+      additionalOrigins: oauthAppLinkPreviews.additionalOrigins,
       scopes: oauthUserConsents.scopes,
       source: oauthUserConsents.source,
       grantedAt: oauthUserConsents.grantedAt,
@@ -198,6 +204,8 @@ export async function listLinkPreviewChoices(input: { serverId: string; userId: 
       .orderBy(asc(oauthClients.name), asc(oauthClients.id), everyServerFirst(oauthUserConsents.serverId)),
     getDb().select({
       app,
+      origin: oauthAppLinkPreviews.origin,
+      additionalOrigins: oauthAppLinkPreviews.additionalOrigins,
       declinedAt: oauthLinkPreviewDeclines.declinedAt,
       rowServerId: oauthLinkPreviewDeclines.serverId,
       accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,

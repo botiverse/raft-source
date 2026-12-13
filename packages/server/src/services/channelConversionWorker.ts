@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { noopTracer, type Tracer } from "@botiverse/raft-shared";
 import { runConversionCommandWorkerPass } from "./channelConversionCommandService";
 import { CHANNEL_CONVERSION_JOB_EVENT, ONLINE_MOVE_WORKER_PASS_MS, runChannelConversionTaskPass } from "./channelConversionTasks";
@@ -68,13 +69,14 @@ export function startChannelConversionWorker(
   let running = false;
   let woken = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const ready = primaryJobReady();
   const tick = async () => {
     running = true;
     woken = false;
     try {
       // Each pass is a root span. A failure also records the
       // `server.channel_conversion_worker.error` event inside it.
-      await withTraceRoot(
+      if (ready()) await withTraceRoot(
         tracer,
         "server.channel_conversion_worker.pass",
         { surface: "server", kind: "internal" },

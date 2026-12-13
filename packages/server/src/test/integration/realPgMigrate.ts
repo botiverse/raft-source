@@ -1,25 +1,42 @@
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
-import type pg from "pg";
+import pg from "pg";
 
 /**
- * Runs the Drizzle migrator against a real PostgreSQL test database under a database-wide advisory lock.
- *
- * Drizzle's node-postgres migrator takes no lock: it creates the `drizzle` schema and migrations table, reads the last
- * applied migration, then applies the newer ones. Real-PG test files that start together against one empty database
- * (vitest runs files in separate forked processes) would each see nothing applied and race on CREATE SCHEMA / CREATE
- * TABLE. The advisory lock serializes them across processes; a file that waits finds the schema already migrated.
+ * The test login needs CONNECT on postgres. A lock there serializes migrations
+ * into the same empty database and role changes across separate fixture databases.
  */
-export async function migrateRealPgTestDatabase(pool: pg.Pool, migrationsFolder: string): Promise<void> {
-  const lockClient = await pool.connect();
-  try {
-    await lockClient.query("SELECT pg_advisory_lock(hashtext('raft.test.real_pg_migrate'))");
-    try {
-      await migrate(drizzle(pool), { migrationsFolder });
-    } finally {
-      await lockClient.query("SELECT pg_advisory_unlock(hashtext('raft.test.real_pg_migrate'))");
-    }
-  } finally {
-    lockClient.release();
+export async function withRealPgMigrationLock(options: pg.ClientConfig, run: () => Promise<void>): Promise<void> {
+  const url = options.connectionString ? new URL(options.connectionString) : undefined;
+  if (url) {
+    url.pathname = "/postgres";
+    url.searchParams.delete("dbname");
+    url.searchParams.delete("database");
   }
+  const admin = new pg.Client({
+    ...options,
+    password: options.password,
+    database: "postgres",
+    connectionString: url?.toString(),
+  });
+  let connectionError: Error | undefined;
+  admin.on("error", (error: Error) => { connectionError = error; });
+  await admin.connect();
+  try {
+    await admin.query("SELECT pg_advisory_lock(hashtext('raft.test.real_pg_migrate'))");
+    await run();
+    if (connectionError) throw connectionError;
+  } finally {
+    // Closing the dedicated session releases the lock, including on migration failure.
+    await admin.end();
+  }
+}
+
+export async function migrateRealPgTestDatabase(
+  target: pg.Pool | { client: pg.Client; connectionString: string },
+  migrationsFolder: string,
+): Promise<void> {
+  const options = "client" in target ? { connectionString: target.connectionString } : target.options;
+  const executor = "client" in target ? target.client : target;
+  await withRealPgMigrationLock(options, () => migrate(drizzle(executor), { migrationsFolder }));
 }

@@ -26,6 +26,7 @@ import { useRuntimeAuthView } from "./useRuntimeAuthView";
 import { useRuntimeUsageCard } from "./useRuntimeUsageCard";
 import type { RuntimeUsageCardProps } from "./useRuntimeUsageCard";
 import { usageAccountNeedsAttention } from "./runtimeUsageCredits";
+import { RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
 
 export { useRuntimeAuthView };
 
@@ -466,6 +467,7 @@ export default function RuntimeAccountUsageChip({
         data-signed-out={signedOut ? "" : undefined}
         data-readiness-code={held ? readiness.primary?.code ?? "hidden" : undefined}
       >
+        <RuntimeBrandIcon runtimeId={runtimeId} className="size-3.5" />
         {children}
         {readinessSuffix || signedOutSuffix}
         {!warn && result !== null && result.snapshot !== null && (
@@ -482,7 +484,13 @@ export default function RuntimeAccountUsageChip({
   }, [appearance, children, className, formatMessage, held, provider, readiness, readinessSuffix, runtimeId, variant]);
   // A runtime with neither usage nor a sign-in offered here has no card.
   if (!provider && !offered) {
-    return <Badge appearance={appearance} variant={held ? "warning" : variant} className={runtimeBadgeClassName(className)} data-readiness-code={held ? readiness.primary?.code ?? "hidden" : undefined}>{children}{readinessSuffix}</Badge>;
+    return (
+      <Badge appearance={appearance} variant={held ? "warning" : variant} className={runtimeBadgeClassName(className)} data-readiness-code={held ? readiness.primary?.code ?? "hidden" : undefined}>
+        <RuntimeBrandIcon runtimeId={runtimeId} className="size-3.5" />
+        {children}
+        {readinessSuffix}
+      </Badge>
+    );
   }
   return (
     <RuntimeUsageHoverCard
@@ -524,6 +532,7 @@ export function RuntimeAccountUsageGateChip({
   if (!enabled || !serverId) {
     return (
       <Badge appearance={appearance} variant={variant} className={runtimeBadgeClassName(className)}>
+        <RuntimeBrandIcon runtimeId={runtimeId} className="size-3.5" />
         {children}
       </Badge>
     );

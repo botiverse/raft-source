@@ -128,13 +128,15 @@ test("Mark as Unread on a thread of only the owner's replies marks it unread wit
     markedUnread: true,
   });
 
-  // Marking again changes nothing and emits nothing.
-  const eventCount = events.length;
+  // Marking again changes nothing and emits no read-state change. Count only
+  // this scope's read_state:updated: earlier read-all calls can still deliver
+  // notification:badge / notification:retract after this point.
+  const eventCount = readStateEvents(events, thread.id).length;
   const again = await post(client, `/api/channels/${thread.id}/unread`);
   assert.equal(again.markedUnread, true);
   assert.equal(again.outcome, "marked", "already marked: still marked");
   assert.equal(again.readStateVersion, marked.readStateVersion);
-  assert.equal(events.length, eventCount, "an unchanged mark does not emit");
+  assert.equal(readStateEvents(events, thread.id).length, eventCount, "an unchanged mark does not emit");
 
   // Opening the thread reads it at the position it already had: the mark clears.
   const opened = await post(client, `/api/channels/${thread.id}/read`, { seq: lastReply.seq });

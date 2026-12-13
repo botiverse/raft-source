@@ -26,6 +26,13 @@ export interface RuntimeInfo {
   /** Deprecated runtimes are hidden from selectors + detection display, but kept for backward compat with existing agents on that runtime. */
   deprecated?: boolean;
   /**
+   * Admitted only behind a default-off server feature flag (`agent_runtime_oar_<id>`).
+   * Excluded from the bundled fallback list (`getMachineRuntimeDisplayOptions`) while
+   * the server runtime catalog loads so flag-gated runtimes never flash on the Computer
+   * page before server admission resolves.
+   */
+  flagGated?: boolean;
+  /**
    * Experimental runtimes can be used but are labelled "Experimental" wherever a
    * runtime is named, until they have enough users and few problems (as traces
    * and feedback show). The server decides: its catalog
@@ -80,10 +87,23 @@ export const RUNTIMES: RuntimeInfo[] = [
   // DeepSeek Harness (OAR's `dsh`, 0.2.1-rc.5 or later): DeepSeek credentials
   // are configured in dsh itself, not signed in from Raft.
   { id: "dsh", displayName: "DeepSeek Harness", abbreviation: "DS", binary: "dsh", supported: true, experimental: true },
+  // Bottega (OAR's `bottega`, 0.3.0 or later; #oar-raft:#79): unlike the three
+  // above it is admitted only behind the server flag `agent_runtime_oar_bottega`
+  // (default off, server featureFlagService.ts). Its provider keys are
+  // bottega's own (its home's .env/settings, provider env vars, a Codex login).
+  { id: "bottega", displayName: "Bottega", abbreviation: "BG", binary: "bottega", supported: true, experimental: true, flagGated: true },
+  // Meta Muse Code (OAR's `muse`, native MSP `muse serve`; #oar-raft:#102):
+  // admitted only behind server flag `agent_runtime_oar_muse` (default off)
+  // until real Meta account E2E verifies turns, device-code login, and usage.
+  { id: "muse", displayName: "Muse Code", abbreviation: "MS", binary: "muse", supported: true, experimental: true, flagGated: true },
+  // Devin CLI (OAR's `devin`, `devin acp`; #oar-raft:#105): admitted only behind
+  // server flag `agent_runtime_oar_devin` (default off). Signs in natively on
+  // the Computer (`devin auth login` or `WINDSURF_API_KEY`).
+  { id: "devin", displayName: "Devin CLI", abbreviation: "DV", binary: "devin", supported: true, experimental: true, flagGated: true },
 ];
 
 /** Runtimes that run only on the Computer's OAR host: there is no legacy driver to fall back to. */
-export const OAR_ONLY_RUNTIME_IDS: readonly string[] = ["qwen", "qoder", "dsh"];
+export const OAR_ONLY_RUNTIME_IDS: readonly string[] = ["qwen", "qoder", "dsh", "bottega", "muse", "devin"];
 
 /**
  * True when `runtime` declares a strict closed model catalog (`RuntimeInfo.closedModelCatalog`).
@@ -109,14 +129,14 @@ export function isModelOfferedInClosedCatalog(model: string, offeredIds: readonl
  * (`noteTurnTokenUsage`'s fold branches, mapped to runtimes in
  * `TURN_TOKEN_USAGE_SOURCE_RUNTIMES`). A daemon test keeps the two equal.
  */
-export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY: readonly string[] = ["claude", "codex", "pi", "pi-sdk", "builtin", "kimi-sdk"];
+export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY: readonly string[] = ["claude", "codex", "pi-sdk", "builtin", "kimi-sdk"];
 
 /**
  * Runtimes whose turn tokens come from the OAR host's `usage` events
  * (`trace.noteUsage` in packages/daemon/src/agentHost/oarAgentHost.ts) because
- * they run only on the OAR host (OAR_ONLY_RUNTIME_IDS) and emit `usage`.
+ * they run only on the OAR host and emit `usage`.
  */
-export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_OAR_USAGE: readonly string[] = ["qwen", "qoder", "dsh"];
+export const RUNTIMES_REPORTING_TURN_TOKENS_FROM_OAR_USAGE: readonly string[] = ["pi", "qwen", "qoder", "dsh", "bottega", "muse"];
 
 /**
  * Runtimes whose finished turns carry token counts, counted by the host the
@@ -235,11 +255,14 @@ export const RUNTIME_DEFAULT_CAPABILITY_HOST: Readonly<Record<string, RuntimeCap
   cursor: "legacy",
   gemini: "legacy",
   opencode: "legacy",
-  pi: "legacy",
+  pi: "oar",
   "pi-sdk": "legacy",
   qwen: "oar",
   qoder: "oar",
   dsh: "oar",
+  bottega: "oar",
+  muse: "oar",
+  devin: "oar",
 };
 
 /**
@@ -593,6 +616,62 @@ export const RUNTIME_RAFT_CAPABILITIES_BY_HOST: Readonly<Record<string, Partial<
         modelListSync: "live",
       },
     },
+  },  // OAR bottegaRuntime: `steer`, no task events (no subagents), no
+  // compaction events (bottega repaints its own screen; manualCompaction
+  // unsupported), no account usage (each step's tokens come as `usage`).
+  bottega: {
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        // OAR projects a failed bottega turn as `unknown` with prose (only its
+        // step cap is typed), so quota and auth read only from the text.
+        quotaDetection: "text_fallback",
+        quotaResetTime: "none",
+        authExpiryDetection: "text_fallback",
+        modelListSync: "live",
+      },
+    },
+  },
+  // OAR museRuntime (`muse serve` native MSP; #oar-raft:#102): steer, nested
+  // subagent tasks + stopTask, live models & effort levels; manualCompaction
+  // and account usage windows remain undeclared until verified on a real Meta account.
+  muse: {
+    oar: {
+      midTurnSteering: true,
+      subagents: true,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: true,
+        accountUsageReadable: false,
+        quotaDetection: "structured",
+        quotaResetTime: "provider_dependent",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
+  },
+  // OAR devinRuntime (`devin acp`; #oar-raft:#105): native mid-turn steering
+  // when `cognition.ai/midTurnPrompts` is advertised, live models & optional
+  // thought_level effort, structured ACP auth failures; no subagent task events,
+  // no manual/reported compaction, no per-turn token totals or account usage yet.
+  devin: {
+    oar: {
+      midTurnSteering: true,
+      subagents: false,
+      compactionReported: false,
+      internal: {
+        turnTokensReported: false,
+        accountUsageReadable: false,
+        quotaDetection: "none",
+        quotaResetTime: "none",
+        authExpiryDetection: "structured",
+        modelListSync: "live",
+      },
+    },
   },
 };
 
@@ -796,7 +875,7 @@ export function getSetupRuntimeOptions(): RuntimeInfo[] {
 }
 
 export function getMachineRuntimeDisplayOptions(): RuntimeInfo[] {
-  return RUNTIMES.filter((runtime) => runtime.supported && !runtime.deprecated);
+  return RUNTIMES.filter((runtime) => runtime.supported && !runtime.deprecated && !runtime.flagGated);
 }
 
 /**

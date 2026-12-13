@@ -17,6 +17,8 @@ import {
 } from "../../utils/profilePanelUrl";
 import { recordProfileOpenE2eUrl } from "../../utils/profileOpenE2eTimeline";
 import { getThreadParentMessageIdFromParam } from "../../features/channel/chatPanelHelpers";
+import { taskObjectRef, taskObjectRefOf } from "../task/openTaskObject";
+import { openObject } from "../../workspace/openObject";
 
 // Stryker disable all: this file is an extracted copy of the right-panel URL
 // sync behavior. The focused rightPanelUrlSyncContract DOM tests cover the
@@ -507,10 +509,11 @@ function applySearchToRightPanelStores(search: string): void {
     useThreadStore.getState().closeThread();
   }
 
-  // `task=<chId>:<msgId>` is the task modal's own deep link (task #699): the
-  // modal owns an identity slot independent of the side thread, so its anchor
-  // travels independently of `thread=`. The legacy `task=1` form is handled in
-  // the thread branch above (it resolves against the thread param's anchor).
+  // `task=<chId>:<msgId>` is the task modal's own deep link (task #699), its
+  // anchor independent of `thread=`; the legacy `task=1` form is handled in the
+  // thread branch above. Both name a message, not a task: the named exception to
+  // openObject (#proj-workspace:#474). They open the message-keyed sheet, which
+  // MainLayout moves onto the task, until Phase 2 (#proj-workspace:#473).
   if (taskParam && taskParam !== "1") {
     const idx = taskParam.indexOf(":");
     const channelId = idx > 0 ? taskParam.slice(0, idx) : "";
@@ -521,7 +524,7 @@ function applySearchToRightPanelStores(search: string): void {
     if (taskConversation) {
       const current = useThreadStore.getState().taskModal;
       if (current?.taskId !== taskConversation.taskId || (focusedMessageId && focusedMessageId !== current.focusedMessageId)) {
-        useThreadStore.getState().openTaskConversation({ taskId: taskConversation.taskId, parentChannelId: taskConversation.channelId, focusedMessageId });
+        openObject(taskObjectRef({ taskId: taskConversation.taskId, channelId: taskConversation.channelId, focusedMessageId }), { from: "url" });
       }
     } else if (channelId && messageId
         && !isSubConversationChannel(channelId)
@@ -552,14 +555,14 @@ function applySearchToRightPanelStores(search: string): void {
       const known = (taskStore.tasksByChannelId[channelId] ?? []).find((task) => task.id === taskId);
       if (known?.isLegacy) {
         pendingLegacyTaskParam = null;
-        useLegacyTaskPanelStore.getState().openLegacyTask(known);
+        openObject(taskObjectRefOf(known), { from: "url" });
       } else {
         pendingLegacyTaskParam = legacyTaskParam;
         void taskStore.loadTasks(channelId).then(() => {
           const hydrated = useTaskStore.getState().tasksByChannelId[channelId]?.find((task) => task.id === taskId);
           if (hydrated?.isLegacy && new URLSearchParams(window.location.search).get("legacyTask") === legacyTaskParam) {
             pendingLegacyTaskParam = null;
-            useLegacyTaskPanelStore.getState().openLegacyTask(hydrated);
+            openObject(taskObjectRefOf(hydrated), { from: "url" });
           } else if (new URLSearchParams(window.location.search).get("legacyTask") !== legacyTaskParam) {
             pendingLegacyTaskParam = null;
           }

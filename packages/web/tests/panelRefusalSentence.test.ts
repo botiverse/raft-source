@@ -7,7 +7,7 @@ import { draftReason } from "../src/apps/artifacts/artifactReviewDrafts";
 import { limitResetRequestErrorMessageId } from "../src/features/computer/limitResetOutcome";
 import { providerRequestFailure } from "../src/features/computer/providerConnectFailure";
 import { en } from "../src/i18n/messages/en";
-import { startRefusalText } from "../src/utils/machineOfflineError";
+import { startRefusalText, stopRefusalText } from "../src/utils/machineOfflineError";
 
 // Refusal P3 slice B4b (#wg-ax:#13): artifacts, agent and runtime panels show
 // the server's sentence; they act on listed codes, the status and the data,
@@ -40,6 +40,20 @@ test("a refused Start says the server's sentence, else the generic line", () => 
   assert.equal(startRefusalText(refusal(409, { error: offlineRuntime, code: "runtime_retired" }), intl.formatMessage), offlineRuntime);
   assert.equal(startRefusalText(refusal(409, { error: "runtime_retired" }), intl.formatMessage), en["agent.detail.startAgentFailed"]);
   assert.equal(startRefusalText(refusal(500, { error: "Failed to start agent" }), intl.formatMessage), en["agent.detail.startAgentFailed"]);
+});
+
+// #710 group C review: a refused Stop goes through the same filter as Start; a
+// raw server error (several lines, too long, a code) is never shown as is.
+test("a refused Stop says the server's sentence, else the generic line, never the raw error", () => {
+  const sentence = "This agent is busy finishing a migration. Try again in a minute.";
+  assert.equal(stopRefusalText(refusal(409, { error: sentence }), intl.formatMessage), sentence);
+  const multiLine = "Error: stop failed\n    at AgentRuntime.stop (runtime.ts:42)\n    at process";
+  const tooLong = `The daemon refused the stop because ${"the lease was held elsewhere ".repeat(30)}`;
+  for (const raw of [multiLine, tooLong, "agent_stop_failed"]) {
+    assert.equal(stopRefusalText(refusal(409, { error: raw }), intl.formatMessage), en["agent.detail.stopAgentFailed"], raw.slice(0, 40));
+  }
+  assert.equal(stopRefusalText(refusal(500, { error: "Failed to stop agent: ECONNRESET" }), intl.formatMessage), en["agent.detail.stopAgentFailed"]);
+  assert.equal(stopRefusalText(new Error("network"), intl.formatMessage), en["agent.detail.stopAgentFailed"]);
 });
 
 test("a runtime provider request refused: listed codes and the status decide retry, the sentence is carried", () => {

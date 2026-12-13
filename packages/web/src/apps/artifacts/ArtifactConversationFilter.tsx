@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
-import { Globe, Hash, Lock, Users } from "lucide-react";
+import { Globe, Hash, Users } from "lucide-react";
 import {
   ComboboxGroup,
   ComboboxGroupLabel,
@@ -8,7 +8,7 @@ import {
   ComboboxItemIndicator,
   ComboboxSeparator,
 } from "@botiverse/raft-ui";
-import { DirectMessageIcon } from "@botiverse/ricons";
+import { DirectMessageIcon, PrivateIcon } from "@botiverse/ricons";
 import type { ArtifactDashboardConversation } from "@botiverse/raft-shared";
 
 import { ArtifactActorAvatar } from "./ArtifactActorParts";
@@ -66,7 +66,7 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
   // (The server's `q` still searches the stored name, so its answer to an agent's name leaves the Lounge out.)
   const loungeTitleOf = useHostLoungeTitles();
   const matchesNow = useCallback((conversation: ArtifactDashboardConversation, words: string) => {
-    const loungeTitle = conversation.type === "dm" ? null : loungeTitleOf(conversation.id);
+    const loungeTitle = conversation.type === "dm" ? null : loungeTitleOf(conversation.id, conversation.name, conversation.loungeAgent);
     return loungeTitle ? loungeTitle.toLocaleLowerCase().includes(words.replace(/^#/, "")) : conversationMatches(conversation, words);
   }, [loungeTitleOf]);
   const { rows, phase, answer, retry } = useFilterChoices(open, query, CONVERSATIONS, matchesNow);
@@ -83,7 +83,7 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
     if (home) return homeLabel(home);
     const conversation = rows.find((row) => row.id === choice) ?? (value?.kind === "conversation" ? value.conversation : null);
     if (!conversation) return "";
-    return (conversation.type === "dm" ? null : loungeTitleOf(conversation.id)) ?? conversationLabel(conversation);
+    return (conversation.type === "dm" ? null : loungeTitleOf(conversation.id, conversation.name, conversation.loungeAgent)) ?? conversationLabel(conversation);
   }, [homeLabel, loungeTitleOf, rows, value]);
 
   // Only what the list offered goes on. The whole conversation is kept: the button names it when the list has moved on.
@@ -114,7 +114,7 @@ export function ArtifactConversationFilter({ value, onChange, testId }: { value:
       testId={testId}
       icon={value === null ? <DirectMessageIcon aria-hidden width={14} height={14} />
         : value.kind === "home" ? <HomeMark home={value.home} />
-          : <ConversationMark conversation={value.conversation} lounge={value.conversation.type !== "dm" && loungeTitleOf(value.conversation.id) !== null} />}
+          : <ConversationMark conversation={value.conversation} lounge={value.conversation.type !== "dm" && loungeTitleOf(value.conversation.id, value.conversation.name, value.conversation.loungeAgent) !== null} />}
       name={formatMessage({ id: "artifacts.dashboard.conversation.label" })}
       value={chosen}
       valueLabel={valueLabel}
@@ -166,7 +166,7 @@ function HomeMark({ home }: { home: ArtifactPlaceHome }) {
 /** A lock, a #, or a DM's peer: on its row and on the button. Decoration: the name says which. */
 function ConversationMark({ conversation, lounge = false }: { conversation: ArtifactDashboardConversation; lounge?: boolean }) {
   if (lounge) return <HostLoungeIcon aria-hidden size={14} />;
-  if (conversation.type === "private") return <Lock aria-hidden size={14} />;
+  if (conversation.type === "private") return <PrivateIcon aria-hidden width={14} height={14} />;
   if (conversation.type !== "dm") return <Hash aria-hidden size={14} />;
   return conversation.peer ? <ArtifactActorAvatar actor={conversation.peer} context="picker-trigger" /> : <DirectMessageIcon aria-hidden width={14} height={14} />;
 }
@@ -174,7 +174,7 @@ function ConversationMark({ conversation, lounge = false }: { conversation: Arti
 /** A DM with an agent is told by the agent's face (#250: no "agent" beside the name). */
 function ConversationRow({ conversation, testId }: { conversation: ArtifactDashboardConversation; testId: string }) {
   // A Lounge by its agent's name, never its reserved slug.
-  const loungeTitle = useHostLoungeTitle(conversation.type === "dm" ? null : conversation.id);
+  const loungeTitle = useHostLoungeTitle(conversation.type === "dm" ? null : conversation.id, conversation.name, conversation.loungeAgent);
   return (
     <ComboboxItem value={conversation.id} className={CHOSEN_BOLD} data-testid={`${testId}-item`} data-conversation={conversation.id}>
       <span className="flex min-w-0 items-center gap-1.5">

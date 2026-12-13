@@ -4,6 +4,7 @@
  * apart from the repeated-wake stop notice.
  */
 import assert from "node:assert/strict";
+import { agentPageOf } from "../test/agentPageToken";
 import { agentConfigWaitingNoticeText, agentWakeLoopParkedNoticeText } from "./agentActionRequiredNoticeService";
 import { WAKE_LOOP_PARKED_AGENT_NOTICE_WINDOW_MS, claimAgentWaitNotice, claimRepeatedWakeNotice, claimWakeLoopParkedAgentNotice, releaseAgentWaitNotice, releaseWakeLoopParkedAgentNotice, resetRepeatedWakeStoreForTests } from "./agentRepeatedWakeStore";
 
@@ -12,17 +13,17 @@ afterEach(() => {
 });
 
 test("the parked-message notice names the message, says it stays unread, ends by itself, and gives no count", () => {
-  const text = agentWakeLoopParkedNoticeText({ agentName: "cursor-bot", messageRef: "#general msg=abcd1234", agentUrl: "https://app.example/s/x/agent/1" });
+  const text = agentWakeLoopParkedNoticeText({ agentName: "cursor-bot", messageRef: "#general msg=abcd1234", agentPage: agentPageOf("https://app.example/s/x/agent/1") }).content;
   assert.match(text, /^Raft paused waking @cursor-bot for one message: it was woken by it again and again and did nothing with it, and a retry later changed nothing\./);
   assert.match(text, /That message \(#general msg=abcd1234\) stays unread\. Raft offers it again by itself later, waiting longer each time \(at most a day\)/);
   assert.match(text, /New messages still wake it as usual\./);
   assert.match(text, /Agent page: https:\/\/app\.example\/s\/x\/agent\/1$/);
   assert.doesNotMatch(text, /\d+ times/);
-  assert.match(agentWakeLoopParkedNoticeText({ agentName: "a", messageRef: null, agentUrl: null }), /\nThat message stays unread\. /);
+  assert.match(agentWakeLoopParkedNoticeText({ agentName: "a", messageRef: null, agentPage: null }).content, /\nThat message stays unread\. /);
 });
 
 test("the config-waiting notice says how long the change has waited for the running turn and how to apply it now", () => {
-  const text = agentConfigWaitingNoticeText({ agentName: "claude-bot", heldMs: 2 * 60 * 60_000 + 5 * 60_000, agentUrl: null });
+  const text = agentConfigWaitingNoticeText({ agentName: "claude-bot", heldMs: 2 * 60 * 60_000 + 5 * 60_000, agentPage: null }).content;
   assert.equal(text, [
     "@claude-bot's changed settings are not in use yet: they have waited 2 hours for its current turn to end, and Raft applies them when it does.",
     "To apply them now, stop and start the agent from its page (the running turn is ended).",

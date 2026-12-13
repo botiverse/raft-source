@@ -12,13 +12,15 @@ import { formatAgentReplyAffordanceSuffix } from "./agentInbox";
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "./agentOps/hint";
 import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, type RaftTargetString } from "./raftRefs";
 import { formatAgentTaskRef } from "./agentText/taskRef";
-import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
+import { agentSystemAppEventPartsPrint, agentSystemPartsPrint, type AgentSystemPartsPrint } from "./agentText/systemParts";
+import { RAFT_MESSAGE_FRAMES_WRITING, raftLineTextIsUnsafe } from "./agentText/attachedFrames";
 import {
   formatRaftAttachedFrames,
   formatRaftMessageHeader,
   formatRaftUnderFrames,
   raftDelegatedBySlot,
   raftMessageCanBeFramed,
+  raftHoldsLineBreak,
   raftMessageHeaderLeadSlots,
   raftOneLineValue,
   raftPostedBySlot,
@@ -31,6 +33,7 @@ import { taskRefConversationTarget } from "./raftRefs";
 import { validateServerSlugReferenceReason } from "./serverSlugValidation";
 import { renderThirdPartyEventPayload } from "./thirdPartyInertRenderer";
 import { formatUtcTimestamp } from "./utcTimestamp";
+import { externalProviderCapabilities } from "./externalProviderCapabilities";
 import type { AgentMessageCardMarker } from "./messageCard";
 import type { AgentApiMessageReaction } from "./agentApiMessageContract";
 import type { AgentInboxItemPushedRow } from "./agentInboxItemRow";
@@ -62,6 +65,24 @@ export interface AgentMessageTaskCurrentProjectionLike {
  * four characters after each line separator to recover the original body.
  */
 export const AGENT_BODY_CONTINUATION_PREFIX = "  │ ";
+/**
+ * The lead of a later line of Raft's own text under a `type=system` message
+ * in the frames writing: two spaces, U+21B3, one space (6 bytes in UTF-8, as
+ * AGENT_BODY_CONTINUATION_PREFIX is, so a message measures the same either
+ * way). Printed only by formatAgentSystemBody, from lines the Server flagged
+ * and the reader checked (agentText/systemParts.ts); read only directly under
+ * a framed `type=system` header, or the framed header of a Raft system app's
+ * event (`type=third_party_app`, formatAgentSystemAppEventLine), before its
+ * first frame (agentText/attachedFrames.ts raftMessageHeaderTakesRaftLines).
+ * Anywhere else it means nothing.
+ */
+export const AGENT_RAFT_LINE_PREFIX = "  ↳ ";
+/** The text of a later line of Raft's own (`  ↳ …`), or null when the line is not one: it does not start with the lead, or it holds what no such line does. The caller knows where the line stands. */
+export function agentRaftLineText(line: string): string | null {
+  if (!line.startsWith(AGENT_RAFT_LINE_PREFIX)) return null;
+  const text = line.slice(AGENT_RAFT_LINE_PREFIX.length);
+  return text.length > 0 && !raftLineTextIsUnsafe(text) ? text : null;
+}
 // Every separator a universal-newline reader (Python `str.splitlines()`, etc.)
 // breaks on, not just `\n`: a body could otherwise start an unprefixed line
 // with a lone `\r`, NEL or U+2028. `\r\n` is matched first as one separator.
@@ -72,6 +93,33 @@ const AGENT_BODY_LINE_SEPARATOR_GLOBAL = new RegExp(AGENT_BODY_LINE_SEPARATOR.so
 export function indentAgentBodyContinuationLines(text: string): string {
   // The separator itself is kept, so removing the prefix restores the exact body.
   return text.replace(AGENT_BODY_LINE_SEPARATOR_GLOBAL, (separator) => `${separator}${AGENT_BODY_CONTINUATION_PREFIX}`);
+}
+
+/**
+ * An app event's content as `raft message check` and an `inbox read` page
+ * print it: every line after the first behind `  │ `, as live delivery prints
+ * it. A system app's later line that already stands behind the prefix is left
+ * as it is: the Server's `inbox read` entry of a system app's several-line
+ * summary arrives so (inboxReadAppEntry, written for readers that printed
+ * those lines as they came), and is not quoted twice.
+ */
+function indentAgentEventContinuationLines(text: string, systemApp: boolean): string {
+  // Only a Raft system app's entry arrives so (`system_app`, which only the Server sets, from the event's row):
+  // an external App's line always takes the prefix, whatever it begins with, as in live delivery.
+  if (!systemApp) return indentAgentBodyContinuationLines(text);
+  return text.replace(AGENT_BODY_LINE_SEPARATOR_GLOBAL, (separator: string, offset: number) => (
+    text.startsWith(AGENT_BODY_CONTINUATION_PREFIX, offset + separator.length) ? separator : `${separator}${AGENT_BODY_CONTINUATION_PREFIX}`
+  ));
+}
+
+/**
+ * A system message's body as its parts print it (agentSystemPartsPrint):
+ * Raft's first line, then each later line of Raft's own behind `  ↳ `. A
+ * message with no such line prints its sentence as any body, later lines
+ * behind `  │ `.
+ */
+export function formatAgentSystemBody(system: AgentSystemPartsPrint): string {
+  return `${indentAgentBodyContinuationLines(system.sentence)}${system.lines.map((line) => `\n${AGENT_RAFT_LINE_PREFIX}${line}`).join("")}`;
 }
 
 /**
@@ -138,8 +186,9 @@ export function formatAgentSourceTasksSuffix(
 ): string {
   if (!tasks?.length) return "";
   const entries = tasks.map((task) => {
+    // An assignee the Server marks as not a live account is named like one it could not name: the name is no one's handle now.
     const assignee = task.assignee_id
-      ? task.assignee_name ? ` @${raftOneLineValue(task.assignee_name)}` : " <unresolved>"
+      ? task.assignee_name && task.assignee_no_current_handle !== true ? ` @${raftOneLineValue(task.assignee_name)}` : " unknown"
       : "";
     // Each value is one that may not hold a line break (raftOneLineValue): the ref (a board's name and the number), the status, the assignee.
     const label = raftOneLineValue((conversationTarget ? formatAgentTaskRef(conversationTarget, task.number) : null) ?? `#${task.number}`);
@@ -181,6 +230,8 @@ export function formatCatchupSkippedEarlierLine(
 
 /** The wire-shaped message fields the canonical text reads. Extra keys are ignored. */
 export interface AgentMessageLike {
+  /** A system message's text cut into Raft's segments and its quoted values (agentText/systemParts.ts AgentSystemPart[]); `content` is still the whole string. Checked when printed. */
+  system_parts?: unknown;
   /** #wg-ax:#60: earlier unread rows skipped by newest-first cold-start catch-up, printed directly above this message. */
   catchup_skipped_earlier?: AgentMessageCatchupSkippedEarlier;
   /** Worker v1, set by the daemon only: a Worker's note, printed under this message (formatWorkerNoteLine). */
@@ -228,8 +279,14 @@ export interface AgentMessageLike {
   external_sender?: unknown;
   /** IANA zone of a human web sender; transport only, not rendered yet. */
   sender_timezone?: string | null;
-  /** RFC 077: the personal assistant that sent this as its owner (the sender). */
-  delegated_by?: { name: string } | null;
+  /**
+   * `true`: the Server says `sender_name` is not a live account's own name (a deleted agent's, whose handle may be
+   * another agent's now; a deleted or retired person's; a nameless person's stand-in): never written as a handle. The
+   * sender is then printed as the fixed word of formatAgentFormerSender, with no description, zone or origin.
+   */
+  sender_no_current_handle?: boolean;
+  /** RFC 077: the personal assistant that sent this as its owner (the sender). `no_current_handle: true`: that assistant is not a live account; it reads `delegated_by=<unresolved>`, its name printed nowhere. */
+  delegated_by?: { name: string; no_current_handle?: boolean } | null;
   /**
    * Raft voice calls: posted in the sender agent's name by something else
    * (`voice_call`: the voice model, steered by the caller). Rendered
@@ -238,6 +295,10 @@ export interface AgentMessageLike {
   posted_by?: string | null;
   /** RFC 082: a card message's revision, when it last changed, and the card's text (markdown); the body is its fallback text. */
   message_card?: AgentMessageCardMarker | null;
+  /** When the author last edited the message (ISO); rendered `edited=<UTC>`. Absent or null when it was not edited. */
+  edited_at?: string | null;
+  /** When the message was deleted (ISO); rendered `deleted=<UTC>`, and `content` is the Server's placeholder sentence. Absent or null otherwise. */
+  deleted_at?: string | null;
   /** An action card's state as `raft action view` says it (AgentMessageActionCardStatus); one line under the message. */
   action_card?: AgentMessageActionCardStatus | null;
   content?: string;
@@ -355,12 +416,12 @@ export function formatAgentMessageTarget(m: AgentMessageLike): RaftTargetString 
  * author). `display_name` is that service's free text, so it is never a Raft
  * handle and is never written after `@`.
  *
- * `source` is a closed set: `slack`, or `external` for any other service. A
+ * `source` is a closed set: `slack`, `feishu`, or `external` for any other service. A
  * reader that meets a source it does not know prints `sender_name` as it would
  * for any sender; the Server keeps that value outside the handle charset too
  * (formatAgentExternalSenderName).
  */
-export const AGENT_EXTERNAL_SENDER_SOURCES = ["slack", "external"] as const;
+export const AGENT_EXTERNAL_SENDER_SOURCES = ["slack", "feishu", "external"] as const;
 export type AgentExternalSenderSource = (typeof AGENT_EXTERNAL_SENDER_SOURCES)[number];
 export interface AgentExternalSender {
   source: AgentExternalSenderSource;
@@ -406,9 +467,9 @@ export function normalizeAgentExternalSenderDisplayName(displayName: string): st
   return capped || AGENT_EXTERNAL_SENDER_UNNAMED;
 }
 
-/** The service an external author's provider is read as: `slack`, or `external` for every other one. */
+/** The service an external author's provider is read as: `slack`, `feishu`, or `external` for every other one. */
 export function agentExternalSenderSourceOf(provider: string | null | undefined): AgentExternalSenderSource {
-  return provider === "slack" ? "slack" : "external";
+  return externalProviderCapabilities(provider).agentSenderSource;
 }
 
 /** The structured author the Server puts on a message whose author is not a Raft account. */
@@ -448,9 +509,43 @@ export function formatAgentExternalSenderText(sender: AgentExternalSender): stri
  * An external author's name comes from the structured field only; `name` is
  * not read for one.
  */
-export function formatAgentSenderRef(name: string, externalSender?: AgentExternalSender | null): string {
-  return externalSender ? formatAgentExternalSenderText(externalSender) : `@${name}`;
+export function formatAgentSenderRef(name: string, externalSender?: AgentExternalSender | null, former?: AgentFormerSender | null): string {
+  return externalSender ? formatAgentExternalSenderText(externalSender) : former ? former : `@${name}`;
 }
+
+/**
+ * What stands where a sender's handle would when the Server marks the sender
+ * as not a live account (`sender_no_current_handle`): a fixed word, never the
+ * stored name. That name is free text now: a deleted agent's handle may be
+ * another agent's, a deleted person's is a tombstone, a nameless person's is
+ * a stand-in. The word has no at-sign, so no reader takes it for a handle.
+ */
+export type AgentFormerSender = "former agent" | "former member";
+
+/**
+ * The fixed word for a marked sender, by the message's sender type (`agent`:
+ * `former agent`; anything else: `former member`), or null for a sender that
+ * is not marked. Only `true` is a mark: the wire is untyped JSON. A sender
+ * that is not an account (Raft itself: `system`; an App: `third_party_app`,
+ * `app`) was never a member or an agent: no word for it, whatever the mark
+ * says, so it is printed as it always was.
+ */
+export function formatAgentFormerSender(noCurrentHandle: unknown, senderType: unknown): AgentFormerSender | null {
+  if (noCurrentHandle !== true) return null;
+  if (senderType === "system" || senderType === "third_party_app" || senderType === "app") return null;
+  return senderType === "agent" ? "former agent" : "former member";
+}
+
+/**
+ * The fixed word for the sender of a message as the wire carries it, in either key style (`sender_no_current_handle`
+ * and `sender_type`, or `senderNoCurrentHandle` and `senderType`), or null for a sender that is not marked.
+ */
+export function agentFormerSenderOf(message: { sender_no_current_handle?: unknown; senderNoCurrentHandle?: unknown; sender_type?: unknown; senderType?: unknown }): AgentFormerSender | null {
+  return formatAgentFormerSender(message.sender_no_current_handle === true || message.senderNoCurrentHandle === true, message.sender_type ?? message.senderType);
+}
+
+/** An IANA time zone name's shape: letter-led segments of letters, digits, `_`, `+`, `-`, separated by `/`. */
+const SENDER_TIME_ZONE_RE = /^(?=.{1,64}$)[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){0,3}$/;
 
 /**
  * `@name`, then the sender's time zone when the message carries one (a human
@@ -465,18 +560,26 @@ export function formatAgentSenderRef(name: string, externalSender?: AgentExterna
  * An external author (`externalSender`, the wire `external_sender`, narrowed
  * here like `origin`) reads `slack:"Cindy Z"` in place of `@name`
  * (formatAgentSenderRef).
+ *
+ * A sender the Server marks as not a live account (`former`,
+ * formatAgentFormerSender) reads as that fixed word alone: no name, no zone,
+ * no description and no origin, since each of those describes an account
+ * that is not there to be addressed.
  */
-export function formatSenderHandleText(name: string, description?: string | null, timezone?: string | null, origin?: unknown, externalSender?: unknown): string {
-  const zone = timezone ? ` (${timezone})` : "";
+export function formatSenderHandleText(name: string, description?: string | null, timezone?: string | null, origin?: unknown, externalSender?: unknown, former?: AgentFormerSender | null): string {
+  const external = parseAgentExternalSender(externalSender);
+  if (former && !external) return former;
+  // A zone is printed only in the shape of an IANA name (`Asia/Shanghai`, `UTC`): the wire is untyped, and this stands on the header.
+  const zone = typeof timezone === "string" && SENDER_TIME_ZONE_RE.test(timezone) ? ` (${timezone})` : "";
   // An outside sender's origin stands where a description would: the Server
   // sends one or the other (lib/descriptionVisibility.ts), and the origin wins.
   const label = formatAgentSenderOriginLabel(origin) ?? description;
-  const sender = formatAgentSenderRef(name, parseAgentExternalSender(externalSender));
+  const sender = formatAgentSenderRef(name, external);
   return indentAgentBodyContinuationLines(label ? `${sender}${zone} — ${label}` : `${sender}${zone}`);
 }
 
 export function formatAgentSenderHandle(m: AgentMessageLike): string {
-  return formatSenderHandleText(m.sender_name ?? "unknown", m.sender_description ?? null, m.sender_timezone ?? null, m.sender_origin, m.external_sender);
+  return formatSenderHandleText(m.sender_name ?? "unknown", m.sender_description ?? null, m.sender_timezone ?? null, m.sender_origin, m.external_sender, formatAgentFormerSender(m.sender_no_current_handle, m.sender_type));
 }
 
 /**
@@ -484,9 +587,12 @@ export function formatAgentSenderHandle(m: AgentMessageLike): string {
  * writing's `about` frame: null when today's writing prints none (no
  * description, or an outside sender's origin label stands in its place).
  * `who` is the sender as the message line names it; it is a handle only for a
- * Raft account (isRaftFrameHandle).
+ * Raft account (isRaftFrameHandle). A sender the Server marks as not a live
+ * account (`former`) has none: its description is about an account that is
+ * gone, and there is no handle for it to stand under.
  */
-export function agentSenderAbout(name: string, description?: string | null, origin?: unknown, externalSender?: unknown): { who: string; description: string } | null {
+export function agentSenderAbout(name: string, description?: string | null, origin?: unknown, externalSender?: unknown, former?: AgentFormerSender | null): { who: string; description: string } | null {
+  if (former && !parseAgentExternalSender(externalSender)) return null;
   if (!description || formatAgentSenderOriginLabel(origin) !== null) return null;
   return { who: formatAgentSenderRef(name, parseAgentExternalSender(externalSender)), description };
 }
@@ -517,6 +623,41 @@ export function agentMessageCardHeaderSlots(card: AgentMessageCardMarker | null 
     const at = field.indexOf("=");
     return { key: field.slice(0, at), value: field.slice(at + 1), legal: true, whenIllegal: "keep" as const };
   });
+}
+
+/**
+ * What a message's `edited=` / `deleted=` header fields are read from: when
+ * its author last edited it and when it was deleted (ISO times), either wire
+ * spelling. Absent, `null` or anything else: not edited, not deleted.
+ */
+export type AgentMessageChangeTimes = { editedAt?: unknown; deletedAt?: unknown; edited_at?: unknown; deleted_at?: unknown };
+
+/** `2026-11-27 09:12:00Z` (the header's `time=` form); null when the value is not a time that parses. */
+function messageChangeUtc(value: unknown): string | null {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? formatUtcTimestamp(value) : null;
+}
+
+/**
+ * A message's `edited=` and `deleted=` header fields as slots, in the header's
+ * UTC form (as a card's `updated=`): `edited=2026-11-27 09:12:00Z` once its
+ * author edited it, `deleted=2026-11-27 09:13:00Z` once it was deleted (its
+ * body is then the Server's placeholder sentence; `edited=` is left out, no
+ * version of the text being shown). A time that does not parse prints no field.
+ *
+ * Every writer of a message header prints these, after `type=` and whatever
+ * says who wrote it or that it is a card (`delegated_by=`, `posted_by=`,
+ * `card=` with its `updated=`), before anything else.
+ */
+export function agentMessageChangeHeaderSlots(change: AgentMessageChangeTimes | null | undefined): RaftMessageHeaderSlot[] {
+  const deleted = messageChangeUtc(change?.deleted_at ?? change?.deletedAt);
+  if (deleted) return [{ key: "deleted", value: deleted, legal: true, whenIllegal: "omit" }];
+  const edited = messageChangeUtc(change?.edited_at ?? change?.editedAt);
+  return edited ? [{ key: "edited", value: edited, legal: true, whenIllegal: "omit" }] : [];
+}
+
+/** The same fields as header text: ` edited=2026-11-27 09:12:00Z`, ` deleted=…`, or nothing. */
+export function formatAgentMessageChangeHeaderFields(change: AgentMessageChangeTimes | null | undefined): string {
+  return agentMessageChangeHeaderSlots(change).map((slot) => ` ${slot.key}=${slot.value}`).join("");
 }
 
 /**
@@ -694,9 +835,10 @@ export function formatAgentAttachmentSuffix(attachments: Array<{ id: string; fil
   return ` [${attachments.length} attachment${attachments.length > 1 ? "s" : ""}: ${list} — use ${download} to download]`;
 }
 
-export function formatAgentTaskAssigneeSuffix(assigneeId?: string | null, assigneeName?: string | null): string {
+export function formatAgentTaskAssigneeSuffix(assigneeId?: string | null, assigneeName?: string | null, assigneeNoCurrentHandle?: boolean | null): string {
   if (!assigneeId) return "";
-  return assigneeName ? ` assignee=@${raftOneLineValue(assigneeName)}` : " assignee=<unresolved>";
+  // An assignee the Server marks as not a live account is named like one it could not name: the name is no one's handle now.
+  return assigneeName && assigneeNoCurrentHandle !== true ? ` assignee=@${raftOneLineValue(assigneeName)}` : " assignee=unknown";
 }
 
 /**
@@ -714,7 +856,8 @@ export function formatAgentTaskStatusSuffix(taskNumber: unknown, taskStatus: unk
 /**
  * Edited-task suffix: `[task #7 edited by @who at <time>; the text above is
  * the original]`, then the task's current title and description. Without a
- * known editor `by …` is left out (a system edit reads `by system`); without
+ * known editor, or with one the Server marks as not a live account
+ * (`amended_by_no_current_handle`), `by …` is left out (a system edit reads `by system`); without
  * a time, `at …`. `neutralize`, when given, rewrites quoted
  * title/description/actor text so pasted refs cannot route attention (the CLI
  * passes its search-preview neutraliser); the actor handle is then `user:<name>`.
@@ -732,8 +875,10 @@ export function formatAgentTaskCurrentProjection(
   if (!projection?.superseded) return "";
   const actorName = foldAgentOneLineText(projection.amendedByName ?? projection.amended_by_name ?? "");
   const actorType = projection.amendedByType ?? projection.amended_by_type ?? null;
+  // The mark speaks of the name only: a system edit, which has none, still reads `by system`.
+  const noCurrentHandle = projection.amendedByNoCurrentHandle === true || projection.amended_by_no_current_handle === true;
   const actor = actorName
-    ? neutralizeRefs ? `user:${actorName}` : `@${actorName}`
+    ? noCurrentHandle ? null : neutralizeRefs ? `user:${actorName}` : `@${actorName}`
     : actorType === "system" ? "system" : null;
   const amendedAt = projection.amendedAt ?? projection.amended_at ?? null;
   const lines = [
@@ -798,18 +943,24 @@ function shortMinutes(ms: number): string {
  * one put into its turn: `w1 got this in its current turn 2m ago and has not answered (now running pnpm test), …`.
  */
 export function formatWorkerHandedLine(note: WorkerHandedNote): string {
-  const now = note.doing ? `now ${note.doing}` : "";
+  // Each Worker line is one line of Raft's, whatever it is handed. What the Worker is doing is its own words
+  // (the last line of its output): folded. Its id and the conversation are Raft's values: one that holds a
+  // line break is `?` (raftOneLineValue), and the commands built from the conversation are left out.
+  const worker = raftOneLineValue(note.worker);
+  const doing = note.doing ? foldAgentOneLineText(String(note.doing)) : "";
+  const now = doing ? `now ${doing}` : "";
   const head = note.idle
-    ? `${note.worker} got this ${shortMinutes(note.waitedMs)} ago and its turn ended without answering it`
+    ? `${worker} got this ${shortMinutes(note.waitedMs)} ago and its turn ended without answering it`
     : note.steered
-    ? `${note.worker} got this in its current turn ${shortMinutes(note.waitedMs)} ago and has not answered${now ? ` (${now})` : ""}`
-    : `${note.worker} has not seen this yet: it waits for ${note.worker}'s current turn to end (${shortMinutes(note.waitedMs)} so far${note.turnMs !== null ? `; that turn has run ${shortMinutes(note.turnMs)}` : ""}${now ? `, ${now}` : ""})`;
-  return `  (${head}, so it came back to you. Answer it here yourself (one reply): ${note.worker} is told not to answer it, so no one else will; its own result still comes later. See ${note.worker}: ${formatHint(RAFT_HINTS.workerList(note.object))}; stop it: ${formatHint(RAFT_HINTS.workerStop(note.object))})`;
+    ? `${worker} got this in its current turn ${shortMinutes(note.waitedMs)} ago and has not answered${now ? ` (${now})` : ""}`
+    : `${worker} has not seen this yet: it waits for ${worker}'s current turn to end (${shortMinutes(note.waitedMs)} so far${note.turnMs !== null ? `; that turn has run ${shortMinutes(note.turnMs)}` : ""}${now ? `, ${now}` : ""})`;
+  const commands = raftHoldsLineBreak(note.object) ? "" : ` See ${worker}: ${formatHint(RAFT_HINTS.workerList(note.object))}; stop it: ${formatHint(RAFT_HINTS.workerStop(note.object))}`;
+  return `  (${head}, so it came back to you. Answer it here yourself (one reply): ${worker} is told not to answer it, so no one else will; its own result still comes later.${commands})`;
 }
 
 /** Under a person's message a Worker took and ended without answering: `  (w1 ended without answering this: no one has, so answer it here if it needs a reply.)` */
 export function formatWorkerUnansweredLine(note: { worker: string }): string {
-  return `  (${note.worker} ended without answering this: no one has, so answer it here if it needs a reply.)`;
+  return `  (${raftOneLineValue(note.worker)} ended without answering this: no one has, so answer it here if it needs a reply.)`;
 }
 
 /** `2 minutes`, `1 minute`: the answer wait as the Worker is told it, at least 1 minute. */
@@ -821,12 +972,14 @@ function waitMinutes(ms: number): string {
 /**
  * What the Worker is told when a person's message it had went back to its parent:
  * `msg=p1a2b3c4 from @bob: Handed back to @tenny at 14:05Z because it went 2 minutes without a reply; @tenny answers it. Don't reply to it here unless @tenny hands it to you again.`
- * (`at` the hand-back's UTC time, `waitMs` the answer wait).
+ * (`at` the hand-back's UTC time, `waitMs` the answer wait). A sender the
+ * Server marks as not a live account (`former`) reads as that fixed word,
+ * never `@name`.
  */
-export function formatWorkerHandedToParentText(input: { messageId: string; sender: string | null; externalSender?: AgentExternalSender | null; parentHandle: string; at: Date; waitMs: number }): string {
+export function formatWorkerHandedToParentText(input: { messageId: string; sender: string | null; externalSender?: AgentExternalSender | null; former?: AgentFormerSender | null; parentHandle: string; at: Date; waitMs: number }): string {
   const parent = input.parentHandle.startsWith("@") ? input.parentHandle : `@${input.parentHandle}`;
   const at = `${input.at.toISOString().slice(11, 16)}Z`;
-  return `msg=${input.messageId.slice(0, 8)}${input.sender ? ` from ${formatAgentSenderRef(input.sender, input.externalSender)}` : ""}: Handed back to ${parent} at ${at} because it went ${waitMinutes(input.waitMs)} without a reply; ${parent} answers it. Don't reply to it here unless ${parent} hands it to you again.`;
+  return `msg=${input.messageId.slice(0, 8)}${input.sender || input.former ? ` from ${formatAgentSenderRef(input.sender ?? "", input.externalSender, input.former)}` : ""}: Handed back to ${parent} at ${at} because it went ${waitMinutes(input.waitMs)} without a reply; ${parent} answers it. Don't reply to it here unless ${parent} hands it to you again.`;
 }
 
 /**
@@ -848,7 +1001,11 @@ export function formatWorkerHandedToParentText(input: { messageId: string; sende
 export function formatWorkerSourceLine(source: { worker: string; task: string; since?: string }, thread: string): string {
   const date = source.since ? new Date(source.since) : null;
   const since = date && !Number.isNaN(date.getTime()) ? ` since ${date.toISOString().slice(0, 10)} ${date.toISOString().slice(11, 16)}Z` : "";
-  return `  (${thread} is where ${source.task} was asked; ${source.worker} has had ${source.task}${since}. Answer here yourself, or pass this message to ${source.worker}: ${formatHint(RAFT_HINTS.workerSend(source.task))})`;
+  // The Worker's id and the task's ref are Raft's values: one that holds a line break is `?`, and the command built from the ref is left out.
+  const worker = raftOneLineValue(source.worker);
+  const task = raftOneLineValue(source.task);
+  const pass = raftHoldsLineBreak(source.task) ? "." : `, or pass this message to ${worker}: ${formatHint(RAFT_HINTS.workerSend(source.task))}`;
+  return `  (${thread} is where ${task} was asked; ${worker} has had ${task}${since}. Answer here yourself${pass})`;
 }
 
 /**
@@ -935,22 +1092,107 @@ export function agentMessageUnderFrames(input: {
 export function formatWorkerNoteLine(note: { worker: string; endedAt: string; text: string }): string {
   const date = new Date(note.endedAt);
   const clock = Number.isNaN(date.getTime()) ? "--:--" : `${date.toISOString().slice(11, 16)}Z`;
-  return `  (${note.worker} left a note when it ended at ${clock}: ${foldAgentOneLineText(note.text)})`;
+  return `  (${raftOneLineValue(note.worker)} left a note when it ended at ${clock}: ${foldAgentOneLineText(note.text)})`;
+}
+
+/**
+ * Whether an event's `content` begins with `text`, the text its marks were
+ * cut from, line for line, and ends there or goes on with a new line (the
+ * lines Raft adds after a system app's summary). A later line of the content
+ * may stand behind the body prefix, as an `inbox read` entry's does
+ * (indentAgentEventContinuationLines). Marks are offsets of one string: an
+ * event whose content was rewritten on its way (a note put before it, a link
+ * rendered in it) is not printed from them.
+ */
+function agentEventContentBeginsWith(content: string, text: string): boolean {
+  const [first = "", ...later] = text.split("\n");
+  if (!content.startsWith(first)) return false;
+  let at = first.length;
+  for (const line of later) {
+    if (content[at] !== "\n") return false;
+    at += 1;
+    if (content.startsWith(line, at) && (content.length === at + line.length || content[at + line.length] === "\n")) at += line.length;
+    else if (content.startsWith(`${AGENT_BODY_CONTINUATION_PREFIX}${line}`, at)) at += AGENT_BODY_CONTINUATION_PREFIX.length + line.length;
+    else return false;
+  }
+  return at === content.length || content[at] === "\n";
+}
+
+/** What an event's own last line of Raft's, and an `inbox read` page's last line for one event, say before the command that reads the event whole. */
+export const AGENT_SYSTEM_APP_EVENT_FULL_DATA_LEAD = "Full data of this event: ";
+
+/**
+ * An event of one of Raft's own system apps in the frames writing, printed
+ * from the marks the Server sent with it (`system_parts`), or null when the
+ * event is printed as before them (formatAgentMessageLine's event branch, the
+ * daemon's formatIncomingMessage):
+ *
+ *   [target=agent-event:8a095718 msg=8a095718 time=… type=third_party_app frames=1] @system.message-change-notices: System notification: @alice edited msg=a1b2c3d4 in #ops at ….
+ *     ↳ To read it as it is now: raft message read --target "#ops" --around a1b2c3d4
+ *
+ * Raft's first line on the header line, each later line of Raft's own behind
+ * `  ↳ `, each value someone else wrote as a `[raft value of=msg key=…]` frame
+ * under them. The one printer of a framed event: live delivery, `raft
+ * message check` and an `inbox read` page all print this string.
+ *
+ * Printed so only when all of these hold; otherwise null, never half:
+ * - the envelope carries the `system_app` marker (only the Server sets it,
+ *   from the event's row), and names the same app as its sender, key and
+ *   name: an external App's event is never printed from parts;
+ * - the parts are ones this build knows, and every later line of the text
+ *   is a flagged line of Raft's (agentSystemAppEventPartsPrint);
+ * - the event's `content` begins with the text the parts were cut from
+ *   (agentEventContentBeginsWith);
+ * - its header can say `frames=1` (an event id of eight hex characters).
+ *
+ * What the content holds after that text is not printed: the lines Raft adds
+ * to a system app's event (`event_id:`, `payload_hash:`, `resource:`), nor is
+ * the payload. The event's id is the header's `msg=`; the hash and the
+ * resource are read with `raft message read --target agent-event:<id>`, which
+ * prints the event from its content, whole (it prints no payload block for a
+ * system app's event, and never did: the payload is printed only in the
+ * writing from before the frames). The print's last line of Raft's own is
+ * that command (`  ↳ Full data of this event: …`, the words an `inbox read`
+ * page has always ended with), on every path: an `inbox read` page then
+ * leaves out its own line that says the same.
+ */
+export function formatAgentSystemAppEventLine(m: AgentMessageLike, style: RaftHintStyle = "cli"): string | null {
+  const event = m.third_party_event;
+  if (!event || typeof event !== "object" || m.sender_type !== "third_party_app") return null;
+  const print = agentSystemAppEventPartsPrint(m.system_parts, event);
+  if (!print) return null;
+  const app = event.system_app;
+  if (event.client_id !== app || event.client_name !== app || typeof event.id !== "string") return null;
+  if (typeof m.content !== "string" || !agentEventContentBeginsWith(m.content, print.text)) return null;
+  const msgId = thirdPartyEventShortId(event);
+  const time = m.timestamp ? formatUtcTimestamp(m.timestamp) : "-";
+  const header = formatRaftMessageHeader(raftMessageHeaderLeadSlots({ target: `agent-event:${msgId}`, msg: msgId, time, type: "third_party_app" }), true);
+  if (!header.framed) return null;
+  // The last of Raft's lines, written here: where the event's data is (its payload, hash and resource). The address is the header's own
+  // `target=`, which passed its type above (eight hex characters), in the command the shared hint builder writes.
+  const fullData = `${AGENT_SYSTEM_APP_EVENT_FULL_DATA_LEAD}${formatHint(RAFT_HINTS.messageRead({ target: `agent-event:${msgId}` }), style)}`;
+  if (raftLineTextIsUnsafe(fullData)) return null;
+  const frames = formatRaftAttachedFrames({ values: [...header.values, ...print.values] });
+  return `${header.header} @${app}: ${formatAgentSystemBody({ ...print, lines: [...print.lines, fullData] })}${frames.map((frame) => `\n${frame}`).join("")}`;
 }
 
 export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle = "cli", options: { omitTaskReplyHint?: boolean; /** The writing: attached frames (default: RAFT_MESSAGE_FRAMES_WRITING). */ frames?: boolean } = {}): string {
   if (m.third_party_event) {
+    // The frames writing: an event of one of Raft's own system apps that came with its marks is printed from them.
+    const framedEvent = options.frames ?? RAFT_MESSAGE_FRAMES_WRITING ? formatAgentSystemAppEventLine(m, style) : null;
+    if (framedEvent !== null) return framedEvent;
     const msgId = thirdPartyEventShortId(m.third_party_event);
     const time = m.timestamp ? formatUtcTimestamp(m.timestamp) : "-";
     const event = m.third_party_event;
     const content = m.content ?? "";
     // The Server builds the content: "Third-party <kind>: <summary>" (a system
-    // app's adds its own `event_id:`/`payload_hash:`/`resource:` lines). The
-    // app's summary is the only text in it the app wrote, so a separator in that
-    // first line (an event stored before the Server folded them all) is quoted.
-    // No provenance line (hashes, resource): Raft's bookkeeping, not the agent's.
-    const [summaryLine = "", ...serverLines] = content.split("\n");
-    const quotedContent = [indentAgentBodyContinuationLines(summaryLine), ...serverLines].join("\n");
+    // app's adds its own `event_id:`/`payload_hash:`/`resource:` lines). It is
+    // one body, as live delivery prints it (the daemon's formatIncomingMessage):
+    // every line after the first stands behind `  │ `, in both writings. A
+    // system app's summary holds text a member or an App wrote (a name, a
+    // title, an excerpt), and no printer tells its lines from the Server's by
+    // reading them, so none of them starts a line (columnZeroGuard.test.ts).
+    const quotedContent = indentAgentEventContinuationLines(content, typeof event.system_app === "string" && event.system_app.length > 0);
     const payload = thirdPartyEventPayloadForAgent(event);
     // An app event keeps today's writing (its line names the app, which is no `about`): the header is only guarded.
     const eventHeader = formatRaftMessageHeader(raftMessageHeaderLeadSlots({ target: `agent-event:${msgId}`, msg: msgId, time, type: "third_party_app" }), false).header;
@@ -964,11 +1206,14 @@ export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle
   // Every slot is tested as it is printed (formatRaftMessageHeader).
   const slots = [
     ...raftMessageHeaderLeadSlots({ target, msg: msgId, time, type: String(m.sender_type) }),
-    ...raftDelegatedBySlot(m.delegated_by?.name),
+    ...raftDelegatedBySlot(m.delegated_by?.name, m.delegated_by?.no_current_handle),
     ...raftPostedBySlot(m.posted_by),
     ...agentMessageCardHeaderSlots(m.message_card),
+    ...agentMessageChangeHeaderSlots(m),
   ];
-  const about = agentSenderAbout(m.sender_name ?? "unknown", m.sender_description ?? null, m.sender_origin, m.external_sender);
+  // A sender the Server marks as not a live account: the fixed word, and no `about` frame.
+  const former = formatAgentFormerSender(m.sender_no_current_handle, m.sender_type);
+  const about = agentSenderAbout(m.sender_name ?? "unknown", m.sender_description ?? null, m.sender_origin, m.external_sender, former);
   const wanted = options.frames ?? RAFT_MESSAGE_FRAMES_WRITING;
   // Only the new writing reads the tasks as frames: today's prints them as it always has.
   const tasks = wanted ? agentMessageTaskFrames(target, m.source_tasks, { status: m.task_status, number: m.task_number, assigneeId: m.task_assignee_id, assigneeName: m.task_assignee_name, assigneeNoCurrentHandle: m.task_assignee_no_current_handle }) : [];
@@ -976,7 +1221,10 @@ export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle
   const taskEdit = wanted && m.task_current_projection?.superseded ? { ref: agentTaskEditRef(target, m.task_number, m.source_tasks) } : null;
   // A description that has no handle to stand under, or a task (or an edited task) with no canonical ref, keeps the whole message in today's writing.
   const header = formatRaftMessageHeader(slots, wanted && raftMessageCanBeFramed({ about, tasks, taskEdit }));
-  const content = indentAgentBodyContinuationLines(m.content ?? "");
+  // A system message whose quoted values the Server marked (system_parts): Raft's sentence here, the values as frames under it.
+  // Only in the new writing, and only when every part is one this build knows; else the whole stored string, as before.
+  const system = header.framed ? agentSystemPartsPrint(m.system_parts, m.sender_type) : null;
+  const content = system ? formatAgentSystemBody(system) : indentAgentBodyContinuationLines(m.content ?? "");
   // Raft's own Worker lines, last under the message in both writings.
   const workerLines = `${m.worker_source ? `\n${formatWorkerSourceLine(m.worker_source, raftOneLineValue(target))}` : ""}${m.worker_handed ? `\n${formatWorkerHandedLine(m.worker_handed)}` : ""}${m.worker_unanswered ? `\n${formatWorkerUnansweredLine(m.worker_unanswered)}` : ""}`;
   const under = header.framed
@@ -988,14 +1236,14 @@ export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle
   if (header.framed) {
     // The new writing: nothing of Raft's after the body on its line; the description, attachments, tasks and reply command are frames under it.
     const frames = formatRaftAttachedFrames({
-      values: header.values,
+      values: [...header.values, ...(system?.values ?? [])],
       about,
       attachments: m.attachments,
       tasks,
       replyRef: options.omitTaskReplyHint ? null : formatAgentMessageTaskRef(m),
       style,
     });
-    const sender = formatSenderHandleText(m.sender_name ?? "unknown", null, m.sender_timezone ?? null, m.sender_origin, m.external_sender);
+    const sender = formatSenderHandleText(m.sender_name ?? "unknown", null, m.sender_timezone ?? null, m.sender_origin, m.external_sender, former);
     line = `${header.header} ${sender}: ${content}${frames.map((frame) => `\n${frame}`).join("")}${under}`;
   } else {
     const attachSuffix = formatAgentAttachmentSuffix(m.attachments, style);
@@ -1005,7 +1253,7 @@ export function formatAgentMessageLine(m: AgentMessageLike, style: RaftHintStyle
     const taskSuffix = m.source_tasks?.length
       ? formatAgentSourceTasksSuffix(m.source_tasks, target)
       : m.task_status
-        ? formatAgentTaskStatusSuffix(m.task_number, m.task_status, formatAgentTaskAssigneeSuffix(m.task_assignee_id, m.task_assignee_name))
+        ? formatAgentTaskStatusSuffix(m.task_number, m.task_status, formatAgentTaskAssigneeSuffix(m.task_assignee_id, m.task_assignee_name, m.task_assignee_no_current_handle))
         : "";
     const taskReplySuffix = options.omitTaskReplyHint ? "" : formatAgentTaskReplySuffix(m, style);
     line = `${header.header} ${formatAgentSenderHandle(m)}: ${content}${attachSuffix}${taskSuffix}${taskReplySuffix}${under}`;

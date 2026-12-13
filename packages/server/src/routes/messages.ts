@@ -1,9 +1,13 @@
+import { isHistoryReplicaRequest } from "../db/ambientTransaction";
+import { hiddenUserRooms, personalTimelineWireRows, personallyHiddenIds } from "../services/personalMessageVisibility";
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
+import { handleMessageMutation } from "./messageMutations";
 import { JointChannelAccessChangedError } from "../lib/channelActorPermissions";
 import { refuse, type RefusalInput } from "../lib/refusal";
 import { EMOJI_INVALID_REFUSAL } from "./agentRouteRefusals";
 import { DmPeerNotMemberError } from "../services/dmSendPolicy";
 import { hasSameConversationQuoteRef, isMessageCardMetadata, isSubConversationType, stripLeadingBomIfString } from "@botiverse/raft-shared";
-import { attachResolvedInlineQuotesForViewer, resolveInlineQuotesMapForViewer } from "../services/quoteReplyService";
+import { attachResolvedInlineQuotesForViewer } from "../services/quoteReplyService";
 import { listMessageCardRevisions } from "../services/messageCardService";
 import { getTaskForConversationChannel } from "../services/taskConversationService";
 import rateLimit from "express-rate-limit";
@@ -17,6 +21,7 @@ import { isMessageShortId, UUID_RE } from "../lib/messageId";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { and, eq } from "drizzle-orm";
 import * as messageService from "../services/messageService";
+import { isSendEarlyResponseEnabled } from "../services/sendEarlyResponse";
 import * as channelService from "../services/channelService";
 import * as userService from "../services/userService";
 import * as serverService from "../services/serverService";
@@ -27,11 +32,11 @@ import { notePaywallHit } from "./paywallHit";
 import { getRequestHistoryWindow, getServerHistoryWindowForRead, humanHistoryLimitedError, isBehindHistoryWindow } from "../services/historyWindow";
 import { personLocalConversationId, resolveMessageResourceAccess } from "../services/messageResourceAccess";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE, failpoints, type ServerId, AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT, FORWARD_TOO_MANY_MESSAGES_CODE, MAX_FORWARD_DESTINATIONS } from "@botiverse/raft-shared";
-import { addTraceEvent, createTraceDbQueryTracer, safeAddTraceEvent, tracePhase } from "../tracing/semanticTrace";
+import { PREFETCH_REQUEST_HEADER, isPrefetchRequest, failpoints, type ServerId, AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT, FORWARD_TOO_MANY_MESSAGES_CODE, MAX_FORWARD_DESTINATIONS, normalizeMessageSyncTrigger } from "@botiverse/raft-shared";
+import { addTraceEvent, createTraceDbQueryTracer, safeAddTraceEvent, tracePhase, withTraceTimingSpan } from "../tracing/semanticTrace";
 import { traceRouteFailure } from "../tracing/routeFailure";
 import { traceIdentityHash } from "../tracing/traceIdentity";
-import { setRequestTraceErrorCode } from "../middleware/requestObservability";
+import { setRequestTraceErrorCode, setRequestTracePrefetch } from "../middleware/requestObservability";
 import {
   boundedUnexpectedForwardError,
   forwardCommitState,
@@ -47,7 +52,8 @@ import { projectMentionDeliveryForSender } from "../services/senderMentionDelive
 import { AttachmentLinkError } from "../services/attachmentLinkingService";
 import { isAttachmentPreviewUnifiedEnabledForServer } from "../config/attachmentPreviewUnified";
 import { bindRequestAbortSignal } from "./requestAbortSignal";
-import { sendJsonServerError } from "./errorResponse";
+import { addRouteFailureEvent, sendJsonServerError } from "./errorResponse";
+import { parseStorableInstantText } from "../lib/storableInstant";
 import {
   executeMentionActionId,
   type MentionActionExecutionOptions,
@@ -97,6 +103,7 @@ import {
 import { parseOptionalIanaTimezone } from "../lib/ianaTimezone";
 import { parseSyncHorizon, readSyncStart, SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER } from "../services/syncHorizon";
 import { parseOffsetQueryParam } from "../lib/offsetQueryParam";
+import { parseLimitQueryParam, parseWholeNumberQueryParam } from "../lib/integerQueryParam";
 import { parseThreadPreviewChars, THREAD_PREVIEW_CHARS_PARAM } from "../services/threadReplyPreview";
 
 export const messageRouter: RouterType = Router();
@@ -124,6 +131,7 @@ const HUMAN_MESSAGE_NOT_FOUND_REFUSAL: RefusalInput = { code: "message_not_found
  */
 const HUMAN_CHANNEL_NOT_FOUND_REFUSAL: RefusalInput = { code: "channel_not_found", error: "Channel not found" };
 const MESSAGE_PAGE_CURSOR_INVALID_REFUSAL: RefusalInput = { code: "invalid_message_page_cursor", error: "Invalid message page cursor" };
+const MESSAGE_LIST_LIMIT_INVALID_REFUSAL: RefusalInput = { code: "invalid_limit", error: "limit must be a positive whole number" };
 /** A forward whose destinations, source ids, note, request id or randomId aren't usable (the forward service's and the trace's `invalid_request`). */
 const FORWARD_REQUEST_INVALID_REFUSAL: RefusalInput = { code: "invalid_request", error: "Destination channel and full source message ids are required" };
 
@@ -159,6 +167,11 @@ function answerChannelBillingReadOnly(res: Response, billing: ChannelBillingRead
 // The authenticated human author can inspect only coarse outcomes of their own
 // mentions while they still have access to the original conversation. Runtime
 // identities and terminal provenance remain on the existing diagnostic surface.
+messageRouter.put("/:messageId/hidden", (req, res) => handleMessageMutation(req, res, { type: "user", id: req.userId! }));
+messageRouter.get("/:messageId/edit", (req, res) => handleMessageMutation(req, res, { type: "user", id: req.userId! }));
+messageRouter.patch("/:messageId", (req, res) => handleMessageMutation(req, res, { type: "user", id: req.userId! }));
+messageRouter.delete("/:messageId", (req, res) => handleMessageMutation(req, res, { type: "user", id: req.userId! }));
+
 messageRouter.get("/:messageId/mention-deliveries", async (req, res) => {
   try {
     const messageId = req.params.messageId;
@@ -291,10 +304,10 @@ function parseMessagePageCursor(value: unknown): number | undefined | "invalid" 
   return Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : "invalid";
 }
 
+/** A search date bound; "invalid" for one Postgres can't compare (lib/storableInstant: 1970..9999). */
 function parseDateFilter(value: unknown): Date | undefined | "invalid" {
   if (typeof value !== "string" || !value.trim()) return undefined;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? "invalid" : date;
+  return parseStorableInstantText(value) ?? "invalid";
 }
 
 function parseSearchSort(value: unknown): searchService.MessageSearchSort | "invalid" {
@@ -424,14 +437,19 @@ export async function projectUpdatedMessageForLocalChannel(
  * `message` change with it (RFC 082 §4.4).
  */
 export async function readVisibleMessageRow(messageId: string, userId: string, serverId: ServerId) {
-  const access = await resolveMessageResourceAccess({ messageId, serverId, actor: { type: "user", id: userId } });
+  const access = await resolveMessageResourceAccess({ messageId, serverId, actor: { type: "user", id: userId }, includePersonallyHidden: true });
   if (access.kind !== "readable") return null;
   const context = await messageService.getMessageContext(access.message.id, 0, 0, undefined, {
-    attachmentCommentViewerUserId: userId, forwardedBundleViewerUserId: userId, viewerServerId: serverId,
+    includeHiddenThreadRoots: true, attachmentCommentViewerUserId: userId, forwardedBundleViewerUserId: userId, viewerServerId: serverId,
   });
   const enriched = context?.messages.find((item) => item.id === access.message.id);
   if (!enriched) return null;
-  return projectUpdatedMessageForLocalChannel(access.message, enriched, access.localChannelId, serverId);
+  const [projected] = await attachResolvedInlineQuotesForViewer([enriched], {
+    serverId, userId, storageChannelId: access.message.channelId,
+    historyCutoff: hasSameConversationQuoteRef(enriched.content) ? getHistoryCutoff(await getServerPlan(serverId)) : undefined,
+  });
+  const local = await projectUpdatedMessageForLocalChannel(access.message, projected, access.localChannelId, serverId);
+  return (await personalTimelineWireRows([local], userId))[0] ?? null;
 }
 
 // RFC 082 §4.5: a card message's kept versions, oldest first, read from the
@@ -459,7 +477,7 @@ messageRouter.get("/:messageId/card-revisions", async (req, res) => {
   }
 });
 
-type MessageUpdateIo = { to: (room: string) => { emit: (event: string, payload: unknown) => void } };
+type MessageUpdateIo = Pick<import("socket.io").Server, "to" | "except">;
 type UpdatedMessage = NonNullable<Awaited<ReturnType<typeof messageService.getMessage>>>;
 type EnrichedUpdatedMessage = NonNullable<Awaited<ReturnType<typeof messageService.getMessageContext>>>["messages"][number];
 
@@ -502,11 +520,13 @@ export async function emitProjectedMessageUpdate(
   currentLocalChannelId: string,
   currentServerId: string,
 ) {
+  const excludedRooms = await hiddenUserRooms(message.id);
+  const audience = excludedRooms.length ? io.except(excludedRooms) : io;
   for (const target of await collectMessageUpdateTargets(message, currentLocalChannelId, currentServerId)) {
     const projected = await projectUpdatedMessageForLocalChannel(message, enriched, target.localChannelId, target.serverId);
     const broadcastProjected = messageService.sanitizeForwardedBundleMetadataForBroadcast(projected);
     // message-realtime-producer: route-message.updated.projected
-    io.to(`channel:${target.localChannelId}`).emit(
+    audience.to(`channel:${target.localChannelId}`).emit(
       "message:updated",
       projectRichMessageSocketPayload(messageService.stripViewerScopedAttachmentCommentMetadata(broadcastProjected)),
     );
@@ -526,11 +546,13 @@ export async function emitAttachmentPreviewMessageUpdate(io: MessageUpdateIo, me
   const context = await messageService.getMessageContext(message.id, 0, 0, undefined, { viewerServerId: channel.serverId });
   const enriched = context?.messages[0];
   if (!enriched) return;
+  const excludedRooms = await hiddenUserRooms(message.id);
+  const audience = excludedRooms.length ? io.except(excludedRooms) : io;
   for (const target of await collectMessageUpdateTargets(message, message.channelId, channel.serverId)) {
     const projected = await projectUpdatedMessageForLocalChannel(message, enriched, target.localChannelId, target.serverId);
     const broadcastProjected = messageService.sanitizeForwardedBundleMetadataForBroadcast(projected);
     // message-realtime-producer: route-message.updated.attachment-preview
-    io.to(`channel:${target.localChannelId}`).emit(
+    audience.to(`channel:${target.localChannelId}`).emit(
       "message:updated",
       projectRichMessageSocketPayload(messageService.stripViewerScopedAttachmentCommentMetadata(broadcastProjected)),
     );
@@ -546,7 +568,9 @@ messageRouter.get("/search", async (req, res) => {
     queryForErrorTrace = query;
 
     const channelId = typeof req.query.channelId === "string" ? req.query.channelId : undefined;
-    const scopedChannel = channelId ? await channelService.getChannel(channelId) : undefined;
+    // A non-uuid channelId failed the uuid cast in SQL (a 500): it names no
+    // channel, so it gets the unknown channel's 404 below.
+    const scopedChannel = channelId && UUID_RE.test(channelId) ? await channelService.getChannel(channelId) : undefined;
     if (channelId) {
       if (!scopedChannel || scopedChannel.serverId !== req.serverId) {
         refuse(res, 404, HUMAN_CHANNEL_NOT_FOUND_REFUSAL);
@@ -559,10 +583,13 @@ messageRouter.get("/search", async (req, res) => {
       }
     }
 
-    const limit = Math.min(
-      Number(req.query.limit) || AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT,
-      AGENT_API_MESSAGE_SEARCH_MAX_LIMIT,
-    );
+    // Number(x) || default let limit=-5 / 1.5 reach SQL as a LIMIT Postgres
+    // refuses (a 500); absent, empty or 0 is still the default (#proj-deploy:#77).
+    const limit = parseLimitQueryParam(req.query.limit, AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT);
+    if (limit === null) {
+      refuse(res, 400, MESSAGE_LIST_LIMIT_INVALID_REFUSAL);
+      return;
+    }
     const offset = parseOffsetQueryParam(req.query.offset);
     const senderId = typeof req.query.senderId === "string" ? req.query.senderId : undefined;
     const senderType = parseSearchSenderType(req.query.senderType);
@@ -757,7 +784,7 @@ const appLinkPreviewLimiter = rateLimit({
  * drift. `joint`: the message is read through a Joint Channel or thread, not a
  * local conversation of this Server.
  */
-async function messageVisibleToViewer(req: Request, message: { channelId: string; createdAt: Date }) {
+async function messageVisibleToViewer(req: Request, message: { id: string; channelId: string; createdAt: Date }) {
   const visibility = await messageVisibility(req, message);
   return "refusal" in visibility ? null : visibility;
 }
@@ -767,9 +794,10 @@ type PreviewRefusal = "not_found" | "not_previewable" | "not_visible" | "out_of_
 
 async function messageVisibility(
   req: Request,
-  message: { channelId: string; createdAt: Date },
+  message: { id: string; channelId: string; createdAt: Date },
 ): Promise<{ refusal: "not_visible" | "out_of_history" } | { historyWindow: Awaited<ReturnType<typeof getServerHistoryWindowForRead>>; joint: boolean; conversationId: string }> {
   const serverId = req.serverId!;
+  if ((await personallyHiddenIds(req.userId!, [message.id])).has(message.id)) return { refusal: "not_visible" };
   const channel = await channelService.getChannel(message.channelId);
   if (!channel) return { refusal: "not_visible" };
   const localChannelId = await personLocalConversationId(channel, serverId);
@@ -886,7 +914,7 @@ messageRouter.get("/:messageId/app-link-previews", appLinkPreviewLimiter, async 
     const first = await readPreviewableMessageOrRefusal(req, messageId);
     if ("refusal" in first) { tracePreviewRefusal("app_link_previews", messageId, first.refusal); refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL); return; }
     const message = first.message;
-    const { previews, prompts, appIcons, objectKeys } = await resolveAppLinkPreviews({ serverId: req.serverId!, userId: req.userId!, content: message.content,
+    const { previews, prompts, appIcons, objectKeys } = await resolveAppLinkPreviews({ serverId: req.serverId!, userId: req.userId!, content: projectInlineQuoteContent(message.content),
       stillVisible: async () => (await readVisible())?.content === message.content });
     // `objectKeys` only when an App named an object: otherwise the answer is exactly as before.
     res.json({ previews, prompts, appIcons, ...(Object.keys(objectKeys).length ? { objectKeys } : {}) });
@@ -918,13 +946,13 @@ messageRouter.get("/:messageId/resolved-quotes", async (req, res) => {
       refuse(res, 404, HUMAN_MESSAGE_NOT_FOUND_REFUSAL);
       return;
     }
-    const resolvedMap = await resolveInlineQuotesMapForViewer([message], {
+    const [projected] = await attachResolvedInlineQuotesForViewer([message], {
       serverId: req.serverId!,
       userId: req.userId!,
       historyCutoff: visibility.historyWindow.cutoff,
       storageChannelId: message.channelId,
     });
-    res.json({ resolvedQuotes: resolvedMap.get(message.id) ?? {} });
+    res.json({ resolvedQuotes: projected.resolvedQuotes ?? {}, quoteStatuses: projected.quoteStatuses ?? {}, content: projected.content });
   } catch (err) {
     sendJsonServerError(req, res, {
       error: "Failed to resolve message quotes",
@@ -978,7 +1006,7 @@ messageRouter.post("/:messageId/link-cards/read", linkCardReadLimiter, async (re
       return;
     }
     const message = first.message;
-    res.json(await readLinkCards({ serverId: req.serverId!, userId: req.userId!, messageId, content: message.content, request,
+    res.json(await readLinkCards({ serverId: req.serverId!, userId: req.userId!, messageId, content: projectInlineQuoteContent(message.content), request,
       stillVisible: async () => (await readVisible())?.content === message.content }));
   } catch (err) {
     tracePreviewFailure("link_cards_read", messageId, err);
@@ -1159,6 +1187,7 @@ messageRouter.get("/context/:messageId", async (req, res) => {
     const contextBefore = parseContextWindowSide(req.query.before);
     const contextAfter = parseContextWindowSide(req.query.after);
     const contextQueryOptions = {
+      includeHiddenThreadRoots: true,
       attachmentCommentViewerUserId: req.userId,
       forwardedBundleViewerUserId: req.userId,
       viewerServerId: req.serverId,
@@ -1244,6 +1273,7 @@ messageRouter.get("/context/:messageId", async (req, res) => {
       const hiddenTarget = hiddenContext && hiddenAccess?.denied === null && historyCutoff
         ? await messageService.getHiddenTargetPreview(hiddenContext.channelId, hiddenContext.targetMessageId, historyCutoff, {
           traceQuery: createTraceDbQueryTracer("history.hidden_target"),
+          forwardedBundleViewerUserId: req.userId,
           viewerServerId: req.serverId,
         })
         : null;
@@ -1312,6 +1342,7 @@ messageRouter.get("/context/:messageId", async (req, res) => {
     const hiddenHistory = historyLimited && historyCutoff && !context.hasOlder
       ? await messageService.getHiddenHistoryPreview(context.channelId, historyCutoff, {
         traceQuery: createTraceDbQueryTracer("history.hidden_preview"),
+        forwardedBundleViewerUserId: req.userId,
         viewerServerId: req.serverId,
       })
       : undefined;
@@ -1347,8 +1378,13 @@ messageRouter.get("/context/:messageId", async (req, res) => {
     res.json({
       ...context,
       channelId: responseChannelId,
+      // The server these ids belong to, so a caller that asked under another
+      // header (the server comes from the message: serverFromResource.ts)
+      // opens them there. authorizeContext checked the channel is req.serverId's;
+      // a joint channel's face is the one looked up under it.
+      serverId: req.serverId!,
       canonicalTarget: access.projectedTarget,
-      messages: projectedContextMessages,
+      messages: await personalTimelineWireRows(projectedContextMessages, req.userId!),
       threadSummariesByParentMessageId,
       historyLimited,
       ...(hiddenHistory ? { hiddenHistory } : {}),
@@ -1365,6 +1401,8 @@ messageRouter.get("/context/:messageId", async (req, res) => {
 
 // List messages for a channel
 messageRouter.get("/channel/:channelId", async (req, res) => {
+  // A prefetch (X-Raft-Prefetch: the web's idle, an App's p1-p3) is traced as one, not limited (#triage:#776).
+  setRequestTracePrefetch(req, res);
   try {
     addTraceEvent("messages.page.started");
     // Verify channel belongs to this server
@@ -1408,7 +1446,13 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
       ? resolved.canonicalChannelId
       : jointThreadProjection?.canonicalThreadChannelId ?? req.params.channelId;
 
-    const limit = Math.min(Number(req.query.limit) || 50, 200);
+    // As /search: a negative or fractional limit dropped the LIMIT or failed
+    // it in SQL; absent, empty or 0 is still 50 (#proj-deploy:#77).
+    const limit = parseLimitQueryParam(req.query.limit, 50, 200);
+    if (limit === null) {
+      refuse(res, 400, MESSAGE_LIST_LIMIT_INVALID_REFUSAL);
+      return;
+    }
     const beforeSeq = parseMessagePageCursor(req.query.before);
     const afterSeq = parseMessagePageCursor(req.query.after);
     if (
@@ -1439,9 +1483,10 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
     // `sync:horizon` against this request, and with its seq (X-Sync-Seq) as
     // its first lastSeq. Keep this read BEFORE the page
     // query: a horizon taken after it could pass rows the page never saw.
-    const startingHorizon = direction === "latest" ? await readSyncStart() : null;
+    const startingHorizon = direction === "latest" && !isHistoryReplicaRequest() ? await readSyncStart() : null;
     const page = await tracePhase(
       () => messageService.listMessagesWithCoverage(storageChannelId, limit, beforeSeq, afterSeq, historyCutoff, {
+        includeHiddenThreadRoots: true,
         traceQuery: createTraceDbQueryTracer("messages.paged"),
         attachmentCommentViewerUserId: req.userId,
         forwardedBundleViewerUserId: req.userId,
@@ -1500,6 +1545,7 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
       ? await tracePhase(
           () => messageService.getHiddenHistoryPreview(storageChannelId, historyCutoff, {
             traceQuery: createTraceDbQueryTracer("history.hidden_preview"),
+            forwardedBundleViewerUserId: req.userId,
             viewerServerId: req.serverId,
           }),
           (_durationMs, result) => ({
@@ -1515,7 +1561,7 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
     // The cutoff did leave older messages out of what this person reads; not
     // for a read sent ahead of any open (the web's idle prefetch): nobody saw
     // the paywall then, and the open's own read records it.
-    if (hiddenHistory && req.get(PREFETCH_REQUEST_HEADER) !== PREFETCH_REQUEST_IDLE) notePaywallHit(req, "history_30d");
+    if (!isHistoryReplicaRequest() && hiddenHistory && !isPrefetchRequest(req.get(PREFETCH_REQUEST_HEADER))) notePaywallHit(req, "history_30d");
 
     // task #809 (inline replies cold path): thread summaries for THIS page's
     // parents ride the same response — the client must never need a second
@@ -1560,7 +1606,7 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
     // The seq from the same statement: a fresh page starts sync:resume at (seq, horizon).
     if (startingHorizon && startingHorizon.seq !== null) res.setHeader(SYNC_SEQ_HEADER, String(startingHorizon.seq));
     res.json({
-      messages: messagesWithQuotes,
+      messages: await personalTimelineWireRows(messagesWithQuotes, req.userId!),
       threadSummariesByParentMessageId,
       historyLimited,
       ...(hiddenHistory ? { hiddenHistory } : {}),
@@ -1574,7 +1620,13 @@ messageRouter.get("/channel/:channelId", async (req, res) => {
         ...page.coverage,
       },
     });
-  } catch {
+  } catch (error) {
+    if (isHistoryReplicaRequest()) {
+      res.locals.historyReadError = error;
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({ code: "primary_unavailable", error: "Channel history temporarily unavailable" });
+      return;
+    }
     res.status(500).json({ error: "Failed to list messages" });
   }
 });
@@ -1614,6 +1666,7 @@ messageRouter.get("/channel/:channelId/human-outline", async (req, res) => {
     const historyCutoff = getHistoryCutoff(await getServerPlan(req.serverId!));
     const page = await messageService.listHumanOutlineMessages(storageChannelId, limit, beforeSeq, historyCutoff, {
       traceQuery: createTraceDbQueryTracer("messages.human_outline"),
+      forwardedBundleViewerUserId: req.userId,
     });
     res.json({ items: page.items, hasMore: page.hasMore });
   } catch {
@@ -1671,7 +1724,7 @@ messageRouter.get("/forward/targets/conversations", async (req, res) => {
       ? (await admitForwardConversationTargets({
           serverId,
           userId,
-          candidates: await listCurrentForwardConversationCandidate(currentChannelId, serverId, historyCutoff),
+          candidates: await listCurrentForwardConversationCandidate(currentChannelId, serverId, userId, historyCutoff),
           limit: 1,
         })).map((target): ForwardConversationTarget => ({ ...target, current: true }))
       : [];
@@ -1692,7 +1745,7 @@ messageRouter.get("/forward/targets/conversations", async (req, res) => {
 });
 
 /** The current conversation as a candidate, when it is a live thread / task conversation of this server. */
-async function listCurrentForwardConversationCandidate(channelId: string, serverId: string, historyCutoff: Date | undefined): Promise<ForwardConversationCandidate[]> {
+async function listCurrentForwardConversationCandidate(channelId: string, serverId: string, userId: string, historyCutoff: Date | undefined): Promise<ForwardConversationCandidate[]> {
   const channel = await channelService.getChannel(channelId);
   if (!channel || channel.serverId !== serverId || !isSubConversationType(channel.type)) return [];
   if (channel.type === "task") {
@@ -1708,7 +1761,7 @@ async function listCurrentForwardConversationCandidate(channelId: string, server
   return [{
     channelId,
     type: "thread",
-    parentMessageContent: forwardParentContent(parentMessage.content, parentMessage.createdAt, historyCutoff),
+    parentMessageContent: (await personallyHiddenIds(userId, [parentMessage.id])).has(parentMessage.id) ? null : forwardParentContent(parentMessage.content, parentMessage.createdAt, historyCutoff),
     taskNumber: null,
     taskTitle: null,
   }];
@@ -1732,13 +1785,18 @@ messageRouter.get("/forward/targets/search", async (req, res) => {
   }
 });
 
-function boundedForwardError(error: unknown): { stableCode: string; errorClass: string; status: number } {
+function boundedForwardError(error: unknown): { stableCode: string; errorClass: string; status: number; authorityReason?: string } {
   if (error instanceof DmPeerNotMemberError || error instanceof JointChannelAccessChangedError) return { stableCode: error.code, errorClass: error.name, status: error.status };
   if (error instanceof ForwardRequestError) {
     return { stableCode: error.diagnosticCode, errorClass: "ForwardRequestError", status: error.status };
   }
   if (error instanceof ForwardPersistenceError) {
-    return { stableCode: error.code, errorClass: "ForwardPersistenceError", status: 409 };
+    return {
+      stableCode: error.code,
+      errorClass: "ForwardPersistenceError",
+      status: 409,
+      ...(error.reason ? { authorityReason: error.reason } : {}),
+    };
   }
   if (error instanceof channelService.ChannelArchivedError) {
     return { stableCode: "channel_archived", errorClass: "ChannelArchivedError", status: 409 };
@@ -1873,6 +1931,18 @@ messageRouter.post("/forward", async (req, res) => {
         };
       } catch (err) {
         if (err instanceof DmPeerNotMemberError || err instanceof JointChannelAccessChangedError) {
+          // Bounded fields only: the destination as its keyed hash, never the raw id or error text.
+          safeAddTraceEvent("messages.forward.destination.failed", () => {
+            const conversationIdHash = traceIdentityHash("conversation_id_hash", targetChannelId);
+            return {
+              route_family: "message_forward",
+              phase: errorPhases.get(err) ?? "persist_broadcast",
+              code: err.code,
+              stable_code: err.code,
+              error_class: err.name,
+              ...(conversationIdHash ? { conversation_id_hash: conversationIdHash } : {}),
+            };
+          });
           return { destinationChannelId: targetChannelId, status: "failed" as const, code: err.code, error: err.message };
         }
         if (err instanceof ChannelConversionInProgressError) {
@@ -1924,6 +1994,7 @@ messageRouter.post("/forward", async (req, res) => {
           code,
           stable_code: detail.stableCode,
           error_class: detail.errorClass,
+          ...(detail.authorityReason ? { authority_reason: detail.authorityReason } : {}),
         }));
         return {
           destinationChannelId: targetChannelId,
@@ -1971,6 +2042,7 @@ messageRouter.post("/forward", async (req, res) => {
       status: detail.status,
       stableCode: detail.stableCode,
       errorClass: detail.errorClass,
+      authorityReason: detail.authorityReason,
     });
     if (err instanceof DmPeerNotMemberError || err instanceof JointChannelAccessChangedError) {
       res.status(err.status).json({ error: err.message, code: err.code });
@@ -2046,7 +2118,7 @@ async function createHumanMessage(
     }
 
     const userId = req.userId!;
-    const admission = await checkHumanPostAdmission(req.serverId!, userId, channelId);
+    const admission = await withTraceTimingSpan("send.admission", () => checkHumanPostAdmission(req.serverId!, userId, channelId));
     if (!admission.ok) {
       if (admission.refusal === "billing_read_only") {
         answerChannelBillingReadOnly(res, admission.billing);
@@ -2060,20 +2132,22 @@ async function createHumanMessage(
     // Fast typed rejection for an already-fenced source. The persistence
     // boundary repeats this check while holding the same per-source lock, so
     // this user-facing precheck is not the TOCTOU authority.
-    const conversionTarget = await resolveChannelConversionLockTarget(getDb(), channelId);
-    if (conversionTarget) {
-      await assertChannelConversionWritable(conversionTarget.sourceChannelId);
-    }
+    await withTraceTimingSpan("send.conversion_fence", async () => {
+      const conversionTarget = await resolveChannelConversionLockTarget(getDb(), channelId);
+      if (conversionTarget) {
+        await assertChannelConversionWritable(conversionTarget.sourceChannelId);
+      }
+    });
 
     // Get sender name from user record
-    const user = await userService.getUser(userId);
+    const user = await withTraceTimingSpan("send.sender_load", () => userService.getUser(userId));
     const senderName = user?.displayName || user?.name || "User";
 
     // Unified pipeline: DB write → broadcast → agent delivery
     const io = req.app.get("io");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     // slack-bridge-ordinary-message-producer: messages.create
-    const enriched = await messageService.broadcastAndDeliver(io, agentOrchestrator, {
+    const enriched = await withTraceTimingSpan("send.broadcast_and_deliver", () => messageService.broadcastAndDeliver(io, agentOrchestrator, {
       channelId,
       senderType: "user",
       senderId: userId,
@@ -2085,7 +2159,12 @@ async function createHumanMessage(
       asTask,
       mentionContract,
       senderTimezone,
-    });
+      // #proj-deploy:#67: answered once committed (the enriched message from
+      // the row and the sender loaded above); the broadcast and agent delivery
+      // run after the answer. A DM's delivery warnings are still waited for,
+      // up to 1 s from the commit (holdsEarlyAnswer).
+      ...(isSendEarlyResponseEnabled(req.serverId) ? { earlyResponse: true } : {}),
+    }));
 
     if (mentions.some((m) => m.type === "agent")) {
       const io2 = req.app.get("io");
@@ -2102,12 +2181,15 @@ async function createHumanMessage(
     // (never to `enriched` before broadcastAndDeliver, keeping room broadcasts clean).
     let responseMessage: typeof enriched & { resolvedQuotes?: Record<string, unknown> } = enriched;
     if (hasSameConversationQuoteRef(enriched.content)) {
-      const senderPlan = await getServerPlan(req.serverId!);
-      const senderHistoryCutoff = getHistoryCutoff(senderPlan);
-      const [withQuotes] = await attachResolvedInlineQuotesForViewer([enriched], {
-        serverId: req.serverId!,
-        userId: userId,
-        historyCutoff: senderHistoryCutoff,
+      const withQuotes = await withTraceTimingSpan("send.post_commit", async () => {
+        const senderPlan = await getServerPlan(req.serverId!);
+        const senderHistoryCutoff = getHistoryCutoff(senderPlan);
+        const [quoted] = await attachResolvedInlineQuotesForViewer([enriched], {
+          serverId: req.serverId!,
+          userId: userId,
+          historyCutoff: senderHistoryCutoff,
+        });
+        return quoted;
       });
       if (withQuotes) responseMessage = withQuotes;
     }
@@ -2573,9 +2655,37 @@ messageRouter.delete("/:messageId/reactions", async (req, res) => {
 // the rows are exactly what they were before the horizon existed.
 messageRouter.get("/sync", async (req, res) => {
   try {
-    const sinceSeq = Number(req.query.since_seq) || 0;
-    const channelId = req.query.channel_id as string | undefined;
-    const limit = Math.min(Number(req.query.limit) || 200, 500);
+    // limit and since_seq reach SQL (LIMIT, seq > $n on a bigint): anything
+    // but a whole number is a 400, not a DB error and a 500 (#proj-deploy:#77).
+    // Absent or empty read as before (since_seq 0, limit 200; limit=0 is 200).
+    const rawSinceSeq = req.query.since_seq;
+    const sinceSeq = rawSinceSeq === undefined || rawSinceSeq === "" ? 0 : parseWholeNumberQueryParam(rawSinceSeq);
+    if (sinceSeq === null) {
+      addTraceEvent("messages.sync.rejected", { reason: "since_seq_invalid" });
+      refuse(res, 400, { code: "invalid_since_seq", error: "since_seq must be a non-negative whole number" });
+      return;
+    }
+    const limit = parseLimitQueryParam(req.query.limit, 200, 500);
+    if (limit === null) {
+      addTraceEvent("messages.sync.rejected", { reason: "limit_invalid" });
+      refuse(res, 400, MESSAGE_LIST_LIMIT_INVALID_REFUSAL);
+      return;
+    }
+    const rawChannelId = req.query.channel_id;
+    let channelId: string | undefined;
+    if (rawChannelId !== undefined && rawChannelId !== "") {
+      if (typeof rawChannelId !== "string" || !UUID_RE.test(rawChannelId)) {
+        // A malformed channel_id (not a uuid, or repeated) names no channel:
+        // answer exactly as an unknown one does below, instead of letting the
+        // uuid cast fail in SQL.
+        addTraceEvent("messages.sync.rejected", { reason: "channel_id_malformed" });
+        // refusal-ok: must stay byte-identical to the not-found 404 below (and denyChannelAccess's, channelAccessDenial.ts), no existence oracle; the web's channelAccessLoss.ts reads this codeless 404 as losing the channel
+        res.status(404).json(CHANNEL_NOT_FOUND_BODY);
+        return;
+      }
+      channelId = rawChannelId;
+    }
+    const trigger = normalizeMessageSyncTrigger(req.query.trigger);
     const rawSinceHorizon = req.query.since_horizon;
     const sinceHorizon = rawSinceHorizon === undefined ? null : parseSyncHorizon(rawSinceHorizon);
     if (rawSinceHorizon !== undefined && !sinceHorizon) {
@@ -2607,7 +2717,7 @@ messageRouter.get("/sync", async (req, res) => {
     const plan = await getServerPlan(req.serverId!);
     const historyCutoff = getHistoryCutoff(plan);
 
-    const sendSync = (result: Awaited<ReturnType<typeof messageService.syncMessagesWithHorizon>>, body: unknown[]) => {
+    const sendSync = async (result: Awaited<ReturnType<typeof messageService.syncMessagesWithHorizon>>, body: Parameters<typeof personalTimelineWireRows>[0]) => {
       addTraceEvent("messages.sync.read", {
         horizon_requested: Boolean(sinceHorizon),
         late_count: result.lateCount,
@@ -2615,10 +2725,11 @@ messageRouter.get("/sync", async (req, res) => {
         ...(result.snapshotXidSpan === null ? {} : { snapshot_xid_span: result.snapshotXidSpan }),
         messages_count: body.length,
         channel_scoped: Boolean(channelId),
+        trigger,
       });
       res.setHeader(SYNC_HORIZON_HEADER, result.horizon);
       if (result.horizonReset) res.setHeader(SYNC_HORIZON_RESET_HEADER, "1");
-      res.json(body);
+      res.json(await personalTimelineWireRows(body, req.userId!));
     };
 
     // Always scope to current server
@@ -2631,10 +2742,10 @@ messageRouter.get("/sync", async (req, res) => {
         historyCutoff,
         req.userId!,
         req.serverId!,
-        { sinceHorizon },
+        { sinceHorizon, includeHiddenThreadRoots: true },
       );
       const projected = await messageService.projectJointMessagesToLocalChannel(result.messages, jointResolved.localChannelId, req.serverId!);
-      sendSync(result, await attachResolvedInlineQuotesForViewer(projected, {
+      await sendSync(result, await attachResolvedInlineQuotesForViewer(projected, {
         serverId: req.serverId!,
         userId: req.userId!,
         historyCutoff,
@@ -2643,13 +2754,14 @@ messageRouter.get("/sync", async (req, res) => {
       return;
     }
 
-    const result = await messageService.syncMessagesWithHorizon(sinceSeq, channelId, limit, req.serverId!, historyCutoff, req.userId!, req.serverId!, { sinceHorizon });
-    sendSync(result, await attachResolvedInlineQuotesForViewer(result.messages, {
+    const result = await messageService.syncMessagesWithHorizon(sinceSeq, channelId, limit, req.serverId!, historyCutoff, req.userId!, req.serverId!, { sinceHorizon, includeHiddenThreadRoots: true });
+    await sendSync(result, await attachResolvedInlineQuotesForViewer(result.messages, {
       serverId: req.serverId!,
       userId: req.userId!,
       historyCutoff,
     }));
-  } catch {
+  } catch (err) {
+    addRouteFailureEvent("messages_sync", err);
     res.status(500).json({ error: "Failed to sync messages" });
   }
 });

@@ -12,10 +12,12 @@
 // and cooldowns, the OAR host's held deliveries) and applies a change
 // announced by the other.
 
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import {
   KIMI_CODE_HOME_ENV,
+  RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV,
   hydrateRuntimeConfig,
   runtimeConfigToLaunchFields,
   sharedCredentialsAuthRuntime,
@@ -121,6 +123,43 @@ export interface CredentialInvalidRecord {
    * reported by RuntimeReadinessStore.
    */
   code?: ReadinessCode;
+  /**
+   * #proj-runtime:#139: SHA-256 fingerprint of an agent-owned credential config
+   * (`agent:<id>` keys only: runtime, provider settings, env vars). When a new
+   * config push or start changes this fingerprint, the stale `agent:<id>` hold
+   * is released (`credentials_changed`) so a fixed custom API key works immediately.
+   */
+  credentialFingerprint?: string;
+}
+
+function canonicalJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalJsonValue);
+  if (value && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalJsonValue(entry);
+    }
+    return sorted;
+  }
+  return value ?? null;
+}
+
+/**
+ * Deterministic non-secret SHA-256 fingerprint of an agent's credential-bearing
+ * config fields (runtime, hydrated provider config, and envVars). Used only
+ * in-memory to detect when an agent's own API key/provider/env changed so its
+ * `agent:<id>` invalid-credential hold is lifted immediately (#proj-runtime:#139).
+ */
+export function agentCredentialFingerprint(config: RuntimeConfigHydrationInput): string {
+  const hydrated = hydrateRuntimeConfig(config);
+  const launch = runtimeConfigToLaunchFields(hydrated);
+  const payload = canonicalJsonValue({
+    runtime: (config.runtime || "claude").trim().toLowerCase(),
+    provider: hydrated.provider ?? null,
+    envVars: launch.envVars ?? null,
+  });
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex").slice(0, 32);
 }
 
 /**
@@ -205,7 +244,7 @@ export function providerLimitCredentialKeyKind(key: ProviderLimitCredentialKey):
  *   (safe if Google splits them further; at worst one probe on GPT when both
  *   share a bucket), while keeping Claude/GPT quota holds from blocking Gemini
  *   agents on the same Computer.
- * - `pi`, `opencode`, `dsh`: models carry `<provider>/<model>` prefixes across
+ * - `pi`, `opencode`, `dsh`, `bottega`: models carry `<provider>/<model>` prefixes across
  *   independent upstream providers; a limit on one provider must not hold
  *   agents running another provider.
  *
@@ -221,12 +260,19 @@ export function providerLimitCredentialKeyKind(key: ProviderLimitCredentialKey):
  * `"default"` or empty returns `undefined` (unknown model -> whole credential
  * when recording; not held by a specific pool's limit when reading).
  */
+const CLAUDE_GATEWAY_PROVIDER_PREFIX = /^([a-z0-9][a-z0-9._-]*)\/./;
+
 export function providerLimitPoolForModel(runtime: string | null | undefined, model: string | null | undefined, agentId?: string): string | undefined {
   const rt = (runtime || "claude").trim().toLowerCase();
   const raw = (model ?? "").trim().toLowerCase();
   if (rt === "claude") {
     const window = claudeModelWindowName(raw);
     if (window) return claudeModelQuotaPool(window);
+    // #proj-runtime:#152: slash-prefixed non-Anthropic gateway models (e.g.
+    // `zcode/GLM-5.4` routed through host `~/.claude/settings.json`) belong to
+    // their own provider pool, never official Claude's whole-account pool.
+    const gatewayPrefix = CLAUDE_GATEWAY_PROVIDER_PREFIX.exec(raw)?.[1];
+    if (gatewayPrefix) return `provider:${gatewayPrefix}`;
     return agentId ? claudeUnknownModelPool(agentId) : undefined;
   }
   if (!raw || raw === "default") return undefined;
@@ -239,7 +285,7 @@ export function providerLimitPoolForModel(runtime: string | null | undefined, mo
     if (leaf.startsWith("gpt") || /^o[1-9](?:$|[-._])/.test(leaf)) return "gpt";
     return `model:${leaf}`;
   }
-  if (rt === "pi" || rt === "pi-sdk" || rt === "opencode" || rt === "dsh" || rt === "kimi-sdk" || rt === "kimi") {
+  if (rt === "pi" || rt === "pi-sdk" || rt === "opencode" || rt === "dsh" || rt === "bottega" || rt === "kimi-sdk" || rt === "kimi") {
     const slash = raw.indexOf("/");
     if (slash <= 0) return undefined;
     const provider = raw.slice(0, slash).trim();
@@ -357,10 +403,10 @@ export function isKimiManagedQuotaPool(pool: string | undefined): boolean {
   return !pool || pool === "provider:managed:kimi-code" || pool === "provider:kimi-code";
 }
 
-/** Env vars that bypass the provider's default OAuth sign-in (so on-disk OAuth usage does not belong to this agent). */
+/** Env vars that bypass the provider's on-disk OAuth sign-in (so on-disk OAuth usage does not belong to this agent). */
 const NON_OAUTH_ACCOUNT_USAGE_ENV: Readonly<Record<RuntimeAccountUsageProvider, readonly string[]>> = {
-  claude: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"],
-  codex: ["OPENAI_API_KEY"],
+  claude: [...RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV.claude, "ANTHROPIC_API_KEY"],
+  codex: [...RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV.codex],
   grok: ["XAI_API_KEY"],
   antigravity: [],
   kimi: ["KIMI_API_KEY", "KIMI_MODEL_NAME", "KIMI_MODEL_API_KEY", "KIMI_CODE_BASE_URL", "KIMI_CODE_OAUTH_HOST", "KIMI_OAUTH_HOST"],
@@ -386,6 +432,9 @@ export function isAccountUsageQuotaLookupEligible(
     if (typeof value === "string" && value.trim().length > 0) return false;
   }
   if (provider === "kimi" && !isKimiManagedQuotaPool(pool)) return false;
+  // #proj-runtime:#152: a Claude agent running a slash-prefixed gateway model
+  // (`provider:zcode`, etc.) is not metered by official Claude OAuth `/usage`.
+  if (provider === "claude" && pool?.startsWith("provider:")) return false;
   return true;
 }
 
@@ -440,6 +489,7 @@ export function providerLimitRecordPool(
 ): string | undefined {
   const pool = providerLimitPoolForAgent(agentId, config);
   if ((config.runtime || "claude").trim().toLowerCase() !== "claude") return pool;
+  if (pool?.startsWith("provider:")) return pool;
   if (!limit?.modelWindow) return undefined;
   const named = claudeModelQuotaPool(limit.modelWindow);
   if (pool === named) return named;
@@ -501,6 +551,36 @@ export function providerLimitAppliesToPool(record: Pick<ProviderLimitBackoffReco
 }
 
 /**
+ * #proj-runtime:#152: whether real model output from `input.agentId` (in
+ * `input.pool`, from a turn started at `input.turnStartedAtMs`) proves `record`
+ * has cleared and may release it.
+ *
+ * - `quota_exhausted`: output from any agent sharing the pool on a turn started
+ *   at or after `record.recordedAtMs` proves the quota window is open again.
+ * - `transient_rate_limit` on a shared credential: short 429 RPM/TPM throttles
+ *   are bursty; another agent succeeding intermittently must NOT wipe the
+ *   throttled agent's exponential backoff back to attempt 1 and stampede it.
+ *   Only the agent that hit the throttle itself (or expiry/stop/login change)
+ *   clears its shared `transient_rate_limit` record.
+ */
+export function providerLimitModelOutputReleasesRecord(
+  record: Pick<ProviderLimitBackoffRecord, "pool" | "recordedAtMs" | "providerLimitKind" | "sourceAgentId">,
+  input: {
+    agentId: string;
+    pool: string | undefined;
+    turnStartedAtMs: number;
+    keyKind: "shared" | "agent" | "worker";
+  },
+): boolean {
+  if (!providerLimitAppliesToPool(record, input.pool)) return false;
+  if (input.turnStartedAtMs < record.recordedAtMs) return false;
+  if (input.keyKind === "shared" && record.providerLimitKind === "transient_rate_limit") {
+    return record.sourceAgentId === input.agentId;
+  }
+  return true;
+}
+
+/**
  * How long a provider limit whose wait is over is remembered for its attempts:
  * the longest single wait without a reported reset, so the store stays
  * bounded and a limit quiet for that long starts fresh.
@@ -541,6 +621,8 @@ export interface ProviderLimitBackoffRecord {
    * account has quota again.
    */
   recordedAtMs: number;
+  /** The agent that recorded this limit (used to keep peer `model_output` from resetting another agent's `transient_rate_limit`). */
+  sourceAgentId?: string;
 }
 
 /** The host (and agent) a ledger change came from; `"daemon"` reaches both hosts. */
@@ -579,6 +661,14 @@ export type ProviderLimitChange =
 
 export type ProviderLimitListener = (change: ProviderLimitChange) => void;
 
+export interface SharedCredentialsChangedEvent {
+  key: ProviderLimitCredentialKey;
+  runtime: RuntimeAuthRuntime;
+  reason: "login" | "connect_provider";
+}
+
+export type SharedCredentialsChangedListener = (event: SharedCredentialsChangedEvent) => void;
+
 /** `entries` added to `current`, one per agent and reason; an agent's own error wins over a notice. */
 function mergeShown(current: readonly CredentialInvalidShown[], entries: readonly CredentialInvalidShown[]): CredentialInvalidShown[] {
   const byAgentReason = new Map<string, CredentialInvalidShown>();
@@ -603,6 +693,7 @@ export class ProviderLimitLedger {
   /** Per stored invalid record (by identity): the agents that showed it (`CredentialInvalidShown`). */
   private readonly shown = new Map<CredentialInvalidRecord, CredentialInvalidShown[]>();
   private readonly listeners = new Set<ProviderLimitListener>();
+  private readonly credentialsChangedListeners = new Set<SharedCredentialsChangedListener>();
   private readonly now: () => number;
   private readonly invalidHoldMaxMs: number;
   private expiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -757,10 +848,12 @@ export class ProviderLimitLedger {
       this.records.set(key, buckets);
     }
     const current = buckets.get(bucket);
-    let stored = record;
+    const sourceAgentId = record.sourceAgentId ?? source.agentId;
+    let stored: ProviderLimitBackoffRecord = sourceAgentId ? { ...record, sourceAgentId } : record;
     if (current) {
       const attempts = Math.max(current.attempts, record.attempts);
       const keepsCurrentEnd = current.untilMs > record.recordedAtMs && current.untilMs > record.untilMs;
+      const keptSourceAgentId = keepsCurrentEnd ? (current.sourceAgentId ?? sourceAgentId) : sourceAgentId;
       stored = keepsCurrentEnd
         ? {
           attempts,
@@ -773,8 +866,9 @@ export class ProviderLimitLedger {
           ...(current.account ?? record.account ? { account: current.account ?? record.account } : {}),
           ...(current.pool ? { pool: current.pool } : {}),
           recordedAtMs: record.recordedAtMs,
+          ...(keptSourceAgentId ? { sourceAgentId: keptSourceAgentId } : {}),
         }
-        : { ...record, attempts };
+        : { ...stored, attempts };
     }
     buckets.set(bucket, stored);
     this.announce({ kind: "recorded", key, record: stored, source });
@@ -910,9 +1004,23 @@ export class ProviderLimitLedger {
     source: { host: "legacy" | "oar"; agentId?: string },
     recorderConfig?: AgentConfig,
   ): CredentialInvalidRecord {
+    const credentialFingerprint = providerLimitCredentialKeyKind(key) === "agent"
+      ? (record.credentialFingerprint ?? (recorderConfig ? agentCredentialFingerprint(recorderConfig) : undefined))
+      : undefined;
     const stored: CredentialInvalidRecord = record.invalidReason === "user_model_access"
-      ? { invalidReason: "user_model_access", model: invalidModelKey(record.model), recordedAtMs: record.recordedAtMs, ...(record.code ? { code: record.code } : {}) }
-      : { invalidReason: record.invalidReason, recordedAtMs: record.recordedAtMs, ...(record.code ? { code: record.code } : {}) };
+      ? {
+        invalidReason: "user_model_access",
+        model: invalidModelKey(record.model),
+        recordedAtMs: record.recordedAtMs,
+        ...(record.code ? { code: record.code } : {}),
+        ...(credentialFingerprint ? { credentialFingerprint } : {}),
+      }
+      : {
+        invalidReason: record.invalidReason,
+        recordedAtMs: record.recordedAtMs,
+        ...(record.code ? { code: record.code } : {}),
+        ...(credentialFingerprint ? { credentialFingerprint } : {}),
+      };
     const current = this.invalid.get(key) ?? [];
     const kept = current.filter((each) => stored.invalidReason === "user_model_access"
       ? !(each.invalidReason === "user_model_access" && invalidModelKey(each.model) === stored.model)
@@ -981,6 +1089,22 @@ export class ProviderLimitLedger {
   subscribe(listener: ProviderLimitListener): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  }
+
+  /** #triage:#699: fires after a web login / provider connect on a shared runtime credential, even if no ledger hold existed. */
+  subscribeCredentialsChanged(listener: SharedCredentialsChangedListener): () => void {
+    this.credentialsChangedListeners.add(listener);
+    return () => { this.credentialsChangedListeners.delete(listener); };
+  }
+
+  notifyCredentialsChanged(event: SharedCredentialsChangedEvent): void {
+    for (const listener of [...this.credentialsChangedListeners]) {
+      try {
+        listener(event);
+      } catch (error) {
+        logger.error(`[Daemon] shared credentials changed listener failed`, error);
+      }
+    }
   }
 
   private announce(change: ProviderLimitChange): void {

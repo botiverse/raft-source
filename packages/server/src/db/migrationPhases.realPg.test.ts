@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { withRealPgMigrationLock } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import {
   runMigrationPhases,
@@ -179,24 +180,26 @@ test("canonical Drizzle phase runner commits before 0245 and preserves journal o
     rmSync(folder, { recursive: true, force: true });
   });
 
-  await reader.query("BEGIN");
-  await reader.query(`SELECT id FROM ${quote(members)} /* canonical_reader_members */`);
   const db = drizzle(migration);
-  const apply = runMigrationPhases(
-    folder,
-    async (phase, phaseFolder) => {
-      if (!phase.tags.includes(LOCK_SENSITIVE_MIGRATION_TAG)) {
-        await migrate(db, { migrationsFolder: phaseFolder, migrationsSchema: migrationSchema });
-        return;
-      }
-      const phaseApply = migrate(db, { migrationsFolder: phaseFolder, migrationsSchema: migrationSchema });
-      await waitForLockWait(admin, "phase_runner_members");
-      await reader.query(`SELECT id FROM ${quote(users)} /* canonical_reader_users */`);
-      await reader.query("COMMIT");
-      await phaseApply;
-    },
-  );
-  await apply;
+  await withRealPgMigrationLock({ connectionString: DATABASE_URL }, async () => {
+    await reader.query("BEGIN");
+    await reader.query(`SELECT id FROM ${quote(members)} /* canonical_reader_members */`);
+
+    await runMigrationPhases(
+      folder,
+      async (phase, phaseFolder) => {
+        if (!phase.tags.includes(LOCK_SENSITIVE_MIGRATION_TAG)) {
+          await migrate(db, { migrationsFolder: phaseFolder, migrationsSchema: migrationSchema });
+          return;
+        }
+        const phaseApply = migrate(db, { migrationsFolder: phaseFolder, migrationsSchema: migrationSchema });
+        await waitForLockWait(admin, "phase_runner_members");
+        await reader.query(`SELECT id FROM ${quote(users)} /* canonical_reader_users */`);
+        await reader.query("COMMIT");
+        await phaseApply;
+      },
+    );
+  });
 
   const journal = await admin.query(
     `SELECT count(*)::int AS count FROM ${quote(migrationSchema)}."__drizzle_migrations"`,

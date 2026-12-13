@@ -42,6 +42,25 @@ export const APP_DIRECTORY_OAUTH_SCOPES: RaftOAuthScopeId[] = ["app:read"];
 export const AGENT_INBOUND_OAUTH_SCOPES: RaftOAuthScopeId[] = ["agent:event:write", "agent:notification:write"];
 export const DEFAULT_DECLARED_OAUTH_SCOPES: RaftOAuthScopeId[] = [...IDENTITY_OAUTH_SCOPES];
 
+/**
+ * The declared scopes after one is checked or unchecked: the identity scopes
+ * always, then each tier's checked scopes in their order. Shared by the
+ * editor dialog's DeclaredScopesPicker and an App built here's Permissions checklist.
+ */
+export function nextDeclaredScopes(value: readonly RaftOAuthScopeId[], scope: RaftOAuthScopeId, checked: boolean): RaftOAuthScopeId[] | null {
+  if (IDENTITY_OAUTH_SCOPES.includes(scope)) return null;
+  const next = new Set<RaftOAuthScopeId>([...IDENTITY_OAUTH_SCOPES, ...value]);
+  if (checked) next.add(scope);
+  else next.delete(scope);
+  return [
+    ...IDENTITY_OAUTH_SCOPES,
+    ...OPTIONAL_IDENTITY_OAUTH_SCOPES.filter((item) => next.has(item)),
+    ...AGENT_DIRECTORY_OAUTH_SCOPES.filter((item) => next.has(item)),
+    ...APP_DIRECTORY_OAUTH_SCOPES.filter((item) => next.has(item)),
+    ...AGENT_INBOUND_OAUTH_SCOPES.filter((item) => next.has(item)),
+  ];
+}
+
 // These two are the NEGATIVE-capability copy: the sentences telling a user what
 // an app cannot do. On a consent screen that is the load-bearing text — it is
 // what someone reads before granting access — so leaving it English meant a

@@ -183,3 +183,86 @@ test("POSITIVE CONTROL: a 401 for a caller holding an access token still ends th
     __resetAuthTraceForTest();
   }
 });
+
+function jwtAccessToken(sub: string, jti: string, expOffsetSeconds?: number): string {
+  const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const exp = expOffsetSeconds === undefined ? undefined : Math.floor(Date.now() / 1000) + expOffsetSeconds;
+  return `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub, type: "access", jti, ...(exp === undefined ? {} : { exp }) })}.sig`;
+}
+
+test("access-only host WebView retries once when same-account access token was already rotated during an in-flight 401", async () => {
+  const oldToken = jwtAccessToken("account-1", "old", -60);
+  const freshToken = jwtAccessToken("account-1", "fresh", 600);
+  const storage = stubLocalStorage({ slock_access_token: oldToken });
+  const win = stubWindowLocation("https://app.example.test/artifacts/RPHsBjrM5kmbxAzM6hPar9");
+  const originalAdapter = api.defaults.adapter;
+  const seenAuthHeaders: Array<string | undefined> = [];
+  api.defaults.adapter = async (config) => {
+    const authHeader = typeof config.headers?.get === "function"
+      ? String(config.headers.get("Authorization") ?? "")
+      : String((config.headers as Record<string, unknown> | undefined)?.Authorization ?? "");
+    seenAuthHeaders.push(authHeader);
+    if (authHeader === `Bearer ${oldToken}`) {
+      // Simulate the native mobile host rotating slock_access_token while the stale request was in flight.
+      localStorage.setItem("slock_access_token", freshToken);
+      throw new axios.AxiosError(
+        "Request failed with status code 401",
+        "ERR_BAD_REQUEST",
+        config,
+        null,
+        { status: 401, statusText: "Unauthorized", data: {}, headers: {}, config } as never,
+      );
+    }
+    return { status: 200, statusText: "OK", data: { ok: true }, headers: {}, config };
+  };
+  silenceAuthTrace();
+  try {
+    const res = await api.get("/artifacts/RPHsBjrM5kmbxAzM6hPar9");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.deepEqual(res.data, { ok: true });
+    assert.deepEqual(seenAuthHeaders, [`Bearer ${oldToken}`, `Bearer ${freshToken}`]);
+    assert.equal(localStorage.getItem("slock_access_token"), freshToken, "freshly rotated token must not be cleared");
+    assert.equal(win.href(), "https://app.example.test/artifacts/RPHsBjrM5kmbxAzM6hPar9");
+  } finally {
+    api.defaults.adapter = originalAdapter;
+    win.restore();
+    storage.restore();
+    __resetAuthTraceForTest();
+  }
+});
+
+test("in-flight 401 does not replay a request using a different account's rotated access token", async () => {
+  const account1Token = jwtAccessToken("account-1", "old");
+  const account2Token = jwtAccessToken("account-2", "fresh");
+  const storage = stubLocalStorage({ slock_access_token: account1Token });
+  const win = stubWindowLocation("https://app.example.test/artifacts/RPHsBjrM5kmbxAzM6hPar9");
+  const originalAdapter = api.defaults.adapter;
+  const seenAuthHeaders: Array<string | undefined> = [];
+  api.defaults.adapter = async (config) => {
+    const authHeader = typeof config.headers?.get === "function"
+      ? String(config.headers.get("Authorization") ?? "")
+      : String((config.headers as Record<string, unknown> | undefined)?.Authorization ?? "");
+    seenAuthHeaders.push(authHeader);
+    localStorage.setItem("slock_access_token", account2Token);
+    throw new axios.AxiosError(
+      "Request failed with status code 401",
+      "ERR_BAD_REQUEST",
+      config,
+      null,
+      { status: 401, statusText: "Unauthorized", data: {}, headers: {}, config } as never,
+    );
+  };
+  silenceAuthTrace();
+  try {
+    await get401();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.deepEqual(seenAuthHeaders, [`Bearer ${account1Token}`], "must never replay account-1 request with account-2 token");
+  } finally {
+    api.defaults.adapter = originalAdapter;
+    win.restore();
+    storage.restore();
+    __resetAuthTraceForTest();
+  }
+});

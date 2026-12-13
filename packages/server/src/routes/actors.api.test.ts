@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { ActorResolveResponse, ResolvedActor } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, jointChannels, jointChannelServers, servers, users } from "../db/schema";
+import { agents, channelAgents, jointChannels, jointChannelServers, servers, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { addAgent, addHuman } from "../services/channelService";
+import { createMessage } from "../services/messageService";
 import { addMember } from "../services/serverService";
 import { seedBoundGuest } from "../test/guestFixture";
 import { apiTest as test } from "../test/integration/apiTest";
@@ -85,10 +86,14 @@ test("resolves same-server humans and agents, deleted agents included, with iden
   });
   const localAgent = actors.find((actor) => actor.id === f.localAgent.id)!;
   assert.deepEqual(localAgent, {
-    kind: "agent", id: f.localAgent.id, homeServerId: f.server.id, name: f.localAgent.name, displayName: "Local Agent", avatarUrl: null, gravatarHash: null,
+    kind: "agent", id: f.localAgent.id, homeServerId: f.server.id, name: f.localAgent.name, displayName: "Local Agent", avatarUrl: null, gravatarHash: null, deletedAt: null,
   });
+  const deletedAgent = actors.find((actor) => actor.id === f.deletedAgent.id)!;
+  assert.equal(typeof deletedAgent.deletedAt, "string");
+  assert.ok(!Number.isNaN(Date.parse(deletedAgent.deletedAt!)));
   for (const actor of actors) {
-    assert.deepEqual(Object.keys(actor).sort(), ["avatarUrl", "displayName", "gravatarHash", "homeServerId", "id", "kind", "name"]);
+    const keys = ["avatarUrl", "displayName", "gravatarHash", "homeServerId", "id", "kind", "name"];
+    assert.deepEqual(Object.keys(actor).sort(), (actor.kind === "agent" ? [...keys, "deletedAt"] : keys).sort());
   }
   // A kind mismatch does not resolve: an agent id asked as a human is absent.
   assert.deepEqual(await resolved(http, f.requester, f.server, [human(f.localAgent.id)]), []);
@@ -103,7 +108,7 @@ test("resolves joint-channel peers only for a requester in an active joint chann
   });
   assert.deepEqual(actors.find((actor) => actor.kind === "agent"), {
     kind: "agent", id: f.peerAgent.id, homeServerId: f.peerServer.id, name: f.peerAgent.name, displayName: f.peerAgent.displayName ?? null,
-    avatarUrl: null, gravatarHash: null,
+    avatarUrl: null, gravatarHash: null, deletedAt: null,
   });
   // The colleague is a member of this server but not of the joint channel.
   assert.deepEqual(await resolved(http, f.colleague, f.server, [human(f.peerHuman.id), agent(f.peerAgent.id)]), []);
@@ -135,10 +140,29 @@ test("an inactive joint channel or projection hides peers (deleting a projection
 
 });
 
-test("a deleted peer agent is not resolved through the joint channel", async ({ seed, http }) => {
+// Deleting an agent drops its channel_agents rows; its joint-channel messages
+// stay. It resolves, marked deleted, only as the author of one of them.
+test("a deleted peer agent resolves, with deletedAt, only as an author in the joint channel", async ({ seed, http }) => {
   const f = await fixture(seed);
-  await getDb().update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, f.peerAgent.id));
-  assert.deepEqual(await resolved(http, f.requester, f.server, [agent(f.peerAgent.id)]), []);
+  const deletedAt = new Date("2026-01-02T03:04:05.000Z");
+  const silent = await createAgent(f.peerServer.id, `peer-silent-${randomUUID().slice(0, 8)}`, { runtime: "claude" });
+  await addAgent(f.peerProjection.id, silent.id);
+  await createMessage(f.joint.canonical.id, "agent", f.peerAgent.id, "hello from the other server");
+  const refs = [agent(f.peerAgent.id), agent(silent.id)];
+  assert.deepEqual(ids(await resolved(http, f.requester, f.server, refs)), [`agent:${f.peerAgent.id}`, `agent:${silent.id}`].sort(), "witness: both live");
+
+  await getDb().update(agents).set({ deletedAt }).where(inArray(agents.id, [f.peerAgent.id, silent.id]));
+  await getDb().delete(channelAgents).where(inArray(channelAgents.agentId, [f.peerAgent.id, silent.id]));
+  // The author is resolved and marked; the one who never posted there is not.
+  assert.deepEqual(await resolved(http, f.requester, f.server, refs), [{
+    kind: "agent", id: f.peerAgent.id, homeServerId: f.peerServer.id, name: f.peerAgent.name, displayName: f.peerAgent.displayName ?? null,
+    avatarUrl: null, gravatarHash: null, deletedAt: deletedAt.toISOString(),
+  }]);
+  // No wider than the messages: a member not in the joint channel gets nothing,
+  // nor does the requester once the joint channel is closed.
+  assert.deepEqual(await resolved(http, f.colleague, f.server, refs), []);
+  await getDb().update(jointChannels).set({ status: "closed" }).where(eq(jointChannels.id, f.joint.jointChannelId));
+  assert.deepEqual(await resolved(http, f.requester, f.server, refs), []);
 });
 
 test("unknown and forbidden ids get the same answer", async ({ seed, http }) => {
@@ -153,18 +177,17 @@ test("unknown and forbidden ids get the same answer", async ({ seed, http }) => 
   assert.deepEqual(await unknown.json(), { actors: [] });
 });
 
-// Only its owner finds a personal assistant (agentFindableBy): by id it is
-// absent for anyone else, exactly like an id that does not exist.
-test("another person's assistant resolves only for its owner", async ({ seed, http }) => {
+// Nobody finds a legacy personal assistant (agentFindableBy): by id it is
+// absent for everyone, its owner included, exactly like an id that does not exist.
+test("a legacy personal assistant resolves for nobody, its owner included", async ({ seed, http }) => {
   const f = await fixture(seed);
   const assistant = await createAgent(f.server.id, `assistant-${randomUUID().slice(0, 8)}`, {
-    runtime: "external", model: "external", creatorType: "user", creatorId: f.colleague.id, kind: "personal_assistant",
+    runtime: "external", model: "external", creatorType: "user", creatorId: f.colleague.id,
   });
   await getDb().update(agents).set({ assistantOwnerUserId: f.colleague.id }).where(eq(agents.id, assistant.id));
-  for (const viewer of [f.requester, f.owner]) {
+  for (const viewer of [f.requester, f.owner, f.colleague]) {
     assert.deepEqual(ids(await resolved(http, viewer, f.server, [agent(assistant.id), agent(f.localAgent.id)])), [`agent:${f.localAgent.id}`]);
   }
-  assert.deepEqual(ids(await resolved(http, f.colleague, f.server, [agent(assistant.id)])), [`agent:${assistant.id}`], "witness: its owner resolves it");
 });
 
 test("a same-server member who is also a joint peer is reported as this server's member", async ({ seed, http }) => {

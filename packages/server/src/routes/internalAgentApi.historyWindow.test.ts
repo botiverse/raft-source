@@ -28,7 +28,7 @@ useStripeBillingConfigured();
 
 const NOTE = "Older messages are hidden: this server is on the Free plan, which keeps the last 30 days. Upgrading to Pro restores the full history.";
 /** The note as a client that can post an upgrade card reads it in #history-window, outside its cooldown. */
-const NOTE_WITH_CARD = `${NOTE} If someone here needs these older messages, you can offer an upgrade card: pipe {"type":"plan:upgrade","gate":"history_30d","reason":"<one sentence: why they need the older messages>"} into raft action prepare --target "#history-window" (a heredoc, as with raft message send).`;
+const NOTE_WITH_CARD = `${NOTE} If someone here needs these older messages, you can offer an upgrade card: pipe {"type":"plan:upgrade","gate":"history_30d","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"} into raft action prepare --target "#history-window" (a heredoc, as with raft message send).`;
 const BY_ID = "This message is older than the 30-day history on the Free plan. Upgrading to Pro restores the full history.";
 
 /** What the current CLI declares in `X-Raft-Client-Capabilities`, guide-app tokens aside; MANUAL_CONTEXT_CAPABILITY alone is an older CLI's. */

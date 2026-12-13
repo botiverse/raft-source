@@ -21,6 +21,8 @@
  *    frames, `about`, one `attachment` frame and its `Download:` sentence per
  *    attachment, one `task` frame per task, the `Reply:` sentence. A `value`
  *    frame stands directly after the header or the frame whose slot failed.
+ *    A system message's quoted values (agentText/systemParts.ts) are `value`
+ *    frames too, `of=msg`, after the header's own.
  *    A header is printed only through formatRaftFrameHeader; someone else's
  *    text only as content lines, cut at every break character and otherwise
  *    unchanged.
@@ -40,13 +42,17 @@
  * own header marked the same way (formatRaftRowHeader); no program reads
  * frames there, the marker is for the agent.
  *
- * Today's writing prints some of Raft's own values after the body (an
+ * "Today's writing" here and in the writers is the writing from before the
+ * switch (RAFT_MESSAGE_FRAMES_WRITING, on): what a message that cannot be
+ * framed still gets, and what `frames` false prints. It prints some of
+ * Raft's own values after the body (an
  * attachment's id, a task's number, status and assignee, a task ref, the
  * lineage id). Each goes through raftOneLineValue: one that holds a line
  * break prints `?`, so nothing of it can start a line of its own.
  */
 
 import { formatHint, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
+import { MESSAGE_FRAMES_CAPABILITY } from "../knowledgeContext";
 import { RAFT_REF_CHANNEL_NAME_PATTERN, RAFT_REF_TASK_NUMBER_PATTERN, RAFT_REF_USER_NAME_PATTERN } from "../raftRefs";
 import {
   formatRaftFrameContentLine,
@@ -63,14 +69,13 @@ import {
   RAFT_FRAME_TASK_STATUS_RE,
   RAFT_FRAME_VIEW_LABEL,
   RAFT_FRAME_WORKER_ID_RE,
+  RAFT_HEADER_UNPRINTABLE,
   RAFT_MESSAGE_FRAMES_FIELD,
   RAFT_MESSAGE_FRAMES_MARKER,
+  RAFT_MESSAGE_FRAMES_WRITING,
   raftMessageHeaderHasFrames,
   splitRaftFrameLines,
 } from "./attachedFrames";
-
-/** What a header slot prints when its value fails its type and the slot has no id-only form to fall back to. */
-export const RAFT_HEADER_UNPRINTABLE = "?";
 
 const SHORT_OR_FULL_ID = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?";
 // A DM peer: a name (any script, as NAME_REGEX allows; dots for built-in app
@@ -112,7 +117,13 @@ const HEADER_POSTED_BY_RE = /^[a-z][a-z_]*$/;
 export type RaftMessageHeaderSlot = { key: string; value: string; legal: boolean; whenIllegal: "keep" | "mask" | "omit" };
 
 /** A text that could not stand in a header: printed as a `value` frame, `of` the kind of header it was for (`msg`, `task`, `attachment`). */
-export type RaftValueFrame = { of: string; key: string; text: string };
+export type RaftValueFrame = {
+  of: string;
+  key: string;
+  text: string;
+  /** A system message's quoted value whose key stands more than once (agentText/systemParts.ts): which one, from 1. Printed `n=<int>`. */
+  n?: number;
+};
 
 /** The four slots every message header starts with, in the order every reader expects, each tested here. */
 export function raftMessageHeaderLeadSlots(input: { target: string; msg: string; time: string; type: string }): RaftMessageHeaderSlot[] {
@@ -124,12 +135,20 @@ export function raftMessageHeaderLeadSlots(input: { target: string; msg: string;
   ];
 }
 
+/** What `delegated_by=` reads when the assistant has no current handle: the word today's writing has for an assignee Raft cannot name. */
+export const RAFT_DELEGATED_BY_UNRESOLVED = "<unresolved>";
+
 /**
  * `delegated_by=@name` (RFC 077). The name is a handle or the slot prints
  * `?`, in today's writing too: an unchecked name with a space in it would add
- * fields of its own to the header (` frames=1` among them).
+ * fields of its own to the header (` frames=1` among them). An assistant the
+ * Server marks as not a live account (`delegated_by.no_current_handle`) reads
+ * `delegated_by=<unresolved>`, in both writings: its name is no one's handle
+ * now (a deleted agent's handle may be another agent's), so the name is never
+ * printed; that an assistant sent the message for its owner still is.
  */
-export function raftDelegatedBySlot(name: string | null | undefined): RaftMessageHeaderSlot[] {
+export function raftDelegatedBySlot(name: string | null | undefined, noCurrentHandle?: unknown): RaftMessageHeaderSlot[] {
+  if (noCurrentHandle === true) return [{ key: "delegated_by", value: RAFT_DELEGATED_BY_UNRESOLVED, legal: true, whenIllegal: "mask" }];
   if (!name) return [];
   const value = `@${name}`;
   return [{ key: "delegated_by", value, legal: isRaftFrameHandle(value), whenIllegal: "mask" }];
@@ -141,8 +160,13 @@ export function raftPostedBySlot(postedBy: string | null | undefined): RaftMessa
   return [{ key: "posted_by", value: postedBy, legal: HEADER_POSTED_BY_RE.test(postedBy), whenIllegal: "omit" }];
 }
 
-/** Whether a text holds a character a reader breaks a line on (RAFT_FRAME_BREAKS). */
-function holdsLineBreak(text: string): boolean {
+/**
+ * Whether a text holds a character a reader breaks a line on
+ * (RAFT_FRAME_BREAKS). The one test of it: a writer that must also leave out
+ * what it builds from such a value (an inbox row's commands) asks here, and
+ * prints through raftOneLineValue.
+ */
+export function raftHoldsLineBreak(text: string): boolean {
   // The wire is untyped JSON: whatever came is tested as the text it prints as.
   for (const char of String(text)) if (RAFT_FRAME_BREAKS.has(char.codePointAt(0)!)) return true;
   return false;
@@ -157,7 +181,7 @@ function holdsLineBreak(text: string): boolean {
  * string is tested as the text it prints as, and returned as it came.
  */
 export function raftOneLineValue<T>(value: T): T | typeof RAFT_HEADER_UNPRINTABLE {
-  return holdsLineBreak(value as string) ? RAFT_HEADER_UNPRINTABLE : value;
+  return raftHoldsLineBreak(value as string) ? RAFT_HEADER_UNPRINTABLE : value;
 }
 
 /**
@@ -166,7 +190,7 @@ export function raftOneLineValue<T>(value: T): T | typeof RAFT_HEADER_UNPRINTABL
  * row says `frames=1` unless Raft marked it.
  */
 export function raftRowHeaderValue(value: string): string {
-  return holdsLineBreak(value) || value.includes(`${RAFT_MESSAGE_FRAMES_FIELD}=`) ? RAFT_HEADER_UNPRINTABLE : value;
+  return raftHoldsLineBreak(value) || value.includes(`${RAFT_MESSAGE_FRAMES_FIELD}=`) ? RAFT_HEADER_UNPRINTABLE : value;
 }
 
 /**
@@ -181,7 +205,7 @@ export function raftRowHeaderValue(value: string): string {
  */
 export function formatRaftRowHeader(fields: readonly string[], frames: boolean): { header: string; framed: boolean } {
   const inner = fields.join(" ");
-  const framed = frames && !inner.includes("]") && !holdsLineBreak(inner) && !inner.includes(`${RAFT_MESSAGE_FRAMES_FIELD}=`);
+  const framed = frames && !inner.includes("]") && !raftHoldsLineBreak(inner) && !inner.includes(`${RAFT_MESSAGE_FRAMES_FIELD}=`);
   return { header: renderHeader(framed ? [inner, RAFT_MESSAGE_FRAMES_MARKER] : [inner]), framed };
 }
 
@@ -221,7 +245,7 @@ export function formatRaftMessageHeader(slots: readonly RaftMessageHeaderSlot[],
     }
   }
   const today = renderHeader(slots.flatMap((slot) => {
-    if (slot.legal || (slot.whenIllegal === "keep" && !holdsLineBreak(slot.value))) return [`${slot.key}=${slot.value}`];
+    if (slot.legal || (slot.whenIllegal === "keep" && !raftHoldsLineBreak(slot.value))) return [`${slot.key}=${slot.value}`];
     if (slot.whenIllegal === "keep") return [`${slot.key}=${RAFT_HEADER_UNPRINTABLE}`];
     return slot.whenIllegal === "mask" ? [`${slot.key}=${RAFT_HEADER_UNPRINTABLE}`] : [];
   }));
@@ -264,7 +288,8 @@ function contentLines(text: string): string[] {
 }
 
 function valueFrame(value: RaftValueFrame): string[] {
-  const header = formatRaftFrameHeader(RAFT_FRAME_KINDS.value, [["of", value.of], ["key", value.key]]);
+  const n = positiveInteger(value.n);
+  const header = formatRaftFrameHeader(RAFT_FRAME_KINDS.value, [["of", value.of], ["key", value.key], ...(n ? [["n", n] as const] : [])]);
   return header ? [header, ...contentLines(value.text)] : [];
 }
 
@@ -496,4 +521,15 @@ export function formatRaftUnderFrames(input: RaftUnderFramesInput): string[] {
     push(RAFT_FRAME_KINDS.cardStatus, [], [...contentLines(state), ...(detail ? contentLines(detail) : []), ...view]);
   }
   return lines;
+}
+
+/**
+ * What a client built with these writers declares in its
+ * `X-Raft-Client-Capabilities` (and a Computer in its `ready` capabilities):
+ * MESSAGE_FRAMES_CAPABILITY while the writers' switch
+ * (RAFT_MESSAGE_FRAMES_WRITING) is on, nothing while it is off. One
+ * derivation, so a build never declares a writing it does not print.
+ */
+export function messageFramesClientCapabilities(): string[] {
+  return RAFT_MESSAGE_FRAMES_WRITING ? [MESSAGE_FRAMES_CAPABILITY] : [];
 }

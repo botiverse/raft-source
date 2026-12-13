@@ -40,27 +40,38 @@ export function delegableSummaryTemplateFor(id: string): DelegableSummaryTemplat
   return Object.hasOwn(templates, id) ? templates[id]! : null;
 }
 
-/** The list's entry for a route, with its template; null when the route is not (or no longer) on the list. */
-export function delegableCardEntryForRoute(routeKey: string): DelegableCardEntry | null {
-  const all = routes();
-  if (!Object.hasOwn(all, routeKey)) return null;
-  const route = all[routeKey as DelegableRouteKey];
+/** The entry under `key`, with its template and the route it runs; null without a template. */
+function entryOf(key: string, route: DelegableCardRoute): DelegableCardEntry | null {
   const template = delegableSummaryTemplateFor(route.summaryTemplate);
-  return template ? { routeKey: routeKey as DelegableRouteKey, route, template } : null;
+  return template ? { routeKey: route.sharesRoute ?? key as DelegableRouteKey, route, template } : null;
+}
+
+/**
+ * The list's entry for a route, with its template; null when the route is not (or no longer) on the list. Where two
+ * entries run one route (PATCH /api/channels/:id: channel:update and channel:set_visibility), `operation` picks one;
+ * without it, the first.
+ */
+export function delegableCardEntryForRoute(routeKey: string, operation?: string): DelegableCardEntry | null {
+  for (const [key, route] of Object.entries(routes())) {
+    if ((route.sharesRoute ?? key) !== routeKey) continue;
+    if (operation !== undefined && route.operation.name !== operation) continue;
+    return entryOf(key, route);
+  }
+  return null;
 }
 
 /** Every entry with its template, in the list's order (entries without one are left out, as prepare refuses them). */
 export function delegableCardEntries(): DelegableCardEntry[] {
-  return Object.keys(routes()).flatMap((routeKey) => {
-    const entry = delegableCardEntryForRoute(routeKey);
+  return Object.entries(routes()).flatMap(([key, route]) => {
+    const entry = entryOf(key, route);
     return entry ? [entry] : [];
   });
 }
 
 /** The entry whose operation an agent named; null when no entry declares it. */
 export function delegableCardEntryForOperation(name: string): DelegableCardEntry | null {
-  for (const [routeKey, route] of Object.entries(routes())) {
-    if (route.operation.name === name) return delegableCardEntryForRoute(routeKey);
+  for (const [key, route] of Object.entries(routes())) {
+    if (route.operation.name === name) return entryOf(key, route);
   }
   return null;
 }

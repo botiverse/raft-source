@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 // External Agent inbox push: a signed NOTICE (`raft-agent-inbox-notice.v1`),
 // the external counterpart of a managed agent's "Inbox update". It says which
 // conversations have new unread messages (target, counts, first/latest message
@@ -45,12 +46,14 @@ import {
   projectAgentInboxSnapshot,
   setClockInterval,
   setClockTimeout,
+  standardWebhookSecret,
   type AgentInboxTargetRow,
   type AgentMessage,
   type Tracer,
 } from "@botiverse/raft-shared";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
+import { standardWebhookHeaders } from "../lib/standardWebhooks";
 import { agentCredentials, agentInboxEventsPendingAcks, agentInboxPushRegistrations, agents, users } from "../db/schema";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { addTraceEvent, errorClassOf, runWithTraceSpan } from "../tracing/semanticTrace";
@@ -72,7 +75,6 @@ import {
 import { currentRaftTraceId, raftTraceIdHeaders } from "./externalRequestCorrelation";
 import * as messageService from "./messageService";
 import * as oauthService from "./oauthService";
-import { assistantOwnerPassesSso } from "./sso/ssoEnforcement";
 
 export const AGENT_INBOX_NOTICE_SCHEMA = "raft-agent-inbox-notice.v1";
 /** Consecutive 404/410 responses that disable a registration. */
@@ -382,7 +384,7 @@ export async function deleteAgentInboxPushRegistration(
  */
 export type AgentInboxNoticeTarget = Pick<AgentInboxTargetRow,
   "target" | "channelId" | "channelType" | "pendingCount" | "firstPendingMsgId" | "latestMsgId"
-  | "latestSenderName" | "latestExternalSender" | "latestSenderType" | "flags"> & { latestSeq?: string };
+  | "latestSenderName" | "latestExternalSender" | "latestSenderType" | "latestSenderNoCurrentHandle" | "flags"> & { latestSeq?: string };
 
 export interface AgentInboxNotice {
   schema: typeof AGENT_INBOX_NOTICE_SCHEMA;
@@ -396,7 +398,8 @@ export interface AgentInboxNotice {
 
 const NOTICE_TARGET_KEYS = [
   "target", "channelId", "channelType", "pendingCount", "firstPendingMsgId", "latestMsgId",
-  "latestSenderName", "latestExternalSender", "latestSenderType", "flags",
+  // The mark goes with the name: `latestSenderName` alone would read as a handle (the notice's `text` prints the fixed word from the same row).
+  "latestSenderName", "latestExternalSender", "latestSenderType", "latestSenderNoCurrentHandle", "flags",
 ] as const satisfies readonly (keyof AgentInboxNoticeTarget & keyof AgentInboxTargetRow)[];
 
 function toNoticeTarget(row: AgentInboxTargetRow): AgentInboxNoticeTarget {
@@ -596,8 +599,6 @@ async function loadRegistrationAuthority(agentId: string, executor: DatabaseExec
     runtime: agents.runtime,
     agentServerId: agents.serverId,
     agentDeletedAt: agents.deletedAt,
-    assistantPausedAt: agents.assistantPausedAt,
-    assistantOwnerUserId: agents.assistantOwnerUserId,
     creatorType: agents.creatorType,
     creatorId: agents.creatorId,
   }).from(agentInboxPushRegistrations)
@@ -617,7 +618,7 @@ async function loadRegistrationAuthority(agentId: string, executor: DatabaseExec
     row.credentialRevokedByUserId === ownerId
     || (row.credentialRevokedByUserId === null && row.credentialCreatedByUserId === ownerId)
   ));
-  return { registration: row.registration, disabledReason, ownerRevoked, paused: row.assistantPausedAt !== null, assistantOwnerUserId: row.assistantOwnerUserId };
+  return { registration: row.registration, disabledReason, ownerRevoked };
 }
 
 /** The enabled registration and its live delivery authority, or why it may not push. */
@@ -708,12 +709,17 @@ async function postNotice(
       endpointUrl: registration.endpointUrl,
       body,
       timeoutMs: REQUEST_TIMEOUT_MS,
+      // An agent's own endpoint, not an App's: no App id on the refusal log line.
+      context: { appId: null, serverId: registration.serverId },
       headers: {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(body, "utf8").toString(),
         "user-agent": "Raft-Agent-Inbox/2.0",
         "x-raft-delivery-id": notice.noticeId,
         "x-raft-signature-256": signAgentInboxPushBody(secret, body),
+        // Standard Webhooks (#proj-apps:#153), same key: the id is the
+        // notice's own. A retry renders a new notice (new id, newer targets).
+        ...standardWebhookHeaders(body, notice.noticeId, Math.floor(Date.parse(notice.occurredAt) / 1000), standardWebhookSecret(secret)),
         // This notice span's trace id, for the receiver to log (correlation);
         // omitted when no tracer records the span.
         ...raftTraceIdHeaders(traceId),
@@ -740,7 +746,7 @@ export type AgentInboxNoticeMode = "direct" | "retry" | "sweep";
 export type AgentInboxNoticeSweepReason = "new" | "remind";
 
 export interface AgentInboxNoticeResult {
-  outcome: "delivered" | "rejected" | "bad_request" | "retry" | "backoff" | "disabled" | "paused" | "unregistered" | "nothing_to_send";
+  outcome: "delivered" | "rejected" | "bad_request" | "retry" | "backoff" | "disabled" | "unregistered" | "nothing_to_send";
   /** When a failed notice should be tried again (in-memory retry on this replica). */
   retryInMs?: number;
 }
@@ -778,21 +784,6 @@ export async function sendAgentInboxNotice(input: {
     });
     if (notify && notifyCause) await notifyOwnerOfDisable(input.notifyOwner, input.agentId, notifyCause);
     return { outcome: "disabled" };
-  }
-  // A personal assistant an admin paused: nothing wakes it. Not a disable: the
-  // unread stays and the sweep announces it once its owner starts it again.
-  if (sendable.paused) {
-    addTraceEvent("agent_inbox_push.paused");
-    return { outcome: "paused" };
-  }
-  // A personal assistant acts as its owner: while the owner's require-SSO refuses them, nothing
-  // wakes it either (RFC 083 §6.2). Like a pause: the unread stays, and a later send announces it.
-  if (sendable.assistantOwnerUserId) {
-    const [owner] = await executor.select({ email: users.email }).from(users).where(eq(users.id, sendable.assistantOwnerUserId));
-    if (owner && !(await assistantOwnerPassesSso({ userId: sendable.assistantOwnerUserId, email: owner.email }, executor)).ok) {
-      addTraceEvent("agent_inbox_push.owner_sso_required");
-      return { outcome: "paused" };
-    }
   }
   // Only third-party events that expired while waiting: nothing left to announce.
   input.pending.dropExpired(now.getTime());
@@ -1065,8 +1056,6 @@ export async function sweepAgentInboxNotices(input: {
       .where(and(
         isNull(t.disabledAt),
         sql`(${t.consecutiveFailures} = 0 OR ${t.nextAttemptAt} <= ${now.toISOString()}::timestamptz)`,
-        // A paused assistant is not woken (sendAgentInboxNotice refuses too).
-        sql`NOT EXISTS (SELECT 1 FROM ${agents} a WHERE a.id = ${t.agentId} AND a.assistant_paused_at IS NOT NULL)`,
         ...(input.agentIds ? [sql`${t.agentId} IN ${input.agentIds}`] : []),
       ))
       .limit(SWEEP_BATCH_SIZE);
@@ -1168,8 +1157,6 @@ export async function probeDisabledAgentInboxPushRegistrations(input: {
     eq(t.disabledReason, "endpoint_rejected"),
     isNull(t.probeStoppedAt),
     probeDue(clock()),
-    // A paused assistant is not woken; its probe waits until it is started again.
-    sql`NOT EXISTS (SELECT 1 FROM ${agents} a WHERE a.id = ${t.agentId} AND a.assistant_paused_at IS NOT NULL)`,
     ...(input.agentIds ? [sql`${t.agentId} IN ${input.agentIds}`] : []),
   )).limit(SWEEP_BATCH_SIZE);
   for (const { id, agentId } of due) {
@@ -1314,8 +1301,7 @@ export function startAgentInboxPushWorker(input: {
     } finally {
       state.inFlight = false;
     }
-    // Paused: dropped here; the sweep announces what is still unread once the owner starts it again.
-    if (result.outcome === "delivered" || result.outcome === "disabled" || result.outcome === "paused" || result.outcome === "unregistered" || result.outcome === "nothing_to_send") {
+    if (result.outcome === "delivered" || result.outcome === "disabled" || result.outcome === "unregistered" || result.outcome === "nothing_to_send") {
       if (result.outcome !== "delivered") state.pending = new PendingNotice();
       if (!state.pending.empty) void send(agentId, "direct");
       else if (state.retryTimer === null) states.delete(agentId);
@@ -1345,7 +1331,9 @@ export function startAgentInboxPushWorker(input: {
   };
   input.agentOrchestrator.on("external-inbox-delivered", onDelivered);
 
+  const ready = primaryJobReady();
   const sweep = (agentIds?: readonly string[]) => {
+    if (!ready()) return;
     if (sweeping && !agentIds) return;
     if (!agentIds) sweeping = true;
     sweepAgentInboxNotices({
@@ -1368,7 +1356,7 @@ export function startAgentInboxPushWorker(input: {
   // so its unread is announced.
   let probing = false;
   const probe = () => {
-    if (probing) return;
+    if (!ready() || probing) return;
     probing = true;
     probeDisabledAgentInboxPushRegistrations({
       post: input.post,

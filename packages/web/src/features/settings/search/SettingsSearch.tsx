@@ -79,7 +79,7 @@ export function SettingsSearch({
     input.focus();
     if (document.activeElement !== input) return false;
     input.select();
-  }, { enabled: inSettings, ambient: true });
+  }, { enabled: inSettings, ambient: true, phase: "bubble" });
 
   // A jump from the keyboard also moves focus to the setting (states.md#located);
   // the page can't tell Enter in this field from typing, so it is told.

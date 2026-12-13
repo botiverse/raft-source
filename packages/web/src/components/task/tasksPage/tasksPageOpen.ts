@@ -7,7 +7,8 @@ import { useThreadStore } from "../../../store/threadStore";
 import { useProfileStore } from "../../../store/profileStore";
 import { useUIStore } from "../../../store/uiStore";
 import { useLegacyTaskPanelStore } from "../../../store/legacyTaskPanelStore";
-import { directTaskConversationChannelId } from "../../../utils/taskConversation";
+import { openObject } from "../../../workspace/openObject";
+import { taskObjectRefOf } from "../openTaskObject";
 import { useOpenTask } from "../useOpenTask";
 
 /**
@@ -31,11 +32,7 @@ export function useOpenTaskOnTasksPage(): (task: Task) => void {
     useUIStore.getState().setTaskFocus(null);
     // Swapping what is open drops a thread of the previous one.
     useThreadStore.getState().closeThread();
-    useThreadStore.getState().openTaskConversation({
-      taskId: task.id,
-      parentChannelId: task.channelId,
-      conversationChannelId: directTaskConversationChannelId(task),
-    });
+    openObject(taskObjectRefOf(task), { from: "list", list: "tasks" });
     useSearchContentStore.getState().open({ kind: "task", id: task.id });
   }, [openElsewhere]);
 }
@@ -48,7 +45,12 @@ export function useTasksPageOpenTaskId(): string | null {
 /** A task's row (the list) or card (the board) on the Tasks page, inside `root`. */
 export function tasksPageRowOf(root: ParentNode, taskId: string): HTMLElement | null {
   const id = CSS.escape(taskId);
-  return root.querySelector<HTMLElement>(`[data-task-id="${id}"], [data-task-virtual-key="${id}"]`);
+  return root.querySelector<HTMLElement>(`[data-task-id="${id}"]`);
+}
+
+/** What scrolls a row up and down: its board column's own scroller (BoardColumnCards), else the page's. */
+function rowScroller(row: HTMLElement, page: HTMLElement): HTMLElement {
+  return row.closest<HTMLElement>("[data-task-column-scroller]") ?? page;
 }
 
 /** How long after a task opens the list keeps its row in place while the row re-lays out around it. */
@@ -67,21 +69,22 @@ export function useKeepOpenedRowInPlace(
   openTaskId: string | null,
   enabled: boolean,
 ): (taskId: string) => void {
-  const heldRef = useRef<{ taskId: string; offset: number } | null>(null);
+  const heldRef = useRef<{ taskId: string; offset: number; scroller: HTMLElement } | null>(null);
   const hold = useCallback((taskId: string) => {
     const root = rootRef.current;
-    const scroller = scrollRef.current;
-    const row = root && scroller ? tasksPageRowOf(root, taskId) : null;
-    heldRef.current = row && scroller ? { taskId, offset: row.getBoundingClientRect().top - scroller.getBoundingClientRect().top } : null;
+    const page = scrollRef.current;
+    const row = root && page ? tasksPageRowOf(root, taskId) : null;
+    const scroller = row && page ? rowScroller(row, page) : null;
+    heldRef.current = row && scroller ? { taskId, offset: row.getBoundingClientRect().top - scroller.getBoundingClientRect().top, scroller } : null;
   }, [rootRef, scrollRef]);
 
   useLayoutEffect(() => {
     const held = heldRef.current;
     const root = rootRef.current;
-    const scroller = scrollRef.current;
     if (!held || held.taskId !== openTaskId) return undefined;
     heldRef.current = null;
-    if (!enabled || !root || !scroller) return undefined;
+    const scroller = held.scroller;
+    if (!enabled || !root || !scroller.isConnected) return undefined;
     let active = true;
     const place = () => {
       if (!active) return;
@@ -98,8 +101,8 @@ export function useKeepOpenedRowInPlace(
     const win = scroller.ownerDocument.defaultView;
     const resize = win && "ResizeObserver" in win ? new win.ResizeObserver(place) : null;
     resize?.observe(scroller);
-    const content = scroller.firstElementChild;
-    if (content) resize?.observe(content);
+    // Its content: the page's content element, or a column's rows and what is around them.
+    for (const content of Array.from(scroller.children)) resize?.observe(content);
     const stop = () => {
       active = false;
       resize?.disconnect();

@@ -2,13 +2,15 @@ import { TASK_CREATE_STATUSES } from "@botiverse/raft-shared";
 import type { TaskCreateStatus } from "@botiverse/raft-shared";
 import { useCallback, useMemo, useState } from "react";
 import { useIntl } from "react-intl";
+import { useAgentStore } from "../../store/agentStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findStoredChannel } from "../../store/storedChannel";
 import type { TaskCreateDraft } from "../../store/taskStore";
-import { documentTitleChannelLabel } from "../../utils/browserDocumentTitle";
-import { useLoungeTitleForChannel } from "../agent/agentLounge";
+import { documentTitleChannelLabel } from "../../utils/documentTitleChannelLabel";
+import { loungeTitleFromAgents, useAgentLoungeEnabled, useLoungeTitleForChannel } from "../agent/agentLounge";
 import { canWriteTasksInChannel } from "./taskChannelWrite";
 import { TASK_STATUS_UI } from "./taskStatusUi";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /**
  * The create's refusals a person can act on, in their language; any other shows the server's sentence.
@@ -41,23 +43,35 @@ export interface CreateTaskChannelOption {
   label: string;
 }
 
-/** `#` is markup, not translatable copy. */
-function channelOptionLabel(name: string): string {
-  return `#${name}`;
-}
 
 /**
  * The channel a create goes in: `fixedChannelId`, or (the Tasks page) the one
- * picked among the person's own channels that are not archived, starting at
- * `defaultChannelId` when it is one of them.
+ * picked among the person's own channels that are not archived, then (while
+ * Lounges are on) the agents' Lounges held here where they may write tasks,
+ * each as "{Name}'s Lounge"; starting at `defaultChannelId` when it is one of
+ * them. Lounges not held here are not offered: the select has no search to
+ * find an agent's by.
  */
 export function useCreateTaskChannel(fixedChannelId: string | undefined, defaultChannelId: string | null) {
+  const { formatMessage } = useIntl();
   const allChannels = useChannelStore((s) => s.channels);
-  const channelOptions = useMemo<CreateTaskChannelOption[]>(() => (fixedChannelId ? [] : allChannels
-    .filter((channel) => (channel.type === "channel" || channel.type === "private" || channel.type === "joint")
-      && canWriteTasksInChannel(channel))
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map((channel) => ({ value: channel.id, label: channelOptionLabel(channel.name) }))), [allChannels, fixedChannelId]);
+  const loungeChannels = useChannelStore((s) => s.loungeChannels);
+  const loungesOn = useAgentLoungeEnabled();
+  const agents = useAgentStore((s) => s.agents);
+  const channelOptions = useMemo<CreateTaskChannelOption[]>(() => {
+    if (fixedChannelId) return [];
+    const rooms = allChannels
+      .filter((channel) => (channel.type === "channel" || channel.type === "private" || channel.type === "joint")
+        && canWriteTasksInChannel(channel))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((channel) => ({ value: channel.id, label: channelDisplayName(channel, { formatMessage }).label }));
+    const lounges = (loungesOn ? loungeChannels : [])
+      .flatMap((lounge) => (lounge.loungeAgentId && canWriteTasksInChannel(lounge)
+        ? [{ value: lounge.id, label: loungeTitleFromAgents(formatMessage, lounge.loungeAgentId, agents) }]
+        : []))
+      .sort((a, b) => a.label.localeCompare(b.label));
+    return [...rooms, ...lounges];
+  }, [agents, allChannels, fixedChannelId, formatMessage, loungeChannels, loungesOn]);
   const [pickedChannelId, setPickedChannelId] = useState<string | null>(
     () => (defaultChannelId && channelOptions.some((option) => option.value === defaultChannelId) ? defaultChannelId : null),
   );
@@ -69,10 +83,11 @@ export function useCreateTaskChannel(fixedChannelId: string | undefined, default
 
 /** How the app names `channelId`: `#name`, or `@peer` for a DM; null when it is not loaded (or no id). */
 export function useChannelLabel(channelId: string | undefined): string | null {
+  const { formatMessage } = useIntl();
   const loungeTitle = useLoungeTitleForChannel(channelId);
   return useChannelStore((s) => {
     if (!channelId) return null;
-    return documentTitleChannelLabel(findStoredChannel(s, channelId), loungeTitle);
+    return documentTitleChannelLabel(findStoredChannel(s, channelId), loungeTitle, formatMessage);
   });
 }
 

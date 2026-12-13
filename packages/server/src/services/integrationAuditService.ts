@@ -9,6 +9,13 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "app.registered",
   "app.updated",
   "app.client_key_changed",
+  // An App bot's handle followed its App's new client id on the event's
+  // Server, or was kept there because the new one fails a handle rule there
+  // (#proj-apps:#160, appBotIdentitySync.ts; reason: reserved,
+  // assistant_reserved, agent, alias, person, confusable). Written by the system for
+  // each Server the App's bots live on.
+  "app.bot_handle_changed",
+  "app.bot_handle_kept",
   "app.owner_transferred",
   // App Admin moved the App's home Server (public.app_admin_move_home_server,
   // human Botiverse owner/admin only): one event on each of the two Servers.
@@ -64,6 +71,16 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "mcp_connection.signed_out",
   "mcp_connection.agents_changed",
   "mcp_connection.members_can_connect_changed",
+  // The MCP account model (#wg-apps-ux:#61): an admin changed which Agents an App is not given to
+  // (PUT /api/mcp/apps/:appId/exclusions).
+  "mcp_app.exclusions_changed",
+  // #61 round 2: an App's shared accounts changed in a way that moves Agents: an admin made another
+  // one the default, removed one, or changed who is named on one.
+  "mcp_app.shared_accounts_changed",
+  // An MCP App added by its URL, still named after its host, took the name its server gave itself in
+  // the handshake of a completed sign-in (managedMcpAppServerName.ts). System actor; the requester is
+  // the person whose sign-in it was.
+  "mcp_app.renamed",
   "official_app.registry_created",
   "official_app.registry_updated",
   "official_app.registry_removed",
@@ -95,6 +112,12 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "private_share.link_revoked",
   "private_share.installed",
   "private_share.uninstalled",
+  // #wg-apps-ux:#48: the App's own Server removed it from a Server that used
+  // one of its share links (the App's side; that Server's side is
+  // private_share.uninstalled, reason removed_by_maker), and the App went back
+  // to "only this Server" (server_local).
+  "private_share.install_removed",
+  "app.made_server_local",
   "app.outbound_permission_requested",
   "app.outbound_permission_approved",
   "app.prompt_text_requested",
@@ -105,6 +128,7 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "installation.token_issued",
   "installation.setup_updated",
   "installation.bot_grant_updated",
+  "installation.server_admins_granted",
   "installation.legacy_import_grants_created",
   "assistant.send_as_owner",
   "assistant.send_as_owner.deleted",
@@ -120,6 +144,11 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // request's own id, which the route's own audit rows carry too.
   "action_card.request_run",
   "action_card.request_declined",
+  // A plain action card (shared PLAIN_ENDABLE_CARD_TYPES) ended without running: withdrawn by the agent
+  // that prepared it (actor: that agent), or closed by a person who could press it (actor: that person; a no).
+  // Requester the preparing agent, target the card, correlation id the card's message id.
+  "action_card.withdrawn",
+  "action_card.closed",
   // A personal assistant read its owner's own state (a `read` owner action); the tool only, never what it read.
   "assistant.owner_read",
   // The WeChat bridge (wechatBridgeService): a person's WeChat bound to their
@@ -129,6 +158,30 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   "assistant.wechat_disconnected",
   "assistant.wechat_token_stale",
   "assistant.wechat_messages_dropped",
+  // The Feishu bridge (feishuBridgeControlPlane.ts, closedServerPurgeFinish.ts;
+  // design "飞书 bridge MVP" 1.2): a customer's self-built app connected, its
+  // credentials replaced, disconnected, purged with its closed server, or its
+  // install needing new credentials. Only the registration, App ID, which
+  // credentials and their revisions; never a credential's value.
+  "im_bridge.feishu_credentials_set",
+  "im_bridge.feishu_credentials_replaced",
+  "im_bridge.feishu_disconnected",
+  "im_bridge.feishu_registration_purged",
+  "im_bridge.feishu_reauth_required",
+  // F6b: a pair's first enable, by an owner or admin who stated that Feishu approved
+  // im:message.group_msg (no API can show it): the actor is who stated it, the row's time when.
+  "im_bridge.feishu_pair_enabled",
+  // The owner's or admin's statement, once per connection, that Feishu approved im:message.group_msg (Tenny,
+  // #botiverse-raft-IM-bridge:367b2938 bcc9e2f2): the actor is who stated it, the row's time when, the target the
+  // registration. Linking a channel from channel settings enables with the connection's latest statement.
+  "im_bridge.feishu_group_msg_stated",
+  // A Raft channel linked to, unlinked from, paused or resumed with an IM conversation through the channel-level
+  // endpoints (routes/imBridgeChannel.ts, #botiverse-raft-IM-bridge:#87; gap list row 19), any provider: the actor
+  // is the owner or admin, the target the binding.
+  "im_bridge.link_created",
+  "im_bridge.link_removed",
+  "im_bridge.link_paused",
+  "im_bridge.link_resumed",
   // An External Agent's inbox push registration (agentInboxPushService.ts):
   // its endpoint and signing secret set or removed, by
   // the agent's own credential or by its runtime provider
@@ -161,11 +214,31 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // (agentVoiceService), required and written before the Computer is asked.
   // Who, which agent, when and through which App; never the question or answer.
   "agent.voice_question_asked",
+  // Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97): who called,
+  // which agent, Computer, start/end timestamps, duration, and end reason.
+  // Never the SDP, audio, or transcript text.
+  "agent.codex_realtime_call_started",
+  "agent.codex_realtime_call_ended",
   // Worker v1: a person pressed Stop on one of an agent's Workers in its Workers
   // panel (POST /api/agents/:id/workers/:worker/stop, routes/agents.ts): actor the
   // person, target the agent, written for every attempt that passed the
   // permission checks, whatever its end. Never the Worker's text.
   "agent.worker_stopped",
+  // App Admin's pending review summary (#proj-apps:#147; written by
+  // public.app_admin_review_summary, migration app_admin_review_summary): every call, on Botiverse, by a
+  // Botiverse owner or admin (person or agent), or an agent of /raft
+  // (success, metadata the counts), or anyone else (failure, refusal not_allowed).
+  // Counts only.
+  "app_admin.review_summary_read",
+  // Batch migration card (#wg-agent-migration:#31 contract §7, agentMigrationBatch.ts): an agent
+  // prepared a list of moves (actor the agent), a person confirmed it (actor the person,
+  // requester the preparing agent), a person stopped it, and it ended (completed,
+  // stopped_on_failure, cancelled or expired). Each move also records its own
+  // migration_started operator event with the batch and the preparer.
+  "agent.migration_batch_prepared",
+  "agent.migration_batch_confirmed",
+  "agent.migration_batch_stopped",
+  "agent.migration_batch_finished",
   // A hold ended `expired` (agentRuntimeApprovalService): whether any card of it ever reached a decider.
   "agent_runtime.approval_ended",
   // Server-wide audit (#wg-rbac): high-impact server actions share this table.
@@ -204,6 +277,13 @@ export const INTEGRATION_AUDIT_EVENT_TYPES = [
   // demoted or gone, grantee or target changed) write nothing: no row changes.
   "agent.context_view_granted",
   "agent.context_view_grant_revoked",
+  // An agent state-history grant (#wg-rbac:#142): a server owner or admin let
+  // one agent read another's state history, or an owner, admin or the target's
+  // creator revoked it. No longer written (the reader agent's own server role
+  // decides now, services/agentStateHistoryService.ts); kept so rows already
+  // written still validate. Each read is in agent_state_reads.
+  "agent.state_read_granted",
+  "agent.state_read_grant_revoked",
   // Which agents an installed App reaches (#proj-apps:#102, oauthService):
   // one agent's switch for one App turned on or off by a person (actor the
   // person, subject the agent; `actingAs` admin or creator, `before`/`after`
@@ -382,9 +462,13 @@ export function serverAuditContextMetadata(context: ServerAuditContext | null | 
 const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly string[]> = {
   "app.registered": ["appType", "clientKey", "name", "hasReturnUrl", "hasHomepageUrl", "hasAgentManifestUrl"],
   // linkPreview/reason/takeover: a link preview registration suspended, resumed or taken over (domain proof rechecks).
-  "app.updated": ["changedFields", "clientKey", "appType", "linkPreview", "reason", "takeover"],
+  // origin: the App's own registered origin a per-origin change is about (one removed, taken over, or whose proof
+  // failed; #proj-apps:#159), so its owner knows which domain to fix. Never another App's, never a link.
+  "app.updated": ["changedFields", "clientKey", "appType", "linkPreview", "reason", "takeover", "origin"],
   // RFC 084 §4: clientKey is the new id; previousKeyKept says the old one stayed an alias.
   "app.client_key_changed": ["clientKey", "previousClientKey", "newClientKey", "previousKeyKept"],
+  "app.bot_handle_changed": ["clientKey", "installationId", "previousHandle", "handle"],
+  "app.bot_handle_kept": ["clientKey", "installationId", "previousHandle", "handle", "wantedHandle", "reason"],
   "app.owner_transferred": ["clientKey", "previousOwnerType", "previousOwnerId", "nextOwnerType", "nextOwnerId", "recovery", "ownershipOutcome", "actorAuthority"],
   // The home move (#proj-apps:#90): both Servers, the old home's installation choice, the manager
   // fields before and after, the maintainer rows revoked, the reason and the preview's fingerprint.
@@ -420,19 +504,34 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // connectionCreatedBy / byConnectionCreator: who added the Connection, and whether that is the
   // actor (an admin pinning Agents to a shared Connection someone else added shows as false).
   "mcp_connection.created": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "authKind", ...SERVER_AUDIT_CONTEXT_KEYS],
-  "mcp_connection.signed_in": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "authKind", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // completedVia: "app" when the desktop app finished the sign-in (#proj-desktop:#63); absent otherwise.
+  // replaced/replacedConnectionId: the shared account signed in again on a new Connection, swapped in
+  // for this one (deleted with its tokens; #proj-apps:#143).
+  "mcp_connection.signed_in": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "authKind", "completedVia", "replaced", "replacedConnectionId", ...SERVER_AUDIT_CONTEXT_KEYS],
   // revokedBy: who deleted a member's own Connection, when not its owner; agentIds: the Agents it was given to; reason: e.g. member_left.
   "mcp_connection.deleted": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", "wasServerDefault", "agentIds", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
   "mcp_connection.signed_out": ["appId", "appName", "connectionId", "ownerKind", "ownerUserId", "revokedBy", "agentIds", ...SERVER_AUDIT_CONTEXT_KEYS],
   // granted_by: who chose; added/removed: Agent ids; moved_from: [{ agentId, connectionId, ownerKind, ownerUserId }]
   // for each added Agent that used another Connection's this way before; allAgents: the shared
-  // default set (true) or given up (false); via: agents_api | assignments | sign_in | default (PUT
+  // default set (true) or given up (false); via: agents_api | assignments | sign_in | request_card ("Use my
+  // account" on a card asking that person) | owner_changed (an account deletion handed the agent to a
+  // new owner, ending accounts others lent it; system actor) | default (PUT
   // /apps/:appId/default) | api_key (an API-key Connection created as the default).
   "mcp_connection.agents_changed": [
     "appId", "appName", "connectionId", "ownerKind", "ownerUserId", "granted_by", "added", "removed", "moved_from",
     "allAgents", "connectionCreatedBy", "byConnectionCreator", "via", ...SERVER_AUDIT_CONTEXT_KEYS,
   ],
   "mcp_connection.members_can_connect_changed": ["appId", "appName", "enabled", "previous", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // added / removed: the Agents newly excluded and no longer excluded.
+  "mcp_app.exclusions_changed": ["appId", "appName", "added", "removed", "layered", "setBy", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // action: default_changed | removed | agents_changed. accountId / previousDefaultAccountId: Connection
+  // ids. changedAccount / lostAccess: every Agent (ids) that moved to another account / to none.
+  // excludedNamedDropped (default_changed): named Agents of the new default an admin excluded from the
+  // default, so their named row went and the default doesn't reach them. added / removed: the Agents
+  // named on the account.
+  "mcp_app.shared_accounts_changed": ["appId", "appName", "action", "accountId", "previousDefaultAccountId", "changedAccount", "lostAccess", "excludedNamedDropped", "added", "removed", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // appName: the new name; previousName: the host it replaced; reason: server_info.
+  "mcp_app.renamed": ["appId", "appName", "previousName", "reason", ...SERVER_AUDIT_CONTEXT_KEYS],
   "official_app.registry_created": ["clientKey", "publisherServerId", "revision", "autoInstall", "status", "purpose"],
   "official_app.registry_updated": ["clientKey", "publisherServerId", "revision", "autoInstall", "status", "purpose", "changedFields"],
   "official_app.registry_removed": ["clientKey", "publisherServerId", "revision", "autoInstall", "status", "purpose"],
@@ -475,6 +574,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "private_share.link_revoked": ["clientKey", "shareLinkId", "targetServerSlug"],
   "private_share.installed": ["clientKey", "shareLinkId", "sourceServerId", "targetServerId"],
   "private_share.uninstalled": ["clientKey", "targetServerId", "revokedGrantCount", "revokedTokenCount", "deniedPendingRequestCount", "reason"],
+  // Never whether anything was installed: the maker's answer is the same either way.
+  "private_share.install_removed": ["clientKey", "shareLinkId"],
+  "app.made_server_local": ["clientKey", "revokedLinkCount", "cardButtonsKeptOff"],
   "app.outbound_permission_requested": ["clientKey", "revision", "state", "groupCount", "eventCount", "invalidatedInstallationCount"],
   "app.outbound_permission_approved": ["clientKey", "revision", "groupCount", "eventCount"],
   "app.prompt_text_requested": ["revision"],
@@ -485,6 +587,9 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "installation.setup_updated": ["installationId", "setupRevision", "status"],
   "installation.token_issued": ["clientKey", "installationId", "grantRevision", "audience", "expiresAt"],
   "installation.bot_grant_updated": ["clientKey", "installationId", "botGrant"],
+  // #proj-apps:#137: the installation's approved groups gained `server_admins`
+  // (the owners/admins list); `via` is the path that approved it.
+  "installation.server_admins_granted": ["clientKey", "installationId", "grantRevision", "via"],
   "installation.legacy_import_grants_created": ["installationId", "grantCount", "scopes"],
   // RFC 077: never the message text.
   "assistant.send_as_owner": ["messageId", "channelId", "channelType", "errorCode"],
@@ -499,13 +604,35 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // Actor: the assistant; subject: its owner.
   // A confirmed (confirm-tier) action also says who asked (`via`, the assistant), that the owner
   // confirmed it, on which card, and the route's status (assistantOwnerActionCards.ts).
-  "assistant.owner_action": ["action", "tool", "targetId", "previousValue", "nextValue", "via", "confirmed", "cardMessageId", "status"],
+  "assistant.owner_action": ["action", "tool", "targetId", "previousValue", "nextValue", "via", "confirmed", "cardMessageId", "status", "asOwner", "emoji"],
   "action_card.request_run": ["cardMessageId", "operation", "route", "attempt", "preparerAgentId", "outcome", "routeStatus", "routeCode", "dispatchRequestId"],
   "action_card.request_declined": ["cardMessageId", "operation", "route", "attempt", "preparerAgentId", "outcome"],
+  "action_card.withdrawn": ["cardMessageId", "actionType", "preparerAgentId"],
+  "action_card.closed": ["cardMessageId", "actionType", "preparerAgentId"],
   "assistant.owner_read": ["action", "tool"],
   // WeChat bridge: Raft ids, a reason and counts only. Never an iLink id, a
   // token or message text. Subject: the owner; target: the binding.
   "assistant.wechat_bound": ["agentId", "channelId", "replacedBinding"],
+  // credentials: [{ purpose, revision }]; reconnected: an earlier disabled registration of the same App reused.
+  "im_bridge.feishu_credentials_set": ["registrationId", "providerAppId", "credentials", "reconnected", "connectionEpoch"],
+  "im_bridge.feishu_credentials_replaced": ["registrationId", "providerAppId", "credentials"],
+  // bindingsRevoked: the pairs this disconnect ended.
+  "im_bridge.feishu_disconnected": ["registrationId", "providerAppId", "connectionEpoch", "bindingsRevoked"],
+  "im_bridge.feishu_registration_purged": ["registrationId", "providerAppId", "reason"],
+  // reason: why Feishu refused the credentials (an error code, never its text).
+  "im_bridge.feishu_reauth_required": ["registrationId", "providerAppId", "installId", "reason", "credentials"],
+  // groupMsgApprovalConfirmed: always true (enable refuses without it); bindingEpoch: the pair's epoch after;
+  // groupMsgStatementEventId: the connection's im_bridge.feishu_group_msg_stated row it enabled with (channel settings'
+  // link), absent when the statement was the request's own.
+  "im_bridge.feishu_pair_enabled": ["registrationId", "providerAppId", "bindingId", "channelId", "bindingEpoch", "groupMsgApprovalConfirmed", "groupMsgStatementEventId"],
+  // connectionEpoch: the connection the statement covers (a reconnection needs a new one).
+  "im_bridge.feishu_group_msg_stated": ["registrationId", "providerAppId", "connectionEpoch"],
+  // provider: slack | feishu; providerConversationId: the IM's channel or group id; bindingEpoch: the binding's epoch after.
+  // replacedBindingId: a link created in place of another, in the same transaction (#87 option A): that binding.
+  "im_bridge.link_created": ["provider", "bindingId", "channelId", "providerConversationId", "bindingEpoch", "replacedBindingId"],
+  "im_bridge.link_removed": ["provider", "bindingId", "channelId", "providerConversationId", "bindingEpoch"],
+  "im_bridge.link_paused": ["provider", "bindingId", "channelId", "providerConversationId", "bindingEpoch"],
+  "im_bridge.link_resumed": ["provider", "bindingId", "channelId", "providerConversationId", "bindingEpoch"],
   // reason: user | owner_departed | account_deletion | assistant_archived | server_deleted | flag_off.
   "assistant.wechat_disconnected": ["agentId", "reason"],
   "assistant.wechat_token_stale": ["agentId", "errorCode"],
@@ -553,7 +680,8 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // sessionSource: minted with a person's session (POST /api/agents/:id/credentials), which kind (`web_session`,
   // or `device_session` for a device login's, which is not gated by step-up). Its family id is trace-only.
   // via/expiresAt: a Computer's runner credential renewal (`via: "runner_renewed"`, recordRunnerCredentialRenewed).
-  "agent_credential.issued": ["agentId", "credentialId", "scopes", "issuedVia", "viaBootstrapToken", "machineId", "bootstrapTokenId", "replacedCredentialId", "sessionSource", "via", "expiresAt", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // deliveredToAgentId/cardMessageId: an agent:create_external card's login, claimed by the agent that proposed it (externalAgentCardService.ts).
+  "agent_credential.issued": ["agentId", "credentialId", "scopes", "issuedVia", "viaBootstrapToken", "machineId", "bootstrapTokenId", "replacedCredentialId", "sessionSource", "via", "expiresAt", "deliveredToAgentId", "cardMessageId", ...SERVER_AUDIT_CONTEXT_KEYS],
   // computerId/via: revoked with the Computer that minted it (computerKeyRevocation.ts), through its revoke link, the web or its detach.
   // grantId/trigger: revoked because the web session that approved its device-login grant was security-revoked (approverSessionGrants.ts).
   // departureReason: revoked with its Computer because the person who attached it left or was removed from the server, or asked to delete their account (`via: "member_removed"`).
@@ -568,12 +696,23 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   // Ids, the outcome (`ok` or a failure reason), decompressed bytes (ok only), runtime and duration.
   "agent.context_viewed": ["agentId", "messageId", "machineId", "viewerType", "outcome", "bytes", "runtime", "durationMs", ...AGENT_CONTEXT_QUERY_AUDIT_KEYS],
   "agent.voice_question_asked": ["agentId", "machineId"],
+  "agent.codex_realtime_call_started": ["callId", "agentId", "machineId", "startedAt"],
+  "agent.codex_realtime_call_ended": ["callId", "agentId", "machineId", "startedAt", "endedAt", "durationMs", "endReason"],
   // worker (`w1`); result: the Computer's outcome (stopped / not_found) or the request's end without one
   // (computer_offline / workers_snapshot_stale / computer_upgrade_required / computer_timeout / request_failed).
   "agent.worker_stopped": ["agentId", "machineId", "worker", "result"],
+  "app_admin.review_summary_read": ["counts", "refusal"],
+  // Ids and counts only: the batch, how many moves, the manifest hash; its end state and the items' outcomes.
+  "agent.migration_batch_prepared": ["batchId", "items", "manifestSha256"],
+  "agent.migration_batch_confirmed": ["batchId", "items", "manifestSha256"],
+  "agent.migration_batch_stopped": ["batchId"],
+  "agent.migration_batch_finished": ["batchId", "state", "succeeded", "failed", "skipped"],
   // The grant's id and its grantee; a revoke also says whether the revoker was the granter.
   "agent.context_view_granted": ["grantId", "agentId", ...SERVER_AUDIT_CONTEXT_KEYS],
   "agent.context_view_grant_revoked": ["grantId", "agentId", "granterUserId", "byGranter", ...SERVER_AUDIT_CONTEXT_KEYS],
+  // The grant's id and its pair; a revoke also says whether the revoker was the target's creator acting as such.
+  "agent.state_read_granted": ["grantId", "readerAgentId", "targetAgentId", ...SERVER_AUDIT_CONTEXT_KEYS],
+  "agent.state_read_grant_revoked": ["grantId", "readerAgentId", "targetAgentId", "byCreator", ...SERVER_AUDIT_CONTEXT_KEYS],
   // via: switch (PUT .../agents/:agentId/apps/:clientId), approve (a remembered approval), grant (on-behalf), revoke.
   "agent.app_access_switched": ["agentId", "clientKey", "actingAs", "via", "before", "after", "agentAccess", "grantId", "revokedGrantCount", ...SERVER_AUDIT_CONTEXT_KEYS],
   "installation.agent_access_changed": [
@@ -635,7 +774,7 @@ const EVENT_METADATA_ALLOWLIST: Record<IntegrationAuditEventType, readonly strin
   "account.second_factor_disabled": ["sessionFamilyId", "method", "signedOutSessionCount"],
   "account.second_factor_backup_codes_regenerated": ["sessionFamilyId", "method", "signedOutSessionCount"],
   "account.second_factor_passkey_added": ["sessionFamilyId", "passkeyId", "aaguid", "synced"],
-  "account.second_factor_passkey_removed": ["sessionFamilyId", "passkeyId", "method", "signedOutSessionCount"],
+  "account.second_factor_passkey_removed": ["sessionFamilyId", "passkeyId", "method", "scope", "signedOutSessionCount"],
   "account.second_factor_passkey_counter_regressed": ["sessionFamilyId", "passkeyId", "storedCounter", "receivedCounter", "context"],
   "account.second_factor_backup_code_used": ["sessionFamilyId", "method", "context", "signInFlow", "remaining"],
   // Ids, the reason and a count only: never the client's platform or version.
@@ -666,6 +805,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "app.registered": "registration",
   "app.updated": "registration",
   "app.client_key_changed": "registration",
+  "app.bot_handle_changed": "registration",
+  "app.bot_handle_kept": "registration",
   "app.owner_transferred": "registration",
   "app.home_server_moved": "registration",
   "app.release_note_approved": "registration",
@@ -697,6 +838,10 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "mcp_connection.signed_out": "membership",
   "mcp_connection.agents_changed": "membership",
   "mcp_connection.members_can_connect_changed": "membership",
+  "mcp_app.exclusions_changed": "membership",
+  "mcp_app.shared_accounts_changed": "membership",
+  // With the App's other server-audit events, which its owners and admins read.
+  "mcp_app.renamed": "membership",
   "official_app.registry_created": "registration",
   "official_app.registry_updated": "registration",
   "official_app.registry_removed": "revocation",
@@ -722,6 +867,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "private_share.link_revoked": "revocation",
   "private_share.installed": "install",
   "private_share.uninstalled": "revocation",
+  "private_share.install_removed": "revocation",
+  "app.made_server_local": "registration",
   "app.outbound_permission_requested": "scope",
   "app.outbound_permission_approved": "scope",
   "app.prompt_text_requested": "scope",
@@ -731,6 +878,7 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "installation.outbound_subscription_updated": "scope",
   "installation.token_issued": "runtime",
   "installation.bot_grant_updated": "scope",
+  "installation.server_admins_granted": "scope",
   "installation.legacy_import_grants_created": "scope",
   "assistant.send_as_owner": "runtime",
   "assistant.send_as_owner.deleted": "runtime",
@@ -739,8 +887,21 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "assistant.owner_action": "runtime",
   "action_card.request_run": "runtime",
   "action_card.request_declined": "runtime",
+  "action_card.withdrawn": "runtime",
+  "action_card.closed": "runtime",
   "assistant.owner_read": "runtime",
   "assistant.wechat_bound": "install",
+  "im_bridge.feishu_credentials_set": "install",
+  "im_bridge.feishu_credentials_replaced": "install",
+  "im_bridge.feishu_disconnected": "revocation",
+  "im_bridge.feishu_registration_purged": "revocation",
+  "im_bridge.feishu_reauth_required": "runtime",
+  "im_bridge.feishu_pair_enabled": "install",
+  "im_bridge.feishu_group_msg_stated": "install",
+  "im_bridge.link_created": "install",
+  "im_bridge.link_removed": "revocation",
+  "im_bridge.link_paused": "install",
+  "im_bridge.link_resumed": "install",
   "assistant.wechat_disconnected": "revocation",
   "assistant.wechat_token_stale": "runtime",
   "assistant.wechat_messages_dropped": "runtime",
@@ -763,7 +924,15 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   "agent.context_view_requested": "runtime",
   "agent.context_viewed": "runtime",
   "agent.voice_question_asked": "runtime",
+  "agent.codex_realtime_call_started": "runtime",
+  "agent.codex_realtime_call_ended": "runtime",
   "agent.worker_stopped": "runtime",
+  // Platform-admin only: the summary is Raft-wide, not one Server's.
+  "app_admin.review_summary_read": "runtime",
+  "agent.migration_batch_prepared": "runtime",
+  "agent.migration_batch_confirmed": "runtime",
+  "agent.migration_batch_stopped": "runtime",
+  "agent.migration_batch_finished": "runtime",
   "agent_runtime.approval_decided": "runtime",
   "agent_runtime.approval_ended": "runtime",
   "server.profile_updated": "server_profile",
@@ -780,6 +949,8 @@ const EVENT_CATEGORY: Record<IntegrationAuditEventType, IntegrationAuditEventCat
   // A permission change on an agent, like its role: in the server audit owners and admins read.
   "agent.context_view_granted": "membership",
   "agent.context_view_grant_revoked": "membership",
+  "agent.state_read_granted": "membership",
+  "agent.state_read_grant_revoked": "membership",
   // Who an App may act for among this Server's agents: in the server audit owners and admins read, like the vouch.
   "agent.app_access_switched": "membership",
   "installation.agent_access_changed": "membership",
@@ -840,6 +1011,8 @@ const DIFF_ALLOWLIST = new Set([
   "description",
   "homepageUrl",
   "returnUrl",
+  // The whole return URL list (oauthClientReturnUrls.ts), before and after.
+  "returnUrls",
   "agentManifestUrl",
   "allowedScopes",
   "agentTokenSigningAlg",

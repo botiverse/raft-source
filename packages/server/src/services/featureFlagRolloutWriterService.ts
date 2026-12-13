@@ -1,3 +1,4 @@
+import { forgetFlagsAfterLocalWrite } from "./featureFlagReadCache";
 import { randomUUID } from "node:crypto";
 import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import {
@@ -452,6 +453,8 @@ async function advanceConfigVersion(
 ): Promise<number> {
   const nextVersion = input.expectedVersion + 1;
   const now = currentDate();
+  // This replica's cached flag answers and definitions: dropped once this transaction commits.
+  forgetFlagsAfterLocalWrite();
   const [updated] = await tx.update(featureFlagConfigVersions)
     .set({
       version: nextVersion,

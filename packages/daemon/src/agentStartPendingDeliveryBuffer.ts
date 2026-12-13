@@ -108,6 +108,40 @@ export class AgentStartPendingDeliveryBuffer {
     return this.suppressConsumed(agentId, predicate);
   }
 
+  mutate(
+    agentId: string,
+    transform: (message: AgentMessage) => { kind: "drop" } | { kind: "update"; message: AgentMessage } | { kind: "keep" },
+  ): { removedCount: number; updatedCount: number } {
+    const messages = this.pending.get(agentId);
+    if (!messages || messages.length === 0) return { removedCount: 0, updatedCount: 0 };
+
+    let removedCount = 0;
+    let updatedCount = 0;
+    const retained: AgentMessage[] = [];
+    for (const message of messages) {
+      const outcome = transform(message);
+      if (outcome.kind === "drop") {
+        removedCount += 1;
+        continue;
+      }
+      if (outcome.kind === "update") {
+        retained.push(outcome.message);
+        updatedCount += 1;
+        continue;
+      }
+      retained.push(message);
+    }
+    if (removedCount > 0 || updatedCount > 0) {
+      if (retained.length === 0) {
+        this.pending.delete(agentId);
+      } else {
+        this.pending.set(agentId, retained);
+      }
+    }
+    this.assertInternalInvariants("mutate");
+    return { removedCount, updatedCount };
+  }
+
   assertInvariants(context: string, snapshot: AgentStartPendingDeliveryAllowedSnapshot): void {
     this.assertInternalInvariants(context);
 

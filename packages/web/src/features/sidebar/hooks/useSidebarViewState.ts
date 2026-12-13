@@ -42,7 +42,9 @@ export function useSidebarViewState(data: SidebarData) {
     | { mode: "create"; moveItem?: SidebarMovableItem; moveEntries?: readonly SidebarBulkMoveEntry[]; insertBefore?: string }
     | { mode: "edit"; section: SidebarCustomSection }
     // Step 2 of create: the section exists; pick conversations to move in.
-    | { mode: "add"; sectionId: string; sectionName: string; initialKeys: string[] }
+    // `standalone`: Add conversations… from a custom section's +, menu or
+    // empty line (task #589): not a step, and it lists only what is elsewhere.
+    | { mode: "add"; sectionId: string; sectionName: string; initialKeys: string[]; standalone?: boolean }
     | null
   >(null);
   const [collapsedCustomSections, setCollapsedCustomSections] = useState<Record<string, boolean>>(() => (

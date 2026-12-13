@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 // New-server onboarding funnel (T3, #proj-o11y:398b8d69), in otel.logs.
 //
 // Derived from tables, not events: server, Computer, agent, activity and
@@ -393,7 +394,9 @@ export function startOnboardingFunnelWorker(input: {
   let stopped = false;
   let running = false;
   let interval: unknown = null;
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (stopped || running) return;
     running = true;
     try {

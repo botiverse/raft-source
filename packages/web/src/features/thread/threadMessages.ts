@@ -79,7 +79,8 @@ export function mergeThreadMessages(existing: Message[], incoming: Message[]): M
 
   const byId = new Map(existing.map((msg) => [msg.id, msg]));
   for (const msg of incoming) {
-    byId.set(msg.id, msg);
+    const known = byId.get(msg.id);
+    byId.set(msg.id, known ? keepViewerResolvedQuotes(msg, known) : msg);
   }
 
   const merged = [...byId.values()];
@@ -91,11 +92,27 @@ export function mergeThreadMessages(existing: Message[], incoming: Message[]): M
     );
     if (matchingOptimistic) {
       optimisticIdsToDrop.add(matchingOptimistic.id);
+      const withQuotes = keepViewerResolvedQuotes(real, matchingOptimistic);
+      if (withQuotes !== real) byId.set(real.id, withQuotes);
     }
   }
-  const next = sortThreadMessages(placeSendingRowsLast(merged.filter((msg) => !optimisticIdsToDrop.has(msg.id))));
+  const kept = optimisticIdsToDrop.size > 0 ? [...byId.values()] : merged;
+  const next = sortThreadMessages(placeSendingRowsLast(kept.filter((msg) => !optimisticIdsToDrop.has(msg.id))));
 
   return sameMessageList(existing, next) ? existing : next;
+}
+
+/**
+ * Live `message:new` / `thread:updated` replies are room broadcasts, so they
+ * never carry the viewer-scoped `resolvedQuotes`. The row they replace (the
+ * sender's own optimistic row, or a copy that came with the sender's HTTP
+ * answer) may already have them for the same content: keep them, or a just-sent
+ * Quote Reply flashes as a plain blockquote until the async hydration lands.
+ */
+function keepViewerResolvedQuotes(next: Message, known: Message): Message {
+  if (next.resolvedQuotes != null || !known.resolvedQuotes) return next;
+  if (next.content !== undefined && next.content !== known.content) return next;
+  return { ...next, resolvedQuotes: known.resolvedQuotes };
 }
 
 /**

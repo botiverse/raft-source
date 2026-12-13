@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
-import { applyCgroupMemoryBounds, parseLinuxMeminfo, readCgroupMemoryBounds, readMachineMemoryStatus } from "./machineMemory";
+import { applyCgroupMemoryBounds, parseDarwinVmStat, parseLinuxMeminfo, readCgroupMemoryBounds, readMachineMemoryStatus } from "./machineMemory";
 
 test("Linux memory is MemAvailable over MemTotal, not MemFree", () => {
   const meminfo = [
@@ -25,6 +25,85 @@ test("this machine reports a plausible memory status", async () => {
 });
 
 const GIB = 1024 ** 3;
+
+// A 24 GiB Apple silicon Mac, memory pressure green: Activity Monitor shows
+// App ~8.3 GiB, Wired ~3.46 GiB, Compressed ~6.56 GiB, and ~4.8 GB of cached
+// files; only 17400 pages (285 MB) are free.
+const VM_STAT_24G = [
+  "Mach Virtual Memory Statistics: (page size of 16384 bytes)",
+  "Pages free:                               17400.",
+  "Pages active:                            402311.",
+  "Pages inactive:                          389877.",
+  "Pages speculative:                         5021.",
+  "Pages throttled:                              0.",
+  "Pages wired down:                        226755.",
+  "Pages purgeable:                          16051.",
+  "\"Translation faults\":                 912837465.",
+  "Pages copy-on-write:                   18273645.",
+  "Pages zero filled:                    401827364.",
+  "Pages reactivated:                     29384756.",
+  "Pages purged:                           1928374.",
+  "File-backed pages:                       294205.",
+  "Anonymous pages:                         560000.",
+  "Pages stored in compressor:             1503321.",
+  "Pages occupied by compressor:            429916.",
+  "Decompressions:                        38475612.",
+  "Compressions:                          49283746.",
+  "Pageins:                               19283746.",
+  "Pageouts:                                 92837.",
+  "Swapins:                                      0.",
+  "Swapouts:                                     0.",
+  "",
+].join("\n");
+
+test("macOS memory is total minus App + Wired + Compressed, not free pages", () => {
+  const usedPages = (560000 - 16051) + 226755 + 429916;
+  const status = parseDarwinVmStat(VM_STAT_24G, 24 * GIB);
+  assert.deepEqual(status, { availableBytes: 24 * GIB - usedPages * 16384, totalBytes: 24 * GIB });
+  // ~5.7 GiB available (~76% used), where os.freemem() would say 285 MB.
+  assert.ok(status && status.availableBytes > 5.5 * GIB && status.availableBytes < 6 * GIB);
+});
+
+test("vm_stat used beyond total clamps to nothing available", () => {
+  assert.deepEqual(parseDarwinVmStat(VM_STAT_24G, 8 * GIB), { availableBytes: 0, totalBytes: 8 * GIB });
+});
+
+test("malformed vm_stat gives no report", () => {
+  assert.equal(parseDarwinVmStat("", 24 * GIB), null);
+  assert.equal(parseDarwinVmStat(VM_STAT_24G.replace("page size of 16384 bytes", "page size unknown"), 24 * GIB), null);
+  assert.equal(parseDarwinVmStat(VM_STAT_24G.replace(/^Pages occupied by compressor:.*$/m, ""), 24 * GIB), null);
+  assert.equal(parseDarwinVmStat(VM_STAT_24G.replace("Anonymous pages:                         560000.", "Anonymous pages: lots"), 24 * GIB), null);
+});
+
+function exec(result: { stdout?: string; error?: Error; throws?: boolean }) {
+  const calls: string[] = [];
+  const run = (file: string, _args: readonly string[], _options: { timeout: number }, callback: (error: Error | null, stdout: string) => void) => {
+    calls.push(file);
+    if (result.throws) throw new Error("spawn failed");
+    callback(result.error ?? null, result.stdout ?? "");
+  };
+  return { calls, run };
+}
+
+const FREE = 285_081_600;
+
+test("darwin reads vm_stat; a failing or unparsable vm_stat falls back to os.freemem()", async () => {
+  const base = { platform: "darwin" as const, totalmem: () => 24 * GIB, freemem: () => FREE };
+  const ok = exec({ stdout: VM_STAT_24G });
+  const status = await readMachineMemoryStatus({ ...base, execFile: ok.run });
+  assert.deepEqual(ok.calls, ["/usr/bin/vm_stat"]);
+  assert.deepEqual(status, parseDarwinVmStat(VM_STAT_24G, 24 * GIB));
+  for (const failing of [exec({ error: new Error("timeout") }), exec({ throws: true }), exec({ stdout: "garbage" })]) {
+    assert.deepEqual(await readMachineMemoryStatus({ ...base, execFile: failing.run }), { availableBytes: FREE, totalBytes: 24 * GIB });
+  }
+});
+
+test("Windows reports os.freemem() and never runs vm_stat", async () => {
+  const never = exec({ stdout: VM_STAT_24G });
+  const status = await readMachineMemoryStatus({ platform: "win32", execFile: never.run, totalmem: () => 16 * GIB, freemem: () => 9 * GIB });
+  assert.deepEqual(status, { availableBytes: 9 * GIB, totalBytes: 16 * GIB });
+  assert.deepEqual(never.calls, []);
+});
 
 function files(entries: Record<string, string>) {
   return async (file: string) => entries[file] ?? null;

@@ -273,7 +273,7 @@ test("an agent joining and changing role queues the same member events", async (
   });
 });
 
-test("a personal assistant is in no App event: not its creation, role change, status or profile change, removal, or its Server's deletion", async ({ app }) => {
+test("a legacy personal assistant is in no App event after it was made one: not its role change, status or profile change, removal, or its Server's deletion", async ({ app }) => {
   const events = [
     "server.member_added", "server.member_removed", "server.member_role_changed",
     "agent.status_changed", "agent.profile_updated",
@@ -282,18 +282,15 @@ test("a personal assistant is in no App event: not its creation, role change, st
   await getDb().update(oauthClients).set({ outboundCurrentGroups: ["server", "agent"] }).where(eq(oauthClients.id, client.id));
   await getDb().update(oauthClientInstalls).set({ approvedGroups: ["server", "agent"] })
     .where(and(eq(oauthClientInstalls.serverId, server.id), eq(oauthClientInstalls.clientId, client.id)));
-  // As createMyAssistant makes one: the row is marked with its owner only after
-  // createAgent has inserted it (afterInsert), so creation must not read the row.
-  const createAssistant = (ownerId: string) => createAgent(server.id, `smeassist${randomUUID().slice(0, 6)}`, {
-    runtime: "claude",
-    model: "sonnet",
-    creatorType: "user",
-    creatorId: ownerId,
-    kind: "personal_assistant",
-    afterInsert: async (tx, created) => {
-      await tx.update(agents).set({ assistantOwnerUserId: ownerId }).where(eq(agents.id, created.id));
-    },
-  });
+  // An ordinary agent made a legacy assistant after its creation (whose
+  // server.member_added it had, as any ordinary agent's).
+  const createAssistant = async (ownerId: string) => {
+    const created = await createAgent(server.id, `smeassist${randomUUID().slice(0, 6)}`, {
+      runtime: "claude", model: "sonnet", creatorType: "user", creatorId: ownerId,
+    });
+    await getDb().update(agents).set({ assistantOwnerUserId: ownerId }).where(eq(agents.id, created.id));
+    return created;
+  };
   const kept = await createAssistant(owner.id);
   const removed = await createAssistant(signedIn.id);
   const later = await createAgent(server.id, `smeordinary${randomUUID().slice(0, 4)}`, {
@@ -319,11 +316,9 @@ test("a personal assistant is in no App event: not its creation, role change, st
     // The same changes to ordinary agents are announced, so the App is listening for each.
     const control = eventType === "server.member_added" ? later.id : ordinary.id;
     assert.ok(subjects.includes(control), `${eventType} is queued for an ordinary agent`);
+    if (eventType === "server.member_added") continue; // its creation, while it was an ordinary agent
     assert.deepEqual(subjects.filter((id) => assistantIds.has(id!)), [], `${eventType} names no personal assistant`);
   }
-  const all = await getDb().select({ subjectId: notificationEvents.subjectId }).from(notificationEvents)
-    .where(and(eq(notificationEvents.serverId, server.id), inArray(notificationEvents.subjectId, [...assistantIds])));
-  assert.deepEqual(all, [], "no event row about an assistant is written at all");
 });
 
 test("an App reading the server's member list sees ordinary agents and people, never a personal assistant", async ({ db }) => {
@@ -332,7 +327,7 @@ test("an App reading the server's member list sees ordinary agents and people, n
   const { owner, signedIn, server, client, agent: ordinary } = await seedSubscribedServer();
   const assistant = await createAgent(server.id, `smeassist${randomUUID().slice(0, 6)}`, {
     runtime: "claude", model: "sonnet", creatorType: "user", creatorId: owner.id,
-    kind: "personal_assistant",
+   
     afterInsert: async (tx, created) => {
       await tx.update(agents).set({ assistantOwnerUserId: owner.id }).where(eq(agents.id, created.id));
     },

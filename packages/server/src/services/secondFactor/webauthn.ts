@@ -19,13 +19,14 @@
  *     only for passkeys under it). `https://raft.build` is never listed.
  *   - `WEBAUTHN_ANDROID_APK_KEY_HASHES` (optional): comma-separated SHA-256
  *     fingerprints of the Android app's signing certificates, colon hex as in
- *     assetlinks.json. The Android app's native passkey assertions carry the
+ *     assetlinks.json. The Android app's native passkey ceremonies carry the
  *     origin `android:apk-key-hash:<base64url of that SHA-256>`, not a web
- *     origin; each fingerprint allows exactly that one origin, for assertions
- *     only (registration stays web-only). Never a pattern: an apk-key-hash not
- *     listed is refused like any other wrong origin. Credential Manager only
- *     offers a passkey to an app the RP ID's assetlinks.json delegates
- *     `get_login_creds` to, so the list matches what raft.build serves.
+ *     origin; each fingerprint allows exactly that one origin (for assertions
+ *     and for registrations under the current RP ID). Never a pattern: an
+ *     apk-key-hash not listed is refused like any other wrong origin.
+ *     Credential Manager only allows a passkey ceremony for an app the RP ID's
+ *     assetlinks.json delegates `get_login_creds` to, so the list matches what
+ *     app.raft.build / raft.build serve.
  *   - `WEBAUTHN_LEGACY_RP_ID` (optional): the RP ID passkeys were registered
  *     under before WEBAUTHN_RP_ID moved (production: `raft.build`, while
  *     WEBAUTHN_RP_ID is `app.raft.build`). Only to verify those passkeys
@@ -63,8 +64,8 @@ const CEREMONY_TIMEOUT_MS = 5 * 60_000;
 
 /**
  * origins: the web origins (registration and assertion). androidOrigins: the
- * allow-listed `android:apk-key-hash:` origins (assertion only). legacyRpID:
- * WEBAUTHN_LEGACY_RP_ID, present only when set (assertion only).
+ * allow-listed `android:apk-key-hash:` origins (registration and assertion).
+ * legacyRpID: WEBAUTHN_LEGACY_RP_ID, present only when set (assertion only).
  */
 export type RelyingParty = { rpID: string; origins: string[]; androidOrigins: string[]; legacyRpID?: string };
 
@@ -343,7 +344,7 @@ export async function verifyPasskeyRegistration(rp: RelyingParty, response: Pass
     const result = await verifyRegistrationResponse({
       response,
       expectedChallenge: challenge,
-      expectedOrigin: rp.origins,
+      expectedOrigin: [...rp.origins, ...rp.androidOrigins],
       expectedRPID: rp.rpID,
       requireUserVerification: true,
     });

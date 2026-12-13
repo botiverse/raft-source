@@ -7,10 +7,10 @@
 //
 // Who may answer is decided before execute's lock (assertActionCardTypeAuthority:
 // 403 NOT_ADDRESSEE, as a Guest is on any question card); one answer wins by execute's atomic claim on the card
-// (a second gets 409 ALREADY_EXECUTED). Under the lock, validate refuses a
-// card past its `expiresAt` (409 QUESTION_EXPIRED; execute then ends it as
-// expired and tells the agent) and turns each value into the answer of its
-// question's kind: a choice question takes only a Choice value, a text
+// (a second gets 409 ALREADY_EXECUTED). A card past its `expiresAt` is still
+// answered: its expiry is soft (#triage:#763), and the reply says the answer
+// came after it. Under the lock, validate turns each value into the answer of
+// its question's kind: a choice question takes only a Choice value, a text
 // question only text (422 invalid_format otherwise). execute records them as
 // the card's `question-answers` result, which the agent reads and its result
 // reply quotes; the values themselves stay in action_cards.submitted_input as
@@ -21,7 +21,6 @@ import {
   actionCardFormIssue,
   buildQuestionAskForms,
   isQuestionAskConfirm,
-  QUESTION_CARD_ERROR_CODES,
   type ActionCardChoiceValue,
   type ActionCardFormIssue,
   type ActionCardFormValue,
@@ -35,25 +34,6 @@ import type { ActionCardFormHandler } from "./actionCardForms";
 /** What validate makes of the values: each question's answer, in question order. */
 export interface QuestionAskFormInput {
   answers: Record<string, ActionCardQuestionAnswer>;
-}
-
-/**
- * A submit to a question card that has ended by time (409 QUESTION_EXPIRED):
- * the execute route answers with its status and code, and executeActionCard
- * ends the card as expired.
- */
-export class QuestionCardExpiredError extends Error {
-  readonly status = 409;
-  readonly code = QUESTION_CARD_ERROR_CODES.expired;
-  constructor() {
-    super("This question expired before it was answered; your answers were not sent");
-    this.name = "QuestionCardExpiredError";
-  }
-}
-
-/** Whether a question card's time is up at `now` (a card without `expiresAt` never expires). */
-export function questionCardExpired(action: Pick<QuestionAskAction, "expiresAt">, now: number = Date.now()): boolean {
-  return action.expiresAt !== undefined && Date.parse(action.expiresAt) <= now;
 }
 
 const isChoiceValue = (value: ActionCardFormValue): value is ActionCardChoiceValue =>
@@ -96,8 +76,6 @@ export const questionAskFormHandler: ActionCardFormHandler<"question:ask", Quest
   },
 
   async validate(values, ctx) {
-    // Under execute's lock: the card may have run out of time since it was drawn.
-    if (questionCardExpired(ctx.action)) throw new QuestionCardExpiredError();
     const answers: Record<string, ActionCardQuestionAnswer> = {};
     const issues: ActionCardFormIssue[] = [];
     for (const question of ctx.action.questions) {

@@ -37,6 +37,8 @@ test("pending: Check again on the status line, polling every 10 s; bound: no but
   assert.equal(get.mock.calls.length, 1);
   assert.ok(screen.getByText("Verifying your license…"));
   assert.ok(screen.getByRole("button", { name: "Check again" }));
+  // #710 item 15: an outline Button right after the status, not a borderless one.
+  assert.ok(screen.getByRole("button", { name: "Check again" }).className.split(" ").includes("border-line-strong"), "Check again is an outline Button");
   assert.ok(screen.queryByRole("button", { name: "Refresh" }) === null);
   get.mockResolvedValue({ data: { status: "bound" } } as never);
   await tick(10_000);

@@ -74,6 +74,35 @@ export function hasOpenLayer(doc: Document = document): boolean {
 }
 
 /**
+ * On a setup step's own Switch server, only while that link is enabled
+ * (SetupSessionFooter): a blocking layer whose way out is switching servers.
+ * The Server menu may switch through the layer holding it (host/hostCommands.ts)
+ * while that layer is the only one open.
+ */
+export const SWITCH_SERVER_THROUGH_ATTR = "data-switch-server-through";
+
+/** A dialog's own backdrop, drawn beside its popup in the dialog's portal. */
+function isBackdropOf(layer: Element, popup: Element): boolean {
+  const portal = popup.closest('[data-slot="dialog-portal"]');
+  return portal !== null && layer.parentElement === portal && layer.matches('[data-slot="dialog-overlay"]');
+}
+
+/**
+ * Whether the only layer open holds an enabled SWITCH_SERVER_THROUGH_ATTR
+ * control: that layer, and at most its own backdrop. Anything else open (a
+ * confirm stacked on it, a menu, select or popover opened in it, another
+ * dialog), or the step busy (its Switch server disabled, so unmarked), and the
+ * answer is false.
+ */
+export function onlySwitchServerThroughLayerOpen(doc: Document = document): boolean {
+  const open = openLayers(doc);
+  const holders = open.filter((layer) => layer.querySelector(`[${SWITCH_SERVER_THROUGH_ATTR}]`) !== null);
+  if (holders.length !== 1) return false;
+  const [holder] = holders;
+  return open.every((layer) => layer === holder || isBackdropOf(layer, holder));
+}
+
+/**
  * Whether a layer is open over `element`, so a gesture on it waits (the
  * message list's time reveal). A layer it sits in is not over it (a thread in
  * a sheet is not covered by its own sheet), and nor is a part of that layer

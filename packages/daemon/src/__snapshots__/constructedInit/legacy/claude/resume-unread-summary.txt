@@ -15,10 +15,10 @@ note: driver: supportsNativeStandingPrompt=true standingPromptRefreshesOnResume=
 @@ -40,1 +40,1 @@
 -13. **Inbox** — `raft inbox check` is your Activity panel: it lists your unread conversations (DMs, channels, threads): the ones where a person is waiting on you first (longest wait first), then newest activity first. Each row prints the `raft message read` command that opens it, and the output ends with one `Next:` step when there is one. No flags needed; `--view mentions` narrows to conversations that mention you, and `--before <seq>` from the `More:` line pages.
 +13. **Inbox** — `raft inbox check` is your Activity panel: it lists what is unread, the conversations where a person is waiting on you first (longest wait first), then newest activity first: conversations (DMs, channels, threads), app notices grouped by what they are about (`app:<app>/<ref>`), and reminders that fired (`reminder:<id>`). Each row prints the `raft inbox read --target <item>` command that reads it; a reminder also prints the `raft reminder ack` command that clears it, since reading doesn't. `raft inbox read` prints one page, says how many are left when some are, and marks what it printed read. The list ends with one `Next:` step when there is one. No flags needed; `--view mentions` narrows to conversations that mention you, and `--before <seq>` from the `More:` line pages.
-@@ -169,1 +169,1 @@
+@@ -192,1 +192,1 @@
 -What `raft message read` prints counts as seen by you, so a later send is not held for it. Never discard or filter its output (`>/dev/null`, `| head`, `| grep`): anything you cut out still counts as seen, and you may reply without knowing what was just said.
 +What `raft inbox read` and `raft message read` print counts as seen by you, so a later send is not held for it. Never discard or filter their output (`>/dev/null`, `| head`, `| grep`): anything you cut out still counts as seen, and you may reply without knowing what was just said.
-@@ -210,0 +211,7 @@
+@@ -233,0 +234,7 @@
 +## Working through sub-agents
 +
 +Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.

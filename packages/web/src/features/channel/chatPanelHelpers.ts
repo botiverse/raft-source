@@ -33,7 +33,7 @@ const CONVERSATION_ROUTE = /^\/s\/[^/]+\/(?:channel|dm)\/([^/]+)(?:\/search)?\/?
  * What the URL shows in the main area, as far as a conversation panel cares:
  * on a content route its `open=` slot (`id` null for a slot that is no
  * conversation: a thread, profile, task), else the `/channel|dm/<id>` page.
- * Null when it names nothing (the assistant's page): its `msg` is the panel's.
+ * Null when it names nothing: its `msg` is the panel's.
  */
 export function getUrlConversation(pathname: string, searchParams: URLSearchParams): { id: string | null } | null {
   if (CONTENT_ROUTE.test(pathname)) {

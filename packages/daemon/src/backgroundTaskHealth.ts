@@ -14,6 +14,11 @@ import { readDescendants, type ProcessTreeEntry } from "./drivers/processTree";
 
 /** No event for a task this long makes it a candidate to presume ended. */
 export const BACKGROUND_TASK_SILENT_MS = 60 * 60_000;
+
+/** Bounded status line while the main turn has ended but background tasks still run. */
+export function backgroundTasksWaitingDetail(count: number): string {
+  return `Waiting for ${count} background task${count === 1 ? "" : "s"}`;
+}
 /** A candidate that is kept is traced again at most this often. */
 export const BACKGROUND_TASK_KEPT_RETRACE_MS = 60 * 60_000;
 /**
@@ -142,4 +147,41 @@ export function shouldTraceKeptCandidate(
   retraceMs: number = BACKGROUND_TASK_KEPT_RETRACE_MS,
 ): boolean {
   return task.presumedEndedTracedAtMs === undefined || nowMs - task.presumedEndedTracedAtMs >= retraceMs;
+}
+
+/**
+ * #proj-raft-computer:#183: the open call a presumed-ended task leaves behind.
+ * Claude runs a foreground sub-agent as an `Agent` tool call and names that
+ * call's id as the task's `tool_use_id` (BackgroundTaskRecord.parentToolUseId).
+ * When the sweep removes such a task (silent, tree readable, no live
+ * descendant) the call may never close: its result was lost with the task's
+ * end event. Only an `agent` task removed with zero live descendants counts;
+ * anything else (a command, an unknown kind, an unreadable tree, a kept task)
+ * says nothing about the open call.
+ */
+export function presumedEndedSubagentCallId(
+  task: Pick<BackgroundTaskHealthRecord, "taskKind"> & { parentToolUseId?: string },
+  verdict: SilentTaskVerdict,
+): string | null {
+  if (!verdict.remove || verdict.treeUnreadable || verdict.descendantsAlive !== 0) return null;
+  if (task.taskKind !== "agent" || !task.parentToolUseId) return null;
+  return task.parentToolUseId;
+}
+
+/**
+ * #proj-raft-computer:#183: every open tool call is a sub-agent call whose
+ * task was presumed ended (presumedEndedSubagentCallId), matched one to one
+ * by the runtime's call id. Then the open calls hold no live work, and a stall
+ * with queued messages may replace the process as with no open tool. One
+ * other open call (a Bash, an MCP tool, a sub-agent still running) or a count
+ * the ids do not cover keeps today's block.
+ */
+export function openCallsAreEndedSubagents(
+  openCalls: { outstandingToolUses: number; openToolCallIds: readonly string[] },
+  endedSubagentCallIds: ReadonlySet<string>,
+): boolean {
+  const openIds = new Set(openCalls.openToolCallIds);
+  return openCalls.outstandingToolUses > 0
+    && openIds.size === openCalls.outstandingToolUses
+    && [...openIds].every((id) => endedSubagentCallIds.has(id));
 }

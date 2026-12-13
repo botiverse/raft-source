@@ -9,7 +9,7 @@ const IGNORE_SEARCH_PARAMS: SearchParamsPair[1] = () => {};
 /**
  * The URL's search params as a conversation panel reads them: the page's own
  * conversation owns them (`msg`, `thread`, its tab). A conversation shown over
- * another page (the assistant's DM in the otter's popover) does not: those
+ * another page (a chat object window) does not: those
  * params name the page's messages, not its own.
  */
 export function useConversationSearchParams(ownsUrl: boolean): SearchParamsPair {

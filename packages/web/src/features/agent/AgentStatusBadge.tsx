@@ -1,4 +1,4 @@
-import { Badge, TextLink } from "@botiverse/raft-ui";
+import { Badge, Button, TextLink } from "@botiverse/raft-ui";
 import type { BadgeProps } from "@botiverse/raft-ui";
 import Tooltip from "../../components/ui/Tooltip";
 import { AgentToolStuckNotice, visibleToolStuck } from "../../components/agent/AgentToolStuckNotice";
@@ -20,6 +20,8 @@ import { AgentRuntimeRetiredNotice } from "../../components/agent/AgentRuntimeRe
 import { useAgentDeliveryHold } from "../../components/agent/useAgentDeliveryHold";
 import StatusDot from "../../components/ui/StatusDot";
 import { AgentComputerRevokedNote } from "./AgentComputerRevokedNote";
+import { AgentComputerFeatureAdvisoryBadge, AgentComputerFeatureBlockedBadge } from "./AgentComputerFeatureStatus";
+import { SHRINKING_STATUS_CHIP_CLASS_NAME } from "./statusRowClassNames";
 import type { StatusDotPresence } from "../../components/ui/StatusDot";
 
 // DS StatusChip presence washes: online lime, busy yellow, error orange, offline stone.
@@ -182,6 +184,18 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   // keeps its own chip (its link and button; the live status is fresher than
   // the list). Without readiness (an older server) the old paths below decide.
   if (readinessHolds(readiness) && !displayState.blocked) {
+    if (readiness.primary?.code === "computer_feature_too_old") {
+      return (
+        <AgentComputerFeatureBlockedBadge
+          agentId={agentId}
+          readiness={readiness}
+          runtimeId={credentialAgent?.runtime}
+          showDetail={showDetail}
+          onOpenModelSettings={onOpenModelSettings}
+          onOpenComputer={openComputer ?? undefined}
+        />
+      );
+    }
     const copy = formatReadiness(formatMessage, readiness, credentialAgent?.runtime, true);
     // Restarting / updating: yellow (in progress); a limit wait or a block: orange; Computer offline: stone.
     const light = readinessLight(readiness);
@@ -192,42 +206,50 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
       || readiness.primary?.code === "quota_exhausted"
     );
     const readinessChangeModel = showDetail && !!onOpenModelSettings && readiness.primary?.code === "model_unavailable";
+    // The row is the chip and one action, the one most likely to get the
+    // agent working again (Kirby, #triage:01ad51b6): Retry, or Change model
+    // for a model the runtime no longer offers. A help link (verification_required's
+    // Anthropic verification portal: verify first, then Retry) goes on the
+    // line below, at the end of the sentence, where it does not crowd Retry
+    // off a phone-wide card.
     return (
-      <div className="flex min-w-0 flex-col gap-1" data-testid="agent-status-row">
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex min-w-0 items-center gap-2" data-testid="agent-status-row">
           <Badge
             appearance="soft"
             variant={light.variant}
-            className={BLOCKED_STATUS_CHIP_CLASS_NAME}
+            className={`${BLOCKED_STATUS_CHIP_CLASS_NAME} ${SHRINKING_STATUS_CHIP_CLASS_NAME}`}
             data-testid="agent-status-chip"
             data-readiness-code={readiness.primary?.code}
           >
             <StatusDot presence={light.presence} className="shrink-0" />
             <Tooltip content={tooltip}><span className="min-w-0 break-words">{copy.title}</span></Tooltip>
           </Badge>
-          {showDetail && copy.link && (
-            <TextLink
-              className="shrink-0 whitespace-nowrap"
-              render={<a href={copy.link.href} target="_blank" rel="noopener noreferrer" aria-label={copy.link.text} />}
-              data-testid="agent-readiness-link"
-            >
-              {copy.link.text}
-            </TextLink>
-          )}
           {readinessChangeModel && (
-            <TextLink className="shrink-0 whitespace-nowrap" onClick={onOpenModelSettings} data-testid="agent-status-change-model">
+            <Button variant="default" size="compact" onClick={onOpenModelSettings} data-testid="agent-status-change-model">
               {formatMessage({ id: "agent.status.changeModel" })}
-            </TextLink>
+            </Button>
           )}
           {readinessRetry && (
-            <TextLink className="shrink-0 whitespace-nowrap" disabled={retrying} onClick={retry} data-testid="agent-status-retry">
-              {formatMessage({ id: retrying ? "agent.reset.loading" : "agent.status.retry" })}
-            </TextLink>
+            <Button variant="default" size="compact" loading={retrying} loadingLabel={formatMessage({ id: "agent.reset.loading" })} onClick={retry} data-testid="agent-status-retry">
+              {formatMessage({ id: "agent.status.retry" })}
+            </Button>
           )}
         </div>
         {showDetail && (
           <span className="min-w-0 text-callout text-foreground-muted" data-testid="agent-readiness-detail">
             {tooltip}
+            {copy.link && (
+              <>
+                {" "}
+                <TextLink
+                  render={<a href={copy.link.href} target="_blank" rel="noopener noreferrer" aria-label={copy.link.text} />}
+                  data-testid="agent-readiness-link"
+                >
+                  {copy.link.text}
+                </TextLink>
+              </>
+            )}
           </span>
         )}
       </div>
@@ -284,7 +306,36 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     )
     // #wg-rbac:#57: the code's title is catalog copy for every viewer; the detail is not.
     : formatActivityText(formatMessage, displayState.activity, "", undefined, displayState.activityErrorCode);
-  const showRetry = !!onRetry && agentNeedsManualRestart({
+  // Revoked Computer access (reconciler step 15) is a sentence: on a narrow
+  // (phone) profile the chip wraps its text instead of cutting it.
+  const blocked = displayState.blocked === "computer_access_revoked" || displayState.blocked === "runtime_retired";
+  // #proj-runtime:#121: while a warm session is still live, model_unavailable
+  // is advisory: the chip stays green/working, the owner-only sentence goes
+  // on its own line below, and Change model is the row's action.
+  // A retired runtime or revoked Computer shows its own notice instead.
+  const modelAdvisory = showDetail && !runtimeRetired && !displayState.blocked && readiness?.state === "advisory" && readiness.primary?.code === "model_unavailable"
+    ? formatReadiness(formatMessage, readiness, credentialAgent?.runtime, true)
+    : null;
+  // #proj-runtime:#150: advisory computer_feature_too_old (Antigravity explicit
+  // model on Computer < 1.25.8, or live warm Built-in session): chip stays as is,
+  // sentence sits below, and Upgrade Computer is offered only when one-click +
+  // control + target >= minVersion. Suppressed whenever live state blocks the
+  // agent (e.g. computer_too_old floor or computer_offline; Tenny / Archer #5).
+  const computerFeatureAdvisory = showDetail && !runtimeRetired && !displayState.blocked
+    && readiness?.state === "advisory" && readiness.primary?.code === "computer_feature_too_old"
+    ? readiness
+    : null;
+  // The row shows one action: the one most likely to get the agent working
+  // again (Kirby, #triage:01ad51b6). Reconciler step 12: the runtime cannot
+  // use the agent's model, so Change model, not Retry, even where a restart
+  // is allowed (the server lifts the pause on the change). A context too
+  // large for the model (`session_needs_reset`) gets Change model too: a
+  // model with a larger context is one way out (Reset session & restart, in
+  // the menu, is the other; it has no Retry, a restart resumes the same
+  // session). So does a live session's model the runtime no longer offers
+  // (the advisory), unless a restart is needed. Every other state that needs a restart: Retry. Change model
+  // opens the agent's runtime editor directly (`onOpenModelSettings`).
+  const needsRestart = agentNeedsManualRestart({
     activity: displayState.activity,
     activityDetailKind: displayState.activityDetailKind,
     credentialReason,
@@ -296,14 +347,12 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
     blocked: displayState.blocked,
     likelyOnline: displayState.likelyOnline,
   });
-  // Reconciler step 12: the runtime cannot use the agent's model. Changing
-  // the model is the way out (the server lifts the pause on the change);
-  // Retry stays beside it, since a manual start is one too. A context too
-  // large for the model (`session_needs_reset`) gets it too: a model with a
-  // larger context is one way out (Reset session & restart, in the menu, is
-  // the other; it has no Retry, a restart resumes the same session).
+  // Ranked: a model the runtime refuses at start or a context too large for
+  // it (Change model), then a needed restart (Retry: it is what releases a
+  // credential or quota hold), then the advisory's Change model.
   const showChangeModel = showDetail && !!onOpenModelSettings
-    && (spawnFailure?.reason === "model_unsupported" || spawnFailure?.reason === "session_needs_reset");
+    && (spawnFailure?.reason === "model_unsupported" || spawnFailure?.reason === "session_needs_reset" || (!!modelAdvisory && !(onRetry && needsRestart)));
+  const showRetry = !showChangeModel && !!onRetry && needsRestart;
   // task #1116: when the daemon reports deliveries the runtime never consumed,
   // surface the typed counts (ids/classes only) in a truncating sibling so a
   // human can see the observation without opening the trajectory log.
@@ -333,9 +382,6 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
         },
       )
       : null;
-  // Revoked Computer access (reconciler step 15) is a sentence: on a narrow
-  // (phone) profile the chip wraps its text instead of cutting it.
-  const blocked = displayState.blocked === "computer_access_revoked" || displayState.blocked === "runtime_retired";
   // Computer offline (#triage:#206) or Computer update required: the chip
   // itself opens that Computer (raft-design identity-and-presence, An agent
   // on an offline computer), where the steps are.
@@ -343,41 +389,54 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   const chipRender = computerChip && openComputer
     ? <button type="button" onClick={openComputer} className="outline-none focus-visible:shadow-focus" data-testid={`agent-status-computer-${computerChip}`} />
     : undefined;
-  const statusRow = (
-    <div className={blocked ? "flex min-w-0 flex-wrap items-center gap-1.5" : "flex min-w-0 items-center gap-1.5"} data-testid="agent-status-row">
-      <Badge appearance="soft" variant={workersBusy ? "busy" : PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? BLOCKED_STATUS_CHIP_CLASS_NAME : "max-w-full"} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? undefined} data-delivery-hold={deliveryHold?.reason} render={chipRender}>
+  const statusRowLeading = (
+    <>
+      <Badge appearance="soft" variant={workersBusy ? "busy" : PRESENCE_CHIP_VARIANT[chipActivity]} className={blocked ? `${BLOCKED_STATUS_CHIP_CLASS_NAME} ${SHRINKING_STATUS_CHIP_CLASS_NAME}` : `max-w-full ${SHRINKING_STATUS_CHIP_CLASS_NAME}`} data-testid="agent-status-chip" data-credential-reason={credentialReason ?? undefined} data-delivery-hold={deliveryHold?.reason} render={chipRender}>
         <StatusDot activity={chipActivity} runningWorkers={workersBusy ? displayState.runningWorkers : undefined} className="shrink-0" />
         <Tooltip content={runtimeRetired?.detail ?? (runtimeSignIn && !credentialReason ? runtimeSignIn.detail : deliveryHoldText ?? (startFailureAttention?.detail || activityText))}><span className={blocked ? "min-w-0 break-words" : "min-w-0 truncate"}>
           {activityText}
         </span></Tooltip>
       </Badge>
-      {/* The quiet action beside the chip is a TextLink (DS text-link; the
-          stuck-tool notice's Stop is one too). It has no loading state:
-          while the restart runs it says so and is disabled. */}
-      {showChangeModel && (
-        <TextLink
-          className="shrink-0 whitespace-nowrap"
-          onClick={onOpenModelSettings}
-          data-testid="agent-status-change-model"
-        >
-          {formatMessage({ id: "agent.status.changeModel" })}
-        </TextLink>
-      )}
-      {showRetry && (
-        <TextLink
-          className="shrink-0 whitespace-nowrap"
-          disabled={retrying}
-          onClick={retry}
-          data-testid="agent-status-retry"
-        >
-          {formatMessage({ id: retrying ? "agent.reset.loading" : "agent.status.retry" })}
-        </TextLink>
-      )}
       {deliveryConsumptionText && (
         <Tooltip content={deliveryConsumptionText}><span className="min-w-0 truncate font-mono text-mono-meta text-foreground-hint">
           {deliveryConsumptionText}
         </span></Tooltip>
       )}
+      {/* The chip's action is an outline Button at size="compact" (Button ›
+          Status-line actions);
+          while the restart runs, Retry shows the Button's spinner. */}
+      {showChangeModel && (
+        <Button
+          variant="default"
+          size="compact"
+          onClick={onOpenModelSettings}
+          data-testid="agent-status-change-model"
+        >
+          {formatMessage({ id: "agent.status.changeModel" })}
+        </Button>
+      )}
+      {showRetry && (
+        <Button
+          variant="default"
+          size="compact"
+          loading={retrying}
+          loadingLabel={formatMessage({ id: "agent.reset.loading" })}
+          onClick={retry}
+          data-testid="agent-status-retry"
+        >
+          {formatMessage({ id: "agent.status.retry" })}
+        </Button>
+      )}
+    </>
+  );
+  const statusRow = (
+    // One line: the chip, then its action (Retry, Change model, or Upgrade Computer)
+    // right after it, never cut or wrapped (#triage:#693). The chip gives up
+    // the width instead: raft-ui Badge is shrink-0, so it is let shrink here,
+    // a long chip ends in "…" (full text in its tooltip) and a blocked chip
+    // wraps its text.
+    <div className="flex min-w-0 items-center gap-2" data-testid="agent-status-row">
+      {statusRowLeading}
     </div>
   );
   // The stuck notice is not a private surface: every member sees it (Guests
@@ -404,14 +463,33 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
   }
   const toolStuck = visibleToolStuck(activityState?.toolStuck, displayState);
   const startFailureDetail = showDetail && startFailureAttention?.detail ? startFailureAttention.detail : null;
-  const modelAdvisory = showDetail && readiness?.state === "advisory" && readiness.primary?.code === "model_unavailable"
-    ? formatReadiness(formatMessage, readiness, credentialAgent?.runtime, true)
-    : null;
+  if (computerFeatureAdvisory) {
+    const belowStatusRow = (startFailureDetail || toolStuck) ? (
+      <>
+        {startFailureDetail && (
+          <span className="min-w-0 text-callout text-foreground-secondary" data-testid="agent-start-failure-detail">
+            {startFailureDetail}
+          </span>
+        )}
+        {toolStuck && <AgentToolStuckNotice toolStuck={toolStuck} onStop={onStop} />}
+      </>
+    ) : undefined;
+    return (
+      <AgentComputerFeatureAdvisoryBadge
+        agentId={agentId}
+        readiness={computerFeatureAdvisory}
+        runtimeId={credentialAgent?.runtime}
+        rowHasExistingAction={showChangeModel || showRetry}
+        statusRowLeading={statusRowLeading}
+        belowStatusRow={belowStatusRow}
+        onOpenComputer={openComputer ?? undefined}
+      />
+    );
+  }
   if (!toolStuck && !modelAdvisory && !startFailureDetail) return statusRow;
   // task #25: stuck on one tool call — its own line under the status chip, so
   // the chip never truncates it; with the way out for whoever can stop the agent.
-  // #proj-runtime:#121: while a warm session is still live, model_unavailable
-  // is advisory so the chip stays green/working, with an owner-only note + Change model below;
+  // #proj-runtime:#121: the model advisory's sentence (its Change model is in the row);
   // a failed start shows its short title in the chip and the full sentence below.
   return (
     <div className="flex min-w-0 flex-col gap-1">
@@ -423,12 +501,22 @@ export function AgentStatusBadge({ agentId, showDetail, fallbackStatus, external
       )}
       {toolStuck && <AgentToolStuckNotice toolStuck={toolStuck} onStop={onStop} />}
       {modelAdvisory && (
-        <div className="flex min-w-0 flex-wrap items-center gap-1.5 text-callout text-foreground-secondary" data-testid="agent-readiness-advisory">
-          <span className="min-w-0">{modelAdvisory.detail}</span>
-          {onOpenModelSettings && (
-            <TextLink className="shrink-0 whitespace-nowrap" onClick={onOpenModelSettings} data-testid="agent-status-change-model">
+        // When Retry holds the row, the advisory is a second thing to do: its own
+        // line, with its own Change model right after the sentence (Kirby,
+        // #triage:01ad51b6 msg 70864b5b: one state, one action, a line each).
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="min-w-0 text-callout text-foreground-secondary" data-testid="agent-readiness-advisory">
+            {modelAdvisory.detail}
+          </span>
+          {showRetry && showDetail && onOpenModelSettings && (
+            <Button
+              variant="default"
+              size="compact"
+              onClick={onOpenModelSettings}
+              data-testid="agent-advisory-change-model"
+            >
               {formatMessage({ id: "agent.status.changeModel" })}
-            </TextLink>
+            </Button>
           )}
         </div>
       )}

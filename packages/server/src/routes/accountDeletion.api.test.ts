@@ -558,7 +558,7 @@ test("a request signs out everywhere, revokes keys and Computers, stops the pers
   const human = await seed.human(passwordUser);
   const server = await seed.server({ owner: human });
   const created = await createAgent(server.id, "made-by-me", { runtime: "external", creatorType: "user", creatorId: human.id });
-  const assistant = await createAgent(server.id, "my-assistant", { runtime: "external", kind: "personal_assistant" });
+  const assistant = await createAgent(server.id, "my-helper", { runtime: "external" });
   await getDb().update(agents).set({ assistantOwnerUserId: human.id }).where(eq(agents.id, assistant.id));
   const someoneElses = await createAgent(server.id, "not-mine", { runtime: "external", creatorType: "user", creatorId: randomUUID() });
 

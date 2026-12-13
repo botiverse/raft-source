@@ -7,11 +7,9 @@ import {
   DrawerBody,
   DrawerClose,
   DrawerContent,
-  DrawerDescription,
   DrawerFooter,
   DrawerHeader,
   DrawerTitle,
-  helperText,
 } from "@botiverse/raft-ui";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { PHONE_MEDIA_QUERY } from "../ui/NarrowDialog";
@@ -46,12 +44,7 @@ export function IosInstructionSheet({
         </DrawerHeader>
 
         <DrawerBody className="gap-3">
-          {/* Outside Safari it can't be added: the line says the way there. In Safari the steps below say it all. */}
-          {isSafari ? null : (
-            <DrawerDescription>
-              {helperText(formatMessage({ id: "pwa.install.openInSafariSettingsHint" }), { why: "recovery", about: "Home Screen app" })}
-            </DrawerDescription>
-          )}
+          {/* Outside Safari it can't be added: the note below says the way there. In Safari the steps say it all. */}
           {isSafari ? (
             <div className="rounded-container border border-line-hairline bg-fill-muted p-2">
               <img

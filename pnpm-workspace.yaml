@@ -33,11 +33,13 @@ minimumReleaseAge: 1440
 minimumReleaseAgeExclude:
   - raft-ui
   - "@botiverse/*"
+  - "@holtjs/*"
 
 overrides:
   # Keep the new renderer catalog on the same Zod ABI as our shared schemas.
   "@json-render/core>zod": "4.3.6"
   "esbuild@<=0.24.2": ">=0.25.0"
+  "cross-spawn@>=7.0.0 <7.1.0": ">=7.1.0 <8"
   "ajv@>=7.0.0-alpha.0 <8.18.0": ">=8.18.0"
   "socket.io-parser@>=4.0.0 <4.2.6": ">=4.2.6"
   "path-to-regexp@>=8.0.0 <8.4.0": ">=8.4.0"
@@ -62,6 +64,12 @@ overrides:
   # fixed in 7.30.1 and 8.12.2; these floors also cover every earlier undici advisory.
   # 8.12.4 exactly: the version OAR 0.128.1+ pins and tested (security fix in its
   # release notes); the whole tree takes it, not only OAR. Raise it on purpose.
+  # 12-02 daily audit (#proj-frontend:#79): engine.io GHSA-v775-f652-7rv6, ws GHSA-37g9-w4hg-h9qr,
+  # react-router GHSA-2rq8-3rm6-2w8f + GHSA-qhgm-jj2j-75wj, minimatch GHSA-cf2h-pxjq-68xw (+ 2 moderate).
+  "engine.io@<6.6.12": ">=6.6.12 <7"
+  "ws@>=8.0.0 <8.23.0": ">=8.23.0 <9"
+  "react-router@>=7.0.0 <7.18.5": ">=7.18.5 <8"
+  "minimatch@>=11.0.0 <11.0.8": ">=11.0.8 <12"
   "undici@^7": ">=7.30.1 <8"
   "undici@^8": "8.12.4"
   "hono@<4.12.14": ">=4.12.14"
@@ -132,6 +140,12 @@ overrides:
 # the quoted "/opt/Raft Desktop/raft-desktop": xdg-open's generic fallback cuts
 # a quoted Exec at the space, so raft:// links opened the browser.
 patchedDependencies:
+  # #triage:#744: @earendil-works/pi-ai's parseMistralEvent discards upstream
+  # error payloads when a Mistral SSE frame lacks `choices`, throwing a bare
+  # "Invalid Mistral streaming event". Keep upstream error/message/code/type in
+  # the thrown error (no retry behavior changes). Drop once upstream fixes:
+  # https://github.com/earendil-works/pi/blob/cf9b1ba2afff889d676cfe76a87357bf5478f171/packages/ai/src/api/mistral-conversations.ts#L489-L497
+  '@earendil-works/pi-ai@1.8.0': patches/@earendil-works__pi-ai@1.8.0.patch
   app-builder-lib@26.18.0: patches/app-builder-lib@26.18.0.patch
 
 # raft-ui ships agent skills. pnpm 10 never installed them; keep that

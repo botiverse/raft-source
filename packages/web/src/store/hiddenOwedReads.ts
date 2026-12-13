@@ -11,11 +11,12 @@
  * The socket reconnect, sync:resume and room joins are not deferred. (The
  * pinged lists defer in their hooks: visiblePoll.ts createVisiblePoll.)
  */
+import type { MessageSyncTrigger } from "@botiverse/raft-shared";
 import { registerServerReset } from "./serverResetRegistry";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { createOwedReads, isPageHidden } from "../utils/visiblePoll";
 
-type SyncGap = (channelId: string | undefined, options: { sinceSeq: number }) => unknown;
+type SyncGap = (channelId: string | undefined, options: { sinceSeq: number; trigger?: MessageSyncTrigger }) => unknown;
 let syncGapOnShow: SyncGap | null = null;
 let onOwedGapReadsPaid: (() => void) | null = null;
 
@@ -29,7 +30,7 @@ export function setOwedGapReadsPaidListener(listener: (() => void) | null): void
 const owedGapSyncs = createOwedReads<number>(
   (channelId, sinceSeq) => {
     onOwedGapReadsPaid?.();
-    void syncGapOnShow?.(channelId || undefined, { sinceSeq });
+    void syncGapOnShow?.(channelId || undefined, { sinceSeq, trigger: "owed_show" });
   },
   Math.min,
 );

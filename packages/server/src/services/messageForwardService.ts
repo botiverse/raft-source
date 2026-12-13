@@ -1,3 +1,5 @@
+import { personallyHiddenIds } from "./personalMessageVisibility";
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
 /**
  * The one path a person forwards messages by: the web's `POST /messages/forward`
  * and a personal assistant forwarding as its owner (RFC 077 send-as-owner with
@@ -338,14 +340,6 @@ export async function buildForwardedBundleMetadata(opts: (
   | {
       serverId: ServerId;
       forwarderUserId: string;
-      /**
-       * RFC 077: an assistant forwarding for its owner (`forwarderUserId`). Each
-       * source is then read as the delegated actor: the owner's visibility minus
-       * the DMs the assistant may not read (assistantDmScope), so a source in a
-       * DM (or a thread or task conversation under one) is the same
-       * `source_not_found` as one the owner cannot see.
-       */
-      delegatedByAgentId?: string;
       forwarderAgentId?: undefined;
       sourceMessageIds: string[];
     }
@@ -354,7 +348,6 @@ export async function buildForwardedBundleMetadata(opts: (
       /** #wg-ax:#47: an ordinary agent forwarding under its own identity (no delegation). */
       forwarderAgentId: string;
       forwarderUserId?: undefined;
-      delegatedByAgentId?: undefined;
       sourceMessageIds: string[];
     }
 )) {
@@ -364,6 +357,7 @@ export async function buildForwardedBundleMetadata(opts: (
     storageChannel: NonNullable<Awaited<ReturnType<typeof channelService.getChannel>>>;
   }> = [];
 
+  const hidden = opts.forwarderUserId ? await personallyHiddenIds(opts.forwarderUserId, opts.sourceMessageIds) : new Set<string>();
   const historyWindow = await getServerHistoryWindowForRead(opts.serverId);
   for (const [index, id] of opts.sourceMessageIds.entries()) {
     await atSourceIndex(index, async () => {
@@ -373,7 +367,7 @@ export async function buildForwardedBundleMetadata(opts: (
       }
 
       const message = await messageService.getMessage(resolved.messageId);
-      if (!message) throw new ForwardRequestError(404, "Source message not found", "source_not_found");
+      if (!message || hidden.has(message.id)) throw new ForwardRequestError(404, "Source message not found", "source_not_found");
 
       const channel = await channelService.getChannel(message.channelId);
       if (!channel) {
@@ -387,14 +381,11 @@ export async function buildForwardedBundleMetadata(opts: (
         throw new ForwardRequestError(400, "Forwarding across servers is not supported", "cross_server_source");
       }
       // The forwarder must see the source conversation (canView; re-checked
-      // under lock by persistForwardBundle's source authority). An assistant
-      // forwarding for its owner reads it as the delegated actor; an ordinary
-      // agent reads it as itself.
+      // under lock by persistForwardBundle's source authority). An agent
+      // reads it as itself.
       const viewActor = opts.forwarderAgentId !== undefined
         ? { type: "agent" as const, id: opts.forwarderAgentId, serverId: opts.serverId }
-        : opts.delegatedByAgentId
-          ? { type: "delegated" as const, id: opts.forwarderUserId, agentId: opts.delegatedByAgentId, serverId: opts.serverId }
-          : { type: "user" as const, id: opts.forwarderUserId, serverId: opts.serverId };
+        : { type: "user" as const, id: opts.forwarderUserId, serverId: opts.serverId };
       const [canReadSource] = await canView(
         viewActor,
         [{ kind: "conversation", channelId: visibleChannel.id }],
@@ -494,7 +485,7 @@ export async function buildForwardedBundleMetadata(opts: (
         sourceTargetSnapshot: sourceSnapshot,
         sourceAuthorSnapshot: await getSenderSnapshot(message.senderType, message.senderId),
         sourceCreatedAt: message.createdAt.toISOString(),
-        contentSnapshot: message.content,
+        contentSnapshot: projectInlineQuoteContent(message.content),
         attachmentSnapshots: (attachmentMap.get(message.id) ?? [])
           .map((attachment) => ({
             sourceProjectionId: attachment.id,
@@ -551,7 +542,7 @@ export async function resolveForwardDestinationStorage(
       .find((candidate) => candidate.localChannelId === destination.id);
     return { storageChannelId: projection?.canonicalChannelId ?? destination.id, parentChannelId: null };
   }
-  // An ordinary root in an online move (channel_conversion_online_move_v1)
+  // An ordinary root in an online move
   // stores in its canonical channel: the id the persist's own resolution and
   // its idempotent replay check (persistForwardBundle) agree on.
   if (destination.type === "channel" || destination.type === "private") {
@@ -585,7 +576,6 @@ export function forwardRequestRandomId(requestId: string, channelId: string): st
  * Forward a bundle built by `buildForwardedBundleMetadata` into one
  * destination as `userId`: the destination checks, then the transactional
  * persist (which re-checks every authority) and the ordinary broadcast.
- * `delegatedByAgentId` marks a forward an assistant made for its owner.
  */
 export async function forwardBundleAsUser(input: {
   io: SocketServer;
@@ -601,7 +591,6 @@ export async function forwardBundleAsUser(input: {
   bundleMetadata: ForwardedBundleMetadata;
   requestId?: string | null;
   randomId?: string | null;
-  delegatedByAgentId?: string | null;
   onPhase?: (phase: "persist_broadcast") => void;
 }) {
   const { serverId, userId, targetChannelId, requestId } = input;
@@ -652,7 +641,6 @@ export async function forwardBundleAsUser(input: {
     sourceMessageIds: input.sourceMessageIds,
     requestServerId: serverId,
     metadata: actionMetadata as InternalForwardBundleMetadata,
-    ...(input.delegatedByAgentId ? { delegatedByAgentId: input.delegatedByAgentId } : {}),
   });
   // slack-bridge-ordinary-message-producer: messages.forward_bundle
   const enriched = await messageService.broadcastAndDeliver(input.io, input.orchestrator, {
@@ -664,7 +652,6 @@ export async function forwardBundleAsUser(input: {
     randomId: persisted.message.randomId ?? undefined,
     actionMetadata: persisted.message.actionMetadata,
     prePersisted: persisted,
-    ...(input.delegatedByAgentId ? { delegatedByAgentId: input.delegatedByAgentId } : {}),
   });
   // A thread / task destination: the context its message:new carries, so
   // "View in chat" opens that conversation.

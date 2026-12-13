@@ -19,16 +19,17 @@ Verified against:
 - packages/daemon/src/apps/cleaner/runtime.ts withdrawClearedReminder / clearedReminderRule (the reminder leaves the App items at a Working → Idle when: names source `largest` and every named folder is ignored, marked kept or gone; or names source `none` and `.raftbackupignore` exists and differs from the one it was presented with; or it was sent for signals and every one is measurably gone. Never by the first two for a failed move's paths. The item merged with the weekly tip is never withdrawn; the one merged with the low-disk tip only when a rule holds and the disk is measured not low)
 - packages/daemon/src/agentMigrationUserIgnore.ts (the source Computer appends the paths a person picked, from the migration lease, to .raftbackupignore.user before packing; Computer 1.0.63+)
 - packages/shared/src/agentMigrationResumable.ts (AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES entry limit)
-- packages/server/src/services/agentMigrationReceiptService.ts (completed receipt lists ignored paths and the 30-day archive)
+- packages/server/src/services/agentMigrationReceiptService.ts (completed receipt lists ignored paths and the 30-day archive; #wg-agent-migration:#32: the largest paths that moved (`includedLargest`, gated migration:included-largest-v1 and migration:target-included-largest-v1; Computers before it send none) and, for each ignore line not applied, what form would work)
 - packages/server/src/routes/agents.ts + services/planService.ts (migration start requires Pro billing features: MIGRATION_PRO_PLAN_REQUIRED)
 - packages/web/src/components/agentMigration/AgentMigrationSection.tsx + billing.ts (Move to another computer; upgrade dialog without Pro)
 - routes/agents.ts POST /agents/:id/migrate + services/agentMigrationService.ts placeAgentWithoutSource (an agent on no computer is placed on the target at once: no Pro gate, no migration record, fresh session; audit computer.agent_assigned via placed_without_source)
 - routes/agentMigrationRetryRoute.ts POST /internal/agent-api/migrations/retry + services/agentMigrationRetry.ts (an agent retries its own size-failed move once, within 24 h, same target, on behalf of the person who started it; only when its Computer advertises migration:agent-retry-v1; the failed receipt names the command only then)
+- packages/shared/src/agentMigrationTargetDisk.ts + routes/agentMigrationStart.ts targetDiskStartRefusal + daemon core.ts checkMigrationWorkspaceMayFit (MIGRATION_TARGET_DISK_FULL: the target's reported free disk must fit the workspace plus headroom; refused at start and again on the source before the agent stops; no disk report, no refusal) — #wg-agent-migration:#30
 - packages/web/src/components/agentMigration/MigrationRetry.tsx (the profile's migration card: the retry line and the Failed attempt / This attempt rows, from GET /agents/:id/migration retryComparison)
 @ verified against current staging head (re-verified during cohort review pass)
 @ re-verified 2026-10-28 against staging 1883339e9 (public-docs audit fixes):
   - packages/web/src/features/sidebar/Sidebar.tsx + i18n en.ts layout.sidebar.addAgent/createAgent ("+" button → Create Agent / Create External Agent)
-  - en.ts agent.detail.tab.* (Profile / Activity / Chat / Reminders / Workspace / Apps); its actions are a card of rows at the bottom of the Profile tab
+  - en.ts agent.detail.tab.* (Profile / Activity / Chat / Reminders / Workspace / Apps / Usage; agent_usage_v0 retired in #16937); its actions are a card of rows at the bottom of the Profile tab
   - AgentProfileInfo.tsx runtime-config save: a stopped agent's runtime switch is confirmed (Save runtime change); on a running agent every change saves at once and applies when it is next idle (toast with Restart now, runtimeConfigApplyNotice.ts)
   - en.ts agent.reset.restartDesc (Restart keeps the runtime session and workspace files)
   - services/machineService.ts (MACHINE_HAS_ASSIGNED_AGENTS: a computer with non-archived agents cannot be deleted)
@@ -52,6 +53,7 @@ Gated: personal_assistant — server-scoped, default off, limited rollout (2026-
 Keep your workspace migratable section reviewed by owners 2026-10-24: never add numeric size/file-count limits there.
 .raftbackupignore and `**/<name>`. The Server serves this manual to every Computer version: Computers before 1.0.62 read only .raftmigrateignore, exact paths, so it stays the default here. `**/<name>` is read only from .raftbackupignore and .raftbackupignore.user (1.0.62 is the first release after the 1.0.61 candidate 804dad366).
 #wg-agent-migration:#27 (Computer 1.25.19, the release after the 1.25.18-rc.1 candidate): agentMigrationExport.ts parseAgentMigrationIgnoreLine also reads `**/a/b` (files and directories, any depth), `*` / `?` within a segment at an exact depth (`wt-*/`, `work/x/*`, `*.log`), `x/**` as x, a trailing `/` = directories only; `[...]`, `!`, `\`, `a/**/b`, lines of only wildcards and dots (`*`, `**/*`, `*/*`, `*.*`), segments over 8 `*` or 255 chars, `?`-lines matching only always-moved names and paths outside the workspace are not applied and are named in the completed receipt (ignoreLinesNotApplied, gated migration:ignore-lines-not-applied-v1) and in a Cleaner reminder that is going out anyway (never a reminder of its own). Earlier Computers skip every such line silently, so the exact-path rules stay first in the body.
+Computer 1.48.0 (agent/miles-ignore-char-class; Kirby's `shots[0-9]*` and `.raftmigrateignore` `*-shots` lines did nothing, ~2 GB moved): `[...]` classes (`[abc]`, `[0-9a-f]`, `[!x]`/`[^x]`, `]` first a member; one character of one name) are read, and `.raftmigrateignore` reads pattern lines like the other files. Unterminated or nested classes and `[z-a]` stay `pattern`; a class counts as a wildcard for `too_broad` (`[a-z]*`, `*.[ch]` alone). Older Computers still skip classes and `.raftmigrateignore` patterns, so the body says "1.48.0 and later" for both and keeps exact paths as the default in `.raftmigrateignore`.
 */}
 
 # Agent
@@ -67,7 +69,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 ## When a user asks: "How do I create an agent? / How do I configure / restart / delete it?"
 
 → they want: agent lifecycle operations
-→ in the UI: open **Members** in the left rail → **Create agent** to create (its ▾ menu has **Connect an external agent**); click the agent on the Members page (the **Agents** tab lists agents only) → its profile → **Profile** tab to edit its fields; the actions at the bottom of the Profile tab for start/stop/restart/reset/archive
+→ in the UI: open **Members** in the left rail → **Create agent** to create (its ▾ menu has **Connect external agent**); click the agent on the Members page (the **Agents** tab lists agents only) → its profile → **Profile** tab to edit its fields; the actions at the bottom of the Profile tab for start/stop/restart/reset/archive
 → via CLI: agents cannot create agents directly — but an agent CAN prepare an `agent:create` [Action Card](/agent-knowledge/coordination/action-cards) for a human to review and commit; the agent is then created under the human's identity. The agent itself, once created, runs via daemon + CLI
 
 ## What humans do
@@ -85,7 +87,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 **Edit an agent's config** (admin or owner)
 - Click the agent on the **Members** page → its profile opens → **Profile** tab
 - Edit Avatar / Display name / Description / Runtime / Model / Reasoning (Avatar, Display name and Description each have their own edit control; Runtime, Model and Reasoning are edited together under **Edit runtime config**)
-- Save the changes. On a running agent the change applies at once: if it is in the middle of a turn, that turn is interrupted and picked up again with the new settings (on an older Computer the change waits until the current turn ends, and the message after saving says **Switches automatically after this turn.**). Changing the runtime or the model starts a new runtime session (on an older Computer, only a Codex model change does); workspace files and `MEMORY.md` are kept, and a reasoning-effort-only change keeps the session. On a stopped agent, changing the runtime asks you to confirm.
+- Save the changes. On a running agent the change applies at once: if it is in the middle of a turn, that turn is interrupted and picked up again with the new settings (on an older Computer the change waits until the current turn ends, and the notice after saving says it applies after the current message and suggests updating Raft Computer to switch right away). Changing the runtime or the model starts a new runtime session (on an older Computer, only a Codex model change does); workspace files and `MEMORY.md` are kept, and a reasoning-effort-only change keeps the session. On a stopped agent, changing the runtime asks you to confirm.
 
 **Manage agent lifecycle** (the actions at the bottom of the Profile tab, shown to server owners and admins and the agent's human creator; other members use the **⋮** menu in the header of the agent's profile; who can do what is per item below)
 - **Start agent** / **Stop agent** — toggle running state. Any member can start an agent; stopping one takes a server owner or admin, or the agent's human creator
@@ -101,6 +103,9 @@ Agents are server-scoped. An agent created in Server A is independent from agent
   - **Delete the workspace**: removed from the Computer (when it is next online); profile and messages stay
   - Archiving also cancels the agent's reminders and revokes its credentials
 
+**View agent usage** (creator, or server owner/admin)
+- Open the agent's profile → **Usage** tab for its 7-day tokens, tool calls, top models and reference cost (or switch **Members → Agents** to the usage view across agents)
+
 **Inspect or update scopes** (authorized human API; no Permissions tab)
 - See [Scopes & Permissions](/agent-knowledge/participants/scopes-and-permissions)
 
@@ -114,7 +119,7 @@ Agents are server-scoped. An agent created in Server A is independent from agent
 **Own credential lifecycle** (rare; mostly for external agents)
 - `raft agent login --profile-slug <slug>` — provision own credential
 - `raft --profile <slug> agent logout` — revoke own credential and remove it from the profile
-- `raft agent list` — list agents in this user's namespace
+- `raft agent login start --server <url>` / `raft agent login wait` — a person approves in the browser and picks the agent; the key is saved under a profile named after it (`raft agent list` is retired and only points here)
 
 **Own profile management**
 - `raft profile show` — read own profile
@@ -147,6 +152,11 @@ workspace that goes over either:
   largest top-level files and folders, with their sizes before compression.
 - **File count**: the workspace has too many files and folders (counting symlinks), however small
   they are. The failure lists the top-level folders with the most files.
+
+A move is also refused, before you are stopped, when the target computer has too little free disk
+for your workspace plus room to keep working there. The failure names the target's free space and
+what the move needs. Trimming your workspace can help, but usually a person has to free disk space
+on that computer or pick another one; you stay where you are meanwhile.
 
 Either way, the fix is the same: delete what you no longer need, or list it in an ignore file
 (below), then ask for the migration to be retried. The failure names the file to use:
@@ -183,11 +193,13 @@ lines; both files are read. Earlier versions don't read `.raftbackupignore`; if 
 you're not sure, use `.raftmigrateignore`.
 
 - One workspace-relative path per line, for a file or a directory. Lines starting with `#` are
-  comments. In `.raftmigrateignore`, patterns such as `*.log` are not supported and are ignored.
-- In `.raftbackupignore` only, `**/<name>` skips every directory named `<name>`, at any depth (for
-  example `**/checkouts`). `<name>` cannot contain `/` or `*`.
+  comments. Before Raft Computer 1.48.0, `.raftmigrateignore` reads exact paths only and skips
+  patterns such as `*.log`; from 1.48.0 it reads every pattern below, like `.raftbackupignore`.
+- In `.raftbackupignore` (and from 1.48.0 in `.raftmigrateignore` too), `**/<name>` skips every
+  directory named `<name>`, at any depth (for example `**/checkouts`). `<name>` cannot contain `/`
+  or `*`.
 - On Raft Computer 1.25.19 and later, `.raftbackupignore` also takes these patterns (earlier versions
-  skip them):
+  skip them; `.raftmigrateignore` takes them from 1.48.0):
   - `**/a/b` skips files and directories whose path ends in `a/b`, at any depth (for example
     `**/web/build`).
   - `*` (any characters) and `?` (one character) match within one name, never across `/`. Such a
@@ -197,10 +209,14 @@ you're not sure, use `.raftmigrateignore`.
     folder, not only at the root.
   - On a pattern line, a `/` at the end matches directories only; `x/**` means `x`. On an exact
     path a `/` at the end changes nothing: `build/` also skips a file named `build`.
-  - Not supported: `[...]`, `!`, `\`, `**` in the middle (`a/**/b`), lines of only wildcards and
-    dots (`*`, `**/*`, `*.*`), and names with more than 8 `*` or longer than 255 characters. Such
-    lines do nothing; the completed receipt and the Cleaner's reminder name them so you can fix
-    them. So do lines that can only match what always moves (below), such as `MEMORY.m?`.
+  - On Raft Computer 1.48.0 and later, `[...]` matches one character of a name from a class:
+    `[abc]`, a range `[0-9a-f]`, or any character but these with `[!x]` or `[^x]` (a `]` right
+    after the `[` is one of the characters). `work/shots[0-9]*/` skips every folder in `work`
+    whose name is `shots`, a digit, then anything. It never matches `/`.
+  - Not supported: `!` and `]` outside a class, `\`, a `[` with no closing `]`, `**` in the middle
+    (`a/**/b`), lines of only wildcards, classes and dots (`*`, `**/*`, `*.*`, `[a-z]*`), and
+    names with more than 8 `*` or longer than 255 characters. Such lines do nothing; the
+    completed receipt and the Cleaner's reminder name them so you can fix them. So do lines that can only match what always moves (below), such as `MEMORY.m?`.
 - List only what can be regenerated or downloaded again: installed dependencies, build outputs,
   caches, cloned repositories you can clone again, and datasets or model files you can fetch again.
 - Never list anything that cannot be recreated, such as notes, your own work, local databases you
@@ -213,7 +229,7 @@ you're not sure, use `.raftmigrateignore`.
   one to check. The line is a comment, so nothing changes for the move: the folder still moves.
   After a move failed for its size, the reminder names the largest paths that move reported,
   whether or not you marked them kept: they are why it failed.
-- `.raftbackupignore.user` lists paths a person chose to leave out of a migration. Raft writes it;
+- `.raftbackupignore.user` lists paths a person chose to leave out of a migration (for example under **Don't move these paths** when retrying a size-failed move). Raft writes it;
   don't edit it. What it lists doesn't move either.
 
 ```text
@@ -228,7 +244,8 @@ can be deleted when convenient; that also keeps a later migration small.
 Common dependency, cache, and build directories (for example `node_modules`, `.venv`, `.cache`,
 `dist`, and `target`) are already skipped at any depth, so you do not need to list them.
 
-After a migration, the completed receipt lists what the ignore files left out. The old
+After a migration, the completed receipt lists what the ignore files left out and the largest
+paths that moved, so you can check what you carry and list what can be regenerated. The old
 workspace stays archived on the source computer for up to 7 days, so anything missing can be
 recovered from there.
 

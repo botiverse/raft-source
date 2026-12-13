@@ -1,6 +1,6 @@
 // A first-page text search also asks whether an artifact matches (shared
 // searchMessages). Where Raft refuses that ask (Artifacts off for the Server,
-// or a credential that can't reach it, such as a personal assistant's), the
+// or a credential that can't reach it), the
 // SDK client stops asking for a while instead of sending a refused request
 // with every search.
 import assert from "node:assert/strict";
@@ -32,7 +32,7 @@ afterEach(() => {
 test("after Raft refuses the artifacts ask, searches skip it for 10 minutes, then ask again", async () => {
   let now = Date.parse("2026-10-27T13:00:00Z");
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  const { asked, raft } = server(() => Response.json({ error: "not allowed", code: "assistant_route_not_allowed" }, { status: 403 }));
+  const { asked, raft } = server(() => Response.json({ error: "not allowed", code: "forbidden" }, { status: 403 }));
 
   const first = await raft.messages.search({ query: "deploy plan" });
   assert.ok(first.ok);

@@ -257,6 +257,37 @@ function getDesktopNonceFromReturnUri(returnUri: string): string | undefined {
   return url.hash.slice("#state=".length);
 }
 
+/**
+ * Whether a `/mobile/oauth/start` return URI is Raft Desktop's 127.0.0.1
+ * loopback. The only other return URIs the start accepts are the mobile apps'
+ * own schemes (`raft://oauth/callback` and its variants).
+ */
+export function isDesktopMobileOAuthReturnUri(input: unknown): boolean {
+  if (typeof input !== "string") return false;
+  const returnUri = input.trim();
+  try {
+    return isDesktopLoopbackReturnUri(returnUri, new URL(returnUri));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a `/mobile/oauth/complete` handoff code belongs to a flow Raft
+ * Desktop started (its stored return URI is the loopback). Reads only; an
+ * unknown, malformed or oversized code is false.
+ */
+export async function isDesktopMobileOAuthHandoffCode(handoffCode: unknown): Promise<boolean> {
+  if (typeof handoffCode !== "string" || !handoffCode || handoffCode.length > 256) return false;
+  const [request] = await getDb().select({ returnTo: oauthTransactions.returnTo }).from(oauthTransactions)
+    .where(and(
+      eq(oauthTransactions.codeHash, hashValue(handoffCode)),
+      isNotNull(oauthTransactions.codeChallenge),
+    ))
+    .limit(1);
+  return isDesktopMobileOAuthReturnUri(request?.returnTo);
+}
+
 export function validateMobileOAuthReturnUri(input: unknown): string {
   if (typeof input !== "string" || !input.trim()) {
     throw new Error("return_uri_not_allowed");

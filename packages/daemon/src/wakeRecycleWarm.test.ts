@@ -51,6 +51,38 @@ test("§6.5: thresholds from env, per-agent over the daemon's, parsed like the r
       RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: bad,
     }), defaults, `"${bad}"`);
   }
+
+  // Per-agent opt-in for excluded runtimes: strictly from config.envVars, NEVER daemon processEnv.
+  assert.equal(
+    resolveWarmRecycleConfig({ wakeRecycleWarm: true }, { RAFT_WAKE_RECYCLE_WARM_INCLUDE_EXCLUDED: "1" }).includeExcludedRuntime,
+    undefined,
+    "daemon-wide processEnv must NOT opt excluded runtimes in globally",
+  );
+  assert.equal(
+    resolveWarmRecycleConfig({ wakeRecycleWarm: true, envVars: { RAFT_WAKE_RECYCLE_WARM_INCLUDE_EXCLUDED: "1" } }, {}).includeExcludedRuntime,
+    true,
+    "per-agent envVar opts excluded runtime in",
+  );
+
+  // Bare ceiling below default 250k minContextTokens (e.g. 150k for Gemini's 200k tier):
+  // clamps minContextTokens down to ceiling so the cap works intuitively without setting both knobs.
+  const bareLowCeiling = resolveWarmRecycleConfig({
+    wakeRecycleWarm: true,
+    envVars: { RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "150000" },
+  }, {});
+  assert.equal(bareLowCeiling.minContextTokens, 150_000);
+  assert.equal(bareLowCeiling.ceilingTokens, 150_000);
+  assert.deepEqual(
+    decideWarmRecycleMark(bareLowCeiling, { contextTokens: 150_001, windowTokens: 1_000_000 }),
+    { mark: true, band: "ceiling", contextTokens: 150_001, windowTokens: 1_000_000 },
+  );
+  // Explicit minContextTokens above ceiling still keeps ceiling >= minContextTokens.
+  const explicitMinAboveCeiling = resolveWarmRecycleConfig({
+    wakeRecycleWarm: true,
+    envVars: { RAFT_WAKE_RECYCLE_WARM_MIN_CONTEXT_TOKENS: "300000", RAFT_WAKE_RECYCLE_WARM_CEILING_TOKENS: "200000" },
+  }, {});
+  assert.equal(explicitMinAboveCeiling.minContextTokens, 300_000);
+  assert.equal(explicitMinAboveCeiling.ceilingTokens, 300_000);
 });
 
 test("§6.5: the mark needs both facts, a window of at least 400k and a context above 250k; above 500k is the ceiling band", () => {
@@ -76,7 +108,10 @@ test("§6.5: only sessions whose next start can read resume facts: Claude on the
     assert.equal(warmRecycleCoversRuntime("oar", runtime), false, `oar ${runtime}: unmeasured installation`);
   }
   assert.equal(WARM_RECYCLE_EXCLUDED_RUNTIMES.has("antigravity"), true);
-  assert.equal(warmRecycleCoversRuntime("oar", "antigravity", declared), false, "antigravity excluded from warm recycle (#oar-raft:#58)");
+  assert.equal(warmRecycleCoversRuntime("oar", "antigravity", declared), false, "antigravity excluded from warm recycle by default (#oar-raft:#58)");
+  assert.equal(warmRecycleCoversRuntime("oar", "antigravity", declared, { includeExcludedRuntime: true }), true, "per-agent opt-in enables warm recycle for antigravity when OAR declares context usage");
+  assert.equal(warmRecycleCoversRuntime("oar", "antigravity", undefined, { includeExcludedRuntime: true }), false, "opt-in still requires OAR contextUsage.tokens");
+  assert.equal(warmRecycleCoversRuntime("oar", "dsh", declared, { includeExcludedRuntime: true }), false, "opt-in never enables runtimes outside WAKE_RECYCLE_ENABLED_RUNTIMES");
   assert.equal(summarySuppliesResumeFacts("antigravity", declared), true, "antigravity keeps cold wake recycle");
   assert.equal(warmRecycleCoversRuntime("oar", "cursor", { tokens: true, contextWindow: false }), true, "tokens without a window");
   assert.equal(warmRecycleCoversRuntime("oar", "qoder", { tokens: false, contextWindow: false }), false, "qoder: OAR declares no trustworthy size");

@@ -1,28 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, FormEvent, KeyboardEvent } from "react";
+import type { ChangeEvent, FormEvent, KeyboardEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft, ArrowRight, ArrowUpRight, RefreshCw } from "lucide-react";
 import { Badge, Button, InputGroup, InputGroupAddon, InputGroupInput, PanelAction } from "@botiverse/raft-ui";
+import { SiteDomain } from "@botiverse/raft-ui/wip";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
 import Tooltip from "../../components/ui/Tooltip";
+import { PaneRow } from "../../components/layout/PaneRow";
 import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
-import { SiteDomain } from "./SiteDomain";
 import { useBrowserTabsStore } from "./browserTabsStore";
 import type { BrowserTab } from "./browserTabsStore";
-import { useInstalledAppFor } from "./installedApps";
+import { useIsRaftAppPage } from "./installedApps";
 import { typedWebAddress, webPreviewUrl } from "./webPreviewAddress";
-import { openWebPreviewInNewTab, webPreviewTarget } from "./webPreviewStore";
+import { webPreviewTarget } from "./webPreviewStore";
+import { openObject } from "../../workspace/openObject";
+import { openerTabOf } from "./pageOpener";
 import { trackWebPreviewAction } from "../../analytics/webPreview";
+import { SignedInWithRaftNotice } from "../desktopBrowserSignIn/SignedInWithRaftNotice";
 
 /**
  * The built-in browser's address row, for the tab in front. Its anatomy:
- * [Back][Forward][Reload] [field: (Site settings) (Not secure) address (Open in browser)].
+ * [Back][Forward][Reload] [field: (Site settings) (Not secure) address (Open in browser)] (signed in) (trailing).
+ * (Signed in: SignedInWithRaftNotice, for a few seconds after Raft signed the page in without asking.)
  * (Open in browser: not on an installed App's page, below.)
  * What moves through the tab's history stands before the field; what acts on
- * the address shown stands inside it, at its trailing edge; nothing follows
- * the field.
+ * the address shown stands inside it, at its trailing edge. Only `trailing`
+ * follows the field: a page tab's ⋯ under workspace tabs (PageActionsMenu);
+ * beside a conversation nothing does (its page actions are the strip's tab menu).
  *
  * The site settings (BrowserSiteSettings: the microphone and the camera of a
  * secure site, and the indicator while the page uses one) lead the field, where
@@ -46,7 +52,7 @@ import { trackWebPreviewAction } from "../../analytics/webPreview";
  * panel), so an empty tab opens with the field focused. The address field's
  * key pressed in the page (Cmd/Ctrl+L) does the same as pressing the address.
  */
-export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: DesktopWebPreviewTabsBridge; conversationId: string; tab: BrowserTab }) {
+export function BrowserAddressBar({ bridge, conversationId, tab, trailing }: { bridge: DesktopWebPreviewTabsBridge; conversationId: string; tab: BrowserTab; trailing?: ReactNode }) {
   const { formatMessage } = useIntl();
   const navigate = useBrowserTabsStore((s) => s.navigate);
   const raftHostnames = useRaftPermalinkHostnames();
@@ -76,7 +82,7 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
     inputRef.current?.select();
   }, [field, addressFocus]);
   const insecure = addressUrl?.startsWith("http:") ?? false;
-  const appPage = useInstalledAppFor(addressUrl) !== null;
+  const appPage = useIsRaftAppPage(addressUrl);
   // The site's domain only, an App's page as another site's.
   const host = useMemo(() => webPreviewUrl(addressUrl)?.host ?? addressUrl ?? "", [addressUrl]);
   const edit = useCallback(() => {
@@ -124,16 +130,16 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
   const openInBrowser = useCallback(() => {
     if (!addressUrl) return;
     trackWebPreviewAction("open_in_browser", "address_bar");
-    openWebPreviewInNewTab(addressUrl);
-  }, [addressUrl]);
+    openObject({ kind: "page", url: addressUrl }, { from: "page", openerTab: openerTabOf(tab.id), pageAction: "openInBrowser" });
+  }, [addressUrl, tab.id]);
   const backLabel = formatMessage({ id: "webPreview.back" });
   const forwardLabel = formatMessage({ id: "webPreview.forward" });
   const refreshLabel = formatMessage({ id: "webPreview.refresh" });
   const openLabel = formatMessage({ id: "webPreview.openInBrowser" });
   const addressLabel = formatMessage({ id: "webPreview.address" });
   return (
-    <div
-      className="flex h-(--shell-header-height,var(--header-height)) shrink-0 items-center gap-1 border-b border-line-seam bg-layer-canvas px-(--column-margin)"
+    <PaneRow
+      className="@container/address flex items-center gap-1 px-(--column-margin)"
       data-testid="web-preview-address-bar"
     >
       <Tooltip content={backLabel}>
@@ -209,6 +215,8 @@ export function BrowserAddressBar({ bridge, conversationId, tab }: { bridge: Des
           )}
         </InputGroup>
       </form>
-    </div>
+      <SignedInWithRaftNotice tabId={tab.id} />
+      {trailing}
+    </PaneRow>
   );
 }

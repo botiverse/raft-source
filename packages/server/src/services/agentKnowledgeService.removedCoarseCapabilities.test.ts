@@ -45,9 +45,7 @@ const REMOVED_CAPABILITIES = [
 // permission claim that has to be checked against the capability sets and the
 // route, the way permission-matrix and channel.md were: the retired name is the
 // marker, not the whole defect (Cat, 2026-09-23).
-const PENDING_REMOVAL: Record<string, readonly string[]> = {
-  "agent-knowledge/action-cards.md": ["manageServer"],
-};
+const PENDING_REMOVAL: Record<string, readonly string[]> = {};
 
 async function manualPages(): Promise<string[]> {
   const entries = await readdir(manualRoot, { withFileTypes: true, recursive: true });

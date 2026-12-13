@@ -836,6 +836,7 @@ test("OAR focus off: the idle and busy notices are the notice formatter's bytes"
     release(1);
     await firstTurnOver(h);
     assert.equal(h.steered()[0], String(formatInboxUpdateRuntimeInput([busy], driver, 1, options)));
+    assert.deepEqual(h.framesOf("agent:inbox:previews_shown").map(frame => frame.messageIds), [[busy.message_id]]);
     const idle = [threadMessage("i-1", 1101)];
     await h.host.deliverMessage("agent-1", idle[0]!, { deliveryId: "d-i1" });
     await until(() => h.inputs.length === 2, "prompted");

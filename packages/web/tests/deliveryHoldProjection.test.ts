@@ -32,10 +32,10 @@ test("the store keeps the hold on any frame and drops it with the first frame wi
   assert.equal(push(4, "working", "running_command")?.deliveryHold, undefined, "the release clears it");
 });
 
-test("deliveryHoldOf shows the hold on online and working, not offline or after the wait ended", () => {
+test("deliveryHoldOf shows exactly the server's hold on online and working, not offline", () => {
   assert.deepEqual(deliveryHoldOf({ activity: "working", deliveryHold: signIn }), signIn);
-  assert.deepEqual(deliveryHoldOf({ activity: "online", deliveryHold: quota, nowMs: 9_999 }), quota);
-  assert.equal(deliveryHoldOf({ activity: "online", deliveryHold: quota, nowMs: 10_000 }), null, "the wait is over");
+  // No client-side expiry: whether and when a hold ends is the server's (it drops a passed end and pushes).
+  assert.deepEqual(deliveryHoldOf({ activity: "online", deliveryHold: quota }), quota);
   assert.equal(deliveryHoldOf({ activity: "offline", deliveryHold: signIn }), null);
   assert.equal(deliveryHoldOf({ activity: "online" }), null, "an older daemon: nothing new");
 });

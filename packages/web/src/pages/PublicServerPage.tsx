@@ -148,6 +148,8 @@ export interface PublicThreadReply {
   senderName: string;
   senderAvatarUrl: string | null;
   createdAt: string;
+  /** Present when the reply has attachments (servers since attachment previews). */
+  attachmentCount?: number;
 }
 
 interface OpenPublicThread {

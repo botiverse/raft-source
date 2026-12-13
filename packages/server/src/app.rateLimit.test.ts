@@ -166,13 +166,15 @@ test("the OAuth identity endpoints' per-token key is the token's SHA-256, for th
   for (const path of ["/servers", "/membership"]) {
     assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ path, authorization: bearer, server: "acme" })), null, `scoped ${path}`);
   }
-  // Raft voice: Deck asks from its backend for every caller, so per token on either mount; any agent id.
+  // #proj-apps:#140: an App's receipt of its agent event, per token on the root mount; the scoped mount 404s it and keeps the per-IP limit.
+  assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ path: "/agent-events", authorization: bearer })), sha256Hex(token));
+  assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ path: "/agent-events", authorization: bearer, server: "acme" })), null);
+  // Retired OAuth voice routes (#wg-live:#68): no longer in OAUTH_IDENTITY_ROUTES (keep per-IP limit and 404).
   for (const path of ["/agents/agent-1/voice/status", "/agents/agent-2/voice/ask"]) {
     for (const server of [undefined, "acme"]) {
-      assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ method: "POST", path, authorization: bearer, server })), sha256Hex(token), `${server ?? "root"} ${path}`);
+      assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ method: "POST", path, authorization: bearer, server })), null, `${server ?? "root"} ${path}`);
     }
   }
-  assert.equal(oauthIdentityTokenRateLimitKey(oauthRequest({ method: "POST", path: "/agents/a/b/voice/ask", authorization: bearer })), null);
 
   // No Bearer token (no header, another scheme, an empty token): the per-IP limit takes it.
   for (const authorization of [undefined, `Basic ${Buffer.from("client:secret").toString("base64")}`, `bearer ${token}`, "Bearer", "Bearer "]) {
@@ -308,11 +310,14 @@ test("the per-token limiter counts nothing while not enforced (the pglite harnes
   assert.deepEqual(store.keys, []);
 });
 
-test("installation read route and token matchers cover all 8 GET/HEAD read routes with raft_installation_ tokens", () => {
+test("installation read route and token matchers cover all 9 GET/HEAD read routes with raft_installation_ tokens", () => {
   for (const path of [
     "/server",
     "/server/",
     "/SERVER",
+    "/members",
+    "/members/",
+    "/MEMBERS",
     "/members/11111111-1111-4111-8111-111111111111/role",
     "/MEMBERS/11111111-1111-4111-8111-111111111111/ROLE",
     "/members/11111111-1111-4111-8111-111111111111/agents/22222222-2222-4222-8222-222222222222/manage",
@@ -377,7 +382,7 @@ test("every GET/HEAD/ALL route registered on appInstallationRouter has a 1:1 mat
       readPaths.push(rawPath);
     }
   }
-  assert.equal(readPaths.length, 8, `expected 8 GET/HEAD/ALL routes on appInstallationRouter, found ${readPaths.length}: ${readPaths.join(", ")}`);
+  assert.equal(readPaths.length, 9, `expected 9 GET/HEAD/ALL routes on appInstallationRouter, found ${readPaths.length}: ${readPaths.join(", ")}`);
   assert.equal(
     APP_INSTALLATION_READ_PATTERNS.length,
     readPaths.length,

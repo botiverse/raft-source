@@ -5,6 +5,7 @@ import {
   getImageGalleryPreviewSrc,
   isOptimisticAttachment,
   isPreviewableImageAttachment,
+  parseImageInlineFallbackKey,
   removeImageInlineFallbackUrl,
   retainImageInlineFallbackUrls,
   setImageInlineFallbackUrl,
@@ -163,4 +164,25 @@ test("image attachments without thumbnails fetch an inline URL for direct galler
     "att-1": "/inline.png",
     "att-2": "/second.png",
   }, "att-1"), { "att-2": "/second.png" });
+});
+
+test("hasThumbnail keeps SVG/HEIC previewable after room-broadcast scrubbing and signals direct-upload thumbnail readiness", () => {
+  const pngWithoutThumb = imageAttachment({ id: "att-png" });
+  const pngWithThumb = imageAttachment({ id: "att-png", hasThumbnail: true });
+  const svgWithThumb = imageAttachment({ id: "att-svg", filename: "a.svg", mimeType: "image/svg+xml", hasThumbnail: true });
+  const heicWithThumb = imageAttachment({ id: "att-heic", filename: "a.heic", mimeType: "image/heic", hasThumbnail: true });
+
+  assert.equal(isPreviewableImageAttachment(svgWithThumb), true);
+  assert.equal(isPreviewableImageAttachment(heicWithThumb), true);
+
+  // Key changes when direct-upload background thumbnail finishes (hasThumbnail: false -> true),
+  // triggering cache invalidation and a single batch fetch.
+  assert.equal(buildImageInlineFallbackKey([pngWithoutThumb]), "att-png");
+  assert.equal(buildImageInlineFallbackKey([pngWithThumb, svgWithThumb, heicWithThumb]), "att-png:t|att-svg:r|att-heic:r");
+  assert.deepEqual(splitImageInlineFallbackKey("att-png:t|att-svg:r|att-heic:r"), ["att-png", "att-svg", "att-heic"]);
+  assert.deepEqual(parseImageInlineFallbackKey("att-png|att-png2:t|att-svg:r"), [
+    { id: "att-png", hasThumbnail: false, rasterOnly: false },
+    { id: "att-png2", hasThumbnail: true, rasterOnly: false },
+    { id: "att-svg", hasThumbnail: true, rasterOnly: true },
+  ]);
 });

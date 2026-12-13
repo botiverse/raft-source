@@ -71,3 +71,29 @@ export function bootHttpLaunchAttrs(
   const attrs = desktopLaunchTelemetryAttrs();
   return attrs ? { launch_id: attrs.launch_id, window_seq: attrs.window_seq } : {};
 }
+
+const LAUNCH_AFTER = new Set(["install", "update", "same_version"]);
+const SINCE_LAST_LAUNCH = new Set(["lt_1m", "lt_1h", "lt_1d", "ge_1d", "none"]);
+
+export interface DesktopLaunchKindAttrs {
+  readonly launch_after: string;
+  readonly since_last_launch: string;
+}
+
+/**
+ * What kind of launch this page booted in (apps/desktop/src/main/launchHistory.ts):
+ * `launch_after` install / update / same_version and `since_last_launch`
+ * lt_1m / lt_1h / lt_1d / ge_1d / none. For slock.web.boot_timing only. Null
+ * on browsers and older shells, or when either value is not one of these.
+ */
+export function desktopLaunchKindAttrs(): DesktopLaunchKindAttrs | null {
+  try {
+    const launch = getDesktopBridge()?.launch;
+    const after = launch?.launchAfter;
+    const since = launch?.sinceLastLaunch;
+    if (typeof after !== "string" || typeof since !== "string" || !LAUNCH_AFTER.has(after) || !SINCE_LAST_LAUNCH.has(since)) return null;
+    return { launch_after: after, since_last_launch: since };
+  } catch {
+    return null;
+  }
+}

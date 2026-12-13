@@ -73,3 +73,46 @@ test("ensureLoaded reads again after a failed read", async () => {
   await useAnnouncementStore.getState().ensureLoaded();
   assert.equal(get.mock.calls.length, 2);
 });
+test("a dismiss refused as announcement_not_found is not reported as a failed write", async () => {
+  context(a);
+  vi.spyOn(api, "get").mockResolvedValue({ data: { announcements: [row] } });
+  const gone = Object.assign(new Error("Request failed with status code 404"), { response: { status: 404, data: { code: "announcement_not_found", error: "Announcement not found" } } });
+  const post = vi.spyOn(api, "post").mockRejectedValue(gone);
+  await useAnnouncementStore.getState().load();
+  await useAnnouncementStore.getState().dismiss(row.id);
+  assert.deepEqual(useAnnouncementStore.getState().writeFailedIds, []);
+  assert.deepEqual(useAnnouncementStore.getState().markedReadIds, [row.id]);
+  await useAnnouncementStore.getState().markRead(row.id);
+  assert.equal(post.mock.calls.length, 1, "no retry of a write the server refused as gone");
+});
+test("other dismiss failures still raise the failed-write toast", async () => {
+  context(a);
+  vi.spyOn(api, "get").mockResolvedValue({ data: { announcements: [row] } });
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(api, "post").mockRejectedValue(Object.assign(new Error("Request failed with status code 503"), { response: { status: 503, data: {} } }));
+  await useAnnouncementStore.getState().load();
+  await useAnnouncementStore.getState().dismiss(row.id);
+  assert.deepEqual(useAnnouncementStore.getState().writeFailedIds, [row.id]);
+});
+test("a 404 without the announcement_not_found code still raises the failed-write toast", async () => {
+  context(a);
+  vi.spyOn(api, "get").mockResolvedValue({ data: { announcements: [row] } });
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(api, "post").mockRejectedValue(Object.assign(new Error("Request failed with status code 404"), { response: { status: 404, data: "<html>Not Found</html>" } }));
+  await useAnnouncementStore.getState().load();
+  await useAnnouncementStore.getState().dismiss(row.id);
+  assert.deepEqual(useAnnouncementStore.getState().writeFailedIds, [row.id]);
+});
+test("dismiss after a server switch writes in the context the row was loaded under", async () => {
+  context(a);
+  const accountRow = { ...row, deliveryScope: { type: "account" as const } };
+  vi.spyOn(api, "get").mockResolvedValue({ data: { announcements: [accountRow] } });
+  const post = vi.spyOn(api, "post").mockResolvedValue({ data: { ok: true } });
+  await useAnnouncementStore.getState().load();
+  context(b);
+  await useAnnouncementStore.getState().load();
+  assert.deepEqual(useAnnouncementStore.getState().pending.map((item) => item.id), [accountRow.id], "account-scoped row stays on screen in B");
+  await useAnnouncementStore.getState().dismiss(accountRow.id);
+  assert.equal(post.mock.calls.length, 1);
+  assert.equal(post.mock.calls[0][2]?.params?.server_id, a);
+});

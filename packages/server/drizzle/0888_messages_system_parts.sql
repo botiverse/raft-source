@@ -1,0 +1,24 @@
+-- migration: transaction_timeout=5s
+-- Message format slice 2 (#wg-ax): which parts of a system message's stored
+-- text are values a member, an agent or an app wrote (a task's title, a
+-- reason, a Worker's note), as a list of { key, start, end } spans over
+-- `content` (shared systemText.ts). The Server writes it once at insert for
+-- the system lines it builds through `systemText`, and reads it only to send
+-- an agent the text cut into Raft's segments and those values
+-- (`system_parts`). `content` stays the record: people's clients, push,
+-- search and the parsers of a line read it as before.
+--
+-- Nullable, no default, no index, no constraint: a catalog-only change
+-- (ACCESS EXCLUSIVE on messages for the instant of the ALTER, no rewrite, no
+-- scan). No backfill, by decision (Tenny): a row written before the column
+-- reads null and is printed to agents as it always was. Older servers
+-- neither read nor write the column.
+--
+-- Publication: slock_rw_publication publishes messages with a column list,
+-- and this column is not added to it, so RisingWave's source and tables do
+-- not change.
+--
+-- messages is a hot table, so the ALTER waits at most 2 s for its lock; a
+-- timeout fails the migration, which is safe to re-run.
+SET LOCAL lock_timeout = '2s';--> statement-breakpoint
+ALTER TABLE "messages" ADD COLUMN "system_parts" jsonb;

@@ -232,9 +232,19 @@ test("restart: a key restarts only when it changes something for the live sessio
   assert.equal(serverFeatureChangeNeedsRestart(["heldCutPreviewUnseen"]), false);
   assert.deepEqual(readAgentServerFeatures({ heldCutPreviewUnseen: true }), { heldCutPreviewUnseen: true });
   // Worker v1 is read when a Worker starts: a flip never restarts the agent's own session, nor is announced to it.
+  assert.equal(serverFeatureChangeNeedsRestart(["openToolCap"]), false);
+  assert.deepEqual(readAgentServerFeatures({ openToolCap: true }), { openToolCap: true });
   assert.equal(serverFeatureChangeNeedsRestart(["workerV1"]), false);
   assert.equal(describeAgentServerFeatureChanges({}, { workerV1: true }).length, 0);
   assert.deepEqual(readAgentServerFeatures({ workerV1: true }), { workerV1: true });
+  // Transient failure auto-rewake is read at turn end / re-wake timer fire: a flip never restarts a session, nor is announced.
+  assert.equal(serverFeatureChangeNeedsRestart(["transientFailureAutoRewake"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { transientFailureAutoRewake: true }).length, 0);
+  assert.deepEqual(readAgentServerFeatures({ transientFailureAutoRewake: true }), { transientFailureAutoRewake: true });
+  // Failed turn notice is read at turn end: a flip never restarts a session, nor is announced.
+  assert.equal(serverFeatureChangeNeedsRestart(["failedTurnNotice"]), false);
+  assert.equal(describeAgentServerFeatureChanges({}, { failedTurnNotice: true }).length, 0);
+  assert.deepEqual(readAgentServerFeatures({ failedTurnNotice: true }), { failedTurnNotice: true });
 });
 
 
@@ -254,4 +264,9 @@ test("workerRuntimes (Worker v1 step 2): read in its shape or dropped, compared 
   assert.deepEqual(changedAgentServerFeatureKeys({ workerRuntimes }, { workerRuntimes: { serverAllows: ["claude", "codex", "codex"], ownerTurnedOn: ["codex"], owner: null } }), [], "order and duplicates are no change");
   assert.equal(serverFeatureChangeNeedsRestart(["workerRuntimes"]), false, "the owner turning a runtime on or off must not restart the Computer's agents");
   assert.deepEqual(describeAgentServerFeatureChanges({ workerRuntimes, enabledApps: [] }, { ...turnedOff, enabledApps: [] }), [], "the legacy host's restart notice does not name it");
+});
+
+test("#86: a Server that still sends imMemberAtMentions changes nothing for an agent", () => {
+  assert.deepEqual(readAgentServerFeatures({ imMemberAtMentions: true }), {});
+  assert.deepEqual(changedAgentServerFeatureKeys({}, readAgentServerFeatures({ imMemberAtMentions: true })!), []);
 });

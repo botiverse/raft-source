@@ -85,7 +85,7 @@ export function WorkerConversationLine({
         <PopoverTrigger
           data-testid="worker-conversation-trigger"
           aria-label={label}
-          className="group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left outline-none focus-visible:shadow-focus"
+          className="group pointer-events-auto -mx-1 flex h-6 min-w-0 max-w-full items-center gap-1.5 rounded-control px-1 text-left outline-none focus-visible:shadow-focus open-popup:bg-fill-medium"
         >
           <WorkingFaces items={rows} still testId="worker-conversation-faces" />
           <LineText parts={line} inkClassName={inkClassName} hoverUnderline />

@@ -10,17 +10,25 @@
 // no title, and its reason when it has one. There is no "cancelled" status:
 // a cancelled task is `closed` ("Closed").
 
+import { quoted, systemText, type SystemText } from "../systemText";
+
 export const TASK_STATUS_LINE_EMOJI: Readonly<Record<string, string>> = { todo: "📝", in_progress: "🔄", in_review: "👀", done: "✅", closed: "🚫" };
 export const TASK_STATUS_LINE_LABEL: Readonly<Record<string, string>> = { backlog: "Backlog", todo: "Todo", in_progress: "In Progress", in_review: "In Review", done: "Done", closed: "Closed" };
 /** The glyph of a status without one of its own. */
 const FALLBACK_EMOJI = "📝";
 
-/** `title`: as the line shows it (the Server passes its one-line summary). An unknown status is named as it is. */
-export function formatTaskStatusLine(actorName: string, taskNumber: number, title: string, status: string, backlogReason?: string): string {
+/**
+ * `title`: as the line shows it (the Server passes its one-line summary). An unknown status is named as it is.
+ * The line's `content` is the string this always was; the title and the backlog reason are its quoted
+ * values (systemText.ts), so the Server can store which spans they are.
+ */
+export function formatTaskStatusLine(actorName: string, taskNumber: number, title: string, status: string, backlogReason?: string): SystemText {
   if (status === "backlog") {
-    return `${actorName} moved #${taskNumber} to ${TASK_STATUS_LINE_LABEL.backlog}${backlogReason ? `: ${backlogReason}` : ""}`;
+    return backlogReason
+      ? systemText`${actorName} moved #${taskNumber} to ${TASK_STATUS_LINE_LABEL.backlog!}: ${quoted("reason", backlogReason)}`
+      : systemText`${actorName} moved #${taskNumber} to ${TASK_STATUS_LINE_LABEL.backlog!}`;
   }
-  return `${TASK_STATUS_LINE_EMOJI[status] || FALLBACK_EMOJI} ${actorName} moved #${taskNumber} "${title}" to ${TASK_STATUS_LINE_LABEL[status] || status}`;
+  return systemText`${TASK_STATUS_LINE_EMOJI[status] || FALLBACK_EMOJI} ${actorName} moved #${taskNumber} "${quoted("title", title)}" to ${TASK_STATUS_LINE_LABEL[status] || status}`;
 }
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");

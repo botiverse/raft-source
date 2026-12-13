@@ -47,12 +47,10 @@
         "hint": "Models available from this computer's Kimi configuration."
       },
       "reasoningEffort": {
-        "label": "Thinking effort",
-        "hint": "Available values are declared by the selected model."
+        "label": "Thinking effort"
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     },
     "rules": []

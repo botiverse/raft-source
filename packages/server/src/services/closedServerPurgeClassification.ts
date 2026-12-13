@@ -43,7 +43,7 @@ export const CLOSED_SERVER_PURGE_KEEP_REASONS = {
   receipt: "migration receipts: kept as they are (design v1, Tenny); a receipt channel names its migration (RESTRICT)",
   agent_tombstone: "the agents rows stay, like the servers row: kept channels' messages and receipt channels (RESTRICT) name them",
   hosted_runtime_tombstone: "the hosted_runtimes step's deletion tombstone: the provision worker deletes the provider's agent from it (deleting the row would cancel that)",
-  computer: "the server's Computers: deleted only through machineService.deleteMachine (unbind, revoke, notices), not a plain delete; follow-up",
+  computer: "a Computer's history (lifecycle operations and their dispatches, upgrade requests): it names the server, not a machine; the Computers themselves go in the computers step (machines deleted, keys with no machine revoked); follow-up",
   membership: "server_members: the joint human membership mirror reads it (retired at close); deleting memberships needs the joint owners' decision; follow-up",
   attribution: "SET NULL: the row belongs elsewhere and only records this server or agent",
   public_route: "the 0347 triggers' public-route row, which records the server's deletion; kept with the reserved slug",
@@ -56,11 +56,11 @@ export type ClosedServerPurgeKeepReason = keyof typeof CLOSED_SERVER_PURGE_KEEP_
  * they run (closedServerPurgeFinish.ts): each deletes its own rows with the
  * same batches and scope, after its external work (an uninstall, a revoke).
  */
-export const CLOSED_SERVER_PURGE_ROW_STEPS = ["server_rows", "credential_revoke", "app_installs", "slack_bridge"] as const;
+export const CLOSED_SERVER_PURGE_ROW_STEPS = ["server_rows", "credential_revoke", "app_installs", "slack_bridge", "feishu_bridge"] as const;
 export type ClosedServerPurgeRowStep = (typeof CLOSED_SERVER_PURGE_ROW_STEPS)[number];
 
 /** Steps before server_rows that delete a key's rows. */
-export type ClosedServerPurgeEarlierStep = "apps" | "channels" | "object_events" | "agents" | "wechat_bridge" | "data_exports" | "object_files_sweep";
+export type ClosedServerPurgeEarlierStep = "apps" | "channels" | "object_events" | "agents" | "wechat_bridge" | "data_exports" | "object_files_sweep" | "computers";
 
 export type ClosedServerPurgeKeyClassification =
   | { onDelete: ClosedServerPurgeOnDelete; purge: "delete"; by: ClosedServerPurgeEarlierStep }
@@ -123,27 +123,37 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "agent_channel_unmute_windows.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_channel_read_cursors.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_focus_targets.agent_id": rows(cascade, { channels: ["channel_id"] }),
-  "agent_config_change_events.server_id": rows(),
-  "agent_config_change_events.agent_id": via("agent_config_change_events.server_id"),
+  "agent_config_change_events.server_id": rows(restrict),
+  "agent_config_change_events.agent_id": via("agent_config_change_events.server_id", restrict),
   "agent_usage_daily.server_id": rows(),
   "agent_usage_daily.agent_id": via("agent_usage_daily.server_id"),
   "agent_usage_context.server_id": rows(),
   "agent_usage_context.agent_id": via("agent_usage_context.server_id"),
   "agent_context_view_grants.server_id": rows(),
   "agent_context_view_grants.grantee_agent_id": via("agent_context_view_grants.server_id"),
+  "agent_state_read_grants.server_id": rows(),
+  "agent_state_read_grants.reader_agent_id": via("agent_state_read_grants.server_id"),
+  "agent_state_read_grants.target_agent_id": via("agent_state_read_grants.server_id"),
+  "agent_failed_turns.server_id": rows(),
+  "agent_failed_turns.agent_id": via("agent_failed_turns.server_id"),
   "agent_inbox_push_registrations.agent_id": rows(),
   "agent_inbox_push_registrations.server_id": via("agent_inbox_push_registrations.agent_id"),
   "agent_inbox_events_pending_acks.agent_id": rows(),
   "onboarding_held_wakes.agent_id": rows(),
   "agent_inbox_late_pending.agent_id": rows(),
   "agent_inbox_skip_records.agent_id": rows(),
+  // #raft-architecture:#64: before agent_credentials (its login_credential_id names one, SET NULL), by the server's agents (the primary key).
+  "external_agent_card_origins.agent_id": rows(),
+  "external_agent_card_origins.server_id": via("external_agent_card_origins.agent_id"),
+  "external_agent_card_origins.proposed_by_agent_id": via("external_agent_card_origins.agent_id", setNull),
+  "external_agent_card_origins.run_by_agent_id": via("external_agent_card_origins.agent_id", setNull),
   "agent_credentials.agent_id": rows(),
   "agent_knowledge_events.server_id": rows(),
   "agent_knowledge_events.agent_id": via("agent_knowledge_events.server_id"),
   "agent_model_limits_reports.agent_id": rows(),
   "agent_model_limits_reports.server_id": via("agent_model_limits_reports.agent_id"),
-  "agent_operator_events.server_id": rows(),
-  "agent_operator_events.agent_id": via("agent_operator_events.server_id"),
+  "agent_operator_events.server_id": rows(restrict),
+  "agent_operator_events.agent_id": via("agent_operator_events.server_id", restrict),
   "agent_private_surfaces.agent_id": rows(cascade, { channels: ["channel_id"] }),
   "agent_private_surfaces.server_id": via("agent_private_surfaces.agent_id"),
   "agent_runtime_approvals.server_id": rows(),
@@ -170,6 +180,7 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "attested_send_events.agent_id": rows(),
   "attested_send_events.server_id": via("attested_send_events.agent_id", setNull),
   "attested_send_pending_drafts.agent_id": rows(cascade, { channels: ["channel_id"] }),
+  "message_revisions.editor_agent_id": cascadeFrom("messages"),
   "attested_send_pending_drafts.server_id": via("attested_send_pending_drafts.agent_id"),
   "mention_delivery_occurrences.agent_id": rows(),
   "mention_delivery_occurrences.server_id": via("mention_delivery_occurrences.agent_id"),
@@ -246,17 +257,23 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "subscriptions.server_id": keep("billing"),
   "translation_quota_buckets.server_id": keep("billing"),
   "voice_dictation_quota_buckets.server_id": keep("billing"),
+  "voice_dictation_settlements.server_id": keep("billing"),
 
   // ── Kept: audit ──
   "channel_membership_role_events.server_id": by("channels"),
   "channel_membership_role_events.requester_agent_id": by("channels", restrict),
-  "integration_audit_events.server_id": keep("audit", setNull),
-  "server_lab_audit_events.server_id": keep("audit"),
-  "server_member_role_audit_events.server_id": keep("audit"),
-  "server_membership_agreement_audit.server_id": keep("audit"),
+  "integration_audit_events.server_id": keep("audit", restrict),
+  "server_lab_audit_events.server_id": keep("audit", restrict),
+  "server_member_role_audit_events.server_id": keep("audit", restrict),
+  "server_membership_agreement_audit.server_id": keep("audit", restrict),
   "server_membership_departures.server_id": keep("audit"),
+  "announcement_audit_events.actor_agent_id": keep("audit", restrict),
   // server_membership_agreement_audit names its agreement (NO ACTION).
   "server_agreements.server_id": keep("audit"),
+  // The state-history read log is an access record: kept, like the server audit.
+  "agent_state_reads.server_id": keep("audit"),
+  "agent_state_reads.reader_agent_id": keep("audit"),
+  "agent_state_reads.target_agent_id": keep("audit"),
 
   // ── Kept: with their channel or message ──
   "action_cards.server_id": by("channels"),
@@ -302,6 +319,11 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "agent_migrations.agent_id": keep("receipt"),
   // The agent that ran `raft migration retry` (#14267); the row is kept, so is this.
   "agent_migrations.triggered_by_agent_id": keep("receipt", setNull),
+  // Batch migration cards (#wg-agent-migration:#31): who prepared and who
+  // confirmed the migrations they started (contract §7: the audit record).
+  // Their items and agent_migrations.batch_id name no server or agent by key.
+  "agent_migration_batches.server_id": keep("audit"),
+  "agent_migration_batches.prepared_by_agent_id": keep("audit", setNull),
 
   // ── Kept: tombstones ──
   "agents.server_id": keep("agent_tombstone"),
@@ -313,6 +335,15 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   // ── credential_revoke: revoked at the provider where it can be, then deleted (Tenny #55) ──
   "managed_mcp_credentials.server_id": stepRows("credential_revoke"),
   "managed_mcp_servers.server_id": stepRows("credential_revoke"),
+  // #wg-apps-ux:#61: the account model's rows go with their App (and an account with its Connection).
+  "managed_mcp_app_accounts.server_id": cascadeFrom("managed_mcp_servers"),
+  "managed_mcp_app_exclusions.server_id": cascadeFrom("managed_mcp_servers"),
+  "managed_mcp_app_exclusions.agent_id": cascadeFrom("managed_mcp_servers"),
+  "managed_mcp_legacy_shared_pins.server_id": cascadeFrom("managed_mcp_servers"),
+  "managed_mcp_legacy_shared_pins.agent_id": cascadeFrom("managed_mcp_servers"),
+  // #61 round 2: the agents named on a shared account go with their App (and with the account).
+  "managed_mcp_shared_account_agents.server_id": cascadeFrom("managed_mcp_servers"),
+  "managed_mcp_shared_account_agents.agent_id": cascadeFrom("managed_mcp_servers"),
 
   // ── app_installs: every install uninstalled by the system, then the rest of the server's app rows (Tenny #55 (2)) ──
   "oauth_client_installs.server_id": ownedBy("app_installs"),
@@ -352,18 +383,27 @@ export const CLOSED_SERVER_PURGE_CLASSIFICATION = {
   "external_app_installs.server_id": ownedBy("slack_bridge", restrict),
   "external_app_server_grants.server_id": stepRows("slack_bridge", cascade, { unlessReferencedBy: ["external_app_installs.server_grant_id", "external_app_install_server_grants.server_grant_id"] }),
 
+  // ── feishu_bridge: the server's Feishu installs and grants, then each self-built registration it owns (design 1.4) ──
+  // The registration with its secrets, endpoint and discard receipts (cascade), then its OAuth client
+  // (closedServerPurgeFinish.ts removeFeishuBridge).
+  "external_app_registrations.owner_server_id": ownedBy("feishu_bridge", restrict),
+
+  // The server's Computers (machines, `daemons`), after `done`: each through machineService.deleteMachine
+  // (closedServerPurgeComputers.ts: agents unbound, keys and runner credentials revoked, connection dropped).
+  "daemons.server_id": by("computers"),
+  "computer_outage_occurrences.server_id": by("computers"),
+  // The Computer credential rows: revoked and kept, as every revoke keeps them: by deleteMachine (`machine_deleted`),
+  // and one with no machine by the computers step itself (`server_purged`).
+  "computers.server_id": keep("audit"),
+
   // ── Kept: follow-ups through their own paths ──
-  "computers.server_id": keep("computer"),
-  "daemons.server_id": keep("computer"),
   "computer_lifecycle_dispatches.origin_server_id": keep("computer"),
   "computer_lifecycle_operations.server_id": keep("computer"),
-  "computer_outage_occurrences.server_id": keep("computer"),
   "computer_upgrade_requests.server_id": keep("computer"),
   "server_members.server_id": keep("membership"),
   "inbox_suppression_states.server_id": by("channels"),
 
   // ── Kept: attribution only ──
-  "announcement_audit_events.actor_agent_id": keep("attribution", setNull),
   "announcement_image_assets.created_by_agent_id": keep("attribution", setNull),
   "announcements.created_by_agent_id": keep("attribution", setNull),
   "announcements.updated_by_agent_id": keep("attribution", setNull),
@@ -388,6 +428,8 @@ export const CLOSED_SERVER_PURGE_STEP_TABLES: Record<ClosedServerPurgeEarlierSte
   agents: ["agent_activity_summary_v2"],
   wechat_bridge: ["wechat_bridge_bindings", "wechat_bridge_attempts"],
   data_exports: ["data_exports"],
+  // machineService.deleteMachine: the machine row (its cascades), and the runtime profiles naming it.
+  computers: ["daemons", "agent_runtime_profiles"],
   object_files_sweep: ["object_files"],
   get server_rows() {
     return closedServerPurgeRowDeletes("server_rows").map((entry) => entry.table);
@@ -403,6 +445,10 @@ export const CLOSED_SERVER_PURGE_STEP_TABLES: Record<ClosedServerPurgeEarlierSte
   get slack_bridge() {
     return ["external_app_installs", ...closedServerPurgeRowDeletes("slack_bridge").map((entry) => entry.table)];
   },
+  // The step deletes the server's Feishu installs and grants, its own registrations with their external
+  // members (actor and addressability projections, keyed by registration id as text; design 6.4) and their
+  // OAuth clients.
+  feishu_bridge: ["external_app_installs", "external_app_server_grants", "external_addressability_projections", "external_actor_projections", "external_app_registrations", "oauth_clients"],
 };
 
 const ARTIFACTS = "the Artifacts app's own rows, with their item (the app's purgeServer deletes the items)";
@@ -417,6 +463,7 @@ const CHANNEL_JOINT = "joint and conversion state of a cleared channel; kept cha
  * right. The test follows every step's cascades, through every level.
  */
 export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
+  personal_message_hides: "Purging a channel deletes its messages and their reader-specific hides.",
   // the Artifacts app's own rows, with their item (the app's purgeServer deletes the items)
   "app_artifacts.versions": ARTIFACTS,
   "app_artifacts.audit": ARTIFACTS,
@@ -440,6 +487,8 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   "notification_mobile_deferrals": CHANNEL_PEOPLE,
   // parts of a cleared channel's messages, attachments, tasks and workflows, with them
   "message_reactions": MESSAGE_PARTS,
+  "message_mutation_states": MESSAGE_PARTS,
+  "message_revisions": MESSAGE_PARTS,
   "message_reaction_discussion_versions": MESSAGE_PARTS,
   "message_reaction_viewer_versions": MESSAGE_PARTS,
   "message_server_timeline": MESSAGE_PARTS,
@@ -462,9 +511,12 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   "channel_conversion_phase_ledger": CHANNEL_JOINT,
   channel_public_routes: "a cleared channel's public route (the 0347 triggers'), with the channel",
   slack_verified_ingress_file_facts: "the files of a cleared channel's raw Slack events, with the events",
+  slack_excluded_message_origins: "an excluded original is useful only to its own Slack binding and goes with that binding",
   oauth_app_webhook_configs: "a never-shared app's webhook config, with the app",
   oauth_app_permission_revisions: "a never-shared app's permission revisions, with the app",
   app_installation_removals: "a never-shared app's records of its removed installations, with the app (no one is left to ask)",
+  oauth_client_return_urls: "a never-shared app's return URLs after the first, with the app",
+  oauth_client_install_sources: "which share link each of a never-shared app's installations came through, with the app or the link",
   app_card_executors: "who an installation's App knows through a card execute (#proj-apps:#130), with the installation or the app",
   oauth_app_link_previews: "a never-shared app's link-preview registration, with the app",
   oauth_app_card_encryption_kids: "the kids a never-shared app set card encryption keys under, with the app",
@@ -475,6 +527,16 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   external_app_credentials: "the Slack install's credential, with the install (its token revoked at Slack first)",
   external_app_install_grant_receipts: "Slack's grant receipts for the install, with the install",
   external_binding_audience_snapshots: "a Slack binding's audience snapshots, with the binding",
+  external_app_registration_secrets: "a purged Feishu registration's sealed App Secret, Encrypt Key and Verification Token, with the registration (design 1.4)",
+  external_app_ingress_endpoints: "a purged Feishu registration's callback endpoint, with the registration",
+  external_app_manifest_receipts: "a purged Feishu registration's manifest receipts (none are written for Feishu), with the registration",
+  external_ingress_discard_receipts: "a purged Feishu registration's discard receipts (event ids, never content), with the registration",
+  // The Feishu callback inbox (F3, design 2.4 / 4.1): every row names its registration (ON DELETE CASCADE).
+  feishu_ingress_partitions: "a purged Feishu registration's per-chat inbox partitions, with the registration",
+  feishu_ingress_events: "a purged Feishu registration's callback inbox rows (sealed payloads while queued), with the registration",
+  feishu_ingress_dedupe: "a purged Feishu registration's duplicate evidence (event and message ids, no content), with the registration",
+  // Also reached from the channel step: a wait goes with the shared inbound event it names (a cleared channel's).
+  feishu_thread_root_waits: "a Feishu reply's thread-root wait, with its registration or with the shared inbound event it names",
   object_event_recipients: "who an object event went to, with the event",
   activity_sync_changes: "the Activity window's changes, with their scope",
   activity_sync_rows: "the Activity window's rows, with their scope",
@@ -489,6 +551,10 @@ export const CLOSED_SERVER_PURGE_CASCADES: Record<string, string> = {
   sso_auth_transactions: "SSO sign-in transactions of the server's SSO connection",
   sso_identities: "who signed in through the server's SSO connection: the connection is gone",
   system_attention_receipts: "receipts of the server's attention incidents",
+  // A deleted Computer's own state (machineService.deleteMachine deletes the machine row), with it.
+  computer_host_identities: "a deleted Computer's host identity, with the machine",
+  computer_readiness_reports: "a deleted Computer's readiness reports, with the machine",
+  machine_daemon_instances: "a deleted Computer's daemon instances, with the machine",
 };
 
 /** One server_rows delete: the table and how its rows are found. */

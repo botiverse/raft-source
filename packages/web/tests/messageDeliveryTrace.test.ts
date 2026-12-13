@@ -182,6 +182,7 @@ test("socketBridge integration (sampling disabled): live message:new emits lag_m
     reconnectSocket: () => undefined,
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   });
   try {
     // First socket delivery of seq 6 -> emits slock.web.message_receive with lag_ms = 183.
@@ -245,6 +246,7 @@ test("gap-fill integration: real syncGap and sync:resume emit slock.web.sync_gap
     reconnectSocket: () => undefined,
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   });
   try {
     // 1. Global seq jumped to 15 because of another channel (`syncAnswer = []`):

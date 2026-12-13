@@ -109,6 +109,12 @@
     // React's automatic JSX runtime does not need the legacy default import.
     // Prefer named imports for APIs/types; whole-module test shims must carry
     // a documented, line-scoped exception.
+    // #proj-workspace:#474: a task opens through openObject (workspace/openObject.ts)
+    // and nothing else. The two store writes that show a task are importable
+    // only by the task's opener (components/task/openTaskObject.ts), and the
+    // dialog one by TaskContentSlot showing again the task its slot already
+    // holds (see "overrides"); they are not store actions, so no alias of a
+    // store state can reach them either.
     "no-restricted-imports": [
       "error",
       {
@@ -117,6 +123,18 @@
             "name": "react",
             "importNames": ["default"],
             "message": "Use named React imports; namespace imports require a documented whole-module exception."
+          }
+        ],
+        "patterns": [
+          {
+            "group": ["**/threadStore", "./threadStore"],
+            "importNames": ["openTaskConversationSlot"],
+            "message": "Open a task with openObject(taskObjectRef…(…), opts) (workspace/openObject.ts); only the task's opener writes the dialog slot."
+          },
+          {
+            "group": ["**/legacyTaskPanelStore", "./legacyTaskPanelStore"],
+            "importNames": ["openLegacyTaskPanel"],
+            "message": "Open a task with openObject(taskObjectRefOf(task), opts) (workspace/openObject.ts); only the task's opener shows the legacy panel."
           }
         ]
       }
@@ -352,6 +370,25 @@
   },
 
   "overrides": [
+    // The task's opener writes the dialog slot and the legacy panel; the
+    // content slot shows again the task it already holds (#proj-workspace:#474).
+    {
+      "files": ["src/components/task/openTaskObject.ts", "src/components/layout/TaskContentSlot.tsx"],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "paths": [
+              {
+                "name": "react",
+                "importNames": ["default"],
+                "message": "Use named React imports; namespace imports require a documented whole-module exception."
+              }
+            ]
+          }
+        ]
+      }
+    },
     // RFC 037 pure-layer gate: the L2 event/reducer layer and the L3
     // projection layer are plain TypeScript — no React, no transport, no
     // zustand instance access. Structural pin for RFC 037 §3.1; the

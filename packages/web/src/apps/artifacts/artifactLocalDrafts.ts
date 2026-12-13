@@ -6,8 +6,8 @@
 // attached (#proj-workspace:#146) are kept as references only, never their bytes: the upload stays
 // on the Server, unclaimed, for an hour; restored after that, it reads as gone (the box says so).
 import { useMemo } from "react";
-import { ARTIFACT_COMMENT_IMAGE_TYPES, ARTIFACT_COMMENT_MAX_IMAGES, asObjectFileId, clearClockTimeout, currentTimeMs, setClockTimeout } from "@botiverse/raft-shared";
-import type { ArtifactActor, ArtifactCommentDraftId, ArtifactCommentId, ArtifactCommentImage } from "@botiverse/raft-shared";
+import { ARTIFACT_COMMENT_IMAGE_TYPES, ARTIFACT_COMMENT_MAX_IMAGES, asArtifactId, asObjectFileId, clearClockTimeout, currentTimeMs, setClockTimeout } from "@botiverse/raft-shared";
+import type { ArtifactActor, ArtifactCommentDraftId, ArtifactCommentId, ArtifactCommentImage, ArtifactId } from "@botiverse/raft-shared";
 
 import { useSignedInPersonId } from "../../store/signedInPerson";
 import { ARTIFACT_COMMENT_DRAFTS_STORAGE_KEY_PREFIX, onDraftsForgotten, storedSessionBelongsTo } from "../../store/appLocalDrafts";
@@ -197,6 +197,19 @@ let debounceTimer: unknown = null;
 let maxWaitTimer: unknown = null;
 const pendingId = (userId: string, key: string) => `${userId}\u0000${key}`;
 
+const listeners = new Set<() => void>();
+function notifyArtifactLocalDraftsChanged() {
+  for (const listener of [...listeners]) listener();
+}
+
+/** Subscribe to changes in this device's Artifact comment drafts (typing, discard, sign-out, cross-tab storage). */
+export function subscribeArtifactLocalDrafts(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
 function cancelTimers() {
   if (debounceTimer !== null) clearClockTimeout(debounceTimer);
   if (maxWaitTimer !== null) clearClockTimeout(maxWaitTimer);
@@ -243,15 +256,20 @@ export function scheduleArtifactLocalDraft(scope: ArtifactLocalDraftScope, place
   if (debounceTimer !== null) clearClockTimeout(debounceTimer);
   debounceTimer = setClockTimeout(flushArtifactLocalDrafts, ARTIFACT_LOCAL_DRAFT_SAVE_MS);
   if (maxWaitTimer === null) maxWaitTimer = setClockTimeout(flushArtifactLocalDrafts, MAX_WAIT_MS);
+  notifyArtifactLocalDraftsChanged();
 }
 
 /** Drop a draft now, by its key: sent, cancelled, emptied, or moved into another box. */
 export function discardArtifactLocalDraftKey(userId: string, key: string) {
-  pending.delete(pendingId(userId, key));
+  const hadPending = pending.delete(pendingId(userId, key));
   const drafts = readAll(userId);
-  if (!(key in drafts)) return;
-  delete drafts[key];
-  writeAll(userId, drafts);
+  const hadStored = key in drafts;
+  if (!hadPending && !hadStored) return;
+  if (hadStored) {
+    delete drafts[key];
+    writeAll(userId, drafts);
+  }
+  notifyArtifactLocalDraftsChanged();
 }
 
 export function discardArtifactLocalDraft(scope: ArtifactLocalDraftScope, place: ArtifactLocalDraftPlace) {
@@ -304,10 +322,36 @@ export function joinArtifactLocalDrafts(first: ArtifactLocalDraft | null, second
   return { text, picked, ...imagesField(images), savedAt: Math.max(first.savedAt, second.savedAt) };
 }
 
+export interface ArtifactLocalDraftSummary {
+  artifactId: ArtifactId;
+  text: string;
+  hasImages: boolean;
+  savedAt: number;
+}
+
+/**
+ * This device's unsent Artifact comment drafts on `serverId`, grouped one entry per Artifact
+ * (the newest edited box wins), newest first (#proj-workspace:#508).
+ */
+export function listArtifactLocalDraftsForServer(userId: string, serverId: string): ArtifactLocalDraftSummary[] {
+  const byArtifact = new Map<string, ArtifactLocalDraftSummary>();
+  for (const d of Object.values(currentDrafts(userId))) {
+    if (d.server !== serverId) continue;
+    const hasImages = Boolean(d.images && d.images.length > 0);
+    if (d.text.trim() === "" && !hasImages) continue;
+    const prev = byArtifact.get(d.artifact);
+    if (!prev || d.savedAt > prev.savedAt) {
+      byArtifact.set(d.artifact, { artifactId: asArtifactId(d.artifact), text: d.text, hasImages, savedAt: d.savedAt });
+    }
+  }
+  return [...byArtifact.values()].sort((a, b) => b.savedAt - a.savedAt || a.artifactId.localeCompare(b.artifactId));
+}
+
 /** For tests: nothing waiting, no timers. */
 export function resetArtifactLocalDraftsForTests() {
   pending.clear();
   cancelTimers();
+  notifyArtifactLocalDraftsChanged();
 }
 
 /** Whose drafts a box reads and writes: none with no one signed in (nothing is kept then). */
@@ -320,12 +364,18 @@ export function useArtifactLocalDraftScope(artifactId: string | null): ArtifactL
 function installLifecycle() {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   window.addEventListener("pagehide", flushArtifactLocalDrafts);
+  window.addEventListener("storage", (event) => {
+    if (event.key === null || event.key.startsWith(ARTIFACT_COMMENT_DRAFTS_STORAGE_KEY_PREFIX)) {
+      notifyArtifactLocalDraftsChanged();
+    }
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") flushArtifactLocalDrafts();
   });
   // Sign-out takes the stored entry away (forgetDrafts); what is waiting goes too, unwritten.
   onDraftsForgotten((userId) => {
     for (const [id, write] of pending) if (userId === null || write.userId === userId) pending.delete(id);
+    notifyArtifactLocalDraftsChanged();
   });
 }
 

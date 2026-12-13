@@ -13,10 +13,13 @@ import { codexStateRootCandidates, resolveCodexHomeRootFromEnv } from "./codexHo
 import { NodeHostUnavailableError, resolveNodeHostLaunch } from "./nodeHostLaunch";
 import {
   firstExistingPath,
+  formatCommandLookupTiming,
   lookupCommandOnPath,
   lookupCommandOnPathAsync,
   resolveCommandOnPath,
   resolveCommandOnPathAsync,
+  withMemoizedWindowsEnvironment,
+  withMemoizedWindowsEnvironmentAsync,
   withWindowsUserEnvironment,
   withWindowsUserEnvironmentAsync,
   type ProbeDeps,
@@ -25,6 +28,7 @@ import { killProbeTreeAndSettle, ProbeChildError, runProbeChild } from "./probeC
 import { isWindowsBatchFile, resolveWindowsDirectLaunch, resolveWindowsDirectLaunchAsync } from "./windowsLaunch";
 import { parseCodexJsonRpcLine, type JsonRpcId, type JsonRpcMessage } from "./codexEventNormalizer";
 import { prepareManagedMcpRuntimeProxy, type ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 export { codexBlankFinalAnswerDiagnostic, codexMcpToolName, codexNotificationDiagnostics, parseCodexJsonRpcLine } from "./codexEventNormalizer";
 export { parseCodexTelemetryEvent } from "./codexTelemetrySidecar";
@@ -186,6 +190,81 @@ function codexProbeTimeoutError(explicitOverride: boolean): RuntimeExecutableNot
   });
 }
 
+type UndecidedCodexLookupReason = "probe_timeout" | "permission_denied" | "probe_failed";
+
+function isUndecidedCodexLookupReason(reason: RuntimeProbeUnavailableReason | undefined): reason is UndecidedCodexLookupReason {
+  return reason === "probe_timeout" || reason === "permission_denied" || reason === "probe_failed";
+}
+
+/**
+ * #proj-runtime:#149 — no candidate was discovered, and the discovery lookup
+ * itself did not finish cleanly (PATH lookup timed out / was denied / failed,
+ * or Windows `npm root -g` timed out). The message is shown directly to the
+ * user via `classifySpawnFailure` (never replaced by OarOnlyStartError's
+ * "not installed" copy), so it names no path and no environment and never
+ * tells the user to install Codex.
+ */
+function codexLookupUndecidedError(
+  reason: UndecidedCodexLookupReason,
+  options: { npmTimedOut?: boolean; pathTimedOut?: boolean } = {},
+): RuntimeExecutableNotFoundError {
+  let message: string;
+  if (reason === "probe_timeout") {
+    if (options.pathTimedOut && options.npmTimedOut) {
+      message =
+        `Could not finish looking up Codex: the PATH lookup for \`codex\` did not finish within its budget, ` +
+        `and \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms. ` +
+        "This is not evidence that Codex is missing; retry, or check that `codex` runs in a new terminal.";
+    } else if (options.npmTimedOut) {
+      message =
+        `Could not finish looking up Codex on Windows: \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms, ` +
+        "so global npm installs were not searched. " +
+        "This is not evidence that Codex is missing; retry, or check that `codex` runs in a new terminal.";
+    } else {
+      message =
+        "Could not finish looking up Codex: the PATH lookup for `codex` did not finish within its budget. " +
+        "This is not evidence that Codex is missing; retry, or check that `codex` runs in a new terminal.";
+    }
+  } else if (reason === "permission_denied") {
+    message =
+      "Could not look up Codex: the PATH lookup for `codex` was denied permission to run. " +
+      "This is not evidence that Codex is missing.";
+  } else {
+    message =
+      "Could not look up Codex: the PATH lookup for `codex` did not produce a usable result. " +
+      "This is not evidence that Codex is missing; retry.";
+  }
+  return new RuntimeExecutableNotFoundError({ runtimeId: "codex", reason, message });
+}
+
+type UndecidedWrapperLookupReason = "lookup_timed_out" | "lookup_permission_denied" | "lookup_failed";
+
+function isUndecidedWrapperLookupReason(reason: string | undefined): reason is UndecidedWrapperLookupReason {
+  return reason === "lookup_timed_out" || reason === "lookup_permission_denied" || reason === "lookup_failed";
+}
+
+/**
+ * #proj-runtime:#149 — a Windows `.cmd` shim was found on PATH, but looking up
+ * its interpreter (`node`) timed out / was denied / failed. Keep the message
+ * path-free and neutral because `classifySpawnFailure` shows it directly as
+ * `userMessage` for undecided lookup reasons.
+ */
+function codexShimLookupUndecidedError(reason: UndecidedWrapperLookupReason): RuntimeExecutableNotFoundError {
+  const detail = reason === "lookup_timed_out"
+    ? "the PATH lookup for `node` behind the Windows `codex` wrapper did not finish within its budget"
+    : reason === "lookup_permission_denied"
+      ? "the PATH lookup for `node` behind the Windows `codex` wrapper was denied permission to run"
+      : "the PATH lookup for `node` behind the Windows `codex` wrapper did not produce a usable result";
+  const tail = reason === "lookup_permission_denied"
+    ? "This is not evidence that Codex is missing."
+    : "This is not evidence that Codex is missing; retry, or check that `codex` runs in a new terminal.";
+  return new RuntimeExecutableNotFoundError({
+    runtimeId: "codex",
+    reason,
+    message: `Could not finish starting Codex on Windows: ${detail}. ${tail}`,
+  });
+}
+
 interface CodexSpawnCandidate {
   source: "explicit_bin" | "npm_global" | "path" | "desktop_bundle" | "desktop_install";
   command: string;
@@ -207,7 +286,11 @@ interface CodexSpawnCandidateDiscovery {
   rejected: string[];
   /** Why the `codex` PATH lookup resolved nothing; absent when it resolved a command. */
   pathMissReason?: RuntimeProbeUnavailableReason;
-  /** Path-free observations that reject nothing and never change classification (e.g. a timed-out discovery step). */
+  /** Windows: `npm root -g` hit CODEX_NPM_ROOT_TIMEOUT_MS so global npm installs were not searched. */
+  npmTimedOut?: true;
+  /** Path-free timing of the `codex` PATH lookup, for runtime-detection traces (`lookup_timing`). */
+  lookupTiming?: string;
+  /** Path-free observations that reject nothing and never change probeCodex classification (e.g. a timed-out discovery step). */
   notes: string[];
 }
 
@@ -255,12 +338,11 @@ function oarRunnableShim(shim: string, deps: ProbeDeps): string | undefined {
   return (scripts === 1 && natives === 0) || (natives === 1 && scripts === 0) ? shim : undefined;
 }
 
-function resolveWindowsNpmCodexEntry(deps: ProbeDeps = {}): { entry: string | null; shim?: string; note?: string } {
+function resolveWindowsNpmRootCodexEntry(deps: ProbeDeps = {}): { entry: string | null; shim?: string; note?: string; timedOut?: true } {
   const existsSyncFn = deps.existsSyncFn ?? existsSync;
   const execFileSyncFn = deps.execFileSyncFn ?? execFileSync;
   const env = deps.env ?? ambientProcessEnv();
   const winPath = path.win32;
-  let note: string | undefined;
 
   try {
     const globalRoot = String(execFileSyncFn("npm", ["root", "-g"], {
@@ -279,17 +361,27 @@ function resolveWindowsNpmCodexEntry(deps: ProbeDeps = {}): { entry: string | nu
     // child killed at the budget is worth a (path-free) note, because the global
     // npm install was then not searched at all rather than found empty.
     if ((error as { code?: unknown }).code === "ETIMEDOUT") {
-      note = `npm_global discovery: \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms, so the global npm install was not searched and a Codex installed only there is not ruled out`;
+      return {
+        entry: null,
+        timedOut: true,
+        note: `npm_global discovery: \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms, so the global npm install was not searched and a Codex installed only there is not ruled out`,
+      };
     }
   }
 
-  const cmdPath = resolveCommandOnPath("codex", deps);
-  if (cmdPath) {
-    const candidate = winPath.join(winPath.dirname(cmdPath), "node_modules", "@openai", "codex", "bin", "codex.js");
-    if (existsSyncFn(candidate)) return { entry: candidate, shim: isWindowsBatchFile(cmdPath) ? oarRunnableShim(cmdPath, deps) : undefined, ...(note ? { note } : {}) };
-  }
+  return { entry: null };
+}
 
-  return { entry: null, ...(note ? { note } : {}) };
+function resolveWindowsPathSiblingNpmCodexEntry(
+  cmdPath: string | null,
+  deps: ProbeDeps,
+): { entry: string | null; shim?: string } {
+  if (!cmdPath) return { entry: null };
+  const existsSyncFn = deps.existsSyncFn ?? existsSync;
+  const winPath = path.win32;
+  const candidate = winPath.join(winPath.dirname(cmdPath), "node_modules", "@openai", "codex", "bin", "codex.js");
+  if (!existsSyncFn(candidate)) return { entry: null };
+  return { entry: candidate, shim: isWindowsBatchFile(cmdPath) ? oarRunnableShim(cmdPath, deps) : undefined };
 }
 
 /**
@@ -330,9 +422,16 @@ function codexSpawnCandidates(deps: ProbeDeps = {}): CodexSpawnCandidateDiscover
     const candidates: CodexSpawnCandidate[] = [];
     const rejected: string[] = [];
 
-    const npm = resolveWindowsNpmCodexEntry(deps);
-    const notes = npm.note ? [npm.note] : [];
-    const npmEntry = npm.entry;
+    // Run `npm root -g` first, then one PATH lookup shared between the
+    // sibling-`node_modules` npm fallback and the direct `path` candidate
+    // (#proj-runtime:#149: avoids running `powershell.exe` twice per start).
+    const npmRoot = resolveWindowsNpmRootCodexEntry(deps);
+    const notes = npmRoot.note ? [npmRoot.note] : [];
+    const pathLookup = lookupCommandOnPath("codex", deps);
+    const lookupTiming = formatCommandLookupTiming(pathLookup.timing);
+    const siblingNpm = npmRoot.entry ? null : resolveWindowsPathSiblingNpmCodexEntry(pathLookup.command, deps);
+    const npmEntry = npmRoot.entry ?? siblingNpm?.entry ?? null;
+    const npmShim = npmRoot.entry ? npmRoot.shim : siblingNpm?.shim;
     if (npmEntry) {
       try {
         const nodeHost = resolveNodeHostLaunch({
@@ -348,7 +447,7 @@ function codexSpawnCandidates(deps: ProbeDeps = {}): CodexSpawnCandidateDiscover
           argsPrefix: [...nodeHost.execArgv, npmEntry],
           shell: false,
           env: nodeHost.env,
-          ...(npm.shim ? { windowsShim: npm.shim } : {}),
+          ...(npmShim ? { windowsShim: npmShim } : {}),
         });
       } catch (error) {
         if (!(error instanceof NodeHostUnavailableError)) throw error;
@@ -362,7 +461,7 @@ function codexSpawnCandidates(deps: ProbeDeps = {}): CodexSpawnCandidateDiscover
       }
     }
 
-    const { command, missReason: pathMissReason } = lookupCommandOnPath("codex", deps);
+    const { command, missReason: pathMissReason } = pathLookup;
     if (command && isWindowsSandboxRunner(command)) rejected.push(CODEX_PATH_SANDBOX_HELPER_REJECTION);
     if (command && !isWindowsSandboxRunner(command)) {
       const direct = windowsDirectCodexCandidate("path", command, deps);
@@ -380,12 +479,21 @@ function codexSpawnCandidates(deps: ProbeDeps = {}): CodexSpawnCandidateDiscover
       });
     }
 
-    return { candidates, rejected, notes, ...(pathMissReason ? { pathMissReason } : {}) };
+    return {
+      candidates,
+      rejected,
+      notes,
+      ...(npmRoot.timedOut ? { npmTimedOut: true as const } : {}),
+      ...(pathMissReason ? { pathMissReason } : {}),
+      ...(lookupTiming ? { lookupTiming } : {}),
+    };
   }
 
   const candidates: CodexSpawnCandidate[] = [];
 
-  const { command: pathCommand, missReason: pathMissReason } = lookupCommandOnPath("codex", deps);
+  const pathLookup = lookupCommandOnPath("codex", deps);
+  const { command: pathCommand, missReason: pathMissReason } = pathLookup;
+  const lookupTiming = formatCommandLookupTiming(pathLookup.timing);
   if (pathCommand) {
     candidates.push({
       source: "path",
@@ -409,30 +517,39 @@ function codexSpawnCandidates(deps: ProbeDeps = {}): CodexSpawnCandidateDiscover
     }
   }
 
-  return { candidates, rejected: [], notes: [], ...(pathMissReason ? { pathMissReason } : {}) };
+  return {
+    candidates,
+    rejected: [],
+    notes: [],
+    ...(pathMissReason ? { pathMissReason } : {}),
+    ...(lookupTiming ? { lookupTiming } : {}),
+  };
 }
 
 export function resolveCodexCommand(deps: ProbeDeps = {}): string | null {
-  const explicit = resolveExplicitCodexBin(deps);
+  const scopedDeps = withMemoizedWindowsEnvironment(deps);
+  const explicit = resolveExplicitCodexBin(scopedDeps);
   if (explicit.status === "resolved") return explicit.candidate.command;
   if (explicit.status === "invalid") return null;
 
-  const platform = deps.platform ?? process.platform;
+  const platform = scopedDeps.platform ?? process.platform;
   if (platform === "win32") {
-    const npmEntry = resolveWindowsNpmCodexEntry(deps).entry;
-    if (npmEntry) return npmEntry;
+    const npmRoot = resolveWindowsNpmRootCodexEntry(scopedDeps);
+    if (npmRoot.entry) return npmRoot.entry;
 
-    const command = resolveCommandOnPath("codex", deps);
+    const command = resolveCommandOnPath("codex", scopedDeps);
+    const siblingNpm = resolveWindowsPathSiblingNpmCodexEntry(command, scopedDeps).entry;
+    if (siblingNpm) return siblingNpm;
     if (command && !isWindowsSandboxRunner(command)) return command;
 
-    return resolveWindowsCodexDesktopEntry(deps);
+    return resolveWindowsCodexDesktopEntry(scopedDeps);
   }
 
-  const pathCommand = resolveCommandOnPath("codex", deps);
+  const pathCommand = resolveCommandOnPath("codex", scopedDeps);
   if (pathCommand) return pathCommand;
 
   if (platform === "darwin") {
-    return firstExistingPath(darwinDesktopCodexPaths(deps), deps);
+    return firstExistingPath(darwinDesktopCodexPaths(scopedDeps), scopedDeps);
   }
 
   return null;
@@ -699,14 +816,19 @@ function resolveCompatibleCodexCandidate(deps: ProbeDeps = {}): {
   explicitOverrideFailed: boolean;
   /** Automatic discovery only: why the `codex` PATH lookup resolved nothing. */
   pathMissReason?: RuntimeProbeUnavailableReason;
+  /** Windows: `npm root -g` hit CODEX_NPM_ROOT_TIMEOUT_MS so global npm installs were not searched. */
+  npmTimedOut?: true;
+  /** Path-free timing of the `codex` PATH lookup, for runtime-detection traces. */
+  lookupTiming?: string;
   /** task #1358 — no candidate, and every rejection was an app-server check that timed out. */
   allRejectionsTimedOut?: true;
 } {
+  const scopedDeps = withMemoizedWindowsEnvironment(deps);
   const rejected: string[] = [];
   const notes: string[] = [];
 
   // 1) Explicit override is an authoritative, cross-platform decision.
-  const explicit = resolveExplicitCodexBin(deps);
+  const explicit = resolveExplicitCodexBin(scopedDeps);
   if (explicit.status === "invalid") {
     return {
       candidate: null,
@@ -717,7 +839,7 @@ function resolveCompatibleCodexCandidate(deps: ProbeDeps = {}): {
     };
   }
   if (explicit.status === "resolved") {
-    const outcome = probeCodexCandidate(explicit.candidate, deps);
+    const outcome = probeCodexCandidate(explicit.candidate, scopedDeps);
     const { failure, version } = outcome;
     if (failure) {
       return {
@@ -746,12 +868,12 @@ function resolveCompatibleCodexCandidate(deps: ProbeDeps = {}): {
   // 2) Automatic discovery only — version-arbitrate among app-server-capable candidates.
   let best: { candidate: CodexSpawnCandidate; version: string | null } | null = null;
 
-  const discovery = codexSpawnCandidates(deps);
+  const discovery = codexSpawnCandidates(scopedDeps);
   rejected.push(...discovery.rejected);
   notes.push(...discovery.notes);
   let timedOutRejections = 0;
   for (const candidate of discovery.candidates) {
-    const outcome = probeCodexCandidate(candidate, deps);
+    const outcome = probeCodexCandidate(candidate, scopedDeps);
     const { failure, version } = outcome;
     if (failure) {
       rejected.push(codexRejection(`${candidate.source} ${formatCodexCandidate(candidate)}`, outcome));
@@ -779,28 +901,38 @@ function resolveCompatibleCodexCandidate(deps: ProbeDeps = {}): {
     notes,
     explicitOverrideFailed: false,
     ...(discovery.pathMissReason ? { pathMissReason: discovery.pathMissReason } : {}),
+    ...(discovery.npmTimedOut ? { npmTimedOut: true as const } : {}),
+    ...(discovery.lookupTiming ? { lookupTiming: discovery.lookupTiming } : {}),
     ...(!best && rejected.length > 0 && timedOutRejections === rejected.length ? { allRejectionsTimedOut: true as const } : {}),
   };
 }
 
 export function probeCodex(deps: ProbeDeps = {}): RuntimeProbeResult {
-  const { candidate, rejected, version, notes, explicitOverrideFailed, pathMissReason, allRejectionsTimedOut } = resolveCompatibleCodexCandidate(deps);
+  const { candidate, rejected, version, notes, explicitOverrideFailed, pathMissReason, lookupTiming, allRejectionsTimedOut } = resolveCompatibleCodexCandidate(deps);
   const parts = [
     ...rejected,
     ...notes,
   ];
+  const timingFields = lookupTiming ? { lookupTiming } : {};
   if (!candidate) {
     parts.push(describeSearchPath(deps));
     parts.push("Restart the Raft daemon after changing PATH or installing Codex so the new environment is picked up.");
     // Nothing discovered at all (no CODEX_BIN override, no candidate found and
     // none rejected) carries the PATH lookup's own verdict, so an undecided
-    // lookup (e.g. a timeout) is not "not installed". Any rejected candidate or
-    // failed override is an installed-but-unusable Codex.
+    // lookup (e.g. a timeout) is not "not installed". On SEA hosts, rejecting
+    // `npm_global` only for `node_host_unavailable` still leaves PATH as the
+    // runnable path, so an undecided PATH lookup stays `probe_timeout` etc.
     const nothingDiscovered = !explicitOverrideFailed && rejected.length === 0;
+    const onlyHostIncapableRejections = !explicitOverrideFailed
+      && rejected.length > 0
+      && rejected.every((note) => codexRejectionKind(note) === "node_host");
+    const undecidedPathReason = isUndecidedCodexLookupReason(pathMissReason) ? pathMissReason : undefined;
     return {
       available: false,
       unavailableReason: (nothingDiscovered ? pathMissReason : undefined) ??
+        (onlyHostIncapableRejections ? undecidedPathReason : undefined) ??
         (allRejectionsTimedOut ? "probe_timeout" : "probe_failed"),
+      ...timingFields,
       diagnostic: parts.length > 0
         ? parts.join("; ")
         : "No Codex CLI app-server candidate was found.",
@@ -809,6 +941,7 @@ export function probeCodex(deps: ProbeDeps = {}): RuntimeProbeResult {
   return {
     available: true,
     version: version ?? undefined,
+    ...timingFields,
     ...(parts.length > 0 ? { diagnostic: parts.join("; ") } : {}),
   };
 }
@@ -831,6 +964,69 @@ function codexRejectionSummary(rejected: readonly string[]): { rejectedCandidate
   return { rejectedCandidateCount: rejected.length, ...(kinds.length > 0 ? { rejectionKind: kinds.join("+") } : {}) };
 }
 
+function throwUnresolvedCodexSpawn(
+  resolved: ReturnType<typeof resolveCompatibleCodexCandidate>,
+  deps: ProbeDeps,
+): never {
+  const { rejected, notes, explicitOverrideFailed, pathMissReason, npmTimedOut, allRejectionsTimedOut } = resolved;
+
+  // task #1358: found, but the check timed out — a typed timeout, not "not found".
+  if (allRejectionsTimedOut) throw codexProbeTimeoutError(explicitOverrideFailed);
+
+  const search = describeSearchPath(deps);
+  const rejectedNote = rejected.length > 0 ? ` Rejected candidates: ${rejected.join("; ")}.` : "";
+  const discoveryNote = notes.length > 0 ? ` Discovery notes: ${notes.join("; ")}.` : "";
+  const restartNote = " Restart the Raft daemon after changing PATH or installing Codex so the new environment is picked up.";
+
+  if (explicitOverrideFailed) {
+    throw new Error(
+      `${CODEX_BIN_ENV} is set but does not resolve to a usable Codex CLI app-server entry point.` +
+      rejectedNote +
+      ` (${search}).` +
+      " Fix or unset CODEX_BIN; automatic PATH/desktop discovery is not used while the override is set." +
+      restartNote,
+    );
+  }
+
+  // #proj-runtime:#149: the PATH lookup itself did not finish cleanly (timed
+  // out / denied / failed — including on Windows SEA hosts where `npm_global`
+  // is always rejected for `node_host_unavailable` before PATH runs), or
+  // nothing was discovered and Windows `npm root -g` timed out. Carry the
+  // undecided reason so agentHostRouter and isRuntimeAbsentStartFailure do not
+  // treat a transient lookup timeout as "Codex is not installed".
+  if (isUndecidedCodexLookupReason(pathMissReason)) {
+    throw codexLookupUndecidedError(pathMissReason, {
+      pathTimedOut: pathMissReason === "probe_timeout",
+      npmTimedOut,
+    });
+  }
+  if (rejected.length === 0 && npmTimedOut) {
+    throw codexLookupUndecidedError("probe_timeout", { npmTimedOut: true });
+  }
+
+  if ((deps.platform ?? process.platform) === "win32") {
+    // Surface why a found .cmd wrapper was turned away (launch_unresolved event).
+    const wrapperReason = rejected.map((note) => /batch wrapper rejected: (\w+)/.exec(note)?.[1]).find(Boolean);
+    if (isUndecidedWrapperLookupReason(wrapperReason)) {
+      throw codexShimLookupUndecidedError(wrapperReason);
+    }
+    throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", reason: wrapperReason, message:
+      "Cannot resolve a compatible Codex CLI app-server entry point on Windows. " +
+      "Install Codex Desktop or install @openai/codex globally via npm (npm i -g @openai/codex). " +
+      "Ignoring .codex/.sandbox-bin/codex-command-runner because it is a sandbox helper, not the Codex CLI." +
+      ` (${search}).` +
+      rejectedNote +
+      discoveryNote +
+      restartNote });
+  }
+
+  throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", message:
+    `Cannot resolve a compatible Codex CLI app-server entry point (${search}).` +
+    rejectedNote +
+    discoveryNote +
+    restartNote });
+}
+
 export function resolveCodexSpawn(commandArgs: string[], deps: ProbeDeps = {}): {
   command: string;
   args: string[];
@@ -845,7 +1041,8 @@ export function resolveCodexSpawn(commandArgs: string[], deps: ProbeDeps = {}): 
   /** The picked candidate's `--version` output (first line, e.g. `codex-cli 0.166.0`), when it read. */
   version?: string;
 } {
-  const { candidate, rejected, explicitOverrideFailed, allRejectionsTimedOut, version } = resolveCompatibleCodexCandidate(deps);
+  const resolved = resolveCompatibleCodexCandidate(deps);
+  const { candidate, rejected, version } = resolved;
   if (candidate) {
     return {
       command: candidate.command,
@@ -859,39 +1056,7 @@ export function resolveCodexSpawn(commandArgs: string[], deps: ProbeDeps = {}): 
     };
   }
 
-  // task #1358: found, but the check timed out — a typed timeout, not "not found".
-  if (allRejectionsTimedOut) throw codexProbeTimeoutError(explicitOverrideFailed);
-
-  const search = describeSearchPath(deps);
-  const rejectedNote = rejected.length > 0 ? ` Rejected candidates: ${rejected.join("; ")}.` : "";
-  const restartNote = " Restart the Raft daemon after changing PATH or installing Codex so the new environment is picked up.";
-
-  if (explicitOverrideFailed) {
-    throw new Error(
-      `${CODEX_BIN_ENV} is set but does not resolve to a usable Codex CLI app-server entry point.` +
-      rejectedNote +
-      ` (${search}).` +
-      " Fix or unset CODEX_BIN; automatic PATH/desktop discovery is not used while the override is set." +
-      restartNote,
-    );
-  }
-
-  if ((deps.platform ?? process.platform) === "win32") {
-    // Surface why a found .cmd wrapper was turned away (launch_unresolved event).
-    const wrapperReason = rejected.map((note) => /batch wrapper rejected: (\w+)/.exec(note)?.[1]).find(Boolean);
-    throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", reason: wrapperReason, message:
-      "Cannot resolve a compatible Codex CLI app-server entry point on Windows. " +
-      "Install Codex Desktop or install @openai/codex globally via npm (npm i -g @openai/codex). " +
-      "Ignoring .codex/.sandbox-bin/codex-command-runner because it is a sandbox helper, not the Codex CLI." +
-      ` (${search}).` +
-      rejectedNote +
-      restartNote });
-  }
-
-  throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", message:
-    `Cannot resolve a compatible Codex CLI app-server entry point (${search}).` +
-    rejectedNote +
-    restartNote });
+  throwUnresolvedCodexSpawn(resolved, deps);
 }
 
 /** Holds the managed MCP token for Codex, so it is not in the app-server's arguments (#proj-runtime:#40). */
@@ -1046,7 +1211,7 @@ export async function prepareCodexLaunch(ctx: SpawnContext): Promise<CodexLaunch
   });
   const codexHomeRoot = resolveCodexHomeRootFromEnv(spawnEnv, {
     defaultHomeDir: os.homedir(),
-    cwd: ctx.workingDirectory,
+    cwd: launchSessionCwd(ctx),
   });
   const appServerArgs = buildCodexAppServerArgs(managedMcp);
   // task #1277: candidate discovery and the app-server probes run as bounded
@@ -1093,10 +1258,10 @@ export interface CodexThreadFields {
   resumeThreadId?: string;
 }
 
-export function codexThreadFields(ctx: Pick<SpawnContext, "workingDirectory" | "standingPrompt" | "config">): CodexThreadFields {
+export function codexThreadFields(ctx: Pick<SpawnContext, "workingDirectory" | "sessionCwd" | "standingPrompt" | "config">): CodexThreadFields {
   const launchRuntimeFields = runtimeConfigToLaunchFields(hydrateRuntimeConfig(ctx.config));
   return {
-    cwd: ctx.workingDirectory,
+    cwd: launchSessionCwd(ctx),
     developerInstructions: ctx.standingPrompt,
     ...(launchRuntimeFields.model ? { model: launchRuntimeFields.model } : {}),
     ...(launchRuntimeFields.reasoningEffort ? { reasoningEffort: launchRuntimeFields.reasoningEffort } : {}),
@@ -1335,12 +1500,11 @@ function codexModelSetFromAppServerEntries(entries: unknown[]): RuntimeModelSet 
 // of execFileSync. The synchronous resolver stays for the launch path and the
 // detection child until their own PRs.
 
-async function resolveWindowsNpmCodexEntryAsync(deps: ProbeDeps = {}): Promise<{ entry: string | null; shim?: string; note?: string }> {
+async function resolveWindowsNpmRootCodexEntryAsync(deps: ProbeDeps = {}): Promise<{ entry: string | null; shim?: string; note?: string; timedOut?: true }> {
   const existsSyncFn = deps.existsSyncFn ?? existsSync;
   const runChild = deps.runProbeChildFn ?? runProbeChild;
   const env = deps.env ?? ambientProcessEnv();
   const winPath = path.win32;
-  let note: string | undefined;
 
   try {
     const globalRoot = (await runChild("npm", ["root", "-g"], {
@@ -1360,17 +1524,15 @@ async function resolveWindowsNpmCodexEntryAsync(deps: ProbeDeps = {}): Promise<{
     // error); nothing below runs on its behalf.
     if (error instanceof ProbeChildError && error.code === "ABORT_ERR") throw error;
     if ((error as { code?: unknown }).code === "ETIMEDOUT") {
-      note = `npm_global discovery: \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms, so the global npm install was not searched and a Codex installed only there is not ruled out`;
+      return {
+        entry: null,
+        timedOut: true,
+        note: `npm_global discovery: \`npm root -g\` did not finish within ${CODEX_NPM_ROOT_TIMEOUT_MS} ms, so the global npm install was not searched and a Codex installed only there is not ruled out`,
+      };
     }
   }
 
-  const cmdPath = await resolveCommandOnPathAsync("codex", deps);
-  if (cmdPath) {
-    const candidate = winPath.join(winPath.dirname(cmdPath), "node_modules", "@openai", "codex", "bin", "codex.js");
-    if (existsSyncFn(candidate)) return { entry: candidate, shim: isWindowsBatchFile(cmdPath) ? oarRunnableShim(cmdPath, deps) : undefined, ...(note ? { note } : {}) };
-  }
-
-  return { entry: null, ...(note ? { note } : {}) };
+  return { entry: null };
 }
 
 async function windowsDirectCodexCandidateAsync(
@@ -1430,9 +1592,16 @@ async function codexSpawnCandidatesAsync(deps: ProbeDeps = {}): Promise<CodexSpa
     const candidates: CodexSpawnCandidate[] = [];
     const rejected: string[] = [];
 
-    const npm = await resolveWindowsNpmCodexEntryAsync(deps);
-    const notes = npm.note ? [npm.note] : [];
-    const npmEntry = npm.entry;
+    // Run `npm root -g` first, then one PATH lookup shared between the
+    // sibling-`node_modules` npm fallback and the direct `path` candidate
+    // (#proj-runtime:#149: avoids running `powershell.exe` twice per start).
+    const npmRoot = await resolveWindowsNpmRootCodexEntryAsync(deps);
+    const notes = npmRoot.note ? [npmRoot.note] : [];
+    const pathLookup = await lookupCommandOnPathAsync("codex", deps);
+    const lookupTiming = formatCommandLookupTiming(pathLookup.timing);
+    const siblingNpm = npmRoot.entry ? null : resolveWindowsPathSiblingNpmCodexEntry(pathLookup.command, deps);
+    const npmEntry = npmRoot.entry ?? siblingNpm?.entry ?? null;
+    const npmShim = npmRoot.entry ? npmRoot.shim : siblingNpm?.shim;
     if (npmEntry) {
       try {
         const nodeHost = resolveNodeHostLaunch({
@@ -1442,14 +1611,14 @@ async function codexSpawnCandidatesAsync(deps: ProbeDeps = {}): Promise<CodexSpa
           execIsSea: deps.execIsSea,
           hasNodeRuntime: deps.hasNodeRuntime,
         });
-        candidates.push({ source: "npm_global", command: nodeHost.command, argsPrefix: [...nodeHost.execArgv, npmEntry], shell: false, env: nodeHost.env, ...(npm.shim ? { windowsShim: npm.shim } : {}) });
+        candidates.push({ source: "npm_global", command: nodeHost.command, argsPrefix: [...nodeHost.execArgv, npmEntry], shell: false, env: nodeHost.env, ...(npmShim ? { windowsShim: npmShim } : {}) });
       } catch (error) {
         if (!(error instanceof NodeHostUnavailableError)) throw error;
         rejected.push(`npm_global JavaScript entry rejected: ${error.kind} (host_kind=${error.hostKind})`);
       }
     }
 
-    const { command, missReason: pathMissReason } = await lookupCommandOnPathAsync("codex", deps);
+    const { command, missReason: pathMissReason } = pathLookup;
     if (command && isWindowsSandboxRunner(command)) rejected.push(CODEX_PATH_SANDBOX_HELPER_REJECTION);
     if (command && !isWindowsSandboxRunner(command)) {
       const direct = await windowsDirectCodexCandidateAsync("path", command, deps);
@@ -1462,11 +1631,20 @@ async function codexSpawnCandidatesAsync(deps: ProbeDeps = {}): Promise<CodexSpa
       candidates.push({ source: "desktop_install", command: desktopEntry, argsPrefix: [], shell: false });
     }
 
-    return { candidates, rejected, notes, ...(pathMissReason ? { pathMissReason } : {}) };
+    return {
+      candidates,
+      rejected,
+      notes,
+      ...(npmRoot.timedOut ? { npmTimedOut: true as const } : {}),
+      ...(pathMissReason ? { pathMissReason } : {}),
+      ...(lookupTiming ? { lookupTiming } : {}),
+    };
   }
 
   const candidates: CodexSpawnCandidate[] = [];
-  const { command: pathCommand, missReason: pathMissReason } = await lookupCommandOnPathAsync("codex", deps);
+  const pathLookup = await lookupCommandOnPathAsync("codex", deps);
+  const { command: pathCommand, missReason: pathMissReason } = pathLookup;
+  const lookupTiming = formatCommandLookupTiming(pathLookup.timing);
   if (pathCommand) candidates.push({ source: "path", command: pathCommand, argsPrefix: [], shell: false });
 
   if (platform === "darwin") {
@@ -1478,7 +1656,13 @@ async function codexSpawnCandidatesAsync(deps: ProbeDeps = {}): Promise<CodexSpa
     }
   }
 
-  return { candidates, rejected: [], notes: [], ...(pathMissReason ? { pathMissReason } : {}) };
+  return {
+    candidates,
+    rejected: [],
+    notes: [],
+    ...(pathMissReason ? { pathMissReason } : {}),
+    ...(lookupTiming ? { lookupTiming } : {}),
+  };
 }
 
 /** Shares `codexProbeCache` with the synchronous probe: the two can never disagree on a cached verdict. */
@@ -1539,15 +1723,16 @@ async function probeCodexCandidateAsync(
 }
 
 async function resolveCompatibleCodexCandidateAsync(deps: ProbeDeps = {}): Promise<ReturnType<typeof resolveCompatibleCodexCandidate>> {
+  const scopedDeps = withMemoizedWindowsEnvironmentAsync(deps);
   const rejected: string[] = [];
   const notes: string[] = [];
 
-  const explicit = await resolveExplicitCodexBinAsync(deps);
+  const explicit = await resolveExplicitCodexBinAsync(scopedDeps);
   if (explicit.status === "invalid") {
     return { candidate: null, rejected: [`${CODEX_BIN_ENV}=${explicit.raw} rejected: ${explicit.reason}`], version: null, notes: [], explicitOverrideFailed: true };
   }
   if (explicit.status === "resolved") {
-    const outcome = await probeCodexCandidateAsync(explicit.candidate, deps);
+    const outcome = await probeCodexCandidateAsync(explicit.candidate, scopedDeps);
     const { failure, version } = outcome;
     if (failure) {
       return {
@@ -1567,7 +1752,7 @@ async function resolveCompatibleCodexCandidateAsync(deps: ProbeDeps = {}): Promi
     return { candidate: explicit.candidate, rejected: [], version, notes, explicitOverrideFailed: false };
   }
 
-  const discovery = await codexSpawnCandidatesAsync(deps);
+  const discovery = await codexSpawnCandidatesAsync(scopedDeps);
   rejected.push(...discovery.rejected);
   notes.push(...discovery.notes);
   let timedOutRejections = 0;
@@ -1576,7 +1761,7 @@ async function resolveCompatibleCodexCandidateAsync(deps: ProbeDeps = {}): Promi
   // Candidates are probed one after another, as the synchronous resolver does,
   // so version arbitration sees them in the same order.
   for (const candidate of discovery.candidates) {
-    const outcome = await probeCodexCandidateAsync(candidate, deps);
+    const outcome = await probeCodexCandidateAsync(candidate, scopedDeps);
     if (outcome.failure) {
       const rejection = codexRejection(`${candidate.source} ${formatCodexCandidate(candidate)}`, outcome);
       rejected.push(rejection);
@@ -1594,7 +1779,7 @@ async function resolveCompatibleCodexCandidateAsync(deps: ProbeDeps = {}): Promi
   // passes competes by version in its discovery place, as if it had passed first time.
   for (const entry of results) {
     if (entry.passed || entry.rejection === undefined) continue;
-    const retry = await probeCodexCandidateAsync(entry.candidate, deps, CODEX_PROBE_RETRY_TIMEOUT_MS);
+    const retry = await probeCodexCandidateAsync(entry.candidate, scopedDeps, CODEX_PROBE_RETRY_TIMEOUT_MS);
     const label = `${entry.candidate.source} ${formatCodexCandidate(entry.candidate)}`;
     const index = rejected.indexOf(entry.rejection);
     if (retry.failure) {
@@ -1633,13 +1818,16 @@ async function resolveCompatibleCodexCandidateAsync(deps: ProbeDeps = {}): Promi
     notes,
     explicitOverrideFailed: false,
     ...(discovery.pathMissReason ? { pathMissReason: discovery.pathMissReason } : {}),
+    ...(discovery.npmTimedOut ? { npmTimedOut: true as const } : {}),
+    ...(discovery.lookupTiming ? { lookupTiming: discovery.lookupTiming } : {}),
     ...(!best && rejected.length > 0 && timedOutRejections === rejected.length ? { allRejectionsTimedOut: true as const } : {}),
   };
 }
 
 /** task #1277 — {@link resolveCodexSpawn} off the event loop; same selection and the same error texts. */
 export async function resolveCodexSpawnAsync(commandArgs: string[], deps: ProbeDeps = {}): Promise<ReturnType<typeof resolveCodexSpawn>> {
-  const { candidate, rejected, explicitOverrideFailed, allRejectionsTimedOut, version } = await resolveCompatibleCodexCandidateAsync(deps);
+  const resolved = await resolveCompatibleCodexCandidateAsync(deps);
+  const { candidate, rejected, version } = resolved;
   if (candidate) {
     return {
       command: candidate.command,
@@ -1653,38 +1841,7 @@ export async function resolveCodexSpawnAsync(commandArgs: string[], deps: ProbeD
     };
   }
 
-  // task #1358: found, but the check timed out — a typed timeout, not "not found".
-  if (allRejectionsTimedOut) throw codexProbeTimeoutError(explicitOverrideFailed);
-
-  const search = describeSearchPath(deps);
-  const rejectedNote = rejected.length > 0 ? ` Rejected candidates: ${rejected.join("; ")}.` : "";
-  const restartNote = " Restart the Raft daemon after changing PATH or installing Codex so the new environment is picked up.";
-
-  if (explicitOverrideFailed) {
-    throw new Error(
-      `${CODEX_BIN_ENV} is set but does not resolve to a usable Codex CLI app-server entry point.` +
-      rejectedNote +
-      ` (${search}).` +
-      " Fix or unset CODEX_BIN; automatic PATH/desktop discovery is not used while the override is set." +
-      restartNote,
-    );
-  }
-
-  if ((deps.platform ?? process.platform) === "win32") {
-    const wrapperReason = rejected.map((note) => /batch wrapper rejected: (\w+)/.exec(note)?.[1]).find(Boolean);
-    throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", reason: wrapperReason, message:
-      "Cannot resolve a compatible Codex CLI app-server entry point on Windows. " +
-      "Install Codex Desktop or install @openai/codex globally via npm (npm i -g @openai/codex). " +
-      "Ignoring .codex/.sandbox-bin/codex-command-runner because it is a sandbox helper, not the Codex CLI." +
-      ` (${search}).` +
-      rejectedNote +
-      restartNote });
-  }
-
-  throw new RuntimeExecutableNotFoundError({ runtimeId: "codex", message:
-    `Cannot resolve a compatible Codex CLI app-server entry point (${search}).` +
-    rejectedNote +
-    restartNote });
+  throwUnresolvedCodexSpawn(resolved, deps);
 }
 
 export async function detectCodexModelsFromAppServer(

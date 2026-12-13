@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import type { ReactNode } from "react";
 import type { ArtifactId } from "@botiverse/raft-shared";
 
-import { publicArtifactFileReader, publicArtifactMeta } from "./apiArtifactSource";
+import { publicArtifactFileReader, publicArtifactMeta } from "./publicArtifactApi";
 import { ArtifactDrawnContent } from "./ArtifactContent";
 import type { ArtifactDrawnKind } from "./artifactDrawnKind";
 import { ArtifactLoadingArea } from "./ArtifactLoadingSplash";

@@ -45,9 +45,7 @@
  *      Signing in again during the grace period gives a session that can only
  *      read or cancel the request (middleware/auth.ts), so nothing has to be
  *      kept alive here, and a stolen session that asked cannot stay signed in.
- *      The person's WeChat bridges go too (bindings with their bot tokens,
- *      QR attempts; wechatBridgeCleanup), so nothing mirrors to WeChat;
- *      and every key of the person, their Computers' included, is revoked
+ *      Every key of the person, their Computers' included, is revoked
  *      (revokeAllKeysOfPerson), committing with the request: every Computer
  *      they attached, on any server and on anyone's machine (as leaving the
  *      server does), and every Computer on their own machines;
@@ -94,7 +92,6 @@ import { revokeComputerKeyInTransaction, type DetachedComputer } from "../comput
 import { sendAccountDeletionEmail, type AccountDeletionEmailEvent } from "../emailService";
 import { runSecurityRevokeCascade } from "../securityRevokeCascade";
 import { revokeAllUserSessionsInTransaction } from "../sessionService";
-import { removeWeChatBridgeOfDeletedAccount } from "../wechatBridgeCleanup";
 import { noticeConnectionsBeforeAccountDeletion } from "../managedMcpSignedInBy";
 import { newAuditOperationId, recordIntegrationAuditEvent } from "../integrationAuditService";
 import { findAgentsBoundToMachines, unbindAndStopAgents, type AgentOwner } from "../computerAgents";
@@ -768,7 +765,6 @@ export async function requestAccountDeletionInTransaction(tx: DatabaseExecutor, 
   }).returning();
 
   await revokeAllUserSessionsInTransaction(tx, userId);
-  await removeWeChatBridgeOfDeletedAccount(tx, { userId, actorUserId: input.actorUserId });
   // Their Computers' keys go with those sessions, so a move to or from one can
   // never finish: fail it now, with its own reason (Tenny, #triage:d10ace06),
   // rather than leave it blocking the Computer's deletion at expiry.

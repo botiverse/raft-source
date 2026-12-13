@@ -6,6 +6,7 @@ import {
   type DisplayLocale,
 } from "@botiverse/raft-shared";
 import { getAppUrl } from "../config/appUrl";
+import { emailSuppressedTotal } from "../metrics";
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const BRAND_NAME = "Raft";
@@ -29,6 +30,49 @@ export const DEFAULT_APP_REVIEW_NOTIFICATION_RECIPIENTS = ["august@botiverse.dev
 export const APP_ADMIN_REVIEW_URL = "https://slock-internal-app-admin.botiverse.dev/reviews";
 
 const SIMPLE_EMAIL_ADDRESS_PATTERN = /^[^\s@,]+@[^\s@,]+\.[^\s@,]+$/u;
+const EXACT_SUPPRESSED_EMAIL_PATTERN = /^[^\s@,*?]+@[^\s@,*?]+\.[^\s@,*?]+$/u;
+
+/**
+ * Outbound email suppression is strictly allowed only when DEPLOYMENT_ENV is
+ * exactly "staging". Production, release-qa, unset, or any other value ignores
+ * SLOCK_SUPPRESS_EMAIL_RECIPIENTS and sends normally.
+ */
+export function isEmailSuppressionAllowedEnvironment(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return env.DEPLOYMENT_ENV === "staging";
+}
+
+export function parseSuppressedEmailRecipients(
+  raw: string | undefined | null,
+  env: NodeJS.ProcessEnv = process.env,
+): ReadonlySet<string> {
+  if (!isEmailSuppressionAllowedEnvironment(env)) {
+    return new Set();
+  }
+  if (raw == null || raw.trim() === "") {
+    return new Set();
+  }
+  const parsed = raw.split(",").map((entry) => entry.trim().toLowerCase());
+  if (parsed.some((entry) => !EXACT_SUPPRESSED_EMAIL_PATTERN.test(entry))) {
+    throw new Error(
+      "SLOCK_SUPPRESS_EMAIL_RECIPIENTS must contain comma-separated exact email addresses without wildcards",
+    );
+  }
+  return new Set(parsed);
+}
+
+let cachedSuppressedKey: string | null = null;
+let cachedSuppressedSet: ReadonlySet<string> = new Set();
+
+function getSuppressedEmailRecipients(env: NodeJS.ProcessEnv = process.env): ReadonlySet<string> {
+  const key = `${env.DEPLOYMENT_ENV ?? ""}\0${env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS ?? ""}`;
+  if (key !== cachedSuppressedKey) {
+    cachedSuppressedSet = parseSuppressedEmailRecipients(env.SLOCK_SUPPRESS_EMAIL_RECIPIENTS, env);
+    cachedSuppressedKey = key;
+  }
+  return cachedSuppressedSet;
+}
 
 export function parseAppReviewNotificationRecipients(raw: string | undefined | null): string[] {
   if (raw == null || raw.trim() === "") {
@@ -74,10 +118,12 @@ function brandLogoUrl(): string {
   return `${appUrl()}/brand/raft-logo.png`;
 }
 
-type ResendEmailsForTests = Pick<Resend["emails"], "cancel" | "get">;
+type ResendEmailsForTests = Pick<Resend["emails"], "cancel" | "get"> & {
+  send?: Resend["emails"]["send"];
+};
 let resendEmailsForTests: ResendEmailsForTests | null = null;
 
-/** Tests only: stand in for Resend's `emails.cancel` / `emails.get` (cancelScheduledEmail). */
+/** Tests only: stand in for Resend's `emails.cancel` / `emails.get` (and optionally `emails.send`). */
 export function __setResendEmailsForTests(emails: ResendEmailsForTests | null): void {
   resendEmailsForTests = emails;
 }
@@ -107,6 +153,8 @@ type SendEmailOptions = {
   scheduledAt?: Date;
   idempotencyKey?: string;
   headers?: Record<string, string>;
+  /** Stable low-cardinality category for audit logs/metrics (never includes message body or PII). */
+  kind?: string;
 };
 
 export type EmailDelivery = {
@@ -154,10 +202,41 @@ async function sendEmail(
   html: string,
   options: SendEmailOptions = {},
 ): Promise<string | null> {
+  const suppressed = getSuppressedEmailRecipients();
+  let effectiveTo: string | string[] = to;
+  if (suppressed.size > 0) {
+    const kind = options.kind ?? "other";
+    const recipients = Array.isArray(to) ? to : [to];
+    const remaining: string[] = [];
+    let suppressedCount = 0;
+    for (const recipient of recipients) {
+      if (suppressed.has(recipient.trim().toLowerCase())) {
+        suppressedCount += 1;
+      } else {
+        remaining.push(recipient);
+      }
+    }
+    if (suppressedCount > 0) {
+      emailSuppressedTotal.inc({ kind }, suppressedCount);
+      console.info(
+        JSON.stringify({
+          event: "email.suppressed",
+          kind,
+          suppressedCount,
+          remainingCount: remaining.length,
+        }),
+      );
+    }
+    if (remaining.length === 0) {
+      return null;
+    }
+    effectiveTo = Array.isArray(to) ? remaining : remaining[0]!;
+  }
+
   const from = options.from ?? FROM_EMAIL;
   const delivery: EmailDelivery = {
     from,
-    to,
+    to: effectiveTo,
     subject,
     html,
     ...(options.text !== undefined ? { text: options.text } : {}),
@@ -166,17 +245,22 @@ async function sendEmail(
     ...(options.headers ? { headers: options.headers } : {}),
   };
   await emailDeliveryObserverForTests?.(options.idempotencyKey !== undefined ? { ...delivery, idempotencyKey: options.idempotencyKey } : delivery);
-  const client = getResend();
-  if (!client) {
+  const sendFn = resendEmailsForTests?.send
+    ? resendEmailsForTests.send.bind(resendEmailsForTests)
+    : (() => {
+        const client = getResend();
+        return client ? client.emails.send.bind(client.emails) : null;
+      })();
+  if (!sendFn) {
     if (emailDeliveryObserverForTests) return null;
     const scheduledLine = options.scheduledAt ? `\n   Scheduled At: ${options.scheduledAt.toISOString()}` : "";
     const replyToLine = options.replyTo ? `\n   Reply-To: ${options.replyTo}` : "";
-    const recipients = Array.isArray(to) ? to.join(", ") : to;
+    const recipients = Array.isArray(effectiveTo) ? effectiveTo.join(", ") : effectiveTo;
     console.log(`\n📧 [DEV EMAIL] From: ${from}${replyToLine}\n   To: ${recipients}\n   Subject: ${subject}${scheduledLine}\n   Body:\n${html}\n`);
     return null;
   }
 
-  const { data, error } = await client.emails.send(
+  const { data, error } = await sendFn(
     delivery,
     {
       idempotencyKey: options.idempotencyKey,
@@ -394,13 +478,19 @@ export async function sendAppReviewRequestEmail(
     APP_REVIEW_NOTIFICATION_RECIPIENTS,
     `${requestLabel} requested: ${safeName} — ${BRAND_NAME}`,
     renderAppReviewRequestEmailHtml(input),
-    options,
+    { ...options, kind: "app_review_request" },
   );
 }
 
 /** App Admin's review queues the hourly digest counts (appAdminReviewDigest.ts). */
-export const APP_ADMIN_REVIEW_QUEUES = ["publish", "permission", "action_endpoint", "release_note"] as const;
+export const APP_ADMIN_REVIEW_QUEUES = ["publish", "permission", "action_endpoint", "release_note", "prompt_text", "prompt_text_confirmation"] as const;
 export type AppAdminReviewQueue = (typeof APP_ADMIN_REVIEW_QUEUES)[number];
+/**
+ * Queues the digest tells of but its readers don't decide (each Server's own
+ * admins confirm an App's new prompt text): they never send a digest by
+ * themselves and aren't in the subject's total.
+ */
+export const APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES: readonly AppAdminReviewQueue[] = ["prompt_text_confirmation"];
 
 export type AppAdminReviewDigestEmailInput = {
   /** Queues with something waiting, in APP_ADMIN_REVIEW_QUEUES order. Counts and times only: never App-written text. */
@@ -429,6 +519,8 @@ const APP_ADMIN_REVIEW_DIGEST_COPY: Record<"en" | "zh-cn" | "zh-tw", AppAdminRev
       permission: "Permission updates",
       action_endpoint: "Card URLs",
       release_note: "Release notes",
+      prompt_text: "Prompt text (name, description, When to use)",
+      prompt_text_confirmation: "Servers yet to confirm an App's current prompt text (their admins confirm)",
     },
     line: (label, count, age) => age === null ? `${label}: ${count}` : `${label}: ${count}, the oldest waiting ${age}`,
     age: (hours) => hours < 1 ? "less than an hour" : hours < 48 ? `${hours} ${hours === 1 ? "hour" : "hours"}` : `${Math.floor(hours / 24)} days`,
@@ -443,6 +535,8 @@ const APP_ADMIN_REVIEW_DIGEST_COPY: Record<"en" | "zh-cn" | "zh-tw", AppAdminRev
       permission: "权限更新",
       action_endpoint: "卡片 URL",
       release_note: "更新说明",
+      prompt_text: "提示文本（名称、描述、何时使用）",
+      prompt_text_confirmation: "尚未确认 App 当前提示文本的 Server（由各 Server 的管理员确认）",
     },
     line: (label, count, age) => age === null ? `${label}：${count} 项` : `${label}：${count} 项，最早的已等待${age}`,
     age: (hours) => hours < 1 ? "不到一小时" : hours < 48 ? ` ${hours} 小时` : ` ${Math.floor(hours / 24)} 天`,
@@ -457,6 +551,8 @@ const APP_ADMIN_REVIEW_DIGEST_COPY: Record<"en" | "zh-cn" | "zh-tw", AppAdminRev
       permission: "權限更新",
       action_endpoint: "卡片 URL",
       release_note: "更新說明",
+      prompt_text: "提示文字（名稱、描述、何時使用）",
+      prompt_text_confirmation: "尚未確認 App 目前提示文字的 Server（由各 Server 的管理員確認）",
     },
     line: (label, count, age) => age === null ? `${label}：${count} 項` : `${label}：${count} 項，最早的已等待${age}`,
     age: (hours) => hours < 1 ? "不到一小時" : hours < 48 ? ` ${hours} 小時` : ` ${Math.floor(hours / 24)} 天`,
@@ -476,7 +572,9 @@ const APP_ADMIN_REVIEW_DIGEST_COPY: Record<"en" | "zh-cn" | "zh-tw", AppAdminRev
 export function renderAppAdminReviewDigestEmail(input: AppAdminReviewDigestEmailInput): { subject: string; html: string; text: string } {
   const locale = normalizeDisplayLocale(input.locale);
   const copy = APP_ADMIN_REVIEW_DIGEST_COPY[locale === "zh-cn" || locale === "zh-tw" ? locale : "en"];
-  const total = input.queues.reduce((sum, queue) => sum + queue.count, 0);
+  const total = input.queues
+    .filter((queue) => !APP_ADMIN_INFORMATIONAL_REVIEW_QUEUES.includes(queue.queue))
+    .reduce((sum, queue) => sum + queue.count, 0);
   const subject = copy.subject(total);
   const lines = input.queues.map(({ queue, count, oldestAt }) => copy.line(
     copy.queue[queue],
@@ -1003,7 +1101,7 @@ export function renderVerificationEmailHtml(rawName: string, token: string, retu
 
 export async function sendVerificationEmail(to: string, name: string, token: string, returnTo?: string): Promise<void> {
   const html = renderVerificationEmailHtml(name, token, returnTo);
-  await sendEmail(to, `Verify your email — ${BRAND_NAME}`, html);
+  await sendEmail(to, `Verify your email — ${BRAND_NAME}`, html, { kind: "verification" });
 }
 
 export function renderPasswordResetEmailHtml(rawName: string, token: string): string {
@@ -1022,7 +1120,7 @@ export function renderPasswordResetEmailHtml(rawName: string, token: string): st
 
 export async function sendPasswordResetEmail(to: string, name: string, token: string): Promise<void> {
   const html = renderPasswordResetEmailHtml(name, token);
-  await sendEmail(to, `Reset your password — ${BRAND_NAME}`, html);
+  await sendEmail(to, `Reset your password — ${BRAND_NAME}`, html, { kind: "password_reset" });
 }
 
 export type DeviceLoginEmailDetails = {
@@ -1096,7 +1194,7 @@ export async function sendDeviceLoginEmail(
   revokeToken: string,
 ): Promise<void> {
   const html = renderDeviceLoginEmailHtml(name, event, details, revokeToken);
-  await sendEmail(to, DEVICE_LOGIN_EMAIL_COPY[event].subject, html);
+  await sendEmail(to, DEVICE_LOGIN_EMAIL_COPY[event].subject, html, { kind: `device_login:${event}` });
 }
 
 export type DeviceGrantEmailEvent = "computer_attach" | "agent_key";
@@ -1183,7 +1281,7 @@ export async function sendDeviceGrantEmail(
   const subject = event === "computer_attach"
     ? `You added a machine to ${details.serverName} — ${BRAND_NAME}`
     : `You gave an agent a key — ${BRAND_NAME}`;
-  await sendEmail(to, subject, renderDeviceGrantEmailHtml(name, event, details));
+  await sendEmail(to, subject, renderDeviceGrantEmailHtml(name, event, details), { kind: `device_grant:${event}` });
 }
 
 /**
@@ -1275,7 +1373,7 @@ export function renderSecurityRevokeEmail(rawName: string, details: SecurityRevo
 
 export async function sendSecurityRevokeEmail(to: string, name: string, details: SecurityRevokeEmailDetails): Promise<void> {
   const { html, text } = renderSecurityRevokeEmail(name, details);
-  await sendEmail(to, securityRevokeEmailSubject(details), html, { text });
+  await sendEmail(to, securityRevokeEmailSubject(details), html, { text, kind: "security_revoke" });
 }
 
 /** A change to the person's two-step verification (design §5: every factor change is mailed). */
@@ -1326,8 +1424,40 @@ const SECOND_FACTOR_CHANGE_EMAIL_COPY: Record<SecondFactorChangeEmailEvent, { su
   },
 };
 
-export function renderSecondFactorChangeEmail(rawName: string, event: SecondFactorChangeEmailEvent): { html: string; text: string } {
-  const copy = SECOND_FACTOR_CHANGE_EMAIL_COPY[event];
+/**
+ * What a change signed out, for the email to say (`passkey_removed`): the
+ * number of other sign-ins ended, and whether they were the ones that used
+ * the passkey (`passkey`) or every other one the person chose to end (`all`).
+ */
+export type SecondFactorChangeSignedOut = { count: number; scope: "passkey" | "all" };
+
+/** The sentence naming how many other sign-ins a change ended. */
+export function signedOutSentence({ count, scope }: SecondFactorChangeSignedOut): string {
+  const stay = "Your computers and the raft CLI stay connected.";
+  const signIns = count === 1 ? "1 other sign-in" : `${count} other sign-ins`;
+  const were = count === 1 ? "was" : "were";
+  if (scope === "passkey") {
+    return count === 0
+      ? "None of your other sign-ins used it, so none were signed out."
+      : `${signIns} that used it ${were} signed out. ${stay}`;
+  }
+  return count === 0
+    ? "You asked to sign out all your other sign-ins; there were none."
+    : `As you asked, ${signIns} ${were} signed out. ${stay}`;
+}
+
+/** What signed-out count an event's email takes: `passkey_removed` requires one, every other event none. */
+export type SecondFactorChangeEmailExtra<E extends SecondFactorChangeEmailEvent> =
+  E extends "passkey_removed" ? [signedOut: SecondFactorChangeSignedOut] : [];
+
+export function renderSecondFactorChangeEmail<E extends SecondFactorChangeEmailEvent>(
+  rawName: string,
+  event: E,
+  ...extra: SecondFactorChangeEmailExtra<E>
+): { html: string; text: string } {
+  const signedOut: SecondFactorChangeSignedOut | undefined = extra[0];
+  const base = SECOND_FACTOR_CHANGE_EMAIL_COPY[event];
+  const copy = signedOut ? { ...base, lead: `${base.lead} ${signedOutSentence(signedOut)}` } : base;
   const name = escapeHtmlText(rawName);
   const advice = "If this wasn't you, change your password now: that signs you out everywhere.";
   const paragraph = (inner: string, margin = "0 0 12px 0") =>
@@ -1342,8 +1472,13 @@ export function renderSecondFactorChangeEmail(rawName: string, event: SecondFact
   return { html, text };
 }
 
-export async function sendSecondFactorChangeEmail(to: string, name: string, event: SecondFactorChangeEmailEvent): Promise<void> {
-  const { html, text } = renderSecondFactorChangeEmail(name, event);
+export async function sendSecondFactorChangeEmail<E extends SecondFactorChangeEmailEvent>(
+  to: string,
+  name: string,
+  event: E,
+  ...extra: SecondFactorChangeEmailExtra<E>
+): Promise<void> {
+  const { html, text } = renderSecondFactorChangeEmail(name, event, ...extra);
   await sendEmail(to, SECOND_FACTOR_CHANGE_EMAIL_COPY[event].subject, html, { text });
 }
 
@@ -1506,6 +1641,55 @@ export function renderAccountDeletionEmail(rawName: string, event: AccountDeleti
 export async function sendAccountDeletionEmail(to: string, name: string, event: AccountDeletionEmailEvent): Promise<void> {
   const { subject, html, text } = renderAccountDeletionEmail(name, event);
   await sendEmail(to, subject, html, { text });
+}
+
+// ── Terms of Service suspension (scripts/notify-tos-suspension.ts, #triage:#814) ──
+
+/**
+ * The one email a person gets when ops suspends their account for violating
+ * the Terms of Service. English, like every other account email. It states
+ * the reason and nothing to act on: no appeal route, no undo link, no button.
+ * artin confirms the wording before it goes to real addresses (#triage:3a5e05ed);
+ * the manual-review line is his addition there.
+ */
+/** Where a suspended person asks for an export of their data; also the email's Reply-To. */
+export const ACCOUNT_SUSPENDED_TOS_CONTACT = "contact@raft.build";
+
+export const ACCOUNT_SUSPENDED_TOS_EMAIL_COPY = {
+  subject: `Your ${BRAND_NAME} account has been suspended`,
+  heading: "Your account has been suspended",
+  lines: [
+    `Your ${BRAND_NAME} account has been suspended for violating our Terms of Service.`,
+    "This decision was confirmed by a manual review.",
+    "You can no longer sign in to your account.",
+    `To request an export of your data, email ${ACCOUNT_SUSPENDED_TOS_CONTACT}.`,
+  ],
+} as const;
+
+export function renderAccountSuspendedTosEmail(): { subject: string; html: string; text: string } {
+  // No name in the greeting: a suspended account's display name is the
+  // account holder's own text, and a mail client would turn a URL in it into
+  // a link. The email has none.
+  const copy = ACCOUNT_SUSPENDED_TOS_EMAIL_COPY;
+  const paragraph = (inner: string, margin = "0 0 12px 0") =>
+    `<p style="margin: ${margin}; color: ${SLOCK_INK}; font-size: 16px; line-height: 1.5;">${inner}</p>`;
+  const html = renderEmailLayout(`
+    <h1 style="margin: 0 0 16px 0; color: ${SLOCK_INK}; font-size: 22px; font-weight: bold;">${copy.heading}</h1>
+    ${paragraph("Hello,", "0 0 8px 0")}
+    ${copy.lines.map((line, index) => paragraph(escapeHtmlText(line), index === copy.lines.length - 1 ? "0" : undefined)).join("")}
+  `);
+  const text = ["Hello,", ...copy.lines].join("\n\n");
+  return { subject: copy.subject, html, text };
+}
+
+/**
+ * Sends it; the provider's email id, or null when it was printed (no
+ * RESEND_API_KEY) or suppressed. Throws EmailSendError when the provider
+ * answered with an error (`statusCode` null: no answer, it may have gone out).
+ */
+export async function sendAccountSuspendedTosEmail(to: string, idempotencyKey: string): Promise<string | null> {
+  const { subject, html, text } = renderAccountSuspendedTosEmail();
+  return sendEmail(to, subject, html, { text, idempotencyKey, replyTo: ACCOUNT_SUSPENDED_TOS_CONTACT, kind: "account_suspended_tos" });
 }
 
 // ── Data export (services/dataExport/) ──

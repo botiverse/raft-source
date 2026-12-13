@@ -1,0 +1,297 @@
+{
+  "version": 1,
+  "about": "What GET /api/search's channels and people groups find for a query and in which order (docs/contracts/web-search.md, Ranking). Every client's local ranker must find the same rows (order aside). Channel tier: 0 live and joined, 1 live not joined, 2 archived; people have one tier. A person's names are [displayName or handle, handle]; the reader's own row (self: true) also has the aliases self, me, myself, self dm (matched like a description). Used by packages/shared/src/searchEntityRanking.test.ts; the app's ThreadComposerSuggestionSearch.kt port can run the same table.",
+  "channels": [
+    {
+      "id": "c-product",
+      "name": "产品讨论",
+      "description": null,
+      "tier": 0
+    },
+    {
+      "id": "c-frontend",
+      "name": "前端组",
+      "description": null,
+      "tier": 0
+    },
+    {
+      "id": "c-design-system",
+      "name": "design-system",
+      "description": "Tokens and components",
+      "tier": 1
+    },
+    {
+      "id": "c-design",
+      "name": "design",
+      "description": null,
+      "tier": 2
+    },
+    {
+      "id": "c-designers",
+      "name": "designers",
+      "description": null,
+      "tier": 0
+    },
+    {
+      "id": "c-ui-design",
+      "name": "ui-design",
+      "description": null,
+      "tier": 0
+    },
+    {
+      "id": "c-redesign",
+      "name": "redesign",
+      "description": null,
+      "tier": 0
+    },
+    {
+      "id": "c-launch",
+      "name": "launch",
+      "description": "Design reviews before launch",
+      "tier": 0
+    }
+  ],
+  "people": [
+    {
+      "id": "p-zhangsan",
+      "name": "sam",
+      "displayName": "张三",
+      "description": null,
+      "self": false
+    },
+    {
+      "id": "p-liming",
+      "name": "ming",
+      "displayName": "李明",
+      "description": null,
+      "self": false
+    },
+    {
+      "id": "p-scout",
+      "name": "scout",
+      "displayName": "Scout",
+      "description": null,
+      "self": false
+    },
+    {
+      "id": "p-scout-bot",
+      "name": "scout-bot",
+      "displayName": "Scout Bot",
+      "description": null,
+      "self": false
+    },
+    {
+      "id": "p-alice",
+      "name": "alice",
+      "displayName": "Alice Wang",
+      "description": "Owns the design system",
+      "self": false
+    },
+    {
+      "id": "p-bob",
+      "name": "bob",
+      "displayName": null,
+      "description": null,
+      "self": true
+    }
+  ],
+  "cases": [
+    {
+      "group": "channels",
+      "query": "cp",
+      "expect": [
+        "c-product"
+      ],
+      "why": "pinyin initials"
+    },
+    {
+      "group": "channels",
+      "query": "chanpin",
+      "expect": [
+        "c-product"
+      ],
+      "why": "pinyin"
+    },
+    {
+      "group": "channels",
+      "query": "qdz",
+      "expect": [
+        "c-frontend"
+      ],
+      "why": "pinyin initials"
+    },
+    {
+      "group": "channels",
+      "query": "#qdz",
+      "expect": [
+        "c-frontend"
+      ],
+      "why": "the leading # is dropped"
+    },
+    {
+      "group": "channels",
+      "query": "designsystem",
+      "expect": [
+        "c-design-system"
+      ],
+      "why": "the name without separators"
+    },
+    {
+      "group": "channels",
+      "query": "design system",
+      "expect": [
+        "c-design-system"
+      ],
+      "why": "the name without separators"
+    },
+    {
+      "group": "channels",
+      "query": "design",
+      "expect": [
+        "c-design",
+        "c-designers",
+        "c-ui-design",
+        "c-redesign",
+        "c-design-system",
+        "c-launch"
+      ],
+      "why": "exact name leads (even archived); then name matches by tier, then prefix, word start, substring; the description-only match last"
+    },
+    {
+      "group": "channels",
+      "query": "dsgn",
+      "expect": [
+        "c-designers",
+        "c-redesign",
+        "c-ui-design",
+        "c-design-system",
+        "c-design"
+      ],
+      "why": "letters in order: fuzzy band, by tier, then position"
+    },
+    {
+      "group": "channels",
+      "query": "nothing-matches",
+      "expect": []
+    },
+    {
+      "group": "people",
+      "query": "zhang",
+      "expect": [
+        "p-zhangsan"
+      ],
+      "why": "pinyin prefix"
+    },
+    {
+      "group": "people",
+      "query": "zs",
+      "expect": [
+        "p-zhangsan"
+      ],
+      "why": "pinyin initials"
+    },
+    {
+      "group": "people",
+      "query": "zhangsan",
+      "expect": [
+        "p-zhangsan"
+      ],
+      "why": "whole pinyin"
+    },
+    {
+      "group": "people",
+      "query": "zhang san",
+      "expect": [
+        "p-zhangsan"
+      ],
+      "why": "whole pinyin, spaced"
+    },
+    {
+      "group": "people",
+      "query": "lm",
+      "expect": [
+        "p-liming"
+      ],
+      "why": "pinyin initials"
+    },
+    {
+      "group": "people",
+      "query": "@sam",
+      "expect": [
+        "p-zhangsan"
+      ],
+      "why": "handle, leading @ dropped"
+    },
+    {
+      "group": "people",
+      "query": "sct",
+      "expect": [
+        "p-scout",
+        "p-scout-bot"
+      ],
+      "why": "letters in order"
+    },
+    {
+      "group": "people",
+      "query": "scot",
+      "expect": [
+        "p-scout",
+        "p-scout-bot"
+      ],
+      "why": "letters in order"
+    },
+    {
+      "group": "people",
+      "query": "scoutbot",
+      "expect": [
+        "p-scout-bot"
+      ],
+      "why": "the name without separators"
+    },
+    {
+      "group": "people",
+      "query": "scout",
+      "expect": [
+        "p-scout",
+        "p-scout-bot"
+      ],
+      "why": "exact name, then prefix"
+    },
+    {
+      "group": "people",
+      "query": "design",
+      "expect": [
+        "p-alice"
+      ],
+      "why": "a person's description"
+    },
+    {
+      "group": "people",
+      "query": "bob",
+      "expect": [
+        "p-bob"
+      ]
+    },
+    {
+      "group": "people",
+      "query": "me",
+      "expect": [
+        "p-bob"
+      ],
+      "why": "the reader's own row by its alias"
+    },
+    {
+      "group": "people",
+      "query": "self dm",
+      "expect": [
+        "p-bob"
+      ],
+      "why": "the reader's own row by its alias"
+    },
+    {
+      "group": "people",
+      "query": "nothing-matches",
+      "expect": []
+    }
+  ]
+}

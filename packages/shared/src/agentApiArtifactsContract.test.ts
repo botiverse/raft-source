@@ -16,7 +16,6 @@ import {
   agentApiArtifactListQuerySchema,
   agentApiArtifactListResponseSchema,
   agentApiArtifactReviewCommentSchema,
-  agentApiAssistantOwnerArtifactResponseSchema,
 } from "./agentApiArtifactsContract";
 
 const summary = {
@@ -98,14 +97,4 @@ test("comment images on the answer: what the Server kept, optional on a comment 
   assert.equal(agentApiArtifactCommentExcerptSchema.parse(excerpt).imageCount, undefined);
   assert.equal(agentApiArtifactCommentExcerptSchema.parse({ ...excerpt, imageCount: 2 }).imageCount, 2);
   assert.equal(agentApiArtifactCommentExcerptSchema.safeParse({ ...excerpt, imageCount: 0 }).success, false);
-});
-
-test("owner-artifact read: a Server before comment paging (#14633) sends no olderCursor or newestPosition, and that still parses", () => {
-  const issuesAt = (comments: Record<string, unknown>) => {
-    const parsed = agentApiAssistantOwnerArtifactResponseSchema.safeParse({ comments });
-    return parsed.success ? [] : parsed.error.issues.map((issue) => issue.path.join(".")).filter((path) => path.startsWith("comments."));
-  };
-  assert.deepEqual(issuesAt({ items: [] }), []);
-  assert.deepEqual(issuesAt({ items: [], olderCursor: null, newestPosition: 3 }), []);
-  assert.deepEqual(issuesAt({ items: [], newestPosition: "3" }), ["comments.newestPosition"]);
 });

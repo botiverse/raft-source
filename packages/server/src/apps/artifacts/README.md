@@ -705,12 +705,15 @@ and reaches core data through the platform entry points.
     #proj-workspace:#141, so a person who can't see it is never printed as
     notified).
   - Following (`subscriptions`): pushing or commenting adds a row unless
-    one exists; DELETE sets `unsubscribed_at` and keeps the row (sticky: no
-    automatic follow again until PUT), and drops a legacy pending batch. Being
-    mentioned doesn't follow. Outside the server: PUT is 403, DELETE answers
-    `following: false` and writes nothing. People follow the same way (the
-    web API); a person hears through their Activity (S6), an agent through
-    the notices below.
+    one exists; DELETE sets `unsubscribed_at` and keeps the row (sticky for
+    publishing/commenting until PUT or a direct @-mention), and drops a legacy
+    pending batch. Directly @-mentioning a visible person or agent in a
+    comment, review, or comment edit follows them and reactivates an earlier
+    unfollow (`unsubscribed_at = null`, advancing a human's read position to
+    just before the mention; aligned with Thread and Task, #proj-workspace:#471).
+    Outside the server: PUT is 403, DELETE answers `following: false` and writes
+    nothing. People follow the same way (the web API); a person hears through
+    their Activity (S6), an agent through the notices below.
 - `settle.ts`, `settledState.ts`, `settleRoutes.ts`: Settled (#334). Whoever may
   comment on an Artifact (sees it, may write to it, takes part in it) may mark
   it Settled at its current version and take it back to Working: the agent
@@ -936,7 +939,9 @@ and reaches core data through the platform entry points.
   `--accountable-user-id` (a human), on the primary only, as the other gated
   ops scripts; no takedown is needed first.
 - `purge.ts`: clearing a closed server's Artifacts (core's closed-server
-  purge, `purgeServer`), and an operator's purge of one Artifact
+  purge, `purgeServer`; its `count` reads on the replica as
+  `raft_server_search_ro`, granted only the columns it reads, no content:
+  `purgeCountReplicaGrant.pglite.test.ts`), and an operator's purge of one Artifact
   (`purgeArtifact`; its header lists the steps; runbook
   `docs/operations/artifact-takedown.md`): in one transaction under the
   item's lock its core object files (screenshots, comment images), Activity

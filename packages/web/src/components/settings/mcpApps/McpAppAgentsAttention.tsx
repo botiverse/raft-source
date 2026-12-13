@@ -3,7 +3,7 @@ import type { McpAppView } from "./mcpAppApi";
 
 /**
  * What waits on someone among the agents that have an MCP App, under its "Who can use it" (which
- * agents have it is the summary and Choose agents there, #wg-apps-ux:#21): agents pinned to a
+ * agents have it is the card and Edit there, #wg-apps-ux:#21): agents pinned to a
  * Connection that was deleted or can't be used ("no connection selected", chosen on that Agent),
  * and agents waiting for someone to connect the App. Nothing while neither.
  */

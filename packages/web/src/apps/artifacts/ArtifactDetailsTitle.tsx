@@ -86,11 +86,13 @@ function ArtifactDetailsTrigger({ name, pageHeading = false, children }: {
   children: ReactNode;
 }) {
   const intl = useIntl();
-  const { data, presence } = useArtifactSurface();
+  const { data, actions, presence } = useArtifactSurface();
   const { card } = data;
   const { place } = useRecentArtifactsHere();
   const [open, setOpen] = useState(false);
   const close = useCallback(() => setOpen(false), []);
+  // Close details if clicking Settle opened the open-comments confirmation dialog (#516).
+  if (open && actions.settle?.confirm) setOpen(false);
   // No backdrop: a press in the Artifact's page beside it closes it too.
   useCloseOnExternalLeave(open, close);
   const model = presence ? presenceModel(presence, presenceViewer(data)) : null;

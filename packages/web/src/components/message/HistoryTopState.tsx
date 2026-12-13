@@ -3,7 +3,7 @@ import { useIntl } from "react-intl";
 import { getHistoryTopState } from "../../utils/historyTopState";
 import type { MessageId } from "../../i18n/messages";
 import { ContentLoading } from "../ui/ContentLoading";
-import { TIMELINE_NOTICE_ROW } from "./composerHost";
+import { TIMELINE_NOTICE_LINE_HEIGHT, TIMELINE_NOTICE_ROW } from "./composerHost";
 
 // The history-top copy differs by list noun (channel/DM "messages" vs thread
 // "replies"). zh grammar changes the noun's position per sentence, so each
@@ -46,12 +46,17 @@ export default function HistoryTopState({
       // "messages" = channel/DM list, "replies" = thread panel. Scanning the
       // scroller's textContent for "Loading" was a false-positive: message
       // bodies and attachment states also contain that word.
+      // The line takes the notice's line height (as the thread's "Loading
+      // replies" does), so the row is as tall as the "Beginning of ..." notice
+      // that replaces it when the last page comes back empty: at the callout's
+      // own line height it was 4px taller, and the list, keeping the reader's
+      // rows in place, moved the scroll position by those 4px (#triage:#740).
       return (
         <div
           data-testid={noun === "messages" ? "list-loading-older" : "thread-loading-older"}
           className={TIMELINE_NOTICE_ROW}
         >
-          <ContentLoading>{formatMessage({ id: keys.loadingOlder })}</ContentLoading>
+          <ContentLoading className={TIMELINE_NOTICE_LINE_HEIGHT}>{formatMessage({ id: keys.loadingOlder })}</ContentLoading>
         </div>
       );
     }

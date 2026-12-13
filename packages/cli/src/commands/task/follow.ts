@@ -30,7 +30,7 @@ function defineTaskFollowCommand(follow: boolean) {
         : [
           ...TASK_ADDRESS_OPTIONS,
           {
-            flags: "--reason <reason>",
+            flags: "--reason <reason>", mayHoldLines: true,
             description: "Short reason shown in the task conversation's unfollow notice",
           },
         ],

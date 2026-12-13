@@ -116,10 +116,11 @@ function humanHeaders(token: string, serverId: string) {
   return { Authorization: `Bearer ${token}`, "Content-Type": "application/json", "X-Server-Id": serverId };
 }
 
-async function agentPost(baseUrl: string, apiKey: string, path: string, body: unknown) {
+/** `capabilities`: the caller's `X-Raft-Client-Capabilities` (none: a CLI from before the frames writing). */
+async function agentPost(baseUrl: string, apiKey: string, path: string, body: unknown, capabilities?: string) {
   const res = await fetch(`${baseUrl}/internal/agent-api/${path}`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json", ...(capabilities !== undefined ? { "X-Raft-Client-Capabilities": capabilities } : {}) },
     body: JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() as any };
@@ -258,13 +259,23 @@ test("agent convert is refused with task_v2_use_create and the create command; n
   const { owner, agent, channel, apiKey } = await setup("convert-on");
   installRecordingOrchestrator(app.app);
   const message = await createMessage(channel.id, "user", owner.id, "ship the \"pricing\" page");
-  const res = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: message.id.slice(0, 8) });
+  // A CLI that declares the frames writing (message-frames@1): the command
+  // names the message by id and a title to fill in, and holds none of the message's text.
+  const res = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: message.id.slice(0, 8) }, "message-frames@1");
   assert.equal(res.status, 409, JSON.stringify(res.body));
   assert.equal(res.body.code, "task_v2_use_create");
   assert.ok(res.body.error.includes(
-    `raft task create --target "#${channel.name}" --message-id ${message.id.slice(0, 8)} --title "ship the \\"pricing\\" page"`,
+    `raft task create --target "#${channel.name}" --message-id ${message.id.slice(0, 8)} --title "<title>"\n`,
   ), res.body.error);
+  assert.equal(res.body.error.includes("pricing"), false, res.body.error);
   assert.ok(res.body.error.includes(`--assignee @${agent.name}`));
+  // A CLI from before it (no token): the refusal in the writing from before, the title prefilled from the message.
+  const before = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: message.id.slice(0, 8) });
+  assert.equal(before.status, 409, JSON.stringify(before.body));
+  assert.ok(before.body.error.includes(
+    `raft task create --target "#${channel.name}" --message-id ${message.id.slice(0, 8)} --title "ship the \\"pricing\\" page"`,
+  ), before.body.error);
+  assert.ok(before.body.error.includes("edit the title as needed"), before.body.error);
   assert.equal((await getDb().select().from(tasks).where(eq(tasks.channelId, channel.id))).length, 1, "only the seeded task");
 });
 
@@ -279,6 +290,103 @@ test("a claim mixing --number and --message-id claims nothing", async ({ app }) 
   assert.equal(res.body.code, "task_v2_use_create");
   assert.match(res.body.error, /--number tasks in this call included/);
   assert.equal((await taskRow(task.id)).claimedById, null);
+});
+
+test("claim --message-id is refused in the writing the caller declared, on the agent API and on the legacy daemon route", async ({ app }) => {
+  const { owner, agent, server, channel, apiKey } = await setup("claim-writing");
+  installRecordingOrchestrator(app.app);
+  const message = await createMessage(channel.id, "user", owner.id, "ship the pricing page");
+  const body = { channel: `#${channel.name}`, message_ids: [message.id.slice(0, 8)] };
+  const created = (title: string) => `raft task create --target "#${channel.name}" --message-id ${message.id.slice(0, 8)} --title "${title}" --assignee @${agent.name}`;
+
+  const before = await agentPost(app.baseUrl, apiKey, "tasks/claim", body);
+  assert.equal(before.status, 409, JSON.stringify(before.body));
+  assert.ok(before.body.error.includes(created("ship the pricing page")), before.body.error);
+  const frames = await agentPost(app.baseUrl, apiKey, "tasks/claim", body, "manual-context-v1, message-frames@1");
+  assert.equal(frames.status, 409, JSON.stringify(frames.body));
+  assert.ok(frames.body.error.includes(created("<title>")), frames.body.error);
+  assert.equal(frames.body.error.includes("pricing"), false);
+
+  // The legacy route (a daemon's machine key): the same choice, by the same header.
+  const { machine, apiKey: machineKey } = await registerMachine(server.id, owner.id, `writing-machine-${randomUUID().slice(0, 4)}`);
+  await placeAgentOnMachine(agent.id, machine.id);
+  const legacy = async (capabilities?: string) => {
+    const res = await fetch(`${app.baseUrl}/internal/agent/${agent.id}/tasks/claim`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${machineKey}`, "Content-Type": "application/json", ...(capabilities ? { "X-Raft-Client-Capabilities": capabilities } : {}) },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 409);
+    return (await res.json() as { error: string }).error;
+  };
+  assert.ok((await legacy()).includes(created("ship the pricing page")));
+  assert.ok((await legacy("message-frames@1")).includes(created("<title>")));
+});
+
+test("a caller that declares column-zero@1 gets convert and claim --message-id refused in two parts; any other caller, and the legacy route, the whole text", async ({ app }) => {
+  const { owner, agent, server, channel, task, host, apiKey } = await setup("two-parts");
+  installRecordingOrchestrator(app.app);
+  const message = await createMessage(channel.id, "user", owner.id, "ship the pricing page");
+  const short = message.id.slice(0, 8);
+  const declared = "manual-context-v1,message-frames@1,column-zero@1";
+  const create = (assignee: string) => `raft task create --target "#${channel.name}" --message-id ${short} --title "<title>"${assignee}`;
+
+  // convert, declared: the sentence is one line and names no command; the command is in the next step.
+  const convert = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: short }, declared);
+  assert.equal(convert.status, 409, JSON.stringify(convert.body));
+  assert.equal(convert.body.code, "task_v2_use_create");
+  assert.equal(convert.body.errorCode, "task_v2_use_create");
+  assert.equal(convert.body.error, "Turning a message into a task is not available on this server: tasks here have their own conversations. Nothing was converted.");
+  assert.equal(
+    convert.body.suggestedNextAction,
+    [
+      "Create a task from the message instead (the task stays linked to it; put the task's title in place of <title>):",
+      `  ${create("")}`,
+      `To take it yourself in the same step, add --assignee @${agent.name}.`,
+    ].join("\n"),
+  );
+  // convert, not declared (frames only): today's whole text in `error`, no next step.
+  const convertBefore = await agentPost(app.baseUrl, apiKey, "tasks/convert", { channel: `#${channel.name}`, message_id: short }, "message-frames@1");
+  assert.equal(convertBefore.status, 409);
+  assert.equal(
+    convertBefore.body.error,
+    [
+      "`task convert` is not available on this server: tasks here have their own conversations, and a message is never turned into a task. Nothing was converted.",
+      convert.body.suggestedNextAction,
+    ].join("\n"),
+  );
+  assert.equal(convertBefore.body.suggestedNextAction, undefined);
+  assert.equal(convertBefore.body.errorCode, undefined);
+
+  // claim --message-id, declared: a message with no task and the message of a task, with a numbered task in the same call.
+  const claimBody = { channel: `#${channel.name}`, task_numbers: [task.taskNumber], message_ids: [short, host.id.slice(0, 8)] };
+  const claim = await agentPost(app.baseUrl, apiKey, "tasks/claim", claimBody, declared);
+  assert.equal(claim.status, 409, JSON.stringify(claim.body));
+  assert.equal(claim.body.code, "task_v2_use_create");
+  assert.equal(claim.body.error, "Claiming a task by its message is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed, and that includes the numbered tasks in this call: claim those in a call of their own.");
+  assert.ok(claim.body.suggestedNextAction.includes(`Message ${short} has no task — create one from it and take it:\n  ${create(` --assignee @${agent.name}`)}`), claim.body.suggestedNextAction);
+  assert.ok(claim.body.suggestedNextAction.includes(`  raft task claim --target "#${channel.name}" --number ${task.taskNumber}`), claim.body.suggestedNextAction);
+  assert.equal((await taskRow(task.id)).claimedById, null);
+  // claim, not declared: the whole text in `error`.
+  const claimBefore = await agentPost(app.baseUrl, apiKey, "tasks/claim", claimBody, "message-frames@1");
+  assert.equal(claimBefore.status, 409);
+  assert.match(claimBefore.body.error, /^`task claim --message-id` is not available on this server: [^\n]* \(the --number tasks in this call included; claim them without --message-id\)\.\n/);
+  assert.ok(claimBefore.body.error.endsWith(claim.body.suggestedNextAction), claimBefore.body.error);
+  assert.equal(claimBefore.body.suggestedNextAction, undefined);
+
+  // The legacy daemon route keeps the whole text, whatever its caller declares.
+  const { machine, apiKey: machineKey } = await registerMachine(server.id, owner.id, `two-parts-machine-${randomUUID().slice(0, 4)}`);
+  await placeAgentOnMachine(agent.id, machine.id);
+  const legacy = await fetch(`${app.baseUrl}/internal/agent/${agent.id}/tasks/claim`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${machineKey}`, "Content-Type": "application/json", "X-Raft-Client-Capabilities": declared },
+    body: JSON.stringify(claimBody),
+  });
+  const legacyBody = await legacy.json() as { error: string; code: string; suggestedNextAction?: string };
+  assert.equal(legacy.status, 409);
+  assert.equal(legacyBody.code, "task_v2_use_create");
+  assert.equal(legacyBody.error, claimBefore.body.error);
+  assert.equal(legacyBody.suggestedNextAction, undefined);
 });
 
 test("legacy daemon claim --message-id: refused with the same hint", async ({ app }) => {

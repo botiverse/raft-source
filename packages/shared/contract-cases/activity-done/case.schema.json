@@ -1,0 +1,820 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raft.build/contract-cases/activity-done/case.schema.json",
+  "title": "Activity Done contract case",
+  "description": "One Activity Done rule web and the app must agree on: the request a Done sends (done_request), what another device's Done does to the rows held here (remote_done), and how a Done on a row with no read-state marker keeps a lagging list answer out (done_frontier_hold). See README.md in this directory.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "formatVersion",
+    "id",
+    "rule",
+    "title",
+    "status",
+    "given",
+    "steps"
+  ],
+  "properties": {
+    "formatVersion": {
+      "description": "Version of this format. A loader skips (and reports) a case whose version it does not know.",
+      "const": 1
+    },
+    "id": {
+      "description": "Same as the file name without `.json`.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "rule": {
+      "description": "done_request: the Done write for a row (given.row, no steps, expect.request). remote_done: a sync change saying the conversation was Done elsewhere (given.rows, one syncConversation step, expect.outcome). done_frontier_hold: a Done on a row with no read-state marker, then answers, live messages and the clock (given.row, steps with atMs, expect/checkpoints shown and hold).",
+      "enum": [
+        "done_request",
+        "remote_done",
+        "done_frontier_hold"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "why": {
+      "description": "Why the rule is what it is, in a sentence or two.",
+      "type": "string"
+    },
+    "status": {
+      "description": "`agreed`: `expect` is the rule. `pending-product-decision`: the sides differ and nobody has chosen yet; `decision.candidates` records each candidate and who behaves like it today.",
+      "enum": [
+        "agreed",
+        "pending-product-decision"
+      ]
+    },
+    "sources": {
+      "description": "Where each side implements the rule today (paths, optionally with symbols). Documentation only.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "web": {
+          "$ref": "#/$defs/stringList"
+        },
+        "app": {
+          "$ref": "#/$defs/stringList"
+        },
+        "server": {
+          "$ref": "#/$defs/stringList"
+        }
+      }
+    },
+    "knownGaps": {
+      "description": "An agreed rule a side does not follow yet. That side's loader skips the case and reports the reason.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/knownGap"
+      }
+    },
+    "given": {
+      "type": "object"
+    },
+    "steps": {
+      "type": "array"
+    },
+    "checkpoints": {
+      "description": "done_frontier_hold only: expectations part-way through (after a given step).",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/holdCheckpoint"
+      }
+    },
+    "expect": {
+      "type": "object"
+    },
+    "decision": {
+      "$ref": "#/$defs/decision"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "agreed"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "expect"
+        ],
+        "properties": {
+          "expect": true,
+          "decision": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "pending-product-decision"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": true,
+          "expect": false,
+          "checkpoints": false,
+          "knownGaps": false
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "rule": {
+            "const": "done_request"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "given": {
+            "$ref": "#/$defs/requestGiven"
+          },
+          "steps": {
+            "type": "array",
+            "maxItems": 0
+          },
+          "checkpoints": false,
+          "expect": {
+            "$ref": "#/$defs/requestExpectation"
+          },
+          "decision": {
+            "type": "object",
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "expect": {
+                      "$ref": "#/$defs/requestExpectation"
+                    },
+                    "checkpoints": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "rule": {
+            "const": "remote_done"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "given": {
+            "$ref": "#/$defs/remoteGiven"
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 1,
+            "items": {
+              "$ref": "#/$defs/syncConversationStep"
+            }
+          },
+          "checkpoints": false,
+          "expect": {
+            "$ref": "#/$defs/remoteExpectation"
+          },
+          "decision": {
+            "type": "object",
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "expect": {
+                      "$ref": "#/$defs/remoteExpectation"
+                    },
+                    "checkpoints": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "rule": {
+            "const": "done_frontier_hold"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "given": {
+            "$ref": "#/$defs/holdGiven"
+          },
+          "steps": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/$defs/holdStep"
+            }
+          },
+          "expect": {
+            "$ref": "#/$defs/holdExpectation"
+          },
+          "decision": {
+            "type": "object",
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "expect": {
+                      "$ref": "#/$defs/holdExpectation"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "stringList": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "side": {
+      "enum": [
+        "web",
+        "app",
+        "server"
+      ]
+    },
+    "seq": {
+      "description": "A seq (64-bit) as a canonical decimal string. Loaders compare seqs exactly (BigInt / Long), never as floating-point numbers.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)$"
+    },
+    "rowKind": {
+      "enum": [
+        "channel",
+        "dm",
+        "thread"
+      ]
+    },
+    "atMs": {
+      "description": "Virtual time in milliseconds since the case started. No loader reads a real clock for it.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "knownGap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "client",
+        "reason"
+      ],
+      "properties": {
+        "client": {
+          "$ref": "#/$defs/side"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "followUp": {
+          "description": "Task or PR that closes the gap.",
+          "type": "string"
+        }
+      }
+    },
+    "requestGiven": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "row"
+      ],
+      "properties": {
+        "row": {
+          "description": "The Activity row as this client last accepted it.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "id"
+          ],
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/rowKind"
+            },
+            "id": {
+              "description": "The conversation id: channelId (channel, dm) or threadChannelId (thread).",
+              "type": "string",
+              "minLength": 1
+            },
+            "doneFrontierSeq": {
+              "description": "The row's storage-space Done frontier as served. Absent: an older server that does not send it. null: present but unusable.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/seq"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "requestExpectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request"
+      ],
+      "properties": {
+        "request": {
+          "description": "The one write sent, or null: nothing is sent. Channel and DM rows: /api/channels/inbox/done with channelId; thread rows: /api/channels/threads/done with threadChannelId. throughActivitySeq and frontierSpace come together or not at all.",
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "method",
+                "path",
+                "body"
+              ],
+              "properties": {
+                "method": {
+                  "const": "POST"
+                },
+                "path": {
+                  "const": "/api/channels/inbox/done"
+                },
+                "body": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "channelId"
+                  ],
+                  "properties": {
+                    "channelId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "throughActivitySeq": {
+                      "$ref": "#/$defs/seq"
+                    },
+                    "frontierSpace": {
+                      "const": "storage"
+                    }
+                  },
+                  "dependentRequired": {
+                    "throughActivitySeq": [
+                      "frontierSpace"
+                    ],
+                    "frontierSpace": [
+                      "throughActivitySeq"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "method",
+                "path",
+                "body"
+              ],
+              "properties": {
+                "method": {
+                  "const": "POST"
+                },
+                "path": {
+                  "const": "/api/channels/threads/done"
+                },
+                "body": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "threadChannelId"
+                  ],
+                  "properties": {
+                    "threadChannelId": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "throughActivitySeq": {
+                      "$ref": "#/$defs/seq"
+                    },
+                    "frontierSpace": {
+                      "const": "storage"
+                    }
+                  },
+                  "dependentRequired": {
+                    "throughActivitySeq": [
+                      "frontierSpace"
+                    ],
+                    "frontierSpace": [
+                      "throughActivitySeq"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "remoteGiven": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "rows"
+      ],
+      "properties": {
+        "rows": {
+          "description": "The Activity rows held here for the conversation the change is about (empty: none).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/rowKind"
+              },
+              "latestActivitySeq": {
+                "description": "Absent: the row carries none.",
+                "$ref": "#/$defs/seq"
+              }
+            }
+          }
+        }
+      }
+    },
+    "syncConversationStep": {
+      "description": "A GET /api/sync/changes conversation change (SyncConversationState) for the conversation arrives.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "act"
+      ],
+      "minProperties": 2,
+      "properties": {
+        "act": {
+          "const": "syncConversation"
+        },
+        "done": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "done",
+            "doneFrontierSeq"
+          ],
+          "properties": {
+            "done": {
+              "type": "boolean"
+            },
+            "doneFrontierSeq": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/seq"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        "follow": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "followed",
+            "threadDone"
+          ],
+          "properties": {
+            "followed": {
+              "type": "boolean"
+            },
+            "threadDone": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "remoteExpectation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "outcome"
+      ],
+      "properties": {
+        "outcome": {
+          "description": "removed: the rows go here and a Done hold is armed, no list read. keptNewerActivity: the rows stay as shown, no list read. cannotTell: nothing is judged here; the lists are read again.",
+          "enum": [
+            "removed",
+            "keptNewerActivity",
+            "cannotTell"
+          ]
+        }
+      }
+    },
+    "holdRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "marker",
+        "latestMessageId"
+      ],
+      "properties": {
+        "marker": {
+          "description": "The row's read-state marker (its readState latestActivity seq), or null: none (a never-read conversation, a thread with no replies).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/seq"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "doneFrontierSeq": {
+          "description": "The row's storage-space Done frontier. Absent: an older server.",
+          "$ref": "#/$defs/seq"
+        },
+        "latestMessageId": {
+          "description": "The row's latest message (a thread with no replies: its parent message).",
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "holdGiven": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "row"
+      ],
+      "properties": {
+        "row": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "marker",
+            "latestMessageId"
+          ],
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/rowKind"
+            },
+            "marker": {
+              "description": "The row's read-state marker (its readState latestActivity seq), or null: none (a never-read conversation, a thread with no replies).",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/seq"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "doneFrontierSeq": {
+              "description": "The row's storage-space Done frontier. Absent: an older server.",
+              "$ref": "#/$defs/seq"
+            },
+            "latestMessageId": {
+              "description": "The row's latest message (a thread with no replies: its parent message).",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "description": "The listed row Done is pressed on."
+        }
+      }
+    },
+    "holdStep": {
+      "type": "object",
+      "required": [
+        "act",
+        "atMs"
+      ],
+      "oneOf": [
+        {
+          "description": "Done is pressed on the row (it leaves the list).",
+          "additionalProperties": false,
+          "properties": {
+            "act": {
+              "const": "markDone"
+            },
+            "atMs": {
+              "$ref": "#/$defs/atMs"
+            }
+          }
+        },
+        {
+          "description": "The Done write succeeds. Follows markDone.",
+          "additionalProperties": false,
+          "properties": {
+            "act": {
+              "const": "writeCommits"
+            },
+            "atMs": {
+              "$ref": "#/$defs/atMs"
+            }
+          }
+        },
+        {
+          "description": "The Done write fails. Follows markDone.",
+          "additionalProperties": false,
+          "properties": {
+            "act": {
+              "const": "writeFails"
+            },
+            "atMs": {
+              "$ref": "#/$defs/atMs"
+            }
+          }
+        },
+        {
+          "description": "A list answer listing the row with these values arrives.",
+          "additionalProperties": false,
+          "required": [
+            "row"
+          ],
+          "properties": {
+            "act": {
+              "const": "answer"
+            },
+            "atMs": {
+              "$ref": "#/$defs/atMs"
+            },
+            "row": {
+              "$ref": "#/$defs/holdRow"
+            }
+          }
+        },
+        {
+          "description": "A live message of the row's conversation arrives. quiet: a line quiet for people that does not mention the viewer (it does not bring a Done row back).",
+          "additionalProperties": false,
+          "required": [
+            "quiet"
+          ],
+          "properties": {
+            "act": {
+              "const": "liveMessage"
+            },
+            "atMs": {
+              "$ref": "#/$defs/atMs"
+            },
+            "quiet": {
+              "type": "boolean"
+            }
+          }
+        }
+      ]
+    },
+    "holdCheckpoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "afterStep"
+      ],
+      "minProperties": 2,
+      "properties": {
+        "afterStep": {
+          "description": "1-based index into `steps`.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "shown": {
+          "$ref": "#/$defs/holdShown"
+        },
+        "hold": {
+          "$ref": "#/$defs/holdKind"
+        }
+      }
+    },
+    "holdExpectation": {
+      "description": "At the end (after the last step).",
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "shown": {
+          "$ref": "#/$defs/holdShown"
+        },
+        "hold": {
+          "$ref": "#/$defs/holdKind"
+        }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "question",
+        "owner",
+        "candidates"
+      ],
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "owner": {
+          "description": "Who decides.",
+          "type": "string",
+          "minLength": 1
+        },
+        "candidates": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "summary",
+              "currentBehaviourOf",
+              "expect"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-zA-Z0-9-]*$"
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1
+              },
+              "currentBehaviourOf": {
+                "description": "The sides that behave like this today.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/side"
+                }
+              },
+              "checkpoints": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/holdCheckpoint"
+                }
+              },
+              "expect": {
+                "type": "object"
+              }
+            }
+          }
+        }
+      }
+    },
+    "holdShown": {
+      "description": "After an `answer` step: the answer's row is listed (true) or kept out (false).",
+      "type": "boolean"
+    },
+    "holdKind": {
+      "description": "Which hold Done armed, as of this step: marker (the read-state marker hold), frontier (the exact doneFrontierSeq + latest message hold), none.",
+      "enum": [
+        "marker",
+        "frontier",
+        "none"
+      ]
+    }
+  }
+}

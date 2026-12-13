@@ -1,8 +1,9 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useLocation } from "react-router-dom";
 import { channelsTable, serversTable, useLocalTableRows } from "../../store/localTables";
 import type { OfflineUser } from "../../store/offlineSession";
 import { getPinnedServerViewId } from "../../host/serverViews";
+import { signalServerViewContentReady } from "../../observability/viewSwitchSpan";
 import { serverPersistence } from "../../store/serverPersistenceRegistry";
 import { serverSlugOfPath } from "../../utils/serverSlugOfPath";
 import type { OfflineFrame } from "./OfflineServerParts";
@@ -37,5 +38,8 @@ export function OfflineServerLayout({ user }: { user: OfflineUser }) {
       readSidebarJoinedChannelsOnly(server?.id),
     ),
   }), [channels, server]);
+  useEffect(() => {
+    signalServerViewContentReady();
+  }, []);
   return <PendingServerLayout offline={offline} />;
 }

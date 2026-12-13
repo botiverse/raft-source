@@ -43,6 +43,37 @@ type TransactionScope = {
   executorOnly?: string;
 };
 const transactionScope = new AsyncLocalStorage<TransactionScope>();
+const historyRequest = new AsyncLocalStorage<boolean>();
+
+const historyCheckoutAudit = new AsyncLocalStorage<{ primaryBorrows: number }>();
+
+/** Includes response tracing after the replica transaction has settled. */
+export function inDegradedHistoryRequest(): boolean {
+  return historyCheckoutAudit.getStore() !== undefined || isHistoryReplicaRequest();
+}
+
+export function auditHistoryCheckouts<T>(run: (audit: { primaryBorrows: number }) => T): T {
+  const audit = { primaryBorrows: 0 };
+  return historyCheckoutAudit.run(audit, () => run(audit));
+}
+
+/** Runs immediately before delegation to the physical primary driver's connect. */
+export function countHistoryPrimaryBorrow(label: string): void {
+  const audit = historyCheckoutAudit.getStore();
+  if (audit && (label === "primary" || label === "auth")) audit.primaryBorrows++;
+}
+
+export function isHistoryReplicaRequest(): boolean {
+  return historyRequest.getStore() === true;
+}
+
+export function runWithHistoryTransaction<T>(tx: DatabaseTransaction, read: () => Promise<T>): Promise<T> {
+  return historyRequest.run(true, () => runInTransactionScope(newTransactionScope(tx), read));
+}
+
+export function refuseHistoryReplicaEscape(source: string): void {
+  if (inDegradedHistoryRequest()) throw new Error(`Channel history cannot use ${source}`);
+}
 
 export const SAVEPOINT_DRAIN_TIMEOUT_MS = 10_000;
 let savepointDrainTimeoutMs = SAVEPOINT_DRAIN_TIMEOUT_MS;
@@ -264,6 +295,9 @@ export function scopeTransactions(root: Database): Database {
       // Symbols are inspection (console.log of the handle) and `then` is a promise asking whether the handle is one: neither is a query.
       if (scope?.executorOnly && typeof prop === "string" && prop !== "then") {
         throw new ExecutorOnlyDatabaseAccessError(scope.executorOnly, `getDb().${prop}`);
+      }
+      if (isHistoryReplicaRequest() && (!scope?.active || scope.finishing)) {
+        throw new Error("Channel history replica transaction has finished");
       }
       if (prop === "transaction") return scopedTransaction;
       const source = (scope?.active ? scope.tx : null) ?? target;

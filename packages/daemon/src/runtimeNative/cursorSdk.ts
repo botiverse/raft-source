@@ -10,7 +10,7 @@
  * anything else and again right before the first download).
  *
  * Where it lives: `<Raft home>/computer/runtimes/cursor/<version>/` with a flat
- * `node_modules` (`@cursor/sdk`, `@cursor/sdk-linux-<arch>`, `@bufbuild/protobuf`,
+ * `node_modules` (`@cursor/sdk`, `@cursor/sdk-linux-<arch>`, `@statsig/js-client`,
  * ...), so the SDK's own `createRequire` finds its companion and dependencies.
  *
  * Install (cursorSdkPins.ts; never "latest"): for each pinned npm tarball,

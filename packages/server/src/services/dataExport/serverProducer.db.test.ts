@@ -55,17 +55,20 @@ async function exportOf(requesterUserId: string, serverId: string, scope: Server
   const row = await queue(requesterUserId, serverId, scope, deps.at);
   const producer = createServerDataExportProducer(deps);
   let batches = 0;
+  /** What the batches reported for the run's span (`conversation_count`). */
+  let conversationCount = 0;
   const producers = new DataExportProducerRegistry().register({
     ...producer,
     nextBatch: async (job, cursor) => {
       const batch = await producer.nextBatch(job, cursor);
       if ((batches += 1) === 1) await deps.afterFirstBatch?.();
+      conversationCount += batch.conversationCount ?? 0;
       return batch;
     },
   });
   await deps.between?.();
   await generateDataExport(row.id, { extendLease: async () => true }, { producers, ...(deps.realNotify ? {} : { notify: quiet }) });
-  return archiveOf(row.id);
+  return Object.assign(await archiveOf(row.id), { conversationCount });
 }
 
 async function archiveOf(exportId: string) {
@@ -128,6 +131,7 @@ test("public channels only, with their threads and task conversations: never a p
   assert.deepEqual(conversations.map((c: { id: string; type: string; parentConversationId: string | null }) => [c.id, c.type, c.parentConversationId]).sort(),
     [[general.id, "channel", null], [archived.id, "channel", null], [thread.id, "thread", general.id], [task!.id, "task", general.id]].sort());
   assert.equal(conversations.find((c: { id: string }) => c.id === archived.id).archived, true);
+  assert.equal(archive.conversationCount, conversations.length, "the conversations reported for the run's span are channels.json's");
   assert.deepEqual(archive.json("users.json").sort((a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id)),
     [{ id: owner.id, type: "user", displayName: "Olive" }, { id: member.id, type: "user", displayName: "Max" }].sort((a, b) => a.id.localeCompare(b.id)));
   const everything = [...archive.entries.values()].map((bytes) => bytes.toString()).join("\n");

@@ -50,7 +50,7 @@ export function ServerVouchSwitch<T>({
   return (
     <ListRow variant="plain" interactive={false} data-testid="connected-app-server-vouch">
       <ListRowBody>
-        <ListRowTitle id="connected-app-server-vouch-label">{formatMessage({ id: "settings.connectedApps.serverVouch.title" })}</ListRowTitle>
+        <ListRowTitle id="connected-app-server-vouch-label" className="whitespace-normal">{formatMessage({ id: "settings.connectedApps.serverVouch.title" })}</ListRowTitle>
         <ListRowDescription wrap>{formatMessage({ id: "settings.connectedApps.serverVouch.description" })}</ListRowDescription>
       </ListRowBody>
       <Switch
@@ -85,7 +85,8 @@ export function ServerVouchMovedRow({
   return (
     <ListRow variant="plain" interactive={false} data-testid="connected-app-server-vouch-moved">
       <ListRowBody>
-        <ListRowTitle>{formatMessage({ id: "settings.connectedApps.serverVouch.title" })}</ListRowTitle>
+        {/* The whole sentence, wrapping in a narrow panel (an MCP App's Sharing tab, English). */}
+        <ListRowTitle className="whitespace-normal">{formatMessage({ id: "settings.connectedApps.serverVouch.title" })}</ListRowTitle>
         <ListRowDescription wrap>{formatMessage({ id: text })}</ListRowDescription>
       </ListRowBody>
       <Button type="button" variant="outline" size="md" onClick={onOpenDetails} data-testid="connected-app-server-vouch-open-details">

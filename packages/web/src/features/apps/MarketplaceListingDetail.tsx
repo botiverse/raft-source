@@ -1,36 +1,42 @@
+import { useCallback, useMemo } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { Button, Separator } from "@botiverse/raft-ui";
+import { Button, Card, CardContent, CardDescription, CardHeader, CardTitle, ListRowGroup, Text, helperText } from "@botiverse/raft-ui";
 import { effectiveAllowedOAuthScopes } from "@botiverse/raft-shared";
-import { AppSetupPanel, AppSetupRequirement } from "../../components/integrations/AppSetup";
-import { AppPermissionSetList } from "../../components/integrations/AppPermissionSetList";
+import { AppSetupPanel } from "../../components/integrations/AppSetup";
 import { AppPromptTextBlock } from "../../components/integrations/AppPromptText";
 import { AppNotificationRequestSummary } from "../../components/settings/AppNotificationsControls";
-import { MarketplacePromptTextReview } from "../../components/settings/AppPromptTextPanels";
-import { ConnectedAppBotInstallOption } from "../../components/settings/ConnectedAppBot";
+import { ConnectedAppBotInstallOption, ConnectedAppBotRow } from "../../components/settings/ConnectedAppBot";
 import { ConnectedAppLogo } from "../../components/settings/ConnectedAppLogo";
-import SectionEyebrow from "../../components/ui/SectionEyebrow";
-import { CONNECTED_APP_CATEGORY_LABEL_ID } from "./connected-apps/connectedAppCatalog";
 import { ConnectedAppDetail } from "./connected-apps/ConnectedAppDetail";
-import { ConnectedAppDetailRow } from "./connected-apps/ConnectedAppDetailRow";
-import { ConnectedAppDetailSection } from "./connected-apps/ConnectedAppDetailSection";
-import { ConnectedAppMarketplaceInstallBadge } from "./connected-apps/ConnectedAppMarketplaceInstallBadge";
-import { OAuthScopeSummaryPanel } from "./connected-apps/OAuthScopeSummaryPanel";
+import { ConnectedAppAgentToolsRow, ConnectedAppInRaftSection } from "./connected-apps/ConnectedAppInRaftSection";
 import { ConnectedAppUrlLink } from "./connected-apps/ConnectedAppUrlLink";
 import { AppRemoveSection } from "./AppRemoveSection";
+import { InstalledAppInformation, InstalledAppIntro, InstalledAppPrivacy } from "./InstalledAppPrivacy";
+import type { InstalledAppAccess } from "./InstalledAppPrivacy";
 import type { ConnectedAppListing } from "./connected-apps/connectedAppTypes";
 
 const TITLE_ID = "connected-app-detail-title";
 const ADD_ID = "connected-app-detail-add";
+const NO_ACTION = () => {};
 
 /**
- * A Raft App's details from the Marketplace (Discover, and the Recommended
- * cards on Yours): what it is, what it may ask for, and, for owners and
- * admins while this Server hasn't added it, what adding it approves. Add sits
- * at the head's top-right (R41) and adds it with what this detail shows
- * (the "Installing approves" section: its permissions, its bot, its agent
- * text). A card's own Add skips the detail: it opens the same set as a
- * confirmation (`MarketplaceInstallConfirm`). Everyone else reads it.
+ * A Raft App's details from the Marketplace before this Server adds it (Discover, and the Recommended cards on
+ * Yours), drawn as an installed App's detail is (App detail v6, its "Discover, not added" state;
+ * #wg-apps-ux:#24): the same head (name, its one line, who makes it, its homepage; Add at the top right for
+ * owners and admins), "Intro" and "Try it", "What it does in Raft" with what it brings and no switches, "Privacy
+ * and permissions", "Basic information", and Raft's review note as one line at the end. An App this Server has
+ * opens its installed detail instead (useDiscoverDetail), Remove and all.
+ *
+ * Add adds it with what this detail shows, flat, nothing folded: the login lines and the data it reads come from
+ * the very scopes and groups Add sends (`effectiveAllowedOAuthScopes`, the current data groups, not a pending
+ * revision), "Also add @bot" sits under the Bot row (checked, Messages and Files say what its bot reads), and its
+ * agent text (the revision Add sends) is the last card of Privacy and permissions. Add opens the add confirmation
+ * (`MarketplaceInstallConfirm`) over the detail, the one a card's own Add opens, so who can use it is asked here
+ * too; that confirmation adds it. Everyone else reads it; a member sees its login lines and not the data it reads
+ * (as on Yours, a member's view of that is the design's open question).
+ *
+ * While its listing reads installed (Settings' Apps, before this Server's Apps load) it keeps its setup and Remove.
  */
 export function MarketplaceListingDetail({
   listing,
@@ -46,8 +52,6 @@ export function MarketplaceListingDetail({
   onAdd,
   onRequestUninstall,
   onBotCheckedChange,
-  onReviewed,
-  renderPromptTextReviewFrame,
 }: {
   listing: ConnectedAppListing;
   canManage: boolean;
@@ -57,19 +61,45 @@ export function MarketplaceListingDetail({
   /** Its add or removal is running. */
   saving: boolean;
   errorBanner: ReactNode;
-  /** Installed here with the bot undecided: its Add, or who can add it. */
+  /** Installed here with the bot undecided: its Add, or who can add it (the installed fallback above). */
   botHint: ReactNode;
   /** "Also add @bot": what Add sends. */
   installWithBot: boolean;
   onClose: () => void;
+  /** Opens the add confirmation (the caller's `MarketplaceInstallConfirm`), which adds it. */
   onAdd: () => void;
   onRequestUninstall: () => void;
   onBotCheckedChange: (checked: boolean) => void;
-  onReviewed: () => Promise<void> | void;
-  renderPromptTextReviewFrame: (children: ReactNode) => ReactNode;
 }) {
   const { formatMessage } = useIntl();
   const canAdd = canManage && !listing.installed;
+  // What Add sends as expected_scopes / expected_groups, unfiltered: the lines of "What it can see in Raft".
+  const access = useMemo<InstalledAppAccess>(() => ({
+    approvedScopes: effectiveAllowedOAuthScopes(listing.allowedScopes),
+    approvedGroups: listing.appNotificationGroups,
+    pendingGroups: null,
+    pendingScopes: null,
+  }), [listing.allowedScopes, listing.appNotificationGroups]);
+  const handleAdd = useCallback(() => onAdd(), [onAdd]);
+  // Its bot, as the installed detail's Bot row draws one not yet decided (no switches before it is added).
+  const botOffer = useMemo(() => (listing.bot ? { ...listing.bot, grant: "pending" as const, agentId: undefined } : null), [listing.bot]);
+  // Its bot, joining with Add ("Also add @bot" checked), reads where it is invited: Messages and Files say so.
+  const sender = useMemo(
+    () => (canAdd && listing.bot && installWithBot ? { handle: listing.bot.handle } : null),
+    [canAdd, installWithBot, listing.bot],
+  );
+  // Exactly what Add sends as expected_text_revision_id: the App's live text, as agents on this Server would get it.
+  const promptText = canAdd && promptTextConsent && listing.promptTextRevisionId ? (
+    <Card render={<section />} data-testid="connected-app-detail-add-text">
+      <CardHeader>
+        <CardTitle>{formatMessage({ id: "appPromptText.title" })}</CardTitle>
+        <CardDescription>{helperText(formatMessage({ id: "appPromptText.installNote" }), { why: "consequence", about: "app install" })}</CardDescription>
+      </CardHeader>
+      <CardContent>
+        <AppPromptTextBlock fields={listing.promptTextFields} service={listing.clientId} />
+      </CardContent>
+    </Card>
+  ) : null;
   return (
     <ConnectedAppDetail
       appKey={listing.id}
@@ -80,132 +110,106 @@ export function MarketplaceListingDetail({
       onClose={onClose}
       closeLabel={formatMessage({ id: "settings.connectedApps.closeAppDetail" })}
       identity={(
+        // Name, its one line, who makes it, its homepage. The installed detail's head (IntegrationsSection) now says
+        // "By {developer}" and has "Open {site} ↗" among its actions; this one keeps the address until Discover's
+        // details are brought to it (its Add is in the actions here).
         <div className="flex min-w-0 items-start gap-3">
           <ConnectedAppLogo name={listing.name} logoUrl={listing.logoUrl} seed={listing.defaultLogoSeed} size="lg" />
           <div className="min-w-0">
-            <SectionEyebrow as="div">{formatMessage({ id: "settings.connectedApps.appDetail" })}</SectionEyebrow>
-            <div className="mt-1 flex flex-wrap items-center gap-2">
-              <h2 id={TITLE_ID} className="text-headline text-foreground">{listing.name}</h2>
-              <ConnectedAppMarketplaceInstallBadge badge={listing.marketplaceInstallBadge} />
-            </div>
-            <div className="mt-0.5 text-footnote text-foreground-muted">{formatMessage({ id: "settings.connectedApps.byLine" }, { category: formatMessage({ id: CONNECTED_APP_CATEGORY_LABEL_ID[listing.category] ?? "settings.connectedApps.categoryOther" }), developer: listing.developer })}</div>
+            <h2 id={TITLE_ID} className="break-words text-headline text-foreground">{listing.name}</h2>
+            {listing.whenToUse ? (
+              <div className="mt-0.5 break-words text-callout text-foreground" data-testid="connected-app-listing-tagline">{listing.whenToUse}</div>
+            ) : null}
+            <div className="mt-0.5 text-footnote text-foreground-muted">{listing.developer}</div>
+            {listing.homepageUrl ? <ConnectedAppUrlLink url={listing.homepageUrl} label={listing.homepageDomain} className="mt-1" /> : null}
           </div>
         </div>
       )}
       actions={canAdd ? (
-        // Named by its label and the App, as the card's Add: "Add Orbital Notes".
-        <Button id={ADD_ID} aria-labelledby={`${ADD_ID} ${TITLE_ID}`} type="button" disabled={saving} onClick={onAdd} variant="accent" size="md" data-testid="connected-app-detail-add">
-          {formatMessage({ id: saving ? "apps.detail.adding" : "apps.card.add" })}
+        // "Add Orbital Notes": the App in its label, as the add confirmations' (#wg-apps-ux:#29).
+        <Button id={ADD_ID} type="button" disabled={saving} onClick={handleAdd} variant="accent" size="md" data-testid="connected-app-detail-add">
+          {saving ? formatMessage({ id: "apps.detail.adding" }) : formatMessage({ id: "apps.addDialog.add" }, { name: listing.name })}
         </Button>
       ) : null}
     >
       {errorBanner}
-      <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.profile" })}>
-        <p className="mb-2 text-callout text-foreground-muted">{listing.description}</p>
-        <div className="text-callout">
-          <ConnectedAppDetailRow label={formatMessage({ id: "settings.connectedApps.publisher" })}>
-            {listing.developer}
-          </ConnectedAppDetailRow>
-          <Separator />
-          <ConnectedAppDetailRow label={formatMessage({ id: "settings.connectedApps.homepageUrlLabel" })}>
-            {listing.homepageUrl ? (
-              <ConnectedAppUrlLink url={listing.homepageUrl} />
-            ) : (
-              <span className="break-all font-mono text-mono-meta text-foreground">{listing.homepageDomain}</span>
-            )}
-          </ConnectedAppDetailRow>
-          <Separator />
-          {/* f4: a fact about the App, shown to everyone before the
-              install; not a Login with Raft scope (Kirby). */}
-          {listing.bot ? (
-            <>
-              <ConnectedAppDetailRow label={formatMessage({ id: "settings.connectedApps.appIdentity.title" })}>
-                <span className="break-all font-mono text-mono-meta text-foreground" data-testid="connected-app-listing-bot">{formatMessage({ id: "common.handle" }, { name: listing.bot.handle })}</span>
-                {botHint ? <div className="mt-2" data-testid="connected-app-listing-bot-hint">{botHint}</div> : null}
-              </ConnectedAppDetailRow>
-              <Separator />
-            </>
+      {listing.installed && listing.setupUrl && serverId ? <AppSetupPanel clientId={listing.id} serverId={serverId} presentation="banner" /> : null}
+      <InstalledAppIntro description={listing.description} examples={listing.examples} />
+      {/* What it brings to Raft, before anyone decides: what each thing is, no switches (v6). */}
+      <ConnectedAppInRaftSection>
+        <div className="stack-y-1.5">
+          <ListRowGroup>
+            {botOffer ? (
+              <ConnectedAppBotRow
+                appName={listing.name}
+                bot={botOffer}
+                canManage={false}
+                busy={false}
+                onAdd={NO_ACTION}
+                onDecline={NO_ACTION}
+                onRequestRemove={NO_ACTION}
+                onViewProfile={NO_ACTION}
+              />
+            ) : null}
+            <ConnectedAppAgentToolsRow appName={listing.name} />
+          </ListRowGroup>
+          {listing.installed && botHint ? <div data-testid="connected-app-listing-bot-hint">{botHint}</div> : null}
+          {/* "Also add @bot": what Add sends, under the row that says what the bot is. */}
+          {canAdd && listing.bot ? (
+            <ConnectedAppBotInstallOption
+              appName={listing.name}
+              bot={listing.bot}
+              serverName={serverName}
+              checked={installWithBot}
+              disabled={saving}
+              onCheckedChange={onBotCheckedChange}
+            />
           ) : null}
-          <ConnectedAppDetailRow label={formatMessage({ id: "settings.connectedApps.redirectCallback" })}>
-            <span className="break-all font-mono text-mono-meta text-foreground">{listing.callbackDomain}</span>
-          </ConnectedAppDetailRow>
         </div>
-      </ConnectedAppDetailSection>
-      <ConnectedAppDetailSection
-        title={formatMessage({ id: "settings.connectedApps.section.loginWithRaft" })}
-        description={formatMessage({ id: "settings.connectedApps.detail.loginDescription" })}
-        tone="cream"
-      >
-        <OAuthScopeSummaryPanel
-          title={formatMessage({ id: "settings.connectedApps.detail.requestableDeclared" })}
-          scopes={listing.allowedScopes}
+      </ConnectedAppInRaftSection>
+      <div data-testid={canAdd ? "connected-app-detail-add-approves" : undefined}>
+        <InstalledAppPrivacy
+          canManage={canManage}
+          scopesForEveryone
+          access={access}
+          developer={listing.developer}
+          dataAccessSummary={listing.dataAccessSummary ?? null}
+          privacyPolicyUrl={listing.privacyPolicyUrl ?? null}
+          description={canAdd ? (
+            <Text.Sans size="small" variant="muted" render={<p />} data-testid="connected-app-detail-add-approves-note">
+              {helperText(formatMessage({ id: "apps.detail.addApproves" }), { why: "consequence", about: "app install" })}
+            </Text.Sans>
+          ) : undefined}
+          extra={promptText}
+          sender={sender}
         />
-      </ConnectedAppDetailSection>
-      {listing.setupUrl ? listing.installed && serverId
-        ? <AppSetupPanel clientId={listing.id} serverId={serverId} />
-        : <AppSetupRequirement url={listing.setupUrl} description={listing.setupDescription} /> : null}
-      <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.appPermissions" })} tone="cream">
+      </div>
+      {/* While a permission update waits for Raft's review (App Admin, #proj-apps #19): what it asks for, with no
+          approve action. Only then: Add still sends the current set above, never this one. */}
+      {listing.appNotificationReviewPending ? (
         <AppNotificationRequestSummary
           groups={listing.appNotificationGroups}
           events={listing.appNotificationEvents}
           pendingGroups={listing.appNotificationPendingGroups}
           pendingEvents={listing.appNotificationPendingEvents}
-          reviewPending={listing.appNotificationReviewPending}
-        />
-      </ConnectedAppDetailSection>
-      {promptTextConsent ? (
-        <MarketplacePromptTextReview
-          key={listing.id}
-          clientId={listing.id}
-          service={listing.clientId}
-          frame={renderPromptTextReviewFrame}
-          onReviewed={onReviewed}
+          reviewPending
         />
       ) : null}
-      <ConnectedAppDetailSection title={formatMessage({ id: "settings.connectedApps.section.distribution" })} tone="cream">
-        <div className="text-footnote text-foreground-muted">
-          {formatMessage({ id: "settings.connectedApps.listingReviewNote" })}
-        </div>
-      </ConnectedAppDetailSection>
-      {canAdd && (
-        // Exactly what Add sends as expected_scopes / expected_groups:
-        // the effective login scopes and the current data
-        // groups, unfiltered — not the pending revision shown above.
-        <div data-testid="connected-app-detail-add-approves">
-          <ConnectedAppDetailSection
-            title={formatMessage({ id: "settings.connectedApps.section.installApproves" })}
-            description={formatMessage({ id: "settings.connectedApps.detail.installApprovesDescription" })}
-          >
-            <AppPermissionSetList
-              scopes={effectiveAllowedOAuthScopes(listing.allowedScopes)}
-              groups={listing.appNotificationGroups}
-            />
-            {listing.bot ? (
-              <ConnectedAppBotInstallOption
-                appName={listing.name}
-                bot={listing.bot}
-                serverName={serverName}
-                checked={installWithBot}
-                disabled={saving}
-                onCheckedChange={onBotCheckedChange}
-              />
-            ) : null}
-          </ConnectedAppDetailSection>
-        </div>
-      )}
-      {canAdd && promptTextConsent && listing.promptTextRevisionId ? (
-        // Exactly what Add sends as expected_text_revision_id: the
-        // app's live text, as agents on this Server would get it.
-        <ConnectedAppDetailSection
-          title={formatMessage({ id: "appPromptText.title" })}
-          description={formatMessage({ id: "appPromptText.installNote" })}
-        >
-          <AppPromptTextBlock fields={listing.promptTextFields} service={listing.clientId} />
-        </ConnectedAppDetailSection>
-      ) : null}
-      {canManage && listing.installed && (
+      <InstalledAppInformation
+        developer={listing.developer}
+        homepageUrl={listing.homepageUrl}
+        homepageDomain={listing.homepageUrl ? listing.homepageDomain : null}
+        privacyPolicyUrl={listing.privacyPolicyUrl ?? null}
+        supportUrl={listing.supportUrl ?? null}
+        category={listing.category}
+        updatedAt={listing.updatedAt ?? null}
+      />
+      {canManage && listing.installed ? (
         <AppRemoveSection appName={listing.name} serverName={serverName} cardsRespond={false} busy={saving} onRemove={onRequestUninstall} />
-      )}
+      ) : null}
+      <Text.Sans size="small" variant="note" render={<p />} data-testid="connected-app-listing-review-note">
+        {formatMessage({ id: "settings.connectedApps.listingReviewNote" })}
+      </Text.Sans>
     </ConnectedAppDetail>
   );
 }

@@ -16,8 +16,11 @@ test("the parent's delegate and undelegate: no targets, or more than 16, are ref
   assert.deepEqual(await parent("delegate", { worker: "w1", targets: [] }), refused);
   assert.deepEqual(await parent("undelegate", { worker: "w1", targets: Array.from({ length: 17 }, (_, n) => `#eng:#${n}`) }), refused);
   assert.deepEqual(await parent("delegate", { worker: "w1", targets: [" "] }), refused);
-  // A name that is no Worker's: as `send` answers it, without asking the host.
-  assert.equal((await parent("delegate", { worker: "not-a-worker", targets: ["#eng:#7"] })).status, 404);
+  // Something that cannot name a Worker: as `send` answers it, without asking the host.
+  assert.equal((await parent("delegate", { worker: "not a worker", targets: ["#eng:#7"] })).status, 404);
+  // #40: a name no live Worker has: the host's list is read (a Worker may have that name), then 404.
+  const noneNamed = { listWorkers: () => [] } as unknown as WorkerHost;
+  assert.equal((await parent("delegate", { worker: "not-a-worker", targets: ["#eng:#7"] }, noneNamed)).status, 404);
   // A Worker's own delegate is refused (it is the parent's verb).
   const own = await handleWorkerApiRequest(untouched, { owner: "agent-1#worker:w1", agentId: "agent-1", method: "POST", verb: "delegate", query: new URLSearchParams(), body: { worker: "w2", targets: ["#eng:#7"] } });
   assert.equal(own.status, 403);

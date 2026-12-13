@@ -48,6 +48,7 @@ export function ArtifactBacklinksChip() {
       aria-expanded={disclosure ? open : undefined}
       aria-haspopup={place === "strip" && phone ? "dialog" : undefined}
       className="shrink-0 cursor-pointer"
+      data-artifact-backlinks-chip=""
       data-testid="artifact-backlinks-chip"
     >
       <Link2 aria-hidden />

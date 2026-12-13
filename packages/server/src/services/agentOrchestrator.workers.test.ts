@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { DAEMON_CAPABILITY_PROC_STOP, DAEMON_CAPABILITY_WORKER_END_REPORT, DAEMON_CAPABILITY_WORKER_HOLDINGS, DAEMON_CAPABILITY_WORKER_STOP, DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS } from "@botiverse/raft-shared";
+import { WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT, safeParseWorkersSnapshot, DAEMON_CAPABILITY_PROC_STOP, DAEMON_CAPABILITY_WORKER_END_REPORT, DAEMON_CAPABILITY_WORKER_HOLDINGS, DAEMON_CAPABILITY_WORKER_STOP, DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS } from "@botiverse/raft-shared";
 
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { RunningWorkersPresence } from "./runningWorkersPresence";
@@ -20,7 +20,7 @@ type Agent = { id: string; serverId: string; assistantOwnerUserId: string | null
 
 function ingestHarness(options: { principalKind?: string; attachedBy?: string | null; agents?: Agent[]; on?: string[]; previous?: unknown } = {}) {
   const conn = { principalKind: options.principalKind ?? "computer", serverId: "server-1" };
-  const writes: Array<{ machineId: string; snapshot: { workers: Array<{ agentId: string; worker: string }> }; receivedAt: string }> = [];
+  const writes: Array<{ machineId: string; snapshot: { workers: Array<{ agentId: string; worker: string }> }; receivedAt: string; omitted?: Record<string, number> }> = [];
   const nudges: Array<{ agent: Agent; event: { agentId: string; digest: string; receivedAt: string } }> = [];
   const self = {
     machineConnections: new Map<string, unknown>([["machine-1", conn]]),
@@ -30,7 +30,7 @@ function ingestHarness(options: { principalKind?: string; attachedBy?: string | 
     loadWorkersAssignedAgents: async () => options.agents ?? [{ id: "agent-1", serverId: "server-1", assistantOwnerUserId: null }],
     workerV1OnServers: async (serverIds: string[]) => new Set(serverIds.filter((id) => (options.on ?? ["server-1"]).includes(id))),
     readWorkersSnapshot: async () => options.previous ?? null,
-    writeWorkersSnapshot: async (machineId: string, snapshot: never, receivedAt: string) => { writes.push({ machineId, snapshot, receivedAt }); },
+    writeWorkersSnapshot: async (machineId: string, snapshot: never, receivedAt: string, omitted?: Record<string, number>) => { writes.push({ machineId, snapshot, receivedAt, omitted }); },
     emitWorkersChanged: (agent: Agent, event: never) => { nudges.push({ agent, event }); },
     // Presence (runningWorkersPresence.test.ts): no activity here, so nothing is re-sent.
     runningWorkersPresence: new RunningWorkersPresence(() => Date.now()),
@@ -151,6 +151,38 @@ test("offline, stale, unknown or older Computers get no request, each with its r
     assert.deepEqual(await h.stop(machineId === null ? null : "machine-1"), { outcome });
     assert.equal(h.sent.length, 0, outcome);
   }
+});
+
+test("#38: what the caps dropped is kept per agent beside the snapshot, counts as running, and a change in it alone nudges", async () => {
+  const many = (count: number) => Array.from({ length: count }, (_, index) => row("agent-1", `w${index + 1}`));
+  const h = ingestHarness();
+  assert.equal(await h.ingest(snapshot(many(WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT + 3))), true);
+  assert.equal(h.writes[0]!.snapshot.workers.length, WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT);
+  assert.deepEqual(h.writes[0]!.omitted, { "agent-1": 3 });
+  assert.equal((h.self.runningWorkersPresence as RunningWorkersPresence).countForPush("agent-1", "machine-1", true), WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT + 3);
+  // The same kept rows, one more dropped: only the count changed, and the panel hears of it.
+  const previous = { snapshot: snapshot(many(WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT)), receivedAt: "2026-11-23T10:04:45.000Z", omitted: { "agent-1": 3 } };
+  const more = ingestHarness({ previous });
+  assert.equal(await more.ingest(snapshot(many(WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT + 4))), true);
+  assert.deepEqual(more.nudges.map((nudge) => nudge.event.agentId), ["agent-1"]);
+  const same = ingestHarness({ previous });
+  assert.equal(await same.ingest(snapshot(many(WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT + 3))), true);
+  assert.deepEqual(same.nudges, []);
+});
+
+test("#38: the cache keeps omitted beside the snapshot, so an older replica's strict read of the snapshot still passes; one stored without it reads as none", async () => {
+  const store = new Map<string, { value: string; ttl: number }>();
+  const cache = new WorkersCacheService({
+    get: async (key) => store.get(key)?.value ?? null,
+    set: async (key, value, ttl) => { store.set(key, { value, ttl }); },
+    getMany: async (keys) => keys.map((key) => store.get(key)?.value ?? null),
+  });
+  assert.ok(await cache.write("machine-1", snapshot([row("agent-1", "w1")]), "2026-11-23T10:05:01.000Z", { "agent-1": 4 }));
+  assert.deepEqual((await cache.read("machine-1"))?.omitted, { "agent-1": 4 });
+  const raw = JSON.parse(store.get(workersCacheKey("machine-1"))!.value) as { snapshot: unknown };
+  assert.equal(safeParseWorkersSnapshot(raw.snapshot).success, true, "what an older replica reads");
+  store.set(workersCacheKey("machine-2"), { value: JSON.stringify({ snapshot: snapshot([row("agent-1", "w1")]), receivedAt: "2026-11-23T10:05:01.000Z" }), ttl: 1 });
+  assert.deepEqual((await cache.read("machine-2"))?.omitted, {});
 });
 
 test("the cache: re-validated on write under slock:workers:v1:<machineId> for 15 minutes with the receive time; nothing or garbage reads as unknown", async () => {

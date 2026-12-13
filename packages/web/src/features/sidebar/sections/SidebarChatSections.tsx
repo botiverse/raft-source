@@ -25,6 +25,8 @@ import { AgentDmRow } from "../rows/AgentDmRow";
 import { SidebarSectionDescription } from "./SidebarSectionDescription";
 import { SidebarPinnedEmptyHint } from "./SidebarPinnedEmptyHint";
 import { SidebarJointEmptyLine } from "./SidebarJointEmptyLine";
+import { SidebarCustomSectionAddMenu } from "./SidebarCustomSectionAddMenu";
+import { SidebarCustomSectionEmptyLine } from "./SidebarCustomSectionEmptyLine";
 import { SortableSidebarItem } from "../dnd/SortableSidebarItem";
 import { SidebarDndProjectionMeasurements } from "../dnd/SidebarDndProjectionMeasurements";
 import { SidebarDndContainer } from "../dnd/SidebarDndContainer";
@@ -100,7 +102,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
     handleSelectAgentLounge, openCtxMenu, openSectionCtxMenu, handleRowSelectionClick,
   } = rowHandlers;
   const { isChannelSelected, isDmSelected } = route;
-  const { openCreateChannelFromSectionButton, openCreateJointChannelFromSectionButton } = createActions;
+  const { openCreateChannelFromSectionButton, openCreateJointChannelFromSectionButton, openAddToSection, openCreateChannelInSection } = createActions;
   const {
     jointSectionLabelId, fallbackRegularChannels, channelManualSort, jointChannelManualSort, dmManualSort,
     pinnedManualSort, agentDmChannelId, agentDmChannelByAgentId, agentById, dmContextPeerIds,
@@ -465,8 +467,18 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
                 </SidebarSectionControls>
               </SidebarSectionTrailing>
             ) : (
-            // Only the end chevron, mouse only: no empty trailing room on touch, where it would cut the title short.
-            <SidebarSectionTrailing className="hidden md:pointer-fine:flex"><SidebarSectionControls><SidebarSectionEndChevron /></SidebarSectionControls></SidebarSectionTrailing>
+            // + adds to the section (task #589): a menu of Add conversations… and Create channel….
+            <SidebarSectionTrailing>
+              <SidebarSectionControls>
+                <SidebarCustomSectionAddMenu
+                  sectionId={section.id}
+                  sectionName={section.name}
+                  onAddConversations={openAddToSection}
+                  onCreateChannel={canCreateChannel ? openCreateChannelInSection : null}
+                />
+                <SidebarSectionEndChevron />
+              </SidebarSectionControls>
+            </SidebarSectionTrailing>
             )}
             </SidebarSectionHeader>
             <div hidden={collapsedCustom}>
@@ -481,9 +493,7 @@ export function SidebarChatSections({ data, view, sync, rowHandlers, route, crea
                 empty={projectedItemIds.length === 0}
               >
                 {projectedItemIds.length === 0 ? (
-                  <SidebarSectionDescription tone="subtle" className="py-1">
-                    {formatMessage({ id: "layout.sidebar.noConversations" })}
-                  </SidebarSectionDescription>
+                  <SidebarCustomSectionEmptyLine sectionId={section.id} onAddConversations={openAddToSection} />
                 ) : (
                   <>{stagedRowIds(projectedItemIds, sidebarRowLimit).map((itemId) => renderSidebarDndItem(itemId, containerId))}</>
                 )}

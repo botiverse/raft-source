@@ -25,6 +25,10 @@
  * (its @ does not follow the read cursor on every server path). A Mark as Unread
  * clears it and keeps the old value as a ceiling: a later read at or below it
  * (a late ack of a read from before the mark) does not raise it again.
+ * A live message that moves the row's shown position forward notes it
+ * (`liveMovedSeq`) until an answer delivers that position: a first-window
+ * answer that leaves the row out meanwhile is silent on it (kept, one row
+ * re-read; activityRowLeftOut), and the row read's answer decides.
  *
  * Seqs are canonical decimal strings, taken and returned as such and compared
  * exactly (`messages.seq` is a 64-bit bigserial; a Number loses precision past 2^53).
@@ -61,6 +65,14 @@ export type ActivityRowState = {
    * read above it clears it and records normally.
    */
   readSeqCeiling?: string;
+  /**
+   * The position a live message on this client moved the row forward to (a
+   * row inserted from a live event, or a listed row lifted by a live message:
+   * no distinction), until an answer covers it (delivers a position at or past
+   * it). While it is set, a list answer that leaves the row out says nothing
+   * about it (activityRowLeftOut). Absent: no live move outstanding.
+   */
+  liveMovedSeq?: string;
 };
 
 /**
@@ -85,7 +97,7 @@ export type ActivityRowEvent =
   /** The viewer marked the conversation unread: the read cursor moved back, so `readSeq` no longer holds. */
   | { type: "markUnread" };
 
-export type ActivityRowRereadReason = "ambiguous_seq" | "inversion" | "null_position" | "unjudged" | "partial_read";
+export type ActivityRowRereadReason = "ambiguous_seq" | "inversion" | "null_position" | "unjudged" | "partial_read" | "live_moved";
 
 export type ActivityRowResult = {
   row: ActivityRowState;
@@ -174,7 +186,52 @@ function applyLive(row: ActivityRowState, event: Extract<ActivityRowEvent, { typ
   const inversion = compareSeq(event.seq, highest) < 0;
   const entry: ActivityRowAppliedSeq = { seq: event.seq, counts: event.counts, mention: event.mentionsViewer, ...(stays ? { moves: false as const } : {}) };
   const applied = [...row.applied, entry].sort((a, b) => compareSeq(a.seq, b.seq));
-  return keep({ ...withVerdict(row, entry), applied, inversionObserved: row.inversionObserved || inversion });
+  const next: ActivityRowState = { ...withVerdict(row, entry), applied, inversionObserved: row.inversionObserved || inversion };
+  return keep(stays ? next : withLiveMoved(next));
+}
+
+/** The row's shown position is a live message's: note it as moved there (the highest such position). */
+function withLiveMoved(row: ActivityRowState): ActivityRowState {
+  const shown = activityRowDisplayPosition(row);
+  if (shown === null || (row.liveMovedSeq !== undefined && compareSeq(row.liveMovedSeq, shown) >= 0)) return row;
+  return { ...row, liveMovedSeq: shown };
+}
+
+/** An answer at `pa` (null: no position) covers the live move when it delivers a position at or past it. */
+function liveMovedAfter(row: ActivityRowState, pa: string | null): Pick<ActivityRowState, "liveMovedSeq"> {
+  if (row.liveMovedSeq === undefined || pa === null || compareSeq(pa, row.liveMovedSeq) >= 0) return {};
+  return { liveMovedSeq: row.liveMovedSeq };
+}
+
+export type ActivityRowLeftOutBy =
+  /** A first-window list answer (offset 0): it answers for the top of the list, so for every row it leaves out. */
+  | "first_window"
+  /**
+   * A single-row re-read (`?ids=<row>`) asked for this row that the client
+   * accepts as decisive. A row read cannot tell "not listed" from "the view is
+   * behind the write": while the view may still be behind, the client re-asks
+   * the row (web: ROW_INSERT_RETRIES) and passes only the last omission here.
+   */
+  | "row_read";
+
+/**
+ * An answer that leaves the row out (#raft-architecture:#66, contract cases
+ * `left_out_*`). A list answer speaks only for the rows it covers:
+ * - a first window that leaves out a row a live message moved forward
+ *   (`liveMovedSeq`: it has not delivered that position) is silent on it: the
+ *   row is kept as it is (not demoted, not removed; the client places it by
+ *   its own activity time) and that one row is re-read (`live_moved`);
+ * - a decisive row read (`row_read`: after the client's retries while the
+ *   view may be behind) that leaves the row out says it is not listed: removed (null);
+ * - a first window that leaves out a row with no live move outstanding: not
+ *   kept by this rule (null): the answer's list stands for it (a client that
+ *   keeps the loaded tail past the window still does).
+ * The rule has no clock. A client keeps a fallback bound of its own so a row
+ * whose re-read keeps failing is not kept forever (web: the stale-list bound).
+ */
+export function activityRowLeftOut(row: ActivityRowState, by: ActivityRowLeftOutBy): Omit<ActivityRowResult, "row"> & { row: ActivityRowState | null } {
+  if (by === "first_window" && row.liveMovedSeq !== undefined) return reread(row, "live_moved");
+  return { row: null, reread: false };
 }
 
 function mergeAnswer(row: ActivityRowState, served: ActivityRowAnswer): ActivityRowResult {
@@ -189,6 +246,7 @@ function mergeAnswer(row: ActivityRowState, served: ActivityRowAnswer): Activity
     ...(merged.readSeqCeiling === undefined ? {} : { readSeqCeiling: merged.readSeqCeiling }),
   };
   if (answer.position == null) return keep({ ...withoutRead(activityRowFromAnswer(answer)), ...read });
+  const moved = liveMovedAfter(row, answer.position);
   const pa = answer.position;
   const above = row.applied.filter((entry) => compareSeq(entry.seq, pa) > 0);
   const trusted = row.applied.length - above.length;
@@ -198,7 +256,7 @@ function mergeAnswer(row: ActivityRowState, served: ActivityRowAnswer): Activity
   const counted = !answer.mentionOnly && read.readSeq !== undefined && compareSeq(pa, read.readSeq) <= 0
     ? { ...answer, unreadCount: 0, hasMention: false, mentionOnly: false }
     : answer;
-  let next: ActivityRowState = { ...withoutRead(activityRowFromAnswer(counted)), ...read, applied: above, inversionObserved: row.inversionObserved && above.length > 0 };
+  let next: ActivityRowState = { ...withoutRead(activityRowFromAnswer(counted)), ...read, ...moved, applied: above, inversionObserved: row.inversionObserved && above.length > 0 };
   for (const entry of above) next = withVerdict(next, entry);
   return trusted > 0 && row.inversionObserved ? reread(next, "inversion") : keep(next);
 }

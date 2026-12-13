@@ -1,6 +1,6 @@
 /**
  * #wg-rbac:#57: an agent's runtime error text reaches only its managers (the
- * human creator, `editAgents` owner/admin; a personal assistant's owner),
+ * human creator, `editAgents` owner/admin),
  * scrubbed and capped. Every other socket of the server gets the error code
  * and its fixed sentence, or the generic message, never the text. Real DB rows
  * and the real ingest path; only the machine socket and Socket.IO are stubbed.
@@ -58,6 +58,10 @@ class VisibilityOrchestrator extends AgentOrchestrator {
 
   protected override async sendToMachine(): Promise<boolean> {
     return true;
+  }
+
+  protected override async loadServerHasJointActivityProjection(): Promise<boolean> {
+    return this.jointChannels.length > 0;
   }
 
   protected override async loadJointActivityProjectionChannelIdsForAgent(): Promise<string[]> {
@@ -147,7 +151,7 @@ function assertNoSecret(text: unknown, label: string) {
   }
 }
 
-test("the viewers of an agent's error text are its creator and the owner/admin members; an assistant's, its owner alone", async ({ db: _db }) => {
+test("the viewers of an agent's error text are its creator and the owner/admin members", async ({ db: _db }) => {
   const { agent, owner, admin, creator, orchestrator } = await seed();
   try {
     assert.deepEqual(new Set(await listAgentRuntimeErrorDetailViewerUserIds(agent.id)), new Set([owner.id, admin.id, creator.id]));
@@ -243,28 +247,6 @@ test("when the managers cannot be read, nobody gets the text", async ({ db: _db 
     const pushes = orchestrator.activityPushes().filter((push) => push.payload.activity === "error");
     assert.ok(pushes.length > 0);
     for (const push of pushes) assert.ok(push.payload.detail === GENERIC_RUNTIME_ERROR_MESSAGE || push.payload.detail === "", "member text only");
-  } finally {
-    await orchestrator.shutdown();
-  }
-});
-
-test("a personal assistant's error goes to its owner only, scrubbed (no machine: the push itself)", async ({ db: _db }) => {
-  const pushes: Push[] = [];
-  const orchestrator = new VisibilityOrchestrator();
-  orchestrator.setIO(capturingIo(pushes));
-  let viewerReads = 0;
-  (orchestrator as any).loadRuntimeErrorDetailViewerUserIds = async () => { viewerReads += 1; return ["admin-1"]; };
-  (orchestrator as any).getCachedAgent = async (id: string) => ({ id, serverId: "s1", assistantOwnerUserId: "owner-1", lastRuntimeError: null });
-  try {
-    await (orchestrator as any).emitActivity("a1", "error", boundedRuntimeErrorDetail(SECRET_DETAIL), "runtime_error", 100);
-    const errorPushes = pushes.filter((push) => push.event === "agent:activity");
-    const ownerRoom = socketUserServerRoom("owner-1", "s1");
-    assert.deepEqual(errorPushes.map((push) => push.to), [[ownerRoom], [agentActivityRoom("a1")]], "the owner's room and the agent's room (only its owner may subscribe)");
-    for (const push of errorPushes) {
-      assertNoSecret(push.payload.detail, "assistant push");
-      assert.notEqual(push.payload.detail, GENERIC_RUNTIME_ERROR_MESSAGE, "the owner reads the scrubbed text");
-    }
-    assert.equal(viewerReads, 0, "no admin override: the managers are not even read");
   } finally {
     await orchestrator.shutdown();
   }

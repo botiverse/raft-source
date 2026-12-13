@@ -6,8 +6,9 @@ import { useImageLightboxStore } from "../../store/imageLightboxStore";
 import { useOwnerWindow } from "../../utils/ownerDocument";
 import { blockedSetFile, readerInFrame } from "./artifactBlockedFile";
 import { mimeOf, SHELL_IMAGE_TYPES } from "./artifactImageSrc";
-import { ArtifactFileReaderContext, artifactSource } from "./artifactSource";
-import type { ArtifactFileReader, ArtifactFileTarget } from "./artifactSource";
+import { ArtifactFileReaderContext } from "./artifactLoadHelpers";
+import type { ArtifactFileReader } from "./artifactLoadHelpers";
+import type { ArtifactFileTarget } from "./artifactApi";
 
 /**
  * A framed page's link to an image of its own set (#proj-workspace:#359): it opens in Raft's image
@@ -115,9 +116,11 @@ export function useArtifactFileLinks({ id, version, files, frameRoot, mayDownloa
   const openImage = useMemo(() => (ownerWindow !== globalThis.window ? undefined : (path: string) => {
     const latest = opens.begin();
     const wanted = () => latest() && readerInFrame(frameRoot);
-    void openArtifactImage(reader ?? artifactSource(), { id, version, path }, { wanted, noDownload: !mayDownload }).then((result) => {
+    void (async () => {
+      const resolvedReader = reader ?? (await import("./artifactSource")).artifactSource();
+      const result = await openArtifactImage(resolvedReader, { id, version, path }, { wanted, noDownload: !mayDownload });
       if (result === "unread" && wanted()) onOpenFile?.(path);
-    });
+    })();
   }), [ownerWindow, opens, frameRoot, reader, id, version, mayDownload, onOpenFile]);
   return useCallback((url: string) => {
     const path = files ? blockedSetFile(url, files) : null;

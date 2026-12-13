@@ -60,9 +60,6 @@ export function shellRouteLayout(path: string, pathBase: string, { isDesktop, se
   // by reusing the Sidebar slot to host MessageSearchPage and rendering the
   // picked entity in the routes container via SearchContentRoute.
   const isTasksRoute = under("/tasks");
-  // The assistant is one page (its DM, or Create Your Assistant): like Tasks it
-  // has no sidebar and follows the rail directly.
-  const isAssistantRoute = under("/assistant");
   // The Apps page (#proj-apps task #22) is one page too: on desktop it follows
   // the rail like Tasks; on a phone it is a page the server tab pushes.
   const isAppsRoute = under("/apps");
@@ -103,7 +100,7 @@ export function shellRouteLayout(path: string, pathBase: string, { isDesktop, se
   // A Guest's col 2 is never the navigation sidebar: only the Settings list,
   // and Search's and Activity's own lists (searchMasterDetail), stay.
   const guestHidesSidebar = guest && !under("/settings") && !searchMasterDetail;
-  const hideSidebar = guestHidesSidebar || isTasksRoute || isAssistantRoute || isAppsRoute || isArtifactsRoute || isRailAppRoute || isMembersRoute || isComputersFullPage || (isContentRoute && !searchMasterDetail);
+  const hideSidebar = guestHidesSidebar || isTasksRoute || isAppsRoute || isArtifactsRoute || isRailAppRoute || isMembersRoute || isComputersFullPage || (isContentRoute && !searchMasterDetail);
   // Desktop sidebar collapse (stdrc, #proj-chat task #9): the rail's toggle and
   // ⌘\ hide the sidebar so the main area takes its width; raft-ui's
   // `sidebarCollapsible` shell slides the main area over it. Where col 2 is
@@ -139,17 +136,10 @@ export function shellRouteLayout(path: string, pathBase: string, { isDesktop, se
   const mobileTabRoot: MobileTabId | null = !isMobileTabRoot ? null
     : isDefaultRoute || isGuestHome ? "chat" : isActivityRoot ? "activity" : isTasksRoot ? "tasks" : "search";
 
-  // Main pages with no composer that still get the assistant's otter, on
-  // the main column's bottom edge (AssistantPageOtter; #proj-assistant:#17
-  // item 3).
-  const assistantPageOtter = isInboxRoute || isTasksRoute || under("/members") || isSearchRoute;
-
   return {
-    assistantPageOtter,
     isDefaultRoute,
     mobileShowSidebarInline,
     isTasksRoute,
-    isAssistantRoute,
     isSearchRoute,
     isInboxRoute,
     isContentRoute,

@@ -1,5 +1,6 @@
 import { ACTIVE_INPUT_WINDOW_MS } from "@botiverse/raft-shared";
 import { runSeenReadCatchUp } from "./seenReadCatchUp";
+import { getDesktopBridge } from "../utils/desktopBridge";
 
 export interface ReadVisibilityDocument {
   visibilityState?: DocumentVisibilityState;
@@ -64,6 +65,21 @@ export function releaseCurrentBrowserTabForAutoRead(
     }
   } catch {
     // If localStorage is unavailable, fall back to single-tab behavior.
+  }
+}
+
+/**
+ * Raft Desktop's one page per server: false while this page is staged behind the one in front (warming, or being
+ * repainted before a switch). Such a page is `visible` to Chromium, so visibility alone would let it auto-read.
+ * True everywhere the host says nothing (browsers, older shells, the flag off).
+ */
+export function isHostPageInForeground(): boolean {
+  const views = getDesktopBridge()?.serverViews;
+  if (!views || typeof views.isForeground !== "function") return true;
+  try {
+    return views.isForeground() !== false;
+  } catch {
+    return true;
   }
 }
 
@@ -164,4 +180,20 @@ export function attachAutoReadDocument(win: Window, doc: Document): () => void {
     doc.removeEventListener("touchstart", onContinuousInput, { capture: true });
     forgetDocumentAutoReadActivity(doc);
   };
+}
+
+// Raft Desktop's one page per server: brought to the front (its focus event may have come first and been refused
+// by isHostPageInForeground), this page claims auto-read and reads what is in view, as messageStore's focus
+// handler would; sent behind, it stops. Absent outside the desktop shell and on older shells.
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  getDesktopBridge()?.serverViews?.onForegroundChange?.((foreground) => {
+    if (!foreground) {
+      forgetExplicitAutoReadUserActivity();
+      releaseCurrentBrowserTabForAutoRead();
+      return;
+    }
+    if (document.visibilityState !== "visible" || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+    markCurrentBrowserTabActiveForAutoRead();
+    runSeenReadCatchUp();
+  });
 }

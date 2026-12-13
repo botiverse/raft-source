@@ -2,23 +2,19 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
-import { featureFlagRules, featureFlags, messages, serverMembers, servers, users } from "../db/schema";
+import { messages, serverMembers, servers, users } from "../db/schema";
 import { dbTest as test } from "../test/integration/dbTest";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { setChannelConversionLockProbeForTest, withChannelConversionResourceTryLock, withChannelWriterFence } from "./channelConversionFenceService";
-import { finishOnlineMoveSwitch, runOnlineMoveJob, setOnlineDrainGateHooksForTest, setOnlineGatedSwitchForTest, startChannelToJointConversion } from "./channelConversionService";
+import { finishOnlineMoveSwitch, runOnlineMoveJob, setOnlineDrainGateHooksForTest, startChannelToJointConversion } from "./channelConversionService";
 import { addHuman, createChannel, getOrCreateThread } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 
-// The gated switch's writer gate (channel_conversion_online_gated_switch_v1,
-// #wg-rbac:#114 PR c) on a real multi-connection Postgres:
+// The gated switch's writer gate (#wg-rbac:#114 PR c) on a real multi-connection Postgres:
 //  (g1) a writer holding the conversion lock shared when the gate arrives:
 //       the gate waits for it, and the row it wrote to a thread's local face
 //       (admitted, before the gate) is moved by the verify;
@@ -86,10 +82,6 @@ async function seedWorld(prefix: string) {
   const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner.id);
   await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
   await db.insert(serverMembers).values({ serverId: server.id, userId: reader.id, role: "member" });
-  await db.insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "gated-real-pg",
-  }).onConflictDoNothing();
-  await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   const moved = async (name: string) => {
     const channel = await createChannel(server.id, `${prefix}-${name}`, "gated switch", "channel");
     await addHuman(channel.id, owner.id);
@@ -125,13 +117,12 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
       observer = new pg.Pool({ connectionString: testUrl, max: 2 });
       const w = await seedWorld(`gated-${randomUUID().slice(0, 8)}`);
       const deadlocksBefore = await deadlocks(observer);
-      setOnlineGatedSwitchForTest(true);
 
       // (g1) A writer holding the lock shared, having written a thread's local id.
       {
@@ -231,7 +222,6 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
 
       assert.equal(await deadlocks(observer), deadlocksBefore, "no deadlock");
     } finally {
-      setOnlineGatedSwitchForTest(null);
       setOnlineDrainGateHooksForTest(null);
       setChannelConversionLockProbeForTest(null);
       await observer?.end();

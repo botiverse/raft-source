@@ -10,6 +10,7 @@ import { useNavigate } from "react-router-dom";
 import { useMachineStore } from "../../../store/machineStore";
 import { useServerStore } from "../../../store/serverStore";
 import { useAgentStore } from "../../../store/agentStore";
+import { startVisiblePoll } from "../../../utils/visiblePoll";
 import DialogCard from "../../ui/DialogCard";
 import type { LocalComputerHost } from "./useLocalComputerHost";
 import { ThisDeviceSetupFlow } from "./AddThisDeviceFlow";
@@ -60,8 +61,7 @@ export function AddThisComputerDialog({ host, onClose }: { host: LocalComputerHo
   const loadMachines = useMachineStore((s) => s.loadMachines);
   useEffect(() => {
     if (view !== "listing") return;
-    const interval = setInterval(() => void loadMachines(), LISTING_POLL_MS);
-    return () => clearInterval(interval);
+    return startVisiblePoll(() => void loadMachines(), { intervalMs: LISTING_POLL_MS });
   }, [loadMachines, view]);
   const title = view === "ready"
     ? formatMessage({ id: mac ? "computerHost.addDialog.readyTitleMac" : "computerHost.addDialog.readyTitleOther" })

@@ -13,7 +13,7 @@
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { TextLink } from "@botiverse/raft-ui";
-import { isClosedActionCard, QUESTION_ASK_FORM_ID, QUESTION_ASK_LIMITS } from "@botiverse/raft-shared";
+import { isClosedActionCard, QUESTION_ASK_FORM_ID } from "@botiverse/raft-shared";
 import type { ActionCardMetadata, ActionCardRenderedCard, ActionCardSpecEntityRef } from "@botiverse/raft-shared";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useAgentStore } from "../../store/agentStore";
@@ -22,6 +22,7 @@ import { findStoredChannel } from "../../store/storedChannel";
 import { useServerStore } from "../../store/serverStore";
 import { isActionCardShownExpired } from "./actionCardExpired";
 import { useQuestionAddresseeName } from "./questionCardAddressee";
+import { formatQuestionWait, questionWaitMinutes } from "./questionWait";
 
 /**
  * LEGACY, remove after 2026-12-04 (cards expire within 30 days): a card
@@ -34,14 +35,6 @@ function legacyAskingAgentRef(card: ActionCardRenderedCard): ActionCardSpecEntit
   if (!description || typeof description === "string") return null;
   const agent = description.params?.agent;
   return typeof agent === "object" && agent !== null && agent.kind === "agent" ? agent : null;
-}
-
-/** How long the card waited, in the largest whole unit (3 days, 12 hours, 90 minutes), as the locale writes it. */
-function formatQuestionWait(minutes: number, locale: string): string {
-  const [unit, count] = minutes % 1440 === 0 ? ["day", minutes / 1440] as const
-    : minutes % 60 === 0 ? ["hour", minutes / 60] as const
-      : ["minute", minutes] as const;
-  return new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "long" }).format(count);
 }
 
 /**
@@ -109,9 +102,7 @@ export function QuestionCardEndedLine({ metadata, card, ...place }: { metadata: 
     return <>{formatMessage({ id: "actionCard.question.withdrawnLine" }, { agent: agentName, count: action.questions.length })}</>;
   }
   if (!isActionCardShownExpired(metadata)) return null;
-  // An older stored card without it waited the default (QUESTION_ASK_LIMITS).
-  const minutes = Number.isFinite(action.expiresInMinutes) && action.expiresInMinutes > 0 ? action.expiresInMinutes : QUESTION_ASK_LIMITS.expiresInMinutes.default;
-  const duration = formatQuestionWait(minutes, locale);
+  const duration = formatQuestionWait(questionWaitMinutes(action), locale);
   return person !== null
     ? <>{formatMessage({ id: "actionCard.question.expiredLine" }, { person, duration, agent: agentName })}</>
     : <>{formatMessage({ id: "actionCard.question.expiredLineAnyone" }, { duration, agent: agentName })}</>;

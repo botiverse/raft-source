@@ -68,8 +68,8 @@ test("the Usage tab: Update with the way to the Computer only when updating help
   assert.deepEqual(shown("computer_too_old"), ["Update Raft Computer to see usage.", "agent-usage-unsupported", true]);
   assert.deepEqual(shown("unknown"), shown("computer_too_old"));
   assert.deepEqual(shown("not_run"), ["No usage yet. It shows after this agent's next turn.", "agent-usage-not-run", false]);
-  assert.deepEqual(shown("no_computer"), ["This agent doesn't run on a Raft Computer, so it has no usage to show.", "agent-usage-no-computer", false]);
-  assert.deepEqual(shown("runtime_no_usage"), ["This agent's runtime doesn't report token usage, so there is none to show.", "agent-usage-runtime-no-usage", false]);
+  assert.deepEqual(shown("no_computer"), ["No usage to show for this agent.", "agent-usage-no-computer", false]);
+  assert.deepEqual(shown("runtime_no_usage"), ["No usage to show for this agent.", "agent-usage-runtime-no-usage", false]);
 });
 
 test("the Members row's note for each reason", () => {

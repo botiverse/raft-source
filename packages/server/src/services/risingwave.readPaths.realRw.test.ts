@@ -9,6 +9,7 @@
  * and the MV graph, then calls the real readers with every test seam disabled.
  */
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import type { ServerId, SyncConversationDoneState } from "@botiverse/raft-shared";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
@@ -36,6 +37,8 @@ import {
   UNIFIED_CHAIN_VIEWS,
 } from "../db/risingwave";
 import type { DbQueryTracer } from "../tracing/dbQueryTrace";
+import * as tracing from "../tracing/semanticTrace";
+import { AGENT_INBOX_WAITING_EVENT, readAgentInboxWaiting } from "./agentInboxWaiting";
 import { seedRealRwFixture, waitForRealRwFixture, type RealRwFixture } from "../test/realRwFixture";
 import {
   __testRisingWaveInbox,
@@ -156,6 +159,42 @@ test.skipIf(!configured)("Activity readers: items, mentions, scoped channel, uni
   );
   assert.equal(totals.get(f.receiverServer.id)?.totalUnreadCount, 3, "general + joint + followed thread");
   assert.equal(totals.get(f.senderServer.id)?.totalUnreadCount ?? 0, 0);
+  // The server-list summary does not ask for readSeq, so its statement has no readSeq arm.
+  assert.equal(totals.get(f.receiverServer.id)?.readSeq, undefined);
+  // readSeq (badge contract §2), asked for by the badge: the third arm of the same statement, an integer per server, same totals.
+  const badgeTotals = await getActivityUnreadTotalsBatch(
+    [{ serverId: f.receiverServer.id }, { serverId: f.senderServer.id }],
+    f.receiver.id,
+    { withReadSeq: true },
+  );
+  assert.equal(badgeTotals.get(f.receiverServer.id)?.totalUnreadCount, 3);
+  assert.equal(Number.isSafeInteger(badgeTotals.get(f.receiverServer.id)?.readSeq), true);
+  // An alert's badge (badge.ts trigger): the same statement says whether its
+  // snapshot counts the message. The fixture waited for CDC, so it does; the
+  // receiver has an unread Activity row there, read below the message.
+  const triggered = await getActivityUnreadTotalsBatch(
+    [{ serverId: f.receiverServer.id }, { serverId: f.senderServer.id }],
+    f.receiver.id,
+    { withReadSeq: true, trigger: { serverId: f.receiverServer.id, targetId: f.general.id, seq: Number(f.generalMessage.seq) } },
+  );
+  assert.equal(triggered.get(f.receiverServer.id)?.totalUnreadCount, 3, "the trigger arms are not totals");
+  const seen = triggered.get(f.receiverServer.id)?.trigger;
+  assert.ok(seen, "the trigger's server reports what its snapshot saw");
+  assert.ok(seen.targetLatestSeq !== null && seen.targetLatestSeq >= Number(f.generalMessage.seq), "in the snapshot");
+  assert.ok(seen.rowLastReadSeq !== null && seen.rowLastReadSeq < Number(f.generalMessage.seq), "an unread Activity row");
+  assert.equal(triggered.get(f.senderServer.id)?.trigger, undefined);
+  // A joint conversation: stored under the canonical channel, keyed by the
+  // receiver's local face in the chain and the serving rows alike, which is
+  // the id the outbox row carries (the fact's sourceChannelId).
+  const jointTriggered = await getActivityUnreadTotalsBatch(
+    [{ serverId: f.receiverServer.id }],
+    f.receiver.id,
+    { withReadSeq: true, trigger: { serverId: f.receiverServer.id, targetId: f.receiverLocal.id, seq: Number(f.jointMessage.seq) } },
+  );
+  const jointSeen = jointTriggered.get(f.receiverServer.id)?.trigger;
+  assert.ok(jointSeen?.targetLatestSeq !== null && jointSeen!.targetLatestSeq! >= Number(f.jointMessage.seq), "the local face has the canonical message's seq");
+  assert.ok(jointSeen?.rowLastReadSeq !== null && jointSeen!.rowLastReadSeq! < Number(f.jointMessage.seq), "the receiver's Activity row is on the local face");
+  assert.equal(jointSeen?.rowExcluded, false);
 });
 
 test.skipIf(!configured)("Activity DMs scope: RisingWave serves the same DMs and DM threads as canonical Postgres", async () => {
@@ -457,6 +496,9 @@ test.skipIf(!configured)("threads below a deleted DM leave Activity and the side
     { channelId: ownLocal.id, userId: user.id },
     { channelId: ownSenderLocal.id, userId: f.sender.id },
   ]);
+  // A joint's people are its J members (the services' join writes both rows);
+  // a channel_humans row alone no longer admits anyone to a joint copy.
+  await fillJointMembersFromChannelHumans([ownJoint.id]);
   await new Promise((resolve) => setTimeout(resolve, 20));
   const [jointParent] = await db.insert(messages).values({
     channelId: ownCanonical.id, senderType: "user", senderId: f.sender.id, content: `deldm joint parent ${f.tag}`,
@@ -753,7 +795,17 @@ test.skipIf(!configured)("agent inbox readers: chain rows, paged list, unread co
   const counts = await getAgentUnreadCounts(f.agent.id, rows);
   assert.equal(Object.values(counts).reduce((sum, n) => sum + n, 0), 2);
 
-  const page = await listAgentInbox(f.agent.id, f.receiverServer.id, { view: "unread", limit: 1 });
+  // The waiting read never fails its caller, so a miss below would say nothing of where the
+  // row was lost: its trace events (a failed stage, how many were marked) and the probe's own
+  // answer for the rows the chain offered go into the assertion's message.
+  const trace = vi.spyOn(tracing, "recordTraceEvent");
+  let page: Awaited<ReturnType<typeof listAgentInbox>>;
+  try {
+    page = await listAgentInbox(f.agent.id, f.receiverServer.id, { view: "unread", limit: 1 });
+  } finally {
+    trace.mockRestore();
+  }
+  const waitingTrace = trace.mock.calls.filter(([name]) => name === AGENT_INBOX_WAITING_EVENT).map(([, attrs]) => attrs);
   assert.equal(page.items.length, 1, "LIMIT is inlined as a constant RisingWave accepts");
   assert.equal(page.hasMore, true);
   assert.equal(page.totals.conversations, 2);
@@ -768,7 +820,17 @@ test.skipIf(!configured)("agent inbox readers: chain rows, paged list, unread co
   // first page (limit 1) leads with the longest wait, #general. Later pages list by activity
   // only (keyset activity_seq < before): the row the first page pulled forward may come
   // again, and none is dropped.
-  assert.equal(page.waiting?.conversations, 2, "the first page knows who is waiting");
+  if (page.waiting?.conversations !== 2) {
+    const probed = await readAgentInboxWaiting(f.agent.id, rows);
+    assert.fail(`the first page knows who is waiting: expected 2, got ${page.waiting?.conversations ?? "none"}\n${JSON.stringify({
+      fixture: { general: f.general.id, jointLocal: f.receiverLocal.id, jointCanonical: f.canonical.id, generalSeq: Number(f.generalMessage.seq), jointSeq: Number(f.jointMessage.seq) },
+      chainRows: rows.map((row) => ({ targetId: row.targetId, storageChannelId: row.storageChannelId, kind: row.kind, mentionUnread: row.mentionUnread, lastReadSeq: row.lastReadSeq, activitySeq: row.activitySeq })),
+      probeOnChainRows: Object.fromEntries(probed),
+      pageItems: page.items.map((item) => ({ target: item.target, waitingSince: item.waitingSince ?? null })),
+      totals: page.totals,
+      waitingTrace,
+    }, null, 2)}`);
+  }
   assert.ok(page.items[0]!.waitingSince, "the first page leads with the waiting row");
   const firstTarget = page.items[0]!.target;
   const nextTargets = next.items.map((item) => item.target);
@@ -950,6 +1012,8 @@ test.skipIf(!configured)("first-mention anchors and display times on RisingWave 
     ...[room, notifiedLater, deleted, timeRoom, ownLocal].map((channel) => ({ channelId: channel.id, userId: user.id })),
     ...[room, notifiedLater, deleted, outside, timeRoom, ownSenderLocal].map((channel) => ({ channelId: channel.id, userId: f.sender.id })),
   ]);
+  // The joint's people are its J members, as the services' join writes them.
+  await fillJointMembersFromChannelHumans([ownJoint.id]);
   await new Promise((resolve) => setTimeout(resolve, 20));
 
   const post = async (channelId: string, content: string, extra: Partial<typeof messages.$inferInsert> = {}) => {

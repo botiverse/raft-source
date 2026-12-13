@@ -139,3 +139,50 @@ test("channel members takes the target as --target too (agents reach for it by h
     (error: unknown) => error instanceof CliError && error.code === "INVALID_ARG" && /--target/.test(error.suggestedNextAction ?? ""),
   );
 });
+
+test("channel members pages a bridged channel's Slack/Feishu members: --im-query / --im-offset / --im-limit go to the Server as im_* (#85)", async () => {
+  const { io, stdout } = memoryIo();
+  const paths: string[] = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, path: string): Promise<ApiResponse<unknown>> => {
+        paths.push(path);
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            channel: { ref: "#ops", type: "channel" },
+            agents: [],
+            humans: [],
+            imMembers: { provider: "feishu", state: "listed", total: 1, offset: 10, limit: 20, query: "张", members: [{ id: "0b1c2d3e-0000-4000-8000-000000000001", displayName: "张三", mention: "@张三" }] },
+          },
+        };
+      },
+    }) as any,
+  });
+
+  await channelMembersCommand.handler(ctx, "#ops", { imQuery: " 张 ", imOffset: "10", imLimit: "20" });
+  assert.deepEqual(paths, ["/internal/agent-api/channel-members?channel=%23ops&im_offset=10&im_limit=20&im_query=%E5%BC%A0"]);
+  assert.match(stdout.join(""), /### Feishu members\n[^\n]+\nOnly names matching your --im-query\.\n {2}- member\n {2}│ @张三\n/);
+});
+
+test("channel members refuses a bad Slack/Feishu page before asking the Server", async () => {
+  const { io } = memoryIo();
+  let asked = false;
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({ request: async () => { asked = true; return { ok: true, status: 200, error: null, data: {} }; } }) as any,
+  });
+  for (const opts of [{ imOffset: "-1" }, { imOffset: "x" }, { imLimit: "0" }, { imLimit: "201" }, { imQuery: "  " }, { imQuery: "x".repeat(81) }]) {
+    await assert.rejects(
+      async () => { await channelMembersCommand.handler(ctx, "#ops", opts); },
+      (error: unknown) => error instanceof CliError && error.code === "INVALID_ARG",
+      JSON.stringify(opts),
+    );
+  }
+  assert.equal(asked, false);
+});

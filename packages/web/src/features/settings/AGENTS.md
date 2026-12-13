@@ -61,6 +61,8 @@ Feedback) render from there.
   `SystemChannelsSection`, `InvitesSection`, `JoinLinksSection`,
   `PreJoinAgreementSection`, `OnboardingAgentSection`,
   `ServerTranslationSection`, `MemberPermissionsSection`,
+  `AgentStateReadsSection` (owners and admins: the server's agent
+  state-history read log, read-only; its parts are `agent/stateHistory/`),
   `ServerDataPrivacySection` (owners: one Data & privacy section, the
   product analytics switch with the members' context export switch and
   Export server data, while `/servers/:id/data-exports` answers; otherwise,
@@ -97,7 +99,7 @@ Feedback) render from there.
   and `DeleteServerConfirmDialog` are still in `components/settings/`.
   - Stores: `serverStore` (profile, avatar, leave, server list refresh) and the
     `public_server_v0` feature flag.
-  - APIs: `/servers/:id/public-visibility`, `/servers/:id/public-search`.
+  - APIs: `/servers/:id/public-visibility`.
 - `account/`: Settings › Account. Entry `AccountSection.tsx` (profile card,
   password, connected accounts, then passkeys, two-step verification, signed-in
   devices, apps,
@@ -220,6 +222,13 @@ Feedback) render from there.
   `components/settings/notifications/NotificationSettingsSection`, then
   `ServerNotificationsLink.tsx`, the way to this server's own level).
   - Stores: `serverStore`, `notificationSettingsStore`.
+- `voice-dictation/`: Settings › Voice dictation (#wg-live:#48 Part A, gated on
+  `voice_dictation_v1` and non-guest member role; Personal section right after
+  Notifications). Entry `VoiceDictationTabContent.tsx` ->
+  `ThisDeviceVoiceDictationCard.tsx` (local-only preferred microphone selector
+  backed by `features/composer/voiceDictationMicPreferences.ts`; pre-permission
+  restraint calls `enumerateDevices()` only on mount and requests `getUserMedia`
+  only on manual Check microphones; never imports `@holtjs/live/dictation`).
 - `language-region/`: Settings › Language & Region. Entry
   `LanguageRegionSection.tsx`; `publicTranslationSettingsContext.ts` (the
   public server page's context, a SettingsPanel prop).

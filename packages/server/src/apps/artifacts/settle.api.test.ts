@@ -23,7 +23,7 @@ import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlag
 import { createApiTest } from "../../test/integration/apiTest";
 import type { createSeed } from "../../test/integration/seed";
 import { __setArtifactR2StoreForTests } from "./blobStore";
-import { artifactItems, artifactSettledHolds, artifactVersions } from "./schema";
+import { artifactComments, artifactItems, artifactSettledHolds, artifactVersions } from "./schema";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
 
 const test = createApiTest();
@@ -308,4 +308,108 @@ test("what leaves it settled: the settler's own push isn't held, a push that cha
   const own = await push(app, world.keys.a, world.site, 1, "<h1>v2</h1>");
   assert.equal(own.status, 201, JSON.stringify(own.body));
   assert.equal(own.body.wasSettled.version, 1);
+});
+
+test("openComments (#516): require_none settles with 0 open threads, refuses 409 OPEN_COMMENTS when open threads exist, and reports canResolveAll accurately", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+
+  // 0 open threads: require_none settles in one request.
+  const clean = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "require_none" });
+  assert.equal(clean.status, 200, JSON.stringify(clean.body));
+  assert.equal(clean.body.changed, true);
+  assert.equal(clean.body.settled.version, 1);
+
+  // Unsettle so we can test open comment threads.
+  assert.equal((await web(app, "DELETE", artifactWebPaths.settle(world.site), world.who.owner)).status, 200);
+
+  // Member posts one thread; member owns all open threads -> canResolveAll is true for both member and owner.
+  const memberComment = await web(app, "POST", artifactWebPaths.comments(world.site), world.who.member, {
+    version: 1,
+    target: { scope: "artifact" },
+    body: [{ type: "text", text: "Member open thread" }],
+    replyTo: null,
+  });
+  assert.equal(memberComment.status, 201, JSON.stringify(memberComment.body));
+
+  const memberBlockedOwn = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "require_none" });
+  assert.equal(memberBlockedOwn.status, 409, JSON.stringify(memberBlockedOwn.body));
+  assert.equal(memberBlockedOwn.body.code, "OPEN_COMMENTS");
+  assert.deepEqual(memberBlockedOwn.body.details, { openThreadCount: 1, canResolveAll: true });
+  assert.equal((await itemOf(world.site)).settledAt, null, "not settled on 409");
+
+  // Agent B posts a second thread -> member cannot resolve B's thread, owner can resolve all.
+  assert.equal((await read(app, world.keys.b, world.site)).status, 200);
+  const agentComment = await agentCall(app, "POST", `/artifacts/${world.site}/comments`, world.keys.b, { body: "Agent open thread" });
+  assert.equal(agentComment.status, 201, JSON.stringify(agentComment.body));
+
+  const memberBlockedOther = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "require_none" });
+  assert.equal(memberBlockedOther.status, 409, JSON.stringify(memberBlockedOther.body));
+  assert.equal(memberBlockedOther.body.code, "OPEN_COMMENTS");
+  assert.deepEqual(memberBlockedOther.body.details, { openThreadCount: 2, canResolveAll: false });
+
+  const ownerBlocked = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.owner, { openComments: "require_none" });
+  assert.equal(ownerBlocked.status, 409, JSON.stringify(ownerBlocked.body));
+  assert.equal(ownerBlocked.body.code, "OPEN_COMMENTS");
+  assert.deepEqual(ownerBlocked.body.details, { openThreadCount: 2, canResolveAll: true });
+
+  // Malformed openComments value -> 400 INVALID_REQUEST.
+  const bad = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.owner, { openComments: "bogus" });
+  assert.equal(bad.status, 400, JSON.stringify(bad.body));
+  assert.equal(bad.body.code, "INVALID_REQUEST");
+});
+
+test("openComments (#516): resolve_all enforces mayResolve atomically, resolves all open threads and notifies agent authors, and ignore leaves them open", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const memberComment = await web(app, "POST", artifactWebPaths.comments(world.site), world.who.member, {
+    version: 1,
+    target: { scope: "artifact" },
+    body: [{ type: "text", text: "Member thread" }],
+    replyTo: null,
+  });
+  assert.equal(memberComment.status, 201, JSON.stringify(memberComment.body));
+  assert.equal((await read(app, world.keys.b, world.site)).status, 200);
+  const agentComment = await agentCall(app, "POST", `/artifacts/${world.site}/comments`, world.keys.b, { body: "Agent B thread" });
+  assert.equal(agentComment.status, 201, JSON.stringify(agentComment.body));
+
+  // Member tries resolve_all with Agent B's open thread -> 403 OPEN_COMMENTS_RESOLVE_FORBIDDEN, nothing resolved or settled.
+  const denied = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "resolve_all" });
+  assert.equal(denied.status, 403, JSON.stringify(denied.body));
+  assert.equal(denied.body.code, "OPEN_COMMENTS_RESOLVE_FORBIDDEN");
+  assert.deepEqual(denied.body.details, { openThreadCount: 2, unresolvableCount: 1 });
+  assert.equal((await itemOf(world.site)).settledAt, null, "not settled on 403");
+  const stillOpen = await getDb().select().from(artifactComments).where(eq(artifactComments.itemId, world.site));
+  assert.equal(stillOpen.every((row) => row.resolvedAt === null), true, "no partial resolve on 403");
+
+  // Member settles with ignore -> succeeds and leaves both threads open.
+  const ignored = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "ignore" });
+  assert.equal(ignored.status, 200, JSON.stringify(ignored.body));
+  assert.equal(ignored.body.changed, true);
+  assert.equal(ignored.body.settled.version, 1);
+  assert.equal("resolvedCount" in ignored.body, false);
+  const afterIgnore = await getDb().select().from(artifactComments).where(eq(artifactComments.itemId, world.site));
+  assert.equal(afterIgnore.every((row) => row.resolvedAt === null), true, "ignore leaves comments open");
+
+  // Unsettle, then owner settles with resolve_all -> both threads resolved + settled atomically.
+  assert.equal((await web(app, "DELETE", artifactWebPaths.settle(world.site), world.who.owner)).status, 200);
+  const resolved = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.owner, { openComments: "resolve_all" });
+  assert.equal(resolved.status, 200, JSON.stringify(resolved.body));
+  assert.equal(resolved.body.changed, true);
+  assert.equal(resolved.body.settled.version, 1);
+  assert.equal(resolved.body.resolvedCount, 2);
+
+  const afterResolve = await getDb().select().from(artifactComments).where(eq(artifactComments.itemId, world.site));
+  assert.equal(afterResolve.length, 2);
+  assert.equal(afterResolve.every((row) => row.resolvedAt !== null && row.resolvedById === world.owner.id), true);
+  assert.equal((await eventsOf(world.site, "comment_resolved")).length, 2);
+  const agentBResolvedNotices = (await getDb().select().from(thirdPartyAgentEvents)
+    .where(and(eq(thirdPartyAgentEvents.agentId, world.agentB.id), eq(thirdPartyAgentEvents.systemApp, "system.artifacts"))))
+    .map((event) => (event.payload as { app_event?: ArtifactAgentAppEvent }).app_event!)
+    .filter((event) => event.reason === "your_comment_resolved");
+  assert.equal(agentBResolvedNotices.length, 1, "agent thread author gets queued resolve notice");
+
+  // Unsettle and require_none again: all threads are now resolved, so require_none settles in one click.
+  assert.equal((await web(app, "DELETE", artifactWebPaths.settle(world.site), world.who.owner)).status, 200);
+  const afterAllResolved = await web(app, "POST", artifactWebPaths.settle(world.site), world.who.member, { openComments: "require_none" });
+  assert.equal(afterAllResolved.status, 200, JSON.stringify(afterAllResolved.body));
+  assert.equal(afterAllResolved.body.changed, true);
 });

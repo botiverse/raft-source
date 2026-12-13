@@ -1,3 +1,7 @@
+import { personallyHiddenIds } from "./personalMessageVisibility";
+import { isStorableCursorInstantText } from "../lib/storableInstant";
+import { attachResolvedInlineQuotesForViewer, type ResolveInlineQuotesViewer } from "./quoteReplyService";
+import { projectInlineQuoteContent, hasSameConversationQuoteRef } from "@botiverse/raft-shared";
 import { performance } from "node:perf_hooks";
 import {
   AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT,
@@ -12,11 +16,11 @@ import {
   stripQuoteReplyRefsForPreview,
 } from "@botiverse/raft-shared";
 import { sql, type SQL } from "drizzle-orm";
-import { executeSearchSql, getDb, isSearchQueryAbortedError } from "../db/index";
+import { executeSearchSql, getDb, isSearchQueryAbortedError, SEARCH_DEADLINE_GATED_MS, SEARCH_DEADLINE_MS } from "../db/index";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { messageSearchErrorTraceAttrs, messageSearchParamTraceAttrs } from "../tracing/messageSearchTrace";
 import { traceQuerySpan } from "../tracing/queryTrace";
-import { evaluateFeatureFlag, SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { evaluateFeatureFlag, SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY, SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { tokenizeSearchText } from "./searchTokenizer";
 import { historyLimitedPreview } from "./historyPreview";
 import { legacyAgentProvenance, toAgentVisibleExternalSender } from "./externalAgentProvenance";
@@ -145,6 +149,26 @@ export const MESSAGE_SEARCH_SERVER_GIN_ESTIMATED_TEXT_MATCH_LIMIT = 20_000;
  */
 export const MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT = 2_000;
 /**
+ * Relevance sort (all terms): the most text matches it ranks, counted exactly
+ * (LIMIT cap + 1 over the searched servers' timeline rows, the same filters as
+ * text_matches) once the planner estimate above has admitted the term. The
+ * estimate is blind for any word outside Postgres' most-common-elements
+ * statistics (rarer than ~1.36% of rows): it is a fixed 0.5% of the server's
+ * rows, 4,224 on the biggest server for every such word, against real counts
+ * of 46 to 8,642+ (prod replica, #raft-architecture:#73), so the estimate cap
+ * never fired for them. Ranking re-reads each match's search_vector from
+ * TOAST, ~1-5 ms a match cold: 10-19 s tails (p99 17.9 s, the mobile client
+ * aborts at 20 s). Over this cap, or (first page only) when the count cannot
+ * finish within MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS, the
+ * search answers newest first, marked relevanceFallback, as over the estimate
+ * cap. Counted BEFORE visibility, like MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP.
+ * Enforced only with search_text_match_count_gate_v0; off (record-only), the
+ * count still runs once per ranked all-terms search (typically 10-200 ms, at
+ * most its 2 s deadline) and only records its verdict on the trace
+ * (relevance_text_match_count_*).
+ */
+export const MESSAGE_SEARCH_RELEVANCE_TEXT_MATCH_COUNT_CAP = 2_000;
+/**
  * Relevance sort: the most text matches the any-term
  * fallback (run only when the all-terms search found nothing) may rank. It is
  * counted exactly (LIMIT cap + 1 over the searched servers' timeline rows),
@@ -161,6 +185,18 @@ export const MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT = 2_000;
  * skipped and the page says so (relaxedSkipped), instead of timing out.
  */
 export const MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP = 3_000;
+/**
+ * The most the any-term count (MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP) may run,
+ * inside the search's own deadline. Counting to 3,001 reads a heap page a
+ * match and the server's whole posting list: 3.1 s cold, 0.16 s warm on the
+ * busiest server, and 14-17 s at the production peak (#proj-deploy:#42). The
+ * ranking that follows costs several times the count a match, so a count that
+ * cannot finish in 2 s means a ranking that cannot finish either: past it the
+ * fallback is skipped as too broad (relaxedSkipped), and the trace says the
+ * count timed out (relaxed_skipped_reason "count_timeout") rather than
+ * counted over the cap ("over_cap").
+ */
+export const MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS = 2_000;
 /**
  * Most timeline rows one server-timeline walk reads. A term common across
  * Raft but rare on this server otherwise walks the whole range: 'invoice', 30
@@ -201,7 +237,9 @@ function decodeMessageSearchWalkCursor(cursor: MessageSearchWalkCursor): Message
   try {
     const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { t?: unknown; i?: unknown };
     if (typeof parsed.t !== "string" || !WALK_CURSOR_CREATED_AT_RE.test(parsed.t)) return null;
-    if (Number.isNaN(Date.parse(parsed.t))) return null;
+    // A day, clock or year the walk's timestamptz comparison would refuse
+    // (0000-01-01, 02-31) is no cursor: a 400, not the query's 500.
+    if (!isStorableCursorInstantText(parsed.t)) return null;
     if (typeof parsed.i !== "string" || !WALK_CURSOR_MESSAGE_ID_RE.test(parsed.i)) return null;
     return { createdAt: parsed.t, messageId: parsed.i.toLowerCase() };
   } catch {
@@ -372,6 +410,12 @@ type SearchServiceDeps = {
   walkTimelineRowBudget: number;
   /** MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP (tests shrink it). */
   relaxedTextMatchCap: number;
+  /** MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS (also the relevance count's deadline). */
+  relaxedTextMatchCountDeadlineMs: number;
+  /** MESSAGE_SEARCH_RELEVANCE_TEXT_MATCH_COUNT_CAP (tests shrink it). */
+  relevanceTextMatchCountCap: number;
+  /** search_text_match_count_gate_v0 for the searched server (a failed read is off: record-only). */
+  isTextMatchCountGateEnabled: (serverId: string) => Promise<boolean>;
   /** The viewer's visible conversations (the visibility entry). */
   visibleRootChannelIds: typeof visibleRootChannelIds;
 };
@@ -381,11 +425,19 @@ async function isJointConversationWalkEnabled(serverId: string): Promise<boolean
   return evaluation.enabled;
 }
 
+async function isTextMatchCountGateEnabled(serverId: string): Promise<boolean> {
+  const evaluation = await evaluateFeatureFlag({ key: SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY, serverId });
+  return evaluation.enabled;
+}
+
 const defaultSearchServiceDeps: SearchServiceDeps = {
   executeSearchSql,
   isJointConversationWalkEnabled,
   walkTimelineRowBudget: MESSAGE_SEARCH_WALK_TIMELINE_ROW_BUDGET,
   relaxedTextMatchCap: MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP,
+  relaxedTextMatchCountDeadlineMs: MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS,
+  relevanceTextMatchCountCap: MESSAGE_SEARCH_RELEVANCE_TEXT_MATCH_COUNT_CAP,
+  isTextMatchCountGateEnabled,
   visibleRootChannelIds,
 };
 let searchServiceDepsOverride: Partial<SearchServiceDeps> | null = null;
@@ -395,6 +447,19 @@ function resolveSearchServiceDeps(): SearchServiceDeps {
     ...defaultSearchServiceDeps,
     ...(searchServiceDepsOverride ?? {}),
   };
+}
+
+/**
+ * The same deps, with every search statement sharing one deadline: a search is
+ * several statements (server ids, breadth probes, the page, counts), and all of
+ * them together must finish before the HTTP request's 30 s cancel
+ * (#proj-deploy:#42).
+ */
+function withSearchDeadline(deps: SearchServiceDeps, deadlineAt: number): SearchServiceDeps {
+  const execute = deps.executeSearchSql;
+  const executeWithDeadline: typeof executeSearchSql = (statement, options = {}) =>
+    execute(statement, { ...options, deadlineAt: options.deadlineAt ?? deadlineAt });
+  return { ...deps, executeSearchSql: executeWithDeadline };
 }
 
 export function __setSearchServiceDepsForTests(overrides: Partial<SearchServiceDeps>): void {
@@ -434,6 +499,25 @@ export function readMessageSearchEstimatedCandidateRows(value: unknown): number 
   }
   return estimatedRows as number;
 }
+
+/**
+ * The any-term count's verdict: "over_cap" counted more than
+ * MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP, "count_timeout" ran out of
+ * MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS. Both skip the fallback
+ * as too broad; the trace keeps them apart (relaxed_skipped_reason).
+ */
+type RelaxedTextMatchVerdict = "within_cap" | "over_cap" | "count_timeout";
+
+/**
+ * Trace verdict of a capped text-match count (relevance and recent
+ * collect-first): the relaxed verdicts, plus "count_failed" for a count that
+ * failed otherwise (record-only relevance, and the recent count, carry on
+ * without it).
+ */
+type TextMatchCountVerdict = RelaxedTextMatchVerdict | "count_failed";
+
+/** Why a relevance search was answered newest first (trace relevance_fallback_reason). */
+type RelevanceFallbackReason = "cursor" | "estimate_over_limit" | "count_over_cap" | "count_timeout";
 
 function isPostgresStatementTimeout(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -509,6 +593,13 @@ interface SearchCandidateCtesParams {
   textMatchServerIds?: readonly string[];
   /** The channel scope as an array on the timeline's channel_id, for the GIN-driven text_matches set (see buildSearchFilters). */
   timelineTextMatchChannelScopeFilter?: SQL;
+  /**
+   * The joint walk's lanes only: each lane's own visible set, checked by key
+   * (buildVisibleConversationRowCheckByKeySql, given the lane's joint
+   * conversation or undefined for the host lane) instead of one shared
+   * visible_channels. Absent: every lane joins visible_channels.
+   */
+  laneVisibleChannelsSql?: (laneConversationId: string | undefined) => SQL;
 }
 
 /**
@@ -552,13 +643,6 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
   const searchVectorFilter = params.tsQuery ? sql`AND (m.search_vector @@ (${params.tsQuery})) IS TRUE` : sql``;
   // Recent sort ranks nothing, so either recent plan orders exactly like the
   // walk (created_at, then id) and a page never depends on the plan chosen.
-  const matchedCandidateRank = params.tsQuery && params.sort === "relevance"
-    ? sql`ts_rank_cd(mm.search_vector, (${params.tsQuery}))`
-    : sql`0`;
-  const matchedCandidateOrderBy = params.sort === "recent"
-    ? sql`mm.created_at DESC, mm.id DESC`
-    : sql`${matchedCandidateRank} DESC, mm.created_at DESC, mm.id DESC`;
-
   if (params.tsQuery && params.sort === "recent" && params.recentPlan === "server_timeline_walk") {
     if (!params.serverId) throw new Error("server_timeline_walk needs the searched serverId");
     // The timeline's search_vector is filled, verified equal to the message's
@@ -583,7 +667,8 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
     // walking the timeline. Same rows: IS TRUE only differs from @@ on NULL,
     // which the WHERE clause drops either way.
     const jointConversationIds = params.walkWindow?.jointConversationIds ?? [];
-    const walkLane = (laneFilter: SQL, laneLimit: SQL) => sql`
+    const laneVisibleChannelsSql = jointConversationIds.length > 0 ? params.laneVisibleChannelsSql : undefined;
+    const walkLane = (laneFilter: SQL, laneLimit: SQL, laneConversationId?: string) => sql`
         SELECT
           t.message_id AS "id",
           t.created_at AS "createdAt",
@@ -592,7 +677,7 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
         FROM message_server_timeline t
         JOIN messages m
           ON m.id = t.message_id
-        JOIN visible_channels vc
+        JOIN ${laneVisibleChannelsSql ? sql`(${laneVisibleChannelsSql(laneConversationId)})` : sql`visible_channels`} vc
           ON vc.id = m.channel_id
         WHERE ${laneFilter}
           ${params.timelineRangeFilter ?? sql``}
@@ -629,8 +714,8 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
     }
     // The joint lane: the visible joint conversations' rows in the joint
     // storage server (conversation_id, 0764). The conversation only narrows
-    // the walk: visibility is still per message channel (visible_channels
-    // here is the row-check set, which has the storage channels), so a thread
+    // the walk: visibility is still per message channel (the row-check set,
+    // which has the storage channels, checked by key in each lane), so a thread
     // or task conversation of a visible conversation that the viewer cannot
     // see is still dropped. The lane's key is the true root (two levels up,
     // 0764, so a thread nested in a thread or task conversation is reached)
@@ -643,11 +728,18 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
     // with 60 joint conversations, 'the': 12.6k pages, 4.0 s cold, instead of
     // 2.4k). Each branch keeps its first offset + limit + 1 rows; one ORDER BY
     // merges them as the walk orders.
+    // With laneVisibleChannelsSql (the server path always) each lane checks
+    // its rows' channels by key, inside the lane and before its LIMIT, instead
+    // of joining one shared visible_channels: referenced by every lane, that
+    // set is materialized in full first (prod replica 11-26, a viewer with
+    // 4,536 visible conversations and 55 lanes, 'the': 37k channels, 35k
+    // pages, 7.3 s cold, and the host lane discarded 1.9M join rows).
     const laneLimit = sql`LIMIT ${params.offset + params.limit + 1}`;
     const lanes = [
-      hostLane,
-      ...jointConversationIds.map((conversationId) => sql`t.conversation_id = ${conversationId}::uuid`),
-    ].map((laneFilter) => sql`(${walkLane(laneFilter, laneLimit)})`);
+      sql`(${walkLane(hostLane, laneLimit)})`,
+      ...jointConversationIds.map((conversationId) =>
+        sql`(${walkLane(sql`t.conversation_id = ${conversationId}::uuid`, laneLimit, conversationId)})`),
+    ];
     return sql`
       search_candidates AS (
         SELECT lanes.*
@@ -707,35 +799,67 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
   // the GIN match once per visible channel: 23k loops, 29s for one Botiverse
   // agent. Here the GIN match runs once, and the planner only picks how to join
   // text_matches to visible_channels, which is cheap either way.
-  // text_matches holds only ids, from the searched servers' timeline rows
-  // (idx_message_server_timeline_server_search), never every server's; content
-  // and ranking only ever read visible rows. The timeline is derived, so
-  // matched_messages re-checks the message itself (its channel and its own
-  // search_vector): a stale timeline row can only drop a match, never show
-  // one. Sender filters need the message, so they are applied in that step.
+  // text_matches holds only the timeline's own columns, from the searched
+  // servers' timeline rows (idx_message_server_timeline_server_search), never
+  // every server's. Visibility, order and rank (relevance: ts_rank_cd over the
+  // timeline's copy of search_vector, for visible matches only) are decided on
+  // those rows, and messages is read only for the rows the page takes, in that
+  // order (visible_matches keeps its ORDER BY behind OFFSET 0, so the join to
+  // messages is a nested loop the LIMIT stops). Reading messages for every
+  // visible match first (its heap row and its TOASTed search_vector) cost about
+  // 5 ms a match cold: prod replica 2026-12-05, largest server, a 1-word term
+  // with 1,154 matches (579 visible) took 4.0 s, 3.0 s of it in messages; a
+  // 7,962-match term (3,734 visible) took 5.6 s this way instead of about 19 s
+  // (#proj-deploy:#42). Each row the page takes still re-checks the message
+  // itself (its channel and own search_vector) and the filters that
+  // need it (sender, mention, message type), so a stale timeline row can only
+  // drop a match, never show one.
+  // visible_matches is aliased vc with id = the channel and parent_channel_id,
+  // as visible_channels is, so channelFilter reads the same columns.
   if (!params.textMatchServerIds) throw new Error("A text search needs the servers its text match reads");
+  const visibleMatchRank = params.sort === "relevance"
+    ? sql`ts_rank_cd(tm.search_vector, (${params.tsQuery}))`
+    : sql`0`;
+  const visibleMatchOrderBy = params.sort === "recent"
+    ? sql`tm.created_at DESC, tm.id DESC`
+    : sql`search_rank DESC, tm.created_at DESC, tm.id DESC`;
+  const candidateOrderBy = params.sort === "recent"
+    ? sql`vc.created_at DESC, vc.message_id DESC`
+    : sql`vc.search_rank DESC, vc.created_at DESC, vc.message_id DESC`;
   return sql`
     text_matches AS MATERIALIZED (
       SELECT
         t.message_id AS id,
-        t.channel_id AS channel_id
+        t.channel_id AS channel_id,
+        t.created_at AS created_at${params.sort === "relevance" ? sql`,
+        t.search_vector AS search_vector` : sql``}
       FROM message_server_timeline t
       WHERE t.server_id = ANY(${uuidArray(params.textMatchServerIds)})
         AND t.search_vector @@ (${params.tsQuery})
         ${params.timelineTextMatchChannelScopeFilter ?? sql``}
         ${params.timelineRangeFilter ?? sql``}
     ),
-    matched_messages AS MATERIALIZED (
+    visible_matches AS (
       SELECT
-        m.id AS id,
-        m.channel_id AS channel_id,
-        m.created_at AS created_at,
-        m.search_vector AS search_vector
+        vc.id AS id,
+        vc.parent_channel_id AS parent_channel_id,
+        tm.id AS message_id,
+        tm.created_at AS created_at,
+        ${visibleMatchRank} AS search_rank
       FROM text_matches tm
       JOIN visible_channels vc
         ON vc.id = tm.channel_id
+      ORDER BY ${visibleMatchOrderBy}
+      OFFSET 0
+    ),
+    search_candidates AS (
+      SELECT
+        m.id AS "id",
+        m.created_at AS "createdAt",
+        vc.search_rank AS "searchRank"
+      FROM visible_matches vc
       JOIN messages m
-        ON m.id = tm.id
+        ON m.id = vc.message_id
       WHERE (
         m.message_type = 'chat'
         OR EXISTS (
@@ -751,20 +875,13 @@ export function buildSearchCandidateCtes(params: SearchCandidateCtesParams): SQL
       )
         ${params.channelFilter}
         ${params.mentionTargetFilter}
-        AND m.channel_id = tm.channel_id
+        AND m.channel_id = vc.id
         AND (m.search_vector @@ (${params.tsQuery})) IS TRUE
         ${params.senderFilter}
         ${params.senderTypeFilter}
         ${params.afterFilter}
         ${params.beforeFilter}
-    ),
-    search_candidates AS (
-      SELECT
-        mm.id AS "id",
-        mm.created_at AS "createdAt",
-        ${matchedCandidateRank} AS "searchRank"
-      FROM matched_messages mm
-      ORDER BY ${matchedCandidateOrderBy}
+      ORDER BY ${candidateOrderBy}
       LIMIT ${params.limit + 1}
       OFFSET ${params.offset}
     )`;
@@ -775,10 +892,9 @@ export interface MessageSearchStatementParams {
   serverId: string;
   channelId?: string;
   /**
-   * With `channelId`, the canonical channel of its online move
-   * (channel_conversion_online_move_v1): its moved and new messages are there,
-   * the rest still in `channelId`, so the filter is either channel, never one
-   * replacing the other.
+   * With `channelId`, the canonical channel of its online move: its moved
+   * and new messages are there, the rest still in `channelId`, so the filter
+   * is either channel, never one replacing the other.
    */
   channelPairId?: string;
   senderId?: string;
@@ -796,6 +912,13 @@ export interface MessageSearchStatementParams {
    * for a text search on the text_matches plan; unused without text.
    */
   textMatchServerIds?: readonly string[];
+  /**
+   * The visible set's keys (visibleConversationRowKeys). With the joint walk's
+   * lanes, each lane checks its rows' channels against them by key
+   * (buildVisibleConversationRowCheckByKeySql) instead of one visible_channels
+   * set every lane shares. Unused by every other plan.
+   */
+  walkVisibleRowKeys?: VisibleConversationRowKeys;
   limit: number;
   offset: number;
 }
@@ -952,6 +1075,14 @@ export function buildMessageSearchStatement(
     : params.sort === "recent"
       ? sql`sc."createdAt" DESC, sc."searchRank" DESC, sc."id" DESC`
       : sql`sc."searchRank" DESC, sc."createdAt" DESC, sc."id" DESC`;
+  // The joint walk's lanes check visibility by key: the keys once, as two
+  // small id sets, never visible_channels (see buildSearchCandidateCtes).
+  const walkRowKeys = tsQuery
+    && params.sort === "recent"
+    && params.recentPlan === "server_timeline_walk"
+    && (params.walkWindow?.jointConversationIds?.length ?? 0) > 0
+    ? params.walkVisibleRowKeys
+    : undefined;
   const candidateCtes = buildSearchCandidateCtes({
     tsQuery,
     sort: params.sort,
@@ -970,13 +1101,18 @@ export function buildMessageSearchStatement(
     mentionTargetFilter,
     afterFilter,
     beforeFilter,
+    ...(walkRowKeys
+      ? { laneVisibleChannelsSql: (laneConversationId: string | undefined) => buildVisibleConversationRowCheckByKeySql(walkRowKeys, laneConversationId) }
+      : {}),
   });
   return sql`
         -- Keep the full-text/access pass narrow; enrich parent and sender fields
         -- only after LIMIT so profile joins do not run across every candidate hit.
-        WITH visible_channels AS (
+        WITH ${walkRowKeys
+          ? buildVisibleConversationRowKeyCtes(walkRowKeys)
+          : sql`visible_channels AS (
           ${visibleChannelsSql}
-        ),
+        )`},
         ${candidateCtes}
         SELECT
           m.id AS "id",
@@ -1318,6 +1454,7 @@ export function buildMessageSearchOlderHiddenCountSql(params: Omit<SearchBreadth
         SELECT 1
         ${searchableMatchesSql({ ...params, tsQuery })}
           AND m.created_at < ${params.historyCutoff}
+          ${tsQuery ? sql`AND strpos(m.content, 'msg=') = 0` : sql``}
           ${tsQuery ? sql`AND t.created_at < ${params.historyCutoff}` : sql``}
         LIMIT ${params.cap + 1}
       ) capped
@@ -1483,6 +1620,7 @@ async function countOlderHiddenMatches(
 async function searchMessages(
   visibleChannelsSql: SQL,
   requestedParams: {
+    quoteViewer?: ResolveInlineQuotesViewer;
     serverId: string;
     channelId?: string;
     /** See MessageSearchStatementParams.channelPairId. */
@@ -1502,6 +1640,8 @@ async function searchMessages(
     signal?: AbortSignal;
     /** Storage channels of the visible joint conversations (their messages live in the joint storage server). */
     jointStorageChannelIds?: readonly string[];
+    /** See MessageSearchStatementParams.walkVisibleRowKeys. */
+    walkVisibleRowKeys?: VisibleConversationRowKeys;
     /**
      * Count the matches the plan's window hides (olderHidden). Agent search
      * only: a person's search stays as it is (cindyz, task #24, 2026-11-12).
@@ -1531,7 +1671,16 @@ async function searchMessages(
   }
   const strictTsQuery = hasSearchText ? sql`plainto_tsquery('simple', ${searchText})` : null;
   const fallbackTsQuery = hasSearchText && queryTokens.length > 1 ? buildAnyTokenTsQuery(queryTokens) : null;
-  const deps = resolveSearchServiceDeps();
+  const searchStartedAt = Date.now();
+  const baseDeps = resolveSearchServiceDeps();
+  // search_text_match_count_gate_v0: on enforces the relevance count gate and
+  // the shorter deadline for every search on the server (not only relevance);
+  // off (or a failed read) only records the count, under the 28 s deadline.
+  const textMatchCountGateEnforced = await baseDeps.isTextMatchCountGateEnabled(requestedParams.serverId).catch(() => false);
+  const textMatchCountGateMode = textMatchCountGateEnforced ? "enforced" : "record_only";
+  const searchDeadlineMs = textMatchCountGateEnforced ? SEARCH_DEADLINE_GATED_MS : SEARCH_DEADLINE_MS;
+  const searchDeadlineAt = searchStartedAt + searchDeadlineMs;
+  const deps = withSearchDeadline(baseDeps, searchDeadlineAt);
   const after = searchAfterWithinHistory(requestedParams.after, requestedParams.before, requestedParams.historyCutoff);
   // The servers the text match reads. Joint conversations' messages live in
   // their storage channels' server.
@@ -1546,6 +1695,7 @@ async function searchMessages(
   // Relevance over its text-match cap is answered as the recent sort
   // (relevanceFallback); a cursor only ever continues such a page.
   let relevanceFallback = requestedParams.sort === "relevance" && Boolean(walkFrom);
+  let relevanceFallbackReason: RelevanceFallbackReason | undefined = relevanceFallback ? "cursor" : undefined;
   let membershipParams = { ...requestedParams, after, ...(relevanceFallback ? { sort: "recent" as const } : {}) };
   const { channelFilter, timelineTextMatchChannelScopeFilter, timelineRangeFilter, senderFilter, senderTypeFilter, mentionTargetFilter } = buildSearchFilters(membershipParams);
   // The plan's history cutoff never enters a breadth probe: a Free server is
@@ -1559,8 +1709,10 @@ async function searchMessages(
   const textMatchServerIds = hasSearchText ? await loadTextMatchServerIds(membershipParams.signal) : undefined;
   let rows: { rows: SearchRow[] };
   let fallbackUsed = false;
-  // The any-term fallback was over MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP and not run.
-  let relaxedSkipped = false;
+  // The any-term fallback was over MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP (or
+  // its count ran out of MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS)
+  // and not run; null when it was not skipped.
+  let relaxedSkipped: RelaxedTextMatchVerdict | null = null;
   // Planner estimate of the searched servers' text matches (not executed),
   // classified against the cap relevance ranks.
   const probeTextMatchBreadth = async (tsQuery: SQL, signal: AbortSignal): Promise<"within_limit" | "over_limit"> =>
@@ -1667,6 +1819,12 @@ async function searchMessages(
   // over it walks. A failed count walks, like a failed estimate.
   let recentPlanEstimatedTextMatchRows: number | undefined;
   let recentPlanCountedTextMatchRows: number | undefined;
+  let recentPlanTextMatchCountVerdict: TextMatchCountVerdict | undefined;
+  // The enforced relevance count already found the term over the recent
+  // collect-first limit (or could not count it in time): the recent plan that
+  // answers it walks without counting again. Only the strict search sets it,
+  // and a fallen-back search runs no other text match.
+  let relevanceCountSkipsRecentCount = false;
   const countRecentCollectFirstMatches = async (tsQuery: SQL, serverIds: readonly string[], signal: AbortSignal): Promise<number> =>
     traceQuerySpan({
       queryName: "messages.search.recent_text_match_count",
@@ -1709,19 +1867,80 @@ async function searchMessages(
       if (chooseMessageSearchRecentPlan(estimate.estimatedTextMatchRows) === "walk" || !textMatchServerIds) {
         return "server_timeline_walk";
       }
+      if (relevanceCountSkipsRecentCount) return "server_timeline_walk";
       try {
         recentPlanCountedTextMatchRows = await countRecentCollectFirstMatches(tsQuery, textMatchServerIds, abort.signal);
       } catch (error) {
         if (membershipParams.signal?.aborted) throw error;
+        recentPlanTextMatchCountVerdict = abort.didTimeout() ? "count_timeout" : "count_failed";
         return "server_timeline_walk";
       }
-      return recentPlanCountedTextMatchRows > MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT
-        ? "server_timeline_walk"
-        : "text_matches_first";
+      const overLimit = recentPlanCountedTextMatchRows > MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT;
+      recentPlanTextMatchCountVerdict = overLimit ? "over_cap" : "within_cap";
+      return overLimit ? "server_timeline_walk" : "text_matches_first";
     } finally {
       abort.cleanup();
     }
   };
+  // Relevance, all terms: the matches it would rank, counted up to
+  // MESSAGE_SEARCH_RELEVANCE_TEXT_MATCH_COUNT_CAP + 1 under the count's own
+  // deadline (MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS, never past
+  // the search's), as relaxedOverCap counts the any-term fallback. A count
+  // cancelled by its own deadline is "count_timeout"; that includes a replica
+  // recovery conflict executeSearchSql reports as a statement timeout, as for
+  // relaxedOverCap. Enforced, a count that fails otherwise fails the search as
+  // before; record-only, it is recorded ("count_failed") and the search ranks
+  // as it would have. Record-only it still costs one capped count per ranked
+  // all-terms search (typically 10-200 ms, at most the 2 s count deadline).
+  const countRelevanceTextMatches = async (tsQuery: SQL): Promise<{ verdict: TextMatchCountVerdict; rows?: number }> => {
+    const serverIds = textMatchServerIds ?? [membershipParams.serverId];
+    const cap = deps.relevanceTextMatchCountCap;
+    const countDeadlineAt = Math.min(searchDeadlineAt, Date.now() + deps.relaxedTextMatchCountDeadlineMs);
+    const countDeadlineBinding = countDeadlineAt < searchDeadlineAt;
+    try {
+      const rows = await traceQuerySpan({
+        queryName: "messages.search.relevance_text_match_count",
+        phase: "relevance_text_match_cap",
+        dbSystem: "postgresql",
+        attrs: {
+          search_text_present: true,
+          query_match_mode: "strict_all_terms",
+          search_text_match_source: MESSAGE_SEARCH_TEXT_MATCH_SOURCE,
+          search_text_match_server_count: serverIds.length,
+          relevance_text_match_count_cap: cap,
+          relevance_text_match_count_deadline_ms: Math.max(0, countDeadlineAt - Date.now()),
+          relevance_text_match_count_gate: textMatchCountGateMode,
+        },
+        successAttrs: (count) => ({ relevance_text_match_counted_rows: count }),
+      }, async () => {
+        const counted = await deps.executeSearchSql<{ matches: number | string }>(buildMessageSearchServerTextMatchCountSql({
+          tsQuery,
+          serverIds,
+          timelineChannelScopeFilter: timelineTextMatchChannelScopeFilter,
+          timelineRangeFilter,
+          cap,
+        }), { signal: membershipParams.signal, deadlineAt: countDeadlineAt });
+        return Number(counted.rows[0]?.matches ?? 0);
+      });
+      return { verdict: rows > cap ? "over_cap" : "within_cap", rows };
+    } catch (error) {
+      if (membershipParams.signal?.aborted) throw error;
+      // Only the count's own deadline means "too broad": when the search's
+      // deadline is the nearer one, the search itself is out of time.
+      if (countDeadlineBinding && isPostgresStatementTimeout(error)) return { verdict: "count_timeout" };
+      if (!textMatchCountGateEnforced) return { verdict: "count_failed" };
+      throw error;
+    }
+  };
+  // Whether a count verdict sends relevance to newest first (enforced) or
+  // would have (record-only). A continuation page (offset > 0) falls back only
+  // over the cap: a count timeout there is nondeterministic, and switching to
+  // newest first mid-way would mix two sort orders across the pages of one
+  // search, so it is recorded and the page ranks as before.
+  const relevanceCountWouldFallback = (verdict: TextMatchCountVerdict | undefined): boolean =>
+    verdict === "over_cap" || (verdict === "count_timeout" && membershipParams.offset === 0);
+  // The last relevance count run (strict path only), for the finished event.
+  let lastRelevanceTextMatchCount: { verdict: TextMatchCountVerdict; rows?: number } | undefined;
   // The last row one walk lane may read (null: no more than the budget remain).
   const loadWalkFrontier = async (lane: "server" | "joint_conversations", statement: SQL): Promise<MessageSearchWalkPosition | null> => {
     const frontier = await traceQuerySpan({
@@ -1778,11 +1997,24 @@ async function searchMessages(
     const breadth = tsQuery && membershipParams.sort === "relevance"
       ? await probeSearchBreadth(tsQuery)
       : "within_limit";
-    if (breadth === "over_limit") {
+    // The estimate admitted the term: count what ranking would read (all
+    // terms only; the any-term fallback was counted by relaxedOverCap).
+    let relevanceCount: { verdict: TextMatchCountVerdict; rows?: number } | undefined;
+    if (breadth === "within_limit" && tsQuery && mode === "strict_all_terms" && membershipParams.sort === "relevance") {
+      relevanceCount = await countRelevanceTextMatches(tsQuery);
+      lastRelevanceTextMatchCount = relevanceCount;
+    }
+    const countWouldFallback = relevanceCountWouldFallback(relevanceCount?.verdict);
+    if (breadth === "over_limit" || (textMatchCountGateEnforced && countWouldFallback)) {
       // Too many matches to rank: not refused, answered newest first under
       // the recent sort's bounded plans, and marked so the caller can say so.
       relevanceFallback = true;
+      relevanceFallbackReason = breadth === "over_limit"
+        ? "estimate_over_limit"
+        : relevanceCount?.verdict === "count_timeout" ? "count_timeout" : "count_over_cap";
       membershipParams = { ...membershipParams, sort: "recent" };
+      relevanceCountSkipsRecentCount = relevanceCount?.verdict === "count_timeout"
+        || (relevanceCount?.verdict === "over_cap" && deps.relevanceTextMatchCountCap >= MESSAGE_SEARCH_RECENT_COLLECT_FIRST_TEXT_MATCH_LIMIT);
     }
     const recentPlan: MessageSearchRecentPlan | undefined = tsQuery && membershipParams.sort === "recent"
       ? await chooseRecentPlan(tsQuery)
@@ -1810,7 +2042,17 @@ async function searchMessages(
         }),
         search_text_present: hasSearchText,
         query_match_mode: mode,
+        search_deadline_ms: searchDeadlineMs,
         ...(tsQuery ? { search_text_match_source: MESSAGE_SEARCH_TEXT_MATCH_SOURCE } : {}),
+        ...(relevanceCount
+          ? {
+            relevance_text_match_count_gate: textMatchCountGateMode,
+            relevance_text_match_count_verdict: relevanceCount.verdict,
+            relevance_text_match_count_would_fallback: countWouldFallback,
+            ...(relevanceCount.rows === undefined ? {} : { relevance_text_match_counted_rows: relevanceCount.rows }),
+          }
+          : {}),
+        ...(relevanceFallbackReason ? { relevance_fallback_reason: relevanceFallbackReason } : {}),
         ...(recentPlan
           ? {
             search_recent_plan: recentPlan === "server_timeline_walk"
@@ -1822,6 +2064,9 @@ async function searchMessages(
             ...(recentPlanCountedTextMatchRows === undefined
               ? {}
               : { recent_plan_counted_text_match_rows: recentPlanCountedTextMatchRows }),
+            ...(recentPlanTextMatchCountVerdict === undefined
+              ? {}
+              : { recent_plan_text_match_count_verdict: recentPlanTextMatchCountVerdict }),
           }
           : {}),
         ...(walkWindow
@@ -1857,32 +2102,48 @@ async function searchMessages(
     ));
   };
   // Relevance: whether the any-term fallback has more text matches than it may
-  // rank (see MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP).
-  const relaxedOverCap = async (tsQuery: SQL): Promise<boolean> => {
-    if (!textMatchServerIds || membershipParams.sort !== "relevance") return false;
-    const matches = await traceQuerySpan({
-      queryName: "messages.search.relaxed_text_match_count",
-      phase: "relaxed_text_match_cap",
-      dbSystem: "postgresql",
-      attrs: {
-        search_text_present: true,
-        query_match_mode: "relaxed_any_term",
-        search_text_match_source: MESSAGE_SEARCH_TEXT_MATCH_SOURCE,
-        search_text_match_server_count: textMatchServerIds.length,
-        relaxed_text_match_cap: deps.relaxedTextMatchCap,
-      },
-      successAttrs: (count) => ({ relaxed_text_match_rows: count }),
-    }, async () => {
-      const counted = await deps.executeSearchSql<{ matches: number | string }>(buildMessageSearchServerTextMatchCountSql({
-        tsQuery,
-        serverIds: textMatchServerIds,
-        timelineChannelScopeFilter: timelineTextMatchChannelScopeFilter,
-        timelineRangeFilter,
-        cap: deps.relaxedTextMatchCap,
-      }), { signal: membershipParams.signal });
-      return Number(counted.rows[0]?.matches ?? 0);
-    });
-    return matches > deps.relaxedTextMatchCap;
+  // rank (see MESSAGE_SEARCH_RELAXED_TEXT_MATCH_CAP), or could not be counted
+  // within MESSAGE_SEARCH_RELAXED_TEXT_MATCH_COUNT_DEADLINE_MS.
+  const relaxedOverCap = async (tsQuery: SQL): Promise<RelaxedTextMatchVerdict> => {
+    if (!textMatchServerIds || membershipParams.sort !== "relevance") return "within_cap";
+    // The count's own deadline, never past the search's.
+    const countDeadlineAt = Math.min(searchDeadlineAt, Date.now() + deps.relaxedTextMatchCountDeadlineMs);
+    const countDeadlineBinding = countDeadlineAt < searchDeadlineAt;
+    let matches: number;
+    try {
+      matches = await traceQuerySpan({
+        queryName: "messages.search.relaxed_text_match_count",
+        phase: "relaxed_text_match_cap",
+        dbSystem: "postgresql",
+        attrs: {
+          search_text_present: true,
+          query_match_mode: "relaxed_any_term",
+          search_text_match_source: MESSAGE_SEARCH_TEXT_MATCH_SOURCE,
+          search_text_match_server_count: textMatchServerIds.length,
+          relaxed_text_match_cap: deps.relaxedTextMatchCap,
+          relaxed_text_match_count_deadline_ms: Math.max(0, countDeadlineAt - Date.now()),
+        },
+        successAttrs: (count) => ({ relaxed_text_match_rows: count }),
+      }, async () => {
+        const counted = await deps.executeSearchSql<{ matches: number | string }>(buildMessageSearchServerTextMatchCountSql({
+          tsQuery,
+          serverIds: textMatchServerIds,
+          timelineChannelScopeFilter: timelineTextMatchChannelScopeFilter,
+          timelineRangeFilter,
+          cap: deps.relaxedTextMatchCap,
+        }), { signal: membershipParams.signal, deadlineAt: countDeadlineAt });
+        return Number(counted.rows[0]?.matches ?? 0);
+      });
+    } catch (error) {
+      // Only the count's own deadline means "too broad": when the search's
+      // deadline is the nearer one, the search itself is out of time and fails
+      // as a timeout, as before.
+      if (countDeadlineBinding && isPostgresStatementTimeout(error) && !membershipParams.signal?.aborted) {
+        return "count_timeout";
+      }
+      throw error;
+    }
+    return matches > deps.relaxedTextMatchCap ? "over_cap" : "within_cap";
   };
   try {
     rows = await executeSearch(strictTsQuery, "strict_all_terms");
@@ -1890,10 +2151,12 @@ async function searchMessages(
     // returns incomplete instead of falling back to any term.
     const strictWalkIncomplete = Boolean(lastWalkWindow?.through) && rows.rows.length <= membershipParams.limit;
     if (rows.rows.length === 0 && fallbackTsQuery && membershipParams.offset === 0 && !strictWalkIncomplete && !relevanceFallback) {
-      if (await relaxedOverCap(fallbackTsQuery)) {
-        // Too many messages match some term to rank them: the page stays the
-        // all-terms search's empty one, marked so the caller can narrow it.
-        relaxedSkipped = true;
+      const relaxedVerdict = await relaxedOverCap(fallbackTsQuery);
+      if (relaxedVerdict !== "within_cap") {
+        // Too many messages match some term to rank them (or to count them in
+        // time): the page stays the all-terms search's empty one, marked so
+        // the caller can narrow it.
+        relaxedSkipped = relaxedVerdict;
       } else {
         fallbackUsed = true;
         rows = await executeSearch(fallbackTsQuery, "relaxed_any_term");
@@ -1971,12 +2234,35 @@ async function searchMessages(
     visible_row_count: visibleRows.length,
     has_more: hasMore,
     ...(lastWalkWindow ? { search_walk_budget_exhausted: incomplete } : {}),
-    ...(relaxedSkipped ? { relaxed_skipped: "too_broad" } : {}),
+    ...(relaxedSkipped ? { relaxed_skipped: "too_broad", relaxed_skipped_reason: relaxedSkipped } : {}),
     ...(relevanceFallback ? { relevance_fallback: "too_broad" } : {}),
+    ...(relevanceFallbackReason ? { relevance_fallback_reason: relevanceFallbackReason } : {}),
+    relevance_text_match_count_gate: textMatchCountGateMode,
+    search_deadline_ms: searchDeadlineMs,
+    ...(lastRelevanceTextMatchCount
+      ? {
+        relevance_text_match_count_verdict: lastRelevanceTextMatchCount.verdict,
+        relevance_text_match_count_would_fallback: relevanceCountWouldFallback(lastRelevanceTextMatchCount.verdict),
+        ...(lastRelevanceTextMatchCount.rows === undefined ? {} : { relevance_text_match_counted_rows: lastRelevanceTextMatchCount.rows }),
+      }
+      : {}),
   });
 
+  const hidden = requestedParams.quoteViewer?.userId
+    ? await personallyHiddenIds(requestedParams.quoteViewer.userId, visibleRows.flatMap(row => row.parentMessageId ? [row.id, row.parentMessageId] : [row.id]))
+    : new Set<string>();
+  const readableRows = visibleRows.filter(row => !hidden.has(row.id)).map(row =>
+    row.parentMessageId && hidden.has(row.parentMessageId) ? { ...row, parentMessageId: null, parentMessageContent: null } : row);
+  const projectedHits = requestedParams.quoteViewer
+    ? await attachResolvedInlineQuotesForViewer(readableRows, requestedParams.quoteViewer)
+    : readableRows.map(row => ({ ...row, content: projectInlineQuoteContent(row.content) }));
+  const hits = projectedHits.filter((row, index) => {
+    if (!hasSameConversationQuoteRef(readableRows[index].content) || !queryTokens.length) return true;
+    const tokens = new Set(tokenizeSearchText(row.content));
+    return fallbackUsed ? queryTokens.some(token => tokens.has(token)) : queryTokens.every(token => tokens.has(token));
+  }).map(row => ({ ...row, parentMessageContent: row.parentMessageContent && projectInlineQuoteContent(row.parentMessageContent) }));
   const [hitTasks, olderHidden] = await Promise.all([
-    loadSearchHitTasks(visibleRows),
+    loadSearchHitTasks(hits),
     countOlderHiddenMatches(
       deps,
       visibleChannelsSql,
@@ -1987,6 +2273,7 @@ async function searchMessages(
   ]);
   return {
     hasMore,
+    ...(hasMore && !nextWalkPosition ? { nextOffset: membershipParams.offset + visibleRows.length } : {}),
     ...(olderHidden ? { olderHidden } : {}),
     ...(incomplete && walkThrough
       ? {
@@ -1998,7 +2285,7 @@ async function searchMessages(
     ...(nextWalkPosition ? { nextCursor: encodeMessageSearchWalkCursor(nextWalkPosition) } : {}),
     ...(relaxedSkipped ? { relaxedSkipped: "too_broad" as const } : {}),
     ...(relevanceFallback ? { relevanceFallback: "too_broad" as const } : {}),
-    results: visibleRows.map(({ walkCreatedAt: _walkCreatedAt, parentMessageCreatedAt, externalIdentityKind, ...row }) => ({
+    results: hits.map(({ walkCreatedAt: _walkCreatedAt, parentMessageCreatedAt, externalIdentityKind, ...row }) => ({
       ...row,
       ...(requestedParams.agentVisibleSenders ? agentVisibleExternalSearchSender(row) : {}),
       externalMessage: row.externalMessage ? legacyAgentProvenance(row.externalMessage, externalIdentityKind) ?? null : null,
@@ -2142,6 +2429,79 @@ export function buildVisibleConversationRowCheckSql(roots: VisibleRoots): SQL {
 }
 
 /**
+ * What buildVisibleConversationRowCheckSql tests a channel against: a channel
+ * is visible iff it is live, its id or parent_channel_id is one of `rootIds`,
+ * and it is in `serverId` or its root (COALESCE(parent_channel_id, id)) is
+ * one of `storageRootIds`.
+ */
+export interface VisibleConversationRowKeys {
+  serverId: string;
+  /** visibleConversationRootIds(roots). */
+  rootIds: readonly string[];
+  /** The joint storage roots and the online moves' roots: rows outside serverId are visible only under one. */
+  storageRootIds: readonly string[];
+}
+
+export function visibleConversationRowKeys(roots: VisibleRoots): VisibleConversationRowKeys {
+  return {
+    serverId: roots.serverId,
+    rootIds: visibleConversationRootIds(roots),
+    storageRootIds: [...jointStorageRootIds(roots), ...onlineMoveRootIds(roots)],
+  };
+}
+
+/**
+ * The keys of buildVisibleConversationRowCheckByKeySql, as two CTEs: each id
+ * list is one array parameter, stated once however many lanes read it (the
+ * planner reads a repeated 4.5k-id array once per lane: 1.3 s of planning for
+ * 55 lanes on the prod replica).
+ */
+export function buildVisibleConversationRowKeyCtes(keys: VisibleConversationRowKeys): SQL {
+  return sql`search_visible_root_ids AS MATERIALIZED (
+          SELECT root_id AS id FROM unnest(${uuidArray(keys.rootIds)}) AS root_id
+        ),
+        search_storage_root_ids AS MATERIALIZED (
+          SELECT root_id AS id FROM unnest(${uuidArray(keys.storageRootIds)}) AS root_id
+        )`;
+}
+
+/**
+ * buildVisibleConversationRowCheckSql by key, for one lane of the joint walk:
+ * the same rows, with the id lists read from buildVisibleConversationRowKeyCtes
+ * (each IN a hashed SubPlan, built on the lane's first row) instead of array
+ * parameters. Joined to a lane's messages on vc.id = m.channel_id it is a
+ * primary-key lookup of the message's channel, checked inside the lane before
+ * its LIMIT, so no set of every visible channel is ever built.
+ *
+ * `laneConversationId` (a joint lane's conversation): a channel whose root is
+ * that conversation passes without the hashed lookups, but only when the
+ * conversation is in both key lists, where the full check passes it too (its
+ * root is a root id, and a storage root). Every other row of the lane (a
+ * thread nested two levels down, any deleted channel) takes the full check.
+ */
+export function buildVisibleConversationRowCheckByKeySql(keys: VisibleConversationRowKeys, laneConversationId?: string): SQL {
+  const root = sql`COALESCE(visible_channels.parent_channel_id, visible_channels.id)`;
+  const fullCheck = sql`(visible_channels.id IN (SELECT id FROM search_visible_root_ids)
+          OR visible_channels.parent_channel_id IN (SELECT id FROM search_visible_root_ids))
+        AND (
+          visible_channels.server_id = ${keys.serverId}
+          OR ${root} IN (SELECT id FROM search_storage_root_ids)
+        )`;
+  const laneRootPasses = laneConversationId !== undefined
+    && keys.rootIds.includes(laneConversationId)
+    && keys.storageRootIds.includes(laneConversationId);
+  return sql`
+    SELECT
+      visible_channels.id AS id,
+      ${root} AS parent_channel_id
+    FROM channels visible_channels
+    WHERE visible_channels.deleted_at IS NULL
+      AND (${laneRootPasses ? sql`${root} = ${laneConversationId}::uuid
+        OR (${fullCheck})` : fullCheck})
+  `;
+}
+
+/**
  * The storage channels of the visible roots: a joint root's canonical channel,
  * and an online move's canonical channel (visibleRootChannelIds maps both).
  */
@@ -2152,7 +2512,7 @@ function jointStorageRootIds(roots: VisibleRoots): string[] {
   });
 }
 
-/** The visible ordinary roots in an online move (channel_conversion_online_move_v1): mapped, yet not joint. */
+/** The visible ordinary roots in an online move: mapped, yet not joint. */
 function onlineMoveRootIds(roots: VisibleRoots): string[] {
   return roots.roots.flatMap((root) => root.type !== "joint" && roots.jointStorageByLocalId.has(root.id) ? [root.id] : []);
 }
@@ -2207,6 +2567,8 @@ export type MessageSearchOlderHidden = {
 };
 
 export interface MessageSearchPage {
+  /** Offset into indexed candidates, including rows removed by quote projection. */
+  nextOffset?: number;
   results: MessageSearchResult[];
   hasMore: boolean;
   /**
@@ -2283,7 +2645,7 @@ export async function searchMessagesForUser(params: MessageSearchServiceParams &
   return searchVisibleConversations(
     params.allowedRootChannelIds ? intersectVisibleRoots(visible, params.allowedRootChannelIds) : visible,
     params,
-    { humanPreview: true },
+    { humanPreview: true, quoteViewer: { serverId: params.serverId, userId: params.userId, historyCutoff: params.historyCutoff } },
   );
 }
 
@@ -2301,14 +2663,14 @@ export async function searchMessagesForAgent(params: MessageSearchServiceParams 
   return searchVisibleConversations(
     await resolveSearchServiceDeps().visibleRootChannelIds({ type: "agent", id: params.agentId, serverId: params.serverId as ServerId }),
     params,
-    { countOlderHidden: true, agentVisibleSenders: true },
+    { countOlderHidden: true, agentVisibleSenders: true, quoteViewer: { serverId: params.serverId, agentId: params.agentId, historyCutoff: params.historyCutoff } },
   );
 }
 
 async function searchVisibleConversations(
   roots: VisibleRoots,
   params: MessageSearchServiceParams,
-  options: { countOlderHidden?: boolean; humanPreview?: boolean; agentVisibleSenders?: boolean } = {},
+  options: { quoteViewer?: ResolveInlineQuotesViewer; countOlderHidden?: boolean; humanPreview?: boolean; agentVisibleSenders?: boolean } = {},
 ): Promise<MessageSearchPage> {
   // A joint conversation's messages are filtered in its canonical storage;
   // an online move's in its root or its canonical channel, both.
@@ -2337,8 +2699,10 @@ async function searchVisibleConversations(
       cursor: params.cursor,
       signal: params.signal,
       jointStorageChannelIds: jointStorageRootIds(roots),
+      walkVisibleRowKeys: visibleConversationRowKeys(roots),
       countOlderHidden: options.countOlderHidden,
       humanPreview: options.humanPreview,
+      quoteViewer: options.quoteViewer,
       agentVisibleSenders: options.agentVisibleSenders,
     },
     params.query,

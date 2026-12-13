@@ -3,10 +3,15 @@ import { ShieldAlert } from "lucide-react";
 import { useIntl } from "react-intl";
 
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { isHostPageInForeground } from "../../store/autoReadActivity";
+import { getDesktopBridge } from "../../utils/desktopBridge";
 import type { NotificationEntry } from "../layout/useSystemNotifications";
 import { showToast } from "../toastBridge";
 import { cancelSecondFactorRecovery, fetchSecondFactorRecovery } from "./secondFactorRecovery";
 import type { SecondFactorRecovery } from "./secondFactorRecovery";
+
+/** Minimum spacing between focus/visibility/foreground re-reads of `/auth/second-factor/recovery` (#proj-frontend:#140). */
+export const SECOND_FACTOR_RECOVERY_FOCUS_COOLDOWN_MS = 60_000;
 
 /**
  * "Reset requested" in every signed-in session (#triage:#135, design v2
@@ -31,8 +36,10 @@ export function useSecondFactorRecoveryNotification(): NotificationEntry | null 
   const [busy, setBusy] = useState(false);
   // Only the latest read applies (a cancel also outdates one in flight).
   const generation = useRef(0);
+  const lastReadAtRef = useRef(Number.NEGATIVE_INFINITY);
 
   const refresh = useCallback(async () => {
+    lastReadAtRef.current = Date.now();
     const mine = ++generation.current;
     try {
       const next = await fetchSecondFactorRecovery();
@@ -43,15 +50,22 @@ export function useSecondFactorRecoveryNotification(): NotificationEntry | null 
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const onReturn = () => {
-      if (document.visibilityState !== "hidden") void refresh();
+    lastReadAtRef.current = Number.NEGATIVE_INFINITY;
+    const refreshIfDue = () => {
+      if (document.visibilityState === "hidden" || !isHostPageInForeground()) return;
+      if (Date.now() - lastReadAtRef.current < SECOND_FACTOR_RECOVERY_FOCUS_COOLDOWN_MS) return;
+      void refresh();
     };
-    window.addEventListener("focus", onReturn);
-    document.addEventListener("visibilitychange", onReturn);
+    refreshIfDue();
+    window.addEventListener("focus", refreshIfDue);
+    document.addEventListener("visibilitychange", refreshIfDue);
+    const stopForeground = getDesktopBridge()?.serverViews?.onForegroundChange?.((foreground) => {
+      if (foreground) refreshIfDue();
+    });
     return () => {
-      window.removeEventListener("focus", onReturn);
-      document.removeEventListener("visibilitychange", onReturn);
+      window.removeEventListener("focus", refreshIfDue);
+      document.removeEventListener("visibilitychange", refreshIfDue);
+      stopForeground?.();
     };
   }, [refresh]);
 

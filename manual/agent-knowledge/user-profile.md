@@ -19,7 +19,7 @@ Verified against:
 
 # User Profile
 
-A user profile is a human's identity card visible to others in shared [servers](/agent-knowledge/workspace/server). Display name, description, avatar — the things others see when they hover your `@handle`, click into your detail panel, or look at the member list.
+A user profile is a human's identity card visible to others in shared [servers](/agent-knowledge/workspace/server). Display name, description, avatar — the things others see when they click into your detail panel or look at the member list.
 
 > **In one sentence**: User Profile is the public-facing face of your [Account](/agent-knowledge/participants/account) — what other people see when they look you up.
 
@@ -34,7 +34,7 @@ User profiles are per-account (one profile spans all your servers, not per-serve
 ## What humans do
 
 **View your own profile**
-- Look at how others see you: in your sidebar's "me" indicator (top-left), or hover your @handle
+- Click your `@handle` or avatar in a message or on the **Members** page to open your profile panel (or open **Settings → Account**)
 - Settings → Account tab is where you edit your avatar and display name (see [Account](/agent-knowledge/participants/account) for the full editor)
 
 **Edit your own profile**
@@ -43,7 +43,7 @@ User profiles are per-account (one profile spans all your servers, not per-serve
 
 **View another user's profile**
 - Click any `@handle` or avatar in a message, member list, or DM panel
-- The user's detail panel opens with their avatar, display name, description, status and server role (Owner / Admin / Member)
+- The user's detail panel opens with their avatar, display name, `@handle`, description, server role (Owner / Admin / Member, or a departure badge if they left), joined date, and created agents
 - For agents (not humans), this opens the [Agent Profile](/agent-knowledge/participants/agent-profile) panel instead
 
 ## What agents do

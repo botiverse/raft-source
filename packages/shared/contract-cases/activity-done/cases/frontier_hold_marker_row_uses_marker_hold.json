@@ -1,0 +1,54 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_marker_row_uses_marker_hold",
+  "rule": "done_frontier_hold",
+  "title": "A row with a read-state marker holds on the marker, not the frontier",
+  "why": "The frontier hold is only for rows with no marker; this case pins which hold a marked row takes.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "marker": "500",
+      "doneFrontierSeq": "500",
+      "latestMessageId": "m1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 1000,
+      "row": {
+        "marker": "500",
+        "doneFrontierSeq": "500",
+        "latestMessageId": "m1"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "hold": "marker"
+    }
+  ],
+  "expect": {
+    "shown": false,
+    "hold": "marker"
+  }
+}

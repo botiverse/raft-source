@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -25,7 +25,18 @@ async function withHome(fn: (home: string) => Promise<void>): Promise<void> {
   try {
     await fn(home);
   } finally {
+    await chmodTreeWritable(home);
     await rm(home, { recursive: true, force: true });
+  }
+}
+
+/** Test cleanup only: undo whatever a test left read-only. */
+async function chmodTreeWritable(dir: string): Promise<void> {
+  const info = await lstat(dir).catch(() => null);
+  if (!info?.isDirectory()) return;
+  await chmod(dir, 0o755).catch(() => undefined);
+  for (const entry of await readdir(dir, { withFileTypes: true }).catch(() => [])) {
+    if (entry.isDirectory()) await chmodTreeWritable(path.join(dir, entry.name));
   }
 }
 
@@ -88,6 +99,14 @@ test("janitor clears only migration generations idle for over a week", async () 
     await writeBytes(path.join(sourceSide, "source-spool", "part"), 7);
     await age(path.join(sourceSide, "source-spool", "part"), 30 * DAY_MS);
     await age(path.join(sourceSide, "source-spool"), 30 * DAY_MS);
+    // A source's Phase 0 listing a crash left behind goes with the bulk data.
+    await writeBytes(path.join(sourceSide, "change-measure.ndjson"), 11);
+    await age(path.join(sourceSide, "change-measure.ndjson"), 30 * DAY_MS);
+    // So does a pass-1 manifest (two-pass move); its small restart marker stays like a report.
+    await writeBytes(path.join(sourceSide, "precopy-manifest.ndjson"), 13);
+    await age(path.join(sourceSide, "precopy-manifest.ndjson"), 30 * DAY_MS);
+    await writeBytes(path.join(sourceSide, "precopy-source.json"), 2);
+    await age(path.join(sourceSide, "precopy-source.json"), 30 * DAY_MS);
     await age(sourceSide, 30 * DAY_MS);
     await writeBytes(path.join(home, "migrations", "grant-target", "arrival-report.json"), 5);
 
@@ -95,10 +114,10 @@ test("janitor clears only migration generations idle for over a week", async () 
 
     assert.deepEqual(await readdir(idle), ["arrival-report-v2.json"]);
     assert.deepEqual((await readdir(active)).sort(), ["arrival-report-v2.json", "chunks", "extracting-abc123"]);
-    assert.deepEqual(await readdir(sourceSide), []);
+    assert.deepEqual(await readdir(sourceSide), ["precopy-source.json"]);
     assert.deepEqual(await readdir(path.join(home, "migrations", "grant-target")), ["arrival-report.json"]);
     assert.equal(result.migrationGenerationsCleaned, 2);
-    assert.equal(result.migrationFreedBytes, 1_507);
+    assert.equal(result.migrationFreedBytes, 1_531);
     assert.equal(result.sweepOutcome, "complete");
   });
 });
@@ -123,8 +142,8 @@ test("janitor applies the keep-3 / 7-day backup rule to every agent and reports 
     assert.deepEqual(
       result.backupsRemoved.sort((left, right) => left.ownerAgentId.localeCompare(right.ownerAgentId)),
       [
-        { ownerAgentId: "agent-a", backupKind: "migration", ageDays: 8, freedBytes: 400 },
-        { ownerAgentId: "agent-b", backupKind: "preexisting", ageDays: 5, freedBytes: 10 },
+        { ownerAgentId: "agent-a", backupId: "mig-1", backupKind: "migration", ageDays: 8, freedBytes: 400 },
+        { ownerAgentId: "agent-b", backupId: "preexisting-mig-0", backupKind: "preexisting", ageDays: 5, freedBytes: 10 },
       ],
     );
     assert.equal(result.backupsFreedBytes, 410);
@@ -162,9 +181,9 @@ test("janitor removes older backups once an agent's kept backups exceed the size
     assert.deepEqual(
       result.backupsRemoved.sort((left, right) => left.ownerAgentId.localeCompare(right.ownerAgentId) || left.ageDays - right.ageDays),
       [
-        { ownerAgentId: "agent-a", backupKind: "migration", ageDays: 2, freedBytes: 1_000 },
-        { ownerAgentId: "agent-a", backupKind: "migration", ageDays: 3, freedBytes: 2_000 },
-        { ownerAgentId: "agent-b", backupKind: "migration", ageDays: 3, freedBytes: cap / 2 },
+        { ownerAgentId: "agent-a", backupId: "mig-mid", backupKind: "migration", ageDays: 2, freedBytes: 1_000 },
+        { ownerAgentId: "agent-a", backupId: "mig-old", backupKind: "migration", ageDays: 3, freedBytes: 2_000 },
+        { ownerAgentId: "agent-b", backupId: "mig-3", backupKind: "migration", ageDays: 3, freedBytes: cap / 2 },
       ],
     );
     assert.equal(result.sweepOutcome, "complete");
@@ -206,6 +225,74 @@ test("sizing large backups never starves the count / 7-day rule of other agents"
 
     assert.deepEqual(await readdir(path.join(backups, "agent-old")), []);
     assert.equal((await readdir(path.join(backups, "agent-big"))).length, 3);
+  });
+});
+
+test("janitor removes an expired backup holding read-only directories (a Go module cache)", async () => {
+  await withHome(async (home) => {
+    const backup = path.join(home, "migration-workspace-backups", "agent-go", "mig-1");
+    const leaf = path.join(backup, "go", "pkg", "mod", "golang.org", "x", "sys@v0.1.0");
+    await writeBytes(path.join(leaf, "unix.go"), 10);
+    await chmod(path.join(leaf, "unix.go"), 0o444);
+    for (let dir = leaf; dir !== backup; dir = path.dirname(dir)) await chmod(dir, 0o555);
+    await age(backup, AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_AGE_MS + DAY_MS);
+
+    const result = await runRaftDiskJanitor({ slockHome: home, now: NOW });
+
+    assert.deepEqual(await readdir(path.join(home, "migration-workspace-backups", "agent-go")), []);
+    assert.deepEqual(result.failures, []);
+    assert.equal(result.backupsRemoved.length, 1);
+  });
+});
+
+test("a backup that cannot be removed is reported and never stops the pass", async () => {
+  await withHome(async (home) => {
+    const backups = path.join(home, "migration-workspace-backups");
+    // Agent 1e…: an expired backup removeTree cannot fix (its agent root,
+    // outside the backup, is read-only). Listed first on any sorted readdir.
+    await writeBytes(path.join(backups, "1e-stuck", "mig-old", "f"), 10);
+    await age(path.join(backups, "1e-stuck", "mig-old"), AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_AGE_MS + DAY_MS);
+    await chmod(path.join(backups, "1e-stuck"), 0o555);
+    // Agent f4…: an expired backup and four recent ones (one over the count cap).
+    await writeBytes(path.join(backups, "f4-later", "mig-old", "f"), 20);
+    await age(path.join(backups, "f4-later", "mig-old"), AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_AGE_MS + 5 * DAY_MS);
+    for (let index = 1; index <= 4; index += 1) {
+      await writeBytes(path.join(backups, "f4-later", `mig-${index}`, "f"), 1);
+      await age(path.join(backups, "f4-later", `mig-${index}`), index * DAY_MS);
+    }
+
+    const result = await runRaftDiskJanitor({ slockHome: home, now: NOW });
+
+    assert.deepEqual(await readdir(path.join(backups, "1e-stuck")), ["mig-old"]);
+    assert.deepEqual((await readdir(path.join(backups, "f4-later"))).sort(), ["mig-1", "mig-2", "mig-3"]);
+    assert.deepEqual(
+      result.backupsRemoved.map((removal) => [removal.ownerAgentId, removal.ageDays]).sort(),
+      [["f4-later", 12], ["f4-later", 4]],
+    );
+    // Reported once, though the size sweep meets it again; no path or message.
+    assert.equal(result.failures.length, 1);
+    assert.deepEqual({ ...result.failures[0], errorCode: undefined }, {
+      kind: "backup", ownerAgentId: "1e-stuck", backupId: "mig-old", backupKind: "migration", ageDays: 8, errorCode: undefined,
+    });
+    assert.match(result.failures[0]!.errorCode, /^(EACCES|EPERM)$/u);
+  });
+});
+
+test("measuring a huge expired backup never starves another agent's expired backup", async () => {
+  await withHome(async (home) => {
+    const backups = path.join(home, "migration-workspace-backups");
+    for (let file = 0; file < 20; file += 1) {
+      await writeBytes(path.join(backups, "agent-a-huge", "mig-1", `f${file}`), 1);
+    }
+    await age(path.join(backups, "agent-a-huge", "mig-1"), AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_AGE_MS + DAY_MS);
+    await writeBytes(path.join(backups, "agent-b-small", "mig-1", "f"), 1);
+    await age(path.join(backups, "agent-b-small", "mig-1"), AGENT_MIGRATION_WORKSPACE_BACKUP_MAX_AGE_MS + DAY_MS);
+
+    const result = await runRaftDiskJanitor({ slockHome: home, now: NOW, budget: createRaftDiskWalkBudget({ maxEntries: 5 }) });
+
+    assert.deepEqual(await readdir(path.join(backups, "agent-a-huge")), []);
+    assert.deepEqual(await readdir(path.join(backups, "agent-b-small")), []);
+    assert.equal(result.sweepOutcome, "truncated");
   });
 });
 

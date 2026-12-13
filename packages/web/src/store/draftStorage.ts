@@ -14,6 +14,8 @@ export const DRAFTS_STORAGE_KEY_PREFIX = "slock_drafts:";
  * text it is, so it is deleted unread, never migrated.
  */
 export const LEGACY_DRAFTS_STORAGE_KEY = "slock_drafts";
+/** An open message edit's box (#proj-chat:#55): its text dies with the edit, never restored on a reload. */
+export const MESSAGE_EDIT_DRAFT_PREFIX = "message-edit:";
 // Draft edits are kept synchronous in Zustand, while durable storage is
 // coalesced. The maxWait is deliberately independent of the debounce timer:
 // mobile browsers are not guaranteed to deliver a lifecycle event before a
@@ -79,7 +81,7 @@ export function loadDrafts(userId: string | null): Drafts {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const drafts: Drafts = {};
     for (const [channelId, content] of Object.entries(parsed)) {
-      if (typeof content === "string") drafts[channelId] = content;
+      if (typeof content === "string" && !channelId.startsWith(MESSAGE_EDIT_DRAFT_PREFIX)) drafts[channelId] = content;
     }
     return drafts;
   } catch {

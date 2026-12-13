@@ -4,8 +4,10 @@ import { Button, Dialog, DialogBody, DialogClose, DialogContent, DialogFooter, D
 import type { WebLinkOpenPreference } from "../../store/webLinkOpenPreference";
 
 /**
- * Asked once, on the first click of a plain web link in a message in Raft
- * Desktop: open web links beside the conversation, or in the browser? A
+ * Asked once, on the first plain, middle or Shift click of a web link in Raft
+ * Desktop, workspace tabs on or off (#proj-workspace:#506): open web links in
+ * Raft, or in the browser? Where in Raft (a tab, or beside the conversation) is
+ * not part of the question. A
  * decision the person makes now, so a `size="sm"` Dialog (DS Dialog › When to
  * use). Each button is a choice that is remembered; Esc, × and the scrim
  * choose nothing (`onDismiss`: the link opens in the browser this time and

@@ -11,6 +11,7 @@ import { lockLiveSessionFamily } from "./sessionService";
 import { PLAN_CONFIG, compareComputerVersions, currentDate, getEffectiveLimits, isComputerSemver, type DeviceClass, type DaemonInstallKind, type HostProvider, type MachineId, type ServerPlan } from "@botiverse/raft-shared";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import { agentFindableBy, type AgentFinder } from "./agentMemberListPolicy";
+import { assertComputerName } from "./computerName";
 
 /** Extract a short prefix from an API key for indexed DB lookup. */
 export function extractApiKeyPrefix(apiKey: string): string {
@@ -119,6 +120,8 @@ export async function registerMachine(
     webSessionFamilyId?: string | null;
   } = {},
 ) {
+  // The name rule (computerName.ts): every write checks it, so a path that forgets it stores nothing.
+  assertComputerName(name);
   // Generate API key outside the lock (argon2 is slow, don't hold the lock during hashing)
   const { apiKey, apiKeyHash, apiKeyPrefix, apiKeyFingerprint } = options.material ?? await generateMachineKeyMaterial();
 
@@ -273,6 +276,7 @@ export async function getMachine(machineId: MachineId) {
 }
 
 export async function renameMachine(machineId: string, name: string) {
+  assertComputerName(name);
   const db = getDb();
   const [updated] = await db.update(machines).set({ name }).where(eq(machines.id, machineId)).returning();
   return updated;
@@ -283,6 +287,7 @@ export async function updateMachine(
   fields: { name?: string; description?: string | null },
   options: { executor?: DatabaseExecutor } = {},
 ) {
+  if (fields.name !== undefined) assertComputerName(fields.name);
   const db = options.executor ?? getDb();
   const [updated] = await db.update(machines).set(fields).where(eq(machines.id, machineId)).returning();
   return updated;
@@ -401,9 +406,22 @@ export const VERSION_REFUSED_AT_WRITE_INTERVAL_MS = 10 * 60 * 1000;
  * one this machine was refused with, or none; the machine list's
  * refusedComputerVersion relies on that. The hold, machine-key auth (legacy and Computer keys) and the
  * list treat no version as refused (ComputerVersionFloor.refusesAtConnect).
+ *
+ * `stillRefused`: a refresh for a socket that is still parked after its
+ * refusal (parkedRefusedConnections.ts onStillRefused), not a new refusal.
+ * It only moves a refusal that is still recorded, so a supported `ready`
+ * that cleared it meanwhile (clearMachineVersionRefused, perhaps on another
+ * replica) is never undone by an old parked socket; the version is left as
+ * is.
  */
-export async function recordMachineVersionRefused(machineId: string, at: Date, opts: { reportedNoVersion?: boolean } = {}): Promise<void> {
-  const due = or(isNull(machines.versionRefusedAt), lt(machines.versionRefusedAt, new Date(at.getTime() - VERSION_REFUSED_AT_WRITE_INTERVAL_MS)));
+export async function recordMachineVersionRefused(machineId: string, at: Date, opts: { reportedNoVersion?: boolean; stillRefused?: boolean } = {}): Promise<void> {
+  const notRecent = lt(machines.versionRefusedAt, new Date(at.getTime() - VERSION_REFUSED_AT_WRITE_INTERVAL_MS));
+  if (opts.stillRefused) {
+    // NULL < x is not true in SQL: a cleared refusal stays cleared.
+    await getDb().update(machines).set({ versionRefusedAt: at }).where(and(eq(machines.id, machineId), notRecent));
+    return;
+  }
+  const due = or(isNull(machines.versionRefusedAt), notRecent);
   if (!opts.reportedNoVersion) {
     await getDb().update(machines).set({ versionRefusedAt: at }).where(and(eq(machines.id, machineId), due));
     return;
@@ -441,11 +459,25 @@ export async function getMachineVersionRefusal(machineId: string): Promise<{ ver
   return row ?? null;
 }
 
-export async function updateHeartbeat(machineId: string) {
+/**
+ * One `last_heartbeat` write for a batch of machines (the pongs a replica took
+ * since its last flush), instead of one UPDATE per pong. A row another
+ * transaction holds is skipped, not waited on: the pool connection is never
+ * parked behind a row lock. Returns the ids written; the caller keeps the rest
+ * for its next flush.
+ */
+export async function updateHeartbeats(machineIds: readonly string[]): Promise<string[]> {
+  if (machineIds.length === 0) return [];
   const db = getDb();
-  await db.update(machines).set({
+  // One array parameter, so every batch size is the same statement shape.
+  const ids = sql.param([...machineIds]);
+  const unlocked = db.select({ id: machines.id }).from(machines)
+    .where(sql`${machines.id} = any(${ids}::uuid[])`)
+    .for("update", { skipLocked: true });
+  const rows = await db.update(machines).set({
     lastHeartbeat: new Date(),
-  }).where(eq(machines.id, machineId));
+  }).where(inArray(machines.id, unlocked)).returning({ id: machines.id });
+  return rows.map((row) => row.id);
 }
 
 /**

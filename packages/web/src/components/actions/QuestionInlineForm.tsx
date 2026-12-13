@@ -18,7 +18,7 @@
 // only question (where the submit would be), else under its question. A
 // submit waits 1.5 s with "Submitted · Undo" (questionSubmitUndo.ts). Someone
 // other than the person asked sees the options disabled and no button (the
-// header says whom the card waits for). Answered, the card is rebuilt
+// action row says whom the card waits on). Answered, the card is rebuilt
 // without a form and this is no longer drawn.
 
 import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -49,9 +49,11 @@ interface Props {
   submit: (submission: ActionCardFormSubmission, options?: { leaving?: boolean }) => Promise<ActionCardFormSubmitFailure | null>;
   /** Where the choices are kept (actionCardFormDraftKey, the sheet's), or none. */
   draftKey: string | null;
+  /** The card's title is its one question: the question's own label is for assistive tech only. */
+  questionInTitle?: boolean;
 }
 
-export function QuestionInlineForm({ inline, canSubmit, showSubmit, submit, draftKey }: Props) {
+export function QuestionInlineForm({ inline, canSubmit, showSubmit, submit, draftKey, questionInTitle = false }: Props) {
   const { formId, form, fields } = inline;
   const baseId = useId();
   // One page whatever the steps say: the card never pages.
@@ -88,8 +90,8 @@ export function QuestionInlineForm({ inline, canSubmit, showSubmit, submit, draf
       if (draftKey) removeActionCardFormDraft(draftKey);
       return;
     }
-    // "Verify it's you" closed: as it was. Someone else answered first: the card says who.
-    if (failure.kind === "cancelled" || failure.kind === "already_executed") return;
+    // "Verify it's you" closed: as it was. Someone else answered first, or it was withdrawn or closed: the card says so.
+    if (failure.kind === "cancelled" || failure.kind === "already_executed" || failure.kind === "ended") return;
     if (failure.kind === "invalid") setIssues(failure.issues);
     else setNotice(failure.kind === "card_changed" ? notSentText : failure.message);
   }, [draftKey, notSentText, submit]);
@@ -169,6 +171,7 @@ export function QuestionInlineForm({ inline, canSubmit, showSubmit, submit, draf
             onChange={setValue}
             advance={canSubmit ? advance : null}
             number={fields.length > 1 ? index + 1 : undefined}
+            labelHidden={questionInTitle && fields.length === 1}
             attempted={attempted}
             confirmInActions={loneConfirm}
             confirmLoading={loneConfirm && submitting}

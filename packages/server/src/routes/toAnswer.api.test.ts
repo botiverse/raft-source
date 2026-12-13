@@ -20,7 +20,7 @@ import {
   type ToAnswerListResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, channelHumans, featureFlagRules, featureFlags, jointChannelServers, messages, servers } from "../db/schema";
+import { actionCards, channelHumans, channels, featureFlagRules, featureFlags, jointChannelServers, messages, servers, tasks } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { tokenForHuman } from "../test/integration/credentials";
 import { seedBoundGuest } from "../test/guestFixture";
@@ -254,7 +254,7 @@ test("a Joint Channel's card is listed on each Server through that Server's own 
   assert.deepEqual((await read(x.b.id)).map((item) => item.messageId), [carrier!.id]);
 });
 
-test("a card past its deadline (not swept yet) is not listed", async ({ app }) => {
+test("a question card past its deadline is still listed: its expiry is soft (#triage:#763)", async ({ app }) => {
   const f = await seed(app);
   await flagOn(f.server.id);
   const card = await prepared(app.baseUrl, f, ask(`@${f.alice.name}`));
@@ -265,7 +265,7 @@ test("a card past its deadline (not swept yet) is not listed", async ({ app }) =
   await getDb().update(actionCards).set({ payload: action }).where(eq(actionCards.messageId, card));
   const [carrier] = await getDb().select({ actionMetadata: messages.actionMetadata }).from(messages).where(eq(messages.id, card));
   await getDb().update(messages).set({ actionMetadata: { ...(carrier!.actionMetadata as ActionCardMetadata), action } }).where(eq(messages.id, card));
-  assert.deepEqual(await listed(app.baseUrl, f, "alice"), []);
+  assert.deepEqual(await listed(app.baseUrl, f, "alice"), [card]);
 });
 
 test("a request card asked of the caller is listed with its note and its card's title", async ({ app }) => {
@@ -307,4 +307,41 @@ test("the candidate bound is a superset: a Joint thread's card stays a candidate
   const res = await fetch(`${app.baseUrl}/api/actions/to-answer`, { headers: { Authorization: `Bearer ${await tokenForHuman(x.peer.email)}`, "X-Server-Id": x.b.id } });
   assert.equal(res.status, 200, await res.clone().text());
   for (const item of (await res.json() as ToAnswerListResponse).items) assert.notEqual(item.conversation.id, thread.storage.id);
+});
+
+test("a Joint thread's and task's card on a participant Server names the local parent channel, the thread's parent message, and the canonical id (#triage:#800)", async ({ app, db, seed: seedFixture }) => {
+  const x = await jointHumanReadFixture({ db, seed: seedFixture });
+  await flagOn(x.b.id);
+  const [thread, task] = x.children as [typeof x.children[number], typeof x.children[number]];
+  // As production links them: the parent message names its canonical thread, the task its canonical conversation,
+  // and a thread's local face is created with no parent of its own (channelService.ensureJointThreadProjectionForLocalParent).
+  await db.update(messages).set({ threadId: thread.storage.id }).where(eq(messages.id, thread.storage.parentMessageId!));
+  await db.update(tasks).set({ conversationChannelId: task.storage.id }).where(eq(tasks.id, task.storage.taskId!));
+  await db.update(channels).set({ parentChannelId: null }).where(eq(channels.id, thread.local.id));
+  const agent = await createAgent(x.a.id, `joint-800-asker-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+  const action = { type: "question:ask", to: "anyone", ref: "joint-800", questions: QUESTIONS, expiresInMinutes: 1440, addressee: { kind: "anyone" }, expiresAt: new Date(Date.now() + 86_400_000).toISOString() };
+  const carriers: string[] = [];
+  for (const [index, { storage }] of [thread, task].entries()) {
+    const [carrier] = await db.insert(messages).values({
+      channelId: storage.id, senderType: "agent", senderId: agent.id, content: `joint 800 question ${index}`, seq: 70 + index,
+      actionMetadata: { kind: "action-card", sourceServerId: x.a.id, action, state: "prepared", executedAt: null, executedByUserId: null, executedByUserName: null, result: null },
+    }).returning();
+    // Asked from the participant Server (its agent's card), so the card's authority is B's own local face.
+    await db.insert(actionCards).values({ serverId: x.b.id, messageId: carrier!.id, requesterAgentId: agent.id, actionType: "question:ask", payload: action, state: "prepared", rootChannelId: x.joint.jointChannel.canonicalChannelId });
+    carriers.push(carrier!.id);
+  }
+  const res = await fetch(`${app.baseUrl}/api/actions/to-answer`, { headers: { Authorization: `Bearer ${await tokenForHuman(x.peer.email)}`, "X-Server-Id": x.b.id } });
+  assert.equal(res.status, 200, await res.clone().text());
+  const byMessage = new Map((await res.json() as ToAnswerListResponse).items.map((item) => [item.messageId, item.conversation]));
+  assert.deepEqual(byMessage.get(carriers[0]!), {
+    id: thread.local.id, type: "thread", name: thread.local.name,
+    parent: { id: x.target.id, type: x.target.type, name: x.target.name },
+    parentMessageId: thread.storage.parentMessageId,
+    canonicalId: thread.storage.id,
+  });
+  assert.deepEqual(byMessage.get(carriers[1]!), {
+    id: task.local.id, type: "task", name: task.local.name,
+    parent: { id: x.target.id, type: x.target.type, name: x.target.name },
+    canonicalId: task.storage.id,
+  });
 });

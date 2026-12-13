@@ -99,6 +99,16 @@ export function formatArtifactUpdated(card: ArtifactCard, intl: Pick<IntlShape, 
   return time ? intl.formatMessage({ id: "artifacts.card.updatedBy" }, { name, time }) : name;
 }
 
+/**
+ * The version, where an Artifact's details name it (#proj-mobile:#440, xxchan): only when what is shown is an older
+ * version and a newer one exists, both ("v2 · latest v4"), so the reader knows they will open an old one. The latest
+ * says nothing about its version: null. The opened viewer's head names its version always; that is not this.
+ */
+export function formatArtifactVersionBehind(card: Pick<ArtifactCard, "pinned" | "version" | "latestVersion">, formatMessage: IntlShape["formatMessage"]): string | null {
+  if (!card.pinned || card.latestVersion <= card.version) return null;
+  return formatMessage({ id: "artifacts.card.versionBehind" }, { version: card.version, latest: card.latestVersion });
+}
+
 /** What the card and the chip show of a deleted Artifact (ArtifactDeletedReference), read once by artifactDeletedOf. */
 export interface ArtifactDeletedShown {
   title: string;

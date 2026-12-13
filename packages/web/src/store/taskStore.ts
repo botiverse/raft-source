@@ -46,6 +46,13 @@ export interface Task {
   sourceRecorded?: boolean;
   /** Messages in the task's own conversation. */
   conversationReplyCount?: number;
+  /** Tasks board page (GET /tasks/server with limit / detail / sort /
+   *  filters): the reader's unread in the task's conversation, by Activity's
+   *  rule, present only while the reader actively follows it (0 = read).
+   *  A snapshot of the page read, for clients without a live followed list
+   *  (mobile); the web row's live mark reads threadStore.followedThreads
+   *  (TaskChipList ReplyCount), which the same read cursor clears. */
+  conversationUnreadCount?: number;
   /** Task v2: the task's own conversation exists. False for a pre-v2 task
    *  until something is first written there (spec §4). */
   conversationAnchored?: boolean;
@@ -243,7 +250,8 @@ function createEmptyServerTaskPages(): Record<TaskStatus, ServerTaskPageState> {
 }
 
 function shouldIncludeInServerTasks(task: Task): boolean {
-  return task.channelType === "channel" || task.channelType === "private" || task.channelType === "joint";
+  // The server board lists the reader's own DMs too (#triage:#726); a DM task reaches this client only for a participant.
+  return task.channelType === "channel" || task.channelType === "private" || task.channelType === "joint" || task.channelType === "dm";
 }
 
 function upsertTaskInList(list: Task[], task: Task): Task[] {

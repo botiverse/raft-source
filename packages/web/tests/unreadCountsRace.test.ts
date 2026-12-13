@@ -62,6 +62,28 @@ test("auto-read only runs when the document is visible and focused", () => {
   );
 });
 
+test("#76 auto-read stays off on a desktop server page staged behind the one in front, even while visible and focused", () => {
+  const host = globalThis as { raftDesktop?: unknown };
+  const doc = { visibilityState: "visible" as const, hasFocus: () => true };
+  const withServerViews = (serverViews: Record<string, unknown>) => {
+    host.raftDesktop = { isDesktop: true, serverViews: { serverId: "s2", onNavigate: () => () => {}, ...serverViews } };
+  };
+  try {
+    withServerViews({ isForeground: () => false });
+    assert.equal(canAutoMarkCurrentChannelRead(doc, () => true), false, "behind the front page: not read");
+    assert.equal(canAutoMarkLiveAppendRead(doc, () => true, () => true), false);
+    withServerViews({ isForeground: () => true });
+    assert.equal(canAutoMarkCurrentChannelRead(doc, () => true), true, "in front: read as before");
+    withServerViews({});
+    assert.equal(canAutoMarkCurrentChannelRead(doc, () => true), true, "an older shell without isForeground: as before");
+    withServerViews({ isForeground: () => { throw new Error("bridge gone"); } });
+    assert.equal(canAutoMarkCurrentChannelRead(doc, () => true), true, "a throwing bridge does not stop reading");
+  } finally {
+    delete host.raftDesktop;
+  }
+  assert.equal(canAutoMarkCurrentChannelRead(doc, () => true), true, "no desktop bridge: as before");
+});
+
 test("live append auto-read requires explicit user activity in this tab", () => {
   assert.equal(
     canAutoMarkLiveAppendRead(

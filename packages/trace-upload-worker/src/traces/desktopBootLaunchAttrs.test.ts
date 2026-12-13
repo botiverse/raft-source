@@ -75,3 +75,20 @@ test("launch_id and window_seq are stripped from unrelated web events/spans, whi
   );
   assert.deepEqual(activity.attrs, { launch_id: LAUNCH_ID, client_seq: 5 });
 });
+
+test("desktop.update.applied keeps a valid launch_id alone; an ill-shaped one and any window_seq are dropped", () => {
+  const applied = event("desktop.update.applied", { to_version: "1.2.0", click_to_relaunch_ms: 9000, launch_id: LAUNCH_ID });
+  assert.deepEqual(sanitizeDesktopBootLaunchEventAttrs(applied), applied);
+
+  const withSeq = sanitizeDesktopBootLaunchEventAttrs(event("desktop.update.applied", { to_version: "1.2.0", launch_id: LAUNCH_ID, window_seq: 0 }));
+  assert.deepEqual(withSeq.attrs, { to_version: "1.2.0", launch_id: LAUNCH_ID });
+
+  for (const bad of ["user@example.com", LAUNCH_ID.toUpperCase(), "3f2b8c1e-9a4d-1e6f-8b7a-1c2d3e4f5a6b", 42]) {
+    const out = sanitizeDesktopBootLaunchEventAttrs(event("desktop.update.applied", { to_version: "1.2.0", launch_id: bad }));
+    assert.deepEqual(out.attrs, { to_version: "1.2.0" }, String(bad));
+  }
+
+  // Only the applied record: the other update families still lose it.
+  const install = sanitizeDesktopBootLaunchEventAttrs(event("desktop.update.install", { outcome: "launched", launch_id: LAUNCH_ID }));
+  assert.deepEqual(install.attrs, { outcome: "launched" });
+});

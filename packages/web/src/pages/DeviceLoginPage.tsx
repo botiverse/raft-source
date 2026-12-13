@@ -16,6 +16,7 @@ import { DeviceLoginRequestDetails } from "../components/auth/DeviceLoginRequest
 import { deviceLoginApproveLabel, deviceLoginConfirmTitle, grantChoices, handoverOf, normalizeUserCode } from "../components/auth/deviceLoginApproval";
 import type { GrantChoice } from "../components/auth/deviceLoginApproval";
 import { useDeviceLoginApproval } from "../components/auth/useDeviceLoginApproval";
+import { trackDeviceLoginPageViewed } from "../analytics/deviceLogin";
 import type { DeviceLoginStep } from "../components/auth/useDeviceLoginApproval";
 
 // Approving a device login gives whoever started it a session on this account,
@@ -77,6 +78,11 @@ export default function DeviceLoginPage() {
   // device-stepup). Null for everyone else, and whenever the status can't be
   // read: then the approval's 403 asks instead.
   const [upFrontMethods, setUpFrontMethods] = useState<SignInSecondFactorMethod[] | null>(null);
+
+  // Once per opening of the page (analytics/deviceLogin.ts): how it was opened, never the code or the request id.
+  useEffect(() => {
+    trackDeviceLoginPageViewed(loopbackRequestId ? "loopback" : "code");
+  }, [loopbackRequestId]);
 
   useEffect(() => {
     let cancelled = false;

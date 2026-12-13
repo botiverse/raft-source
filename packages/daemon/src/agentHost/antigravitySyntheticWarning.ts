@@ -1,15 +1,26 @@
+import { createHash } from "node:crypto";
 import type { RawEvent, TurnOutcome, UtcInstant } from "@botiverse/oar";
-import { redactDiagnosticText } from "@botiverse/raft-shared";
+import { redactDiagnosticCredentials } from "@botiverse/raft-shared";
+import { normalizeRuntimeErrorForFingerprint } from "../runtimeErrorDiagnostics";
 
 /**
  * Trace event emitted when Antigravity (`agy acp`) finishes a turn with
  * `stopReason: "end_turn"` carrying a short synthetic `⚠` CLI notice and NO
  * model usage (`#proj-runtime:#125`).
  *
- * Privacy boundary (Warden review):
- * `warning_text` (<= 256 chars, additionally passed through
- * `redactDiagnosticText`) is emitted ONLY when ALL of the following hold for
- * the entire root turn:
+ * Privacy boundary (Warden & Tenny review, `#proj-runtime:#125` `a37fc4c5` /
+ * `1580c38d`):
+ * - Traces carry ONLY `warning_fingerprint` (16-char SHA-256 hex of the
+ *   normalized warning text) and structural metadata (`classification`,
+ *   `text_length`, `cli_version`, `turn_duration_ms`). Neither the raw CLI
+ *   warning text nor any normalized text prefix is ever written to trace
+ *   attributes, because CLI notices can carry account emails, organization
+ *   names, or quota details whose audience is narrower than trace readers.
+ * - The credential-redacted warning text alongside `warning_fingerprint` is
+ *   written ONLY to the local daemon log so operators can correlate groups on
+ *   their own Computer.
+ * - Detection itself fires ONLY when ALL of the following hold for the entire
+ *   root turn:
  *   1. `runtime === "antigravity"` and `session/prompt` ended with `end_turn`
  *      that OAR itself did not already classify as a failure.
  *   2. Zero model usage across the entire turn:
@@ -18,26 +29,38 @@ import { redactDiagnosticText } from "@botiverse/raft-shared";
  *        non-nullish field is a known token key equal to finite `0`; any
  *        positive/negative/NaN/non-numeric/unknown field fails closed and
  *        returns `null`).
- *      - Zero `usage_update` frames occurred anywhere in the turn.
+ *      - Zero `usage_update` frames occurred anywhere in the turn (except an
+ *        initial pre-text `used === 0` context-window frame).
  *      - Zero `tool_call` / `tool_call_update` frames occurred in the turn.
  *   3. Zero model reasoning (`agent_thought_chunk`), zero `toApp` requests,
  *      and only `agent_message_chunk` (plus ACP metadata frames) occurred on
  *      the root session during the turn.
  *   4. The accumulated text is short (<= 1024 chars) AND starts with `"⚠"`
  *      after optional leading whitespace (matching `agy`'s `\n⚠ ...` format).
- *
- * Because zero model tokens and zero tool/reasoning steps occurred anywhere in
- * the turn, real user/assistant conversation text (including a real model reply
- * echoing `"⚠ ..."`) cannot reach this event.
  */
 export const ANTIGRAVITY_SYNTHETIC_WARNING_EVENT = "daemon.agent.antigravity.synthetic_warning_turn";
 export const ANTIGRAVITY_SYNTHETIC_WARNING_MAX_TEXT_CHARS = 1024;
-export const ANTIGRAVITY_SYNTHETIC_WARNING_TRACE_MAX_CHARS = 256;
+export const ANTIGRAVITY_SYNTHETIC_WARNING_FINGERPRINT_HEX_CHARS = 16;
 
 // Relaxed match for agy's individual-quota countdown notice: unlike OAR's
 // pre-#125 exact-string match (`reason === "\n⚠ ${match[0]}\n"`), this allows
 // trailing text (such as banked-reset instructions) after `Resets in ...`.
 const ANTIGRAVITY_QUOTA_COUNTDOWN_RE = /Individual quota reached\. Please upgrade your subscription to increase your limits\. Resets in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?\./u;
+
+// Normalization patterns applied before hashing `warning_fingerprint`:
+// strip emails, URLs, local paths (Windows backslash or forward-slash, tilde,
+// Unix >=2 segments incl. non-ASCII), credentials, dates/times/UUIDs/request
+// IDs, single- and multi-unit durations, and all remaining digits so instances
+// of the same CLI notice group under one stable hash.
+const WARNING_EMAIL_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const WARNING_URL_RE = /https?:\/\/[^\s"'<>]+/gi;
+const WARNING_WINDOWS_PATH_RE = /\b[A-Za-z]:[\\/](?:[^\s"'<>|:,;()[\]\\/]+[\\/])*[^\s"'<>|:,;()[\]\\/]*/g;
+const WARNING_TILDE_PATH_RE = /(?<![\p{L}\p{N}_])~\/[^\s"'<>|:,;()[\]]*/gu;
+const WARNING_UNIX_PATH_RE = /(?<![\p{L}\p{N}_.])\/[^\s"'<>|:,;()[\]/]+(?:\/[^\s"'<>|:,;()[\]/]+)+/gu;
+// Multi-unit compact durations like "1h30m", "2h30m15s", "1d2h" (applied AFTER
+// `normalizeRuntimeErrorForFingerprint` so UUIDs like `...-123d-...` and
+// decimal single-unit durations like `1.5h` are already normalized cleanly).
+const WARNING_MULTI_UNIT_DURATION_RE = /\b(?:\d+d(?:\d+h(?:\d+m)?(?:\d+s)?|\d+m(?:\d+s)?|\d+s)|\d+h(?:\d+m(?:\d+s)?|\d+s)|\d+m\d+s)\b/gi;
 
 const ACP_METADATA_FRAMES = new Set([
   "session_info_update",
@@ -60,9 +83,45 @@ export type AntigravitySyntheticWarningClassification = "quota_with_suffix" | "u
 export interface AntigravitySyntheticWarningMatch {
   readonly classification: AntigravitySyntheticWarningClassification;
   readonly textLength: number;
-  /** Redacted, <= 256-char excerpt of the synthetic CLI notice for tracing. */
-  readonly warningText: string;
+  /** 16-char lowercase SHA-256 hex fingerprint of the normalized warning text (trace-safe). */
+  readonly warningFingerprint: string;
+  /**
+   * Single-line, credential-redacted warning text for LOCAL daemon logs only.
+   * Never emit this (or any substring of it) in trace attributes.
+   */
+  readonly localLogText: string;
   readonly outcome: Extract<TurnOutcome, { kind: "failed" }>;
+}
+
+/**
+ * Normalizes a synthetic Antigravity CLI warning by stripping emails, URLs,
+ * local filesystem paths, credentials, dates/times/durations, IDs, and numbers.
+ * Used solely as input to `fingerprintAntigravitySyntheticWarning` — never
+ * written to traces.
+ */
+export function normalizeAntigravitySyntheticWarning(text: string): string {
+  const scrubbed = redactDiagnosticCredentials(
+    text
+      .trim()
+      .replace(WARNING_URL_RE, "<url>")
+      .replace(WARNING_EMAIL_RE, "<email>")
+      .replace(WARNING_WINDOWS_PATH_RE, "<path>")
+      .replace(WARNING_TILDE_PATH_RE, "<path>")
+      .replace(WARNING_UNIX_PATH_RE, "<path>"),
+    { mask: "<redacted>" },
+  );
+  return normalizeRuntimeErrorForFingerprint(scrubbed)
+    .replace(WARNING_MULTI_UNIT_DURATION_RE, "<duration>")
+    .replace(/<duration>(?:\s+<duration>)+/g, "<duration>")
+    .replace(/\d+/g, "<num>")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Stable 16-char SHA-256 hex fingerprint of a normalized synthetic warning. */
+export function fingerprintAntigravitySyntheticWarning(text: string): string {
+  const normalized = normalizeAntigravitySyntheticWarning(text);
+  return createHash("sha256").update(normalized).digest("hex").slice(0, ANTIGRAVITY_SYNTHETIC_WARNING_FINGERPRINT_HEX_CHARS);
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> | null {
@@ -203,20 +262,23 @@ export function detectAntigravitySyntheticWarning(
   const trimmed = text.trim();
   if (!trimmed.startsWith("⚠")) return null;
 
-  const warningText = redactDiagnosticText(trimmed).slice(0, ANTIGRAVITY_SYNTHETIC_WARNING_TRACE_MAX_CHARS);
+  const warningFingerprint = fingerprintAntigravitySyntheticWarning(trimmed);
+  const localLogText = redactDiagnosticCredentials(trimmed, { mask: "***REDACTED***" }).replace(/\s+/g, " ").trim();
   const resetsAt = parseQuotaResetIso(text, receivedAt || endRecord.receivedAt);
   if (resetsAt !== null) {
     return {
       classification: "quota_with_suffix",
       textLength: text.length,
-      warningText,
+      warningFingerprint,
+      localLogText,
       outcome: { kind: "failed", failure: "quota", reason: text, resetsAt: resetsAt as UtcInstant },
     };
   }
   return {
     classification: "unrecognized_warning",
     textLength: text.length,
-    warningText,
+    warningFingerprint,
+    localLogText,
     outcome: { kind: "failed", failure: "unknown", reason: text },
   };
 }

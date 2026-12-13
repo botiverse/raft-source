@@ -15,6 +15,7 @@ import {
 } from "@botiverse/raft-ui";
 import AgentActivityDot from "../../components/agent/AgentActivityDot";
 import AppBadge from "../../components/agent/AppBadge";
+import { LoungeAvatar } from "../../components/agent/LoungeAvatar";
 import { useAppBotAgent } from "../../store/agentStore";
 import AvatarSlot from "../../components/ui/AvatarSlot";
 import { useStoredChannel } from "../../store/useStoredChannel";
@@ -26,6 +27,7 @@ import { formatEntitySubtitle } from "./searchLabels";
 import { RETURN_KEY_GLYPH } from "./searchConstants";
 import { SearchHighlight } from "./SearchHighlight";
 import type { SearchSenderMember } from "./searchResultTypes";
+import { useChannelDisplayNameOf } from "../../components/agent/channelDisplayName";
 
 /**
  * Destination (entity) row — shared by the overlay's exact-match head row and
@@ -70,6 +72,7 @@ export function EntityResultRow({
     ? { kind: "channel", id: result.channelId } as const
     : null;
   const archived = isArchivedEntity(result);
+  const channelPlace = useChannelDisplayNameOf(result.type === "channel" ? { id: result.channelId, name: result.title } : null);
   const isArchivedChannelResult = result.type === "channel" && archived;
   // The server's status, drawn as it is (docs/contracts/web-search.md), as
   // one mark at most (raft-design badge.md): the group heading already says
@@ -106,7 +109,7 @@ export function EntityResultRow({
       <SearchEntityResult
         type="button"
         onClick={handleClick}
-        aria-label={notJoined ? formatMessage({ id: "search.notJoinedAria" }, { name: result.title }) : undefined}
+        aria-label={notJoined ? formatMessage({ id: "search.notJoinedAria" }, { channel: channelPlace?.label ?? result.title }) : undefined}
         aria-describedby={notJoined ? descriptionId : undefined}
         selected={selected}
         data-returned-from={returnedFrom ? "" : undefined}
@@ -123,6 +126,9 @@ export function EntityResultRow({
             <SearchEntityResultIcon>
               <Monitor size={14} aria-hidden="true" />
             </SearchEntityResultIcon>
+          ) : result.type === "agentLounge" ? (
+            // The agent's face with the Lounge mark, as every Lounge is drawn.
+            <LoungeAvatar agentId={result.agentId} context="compact-row" />
           ) : result.type === "agentDm" ? (
             result.agentId ? (
               <AvatarSlot

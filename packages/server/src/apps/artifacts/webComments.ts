@@ -111,7 +111,7 @@ import {
   takesPartIn,
   versionNumbers,
 } from "./apiCommon";
-import { autoSubscribeMentionedUsers, follow, insertComment, newCommentId, unfollow } from "./comments";
+import { autoSubscribeMentionedActors, follow, insertComment, newCommentId, unfollow } from "./comments";
 import { claimCommentImages, commentImagesPart, releasedImagesGone, releaseImages } from "./commentImages";
 import { changeResolution, noteVersionFor, resolvableThread } from "./resolutions";
 import { announceObjectEvents } from "../../platform/activity";
@@ -646,8 +646,8 @@ export function createWebCommentOperations() {
           data: { comment: edited.id, position: edited.position },
           recipients: body.added.map((actor) => ({ actor, reason: "mentioned" as const })),
         });
-        await autoSubscribeMentionedUsers(tx, locked, body.added, readerActor(reader), edited.position - 1);
-        const noticed = await noticeComment({ executor: tx, outbox, item: locked, comment: edited, mentioned: body.agentsToTell, now, followers: false });
+        const newlyFollowedAgents = await autoSubscribeMentionedActors(tx, locked, body.added, readerActor(reader), edited.position - 1);
+        const noticed = await noticeComment({ executor: tx, outbox, item: locked, comment: edited, mentioned: body.agentsToTell, now, followers: false, newlyFollowedAgents });
         return { edited, eventId: event.id, ...noticed };
       });
       if (outcome === "gone") return notVisible();

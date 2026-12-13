@@ -6,6 +6,7 @@ import {
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY,
   DAEMON_CAPABILITY_RUNTIME_AUTH_ANTIGRAVITY_LOGOUT,
   DAEMON_CAPABILITY_RUNTIME_AUTH_GROK,
+  DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE,
   DAEMON_CAPABILITY_RUNTIME_AUTH_PI,
   DAEMON_CAPABILITY_RUNTIME_AUTH_QWEN_PROVIDER,
@@ -65,13 +66,13 @@ describe("runtime auth runtimes", () => {
 
   it("offers Qoder a sign-in but no sign-out, Qwen Code a provider key only; every other runtime both (Antigravity's sign-out since OAR 0.98)", () => {
     const withAction = (action: Parameters<typeof runtimeAuthSupports>[1]) => RUNTIME_AUTH_RUNTIMES.filter((runtime) => runtimeAuthSupports(runtime, action));
-    assert.deepEqual(withAction("login"), ["claude", "codex", "kimi", "qoder", "antigravity", "pi", "grok", "opencode"]);
-    assert.deepEqual(withAction("logout"), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode"]);
+    assert.deepEqual(withAction("login"), ["claude", "codex", "kimi", "qoder", "antigravity", "pi", "grok", "opencode", "muse"]);
+    assert.deepEqual(withAction("logout"), ["claude", "codex", "kimi", "antigravity", "pi", "grok", "opencode", "muse"]);
     assert.deepEqual(withAction("connect_provider"), ["qwen", "pi", "opencode"]);
   });
 
   it("gives DeepSeek Harness no action at all: its card is status and Install only, on its own Raft runtime", () => {
-    assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter(runtimeAuthStatusOnly), ["dsh"]);
+    assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter(runtimeAuthStatusOnly), ["dsh", "bottega", "devin"]);
     assert.equal(runtimeAuthRuntimeFor("dsh"), "dsh");
     assert.ok(runtimeAuthLoginRegionFits("dsh", undefined));
     assert.equal(runtimeAuthSignsInPerProvider("dsh"), false);
@@ -79,6 +80,36 @@ describe("runtime auth runtimes", () => {
     const parsed = runtimeAuthStatusReportSchema.parse({ collectedAt: "2026-11-19T10:00:00.000Z", runtimes: { dsh: { kind: "unknown" } }, installable: ["dsh"] });
     assert.deepEqual(parsed.runtimes.dsh, { kind: "unknown" });
     assert.deepEqual(parsed.installable, ["dsh"]);
+  });
+
+  it("gives Devin CLI no web login action: status-only (native authStatus) and Install, on its own Raft runtime", () => {
+    assert.equal(runtimeAuthRuntimeFor("devin"), "devin");
+    assert.ok(runtimeAuthStatusOnly("devin"));
+    for (const action of ["login", "logout", "connect_provider"] as const) assert.equal(runtimeAuthSupports("devin", action), false, action);
+    assert.ok(runtimeAuthLoginRegionFits("devin", undefined));
+    assert.equal(runtimeAuthSignsInPerProvider("devin"), false);
+    const parsed = runtimeAuthStatusReportSchema.parse({
+      collectedAt: "2026-12-10T08:00:00.000Z",
+      runtimes: { devin: { kind: "logged_in", account: { methodLabel: "Devin", planLabel: "Pro" } } },
+      installable: ["devin"],
+    });
+    assert.deepEqual(parsed.runtimes.devin, { kind: "logged_in", account: { methodLabel: "Devin", planLabel: "Pro" } });
+    assert.deepEqual(parsed.installable, ["devin"]);
+  });
+
+  it("gives Bottega no action either: status and Install only, on its own Raft runtime", () => {
+    assert.equal(runtimeAuthRuntimeFor("bottega"), "bottega");
+    assert.ok(runtimeAuthStatusOnly("bottega"));
+    for (const action of ["login", "logout", "connect_provider"] as const) assert.equal(runtimeAuthSupports("bottega", action), false, action);
+    assert.ok(runtimeAuthLoginRegionFits("bottega", undefined));
+    assert.equal(runtimeAuthSignsInPerProvider("bottega"), false);
+    const parsed = runtimeAuthStatusReportSchema.parse({
+      collectedAt: "2026-11-30T10:00:00.000Z",
+      runtimes: { bottega: { kind: "unavailable", reason: "not_installed" } },
+      installable: ["bottega"],
+    });
+    assert.deepEqual(parsed.runtimes.bottega, { kind: "unavailable", reason: "not_installed" });
+    assert.deepEqual(parsed.installable, ["bottega"]);
   });
 
   it("signs Pi and OpenCode in per provider, and only them: a provider id is required there and refused elsewhere", () => {
@@ -118,8 +149,10 @@ describe("runtime auth runtimes", () => {
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, qwen, agy, pi, grok]).includes("opencode"), false, "a Computer from before OpenCode's sign-in (OAR 0.99) drops its requests");
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), ["claude", "codex", "kimi", "qoder", "opencode"]);
     assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), ["claude", "codex"], "OpenCode needs V2 too");
-    // DeepSeek Harness has nothing for the server to send (no sign-in), so no capability names it.
-    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, qwen, agy, pi, grok, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), RUNTIME_AUTH_RUNTIMES.filter((runtime) => !runtimeAuthStatusOnly(runtime)));
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex", "kimi", "qoder", "muse"]);
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex"], "Muse needs V2 too");
+    // DeepSeek Harness and Bottega have nothing for the server to send (no sign-in), so no capability names them.
+    assert.deepEqual(runtimeAuthRuntimesOfComputer([auth, v2, qwen, agy, pi, grok, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), RUNTIME_AUTH_RUNTIMES.filter((runtime) => !runtimeAuthStatusOnly(runtime)));
     assert.equal(runtimeAuthRuntimesOfComputer([auth, v2, qwen]), runtimeAuthRuntimesOfComputer([qwen, v2, auth]), "the same capabilities give the same array");
     assert.equal(runtimeAuthRuntimesOfComputer([auth, v2, pi, qwen]), runtimeAuthRuntimesOfComputer([qwen, pi, v2, auth]));
   });
@@ -139,6 +172,7 @@ describe("runtime auth runtimes", () => {
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_PI]), ["claude", "codex", "kimi", "pi"], "Pi's sign-out comes with its sign-in");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_GROK]), ["claude", "codex", "kimi", "grok"], "Grok's sign-out comes with its sign-in");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_OPENCODE]), ["claude", "codex", "kimi", "opencode"], "OpenCode's sign-out comes with its sign-in");
+    assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, DAEMON_CAPABILITY_RUNTIME_AUTH_MUSE]), ["claude", "codex", "kimi", "muse"], "Muse's sign-out comes with its sign-in");
     assert.deepEqual(runtimeAuthLogoutRuntimesOfComputer([auth, v2, qwen, agy, agyLogout]).includes("grok"), false, "an OAR 0.98 Computer is never sent a Grok sign-out");
     assert.deepEqual(RUNTIME_AUTH_RUNTIMES.filter(runtimeAuthLogoutNeedsCapability), ["antigravity"]);
   });
@@ -433,6 +467,12 @@ describe("DeepSeek Harness agents and the Computer's shared DeepSeek key", () =>
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "dsh", model: "default", envVars: { DSH_HOME: "/srv/dsh" } }), null);
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "dsh", model: "default", envVars: { HOME: "/srv/home" } }), null);
     assert.equal(sharedCredentialsAuthRuntime({ runtime: "dsh", model: "default", envVars: { DEEPSEEK_API_KEY: "sk-1" } }), null);
+  });
+});
+
+describe("Bottega agents and the Computer", () => {
+  it("never run on a machine-shared credential: each gets its own home and provider key from Raft", () => {
+    assert.equal(sharedCredentialsAuthRuntime({ runtime: "bottega", model: "default" }), null);
   });
 });
 

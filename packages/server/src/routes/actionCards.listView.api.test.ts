@@ -81,7 +81,7 @@ test("list: the agent's open cards, newest first, with where, state, whom they w
     createdAt: first.body.cards[2]!.createdAt,
     withdrawable: true,
   });
-  assert.equal(first.body.cards[1]!.withdrawable, false, "a channel:create card can't be withdrawn");
+  assert.equal(first.body.cards[1]!.withdrawable, true, "an open channel:create card can be withdrawn (a plain card)");
   assert.equal(first.body.cards[1]!.waitsOn, "a person");
 
   // Withdrawn and answered cards have ended: not listed.
@@ -101,7 +101,7 @@ test("list: the agent's open cards, newest first, with where, state, whom they w
   assert.match(String(unknown.body.suggestedNextAction), /^raft action list$/);
 });
 
-test("list: a card past its 30 days, or a question card past its own deadline, is not listed; view says expired", async ({ app }) => {
+test("list: a card past its 30 days is not listed; a question card past its own deadline still is (soft expiry, #triage:#763); view says expired", async ({ app }) => {
   const f = await seed(app);
   await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, f.server.id));
   const old = await prepareCreate(f, { name: `old-${randomUUID().slice(0, 6)}`, initialHumans: [] });
@@ -112,12 +112,13 @@ test("list: a card past its 30 days, or a question card past its own deadline, i
   await getDb().update(messages).set({ actionMetadata: { ...(await storedMetadata(question)), action } }).where(eq(messages.id, question));
   const fresh = await prepareCreate(f, { name: `fresh-${randomUUID().slice(0, 6)}`, initialHumans: [] });
 
-  assert.deepEqual(listedIds((await list(app.baseUrl, f.agentKey)).body), [fresh.messageId]);
+  assert.deepEqual(listedIds((await list(app.baseUrl, f.agentKey)).body), [fresh.messageId, question]);
   const viewed = await view(app.baseUrl, f.agentKey, old.messageId.slice(0, 8));
   assert.equal(viewed.status, 200, viewed.text);
   assert.equal(viewed.body.state, "expired");
   assert.equal(viewed.body.open, false);
-  assert.equal((await view(app.baseUrl, f.agentKey, question)).body.state, "expired");
+  const questionView = (await view(app.baseUrl, f.agentKey, question)).body;
+  assert.deepEqual([questionView.state, questionView.open], ["expired", true], "still open: it can still be answered");
 });
 
 test("list pages by 20 with nextBefore, newest first", async ({ app }) => {

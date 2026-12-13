@@ -209,7 +209,7 @@ test("upgrade cards are refused on a server that already pays", async ({ app }) 
     assert.deepEqual(await cardIssues(noReason), [{ path: "reason", message: reason(PLAN_UPGRADE_REASON_MESSAGE) }]);
   }
   // The hint's placeholder, posted as is, is refused.
-  const placeholder = await prepare(app.baseUrl, apiKey, `#${room.name}`, { ...UPGRADE, reason: "<one sentence: why they need the older messages>" });
+  const placeholder = await prepare(app.baseUrl, apiKey, `#${room.name}`, { ...UPGRADE, reason: "<one sentence: what they were trying to do, and what they can do without upgrading>" });
   assert.deepEqual(await cardIssues(placeholder), [{ path: "reason", message: reason(PLAN_UPGRADE_REASON_PLACEHOLDER_MESSAGE) }]);
   assert.equal(await upgradeCardCount(server.id), 0);
 });
@@ -608,24 +608,24 @@ test("agentUpgradeCardHint offers the card only while the server is on Free and 
   await seedRetiredFlagRowOff();
   assert.equal(
     await agentUpgradeCardHint(input),
-    `If someone here needs these older messages, you can offer an upgrade card: pipe {"type":"plan:upgrade","gate":"history_30d","reason":"<one sentence: why they need the older messages>"} into raft action prepare --target "#general" (a heredoc, as with raft message send).`,
+    `If someone here needs these older messages, you can offer an upgrade card: pipe {"type":"plan:upgrade","gate":"history_30d","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"} into raft action prepare --target "#general" (a heredoc, as with raft message send).`,
   );
   // An upload a Free limit refused: the next action outright, with the command to run once the reason is written.
   assert.equal(
     await agentUpgradeCardHint({ ...input, gate: "upload_file_size", target: "dm:@alice" }),
     [
-      `The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):`,
+      `The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):`,
       `raft action prepare --target "dm:@alice" <<'RAFTACTION'`,
-      `{"type":"plan:upgrade","gate":"upload_file_size","reason":"<one sentence: what the file is for>"}`,
+      `{"type":"plan:upgrade","gate":"upload_file_size","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}`,
       `RAFTACTION`,
     ].join("\n"),
   );
   assert.equal(
     await agentUpgradeCardHint({ ...input, gate: "upload_monthly_quota" }),
     [
-      `The file was not uploaded: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):`,
+      `The file was not uploaded: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):`,
       `raft action prepare --target "#general" <<'RAFTACTION'`,
-      `{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the file is for>"}`,
+      `{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}`,
       `RAFTACTION`,
     ].join("\n"),
   );

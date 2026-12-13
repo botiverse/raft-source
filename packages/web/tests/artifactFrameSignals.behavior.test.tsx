@@ -17,6 +17,8 @@ import { onExternalLeave } from "../src/utils/externalLeave";
 import type { ExternalLeave } from "../src/utils/externalLeave";
 import { openDismissable, useDismissable } from "../src/apps/artifacts/useArtifactDismiss";
 import { pushShortcutLayer } from "../src/features/shortcuts/dispatcher";
+import { useWebLinkChoiceStore } from "../src/features/webPreview/pageLinkOpener";
+import { WEB_LINK_OPEN_PREFERENCE_STORAGE_KEY } from "../src/store/webLinkOpenPreference";
 import { TestIntlProvider } from "./helpers/intl";
 
 const commentsSlot = vi.hoisted(() => ({ current: null as null | Record<string, unknown> }));
@@ -36,13 +38,13 @@ vi.mock("@botiverse/porthole/react", async (importOriginal) => {
   };
 });
 
-vi.mock("../src/apps/artifacts/ArtifactCommentsContext", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/apps/artifacts/ArtifactCommentsContext")>()),
+vi.mock("../src/apps/artifacts/artifactCommentsContextRef", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/apps/artifacts/artifactCommentsContextRef")>()),
   useArtifactComments: () => commentsSlot.current,
 }));
 
-vi.mock("../src/apps/artifacts/ArtifactReviewContext", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../src/apps/artifacts/ArtifactReviewContext")>()),
+vi.mock("../src/apps/artifacts/artifactReviewContextRef", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/apps/artifacts/artifactReviewContextRef")>()),
   useArtifactReview: () => reviewSlot.current,
 }));
 
@@ -522,5 +524,67 @@ describe("ArtifactFrame native touch selection on phone HTML (#proj-workspace:#4
     assert.equal(framePropsSlot.current?.touchSelection, undefined);
     const wrapper = document.querySelector("[data-artifact-frame]");
     assert.equal(wrapper?.className.includes("[-webkit-touch-callout:none]"), false);
+  });
+});
+
+describe("ArtifactFrame openLink joins the one link decision for a frame's link (#proj-workspace:#506)", () => {
+  const SITE = "https://example.com/guide";
+  const openInSystemBrowser = vi.fn();
+
+  function openLink(url: unknown): unknown {
+    const handlers = framePropsSlot.current?.handlers as { openLink?: (request: { url: unknown }) => unknown } | undefined;
+    return handlers?.openLink?.({ url });
+  }
+
+  afterEach(() => {
+    delete (window as { raftDesktop?: unknown }).raftDesktop;
+    window.localStorage.removeItem(WEB_LINK_OPEN_PREFERENCE_STORAGE_KEY);
+    useWebLinkChoiceStore.setState({ asking: null });
+    openInSystemBrowser.mockClear();
+    vi.restoreAllMocks();
+  });
+
+  it("a browser: a new tab with noopener and noreferrer, as before; anything but http(s) is dropped", async () => {
+    await mountArtifactFrame(false);
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    for (const bad of ["javascript:alert(1)", "data:text/html,x", "/relative", "file:///etc/passwd", 7]) assert.equal(openLink(bad), false);
+    assert.equal(open.mock.calls.length, 0);
+    assert.equal(openLink(SITE), true);
+    assert.deepEqual(open.mock.calls, [[SITE, "_blank", "noopener,noreferrer"]]);
+  });
+
+  it("Raft Desktop: by How web links open (jsdom has no userActivation: the confirm's click is the activation); Raft's own page as before, window.open for main's in-app route", async () => {
+    (window as { raftDesktop?: unknown }).raftDesktop = { webPreview: {}, openInSystemBrowser };
+    await mountArtifactFrame(false);
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    assert.equal(openLink("javascript:alert(1)"), false, "the Artifact's own check still runs first");
+
+    assert.equal(openLink(SITE), true);
+    assert.equal(useWebLinkChoiceStore.getState().asking?.href, SITE, "not chosen yet: the first-time question");
+    assert.equal(open.mock.calls.length, 0);
+    useWebLinkChoiceStore.setState({ asking: null });
+
+    window.localStorage.setItem(WEB_LINK_OPEN_PREFERENCE_STORAGE_KEY, "browser");
+    assert.equal(openLink(SITE), true);
+    assert.deepEqual(open.mock.calls, [[SITE, "_blank", "noopener,noreferrer"]]);
+
+    // A link to another Artifact stays signed in: Raft Desktop's main opens it in the app (own-page route), after the confirm.
+    const raftPage = "https://app.raft.build/s/acme";
+    assert.equal(openLink(raftPage), true);
+    assert.deepEqual(open.mock.calls[1], [raftPage, "_blank", "noopener,noreferrer"]);
+    assert.equal(openInSystemBrowser.mock.calls.length, 0, "not the system browser, where the person may not be signed in");
+  });
+  it("Raft Desktop: without a real activation in the frame's window (a page's script), the system browser, nothing asked", async () => {
+    (window as { raftDesktop?: unknown }).raftDesktop = { webPreview: {}, openInSystemBrowser };
+    Object.defineProperty(window.navigator, "userActivation", { configurable: true, value: { isActive: false } });
+    try {
+      await mountArtifactFrame(false);
+      const open = vi.spyOn(window, "open").mockImplementation(() => null);
+      assert.equal(openLink(SITE), true);
+      assert.deepEqual(open.mock.calls, [[SITE, "_blank", "noopener,noreferrer"]]);
+      assert.equal(useWebLinkChoiceStore.getState().asking, null);
+    } finally {
+      delete (window.navigator as { userActivation?: unknown }).userActivation;
+    }
   });
 });

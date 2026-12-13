@@ -2,12 +2,10 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { closeDatabase, getDb, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { users } from "../db/schema";
 import { CREATE_INSERT_XID_INDEX_SQL } from "../../scripts/messages-insert-xid-index";
 import { addHuman, createChannel } from "./channelService";
@@ -73,7 +71,7 @@ test(
       const testUrl = databaseUrlFor(DATABASE_URL, databaseName);
       const setupPool = new pg.Pool({ connectionString: testUrl, application_name: "sync-horizon-real-pg-setup", max: 1 });
       try {
-        await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+        await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
         // As every deploy does after the migrations (db:create-messages-insert-xid-index).
         await setupPool.query(CREATE_INSERT_XID_INDEX_SQL);
       } finally {

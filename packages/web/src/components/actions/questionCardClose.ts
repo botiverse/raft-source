@@ -23,13 +23,27 @@ import { postActionCardKeepalive } from "./actionCardKeepaliveExecute";
 import { useUndoableSubmit } from "./questionSubmitUndo";
 
 /**
- * Ends the card `closed`; its agent is told. `leaving`: the page is going
- * away, so a request that outlives it. A card that already ended is refused
- * by how it ended; answered, with the card (409 ALREADY_EXECUTED, as a form's).
+ * What the close answers (action-card.v1 schemaVersion 11): the card after
+ * the press. `alreadyEnded`: it had already ended (answered, handled,
+ * withdrawn, closed, expired; by anyone), so nothing was written and nobody
+ * told; the card is drawn as it is, with no "Closed" of this press's own.
  */
-export async function closeQuestionCard(messageId: string, leaving = false): Promise<ActionCardMutationResponse> {
-  if (leaving) return postActionCardKeepalive(messageId, "close", {}, () => closeQuestionCard(messageId));
-  const { data } = await api.post<ActionCardMutationResponse>(`/actions/${messageId}/close`);
+export interface ActionCardCloseResponse extends ActionCardMutationResponse {
+  alreadyEnded?: true;
+}
+
+/**
+ * The card's close (`POST /actions/:id/close`, no body): a question card's ×
+ * and the spec's `close` Button (useActionCardSpecClose), an invite card's
+ * Decline. The server decides by the card's type what ending it means and who
+ * may. `leaving`: the page is going away, so a request that outlives it.
+ * Idempotent since schemaVersion 11: a card that already ended answers 200
+ * with `alreadyEnded`; a server before it refuses an answered card with 409
+ * ALREADY_EXECUTED and the card (as a form's), any other end with its sentence.
+ */
+export async function closeActionCard(messageId: string, leaving = false): Promise<ActionCardCloseResponse> {
+  if (leaving) return postActionCardKeepalive(messageId, "close", {}, () => closeActionCard(messageId));
+  const { data } = await api.post<ActionCardCloseResponse>(`/actions/${messageId}/close`);
   return data;
 }
 
@@ -58,11 +72,11 @@ export function useQuestionCardClose({ messageId, metadata, canAnswer, latestSta
     if (latestState.current !== "prepared") return;
     setError(null);
     try {
-      applyMutation(await closeQuestionCard(messageId, leaving));
+      applyMutation(await closeActionCard(messageId, leaving));
     } catch (err) {
       const failure = readActionCardFormSubmitFailure(err, formatMessage({ id: "actionCard.executeFailed" }));
       // Answered first: the card says who. Any other refusal in the server's words (withdrawn, expired, closed from another tab).
-      if (failure.kind === "already_executed") applyMutation({ messageId, metadata: failure.metadata });
+      if (failure.kind === "already_executed" || failure.kind === "ended") applyMutation({ messageId, metadata: failure.metadata });
       else if (failure.kind === "failed") setError(failure.message);
     }
   }, [applyMutation, formatMessage, latestState, messageId, setError]);

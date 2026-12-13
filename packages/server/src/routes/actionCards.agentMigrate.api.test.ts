@@ -12,16 +12,16 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { actionCards, agentMigrations, agents, machines, messages, serverAgentMembers, serverMembers, users } from "../db/schema";
+import { actionCards, agentMigrations, agents, channels, machines, messages, serverAgentMembers, serverMembers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import * as channelService from "../services/channelService";
-import { ActionCardError, prepareActionCard } from "../services/actionCardsService";
+import { ActionCardError, prepareActionCard, withdrawQuestionCard } from "../services/actionCardsService";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -75,7 +75,7 @@ async function codeOf(response: Response): Promise<string | undefined> {
   return body.code ?? body.errorCode;
 }
 
-async function startMigration(f: Awaited<ReturnType<typeof seed>>, targetMachineId: string) {
+async function startMigration(f: Awaited<ReturnType<typeof seed>>, targetMachineId: string, initiatedByUserId?: string) {
   const deadline = new Date(Date.now() + 10 * 60_000);
   await getDb().insert(agentMigrations).values({
     contractVersion: 2,
@@ -87,6 +87,7 @@ async function startMigration(f: Awaited<ReturnType<typeof seed>>, targetMachine
     targetMachineNameSnapshot: "mac-mini",
     state: "prep",
     grantKey: `migrate-card:${randomUUID()}`,
+    ...(initiatedByUserId ? { initiatedByUserId } : {}),
     prepDeadlineAt: deadline,
     transferDeadlineAt: deadline,
     arrivalDeadlineAt: deadline,
@@ -432,4 +433,39 @@ test("the agent's own card: its result reply still tells it \"you\"", async ({ a
   const reply = replies.find((row) => row.content.startsWith(`@${f.agent.name} `));
   assert.ok(reply, JSON.stringify(replies));
   assert.match(reply.content, /Result: started moving you to another computer; you restart there once the move completes\./u);
+});
+
+/** The card's replies to its agent, in its thread. */
+async function repliesToAgent(f: Awaited<ReturnType<typeof seed>>, messageId: string): Promise<string[]> {
+  const [thread] = await getDb().select().from(channels).where(and(eq(channels.type, "thread"), eq(channels.parentMessageId, messageId)));
+  if (!thread) return [];
+  const rows = await getDb().select().from(messages).where(and(eq(messages.channelId, thread.id), eq(messages.systemSubtype, "action_card.result_reply")));
+  return rows.map((row) => row.content).filter((content) => content.startsWith(`@${f.agent.name} `));
+}
+
+test("mark-executed after the card was withdrawn: refused; the agent is told of a move the caller started, never of someone else's (Tenny, #triage:#790)", async ({ app }) => {
+  const f = await seed(app);
+  // Someone else's move: exists, newer than the card, but not the caller's.
+  const notMine = await prepareActionCard({ serverId: f.server.id, requesterAgentId: f.agent.id, targetChannelId: f.channel.id, action: { type: "agent:migrate" } });
+  await startMigration(f, f.target.id, f.other.id);
+  await withdrawQuestionCard({ serverId: f.server.id, requesterAgentId: f.agent.id, messageRef: notMine.messageId, io: null });
+  const refused = await markAs(app, f, notMine.messageId, f.target.id);
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(await codeOf(refused), "CARD_WITHDRAWN");
+  assert.deepEqual(await repliesToAgent(f, notMine.messageId), []);
+  // One active move per Agent: that one ends before the next starts.
+  await getDb().update(agentMigrations).set({ state: "aborted", abortedAt: new Date() }).where(eq(agentMigrations.agentId, f.agent.id));
+
+  // The caller's own move: told, and the card stays withdrawn.
+  const mine = await prepareActionCard({ serverId: f.server.id, requesterAgentId: f.agent.id, targetChannelId: f.channel.id, action: { type: "agent:migrate" } });
+  await startMigration(f, f.target.id, f.creator.id);
+  await withdrawQuestionCard({ serverId: f.server.id, requesterAgentId: f.agent.id, messageRef: mine.messageId, io: null });
+  const refusedToo = await markAs(app, f, mine.messageId, f.target.id);
+  assert.equal(await codeOf(refusedToo), "CARD_WITHDRAWN");
+  const told = await repliesToAgent(f, mine.messageId);
+  assert.equal(told.length, 1);
+  assert.match(told[0]!, new RegExp(`^@${f.agent.name} @${f.creator.name} finished the dialog .* after you withdrew it, so it ran anyway`));
+  assert.match(told[0]!, /Result: started moving you to another computer/);
+  const [row] = await getDb().select({ state: actionCards.state }).from(actionCards).where(eq(actionCards.messageId, mine.messageId));
+  assert.equal(row!.state, "withdrawn");
 });

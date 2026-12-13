@@ -3,7 +3,7 @@
 
 import { useLayoutEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { NAME_MAX_PX, STRIP_BUTTON_PX, STRIP_GAP_PX, stripFreePx, stripNamePx } from "./workspaceStripLayout";
+import { NAME_MAX_PX, STRIP_BUTTON_PX, STRIP_GAP_PX, autospaceGapPx, stripFreePx, stripNamePx } from "./workspaceStripLayout";
 import { searchBaseWidth } from "./useElasticSearch";
 
 /**
@@ -122,8 +122,14 @@ export function useStripLayout(nameRef: RefObject<HTMLElement | null>, names: re
       const text = label?.querySelector<HTMLElement>("[data-slot='workspace-button-name']") ?? label;
       let widest = label ? label.scrollWidth : 0;
       if (ctx && text) {
-        ctx.font = getComputedStyle(text).font;
-        widest = Math.max(widest, widestLabelPx(namesRef.current, (t) => ctx.measureText(t).width));
+        const style = getComputedStyle(text);
+        ctx.font = style.font;
+        // Canvas leaves out the gaps text-autospace draws between Chinese and
+        // Latin; add them when the name is rendered with them.
+        const autospace = style.getPropertyValue("text-autospace");
+        const fontPx = Number.parseFloat(style.fontSize) || 0;
+        const gapPx = (t: string) => (autospace && autospace !== "no-autospace" ? autospaceGapPx(t, fontPx) : 0);
+        widest = Math.max(widest, widestLabelPx(namesRef.current, (t) => ctx.measureText(t).width + gapPx(t)));
       }
       // The button's chrome around the text: everything in the raft-ui
       // WorkspaceButton but the name (padding, border, avatar, gaps, chevron).

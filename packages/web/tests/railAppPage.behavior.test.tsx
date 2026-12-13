@@ -5,11 +5,12 @@
 // opens it beside a conversation (step 2), the web in a new tab, neither selected. The rail draws an App's initials
 // only until its icon loads, and never a plate behind a loaded one. Needs a DOM: run with RAFT_WEB_TEST_DOM=1.
 import "./helpers/installResizeObserver";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { TooltipProvider } from "@botiverse/raft-ui";
 import { railBrowserOwner } from "@botiverse/raft-shared";
+import type { RailPlaceApp } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewTabIntent, DesktopWebPreviewTabList, DesktopWebPreviewTabState, DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 import { TestIntlProvider } from "./helpers/intl";
 
@@ -21,6 +22,7 @@ vi.mock("../src/utils/selectMarkdown", () => ({ copyTextToClipboard: async (text
 
 import { LeftRail } from "../src/components/layout/LeftRail";
 import { RailAppRoute } from "../src/components/layout/RailAppPage";
+import { RailAppIcon } from "../src/components/layout/RailAppPlace";
 import { RailPlaceUnavailable } from "../src/components/layout/RailPlaceUnavailable";
 import { shellRouteLayout } from "../src/components/layout/shellRouteLayout";
 import { railModeForPath } from "../src/navigation/surfaces";
@@ -28,7 +30,7 @@ import { useAuthStore } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useUIStore } from "../src/store/uiStore";
 import { applyRailPlacesResponse, resetRailPlacesForTests, useRailPlacesStore } from "../src/store/railPlacesStore";
-import { RAIL_PLACES_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, WORKSPACE_TABS_FLAG_KEY } from "../src/store/serverFeatureFlags";
 import { mirrorBrowserTabsList, useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
 import { handleRailBrowserRequest } from "../src/features/webPreview/railAppTabs";
 
@@ -45,7 +47,7 @@ const app = (value: typeof STAMP) => ({ kind: "app", key: `app:${value.clientId}
 const answer = (stamp = STAMP) => ({ channelOrder: [], places: [builtIn("tasks"), app(stamp)], placesVersion: 1, placeableApps: [stamp, NOTES] });
 
 /** A shell that keeps the tab list, with (or, an older one, without) rail-owned browsers. */
-function installShell({ railTabs = true, pinned = false }: { railTabs?: boolean; pinned?: boolean } = {}) {
+function installShell({ railTabs = true, pinned = false, explicitOpen = false }: { railTabs?: boolean; pinned?: boolean; explicitOpen?: boolean } = {}) {
   const intents: DesktopWebPreviewTabIntent[] = [];
   const presented: Array<[string | null, boolean]> = [];
   const reloaded: string[] = [];
@@ -86,6 +88,7 @@ function installShell({ railTabs = true, pinned = false }: { railTabs?: boolean;
       },
       pins: true as const,
       ...(railTabs ? { railTabs: true as const } : null),
+      ...(explicitOpen ? { explicitOpen: true as const } : null),
     },
   } satisfies DesktopWebPreviewTabsBridge;
   function withUrl(owner: string, url: string, loading = false): DesktopWebPreviewTabList {
@@ -107,9 +110,9 @@ function installShell({ railTabs = true, pinned = false }: { railTabs?: boolean;
 beforeEach(() => {
   resetRailPlacesForTests();
   clipboard.copied.length = 0;
-  // The person's places are behind rail_places_v0 (on in staging): these tests run with it on.
+  // The person's places are behind workspace_tabs_v0 (rail_places_v0 folded into it): these tests run with it on.
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
   api.get.mockImplementation(async (url: string) => (url === `/servers/${SERVER}/sidebar-order` ? { data: answer() } : { data: {} }));
   useServerStore.setState({ current: { id: SERVER, name: "Raft HQ", slug: "hq", avatarUrl: null, role: "owner" }, servers: [] } as never);
   useAuthStore.setState({ user: { id: "u1", railTabOrder: null } } as never);
@@ -177,6 +180,21 @@ test("an App's place opens its page in the main area, in a browser the rail owns
   expect(useBrowserTabsStore.getState().browsers[OWNER]).toBeDefined();
   expect(shell.intents.some((intent) => intent.type === "close")).toBe(false);
   expect(stampItem().getAttribute("data-selected")).not.toBe("true");
+});
+
+test("an App chosen in More opens its page in the main area and More closes, so no menu covers the page", async () => {
+  const shell = installShell();
+  renderShell();
+  fireEvent.click(screen.getByTestId("left-rail-more"));
+  const menu = await screen.findByTestId("left-rail-more-menu");
+  const notes = within(menu).getByTestId("left-rail-more-app");
+  expect(notes.getAttribute("data-app-client-id")).toBe(NOTES_ID);
+  fireEvent.click(notes, { button: 0 });
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${NOTES_ID}`));
+  await waitFor(() => expect(shell.intents).toContainEqual(expect.objectContaining({ type: "open", owner: NOTES_OWNER })));
+  await waitFor(() => expect(screen.queryByTestId("left-rail-more-menu")).toBeNull());
+  await screen.findByTestId("web-preview-native");
+  expect(screen.getByTestId("left-rail-more").getAttribute("aria-expanded")).toBe("false");
 });
 
 test("#441 while the shell holds the App's page for its first document, its place says it opens (after 200ms, so a fast App never flashes); then the page shows", async () => {
@@ -447,6 +465,36 @@ test("a link to a page of another App with no page yet: that App's page opens on
   await waitFor(() => expect(shell.intents.at(-1)).toEqual({ type: "open", owner: NOTES_OWNER, url: NOTES.homepageUrl, app: { origin: "https://notes.example" } }));
 });
 
+test("#513 a link to a page of another App this page knows no page of: an explicit open (the shell may keep that App's page elsewhere); its rail icon later keeps where it is", async () => {
+  const shell = installShell({ explicitOpen: true });
+  renderShell(`/s/hq/app/${STAMP_ID}`);
+  await screen.findByTestId("web-preview-native");
+  // The App opened as itself: no explicit open.
+  expect(shell.intents.filter((intent) => intent.type === "open")).toEqual([{ type: "open", owner: OWNER, url: STAMP.homepageUrl, app: { origin: "https://stamp.example" } }]);
+  const { useInstalledAppsStore } = await import("../src/features/webPreview/installedApps");
+  useInstalledAppsStore.setState({ serverId: SERVER, origins: ["https://notes.example", "https://stamp.example"], icons: {} });
+  act(() => handleRailBrowserRequest(OWNER, { type: "open-tab", url: "https://notes.example/page2", background: false, openerTabId: "r1", outsideApp: true }));
+  await waitFor(() => expect(shell.intents).toContainEqual({ type: "open", owner: NOTES_OWNER, url: "https://notes.example/page2", app: { origin: "https://notes.example" }, explicit: true }));
+  act(() => goTo!("/s/hq/tasks"));
+  act(() => goTo!(`/s/hq/app/${NOTES_ID}`));
+  await waitFor(() => expect(shell.intents.at(-1)).toEqual({ type: "open", owner: NOTES_OWNER, url: NOTES.homepageUrl, app: { origin: "https://notes.example" } }));
+});
+
+test("#513 a deep link kept for an App's page that never opened is forgotten; a link to the page it shows sends nothing (no reload)", async () => {
+  const { forgetRailAppStart, openRailAppAt, railAppStart } = await import("../src/features/webPreview/railAppTabs");
+  openRailAppAt(NOTES_OWNER, "https://notes.example/page2");
+  forgetRailAppStart(NOTES_OWNER);
+  expect(railAppStart(NOTES_OWNER, NOTES.homepageUrl, "https://notes.example")).toEqual({ url: NOTES.homepageUrl, explicit: false });
+  const shell = installShell();
+  renderShell(`/s/hq/app/${STAMP_ID}`);
+  await screen.findByTestId("web-preview-native");
+  await waitFor(() => expect(useBrowserTabsStore.getState().browsers[OWNER]?.tabs[0]?.url).toBe(STAMP.homepageUrl));
+  act(() => openRailAppAt(OWNER, STAMP.homepageUrl));
+  expect(shell.intents.some((intent) => intent.type === "navigate")).toBe(false);
+  act(() => openRailAppAt(OWNER, "https://stamp.example/pr/7"));
+  expect(shell.intents.filter((intent) => intent.type === "navigate")).toEqual([{ type: "navigate", owner: OWNER, tabId: "r1", url: "https://stamp.example/pr/7" }]);
+});
+
 test("the rail draws an App's initials until its icon loads, then the icon alone; where it fails, the initials again", async () => {
   installShell();
   renderShell("/s/hq/tasks", answer({ ...STAMP, iconUrl: "https://stamp.example/icon.png" }));
@@ -546,7 +594,8 @@ test("the domain head: a host too long loses its start, never its end; Not secur
   act(() => shell.report(`http://${long}/challenge`, true));
   const head = await screen.findByTestId("rail-app-origin-head");
   // The host is laid right to left in a truncating box (the ellipsis takes its start), the host itself left to right.
-  const host = within(within(head).getByTestId("rail-app-origin-host")).getByTestId("site-domain");
+  const host = within(head).getByTestId("rail-app-origin-host").querySelector<HTMLElement>('[data-slot="site-domain"]')!;
+  expect(host).toBeTruthy();
   expect(host.className).toContain("truncate");
   expect(host.className).toContain("[direction:rtl]");
   const bdi = host.querySelector("bdi")!;
@@ -579,9 +628,9 @@ test("off the App's origin with a device prompt: the head on top, the prompt und
   expect(prompt.compareDocumentPosition(screen.getByTestId("web-preview-native")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
-test("with rail_places_v0 off the App page's address goes to the server's home, and the rail has no App to open", async () => {
+test("with workspace_tabs_v0 off the App page's address goes to the server's home, and the rail has no App to open", async () => {
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   const shell = installShell({ railTabs: true });
   renderShell(`/s/hq/app/${STAMP_ID}`);
   await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/s/hq"));
@@ -590,7 +639,37 @@ test("with rail_places_v0 off the App page's address goes to the server's home, 
   expect(shell.intents.filter((intent) => intent.type === "open")).toEqual([]);
 });
 
-test("while rail_places_v0 loads the App page's address waits (a reload keeps the App's page once it answers on)", async () => {
+// The transition (design 第九版 / artifact v15, 开关, with AppFather's web correction #proj-workspace:4a79be72): in
+// Raft Desktop an App's page is in the main area where workspace_tabs_v0 is on (rail_places_v0 folded into it,
+// #proj-workspace:#500); the web never.
+test("workspace_tabs_v0 on alone: in Raft Desktop the App page's address shows the App's page, its place on the rail selected", async () => {
+  resetServerFeatureFlagsForTests();
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
+  const shell = installShell({ railTabs: true });
+  renderShell(`/s/hq/app/${STAMP_ID}`);
+  await screen.findByTestId("web-preview-native");
+  expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${STAMP_ID}`);
+  expect(shell.intents).toContainEqual(expect.objectContaining({ type: "open", owner: OWNER, url: STAMP.homepageUrl }));
+  // The rail is the person's places, with the App on it, selected.
+  await waitFor(() => expect(stampItem().getAttribute("data-selected")).toBe("true"));
+});
+
+test("on the web workspace_tabs_v0 changes nothing: the App page's address goes to the server's home, its place keeps ↗", async () => {
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
+  renderShell(`/s/hq/app/${STAMP_ID}`);
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/s/hq"));
+  expect(stampItem().getAttribute("aria-label")).toBe("Stamp (opens in a new tab)");
+  expect(stampItem().getAttribute("data-selected")).not.toBe("true");
+});
+
+test("on an older shell (no railTabs) workspace_tabs_v0 changes nothing either: the server's home", async () => {
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
+  installShell({ railTabs: false });
+  renderShell(`/s/hq/app/${STAMP_ID}`);
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/s/hq"));
+});
+
+test("while workspace_tabs_v0 loads the App page's address waits (a reload keeps the App's page once it answers on)", async () => {
   resetServerFeatureFlagsForTests();
   // The flags' answer never comes back while the page is drawn.
   api.post.mockImplementation(() => new Promise(() => {}));
@@ -599,10 +678,120 @@ test("while rail_places_v0 loads the App page's address waits (a reload keeps th
     renderShell(`/s/hq/app/${STAMP_ID}`);
     await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
     expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${STAMP_ID}`);
-    act(() => setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true));
+    act(() => setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true));
     await waitFor(() => expect(stampItem().getAttribute("data-selected")).toBe("true"));
     expect(screen.getByTestId("location").textContent).toBe(`/s/hq/app/${STAMP_ID}`);
   } finally {
     api.post.mockReset();
   }
+});
+
+// #proj-apps:#152: an App's monochrome icon on its places. The rail, More and Edit navigation bar draw it as Raft draws
+// its own icons: an <svg> filled with currentColor and masked by the icon, so the list it is in sizes and colours it.
+// Under the ↗ its mask is intersected with one that leaves the corner out. It is loaded first as a CORS image (a mask
+// has no load event and a failed one draws nothing): the initials until then, the logo if it fails (a CDN without
+// CORS). A page tab keeps the logo.
+/** The images the icon preloads: what each asked for, and a way to answer it. */
+const preloads: FakeImage[] = [];
+class FakeImage {
+  crossOrigin: string | null = null;
+  src = "";
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() {
+    preloads.push(this);
+  }
+}
+const preloadOf = (url: string) => preloads.find((image) => image.src === url)!;
+
+let unique = 0;
+/** A fresh address per test: a loaded icon is remembered for the page. */
+const iconAddress = () => `https://cdn.example.test/integration-logos/app/${++unique}.webp`;
+
+const MONO_STAMP: RailPlaceApp = { clientId: "c1", name: "Stamp", iconUrl: "https://cdn.example.test/logo.webp", monochromeIconUrl: null, homepageUrl: "https://stamp.example/" };
+
+/** Each monochrome test answers the icon's preloads itself: Image is a fake for its duration. */
+function stubPreloads() {
+  preloads.length = 0;
+  vi.stubGlobal("Image", FakeImage);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+}
+
+function renderIcon(app: RailPlaceApp, props: { cutout?: boolean; logo?: boolean } = {}) {
+  return render(<TestIntlProvider><div data-testid="host"><RailAppIcon app={app} {...props} /></div></TestIntlProvider>);
+}
+const glyphIcon = () => screen.getByTestId("rail-app-icon");
+
+test("a monochrome icon: the initials until it has loaded as a CORS image, then a currentColor box masked by it", () => {
+  stubPreloads();
+  const url = iconAddress();
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: url });
+  expect(glyphIcon().getAttribute("data-icon-state")).toBe("loading");
+  expect(glyphIcon().textContent).toBe("ST");
+  // Loaded in the mode the mask is fetched in, so a CDN that doesn't allow this origin fails here, not in the mask.
+  expect(preloadOf(url).crossOrigin).toBe("anonymous");
+  act(() => preloadOf(url).onload!());
+  expect(glyphIcon().getAttribute("data-icon-state")).toBe("loaded");
+  expect(glyphIcon().getAttribute("data-icon-kind")).toBe("monochrome");
+  // An <svg>, so each list's own icon rules size and colour it; filled with the item's colour, no plate, no initials.
+  expect(glyphIcon().tagName.toLowerCase()).toBe("svg");
+  expect(glyphIcon().querySelector("rect")!.getAttribute("fill")).toBe("currentColor");
+  expect(glyphIcon().style.getPropertyValue("--app-glyph")).toBe(`url(${JSON.stringify(url)})`);
+  expect(glyphIcon().getAttribute("class")).toContain("[mask-image:var(--app-glyph)]");
+  expect(glyphIcon().getAttribute("class")).not.toContain("mask-composite");
+  expect(glyphIcon().textContent).toBe("");
+  expect(screen.queryByRole("img")).toBeNull();
+  // No logo was fetched: the monochrome icon is the place's icon.
+  expect(screen.getByTestId("host").querySelector("img")).toBeNull();
+  // Drawn again (dragged, moved into More), it is drawn at once.
+  cleanup();
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: url });
+  expect(glyphIcon().getAttribute("data-icon-state")).toBe("loaded");
+});
+
+test("an icon served by the API (no CDN) goes in the mask as an absolute address, the page's own", () => {
+  stubPreloads();
+  const url = `/api/integration-logos/c1/${++unique}.webp`;
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: url });
+  act(() => preloadOf(url).onload!());
+  expect(glyphIcon().style.getPropertyValue("--app-glyph")).toBe(`url(${JSON.stringify(new URL(url, document.baseURI).href)})`);
+});
+
+test("under the ↗ the icon's mask is intersected with one that leaves the corner out, never excluded", () => {
+  stubPreloads();
+  const url = iconAddress();
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: url }, { cutout: true });
+  act(() => preloadOf(url).onload!());
+  const classes = glyphIcon().getAttribute("class")!;
+  expect(classes).toContain("[mask-image:var(--app-glyph),radial-gradient(circle_at_21.5px_21.5px,transparent_9.5px,#000_10px)]");
+  expect(classes).toContain("[mask-composite:intersect]");
+  expect(classes).not.toContain("exclude");
+});
+
+test("a monochrome icon that doesn't load (a CDN without CORS): the logo, as where there is none; never an empty square", () => {
+  stubPreloads();
+  const url = iconAddress();
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: url });
+  act(() => preloadOf(url).onerror!());
+  expect(glyphIcon().getAttribute("data-icon-kind")).toBe("logo");
+  const logo = screen.getByTestId("rail-app-icon-image");
+  expect(logo.getAttribute("src")).toBe(MONO_STAMP.iconUrl);
+  // Its initials until the logo loads, then the logo alone.
+  expect(glyphIcon().textContent).toBe("ST");
+  fireEvent.load(logo);
+  expect(glyphIcon().getAttribute("data-icon-state")).toBe("loaded");
+  expect(glyphIcon().textContent).toBe("");
+});
+
+test("without a monochrome icon, and on a page tab, the logo: no monochrome image is loaded", () => {
+  stubPreloads();
+  renderIcon(MONO_STAMP);
+  expect(glyphIcon().getAttribute("data-icon-kind")).toBe("logo");
+  cleanup();
+  renderIcon({ ...MONO_STAMP, monochromeIconUrl: iconAddress() }, { logo: true });
+  expect(glyphIcon().getAttribute("data-icon-kind")).toBe("logo");
+  expect(screen.getByTestId("rail-app-icon-image").getAttribute("src")).toBe(MONO_STAMP.iconUrl);
+  expect(preloads).toHaveLength(0);
 });

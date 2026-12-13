@@ -23,18 +23,31 @@
 // GET /api/channels/inbox?ids= row (readInboxRowsForSync), a message position
 // in the cursor, and `inboxReset` (services/syncInboxRows.ts). Otherwise the
 // response is exactly as without the parameter.
+//
+// `capabilities=inbox_row.v2` (#raft-architecture:#67 §0, §3; implies v1):
+// every answer states what it served, `inboxRows: {version: 2, state}`:
+// `off` (the flag is off for this viewer's server, a guest, or no RisingWave:
+// otherwise the non-capable response), `held` (the rows could not be read:
+// `since` unchanged, no changes, retryAfterMs) or `ok`, which also carries
+// `excludes` (SYNC_INBOX_ROWS_V2_EXCLUDES: no change names a joint or object
+// row) and the viewer's `historyCutoff` (the client drops the rows whose
+// latest activity time, `lastMessageAt` / `lastActivityAt`, is before it).
+// A v2 pull also gets `not_listed` deletes (services/syncInboxRows.ts); v1
+// never does.
 import { Router, type Router as RouterType } from "express";
 import { inArray } from "drizzle-orm";
 import {
   isSubConversationType,
   SYNC_CAPABILITY_INBOX_ROW,
+  SYNC_CAPABILITY_INBOX_ROW_V2,
   SYNC_SNAPSHOT_NAMES,
   type SyncChange,
   type SyncChangesResponse,
+  type SyncInboxRowsServed,
   type ServerRole,
   type SyncSnapshotName,
 } from "@botiverse/raft-shared";
-import { observeMetricSafely, syncChangesResetTotal } from "../metrics";
+import { observeMetricSafely, syncChangesResetTotal, syncInboxResetTotal } from "../metrics";
 import { getDb } from "../db/index";
 import { channels } from "../db/schema";
 import * as channelService from "../services/channelService";
@@ -54,7 +67,8 @@ import { actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import { addTraceEvent, createTraceDbQueryTracer, withTraceChildSpan } from "../tracing/semanticTrace";
 import { evaluateFeatureFlag, SYNC_CHANGES_API_FEATURE_FLAG_KEY, SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
-import { withSyncInboxRows, type SyncInboxRowsResult } from "../services/syncInboxRows";
+import { SYNC_INBOX_ROWS_V2_EXCLUDES, withSyncInboxRows, type SyncInboxRowsResult } from "../services/syncInboxRows";
+import { getHistoryCutoff, getServerPlan } from "../services/planService";
 import { cachedServerFlagAnswers } from "../services/featureFlagReadCache";
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
@@ -364,6 +378,14 @@ async function syncInboxStagingHeld(serverId: string, env: NodeJS.ProcessEnv = p
   }
 }
 
+/** Known capabilities only (span attribute): sorted, comma-joined; `other` for any unknown name; `none` for none. */
+const KNOWN_SYNC_CAPABILITIES: ReadonlySet<string> = new Set([SYNC_CAPABILITY_INBOX_ROW, SYNC_CAPABILITY_INBOX_ROW_V2]);
+function capabilitiesAttr(names: ReadonlySet<string>): string {
+  const known = [...names].filter((name) => KNOWN_SYNC_CAPABILITIES.has(name)).sort();
+  if ([...names].some((name) => !KNOWN_SYNC_CAPABILITIES.has(name))) known.push("other");
+  return known.length > 0 ? known.join(",") : "none";
+}
+
 /** The `capabilities` query parameter: a comma-separated list (or repeated); unknown names are ignored. */
 function parseCapabilities(raw: unknown): Set<string> {
   const values = Array.isArray(raw) ? raw : [raw];
@@ -375,7 +397,12 @@ function parseCapabilities(raw: unknown): Set<string> {
   return names;
 }
 
-// GET /api/sync/changes?since=<cursor>&limit=<n>[&capabilities=inbox_row]
+/** inbox_row.v2's statement of what an answer served (`ok` also names the rows it says nothing about). */
+function inboxRowsServed(state: SyncInboxRowsServed["state"]): SyncInboxRowsServed {
+  return state === "ok" ? { version: 2, state, excludes: [...SYNC_INBOX_ROWS_V2_EXCLUDES] } : { version: 2, state };
+}
+
+// GET /api/sync/changes?since=<cursor>&limit=<n>[&capabilities=inbox_row[.v2]]
 // No `since`: the current cursor and no changes (snapshot, then pull from it).
 syncRouter.get("/changes", async (req, res) => {
   try {
@@ -400,12 +427,16 @@ syncRouter.get("/changes", async (req, res) => {
       ? SYNC_CHANGES_DEFAULT_LIMIT
       : Math.min(Math.max(Number(rawLimit), 1), SYNC_CHANGES_MAX_LIMIT);
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const wantsInboxRows = parseCapabilities(req.query.capabilities).has(SYNC_CAPABILITY_INBOX_ROW)
-      && await syncInboxRowsServed(req.serverId!);
+    const capabilities = parseCapabilities(req.query.capabilities);
+    /** The inbox_row version this pull served (null: none), for the inboxReset count. */
+    let servedVersion: 1 | 2 | null = null;
+    const askedV2 = capabilities.has(SYNC_CAPABILITY_INBOX_ROW_V2);
+    const askedInboxRows = askedV2 || capabilities.has(SYNC_CAPABILITY_INBOX_ROW);
+    const wantsInboxRows = askedInboxRows && await syncInboxRowsServed(req.serverId!);
 
     const body = await withTraceChildSpan(
       "server.sync.changes.read",
-      { surface: "server", kind: "internal", attrs: { since_present: Boolean(since), limit } },
+      { surface: "server", kind: "internal", attrs: { since_present: Boolean(since), limit, sync_capabilities: capabilitiesAttr(capabilities) } },
       async (): Promise<SyncChangesResponse & { stats: Awaited<ReturnType<typeof readSyncChanges>>["stats"] & { inboxRows?: SyncInboxRowsResult["stats"] } }> => {
         // Inside the span: its time and failures are the read's.
         const role = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
@@ -415,21 +446,32 @@ syncRouter.get("/changes", async (req, res) => {
         // A guest's Activity is read from Postgres, and without RisingWave there is no read model to wait for:
         // the capability is ignored there (the response is the non-capable one).
         const inboxRows = wantsInboxRows && !viewer.isGuest && channelService.activityReadServedByRisingWave();
+        const v2 = inboxRows && askedV2;
         // Only a capable read reads the inbox_row log rows (otherwise they are left out in SQL).
-        const read = await readSyncChanges({ viewer, since, limit, traceQuery, inboxRows });
+        const read = await readSyncChanges({ viewer, since, limit, traceQuery, inboxRows, subConversations: v2 });
         const changes = read.changes.length > 0 ? await buildChanges(viewer, read.changes, { agentOrchestrator, app: req.app }, refusals) : [];
         const reset = read.reset ? { reason: read.reset, snapshots: allowedSnapshots(SYNC_SNAPSHOT_NAMES, refusals) } : null;
         if (!inboxRows) {
-          return { cursor: read.cursor, hasMore: read.hasMore, changes, reset, stats: read.stats };
+          // v2 asked, not served here: say so on every answer (the flag can turn on later).
+          return { cursor: read.cursor, hasMore: read.hasMore, changes, reset, ...(askedV2 ? { inboxRows: inboxRowsServed("off") } : {}), stats: read.stats };
         }
         const reader = { userId: viewer.userId, serverId: viewer.serverId, sessionFamilyId: req.sessionFamilyId ?? null };
         const stagingHeld = await syncInboxStagingHeld(viewer.serverId);
-        const inbox = await withSyncInboxRows({ viewer, since, read, changes, readRows: (ids, options) => readInboxRowsForSync(reader, ids, options), traceQuery, stagingHeld });
+        // The plan once per pull: the row reads, the message arm and v2's historyCutoff all use it.
+        const historyCutoff = getHistoryCutoff(await getServerPlan(viewer.serverId)) ?? null;
+        servedVersion = v2 ? 2 : 1;
+        const inbox = await withSyncInboxRows({
+          viewer, since, read, changes, readRows: (ids, options) => readInboxRowsForSync(reader, ids, { ...options, historyCutoff }), traceQuery, stagingHeld, version: servedVersion, historyCutoff,
+        });
+        // Held: the rows could not be read and the cursor is `since` unchanged (past the hold it is an inboxReset instead).
+        const held = inbox.stats.failed && inbox.inboxReset === null;
         return {
           cursor: inbox.cursor,
           hasMore: inbox.hasMore,
           changes: inbox.changes,
           reset,
+          ...(v2 ? { inboxRows: inboxRowsServed(held ? "held" : "ok") } : {}),
+          ...(v2 && !held ? { historyCutoff: historyCutoff ? historyCutoff.toISOString() : null } : {}),
           inboxReset: inbox.inboxReset,
           ...(inbox.retryAfterMs === null ? {} : { retryAfterMs: inbox.retryAfterMs }),
           stats: { ...read.stats, inboxRows: inbox.stats },
@@ -437,6 +479,10 @@ syncRouter.get("/changes", async (req, res) => {
       },
       {
         onSuccess: (result) => ({
+          // #raft-architecture:#67: whether a pull carried Activity rows, and what it served for them.
+          sync_inbox_rows: result.changes.filter((change) => change.entity === "inbox_row").length,
+          ...(askedInboxRows ? { inbox_rows_state: !result.stats.inboxRows ? "off" : result.stats.inboxRows.failed ? "held" : "ok" } : {}),
+          ...(askedV2 ? { inbox_rows_version: 2 } : {}),
           rows_scanned: result.stats.rowsScanned,
           late_rows: result.stats.lateRows,
           skipped_rows: result.stats.skippedRows,
@@ -448,6 +494,7 @@ syncRouter.get("/changes", async (req, res) => {
             inbox_message_rows: result.stats.inboxRows.messageRows,
             inbox_log_rows: result.stats.inboxRows.logRows,
             inbox_held_rows: result.stats.inboxRows.held,
+            inbox_gated_rows: result.stats.inboxRows.gated,
             inbox_rows_failed: result.stats.inboxRows.failed,
           } : {}),
           ...(result.stats.horizonLag === null ? {} : { horizon_lag: result.stats.horizonLag }),
@@ -458,6 +505,10 @@ syncRouter.get("/changes", async (req, res) => {
     if (response.reset) {
       const reason = response.reset.reason;
       observeMetricSafely(() => syncChangesResetTotal.inc({ reason }));
+    }
+    if (response.inboxReset && servedVersion !== null) {
+      const labels = { reason: response.inboxReset.reason, version: String(servedVersion) };
+      observeMetricSafely(() => syncInboxResetTotal.inc(labels));
     }
     res.json(response satisfies SyncChangesResponse);
   } catch (err) {

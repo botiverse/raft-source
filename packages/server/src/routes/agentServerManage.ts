@@ -71,6 +71,11 @@ export async function updateServerProfileForAgent(input: {
       addTraceEvent("agent_server_profile.validation.failed", { reason: "name_too_long" });
       return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: "The server's new name can be at most 100 characters." } };
     }
+    const notOneLine = await serverService.serverRenameOneLineRefusal(input.serverId, trimmed);
+    if (notOneLine) {
+      addTraceEvent("agent_server_profile.validation.failed", { reason: "name_not_one_line" });
+      return { ok: false, status: 400, refusal: { code: "server_name_invalid", error: notOneLine } };
+    }
     updates.name = trimmed;
   }
 

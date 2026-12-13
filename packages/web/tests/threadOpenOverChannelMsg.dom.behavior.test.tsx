@@ -76,3 +76,16 @@ test("a reply's msg beside its thread still focuses it", () => {
 
   assert.equal(useThreadStore.getState().focusedMessageId, "reply-a");
 });
+
+// #triage:#713: before the channel's window is loaded (a restore, a channel opened elsewhere) the URL can't tell
+// the channel's msg from a reply, so the thread gets it as its focus; the thread tells them apart when its read
+// misses (useThreadTimeline asks the parent channel) and stays quiet for the channel's own message.
+test("a URL applied before the channel's window is loaded still hands msg to the thread as its focus", () => {
+  const opened: Array<string | null> = [];
+  useThreadStore.setState({ openThread: async (request) => { opened.push(request.focusedMessageId ?? null); } });
+  window.history.replaceState(null, "", "/s/acme/channel/channel-1?msg=m&thread=channel-1%3Aparent-a");
+
+  syncRightPanelStoresFromSearch(window.location.search);
+
+  assert.deepEqual(opened, ["m"]);
+});

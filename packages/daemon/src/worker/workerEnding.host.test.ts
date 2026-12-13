@@ -388,10 +388,12 @@ test("a Worker whose turn failed: its end item says where it got to and what it 
     const [item] = endItemOf(workers);
     assert.match(item!.head, /^w1 \(#general:#7\) ended: its turn failed/);
     const tail = item!.tail!.split("\n");
-    assert.match(tail[0]!, /^Last step \(\d\d:\d\dZ\): "Drafting the fix\."\./, "its last progress line, read before it was cleared");
-    assert.deepEqual(tail.slice(1), [
+    // What the daemon saw comes first (Worker observability), then where it got to.
+    assert.equal(tail[0], "It made no output in its last turn.");
+    assert.match(tail[1]!, /^Last step \(\d\d:\d\dZ\): "Drafting the fix\."\./, "its last progress line, read before it was cleared");
+    assert.deepEqual(tail.slice(2), [
       "It left work in 1 repo:",
-      `  workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
+      `  repo workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
       "Next: cd workers-ended/w1/scratch && git status, then commit and push main, or finish it yourself.",
     ]);
@@ -419,6 +421,7 @@ test("a Worker that ended with nothing in git (its parent restarted): its direct
     assert.equal(item!.head, "w1 (#general:#7) ended: your process restarted. #general:#7 is yours again.");
     // Its "doing" is the scripted runtime's; what follows is the report's own.
     assert.deepEqual(item!.tail!.split("\n").filter((line) => !line.startsWith("Last step")), [
+      "It made no output in its last turn.",
       "It ran git in no repo Raft could see.",
       "Next: read what it posted: raft task read \"#general:#7\"",
     ]);
@@ -449,7 +452,7 @@ test("a crash: the next daemon start reads what its Worker left before anything 
     assert.equal(item!.head, "w1 (#general:#7) ended: this Computer's daemon restarted. #general:#7 is yours again.");
     assert.deepEqual(item!.tail!.split("\n").slice(1), [
       "It left work in 1 repo:",
-      `  workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
+      `  repo workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
       "Next: cd workers-ended/w1/scratch && git status, then commit and push main, or finish it yourself.",
     ]);
@@ -469,7 +472,7 @@ test("a crash: the next daemon start reads what its Worker left before anything 
     await next.leftoversHandled;
     const tail = endItemOf(next)[0]!.tail!.split("\n");
     assert.ok(tail.includes("Its working directory was kept at workers-ended/w1 (removed after 7 days)."), tail.join("\n"));
-    assert.ok(tail.some((line) => line.startsWith("  workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed")));
+    assert.ok(tail.some((line) => line.startsWith("  repo workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed")));
   } finally {
     g.release();
     await g.cleanup();
@@ -492,20 +495,38 @@ test("kept directories go after 7 days at a daemon start; newer ones and the par
   }
 });
 
-test("raft worker end --done with commits not pushed: it ends, and its answer carries one warning line; without any, none", async () => {
+test("raft worker end --done with commits not pushed: refused once, before anything ends; the same command again ends; a note that names the branch, or no such commits, is not refused", async () => {
   const f = await fixture();
   try {
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: task7 });
     await until(() => f.workers.listWorkers("agent-1")[0]?.state === "running", "it runs");
     scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
-    const answer = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed.\nWorth remembering: nothing" });
-    assert.equal(answer.status, 200);
-    assert.equal(answer.json.warning, "Warning: workers/w1/scratch (main) has 1 commit not pushed. Push before your turn ends, or they stay only on this Computer.");
-    assert.equal(answer.json.object, "#general:#7");
-    await until(() => f.ended.length === 1, "it still ends");
+    // #30 (Sage): no upstream, so no count; the end is refused and it still runs.
+    const note = { how: "done", text: "Fixed; the rest remains.\nWorth remembering: nothing" };
+    const refused = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", note);
+    assert.equal(refused.status, 409);
+    assert.equal(refused.json.error, "Not ended: main (workers/w1/scratch) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+    assert.equal(f.workers.listWorkers("agent-1")[0]?.state, "running");
+    assert.equal(f.ended.length, 0);
+    // Once only: the same command again ends, with no line about it.
+    const again = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", note);
+    assert.equal(again.status, 200);
+    assert.equal(again.json.warning, undefined);
+    assert.equal(again.json.object, "#general:#7");
+    await until(() => f.ended.length === 1, "it ends");
+    // Its mark goes with it (Sage): the set does not grow with the daemon's uptime.
+    assert.equal((f.workers as unknown as { unpushedRefused: Set<string> }).unpushedRefused.size, 0);
+    // A note that names the branch: never refused.
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: thread(2) });
     await until(() => f.workers.listWorkers("agent-1")[0]?.state === "running", "the second runs");
-    const clean = await proxyCall(f, worker(f, 1), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed.\nWorth remembering: nothing" });
+    scratchRepo(path.join(f.workerLaunches[1]!.ctx.workingDirectory, "scratch"));
+    const named = await proxyCall(f, worker(f, 1), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed; one commit on main in workers/w2/scratch, not pushed.\nWorth remembering: nothing" });
+    assert.equal(named.status, 200);
+    await until(() => f.ended.length === 2, "the second ends");
+    // No such commits: never refused.
+    await f.workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: thread(3) });
+    await until(() => f.workers.listWorkers("agent-1")[0]?.state === "running", "the third runs");
+    const clean = await proxyCall(f, worker(f, 2), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed.\nWorth remembering: nothing" });
     assert.equal(clean.status, 200);
     assert.equal(clean.json.warning, undefined);
   } finally {
@@ -589,9 +610,10 @@ test("a move's stop: its Workers end parent_moved, with their report and kept di
     const timedOut = tail.find((line) => line.startsWith("Some of its repos"))!;
     assert.match(timedOut, /^Some of its repos could not be read \(timed out after [\d.]+s\)\.$/);
     assert.deepEqual(tail.filter((line) => line !== timedOut), [
+      "It made no output in its last turn.",
       "Its files moved with you.",
       "It left work in 1 repo:",
-      "  workers-ended/w1/scratch, detached HEAD: could not be read",
+      "  repo workers-ended/w1/scratch, detached HEAD: could not be read",
       "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
       "Next: cd workers-ended/w1/scratch && git status, then finish it yourself.",
     ]);
@@ -600,6 +622,45 @@ test("a move's stop: its Workers end parent_moved, with their report and kept di
     assert.equal(of("ended")[0]!.data.reason, "stopped", "the wire's reasons have no parent_moved");
   } finally {
     f.release();
+    // Its own host writes its event log into the fixture's data directory: stop it before that goes.
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+// Open item (a), docs/contracts/worker-migration.md (Tenny, #raft-airwing-1:#23): an end that runs past the move's
+// deadline keeps its directory after the pack, on the Computer the agent left. Its item (and the end report the
+// server carries to the new Computer) must say so and name the directory, never "Its files moved with you."
+test("a move's end that runs past the deadline: its item says its files did not move and names the kept directory there", async () => {
+  const f = await fixture();
+  // Its git read overruns the move's bound (a hung git that is not stopped in time).
+  const slowGit: NonNullable<WorkerHostDeps["workState"]>["runGit"] = (_args, _cwd, timeoutMs) => new Promise((resolve) => { setTimeout(() => resolve({ stdout: null, timedOut: true }), timeoutMs + 1_200); });
+  const { workers, of } = eventsHost(f, { workState: { runGit: slowGit }, onWorkerEnded: (end) => { f.ended.push(end); } });
+  workers.events.setServerEndReports(true);
+  try {
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
+    workers.parentMoving("agent-1", 300);
+    workers.parentReleased("agent-1", { reason: "explicit_stop", cause: "stopped" });
+    const ended = await workers.endWorkersForMove("agent-1");
+    assert.equal(ended.timedOut, true, "the move went ahead without it");
+    assert.deepEqual(workers.parentInbox.rows("agent-1"), [], "no item yet: the pack would not have it");
+    await until(() => workers.parentInbox.rows("agent-1").length === 1, "its late end item", 5_000);
+    const [item] = endItemOf(workers);
+    assert.equal(item!.head, "w1 (#general:#7) ended: you moved to another Computer. #general:#7 is yours again.");
+    const tail = item!.tail!.split("\n");
+    assert.ok(!tail.includes("Its files moved with you."), item!.tail!);
+    assert.equal(tail[0], "It made no output in its last turn.");
+    assert.equal(tail[1], "Its files did not move with you: its end finished after your workspace was packed, so its working directory is still on the Computer you moved from, at workers-ended/w1. It is removed there after 7 days.");
+    assert.ok(existsSync(path.join(f.h.dataDir, "agent-1", "workers-ended", "w1", "scratch", ".git")), "kept here, on the old Computer");
+    // The server carries the same words to the new Computer.
+    await until(() => of("ended").length === 1, "its timeline's end", 5_000);
+    const report = (of("ended")[0]!.data as { report?: { tail?: string } }).report;
+    assert.ok(report?.tail?.includes("Its files did not move with you"), JSON.stringify(report));
+  } finally {
+    f.release();
+    // Its own host writes its event log into the fixture's data directory: stop it before that goes.
+    await workers.stopAll();
     await f.cleanup();
   }
 });
@@ -611,13 +672,14 @@ test("an end it chose, a parent's stop, an agent's stop: a kept working director
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: task7 });
     await until(() => f.workers.listWorkers("agent-1")[0]?.state === "running", "it runs");
     const sha = scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
-    assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed.\nWorth remembering: nothing" })).status, 200);
+    assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed; left on main.\nWorth remembering: nothing" })).status, 200);
     await until(() => f.ended.length === 1, "its end");
     const [done] = endItemOf(f.workers);
     assert.equal(done!.head, "w1 (#general:#7) ended: done.");
     assert.equal(done!.tail, [
+      "It made no output in its last turn.",
       "#general:#7 is yours again.",
-      `  workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
+      `  repo workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
     ].join("\n"));
 
@@ -627,7 +689,7 @@ test("an end it chose, a parent's stop, an agent's stop: a kept working director
     const stopped = await proxyCall(f, f.parentLaunch.token, "POST", "/internal/agent-api/worker/stop", { to: "w2" });
     assert.equal(stopped.status, 200);
     assert.equal(stopped.json.kept, [
-      `  workers-ended/w2/scratch, branch main: no upstream, 1 commit not pushed (${sha2}), 1 untracked file`,
+      `  repo workers-ended/w2/scratch, branch main: no upstream, 1 commit not pushed (${sha2}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w2 (removed after 7 days).",
     ].join("\n"));
     assert.deepEqual(endItemOf(f.workers, "worker:w2"), [], "no item says it again");
@@ -688,7 +750,7 @@ test("a Worker that follows an app item (itself, or on its own for a PR it opene
     await until(() => f.workers.listWorkers("agent-1")[0]?.state === "running", "it runs");
     assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/follow", { target: STAMP_ITEM })).status, 200);
     scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
-    assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed.\nWorth remembering: nothing" })).status, 200);
+    assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Fixed; left on main.\nWorth remembering: nothing" })).status, 200);
     await until(() => f.ended.length === 1, "its end");
     const [done] = endItemOf(f.workers);
     assert.match(done!.tail!, /\nIts working directory was kept at workers-ended\/w1 \(removed after 7 days\)\.\nw1 followed /);
@@ -735,11 +797,12 @@ test("--also, raft worker follow and work left in git: its own tail, then what i
     assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/tasks/reply", { channel: "#general", task_number: 9, content: "done here" })).status, 200);
     assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/worker/follow", { target: STAMP_ITEM })).status, 200);
     const sha = scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
-    assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/worker/end", { how: "done", text: "Posted.\nWorth remembering:\n- nothing" })).status, 200);
+    assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/worker/end", { how: "done", text: "Posted; left on main.\nWorth remembering:\n- nothing" })).status, 200);
     await until(() => f.ended.length === 1, "its end");
     assert.equal(endItemOf(f.workers)[0]!.tail, [
+      "It made no output in its last turn.",
       `${thread(1).target} is yours again.`,
-      `  workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
+      `  repo workers-ended/w1/scratch, branch main: no upstream, 1 commit not pushed (${sha}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
       "It posted under --also: #general:#9 msg=reply-1.",
       `w1 followed ${STAMP_ITEM}: its notices come to you again.`,
@@ -758,8 +821,9 @@ test("--also, raft worker follow and work left in git: its own tail, then what i
     await until(() => f.ended.length === 2, "w2's end");
     const tail = endItemOf(f.workers, "worker:w2")[0]!.tail!.split("\n").filter((line) => !line.startsWith("Last step"));
     assert.deepEqual(tail, [
+      "It made no output in its last turn.",
       "It left work in 1 repo:",
-      `  workers-ended/w2/scratch, branch main: no upstream, 1 commit not pushed (${sha2}), 1 untracked file`,
+      `  repo workers-ended/w2/scratch, branch main: no upstream, 1 commit not pushed (${sha2}), 1 untracked file`,
       "Its working directory was kept at workers-ended/w2 (removed after 7 days).",
       "Next: cd workers-ended/w2/scratch && git status, then commit and push main, or finish it yourself.",
       "It posted under --also: #general:#9 msg=reply-2.",
@@ -792,6 +856,8 @@ test("an ended carries its end report (the item as the parent reads it, and coun
     assert.equal(of("end_report_taken")[0]!.launchId, of("ended")[0]!.launchId);
   } finally {
     f.release();
+    // Its own host writes its event log into the fixture's data directory: stop it before that goes.
+    await workers.stopAll();
     await f.cleanup();
   }
 });
@@ -829,12 +895,15 @@ test("a start's end reports from the server: each becomes the parent's item (cou
     assert.equal(workers.addServerEndReports("agent-1", [{ launchId: textLaunch, worker: "w4", object: "#general:#7", endedAt: "x", reason: "stopped", report: { counts } }]), 0, "the same report at the next start: already here");
   } finally {
     f.release();
+    // Its own host writes its event log into the fixture's data directory: stop it before that goes.
+    await workers.stopAll();
     await f.cleanup();
   }
 });
 
 test("a daemon start's end item (its Worker's ended went before, or never): its report goes to the server as end_report, numbered past the launch's seqs", async () => {
   const f = await fixture();
+  let extra: WorkerHost | undefined;
   try {
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
     const sha = scratchRepo(path.join(f.workerLaunches[0]!.ctx.workingDirectory, "scratch"));
@@ -843,6 +912,7 @@ test("a daemon start's end item (its Worker's ended went before, or never): its 
     const launchId = f.workers.events.queued("agent-1")[0]!.launchId;
     const next = f.workers.events.nextSeqOf("agent-1", launchId)!;
     const { workers, of } = eventsHost(f);
+    extra = workers;
     workers.events.setServerEndReports(true);
     await workers.leftoversHandled;
     await until(() => of("end_report").length === 1, "the report sent");
@@ -854,6 +924,7 @@ test("a daemon start's end item (its Worker's ended went before, or never): its 
     assert.deepEqual(of("ended"), [], "never a second ended");
   } finally {
     f.release();
+    await extra?.stopAll();
     await f.cleanup();
   }
 });

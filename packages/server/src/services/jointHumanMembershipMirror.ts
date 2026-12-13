@@ -2,7 +2,7 @@ import { beginJointMembershipDeparture, departureHostSideSubject, removeJointHum
 import { queueArchiveForEmptiedHostSides, snapshotJointHostSides, type JointHostSideSnapshot } from "./jointHostSideArchive";
 import { announceJointInvitesForJoints } from "./listChangedRealtime";
 import { recordOrdinaryJointAdmissions } from "./jointAdmissionKind";
-import { acquireJointSourceExitFlagReadLock, resolveJointSourceExitJointIds, jointHumanConnectedIdentitySql, jointHumanHasLiveSourceSql, jointMembershipRemovalPendingSql, jointConversationFamilySql, resolveJointHumanMembershipScopes, jointEntryIdentitySql } from "./jointHumanMembershipAccess";
+import { acquireJointSourceExitFlagReadLock, jointIdsInLockOrder, resolveJointSourceExitJointIds, jointHumanConnectedIdentitySql, jointHumanHasLiveSourceSql, jointMembershipRemovalPendingSql, jointConversationFamilySql, resolveJointHumanMembershipScopes, jointEntryIdentitySql } from "./jointHumanMembershipAccess";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { DatabaseExecutor } from "../db";
 import { channels, jointChannelServers } from "../db/schema";
@@ -173,7 +173,7 @@ export class JointLockSetChangedError extends Error {
  * prepares with `lockedJointIds`.
  */
 export async function jointHumanMembershipMirrorJointIds(tx: DatabaseExecutor, selection: Selection): Promise<string[]> {
-  return [...new Set((await mirrorScopes(tx, selection)).map((row) => row.jointId))].sort();
+  return jointIdsInLockOrder((await mirrorScopes(tx, selection)).map((row) => row.jointId));
 }
 
 /**
@@ -183,7 +183,7 @@ export async function jointHumanMembershipMirrorJointIds(tx: DatabaseExecutor, s
  * selections at once. Re-entrant: each prepare re-takes its own without waiting.
  */
 export async function lockJointHumanMembershipJoints(tx: DatabaseExecutor, jointIds: readonly string[]): Promise<void> {
-  const ids = [...new Set(jointIds)].sort();
+  const ids = jointIdsInLockOrder(jointIds);
   if (ids.length === 0) return;
   await tx.execute(sql`SET LOCAL lock_timeout='2s'`);
   await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
@@ -232,7 +232,7 @@ export async function prepareJointHumanMembershipMirror(
     await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
     await acquireJointSourceExitFlagReadLock(tx);
   }
-  const jointIds = [...new Set(scopes.map(row => row.jointId))].sort();
+  const jointIds = jointIdsInLockOrder(scopes.map(row => row.jointId));
   for (const jointId of jointIds) {
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`joint-human-membership:${jointId}`}, 0))`);
   }

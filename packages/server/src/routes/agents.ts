@@ -1,8 +1,12 @@
+import { handleMessageMutation } from "./messageMutations";
 import { agentReadinessForViewer, isLiveSessionActivity, loadAgentModelSetAt, loadComputerReadinessInputs, loadMemberDisplayNames, readinessAgentOwnerUserId, readinessViewerForRole, type ComputerReadinessInputs } from "../services/runtimeReadinessService";
+import { AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, sharedCredentialsAuthRuntime, type AgentScreenReadResponse, type FailedTurnFailureClass } from "@botiverse/raft-shared";
+import { readAgentScreen } from "../services/agentScreenService";
 import { codexAccessEnabled, codexAccessSaveRefusal } from "../services/codexAccessGate";
+import { bottegaContextSaveRefusal } from "../services/bottegaContextGate";
 import { AgentLoungeAgentNotFoundError, findAgentLounge, listedLoungeChannelIds, openOrCreateAgentLounge } from "../services/agentLoungeService";
 import { mcpAgentOwnerUserId } from "../services/managedMcpConnectionOwnership";
-import { AssistantCannotUseComputerError, findAccessRevokedMachineIds, MachineKeyRevokedError, machineTakesAgents } from "../services/computerAgents";
+import { findAccessRevokedMachineIds, MachineKeyRevokedError, machineTakesAgents } from "../services/computerAgents";
 import { resolveAgentContextViewStatus } from "../services/agentContextViewStatusService";
 import { AGENT_CONTEXT_VIEW_NOT_FOUND, type AgentContextViewRelay } from "../services/agentContextViewRelay";
 import { listAgentContextViews } from "../services/agentContextViewService";
@@ -11,6 +15,7 @@ import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { parseRuntimeFormV2ClientCapabilities, RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY, type RuntimeFormV2SubmitRef } from "@botiverse/raft-runtime-form";
 import type { Server as SocketServer } from "socket.io";
 import { broadcastAgentUpdated } from "./agentUpdatedBroadcast";
+import { emitAgentInvalidatedToJointRooms } from "../services/actorUpdatedBroadcastService";
 import { agentEventRoom } from "../socket/platformScope";
 import { and, eq, inArray, isNotNull, isNull, or } from "drizzle-orm";
 import multer from "multer";
@@ -20,13 +25,12 @@ import {
   AGENT_ARCHIVE_WORKSPACE_CHOICES,
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   type AgentContextViewRecordList,
-  type AgentVoiceQuestionRecordList,
   agentMigrationSupportRefSchema,
   currentDate,
   type AgentArchiveWorkspaceChoice,
   type AgentMigrationTransferProgress,
   type AgentMigrationUserErrorCode,
-  type AgentVoiceCallRefusalCode,
+  type AgentCodexRealtimeRefusalCode,
   runtimePreflightRefuses,
   runtimeHasClosedModelCatalog,
   agentMigrationPreflightShown,
@@ -43,18 +47,20 @@ import { localChannelIdOfMessageChannel } from "../services/messageService";
 import { changedDescriptionLinkWarnings } from "../services/profileDescriptionLinks";
 import { assertActionCardWritable, isActionCardConversionError } from "../services/actionCardConversionService";
 import * as agentActivityLogService from "../services/agentActivityLogService";
-import * as assistantService from "../services/assistantService";
-import { AssistantSendAsOwnerError, retractDelegatedMessage, setAssistantSendAsOwner } from "../services/assistantSendAsOwnerService";
-import { listOwnerSettingChanges } from "../services/assistantOwnerSettingsService";
-import { listOwnerActionChanges } from "../services/assistantOwnerActions";
 import * as agentMigrationService from "../services/agentMigrationService";
 import { OFFICIAL_ONBOARDING_AGENT_IDENTITY } from "../services/officialOnboardingAgentIdentity";
 import * as agentRuntimeProfileService from "../services/agentRuntimeProfileService";
-import { getAgentModelLimitsWarning, getAgentModelLimitsWarnings } from "../services/agentModelLimitsService";
 import {
-  isSameRuntimeDuringPiSdkCutover,
-  normalizeLegacyPiRuntimeConfig,
-} from "../services/piRuntimeWriteNormalizer";
+  clearAllFailedTurnsForAgent,
+  getManagerFailedTurnDetail,
+  handleAgentSessionResetFailedTurns,
+  isFailedTurnNoticeEnabledForServer,
+  isUuid as isFailedTurnUuid,
+  markFailedTurnBlockerCleared,
+  retryAgentFailedTurn,
+} from "../services/agentFailedTurnService";
+import { setRequestTraceRateLimiter } from "../middleware/requestObservability";
+import { getAgentModelLimitsWarning, getAgentModelLimitsWarnings } from "../services/agentModelLimitsService";
 import { bumpAgentConfigRevision } from "../services/agentConfigRevision";
 import * as machineService from "../services/machineService";
 import * as onboardingService from "../services/onboardingService";
@@ -123,7 +129,7 @@ import {
   asServerId,
 } from "@botiverse/raft-shared";
 import { parseBrandedUuidFromBody } from "../lib/brandedParse";
-import { connectorAssignableToAgent, actorCanChangeAgentServerMemberRole, actorHasServerCapabilityInServer, decideAgentConnectorAuthority, decideAgentResourceAuthority, withAssistantOwnerMembership, actorRoleHasServerCapability, canViewAgentContext, getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces, userCanActOnAgentResource } from "../lib/actorPermissions";
+import { connectorAssignableToAgent, actorCanChangeAgentServerMemberRole, actorHasServerCapabilityInServer, decideAgentConnectorAuthority, decideAgentResourceAuthority, actorRoleHasServerCapability, canViewAgentContext, getActorServerRoleInServer, roleCanInspectAgentPrivateSurfaces, userCanActOnAgentResource } from "../lib/actorPermissions";
 import { cdnPublicBaseUrl, getCdnStorage, isStorageNotFoundError } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
 import { DEFAULT_PIXEL_AVATAR_KEY, decodePixelAvatarKey, renderPixelAvatarSvg } from "../services/pixelAvatarService";
@@ -134,6 +140,7 @@ import {
   MAX_PROFILE_AVATAR_BYTES,
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
   PROFILE_AVATAR_TOO_LARGE_MESSAGE,
+  AVATAR_UPLOAD_FIELD,
   runSingleAvatarUpload,
   storeAgentAvatar,
 } from "../services/avatarService";
@@ -165,6 +172,7 @@ import {
   issueAgentBootstrapToken,
   readDatabaseNow,
   resolveRequestedAgentCapabilities,
+  raftbenchScopeRefusal,
 } from "../services/agentCredentialService";
 import { enforceAgentCredentialMintRate } from "../services/agentCredentialMintLimits";
 import { broadcastAgentCredentialRevocation } from "../replicaRouter";
@@ -183,14 +191,13 @@ import {
   getMigrationTransferProvisioner,
   hasActiveAgentMigration,
   isUuid,
+  launchComputerMigration,
   MIGRATION_MACHINE_ONLINE_MAX_AGE_MS,
   leaseStateFromDelivery,
   machineSupportsRuntime,
   MigrationRoutePreflightError,
-  provisionComputerMigrationStart,
   sendBuiltInCatalogError,
   sendBuiltInCatalogUnavailable,
-  sendComputerMigrationLeases,
   validateBuiltInPresetForWrite,
   validateComputerMigrationStart,
   type MigrationErrorDetails,
@@ -199,6 +206,8 @@ import {
   targetRuntimeNotReadyMessage,
 } from "./agentMigrationStart";
 import { runMigrationTargetPreflight, seesComputerRuntimeAccounts, type MigrationPreflight } from "../services/agentMigrationPreflight";
+import { buildAgentMigrationTargets } from "./agentMigrationTargets";
+import type { AgentMigrationTargetsResponse } from "@botiverse/raft-shared";
 import { agentMoveWasAsked } from "../services/agentMoveAsked";
 import { migrationCannotRespondReason } from "../services/agentMigrationLanding";
 import {
@@ -227,14 +236,13 @@ import {
   withoutUncheckedServiceTier,
 } from "../services/runtimeFormV2Registry";
 import { localizeRuntimeFormV2, runtimeFormCopyLocale, setRuntimeFormCopyHeaders } from "../services/runtimeFormV2Copy";
-import { isRuntimeFormV3Request, serveRuntimeFormV3 } from "../services/runtimeFormV3";
+import { isRuntimeFormV3Request, RUNTIME_FORM_V2_RETIRED_REFUSAL, serveRuntimeFormV3 } from "../services/runtimeFormV3";
 import { sendJsonServerError } from "./errorResponse";
 import {
   AgentArchiveError,
   emitAgentArchiveUpdated,
   getAgentArchive,
   listArchivedAgents,
-  recordAgentArchive,
   requestAgentArchiveWorkspaceOp,
   toAgentArchiveView,
   type AgentArchiveRow,
@@ -246,17 +254,17 @@ import { codexSpeedModelsFor } from "../services/codexSpeedModels";
 import { type AgentOperatorEventStoredKind } from "@botiverse/raft-shared";
 import { listAgentOperatorEvents, recordAgentOperatorEvent, type AgentOperatorEventDetailsInput } from "../services/agentOperatorEvents";
 import { AGENT_LOUNGE_FEATURE_FLAG_KEY, coarseAgentActivityState, AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY, HOSTED_DEFAULT_MODEL, isAgentRuntimeProviderKind, isRuntimeDeprecated, isRuntimeRetired, RETIRED_RUNTIME_REPLACEMENTS, retiredRuntimeNeedsComputerUpdate, SUBAGENT_TASK_ID_MAX_LENGTH } from "@botiverse/raft-shared";
-import { WORKER_NAME_PATTERN, WORKER_QUIET_AFTER_MS, WORKER_STOPPED_BY_PATTERN, WORKER_V1_FEATURE_FLAG_KEY, WORKERS_SNAPSHOT_STALE_MS, workersRowsDigest, type WorkerHolding, type WorkerTimelineResponse, type WorkersReadResponse, type WorkersReadRow, type WorkersRecentResponse, type WorkersSnapshot, type WorkersSnapshotWireRow } from "@botiverse/raft-shared";
+import { WORKER_NAME_PATTERN, WORKER_QUIET_AFTER_MS, WORKER_STOPPED_BY_PATTERN, WORKER_V1_FEATURE_FLAG_KEY, WORKERS_SNAPSHOT_STALE_MS, workersRowsDigest, type WorkerHolding, type WorkerTimelineResponse, type WorkersReadResponse, type WorkersReadRow, type WorkersRecentResponse, type WorkersSnapshot, type WorkersSnapshotComputer, type WorkersSnapshotWireRow } from "@botiverse/raft-shared";
 import { workersCacheService } from "../services/workersCacheService";
 import { heldUnion, listRecentWorkerLaunches, readLaunchesHeld, readWorkerTimeline, recentForViewer, resolveWorkerConversation, timelineForViewer, timelineHeldObjects } from "../services/workerEventsService";
 import { readWorkerHoldingsRecord } from "../services/workersCacheService";
 import { workerRowsForViewer, workerRowsHeldObjects, workerRowsObjects, workerWaitingForViewer } from "../services/workerHoldingsView";
 import { AgentRuntimeProviderError, resolveProviderConfig } from "../services/agentRuntimeProviderService";
 import { fetchProvisionImportLimits } from "../services/agentRuntimeProvisionImport";
+import { archiveAgentInTransaction } from "../services/agentArchiveTransaction";
 import { confirmHostedAgentMigration, getHostedMigrationReview, HostedMigrationConfirmError } from "../services/hostedAgentMigrationService";
 import {
   assertProviderProvisioningAvailable,
-  beginProvisionedAgentDeletion,
   fetchProviderAgentStatus,
   getHostedRuntimeSummaries,
   getHostedRuntimeSummary,
@@ -311,11 +319,15 @@ import {
 import { newAuditOperationId, recordIntegrationAuditEvent, recordIntegrationAuditEventBestEffort, serverAuditContextMetadata } from "../services/integrationAuditService";
 import { isRuntimeErrorDetailActivity, type AgentRuntimeErrorState, type RuntimeErrorCode } from "@botiverse/raft-shared";
 import { projectRuntimeErrorActivityDetail, projectRuntimeErrorState, type RuntimeErrorViewer } from "../services/agentRuntimeErrorVisibility";
-import { AGENT_CONNECTION_CONNECTOR_ID_RE, agentVoiceCallFeedbackRequestSchema, type AgentBlockedReason, isAgentConnectionProvider, refusalSentenceProblem, type AgentConnectionProvider, type AgentConnectionRemovedView, type ServerId, type TraceAttributes } from "@botiverse/raft-shared";
-import { agentVoiceSettings, listAgentVoiceQuestions } from "../services/agentVoiceService";
-import { hangUpAgentVoiceCall, renewAgentVoiceCallToken, startAgentVoiceCall, submitAgentVoiceCallFeedback } from "../services/agentVoiceCallService";
-import { refuse, sentenceQuoting, type RefusalInput } from "../lib/refusal";
-import { serviceMessageRefusal } from "./agentRouteRefusals";
+import { AGENT_CONNECTION_CONNECTOR_ID_RE, type AgentBlockedReason, isAgentConnectionProvider, refusalSentenceProblem, type AgentConnectionProvider, type AgentConnectionRemovedView, type ServerId, type TraceAttributes } from "@botiverse/raft-shared";
+import {
+  getAgentCodexRealtimeIceServers,
+  startAgentCodexRealtimeCall,
+  stopAgentCodexRealtimeCall,
+} from "../services/agentCodexRealtimeService";
+import { RefusalError, refuse, sentenceQuoting, type RefusalInput } from "../lib/refusal";
+import { imageUploadFormRefusal } from "../lib/imageUploadFormRefusal";
+import { agentDisplayNameOneLineRefusal, serviceMessageRefusal } from "./agentRouteRefusals";
 import { isAgentRuntimeProviderKillSwitched } from "../services/agentRuntimeProviderFeature";
 
 // The provider kind stays out of the message: people see "cloud agent", not the provider name.
@@ -379,7 +391,6 @@ import {
   isBuiltInCatalogCheckedSelection,
 } from "../services/builtinModelCatalogCompatibility";
 import { MachineCatalogStaleError } from "../services/machineCatalogAuthority";
-import { projectAssistantPause, resumeAssistant, stopAssistant } from "../services/assistantLifecycleService";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { hideUnfindableAgentsInPath } from "./unfindableAgentGate";
 import { agentProfileDescriptionFor, humanDescriptionViewer, type DescriptionViewer } from "../lib/descriptionVisibility";
@@ -389,8 +400,8 @@ export const agentRouter: RouterType = Router();
 // Uniform 404 for a non-UUID agent :id (task #12), before any handler runs.
 guardUuidPathParams(agentRouter, { id: "Agent", messageId: "Agent" });
 
-// The one gate for every by-id operation under /:id, read or write: another
-// person's personal assistant (agentFindableBy; server owners and admins
+// The one gate for every by-id operation under /:id, read or write: a removed
+// personal assistant's row (agentFindableBy; server owners and admins
 // included) is answered exactly as an id that names no agent. First, so no
 // later middleware or handler ever reads or acts on it.
 hideUnfindableAgentsInPath(agentRouter);
@@ -399,31 +410,29 @@ hideUnfindableAgentsInPath(agentRouter);
 // other refusal (canViewAgentContext never admits a Guest), so a Guest cannot
 // tell a View Context route from an unknown agent.
 const CONTEXT_VIEW_READ_PATH = /^\/[^/]+\/(?:context-view\/status|context-views|messages\/[^/]+\/context)$/;
+const FAILED_TURN_RETRY_PATH = /^\/[^/]+\/failed-turns\/[^/]+\/retry$/;
 
 // Guest conversations use a channel-scoped public profile projection. Permit
 // only the two reads which apply that projection below (and View Context's
-// reads, above); every operational or mutation endpoint on this router remains
-// fail-closed for Guests.
+// reads, above, plus conversation-scoped failed-turn Retry which enforces
+// `canUserPostToChannel` itself); every other operational or mutation endpoint
+// on this router remains fail-closed for Guests.
 agentRouter.use(async (req, res, next) => {
   const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
   const pathSegments = req.path.split("/").filter(Boolean);
   const isGuestPublicProfileRead = req.method === "GET"
     && (pathSegments.length === 0 || pathSegments.length === 1);
   const isContextViewRead = req.method === "GET" && CONTEXT_VIEW_READ_PATH.test(req.path);
-  if (callerRole === "guest" && !isGuestPublicProfileRead && !isContextViewRead) {
+  const isFailedTurnRetry = req.method === "POST" && FAILED_TURN_RETRY_PATH.test(req.path);
+  if (callerRole === "guest" && !isGuestPublicProfileRead && !isContextViewRead && !isFailedTurnRetry) {
     refuse(res, 403, { code: "agent_directory_guest_forbidden", error: "Guests can't open the server's agent directory" });
     return;
   }
   next();
 });
 
-const ASSISTANT_OWNER_ONLY_ERROR = {
-  error: "Only this assistant's owner can manage it; an owner or admin of the server can only stop it",
-  code: "assistant_owner_only",
-} as const;
-
 // An agent the caller can't find by id: none has it, it is another server's,
-// or it is another person's assistant (hideUnfindableAgentsInPath rewrites
+// or it is a removed personal assistant's row (hideUnfindableAgentsInPath rewrites
 // that one to an id no agent has). Every case is this one body on each route
 // that uses it; the param guard, View Context and the bootstrap token route's
 // first check (codeless), the migration routes (`AGENT_NOT_FOUND`) and that
@@ -434,48 +443,6 @@ const EDIT_AGENTS_FORBIDDEN_REFUSAL: RefusalInput = {
   error: "Only this agent's creator or a server owner or admin can change it.",
 };
 
-// A personal assistant's lifecycle is its owner's alone. Since
-// hideUnfindableAgentsInPath nobody else reaches this with an assistant's id
-// (it reads as unknown); this stays as a second line. Every write under /:id
-// is refused here with one code, before any handler; each handler's own check and its membership fence then re-run
-// the same decision (`decideAgentResourceAuthority`).
-// Mounted without a `/:id` path on purpose: that would fire the `id` UUID param
-// guard for every first segment, 404ing static routes such as GET /archived.
-agentRouter.use(async (req, res, next) => {
-  try {
-    const [id, ...rest] = req.path.split("/").filter(Boolean);
-    if (req.method === "GET" || req.method === "HEAD" || !id || !isUuid(id)) {
-      next();
-      return;
-    }
-    // The path under /:id, as a route there sees it ("/" for /:id itself).
-    const subPath = `/${rest.join("/")}`;
-    const [agent] = await getDb()
-      .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
-      .from(agents)
-      .where(and(eq(agents.id, id), eq(agents.serverId, req.serverId!)))
-      .limit(1);
-    if (!agent?.assistantOwnerUserId) {
-      next();
-      return;
-    }
-    const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
-    // The web's one stop control for a hosted agent is Stop turn (`/interrupt-turn`):
-    // for someone else's assistant, a server owner/admin's press is the Stop (a pause).
-    const stop = req.method === "POST" && (subPath === "/stop" || subPath === "/interrupt-turn");
-    // Deleting (or cleaning up the archive of) an assistant whose owner left is
-    // the one other thing a server owner/admin may do.
-    const deletion = (req.method === "DELETE" && subPath === "/") || subPath.startsWith("/archive");
-    const subject = deletion ? await withAssistantOwnerMembership(req.serverId!, agent) : agent;
-    if (decideAgentResourceAuthority(callerRole, req.userId!, subject, deletion ? "deleteAgents" : "controlAgentRuntime", { stop }) === "assistant_owner_only") {
-      refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
-      return;
-    }
-    next();
-  } catch (err) {
-    next(err);
-  }
-});
 export const agentAvatarRouter: RouterType = Router();
 // The legacy column (and the agent API built from it) never carries Pi's
 // `off`/`minimal`: older CLIs validate that field against the older set.
@@ -602,11 +569,9 @@ export function sendMigrationError(
   });
 }
 
-/** Who may act on an agent's move (decideAgentResourceAuthority): a personal assistant's owner only, else its creator or `migrateAgents`. */
-function migrationForbidden(action: string, agent?: { assistantOwnerUserId: string | null }): string {
-  return agent?.assistantOwnerUserId
-    ? `Only the owner of this personal assistant can ${action}.`
-    : `Only this agent's creator or a server owner or admin can ${action}.`;
+/** Who may act on an agent's move (decideAgentResourceAuthority): its creator or `migrateAgents`. */
+function migrationForbidden(action: string): string {
+  return `Only this agent's creator or a server owner or admin can ${action}.`;
 }
 
 function isoOrNull(value: Date | null | undefined): string | null {
@@ -645,6 +610,13 @@ function serializeOwnerMigrationStatus(
     // draining source waits for (`waitingFor`, fixed set or null) and until when
     // (`until`, ISO, within sourceDrainUntil). Null once quiesced or unreported.
     sourceDrain: agentMigrationService.sourceDrainOf(row),
+    // Additive (#wg-agent-migration:#32 PLAN-twopass PR 6): the source has
+    // begun pass 1 and it is still running, so the workspace is being copied
+    // ahead while the agent keeps working and its messages are delivered
+    // (agentMigrationPrecopyDelivers). False for a single-pass move. The web
+    // reads it in `provisioning`, where a resumable move's source stays until
+    // it registers pass 2's control.
+    precopyCopyingAhead: row.precopyStartedAt !== null && agentMigrationService.agentMigrationPrecopyDelivers(row, currentDate()),
     // What the source did with the paths the user chose to leave out (null until it reports).
     userIgnoreReceipt: row.userIgnoreReceipt ?? null,
     // Additive: an agent's own retry of a size-failed migration (POST
@@ -1026,12 +998,35 @@ function withExternalProjection<T extends { runtime: string }>(agent: T): T & { 
   };
 }
 
-/** The one place a new agent is announced. A personal assistant's goes to its owner only (agentEventRoom). */
-function broadcastAgentCreated<T extends Record<string, unknown> & { serverId: string; assistantOwnerUserId: string | null }>(
+/**
+ * An external agent a person created from an `agent:create_external` card
+ * (POST /api/actions/:messageId/create-external-agent), announced as the
+ * external branch of POST /api/agents announces one: the creator's DM with
+ * it, then `agent:created` to the server.
+ */
+export async function announceExternalAgentCreatedFromCard(input: {
+  io: SocketServer | undefined;
+  serverId: string;
+  creatorUserId: string;
+  agent: Awaited<ReturnType<typeof agentService.createAgent>>;
+}): Promise<void> {
+  await ensureCreatorAgentDmVisible({ serverId: input.serverId, creatorUserId: input.creatorUserId, agentId: input.agent.id, io: input.io });
+  const { getExternalAgentCardOrigin } = await import("../services/externalAgentCardService");
+  const cardOrigin = await getExternalAgentCardOrigin(input.agent.id);
+  const result = await agentService.enrichAgentWithCreatorProfile({
+    ...withServerRoleProjection(withAgentProjection(input.agent), "member"),
+    ...(cardOrigin ? { cardOrigin } : {}),
+  });
+  broadcastAgentCreated(input.io, result);
+}
+
+/** The one place a new agent is announced. */
+function broadcastAgentCreated<T extends Record<string, unknown> & { serverId: string }>(
   io: SocketServer | undefined,
   agent: T,
 ): void {
-  io?.to(agentEventRoom(agent.serverId, agent.assistantOwnerUserId)).emit("agent:created", { agent: stripEnvVars(agent) });
+  // null: personal assistants can no longer be created.
+  io?.to(agentEventRoom(agent.serverId, null)).emit("agent:created", { agent: stripEnvVars(agent) });
 }
 
 function redactMirroredProviderSecretEnvVars(
@@ -1164,9 +1159,7 @@ function updateReasoningEffortFallback<Effort>(
   if (requestEffort !== undefined) return requestEffort;
   if (requestRuntimeConfig === undefined) return existing.reasoningEffort;
   if (requestRuntimeConfig && typeof requestRuntimeConfig === "object" && Object.hasOwn(requestRuntimeConfig, "reasoningEffort")) return null;
-  return typeof updatedRuntime === "string" && isSameRuntimeDuringPiSdkCutover(updatedRuntime, existing.runtime)
-    ? existing.reasoningEffort
-    : null;
+  return updatedRuntime === existing.runtime ? existing.reasoningEffort : null;
 }
 
 function normalizeRequestRuntimeConfig(input: {
@@ -1418,7 +1411,7 @@ function getCreatorEnrichmentStats(
 export async function canInspectAgentPrivateSurfaces(
   serverId: string,
   userId: string,
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null },
+  agent: { creatorType: string | null; creatorId: string | null },
 ): Promise<boolean> {
   const callerRole = await getActorServerRoleInServer(serverId, "user", userId);
   return roleCanInspectAgentPrivateSurfaces(callerRole, userId, agent);
@@ -1574,13 +1567,11 @@ async function applyRuntimeFormV2LiveModels(
 async function currentUserCanActOnAgent(
   serverId: string,
   userId: string,
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null },
+  agent: { creatorType: string | null; creatorId: string | null },
   capability: ServerCapability,
-  options: { stop?: boolean } = {},
 ): Promise<boolean> {
   const callerRole = await getActorServerRoleInServer(serverId, "user", userId);
-  const subject = capability === "deleteAgents" ? await withAssistantOwnerMembership(serverId, agent) : agent;
-  return userCanActOnAgentResource(callerRole, userId, subject, capability, options);
+  return userCanActOnAgentResource(callerRole, userId, agent, capability);
 }
 
 /**
@@ -1621,8 +1612,7 @@ export async function buildAgentListItems(input: {
   const guestVisibleAgentIds = callerRole === "guest"
     ? await channelService.getAgentIdsVisibleThroughLocalChannels(serverId, userId)
     : null;
-  // Another person's personal assistant is never listed, to any role (server
-  // owners and admins included); the caller's own is (agentFindableBy).
+  // A removed personal assistant's row is never listed, to any role (agentFindableBy).
   const findable = list.filter((agent) => isAgentFindableBy({ userId }, agent));
   const scopedList = guestVisibleAgentIds
     ? findable.filter((agent) => guestVisibleAgentIds.has(agent.id))
@@ -1630,15 +1620,13 @@ export async function buildAgentListItems(input: {
   const serviceRows = scopedList.length ? await getDb().select({ agentId: raftbenchServiceAgents.agentId })
     .from(raftbenchServiceAgents).where(and(eq(raftbenchServiceAgents.serverId, serverId), inArray(raftbenchServiceAgents.agentId, scopedList.map(agent => agent.id)))) : [];
   const serviceIds = new Set(serviceRows.map(row => row.agentId));
-  // The directory keeps a removed App Bot and the caller's own personal
-  // assistant (old messages and its DM resolve it here) and says whether
-  // member lists show it; ordinary agents omit it.
+  // The directory keeps a removed App Bot (old messages resolve it here) and
+  // says whether member lists show it; ordinary agents omit it.
   const listedBotIds = await agentService.filterAgentIdsInMemberLists(
     scopedList.filter((agent) => agent.managedByAppInstallId).map((agent) => agent.id),
   );
-  const withMemberListing = <T extends { id: string; managedByAppInstallId: string | null; assistantOwnerUserId: string | null }>(agent: T) => (
-    agent.assistantOwnerUserId ? { ...agent, inMemberLists: false }
-      : agent.managedByAppInstallId ? { ...agent, inMemberLists: listedBotIds.has(agent.id) } : agent
+  const withMemberListing = <T extends { id: string; managedByAppInstallId: string | null }>(agent: T) => (
+    agent.managedByAppInstallId ? { ...agent, inMemberLists: listedBotIds.has(agent.id) } : agent
   );
   if (callerRole === "guest") {
     const [guestActivities, guestRunningWorkers] = await Promise.all([
@@ -1735,7 +1723,7 @@ export async function buildAgentListItems(input: {
   const withActivity = await tracePhase(
     async () => (await agentOrchestrator.getActivities(scopedList, { parent: getCurrentTraceContext() })).map((resolved, index) => {
       const a = scopedList[index]!;
-      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier } = resolved;
+      const { activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier, appliedReasoningEffort } = resolved;
       return {
         ...withServerRoleProjection(withAgentProjection(a), roleByAgent.get(a.id) ?? null),
         raftbenchService: serviceIds.has(a.id),
@@ -1751,6 +1739,7 @@ export async function buildAgentListItems(input: {
         // The daemon's delivery hold, whatever the activity.
         ...(deliveryHold !== undefined ? { deliveryHold } : {}),
         ...(serviceTier !== undefined ? { serviceTier } : {}),
+        ...(appliedReasoningEffort !== undefined ? { appliedReasoningEffort } : {}),
         ...(runningWorkersByAgent.has(a.id) ? { runningWorkers: runningWorkersByAgent.get(a.id) } : {}),
         runtimeProfile: runtimeProfileByAgent.get(a.id) ?? null,
         ...(modelLimitsByAgent.has(a.id) ? { modelLimits: modelLimitsByAgent.get(a.id) } : {}),
@@ -1831,7 +1820,7 @@ export async function buildAgentListItems(input: {
     "editAgents",
   )).length;
   return {
-    agents: await projectAssistantPause(enriched, { userId, role: callerRole ?? null }),
+    agents: enriched,
     responseReady: { agents_count: enriched.length, env_vars_stripped: strippedCount > 0 },
   };
 }
@@ -1912,11 +1901,6 @@ agentRouter.post("/", async (req, res) => {
     if (createAvatarUrl !== undefined && createAvatarUrl !== null) {
       if (typeof createAvatarUrl !== "string" || !createAvatarUrl.startsWith("pixel:")) {
         refuse(res, 400, { code: "agent_avatar_url_invalid", error: "A new agent starts with one of Raft's own avatars. Pick one of those; you can change it once the agent is created." });
-        return;
-      }
-      // Only the server sets the assistant avatar, and only on an assistant.
-      if (assistantService.isReservedAssistantAvatarUrl(createAvatarUrl)) {
-        refuse(res, 400, { code: assistantService.AVATAR_RESERVED_CODE, error: assistantService.AVATAR_RESERVED_ERROR });
         return;
       }
     }
@@ -2171,6 +2155,17 @@ agentRouter.post("/", async (req, res) => {
     );
     if (createCodexAccessRefusal) {
       refuse(res, 409, createCodexAccessRefusal);
+      return;
+    }
+    // #oar-raft:#82: a context size only where the Computer writes it.
+    const createBottegaContextRefusal = await bottegaContextSaveRefusal(
+      req.app.get("agentOrchestrator") as AgentOrchestrator,
+      assignedMachine?.id ?? null,
+      normalizedConfig.runtimeConfig,
+      null,
+    );
+    if (createBottegaContextRefusal) {
+      refuse(res, 409, createBottegaContextRefusal);
       return;
     }
     if (v2Submitted) {
@@ -2445,8 +2440,6 @@ agentRouter.post("/", async (req, res) => {
       res.status(409).json({ error: err.code });
     } else if (err instanceof MachineKeyRevokedError) {
       sendMachineKeyRevoked(res);
-    } else if (err instanceof AssistantCannotUseComputerError) {
-      sendAssistantCannotUseComputer(res);
     } else if (err instanceof AgentRuntimeProviderError) {
       sendAgentRuntimeProviderError(res, err);
     } else if (err instanceof HostedCindyConversionError) {
@@ -2540,12 +2533,6 @@ agentRouter.post("/:id/onboarding-identity-adoption", async (req, res) => {
       refuse(res, 400, NOT_ONBOARDING_AGENT_REFUSAL);
       return;
     }
-    // A personal assistant keeps Ottie's name and avatar.
-    if (existing.assistantOwnerUserId) {
-      refuse(res, 403, { code: assistantService.ASSISTANT_PROFILE_FIXED_CODE, error: assistantService.ASSISTANT_PROFILE_FIXED_ERROR });
-      return;
-    }
-
     const currentServerRole = await getActorServerRoleInServer(req.serverId!, "agent", existing.id);
     const adoption = buildOfficialOnboardingIdentityAdoption(existing, currentServerRole);
     const updated = adoption.canAdopt
@@ -2613,7 +2600,7 @@ agentRouter.get("/:id", async (req, res) => {
     const canViewViaJoint = agent && agent.serverId !== req.serverId
       ? await channelService.canUserSeeAgentThroughJointChannel(req.serverId!, req.userId!, agent.id)
       : false;
-    // Another person's personal assistant reads as missing, to every role
+    // A removed personal assistant's row reads as missing, to every role
     // (agentFindableBy), as it does in the list.
     if (!agent || (agent.serverId !== req.serverId && !canViewViaJoint) || !isAgentFindableBy({ userId: req.userId! }, agent)) {
       refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
@@ -2632,7 +2619,7 @@ agentRouter.get("/:id", async (req, res) => {
     const canManage = agent.serverId === req.serverId
       && userCanActOnAgentResource(callerRole, req.userId!, agent, "editAgents");
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    const [{ activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier }, runningWorkersByAgent] = await Promise.all([
+    const [{ activity, activityDetail, activityDetailKind, deliveryConsumption, wakeCrashLoop, toolStuck, credentialHold, deliveryHold, serviceTier, appliedReasoningEffort }, runningWorkersByAgent] = await Promise.all([
       agentOrchestrator.getActivity(agent.id, { parent: getCurrentTraceContext() }),
       agentOrchestrator.getRunningWorkersCounts([agent]),
     ]);
@@ -2655,11 +2642,8 @@ agentRouter.get("/:id", async (req, res) => {
       }, humanDescriptionViewer(req.serverId!, callerRole)));
       return;
     }
-    // As in the list: a fetched profile must not put a removed Bot or an
-    // assistant back in member lists.
-    const memberListing = agent.assistantOwnerUserId
-      ? { inMemberLists: false }
-      : agent.managedByAppInstallId
+    // As in the list: a fetched profile must not put a removed Bot back in member lists.
+    const memberListing = agent.managedByAppInstallId
         ? { inMemberLists: (await agentService.filterAgentIdsInMemberLists([agent.id])).has(agent.id) }
         : {};
     if (callerRole === "guest") {
@@ -2679,6 +2663,12 @@ agentRouter.get("/:id", async (req, res) => {
       return null;
     });
     const serverRole = await getActorServerRoleInServer(req.serverId!, "agent", agent.id);
+    // An agent made from an agent:create_external card: who proposed, runs and confirmed it (#raft-architecture:#64).
+    // With where its login handoff stands and whether this person may cancel it (ExternalAgentCardOriginView).
+    const { getExternalAgentCardOriginForViewer } = await import("../services/externalAgentCardService");
+    const cardOrigin = isExternalAgentRuntime(agent.runtime) && agent.serverId === req.serverId
+      ? await getExternalAgentCardOriginForViewer(agent.id, { serverId: req.serverId!, userId: req.userId ?? null })
+      : null;
     // App-attribution for managed bots: install → client, so the UI can show
     // "BOT / provided by <app>" without a second round-trip.
     let managedByApp: { clientId: string; name: string; logoUrl: string | null; description: string | null; botStatusText: string | null } | null = null;
@@ -2709,13 +2699,15 @@ agentRouter.get("/:id", async (req, res) => {
       ...(credentialHold !== undefined ? { credentialHold } : {}),
       ...(deliveryHold !== undefined ? { deliveryHold } : {}),
       ...(serviceTier !== undefined ? { serviceTier } : {}),
+      ...(appliedReasoningEffort !== undefined ? { appliedReasoningEffort } : {}),
       ...(runningWorkers !== undefined ? { runningWorkers } : {}),
       runtimeProfile,
       ...(modelLimits ? { modelLimits } : {}),
       managedByApp,
       ...memberListing,
+      ...(cardOrigin ? { cardOrigin } : {}),
     });
-    const [projected] = await projectAssistantPause([result], { userId: req.userId!, role: callerRole ?? null });
+    const projected = result;
     if (!canManage) {
       res.json(stripEnvVars(withRuntimeErrorProjection(projected!, "member")));
       return;
@@ -2980,120 +2972,82 @@ agentRouter.get("/:id/context-views", async (req, res) => {
   }
 });
 
-// Raft voice (#wg-runtime-form:#22): whether people may ask the agent and call
-// it, to the people who may edit it (agentVoiceSettings). PUT `{askable?,
-// callable?}` changes them. Every refusal is the unknown-agent 404.
-agentRouter.get("/:id/voice-settings", async (req, res) => {
-  try {
-    const settings = await agentVoiceSettings({ serverId: req.serverId!, userId: req.userId!, agentId: String(req.params.id) });
-    if (!settings) {
-      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
-    }
-    res.setHeader("Cache-Control", "no-store");
-    res.json(settings);
-  } catch (err) {
-    console.error("[agents] voice settings failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to read the agent's voice settings" });
-  }
-});
+const CODEX_REALTIME_REFUSALS: Record<AgentCodexRealtimeRefusalCode, string> = {
+  voice_call_unavailable: "Calls aren't available right now.",
+  agent_offline: "The agent isn't running right now. Send it a message to wake it up first.",
+  unsupported_runtime: "This agent can't take Codex Realtime voice calls.",
+  call_in_progress: "Another voice call is already active on this agent.",
+  auth_error: "Codex couldn't authenticate the voice session on this Computer.",
+  timed_out: "The agent's Computer timed out while starting the voice call.",
+};
 
-agentRouter.put("/:id/voice-settings", async (req, res) => {
-  try {
-    const askable: unknown = req.body?.askable;
-    const callable: unknown = req.body?.callable;
-    if ((askable !== undefined && typeof askable !== "boolean") || (callable !== undefined && typeof callable !== "boolean")) {
-      refuse(res, 400, { code: "invalid_voice_settings", error: "Raft couldn't read whether this agent can be asked or called. Reload the page and try again." });
-      return;
-    }
-    const agentId = String(req.params.id);
-    const current = await agentVoiceSettings({ serverId: req.serverId!, userId: req.userId!, agentId });
-    if (!current) {
-      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
-    }
-    // Written under the actor's authority fence, as PATCH /agents/:id is; never a guest (View Context's rule).
-    const settings = askable === undefined && callable === undefined
-      ? current
-      : await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "editAgents", async (tx, lockedRole) => {
-        if (lockedRole === "guest") throw new FencedAuthorizationDeniedError("forbidden");
-        const [updated] = await tx.update(agents).set({
-          ...(askable !== undefined ? { voiceAskable: askable } : {}),
-          ...(callable !== undefined ? { voiceCallable: callable } : {}),
-        }).where(eq(agents.id, agentId)).returning({ askable: agents.voiceAskable, callable: agents.voiceCallable });
-        return updated!;
-      }).catch((error: unknown) => {
-        if (error instanceof FencedAuthorizationDeniedError) return null;
-        throw error;
-      });
-    if (!settings) {
-      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
-    }
-    addTraceEvent("agent.voice_settings_changed", {
-      agent_id: agentId,
-      server_id: req.serverId!,
-      user_id: req.userId!,
-      askable: settings.askable,
-      callable: settings.callable,
-    });
-    res.json(settings);
-  } catch (err) {
-    console.error("[agents] voice settings update failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to change the agent's voice settings" });
-  }
-});
-
-// Raft voice calls (#wg-runtime-form:#22; agentVoiceCallService): the caller
-// starts a call and gets the room grant, renews its token, and hangs up. Every
-// refusal of who may call is the unknown-agent 404; why a call could not start
-// is a 409 `{code}`.
-agentRouter.post("/:id/voice/calls", async (req, res) => {
+// Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97, #proj-mobile:#611):
+// direct browser/mobile <-> OpenAI WebRTC call attached to a live Codex OAR session.
+// Authorization is stricter than agent_voice_v1 (owner/admin or agent creator);
+// every flag/permission refusal returns uniform 404 agent_not_found.
+agentRouter.post("/:id/codex-realtime/ice-servers", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   try {
-    const result = await startAgentVoiceCall({
-      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-      io: req.app.get("io") as SocketServer,
+    const result = await getAgentCodexRealtimeIceServers({
       serverId: req.serverId!,
       userId: req.userId!,
       agentId: String(req.params.id),
     });
     if (result.ok) {
-      res.status(201).json(result.started);
+      res.status(200).json(result.response);
     } else if (result.code === "not_found") {
       refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
     } else if (result.code === "rate_limited") {
       res.setHeader("Retry-After", String(result.retryAfterSeconds));
       refuse(res, 429, { code: "voice_rate_limited", error: "Too many calls. Try again later.", retryAfterSeconds: result.retryAfterSeconds });
     } else {
-      refuse(res, 409, { code: result.code, error: VOICE_CALL_REFUSALS[result.code] });
+      refuse(res, 409, { code: result.code, error: CODEX_REALTIME_REFUSALS[result.code] });
     }
   } catch (err) {
-    console.error("[agents] voice call start failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to start the call" });
+    console.error("[agents] codex realtime ice-servers mint failed", serializeErrorForLog(err));
+    res.status(500).json({ error: "Failed to fetch Codex Realtime ICE servers" });
   }
 });
 
-agentRouter.post("/:id/voice/calls/:callId/token", async (req, res) => {
+agentRouter.post("/:id/codex-realtime/calls", async (req, res) => {
   res.setHeader("Cache-Control", "no-store");
   try {
-    const grant = await renewAgentVoiceCallToken({ serverId: req.serverId!, userId: req.userId!, agentId: String(req.params.id), callId: String(req.params.callId) });
-    if (!grant) {
+    const result = await startAgentCodexRealtimeCall({
+      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
+      serverId: req.serverId!,
+      userId: req.userId!,
+      agentId: String(req.params.id),
+      sdp: req.body?.sdp,
+    });
+    if (result.ok) {
+      res.status(201).json(result.started);
+    } else if (result.code === "not_found") {
       refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
+    } else if (result.code === "invalid_sdp") {
+      refuse(res, 400, { code: "invalid_request", error: "Invalid WebRTC SDP offer." });
+    } else if (result.code === "rate_limited") {
+      res.setHeader("Retry-After", String(result.retryAfterSeconds));
+      refuse(res, 429, { code: "voice_rate_limited", error: "Too many calls. Try again later.", retryAfterSeconds: result.retryAfterSeconds });
+    } else {
+      refuse(res, 409, { code: result.code, error: CODEX_REALTIME_REFUSALS[result.code] });
     }
-    res.json(grant);
   } catch (err) {
-    console.error("[agents] voice call token failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to renew the call" });
+    console.error("[agents] codex realtime call start failed", serializeErrorForLog(err));
+    res.status(500).json({ error: "Failed to start the Codex Realtime call" });
   }
 });
 
-agentRouter.post("/:id/voice/calls/:callId/hang-up", async (req, res) => {
+agentRouter.post("/:id/codex-realtime/calls/:callId/stop", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   try {
-    const found = await hangUpAgentVoiceCall(
-      { orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator, io: req.app.get("io") as SocketServer },
-      { serverId: req.serverId!, userId: req.userId!, agentId: String(req.params.id), callId: String(req.params.callId) },
+    const found = await stopAgentCodexRealtimeCall(
+      { orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator },
+      {
+        serverId: req.serverId!,
+        userId: req.userId!,
+        agentId: String(req.params.id),
+        callId: String(req.params.callId),
+      },
     );
     if (!found) {
       refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
@@ -3101,73 +3055,8 @@ agentRouter.post("/:id/voice/calls/:callId/hang-up", async (req, res) => {
     }
     res.status(204).end();
   } catch (err) {
-    console.error("[agents] voice call hang-up failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to hang up" });
-  }
-});
-
-agentRouter.post("/:id/voice/calls/:callId/feedback", async (req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  const parsed = agentVoiceCallFeedbackRequestSchema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    refuse(res, 400, { code: "invalid_request", error: "Invalid voice call feedback payload." });
-    return;
-  }
-  try {
-    const result = await submitAgentVoiceCallFeedback({
-      serverId: req.serverId!,
-      userId: req.userId!,
-      agentId: String(req.params.id),
-      callId: String(req.params.callId),
-      rating: parsed.data.rating,
-      ...(parsed.data.tags ? { tags: parsed.data.tags } : {}),
-      ...(parsed.data.note !== undefined ? { note: parsed.data.note } : {}),
-    });
-    if (result.ok) {
-      res.status(204).end();
-      return;
-    }
-    if (result.code === "not_found") {
-      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
-    }
-    if (result.code === "voice_feedback_rate_limited") {
-      res.setHeader("Retry-After", String(result.retryAfterSeconds));
-      refuse(res, 429, {
-        code: "voice_feedback_rate_limited",
-        error: "Too many feedback submissions. Try again shortly.",
-        retryAfterSeconds: result.retryAfterSeconds,
-      });
-      return;
-    }
-    res.status(503).json({ code: "voice_feedback_unavailable", error: "Voice feedback isn't available right now." });
-  } catch (err) {
-    console.error("[agents] voice call feedback failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to submit voice call feedback" });
-  }
-});
-
-const VOICE_CALL_REFUSALS: Record<AgentVoiceCallRefusalCode, string> = {
-  voice_call_unavailable: "Calls aren't available right now.",
-  agent_offline: "The agent's Computer didn't answer. Send it a message instead.",
-  unsupported_runtime: "This agent can't take calls.",
-};
-
-// Raft voice (#wg-runtime-form:#22): who asked the agent side questions, when
-// and through which App (never the question or the answer), to the people who
-// may ask it. Every refusal is the unknown-agent 404.
-agentRouter.get("/:id/voice-questions", async (req, res) => {
-  try {
-    const questions = await listAgentVoiceQuestions({ serverId: req.serverId!, userId: req.userId!, agentId: String(req.params.id) });
-    if (!questions) {
-      refuse(res, 404, { code: "agent_not_found", error: "Agent not found." });
-      return;
-    }
-    res.setHeader("Cache-Control", "no-store");
-    res.json({ questions } satisfies AgentVoiceQuestionRecordList);
-  } catch (err) {
-    console.error("[agents] voice questions failed", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to list the agent's voice questions" });
+    console.error("[agents] codex realtime call stop failed", serializeErrorForLog(err));
+    res.status(500).json({ error: "Failed to stop the Codex Realtime call" });
   }
 });
 
@@ -3410,7 +3299,7 @@ agentRouter.put("/:id/hosted-runtime/model", async (req, res) => {
 
 /**
  * The gates opening an agent's lounge shares with finding it (below): the
- * flag, no Guest, an agent of this Server that isn't a personal assistant.
+ * flag, no Guest, an agent of this Server (never a removed personal assistant's row).
  * Answers the agent, or null once it has answered. Flag off: the request goes
  * on (next()), answered as a path no route takes.
  */
@@ -3472,7 +3361,7 @@ agentRouter.get("/:id/lounge", async (req, res, next) => {
  * Agent Lounge v0 (#proj-chat:#15): open the agent's lounge, creating it on
  * first open. Answered as an unknown route while agent_lounge_v0 is off for
  * this Server; 404 for an agent the caller cannot reach (another Server's,
- * deleted, or a personal assistant, which stays in its owner's DM). Guests cannot open one. Opening
+ * deleted, or a removed personal assistant's row). Guests cannot open one. Opening
  * does not join the caller; their first post does.
  */
 agentRouter.post("/:id/lounge", async (req, res, next) => {
@@ -4255,9 +4144,10 @@ agentRouter.get("/:id/channels", async (req, res) => {
   }
 });
 
-// Runtime form protocol v2 for editing: the same form create uses, plus this
-// agent's current values (writeOnly fields omitted). Clients never map a
-// stored runtimeConfig back to fields themselves.
+// Runtime form protocol v3 for editing: the same form create uses, plus this
+// agent's current values (writeOnly fields omitted). Requests without
+// `clientCapabilities=runtime_form.v3` are retired and answer 410
+// `runtime_form_v2_retired` (#wg-runtime-form:#20).
 agentRouter.get("/:id/runtime-form", async (req, res) => {
   try {
     const existing = await agentService.getAgent(req.params.id);
@@ -4269,11 +4159,15 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
       refuse(res, 403, EDIT_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
+    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
+    if (!isRuntimeFormV3Request(clientCapabilities)) {
+      refuse(res, 410, RUNTIME_FORM_V2_RETIRED_REFUSAL);
+      return;
+    }
     // The hydrated config, as the agent read, launch and the PATCH's `existing`
     // see it: older rows keep a Claude custom provider only in the envVars
     // launch mirrors, and the raw column would show it with a blank URL that
     // the save then cannot match.
-    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
     const hydrated = hydrateRuntimeConfig(existing);
     let body = buildRuntimeFormV2EditBody(existing.runtime, hydrated);
     if (body && existing.runtime === "builtin") {
@@ -4290,18 +4184,14 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
       body = withBuiltInEditVisibility(body, typed.presets, clientCapabilities, hydrated);
     }
     if (body && existing.runtime === "codex") {
-      if (isRuntimeFormV3Request(clientCapabilities)) {
-        const machine = existing.machineId ? await machineService.getMachine(asMachineId(existing.machineId)) : null;
-        const models = await codexSpeedModelsFor({
-          req,
-          res,
-          machine: machine && machine.serverId === req.serverId ? machine : null,
-        });
-        if (models === "handled") return;
-        body = withCodexSpeedVisibility(body, models);
-      } else {
-        body = withCodexSpeedVisibility(body, []);
-      }
+      const machine = existing.machineId ? await machineService.getMachine(asMachineId(existing.machineId)) : null;
+      const models = await codexSpeedModelsFor({
+        req,
+        res,
+        machine: machine && machine.serverId === req.serverId ? machine : null,
+      });
+      if (models === "handled") return;
+      body = withCodexSpeedVisibility(body, models);
       // Task #113: the Access field (and its value) only where codex_access_v0 is on for the agent's server.
       body = withCodexAccessVisibility(body, await codexAccessEnabled(existing.serverId, { cached: true }));
     }
@@ -4313,13 +4203,10 @@ agentRouter.get("/:id/runtime-form", async (req, res) => {
       });
       return;
     }
-    // runtime_form.v3: the same edit body in v3 shapes (services/runtimeFormV3).
-    if (isRuntimeFormV3Request(clientCapabilities)) {
-      body = await serveRuntimeFormV3(body, {
-        runtimeId: existing.runtime,
-        clientCapabilities,
-      });
-    }
+    body = await serveRuntimeFormV3(body, {
+      runtimeId: existing.runtime,
+      clientCapabilities,
+    });
     const locale = runtimeFormCopyLocale(req.get("accept-language"));
     setRuntimeFormCopyHeaders(res, locale);
     res.json(localizeRuntimeFormV2(body, locale));
@@ -4359,12 +4246,6 @@ agentRouter.patch("/:id", async (req, res) => {
       refuse(res, 403, MANAGED_BOT_AVATAR_FIXED_REFUSAL);
       return;
     }
-    // A personal assistant is always Ottie (name and avatar); its avatar is reserved for assistants.
-    const profileRefusal = assistantService.agentProfileWriteRefusal(existing, { displayName, avatarUrl });
-    if (profileRefusal) {
-      res.status(profileRefusal.status).json({ error: profileRefusal.error, code: profileRefusal.code });
-      return;
-    }
     let { runtimeConfig, formDefinitionRef } = req.body;
     let v2Submitted = false;
     let v2SubmittedReasoningEffort: unknown = null;
@@ -4392,6 +4273,14 @@ agentRouter.patch("/:id", async (req, res) => {
     if (description !== undefined && description !== null && (typeof description !== "string" || profileDescriptionTooLong(description, existing.description))) {
       refuse(res, 400, { code: "profile_description_invalid", error: `A new or changed description must be a string of at most ${PROFILE_DESCRIPTION_MAX_LENGTH} characters` });
       return;
+    }
+    // A display name is one line of visible text (oneLineName.ts), unless it is the stored one kept as it is.
+    if (typeof displayName === "string") {
+      const notOneLine = agentDisplayNameOneLineRefusal(displayName, existing.displayName);
+      if (notOneLine) {
+        refuse(res, 400, notOneLine);
+        return;
+      }
     }
     if (runtime !== undefined && typeof runtime !== "string") {
       refuse(res, 400, { code: "invalid_runtime", error: "Runtime must be a string" });
@@ -4569,12 +4458,6 @@ agentRouter.patch("/:id", async (req, res) => {
     }
     if (normalizedConfig?.runtimeConfig) {
       // Task #113: only a person who may edit the agent changes how Codex runs.
-      // Agent keys never reach this route today (requireAuth's assistant-as-owner
-      // allowlist has no entry for it); this holds if that ever changes.
-      if (req.viaAssistant && runtimeConfigCodexAccess(normalizedConfig.runtimeConfig) !== runtimeConfigCodexAccess(existingRuntimeConfig)) {
-        refuse(res, 403, CODEX_ACCESS_PERSON_ONLY_REFUSAL);
-        return;
-      }
       const codexAccessRefusal = await codexAccessSaveRefusal(
         req.app.get("agentOrchestrator") as AgentOrchestrator,
         existing.machineId,
@@ -4584,6 +4467,16 @@ agentRouter.patch("/:id", async (req, res) => {
       );
       if (codexAccessRefusal) {
         refuse(res, 409, codexAccessRefusal);
+        return;
+      }
+      const bottegaContextRefusal = await bottegaContextSaveRefusal(
+        req.app.get("agentOrchestrator") as AgentOrchestrator,
+        existing.machineId,
+        normalizedConfig.runtimeConfig,
+        existingRuntimeConfig,
+      );
+      if (bottegaContextRefusal) {
+        refuse(res, 409, bottegaContextRefusal);
         return;
       }
     }
@@ -4598,7 +4491,7 @@ agentRouter.patch("/:id", async (req, res) => {
       dropUncheckedServiceTier(normalizedConfig, existingRuntimeConfig);
     }
     const normalizedLaunch = normalizedConfig?.launch ?? null;
-    const switchAdmissionPolicy = normalizedLaunch && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime)
+    const switchAdmissionPolicy = normalizedLaunch && normalizedLaunch.runtime !== existing.runtime
       ? await resolveRuntimeAdmissionPolicy({ userId: req.userId!, serverId: req.serverId! })
       : null;
     if (normalizedLaunch && switchAdmissionPolicy && isRuntimeDeprecated(normalizedLaunch.runtime)) {
@@ -4610,7 +4503,7 @@ agentRouter.patch("/:id", async (req, res) => {
       return;
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    if (normalizedLaunch && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime) && runtimeNeedsReportingComputer(normalizedLaunch.runtime)) {
+    if (normalizedLaunch && normalizedLaunch.runtime !== existing.runtime && runtimeNeedsReportingComputer(normalizedLaunch.runtime)) {
       const machine = existing.machineId
         ? await machineService.getMachine(asMachineId(existing.machineId))
         : null;
@@ -4724,7 +4617,7 @@ agentRouter.patch("/:id", async (req, res) => {
           );
       }
     }
-    const runtimeChanged = normalizedLaunch !== null && !isSameRuntimeDuringPiSdkCutover(normalizedLaunch.runtime, existing.runtime);
+    const runtimeChanged = normalizedLaunch !== null && normalizedLaunch.runtime !== existing.runtime;
     // #proj-runtime:#80: Codex always drops its session on model switch
     // (`thread/resume` pins the model). Other runtimes drop their session on
     // model switch only when the agent's Computer advertises
@@ -4750,8 +4643,7 @@ agentRouter.patch("/:id", async (req, res) => {
       );
     const updateAgentRow = profileFieldsTouched || runtimeChanged || normalizedConfig !== null;
     const runtimeConfigChanged = normalizedRuntimeConfig !== null
-      && JSON.stringify(normalizeLegacyPiRuntimeConfig(normalizedRuntimeConfig))
-        !== JSON.stringify(normalizeLegacyPiRuntimeConfig(existingRuntimeConfig));
+      && JSON.stringify(normalizedRuntimeConfig) !== JSON.stringify(existingRuntimeConfig);
     const runtimeProfileIdentityChanged =
       runtimeChanged
       || (normalizedLaunch !== null && normalizedLaunch.model !== existing.model)
@@ -4845,7 +4737,7 @@ agentRouter.patch("/:id", async (req, res) => {
       return;
     }
     agentOrchestrator.evictCache(req.params.id);
-    broadcastAgentUpdated(req, req.serverId!, req.params.id, existing.assistantOwnerUserId);
+    broadcastAgentUpdated(req, req.serverId!, req.params.id);
     // Assigned inside the transaction callback, which TypeScript's narrowing cannot see.
     const roleChange = serverRoleChange as { previousRole: ServerRole; nextRole: ServerRole } | null;
     const io = req.app.get("io") as SocketServer | undefined;
@@ -4901,6 +4793,23 @@ agentRouter.patch("/:id", async (req, res) => {
     }
     const runtimeProfile = await agentRuntimeProfileService.getAgentRuntimeProfileSummary(req.params.id);
     const refreshed = await agentService.getAgent(req.params.id) ?? updated;
+    if (runtimeValuesChanged) {
+      const clearedClasses: FailedTurnFailureClass[] = ["ModelConfigError", "quota_exhausted", "BillingError"];
+      const prevSharedAuth = sharedCredentialsAuthRuntime({
+        runtime: existing.runtime ?? undefined,
+        runtimeConfig: existing.runtimeConfig,
+        envVars: existing.envVars,
+      });
+      const nextSharedAuth = sharedCredentialsAuthRuntime({
+        runtime: refreshed.runtime ?? undefined,
+        runtimeConfig: refreshed.runtimeConfig,
+        envVars: refreshed.envVars,
+      });
+      if (!nextSharedAuth || prevSharedAuth !== nextSharedAuth) {
+        clearedClasses.push("AuthError");
+      }
+      void markFailedTurnBlockerCleared(refreshed.id, clearedClasses, refreshed.serverId).catch(() => {});
+    }
     const projectedServerRole = await getActorServerRoleInServer(req.serverId!, "agent", refreshed.id);
     // task #1357 item 1: the answer replaces the client's copy, so it carries the
     // signal for the saved config, never the old one.
@@ -4987,11 +4896,6 @@ agentRouter.post("/:id/avatar", async (req, res) => {
       refuse(res, 403, MANAGED_BOT_AVATAR_FIXED_REFUSAL);
       return;
     }
-    // A personal assistant's avatar is always Ottie's.
-    if (agent.assistantOwnerUserId) {
-      refuse(res, 403, { code: assistantService.ASSISTANT_PROFILE_FIXED_CODE, error: assistantService.ASSISTANT_PROFILE_FIXED_ERROR });
-      return;
-    }
     const file = await runSingleAvatarUpload(avatarUpload, req);
     if (!file) {
       refuse(res, 400, { code: "avatar_file_required", error: "No file provided" });
@@ -5033,6 +4937,11 @@ agentRouter.post("/:id/avatar", async (req, res) => {
         errorCode: "PROFILE_AVATAR_TOO_LARGE",
         maxBytes: MAX_PROFILE_AVATAR_BYTES,
       });
+      return;
+    }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
       return;
     }
     if (err.message?.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
@@ -5152,7 +5061,7 @@ agentRouter.get("/:id/migration", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", migrationForbidden("see where it is moving", agent));
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("see where it is moving"));
       return;
     }
 
@@ -5169,6 +5078,37 @@ agentRouter.get("/:id/migration", async (req, res) => {
   }
 });
 
+// #wg-agent-migration:#36: the migrate dialog's target picker. Same gate as
+// starting a move of this agent (and its status read).
+agentRouter.get("/:id/migration-targets", async (req, res) => {
+  try {
+    const agent = await agentService.getAgent(req.params.id, true);
+    if (!agent || agent.serverId !== req.serverId || agent.deletedAt) {
+      sendMigrationError(res, 404, "AGENT_NOT_FOUND", "Agent not found");
+      return;
+    }
+    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("move it"));
+      return;
+    }
+    const built = await buildAgentMigrationTargets({
+      serverId: req.serverId!,
+      agentId: agent.id,
+      viewerUserId: req.userId!,
+      orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator | undefined,
+      now: currentDate(),
+    });
+    if ("failure" in built) {
+      sendMigrationError(res, built.failure.status, built.failure.code, built.failure.error, built.failure.details);
+      return;
+    }
+    res.json(built.response satisfies AgentMigrationTargetsResponse);
+  } catch (err) {
+    console.error("[agents] migration targets error:", serializeErrorForLog(err));
+    sendMigrationError(res, 500, "MIGRATION_STATUS_FAILED", "Failed to list the Computers this agent can move to");
+  }
+});
+
 // Close the agent's ended-failed migration card on its profile. Same gate as
 // the status read; the ref and revision the person saw guard it like a cancel.
 agentRouter.post("/:id/migration/dismiss", async (req, res) => {
@@ -5179,7 +5119,7 @@ agentRouter.post("/:id/migration/dismiss", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", migrationForbidden("dismiss its move", agent));
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("dismiss its move"));
       return;
     }
     const migrationRefResult = agentMigrationSupportRefSchema.safeParse(req.body?.migrationRef);
@@ -5229,6 +5169,35 @@ agentRouter.post("/:id/migration/dismiss", async (req, res) => {
   }
 });
 
+// POST /api/agents/:id/external-agent-login/cancel
+//
+// Cancel the waiting login of an agent made from an agent:create_external
+// card, from the agent's page (#raft-architecture:#64; Tenny 73850d09): the
+// person who confirmed the card or a server owner/admin, whether or not they
+// can see the card's conversation (externalAgentCardService
+// .cancelExternalAgentLogin). Works with the card flag off: it only narrows.
+// No body. 200 `{ login: "cancelled", alreadyCancelled }`; 404
+// `handoff_not_found` (no waiting handoff for this agent that this person may
+// cancel); 409 `handoff_claimed` / `handoff_expired`.
+agentRouter.post("/:id/external-agent-login/cancel", async (req, res) => {
+  try {
+    const { cancelExternalAgentLogin } = await import("../services/externalAgentCardService");
+    const out = await cancelExternalAgentLogin({
+      serverId: req.serverId!,
+      userId: req.userId!,
+      agentId: String(req.params.id),
+      io: (req.app.get("io") as SocketServer | undefined) ?? null,
+    });
+    res.json({ login: out.state, alreadyCancelled: out.alreadyCancelled });
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to cancel the agent's login", logPrefix: "[agents] external agent login cancel error:", err });
+  }
+});
+
 agentRouter.post("/:id/migration/cancel", async (req, res) => {
   try {
     const agent = await agentService.getAgent(req.params.id, true);
@@ -5237,7 +5206,7 @@ agentRouter.post("/:id/migration/cancel", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", migrationForbidden("cancel its move", agent));
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("cancel its move"));
       return;
     }
     if (req.body && Object.prototype.hasOwnProperty.call(req.body, "migrationId")) {
@@ -5361,7 +5330,7 @@ agentRouter.post("/:id/migration/confirm-hosted", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", migrationForbidden("confirm its move to the cloud", agent));
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("confirm its move to the cloud"));
       return;
     }
     if (!await hostedAgentMigrationEnabled(req)) {
@@ -5415,12 +5384,7 @@ agentRouter.post("/:id/migrate", async (req, res) => {
       return;
     }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, subjectAgent, "migrateAgents")) {
-      sendMigrationError(res, 403, "not_supported", migrationForbidden("move it", subjectAgent));
-      return;
-    }
-    // A personal assistant is never on a machine (agents_assistant_not_on_machine), so it has nothing to move.
-    if (subjectAgent.assistantOwnerUserId) {
-      sendMigrationError(res, 409, "not_supported", new AssistantCannotUseComputerError().message);
+      sendMigrationError(res, 403, "not_supported", migrationForbidden("move it"));
       return;
     }
 
@@ -5524,7 +5488,6 @@ agentRouter.post("/:id/migrate", async (req, res) => {
         agentId: validatedMigration.agentId,
         revokedSourceMachineId: validatedMigration.revokedSourceMachineId,
         targetMachineId: validatedMigration.targetMachineId,
-        assistantOwnerUserId: subjectAgent.assistantOwnerUserId,
         now,
       });
       return;
@@ -5533,48 +5496,44 @@ agentRouter.post("/:id/migrate", async (req, res) => {
     // Preserve the existing owner/admin, target, capability,
     // online, and active-migration error precedence. The paywall is the final
     // start-only gate before any transport is provisioned or grant is minted.
-    const started = await provisionComputerMigrationStart({
+    // The person and the time are the operator event's. The event is shown to
+    // the agent's creator (operator-events): it records the collapsed answer
+    // only (`not_ready` for any refusing one) and whether the move went past
+    // it; the answer itself goes to the trace (Warden 6b9ac0bd, Tenny ef4c5c18).
+    const refused = preflight !== null && runtimePreflightRefuses(preflight.result);
+    const overridden = refused && preflightStart.override;
+    const launched = await launchComputerMigration({
       serverId: req.serverId!,
       validated: validatedMigration,
       initiatedByUserId: req.userId!,
       actorFence: { serverId: req.serverId!, userId: req.userId!, capability: "migrateAgents" },
       leaveOut: leaveOut.leaveOut,
       provisioner: getMigrationTransferProvisioner(req),
+      orchestrator: agentOrchestrator,
+      io: req.app.get("io") as SocketServer | undefined,
       now,
+      onProvisioned: (provisioning) => {
+        if (!preflight) return;
+        recordTraceEvent("server.agent_migration.preflight", {
+          agent_id: validatedMigration.agentId,
+          migration_ref: provisioning.migration.supportRef,
+          preflight: preflight.result.kind,
+          source: preflight.source,
+          ...(preflight.storedSignedIn ? { stored_signed_in: true } : {}),
+          outcome: overridden ? "overridden" : "started",
+        });
+      },
+      operatorEventDetails: {
+        ...(preflight ? { preflight: agentMigrationPreflightShown(preflight.result, false).kind as "usable" | "unverified" | "no_sign_in" | "not_ready" } : {}),
+        ...(overridden ? { preflightOverride: true } : {}),
+      },
     });
-    if ("failure" in started) {
-      if ("planRequired" in started.failure) notePaywallHit(req, "agent_migration");
-      sendMigrationError(res, started.failure.status, started.failure.code, started.failure.error);
+    if ("failure" in launched) {
+      if ("planRequired" in launched.failure) notePaywallHit(req, "agent_migration");
+      sendMigrationError(res, launched.failure.status, launched.failure.code, launched.failure.error);
       return;
     }
-
-    const provisioning = started.provisioning;
-    const io = req.app.get("io") as SocketServer | undefined;
-    await emitAgentMigrationUpdated(io, provisioning.migration);
-    // The person and the time are the event's. The event is shown to the agent's
-    // creator (operator-events): it records the collapsed answer only (`not_ready`
-    // for any refusing one) and whether the move went past it; the answer itself
-    // goes to the trace (Warden 6b9ac0bd, Tenny ef4c5c18).
-    const refused = preflight !== null && runtimePreflightRefuses(preflight.result);
-    const overridden = refused && preflightStart.override;
-    if (preflight) {
-      recordTraceEvent("server.agent_migration.preflight", {
-        agent_id: validatedMigration.agentId,
-        migration_ref: provisioning.migration.supportRef,
-        preflight: preflight.result.kind,
-        source: preflight.source,
-        ...(preflight.storedSignedIn ? { stored_signed_in: true } : {}),
-        outcome: overridden ? "overridden" : "started",
-      });
-    }
-    await recordOperatorAction(req, { id: provisioning.migration.agentId, serverId: req.serverId! }, "migration_started", {
-      fromMachineId: provisioning.source.machineId,
-      toMachineId: provisioning.target.machineId,
-      migrationRef: provisioning.migration.supportRef,
-      ...(preflight ? { preflight: agentMigrationPreflightShown(preflight.result, false).kind as "usable" | "unverified" | "not_ready" } : {}),
-      ...(overridden ? { preflightOverride: true } : {}),
-    });
-    const leaseFailure = await sendComputerMigrationLeases({ io, orchestrator: agentOrchestrator, provisioning });
+    const { provisioning, leaseFailure } = launched;
     if (leaseFailure) {
       sendMigrationError(res, leaseFailure.status, leaseFailure.code, leaseFailure.error);
       return;
@@ -5644,7 +5603,7 @@ agentRouter.post("/:id/migrate", async (req, res) => {
 async function placeAgentWithoutSourceOnTarget(
   req: Request,
   res: Response,
-  input: { agentId: string; revokedSourceMachineId: string | null; targetMachineId: string; assistantOwnerUserId: string | null; now: Date },
+  input: { agentId: string; revokedSourceMachineId: string | null; targetMachineId: string; now: Date },
 ): Promise<void> {
   let result: agentMigrationService.AgentPlacementWithoutSourceResult;
   try {
@@ -5658,10 +5617,6 @@ async function placeAgentWithoutSourceOnTarget(
   } catch (err) {
     if (err instanceof MachineKeyRevokedError) {
       sendMigrationError(res, 409, "MIGRATION_TARGET_COMPUTER_DETACHED", err.message);
-      return;
-    }
-    if (err instanceof AssistantCannotUseComputerError) {
-      sendMigrationError(res, 409, "not_supported", err.message);
       return;
     }
     throw err;
@@ -5678,7 +5633,7 @@ async function placeAgentWithoutSourceOnTarget(
   agentOrchestrator?.evictCache?.(input.agentId);
   // Runner credentials minted by any other Machine were revoked: close their open streams.
   await broadcastAgentCredentialRevocation(input.agentId);
-  broadcastAgentUpdated(req, req.serverId!, input.agentId, input.assistantOwnerUserId);
+  broadcastAgentUpdated(req, req.serverId!, input.agentId);
   // task #1357 item 1: another Computer: the Raft-defaults signal changes.
   await agentOrchestrator?.notifyModelLimitsChanged?.({ agentIds: [input.agentId] });
   res.json({
@@ -5958,20 +5913,6 @@ agentRouter.post("/:id/start", async (req, res) => {
       refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
-    // A personal assistant an admin paused: its owner's Start lifts the pause
-    // (a hosted assistant has nothing else to start; the next wake runs it).
-    let resumed = false;
-    if (agent.assistantOwnerUserId) {
-      resumed = await withFencedAgentAuthority(req.serverId!, req.userId!, agent.id, "controlAgentRuntime", (tx) => resumeAssistant(tx, agent.id));
-      recordTraceEvent("server.assistant.resume", { agent_id: agent.id, actor_user_id: req.userId!, resumed });
-      // The agent payload no longer shows the pause: clients re-read it.
-      if (resumed) broadcastAgentUpdated(req, req.serverId!, agent.id, agent.assistantOwnerUserId);
-      if (isExternalAgentRuntime(agent.runtime)) {
-        if (resumed) await recordOperatorAction(req, agent, "start");
-        res.json({ ok: true, resumed });
-        return;
-      }
-    }
     if (isExternalAgentRuntime(agent.runtime)) {
       respondExternalManagedLifecycleUnsupported(res);
       return;
@@ -6073,7 +6014,7 @@ agentRouter.post("/:id/start", async (req, res) => {
   } catch (err: any) {
     if (err instanceof FencedAuthorizationDeniedError) {
       if (err.reason === "not_found") refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
-      else refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
+      else refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
     if (
@@ -6120,32 +6061,11 @@ agentRouter.post("/:id/stop", async (req, res) => {
     }
     // Stopping an agent is a server owner/admin's (or its creator's) call;
     // members keep restart, reset session and Stop turn (cindyz, 2026-10-29).
-    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "stopAgents", { stop: true })) {
+    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "stopAgents")) {
       refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can stop it." });
       return;
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
-    // A personal assistant: its owner stops the turn; a server owner/admin
-    // pauses it (and the owner is told). One path with a channel's stop-all.
-    if (agent.assistantOwnerUserId) {
-      const stopped = await stopAssistant({
-        io: req.app.get("io") as SocketServer | undefined,
-        orchestrator: agentOrchestrator,
-        serverId: req.serverId!,
-        agent: { ...agent, assistantOwnerUserId: agent.assistantOwnerUserId },
-        actorUserId: req.userId!,
-      });
-      if (stopped.ok) {
-        if (stopped.paused) await recordOperatorAction(req, agent, "stop");
-        else if (stopped.result === "interrupted") await recordOperatorAction(req, agent, "turn_stopped");
-        res.json({ ok: true, result: stopped.result, paused: stopped.paused, ...(stopped.appliesOnReconnect ? { appliesOnReconnect: true } : {}) });
-      } else if (stopped.code === "not_hosted") {
-        respondExternalManagedLifecycleUnsupported(res);
-      } else {
-        res.status(503).json({ error: "Couldn't stop the agent's current turn. Try again.", code: "hosted_stop_failed", paused: stopped.paused });
-      }
-      return;
-    }
     if (isExternalAgentRuntime(agent.runtime)) {
       // A hosted agent: the provider interrupts the running turn, the agent stays.
       const hosted = await stopHostedAgentTurn(agent.id, agent.serverId);
@@ -6163,13 +6083,14 @@ agentRouter.post("/:id/stop", async (req, res) => {
     // `owner_stop` (it also stops the agent's `raft proc` jobs).
     const stopped = await agentOrchestrator.stopAgent(req.params.id, "manual", { daemonReason: "owner_stop" });
     await recordOperatorAction(req, agent, "stop");
+    void clearAllFailedTurnsForAgent(req.params.id, "stopped", agent.serverId).catch(() => {});
     // Undelivered: the agent is recorded stopped and its Computer stops it
     // when it reconnects.
     res.json(stopped?.delivered === false ? { ok: true, appliesOnReconnect: true } : { ok: true });
   } catch (err) {
     if (err instanceof FencedAuthorizationDeniedError) {
       if (err.reason === "not_found") refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
-      else refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
+      else refuse(res, 403, { code: "insufficient_role", error: "Only this agent's creator or a server owner or admin can stop it." });
       return;
     }
     res.status(500).json({ error: "Failed to stop agent" });
@@ -6198,23 +6119,6 @@ agentRouter.post("/:id/interrupt-turn", async (req, res) => {
     ...extra,
   });
   try {
-    // Someone else's assistant: a server owner/admin's Stop turn is the assistant Stop (pause, trace, owner told).
-    if (agent.assistantOwnerUserId && agent.assistantOwnerUserId !== req.userId) {
-      const stopped = await stopAssistant({
-        io: req.app.get("io") as SocketServer | undefined,
-        orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-        serverId: req.serverId!,
-        agent: { ...agent, assistantOwnerUserId: agent.assistantOwnerUserId },
-        actorUserId: req.userId!,
-      });
-      trace(stopped.ok ? stopped.result : stopped.code, { assistant_paused: stopped.paused });
-      if (stopped.ok && stopped.paused) await recordOperatorAction(req, agent, "stop");
-      else if (stopped.ok && stopped.result === "interrupted") await recordOperatorAction(req, agent, "turn_stopped");
-      if (stopped.ok) res.json({ outcome: stopped.result, paused: stopped.paused });
-      else if (stopped.code === "not_hosted") respondExternalManagedLifecycleUnsupported(res);
-      else res.status(503).json({ error: "Couldn't stop the agent's current turn. Try again.", code: "hosted_stop_failed", paused: stopped.paused });
-      return;
-    }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "controlAgentRuntime")) {
       refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
@@ -6260,11 +6164,117 @@ agentRouter.post("/:id/interrupt-turn", async (req, res) => {
     if (error instanceof FencedAuthorizationDeniedError) {
       trace("forbidden");
       if (error.reason === "not_found") refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
-      else refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
+      else refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
     trace("error");
     res.status(500).json({ error: "Failed to stop the agent's current turn" });
+  }
+});
+
+// #proj-runtime:#139: manager-only HTTP diagnostic detail read for a failed turn.
+// `rawDetail` is never included on WebSocket payloads or non-manager reads.
+agentRouter.get("/:id/failed-turns/:turnId/detail", async (req, res) => {
+  try {
+    const turnId = req.params.turnId;
+    if (!isFailedTurnUuid(turnId)) {
+      refuse(res, 404, { code: "failed_turn_not_found", error: "Failed turn not found" });
+      return;
+    }
+    const agent = await agentService.getAgent(req.params.id);
+    if (!agent || agent.serverId !== req.serverId) {
+      refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+      return;
+    }
+    if (!await isFailedTurnNoticeEnabledForServer(agent.serverId)) {
+      refuse(res, 404, { code: "failed_turn_not_found", error: "Failed turn not found" });
+      return;
+    }
+    if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "editAgents")) {
+      refuse(res, 403, EDIT_AGENTS_FORBIDDEN_REFUSAL);
+      return;
+    }
+    const detail = await getManagerFailedTurnDetail(agent.id, turnId);
+    if (!detail) {
+      refuse(res, 404, { code: "failed_turn_not_found", error: "Failed turn not found" });
+      return;
+    }
+    res.json(detail);
+  } catch {
+    res.status(500).json({ error: "Failed to read failed turn diagnostic detail" });
+  }
+});
+
+// #proj-runtime:#139: idempotent manual Retry for an agent's failed turn.
+// Anyone who passes `canUserPostToChannel` in the clicked conversation may press Retry.
+agentRouter.post("/:id/failed-turns/:turnId/retry", async (req, res) => {
+  try {
+    const turnId = req.params.turnId;
+    if (!isFailedTurnUuid(turnId)) {
+      refuse(res, 400, { code: "invalid_turn_id", error: "Invalid turnId" });
+      return;
+    }
+    const body = (req.body ?? {}) as { channelId?: unknown; parentMessageId?: unknown };
+    if (!isFailedTurnUuid(body.channelId)) {
+      refuse(res, 400, { code: "invalid_channel_id", error: "channelId is required" });
+      return;
+    }
+    let parentMessageId: string | null = null;
+    if (body.parentMessageId !== undefined && body.parentMessageId !== null) {
+      if (!isFailedTurnUuid(body.parentMessageId)) {
+        refuse(res, 400, { code: "invalid_parent_message_id", error: "Invalid parentMessageId" });
+        return;
+      }
+      parentMessageId = body.parentMessageId;
+    }
+    // Ensure the clicked conversation belongs to the caller's active server context.
+    const clickedChannel = await channelService.getChannel(body.channelId);
+    if (!clickedChannel || clickedChannel.serverId !== req.serverId) {
+      refuse(res, 404, { code: "channel_not_found", error: "Channel not found" });
+      return;
+    }
+    const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
+    const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
+    const outcome = await retryAgentFailedTurn({
+      agentId: req.params.id,
+      turnId,
+      channelId: clickedChannel.id,
+      parentMessageId,
+      userId: req.userId!,
+      callerServerId: req.serverId!,
+      callerRole: callerRole ?? null,
+      checkComputer: (machineId) => agentOrchestrator.checkFailedTurnRetryComputer(machineId),
+      dispatchRetry: (dispatchInput) => agentOrchestrator.dispatchFailedTurnRetry(dispatchInput),
+    });
+    switch (outcome.kind) {
+      case "retrying":
+      case "already_retrying":
+      case "already_cleared":
+        res.json({ status: outcome.kind, turnId: outcome.turnId });
+        return;
+      case "feature_disabled":
+        refuse(res, 404, { code: "feature_disabled", error: "Failed turn retry is not enabled" });
+        return;
+      case "not_found":
+        refuse(res, 404, { code: outcome.code, error: outcome.error });
+        return;
+      case "forbidden":
+        refuse(res, 403, { code: outcome.code, error: outcome.error });
+        return;
+      case "conflict":
+        refuse(res, 409, { code: outcome.code, error: outcome.error });
+        return;
+      case "computer_offline":
+        res.status(503).json({ code: "computer_offline", error: "Agent's computer is offline" });
+        return;
+      case "rate_limited":
+        setRequestTraceRateLimiter(res, "agent_failed_turn_retry");
+        res.setHeader("Retry-After", String(outcome.retryAfterSeconds));
+        refuse(res, 429, { code: "retry_rate_limited", error: "Agent was retried several times just now. Try again in a few minutes." });
+        return;
+    }
+  } catch {
+    res.status(500).json({ error: "Failed to retry agent turn" });
   }
 });
 
@@ -6289,12 +6299,6 @@ agentRouter.post("/:id/subagents/:taskId/interrupt", async (req, res) => {
     outcome,
   });
   try {
-    // Someone else's assistant: its owner only, as for its other controls.
-    if (agent.assistantOwnerUserId && agent.assistantOwnerUserId !== req.userId) {
-      trace("forbidden");
-      refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
-      return;
-    }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "controlAgentRuntime")) {
       trace("forbidden");
       refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
@@ -6329,11 +6333,54 @@ agentRouter.post("/:id/subagents/:taskId/interrupt", async (req, res) => {
     if (error instanceof FencedAuthorizationDeniedError) {
       trace("forbidden");
       if (error.reason === "not_found") refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
-      else refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
+      else refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
       return;
     }
     trace("error");
     res.status(500).json({ error: "Failed to stop the sub-agent" });
+  }
+});
+
+// ── The Screen view in Activity: an agent's last screen (docs/contracts/agent-screen.md) ──
+
+const AGENT_SCREEN_OFF_REFUSAL: RefusalInput = { code: "agent_screen_off", error: "The Screen view is not on for this server." };
+
+/**
+ * `GET /api/agents/:id/screen`: the agent's last screen, for whoever may read
+ * its activity log (canInspectAgentPrivateSurfaces, the agent of this server
+ * only: another server's member is refused, as anywhere else), behind
+ * agent_runtime_oar_bottega (off: 404 agent_screen_off, and nothing stored is
+ * read). Only a screen (a Redis key, 24-hour TTL) of the agent's current
+ * Computer and session; an archived agent's, another Computer's or session's,
+ * or none: 200 `none`, also with Redis down or slow. Pull only: the view reads
+ * it on open and every 10 s while open; no socket event carries it.
+ */
+agentRouter.get("/:id/screen", async (req, res) => {
+  try {
+    const agent = await agentService.getAgent(req.params.id, true);
+    if (!agent || agent.serverId !== req.serverId) {
+      refuse(res, 404, AGENT_NOT_FOUND_REFUSAL);
+      return;
+    }
+    if (!await canInspectAgentPrivateSurfaces(req.serverId!, req.userId!, agent)) {
+      refuse(res, 403, VIEW_AGENT_ACTIVITY_FORBIDDEN_REFUSAL);
+      return;
+    }
+    let on = false;
+    try {
+      on = (await evaluateFeatureFlag({ key: AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, serverId: agent.serverId })).enabled === true;
+    } catch {
+      on = false;
+    }
+    if (!on) {
+      refuse(res, 404, AGENT_SCREEN_OFF_REFUSAL);
+      return;
+    }
+    res.set("Cache-Control", "private, no-store");
+    // Live state decides, not only the deletes: an archived agent, or a screen of another Computer or session, is no screen.
+    res.json(await readAgentScreen(agent.id, { machineId: agent.machineId ?? null, sessionId: agent.sessionId ?? null, deletedAt: agent.deletedAt }) satisfies AgentScreenReadResponse);
+  } catch {
+    res.status(500).json({ error: "Failed to load the agent's screen" });
   }
 });
 
@@ -6362,11 +6409,24 @@ async function workerObjectChannelId(serverId: string, agentId: string, object: 
  * less its `reportedAt`), so a skewed Computer clock moves nothing.
  */
 function withWorkerLiveness(row: WorkersSnapshotWireRow, snapshotReportedAt: string, receivedAt: string, nowMs: number): WorkersReadRow {
-  if (!row.lastEventAt || (row.doing !== "model" && row.doing !== "tool")) return row;
   const offsetMs = Date.parse(receivedAt) - Date.parse(snapshotReportedAt);
+  // `noOutputForMs` (worker-observed-v1): from the daemon's `lastOutputAt`, shifted the same way; the daemon sends no
+  // duration. No `lastOutputAt` (not observed): none, never "no output".
+  const noOutputMs = row.lastOutputAt ? Math.max(0, nowMs - (Date.parse(row.lastOutputAt) + offsetMs)) : Number.NaN;
+  const withOutput: WorkersReadRow = Number.isFinite(noOutputMs) ? { ...row, noOutputForMs: noOutputMs } : row;
+  if (!row.lastEventAt || (row.doing !== "model" && row.doing !== "tool")) return withOutput;
   const silentMs = Math.max(0, nowMs - (Date.parse(row.lastEventAt) + offsetMs));
-  if (!Number.isFinite(silentMs)) return row;
-  return row.doing === "model" ? { ...row, stalled: silentMs >= WORKER_QUIET_AFTER_MS } : { ...row, inToolForMs: silentMs };
+  if (!Number.isFinite(silentMs)) return withOutput;
+  return row.doing === "model" ? { ...withOutput, stalled: silentMs >= WORKER_QUIET_AFTER_MS } : { ...withOutput, inToolForMs: silentMs };
+}
+
+/**
+ * The snapshot's `computer` (cores, load) for this read: only to a viewer who may see the server's Computers
+ * (`viewMachines`, the machine list's and sync's rule: not a Guest); anyone else gets the rows without it. Every
+ * role that passes the panel's gate today has it (a Guest is refused the panel): this keeps it so if that changes.
+ */
+function workersComputerForViewer(computer: WorkersSnapshotComputer | undefined, viewerSeesComputers: boolean): { computer?: WorkersSnapshotComputer } {
+  return computer && viewerSeesComputers ? { computer } : {};
 }
 
 /** The row's `waitingFrom`: the sender of the oldest waiting message its Worker (its launch) holds, when the daemon named one. */
@@ -6430,8 +6490,10 @@ agentRouter.get("/:id/workers", async (req, res) => {
       return;
     }
     const rows = stored.snapshot.workers.filter((row) => row.agentId === agent.id);
-    // Each conversation the rows name (#22: a row's holdings too), once each, one at a time (at most 10 rows
-    // per agent, the snapshot's cap), then one batched visibility read for the viewer: no per-row access check.
+    // How many of its rows the snapshot's caps dropped (a count only: nothing of them is kept); 0 normally.
+    const omitted = stored.omitted?.[agent.id] ?? 0;
+    // Each conversation the rows name (#22: a row's holdings too), once each, one at a time (at most
+    // WORKERS_SNAPSHOT_MAX_ROWS_PER_AGENT rows, the snapshot's cap), then one batched visibility read for the viewer: no per-row access check.
     // Tenny (d8a7b2b0): what each row's launch has held by its events too, for its Worker's own words.
     const held = await readLaunchesHeld(agent.id, rows.flatMap((row) => (row.launchId ? [row.launchId] : [])), Date.now());
     const objects = [...workerRowsObjects(rows), ...workerRowsHeldObjects(rows, held)];
@@ -6443,17 +6505,23 @@ agentRouter.get("/:id/workers", async (req, res) => {
     const waiting = workerWaitingForViewer(stored.snapshot.waiting, reads);
     const nowMs = Date.now();
     const ageMs = Math.max(0, nowMs - Date.parse(stored.receivedAt));
+    const seesComputers = stored.snapshot.computer
+      ? await actorHasServerCapabilityInServer(agent.serverId, "user", req.userId!, "viewMachines")
+      : false;
     res.json({
       status: "known",
       receivedAt: stored.receivedAt,
       ageMs,
       stale: ageMs > WORKERS_SNAPSHOT_STALE_MS,
       // The nudge's digest (all the agent's rows, hidden ones too): the web skips a nudge for what it has.
-      digest: workersRowsDigest(rows),
+      digest: workersRowsDigest(rows, omitted),
+      // The panel's "N more not shown": a count, never a name or a conversation of a dropped row.
+      omitted,
       // A stale snapshot says nothing about now: no stall or time in a tool is made up from it.
       // A row only for a viewer of its first conversation (one with none: this gate's); its holdings only the ones they
       // read (#22); its progress line only for a reader of all its launch has held (Tenny).
       workers: workerRowsForViewer(rows, held, reads).map((row) => withWaitingFrom(ageMs > WORKERS_SNAPSHOT_STALE_MS ? row : withWorkerLiveness(row, stored.snapshot.reportedAt, stored.receivedAt, nowMs), waiting)),
+      ...workersComputerForViewer(stored.snapshot.computer, seesComputers),
     } satisfies WorkersReadResponse);
   } catch {
     res.status(500).json({ error: "Failed to load the agent's Workers" });
@@ -6543,8 +6611,7 @@ agentRouter.get("/:id/workers/:launchId/timeline", async (req, res) => {
 
 /**
  * `POST /api/agents/:id/workers/:worker/stop`: a person's Stop of one Worker,
- * with a sub-agent's Stop's authority (a personal assistant's owner only, else
- * controlAgentRuntime). 409 with a reason when the Computer is offline, its
+ * with a sub-agent's Stop's authority (controlAgentRuntime). 409 with a reason when the Computer is offline, its
  * snapshot is stale or it predates the Stop; idempotent (`not_found` for one
  * that already ended). Every attempt past the checks is audited.
  */
@@ -6575,11 +6642,6 @@ agentRouter.post("/:id/workers/:worker/stop", async (req, res) => {
     metadata: { agentId: agent.id, machineId: agent.machineId ?? null, worker, result },
   });
   try {
-    if (agent.assistantOwnerUserId && agent.assistantOwnerUserId !== req.userId) {
-      trace("forbidden");
-      refuse(res, 403, ASSISTANT_OWNER_ONLY_ERROR);
-      return;
-    }
     if (!await currentUserCanActOnAgent(req.serverId!, req.userId!, agent, "controlAgentRuntime")) {
       trace("forbidden");
       refuse(res, 403, CONTROL_AGENTS_FORBIDDEN_REFUSAL);
@@ -6672,6 +6734,9 @@ agentRouter.post("/:id/reset", async (req, res) => {
       return null;
     });
     await recordOperatorAction(req, agent, mode === "restart" ? "restart" : mode === "session" ? "reset_session" : "reset_full", { resetStartedAt }, resetId);
+    if (mode === "session" || mode === "full") {
+      void handleAgentSessionResetFailedTurns(req.params.id, agent.serverId).catch(() => {});
+    }
     void agentOrchestrator.resetAgent(req.params.id, mode, {
       terminalControl: "human_reset",
       revokeRunnerCredentials: { actorUserId: req.userId!, resetId, ...(resetStartedAt ? { resetStartedAt } : {}) },
@@ -6698,8 +6763,7 @@ agentRouter.post("/:id/reset", async (req, res) => {
 /**
  * The archive (delete) of one agent by the requesting person, re-authorized
  * inside the write transaction (`deleteAgents`, or the person who created it).
- * Shared by `DELETE /api/agents/:id` and "my assistant" (RFC 075 v4); callers
- * have already stopped a Computer-run agent.
+ * For `DELETE /api/agents/:id`; callers have already stopped a Computer-run agent.
  */
 async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice: AgentArchiveWorkspaceChoice): Promise<void> {
   const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
@@ -6707,26 +6771,12 @@ async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice
   // effect whose ordering is task #93's contract. Cache eviction happens after commit.
   // Hosted runtime: the agent's credentials are revoked inside this transaction, before the
   // provisioning worker can issue the provider DELETE (it only sees the tombstone after commit).
-  const { hostedDeletion, archive, assistantOwnerUserId, releasedTaskIds } = await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "deleteAgents", async (tx, lockedRole) => {
-    // The archive's and the hosted deletion's credential revocations are one operation.
-    const audit = { actorRole: lockedRole, operationId: newAuditOperationId() };
-    // Re-checked under the agent row lock taken by the fence.
-    if (await agentMigrationService.getActiveAgentMigration(agentId, tx)) {
-      throw new AgentArchiveError("archive_migration_active", 409, "This agent is being migrated. Wait for the migration to finish or cancel it first.");
-    }
-    // An App-managed bot lives and goes with its App installation; archived
-    // here, a later re-add of the bot would meet a deleted agent.
-    const [managed] = await tx.select({ installId: agents.managedByAppInstallId, assistantOwnerUserId: agents.assistantOwnerUserId }).from(agents).where(eq(agents.id, agentId)).limit(1);
-    if (managed?.installId) {
-      throw new AgentArchiveError(APP_BOT_LIFECYCLE_MANAGED.code, 409, APP_BOT_LIFECYCLE_MANAGED.message);
-    }
-    // Before deleteAgent clears daemon_id: the archive remembers the Computer.
-    const archive = await recordAgentArchive(tx, { agentId, userId: req.userId!, choice: workspaceChoice, audit });
-    const { releasedTaskIds } = await agentService.deleteAgent(agentId, { executor: tx });
-    return { hostedDeletion: await beginProvisionedAgentDeletion(tx, agentId, req.userId!, audit), archive, assistantOwnerUserId: managed?.assistantOwnerUserId ?? null, releasedTaskIds };
-  });
+  const { hostedDeletion, archive, releasedTaskIds, jointAudienceChannelIds } = await withFencedAgentAuthority(req.serverId!, req.userId!, agentId, "deleteAgents", (tx, lockedRole) =>
+    // The archive's and the hosted deletion's credential revocations are one operation; the
+    // migration check runs under the agent row lock the fence took.
+    archiveAgentInTransaction(tx, { agentId, userId: req.userId!, choice: workspaceChoice, audit: { actorRole: lockedRole, operationId: newAuditOperationId() } }));
   if (hostedDeletion) kickAgentRuntimeProvisionWorker();
-  emitAgentArchiveUpdated(req.app.get("io"), archive, assistantOwnerUserId);
+  emitAgentArchiveUpdated(req.app.get("io"), archive);
   if (archive.pendingOp) void agentOrchestrator.dispatchPendingAgentArchiveOps?.().catch(() => {});
   kickAppNotificationDelivery();
   agentOrchestrator.evictCache(agentId);
@@ -6734,9 +6784,12 @@ async function archiveAgentAsUser(req: Request, agentId: string, workspaceChoice
   // After commit: the agent's sk_agent_* credentials are now unusable; close
   // its open wake-hint streams on every replica.
   await broadcastAgentCredentialRevocation(agentId);
-  // Notify all clients in this server (a personal assistant: only its owner's).
+  // Notify all clients in this server.
   const io = req.app.get("io");
-  io?.to(agentEventRoom(req.serverId!, assistantOwnerUserId)).emit("agent:deleted", { agentId });
+  // null: hideUnfindableAgentsInPath never lets a legacy assistant row reach here.
+  io?.to(agentEventRoom(req.serverId!, null)).emit("agent:deleted", { agentId });
+  // Other servers' clients that saw it through a joint channel: drop and re-resolve it (they learn it was deleted).
+  emitAgentInvalidatedToJointRooms(io, agentId, jointAudienceChannelIds);
   // The tasks it had claimed are unclaimed now: every list, page and card showing them. Not awaited: a
   // long-lived agent's claims include every task it finished, one read each, and it never throws.
   void broadcastTasksUpdated(io, releasedTaskIds);
@@ -6789,6 +6842,7 @@ agentRouter.delete("/:id", async (req, res) => {
     // Hosted runtime: the agent's credentials are revoked inside this transaction, before the
     // provisioning worker can issue the provider DELETE (it only sees the tombstone after commit).
     await archiveAgentAsUser(req, req.params.id, workspaceChoice);
+    void clearAllFailedTurnsForAgent(req.params.id, "deleted", agent.serverId).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
     if (err instanceof ServerMembershipRevokedError) {
@@ -6946,12 +7000,6 @@ async function traceWorkspaceComputerTarget(res: Response, machineId: string, ru
     daemonVersion: machine?.daemonVersion,
     runtime,
   });
-}
-
-/** 409: a personal assistant never has a machine (agents_assistant_not_on_machine). */
-function sendAssistantCannotUseComputer(res: Response): void {
-  const err = new AssistantCannotUseComputerError();
-  refuse(res, 409, { code: err.code, error: err.message });
 }
 
 // Get agent workspace file tree (relayed to daemon via WebSocket)
@@ -7433,9 +7481,9 @@ async function withFencedArchivedAgentAuthority<T>(
       .from(agents)
       .where(and(eq(agents.id, agentId), isNotNull(agents.deletedAt)))
       .for("update");
-    // Another person's assistant is not found here either (agentFindableBy).
+    // A removed personal assistant's row is not found here either (agentFindableBy).
     if (!locked || locked.serverId !== serverId || !isAgentFindableBy({ userId }, locked)) throw new FencedAuthorizationDeniedError("not_found");
-    if (!userCanActOnAgentResource(lockedRole, userId, await withAssistantOwnerMembership(serverId, locked, tx), "deleteAgents")) {
+    if (!userCanActOnAgentResource(lockedRole, userId, locked, "deleteAgents")) {
       throw new FencedAuthorizationDeniedError("forbidden");
     }
     return run(tx);
@@ -7459,11 +7507,10 @@ async function withFencedAgentAuthority<T>(
       .from(agents)
       .where(and(eq(agents.id, agentId), isNull(agents.deletedAt)))
       .for("update");
-    // Another person's assistant is not found here either (agentFindableBy),
+    // A removed personal assistant's row is not found here either (agentFindableBy),
     // whatever the caller's role: re-decided under the locks.
     if (!locked || locked.serverId !== serverId || !isAgentFindableBy({ userId }, locked)) throw new FencedAuthorizationDeniedError("not_found");
-    const subject = capability === "deleteAgents" ? await withAssistantOwnerMembership(serverId, locked, tx) : locked;
-    if (!userCanActOnAgentResource(lockedRole, userId, subject, capability)) {
+    if (!userCanActOnAgentResource(lockedRole, userId, locked, capability)) {
       throw new FencedAuthorizationDeniedError("forbidden");
     }
     return run(tx, lockedRole);
@@ -7542,6 +7589,11 @@ agentRouter.post("/:id/bootstrap-tokens", async (req, res) => {
       return;
     }
     const scopes = requested.scopes;
+    const raftbenchRefusal = await raftbenchScopeRefusal(agent.id, scopes);
+    if (raftbenchRefusal) {
+      refuse(res, 400, raftbenchRefusal);
+      return;
+    }
 
     let ttlMs: number | undefined;
     if (body.ttlMs !== undefined) {
@@ -7660,228 +7712,3 @@ agentRouter.post("/:id/bootstrap-tokens", async (req, res) => {
 // `#proj-runtime:3d515727` (XX msg=dc316ca3 / Hao msg=b50c93bd) for
 // the §3 invariant: CLI resource-explicit surfaces derive server
 // context from the subject row, not from active-server header.
-
-// ── "My assistant" (RFC 075 v4) ────────────────────────────────────────────
-// Mounted at /api/servers/:id/assistant (servers.ts), behind the server
-// membership check. Each person manages only their own assistant; nobody can
-// create or delete someone else's here. Nobody renames one: every assistant is Ottie.
-export const myAssistantRouter: RouterType = Router({ mergeParams: true });
-
-// A Guest has no personal assistant: it belongs to one channel, and an
-// assistant is a member of the whole Server acting for its owner. GET answers
-// as for a Server without the feature; everything else is refused, before any
-// handler reads or writes.
-myAssistantRouter.use(async (req, res, next) => {
-  if (await getActorServerRoleInServer(req.serverId!, "user", req.userId!) !== "guest") {
-    next();
-    return;
-  }
-  if (req.method === "GET" && req.path === "/") {
-    res.json({ enabled: false, assistant: null });
-    return;
-  }
-  refuse(res, 403, { code: assistantService.ASSISTANT_NOT_ENABLED_CODE, error: "Guests can't have a personal assistant." });
-});
-
-const ASSISTANT_NOT_ENABLED_REFUSAL: RefusalInput = {
-  code: assistantService.ASSISTANT_NOT_ENABLED_CODE,
-  error: "Personal assistants are not enabled on this server.",
-};
-const MY_ASSISTANT_NOT_FOUND_REFUSAL: RefusalInput = { code: "assistant_not_found", error: "You have no assistant in this server." };
-
-async function myAssistantView(serverId: string, userId: string) {
-  return {
-    enabled: await assistantService.isMyAssistantAvailable(serverId),
-    assistant: await assistantService.getMyAssistant(serverId, userId),
-  };
-}
-
-myAssistantRouter.get("/", async (req, res) => {
-  try {
-    res.json(await myAssistantView(req.serverId!, req.userId!));
-  } catch (err) {
-    console.error("my-assistant: get failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to load your assistant" });
-  }
-});
-
-myAssistantRouter.post("/", async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const userId = req.userId!;
-    if (!await assistantService.isMyAssistantAvailable(serverId)) {
-      refuse(res, 403, ASSISTANT_NOT_ENABLED_REFUSAL);
-      return;
-    }
-    // Every assistant is Ottie: a `name` in the body (older clients send one) is ignored.
-    const [owner] = await getDb().select({ name: users.name }).from(users).where(eq(users.id, userId)).limit(1);
-    if (!owner) {
-      refuse(res, 404, { code: "user_not_found", error: "User not found" });
-      return;
-    }
-    try {
-      const { agentId } = await assistantService.createMyAssistant({ serverId, userId, ownerHandle: owner.name });
-      const io = req.app.get("io") as SocketServer | undefined;
-      const dmChannelId = await channelService.findHumanAgentDmChannelId(serverId, userId, agentId);
-      if (dmChannelId) {
-        io?.to(`user:${userId}`).emit("dm:new", { channelId: dmChannelId });
-      }
-      const created = await agentService.getAgent(agentId);
-      if (created) {
-        const result = await agentService.enrichAgentWithCreatorProfile(withServerRoleProjection(withAgentProjection(created), "member"));
-        broadcastAgentCreated(io, result);
-      }
-      res.status(201).json(await myAssistantView(serverId, userId));
-    } catch (err) {
-      if (err instanceof assistantService.AssistantExistsError) {
-        // refusal-ok: top-level enabled and assistant carry the existing assistant (assistantClient.ts adopts body.assistant on 409 assistant_exists); refuse() writes no top-level fields
-        res.status(409).json({ error: err.message, code: "assistant_exists", ...await myAssistantView(serverId, userId) });
-        return;
-      }
-      if (err instanceof AgentRuntimeProviderError) {
-        refuse(res, 403, ASSISTANT_NOT_ENABLED_REFUSAL);
-        return;
-      }
-      // An assistant takes no agent seat, so no capacity answer here.
-      if (err instanceof ServerMembershipRevokedError) {
-        refuse(res, 403, { code: err.code, error: err.message });
-        return;
-      }
-      throw err;
-    }
-  } catch (err) {
-    console.error("my-assistant: create failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to create your assistant" });
-  }
-});
-
-myAssistantRouter.patch("/", async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const userId = req.userId!;
-    const mine = await assistantService.getMyAssistant(serverId, userId);
-    if (!mine) {
-      refuse(res, 404, MY_ASSISTANT_NOT_FOUND_REFUSAL);
-      return;
-    }
-    const body = (req.body ?? {}) as { name?: unknown; readsDms?: unknown; sendAsOwner?: unknown; ownerNotes?: unknown };
-    // Every assistant is Ottie: its name is fixed, so a rename is refused and nothing changes.
-    if (body.name !== undefined) {
-      refuse(res, 400, { code: "assistant_name_fixed", error: `An assistant's name is fixed: ${assistantService.ASSISTANT_DISPLAY_NAME}.` });
-      return;
-    }
-    if (body.readsDms === undefined && body.sendAsOwner === undefined && body.ownerNotes === undefined) {
-      refuse(res, 400, { code: "invalid_request", error: "This request changes nothing about the assistant. Choose whether it reads your DMs or sends as you, or give it new notes." });
-      return;
-    }
-    const ownerNotes = body.ownerNotes === undefined ? null : assistantService.normalizeAssistantOwnerNotes(body.ownerNotes);
-    if (ownerNotes && !ownerNotes.ok) {
-      refuse(res, 400, { code: "invalid_owner_notes", error: ownerNotes.reason });
-      return;
-    }
-    if (body.sendAsOwner !== undefined && typeof body.sendAsOwner !== "boolean") {
-      refuse(res, 400, { code: "invalid_send_as_owner", error: "Raft couldn't read whether the assistant may send as you. Reload the page and try again." });
-      return;
-    }
-    const sendAsOwner = body.sendAsOwner as boolean | undefined;
-    if (body.readsDms !== undefined && typeof body.readsDms !== "boolean") {
-      refuse(res, 400, { code: "invalid_reads_dms", error: "Raft couldn't read whether the assistant may read your DMs. Reload the page and try again." });
-      return;
-    }
-    const readsDms = body.readsDms as boolean | undefined;
-    const afterCommit: Array<() => void> = [];
-    await withFencedAgentAuthority(serverId, userId, mine.agentId, "editAgents", async (tx) => {
-      // RFC 077: the owner's notes, sent after Raft's fixed instructions.
-      if (ownerNotes?.ok) await assistantService.setAssistantOwnerNotes(mine.agentId, ownerNotes.notes, tx);
-      // Hosted runtime: new notes reach the provider as an ordered PATCH.
-      if (ownerNotes?.ok && await noteProvisionedAgentProfileEdit(tx, mine.agentId)) afterCommit.push(kickAgentRuntimeProvisionWorker);
-      // RFC 077: the owner's own switch for DM reading; the next read and doorbell follow it.
-      if (readsDms !== undefined) await assistantService.setAssistantReadsDms(mine.agentId, readsDms, tx);
-      // RFC 077: the owner's opt-in for sending as them; off refuses the next send.
-      if (sendAsOwner !== undefined) await setAssistantSendAsOwner(mine.agentId, sendAsOwner, tx);
-    });
-    for (const effect of afterCommit) effect();
-    res.json(await myAssistantView(serverId, userId));
-  } catch (err) {
-    if (err instanceof FencedAuthorizationDeniedError) {
-      res.status(err.reason === "not_found" ? 404 : 403).json({ error: "You cannot change this assistant.", code: err.reason === "not_found" ? "assistant_not_found" : "forbidden" });
-      return;
-    }
-    console.error("my-assistant: update failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to update your assistant" });
-  }
-});
-
-// What an assistant changed of the caller's own settings, newest first: their
-// theme in this server, and their UI language and time zone (account-wide)
-// changed from any server, each with the server it was made in; and what it did
-// as them in this server (owner actions: mute, notification level, sidebar). The audit rows
-// whose subject is the caller, so each person reads only their own. Works
-// after the assistant itself was deleted too.
-myAssistantRouter.get("/setting-changes", async (req, res) => {
-  try {
-    const [settings, actions] = await Promise.all([
-      listOwnerSettingChanges(req.serverId!, req.userId!),
-      listOwnerActionChanges(req.serverId!, req.userId!),
-    ]);
-    // One list, newest first: each settings section shows its own kinds.
-    const changes = [...settings, ...actions].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-    res.json({ changes });
-  } catch (err) {
-    console.error("my-assistant: setting changes failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to load what your assistant changed" });
-  }
-});
-
-// RFC 077 PR 2b: the owner retracts a message their assistant sent as them.
-// Only its author (the owner), only a delegated message; works after the
-// assistant itself was deleted too.
-myAssistantRouter.delete("/delegated/:messageId", async (req, res) => {
-  try {
-    const messageId = String(req.params.messageId);
-    if (!/^[0-9a-f-]{36}$/i.test(messageId)) {
-      setRequestTraceErrorCode(res, "message_not_found");
-      // refusal-ok: byte-identical to retractDelegatedMessage's 404 (AssistantSendAsOwnerError, written below with a computed status), so a malformed id reads as a missing message or someone else's; they move together
-      res.status(404).json({ error: "No message your assistant sent for you has this id.", code: "message_not_found" });
-      return;
-    }
-    const retracted = await retractDelegatedMessage({ io: req.app.get("io"), serverId: req.serverId!, userId: req.userId!, messageId });
-    // Worker observability: a person's retracted message is no longer waiting for an answer.
-    (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.endWorkerWaitsForDeletedMessage?.(retracted.messageId);
-    res.json(retracted);
-  } catch (err) {
-    if (err instanceof AssistantSendAsOwnerError) {
-      setRequestTraceErrorCode(res, err.code);
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
-    }
-    console.error("my-assistant: retract failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to retract the message" });
-  }
-});
-
-myAssistantRouter.delete("/", async (req, res) => {
-  try {
-    const serverId = req.serverId!;
-    const userId = req.userId!;
-    const mine = await assistantService.getMyAssistant(serverId, userId);
-    if (!mine) {
-      refuse(res, 404, MY_ASSISTANT_NOT_FOUND_REFUSAL);
-      return;
-    }
-    // A cloud agent: no Computer to stop and no workspace to choose about.
-    await archiveAgentAsUser(req, mine.agentId, "keep");
-    res.json({ enabled: await assistantService.isMyAssistantAvailable(serverId), assistant: null });
-  } catch (err) {
-    if (err instanceof FencedAuthorizationDeniedError) {
-      res.status(err.reason === "not_found" ? 404 : 403).json({ error: "You cannot delete this assistant.", code: err.reason === "not_found" ? "assistant_not_found" : "forbidden" });
-      return;
-    }
-    if (err instanceof AgentArchiveError) {
-      res.status(err.status).json({ error: err.message, code: err.code });
-      return;
-    }
-    console.error("my-assistant: delete failed:", serializeErrorForLog(err));
-    res.status(500).json({ error: "Failed to delete your assistant" });
-  }
-});

@@ -8,6 +8,7 @@
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { runtimeAuthRuntimeFor } from "@botiverse/raft-shared";
 import type { RuntimeInstallPlan, RuntimeInstallResult } from "@botiverse/raft-shared";
 
 import { TestIntlProvider } from "./helpers/intl";
@@ -90,6 +91,12 @@ test("offered only with the server's say-so, to a viewer who may act, for a runt
   assert.equal(runtimeInstallOffered({ ...OFFERED, canAct: false }, "grok"), false, "a viewer who may not act");
   assert.equal(runtimeInstallOffered(OFFERED, null), false, "a runtime with no sign-in id (Cursor)");
   assert.equal(runtimeInstallOffered(null, "grok"), false);
+  // Status-only runtimes (no sign-in) are offered Install by the same rule, through their own sign-in id.
+  for (const runtime of ["dsh", "bottega"] as const) {
+    assert.equal(runtimeAuthRuntimeFor(runtime), runtime);
+    assert.equal(runtimeInstallOffered({ ...OFFERED, installableRuntimes: [runtime] }, runtimeAuthRuntimeFor(runtime)), true, runtime);
+    assert.equal(runtimeInstallOffered(OFFERED, runtimeAuthRuntimeFor(runtime)), false, `${runtime}: not reported installable`);
+  }
 });
 
 test("a not-installed chip offers Install only where it is offered", async () => {
@@ -213,7 +220,7 @@ test("a Computer too old for Install is told to update the Computer first", asyn
   fireEvent.click(await openGrokCard());
   assert.equal(
     (await screen.findByTestId("runtime-install-outcome")).textContent,
-    "This Computer is too old to install runtimes from here. Update the Computer first.",
+    "Update this Computer to install runtimes from here.",
   );
 });
 

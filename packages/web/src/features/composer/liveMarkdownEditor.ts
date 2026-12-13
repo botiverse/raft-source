@@ -358,6 +358,7 @@ export function createLiveMarkdownEditor(options: LiveMarkdownEditorOptions): Li
   let dictation: { from: number; to: number; before: string } | null = null;
   let plainPaste = false;
   let view: EditorView;
+  const changeListeners = new Set<() => void>();
 
   /** Dictation's writes as one undo step: put the text back as it was, then write it again as one edit. */
   const commitDictation = () => {
@@ -389,6 +390,11 @@ export function createLiveMarkdownEditor(options: LiveMarkdownEditorOptions): Li
     const [edit] = edits as [{ from: number; to: number; insert: string }];
     const insert = fitText(edit.insert, options.maxLength - (tr.startState.doc.length - (edit.to - edit.from)));
     return { changes: { ...edit, insert }, selection: EditorSelection.cursor(edit.from + insert.length), userEvent: tr.annotation(Transaction.userEvent) };
+  });
+
+  // After CodeMirror has the new state: what the format bar reads (ComposerField.subscribe).
+  const notifyChange = EditorView.updateListener.of((update) => {
+    if (update.docChanged || update.selectionSet) for (const listener of changeListeners) listener();
   });
 
   const announce = EditorView.updateListener.of((update) => {
@@ -487,6 +493,7 @@ export function createLiveMarkdownEditor(options: LiveMarkdownEditorOptions): Li
     livePreview,
     fitsMaxLength,
     announce,
+    notifyChange,
     EditorView.theme({
       "&": { color: "inherit", backgroundColor: "transparent", fontSize: "inherit" },
       "&.cm-focused": { outline: "none" },
@@ -585,6 +592,10 @@ export function createLiveMarkdownEditor(options: LiveMarkdownEditorOptions): Li
     blur: () => view.contentDOM.blur(),
     hasFocus: () => view.hasFocus,
     isEditable: () => view.state.facet(EditorView.editable) && !view.state.readOnly,
+    subscribe: (listener) => {
+      changeListeners.add(listener);
+      return () => changeListeners.delete(listener);
+    },
   };
 
   return {

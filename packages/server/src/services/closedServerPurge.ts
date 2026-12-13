@@ -18,7 +18,11 @@
 // `count`: every read runs in a READ ONLY transaction, on the read replica
 // (getSearchDb), each under SET LOCAL statement_timeout. In production a run
 // with no separate replica stops before reading (`replica_unavailable`);
-// elsewhere (dev, tests) it reads the primary. For each server, what a purge would clear:
+// elsewhere (dev, tests) it reads the primary. The replica's role
+// (raft_server_search_ro) reads an app's own schema only where a migration
+// grants it: app_artifacts, column-level, only the columns Artifacts' count
+// reads, no content (migration search_ro_artifacts_purge_count;
+// apps/artifacts/purgeCountReplicaGrant.pglite.test.ts). For each server, what a purge would clear:
 // - channels, excluding joint projections (the server's
 //   joint_channel_servers.local_channel_id: their content lives in the
 //   joint_storage server) and migration receipt channels (kept, v1), and the
@@ -70,12 +74,33 @@
 // Redis), RUN_BUDGET_MS of wall time a run, never in a quiet time (06-10Z,
 // 20-24Z, :00-:05 every hour), checked again before every server and every
 // delete batch. Delete comes first in a run; the count pass gets the rest.
+//
+// Computers (closedServerPurgeComputers.ts): after the delete's servers, the
+// same phase deletes the Computers (machines) of every `done` server that
+// still has one (or a live Computer key with no machine), through machineService.deleteMachine (agents unbound, keys
+// and runner credentials revoked, live connections dropped), under the same
+// rule (`delete` from a server rule naming it, evaluated again before the
+// claim and before every Computer), guards, budget, quiet times and lease. A
+// server purged this run is swept right after it reaches `done`; one purged
+// before is swept by the next run. A Computer that fails is counted and tried
+// again by the next run; the rest go on. Then the server's live Computer keys
+// with no machine are revoked (`server_purged`), under the same rule, guards
+// and lease.
 // The count pass walks servers by id and resumes from a cursor; after a full
-// pass the next starts PASS_REST later. A statement timeout or lock timeout
-// (57014 / 55P03) ends the run; the next run tries again. In the delete, a
-// server's own error (a timeout too) backs that server off a day, so the
-// next run starts past it; a timeout still ends the run, any other error
-// goes on to the next server.
+// pass the next starts PASS_REST later. In the count, a statement or lock
+// timeout (57014 / 55P03) while counting one server records that server as
+// incomplete with the step that timed out (`timeout_step`), backs it off for
+// COUNT_BACKOFF in the count pass (kept beside the cursor, in the state: the
+// count never writes to the database), moves the cursor past it and goes on
+// to the next server within the run's budget (production 2026-12-03: one
+// server's timeout ended every run there, so the pass never finished). A
+// backed-off server reached again within COUNT_BACKOFF is passed over, not
+// counted; COUNT_BACKOFF is shorter than PASS_REST, so the next pass tries it
+// again. COUNT_TIMEOUT_STREAK timeouts in a row (a slow replica, not one
+// server) end the run as `timeout`. A timeout outside one server's count
+// (reading the page of servers) still ends the run. In the delete, a server's own error (a timeout too) backs that
+// server off a day, so the next run starts past it; a timeout still ends the
+// run, any other error goes on to the next server.
 import { and, asc, eq, gt, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import { asServerId, currentDate, type ServerId } from "@botiverse/raft-shared";
 import { firstPartyApps } from "../apps/firstPartyApps";
@@ -92,6 +117,8 @@ import {
   ClosedServerPurgeRunStop,
   closedServerPurgeCutoff,
   isPurgeTimeout,
+  purgeErrorCodeOf,
+  purgeErrorMessageOf,
   closedServerPurgeEligibleSql,
   closedServerPurgeOpenSql,
   LOCK_TIMEOUT,
@@ -107,6 +134,7 @@ import {
 import { keptChannelsOf } from "./closedServerKeptChannels";
 import { closedServerPurgeRowScope, ownAppNeverSharedSql, type ClosedServerPurgeFinishStep } from "./closedServerPurgeFinish";
 import { closedServerPurgeRowDeletes } from "./closedServerPurgeClassification";
+import { closedServerPurgeComputersPendingSql, deleteClosedServerComputers, type ClosedServerPurgeComputersResult } from "./closedServerPurgeComputers";
 import type { ClosedServerPurgeRevokers } from "./closedServerPurgeRevoke";
 import { CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, evaluateFeatureFlags, getFeatureFlag } from "./featureFlagService";
 
@@ -114,11 +142,16 @@ export { CLOSED_SERVER_PURGE_AFTER_MS, CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, clo
 export const CLOSED_SERVER_PURGE_SERVER_EVENT = "closed_server_purge.count.server";
 export const CLOSED_SERVER_PURGE_DELETE_SERVER_EVENT = "closed_server_purge.delete.server";
 export const CLOSED_SERVER_PURGE_RUN_EVENT = "closed_server_purge.run.finished";
+export const CLOSED_SERVER_PURGE_COMPUTERS_SERVER_EVENT = "closed_server_purge.computers.server";
 
 const RUN_BUDGET_MS = 5 * 60_000;
 const CLAIM_TTL_SECONDS = 50 * 60;
 const PASS_REST_SECONDS = 23 * 3600;
 const CURSOR_TTL_SECONDS = 7 * 24 * 3600;
+/** A server whose count timed out is passed over by the count for this long: under PASS_REST, so the next pass tries it again. */
+const COUNT_BACKOFF_SECONDS = 22 * 3600;
+/** This many count timeouts in a row end the run: the replica is slow, not one server. */
+const COUNT_TIMEOUT_STREAK = 3;
 const SERVER_PAGE = 50;
 const CHANNEL_CHUNK = 500;
 const MESSAGE_CHUNK = 5_000;
@@ -227,12 +260,17 @@ export interface ClosedServerPurgeState {
   /** Whether the delete's CDC slot pause holds (see closedServerPurgeGuardVerdict); absent: never held across runs. */
   slotPaused?(): Promise<boolean>;
   setSlotPaused?(paused: boolean): Promise<void>;
+  /** Whether the count passes this server over (its count timed out within COUNT_BACKOFF); absent: never. */
+  countBackedOff?(serverId: string): Promise<boolean>;
+  /** Pass this server over in the count for COUNT_BACKOFF. */
+  backOffCount?(serverId: string): Promise<void>;
 }
 
 const CLAIM_KEY = "slock:closed-server-purge:claim";
 const CURSOR_KEY = "slock:closed-server-purge:count:cursor";
 const PASS_DONE_KEY = "slock:closed-server-purge:count:pass-done";
 const SLOT_PAUSED_KEY = "slock:closed-server-purge:delete:slot-paused";
+const COUNT_BACKOFF_KEY = (serverId: string) => `slock:closed-server-purge:count:backoff:${serverId}`;
 
 function redisState(): ClosedServerPurgeState {
   const redis = getRedis();
@@ -262,6 +300,12 @@ function redisState(): ClosedServerPurgeState {
       if (paused) await redis.set(SLOT_PAUSED_KEY, "1", "EX", CURSOR_TTL_SECONDS);
       else await redis.del(SLOT_PAUSED_KEY);
     },
+    async countBackedOff(serverId) {
+      return (await redis.exists(COUNT_BACKOFF_KEY(serverId))) === 1;
+    },
+    async backOffCount(serverId) {
+      await redis.set(COUNT_BACKOFF_KEY(serverId), "1", "EX", COUNT_BACKOFF_SECONDS);
+    },
   };
 }
 
@@ -271,6 +315,7 @@ export function memoryClosedServerPurgeState(clock: () => Date = currentDate): C
   let restingUntil = 0;
   let cursor: string | null = null;
   let slotPaused = false;
+  const countBackoffUntil = new Map<string, number>();
   return {
     async claimRun() {
       const now = clock().getTime();
@@ -296,6 +341,12 @@ export function memoryClosedServerPurgeState(clock: () => Date = currentDate): C
     },
     async setSlotPaused(paused) {
       slotPaused = paused;
+    },
+    async countBackedOff(serverId) {
+      return clock().getTime() < (countBackoffUntil.get(serverId) ?? 0);
+    },
+    async backOffCount(serverId) {
+      countBackoffUntil.set(serverId, clock().getTime() + COUNT_BACKOFF_SECONDS * 1000);
     },
   };
 }
@@ -362,15 +413,17 @@ export interface ClosedServerPurgeRunResult {
   serversSeen: number;
   serversCounted: number;
   /** Per server counted (complete or not), in order. */
-  counted: Array<{ serverId: ServerId; complete: boolean; counts: ClosedServerCounts }>;
+  counted: Array<{ serverId: ServerId; complete: boolean; counts: ClosedServerCounts; timeoutStep?: string }>;
   /** Per server the delete worked on (or tried to claim), in order. */
   purged: ClosedServerPurgeServerResult[];
+  /** Per purged server whose Computers the run swept (or tried to claim), in order (closedServerPurgeComputers.ts). */
+  computers: ClosedServerPurgeComputersResult[];
 }
 
 class BudgetExhausted extends Error {}
 
-/** A server's delete hit a statement or lock timeout (its error recorded, the server backed off): the run ends. */
-class DeleteTimedOut extends Error {}
+/** A server's delete hit a statement or lock timeout (its error recorded, the server backed off), or COUNT_TIMEOUT_STREAK counts did: the run ends. */
+class RunTimedOut extends Error {}
 
 function snake(key: string): string {
   return key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`).replace(/[^a-z0-9_]/g, "_");
@@ -383,7 +436,7 @@ function snake(key: string): string {
 export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Promise<ClosedServerPurgeRunResult> {
   const clock = deps.now ?? currentDate;
   const startedAt = clock();
-  const result: ClosedServerPurgeRunResult = { mode: "off", stoppedReason: "flag_off", serversSeen: 0, serversCounted: 0, counted: [], purged: [] };
+  const result: ClosedServerPurgeRunResult = { mode: "off", stoppedReason: "flag_off", serversSeen: 0, serversCounted: 0, counted: [], purged: [], computers: [] };
 
   const flag = await getFeatureFlag(CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY);
   if (!flag || !flag.enabled || flag.killSwitch) return result;
@@ -393,15 +446,32 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
   const writer = deps.writer ?? getDb();
   const dbPath = deps.reader ? "injected" : reader === getDb() ? "primary" : "replica";
   let serversPartial = 0;
+  let serversCountTimeout = 0;
+  let serversCountBackedOff = 0;
+  /** The step of the last count that timed out this run. */
+  let countTimeoutStep: string | undefined;
   let serversSkippedByFlag = 0;
   let serversInDeleteMode = 0;
   let serversDeleteNotServerRule = 0;
   let errorClass: string | undefined;
   let sqlstate = "";
+  /** A failed run's origin (purgeErrorCodeOf, purgeErrorMessageOf: redacted) and the step it was in. */
+  let errorCode = "";
+  let errorMessage = "";
+  let errorStep = "";
+  /**
+   * The step under way, named for a failed run: `delete.pass` / `count.pass`
+   * (the pass's own reads and writes: page, flags, cursor), `delete.guards`,
+   * `delete.flag`, `delete.server` (a server's claim), `delete.computers.pass` /
+   * `delete.computers` (the Computers sweep), `count.<step>` (the
+   * count's progress.step: `kept`, `app_<app>`, …).
+   */
+  let runStep = "start";
   let lastReading: ClosedServerPurgeGuardReading | null = null;
   /** Servers in `rows_deleted` when the run started (read once the run holds the claim). */
   let rowsDeletedTotal: number | null = null;
   const deleted = { messages: 0, walBytes: 0 };
+  const computerTotal = (key: string) => result.computers.reduce((n, entry) => n + (entry.counts[key] ?? 0), 0);
   const finish = (reason: ClosedServerPurgeStopReason) => {
     result.stoppedReason = reason;
     const outcomes = (outcome: string) => result.purged.filter((entry) => entry.outcome === outcome).length;
@@ -418,6 +488,9 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
       servers_seen: result.serversSeen,
       servers_counted: result.serversCounted,
       servers_partial: serversPartial,
+      servers_count_timeout: serversCountTimeout,
+      servers_count_backed_off: serversCountBackedOff,
+      ...(countTimeoutStep ? { count_timeout_step: countTimeoutStep } : {}),
       servers_skipped_by_flag: serversSkippedByFlag,
       servers_delete_mode: serversInDeleteMode,
       servers_delete_claimed: result.purged.filter((entry) => entry.outcome !== "not_claimed").length,
@@ -435,6 +508,11 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
       servers_delete_lease_lost: outcomes("lease_lost"),
       messages_deleted: deleted.messages,
       wal_bytes: deleted.walBytes,
+      servers_computers_swept: result.computers.filter((entry) => entry.outcome !== "not_claimed").length,
+      computers_deleted: computerTotal("computers_deleted"),
+      computers_failed: computerTotal("computers_failed"),
+      computers_keys_revoked: computerTotal("computers_keys_revoked"),
+      computers_keys_failed: computerTotal("computers_keys_failed"),
       ...(lastReading?.slot?.retainedWalBytes != null ? { slot_retained_wal_bytes: lastReading.slot.retainedWalBytes } : {}),
       ...(lastReading?.slot?.walStatus ? { slot_wal_status: lastReading.slot.walStatus } : {}),
       ...(lastReading ? { rw_overloaded_recent: lastReading.rwOverloadedRecently } : {}),
@@ -443,6 +521,9 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
       old_bucket_delete_capability: "unknown",
       ...(errorClass ? { error_class: errorClass } : {}),
       ...(sqlstate ? { sqlstate } : {}),
+      ...(errorCode ? { error_code: errorCode } : {}),
+      ...(errorMessage ? { error_message: errorMessage } : {}),
+      ...(errorStep ? { error_step: errorStep } : {}),
     });
     return result;
   };
@@ -472,22 +553,31 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
   const apps = deps.apps ?? firstPartyApps();
 
   try {
+    runStep = "delete.pass";
     await runDeletePhase();
+    runStep = "count.pass";
     if (await state.passResting()) return finish("pass_resting");
     if (!(await runCountPhase())) return finish("flag_off");
     return finish("pass_done");
   } catch (error) {
     if (error instanceof BudgetExhausted) return finish(result.quietTime ? "quiet_time" : "budget");
     if (error instanceof ClosedServerPurgeRunStop) return finish(error.reason);
-    if (error instanceof DeleteTimedOut) return finish("timeout");
+    if (error instanceof RunTimedOut) return finish("timeout");
     sqlstate = sqlstateOf(error);
     errorClass = errorClassOf(error);
+    errorCode = purgeErrorCodeOf(error);
+    errorMessage = purgeErrorMessageOf(error);
+    errorStep = runStep;
     if (sqlstate === "57014" || sqlstate === "55P03") return finish("timeout");
     finish("error");
     throw error;
   }
 
-  /** Servers the flag puts in `delete`, not yet purged and not held by another run: purge each as far as the run gets. */
+  /**
+   * Servers the flag puts in `delete`, not yet purged and not held by another
+   * run: purge each as far as the run gets; then the Computers of the purged
+   * ones (closedServerPurgeComputers.ts).
+   */
   async function runDeletePhase(): Promise<void> {
     const [inRowsDeleted] = await writer.select({ n: sql<number>`count(*)::int` }).from(servers).where(eq(servers.purgeState, "rows_deleted"));
     rowsDeletedTotal = Number(inRowsDeleted?.n ?? 0);
@@ -504,10 +594,16 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
       revokers: deps.revokers,
       // Before every batch: a kill switch or a changed rule takes effect at the next batch, not the next server.
       stillDelete: async (serverId) => {
+        // Back to the step that asked (`delete.server`, or `delete.computers` in the Computers sweep).
+        const step = runStep;
+        runStep = "delete.flag";
         const [live] = await evaluateFeatureFlags([{ key: CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, serverId }]);
+        runStep = step;
         return closedServerPurgeModeOf(live!) === "delete";
       },
       beforeBatch: async () => {
+        const step = runStep;
+        runStep = "delete.guards";
         try {
           checkTime();
         } catch (error) {
@@ -522,6 +618,7 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
           await state.setSlotPaused?.(paused);
         }
         if (verdict.stop) throw new ClosedServerPurgeRunStop(verdict.stop);
+        runStep = step;
       },
     };
     const tally = (entry: ClosedServerPurgeServerResult, serverStarted: number) => {
@@ -536,6 +633,9 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
         ...(entry.stopReason ? { stop_reason: entry.stopReason } : {}),
         ...(entry.errorClass ? { error_class: entry.errorClass } : {}),
         ...(entry.sqlstate ? { sqlstate: entry.sqlstate } : {}),
+        ...(entry.errorCode ? { error_code: entry.errorCode } : {}),
+        ...(entry.errorMessage ? { error_message: entry.errorMessage } : {}),
+        ...(entry.errorStep ? { error_step: entry.errorStep } : {}),
         duration_ms: clock().getTime() - serverStarted,
         ...entry.counts,
       });
@@ -543,6 +643,7 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
 
     let cursor: string | null = null;
     for (;;) {
+      runStep = "delete.pass";
       const now = clock();
       const after: string | null = cursor;
       const page: Array<{ id: string }> = await writer.select({ id: servers.id }).from(servers)
@@ -554,7 +655,7 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
         ))
         .orderBy(asc(servers.id))
         .limit(SERVER_PAGE);
-      if (page.length === 0) return;
+      if (page.length === 0) break;
       cursor = page[page.length - 1]!.id;
       const evaluations = await evaluateFeatureFlags(page.map((row) => ({ key: CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, serverId: row.id })));
       for (const [index, row] of page.entries()) {
@@ -570,7 +671,9 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
         if (closedServerPurgeModeOf(live!) !== "delete") continue;
         const serverId = asServerId(row.id);
         const serverStarted = clock().getTime();
+        runStep = "delete.server";
         const entry = await purgeClosedServer(ctx, serverId);
+        runStep = "delete.pass";
         tally(entry, serverStarted);
         if (entry.outcome === "stopped") throw new ClosedServerPurgeRunStop(entry.stopReason!);
         if (entry.outcome === "failed") {
@@ -578,8 +681,64 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
           if (isPurgeTimeout(entry.sqlstate ?? "")) {
             errorClass = entry.errorClass;
             sqlstate = entry.sqlstate ?? "";
-            throw new DeleteTimedOut();
+            errorCode = entry.errorCode ?? "";
+            errorMessage = entry.errorMessage ?? "";
+            errorStep = entry.errorStep ? `delete.${entry.errorStep}` : "";
+            throw new RunTimedOut();
           }
+        }
+      }
+    }
+
+    // The purged servers' Computers (header), under the same rule, guards and lease.
+    let computersCursor: string | null = null;
+    for (;;) {
+      runStep = "delete.computers.pass";
+      const now = clock();
+      const after: string | null = computersCursor;
+      const page: Array<{ id: string }> = await writer.select({ id: servers.id }).from(servers)
+        .where(and(
+          closedServerPurgeEligibleSql(closedServerPurgeCutoff(now)),
+          closedServerPurgeComputersPendingSql(),
+          or(isNull(servers.purgeLeaseUntil), lte(servers.purgeLeaseUntil, now)),
+          ...(after ? [gt(servers.id, after)] : []),
+        ))
+        .orderBy(asc(servers.id))
+        .limit(SERVER_PAGE);
+      if (page.length === 0) return;
+      computersCursor = page[page.length - 1]!.id;
+      const evaluations = await evaluateFeatureFlags(page.map((row) => ({ key: CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, serverId: row.id })));
+      for (const [index, row] of page.entries()) {
+        if (closedServerPurgeModeOf(evaluations[index]!) !== "delete") continue;
+        const [live] = await evaluateFeatureFlags([{ key: CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY, serverId: row.id }]);
+        if (closedServerPurgeModeOf(live!) !== "delete") continue;
+        const serverId = asServerId(row.id);
+        const serverStarted = clock().getTime();
+        runStep = "delete.computers";
+        const entry = await deleteClosedServerComputers(ctx, serverId);
+        runStep = "delete.computers.pass";
+        result.computers.push(entry);
+        if (entry.outcome !== "not_claimed") {
+          recordTraceEvent(CLOSED_SERVER_PURGE_COMPUTERS_SERVER_EVENT, {
+            server_id: entry.serverId,
+            outcome: entry.outcome,
+            ...(entry.stopReason ? { stop_reason: entry.stopReason } : {}),
+            ...(entry.errorClass ? { error_class: entry.errorClass } : {}),
+            ...(entry.sqlstate ? { sqlstate: entry.sqlstate } : {}),
+            ...(entry.errorCode ? { error_code: entry.errorCode } : {}),
+            ...(entry.errorMessage ? { error_message: entry.errorMessage } : {}),
+            duration_ms: clock().getTime() - serverStarted,
+            ...entry.counts,
+          });
+        }
+        if (entry.outcome === "stopped") throw new ClosedServerPurgeRunStop(entry.stopReason!);
+        if (entry.outcome === "timeout") {
+          errorClass = entry.errorClass;
+          sqlstate = entry.sqlstate ?? "";
+          errorCode = entry.errorCode ?? "";
+          errorMessage = entry.errorMessage ?? "";
+          errorStep = "delete.computers";
+          throw new RunTimedOut();
         }
       }
     }
@@ -595,7 +754,9 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
    */
   async function runCountPhase(): Promise<boolean> {
     let cursor = await state.getCursor();
+    let timeoutStreak = 0;
     for (;;) {
+      runStep = "count.pass";
       // The pass's first server in a run always starts, so one that alone outlasts a run can't stall the pass.
       if (result.counted.length > 0) checkTime();
       const live = await getFeatureFlag(CLOSED_SERVER_PURGE_FEATURE_FLAG_KEY);
@@ -624,30 +785,64 @@ export async function runClosedServerPurge(deps: ClosedServerPurgeDeps = {}): Pr
           await state.setCursor(cursor);
           continue;
         }
+        if (await state.countBackedOff?.(row.id)) {
+          // Its count timed out within the day: passed over, not counted again yet.
+          serversCountBackedOff += 1;
+          cursor = row.id;
+          await state.setCursor(cursor);
+          continue;
+        }
         const serverId = asServerId(row.id);
         const serverStarted = clock().getTime();
         const counts: ClosedServerCounts = {};
+        const progress = { step: "" };
         let complete = true;
+        let timedOut: { step: string; sqlstate: string; errorClass: string; error: unknown } | null = null;
         try {
-          await countServer(reader, serverId, apps, counts, checkTime);
+          await countServer(reader, serverId, apps, counts, checkTime, progress);
         } catch (error) {
-          if (!(error instanceof BudgetExhausted)) throw error;
-          // A server that alone outlasts a whole run's budget is reported as far as it got, and the pass moves on.
-          if (result.counted.length > 0 || result.quietTime) throw error;
-          complete = false;
+          runStep = `count.${progress.step || "pass"}`;
+          if (error instanceof BudgetExhausted) {
+            // A server that alone outlasts a whole run's budget is reported as far as it got, and the pass moves on.
+            if (result.counted.length > 0 || result.quietTime) throw error;
+            complete = false;
+          } else {
+            // A timeout is this server's: recorded with its step, backed off, and the pass goes on (header).
+            const code = sqlstateOf(error);
+            if (!isPurgeTimeout(code)) throw error;
+            complete = false;
+            timedOut = { step: progress.step, sqlstate: code, errorClass: errorClassOf(error), error };
+          }
         }
-        result.counted.push({ serverId, complete, counts });
+        runStep = "count.pass";
+        result.counted.push({ serverId, complete, counts, ...(timedOut ? { timeoutStep: timedOut.step } : {}) });
         if (complete) result.serversCounted += 1;
         else serversPartial += 1;
         recordTraceEvent(CLOSED_SERVER_PURGE_SERVER_EVENT, {
           server_id: serverId,
           complete,
+          ...(timedOut ? { timeout_step: timedOut.step, sqlstate: timedOut.sqlstate, error_class: timedOut.errorClass } : {}),
           duration_ms: clock().getTime() - serverStarted,
           ...counts,
         });
+        if (timedOut) {
+          serversCountTimeout += 1;
+          countTimeoutStep = timedOut.step;
+          console.warn(`[ClosedServerPurge] count timed out for server ${serverId} at ${timedOut.step}, backed off:`, timedOut.sqlstate);
+          await state.backOffCount?.(row.id);
+        }
+        timeoutStreak = timedOut ? timeoutStreak + 1 : 0;
         cursor = row.id;
         await state.setCursor(cursor);
-        if (!complete) throw new BudgetExhausted();
+        if (timedOut && timeoutStreak >= COUNT_TIMEOUT_STREAK) {
+          errorClass = timedOut.errorClass;
+          sqlstate = timedOut.sqlstate;
+          errorCode = purgeErrorCodeOf(timedOut.error);
+          errorMessage = purgeErrorMessageOf(timedOut.error);
+          errorStep = `count.${timedOut.step}`;
+          throw new RunTimedOut();
+        }
+        if (!complete && !timedOut) throw new BudgetExhausted();
       }
     }
   }
@@ -668,13 +863,20 @@ const add = (counts: ClosedServerCounts, key: string, n: number) => {
   counts[key] = (counts[key] ?? 0) + n;
 };
 
-/** Fill `counts` for one closed server; `checkTime` throws when the run must stop. */
+/**
+ * Fill `counts` for one closed server; `checkTime` throws when the run must
+ * stop. `progress.step` names the step being read (`kept`, `app_<app>`,
+ * `joint_receipt`, `channels`, `tasks`, `attachments`, `attachment_objects`,
+ * `messages`, `object_events`, `rows_<table>`, `own_apps`,
+ * `channels_bridged`): where a timeout happened.
+ */
 export async function countServer(
   reader: Database,
   serverId: ServerId,
   apps: readonly FirstPartyApp[],
   counts: ClosedServerCounts,
   checkTime: () => void = () => {},
+  progress: { step: string } = { step: "" },
 ): Promise<void> {
   for (const key of ["channels", "channels_skipped_joint", "channels_skipped_receipt", "messages", "attachments", "attachment_objects", "attachment_bytes", "tasks", "object_events", "apps_failed"]) {
     counts[key] = 0;
@@ -682,12 +884,14 @@ export async function countServer(
 
   // What the purge keeps (keptChannelsOf): the apps are told, as the delete tells them, so their counts leave the kept objects out.
   checkTime();
+  progress.step = "kept";
   const kept = await readOnly(reader, (tx) => keptChannelsOf(tx, serverId));
 
   // Apps first, as the purge will (design: before the channel pass).
   for (const app of apps) {
     if (!app.purgeServer) continue;
     checkTime();
+    progress.step = `app_${snake(app.id)}`;
     try {
       const answer = await readOnly(reader, (executor) => app.purgeServer!(serverId, { executor, limit: 0, mode: "count", keepChannelIds: kept.apps }));
       for (const [key, n] of Object.entries(answer.counts)) counts[`app_${snake(app.id)}_${snake(key)}`] = n;
@@ -695,12 +899,15 @@ export async function countServer(
       const code = sqlstateOf(error);
       if (code === "57014" || code === "55P03") throw error;
       counts.apps_failed! += 1;
+      // Which app: apps_failed alone doesn't say (not under app_<app>_, where the app's own counts go).
+      counts[`apps_failed_${snake(app.id)}`] = 1;
       console.warn(`[ClosedServerPurge] ${app.id} count failed for server ${serverId}:`, errorClassOf(error));
     }
   }
 
   // What the purge skips: joint projections and receipt channels, and what hangs under them.
   checkTime();
+  progress.step = "joint_receipt";
   const { joint, receipt } = await readOnly(reader, async (tx) => ({
     joint: new Set((await tx.select({ id: jointChannelServers.localChannelId }).from(jointChannelServers)
       .where(eq(jointChannelServers.serverId, serverId))).map((row) => row.id)),
@@ -711,6 +918,7 @@ export async function countServer(
   let channelCursor: string | null = null;
   for (;;) {
     checkTime();
+    progress.step = "channels";
     const after: string | null = channelCursor;
     const chunk: Array<{ id: string; parentChannelId: string | null }> = await readOnly(reader, (tx) => tx.select({ id: channels.id, parentChannelId: channels.parentChannelId }).from(channels)
       .where(and(eq(channels.serverId, serverId), ...(after ? [gt(channels.id, after)] : [])))
@@ -730,10 +938,13 @@ export async function countServer(
 
     checkTime();
     await readOnly(reader, async (tx) => {
+      progress.step = "tasks";
       const [taskRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(tasks).where(inArray(tasks.channelId, kept));
       add(counts, "tasks", Number(taskRow?.n ?? 0));
+      progress.step = "attachments";
       const [attachmentRow] = await tx.select({ n: sql<number>`count(*)::int` }).from(attachments).where(inArray(attachments.channelId, kept));
       add(counts, "attachments", Number(attachmentRow?.n ?? 0));
+      progress.step = "attachment_objects";
       const objectIds = tx.selectDistinct({ id: attachments.objectId }).from(attachments).where(inArray(attachments.channelId, kept));
       const [objectRow] = await tx.select({ n: sql<number>`count(*)::int`, bytes: sql<string>`coalesce(sum(${attachmentObjects.sizeBytes}), 0)::text` })
         .from(attachmentObjects).where(inArray(attachmentObjects.id, objectIds));
@@ -743,6 +954,7 @@ export async function countServer(
 
     for (const channelId of kept) {
       checkTime();
+      progress.step = "messages";
       add(counts, "messages", await countChannelMessages(reader, channelId));
     }
   }
@@ -751,6 +963,7 @@ export async function countServer(
   let seqCursor = 0;
   for (;;) {
     checkTime();
+    progress.step = "object_events";
     const after = seqCursor;
     const [row] = rowsOf(await readOnly(reader, (tx) => tx.execute(sql`
       SELECT count(*)::int AS n, max(seq)::text AS last FROM (
@@ -765,6 +978,7 @@ export async function countServer(
   // The finish's server_rows tables, with the delete's own scope (header).
   for (const entry of closedServerPurgeRowDeletes()) {
     checkTime();
+    progress.step = `rows_${entry.table}`;
     const [row] = rowsOf(await readOnly(reader, (tx) => tx.execute(sql`
       SELECT count(*)::int AS n FROM (
         SELECT 1 FROM ${sql.identifier(entry.table)} t WHERE ${closedServerPurgeRowScope(entry, serverId, kept.all)} LIMIT ${ROW_COUNT_CAP}
@@ -773,12 +987,14 @@ export async function countServer(
   }
 
   checkTime();
+  progress.step = "own_apps";
   const [ownApps] = rowsOf(await readOnly(reader, (tx) => tx.execute(sql`
     SELECT (SELECT count(*)::int FROM oauth_clients c WHERE ${ownAppNeverSharedSql(serverId)}) AS deletable,
            (SELECT count(*)::int FROM oauth_clients c WHERE c.server_id = ${serverId}) AS owned`)));
   counts.own_apps_deletable = Number(ownApps?.deletable ?? 0);
   counts.own_apps_kept = Number(ownApps?.owned ?? 0) - counts.own_apps_deletable;
   checkTime();
+  progress.step = "channels_bridged";
   const keptIds = kept.all;
   const [bridged] = rowsOf(await readOnly(reader, (tx) => tx.execute(sql`
     SELECT count(DISTINCT channel_id)::int AS n FROM (

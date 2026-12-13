@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo } from "react";
 import { ProfileDescription } from "./ProfileDescription";
 import { Separator } from "@botiverse/raft-ui";
 import AppBadge from "../agent/AppBadge";
+import { ModelVendorIcon, RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
 import { AgentComputerOfflineStatusLink } from "../agent/AgentComputerOfflineStatusLink";
 import { formatRuntimeLabelWithStatus } from "../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../hooks/useServerRuntimeCatalog";
 import { useIntl } from "react-intl";
 import { isExternalAgentRuntime } from "@botiverse/raft-shared";
 import { runtimeConfigModelValue } from "@botiverse/raft-shared/src/runtimeConfigEngine";
-import { useAgentDisplayState, useAgentStore } from "../../store/agentStore";
+import { useAgentCurrentActivityState, useAgentDisplayState, useAgentStore } from "../../store/agentStore";
 import type { Agent } from "../../store/agentStore";
 import { useMachineStore } from "../../store/machineStore";
 import { resolveAgentMachineRow } from "../../utils/agentMachineRow";
@@ -19,7 +20,7 @@ import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useAuthStore } from "../../store/authStore";
 import { canViewAgentPrivateSurfaces } from "../../utils/agentVisibility";
 import { formatAgentDisplayStateText } from "../../utils/activity";
-import { hydrateRuntimeConfigForm } from "../../utils/runtimeConfigForm";
+import { hydrateRuntimeConfigForm, resolveDisplayedReasoningEffort } from "../../utils/runtimeConfigForm";
 import { reasoningEffortDisplayLabel } from "../../utils/reasoningEffortOptions";
 import { useModelLabelCatalog } from "../../store/modelLabelCatalogStore";
 import { projectRuntimeModelLabelPresentation, useRuntimeModels } from "../../hooks/useRuntimeModels";
@@ -104,6 +105,7 @@ export default function ProfilePreviewCardContent({ mentionType, mentionId, fall
   const ensureAgentProfile = useAgentStore((s) => s.ensureAgentProfile);
   const loadTrajectoryLog = useAgentStore((s) => s.loadTrajectoryLog);
   const displayState = useAgentDisplayState(mentionId, mentionType === "agent" ? profileAgent : undefined);
+  const agentActivityState = useAgentCurrentActivityState(mentionType === "agent" ? mentionId : "");
   const member = useServerStore((s) => (mentionType === "user" ? s.members.find((m) => m.userId === mentionId) : undefined));
   const profileMember = mentionType === "user" ? member ?? fallbackMember : undefined;
   const currentServerId = useServerStore((s) => s.current?.id);
@@ -244,8 +246,12 @@ export default function ProfilePreviewCardContent({ mentionType, mentionId, fall
       const modelLabel = modelPresentation.kind === "pending"
         ? formatMessage({ id: "common.loading" })
         : modelPresentation.label;
-      // Labelled as the profile's Reasoning row labels it ("Extra high", a runtime's own level as-is).
-      const reasoningLabel = reasoningEffortDisplayLabel({ runtime: runtimeId, reasoningEffort: runtimeConfig?.reasoningEffort }, formatMessage);
+      // Labelled as the profile's Reasoning row labels it ("Extra high", a runtime's own level as-is),
+      // reflecting the live applied effort when reported.
+      const reasoningLabel = reasoningEffortDisplayLabel(
+        { runtime: runtimeId, reasoningEffort: resolveDisplayedReasoningEffort({ reasoningEffort: runtimeConfig?.reasoningEffort }, agentActivityState) },
+        formatMessage,
+      );
       const isExternalAgent = profileAgent.external === true || isExternalAgentRuntime(runtimeId);
       const computerLabel = isExternalAgent
         ? formatMessage({ id: "message.profilePreview.externalRuntime" })
@@ -312,9 +318,19 @@ export default function ProfilePreviewCardContent({ mentionType, mentionId, fall
                   </>
                 ) : null}
                 <dt className="text-caption text-foreground-hint">{formatMessage({ id: "message.profilePreview.labelRuntime" })}</dt>
-                <Tooltip content={runtimeLabel}><dd className="min-w-0 truncate font-mono text-mono-meta text-foreground-muted">{runtimeLabel}</dd></Tooltip>
+                <Tooltip content={runtimeLabel}>
+                  <dd className="flex min-w-0 items-center gap-1.5 font-mono text-mono-meta text-foreground-muted">
+                    <RuntimeBrandIcon runtimeId={runtimeId} className="size-3 text-foreground-hint" />
+                    <span className="truncate">{runtimeLabel}</span>
+                  </dd>
+                </Tooltip>
                 <dt className="text-caption text-foreground-hint">{formatMessage({ id: "message.profilePreview.labelModel" })}</dt>
-                <Tooltip content={modelLabel}><dd className="min-w-0 truncate font-mono text-mono-meta text-foreground-muted">{modelLabel}</dd></Tooltip>
+                <Tooltip content={modelLabel}>
+                  <dd className="flex min-w-0 items-center gap-1.5 font-mono text-mono-meta text-foreground-muted">
+                    <ModelVendorIcon modelId={modelId} label={modelLabel} className="size-3 text-foreground-hint" />
+                    <span className="truncate">{modelLabel}</span>
+                  </dd>
+                </Tooltip>
                 {reasoningLabel ? (
                   <>
                     <dt className="text-caption text-foreground-hint">{formatMessage({ id: "message.profilePreview.labelReasoning" })}</dt>
@@ -396,5 +412,5 @@ export default function ProfilePreviewCardContent({ mentionType, mentionId, fall
         ) : null}
       </div>
     );
-  }, [mentionType, profileAgent, agentMachine, agentMachineRow.kind, runtimeConfig, runtimeModels, canViewPrivateAgentSurfaces, isChannelSummaryAgent, hideAgentServerFacts, profileOrigin, displayState, trajectoryLog, formatClockWithSeconds, profileMember, readOnlyProfile, readOnlyHandle, unavailableHandle, formatMessage, intl, onOpenAgentActivity, handleOpenActivity, readReceipt, deprecatedHere]);
+  }, [mentionType, profileAgent, agentMachine, agentMachineRow.kind, runtimeConfig, runtimeModels, canViewPrivateAgentSurfaces, isChannelSummaryAgent, hideAgentServerFacts, profileOrigin, displayState, agentActivityState, trajectoryLog, formatClockWithSeconds, profileMember, readOnlyProfile, readOnlyHandle, unavailableHandle, formatMessage, intl, onOpenAgentActivity, handleOpenActivity, readReceipt, deprecatedHere]);
 }

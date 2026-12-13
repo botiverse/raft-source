@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import {
   emitHostEvent,
+  hasRaftHostCapability,
   hasRaftHostEventBridge,
   readRaftHostOnboardingContext,
   requestHostedOnboardingServerSwitch,
@@ -234,4 +235,34 @@ test("throwing .version getter: still soft-fails", () => {
   Object.defineProperty(window, "RaftHost", { value: shape, configurable: true, writable: true });
   emitHostEvent("session:logout");
   assert.equal(hasRaftHostEventBridge(), false);
+});
+
+test("hasRaftHostCapability checks window.RaftHost.capabilities safely and emits viewport:orientation", () => {
+  removeHost();
+  assert.equal(hasRaftHostCapability("viewport:orientation"), false);
+
+  const cap: Capture = { calls: [] };
+  installHost(cap);
+  assert.equal(hasRaftHostCapability("viewport:orientation"), false);
+
+  Object.defineProperty(window, "RaftHost", {
+    value: Object.freeze({
+      version: "raft-host-v1",
+      capabilities: Object.freeze(["raft-feedback-v1", "viewport:orientation"]),
+      emit(kind: string, payload: object) {
+        cap.calls.push({ kind, payload });
+      },
+    }),
+    writable: true,
+    configurable: true,
+  });
+  assert.equal(hasRaftHostCapability("viewport:orientation"), true);
+  assert.equal(hasRaftHostCapability("unknown:cap"), false);
+
+  emitHostEvent("viewport:orientation", { orientation: "landscape" });
+  emitHostEvent("viewport:orientation", { orientation: "auto" });
+  assert.deepEqual(cap.calls, [
+    { kind: "viewport:orientation", payload: { orientation: "landscape" } },
+    { kind: "viewport:orientation", payload: { orientation: "auto" } },
+  ]);
 });

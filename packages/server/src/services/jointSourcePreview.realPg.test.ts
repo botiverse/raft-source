@@ -2,6 +2,7 @@
 // database, migrates into it and drops it afterwards; the url's own database is
 // never written. JOINT_SOURCE_PREVIEW_REAL_PG_REQUIRED=1 fails instead of skipping.
 // Exercises the standalone CLI for the read-only source modes.
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "vitest";
@@ -10,8 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { createJointRealPgClient, createJointRealPgPool } from "../test/jointRealPgDatabase";
 import { openTestDatabase, closeTestDatabase } from "../test/integration/database";
 import { createSeed } from "../test/integration/seed";
@@ -41,7 +40,7 @@ try {
 await admin.query(`CREATE DATABASE "${databaseName}"`);
 const url = databaseUrlFor(REAL_PG_URL, databaseName);
 const pool = createJointRealPgPool({ connectionString: url, max: 1 }, "joint-source-preview-migrate");
-try { await migrate(drizzle(pool), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) }); }
+try { await migrateRealPgTestDatabase(pool, fileURLToPath(new URL("../../drizzle", import.meta.url))); }
 finally { await pool.end(); }
 installRisingWaveReadReferences();
 const db = await openTestDatabase(url);

@@ -28,7 +28,9 @@ import {
   runtimeUsageModelGroupOf,
   runtimeUsageWindowScopeClientVersion,
   runtimeAccountUsageReadableWith,
+  runtimeAccountUsageAutoRefreshableWith,
   DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY,
+  DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO,
   RUNTIME_USAGE_ACCOUNT_FOLDERS_CLIENT_CAPABILITY,
   RUNTIME_USAGE_CREDITS_CLIENT_CAPABILITY,
   RUNTIME_USAGE_WINDOW_SCOPE_CLIENT_CAPABILITY,
@@ -382,10 +384,20 @@ test("claudeFiveHourLimitOf reads Claude's Current session window and nothing el
   assert.equal(claudeFiveHourLimitOf(null), "unknown");
 });
 
-test("Antigravity's usage is read only where the daemon says it reads it; the other providers everywhere", () => {
+test("Antigravity's usage is read only where the daemon says it reads it; automatic refreshes also require ANTIGRAVITY_AUTO", () => {
   assert.equal(runtimeAccountUsageReadableWith("antigravity", []), false);
   assert.equal(runtimeAccountUsageReadableWith("antigravity", new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY])), true);
-  for (const provider of ["claude", "codex", "kimi", "grok"] as const) assert.equal(runtimeAccountUsageReadableWith(provider, []), true, provider);
+  assert.equal(runtimeAccountUsageAutoRefreshableWith("antigravity", []), false);
+  assert.equal(runtimeAccountUsageAutoRefreshableWith("antigravity", new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY])), false);
+  assert.equal(runtimeAccountUsageAutoRefreshableWith("antigravity", new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO])), false);
+  assert.equal(
+    runtimeAccountUsageAutoRefreshableWith("antigravity", new Set([DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY, DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO])),
+    true,
+  );
+  for (const provider of ["claude", "codex", "kimi", "grok"] as const) {
+    assert.equal(runtimeAccountUsageReadableWith(provider, []), true, provider);
+    assert.equal(runtimeAccountUsageAutoRefreshableWith(provider, []), true, provider);
+  }
 });
 
 test("an older Computer's scope-less Claude windows: a model's label is its model's window; the account is used up only on all models", () => {
@@ -494,6 +506,14 @@ describe("agents' own account folders", () => {
     assert.equal(runtimeAccountUsageAccountHomeEnv("codex", { runtime: "claude", envVars: { CODEX_HOME: "/srv/a" } }), null);
     assert.deepEqual(runtimeAccountUsageAccountHomeEnv("claude", { runtime: null, envVars: { CLAUDE_CONFIG_DIR: "/srv/c" } }), { CLAUDE_CONFIG_DIR: "/srv/c" });
     assert.equal(runtimeAccountUsageAccountHomeEnv("claude", { runtime: "claude", envVars: { CLAUDE_CONFIG_DIR: "/srv/c", ANTHROPIC_AUTH_TOKEN: "t" } }), null);
+    assert.equal(runtimeAccountUsageAccountHomeEnv("claude", { runtime: "claude", envVars: { CLAUDE_CONFIG_DIR: "/srv/c", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" } }), null);
+    assert.equal(runtimeAccountUsageAccountHomeEnv("claude", { runtime: "claude", envVars: { CLAUDE_CONFIG_DIR: "/srv/c", CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort01-test" } }), null);
+    assert.equal(runtimeAccountUsageAccountHomeEnv("claude", { runtime: "claude", envVars: { HOME: "/srv/h", CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } }), null);
+    assert.deepEqual(
+      runtimeAccountUsageAccountHomeEnv("claude", { runtime: "claude", envVars: { CLAUDE_CONFIG_DIR: "/srv/c", CLAUDE_CODE_OAUTH_TOKEN: "   " } }),
+      { CLAUDE_CONFIG_DIR: "/srv/c" },
+      "whitespace-only token behaves as unset",
+    );
     assert.equal(runtimeAccountUsageAccountHomeEnv("claude", {
       runtime: "claude",
       envVars: { CLAUDE_CONFIG_DIR: "/srv/c", ANTHROPIC_BASE_URL: "https://gateway.example.test/v1", ANTHROPIC_API_KEY: "sk-ant-test" },

@@ -118,3 +118,11 @@ test("skips URLs already queued by the pre-bundle boot prefetch script", async (
   assert.deepEqual(sent, [], "must not re-send URLs already queued in __raftBootFetches");
   assert.equal(preQueued.length, 2);
 });
+
+test("a remembered scroll position (a reload): the window around that message, as loadMessageWindowSilent asks for it", async () => {
+  sessionStorage.setItem(`slock.scroll-memory.v1.channel:${C1}`, "m3");
+  await sendRootFetches(root, Promise.resolve());
+  assert.deepEqual(sent.map((request) => request.path), [`/channels/${C1}`, "/messages/context/m3"]);
+  const urls = ((globalThis as Record<string, unknown>)[BOOT_FETCHES_GLOBAL] as Array<{ u: string }>).map((entry) => entry.u);
+  assert.ok(urls.includes(api.getUri({ url: "/messages/context/m3", params: { channelId: C1 } })));
+});

@@ -23,6 +23,7 @@ import { clearLocalTablesForUser, localTables, meTable, serversTable, userGenera
 import type { LocalTable, LocalTableName, LocalTableScope, LocalTableWrite } from "./localTable";
 import { localTableScopeKey } from "./localTable";
 import { indexedDbLocalTableStore } from "./persistenceIndexedDb";
+import { forgetCachedFirstPaint } from "../../boot/cachedFirstPaint/hooks";
 
 export const LOCAL_TABLES_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const LOCAL_TABLES_MAX_SERVERS = 10;
@@ -96,9 +97,11 @@ function scopeOf(record: LocalTableRecord): LocalTableScope {
 export interface LocalTablePersistence {
   /**
    * Puts this person's saved tables back and deletes everyone else's;
-   * without a session, deletes everything. Resolves when done (or failed).
+   * without a session, deletes everything. Resolves when done (or failed),
+   * with how many rows were put back (boot timing's coarse bucket only); null
+   * when nothing was read (no session, a failed or superseded read).
    */
-  hydrate(userId: string | null): Promise<void>;
+  hydrate(userId: string | null): Promise<number | null>;
   /** Deletes this person's tables, in memory and on the device. */
   forget(userId: string): Promise<void>;
   /** Writes what is waiting (tests; the page going away). */
@@ -178,12 +181,12 @@ export function createLocalTablePersistence(
         // another person on this device: only the session's person stays.
         const others = (await store.listUserIds()).filter((id) => id !== userId);
         for (const other of others) await store.deleteUser(other);
-        if (!userId) return;
+        if (!userId) return null;
         records = await store.listUser(userId);
       } catch {
-        return;
+        return null;
       }
-      if (userGeneration(userId) !== generation) return;
+      if (userGeneration(userId) !== generation) return null;
       const cutoff = now() - LOCAL_TABLES_MAX_AGE_MS;
       const stale: string[] = [];
       const usable = records.filter((record) => {
@@ -200,14 +203,17 @@ export function createLocalTablePersistence(
       const keptServers = new Set(
         [...lastSaved.entries()].sort((a, b) => b[1] - a[1]).slice(0, LOCAL_TABLES_MAX_SERVERS).map(([serverId]) => serverId),
       );
+      let rows = 0;
       for (const record of usable) {
         if (record.serverId !== null && !keptServers.has(record.serverId)) {
           stale.push(record.id);
           continue;
         }
         byName.get(record.table)!.hydrate(scopeOf(record), record.rows);
+        rows += record.rows.length;
       }
       if (stale.length > 0) void run(() => store.delete(stale));
+      return rows;
     },
 
     async forget(userId) {
@@ -238,7 +244,7 @@ function persistence(): LocalTablePersistence {
 }
 
 /** Boot (main.tsx): puts the stored session's tables back; without a session, clears the device. */
-export function hydrateLocalTables(userId: string | null): Promise<void> {
+export function hydrateLocalTables(userId: string | null): Promise<number | null> {
   return persistence().hydrate(userId);
 }
 
@@ -246,6 +252,8 @@ export function hydrateLocalTables(userId: string | null): Promise<void> {
 export function forgetLocalUser(userId: string | null): void {
   if (!userId) return;
   void persistence().forget(userId);
+  // Raft Desktop's cached first paint: the person's rows go and their key is destroyed.
+  forgetCachedFirstPaint(userId);
 }
 
 /** The page is going away: write what is waiting. */

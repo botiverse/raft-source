@@ -214,8 +214,11 @@ async function collectInventorySnapshot(
   }
   const artifacts = sorted([...artifactsByKey.values()], artifactKey);
   const objectsById = new Map(objects.map((object) => [object.id, object]));
+  // Revoked projections intentionally remain as audit tombstones after their
+  // object is GC'd (`lifecycle_state = 'deleted'`), so only active unrevoked
+  // projections missing an active/gc_pending object count as dangling.
   const danglingProjectionCount = projections.filter(
-    (projection) => !objectsById.has(projection.objectId),
+    (projection) => !projection.revokedAt && !objectsById.has(projection.objectId),
   ).length;
 
   const canonical = {

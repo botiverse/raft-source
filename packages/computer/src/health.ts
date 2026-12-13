@@ -18,6 +18,7 @@
 //       "at": "...",
 //       "reason": "computer_machine_unlinked",
 //       "serverMachineId": "cmp_...",
+//       "computerVersion": "1.54.0",
 //       "statusCode": 401
 //     }
 //   }
@@ -32,6 +33,7 @@ import type { RefusalCode } from "@botiverse/raft-shared";
 import { serverHealthPath, serviceLogPath, CURRENT_SCHEMA_VERSION } from "./paths";
 import { isValidServerId } from "./paths";
 import type { RunnerState } from "./lib/state";
+import { COMPUTER_VERSION } from "./version";
 
 export const CRASH_WINDOW_MS = 60_000;
 export const DEGRADED_THRESHOLD = 3;
@@ -137,6 +139,15 @@ export interface TerminalUnlinkedMarker {
    * writer did not know the key; those fall back to `serverMachineId`.
    */
   apiKeyFingerprint?: string;
+  /**
+   * task #432: the version of the Computer that wrote the marker (the one the
+   * server rejected). A `computer_revoked` marker from another (or an
+   * unrecorded) version is stale: the server may refuse a Computer below its
+   * version floor as `computer_revoked`, and an upgrade, which keeps the key
+   * and the marker, must get one new handshake. Absent on markers written
+   * before Computer 1.54.0.
+   */
+  computerVersion?: string;
   statusCode: number | null;
 }
 
@@ -307,7 +318,11 @@ export async function readFatalConfig(
  * crash-budget `degraded`: an explicit `start`/`restart` must not clear it,
  * because retrying the old runner.state.json will only produce another 401.
  * Recovery requires moving the stale state aside and re-running setup, or,
- * for a deleted server (`server_not_found`), `raft-computer detach`.
+ * for a deleted server (`server_not_found`), `raft-computer detach`. A
+ * `computer_revoked` marker also stops applying once the Computer runs another
+ * version (task #432): the marker records `computerVersion`, and
+ * `readTerminalUnlinked` drops it after an upgrade so the new version gets one
+ * handshake; a key that is still revoked just writes a new marker.
  */
 export async function markTerminalUnlinked(
   slockHome: string,
@@ -318,6 +333,8 @@ export async function markTerminalUnlinked(
   nowMs: number = Date.now(),
   /** The key the rejected runner actually used; only its fingerprint is stored. */
   rejectedApiKey: string | null = null,
+  /** The version of the Computer the server rejected (task #432); tests inject it. */
+  computerVersion: string | null = COMPUTER_VERSION,
 ): Promise<void> {
   if (!isValidServerId(serverId)) return;
   const file = await readHealthFile(slockHome, serverId);
@@ -326,6 +343,7 @@ export async function markTerminalUnlinked(
     reason,
     serverMachineId,
     ...(rejectedApiKey ? { apiKeyFingerprint: apiKeyFingerprint(rejectedApiKey) } : {}),
+    ...(computerVersion ? { computerVersion } : {}),
     statusCode,
   };
   await writeHealthFile(slockHome, serverId, file);
@@ -388,16 +406,63 @@ export async function clearTerminalUnlinkedForNewCredential(
 }
 
 /**
+ * Whether a marker was written by another Computer version than the running
+ * one and so no longer applies (task #432). Only `computer_revoked`: a server
+ * refuses a Computer below its version floor with that reason, and upgrading
+ * (which keeps the key and the marker) must bring the Computer back. A marker
+ * without `computerVersion` predates 1.54.0, so it is from another version.
+ * `computer_machine_unlinked` and a deleted server do not depend on the
+ * version and stay. An unknown current version keeps the marker.
+ */
+function isMarkerFromOtherComputerVersion(marker: TerminalUnlinkedMarker, currentComputerVersion: string | null): boolean {
+  if (marker.reason !== "computer_revoked" || !currentComputerVersion) return false;
+  return marker.computerVersion !== currentComputerVersion;
+}
+
+async function logTerminalUnlinkedVersionDrop(
+  slockHome: string,
+  serverId: string,
+  marker: TerminalUnlinkedMarker,
+  currentComputerVersion: string,
+): Promise<void> {
+  try {
+    const path = serviceLogPath(slockHome);
+    await mkdir(dirname(path), { recursive: true });
+    await appendFile(
+      path,
+      JSON.stringify({
+        at: new Date().toISOString(),
+        event: "terminal_unlinked_cleared_for_version_change",
+        serverId,
+        reason: marker.reason,
+        markerAt: marker.at,
+        markerComputerVersion: marker.computerVersion ?? null,
+        computerVersion: currentComputerVersion,
+      }) + "\n",
+    );
+  } catch {
+    /* logging is best-effort */
+  }
+}
+
+/**
  * Read the terminal unlink marker, if any. Used by service boot, status,
- * doctor, and start to park the stale runner instead of retrying forever.
- * A marker for another Computer id, or for another key than `currentApiKey`,
- * is stale and cleared here.
+ * doctor, setup, start and local history to park the stale runner instead of
+ * retrying forever. Stale markers are cleared here and read as none:
+ * - one for another Computer id, or for another key than `currentApiKey`;
+ * - a `computer_revoked` one written by another Computer version than
+ *   `currentComputerVersion` (default: this process's version), or by a
+ *   Computer that did not record its version (before 1.54.0). After an upgrade
+ *   the service boot then spawns the runner for one new handshake (the service
+ *   log records `terminal_unlinked_cleared_for_version_change`); a key that is
+ *   still refused writes a new marker with the new version and parks again.
  */
 export async function readTerminalUnlinked(
   slockHome: string,
   serverId: string,
   currentServerMachineId?: string | null,
   currentApiKey?: string | null,
+  options: { currentComputerVersion?: string | null } = {},
 ): Promise<TerminalUnlinkedMarker | null> {
   const file = await readHealthFile(slockHome, serverId);
   const marker = file.terminalUnlinked ?? null;
@@ -409,6 +474,12 @@ export async function readTerminalUnlinked(
   );
   if (otherMachine || otherKey) {
     await clearTerminalUnlinked(slockHome, serverId, file);
+    return null;
+  }
+  const currentComputerVersion = options.currentComputerVersion === undefined ? COMPUTER_VERSION : options.currentComputerVersion;
+  if (marker && currentComputerVersion && isMarkerFromOtherComputerVersion(marker, currentComputerVersion)) {
+    await clearTerminalUnlinked(slockHome, serverId, file);
+    await logTerminalUnlinkedVersionDrop(slockHome, serverId, marker, currentComputerVersion);
     return null;
   }
   return marker;

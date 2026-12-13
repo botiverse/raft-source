@@ -48,10 +48,12 @@ import {
   APP_STATUS_LOOKUP_INVALID_REFUSAL,
   APP_TRANSFER_FIELDS_REQUIRED_REFUSAL,
   APP_UPDATE_NO_FIELDS_REFUSAL,
+  APP_UNSAFE_DEMO_URL_OVERRIDE_REFUSAL,
   appManageAuthorityRefusal,
   appTransferTargetNotFoundRefusal,
   LOGO_FILE_REQUIRED_REFUSAL,
   PUBLISH_REQUEST_UNAVAILABLE_REFUSAL,
+  PUBLISH_REQUIRES_PAID_PLAN_REFUSAL,
   SHARE_LINK_NOT_FOUND_REFUSAL,
   SHARE_LINK_TARGET_INVALID_REFUSAL,
   SHARE_LINK_TARGET_REQUIRED_REFUSAL,
@@ -64,6 +66,8 @@ import {
   AGENT_GONE_REFUSAL,
   AGENT_JWT_NOT_AUTHORIZED_REFUSAL,
   AGENT_SERVER_GONE_REFUSAL,
+  agentLoginAppUpdateNotApprovedRefusal,
+  agentLoginResourceScopeRefusal,
   agentLoginScopeRefusal,
   APP_BOT_AVATAR_MANAGED_REFUSAL,
   APP_CARD_MODE_INVALID_REFUSAL,
@@ -206,6 +210,26 @@ test("a login scope error keeps INVALID_SCOPE for a scope the service doesn't of
   assert.equal(agentLoginScopeRefusal("Registered service not found"), null);
 });
 
+test("a resource-bound scope in an agent login names each scope and passes the refusal rules", () => {
+  const one = agentLoginResourceScopeRefusal(["agent:notification:write"]);
+  assert.equal(one.code, "INTEGRATION_LOGIN_RESOURCE_SCOPE");
+  assert.equal(one.error, "agent:notification:write isn't a sign-in scope: the app requests it itself, with its resource, so log in without it.");
+  assert.doesNotThrow(() => refusalBody(one));
+  const two = agentLoginResourceScopeRefusal(["agent:event:write", "agent:notification:write"]);
+  assert.match(two.error, /^agent:event:write, agent:notification:write aren't sign-in scopes: the app requests them itself/);
+  assert.doesNotThrow(() => refusalBody(two));
+});
+
+test("an agent login past the installation's approval names the app and scopes, says who clears it, and passes the refusal rules", () => {
+  const one = agentLoginAppUpdateNotApprovedRefusal("vault", ["identity"]);
+  assert.equal(one.code, "INTEGRATION_LOGIN_APP_UPDATE_NOT_APPROVED");
+  assert.equal(one.error, "The app vault asks for a permission this server hasn't approved yet (identity). A server owner or admin approves its update in Settings → Apps; log in again after that. A person approving your login can't grant this, so don't ask for that.");
+  assert.doesNotThrow(() => refusalBody(one));
+  const two = agentLoginAppUpdateNotApprovedRefusal("x".repeat(300), ["identity", "profile"]);
+  assert.match(two.error, /^This app asks for permissions this server hasn't approved yet \(identity, profile\)\./);
+  assert.doesNotThrow(() => refusalBody(two));
+});
+
 test("a card target that resolves to nothing reads the same as a send's", () => {
   assert.deepEqual(targetNotFoundRefusal("#nowhere"), unwritableTargetRefusal(null, "#nowhere").refusal);
 });
@@ -218,6 +242,7 @@ test("app management refusals pass the refusal rules and keep the codes the CLI 
     [appTransferTargetNotFoundRefusal("helper"), "target_agent_not_found"],
     [appTransferTargetNotFoundRefusal("x\n--flag"), "target_agent_not_found"],
     [APP_UPDATE_NO_FIELDS_REFUSAL, "app_update_no_fields"],
+    [APP_UNSAFE_DEMO_URL_OVERRIDE_REFUSAL, "unsafe_demo_url_override_not_allowed"],
     [APP_RETURN_URL_INVALID_REFUSAL, "RETURN_URL_INVALID"],
     [shareLinkTargetNotApplicableRefusal("request_publish"), "SHARE_LINK_TARGET_NOT_APPLICABLE"],
     [SHARE_LINK_TARGET_INVALID_REFUSAL, "SHARE_LINK_TARGET_INVALID"],
@@ -225,6 +250,7 @@ test("app management refusals pass the refusal rules and keep the codes the CLI 
     [SHARE_LINK_UNAVAILABLE_REFUSAL, "share_link_unavailable"],
     [SHARE_LINK_NOT_FOUND_REFUSAL, "share_link_not_found"],
     [PUBLISH_REQUEST_UNAVAILABLE_REFUSAL, "publish_request_unavailable"],
+    [PUBLISH_REQUIRES_PAID_PLAN_REFUSAL, "publish_requires_paid_plan"],
     [APP_NOT_PUBLISHED_REFUSAL, "app_not_published"],
     [APP_PUBLISHED_NOT_DELETABLE_REFUSAL, "app_published"],
     [LOGO_FILE_REQUIRED_REFUSAL, "logo_file_required"],
@@ -234,7 +260,7 @@ test("app management refusals pass the refusal rules and keep the codes the CLI 
     [APP_NOT_FOUND_BY_CARD_REFUSAL, "app_not_found"],
     [APP_REVIEW_DESCRIPTION_REQUIRED_REFUSAL, "app_description_required"],
   ];
-  for (const change of ["rotate its secret", "transfer it", "update it", "manage it", "update its logo"] as const) {
+  for (const change of ["rotate its secret", "transfer it", "update it", "manage it", "update its logo", "update its monochrome icon"] as const) {
     cases.push([appManageAuthorityRefusal(change), "APP_MANAGE_AUTHORITY_REQUIRED"]);
   }
   for (const [refusal, code] of cases) {
@@ -243,14 +269,13 @@ test("app management refusals pass the refusal rules and keep the codes the CLI 
   }
 });
 
-test("an agent can't write a managed bot's avatar or a cloud agent's or assistant's description", async () => {
+test("an agent can't write a managed bot's avatar or a cloud agent's description", async () => {
   const notHosted = async () => false;
   const hosted = async () => true;
-  const plain = { managedByAppInstallId: null, assistantOwnerUserId: null };
+  const plain = { managedByAppInstallId: null };
   assert.equal((await agentProfileFenceRefusal({ ...plain, managedByAppInstallId: "inst-1" }, { avatarUrl: "pixel:a" }, notHosted))?.code, "app_bot_avatar_managed");
   assert.equal(await agentProfileFenceRefusal({ ...plain, managedByAppInstallId: "inst-1" }, { displayName: "x" } as never, notHosted), null, "a managed bot may still rename itself");
   assert.equal((await agentProfileFenceRefusal(plain, { description: "x" }, hosted))?.code, "hosted_agent_description_human_only");
-  assert.equal((await agentProfileFenceRefusal({ ...plain, assistantOwnerUserId: "u-1" }, { description: "x" }, notHosted))?.code, "hosted_agent_description_human_only");
   let asked = false;
   assert.equal(await agentProfileFenceRefusal(plain, { avatarUrl: "pixel:a" }, async () => { asked = true; return true; }), null);
   assert.equal(asked, false, "hosting is only looked up when a description is written");

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   VOICE_DICTATION_CONTEXT_LIMITS,
+  VOICE_DICTATION_DICTIONARY_LIMITS,
   VOICE_DICTATION_FIXED_GLOSSARY,
   VOICE_DICTATION_HOTWORD_LIMITS,
 } from "@botiverse/raft-shared";
@@ -268,5 +269,93 @@ describe("voice dictation context & hotwords builder", () => {
     expect(withAll.context?.terms).toContain("Raft");
     expect(withAll.context?.terms).toContain("LocalPeer");
     expect(withAll.context?.terms?.indexOf("Raft")).toBeLessThan(withAll.context?.terms?.indexOf("LocalPeer") ?? -1);
+  });
+
+  it("injects personal dictionary terms within the 40-hot / 80-terms budget, after weight-5 speakers and channel name, and sanitizes prompt-injection payloads", () => {
+    const shortPersonal = Array.from({ length: 60 }, (_, i) => `PersShort_${String(i).padStart(2, "0")}`);
+    const longPersonal = Array.from(
+      { length: 40 },
+      (_, i) => `LongPersonalTermTwentyOnePlus_${String(i).padStart(2, "0")}`,
+    );
+    const injectionPayloads = [
+      "<terms>InjectedClean</terms>",
+      "Bad\nLine\u200bTerm",
+      "`BacktickTerm`",
+      "Comma,SplitTerm",
+      "<>`,",
+      "one two three four five six seven",
+    ];
+    const personalTerms = [...injectionPayloads, ...shortPersonal, ...longPersonal];
+
+    const { hot, context } = buildVoiceDictationHints({
+      hasConversation: true,
+      serverName: "RaftProd",
+      channelName: "wg-live",
+      currentTaskTitle: "DictationDictionary",
+      recentMessages: [
+        { speaker: "ActiveSpeaker", content: "Checking personal vocabulary budget." },
+      ],
+      members: Array.from({ length: 40 }, (_, i) => ({
+        name: `member_${String(i).padStart(2, "0")}`,
+        displayName: `Member_${String(i).padStart(2, "0")}`,
+      })),
+      personalTerms,
+    });
+
+    // Strictly obeys holt-live HOT_MAX (100), byte cap (3584), and CTX_TERMS_MAX (150).
+    expect(Object.keys(hot).length).toBeLessThanOrEqual(VOICE_DICTATION_HOTWORD_LIMITS.maxCount);
+    expect(Buffer.byteLength(JSON.stringify(hot), "utf8")).toBeLessThanOrEqual(VOICE_DICTATION_HOTWORD_LIMITS.maxBytes);
+    expect(context!.terms!.length).toBeLessThanOrEqual(VOICE_DICTATION_CONTEXT_LIMITS.maxTerms);
+
+    // Active speaker and channel name keep weight 5; personal terms get weight 4.
+    expect(hot.ActiveSpeaker).toBe(5);
+    expect(hot["wg-live"]).toBe(5);
+    expect(hot.PersShort_00).toBe(4);
+
+    // Count injected personal entries in permit.hot: strictly <= 40 (including sanitized survivors).
+    const injectedPersonalHot = Object.keys(hot).filter(
+      (k) => k.startsWith("PersShort_") || ["InjectedClean", "BadLineTerm", "BacktickTerm", "CommaSplitTerm"].includes(k),
+    );
+    expect(injectedPersonalHot.length).toBe(VOICE_DICTATION_DICTIONARY_LIMITS.maxInjectedHot);
+    // 21-60 cp personal terms never enter permit.hot, but DO enter context.terms.
+    expect(hot[longPersonal[0]!]).toBeUndefined();
+    expect(context!.terms).toContain(longPersonal[0]!);
+
+    // Count injected personal entries in context.terms: strictly <= 80.
+    const injectedPersonalTerms = context!.terms!.filter(
+      (t) =>
+        t.startsWith("PersShort_")
+        || t.startsWith("LongPersonalTermTwentyOnePlus_")
+        || ["InjectedClean", "BadLineTerm", "BacktickTerm", "CommaSplitTerm"].includes(t),
+    );
+    expect(injectedPersonalTerms.length).toBe(VOICE_DICTATION_DICTIONARY_LIMITS.maxInjectedTerms);
+
+    // Zero prompt/list delimiters or control chars survive into permit.hot or context.terms.
+    for (const token of [...Object.keys(hot), ...(context!.terms ?? [])]) {
+      expect(token).not.toMatch(/[<>`,\r\n\u200b]/);
+    }
+
+    // Global scope (hasConversation = false) also injects personal dictionary without contactHints.
+    const globalHints = buildVoiceDictationHints({
+      hasConversation: false,
+      personalTerms: ["ScopeDB", "LongPersonalVocabularyEntryBeyondTwentyChars"],
+    });
+    expect(globalHints.hot.ScopeDB).toBe(4);
+    expect(globalHints.hot.LongPersonalVocabularyEntryBeyondTwentyChars).toBeUndefined();
+    expect(globalHints.context?.terms).toContain("Raft");
+    expect(globalHints.context?.terms).toContain("ScopeDB");
+    expect(globalHints.context?.terms).toContain("LongPersonalVocabularyEntryBeyondTwentyChars");
+
+    // Astral Unicode code points (CJK Extension B) and `__proto__` are handled safely.
+    const astralHot = "\u{20000}".repeat(15);
+    const astralLong = "\u{20000}".repeat(40);
+    const edgeHints = buildVoiceDictationHints({
+      hasConversation: false,
+      personalTerms: ["__proto__", astralHot, astralLong],
+    });
+    expect(Object.prototype.hasOwnProperty.call(edgeHints.hot, "__proto__")).toBe(true);
+    expect(edgeHints.hot[astralHot]).toBe(4);
+    expect(edgeHints.hot[astralLong]).toBeUndefined();
+    expect(edgeHints.context?.terms).toContain(astralLong);
   });
 });

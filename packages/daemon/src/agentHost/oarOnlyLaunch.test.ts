@@ -5,7 +5,10 @@ import path from "node:path";
 import type { AgentConfig } from "@botiverse/raft-shared";
 import type { SpawnContext } from "../drivers/types";
 import type { SessionCapabilityDeclaration } from "@botiverse/oar";
+import { bottegaRuntime } from "@botiverse/oar/runtimes/bottega";
+import { devinRuntime } from "@botiverse/oar/runtimes/devin";
 import { dshRuntime } from "@botiverse/oar/runtimes/dsh";
+import { museRuntime } from "@botiverse/oar/runtimes/muse";
 import { qoderRuntime } from "@botiverse/oar/runtimes/qoder";
 import { qwenRuntime } from "@botiverse/oar/runtimes/qwen";
 import { oarOnlyLaunch, oarOnlyLaunchPolicy, prepareOarOnlyLaunch } from "./oarOnlyLaunch";
@@ -14,7 +17,7 @@ import type { OarOnlyRuntimeId } from "../drivers/index";
 import { __resetManagedMcpRuntimeProxyForTest, unregisterManagedMcpRuntimeProxyForLaunch } from "../managedMcpRuntimeProxy";
 import { RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
-import { detectOarOnlyModelSource, OAR_ONLY_RUNTIMES, OarOnlyDriver } from "../drivers/oarOnly";
+import { detectOarOnlyModelSource, OAR_ONLY_RUNTIMES, OarOnlyDriver, probeOarOnlyInstallation } from "../drivers/oarOnly";
 
 const ctx = (overrides: Partial<AgentConfig> = {}): SpawnContext => ({
   agentId: "agent-1",
@@ -35,9 +38,9 @@ const installationAt = (version: string) => ({ ...installation, version });
 
 // Typed per OarOnlyRuntimeId: a runtime added to OAR_ONLY_RUNTIMES does not
 // compile here until someone names its OAR runtime and writes down its answer.
-const REAL_RUNTIMES: Record<OarOnlyRuntimeId, Parameters<typeof oarInstalledSessionCapabilities>[0]> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime };
+const REAL_RUNTIMES: Record<OarOnlyRuntimeId, Parameters<typeof oarInstalledSessionCapabilities>[0]> = { qwen: qwenRuntime, qoder: qoderRuntime, dsh: dshRuntime, bottega: bottegaRuntime, muse: museRuntime, devin: devinRuntime };
 /** OAR's real capability answer for this runtime's installation. */
-const REAL_VERSIONS: Record<OarOnlyRuntimeId, string> = { qwen: "0.26.9", qoder: "1.1.78", dsh: "0.1.0" };
+const REAL_VERSIONS: Record<OarOnlyRuntimeId, string> = { qwen: "0.26.9", qoder: "1.1.78", dsh: "0.1.0", bottega: "0.3.1", muse: "1.4.25", devin: "3000.14.30821" };
 const realCaps = (runtimeId: OarOnlyRuntimeId, version: string = REAL_VERSIONS[runtimeId]): SessionCapabilityDeclaration =>
   oarInstalledSessionCapabilities(REAL_RUNTIMES[runtimeId], installationAt(version) as never);
 
@@ -72,6 +75,12 @@ test("who gets managed MCP is OAR 0.131.0's real capability answer alone: qwen (
     qwen: { busyDelivery: "after_turn", managedMcp: true },
     qoder: { busyDelivery: "now", managedMcp: true },
     dsh: { busyDelivery: "now", managedMcp: true },
+    // Bottega (OAR 0.141): steer, and no session MCP at all (mcpTransports [], mcpServers refused).
+    bottega: { busyDelivery: "now", managedMcp: false },
+    // Muse Code (OAR 0.147): steer and streamable HTTP session MCP.
+    muse: { busyDelivery: "now", managedMcp: true },
+    // Devin CLI: steer when advertised, and refuses credentialed session MCP (`mcpServerCredentials`).
+    devin: { busyDelivery: "now", managedMcp: false },
   });
   // Why: qwen declares steer false; qoder steer true; dsh leaves steer to its handshake.
   assert.equal(realCaps("qwen").steer, false);
@@ -112,6 +121,21 @@ test("an OAR-only launch: OAR's executable, the standing prompt as system prompt
     busyDelivery: "after_turn",
   });
   const fresh = oarOnlyLaunch("qoder", ctx({ runtime: "qoder", model: "default", sessionId: null }), {}, installation, realCaps("qoder"), {});
+  // Devin refuses both systemPrompt and appendSystemPrompt: standing prompt rides in first input,
+  // and endTurnProcessesOnAbort opts into OAR's per-turn hosted terminal cleanup.
+  const devin = oarOnlyLaunch("devin", ctx({ runtime: "devin", model: "swe-2-high", reasoningEffort: null, sessionId: null }), { PATH: "/bin" }, installation, realCaps("devin"), {});
+  assert.deepEqual(devin, {
+    runtimeId: "devin",
+    installation,
+    options: {
+      cwd: "/work/agent-1",
+      env: { PATH: "/bin" },
+      model: "swe-2-high",
+      endTurnProcessesOnAbort: true,
+    },
+    busyDelivery: "now",
+    standingPromptInFirstInput: true,
+  });
   assert.equal(fresh.options.model, undefined);
   assert.equal(fresh.options.effort, undefined, "no effort without a chosen model");
   assert.equal(fresh.options.resume, undefined);
@@ -156,6 +180,56 @@ test("a DSH launch: the standing prompt as its system prompt (given again on res
   assert.equal(fresh.options.effort, undefined);
 });
 
+test("a Bottega launch: the standing prompt appended to bottega's own (OAR refuses systemPrompt), the provider/model and its thinking level", () => {
+  const caps = realCaps("bottega");
+  assert.notEqual(caps.refusedSessionOptions?.systemPrompt, undefined, "OAR refuses systemPrompt for bottega");
+  assert.equal(caps.refusedSessionOptions?.appendSystemPrompt, undefined, "and takes appendSystemPrompt");
+  const launch = oarOnlyLaunch("bottega", ctx({ runtime: "bottega", model: "openai/gpt-5.5", reasoningEffort: "minimal", sessionId: "bottega-session-1" }), {}, installation, caps, {});
+  assert.equal(launch.runtimeId, "bottega");
+  assert.deepEqual(launch.options, {
+    cwd: "/work/agent-1",
+    env: {},
+    appendSystemPrompt: "standing instructions",
+    model: "openai/gpt-5.5",
+    effort: "minimal",
+    resume: "bottega-session-1",
+  });
+  assert.equal(launch.busyDelivery, "now");
+  const fresh = oarOnlyLaunch("bottega", ctx({ runtime: "bottega", model: "default", sessionId: null }), {}, installation, caps, {});
+  assert.equal(fresh.options.model, undefined, "bottega's own configured route");
+  assert.equal(fresh.options.effort, undefined);
+  assert.equal("systemPrompt" in fresh.options, false);
+  // The other OAR-only runtimes keep the standing prompt as their system prompt.
+  for (const id of ["qwen", "qoder", "dsh"] as const) {
+    const options = oarOnlyLaunch(id, ctx({ runtime: id }), {}, installation, realCaps(id), {}).options;
+    assert.equal(options.systemPrompt, "standing instructions", id);
+    assert.equal("appendSystemPrompt" in options, false, id);
+  }
+});
+
+test("a Muse Code launch: standing prompt appended (OAR refuses systemPrompt), model, effort, resume, and managed MCP", () => {
+  const caps = realCaps("muse");
+  assert.notEqual(caps.refusedSessionOptions?.systemPrompt, undefined, "OAR refuses systemPrompt for muse");
+  assert.equal(caps.refusedSessionOptions?.appendSystemPrompt, undefined, "and takes appendSystemPrompt");
+  const managedMcp = { name: "rmAbc123", url: "http://127.0.0.1:4100/mcp/muse-token", endpointUrl: "http://127.0.0.1:4100/mcp", token: "muse-token" };
+  const launch = oarOnlyLaunch("muse", ctx({ runtime: "muse", model: "muse-1", reasoningEffort: "high", sessionId: "muse-session-1" }), {}, installation, caps, {}, managedMcp);
+  assert.equal(launch.runtimeId, "muse");
+  assert.deepEqual(launch.options, {
+    cwd: "/work/agent-1",
+    env: {},
+    appendSystemPrompt: "standing instructions",
+    model: "muse-1",
+    effort: "high",
+    resume: "muse-session-1",
+    mcpServers: [{ name: "rmAbc123", type: "http", url: "http://127.0.0.1:4100/mcp", headers: { Authorization: "Bearer muse-token" } }],
+  });
+  assert.equal(launch.busyDelivery, "now");
+  const fresh = oarOnlyLaunch("muse", ctx({ runtime: "muse", model: "default", sessionId: null }), {}, installation, caps, {});
+  assert.equal(fresh.options.model, undefined);
+  assert.equal(fresh.options.effort, undefined);
+  assert.equal("systemPrompt" in fresh.options, false);
+});
+
 test("DSH session-log upload is off on every open and every resume; Qwen and Qoder are not asked (OAR refuses it there)", () => {
   const opened = oarOnlyLaunch("dsh", ctx({ runtime: "dsh", sessionId: null }), {}, installation, realCaps("dsh"), {});
   assert.equal(opened.options.resume, undefined);
@@ -192,6 +266,81 @@ test("DSH detection counts a `dsh` on PATH only when its --version is a semver: 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** Runs `body` with OAR_BOTTEGA_BIN set to `value` (unset when undefined), restoring it after. */
+async function withBottegaBin<T>(value: string | undefined, body: () => Promise<T>): Promise<T> {
+  const previous = process.env.OAR_BOTTEGA_BIN;
+  if (value === undefined) delete process.env.OAR_BOTTEGA_BIN; else process.env.OAR_BOTTEGA_BIN = value;
+  try {
+    return await body();
+  } finally {
+    if (previous === undefined) delete process.env.OAR_BOTTEGA_BIN; else process.env.OAR_BOTTEGA_BIN = previous;
+  }
+}
+
+test("Bottega detection is OAR's installation probe: OAR's bundled @botiverse/bottega counts as installed with no `bottega` on PATH", async () => {
+  const emptyPath = mkdtempSync(path.join(os.tmpdir(), "oar-only-bottega-nopath-"));
+  try {
+    const driver = new OarOnlyDriver("bottega", { env: { ...process.env, PATH: emptyPath } });
+    // Raft's own PATH lookup sees nothing; the detection round asks OAR, which runs its bundled copy (versionless by OAR's contract).
+    assert.equal(driver.probe().available, false);
+    assert.equal(typeof driver.probeAsync, "function", "the detection round takes OAR's probe for Bottega");
+    assert.deepEqual(await withBottegaBin(undefined, () => driver.probeAsync!()), { available: true });
+    // The other OAR-only runtimes keep Raft's PATH lookup.
+    for (const id of ["qwen", "qoder", "dsh"] as const) assert.equal(new OarOnlyDriver(id).probeAsync, undefined, id);
+  } finally {
+    rmSync(emptyPath, { recursive: true, force: true });
+  }
+});
+
+test("Bottega detection: the version is the one OAR read from the executable it would launch; one below OAR's floor, or Raft's (0.3.9), reads as too old", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "oar-only-bottega-bin-"));
+  const bottega = (version: string) => {
+    const file = path.join(root, `bottega-${version}`);
+    writeFileSync(file, `#!${process.execPath}\nprocess.stdout.write(process.argv.includes("--help") ? "bottega — test double\\n" : ${JSON.stringify(`${version}\n`)});\n`);
+    chmodSync(file, 0o755);
+    return file;
+  };
+  try {
+    assert.deepEqual(await withBottegaBin(bottega("0.3.9"), () => probeOarOnlyInstallation("bottega")), { available: true, version: "0.3.9" });
+    assert.deepEqual(await withBottegaBin(bottega("0.3.10"), () => probeOarOnlyInstallation("bottega")), { available: true, version: "0.3.10" });
+    // OAR runs it (its floor is 0.3.0), but it cannot read Raft's wake format (RFC 081 D16): Raft's floor says too old, in OAR's shape.
+    assert.deepEqual(await withBottegaBin(bottega("0.3.7"), () => probeOarOnlyInstallation("bottega")), {
+      available: false,
+      unavailableReason: "unsupported_version",
+      version: "0.3.7 (requires 0.3.9 or later)",
+    });
+    assert.deepEqual(await withBottegaBin(bottega("0.2.9"), () => probeOarOnlyInstallation("bottega")), {
+      available: false,
+      unavailableReason: "unsupported_version",
+      version: "0.2.9 (requires 0.3.0 or later)",
+    });
+    // The start says update, never launching it; the model list says the same.
+    await withBottegaBin(bottega("0.3.7"), async () => {
+      await assert.rejects(prepareOarOnlyLaunch("bottega", ctx({ runtime: "bottega", model: "default" })), (error: unknown) =>
+        error instanceof RuntimeVersionTooOldError && error.actualVersion === "0.3.7" && error.testedGoodVersion === "0.3.9");
+      assert.deepEqual(await new OarOnlyDriver("bottega").detectModels(), { kind: "error", retryable: true, code: "protocol_unsupported" });
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Bottega detection maps OAR's other answers without naming a path: none found, a setup problem, a failed lookup", async () => {
+  const withInstallation = (installation: () => Promise<unknown>) => ({ loadRuntime: async () => ({ ...bottegaRuntime, installation }) as typeof bottegaRuntime });
+  const none = await probeOarOnlyInstallation("bottega", withInstallation(async () => ({ kind: "not_found" })));
+  assert.equal(none.available, false);
+  assert.equal(none.unavailableReason, "not_installed");
+  const impostor = await probeOarOnlyInstallation("bottega", withInstallation(async () => ({
+    kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/home/someone/bin/bottega", reason: "not bottega",
+  })));
+  assert.equal(impostor.available, false);
+  assert.equal(impostor.unavailableReason, "probe_failed");
+  assert.doesNotMatch(impostor.diagnostic ?? "", /someone/);
+  const failed = await probeOarOnlyInstallation("bottega", withInstallation(async () => { throw new Error("spawn EACCES /home/someone/bin/bottega"); }));
+  assert.equal(failed.unavailableReason, "probe_failed");
+  assert.doesNotMatch(failed.diagnostic ?? "", /someone/);
 });
 
 /**

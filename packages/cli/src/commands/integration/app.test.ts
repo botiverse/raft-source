@@ -85,6 +85,8 @@ test("integration app list/status reconstruct pending and committed state withou
   assert.match(listText, /installation ID: 98765432-1234-4321-8765-123456789abc/);
   assert.match(listText, /updated: 2026-07-23T00:00:00.000Z/);
   assert.match(listText, /homepage URL: https:\/\/demo\.example/);
+  assert.match(listText, /redirect URL: https:\/\/demo\.example\/auth\/raft\/callback/, "status names the URL as the --redirect-url flag does (Sage c8)");
+  assert.doesNotMatch(listText, /callback URL:/);
   assert.match(listText, /agent manifest URL: https:\/\/demo\.example\/\.well-known\/raft-app\.json/);
   assert.match(listText, /data access: Reads basic profile information/);
   assert.match(listText, /raft integration app rotate-secret --client demo-app --output <new-private-path>/);
@@ -1250,6 +1252,52 @@ test("integration app logo uploads multipart bytes to the dedicated route", asyn
   }
 });
 
+test("#proj-apps:#152: integration app logo --monochrome uploads to the monochrome icon route; clear-logo --monochrome removes it", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "raft-app-mono-"));
+  const svgPath = join(directory, "icon.svg");
+  const jpegPath = join(directory, "icon.jpg");
+  writeFileSync(svgPath, '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  writeFileSync(jpegPath, Buffer.from([0xff, 0xd8, 0xff]));
+  try {
+    const { io, stdout } = memoryIo();
+    const multipart: Array<{ path: string; type: string | undefined }> = [];
+    const requests: Array<{ path: string; body?: unknown }> = [];
+    const ctx = createCommandContext({
+      io,
+      loadAgentContext: () => agentContext,
+      createApiClient: () => ({
+        requestMultipart: async <T>(_method: string, path: string, form: FormData): Promise<ApiResponse<T>> => {
+          multipart.push({ path, type: (form.get("avatar") as Blob | null)?.type });
+          return {
+            ok: true,
+            status: 200,
+            error: null,
+            data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", monochromeIconUrl: "/api/integration-logos/client-1/mono.webp" } as T,
+          };
+        },
+        request: async (_method: string, path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+          requests.push({ path, body });
+          return { ok: true, status: 200, error: null, data: { action: "clear_monochrome_icon", clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", monochromeIconUrl: null } };
+        },
+      }) as any,
+    });
+
+    await assert.rejects(
+      async () => integrationAppLogoCommand.handler(ctx, { client: "demo-app", file: jpegPath, monochrome: true }),
+      /Monochrome icon must be PNG, WebP, or SVG/,
+    );
+    await integrationAppLogoCommand.handler(ctx, { client: "demo-app", file: svgPath, monochrome: true });
+    await integrationAppClearLogoCommand.handler(ctx, { client: "demo-app", monochrome: true });
+
+    assert.deepEqual(multipart, [{ path: "/internal/agent-api/integrations/app/monochrome-icon", type: "image/svg+xml" }]);
+    assert.deepEqual(requests, [{ path: "/internal/agent-api/integrations/app/manage", body: { clientKey: "demo-app", action: "clear_monochrome_icon", expiresInDays: undefined } }]);
+    assert.match(stdout.join(""), /App monochrome icon updated for Demo App \(demo-app\): \/api\/integration-logos\/client-1\/mono\.webp/);
+    assert.match(stdout.join(""), /App monochrome icon removed for Demo App \(demo-app\)/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("integration app prepare recover-owner creates an admin-only recovery card", async () => {
   const { io, stdout } = memoryIo();
   const requests: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -1281,4 +1329,41 @@ test("integration app prepare recover-owner creates an admin-only recovery card"
     },
   });
   assert.match(stdout.join(""), /Admin recovery card prepared/);
+});
+
+test("integration app update --redirect-url: once changes the first URL, repeated (or with --replace-redirect-urls) sends the whole list", async () => {
+  const { io } = memoryIo();
+  const requests: Array<Record<string, unknown>> = [];
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (_method: string, _path: string, body?: unknown): Promise<ApiResponse<unknown>> => {
+        requests.push(body as Record<string, unknown>);
+        return { ok: true, status: 200, error: null, data: { clientId: "client-1", clientKey: "demo-app", clientName: "Demo App", updatedFields: ["returnUrls"] } };
+      },
+    }) as any,
+  });
+  const first = "https://demo.example/auth/raft/callback";
+  const second = "https://staging.demo.example/auth/raft/callback";
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: [first] });
+  assert.equal(requests[0]!.returnUrl, first);
+  assert.equal("returnUrls" in requests[0]!, false, "one URL keeps the App's other URLs");
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: [` ${first} `, second] });
+  assert.deepEqual(requests[1]!.returnUrls, [first, second]);
+  assert.equal(requests[1]!.returnUrl, undefined);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: [first], replaceRedirectUrls: true });
+  assert.deepEqual(requests[2]!.returnUrls, [first]);
+
+  await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", redirectUrl: [""], replaceRedirectUrls: true });
+  assert.deepEqual(requests[3]!.returnUrls, [], "an empty list clears them all");
+
+  await assert.rejects(
+    async () => { await integrationAppUpdateCommand.handler(ctx, { client: "demo-app", replaceRedirectUrls: true }); },
+    /--replace-redirect-urls needs the list/,
+  );
+  assert.equal(requests.length, 4);
 });

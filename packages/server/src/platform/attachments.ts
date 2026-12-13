@@ -62,15 +62,12 @@ export class AttachmentStorageUnavailableError extends Error {
 async function readableContext(viewer: ViewActor, attachmentId: string, window?: HistoryWindow): Promise<AttachmentAuthorityContext | null> {
   // attachments.id is a uuid: anything else names no attachment (and must not reach the query).
   if (!UUID_RE.test(attachmentId)) return null;
-  // An assistant acting for its owner (RFC 080 `delegated`) has no attachment principal of its own yet: it reads none.
   let principal: { type: "user" | "agent"; id: string };
   switch (viewer.type) {
     case "user":
     case "agent":
       principal = { type: viewer.type, id: viewer.id };
       break;
-    case "delegated":
-      return null;
     default:
       return assertNeverViewActor(viewer);
   }

@@ -3,16 +3,11 @@
 // cards and the per-server mute card.
 
 import { useEffect } from "react";
-import AssistantSettingChanges from "../AssistantSettingChanges";
-import type { AssistantChangedSetting } from "../AssistantSettingChanges";
 import { useNotificationSettingsStore } from "../../../store/notificationSettingsStore";
 import { ContentCard } from "./ContentCard";
 import { PauseAndScheduleCard } from "./PauseAndScheduleCard";
 import { ServersCard } from "./ServersCard";
 import { ThisDeviceCard } from "./ThisDeviceCard";
-
-/** What the owner's assistant did here as them (muted a conversation, set a level). */
-const NOTIFICATION_ASSISTANT_SETTINGS: readonly AssistantChangedSetting[] = ["conversationMute", "notificationLevel"];
 
 export function NotificationSettingsSection() {
   // Fresh account settings each time the page opens (another device may have changed them).
@@ -25,7 +20,6 @@ export function NotificationSettingsSection() {
       <PauseAndScheduleCard />
       <ContentCard />
       <ServersCard />
-      <AssistantSettingChanges settings={NOTIFICATION_ASSISTANT_SETTINGS} />
     </div>
   );
 }

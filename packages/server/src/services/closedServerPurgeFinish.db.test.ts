@@ -13,7 +13,7 @@ import { afterAll, beforeAll } from "vitest";
 import { and, eq, inArray, ne } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink, type ServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agentChannelReadCursors, agentMigrations, appOauthProfiles, channels, raftApps, externalAppCredentials, externalAppInstallServerGrants, externalAppInstalls, externalAppRegistrations, externalAppServerGrants, externalChannelBindings, integrationAuditEvents, managedMcpCredentials, managedMcpServers, oauthClientInstalls, oauthClients, oauthClientUninstalls, oauthGrants, agentOperatorEvents, agentRuntimeProvisions, agents, featureFlags, reminders, serverFileUploadUsageMonths, serverInvites, servers, wechatBridgeBindings, workflowInstances, workflowTemplates } from "../db/schema";
+import { agentChannelReadCursors, agentMigrations, appOauthProfiles, channels, raftApps, externalActorProjections, externalAddressabilityProjections, externalAppCredentials, externalAppIngressEndpoints, externalAppInstallServerGrants, externalAppInstalls, externalAppRegistrations, externalAppRegistrationSecrets, externalAppServerGrants, externalChannelBindings, feishuIngressDedupe, feishuIngressEvents, feishuIngressPartitions, integrationAuditEvents, managedMcpCredentials, managedMcpServers, oauthClientInstalls, oauthClients, oauthClientUninstalls, oauthGrants, agentOperatorEvents, agentRuntimeProvisions, agents, featureFlags, reminders, serverFileUploadUsageMonths, serverInvites, servers, wechatBridgeBindings, workflowInstances, workflowTemplates } from "../db/schema";
 import type { FirstPartyApp } from "../platform/apps";
 import { close, DAY_MS, daysAgo, deleteFor, NOW, run as fixtureRun, seedServer } from "../test/closedServerPurgeFixture";
 import { dbTest as test } from "../test/integration/dbTest";
@@ -26,6 +26,8 @@ import { encryptManagedMcpSecret } from "./managedMcpCredentialService";
 import { CLOSED_SERVER_PURGE_FINISH_STEPS, type ClosedServerPurgeFinishStep } from "./closedServerPurgeFinish";
 import { registerMachine } from "./machineService";
 import { createSlackBridgeProviderRuntime } from "./slackBridgeProviderRuntime";
+import { createFakeFeishuServer } from "./feishuBridgeFakeServer.testkit";
+import { createFeishuTestRuntime, fakeAppCredentials } from "../test/feishuBridgeFixture";
 
 type Seed = ReturnType<typeof createSeed>;
 
@@ -65,7 +67,7 @@ const noApp = { id: "fake-app", purgeServer: async () => { throw new Error("apps
  * operator event; and a file-upload quota month (billing, kept). `rowsDeleted`: left
  * in `rows_deleted` as an earlier version left it.
  */
-async function seedFinish(seed: Seed, options: { rowsDeleted?: boolean; migrating?: boolean } = {}) {
+async function seedFinish(seed: Seed, options: { rowsDeleted?: boolean; migrating?: boolean; beforeClose?: (base: Awaited<ReturnType<typeof seedServer>>) => Promise<void> } = {}) {
   const base = await seedServer(seed);
   const db = getDb();
   const { owner, server } = base;
@@ -149,6 +151,7 @@ async function seedFinish(seed: Seed, options: { rowsDeleted?: boolean; migratin
     { serverId: server.id, mcpServerId: mcp!.id, encryptedOAuth: encryptManagedMcpSecret(MCP_OAUTH) } as typeof managedMcpCredentials.$inferInsert,
     { serverId: server.id, mcpServerId: headerMcp!.id, encryptedHeaders: encryptManagedMcpSecret({ Authorization: "Bearer k" }) } as typeof managedMcpCredentials.$inferInsert,
   ]);
+  await options.beforeClose?.(base);
   await close(server.id, daysAgo(40));
   if (options.rowsDeleted) await db.update(servers).set({ purgeState: "rows_deleted" }).where(eq(servers.id, server.id));
   await deleteFor(server.id);
@@ -311,6 +314,94 @@ test("a Slack install another server also uses stays (with this server's grant i
   assert.equal(rows.slackBindings, 0);
   const otherGrants = await getDb().select().from(externalAppInstallServerGrants).where(eq(externalAppInstallServerGrants.serverId, other.id));
   assert.equal(otherGrants.length, 1, "the other server keeps its grant");
+});
+
+test("Feishu (design 1.4): the server's own Feishu registration goes with its secrets, endpoint, grants, install and OAuth client; the Slack revoker never sees a Feishu install; another server's shared Slack install stays usable", async ({ seed }) => {
+  const fake = await createFakeFeishuServer();
+  fake.addChat({ chatId: "oc_purge01", name: "Purge", external: false, chatType: "public", chatMode: "group", members: [] });
+  try {
+    let feishu: { registrationId: string; oauthClientId: string; installId: string } | null = null;
+    const s = await seedFinish(seed, {
+      rowsDeleted: true,
+      beforeClose: async (base) => {
+        const runtime = createFeishuTestRuntime(getDb(), fake);
+        const as = { serverId: base.server.id, requestingUserId: base.owner.id };
+        const { response } = await runtime.controlPlane.connect({ ...as, request: { ...fakeAppCredentials(fake) } });
+        const channel = await seed.channel({ server: base.server, members: [base.owner] });
+        await runtime.controlPlane.pair({ ...as, raftChannelId: channel.id, feishuChatId: "oc_purge01" });
+        const registrationId = response.connection!.registrationId;
+        const [registration] = await getDb().select().from(externalAppRegistrations).where(eq(externalAppRegistrations.id, registrationId));
+        const [install] = await getDb().select().from(externalAppInstalls).where(eq(externalAppInstalls.registrationId, registrationId));
+        feishu = { registrationId, oauthClientId: registration!.oauthClientId, installId: install!.id };
+        // The callback inbox (F3): a queued row with its partition, and duplicate evidence.
+        const [partition] = await getDb().insert(feishuIngressPartitions).values({ registrationId, chatId: "oc_purge01", lastPosition: 1 }).returning();
+        const sealed = runtime.cipher.sealIngressPayload({ registrationId, eventId: "ev_purge01" }, "{\"schema\":\"2.0\"}");
+        await getDb().insert(feishuIngressEvents).values({
+          registrationId, eventId: "ev_purge01", eventType: "im.message.receive_v1", providerMessageId: "om_purge01", chatId: "oc_purge01",
+          partitionId: partition!.id, position: 1, bindingId: randomUUID(), raftChannelId: channel.id, connectionEpoch: 1, bindingEpoch: 1,
+          rawDigest: "0".repeat(64), encryptedPayload: sealed.encryptedPayload, envelopeKeyId: sealed.envelopeKeyId,
+        });
+        await getDb().insert(feishuIngressDedupe).values({ registrationId, eventId: "ev_purge00", receivedAt: new Date() });
+        // F4: an external member (open_id, name, tenant) the inbound worker wrote, and this pair's observation of them.
+        const at = new Date();
+        const [member] = await getDb().insert(externalActorProjections).values({
+          provider: "feishu", appRegistrationId: registrationId, installId: install!.id, workspaceId: install!.providerAuthorityId,
+          externalActorId: "ou_purge01", displayName: "Purged Member", actorKind: "human", projectionRevision: 1, observedAt: at,
+        }).returning();
+        await getDb().insert(externalAddressabilityProjections).values({
+          projectionId: member!.id, provider: "feishu", appRegistrationId: registrationId, installId: install!.id,
+          workspaceId: install!.providerAuthorityId, connectionEpoch: 1, bindingId: randomUUID(), bindingEpoch: 1, conversationId: "oc_purge01",
+          memberRevision: 1, contextRevision: 1, state: "active", observedAt: at, expiresAt: new Date(at.getTime() + 60_000),
+        });
+      },
+    });
+    const { registrationId, oauthClientId, installId } = feishu!;
+    // Another server shares this server's Slack install (as in the test above).
+    const other = await seed.server({ owner: s.owner });
+    const [otherGrant] = await getDb().insert(externalAppServerGrants).values({
+      serverId: other.id, registrationId: s.slack.registration.id, state: "active", grantEpoch: 1, grantedManifestVersion: 1,
+      grantedManifestHash: "manifest", grantedCapabilities: [], grantedByType: "human", grantedById: s.owner.id,
+    }).returning();
+    await getDb().insert(externalAppInstallServerGrants).values({
+      installId: s.slack.install.id, serverId: other.id, registrationId: s.slack.registration.id, serverGrantId: otherGrant!.id, grantEpoch: 1,
+      state: "active", authorizedByType: "human", authorizedById: s.owner.id,
+    });
+
+    const calls: string[] = [];
+    const entry = (await run({ revokers: okRevokers(calls) })).purged.find((purged) => purged.serverId === s.serverId)!;
+    assert.equal(entry.outcome, "done");
+    assert.ok(!calls.includes(`slack:${installId}`), "a Feishu install never reaches the Slack revoker");
+    assert.ok(!calls.some((call) => call.startsWith("slack:")), "the shared Slack install is not revoked either");
+    assert.equal(entry.counts.feishu_installs_deleted, 1);
+    assert.equal(entry.counts.feishu_registrations_deleted, 1);
+    const db = getDb();
+    assert.deepEqual(await db.select().from(externalAppRegistrations).where(eq(externalAppRegistrations.id, registrationId)), []);
+    assert.deepEqual(await db.select().from(externalAppRegistrationSecrets).where(eq(externalAppRegistrationSecrets.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(externalAppIngressEndpoints).where(eq(externalAppIngressEndpoints.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(feishuIngressEvents).where(eq(feishuIngressEvents.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(feishuIngressPartitions).where(eq(feishuIngressPartitions.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(feishuIngressDedupe).where(eq(feishuIngressDedupe.registrationId, registrationId)), []);
+    // Design 6.4: the registration's external members and what its pairs observed of them are deleted.
+    assert.deepEqual(await db.select().from(externalAddressabilityProjections).where(eq(externalAddressabilityProjections.appRegistrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(externalActorProjections).where(eq(externalActorProjections.appRegistrationId, registrationId)), []);
+    assert.equal(entry.counts.feishu_members_deleted, 1);
+    assert.deepEqual(await db.select().from(externalAppInstalls).where(eq(externalAppInstalls.id, installId)), []);
+    assert.deepEqual(await db.select().from(externalAppServerGrants).where(eq(externalAppServerGrants.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(externalChannelBindings).where(eq(externalChannelBindings.registrationId, registrationId)), []);
+    assert.deepEqual(await db.select().from(oauthClients).where(eq(oauthClients.id, oauthClientId)), []);
+    const [purged] = await db.select().from(integrationAuditEvents).where(and(eq(integrationAuditEvents.serverId, s.server.id), eq(integrationAuditEvents.eventType, "im_bridge.feishu_registration_purged")));
+    assert.equal(purged?.actorType, "system");
+    assert.equal((purged?.metadata as { registrationId: string }).registrationId, registrationId);
+    // The other server's Slack install and its grant are still there and active.
+    const [shared] = await db.select().from(externalAppInstalls).where(eq(externalAppInstalls.id, s.slack.install.id));
+    assert.equal(shared?.state, "active");
+    const otherGrants = await db.select().from(externalAppInstallServerGrants).where(eq(externalAppInstallServerGrants.serverId, other.id));
+    assert.deepEqual(otherGrants.map((grant) => grant.state), ["active"]);
+    // Run again: nothing left to do, nothing fails.
+    assert.ok(!(await run({ revokers: okRevokers() }, NEXT_DAY)).purged.some((again) => again.serverId === s.serverId));
+  } finally {
+    await fake.close();
+  }
 });
 
 test("RFC 7009: the refresh token, then the access token, at the published revocation endpoint, as the Connection's client; no endpoint: nothing to call", async () => {
@@ -539,4 +630,28 @@ test("apps the closed server owns: one never shared (server_local, private, inst
   assert.deepEqual(left, [installedElsewhere.id, published.id].sort());
   assert.equal((await db.select().from(raftApps).where(eq(raftApps.id, root!.id))).length, 0);
   assert.equal((await db.select().from(oauthClientInstalls).where(eq(oauthClientInstalls.clientId, installedElsewhere.id))).length, 1, "the other server's install is untouched");
+});
+
+test("a failure in the finish names its step on the delete event; one after the steps (the done batch) names rows_deleted, not the last step", async ({ seed }) => {
+  const failingStep = await seedFinish(seed);
+  const boom: ClosedServerPurgeFinishStep = { name: "boom", run: async () => { throw Object.assign(new Error("boom failed"), { code: "XX000" }); } };
+  const first = await withTracer(async (sink) => ({ result: await run({ finishSteps: [boom] }), sink }));
+  const [stepEvent] = eventsNamed(first.sink, CLOSED_SERVER_PURGE_DELETE_SERVER_EVENT).filter((event) => event.attrs?.server_id === failingStep.serverId);
+  assert.equal(stepEvent!.attrs?.outcome, "failed");
+  assert.equal(stepEvent!.attrs?.error_step, "rows_deleted.boom");
+  assert.equal(stepEvent!.attrs?.error_message, "boom failed");
+
+  const failingDone = await seedFinish(seed);
+  const ok: ClosedServerPurgeFinishStep = { name: "ok", run: async () => "done" };
+  let rowsDeletedBatches = 0;
+  const hooks = {
+    // After the finish's one step (which runs no batch), the next rows_deleted batch is the done batch.
+    inBatch: async (serverId: ServerId, state: string) => {
+      if (serverId === failingDone.serverId && state === "rows_deleted" && ++rowsDeletedBatches === 1) throw new Error("done batch failed");
+    },
+  };
+  const second = await withTracer(async (sink) => ({ result: await run({ finishSteps: [ok], hooks }), sink }));
+  const [doneEvent] = eventsNamed(second.sink, CLOSED_SERVER_PURGE_DELETE_SERVER_EVENT).filter((event) => event.attrs?.server_id === failingDone.serverId);
+  assert.equal(doneEvent!.attrs?.outcome, "failed");
+  assert.equal(doneEvent!.attrs?.error_step, "rows_deleted");
 });

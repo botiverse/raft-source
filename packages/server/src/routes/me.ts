@@ -1,8 +1,9 @@
-import { Router, type Router as RouterType } from "express";
+import { Router, type Request, type Router as RouterType } from "express";
 import type { Server as SocketServer } from "socket.io";
 import { currentDate } from "@botiverse/raft-shared";
 import { accountSettingChanges } from "../services/notifications/accountSettingsEvents";
 import { accountSettingsForClient, isFollowedThreadRepliesSwitchOn } from "../services/notifications/followedThreadRepliesSwitch";
+import { badgeSnapshotBody, loadNotificationBadges } from "../services/notifications/badge";
 import * as notificationSettings from "../services/notifications/settings";
 import { listAccountAppLogins, revokeAccountAppLogin } from "../services/oauthAccountLogin";
 import { getProductEventSink } from "../services/productEventIngest";
@@ -13,6 +14,42 @@ import { refuse } from "../lib/refusal";
 // The signed-in user's own account-level state. Mounted under /api/me with
 // requireAuth + requireVerified (no server context).
 export const meRouter: RouterType = Router();
+
+/**
+ * The person's own badge snapshot (badge single source of truth contract §6,
+ * §7): `{ computedAt, total, byServer: [{ serverId, count, readSeq }] }`, the
+ * same body as realtime `notification:badge`. No X-Server-Id and no serverId
+ * parameter: every server the person currently belongs to with push mode not
+ * `none` (loadNotificationBadges), counts only. Only the person's own session
+ * may read it: agents have no badge, and an assistant acting as its owner, a
+ * machine or an agent credential is refused.
+ */
+meRouter.get("/badge", async (req, res) => {
+  if (!isPersonSession(req)) {
+    refuse(res, 403, { code: "person_session_required", error: "Only the person's own session can read their badge." });
+    return;
+  }
+  try {
+    const userId = req.userId!;
+    const badge = (await loadNotificationBadges([userId])).get(userId);
+    if (badge === undefined) {
+      // RisingWave unreadable: no number rather than a wrong one; the client keeps its own.
+      res.status(503).json({ code: "badge_unavailable", error: "The badge cannot be read right now." });
+      return;
+    }
+    res.set("Cache-Control", "no-store");
+    res.json(badgeSnapshotBody(badge));
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to get badge", logPrefix: "[Notifications] Failed to get badge:", err });
+  }
+});
+
+/** A person's own session: not an agent credential, a machine or a Computer. */
+function isPersonSession(req: Request): boolean {
+  if (!req.userId) return false;
+  if (req.machineId || req.actingAgentId || req.agentCredentialId) return false;
+  return req.principalKind === undefined || req.principalKind === "user";
+}
 
 // Account notification settings plus every server's level
 // (docs/contracts/notifications.md §2.1). While the followed-thread switch's

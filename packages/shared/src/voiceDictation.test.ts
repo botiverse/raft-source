@@ -6,7 +6,9 @@ import {
   normalizeVoiceDictationContactHints,
   normalizeVoiceDictationDraftAfter,
   normalizeVoiceDictationDraftBefore,
+  normalizeVoiceDictationLanguage,
   VOICE_DICTATION_CALLER_CONTEXT_LIMITS,
+  VOICE_DICTATION_LANGUAGE_MAX_WIRE_CHARS,
   voiceDictationPermitRequestSchema,
 } from "./voiceDictation";
 
@@ -178,5 +180,82 @@ describe("voice dictation caller context contract & normalization (#wg-call:#9, 
     assert.equal(capped.length, VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxContactHints);
     assert.equal(capped[0], "First");
     assert.equal(capped[19], "Member 20");
+  });
+
+  test("normalizeVoiceDictationLanguage and permit schema tolerate unsupported BCP-47 tags while redacting non-BCP-47/PII strings to 'invalid' (#raft-feature-flag:#35)", () => {
+    assert.deepEqual(normalizeVoiceDictationLanguage(undefined), {});
+    assert.deepEqual(normalizeVoiceDictationLanguage(""), {});
+    assert.deepEqual(normalizeVoiceDictationLanguage("   "), {});
+    assert.deepEqual(normalizeVoiceDictationLanguage("zh"), { language: "zh" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("ZH-CN"), { language: "zh" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("zh-Hans-CN"), { language: "zh" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("en_US"), { language: "en" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("pt-BR"), { language: "pt" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("vi"), { ignoredLanguage: "vi" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("fil"), { ignoredLanguage: "fil" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("ar-001"), { ignoredLanguage: "ar-001" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("id-ID"), { ignoredLanguage: "id-id" });
+    assert.deepEqual(normalizeVoiceDictationLanguage("sr-Cyrl-RS"), { ignoredLanguage: "sr-cyrl-rs" });
+
+    // Non-BCP-47 inputs (PII, phone, SSN, secrets, malformed suffix after supported prefix) must NEVER
+    // be accepted as a language or echoed verbatim into traces.
+    for (const unsafe of [
+      "13800138000",
+      "123-45-6789",
+      "john_smith_1990",
+      "sk_live_0123456789abcdef",
+      "en-foo\nbar",
+      "zh_secret password!",
+      "en-",
+      "foo\nbar",
+      "a b",
+    ]) {
+      assert.deepEqual(
+        normalizeVoiceDictationLanguage(unsafe),
+        { ignoredLanguage: "invalid" },
+        `expected unsafe language ${JSON.stringify(unsafe)} to redact to 'invalid'`,
+      );
+    }
+
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ language: "vi" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ language: "zh-CN" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ language: 123 }).success, false);
+    assert.equal(
+      voiceDictationPermitRequestSchema.safeParse({
+        language: "a".repeat(VOICE_DICTATION_LANGUAGE_MAX_WIRE_CHARS + 1),
+      }).success,
+      false,
+    );
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 1 }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2 }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 0 }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 3 }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 1.5 }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: "2" }).success, false);
+
+    // Permit mode (#wg-live:#42): "ws" allowed on v1/v2/omitted; "http" allowed ONLY on v: 2.
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ mode: "ws" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 1, mode: "ws" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "ws" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "http" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ mode: "http" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 1, mode: "http" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "grpc" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "HTTP" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: 1 }).success, false);
+
+    // Reusable 1-hour WS token (#wg-live:#62): ONLY valid with v: 2, WS mode (not http), and no per-utterance context.
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true, language: "zh" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "ws", reusable: true }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: false, channelId: "11111111-1111-4111-8111-111111111111" }).success, true);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ reusable: true }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 1, reusable: true }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, mode: "http", reusable: true }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: "true" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true, channelId: "11111111-1111-4111-8111-111111111111" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true, draftBefore: "hello" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true, draftAfter: "world" }).success, false);
+    assert.equal(voiceDictationPermitRequestSchema.safeParse({ v: 2, reusable: true, contactHints: ["Alice"] }).success, false);
   });
 });

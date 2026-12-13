@@ -50,6 +50,7 @@ import { writeText } from "../../core/renderer";
 import { formatArtifactReviewed } from "./_format";
 import { commentImageUploader, IMAGES_LEFT_BEHIND, imageUploadCliError, readImageFile, saying, type ImageFileRefusal } from "./_images";
 import { artifactArgument, artifactCliError, parseVersion, refuseExtraArguments, splitArgs } from "./_shared";
+import { oneLineValue, outside, outsideOneLine } from "../../core/outsideText";
 
 interface ReviewOpts {
   artifact?: string;
@@ -96,7 +97,8 @@ function example(command: string): string {
 function badReview(message: string, artifact: string, opts: ReviewOpts): CliError {
   return new CliError({
     code: "INVALID_ARG",
-    message: `${message} Nothing was posted.`,
+    // The sentence may quote a key or a character of the JSON given on stdin: it is one line, shown as one.
+    message: outside`${outsideOneLine(`${message} Nothing was posted.`)}`,
     suggestedNextAction: `Send it as JSON on stdin, then run the command again:\n${example(sameCommand(artifact, opts))}`,
   });
 }
@@ -257,7 +259,7 @@ function stillUnknown(error: RaftOpError, idempotencyKey: string, command: strin
   return new CliError({
     code: (error.status ?? 0) >= 500 ? "SERVER_5XX" : "ARTIFACT_FAILED",
     message: `No answer to the review, sent twice under one key (the last try: ${lastTry(error)}), so it may or may not have been posted.`,
-    suggestedNextAction: `${wait || "Run"} the same command with your same JSON, unchanged but for this line added, which posts the review only if it wasn't: "idempotencyKey": "${idempotencyKey}"\n  ${command} <<'${HEREDOC}'\n  { "idempotencyKey": "${idempotencyKey}", <the rest of your JSON, unchanged> }\n  ${HEREDOC}`,
+    suggestedNextAction: `${wait || "Run"} the same command with your same JSON, unchanged but for this line added, which posts the review only if it wasn't: "idempotencyKey": "${oneLineValue(idempotencyKey)}"\n  ${command} <<'${HEREDOC}'\n  { "idempotencyKey": "${oneLineValue(idempotencyKey)}", <the rest of your JSON, unchanged> }\n  ${HEREDOC}`,
     retryable: true,
   });
 }

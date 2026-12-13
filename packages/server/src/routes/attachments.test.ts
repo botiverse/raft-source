@@ -12,7 +12,6 @@ import {
   buildHtmlPreviewContentSecurityPolicy,
   buildSvgRasterPreviewKey,
   canGenerateImagePreview,
-  generateDirectUploadThumbnail,
   generateSvgRasterPreview,
   generateThumbnail,
   getAttachmentFileSizeLimitBytes,
@@ -28,6 +27,9 @@ import {
   resolveAttachmentMimeType,
 } from "./attachments";
 import { getAttachmentDirectUploadThresholdBytes } from "../services/attachmentUploadPolicy";
+import { AttachmentImageDecodeFailed } from "../services/attachmentImageDecode/nativeThumbnail";
+import { webpChunkIds } from "../services/attachmentImageDecode/webpContainer";
+import { useHostSafeHeicMemoryLimit } from "../test/nativeImageDecodeFixture";
 
 test("thumbnail URLs preserve the public CDN base while absent previews emit no CDN URL", () => {
   const previous = process.env.CDN_BASE_URL;
@@ -411,15 +413,18 @@ async function animatedGif(width: number, height: number, frames: number, noise 
     .toBuffer();
 }
 
-test("GIF thumbnails animate (#triage:#139), both thumbnail paths", async () => {
+test("GIF thumbnails animate (#triage:#139), made by the native decoder", async () => {
   const gif = await animatedGif(640, 200, 3);
-  for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
-    const metadata = await sharp(thumbnail).metadata();
-    assert.equal(metadata.format, "webp");
-    assert.equal(metadata.pages, 3);
-    assert.equal(metadata.width, 320);
-    assert.equal(metadata.height, 100);
-  }
+  const thumbnail = await generateThumbnail(gif, "image/gif");
+  const metadata = await sharp(thumbnail).metadata();
+  assert.equal(metadata.format, "webp");
+  assert.equal(metadata.pages, 3);
+  assert.equal(metadata.width, 320);
+  assert.equal(metadata.height, 100);
+  // libvips 8.14 writes its own EXIF chunk even with strip; it is dropped.
+  const chunks = webpChunkIds(thumbnail) ?? [];
+  assert.ok(chunks.includes("ANIM"));
+  assert.deepEqual(chunks.filter((id) => id === "EXIF" || id === "XMP " || id === "ICCP"), []);
 });
 
 test("GIF thumbnails keep the frame delays and loop (#triage:#139)", async () => {
@@ -429,16 +434,14 @@ test("GIF thumbnails keep the frame delays and loop (#triage:#139)", async () =>
   assert.equal(metadata.loop, 0);
 });
 
-test("a GIF over a budget keeps a still thumbnail, both thumbnail paths (#triage:#139)", async () => {
+test("a GIF over a budget keeps a still thumbnail (#triage:#139)", async () => {
   const tooManyFrames = await animatedGif(8, 8, 121);
   // 320 x 320 x 41 frames is just over the 4M output-pixel budget.
   const tooMuchOutput = await animatedGif(320, 320, 41);
   for (const gif of [tooManyFrames, tooMuchOutput]) {
-    for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
-      const metadata = await sharp(thumbnail).metadata();
-      assert.equal(metadata.format, "webp");
-      assert.equal(metadata.pages ?? 1, 1);
-    }
+    const metadata = await sharp(await generateThumbnail(gif, "image/gif")).metadata();
+    assert.equal(metadata.format, "webp");
+    assert.equal(metadata.pages ?? 1, 1);
   }
 });
 
@@ -446,26 +449,43 @@ test("a GIF with a frame that fails to decode keeps a still thumbnail (#triage:#
   // Noise frames: a later frame is long enough to break while the first still decodes.
   const gif = Buffer.from(await animatedGif(64, 32, 6, true));
   for (const at of [0.6, 0.8, 0.9]) gif.fill(0xff, Math.floor(gif.length * at), Math.floor(gif.length * at) + 64);
-  for (const thumbnail of [await generateThumbnail(gif, "image/gif"), await generateDirectUploadThumbnail(gif, "image/gif")]) {
+  const metadata = await sharp(await generateThumbnail(gif, "image/gif")).metadata();
+  assert.equal(metadata.format, "webp");
+  assert.equal(metadata.pages ?? 1, 1);
+});
+
+test("HEIC attachments get a browser-compatible WebP thumbnail from the native decoder (#raft-architecture:#72)", async () => {
+  const heic = readFileSync(new URL("./fixtures/preview-sample.heic", import.meta.url));
+  assert.equal(canGenerateImagePreview("image/heic"), true);
+  assert.equal(canGenerateImagePreview("image/heif"), true);
+  assert.match(buildAttachmentContentDisposition("photo.heic", "image/heic"), /^attachment; filename="/);
+
+  const restore = useHostSafeHeicMemoryLimit();
+  try {
+    const thumbnail = await generateThumbnail(heic, "image/heic");
     const metadata = await sharp(thumbnail).metadata();
-    assert.equal(metadata.format, "webp");
-    assert.equal(metadata.pages ?? 1, 1);
+    assert.equal(thumbnail.subarray(0, 4).toString("ascii"), "RIFF");
+    assert.equal(thumbnail.subarray(8, 12).toString("ascii"), "WEBP");
+    assert.equal(metadata.width, 32);
+    assert.equal(metadata.height, 32);
+  } finally {
+    restore();
   }
 });
 
-test("HEIC attachments generate browser-compatible WebP thumbnails", async () => {
+test("a truncated HEIC fails for good in its decoder process, and the next one still decodes", async () => {
   const heic = readFileSync(new URL("./fixtures/preview-sample.heic", import.meta.url));
-
-  assert.equal(canGenerateImagePreview("image/heic"), true);
-  assert.match(buildAttachmentContentDisposition("photo.heic", "image/heic"), /^attachment; filename="/);
-
-  const thumbnail = await generateThumbnail(heic, "image/heic");
-  const metadata = await sharp(thumbnail).metadata();
-
-  assert.equal(thumbnail.subarray(0, 4).toString("ascii"), "RIFF");
-  assert.equal(thumbnail.subarray(8, 12).toString("ascii"), "WEBP");
-  assert.equal(metadata.width, 32);
-  assert.equal(metadata.height, 32);
+  const restore = useHostSafeHeicMemoryLimit();
+  try {
+    await assert.rejects(
+      () => generateThumbnail(heic.subarray(0, Math.floor(heic.length / 2)), "image/heic"),
+      (err: unknown) => err instanceof AttachmentImageDecodeFailed && err.reason !== "over_limit" && err.reason !== "unsupported",
+    );
+    const thumbnail = await generateThumbnail(heic, "image/heic");
+    assert.equal(thumbnail.subarray(8, 12).toString("ascii"), "WEBP");
+  } finally {
+    restore();
+  }
 });
 
 test("buildAttachmentContentDisposition keeps raw SVG download-only", () => {

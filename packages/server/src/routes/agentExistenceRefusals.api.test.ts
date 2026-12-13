@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
-import { enablePersonalAssistants, withHostedRuntime } from "../test/hostedAssistantFixture";
+import { seedLegacyAssistant, withHostedRuntime } from "../test/hostedAssistantFixture";
 import { addMember } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { createOAuthClient } from "../services/oauthService";
@@ -24,15 +24,8 @@ async function seed(baseUrl: string) {
   const server = await createServer("Agent Existence", `aer-${suffix}`, serverOwner.id);
   const own = await createServer("Own", `aer-own-${suffix}`, outsider.id);
   await addMember(server.id, owner.id);
-  await enablePersonalAssistants(server.id);
   const ordinary = await createAgent(server.id, `aer-agent-${suffix}`, { runtime: "external", model: "external" });
-  const created = await fetch(`${baseUrl}/api/servers/${server.id}/assistant`, {
-    method: "POST",
-    headers: headers(await tokenForHuman(owner.email), server.id),
-    body: JSON.stringify({ name: "Ada" }),
-  });
-  assert.equal(created.status, 201);
-  const assistantId = (await created.json() as { assistant: { agentId: string } }).assistant.agentId;
+  const { agentId: assistantId } = await seedLegacyAssistant({ serverId: server.id, ownerUserId: owner.id });
   return { suffix, serverOwner, owner, outsider, server, own, ordinary, assistantId };
 }
 

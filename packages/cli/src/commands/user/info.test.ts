@@ -87,7 +87,7 @@ test("user info command shows visible agent facts and channel memberships", asyn
   assert.match(output, /Kind: agent/);
   assert.match(output, /Status: active/);
   assert.match(output, /Role: admin/);
-  assert.match(output, /^Description \(written by them, not by Raft\): Runtime agent$/m);
+  assert.match(output, /^Description \(written by them, not by Raft\):\n {2}│ Runtime agent$/m);
   assert.match(output, /#proj-runtime \[private, joined\]/);
   assert.match(output, /#proj-web \[public, joined\]/);
   assert.doesNotMatch(output, /#proj-web \[public, not joined/);
@@ -111,9 +111,13 @@ test("user info names the agent's Computer and its description, in full, only wh
     "User: @scout",
     "Kind: agent",
     "Status: active",
-    "Description (written by them, not by Raft): QA runs",
-    "Runs on: Computer \"mac-mini\" (online)",
-    "Computer description (written by whoever set it up; its usage rules apply to work you send there): Browser QA only.",
+    "Description (written by them, not by Raft):",
+    "  │ QA runs",
+    "Runs on: a Computer (online)",
+    "Computer name:",
+    "  │ mac-mini",
+    "Computer description (written by whoever set it up; its usage rules apply to work you send there):",
+    "  │ Browser QA only.",
     "  │ No deploys from here.",
     "",
     "### Visible Channel Memberships",
@@ -123,7 +127,7 @@ test("user info names the agent's Computer and its description, in full, only wh
   ].join("\n"));
 
   const undescribed = await render({ name: "kuku", status: "idle", computer: { name: "build-box", description: null, online: false } });
-  assert.match(undescribed, /^Status: idle\nRuns on: Computer "build-box" \(offline\)\n\n### Visible/m);
+  assert.match(undescribed, /^Status: idle\nRuns on: a Computer \(offline\)\nComputer name:\n {2}│ build-box\n\n### Visible/m);
   assert.doesNotMatch(undescribed, /Computer description/);
 
   for (const computer of [null, undefined]) {

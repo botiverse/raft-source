@@ -1,6 +1,7 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import {
   AGENT_MIGRATION_MAX_ARCHIVE_ENTRIES,
+  agentMigrationMovedTotals,
   agentMigrationWorkspaceSizeErrorCode,
   MAX_AGENT_MIGRATION_TRANSPORT_BYTES,
   type AgentMigrationReadiness,
@@ -67,9 +68,9 @@ export function buildAgentMigrationReadiness(rowsNewestFirst: readonly AgentMigr
     if (code) sizeFailure = { row, code };
   }
 
-  const packedMeasure = packed?.transferSummary
-    ? { files: packed.transferSummary.includedFileCount, bytes: packed.transferSummary.includedBytes }
-    : null;
+  // A two-pass move's bundle is only pass 2: the whole workspace is what was measured.
+  const packedTotals = packed?.transferSummary ? agentMigrationMovedTotals(packed.transferSummary) : null;
+  const packedMeasure = packedTotals ? { files: packedTotals.fileCount, bytes: packedTotals.bytes } : null;
   if (packed && packedMeasure) {
     readiness.lastMeasured = {
       ...packedMeasure,

@@ -1,7 +1,7 @@
 import { Badge, Banner, BannerAction, BannerDescription, Status, Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, IconTile, ListRow, ListRowBody, ListRowBottom, ListRowDescription, ListRowGroup, ListRowTitle, ListRowTop, Separator, TextLink, helperText } from "@botiverse/raft-ui";
 import { Meter, MeterHeader, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from "@botiverse/raft-ui/wip";
 import CloseButton from "../ui/CloseButton";
-import { allModelsUsageAccount, currentTimeMs, isPlausibleUsageResetAt, setClockTimeout, getRuntimeDisplayName, isClaudeOAuthAppsWindow, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly } from "@botiverse/raft-shared";
+import { allModelsUsageAccount, currentTimeMs, isPlausibleUsageResetAt, setClockTimeout, getRuntimeDisplayName, isClaudeOAuthAppsWindow, RUNTIME_ACCOUNT_USAGE_TEMPORARILY_UNAVAILABLE_CODE, runtimeAuthSignsInPerProvider, runtimeAuthStatusOnly, RUNTIME_INSTALL_COMMANDS } from "@botiverse/raft-shared";
 import type { Readiness, RuntimeAccountUsageProvider, RuntimeAccountUsageWindow, RuntimeAuthRuntime, RuntimeAuthSignedInProvider, RuntimeAuthStatus, RuntimeUpdateCheck } from "@botiverse/raft-shared";
 import { unsupportedReasonBadgeId, unsupportedReasonTextId } from "./runtimeUsageUnsupportedReason";
 import { formatReadiness, readinessBody, readinessHeading, readinessHolds } from "../../utils/readinessCopy";
@@ -15,8 +15,8 @@ import { usageResetText } from "./rack/rackResetText";
 import { modelLimitChip, usageCreditsText, usageOnCredits } from "./runtimeUsageCredits";
 import { formatRelativeTime } from "../../utils/relativeTime";
 import { hasProviderKey } from "./runtimeProviderKey";
-import { RUNTIME_INSTALL_COMMANDS } from "./runtimeInstallCommands";
 import { RuntimeCredentialsNote } from "./RuntimeCredentialsNote";
+import { MuseTrainingNotice } from "./MuseTrainingNotice";
 import { RackCommand } from "../../features/computer/RackCommand";
 import type { RuntimeAccountUsageReadResult } from "../../utils/runtimeAccountUsageClient";
 import { runtimeAuthComputerSignsOut, runtimeAuthComputerSupports } from "../../utils/runtimeAuthClient";
@@ -25,6 +25,7 @@ import { formatRuntimePlanHeading } from "../../features/computer/accountText";
 import { ICON_BAR_END_PULL } from "../ui/headEdges";
 import { RuntimeAuthHeaderBadge, RuntimeAuthHeaderLine } from "./RuntimeAuthHeader";
 import { RuntimeVersionLine } from "./RuntimeVersionLine";
+import { RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
 import { runtimeUsageWindowLabel } from "./runtimeUsageText";
 import type { RuntimeUpgradeState } from "../../features/computer/runtimeUpgradeOutcomeCopy";
 
@@ -348,7 +349,7 @@ export interface SurfaceAuth {
    * viewer for this runtime (the Computer reports it can upgrade it): what
    * the last press learned, and the press. Absent: no Upgrade on the card.
    */
-  upgrade?: { state: RuntimeUpgradeState; onUpgrade: () => void } | null;
+  upgrade?: { state: RuntimeUpgradeState; onUpgrade: () => void; offered?: boolean } | null;
   /**
    * With `upgrade`: the Computer's update check for this runtime
    * (`runtimeUpdateOf`). Upgrade shows only where it found a newer version;
@@ -413,7 +414,7 @@ function canSignInHere(auth: SurfaceAuth): boolean {
 
 function runtimeAuthAction(auth: SurfaceAuth, runtimeId: string, formatMessage: IntlShape["formatMessage"]): ReactNode {
   const { runtime, status, view } = auth;
-  // Nothing to sign in from here (DeepSeek Harness): a missing or too-old CLI as for any runtime, else how its key is set (every viewer).
+  // Nothing to sign in from here (DeepSeek Harness, Bottega): a missing or too-old CLI as for any runtime, else how its key is set (every viewer).
   if (runtimeAuthStatusOnly(runtime)) return status?.kind === "unavailable" && view.availability === "ok"
     ? <RuntimeAuthUnavailable runtimeId={runtimeId} reason={status.reason} upgrade={auth.upgrade} />
     : <RuntimeCredentialsNote runtime={runtime} />;
@@ -725,8 +726,11 @@ export function RuntimeUsageSurface({
       <div className="flex items-center justify-between gap-3 border-b border-line-hairline px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0 text-headline text-foreground" data-testid="runtime-usage-title">
-              {showsUsage ? formatMessage({ id: "machine.runtimeUsage.title" }, { runtime: runtimeName }) : runtimeName}
+            <div className="flex min-w-0 items-center gap-1.5 text-headline text-foreground" data-testid="runtime-usage-title">
+              <RuntimeBrandIcon runtimeId={runtimeId} className="size-4 text-foreground-muted" />
+              <span className="truncate">
+                {showsUsage ? formatMessage({ id: "machine.runtimeUsage.title" }, { runtime: runtimeName }) : runtimeName}
+              </span>
             </div>
             {auth ? <RuntimeAuthHeaderBadge runtime={auth.runtime} status={auth.status} usageShowsAccount={usageShowsAccount} authOnly={provider === null || result?.state === "unsupported"} /> : null}
           </div>
@@ -768,15 +772,17 @@ export function RuntimeUsageSurface({
         </>
       ) : (
         <>
-          {provider === "antigravity" && !signedOut && result?.state === "unsupported" ? (
-            <p className="px-4 py-3 text-footnote text-foreground" data-testid="runtime-usage-unavailable-terms">
-              {formatMessage({ id: "machine.runtimeUsage.antigravityUnavailableByTerms" })}
-            </p>
-          ) : null}
           {auth ? <PerProviderRows auth={auth} /> : null}
           {authAction ? (
             <div className="flex flex-col items-stretch gap-1.5 px-4 py-2.5">
               {authAction}
+            </div>
+          ) : null}
+          {runtimeId === "muse" ? (
+            <div className="px-4 pb-2">
+              <MuseTrainingNotice
+                trainingOptIn={auth?.status?.kind === "logged_in" ? auth.status.account?.trainingOptIn : undefined}
+              />
             </div>
           ) : null}
           {privateLine}

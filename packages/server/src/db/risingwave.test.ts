@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { vi } from "vitest";
 import type pg from "pg";
 import {
   asRisingWaveOverload,
@@ -6,6 +7,7 @@ import {
   getRisingWaveConnectionTimeoutMillis,
   getRisingWaveInboxRfc056ServingMode,
   queryRisingWave,
+  withUnreachableProbe,
   RisingWaveNotConfiguredError,
   RisingWaveOverloadedError,
   RisingWaveReadError,
@@ -350,5 +352,65 @@ test("RisingWave briefly unreachable (restart) is an overload, so a recent stale
     Object.assign(new Error("permission denied for connection to instance"), { code: "42501" }),
   ]) {
     assert.equal(asRisingWaveOverload(notUnreachable), notUnreachable, notUnreachable.message);
+  }
+});
+
+test("only endpoint refusal during acquisition opens the per-pool recovery circuit", async () => {
+  const refused = Object.assign(new Error("connect refused"), { code: "ECONNREFUSED" });
+  let connectError: Error | undefined = refused;
+  let queryError: Error | undefined;
+  let attempts = 0;
+  let unblock: (() => void) | undefined;
+  let waitForProbe = false;
+  const pool = {
+    connect: async () => {
+      attempts++;
+      if (connectError) throw connectError;
+      if (waitForProbe) await new Promise<void>(resolve => { unblock = resolve; });
+      return {
+        query: async () => {
+          if (queryError) throw queryError;
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+  } as unknown as pg.Pool;
+  const read = () => withUnreachableProbe(() => queryRisingWave(pool, "SELECT 1"));
+  const now = vi.spyOn(Date, "now").mockReturnValue(10_000);
+  try {
+    await assert.rejects(read, RisingWaveOverloadedError);
+    connectError = undefined;
+    now.mockReturnValue(11_999);
+    await assert.rejects(read, RisingWaveOverloadedError);
+    assert.equal(attempts, 1);
+    await queryRisingWave(pool, "SELECT 1");
+    assert.equal(attempts, 2, "outside stale context still reaches RW");
+
+    now.mockReturnValue(12_000);
+    waitForProbe = true;
+    const probe = read();
+    await assert.rejects(read, RisingWaveOverloadedError);
+    assert.equal(attempts, 3, "only one concurrent probe");
+    waitForProbe = false;
+    unblock!();
+    await probe;
+    await read();
+    assert.equal(attempts, 4);
+
+    connectError = new Error("could not reach instance [E_UPSTREAM_UNREACHABLE]");
+    await assert.rejects(read, RisingWaveOverloadedError);
+    now.mockReturnValue(14_000);
+    connectError = new Error("unrelated connection failure");
+    await assert.rejects(read, /unrelated connection failure/);
+    connectError = undefined;
+    await read();
+
+    queryError = new Error("Connection terminated unexpectedly");
+    await assert.rejects(read, RisingWaveOverloadedError);
+    queryError = undefined;
+    await read();
+  } finally {
+    now.mockRestore();
   }
 });

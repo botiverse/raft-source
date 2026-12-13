@@ -11,12 +11,15 @@ import { summarizeThreadTasks, useThreadTaskSummary } from "../threadTaskSummary
 import { useThreadOriginalPanel } from "../useThreadOriginalPanel";
 import { useShortcutLayer } from "../../shortcuts/useShortcutLayer";
 import TaskChipList from "../../../components/task/TaskChipList";
+import MessageItem from "../../../components/message/MessageItem";
 import { foldCompletedTasks } from "../../../components/task/taskDoneFold";
 import type { Channel } from "../../../store/channelStore";
 import type { Message } from "../../../store/messageStore";
 import type { Task } from "../../../store/taskStore";
 import { useServerStore } from "../../../store/serverStore";
 import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
+import { registerShellRouter } from "../../../workspace/openObject";
+import type { PaneObjectRef } from "../../../workspace/openObject";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 
 // #triage:#659 (artin approved the design, #triage:f48843a2): once a thread's first message has scrolled away, the
@@ -160,10 +163,50 @@ test("only the parts that apply: no tasks, all done, none waiting, or Waiting on
 });
 
 test("the summary counts: Done and Closed aren't open; waiting is the reader's open task, only where it is shown", () => {
-  assert.deepEqual(summarizeThreadTasks(MIXED, ME, true), { open: 2, total: 4, waitingOnYou: 1 });
-  assert.deepEqual(summarizeThreadTasks(MIXED, ME, false), { open: 2, total: 4, waitingOnYou: 0 });
-  assert.deepEqual(summarizeThreadTasks([task(1, { status: "done", claimedByType: "user", claimedById: ME })], ME, true), { open: 0, total: 1, waitingOnYou: 0 });
+  assert.deepEqual(summarizeThreadTasks(MIXED, ME, true), { open: 2, total: 4, waitingOnYou: 1, waitingTasks: [MINE_42] });
+  assert.deepEqual(summarizeThreadTasks(MIXED, ME, false), { open: 2, total: 4, waitingOnYou: 0, waitingTasks: [] });
+  assert.deepEqual(summarizeThreadTasks([task(1, { status: "done", claimedByType: "user", claimedById: ME })], ME, true), { open: 0, total: 1, waitingOnYou: 0, waitingTasks: [] });
   assert.deepEqual(summarizeThreadTasks(MIXED, null, true).waitingOnYou, 0);
+});
+
+describe("\"N waiting on you\" goes to what waits on the reader (#triage:#818)", () => {
+  let opened: PaneObjectRef[] = [];
+  let unregister: () => void = () => {};
+  beforeEach(() => {
+    opened = [];
+    unregister = registerShellRouter((ref) => {
+      opened.push(ref);
+      return true;
+    });
+  });
+  afterEach(() => unregister());
+
+  test("one task waiting: the count is a button that opens that task's conversation, not the pull-down", () => {
+    renderHead({ tasks: MIXED });
+    scrollAway();
+    const waiting = screen.getByTestId("thread-header-task-waiting");
+    assert.equal(waiting.tagName, "BUTTON", "a native button: in the tab order, Enter and Space press it");
+    assert.equal(waiting.textContent, "1 waiting on you");
+    assert.match(waiting.className, /text-attention-strong/, "still in the attention ink");
+    assert.match(waiting.className, /hover:underline/, "underlines on hover, as the channel link beside it");
+    fireEvent.click(waiting);
+    assert.deepEqual(opened.map((ref) => ref.kind === "task" ? ref.taskId : ref.kind), ["task-42"]);
+    assert.ok(panel() === null, "the task opens; the pull-down stays closed");
+  });
+
+  test("several waiting: the count opens the pull-down with the message's tasks, and opens no task by itself", () => {
+    const MINE_43 = task(43, { status: "in_progress", claimedByType: "user", claimedById: ME, claimedByName: "Me" });
+    renderHead({ tasks: [...MIXED, MINE_43] });
+    scrollAway();
+    const waiting = screen.getByTestId("thread-header-task-waiting");
+    assert.equal(waiting.textContent, "2 waiting on you");
+    fireEvent.click(waiting);
+    assert.deepEqual(opened, []);
+    assert.ok(panel(), "the pull-down is open");
+    assert.equal(title().getAttribute("aria-expanded"), "true");
+    const ids = within(screen.getByTestId("thread-original-pull-down-tasks")).getAllByTestId("message-task-chip").map((row) => row.getAttribute("data-task-id"));
+    assert.ok(ids.includes("task-42") && ids.includes("task-43"), "both waiting tasks are in the list");
+  });
 });
 
 test("every thread's title gets the chevron once it names the root, with tasks or without, and pulls it down", () => {
@@ -208,13 +251,49 @@ test("the pull-down lists the root's tasks with the completed ones folded, and o
   assert.ok(panel(), "unfolding stays in the panel");
 });
 
-test("Jump to this message closes the pull-down and scrolls back to the root", () => {
+test("Jump to this message (the chevrons-up at the sender line's end) closes the pull-down and scrolls back to the root, once", () => {
   let jumps = 0;
   renderHead({ tasks: MIXED, onJump: () => { jumps += 1; } });
   openPanel();
-  fireEvent.click(screen.getByTestId("thread-original-pull-down-jump"));
+  const jump = screen.getByTestId("thread-original-pull-down-jump");
+  assert.equal(jump.getAttribute("aria-label"), "Jump to this message");
+  fireEvent.click(jump);
+  assert.ok(panel() === null);
+  assert.equal(jumps, 1, "the message under the button doesn't jump a second time");
+});
+
+test("a tap on the message itself closes the pull-down and scrolls back to the root (#proj-mobile:e5d7dd27)", () => {
+  let jumps = 0;
+  renderHead({ tasks: [], onJump: () => { jumps += 1; } });
+  openPanel();
+  assert.ok(screen.queryByText("Jump to this message") === null, "no text link left at the panel's end");
+  fireEvent.click(screen.getByTestId("thread-original-pull-down-text"));
   assert.ok(panel() === null);
   assert.equal(jumps, 1);
+});
+
+test("a drag that selects some of the message's words doesn't jump: the reader is copying", () => {
+  let jumps = 0;
+  renderHead({ tasks: [], onJump: () => { jumps += 1; } });
+  openPanel();
+  const text = screen.getByTestId("thread-original-pull-down-text");
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const selection = window.getSelection()!;
+  selection.removeAllRanges();
+  selection.addRange(range);
+  fireEvent.click(text);
+  assert.ok(panel(), "the panel stays open");
+  assert.equal(jumps, 0);
+  selection.removeAllRanges();
+});
+
+test("a task row in the pull-down opens the task, not the jump", () => {
+  let jumps = 0;
+  renderHead({ tasks: MIXED, onJump: () => { jumps += 1; } });
+  openPanel();
+  fireEvent.click(within(screen.getByTestId("thread-original-pull-down-tasks")).getAllByTestId("message-task-chip")[0]!);
+  assert.equal(jumps, 0);
 });
 
 test("it closes on a second tap on the title, Esc, a press outside, scrolling the replies, and the root coming back", () => {
@@ -302,7 +381,7 @@ describe("the done fold (TaskChipList foldDone)", () => {
     assert.deepEqual(ids(), ["task-41", "task-42"]);
   });
 
-  test("nothing folds where every task is completed, none is, or the list doesn't fold (a channel's message)", () => {
+  test("nothing folds where every task is completed, none is, or the list doesn't fold (the Tasks panel)", () => {
     const { unmount } = renderList([DONE_39, CLOSED_40], true);
     assert.deepEqual(ids(), ["task-39", "task-40"]);
     assert.ok(screen.queryByTestId("message-task-chip-done-fold") === null);
@@ -311,5 +390,28 @@ describe("the done fold (TaskChipList foldDone)", () => {
     assert.deepEqual(ids(), ["task-39", "task-40", "task-41", "task-42"]);
     assert.ok(screen.queryByTestId("message-task-chip-done-fold") === null);
     assert.equal(foldCompletedTasks([OPEN_41, MINE_42]), null);
+  });
+
+  // #triage:#761: a channel's (or a DM's) message folds its list the same way as the thread's first message.
+  test("a channel timeline message: 2 open + 4 done show 2 rows and \"4 completed\", opened in place; all done shows all", () => {
+    const channelMessage = { ...PARENT, id: "msg-channel" } as Message;
+    const open = [OPEN_41, MINE_42];
+    const done = [DONE_39, CLOSED_40, task(43, { status: "done" }), task(44, { status: "closed" })];
+    const renderMessage = (linkedTasks: readonly Task[]) => render(
+      <TestIntlProvider>
+        <MemoryRouter>
+          <MessageItem message={channelMessage} mentionMap={new Map()} channels={[CHANNEL]} linkedTasks={linkedTasks} />
+        </MemoryRouter>
+      </TestIntlProvider>,
+    );
+    const { unmount } = renderMessage([...done, ...open]);
+    assert.deepEqual(ids(), ["task-41", "task-42"]);
+    assert.equal(screen.getByTestId("message-task-chip-done-fold").textContent, "4 completed");
+    fireEvent.click(screen.getByTestId("message-task-chip-done-fold"));
+    assert.deepEqual(ids(), ["task-41", "task-42", "task-39", "task-40", "task-43", "task-44"]);
+    unmount();
+    renderMessage(done);
+    assert.deepEqual(ids(), ["task-39", "task-40", "task-43", "task-44"]);
+    assert.ok(screen.queryByTestId("message-task-chip-done-fold") === null);
   });
 });

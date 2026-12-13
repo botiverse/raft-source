@@ -21,12 +21,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, test } from "vitest";
 import { asc, eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { APP_ADMIN_REVIEW_DIGEST_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { durableTasks, featureFlags, oauthClients, serverMembers, servers, users } from "../db/schema";
 import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
 import { PLATFORM_SERVER_ID } from "../platform/actors";
@@ -161,7 +159,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const url = databaseUrlFor(REAL_PG_URL, databaseName);
       const setup = new pg.Pool({ connectionString: url, max: 1 });
-      try { await migrate(drizzle(setup, { schema }), { migrationsFolder: MIGRATIONS_FOLDER }); } finally { await setup.end(); }
+      try { await migrateRealPgTestDatabase(setup, MIGRATIONS_FOLDER); } finally { await setup.end(); }
       await openTestDatabase(url);
       opened = true;
       observer = new pg.Pool({ connectionString: url, max: 1, application_name: "review-digest-lock-observer" });

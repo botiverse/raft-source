@@ -94,7 +94,7 @@ function rejectsWith(code: "joint_server_limit" | "joint_channel_plan_limit_reac
 
 async function startConversion(host: Seeded) {
   const channel = await createChannel(host.server.id, `convert-${randomUUID().slice(0, 8)}`, "convert me", "channel");
-  return startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channel.id, createdByUserId: host.owner.id });
+  return startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channel.id, createdByUserId: host.owner.id, mode: "fenced" });
 }
 
 /**

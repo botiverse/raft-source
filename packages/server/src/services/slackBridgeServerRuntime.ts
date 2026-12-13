@@ -84,6 +84,8 @@ const UUID_PATTERN =
 
 export interface SlackBridgeProductionServerRuntime extends SlackBridgeManagedRuntime {
   start(): void;
+  /** Stop background polling loops at ECS drain start while keeping HTTP admission/reaction handlers alive until stop() (#proj-deploy:#71). */
+  stopWorkers(): Promise<void>;
   revalidateChannelPrivacy(input: { serverId: string; channelId: string; now: Date }): Promise<readonly { kind: string; reason?: string }[]>;
   /** auth.revoke for an install's stored token (the closed-server purge; slackBridgeProviderRuntime.ts). */
   revokeInstallToken(installId: string): Promise<SlackInstallTokenRevokeOutcome>;
@@ -664,6 +666,8 @@ export async function createSlackBridgeServerRuntimeFromEnv(
     leaseOwner: dependencies.inboundAttachmentWorkerLeaseOwner
       ?? `slack-inbound-attachment:${runtimeRegistrationId}:${randomUUID()}`,
     dependencies: inboundAttachmentWorkerDependencies,
+    // Slack's files only: the Feishu bridge runs its own inbound attachment worker.
+    provider: inboundAttachmentAdapter.provider,
     onResult: (result) => observeSlackInboundWorkerResult("attachment", result),
     onError: dependencies.onInboundAttachmentError ?? ((error: unknown) => {
       console.error("[Slock] Slack Bridge inbound attachment worker tick failed", error);
@@ -692,6 +696,7 @@ export async function createSlackBridgeServerRuntimeFromEnv(
     tracer: dependencies.tracer,
   });
   const uninstallReactionCommandHandler = installExternalReactionCommandHandler(
+    "slack",
     enqueueSlackReactionAggregateTransition,
   );
   const reactionWorker = createExternalReactionWorkerRuntime({
@@ -720,6 +725,23 @@ export async function createSlackBridgeServerRuntimeFromEnv(
     }),
     tracer: dependencies.tracer,
   });
+  let workersStopped = false;
+  let workersStopPromise: Promise<void> | null = null;
+  const stopWorkers = (): Promise<void> => {
+    workersStopped = true;
+    workersStopPromise ??= (async () => {
+      await cardEditWorker.stop();
+      await reactionWorker.stop();
+      await outboundWorker.stopWorkers();
+      await verifiedIngressWorker.stop();
+      await inboundWorker.stop();
+      await inboundAttachmentWorker.stop();
+      await botProfiles.stop();
+      lifecycle.stop();
+      await queueMetrics.stop();
+    })();
+    return workersStopPromise;
+  };
   return {
     ...runtime,
     revokeInstallToken: (installId) => provider.revokeInstallToken(installId),
@@ -729,26 +751,21 @@ export async function createSlackBridgeServerRuntimeFromEnv(
       db: db ?? getDb(),
     }),
     start() {
+      outboundWorker.start();
+      if (workersStopped) return;
       queueMetrics.start();
       lifecycle.start();
       inboundAttachmentWorker.start();
       verifiedIngressWorker.start();
       inboundWorker.start();
-      outboundWorker.start();
       reactionWorker.start();
       cardEditWorker.start();
     },
+    stopWorkers,
     async stop() {
       uninstallReactionCommandHandler();
-      await cardEditWorker.stop();
-      await reactionWorker.stop();
+      await stopWorkers();
       await outboundWorker.stop();
-      await verifiedIngressWorker.stop();
-      await inboundWorker.stop();
-      await inboundAttachmentWorker.stop();
-      await botProfiles.stop();
-      lifecycle.stop();
-      await queueMetrics.stop();
       await provider.stop();
       runtime.stop();
     },

@@ -10,7 +10,7 @@ import { useInstalledAppsStore } from "../src/features/webPreview/installedApps"
 import { WebLinkRouter } from "../src/features/webPreview/WebLinkRouter";
 import { webLinkProps } from "../src/features/webPreview/webLinkRouting";
 import { applyRailPlacesResponse, resetRailPlacesForTests } from "../src/store/railPlacesStore";
-import { RAIL_PLACES_FLAG_KEY, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { setServerFeatureFlagForTests, WORKSPACE_TABS_FLAG_KEY } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import fixtureData from "../../visual-testing/shared/fixtureData.json";
 
@@ -87,7 +87,7 @@ function prime(caseId: AppLinkInRaftCaseId) {
   api.get = (async (url: string) => (url === "/integrations/app-origins" ? { data: { origins: [ORIGIN] } } : { data: [] })) as typeof api.get;
   useInstalledAppsStore.setState({ serverId: SERVER.id, origins: [ORIGIN], icons: {} });
   resetRailPlacesForTests();
-  setServerFeatureFlagForTests(SERVER.id, RAIL_PLACES_FLAG_KEY, true);
+  setServerFeatureFlagForTests(SERVER.id, WORKSPACE_TABS_FLAG_KEY, true);
   applyRailPlacesResponse(SERVER.id, { places: [{ kind: "built_in", key: "tasks" }], placesVersion: 1, placeableApps: [DECK] });
   if (caseId.endsWith(".desktop")) installDesktopShell();
 }

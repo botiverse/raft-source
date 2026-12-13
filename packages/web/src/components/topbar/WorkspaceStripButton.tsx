@@ -1,6 +1,6 @@
-import { memo, useCallback } from "react";
+import { memo, useCallback, useEffect, useRef } from "react";
 import { useIntl } from "react-intl";
-import type { HTMLAttributes, MouseEvent } from "react";
+import type { FocusEvent, HTMLAttributes, MouseEvent, PointerEvent } from "react";
 import { Button, buttonVariants, Status } from "@botiverse/raft-ui";
 import type { AvatarBadgeOffset } from "@botiverse/raft-ui";
 import AvatarSlot from "../ui/AvatarSlot";
@@ -33,7 +33,7 @@ export const workspaceInitial = (server: Server) => (server.name || "S").trim().
  * One workspace avatar in the strip: the button, and its tooltip unless a drag is live. Memoized: the sortable avatar
  * around it renders on every pointer move while it is dragged.
  */
-export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server, isCurrent, hasUnread = false, otherUnread = false, shortcut, hideTooltip, onPick, dragProps }: {
+export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server, isCurrent, hasUnread = false, otherUnread = false, shortcut, hideTooltip, onPick, onPrewarm, dragProps }: {
   server: Server;
   isCurrent: boolean;
   /** Unread activity there: the dot is decorative, so the label says it. */
@@ -46,10 +46,19 @@ export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server,
   shortcut: ShortcutCombo | null;
   hideTooltip: boolean;
   onPick: (server: Server) => void;
+  onPrewarm?: (server: Server) => void;
   /** dnd-kit's attributes and listeners when the avatar is sortable. */
   dragProps?: HTMLAttributes<HTMLButtonElement>;
 }) {
   const { formatMessage } = useIntl();
+  const dwellTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clearDwellTimer = useCallback(() => {
+    if (dwellTimerRef.current !== null) {
+      clearTimeout(dwellTimerRef.current);
+      dwellTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearDwellTimer, [clearDwellTimer]);
   // Middle-click and ⌘/Ctrl-click open the workspace in a new tab, as they do
   // on the switcher menu's rows (artin). A host without tabs (the desktop app
   // declares canOpenNewWindow: false) gets a plain switch for a modified click.
@@ -63,6 +72,34 @@ export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server,
   const handleAuxClick = useCallback((event: MouseEvent) => {
     openServerSwitcherAuxClickTarget(event, server.slug);
   }, [server]);
+  const dragPointerEnter = dragProps?.onPointerEnter;
+  const dragPointerLeave = dragProps?.onPointerLeave;
+  const dragPointerDown = dragProps?.onPointerDown;
+  const dragFocus = dragProps?.onFocus;
+  const handlePointerEnter = useCallback((event: PointerEvent<HTMLButtonElement>) => {
+    dragPointerEnter?.(event);
+    if (isCurrent || !onPrewarm) return;
+    clearDwellTimer();
+    dwellTimerRef.current = setTimeout(() => {
+      dwellTimerRef.current = null;
+      onPrewarm(server);
+    }, 60);
+  }, [clearDwellTimer, dragPointerEnter, isCurrent, onPrewarm, server]);
+  const handlePointerLeave = useCallback((event: PointerEvent<HTMLButtonElement>) => {
+    dragPointerLeave?.(event);
+    clearDwellTimer();
+  }, [clearDwellTimer, dragPointerLeave]);
+  const handlePointerDown = useCallback((event: PointerEvent<HTMLButtonElement>) => {
+    dragPointerDown?.(event);
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    if (isCurrent || !onPrewarm) return;
+    clearDwellTimer();
+    onPrewarm(server);
+  }, [clearDwellTimer, dragPointerDown, isCurrent, onPrewarm, server]);
+  const handleFocus = useCallback((event: FocusEvent<HTMLButtonElement>) => {
+    dragFocus?.(event);
+    if (!isCurrent) onPrewarm?.(server);
+  }, [dragFocus, isCurrent, onPrewarm, server]);
   const ownDot = hasUnread && !isCurrent;
   const currentDot = isCurrent && otherUnread;
   const label = ownDot
@@ -84,9 +121,13 @@ export const WorkspaceStripButton = memo(function WorkspaceStripButton({ server,
       aria-label={label}
       aria-current={isCurrent ? "true" : undefined}
       data-current={isCurrent ? "true" : undefined}
+      {...dragProps}
       onClick={handleClick}
       onAuxClick={handleAuxClick}
-      {...dragProps}
+      onPointerEnter={handlePointerEnter}
+      onPointerLeave={handlePointerLeave}
+      onPointerDown={handlePointerDown}
+      onFocus={handleFocus}
     >
       <AvatarSlot context="creator-link" type="server" serverAvatarUrl={server.avatarUrl} serverInitial={workspaceInitial(server)} badge={badge} badgeOffset={WORKSPACE_UNREAD_BADGE_OFFSET} />
     </Button>

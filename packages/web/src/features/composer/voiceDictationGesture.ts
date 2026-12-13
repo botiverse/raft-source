@@ -97,13 +97,15 @@ export class VoiceDictationButtonGesture {
     this.setMode("pending_hold");
     this.callbacks.onStart();
 
+    if (!this.callbacks.isActive()) {
+      this.syncSessionInactive();
+      this.scheduleClickSuppressionReset();
+      return false;
+    }
+
     this.clearHoldTimer();
     if (threshold <= 0) {
-      if (this.callbacks.isActive()) {
-        this.setMode("holding");
-      } else {
-        this.syncSessionInactive();
-      }
+      this.setMode("holding");
       return true;
     }
     this.holdTimer = setTimeout(() => {
@@ -131,6 +133,9 @@ export class VoiceDictationButtonGesture {
     if (this.callbacks.isActive()) return;
     this.setMode("locked");
     this.callbacks.onStart();
+    if (!this.callbacks.isActive()) {
+      this.syncSessionInactive();
+    }
   }
 
   /** Handle `onPointerUp` (captured on the button or window). */
@@ -219,6 +224,31 @@ export class VoiceDictationButtonGesture {
     } else {
       this.setMode("locked");
       this.callbacks.onStart();
+      if (!this.callbacks.isActive()) {
+        this.syncSessionInactive();
+      }
+    }
+  }
+
+  /**
+   * Handle keyboard-shortcut toggle: starts continuous locked dictation when idle,
+   * or stops when active. Never swallowed by a preceding pointer click-suppression window,
+   * while leaving that window armed so a trailing synthetic pointer `click` stays suppressed.
+   */
+  toggle(): void {
+    this.clearHoldTimer();
+    this.activePointerId = null;
+    this.stopOnPointerUp = false;
+
+    if (this.callbacks.isActive()) {
+      this.setMode("idle");
+      this.callbacks.onStop();
+    } else {
+      this.setMode("locked");
+      this.callbacks.onStart();
+      if (!this.callbacks.isActive()) {
+        this.syncSessionInactive();
+      }
     }
   }
 

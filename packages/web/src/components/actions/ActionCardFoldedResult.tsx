@@ -2,7 +2,9 @@
 // result section's first item (handoffs-and-approvals.md, Done), only when
 // that says something the card's title doesn't (ActionCardSpecCard). Its own
 // component: the title check reads the viewer's stores to name references,
-// and only this line re-renders when they change, not the card.
+// and only this line re-renders when they change, not the card. An ended
+// card (declined, expired, withdrawn, ...) with a result folds to that item
+// alone as its line (ActionCardEndedResult).
 
 import { useCallback, useMemo, useRef } from "react";
 import { useIntl } from "react-intl";
@@ -31,26 +33,39 @@ const RESULT_ARROW = "→\u00a0";
  */
 export function ActionCardFoldedResult({ item, title }: { item: ActionCardResultHeadline; title: string | ActionCardSpecMsg }) {
   const { isNew, text } = useFoldedResult(item, title);
+  if (!isNew) return null;
+  return <>{" "}<ResultLine item={item} text={text} arrow /></>;
+}
+
+/**
+ * An ended card's folded line under its title: what came of it, the result
+ * section's first item (a declined request card's "Declined. Nothing
+ * changed."), on its own as the whole line, so no arrow and never left out
+ * because the title says it: nothing else under the title says how it ended.
+ * One line at most, as the folded result above.
+ */
+export function ActionCardEndedResult({ item, title }: { item: ActionCardResultHeadline; title: string | ActionCardSpecMsg }) {
+  const { text } = useFoldedResult(item, title);
+  return <ResultLine item={item} text={text} arrow={false} />;
+}
+
+function ResultLine({ item, text, arrow }: { item: ActionCardResultHeadline; text: string; arrow: boolean }) {
   const lineRef = useRef<HTMLSpanElement>(null);
   const truncated = useTruncated(lineRef);
-  if (!isNew) return null;
   const warning = item.type === "Text" && item.props.tone === "warning";
   return (
-    <>
-      {" "}
-      <Tooltip content={text} disabled={!truncated}>
-        <span className="inline-block max-w-full align-bottom" data-action-card-result-line="">
-          <span
-            ref={lineRef}
-            className={cn("block truncate", warning && "text-warning-strong")}
-            data-action-card-result-headline=""
-            data-action-card-result-tone={warning ? "warning" : undefined}
-          >
-            {RESULT_ARROW}<ActionCardResultHeadlineText item={item} />
-          </span>
+    <Tooltip content={text} disabled={!truncated}>
+      <span className="inline-block max-w-full align-bottom" data-action-card-result-line="">
+        <span
+          ref={lineRef}
+          className={cn("block truncate", warning && "text-warning-strong")}
+          data-action-card-result-headline=""
+          data-action-card-result-tone={warning ? "warning" : undefined}
+        >
+          {arrow ? RESULT_ARROW : null}<ActionCardResultHeadlineText item={item} />
         </span>
-      </Tooltip>
-    </>
+      </span>
+    </Tooltip>
   );
 }
 

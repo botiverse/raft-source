@@ -73,6 +73,7 @@ const DAEMON_IMPORT_SITES = {
   "cli.ts @botiverse/raft-daemon/core": ["__verify-bundled-oauth", "__verify-bundled-kimi", "__verify-bundled-bedrock", "__verify-bundled-oar"],
   "index.ts @botiverse/raft-daemon/bundled-cli": "__cli",
   "runtimeDetectionEntry.ts @botiverse/raft-daemon/runtime-detection-child": "__detect-runtimes",
+  "runtimeDetectionEntry.ts @botiverse/raft-daemon/pi-model-detection-child": "__detect-pi-models",
   "runtimeDetectionEntry.ts @botiverse/raft-daemon/context-view-restore-child": "__restore-context-view",
   "seaCliEntry.ts @botiverse/raft-daemon/bundled-cli": "__cli",
   // runResident → defaultCoreFactory, reached only through the `__run` command.

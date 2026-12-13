@@ -18,6 +18,7 @@ import {
   jointChannelServers,
   messageMentions,
   messages,
+  serverMembers,
   servers,
   users,
 } from "../db/schema";
@@ -25,6 +26,7 @@ import type { Database } from "../db/index";
 import { getInboxItems, getUnreadSummary } from "./channelService";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { readAgentInboxWaiting } from "./agentInboxWaiting";
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
 
 async function jointFixture(db: Database) {
   const [sender, receiver, outsider, owner] = await db.insert(users).values(
@@ -60,6 +62,13 @@ async function jointFixture(db: Database) {
     { channelId: receiverLocal.id, userId: receiver.id },
     { channelId: plainPublic.id, userId: sender.id },
   ]);
+  // Membership is computed (J) only: a J entry needs the person's membership
+  // of the projection's server, then J is seeded from the copies' channel_humans.
+  await db.insert(serverMembers).values([
+    { serverId: senderServer.id, userId: sender.id },
+    { serverId: receiverServer.id, userId: receiver.id },
+  ]);
+  await fillJointMembersFromChannelHumans([joint.id], db);
   await db.insert(channelAgents).values([
     { channelId: receiverLocal.id, agentId: agent.id },
     { channelId: receiverLocal.id, agentId: mutedAgent.id },

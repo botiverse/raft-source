@@ -14,10 +14,12 @@ import type { BacklinkDiscussion, NamedBacklinkMessage } from "./artifactBacklin
 import { useArtifactHomeText } from "./ArtifactCardParts";
 import { artifactActorName } from "./artifactFacts";
 import { artifactUrl } from "./artifactLinks";
-import { KindGlyph } from "./ArtifactMessageCard";
+import { ArtifactMetaLine } from "./ArtifactMetaLine";
+import { ArtifactTitleLine } from "./ArtifactTitleLine";
+import { openObject } from "../../workspace/openObject";
+import { artifactObjectRef } from "./artifactLegacyOpener";
 import { rememberArtifactCard } from "./artifactOpenIntent";
 import { artifactShareHost } from "./artifactShareHost";
-import { isPlainPrimaryClick, openArtifactInPlace } from "./openArtifactInPlace";
 import { ArtifactMessageOpeningContext } from "./useArtifactBacklinks";
 
 /**
@@ -27,8 +29,9 @@ import { ArtifactMessageOpeningContext } from "./useArtifactBacklinks";
  * that link it), each its first BACKLINKS_FIRST_ROWS rows and "Show all N" for the rest of the page
  * the route answered (at most ARTIFACT_BACKLINKS_PAGE_LIMIT). A group with nothing to list is left out.
  *
- * - A document is drawn with the message card's parts (KindGlyph, its title, where it lives, who and
- *   how long ago, as the cards' lists say it) and opens as an Artifact link in Raft does: a plain click in
+ * - A document is another Artifact, drawn with the parts every Artifact row draws (#proj-mobile:#440): its type
+ *   chip and title (ArtifactTitleLine, no 40px tile: the row only names it), then the meta line (ArtifactMetaLine):
+ *   who, where it lives (the documents come from many places) and when; and opens as an Artifact link in Raft does: a plain click in
  *   place (openArtifactInPlace), Cmd/Ctrl, Shift and middle clicks its own page (the link's address).
  * - Discussions are listed by discussion, not by message (#proj-workspace:#401, xxchan): a reader asks where the
  *   Artifact is talked about, and a thread that links it four times is one place. A message that links it is a row
@@ -134,29 +137,25 @@ function Documents({ cards, from, onOpened }: { cards: readonly ArtifactCard[]; 
 }
 
 function DocumentRow({ card, from, onOpened }: { card: ArtifactCard; from?: () => HTMLElement | null; onOpened?: () => void }) {
-  const intl = useIntl();
-  const homeText = useArtifactHomeText(card.home, card.fromAnotherServer);
   // The link is named by its title, described by its line (the anchor is ListRow's render element).
   const lineId = useId();
-  // Where it lives, who it names, when it last changed: as the Artifacts group of search says it (ArtifactSearchHit).
-  const line = [homeText, artifactActorName(card.author, intl.formatMessage), formatShortRelativeTime(card.updatedAt, intl.locale)]
-    .filter((part): part is string => !!part)
-    .join(" · ");
   const open = useCallback((event: MouseEvent<HTMLElement>) => {
-    if (!isPlainPrimaryClick(event)) return;
     // Its card is the viewer's header while the viewer data loads, as a message card's is.
     rememberArtifactCard(card);
-    if (!openArtifactInPlace({ id: card.id, version: null }, from?.() ?? event.currentTarget, "other")) return;
-    event.preventDefault();
-    onOpened?.();
+    const took = openObject(artifactObjectRef({ id: card.id, version: null }), {
+      from: "panel",
+      trigger: event,
+      triggerEl: from?.() ?? event.currentTarget,
+      analyticsSource: "other",
+    });
+    if (took) onOpened?.();
   }, [card, from, onOpened]);
   return (
     <li className="min-w-0">
-      <ListRow variant="entry" cell render={<a href={artifactUrl(card.id, null)} aria-label={card.title} aria-describedby={line ? lineId : undefined} />} onClick={open} className={ROW_CLASS} data-testid="artifact-backlinks-document" data-backlink-row="" data-artifact-id={card.id}>
-        <KindGlyph card={card} />
+      <ListRow variant="entry" cell render={<a href={artifactUrl(card.id, null)} aria-label={card.title} aria-describedby={lineId} />} onClick={open} className={ROW_CLASS} data-testid="artifact-backlinks-document" data-backlink-row="" data-artifact-id={card.id}>
         <span className="grid min-w-0 flex-1 gap-0.5">
-          <span className="truncate text-callout font-semibold text-foreground">{card.title}</span>
-          {line ? <span id={lineId} className="truncate text-caption text-foreground-hint">{line}</span> : null}
+          <ArtifactTitleLine kind={card.kind} title={<span className="min-w-0 flex-1 truncate text-callout font-semibold text-foreground">{card.title}</span>} />
+          <span id={lineId} className="min-w-0"><ArtifactMetaLine card={card} location comments={false} version={false} testId="artifact-backlinks-document-meta" /></span>
         </span>
       </ListRow>
     </li>

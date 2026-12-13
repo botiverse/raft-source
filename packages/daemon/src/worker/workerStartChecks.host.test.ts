@@ -1,6 +1,9 @@
 // Worker v1, through a WorkerHost (moved from workerHost.test.ts): a start's checks
 // (workerStartChecks.ts): another model or effort, another runtime, sign-in and quota.
 import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { harness, limitEvents, makeConfig, message, request, until, withFailure } from "../testing/oarAgentHostHarness";
 import type { Session } from "@botiverse/oar";
 import { WorkerHost, type WorkerHostDeps } from "./workerHost";
@@ -8,9 +11,9 @@ import { workerChoicePin, workerCrossRuntimeLaunchConfig } from "./workerLaunchC
 import type { AgentConfig } from "@botiverse/raft-shared";
 import { RuntimePreflightHost } from "../runtimePreflight";
 import { ownProviderLimitCredentialKey, ProviderLimitLedger, providerLimitCredentialKey, providerLimitCredentialKeyKind, workerProviderLimitCredentialKey } from "../providerLimitLedger";
-import { hydrateRuntimeConfig, runtimeConfigModelValue, workerChoicePinnedRefusal, workerEffortUnknownRefusal, workerModelUnknownRefusal, type RuntimeModelSet, type WorkerRuntimesFeature } from "@botiverse/raft-shared";
+import { hydrateRuntimeConfig, runtimeConfigCodexAccess, runtimeConfigModelValue, workerChoicePinnedRefusal, workerEffortUnknownRefusal, workerModelUnknownRefusal, type RuntimeModelSet, type WorkerRuntimesFeature } from "@botiverse/raft-shared";
 import { handleWorkerApiRequest } from "./workerApi";
-import { fixture, type Fixture, inTask, task7, worker } from "../testing/workerHost.fixture";
+import { endItemOf, fixture, type Fixture, inTask, task7, worker } from "../testing/workerHost.fixture";
 
 /** The model list this Computer last read for grok: two models and the levels each takes. */
 const GROK_MODELS: RuntimeModelSet = {
@@ -159,7 +162,10 @@ test("with no model list read (or a parent on its own provider), a chosen model 
     assert.equal(answer.status, 200, JSON.stringify(answer.body));
     assert.equal(runtimeConfigModelValue(hydrateRuntimeConfig(f.workerLaunches[0]!.ctx.config)), "grok-anything");
     const probe = await handleWorkerApiRequest(none, { owner: "agent-1", agentId: "agent-1", method: "GET", verb: "runtimes", query: new URLSearchParams(), body: {} });
-    assert.equal((probe.body as { runtimes: Array<{ models: unknown }> }).runtimes[0]!.models, null);
+    // No live list: Raft's own grok names, marked as suggested; they did not refuse the start above.
+    const own = (probe.body as { runtimes: Array<{ models: Array<{ id: string }> | null; modelsSuggested?: boolean }> }).runtimes[0]!;
+    assert.equal(own.modelsSuggested, true);
+    assert.ok(own.models && own.models.length > 0 && !own.models.some((entry) => entry.id === "grok-anything"));
   } finally {
     await none.stopAll();
     await f.cleanup();
@@ -175,6 +181,69 @@ test("with no model list read (or a parent on its own provider), a chosen model 
     await workers.stopAll();
     await custom.cleanup();
   }
+});
+
+// ── `raft worker runtimes` with no list read on this Computer (dsh with its key in the agent's env) ──
+
+/** A dsh parent whose DeepSeek key is only in its own Environment Variables. */
+const dshParent = (): Partial<AgentConfig> => ({ runtime: "dsh", envVars: { DEEPSEEK_API_KEY: "sk-agent-only" } });
+const DSH_LIVE: RuntimeModelSet = { models: [{ id: "deepseek-official/deepseek-flash", label: "Flash", supportedReasoningEfforts: ["low", "high"] }], default: "deepseek-official/deepseek-flash" };
+const runtimesOf = async (workers: WorkerHost) =>
+  ((await handleWorkerApiRequest(workers, { owner: "agent-1", agentId: "agent-1", method: "GET", verb: "runtimes", query: new URLSearchParams(), body: {} })).body as { runtimes: Array<{ id: string; models: Array<{ id: string; efforts?: string[] }> | null; modelsSuggested?: boolean; defaultModel?: string }> }).runtimes;
+
+test("raft worker runtimes, no list read for the parent's own runtime: listed once with the parent's env (cached), live and unmarked", async () => {
+  const f = await fixture({ parentConfig: dshParent() });
+  const calls: Array<{ runtime: string; env: Record<string, string> }> = [];
+  const workers = new WorkerHost({ ...f.deps, runtimeModels: () => null, listRuntimeModelsWithEnv: async (runtime, env) => { calls.push({ runtime, env: { ...env } }); return DSH_LIVE; } });
+  try {
+    const own = (await runtimesOf(workers))[0]!;
+    assert.equal(own.id, "dsh");
+    assert.deepEqual(own.models, [{ id: "deepseek-official/deepseek-flash", efforts: ["low", "high"] }]);
+    assert.equal(own.defaultModel, "deepseek-official/deepseek-flash");
+    assert.equal(own.modelsSuggested, undefined);
+    await runtimesOf(workers);
+    assert.deepEqual(calls, [{ runtime: "dsh", env: { DEEPSEEK_API_KEY: "sk-agent-only" } }], "one listing per runtime and env");
+  } finally {
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("raft worker runtimes, still not live: Raft's own dsh names marked suggested; a --model outside them still starts", async () => {
+  const f = await fixture({ parentConfig: dshParent() });
+  const workers = new WorkerHost({ ...f.deps, runtimeModels: () => null, listRuntimeModelsWithEnv: async () => null });
+  try {
+    const own = (await runtimesOf(workers))[0]!;
+    assert.equal(own.modelsSuggested, true);
+    assert.deepEqual(own.models?.map((entry) => entry.id), ["deepseek-official/deepseek-flash", "deepseek-official/deepseek-v4-pro"], "without `default`");
+    const answer = await apiStart(workers, { target: "#general:aaaa1111", model: "deepseek-official/not-in-any-list" });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  } finally {
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("raft worker runtimes: no env listing for a parent without Environment Variables, or when the Computer's own list is read", async () => {
+  let calls = 0;
+  const lister = async () => { calls += 1; return DSH_LIVE; };
+  const bare = await fixture({ parentConfig: { runtime: "dsh" } });
+  const noEnv = new WorkerHost({ ...bare.deps, runtimeModels: () => null, listRuntimeModelsWithEnv: lister });
+  try {
+    assert.equal((await runtimesOf(noEnv))[0]!.modelsSuggested, true);
+  } finally {
+    await noEnv.stopAll();
+    await bare.cleanup();
+  }
+  const f = await fixture({ parentConfig: dshParent() });
+  const read = new WorkerHost({ ...f.deps, runtimeModels: () => DSH_LIVE, listRuntimeModelsWithEnv: lister });
+  try {
+    assert.equal((await runtimesOf(read))[0]!.modelsSuggested, undefined);
+  } finally {
+    await read.stopAll();
+    await f.cleanup();
+  }
+  assert.equal(calls, 0);
 });
 
 /** The Worker's sessions report every failed turn as `failure` (the scripted runtime's own is `unknown`). */
@@ -955,5 +1024,253 @@ test("S1 on the real ledger: a rejection recorded on shared:codex refuses the ne
   } finally {
     await workers.stopAll();
     await f.cleanup();
+  }
+});
+
+// ── S-8: a parent with a Codex access choice (task #113) and `--runtime` ──
+
+/** A Codex parent: All Access (no codexAccess), Auto, or this Computer's Codex config. */
+const codexParent = (codexAccess?: "auto" | "inherit"): Partial<AgentConfig> => ({
+  runtime: "codex",
+  model: "gpt-a",
+  runtimeConfig: { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-a" }, mode: { kind: "default" }, ...(codexAccess ? { codexAccess } : {}) } as AgentConfig["runtimeConfig"],
+  workerRuntimes: WORKER_RUNTIMES,
+});
+
+/** crossHost for a Codex parent: the fixture's scripted launch reports grok, a Codex agent's launch reports codex. */
+function codexHost(f: Fixture, extra: Partial<WorkerHostDeps> = {}) {
+  return crossHost(f, {
+    parent: (agentId) => {
+      const parent = f.h.host.workerParent(agentId);
+      return parent && { ...parent, runtimeId: "codex" };
+    },
+    readyRuntimes: () => ["codex", "grok", "claude", "pi", "kimi-sdk"],
+    ...extra,
+  });
+}
+
+test("S-8: a parent with a Codex access choice cannot start a Worker on another runtime: refused before any other check, with why and the command on its own runtime; nothing starts", async () => {
+  const runAgain = "Send the brief again on stdin or --brief-file.\nNext, run it again without --runtime (the Worker then runs on codex with your Codex access): raft worker start --target \"#general:aaaa1111\" --rule \"threads with work go out\" --expires-in 1h30m";
+  const why: Record<"auto" | "inherit", (runtime: string) => string> = {
+    auto: (runtime) => `Worker not started: you run in Codex Auto mode, which keeps Codex's writes inside its workspace; a Worker on ${runtime} would run without that limit, so this Computer won't start it. Workers on other runtimes need All Access, which only a person who manages you can set.\n${runAgain}`,
+    inherit: (runtime) => `Worker not started: you run with this Computer's Codex config; a Worker on ${runtime} would run outside it, so this Computer won't start it. Workers on other runtimes need All Access, which only a person who manages you can set.\n${runAgain}`,
+  };
+  for (const codexAccess of ["auto", "inherit"] as const) {
+    const f = await fixture({ parentConfig: codexParent(codexAccess) });
+    const signIns: string[] = [];
+    // claude reads signed in here: only the Codex access check stands between it and a start.
+    const { workers, events } = codexHost(f, { signInStatus: async (runtime) => { signIns.push(runtime); return "signed_in"; } });
+    try {
+      // A ready runtime, one not turned on, one Raft does not run: the same refusal, before their own checks.
+      for (const runtime of ["claude", "grok", "pi", "nope"]) {
+        const answer = await apiStart(workers, { target: "#general:aaaa1111", runtime, rule: "threads with work go out", expiresInMs: 90 * 60_000 });
+        assert.deepEqual([answer.status, answer.body.error], [403, why[codexAccess](runtime)], `${codexAccess} ${runtime}`);
+      }
+      assert.deepEqual(signIns, [], "no sign-in read: refused before the cross-runtime checks");
+      assert.deepEqual([f.workerLaunches.length, workers.listWorkers("agent-1").length], [0, 0], "nothing started, no name spent");
+      assert.equal(events.some((event) => event.name === "daemon.worker.started"), false);
+
+      // Its own runtime, named or not: it starts, and the Worker keeps the parent's Codex access.
+      for (const [target, runtime] of [["#general:aaaa1111", "codex"], ["#general:bbbb2222", undefined]] as const) {
+        const own = await apiStart(workers, { target, ...(runtime ? { runtime } : {}) });
+        assert.equal(own.status, 200, JSON.stringify(own.body));
+        assert.equal(own.body.runtime, "codex");
+      }
+      for (const launch of f.workerLaunches) {
+        assert.equal(runtimeConfigCodexAccess(launch.ctx.config.runtimeConfig), codexAccess, "the launch config carries it");
+        assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig(launch.ctx.config)), codexAccess, "and the launch preparers read it");
+      }
+    } finally {
+      await workers.stopAll();
+      await f.cleanup();
+    }
+  }
+});
+
+test("S-8: a Worker of a Codex parent on another model keeps the parent's Codex access", async () => {
+  const f = await fixture({ parentConfig: codexParent("auto") });
+  const { workers } = codexHost(f);
+  try {
+    const answer = await apiStart(workers, { target: "#general:aaaa1111", model: "gpt-b", reasoningEffort: "low" });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    const config = f.workerLaunches[0]!.ctx.config;
+    assert.deepEqual([config.runtimeConfig?.model, config.runtimeConfig?.reasoningEffort, runtimeConfigCodexAccess(config.runtimeConfig)], [{ kind: "preset", id: "gpt-b" }, "low", "auto"]);
+  } finally {
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("S-8: a Codex parent with All Access (no Codex access choice) still starts Workers on another runtime", async () => {
+  const f = await fixture({ parentConfig: codexParent() });
+  const { workers } = codexHost(f, { signInStatus: async () => "signed_in" });
+  try {
+    const answer = await apiStart(workers, { target: "#general:aaaa1111", runtime: "claude" });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.equal(answer.body.runtime, "claude");
+    assert.equal(f.workerLaunches[0]!.ctx.config.runtime, "claude");
+    // The other checks still run: pi is not turned on here.
+    const pi = await apiStart(workers, { target: "#general:bbbb2222", runtime: "pi" });
+    assert.match(String(pi.body.error), /^Worker not started: pi is not turned on for Workers on this Computer\./u);
+  } finally {
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+// ── S-8 follow-up: the parent's Codex access changes while its Workers run ──
+
+/**
+ * A Codex parent whose OAR host reports its releases, idleness and config
+ * changes to this test's WorkerHost (as core.ts wires them): a live Worker
+ * holds its spec restart, so the end at a config change is the Worker host's.
+ */
+async function codexParentWithWorkers(codexAccess?: "auto" | "inherit", parentBusy: () => boolean = () => false) {
+  let workers: WorkerHost | null = null;
+  const f = await fixture({
+    parentConfig: codexParent(codexAccess),
+    hostDeps: {
+      featuresSweepMs: 20,
+      onAgentReleased: (agentId, release) => workers?.parentReleased(agentId, release),
+      onAgentConfigTaken: (agentId, config) => workers?.parentConfigChanged(agentId, config),
+      // `parentBusy` stands for the parent's own running turn: it holds the spec restart as a live Worker does.
+      liveWorkerCount: (agentId) => (parentBusy() ? 1 : 0) + (workers?.liveWorkerCount(agentId) ?? 0),
+    },
+  });
+  const ended: string[] = [];
+  const host = codexHost(f, { signInStatus: async () => "signed_in", onWorkerEnded: (end) => { ended.push(`${end.name}:${end.reason}`); } });
+  workers = host.workers;
+  const push = (access: "auto" | "inherit" | undefined, extra: Partial<AgentConfig> = {}, revision = 2) =>
+    f.h.host.applyConfig("agent-1", makeConfig({ serverUrl: f.server.url, workerV1: true, ...codexParent(access), ...extra }), revision);
+  return { f, workers: host.workers, events: host.events, ended, push };
+}
+
+test("S-8: a Codex parent switched from All Access to Auto ends at once its Worker on another runtime and its Codex Worker launched on All Access; each end item says why, and the conversation is the parent's again", async () => {
+  const { f, workers, events, ended, push } = await codexParentWithWorkers();
+  try {
+    assert.equal((await apiStart(workers, { target: "#general:aaaa1111", runtime: "claude", brief: "HOLD" })).status, 200);
+    assert.equal((await apiStart(workers, { target: "#general:bbbb2222", brief: "HOLD" })).status, 200);
+    await until(() => f.workerInputs.filter((input) => input.includes("HOLD")).length === 2, "both Workers' turns running");
+    push("auto");
+    await until(() => ended.length === 2, "both Workers' ends");
+    assert.deepEqual([...ended].sort(), ["w1:codex_access_changed", "w2:codex_access_changed"], "ended for the access change, not by a parent restart");
+    assert.deepEqual(events.filter((event) => event.name === "daemon.worker.codex_access_end").map((event) => [event.attrs.worker, event.attrs.codex_access, event.attrs.cross_runtime]).sort(), [["w1", "auto", true], ["w2", "auto", false]]);
+    for (const [name, object] of [["w1", "#general:aaaa1111"], ["w2", "#general:bbbb2222"]] as const) {
+      const [item] = endItemOf(workers, `worker:${name}`);
+      assert.ok(item, `${name}'s end item`);
+      assert.equal(item.head, `${name} (${object}) ended: your Codex access changed, and it ran outside the new access. ${object} is yours again.`);
+    }
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("S-8: a Codex parent switched from Auto to this Computer's Codex config ends its Worker launched in Auto", async () => {
+  const { f, workers, ended, push } = await codexParentWithWorkers("auto");
+  try {
+    assert.equal((await apiStart(workers, { target: "#general:aaaa1111", brief: "HOLD" })).status, 200);
+    await until(() => f.workerInputs.some((input) => input.includes("HOLD")), "the Worker's turn running");
+    push("inherit");
+    await until(() => ended.length === 1, "the Worker's end");
+    assert.deepEqual(ended, ["w1:codex_access_changed"]);
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("S-8: a parent that changes something else keeps its Workers: one staying on All Access keeps its Worker on another runtime, one staying in Auto its Codex Worker", async () => {
+  for (const access of [undefined, "auto"] as const) {
+    const { f, workers, events, ended, push } = await codexParentWithWorkers(access);
+    try {
+      const start = access ? { target: "#general:aaaa1111", brief: "HOLD" } : { target: "#general:aaaa1111", runtime: "claude", brief: "HOLD" };
+      assert.equal((await apiStart(workers, start)).status, 200);
+      await until(() => f.workerInputs.some((input) => input.includes("HOLD")), "the Worker's turn running");
+      push(access, { model: "gpt-b", runtimeConfig: { version: 1, runtime: "codex", model: { kind: "preset", id: "gpt-b" }, mode: { kind: "default" }, ...(access ? { codexAccess: access } : {}) } as AgentConfig["runtimeConfig"] });
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.deepEqual(ended, [], `${access ?? "all access"}: no Worker ended`);
+      assert.deepEqual(workers.listWorkers("agent-1").map((row) => row.name), ["w1"]);
+      assert.equal(events.some((event) => event.name === "daemon.worker.codex_access_end"), false);
+    } finally {
+      f.release();
+      await workers.stopAll();
+      await f.cleanup();
+    }
+  }
+});
+
+test("S-8: after a push from All Access to Auto ends the Workers, the parent (still in its old session) cannot start one on another runtime, and a new Codex Worker runs in Auto, not with full access", async () => {
+  // The parent stays in its old session: it reads the end item in a turn and starts a Worker again in it.
+  const { f, workers, ended, push } = await codexParentWithWorkers(undefined, () => true);
+  try {
+    assert.equal((await apiStart(workers, { target: "#general:aaaa1111", runtime: "claude", brief: "HOLD" })).status, 200);
+    await until(() => f.workerInputs.some((input) => input.includes("HOLD")), "the Worker's turn running");
+    push("auto");
+    await until(() => ended.length === 1, "the Worker's end");
+    assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig(f.h.host.workerParent("agent-1")!.launchConfig)), undefined, "the parent's session still runs on All Access");
+
+    const again = await apiStart(workers, { target: "#general:aaaa1111", runtime: "claude", brief: "HOLD" });
+    assert.equal(again.status, 403);
+    assert.match(String(again.body.error), /^Worker not started: you run in Codex Auto mode, .* a Worker on claude would run without that limit/u);
+    assert.equal(workers.listWorkers("agent-1").length, 0, "nothing started");
+
+    const launches = f.workerLaunches.length;
+    const own = await apiStart(workers, { target: "#general:bbbb2222" });
+    assert.equal(own.status, 200, JSON.stringify(own.body));
+    assert.equal(own.body.runtime, "codex");
+    const config = f.workerLaunches[launches]!.ctx.config;
+    assert.equal(runtimeConfigCodexAccess(hydrateRuntimeConfig(config)), "auto", "the new Codex Worker launches in the access the parent took");
+    // ...and the next push keeps it: it already runs within Auto.
+    push("auto", {}, 3);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(workers.listWorkers("agent-1").map((row) => row.name), ["w2"]);
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("S-8: a parent on another runtime that has taken a Codex config with an access choice starts no Worker until it restarts into it", async () => {
+  const f = await fixture();
+  const { workers } = codexHost(f, {
+    parent: (agentId) => {
+      const parent = f.h.host.workerParent(agentId);
+      return parent && { ...parent, runtimeId: "grok", taken: { runtime: "codex", codexAccess: "auto" } };
+    },
+  });
+  try {
+    const answer = await apiStart(workers, { target: "#general:aaaa1111" });
+    assert.deepEqual([answer.status, answer.body.error], [403, "Worker not started: you were switched to Codex Auto mode and haven't restarted into it yet; a Worker started now would run outside it, so this Computer won't start it.\nSend the brief again on stdin or --brief-file.\nNext, end your turn: you restart into it once idle, and can start the Worker then."]);
+    assert.equal(f.workerLaunches.length, 0);
+  } finally {
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("#40 --cwd on Codex Auto (Tenny, bc8430d7): the answer and the frame say it can change files there but not commit; All Access says nothing", async () => {
+  const outside = realpathSync(mkdtempSync(path.join(os.tmpdir(), "raft-cwd-codex-")));
+  try {
+    for (const codexAccess of ["auto", undefined] as const) {
+      const f = await fixture({ parentConfig: codexParent(codexAccess) });
+      const { workers } = codexHost(f);
+      try {
+        const answer = await apiStart(workers, { target: "#general:aaaa1111", cwd: outside });
+        assert.equal(answer.status, 200, JSON.stringify(answer.body));
+        assert.equal(answer.body.cwd, outside);
+        assert.equal(answer.body.cwdNoCommit, codexAccess === "auto" ? true : undefined);
+        await until(() => f.workerInputs.length > 0, "the Worker's first input");
+        assert.equal(f.workerInputs[0]!.includes(`\nYou can change files in ${outside} but cannot commit there: this runtime's sandbox keeps the repository's own data read-only. Do not try to commit; report what you changed with raft worker report --kind delivered, naming the files, and @${f.parentLaunch.ctx.config.name} commits.\n`), codexAccess === "auto", String(codexAccess));
+      } finally {
+        await workers.stopAll();
+        await f.cleanup();
+      }
+    }
+  } finally {
+    rmSync(outside, { recursive: true, force: true });
   }
 });

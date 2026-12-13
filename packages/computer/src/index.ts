@@ -40,7 +40,7 @@ import {
 } from "./shellEnvCapture";
 import { compareRealFiles, type ResolveRealPath } from "./realFileIdentity";
 import { resolveSelfExec, selfExecHostFromProcess } from "@botiverse/raft-shared/src/selfExec";
-import { runContextViewRestoreChildEntry, runRuntimeDetectionChildEntry } from "./runtimeDetectionEntry";
+import { runContextViewRestoreChildEntry, runPiModelDetectionChildEntry, runRuntimeDetectionChildEntry } from "./runtimeDetectionEntry";
 import { installSystemCaTrust } from "@botiverse/raft-shared/src/systemTrust";
 
 export { SHELL_ENV_STATE_ENV_VAR };
@@ -209,6 +209,10 @@ export async function bootstrapThenRun(
   // `<exe> __restore-context-view`: one View Context restore, out of the daemon's heap.
   if (argv[2] === "__restore-context-view") {
     process.exitCode = await runContextViewRestoreChildEntry();
+    return;
+  }
+  if (argv[2] === "__detect-pi-models") {
+    process.exitCode = await runPiModelDetectionChildEntry();
     return;
   }
   if (argv[2] === "__detect-runtimes") {

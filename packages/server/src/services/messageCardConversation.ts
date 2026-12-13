@@ -93,15 +93,12 @@ export async function resolveCardMessageForSender(input: {
   /** The acting agent's credential Server. */
   serverId: string;
   agentId: string;
-  /** A route's extra condition on the conversation (the agent API's assistant confinement). */
-  alsoRequire?: (conversationId: string) => Promise<boolean>;
 }): Promise<{ message: CardMessage; conversation: CardMessageConversation } | null> {
   const resolved = await messageService.resolveMessageIdVisibleToAgent(input.serverId, input.agentId, input.messageId);
   if (!resolved.ok) return null;
   const conversation = await resolveCardMessageConversation(resolved.message.channelId, input.serverId);
   if (!conversation) return null;
   if (!await channelService.canAgentAccessChannel(conversation.conversationId, input.agentId)) return null;
-  if (input.alsoRequire && !await input.alsoRequire(conversation.conversationId)) return null;
   if (isBehindHistoryWindow(resolved.message.createdAt, await getServerHistoryWindowForRead(input.serverId))) return null;
   return { message: resolved.message, conversation };
 }

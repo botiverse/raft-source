@@ -2,6 +2,7 @@ import { z } from "zod";
 import { lazySchema } from "./lazySchema";
 import { agentMigrationUserIgnoreAdditionsReceiptSchema } from "./agentMigrationUserIgnore";
 import type { RuntimePreflightResult } from "./runtimePreflight";
+import { AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ENTRIES, AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS } from "./agentMigrationResumable";
 
 export const AGENT_MIGRATION_STATES = [
   "provisioning",
@@ -18,6 +19,21 @@ export const AGENT_MIGRATION_STATES = [
   "aborted",
   "failed",
 ] as const;
+
+// Above every schema that reads it (lazySchema.test.ts builds each schema; a later const is in its TDZ).
+export const AGENT_MIGRATION_PRECOPY_ABANDONED_REASONS = [
+  "deadline", "upload_failed", "target_failed", "reprovisioned", "source_restart", "fs_unsupported", "error",
+] as const;
+export type AgentMigrationPrecopyAbandonedReason = (typeof AGENT_MIGRATION_PRECOPY_ABANDONED_REASONS)[number];
+/** The transfer summary's `precopy` counts of a move that used pass 1 (PLAN-twopass PR 6): all present or none. */
+export const AGENT_MIGRATION_PRECOPY_SUMMARY_COUNT_KEYS = [
+  "keptFileCount", "keptBytes", "resentFileCount", "resentBytes", "deletedCount",
+] as const;
+/** Why a target could not stage pass 1 (POST /resumable/precopy/target-failed): the step that failed. */
+export const AGENT_MIGRATION_PRECOPY_TARGET_FAILURE_REASONS = [
+  "control_invalid", "download_failed", "decrypt_failed", "extract_failed", "report_failed",
+] as const;
+export type AgentMigrationPrecopyTargetFailureReason = (typeof AGENT_MIGRATION_PRECOPY_TARGET_FAILURE_REASONS)[number];
 
 /**
  * #proj-raft-computer:#135: why a `completed` Computer move's agent could not
@@ -59,6 +75,19 @@ export const MAX_AGENT_MIGRATION_TRANSFER_BYTES = MAX_AGENT_MIGRATION_TRANSPORT_
 export const MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT = 1_000_000;
 /** How many unreadable paths a transfer summary names (`skippedUnreadable.paths`); the count covers the rest. */
 export const MAX_AGENT_MIGRATION_SKIPPED_UNREADABLE_PATHS = 20;
+/** Most paths a transfer summary names as the largest it moved (`includedLargest`). */
+export const MAX_AGENT_MIGRATION_INCLUDED_LARGEST = 10;
+/**
+ * Phase 0 measurement (#wg-agent-migration:#32 §00.6 (3) step 1): bounds of
+ * the summary's `changeMeasure`, `classBytes` and `hashMeasure`. A count of
+ * files is at most this (both listings of a workspace near the entry limit,
+ * and regenerable directories, may hold more than a move carries).
+ */
+export const MAX_AGENT_MIGRATION_MEASURE_FILE_COUNT = 10_000_000;
+/** Longest duration a Phase 0 measure reports (a migration lasts hours at most). */
+export const MAX_AGENT_MIGRATION_MEASURE_MS = 7 * 24 * 60 * 60 * 1000;
+/** The ctime look-back windows of `changeMeasure.lookback`, in minutes, in this order. */
+export const AGENT_MIGRATION_CHANGE_LOOKBACK_MINUTES = [5, 10, 20, 30, 60] as const;
 /** How many ignore-file lines a transfer summary names (`ignoreLinesNotApplied.lines`); the count covers the rest. */
 export const MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED = 10;
 /** Most ignore-file lines a transfer summary counts as not applied (`ignoreLinesNotApplied.count`). */
@@ -67,9 +96,11 @@ export const MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_COUNT = 1_000_000;
 export const MAX_AGENT_MIGRATION_IGNORE_LINE_CHARS = 512;
 /**
  * Why an ignore-file line is not applied: `pattern` a pattern the reader does
- * not support (`[...]`, `!`, a backslash, `**` in the middle, any pattern in
- * `.raftmigrateignore`), `unsafe` a path outside the workspace, `too_broad` a
- * pattern of nothing but wildcards and dots (`*`, `**\/*`, `*\/*`, `*.*`), `always_moved` a line
+ * not support (`!`, a backslash, `**` in the middle, an unterminated or
+ * nested `[...]` class; on Computers before `[...]` classes were read, any
+ * class, and any pattern in `.raftmigrateignore`), `unsafe` a path outside the
+ * workspace, `too_broad` a pattern of nothing but wildcards, classes and dots
+ * (`*`, `**\/*`, `*\/*`, `*.*`, `[a-z]*`), `always_moved` a line
  * that can only name what always moves (MEMORY.md, notes/, the ignore files,
  * .raft/activity), `limit` past the number of pattern lines read per file.
  */
@@ -80,6 +111,19 @@ export type AgentMigrationIgnoreLineSource = (typeof AGENT_MIGRATION_IGNORE_LINE
 
 const boundedTransferCountSchema = lazySchema("boundedTransferCountSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_TRANSFER_FILE_COUNT));
 const boundedExcludedCountSchema = lazySchema("boundedExcludedCountSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_EXCLUDED_REGENERABLE_COUNT));
+
+const measureCountSchema = lazySchema("agentMigrationMeasureCountSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_MEASURE_FILE_COUNT));
+const measureBytesSchema = lazySchema("agentMigrationMeasureBytesSchema", () => z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER));
+const measureMsSchema = lazySchema("agentMigrationMeasureMsSchema", () => z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_MEASURE_MS));
+const measureMovedClassSchema = lazySchema("agentMigrationMeasureMovedClassSchema", () => z.object({
+  fileCount: boundedTransferCountSchema,
+  bytes: z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_TRANSFER_BYTES),
+}).strict());
+const measureClassSchema = lazySchema("agentMigrationMeasureClassSchema", () => z.object({
+  fileCount: measureCountSchema,
+  bytes: measureBytesSchema,
+  partial: z.literal(true).optional(),
+}).strict());
 
 const agentMigrationIgnoredSourceTotalsSchema = lazySchema("agentMigrationIgnoredSourceTotalsSchema", () => z.object({
   count: boundedExcludedCountSchema,
@@ -92,7 +136,7 @@ const agentMigrationIgnoredSourceTotalsSchema = lazySchema("agentMigrationIgnore
  * once, in the first source that matched in the order userFile
  * (`.raftbackupignore.user`) > agentFile (`.raftbackupignore`) > legacyFile
  * (`.raftmigrateignore`); it is additionally counted in `wildcard` when that
- * match came through a pattern line (`**`-prefixed, or with `*` / `?`). Only a Computer that saw the
+ * match came through a pattern line (`**`-prefixed, or with `*`, `?` or `[...]`). Only a Computer that saw the
  * Server advertise SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1 sends it.
  */
 export const agentMigrationIgnoredBySourceSchema = lazySchema("agentMigrationIgnoredBySourceSchema", () => z.object({
@@ -162,6 +206,107 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
       reason: z.enum(AGENT_MIGRATION_IGNORE_LINE_NOT_APPLIED_REASONS),
     }).strict()).min(1).max(MAX_AGENT_MIGRATION_IGNORE_LINES_NOT_APPLIED_LISTED),
   }).strict().optional(),
+  // The largest paths that moved, so the agent sees what it carries: the
+  // largest top-level paths, then the largest paths one level inside the
+  // largest top-level directory (`work/x/`), by uncompressed bytes. A
+  // directory ends in `/`; a name that looks like a secret reads `other/`.
+  // Only a Computer that saw the Server advertise
+  // SERVER_CAPABILITY_MIGRATION_INCLUDED_LARGEST_V1, for a target that
+  // advertises AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY, sends it.
+  includedLargest: z.array(z.object({
+    path: z.string().min(1).max(4096),
+    bytes: z.number().int().nonnegative().max(MAX_AGENT_MIGRATION_TRANSFER_BYTES),
+    fileCount: boundedTransferCountSchema,
+  }).strict()).min(1).max(MAX_AGENT_MIGRATION_INCLUDED_LARGEST).optional(),
+  // Phase 0 measurement only (#wg-agent-migration:#32 §00.6 (3) step 1): what
+  // moves, when the agent stops and what the target receives are unchanged.
+  // Only a Computer that saw the Server advertise
+  // SERVER_CAPABILITY_MIGRATION_PHASE0_MEASURE_V1, for a target that
+  // advertises AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY, sends them.
+  //
+  // `changeMeasure`: how much the workspace changed between the listing of the
+  // size check before the agent stopped and the packing listing after it
+  // (path, type, size, mtime, ctime, inode compared). `windowMs` is the time
+  // between the end of the first listing and the start of packing.
+  // `renamedLikely*` are new paths whose inode was a deleted path's (counted
+  // in new and deleted too). `changedLargest` folds changed and new bytes like
+  // `includedLargest`. `lookback` counts the moved entries whose ctime is within
+  // each window before packing started. `finishMs`: how long the compare took
+  // to finish once packing ended (the rest of the first listing read for
+  // deletions, the renames matched); that step is inside the downtime.
+  changeMeasure: z.object({
+    windowMs: measureMsSchema,
+    finishMs: measureMsSchema.optional(),
+    changedFileCount: measureCountSchema,
+    changedBytes: measureBytesSchema,
+    newFileCount: measureCountSchema,
+    newBytes: measureBytesSchema,
+    deletedFileCount: measureCountSchema,
+    renamedLikelyFileCount: measureCountSchema,
+    renamedLikelyBytes: measureBytesSchema,
+    changedLargest: z.array(z.object({
+      path: z.string().min(1).max(4096),
+      bytes: measureBytesSchema,
+      fileCount: measureCountSchema,
+    }).strict()).max(MAX_AGENT_MIGRATION_INCLUDED_LARGEST),
+    lookback: z.array(z.object({
+      minutes: z.literal(AGENT_MIGRATION_CHANGE_LOOKBACK_MINUTES),
+      fileCount: measureCountSchema,
+      bytes: measureBytesSchema,
+    }).strict()).length(AGENT_MIGRATION_CHANGE_LOOKBACK_MINUTES.length),
+  }).strict().optional(),
+  // Bytes and files per class (§00.2): `regenerable` and `ignored` were left
+  // behind (`partial`: sizing stopped before it was done, so a lower bound);
+  // `gitMetadata` (inside any `.git` directory, or a worktree's `.git` file)
+  // and `unique` (everything else) moved and add up to the included totals.
+  classBytes: z.object({
+    regenerable: measureClassSchema,
+    ignored: measureClassSchema,
+    gitMetadata: measureMovedClassSchema,
+    unique: measureMovedClassSchema,
+  }).strict().optional(),
+  // sha256 of every moved regular file's bytes, taken inline while packing
+  // read them (no second read): how many bytes and files, and the time spent
+  // in hashing (ms, summed over files).
+  hashMeasure: z.object({
+    bytes: measureBytesSchema,
+    fileCount: measureCountSchema,
+    ms: measureMsSchema,
+  }).strict().optional(),
+  // Two-pass move (#wg-agent-migration:#32 §C9): whether this move's bundle
+  // builds on a pass 1 (`used`), or the source gave pass 1 up and moved the
+  // workspace in one pass (`used: false` and why). Only a source whose lease
+  // carried `precopy` (so its target advertises
+  // AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY), seeing the Server advertise
+  // SERVER_CAPABILITY_MIGRATION_PRECOPY_V1, sends it.
+  //
+  // With `used: true`, what pass 2 came to (PLAN-twopass PR 6; all five or
+  // none, and never with `used: false`): `keptFileCount` / `keptBytes` are
+  // the files and symlinks the target already had from pass 1 and kept
+  // unchanged (copied ahead while the agent ran); `resentFileCount` /
+  // `resentBytes` are the ones sent again after the stop (changed or new);
+  // `deletedCount` the pass-1 paths the target removed. Kept plus resent is
+  // the workspace that moved; `includedFileCount` / `includedBytes` stay the
+  // bundle's own entries (pass 2 only), which the Server checks against the
+  // control's archive. A target that advertises
+  // AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY has these keys in its strict
+  // schema from the first released Computer that advertises it.
+  precopy: z.object({
+    used: z.boolean(),
+    abandonedReason: z.enum(AGENT_MIGRATION_PRECOPY_ABANDONED_REASONS).optional(),
+    keptFileCount: measureCountSchema.optional(),
+    keptBytes: measureBytesSchema.optional(),
+    resentFileCount: measureCountSchema.optional(),
+    resentBytes: measureBytesSchema.optional(),
+    deletedCount: measureCountSchema.optional(),
+  }).strict().refine((precopy) => precopy.used === (precopy.abandonedReason === undefined), {
+    message: "abandonedReason is required when pass 1 was given up, and only then",
+  }).refine((precopy) => {
+    const counts = AGENT_MIGRATION_PRECOPY_SUMMARY_COUNT_KEYS.filter((key) => precopy[key] !== undefined).length;
+    return counts === 0 || (precopy.used && counts === AGENT_MIGRATION_PRECOPY_SUMMARY_COUNT_KEYS.length);
+  }, {
+    message: "pass 2's counts come all together, and only when pass 1 was used",
+  }).optional(),
 }).strict().superRefine((summary, ctx) => {
   const categorized = Object.values(summary.excludedRegenerableByCategory)
     .reduce((total, count) => total + count, 0);
@@ -191,6 +336,26 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
       code: "custom",
       path: ["excludedIgnoredPartial"],
       message: "excludedIgnoredPartial requires excludedIgnored",
+    });
+  }
+  const lookback = summary.changeMeasure?.lookback;
+  if (lookback && lookback.some((window, index) => window.minutes !== AGENT_MIGRATION_CHANGE_LOOKBACK_MINUTES[index])) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["changeMeasure", "lookback"],
+      message: "changeMeasure.lookback must list each window once, in order",
+    });
+  }
+  const classBytes = summary.classBytes;
+  if (
+    classBytes
+    && (classBytes.gitMetadata.bytes + classBytes.unique.bytes !== summary.includedBytes
+      || classBytes.gitMetadata.fileCount + classBytes.unique.fileCount !== summary.includedFileCount)
+  ) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["classBytes"],
+      message: "classBytes.gitMetadata and classBytes.unique must add up to the included totals",
     });
   }
   const bySource = summary.excludedIgnoredBySource;
@@ -225,6 +390,25 @@ export const agentMigrationTransferSummarySchema = lazySchema("agentMigrationTra
     }
   }
 }));
+
+/**
+ * The workspace a move put on the target. For a two-pass move with pass 2's
+ * counts (PLAN-twopass PR 6) that is what the target kept from pass 1 plus
+ * what was sent again: `includedFileCount` / `includedBytes` are only pass
+ * 2's bundle there. Every reader that means "how big is this workspace"
+ * (receipt, near-limit check, readiness, migration log, retry comparison)
+ * goes through this.
+ */
+export function agentMigrationMovedTotals(
+  summary: Pick<AgentMigrationTransferSummary, "includedFileCount" | "includedBytes" | "precopy">,
+): { fileCount: number; bytes: number } {
+  const precopy = summary.precopy;
+  if (precopy?.used && precopy.keptFileCount !== undefined && precopy.resentFileCount !== undefined
+    && precopy.keptBytes !== undefined && precopy.resentBytes !== undefined) {
+    return { fileCount: precopy.keptFileCount + precopy.resentFileCount, bytes: precopy.keptBytes + precopy.resentBytes };
+  }
+  return { fileCount: summary.includedFileCount, bytes: summary.includedBytes };
+}
 
 export type AgentMigrationTransferSummary = z.infer<typeof agentMigrationTransferSummarySchema>;
 
@@ -281,6 +465,66 @@ export const agentMigrationSourceDrainProgressReportSchema = lazySchema("agentMi
   drainUntil: z.string().max(64),
   waitingFor: z.string().max(64).optional(),
 }).strict());
+
+/**
+ * Body of POST /resumable/precopy/begin and /resumable/precopy/end (source
+ * only, #wg-agent-migration:#32 §C2): the source starts pass 1 (begin), and
+ * is done with it (end) before it drains and stops the agent. `outcome` on
+ * end: `staged` (the target has pass 1) or `abandoned` (the move goes single
+ * pass; `abandonedReason` says why). Sent only for a migration whose lease
+ * carries `precopy`.
+ */
+export const agentMigrationPrecopyBeginSchema = lazySchema("agentMigrationPrecopyBeginSchema", () => z.object({
+  migrationGeneration: z.string().min(1).max(512),
+}).strict());
+
+export const agentMigrationPrecopyEndSchema = lazySchema("agentMigrationPrecopyEndSchema", () => z.object({
+  migrationGeneration: z.string().min(1).max(512),
+  outcome: z.enum(["staged", "abandoned"]),
+  abandonedReason: z.enum(AGENT_MIGRATION_PRECOPY_ABANDONED_REASONS).optional(),
+}).strict().refine((body) => (body.outcome === "abandoned") === (body.abandonedReason !== undefined), {
+  message: "abandonedReason is required for an abandoned pass 1 and only then",
+}));
+
+export type AgentMigrationPrecopyEnd = z.infer<typeof agentMigrationPrecopyEndSchema>;
+
+/**
+ * Body of POST /resumable/precopy/target-staged (target only): the target
+ * downloaded pass 1 and extracted it into its precopy staging; names the
+ * pass-1 control it staged (the sha256 /precopy/control returned).
+ */
+export const agentMigrationPrecopyTargetStagedSchema = lazySchema("agentMigrationPrecopyTargetStagedSchema", () => z.object({
+  migrationGeneration: z.string().min(1).max(512),
+  controlSha256: z.string().regex(/^[0-9a-f]{64}$/),
+}).strict());
+
+/**
+ * Body of POST /resumable/precopy/target-failed (target only): the target
+ * could not stage pass 1 (`reason`: the step that failed). The Server ends
+ * pass 1 as /precopy/end abandoned would (trace reason `target_failed`), so
+ * the source, polling for target-staged, moves the workspace in one pass now
+ * instead of at its wait's end. A target that staged it already is not undone.
+ */
+export const agentMigrationPrecopyTargetFailedSchema = lazySchema("agentMigrationPrecopyTargetFailedSchema", () => z.object({
+  migrationGeneration: z.string().min(1).max(512),
+  reason: z.enum(AGENT_MIGRATION_PRECOPY_TARGET_FAILURE_REASONS),
+}).strict());
+
+/**
+ * Body of POST /resumable/precopy/retransmit-request (target only,
+ * PLAN-twopass PR 5): the final-manifest entries (by index) the target's
+ * merged staging does not match, for round `round`.
+ */
+export const agentMigrationPrecopyRetransmitRequestSchema = lazySchema("agentMigrationPrecopyRetransmitRequestSchema", () => z.object({
+  migrationGeneration: z.string().min(1).max(512),
+  round: z.number().int().min(1).max(AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS),
+  finalManifestSha256: z.string().regex(/^[0-9a-f]{64}$/),
+  entries: z.array(z.number().int().min(0).max(2 ** 31 - 1)).min(1).max(AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ENTRIES),
+}).strict().refine((body) => body.entries.every((entry, index) => index === 0 || entry > body.entries[index - 1]!), {
+  message: "entries must be strictly increasing",
+}));
+
+export type AgentMigrationPrecopyRetransmitRequest = z.infer<typeof agentMigrationPrecopyRetransmitRequestSchema>;
 
 /** What the Server stores for a draining source (`agent_migrations.source_build_progress`, until quiesce or the first build report). */
 export type AgentMigrationSourceDrainRecord = {

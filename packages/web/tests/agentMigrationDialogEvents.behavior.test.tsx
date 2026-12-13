@@ -28,7 +28,7 @@ const TARGET_ID = "5a6b7c8d-9e0f-4a1b-8c3d-4e5f60718293";
 const OFFLINE_ID = "6b7c8d9e-0f1a-4b2c-9d4e-5f6071829304";
 
 const agent = { id: AGENT_ID, name: "atlas", displayName: "Atlas", runtime: "custom", machineId: SOURCE_ID, executionMode: "byoc" } as unknown as Agent;
-const machine = (id: string, name: string, status: string) => ({ id, name, status, runtimes: [], isComputer: true }) as unknown as Machine;
+const machine = (id: string, name: string, status: string) => ({ id, name, status, runtimes: ["custom"], isComputer: true }) as unknown as Machine;
 const machines = [machine(SOURCE_ID, "Source", "online"), machine(TARGET_ID, "Target", "online"), machine(OFFLINE_ID, "Asleep", "offline")];
 
 const onClose = vi.fn();

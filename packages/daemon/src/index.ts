@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { DaemonCore, DAEMON_CLI_USAGE, parseDaemonCliArgs } from "./core";
 import { CONTEXT_VIEW_RESTORE_CHILD_MODE, runContextViewRestoreChildMain } from "./agentContextView/contextViewRestoreChild";
+import { PI_MODEL_DETECTION_CHILD_MODE, runPiModelDetectionChildMain } from "./piModelDetectionChild";
 import { RUNTIME_DETECTION_CHILD_MODE, runRuntimeDetectionChildMain } from "./runtimeDetectionChild";
 import { privacyModeFromEnv } from "@botiverse/raft-shared";
 import { installSystemCaTrust } from "@botiverse/raft-shared/src/systemTrust";
@@ -9,6 +10,8 @@ import { installSystemCaTrust } from "@botiverse/raft-shared/src/systemTrust";
 // daemon spawns for one runtime detection round (streams JSON lines, exits).
 if (process.argv[2] === CONTEXT_VIEW_RESTORE_CHILD_MODE) {
   void runContextViewRestoreChildMain().then((code) => process.exit(code));
+} else if (process.argv[2] === PI_MODEL_DETECTION_CHILD_MODE) {
+  void runPiModelDetectionChildMain().then((code) => process.exit(code));
 } else if (process.argv[2] === RUNTIME_DETECTION_CHILD_MODE) {
   void runRuntimeDetectionChildMain().then((code) => process.exit(code));
 } else {

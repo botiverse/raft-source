@@ -5,11 +5,15 @@ import { JointChannelAccessChangedError, lockJointPostingAuthority } from "../li
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { oauthClientInstalls, serverAgentMembers, channelAgents, appBotBindings } from "../db/schema";
+import { oauthClientInstalls, serverAgentMembers, channelAgents, appBotBindings, jointChannels, jointChannelServers, messages } from "../db/schema";
+import { asServerId } from "@botiverse/raft-shared";
+import { ForwardPersistenceError, persistForwardBundle, type InternalForwardBundleMetadata } from "../services/attachmentForwardService";
+import { buildForwardedBundleMetadata } from "../services/messageForwardService";
+import { createMessage } from "../services/messageService";
 import { createOAuthClient } from "../services/oauthService";
 import { createManagedAppBot } from "../services/appBotIdentityService";
 import { mintAgentCredential, MANAGED_APP_BOT_CAPABILITIES } from "../services/agentCredentialService";
-import { addAgent, canAgentPostToChannel } from "../services/channelService";
+import { addAgent, canAgentPostToChannel, createChannel, getOrCreateThreadForChannel } from "../services/channelService";
 import { createServer, headers, installFakeIo, seedUser, fetchWithRetiredJointEntry } from "./channels.api.fixtures";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -80,4 +84,77 @@ test("a joined App Bot can send in a joint channel without ordinary server membe
   await db.delete(channelAgents).where(and(eq(channelAgents.channelId, targetChannel.id), eq(channelAgents.agentId, bot.agentId)));
   await assert.rejects(check(), JointChannelAccessChangedError);
   assert.equal(await listed(), undefined);
+});
+
+test("a joined App Bot forwards from a joint thread; once out of the entry it is refused at commit as source_not_member", async ({ app }) => {
+  const suffix = randomUUID().slice(0, 8);
+  const hostOwner = await seedUser(`bot-jfwd-host-${suffix}@slock.test`, `bot-jfwd-host-${suffix}`);
+  const targetOwner = await seedUser(`bot-jfwd-target-${suffix}@slock.test`, `bot-jfwd-target-${suffix}`);
+  const host = await createServer("Bot joint forward host", `bot-jfwd-host-${suffix}`, hostOwner.id);
+  const target = await createServer("Bot joint forward target", `bot-jfwd-target-${suffix}`, targetOwner.id);
+  const hostToken = await tokenForHuman(hostOwner.email);
+  const targetToken = await tokenForHuman(targetOwner.email);
+  const channelName = `bot-jfwd-${suffix}`;
+  const created = await fetchWithRetiredJointEntry(`${app.baseUrl}/api/channels`, {
+    method: "POST", headers: headers(hostToken, host.id),
+    body: JSON.stringify({ name: channelName, visibility: "joint", targetServerSlug: target.slug,
+      invitedPeople: [`@${targetOwner.name}`] }),
+  });
+  assert.equal(created.status, 200);
+  const hostChannel = await created.json() as { jointInvite: { id: string } };
+  const accepted = await fetch(`${app.baseUrl}/api/channels/joint-invites/${hostChannel.jointInvite.id}/accept`, {
+    method: "POST", headers: headers(targetToken, target.id),
+  });
+  assert.equal(accepted.status, 200);
+  const targetChannel = await accepted.json() as { id: string };
+  const client = await createOAuthClient({ serverId: target.id, createdByUserId: targetOwner.id,
+    clientId: `bot-jfwd-app-${suffix}`, name: "Joint Forward Bot", enableBot: true });
+  const db = getDb();
+  const [install] = await db.insert(oauthClientInstalls).values({ serverId: target.id,
+    clientId: client.client.id, installedByUserId: targetOwner.id, status: "active", botGrant: "granted" }).returning();
+  const bot = await db.transaction(tx => createManagedAppBot(tx, { installId: install!.id, serverId: target.id }));
+  await addAgent(targetChannel.id, bot.agentId);
+  const credential = await mintAgentCredential({ agentId: bot.agentId, scopes: MANAGED_APP_BOT_CAPABILITIES,
+    name: "joint-forward", issuedVia: "app", createdByUserId: null });
+  installFakeIo(app.app);
+
+  // A thread in the joint, its reply forwarded into an ordinary channel the
+  // bot is in (into the joint channel itself, the destination's
+  // lockJointPostingAuthority would already admit the shared entry).
+  const elsewhere = await createChannel(target.id, `bot-jfwd-elsewhere-${suffix}`);
+  await addAgent(elsewhere.id, bot.agentId);
+  const [joint] = await db.select({ canonicalChannelId: jointChannels.canonicalChannelId }).from(jointChannelServers)
+    .innerJoin(jointChannels, eq(jointChannels.id, jointChannelServers.jointChannelId))
+    .where(eq(jointChannelServers.localChannelId, targetChannel.id));
+  const root = await createMessage(joint!.canonicalChannelId, "user", targetOwner.id, "joint plan");
+  const thread = await getOrCreateThreadForChannel(targetChannel.id, root.id, targetOwner.id, "user");
+  const reply = await createMessage(thread.canonicalThreadChannelId, "user", targetOwner.id, "joint reply");
+  const forwarded = await fetch(`${app.baseUrl}/internal/agent-api/messages/forward`, {
+    method: "POST", headers: { Authorization: `Bearer ${credential.apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ messages: [reply.id], targets: [`#${elsewhere.name}`], requestId: randomUUID() }),
+  });
+  const forwardBody = await forwarded.json() as { results?: Array<{ status: string }> };
+  assert.equal(forwarded.status, 200, JSON.stringify(forwardBody));
+  assert.deepEqual(forwardBody.results?.map((result) => result.status), ["sent"], JSON.stringify(forwardBody));
+  const sentBefore = (await db.select().from(messages).where(eq(messages.channelId, elsewhere.id))).length;
+
+  // Out of the joint entry after the pre-flight: refused at commit, nothing written.
+  const serverId = asServerId(target.id);
+  const metadata = await buildForwardedBundleMetadata({ serverId, forwarderAgentId: bot.agentId, sourceMessageIds: [reply.id] });
+  await db.delete(channelAgents).where(and(eq(channelAgents.channelId, targetChannel.id), eq(channelAgents.agentId, bot.agentId)));
+  await assert.rejects(
+    () => persistForwardBundle({
+      destinationStorageChannelId: elsewhere.id,
+      destinationRequestChannelId: elsewhere.id,
+      senderType: "agent",
+      senderId: bot.agentId,
+      content: "Should fail joint source fence",
+      randomId: `bot-jfwd-${randomUUID()}`,
+      sourceMessageIds: [reply.id],
+      requestServerId: serverId,
+      metadata: { ...metadata, destinationTargetId: elsewhere.id } as InternalForwardBundleMetadata,
+    }),
+    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed" && err.reason === "source_not_member",
+  );
+  assert.equal((await db.select().from(messages).where(eq(messages.channelId, elsewhere.id))).length, sentBefore);
 });

@@ -18,7 +18,7 @@ import { extractQuoteReplyPreviewText, PLAN_CONFIG } from "@botiverse/raft-share
 import { useSavedStore } from "../../store/savedStore";
 import type { SavedEntry } from "../../store/savedStore";
 import { useAgentStore } from "../../store/agentStore";
-import { useLoungeTitleForChannel } from "../agent/agentLounge";
+import { useChannelDisplayNameOf } from "../agent/channelDisplayName";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { useThreadStore } from "../../store/threadStore";
@@ -80,10 +80,16 @@ const SavedItem = memo(function SavedItem({ entry, onOpenEntry, onRemoveMessage,
     ? entry.parentChannelName
     : entry.channelName;
   // An agent's Lounge is named after its agent; the server's name for it is a reserved slug.
-  const loungeTitle = useLoungeTitleForChannel(isDm ? null : inParent ? entry.parentChannelId : entry.channelId);
+  const sourceChannel = useChannelDisplayNameOf(isDm ? null : {
+    id: inParent ? entry.parentChannelId : entry.channelId,
+    name: sourceChannelName ?? "",
+  });
+  // A channel the entry has no name for (and no Lounge) reads as unknown, never a bare `#`.
   const channelLabel = isDm
     ? `@${entry.senderName || entry.senderId}`
-    : loungeTitle ?? `#${sourceChannelName}`;
+    : sourceChannel && (sourceChannel.isLounge || sourceChannelName)
+      ? sourceChannel.label
+      : formatMessage({ id: "task.properties.unknownChannel" });
 
   const senderAgent = entry.senderType === "agent"
     ? agents.find((a) => a.id === entry.senderId)

@@ -41,8 +41,13 @@ export type RuntimeFormV2State =
       status: "ready";
       form: ParsedRuntimeFormV2;
       sources: RuntimeFormV2Sources;
-      /** `option_source.status`: re-request one source with `?refresh=1`. */
-      retrySource?: (sourceId: string) => void;
+      /**
+       * `option_source.status`: re-request one source. Defaults to `force: true`
+       * (`?refresh=1`, bypassing cache); a Retry after a `stale` / `probe_timeout`
+       * answer passes `{ force: false }` so a late-completing or still-running
+       * probe is picked up instead of restarting another slow probe (#proj-runtime:#157).
+       */
+      retrySource?: (sourceId: string, options?: { force?: boolean }) => void;
       /** Sources being re-requested right now. */
       retryingSourceIds?: readonly string[];
     }
@@ -267,7 +272,7 @@ export function useRuntimeFormV2(
             },
           );
       };
-      const retrySource = (sourceId: string) => reloadSource(sourceId, true);
+      const retrySource = (sourceId: string, options?: { force?: boolean }) => reloadSource(sourceId, options?.force ?? true);
       setState({ requestKey, value: { ...loaded, retrySource } });
       if (Object.values(loaded.sources).some(answeredLiveModels)) refreshModelLabelCatalogAfterLiveDetect(serverId);
     };

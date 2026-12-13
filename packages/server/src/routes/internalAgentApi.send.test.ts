@@ -1090,7 +1090,7 @@ test("agent-api send cannot enumerate a hidden human directory through mention r
       seenUpToSeq: orphaned.body.messageSeq,
     });
     assert.equal(deleted.status, 401, "soft-deleted agents must be rejected before send");
-    assert.equal(deleted.body.error, "Invalid agent credential");
+    assert.equal(deleted.body.code, "agent_credential_revoked");
 });
 
 test("agent-api send returns authored mention handles that resolved to no visible target", async ({ app }) => {
@@ -1207,6 +1207,15 @@ test("agent-api send records route breakdown trace events", async ({ app }) => {
       && candidate.attrs?.query_name === "messages.insert"
     );
     assert.ok(insertSpan, "expected request-linked messages.insert child span");
+    // #proj-deploy:#64: pre-insert phases and the delivery are timed as
+    // request-child spans that carry no content and own no events.
+    for (const phase of ["send.sender_load", "send.resolve_target", "send.writability", "send.admission", "send.freshness", "send.attention", "send.broadcast_and_deliver"]) {
+      const phaseSpan = sink.getAllSpans().find((candidate) => candidate.name === phase && candidate.context.parentSpanId === span.context.spanId);
+      assert.ok(phaseSpan, `expected request-linked ${phase} span`);
+      assert.equal(phaseSpan.status, "ok");
+      assert.equal(phaseSpan.events.length, 0);
+      assert.equal(JSON.stringify(phaseSpan.attrs).includes("agent-api trace reply"), false);
+    }
     assert.equal(insertSpan.attrs?.phase, "message_persist");
     assert.equal(insertSpan.attrs?.sender_type, "agent");
     assert.equal(insertSpan.attrs?.outcome, "success");

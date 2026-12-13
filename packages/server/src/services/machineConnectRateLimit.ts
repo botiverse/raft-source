@@ -206,11 +206,14 @@ export async function cachedMachineConnectRejection(fingerprint: string, nowMs =
 
 /**
  * A key whose Computer was just refused on `ready` for being below the
- * built-in version floor (agentOrchestrator refuseUnsupportedComputerAtReady).
+ * built-in version floor, or for naming no valid daemon instance (ready
+ * admission; agentOrchestrator refuseUnsupportedComputerAtReady).
  * Daemons reset their reconnect backoff when a socket opens, so an open-then-
- * close at `ready` would bring them back within ~2.5 s; for this long their
+ * close at `ready` would bring them back within ~2.5 s. A version-refused
+ * socket is therefore parked (kept open; parkedRefusedConnections.ts), and
+ * an instance-id one closed; once either socket is gone, for this long their
  * handshake is answered 409 `computer_version_unsupported` before any
- * verification instead, which never opens, so their backoff grows. Short:
+ * verification, which never opens, so their backoff grows. Short:
  * the same key comes back from a reinstalled (current) Computer, which must
  * not wait longer than this. Shared through Redis (per replica without it).
  * Keyed on the full-key fingerprint, set only after that key verified.

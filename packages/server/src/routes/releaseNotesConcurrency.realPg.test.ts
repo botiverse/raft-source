@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { closeDatabase, getDb, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { releaseNotes, releaseNoteDrafts, releaseNoteMutationReceipts, releaseNoteAudit } from "../db/schema";
 import { runIdempotent } from "../services/releaseNotesMutation";
 
@@ -70,7 +68,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "rn-realpg-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = null;
       await initDatabase(testUrl);

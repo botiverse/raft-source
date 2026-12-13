@@ -32,8 +32,9 @@ export function SignedInDeviceRow({ session, onSignOut }: {
   const facts = [
     session.version ? formatMessage({ id: "settings.account.signedInDevices.version" }, { version: session.version }) : null,
     formatMessage({ id: "settings.account.signedInDevices.signedIn" }, { date: formatCompactDate(session.createdAt) }),
+    // This device is always active now; its This Device badge says so.
     session.current
-      ? formatMessage({ id: "settings.account.signedInDevices.activeNow" })
+      ? null
       : formatMessage({ id: "settings.account.signedInDevices.lastActive" }, { time: formatRelativeTime(session.lastActiveAt, locale) ?? "" }),
   ].filter((fact): fact is string => !!fact);
 

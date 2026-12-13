@@ -6,7 +6,7 @@
 
 import type { Command } from "commander";
 
-import { asMessageId } from "@botiverse/raft-shared/src/agentCliSurface";
+import { asMessageId, isMeasuredInFrames } from "@botiverse/raft-shared/src/agentCliSurface";
 import type { ApiResponse } from "../../client";
 import { buildAgentApiRoutePath, createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -163,7 +163,8 @@ export const messageResolveCommand = defineCommand(
       parent_channel_type: message.parent_channel_type ?? undefined,
       parent_channel_name: message.parent_channel_name ?? undefined,
     }], agentContext.agentId);
-    writeText(ctx.io, formatMessages(senders.messages), NL);
+    // In the writing the Server measured the answer in (`measured_writing`); the writing from before when it names none.
+    writeText(ctx.io, formatMessages(senders.messages, isMeasuredInFrames(res.data)), NL);
     await senders.settle(ctx.io);
     // A body longer than a page: the read for the rest, and not seen yet.
     const next = res.data?.body_page?.next;

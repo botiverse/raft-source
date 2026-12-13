@@ -16,7 +16,7 @@ export function LoadMoreSentinel({ onLoadMore, loading, failed, rootRef, testId 
   onLoadMore: () => void;
   loading: boolean;
   failed: boolean;
-  /** Optional scroll container element; defaults to the browser viewport. */
+  /** Optional scroll container element; defaults to the enclosing board column's scroller, else the browser viewport. */
   rootRef?: RefObject<Element | null>;
   testId?: string;
 }) {
@@ -30,7 +30,8 @@ export function LoadMoreSentinel({ onLoadMore, loading, failed, rootRef, testId 
   useEffect(() => {
     const node = ref.current;
     if (!node || loading || failed || typeof IntersectionObserver === "undefined") return;
-    const root = rootRef?.current ?? null;
+    // In a board column the column scrolls (BoardColumnCards): the margin ahead is its, not the window's.
+    const root = rootRef?.current ?? node.closest<HTMLElement>("[data-task-column-scroller]");
     // If the scroll container already overflows well past the fold (> 64px hidden
     // below) and sits at the very top (scrollTop === 0), defer the 500px
     // look-ahead fetch until the user scrolls: otherwise a 40-row first page on

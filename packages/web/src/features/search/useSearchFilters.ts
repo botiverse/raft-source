@@ -8,7 +8,6 @@ import type { SearchScope, SearchSort, SearchTimeRange } from "./searchGrouping"
 import type { SearchEntitySourceParams } from "./searchEntities";
 import {
   getExclusiveSenderTypeScope,
-  getScopeOptionLabelId,
   getTimeRangeLabelId,
   SEARCH_SCOPE_OPTIONS,
   SEARCH_SORTS,
@@ -33,14 +32,12 @@ export function useSearchFilters({
   agents,
   currentUser,
   senderIdParam,
-  scopes,
   formatMessage,
 }: Pick<SearchEntitySourceParams, "channels" | "members" | "agents" | "currentUser"> & {
   location: Location;
   setSearchParams: SetURLSearchParams;
   skipNextSearchStateRestoreRef: RefObject<boolean>;
   senderIdParam: string;
-  scopes: SearchScope[];
   formatMessage: IntlShape["formatMessage"];
 }) {
   const [openFilterMenu, setOpenFilterMenu] = useState<SearchFilterMenu | null>(null);
@@ -109,7 +106,7 @@ export function useSearchFilters({
         ]
       : humans;
     const agentOptions = agents
-      .filter((agent) => isSearchableAgent(agent, currentUser?.id))
+      .filter((agent) => isSearchableAgent(agent))
       .map<SenderFilterOption>((agent) => ({
         key: `agent:${agent.id}`,
         id: agent.id,
@@ -199,14 +196,6 @@ export function useSearchFilters({
   }, [senderOptions, setSenderFilter]);
   const clearSenderFilter = useCallback(() => updateSearchParam("senderId", null), [updateSearchParam]);
 
-  const scopeItems = useMemo(
-    () => SEARCH_SCOPE_OPTIONS.map((mode) => ({
-      label: formatMessage({ id: getScopeOptionLabelId(mode) }),
-      value: mode,
-    })),
-    [formatMessage],
-  );
-  const scopeValue = useMemo(() => [...scopes], [scopes]);
 
   const clearChannelFilter = useCallback(() => updateSearchParam("channelId", null), [updateSearchParam]);
   const channelItemIds = useMemo(() => filteredChannels.map((ch) => ch.id), [filteredChannels]);
@@ -267,8 +256,6 @@ export function useSearchFilters({
     handleSenderInputChange,
     handleSenderChange,
     clearSenderFilter,
-    scopeItems,
-    scopeValue,
     clearChannelFilter,
     channelItemIds,
     channelItemLabel,

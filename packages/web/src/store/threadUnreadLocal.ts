@@ -1,4 +1,5 @@
 import { isAutoReadHeld } from "./autoReadHold";
+import { shownTaskConversationsOnScreen } from "./shownTaskConversations";
 import type { FollowedThread, ThreadSummary } from "./threadStore";
 
 interface ThreadUnreadState {
@@ -12,11 +13,12 @@ interface ThreadUnreadState {
 /**
  * The thread-like conversations in front of the person: the side panel's
  * thread (the same identity drives Activity's detail pane and the phone's
- * thread page) and the task modal's conversation. store/visibleConversations
- * is the entry point for everything outside this store.
+ * thread page), the task modal's conversation, and those of the task tabs on
+ * screen (shownTaskConversations). store/visibleConversations is the entry
+ * point for everything outside this store.
  */
 export function threadConversationsOnScreenIn(state: Pick<ThreadUnreadState, "openThreadChannelId" | "taskModal">): string[] {
-  const ids = [state.openThreadChannelId, state.taskModal?.threadChannelId ?? null].filter((id): id is string => !!id);
+  const ids = [state.openThreadChannelId, state.taskModal?.threadChannelId ?? null, ...shownTaskConversationsOnScreen()].filter((id): id is string => !!id);
   return [...new Set(ids)];
 }
 
@@ -59,9 +61,9 @@ export function isReopenedThreadUnread(state: ThreadUnreadState, parentMessageId
     && !isAutoReadHeld(threadChannelId) && isThreadUnreadLocally(state, parentMessageId, threadChannelId);
 }
 
-/** The same for the task modal: picking the task it already shows (#triage:#157). */
+/** The same for the task modal, or a task tab on screen: picking the task it already shows (#triage:#157). */
 export function isReopenedTaskUnread(state: ThreadUnreadState, threadChannelId: string | null): boolean {
-  return !!threadChannelId && state.taskModal?.threadChannelId === threadChannelId
+  return !!threadChannelId && (state.taskModal?.threadChannelId === threadChannelId || shownTaskConversationsOnScreen().includes(threadChannelId))
     && !isAutoReadHeld(threadChannelId) && isThreadUnreadLocally(state, null, threadChannelId);
 }
 

@@ -13,9 +13,12 @@
 /**
  * The newest preview key set (contract §3.1): 1 and 2 are the redacted-preview
  * keys, 3 adds every other phrase, 4 the App permission update notice, 5
- * the Agent Lounge labels.
+ * the Agent Lounge labels, 6 the notices that an Agent's MCP App or account was
+ * revoked and that a person didn't share their account with it, 7 the App
+ * removed-by-its-maker notice, 8 the notice that a shared MCP App connection
+ * needs signing in again.
  */
-export const NOTIFICATION_KEY_SET_LATEST = 5;
+export const NOTIFICATION_KEY_SET_LATEST = 8;
 
 /** key -> English template and the key set (contract §3.1) that introduced it. */
 export const NOTIFICATION_COPY = {
@@ -91,6 +94,32 @@ export const NOTIFICATION_COPY = {
   "push.title.task_in_lounge": { en: "Task in {0}’s Lounge", keySet: 5 },
   "push.subtitle.lounge": { en: "{0}’s Lounge", keySet: 5 },
   "push.subtitle.lounge_server": { en: "{0}’s Lounge · {1}", keySet: 5 },
+  // An Agent's MCP App or a member's account it used was revoked by someone
+  // other than its owner (the notice to the owner, managedMcpAccountNotices.ts).
+  "push.title.mcp_agent_app_revoked": { en: "{0} can no longer use {1}", keySet: 6 },
+  "push.body.mcp_agent_app_revoked": { en: "{0} turned off {1} for {2} on {3}.", keySet: 6 },
+  "push.title.mcp_agent_account_revoked": { en: "{0} can no longer use {1}’s {2} account", keySet: 6 },
+  "push.body.mcp_agent_account_revoked": { en: "{0} took it back on {1}. {2} uses the shared account, if there is one.", keySet: 6 },
+  // A card asking a person for their own MCP account was answered "Not now" or "stop asking"
+  // (the same words for both): the notice to the Agent's owner.
+  "push.title.mcp_account_request_declined": { en: "{0} didn’t share their {1} account with {2}", keySet: 6 },
+  "push.body.mcp_account_request_declined": { en: "{0} asked on {1} and won’t ask them again for now.", keySet: 6 },
+  "push.body.mcp_agent_account_removed": { en: "{0} removed {1}’s {2} account on {3}. {4} uses the shared account, if there is one.", keySet: 6 },
+  // An App's maker removed it from this Server (services/appRemovedByMakerNotice.ts,
+  // #wg-apps-ux:#48): {0} the App. A fixed template, never the maker's own words.
+  "push.title.app_removed_by_maker": { en: "{0} was removed by its maker", keySet: 7 },
+  "push.body.app_removed_by_maker": {
+    en: "It no longer has access to this server: its sign-ins, agent logins and bot have ended.",
+    keySet: 7,
+  },
+  // A shared MCP App connection needs signing in again (services/managedMcpSignInNotice.ts,
+  // #proj-apps:#146): to the people who can sign it in. {0} the App in the title; the body's {0}
+  // the Server, {1} the App.
+  "push.title.mcp_sign_in_again": { en: "Sign in to {0} again", keySet: 8 },
+  "push.body.mcp_shared_sign_in_again": {
+    en: "Agents on {0} can’t use {1} until someone signs in again: its sign-in was rejected. Settings › Apps › {1}.",
+    keySet: 8,
+  },
 } as const satisfies Record<string, { en: string; keySet: number }>;
 
 export type NotificationCopyKey = keyof typeof NOTIFICATION_COPY;

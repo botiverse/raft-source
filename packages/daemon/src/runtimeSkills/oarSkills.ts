@@ -8,6 +8,7 @@ import { logger } from "../logger";
 import { cursorAuthEnv } from "../agentHost/oarCursorLaunch";
 import { ANTIGRAVITY_ENV_OVERRIDES, openCodeWorkspaceProcessEnv } from "../drivers";
 import { loadOarRuntime } from "../oarLoader";
+import { withRaftRuntimeFloor } from "../raftRuntimeFloor";
 
 /**
  * An agent's skill list read through OAR's skills inventory
@@ -47,9 +48,8 @@ import { loadOarRuntime } from "../oarLoader";
  *
  * Antigravity's (OAR 0.137.0+, #oar-raft:#71) reads local skill files directly
  * on Linux/macOS (`>= 1.5.10`, including `~/.agents/skills` for `>= 1.5.16`)
- * with zero subprocesses or model requests; unsupported installations/versions
- * return `print_mode_disabled` because Raft does not pass `allowPrintMode: true`
- * for background skills inventory reads. It gets the launch's environment
+ * with zero subprocesses or model requests; other installations fall back to
+ * OAR's guarded native query (OAR 0.142.0 removed the `allowPrintMode` gate). It gets the launch's environment
  * (drivers/antigravity.ts ANTIGRAVITY_ENV_OVERRIDES, as the model listing does):
  * no SSH variables, so agy reads the sign-in its agents run on, plus the
  * agent's env vars; and the same workspace, whose `.agents` config the agent's
@@ -223,7 +223,7 @@ export function mapOarSkills(
 const defaultResolveSource: OarSkillsSourceResolver = async (runtime, env) => {
   const oarRuntime = await loadOarRuntime(runtime);
   if (!oarRuntime.installation) return null;
-  const installation = await oarRuntime.installation(env ? { env } : undefined);
+  const installation = withRaftRuntimeFloor(runtime, await oarRuntime.installation(env ? { env } : undefined));
   if (installation.kind !== "available") return null;
   return { read: oarRuntime.skills, installation };
 };

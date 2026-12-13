@@ -468,12 +468,11 @@ export function ThisDeviceSections({ host, machine, currentServer, variant, init
               <Text.Sans size="body" className="block" data-testid="this-device-version">
                 {self.version ? formatMessage({ id: "computerHost.thisDevice.version" }, { version: self.version }) : formatMessage({ id: "computerHost.thisDevice.versionUnknown" })}
               </Text.Sans>
-              {updating || belowMinimum ? null : (
-                // Whether a newer version exists: data about the version, a note, not helper text.
+              {updating || belowMinimum || !latest ? null : (
+                // A newer version exists: data about the version, a note, not helper text. On the latest
+                // version (the normal state) the version line stands alone (writing.md, "unmarked normal states").
                 <Text.Sans size="caption" variant="note" className="block">
-                  {latest
-                    ? formatMessage({ id: "computerHost.thisDevice.updateAvailable" }, { version: latest })
-                    : formatMessage({ id: "computerHost.thisDevice.upToDate" })}
+                  {formatMessage({ id: "computerHost.thisDevice.updateAvailable" }, { version: latest })}
                   {releaseNotes ? <span className="ml-2"><ComputerReleaseNotesAffordance notes={releaseNotes} /></span> : null}
                 </Text.Sans>
               )}

@@ -13,9 +13,9 @@ import type {
   AgentApiMessageForwardHeldResponse,
   AgentApiMessageForwardResponse,
   AgentApiMessageForwardSentResponse,
-  AgentApiStructuredMention,
+  AgentApiRaftStructuredMention,
 } from "@botiverse/raft-shared";
-import { renderAgentHoldPreview } from "@botiverse/raft-shared/src/agentCliSurface";
+import { isRaftStructuredMention, renderAgentHoldPreview } from "@botiverse/raft-shared/src/agentCliSurface";
 import { forwardAudienceContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
@@ -39,6 +39,7 @@ import {
   type ForwardStepResult,
 } from "./_forwardContinuation";
 import type { ForwardContinuationOutcome } from "./_format";
+import { outside, outsideOneLine } from "../../core/outsideText";
 
 interface ForwardOpts {
   messageId?: string[];
@@ -77,7 +78,7 @@ export function forwardRequestId(input: {
   messages: readonly string[];
   targets: readonly string[];
   note?: string;
-  mentions: readonly AgentApiStructuredMention[];
+  mentions: readonly AgentApiRaftStructuredMention[];
 }): string {
   const name = JSON.stringify([
     input.agentId,
@@ -142,7 +143,7 @@ type ForwardedThings = {
   targets: string[];
   requestId: string;
   note: string | null;
-  mentions: AgentApiStructuredMention[];
+  mentions: AgentApiRaftStructuredMention[];
 };
 
 /** One forward request; the seen boundaries are read from the local record now (a rerun attests what a hold showed). */
@@ -183,10 +184,11 @@ async function handleMessageForward(ctx: CommandContext, opts: ForwardOpts): Pro
   if (messages.length === 0) throw cliError("INVALID_ARG", "--message-id is required (repeat it for each message to forward).");
   if (targets.length === 0) throw cliError("INVALID_ARG", "--target is required (repeat it for each conversation to forward to).");
 
-  let mentions: AgentApiStructuredMention[];
+  let mentions: AgentApiRaftStructuredMention[];
   let note: string | undefined;
   try {
-    mentions = parseMentionSelectors(opts.mention);
+    // A forward's note names Raft members and agents only: no `external:` selector.
+    mentions = parseMentionSelectors(opts.mention).filter(isRaftStructuredMention);
     const text = await resolveOptionalSendContent(ctx.io.stdin ?? process.stdin);
     note = text !== undefined && text.trim().length > 0 ? text : undefined;
   } catch (err) {
@@ -290,7 +292,8 @@ function partlyFailedError(sentCount: number, total: number, hasNote: boolean, r
     message: `Forwarded to ${sentCount} of ${total} targets; the others failed (above).`,
     retryable: false,
     textDetailMode: "omit_restated_lines",
-    suggestedNextAction: `Fix what each failure says, then forward again to those targets only (the others already have it)${hasNote ? ", with the same note on stdin" : ""}:\n${retryFailed}`,
+    // The targets in the command are the Server's results: the command stays on its one line.
+    suggestedNextAction: outside`Fix what each failure says, then forward again to those targets only (the others already have it)${hasNote ? ", with the same note on stdin" : ""}:\n${outsideOneLine(retryFailed)}`,
   });
 }
 

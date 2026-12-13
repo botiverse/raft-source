@@ -1,6 +1,7 @@
 import { useCallback, useId } from "react";
 import { useIntl } from "react-intl";
-import { ChevronsUpDown, Lock, UserRound } from "lucide-react";
+import { ChevronsUpDown, UserRound } from "lucide-react";
+import { PrivateIcon } from "@botiverse/ricons";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -33,7 +34,7 @@ import { useAgentOtherSideUnread } from "./useAgentOtherSideUnread";
  */
 const TRIGGER_CLASS = [
   "relative -my-1 -ms-1 flex shrink-0 items-center gap-1.5 rounded-chip p-1 pe-1.5 outline-none pointer-coarse:min-h-11",
-  "hover:bg-fill-medium active:bg-fill-medium data-[popup-open]:bg-fill-medium focus-visible:shadow-focus",
+  "hover:bg-fill-medium active:bg-fill-medium open-popup:bg-fill-medium focus-visible:shadow-focus",
 ].join(" ");
 
 /**
@@ -156,7 +157,7 @@ export function AgentConversationMenu({ agentId, agentName, side, compact, onSel
             <SideUnread count={unreadOn("lounge")} />
           </DropdownMenuRadioItem>
           <DropdownMenuRadioItem value="private" data-testid="agent-conversation-menu-private">
-            <Lock aria-hidden />
+            <PrivateIcon aria-hidden />
             <SideText label={formatMessage({ id: "agent.lounge.switch.privateChat" })} audience={agentConversationAudience(formatMessage, "private", agentName)} />
             <SideUnread count={unreadOn("private")} />
           </DropdownMenuRadioItem>
@@ -188,12 +189,12 @@ function SideText({ label, audience }: { label: string; audience: string }) {
 
 const capUnread = (count: number) => (count > 99 ? "99+" : count);
 
-/** A side's unread at the end of its item, the count in words for a screen reader. Nothing at 0. */
+/** A side's unread at the end of its item, pink like every unread count (DS › States; as TabBar's menu), the count in words for a screen reader. Nothing at 0. */
 function SideUnread({ count }: { count: number }) {
   const { formatMessage } = useIntl();
   if (count <= 0) return null;
   return (
-    <DropdownMenuItemCount data-testid="agent-conversation-menu-unread">
+    <DropdownMenuItemCount variant="accent" data-testid="agent-conversation-menu-unread">
       <span aria-hidden>{count}</span>
       <span className="sr-only">{formatMessage({ id: "agent.lounge.switch.unread" }, { count })}</span>
     </DropdownMenuItemCount>

@@ -1,3 +1,4 @@
+import { visibleAfterPersonalHides } from "./personalMessageVisibility";
 import { sql } from "drizzle-orm";
 import { formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef } from "@botiverse/raft-shared";
 
@@ -91,7 +92,7 @@ export async function listForwardConversationCandidates(opts: {
     SELECT
       c.id::text AS "channelId",
       c.type AS "type",
-      parent_msg.content AS "parentMessageContent",
+      CASE WHEN ${visibleAfterPersonalHides(userId, sql`parent_msg.id`)} THEN parent_msg.content END AS "parentMessageContent",
       parent_msg.created_at AS "parentMessageCreatedAt",
       task.task_number AS "taskNumber",
       task.title AS "taskTitle"
@@ -126,7 +127,7 @@ export async function listForwardConversationCandidates(opts: {
       ${opts.excludeChannelId ? sql`AND c.id <> ${opts.excludeChannelId}::uuid` : sql``}
       ${query
         ? sql`AND (
-          parent_msg.content ILIKE ${pattern}
+          (${visibleAfterPersonalHides(userId, sql`parent_msg.id`)} AND parent_msg.content ILIKE ${pattern})
           OR task.title ILIKE ${pattern}
           ${query.taskNumber !== null ? sql`OR task.task_number = ${query.taskNumber}` : sql``}
         )`

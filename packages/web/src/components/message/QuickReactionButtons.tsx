@@ -12,8 +12,10 @@ import { QUICK_REACTION_EMOJIS } from "./reactionConstants";
 // shows the same bar.
 const QUICK_REACTION_GLYPH_SIZE = 18;
 /** The one reaction bar's buttons: the eight reactions and the button for every other emoji. */
-export function QuickReactionButtons({ itemRole, onReact, onMore }: {
+export function QuickReactionButtons({ itemRole, tooltips, onReact, onMore }: {
   itemRole?: "menuitem";
+  /** Pass `false` inside touch bottom sheets where hover tooltips should not wrap each button. */
+  tooltips?: boolean;
   onReact: (event: MouseEvent<HTMLElement>) => void;
   onMore: (event: MouseEvent<HTMLElement>) => void;
 }) {
@@ -26,8 +28,9 @@ export function QuickReactionButtons({ itemRole, onReact, onMore }: {
   // In the message menu (a raft-ui ContextMenu) the buttons are no Tab stops, like the menu's items: the arrow keys
   // reach them (messageMenuKeyboard), and the menu's own focus on opening lands on the menu, not on the first reaction.
   const tabIndex = itemRole ? -1 : undefined;
+  const wrapTooltip = tooltips ?? !itemRole;
   const named = (label: string, button: ReactElement) => (
-    itemRole ? button : <Tooltip key={button.key ?? undefined} content={label}>{button}</Tooltip>
+    wrapTooltip ? <Tooltip key={button.key ?? undefined} content={label}>{button}</Tooltip> : button
   );
   return (
     <>

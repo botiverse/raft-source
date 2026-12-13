@@ -89,10 +89,52 @@ export async function assertSlackBotWakeIndexReady(executor: DatabaseExecutor): 
   return assertSlackIngressIndex(executor, SLACK_BOT_WAKE_INDEX);
 }
 
+/**
+ * The fence triggers and the head index only change by owner DDL, yet the
+ * inbound worker proves them on every claim (one tick a second, four Slack
+ * claims a tick, on every task): ~710k catalog reads an hour on production
+ * (#proj-deploy:#85). A successful proof is reused within this process for the
+ * same policy generation and at most SLACK_INGRESS_VERIFIED_TTL_MS. A failed
+ * proof is never kept, and the operator path (setSlackIngressConsumption) and
+ * deployment always prove afresh. The advisory lock, the policy read and the
+ * transaction-local protocol stay per transaction.
+ */
+export const SLACK_INGRESS_VERIFIED_TTL_MS = 60_000;
+type VerifiedProof = { generation: number; at: number };
+let fenceProof: VerifiedProof | null = null;
+let headIndexProof: VerifiedProof | null = null;
+let proofClock: () => number = () => performance.now();
+
+function proofHolds(proof: VerifiedProof | null, generation: number): boolean {
+  if (!proof || proof.generation !== generation) return false;
+  const age = proofClock() - proof.at;
+  return age >= 0 && age < SLACK_INGRESS_VERIFIED_TTL_MS;
+}
+
+async function assertFenceForGeneration(executor: DatabaseExecutor, generation: number): Promise<void> {
+  if (proofHolds(fenceProof, generation)) return;
+  fenceProof = null;
+  await assertSlackIngressFenceInstalled(executor);
+  fenceProof = { generation, at: proofClock() };
+}
+
+async function assertHeadIndexForGeneration(executor: DatabaseExecutor, generation: number): Promise<void> {
+  if (proofHolds(headIndexProof, generation)) return;
+  headIndexProof = null;
+  await assertSlackIngressIndexReady(executor);
+  headIndexProof = { generation, at: proofClock() };
+}
+
+/** Tests only: forget kept proofs and, optionally, drive the TTL clock. */
+export function __resetSlackIngressVerifiedProofsForTests(clock?: () => number): void {
+  fenceProof = null; headIndexProof = null;
+  proofClock = clock ?? (() => performance.now());
+}
+
 /** Actual DB state, never an environment assertion that old HTTP instances have drained. */
 export async function readSlackIngressRollout(db: Database): Promise<{ mode: SlackIngressRolloutMode; generation: number }> {
   const state = await readPolicy(db, false);
-  if (state.minimumWriterProtocol > 0) await assertSlackIngressFenceInstalled(db);
+  if (state.minimumWriterProtocol > 0) await assertFenceForGeneration(db, state.generation);
   return { mode: mode(state), generation: state.generation };
 }
 
@@ -126,8 +168,8 @@ export async function withSlackIngressProtocol<T>(input: {
     const state = await readPolicy(tx, true);
     if (state.minimumWriterProtocol === 0) throw new SlackIngressRolloutUnavailable("not_enabled");
     if (input.purpose === "claim" && !state.consumersEnabled) throw new SlackIngressRolloutUnavailable("paused");
-    await assertSlackIngressFenceInstalled(tx);
-    if (input.purpose === "claim") await assertSlackIngressIndexReady(tx);
+    await assertFenceForGeneration(tx, state.generation);
+    if (input.purpose === "claim") await assertHeadIndexForGeneration(tx, state.generation);
     await tx.execute(sql`SELECT set_config('raft.slack_ingress_protocol', ${String(state.minimumWriterProtocol)}, true)`);
     return input.run(tx);
   });

@@ -41,7 +41,11 @@ import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useChannelAuthority } from "../../hooks/useChannelAuthority";
 import { knownCapabilities } from "../../store/channelAuthorityStore";
 import FormField from "../../components/ui/FormField";
-import { ChannelSlackBridgeRow, useChannelSlackBridgeEditor } from "../../components/channel/ChannelSlackBridgeField";
+import { ChannelImBridgeRow } from "../settings/im-bridges/ChannelImBridgeRow";
+import { channelImBridgeRowShown } from "../settings/im-bridges/channelImBridgeRowShown";
+import { imBridgesClient } from "../settings/im-bridges/imBridgesApi";
+import { useChannelImBridge } from "../settings/im-bridges/useChannelImBridge";
+import { useIMBridgesSurfaceGate } from "../../components/settings/useIMBridgesSurfaceGate";
 import { useSidePanelEscapeStep } from "../../components/task/sidePanelEscape";
 import { useChannelConversionInProgress } from "../../hooks/useChannelConversionState";
 import JointAttachmentUploadSection, { useActiveAttachmentUploads } from "../../components/channel/JointAttachmentUploadSection";
@@ -54,6 +58,7 @@ import { parseArchivedNameCollision } from "../../components/channel/archivedNam
 import { ChannelDetailsIdentity } from "../../components/channel/ChannelDetailsSurface";
 import { channelDetailsExternal } from "../../components/channel/channelDetails";
 import { refusalSentenceOf } from "../../utils/apiErrorResponse";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 const CHANNEL_SETTINGS_FORM_ID = "channel-settings-form";
 
@@ -158,11 +163,6 @@ export function EditChannelDialog({
     || effectiveCapabilities.archiveChannels
     || effectiveCapabilities.deleteChannels
     || effectiveCapabilities.federateChannels);
-  const bridgeEditor = useChannelSlackBridgeEditor({
-    channelId,
-    visibility: currentVisibility,
-    canManage: canEditChannel,
-  });
   // Personal preferences are available in the settings sheet.
   const showLeaveAction = !!onLeaveChannel && !isAllChannel && !isArchived;
   const showManageActions = canEditChannel && !isArchived;
@@ -208,7 +208,7 @@ export function EditChannelDialog({
     ...jointServers.filter((server) => server.role !== "host"),
   ];
   const memberConnectHostName = jointServerRows.find((server) => server.role === "host")?.serverName || currentServerName;
-  // Slack is no longer part of this draft: its own dialog applies it (ChannelSlackBridgeRow).
+  // An IM bridge is no longer part of this draft: its own dialog applies it (ChannelImBridgeRow).
   // The name and description are a draft only while their fields are on screen: read first, the values follow the
   // channel (a rename by someone else, an archive) and are never a hidden draft that Save and close would write back.
   const isNameDescDirty = editing && canStartEditing && (name !== initialName || description !== initialDescription);
@@ -442,7 +442,7 @@ export function EditChannelDialog({
     }
     // Only after the server agreed: the channel just left the sidebar, so say
     // which server let go of which channel before moving the reader on.
-    showToast({ title: formatMessage({ id: "channel.edit.disconnectedToast" }, { server: currentServerName, channel: initialName }), type: "success" });
+    showToast({ title: formatMessage({ id: "channel.edit.disconnectedToast" }, { server: currentServerName, channel: channelDisplayName({ id: channelId, name: initialName }, { formatMessage }).label }), type: "success" });
     const fallbackChannel = getFallbackChannel();
     onClose();
     if (fallbackChannel) {
@@ -538,7 +538,15 @@ export function EditChannelDialog({
     && !isArchived
     && (channel?.type === "channel" || channel?.type === "private");
   const regularChannel = channel?.type === "channel" || channel?.type === "private";
-  const showSlack = canEditChannel && !isArchived && regularChannel && bridgeEditor.available;
+  // One "IM bridge" row whatever IM the channel is linked to (v3 4.1), read only on a server with an IM on and never
+  // for a guest (the server refuses them). Members too, but it counts as a row (and draws the section) only once its
+  // read says there is something for this viewer to see: an unlinked channel shows a member nothing.
+  const imBridgesGate = useIMBridgesSurfaceGate();
+  const imBridgeReadable = imBridgesGate.enabled && currentServerRole !== "guest" && !isArchived && regularChannel;
+  // Read again whenever the IMs on for the server change (a flag turned on or off while settings are open), so the
+  // row never offers what the server no longer has, or hides what it now has (peng #87).
+  const imBridge = useChannelImBridge(imBridgesClient, channelId, imBridgeReadable, imBridgesGate.providers.join(","));
+  const showImBridge = imBridgeReadable && channelImBridgeRowShown(imBridge.state, canEditChannel);
 
   const jointAttachmentUploadSection = (showCompletedJointSettings || conversionInProgress) && (
     <JointAttachmentUploadSection
@@ -760,7 +768,17 @@ export function EditChannelDialog({
     showVisitorVisible && (
       <ChannelVisitorVisibleField key={`visitors-${channelId}`} channelId={channelId} visitorVisible={visitorVisible} canTurnOn={visitorVisibleCanTurnOn} disabled={saving} />
     ),
-    showSlack && <ChannelSlackBridgeRow key="slack" editor={bridgeEditor} channelId={channelId} channelName={initialName} disabled={saving} />,
+    showImBridge && (
+      <ChannelImBridgeRow
+        key={`im-bridge-${channelId}`}
+        client={imBridgesClient}
+        channelId={channelId}
+        channelLabel={channelDisplayName({ id: channelId, name: initialName }, { formatMessage }).label}
+        canManageHint={canEditChannel}
+        disabled={saving}
+        bridge={imBridge}
+      />
+    ),
     showPrivateConnectRow && (
       <OtherServersConnectRow
         key="other-servers"

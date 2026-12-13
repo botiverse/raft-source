@@ -3,7 +3,7 @@
 
 import type { Command } from "commander";
 
-import { formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL } from "@botiverse/raft-shared/src/agentCliSurface";
+import { formatChannelDeletedWithLastMember, formatLastMemberRefusal, LAST_MEMBER_DELETES_CHANNEL, raftHoldsLineBreak, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
@@ -41,17 +41,19 @@ function normalizeHandle(raw: string | undefined): string {
 
 export function formatRemoveMemberResult(target: string, memberName: string, wasMember: boolean, result?: RemoveMemberResponse): string {
   const member = `@${memberName}`;
-  if (!wasMember) return `${member} was not in ${target}.`;
+  if (!wasMember) return `${member} was not in ${raftOneLineValue(target)}.`;
   if (result?.channelDeleted) return formatChannelDeletedWithLastMember(target, member);
 
-  const lines = [`Removed ${member} from ${target}.`];
+  // The target as the sentence names it: `?` when it holds a line break (raftOneLineValue).
+  const lines = [`Removed ${member} from ${raftOneLineValue(target)}.`];
   if (result?.attention?.ordinaryActivity) lines.push(result.attention.ordinaryActivity);
   if (result?.attention?.stillArrives?.length) {
     lines.push("Still arrives:");
     for (const item of result.attention.stillArrives) lines.push(`- ${item}`);
   }
   if (result?.attention?.threadBoundary) lines.push(result.attention.threadBoundary);
-  if (result?.attention?.manageCommand) lines.push(`To stop a followed thread: ${result.attention.manageCommand}`);
+  // The Server builds this command from the channel's name: with a line break in it the line is left out.
+  if (result?.attention?.manageCommand && !raftHoldsLineBreak(result.attention.manageCommand)) lines.push(`To stop a followed thread: ${result.attention.manageCommand}`);
   if (result?.attention?.manageApi) lines.push(`Agent API: ${result.attention.manageApi}`);
   return lines.join("\n");
 }

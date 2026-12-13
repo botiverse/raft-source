@@ -56,6 +56,9 @@ import {
   agentRuntimeProfiles,
   agents,
   machines,
+  managedMcpCredentials,
+  managedMcpPersonalGrants,
+  managedMcpServers,
   notificationDeliveries,
   notificationEvents,
   notificationRecipients,
@@ -79,6 +82,7 @@ import { revokeSocketAccess } from "../../socket/accessRevocation";
 import { forgetTraceUserId } from "../../tracing/traceUserId";
 import { serializeErrorForLog } from "../../tracing/safeErrorLog";
 import { errorClassOf, safeAddTraceEvent } from "../../tracing/semanticTrace";
+import { bumpAgentConfigRevision } from "../agentConfigRevision";
 import { recordAgentArchive } from "../agentArchiveService";
 import { getActiveAgentMigration } from "../agentMigrationService";
 import { beginProvisionedAgentDeletion, kickAgentRuntimeProvisionWorker } from "../agentRuntimeProvisionService";
@@ -98,6 +102,7 @@ import type { AgentOrchestrator } from "../agentOrchestrator";
 import { closeDeviceSessionKeys } from "../deviceSessionKeys";
 import { clearComputerOwnershipOf } from "../computerOwnerService";
 import { revokeOAuthConnectionsSignedInBy } from "../managedMcpSignedInBy";
+import { recordMcpConnectionAudit } from "../managedMcpConnectionAudit";
 import {
   cancelScheduledEmail,
   deleteResendContact,
@@ -795,6 +800,18 @@ export async function disposeAgentsOfDeletedUser(tx: DatabaseTransaction, userId
       ...(machineCleared ? { machineId: null } : {}),
     }).where(eq(agents.id, agent.id));
     if (machineCleared) await revokeRunnerCredentialsOffMachine(tx, { agentIds: [agent.id], machineId: null, now });
+    // A member's own MCP account was given to this agent while it was the departing person's
+    // (theirs go with their account; someone else's was lent to an agent they knew as the
+    // departing person's): an owner change ends those grants (#wg-apps-ux:#49 item 4, Tenny).
+    const endedGrants = await tx.delete(managedMcpPersonalGrants)
+      .where(and(eq(managedMcpPersonalGrants.agentId, agent.id), sql`${managedMcpPersonalGrants.connectionId} NOT IN (
+        select ${managedMcpCredentials.id} from ${managedMcpCredentials} where ${managedMcpCredentials.ownerUserId} = ${toUserId}
+      )`))
+      .returning({ agentId: managedMcpPersonalGrants.agentId, connectionId: managedMcpPersonalGrants.connectionId });
+    if (endedGrants.length > 0) {
+      await bumpAgentConfigRevision(tx, [agent.id]);
+      await auditEndedLentGrants(tx, agent.serverId, agent.id, endedGrants.map((grant) => grant.connectionId));
+    }
     disposed.transferred.push({ toUserId, agentId: agent.id, agentName: agent.name, serverId: agent.serverId, machineCleared, hosted });
     disposed.dispositions.push({ ...base, outcome: "transferred", toUserId, machineCleared, hosted });
   }
@@ -834,6 +851,13 @@ async function runRetiredEffects(retired: RetiredAccount, deps: AccountDeletionC
   await broadcastTasksUpdated(deps.io, releasedTaskIds);
   // A handed-over agent's cached row still names the person as its creator.
   for (const notice of transferred) deps.orchestrator?.evictCache(notice.agentId);
+  // Unbound from the person's Computer, its runner keys were revoked in the
+  // transaction: end their agent auth cache entries now that it has committed
+  // (#proj-deploy:#47), not at the 30 s bound.
+  for (const notice of transferred) {
+    if (!notice.machineCleared) continue;
+    await bestEffort("close_agent_streams", `closing agent ${notice.agentId}'s streams`, userId, () => broadcastAgentCredentialRevocation(notice.agentId));
+  }
   // The last email, to the address the account had (it is scrubbed now).
   if (retired.oldEmail) {
     await bestEffort("deleted_email", "account deleted email", userId, () => sendAccountDeletionEmail(retired.oldEmail, retired.oldName, { kind: "deleted" }));
@@ -1210,6 +1234,11 @@ async function deleteComputersOfDeletedUser(ctx: CleanupContext): Promise<StepOu
       return "failed";
     }
     if (unbound.length === 0) continue;
+    // unbindAndStopAgents revoked these agents' runner keys in that transaction: the auth cache
+    // forgets them now, not at its 30 s bound. The request most likely broadcast already; a repeat is harmless.
+    for (const agentId of unbound) {
+      await bestEffort("close_agent_streams", `closing agent ${agentId}'s streams`, userId, () => broadcastAgentCredentialRevocation(agentId));
+    }
     // The server passes its real orchestrator (server.ts); the deps type is narrowed for tests.
     const notice = deps.noticeDetachedComputer
       ?? ((computer: DetachedComputer, agentIds: readonly string[]) => noticeOwnersOfDetachedComputer(deps.io, deps.orchestrator as AgentOrchestrator | null | undefined, computer, { agentIds, removed: true }));
@@ -1327,4 +1356,27 @@ export async function cleanUpRetiredAccounts(options: AccountDeletionCleanupOpti
     }
   }
   return { completed, resumeLater };
+}
+
+/**
+ * The grants an agent's handover ended (above): one `mcp_connection.agents_changed` per account, by
+ * the system, `removed: [agentId]`, `via: "owner_changed"`, as the agents API audits a take-back
+ * (Tenny, #wg-apps-ux:#49). Never the account label.
+ */
+async function auditEndedLentGrants(tx: DatabaseExecutor, serverId: string, agentId: string, connectionIds: readonly string[]): Promise<void> {
+  const rows = await tx
+    .select({ id: managedMcpCredentials.id, ownerUserId: managedMcpCredentials.ownerUserId, appId: managedMcpServers.id, appName: managedMcpServers.name })
+    .from(managedMcpCredentials)
+    .innerJoin(managedMcpServers, eq(managedMcpServers.id, managedMcpCredentials.mcpServerId))
+    .where(inArray(managedMcpCredentials.id, [...connectionIds]));
+  for (const row of rows) {
+    await recordMcpConnectionAudit(tx, {
+      eventType: "mcp_connection.agents_changed",
+      serverId,
+      app: { id: row.appId, name: row.appName },
+      connection: { id: row.id, ownerKind: "personal", ownerUserId: row.ownerUserId },
+      actorUserId: null,
+      metadata: { added: [], removed: [agentId], moved_from: [], via: "owner_changed" },
+    });
+  }
 }

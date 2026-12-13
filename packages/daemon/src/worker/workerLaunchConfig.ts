@@ -159,6 +159,8 @@ export const WORKER_CROSS_RUNTIME_FIELDS: Readonly<Record<keyof AgentConfig, "ra
   wakeRecycleTierGate: "raft",
   turnEndCompaction: "raft",
   silentTurnEnd: "raft",
+  transientFailureAutoRewake: "raft",
+  failedTurnNotice: "raft",
   wakeRecycleWarm: "raft",
   wakeRecycleActivityEntry: "raft",
   reminderApp: "raft",
@@ -169,7 +171,9 @@ export const WORKER_CROSS_RUNTIME_FIELDS: Readonly<Record<keyof AgentConfig, "ra
   agentFocus: "raft",
   inboxNoticeServerRows: "raft",
   heldCutPreviewUnseen: "raft",
+  openToolCap: "raft",
   workerV1: "raft",
+  bottegaScreen: "raft",
   workerRuntimes: "raft",
   enabledApps: "raft",
   model: "runtime",
@@ -264,7 +268,7 @@ export function workerModelOf(model: string | null | undefined): string | null {
 }
 
 /** The end item a reason writes: none for a stop (it prints its own result), a failed start (nothing was handed out), or the daemon's shutdown (its next start writes `daemon_restarted`). */
-export function endItemReasonOf(reason: WorkerEndReason, exitCode: number | null | undefined, signal: string | null): WorkerEndItemReason | null {
+export function endItemReasonOf(reason: WorkerEndReason, exitCode: number | null | undefined, signal: string | null, cwd: string | null = null): WorkerEndItemReason | null {
   switch (reason) {
     case "exited":
       // A signal the runtime reported is named; the shell's 128+n exit code says only that it was killed.
@@ -273,6 +277,8 @@ export function endItemReasonOf(reason: WorkerEndReason, exitCode: number | null
       return exitCode === null ? { kind: "killed", signal: null } : { kind: "exited", code: exitCode ?? null };
     case "parent_restarted": return { kind: "parent_restarted" };
     case "parent_moved": return { kind: "parent_moved" };
+    case "codex_access_changed": return { kind: "codex_access_changed" };
+    case "cwd_gone": return { kind: "cwd_gone", path: cwd ?? "" };
     case "stopped":
     case "start_failed":
     case "daemon_shutdown":

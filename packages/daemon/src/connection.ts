@@ -16,9 +16,11 @@ import {
   type TraceContext,
   type TraceStatus,
   type Tracer,
+  RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER,
   RAFT_SERVER_CAPABILITIES_HEADER,
 } from "@botiverse/raft-shared";
 import { logger } from "./logger";
+import { carriedAcrossReconnect, sendsBeforeReady } from "./preReadyFrames";
 import { buildWebSocketOptions } from "./proxy";
 
 type WebSocketOptions = import("ws").ClientOptions;
@@ -71,6 +73,11 @@ export const systemClock: Clock = {
 export interface ConnectionOptions {
   serverUrl: string;
   apiKey: string;
+  /**
+   * task #432: the Computer's version, sent on the upgrade request as
+   * `RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER`. Omitted when unknown (standalone daemon).
+   */
+  computerVersion?: string | null;
   onMessage: (msg: ServerToMachineMessage) => void;
   onConnect: () => void;
   onDisconnect: () => void;
@@ -109,12 +116,92 @@ function jitteredReconnectDelay(backoffMs: number): number {
   return Math.floor(Math.random() * Math.max(backoffMs, RECONNECT_SPREAD_MS));
 }
 
+// #proj-raft-computer:#162: the Server's admission signals.
+/** The Server refused this Computer's `ready` (version floor, invalid daemon instance id). */
+const READY_REFUSED_CLOSE_CODE = 4005;
+/** WebSocket 1013 Try Again Later: the Server had no ready slot (`admission_wait_timeout`, `admission_queue_full`). */
+const TRY_AGAIN_LATER_CLOSE_CODE = 1013;
+/** A 1013 carries no Retry-After; wait at least the Server's own `server_busy` hint (5 s) before the jitter. */
+const TRY_AGAIN_LATER_MIN_DELAY_MS = 5_000;
+/** Handshake refusals whose Retry-After is honoured (409 version refusal, 429 rate limit, 503 busy/draining). */
+const RETRY_AFTER_STATUS_CODES: ReadonlySet<number> = new Set([409, 429, 503]);
+/** A Retry-After longer than this is capped, so a bad header cannot park a Computer for hours. */
+export const MAX_RETRY_AFTER_MS = 10 * 60_000;
+
+const ASCTIME_FORM = 2;
+const HTTP_DATE_PATTERNS: readonly RegExp[] = [
+  // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/,
+  // obsolete RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+  /^(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/,
+  // obsolete asctime: Sun Nov  6 08:49:37 1994
+  /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/,
+];
+
+/**
+ * RFC 9110 §10.2.3 Retry-After: delta-seconds or an HTTP-date, as milliseconds
+ * from `nowMs`, capped at MAX_RETRY_AFTER_MS. Null when absent or invalid; a
+ * date already past is 0.
+ */
+export function parseRetryAfterMs(value: string | string[] | undefined, nowMs: number): number | null {
+  const raw = (Array.isArray(value) ? value[0] : value)?.trim();
+  if (!raw) return null;
+  let ms: number;
+  if (/^\d+$/.test(raw)) {
+    ms = Number(raw) * 1000;
+  } else {
+    // Only the three HTTP-date forms (RFC 9110 §5.6.7); Date.parse alone accepts junk like "foo 2030".
+    const form = HTTP_DATE_PATTERNS.findIndex((pattern) => pattern.test(raw));
+    if (form < 0) return null;
+    // asctime names no zone; HTTP dates are always GMT, never the host's local time.
+    const at = Date.parse(form === ASCTIME_FORM ? `${raw} GMT` : raw);
+    if (!Number.isFinite(at)) return null;
+    ms = at - nowMs;
+  }
+  if (!Number.isFinite(ms)) return null;
+  return Math.min(Math.max(0, Math.round(ms)), MAX_RETRY_AFTER_MS);
+}
+
+/** Why the next reconnect waits what it waits (`reason` on `daemon.connection.reconnect_scheduled`). */
+type ReconnectReason =
+  /** An accepted (or never-refused) connection closed: backoff reset, as before. */
+  | "disconnected"
+  /** 1001 `server_draining`: backoff reset, so the drain spread's 0-5 s jitter is unchanged. */
+  | "server_draining"
+  /** 4005: the Server refused the `ready`; the backoff keeps growing. */
+  | "ready_refused"
+  /** 1013: no admission slot; the backoff keeps growing, plus TRY_AGAIN_LATER_MIN_DELAY_MS. */
+  | "try_again_later"
+  /** `/daemon/connect` answered with a non-101; Retry-After (409/429/503) is a floor. */
+  | "handshake_refused"
+  /** The attempt failed before the socket opened (network error, connect timeout). */
+  | "connect_failed";
+
+interface NextReconnect {
+  reason: ReconnectReason;
+  /** Waited before the jittered backoff (Retry-After, or the 1013 minimum). */
+  floorMs: number;
+  retryAfterMs: number | null;
+  statusCode: number | null;
+  closeCode: number | null;
+}
+
 // The server sends a ping every 30 s. If the daemon receives nothing for
 // INBOUND_WATCHDOG_MS it sends an application-level probe before forcing a
 // TCP-level reset. Healthy idle links can answer the probe instead of churning.
 const INBOUND_WATCHDOG_MS = 70_000;
 const CONNECT_TIMEOUT_MS = 30_000;
 const LEGACY_MACHINE_KEY_MIGRATED_REASON = "legacy_machine_key_migrated";
+
+/**
+ * #431: 401 handshake refusals only a person can undo: the server was deleted,
+ * or a legacy key matches nothing or its registrant left the server
+ * (packages/server/src/routes/daemon.ts). Not terminal (a re-added registrant
+ * makes the key work again), but retrying every few seconds cannot help: on
+ * 2026-12-07 35 machines sent 107k `server_not_found` handshakes and
+ * `machine_key_invalid` ~49k.
+ */
+const PERSISTENT_HANDSHAKE_REFUSAL_REASONS: ReadonlySet<string> = new Set(["server_not_found", "machine_key_invalid"]);
 
 function isTerminalMigratedKeyRejection(statusCode: number, reason: string | null): boolean {
   return statusCode === 401 && reason === LEGACY_MACHINE_KEY_MIGRATED_REASON;
@@ -127,6 +214,14 @@ function normalizeHandshakeReason(value: string | string[] | undefined): string 
   if (!trimmed) return null;
   if (!/^[a-z0-9_:-]{1,80}$/i.test(trimmed)) return "invalid_header";
   return trimmed;
+}
+
+/** The `/daemon/connect` upgrade request headers: the key, plus the Computer version when known (task #432). */
+export function handshakeRequestHeaders(apiKey: string, computerVersion: string | null | undefined): Record<string, string> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${apiKey}` };
+  const version = computerVersion?.trim();
+  if (version) headers[RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER] = version;
+  return headers;
 }
 
 // CloudFront names the edge location (PoP) that served a request, e.g.
@@ -198,6 +293,34 @@ function credentialRestoredKey(msg: Extract<MachineToServerMessage, { type: "age
   return `${msg.agentId}\u0000${msg.reason}`;
 }
 
+/**
+ * What `send` did with a frame: put it on the socket, kept it to send later
+ * (`held`; see DaemonConnection.send's `onLeave`), or dropped it.
+ */
+export type OutboundSendResult = "sent" | "held" | "dropped";
+/** How a held frame left the hold: written to the socket, or dropped (socket closed, hold full, disconnect). */
+export type HeldFrameFate = "sent" | "dropped";
+
+/**
+ * #185: the hold of frames off the server's pre-ready list (preReadyFrames.ts)
+ * is bounded by count and by serialized size. Normally it holds a handful of
+ * frames for the seconds between socket open and `ready`; the bound is for a
+ * ready that does not come (a hung await before it) while timers and agents
+ * keep producing.
+ */
+export const PRE_READY_HOLD_MAX_FRAMES = 1_000;
+export const PRE_READY_HOLD_MAX_BYTES = 4 * 1024 * 1024;
+
+interface HeldFrame {
+  msg: MachineToServerMessage;
+  /** Serialized once, when it was produced: the hold sends what was sent to it. */
+  data: string;
+  /** UTF-8 size of `data`, counted against PRE_READY_HOLD_MAX_BYTES. */
+  bytes: number;
+  order: number;
+  onLeave?: (fate: HeldFrameFate) => void;
+}
+
 type OutboundDisposition =
   | { kind: "queued"; agentId: string; launchIdPresent: boolean; replacedPending: boolean }
   | { kind: "superseded" }
@@ -234,6 +357,8 @@ export class DaemonConnection {
   static readonly DUPLICATE_MEMORY_MS = 30 * 60_000;
   private duplicateClosedAt: number | null = null;
   private nextReconnectDelayOverrideMs: number | null = null;
+  /** #162: set by the handshake refusal / close that ends an attempt, read by scheduleReconnect. */
+  private nextReconnect: NextReconnect | null = null;
   private shouldConnect = true;
   private reconnectAttempt = 0;
   private connectAttempt: ConnectAttemptSpan | null = null;
@@ -281,6 +406,26 @@ export class DaemonConnection {
    * `ready` has gone out on the current socket.
    */
   private readySentOn: WebSocketLike | null = null;
+  /**
+   * #431: the same persistent refusal for this long switches to the long
+   * delay. The server answers a repeat refusal from a 10-minute cache
+   * (machineConnectRateLimit.ts), so this spans three of its verdicts: one
+   * wrong verdict (a failed hash check, a registrant briefly removed) is not
+   * enough.
+   */
+  static readonly PERSISTENT_REFUSAL_CONFIRM_MS = 30 * 60_000;
+  /** #431: the reconnect delay once a persistent refusal is confirmed, ±10% jitter. */
+  static readonly PERSISTENT_REFUSAL_RECONNECT_DELAY_MS = 30 * 60_000;
+  /** #431: the persistent refusal answered since the last open, and since when. */
+  private persistentRefusal: { reason: string; firstAtMs: number; longDelay: boolean } | null = null;
+  /**
+   * #185: every other frame off the server's pre-ready list, held in arrival
+   * order while the current socket has no `ready` sent on it (and, for the
+   * carried types, while there is no socket). Flushed right after the ready,
+   * merged with the latest-per-agent holds above by arrival order.
+   */
+  private heldFrames: HeldFrame[] = [];
+  private heldBytes = 0;
   private readonly latestObservedLaunchIdByAgent = new Map<string, string>();
 
   constructor(options: ConnectionOptions) {
@@ -299,6 +444,7 @@ export class DaemonConnection {
 
   disconnect() {
     this.shouldConnect = false;
+    this.dropHeldFrames(() => true, "disconnect_requested");
     this.pendingActivityByAgent.clear();
     this.pendingStatusByAgent.clear();
     this.pendingRuntimeReadyByAgent.clear();
@@ -321,7 +467,25 @@ export class DaemonConnection {
     }
   }
 
-  send(msg: MachineToServerMessage) {
+  /**
+   * Send a frame to the server, or hold it until it may go.
+   *
+   * #185: a frame whose type is not on the server's pre-ready list
+   * (preReadyFrames.ts) never goes on a socket before this daemon's `ready`
+   * has: the server would drop it. It is held, in arrival order, and written
+   * right after the ready (flushHeldUntilReady). The hold is bounded
+   * (PRE_READY_HOLD_MAX_FRAMES / _BYTES; full: the oldest held frame that is
+   * not carried across a reconnect is dropped first). A socket that closes
+   * before its ready keeps the carried types for the next one and drops the
+   * rest; with no socket the carried types are held too.
+   *
+   * `onLeave` is called once, later, exactly when the result is `held`: when
+   * the frame is written (`sent`) or dropped. Senders that start an ack or
+   * resend timer start it then, not at `send`, so a hold never eats into it.
+   * Not called for `agent:status` / `agent:activity` / `agent:runtime:ready`
+   * / `agent:credential:restored`, which are coalesced latest-per-agent.
+   */
+  send(msg: MachineToServerMessage, onLeave?: (fate: HeldFrameFate) => void): OutboundSendResult {
     if (
       this.ws?.readyState === WebSocket.OPEN
       && (msg.type === "agent:status" || msg.type === "agent:activity" || msg.type === "agent:runtime:ready" || msg.type === "agent:credential:restored")
@@ -341,7 +505,12 @@ export class DaemonConnection {
         ws_ready_state: this.ws.readyState,
         held_until_ready: true,
       });
-      return;
+      return disposition.kind === "queued" ? "held" : "dropped";
+    }
+    if (this.ws?.readyState === WebSocket.OPEN && this.readySentOn !== this.ws && !sendsBeforeReady(msg.type)) {
+      this.observeLaunchIdentity(msg);
+      this.holdFrame(msg, onLeave);
+      return "held";
     }
     if (this.ws?.readyState === WebSocket.OPEN) {
       this.observeLaunchIdentity(msg);
@@ -364,12 +533,17 @@ export class DaemonConnection {
       this.traceActivitySent(msg, "websocket_open");
       if (msg.type === "ready") {
         this.readySentOn = this.ws;
-        this.flushPendingActivity(this.ws);
+        this.flushHeldUntilReady(this.ws);
       }
-      return;
+      return "sent";
     }
 
     this.observeLaunchIdentity(msg);
+    // Not after disconnect(): there is no next socket to carry it to.
+    if (carriedAcrossReconnect(msg.type) && this.shouldConnect) {
+      this.holdFrame(msg, onLeave);
+      return "held";
+    }
     const disposition = this.queueReplayableMessage(msg);
     const now = this.clock.now();
 
@@ -391,7 +565,7 @@ export class DaemonConnection {
         replaced_pending: disposition.replacedPending,
         ws_ready_state: this.ws?.readyState ?? null,
       });
-      return;
+      return "held";
     }
     if (disposition.kind === "not_replayable" && now - this.lastDroppedSendLogAt > 5000) {
       this.lastDroppedSendLogAt = now;
@@ -402,10 +576,111 @@ export class DaemonConnection {
       reason: disposition.kind === "superseded" ? "superseded_launch" : "not_replayable",
       ws_ready_state: this.ws?.readyState ?? null,
     });
+    return "dropped";
   }
 
   get connected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /** The socket is open and this daemon's `ready` has gone out on it: every frame type is sent at once. */
+  get readySent(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN && this.readySentOn === this.ws;
+  }
+
+  /** #185: frames held until ready (or for the next socket); for tests and diagnostics. */
+  get heldFrameCount(): number {
+    return this.heldFrames.length;
+  }
+
+  private holdFrame(msg: MachineToServerMessage, onLeave: ((fate: HeldFrameFate) => void) | undefined) {
+    const order = this.nextEnqueueOrder++;
+    const data = JSON.stringify(msg);
+    const bytes = Buffer.byteLength(data, "utf8");
+    this.heldFrames.push({ msg, data, bytes, order, ...(onLeave ? { onLeave } : {}) });
+    this.heldBytes += bytes;
+    this.trace("daemon.connection.outbound_queued", {
+      outbound_message_kind: msg.type,
+      ws_ready_state: this.ws?.readyState ?? null,
+      held_until_ready: true,
+      held_count: this.heldFrames.length,
+    });
+    this.enforceHoldBound();
+  }
+
+  /**
+   * Over PRE_READY_HOLD_MAX_FRAMES or _BYTES: drop held frames, oldest first,
+   * until it fits; a type carried across reconnects only once none other is
+   * left. The frame just held is never the one dropped (a single frame over
+   * the byte bound is kept alone). Each drop is traced and counted
+   * (`daemon.connection.outbound_dropped`, reason `pre_ready_hold_full`) and
+   * its `onLeave` told, so a resend timer starts.
+   */
+  private enforceHoldBound() {
+    const dropped: HeldFrame[] = [];
+    while (
+      this.heldFrames.length > 1
+      && (this.heldFrames.length > PRE_READY_HOLD_MAX_FRAMES || this.heldBytes > PRE_READY_HOLD_MAX_BYTES)
+    ) {
+      const candidates = this.heldFrames.length - 1;
+      let index = this.heldFrames.findIndex((held, i) => i < candidates && !carriedAcrossReconnect(held.msg.type));
+      if (index < 0) index = 0;
+      const [held] = this.heldFrames.splice(index, 1);
+      this.heldBytes -= held!.bytes;
+      dropped.push(held!);
+    }
+    if (dropped.length === 0) return;
+    const now = this.clock.now();
+    if (now - this.lastDroppedSendLogAt > 5000) {
+      this.lastDroppedSendLogAt = now;
+      logger.warn(`[Daemon] Outbound hold before ready is full (${PRE_READY_HOLD_MAX_FRAMES} frames / ${PRE_READY_HOLD_MAX_BYTES} bytes): dropped the oldest`);
+    }
+    this.traceHeldDrops(dropped, "pre_ready_hold_full");
+    for (const held of dropped) this.notifyLeave(held, "dropped");
+  }
+
+  /** Drop the held frames `drops` selects (traced and counted per type), keep the others in order. */
+  private dropHeldFrames(drops: (held: HeldFrame) => boolean, reason: "closed_before_ready" | "disconnect_requested") {
+    if (this.heldFrames.length === 0) return;
+    const dropped = this.heldFrames.filter(drops);
+    if (dropped.length === 0) return;
+    this.heldFrames = this.heldFrames.filter((held) => !drops(held));
+    this.heldBytes = this.heldFrames.reduce((total, held) => total + held.bytes, 0);
+    this.traceHeldDrops(dropped, reason);
+    for (const held of dropped) this.notifyLeave(held, "dropped");
+  }
+
+  private traceHeldDrops(dropped: readonly HeldFrame[], reason: "pre_ready_hold_full" | "closed_before_ready" | "disconnect_requested" | "flush_failed") {
+    const countByType = new Map<string, number>();
+    for (const held of dropped) countByType.set(held.msg.type, (countByType.get(held.msg.type) ?? 0) + 1);
+    for (const [type, count] of countByType) {
+      this.trace("daemon.connection.outbound_dropped", {
+        outbound_message_kind: type,
+        reason,
+        message_count: count,
+        held_until_ready: true,
+        held_count: this.heldFrames.length,
+      });
+    }
+  }
+
+  /** A sender's `onLeave` never breaks the hold (the other frames' callbacks still run). */
+  private notifyLeave(held: HeldFrame, fate: HeldFrameFate) {
+    if (!held.onLeave) return;
+    try {
+      held.onLeave(fate);
+    } catch (err) {
+      logger.warn(`[Daemon] Held ${held.msg.type} ${fate}: its sender's callback failed (${errorClassOf(err)})`);
+    }
+  }
+
+  /**
+   * The current socket closed (or was given up) before or after its ready:
+   * whatever is still held was never written. The carried types wait for the
+   * next socket; the rest is dropped.
+   */
+  private settleHeldFramesOnSocketLoss() {
+    this.dropHeldFrames((held) => !carriedAcrossReconnect(held.msg.type), "closed_before_ready");
   }
 
   private doConnect() {
@@ -415,7 +690,7 @@ export class DaemonConnection {
     const wsUrl = this.options.serverUrl.replace(/^http/, "ws") + "/daemon/connect";
     const wsOptions = {
       ...buildWebSocketOptions(wsUrl, this.options.proxyEnv ?? process.env),
-      headers: { Authorization: `Bearer ${this.options.apiKey}` },
+      headers: handshakeRequestHeaders(this.options.apiKey, this.options.computerVersion),
     };
 
     logger.info(`[Daemon] Connecting to ${this.options.serverUrl}...`);
@@ -442,6 +717,9 @@ export class DaemonConnection {
     this.handshakeServerCapabilitiesValue = [];
     this.cfPopValue = null;
     let handshakeRejected = false;
+    let opened = false;
+    // An attempt that ends without a more specific reason failed before it opened.
+    this.nextReconnect = null;
     ws.on("upgrade", (response) => {
       if (this.ws !== ws) return;
       this.handshakeServerCapabilitiesValue = parseServerCapabilitiesHeader(response.headers[RAFT_SERVER_CAPABILITIES_HEADER]);
@@ -459,8 +737,13 @@ export class DaemonConnection {
       this.clearConnectTimeout();
       logger.info(`[Daemon] Connected to server${this.cfPopLogField()}`);
       this.reconnectAttempt = 0;
-      // Reset backoff
-      this.reconnectDelay = this.options.minReconnectDelayMs ?? 1000;
+      this.persistentRefusal = null;
+      // #162: the backoff is no longer reset here. An open is not an accepted
+      // `ready`: the Server may still refuse it (4005) or close it for lack of
+      // an admission slot (1013), and resetting on open kept refused
+      // Computers in a fast loop. The close handler resets it for every other
+      // close of an opened socket (the Server sends no ready acknowledgement).
+      opened = true;
       this.markInbound("websocket_open");
       this.resetWatchdog();
       connectAttempt.end("ok", {
@@ -529,6 +812,10 @@ export class DaemonConnection {
         cf_pop: this.cfPopValue,
       }, this.shouldConnect ? "cancelled" : "ok");
       if (code === MACHINE_DUPLICATE_CONNECTION_CLOSE_CODE) this.noteDuplicateMachineClose(reason);
+      if (opened) this.noteOpenedSocketClose(code);
+      // Before onDisconnect: a dropped frame's onLeave may start a resend
+      // timer that the owner's own disconnect handling then resets.
+      this.settleHeldFramesOnSocketLoss();
       this.options.onDisconnect();
       this.scheduleReconnect();
     });
@@ -570,12 +857,24 @@ export class DaemonConnection {
           terminal: true,
         }, "error");
       }
+      this.notePersistentRefusal(statusCode, reason);
       // Task #374: a server that refuses a held duplicate during the handshake
       // answers 409 instead of opening and closing with 4003; it gets the same
       // duplicate handling, so a recently displaced loser keeps its long delay.
       if (statusCode === 409 && reason !== null && reason === MACHINE_DUPLICATE_CONNECTION_HELD_CLOSE_REASON) {
         this.noteDuplicateMachineClose(reason);
       }
+      // #162: the Server's Retry-After on a refused handshake is a floor for the next attempt.
+      const retryAfterMs = RETRY_AFTER_STATUS_CODES.has(statusCode)
+        ? parseRetryAfterMs(response.headers["retry-after"], this.clock.now())
+        : null;
+      this.nextReconnect = {
+        reason: "handshake_refused",
+        floorMs: retryAfterMs ?? 0,
+        retryAfterMs,
+        statusCode,
+        closeCode: null,
+      };
       this.options.onHandshakeRejected?.({ statusCode, reason, code });
       response.resume();
       try { ws.terminate(); } catch { /* ignore */ }
@@ -635,6 +934,7 @@ export class DaemonConnection {
         logger.warn(`[Daemon] Terminating the timed-out WebSocket failed (${errorClassOf(err)}) — reconnecting without its close event`);
         this.ws = null;
         this.clearWatchdog();
+        this.settleHeldFramesOnSocketLoss();
         this.options.onDisconnect();
         this.scheduleReconnect();
       }
@@ -673,6 +973,75 @@ export class DaemonConnection {
     });
   }
 
+  /**
+   * #431. A 401 `server_not_found` / `machine_key_invalid` answered on every
+   * attempt for PERSISTENT_REFUSAL_CONFIRM_MS (no open and no other HTTP
+   * answer in between; an attempt with no answer at all keeps the clock) waits
+   * about PERSISTENT_REFUSAL_RECONNECT_DELAY_MS between attempts instead of the
+   * 30 s backoff cap; logged and traced once when it starts. Never stops: the
+   * refusal may be undone. Any other answer (a 429, a 503 while the server
+   * drains) starts the clock over, erring toward reconnecting. A Computer
+   * runner stops on `server_not_found` after 5 minutes on its own
+   * (packages/computer/src/terminalRejectionConfirm.ts); `machine_key_invalid`
+   * is only ever sent to legacy keys, which no Computer runner holds.
+   */
+  private notePersistentRefusal(statusCode: number, reason: string | null) {
+    if (statusCode !== 401 || reason === null || !PERSISTENT_HANDSHAKE_REFUSAL_REASONS.has(reason)) {
+      this.persistentRefusal = null;
+      return;
+    }
+    const now = this.clock.now();
+    if (this.persistentRefusal?.reason !== reason) {
+      this.persistentRefusal = { reason, firstAtMs: now, longDelay: false };
+      return;
+    }
+    const refusal = this.persistentRefusal;
+    if (now - refusal.firstAtMs < DaemonConnection.PERSISTENT_REFUSAL_CONFIRM_MS) return;
+    // ±10%, so machines refused by one fleet-wide verdict do not come back together.
+    const longDelayMs = Math.round(DaemonConnection.PERSISTENT_REFUSAL_RECONNECT_DELAY_MS * (0.9 + 0.2 * Math.random()));
+    this.nextReconnectDelayOverrideMs = Math.max(this.nextReconnectDelayOverrideMs ?? 0, longDelayMs);
+    if (refusal.longDelay) return;
+    refusal.longDelay = true;
+    logger.error(
+      `[Daemon] The server has refused this machine key (${reason}) for ${Math.round((now - refusal.firstAtMs) / 60_000)} minutes. `
+        + (reason === "server_not_found"
+          ? "The server it belongs to no longer exists: stop this daemon, or set it up again for a server that exists. "
+          : "The key is not valid on this server (unknown, or whoever registered it left): stop this daemon, or set it up again with a new key. ")
+        + `Retrying every ${Math.round(DaemonConnection.PERSISTENT_REFUSAL_RECONNECT_DELAY_MS / 60_000)} minutes.`,
+    );
+    this.trace("daemon.connection.persistent_refusal", {
+      status_code: statusCode,
+      slock_reason: reason,
+      refused_for_ms: now - refusal.firstAtMs,
+      reconnect_delay_ms: longDelayMs,
+    }, "error");
+  }
+
+  /**
+   * #162. An opened socket closed. 4005 (ready refused) and 1013 (no
+   * admission slot) keep the backoff growing; any other close of an opened
+   * socket resets it, as an open used to, so an accepted connection that
+   * drops (1001 drain included) comes back on the shortest window.
+   */
+  private noteOpenedSocketClose(code: number) {
+    if (code === READY_REFUSED_CLOSE_CODE) {
+      this.nextReconnect = { reason: "ready_refused", floorMs: 0, retryAfterMs: null, statusCode: null, closeCode: code };
+      return;
+    }
+    if (code === TRY_AGAIN_LATER_CLOSE_CODE) {
+      this.nextReconnect = { reason: "try_again_later", floorMs: TRY_AGAIN_LATER_MIN_DELAY_MS, retryAfterMs: null, statusCode: null, closeCode: code };
+      return;
+    }
+    this.reconnectDelay = this.options.minReconnectDelayMs ?? 1000;
+    this.nextReconnect = {
+      reason: code === 1001 ? "server_draining" : "disconnected",
+      floorMs: 0,
+      retryAfterMs: null,
+      statusCode: null,
+      closeCode: code,
+    };
+  }
+
   private scheduleReconnect() {
     if (!this.shouldConnect) return;
     if (this.reconnectTimer) return;
@@ -680,12 +1049,22 @@ export class DaemonConnection {
     this.reconnectAttempt += 1;
     const override = this.nextReconnectDelayOverrideMs;
     this.nextReconnectDelayOverrideMs = null;
-    const delayMs = override ?? (this.options.reconnectDelayFor ?? jitteredReconnectDelay)(this.reconnectDelay);
-    logger.info(`[Daemon] Reconnecting to server in ${delayMs}ms (attempt ${this.reconnectAttempt})`);
+    const next = this.nextReconnect ?? { reason: "connect_failed", floorMs: 0, retryAfterMs: null, statusCode: null, closeCode: null };
+    this.nextReconnect = null;
+    const backoffDelayMs = next.floorMs + (this.options.reconnectDelayFor ?? jitteredReconnectDelay)(this.reconnectDelay);
+    const delayMs = override === null ? backoffDelayMs : Math.max(override, backoffDelayMs);
+    logger.info(`[Daemon] Reconnecting to server in ${delayMs}ms (attempt ${this.reconnectAttempt}, reason=${next.reason}${next.retryAfterMs !== null ? `, retry_after_ms=${next.retryAfterMs}` : ""})`);
     this.trace("daemon.connection.reconnect_scheduled", {
       reconnect_attempt: this.reconnectAttempt,
       delay_ms: delayMs,
       backoff_ms: this.reconnectDelay,
+      reason: next.reason,
+      floor_ms: next.floorMs,
+      // Task #374's duplicate-machine delay when one is set; the wait is max(override_ms, floor + jitter).
+      override_ms: override,
+      retry_after_ms: next.retryAfterMs,
+      status_code: next.statusCode,
+      close_code: next.closeCode,
     });
     this.reconnectTimer = this.clock.setTimeout(() => {
       this.reconnectTimer = null;
@@ -857,14 +1236,27 @@ export class DaemonConnection {
     }
   }
 
-  private flushPendingActivity(ws: WebSocketLike) {
+  /**
+   * Right after `ready` went out on `ws`: everything held for it, in the
+   * order it was produced. The latest-per-agent holds (status, activity,
+   * runtime ready, credential restored) take the position of their latest
+   * frame, so the server sees one arrival order across them and the #185
+   * hold; within one agent that is also the shared client sequence. All of
+   * it is written before any `onLeave` runs, so a callback that sends cannot
+   * overtake a held frame.
+   */
+  private flushHeldUntilReady(ws: WebSocketLike) {
+    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    const held = this.heldFrames;
     if (
-      this.pendingActivityByAgent.size === 0
+      held.length === 0
+      && this.pendingActivityByAgent.size === 0
       && this.pendingStatusByAgent.size === 0
       && this.pendingRuntimeReadyByAgent.size === 0
       && this.pendingCredentialRestored.size === 0
     ) return;
-    if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+    this.heldFrames = [];
+    this.heldBytes = 0;
 
     const statuses = [...this.pendingStatusByAgent.values()];
     const activities = [...this.pendingActivityByAgent.values()];
@@ -874,22 +1266,50 @@ export class DaemonConnection {
     this.pendingActivityByAgent.clear();
     this.pendingRuntimeReadyByAgent.clear();
     this.pendingCredentialRestored.clear();
-    // Agents replay in the order their frames were first queued; within one
-    // agent, status, activity, readiness and credential restores go out in the order they were
-    // produced (queue order; for status and activity this is also the shared
-    // client sequence).
-    const byAgent = new Map<string, MachineToServerMessage[]>();
-    for (const msg of [...activities, ...statuses, ...readies, ...restored]) {
-      const agentId = (msg as { agentId: string }).agentId;
-      const frames = byAgent.get(agentId) ?? [];
-      frames.push(msg);
-      byAgent.set(agentId, frames);
+    const pending: Array<{ msg: MachineToServerMessage; data: string; order: number }> = [
+      ...[...activities, ...statuses, ...readies, ...restored].map((msg) => ({
+        msg,
+        data: JSON.stringify(msg),
+        order: this.enqueueOrder.get(msg) ?? 0,
+      })),
+      ...held,
+    ].sort((a, b) => a.order - b.order);
+    // A write that throws ends the flush. Of the held frames not written, the
+    // types carried across a reconnect go back into the hold, in their order,
+    // for the next socket's ready; the rest is dropped (traced, its sender
+    // told, so its resend timer starts) instead of leaving an outbox or
+    // Worker-event send without a timer.
+    const written = new Set<object>();
+    try {
+      for (const frame of pending) {
+        ws.send(frame.data);
+        written.add(frame);
+        this.traceActivitySent(frame.msg, "replay");
+      }
+    } catch (err) {
+      logger.warn(`[Daemon] Flushing the frames held until ready failed (${errorClassOf(err)})`);
+      const unwritten = held.filter((frame) => !written.has(frame));
+      const carried = unwritten.filter((frame) => carriedAcrossReconnect(frame.msg.type));
+      const dropped = unwritten.filter((frame) => !carriedAcrossReconnect(frame.msg.type));
+      // Ahead of anything held since: these are older.
+      this.heldFrames = [...carried, ...this.heldFrames];
+      this.heldBytes += carried.reduce((total, frame) => total + frame.bytes, 0);
+      this.enforceHoldBound();
+      this.traceHeldDrops(dropped, "flush_failed");
+      for (const frame of dropped) this.notifyLeave(frame, "dropped");
+      for (const frame of held) if (written.has(frame)) this.notifyLeave(frame, "sent");
+      return;
     }
-    const pending = [...byAgent.values()].flatMap((frames) => [...frames].sort((a, b) =>
-      (this.enqueueOrder.get(a) ?? 0) - (this.enqueueOrder.get(b) ?? 0)));
-    for (const msg of pending) {
-      ws.send(JSON.stringify(msg));
-      this.traceActivitySent(msg, "replay");
+    if (held.length > 0) {
+      const countByType = new Map<string, number>();
+      for (const frame of held) countByType.set(frame.msg.type, (countByType.get(frame.msg.type) ?? 0) + 1);
+      for (const [type, count] of countByType) {
+        this.trace("daemon.connection.outbound_replayed", {
+          outbound_message_kind: type,
+          message_count: count,
+          held_until_ready: true,
+        });
+      }
     }
     if (readies.length > 0) {
       this.trace("daemon.connection.outbound_replayed", {
@@ -915,6 +1335,7 @@ export class DaemonConnection {
         message_count: statuses.length,
       });
     }
+    for (const frame of held) this.notifyLeave(frame, "sent");
   }
 
   private flushPendingSessionInvalidations(ws: WebSocketLike) {

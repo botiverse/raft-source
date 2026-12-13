@@ -5,6 +5,7 @@ import {
   actionCardActionSchema,
   extractHandleName,
   looksLikeUuid,
+  preparedRequestPlanAgentActionSchema,
   validateActionCardAction,
 } from "@botiverse/raft-shared";
 
@@ -34,7 +35,7 @@ test("raft action prepare in a shared channel prints the Server's notice after t
     JSON.stringify({ type: "channel:create", name: "demo", visibility: "public" }),
   );
   assert.equal(run.exitCode, 0, run.stderr);
-  assert.equal(run.stdout, `Action card posted to #partners as message 99990000-1111-4222-8333-444455556666 (short 99990000).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n${notice}\n`);
+  assert.equal(run.stdout, `Action card posted to #partners as message 99990000-1111-4222-8333-444455556666 (short 99990000).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nWhile nobody has acted on it, you can withdraw it with: raft action withdraw --message 99990000\n${notice}\n`);
 });
 
 test("raft action prepare --help says who can use a card in a shared channel, and which cards are refused there", async () => {
@@ -56,14 +57,14 @@ test("raft action prepare: a question card says whom it asks, where the answers 
   assert.equal(asked.exitCode, 0, asked.stderr);
   assert.equal(
     asked.stdout,
-    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking @tenny.\nWhen they answer, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you, and an answer after that still reaches you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
 
   const anyone = await runPinned(["action", "prepare", "--target", "#ops"], [{ method: "POST", path: /prepare-action/, data: stored({ kind: "anyone" }) }], JSON.stringify({ ...question, to: "anyone" }));
   assert.equal(anyone.exitCode, 0, anyone.stderr);
   assert.equal(
     anyone.stdout,
-    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking anyone.\nWhen someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
+    `Question card posted to #ops as message ${id} (short 1a2b3c4d), asking anyone.\nWhen someone answers, the answers arrive as a reply in the card's thread that @mentions you; you do not need to poll. It expires 2026-10-31 16:00 UTC; if nobody answers by then, a reply tells you, and an answer after that still reaches you.\nIf you no longer need the answers, withdraw it with: raft action withdraw --message 1a2b3c4d\n`,
   );
 
   // In a DM `to` may be left out: the Server's addressee names the person. A card posted in a thread gets its reply there.
@@ -451,6 +452,30 @@ test("raft action prepare --help: its question:ask example is a valid card of tw
   assert.doesNotMatch(help, /confirm card|not in a typed message/);
 });
 
+test("raft action prepare --help: its agent:migrate_batch example is a valid card, and it says the draftHint is shown to everyone", () => {
+  const help = actionPrepareCommand.spec.helpAfter ?? "";
+  const examples = [...help.matchAll(/raft action prepare --target "#infra" <<'RAFTACTION'\n\s*(\{.*\})\n\s*RAFTACTION/g)];
+  assert.equal(examples.length, 1, help);
+  const parsed = actionCardActionSchema.safeParse(JSON.parse(examples[0]![1]!));
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  assert.equal(parsed.data?.type, "agent:migrate_batch");
+  assert.match(help, /never put secrets,\ntokens or private details in it/);
+  assert.match(help, /raft action withdraw/);
+});
+
+test("raft action prepare --help: its agent:create_external example is a valid card, and it names the claim command, its 24 hours and the 3-card limit", () => {
+  const help = actionPrepareCommand.spec.helpAfter ?? "";
+  const examples = [...help.matchAll(/raft action prepare --target "#deploys" <<'RAFTACTION'\n\s*(\{.*\})\n\s*RAFTACTION/g)];
+  assert.equal(examples.length, 1, help);
+  const parsed = actionCardActionSchema.safeParse(JSON.parse(examples[0]![1]!));
+  assert.equal(parsed.success, true, JSON.stringify(parsed.error?.issues));
+  assert.equal(parsed.data?.type, "agent:create_external");
+  assert.match(help, /raft agent login claim --card <the card's id>/);
+  assert.match(help, /within 24 hours of the confirm/);
+  assert.match(help, /At most 3 of your\nagent:create_external cards/);
+  assert.match(help, /"runBy"\n\("proposer", the default/);
+});
+
 test("question:ask: a question of one option is a valid card; none, or one with Other…, is not", () => {
   const card = (question: Record<string, unknown>) => ({ type: "question:ask", to: "@tenny", questions: [{ id: "ack", kind: "single", text: "Seen it?", ...question }] });
   assert.equal(actionCardActionSchema.safeParse(card({ options: [{ value: "ok", label: "Got it" }] })).success, true);
@@ -556,6 +581,34 @@ test("raft action prepare: a request card echoes the summary the person sees, wh
   assert.match(older.stdout, /\nIf you no longer need it, withdraw it with: raft action withdraw --message 1a2b3c4d\n$/, "a request card can still be withdrawn");
 });
 
+test("raft action prepare: a plan card goes to the Server as written, and its receipt names every step the person sees", async () => {
+  const id = "2b3c4d5e-1111-4222-8333-444455556666";
+  const action = {
+    type: "request:prepare", to: "@tenny",
+    plan: { steps: [{ operation: "channel:create", args: { name: "#launch", visibility: "private" } }, { operation: "task:assign", args: { task: "#ops:#7", assignee: "@tenny" } }] },
+  };
+  const title = "Run 2 steps in order: 1. Create channel #launch; 2. Assign task #7 in #ops to @tenny";
+  const answer = {
+    messageId: id,
+    metadata: { kind: "action-card", state: "prepared" },
+    preparedRequest: { summary: title, title, for: "@tenny", operation: "request:plan", result: "reply" },
+  };
+  const run = await runPinned(["action", "prepare", "--target", "#ops"], [{ method: "POST", path: /prepare-action$/, data: answer }], JSON.stringify(action));
+  assert.equal(run.exitCode, 0, run.stderr);
+  assert.deepEqual((run.requests[0]?.body as { action?: unknown }).action, action);
+  assert.equal(
+    run.stdout,
+    `Request card posted to #ops as message ${id} (short 2b3c4d5e) for @tenny.\nIt shows them: ${title}.\nWhen they confirm or decline it, the result arrives as a reply in the card's thread that @mentions you; you do not need to poll.\nIf you no longer need it, withdraw it with: raft action withdraw --message 2b3c4d5e\n`,
+  );
+});
+
+test("raft action prepare --help: its plan card example is a plan the shared schema takes", async () => {
+  const help = (await runPinned(["action", "prepare", "--help"], [])).stdout;
+  const example = /\n {2}(\{"type":"request:prepare","to":"@alice","plan":.*\})\n {2}RAFTACTION/.exec(help);
+  assert.ok(example, help);
+  assert.equal(preparedRequestPlanAgentActionSchema.safeParse(JSON.parse(example[1]!)).success, true);
+});
+
 test("raft action prepare --help points at --list for request cards", async () => {
   const help = (await runPinned(["action", "prepare", "--help"], [])).stdout;
   assert.match(help, /--list +List the operations you can prepare as a request card/);
@@ -572,4 +625,54 @@ test("actionCardActionSchema keeps agent:create's suggestedRuntime; it is not fo
   const hosted = actionCardActionSchema.safeParse({ type: "agent:create", name: "scout", hosting: "antiproton", suggestedRuntime: "codex" });
   assert.ok(hosted.success);
   if (hosted.success) assert.match(validateActionCardAction(hosted.data) ?? "", /leave out suggestedRuntime/);
+});
+
+test("raft action prepare: a batch migration card prints its batch, when it expires, each move's checks now, where the results arrive and how to withdraw it (#wg-agent-migration:#31 B2)", async () => {
+  const id = "7a13b995-1111-4222-8333-444455556666";
+  const action = {
+    type: "agent:migrate_batch",
+    items: [{ agent: "@builder", from: "hetzner-old", to: "hetzner-new" }, { agent: "@scout", from: "hetzner-old", to: "hetzner-new" }],
+  };
+  const migrationBatch = {
+    batchId: "b0b0b0b0-2222-4333-8444-555566667777",
+    manifestSha256: "fc07",
+    expiresAt: "2026-11-29T18:45:09.588Z",
+    prechecks: {
+      ok: false,
+      checkedAt: "2026-11-29T17:45:09.588Z",
+      items: [
+        // Nobody was asked at prepare: the runtime is "not checked yet", not a failure.
+        { index: 0, agentId: "a0", ok: true, checks: [{ check: "permission", status: "pass" }, { check: "runtime", status: "fail", code: "TARGET_RUNTIME_UNVERIFIED", message: "could not confirm" }] },
+        { index: 1, agentId: "a1", ok: false, checks: [{ check: "target_disk", status: "fail", code: "TARGET_DISK_FULL", message: "hetzner-new has 2 GiB free; this move needs 5 GiB." }] },
+      ],
+    },
+  };
+  const run = await runPinned(
+    ["action", "prepare", "--target", "#infra"],
+    [{ method: "POST", path: /prepare-action/, data: { messageId: id, metadata: { kind: "action-card" }, migrationBatch } }],
+    JSON.stringify(action),
+  );
+  assert.equal(run.exitCode, 0, run.stderr);
+  assert.equal(run.stdout, [
+    `Batch migration card posted to #infra as message ${id} (short 7a13b995): batch b0b0b0b0-2222-4333-8444-555566667777, 2 moves.`,
+    "A person checks every move again on its confirm page and confirms once; the moves then run one at a time, as them. If nobody confirms it by 2026-11-29 18:45 UTC, it expires.",
+    "Each move's checks now (they run again at confirm):",
+    "  1. @builder hetzner-old → hetzner-new: not checked yet: runtime",
+    "  2. @scout hetzner-old → hetzner-new: fails TARGET_DISK_FULL: hetzner-new has 2 GiB free; this move needs 5 GiB.",
+    "Each move's result and then a summary arrive as replies in the card's thread; the summary @mentions you. You do not need to poll.",
+    "If you no longer need it, withdraw it before anyone confirms it with: raft action withdraw --message 7a13b995",
+    "",
+  ].join("\n"));
+  assert.doesNotMatch(run.stdout, /30 days|can't be withdrawn/);
+});
+
+test("raft action prepare: a batch card's prepare refusal is the Server's sentence under PREPARE_FAILED (no program acts on its code; #wg-agent-migration:#31 B3)", async () => {
+  const tooLarge = "A batch holds at most 10 moves; this one has 11. Split it into several cards.";
+  const big = await runPinned(
+    ["action", "prepare", "--target", "#infra"],
+    [{ method: "POST", path: /prepare-action/, response: { ok: false, status: 422, error: tooLarge, errorCode: "BATCH_TOO_LARGE", data: null } }],
+    JSON.stringify({ type: "agent:migrate_batch", items: [] }),
+  );
+  assert.equal(big.exitCode, 1);
+  assert.equal(big.stderr, [`Error: ${tooLarge}`, "Code: PREPARE_FAILED", "Retryable: no", ""].join("\n"));
 });

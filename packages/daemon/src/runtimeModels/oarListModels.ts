@@ -1,4 +1,4 @@
-import type { AvailableInstallation, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
+import type { AvailableInstallation, ListModelsOptions, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
 
 import {
   clearClockTimeout,
@@ -39,6 +39,8 @@ export interface OarModelSourceInput {
   readonly deadlineMs: number;
   /** Passed to the lister. Keep it above `deadlineMs` so our deadline, not OAR's kill, decides. */
   readonly listerTimeoutMs?: number;
+  /** Optional environment overlay forwarded to OAR's `listModels` (e.g. OpenCode 2.x plugin isolation). */
+  readonly env?: ListModelsOptions["env"];
   /**
    * The label the form shows. Callers decide whether OAR's `displayName` is
    * enough: for provider-routed runtimes it omits the provider, so two
@@ -67,25 +69,51 @@ export interface OarModelSourceInput {
 const DEADLINE = Symbol("deadline");
 
 /**
- * The listing each lister is running right now. Our deadline only stops
- * waiting; the listing (and its process) runs on to the lister's own timeout.
- * A request in that window joins the running listing instead of starting a
- * second one, so one runtime never has two listings at once.
+ * The listing each lister is running right now, keyed by `(lister, env)`. Our
+ * deadline only stops waiting; the listing (and its process) runs on to the
+ * lister's own timeout. A request in that window with the same env overlay
+ * joins the running listing instead of starting a second one, while a request
+ * carrying a different env overlay (e.g. updated local provider config) starts
+ * its own listing rather than reusing stale config.
  *
- * Keyed by lister function, not by installation: correct while each lister
- * serves a single installation (OpenCode's `opencode`, Claude's host `claude`). A
- * lister serving several installations needs an installation-scoped key, or
- * one installation's request would join another's listing.
+ * Keyed by lister function + canonical env, not by installation: correct while
+ * each lister serves a single installation (OpenCode's `opencode`, Claude's
+ * host `claude`). A lister serving several installations needs an
+ * installation-scoped key, or one installation's request would join another's
+ * listing.
  */
-const runningListings = new WeakMap<ModelLister, Promise<ListModelsResult>>();
+const runningListings = new WeakMap<ModelLister, Map<string, Promise<ListModelsResult>>>();
+
+function canonicalEnvKey(env: ListModelsOptions["env"] | undefined): string {
+  if (!env) return "__default__";
+  const entries = Object.entries(env)
+    .filter((entry): entry is [string, string | null] => typeof entry[1] === "string" || entry[1] === null)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return JSON.stringify(entries);
+}
 
 function joinOrStartListing(input: OarModelSourceInput): Promise<ListModelsResult> {
-  const running = runningListings.get(input.lister);
+  const envKey = canonicalEnvKey(input.env);
+  let byEnv = runningListings.get(input.lister);
+  const running = byEnv?.get(envKey);
   if (running) return running;
-  const started = input.lister(input.installation, { timeoutMs: input.listerTimeoutMs ?? input.deadlineMs + 5_000 });
-  runningListings.set(input.lister, started);
+  const started = input.lister(input.installation, {
+    timeoutMs: input.listerTimeoutMs ?? input.deadlineMs + 5_000,
+    ...(input.env ? { env: input.env } : {}),
+  });
+  if (!byEnv) {
+    byEnv = new Map();
+    runningListings.set(input.lister, byEnv);
+  }
+  const mapRef = byEnv;
+  mapRef.set(envKey, started);
   const clear = () => {
-    if (runningListings.get(input.lister) === started) runningListings.delete(input.lister);
+    if (mapRef.get(envKey) === started) {
+      mapRef.delete(envKey);
+      if (mapRef.size === 0 && runningListings.get(input.lister) === mapRef) {
+        runningListings.delete(input.lister);
+      }
+    }
   };
   started.then(clear, clear);
   return started;

@@ -6,10 +6,12 @@
 // - A rejected single-draft send shows its reason on that card without disturbing other drafts.
 // - Sending one of N drafts decrements the bar to Send (N-1); sending the last draft leaves
 //   comment mode (`browsing`) and hides the bar.
+// - ⌘Z / ⇧⌘Z (Ctrl+Z / Ctrl+Shift+Z) on the surface undo and redo the person's draft changes (registry "undo-draft" /
+//   "redo-draft", ArtifactReviewBar), but never in a field, whose own undo it is (#triage:#727).
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import { useEffect } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { vi } from "vitest";
 import { ToastProvider } from "@botiverse/raft-ui";
 import { asArtifactCommentDraftId, asArtifactCommentId, asArtifactId, asChannelId } from "@botiverse/raft-shared";
@@ -289,5 +291,92 @@ describe("#421 single Artifact draft send", () => {
     assert.equal(sendAttempts, 1);
     assert.ok(screen.getByTestId("artifact-comment-pending-reason"), "rejection shown on PendingReplyDraft");
     assert.ok(screen.queryByTestId("artifact-review-draft-reason") === null, "other draft unaffected");
+  });
+});
+
+/** A draft store standing in for the server: what the person's drafts are after each write. */
+function draftServer() {
+  const drafts = new Map<string, ArtifactCommentDraft>();
+  let next = 1;
+  const source = {
+    kind: "stand-in",
+    getComments: async () => ({ comments: [], olderCursor: null }),
+    reviewDrafts: async () => ({ drafts: [...drafts.values()] }),
+    createReviewDraft: async (_id: unknown, input: Pick<ArtifactCommentDraft, "target" | "body">) => {
+      const id = asArtifactCommentDraftId(`00000000-0000-4000-8000-00000000000${next++}`);
+      const draft: ArtifactCommentDraft = {
+        id,
+        version: 1,
+        target: input.target,
+        body: input.body,
+        replyTo: null,
+        createdAt: "2026-11-25T01:00:00.000Z",
+        updatedAt: "2026-11-25T01:00:00.000Z",
+        expiresAt: "2026-12-25T01:00:00.000Z",
+      };
+      drafts.set(id, draft);
+      return { draft };
+    },
+    deleteReviewDraft: async (_id: unknown, draftId: string) => {
+      drafts.delete(draftId);
+    },
+  } as unknown as ArtifactSource;
+  return { source, count: () => drafts.size };
+}
+
+/** Ctrl+Z / Ctrl+Shift+Z (jsdom is not a Mac: ⌘ is Ctrl) on `target`. */
+const undoKey = (target: Element) => fireEvent.keyDown(target, { key: "z", code: "KeyZ", ctrlKey: true });
+const redoKey = (target: Element) => fireEvent.keyDown(target, { key: "Z", code: "KeyZ", ctrlKey: true, shiftKey: true });
+
+describe("Artifact review undo and redo keys", () => {
+  // shortcut-test: undo-draft
+  // shortcut-test: redo-draft
+  it("Ctrl+Z undoes the draft just added and Ctrl+Shift+Z makes it again; in a field the keys are the field's", async () => {
+    const server = draftServer();
+    setArtifactSourceForTests(server.source);
+    let api: ReturnType<typeof useArtifactReview> = null;
+    function Surface() {
+      api = useArtifactReview();
+      return (
+        <>
+          <input aria-label="A field on the surface" />
+          <ArtifactReviewBar kind="html" />
+        </>
+      );
+    }
+    render(
+      <TestIntlProvider>
+        <ToastProvider>
+          <ArtifactCommentsProvider data={makeViewerData()}>
+            <ArtifactReviewProvider>
+              <Surface />
+            </ArtifactReviewProvider>
+          </ArtifactCommentsProvider>
+        </ToastProvider>
+      </TestIntlProvider>,
+    );
+    await waitFor(() => assert.ok(api !== null && api.drafts !== null, "drafts loaded"));
+    // Comment mode, where drafts are written (the bar stays up with none).
+    act(() => { api!.enterCommenting(); });
+    await act(async () => {
+      await api!.addDraftAt({ scope: "artifact" }, [{ type: "text", text: "tighten the hero copy" }]);
+    });
+    assert.equal(server.count(), 1);
+    await waitFor(() => assert.equal(screen.getByTestId("artifact-review-bar").getAttribute("data-count"), "1"));
+
+    // In a field ⌘Z is the field's own undo: the draft stays, and the key is left to the field.
+    const field = screen.getByRole("textbox", { name: "A field on the surface" });
+    field.focus();
+    assert.equal(undoKey(field), true, "not taken in a field");
+    assert.equal(server.count(), 1, "the draft stays");
+
+    field.blur();
+    assert.equal(undoKey(document.body), false, "taken on the surface");
+    await waitFor(() => assert.equal(server.count(), 0, "undone: the draft is deleted"));
+
+    // The undo's write done, there is something to redo (the bar's Redo is enabled).
+    await waitFor(() => assert.equal(screen.getByTestId("artifact-review-redo").hasAttribute("disabled"), false));
+    assert.equal(redoKey(document.body), false, "redo taken on the surface");
+    await waitFor(() => assert.equal(server.count(), 1, "redone: the draft is made again"));
   });
 });

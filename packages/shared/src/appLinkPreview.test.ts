@@ -67,6 +67,23 @@ test("origin and segment matching cannot capture lookalike domains or sibling pr
   for (const value of ['https://app.example.evil.test/pr/1','https://app.example/private','http://app.example/pr/1']) assert.equal(matchesAppPreview(value, config), false);
   assert.equal(appLinkPreviewRegistrationSchema.safeParse({ ...config, endpoint: 'https://other.example/callback' }).success, false);
 });
+test("additional origins (#proj-apps:#159): links on any registered origin match, under the same paths; each is an HTTPS origin, at most three, none repeated", () => {
+  const base = { origin: 'https://old.example', endpoint: 'https://old.example/preview', paths: ['/pr'] };
+  const config = appLinkPreviewRegistrationSchema.parse({ ...base, additional_origins: ['https://new.example'] });
+  assert.deepEqual(config.additional_origins, ['https://new.example']);
+  const stored = { origin: config.origin, additionalOrigins: config.additional_origins, paths: config.paths };
+  for (const url of ['https://old.example/pr/1', 'https://new.example/pr/1']) assert.ok(matchesAppPreview(url, stored), url);
+  for (const url of ['https://new.example/private', 'https://new.example.evil.test/pr/1', 'http://new.example/pr/1', 'https://other.example/pr/1']) assert.equal(matchesAppPreview(url, stored), false, url);
+  assert.equal(matchesAppPreview('https://new.example/pr/1', { origin: config.origin, paths: config.paths }), false, "a registration without them matches its origin alone");
+  assert.equal(appLinkPreviewRegistrationSchema.parse(base).additional_origins, undefined);
+  for (const additional_origins of [['https://a.example', 'https://b.example', 'https://c.example', 'https://d.example'], ['https://a.example', 'https://a.example'], ['https://old.example'],
+    ['https://a.example/'], ['http://a.example'], ['https://a.example:8443'], ['https://user@a.example'], [''], null]) {
+    assert.equal(appLinkPreviewRegistrationSchema.safeParse({ ...base, additional_origins }).success, false, JSON.stringify(additional_origins));
+  }
+  // The callback and the action endpoint stay on `origin`.
+  assert.equal(appLinkPreviewRegistrationSchema.safeParse({ ...base, additional_origins: ['https://new.example'], endpoint: 'https://new.example/preview' }).success, false);
+  assert.equal(appLinkPreviewRegistrationSchema.safeParse({ ...base, additional_origins: ['https://new.example'], action_endpoint: 'https://new.example/actions' }).success, false);
+});
 test("an action endpoint follows the callback's rules: same origin, public HTTPS, no query", () => {
   const base = { origin: 'https://app.example', endpoint: 'https://app.example/preview', paths: ['/pr'] };
   assert.equal(appLinkPreviewRegistrationSchema.parse({ ...base, action_endpoint: 'https://app.example/card-actions' }).action_endpoint, 'https://app.example/card-actions');

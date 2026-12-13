@@ -20,12 +20,14 @@ import { getDb } from "../db/index";
 import { actionCards, channelAgents, channels } from "../db/schema";
 import * as channelService from "../services/channelService";
 import { sweepPreparedRequestCards } from "../services/preparedRequestCards";
-import { setOwnerRouteDispatcherForTest } from "../services/assistantOwnerActionCards";
+import { withoutAgentHiddenActionCardSpec } from "../services/actionCardPresentation";
+import { setOwnerRouteDispatcherForTest } from "../services/ownerRouteDispatch";
 import { AGENT_CHANNEL_NOT_FOUND_REFUSAL } from "./agentRouteRefusals";
 import { cardRow, post } from "../test/actionCardFormFixture";
 import {
-  agentApi, decide, prepare, prepareArchive, prepareStop, replies, reset, stored, stubRunner, waitFor, world,
+  agentApi, decide, installList, prepare, prepareArchive, prepareStop, replies, reset, stored, stubRunner, TEST_ROUTES, waitFor, world,
 } from "../test/preparedRequestFixture";
+import { DELEGABLE_CARD_ROUTES } from "../services/delegableCardRoutes";
 
 const test = createApiTest();
 
@@ -196,7 +198,26 @@ test("commit: the route's own permission check refuses a person without it; the 
     const action = (await stored(card.messageId)).action;
     assert.equal(action.attempt, 2);
     assert.deepEqual({ status: action.refusal?.status, code: action.refusal?.code, attempt: action.refusal?.attempt }, { status: 403, code: "channel_archive_forbidden", attempt: 1 });
-    assert.ok(!JSON.stringify(action).includes("Only admins"), "the route's sentence is not on the card the agent reads");
+    // The route's sentence is on the card for everyone in the conversation (Tenny, #triage:#700), one plain line that ends
+    // as a sentence; the card's spec draws it beside the code. The agent's read leaves it out: it hears the code.
+    assert.equal(action.refusal?.message, "Only admins can archive channels.");
+    const presentation = (await stored(card.messageId)).presentation as Body;
+    const notice = JSON.stringify((presentation.card as Body).spec);
+    assert.ok(notice.includes("actionCard.preparedRequest.refusedWithReason") && notice.includes(`"reason":"Only admins can archive channels."`), notice);
+    const agentRead = withoutAgentHiddenActionCardSpec(await stored(card.messageId));
+    assert.ok(!JSON.stringify(agentRead).includes("Only admins"), "the route's sentence is not on the card the agent reads");
+    assert.equal((agentRead.action as Body).refusal?.code, "channel_archive_forbidden", "its code is");
+    // And through a real agent exit (`raft action view`): the code, not the sentence.
+    const viewed = await fetch(`${app.baseUrl}/internal/agent-api/actions/${card.messageId}`, { headers: { Authorization: `Bearer ${w.agentKey}` } });
+    const viewedText = await viewed.text();
+    assert.equal(viewed.status, 200, viewedText);
+    assert.ok(viewedText.includes("channel_archive_forbidden") && !viewedText.includes("Only admins"), viewedText);
+    // Declined after the refusal: the ended card keeps no "try again" notice.
+    assert.equal((await decide(app.baseUrl, w, "alice", card.messageId, "decline")).status, 200);
+    const declined = await stored(card.messageId);
+    assert.equal(declined.action.refusal, undefined);
+    assert.equal(((await cardRow(card.messageId)).payload as Body).refusal, undefined);
+    assert.ok(!JSON.stringify(declined.presentation).includes("actionCard.preparedRequest.refused"), "no refusal notice once it ended");
     const told = await waitFor(() => replies(w, card.messageId), (lines) => lines.length > 0);
     assert.match(told[0]!, /\): still open\. @[\w-]+ confirmed it, but the request was refused \(channel_archive_forbidden\)\./);
   } finally {
@@ -229,6 +250,78 @@ test("a 4xx reopens the card and the next confirm runs with the next attempt's i
     assert.ok(told.some((line) => line.includes("): done.")));
     for (const line of told) assert.ok(!line.includes("route-body-sentinel") && !line.includes("busy\""), line);
     assert.ok(!JSON.stringify(await stored(card.messageId)).includes("route-body-sentinel"));
+  } finally {
+    reset();
+  }
+});
+
+test("a listed route's refusal shows its sentence only for a code its entry lists: any other code stores and shows the code alone", async ({ app }) => {
+  const w = await world(app);
+  // The route's catch-all passing a lower layer's text through (as POST /api/agents/:id/start does on a 4xx), then a
+  // listed code's fixed sentence, then a listed code from a route whose entry lists nothing.
+  const answers = [
+    { status: 409, body: { error: "spawn failed on host build-07 at /srv/raft/agents/x", code: "machine_offline" } },
+    { status: 403, body: { error: "Only this agent's creator or a server owner or admin can stop it.", code: "insufficient_role" } },
+  ];
+  let next = 0;
+  stubRunner(async () => answers[next++ % answers.length]!);
+  const stop = "POST /api/agents/:id/stop";
+  try {
+    for (const [shown, codes] of [[["insufficient_role"], ["machine_offline", "insufficient_role"]], [undefined, ["machine_offline", "insufficient_role"]]] as const) {
+      installList({ ...TEST_ROUTES, [stop]: { ...TEST_ROUTES[stop]!, ...(shown ? { shownRefusalCodes: shown } : {}) } });
+      next = 0;
+      const card = await prepareStop(app.baseUrl, w);
+      const messages: Array<string | undefined> = [];
+      for (const code of codes) {
+        const refused = await decide(app.baseUrl, w, "owner", card.messageId, "confirm");
+        assert.equal(refused.status, 409, refused.text);
+        assert.equal((refused.body as Body).routeCode, code);
+        const served = await stored(card.messageId);
+        assert.equal(served.action.refusal?.code, code);
+        assert.equal(((await cardRow(card.messageId)).payload as Body).refusal?.message, served.action.refusal?.message, "the row and the carrier agree");
+        messages.push(served.action.refusal?.message);
+        const spec = JSON.stringify((served.presentation as Body).card);
+        if (served.action.refusal?.message) assert.ok(spec.includes("actionCard.preparedRequest.refusedWithReason"), spec);
+        else assert.ok(spec.includes("actionCard.preparedRequest.refused\"") && !spec.includes("refusedWithReason"), spec);
+        assert.ok(!spec.includes("build-07") && !spec.includes("/srv/raft"), "a pass-through sentence never reaches the card");
+      }
+      assert.deepEqual(messages, shown ? [undefined, "Only this agent's creator or a server owner or admin can stop it."] : [undefined, undefined], String(shown));
+    }
+  } finally {
+    reset();
+  }
+});
+
+test("agent:stop with nothing running: done, and the card says nothing was stopped; interrupted is plain done", async ({ app }) => {
+  const w = await world(app);
+  const answers: Array<Record<string, unknown>> = [
+    { ok: true, result: "not_running" },
+    { ok: true, result: "interrupted" },
+    { ok: true },
+  ];
+  let next = 0;
+  stubRunner(async () => ({ status: 200, body: answers[next++]! }));
+  // The tests' stop entry with the real one's note rule (delegableCardRoutes.ts).
+  const stop = "POST /api/agents/:id/stop";
+  installList({ ...TEST_ROUTES, [stop]: { ...TEST_ROUTES[stop]!, successNote: DELEGABLE_CARD_ROUTES[stop].successNote } });
+  try {
+    const notes: Array<string | undefined> = [];
+    const lines: string[] = [];
+    for (let i = 0; i < answers.length; i += 1) {
+      const card = await prepareStop(app.baseUrl, w);
+      const confirmed = await decide(app.baseUrl, w, "owner", card.messageId, "confirm");
+      assert.equal(confirmed.status, 200, confirmed.text);
+      const row = await cardRow(card.messageId);
+      assert.equal(row.state, "executed", "never an error: the stop ran");
+      const served = await stored(card.messageId);
+      const result = served.result as Body;
+      assert.equal(result.outcome, "success");
+      notes.push(result.note as string | undefined);
+      lines.push(JSON.stringify((served.presentation as Body).card));
+    }
+    assert.deepEqual(notes, ["not_running", undefined, undefined]);
+    assert.ok(lines[0]!.includes("Nothing was running, so nothing was stopped."), lines[0]);
+    for (const line of lines.slice(1)) assert.ok(!line.includes("Nothing was running"), line);
   } finally {
     reset();
   }

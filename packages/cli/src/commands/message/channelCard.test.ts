@@ -73,7 +73,7 @@ const agentContext: AgentContext = {
 };
 
 const card = (description = "Release coordination. Post go/no-go here.") => ({ id: "c-ops", name: "ops", type: "channel", description });
-const CARD_LINE = "Channel #ops (public): Release coordination. Post go/no-go here.\nEquivalent: raft channel info \"#ops\"\n\n";
+const CARD_LINE = "Channel #ops (public):\n  │ Release coordination. Post go/no-go here.\nEquivalent: raft channel info \"#ops\"\n\n";
 
 async function read(channelCard: unknown, opts: { failStdout?: boolean; target?: string } = {}): Promise<string> {
   const stdout: string[] = [];
@@ -189,11 +189,11 @@ test("a changed card comes again, marked as changed; a new context starts over",
   context("ctx-A");
   await read(card());
   const changed = await read(card("Release coordination only."));
-  assert.ok(changed.startsWith("Channel #ops (public), changed since you last saw it: Release coordination only.\n"), changed);
+  assert.ok(changed.startsWith("Channel #ops (public), changed since you last saw it:\n  │ Release coordination only.\nEquivalent: raft channel info \"#ops\"\n\n"), changed);
   assert.ok(!(await read(card("Release coordination only."))).includes("Channel #ops"));
   context("ctx-B");
   const fresh = await read(card("Release coordination only."));
-  assert.ok(fresh.startsWith("Channel #ops (public): Release coordination only.\n"), fresh);
+  assert.ok(fresh.startsWith("Channel #ops (public):\n  │ Release coordination only.\nEquivalent: raft channel info \"#ops\"\n\n"), fresh);
 });
 
 // The "Coverage:" sentence of a top-level read has its own once-per-context
@@ -260,11 +260,11 @@ test("each card printed is counted for the daemon's turn report, per context; no
   // Characters are code points, bytes are UTF-8.
   context("ctx-C");
   const cjk = await read(card("发布协调。"));
-  const cjkCard = "Channel #ops (public): 发布协调。\nEquivalent: raft channel info \"#ops\"\n\n";
+  const cjkCard = "Channel #ops (public):\n  │ 发布协调。\nEquivalent: raft channel info \"#ops\"\n\n";
   assert.ok(cjk.startsWith(cjkCard), cjk);
   assert.deepEqual(readPassiveRenderCountsForTest(AGENT), [
-    { contextId: "ctx-A", kind: "channel_card", renders: 2, chars: 2 * CARD_LINE.length, bytes: 2 * CARD_LINE.length },
-    { contextId: "ctx-B", kind: "channel_card", renders: 1, chars: CARD_LINE.length, bytes: CARD_LINE.length },
+    { contextId: "ctx-A", kind: "channel_card", renders: 2, chars: 2 * CARD_LINE.length, bytes: 2 * Buffer.byteLength(CARD_LINE, "utf8") },
+    { contextId: "ctx-B", kind: "channel_card", renders: 1, chars: CARD_LINE.length, bytes: Buffer.byteLength(CARD_LINE, "utf8") },
     { contextId: "ctx-C", kind: "channel_card", renders: 1, chars: Array.from(cjkCard).length, bytes: Buffer.byteLength(cjkCard, "utf8") },
   ]);
 });

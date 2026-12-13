@@ -24,6 +24,7 @@ import ConfirmDialog from "../../../components/ConfirmDialog";
 import type { SidebarBulkMoveTarget } from "../../../store/sidebarSections";
 import type { SidebarData } from "../hooks/useSidebarData";
 import type { SidebarSelection, SidebarSelectionMoveTarget } from "../hooks/useSidebarSelection";
+import { channelDisplayName } from "../../../components/agent/channelDisplayName";
 
 /** How many channel names Leave's confirmation spells out before "and N more". */
 const LEAVE_NAMES_SHOWN = 5;
@@ -66,7 +67,7 @@ export function SidebarSelectionBar({ mobileInline, data, selection }: {
     </DropdownMenuPinnedFooter>
   );
   const leaveNames = leaveConfirm
-    ? leaveConfirm.channels.slice(0, LEAVE_NAMES_SHOWN).map((channel) => `#${channel.name}`).join(formatMessage({ id: "message.system.summary.listSeparator" }))
+    ? leaveConfirm.channels.slice(0, LEAVE_NAMES_SHOWN).map((channel) => channelDisplayName(channel, { formatMessage }).label).join(formatMessage({ id: "message.system.summary.listSeparator" }))
     : "";
   return (
     <>

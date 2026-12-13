@@ -10,6 +10,7 @@ import {
   parseDmAnnouncementTarget,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
@@ -42,7 +43,8 @@ function normalizeChannelName(raw: string | undefined): string {
 
 export function formatUpdateChannelResult(channel: UpdatedChannel): string {
   const visibility = channel.type === "private" ? "private" : "public";
-  return `Updated #${channel.name} (${visibility}).`;
+  // The channel's name is the Server's stored value: one that holds a line break is `?` (raftOneLineValue).
+  return `Updated ${raftOneLineValue(`#${channel.name}`)} (${visibility}).`;
 }
 
 export const channelUpdateCommand = defineCommand(
@@ -59,7 +61,7 @@ export const channelUpdateCommand = defineCommand(
         description: "New channel name, with or without a leading '#'",
       },
       {
-        flags: "--description <description>",
+        flags: "--description <description>", mayHoldLines: true,
         description: "New channel description",
       },
       {

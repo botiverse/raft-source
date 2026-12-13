@@ -1,6 +1,8 @@
 import { parseAgentTaskRef, parseDmPeerRef } from "@botiverse/raft-shared";
-import * as assistantService from "../services/assistantService";
-import { resolveAppBotDmPeerUserId, resolveAppBotHandleDmPeer } from "../services/appBotIdentityService";
+import { AGENT_API_RATE_LIMITED_CODE, APP_SERVER_ADMINS_GROUP } from "@botiverse/raft-shared";
+import { admitAppBotHandleDmOpen, resolveAppBotDmPeerUserId, resolveAppBotHandleDmPeer, resolveAppBotMemberRefDmPeer } from "../services/appBotIdentityService";
+import { SERVER_ADMINS_NOT_GRANTED_CODE } from "../services/appOutboundProjectionService";
+import type { RefusalInput } from "../lib/refusal";
 import { type AppSubject, parseAppSubject } from "../services/appSubjectService";
 import { DmTargetResolutionError } from "../services/dmTargetResolutionError";
 import { and, eq } from "drizzle-orm";
@@ -15,6 +17,7 @@ import type { Response } from "express";
 import { refuse } from "../lib/refusal";
 import type { Server as SocketServer } from "socket.io";
 import { AGENT_REMINDERS_DM_PEER } from "../services/agentPrivateSurfaces";
+import { conversationPersonAccountGone, isLiveUser } from "../platform/actors";
 import { findThreadTargetParentMessage, parseThreadTarget, resolveOrCreateThreadTarget } from "../services/agentThreadTarget";
 
 export { isThreadTarget } from "../services/agentThreadTarget";
@@ -25,6 +28,8 @@ export type ResolvedWritableAgentTarget =
   | UnwritableTaskConversation
   | "peer-not-found"
   | "self-dm"
+  /** A DM (or a thread in one) with a person whose account no longer exists: no one would receive the message. */
+  | "person-account-gone"
   | null;
 
 /**
@@ -39,6 +44,10 @@ export type ResolvedWritableAgentTarget =
  *   also for a task from before task v2).
  * - `{ kind: "pending" }` (`create: false`): no conversation yet.
  * - `"forbidden"` (`create`): the agent may not post in the task's channel.
+ * - `"person-account-gone"` (`create`, and only when the task has no
+ *   conversation yet): the task is in a DM whose person's account no longer
+ *   exists (conversationPersonAccountGone), so none is created. An existing
+ *   conversation is judged by the caller that posts in it.
  * - `"read-only"` (`create`): a historical joint task, from a participant
  *   workspace; `"archived"` (`create`): its channel is archived. Neither
  *   creates a conversation.
@@ -48,6 +57,7 @@ export type AgentTaskRefConversation =
   | { kind: "conversation"; channelId: string; taskId: string; boardChannelId: string; ref: string; created: boolean }
   | { kind: "pending"; taskId: string; boardChannelId: string; ref: string }
   | "forbidden"
+  | "person-account-gone"
   | UnwritableTaskConversation
   | null;
 
@@ -77,6 +87,17 @@ export async function resolveAgentTaskRefConversation(
   if (!parsed) return null;
   const board = await channelService.resolveChannelByName(serverId, agentId, parsed.target);
   if (!board || board.type === "thread") return null;
+  return taskRefOnBoard(serverId, agentId, board, parsed, opts);
+}
+
+/** A task by its number on the board its ref named (`agentId`: who would post, only with `create`). */
+async function taskRefOnBoard(
+  serverId: string,
+  agentId: string | null,
+  board: { channelId: string; type: string },
+  parsed: NonNullable<ReturnType<typeof parseAgentTaskRef>>,
+  opts: { create: boolean; io?: SocketServer | null },
+): Promise<AgentTaskRefConversation> {
   let storageChannelId = board.channelId;
   if (board.type === "joint") {
     const access = await channelService.resolveChannelAccess({ serverId, channelId: board.channelId });
@@ -90,7 +111,9 @@ export async function resolveAgentTaskRefConversation(
     .limit(1);
   if (!task) return null;
   if (opts.create) {
-    if (!await channelService.canAgentPostToChannel(board.channelId, agentId)) return "forbidden";
+    // Before a conversation is created: in a DM whose person's account is gone no one would receive the post.
+    if (!task.conversationChannelId && board.type === "dm" && await conversationPersonAccountGone(board.channelId)) return "person-account-gone";
+    if (agentId === null || !await channelService.canAgentPostToChannel(board.channelId, agentId)) return "forbidden";
     // Before a conversation is created: a task that is read-only here, or one
     // in an archived channel, gets none. (Posting in an existing one under an
     // archived channel is refused by the send's own archive check.)
@@ -128,14 +151,32 @@ export async function resolveWritableAgentTarget(
   serverId: string,
   agentId: string,
   target: string,
-  opts: {
+  opts: WritableAgentTargetOptions = {},
+): Promise<ResolvedWritableAgentTarget> {
+  const resolved = await resolveWritableAgentTargetBeforePersonCheck(serverId, agentId, target, opts);
+  // The one judgment of where the post would land, whatever spelling found it
+  // (a thread's short id resolves server-wide, whatever name precedes it): a
+  // DM, or a thread or task conversation in one, whose person's account no
+  // longer exists reaches no one. The checks before this one only keep a DM,
+  // a thread or a task conversation from being created there.
+  // Cost: nothing for a channel's main timeline (not asked); one primary-key
+  // read for a thread reply in a channel (the root is not a DM, so it stops).
+  if (resolved && typeof resolved === "object" && (resolved.type === "dm" || resolved.type === "thread")
+    && await conversationPersonAccountGone(resolved.channelId)) {
+    return "person-account-gone";
+  }
+  return resolved;
+}
+
+type WritableAgentTargetOptions = {
     /** Realtime: a task conversation created here (lazily) is announced on its boards. */
     io?: SocketServer | null;
     /**
-     * The message send routes only: the request's credential, so a live App
-     * Bot may name a DM `dm:sub:<sub>` (the one exception to the agent-facing
-     * identity reference contract, packages/cli/AGENTS.md). Without it the
-     * form is a target like any other unknown string.
+     * The message send and forward routes only: the request's credential,
+     * so a live App Bot may name a DM `dm:sub:<sub>` or
+     * `dm:member:<member_ref>` (the one exception to the agent-facing
+     * identity reference contract, packages/cli/AGENTS.md). Without it
+     * either form is a target like any other unknown string.
      */
     appSubjectDm?: { credentialId: string | undefined };
     /**
@@ -150,7 +191,13 @@ export async function resolveWritableAgentTarget(
      * DM_MAIN_TIMELINE_ONLY) unless its person already wrote in that thread.
      */
     agentSend?: boolean;
-  } = {},
+};
+
+async function resolveWritableAgentTargetBeforePersonCheck(
+  serverId: string,
+  agentId: string,
+  target: string,
+  opts: WritableAgentTargetOptions,
 ): Promise<ResolvedWritableAgentTarget> {
   if (opts.appBotForHandle) {
     const { person } = await resolveAppBotForHandleDm({ serverId, agentId, target, ...opts.appBotForHandle });
@@ -158,6 +205,9 @@ export async function resolveWritableAgentTarget(
   }
   if (opts.appSubjectDm && target.startsWith(APP_SUBJECT_DM_TARGET_PREFIX)) {
     return resolveWritableAppSubjectDm(serverId, agentId, opts.appSubjectDm.credentialId, target);
+  }
+  if (opts.appSubjectDm && target.startsWith(APP_MEMBER_REF_DM_TARGET_PREFIX)) {
+    return resolveWritableAppMemberRefDm(serverId, agentId, opts.appSubjectDm.credentialId, target);
   }
 
   // Task v2: a task ref names the task's conversation (a thread-like
@@ -167,7 +217,7 @@ export async function resolveWritableAgentTarget(
   const taskRefTarget = taskRefOfMessageTarget(target);
   if (taskRefTarget) {
     const conversation = await resolveAgentTaskRefConversation(serverId, agentId, taskRefTarget, { create: true, io: opts.io });
-    if (conversation === "forbidden" || conversation === "read-only" || conversation === "archived") return conversation;
+    if (conversation === "forbidden" || conversation === "person-account-gone" || conversation === "read-only" || conversation === "archived") return conversation;
     if (conversation?.kind === "conversation") return { channelId: conversation.channelId, type: "thread" };
   }
 
@@ -215,10 +265,6 @@ export async function resolveWritableAgentTarget(
 
     if (targetUserId) return resolveWritableHumanDm(serverId, agentId, targetUserId);
 
-    // RFC 074 §2: an assistant may open a DM only with its owner, a human
-    // (resolveWritableHumanDm holds the rule for human peers).
-    if (await assistantService.getAssistantOwnerUserId(agentId)) return "forbidden";
-
     if (!targetAgentId) return "peer-not-found";
     if (targetAgentId === agentId) {
       return "self-dm";
@@ -229,8 +275,8 @@ export async function resolveWritableAgentTarget(
   }
 
   const threadResult = await resolveOrCreateThreadTarget(serverId, agentId, target, { agentSend: opts.agentSend });
-  if (threadResult === "forbidden") return "forbidden";
-  if (threadResult) return { channelId: threadResult, type: "thread" };
+  if (threadResult === "forbidden" || threadResult === "person-account-gone") return threadResult;
+  if (threadResult) return { channelId: threadResult.threadId, type: "thread" };
 
   const resolved = await channelService.resolveChannelByName(serverId, agentId, target);
   if (resolved) {
@@ -245,7 +291,11 @@ export async function resolveWritableAgentTarget(
  * Post access to the DM between `agentId` and the human `targetUserId`,
  * opening it when there is none yet: the one human-peer DM path. `dm:@name`
  * and `dm:@name~human` reach it once the name resolved to a person,
- * `dm:sub:<sub>` once the App subject did.
+ * `dm:sub:<sub>` once the App subject did, `dm:member:<member_ref>` once the
+ * ref did. No DM is opened with a person whose account no longer exists
+ * (deleted or retired: not isLiveUserRow), "person-account-gone": the name
+ * still resolves because memberships are kept for history. An existing DM is judged by
+ * resolveWritableAgentTarget.
  */
 async function resolveWritableHumanDm(
   serverId: string,
@@ -256,11 +306,9 @@ async function resolveWritableHumanDm(
   if (existingDm) {
     return await channelService.canAgentPostToChannel(existingDm.channelId, agentId) ? existingDm : "forbidden";
   }
-  // RFC 074 §2: an assistant may open a DM only with its owner.
-  const assistantOwnerUserId = await assistantService.getAssistantOwnerUserId(agentId);
-  if (assistantOwnerUserId && targetUserId !== assistantOwnerUserId) return "forbidden";
+  if (!await isLiveUser(targetUserId)) return "person-account-gone";
   // Mirrors POST /channels/dm: a guest can't be added to a NEW DM (existing DMs resolved above).
-  // The target's row as recorded (a deleted account's kept Guest row still refuses), not authority.
+  // The target's row as recorded, not authority.
   if (await getMemberRoleIncludingRetired(serverId, targetUserId) === "guest") return "forbidden";
   const dmChannel = await channelService.findOrCreateDM(serverId, targetUserId, agentId);
   return dmChannel ? { channelId: dmChannel.id, type: "dm" } : null;
@@ -300,6 +348,108 @@ async function resolveWritableAppSubjectDm(
   const userId = await resolveAppBotDmPeerUserId({ serverId, agentId, credentialId, sub });
   if (!userId) return null;
   return resolveWritableHumanDm(serverId, agentId, userId);
+}
+
+/**
+ * `dm:member:<member_ref>` (#proj-apps:#139, Tenny): an App Bot's DM with an
+ * owner or admin of its Server who never signed in to its App, named by the
+ * pairwise `member_ref` the App's installation reads from
+ * `GET /api/app-installation/members` (behind `server_admins`). App Bots
+ * only, top-level DMs only, and only while the installation holds
+ * `server_admins` and the person holds owner or admin
+ * (resolveAppBotMemberRefDmPeer); see packages/cli/AGENTS.md.
+ */
+export const APP_MEMBER_REF_DM_TARGET_PREFIX = "dm:member:";
+
+/** The ref a `dm:member:<member_ref>` target names, as written (checked by resolveAppBotMemberRefDmPeer); null for any other target. */
+export function parseAppMemberRefDmTarget(target: string): string | null {
+  return target.startsWith(APP_MEMBER_REF_DM_TARGET_PREFIX) ? target.slice(APP_MEMBER_REF_DM_TARGET_PREFIX.length) : null;
+}
+
+/**
+ * What a send or forward checks for a `dm:member:` target before it resolves
+ * it (#proj-apps:#139):
+ *
+ * - `not_found`: the caller is not a live App Bot, or the ref names no
+ *   current owner or admin of its Server (resolveAppBotMemberRefDmPeer).
+ *   The caller answers it as any target it cannot resolve, so it is the same
+ *   bytes for every one of those reasons.
+ * - 403 `server_admins_not_granted`: the Bot's installation does not hold
+ *   `server_admins`. Answered before the ref is read, the same for every
+ *   ref, so it tells the App what to ask its installers for and nothing
+ *   about anyone.
+ * - 429 `RATE_LIMITED`: opening the DM would pass the installation's hourly
+ *   budget of new DMs with people the App may never have seen (shared with
+ *   `for: "@<handle>"`, APP_BOT_HANDLE_DM_OPENS_PER_HOUR). A miss spends a
+ *   unit too, so the 429 tells nothing about the person; a DM already open
+ *   spends none.
+ * - `ok`: the person, a DM may now be opened (resolveWritableAgentTarget
+ *   resolves the target again, with the same checks).
+ */
+export type AppMemberRefDmAdmission =
+  | { kind: "ok"; userId: string }
+  | { kind: "not_found" }
+  | { kind: "refused"; status: 403 | 429; refusal: RefusalInput };
+
+export async function admitAppMemberRefDmTarget(input: {
+  serverId: string;
+  agentId: string;
+  credentialId: string | undefined;
+  target: string;
+  /** The route key the 429's details name. */
+  operation: string;
+}): Promise<AppMemberRefDmAdmission> {
+  const memberRef = parseAppMemberRefDmTarget(input.target);
+  if (memberRef === null) return { kind: "not_found" };
+  const peer = await resolveAppBotMemberRefDmPeer({ serverId: input.serverId, agentId: input.agentId, credentialId: input.credentialId, memberRef });
+  if (!peer) return { kind: "not_found" };
+  if (peer.kind === "not_granted") {
+    return {
+      kind: "refused",
+      status: 403,
+      refusal: {
+        code: SERVER_ADMINS_NOT_GRANTED_CODE,
+        error: `This App's installation on this Server does not hold ${APP_SERVER_ADMINS_GROUP}, so its Bot cannot DM someone by member_ref: declare it, and an admin of this Server approves it.`,
+      },
+    };
+  }
+  const opensNew = !peer.userId || !await channelService.findHumanAgentDm(input.serverId, input.agentId, peer.userId);
+  if (opensNew) {
+    const budget = await admitAppBotHandleDmOpen(peer.installId);
+    if (!budget.admitted) {
+      return {
+        kind: "refused",
+        status: 429,
+        refusal: {
+          code: AGENT_API_RATE_LIMITED_CODE,
+          error: `This App opened too many new DMs on this Server with people who did not sign in to it: at most ${budget.limit} an hour. Wait ${budget.retryAfterSeconds} second${budget.retryAfterSeconds === 1 ? "" : "s"}, then try again.`,
+          retryAfterSeconds: budget.retryAfterSeconds,
+          details: { operation: input.operation, limit: budget.limit, windowSeconds: budget.windowSeconds, retryAfterSeconds: budget.retryAfterSeconds },
+        },
+      };
+    }
+  }
+  return peer.userId ? { kind: "ok", userId: peer.userId } : { kind: "not_found" };
+}
+
+/**
+ * The DM a `dm:member:` target names, or null for every miss. The send routes
+ * and forward answer the installation without `server_admins` (403
+ * `server_admins_not_granted`) and spend the new-DM budget before they get
+ * here; what is left is the person, through the same DM path as
+ * `dm:@name~human`.
+ */
+async function resolveWritableAppMemberRefDm(
+  serverId: string,
+  agentId: string,
+  credentialId: string | undefined,
+  target: string,
+): Promise<ResolvedWritableAgentTarget> {
+  const memberRef = parseAppMemberRefDmTarget(target);
+  if (memberRef === null) return null;
+  const peer = await resolveAppBotMemberRefDmPeer({ serverId, agentId, credentialId, memberRef });
+  if (peer?.kind !== "checked" || !peer.userId) return null;
+  return resolveWritableHumanDm(serverId, agentId, peer.userId);
 }
 
 /**

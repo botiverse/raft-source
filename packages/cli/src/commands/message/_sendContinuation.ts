@@ -49,7 +49,7 @@ export const MESSAGE_SEND_CONTINUATION = "message send";
 const HEREDOC_DELIMITER = "RAFTMSG";
 
 /** A mention binding as the send carries it (JSON: kept with the continuation). */
-export type SendContinuationMention = { type: "user" | "agent"; id: string; name: string };
+export type SendContinuationMention = { type: "user" | "agent" | "external"; id: string; name: string };
 
 /** The ask and the step of the thread-target question (ids unique within the command). */
 const TARGET_ASK = "target";

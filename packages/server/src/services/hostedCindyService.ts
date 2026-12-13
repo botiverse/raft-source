@@ -1,19 +1,17 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * Hosted Cindy (step 4, #raft-antiproton:8008c6f0): the onboarding agent as a
  * hosted (Antiproton) agent, briefed once its workspace import lands instead
  * of when a computer comes online.
  */
 import { AssistantCannotUseComputerError, lockMachineTakingAgents } from "./computerAgents";
-import {
-  normalizeLegacyPiRuntimeConfig,
-  normalizeLegacyPiRuntimeId,
-} from "./piRuntimeWriteNormalizer";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
 import type { Server as SocketServer } from "socket.io";
 import { and, count, eq, gte, isNotNull, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
-import { clearClockInterval, currentDate, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, noopTracer, setClockInterval, type ReasoningEffort, type LegacyColumnReasoningEffort, type RuntimeConfig, type Tracer } from "@botiverse/raft-shared";
+import { clearClockInterval, currentDate, EXTERNAL_AGENT_RUNTIME_ID, EXTERNAL_AGENT_RUNTIME_MODEL, noopTracer, quoted, raftLine, raftReminderIdToken, setClockInterval, systemText, systemTextLines, type ReasoningEffort, type LegacyColumnReasoningEffort, type RuntimeConfig, type SystemText, type Tracer } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
+import { broadcastAgentCredentialRevocation } from "../replicaRouter";
 import { agentRuntimeProvisions, agents, inboxNotificationFacts, reminders, serverMembers, servers } from "../db/schema";
 import { fireReminder } from "../apps/reminder/service";
 import { getOrCreateThread, recordThreadFollow } from "./channelService";
@@ -232,13 +230,11 @@ export async function convertFailedHostedCindyToComputer(input: {
     // Runtime columns only (her profile, name and role stay): the computer runtime and
     // seed the owner picked, on the computer they picked.
     const now = currentDate();
-    const runtime = normalizeLegacyPiRuntimeId(input.runtime);
-    const runtimeConfig = normalizeLegacyPiRuntimeConfig(input.runtimeConfig);
     const encryptOnWrite = await isAgentSecretWriteEncryptionEnabled(input.serverId, tx);
     const converted = await tx.update(agents).set({
-      runtime,
+      runtime: input.runtime,
       model: input.model,
-      runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(input.agentId, runtimeConfig) : runtimeConfig,
+      runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(input.agentId, input.runtimeConfig) : input.runtimeConfig,
       reasoningEffort: input.reasoningEffort,
       envVars: encryptOnWrite ? sealAgentEnvVars(input.agentId, input.envVars) : input.envVars,
       sessionId: null,
@@ -260,6 +256,9 @@ export async function convertFailedHostedCindyToComputer(input: {
       });
     }
   });
+  // Her hosted key (and any runner key off the chosen computer) was revoked:
+  // end its cached auth now (#proj-deploy:#47).
+  await broadcastAgentCredentialRevocation(input.agentId);
   recordTraceEvent("onboarding.hosted_cindy.converted_to_computer", {
     server_id: input.serverId,
     agent_id: input.agentId,
@@ -296,6 +295,16 @@ export function registerHostedCindyTriggers(input: {
     console.error(`[HostedCindy] workspace import failed agent=${event.agentId} server=${event.serverId} code=${event.code}`);
   });
   return () => { offImported(); offFailed(); };
+}
+
+/** The wake a hosted Cindy's Day-2 recap posts for her: the reminder's title, then where it came from and where to answer. */
+export function hostedCindyRecapWakeText(input: { title: string; reminderId: string }): SystemText {
+  // The second line is Raft's own (shared systemText.ts): its words and the reminder's id as a token, so she reads it
+  // behind the lead of Raft's lines. The title is the reminder row's as it stands when it fires: the onboarding
+  // constant when it was scheduled, but the row's owner can retitle it (reminder update), so it is a quoted value.
+  return systemTextLines(systemText`Reminder fired: ${quoted("title", input.title)}`, [
+    raftLine`This reminder was set by the system when onboarding began (reminder ${raftReminderIdToken(input.reminderId)}). Reply in this thread.`,
+  ]);
 }
 
 /**
@@ -368,10 +377,7 @@ export async function fireDueHostedCindyRecaps(input: {
         undelivered("server_gone");
         continue;
       }
-      const posted = await broadcastSystemMessage(input.io, input.orchestrator, target, [
-        `Reminder fired: ${row.title}`,
-        `This reminder was set by the system when onboarding began (reminder ${row.id}). Reply in this thread.`,
-      ].join("\n"), {
+      const posted = await broadcastSystemMessage(input.io, input.orchestrator, target, hostedCindyRecapWakeText({ title: row.title, reminderId: row.id }), {
         // Unread for her (so a failed push still leaves it in her inbox), born-read
         // for the owner whose thread it lands in.
         inboxFactPolicy: {
@@ -438,7 +444,9 @@ export function startHostedCindyRecapWorker(input: {
 }) {
   const tracer = input.tracer ?? noopTracer;
   let running = false;
+  const ready = primaryJobReady();
   const tick = () => {
+    if (!ready()) return;
     if (running) return;
     running = true;
     void withTraceRoot(tracer, "server.hosted_cindy.recap_sweep", { surface: "server", kind: "internal" }, async () => {

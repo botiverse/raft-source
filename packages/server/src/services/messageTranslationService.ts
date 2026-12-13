@@ -1,9 +1,12 @@
+import { visibleAfterPersonalHides } from "./personalMessageVisibility";
+import { attachResolvedInlineQuotesForViewer } from "./quoteReplyService";
 import { createHash } from "node:crypto";
 import { and, eq, inArray, isNull, or } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { normalizeTranslationLanguageCode, visitOutsideMarkdownCode, type ServerId, type TraceAttributes } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { channels, messages, messageTranslations, servers } from "../db/schema";
+import * as publicQuoteProjection from "./quoteReplyService";
 import * as channelService from "./channelService";
 import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "./historyWindow";
 import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
@@ -597,7 +600,7 @@ async function listVisibleMessages(input: {
     })
     .from(messages)
     .innerJoin(channels, eq(messages.channelId, channels.id))
-    .where(inArray(messages.id, uniqueIds));
+    .where(and(inArray(messages.id, uniqueIds), visibleAfterPersonalHides(input.userId, messages.id)));
 
   const visible = new Map<string, VisibleMessage>();
   for (const row of rows) {
@@ -643,7 +646,8 @@ export async function translateMessagesBatch(input: {
   for (const [messageId, message] of visible) {
     if (isBehindHistoryWindow(message.createdAt, historyWindow)) visible.delete(messageId);
   }
-  return translateVisibleMessagesBatch(input, visible);
+  const projected = await attachResolvedInlineQuotesForViewer([...visible.values()], { userId: input.userId, serverId: input.serverId, historyCutoff: historyWindow.cutoff });
+  return translateVisibleMessagesBatch(input, new Map(projected.map(message => [message.id, message])));
 }
 
 /**
@@ -666,7 +670,7 @@ export async function translatePublicMessagesBatch(input: {
   const parentMessages = alias(messages, "public_translation_parent_messages");
   const parentChannels = alias(channels, "public_translation_parent_channels");
   const rows = await db
-    .select({ message: messages, serverId: channels.serverId })
+    .select({ message: messages, serverId: channels.serverId, channelType: channels.type, parentChannelId: parentChannels.id })
     .from(messages)
     .innerJoin(channels, eq(messages.channelId, channels.id))
     .innerJoin(servers, and(
@@ -694,7 +698,6 @@ export async function translatePublicMessagesBatch(input: {
         ),
       ),
     ));
-  const visible = new Map(rows.map((row) => [row.message.id, { ...row.message, serverId: row.serverId }]));
   const [server] = await db.select({ id: servers.id }).from(servers)
     .where(and(
       eq(servers.slug, input.serverSlug),
@@ -707,6 +710,15 @@ export async function translatePublicMessagesBatch(input: {
     status: "not_found" as const,
     targetLanguage: normalizeLanguage(input.targetLanguage),
   }));
+  const publicChannelIds = new Set(rows.map(row => row.message.channelId));
+  for (const row of rows) {
+    if (row.channelType === "thread" && row.parentChannelId) publicChannelIds.add(row.parentChannelId);
+  }
+  const projected = await publicQuoteProjection.attachResolvedInlineQuotesForViewer(
+    rows.map(row => ({ ...row.message, serverId: row.serverId })),
+    { serverId: server.id, publicChannelIds },
+  );
+  const visible = new Map(projected.map(message => [message.id, message]));
   return translateVisibleMessagesBatch({ ...input, serverId: server.id as ServerId }, visible);
 }
 

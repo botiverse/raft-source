@@ -2626,3 +2626,44 @@ test("prepareCliTransport strips the legacy chat-bridge entry bound to this agen
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("prepareCliTransport strips daemon OAR_FALLBACK_TEMP_DIR unless explicitly configured on the agent (#raft-feature-flag:#82)", async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), "slock-cli-oar-tmp-"));
+  const oldSlockHome = process.env.SLOCK_HOME;
+  const oldFallback = process.env.OAR_FALLBACK_TEMP_DIR;
+  try {
+    process.env.SLOCK_HOME = path.join(tmp, "home");
+    process.env.OAR_FALLBACK_TEMP_DIR = path.join(tmp, "home", "tmp", "oar");
+
+    const stripped = (await prepareCliTransport(makeCtx(tmp), {}, "linux")).spawnEnv;
+    assert.equal(stripped.OAR_FALLBACK_TEMP_DIR, undefined, "daemon OAR_FALLBACK_TEMP_DIR must not leak into agent spawnEnv");
+
+    const explicitCtx = makeCtx(tmp);
+    explicitCtx.config = {
+      ...explicitCtx.config,
+      envVars: { OAR_FALLBACK_TEMP_DIR: "/custom/agent/oar-tmp" },
+    };
+    const preserved = (await prepareCliTransport(explicitCtx, {}, "linux")).spawnEnv;
+    assert.equal(preserved.OAR_FALLBACK_TEMP_DIR, "/custom/agent/oar-tmp", "explicit agent envVars override is preserved");
+
+    // Windows case-insensitivity: mixed-case explicit override must drop the uppercase daemon key rather than leaving duplicates,
+    // and an undefined extraEnv clear must still strip the daemon key.
+    const winStripped = (await prepareCliTransport(makeCtx(tmp), { OAR_FALLBACK_TEMP_DIR: undefined }, "win32")).spawnEnv;
+    assert.equal(winStripped.OAR_FALLBACK_TEMP_DIR, undefined, "win32 undefined extraEnv still strips daemon OAR_FALLBACK_TEMP_DIR");
+
+    const winMixedCtx = makeCtx(tmp);
+    winMixedCtx.config = {
+      ...winMixedCtx.config,
+      envVars: { oar_fallback_temp_dir: "C:\\custom\\oar-tmp" },
+    };
+    const winMixed = (await prepareCliTransport(winMixedCtx, {}, "win32")).spawnEnv;
+    assert.equal(winMixed.oar_fallback_temp_dir, "C:\\custom\\oar-tmp");
+    assert.equal(winMixed.OAR_FALLBACK_TEMP_DIR, undefined, "win32 drops duplicate uppercase daemon key when mixed-case agent key is set");
+  } finally {
+    if (oldSlockHome === undefined) delete process.env.SLOCK_HOME;
+    else process.env.SLOCK_HOME = oldSlockHome;
+    if (oldFallback === undefined) delete process.env.OAR_FALLBACK_TEMP_DIR;
+    else process.env.OAR_FALLBACK_TEMP_DIR = oldFallback;
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

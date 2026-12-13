@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ArtifactCard, ArtifactId, ArtifactKind, ChannelId } from "@botiverse/raft-shared";
 
 import { objectRefKey } from "../../objects/objectSummaryLoader";
+import { openObject } from "../../workspace/openObject";
 import { artifactObjectRefOf } from "./apiArtifactSource";
 import { artifactErrorCode } from "./artifactApi";
+import { artifactObjectRef } from "./artifactLegacyOpener";
 import type { ArtifactLinkTarget } from "./artifactLinks";
 import { rememberArtifactCard } from "./artifactOpenIntent";
 import { artifactSource, useArtifactLinkSummaries } from "./artifactSource";
 import { useArtifactViewerStore } from "./artifactViewerStore";
-import { openArtifactInPlace } from "./openArtifactInPlace";
 import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 
 /**
@@ -91,7 +93,12 @@ export function useConversationArtifacts(conversationId: ChannelId): { view: Con
 export function openConversationArtifact(card: ArtifactCard, from: HTMLElement, conversationId: string, { sideCard }: { sideCard: boolean }): void {
   // The viewer's header until its own data is in.
   rememberArtifactCard(card);
-  openArtifactInPlace({ id: card.id, version: null }, from, "other", sideCard ? conversationId : null);
+  openObject(artifactObjectRef({ id: card.id, version: null }), {
+    from: "panel",
+    triggerEl: from,
+    ...(sideCard ? { conversationId: conversationId as ChannelId } : {}),
+    analyticsSource: "other",
+  });
 }
 
 /**
@@ -101,8 +108,18 @@ export function openConversationArtifact(card: ArtifactCard, from: HTMLElement, 
  * where the opener is outside its panel, as the details drawer is). False only
  * outside the app shell: the link is then followed.
  */
-export function openChannelAnnouncement(id: ArtifactId, from: HTMLElement, conversationId: string): boolean {
-  return openArtifactInPlace({ id, version: null }, from, "other", conversationId);
+export function openChannelAnnouncement(
+  id: ArtifactId,
+  from: HTMLElement,
+  conversationId: string,
+  trigger?: ReactMouseEvent<HTMLElement>,
+): boolean {
+  return openObject(artifactObjectRef({ id, version: null }), {
+    from: "conversation",
+    ...(trigger ? { trigger } : { triggerEl: from }),
+    conversationId: conversationId as ChannelId,
+    analyticsSource: "other",
+  });
 }
 
 /**

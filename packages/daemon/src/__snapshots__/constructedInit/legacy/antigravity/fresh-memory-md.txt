@@ -10,14 +10,14 @@ note: driver: supportsNativeStandingPrompt=false standingPromptRefreshesOnResume
 ## carrier
 SpawnContext.standingPrompt: = standing prompt
 
-## first input (771 chars, sha256:be98951982c49924, the standing prompt written as ⟪STANDING_PROMPT⟫)
+## first input (787 chars, sha256:8783d91352fdb211, the standing prompt written as ⟪STANDING_PROMPT⟫)
 ⟪STANDING_PROMPT⟫
 
 <memory-index file="MEMORY.md" size="0.1 KB" complete="true" note="no need to re-read MEMORY.md unless you change it">
-# Notes
-
-- Release train: Thursdays.
-- [deploy runbook](notes/deploy.md)
+  │ # Notes
+  │ 
+  │ - Release train: Thursdays.
+  │ - [deploy runbook](notes/deploy.md)
 </memory-index>
 
 [Raft inbox notice:

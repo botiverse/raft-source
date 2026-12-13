@@ -168,7 +168,7 @@ function formatNoLocalEnv(input: {
 }): string {
   const lines = [
     `# Raft integration profile for ${input.service}`,
-    input.manifestUrl ? `# manifest: ${input.manifestUrl}` : "# manifest: none declared",
+    input.manifestUrl ? `# manifest: ${foldAgentOneLineText(input.manifestUrl)}` : "# manifest: none declared",
     "# No local CLI environment exports are required for this service.",
     `# ${input.message}`,
   ];

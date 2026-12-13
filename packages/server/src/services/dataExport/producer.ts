@@ -65,6 +65,11 @@ export interface DataExportBatch<C extends JsonValue> {
   /** Rows written by this batch, added to the job's counts (shown in manifest.json). */
   counts?: Record<string, number>;
   /**
+   * Conversations (channels, DMs, threads) this batch finished: the run's
+   * span reports their sum (`conversation_count`). Not in manifest.json.
+   */
+  conversationCount?: number;
+  /**
    * The last batch only (next null): the producer's own keys in manifest.json
    * (what was skipped and why). Never the framework's keys, which win.
    */

@@ -21,6 +21,7 @@ import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { NL, writeJson, writeText } from "../../core/renderer";
 import { formatAgentContextPrompt } from "./_format";
+import { exceptionText, outside, outsideOneLine } from "../../core/outsideText";
 
 interface WhoamiOpts {
   prompt?: boolean;
@@ -68,7 +69,7 @@ export const whoamiCommand = defineCommand(
     } catch (err) {
       failure = err instanceof CliError
         ? err
-        : new CliError({ code: "WHOAMI_FAILED", message: err instanceof Error ? err.message : String(err), cause: err });
+        : new CliError({ code: "WHOAMI_FAILED", message: outside`${exceptionText(err)}`, cause: err });
     }
 
     if (opts.prompt) {
@@ -91,7 +92,8 @@ export const whoamiCommand = defineCommand(
       writeJson(ctx.io, { ok: false, data: { ...local, serverConfirmed: false } });
       throw new CliError({
         code: "IDENTITY_MISMATCH",
-        message: `The server says this credential belongs to agent ${confirmed.agent.id}, not the locally configured ${agentContext.agentId}.`,
+        // One id is the Server's, the other the credential file's or the env's.
+        message: outside`The server says this credential belongs to agent ${outsideOneLine(confirmed.agent.id)}, not the locally configured ${outsideOneLine(agentContext.agentId)}.`,
       });
     }
 

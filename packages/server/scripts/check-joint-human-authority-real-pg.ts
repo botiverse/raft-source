@@ -1,6 +1,5 @@
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../src/test/integration/realPgMigrate";
 import { fileURLToPath } from "node:url";
 import {
   openTestDatabase,
@@ -16,9 +15,7 @@ if (!url)
   );
 const pool = new pg.Pool({ connectionString: url, max: 1 });
 try {
-  await migrate(drizzle(pool), {
-    migrationsFolder: fileURLToPath(new URL("../drizzle", import.meta.url)),
-  });
+  await migrateRealPgTestDatabase(pool, fileURLToPath(new URL("../drizzle", import.meta.url)));
 } finally {
   await pool.end();
 }

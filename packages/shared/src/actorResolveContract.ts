@@ -52,6 +52,10 @@ export const resolvedActorSchema = lazySchema("resolvedActorSchema", () => z.str
   avatarUrl: z.string().nullable(),
   /** @deprecated Always empty or null; kept for older clients. See DEPRECATED_GRAVATAR_HASH. */
   gravatarHash: z.string().nullable(),
+  // Agents only: when the agent was deleted (ISO), null while live. A deleted
+  // agent of another server resolves only as the author of a message in a
+  // joint channel the requester reads. Absent for humans and from older servers.
+  deletedAt: z.iso.datetime().nullable().optional(),
 }));
 export type ResolvedActor = z.infer<typeof resolvedActorSchema>;
 
@@ -80,6 +84,24 @@ export const actorUpdatedEventSchema = lazySchema("actorUpdatedEventSchema", () 
   avatarUrl: z.string().nullable(),
 }));
 export type ActorUpdatedEvent = z.infer<typeof actorUpdatedEventSchema>;
+
+/**
+ * Socket event `actor:invalidated`: what this client holds for these actors
+ * may be out of date; drop it and re-resolve (POST /api/actors/resolve), which
+ * answers with whatever the requester may now see (a deleted agent's
+ * `deletedAt`, or nothing). It carries no profile data. Sent to the same
+ * rooms `actor:updated` reaches (joint projection channel rooms on OTHER
+ * servers), computed before the change that removes the agent from them.
+ * Only an agent's deletion emits it today. A new event rather than a field on
+ * `actor:updated`: released clients parse that one with a strict schema, and
+ * they simply do not subscribe to this one.
+ */
+export const ACTOR_INVALIDATED_EVENT = "actor:invalidated";
+
+export const actorInvalidatedEventSchema = lazySchema("actorInvalidatedEventSchema", () => z.object({
+  actors: z.array(actorResolveRefSchema).min(1),
+}));
+export type ActorInvalidatedEvent = z.infer<typeof actorInvalidatedEventSchema>;
 
 /**
  * Socket event `user:profile-updated`: a person changed their name or avatar.

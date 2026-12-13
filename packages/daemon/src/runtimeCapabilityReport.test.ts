@@ -25,13 +25,14 @@ test("OAR host disabled: no runtime reports an oar route, and OAR-only runtimes 
   }
 });
 
-test("an OAR-only runtime (and Codex, whose legacy driver is retired) reports only oar", () => {
-  const report = runtimeCapabilityReport({ runtimes: ["qwen", "qoder", "dsh", "codex"], runtimeVersions: {}, oarHost: linuxOar });
-  for (const runtimeId of ["qwen", "qoder", "dsh", "codex"]) {
+test("an OAR-only runtime (Codex, Pi, Qwen, Qoder, DSH) reports only oar", () => {
+  const report = runtimeCapabilityReport({ runtimes: ["qwen", "qoder", "dsh", "codex", "pi"], runtimeVersions: {}, oarHost: linuxOar });
+  for (const runtimeId of ["qwen", "qoder", "dsh", "codex", "pi"]) {
     assert.deepEqual(Object.keys(report[runtimeId] ?? {}), ["oar"], runtimeId);
   }
   assert.equal(report.qwen?.oar?.midTurnSteering, false);
   assert.equal(report.dsh?.oar?.compactionReported, true);
+  assert.equal(report.pi?.oar?.compactionReported, true);
 });
 
 test("only runtimes of the frame are reported, with internal copied from the shared table", () => {

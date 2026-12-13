@@ -16,6 +16,7 @@ import { prepareManagedMcpRuntimeProxy } from "../managedMcpRuntimeProxy";
 import type { InstallationSnapshot, ModelLister, Runtime } from "@botiverse/oar";
 import { loadOarRuntime } from "../oarLoader";
 import { detectModelSourceViaOar } from "../runtimeModels/oarListModels";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 const SLOCK_AGENT_NAME = "slock";
 const NO_MESSAGE_PROMPT = "No new messages are pending. Stop now.";
@@ -63,6 +64,7 @@ type OpenCodeModelsCommand = (home: string) => OpenCodeModelsCommandResult;
 
 export interface OpenCodeModelsCommandDeps extends OpenCodeProbeDeps {
   spawnSyncFn?: typeof spawnSync;
+  slockHome?: string;
 }
 
 interface OpenCodeProbeDeps extends ProbeDeps {
@@ -586,7 +588,7 @@ export function buildOpenCodeLaunchEnv(
     // from the process cwd (verified on 2.3.0: with cwd set to the
     // workspace and PWD inherited from the daemon, both the agent's and a
     // sub-agent's `pwd` printed the daemon's directory). Keep them equal.
-    PWD: ctx.workingDirectory,
+    PWD: launchSessionCwd(ctx),
   };
   return { env, config };
 }
@@ -838,10 +840,41 @@ async function opencodeModelLister(): Promise<ModelLister> {
   return listModels;
 }
 
+export interface OpenCodeModelProbeEnvOptions {
+  readonly slockHome?: string;
+  readonly home?: string;
+}
+
+/**
+ * The 2.x plugin-isolation environment for OpenCode model detection
+ * (`detectOpenCodeModelSourceViaOar`, `runOpenCodeModelsCommand`; #proj-runtime:#140):
+ * mirrors `buildOpenCodeLaunchEnv` so plugin-registered providers disabled at
+ * launch do not appear in the model picker, while explicitly declared `provider`
+ * entries from `~/.config/opencode/opencode.json` still pass through (with
+ * `plugin` stripped). Always sets `OPENCODE_CONFIG_CONTENT` so any daemon-ambient
+ * `OPENCODE_CONFIG_CONTENT` cannot leak plugins or advertise ambient-only
+ * providers that launch overwrites.
+ * Returns `undefined` outside OpenCode 2.x.
+ */
+export function openCodeModelProbeEnv(
+  version: string | null | undefined,
+  options: OpenCodeModelProbeEnvOptions = {},
+): Record<string, string> | undefined {
+  const isolation = openCodeConfigIsolationEnv(version, options.slockHome);
+  if (!isolation) return undefined;
+  const home = options.home ?? os.homedir();
+  const config = withoutOpenCodePlugins(readLocalOpenCodeConfig(home));
+  return {
+    ...isolation,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify(config),
+  };
+}
+
 export async function detectOpenCodeModelSourceViaOar(
   lister?: ModelLister,
   deadlineMs: number = OPENCODE_MODEL_DETECTION_DEADLINE_MS,
   readInstallation: () => Promise<InstallationSnapshot> = readOpenCodeInstallation,
+  probeOptions?: OpenCodeModelProbeEnvOptions,
 ): Promise<RuntimeModelSourceOutcome> {
   const startedAt = Date.now();
   let installation: InstallationSnapshot;
@@ -852,11 +885,15 @@ export async function detectOpenCodeModelSourceViaOar(
   }
   if (installation.kind === "not_found") return { kind: "error", retryable: true, code: "runtime_not_found" };
   if (installation.kind !== "available") return { kind: "error", retryable: true, code: "protocol_unsupported" };
+  const env = installation.via === "executable"
+    ? openCodeModelProbeEnv(installation.version, probeOptions)
+    : undefined;
   return detectModelSourceViaOar({
     lister: lister ?? await opencodeModelLister(),
     installation,
     // One budget for the installation read and the listing.
     deadlineMs: Math.max(1_000, deadlineMs - (Date.now() - startedAt)),
+    ...(env ? { env } : {}),
     // OAR's 1.x display name drops the provider ("GPT-5 Nano"); keep the
     // daemon's provider-qualified label ("GPT 5 Nano · OpenCode Zen").
     label: (entry) => formatRuntimeProviderModelLabel(entry.id),
@@ -875,10 +912,14 @@ export function runOpenCodeModelsCommand(
 ): OpenCodeModelsCommandResult {
   const platform = deps.platform ?? process.platform;
   const spawnSyncFn = deps.spawnSyncFn ?? spawnSync;
-  const env = { ...ambientProcessEnv(), HOME: home, FORCE_COLOR: "0", NO_COLOR: "1" };
-  // task #1258: on 2.x every subcommand, `models` included, attaches to or
-  // starts the per-user background server unless told to stand alone.
-  const modelsArgs = isOpenCodeV2Launch(readOpenCodeVersion({ ...deps, env })) ? ["models", "--standalone"] : ["models"];
+  const baseEnv = { ...ambientProcessEnv(), HOME: home, FORCE_COLOR: "0", NO_COLOR: "1" };
+  // task #1258 & #proj-runtime:#140: on 2.x every subcommand, `models` included,
+  // attaches to or starts the per-user background server unless told to stand
+  // alone, and must use the same plugin-isolation env as launch.
+  const version = readOpenCodeVersion({ ...deps, env: baseEnv });
+  const probeIsolation = openCodeModelProbeEnv(version, { home, slockHome: deps.slockHome });
+  const env = probeIsolation ? { ...baseEnv, ...probeIsolation } : baseEnv;
+  const modelsArgs = isOpenCodeV2Launch(version) ? ["models", "--standalone"] : ["models"];
   let launch: { command: string; args: string[]; env?: NodeJS.ProcessEnv } = { command: "opencode", args: modelsArgs };
   if (platform === "win32") {
     try {

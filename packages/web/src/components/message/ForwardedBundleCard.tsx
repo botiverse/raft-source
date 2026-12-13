@@ -26,7 +26,14 @@ import { stripQuoteReplyRefsForPreview } from "@botiverse/raft-shared";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import MarkdownContent from "../markdown/MarkdownContent";
 import AttachmentTooltip from "./attachmentTooltip";
-import { fetchInlineAttachmentUrls } from "./inlineAttachmentUrlCache";
+import {
+  fetchInlineAttachmentEntries,
+  isRasterOnlyImageMimeType,
+  pickAttachmentPreviewUrl,
+  refreshInlineAttachmentEntry,
+} from "./inlineAttachmentUrlCache";
+import { useImageSrcRefetchOnce } from "./useImageSrcRefetchOnce";
+import type { RefetchAttachmentImageSrc } from "./useImageSrcRefetchOnce";
 import { AttachmentChip } from "./AttachmentChip";
 import { isDocumentPreviewAttachment } from "./attachmentPreview";
 import type { MessageAttachment } from "../../store/messageStore";
@@ -168,12 +175,25 @@ function ForwardedBundleImageGallery({
     let cancelled = false;
     const ids = attachmentIdKey.split(",").filter(Boolean);
     if (ids.length === 0) return;
-    void fetchInlineAttachmentUrls(ids).then((urls) => {
+    const mimeById = new Map(attachments.filter((a) => a.id).map((a) => [a.id!, a.mimeType]));
+    void fetchInlineAttachmentEntries(ids).then((entries) => {
       if (cancelled) return;
-      setResolvedUrls(new Map(ids.map((id) => [id, urls.get(id) ?? null])));
+      setResolvedUrls(new Map(ids.map((id) => [
+        id,
+        pickAttachmentPreviewUrl(entries.get(id), { rasterOnly: isRasterOnlyImageMimeType(mimeById.get(id)) }),
+      ])));
     });
     return () => { cancelled = true; };
-  }, [attachmentIdKey]);
+  }, [attachmentIdKey, attachments]);
+  // A resolved URL that fails to load gets one fresh URL before the placeholder (#wg-apps-ux:#62).
+  const refetchUrl = useCallback<RefetchAttachmentImageSrc>(async (attachmentId) => {
+    const attachment = attachments.find((a) => a.id === attachmentId);
+    const entry = await refreshInlineAttachmentEntry(attachmentId);
+    const url = pickAttachmentPreviewUrl(entry, { rasterOnly: isRasterOnlyImageMimeType(attachment?.mimeType) });
+    if (!url) return false;
+    setResolvedUrls((current) => new Map(current).set(attachmentId, url));
+    return true;
+  }, [attachments]);
 
   return (
     <MessageForwardedBundleGallery data-testid="forwarded-bundle-image-gallery">
@@ -182,6 +202,7 @@ function ForwardedBundleImageGallery({
           key={`${attachment.id}-${attachment.filename}`}
           attachment={attachment}
           resolvedSrc={resolvedUrls.get(attachment.id ?? "")}
+          refetchSrc={refetchUrl}
           onOpen={onOpen}
         />
       ))}
@@ -192,11 +213,13 @@ function ForwardedBundleImageGallery({
 function ForwardedBundleImageTile({
   attachment,
   resolvedSrc,
+  refetchSrc,
   onOpen,
 }: {
   attachment: ForwardedBundleAttachmentSnapshot;
   /** undefined = still resolving, null = failed, string = ready */
   resolvedSrc?: string | null;
+  refetchSrc?: RefetchAttachmentImageSrc;
   onOpen?: (attachment: ForwardedBundleAttachmentSnapshot) => void;
 }) {
   const { formatMessage } = useIntl();
@@ -204,13 +227,20 @@ function ForwardedBundleImageTile({
   const handleOpen = useCallback(() => {
     onOpen?.(attachment);
   }, [onOpen, attachment]);
-  // A source that failed to load shows the placeholder icon, not a broken image.
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const handleImageError = useCallback(() => setFailedSrc(resolvedSrc ?? null), [resolvedSrc]);
+  // A source that failed to load shows the placeholder icon, not a broken
+  // image; it gets one fresh URL first, showing the icon as while resolving.
+  const image = useImageSrcRefetchOnce(attachment.id ?? "", resolvedSrc, attachment.id ? refetchSrc : undefined);
   return (
     <MessageForwardedBundleGalleryTile data-testid="forwarded-bundle-image">
-      {resolvedSrc && resolvedSrc !== failedSrc ? (
-        <img src={resolvedSrc} alt={attachment.filename} loading="lazy" onError={handleImageError} />
+      {resolvedSrc && !image.failed && !image.refetching ? (
+        <img
+          key={image.imgKey}
+          src={resolvedSrc}
+          alt={attachment.filename}
+          data-select-screenshot-attachment-id={attachment.id ?? undefined}
+          loading="lazy"
+          onError={image.onError}
+        />
       ) : (
         <div className="flex h-full w-full items-center justify-center bg-fill-muted text-foreground-hint">
           <ImageIcon aria-hidden size={18} />

@@ -289,6 +289,10 @@ test("without a class that names a code, the text decides; unknown text has no c
   const cases: Array<[string, string | null]> = [
     ["You've hit your usage limit. Try again at 5pm.", "usage_limit"],
     ["Quota exceeded for this project", "usage_limit"],
+    ["Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h12m.", "usage_limit"],
+    ["Antigravity turn failed: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h30m.", "usage_limit"],
+    ["API quota exhausted for this account", "usage_limit"],
+    ["API Error: 429 Too Many Requests", null],
     ["API Error: 402 Payment Required", "billing"],
     ["Codex reported that the provider's billing or credit balance is exhausted.", "billing"],
     ["Codex reported that the provider plan for this agent does not include access to the configured model (gpt-9).", "model_unavailable"],

@@ -1,12 +1,13 @@
 import { deferredDialog } from "../../boot/deferredUi";
 import { COMPOSER_EDGE_CLASS, COMPOSER_EXPAND_CHAIN_CLASS, COMPOSER_EXPANDED_LIST_STRIP_CLASS, composerHostClassName, END_FADE_ABOVE_COMPOSER, TIMELINE_END_ABOVE_COMPOSER, TIMELINE_START_ABOVE_ROW, TIMELINE_ROW_INSET } from "../../components/message/composerHost";
 import CloseButton from "../../components/ui/CloseButton";
-import { Suspense, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
+import { Suspense, useContext, useEffect, useLayoutEffect, useRef, useState, useMemo, useCallback } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowDown, PanelsTopLeft, X } from "lucide-react";
 import { useChannelHeadToggles } from "./useChannelHeadToggles";
 import type { HeadToggleSurface } from "./useChannelHeadToggles";
+import { useChannelPanelTabs } from "./useChannelPanelTabs";
 import { openHeaderProfile, resolveWindowHeadProfile } from "./openHeaderProfile";
 import { ChatPanelNoChannel } from "./ChatPanelNoChannel";
 import {
@@ -40,12 +41,11 @@ import { findStoredChannel } from "../../store/storedChannel";
 import { useChannelPrefs } from "./useChannelPrefs";
 import { LoungeAvatar } from "../../components/agent/LoungeAvatar";
 import type { Channel } from "../../store/channelStore";
-import { slackSyncHeaderState } from "../../components/channel/slackSyncHeaderState";
+import { bridgeSyncHeaderState } from "../../components/channel/bridgeSyncHeaderState";
 import { canReactInChannel, canToggleActivityMute, matchesActivityMuteState, matchesMessageDisplayPrefsState } from "../../store/channelDomain";
 import {
   CONTEXT_BEYOND_HISTORY_ERROR,
   CONTEXT_NOT_FOUND_ERROR,
-  selectChannelMessageBucket,
   selectChannelWindowMeta,
   useMessageStore,
 } from "../../store/messageStore";
@@ -86,8 +86,7 @@ import { showToast } from "../../components/toastBridge";
 import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import MessageItem, { buildMentionMap } from "../../components/message/MessageItem";
 import HistoryTopState from "../../components/message/HistoryTopState";
-import { MessageInput } from "../composer/MessageInput";
-import type { ComposerReference } from "../composer/composerTypes";
+import { ConversationMessageInput } from "../composer/ConversationMessageInput";
 import MessageTimeline from "../../components/message/MessageTimeline";
 import type { MessageTimelineHandle, MessageTimelineLeadingRow, MessageTimelineSource } from "../../components/message/MessageTimeline";
 import { useToastViewportFloor } from "../../components/toastViewportBottom";
@@ -106,6 +105,7 @@ import { gatherSelectedMessagesWithMeta, useSelectionShareHandlers } from "../..
 import { useSelectShareErrorToast } from "../../components/message/useSelectShareErrorToast";
 import ChannelOverflowMenu from "../../components/channel/ChannelOverflowMenu";
 import { prepareChannelDetailsOpen } from "../../components/channel/channelDetails";
+import { useChannelDetailsRequest } from "../../workspace/channelDetailsRequest";
 import { RowExpandAction } from "../../components/layout/RowExpandAction";
 import PanelHeader from "../../components/ui/PanelHeader";
 import EmptyState from "../../components/ui/EmptyState";
@@ -158,8 +158,6 @@ import { useOwnerDocument } from "../../utils/ownerDocument";
 import { useObjectWindow } from "../objectWindows";
 import { MessagesLoading } from "../../boot/bootSkeletons";
 import { useChatPanelViewSwitch } from "./useChatPanelViewSwitch";
-import { AssistantPausedNotice } from "../../assistant/AssistantPaused";
-import { DeferredAssistantOtterAnchor as AssistantOtterAnchor } from "../../assistant/DeferredAssistantOtter";
 import RemovedAppBotDmNotice from "../../components/message/RemovedAppBotDmNotice";
 import { agentOffersLounge, formatLoungeTitle, useAgentLoungeEnabled, useLoungeAgentName, useOpenLoungeRoom } from "../../components/agent/agentLounge";
 import { useRememberAgentConversationSide } from "../../components/agent/agentConversationSideMemory";
@@ -171,11 +169,14 @@ import AgentActivitySubscription from "../../components/agent/AgentActivitySubsc
 import { ChatPanelMessageRenderScope } from "./ChatPanelMessageRenderScope";
 import { chatPanelSearchParamsFor, getThreadParentMessageIdFromParam, normalizeActivityMuteSettings, normalizeMessageDisplaySettings, resolveChatPanelQueryFocusMessageId, urlNamesAnotherConversation, WORKING_ID_SEPARATOR } from "./chatPanelHelpers";
 import { ActivityMutedBadge } from "./ActivityMutedBadge";
-import { ChannelSlackSyncBadge } from "./ChannelSlackSyncBadge";
+import { ChannelBridgeSyncBadge } from "./ChannelBridgeSyncBadge";
 import { AgentDMStatus } from "./AgentDMStatus";
+import { AGENT_DM_NAME_ROW } from "./agentDmNameRow";
 import ChannelDescription from "../../components/channel/ChannelDescription";
 import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
 import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { useChannelMessagesShown } from "./useChannelMessagesShown";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 const ForwardComposerDialog = deferredDialog(() => import("../../components/message/ForwardComposerDialog"));
 // Workspace Artifacts' "Send to conversation" lists this server's conversations through core (S5).
@@ -211,11 +212,9 @@ export function ChatPanel({
   readOnly,
   // Stryker disable all: host defaults are exercised by browser smoke.
   showComposer = true,
-  allowTasks = true,
   overlayComposer = false,
   composerAutoFocus = true,
   // Stryker restore all
-  composerReference,
   ownsUrl = true,
   inWindow,
   openThreadParentMessageId,
@@ -227,15 +226,11 @@ export function ChatPanel({
   hideHeader?: boolean;
   readOnly?: boolean;
   showComposer?: boolean;
-  /** False where tasks don't apply (the personal assistant's DM): no As Task in the composer. */
-  allowTasks?: boolean;
   overlayComposer?: boolean;
   composerAutoFocus?: boolean;
-  /** Rides on the next message sent from the composer (the personal assistant's context chip). */
-  composerReference?: ComposerReference | null;
   /**
-   * False where this conversation is not the page's (the assistant's DM in
-   * the otter's popover over a channel): the page URL's `msg`, `thread` and
+   * False where this conversation is not the page's (a chat object window):
+   * the page URL's `msg`, `thread` and
    * tab are that page's, so this panel neither reads nor writes them.
    */
   ownsUrl?: boolean;
@@ -266,7 +261,8 @@ export function ChatPanel({
   const joinDeferred = useJoinDeferred(channelId);
   useReadReceiptHydrate(channelFirstPageSettled ? channel : null);
   const messageRenderScope = useContext(ChatPanelMessageRenderScope);
-  const messages = useMessageStore((s) => selectChannelMessageBucket(s, channelId));
+  // #proj-chat:#65: local deletes and messages hidden for me applied.
+  const messages = useChannelMessagesShown(channelId);
   const channelWindowMeta = useMessageStore((s) => selectChannelWindowMeta(s, channelId));
   const {
     loading,
@@ -311,7 +307,7 @@ export function ChatPanel({
   const currentUnreadCount = useMessageStore((s) => (channel ? s.unreadCounts[channel.id] || 0 : 0));
   const topHistoryState = getHistoryTopState({ hasMore, historyLimited });
   // Where the history paywall is: its scope and channel name (historyPaywallLabels.ts).
-  const { scope: historyPaywallScope, channelName: historyPaywallChannel } = historyPaywallPlace(channel);
+  const { scope: historyPaywallScope, channelName: historyPaywallChannel } = historyPaywallPlace(channel, formatMessage);
   // A jump's target behind the window (the context route's history_limited
   // answer): the paywall centers on it, at the top of the list (task #8).
   const isSubConversation = isSubConversationType(channel?.type);
@@ -563,6 +559,8 @@ export function ChatPanel({
     if (channel) prepareChannelDetailsOpen(channel.id, { focusSideCard: !isObjectWindow });
     setOverflowOpen(true);
   }, [channel, isObjectWindow]);
+  // openObject's channelDetails panel (workspace/legacyOpeners/panelOpener): the main window's header opens them.
+  useChannelDetailsRequest(channelId, !isObjectWindow && !hideHeader && channel?.type !== "thread", openOverflow);
   const openBillingSettings = useCallback(() => nav.toSettings("billing"), [nav]);
   const [showSOSDialog, setShowSOSDialog] = useState(false);
   const [newMessageCount, setNewMessageCount] = useState(0);
@@ -1398,9 +1396,6 @@ export function ChatPanel({
   // (useExitSelectionReturningFocus), not to <body>.
   const conversationColumnRef = useRef<HTMLDivElement>(null);
   const exitSelectionReturningFocus = useExitSelectionReturningFocus(conversationColumnRef);
-  // The assistant's otter on this composer's frame (AssistantOtter). It
-  // floats over the list's corner and keeps no room in it.
-  const otterHostId = useId();
   const channelFooter = useMemo(() => (
     <div className={showComposer && !selectModeListEnd ? `${TIMELINE_ROW_INSET} ${TIMELINE_END_ABOVE_COMPOSER}` : `${TIMELINE_ROW_INSET} pb-timeline-end`}>
       {loadingNewer && (
@@ -1596,7 +1591,7 @@ export function ChatPanel({
   const conversationSearchEnabled = !hideHeader && !!channel && channel.type !== "thread";
   // ⌘F / Ctrl+F (or the person's keys) searches this conversation while the key is pressed in the panel, or on the
   // body after the last click or focus landed in it: the panel is the "conversation" scope (data-shortcut-scope).
-  useShortcut("search-channel", () => { handleSearchCurrentChannel(); }, { enabled: conversationSearchEnabled, scopeRef: conversationPanelRef });
+  useShortcut("search-channel", () => { handleSearchCurrentChannel(); }, { enabled: conversationSearchEnabled, scopeRef: conversationPanelRef, phase: "bubble" });
   const handleLeaveChannel = useCallback(() => leaveChannel(channel?.id ?? ""), [leaveChannel, channel?.id]);
   const handleStopAllAgents = useCallback(() => setShowSOSDialog(true), []);
   const handleDismissActivityMuteError = useCallback(() => setActivityMuteError(null), []);
@@ -1661,7 +1656,8 @@ export function ChatPanel({
   // The side shown is the one the agent's sidebar row reopens next time (agentConversationSideMemory).
   useRememberAgentConversationSide(switchAgent?.id, conversationSide);
   const headProfile = useMemo(() => (inWindow ? resolveWindowHeadProfile({ channel, onOpenProfile }) : null), [channel, inWindow, onOpenProfile]);
-  const { cardToggles, containerProps: headContainerProps, toggles: headToggles, fold: headFold, primary: headPrimary, compact: headCompact } = useChannelHeadToggles({ cards: supportsSideCards, channel, tasksOpen: tasksCardOpen, filesOpen: filesCardOpen, onToggleTasks: toggleTasksCard, onToggleFiles: toggleFilesCard, callAgent: headDmAgent ?? null, profile: headProfile, conversationMenu: !!conversationSide, icon: !inWindow && !!channel && channel.type !== "dm" && (channel.type === "thread" || !channel.loungeAgentId), phone: phoneLayout, inWindow: Boolean(inWindow) });
+  const panelTabs = useChannelPanelTabs({ channel, inWindow: isObjectWindow, tasksCardOpen, filesCardOpen, closeCard, toggleTasksCard, toggleFilesCard });
+  const { cardToggles, containerProps: headContainerProps, toggles: headToggles, fold: headFold, primary: headPrimary, compact: headCompact } = useChannelHeadToggles({ cards: supportsSideCards, channel, tasksOpen: panelTabs.tasksOpen, filesOpen: panelTabs.filesOpen, onToggleTasks: panelTabs.toggleTasks, onToggleFiles: panelTabs.toggleFiles, callAgent: headDmAgent ?? null, profile: headProfile, conversationMenu: !!conversationSide, icon: !inWindow && !!channel && channel.type !== "dm" && (channel.type === "thread" || !channel.loungeAgentId), phone: phoneLayout, inWindow: Boolean(inWindow) });
   const openDetailsFromTitle = useCallback(() => {
     if (!overflowOpen) trackConversationHeaderAction("open_details", "title", "channel", headCompact);
     openOverflow();
@@ -1698,7 +1694,8 @@ export function ChatPanel({
   // may post is `canPost`) and no channel management; it is named after its agent.
   const isLounge = isRegularChannel && !isThread && !!channel.loungeAgentId;
   const loungeTitle = isLounge ? formatLoungeTitle(formatMessage, loungeAgentName) : "";
-  const conversationName = isDM ? `@${displayName}` : isLounge ? loungeTitle : `#${channel.name}`;
+  const channelNamed = channelDisplayName(channel, { formatMessage });
+  const conversationName = isDM ? `@${displayName}` : isLounge ? loungeTitle : channelNamed.label;
   const loungeReadOnly = isLounge && channel.canPost === false;
   // Joinable = a surface whose membership is gated by join/leave. DM and thread
   // share the "implicitly composable" axis; only true regular channels have a
@@ -1729,14 +1726,14 @@ export function ChatPanel({
     ? channel.description ? <ChannelDescription description={channel.description} /> : undefined
     : undefined;
   const regularTitleSuffix = isRegularChannel && !isLounge
-    && (isArchived || activityMuted || slackSyncHeaderState(channel)) ? (
+    && (isArchived || activityMuted || bridgeSyncHeaderState(channel)) ? (
     <div className="flex items-center gap-1.5">
       {isArchived && (
         <Badge appearance="soft" variant="muted" className="shrink-0">
           {formatMessage({ id: "message.chatPanel.archived" })}
         </Badge>
       )}
-      <ChannelSlackSyncBadge channel={channel} />
+      <ChannelBridgeSyncBadge channel={channel} />
       {activityMuted && <ActivityMutedBadge />}
     </div>
   ) : undefined;
@@ -1744,7 +1741,7 @@ export function ChatPanel({
   const sideAgentName = isLounge ? loungeAgentName ?? loungeTitle : displayName;
   const wrapAgentTitle = (row?: ReactNode) => conversationSide ? (
     <AgentConversationHeading agentName={sideAgentName} side={conversationSide}>{row}</AgentConversationHeading>
-  ) : <div className="flex min-w-0 flex-1 items-center gap-2">{row}</div>;
+  ) : <div className={AGENT_DM_NAME_ROW}>{row}</div>;
   const agentConversationMenu = conversationSide && switchAgent ? <AgentConversationMenu agentId={switchAgent.id} agentName={sideAgentName} side={conversationSide} compact={headCompact} onSelectSide={inWindow?.onSwitchAgentSide} onOpenProfile={headProfile?.onOpen} /> : null;
   const agentDmStatusBadges = (dmAgent?.managedByAppInstallId || channel.peerId || activityMuted) ? (
     <>
@@ -1835,9 +1832,9 @@ export function ChatPanel({
               aria-expanded={overflowOpen}
               data-testid="channel-header-title-button"
             >
-              {channel.name}
+              {channelNamed.text}
             </button>
-          ) : channel.name
+          ) : channelNamed.text
         ) : undefined}
         titleSuffix={inWindow ? undefined : regularTitleSuffix}
         subtitle={inWindow ? undefined : channelSubtitle}
@@ -2086,13 +2083,6 @@ export function ChatPanel({
             <ConversationPanelFooter ref={toastFloorRef} className={composerHostClassName(overlayComposer)}>
           <OpenInAppRowSlot />
           {!readOnly && !isArchived && <ExternalFreezeNotice channel={channel} />}
-          {/* A paused personal assistant (#10654): the owner can still write;
-              the notice says it won't reply until they start it. */}
-          {dmAgent?.assistantPausedAt && !readOnly && !isArchived && (
-            <div className={`bg-layer-canvas ${COMPOSER_EDGE_CLASS} pt-2`} data-testid="assistant-dm-paused">
-              <AssistantPausedNotice agentId={dmAgent.id} />
-            </div>
-          )}
           {dmAgent?.raftbenchService ? (
             <div className="bg-layer-canvas px-3 pt-2 pb-3" data-testid="raftbench-service-dm-notice">
               <Banner intent="info" className="justify-center text-center">
@@ -2163,20 +2153,19 @@ export function ChatPanel({
                     <NotificationActivationBanner placement="desktop" composerChannelId={channel.id} />
                   ) : null}
                 </div>
-                <MessageInput
+                <ConversationMessageInput
                   channelId={channel.id}
                   deferUntilFirstPage
                   channelName={conversationName}
                   // Task v2 too: a task is a message sent As task, in a channel or a DM (never a thread's composer).
-                  showTaskButton={supportsChannelTasks && allowTasks}
-                  asTaskShortcutDisabled={!(supportsChannelTasks && allowTasks)}
+                  showTaskButton={supportsChannelTasks}
+                  asTaskShortcutDisabled={!supportsChannelTasks}
                   autoFocus={composerAutoFocus}
                   onWillSend={handleWillSend}
                   activationBanner={primaryComposerEligible && isMobileComposer
                     ? <NotificationActivationBanner placement="mobile" composerChannelId={channel.id} />
                     : undefined}
-                  frameEdge={<AssistantOtterAnchor hostId={otterHostId} channelId={channel.id} />}
-                  composerReference={composerReference} expandable
+                  expandable
                 />
               </div>
             )
@@ -2186,7 +2175,7 @@ export function ChatPanel({
             <div className="flex flex-col items-center gap-2 bg-layer-canvas p-3">
               <Button onClick={handleJoinChannel} size="lg" variant="accent" className="w-full" loading={joiningChannel} disabled={joiningChannel}>
                 <JoinChannelIcon width={14} height={14} />
-                {formatMessage({ id: "message.chatPanel.joinChannel" }, { channel: channel.name })}
+                {formatMessage({ id: "message.chatPanel.joinChannel" }, { channel: channelNamed.label })}
               </Button>
             </div>
           ) : null}
@@ -2249,7 +2238,6 @@ export function ChatPanel({
           onSaved={handlePicPreviewSaved}
         />
       )}
-
 
     </ConversationPanelRoot>
   );

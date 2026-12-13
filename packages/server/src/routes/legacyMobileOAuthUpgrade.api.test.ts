@@ -1,6 +1,7 @@
 import { tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 import argon2 from "argon2";
 import { eq } from "drizzle-orm";
@@ -138,6 +139,140 @@ test("legacy mobile OAuth sign-in: flag on leaves provider linking and register 
   } finally {
     await close();
   }
+});
+
+// Raft Desktop signs in through the same two routes (packages/web/src/utils/desktopOAuth.ts),
+// with its 127.0.0.1 loopback as the return URI.
+const DESKTOP_RETURN_URI = "http://127.0.0.1:49152/auth/done#state=desktop_nonce_0123456789abcdef";
+const DESKTOP_HEADERS = { "X-Raft-Client-Platform": "desktop_app", "X-Raft-Client-Version": "1.22.0" };
+// An old app's User-Agent; it sends no X-Raft-Client-Platform.
+const LEGACY_APP_HEADERS = { "User-Agent": "Raft/1.14.2+140 (Android 14; release) Mobile" };
+
+async function withOAuthEnv<T>(fn: () => Promise<T>): Promise<T> {
+  const keys = ["JWT_SECRET", "SOCIAL_AUTH_STATE_SECRET", "MOBILE_OAUTH_ALLOWED_RETURN_URIS", "MOBILE_OAUTH_RETURN_URI", "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET", "SERVER_URL"];
+  const saved = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  process.env.JWT_SECRET = "legacy-oauth-test-secret";
+  process.env.SOCIAL_AUTH_STATE_SECRET = "legacy-oauth-state-secret";
+  delete process.env.MOBILE_OAUTH_ALLOWED_RETURN_URIS;
+  delete process.env.MOBILE_OAUTH_RETURN_URI;
+  process.env.GOOGLE_CLIENT_ID = "google-client-id";
+  process.env.GOOGLE_CLIENT_SECRET = "google-client-secret";
+  process.env.SERVER_URL = "https://api.example.test";
+  const originalFetch = globalThis.fetch;
+  const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === "https://oauth2.googleapis.com/token") return json({ access_token: "google-access-token" });
+    if (url === "https://openidconnect.googleapis.com/v1/userinfo") {
+      return json({ sub: "google-sub-legacy-gate", email: "desktop-oauth@slock.test", email_verified: true, name: "Desktop Person" });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+/** POST /mobile/oauth/start, then the provider callback; the handoff code the return URI receives. */
+async function startAndReturn(baseUrl: string, returnUri: string, verifier: string, headers: Record<string, string> = {}) {
+  const codeChallenge = createHash("sha256").update(verifier).digest("base64url");
+  const start = await post(baseUrl, "/mobile/oauth/start", { provider: "google", mode: "login", linkOnConflict: true, returnUri, codeChallenge }, headers);
+  assert.equal(start.status, 201, await start.clone().text());
+  const state = new URL(((await start.json()) as { authorizationUrl: string }).authorizationUrl).searchParams.get("state")!;
+  const callback = await fetch(`${baseUrl}/api/auth/google/callback?code=provider-code&state=${encodeURIComponent(state)}`, { redirect: "manual" });
+  assert.equal(callback.status, 302);
+  const code = new URL(callback.headers.get("location")!).searchParams.get("code");
+  assert.ok(code);
+  return code;
+}
+
+const DESKTOP_LEGAL = { acceptTerms: true, termsVersion: CURRENT_TERMS_VERSION, privacyVersion: CURRENT_PRIVACY_VERSION, legalAcceptanceSource: "oauth" };
+
+test("legacy mobile OAuth sign-in: flag on still lets Raft Desktop sign in (loopback return URI, no client headers)", async () => {
+  await withOAuthEnv(async () => {
+    const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+    try {
+      await turnOnForMobile();
+      // Desktop builds from before X-Raft-Client-Platform (2026-10-22) are known by the loopback alone.
+      const verifier = "desktop-verifier-".padEnd(43, "x");
+      const code = await startAndReturn(baseUrl, DESKTOP_RETURN_URI, verifier);
+      const complete = await post(baseUrl, "/mobile/oauth/complete", { code, codeVerifier: verifier, ...DESKTOP_LEGAL });
+      assert.equal(complete.status, 200, await complete.clone().text());
+      assert.ok(((await complete.json()) as { accessToken?: string }).accessToken);
+    } finally {
+      await close();
+    }
+  });
+});
+
+test("legacy mobile OAuth sign-in: flag on lets a request that names Raft Desktop or the web through", async () => {
+  await withOAuthEnv(async () => {
+    const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+    try {
+      await turnOnForMobile();
+      const verifier = "desktop-header-verifier-".padEnd(43, "x");
+      const code = await startAndReturn(baseUrl, DESKTOP_RETURN_URI, verifier, DESKTOP_HEADERS);
+      const complete = await post(baseUrl, "/mobile/oauth/complete", { code, codeVerifier: verifier, ...DESKTOP_LEGAL }, DESKTOP_HEADERS);
+      assert.equal(complete.status, 200, await complete.clone().text());
+
+      // A bad request from a named web client gets its real error, not "update the app".
+      for (const platform of ["desktop_app", "browser", "pwa"]) {
+        const malformed = await post(baseUrl, "/mobile/oauth/complete", { code: "unknown-code", codeVerifier: "b".repeat(43) }, { "X-Raft-Client-Platform": platform });
+        assert.notEqual(malformed.status, 426, platform);
+        assert.notEqual(((await malformed.json()) as { code?: string }).code, APP_UPDATE_REQUIRED_CODE, platform);
+      }
+    } finally {
+      await close();
+    }
+  });
+});
+
+test("legacy mobile OAuth sign-in: flag on refuses an old app's flow, even one started before the flag", async () => {
+  await withOAuthEnv(async () => {
+    const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+    try {
+      const verifier = "legacy-app-verifier-".padEnd(43, "x");
+      const code = await startAndReturn(baseUrl, "raft://oauth/callback", verifier, LEGACY_APP_HEADERS);
+      await turnOnForMobile();
+
+      const start = await post(baseUrl, "/mobile/oauth/start", START_BODY, LEGACY_APP_HEADERS);
+      assert.equal(start.status, 426);
+      const complete = await post(baseUrl, "/mobile/oauth/complete", { code, codeVerifier: verifier, platform: "android" }, LEGACY_APP_HEADERS);
+      assert.equal(complete.status, 426);
+      assert.deepEqual(await complete.json(), { error: EN, message: EN, code: APP_UPDATE_REQUIRED_CODE });
+
+      // A native platform header is not an exemption: only the web build's are.
+      const named = await post(baseUrl, "/mobile/oauth/start", START_BODY, { ...LEGACY_APP_HEADERS, "X-Raft-Client-Platform": "android" });
+      assert.equal(named.status, 426);
+    } finally {
+      await close();
+    }
+  });
+});
+
+test("legacy mobile OAuth sign-in: flag off lets Raft Desktop and an old app complete", async () => {
+  await withOAuthEnv(async () => {
+    const { baseUrl, close } = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+    try {
+      const desktopVerifier = "desktop-off-verifier-".padEnd(43, "x");
+      const desktopCode = await startAndReturn(baseUrl, DESKTOP_RETURN_URI, desktopVerifier);
+      const desktop = await post(baseUrl, "/mobile/oauth/complete", { code: desktopCode, codeVerifier: desktopVerifier, ...DESKTOP_LEGAL });
+      assert.equal(desktop.status, 200, await desktop.clone().text());
+
+      const appVerifier = "legacy-off-verifier-".padEnd(43, "x");
+      const appCode = await startAndReturn(baseUrl, "raft://oauth/callback", appVerifier, LEGACY_APP_HEADERS);
+      const app = await post(baseUrl, "/mobile/oauth/complete", { code: appCode, codeVerifier: appVerifier, platform: "android" }, LEGACY_APP_HEADERS);
+      assert.equal(app.status, 200, await app.clone().text());
+    } finally {
+      await close();
+    }
+  });
 });
 
 test("register update message follows Accept-Language: zh-CN, ja, else English", () => {

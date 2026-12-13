@@ -9,10 +9,16 @@ for (const width of LIST_TOOLBAR_WIDTHS) {
     const { context, page } = await openListToolbarPage(browser, request, width, (seed) => `/s/${seed.server.slug}/apps`);
     try {
       const frame = page.getByTestId("connected-apps-filters");
+      // The scope's counts widen it, so what gives way changes once they are in: the toolbar is measured after
+      // them. Yours' is final once the page counts its Apps (the head's count); Discover's once the listings'
+      // total is read. Before, Discover's count could land mid-test and turn the scope into its Select under the
+      // arrow keys (#triage:#741).
+      await expect(page.getByTestId("apps-page-count")).toBeAttached();
+      await expect(page.getByTestId("connected-apps-tab-discover-count")).toBeAttached();
       await expectToolbarFits(frame, width);
       await expect(page.getByRole("tablist")).toHaveCount(0);
-      // The scope is in the toolbar, as its segmented control or, once that no longer fits, its Select. Yours has
-      // no sort, so at 420 the segmented control still fits; which one shows is the toolbar's rule, not this test's.
+      // The scope is in the toolbar, as its segmented control or, once that no longer fits, its Select (at 420 with
+      // both counts in); which one shows is the toolbar's rule, not this test's.
       await expect(page.getByTestId("connected-apps-tabs").or(page.getByTestId("connected-apps-scope-select")).filter({ visible: true })).toBeVisible();
       const addApp = frame.getByTestId("register-app-menu-trigger");
       await expect(addApp).toBeVisible();

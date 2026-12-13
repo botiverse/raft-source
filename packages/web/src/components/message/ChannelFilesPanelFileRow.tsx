@@ -5,7 +5,8 @@ import {
   Button,
   FileRow,
 } from "@botiverse/raft-ui";
-import { downloadAttachmentById, useAttachmentDownloading } from "./downloadAttachment";
+import { DownloadProgressMark } from "./DownloadProgressMark";
+import { downloadAttachmentById, useAttachmentDownload } from "./downloadAttachment";
 import { isHeicImageMimeType } from "../../utils/imageMimeTypes";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import AvatarListRow from "../ui/AvatarListRow";
@@ -81,7 +82,10 @@ export function ChannelFilesPanelFileRow({
   const handleDownload = useCallback(() => {
     void downloadAttachmentById(file);
   }, [file]);
-  const downloading = useAttachmentDownloading(file.id);
+  const { downloading, progress, cancel } = useAttachmentDownload(file.id);
+  const downloadLabel = downloading && cancel
+    ? formatMessage({ id: "message.attachment.cancelDownload" }, { filename: file.filename })
+    : formatMessage({ id: "message.channelFilesPanel.downloadFile" });
   const previewButtonProps = useMemo(
     () => ({ "aria-label": formatMessage({ id: "message.channelFilesPanel.previewFile" }) }),
     [formatMessage],
@@ -101,16 +105,17 @@ export function ChannelFilesPanelFileRow({
             <MapPin size={14} />
           </Button>
         </AttachmentTooltip>
-        <AttachmentTooltip content={formatMessage({ id: "message.channelFilesPanel.downloadFile" })}>
+        <AttachmentTooltip content={downloadLabel}>
           <Button
-            onClick={handleDownload}
+            onClick={downloading && cancel ? cancel : handleDownload}
             size="icon-md"
             variant="ghost"
-            loading={downloading}
-            aria-label={formatMessage({ id: "message.channelFilesPanel.downloadFile" })}
+            loading={downloading && !progress}
+            aria-busy={downloading ? "true" : undefined}
+            aria-label={downloadLabel}
             data-testid="channel-file-inline-download"
           >
-            <Download size={14} />
+            {downloading && progress ? <DownloadProgressMark progress={progress} size={14} /> : <Download size={14} />}
           </Button>
         </AttachmentTooltip>
       </div>

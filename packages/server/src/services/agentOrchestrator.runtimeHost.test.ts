@@ -210,6 +210,11 @@ test("OAR host: an OAR-only runtime (Qwen Code) always asks for the OAR host fro
   assert.equal(agentRuntimeOarFeatureFlagKey("qoder"), null);
   assert.equal((await startConfig("oar-dsh-no-flag", { runtime: "dsh" })).runtimeHost, "oar");
   assert.equal(agentRuntimeOarFeatureFlagKey("dsh"), null);
+  // Bottega and Muse Code flags admit them at create/switch only; an agent on them runs on the OAR host (their only host) with the flag off too.
+  assert.equal(agentRuntimeOarFeatureFlagKey("bottega"), "agent_runtime_oar_bottega");
+  assert.equal((await startConfig("oar-bottega-flag-off", { runtime: "bottega" })).runtimeHost, "oar");
+  assert.equal(agentRuntimeOarFeatureFlagKey("muse"), "agent_runtime_oar_muse");
+  assert.equal((await startConfig("oar-muse-flag-off", { runtime: "muse" })).runtimeHost, "oar");
 });
 
 test("OAR host: a Computer with runtime-host:oar but not runtime-host:oar:grok keeps the Grok driver with the flag on (#oar-raft:#4)", async ({ db: _db }) => {
@@ -281,17 +286,16 @@ test("OAR host: Windows OpenCode uses runtime-host:oar:opencode:win32 gated behi
   }
 });
 
-test("OAR host: Pi needs agent_runtime_oar_pi on and a Computer with runtime-host:oar:pi (#oar-raft:#48)", async ({ db: _db }) => {
+test("OAR host: Pi routes to OAR whenever a Computer advertises runtime-host:oar:pi (flag retired, #proj-runtime:#124)", async ({ db: _db }) => {
   const piReady = [DAEMON_CAPABILITY_RUNTIME_HOST_OAR, DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI];
-  assert.equal(agentRuntimeOarFeatureFlagKey("pi"), "agent_runtime_oar_pi");
+  assert.equal(agentRuntimeOarFeatureFlagKey("pi"), null, "agent_runtime_oar_pi flag retired");
   assert.equal(agentRuntimeOarFeatureFlagKey("builtin"), null, "builtin stays on BuiltInDriver");
-  assert.equal((await startConfig("oar-pi-no-flag", { runtime: "pi", capabilities: piReady })).runtimeHost, undefined, "default off: no flag row");
-  await createFeatureFlag({ key: AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS.pi, randomizationUnit: "server", defaultEnabled: true });
-  assert.equal((await startConfig("oar-pi-on", { runtime: "pi", capabilities: piReady })).runtimeHost, "oar");
-  assert.equal((await startConfig("oar-pi-no-cap", { runtime: "pi", capabilities: [DAEMON_CAPABILITY_RUNTIME_HOST_OAR] })).runtimeHost, undefined, "older Computer or SEA/Electron keeps legacy PiDriver");
+  assert.equal((await startConfig("oar-pi-no-flag", { runtime: "pi", capabilities: piReady })).runtimeHost, "oar", "capability alone routes Pi to OAR");
+  assert.equal((await startConfig("oar-pi-no-cap", { runtime: "pi", capabilities: [DAEMON_CAPABILITY_RUNTIME_HOST_OAR] })).runtimeHost, undefined, "older Computer without runtime-host:oar:pi keeps legacy PiDriver");
   assert.equal((await startConfig("oar-pi-lone-cap", { runtime: "pi", capabilities: [DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI] })).runtimeHost, undefined, "the Pi capability alone is not the OAR host");
-  // Built-in never follows Pi's OAR flag.
+  // Built-in and deprecated pi-sdk stay on their in-process drivers.
   assert.equal((await startConfig("oar-pi-flag-builtin", { runtime: "builtin", capabilities: piReady })).runtimeHost, undefined);
+  assert.equal((await startConfig("oar-pi-flag-pi-sdk", { runtime: "pi-sdk", capabilities: piReady })).runtimeHost, undefined);
 });
 
 test("OAR host: Claude needs agent_runtime_oar_claude on and a Computer with runtime-host:oar:claude (#oar-raft:#48)", async ({ db: _db }) => {

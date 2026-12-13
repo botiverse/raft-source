@@ -26,6 +26,7 @@ import { AGENT_INBOX_APP_TARGET_PREFIX, type AgentInboxItemPushedRow } from "@bo
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { thirdPartyAgentEvents, type SystemAppKey } from "../db/schema";
 import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, evaluateFeatureFlag } from "./featureFlagService";
+import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 import { appNotificationWakeRulesEnabled } from "./agentAppNotificationChoices";
 import { agentCliHasAppChoiceCommands } from "./agentCliInboxItems";
 import { appEventPushedRow } from "./appEventInboxRow";
@@ -112,11 +113,26 @@ export function inboxItemsOnWith(flagOn: boolean, env: NodeJS.ProcessEnv = proce
   return false;
 }
 
-/** Whether inbox items are on for this server: the flag (an evaluation failure reads as off) and a launch time. */
+/**
+ * Whether inbox items are on for this server: the flag (an evaluation failure
+ * reads as off) and a launch time.
+ *
+ * Every inbox call asks this (`inbox check`, `inbox read`, `inbox rows`,
+ * `inbox dismiss`, the push path), so without `executor` the flag's answer
+ * comes from the per-process flag cache (featureFlagReadCache.ts): one
+ * evaluation per server per FLAG_READ_CACHE_TTL_MS (30 s) instead of two
+ * queries per call. A flag change this replica's notifier sees is forgotten
+ * at once; one it misses is at most that TTL old. A caller that decides a
+ * wake or a write by it passes `executor` (its transaction, or getDb()) and
+ * reads the flag uncached (appItemWakeCoalescing.ts).
+ */
 export async function inboxItemsEnabled(serverId: string, executor?: DatabaseExecutor): Promise<boolean> {
   let flagOn = false;
   try {
-    flagOn = (await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId }, executor)).enabled === true;
+    const evaluate = async () => (await evaluateFeatureFlag({ key: AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, serverId }, executor)).enabled === true;
+    flagOn = executor
+      ? await evaluate()
+      : (await cachedServerFlagAnswers([serverId], AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, async () => [await evaluate()]))[0] === true;
   } catch (err) {
     console.error("[AgentInboxItems] flag evaluation failed; reading it as off", serializeErrorForLog(err));
     return false;

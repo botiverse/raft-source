@@ -8,6 +8,8 @@ import { TestIntlProvider } from "./helpers/intl";
 import { capturePointAnchor } from "../src/components/ui/popupAnchor";
 import { NotificationLevelSubmenu } from "../src/components/notifications/NotificationLevelMenu";
 import { SidebarRowContextMenu } from "../src/features/sidebar/menus/SidebarRowContextMenu";
+import { SidebarCustomSectionAddMenu } from "../src/features/sidebar/sections/SidebarCustomSectionAddMenu";
+import { SidebarCustomSectionEmptyLine } from "../src/features/sidebar/sections/SidebarCustomSectionEmptyLine";
 import { useNotificationSettingsStore } from "../src/store/notificationSettingsStore";
 import type { SidebarData } from "../src/features/sidebar/hooks/useSidebarData";
 import type { SidebarViewState } from "../src/features/sidebar/hooks/useSidebarViewState";
@@ -175,4 +177,102 @@ test("SidebarRowContextMenu is a raft-ui ContextMenu (role='menu'), absorbs clic
   });
 
   view.unmount();
+});
+
+test("a channel row's menu copies the bare channel name to the clipboard; a DM row's menu has no Copy channel name", async () => {
+  const row = document.createElement("div");
+  document.body.appendChild(row);
+  const written: string[] = [];
+  const hadClipboard = Object.prototype.hasOwnProperty.call(navigator, "clipboard");
+  const previousClipboard = navigator.clipboard;
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { written.push(text); } } });
+  let cleared = 0;
+  const anchor = capturePointAnchor(80, 120, row);
+  const props = (ctxMenu: { type: "channel" | "dm"; id: string }) => ({
+    data: { formatMessage: ({ id }: { id: string }) => id, customSections: [], ctxMenu: { anchor, ...ctxMenu } } as unknown as SidebarData,
+    view: { ctxMenuClickShielded: false } as unknown as SidebarViewState,
+    sync: { clearCtxMenu: () => { cleared += 1; }, closeCtx: () => {} } as unknown as SidebarSync,
+    items: { pinnedRefs: [], pinnedAgentIds: [] } as unknown as SidebarItems,
+    menuActions: {
+      contextMovableItem: null,
+      ctxChannel: ctxMenu.type === "channel" ? { id: "ch-1", name: "launch-week", type: "private", joined: true } : undefined,
+      ctxDmChannel: ctxMenu.type === "dm" ? { id: "dm-1", name: "dm-1", type: "dm" } : undefined,
+      contextNotificationLevelTarget: null,
+      toggleContextChannelPin: () => {},
+      toggleContextDmPin: () => {},
+      closeContextDm: () => {},
+    } as unknown as SidebarMenuActions,
+  });
+
+  try {
+    const view = render(
+      <TestIntlProvider>
+        <SidebarRowContextMenu {...props({ type: "channel", id: "ch-1" })} />
+      </TestIntlProvider>,
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "layout.sidebar.copyChannelName" }));
+    await waitFor(() => {
+      assert.deepEqual(written, ["launch-week"], "the bare name, as #launch-week refers to it");
+    });
+    assert.equal(cleared, 1, "the item closes the menu");
+
+    view.rerender(
+      <TestIntlProvider>
+        <SidebarRowContextMenu {...props({ type: "dm", id: "dm-1" })} />
+      </TestIntlProvider>,
+    );
+    await screen.findByRole("menuitem", { name: "layout.sidebar.closeChat" });
+    assert.equal(screen.queryByRole("menuitem", { name: "layout.sidebar.copyChannelName" }) === null, true, "a DM has no channel name to copy");
+    view.unmount();
+  } finally {
+    row.remove();
+    if (hadClipboard) Object.defineProperty(navigator, "clipboard", { configurable: true, value: previousClipboard });
+    else delete (navigator as unknown as Record<string, unknown>).clipboard;
+  }
+});
+
+test("a custom section's + is a menu of Add conversations… and Create channel…; without create it adds directly; the empty line adds (task #589)", async () => {
+  const added: string[] = [];
+  const created: string[] = [];
+  const onAdd = (id: string) => { added.push(id); };
+  const onCreate = (id: string, surface: string) => { created.push(`${id}:${surface}`); };
+  const view = render(
+    <TestIntlProvider>
+      <SidebarCustomSectionAddMenu sectionId="mobile" sectionName="Mobile" onAddConversations={onAdd} onCreateChannel={onCreate} />
+    </TestIntlProvider>,
+  );
+  fireEvent.click(screen.getByTestId("sidebar-custom-section-add"));
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId("sidebar-custom-section-add-menu") !== null, true);
+  });
+  assert.deepEqual(screen.getAllByRole("menuitem").map((item) => item.textContent), ["Add conversations", "Create channel"]);
+  fireEvent.click(screen.getByTestId("sidebar-custom-section-create-channel"));
+  assert.deepEqual(created, ["mobile:section_header"]);
+  fireEvent.click(screen.getByTestId("sidebar-custom-section-add"));
+  await waitFor(() => {
+    assert.equal(screen.queryByTestId("sidebar-custom-section-add-conversations") !== null, true);
+  });
+  fireEvent.click(screen.getByTestId("sidebar-custom-section-add-conversations"));
+  assert.deepEqual(added, ["mobile"]);
+
+  view.rerender(
+    <TestIntlProvider>
+      <SidebarCustomSectionAddMenu sectionId="mobile" sectionName="Mobile" onAddConversations={onAdd} onCreateChannel={null} />
+    </TestIntlProvider>,
+  );
+  fireEvent.click(screen.getByTestId("sidebar-custom-section-add"));
+  assert.deepEqual(added, ["mobile", "mobile"], "one item is no menu: the + opens Add conversations…");
+  assert.equal(screen.queryByTestId("sidebar-custom-section-add-menu") === null, true);
+  view.unmount();
+
+  render(
+    <TestIntlProvider>
+      <SidebarCustomSectionEmptyLine sectionId="design" onAddConversations={onAdd} />
+    </TestIntlProvider>,
+  );
+  const line = screen.getByTestId("sidebar-custom-section-empty-add");
+  assert.equal(line.tagName, "BUTTON");
+  assert.equal(line.textContent, "Add conversations");
+  fireEvent.click(line);
+  assert.deepEqual(added, ["mobile", "mobile", "design"]);
 });

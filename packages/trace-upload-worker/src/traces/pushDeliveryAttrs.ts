@@ -121,9 +121,38 @@ const MAX_CLOCK_OFFSET_MS = 86_400_000;
 
 export const MOBILE_BADGE_RECONCILED_EVENT = "mobile.badge.reconciled";
 
-const ALLOWED_BADGE_SOURCES: ReadonlySet<string> = new Set(["alert", "sync", "retract", "app"]);
+const ALLOWED_BADGE_SOURCES: ReadonlySet<string> = new Set(["alert", "sync", "retract", "app", "realtime", "http"]);
 const ALLOWED_LAUNCHES: ReadonlySet<string> = new Set(["cold", "warm"]);
-const BADGE_RECONCILED_INT_KEYS = ["icon_badge_before", "activity_total", "last_badge_age_ms", "occurred_at_ms", "reported_at_ms"] as const;
+const BADGE_RECONCILED_INT_KEYS = [
+  "icon_badge_before",
+  "activity_total",
+  "last_badge_age_ms",
+  "occurred_at_ms",
+  "reported_at_ms",
+  // Badge SSOT step 1 (#proj-notification:#9 contract §8): ordering, iOS raw-badge gap, stale drops, read holds.
+  "applied_computed_at",
+  "server_computed_at",
+  "last_written_badge",
+  "ms_since_last_push",
+  "stale_dropped_alert",
+  "stale_dropped_sync",
+  "stale_dropped_retract",
+  "stale_dropped_realtime",
+  "stale_dropped_http",
+  "snapshot_read_seq",
+  "local_read_seq",
+  "read_seq_behind_servers",
+  "held_servers",
+  "hold_expired",
+  "hold_expired_age_ms",
+  "read_seq_regressed",
+  // Mobile 1.34 (#proj-notification:84d907bd): sampled before the snapshot is applied, plus why a zero is a zero.
+  "holds_released_by_snapshot",
+  "read_seq_headers_seen",
+  "snapshot_read_seq_max",
+] as const;
+/** `version_gap_ms = server_computed_at - applied_computed_at`: signed, bounded to one day. */
+const MAX_VERSION_GAP_MS = 86_400_000;
 /** `delta = icon_badge_before - activity_total`: signed, bounded well past the server's 9 999 badge cap. */
 const MAX_BADGE_DELTA = 1_000_000;
 const OPENED_INT_KEYS = ["landing_unread", "push_age_ms", "badge_at_open"] as const;
@@ -208,11 +237,14 @@ function sanitizeBadgeReconciledEvent(record: LocalEventRecord): LocalEventRecor
   }
   const delta = sanitizeBoundedSignedSafeInt(attrs.delta, -MAX_BADGE_DELTA, MAX_BADGE_DELTA);
   if (delta !== undefined) cleaned.delta = delta;
+  const versionGap = sanitizeBoundedSignedSafeInt(attrs.version_gap_ms, -MAX_VERSION_GAP_MS, MAX_VERSION_GAP_MS);
+  if (versionGap !== undefined) cleaned.version_gap_ms = versionGap;
   const source = sanitizeClosedEnum(attrs.last_badge_source, ALLOWED_BADGE_SOURCES);
   if (source !== undefined) cleaned.last_badge_source = source;
   const launch = sanitizeClosedEnum(attrs.launch, ALLOWED_LAUNCHES);
   if (launch !== undefined) cleaned.launch = launch;
   if (typeof attrs.sync_ok === "boolean") cleaned.sync_ok = attrs.sync_ok;
+  if (typeof attrs.active_in_snapshot === "boolean") cleaned.active_in_snapshot = attrs.active_in_snapshot;
   return { ...record, attrs: cleaned as LocalEventRecord["attrs"] };
 }
 

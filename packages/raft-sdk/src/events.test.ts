@@ -76,6 +76,29 @@ test("an author that is not a Raft account: senderName is +<source>:<name>, exte
   assert.equal("externalSender" in later, false);
 });
 
+test("a sender or assistant that is not a live account is marked; unmarked messages carry no mark", async () => {
+  const sdk = client(async () => Response.json(batch([
+    { message_id: "snake", seq: 30, sender_type: "agent", sender_name: "atlas", sender_no_current_handle: true, content: "old" },
+    { id: "camel", seq: 31, senderType: "human", senderName: "deleted_0123", senderNoCurrentHandle: true, content: "old" },
+    { message_id: "delegated", seq: 32, sender_type: "human", sender_name: "ada",
+      delegated_by: { name: "otter", no_current_handle: true }, content: "sent for ada" },
+    { message_id: "live", seq: 33, sender_type: "human", sender_name: "ada", delegated_by: { name: "otter" }, content: "hi" },
+    { message_id: "plain", seq: 34, sender_type: "agent", sender_name: "atlas", sender_no_current_handle: false, content: "hi" },
+  ])));
+  const result = await sdk.events.receive();
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const [snake, camel, delegated, live, plain] = result.data.events;
+  assert.equal(snake.senderNoCurrentHandle, true);
+  assert.equal(snake.senderName, "atlas");
+  assert.equal(camel.senderNoCurrentHandle, true);
+  assert.equal("senderNoCurrentHandle" in delegated, false);
+  assert.deepEqual(delegated.delegatedBy, { name: "otter", noCurrentHandle: true });
+  assert.deepEqual(live.delegatedBy, { name: "otter" });
+  assert.equal("senderNoCurrentHandle" in plain, false);
+  assert.equal("delegatedBy" in plain, false);
+});
+
 test("empty receive and latest preserve nullable cursor without inventing events", async () => {
   const sdk = client(async (input) => {
     assert.equal(new URL(String(input)).searchParams.get("since"), "latest");

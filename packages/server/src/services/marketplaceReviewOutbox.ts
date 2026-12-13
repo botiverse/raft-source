@@ -1,15 +1,19 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { and, asc, count, eq, inArray, isNull, min, notInArray, sql } from "drizzle-orm";
 import { clearClockInterval, currentDate, noopTracer, setClockInterval, type Tracer } from "@botiverse/raft-shared";
 import { afterAmbientCommit } from "../db/ambientTransaction";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import { MARKETPLACE_REVIEW_OUTBOX_KINDS, marketplaceReviewOutbox } from "../db/schema";
 import { marketplaceReviewOutboxOldestUndeliveredAgeSeconds, marketplaceReviewOutboxUndeliveredRows } from "../metrics";
+import { emitAgentUpdated } from "../routes/agentUpdatedBroadcast";
 import { emitRemovedAppBots, type AppBotRemovalRuntime } from "../routes/appBotRemovalBroadcast";
 import { recordTraceEvent, withTraceRoot } from "../tracing/semanticTrace";
 import { emitAgentsRemovedFromDirectory } from "./appNotificationDeliveryService";
+import { APP_BOT_IDENTITY_SERVERS_PER_TRANSACTION, changedAppBots, syncAppBotIdentity } from "./appBotIdentitySync";
 import { deliverReleaseNoteDecision } from "./appReleaseNoteReviewNotices";
 import { announcePermissionUpdatesCommitted } from "./listChangedRealtime";
 import { broadcastTasksUpdated } from "./taskMutationBroadcast";
+import { emitAgentsInvalidatedToJointRooms, type AgentJointInvalidation } from "./actorUpdatedBroadcastService";
 
 // What follows a marketplace review decision outside the database
 // (#proj-apps:#50). The decision functions (marketplace_decide_publish_review,
@@ -42,6 +46,18 @@ import { broadcastTasksUpdated } from "./taskMutationBroadcast";
 //                               Activity notice, an agent by an inbox-only one
 //                               (appReleaseNoteReviewNotices.ts); a failing
 //                               notice is retried up to 3 times, then dropped
+//   app_bot_identity_changed    the App's name or client id changed (the
+//                               trigger oauth_clients_app_bot_identity_changed
+//                               queues it for every writer): its bots on every
+//                               Server take the new display name and handle in
+//                               the row's savepoint (appBotIdentitySync.ts),
+//                               then `agent:updated` / `actor:updated` for
+//                               each one that changed, after the commit; at
+//                               most APP_BOT_IDENTITY_SERVERS_PER_TRANSACTION
+//                               Servers per transaction (their handle locks
+//                               are held until it commits): with more left
+//                               the row stays undelivered and the poll drains
+//                               the App again at once, in a new transaction
 //
 // The bot's credentials were already revoked by the decision itself; the
 // signal only closes streams that were open (they re-validate against the
@@ -71,6 +87,8 @@ const DEFAULT_INTERVAL_MS = 5_000;
 /** Apps per poll, oldest first, and rows per App per pass. */
 const DEFAULT_APP_BATCH = 20;
 const DEFAULT_ROW_BATCH = 200;
+/** Transactions one poll gives an App whose row isn't done (APP_BOT_IDENTITY_SERVERS_PER_TRANSACTION Servers each). */
+const MAX_PASSES_PER_APP_PER_POLL = 50;
 
 /** A row as read: `kind` may be one a newer version wrote. */
 export type MarketplaceReviewOutboxRow = Omit<typeof marketplaceReviewOutbox.$inferSelect, "kind"> & { kind: string };
@@ -84,6 +102,10 @@ export type MarketplaceReviewSideEffectSinks = {
   permissionUpdatesChanged(serverId: string): void;
   /** An old home's uninstall released these tasks' claims (its Bot's): `task:updated` to their surfaces. */
   tasksReleased?(taskIds: readonly string[]): Promise<void>;
+  /** An old home's uninstall removed its Bot: `actor:invalidated` to the joint rooms on other servers that saw it. */
+  agentsInvalidated?(invalidations: readonly AgentJointInvalidation[]): void;
+  /** App bots whose display name or handle followed their App: `agent:updated` and `actor:updated`. */
+  agentsUpdated?(bots: ReadonlyArray<{ serverId: string; agentId: string }>): void;
 };
 
 /** The production sinks: the same calls the review routes made after their commit. */
@@ -92,12 +114,19 @@ export function marketplaceReviewSideEffectSinks(runtime: AppBotRemovalRuntime):
     appBotRemoved: (bot) => emitRemovedAppBots(runtime, [bot]),
     permissionUpdatesChanged: (serverId) => announcePermissionUpdatesCommitted([serverId]),
     tasksReleased: (taskIds) => broadcastTasksUpdated(runtime.io, taskIds, "app bot uninstalled"),
+    agentsInvalidated: (invalidations) => emitAgentsInvalidatedToJointRooms(runtime.io, invalidations),
+    agentsUpdated: (bots) => {
+      for (const bot of bots) emitAgentUpdated(runtime.io, bot.serverId, bot.agentId);
+    },
   };
 }
 
 type MarketplaceReviewOutboxKind = (typeof MARKETPLACE_REVIEW_OUTBOX_KINDS)[number];
 
-async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReviewSideEffectSinks, tx: DatabaseTransaction): Promise<void> {
+/** `more`: the row is not done; its writes so far commit, and it goes again in a new transaction. */
+type DeliverOutcome = { more?: true } | void;
+
+async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReviewSideEffectSinks, tx: DatabaseTransaction): Promise<DeliverOutcome> {
   // The drain reads only the kinds this version knows, so the cast holds; the
   // `never` below makes a kind added to MARKETPLACE_REVIEW_OUTBOX_KINDS without
   // a branch here a type error instead of a row that throws on every pass.
@@ -130,7 +159,7 @@ async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReview
     // installed and changes nothing.
     if (!row.installId) throw new Error("MARKETPLACE_REVIEW_OUTBOX_OLD_HOME_WITHOUT_INSTALL");
     const { uninstallOAuthClientInstallAfterHomeMove } = await import("./oauthService");
-    const { releasedTaskIds } = await uninstallOAuthClientInstallAfterHomeMove(tx, {
+    const { releasedTaskIds, jointInvalidations } = await uninstallOAuthClientInstallAfterHomeMove(tx, {
       serverId: row.serverId,
       clientId: row.clientId,
       installId: row.installId,
@@ -140,6 +169,11 @@ async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReview
     const tasksReleased = sinks.tasksReleased;
     if (releasedTaskIds.length > 0 && tasksReleased) {
       afterAmbientCommit(`marketplace-review-outbox:tasks:${row.id}`, () => void tasksReleased(releasedTaskIds));
+    }
+    // Its Bot's joint rooms on other servers (read before it was marked deleted), once the drain commits.
+    const agentsInvalidated = sinks.agentsInvalidated;
+    if (jointInvalidations.length > 0 && agentsInvalidated) {
+      afterAmbientCommit(`marketplace-review-outbox:actors:${row.id}`, () => agentsInvalidated(jointInvalidations));
     }
     return;
   }
@@ -152,11 +186,25 @@ async function deliver(row: MarketplaceReviewOutboxRow, sinks: MarketplaceReview
     await deliverReleaseNoteDecision(row, tx);
     return;
   }
+  if (kind === "app_bot_identity_changed") {
+    // A few Servers per transaction (each one's handle lock is held until the
+    // commit): with more left, the row stays undelivered and the drain runs it
+    // again in a new transaction. Idempotent: a repeat after a crash finds the
+    // Servers already done matching.
+    const result = await syncAppBotIdentity(tx, { clientId: row.clientId, maxServers: APP_BOT_IDENTITY_SERVERS_PER_TRANSACTION });
+    const updated = changedAppBots(result);
+    const agentsUpdated = sinks.agentsUpdated;
+    if (updated.length > 0 && agentsUpdated) {
+      afterAmbientCommit(`marketplace-review-outbox:bot-identity:${row.id}:${row.attempts}:${updated[0]!.agentId}`, () => agentsUpdated(updated));
+    }
+    return result.more ? { more: true } : undefined;
+  }
   const unhandled: never = kind;
   throw new Error(`MARKETPLACE_REVIEW_OUTBOX_UNKNOWN_KIND:${String(unhandled)}`);
 }
 
-export type MarketplaceReviewOutboxAppResult = { clientId: string; delivered: number; failed: number; busy: boolean };
+/** `more` (only when true): a row that isn't done ended the pass; drain the App again now, in a new transaction. */
+export type MarketplaceReviewOutboxAppResult = { clientId: string; delivered: number; failed: number; busy: boolean; more?: true };
 
 /**
  * One App's undelivered rows of the kinds this version knows, oldest first,
@@ -194,11 +242,12 @@ export async function drainMarketplaceReviewOutboxApp(input: {
     let delivered = 0;
     let failed = 0;
     for (const row of rows) {
+      let outcome: DeliverOutcome;
       try {
         // A savepoint: a failed SQL statement in deliver aborts only it, so
         // the transaction can still record the failure below and commit the
         // rows delivered before it.
-        await tx.transaction((savepoint) => deliver(row, sinks, savepoint));
+        outcome = await tx.transaction((savepoint) => deliver(row, sinks, savepoint));
       } catch (error) {
         await tx.update(marketplaceReviewOutbox).set({
           attempts: row.attempts + 1,
@@ -206,6 +255,11 @@ export async function drainMarketplaceReviewOutboxApp(input: {
         }).where(eq(marketplaceReviewOutbox.id, row.id));
         failed += 1;
         break;
+      }
+      if (outcome?.more) {
+        // Not done: what it wrote commits with this pass; it is not an
+        // attempt that failed, and the App's later rows wait behind it.
+        return { clientId, delivered, failed, busy: false, more: true as const };
       }
       await tx.update(marketplaceReviewOutbox).set({
         deliveredAt: currentDate(),
@@ -247,10 +301,17 @@ export async function drainMarketplaceReviewOutbox(input: {
   for (const { clientId } of pending) {
     summary.apps += 1;
     try {
-      const result = await drainMarketplaceReviewOutboxApp({ clientId, sinks: input.sinks, rowBatchSize: input.rowBatchSize });
-      if (result.busy) summary.busy += 1;
+      let result = await drainMarketplaceReviewOutboxApp({ clientId, sinks: input.sinks, rowBatchSize: input.rowBatchSize });
       summary.delivered += result.delivered;
       summary.failed += result.failed;
+      // A row that isn't done (an App bot identity sync with more Servers
+      // left) goes on now, one short transaction at a time, up to a bound per poll.
+      for (let pass = 1; result.more && pass < MAX_PASSES_PER_APP_PER_POLL; pass += 1) {
+        result = await drainMarketplaceReviewOutboxApp({ clientId, sinks: input.sinks, rowBatchSize: input.rowBatchSize });
+        summary.delivered += result.delivered;
+        summary.failed += result.failed;
+      }
+      if (result.busy) summary.busy += 1;
     } catch (error) {
       // This App's pass rolled back (its rows stay undelivered); the others still go.
       summary.failed += 1;
@@ -397,7 +458,9 @@ export function startMarketplaceReviewOutboxWorker(input: {
   let stopped = false;
   let running = false;
   const tracer = input.tracer ?? noopTracer;
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (stopped || running) return;
     running = true;
     try {

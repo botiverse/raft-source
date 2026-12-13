@@ -32,7 +32,7 @@ import { runInOwnerDispatch } from "../services/ownerDispatchContext";
 import { STEP_UP_ACTIONS } from "../services/secondFactor/stepUpGate";
 import { seedBoundGuest } from "../test/guestFixture";
 import { prepareJointHumanMembershipMirror } from "../services/jointHumanMembershipMirror";
-import { PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { forgetSsoRequirementCache } from "../services/sso/ssoEnforcement";
 
 /**
@@ -281,9 +281,7 @@ test("only the person's own full session carries host authority: device session,
   const own = await signInForTest(f.hAdmin.id);
   assert.equal((await patch(own.token, f.b.id, `/api/channels/${f.bCopy}`, { description: "own" })).status, 200);
   // Their personal assistant's key, as them: refused before any handler (not an owner action).
-  await db.insert(featureFlags).values({ key: PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: true })
-    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
-  const assistant = await createAgent(f.b.id, `assistant-${randomUUID().slice(0, 6)}`, { runtime: "external", model: "external", kind: "personal_assistant" });
+  const assistant = await createAgent(f.b.id, `assistant-${randomUUID().slice(0, 6)}`, { runtime: "external", model: "external" });
   await db.update(agents).set({ assistantOwnerUserId: f.hAdmin.id }).where(eq(agents.id, assistant.id));
   const assistantKey = (await mintAgentCredential({ agentId: assistant.id, scopes: ["read", "send"], issuedVia: "human", createdByUserId: f.hAdmin.id, name: "hf" })).apiKey;
   const asAssistant = await patch(assistantKey, f.b.id, `/api/channels/${f.bCopy}`, { description: "assistant" });

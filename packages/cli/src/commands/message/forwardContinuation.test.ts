@@ -289,7 +289,7 @@ test("audience a forwards it once, as today's rerun asks, marked confirmed for t
   const dropped = continuationIdOf(await forward(quiet));
   const none = await cont(quiet, dropped, "b");
   assert.equal(none.exitCode, 0, none.stderr);
-  assert.equal(none.stdout, "Nothing was forwarded.\n");
+  assert.equal(none.stdout, "Not forwarded: nothing was sent.\n");
   assert.equal(quiet.bodies.length, 1, "no second request");
 });
 
@@ -326,7 +326,7 @@ test("unread: the same question and preview as a held send's; a forwards nothing
   const other = fakeServer(1);
   const dropped = continuationIdOf(await forward(other));
   const none = await cont(other, dropped, "a");
-  assert.equal(none.stdout, "Nothing was forwarded.\n");
+  assert.equal(none.stdout, "Not forwarded: nothing was sent.\n");
   assert.equal(other.bodies.length, 1);
 });
 

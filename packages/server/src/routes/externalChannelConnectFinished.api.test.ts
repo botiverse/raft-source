@@ -89,7 +89,7 @@ async function seedInvite(host: Awaited<ReturnType<typeof seedHost>>, channelId:
 }
 
 async function convertToJoint(host: Awaited<ReturnType<typeof seedHost>>, channelId: string) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channelId, createdByUserId: host.owner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
 }
 

@@ -37,6 +37,16 @@
  * for `rp: "legacy"` and prompts again. Never a second prompt on its own; 404
  * `passkey_rp_unavailable` takes the line away. An earlier passkey keeps
  * working as it is: nothing asks to replace it (artin, #proj-mobile:#188).
+ *
+ * Which group comes first (#proj-auth:#2): once a passkey in a group signs
+ * in here (the link, its second line, the autofill, a second step or a
+ * step-up) while the server names groups, this device remembers that group
+ * (passkeyRpGroups.ts; no account). The link and the autofill then ask it
+ * first, and the second line offers the other one: "Use an earlier passkey"
+ * after the current group, "Use a newer passkey" after the legacy one. A 404
+ * for the remembered group (its RP ID gone) forgets it and asks the current
+ * group instead, in the same click. After the link's prompt found nothing,
+ * the notice also points to "Use an earlier passkey" while it shows.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
@@ -51,6 +61,7 @@ import {
   getPasskeyAssertion,
   isPasskeyCancel,
 } from "./webauthn";
+import { forgetPasskeyRpGroup, otherRp, rememberedPasskeyRpGroup, rememberPasskeyRpGroup } from "./passkeyRpGroups";
 import type { PasskeyRpGroup } from "./passkeyRpGroups";
 import type { PasskeyRequestOptionsJSON } from "./webauthn";
 
@@ -64,6 +75,31 @@ async function startPasskeySignIn(rp: PasskeyRpGroup = "current"): Promise<{ opt
     rp === "legacy" ? { rp } : {},
   );
   return { options: data.options, legacyRp: typeof data.rp === "string" };
+}
+
+/** A 404 to a start for one RP group other than `passkeys_unavailable`: that RP ID is gone. */
+function isRpGone(err: unknown): boolean {
+  const failure = getApiErrorResponse(err);
+  // refusal-ok: a 404 to a start for one RP is that RP gone (passkey_rp_unavailable only names it).
+  return failure?.status === 404 && failure.code !== "passkeys_unavailable";
+}
+
+/**
+ * Options for the group this device remembers, else the current one; a
+ * remembered group whose RP ID is gone is forgotten and the current group
+ * asked instead. `rp`: the group the options are for.
+ */
+async function startRememberedPasskeySignIn(): Promise<{ options: PasskeyRequestOptionsJSON; legacyRp: boolean; rp: PasskeyRpGroup }> {
+  const remembered = rememberedPasskeyRpGroup();
+  if (remembered === "legacy") {
+    try {
+      return { ...(await startPasskeySignIn("legacy")), rp: "legacy" };
+    } catch (err) {
+      if (!isRpGone(err)) throw err;
+      forgetPasskeyRpGroup();
+    }
+  }
+  return { ...(await startPasskeySignIn("current")), rp: "current" };
 }
 
 export type PasskeySignInNotice = { intent: "info" | "warning"; message: string };
@@ -80,8 +116,8 @@ export function usePasskeySignIn(enabled: boolean) {
   const [unavailable, setUnavailable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<PasskeySignInNotice | null>(null);
-  // "Use an earlier passkey": after the link's prompt found nothing to pick (see the file comment).
-  const [legacyOffered, setLegacyOffered] = useState(false);
+  // The link's second line, after its prompt found nothing to pick: the other group (see the file comment).
+  const [secondOffered, setSecondOffered] = useState<PasskeyRpGroup | null>(null);
   // Bumped after a failed attempt: the autofill starts again with fresh options.
   const [round, setRound] = useState(0);
   const autofill = useRef<AbortController | null>(null);
@@ -139,16 +175,18 @@ export function usePasskeySignIn(enabled: boolean) {
 
   const runAutofill = useCallback(async (signal: AbortSignal) => {
     if (!(await canAutofillPasskeys()) || signal.aborted) return;
-    let options: PasskeyRequestOptionsJSON;
+    let started: Awaited<ReturnType<typeof startRememberedPasskeySignIn>>;
     try {
-      ({ options } = await startPasskeySignIn());
+      started = await startRememberedPasskeySignIn();
     } catch (err) {
       // Nothing to show for the autofill; without passkeys on the server the link goes too.
       if (getApiErrorResponse(err)?.code === "passkeys_unavailable") setUnavailable(true);
       return;
     }
     if (signal.aborted) return;
-    await finish(options, () => getPasskeyAssertion(options, { conditional: true, signal }), signal);
+    const { options, legacyRp, rp } = started;
+    const signedIn = await finish(options, () => getPasskeyAssertion(options, { conditional: true, signal }), signal);
+    if (signedIn && legacyRp) rememberPasskeyRpGroup(rp);
   }, [finish]);
 
   useEffect(() => {
@@ -162,26 +200,29 @@ export function usePasskeySignIn(enabled: boolean) {
     };
   }, [enabled, round, runAutofill, unavailable]);
 
-  const runLink = useCallback(async (rp: PasskeyRpGroup) => {
+  /** `second`: the group the second line offers; absent for the link itself (the remembered group first). */
+  const runLink = useCallback(async (second?: PasskeyRpGroup) => {
     // One WebAuthn request at a time: the link's prompt replaces the autofill.
     autofill.current?.abort();
     setNotice(null);
     setBusy(true);
-    let started: Awaited<ReturnType<typeof startPasskeySignIn>>;
+    let started: Awaited<ReturnType<typeof startRememberedPasskeySignIn>>;
     try {
-      started = await startPasskeySignIn(rp);
+      started = second ? { ...(await startPasskeySignIn(second)), rp: second } : await startRememberedPasskeySignIn();
     } catch (err) {
       setBusy(false);
       const failure = getApiErrorResponse(err);
       if (failure?.code === "passkeys_unavailable") setUnavailable(true);
       else setNotice({ intent: "warning", message: refusalSentenceOf(err) ?? formatMessage({ id: "pages.login.failed" }) });
-      // The server no longer verifies passkeys under that RP ID. refusal-ok: a 404 to a
-      // start for one RP is that RP gone (passkey_rp_unavailable only names it).
-      if (failure?.status === 404) setLegacyOffered(false);
+      // The server no longer verifies passkeys under that RP ID.
+      if (second && isRpGone(err)) {
+        setSecondOffered(null);
+        if (rememberedPasskeyRpGroup() === second) forgetPasskeyRpGroup();
+      }
       setRound((current) => current + 1);
       return;
     }
-    const { options, legacyRp } = started;
+    const { options, legacyRp, rp } = started;
     let cancelled = false;
     let nothingPicked = false;
     const signedIn = await finish(options, async () => {
@@ -194,31 +235,36 @@ export function usePasskeySignIn(enabled: boolean) {
         throw err;
       }
     });
-    if (rp === "current" && nothingPicked && legacyRp) setLegacyOffered(true);
+    if (signedIn && legacyRp) rememberPasskeyRpGroup(rp);
+    // The link's own prompt found nothing: its second line offers the other group.
+    const offered = !second && nothingPicked && legacyRp ? otherRp(rp) : null;
+    if (offered) setSecondOffered(offered);
     if (cancelled) {
-      setNotice({ intent: "info", message: formatMessage({ id: "auth.passkey.cancelled" }) });
+      // Point to "Use an earlier passkey" while the link's prompt shows it.
+      const id = offered === "legacy" ? "auth.passkey.cancelledTryEarlier" : "auth.passkey.cancelled";
+      setNotice({ intent: "info", message: formatMessage({ id }) });
       setRound((current) => current + 1);
     }
     if (!signedIn) setBusy(false);
   }, [finish, formatMessage]);
 
-  const signInWithLink = useCallback(async (rp: PasskeyRpGroup) => {
+  const signInWithLink = useCallback(async (second?: PasskeyRpGroup) => {
     if (busy || linkPending.current) return;
     linkPending.current = true;
     try {
-      await runLink(rp);
+      await runLink(second);
     } finally {
       linkPending.current = false;
     }
   }, [busy, runLink]);
 
   const handleLinkClick = useCallback(() => {
-    void signInWithLink("current");
+    void signInWithLink();
   }, [signInWithLink]);
 
-  const handleLegacyClick = useCallback(() => {
-    void signInWithLink("legacy");
-  }, [signInWithLink]);
+  const handleSecondClick = useCallback(() => {
+    if (secondOffered) void signInWithLink(secondOffered);
+  }, [secondOffered, signInWithLink]);
 
   return {
     /** Show "Sign In with a Passkey" (design login-passkey-link). */
@@ -226,8 +272,11 @@ export function usePasskeySignIn(enabled: boolean) {
     busy,
     notice,
     signInWithLink: handleLinkClick,
-    /** Show "Use an earlier passkey" under the link (see the file comment). */
-    legacyShown: supported && !unavailable && legacyOffered,
-    signInWithLegacy: handleLegacyClick,
+    /**
+     * The group the line under the link offers, null for no line: "Use an
+     * earlier passkey" (legacy) or "Use a newer passkey" (current); see the file comment.
+     */
+    secondLine: supported && !unavailable ? secondOffered : null,
+    signInWithSecondLine: handleSecondClick,
   };
 }

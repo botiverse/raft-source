@@ -24,6 +24,8 @@ import { noteMessageOpenIntent } from "../../utils/messageNotFoundTrace";
 import { itemKey } from "./inboxRowShared";
 import type { ThreadInboxItem } from "./inboxRowShared";
 import { objectRowSlot } from "./threadsInboxHelpers";
+import { taskObjectRef } from "../../components/task/openTaskObject";
+import { openObject } from "../../workspace/openObject";
 
 type InboxState = ReturnType<typeof useInboxStore.getState>;
 type ThreadState = ReturnType<typeof useThreadStore.getState>;
@@ -42,7 +44,6 @@ export function useThreadsInboxOpen({
   markRead,
   nav,
   openContentSlot,
-  openTaskConversation,
   openThread,
   visibleItems,
 }: {
@@ -52,7 +53,6 @@ export function useThreadsInboxOpen({
   markRead: InboxState["markRead"];
   nav: ReturnType<typeof useAppNavigate>;
   openContentSlot: SearchContentState["open"];
-  openTaskConversation: ThreadState["openTaskConversation"];
   openThread: ThreadState["openThread"];
   visibleItems: InboxItem[];
 }) {
@@ -88,14 +88,14 @@ export function useThreadsInboxOpen({
     // Swapping what is open drops a col-4 thread of the previous conversation.
     useThreadStore.getState().closeThread();
     // The row's conversation is the reader's local one: the task uses it as is.
-    openTaskConversation({
+    openObject(taskObjectRef({
       taskId: item.taskId,
-      parentChannelId: item.parentChannelId,
+      channelId: item.parentChannelId,
       conversationChannelId: item.threadChannelId,
       focusedMessageId: targetMessageId,
-    });
+    }), { from: "list", list: "activity" });
     openContentSlot({ kind: "task", id: item.taskId });
-  }, [openContentSlot, openTaskConversation]);
+  }, [openContentSlot]);
 
   // An object row opens its object in Activity's detail slot, as a
   // conversation row opens its conversation (xxchan, Remy): beside the list
@@ -249,7 +249,7 @@ export function useThreadsInboxOpen({
     if (item.kind === "object") return;
     // A task conversation comes back as the person left it (#628: Apps and
     // back emptied the pane), but only with nothing unread in it: opening its
-    // task reads it (openTaskConversation), with no hold to keep it unread.
+    // task reads it (openTaskConversationSlot), with no hold to keep it unread.
     // One with something new stays closed; it is still the last row opened,
     // so arriving again reopens no older conversation.
     if (item.kind === "thread" && isTaskConversationItem(item)) {

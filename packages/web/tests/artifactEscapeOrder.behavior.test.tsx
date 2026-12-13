@@ -28,7 +28,6 @@ vi.mock("../src/apps/artifacts/ArtifactSurface", async (importOriginal) => ({
 }));
 
 import { ArtifactDetailsTitle } from "../src/apps/artifacts/ArtifactDetailsTitle";
-import ArtifactScopeLabel from "../src/apps/artifacts/ArtifactScopeLabel";
 import { ArtifactCardShell } from "../src/apps/artifacts/ArtifactCardShell";
 import { useArtifactSurfaceKeyDown } from "../src/apps/artifacts/ArtifactSurface";
 import type { DismissBy } from "../src/apps/artifacts/artifactDismissLayer";
@@ -253,29 +252,6 @@ test("3, the focus in the page: its Esc closes who can see it, then the card ope
   assert.equal(shown("artifact-details"), true, "the details stay");
   assert.equal(escapeInPage(), true);
   await waitFor(() => assert.equal(shown("artifact-details"), false));
-});
-
-test("a chat message card's chip (no details around it): its Esc closes who can see it alone; the next is the composer's", async () => {
-  const composerEscapes = vi.fn();
-  render(
-    <TestIntlProvider>
-      <div onKeyDown={(event) => { if (event.key === "Escape") composerEscapes(); }}>
-        <ArtifactScopeLabel home={DM_HOME} onCard />
-        <textarea data-testid="composer" />
-      </div>
-    </TestIntlProvider>,
-  );
-  await hoverWho();
-  const composer = screen.getByTestId("composer");
-  act(() => composer.focus());
-
-  await pressLikeABrowser(composer, "Escape");
-  await waitFor(() => assert.equal(shown("artifact-scope-who"), false, "the popover goes"));
-  assert.equal(composerEscapes.mock.calls.length, 0, "the composer never hears that Esc");
-  assert.ok(document.activeElement === composer, "the focus stays in the composer");
-
-  await pressLikeABrowser(composer, "Escape");
-  assert.equal(composerEscapes.mock.calls.length, 1, "the next Esc is the composer's");
 });
 
 /** The focus goes from Raft's document into the page's frame and this window blurs, as Chrome does on Tab or a press there. */

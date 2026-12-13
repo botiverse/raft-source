@@ -17,9 +17,9 @@ import { useInboxStore } from "../../../store/inboxStore";
 import { useSavedStore } from "../../../store/savedStore";
 import { useAppNavigate } from "../../../hooks/useAppNavigate";
 import type { SidebarCustomSection, SidebarSectionPlacement } from "../../../store/sidebarSections";
-import { SERVER_LABS_UI_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
-import { isSlackBridgeSurfaceEnabled } from "../../../components/settings/slackBridgeVisibility";
-import { RAFTBENCH_OVERVIEW_FLAG_KEY, useServerFeatureFlag } from "../../../store/serverFeatureFlags";
+import { SERVER_LABS_UI_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { useIMBridgesSurfaceGate } from "../../../components/settings/useIMBridgesSurfaceGate";
+import { RAFTBENCH_OVERVIEW_FLAG_KEY, useServerFeatureFlag, VOICE_DICTATION_FEATURE_FLAG_KEY } from "../../../store/serverFeatureFlags";
 import { readSidebarComputerRowCount, readSidebarSectionRowCounts, writeSidebarComputerRowCount } from "../../../components/layout/sidebarSectionRowCounts";
 import { isSidebarOrderLoaded } from "../../../store/events/serverEvents";
 import { accessTokenSubject } from "../../../utils/hostAccessTokenSync";
@@ -31,6 +31,7 @@ import { isSidebarSelecting, SIDEBAR_SELECTION_OFF, sidebarSelectionForServer } 
 import type { SidebarSelectionState } from "../selection/sidebarSelection";
 import { DEFAULT_SECTION_ORDER } from "../sections/sidebarSortSections";
 import { useStagedSidebarRows } from "./useStagedSidebarRows";
+import type { NewChannelSidebarSection } from "../../../components/channel/newChannelSidebarSection";
 
 // Stryker disable all: accessible section labels are asserted by rendered DOM tests; mutating copy inside Sidebar does not exercise a separate domain seam.
 const EMPTY_CUSTOM_SECTIONS: SidebarCustomSection[] = [];
@@ -194,9 +195,11 @@ export function useSidebarData() {
   const handledSidebarFocusLocationKeyRef = useRef<string | null>(null);
   const raftBenchEnabled = useServerFeatureFlag(RAFTBENCH_OVERVIEW_FLAG_KEY).enabled;
   const labsUiEnabled = useServerFeatureFlag(SERVER_LABS_UI_FEATURE_FLAG_KEY).enabled;
-  const slackBridgeGate = useServerFeatureFlag(SLACK_BRIDGE_FEATURE_FLAG_KEYS.master);
-  const slackBridgeEnabled = isSlackBridgeSurfaceEnabled(slackBridgeGate);
-  const [showCreateChannel, setShowCreateChannel] = useState(false);
+  const voiceDictationEnabled = useServerFeatureFlag(VOICE_DICTATION_FEATURE_FLAG_KEY).enabled;
+  // Settings › IM bridges is listed when any IM provider is on for this server.
+  const imBridgesEnabled = useIMBridgesSurfaceGate().enabled;
+  // Open when set: the section "Place in sidebar" opens on (the Channels entries: home; a custom section's: that section).
+  const [showCreateChannel, setShowCreateChannel] = useState<NewChannelSidebarSection | false>(false);
   // Open when set: which of the sidebar's entries opened it (product events: `external_invite_opened.entry`).
   const [showCreateJointChannel, setShowCreateJointChannel] = useState<ExternalInviteEntry | false>(false);
   // Single source of truth: the store owns the cross-server unread summary and
@@ -236,8 +239,8 @@ export function useSidebarData() {
     sidebarOrderLoaded, pinnedHeld, channelSectionsHeld, dmsHeld, rowCountUserId, rememberedRows, rememberedComputerRows,
     customSections, sectionOrder, sectionPlacements, updateSidebarOrder, setSidebarOpen, hasLocalUnread,
     loadInbox, savedTotal, navigate, nav, location, sidebarScrollRef,
-    handledSidebarFocusLocationKeyRef, raftBenchEnabled, labsUiEnabled,
-    slackBridgeEnabled, showCreateChannel, setShowCreateChannel,
+    handledSidebarFocusLocationKeyRef, raftBenchEnabled, labsUiEnabled, voiceDictationEnabled,
+    imBridgesEnabled, showCreateChannel, setShowCreateChannel,
     setShowCreateJointChannel, showCreateJointChannel, serverUnreadCounts, loadServerUnreadSummary,
     setCtxMenu, ctxMenu,
     setSidebarDndProjection, sidebarDndProjectionStore, sidebarDndActiveId, setSidebarDndActiveId,

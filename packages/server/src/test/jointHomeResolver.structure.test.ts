@@ -50,12 +50,10 @@ const RULE_B_ALLOWED: Record<string, string> = {
   // Storage writers: the stored home itself.
   "apps/artifacts/events.ts": "records the home on object events as stored; readers map it (objectActivity)",
   "apps/artifacts/publish.ts": "stores the home a publish resolved (a joint's canonical channel)",
-  "apps/artifacts/publishAs.ts": "the home a person's publish places into, stored as the joint's canonical channel (postableConversation)",
   "apps/artifacts/takedown.ts": "the stored home a name is unique in",
   "platform/visibility.ts": "homeOf: the stored home, which canViewHomes decides by each server's projection",
   // Readers that hand the stored home to a caller who maps it.
   "apps/artifacts/notices.ts": "relatedChannelId is stored; the agent inbox renders it by the agent's projection (agentInboxItems renderRelatedTargets)",
-  "apps/artifacts/readAsUser.ts": "homeAllowed gets the stored home; the caller decides with it (assistantOwnerArtifactAsOwner maps it to the owner's projection; the read path's mapping is #triage:#462)",
 };
 
 function rel(file: string): string {

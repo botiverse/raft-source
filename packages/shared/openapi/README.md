@@ -15,6 +15,17 @@ schemas stay in feature modules. Registered modules:
   together in the read-state transaction from the state it wrote
   (`applyRowUnread` in the server's `readMutationSequencer.ts`). Its consumer assertions are
   `src/readStateApi.consumer.ts`; its test `src/readStateContract.test.ts`.
+- `voiceDictation`: Composer voice dictation permits,
+  `POST /api/voice/dictation/permits`, in `src/voiceDictationContract.ts`
+  (`#raft-feature-flag:#35`). Extensible wire fields (`language`,
+  `streamUrlSource`, `clientPolicy.quotaWarning`) stay format-constrained
+  strings (never closed enums), and all v2 DTOs & error bodies are named
+  standalone component schemas without multi-branch `oneOf`/`anyOf` so both TS
+  (`src/generated/openapi.ts`) and Kotlin (`gen_kotlin_dtos.py`) consume them
+  cleanly. Shared clamping and fallback-switching vectors live in
+  `src/testVectors/voiceDictationClientPolicy.vectors.json`; consumer assertions
+  live in `src/voiceDictationApi.consumer.ts`; its test is
+  `src/voiceDictationContract.test.ts`.
 
 `scripts/generate-openapi.ts` is the only generator entry point. It renders
 both `openapi/openapi.json` and `src/generated/openapi.ts`. Adding another API

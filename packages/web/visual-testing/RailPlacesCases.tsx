@@ -6,7 +6,7 @@ import MainLayout from "../src/components/layout/MainLayout";
 import LocalizedToastProvider from "../src/components/LocalizedToastProvider";
 import { applyRailPlacesResponse, resetRailPlacesForTests, showUnavailableRailApp } from "../src/store/railPlacesStore";
 import { useUIStore } from "../src/store/uiStore";
-import { RAIL_PLACES_FLAG_KEY, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { setServerFeatureFlagForTests, WORKSPACE_TABS_FLAG_KEY } from "../src/store/serverFeatureFlags";
 import fixtureData from "../../visual-testing/shared/fixtureData.json";
 
 // The person's places on the desktop rail (task #415 step 2): the real
@@ -41,6 +41,17 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // `.app.offorigin.long`: an 800px window, an http host too long for the
 // head and an App with a long name: the name shrinks first, the host loses
 // its start (its end stays), Not secure before it.
+// `.monochrome` (light and `.monochrome.dark`, #proj-apps:#152): Apps with a
+// monochrome icon on the web rail: Stamp's and Linear's are drawn in the item's
+// colour, Stamp's corner cut away under the ↗ (its mask intersected with the
+// cut-out's); Notes's monochrome icon fails to load (simulated: an address on
+// another origin, which the fixture host aborts; a CDN that sends no
+// Access-Control-Allow-Origin fails the same preload): its logo instead.
+// `.monochrome.more`: a 500px
+// window with More open: Linear's and Figma's at More's icon size, muted like
+// Raft's own. `.monochrome.edit`: Edit navigation bar, at its rows' icon size.
+// `.app.monochrome` (light and dark): Raft Desktop, Stamp's page in the main
+// area: its monochrome icon on the selected sticker.
 // `.app.opening` (light and `.app.opening.dark`, #proj-workspace:#441): the
 // shell holds Stamp's page hidden until its first document (`opening`): its
 // place says Opening Stamp under the spinner. `.app.offorigin.loading` (light
@@ -51,7 +62,7 @@ const slug = fixtureData.server.slug;
 const SERVER_ID = fixtureData.server.id;
 const CHANNEL_PATH = `/s/${slug}/channel/channel-home`;
 
-const app = (clientId: string, name: string, iconUrl: string | null = null) => ({ clientId, name, iconUrl, homepageUrl: `https://${name.toLowerCase()}.example.com/` });
+const app = (clientId: string, name: string, iconUrl: string | null = null) => ({ clientId, name, iconUrl, monochromeIconUrl: null as string | null, homepageUrl: `https://${name.toLowerCase()}.example.com/` });
 const STAMP = app("a0000000-0000-4000-8000-000000000001", "Stamp");
 const NOTES = app("a0000000-0000-4000-8000-000000000002", "Notes");
 const LINEAR = app("a0000000-0000-4000-8000-000000000003", "Linear");
@@ -59,6 +70,21 @@ const FIGMA = app("a0000000-0000-4000-8000-000000000004", "Figma");
 
 // A round logo on a transparent square: its corners show whatever is behind the icon.
 const ROUND_ICON = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40"><circle cx="20" cy="20" r="19" fill="#e5484d"/><path d="M12 21l6 6 11-13" stroke="#fff" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>')}`;
+
+/**
+ * Monochrome icons as the server stores them (#proj-apps:#152): white with the shape's alpha, the shape inside the
+ * centred 5/6 of the square (2 of 24 units clear a side), drawn with 2-unit strokes like Raft's own icons.
+ */
+const monochromeIcon = (shape: string) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`)}`;
+const STAMP_MONOCHROME = monochromeIcon('<rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 12.5l2.5 2.5 5.5-6"/>');
+const LINEAR_MONOCHROME = monochromeIcon('<path d="M4 20L20 4"/><path d="M4 13l7 7"/><path d="M11 4l9 9"/>');
+const FIGMA_MONOCHROME = monochromeIcon('<circle cx="12" cy="12" r="8"/><path d="M12 4v16M4 12h16"/>');
+/**
+ * Notes's monochrome icon fails to load: an address on another origin, which the fixture host aborts. It stands for a
+ * CDN that sends no Access-Control-Allow-Origin (cdn.raft.build before raft-cdn-worker#17), whose CORS preload fails
+ * the same way.
+ */
+const NOTES_MONOCHROME_UNREADABLE = "https://cdn.example.test/integration-logos/a0000000-0000-4000-8000-000000000002/0123456789abcdef0123456789abcdef.webp";
 
 export const RAIL_PLACES_CASE_IDS = [
   "screens.rail.places.rail",
@@ -83,6 +109,12 @@ export const RAIL_PLACES_CASE_IDS = [
   "screens.rail.places.app.prompt",
   "screens.rail.places.icons",
   "screens.rail.places.icons.dark",
+  "screens.rail.places.monochrome",
+  "screens.rail.places.monochrome.dark",
+  "screens.rail.places.monochrome.more",
+  "screens.rail.places.monochrome.edit",
+  "screens.rail.places.app.monochrome",
+  "screens.rail.places.app.monochrome.dark",
 ] as const;
 
 type RailPlacesCaseId = (typeof RAIL_PLACES_CASE_IDS)[number];
@@ -94,6 +126,7 @@ export function isRailPlacesCase(caseId: string): caseId is RailPlacesCaseId {
 const APP_PATH = `/s/${slug}/app/${STAMP.clientId}`;
 const isAppCase = (caseId: RailPlacesCaseId) => caseId.startsWith("screens.rail.places.app");
 const isIconsCase = (caseId: RailPlacesCaseId) => caseId.startsWith("screens.rail.places.icons");
+const isMonochromeCase = (caseId: RailPlacesCaseId) => caseId.startsWith("screens.rail.places.monochrome") || caseId.startsWith("screens.rail.places.app.monochrome");
 
 export function railPlacesCaseRoute(caseId: string): { path: string } {
   return { path: isRailPlacesCase(caseId) && isAppCase(caseId) ? APP_PATH : CHANNEL_PATH };
@@ -222,8 +255,8 @@ function StandInAppPage({ offOrigin }: { offOrigin: boolean }) {
 function prime(caseId: RailPlacesCaseId, primeShell: () => void) {
   primeShell();
   resetRailPlacesForTests();
-  // The person's places are behind rail_places_v0 (on in staging): these cases draw them on.
-  setServerFeatureFlagForTests(SERVER_ID, RAIL_PLACES_FLAG_KEY, true);
+  // The person's places are behind workspace_tabs_v0: these cases draw them on.
+  setServerFeatureFlagForTests(SERVER_ID, WORKSPACE_TABS_FLAG_KEY, true);
   if (isAppCase(caseId)) {
     const offOrigin = caseId === "screens.rail.places.app.offorigin.long" ? LONG_OFF_ORIGIN_URL : isOffOriginCase(caseId) ? OFF_ORIGIN_URL : null;
     installRailShell({ offOrigin, prompt: caseId === "screens.rail.places.app.prompt", opening: isOpeningCase(caseId), loading: caseId.startsWith("screens.rail.places.app.offorigin.loading") });
@@ -231,11 +264,17 @@ function prime(caseId: RailPlacesCaseId, primeShell: () => void) {
     useUIStore.getState().setSidebarHidden(false);
   }
   const icons = isIconsCase(caseId);
-  const stamp = icons ? { ...STAMP, iconUrl: ROUND_ICON } : caseId === "screens.rail.places.app.offorigin.long" ? { ...STAMP, name: "Stamp Quarterly Review Board" } : STAMP;
-  const notes = icons ? { ...NOTES, iconUrl: "https://notes.example.com/missing-icon.png" } : NOTES;
+  const monochrome = isMonochromeCase(caseId);
+  const stamp = icons ? { ...STAMP, iconUrl: ROUND_ICON }
+    : monochrome ? { ...STAMP, iconUrl: ROUND_ICON, monochromeIconUrl: STAMP_MONOCHROME }
+    : caseId === "screens.rail.places.app.offorigin.long" ? { ...STAMP, name: "Stamp Quarterly Review Board" } : STAMP;
+  const notes = icons ? { ...NOTES, iconUrl: "https://notes.example.com/missing-icon.png" }
+    : monochrome ? { ...NOTES, iconUrl: ROUND_ICON, monochromeIconUrl: NOTES_MONOCHROME_UNREADABLE } : NOTES;
+  const linear = monochrome ? { ...LINEAR, monochromeIconUrl: LINEAR_MONOCHROME } : LINEAR;
+  const figma = monochrome ? { ...FIGMA, monochromeIconUrl: FIGMA_MONOCHROME } : FIGMA;
   // `.unavailable`: the read that found Notes unusable has taken it off the list.
   const unavailable = caseId === "screens.rail.places.unavailable";
-  const apps = unavailable ? [stamp, LINEAR] : [stamp, notes, LINEAR];
+  const apps = unavailable ? [stamp, linear] : [stamp, notes, linear];
   applyRailPlacesResponse(SERVER_ID, {
     places: [
       { kind: "built_in", key: "tasks" },
@@ -245,7 +284,7 @@ function prime(caseId: RailPlacesCaseId, primeShell: () => void) {
       ...apps.map((entry) => ({ kind: "app", key: `app:${entry.clientId}`, app: entry })),
     ],
     placesVersion: 4,
-    placeableApps: unavailable ? [FIGMA, LINEAR, stamp] : [FIGMA, LINEAR, notes, stamp],
+    placeableApps: unavailable ? [figma, linear, stamp] : [figma, linear, notes, stamp],
   });
   if (unavailable) {
     showUnavailableRailApp({ serverId: SERVER_ID, clientId: NOTES.clientId, name: NOTES.name });

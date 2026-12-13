@@ -1,9 +1,8 @@
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { test } from "vitest";
 import { getDb } from "../db/index";
@@ -125,7 +124,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       const setupPool = createJointRealPgPool({ connectionString: testUrl, max: 2 }, "joint-guest-archive-setup");
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       installQueryPauseHook();
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });

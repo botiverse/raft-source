@@ -1,0 +1,36 @@
+{
+  "formatVersion": 1,
+  "id": "done_request_channel_storage_frontier",
+  "rule": "done_request",
+  "title": "A channel row with a storage frontier: Done sends it as throughActivitySeq in the storage space",
+  "why": "Done covers exactly what the row showed, in the storage seq space, never the display pair (#29 units mismatch).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxStore.ts (markDone)",
+      "packages/web/src/store/inboxActivityWrites.ts (markDoneOnServer)"
+    ],
+    "app": [
+      "botiverse/mobile#3247 (Done request with the storage frontier)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "id": "channel-1",
+      "doneFrontierSeq": "120"
+    }
+  },
+  "steps": [],
+  "expect": {
+    "request": {
+      "method": "POST",
+      "path": "/api/channels/inbox/done",
+      "body": {
+        "channelId": "channel-1",
+        "throughActivitySeq": "120",
+        "frontierSpace": "storage"
+      }
+    }
+  }
+}

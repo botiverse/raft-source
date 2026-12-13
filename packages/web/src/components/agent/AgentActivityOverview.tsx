@@ -46,6 +46,9 @@ import { useOpenMessage } from "../../hooks/useOpenMessage";
 import { registerActivityTrajectoryLiveReload, registerActivityTrajectoryReconnectReload } from "../../utils/activityTrajectoryRecovery";
 import EmptyState from "../ui/EmptyState";
 import { RefText } from "./RefText";
+import { storelessChannelNamer, useChannelDisplayName } from "./channelDisplayName";
+import type { ChannelNamer } from "./channelDisplayName";
+import { formatTriggerDisplay } from "./turnTriggerDisplay";
 import { AgentNowCard } from "./AgentNowCard";
 import { TurnsWithQuietFailureRuns } from "./ActivityQuietFailureRuns";
 import { OperatorEventLines } from "./ActivityOperatorEvents";
@@ -170,14 +173,14 @@ export function formatTurnDuration(formatMessage: IntlShape["formatMessage"], ms
  * channel, a DM from someone, or only the kind of place when the viewer
  * cannot see it.
  */
-export function formatTurnTrigger(formatMessage: IntlShape["formatMessage"], trigger: TurnSummaryView["trigger"]): ReactNode | null {
+export function formatTurnTrigger(formatMessage: IntlShape["formatMessage"], trigger: TurnSummaryView["trigger"], nameChannel: ChannelNamer = storelessChannelNamer(formatMessage)): ReactNode | null {
   if (!trigger) return null;
   if (trigger.hidden !== undefined) {
     return formatMessage({ id: trigger.hidden === "dm" ? "activity.overview.trigger.dm" : "activity.overview.trigger.privateChannel" });
   }
   // The server could not match the trigger to its channel and message: none of the producer's text.
   if (trigger.unresolved) return formatMessage({ id: "activity.overview.trigger.unresolved" });
-  if (trigger.display) return formatTriggerDisplay(formatMessage, trigger.display);
+  if (trigger.display) return formatTriggerDisplay(formatMessage, trigger.display, (name) => nameChannel({ id: trigger.channelId, name }).label);
   const target = trigger.target;
   if (!target) return null;
   if (target.startsWith("agent-event:")) {
@@ -204,22 +207,6 @@ export function formatTurnTrigger(formatMessage: IntlShape["formatMessage"], tri
   const channel = <RefText key="channel" text={channelName ?? target} />;
   if (!sender) return formatMessage({ id: "activity.overview.trigger.target" }, { channel });
   return formatMessage({ id: threadShortId ? "activity.overview.trigger.thread" : "activity.overview.trigger.message" }, { sender, channel });
-}
-
-/** The trigger sentence from the server's names (`trigger.display`). */
-function formatTriggerDisplay(formatMessage: IntlShape["formatMessage"], display: ActivityTurnTriggerDisplay): ReactNode {
-  if (display.kind === "dm") {
-    const peer = display.senderName ?? display.peerName;
-    return peer
-      ? formatMessage({ id: "activity.overview.trigger.dmFrom" }, { peer: `@${peer}` })
-      : formatMessage({ id: "activity.overview.trigger.dm" });
-  }
-  const channel = <RefText key="channel" text={`#${display.channelName}`} />;
-  if (!display.senderName) return formatMessage({ id: "activity.overview.trigger.target" }, { channel });
-  return formatMessage(
-    { id: display.kind === "thread" ? "activity.overview.trigger.thread" : "activity.overview.trigger.message" },
-    { sender: `@${display.senderName}`, channel },
-  );
 }
 
 /**
@@ -570,7 +557,8 @@ function TurnSection({ turn, turnKey }: { turn: TurnSummaryView | RunningTurnVie
   const intl = useIntl();
   const { formatClock } = useTimeFormatter();
   const running = "running" in turn;
-  const trigger = formatTurnTrigger(intl.formatMessage, turn.trigger);
+  const nameChannel = useChannelDisplayName();
+  const trigger = formatTurnTrigger(intl.formatMessage, turn.trigger, nameChannel);
   // A running turn has no end yet: its start time only.
   const range: { start: string; end?: string } = running ? { start: formatClock(turn.startedAt) } : formatClockRange(formatClock(turn.startedAt), formatClock(turn.endedAt));
   const duration = formatTurnDuration(intl.formatMessage, turn.endedAt - turn.startedAt);

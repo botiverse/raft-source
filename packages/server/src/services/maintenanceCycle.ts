@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import type { Tracer } from "@botiverse/raft-shared";
 import { getRedis, isRedisAvailable } from "../redis";
 import { REPLICA_ID } from "../replicaRouter";
@@ -96,7 +97,7 @@ export interface MaintenanceCycleOptions {
 
 export interface MaintenanceCycleHandle {
   /** One check now (claim, then run if won). Exposed for tests. */
-  check(): Promise<"ran" | "claimed_elsewhere" | "claim_failed">;
+  check(): Promise<"ran" | "claimed_elsewhere" | "claim_failed" | "primary_unavailable" | "stopped">;
   stop(): void;
 }
 
@@ -125,7 +126,10 @@ export function startMaintenanceCycle(opts: MaintenanceCycleOptions): Maintenanc
   let stopped = false;
   let handle: unknown = null;
 
+  const ready = primaryJobReady();
   const check: MaintenanceCycleHandle["check"] = async () => {
+    if (stopped) return "stopped";
+    if (!ready()) return "primary_unavailable";
     let won: boolean;
     try {
       won = await (opts.claim ?? defaultClaim()).claim();
@@ -143,6 +147,8 @@ export function startMaintenanceCycle(opts: MaintenanceCycleOptions): Maintenanc
   const schedule = (delayMs: number) => {
     if (stopped) return;
     handle = timers.setTimeout(() => {
+      handle = null;
+      if (stopped) return;
       void check().finally(() => schedule(maintenanceCycleNextDelayMs(random(), intervalMs)));
     }, delayMs);
   };
@@ -152,7 +158,10 @@ export function startMaintenanceCycle(opts: MaintenanceCycleOptions): Maintenanc
     check,
     stop() {
       stopped = true;
-      if (handle !== null) timers.clearTimeout(handle);
+      if (handle !== null) {
+        timers.clearTimeout(handle);
+        handle = null;
+      }
     },
   };
 }

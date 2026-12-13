@@ -17,6 +17,7 @@ import {
 import { prefetchServerFeatureFlags } from "../store/serverFeatureFlags";
 import { RUNTIME_SOCKET_ORIGIN } from "../runtimeEndpoints";
 import { isElectronDesktopShell } from "../utils/desktopShell";
+import { noteSocketConnected, noteSocketNotConnected } from "./socketDowntime";
 
 let socket: Socket | null = null;
 let listenersAttached = false;
@@ -38,6 +39,7 @@ function authServerId(auth: Socket["auth"]): string | null {
 /** `s.connect()` with its auth as it is now, noting the server it names. */
 function connectWithAuth(s: Socket): void {
   connectServerId = authServerId(s.auth);
+  if (!s.connected) noteSocketNotConnected();
   s.connect();
 }
 
@@ -151,11 +153,13 @@ export function connectSocket() {
       // socket.io's own reconnects don't go through connectWithAuth: their
       // handshake carried the auth as it was then, so note it again here.
       connectServerId = authServerId(s.auth);
+      noteSocketConnected();
       // Stryker disable next-line all: lifecycle wiring is pinned by a source contract; batching behavior is covered in serverFeatureFlags.test.ts.
       void prefetchServerFeatureFlags(useServerStore.getState().current?.id);
     });
     s.on("disconnect", (reason) => {
       console.log("[Socket.io] Disconnected:", reason);
+      noteSocketNotConnected();
       // socket.io-client never reconnects on its own after the server closed
       // the socket ("io server disconnect"), and a draining server task does
       // exactly that to every connection (server.ts drain going-away). Without

@@ -39,7 +39,7 @@ export function pendingMentionTargetLabel(action: PendingMentionAction, displayN
 }
 
 // A finished step reads as a neutral status chip: sunken fill, no edge, hint ink.
-const PENDING_MENTION_DONE_CHIP_CLASS = "inline-flex h-[22px] cursor-default items-center gap-1 rounded-chip md:pointer-fine:h-5 md:pointer-fine:rounded-sticker bg-fill-muted px-2 text-caption font-semibold text-foreground-muted";
+const PENDING_MENTION_DONE_CHIP_CLASS = "inline-flex h-control-compact cursor-default items-center gap-1 rounded-(--control-radius-compact) bg-fill-muted px-2 text-caption font-semibold text-foreground-muted";
 
 interface PendingMentionActionStripRowProps {
   action: PendingMentionAction;

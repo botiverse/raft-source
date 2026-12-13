@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { eq, sql } from "drizzle-orm";
 import pg from "pg";
 import { closeDatabase, getDb, getRootDb, initDatabase } from "../db/index";
@@ -17,8 +17,8 @@ import { SLACK_BOT_WAKE_INDEX } from "./slackBotWakeIndexContract";
 import { evaluatePostMigrationIndexes, POST_MIGRATION_INDEXES, readObservedIndexes } from "../db/postMigrationIndexes";
 import { parseSlackIngressReleaseRecord, SlackIngressRolloutUnavailable } from "./slackVerifiedIngressRolloutContracts";
 import { applySlackVerifiedIngressDeployment } from "./slackVerifiedIngressDeployment";
-import { readSlackIngressRollout, setSlackIngressConsumption, withSlackIngressAdmissionFence,
-  withSlackIngressProtocol } from "./slackVerifiedIngressRollout";
+import { __resetSlackIngressVerifiedProofsForTests, readSlackIngressRollout, SLACK_INGRESS_VERIFIED_TTL_MS,
+  setSlackIngressConsumption, withSlackIngressAdmissionFence, withSlackIngressProtocol } from "./slackVerifiedIngressRollout";
 
 const PG_URL = process.env.SLACK_VERIFIED_INGRESS_REAL_PG_URL;
 const REQUIRED = process.env.SLACK_VERIFIED_INGRESS_REAL_PG_REQUIRED === "1";
@@ -62,6 +62,7 @@ function sqlState(error: unknown): string | undefined {
 
 async function usingDatabase(run: (input: { url: string; client: pg.Client }) => Promise<void>) {
   assert.ok(PG_URL, "SLACK_VERIFIED_INGRESS_REAL_PG_URL is required");
+  __resetSlackIngressVerifiedProofsForTests(); // each test gets a fresh database; proofs never cross it
   const name = `slack_rollout_${process.pid}_${randomBytes(4).toString("hex")}`;
   const admin = new pg.Client({ connectionString: PG_URL });
   let client: pg.Client | undefined;
@@ -69,7 +70,7 @@ async function usingDatabase(run: (input: { url: string; client: pg.Client }) =>
     await admin.connect(); await admin.query(`CREATE DATABASE "${name}"`);
     const target = new globalThis.URL(PG_URL); target.pathname = `/${name}`;
     const pool = new pg.Pool({ connectionString: target.toString() });
-    try { await migrate(drizzle(pool, { schema }), { migrationsFolder: MIGRATIONS }); }
+    try { await migrateRealPgTestDatabase(pool, MIGRATIONS); }
     finally { await pool.end(); }
     await initDatabase(target.toString());
     const seed = createSeed(getDb());
@@ -147,10 +148,29 @@ test("durable activation requires the real index and rejects actual legacy write
   assert.equal(kept.status, "queued"); assert.equal(kept.encryptedPayload, "normalized-ciphertext");
   const other = normalized("other-provider");
   await enqueueExternalInboundEvent({ ...other, authority: { ...other.authority, provider: "other" } });
+  // A proven fence is reused for the same generation for at most the TTL; a failed proof is never kept.
+  const fenceMissing = (error: unknown) => error instanceof SlackIngressRolloutUnavailable && error.reason === "fence_missing";
+  let clock = 0;
+  __resetSlackIngressVerifiedProofsForTests(() => clock);
+  const proven = await readSlackIngressRollout(getDb());
+  assert.equal(proven.mode, "verified_active");
   await client.query("ALTER TABLE slack_verified_ingress_events DISABLE TRIGGER slack_ingress_raw_writer_fence");
-  await assert.rejects(readSlackIngressRollout(getDb()), error => error instanceof SlackIngressRolloutUnavailable && error.reason === "fence_missing");
+  assert.equal((await readSlackIngressRollout(getDb())).mode, "verified_active", "inside the TTL the kept proof stands");
+  clock = SLACK_INGRESS_VERIFIED_TTL_MS;
+  await assert.rejects(readSlackIngressRollout(getDb()), fenceMissing);
+  await assert.rejects(readSlackIngressRollout(getDb()), fenceMissing, "the failure is not kept as a proof");
+  await assert.rejects(withSlackIngressProtocol({ db: getDb(), purpose: "claim", run: async () => undefined }), fenceMissing);
   await client.query("ALTER TABLE slack_verified_ingress_events ENABLE TRIGGER slack_ingress_raw_writer_fence");
   assert.equal((await readSlackIngressRollout(getDb())).mode, "verified_active");
+  // A new generation proves again at once, inside the TTL.
+  clock = 0;
+  __resetSlackIngressVerifiedProofsForTests(() => clock);
+  assert.equal((await readSlackIngressRollout(getDb())).generation, proven.generation);
+  const paused = await setSlackIngressConsumption({ db: getDb(), enabled: false, expectedGeneration: proven.generation, now: NOW });
+  await client.query("ALTER TABLE slack_verified_ingress_events DISABLE TRIGGER slack_ingress_raw_writer_fence");
+  await assert.rejects(readSlackIngressRollout(getDb()), fenceMissing, `generation ${paused.generation} is not covered by the proof of ${proven.generation}`);
+  await client.query("ALTER TABLE slack_verified_ingress_events ENABLE TRIGGER slack_ingress_raw_writer_fence");
+  assert.equal((await readSlackIngressRollout(getDb())).mode, "verified_paused");
 }));
 
 test("protocol 2 is an explicit irreversible floor and fences protocol 1 writers (real PG)", OPTIONS, async () => usingDatabase(async ({ client }) => {
@@ -179,23 +199,34 @@ test("protocol 2 is an explicit irreversible floor and fences protocol 1 writers
   assert.equal((await client.query("SELECT minimum_writer_protocol FROM slack_verified_ingress_rollout")).rows[0].minimum_writer_protocol, 2);
 }));
 
-test("protocol 3 requires active protocol 2 and a distinct release, then fences protocol 2 (real PG)", OPTIONS, async () => usingDatabase(async ({ client }) => {
+test("an active protocol-1 deployment can enable protocol 3 in one rollout (real PG)", OPTIONS, async () => usingDatabase(async ({ client }) => {
+  await activate(client);
+  await client.query(SLACK_BOT_WAKE_INDEX.createSql);
+  const config = { enabled: true, generation: 3, minimumWriterProtocol: 3 as const,
+    releaseRecord: parseSlackIngressReleaseRecord("00000000-0000-4000-8000-000000000025") };
+  assert.equal(await applySlackVerifiedIngressDeployment({ db: getDb(), config, now: NOW }), "applied");
+  assert.equal(await applySlackVerifiedIngressDeployment({ db: getDb(), config, now: NOW }), "unchanged");
+  const { rows } = await client.query("SELECT minimum_writer_protocol, config_generation FROM slack_verified_ingress_rollout");
+  assert.deepEqual(rows, [{ minimum_writer_protocol: 3, config_generation: 3 }]);
+}));
+
+test("protocol 3 accepts active protocol 2 and a distinct release, then fences protocol 2 (real PG)", OPTIONS, async () => usingDatabase(async ({ client }) => {
   const two = parseSlackIngressReleaseRecord("00000000-0000-4000-8000-000000000024");
   const three = parseSlackIngressReleaseRecord("00000000-0000-4000-8000-000000000025");
   const elevate = (generation: number, releaseRecord: typeof RELEASE) => applySlackVerifiedIngressDeployment({
     db: getDb(), now: NOW, config: { enabled: true, generation, releaseRecord, minimumWriterProtocol: 3 },
   });
-  await assert.rejects(elevate(1, three), /requires active protocol-2 ingress/);
+  await assert.rejects(elevate(1, three), /requires active protocol-1 ingress/);
   await activate(client);
   await client.query(SLACK_BOT_WAKE_INDEX.createSql);
-  await assert.rejects(elevate(1, three), /requires active protocol-2 ingress/);
+  await assert.rejects(elevate(1, RELEASE), /new verified release record/);
   assert.equal(await applySlackVerifiedIngressDeployment({ db: getDb(), now: NOW,
     config: { enabled: true, generation: 1, releaseRecord: two, minimumWriterProtocol: 2 } }), "applied");
   const before = await raw("protocol-two-before-three");
   await assert.rejects(elevate(2, two), /new verified release record/);
   assert.equal(await applySlackVerifiedIngressDeployment({ db: getDb(), now: NOW,
     config: { enabled: false, generation: 2 } }), "applied");
-  await assert.rejects(elevate(3, three), /requires active protocol-2 ingress/);
+  await assert.rejects(elevate(3, three), /requires active protocol-1 ingress/);
   assert.equal(await applySlackVerifiedIngressDeployment({ db: getDb(), now: NOW,
     config: { enabled: true, generation: 3, releaseRecord: two, minimumWriterProtocol: 2 } }), "applied");
   assert.equal(await elevate(4, three), "applied");

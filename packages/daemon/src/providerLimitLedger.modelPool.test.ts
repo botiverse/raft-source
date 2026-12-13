@@ -8,9 +8,13 @@ import {
   isAccountUsageQuotaLookupEligible,
   isKimiManagedQuotaPool,
   providerLimitAppliesToPool,
+  providerLimitCredentialKey,
+  providerLimitModelOutputReleasesRecord,
   providerLimitPoolForConfig,
   providerLimitPoolForModel,
+  providerLimitRecordPool,
   resolveKimiModelProviderFromToml,
+  workerProviderLimitCredentialKey,
   type ProviderLimitBackoffRecord,
   type ProviderLimitChange,
 } from "./providerLimitLedger";
@@ -228,4 +232,88 @@ provider = "provider-b"
   assert.equal(isAccountUsageQuotaLookupEligible("kimi", { runtime: "kimi-sdk", model: "kimi-code-ccs-928addb1" }, "provider:kimi-code-ccs-928addb1"), false);
   assert.equal(isAccountUsageQuotaLookupEligible("grok", { runtime: "grok", model: "default", envVars: { XAI_API_KEY: "xai-1" } }, undefined), false);
   assert.equal(isAccountUsageQuotaLookupEligible("grok", { runtime: "grok", model: "default", envVars: { GROK_HOME: "/srv/grok" } }, undefined), true);
+  assert.equal(isAccountUsageQuotaLookupEligible("antigravity", { runtime: "antigravity", model: "default" }, undefined), true);
+
+  // #proj-runtime:#146: CLAUDE_CODE_OAUTH_TOKEN (and its FD form) bypasses on-disk OAuth and shared:claude.
+  const claudeCfg = (envVars: Record<string, string> | null = null) => ({
+    name: "a",
+    displayName: "a",
+    description: null,
+    runtime: "claude",
+    model: "sonnet",
+    reasoningEffort: null,
+    envVars,
+    sessionId: null,
+    serverUrl: "https://raft.example.test",
+    authToken: "tok",
+  });
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet" }, undefined), true);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CONFIG_DIR: "/srv/claude" } }, undefined), true);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CODE_OAUTH_TOKEN: "   " } }, undefined), true);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" } }, undefined), false);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CONFIG_DIR: "/srv/claude", CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" } }, undefined), false);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort01-test" } }, undefined), false);
+  assert.equal(isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet", envVars: { CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" } }, undefined), false);
+  assert.equal(providerLimitCredentialKey("agent-default", claudeCfg()), "shared:claude");
+  assert.equal(providerLimitCredentialKey("agent-whitespace", claudeCfg({ CLAUDE_CODE_OAUTH_TOKEN: "   " })), "shared:claude");
+  assert.equal(
+    providerLimitCredentialKey("agent-oauth-token", claudeCfg({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" })),
+    "agent:agent-oauth-token",
+  );
+  assert.equal(
+    providerLimitCredentialKey("agent-oauth-refresh", claudeCfg({ CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "sk-ant-ort01-test" })),
+    "agent:agent-oauth-refresh",
+  );
+  assert.equal(
+    providerLimitCredentialKey("agent-oauth-fd", claudeCfg({ CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR: "3" })),
+    "agent:agent-oauth-fd",
+  );
+  assert.equal(
+    workerProviderLimitCredentialKey("parent-agent", claudeCfg({ CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-test" }), true),
+    "agent:parent-agent:worker:claude",
+  );
+});
+
+test("#proj-runtime:#152: Claude slash-prefixed gateway models use their own provider pool, skip OAuth usage lookup, and peer model_output never releases transient_rate_limit", () => {
+  assert.equal(providerLimitPoolForModel("claude", "zcode/GLM-5.4", "b8e6644b"), "provider:zcode");
+  assert.equal(providerLimitPoolForModel("claude", "claude-sonnet-4-6", "a1"), "model:sonnet");
+  assert.equal(
+    providerLimitRecordPool("b8e6644b", { runtime: "claude", model: "zcode/GLM-5.4" }, undefined),
+    "provider:zcode",
+  );
+  assert.equal(
+    isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "zcode/GLM-5.4" }, "provider:zcode"),
+    false,
+  );
+  assert.equal(
+    isAccountUsageQuotaLookupEligible("claude", { runtime: "claude", model: "sonnet" }, "model:sonnet"),
+    true,
+  );
+
+  // Shared ledger: peer model_output releases quota_exhausted, never another agent's transient_rate_limit.
+  const ledger = new ProviderLimitLedger({ now: () => 1_000 });
+  const stored = ledger.record(
+    "shared:claude",
+    limit({ providerLimitKind: "transient_rate_limit", recordedAtMs: 1_000, untilMs: 60_000 }),
+    { host: "legacy", agentId: "agent-a" },
+  );
+  assert.equal(stored.sourceAgentId, "agent-a");
+  assert.equal(
+    providerLimitModelOutputReleasesRecord(stored, { agentId: "agent-b", pool: "model:sonnet", turnStartedAtMs: 2_000, keyKind: "shared" }),
+    false,
+    "peer model_output must not reset another agent's transient_rate_limit",
+  );
+  assert.equal(
+    providerLimitModelOutputReleasesRecord(stored, { agentId: "agent-a", pool: "model:sonnet", turnStartedAtMs: 2_000, keyKind: "shared" }),
+    true,
+    "the throttled agent's own model_output clears its transient_rate_limit",
+  );
+  assert.equal(
+    providerLimitModelOutputReleasesRecord(
+      { ...stored, providerLimitKind: "quota_exhausted" },
+      { agentId: "agent-b", pool: "model:sonnet", turnStartedAtMs: 2_000, keyKind: "shared" },
+    ),
+    true,
+    "peer model_output still releases a shared quota_exhausted window",
+  );
 });

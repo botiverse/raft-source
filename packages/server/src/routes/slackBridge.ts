@@ -45,6 +45,7 @@ import {
 } from "../services/slackProviderAdapter";
 import { slackBridgeIngressObservationsTotal } from "../metrics";
 import type { SlackVerifiedIngressPayloadCrypto } from "../services/slackVerifiedIngressContracts";
+import type { PreparedBindingWrite } from "../services/externalBridgeChannelExclusivity";
 import { SLACK_BRIDGE_REQUIRED_BOT_SCOPES } from "../services/slackBridgeProductionAppContract";
 
 export { SLACK_BRIDGE_REQUIRED_BOT_SCOPES } from "../services/slackBridgeProductionAppContract";
@@ -149,6 +150,16 @@ export interface SlackBridgeProvisioningRequestAuthority {
  * derive every returned stage and health field from current persisted/runtime
  * authority; request bodies never mint grants, epochs, preflight, or health.
  */
+/** A pair removal, optionally naming the binding id it must still be (a channel's own link). */
+export type SlackBridgeChannelPairRemovalById = SlackBridgeChannelPairRemoval & { expectedBindingId?: string };
+
+/** One binding a preflight or enable is limited to (a channel's own link). */
+export interface SlackBridgeBindingScope {
+  bindingId: string;
+  /** The epoch the request names: checked on every read and under the enable transaction's lock. */
+  expectedBindingEpoch: number;
+}
+
 export interface SlackBridgeProvisioningControlPlane {
   load(input: SlackBridgeProvisioningRequestAuthority): Promise<SlackBridgeProvisioningResponse>;
   connect(input: SlackBridgeProvisioningRequestAuthority): Promise<SlackBridgeProvisioningResponse>;
@@ -158,11 +169,37 @@ export interface SlackBridgeProvisioningControlPlane {
   removeChannelPairs(input: SlackBridgeProvisioningRequestAuthority & {
     pairs: readonly SlackBridgeChannelPairRemoval[];
   }): Promise<SlackBridgeProvisioningResponse>;
+  /**
+   * One channel's own link (#87): removes that very binding (id and epoch matched under its lock), answering it as
+   * the write left it. Optional, as addChannelPair.
+   */
+  removeChannelPair?(input: SlackBridgeProvisioningRequestAuthority & {
+    pair: SlackBridgeChannelPairRemovalById & { expectedBindingId: string };
+  }): Promise<{ response: SlackBridgeProvisioningResponse; binding: { id: string; bindingEpoch: number } }>;
   disconnect(input: SlackBridgeProvisioningRequestAuthority & {
     expectedConnectionEpoch: number;
   }): Promise<SlackBridgeProvisioningResponse>;
-  runPreflight(input: SlackBridgeProvisioningRequestAuthority): Promise<SlackBridgeProvisioningResponse>;
-  enable(input: SlackBridgeProvisioningRequestAuthority): Promise<SlackBridgeProvisioningResponse>;
+  /**
+   * One channel's link (#87): saves only this pair and leaves every other pair as it is (no revoke of omitted
+   * pairs), answering the binding as committed. Optional: a deployment without it has no channel-level Slack link.
+   */
+  addChannelPair?(input: SlackBridgeProvisioningRequestAuthority & {
+    pair: SlackBridgeChannelPair;
+  }): Promise<{ response: SlackBridgeProvisioningResponse; binding: { id: string; bindingEpoch: number } }>;
+  /**
+   * `addChannelPair` and `removeChannelPair` as one write each, their reads (Slack's included) done, for a
+   * transaction the caller opens: a channel's link replaced in one transaction (#87 option A;
+   * externalBridgeChannelExclusivity.ts). Their checks are those two's own, inside that transaction.
+   */
+  prepareAddChannelPair?(input: SlackBridgeProvisioningRequestAuthority & {
+    pair: SlackBridgeChannelPair;
+  }): Promise<PreparedBindingWrite<{ id: string; bindingEpoch: number }>>;
+  prepareRemoveChannelPair?(input: SlackBridgeProvisioningRequestAuthority & {
+    pair: SlackBridgeChannelPairRemovalById & { expectedBindingId: string };
+  }): Promise<PreparedBindingWrite<{ id: string; bindingEpoch: number }>>;
+  /** `binding`: only that pair (a channel's own link); absent: every pair that waits (the settings page). */
+  runPreflight(input: SlackBridgeProvisioningRequestAuthority & { binding?: SlackBridgeBindingScope }): Promise<SlackBridgeProvisioningResponse>;
+  enable(input: SlackBridgeProvisioningRequestAuthority & { binding?: SlackBridgeBindingScope }): Promise<SlackBridgeProvisioningResponse>;
   retryDelivery?(input: SlackBridgeProvisioningRequestAuthority & {
     bindingId: string;
     bindingEpoch: number;
@@ -232,7 +269,8 @@ export interface SlackBridgeRouteHandlers {
   receiveEvents: RequestHandler;
 }
 
-function provisioningReady(
+/** The provisioning control plane and its runtime are configured (also read by the IM bridge registry's Slack adapter). */
+export function slackBridgeProvisioningReady(
   dependencies: SlackBridgeRouteDependencies | undefined,
 ): dependencies is SlackBridgeRouteDependencies & { provisioning: SlackBridgeProvisioningControlPlane } {
   return Boolean(
@@ -407,7 +445,8 @@ const PAIRING_REASON_SENTENCES: Record<NonNullable<ExternalAppControlPlaneError[
   provider_unavailable: "Slack's channel list couldn't be loaded. Refresh again in a moment.",
 };
 
-function controlPlaneError(error: ExternalAppControlPlaneError, res: Response): void {
+/** A Slack provisioning refusal as the Slack settings routes write it (also the channel-level IM bridge routes'). */
+export function sendSlackBridgeControlPlaneRefusal(error: ExternalAppControlPlaneError, res: Response): void {
   const status = error.code === "external_app_not_authorized"
     ? 403
     : error.code === "external_app_install_conflict"
@@ -440,7 +479,7 @@ async function handleProvisioningOperation(
   ) => Promise<SlackBridgeProvisioningResponse>,
   options: { requiresLaunch?: boolean } = {},
 ): Promise<void> {
-  if (!provisioningReady(dependencies)) {
+  if (!slackBridgeProvisioningReady(dependencies)) {
     unavailable(res);
     return;
   }
@@ -474,7 +513,7 @@ async function handleProvisioningOperation(
     sendProvisioningResponse(result, res);
   } catch (error) {
     if (error instanceof ExternalAppControlPlaneError) {
-      controlPlaneError(error, res);
+      sendSlackBridgeControlPlaneRefusal(error, res);
       return;
     }
     unavailable(res);
@@ -794,7 +833,7 @@ export function createSlackBridgeRouteHandlers(
       });
     } catch (error) {
       if (error instanceof ExternalAppControlPlaneError) {
-        controlPlaneError(error, res);
+        sendSlackBridgeControlPlaneRefusal(error, res);
         return;
       }
       unavailable(res);
@@ -828,7 +867,7 @@ export function createSlackBridgeRouteHandlers(
       });
     } catch (error) {
       if (error instanceof ExternalAppControlPlaneError) {
-        controlPlaneError(error, res);
+        sendSlackBridgeControlPlaneRefusal(error, res);
         return;
       }
       unavailable(res);
@@ -989,7 +1028,7 @@ export function createSlackBridgeRouteHandlers(
     } catch (error) {
       await fenceUnknown(claimed.attemptId);
       if (error instanceof ExternalAppControlPlaneError) {
-        controlPlaneError(error, res);
+        sendSlackBridgeControlPlaneRefusal(error, res);
         return;
       }
       unavailable(res);

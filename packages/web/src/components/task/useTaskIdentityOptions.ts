@@ -1,7 +1,6 @@
 import { useMemo } from "react";
 
 import { useAgentStore } from "../../store/agentStore";
-import { useAuthStore } from "../../store/authStore";
 import { isSearchableAgent } from "../../store/searchableAgent";
 import { useServerStore } from "../../store/serverStore";
 
@@ -36,7 +35,6 @@ export interface IdentityOption {
 export function useTaskIdentityOptions(): IdentityOption[] {
   const members = useServerStore((s) => s.members);
   const agents = useAgentStore((s) => s.agents);
-  const currentUserId = useAuthStore((s) => s.user?.id);
   return useMemo<IdentityOption[]>(() => {
     const humans = members.map<IdentityOption>((m) => ({
       key: `user:${m.userId}`,
@@ -46,7 +44,7 @@ export function useTaskIdentityOptions(): IdentityOption[] {
       handle: m.name,
       avatarUrl: m.avatarUrl,
     }));
-    const agentOpts = agents.filter((a) => isSearchableAgent(a, currentUserId)).map<IdentityOption>((a) => ({
+    const agentOpts = agents.filter((a) => isSearchableAgent(a)).map<IdentityOption>((a) => ({
       key: `agent:${a.id}`,
       type: "agent",
       id: a.id,
@@ -57,5 +55,5 @@ export function useTaskIdentityOptions(): IdentityOption[] {
     return [...humans, ...agentOpts].sort((a, b) =>
       a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
     );
-  }, [members, agents, currentUserId]);
+  }, [members, agents]);
 }

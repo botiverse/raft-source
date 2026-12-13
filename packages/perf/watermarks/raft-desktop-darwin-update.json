@@ -1,0 +1,25 @@
+{
+  "runner": "macOS Apple Silicon self-swap update relaunch (calibrated on KopiC Canary 1050->1052 5v5: self-swap click->window p50 3112 ms, click->relaunch p50 2722 ms vs ShipIt 5690 ms)",
+  "page": {
+    "project": "raft-desktop",
+    "platform": "darwin"
+  },
+  "marks": {
+    "update_relaunch_swap.click_to_window_p50_ms": {
+      "max": 4200,
+      "note": "Self-swap click 'Restart to update' -> new window-visible median (KopiC 1050->1052 baseline 3112 ms; catches ~5690 ms ShipIt fallback)"
+    },
+    "update_relaunch_swap.click_to_ready_p50_ms": {
+      "max": 4600,
+      "note": "Self-swap click 'Restart to update' -> new version content/window ready median"
+    },
+    "update_relaunch_swap.click_to_relaunch_p50_ms": {
+      "max": 3600,
+      "note": "Self-swap click 'Restart to update' -> new version app.ready median (KopiC baseline 2722 ms)"
+    },
+    "update_relaunch_swap.swap_p50_ms": {
+      "max": 800,
+      "note": "Atomic folder swap duration median (catches ~2400 ms ShipIt install regression)"
+    }
+  }
+}

@@ -85,6 +85,13 @@ export function mapClientToMarketplaceApp(
     bot: client.bot,
     // An older server sends none: today's behaviour, every agent.
     agentAccessDefault: client.agentAccessDefault === "selected" ? "selected" : "all",
+    // As the installed entry maps them (IntegrationsSection), through the inert renderer as its other text.
+    whenToUse: client.whenToUse ? renderMarketplaceText("when_to_use", client.whenToUse) : null,
+    dataAccessSummary: client.dataAccessSummary ? renderMarketplaceText("data_access", client.dataAccessSummary) : null,
+    privacyPolicyUrl: client.privacyPolicyUrl ?? null,
+    supportUrl: client.supportUrl ?? null,
+    examples: client.examples?.map((example) => renderMarketplaceText("example", example)),
+    updatedAt: client.updatedAt,
   };
 }
 

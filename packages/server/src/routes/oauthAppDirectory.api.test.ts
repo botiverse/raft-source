@@ -50,22 +50,29 @@ async function seedUser(label: string) {
   return user!;
 }
 
-/** A third-party App published from `publisher` and installed on `installOn`. */
+/**
+ * A third-party App published from `publisher` and installed on `installOn`. Its Log in with Raft returns to
+ * `https://<client id>.example.test` (unless `returnUrl` says otherwise), which proves that origin, so its default
+ * homepage there is its web entry (serverAppOrigins).
+ */
 async function publishedApp(input: {
   publisher: Server;
   ownerId: string;
   name: string;
   installOn: Server[];
   homepageUrl?: string | null;
+  returnUrl?: string;
   allowedScopes?: string[];
 }) {
+  const clientKey = `dir-${randomUUID().slice(0, 12)}`;
+  const returnUrl = input.returnUrl ?? `https://${clientKey}.example.test/callback`;
   const { client, clientSecret } = await createOAuthClient({
     serverId: input.publisher.id,
     createdByUserId: input.ownerId,
     appType: "third_party_global",
-    clientId: `dir-${randomUUID().slice(0, 12)}`,
+    clientId: clientKey,
     name: input.name,
-    returnUrl: RETURN_URL,
+    returnUrl,
     allowedScopes: input.allowedScopes ?? ["openid", "profile"],
   });
   await getDb().update(oauthClients).set({
@@ -82,7 +89,7 @@ async function publishedApp(input: {
       expected: await currentAppPermissions(client.id),
     }));
   }
-  return { client, clientSecret };
+  return { client, clientSecret, returnUrl };
 }
 
 async function seed() {
@@ -105,7 +112,7 @@ async function humanToken(app: Base, f: Seeded, input: { userId?: string; scopes
     clientKey: f.client.clientId,
     userId,
     serverId: f.server.id,
-    returnUrl: RETURN_URL,
+    returnUrl: f.returnUrl,
     scopes: input.scopes ?? SCOPES,
     approverSessionFamilyId: (await signInForTest(userId)).familyId,
   });
@@ -212,6 +219,22 @@ test("an App without an https home page is not listed, and a picture must be htt
   } finally {
     vi.unstubAllEnvs();
   }
+});
+
+test("a homepage is listed only as the App's web entry: not on a host it never proved, nor on one another App here proved too", async ({ app }) => {
+  const f = await seed();
+  const suffix = randomUUID().slice(0, 8);
+  // Proves its own sign-in origin, but its homepage is a doc page on a shared host (#proj-workspace:#455).
+  await publishedApp({ publisher: f.publisher, ownerId: f.owner.id, name: "Docs on GitHub", installOn: [f.server], homepageUrl: "https://github.com/org/app" });
+  // Two Apps whose sign-in returns to the same origin, each with its homepage there: neither has it.
+  for (const name of ["Twin A", "Twin B"]) {
+    await publishedApp({
+      publisher: f.publisher, ownerId: f.owner.id, name, installOn: [f.server],
+      homepageUrl: `https://twins-${suffix}.example.test/${name.at(-1)}`, returnUrl: `https://twins-${suffix}.example.test/callback`,
+    });
+  }
+
+  assert.deepEqual(await listedNames(app, await humanToken(app, f)), ["Caller"]);
 });
 
 test("refuses a token without the scope, another Server, a guest and an Agent", async ({ app }) => {

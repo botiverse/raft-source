@@ -1,3 +1,4 @@
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
 // A thread reply's inline preview (latestReplies[].preview) is a one-row
 // glimpse under its parent message. By default it carries the reply's full
 // content, which made up most of a thread-heavy channel page. A client that
@@ -37,7 +38,7 @@ let segmenter: Intl.Segmenter | null = null;
 
 /** `content` cut to at most `maxChars` characters, "…" included; unchanged when it fits. */
 export function truncateThreadReplyPreview(content: string, maxChars: number): string {
-  const source = extractQuoteReplyPreviewText(content);
+  const source = extractQuoteReplyPreviewText(projectInlineQuoteContent(content));
   // Fast path: this many code units can never exceed the grapheme limit.
   if (source.length <= maxChars) return source;
   segmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });

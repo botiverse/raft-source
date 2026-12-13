@@ -1,8 +1,10 @@
 import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { attachPoolClientErrorHandler } from "./pgPoolErrorHandler";
 import { performance } from "node:perf_hooks";
 import { recordExternalSinkInsideTransaction } from "./ambientTransaction";
 import { isPoolAcquireTimeoutError, observeStatement, recordStatementError, statementKindFromText } from "./statementMetrics";
+import { closeRisingWaveShadowPool, maybeScheduleRisingWaveShadowRead } from "./risingwaveShadow";
 
 export { isPoolAcquireTimeoutError };
 
@@ -369,7 +371,44 @@ export function getRisingWaveConnectionTimeoutMillis(env: NodeJS.ProcessEnv = pr
   );
 }
 
+function isEndpointRefusal(error: unknown): boolean {
+  for (let current = error, depth = 0; current && depth < 5; depth += 1) {
+    if ((current as { code?: unknown }).code === "ECONNREFUSED") return true;
+    if (current instanceof Error && /\bE_UPSTREAM_UNREACHABLE\b/.test(current.message)) return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+const staleReadContext = new AsyncLocalStorage<boolean>();
+const unreachablePools = new WeakMap<pg.Pool, { error: RisingWaveOverloadedError; retryAt: number; probing: boolean }>();
+
+export function withUnreachableProbe<T>(load: () => Promise<T>): Promise<T> {
+  return staleReadContext.run(true, load);
+}
+
 export async function queryRisingWave<T extends pg.QueryResultRow = any>(
+  pool: pg.Pool,
+  queryText: string,
+  values?: unknown[],
+): Promise<RisingWaveQueryRead<T>> {
+  if (!staleReadContext.getStore()) return executeRisingWaveQuery<T>(pool, queryText, values);
+  // Keep the circuit at the RW call so authorization, scope resolution and PG-only
+  // reads still execute normally. Concurrent queries never share rows across keys.
+  const outage = unreachablePools.get(pool);
+  if (outage) {
+    if (outage.probing || Date.now() < outage.retryAt) throw outage.error;
+    outage.probing = true;
+  }
+  try {
+    return await executeRisingWaveQuery<T>(pool, queryText, values);
+  } finally {
+    // A failed connect installs a new outage. Any other probe outcome clears the old one.
+    if (outage && unreachablePools.get(pool) === outage) unreachablePools.delete(pool);
+  }
+}
+
+async function executeRisingWaveQuery<T extends pg.QueryResultRow>(
   pool: pg.Pool,
   queryText: string,
   values?: unknown[],
@@ -385,14 +424,25 @@ export async function queryRisingWave<T extends pg.QueryResultRow = any>(
     client = await pool.connect();
   } catch (error) {
     recordStatementError("risingwave", error);
-    throw asRisingWaveOverload(error);
+    const classified = asRisingWaveOverload(error);
+    if (staleReadContext.getStore() && classified instanceof RisingWaveOverloadedError
+      && classified.reason === "rw_unreachable" && isEndpointRefusal(error)) {
+      unreachablePools.set(pool, { error: classified, retryAt: Date.now() + 2000, probing: false });
+    }
+    throw classified;
   }
   const acquireWaitMs = performance.now() - acquireStartedAt;
   const poolState = getRisingWavePoolState(pool);
   const statementStartMs = Date.now();
   try {
     const result = await client.query<T>(queryText, values);
+    const primaryDurationMs = Math.max(0, Date.now() - statementStartMs);
     observeStatement("risingwave", statementKindFromText(queryText), statementStartMs);
+    try {
+      maybeScheduleRisingWaveShadowRead(pool, queryText, values, result.rows, primaryDurationMs);
+    } catch {
+      // Shadow read scheduling must never turn a successful primary read into an error.
+    }
     return { result, acquireWaitMs, poolState };
   } catch (error) {
     observeStatement("risingwave", statementKindFromText(queryText), statementStartMs, error);
@@ -450,4 +500,5 @@ export async function closeRisingWavePool() {
   }
   _risingWavePool = null;
   _risingWaveUrl = null;
+  await closeRisingWaveShadowPool();
 }

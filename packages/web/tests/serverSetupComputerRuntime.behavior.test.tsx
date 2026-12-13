@@ -337,7 +337,7 @@ test("the runtime list marks Claude Code and Codex Recommended, and says under t
   assert.ok(screen.queryByTestId("onboarding-runtime-hint-codex") === null);
   assert.equal(
     screen.getByTestId("onboarding-runtime-hint-cursor").textContent,
-    "May be harder to correct in Raft: it can't take new instructions mid-task or split work into parallel tasks.",
+    "Can't be redirected mid-task, and slower on complex tasks.",
   );
   assert.ok(screen.getByTestId("onboarding-runtime-row-cursor").contains(screen.getByTestId("onboarding-runtime-hint-cursor")));
   // Kimi Code lacks nothing: no hint.
@@ -451,7 +451,7 @@ test("a computer that is merely offline gets the START command, not install+setu
   assert.ok(screen.getByTestId("onboarding-offline-recovery"));
   // Same words Machine Detail uses — one product, one voice.
   assert.ok(screen.getByText(/Bring Wenyi's MacBook Pro back online/i));
-  assert.ok(screen.getByText(/set up on \/launch but isn't connected right now/i));
+  assert.ok(screen.getByText(/Run this on that machine:/i));
   assert.equal(screen.getByTestId("onboarding-recovery-start-command").textContent, "raft-computer start");
 
   // And NOT the thing that would change nothing.
@@ -508,7 +508,7 @@ test("a machine connected with the retired daemon gets Computer install + setup,
 
   assert.ok(screen.getByTestId("onboarding-recovery-legacy-daemon"));
   assert.ok(screen.queryByTestId("onboarding-recovery-start-command") === null, "no raft-computer start on a machine that never had the binary");
-  assert.ok(screen.getByText(/retired standalone daemon/i));
+  assert.ok(screen.getByText(/Install Raft Computer on this machine to bring it back/i));
   assert.ok(screen.getByText("curl -fsSL https://cdn.raft.build/computer/install.sh | sh"));
   assert.ok(screen.getByText("raft-computer setup /launch"));
   assert.equal(document.body.innerHTML.includes("raft-daemon"), false);
@@ -548,7 +548,7 @@ test("several offline computers: list them all by name, one command, no chooser"
 
   // ONE command, not a per-machine selector.
   assert.equal(screen.getByTestId("onboarding-recovery-start-command").textContent, "raft-computer start");
-  assert.ok(screen.getByText(/Any one of these will do/i));
+  assert.ok(screen.getByText(/Run this on whichever you can reach:/i));
 
   // Still no install command: they have all three already.
   assert.ok(screen.queryByText(/curl install/) === null);

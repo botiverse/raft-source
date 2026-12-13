@@ -226,11 +226,11 @@ export function ArtifactReviewBar({ kind, hidden = false }: { kind: string; hidd
   useShortcut("undo-draft", (event) => {
     if (!canUndo || !notInField(event)) return false;
     void undo?.();
-  }, { enabled: keys, ambient: true });
+  }, { enabled: keys, ambient: true, phase: "bubble" });
   useShortcut("redo-draft", (event) => {
     if (!canRedo || !notInField(event)) return false;
     void redo?.();
-  }, { enabled: keys, ambient: true });
+  }, { enabled: keys, ambient: true, phase: "bubble" });
   if (!review || !shown) return null;
   const { submitting } = review;
   // One pink button at a time: a box being written in has the pink Send.

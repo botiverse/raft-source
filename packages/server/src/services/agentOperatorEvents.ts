@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, inArray, isNotNull, lte, ne } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, lte, ne, sql } from "drizzle-orm";
 import {
   AGENT_OPERATOR_EVENTS_PAGE_LIMIT,
   type AgentOperatorEventDetails,
@@ -30,15 +30,22 @@ export type AgentOperatorEventDetailsInput = {
   toMachineId?: string | null;
   /**
    * migration_started (#proj-raft-computer:#135): the move it started, the
-   * target preflight's answer collapsed (`usable`, `unverified`, or
+   * target preflight's answer collapsed (`usable`, `unverified`, `no_sign_in`, or
    * `not_ready` for any refusing one: the agent's creator reads these events,
    * and why is the target's account state, runtime-auth.md §3), and whether a
    * person moved past it ("Move anyway"); the event's actor and time are who
    * did and when. The answer itself goes to the trace only.
    */
   migrationRef?: string | null;
-  preflight?: "usable" | "unverified" | "not_ready" | null;
+  preflight?: "usable" | "unverified" | "no_sign_in" | "not_ready" | null;
   preflightOverride?: boolean;
+  /**
+   * migration_started of a batch item (#wg-agent-migration:#31 contract §7):
+   * the batch (agent_migration_batches) and the agent that prepared it; the
+   * event's actor is the person who confirmed it. Ids only, never shown.
+   */
+  batchId?: string | null;
+  preparedByAgentId?: string | null;
   /**
    * restart / reset_session / reset_full by a person (#wg-rbac:#79): the
    * database's `now()` read before the reset, as text to the microsecond
@@ -80,6 +87,8 @@ function storedDetails(details: AgentOperatorEventDetailsInput | undefined): Rec
   if (details.migrationRef) stored.migrationRef = details.migrationRef;
   if (details.preflight) stored.preflight = details.preflight;
   if (details.preflightOverride) stored.preflightOverride = "true";
+  if (details.batchId) stored.batchId = details.batchId;
+  if (details.preparedByAgentId) stored.preparedByAgentId = details.preparedByAgentId;
   if (details.resetStartedAt) stored.resetStartedAt = details.resetStartedAt;
   if (details.releasedDeliveryHold) stored.releasedDeliveryHold = details.releasedDeliveryHold;
   if (details.runtime) stored.runtime = details.runtime;
@@ -92,31 +101,22 @@ function storedDetails(details: AgentOperatorEventDetailsInput | undefined): Rec
  * agent's factual `runtime` / `model` at reset to the human `restart` audit
  * row (`agent_operator_events.id = resetId`) once the stop reaches the online
  * Computer. The authoritative daemon ledger pool is recorded on the daemon
- * trace (`daemon.agent.runtime_error_delivery_backoff.reset`). Never throws.
+ * trace (`daemon.agent.runtime_error_delivery_backoff.reset`). Once per
+ * record: a record already stamped stays as it is (false). Never throws.
  */
 export async function recordAgentResetReleasedDeliveryHold(
   resetId: string,
   details: { releasedDeliveryHold: string; runtime?: string | null; model?: string | null },
 ): Promise<boolean> {
   try {
-    const db = getDb();
-    const [existing] = await db
-      .select({ details: agentOperatorEvents.details })
-      .from(agentOperatorEvents)
-      .where(eq(agentOperatorEvents.id, resetId))
-      .limit(1);
-    if (!existing) return false;
-    const merged: Record<string, string> = {
-      ...((existing.details ?? {}) as Record<string, string>),
-      releasedDeliveryHold: details.releasedDeliveryHold,
-      ...(details.runtime ? { runtime: details.runtime } : {}),
-      ...(details.model ? { model: details.model } : {}),
-    };
-    await db
-      .update(agentOperatorEvents)
-      .set({ details: merged })
-      .where(eq(agentOperatorEvents.id, resetId));
-    return true;
+    // Operator events are insert-only for the runtime role: the owner function
+    // (migration audit_tables_insert_only) adds only these three keys, once,
+    // to a person's `restart` record of the last day; false for any other row.
+    const result = await getDb().execute(sql`
+      SELECT public.record_agent_operator_released_delivery_hold(
+        ${resetId}::uuid, ${details.releasedDeliveryHold}::text,
+        ${details.runtime || null}::text, ${details.model || null}::text) AS recorded`);
+    return (result.rows[0] as { recorded?: unknown } | undefined)?.recorded === true;
   } catch (error) {
     recordTraceEvent("server.agent.operator_event.write_failed", {
       kind: "restart",

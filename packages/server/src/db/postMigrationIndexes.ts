@@ -2,6 +2,7 @@ import { SLACK_INBOUND_HEAD_INDEX } from "../services/slackVerifiedIngressIndexC
 import { SLACK_BOT_WAKE_INDEX } from "../services/slackBotWakeIndexContract";
 import { NOTIFICATION_OUTBOX_EVENT_KEY_INDEX, NOTIFICATION_OUTBOX_FK_INDEXES } from "./notificationOutboxIndexContract";
 import { ATTESTED_SEND_EVENTS_MESSAGE_INDEX } from "./attestedSendEventsIndexContract";
+import { MENTION_DELIVERY_AGENT_INDEX } from "./mentionDeliveryAgentIndexContract";
 
 // Indexes built outside the migrations: a migration that is `SELECT 1` (or a
 // no-op `IF NOT EXISTS`) plus a `db:create-*` script that each environment
@@ -202,6 +203,24 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     columns: ["issued_by_machine_id"],
     unique: false,
     predicate: "((revoked_at IS NULL) AND (issued_via = 'computer'::text) AND (issued_by_machine_id IS NOT NULL))",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // The idle reset revoke sweep's per-agent lookup (migration agent_credentials_live_computer_by_agent_index).
+    name: "idx_agent_credentials_live_computer_by_agent",
+    table: "agent_credentials",
+    columns: ["agent_id"],
+    unique: false,
+    predicate: "((revoked_at IS NULL) AND (issued_via = 'computer'::text))",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // Phase 2b quarantine GC sibling lookup by thumbnail_key (migration attachment_objects_thumbnail_key_index).
+    name: "idx_attachment_objects_thumbnail_key",
+    table: "attachment_objects",
+    columns: ["thumbnail_key"],
+    unique: false,
+    predicate: "(thumbnail_key IS NOT NULL)",
     createScript: "db:create-device-session-key-indexes",
   },
   {
@@ -409,6 +428,40 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     createScript: "db:create-daemons-fk-indexes",
   },
   {
+    // Foreign keys a Feishu member's delete checks in the closed-server purge
+    // (migration feishu_member_purge_indexes).
+    name: "idx_external_mention_fact_projection",
+    table: "external_mention_facts",
+    columns: ["projection_id"],
+    unique: false,
+    predicate: null,
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    name: "idx_external_reaction_state_projection",
+    table: "external_reaction_states",
+    columns: ["projection_id"],
+    unique: false,
+    predicate: null,
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    name: "idx_external_reaction_fact_projection",
+    table: "external_reaction_facts",
+    columns: ["projection_id"],
+    unique: false,
+    predicate: "(projection_id IS NOT NULL)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    name: "idx_external_attachment_source_actor",
+    table: "external_attachment_message_facts",
+    columns: ["source_actor_projection_id"],
+    unique: false,
+    predicate: "(source_actor_projection_id IS NOT NULL)",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
     // A person's conversations marked unread (migration read_cursor_marked_unread_index).
     name: "idx_user_channel_read_cursors_marked_unread",
     table: "user_channel_read_cursors",
@@ -442,6 +495,15 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     unique: ATTESTED_SEND_EVENTS_MESSAGE_INDEX.unique,
     predicate: ATTESTED_SEND_EVENTS_MESSAGE_INDEX.predicate,
     createScript: "db:create-attested-send-events-message-index",
+  },
+  {
+    // The closed-server purge's row scope by agent (closedServerPurgeRowScope).
+    name: MENTION_DELIVERY_AGENT_INDEX.name,
+    table: MENTION_DELIVERY_AGENT_INDEX.table,
+    columns: MENTION_DELIVERY_AGENT_INDEX.columns,
+    unique: MENTION_DELIVERY_AGENT_INDEX.unique,
+    predicate: MENTION_DELIVERY_AGENT_INDEX.predicate,
+    createScript: "db:create-mention-delivery-agent-index",
   },
   // The channels / users delete cascades' indexes (migration notification_outbox_fk_indexes): built in the migration only on a small outbox.
   ...NOTIFICATION_OUTBOX_FK_INDEXES.map(({ name, table, columns, unique, predicate }) => ({
@@ -772,6 +834,16 @@ export const POST_MIGRATION_INDEXES: readonly PostMigrationIndexSpec[] = [
     columns: ["id"],
     unique: false,
     predicate: "((state = 'prepared'::text) AND (root_channel_id IS NULL))",
+    createScript: "db:create-device-session-key-indexes",
+  },
+  {
+    // The open-card hint's probe: open question cards not hinted yet, by the person asked and the asking agent (migration open_card_hint).
+    name: "idx_action_cards_open_question_unhinted",
+    table: "action_cards",
+    columns: ["requester_agent_id"],
+    unique: false,
+    predicate: "((state = 'prepared'::text) AND (action_type = 'question:ask'::text) AND (open_card_hint_at IS NULL))",
+    keys: "(((payload -> 'addressee'::text) ->> 'userId'::text)), requester_agent_id",
     createScript: "db:create-device-session-key-indexes",
   },
   {

@@ -1,0 +1,1 @@
+export const MESSAGE_MUTATION_WINDOW_MS = 120_000;

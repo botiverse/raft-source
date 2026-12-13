@@ -31,8 +31,10 @@ import { MarketplaceServerRow } from "./MarketplaceServerRow";
 import { AccountLoginPanel } from "../features/login-with-raft/AccountLoginPanel";
 import { EmbeddedLoginSetup } from "../features/login-with-raft/EmbeddedLoginSetup";
 import { LoginMarketplaceCommitBody } from "../features/login-with-raft/LoginMarketplaceCommitBody";
-import { LoginAppDetailsCard } from "../features/login-with-raft/LoginAppDetailsCard";
+import { LoginAppHead } from "../features/login-with-raft/LoginAppHead";
+import { LoginConsentFacts } from "../features/login-with-raft/LoginConsentFacts";
 import { LoginFaqCard } from "../features/login-with-raft/LoginFaqCard";
+import { isRegisteredReturnAddress } from "../features/login-with-raft/registeredReturnAddress";
 import { LoginLookupLoadingCard } from "../features/login-with-raft/LoginLookupLoadingCard";
 import { LoginScopeConfigurationAlert } from "../features/login-with-raft/LoginScopeConfigurationAlert";
 import {
@@ -47,10 +49,13 @@ import type { AvailableServerClient, LoginClientSummary } from "../features/logi
 import { authorizationErrorRedirectUrl, isAppNotAvailableError, isLoginModeChangedError } from "../features/login-with-raft/loginErrors";
 import { lookUpClientOnServers } from "../features/login-with-raft/clientLookups";
 import { AccountLoginRefusalBanner } from "../features/login-with-raft/AccountLoginRefusalBanner";
-import { APP_DETAILS_CARD_CLASS, FIELD_HELP_CLASS, FIELD_LABEL_CLASS, LOGIN_STATUS_CLASS, TITLE_CLASS } from "../features/login-with-raft/loginSetupClassNames";
+import { APP_DETAILS_CARD_CLASS, LOGIN_STATUS_CLASS, TITLE_CLASS } from "../features/login-with-raft/loginSetupClassNames";
 import { useAccountAuthorization } from "../features/login-with-raft/useAccountAuthorization";
 import { useLoginSetupHost } from "../features/login-with-raft/loginSetupHost";
 import { renderSelectItems } from "../features/login-with-raft/loginServerSelectItems";
+import { LoginServerAvatar } from "../features/login-with-raft/LoginServerAvatar";
+import type { LoginServerOption } from "../features/login-with-raft/loginServerSelectItems";
+import { returnOriginLabel } from "../features/login-with-raft/returnOrigin";
 import { useApproveLock } from "../features/login-with-raft/useApproveLock";
 import { useLoginInstallBotOffer } from "../features/login-with-raft/useLoginInstallBotOffer";
 import { useTitleFocusRequest } from "../features/login-with-raft/useTitleFocusRequest";
@@ -72,9 +77,15 @@ export default function HumanLoginSetupPage() {
   const servers = useServerStore((s) => s.servers);
   const serversLoading = useServerStore((s) => s.loading);
   // The address bar on the page; the shell's request in Raft Desktop's sheet (loginSetupHost.ts).
-  const { search: hostSearch, deliver, source, embedded, notice, preferredServerId, registeredReturnOnly = false, approveAfterMs } = useLoginSetupHost();
+  const { search: hostSearch, deliver, source, embedded, notice, returnOrigin: hostReturnOrigin, preferredServerId, registeredReturnOnly = false, approveAfterMs } = useLoginSetupHost();
   const params = useMemo(() => new URLSearchParams(hostSearch), [hostSearch]);
   const configuredReturnUrl = params.get("return_to") || params.get("redirect_uri") || "";
+  // Where the answer goes, shown first among the facts (#wg-apps-ux:#22): the host's own reading, else the request's;
+  // `http://` shown when it isn't https (returnOrigin.ts).
+  const returnOrigin = useMemo(
+    () => hostReturnOrigin || returnOriginLabel(configuredReturnUrl),
+    [configuredReturnUrl, hostReturnOrigin],
+  );
   const setupState = params.get("state") || "";
   const oidcFlow = params.get("flow") === "oidc";
   const oidcNonce = params.get("nonce") || "";
@@ -196,7 +207,8 @@ export default function HumanLoginSetupPage() {
       if (cancelled) return;
       // In the desktop sheet, the App registered with another return address than the request's is not this App.
       const results = lookups.map((result): ServerLookup => (
-        result.status === "ok" && registeredReturnOnly && result.client.returnUrl !== configuredReturnUrl
+        result.status === "ok" && registeredReturnOnly
+          && !isRegisteredReturnAddress(configuredReturnUrl, result.client.returnUrls ?? [result.client.returnUrl])
           ? { status: "notAvailable", server: result.server }
           : result
       ));
@@ -271,20 +283,19 @@ export default function HumanLoginSetupPage() {
   // The App's details (name, description, what it asks for) are the App's, not a Server's: with
   // several Servers and none picked yet (initialServerPick), they come from the first lookup answer.
   const detailsClient = marketplaceClient ?? client ?? availableServerClients[0]?.client ?? null;
-  const availableServerOptions = useMemo(() => availableServerClients.map(({ server }) => ({
+  // A Server by its name; its slug only where two share a name (#wg-apps-ux:#22: "Raft (raft)" said it twice).
+  const availableServerOptions = useMemo<LoginServerOption[]>(() => availableServerClients.map(({ server }) => ({
     value: server.id,
-    label: `${server.name} (${server.slug})`,
+    label: availableServerClients.filter((other) => other.server.name === server.name).length > 1 ? `${server.name} (${server.slug})` : server.name,
+    avatarUrl: server.avatarUrl ?? null,
   })), [availableServerClients]);
+  const selectedServerOption = availableServerOptions.find((option) => option.value === selectedServerId) ?? null;
 
   const serviceName = detailsClient?.name || (clientId.trim() ? formatMessage({ id: "pages.humanLogin.thisApp" }) : formatMessage({ id: "pages.humanLogin.thisService" }));
-  const selectedServerName = selectedMarketplaceRow?.server.name
-    ?? selectedServerClient?.server.name
-    ?? formatMessage({ id: "pages.humanLogin.thisServerFallback" });
   const hasAgentInboundRequest = hasAgentInboundOAuthScope(scopes);
   // The App's scope check is the App's, not a Server's: shown before a Server is picked too.
   const scopeValidationClient = selectedMarketplaceEntry?.client ?? client ?? detailsClient;
   const disallowedScopes = scopeValidationClient?.scopeValidation?.disallowedScopes ?? [];
-  const scopeValidationReason = scopeValidationClient?.scopeValidation?.reason ?? null;
   const hasDisallowedScopes = disallowedScopes.length > 0;
   // Not while busy: the button's raft-ui `loading` blocks a second press and,
   // unlike `disabled`, keeps focus on it.
@@ -476,13 +487,19 @@ export default function HumanLoginSetupPage() {
     await authorizeWithClient(selectedServerId, client);
   }, [authorizeWithClient, client, clientError, clientId, configuredReturnUrl, formatMessage, selectedServerId]);
 
+  // "Also add @bot" as Install and continue sends it (undefined: no bot offered, nothing sent). The consent's
+  // Messages and Files lines are drawn from this same value, so they say exactly what pressing the button adds.
+  const installBotFlag = installBot.bot ? installBot.checked : undefined;
   const handleCommit = useCallback(() => {
     if (selectedMarketplaceCanInstall && selectedMarketplaceEntry) {
-      void installMarketplaceApp(selectedMarketplaceEntry, installBot.bot ? installBot.checked : undefined);
+      void installMarketplaceApp(selectedMarketplaceEntry, installBotFlag);
       return;
     }
     void continueToApp();
-  }, [continueToApp, installBot.bot, installBot.checked, installMarketplaceApp, selectedMarketplaceCanInstall, selectedMarketplaceEntry]);
+  }, [continueToApp, installBotFlag, installMarketplaceApp, selectedMarketplaceCanInstall, selectedMarketplaceEntry]);
+  // The bot that joins with Install and continue (the flag above true): what it reads is said on the Messages and Files lines.
+  const scopeSenderHandle = installBotFlag === true && selectedMarketplaceCanInstall && installBot.bot ? installBot.bot.handle : null;
+  const scopeSender = useMemo(() => (scopeSenderHandle ? { handle: scopeSenderHandle } : null), [scopeSenderHandle]);
   const botConflictNotice = installBot.conflictHandle ? <ConnectedAppBotHandleConflictNotice handle={installBot.conflictHandle} /> : null;
 
   const handleSelectServerRow = useCallback((serverId: string) => {
@@ -497,6 +514,7 @@ export default function HumanLoginSetupPage() {
 
   const accountPanel = {
     serviceName: accountClient?.name || serviceName,
+    returnOrigin,
     client: accountClient,
     scopes,
     refusal: accountRefusal,
@@ -549,14 +567,27 @@ export default function HumanLoginSetupPage() {
         </ScrollArea>
       </Card>
     </div>
-  ) : availableServerClients.length > 0 ? (
+  ) : availableServerOptions.length === 1 ? (
+    // One Server: nothing to choose, so its avatar and name in a line, no field.
+    <span className="flex min-w-0 items-center gap-2 text-callout text-foreground" data-testid="login-setup-only-server">
+      <LoginServerAvatar option={availableServerOptions[0]!} />
+      <span className="min-w-0 break-words" data-testid="login-setup-only-server-name">{availableServerOptions[0]!.label}</span>
+    </span>
+  ) : availableServerOptions.length > 1 ? (
+    // Several: a form field (raft-ui Select, `chrome="field"`), each Server by its avatar and name, so a long list
+    // stays one field's height (cindyz, #wg-apps-ux:#22). The sheet opens on its conversation's Server
+    // (preferredServerId); the page on none, so the person picks (initialServerPick).
     <Select
-      value={selectedServerId}
+      chrome="field"
+      value={selectedServerId || null}
       onValueChange={handleServerChange}
       items={availableServerOptions}
     >
-      <SelectTrigger className="w-full">
-        <SelectValue placeholder={formatMessage({ id: "pages.humanLogin.raftServerLabel" })} />
+      <SelectTrigger className="w-full" aria-labelledby="slock-login-server-label" data-testid="login-setup-server-choice">
+        <span className="flex min-w-0 items-center gap-2">
+          {selectedServerOption ? <LoginServerAvatar option={selectedServerOption} /> : null}
+          <SelectValue placeholder={formatMessage({ id: "pages.humanLogin.raftServerLabel" })} />
+        </span>
         <SelectIcon />
       </SelectTrigger>
       <SelectContent>
@@ -569,7 +600,7 @@ export default function HumanLoginSetupPage() {
     </div>
   );
   const serverHelp = accountMode ? formatMessage({ id: "pages.humanLogin.account.installHelp" }, { serviceName }) : null;
-  const scopeAlert = hasDisallowedScopes ? <LoginScopeConfigurationAlert reason={scopeValidationReason} appName={serviceName} scopeList={disallowedScopes.join(", ")} /> : null;
+  const scopeAlert = hasDisallowedScopes ? <LoginScopeConfigurationAlert appName={serviceName} scopeList={disallowedScopes.join(", ")} /> : null;
   // What the Marketplace commit says about the Server picked, above its button.
   const commitBody = isMarketplaceApp ? (
     <LoginMarketplaceCommitBody
@@ -595,14 +626,14 @@ export default function HumanLoginSetupPage() {
     loading: installing || submitting,
     loadingLabel: formatMessage({ id: installing ? "pages.humanLogin.installingAndContinuing" : "pages.humanLogin.continuing" }),
     onClick: handleCommit,
-    children: formatMessage({ id: selectedMarketplaceCanInstall ? "pages.humanLogin.installAndContinue" : "pages.humanLogin.continueLogin" }),
+    children: formatMessage({ id: selectedMarketplaceCanInstall ? "pages.humanLogin.installAndContinue" : "pages.humanLogin.allowAndContinue" }),
     "data-testid": "marketplace-login-commit",
   }) : {
     disabled: commitDisabled,
     loading: submitting,
     loadingLabel: formatMessage({ id: "pages.humanLogin.continuing" }),
     onClick: continueToApp,
-    children: formatMessage({ id: "pages.humanLogin.loginWithRaft" }),
+    children: formatMessage({ id: "pages.humanLogin.allowAndContinue" }),
   }), [commitDisabled, continueToApp, formatMessage, handleCommit, installing, isMarketplaceApp, selectedMarketplaceCanInstall, selectedMarketplaceNeedsAdmin, submitting]);
 
   // In a sheet (loginSetupHost.ts `embedded`) the same facts and the same button are laid out as a dialog's parts.
@@ -610,6 +641,7 @@ export default function HumanLoginSetupPage() {
     return (
       <EmbeddedLoginSetup
         notice={notice}
+        returnOrigin={returnOrigin}
         loading={clientLoading}
         notAvailable={appNotAvailable}
         serviceName={detailsClient?.name ?? null}
@@ -618,9 +650,9 @@ export default function HumanLoginSetupPage() {
         client={detailsClient}
         clientError={clientError}
         serverChoice={serverChoice}
-        onlyServer={!isMarketplaceApp && availableServerOptions.length === 1 ? availableServerOptions[0]!.label : null}
         serverHelp={serverHelp}
         scopes={scopes}
+        scopeSender={scopeSender}
         scopeAlert={scopeAlert}
         commitBody={commitBody}
         commitBusy={!!installingServerId}
@@ -658,49 +690,34 @@ export default function HumanLoginSetupPage() {
           <AccountLoginPanel {...accountPanel} />
         ) : (
         <Card render={<section />} className="p-4 sm:p-6">
-          <h1 ref={titleRef} tabIndex={-1} className={TITLE_CLASS}>
-            <span className="block text-headline sm:text-title">{formatMessage({ id: accountMode ? "pages.humanLogin.account.title" : "pages.humanLogin.connectTitle" }, { serviceName, serverName: selectedServerName })}</span>
-            <span className="mt-1 block break-words text-display sm:text-hero">{serviceName}</span>
-          </h1>
-          {/* An account-mode refusal of a press (the account card gave way to
-              the install rows, or Install and Continue's sign-in): first, with focus. */}
-          {accountMode ? <AccountLoginRefusalBanner refusal={account.refusal} error="" takeFocus /> : null}
-          <p className="text-callout text-foreground-muted">
-            {formatMessage({ id: accountMode ? "pages.humanLogin.account.body" : "pages.humanLogin.useAccountWith" }, { serviceName, b: (chunks) => <strong key="service">{chunks}</strong> })}
-          </p>
-          <p className="mt-2 text-caption text-foreground-hint">
-            <SignedInAs user={user} prefix={formatMessage({ id: "pages.humanLogin.signedInAsPrefix" })} />
-          </p>
-
-          <div className="mt-5">
-            <div className={FIELD_LABEL_CLASS}>{formatMessage({ id: "pages.humanLogin.appDetailsLabel" })}</div>
-            {detailsClient ? (
-              <LoginAppDetailsCard client={detailsClient} />
-            ) : (
+          {/* Who is asking, as the Apps pages head an App (LoginAppHead), the name as the page's h1 (#wg-apps-ux:#22). */}
+          {detailsClient ? (
+            <LoginAppHead
+              client={detailsClient}
+              title={<h1 ref={titleRef} tabIndex={-1} className="break-words rounded-control text-title outline-none focus-visible:shadow-focus">{detailsClient.name}</h1>}
+            />
+          ) : (
+            <>
+              <h1 ref={titleRef} tabIndex={-1} className={`${TITLE_CLASS} break-words text-title`}>{serviceName}</h1>
               <Card className={APP_DETAILS_CARD_CLASS}>
-                <span className="text-foreground-muted">
+                <span className="text-foreground">
                   {clientError || formatMessage({ id: "pages.humanLogin.selectServerFallback" })}
                 </span>
               </Card>
-            )}
-            <p className={FIELD_HELP_CLASS}>
-              {formatMessage({ id: "pages.humanLogin.appDetailsHelp" })}
-            </p>
+            </>
+          )}
+          {/* An account-mode refusal of a press (the account card gave way to
+              the install rows, or Install and Continue's sign-in): first, with focus. */}
+          {accountMode ? <AccountLoginRefusalBanner refusal={account.refusal} error="" takeFocus /> : null}
+          {/* Who asks, for what: one sentence; then the facts it is decided on. */}
+          <p className="mt-5 text-callout text-foreground">
+            {formatMessage({ id: accountMode ? "pages.humanLogin.account.body" : "pages.humanLogin.lead" }, { serviceName, b: (chunks) => <strong key="service">{chunks}</strong> })}
+          </p>
+          <div className="mt-4">
+            <LoginConsentFacts returnOrigin={returnOrigin} server={serverChoice} serverHelp={serverHelp} />
           </div>
 
-          <div className="mt-5">
-            <div className={FIELD_LABEL_CLASS} id="slock-login-server-label">
-              {formatMessage({ id: "pages.humanLogin.raftServerLabel" })}
-            </div>
-            <div id="slock-login-server" className="mt-1.5">
-              {serverChoice}
-            </div>
-            <p className={FIELD_HELP_CLASS}>
-              {serverHelp ?? formatMessage({ id: isMarketplaceApp ? "pages.humanLogin.marketplaceServerHelp" : "pages.humanLogin.serverHelp" })}
-            </p>
-          </div>
-
-          <RequestedScopeConsent scopes={scopes} />
+          <RequestedScopeConsent scopes={scopes} sender={scopeSender} />
 
           {scopeAlert}
 

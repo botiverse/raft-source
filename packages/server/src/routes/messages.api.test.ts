@@ -18,7 +18,7 @@ import {
   type AgentMessage,
   type FailpointRegistry,
 } from "@botiverse/raft-shared";
-import { executeSearchSql as executeSearchSqlFromDb, getDb, SearchQueryAbortedError } from "../db/index";
+import { executeSearchSql as executeSearchSqlFromDb, getDb, SEARCH_DEADLINE_MS, SearchQueryAbortedError } from "../db/index";
 import { agentActivityEvents, attachmentObjectCharges, channelConversionJobs, attachmentObjectHolds, attachmentObjects, attachments, channelAgents, channelHumans, channels, featureFlagRules, featureFlags, inboxNotificationFacts, jointChannels, jointChannelServers, messageMentions, messageReactions, messages, serverMembers, servers as serversTable, tasks, threadFollows, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import { placeAgentOnMachine } from "../test/agentMachineFixture";
@@ -859,6 +859,23 @@ test("message window coverage binds empty, sparse-tail, and non-latest pages fai
     assert.equal((await invalidRes.json() as { code: string }).code, "invalid_message_page_cursor", query);
   }
 
+  // #proj-deploy:#77: a limit that is not a whole number reached SQL (a
+  // fractional LIMIT failed, a negative one dropped the LIMIT): now a 400.
+  for (const query of ["limit=-5", "limit=1.5", "limit=1e-9", "limit=abc", "limit=-Infinity", "limit=1&limit=2"]) {
+    const invalidLimitRes = await fetch(`${app.baseUrl}/api/messages/channel/${populated.id}?${query}`, {
+      headers: authHeaders(token, server.id),
+    });
+    assert.equal(invalidLimitRes.status, 400, query);
+    assert.equal((await invalidLimitRes.json() as { code: string }).code, "invalid_limit", query);
+  }
+  // Absent, empty and 0 still read as the default 50; a large limit is capped.
+  for (const query of ["", "?limit=", "?limit=0", "?limit=100000"]) {
+    const defaultLimitRes = await fetch(`${app.baseUrl}/api/messages/channel/${populated.id}${query}`, {
+      headers: authHeaders(token, server.id),
+    });
+    assert.equal(defaultLimitRes.status, 200, query);
+  }
+
   const cutoffMixedRes = await fetch(`${app.baseUrl}/api/messages/channel/${cutoffMixed.id}`, {
     headers: authHeaders(token, server.id),
   });
@@ -1435,6 +1452,13 @@ test("POST /messages replays a human send with the same randomId", async ({ app 
   assert.equal(insertSpans.every((span) => span.context.parentSpanId != null), true);
   assert.equal(JSON.stringify(insertSpans).includes("same payload after lost response"), false);
   assert.equal(JSON.stringify(insertSpans).includes("retry body should not overwrite original"), false);
+  // #proj-deploy:#64: each send times its pre-insert phases and the delivery as spans.
+  for (const phase of ["send.admission", "send.conversion_fence", "send.sender_load", "send.broadcast_and_deliver"]) {
+    const phaseSpans = sink.getAllSpans().filter((candidate) => candidate.name === phase);
+    assert.equal(phaseSpans.length, 2, `expected one ${phase} span per send`);
+    assert.equal(phaseSpans.every((span) => span.status === "ok" && span.context.parentSpanId != null), true);
+    assert.equal(JSON.stringify(phaseSpans).includes("same payload after lost response"), false);
+  }
 });
 
 test("POST /messages returns the durable replay when its frontend Socket emit degrades", async ({ app }) => {
@@ -2662,11 +2686,13 @@ test("message reactions add idempotently, enrich messages, and remove cleanly", 
 
 test("POST /messages rejects channel ids outside the active server context", async ({ app }) => {
   const db = getDb();
+  // The sender is in server A only (a member of the channel's server is served by it: serverFromResource).
   const owner = await seedUser("messages-cross-owner@slock.test", "messages-cross-owner");
+  const ownerB = await seedUser("messages-cross-owner-b@slock.test", "messages-cross-owner-b");
   const serverA = await createServer("Messages Cross Server A", "messages-cross-server-a", owner.id);
-  const serverB = await createServer("Messages Cross Server B", "messages-cross-server-b", owner.id);
+  const serverB = await createServer("Messages Cross Server B", "messages-cross-server-b", ownerB.id);
   const channelB = await createChannel(serverB.id, "messages-cross-channel-b", undefined, "private");
-  await addHuman(channelB.id, owner.id);
+  await addHuman(channelB.id, ownerB.id);
 
   const ownerToken = await tokenForHuman(owner.email);
   const sendRes = await fetch(`${app.baseUrl}/api/messages`, {
@@ -3035,6 +3061,52 @@ test("POST /v2/messages surfaces stopped-agent DM delivery warnings without fail
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0]?.agentId, agent.id);
   assert.equal(delivered[0]?.message.channel_type, "dm");
+});
+
+test("POST /v2/messages with early response still answers a person's DM with its delivery warnings (#proj-deploy:#67)", async ({ app }) => {
+  // The web composer's "this agent can't be reached" notice comes only from this response
+  // (MessageInput `deliveryWarnings`); no socket event carries it. With SLOCK_SEND_EARLY_RESPONSE
+  // on, a person's DM is held up to 1 s from the commit for it (holdsEarlyAnswer).
+  const previousMode = process.env.SLOCK_SEND_EARLY_RESPONSE;
+  process.env.SLOCK_SEND_EARLY_RESPONSE = "on";
+  onTestFinished(() => {
+    if (previousMode === undefined) delete process.env.SLOCK_SEND_EARLY_RESPONSE;
+    else process.env.SLOCK_SEND_EARLY_RESPONSE = previousMode;
+  });
+  const db = getDb();
+  const owner = await seedUser("messages-early-stopped-owner@slock.test", "messages-early-stopped-owner");
+  const server = await createServer("Messages Early Stopped Agent", "messages-early-stopped-agent", owner.id);
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" }).onConflictDoNothing();
+  const agent = await createAgent(server.id, "MessagesEarlyStoppedAgent", { runtime: "codex" });
+  const dm = await findOrCreateDM(server.id, owner.id, agent.id);
+  assert.ok(dm, "expected owner/agent DM");
+
+  const originalOrchestrator = app.app.get("agentOrchestrator") as AgentOrchestrator;
+  app.app.set("agentOrchestrator", withChannelDelivery({
+    ...originalOrchestrator,
+    deliverMessage: async () => ({ status: "dropped" as const, reason: "wake_suppressed" as const }),
+  }));
+  onTestFinished(() => {
+    app.app.set("agentOrchestrator", originalOrchestrator);
+  });
+
+  const ownerToken = await tokenForHuman(owner.email);
+  const sendRes = await fetch(`${app.baseUrl}/api/v2/messages`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(ownerToken, server.id),
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ channelId: dm.id, content: "hello stopped agent, early" }),
+  });
+
+  assert.equal(sendRes.status, 200);
+  const sent = await sendRes.json() as {
+    message: { content: string };
+    deliveryWarnings?: Array<{ targetType: string; targetId: string; reason: string }>;
+  };
+  assert.equal(sent.message.content, "hello stopped agent, early");
+  assert.deepEqual(sent.deliveryWarnings, [{ targetType: "agent", targetId: agent.id, reason: "agent_stopped" }]);
 });
 
 test("POST /v2/messages warns a DM sender that the agent is stuck on a command (task #25)", async ({ app }) => {
@@ -4775,6 +4847,49 @@ test("GET /messages/search supports explicit recent sort without changing releva
   assert.equal(invalidRes.status, 400);
 });
 
+test("GET /messages/search refuses a limit that is not a whole number (400 invalid_limit) and answers a malformed channelId as an unknown one, not a 500", async ({ app }) => {
+  const db = getDb();
+  const owner = await seedUser("search-limit-owner@slock.test", "search-limit-owner");
+  const server = await createServer("Search Limit Server", "search-limit-server", owner.id);
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" }).onConflictDoNothing();
+  const channel = await createChannel(server.id, "search-limit-channel");
+  await createMessage(channel.id, "user", owner.id, "quokka one");
+  await createMessage(channel.id, "user", owner.id, "quokka two");
+  const ownerToken = await tokenForHuman(owner.email);
+  const search = (query: string) => fetch(`${app.baseUrl}/api/messages/search?q=quokka${query}`, { headers: authHeaders(ownerToken, server.id) });
+
+  // #proj-deploy:#77: limit=-5 reached SQL as LIMIT -4, limit=1.5 as a bigint it is not.
+  for (const query of ["&limit=-5", "&limit=1.5", "&limit=abc", "&limit=-Infinity", "&limit=1e2", "&limit=1&limit=2"]) {
+    const res = await search(query);
+    assert.equal(res.status, 400, query);
+    assert.equal((await res.json() as { code: string }).code, "invalid_limit", query);
+  }
+  // Absent, empty and 0 are still the default; a large limit is capped.
+  for (const query of ["", "&limit=", "&limit=0", "&limit=1", "&limit=100000"]) {
+    const res = await search(query);
+    assert.equal(res.status, 200, query);
+  }
+  const one = await search("&limit=1");
+  assert.equal((await one.json() as { results: unknown[] }).results.length, 1);
+
+  const unknown = await search(`&channelId=${randomUUID()}`);
+  assert.equal(unknown.status, 404);
+  const unknownBody = await unknown.text();
+  // A fuzzer's SQL-shaped ids (#proj-deploy:#77, 22P02 in production): the
+  // channel is an unknown one; senderId is matched as text (messages.sender_id),
+  // so it finds nothing, as an unknown sender does, and never reaches a uuid cast.
+  for (const bad of ["not-a-uuid", `${channel.id}x`, "' OR '1'='1", "1; DROP TABLE messages; --", `${channel.id}' --`]) {
+    const res = await search(`&channelId=${encodeURIComponent(bad)}`);
+    assert.equal(res.status, 404, bad);
+    assert.equal(await res.text(), unknownBody, bad);
+  }
+  for (const bad of [randomUUID(), "not-a-uuid", "' OR '1'='1", `${owner.id}' --`]) {
+    const res = await search(`&senderId=${encodeURIComponent(bad)}`);
+    assert.equal(res.status, 200, bad);
+    assert.deepEqual((await res.json() as { results: unknown[] }).results, [], bad);
+  }
+});
+
 test("GET /messages/search falls back to relaxed CJK token matching when strict all-token search is empty", async ({ app }) => {
   const db = getDb();
   const owner = await seedUser("search-cjk-fallback-owner@slock.test", "search-cjk-fallback-owner");
@@ -4982,9 +5097,12 @@ test("relevance search above the documented boundary answers newest first, marke
     let injectedEstimate = MESSAGE_SEARCH_RELEVANCE_ESTIMATED_CANDIDATE_LIMIT;
     let injectedTextMatchEstimate = MESSAGE_SEARCH_SERVER_GIN_ESTIMATED_TEXT_MATCH_LIMIT;
     const dialect = new PgDialect();
+    const deadlines: Array<number | undefined> = [];
     __setSearchServiceDepsForTests({
-      executeSearchSql: (async (statement: SQL, options?: { signal?: AbortSignal }) => {
+      executeSearchSql: (async (statement: SQL, options?: { signal?: AbortSignal; deadlineAt?: number }) => {
         const rendered = dialect.sqlToQuery(statement).sql.replace(/\s+/g, " ").trim();
+        // The capped relevance count has its own, nearer deadline (2 s).
+        if (!rendered.startsWith(`SELECT count(*)::int AS "matches"`)) deadlines.push(options?.deadlineAt);
         if (rendered.startsWith("EXPLAIN (FORMAT JSON)")) {
           const planRows = rendered.startsWith("EXPLAIN (FORMAT JSON) WITH visible_channels") ? injectedEstimate : injectedTextMatchEstimate;
           return {
@@ -4997,10 +5115,15 @@ test("relevance search above the documented boundary answers newest first, marke
 
     const ownerToken = await tokenForHuman(owner.email);
     const userHeaders = authHeaders(ownerToken, server.id);
+    const searchStarted = Date.now();
     const atLimit = await fetch(`${app.baseUrl}/api/messages/search?q=breadthboundary&limit=1`, {
       headers: userHeaders,
     });
     assert.equal(atLimit.status, 200, "the exact documented threshold remains searchable");
+    // Every statement of one search (probes and the page) spends one shared deadline (#proj-deploy:#42).
+    assert.ok(deadlines.length >= 2, `several statements ran (${deadlines.length})`);
+    assert.equal(new Set(deadlines).size, 1, "one deadline for the whole search");
+    assert.ok(deadlines[0]! >= searchStarted + SEARCH_DEADLINE_MS && deadlines[0]! <= Date.now() + SEARCH_DEADLINE_MS);
     const atLimitBody = await atLimit.json() as { results: unknown[]; hasMore: boolean };
     assert.equal(atLimitBody.results.length, 1);
 
@@ -5036,6 +5159,92 @@ test("relevance search above the documented boundary answers newest first, marke
     assert.equal(recent.status, 200, "explicit recent sort is the exact bounded outlet for a broad query");
     const recentBody = await recent.json() as { results: unknown[]; hasMore: boolean };
     assert.equal(recentBody.results.length, 1);
+  } finally {
+    __resetSearchServiceDepsForTests();
+    await app.close();
+  }
+});
+
+test("relevance count gate (search_text_match_count_gate_v0): the trace records the count; off it only records, on it answers newest first", async () => {
+  const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+  try {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({
+      sink,
+      traceIdGenerator: () => "6".repeat(32),
+      spanIdGenerator: (() => {
+        let next = 1;
+        return () => String(next++).padStart(16, "0");
+      })(),
+    });
+    app.app.set("serverTracer", tracer);
+    const owner = await seedUser("search-count-gate-owner@slock.test", "search-count-gate-owner");
+    const server = await createServer("Search Count Gate Server", "search-count-gate-server", owner.id);
+    await getDb().insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" }).onConflictDoNothing();
+    const channel = await createChannel(server.id, "search-count-gate-channel");
+    await createMessage(channel.id, "user", owner.id, "countgate first row");
+    await createMessage(channel.id, "user", owner.id, "countgate second row");
+    const headers = authHeaders(await tokenForHuman(owner.email), server.id);
+
+    const searchWith = async (options: { enforced: boolean; cap: number }) => {
+      __setSearchServiceDepsForTests({ isTextMatchCountGateEnabled: async () => options.enforced, relevanceTextMatchCountCap: options.cap });
+      sink.clear();
+      try {
+        const res = await fetch(`${app.baseUrl}/api/messages/search?q=countgate&limit=5`, { headers });
+        assert.equal(res.status, 200);
+        const body = await res.json() as Record<string, unknown> & { results: unknown[] };
+        const [requestSpan] = await waitForRequestSpans(() => sink.getAllSpans().filter((candidate) =>
+          candidate.name === "server.http.request" && candidate.attrs?.route_pattern === "/api/messages/search"
+        ));
+        assert.ok(requestSpan);
+        const childSpan = (queryName: string) => sink.getAllSpans().find((candidate) =>
+          candidate.name === "server.db.query"
+          && candidate.context.parentSpanId === requestSpan.context.spanId
+          && candidate.attrs?.query_name === queryName
+        );
+        const finished = requestSpan.events.find((event) => event.name === "message_search.query.finished");
+        return { body, searchSpan: childSpan("messages.search"), countSpan: childSpan("messages.search.relevance_text_match_count"), finished };
+      } finally {
+        __resetSearchServiceDepsForTests();
+      }
+    };
+
+    // Within the cap: ranked, in either mode.
+    const within = await searchWith({ enforced: true, cap: 2 });
+    assert.equal(within.body.relevanceFallback, undefined);
+    assert.equal(within.countSpan?.attrs?.relevance_text_match_counted_rows, 2);
+    assert.equal(within.searchSpan?.attrs?.relevance_text_match_count_verdict, "within_cap");
+    assert.equal(within.searchSpan?.attrs?.relevance_text_match_count_would_fallback, false);
+    assert.equal(within.searchSpan?.attrs?.query_plan_shape, "fts_text_matches_first");
+    assert.equal(within.searchSpan?.attrs?.search_deadline_ms, 18_000);
+
+    // Over the cap, flag off: recorded as would-fallback, ranked as before, 28 s deadline.
+    const recordOnly = await searchWith({ enforced: false, cap: 1 });
+    assert.equal(recordOnly.body.relevanceFallback, undefined);
+    assert.equal(recordOnly.body.results.length, 2);
+    assert.equal(recordOnly.countSpan?.attrs?.relevance_text_match_count_gate, "record_only");
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_text_match_count_gate, "record_only");
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_text_match_count_verdict, "over_cap");
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_text_match_counted_rows, 2);
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_text_match_count_would_fallback, true);
+    assert.equal(recordOnly.searchSpan?.attrs?.relevance_fallback_reason, undefined);
+    assert.equal(recordOnly.searchSpan?.attrs?.query_plan_shape, "fts_text_matches_first");
+    assert.equal(recordOnly.searchSpan?.attrs?.search_deadline_ms, 28_000);
+    assert.equal(recordOnly.finished?.attrs?.relevance_text_match_count_gate, "record_only");
+    assert.equal(recordOnly.finished?.attrs?.relevance_text_match_count_would_fallback, true);
+    assert.equal(recordOnly.finished?.attrs?.relevance_fallback, undefined);
+
+    // Over the cap, flag on: answered newest first under a recent plan, the reason on the trace.
+    const enforced = await searchWith({ enforced: true, cap: 1 });
+    assert.equal(enforced.body.relevanceFallback, "too_broad");
+    assert.equal(enforced.body.results.length, 2);
+    assert.equal(enforced.searchSpan?.attrs?.relevance_fallback_reason, "count_over_cap");
+    assert.equal(enforced.searchSpan?.attrs?.sort, "recent");
+    assert.match(String(enforced.searchSpan?.attrs?.query_plan_shape), /^fts_recent_/);
+    assert.equal(enforced.finished?.attrs?.relevance_fallback, "too_broad");
+    assert.equal(enforced.finished?.attrs?.relevance_fallback_reason, "count_over_cap");
+    assert.equal(enforced.finished?.attrs?.relevance_text_match_count_verdict, "over_cap");
+    assert.equal(enforced.finished?.attrs?.relevance_text_match_count_gate, "enforced");
   } finally {
     __resetSearchServiceDepsForTests();
     await app.close();
@@ -5121,7 +5330,7 @@ test("recent search collects text matches first only up to the recent cap; above
     // decides: this estimate collects first.
     const narrowed = await search(`&channelId=${channel.id}`);
     assert.doesNotMatch(narrowed, /\bFROM message_server_timeline t JOIN messages m ON m\.id = t\.message_id\b/, "no timeline walk");
-    assert.match(narrowed, /\btext_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id FROM message_server_timeline t\b/);
+    assert.match(narrowed, /\btext_matches AS MATERIALIZED \( SELECT t\.message_id AS id, t\.channel_id AS channel_id, t\.created_at AS created_at(?:, t\.search_vector AS search_vector)? FROM message_server_timeline t\b/);
   } finally {
     __resetSearchServiceDepsForTests();
     await app.close();
@@ -5262,6 +5471,30 @@ test("the server timeline walk stops at its row budget: incomplete page, exact c
     __resetSearchServiceDepsForTests();
     await app.close();
   }
+});
+
+test("message search refuses a cursor or date bound Postgres can't compare: the 400, not a 500", async ({ app }) => {
+  const owner = await seedUser("search-instant-bounds-owner@slock.test", "search-instant-bounds-owner");
+  const server = await createServer("Search Instant Bounds Server", "search-instant-bounds-server", owner.id);
+  await createChannel(server.id, "search-instant-bounds-channel");
+  const headers = authHeaders(await tokenForHuman(owner.email), server.id);
+  const messageId = "00000000-0000-4000-8000-000000000001";
+  // The walk cursor's shape (`{ t, i }`, microseconds) with an instant the
+  // timestamptz cast refuses (year 0000; 02-31, which JS rolls to March).
+  for (const t of ["0000-01-01T00:00:00.000000Z", "2026-02-31T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z"]) {
+    const cursor = Buffer.from(JSON.stringify({ t, i: messageId }), "utf8").toString("base64url");
+    const res = await fetch(`${app.baseUrl}/api/messages/search?q=boundsneedle&sort=recent&cursor=${cursor}`, { headers });
+    assert.equal(res.status, 400, t);
+    assert.equal(((await res.json()) as { code?: string }).code, "search_cursor_invalid", t);
+  }
+  for (const bound of ["after=0000-01-01T00:00:00Z", "before=%2B275760-09-13T00:00:00Z", "after=1969-12-31", "before=10000-01-01"]) {
+    const res = await fetch(`${app.baseUrl}/api/messages/search?q=boundsneedle&${bound}`, { headers });
+    assert.equal(res.status, 400, bound);
+    assert.equal(((await res.json()) as { code?: string }).code, "INVALID_DATE_FILTER", bound);
+  }
+  // A real bound still searches.
+  const ok = await fetch(`${app.baseUrl}/api/messages/search?q=boundsneedle&after=2026-01-01T00:00:00Z&before=9999-12-31T23:59:59Z`, { headers });
+  assert.equal(ok.status, 200);
 });
 
 test("message search maps admitted PostgreSQL statement timeout to typed SEARCH_TIMEOUT instead of an empty set", async ({ app }) => {

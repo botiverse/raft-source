@@ -749,7 +749,7 @@ test("transaction fence & RBAC isolation: mid-flight membership removal, agent d
       requestServerId: serverId,
       metadata: { ...privSourceMeta, destinationTargetId: f.destPublic.id } as InternalForwardBundleMetadata,
     }),
-    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed",
+    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed" && err.reason === "source_not_member",
   );
   assert.equal((await db.select().from(messages).where(eq(messages.channelId, f.destPublic.id))).length, destPubBefore);
 
@@ -773,7 +773,7 @@ test("transaction fence & RBAC isolation: mid-flight membership removal, agent d
       requestServerId: serverId,
       metadata: { ...pubSourceMeta, destinationTargetId: f.destPrivate.id } as InternalForwardBundleMetadata,
     }),
-    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed",
+    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed" && err.reason === "destination_not_member",
   );
   assert.equal((await db.select().from(messages).where(eq(messages.channelId, f.destPrivate.id))).length, destPrivBefore);
 
@@ -791,7 +791,7 @@ test("transaction fence & RBAC isolation: mid-flight membership removal, agent d
       requestServerId: serverId,
       metadata: { ...pubSourceMeta, destinationTargetId: f.destPublic.id } as InternalForwardBundleMetadata,
     }),
-    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed",
+    (err: unknown) => err instanceof ForwardPersistenceError && err.code === "authority_changed" && err.reason === "agent_not_live",
   );
   assert.equal((await db.select().from(messages).where(eq(messages.channelId, f.destPublic.id))).length, destPubBefore);
 });

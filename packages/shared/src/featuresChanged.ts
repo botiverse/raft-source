@@ -108,6 +108,8 @@ export const AGENT_SERVER_FEATURE_KEYS = [
   "turnEndCompaction",
   "wakeRecycleWarm",
   "silentTurnEnd",
+  "transientFailureAutoRewake",
+  "failedTurnNotice",
   "wakeRecycleActivityEntry",
   // Always true from current Servers (task v2 is the only implementation);
   // kept so older Computers, whose prompt reads it, keep getting it.
@@ -117,7 +119,11 @@ export const AGENT_SERVER_FEATURE_KEYS = [
   "agentFocus",
   "inboxNoticeServerRows",
   "heldCutPreviewUnseen",
+  // The legacy host's open tool cap (stalledWithWork.ts openToolCapVerdict): read at each reconcile.
+  "openToolCap",
   "workerV1",
+  // The Screen view's daemon side (agentScreen.ts): read at each send.
+  "bottegaScreen",
   "inboxItems",
   "inboxItemsLaunchAt",
   "enabledApps",

@@ -194,8 +194,34 @@ test("needs attention: the agents' blocks and the update, named; a member keeps 
   });
   // Restarting is a wait, not attention; 5 min later it is offline, and counts.
   const stopped = computer({ online: false, lastSeenAtMs: NOW - 60_000 });
-  assert.deepEqual(computerAttentionForViewer(stopped, agents, null, { userId: "member", isServerAdmin: false }, NOW), { count: 0, items: [], waitingAgents: 4 });
+  assert.deepEqual(computerAttentionForViewer(stopped, agents, null, { userId: "member", isServerAdmin: false }, NOW), { count: 0, items: [], waitingAgents: 4, waitingByRuntime: [{ agentCount: 4 }] });
   assert.equal(computerAttentionForViewer(computer({ online: false, lastSeenAtMs: NOW - COMPUTER_RESTART_GRACE_MS }), agents, null, { userId: "member", isServerAdmin: false }, NOW).count, 1);
+
+  // Per-runtime waiting breakdown (#triage:#750): manager, member, and guest each get per-runtime counts & recovery times without leaking reasons or names.
+  const waitingInputs = computer({}, [
+    { resource: { kind: "login", key: "shared:claude" }, code: "rate_limited", behaviour: "waiting", since: NOW - 1_000, until: NOW + 10_000 },
+    { resource: { kind: "login", key: "shared:codex" }, code: "quota_exhausted", behaviour: "waiting", since: NOW - 1_000, until: NOW + 60_000 },
+  ]);
+  const expectedWaiting = [
+    { runtime: "claude", agentCount: 2, waitingUntil: NOW + 10_000 },
+    { runtime: "codex", agentCount: 1, waitingUntil: NOW + 60_000 },
+  ];
+  for (const viewer of [
+    { userId: "computer-owner", isServerAdmin: false },
+    { userId: "member", isServerAdmin: false },
+    { userId: "guest", isServerAdmin: false, isGuest: true },
+  ]) {
+    const attn = computerAttentionForViewer(waitingInputs, agents, null, viewer, NOW, owners);
+    assert.equal(attn.waitingAgents, 3);
+    assert.equal(attn.waitingUntil, NOW + 10_000);
+    assert.deepEqual(attn.waitingByRuntime, expectedWaiting);
+    if (viewer.userId !== "computer-owner") {
+      const serialized = JSON.stringify(attn);
+      for (const leak of ["rate_limited", "quota_exhausted", "shared:claude", "shared:codex", "Olive", "Agnes"]) {
+        assert.ok(!serialized.includes(leak), `non-manager waiting payload must not leak ${leak}`);
+      }
+    }
+  }
 });
 
 test("a guest gets who fixes it and how, never their name; a member still gets the name", () => {
@@ -331,5 +357,164 @@ test("#proj-runtime:#121: model_unavailable flags closed-catalog retired models 
   assert.equal(attnCold.items[0]?.action, "change_model");
   assert.deepEqual(attnCold.items[0]?.agentIds, ["muse"]);
   const attnWarm = computerAttentionForViewer(freshComputer, [muse, flex], null, { userId: "computer-owner", isServerAdmin: false }, NOW, owners, new Set(["muse"]));
+  assert.equal(attnWarm.count, 0);
+});
+
+test("#proj-runtime:#150: computer_feature_too_old flags Antigravity <1.25.8 (advisory) and Built-in catalog mismatch (blocked/advisory), yielding to computer_too_old", () => {
+  const agyExplicit: ReadinessOwnedAgent = {
+    id: "agy-explicit", runtime: "antigravity", model: "claude-opus-4-6-thinking",
+    runtimeConfig: null, reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner",
+  };
+  const agyDefault: ReadinessOwnedAgent = {
+    id: "agy-default", runtime: "antigravity", model: "default",
+    runtimeConfig: null, reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner",
+  };
+  const builtinPresetMissing: ReadinessOwnedAgent = {
+    id: "bi-m4", runtime: "builtin", model: "minimax/MiniMax-M4",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "secret" },
+      model: { kind: "preset", id: "minimax/MiniMax-M4" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+    reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner",
+  };
+  const builtinCustomLimitsMissing: ReadinessOwnedAgent = {
+    id: "bi-m4-limits", runtime: "builtin", model: "MiniMax-M4",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "secret" },
+      model: { kind: "custom", name: "MiniMax-M4", contextWindow: 128000 },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+    reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner",
+  };
+  const builtinUnknownLegacy: ReadinessOwnedAgent = {
+    id: "bi-retired", runtime: "builtin", model: "minimax/MiniMax-DoesNotExist",
+    runtimeConfig: {
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "secret" },
+      model: { kind: "preset", id: "minimax/MiniMax-DoesNotExist" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    },
+    reasoningEffort: null, envVars: null,
+    creatorType: "user", creatorId: "agent-owner",
+  };
+  const freshCatalogAt = new Date(NOW - 5_000).toISOString();
+  const oldComputer = computer({
+    confirmedRuntimes: ["antigravity", "builtin"],
+    computerVersion: "1.25.7",
+    managedByDesktop: true,
+    modelCatalog: {
+      runtimes: {
+        builtin: {
+          models: [{ id: "minimax/MiniMax-M2.5", label: "MiniMax M2.5" }],
+          updatedAt: freshCatalogAt,
+        },
+      },
+    },
+  });
+  const upgradedComputer = computer({
+    confirmedRuntimes: ["antigravity", "builtin"],
+    computerVersion: "1.25.8",
+    modelCatalog: {
+      runtimes: {
+        builtin: {
+          models: [
+            { id: "minimax/MiniMax-M2.5", label: "MiniMax M2.5" },
+            { id: "minimax/MiniMax-M4", label: "MiniMax M4" },
+          ],
+          updatedAt: freshCatalogAt,
+        },
+      },
+    },
+  });
+
+  const agentOwner = { userId: "agent-owner", isServerAdmin: false };
+  const member = { userId: "member", isServerAdmin: false };
+  const guest = { userId: "guest", isServerAdmin: false, isGuest: true };
+
+  // 1. Antigravity explicit model on < 1.25.8 -> advisory with computer_owner actorName (Olive) for agent owner, READY for member/guest.
+  const agyAdv = agentReadinessForViewer(agyExplicit, oldComputer, agentOwner, NOW, "Agnes");
+  assert.equal(agyAdv.state, "advisory");
+  assert.equal(agyAdv.primary?.code, "computer_feature_too_old");
+  assert.equal(agyAdv.actor, "computer_owner");
+  assert.equal(agyAdv.actorName, "Olive");
+  assert.deepEqual(agyAdv.primary?.params, {
+    featureKind: "antigravity_model_selection",
+    runtime: "antigravity",
+    model: "claude-opus-4-6-thinking",
+    minVersion: "1.25.8",
+    currentVersion: "1.25.7",
+    managedByDesktop: true,
+  });
+  assert.equal(agentReadinessForViewer(agyExplicit, oldComputer, member, NOW, "Agnes").state, "ready");
+  assert.equal(agentReadinessForViewer(agyExplicit, oldComputer, guest, NOW, "Agnes").state, "ready");
+  // Default model and >= 1.25.8 are ready.
+  assert.equal(agentReadinessForViewer(agyDefault, oldComputer, agentOwner, NOW).state, "ready");
+  assert.equal(agentReadinessForViewer(agyExplicit, upgradedComputer, agentOwner, NOW).state, "ready");
+
+  // 2. Built-in server-listed model missing from older Computer's catalog -> blocked when cold, advisory when live.
+  const biCold = agentReadinessForViewer(builtinPresetMissing, oldComputer, agentOwner, NOW, "Agnes", { hasLiveSession: false });
+  assert.equal(biCold.state, "blocked");
+  assert.equal(biCold.primary?.code, "computer_feature_too_old");
+  assert.equal(biCold.actor, "computer_owner");
+  assert.equal(biCold.actorName, "Olive");
+  assert.deepEqual(biCold.primary?.params, {
+    featureKind: "builtin_catalog_model",
+    runtime: "builtin",
+    model: "minimax/MiniMax-M4",
+    minVersion: null,
+    currentVersion: "1.25.7",
+    managedByDesktop: true,
+  });
+  // Member sees trimmed update_computer + computer owner name; guest sees no owner name.
+  assert.deepEqual(agentReadinessForViewer(builtinPresetMissing, oldComputer, member, NOW, "Agnes", { hasLiveSession: false }), {
+    state: "blocked", primary: null, scope: null, actor: "computer_owner", actorName: "Olive", action: "update_computer", also: [],
+  });
+  assert.deepEqual(agentReadinessForViewer(builtinPresetMissing, oldComputer, guest, NOW, "Agnes", { hasLiveSession: false }), {
+    state: "blocked", primary: null, scope: null, actor: "computer_owner", action: "update_computer", also: [],
+  });
+  // Live session stays advisory.
+  const biWarm = agentReadinessForViewer(builtinPresetMissing, oldComputer, agentOwner, NOW, "Agnes", { hasLiveSession: true });
+  assert.equal(biWarm.state, "advisory");
+  assert.equal(biWarm.primary?.code, "computer_feature_too_old");
+  // Custom-limits MiniMax-M4 matches agent.model ("MiniMax-M4") on the chain while reporting canonical catalogId in params.model.
+  const biCustom = agentReadinessForViewer(builtinCustomLimitsMissing, oldComputer, agentOwner, NOW, "Agnes", { hasLiveSession: false });
+  assert.equal(biCustom.state, "blocked");
+  assert.equal(biCustom.primary?.code, "computer_feature_too_old");
+  assert.equal(biCustom.primary?.params?.model, "minimax/MiniMax-M4");
+  // Non-server-listed model is NOT blamed on Computer version; upgraded Computer clears it.
+  assert.equal(agentReadinessForViewer(builtinUnknownLegacy, oldComputer, agentOwner, NOW).state, "ready");
+  assert.equal(agentReadinessForViewer(builtinPresetMissing, upgradedComputer, agentOwner, NOW).state, "ready");
+
+  // 3. Floor computer_too_old wins when both apply (Tenny (c) & Archer #5).
+  const floorComputer = computer({
+    confirmedRuntimes: ["antigravity", "builtin"],
+    computerVersion: "1.0.50",
+    versionHeld: true,
+    modelCatalog: oldComputer.server.modelCatalog,
+  });
+  assert.equal(agentReadinessForViewer(agyExplicit, floorComputer, agentOwner, NOW).primary?.code, "computer_too_old");
+  assert.equal(agentReadinessForViewer(builtinPresetMissing, floorComputer, agentOwner, NOW).primary?.code, "computer_too_old");
+
+  // 4. Computer attention includes cold blocked Built-in mismatch (attributed to computer_owner), skips live session and advisory Antigravity.
+  const attnCold = computerAttentionForViewer(oldComputer, [agyExplicit, builtinPresetMissing], null, { userId: "computer-owner", isServerAdmin: false }, NOW);
+  assert.equal(attnCold.count, 1);
+  assert.equal(attnCold.items[0]?.code, "computer_feature_too_old");
+  assert.equal(attnCold.items[0]?.actor, "computer_owner");
+  assert.equal(attnCold.items[0]?.action, "update_computer");
+  assert.deepEqual(attnCold.items[0]?.agentIds, ["bi-m4"]);
+  const attnWarm = computerAttentionForViewer(oldComputer, [agyExplicit, builtinPresetMissing], null, { userId: "computer-owner", isServerAdmin: false }, NOW, new Map(), new Set(["bi-m4"]));
   assert.equal(attnWarm.count, 0);
 });

@@ -180,8 +180,8 @@ test("an external author is delivered quoted, never as a handle, and parses back
       history_truncated: false,
     },
   }], exampleStdinDriver);
-  assert.match(delivered, /^- \[msg=aaaabbbb [^\]]*type=third_party_app\] slack:"richard": the thread's first message$/m);
-  assert.match(delivered, /^\[target=#general:aaaabbbb [^\]]*type=third_party_app\] slack:"richard": hello: can you look\?/m);
+  assert.match(delivered, /^- \[msg=aaaabbbb [^\]]*type=third_party_app frames=1\] slack:"richard": the thread's first message$/m);
+  assert.match(delivered, /^\[target=#general:aaaabbbb [^\]]*type=third_party_app frames=1\] slack:"richard": hello: can you look\?/m);
   assert.equal(/@richard\b/.test(delivered), false, delivered);
   assert.equal(delivered.includes("@slack"), false, delivered);
   const [parsed] = only(parseRaftDelivery(delivered)!.segments, "message");
@@ -201,5 +201,5 @@ test("an external author is delivered quoted, never as a handle, and parses back
 
   // A daemon that does not read `external_sender` prints `@` + sender_name, which is no handle.
   const { external_sender: _unread, ...old } = external;
-  assert.match(formatConcreteMessagesRuntimeInput([old], exampleStdinDriver), /type=third_party_app\] @\+slack:richard: hello/);
+  assert.match(formatConcreteMessagesRuntimeInput([old], exampleStdinDriver), /type=third_party_app frames=1\] @\+slack:richard: hello/);
 });

@@ -5,8 +5,13 @@
 //
 // While a download runs, the button that started it shows its loading state (useDownloadInFlight); on desktop that
 // lasts until the file is saved. When it ends, DesktopDownloadToasts says so (Kirby's design, #proj-desktop:#55).
-import { useSyncExternalStore } from "react";
-import type { DesktopDownloadId, DesktopDownloadPhase, DesktopDownloadState, DesktopDownloadsBridge } from "@botiverse/raft-shared";
+//
+// The download center (#triage:#786): on a desktop that tells its progress, the button shows how far it has got
+// (useDownloadProgress: a ring with its percentage) and a press cancels it (cancelDownload). Once saved, and while
+// the file is still where main saved it, the card offers Open / Show in folder instead of Download
+// (useSavedDownload: main finds it by the key the web named it with and checks the file; the web never sees a path).
+import { useEffect, useSyncExternalStore } from "react";
+import type { DesktopDownloadId, DesktopDownloadKey, DesktopDownloadPhase, DesktopDownloadState, DesktopDownloadsBridge, DesktopSavedDownload } from "@botiverse/raft-shared";
 import { getDesktopBridge } from "./desktopBridge";
 
 /** The desktop app's in-app downloads, or null (a browser, the phone app, a desktop that predates them). */
@@ -52,11 +57,148 @@ export async function runDownload(key: string, run: () => Promise<void>): Promis
   }
 }
 
+// --- how far the desktop's downloads of a key have got, and the ones saved (#triage:#786) ---
+
+/**
+ * A running desktop download of a key: its `fraction` (0–1) once its size is known; `cancellable` once main has told
+ * its first progress (main holds a record to cancel only once the download began, not when start() answered).
+ */
+export interface DownloadProgress {
+  fraction: number | null;
+  cancellable: boolean;
+}
+
+interface Running {
+  id: DesktopDownloadId;
+  progress: DownloadProgress;
+}
+
+const running = new Map<string, Running>();
+/** Per key: what main found saved (null: nothing there); absent: not asked yet, or to ask again. */
+const saved = new Map<string, DesktopSavedDownload | null>();
+const asking = new Set<string>();
+const watchers = new Map<DesktopDownloadKey, number>();
+const keyListeners = new Set<() => void>();
+const subscribeKeys = (listener: () => void) => {
+  keyListeners.add(listener);
+  return () => keyListeners.delete(listener);
+};
+const keysChanged = () => {
+  for (const listener of keyListeners) listener();
+};
+
+function progressOf(state: DesktopDownloadState, cancellable: boolean): DownloadProgress {
+  const fraction = state.totalBytes > 0 ? Math.min(1, Math.max(0, state.receivedBytes / state.totalBytes)) : null;
+  return { fraction, cancellable };
+}
+
+/** How far the desktop's download of `key` has got, or null when none runs there (or the shell doesn't say). */
+export function downloadProgressOf(key: string | null): DownloadProgress | null {
+  return key === null ? null : running.get(key)?.progress ?? null;
+}
+
+export function useDownloadProgress(key: string | null): DownloadProgress | null {
+  return useSyncExternalStore(subscribeKeys, () => downloadProgressOf(key), () => null);
+}
+
+/** Cancels the desktop's running download of `key` (main removes what it wrote). False when it can't. */
+export function cancelDownload(key: string): boolean {
+  const entry = running.get(key);
+  const cancel = desktopDownloads()?.cancel;
+  if (!entry?.progress.cancellable || typeof cancel !== "function") return false;
+  cancel(entry.id);
+  return true;
+}
+
+function askSaved(key: DesktopDownloadKey): void {
+  const findSaved = desktopDownloads()?.findSaved;
+  if (typeof findSaved !== "function" || asking.has(key)) return;
+  asking.add(key);
+  void findSaved(key).then(
+    (found) => found ?? null,
+    () => null,
+  ).then((found) => {
+    asking.delete(key);
+    saved.set(key, found && typeof found.id === "string" ? found : null);
+    keysChanged();
+  });
+}
+
+/** Every saved file the cards show is checked again: the person may have moved or deleted it meanwhile. */
+function recheckSaved(): void {
+  for (const key of watchers.keys()) askSaved(key);
+}
+
+let focusListening = false;
+function listenForFocus(): void {
+  if (focusListening || typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  focusListening = true;
+  window.addEventListener("focus", recheckSaved);
+}
+
+/**
+ * The finished download of `key` whose file is still on this machine, or null: the card then offers Open / Show in
+ * folder. Asked of main once per key while a card shows it, and again when the window comes back to the front.
+ */
+export function useSavedDownload(key: DesktopDownloadKey | null): DesktopSavedDownload | null {
+  useEffect(() => {
+    if (key === null || typeof desktopDownloads()?.findSaved !== "function") return;
+    listenForFocus();
+    watchers.set(key, (watchers.get(key) ?? 0) + 1);
+    if (!saved.has(key)) askSaved(key);
+    return () => {
+      const count = (watchers.get(key) ?? 1) - 1;
+      if (count > 0) {
+        watchers.set(key, count);
+        return;
+      }
+      // No card shows it: forgotten, so the next one to show it asks main again (the file may have gone meanwhile).
+      watchers.delete(key);
+      saved.delete(key);
+    };
+  }, [key]);
+  return useSyncExternalStore(subscribeKeys, () => savedDownloadOf(key), () => null);
+}
+
+/** What main last said is saved for `key` (useSavedDownload), or null. */
+export function savedDownloadOf(key: string | null): DesktopSavedDownload | null {
+  return key === null ? null : saved.get(key) ?? null;
+}
+
+/** Asks main again whether `key` is saved (the hook does this itself on mount and when the window comes back). */
+export function refreshSavedDownload(key: DesktopDownloadKey): void {
+  askSaved(key);
+}
+
+/** Opens the saved file of `key`; when main won't (it is gone), the card goes back to Download. */
+export async function openSavedDownload(key: DesktopDownloadKey): Promise<void> {
+  const found = saved.get(key);
+  const downloads = desktopDownloads();
+  if (!found || !downloads) return;
+  let opened = false;
+  try {
+    opened = await downloads.open(found.id);
+  } catch {
+    opened = false;
+  }
+  if (!opened) askSaved(key);
+}
+
+/** Shows the saved file of `key` in its folder (main checks it is still there). */
+export function showSavedDownloadInFolder(key: DesktopDownloadKey): void {
+  const found = saved.get(key);
+  const downloads = desktopDownloads();
+  if (!found || !downloads) return;
+  downloads.showInFolder(found.id);
+  askSaved(key);
+}
+
 // --- the desktop's downloads, by id ---
 
 interface Waiter {
   settle(phase: DesktopDownloadPhase): void;
   retry: () => void;
+  key: DesktopDownloadKey | null;
 }
 
 const waiters = new Map<DesktopDownloadId, Waiter>();
@@ -69,8 +211,20 @@ const ENDED_EARLY_LIMIT = 50;
  * Answers how to try it again, when the web started it (a blob an Artifact saved has none).
  */
 export function noteDesktopDownloadState(state: DesktopDownloadState): (() => void) | null {
-  if (state.phase === "progressing") return waiters.get(state.id)?.retry ?? null;
+  if (state.phase === "progressing") {
+    const waiter = waiters.get(state.id);
+    if (waiter?.key) {
+      running.set(waiter.key, { id: state.id, progress: progressOf(state, typeof desktopDownloads()?.cancel === "function") });
+      keysChanged();
+    }
+    return waiter?.retry ?? null;
+  }
   const waiter = waiters.get(state.id);
+  if (waiter?.key) {
+    if (running.get(waiter.key)?.id === state.id) running.delete(waiter.key);
+    if (state.phase === "completed") saved.set(waiter.key, { id: state.id, filename: state.filename, openable: state.openable });
+    keysChanged();
+  }
   if (!waiter) {
     endedEarly.set(state.id, state.phase);
     if (endedEarly.size > ENDED_EARLY_LIMIT) endedEarly.delete(endedEarly.keys().next().value!);
@@ -86,12 +240,13 @@ export function noteDesktopDownloadState(state: DesktopDownloadState): (() => vo
  * null when there is no desktop to do it or it refused the address: the caller then saves it the browser's way.
  * `retry` is what the failed toast's Try again does.
  */
-export async function saveUrlInDesktop(url: string, filename: string, retry: () => void): Promise<DesktopDownloadPhase | null> {
+export async function saveUrlInDesktop(url: string, filename: string, retry: () => void, key: DesktopDownloadKey | null = null): Promise<DesktopDownloadPhase | null> {
   const downloads = desktopDownloads();
   if (!downloads) return null;
   let id: DesktopDownloadId | null;
   try {
-    id = await downloads.start({ url, filename });
+    // `key` names what it saves, for main to find it again (findSaved); a shell that predates it ignores it.
+    id = await downloads.start(key === null ? { url, filename } : { url, filename, key });
   } catch {
     return null;
   }
@@ -99,11 +254,17 @@ export async function saveUrlInDesktop(url: string, filename: string, retry: () 
   const early = endedEarly.get(id);
   if (early) {
     endedEarly.delete(id);
+    if (key !== null && early === "completed") askSaved(key);
     return early;
   }
   const started = id;
+  if (key !== null) {
+    // Main took it: the spinner shows until main tells its progress, which also makes a press cancel it.
+    running.set(key, { id: started, progress: { fraction: null, cancellable: false } });
+    keysChanged();
+  }
   return new Promise<DesktopDownloadPhase>((resolve) => {
-    waiters.set(started, { settle: resolve, retry });
+    waiters.set(started, { settle: resolve, retry, key });
   });
 }
 
@@ -123,8 +284,8 @@ export function clickDownloadLink(href: string, filename: string): void {
  * Saves the file at `href` as `filename`: in-app on desktop (resolves once it is saved, or failed: the toast says
  * which), otherwise the browser's `<a download>`.
  */
-export async function saveUrl(href: string, filename: string, retry: () => void): Promise<void> {
-  const phase = await saveUrlInDesktop(href, filename, retry);
+export async function saveUrl(href: string, filename: string, retry: () => void, key: DesktopDownloadKey | null = null): Promise<void> {
+  const phase = await saveUrlInDesktop(href, filename, retry, key);
   if (phase === null) clickDownloadLink(href, filename);
 }
 
@@ -133,5 +294,10 @@ export function resetDesktopDownloadsForTest(): void {
   inFlight.clear();
   waiters.clear();
   endedEarly.clear();
+  running.clear();
+  saved.clear();
+  asking.clear();
+  watchers.clear();
   changed();
+  keysChanged();
 }

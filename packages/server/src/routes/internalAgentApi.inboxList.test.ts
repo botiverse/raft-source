@@ -226,6 +226,7 @@ test("inbox lists the offered conversations newest first, pages by activity seq,
     lastReadSeq: dmMsg.seq - 1,
     activitySeq: dmParent.seq,
     latestSenderName: owner.name,
+    latestSenderType: "human",
     latestAt: dmParent.createdAt.toISOString(),
     waitingSince: dmMsg.createdAt.toISOString(),
   });

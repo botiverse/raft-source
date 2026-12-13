@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { runNamedCase } from "../test/runNamedCase";
 import { asc, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import {
   FEATURE_FLAG_ROLLOUT_GUARDRAIL_ISSUER,
@@ -257,7 +257,7 @@ test(
       const firstDb = makeDatabase(firstPool);
       const secondDb = makeDatabase(secondPool);
 
-      await migrate(setupDb, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
 
       await runNamedCase("same-flag legacy lock interop waits only after the writer owns the global lock", async () => {
         await resetRolloutTables(setupDb);

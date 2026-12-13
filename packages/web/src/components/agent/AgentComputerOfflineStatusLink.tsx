@@ -8,6 +8,10 @@ import { useOpenAgentComputer } from "./useOpenAgentComputer";
  * Computer, where the steps are (raft-design identity-and-presence, An agent
  * on an offline computer). Mounted only in those states, so surfaces rendered
  * outside a router otherwise never reach for navigation.
+ * A link to more, not the muted kind: beside the grey status words it must
+ * read as something to press (raft-design status.md, "Text links only in a
+ * sentence"; Kirby, #triage:#710). raft-ui's TextLink has muted (its default)
+ * and strong; strong is the one that stands apart from the grey.
  */
 export function AgentComputerOfflineStatusLink({ agentId, className, testId, children }: {
   agentId: string;
@@ -18,7 +22,7 @@ export function AgentComputerOfflineStatusLink({ agentId, className, testId, chi
   const { open } = useOpenAgentComputer(agentId);
   if (!open) return <span className={className}>{children}</span>;
   return (
-    <TextLink type="button" onClick={open} className={className} data-testid={testId}>
+    <TextLink variant="strong" type="button" onClick={open} className={className} data-testid={testId}>
       {children}
     </TextLink>
   );

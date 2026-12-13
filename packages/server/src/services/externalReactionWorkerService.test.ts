@@ -347,7 +347,7 @@ test("already reacted closes desired-present while an invalid skin tone records 
 test("local aggregate emits only 0-to-1 add and 1-to-0 remove commands", async () => {
   const state = await fixture();
   await state.db.delete(externalReactionCommands);
-  installExternalReactionCommandHandler(enqueueSlackReactionAggregateTransition);
+  installExternalReactionCommandHandler("slack", enqueueSlackReactionAggregateTransition);
   const first = state.owner.id;
   const [secondUser] = await state.db.insert(users).values({
     email: `reaction-second-${randomUUID()}@raft.test`,

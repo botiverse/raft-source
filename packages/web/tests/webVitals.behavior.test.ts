@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import {
+  __resetBootTimingForTest,
+  markBootMilestone,
+  startBootTiming,
+} from "../src/boot/bootTiming";
+import {
   __resetWebVitalsForTest,
   classifyInpInteraction,
   classifyLcpElement,
@@ -279,4 +284,44 @@ test("marks started_hidden and ignores LCP when the tab begins hidden", () => {
   assert.equal(events[0]!.started_hidden, true);
   assert.equal(events[0]!.lcp_ms, null);
   assert.equal(events[0]!.page_visible_ms, 0);
+});
+
+test("drains pending longtask and buffered long-animation-frame entries for boot snapshot without altering web.vitals long_task fields", () => {
+  supportedTypes = ["largest-contentful-paint", "layout-shift", "event", "first-input", "longtask", "long-animation-frame"];
+  const bootEvents: Array<Record<string, unknown>> = [];
+  __resetBootTimingForTest((_name, attrs) => {
+    bootEvents.push(attrs);
+  });
+
+  startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+  startWebVitals({ pathname: "/s/acme/channel/c1", search: "" });
+
+  // Simulate Chromium startup: `longtask` missed pre-observe bundle evaluation (0 delivered)
+  // and only has a smaller pending record, while buffered `long-animation-frame` retained
+  // the 184 ms initial startup frame plus a pending 92 ms frame not yet delivered to callbacks.
+  queuePending("longtask", [
+    { entryType: "longtask", startTime: 420, duration: 76 },
+  ]);
+  deliver("long-animation-frame", [
+    { entryType: "long-animation-frame", startTime: 180, duration: 184.4, blockingDuration: 134.4 },
+  ]);
+  queuePending("long-animation-frame", [
+    { entryType: "long-animation-frame", startTime: 410, duration: 92, blockingDuration: 42 },
+  ]);
+
+  markBootMilestone("content");
+  assert.equal(bootEvents.length, 1);
+  assert.equal(bootEvents[0]!.max_long_task_ms, 184);
+  assert.equal(bootEvents[0]!.long_task_count, 2);
+  assert.equal(bootEvents[0]!.total_blocking_ms, 176);
+
+  // `slock.web.vitals` keeps reporting strictly `longtask` entries (the drained 76 ms task).
+  nowMs = 2_000;
+  setVisibility("hidden");
+  assert.equal(events.length, 1);
+  assert.equal(events[0]!.long_task_count, 1);
+  assert.equal(events[0]!.long_task_max_ms, 76);
+  assert.equal(events[0]!.long_task_total_ms, 76);
+
+  __resetBootTimingForTest();
 });

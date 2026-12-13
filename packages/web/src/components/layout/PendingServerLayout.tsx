@@ -160,7 +160,7 @@ export function PendingServerLayout({ prerender = false, offline }: {
             {displayChannels ? (
               <OfflineChannelRows channels={displayChannels} />
             ) : (
-              <PendingSidebarSkeleton userId={userId} serverId={serverId ?? previewServer?.id ?? null} phone={!isDesktop} />
+              <PendingSidebarSkeleton userId={userId} serverId={serverId ?? previewServer?.id ?? null} />
             )}
           </ShellSidebarColumn>
         </AppShellSidebarSlot>

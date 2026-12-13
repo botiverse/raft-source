@@ -20,7 +20,7 @@ import { hydrateLegacyRuntimeConfigWithTrace } from "./runtimeConfigLegacy";
 import {
   RUNTIME_ACCOUNT_USAGE_AGENT_IDS_MAX,
   RUNTIME_ACCOUNT_USAGE_ACCOUNT_HOMES_MAX,
-  RUNTIME_ACCOUNT_USAGE_API_KEY_ENV,
+  RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV,
   runtimeAccountUsageFolderEnvNames,
   type RuntimeAccountUsageAccountHome,
   type RuntimeAccountUsageFolderProvider,
@@ -33,6 +33,7 @@ import {
   hasStaticRuntimeModelSource,
 } from "./staticRuntimeModels";
 import {
+  BOTTEGA_CONTEXT_MIN,
   CUSTOM_MODEL_CONTEXT_WINDOW_MAX,
   CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX,
   REASONING_EFFORT_RUNTIMES,
@@ -41,6 +42,7 @@ import {
   RUNTIME_SERVICE_TIER_RUNTIMES,
   claudeCustomProviderAuthEnvKey,
   defaultReasoningEffortsForRuntime,
+  isBottegaContext,
   isCodexAccess,
   isReasoningEffortOfferedOnRuntime,
   isRuntimeServiceTierId,
@@ -53,6 +55,7 @@ import {
 } from "./runtimeConfigPrimitives";
 import type {
   BuiltInRuntimeGatewayBaseUrlHostClass,
+  BottegaRuntimeProviderConfig,
   BuiltInRuntimeProviderConfig,
   ClaudeRuntimeProviderConfig,
   LaunchPlan,
@@ -214,6 +217,7 @@ const RUNTIME_CONFIG_FIELDS = [
   "hostUserState",
   "loadLocalPlugins",
   "codexAccess",
+  "context",
 ] as const;
 const MODEL_CONFIG_FIELDS = ["kind", "id", "name", "contextWindow", "maxOutputTokens"] as const;
 const MODE_CONFIG_FIELDS = ["kind", "serviceTier"] as const;
@@ -246,6 +250,10 @@ function providerKnownFieldsFor(runtime: string | undefined, provider: Record<st
     if (kind === "gateway") return BUILTIN_GATEWAY_PROVIDER_FIELDS;
     if (kind === "connection") return BUILTIN_CONNECTION_PROVIDER_FIELDS;
   }
+  if (runtime === "bottega") {
+    if (kind === "preset") return BUILTIN_PRESET_PROVIDER_FIELDS;
+    if (kind === "gateway") return BUILTIN_GATEWAY_PROVIDER_FIELDS;
+  }
   if (runtime === "claude") {
     if (kind === "default") return CLAUDE_DEFAULT_PROVIDER_FIELDS;
     if (kind === "custom") return CLAUDE_CUSTOM_PROVIDER_FIELDS;
@@ -268,6 +276,7 @@ function providerKeyPresent(config: RuntimeConfig): boolean {
   }
   if (config.runtime === "claude") return config.provider?.kind === "custom" && config.provider.apiKey.length > 0;
   if (config.runtime === "pi" || config.runtime === "pi-sdk") return config.provider?.kind === "pi-builtin" && config.provider.apiKey.length > 0;
+  if (config.runtime === "bottega") return Boolean(config.provider && config.provider.apiKey.length > 0);
   return false;
 }
 
@@ -481,6 +490,11 @@ function isBuiltInProviderModel(providerId: string, modelId: string): boolean {
   return (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).some((candidate) => candidate.id === modelId);
 }
 
+/** A catalog model's context window in tokens; undefined for a model the catalog does not list. */
+export function piBuiltinModelContextWindow(providerId: string, modelId: string): number | undefined {
+  return (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).find((candidate) => candidate.id === modelId)?.contextWindow;
+}
+
 function customProviderConfigError(provider: { apiUrl: string; apiKey: string }): string | null {
   if (!provider.apiUrl.trim()) return "runtimeConfig.provider.apiUrl is required";
   if (!provider.apiKey.trim()) return "runtimeConfig.provider.apiKey is required";
@@ -594,7 +608,7 @@ export function parseCustomModelLimits(
   const contextWindow = value.contextWindow ?? undefined;
   const maxOutputTokens = value.maxOutputTokens ?? undefined;
   if (contextWindow === undefined && maxOutputTokens === undefined) return {};
-  if (runtime !== "builtin") return "runtimeConfig.model limits are only for the builtin runtime";
+  if (runtime !== "builtin" && runtime !== "bottega") return "runtimeConfig.model limits are only for the builtin and bottega runtimes";
   if (contextWindow !== undefined && (!Number.isSafeInteger(contextWindow) || (contextWindow as number) <= 0 || (contextWindow as number) > CUSTOM_MODEL_CONTEXT_WINDOW_MAX)) {
     return `runtimeConfig.model.contextWindow must be a positive integer up to ${CUSTOM_MODEL_CONTEXT_WINDOW_MAX}`;
   }
@@ -635,10 +649,10 @@ function parseStrictProviderConfig(
   }
   if (!isPlainRecord(value)) return "runtimeConfig.provider must be an object";
   const rawKind = typeof value.kind === "string" ? value.kind : undefined;
-  if (runtime === "builtin") {
+  if (runtime === "builtin" || runtime === "bottega") {
     // Saved provider connections are removed: a write can no longer bind one.
     // (Hydration still reads a stored one, so a Computer on an older config
-    // keeps parsing it.)
+    // keeps parsing it.) Bottega never took one.
     if (rawKind === "connection") return "runtimeConfig.provider.kind connection was removed; choose a provider and its API key";
     if (rawKind === "preset") {
       if (hasUnknownFields(value, providerKnownFieldsFor(runtime, value))) return "runtimeConfig.provider contains unknown fields";
@@ -676,7 +690,7 @@ function parseStrictProviderConfig(
       return provider;
     }
     if (rawKind === "default" || rawKind === "custom" || rawKind === "pi-builtin") {
-      return "runtimeConfig.provider is not supported for runtime: builtin";
+      return `runtimeConfig.provider is not supported for runtime: ${runtime}`;
     }
     return "runtimeConfig.provider.kind is invalid";
   }
@@ -760,6 +774,7 @@ function composeRuntimeConfig(input: {
   command?: string | null;
   loadLocalPlugins?: boolean;
   codexAccess?: CodexAccess;
+  context?: number;
 }): RuntimeConfig {
   const base = {
     version: RUNTIME_CONFIG_VERSION,
@@ -790,6 +805,14 @@ function composeRuntimeConfig(input: {
       ...base,
       runtime: input.runtime,
       provider: input.provider as PiRuntimeProviderConfig | undefined,
+    };
+  }
+  if (input.runtime === "bottega") {
+    return {
+      ...base,
+      runtime: "bottega",
+      ...(input.provider ? { provider: input.provider as BottegaRuntimeProviderConfig } : {}),
+      ...(input.context !== undefined ? { context: input.context } : {}),
     };
   }
   if (input.runtime === "codex") {
@@ -887,6 +910,15 @@ export function parseRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeC
   if (codexAccess !== undefined && (runtime !== "codex" || !isCodexAccess(codexAccess))) {
     return runtimeConfigError("unknown_field", "runtimeConfig.codexAccess must be auto or inherit for runtime: codex", runtime);
   }
+  // Absent (or null) leaves the context size to bottega.
+  const context = raw.context === null ? undefined : raw.context;
+  if (context !== undefined && (runtime !== "bottega" || !isBottegaContext(context))) {
+    return runtimeConfigError(
+      "unknown_field",
+      `runtimeConfig.context must be an integer from ${BOTTEGA_CONTEXT_MIN} to ${CUSTOM_MODEL_CONTEXT_WINDOW_MAX} for runtime: bottega`,
+      runtime,
+    );
+  }
 
   const parsedModel = parseStrictModelConfig(runtime, raw.model);
   if (typeof parsedModel === "string") return runtimeConfigError("invalid_model", parsedModel, runtime);
@@ -911,7 +943,13 @@ export function parseRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeC
         : "invalid_provider";
     return runtimeConfigError(reason, provider, runtime, rawProviderKind);
   }
-  if (runtime === "builtin" && provider?.kind === "preset") {
+  // Bottega selects a preset provider's model from the catalog alone: a typed
+  // id (task #10) is Built-in's, registered by its launch, and bottega's
+  // catalog would not know it.
+  if (runtime === "bottega" && provider?.kind === "preset" && model.kind === "custom") {
+    return runtimeConfigError("invalid_model", "runtimeConfig.model.kind custom is not supported for Bottega preset providers", runtime, rawProviderKind);
+  }
+  if ((runtime === "builtin" || runtime === "bottega") && provider?.kind === "preset") {
     if (model.kind === "custom" && isBuiltInRuntimeCustomModelPresetProviderId(provider.providerId)) {
       model = normalizeBuiltInPresetCustomModel(provider.providerId, model);
     }
@@ -924,7 +962,7 @@ export function parseRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeC
       return { ...result, trace: { ...result.trace, provider_id: provider.providerId, model_kind: model.kind, model_id: model.id } };
     }
   }
-  if (runtime === "builtin" && provider?.kind === "gateway" && model.kind !== "custom") {
+  if ((runtime === "builtin" || runtime === "bottega") && provider?.kind === "gateway" && model.kind !== "custom") {
     const result = runtimeConfigError("invalid_model", "runtimeConfig.model.kind preset is not supported for Built-in gateway providers", runtime, rawProviderKind);
     return {
       ...result,
@@ -982,6 +1020,7 @@ export function parseRuntimeConfig(input: RuntimeConfigHydrationInput): RuntimeC
     reasoningEffort: gatedReasoningEffort,
     loadLocalPlugins: loadLocalPlugins as boolean | undefined,
     codexAccess: codexAccess as CodexAccess | undefined,
+    context: context as number | undefined,
     envVars: stripControlledRuntimeEnvVars(runtime, envVars),
     command,
   });
@@ -1127,12 +1166,13 @@ export function runtimeConfigToLaunchFields(config: RuntimeConfig): RuntimeConfi
  * Env vars that give an agent its own credentials instead of the machine's
  * shared sign-in: a credential home (QWEN_HOME moves ~/.qwen; Qoder's
  * QODER(CN)_CONFIG_DIR_NAME renames ~/.qoder) or a key passed directly.
+ * Null: the runtime's agents never run on a machine-shared credential.
  */
-const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly string[]>> = {
+const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly string[] | null>> = {
   // ANTHROPIC_API_KEY is not here: Raft scrubs it from a Claude agent's env
   // (CONTROLLED_RUNTIME_ENV_KEYS); an own key is a custom provider instead.
-  claude: ["CLAUDE_CONFIG_DIR", "ANTHROPIC_AUTH_TOKEN"],
-  codex: ["CODEX_HOME", "OPENAI_API_KEY"],
+  claude: ["CLAUDE_CONFIG_DIR", ...RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV.claude],
+  codex: ["CODEX_HOME", ...RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV.codex],
   // Kimi Code keeps OAuth/config under $KIMI_CODE_HOME (~/.kimi-code);
   // KIMI_MODEL_NAME (`applyEnvModelConfig`), API keys, and custom OAuth/API host
   // overrides (which select a separate hashed token slot) bypass the shared sign-in.
@@ -1164,6 +1204,16 @@ const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly 
   // its own DEEPSEEK_API_KEY runs on it unless the Computer's dsh has a key
   // saved, which Raft cannot tell, so it is treated as on its own credential.
   dsh: ["DSH_HOME", "DEEPSEEK_API_KEY"],
+  // Bottega: each agent gets its own BOTTEGA_HOME and its provider key from
+  // Raft (the daemon's bottegaProviderHome.ts), never the Computer's
+  // ~/.bottega, so no agent runs on a shared one.
+  bottega: null,
+  // Meta Muse Code keeps its OAuth sign-in under $XDG_CONFIG_HOME/muse/auth.json
+  // (~/.config/muse by default) and also reads META_API_KEY directly.
+  muse: ["XDG_CONFIG_HOME", "META_API_KEY"],
+  // Devin CLI keeps its native sign-in under $XDG_DATA_HOME/devin/credentials.toml
+  // (~/.local/share/devin by default) and reads WINDSURF_API_KEY directly.
+  devin: ["XDG_DATA_HOME", "WINDSURF_API_KEY"],
 };
 
 /**
@@ -1178,10 +1228,12 @@ const RUNTIME_CREDENTIAL_HOME_ENV: Readonly<Record<RuntimeAuthRuntime, readonly 
 export function sharedCredentialsAuthRuntime(input: RuntimeConfigHydrationInput): RuntimeAuthRuntime | null {
   const authRuntime = runtimeAuthRuntimeFor(input.runtime || "claude");
   if (!authRuntime) return null;
+  const ownHomeEnv = RUNTIME_CREDENTIAL_HOME_ENV[authRuntime];
+  if (!ownHomeEnv) return null;
   const config = hydrateRuntimeConfig(input);
   if (config.provider && config.provider.kind !== "default") return null;
   const agentEnv = runtimeConfigToLaunchFields(config).envVars ?? {};
-  for (const name of ["HOME", ...RUNTIME_CREDENTIAL_HOME_ENV[authRuntime]]) {
+  for (const name of ["HOME", ...ownHomeEnv]) {
     const value = agentEnv[name];
     if (typeof value === "string" && value.trim().length > 0) return null;
   }
@@ -1193,8 +1245,9 @@ export function sharedCredentialsAuthRuntime(input: RuntimeConfigHydrationInput)
  * `provider` (Codex, Claude), for the Computer's per-folder usage read: only
  * `HOME` and the folder key (CODEX_HOME / CLAUDE_CONFIG_DIR), as the agent
  * sets them. Null for an agent on another runtime, on its own (non-default)
- * provider, with an API key (OPENAI_API_KEY / ANTHROPIC_AUTH_TOKEN; no
- * signed-in account), or setting neither: it reads the default account.
+ * provider, with a direct credential env (OPENAI_API_KEY / ANTHROPIC_AUTH_TOKEN
+ * / CLAUDE_CODE_OAUTH_TOKEN / CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR; no
+ * on-disk signed-in account folder), or setting neither: it reads the default account.
  */
 export function runtimeAccountUsageAccountHomeEnv(provider: RuntimeAccountUsageFolderProvider, input: RuntimeConfigHydrationInput): Record<string, string> | null {
   if (runtimeAuthRuntimeFor(input.runtime || "claude") !== provider) return null;
@@ -1205,7 +1258,7 @@ export function runtimeAccountUsageAccountHomeEnv(provider: RuntimeAccountUsageF
     const value = agentEnv[name];
     return typeof value === "string" && value.trim().length > 0 ? value : null;
   };
-  if (set(RUNTIME_ACCOUNT_USAGE_API_KEY_ENV[provider])) return null;
+  if (RUNTIME_ACCOUNT_USAGE_DIRECT_CREDENTIAL_ENV[provider].some((name) => set(name) !== null)) return null;
   const env: Record<string, string> = {};
   for (const name of runtimeAccountUsageFolderEnvNames(provider)) {
     const value = set(name);

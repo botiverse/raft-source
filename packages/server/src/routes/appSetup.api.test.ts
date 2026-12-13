@@ -3,8 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { test as nativeTest } from "vitest";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { fileURLToPath } from "node:url";
 import { openTestApp } from "../test/integration/app";
 import { createApiTest } from "../test/integration/apiTest";
@@ -219,7 +218,7 @@ nativeTest.skipIf(!process.env.APP_SETUP_TEST_DATABASE_URL)("native PG: migrated
     await control.query(`CREATE DATABASE "${name}"`); created = true;
     root.pathname = `/${name}`;
     client = new pg.Client({ connectionString: root.toString() }); await client.connect();
-    await migrate(drizzle(client), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) });
+    await migrateRealPgTestDatabase({ client, connectionString: root.toString() }, fileURLToPath(new URL("../../drizzle", import.meta.url)));
     app = await openTestApp(root.toString(), 0);
     const f = await fixture(app.baseUrl);
     const responses = await Promise.all(Array.from({ length: 8 }, () => f.report(1, "complete")));

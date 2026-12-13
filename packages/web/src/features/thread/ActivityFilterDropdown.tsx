@@ -24,9 +24,6 @@ export function ActivityFilterDropdown({ activeFilter, onChange, toAnswerOn, toA
       <DropdownMenuTrigger
         ref={triggerRef}
         data-testid="inbox-filter-button"
-        // Open, the outlined trigger takes its hover fill, like any
-        // button whose popup is open (mockup s1-option-a).
-        className="data-popup-open:bg-fill-medium"
         render={<PickerTriggerButton type="button" />}
       >
         <ListFilter aria-hidden data-icon="inline-start" />

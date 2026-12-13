@@ -1,6 +1,9 @@
-import { markBootMilestone } from "../boot/bootTiming";
+import api from "../api/client";
+import { markBootMilestone, noteBootWindowRead } from "../boot/bootTiming";
 import { forgetScroll, recallPersistedScrollMessageId } from "../components/message/messageTimelineShared";
 import { currentMessageWindowRequestGeneration, latestPageLanded, useMessageStore } from "./messageStore";
+import { latestPageRequest, messageWindowRequest } from "./messagePagePrefetch";
+import type { HeldReadRequest } from "./heldRead";
 import type { ChannelWindowLoadOptions } from "./messageStore";
 import { useServerStore } from "./serverStore";
 
@@ -14,6 +17,16 @@ export function channelWindowChoice(channelId: string, focusMessageId: string | 
   if (focusMessageId) return { kind: "message", messageId: focusMessageId };
   const persistedId = recallPersistedScrollMessageId(`channel:${channelId}`);
   return persistedId ? { kind: "remembered", messageId: persistedId } : { kind: "latest" };
+}
+
+/** The read the loader opening this window sends (loadMessages, loadMessageContext, loadMessageWindowSilent). */
+export function channelWindowRequest(channelId: string, choice: ChannelWindowChoice): HeldReadRequest {
+  return choice.kind === "latest" ? latestPageRequest(channelId) : messageWindowRequest(channelId, choice.messageId);
+}
+
+/** That read's URL as the API client writes it (the boot script's list and boot timing key reads by it). */
+export function channelWindowReadUrl(request: HeldReadRequest): string {
+  return api.getUri({ url: request.url, ...request.config });
 }
 
 /** The window most recently opened, while its load is under way. */
@@ -65,7 +78,10 @@ export function openChannelWindow(
   if (kept?.key === key && choice.kind === "latest" && !options.preload && keptPreloadUsable(kept)) return kept.load;
   const timed = !firstOpenTimed;
   firstOpenTimed = true;
-  if (timed) markBootMilestone("messages_sent");
+  if (timed) {
+    markBootMilestone("messages_sent");
+    noteBootWindowReadFor(channelId, choice);
+  }
   const load = choice.kind === "message"
     ? store.loadMessageContext(channelId, choice.messageId, loadOptions)
     : choice.kind === "remembered"
@@ -81,6 +97,15 @@ export function openChannelWindow(
   }) };
   latest = entry;
   return entry.load;
+}
+
+/** Boot timing's prefetch_used: the URL this window's loader reads (loadMessages, loadMessageContext, loadMessageWindowSilent). */
+function noteBootWindowReadFor(channelId: string, choice: ChannelWindowChoice): void {
+  try {
+    noteBootWindowRead(channelWindowReadUrl(channelWindowRequest(channelId, choice)), choice.kind);
+  } catch {
+    // Telemetry only.
+  }
 }
 
 function keptPreloadUsable(kept: { channelId: string; settledAt: number; generation: number }): boolean {

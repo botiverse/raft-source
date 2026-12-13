@@ -11,9 +11,13 @@ import { useThreadStore } from "../../store/threadStore";
 import { StatusBadge } from "./StatusBadge";
 import { TaskAssignee } from "./TaskAssignee";
 import { TASK_STATUS_UI } from "./taskStatusUi";
-import { formatTaskConversationRef } from "../../utils/taskConversation";
+import { formatTaskConversationRef, taskConversationLabel } from "../../utils/taskConversation";
+import { useChannelDisplayNameOf } from "../agent/channelDisplayName";
+import { useDmPeerNameLookup } from "./useTaskConversationRef";
 import { useLoungeRefNameLookup } from "../agent/agentLounge";
 import { hasOwnConversation } from "./taskReplyCount";
+import { WaitingOnYouTag } from "../thread/WaitingOnYouTag";
+import { useToAnswerWaitingInTask } from "../../store/toAnswerWaiting";
 import {
   COMPACT_LIST_BLEED,
   COMPACT_LIST_BOXED,
@@ -31,6 +35,8 @@ import {
 } from "./compactRow";
 import { LONG_PRESS_OWNER_PROPS } from "../../lib/longPressOwner";
 import { foldCompletedTasks } from "./taskDoneFold";
+import { taskObjectRefOf } from "./openTaskObject";
+import { useObjectDragSource } from "../../workspace/objectDragSource";
 
 /**
  * The tasks created from a message, rendered under it (task v2): one row per
@@ -77,9 +83,10 @@ export interface TaskChipListProps {
    *  (breaking anywhere), so a row never outgrows the list (Raft DS › Table,
    *  stdrc 11-10: no sideways scroll). Elsewhere it stays one line, cut. */
   wrapTitle?: boolean;
-  /** The thread's list (its first message, and the head's pull-down): while
-   *  any task is still open, Done and Closed fold into one "2 completed" row
-   *  after the open ones, opened in place (#triage:#659). */
+  /** The list under a message (any timeline: channel, DM, thread) and the
+   *  thread head's pull-down: while any task is still open, Done and Closed
+   *  fold into one "2 completed" row after the open ones, opened in place
+   *  (#triage:#659, #761). */
   foldDone?: boolean;
   testId?: string;
 }
@@ -114,6 +121,8 @@ interface TaskRowContentProps {
   renderTime?: (task: Task) => ReactNode;
   wrapTitle: boolean;
   loungeAgentName: string | null;
+  /** A DM task's peer (`dm:@peer:#7`), with showChannel. */
+  dmPeerName: string | null;
 }
 
 function TaskRowContent({
@@ -127,6 +136,7 @@ function TaskRowContent({
   renderTime,
   wrapTitle,
   loungeAgentName,
+  dmPeerName,
 }: TaskRowContentProps) {
   const { formatMessage } = useIntl();
   const count = hasOwnConversation(task) ? task.conversationReplyCount ?? 0 : 0;
@@ -137,11 +147,16 @@ function TaskRowContent({
   const assignee = !showAssignee || !assigned ? null : renderAssignee ? renderAssignee(task) : <TaskAssignee task={task} />;
   const unassigned = showAssignee && showUnassigned && !assigned;
   const statusLabel = formatMessage({ id: TASK_STATUS_UI[task.status].labelId });
+  // A channel task names its channel: `#name`, a Lounge by its agent (never its slug).
+  const channelPlace = useChannelDisplayNameOf(showChannel && task.channelType !== "dm" && task.channelName
+    ? { id: task.channelId, name: task.channelName.replace(/^#/, "") }
+    : null);
+  const conversationLabel = channelPlace?.label ?? taskConversationLabel(task, dmPeerName);
   return (
     <>
       {showChannel ? (
         <span className={COMPACT_ROW_MONO} data-testid="message-task-chip-number">
-          <span className="@max-md/tasks:hidden">{formatTaskConversationRef({ ...task, loungeAgentName })}</span>
+          <span className="@max-md/tasks:hidden">{formatTaskConversationRef({ ...task, loungeAgentName, dmPeerName })}</span>
           <span className="@min-md/tasks:hidden">{taskNumberLabel(task.taskNumber)}</span>
         </span>
       ) : (
@@ -170,9 +185,9 @@ function TaskRowContent({
         data-testid="message-task-chip-meta"
         data-row-mark={!assignee && !unassigned && !showStatus && !showChannel && !renderTime ? "" : undefined}
       >
-        {showChannel && task.channelName ? (
+        {showChannel && conversationLabel ? (
           <span className={`${COMPACT_ROW_MONO} @min-md/tasks:hidden`} data-testid="message-task-chip-channel">
-            {channelLabel(task.channelName)}
+            {conversationLabel}
           </span>
         ) : null}
         {unassigned ? (
@@ -208,8 +223,11 @@ const PlainTaskRow = memo(function PlainTaskRow({
 }) {
   const { formatMessage } = useIntl();
   const handleClick = useCallback(() => onOpenTask(task), [onOpenTask, task]);
+  // Under a message, dragged into the workspace tabs shell's panes, it takes the task its click opens (useOpenTask).
+  const dragSource = useObjectDragSource(useMemo(() => ({ ref: taskObjectRefOf(task), title: task.title }), [task]));
   return (
     <button
+      ref={dragSource}
       type="button"
       onClick={handleClick}
       aria-current={current ? "true" : undefined}
@@ -246,6 +264,7 @@ function TaskChipListInner({
   foldDone = false,
 }: TaskChipListProps) {
   const loungeRefName = useLoungeRefNameLookup();
+  const dmPeerNameOf = useDmPeerNameLookup();
   const [doneOpen, setDoneOpen] = useState(false);
   const toggleDone = useCallback(() => setDoneOpen((open) => !open), []);
   // Not with selection (the Tasks page): its rows select, and the folded rows are plain ones.
@@ -286,6 +305,7 @@ function TaskChipListInner({
               renderTime={renderTime}
               wrapTitle={wrapTitle}
               loungeAgentName={loungeAgentName}
+              dmPeerName={showChannel ? dmPeerNameOf(task.channelId) : null}
             />
           );
         }
@@ -304,6 +324,7 @@ function TaskChipListInner({
             renderTime={renderTime}
             wrapTitle={wrapTitle}
             loungeAgentName={loungeAgentName}
+            dmPeerName={showChannel ? dmPeerNameOf(task.channelId) : null}
           />
         );
       })}
@@ -325,6 +346,7 @@ function TaskChipListInner({
               renderTime={renderTime}
               wrapTitle={wrapTitle}
               loungeAgentName={showChannel ? loungeRefName(task.channelId) : null}
+              dmPeerName={showChannel ? dmPeerNameOf(task.channelId) : null}
             />
           )) : null}
         </>
@@ -457,6 +479,8 @@ const SelectableTaskRow = memo(function SelectableTaskRow({
       className={COMPACT_ROW_SELECTABLE}
       data-selected={selected ? "" : undefined}
       data-current={current && !selected ? "" : undefined}
+      // Selecting, or this row selected: on a touch screen its box's gutter is there only then (COMPACT_ROW_SELECT_GUTTER).
+      data-selecting={selecting || selected ? "" : undefined}
       data-testid="tasks-page-row"
       // A hold selects the row: the tooltips inside leave it alone (DS Tooltip › Touch screens).
       {...LONG_PRESS_OWNER_PROPS}
@@ -553,9 +577,12 @@ function ReplyCount({ count, task }: { count: number; task: Task }) {
     const index = unreadTaskThreadsOf(s.followedThreads);
     return (conversationChannelId !== null && index.byChannel.has(conversationChannelId)) || index.byTask.has(taskId);
   });
+  // Cards in the task's conversation still waiting on the reader (To answer, #raft-architecture:#65): a tag after the count.
+  const waiting = useToAnswerWaitingInTask(task);
+  const waitingTag = <WaitingOnYouTag count={waiting} className="self-center" data-testid="message-task-chip-waiting-on-you" />;
   // No count to show but something unread (the count lags, or only what it
   // leaves out is new): the pixel alone, so the task is still findable.
-  if (count <= 0 && !unread) return null;
+  if (count <= 0 && !unread) return waitingTag;
   const label = count <= 0
     ? formatMessage({ id: "task.chip.unreadOnly" })
     : formatMessage({ id: unread ? "task.chip.replyCountUnread" : "task.chip.replyCount" }, { count });
@@ -563,21 +590,24 @@ function ReplyCount({ count, task }: { count: number; task: Task }) {
   // group aligns its items on the baseline), and the pixel and the icon, marks
   // inside that run, are centred on its x-height (vertical-align: middle).
   return (
-    <span
-      className="shrink-0 whitespace-nowrap font-mono text-mono-meta text-foreground-hint"
-      data-testid="message-task-chip-replies"
-      data-unread={unread || undefined}
-      aria-label={label}
-      title={label}
-    >
-      {unread ? <span aria-hidden className="mr-1 inline-block size-1.5 bg-attention align-middle" data-testid="message-task-chip-unread" /> : null}
-      {count > 0 ? (
-        <>
-          <ThreadIcon aria-hidden className="mr-1 inline-block size-3 align-middle" />
-          {count}
-        </>
-      ) : null}
-    </span>
+    <>
+      <span
+        className="shrink-0 whitespace-nowrap font-mono text-mono-meta text-foreground-hint"
+        data-testid="message-task-chip-replies"
+        data-unread={unread || undefined}
+        aria-label={label}
+        title={label}
+      >
+        {unread ? <span aria-hidden className="mr-1 inline-block size-1.5 bg-attention align-middle" data-testid="message-task-chip-unread" /> : null}
+        {count > 0 ? (
+          <>
+            <ThreadIcon aria-hidden className="mr-1 inline-block size-3 align-middle" />
+            {count}
+          </>
+        ) : null}
+      </span>
+      {waitingTag}
+    </>
   );
 }
 
@@ -585,10 +615,6 @@ function ReplyCount({ count, task }: { count: number; task: Task }) {
  *  literal-disposition guard does not count it. */
 function taskNumberLabel(taskNumber: number): string {
   return `#${taskNumber}`;
-}
-
-function channelLabel(channelName: string): string {
-  return `#${channelName.replace(/^#/, "")}`;
 }
 
 export { ReplyCount as TaskReplyCount };

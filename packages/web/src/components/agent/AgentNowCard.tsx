@@ -13,6 +13,7 @@ import { calendarDayKey } from "../../utils/timeFormatting";
 import { formatTurnActions, formatTurnDuration, turnProblemCount } from "./AgentActivityOverview";
 import type { RunningTurnView, TurnSummaryView } from "./AgentActivityOverview";
 import { formatCompactTrigger } from "./compactTrigger";
+import { useChannelDisplayName } from "./channelDisplayName";
 
 /**
  * A clock time today, else a short date and time: a turn three days ago is
@@ -55,6 +56,7 @@ export function AgentNowCard({ agentId, turns, running, status, onOpenActivity, 
 }) {
   const intl = useIntl();
   const { formatMessage } = intl;
+  const nameChannel = useChannelDisplayName();
   const turnTime = useTurnTime();
   const current = useAgentCurrentActivityState(agentId);
   const activity = current?.activity ?? "offline";
@@ -71,7 +73,7 @@ export function AgentNowCard({ agentId, turns, running, status, onOpenActivity, 
   const focus = running ?? last;
   const focusLine = focus
     ? formatMessage({ id: running ? "agent.now.thisTurn" : "agent.now.lastTurn" }, {
-      trigger: <span key="trigger">{formatCompactTrigger(formatMessage, focus.trigger) ?? formatMessage({ id: "agent.now.trigger.unknown" })}</span>,
+      trigger: <span key="trigger">{formatCompactTrigger(formatMessage, focus.trigger, nameChannel) ?? formatMessage({ id: "agent.now.trigger.unknown" })}</span>,
       actions: formatTurnActions(intl, focus.actions, focus.messagesSent),
     })
     : null;
@@ -138,7 +140,8 @@ function TurnRowBadges({ turn }: { turn: TurnSummaryView }) {
 
 function RecentTurnRow({ turn, turnTime }: { turn: TurnSummaryView; turnTime: (ms: number) => string }) {
   const intl = useIntl();
-  const trigger = formatCompactTrigger(intl.formatMessage, turn.trigger);
+  const nameChannel = useChannelDisplayName();
+  const trigger = formatCompactTrigger(intl.formatMessage, turn.trigger, nameChannel);
   return (
     // Nothing is cut off: what does not fit on the line moves to the next one
     // (a badge as a whole), indented under the text, not under the time. The

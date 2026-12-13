@@ -11,17 +11,20 @@ const SPINNER_DELAY_MS = 1_000;
  * Pro and Add seats show the same status (cindyz, 2026-10-27), so it lives
  * here once. A title, a sentence, and what to do next (a link back to
  * Stripe's page). `failed` (a declined card) reads as an error, not a wait:
- * a danger icon and title instead of the spinner (Kirby).
+ * a danger icon and title instead of the spinner (Kirby). `note`: a second
+ * line of the body, in its style (an earlier checkout page that no longer works).
  */
 export default function BillingWaiting({
   title,
   body,
+  note,
   failed = false,
   testId,
   children,
 }: {
   title: string;
   body: string;
+  note?: string;
   failed?: boolean;
   testId: string;
   children?: ReactNode;
@@ -30,7 +33,10 @@ export default function BillingWaiting({
     <div role="status" className="flex flex-col items-center justify-center gap-3 px-8 py-6 text-center" data-testid={testId}>
       {failed ? <TriangleAlert size={24} className="text-danger-strong" aria-hidden="true" /> : <DelayedSpinner label={title} />}
       <p className={`text-subhead font-bold ${failed ? "text-danger-strong" : "text-foreground"}`}>{title}</p>
-      <p className="max-w-xs text-callout text-foreground-muted">{body}</p>
+      <p className="max-w-xs text-callout text-foreground-muted">
+        {body}
+        {note ? <span className="mt-2 block" data-testid={`${testId}-note`}>{note}</span> : null}
+      </p>
       {children}
     </div>
   );

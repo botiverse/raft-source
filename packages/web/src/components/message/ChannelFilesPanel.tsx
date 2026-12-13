@@ -24,6 +24,8 @@ import {
 } from "./attachmentPreview";
 import { openDocumentPreview } from "./openDocumentPreview";
 import { openMediaPreview } from "./openMediaPreview";
+import { fileObjectRef } from "./fileObjectRef";
+import { openObjectInShell } from "../../workspace/openObject";
 import {
   ChannelFilesPanelFileRow,
   isPreviewableImage,
@@ -239,6 +241,8 @@ export default function ChannelFilesPanel({ channel, variant = "card" }: { chann
   // browser decide whether it can render them inline.
   const openPreview = useCallback(async (file: ChannelFileEntry) => {
     const attachment = fileToMessageAttachment(file);
+    // A document or an HTML file opens as a workspace tab with the shell on (#proj-workspace:#487); else, as today.
+    if (!isObjectWindow && openObjectInShell(fileObjectRef(attachment), { from: "panel" })) return;
     if (isPreviewableImage(file)) {
       if (isObjectWindow) void raiseMainWindow();
       useImageLightboxStore.getState().open(

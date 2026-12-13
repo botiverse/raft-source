@@ -48,6 +48,12 @@ export interface ThreadReplyPreview {
    * never replaces a full copy (`replacesReplyContent`).
    */
   truncated?: true;
+  /**
+   * The reply's visible attachments; servers leave it out when there are none
+   * (and older servers always). The row labels them in the viewer's language
+   * (InlineThreadReplies.tsx), beside or instead of `preview`.
+   */
+  attachmentCount?: number;
 }
 
 export interface ThreadRepliesSnapshotOptions {
@@ -236,7 +242,11 @@ export function replacesReplyContent(incoming: ReplyContent, existing: ReplyCont
 /** Edit an already retained reply; never insert, reorder or change counts. */
 export function applyThreadReplyUpdate(
   scope: ThreadRepliesScope,
-  update: { messageId: string; seq: number; preview: string; updatedAt: string; cardRevision?: number },
+  update: {
+    messageId: string; seq: number; preview: string; updatedAt: string; cardRevision?: number;
+    /** The message's attachments now, when the update carries them; absent leaves the count as it was. */
+    attachmentCount?: number;
+  },
 ): ThreadRepliesScope {
   const version = Date.parse(update.updatedAt);
   if (!Number.isFinite(version)) return scope;
@@ -245,11 +255,25 @@ export function applyThreadReplyUpdate(
   // RFC 082: an older card revision never replaces a newer one, whatever its updatedAt (the conversation's rows' rule).
   if (!existing || isOlderCardRevision(existing.cardRevision, update.cardRevision)) return scope;
   // The update is the message's own content: full, so it also completes a cut preview of the same version.
-  if (!replacesReplyContent({ updatedAt: update.updatedAt, createdAt: existing.createdAt }, existing)) return scope;
-  const { truncated: _cut, ...full } = existing;
+  const replacesContent = replacesReplyContent({ updatedAt: update.updatedAt, createdAt: existing.createdAt }, existing);
+  // An attachment revoked leaves the words (and maybe their version) as they
+  // were: a copy no older than the row's still corrects the count.
+  const countChanged = update.attachmentCount !== undefined
+    && update.attachmentCount !== (existing.attachmentCount ?? 0)
+    && version >= threadReplyContentVersion(existing);
+  if (!replacesContent && !countChanged) return scope;
   const replies = [...scope.replies];
-  replies[index] = { ...full, preview: update.preview, updatedAt: update.updatedAt,
-    ...(update.cardRevision === undefined ? {} : { cardRevision: update.cardRevision }) };
+  let next: ThreadReplyPreview = existing;
+  if (replacesContent) {
+    const { truncated: _cut, ...full } = existing;
+    next = { ...full, preview: update.preview, updatedAt: update.updatedAt,
+      ...(update.cardRevision === undefined ? {} : { cardRevision: update.cardRevision }) };
+  }
+  if (update.attachmentCount !== undefined) {
+    const { attachmentCount: _count, ...rest } = next;
+    next = update.attachmentCount > 0 ? { ...rest, attachmentCount: update.attachmentCount } : rest;
+  }
+  replies[index] = next;
   return { ...scope, replies };
 }
 

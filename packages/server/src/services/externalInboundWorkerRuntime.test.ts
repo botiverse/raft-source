@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { vi } from "vitest";
 
 import type { Database } from "../db/index";
 import {
@@ -101,4 +102,138 @@ test("durable Slack fanout reports all worker failures and observer errors", asy
   });
   successes.start(); await allObserved; await successes.stop();
   assert.equal(count, 5); assert.deepEqual(observedErrors, [observerFailure]);
+});
+
+test("one slow successful claim disperses two replicas, then all five lanes return to the normal cadence", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  const entropy = vi.spyOn(Math, "random").mockReturnValueOnce(0).mockReturnValueOnce(0.75);
+  const replica = (name: string) => {
+    let first = true;
+    const claims = vi.fn(async () => {
+      if (first) {
+        first = false;
+        await new Promise<void>(resolve => setTimeout(resolve, 300));
+      }
+      return null;
+    });
+    return { claims, runtime: createExternalInboundWorkerRuntime({
+      db: { transaction: claims } as unknown as Database, leaseOwner: name, durableSlackMode: true,
+      dependencies: { now: () => NOW } as ExternalInboundWorkerDependencies,
+    }) };
+  };
+  const a = replica("first");
+  const b = replica("second");
+  try {
+    a.runtime.start(); b.runtime.start();
+    // A clock correction while the claim is waiting must not hide its 300 ms duration.
+    await vi.advanceTimersByTimeAsync(0);
+    vi.setSystemTime(new Date(NOW.getTime() - 60_000));
+    await vi.advanceTimersByTimeAsync(300);
+    assert.deepEqual([a.claims.mock.calls.length, b.claims.mock.calls.length], [5, 5]);
+    a.runtime.tick(); b.runtime.tick();
+    await vi.advanceTimersByTimeAsync(1_999);
+    assert.deepEqual([a.claims.mock.calls.length, b.claims.mock.calls.length], [5, 5]);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.deepEqual([a.claims.mock.calls.length, b.claims.mock.calls.length], [10, 5]);
+    await vi.advanceTimersByTimeAsync(1_500);
+    assert.deepEqual([a.claims.mock.calls.length, b.claims.mock.calls.length], [15, 10]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    assert.deepEqual([a.claims.mock.calls.length, b.claims.mock.calls.length], [20, 15]);
+  } finally {
+    await a.runtime.stop(); await b.runtime.stop();
+    entropy.mockRestore(); vi.useRealTimers();
+  }
+});
+
+test("pool acquisition timeouts back off once per round, with a cap, and the first healthy round resets the delay", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  const entropy = vi.spyOn(Math, "random").mockReturnValue(0);
+  let unavailable = true;
+  const claims = vi.fn(async () => {
+    if (unavailable) throw new Error("timeout exceeded when trying to connect");
+    return null;
+  });
+  const errors = vi.fn();
+  const runtime = createExternalInboundWorkerRuntime({
+    db: { transaction: claims } as unknown as Database, leaseOwner: "busy-pool", durableSlackMode: true,
+    dependencies: { now: () => NOW } as ExternalInboundWorkerDependencies, onError: errors,
+  });
+  try {
+    runtime.start();
+    await vi.advanceTimersByTimeAsync(0);
+    for (const delay of [2_000, 4_000, 8_000, 15_000, 15_000]) {
+      const before = claims.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      runtime.tick();
+      assert.equal(claims.mock.calls.length, before, "no lane acquires a connection while cooling down");
+      await vi.advanceTimersByTimeAsync(1);
+      assert.equal(claims.mock.calls.length, before + 5);
+    }
+    assert.equal(errors.mock.calls.length, 30);
+    unavailable = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    assert.equal(claims.mock.calls.length, 35);
+    unavailable = true;
+    await vi.advanceTimersByTimeAsync(1_000);
+    assert.equal(claims.mock.calls.length, 40);
+    await vi.advanceTimersByTimeAsync(2_000);
+    assert.equal(claims.mock.calls.length, 45, "starts again at the first backoff step");
+    await runtime.stop();
+    await vi.advanceTimersByTimeAsync(30_000);
+    assert.equal(claims.mock.calls.length, 45, "stopping cancels a pending retry");
+  } finally {
+    await runtime.stop(); entropy.mockRestore(); vi.useRealTimers();
+  }
+});
+
+test("a wall-clock adjustment cannot extend or cut short a pool timeout's cooldown", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  const entropy = vi.spyOn(Math, "random").mockReturnValue(0);
+  const claims = vi.fn(async () => null);
+  const runtime = createExternalInboundWorkerRuntime({
+    db: { transaction: claims } as unknown as Database, leaseOwner: "adjusted-clock", durableSlackMode: true,
+    dependencies: { now: () => NOW } as ExternalInboundWorkerDependencies,
+  });
+  try {
+    claims.mockRejectedValueOnce(new Error("timeout exceeded when trying to connect"));
+    runtime.start();
+    await vi.advanceTimersByTimeAsync(0);
+    assert.equal(claims.mock.calls.length, 5);
+    vi.setSystemTime(new Date(NOW.getTime() + 60_000));
+    runtime.tick();
+    await vi.advanceTimersByTimeAsync(1_999);
+    assert.equal(claims.mock.calls.length, 5, "a clock step forward must not admit a claim early");
+    vi.setSystemTime(new Date(NOW.getTime() - 60_000));
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(claims.mock.calls.length, 10, "retry after two elapsed seconds despite the clock step back");
+    await vi.advanceTimersByTimeAsync(1_000);
+    assert.equal(claims.mock.calls.length, 15, "healthy polling resumes");
+  } finally {
+    await runtime.stop(); entropy.mockRestore(); vi.useRealTimers();
+  }
+});
+
+test("a failed rollout-policy read also backs off before querying the database again", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(NOW);
+  const entropy = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  const policy = vi.fn(() => { throw new Error("database connection temporarily unavailable"); });
+  const claim = vi.fn();
+  const worker = createExternalInboundWorkerRuntime({
+    db: { transaction: claim } as unknown as Database, slackRolloutDb: { select: policy } as unknown as Database,
+    leaseOwner: "rollout", dependencies: { now: () => NOW } as ExternalInboundWorkerDependencies,
+  });
+  try {
+    worker.start();
+    await vi.advanceTimersByTimeAsync(2_999);
+    assert.equal(policy.mock.calls.length, 1);
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(policy.mock.calls.length, 2);
+    assert.equal(claim.mock.calls.length, 0);
+  } finally {
+    await worker.stop(); entropy.mockRestore(); vi.useRealTimers();
+  }
 });

@@ -94,20 +94,14 @@ announcementRouter.post("/:id/dismiss", requireAuth, requireVerified, async (req
     refuse(res, 401, ANNOUNCEMENT_SESSION_REQUIRED_REFUSAL);
     return;
   }
+  // server_id no longer decides anything (a dismissal is a fact about the
+  // reader, see `dismiss`); clients still send it, so it is still validated.
   const rawServer = req.query.server_id;
   if (rawServer !== undefined && (typeof rawServer !== "string" || !UUID_RE.test(rawServer))) {
     refuse(res, 400, ANNOUNCEMENT_SERVER_ID_INVALID_REFUSAL);
     return;
   }
-  const serverId = typeof rawServer === "string" ? asServerId(rawServer.toLowerCase()) : undefined;
-  const ok = await announcementService.dismiss(
-    userId,
-    req.params.id as string,
-    undefined,
-    serverId,
-    parseRaftAppClient(req.get("user-agent")),
-    announcementService.announcementRulePlatform(requestClientPlatform(req.get("x-raft-client-platform"), req.get("user-agent"))),
-  );
+  const ok = await announcementService.dismiss(userId, req.params.id as string);
   if (!ok) {
     refuse(res, 404, { code: "announcement_not_found", error: "Announcement not found" });
     return;

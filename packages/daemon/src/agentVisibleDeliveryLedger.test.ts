@@ -685,7 +685,7 @@ test("Agent Lounge: thread keys, parsed targets, attachment kinds and delegation
   assert.equal(classifySendAttachmentTargetKind("lounge:@ops:abcd1234"), "thread");
   assert.equal(classifySendAttachmentTargetKind("lounge:@ops:#7"), "task");
 
-  assert.deepEqual(parseDelegationObject({ target: "lounge:@Ops:ABCD1234" }), { ok: true, object: { kind: "thread", target: "lounge:@ops:abcd1234" } });
+  assert.deepEqual(parseDelegationObject({ target: "lounge:@Ops:ABCD1234" }), { ok: true, object: { kind: "thread", target: "lounge:@ops:abcd1234", name: "lounge:@Ops:abcd1234" } });
   assert.deepEqual(parseDelegationObject({ target: "lounge:@ops" }), { ok: false, reason: "top_level" });
   assert.deepEqual(parseDelegationObject({ target: "lounge:@ops:#7", taskSourceMessageId: "deadbeef-0000" }), {
     ok: true,

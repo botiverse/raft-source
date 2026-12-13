@@ -25,6 +25,7 @@ import {
 } from "./attachmentPreview";
 import type { DocumentAttachmentPreview } from "./attachmentPreview";
 import { DocumentAttachmentPreviewModal } from "./attachmentPreviewChunk";
+import { fetchReadOnlyTextResponse } from "./readOnlyAttachmentUrl";
 import { showToast } from "../toastBridge";
 import { desktopDownloads, saveUrl } from "../../utils/desktopDownloads";
 
@@ -87,8 +88,8 @@ async function fetchReadOnlyText(
   maxBytes: number,
   { truncate = false }: { truncate?: boolean } = {},
 ): Promise<{ text: string; truncated: boolean; byteLength: number } | "too_large" | null> {
-  const response = await fetch(url, { credentials: "omit" });
-  if (!response.ok) return null;
+  const response = await fetchReadOnlyTextResponse(url);
+  if (!response) return null;
   const declaredLength = Number(response.headers.get("content-length"));
   if (!truncate && Number.isFinite(declaredLength) && declaredLength > maxBytes) return "too_large";
   const reader = response.body?.getReader();

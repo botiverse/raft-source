@@ -1,12 +1,14 @@
 /**
- * An App's developer-declared profile fields that people read on its detail
- * page: a privacy policy link, where to get help, and up to three example
- * requests ("Try asking"). Not prompt text: no agent's system prompt carries
- * them, so they take effect as saved, like the homepage URL. One validator for
- * every write path (the Web editor's create and PATCH, an agent's
- * `integration app update`); the server's CHECK constraints on oauth_clients
- * repeat the limits.
+ * An App's developer-declared profile fields that people read on its cards and
+ * detail page: a one-line summary (its cards), a privacy policy link, where to
+ * get help, up to three example requests ("Try asking") and what it keeps
+ * itself (`dataAccessSummary`). Not prompt text: no agent's system prompt
+ * carries them, so they take effect as saved, like the homepage URL. One
+ * validator for every write path (the Web editor's create and PATCH, an
+ * agent's `integration app update` for the fields it takes); the server's
+ * CHECK constraints on oauth_clients repeat the limits.
  */
+import { replaceAgentLineBreaks } from "./agentMessageText";
 
 /** At most this many example requests. */
 export const APP_EXAMPLES_MAX_COUNT = 3;
@@ -14,8 +16,12 @@ export const APP_EXAMPLES_MAX_COUNT = 3;
 export const APP_EXAMPLE_MAX_CODE_POINTS = 80;
 /** A privacy policy or support address, in UTF-16 code units (as the URL is stored). */
 export const APP_PROFILE_URL_MAX_LENGTH = 2000;
+/** The one-line summary on the App's cards, measured after trimming, in Unicode code points. */
+export const APP_SUMMARY_MAX_CODE_POINTS = 120;
+/** What the App keeps itself, measured after trimming, in Unicode code points. */
+export const APP_DATA_ACCESS_SUMMARY_MAX_CODE_POINTS = 500;
 
-export type AppProfileField = "privacyPolicyUrl" | "supportUrl" | "examples";
+export type AppProfileField = "summary" | "privacyPolicyUrl" | "supportUrl" | "examples" | "dataAccessSummary";
 
 /** What is wrong with a value, for a client to word it in its own language. */
 export type AppProfileProblem =
@@ -30,7 +36,10 @@ export type AppProfileProblem =
   | "example_not_text"
   | "example_too_long"
   | "example_not_one_line"
-  | "example_blank";
+  | "example_blank"
+  | "not_one_line"
+  | "control_character"
+  | "blank";
 
 export class AppProfileValidationError extends Error {
   constructor(
@@ -47,6 +56,8 @@ export class AppProfileValidationError extends Error {
 
 // C0 and C1 controls, DEL, and the Unicode line and paragraph separators: an example is one line.
 const CONTROL_OR_LINE_BREAK = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/;
+// The same less `\n`, for text that keeps its lines once every line break is stored as `\n`.
+const CONTROL_BUT_NEWLINE = /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/;
 // A URL is stored as one token: no whitespace or control character anywhere (the URL parser would drop some silently).
 const URL_DISALLOWED = /[\s\u0000-\u001F\u007F-\u009F]/;
 // One plain address after mailto:, no headers (?subject=, ?cc=), no list, and no percent-escape (`a%2Cb@…` decodes to
@@ -159,4 +170,60 @@ export function normalizeAppExamples(raw: unknown): string[] {
     throw new AppProfileValidationError("examples", "too_many", `examples has ${examples.length} example requests; keep at most ${APP_EXAMPLES_MAX_COUNT}.`);
   }
   return examples;
+}
+
+function countCodePoints(value: string): number {
+  return Array.from(value).length;
+}
+
+/** Text a person reads: trimmed, empty as null, refused when it is not text or has nothing visible. */
+function plainTextOrNull(field: "summary" | "dataAccessSummary", raw: unknown, what: string): string | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw !== "string") {
+    throw new AppProfileValidationError(field, "not_text", `${field} must be text: ${what}, or empty to clear it.`);
+  }
+  const value = raw.trim();
+  if (!value) return null;
+  if (!VISIBLE.test(value)) {
+    throw new AppProfileValidationError(field, "blank", `${field} has no visible text; write ${what}, or leave it empty.`);
+  }
+  return value;
+}
+
+/**
+ * The one line that says what the App does, on its cards (Apps › Yours and
+ * Discover), or null (none, or cleared with an empty value). Plain text, one
+ * line, at most 120 characters after trimming.
+ */
+export function normalizeAppSummary(raw: unknown): string | null {
+  const value = plainTextOrNull("summary", raw, "one line that says what the App does");
+  if (value === null) return null;
+  if (CONTROL_OR_LINE_BREAK.test(value)) {
+    throw new AppProfileValidationError("summary", "not_one_line", "summary must be a single line without control characters; put the longer text in the description.");
+  }
+  const length = countCodePoints(value);
+  if (length > APP_SUMMARY_MAX_CODE_POINTS) {
+    throw new AppProfileValidationError("summary", "too_long", `summary is ${length} characters long; shorten it to at most ${APP_SUMMARY_MAX_CODE_POINTS}.`);
+  }
+  return value;
+}
+
+/**
+ * What the App keeps itself (the detail page's "What it keeps itself"), in its
+ * developer's words, or null. Plain text that keeps its lines (every line
+ * break stored as `\n`, as the description), no other control character, at
+ * most 500 characters after trimming.
+ */
+export function normalizeAppDataAccessSummary(raw: unknown): string | null {
+  const trimmed = plainTextOrNull("dataAccessSummary", raw, "what the App keeps about the people and agents who use it");
+  if (trimmed === null) return null;
+  const value = replaceAgentLineBreaks(trimmed, "\n");
+  if (CONTROL_BUT_NEWLINE.test(value)) {
+    throw new AppProfileValidationError("dataAccessSummary", "control_character", "dataAccessSummary must be plain text: line breaks are kept, other control characters are not.");
+  }
+  const length = countCodePoints(value);
+  if (length > APP_DATA_ACCESS_SUMMARY_MAX_CODE_POINTS) {
+    throw new AppProfileValidationError("dataAccessSummary", "too_long", `dataAccessSummary is ${length} characters long; shorten it to at most ${APP_DATA_ACCESS_SUMMARY_MAX_CODE_POINTS}.`);
+  }
+  return value;
 }

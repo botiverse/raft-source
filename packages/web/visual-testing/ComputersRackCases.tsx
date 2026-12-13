@@ -49,6 +49,16 @@ export const COMPUTERS_RACK_CASE_IDS = [
   "screens.computers.rack.detail.owner",
   "screens.computers.rack.description.cards",
   "screens.computers.rack.description.list",
+  "screens.computers.rack.notice-once.manager",
+  "screens.computers.rack.notice-once.manager.zh",
+  "screens.computers.rack.notice-once.member",
+  "screens.computers.rack.notice-once.member.zh",
+  "screens.computers.rack.waiting-by-runtime",
+  "screens.computers.rack.waiting-by-runtime.dark",
+  "screens.computers.rack.waiting-by-runtime.zh",
+  "screens.computers.rack.waiting-by-runtime.zh.dark",
+  "screens.computers.rack.waiting-many",
+  "screens.computers.rack.waiting-many.zh.dark",
 ] as const;
 export type ComputersRackCaseId = (typeof COMPUTERS_RACK_CASE_IDS)[number];
 
@@ -89,6 +99,8 @@ interface FleetEntry {
   disk: number;
   memory: number;
   version?: string;
+  /** Below a raised version floor, enforced this many days from now (the server's `versionGate`, not enforced yet). */
+  requiredInDays?: number;
   usage?: Partial<Record<RuntimeAccountUsageProvider, [WindowUse, WindowUse]>>;
   /** An account that isn't plainly ok: rate limited (nothing left) or needing a sign-in again (no value). */
   health?: Partial<Record<RuntimeAccountUsageProvider, "rate_limited" | "reauth_required">>;
@@ -158,6 +170,8 @@ const COMPUTER = { kind: "computer" } as const;
 // restarting into an update (offline, its upgrade request pending:
 // "Updating…"); the update it is installing still counts until it is on the
 // new version. birch-mbp has been offline for two days with an agent on it.
+// ash-vm is online on an older version: its row offers Upgrade, so the line
+// above the list leaves its update out (#triage:#748).
 const ATTENTION_FLEET: FleetEntry[] = [
   { id: "oak-linux", name: "oak-linux", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude", "codex"], owner: me, agents: 3, disk: 0.41, memory: 0.52, usage: { claude: [0.6, 0.35], codex: [0.22, 0.14] } },
   {
@@ -173,6 +187,7 @@ const ATTENTION_FLEET: FleetEntry[] = [
     version: OLDER, upgrading: true,
     facts: (now) => [{ resource: COMPUTER, code: "computer_updating", behaviour: "waiting", since: now - 90_000, until: now + 28 * MINUTE }],
   },
+  { id: "ash-vm", name: "ash-vm", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude"], owner: me, agents: 1, disk: 0.3, memory: 0.35, usage: { claude: [0.2, 0.1] }, version: OLDER },
   {
     id: "birch-mbp", name: "birch-mbp", provider: null, os: "darwin", osRelease: null, deviceClass: "laptop", online: false, offlineHours: 50, runtimes: ["claude", "codex"], owner: me, agents: 1, disk: 0, memory: 0,
     facts: (now) => [{ resource: COMPUTER, code: "computer_offline", behaviour: "blocked", since: now - 50 * HOUR }],
@@ -192,6 +207,44 @@ const SINGLE_ATTENTION_FLEET: FleetEntry[] = [
   ATTENTION_FLEET[0]!,
   ATTENTION_FLEET[1]!,
   { id: "maple-cloud", name: "maple-cloud", provider: "aws", os: "linux", osRelease: "Ubuntu 22.04", deviceClass: "server", online: true, runtimes: ["codex"], owner: olive, agents: 2, disk: 0.33, memory: 0.4, usage: { codex: [0.44, 0.3] } },
+];
+
+// #triage:#748 (Kirby 13c0d710): each thing to do appears once, where it is acted on. Olive's Computers, one of
+// each kind Kirby asked to see: elm-studio's shared Claude login needs verifying (its usage card has no Verify
+// account button, so the notice keeps it), cedar-vm is below a raised floor enforced in 7 days ("Update required"
+// on its row, the date in its tooltip) and birch-mbp is offline (its row says so, and whose it is). A server admin
+// manages them all (`.manager`); a member manages none and may not see their reasons (`.member`).
+const NOTICE_ONCE_FLEET: FleetEntry[] = [
+  { ...ATTENTION_FLEET[0]!, owner: olive },
+  ATTENTION_FLEET[1]!,
+  { id: "cedar-vm", name: "cedar-vm", provider: "hetzner", os: "linux", osRelease: "Ubuntu 24.04", deviceClass: "server", online: true, runtimes: ["claude"], owner: olive, agents: 1, disk: 0.3, memory: 0.35, usage: { claude: [0.2, 0.1] }, version: OLDER, requiredInDays: 7 },
+  { ...ATTENTION_FLEET[4]!, owner: olive },
+];
+
+// #triage:#752: the waits above the list, one line per Computer and runtime in the rack's order, as a member reads
+// them (the rows' runtime cells are "–" to them). pine-mini, the viewer's own, is restarting into an update with its 2 agents (a
+// wait on the whole Computer, back in 28m); elm-studio, Olive's, has its Claude session window used up (1 agent,
+// back in 3h) and its Codex week (2 agents, back in 6d). `waiting-many` adds maple-cloud's Codex week: four
+// groups, so one line across the three Computers.
+const WAITING_FLEET: FleetEntry[] = [
+  ATTENTION_FLEET[0]!,
+  {
+    id: "elm-studio", name: "elm-studio", provider: null, os: "darwin", osRelease: null, deviceClass: "desktop", online: true, runtimes: ["claude", "codex"], owner: olive,
+    agents: 3, agentRuntimes: ["claude", "codex", "codex"], disk: 0.55, memory: 0.6, usage: { claude: ["up", 0.4], codex: [0.3, "up"] }, weekResetDays: 6,
+    facts: (now) => [
+      { resource: { kind: "login", key: "shared:claude" }, code: "usage_limit_reached", behaviour: "waiting", since: now - 2 * HOUR, until: now + 3.5 * HOUR },
+      { resource: { kind: "login", key: "shared:codex" }, code: "usage_limit_reached", behaviour: "waiting", since: now - DAY, until: now + 6.5 * DAY },
+    ],
+  },
+  { ...ATTENTION_FLEET[2]!, agents: 2 },
+];
+const WAITING_MANY_FLEET: FleetEntry[] = [
+  ...WAITING_FLEET,
+  {
+    id: "maple-cloud", name: "maple-cloud", provider: "aws", os: "linux", osRelease: "Ubuntu 22.04", deviceClass: "server", online: true, runtimes: ["codex"], owner: olive,
+    agents: 2, disk: 0.33, memory: 0.4, usage: { codex: [0.44, "up"] }, weekResetDays: 2,
+    facts: (now) => [{ resource: { kind: "login", key: "shared:codex" }, code: "usage_limit_reached", behaviour: "waiting", since: now - DAY, until: now + 2.5 * DAY }],
+  },
 ];
 
 function agentIdOf(entry: FleetEntry, index: number): string {
@@ -218,7 +271,7 @@ function readinessFieldsOf(entry: FleetEntry, now: number, viewer: Viewer): { at
       const runtime = agentRuntimeOf(entry, index);
       return { id: agentIdOf(entry, index), chain: agentReadinessChain({ agentId: agentIdOf(entry, index), runtime, loginKey: `shared:${runtime}` }) };
     }),
-    update: (entry.version ?? LATEST) !== LATEST ? "available" : null,
+    update: (entry.version ?? LATEST) !== LATEST ? (entry.requiredInDays !== undefined ? "required" : "available") : null,
     nowMs: now,
   });
   const attention = trimReadinessAttentionForViewer({ ...composed, items: composed.items.map(name) }, canSeeReason);
@@ -262,6 +315,9 @@ function machineOf(entry: FleetEntry, now: number, viewer: Viewer | null): Machi
     computerVersion: version,
     computerUpgradeAvailable: upgrade,
     remoteUpgradeSupported: true,
+    ...(entry.requiredInDays !== undefined
+      ? { versionGate: { reason: "computer_version_unsupported", minVersion: LATEST, enforcedAt: new Date(now + entry.requiredInDays * DAY).toISOString(), enforced: false } }
+      : {}),
     computerBroadcastPolicy: upgrade
       ? { eligibility: "eligible", targetVersion: LATEST, targetRole: "independent_bugfix", migrationClass: "seamless", policyRevision: "visual", reasonCode: "eligible" }
       : null,
@@ -355,6 +411,16 @@ const CASE_STATES: Record<ComputersRackCaseId, CaseState> = {
   // #461: the description line on each layout (the phone is the list case at phone width).
   "screens.computers.rack.description.cards": { view: "cards", sort: null, filters: { groupBy: "provider" }, fleet: DESCRIPTION_FLEET },
   "screens.computers.rack.description.list": { view: "list", sort: null, filters: { groupBy: "provider" }, fleet: DESCRIPTION_FLEET },
+  "screens.computers.rack.notice-once.manager": { view: "list", sort: null, filters: {}, attention: { fleet: NOTICE_ONCE_FLEET, viewer: "admin" } },
+  "screens.computers.rack.notice-once.manager.zh": { view: "list", sort: null, filters: {}, attention: { fleet: NOTICE_ONCE_FLEET, viewer: "admin" } },
+  "screens.computers.rack.notice-once.member": { view: "list", sort: null, filters: {}, attention: { fleet: NOTICE_ONCE_FLEET, viewer: "member" } },
+  "screens.computers.rack.notice-once.member.zh": { view: "list", sort: null, filters: {}, attention: { fleet: NOTICE_ONCE_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-by-runtime": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-by-runtime.dark": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-by-runtime.zh": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-by-runtime.zh.dark": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-many": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_MANY_FLEET, viewer: "member" } },
+  "screens.computers.rack.waiting-many.zh.dark": { view: "list", sort: null, filters: {}, attention: { fleet: WAITING_MANY_FLEET, viewer: "member" } },
 };
 
 function primeComputersRack(caseId: ComputersRackCaseId, primeShell: () => void) {

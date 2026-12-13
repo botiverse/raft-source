@@ -58,6 +58,33 @@ afterEach(() => {
   __setWebHttpClientTraceSinkForTest(null);
 });
 
+test("slock.web.boot_timing carries Desktop launch_after + since_last_launch when both are known values, else neither", () => {
+  const boot = (launch: DesktopLaunchInfo | null) => {
+    bootEvents = [];
+    __resetBootTimingForTest((_name, attrs) => { bootEvents.push(attrs); });
+    installDesktopLaunch(launch);
+    startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+    markBootMilestone("content");
+    return bootEvents[0]!;
+  };
+  const first = boot({ resumedRoute: null, launchId: VALID_LAUNCH_ID, windowSeq: 0, launchAfter: "update", sinceLastLaunch: "ge_1d" });
+  assert.equal(first.launch_after, "update");
+  assert.equal(first.since_last_launch, "ge_1d");
+  // Without the launch id (it is independent of the grouping keys).
+  assert.equal(boot({ resumedRoute: null, launchAfter: "install", sinceLastLaunch: "none" }).launch_after, "install");
+  // Older shell, a browser, or a value outside the fixed set: neither.
+  for (const launch of [
+    { resumedRoute: null },
+    null,
+    { resumedRoute: null, launchAfter: "reinstall", sinceLastLaunch: "none" } as unknown as DesktopLaunchInfo,
+    { resumedRoute: null, launchAfter: "same_version", sinceLastLaunch: "3600000" } as unknown as DesktopLaunchInfo,
+    { resumedRoute: null, launchAfter: "same_version" } as DesktopLaunchInfo,
+  ]) {
+    const attrs = boot(launch);
+    assert.equal("launch_after" in attrs || "since_last_launch" in attrs, false, JSON.stringify(launch));
+  }
+});
+
 test("slock.web.boot_timing carries Desktop launch_id + window_seq when valid, and omits both when absent or malformed", () => {
   installDesktopLaunch({ resumedRoute: null, launchId: VALID_LAUNCH_ID, windowSeq: 0 });
   startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });

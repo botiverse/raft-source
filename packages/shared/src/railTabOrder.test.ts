@@ -10,25 +10,25 @@ test("no saved order is the default order, Apps right after Computers", () => {
 test("a saved order from before Apps gets it right after Computers, not at the end", () => {
   assert.deepEqual(
     normalizeRailTabOrder(["computers", "tasks", "chat", "search", "activity", "members", "assistant"]),
-    ["computers", "apps", "tasks", "artifacts", "chat", "search", "activity", "members", "assistant"],
+    ["computers", "apps", "tasks", "artifacts", "chat", "search", "activity", "members"],
   );
 });
 
-test("other left-out tabs still follow at the end in default order; unknown ids drop", () => {
+test("other left-out tabs still follow at the end in default order; unknown and retired ids (the personal assistant's) drop", () => {
   assert.deepEqual(
-    normalizeRailTabOrder(["tasks", "wiki", "chat", "tasks"]),
-    ["tasks", "artifacts", "chat", "search", "activity", "members", "computers", "apps", "assistant"],
+    normalizeRailTabOrder(["tasks", "wiki", "assistant", "chat", "tasks"]),
+    ["tasks", "artifacts", "chat", "search", "activity", "members", "computers", "apps"],
   );
   assert.deepEqual(
     normalizeRailTabOrder(["tasks", "computers", "chat"]),
-    ["tasks", "artifacts", "computers", "apps", "chat", "search", "activity", "members", "assistant"],
+    ["tasks", "artifacts", "computers", "apps", "chat", "search", "activity", "members"],
   );
 });
 
 test("a saved order that places Apps keeps it there", () => {
   assert.deepEqual(
     normalizeRailTabOrder(["apps", "chat", "search", "activity", "tasks", "members", "computers", "assistant"]),
-    ["apps", "chat", "search", "activity", "tasks", "artifacts", "members", "computers", "assistant"],
+    ["apps", "chat", "search", "activity", "tasks", "artifacts", "members", "computers"],
   );
 });
 
@@ -36,10 +36,10 @@ test("a saved order from before Artifacts (#133) gets it right after Tasks, wher
   assert.equal(RAIL_TAB_IDS.indexOf("artifacts"), RAIL_TAB_IDS.indexOf("tasks") + 1);
   assert.deepEqual(
     normalizeRailTabOrder(["chat", "search", "activity", "members", "computers", "apps", "assistant", "tasks"]),
-    ["chat", "search", "activity", "members", "computers", "apps", "assistant", "tasks", "artifacts"],
+    ["chat", "search", "activity", "members", "computers", "apps", "tasks", "artifacts"],
   );
   assert.deepEqual(
     normalizeRailTabOrder(["artifacts", "chat", "search", "activity", "tasks", "members", "computers", "apps", "assistant"]),
-    ["artifacts", "chat", "search", "activity", "tasks", "members", "computers", "apps", "assistant"],
+    ["artifacts", "chat", "search", "activity", "tasks", "members", "computers", "apps"],
   );
 });

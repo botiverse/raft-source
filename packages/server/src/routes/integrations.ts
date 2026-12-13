@@ -30,9 +30,12 @@ import {
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
   PROFILE_AVATAR_TOO_LARGE_MESSAGE,
 } from "../services/avatarService";
+import { APP_LOGO_BAD_FORMAT_MESSAGE } from "../services/integrationIconImage";
 import { getCdnStorage, getStorage } from "../services/storageService";
 import { streamStorageResponse } from "../services/storageResponseStream";
 import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
+import { emitAgentsInvalidatedToJointRooms } from "../services/actorUpdatedBroadcastService";
+import { notifyAppRemovedByMaker } from "../services/appRemovedByMakerNotice";
 import {
   AppOutboundPermissionError,
   createAppOutboundPermissionRevision,
@@ -59,11 +62,9 @@ import {
   parseExpectedAppPermissions,
 } from "../services/appPermissionExpectation";
 import {
-  PROMPT_TEXT_REVIEW_STALE,
   confirmPromptTextForSource,
   getAppPromptTextState,
   promptTextRevisionView,
-  reviewPendingPromptText,
   type AppPromptText,
 } from "../services/appPromptTextService";
 import {
@@ -77,13 +78,15 @@ import {
   LINK_PREVIEW_SCOPES_NOT_ALLOWED,
   listLinkPreviewChoices,
 } from "../services/appLinkPreviewConsentService";
+import { readInstalledAppDetail } from "../services/installedAppDetailService";
 import { sendJsonServerError } from "./errorResponse";
 import { refuseUnverifiedApprover, refuseWithoutRecentSecondFactor } from "./secondFactor";
 import { webSessionFamilyOf } from "../services/sessionService";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { OAuthClientKeyTakenError } from "../services/oauthClientKeys";
-import { refuse, RefusalError } from "../lib/refusal";
+import { oneLineValue, refuse, RefusalError } from "../lib/refusal";
+import { imageUploadFormRefusal } from "../lib/imageUploadFormRefusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { enforceOAuthAppRegistrationRate } from "../services/oauthClientRegistrationLimits";
 import { ownerDispatchRequestId } from "../services/ownerDispatchContext";
@@ -110,32 +113,18 @@ guardUuidPathParams(integrationRouter, {
 });
 // Another person's personal assistant reads as an unknown agent (agentFindableBy).
 hideUnfindableAgentsByParam(integrationRouter, "agentId");
-const logoUpload = createAvatarUpload();
-
-/**
- * Raft's prompt-text reviewers: prompt text is the one review still decided
- * here, until the app_prompt_text_consent flag retires. Every other review
- * (publish and offline, card URL, permission update) is decided in App Admin
- * (#proj-apps task #19).
- */
-function isMarketplaceReviewer(userId: string) {
-  const reviewers = (process.env.SLOCK_MARKETPLACE_REVIEWER_USER_IDS ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  return reviewers.includes(userId);
-}
+// An App's logo and monochrome icon may also be SVG (rasterised; #proj-apps:#152).
+const logoUpload = createAvatarUpload({ app: true });
 
 function currentUserHasServerCapability(req: Request, capability: ServerCapability) {
   return actorHasServerCapabilityInServer(req.serverId!, "user", req.userId!, capability);
 }
 
 /**
- * The person themself in their own sign-in: not their assistant acting as them, not a confirmed
- * card's dispatch. Also the MCP App server vouch (routes/managedMcp.ts).
+ * The person themself in their own sign-in: not a confirmed card's dispatch. Also the MCP App server vouch (routes/managedMcp.ts).
  */
 export function isPersonsOwnSession(req: Request): boolean {
-  return req.sessionScope === "full" && !req.viaAssistant && ownerDispatchRequestId() === null;
+  return req.sessionScope === "full" && ownerDispatchRequestId() === null;
 }
 
 /**
@@ -185,21 +174,27 @@ async function currentServerOwnsOAuthClient(req: Request, clientId: string) {
 }
 
 /** Shared with the MCP App logo route, so both answer a bad upload the same way. */
-export function handleLogoUploadError(err: unknown, res: Response) {
+export function handleLogoUploadError(err: unknown, res: Response, field: "logo" | "icon" = "logo") {
   if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
     refuse(res, 400, { code: "PROFILE_AVATAR_TOO_LARGE", error: PROFILE_AVATAR_TOO_LARGE_MESSAGE });
     return true;
   }
-  if (err instanceof Error && err.message.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
-    refuse(res, 400, serviceMessageRefusal("PROFILE_AVATAR_BAD_FORMAT", err.message, PROFILE_AVATAR_BAD_FORMAT_MESSAGE));
+  const formRefusal = imageUploadFormRefusal(err, field);
+  if (formRefusal) {
+    refuse(res, 400, formRefusal);
+    return true;
+  }
+  if (err instanceof Error && (err.message.includes(APP_LOGO_BAD_FORMAT_MESSAGE) || err.message.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE))) {
+    refuse(res, 400, serviceMessageRefusal("PROFILE_AVATAR_BAD_FORMAT", err.message, APP_LOGO_BAD_FORMAT_MESSAGE));
     return true;
   }
   return false;
 }
 
-export function runSingleLogoUpload(req: Request): Promise<Express.Multer.File | null> {
+/** The App image a multipart request carries in `field` (`logo`, or `icon` for the monochrome icon). */
+export function runSingleLogoUpload(req: Request, field: "logo" | "icon" = "logo"): Promise<Express.Multer.File | null> {
   return new Promise((resolve, reject) => {
-    logoUpload.single("logo")(req, {} as never, (err) => {
+    logoUpload.single(field)(req, {} as never, (err) => {
       if (err) {
         reject(err);
         return;
@@ -324,6 +319,22 @@ integrationRouter.get("/clients/:clientId/setup", denyServerGuests, async (req, 
   }
 });
 
+// An installed App's detail for anyone in the Server, read only (#wg-apps-ux:#43,
+// shared/installedAppDetailContract.ts): its card buttons' state here, its link
+// previews with the reader's own answer, and what this Server approved for it.
+// The admins' reads of the same things (/action-endpoint, /install/app-notifications)
+// stay theirs. Guests: the same refusal as the other App reads.
+integrationRouter.get("/clients/:clientId/installed-detail", denyServerGuests, async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  try {
+    const detail = await readInstalledAppDetail({ clientId: req.params.clientId, serverId: req.serverId!, userId: req.userId! });
+    if (!detail) { refuse(res, 404, { code: "installation_not_found", error: "Active installation not found" }); return; }
+    res.json(detail);
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to read the installed App", logPrefix: "Read installed App detail error:", err });
+  }
+});
+
 integrationRouter.get("/clients", denyServerGuests, async (req, res) => {
   try {
     // This Server's own Apps: the Installed tab lists its server-local ones from here.
@@ -351,7 +362,7 @@ integrationRouter.post("/clients", async (req, res) => {
       refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
       return;
     }
-    const { name, description, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, returnUrl, agentManifestUrl, setupUrl, setupDescription, clientId, allowedScopes, category, notificationCategories, agentTokenSigningAlg, agentTokenType } = req.body ?? {};
+    const { name, description, summary, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, dataAccessSummary, returnUrl, agentManifestUrl, setupUrl, setupDescription, clientId, allowedScopes, category, notificationCategories, agentTokenSigningAlg, agentTokenType } = req.body ?? {};
     // Creating an app answers with its first client secret: as regenerating one.
     if (await refuseWithoutRecentSecondFactor(res, req.userId!, webSessionFamilyOf(req), "integration_app_register")) return;
     await enforceOAuthAppRegistrationRate(req.serverId!);
@@ -362,8 +373,9 @@ integrationRouter.post("/clients", async (req, res) => {
       description,
       whenToUse,
       homepageUrl,
-      // The App's profile (privacy policy, support, example requests); the service validates and refuses with what to fix.
-      privacyPolicyUrl, supportUrl, examples,
+      // The App's profile (summary, privacy policy, support, example requests, what it keeps itself); the service
+      // validates and refuses with what to fix.
+      summary, privacyPolicyUrl, supportUrl, examples, dataAccessSummary,
       returnUrl,
       agentManifestUrl, setupUrl, setupDescription,
       clientId,
@@ -395,6 +407,7 @@ integrationRouter.post("/clients", async (req, res) => {
       message.includes("scope") ||
       message.includes("category") ||
       message.includes("returnUrl") ||
+      message.includes("homepageUrl") ||
       message.includes("whenToUse") ||
       message.includes("agentTokenSigningAlg") ||
       message.includes("agentTokenType")
@@ -448,7 +461,7 @@ async function broadcastManagedBotProfileUpdates(req: Request, clientDbId: strin
 
 /** The fields `PATCH /clients/:clientId` reads; any other field is refused, never dropped. */
 const OAUTH_CLIENT_PATCH_FIELDS = new Set([
-  "name", "description", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "returnUrl",
+  "name", "description", "summary", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "examples", "dataAccessSummary", "returnUrl", "returnUrls",
   "agentManifestUrl", "setupUrl", "setupDescription", "allowedScopes", "category", "notificationCategories", "enableBot",
   "agentTokenSigningAlg", "agentTokenType", "clientId",
   "agentAccessDefault",
@@ -484,7 +497,7 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
       refuse(res, 400, unknownFields);
       return;
     }
-    const { name, description, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, returnUrl, agentManifestUrl, setupUrl, setupDescription, allowedScopes, category, notificationCategories, enableBot, agentTokenSigningAlg, agentTokenType, agentAccessDefault, clientId: newClientKey } = req.body ?? {};
+    const { name, description, summary, whenToUse, homepageUrl, privacyPolicyUrl, supportUrl, examples, dataAccessSummary, returnUrl, returnUrls, agentManifestUrl, setupUrl, setupDescription, allowedScopes, category, notificationCategories, enableBot, agentTokenSigningAlg, agentTokenType, agentAccessDefault, clientId: newClientKey } = req.body ?? {};
     const removedBots: Array<{ serverId: string; agentId: string }> = [];
     const updated = await getDb().transaction(async (tx) => {
       const row = await oauthService.updateOAuthClient({
@@ -495,9 +508,12 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
         description,
         whenToUse,
         homepageUrl,
-        // The App's profile; validated by the service (APP_PROFILE_INVALID names what to fix).
-        privacyPolicyUrl, supportUrl, examples,
+        // The App's profile; validated by the service (APP_PROFILE_INVALID names what to fix). Written as saved,
+        // on a published App too: none of it is prompt text or reviewed.
+        summary, privacyPolicyUrl, supportUrl, examples, dataAccessSummary,
         returnUrl,
+        // The whole ordered list (entry 1 is returnUrl): up to 5, each canonical; extras redirect only.
+        returnUrls,
         agentManifestUrl, setupUrl, setupDescription,
         allowedScopes,
         category,
@@ -547,7 +563,7 @@ integrationRouter.patch("/clients/:clientId", async (req, res) => {
       return;
     }
     const message = err?.message || "Failed to update OAuth client";
-    if (message.includes("required") || message.includes("agentManifestUrl") || message.includes("setup") || message.includes("scope") || message.includes("category") || message.includes("returnUrl") || message.includes("whenToUse") || message.includes("agentTokenSigningAlg") || message.includes("agentTokenType") || message.includes("agentAccessDefault")) {
+    if (message.includes("required") || message.includes("agentManifestUrl") || message.includes("setup") || message.includes("scope") || message.includes("category") || message.includes("returnUrl") || message.includes("homepageUrl") || message.includes("whenToUse") || message.includes("agentTokenSigningAlg") || message.includes("agentTokenType") || message.includes("agentAccessDefault")) {
       refuse(res, 400, { code: "invalid_request", error: message });
       return;
     }
@@ -702,16 +718,17 @@ integrationRouter.put("/clients/:clientId/app-notifications/permissions", async 
   }
 });
 
-// Prompt text (task #4, #proj-apps): the app's own Server's admins and the
-// marketplace reviewers read its current, pending and rejected revisions.
+// Prompt text (task #4, #proj-apps): the app's own Server's admins read its
+// current, pending and rejected revisions. Platform review of a pending
+// revision is decided in App Admin (public.app_admin_decide_prompt_text_review,
+// #proj-apps:#147).
 integrationRouter.get("/clients/:clientId/prompt-text", async (req, res) => {
   try {
     const state = await getAppPromptTextState(req.params.clientId);
-    const canReview = isMarketplaceReviewer(req.userId!);
     const isSourceAdmin = Boolean(state)
       && state!.serverId === req.serverId
       && await currentUserHasServerCapability(req, "manageIntegrations");
-    if (!state || (!isSourceAdmin && !canReview)) {
+    if (!state || !isSourceAdmin) {
       refuse(res, 404, { code: "APP_NOT_FOUND", error: "App not found" });
       return;
     }
@@ -721,55 +738,9 @@ integrationRouter.get("/clients/:clientId/prompt-text", async (req, res) => {
       pending: state.pending ? promptTextRevisionView(state.pending) : null,
       rejected: state.rejected ? promptTextRevisionView(state.rejected) : null,
       local_confirmed_revision_id: state.localConfirmedRevisionId,
-      can_review: canReview,
     });
   } catch (error) {
     sendJsonServerError(req, res, { error: "Failed to load app prompt text", logPrefix: "Read app prompt text error:", err: error });
-  }
-});
-
-const PROMPT_TEXT_REVISION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-integrationRouter.post("/clients/:clientId/prompt-text/review", async (req, res) => {
-  try {
-    if (!isMarketplaceReviewer(req.userId!)) {
-      refuse(res, 403, { code: "insufficient_role", error: "Only marketplace reviewers can review an app's prompt text" });
-      return;
-    }
-    const decision = req.body?.decision;
-    const expectedRevisionId = typeof req.body?.expected_revision_id === "string" ? req.body.expected_revision_id.trim() : "";
-    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim().slice(0, 2_000) : null;
-    if ((decision !== "approve" && decision !== "reject") || !PROMPT_TEXT_REVISION_ID.test(expectedRevisionId)) {
-      refuse(res, 400, { code: "invalid_input", error: "Send decision (approve or reject) and expected_revision_id, the pending revision shown to the reviewer" });
-      return;
-    }
-    if (decision === "reject" && !reason) {
-      refuse(res, 400, { code: "invalid_input", error: "A rejection needs a reason the developer can act on" });
-      return;
-    }
-    const result = await reviewPendingPromptText({
-      clientId: req.params.clientId,
-      reviewerUserId: req.userId!,
-      decision,
-      expectedRevisionId,
-      reason,
-    });
-    if (result.kind === "not_found") {
-      refuse(res, 404, { code: "not_found", error: "No prompt text is waiting for review" });
-      return;
-    }
-    if (result.kind === "stale") {
-      // refusal-ok: top-level pending_revision_id names the revision now waiting for the reviewer; refuse() writes no top-level fields
-      res.status(409).json({
-        error: "The developer replaced the text you reviewed. Reload and review the latest version.",
-        code: PROMPT_TEXT_REVIEW_STALE,
-        pending_revision_id: result.pendingRevisionId,
-      });
-      return;
-    }
-    res.json({ revision_id: result.revisionId, state: result.kind === "approved" ? "active" : "rejected" });
-  } catch (error) {
-    sendJsonServerError(req, res, { error: "Failed to review app prompt text", logPrefix: "Review app prompt text error:", err: error });
   }
 });
 
@@ -778,7 +749,8 @@ integrationRouter.post("/clients/:clientId/prompt-text/review", async (req, res)
 // Server, also the added or changed endpoint waiting for marketplace review
 // (decided in App Admin) and the last reject reason; on a Server it is
 // actively installed on, the endpoints without the reject reason (the
-// developer's). Anyone else, or an App with no link-preview registration: 404.
+// developer's). Both also read the registration's origin and `paths`. Anyone
+// else, or an App with no link-preview registration: 404.
 integrationRouter.get("/clients/:clientId/action-endpoint", async (req, res) => {
   try {
     const state = await currentUserHasServerCapability(req, "manageIntegrations")
@@ -792,6 +764,10 @@ integrationRouter.get("/clients/:clientId/action-endpoint", async (req, res) => 
     const { own_server_actions, card_buttons } = cardButtonsAnswer(state);
     res.json({
       origin: state.origin,
+      // Its other registered origins (#proj-apps:#159), sorted; `paths` apply on each.
+      additional_origins: state.additionalOrigins,
+      // The link-preview paths the App registered, in its order: shown read-only on its Cards and links tab.
+      paths: state.paths,
       action_endpoint: state.live,
       pending_action_endpoint: state.pending,
       requested_at: state.requestedAt?.toISOString() ?? null,
@@ -1000,16 +976,19 @@ integrationRouter.get("/link-preview-consents", async (req, res) => {
   try {
     const { allowed, declined } = await listLinkPreviewChoices({ serverId: req.serverId!, userId: req.userId! });
     res.json({
-      allowed: allowed.map((row) => ({ app: row.app, scopes: row.scopes, source: row.source, granted_at: row.grantedAt.toISOString() })),
-      declined: declined.map((row) => ({ app: row.app, declined_at: row.declinedAt.toISOString() })),
+      // `additional_origins`: the registration's other origins (#proj-apps:#159), whose links the answer covers too.
+      allowed: allowed.map((row) => ({ app: row.app, origin: row.origin, additional_origins: row.additionalOrigins, scopes: row.scopes, source: row.source, granted_at: row.grantedAt.toISOString() })),
+      declined: declined.map((row) => ({ app: row.app, origin: row.origin, additional_origins: row.additionalOrigins, declined_at: row.declinedAt.toISOString() })),
     });
   } catch (error) {
     sendJsonServerError(req, res, { error: "Failed to load link preview choices", logPrefix: "List link preview choices error:", err: error });
   }
 });
 
-// The origins of the Apps the viewer can use here (installedAppOrigins): in Raft Desktop a link to one opens as that
-// App's tab. Any member, a guest too (an account-mode App is left out for a guest, as its link previews are).
+// The origins of the Apps the viewer can use here (installedAppOrigins): in Raft Desktop (and the phone app from 1.31.0)
+// a link to one opens as that App's tab. Only origins an App proved and no other App here proved too
+// (serverAppOrigins), never a homepage's alone. Any member, a guest too (an account-mode App is left out for a guest,
+// as its link previews are).
 // `icons`: each origin's App's registered icon, the one Raft serves (installedAppTabs), shown on that App's tab.
 integrationRouter.get("/app-origins", async (req, res) => {
   res.setHeader("Cache-Control", "private, no-store");
@@ -1019,6 +998,8 @@ integrationRouter.get("/app-origins", async (req, res) => {
     sendJsonServerError(req, res, { error: "Failed to list App origins", logPrefix: "List App origins error:", err: error });
   }
 });
+
+const PROMPT_TEXT_REVISION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // The app's own Server confirms its current text: a server_local app, or the
 // source installation of a shared or published one.
@@ -1253,11 +1234,14 @@ integrationRouter.get("/clients/:clientId/share-links", async (req, res) => {
       serverId: req.serverId!,
       clientId: req.params.clientId,
     });
-    if (!links) {
+    // Where it was shared (#wg-apps-ux:#48): each used link with the slug typed
+    // then and whether it is installed, and whether "only this server" is open.
+    const used = links ? await oauthService.listUsedShareLinks({ serverId: req.serverId!, clientId: req.params.clientId }) : null;
+    if (!links || !used) {
       refuse(res, 404, { code: "APP_NOT_FOUND", error: "OAuth client not found" });
       return;
     }
-    res.json({ links });
+    res.json({ links, usedLinks: used.usedLinks, serverOnly: used.serverOnly });
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to load private share links", logPrefix: "List OAuth client share links error:", err });
   }
@@ -1313,6 +1297,79 @@ integrationRouter.delete("/clients/:clientId/share-links/:linkId", async (req, r
     res.json(link);
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to revoke private share link", logPrefix: "Revoke OAuth client share link error:", err });
+  }
+});
+
+// Remove the App from the Server that used this share link (#wg-apps-ux:#48,
+// Tenny bb40584a): an uninstall there by the App's side. A person's own
+// session with a recent second factor: it ends other people's sign-ins and
+// can't be undone. The answer is the same whether or not it was installed;
+// that Server's owners and admins get a fixed notice when it was.
+integrationRouter.post("/clients/:clientId/share-links/:linkId/remove", async (req, res) => {
+  try {
+    if (!isPersonsOwnSession(req)) {
+      refuse(res, 403, { code: "APP_REMOVE_PERSON_ONLY", error: "Only a server owner or admin, signed in themselves, can remove an app from another server." });
+      return;
+    }
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
+      return;
+    }
+    if (await refuseWithoutRecentSecondFactor(res, req.userId!, webSessionFamilyOf(req), "app_remove_from_server")) return;
+    const result = await oauthService.removeOAuthClientShareInstall({
+      serverId: req.serverId!,
+      clientId: req.params.clientId,
+      linkId: req.params.linkId,
+      actorUserId: req.userId!,
+    });
+    if (result.status === "not_found") {
+      refuse(res, 404, { code: "not_found", error: "OAuth client share link not found" });
+      return;
+    }
+    if (result.status === "not_used") {
+      refuse(res, 409, { code: "SHARE_LINK_NOT_USED", error: "Nobody has used this link yet, so there is nothing to remove. Revoke the link instead." });
+      return;
+    }
+    if (result.removed) {
+      const { releasedTaskIds, jointInvalidations, ...removed } = result.removed;
+      // Other servers' clients that saw its Bot through a joint channel: drop and re-resolve it.
+      emitAgentsInvalidatedToJointRooms(req.app.get("io"), jointInvalidations);
+      // The tasks its Bot had claimed there are unclaimed now. Not awaited: it never throws.
+      void broadcastTasksUpdated(req.app.get("io"), releasedTaskIds, "app removed by its maker");
+      void notifyAppRemovedByMaker(removed);
+    }
+    res.json({ removed: true });
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to remove the app from that server", logPrefix: "Remove share-link install error:", err });
+  }
+});
+
+// Back to "only this server" (#wg-apps-ux:#48): the App turns server_local
+// again once nothing else has it (oauthService.makeOAuthClientServerLocal
+// names what blocks it, 409). Answers the editor row.
+integrationRouter.post("/clients/:clientId/server-only", async (req, res) => {
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
+      return;
+    }
+    const result = await oauthService.makeOAuthClientServerLocal({
+      serverId: req.serverId!,
+      clientId: req.params.clientId,
+      actorUserId: req.userId!,
+    });
+    const row = result ? await oauthService.getOAuthClientWithInstallState(req.serverId!, req.params.clientId) : null;
+    if (!row) {
+      refuse(res, 404, { code: "APP_NOT_FOUND", error: "OAuth client not found" });
+      return;
+    }
+    res.json(row);
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
+    sendJsonServerError(req, res, { error: "Failed to make the app server-only", logPrefix: "Make OAuth client server-only error:", err });
   }
 });
 
@@ -1422,11 +1479,16 @@ function sendPrivateAppInviteInvalid(res: Response) {
  */
 function sendPrivateAppInviteAdminRequired(res: Response, targetServer: { name: string; slug: string }) {
   // refusal-ok: top-level targetServer names the Server whose admin to ask (web/src/pages/IntegrationInvitePage.tsx reads it); refuse() writes no top-level fields
-  res.status(403).json({
-    error: `An owner or admin of ${targetServer.name} needs to install this app`,
+  res.status(403).json(privateAppInviteAdminRequiredBody(targetServer));
+}
+
+/** The 403's body. The sentence names the Server on one line (a name stored before the one-line rule); `targetServer` is the stored value, for the page. */
+export function privateAppInviteAdminRequiredBody(targetServer: { name: string; slug: string }): { error: string; code: string; targetServer: { name: string; slug: string } } {
+  return {
+    error: `An owner or admin of ${oneLineValue(targetServer.name)} needs to install this app`,
     code: "private_app_invite_admin_required",
     targetServer,
-  });
+  };
 }
 
 function sendPrivateAppInviteLookup(res: Response, found: oauthService.ShareInviteLookup | null) {
@@ -1721,7 +1783,9 @@ integrationRouter.delete("/marketplace/:clientId/install", async (req, res) => {
       refuse(res, 404, { code: "APP_NOT_FOUND", error: "Marketplace app not found" });
       return;
     }
-    const { releasedTaskIds, ...uninstalled } = result;
+    const { releasedTaskIds, jointInvalidations, ...uninstalled } = result;
+    // Other servers' clients that saw its Bot through a joint channel: drop and re-resolve it.
+    emitAgentsInvalidatedToJointRooms(req.app.get("io"), jointInvalidations);
     // The tasks its Bot had claimed are unclaimed now. Not awaited: one read
     // each, and it never throws.
     void broadcastTasksUpdated(req.app.get("io"), releasedTaskIds, "app bot uninstalled");
@@ -1890,6 +1954,63 @@ integrationRouter.delete("/clients/:clientId/logo", async (req, res) => {
   }
 });
 
+// The App's monochrome rail icon (#proj-apps:#152): who may, and the audit,
+// exactly as the logo above. It is no bot's avatar, so no bot changes with it.
+integrationRouter.post("/clients/:clientId/monochrome-icon", async (req, res) => {
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
+      return;
+    }
+    const file = await runSingleLogoUpload(req, "icon");
+    if (!file) {
+      refuse(res, 400, { code: "invalid_input", error: "No icon file provided" });
+      return;
+    }
+    const written = await oauthService.updateOAuthClientMonochromeIcon({
+      serverId: req.serverId!,
+      clientId: req.params.clientId,
+      fileBuffer: file.buffer,
+      actorUserId: req.userId!,
+    });
+    if (!written) {
+      refuse(res, 404, { code: "APP_NOT_FOUND", error: "OAuth client not found" });
+      return;
+    }
+    // Committed: only now is the replaced icon object unreferenced.
+    oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
+    const editorRow = await oauthService.getOAuthClientWithInstallState(req.serverId!, written.client.id);
+    res.json(editorRow ?? written.client);
+  } catch (err) {
+    if (handleLogoUploadError(err, res, "icon")) return;
+    sendJsonServerError(req, res, { error: "Failed to upload App monochrome icon", logPrefix: "Upload App monochrome icon error:", err });
+  }
+});
+
+integrationRouter.delete("/clients/:clientId/monochrome-icon", async (req, res) => {
+  try {
+    if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
+      refuse(res, 403, { code: "insufficient_role", error: "Only server owners and admins can manage integrations" });
+      return;
+    }
+    const written = await oauthService.clearOAuthClientMonochromeIcon({
+      serverId: req.serverId!,
+      clientId: req.params.clientId,
+      actorUserId: req.userId!,
+    });
+    if (!written) {
+      refuse(res, 404, { code: "APP_NOT_FOUND", error: "OAuth client not found" });
+      return;
+    }
+    // Committed: only now is the removed icon object unreferenced.
+    oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
+    const editorRow = await oauthService.getOAuthClientWithInstallState(req.serverId!, written.client.id);
+    res.json(editorRow ?? written.client);
+  } catch (err) {
+    sendJsonServerError(req, res, { error: "Failed to clear App monochrome icon", logPrefix: "Clear App monochrome icon error:", err });
+  }
+});
+
 integrationRouter.delete("/clients/:clientId", async (req, res) => {
   try {
     if (!await currentUserHasServerCapability(req, "manageIntegrations")) {
@@ -1917,8 +2038,10 @@ integrationRouter.delete("/clients/:clientId", async (req, res) => {
       return;
     }
     oauthService.deleteStaleIntegrationLogo(written.staleLogoStorageKey);
+    oauthService.deleteStaleIntegrationLogo(written.staleMonochromeIconStorageKey);
     for (const bot of written.bots) broadcastAgentUpdated(req, bot.serverId, bot.agentId);
     await announceRemovedAppBots(req, written.removedBots);
+    emitAgentsInvalidatedToJointRooms(req.app.get("io"), written.jointInvalidations);
     // The tasks its Bots had claimed are unclaimed now. Not awaited: one read
     // each, and it never throws.
     void broadcastTasksUpdated(req.app.get("io"), written.releasedTaskIds, "app bot uninstalled");

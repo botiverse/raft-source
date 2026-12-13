@@ -2,8 +2,8 @@
  * #triage:#618: a live message whose Activity row is not listed
  * (`not_listed`) asks for that row alone (`?ids=`, trigger `message_new`) and
  * inserts it from the answer instead of re-reading the whole list; a repeat
- * (`repeat`: the row already shows the message) reads nothing. Flag off, a
- * list not settled, a hold, or a row that cannot be inserted re-read the list
+ * (`repeat`: the row already shows the message) reads nothing. A list
+ * not settled, a hold, or a row that cannot be inserted re-read the list
  * as before, with the refusal.
  */
 import assert from "node:assert/strict";
@@ -26,7 +26,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { setScopeMarkedUnread } = await import("../src/store/markedUnreadStore");
 const { noteUncertainFacet } = await import("../src/store/inboxRowInsert");
 const { askUnlistedRow } = await import("../src/store/inboxUnlistedRow");
@@ -75,14 +75,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { flagOn?: boolean; inbox?: Record<string, unknown> } = {}) {
+function reset(opts: { inbox?: Record<string, unknown> } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   useMessageStore.setState({ currentUserId: "user-me", currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: [] as never, dmChannels: [] });
   useInboxStore.setState({
@@ -200,29 +199,7 @@ test("a thread reply's message:new not listed: its row is asked for once (no ret
   } finally { restore(); }
 });
 
-// Flag on, a listed row's repeat is the per-row rule's (receiveLiveByPosition) before any refusal.
-for (const flagOn of [false]) {
-  test(`a repeat (the row already shows the message), flag ${flagOn ? "on" : "off"}: nothing is read`, async () => {
-    const thread = {
-      kind: "thread", threadChannelId: "thread-618", parentMessageId: "parent-1", parentChannelId: "channel-older", parentChannelName: "random",
-      parentChannelType: "channel", parentMessagePreview: "parent", parentMessageSenderType: "user", parentMessageSenderId: "user-2",
-      latestActivityPreview: "reply", latestActivitySenderType: "user", latestActivitySenderId: "user-3", latestActivitySenderName: "bob",
-      latestActivityMessageId: "reply-1", latestActivitySeq: "51", doneFrontierSeq: "51", readStateLatestActivitySeq: "51", replyCount: 1,
-      lastActivityAt: "2026-11-11T10:00:00.000Z", lastReplyAt: "2026-11-11T10:00:00.000Z", unreadCount: 1, hasMention: false,
-      firstUnreadMessageId: "reply-1", firstMentionMessageId: null, taskNumber: null, taskStatus: null, taskClaimedByName: null, isFollowing: true,
-    } as unknown as InboxItem;
-    reset({ flagOn, inbox: { items: [thread, row()], totalCount: 2, allCount: 2, totalUnreadCount: 1, activeUnreadCount: 1 } });
-    try {
-      messageNew(message({ id: "reply-1", channelId: "thread-618", seq: 51, conversationContext: { channelType: "thread", parentMessageId: "parent-1", parentChannelId: "channel-older", parentChannelType: "channel" } }));
-      await settle();
-      assert.deepEqual(reads, []);
-      assert.equal(useInboxStore.getState().items[0]!.unreadCount, 1, "counted once");
-    } finally { restore(); }
-  });
-}
-
 for (const [name, setUp, detail] of [
-  ["flag off", () => reset({ flagOn: false }), undefined],
   ["a filter on (not the plain All list)", () => reset({ inbox: { filter: "unread" } }), undefined],
   ["a read hold on the row (Mark as Unread)", () => { reset(); setScopeMarkedUnread("channel-general", true); }, undefined],
   ["a joint conversation", () => reset(), undefined],
@@ -270,7 +247,7 @@ test("a thread the frame put in uncounted (its facet's count may be short): the 
 });
 
 test("a repeat that counted again (repeat_counted) keeps its read; a plain repeat reads nothing", () => {
-  reset({ flagOn: false });
+  reset();
   try {
     assert.equal(askUnlistedRow(message(), "message_new", { skipped: false, refused: "repeat" }), true);
     assert.equal(askUnlistedRow(message(), "message_new", { skipped: false, refused: "repeat_counted" }), false);

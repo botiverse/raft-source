@@ -1,0 +1,47 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_lower_seq_shows",
+  "rule": "done_frontier_hold",
+  "title": "A thread with no replies held on its parent's seq: the first reply, at a lower seq in the thread's own domain, shows at once",
+  "why": "The hold compares for equality, never order: a thread's seqs are in another domain than its parent's.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "thread",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "parent-1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 1000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "3",
+        "latestMessageId": "reply-1"
+      }
+    }
+  ],
+  "expect": {
+    "shown": true
+  }
+}

@@ -1,5 +1,5 @@
 import type { Channel } from "../../store/channelStore";
-import { isExternalMembersChannel, isSlackChannel } from "../layout/sidebarChannelVisibility";
+import { isExternalMembersChannel, isFeishuChannel, isSlackChannel } from "../layout/sidebarChannelVisibility";
 
 /**
  * Anyone can read the channel on the server's public page: the server's page
@@ -19,7 +19,7 @@ export type ChannelKindSource = Pick<Channel, "type" | "conversionJob" | "hasExt
 /**
  * The one chooser of a channel's kind icon: its type, whether people from
  * outside are in it (a guest, a guest server or an open invite; Q12 A),
- * whether it is connected to Slack, and whether it is on the server's public
+ * whether it is connected to a chat app (Slack, Feishu), and whether it is on the server's public
  * page. The icon's glyph is the widest group that can read the channel (the
  * web, Slack, people outside, the server or its members), with the corner lock
  * when it is private in the server (raft-design channel.md). Every surface that
@@ -31,11 +31,12 @@ export type ChannelKindSource = Pick<Channel, "type" | "conversionJob" | "hasExt
 export function channelKindIconProps(
   channel: ChannelKindSource,
   serverPublicPageLive: boolean,
-): { type: Channel["type"]; onPublicPage: boolean; external: boolean; slack: boolean } {
+): { type: Channel["type"]; onPublicPage: boolean; external: boolean; slack: boolean; feishu: boolean } {
   return {
     type: channel.type,
     onPublicPage: isChannelOnPublicPage(serverPublicPageLive, channel),
     external: isExternalMembersChannel(channel),
     slack: isSlackChannel(channel),
+    feishu: isFeishuChannel(channel),
   };
 }

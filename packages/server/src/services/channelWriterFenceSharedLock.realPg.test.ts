@@ -3,12 +3,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dbTest as test } from "../test/integration/dbTest";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import type { ServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { agents, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { addAgent, addHuman, createChannel } from "./channelService";
@@ -153,7 +151,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "writer-fence-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, {

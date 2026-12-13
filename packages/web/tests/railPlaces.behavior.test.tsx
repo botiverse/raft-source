@@ -36,6 +36,8 @@ import { RailPlaceUnavailable } from "../src/components/layout/RailPlaceUnavaila
 import { AppCardMenu } from "../src/features/apps/AppNavigationBar";
 import { useAuthStore } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
+import { useThreadStore } from "../src/store/threadStore";
+import type { FollowedThread } from "../src/store/threadStore";
 import { applyRailPlacesResponse, resetRailPlacesForTests, showUnavailableRailApp, useRailPlacesStore } from "../src/store/railPlacesStore";
 import { Sidebar } from "../src/features/sidebar/Sidebar";
 import { DEFAULT_SIDEBAR_ORDER } from "../src/store/events/serverEvents";
@@ -44,7 +46,7 @@ import { __cancelListChangedReadsForTests, listChangedSocketBindings } from "../
 import { useChannelStore } from "../src/store/channelStore";
 import { useRecentConversationStore } from "../src/store/recentConversationStore";
 import { browserOf, mirrorBrowserTabsList, useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
-import { RAIL_PLACES_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, WORKSPACE_TABS_FLAG_KEY } from "../src/store/serverFeatureFlags";
 
 const SERVER = "11111111-1111-4111-8111-111111111111";
 const STAMP_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -69,9 +71,10 @@ let sidebarOrder = serverAnswer([builtIn("members"), app(STAMP), builtIn("tasks"
 beforeEach(() => {
   resetRailPlacesForTests();
   toasts.length = 0;
-  // The person's places are behind rail_places_v0 (on in staging): these tests run with it on.
+  // The person's places are behind workspace_tabs_v0 (rail_places_v0 folded into it, #proj-workspace:#500): these
+  // tests run with it on.
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
   api.get.mockImplementation(async (url: string) => (url === `/servers/${SERVER}/sidebar-order` ? { data: sidebarOrder } : { data: {} }));
   api.patch.mockImplementation(async (_url: string, body: { places: string[]; placesVersion: number }) => {
     const places = body.places.map((key) => (key === `app:${STAMP_ID}` ? app(STAMP) : key === `app:${NOTES_ID}` ? app(NOTES) : builtIn(key)));
@@ -100,6 +103,7 @@ afterEach(() => {
   useRecentConversationStore.setState({ scopes: {} });
   useBrowserTabsStore.setState({ browsers: {} });
   mirrorBrowserTabsList(null, null);
+  useThreadStore.setState(useThreadStore.getInitialState(), true);
 });
 
 /** Raft Desktop with its tabbed browser (a shell that keeps the tab list), as installedAppLinkMark's. */
@@ -470,7 +474,7 @@ test("a place in More has the menu it has on the rail: an overflowed place moves
   }
 });
 
-test("a click on a place in More still opens it", async () => {
+test("a click on a place in More still opens it, and More closes (each place's own right-click menu doesn't keep it open)", async () => {
   const restore = shortWindow();
   try {
     renderRail();
@@ -478,6 +482,10 @@ test("a click on a place in More still opens it", async () => {
     fireEvent.click(within(await openMore()).getByTestId("left-rail-more-computers"));
     await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/s/hq/computers"));
     expect(screen.queryByTestId("rail-place-menu")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("left-rail-more-menu")).toBeNull());
+    // An App under More places (on the web its link opens it in a new tab): More closes too.
+    fireEvent.click(within(await openMore()).getByTestId("left-rail-more-app"));
+    await waitFor(() => expect(screen.queryByTestId("left-rail-more-menu")).toBeNull());
   } finally {
     restore();
   }
@@ -642,32 +650,6 @@ test("while an App's empty state shows, the sidebar's conversation row isn't sel
   expect(document.querySelectorAll('[data-slot="sidebar-item"][data-active="true"]').length).toBe(0);
 });
 
-test("while a place is dragged Help doesn't open on hover; once it's put down it does again", async () => {
-  render(
-    <MemoryRouter initialEntries={["/s/hq"]}>
-      <TestIntlProvider>
-        <TooltipProvider>
-          <LeftRail />
-        </TooltipProvider>
-      </TestIntlProvider>
-    </MemoryRouter>,
-  );
-  applyRailPlacesResponse(SERVER, sidebarOrder);
-  const help = await screen.findByTestId("left-rail-help");
-  const members = await screen.findByTestId("left-rail-tab-members");
-  act(() => members.focus());
-  fireEvent.keyDown(members, { key: " ", code: "Space" });
-  await waitFor(() => expect(screen.getByRole("navigation").querySelector("[data-drag-origin]")).not.toBeNull());
-  hover(help);
-  await settle();
-  expect(help.getAttribute("aria-expanded")).not.toBe("true");
-  unhover(help);
-  fireEvent.keyDown(members, { key: "Escape", code: "Escape" });
-  await waitFor(() => expect(screen.getByRole("navigation").querySelector("[data-drag-origin]")).toBeNull());
-  hover(help);
-  await waitFor(() => expect(help.getAttribute("aria-expanded")).toBe("true"));
-});
-
 test("the rail's Bell opens on hover, but not while a place is dragged", async () => {
   const { setRailDragging } = await import("../src/components/layout/railDrag");
   render(<MemoryRouter><TestIntlProvider><NotificationTrigger flavor="rail-bottom" notifications={[]} /></TestIntlProvider></MemoryRouter>);
@@ -698,10 +680,20 @@ test("Edit navigation bar draws a seam under its head only while the list has mo
   expect(head.hasAttribute("data-scrolled")).toBe(false);
 });
 
-// rail_places_v0 off (production's default: no row) or still loading: the rail of v1.38.3.
-test("with rail_places_v0 off the rail is v1.38.3's: every tab in the account's order, no More, no App, no place menu", async () => {
+// rail_places_v0 folded into workspace_tabs_v0 (#proj-workspace:#500): the tabs flag alone draws the person's places.
+test("with workspace_tabs_v0 on and no rail_places_v0 the rail is the person's places: their list, More, the App, the place menu", async () => {
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
+  renderRail();
+  await waitFor(() => expect(placeOrder()).toEqual(["chat", "activity", "members", `app:${STAMP_ID}`, "tasks"]));
+  expect(screen.getByTestId("left-rail-more")).toBeTruthy();
+  expect(screen.getByTestId("left-rail-app-place")).toBeTruthy();
+});
+
+// workspace_tabs_v0 off (production's default: no row) or still loading: the rail of v1.38.3.
+test("with workspace_tabs_v0 off the rail is v1.38.3's: every tab in the account's order, no More, no App, no place menu", async () => {
+  resetServerFeatureFlagsForTests();
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   // The server's list (from staging use) lacks Computers and Apps and holds an App: none of it is followed.
   renderRail();
   expect(placeOrder()).toEqual(["chat", "activity", "computers", "tasks", "apps", "members"]);
@@ -713,19 +705,19 @@ test("with rail_places_v0 off the rail is v1.38.3's: every tab in the account's 
   expect(screen.queryByText("Edit navigation bar")).toBeNull();
 });
 
-test("while rail_places_v0 loads the rail is v1.38.3's too, and turns into the places once it answers on", async () => {
+test("while workspace_tabs_v0 loads the rail is v1.38.3's too, and turns into the places once it answers on", async () => {
   resetServerFeatureFlagsForTests();
   renderRail();
   expect(placeOrder()).toEqual(["chat", "activity", "computers", "tasks", "apps", "members"]);
   expect(screen.queryByTestId("left-rail-more")).toBeNull();
-  act(() => setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true));
+  act(() => setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true));
   expect(placeOrder()).toEqual(["chat", "activity", "members", `app:${STAMP_ID}`, "tasks"]);
   expect(screen.getByTestId("left-rail-more")).toBeTruthy();
 });
 
-test("with rail_places_v0 off a drag saves the account's order, never the server's places", async () => {
+test("with workspace_tabs_v0 off a drag saves the account's order, never the server's places", async () => {
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   renderRail();
   const members = screen.getByTestId("left-rail-tab-members");
   act(() => members.focus());
@@ -743,9 +735,9 @@ test("with rail_places_v0 off a drag saves the account's order, never the server
   expect(useRailPlacesStore.getState().snapshot?.places.map((place) => place.key)).toEqual(["chat", "activity", "members", `app:${STAMP_ID}`, "tasks"]);
 });
 
-test("with rail_places_v0 off an App's ⋮ (the Apps page) and its details offer nothing about the navigation bar", () => {
+test("with workspace_tabs_v0 off an App's ⋮ (the Apps page) and its details offer nothing about the navigation bar", () => {
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   applyRailPlacesResponse(SERVER, sidebarOrder);
   render(<MemoryRouter><TestIntlProvider><AppCardMenu clientId={NOTES_ID} name="Notes" /><AppCardMenu clientId={STAMP_ID} name="Stamp" /></TestIntlProvider></MemoryRouter>);
   // useAppNavigationBar answers null: no ⋮ on the card, and no Add / Remove button in the App's details either.
@@ -1571,3 +1563,64 @@ test("a finger's hold on a place in More opens its menu too; moving on drags it 
   }
 });
 
+// The Tasks place's dot (#triage:#757): on while some task conversation the
+// person follows has unread replies, by the followed list the board's per-task
+// pixel reads (one read cursor: reading it on the board or in Activity clears
+// both). A thread that isn't a task conversation, or a task conversation the
+// person unfollowed, never lights it.
+const TASK_CONVERSATION = "22222222-2222-4222-8222-222222222222";
+const PLAIN_THREAD = "33333333-3333-4333-8333-333333333333";
+
+function followedRow(threadChannelId: string, unreadCount: number, task: boolean): FollowedThread {
+  return {
+    threadChannelId,
+    parentMessageId: task ? null : "44444444-4444-4444-8444-444444444444",
+    channelId: "55555555-5555-4555-8555-555555555555",
+    channelName: "general",
+    latestActivitySeq: null,
+    replyCount: unreadCount,
+    lastReplyAt: null,
+    unreadCount,
+    // The plain thread is one under a pre-v2 task's host message: task
+    // metadata, but a message thread, not a task conversation.
+    taskNumber: 7,
+    taskStatus: "in_progress",
+    taskClaimedByName: null,
+    taskId: "66666666-6666-4666-8666-666666666666",
+    ...(task ? { conversationKind: "task" as const, taskTitle: "Ship it" } : { conversationKind: "thread" as const }),
+  } as unknown as FollowedThread;
+}
+
+function tasksPlaceDot(): Element | null {
+  return screen.getByTestId("left-rail-tab-tasks").querySelector('[data-slot="app-rail-item-indicator"]');
+}
+
+test("a followed task conversation with unread lights the Tasks place's dot; reading it clears the dot", () => {
+  api.post.mockResolvedValue({ data: {} });
+  useThreadStore.setState({ followedThreads: [] });
+  renderRail();
+  expect(tasksPlaceDot()).toBeNull();
+
+  act(() => { useThreadStore.setState({ followedThreads: [followedRow(TASK_CONVERSATION, 2, true)] }); });
+  expect(tasksPlaceDot()).not.toBeNull();
+
+  // The read cursor the board and Activity both move.
+  act(() => { useThreadStore.getState().clearThreadUnread(TASK_CONVERSATION); });
+  expect(tasksPlaceDot()).toBeNull();
+});
+
+test("unread in a thread that is not a task conversation (even a pre-v2 task's thread) leaves the Tasks dot off", () => {
+  useThreadStore.setState({ followedThreads: [followedRow(PLAIN_THREAD, 3, false)] });
+  renderRail();
+  expect(tasksPlaceDot()).toBeNull();
+});
+
+test("unfollowing the task conversation turns the Tasks dot off", async () => {
+  api.post.mockResolvedValue({ data: {} });
+  useThreadStore.setState({ followedThreads: [followedRow(TASK_CONVERSATION, 1, true)], taskFollowOverrides: {} });
+  renderRail();
+  expect(tasksPlaceDot()).not.toBeNull();
+
+  await act(async () => { await useThreadStore.getState().unfollowTaskConversation(TASK_CONVERSATION); });
+  expect(tasksPlaceDot()).toBeNull();
+});

@@ -2,8 +2,8 @@ import { TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { liveTaskWaitsOn } from "../utils/taskWaiting";
 import type { TaskWaitingLiveTask } from "../utils/taskWaiting";
-import { requestRowReread, rowPositionOn } from "./inboxRowPosition";
-import { requestInboxBackgroundRefresh, useInboxStore } from "./inboxStore";
+import { requestRowReread } from "./inboxRowPosition";
+import { useInboxStore } from "./inboxStore";
 import { useMessageStore } from "./messageStore";
 import type { ThreadInboxItem } from "./inboxStore";
 import { readServerFeatureFlag } from "./serverFeatureFlags";
@@ -21,8 +21,7 @@ export type TaskWaitingHoldTask = TaskWaitingLiveTask & { id: string; claimedAt?
  * puts one on with a read: when the task now waits on the reader, its row is
  * listed, and the row has no `waiting`, or the task came to them since the one
  * it shows (it waited on someone else, or was claimed again), that one row is
- * re-read (`?ids=`, trigger `task_waiting`) where `inbox_row_position_v1` is
- * on, else the list, throttled as every realtime read. Nothing is read where
+ * re-read (`?ids=`, trigger `task_waiting`), throttled as every realtime read. Nothing is read where
  * `task_waiting_on_you_v0` is off, or for a row the list doesn't show (its
  * own read brings `waiting`). True when it asks for a read.
  */
@@ -38,7 +37,6 @@ export function askTaskWaitingRow(previous: TaskWaitingHoldTask | null, task: Ta
   const newHold = !row.waiting
     || (previous !== null && (!liveTaskWaitsOn(previous, userId) || (previous.claimedAt ?? null) !== (task.claimedAt ?? null)));
   if (!newHold) return false;
-  if (rowPositionOn(serverId)) requestRowReread(row.threadChannelId, "task_waiting");
-  else requestInboxBackgroundRefresh("task_waiting");
+  requestRowReread(row.threadChannelId, "task_waiting");
   return true;
 }

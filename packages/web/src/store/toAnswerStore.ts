@@ -5,8 +5,10 @@
  *
  * - Read from GET /api/actions/to-answer, which decides every card (its
  *   conversation readable, the card theirs to answer); nothing here decides
- *   who sees what. Only ThreadsInbox asks for the first read, and only while
- *   the flag is on, so with it off nothing is ever fetched.
+ *   who sees what. The app shell (features/thread/useToAnswerListLive, for
+ *   the marks outside Activity: store/toAnswerWaiting) and ThreadsInbox ask
+ *   for a read, only while the flag is on, so with it off nothing is ever
+ *   fetched.
  * - Live: `to-answer:changed` (store/listChangedSocket.ts). `opened` re-reads
  *   (debounced); `ended` marks the row ("Answered by X", "Withdrawn"...), takes
  *   it out of the count at once and removes it TO_ANSWER_ENDED_LINGER_MS
@@ -50,6 +52,12 @@ interface ToAnswerState {
   /** "To answer" is the Filter's kept choice, for `chosenServerId`. */
   chosen: boolean;
   chosenServerId: string | null;
+  /**
+   * The row last opened in Activity's detail slot: its card's message and the
+   * slot it opened (`<kind>:<id>`). The row looks open (raft-ui's active) while
+   * that slot is still the one shown, as an ordinary Activity row does.
+   */
+  opened: { messageId: string; slot: string } | null;
 }
 
 const initial: ToAnswerState = {
@@ -60,6 +68,7 @@ const initial: ToAnswerState = {
   ended: {},
   chosen: false,
   chosenServerId: null,
+  opened: null,
 };
 
 export const useToAnswerStore = create<ToAnswerState>()(() => ({ ...initial }));
@@ -109,8 +118,12 @@ function endedListed(items: readonly ToAnswerItem[], ended: Readonly<Record<stri
   return items.filter((item) => ended[item.messageId]).length;
 }
 
-/** Marks the row ended, out of the count now, and removes it after the linger. */
-function endRow(messageId: string, how: ToAnswerEnded): void {
+/**
+ * Marks the row ended, out of the count now, and removes it after the linger:
+ * on a `to-answer:changed`, at its deadline, or as this person closed it from
+ * its row menu (ToAnswerList). The first end is the one kept.
+ */
+export function endToAnswerRow(messageId: string, how: ToAnswerEnded): void {
   const state = useToAnswerStore.getState();
   if (state.ended[messageId] || !state.items.some((item) => item.messageId === messageId)) return;
   const ended = { ...state.ended, [messageId]: how };
@@ -124,7 +137,7 @@ function endRow(messageId: string, how: ToAnswerEnded): void {
   }, TO_ANSWER_ENDED_LINGER_MS));
 }
 
-/** Ends the rows past their deadline, then waits for the next one. */
+/** Ends the rows past their deadline, then waits for the next one. Not a question's: its expiry is soft (#triage:#763), it still waits. */
 function scheduleExpiry(): void {
   if (expiryTimer !== null) clearClockTimeout(expiryTimer);
   expiryTimer = null;
@@ -132,10 +145,10 @@ function scheduleExpiry(): void {
   const now = currentTimeMs();
   let next = Number.POSITIVE_INFINITY;
   for (const item of items) {
-    if (ended[item.messageId] || !item.expiresAt) continue;
+    if (ended[item.messageId] || !item.expiresAt || item.kind !== "request") continue;
     const at = Date.parse(item.expiresAt);
     if (!Number.isFinite(at)) continue;
-    if (at <= now) endRow(item.messageId, { state: "expired" });
+    if (at <= now) endToAnswerRow(item.messageId, { state: "expired" });
     else next = Math.min(next, at);
   }
   if (Number.isFinite(next)) expiryTimer = setClockTimeout(scheduleExpiry, Math.min(next - now, MAX_TIMER_MS));
@@ -195,7 +208,7 @@ export function applyToAnswerChanged(event: ToAnswerChangedEvent): void {
     requestToAnswerRefetch(event.serverId);
     return;
   }
-  endRow(event.messageId, { state: event.state, ...(event.byName ? { byName: event.byName } : {}) });
+  endToAnswerRow(event.messageId, { state: event.state, ...(event.byName ? { byName: event.byName } : {}) });
 }
 
 /** The event as it arrives off the socket: only a well-formed one is applied. */

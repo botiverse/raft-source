@@ -1,5 +1,7 @@
+import { requestBadgeSnapshot, requestBadgeSnapshots } from "../services/notifications/badgeEvents";
+import { computerNameRefusal } from "../services/computerName";
 import { codexAccessEnabled } from "../services/codexAccessGate";
-import { computerAttentionForViewer, computerReadinessForViewer, isLiveSessionActivity, loadComputerReadinessInputs, loadMemberDisplayNames, loadReadinessAgentsByMachine, readinessAgentOwnerUserId, readinessViewerForRole, type ReadinessOwnedAgent } from "../services/runtimeReadinessService";
+import { agentComputerFeatureTooOldFact, computerAttentionForViewer, computerReadinessForViewer, isLiveSessionActivity, loadComputerReadinessInputs, loadMemberDisplayNames, loadReadinessAgentsByMachine, readinessAgentOwnerUserId, readinessViewerForRole, type ReadinessOwnedAgent } from "../services/runtimeReadinessService";
 import { objectActivityUnreadBatch } from "../services/objectActivity";
 import { hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { serverSsoRouter } from "./serverSso";
@@ -7,14 +9,15 @@ import { SERVER_NOT_FOUND, serverDataExportsRouter } from "./dataExports";
 import { dataExportEnabledFor } from "../services/dataExport/jobs";
 import { getMemberContextExportEnabled, setMemberContextExportEnabled } from "../services/dataExport/serverSettings";
 import { agentContextViewGrantRouter } from "./agentContextViewGrants";
+import { agentStateHistoryRouter } from "./agentStateHistory";
 import {
   setRequestTraceComputerProbeState,
   setRequestTraceComputerTarget,
   setRequestTraceErrorCode,
 } from "../middleware/requestObservability";
-import { announceArchivedAssistants } from "../services/assistantLifecycleService";
 import { broadcastTasksUpdated } from "../services/taskMutationBroadcast";
-import { computerVersionFloor, refusedComputerVersionOf } from "../services/computerVersionFloorService";
+import { computerVersionFloor, machineListVersionGate, refusedComputerVersionOf } from "../services/computerVersionFloorService";
+import { isComputerVersionStopRefusedEnabled, listedVersionRefusedAt, readStopRefusedAfterMs, stoppedRefusedMachine } from "../services/computerHandshakeStop";
 import { markAgentArchiveWorkspaceDeleted } from "../services/agentArchiveService";
 import { Router, type Request, type RequestHandler, type Response, type Router as RouterType } from "express";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
@@ -47,7 +50,7 @@ import * as serverAgreementService from "../services/serverAgreementService";
 import { countAgents, countMachines, countChannels, getHistoryCutoff, HumanSeatLimitError } from "../services/planService";
 import { notePaywallHit } from "./paywallHit";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { planMentionRedriveHttpStatus } from "../services/agentOrchestrator";
+import { createMachineRuntimeFlagReader, planMentionRedriveHttpStatus } from "../services/agentOrchestrator";
 import { buildMachineReadModel, withoutMachineKeySecrets } from "../services/machineReadModel";
 import { sameMachineGroupsForServer } from "../services/computerHostIdentityService";
 import {
@@ -73,7 +76,7 @@ import {
 import { createUserComputerLifecycleOperation, markComputerLifecycleCommandSent } from "../services/computerLifecycleOperationService";
 import { isTranslationProviderConfigured } from "../services/messageTranslationService";
 import { isReceiverStatePushEnabled } from "../services/receiverStatePushService";
-import { firstUnavailableRailApp, loadMemberRailPlaces, parseMobileRailPlacesInput, parseRailPlacesInput, railPlaceApps, withKeptMobileRailPlaces, withKeptRailPlaces, type MemberRailPlaces } from "../services/railPlacesService";
+import { firstUnavailableRailApp, loadMemberRailPlaces, parseMobileBarCountInput, parseMobileRailPlacesInput, parseRailPlacesInput, railPlaceApps, mobileRailPlacesToStore, withKeptRailPlaces, type MemberRailPlaces, type MobileRailPlacesUpdate } from "../services/railPlacesService";
 import { getServerSettings } from "../services/serverSettingsService";
 import { projectServerPublicProfile } from "../services/serverProfileProjection";
 import {
@@ -93,11 +96,12 @@ import {
   machineLocalReplayFailureCode,
   sendMachineAffinityUnavailable,
 } from "../machineLocalReplay";
-import { AGENT_LOUNGE_FEATURE_FLAG_KEY, asServerId, DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, feedbackDiagnosticsBundleRequestFor, isFeedbackDiagnosticsBundleRange, type FeedbackDiagnosticsBundleRequest, isRemoteUpgradeSupported, isDaemonInstallKind, evaluateComputerVersionGate, asMachineId, COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE, COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS, currentDate, FEEDBACK_REPORT_SESSION_RECORD_EVENT, feedbackSessionRecordAnswer, INVALID_EMAIL_MESSAGE, parseChannelSideLayout, PUBLIC_SERVER_FEATURE_FLAG_KEY, readComputerSettings, RUNTIMES, runtimeHasClosedModelCatalog, RUNTIME_ACCOUNT_USAGE_PROVIDERS, RAFT_CLIENT_CAPABILITIES_HEADER, runtimeAccountUsageReadableWith, safeParseRuntimeAccountUsageSnapshot, SERVER_NAME_MAX_LENGTH, SERVER_SYSTEM_NOTIFICATIONS_CONTRACT_VERSION, systemAttentionReceiptInputSchema, validateEmailAddress, type ComputerInstallerRepairHint, type ComputerRevocation, type ComputerUpgradeScopeUnavailable, type FeedbackReportSessionRecordEvent, type MachineListRefusalFields, type RuntimeAccountUsageProvider, type RuntimeModelSourceOutcome, type ServerCapability, type ServerDataExportSettings, type ServerModelLabelCatalog, type MemberRemovalImpact, type RailMobilePlaceKey, type RailPlaceKey, type ServerPlan, type ServerRole } from "@botiverse/raft-shared";
+import { AGENT_LOUNGE_FEATURE_FLAG_KEY, CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY, asServerId, DAEMON_CAPABILITY_FEEDBACK_DIAGNOSTICS_BUNDLE, feedbackDiagnosticsBundleRequestFor, isFeedbackDiagnosticsBundleRange, type FeedbackDiagnosticsBundleRequest, isRemoteUpgradeSupported, isDaemonInstallKind, asMachineId, COMPUTER_CAPABILITY_SERVICE_IPC_UNREACHABLE, COMPUTER_CAPABILITY_SUPERVISOR_MUTATIONS, currentDate, FEEDBACK_REPORT_SESSION_RECORD_EVENT, feedbackSessionRecordAnswer, INVALID_EMAIL_MESSAGE, parseChannelSideLayout, PUBLIC_SERVER_FEATURE_FLAG_KEY, readComputerSettings, RUNTIMES, runtimeHasClosedModelCatalog, RUNTIME_ACCOUNT_USAGE_PROVIDERS, RAFT_CLIENT_CAPABILITIES_HEADER, runtimeAccountUsageAutoRefreshableWith, runtimeAccountUsageReadableWith, safeParseRuntimeAccountUsageSnapshot, SERVER_NAME_MAX_LENGTH, SERVER_SYSTEM_NOTIFICATIONS_CONTRACT_VERSION, systemAttentionReceiptInputSchema, validateEmailAddress, type ComputerInstallerRepairHint, type ComputerRevocation, type ComputerUpgradeScopeUnavailable, type FeedbackReportSessionRecordEvent, type MachineListRefusalFields, type RuntimeAccountUsageProvider, type RuntimeModelSourceOutcome, type ServerCapability, type ServerDataExportSettings, type ServerModelLabelCatalog, type MemberRemovalImpact, type RailPlaceKey, type ServerPlan, type ServerRole } from "@botiverse/raft-shared";
 import { parseRuntimeFormV2ClientCapabilities, RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY } from "@botiverse/raft-runtime-form";
-import { canInspectAgentPrivateSurfaces, myAssistantRouter } from "./agents";
+import { canInspectAgentPrivateSurfaces } from "./agents";
+import { handleDelegatedMessageRetraction } from "./messageMutations";
+import { answerAssistantRemoved } from "../lib/assistantRemoved";
 import { buildChannelMembersView } from "./channels";
-import { assistantWeChatRouter } from "./assistantWeChat";
 import { emitMemberAppearanceUpdated, parseMemberAppearanceInput } from "../lib/memberAppearanceInput";
 import { getAgentUsageRoute } from "./agentUsage";
 import { actorRoleHasServerCapability, decideWorkerRuntimesChange, getActorServerRoleInServer } from "../lib/actorPermissions";
@@ -107,7 +111,6 @@ import { FencedAuthorizationDeniedError, ServerMembershipRevokedError, withActor
 import { createScopeAttestation } from "../lib/scopeAttestation";
 import { getDb } from "../db/index";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
-import { backfillServerChannelPublicIds } from "../services/publicIdBackfill";
 import { channels, computerLifecycleOperations, computers as computersTable, machines as machinesTable, servers } from "../db/schema";
 import { requireServerMatchesParam, respondInvalidOrExpiredToken } from "../middleware/auth";
 import { DeviceSessionRevokedError, lockLiveSessionFamily, webSessionFamilyOf } from "../services/sessionService";
@@ -117,16 +120,18 @@ import { traceRouteFailure } from "../tracing/routeFailure";
 import { sendJsonServerError } from "./errorResponse";
 import { refuseWithoutRecentSecondFactor } from "./secondFactor";
 import { refuse, RefusalError, refuseServiceError, sentenceQuoting, type RefusalInput } from "../lib/refusal";
+import { imageUploadFormRefusal } from "../lib/imageUploadFormRefusal";
 import { serviceMessageRefusal } from "./agentRouteRefusals";
 import { SERVER_MANAGEMENT_GUEST_REFUSAL } from "../middleware/denyServerGuests";
 import { DeploymentUserLimitError } from "../services/deploymentUserLimit";
-import { readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_RESPONSE_HEADER } from "./rwStaleRead";
+import { readWithStaleOnOverload, resolveSoftTimeoutMs, STALE_AGE_HEADER, STALE_RESPONSE_HEADER } from "./rwStaleRead";
 import type { DbQueryTracer } from "../tracing/dbQueryTrace";
 import {
   createAvatarUpload,
   MAX_PROFILE_AVATAR_BYTES,
   PROFILE_AVATAR_BAD_FORMAT_MESSAGE,
   PROFILE_AVATAR_TOO_LARGE_MESSAGE,
+  AVATAR_UPLOAD_FIELD,
   runSingleAvatarUpload,
   storeServerAvatar,
 } from "../services/avatarService";
@@ -149,7 +154,13 @@ import {
   runtimeFormCopyLocale,
   setRuntimeFormCopyHeaders,
 } from "../services/runtimeFormV2Copy";
-import { isRuntimeFormV3Request, resolveRuntimeFormV3OptionSource, runtimeFormV3Revision, serveRuntimeFormV3 } from "../services/runtimeFormV3";
+import {
+  isRuntimeFormV3Request,
+  resolveRuntimeFormV3OptionSource,
+  RUNTIME_FORM_V2_RETIRED_REFUSAL,
+  runtimeFormV3Revision,
+  serveRuntimeFormV3,
+} from "../services/runtimeFormV3";
 import { BuiltInModelCatalogError } from "../services/builtinModelCatalogCompatibility";
 import { evaluateFeatureFlag, evaluateFeatureFlags } from "../services/featureFlagService";
 import {
@@ -365,8 +376,12 @@ function emitServerNotificationPrefsUpdated(
   req: { app: { get(key: string): unknown }; params: { id: string }; userId?: string },
   prefs: serverService.MemberNotificationPreferences,
 ): void {
-  if (!prefs.changed || !isReceiverStatePushEnabled()) return;
+  if (!prefs.changed) return;
   const io = req.app.get("io") as SocketServer | undefined;
+  // A server moving to or from `none` enters or leaves the badge (contract
+  // §6): a full snapshot, not behind the receiver-state switch.
+  requestBadgeSnapshot(req.userId, "push_mode", io);
+  if (!isReceiverStatePushEnabled()) return;
   // Same payload as PUT /notification-levels (contract §2.3): `type` and
   // `level` added, the older fields unchanged.
   io?.to(`user:${req.userId}`).emit("notification_prefs:updated", {
@@ -437,13 +452,14 @@ function sendMobilePlacesVersionConflict(res: Response, current: MemberRailPlace
     code: "MOBILE_PLACES_VERSION_CONFLICT",
     mobilePlacesVersion: current.mobilePlacesVersion,
     mobilePlaces: current.mobilePlaces,
+    mobileBarCount: current.mobileBarCount,
   });
 }
 
 /**
- * The person's phone-and-tablet list on this server changed: their clients
- * redraw it from this. Its own event, not rail_places:updated, which older
- * clients read as the desktop list.
+ * The person's phone-and-tablet list (or the phone's bar count) on this
+ * server changed: their clients redraw it from this. Its own event, not
+ * rail_places:updated, which older clients read as the desktop list.
  */
 function emitMobilePlacesUpdated(
   req: { app: { get(key: string): unknown }; userId?: string },
@@ -456,6 +472,7 @@ function emitMobilePlacesUpdated(
     serverId,
     mobilePlaces: places.mobilePlaces,
     mobilePlacesVersion: places.mobilePlacesVersion,
+    mobileBarCount: places.mobileBarCount,
   });
 }
 
@@ -552,7 +569,7 @@ function normalizeSectionPlacements(value: unknown): serverService.SidebarSectio
 
 const SIDEBAR_SORT_MODES = new Set(["manual", "recent", "az"]);
 const CHANNEL_PANEL_TAB_IDS = new Set(["chat", "tasks", "files"]);
-const AGENT_PANEL_TAB_IDS = new Set(["profile", "chat", "dms", "reminders", "workspace", "integrations", "mcp", "activity", "usage"]);
+const AGENT_PANEL_TAB_IDS = new Set(["profile", "chat", "dms", "reminders", "workspace", "integrations", "mcp", "activity", "usage", "screen"]);
 type ServerMemberProfile = NonNullable<Awaited<ReturnType<typeof serverService.getServerMemberProfile>>>;
 type ChannelScopedHumanProfile = Pick<ServerMemberProfile, "userId" | "name" | "displayName" | "description" | "avatarUrl"> & {
   serverId: string;
@@ -1069,7 +1086,8 @@ serverRouter.patch("/order", async (req, res) => {
 serverRouter.get("/unread-summary", async (req, res) => {
   try {
     addTraceEvent("unread_summary.load.started");
-    const { value: summary, stale, staleReason, traceAttrs: staleTraceAttrs } = await readWithStaleOnOverload({
+    const { value: remembered, stale, staleReason, staleAgeSeconds, traceAttrs: staleTraceAttrs } = await readWithStaleOnOverload({
+      clientMaxAge: req.get("X-Raft-Stale-Max-Age"),
       surface: "servers_unread_summary",
       userId: req.userId!,
       scope: "all",
@@ -1156,7 +1174,13 @@ serverRouter.get("/unread-summary", async (req, res) => {
         return summary;
       },
     });
-    if (stale) res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+    let summary = remembered;
+    if (stale) {
+      const currentServers = new Set((await serverService.getUserServers(req.userId!)).map(row => String(row.id)));
+      summary = remembered.filter(row => currentServers.has(row.serverId));
+      res.setHeader(STALE_RESPONSE_HEADER, staleReason ?? "rw_overloaded");
+      if (staleAgeSeconds !== undefined) res.setHeader(STALE_AGE_HEADER, staleAgeSeconds);
+    }
     addTraceEvent("response.ready", {
       ...staleTraceAttrs,
       stale_served: stale,
@@ -1183,7 +1207,8 @@ serverRouter.post("/", async (req, res) => {
     res.json(server);
   } catch (err) {
     if (err instanceof ServerCreateInputError) {
-      res.status(err.status).json({ error: err.message });
+      if (err.code) refuse(res, err.status, { code: err.code, error: err.message });
+      else res.status(err.status).json({ error: err.message });
     } else if (err instanceof RefusalError) {
       refuse(res, err.status, err.refusal);
     } else {
@@ -1215,6 +1240,8 @@ serverRouter.post("/join-community", async (req, res) => {
     kickAppNotificationDelivery();
     const io = req.app.get("io") as SocketServer | undefined;
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    // A new server joins the person's badge (badge contract §6: a full snapshot).
+    requestBadgeSnapshot(req.userId, "membership", io);
     if (io) {
       io.to(`server:${result.serverId}`).emit("server:member-added", {
         serverId: result.serverId,
@@ -1277,12 +1304,13 @@ serverRouter.use("/:id/sso", serverSsoRouter);
 // View Context grants (#wg-ax:#15; answered as an unknown route while agent_context_view_v0 is off).
 // Refuses Guests itself (owner/admin only, or a revoke by the grant's granter).
 serverRouter.use("/:id/agent-context-view-grants", agentContextViewGrantRouter);
-// The assistant's WeChat bridge (behind assistant_wechat_v0): each person's own.
-// Mounted above the Guest gate below, so it refuses Guests itself (all but
-// Disconnect: assistantWeChat.ts).
-serverRouter.use("/:id/assistant/wechat", assistantWeChatRouter);
-// RFC 075 v4 "my assistant": each person's own assistant in this server.
-serverRouter.use("/:id/assistant", myAssistantRouter);
+// Agent state-history read log (#wg-rbac:#142). Refuses Guests itself.
+serverRouter.use("/:id/agent-state-history", agentStateHistoryRouter);
+// The personal assistant was removed: its routes answer 410 `assistant_removed`
+// (old apps and clients still call them), but for an owner retracting a message
+// their assistant sent as them.
+serverRouter.delete("/:id/assistant/delegated/:messageId", handleDelegatedMessageRetraction);
+serverRouter.use("/:id/assistant", answerAssistantRemoved);
 
 const guestHiddenServerSurfaces: string[] = [
   "/:id/settings",
@@ -1297,8 +1325,6 @@ const guestHiddenServerSurfaces: string[] = [
 // Guests retain the minimal server identity needed to enter the workspace,
 // but server-wide settings, directories, profiles, counts, Apps, Agents, and
 // Computers stay hidden. Channel roster/read policy is resolved separately.
-// The assistant routers mounted above this gate refuse Guests themselves: the
-// WeChat bridge (all but Disconnect) and myAssistantRouter (all but its GET).
 serverRouter.use(guestHiddenServerSurfaces, async (req, res, next) => {
   const callerRole = await getActorServerRoleInServer(String(req.params.id), "user", req.userId!);
   if (callerRole === "guest") {
@@ -1383,6 +1409,8 @@ serverRouter.delete("/:id", async (req, res) => {
           serverId: req.params.id,
         });
       }
+      // The server leaves each member's badge (a full snapshot without it).
+      requestBadgeSnapshots(memberIds, "membership", io);
     }
     res.json({ ok: true });
   } catch {
@@ -1414,6 +1442,11 @@ serverRouter.patch("/:id", async (req, res) => {
       }
       if (trimmed.length > SERVER_NAME_MAX_LENGTH) {
         refuse(res, 400, { code: "server_name_invalid", error: `The server's new name can be at most ${SERVER_NAME_MAX_LENGTH} characters.` });
+        return;
+      }
+      const notOneLine = await serverService.serverRenameOneLineRefusal(req.params.id, trimmed);
+      if (notOneLine) {
+        refuse(res, 400, { code: "server_name_invalid", error: notOneLine });
         return;
       }
       updates.name = trimmed;
@@ -1486,6 +1519,11 @@ serverRouter.post("/:id/avatar", async (req, res) => {
       });
       return;
     }
+    const formRefusal = imageUploadFormRefusal(err, AVATAR_UPLOAD_FIELD);
+    if (formRefusal) {
+      refuse(res, 400, formRefusal);
+      return;
+    }
     if (err.message?.includes(PROFILE_AVATAR_BAD_FORMAT_MESSAGE)) {
       refuse(res, 400, serviceMessageRefusal("PROFILE_AVATAR_BAD_FORMAT", err.message, PROFILE_AVATAR_BAD_FORMAT_MESSAGE));
       return;
@@ -1524,7 +1562,7 @@ serverRouter.post("/:id/leave", async (req, res) => {
     }
 
     const guestChannelId = callerRole === "guest" ? await channelService.getGuestChannelId(req.params.id, req.userId!) : null;
-    const { archivedAssistantIds, releasedTaskIds, detachedComputers } = await serverService.removeMember(req.params.id, req.userId!, {
+    const { releasedTaskIds, detachedComputers } = await serverService.removeMember(req.params.id, req.userId!, {
       reason: "left",
       actorUserId: req.userId!,
       actorRole: callerRole,
@@ -1533,7 +1571,7 @@ serverRouter.post("/:id/leave", async (req, res) => {
     });
 
     const io = req.app.get("io") as SocketServer | undefined;
-    announceArchivedAssistants(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, req.params.id, req.userId!, archivedAssistantIds);
+    // Tasks a legacy assistant archived with the member had claimed (until P5).
     // Not awaited (one read per released task; never throws): the response does not wait on it.
     void broadcastTasksUpdated(io, releasedTaskIds);
     // Not awaited (notices; never throws): the response does not wait on them.
@@ -1545,6 +1583,8 @@ serverRouter.post("/:id/leave", async (req, res) => {
         userId: req.userId,
       });
     }
+    // The server leaves the person's badge (a full snapshot without it).
+    requestBadgeSnapshot(req.userId, "membership", io);
 
     res.json({ ok: true });
   } catch (err) {
@@ -2524,6 +2564,7 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
     const rawPlacesVersion = req.body?.placesVersion;
     const rawMobilePlaces = req.body?.mobilePlaces;
     const rawMobilePlacesVersion = req.body?.mobilePlacesVersion;
+    const rawMobileBarCount = req.body?.mobileBarCount;
     const normalizedChannelOrder = rawChannelOrder === undefined ? undefined : normalizeOrderIds(rawChannelOrder);
     const normalizedAgentOrder = rawAgentOrder === undefined ? undefined : normalizeOrderIds(rawAgentOrder);
     const normalizedDmOrder = rawDmOrder === undefined ? undefined : normalizeOrderIds(rawDmOrder);
@@ -2593,6 +2634,13 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       return;
     }
     const mobilePlacesKeys = parsedMobilePlaces?.ok ? parsedMobilePlaces.keys : undefined;
+    // How many of that list are in the phone's bottom bar: with it or alone, on the same version.
+    const parsedMobileBarCount = rawMobileBarCount === undefined ? undefined : parseMobileBarCountInput(rawMobileBarCount);
+    if (parsedMobileBarCount && !parsedMobileBarCount.ok) {
+      refuse(res, 400, { code: parsedMobileBarCount.refusal.code, error: parsedMobileBarCount.refusal.error });
+      return;
+    }
+    const mobileBarCount = parsedMobileBarCount?.ok ? parsedMobileBarCount.count : undefined;
 
     const hasLegacyPinnedFields = normalizedPinnedChannelIds !== undefined || normalizedPinnedAgentIds !== undefined || normalizedPinnedOrder !== undefined;
     if (normalizedPinned !== undefined && hasLegacyPinnedFields) {
@@ -2600,7 +2648,7 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       return;
     }
 
-    if (normalizedChannelOrder === undefined && normalizedAgentOrder === undefined && normalizedDmOrder === undefined && normalizedChannelSortMode === undefined && normalizedJointChannelSortMode === undefined && normalizedDmSortMode === undefined && normalizedPinnedSortMode === undefined && normalizedPinnedChannelIds === undefined && normalizedPinnedAgentIds === undefined && normalizedPinnedOrder === undefined && normalizedPinned === undefined && normalizedHiddenDmIds === undefined && normalizedChannelPanelTabOrder === undefined && normalizedAgentPanelTabOrder === undefined && normalizedCustomSections === undefined && normalizedSectionOrder === undefined && normalizedSectionPlacements === undefined && normalizedChannelSideLayout === undefined && placesKeys === undefined && mobilePlacesKeys === undefined) {
+    if (normalizedChannelOrder === undefined && normalizedAgentOrder === undefined && normalizedDmOrder === undefined && normalizedChannelSortMode === undefined && normalizedJointChannelSortMode === undefined && normalizedDmSortMode === undefined && normalizedPinnedSortMode === undefined && normalizedPinnedChannelIds === undefined && normalizedPinnedAgentIds === undefined && normalizedPinnedOrder === undefined && normalizedPinned === undefined && normalizedHiddenDmIds === undefined && normalizedChannelPanelTabOrder === undefined && normalizedAgentPanelTabOrder === undefined && normalizedCustomSections === undefined && normalizedSectionOrder === undefined && normalizedSectionPlacements === undefined && normalizedChannelSideLayout === undefined && placesKeys === undefined && mobilePlacesKeys === undefined && mobileBarCount === undefined) {
       refuse(res, 400, { code: "sidebar_order_empty", error: "At least one field is required" });
       return;
     }
@@ -2686,8 +2734,8 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
       }
       placesUpdate = { keys, expectedVersion: rawPlacesVersion };
     }
-    let mobilePlacesUpdate: { keys: RailMobilePlaceKey[] | null; expectedVersion: number } | undefined;
-    if (mobilePlacesKeys !== undefined) {
+    let mobilePlacesUpdate: MobileRailPlacesUpdate | undefined;
+    if (mobilePlacesKeys !== undefined || mobileBarCount !== undefined) {
       if (rawMobilePlacesVersion === undefined) {
         const currentPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
         if (!currentPlaces) {
@@ -2697,17 +2745,22 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
         sendMobilePlacesVersionConflict(res, currentPlaces);
         return;
       }
-      const apps = await placeApps();
-      const unavailable = mobilePlacesKeys === null ? null : firstUnavailableRailApp(mobilePlacesKeys, apps);
-      if (unavailable) {
-        const error = "mobilePlaces has an App you can't open from here: it isn't installed and enabled on this server with a homepage, or you are a guest";
-        refuse(res, 400, { code: "rail_place_app_unavailable", error: sentenceQuoting([unavailable], `${error} ("${unavailable}")`, error) });
-        return;
+      if (mobilePlacesKeys) {
+        const unavailable = firstUnavailableRailApp(mobilePlacesKeys, await placeApps());
+        if (unavailable) {
+          const error = "mobilePlaces has an App you can't open from here: it isn't installed and enabled on this server with a homepage, or you are a guest";
+          refuse(res, 400, { code: "rail_place_app_unavailable", error: sentenceQuoting([unavailable], `${error} ("${unavailable}")`, error) });
+          return;
+        }
       }
-      // Stored Apps hidden only for now survive the save, merged against the
-      // list at the version this request names; a partial list stays partial.
-      const keys = mobilePlacesKeys === null ? null : await withKeptMobileRailPlaces(req.params.id, req.userId!, mobilePlacesKeys, apps, rawMobilePlacesVersion);
-      if (keys === "stale") {
+      // One value holds the list and the bar count: what the request leaves
+      // out is taken from what is stored at the version it names, and stored
+      // Apps hidden only for now survive the save; a partial list stays partial.
+      const stored = await mobileRailPlacesToStore(req.params.id, req.userId!, {
+        ...(mobilePlacesKeys !== undefined ? { keys: mobilePlacesKeys } : {}),
+        ...(mobileBarCount !== undefined ? { barCount: mobileBarCount } : {}),
+      }, placeApps, rawMobilePlacesVersion);
+      if (stored === "stale") {
         const latestPlaces = await loadMemberRailPlaces(req.params.id, req.userId!);
         if (!latestPlaces) {
           refuse(res, 404, MEMBER_NOT_FOUND_REFUSAL);
@@ -2716,7 +2769,7 @@ serverRouter.patch("/:id/sidebar-order", async (req, res) => {
         sendMobilePlacesVersionConflict(res, latestPlaces);
         return;
       }
-      mobilePlacesUpdate = { keys, expectedVersion: rawMobilePlacesVersion };
+      mobilePlacesUpdate = { stored, expectedVersion: rawMobilePlacesVersion };
     }
     const sectionUpdate = hasSectionUpdateFields
       ? canonicalizeSidebarSections(
@@ -3089,7 +3142,7 @@ serverRouter.delete("/:id/members/:memberId", async (req, res) => {
     }
 
     const guestChannelId = targetRole === "guest" ? await channelService.getGuestChannelId(req.params.id, req.params.memberId) : null;
-    const { archivedAssistantIds, releasedTaskIds, detachedComputers, disconnectedComputers } = await serverService.removeMember(req.params.id, req.params.memberId, {
+    const { releasedTaskIds, detachedComputers, disconnectedComputers } = await serverService.removeMember(req.params.id, req.params.memberId, {
       reason: "removed",
       actorUserId: req.userId!,
       actorRole: callerRole,
@@ -3097,7 +3150,7 @@ serverRouter.delete("/:id/members/:memberId", async (req, res) => {
     });
     const io = req.app.get("io") as SocketServer | undefined;
     emitGuestChannelRelationChanged(io, guestChannelId);
-    announceArchivedAssistants(io, req.app.get("agentOrchestrator") as AgentOrchestrator | undefined, req.params.id, req.params.memberId, archivedAssistantIds);
+    // Tasks a legacy assistant archived with the member had claimed (until P5).
     // Not awaited (one read per released task; never throws): the response does not wait on it.
     void broadcastTasksUpdated(io, releasedTaskIds);
     // Not awaited (notices and emails, one per Computer and per owner or admin; never throw): the response does not wait on them.
@@ -3112,6 +3165,8 @@ serverRouter.delete("/:id/members/:memberId", async (req, res) => {
     io?.to(`user:${req.params.memberId}`).emit("server:membership-removed", {
       serverId: req.params.id,
     });
+    // The server leaves the removed person's badge (a full snapshot without it).
+    requestBadgeSnapshot(req.params.memberId, "membership", io);
     res.json({ ok: true });
   } catch (err) {
     if (err instanceof serverService.MemberHasComputerError) {
@@ -3333,9 +3388,11 @@ serverRouter.get("/:id/system-notifications", async (req, res) => {
       }),
       getComputerLinkedMachineIds(req.params.id),
     ]);
+    const runtimeFlags = createMachineRuntimeFlagReader();
     const machineReadModels = await Promise.all(
       machineRows.map((machine) => buildMachineReadModel(machine, agentOrchestrator, {
         isComputer: computerLinkedMachineIds.has(machine.id),
+        runtimeFlags,
       })),
     );
     const notifications = projectMachineSystemNotifications({
@@ -3485,6 +3542,18 @@ export async function buildMachineList(input: {
   // the field is left out entirely.
   const sameMachineGroups = await sameMachineGroupsForServer(serverId, allMachines.map((m) => m.id)).catch(() => null);
   const refusedNowMs = currentDate().getTime();
+  // #432: a machine stopped at the handshake keeps its reinstall notice
+  // (listedVersionRefusedAt). The flag is read only when some row is stopped,
+  // as at the handshake, so ordinary lists never read it.
+  const stopRefusedAfterMs = readStopRefusedAfterMs();
+  const stopRefused = {
+    enabled: machines.some((m) => stoppedRefusedMachine(m, refusedNowMs, stopRefusedAfterMs)) && await isComputerVersionStopRefusedEnabled(),
+    afterMs: stopRefusedAfterMs,
+  };
+  // #oar-raft:#97: experimental Codex Realtime WebRTC voice calls (off: no machine says `codexRealtimeVoice`).
+  const codexRealtimeOn = (await evaluateFeatureFlag({ key: CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY, serverId, userId })).enabled === true;
+  // The Cursor-over-OAR runtime flag (resolveEffectiveMachineRuntimes), read once for the list rather than per machine (#proj-deploy:#64).
+  const runtimeFlags = createMachineRuntimeFlagReader();
   const enriched = await tracePhase(
     () => Promise.all(
       machines.map(async (m) => {
@@ -3493,9 +3562,13 @@ export async function buildMachineList(input: {
           computerAttachedByCurrentUser: computerLinkedMachineAttachers.get(m.id) === userId,
           agentCount: agentCountsByMachine.get(m.id) ?? 0,
           viewerUserId: userId,
+          runtimeFlags,
         });
+        const versionRefusedAt = listedVersionRefusedAt(readModel.status, m, refusedNowMs, stopRefused);
         return {
           ...readModel,
+          // Stored, or now while the machine is stopped at the handshake (#432).
+          versionRefusedAt,
           creator: computerLinkedMachineCreators.get(m.id) ?? null,
           // Whether the viewer is the machine's controller, as the routes decide it
           // (computerControllerUserId): the person its live Computer is attached by,
@@ -3509,12 +3582,16 @@ export async function buildMachineList(input: {
           workerRuntimesTurnedOn: readComputerSettings(m.computerSettings).workerRuntimes ?? [],
           canChangeWorkerRuntimes: decideWorkerRuntimesChange({ actorType: "user", actorUserId: userId, actorRole: viewerRole, ownerUserId: computerOwners.get(m.id)?.id ?? null }) === "allowed",
           workerRuntimesChangeBy: computerOwners.has(m.id) ? "owner_or_admin" as const : "any_member" as const,
+          // #wg-live:#68: holt-live voice calls retired; keep the wire field as false for older clients.
+          voiceWorker: false,
+          // #oar-raft:#97: experimental Codex Realtime WebRTC voice calls on this Computer (MachineCodexRealtimeVoiceFields).
+          codexRealtimeVoice: codexRealtimeOn && readModel.status === "online" && await agentOrchestrator.codexRealtimeCapable(m.id),
           // #603: set only for a machine whose Computers are all revoked.
           revocation: revocations.get(m.id) ?? null,
           ...(sameMachineGroups ? { sameMachineGroup: sameMachineGroups.get(m.id) ?? null } : {}),
           // The reinstall notice's version for an offline machine refused at
-          // ready recently (computerVersion stays null offline). Additive.
-          refusedComputerVersion: refusedComputerVersionOf(readModel.status, m, refusedNowMs) satisfies MachineListRefusalFields["refusedComputerVersion"],
+          // ready recently, or stopped (computerVersion stays null offline). Additive.
+          refusedComputerVersion: refusedComputerVersionOf(readModel.status, { computerVersion: m.computerVersion, versionRefusedAt }, refusedNowMs) satisfies MachineListRefusalFields["refusedComputerVersion"],
         };
       }),
     ),
@@ -3565,7 +3642,7 @@ export async function buildMachineList(input: {
       } = machine;
       const publicMachine = {
         ...publicMachineFields,
-        versionGate: evaluateComputerVersionGate(machine.computerVersion, versionFloorPolicy, versionFloorNowMs),
+        versionGate: machineListVersionGate(machine, versionFloorPolicy, versionFloorNowMs),
       };
       if (!machine.isComputer) {
         return {
@@ -3654,16 +3731,26 @@ export async function buildMachineList(input: {
         const readinessOwnerNames = readinessAgents
           ? await loadMemberDisplayNames(serverId, [...readinessAgents.values()].flat().map(readinessAgentOwnerUserId)).catch(() => new Map<string, string>())
           : new Map<string, string>();
-        // #proj-runtime:#121 (Tenny #4): an agent with a live warm session stays advisory
+        // #proj-runtime:#121 / #150 (Tenny #4): an agent with a live warm session stays advisory
         // (not counted as blocked attention) until the session stops. Only probe activity
-        // for agents on closed-catalog runtimes so other machines pay zero extra reads.
+        // for agents on closed-catalog runtimes or Built-in agents whose model is missing from
+        // the Computer's catalog so other machines pay zero extra reads.
         const liveClosedCatalogAgentIds = new Set<string>();
         if (readinessAgents) {
-          const closedCatalogIds = [...readinessAgents.values()].flat()
-            .filter((agent) => runtimeHasClosedModelCatalog(agent.runtime))
-            .map((agent) => agent.id);
-          if (closedCatalogIds.length > 0) {
-            await mapWithConcurrency(closedCatalogIds, 8, async (id) => {
+          const catalogCandidateIds: string[] = [];
+          for (const [machineId, machineAgents] of readinessAgents.entries()) {
+            const inputs = readinessInputs.get(machineId);
+            for (const agent of machineAgents) {
+              if (
+                runtimeHasClosedModelCatalog(agent.runtime) ||
+                (inputs && agent.runtime === "builtin" && agentComputerFeatureTooOldFact(agent, inputs.server, readinessNowMs, { hasLiveSession: false })?.behaviour === "blocked")
+              ) {
+                catalogCandidateIds.push(agent.id);
+              }
+            }
+          }
+          if (catalogCandidateIds.length > 0) {
+            await mapWithConcurrency(catalogCandidateIds, 8, async (id) => {
               const resolved = await agentOrchestrator.getActivity(id).catch(() => null);
               if (resolved && isLiveSessionActivity(resolved.activity)) liveClosedCatalogAgentIds.add(id);
             });
@@ -3780,9 +3867,11 @@ serverRouter.post("/:id/machines", async (req, res) => {
       refuse(res, 403, { code: "insufficient_role", error: "Only a server owner or admin can add a Computer to this server." });
       return;
     }
-    const { name } = req.body;
-    if (!name) {
-      refuse(res, 400, { code: "machine_name_invalid", error: "Name is required" });
+    // The name rule (computerName.ts): one line of visible text, refused rather than changed.
+    const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+    const nameRefusal = computerNameRefusal(name);
+    if (nameRefusal) {
+      refuse(res, 400, { code: "machine_name_invalid", error: nameRefusal });
       return;
     }
     // Issues a machine key: with two-step verification on, this web sign-in
@@ -3848,11 +3937,17 @@ serverRouter.patch("/:id/machines/:machineId", async (req, res) => {
     const { name, description } = req.body ?? {};
     const updates: { name?: string; description?: string | null } = {};
     if (name !== undefined) {
-      if (typeof name !== "string" || !name.trim()) {
-        refuse(res, 400, { code: "machine_name_invalid", error: "Name is required" });
-        return;
+      const trimmed = typeof name === "string" ? name.trim() : "";
+      // The name it already has is not checked again: a client that saves the description sends the name too, and a
+      // name stored before the rule (computerName.ts) must not make that save fail. It is left as it is.
+      if (trimmed !== machine.name) {
+        const nameRefusal = computerNameRefusal(trimmed);
+        if (nameRefusal) {
+          refuse(res, 400, { code: "machine_name_invalid", error: nameRefusal });
+          return;
+        }
+        updates.name = trimmed;
       }
-      updates.name = name.trim();
     }
     if (description !== undefined) {
       if (description !== null && typeof description !== "string") {
@@ -5145,6 +5240,18 @@ async function runtimeAccountUsageUnsupported(app: { get(name: string): unknown 
   return await agentOrchestrator?.runtimeAccountUsageReadable(machineId, provider) === "unsupported";
 }
 
+/**
+ * Whether a Computer's daemon refuses background `stale_or_missing` refreshes
+ * for `provider` (Antigravity on 1.25.19 / 1.48.0 Computers that lack
+ * `DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO`): skip before
+ * acquiring cooldown so manual checks still succeed immediately (#oar-raft:#93).
+ */
+async function runtimeAccountUsageAutoRefreshUnsupported(app: { get(name: string): unknown }, machineId: string, provider: RuntimeAccountUsageProvider): Promise<boolean> {
+  if (runtimeAccountUsageAutoRefreshableWith(provider, [])) return false;
+  const agentOrchestrator = app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+  return await agentOrchestrator?.runtimeAccountUsageAutoRefreshable?.(machineId, provider) === "unsupported";
+}
+
 // Private runtime-account usage cache. The attaching human and current server
 // admins may inspect the normalized summary; ordinary members remain excluded.
 // Provider credentials and raw responses never enter this cache. Account
@@ -5211,6 +5318,10 @@ serverRouter.post("/:id/machines/:machineId/runtime-account-usage/:provider/refr
       return;
     }
     const reason = req.body?.reason === "stale_or_missing" ? "stale_or_missing" : "manual";
+    if (reason !== "manual" && await runtimeAccountUsageAutoRefreshUnsupported(req.app, machine.id, req.params.provider)) {
+      res.status(202).json({ accepted: false, state: "unsupported" });
+      return;
+    }
     const cooldownToken = await runtimeAccountUsageCacheService.tryAcquireRefresh(machine.id, req.params.provider);
     if (!cooldownToken) {
       res.status(202).json({ accepted: false, state: "cooldown" });
@@ -5311,9 +5422,10 @@ serverRouter.get(
   handleRetiredRuntimeFormV1,
 );
 
-// Runtime form definitions (v2): the current form of any runtime in the v2
-// registry (runtimeFormV2Registry). Every other runtime continues to use the
-// legacy Web form.
+// Runtime form definitions (served at `/runtime-forms/v2/:runtimeId` for v3
+// clients advertising `clientCapabilities=runtime_form.v3`; requests without
+// `runtime_form.v3` are retired and answer 410 `runtime_form_v2_retired`,
+// #wg-runtime-form:#20).
 const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: string; runtimeId: string }> = async (req, res) => {
   try {
     const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
@@ -5328,6 +5440,13 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
     }
     if (!await canManageComputer(getDb(), { userId: req.userId!, role: callerRole }, req.params.id, machine, "edit")) {
       refuse(res, 403, { code: "insufficient_role", error: "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it." });
+      return;
+    }
+    // Advertised client capabilities (`?clientCapabilities=`): protocol v2 wire
+    // reads (without `runtime_form.v3`) are retired (#wg-runtime-form:#20).
+    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
+    if (!isRuntimeFormV3Request(clientCapabilities)) {
+      refuse(res, 410, RUNTIME_FORM_V2_RETIRED_REFUSAL);
       return;
     }
     const v2 = runtimeFormV2Entry(req.params.runtimeId);
@@ -5347,8 +5466,6 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
     // Copy follows the request language.
     const locale = runtimeFormCopyLocale(req.get("accept-language"));
     setRuntimeFormCopyHeaders(res, locale);
-    // task #10: advertised client capabilities (`?clientCapabilities=`).
-    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
     let definition = v2.buildForm();
     if (req.params.runtimeId === "builtin") {
       // task #10: the limit fields show for a preset provider only for a
@@ -5360,23 +5477,16 @@ const handleRuntimeFormDefinition: RequestHandler<{ id: string; machineId: strin
       definition = withBuiltInModelLimitVisibility(definition, typed.presets);
     }
     if (req.params.runtimeId === "codex") {
-      if (isRuntimeFormV3Request(clientCapabilities)) {
-        const models = await codexSpeedModelsFor({ req, res, machine });
-        if (models === "handled") return;
-        definition = withCodexSpeedVisibility(definition, models);
-      } else {
-        definition = withCodexSpeedVisibility(definition, []);
-      }
+      const models = await codexSpeedModelsFor({ req, res, machine });
+      if (models === "handled") return;
+      definition = withCodexSpeedVisibility(definition, models);
       // Task #113: the Access field only where codex_access_v0 is on for this server.
       definition = withCodexAccessVisibility(definition, await codexAccessEnabled(req.params.id, { cached: true }));
     }
-    // runtime_form.v3: the same form in v3 shapes (services/runtimeFormV3).
-    if (isRuntimeFormV3Request(clientCapabilities)) {
-      definition = await serveRuntimeFormV3(definition, {
-        runtimeId: req.params.runtimeId,
-        clientCapabilities,
-      });
-    }
+    definition = await serveRuntimeFormV3(definition, {
+      runtimeId: req.params.runtimeId,
+      clientCapabilities,
+    });
     res.json(localizeRuntimeFormV2(definition, locale));
   } catch {
     res.status(500).json({ error: "Failed to load runtime form definition" });
@@ -5407,6 +5517,13 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
       runtime: req.params.runtimeId,
       sourceId: req.params.sourceId,
     });
+    // Advertised client capabilities (`?clientCapabilities=`): protocol v2 wire
+    // reads (without `runtime_form.v3`) are retired (#wg-runtime-form:#20).
+    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
+    if (!isRuntimeFormV3Request(clientCapabilities)) {
+      refuse(res, 410, RUNTIME_FORM_V2_RETIRED_REFUSAL);
+      return;
+    }
     const entry = runtimeFormV2Entry(req.params.runtimeId);
     if (!entry) {
       // refusal-ok: top-level issues carries the reason (unknown_form_runtime at /runtimeId, unknown_option_source at /sourceId), the runtime form protocol's issue shape; refuse() writes no top-level fields
@@ -5418,7 +5535,7 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
     }
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     // Definition.revision echoed back (`?formRevision=`): the form-consistency
-    // gate below and in the entry.
+    // gate below.
     const formRevision = typeof req.query.formRevision === "string" && req.query.formRevision
       ? req.query.formRevision
       : undefined;
@@ -5435,12 +5552,10 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
         () => agentOrchestrator.hasMachineLocally(req.params.machineId),
       ),
     });
-    // task #10: advertised client capabilities.
-    const clientCapabilities = parseRuntimeFormV2ClientCapabilities(req.query[RUNTIME_FORM_V2_CLIENT_CAPABILITIES_QUERY]);
     // runtime_form.v3: the revision covers every v3 form; a mismatch means
     // the client refetches the form.
-    const v3Form = isRuntimeFormV3Request(clientCapabilities) ? entry.buildForm() : null;
-    const v3RevisionStale = v3Form !== null && formRevision !== undefined
+    const v3Form = entry.buildForm();
+    const v3RevisionStale = formRevision !== undefined
       && formRevision !== runtimeFormV3Revision(req.params.runtimeId, v3Form, clientCapabilities);
     const sourceContext = {
       sourceId: req.params.sourceId,
@@ -5453,7 +5568,6 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
       agentOrchestrator: computerProbe.probe,
       routeToComputer: computerProbe.routeToComputer,
     };
-    // A stale v3 revision answers like the v2 gate (same body, same writer below).
     const resolution = v3RevisionStale
       ? {
         kind: "reply" as const,
@@ -5464,9 +5578,7 @@ const handleRuntimeFormOptionSource: RequestHandler<{ id: string; machineId: str
           recovery: "refetch_form",
         },
       }
-      : v3Form
-        ? await resolveRuntimeFormV3OptionSource(v3Form, sourceContext)
-        : await entry.resolveOptionSource(sourceContext);
+      : await resolveRuntimeFormV3OptionSource(v3Form, sourceContext);
     if (resolution.kind === "handled") return;
     const replayFailure = computerProbe.replayFailure();
     // Still visible in traces although the answer is a 200.
@@ -6158,6 +6270,17 @@ serverRouter.delete("/:id/machines/:machineId/workspaces/:directoryName", async 
   }
 });
 
+// Mobile compatibility shim for GET and PATCH /:id/public-visibility.
+// Released mobile apps 1.30.0–1.34.0 parse `publicSearchEnabled` as a REQUIRED
+// field of both responses; without it the whole "Settings › Server › Public
+// access" page fails to load (#proj-deploy:91675cf5). The search-engine
+// indexing feature behind it was removed in #18178, so the value is a constant
+// `false`: no column is read and nothing is restored. PATCH /:id/public-search
+// stays removed (old apps get an error on that one switch, accepted).
+// Delete this field only after mobile 1.34.0 and older are retired, and ask the
+// mobile team first (contract test in publicServer.api.test.ts).
+const LEGACY_MOBILE_PUBLIC_SEARCH_ENABLED = false as const;
+
 // Task #70 — the public-server toggle. OWNER ONLY, and deliberately its own
 // endpoint rather than a field on PATCH /:id.
 //
@@ -6190,7 +6313,6 @@ serverRouter.get("/:id/public-visibility", async (req, res, next) => {
     const [server] = await getDb()
       .select({
         publiclyVisible: servers.publiclyVisible,
-        publicSearchEnabled: servers.publicSearchEnabled,
         slug: servers.slug,
       })
       .from(servers)
@@ -6213,7 +6335,7 @@ serverRouter.get("/:id/public-visibility", async (req, res, next) => {
       .orderBy(channels.name);
     res.json({
       publiclyVisible: server.publiclyVisible,
-      publicSearchEnabled: server.publicSearchEnabled,
+      publicSearchEnabled: LEGACY_MOBILE_PUBLIC_SEARCH_ENABLED,
       slug: server.slug,
       exposedChannels: exposed,
     });
@@ -6245,80 +6367,17 @@ serverRouter.patch("/:id/public-visibility", async (req, res, next) => {
       refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to make this server public. Reload the page and try again." });
       return;
     }
-    const [updated] = await getDb().transaction(async (tx) => {
-      const result = await tx
-        .update(servers)
-        .set({ publiclyVisible, updatedAt: new Date() })
-        .where(eq(servers.id, req.params.id))
-        .returning({
-          publiclyVisible: servers.publiclyVisible,
-          publicSearchEnabled: servers.publicSearchEnabled,
-        });
-      // Public server SEO: channels and threads created before public ids
-      // existed have none, and a row without one is never indexable. Fill
-      // them when the server goes public, in the same transaction, so a
-      // public server never has unaddressable content.
-      if (result[0]?.publiclyVisible) await backfillServerChannelPublicIds(tx, req.params.id);
-      return result;
-    });
+    const [updated] = await getDb()
+      .update(servers)
+      .set({ publiclyVisible, updatedAt: new Date() })
+      .where(eq(servers.id, req.params.id))
+      .returning({ publiclyVisible: servers.publiclyVisible });
     if (!updated) {
       refuse(res, 404, SERVER_NOT_FOUND_REFUSAL);
       return;
     }
-    res.json(updated);
+    res.json({ ...updated, publicSearchEnabled: LEGACY_MOBILE_PUBLIC_SEARCH_ENABLED });
   } catch {
     res.status(500).json({ error: "Failed to update public visibility" });
-  }
-});
-
-// Public server SEO — the owner's "Allow search" switch. Owner only, like
-// public visibility, and only meaningful while the server is public: it never
-// makes anything readable, it only decides whether readable content may be
-// indexed on raft.build (routes/publicSearch.ts).
-serverRouter.patch("/:id/public-search", async (req, res, next) => {
-  try {
-    // Off: answered as a path no route takes, before the owner check.
-    const gate = await evaluateFeatureFlag({
-      key: PUBLIC_SERVER_FEATURE_FLAG_KEY,
-      serverId: req.params.id,
-      userId: req.userId!,
-      platform: "web",
-    });
-    if (!gate.enabled) {
-      next();
-      return;
-    }
-    const callerRole = await getActorServerRoleInServer(req.params.id, "user", req.userId!);
-    if (callerRole !== "owner") {
-      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public search" });
-      return;
-    }
-    const { publicSearchEnabled } = req.body ?? {};
-    if (typeof publicSearchEnabled !== "boolean") {
-      refuse(res, 400, { code: "invalid_input", error: "Raft couldn't read whether to turn public search on or off. Reload the page and try again." });
-      return;
-    }
-    // The role read above is only an early answer. The write re-authorizes
-    // under a share lock on the caller's membership row, so an owner demoted
-    // or removed concurrently either waits for this write or makes it fail.
-    const [updated] = await withActorMembershipFence(req.params.id, req.userId!, async (tx, lockedRole) => {
-      if (lockedRole !== "owner") throw new FencedAuthorizationDeniedError("forbidden");
-      return tx
-        .update(servers)
-        .set({ publicSearchEnabled, updatedAt: new Date() })
-        .where(eq(servers.id, req.params.id))
-        .returning({ publicSearchEnabled: servers.publicSearchEnabled });
-    });
-    if (!updated) {
-      refuse(res, 404, SERVER_NOT_FOUND_REFUSAL);
-      return;
-    }
-    res.json(updated);
-  } catch (error) {
-    if (error instanceof ServerMembershipRevokedError || error instanceof FencedAuthorizationDeniedError) {
-      refuse(res, 403, { code: "insufficient_role", error: "Only the server owner can manage public search" });
-      return;
-    }
-    res.status(500).json({ error: "Failed to update public search" });
   }
 });

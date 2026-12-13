@@ -5,9 +5,10 @@
 // runs, in their order (readExternalInviteCardAddresses does the same for one
 // card): canView on the reader's own conversation for the card's carrier
 // (personLocalConversationId: a Joint Channel's projection), the Server's
-// history window, then the card's own authority (assertActionCardWritableByUser:
-// it may operate cards there, a Guest answers no question card, a card asked
-// of someone else is theirs, the reader did not send it). The candidate query
+// history window, then the card's own authority (assertActionCardWritableByUser's
+// rules, for a page at once by filterActionCardsWritableByUser: it may operate
+// cards there, a Guest answers no question card, a card asked of someone else
+// is theirs, the reader did not send it). The candidate query
 // only narrows what those checks look at; it never admits a card on its own.
 // Nothing returned carries an answer or a value submitted through a form.
 
@@ -26,16 +27,16 @@ import {
   type ToAnswerListResponse,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { actionCards, agents, channels, jointChannels, jointChannelServers, messages, users } from "../db/schema";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { withStoredActionCardSpec } from "./actionCardPresentation";
-import { ActionCardError, assertActionCardWritableByUser } from "./actionCardsService";
+import { filterActionCardsWritableByUser } from "./actionCardsService";
 import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 import { evaluateFeatureFlag } from "./featureFlagService";
 import { getServerHistoryWindowForRead } from "./historyWindow";
-import { personLocalConversationId } from "./messageResourceAccess";
+import { listActiveJointThreadProjectionsForThreads } from "./channelService";
+import { personLocalConversationIds } from "./messageResourceAccess";
 import { canView } from "./visibilityService";
 
 /** The card types the list holds (v1: no admin cards). */
@@ -46,9 +47,6 @@ const TO_ANSWER_CANDIDATE_PAGE = 200;
 
 /** Pages one read may take: past them (1000 candidates) the list and its count stop, and say so (`capped`). */
 const TO_ANSWER_MAX_PAGES = 5;
-
-/** How many candidates are checked at once (each check is a few queries). */
-const CHECK_CONCURRENCY = 8;
 
 /** Whether `to_answer_list` is on for the Server. Off on any evaluation failure. Outside any transaction. */
 export async function toAnswerListEnabled(serverId: string): Promise<boolean> {
@@ -65,6 +63,8 @@ export async function toAnswerListEnabled(serverId: string): Promise<boolean> {
 
 export type Candidate = {
   messageId: string;
+  /** action_cards.server_id: the card's target server (its authority is checked there). */
+  serverId: string;
   actionType: string;
   payload: unknown;
   requesterAgentId: string | null;
@@ -95,6 +95,7 @@ export async function readToAnswerCandidates(serverId: string, userId: string, c
   const rows = await getDb()
     .select({
       messageId: actionCards.messageId,
+      serverId: actionCards.serverId,
       actionType: actionCards.actionType,
       payload: actionCards.payload,
       requesterAgentId: actionCards.requesterAgentId,
@@ -155,42 +156,56 @@ export async function readToAnswerCandidates(serverId: string, userId: string, c
   return rows.map(({ carrierId, carrierServerId, carrierType, ...row }) => ({ ...row, carrier: { id: carrierId, serverId: carrierServerId, type: carrierType } }));
 }
 
-/** The served card when it still waits: state `prepared` as a read serves it (its deadline applied), and that deadline not passed. */
+/**
+ * The served card when it still waits: state `prepared` as a read serves it (its deadline applied), and that deadline
+ * not passed, but a question card's: its expiry is soft (#triage:#763), so past it it still waits to be answered.
+ */
 function openCard(candidate: Candidate, now: number): { expiresAt: string | null } | null {
   const served = servedActionCardMetadata(candidate.actionMetadata, { createdAt: candidate.createdAt, requesterUserId: candidate.requesterUserId }, now);
   if (!isRecord(served) || served.kind !== "action-card" || served.state !== "prepared") return null;
   const expiresAt = typeof served.expiresAt === "string" && Number.isFinite(Date.parse(served.expiresAt)) ? served.expiresAt : null;
-  if (expiresAt !== null && now > Date.parse(expiresAt)) return null;
+  const soft = isRecord(served.action) && served.action.type === "question:ask";
+  if (expiresAt !== null && !soft && now > Date.parse(expiresAt)) return null;
   return { expiresAt };
 }
 
-/** Whether the reader may answer the card: the card's own authority, read only (no lock). */
-async function mayAnswer(candidate: Candidate, serverId: string, userId: string): Promise<boolean> {
-  try {
-    await assertActionCardWritableByUser({ messageId: candidate.messageId, channelId: candidate.carrier.id, serverId, userId, executor: getDb() });
-    return true;
-  } catch (err) {
-    if (err instanceof ActionCardError) return false;
-    throw err;
-  }
-}
-
+/**
+ * The cards the reader may answer: each card's own authority, read only (no
+ * lock), for the whole page at once (filterActionCardsWritableByUser:
+ * assertActionCardWritableByUser's rules set-wise, a refusal leaves the card out).
+ */
 async function filterAnswerable(rows: Array<Candidate>, serverId: string, userId: string): Promise<Set<string>> {
-  const answers = await mapWithConcurrency(rows, CHECK_CONCURRENCY, (row) => mayAnswer(row, serverId, userId));
-  return new Set(rows.filter((_, index) => answers[index]).map((row) => row.messageId));
+  return filterActionCardsWritableByUser(rows, { serverId, userId });
 }
 
-/** The reader's conversations by id, with a thread's or task's parent. */
-async function conversationsOf(localIds: readonly string[]): Promise<Map<string, ToAnswerConversation>> {
+/**
+ * The reader's conversations by id, with a thread's or task's parent. A Joint
+ * thread's or task's local face names no parent of its own (its parent lives
+ * in the projection): it takes the projection's local parent channel and, for
+ * a thread, the canonical parent message (one message, read on every Server).
+ */
+async function conversationsOf(localIds: readonly string[], serverId: string): Promise<Map<string, ToAnswerConversation>> {
   const ids = [...new Set(localIds)];
   if (ids.length === 0) return new Map();
   const db = getDb();
   const rows = await db.select({ id: channels.id, type: channels.type, name: channels.name, parentChannelId: channels.parentChannelId, parentMessageId: channels.parentMessageId })
     .from(channels).where(inArray(channels.id, ids));
-  const parentIds = [...new Set(rows.flatMap((row) => row.parentChannelId ? [row.parentChannelId] : []))];
+  const unparented = rows.filter((row) => (row.type === "thread" || row.type === "task") && (!row.parentChannelId || (row.type === "thread" && !row.parentMessageId)));
+  const projections = new Map((await listActiveJointThreadProjectionsForThreads({ localThreadChannelIds: unparented.map((row) => row.id) }))
+    .filter((projection) => projection.localServerId === serverId)
+    .map((projection) => [projection.localThreadChannelId, projection]));
+  const withParents = rows.map((row) => {
+    const projection = projections.get(row.id);
+    return projection ? {
+      ...row,
+      parentChannelId: row.parentChannelId ?? projection.localParentChannelId,
+      parentMessageId: row.parentMessageId ?? projection.canonicalParentMessageId,
+    } : row;
+  });
+  const parentIds = [...new Set(withParents.flatMap((row) => row.parentChannelId ? [row.parentChannelId] : []))];
   const parents = new Map((parentIds.length === 0 ? [] : await db.select({ id: channels.id, type: channels.type, name: channels.name })
     .from(channels).where(inArray(channels.id, parentIds))).map((row) => [row.id, row]));
-  return new Map(rows.map((row) => {
+  return new Map(withParents.map((row) => {
     const parent = row.parentChannelId ? parents.get(row.parentChannelId) : undefined;
     return [row.id, {
       id: row.id,
@@ -250,7 +265,7 @@ async function waitingOf(page: readonly Candidate[], serverId: ServerId, userId:
     return addressee && card ? [{ candidate, addressee, expiresAt: card.expiresAt }] : [];
   });
   // The reader's own conversation for each carrier (a Joint Channel's projection), then canView on it.
-  const localIds = await mapWithConcurrency(open, CHECK_CONCURRENCY, ({ candidate }) => personLocalConversationId(candidate.carrier, serverId));
+  const localIds = await personLocalConversationIds(open.map(({ candidate }) => candidate.carrier), serverId);
   const withLocal = open.map((row, index) => ({ ...row, localId: localIds[index]! })).filter((row) => row.localId);
   const visible = await canView({ type: "user", id: userId, serverId }, withLocal.map((row) => ({ kind: "conversation" as const, channelId: row.localId })));
   const seen = withLocal.filter((_, index) => visible[index]);
@@ -295,7 +310,7 @@ export async function listToAnswer(args: { serverId: ServerId; userId: string; n
   }
   const shown = waiting.slice(0, TO_ANSWER_LIST_LIMIT);
   const [conversations, requesters] = await Promise.all([
-    conversationsOf(shown.map((row) => row.localId)),
+    conversationsOf(shown.map((row) => row.localId), serverId),
     requestersOf(shown.map((row) => row.candidate)),
   ]);
   const items = shown.flatMap((row): ToAnswerItem[] => {
@@ -305,7 +320,8 @@ export async function listToAnswer(args: { serverId: ServerId; userId: string; n
       messageId: row.candidate.messageId,
       ...row.content,
       addressee: row.addressee,
-      conversation,
+      // A Joint conversation's canonical id (its carrier's), where the reader's is a local face.
+      conversation: row.candidate.carrier.id === row.localId ? conversation : { ...conversation, canonicalId: row.candidate.carrier.id },
       requester: requesters.get(row.candidate.messageId) ?? null,
       createdAt: row.candidate.createdAt.toISOString(),
       expiresAt: row.expiresAt,

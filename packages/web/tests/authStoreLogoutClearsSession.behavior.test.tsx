@@ -7,6 +7,10 @@ import { useServerStore } from "../src/store/serverStore";
 import { actionCardFormDraftKey } from "../src/store/actionCardFormDrafts";
 import { authTokenSync } from "../src/utils/authTokenSync";
 import { hasSlockdevManualLogout } from "../src/utils/devMode";
+import { applyLocalMessageDeletes, useLocalMessageDeletes } from "../src/components/message/localMessageDeletes";
+import { isMessageDeletePending, startMessageDelete } from "../src/components/message/messageDeleteUndo";
+import type { ToastCommands } from "@botiverse/raft-ui";
+import type { Message } from "../src/store/messageStore";
 
 function tokenFor(subject: string): string {
   return `e30.${Buffer.from(JSON.stringify({ sub: subject, type: "access" })).toString("base64url")}.signature`;
@@ -77,6 +81,48 @@ test("an external token principal switch clears the prior account's announcement
 
   assert.deepEqual(useAnnouncementStore.getState().writeFailedIds, []);
   assert.equal(useAnnouncementStore.getState().loaded, false);
+});
+
+// Switch account in the same tab, on the same server (#proj-chat:#65): A's delete for me still goes, as A, and
+// B sees the message as the server has it for them: not left out, no "You deleted this message (only for you)".
+test("logout sends the deletes still waiting for their Undo, then forgets what this device showed as deleted", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method?: string; headers: Record<string, string> }> = [];
+  let answer: (response: Response) => void = () => {};
+  try {
+    globalThis.fetch = ((url: string, init: RequestInit) => {
+      requests.push({ url, method: init.method, headers: init.headers as Record<string, string> });
+      return new Promise<Response>((resolve) => { answer = resolve; });
+    }) as typeof fetch;
+    useServerStore.setState({ current: { id: "srv-1", slug: "one", name: "One" } as never, loading: false } as never);
+    useAuthStore.setState({ user: { id: "user-a", email: "a@example.com" } as never, accessToken: "at-a", refreshToken: null } as never);
+    localStorage.setItem("slock_access_token", "at-a");
+    const toast = { info: () => "undo", warning: () => "", error: () => "", success: () => "", add: () => "", dismiss: () => {} } as unknown as ToastCommands;
+    const message = { id: "m-hidden", channelId: "ch", senderId: "someone", messageType: "chat", content: "hi", createdAt: "2026-12-02T09:00:00.000Z", deletedAt: null } as unknown as Message;
+    startMessageDelete(message, "me", { toast, formatMessage: ((descriptor: { id: string }) => descriptor.id) as never });
+    assert.equal(useLocalMessageDeletes.getState().hiddenForMe["m-hidden"], true, "A: hidden at once");
+
+    useAuthStore.getState().logout();
+
+    assert.deepEqual(requests.map((request) => [request.method, request.url.replace(/^.*\/messages/, "/messages")]), [["PUT", "/messages/m-hidden/hidden"]]);
+    assert.equal(requests[0]?.headers.Authorization, "Bearer at-a", "sent as A");
+    assert.equal(requests[0]?.headers["X-Server-Id"], "srv-1");
+    assert.equal(isMessageDeletePending("m-hidden"), false);
+    assert.deepEqual(useLocalMessageDeletes.getState(), { forEveryone: {}, hiddenForMe: {}, rowToast: {} }, "nothing of A's deletes is left");
+
+    // B signs in on the same server; A's request answers only now.
+    useServerStore.setState({ current: { id: "srv-1", slug: "one", name: "One" } as never, loading: false } as never);
+    useAuthStore.setState({ user: { id: "user-b", email: "b@example.com" } as never, accessToken: "at-b", refreshToken: null } as never);
+    answer(new Response(JSON.stringify({ messageId: "m-hidden", channelId: "ch", hidden: true }), { status: 200 }));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const forB = { ...message, hiddenForMe: undefined };
+    assert.deepEqual(applyLocalMessageDeletes([forB], useLocalMessageDeletes.getState()), [forB], "B: the message is in the list");
+    assert.equal(useLocalMessageDeletes.getState().hiddenForMe["m-hidden"], undefined, "B: no placeholder");
+  } finally {
+    globalThis.fetch = originalFetch;
+    localStorage.removeItem("slock_access_token");
+    useServerStore.setState({ current: null } as never);
+  }
 });
 
 // A half-answered question card's sheet (store/actionCardFormDrafts.ts) is kept per person in this

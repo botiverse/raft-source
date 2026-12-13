@@ -41,6 +41,29 @@ dbTest("agent:model-seen moves the read position over the shown run and stops at
   assert.equal(await getAgentLegacyReadCursor(agent.id, channel.id), shown2.seq);
 });
 
+dbTest("a Worker's hand-back: the daemon's read report for the handed-back message moves agent_channel_read_cursors.last_read_seq over it", async ({ seed }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const channel = await seed.channel({ server, members: [owner] });
+  const agent = await createAgent(server.id, "parent-agent", { runtime: "codex", creatorType: "user", creatorId: owner.id });
+  await addAgent(channel.id, agent.id);
+
+  const before = await createMessage(channel.id, "user", owner.id, "read by the parent");
+  await markAgentLegacyRead(agent.id, channel.id, before.seq);
+  // A Worker took this one: nothing reported it for the parent, so its position stays before it.
+  const workerTook = await createMessage(channel.id, "user", owner.id, "taken by the Worker, handed back later");
+  const shownAfter = await createMessage(channel.id, "user", owner.id, "shown to the parent meanwhile");
+  const meanwhile = await applyAgentModelSeen({ agentId: agent.id, serverId: server.id, channelId: channel.id, seqs: [shownAfter.seq] }, settledNow);
+  assert.deepEqual(meanwhile, { outcome: "unchanged", reason: "gap" }, "the Worker's message is a gap: the conversation stays unread");
+
+  // The parent's host reports the handed-back message once its model is shown it (a focused body), as for any delivery.
+  const handBack = await applyAgentModelSeen({ agentId: agent.id, serverId: server.id, channelId: channel.id, seqs: [workerTook.seq] }, settledNow);
+  assert.deepEqual(handBack, { outcome: "advanced", fromSeq: before.seq, toSeq: workerTook.seq });
+  assert.ok(await getAgentLegacyReadCursor(agent.id, channel.id) >= workerTook.seq, "last_read_seq at or above the handed-back message");
+  // The report shown meanwhile was not kept: the position stops at the handed-back message (contiguous runs only).
+  assert.equal(await getAgentLegacyReadCursor(agent.id, channel.id), workerTook.seq);
+});
+
 dbTest("agent:model-seen does nothing for a conversation the agent cannot access", async ({ seed }) => {
   const owner = await seed.human();
   const server = await seed.server({ owner });

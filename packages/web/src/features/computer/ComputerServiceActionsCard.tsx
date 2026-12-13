@@ -29,7 +29,6 @@ export function ComputerServiceActionsCard({
   canControl,
   cardState,
   versionTier,
-  webUpgradeOn,
   upgradeRefusal,
   recommendRepair,
   upgradeRequest,
@@ -54,7 +53,6 @@ export function ComputerServiceActionsCard({
   canControl: boolean;
   cardState: UpgradeCard["cardState"];
   versionTier: UpgradeCard["versionTier"];
-  webUpgradeOn: UpgradeCard["webUpgradeOn"];
   upgradeRefusal: UpgradeCard["upgradeRefusal"];
   recommendRepair: UpgradeCard["recommendRepair"];
   upgradeRequest: UpgradeCard["upgradeRequest"];
@@ -122,7 +120,8 @@ export function ComputerServiceActionsCard({
               case "cannotCheck":
                 return formatMessage({ id: "machine.detail.upgradeStatus.cannotCheck" });
               case "upToDate":
-                return formatMessage({ id: "machine.detail.upgradeStatus.upToDate" });
+                // Already on the latest version is the normal state: nothing to say (raft-design writing.md, "unmarked normal states").
+                return null;
               case "managedByDesktop":
                 return formatMessage({ id: "machine.detail.upgradeStatus.managedByDesktop" });
               case "upgrading":
@@ -173,12 +172,13 @@ export function ComputerServiceActionsCard({
               : null;
           return (
             <>
-              <p className={`mb-3 ${DETAIL_HELP_CLASS_NAME}`} data-testid="computer-upgrade-status">
-                {statusSentence}
-              </p>
+              {statusSentence && (
+                <p className={`mb-3 ${DETAIL_HELP_CLASS_NAME}`} data-testid="computer-upgrade-status">
+                  {statusSentence}
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2" data-testid="computer-upgrade-actions">
                 {canControl && cardState.kind !== "upgrading" && (
-                  <Tooltip content={formatMessage({ id: "machine.detail.restartTooltip" })}>
                   <Button size="md"
                     variant="outline"
                     onClick={handleComputerRestartClick}
@@ -186,18 +186,6 @@ export function ComputerServiceActionsCard({
                     <RotateCcw size={16} />
                     {formatMessage({ id: "machine.detail.restart" })}
                   </Button>
-                  </Tooltip>
-                )}
-                {cardState.kind === "upToDate" && webUpgradeOn && (
-                  <Tooltip content={formatMessage({ id: "machine.detail.computerAlreadyLatest" })}>
-                  <Button size="md"
-                    variant="outline"
-                    disabled
-                  >
-                    <CircleCheck size={16} />
-                    {formatMessage({ id: "machine.detail.upToDate" })}
-                  </Button>
-                  </Tooltip>
                 )}
                 {/* The one pink action on this page: the upgrade the
                     computer is waiting for. */}

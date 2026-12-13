@@ -2,6 +2,7 @@ import type { IntlShape } from "react-intl";
 import {
   APP_NOTIFICATION_EVENT_GROUPS,
   APP_NOTIFICATION_GROUPS,
+  isAppWriteGroup,
 } from "@botiverse/raft-shared";
 import type {
   AppNotificationEvent,
@@ -23,6 +24,8 @@ const GROUP_META: Record<AppNotificationGroup, { labelId: MessageId; summaryId: 
   channel: { labelId: "settings.connectedApps.appNotifications.group.channel.label", summaryId: "settings.connectedApps.appNotifications.group.channel.summary" },
   computer: { labelId: "settings.connectedApps.appNotifications.group.computer.label", summaryId: "settings.connectedApps.appNotifications.group.computer.summary" },
   agent_reminder_write: { labelId: "settings.connectedApps.appNotifications.group.agent_reminder_write.label", summaryId: "settings.connectedApps.appNotifications.group.agent_reminder_write.summary" },
+  server_admins: { labelId: "settings.connectedApps.appNotifications.group.server_admins.label", summaryId: "settings.connectedApps.appNotifications.group.server_admins.summary" },
+  bot_tasks: { labelId: "settings.connectedApps.appNotifications.group.bot_tasks.label", summaryId: "settings.connectedApps.appNotifications.group.bot_tasks.summary" },
 };
 
 export { GROUP_META as APP_NOTIFICATION_GROUP_META };
@@ -37,7 +40,7 @@ export { GROUP_META as APP_NOTIFICATION_GROUP_META };
 export function permissionGroupLabel(group: string, formatMessage: IntlShape["formatMessage"]): string {
   if (!Object.prototype.hasOwnProperty.call(GROUP_META, group)) return group;
   const resource = formatMessage({ id: GROUP_META[group as AppNotificationGroup].labelId });
-  return group === "agent_reminder_write" ? resource : formatMessage({ id: "settings.connectedApps.appPermissions.readLabel" }, { resource });
+  return isAppWriteGroup(group) ? resource : formatMessage({ id: "settings.connectedApps.appPermissions.readLabel" }, { resource });
 }
 
 const EVENT_LABEL_ID: Record<AppNotificationEvent, MessageId> = {

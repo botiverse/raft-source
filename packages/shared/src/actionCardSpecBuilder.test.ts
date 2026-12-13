@@ -5,14 +5,15 @@ import {
   type ActionCardSpecEntityRef, type ActionCardSpecForm, type ActionCardSpecMsg,
 } from "./actionCardSpec";
 import {
-  actionCardSpecNames, actionCardSpecWithoutComputerNames, buildActionCardSpec, buildAgentApproveCallForms, buildAssistantOwnerActionForms, buildFeedbackSubmitForms, buildParsedActionCardSpec, buildQuestionAskCard, buildQuestionAskForms, measureQuestionCard, mergeActionCardSpecNames,
-  FEEDBACK_SUBMIT_FORM_ID, QUESTION_ASK_FORM_ID, QUESTION_ASK_INLINE_LIMITS, questionAskPlacement, withActionCardForms, type ActionCardSpecBuildContext,
+  ACTION_CARD_SPEC_ACTIONS_ID, ACTION_CARD_SPEC_CLOSE_ID, actionCardSpecNames, actionCardSpecWithoutComputerNames, buildActionCardSpec, buildAgentApproveCallForms, buildFeedbackSubmitForms, buildParsedActionCardSpec, buildQuestionAskCard, buildQuestionAskForms, measureQuestionCard, mergeActionCardSpecNames,
+  FEEDBACK_SUBMIT_FORM_ID, QUESTION_ANSWER_SUMMARY_ID, QUESTION_ASK_FORM_ID, QUESTION_ASK_INLINE_LIMITS, questionAskPlacement, withActionCardForms, withPlainCardClose, type ActionCardSpecBuildContext,
 } from "./actionCardSpecBuilder";
 import {
   ACTION_CARD_ACTION_TYPES, buildActionCardPresentation, QUESTION_ASK_LIMITS, QUESTION_CARD_SIZE_THRESHOLD, storedQuestionAskActionSchema, type ActionCardQuestionAnswer, type ActionCardAction, type ActionCardActionType, type ActionCardResult,
-  type QuestionAskAction, type SeatsAddAction, type StoredActionCardAction,
+  isPlainEndableCardType, PLAIN_CARD_CLOSE_BUTTON_ENABLED, PLAIN_ENDABLE_CARD_TYPES, type QuestionAskAction, type SeatsAddAction, type StoredActionCardAction,
 } from "./actionCards";
 import { DISPLAY_LOCALES } from "./displayLocales";
+import { AGENT_UPGRADE_CARD_GATES } from "./upgradeGates";
 
 const ID = {
   alice: "0b1e7c4e-1d2a-4f6b-9c3d-5e7f8a9b0c1d",
@@ -25,11 +26,15 @@ const ID = {
   request: "7c8f4d1f-8e9b-4a3c-8d0e-2f4a5b6c7d8e",
   mcp: "8d9a5e2a-9f0c-4b4d-9e1f-3a5b6c7d8e9f",
   revision: "9e0b6f3b-0a1d-4c5e-8f2a-4b6c7d8e9f0a",
+  ops: "af1c7a4c-1b2e-4d6f-9a3b-5c7d8e9f0a1b",
+  hetznerOld: "b02d8b5d-2c3f-4e7a-8b4c-6d8e9f0a1b2c",
+  hetznerNew: "c13e9c6e-3d4a-4f8b-9c5d-7e9f0a1b2c3d",
+  batch: "d24fad7f-4e5b-4a9c-8d6e-8f0a1b2c3d4e",
 };
 
 const names = {
   users: { [ID.alice]: "Alice", [ID.bob]: "bob" },
-  agents: { [ID.scout]: "scout" },
+  agents: { [ID.scout]: "scout", [ID.ops]: "it-ops" },
   channels: { [ID.general]: "general" },
 };
 
@@ -43,10 +48,32 @@ const FIXTURES: Record<ActionCardActionType, { action: StoredActionCardAction; r
     action: { type: "agent:create", name: "scribe", description: "Takes meeting notes.", suggestedComputer: ID.mac, suggestedRuntime: "codex", draftHint: "You asked for a note taker." },
     result: { kind: "agent", id: ID.created, name: "scribe" },
   },
+  "agent:create_external": {
+    // As prepare stores it: channels as ids; the proposer is the card's requester (ctx).
+    action: { type: "agent:create_external", name: "deploy-bot", description: "Posts each staging deploy.", runBy: "proposer", channels: [ID.general], draftHint: "You asked me to set up a deploy notifier in CI." },
+    result: { kind: "external-agent", id: ID.created, name: "deploy-bot", runBy: "proposer", channelIds: [ID.general], login: "waiting", loginClaimExpiresAt: "2026-12-09T10:00:00.000Z" },
+    ctx: { requesterAgentId: ID.scout },
+  },
   "agent:migrate": {
     // As prepare stores it: the preparing agent's id added to what it sent.
     action: { type: "agent:migrate", agentId: ID.scout, suggestedComputer: ID.mac, draftHint: "My computer has been offline since 07:40, so I can't run tonight's eval." },
     result: { kind: "agent-migration", agentId: ID.scout, targetMachineId: ID.mac },
+  },
+  "agent:migrate_batch": {
+    // As prepare stores it: the moves as ids with their check at prepare; the ops agent is the card's requester.
+    action: {
+      type: "agent:migrate_batch",
+      batchId: ID.batch,
+      items: [
+        { agentId: ID.scout, sourceMachineId: ID.hetznerOld, targetMachineId: ID.hetznerNew, precheck: "pass" },
+        { agentId: ID.created, sourceMachineId: ID.hetznerOld, targetMachineId: ID.mac, precheck: "fail", precheckCode: "TARGET_COMPUTER_OFFLINE" },
+      ],
+      expiresAt: "2026-11-29T16:00:00.000Z",
+      draftHint: "Draining hetzner-old before it is replaced.",
+    },
+    // Confirmed, the first move done and the second failed.
+    result: { kind: "agent-migration-batch", batchId: ID.batch, state: "stopped_on_failure", items: [{ state: "succeeded" }, { state: "failed", failureCode: "MIGRATION_TRANSPORT_LOST" }] },
+    ctx: { requesterAgentId: ID.ops },
   },
   "channel:add_member": {
     action: { type: "channel:add_member", channel: ID.general, humans: [ID.alice], agents: [ID.scout], draftHint: "They work on the launch." },
@@ -146,11 +173,31 @@ test("there is a fixture for every action type", () => {
   assert.deepEqual(Object.keys(FIXTURES).sort(), [...ACTION_CARD_ACTION_TYPES].sort());
 });
 
+test("a plain card's Close (close.v1) is off in what the builder emits for now; withPlainCardClose ends the actions row with it, once, and the card still parses", () => {
+  assert.equal(PLAIN_CARD_CLOSE_BUTTON_ENABLED, false, "off until old mobile builds are rare (Tenny, #triage:#790)");
+  for (const [type, { action, ctx }] of Object.entries(FIXTURES)) {
+    const card = built(action, ctx);
+    assert.ok(!Object.hasOwn(card.spec.elements, ACTION_CARD_SPEC_CLOSE_ID), `${type}: no Close while it is off`);
+    if (!isPlainEndableCardType(type)) continue;
+    const closed = withPlainCardClose(card);
+    const row = closed.spec.elements[ACTION_CARD_SPEC_ACTIONS_ID];
+    assert.ok(row?.type === "Stack", `${type}: an actions row`);
+    assert.equal(row.children?.at(-1), ACTION_CARD_SPEC_CLOSE_ID, `${type}: Close ends it`);
+    assert.deepEqual(closed.spec.elements[ACTION_CARD_SPEC_CLOSE_ID], { type: "Button", props: { label: actionCardMsg("actionCard.verb.closeCard"), emphasis: "secondary", action: { kind: "close" } } });
+    assert.deepEqual(withPlainCardClose(closed), closed, `${type}: once`);
+    assert.ok(parseActionCardSpec(closed, { mode: "emit" }).ok, `${type}: parses`);
+    assert.ok(!Object.hasOwn(card.spec.elements, ACTION_CARD_SPEC_CLOSE_ID), `${type}: the card passed in is unchanged`);
+  }
+  assert.equal(PLAIN_ENDABLE_CARD_TYPES.filter((type) => !Object.hasOwn(FIXTURES, type)).length, 0, "a fixture for every plain type");
+});
+
 test("each type's header icon is the one the web shows for it (ActionCardSpecCard's SPEC_ICONS)", () => {
   const web: Record<ActionCardActionType, string> = {
     "channel:create": "hash", // Hash
     "agent:create": "bot", // Bot
     "agent:migrate": "bot", // Bot
+    "agent:create_external": "bot", // Bot
+    "agent:migrate_batch": "bot", // Bot
     "channel:add_member": "user_plus", // UserPlus
     "channel:invite_external": "user_plus", // UserPlus
     "integration:approve_agent_login": "key", // KeyRound
@@ -204,6 +251,8 @@ test("every Msg a builder makes is the table's copy for its key, English include
   let count = 0;
   for (const { action, ctx } of cases) {
     for (const message of msgsOf(built(action, ctx))) {
+      // The agent's own text (a question card's title): never a template of Raft's.
+      if (message.key === RAW_KEY) continue;
       count++;
       assert.ok(Object.hasOwn(table, message.key), `${message.key} is not in the table`);
       const entry = table[message.key]!;
@@ -274,6 +323,10 @@ test("no button ever navigates to a URL, whatever URLs an agent or App put on th
     "feedback:submit": { action: { ...FIXTURES["feedback:submit"].action, message: EVIL } as StoredActionCardAction, result: FIXTURES["feedback:submit"].result },
     "plan:upgrade": { action: { type: "plan:upgrade", reason: EVIL }, result: null },
     "agent:migrate": { action: { ...FIXTURES["agent:migrate"].action, suggestedComputer: EVIL, draftHint: EVIL } as StoredActionCardAction, result: FIXTURES["agent:migrate"].result },
+    "agent:create_external": {
+      action: { ...FIXTURES["agent:create_external"].action, name: EVIL, description: EVIL, channels: [EVIL], draftHint: EVIL } as StoredActionCardAction,
+      result: { ...FIXTURES["agent:create_external"].result!, name: EVIL, channelIds: [EVIL] } as ActionCardResult,
+    },
   };
   for (const { action, result } of Object.values(urls)) {
     for (const ctx of [{ names }, { names, result }]) {
@@ -285,6 +338,18 @@ test("no button ever navigates to a URL, whatever URLs an agent or App put on th
       if (JSON.stringify(action).includes(EVIL)) assert.ok(JSON.stringify(card).includes(EVIL), action.type);
     }
   }
+});
+
+test("every upgrade card states Raft's line on the limit and what Pro gives, a card with no gate included: the agent writes only its reason", () => {
+  for (const gate of [undefined, ...AGENT_UPGRADE_CARD_GATES]) {
+    const card = built({ type: "plan:upgrade", reason: "You asked for the March notes.", ...(gate ? { gate } : {}) }, { serverName: "Acme" });
+    const notices = Object.values(card.spec.elements).filter((node) => node.type === "Notice");
+    assert.equal(notices.length, 1, `${gate ?? "no gate"}: one note from Raft`);
+    const keys = msgsOf(notices[0]).map((message) => message.key);
+    assert.ok(keys.length === 1 && keys[0].startsWith("actionCard.upgradeDialog."), `${gate ?? "no gate"}: ${keys.join(", ")}`);
+  }
+  const general = msgsOf(built({ type: "plan:upgrade", reason: "Your team keeps hitting Free limits." })).find((message) => message.key === "actionCard.upgradeDialog.general.hint");
+  assert.equal(general?.text.en, "Pro lifts the Free limits on message history and external channels and raises the file upload limits.");
 });
 
 test("agent and App text never becomes a template: braces in it stay plain text", () => {
@@ -303,6 +368,7 @@ test("agent and App text never becomes a template: braces in it stay plain text"
     { type: "plan:upgrade", reason: fuzz, gate: "joint_channel_host_limit" },
     { type: "agent:migrate", suggestedComputer: fuzz, draftHint: fuzz },
     { type: "channel:invite_external", channel: fuzz, addresses: 20, draftHint: fuzz },
+    { type: "agent:create_external", name: fuzz, description: fuzz, runBy: "human", channels: [fuzz], draftHint: fuzz },
   ];
   const results: ActionCardResult[] = [
     { kind: "channel", id: fuzz, name: fuzz },
@@ -378,6 +444,10 @@ function biggest(name: number, prose: number, scope: number, groups: number): Re
     "feedback:submit": { action: { type: "feedback:submit", feedbackType: "idea", message: text(10_000), draftHint: text(2000) }, result: FIXTURES["feedback:submit"].result },
     "plan:upgrade": { action: { type: "plan:upgrade", reason: text(200), gate: "history_30d" }, result: null },
     "agent:migrate": { action: { ...FIXTURES["agent:migrate"].action, draftHint: text(2000) }, result: FIXTURES["agent:migrate"].result },
+    "agent:create_external": {
+      action: { type: "agent:create_external", name: cjk(Math.min(name, 60)), description: text(500), runBy: "proposer", channels: many("3e4b", 10), draftHint: text(2000) },
+      result: { kind: "external-agent", id: ID.created, name: cjk(Math.min(name, 60)), runBy: "proposer", channelIds: many("3e4b", 10), login: "expired", loginClaimExpiresAt: "2026-12-09T10:00:00.000Z" },
+    },
     "channel:invite_external": {
       // The card holds the count, never the addresses (Warden ca4a0ab4): its biggest is the longest reason.
       action: { type: "channel:invite_external", channel: ID.general, addresses: 20, draftHint: text(2000) },
@@ -545,6 +615,55 @@ test("a connect card's title names the App and the Agent, a name and a reference
   const done = built(action, { names: { mcpApp: "Notion", agents: { [ID.scout]: "Kai" } }, result });
   assert.equal(renderedEnglish(done.title), "Authorize Notion for Kai");
   assert.equal(JSON.stringify(compact(done.result)).includes(`"fallback":"Kai"`), true);
+});
+
+test("#wg-apps-ux:#49 item 4: a card asking one person reads '{agent} wants to use your {app} account', and once answered only 'Answered', whatever the answer", () => {
+  const { result } = FIXTURES["integration:connect_mcp"];
+  const action = FIXTURES["integration:connect_mcp"].action as Extract<ActionCardAction, { type: "integration:connect_mcp" }>;
+  const asked: ActionCardAction = { ...action, addressee: { kind: "user", userId: ID.scout } };
+  const ctx = { names: { mcpApp: "Notion", agents: { [action.agentId]: "Kai" }, users: { [ID.scout]: "Ada" } } };
+  const card = built(asked, ctx);
+  assert.equal(renderedEnglish(card.title), "Kai wants to use your Notion account");
+  assert.equal(JSON.stringify(compact(card)).includes("actionCard.mcpAccountRequest.askedOf"), true);
+  const done = built(asked, { ...ctx, result });
+  const shown = JSON.stringify(compact(done));
+  assert.equal(shown.includes("actionCard.result.mcpAccountRequestAnswered"), true);
+  assert.equal(shown.includes("mcpConnectionGranted"), false, "the channel never reads whether it was given");
+  for (const key of ["actionCard.title.mcpAccountRequest", "actionCard.title.mcpAccountRequestNoApp", "actionCard.mcpAccountRequest.askedOf", "actionCard.result.mcpAccountRequestAnswered"] as const) {
+    const entry: ActionCardMessageEntry = ACTION_CARD_MESSAGES[key];
+    const english = entry.text.en!.match(/\{[^}]+\}/gu)?.sort() ?? null;
+    for (const locale of DISPLAY_LOCALES) {
+      const template = entry.text[locale];
+      assert.ok(template, `${key} ${locale}`);
+      assert.deepEqual(template.match(/\{[^}]+\}/gu)?.sort() ?? null, english, `${key} ${locale}`);
+    }
+  }
+});
+
+test("#wg-apps-ux:#63: a card asking one person has Connect my account, an `open` mcp_account_connect with no parameters, in its body only; a card asking no one has none", () => {
+  const { result } = FIXTURES["integration:connect_mcp"];
+  const action = FIXTURES["integration:connect_mcp"].action as Extract<ActionCardAction, { type: "integration:connect_mcp" }>;
+  const asked: ActionCardAction = { ...action, addressee: { kind: "user", userId: ID.scout } };
+  const isConnectMyAccount = (node: { type: string; props: unknown }) => node.type === "Button"
+    && (node.props as { action: { kind: string; intent?: string } }).action.kind === "open"
+    && (node.props as { action: { intent?: string } }).action.intent === "mcp_account_connect";
+  for (const ctx of [{}, { names: { mcpApp: "Notion" } }, { names: { mcpApp: "Notion" }, result }]) {
+    const card = built(asked, ctx);
+    assert.deepEqual(compact(card.spec.elements.connectMyAccount),
+      { type: "Button", props: { label: { $msg: "actionCard.verb.connectMyAccount" }, emphasis: "primary", action: { kind: "open", intent: "mcp_account_connect" } } });
+    // In the card's actions row, never in a result (a reader that knows the intent rejects a card with it there).
+    const row = card.spec.elements[ACTION_CARD_SPEC_ACTIONS_ID];
+    assert.ok(row?.type === "Stack" && row.children?.includes("connectMyAccount"));
+    assert.equal(Object.values(card.result?.elements ?? {}).some(isConnectMyAccount), false);
+    assert.equal(buttonsOf(card).filter(isConnectMyAccount).length, 1);
+    // The card asking no one keeps its picker and no such button.
+    assert.equal(buttonsOf(built(action, ctx)).some(isConnectMyAccount), false);
+  }
+  const entry: ActionCardMessageEntry = ACTION_CARD_MESSAGES["actionCard.verb.connectMyAccount"];
+  assert.equal(entry.source, null);
+  assert.equal(entry.text.en, "Connect my account");
+  assert.equal(entry.text["zh-cn"], "连接我的账号");
+  for (const locale of DISPLAY_LOCALES) assert.ok(entry.text[locale], locale);
 });
 
 test("a connect card built without the App's name (one stored before cards named it) keeps the fixed title", () => {
@@ -927,17 +1046,21 @@ const ANSWERED: ActionCardResult = {
   answers: { window: { kind: "choice", selected: ["tue_am"] }, envs: { kind: "choice", selected: ["staging", "canary"], other: "preview-eu" }, notes: { kind: "skipped" } },
 };
 
-test("a question card: For, each question, the agent's reason and Answer Questions; Raft's copy in every locale", () => {
+test("a question card: titled by who asks, For, each question, the agent's reason and Answer Questions; Raft's copy in every locale", () => {
   const card = questionCard(QUESTION);
   assert.equal(card.icon, "message");
-  assert.deepEqual(compact(card.title), { $msg: "actionCard.question.title.other", count: 3 });
+  // Several questions: "Scout has 3 questions" (questions.md, B · The card); without the agent's id, the older title.
+  assert.deepEqual(compact(card.title), { $msg: "actionCard.question.titleMany.other", agent: { kind: "agent", id: ID.scout, fallback: "scout" }, count: 3 });
+  assert.deepEqual(compact(buildActionCardSpec(QUESTION, { names }).title), { $msg: "actionCard.question.title.other", count: 3 });
   assert.deepEqual(compact(card.spec), {
     root: "root",
     elements: {
       root: { type: "Stack", props: { direction: "column", wrap: false }, children: ["properties", "reason", "actions"] },
-      properties: { type: "Stack", props: { direction: "column", wrap: false }, children: ["for", "q_window", "q_envs", "q_notes"] },
+      properties: { type: "Stack", props: { direction: "column", wrap: false }, children: ["for", "q_window", "d_window", "q_envs", "q_notes"] },
       for: { type: "Field", props: { label: { $msg: "actionCard.question.for" }, value: [{ kind: "user", id: ID.alice, fallback: "Alice" }] } },
       q_window: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 1 }, value: "Which window should we deploy in?" } },
+      // Its description, under it (#proj-raft-ui:#341); a question without one has no row for it.
+      d_window: { type: "Text", props: { text: "All times are UTC.", tone: "muted", mono: false } },
       q_envs: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 2 }, value: "Which environments first?" } },
       q_notes: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 3 }, value: "Anything else I should watch for?" } },
       reason: { type: "Stack", props: { direction: "column", wrap: false, role: "reason" }, children: ["reasonLabel", "reasonText"] },
@@ -1029,11 +1152,12 @@ test("a confirm (a question of one option, single or multiple): a single Choice 
   assert.deepEqual(checkActionCardFormValues(form, { ack: { selected: [], other: "No" }, also: { selected: ["yes"] }, window: { selected: ["tue"] } }, { mode: "server" })
     .map((issue) => [issue.field, issue.code]), [["ack", "invalid_format"]]);
   assert.deepEqual(checkActionCardFormValues(form, { window: { selected: ["tue"] } }, { mode: "server" }).map((issue) => [issue.field, issue.code]), [["ack", "required"]]);
-  // Answered: the option's label, as any choice; an optional one left out reads No answer.
+  // Answered: the option's label, as any choice; an optional one left out says so.
   const answered = questionCard(confirm, { ...questionCtx, result: { ...ANSWERED, answers: { ack: { kind: "choice", selected: ["ok"] }, also: { kind: "skipped" }, window: { kind: "choice", selected: ["wed"] } } } as ActionCardResult });
   assert.equal(answered.forms, undefined);
-  assert.deepEqual(compact(answered.result!.elements.a_ack), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: "Got it" } });
-  assert.deepEqual(compact(answered.result!.elements.a_also), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: { $msg: "actionCard.question.skipped" }, muted: true } });
+  const alice = { kind: "user", id: ID.alice, fallback: "Alice" };
+  assert.deepEqual(compact(answered.result!.elements["a_ack-0"]), { type: "Text", props: { text: { $msg: "actionCard.question.answeredLine", user: alice, answer: "Got it" }, tone: "default", mono: false } });
+  assert.deepEqual(compact(answered.result!.elements["a_also-0"]), { type: "Text", props: { text: { $msg: "actionCard.question.skippedLine", user: alice }, tone: "default", mono: false } });
   // A card of one confirm alone: one question, on the card, and within the gate.
   const alone = question({ questions: [{ id: "ack", kind: "single", text: "Read the runbook?", options: [{ value: "ok", label: "Got it" }] }], addressee: { kind: "anyone" } });
   assert.equal(questionAskPlacement(alone), "inline");
@@ -1046,18 +1170,63 @@ test("a question card's pages: the agent's pages, else a question a page, none f
   assert.equal("steps" in answersOf(questionCard({ ...QUESTION, pages: [["window", "envs", "notes"]] })), false);
   const one = question({ to: "anyone", addressee: { kind: "anyone" }, questions: [{ id: "owner", kind: "text", text: "Who owns billing?", multiline: false, maxLength: 120 }] });
   const card = questionCard(one);
-  assert.deepEqual(compact(card.title), { $msg: "actionCard.question.title.one", count: 1 });
+  // One question is the title, and so has no row of its own.
+  assert.deepEqual(compact(card.title), { $msg: RAW_KEY, t: "Who owns billing?" });
   assert.deepEqual(compact(card.spec.elements.for), { type: "Field", props: { label: { $msg: "actionCard.question.for" }, value: { $msg: "actionCard.question.anyone" } } });
-  assert.deepEqual(compact(card.spec.elements.q_owner), { type: "Field", props: { label: { $msg: "actionCard.question.question" }, value: "Who owns billing?" } });
+  assert.equal(card.spec.elements.q_owner, undefined);
   assert.deepEqual(compact(card.spec.elements.answer), { type: "Button", props: { label: { $msg: "actionCard.question.answer.one", count: 1 }, emphasis: "primary", action: { kind: "open_form", form: "answers" } } });
   const form = answersOf(card);
   assert.equal("steps" in form, false);
   assert.deepEqual(compact(form.title), { $msg: "actionCard.question.form.title.one", count: 1 });
   assert.deepEqual(compact(form.fields), [{ type: "TextInput", name: "owner", label: { $msg: RAW_KEY, t: "Who owns billing?" }, required: true, maxLength: 120 }]);
-  // No reason, no For before the server resolved `to`: neither row.
+  // No reason, no For before the server resolved `to`, and the one question in the title: no row at all.
   const bare = buildActionCardSpec(question({ questions: [{ id: "q", kind: "text", text: "?" }] }), questionCtx);
-  assert.deepEqual(bare.spec.elements.root, { type: "Stack", props: { direction: "column", wrap: false }, children: ["properties", "actions"] });
-  assert.deepEqual(bare.spec.elements.properties, { type: "Stack", props: { direction: "column", wrap: false }, children: ["q_q"] });
+  assert.deepEqual(bare.spec.elements.root, { type: "Stack", props: { direction: "column", wrap: false }, children: ["actions"] });
+});
+
+test("a question's description is on the card before anyone answers: under the title (one question), under its row (several); answered, kept with the answer (#proj-raft-ui:#341)", () => {
+  // At its limit, in full: what the person is asked to approve.
+  const long = "Approving merges the release branch into main, tags v2.3.0 and starts the production deploy at 18:00 UTC. The database migration needs forty minutes of read-only time; messages still send. Rolling back means restoring last night's snapshot, which loses anything written after 02:00 UTC today, so ask.";
+  assert.equal(Array.from(long).length, QUESTION_ASK_LIMITS.description);
+  // One question (a text question: the sheet): the title is the question, its description the body's first row.
+  const one = questionCard(question({ to: "anyone", addressee: { kind: "anyone" }, questions: [{ id: "approve", kind: "text", text: "Approve the release?", description: long }] }));
+  assert.equal(answersOf(one).placement, undefined, "the sheet");
+  assert.deepEqual(compact(one.spec.elements.d_approve), { type: "Text", props: { text: long, tone: "muted", mono: false } });
+  assert.deepEqual((one.spec.elements.root as { children: string[] }).children, ["d_approve", "properties", "actions"]);
+  // Asked inline too (the web drops the row there: its form draws the description under its question).
+  const inline = questionCard(question({ to: "anyone", addressee: { kind: "anyone" }, questions: [
+    { id: "ack", kind: "single", text: "Deploy now?", description: "To prod, at 18:00 UTC.", options: [{ value: "ok", label: "Deploy" }] },
+  ] }));
+  assert.equal(answersOf(inline).placement, "inline");
+  assert.deepEqual(compact(inline.spec.elements.d_ack), { type: "Text", props: { text: "To prod, at 18:00 UTC.", tone: "muted", mono: false } });
+  // Several: under each question's row, none for a question without one (QUESTION: only the first has one).
+  const several = questionCard({ ...QUESTION, questions: QUESTION.questions.map((each) => ({ ...each, description: `Why ${each.id}.` })) });
+  assert.deepEqual((several.spec.elements.properties as { children: string[] }).children, ["for", "q_window", "d_window", "q_envs", "d_envs", "q_notes", "d_notes"]);
+  assert.deepEqual(Object.keys(questionCard(QUESTION).spec.elements).filter((id) => id.startsWith("d_")), ["d_window"]);
+  // Answered: the record keeps it with the answer, an approval's record says what was approved. Several: in each
+  // question's Stack, under its text, over what was answered; the body keeps none.
+  const answered = questionCard(QUESTION, { ...questionCtx, result: ANSWERED });
+  assert.deepEqual((answered.result!.elements.a_window as { children: string[] }).children, ["q_window", "d_window", "a_window-0"]);
+  assert.deepEqual(compact(answered.result!.elements.d_window), { type: "Text", props: { text: "All times are UTC.", tone: "muted", mono: false } });
+  assert.deepEqual((answered.result!.elements.a_envs as { children: string[] }).children, ["q_envs", "a_envs-0", "a_envs-1"], "none without one");
+  assert.equal(Object.keys(answered.spec.elements).some((id) => id.startsWith("d_")), false);
+  assert.equal(answered.result!.root, "root");
+  assert.ok((answered.result!.elements.root as { children: string[] }).children[0] === QUESTION_ANSWER_SUMMARY_ID, "the record line stays first");
+  // One question: the title's description stays the body's first row; the result is as before.
+  const oneAnswered = questionCard(question({ to: "anyone", addressee: { kind: "anyone" }, questions: [{ id: "approve", kind: "text", text: "Approve the release?", description: long }] }),
+    { ...questionCtx, result: { ...ANSWERED, answers: { approve: { kind: "text", text: "Yes" } } } as ActionCardResult });
+  assert.deepEqual((oneAnswered.spec.elements.root as { children: string[] }).children, ["d_approve", "properties"]);
+  assert.equal(JSON.stringify(oneAnswered.result).includes(long), false, "once");
+  // A stored action over today's limit (stored before it, never re-parsed): cut to the limit.
+  const stored = { ...QUESTION, questions: [{ ...QUESTION.questions[0]!, description: "x".repeat(400) }] } as QuestionAskAction;
+  const cut = buildActionCardSpec(stored, questionCtx).spec.elements.d_window as { props: { text: string } };
+  assert.equal(Array.from(cut.props.text).length, QUESTION_ASK_LIMITS.description);
+  assert.ok(cut.props.text.endsWith("…"));
+  // The gate counts it as its question's: the body's row as well as the form's.
+  const bare = measureQuestionCard({ ...QUESTION, questions: [{ ...QUESTION.questions[0]!, description: undefined }, ...QUESTION.questions.slice(1)] }, AGENT_CTX);
+  const measured = measureQuestionCard(QUESTION, AGENT_CTX);
+  assert.ok(measured.perQuestion[0]!.bytes - bare.perQuestion[0]!.bytes >= 2 * Buffer.byteLength("All times are UTC."));
+  assert.deepEqual(measured.perQuestion.slice(1), bare.perQuestion.slice(1));
 });
 
 test("a question card is answered on the card (placement inline) only when it is short: at most 3 choice questions, labels within 32 columns, no pages (spec §5.9)", () => {
@@ -1116,54 +1285,96 @@ test("a question card's form names the agent that asked: without it the card is 
   assert.throws(() => buildQuestionAskForms(QUESTION, {}), /requesterAgentId/);
 });
 
-test("an answered question card: each question then its answer; the body no longer lists them, and it keeps no form and no Answer button", () => {
+test("an answered question card: its record line, then each question and what was answered; the body no longer lists them, and it keeps no form and no Answer button", () => {
   const card = questionCard(QUESTION, { ...questionCtx, result: ANSWERED });
   assert.deepEqual(card.spec.elements.root, { type: "Stack", props: { direction: "column", wrap: false }, children: ["properties", "reason"] });
   assert.equal(card.forms, undefined, "nobody opens the form of an answered card");
   assert.equal(Object.values(card.spec.elements).some((node) => node.type === "Button"), false, "no button: none would open a form");
   assert.deepEqual(buildQuestionAskForms(QUESTION, { result: ANSWERED }), {}, "answered: no form, and no agent needed for one");
   assert.deepEqual(card.spec.elements.properties, { type: "Stack", props: { direction: "column", wrap: false }, children: ["for"] });
+  const alice = { kind: "user", id: ID.alice, fallback: "Alice" };
+  const line = (id: string, msg: Json) => ({ [id]: { type: "Text", props: { text: msg, tone: "default", mono: false } } });
+  const column = (id: string, children: string[]) => ({ [id]: { type: "Stack", props: { direction: "column", wrap: false }, children } });
   assert.deepEqual(compact(card.result), {
     root: "root",
     elements: {
-      root: { type: "Stack", props: { direction: "column", wrap: false }, children: ["q_window", "a_window", "q_envs", "a_envs", "q_notes", "a_notes"] },
-      q_window: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 1 }, value: "Which window should we deploy in?" } },
-      a_window: { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: "Tue 10:00" } },
-      q_envs: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 2 }, value: "Which environments first?" } },
-      a_envs: { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: { $msg: "actionCard.question.choicesAndOwnAnswer", choices: "staging, canary (5%)", text: "preview-eu" } } },
-      q_notes: { type: "Field", props: { label: { $msg: "actionCard.question.questionN", n: 3 }, value: "Anything else I should watch for?" } },
-      a_notes: { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: { $msg: "actionCard.question.skipped" }, muted: true } },
+      root: { type: "Stack", props: { direction: "column", wrap: false }, children: [QUESTION_ANSWER_SUMMARY_ID, "a_window", "a_envs", "a_notes"] },
+      // The record line: the first answer, and how many more were answered (the skipped one is not).
+      ...line("summary", { $msg: "actionCard.question.answeredMore", user: alice, answer: "Tue 10:00", count: 1 }),
+      // Its description under its text, over what was answered (#proj-raft-ui:#341).
+      ...column("a_window", ["q_window", "d_window", "a_window-0"]),
+      ...line("q_window", "Which window should we deploy in?"),
+      d_window: { type: "Text", props: { text: "All times are UTC.", tone: "muted", mono: false } },
+      ...line("a_window-0", { $msg: "actionCard.question.answeredLine", user: alice, answer: "Tue 10:00" }),
+      // Options and the person's own words: a line each, told apart by their words.
+      ...column("a_envs", ["q_envs", "a_envs-0", "a_envs-1"]),
+      ...line("q_envs", "Which environments first?"),
+      ...line("a_envs-0", { $msg: "actionCard.question.answeredLine", user: alice, answer: "staging, canary (5%)" }),
+      ...line("a_envs-1", { $msg: "actionCard.question.wroteLine", user: alice, text: "preview-eu" }),
+      ...column("a_notes", ["q_notes", "a_notes-0"]),
+      ...line("q_notes", "Anything else I should watch for?"),
+      ...line("a_notes-0", { $msg: "actionCard.question.skippedLine", user: alice }),
     },
   });
-  // Other… alone, and a text answer.
+  // Who answered, by the handle the result carries when the server sent no name.
+  const handleOnly = questionCard(QUESTION, { requesterAgentId: ID.scout, result: ANSWERED });
+  assert.deepEqual(compact(handleOnly.result!.elements["a_window-0"]), line("a_window-0", { $msg: "actionCard.question.answeredLine", user: { ...alice, fallback: "alice" }, answer: "Tue 10:00" })["a_window-0"]);
+  // Other… alone, and a text answer, are written; nothing more answered: the record line is the first's own.
   const own = questionCard(QUESTION, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: [], other: "Fri 09:00" }, envs: { kind: "choice", selected: ["prod"] }, notes: { kind: "text", text: "Watch the queue." } } } as ActionCardResult });
-  assert.deepEqual(compact(own.result!.elements.a_window), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: { $msg: "actionCard.question.ownAnswer", text: "Fri 09:00" } } });
-  assert.deepEqual(compact(own.result!.elements.a_envs), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: "all of prod" } });
-  assert.deepEqual(compact(own.result!.elements.a_notes), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: "Watch the queue." } });
+  assert.deepEqual(compact(own.result!.elements["a_window-0"]), line("x", { $msg: "actionCard.question.wroteLine", user: alice, text: "Fri 09:00" }).x);
+  assert.deepEqual(compact(own.result!.elements["a_envs-0"]), line("x", { $msg: "actionCard.question.answeredLine", user: alice, answer: "all of prod" }).x);
+  assert.deepEqual(compact(own.result!.elements["a_notes-0"]), line("x", { $msg: "actionCard.question.wroteLine", user: alice, text: "Watch the queue." }).x);
+  assert.deepEqual(compact(own.result!.elements.summary), line("x", { $msg: "actionCard.question.answeredMore", user: alice, answer: "Fri 09:00", count: 2 }).x);
+  // One question: its title is the question, so the result has no question row; the record line is its line.
+  const single = question({ ...QUESTION, questions: [QUESTION.questions[0]!], pages: undefined });
+  const one = questionCard(single, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: ["tue_am"] } } } as ActionCardResult });
+  assert.deepEqual(compact(one.result), {
+    root: "root",
+    elements: {
+      // The record line is its one line: a client that draws the whole result reads the answer once.
+      root: { type: "Stack", props: { direction: "column", wrap: false }, children: ["summary"] },
+      ...line("summary", { $msg: "actionCard.question.answeredLine", user: alice, answer: "Tue 10:00" }),
+    },
+  });
+  // Chose and wrote: the record line, then what they wrote, in the root.
+  const both = questionCard(single, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: ["tue_am"], other: "or Wed" } } } as ActionCardResult });
+  assert.deepEqual((both.result!.elements.root as { children: string[] }).children, ["summary", "a_window-1"]);
+  assert.deepEqual(compact(both.result!.elements["a_window-1"]), line("x", { $msg: "actionCard.question.wroteLine", user: alice, text: "or Wed" }).x);
+  // A blank text answer reads "didn't answer", and the record line counts it as none.
+  const blank = questionCard(QUESTION, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: ["tue_am"] }, envs: { kind: "skipped" }, notes: { kind: "text", text: "   " } } } as ActionCardResult });
+  assert.deepEqual(compact(blank.result!.elements["a_notes-0"]), line("x", { $msg: "actionCard.question.skippedLine", user: alice }).x);
+  assert.deepEqual(compact(blank.result!.elements.summary), line("x", { $msg: "actionCard.question.answeredLine", user: alice, answer: "Tue 10:00" }).x);
+  // Nothing answered: the record line says so.
+  const none = questionCard(QUESTION, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "skipped" }, envs: { kind: "skipped" }, notes: { kind: "skipped" } } } as ActionCardResult });
+  assert.deepEqual(compact(none.result!.elements.summary), line("x", { $msg: "actionCard.question.skippedLine", user: alice }).x);
   // The person's text is a param, never a template.
   const fuzz = questionCard(QUESTION, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: [], other: "{x} }} {{" } } } as ActionCardResult });
-  assert.deepEqual(compact(fuzz.result!.elements.a_window), { type: "Field", props: { label: { $msg: "actionCard.question.answerLabel" }, value: { $msg: "actionCard.question.ownAnswer", text: "{x} }} {{" } } });
+  assert.deepEqual(compact(fuzz.result!.elements["a_window-0"]), line("x", { $msg: "actionCard.question.wroteLine", user: alice, text: "{x} }} {{" }).x);
 });
 
-test("an answer shows cut to QUESTION_ASK_LIMITS.shownAnswer, the same with or without Other, as plain one-line text; the result keeps it whole", () => {
+test("an answer shows cut to QUESTION_ASK_LIMITS.shownAnswer, options and Other each, as plain one-line text; the result keeps it whole", () => {
   const max = QUESTION_ASK_LIMITS.shownAnswer;
-  const half = Math.floor(max / 2);
   const long = "名".repeat(2000);
-  const answerOf = (answer: unknown) => {
-    const card = questionCard(QUESTION, { ...questionCtx, result: { ...ANSWERED, answers: { window: answer } } as ActionCardResult });
-    const node = card.result!.elements.a_window;
-    assert.ok(node?.type === "Field");
-    return node.props.value;
+  const linesOf = (answer: unknown, action: QuestionAskAction = QUESTION) => {
+    const card = questionCard(action, { ...questionCtx, result: { ...ANSWERED, answers: { window: answer } } as ActionCardResult });
+    // In its question's Stack, or (one question) in the root.
+    // One question: its first line is the record line.
+    const ids = Object.keys(card.result!.elements).filter((id) => id.startsWith("a_window-")).sort();
+    return (action.questions.length === 1 ? ["summary", ...ids] : ids).map((id) => {
+      const node = card.result!.elements[id];
+      assert.ok(node?.type === "Text" && typeof node.props.text !== "string");
+      return node.props.text.params;
+    });
   };
   const cut = (text: string, n: number) => `${[...text].slice(0, n - 1).join("")}…`;
   const longLabels = question({ ...QUESTION, questions: [{ ...QUESTION.questions[0]!, options: Array.from({ length: QUESTION_ASK_LIMITS.options.max }, (_, i) => ({ value: `o${i}`, label: "名".repeat(20) })) }], pages: undefined });
-  const labelsCard = questionCard(longLabels, { ...questionCtx, result: { ...ANSWERED, answers: { window: { kind: "choice", selected: Array.from({ length: QUESTION_ASK_LIMITS.options.max }, (_, i) => `o${i}`) } } } as ActionCardResult });
   const labels = Array.from({ length: QUESTION_ASK_LIMITS.options.max }, () => "名".repeat(20)).join(", ");
-  assert.deepEqual((labelsCard.result!.elements.a_window as { props: { value: unknown } }).props.value, cut(labels, max), "options alone: shownAnswer");
-  assert.deepEqual(compact(answerOf({ kind: "choice", selected: [], other: long })), { $msg: "actionCard.question.ownAnswer", text: cut(long, max) }, "Other alone: shownAnswer");
-  assert.deepEqual(compact(answerOf({ kind: "choice", selected: ["tue_am"], other: long })), { $msg: "actionCard.question.choicesAndOwnAnswer", choices: "Tue 10:00", text: cut(long, half) }, "both share it");
-  assert.equal(answerOf({ kind: "text", text: long }), cut(long, max), "a text answer: shownAnswer");
-  assert.equal(answerOf({ kind: "text", text: "line one\nline\u0007 two\ud800" }), "line one line two", "plain one-line text");
+  assert.equal(linesOf({ kind: "choice", selected: Array.from({ length: QUESTION_ASK_LIMITS.options.max }, (_, i) => `o${i}`) }, longLabels)[0]!.answer, cut(labels, max), "options: shownAnswer");
+  assert.equal(linesOf({ kind: "choice", selected: [], other: long })[0]!.text, cut(long, max), "Other: shownAnswer");
+  const both = linesOf({ kind: "choice", selected: ["tue_am"], other: long });
+  assert.deepEqual([both[0]!.answer, both[1]!.text], ["Tue 10:00", cut(long, max)], "a line each");
+  assert.equal(linesOf({ kind: "text", text: long })[0]!.text, cut(long, max), "a text answer: shownAnswer");
+  assert.equal(linesOf({ kind: "text", text: "line one\nline\u0007 two\ud800" })[0]!.text, "line one line two", "plain one-line text");
 });
 
 // ---------------------------------------------------------------------------
@@ -1227,14 +1438,16 @@ test("the gate: max-length English passes, and every state it can reach is withi
   assert.ok(storedBytes(action, { ...AGENT_CTX, names, result: all }) <= measured.bytes);
 });
 
-test("the gate: every field at its limit passes in Chinese (an answered card keeps no form); in emoji it is refused, naming each question", () => {
+test("the gate: every field at its limit but descriptions of 150 passes in Chinese (an answered card keeps no form); at the limit, or in emoji, it is refused, naming each question", () => {
   // At 4 questions of 4 options, with no form on an answered card (PR2), the largest state of any
-  // schema-valid card is the unanswered one, and every field at its limit in Chinese (3 bytes a
-  // character) fits under the gate. With descriptions of 300 (#triage:#653), every field at its
-  // limit in emoji (4 bytes) does not: CARD_TOO_LARGE refuses it and names the questions to shorten,
-  // though it would still fit the 24 KiB a card may take.
+  // schema-valid card is the unanswered one. Every field at its limit in Chinese (3 bytes a
+  // character) fitted under the gate until the card showed each description in its body as well as
+  // its form (#proj-raft-ui:#341): now descriptions of up to 150 do, beside every other field at its
+  // limit. With descriptions of 300 (#triage:#653), every field at its limit in Chinese, or in emoji
+  // (4 bytes), does not: CARD_TOO_LARGE refuses it and names the questions to shorten, though it
+  // would still fit the 24 KiB a card may take (in Chinese; in emoji it would not).
   for (const char of ["名"]) {
-    const action = maxQuestion(char);
+    const action = maxQuestion(char, { description: 150 });
     const measured = measureQuestionCard(action, AGENT_CTX);
     assert.ok(measured.ok, `${char}: ${JSON.stringify(measured.states)}`);
     assert.ok(measured.states.answered < measured.states.unanswered, `${char}: answered without its form is smaller: ${JSON.stringify(measured.states)}`);
@@ -1244,11 +1457,13 @@ test("the gate: every field at its limit passes in Chinese (an answered card kee
     }
   }
   // Over a threshold: refused, with what each question costs.
+  const chinese = measureQuestionCard(maxQuestion("名"), AGENT_CTX);
+  assert.equal(chinese.ok, false, `名: ${JSON.stringify(chinese.states)}`);
+  assert.ok(chinese.bytes <= ACTION_CARD_SPEC_LIMITS.maxBytes, `名: ${chinese.bytes} still fits a card`);
   const emoji = measureQuestionCard(maxQuestion("😀"), AGENT_CTX);
   assert.equal(emoji.ok, false, `😀: ${JSON.stringify(emoji.states)}`);
   assert.equal(emoji.perQuestion.length, QUESTION_ASK_LIMITS.questions.max);
-  assert.ok(emoji.bytes <= ACTION_CARD_SPEC_LIMITS.maxBytes, `😀: ${emoji.bytes} still fits a card`);
-  assert.ok(measureQuestionCard(maxQuestion("😀", { description: 120 }), AGENT_CTX).ok, "😀 with descriptions of 120 fits, as before");
+  assert.ok(measureQuestionCard(maxQuestion("😀", { description: 50 }), AGENT_CTX).ok, "😀 with descriptions of 50 fits (120 before #proj-raft-ui:#341)");
   const refused = measureQuestionCard(maxQuestion("😀"), AGENT_CTX, emoji.bytes - 1);
   assert.equal(refused.ok, false);
   assert.equal(refused.threshold, emoji.bytes - 1);
@@ -1256,11 +1471,25 @@ test("the gate: every field at its limit passes in Chinese (an answered card kee
   assert.equal(refused.perQuestion.length, QUESTION_ASK_LIMITS.questions.max);
 });
 
+test("a card prepared before the answered lines changed still fits 24 KiB once answered", () => {
+  // A card in the database was sized at prepare under the builder of its day, and is answered
+  // under today's. Whatever that builder let through, its action is within QUESTION_ASK_LIMITS, so
+  // the answered state at every schema maximum, in 4-byte characters, with the names and the
+  // answers that show the most (measureQuestionCard), bounds it.
+  for (const char of ["😀", "名", "x"]) {
+    const answered = measureQuestionCard(maxQuestion(char), AGENT_CTX, Number.POSITIVE_INFINITY).states.answered;
+    assert.ok(answered <= ACTION_CARD_SPEC_LIMITS.maxBytes, `${char}: answered at ${answered} bytes`);
+  }
+});
+
 test("guard: Raft's copy on a question card has not grown (its overhead alone, 4 questions of 4 one-character options)", () => {
   // Raft's per-card and per-question copy (seven locales each) with the agent's text at one character.
-  // Measured at 11966 bytes; growing past this tightens what agents can fit under the gate.
+  // Measured at 12980 bytes, the answered state (12424 before it kept each question's description, a Text of its own,
+  // #proj-raft-ui:#341; 12400 with 选了 for one answer; 11966 before the answered card told each answer in a
+  // line naming who answered: "Ava answered …", the name at its longest on each). Cards near the gate are
+  // their unanswered state (the "名" test above); growing past this tightens what agents can fit under it.
   const measured = measureQuestionCard(maxQuestion("x", { text: 1, description: 1, optionLabel: 1, placeholder: 1, reason: 1 }), AGENT_CTX);
-  assert.ok(measured.bytes <= 11_966, `Raft's question-card copy grew: ${measured.bytes} bytes; recheck QUESTION_ASK_LIMITS and the gate`);
+  assert.ok(measured.bytes <= 12_980, `Raft's question-card copy grew: ${measured.bytes} bytes ${JSON.stringify(measured.states)}; recheck QUESTION_ASK_LIMITS and the gate`);
 });
 
 /** A deterministic PRNG (mulberry32). */
@@ -1345,127 +1574,6 @@ test("property: for every random valid card the gate accepts, the cards it can b
   assert.ok(accepted >= 40, `accepted ${accepted}, refused ${refused}`);
 });
 
-test("assistant:owner_action: a card with its own copy (moveAgent) is in the viewer's language; one without keeps Raft's English", () => {
-  const base = {
-    type: "assistant:owner_action" as const,
-    assistantAgentId: ID.scout,
-    assistantName: "Ottie",
-    ownerUserId: ID.alice,
-    actionKey: "agentMigrate",
-    tool: "move_agent",
-    phrase: "move @sage to box-b",
-    done: "Moved @sage to box-b",
-    description: "Moves @sage from box-a to box-b.",
-    request: { method: "POST" as const, path: `/api/agents/${ID.bob}/migrate`, body: { targetComputer: "box-b" } },
-    paramsKey: "a".repeat(64),
-    args: { agent: "@sage", computer: "box-b" },
-    createdAt: "2026-11-05T10:00:00.000Z",
-    expiresAt: "2026-11-06T10:00:00.000Z",
-  };
-  const msgsOf = (card: ActionCardSpecCard): ActionCardSpecMsg[] => {
-    const found: ActionCardSpecMsg[] = [];
-    const walk = (value: unknown) => {
-      if (Array.isArray(value)) value.forEach(walk);
-      else if (value && typeof value === "object") {
-        const v = value as Record<string, unknown>;
-        if (typeof v.key === "string" && v.text && typeof v.text === "object") found.push(v as unknown as ActionCardSpecMsg);
-        Object.values(v).forEach(walk);
-      }
-    };
-    walk(card);
-    return found;
-  };
-
-  const localized = buildActionCardSpec({ ...base, view: { kind: "moveAgent", agent: "Sage", from: "box-a", to: "box-b" } });
-  const keys = msgsOf(localized).map((msg) => msg.key);
-  assert.ok(keys.includes("actionCard.title.assistantOwnerAction.moveAgent"));
-  assert.ok(keys.includes("actionCard.assistantOwnerAction.moveAgent.description"));
-  assert.ok(!keys.includes("actionCard.title.assistantOwnerAction"));
-  for (const msg of msgsOf(localized)) {
-    if (!msg.key.includes("assistantOwnerAction") && !msg.key.includes("OwnerAction")) continue;
-    for (const locale of DISPLAY_LOCALES) assert.ok(msg.text[locale], `${msg.key} has ${locale}`);
-  }
-  const title = msgsOf(localized).find((msg) => msg.key === "actionCard.title.assistantOwnerAction.moveAgent")!;
-  assert.deepEqual(title.params, { assistant: "Ottie", agent: "Sage", to: "box-b" });
-
-  const noSource = buildActionCardSpec({ ...base, view: { kind: "moveAgent", agent: "Sage", from: null, to: "box-b" } });
-  assert.ok(msgsOf(noSource).some((msg) => msg.key === "actionCard.assistantOwnerAction.moveAgent.descriptionNoSource"));
-
-  const legacy = buildActionCardSpec(base);
-  const legacyTitle = msgsOf(legacy).find((msg) => msg.key === "actionCard.title.assistantOwnerAction")!;
-  assert.deepEqual(legacyTitle.params, { assistant: "Ottie", phrase: "move @sage to box-b" });
-  assert.ok(JSON.stringify(legacy).includes("Moves @sage from box-a to box-b."), "the stored English description");
-
-  // An old card (no view) is all English for a zh-cn viewer: the frame, the warning, the button and the form too.
-  const legacyMsgs = [...msgsOf(legacy), ...msgsOfForms(buildAssistantOwnerActionForms(base))];
-  assert.ok(legacyMsgs.length >= 8, `found ${legacyMsgs.length} messages`);
-  for (const msg of legacyMsgs) assert.deepEqual(Object.keys(msg.text), ["en"], `${msg.key} is English only`);
-  // A card with its own copy keeps every locale, the form included.
-  const localizedForm = msgsOfForms(buildAssistantOwnerActionForms({ ...base, view: { kind: "moveAgent", agent: "Sage", from: "box-a", to: "box-b" } }));
-  for (const msg of [...msgsOf(localized), ...localizedForm]) assert.ok(msg.text["zh-cn"], `${msg.key} has zh-cn`);
-  assert.equal(localizedForm.find((msg) => msg.key === "actionCard.assistantOwnerAction.form.submit")!.text["zh-cn"], "发送");
-  // The localized card, its forms included, parses as the server emits it: every locale's text
-  // within its limit (a 25-character ru button label once dropped the form, so Confirm was refused).
-  for (const view of [{ kind: "moveAgent" as const, agent: "Sage", from: "box-a", to: "box-b" }, { kind: "moveAgent" as const, agent: "Sage", from: null, to: "box-b" }]) {
-    const action = { ...base, view };
-    const card = { ...buildActionCardSpec(action), forms: buildAssistantOwnerActionForms(action) };
-    assert.ok(parseActionCardSpec(card, { mode: "emit" }).ok, JSON.stringify(actionCardSpecIssues(card, { mode: "emit" })));
-  }
-});
-
-test("assistant:owner_action result: a card with its own copy shows how it ended in the viewer's language; an old card or result keeps Raft's English line", () => {
-  const base = {
-    type: "assistant:owner_action" as const,
-    assistantAgentId: ID.scout,
-    assistantName: "Ottie",
-    ownerUserId: ID.alice,
-    actionKey: "agentMigrate",
-    tool: "move_agent",
-    phrase: "move @sage to box-b",
-    done: "Moved @sage to box-b",
-    description: "Moves @sage from box-a to box-b.",
-    request: { method: "POST" as const, path: `/api/agents/${ID.bob}/migrate`, body: { targetComputer: "box-b" } },
-    paramsKey: "a".repeat(64),
-    args: { agent: "@sage", computer: "box-b" },
-    createdAt: "2026-11-05T10:00:00.000Z",
-    expiresAt: "2026-11-06T10:00:00.000Z",
-  };
-  const withView = { ...base, view: { kind: "moveAgent" as const, agent: "Sage", from: "box-a", to: "box-b" } };
-  const ended = (line: Extract<ActionCardResult, { kind: "assistant-owner-action" }>["line"], over: Partial<Extract<ActionCardResult, { kind: "assistant-owner-action" }>> = {}): ActionCardResult => ({
-    kind: "assistant-owner-action", decision: "confirmed", status: 202, ok: true, summary: "Raft's English line.", decidedAt: "2026-11-05T10:05:00.000Z", ...(line ? { line } : {}), ...over,
-  });
-  const resultMsgs = (card: ActionCardSpecCard) => msgsOfForms({ result: card.result } as unknown as Record<string, ActionCardSpecForm>);
-
-  const started = buildActionCardSpec(withView, { result: ended({ kind: "moveStarted", agent: "Sage", to: "box-b", arrivalAt: "2026-11-05T10:20:00.000Z" }) });
-  const startedMsg = resultMsgs(started).find((msg) => msg.key === "actionCard.result.assistantOwnerAction.moveStarted")!;
-  assert.deepEqual(startedMsg.params, { agent: "Sage", to: "box-b" });
-  assert.ok(resultMsgs(started).some((msg) => msg.key === "actionCard.result.assistantOwnerAction.arrivesBy"));
-  assert.ok(JSON.stringify(started.result).includes("2026-11-05T10:20:00.000Z"), "the arrival as a RelativeTime");
-  assert.ok(!JSON.stringify(started.result).includes("Raft's English line."));
-  const noArrival = buildActionCardSpec(withView, { result: ended({ kind: "moveStarted", agent: "Sage", to: "box-b", arrivalAt: null }) });
-  assert.ok(!resultMsgs(noArrival).some((msg) => msg.key === "actionCard.result.assistantOwnerAction.arrivesBy"));
-
-  const declined = buildActionCardSpec(withView, { result: ended({ kind: "declined" }, { decision: "declined", status: null }) });
-  assert.ok(resultMsgs(declined).some((msg) => msg.key === "actionCard.result.assistantOwnerAction.declined"));
-  const unknown = buildActionCardSpec(withView, { result: ended({ kind: "unknown" }, { ok: false, unknown: true }) });
-  assert.ok(resultMsgs(unknown).some((msg) => msg.key === "actionCard.result.assistantOwnerAction.unknown"));
-  const failed = buildActionCardSpec(withView, { result: ended({ kind: "failed", error: "box-b is offline." }, { ok: false, status: 409 }) });
-  const failedMsg = resultMsgs(failed).find((msg) => msg.key === "actionCard.result.assistantOwnerAction.failed")!;
-  assert.deepEqual(failedMsg.params, { error: "box-b is offline." });
-  assert.ok(JSON.stringify(failed.result).includes("warning"), "a failure keeps its warning tone");
-
-  for (const card of [started, declined, unknown, failed]) {
-    for (const msg of resultMsgs(card)) for (const locale of DISPLAY_LOCALES) assert.ok(msg.text[locale], `${msg.key} has ${locale}`);
-  }
-  assert.equal(resultMsgs(started).find((msg) => msg.key === "actionCard.result.assistantOwnerAction.moveStarted")!.text["zh-cn"], "已开始把 {agent} 迁移到 {to}，{agent} 会在那里重新开始。");
-
-  // An old card (no view) keeps Raft's English line even with a line; so does an old result (no line).
-  for (const card of [buildActionCardSpec(base, { result: ended({ kind: "declined" }, { decision: "declined", status: null }) }), buildActionCardSpec(withView, { result: ended(undefined) })]) {
-    assert.ok(JSON.stringify(card.result).includes("Raft's English line."));
-    assert.ok(!resultMsgs(card).some((msg) => msg.key.startsWith("actionCard.result.assistantOwnerAction.")));
-  }
-});
-
 function msgsOfForms(forms: Record<string, ActionCardSpecForm>): ActionCardSpecMsg[] {
   const found: ActionCardSpecMsg[] = [];
   const walk = (value: unknown) => {
@@ -1521,13 +1629,6 @@ describe("every catalog text fits the field it is shown in, in every display loc
     return out;
   };
 
-  const owner = {
-    type: "assistant:owner_action" as const, assistantAgentId: ID.scout, assistantName: "Ottie", ownerUserId: ID.alice,
-    actionKey: "agentMigrate", tool: "move_agent", phrase: "move @sage to box-b", done: "Moved @sage to box-b",
-    description: "Moves @sage from box-a to box-b.", request: { method: "POST" as const, path: `/api/agents/${ID.bob}/migrate`, body: { targetComputer: "box-b" } },
-    paramsKey: "a".repeat(64), args: { agent: "@sage", computer: "box-b" }, createdAt: "2026-11-05T10:00:00.000Z", expiresAt: "2026-11-06T10:00:00.000Z",
-  };
-  const ownerViews = [owner, { ...owner, view: { kind: "moveAgent" as const, agent: "Sage", from: "box-a", to: "box-b" } }, { ...owner, view: { kind: "moveAgent" as const, agent: "Sage", from: null, to: "box-b" } }];
   const approveCall = {
     type: "agent:approve_call" as const, approvalId: ID.request, agentId: ID.scout, agentName: "scout", call: "gh.create_pull_request", plugin: "github",
     heldBy: "policy" as const, summary: "repo: botiverse/antiproton", summaryTruncated: false, summaryWithheld: false, request: "POST /repos/botiverse/antiproton/pulls",
@@ -1539,13 +1640,11 @@ describe("every catalog text fits the field it is shown in, in every display loc
   const formsFor = (action: StoredActionCardAction, ctx: ActionCardSpecBuildContext): Record<string, ActionCardSpecForm> | null => {
     if (action.type === "feedback:submit") return buildFeedbackSubmitForms(action as Extract<ActionCardAction, { type: "feedback:submit" }>);
     if (action.type === "question:ask") return buildQuestionAskForms(action as QuestionAskAction, { ...ctx, requesterAgentId: ID.scout });
-    if (action.type === "assistant:owner_action") return buildAssistantOwnerActionForms(action as (typeof ownerViews)[number]);
     if (action.type === "agent:approve_call") return buildAgentApproveCallForms();
     return null;
   };
   const all: { name: string; action: StoredActionCardAction; ctx: ActionCardSpecBuildContext }[] = [
     ...cases,
-    ...ownerViews.map((action, i) => ({ name: `assistant:owner_action ${i === 0 ? "old (English only)" : `with view ${i}`}`, action: action as StoredActionCardAction, ctx: {} })),
     { name: "agent:approve_call prepared", action: approveCall as StoredActionCardAction, ctx: {} },
     ...(["invite", "join", "agent:create", "assistant:create"] as const).map((kind) => ({
       name: `seats:add ${kind}`,
@@ -1564,7 +1663,7 @@ describe("every catalog text fits the field it is shown in, in every display loc
     });
   }
   test("the cards above reach the catalog's button labels", () => {
-    assert.ok(used.has("actionCard.verb.decideOwnerAction") && used.has("actionCard.assistantOwnerAction.form.confirm"), [...used].filter((key) => key.includes("OwnerAction")).join(", "));
+    assert.ok(used.has("actionCard.approveCall.form.approve") && used.has("actionCard.approveCall.form.deny"), [...used].filter((key) => key.includes("approveCall")).join(", "));
   });
 });
 
@@ -1646,4 +1745,49 @@ test("actionCardSpecWithoutComputerNames: a stored card's computer names become 
   assert.equal(JSON.stringify(legacy), legacyText, "the stored card is not changed");
   // Nothing to strip: the same card back.
   assert.equal(actionCardSpecWithoutComputerNames(built), built);
+});
+
+test("agent:create_external says who will run and control the agent and get its login (the consent line), and once confirmed where the login stands", () => {
+  const action = FIXTURES["agent:create_external"].action;
+  const scout: ActionCardSpecEntityRef = { kind: "agent", id: ID.scout, fallback: "scout" };
+  const card = buildActionCardSpec(action, { names, requesterAgentId: ID.scout });
+  const props = (element: unknown) => (element as { props: Record<string, unknown> } | undefined)?.props;
+  assert.deepEqual(props(card.spec.elements.runBy), { label: actionCardMsg("actionCard.field.runBy"), value: actionCardMsg("actionCard.createExternalAgent.runByProposer", { agent: scout }) });
+  assert.deepEqual(props(card.spec.elements.createExternalAgent)?.action, { kind: "open", intent: "create_external_agent" });
+  assert.ok(card.spec.elements.seat, "the seat it takes");
+  assert.equal(parseActionCardSpec(card, { mode: "emit" }).ok, true);
+  // A person signs it in: no login goes to the agent, and the card says to enter only one's own code.
+  const human = buildActionCardSpec({ ...action, runBy: "human" } as StoredActionCardAction, { names, requesterAgentId: ID.scout });
+  assert.deepEqual(props(human.spec.elements.runBy)?.value, actionCardMsg("actionCard.createExternalAgent.runByHuman"));
+  // Where the handed-over login is kept (Warden, #64 ebd9838e item 1): server-built, so every client says the same; only when the proposer runs it.
+  assert.deepEqual(props(card.spec.elements.loginStoredOn), { text: actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: scout }), tone: "muted", mono: false });
+  assert.equal(renderActionCardMsg(actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: scout }), "en").map((segment) => ("text" in segment ? segment.text : `@${segment.ref.fallback}`)).join(""), "Its login will be stored on the machine where @scout runs");
+  assert.equal(human.spec.elements.loginStoredOn, undefined, "a person signs it in: no login is handed over");
+  // Done: the login line follows the handoff.
+  const base = FIXTURES["agent:create_external"].result as Extract<ActionCardResult, { kind: "external-agent" }>;
+  const lines: Array<[Partial<typeof base>, ReturnType<typeof actionCardMsg>]> = [
+    [{ login: "waiting" }, actionCardMsg("actionCard.createExternalAgent.login.waiting", { agent: scout })],
+    [{ login: "claimed" }, actionCardMsg("actionCard.createExternalAgent.login.claimed", { agent: scout })],
+    [{ login: "cancelled" }, actionCardMsg("actionCard.createExternalAgent.login.cancelled")],
+    [{ login: "expired" }, actionCardMsg("actionCard.createExternalAgent.login.expired", { agent: scout })],
+    [{ runBy: "human", login: undefined }, actionCardMsg("actionCard.createExternalAgent.login.human")],
+    // A refused claim says why the handoff failed (Tenny, #64 55b650be); a later state wins over it.
+    [{ login: "waiting", loginRefusal: { code: "confirmer_signed_out", at: "2026-12-08T10:00:00.000Z" } }, actionCardMsg("actionCard.createExternalAgent.login.refused.confirmerSignedOut", { agent: scout })],
+    [{ login: "waiting", loginRefusal: { code: "confirmer_lost_access", at: "2026-12-08T10:00:00.000Z" } }, actionCardMsg("actionCard.createExternalAgent.login.refused.confirmerLostAccess", { agent: scout })],
+    [{ login: "expired", loginRefusal: { code: "confirmer_signed_out", at: "2026-12-08T10:00:00.000Z" } }, actionCardMsg("actionCard.createExternalAgent.login.expired", { agent: scout })],
+    [{ login: "waiting", loginRefusal: { code: "handoff_not_found", at: "2026-12-08T10:00:00.000Z" } }, actionCardMsg("actionCard.createExternalAgent.login.waiting", { agent: scout })],
+  ];
+  for (const [change, line] of lines) {
+    const done = buildActionCardSpec(action, { names, requesterAgentId: ID.scout, result: { ...base, ...change } });
+    const login = Object.values(done.result?.elements ?? {}).find((element) => element.type === "Text");
+    assert.deepEqual(props(login)?.text, line, JSON.stringify(change));
+    assert.equal(parseActionCardSpec(done, { mode: "emit" }).ok, true);
+    // Cancel login (schemaVersion 14; Tenny, #63 cd557273): the server draws it only while the handoff waits.
+    const cancel = done.result?.elements.cancelLogin;
+    if (change.login === "waiting" && change.runBy !== "human") {
+      assert.deepEqual(props(cancel), { label: actionCardMsg("actionCard.createExternalAgent.cancelLogin"), emphasis: "secondary", action: { kind: "open", intent: "cancel_external_agent_login" } }, JSON.stringify(change));
+    } else {
+      assert.equal(cancel, undefined, `no Cancel login: ${JSON.stringify(change)}`);
+    }
+  }
 });

@@ -8,6 +8,9 @@
 // catalog, from the same descriptionLinkFixes.
 import { formatHint, RAFT_HINTS } from "./agentOps/hint";
 import { foldAgentOneLineText } from "./agentMessageText";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
+import { AGENT_ROW_ARTIFACT_ID_RE, AGENT_ROW_UNPRINTABLE, formatAgentRowTexts, hasAgentRowText, type AgentRowText } from "./agentText/rowText";
+import { isFramedTopLevelConversation } from "./agentText/server";
 import type { SummarizedObjectKind } from "./webObjectsContract";
 
 /**
@@ -185,7 +188,8 @@ export const DESCRIPTION_AUDIENCE_REMINDER = "Your description is shown to every
  * `Warning:` line, then each fix indented, then the reminder of who reads a
  * description, once. Empty without warnings.
  */
-export function formatDescriptionLinkWarnings(warnings: readonly DescriptionLinkWarning[]): string {
+export function formatDescriptionLinkWarnings(warnings: readonly DescriptionLinkWarning[], frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string {
+  if (frames) return framedDescriptionLinkWarnings(warnings);
   if (warnings.length === 0) return "";
   return [
     ...warnings.map((warning) => [
@@ -194,4 +198,81 @@ export function formatDescriptionLinkWarnings(warnings: readonly DescriptionLink
     ].join("\n")),
     DESCRIPTION_AUDIENCE_REMINDER,
   ].join("\n");
+}
+
+// ---- The frames writing (RAFT_MESSAGE_FRAMES_WRITING on, #wg-ax:#106)
+//
+// The `Warning:` line is Raft's: it names the object by its kind's word and
+// its id when the id is one, and says "that server" where today's names the
+// server. The link (the writer's own text, as the description has it) and
+// the server's name stand under it, each behind `  │ ` under its label. A
+// fix arrives as a sentence: it is printed on its `Fix:` line only when it
+// is one of this module's own sentences for this object (descriptionLinkFixText,
+// any fix, writer and subject), the channel in it one a line can print. Any
+// other sentence (a Server with other words) is quoted under `Fix:`.
+
+const FRAMED_UNREADABLE: ReadonlySet<string> = new Set(DESCRIPTION_LINK_UNREADABLE);
+
+const FIX_CHANNEL_SENTINEL = "#description-link-fix-channel";
+
+/** Whether `fix` is a sentence descriptionLinkFixText writes for this object: with no channel, or with a channel, a DM or an Agent Lounge a line can print (never a thread or a task in one). */
+function isOwnFixSentence(fix: string, object: { kind: string; id: string }): boolean {
+  for (const kind of FIX_ORDER) {
+    for (const writer of ["agent", "person"] as const) {
+      for (const subject of ["agent", "person"] as const) {
+        if (fix === descriptionLinkFixText(kind, object, { writer, subject })) return true;
+        const withChannel = descriptionLinkFixText(kind, object, { writer, subject, channel: FIX_CHANNEL_SENTINEL });
+        const at = withChannel.indexOf(FIX_CHANNEL_SENTINEL);
+        if (at < 0) continue;
+        const before = withChannel.slice(0, at);
+        const after = withChannel.slice(at + FIX_CHANNEL_SENTINEL.length);
+        if (fix.length > before.length + after.length && fix.startsWith(before) && fix.endsWith(after)
+          && isFramedTopLevelConversation(fix.slice(before.length, fix.length - after.length))) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function framedDescriptionLinkWarning(warning: DescriptionLinkWarning | null | undefined): string[] {
+  const object: { kind?: unknown; id?: unknown } = warning?.object && typeof warning.object === "object" ? warning.object : {};
+  const server: { name?: unknown } | null = warning?.server && typeof warning.server === "object" ? warning.server : null;
+  const name = typeof object.kind === "string" ? wordsOf(object.kind)?.name ?? "Object" : "Object";
+  const id = typeof object.id === "string" && AGENT_ROW_ARTIFACT_ID_RE.test(object.id) ? object.id : null;
+  const link = id ? `${name} ${id}` : `${name} ${AGENT_ROW_UNPRINTABLE}`;
+  // The server is pointed at only when its name stands under the warning; the link likewise.
+  const where = server && hasAgentRowText(server.name as string | null | undefined) ? " in that server" : "";
+  const theLink = hasAgentRowText(warning?.url as string | null | undefined) ? "the link below" : "one of its links";
+  // Read only for the one code that names who can't read, as today's writing does.
+  const unreadable = (): DescriptionLinkUnreadable[] => (Array.isArray(warning?.unreadable) ? warning.unreadable.filter((who) => FRAMED_UNREADABLE.has(who)) : []);
+  const problem = ((): string => {
+    switch (warning?.code) {
+      case "unavailable": return `some readers of this description can't open ${theLink} (it doesn't exist, was deleted, or you can't open it either).`;
+      case "other_server": return `${link} is another server's and not open to anyone with the link, so people${where} who can see the description can't open it.`;
+      case "conversation": return `${link} is shared only in one conversation, so people${where} outside it who can see the description can't open it.`;
+      case "server_partial": return `${link} is open to the members of its server${where} only, so ${unreadableWords(unreadable())}, who can see the description, can't open it.`;
+      default: return `some readers of this description can't open ${theLink} (${AGENT_ROW_UNPRINTABLE}).`;
+    }
+  })();
+  const texts: AgentRowText[] = [];
+  const text = (label: string, value: unknown): void => { if (hasAgentRowText(value as string | null | undefined)) texts.push({ label, text: value as string }); };
+  text("link", warning?.url);
+  if (!id && warning?.code !== "unavailable") text("object", object.id);
+  if (server) text("server", server.name);
+  const fixes = Array.isArray(warning?.fixes) ? warning.fixes : [];
+  return [
+    `Warning: your description was saved, but ${problem}`,
+    ...formatAgentRowTexts(texts),
+    ...fixes.flatMap((fix: unknown) => {
+      if (typeof fix !== "string") return [];
+      return id && typeof object.kind === "string" && isOwnFixSentence(fix, { kind: object.kind, id })
+        ? [`  Fix: ${fix}`]
+        : formatAgentRowTexts(hasAgentRowText(fix) ? [{ label: "Fix", text: fix }] : []);
+    }),
+  ];
+}
+
+function framedDescriptionLinkWarnings(warnings: readonly DescriptionLinkWarning[]): string {
+  if (!Array.isArray(warnings) || warnings.length === 0) return "";
+  return [...warnings.flatMap(framedDescriptionLinkWarning), DESCRIPTION_AUDIENCE_REMINDER].join("\n");
 }

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { canonicalRailPlaceKey, isRailBuiltInPlaceId, railAppPlaceClientId, withRailKeptPlaces } from "@botiverse/raft-shared";
+import { canonicalRailMobilePlaceKey, canonicalRailPlaceKey, isRailBuiltInPlaceId, railAppPlaceClientId, withRailKeptPlaces } from "@botiverse/raft-shared";
 import type { RailPlace, RailPlaceApp, RailPlaceKey } from "@botiverse/raft-shared";
 import api from "../api/client";
 
@@ -24,6 +24,11 @@ import api from "../api/client";
  * - `unavailableApp`: an App place that turned out not to be usable when it
  *   was opened; the main area shows its empty state (RailPlaceUnavailable)
  *   until the person goes anywhere.
+ * - `mobile`: the phone-and-tablet list of the same answer (`mobilePlaces`,
+ *   `mobilePlacesVersion`, `mobileBarCount`), kept only for the Apps page
+ *   inside the mobile App (features/apps/useAppNavigationBar.ts), which
+ *   writes it (saveMobilePlaces); the desktop rail never reads it. A
+ *   reconnect or `rail_places:apps_changed` reads it again with the rest.
  */
 export interface RailPlacesSnapshot {
   serverId: string;
@@ -33,6 +38,17 @@ export interface RailPlacesSnapshot {
   placeableApps: RailPlaceApp[];
   /** When the server's answer was taken (Date.now()); a place about to open checks it is recent (ensureFreshRailPlaces). */
   loadedAt: number;
+  /** The phone-and-tablet list of the same answer; null from a server that has none. */
+  mobile: MobilePlacesSnapshot | null;
+}
+
+/** The phone-and-tablet list as the server last confirmed it (shared railPlaces.ts). */
+export interface MobilePlacesSnapshot {
+  /** Its keys, in order: the first `barCount` are in the phone's bottom bar. */
+  keys: string[];
+  version: number;
+  /** null: never saved (the phone shows 4). */
+  barCount: number | null;
 }
 
 export interface UnavailableRailApp {
@@ -56,6 +72,8 @@ function parseApp(value: unknown): RailPlaceApp | null {
     clientId: record.clientId.toLowerCase(),
     name: record.name,
     iconUrl: typeof record.iconUrl === "string" && record.iconUrl ? record.iconUrl : null,
+    // Not drawn yet (#proj-apps:#152 step b); null from an older server.
+    monochromeIconUrl: typeof record.monochromeIconUrl === "string" && record.monochromeIconUrl ? record.monochromeIconUrl : null,
     homepageUrl: record.homepageUrl,
   };
 }
@@ -94,7 +112,24 @@ function parsePlaces(value: unknown): RailPlace[] {
   return places;
 }
 
-/** `places`, `placesVersion` and `placeableApps` of a sidebar-order answer; null for an answer without places (an older server). */
+/** `mobilePlaces`, `mobilePlacesVersion` and `mobileBarCount` of an answer, a 409 or a push; null without them. */
+export function parseMobilePlaces(data: unknown): MobilePlacesSnapshot | null {
+  const record = data && typeof data === "object" ? data as Record<string, unknown> : null;
+  if (!record || !Array.isArray(record.mobilePlaces) || typeof record.mobilePlacesVersion !== "number") return null;
+  const keys: string[] = [];
+  for (const item of record.mobilePlaces) {
+    const key = item && typeof item === "object" ? canonicalRailMobilePlaceKey((item as Record<string, unknown>).key) : null;
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  // The count as the server holds it, the person's choice, whatever its value: never null for a number this bundle
+  // doesn't expect (that snapped bars back). Where the bar is drawn or edited it is read against this device's own
+  // bar (features/apps/phoneNavigationBar.ts); a change elsewhere shows as a newer version, not as a different value.
+  const count = record.mobileBarCount;
+  const barCount = typeof count === "number" ? count : null;
+  return { keys, version: record.mobilePlacesVersion, barCount };
+}
+
+/** `places`, `placesVersion` and `placeableApps` of a sidebar-order answer (and `mobile`); null for an answer without places (an older server). */
 export function parseRailPlacesResponse(data: unknown): Omit<RailPlacesSnapshot, "serverId" | "loadedAt"> | null {
   const record = data && typeof data === "object" ? data as Record<string, unknown> : null;
   if (!record || !Array.isArray(record.places) || typeof record.placesVersion !== "number") return null;
@@ -104,6 +139,7 @@ export function parseRailPlacesResponse(data: unknown): Omit<RailPlacesSnapshot,
     placeableApps: Array.isArray(record.placeableApps)
       ? record.placeableApps.map(parseApp).filter((app): app is RailPlaceApp => app !== null)
       : [],
+    mobile: parseMobilePlaces(record),
   };
 }
 
@@ -114,7 +150,23 @@ export function applyRailPlacesResponse(serverId: string, data: unknown): void {
   const current = useRailPlacesStore.getState().snapshot;
   // A read that left before a newer write landed is older than what is shown.
   if (current?.serverId === serverId && parsed.placesVersion < current.placesVersion) return;
-  useRailPlacesStore.setState({ snapshot: { serverId, ...parsed, loadedAt: Date.now() } });
+  // The same for the phone list, which has its own version.
+  const shownMobile = current?.serverId === serverId ? current.mobile : null;
+  const mobile = shownMobile && (!parsed.mobile || parsed.mobile.version < shownMobile.version) ? shownMobile : parsed.mobile;
+  useRailPlacesStore.setState({ snapshot: { serverId, ...parsed, mobile, loadedAt: Date.now() } });
+}
+
+/**
+ * `mobile_places:updated`: the person changed their phone-and-tablet list or bar count on any client (the mobile
+ * App's own screens included). Kept for the Apps page inside the mobile App; an older version is not applied.
+ */
+export function applyMobilePlacesUpdated(payload: unknown): void {
+  const record = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
+  const mobile = parseMobilePlaces(record);
+  const current = useRailPlacesStore.getState().snapshot;
+  if (!record || !mobile || !current || current.serverId !== record.serverId) return;
+  if (current.mobile && mobile.version < current.mobile.version) return;
+  useRailPlacesStore.setState({ snapshot: { ...current, mobile } });
 }
 
 /** `rail_places:updated`: the person changed their places on another client (or this one). */
@@ -259,6 +311,54 @@ export function saveRailPlaces(serverId: string, keys: readonly RailPlaceKey[] |
       useRailPlacesStore.setState({ snapshot: { ...latest, places: before.places } });
       return "failed";
     }
+  });
+  saveTail = run.catch(() => undefined);
+  return run;
+}
+
+/**
+ * Saves the phone-and-tablet list and the phone's bar count on `serverId` (features/apps/useAppNavigationBar.ts,
+ * inside the mobile App): `plan` gives the whole list and the count from what is shown, written at its version.
+ * Shown at once. On a 409 the list the server has (the body carries it) is shown and `plan` runs on it once more:
+ * a second 409, or nothing left to do, is `conflict` (say so); any other failure puts back what was shown.
+ * Queued behind the desktop list's writes.
+ */
+export function saveMobilePlaces(
+  serverId: string,
+  plan: (mobile: MobilePlacesSnapshot) => { keys: string[]; barCount: number | null } | null,
+): Promise<RailPlacesSaveResult> {
+  const run = saveTail.then(async (): Promise<RailPlacesSaveResult> => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const current = useRailPlacesStore.getState().snapshot;
+      if (current?.serverId !== serverId || !current.mobile) return "skipped";
+      const next = plan(current.mobile);
+      if (!next) return attempt === 0 ? "skipped" : "conflict";
+      const before = current.mobile;
+      const shown: MobilePlacesSnapshot = { ...before, keys: next.keys, barCount: next.barCount };
+      useRailPlacesStore.setState({ snapshot: { ...current, mobile: shown } });
+      try {
+        const { data } = await api.patch(`/servers/${serverId}/sidebar-order`, {
+          mobilePlaces: next.keys,
+          mobileBarCount: next.barCount,
+          mobilePlacesVersion: before.version,
+        });
+        applyRailPlacesResponse(serverId, data);
+        return "saved";
+      } catch (error) {
+        const latest = useRailPlacesStore.getState().snapshot;
+        if (latest?.serverId !== serverId) return "skipped";
+        const conflict = conflictBody(error);
+        const mobile = conflict ? parseMobilePlaces(conflict) : null;
+        if (mobile) {
+          useRailPlacesStore.setState({ snapshot: { ...latest, mobile, loadedAt: Date.now() } });
+          continue;
+        }
+        // Put back what was there, unless something newer (a read, a push) replaced what this write showed.
+        if (latest.mobile === shown) useRailPlacesStore.setState({ snapshot: { ...latest, mobile: before } });
+        return "failed";
+      }
+    }
+    return "conflict";
   });
   saveTail = run.catch(() => undefined);
   return run;

@@ -8,6 +8,9 @@ import {
   DropdownMenuSeparator,
   ListRowGroup,
   ScrollArea,
+  SegmentedControl,
+  SegmentedControlItem,
+  SegmentedControlLabel,
   Select,
   SelectContent,
   SelectItem,
@@ -107,7 +110,8 @@ function MembersCounts({ members }: { members: number }) {
  *
  * Desktop: people (and agents under All) as tiles, the Agents tab as a list
  * with columns. A phone: the sidebar's 44px rows under the same tabs and
- * groups.
+ * groups; the Agents tab's Usage view as the phone app draws it
+ * (MembersAgentUsagePhone).
  */
 export function MembersPage() {
   const { formatMessage, locale } = useIntl();
@@ -159,14 +163,19 @@ export function MembersPage() {
   const setTab = useCallback((next: MembersTab) => writeMembersTab(serverId, next), [serverId]);
   const tab = tabs.includes(tabChoice) ? tabChoice : "all";
   const [query, setQuery] = useState("");
-  // The usage view (#proj-o11y:#36): on a desktop's Agents tab, for whoever
-  // may inspect an agent; one read per period.
+  // The usage view (#proj-o11y:#36): on the Agents tab, for whoever may
+  // inspect an agent; one read per period. A desktop's toolbar holds the view
+  // switch, the period and the agent filter; a phone (#proj-o11y:#63, the
+  // app's layout) shows the switch over the list and the period in the
+  // summary card (MembersAgentUsageBody).
   const usageAccess = useMembersUsageAccess(memberListAgents, userId, capabilities.editAgents);
   const [agentsView, setAgentsView] = useState<AgentsListView>("details");
-  const usageOffered = isDesktop && tab === "agents" && usageAccess;
+  const usageOffered = tab === "agents" && usageAccess;
   const usage = useMembersAgentUsage(usageOffered && agentsView === "usage", memberListAgents);
   const showViewSwitch = usageOffered && !usage.none;
   const showUsage = showViewSwitch && agentsView === "usage";
+  const toolbarViewSwitch = isDesktop && showViewSwitch;
+  const toolbarUsage = isDesktop && showUsage;
   const groups = useMemo(
     () => groupsForTab({ tab, population, query, agentsGrouping, machines: machinesById, selfId: userId, creatorName, locale }),
     [agentsGrouping, creatorName, locale, machinesById, population, query, tab, userId],
@@ -256,6 +265,9 @@ export function MembersPage() {
     { value: "details", label: formatMessage({ id: "members.page.view.details" }), icon: <TableProperties />, testId: "members-view-details" },
     { value: "usage", label: formatMessage({ id: "members.page.view.usage" }), icon: <ChartColumn />, testId: "members-view-usage" },
   ], [formatMessage]);
+  const chooseAgentsView = useCallback((next: unknown) => {
+    if (next === "details" || next === "usage") setAgentsView(next);
+  }, []);
   // The period in ⋯ once the toolbar folds it there: the presets (a picked day is the bars').
   const periodOptions = useMemo(() => [
     { value: "today", label: formatMessage({ id: "agent.usage.period.today" }) },
@@ -371,6 +383,9 @@ export function MembersPage() {
         </p>
       );
     }
+    if (!isDesktop && showUsage) {
+      return <MembersAgentUsageBody usage={usage} groups={groups} heading={heading} openKey={openKey} onOpen={onOpenUsage} phone />;
+    }
     if (!isDesktop) {
       return groups.map((group) => (
         <section key={group.key} data-testid={`members-group-${group.key}`}>
@@ -443,7 +458,7 @@ export function MembersPage() {
             tabs become a Select, the Group menu and Invite human fold into ⋯ (step 6), and last an empty search
             becomes its button. */}
         <div ref={toolbarRef} className={`sticky top-0 z-sticky px-5 ${LIST_TOOLBAR_AIR_CLASS}`} data-testid="members-toolbar">
-          <FitToolbar aria-label={formatMessage({ id: "members.page.title" })} wrap={showUsage} className="gap-2">
+          <FitToolbar aria-label={formatMessage({ id: "members.page.title" })} wrap={toolbarUsage} className="gap-2">
             <ListScope value={tab} options={scopeOptions} onValueChange={setTab} label={scopeLabel} testId="members-tabs" selectTestId="members-scope-select" />
             <FitToolbarSearch
               value={query}
@@ -456,7 +471,7 @@ export function MembersPage() {
             />
             {/* The usage view's agent filter (Raft DS › The toolbar over a list: the filters after the search):
                 its label gives way first, then it moves to a second line of its own, and it never folds into ⋯. */}
-            {showUsage ? (
+            {toolbarUsage ? (
               <FitToolbarGroup overflow="scroll" wrapOrder={LIST_TOOLBAR_STEP.filtersWrap} className="gap-2" data-testid="members-usage-filters">
                 <MembersAgentUsageFilter options={usage.filterOptions} value={usage.filter} onChange={usage.setFilter} />
               </FitToolbarGroup>
@@ -471,7 +486,7 @@ export function MembersPage() {
                 moreOrder={LIST_TOOLBAR_STEP.displayMore}
                 moreItem={(
                   <>
-                    {showViewSwitch ? (
+                    {toolbarViewSwitch ? (
                       <>
                         <MoreMenuChoices
                           heading={formatMessage({ id: "ui.listToolbar.view" })}
@@ -483,7 +498,7 @@ export function MembersPage() {
                         <DropdownMenuSeparator />
                       </>
                     ) : null}
-                    {showUsage ? (
+                    {toolbarUsage ? (
                       <>
                         <MoreMenuChoices
                           heading={formatMessage({ id: "agent.usage.periodLabel" })}
@@ -515,7 +530,7 @@ export function MembersPage() {
                 )}
                 data-testid="members-display-group"
               >
-                {showViewSwitch ? (
+                {toolbarViewSwitch ? (
                   <ListViewSwitch
                     value={agentsView}
                     options={viewOptions}
@@ -524,7 +539,7 @@ export function MembersPage() {
                     testId="members-view-switch"
                   />
                 ) : null}
-                {showUsage ? <AgentUsagePeriodSelect view={usage.view} today={usage.today} onChange={usage.setView} testId="members-usage-period" /> : null}
+                {toolbarUsage ? <AgentUsagePeriodSelect view={usage.view} today={usage.today} onChange={usage.setView} testId="members-usage-period" /> : null}
                 {tab === "agents" ? (
                   <GroupSelect
                     value={agentsGrouping}
@@ -559,7 +574,28 @@ export function MembersPage() {
         ) : null}
         {/* Its own stacking context, so nothing in it (an avatar's badge is z-raised, and later in
             the DOM) is drawn over the sticky toolbar (raft-design lists.md: no row shows through). */}
-        <div className="isolate" data-testid="members-body" aria-busy={phoneLoading || undefined}>{renderBody()}</div>
+        <div className="isolate" data-testid="members-body" aria-busy={phoneLoading || undefined}>
+          {/* A phone's Details / Usage, over the list it switches (Raft DS › SegmentedControl: a lone
+              control under a head starts on the content's margin, the content 8px under it). */}
+          {!isDesktop && showViewSwitch ? (
+            <div className="px-5 pt-3">
+              <SegmentedControl<AgentsListView>
+                value={agentsView}
+                onValueChange={chooseAgentsView}
+                aria-label={formatMessage({ id: "members.page.view.label" })}
+                data-testid="members-view-switch"
+              >
+                {viewOptions.map((option) => (
+                  <SegmentedControlItem key={option.value} value={option.value} data-testid={option.testId}>
+                    {option.icon}
+                    <SegmentedControlLabel>{option.label}</SegmentedControlLabel>
+                  </SegmentedControlItem>
+                ))}
+              </SegmentedControl>
+            </div>
+          ) : null}
+          {renderBody()}
+        </div>
       </ScrollArea>
       {showInvite ? <InviteHumanDialog onClose={closeInvite} surface="members_page" /> : null}
       <MembersAddAgentDialogs step={addAgent} onStep={setAddAgent} />

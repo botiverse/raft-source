@@ -24,6 +24,7 @@ import { insertCanonicalExternalMessage } from "./externalProjectionService";
 import { withTraceRoot } from "../tracing/semanticTrace";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { withChannelDelivery } from "../test/orchestratorStub";
+import { insertAttachmentsWithObjects } from "../test/attachmentObjectFixture";
 
 
 afterEach(() => {
@@ -377,6 +378,7 @@ test("closeDatabase waits for broadcastAndDeliver sender read receipt before pgl
       renderAgentReadablePermalinks: async (content: string) => content,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
+        noCurrentHandle: false,
         description: null,
       }),
     });
@@ -466,6 +468,7 @@ test("broadcastAndDeliver sender read receipt failures do not retain production 
       renderAgentReadablePermalinks: async (content: string) => content,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
+        noCurrentHandle: false,
         description: null,
       }),
     });
@@ -530,6 +533,7 @@ test("broadcastAndDeliver swallows typed pending sender read receipts on the pro
       renderAgentReadablePermalinks: async (content: string) => content,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
+        noCurrentHandle: false,
         description: null,
       }),
     });
@@ -593,6 +597,7 @@ test("broadcastAndDeliver continues after post-persist thread follower read fail
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getMentionFactsForMessages: async () => new Map(),
@@ -741,6 +746,7 @@ test("broadcastAndDeliver reuses inbox-selected thread agents for wake delivery"
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -865,6 +871,7 @@ test("broadcastAndDeliver repairs same-send mentioned agent follow when inbox fa
     getJointThreadProjectionForMember,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -942,6 +949,7 @@ test("broadcastAndDeliver message:new does not emit storage-only message columns
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getMentionFactsForMessages: async () => new Map(),
@@ -1013,7 +1021,7 @@ test("broadcastAndDeliver message:new and send response carry every manifest mes
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, senderId, fallbackName) => {
       senderIdentityCalls.push(senderId);
-      return { uniqueName: fallbackName, description: { text: "Reviews pull requests", subject: { kind: "agent", serverId: "server-1" } } };
+      return { uniqueName: fallbackName, noCurrentHandle: false, description: { text: "Reviews pull requests", subject: { kind: "agent", serverId: "server-1" } } };
     },
     getMentionFactsForMessages: async () => new Map(),
     insertMentionRows: async () => [],
@@ -3193,6 +3201,7 @@ test("broadcastAndDeliver replays the original persisted agent send and re-broad
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3273,6 +3282,7 @@ test("broadcastAndDeliver emits dm:new to human user room for first-touch DM sid
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getMentionFactsForMessages: async () => new Map(),
@@ -3386,6 +3396,7 @@ test("broadcastAndDeliver keeps keyless agent sends on the legacy non-idempotent
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3453,6 +3464,7 @@ test("broadcastAndDeliver emits dm conversationContext without changing the top-
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3516,6 +3528,7 @@ test("broadcastAndDeliver only emits private-thread parent context to parent-vis
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3569,6 +3582,7 @@ test("broadcastAndDeliver emits replies sync window producer envelope for normal
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3612,6 +3626,47 @@ test("broadcastAndDeliver emits replies sync window producer envelope for normal
       parentScopeId: parentChannel.id,
     });
   }
+});
+
+test("thread:updated carries the reply's attachment count for the inline preview", async ({ db }) => {
+  const [owner] = await db.insert(users).values({
+    email: "thread-attach-owner@test.com", name: "ThreadAttachOwner", displayName: "Thread Attach Owner", passwordHash: "x", emailVerified: true,
+  }).returning();
+  const [server] = await db.insert(servers).values({ name: "Thread Attach", slug: "thread-attach", ownerId: owner.id }).returning();
+  await db.insert(serverMembers).values({ serverId: server.id, userId: owner.id, role: "owner" });
+  __setMessageServiceDepsForTests({
+    renderAgentReadablePermalinks: async (content: string) => content,
+    getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({ uniqueName: fallbackName, noCurrentHandle: false, description: null }),
+  });
+  const [parentChannel] = await db.insert(channels).values({ serverId: server.id, name: "thread-attach", type: "channel" }).returning();
+  await db.insert(channelHumans).values({ channelId: parentChannel.id, userId: owner.id });
+  const parent = await createMessage(parentChannel.id, "user", owner.id, "parent");
+  const thread = await getOrCreateThread(parent.id, owner.id, "user");
+  const pending = await insertAttachmentsWithObjects(db, [0, 1].map((n) => ({
+    pendingChannelId: thread.id,
+    channelId: thread.id,
+    uploaderId: owner.id,
+    uploaderType: "user" as const,
+    filename: `shot-${n}.png`,
+    mimeType: "image/png",
+    sizeBytes: 64,
+    storageKey: `attachments/thread-attach-${n}.png`,
+  })));
+
+  const { io, events } = createIoRecorder();
+  const deliver = withChannelDelivery({ deliverMessage: async () => undefined }) as any;
+  await broadcastAndDeliver(io, deliver, {
+    channelId: thread.id, senderType: "user", senderId: owner.id, senderName: owner.displayName!,
+    content: "[2 attachments]", attachmentIds: pending.map((row) => row.id),
+  });
+  await broadcastAndDeliver(io, deliver, {
+    channelId: thread.id, senderType: "user", senderId: owner.id, senderName: owner.displayName!, content: "words only",
+  });
+
+  const updates = events.filter((entry) => entry.event === "thread:updated" && entry.room === `channel:${parentChannel.id}`);
+  assert.equal(updates.length, 2);
+  assert.equal(updates[0].payload.latestReply.attachmentCount, 2);
+  assert.equal("attachmentCount" in updates[1].payload.latestReply, false, "no attachments: the field is left out");
 });
 
 test("a reply in a thread nested in another thread routes thread:updated by the root, not the middle thread's room", async ({ db }) => {
@@ -3859,6 +3914,7 @@ test("broadcastAndDeliver lets tests stub the archive gate without initializing 
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -3952,6 +4008,7 @@ __setMessageServiceDepsForTests({
   },
   getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
     uniqueName: fallbackName,
+    noCurrentHandle: false,
     description: null,
   }),
   getActorServerRoleInServer: async () => "member",
@@ -4079,6 +4136,7 @@ __setMessageServiceDepsForTests({
   },
   getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
     uniqueName: fallbackName,
+    noCurrentHandle: false,
     description: null,
   }),
   getActorServerRoleInServer: async () => "member",
@@ -4183,6 +4241,7 @@ test("④ durability precedes delivery: a mention is recoverable at the instant 
     recordInboxNotificationFacts,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -4296,6 +4355,7 @@ test("⑤ declared degradation: a failed occurrence payload write is traced, sti
     recordInboxNotificationFacts,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -4425,6 +4485,7 @@ test("broadcastAndDeliver delivers a public-channel mention to a non-joined agen
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getServerMembers: async () => [],
@@ -4509,6 +4570,7 @@ test("broadcastAndDeliver does not deliver an outsider mention at send time and 
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getServerMembers: async () => [],
@@ -4606,6 +4668,7 @@ test("broadcastAndDeliver does not deliver ordinary public-channel traffic to no
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -4721,6 +4784,7 @@ test("broadcastAndDeliver records same-send thread facts and reactivates a direc
     getJointThreadProjectionForMember,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -4840,6 +4904,7 @@ test("broadcastAndDeliver suppresses ordinary facts until a direct mention react
     getJointThreadProjectionForMember,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
   });
@@ -5128,6 +5193,7 @@ test("broadcastAndDeliver keeps followed joint-thread agent delivery independent
       getJointThreadProjectionForMember,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
+        noCurrentHandle: false,
         description: null,
       }),
     });
@@ -5283,6 +5349,7 @@ test("broadcastAndDeliver keeps followed joint-thread agent delivery independent
       getJointThreadProjectionForMember,
       getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
         uniqueName: fallbackName,
+        noCurrentHandle: false,
         description: null,
       }),
       getThreadInfo: async () => {
@@ -5361,6 +5428,7 @@ test("broadcastAndDeliver marks owner/admin sender delivery as admin authority",
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getActorServerRoleInServer: async () => "owner",
@@ -5424,6 +5492,7 @@ test("broadcastAndDeliver leaves member sender delivery subject to inbox receive
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     getActorServerRoleInServer: async () => "member",
@@ -5494,6 +5563,7 @@ test("broadcastAndDeliver does not deliver private-channel mentions to non-membe
     renderAgentReadablePermalinks: async (content: string) => content,
     getSenderIdentity: async (_senderType, _senderId, fallbackName) => ({
       uniqueName: fallbackName,
+      noCurrentHandle: false,
       description: null,
     }),
     insertMentionRows: async () => [],

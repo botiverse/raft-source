@@ -1,5 +1,5 @@
 import { Spinner, Button } from "@botiverse/raft-ui";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { ChevronLeft, ChevronRight, ImageOff } from "lucide-react";
@@ -12,8 +12,16 @@ import Tooltip from "./ui/Tooltip";
 import { AttachmentCommentsPanel } from "./message/AttachmentCommentsPanel";
 import { PROGRAMMATIC_ZOOM_ANIMATION_MS, useImageZoom } from "./ImageZoom";
 import { useShortcutLayer } from "../features/shortcuts/useShortcutLayer";
-import { saveUrl, useDownloadInFlight } from "../utils/desktopDownloads";
+import { isTextEditableElement } from "../utils/keyboardShortcuts";
+import { isElementNode } from "../utils/ownerDocument";
+import { cancelDownload, saveUrl, useDownloadInFlight, useDownloadProgress } from "../utils/desktopDownloads";
 import { attachmentDownloadKey, downloadAttachmentById } from "./message/downloadAttachment";
+import {
+  fetchInlineAttachmentEntries,
+  isRasterOnlyImageMimeType,
+  pickAttachmentPreviewUrl,
+  refreshInlineAttachmentEntry,
+} from "./message/inlineAttachmentUrlCache";
 
 const URL_CACHE_SAFETY_WINDOW_MS = 60_000;
 const EMPTY_FAILED_SRCS: ReadonlySet<string> = new Set();
@@ -39,6 +47,9 @@ export default function ImageLightbox() {
   // are skipped for the next candidate, and finally the error tile, instead of
   // leaving a broken-image glyph on the stage or in the thumbnail strip.
   const [failedSrcs, setFailedSrcs] = useState<ReadonlySet<string>>(EMPTY_FAILED_SRCS);
+  const [refreshedStripThumbs, setRefreshedStripThumbs] = useState<Record<string, string>>({});
+  const refetchedMainIdsRef = useRef<Set<string>>(new Set());
+  const refetchedStripIdsRef = useRef<Set<string>>(new Set());
   const markSrcFailed = useCallback((src: string) => {
     setFailedSrcs((current) => (current.has(src) ? current : new Set([...current, src])));
   }, []);
@@ -87,10 +98,31 @@ export default function ImageLightbox() {
 
     if (isRasterOnlyPreview) {
       const safeRasterUrl = current.rasterPreviewUrl || current.thumbnailUrl || current.localPreviewUrl;
-      setLoading(false);
-      setError(!safeRasterUrl);
-      setFullUrl(safeRasterUrl ?? null);
-      return;
+      if (safeRasterUrl) {
+        setLoading(false);
+        setError(false);
+        setFullUrl(safeRasterUrl);
+        return;
+      }
+      setLoading(true);
+      setFullUrl(null);
+      setError(false);
+      void fetchInlineAttachmentEntries([current.id])
+        .then((entries) => {
+          if (cancelled) return;
+          const next = pickAttachmentPreviewUrl(entries.get(current.id), { rasterOnly: true, preferRasterPreview: true });
+          setFullUrl(next);
+          setError(!next);
+        })
+        .catch(() => {
+          if (!cancelled) setError(true);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
     }
 
     const cached = imageUrlCache[current.id];
@@ -128,19 +160,30 @@ export default function ImageLightbox() {
   }, [cacheImageUrl, current, imageUrlCache, isRasterOnlyPreview]);
 
   // Keyboard navigation (the raft-ui Lightbox handles Esc; we add ArrowLeft/Right
-  // + zoom shortcuts). When the user is zoomed, ArrowLeft/Right pan instead of
-  // navigating — otherwise prev/next would feel like "image jumped" mid-pan.
+  // + zoom shortcuts). When the user is zoomed, ArrowLeft/Right don't page, so a
+  // pan in progress isn't interrupted by the image jumping.
+  // A key typed in a field (the comments panel's composer) or a menu/listbox
+  // opened over the image is theirs, not the viewer's.
   const handleKeyDown = useCallback(
-    (e: KeyboardEvent) => {
-      if (e.key === "ArrowLeft") {
-        if (zoom.isZoomed) return;
-        if (!isFirst) prev();
-      } else if (e.key === "ArrowRight") {
-        if (zoom.isZoomed) return;
-        if (!isLast) next();
-      } else if (e.key === "0") {
-        zoom.reset();
+    (e: KeyboardEvent): boolean => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return false;
+      const target = isElementNode(e.target) ? e.target : null;
+      if (target && (isTextEditableElement(target) || target.closest('[role="menu"],[role="listbox"]'))) return false;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        if (zoom.isZoomed) return false;
+        const forward = e.key === "ArrowRight";
+        if (forward ? isLast : isFirst) return false;
+        e.preventDefault();
+        if (forward) next();
+        else prev();
+        return true;
       }
+      if (e.key === "0") {
+        e.preventDefault();
+        zoom.reset();
+        return true;
+      }
+      return false;
     },
     [prev, next, isFirst, isLast, zoom],
   );
@@ -161,7 +204,12 @@ export default function ImageLightbox() {
     [isLast, next],
   );
 
-  const downloading = useDownloadInFlight(current && !current.directUrl ? attachmentDownloadKey(current.id) : null);
+  const downloadKey = current && !current.directUrl ? attachmentDownloadKey(current.id) : null;
+  const downloadProgress = useDownloadProgress(downloadKey);
+  const downloading = useDownloadInFlight(downloadKey) || downloadProgress !== null;
+  const handleCancelDownload = useCallback(() => {
+    if (downloadKey) cancelDownload(downloadKey);
+  }, [downloadKey]);
   const handleDownload = useCallback(() => {
     if (!current) return;
     // directUrl images (e.g. avatars) have no attachment record — download the
@@ -174,8 +222,9 @@ export default function ImageLightbox() {
   }, [current]);
 
   // Arrows and 0 while open: a layer over FileViewerShell's (a raft-ui Lightbox, which moves focus into the overlay on
-  // open and closes on Esc), so a menu opened over the image takes its own keys first.
-  useShortcutLayer("lightbox", isOpen, { onKey: handleKeyDown });
+  // open and closes on Esc). Capture phase: the Lightbox popup (Base UI's Dialog) stops arrow keys from propagating,
+  // so the bubble pass on document never hears them (#triage:#721); handleKeyDown leaves fields and menus their keys.
+  useShortcutLayer("lightbox", isOpen, { onKey: handleKeyDown, phase: "capture" });
 
   // Lightbox close is a store-level unmount of the content (images reset),
   // so panel visibility resets with it — adjust during render, not effect.
@@ -186,18 +235,46 @@ export default function ImageLightbox() {
       setCommentsOpen(false);
       setPanelMounted(false);
       setFailedSrcs(EMPTY_FAILED_SRCS);
+      setRefreshedStripThumbs({});
     }
   }
 
+  useEffect(() => {
+    if (!isOpen) {
+      refetchedMainIdsRef.current.clear();
+      refetchedStripIdsRef.current.clear();
+    }
+  }, [isOpen]);
+
   if (!isOpen || !current) return null;
 
-  const fallbackSrc = current.thumbnailUrl || current.localPreviewUrl;
+  const fallbackSrc = refreshedStripThumbs[current.id] || current.thumbnailUrl || current.localPreviewUrl;
   const displaySrc = [fullUrl, fallbackSrc].find((src): src is string => !!src && !failedSrcs.has(src)) ?? null;
 
   const allSourcesFailed = !displaySrc && [fullUrl, fallbackSrc].some((src) => !!src && failedSrcs.has(src));
 
   const handleImageError = () => {
     if (!displaySrc) return;
+    if (!current.directUrl && !refetchedMainIdsRef.current.has(current.id)) {
+      refetchedMainIdsRef.current.add(current.id);
+      const targetId = current.id;
+      const rasterOnly = isRasterOnlyPreview;
+      void refreshInlineAttachmentEntry(targetId).then((entry) => {
+        const nextUrl = rasterOnly
+          ? pickAttachmentPreviewUrl(entry, { rasterOnly: true, preferRasterPreview: true })
+          : (entry?.url ?? null);
+        if (nextUrl && nextUrl !== displaySrc) {
+          if (!rasterOnly) cacheImageUrl(targetId, { url: nextUrl, expiresAt: entry?.expiresAt ?? null });
+          setFullUrl(nextUrl);
+          setError(false);
+          return;
+        }
+        markSrcFailed(displaySrc);
+        const nextFallback = [fullUrl, fallbackSrc].find((src) => !!src && src !== displaySrc && !failedSrcs.has(src));
+        setError(!nextFallback);
+      });
+      return;
+    }
     markSrcFailed(displaySrc);
     const nextSrc = [fullUrl, fallbackSrc].find((src) => !!src && src !== displaySrc && !failedSrcs.has(src));
     setError(!nextSrc);
@@ -219,6 +296,8 @@ export default function ImageLightbox() {
           onToggleComments={currentCommentContext ? toggleComments : undefined}
           onDownload={current.noDownload ? undefined : handleDownload}
           downloading={downloading}
+          downloadProgress={downloadProgress}
+          onCancelDownload={downloadProgress?.cancellable ? handleCancelDownload : undefined}
           onClose={close}
         />
       )}
@@ -295,7 +374,7 @@ export default function ImageLightbox() {
             <Spinner size="lg" variant="inverse"  aria-label={formatMessage({ id: "common.loadingLabel" })} />
           </div>
         ) : (error || allSourcesFailed) && !displaySrc ? (
-          <div className="flex size-64 flex-col items-center justify-center gap-3 text-foreground-on-hud/70">
+          <div className="flex size-64 flex-col items-center justify-center gap-3 text-foreground-on-hud/70 selection-on-dark">
             <ImageOff size={36} />
             {/* break-all so unbreakable long filenames wrap inside the 256px
                 error stage instead of overflowing into the modal body.
@@ -378,9 +457,26 @@ export default function ImageLightbox() {
           onClick={(e) => e.stopPropagation()}
         >
           {images.map((img, idx) => {
-            const candidateThumbSrc = img.thumbnailUrl || img.localPreviewUrl;
+            const candidateThumbSrc = refreshedStripThumbs[img.id] || img.thumbnailUrl || img.localPreviewUrl;
             const thumbSrc = candidateThumbSrc && !failedSrcs.has(candidateThumbSrc) ? candidateThumbSrc : null;
             const isActive = idx === currentIndex;
+            const handleStripError = () => {
+              if (!thumbSrc) return;
+              if (!img.directUrl && !refetchedStripIdsRef.current.has(img.id)) {
+                refetchedStripIdsRef.current.add(img.id);
+                const rasterOnly = isRasterOnlyImageMimeType(img.mimeType);
+                void refreshInlineAttachmentEntry(img.id).then((entry) => {
+                  const nextUrl = pickAttachmentPreviewUrl(entry, { rasterOnly });
+                  if (nextUrl && nextUrl !== thumbSrc) {
+                    setRefreshedStripThumbs((prevThumbs) => ({ ...prevThumbs, [img.id]: nextUrl }));
+                    return;
+                  }
+                  markSrcFailed(thumbSrc);
+                });
+                return;
+              }
+              markSrcFailed(thumbSrc);
+            };
             return (
               <button
                 key={img.id}
@@ -398,7 +494,7 @@ export default function ImageLightbox() {
                   <img
                     src={thumbSrc}
                     alt={img.filename}
-                    onError={() => markSrcFailed(thumbSrc)}
+                    onError={handleStripError}
                     className={`h-full w-full object-cover ${transparentImageBackgroundClass}`}
                     draggable={false}
                   />

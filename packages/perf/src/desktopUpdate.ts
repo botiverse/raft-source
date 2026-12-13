@@ -46,10 +46,12 @@ import {
   extractChromeTraceEvents,
   looksLikeJsonTrace,
   parseMacOsLaunchLog,
+  parseShipItLog,
   type DesktopStartupTraceAnalysis,
   type DesktopStartupWaterfall,
   type MacOsLaunchLogAnalysis,
   type RawChromeTraceEvent,
+  type ShipItLogAnalysis,
 } from "./desktopStartupTrace";
 import {
   DESKTOP_UPDATE_SCHEMA,
@@ -59,42 +61,48 @@ import {
   readDesktopLog,
   summarize,
   summarizeDesktopLog,
+  summarizeShipItRuns,
+  summarizeWaterfalls,
   type DesktopLogReport,
+  type DesktopWaterfallMultiRunSummary,
   type LoggedLaunchWaterfall,
   type SampleSummary,
   type UpdateHost,
 } from "./desktopUpdateMetrics";
 import { SourceMapRegistry } from "./sourceMap";
 
-const HELP = `raft-perf desktop-update (--app <path.app> | --log <desktop.log> | --trace <file> | --os-log <file> | --cpu-prof <file>) [options]
+const HELP = `raft-perf desktop-update (--app <path.app> | --log <desktop.log> | --trace <file> | --os-log <file> | --shipit-log <file> | --cpu-prof <file>) [options]
 
 Measures Desktop update install & end-to-end launch cost, and attributes multi-process startup profiles:
   - macOS update micro-probes (\`bench\`): clone_ms, verify_cold_ms, read_ms, verify_after_read_ms, swap_ms
   - Live launch (\`--launch\`): launch_process_ms, launch_ready_ms, launch_summary_ms, 6-stage conservative waterfall
     with \`unattributedGapMs\`, optional Electron \`--trace-startup\` capture & macOS \`log show\` daemon timeline
-  - Offline analysis (any OS): \`--log\` (6-stage waterfalls + update history), \`--trace\` (multi-process Chromium
+  - Offline analysis (any OS): \`--log\` (6-stage waterfalls + multi-run stage medians + update history),
+    \`--shipit-log\` (Squirrel.Mac ShipIt_stderr.log swap/relaunch split), \`--trace\` (multi-process Chromium
     startup trace + embedded V8 CPU profile attribution), \`--cpu-prof\` (V8 CPU profile + SourceMap v3 hotspots),
-    and \`--os-log\` (macOS syspolicyd/amfid/XProtect/lsd/launchservicesd/runningboardd/trustd/kernel timeline)
+    and \`--os-log\` (macOS ShipIt/syspolicyd/amfid/XProtect/lsd/launchservicesd/runningboardd/trustd/kernel timeline)
 
 Options:
-  --app <path.app>           Installed app to measure (macOS only). Its log is read too unless --log is given
-  --log <desktop.log>        Desktop shell log to read (default with --app: ~/Library/Logs/<app name>/desktop.log)
-  --since <iso time>         Only log records from this time on
-  --runs <n>                 Runs of each probe (default 5)
-  --launch                   Also open and quit the app once per run; it must not be running
-  --trace-startup            With --launch: pass --trace-startup to Electron and analyze each launch's trace
-  --trace-duration <sec>     With --trace-startup: trace capture duration in seconds (default ${DEFAULT_STARTUP_TRACE_DURATION_SEC})
-  --trace-categories <csv>   With --trace-startup: override Chromium trace categories
-  --capture-os-log           With --launch: run macOS \`log show\` over each launch window (works with SIP ON)
-  --save-artifacts <dir>     With --launch: keep captured startup trace JSON & OS logs under <dir> for Perfetto
-  --trace <file.json[.gz]>   Offline: analyze an existing Electron/Chromium --trace-startup file
-  --cpu-prof <file>          Offline: analyze a V8 .cpuprofile file (Electron main or renderer)
-  --sourcemap-dir <dir>      Optional .map directory to resolve --cpu-prof and embedded --trace V8 samples
-  --os-log <file>            Offline: parse a macOS \`log show --style compact\` or \`ndjson\` file
-  --open-wall-ms <epochMs>   Optional wall-clock epoch ms of \`open\` to anchor --os-log and --log waterfalls
-  --jsonl <file>             Append the report to this file as one line
-  --out <file.json>          Write the JSON there too
-  --help                     Show this help
+  --app <path.app>               Installed app to measure (macOS only). Its log is read too unless --log is given
+  --log <desktop.log>            Desktop shell log to read (default with --app: ~/Library/Logs/<app name>/desktop.log)
+  --since <iso time>             Only log records from this time on
+  --runs <n>                     Runs of each probe (default 5)
+  --launch                       Also open and quit the app once per run; it must not be running
+  --trace-startup                With --launch: pass --trace-startup to Electron and analyze each launch's trace
+  --trace-duration <sec>         With --trace-startup: trace capture duration in seconds (default ${DEFAULT_STARTUP_TRACE_DURATION_SEC})
+  --trace-categories <csv>       With --trace-startup: override Chromium trace categories
+  --capture-os-log               With --launch: run macOS \`log show\` over each launch window (works with SIP ON)
+  --save-artifacts <dir>         With --launch: keep captured startup trace JSON & OS logs under <dir> for Perfetto
+  --trace <file.json[.gz]>       Offline: analyze an existing Electron/Chromium --trace-startup file
+  --cpu-prof <file>              Offline: analyze a V8 .cpuprofile file (Electron main or renderer)
+  --sourcemap-dir <dir>          Optional .map directory to resolve --cpu-prof and embedded --trace V8 samples
+  --os-log <file>                Offline: parse a macOS \`log show --style compact\` or \`ndjson\` file
+  --shipit-log <file>            Offline: parse Squirrel.Mac ShipIt_stderr.log and split swap/relaunch in --log waterfalls
+  --renderer-content-delta <ms>  Optional renderer content_ms delta after did-finish-load (when startup.summary omits content)
+  --open-wall-ms <epochMs>       Optional wall-clock epoch ms of \`open\` to anchor --os-log and --log waterfalls
+  --jsonl <file>                 Append the report to this file as one line
+  --out <file.json>              Write the JSON there too
+  --help                         Show this help
 
 Compare only runs with the same cohort_key and app version. "Not in memory" is a fresh copy-on-write
 copy (cold_method: fresh_copy), not a purged disk cache.
@@ -449,6 +457,8 @@ async function main(): Promise<number> {
       "cpu-prof": { type: "string" },
       "sourcemap-dir": { type: "string" },
       "os-log": { type: "string" },
+      "shipit-log": { type: "string" },
+      "renderer-content-delta": { type: "string" },
       "open-wall-ms": { type: "string" },
       jsonl: { type: "string" },
       out: { type: "string" },
@@ -456,7 +466,7 @@ async function main(): Promise<number> {
     },
   });
 
-  const hasInput = Boolean(values.app || values.log || values.trace || values["os-log"] || values["cpu-prof"]);
+  const hasInput = Boolean(values.app || values.log || values.trace || values["os-log"] || values["shipit-log"] || values["cpu-prof"]);
   if (values.help || !hasInput) {
     process.stdout.write(HELP);
     return values.help ? 0 : 2;
@@ -472,6 +482,10 @@ async function main(): Promise<number> {
   }
   const openWallMs = values["open-wall-ms"] !== undefined ? Number(values["open-wall-ms"]) : null;
   if (openWallMs !== null && !Number.isFinite(openWallMs)) throw new Error("--open-wall-ms must be a finite epoch millisecond number");
+  const rendererContentDeltaMs = values["renderer-content-delta"] !== undefined ? Number(values["renderer-content-delta"]) : null;
+  if (rendererContentDeltaMs !== null && (!Number.isFinite(rendererContentDeltaMs) || rendererContentDeltaMs < 0)) {
+    throw new Error("--renderer-content-delta must be a non-negative number of milliseconds");
+  }
 
   const registry = values["sourcemap-dir"] ? SourceMapRegistry.fromDirectory(values["sourcemap-dir"]) : null;
 
@@ -521,11 +535,23 @@ async function main(): Promise<number> {
     if (version() !== appVersion) throw new Error("the app was updated during the run: run again");
   }
 
+  let shipItLog: ShipItLogAnalysis | null = null;
+  if (values["shipit-log"]) {
+    if (!existsSync(values["shipit-log"])) throw new Error(`${values["shipit-log"]}: no such file`);
+    shipItLog = parseShipItLog(readFileSync(values["shipit-log"], "utf8"));
+  }
+
   let logReport: DesktopLogReport | null = null;
   let logWaterfalls: LoggedLaunchWaterfall[] = [];
+  let waterfallSummary: DesktopWaterfallMultiRunSummary | null = null;
   if (log !== null && existsSync(log)) {
     logReport = readDesktopLog(readCombinedLog(log), values.since);
-    logWaterfalls = buildDesktopLogWaterfalls(logReport, { openWallMs });
+    logWaterfalls = buildDesktopLogWaterfalls(logReport, {
+      openWallMs,
+      rendererContentDeltaMs,
+      shipItRuns: shipItLog?.runs ?? null,
+    });
+    waterfallSummary = summarizeWaterfalls(logWaterfalls);
   } else if (values.log) {
     throw new Error(`${values.log}: no such file`);
   }
@@ -565,10 +591,13 @@ async function main(): Promise<number> {
     host,
     app: values.app ? { name: path.basename(values.app, ".app"), version: appVersion, bundle_id: bundleId } : null,
     bench: values.app ? { runs, cold_method: "fresh_copy", metrics } : null,
-    recent_log_update: logReport ? { summary: summarizeDesktopLog(logReport), waterfalls: logWaterfalls, ...logReport } : null,
+    recent_log_update: logReport
+      ? { summary: summarizeDesktopLog(logReport), waterfalls: logWaterfalls, ...(waterfallSummary ? { waterfall_summary: waterfallSummary } : {}), ...logReport }
+      : null,
     ...(launchProfiles.length > 0 ? { launch_profiles: launchProfiles } : {}),
     ...(startupTrace ? { startup_trace: startupTrace } : {}),
     ...(osLaunchLog ? { os_launch_log: osLaunchLog } : {}),
+    ...(shipItLog ? { shipit_log: { summary: summarizeShipItRuns(shipItLog.runs), ...shipItLog } } : {}),
     ...(cpuProfileAnalysis ? { cpu_profile: cpuProfileAnalysis } : {}),
   };
   const json = `${JSON.stringify(report, null, 2)}\n`;
@@ -593,10 +622,19 @@ async function main(): Promise<number> {
         show("patch download ms", s.patchDownloadMs) +
         show("patch build ms", s.patchBuildMs) +
         show("staging ms", s.prestageMs) +
+        show("click → new version ms", s.clickToRelaunchMs) +
         show("quit → new version ms", s.quitToRelaunchMs),
     );
     const latestW = logWaterfalls.at(-1);
     if (latestW) process.stderr.write(formatWaterfallStderr(latestW.isUpdateRelaunch ? "latest update relaunch" : "latest logged launch", latestW.waterfall));
+    if (waterfallSummary && waterfallSummary.runs >= 2) {
+      process.stderr.write(`  waterfall_summary (${waterfallSummary.scope}, n=${waterfallSummary.runs}):\n`);
+      process.stderr.write(show("  total ms", waterfallSummary.totalMs));
+      process.stderr.write(show("  unattributed gap ms", waterfallSummary.unattributedGapMs));
+      for (const [stageId, stageSummary] of Object.entries(waterfallSummary.stages)) {
+        process.stderr.write(show(`  ${stageId}`, stageSummary));
+      }
+    }
   }
   const latestLaunchProfile = launchProfiles.at(-1);
   if (latestLaunchProfile) {
@@ -606,6 +644,18 @@ async function main(): Promise<number> {
   }
   if (startupTrace) process.stderr.write(formatTraceStderr(startupTrace));
   if (osLaunchLog) process.stderr.write(formatOsLogStderr(osLaunchLog));
+  if (shipItLog) {
+    const ss = summarizeShipItRuns(shipItLog.runs);
+    process.stderr.write(`  shipit_log: ${shipItLog.runs.length} runs (${shipItLog.succeededRuns} ok, ${shipItLog.failedRuns} failed)\n`);
+    process.stderr.write(
+      show("  shipit install ms", ss.installMs) +
+        show("  shipit wait-for-launch ms", ss.waitForLaunchShipItMs) +
+        show("  shipit launch ms", ss.launchMs) +
+        show("  shipit relaunch ms", ss.relaunchMs) +
+        show("  shipit total ms (active)", ss.totalMs) +
+        show("  shipit pre-click wait ms", ss.detectToInstallMs),
+    );
+  }
   if (cpuProfileAnalysis) {
     const top = cpuProfileAnalysis.topSelf[0];
     process.stderr.write(

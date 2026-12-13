@@ -5,9 +5,11 @@ import {
   isAccessTokenExpired,
   createHostAccessTokenSync,
   hostAccessTokenSurfaceForPathname,
+  isCanonicalArtifactViewerPathname,
   parseHostAccessTokenBinding,
   parseHostAccessTokenBindingStorage,
   parseHostAccessTokenEventDetail,
+  resolveHostAccessTokenServerId,
 } from "../src/utils/hostAccessTokenSync";
 import type {
   HostAccessTokenContext,
@@ -89,6 +91,34 @@ test("every native host surface shares the same path classifier", () => {
   assert.equal(hostAccessTokenSurfaceForPathname("/s/dev/agent/agent-1/extra"), null);
   assert.equal(hostAccessTokenSurfaceForPathname("/s/dev/agent/agent-1/activity/extra"), null);
   assert.equal(hostAccessTokenSurfaceForPathname("/s/dev/agents/agent-1"), null);
+
+  // Artifact viewer routes (app origin only): canonical + server-scoped with valid id & version.
+  const shortId = "RPHsBjrM5kmbxAzM6hPar9";
+  const uuidId = "pt_01234567-89ab-cdef-0123-456789abcdef";
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/v/2`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${uuidId}`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${uuidId}/v/12`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/s/dev/artifacts/${shortId}`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/s/dev/artifacts/${shortId}/v/3`), "artifact");
+  assert.equal(hostAccessTokenSurfaceForPathname(`/s/dev/artifacts/${uuidId}`), "artifact");
+  assert.equal(isCanonicalArtifactViewerPathname(`/artifacts/${shortId}`), true);
+  assert.equal(isCanonicalArtifactViewerPathname(`/artifacts/${shortId}/v/2`), true);
+  assert.equal(isCanonicalArtifactViewerPathname(`/s/dev/artifacts/${shortId}`), false);
+
+  // Excluded Artifact paths: list routes, mobile warm-slot placeholder, invalid id/version, extra segments, embed.
+  assert.equal(hostAccessTokenSurfaceForPathname("/artifacts"), null);
+  assert.equal(hostAccessTokenSurfaceForPathname("/s/dev/artifacts"), null);
+  assert.equal(hostAccessTokenSurfaceForPathname("/artifacts/raft-app-warm"), null);
+  assert.equal(hostAccessTokenSurfaceForPathname("/s/dev/artifacts/raft-app-warm"), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/v/0`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/v/abc`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/extra`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/artifacts/${shortId}/v/2/extra`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/s/dev/artifacts/${shortId}/extra`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname(`/embed/artifacts/${shortId}`), null);
+  assert.equal(hostAccessTokenSurfaceForPathname("/artifacts/%E0%A4%A"), null);
 });
 
 test("event detail is access-only fence metadata with strict integer generations", () => {
@@ -254,6 +284,102 @@ test("the agent page takes a renewal for its own server and refuses another serv
   staleGeneration.flush();
   assert.deepEqual(staleGeneration.committed, []);
   staleGeneration.sync.close();
+});
+
+test("canonical Artifact viewer accepts host renewals across joint/cross-server/public states while staying fail-closed", () => {
+  const shortId = "RPHsBjrM5kmbxAzM6hPar9";
+  const binding: HostAccessTokenBinding = {
+    accountId: "account-1",
+    serverId: "server-1",
+    sessionGeneration: 4,
+    webViewGeneration: 7,
+  };
+  const canonicalPath = `/artifacts/${shortId}`;
+  const serverScopedPath = `/s/dev/artifacts/${shortId}`;
+
+  // Canonical `/artifacts/:id` resolves serverId from the latched host binding even when
+  // `useServerStore.current` is null (boot / external public Artifact) or another server (joint / cross-server).
+  const canonical = harness(binding);
+  canonical.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(canonicalPath),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId(canonicalPath, null, binding),
+    topWindow: true,
+  });
+  canonical.setStoredAccessToken("access-artifact-public");
+  canonical.target.dispatchEvent(event(detail({ sequence: 1 })));
+  canonical.flush();
+
+  canonical.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(`${canonicalPath}/v/2`),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId(`${canonicalPath}/v/2`, "server-2", binding),
+    topWindow: true,
+  });
+  canonical.setStoredAccessToken("access-artifact-joint");
+  canonical.target.dispatchEvent(event(detail({ sequence: 2 })));
+  canonical.flush();
+  assert.deepEqual(canonical.committed, ["access-artifact-public", "access-artifact-joint"]);
+
+  // Still refuses another server's event, logout, warm placeholder, or iframe context.
+  canonical.setStoredAccessToken("must-not-commit");
+  canonical.target.dispatchEvent(event(detail({ serverId: "server-2", sequence: 3 })));
+  canonical.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(canonicalPath),
+    accountId: null,
+    serverId: resolveHostAccessTokenServerId(canonicalPath, "server-1", binding),
+    topWindow: true,
+  });
+  canonical.target.dispatchEvent(event(detail({ sequence: 4 })));
+  canonical.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname("/artifacts/raft-app-warm"),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId("/artifacts/raft-app-warm", "server-1", binding),
+    topWindow: true,
+  });
+  canonical.target.dispatchEvent(event(detail({ sequence: 5 })));
+  canonical.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(canonicalPath),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId(canonicalPath, "server-1", binding),
+    topWindow: false,
+  });
+  canonical.target.dispatchEvent(event(detail({ sequence: 6 })));
+  canonical.flush();
+  assert.deepEqual(canonical.committed, ["access-artifact-public", "access-artifact-joint"]);
+  canonical.sync.close();
+
+  // Server-scoped `/s/:slug/artifacts/:id` still enforces `currentServerId === binding.serverId`.
+  const serverScoped = harness(binding);
+  serverScoped.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(serverScopedPath),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId(serverScopedPath, "server-2", binding),
+    topWindow: true,
+  });
+  serverScoped.setStoredAccessToken("must-not-commit-cross-server");
+  serverScoped.target.dispatchEvent(event(detail({ sequence: 1 })));
+  serverScoped.flush();
+  assert.deepEqual(serverScoped.committed, []);
+
+  serverScoped.setContext({
+    hostShell: true,
+    surface: hostAccessTokenSurfaceForPathname(serverScopedPath),
+    accountId: "account-1",
+    serverId: resolveHostAccessTokenServerId(serverScopedPath, "server-1", binding),
+    topWindow: true,
+  });
+  serverScoped.setStoredAccessToken("access-server-scoped");
+  serverScoped.target.dispatchEvent(event(detail({ sequence: 2 })));
+  serverScoped.flush();
+  assert.deepEqual(serverScoped.committed, ["access-server-scoped"]);
+  serverScoped.sync.close();
 });
 
 test("context changes before the scheduled commit and page disposal both cancel updates", () => {

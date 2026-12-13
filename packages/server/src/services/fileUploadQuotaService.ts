@@ -49,8 +49,65 @@ export interface FileUploadQuotaExceededResponse {
 export const FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE =
   "The AppSumo storage limit has been reached. Delete unused files to free space.";
 
-export const FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE =
-  "Monthly file upload quota exceeded. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit.";
+const MIB = 1024 * 1024;
+const EN_NUMBER = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1 });
+const EN_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
+
+/**
+ * A size as the web app writes upload sizes and quotas (formatUploadSize in
+ * packages/web/src/utils/attachmentLimitPresentation.ts, used by the upgrade
+ * dialog's "{remaining} left of this month's {monthly}"): 1024-based, MB with
+ * one decimal and no trailing ".0", KB with one decimal, bytes below 1 KB.
+ */
+function formatQuotaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < MIB) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${EN_NUMBER.format(Number((bytes / MIB).toFixed(1)))} MB`;
+}
+
+/** When `month` ("YYYY-MM", a UTC month: billingUsageMonth) starts over, e.g. "Dec 1, 2026". */
+function quotaResetDate(month: string): string | null {
+  const match = /^(\d{4})-(\d{2})$/.exec(month);
+  if (!match) return null;
+  const reset = new Date(Date.UTC(Number(match[1]), Number(match[2]), 1));
+  return `${EN_MONTHS[reset.getUTCMonth()]} ${reset.getUTCDate()}, ${reset.getUTCFullYear()}`;
+}
+
+/**
+ * The sentence a refusal for the monthly file upload quota gives its reader
+ * (agents and the CLI print it as is): how much is used and left this month,
+ * and when it resets (cindyz, #customer-support:#135). Not for AppSumo
+ * (FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE). It starts "Monthly file upload
+ * quota exceeded" as the old sentence did, which clients match.
+ *
+ * "Used" is limit - remaining, as Settings > Plan & billing shows it: uploads
+ * still in flight (reservedBytes) count against the month, so used + left is
+ * always the monthly quota.
+ *
+ * `subject` names `requestedBytes`: "this file" where the request is one file
+ * (upload sessions), "this upload" where it can be several (buffered uploads,
+ * Artifact publishes).
+ */
+export function fileUploadQuotaExceededMessage(
+  summary: FileUploadQuotaSummary,
+  requestedBytes?: number,
+  subject: "this file" | "this upload" = "this upload",
+): string {
+  const limit = summary.limitBytes;
+  const remaining = Math.max(0, Math.min(limit, summary.remainingBytes));
+  // "this server's": the quota is the whole server's, members and agents together (cs43, Cat's wording).
+  const left = `${formatQuotaBytes(remaining)} of this server's ${formatQuotaBytes(limit)} monthly quota is left (${formatQuotaBytes(limit - remaining)} used)`;
+  const usage = requestedBytes !== undefined && requestedBytes > 0
+    ? `${subject} is ${formatQuotaBytes(requestedBytes)}, but only ${left}`
+    : left;
+  const resetDate = quotaResetDate(summary.month);
+  const reset = resetDate ? ` It resets on ${resetDate} at 00:00 UTC.` : "";
+  // Pro's 200 MB per-file cap holds for attachments only ("this file", upload sessions); Artifact
+  // publishes and saves have their own smaller per-file caps, so a multi-file "this upload" doesn't say it.
+  const perFile = subject === "this file" ? ", and single files can be up to 200 MB" : "";
+  return `Monthly file upload quota exceeded: ${usage}.${reset} See usage in Settings > Plan & billing. Free includes 100 MB of file uploads per month; Pro has no monthly upload limit${perFile}.`;
+}
 
 /**
  * Who reads a quota refusal's next action: a person (the web app's upload
@@ -88,7 +145,7 @@ export async function buildFileUploadQuotaExceededResponse(
   return {
     error: Boolean(err.summary.appsumo)
       ? FILE_UPLOAD_APPSUMO_QUOTA_EXCEEDED_MESSAGE
-      : FILE_UPLOAD_QUOTA_EXCEEDED_MESSAGE,
+      : fileUploadQuotaExceededMessage(err.summary, err.requestedBytes),
     errorCode: err.errorCode,
     requestedBytes: err.requestedBytes,
     quota: err.summary,

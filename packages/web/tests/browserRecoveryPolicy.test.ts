@@ -3,6 +3,8 @@ import {
   getLiveSessionRecoveryPlan,
   planStatusReconcile,
   shouldRecoverAuthOnBrowserSignal,
+  shouldRereadWithSocketDown,
+  SOCKET_DOWN_REREAD_AFTER_MS,
 } from "../src/utils/browserRecoveryPolicy";
 
 test("foreground + online retries auth restore when a stored session is still restorable", () => {
@@ -38,6 +40,7 @@ test("live session recovery reconnects socket and reloads data when returning vi
       online: true,
       hasStoredSession: true,
       socketConnected: false,
+      socketDownForMs: null,
     }),
     {
       reconnectSocket: true,
@@ -53,6 +56,7 @@ test("live session recovery avoids reconnect churn while still offline", () => {
       online: false,
       hasStoredSession: true,
       socketConnected: false,
+      socketDownForMs: null,
     }),
     {
       reconnectSocket: false,
@@ -68,6 +72,7 @@ test("visible online session still reloads data even when the socket already loo
       online: true,
       hasStoredSession: true,
       socketConnected: true,
+      socketDownForMs: null,
     }),
     {
       reconnectSocket: false,
@@ -113,4 +118,37 @@ test("planStatusReconcile skips when the socket is down (reconnect path owns tha
     planStatusReconcile({ visible: true, online: true, hasStoredSession: true, socketConnected: false }),
     { reconcile: false },
   );
+});
+
+// Reconnect admission (#raft-botiverse-deployment:#304): while the socket is
+// down (possibly refused 503 server_busy by a task recovering other sessions)
+// a page coming back only reconnects; the reconnect's rooms:joined re-reads.
+// Past SOCKET_DOWN_REREAD_AFTER_MS down it reads as it did before the gate.
+test("socket down for less than the safety valve: reconnect only, no rereads", () => {
+  assert.equal(SOCKET_DOWN_REREAD_AFTER_MS, 180_000);
+  assert.deepEqual(
+    getLiveSessionRecoveryPlan({ visible: true, online: true, hasStoredSession: true, socketConnected: false, socketDownForMs: SOCKET_DOWN_REREAD_AFTER_MS - 1 }),
+    { reconnectSocket: true, reloadLiveData: false },
+  );
+});
+
+test("socket down past the safety valve: reconnect and reread, as before the gate", () => {
+  assert.deepEqual(
+    getLiveSessionRecoveryPlan({ visible: true, online: true, hasStoredSession: true, socketConnected: false, socketDownForMs: SOCKET_DOWN_REREAD_AFTER_MS }),
+    { reconnectSocket: true, reloadLiveData: true },
+  );
+});
+
+test("socket connected: rereads whatever socketDownForMs says", () => {
+  assert.deepEqual(
+    getLiveSessionRecoveryPlan({ visible: true, online: true, hasStoredSession: true, socketConnected: true, socketDownForMs: 0 }),
+    { reconnectSocket: false, reloadLiveData: true },
+  );
+});
+
+test("shouldRereadWithSocketDown: null (connected / never connecting) and past the valve read; a short outage does not", () => {
+  assert.equal(shouldRereadWithSocketDown(null), true);
+  assert.equal(shouldRereadWithSocketDown(0), false);
+  assert.equal(shouldRereadWithSocketDown(SOCKET_DOWN_REREAD_AFTER_MS - 1), false);
+  assert.equal(shouldRereadWithSocketDown(SOCKET_DOWN_REREAD_AFTER_MS), true);
 });

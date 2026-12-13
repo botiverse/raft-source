@@ -339,9 +339,9 @@ test("no room in the quota on Free, for an agent whose Computer can post an upgr
   await recordMachineComputerVersion(machine.id, "1.0.53");
   await getDb().insert(serverFileUploadUsageMonths).values({ serverId: world.server.id, month: billingUsageMonth(), usedBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, reservedBytes: 0 });
   const cardHint = (target: string) => [
-    "The file was not saved: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the file wasn't saved and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):",
+    "The file was not saved: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the file wasn't saved and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     `raft action prepare --target "${target}" <<'RAFTACTION'`,
-    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the file is for>"}',
+    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}',
     "RAFTACTION",
   ].join("\n");
 

@@ -316,7 +316,6 @@ export function TasksPage() {
         sort={sort}
         columns={counts.columns}
         countCurrent={counts.current}
-        scrollElementRef={scrollContainerRef}
         openTask={openRow}
         currentTaskId={currentTaskId}
         selection={selection}
@@ -344,7 +343,8 @@ export function TasksPage() {
     );
   }
 
-  const viewportContentClass = `${VIEWPORT_CONTENT_CLASS} mobile-nav-clearance ${isPhone ? PHONE_ROOT_VIEWPORT_CLASS : ""} ${selectedTasks.length > 0 ? "pb-24" : ""}`;
+  // The board is the page's height (its columns scroll in it), the list as tall as its rows.
+  const viewportContentClass = `${VIEWPORT_CONTENT_CLASS} mobile-nav-clearance ${isPhone ? PHONE_ROOT_VIEWPORT_CLASS : ""} ${selectedTasks.length > 0 ? "pb-24" : ""} ${view === "board" ? "h-full" : ""}`;
   return (
     <TasksPanelRoot ref={rootRef} className="relative flex min-h-0 flex-1 flex-col" data-tasks-page="" data-testid="tasks-page">
       {isPhone ? (
@@ -362,8 +362,10 @@ export function TasksPage() {
       {isPhone ? null : toolbar}
       <ScrollArea
         ref={viewportRef}
-        // Only the board scrolls sideways; a list never outgrows its width (rows wrap).
-        orientation={view === "board" ? "both" : "vertical"}
+        // The board scrolls sideways, each of its columns up and down on its own (BoardColumnCards); a list
+        // scrolls up and down and never outgrows its width (rows wrap).
+        orientation={view === "board" ? "horizontal" : "vertical"}
+        // The page's scroller for tooling (packages/perf tasks-all, which scrolls the list).
         data-task-virtual-scroll
         railInset={isPhone ? toolbarRailInset : undefined}
         className={VIEWPORT_CLASS}

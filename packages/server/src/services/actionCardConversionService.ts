@@ -26,8 +26,12 @@ export const ACTION_CARD_CONVERSION_SCHEMA_POLICY: {
 } = {
   "channel:create": "live",
   "agent:create": "live",
+  // As agent:create: its confirm route runs it, after a reconfirm like any other card.
+  "agent:create_external": "live",
   // As agent:create: the migration dialog's own route runs it, after a reconfirm like any other card.
   "agent:migrate": "live",
+  // As agent:migrate: its confirm page's own route runs it; a converting conversation freezes the card like any other.
+  "agent:migrate_batch": "live",
   "channel:add_member": "live",
   // As channel:add_member: the dialog's own routes send, after a reconfirm like any other card.
   "channel:invite_external": "live",

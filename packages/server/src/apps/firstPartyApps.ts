@@ -51,6 +51,7 @@ import type { AppObjectKind, FirstPartyApp } from "../platform/apps";
 import { appObjectStorage } from "../services/appObjectStorage";
 import { appAccessNoticesApp } from "./app-access-notices/register";
 import { artifactsApp } from "./artifacts/register";
+import { messageChangeNoticesApp } from "./message-change-notices/register";
 import { reactionNoticesApp } from "./reaction-notices/register";
 import { releaseNoteNoticesApp } from "./release-note-notices/register";
 
@@ -59,7 +60,7 @@ let checked: readonly FirstPartyApp[] | null = null;
 /** Every first-party app, checked once: unique ids and object kinds, `system.<id>`, events per kind, notice kinds that are no app's object kind. */
 export function firstPartyApps(): readonly FirstPartyApp[] {
   if (checked) return checked;
-  const apps: readonly FirstPartyApp[] = [artifactsApp, reactionNoticesApp, appAccessNoticesApp, releaseNoteNoticesApp];
+  const apps: readonly FirstPartyApp[] = [artifactsApp, reactionNoticesApp, appAccessNoticesApp, releaseNoteNoticesApp, messageChangeNoticesApp];
   checkRegistrations(apps);
   checked = apps;
   // Each app's object storage, scoped by core to its own id (never one the app names).

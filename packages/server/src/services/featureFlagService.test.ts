@@ -31,6 +31,7 @@ import { createServer } from "./serverService";
 import {
   DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY,
   SEARCH_JOINT_CONVERSATION_WALK_FEATURE_FLAG_KEY,
+  SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY,
   SERVER_LABS_UI_FEATURE_FLAG_KEY,
   bumpFeatureFlagConfigVersion,
   computeFeatureFlagBucket,
@@ -477,6 +478,16 @@ test("feature flags: the joint conversation search walk is default-off, server-s
   assert.equal(mapped.randomization_unit, "'server'");
   assert.match(mapped.description ?? "", /--conversation-id` reported 0 missing \/ 0 divergent over the whole timeline AND idx_message_server_timeline_conversation_created is valid/);
   assert.doesNotMatch(migration, /INSERT INTO "feature_flag_rules"/);
+});
+
+test("feature flags: the search text-match count gate key is pinned and kept off under default-on", () => {
+  // Not seeded (a missing flag is off, record-only): FFA rules an operator
+  // adds are stored by key, so renaming it would orphan a rollout.
+  assert.equal(SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY, "search_text_match_count_gate_v0", "FFA rules are stored by key: renaming it would orphan a rollout");
+  assert.ok(
+    Object.prototype.hasOwnProperty.call(FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS, SEARCH_TEXT_MATCH_COUNT_GATE_FEATURE_FLAG_KEY),
+    "on restricts (newest first, 18 s deadline): kept off under staging's default-on",
+  );
 });
 
 test("feature flags: the DM reply placement prompt is default-off, server-scoped, without allow rules", () => {

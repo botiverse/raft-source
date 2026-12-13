@@ -4,7 +4,9 @@ import {
   workerHoldingSchema,
   type ConversationWorkerState,
   type WorkerHolding,
+  type WorkersSnapshotOmitted,
   type WorkersSnapshotWire,
+  workersSnapshotOmittedFrom,
 } from "@botiverse/raft-shared";
 
 import { getRedis, isRedisAvailable } from "../redis";
@@ -35,6 +37,12 @@ export interface StoredWorkersSnapshot {
   snapshot: WorkersSnapshotWire;
   /** When this server received it (ISO, the server's clock). */
   receivedAt: string;
+  /**
+   * Per agent, its rows the caps dropped (capWorkersSnapshot); only agents that lost some. Kept BESIDE the snapshot:
+   * the snapshot is read back with the strict schema, so a field in it would make an older replica read the whole
+   * Computer as unknown during a deploy. An older replica ignores this key (and writes none: read as {}).
+   */
+  omitted?: WorkersSnapshotOmitted;
 }
 
 type LocalEntry = { value: string; expiresAtMs: number };
@@ -115,18 +123,18 @@ export function workersCacheKey(machineId: string): string {
 
 function parseStored(value: unknown): StoredWorkersSnapshot | null {
   if (!value || typeof value !== "object") return null;
-  const { snapshot, receivedAt } = value as Record<string, unknown>;
+  const { snapshot, receivedAt, omitted } = value as Record<string, unknown>;
   if (typeof receivedAt !== "string" || Number.isNaN(Date.parse(receivedAt))) return null;
   const parsed = safeParseWorkersSnapshot(snapshot);
-  return parsed.success ? { snapshot: parsed.data, receivedAt } : null;
+  return parsed.success ? { snapshot: parsed.data, receivedAt, omitted: workersSnapshotOmittedFrom(omitted) } : null;
 }
 
 export class WorkersCacheService {
   constructor(private readonly backend: WorkersCacheBackend = defaultBackend()) {}
 
   /** Re-validated on write (strict schema): what is not a snapshot is not kept. */
-  async write(machineId: string, snapshot: unknown, receivedAt: string): Promise<StoredWorkersSnapshot | null> {
-    const stored = parseStored({ snapshot, receivedAt });
+  async write(machineId: string, snapshot: unknown, receivedAt: string, omitted: WorkersSnapshotOmitted = {}): Promise<StoredWorkersSnapshot | null> {
+    const stored = parseStored({ snapshot, receivedAt, omitted });
     if (!stored) return null;
     await this.backend.set(workersCacheKey(machineId), JSON.stringify(stored), WORKERS_CACHE_TTL_SECONDS);
     return stored;

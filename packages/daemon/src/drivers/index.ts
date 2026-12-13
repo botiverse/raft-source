@@ -7,7 +7,8 @@ import { AntigravityDriver } from "./antigravity";
 import { CursorDriver } from "./cursor";
 import { KimiSdkDriver } from "./kimi-sdk";
 import { OpenCodeDriver } from "./opencode";
-import { BuiltInDriver, PiDriver, PiSdkDriver } from "./pi";
+import { BuiltInDriver, PiSdkDriver } from "./pi";
+import { PiCliDriver } from "./piCli";
 import { OarOnlyDriver } from "./oarOnly";
 
 export type {
@@ -49,6 +50,7 @@ export {
   projectStructuredRuntimeTerminalFailure,
 } from "../runtimeCompactionProjection";
 export {
+  applyClaudeWorkerLaunchEnv,
   assertClaudeStartupPayloadWithinBudget,
   CLAUDE_CODE_ENTRYPOINT,
   CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS,
@@ -57,9 +59,10 @@ export {
   isClaudeCustomProviderConfig,
   LEGACY_CLAUDE_PROVIDER_CONFIG_DIR,
   prepareClaudeCliTransport,
-  readClaudeInstallationAsync,
   resolveClaudeCommand,
   resolveClaudeLaunchCommandAsync,
+  resolveClaudeLaunchInstallationAsync,
+  type ResolvedClaudeInstallation,
   shouldWarnLegacyClaudeProviderConfigDir,
   startClaudeSideQuestion,
 } from "./claude";
@@ -76,7 +79,17 @@ export {
   type GrokLaunchEnvironment,
   type GrokLaunchPlan,
 } from "./grok";
-export { buildPiSessionDir, buildPiSpawnEnv } from "./pi";
+export { buildPiSessionDir, buildPiSpawnEnv, detectPiModelsWithDiagnostics, type PiModelDetectionDiagnostics } from "./pi";
+export {
+  PI_CLI_MIN_VERSION,
+  PiCliDriver,
+  detectPiCliModelSourceViaOar,
+  formatPiOarModelLabel,
+  probePiCliInstallation,
+  readPiCliInstallation,
+  type PiCliDriverOptions,
+  type PiCliInstallationDeps,
+} from "./piCli";
 export {
   decideOpenCodeSessionResume,
   ensureOpenCodeSessionRecordWritable,
@@ -102,13 +115,17 @@ const driverFactories: Record<string, () => RuntimeDriver> = {
   // `gemini`, and `copilot` drivers are retired and refused by the server (#16830).
   "kimi-sdk": () => new KimiSdkDriver(),
   opencode: () => new OpenCodeDriver(),
-  pi: () => new PiDriver(),
+  // #proj-runtime:#124: user-installed external `pi` CLI via OAR subprocess RPC.
+  pi: () => new PiCliDriver(),
   // #proj-runtime:#124: deprecated in-process Pi SDK fallback for migrated legacy `pi` agents.
   "pi-sdk": () => new PiSdkDriver(),
   // Run only on the OAR host (drivers/oarOnly.ts): no legacy driver exists.
   qwen: () => new OarOnlyDriver("qwen"),
   qoder: () => new OarOnlyDriver("qoder"),
   dsh: () => new OarOnlyDriver("dsh"),
+  bottega: () => new OarOnlyDriver("bottega"),
+  muse: () => new OarOnlyDriver("muse"),
+  devin: () => new OarOnlyDriver("devin"),
 };
 
 /** Every runtime id `getDriver` accepts. */

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
-  channelConversionPhaseLedger, channels, featureFlagRules, featureFlags, jointChannels, jointChannelServers, messages,
+  channelConversionPhaseLedger, channels, jointChannels, jointChannelServers, messages,
   servers as serversTable, tasks, users,
 } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
@@ -12,7 +12,6 @@ import { runOnlineMoveBatch, setOnlineThreadsBatchSizeForTest } from "./channelC
 import { setOnlineMoveStepObserverForTest } from "./channelConversionPreparation";
 import { cancelChannelConversionJob, getChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion } from "./channelConversionService";
 import { addHuman, createChannel, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction } from "./taskConversationService";
@@ -38,12 +37,6 @@ async function seed(prefix: string, threadCount: number, taskConversationCount: 
   const owner = await seedUser(`${prefix}-owner@slock.test`, `${prefix}-owner`);
   const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner.id);
   await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, server.id));
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "online-move",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id],
-  });
   const channel = await createChannel(server.id, `${prefix}-room`, "prepare threads", "channel");
   await addHuman(channel.id, owner.id);
   const threads: Array<{ id: string; parentId: string; replyId: string }> = [];

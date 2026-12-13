@@ -26,6 +26,7 @@ import {
   messageMentions,
   messages,
   serverMembers,
+  servers,
   taskEvents,
   tasks,
   threadFollows,
@@ -455,6 +456,14 @@ test("done names where the result goes: the source message's thread and its writ
   assert.equal(await doneWith(deletedSource, deleteMessage(deletedSource)), undefined, "a deleted source message");
   const deletedReply = (await createMessage(thread.id, "user", fx.member.id, "scratch that")).id;
   assert.equal(await doneWith(deletedReply, deleteMessage(deletedReply)), undefined, "a deleted thread reply");
+  // An agent of a server closed since (reachable in a joint channel): its row is not deleted, yet it is not a live
+  // account (isLiveAgentRow), so no @ to it. By the server's state: reopened, it is named again.
+  const elsewhere = await createServer("Closed Since", `closed-since-${randomUUID().slice(0, 8)}`, fx.owner.id);
+  const outsider = await createAgent(elsewhere.id, `outsider-${randomUUID().slice(0, 8)}`, { runtime: "claude", model: "sonnet" });
+  const byOutsider = (await createMessage(fx.channel.id, "agent", outsider.id, "someone check the mirror")).id;
+  const closeElsewhere = (deletedAt: Date | null) => () => getDb().update(servers).set({ deletedAt }).where(eq(servers.id, elsewhere.id));
+  assert.equal(await doneWith(byOutsider, closeElsewhere(new Date())), undefined, "an agent of a closed server");
+  assert.deepEqual(await doneWith(byOutsider, closeElsewhere(null)), { target: `${fx.board}:${byOutsider.slice(0, 8)}`, requester: outsider.name }, "its server reopened: a live account again");
   const byB = (await createMessage(fx.channel.id, "agent", fx.agentB.id, "someone take the release notes")).id;
   assert.equal(await doneWith(byB, () => getDb().update(agents).set({ deletedAt: new Date() }).where(eq(agents.id, fx.agentB.id))), undefined, "a deleted agent");
   const byMember = (await createMessage(fx.channel.id, "user", fx.member.id, "please file the report")).id;

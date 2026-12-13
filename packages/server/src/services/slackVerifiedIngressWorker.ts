@@ -1,3 +1,4 @@
+import { recordExcludedSlackOriginal, SLACK_REACTION_TARGET_WAITING, type excludedSlackOriginal } from "./slackExcludedMessageOrigin";
 import { withSlackIngressProtocol } from "./slackVerifiedIngressRollout";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, notInArray, sql } from "drizzle-orm";
@@ -23,6 +24,14 @@ export type SlackVerifiedIngressClaimInput = {
   scope?: { registrationId: string; environment: "test" | "production" };
 };
 
+// A materialized reaction polling for its source is no longer its source's
+// predecessor. Only the claim loop includes it again, when its own poll is due.
+function participatesInRawOrder(at?: Date) {
+  return sql`(${slackVerifiedIngressEvents.state} <> 'materialized'
+    OR ${slackVerifiedIngressEvents.outcomeReason} IS DISTINCT FROM ${SLACK_REACTION_TARGET_WAITING}
+    ${at ? sql`OR ${slackVerifiedIngressEvents.nextAttemptAt} <= ${at}` : sql``})`;
+}
+
 export async function claimSlackVerifiedIngressHeads(input: SlackVerifiedIngressClaimInput & { limit: number }) {
   const { db, leaseOwner, leaseMs } = input;
   const clock = input.now;
@@ -47,6 +56,8 @@ export async function claimSlackVerifiedIngressHeads(input: SlackVerifiedIngress
             SELECT min(h.position) FROM slack_verified_ingress_events h
             WHERE h.partition_id = ${slackVerifiedIngressPartitions.id}
               AND h.state IN ('queued', 'processing', 'materialized')
+              AND (h.state <> 'materialized' OR h.outcome_reason IS DISTINCT FROM ${SLACK_REACTION_TARGET_WAITING}
+                OR h.next_attempt_at <= ${now})
           )
           AND ((e.state IN ('queued', 'materialized') AND e.next_attempt_at <= ${now})
             OR (e.state = 'processing' AND e.lease_expires_at <= ${now}))
@@ -58,6 +69,7 @@ export async function claimSlackVerifiedIngressHeads(input: SlackVerifiedIngress
       const [head] = await tx.select().from(slackVerifiedIngressEvents).where(and(
         eq(slackVerifiedIngressEvents.partitionId, partition.id),
         inArray(slackVerifiedIngressEvents.state, ["queued", "processing", "materialized"]),
+        participatesInRawOrder(now),
       )).orderBy(asc(slackVerifiedIngressEvents.position)).limit(1).for("update");
       const claimedAt = new Date(clock().getTime());
       const expiresAt = new Date(claimedAt.getTime() + leaseMs);
@@ -86,7 +98,7 @@ export async function claimSlackVerifiedIngressHeads(input: SlackVerifiedIngress
             || normalized.outcomeReason === "provider_self_echo_without_link")) {
           await tx.update(slackVerifiedIngressEvents).set({
             state: "discarded", encryptedPayload: null, envelopeKeyId: null,
-            outcomeReason: normalized.outcomeReason, updatedAt: claimedAt,
+            outcomeReason: normalized.excludedReactionOrigin ? "reaction_target_excluded" : normalized.outcomeReason, updatedAt: claimedAt,
           }).where(eq(slackVerifiedIngressEvents.id, head.id));
         } else if (sameIdentity && ["committed", "duplicate", "echo"].includes(normalized.status)) {
           await tx.update(slackVerifiedIngressEvents).set({
@@ -140,12 +152,15 @@ export async function claimSlackVerifiedIngressHeads(input: SlackVerifiedIngress
           // locked head, so multiple workers and restarts share the same backoff.
           // Materialization starts with a zero interval; malformed or stale
           // timestamps safely restart at the minimum.
+          const waitsForTarget = sameIdentity && normalized.payloadSchemaVersion === 3
+            && (normalized.outcomeReason === SLACK_REACTION_TARGET_WAITING
+              || (normalized.status === "processing" && head.outcomeReason === SLACK_REACTION_TARGET_WAITING));
           const previousDelay = head.nextAttemptAt.getTime() - head.updatedAt.getTime();
           const delay = Number.isSafeInteger(previousDelay) && previousDelay > 0 && previousDelay <= 30_000
             ? Math.min(previousDelay * 2, 30_000) : 250;
           await tx.update(slackVerifiedIngressEvents).set({
             nextAttemptAt: new Date(claimedAt.getTime() + delay),
-            outcomeReason: sameIdentity ? "normalized_pending" : "normalized_identity_conflict",
+            outcomeReason: waitsForTarget ? SLACK_REACTION_TARGET_WAITING : sameIdentity ? "normalized_pending" : "normalized_identity_conflict",
             updatedAt: claimedAt,
           }).where(eq(slackVerifiedIngressEvents.id, head.id));
         }
@@ -269,6 +284,7 @@ export async function materializeSlackVerifiedIngressClaim(input: {
       const [earliest] = await tx.select({ id: slackVerifiedIngressEvents.id }).from(slackVerifiedIngressEvents).where(and(
         eq(slackVerifiedIngressEvents.partitionId, partition.id),
         inArray(slackVerifiedIngressEvents.state, ["queued", "processing", "materialized"]),
+      participatesInRawOrder(),
       )).orderBy(asc(slackVerifiedIngressEvents.position)).limit(1);
       if (!earliest || earliest.id !== eventId) return false;
       const [head] = await tx.select().from(slackVerifiedIngressEvents).where(and(
@@ -441,6 +457,7 @@ export async function discardSlackVerifiedIngressClaim(input: {
       const [head] = await tx.select().from(slackVerifiedIngressEvents).where(and(
         eq(slackVerifiedIngressEvents.partitionId, partition.id),
         inArray(slackVerifiedIngressEvents.state, ["queued", "processing", "materialized"]),
+      participatesInRawOrder(),
       )).orderBy(asc(slackVerifiedIngressEvents.position)).limit(1).for("update");
       const checkedAt = new Date(now().getTime());
       if (!Number.isFinite(checkedAt.getTime()) || !head || head.id !== eventId || head.state !== "processing"
@@ -468,6 +485,7 @@ export async function discardClassifiedSlackIngressClaim(input: {
   db: Database; partitionId: string; eventId: string; rawDigest: string; leaseOwner: string;
   leaseGeneration: number; now: () => Date;
   reason: "provider_loop_suppressed" | "provider_self_echo" | "provider_bot_sync_disabled" | "unsupported_message_subtype" | "unsupported_event" | "reaction_author_unavailable" | "edit_author_unavailable";
+  excludedOriginal?: ReturnType<typeof excludedSlackOriginal>;
   validate?: (tx: DatabaseTransaction, receivedAt: Date, at: Date) => Promise<boolean>;
 }): Promise<boolean> {
   if (!input.leaseOwner.trim() || !Number.isSafeInteger(input.leaseGeneration) || input.leaseGeneration <= 0
@@ -482,12 +500,12 @@ export async function discardClassifiedSlackIngressClaim(input: {
     .where(and(eq(slackVerifiedIngressEvents.id, input.eventId), eq(slackVerifiedIngressEvents.partitionId, input.partitionId))).limit(1);
   if (!observed) return false;
   return withSlackIngressProtocol({ db: input.db, purpose: "settle", run: async tx => {
-    if (input.validate) {
+    if (input.validate || input.excludedOriginal) {
       if (observed.partition.partitionKind !== "conversation") return false;
       await lockSlackConversations(tx, [{ registrationId: observed.partition.appRegistrationId,
         providerAuthorityId: observed.partition.providerAuthorityId,
         providerConversationId: observed.partition.providerConversationId }]);
-      if (!await input.validate(tx, observed.event.receivedAt, input.now())) return false;
+      if (input.validate && !await input.validate(tx, observed.event.receivedAt, input.now())) return false;
     }
     const [partition] = await tx.select().from(slackVerifiedIngressPartitions)
       .where(eq(slackVerifiedIngressPartitions.id, input.partitionId)).limit(1).for("update");
@@ -498,6 +516,7 @@ export async function discardClassifiedSlackIngressClaim(input: {
     const [head] = await tx.select().from(slackVerifiedIngressEvents).where(and(
       eq(slackVerifiedIngressEvents.partitionId, partition.id),
       inArray(slackVerifiedIngressEvents.state, ["queued", "processing", "materialized"]),
+      participatesInRawOrder(),
     )).orderBy(asc(slackVerifiedIngressEvents.position)).limit(1).for("update");
     const at = input.now();
     if (!Number.isFinite(at.getTime()) || !head || head.id !== input.eventId || head.rawDigest !== input.rawDigest
@@ -506,6 +525,11 @@ export async function discardClassifiedSlackIngressClaim(input: {
       || head.receivedAt.getTime() !== observed.event.receivedAt.getTime()) return false;
     const settledAt = input.now();
     if (!Number.isFinite(settledAt.getTime()) || head.leaseExpiresAt <= settledAt) return false;
+    if (input.excludedOriginal && partition.partitionKind === "conversation") {
+      await recordExcludedSlackOriginal(tx, { registrationId: partition.appRegistrationId, environment: partition.environment,
+        providerAppId: head.providerAppId, providerAuthorityId: partition.providerAuthorityId,
+        providerConversationId: partition.providerConversationId }, input.excludedOriginal, head.receivedAt, settledAt);
+    }
     await tx.update(slackVerifiedIngressEvents).set({ state: "discarded", outcomeReason: input.reason,
       encryptedPayload: null, envelopeKeyId: null, leaseOwner: null, leaseExpiresAt: null, updatedAt: settledAt })
       .where(eq(slackVerifiedIngressEvents.id, head.id));
@@ -582,6 +606,7 @@ export async function deferUnrecognizedSlackIngressClaim(input: {
     const [head] = await tx.select().from(slackVerifiedIngressEvents).where(and(
       eq(slackVerifiedIngressEvents.partitionId, partition.id),
       inArray(slackVerifiedIngressEvents.state, ["queued", "processing", "materialized"]),
+      participatesInRawOrder(),
     )).orderBy(asc(slackVerifiedIngressEvents.position)).limit(1).for("update");
     const at = new Date(now().getTime());
     if (!Number.isFinite(at.getTime()) || !Number.isFinite(retryAt.getTime()) || retryAt < at) {

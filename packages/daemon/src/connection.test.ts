@@ -7,12 +7,13 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import WebSocket from "ws";
 import { HttpsProxyAgent } from "https-proxy-agent";
-import { classifyDaemonConnectionTraceEvent, DaemonConnection } from "./connection";
+import { classifyDaemonConnectionTraceEvent, DaemonConnection, MAX_RETRY_AFTER_MS, parseRetryAfterMs, PRE_READY_HOLD_MAX_BYTES, PRE_READY_HOLD_MAX_FRAMES } from "./connection";
+import { DAEMON_PRE_READY_ALLOWED_FRAME_TYPES, PRE_READY_CARRIED_FRAME_TYPES } from "./preReadyFrames";
 import type { Clock } from "./connection";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { BasicTracer, MemoryTraceSink, RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER } from "@botiverse/raft-shared";
 import { createTraceClient, LocalRotatingTraceSink } from "@botiverse/raft-trace-client";
 import type { MachineToServerMessage, ServerToMachineMessage, Tracer, TraceStatus } from "@botiverse/raft-shared";
 import { FakeClock } from "./testing/drydock";
@@ -76,6 +77,7 @@ function makeConnection(opts: {
   clock?: Clock;
   autoOpen?: boolean;
   tracer?: Tracer;
+  computerVersion?: string | null;
 } = {}): {
   conn: DaemonConnection;
   getWs: () => FakeWebSocket;
@@ -92,6 +94,7 @@ function makeConnection(opts: {
     reconnectDelayFor: (backoffMs: number) => backoffMs,
     serverUrl: opts.serverUrl ?? "http://localhost:9999",
     apiKey: "sk_machine_test",
+    computerVersion: opts.computerVersion,
     onMessage: opts.onMessage ?? (() => {}),
     onConnect: opts.onConnect ?? (() => {}),
     onDisconnect: opts.onDisconnect ?? (() => {}),
@@ -180,6 +183,34 @@ test("daemon websocket auth uses Authorization header instead of query string", 
   assert.equal(getWsUrl()?.includes("sk_machine_test"), false);
 
   conn.disconnect();
+});
+
+test("task #432: the upgrade request carries the Computer version header when the daemon runs under a Computer", async () => {
+  const { conn, getWsOptions } = makeConnection({ computerVersion: " 1.54.0 " });
+
+  conn.connect();
+  await waitForOpen();
+
+  assert.equal(RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER, "Raft-Computer-Version");
+  assert.deepEqual(getWsOptions()?.headers, {
+    Authorization: "Bearer sk_machine_test",
+    [RAFT_COMPUTER_VERSION_HANDSHAKE_HEADER]: "1.54.0",
+  });
+
+  conn.disconnect();
+});
+
+test("task #432: a standalone daemon (no or empty Computer version) sends no version header", async () => {
+  for (const computerVersion of [undefined, null, "", "  "]) {
+    const { conn, getWsOptions } = makeConnection({ computerVersion });
+
+    conn.connect();
+    await waitForOpen();
+
+    assert.deepEqual(getWsOptions()?.headers, { Authorization: "Bearer sk_machine_test" });
+
+    conn.disconnect();
+  }
 });
 
 test("DaemonConnection bounds a hung websocket handshake and reconnects on the production default timeout", () => {
@@ -611,46 +642,338 @@ test("DaemonConnection passes Slock-Refusal-Code beside Slock-Reason (a deleted 
   assert.equal(traceEvents.some((event) => event.name === "daemon.connection.reconnect_stopped"), false);
 });
 
-test("a 429 before the WebSocket opens backs the daemon off exponentially (the backoff is only reset by an open)", async () => {
-  const backoffs: number[] = [];
-  class RateLimitedWebSocket extends EventEmitter {
-    readyState: number = WebSocket.CONNECTING;
-    send() {}
-    close() { this.terminate(); }
-    terminate() {
-      if (this.readyState === WebSocket.CLOSED) return;
-      this.readyState = WebSocket.CLOSED;
-      this.emit("close", 1006, Buffer.from(""));
-    }
+// ---------------------------------------------------------------------------
+// #proj-raft-computer:#162: the reconnect respects the Server's admission
+// signals (4005 ready refusal, 1013 Try Again Later, Retry-After on a refused
+// /daemon/connect). Fake clock: every delay is exact and nothing sleeps.
+// ---------------------------------------------------------------------------
+class ScriptedSocket extends EventEmitter {
+  readyState: number = WebSocket.CONNECTING;
+  send() {}
+  close() { this.terminate(); }
+  terminate() {
+    if (this.readyState === WebSocket.CLOSED) return;
+    this.readyState = WebSocket.CLOSED;
+    this.emit("close", 1006, Buffer.from(""));
   }
+}
+
+function admissionHarness(opts: { realJitter?: boolean } = {}) {
+  const clock = new FakeClock();
+  const sockets: ScriptedSocket[] = [];
+  const scheduled: Array<Record<string, unknown>> = [];
+  const traced: string[] = [];
   const conn = new DaemonConnection({
-    reconnectDelayFor: () => 1,
+    ...(opts.realJitter ? {} : { reconnectDelayFor: (backoffMs: number) => backoffMs }),
     serverUrl: "http://localhost:9999",
-    apiKey: "sk_machine_rate_limited",
+    apiKey: "sk_machine_admission_162",
     onMessage: () => {},
     onConnect: () => {},
     onDisconnect: () => {},
     onTraceEvent: (name, attrs) => {
-      if (name === "daemon.connection.reconnect_scheduled") backoffs.push(Number(attrs?.backoff_ms));
+      traced.push(name);
+      if (name === "daemon.connection.reconnect_scheduled") scheduled.push(attrs ?? {});
     },
     minReconnectDelayMs: 1000,
+    clock,
     wsFactory: () => {
-      const ws = new RateLimitedWebSocket();
-      setImmediate(() => {
-        ws.emit("unexpected-response", {}, {
-          statusCode: 429,
-          headers: { "retry-after": "30", "slock-reason": "connect_rate_limited" },
-          resume() {},
-        });
-      });
+      const ws = new ScriptedSocket();
+      sockets.push(ws);
       return ws as unknown as WebSocket;
     },
   });
-  conn.connect();
-  const deadline = Date.now() + 2_000;
-  while (backoffs.length < 6 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
-  conn.disconnect();
-  assert.deepEqual(backoffs.slice(0, 6), [1000, 2000, 4000, 8000, 16000, 30000], "each refused handshake doubles the wait up to the 30 s cap");
+  const current = () => sockets[sockets.length - 1]!;
+  const last = () => scheduled[scheduled.length - 1]!;
+  return {
+    clock,
+    conn,
+    sockets,
+    scheduled,
+    traced,
+    last,
+    /** An attempt that gets no HTTP answer (a network error before the upgrade). */
+    failWithoutAnswer() {
+      const ws = current();
+      ws.emit("error", new Error("connect ECONNREFUSED"));
+      ws.readyState = WebSocket.CLOSED;
+      ws.emit("close", 1006, Buffer.from(""));
+    },
+    refuse(statusCode: number, headers: Record<string, string>) {
+      current().emit("unexpected-response", {}, { statusCode, headers, resume() {} });
+    },
+    openThenClose(code: number, reason = "") {
+      const ws = current();
+      ws.readyState = WebSocket.OPEN;
+      ws.emit("open");
+      ws.readyState = WebSocket.CLOSED;
+      ws.emit("close", code, Buffer.from(reason));
+    },
+    /** The next attempt starts exactly at the scheduled delay, not a millisecond earlier. */
+    reconnectAtScheduledDelay() {
+      const before = sockets.length;
+      const delay = Number(last().delay_ms);
+      if (delay > 0) {
+        clock.advanceBy(delay - 1);
+        assert.equal(sockets.length, before, `no attempt before ${delay}ms`);
+      }
+      clock.advanceBy(1);
+      assert.equal(sockets.length, before + 1, `an attempt at ${delay}ms`);
+    },
+  };
+}
+
+test("parseRetryAfterMs reads delta-seconds and HTTP-dates, caps at 10 minutes and ignores invalid values", () => {
+  const now = Date.parse("Mon, 07 Dec 2026 12:00:00 GMT");
+  assert.equal(parseRetryAfterMs("5", now), 5_000);
+  assert.equal(parseRetryAfterMs(" 0 ", now), 0);
+  assert.equal(parseRetryAfterMs(["30", "60"], now), 30_000);
+  assert.equal(parseRetryAfterMs("Mon, 07 Dec 2026 12:02:00 GMT", now), 120_000);
+  assert.equal(parseRetryAfterMs("Mon, 07 Dec 2026 11:59:00 GMT", now), 0, "a date already past waits nothing extra");
+  assert.equal(parseRetryAfterMs("86400", now), MAX_RETRY_AFTER_MS);
+  assert.equal(parseRetryAfterMs("Tue, 08 Dec 2026 12:00:00 GMT", now), MAX_RETRY_AFTER_MS);
+  assert.equal(parseRetryAfterMs("Monday, 07-Dec-26 12:01:00 GMT", now), 60_000, "obsolete RFC 850 form");
+  assert.equal(parseRetryAfterMs("Mon Dec  7 12:00:30 2026", now), 30_000, "obsolete asctime form");
+  for (const invalid of [undefined, "", "  ", "-5", "1.5", "+5", "1e3", "soon", "Mon, 99 Foo 2026", "foo 2030", "Retry 5", "Z 12", "2026-12-07T12:05:00Z"]) {
+    assert.equal(parseRetryAfterMs(invalid, now), null, `invalid: ${JSON.stringify(invalid)}`);
+  }
+});
+
+test("#162: after a 4005 ready refusal the backoff keeps growing instead of resetting on open", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  const backoffs: number[] = [];
+  for (let i = 0; i < 7; i += 1) {
+    h.openThenClose(4005, "daemon_instance_id_invalid");
+    backoffs.push(Number(h.last().backoff_ms));
+    assert.equal(h.last().reason, "ready_refused");
+    assert.equal(h.last().close_code, 4005);
+    h.reconnectAtScheduledDelay();
+  }
+  assert.deepEqual(backoffs, [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  // The Server then answers the handshake with 409 computer_version_unsupported (no Retry-After) for a minute: still growing.
+  h.refuse(409, { "slock-reason": "computer_version_unsupported" });
+  assert.equal(h.last().reason, "handshake_refused");
+  assert.equal(h.last().backoff_ms, 30000);
+  assert.equal(h.last().retry_after_ms, null);
+  h.conn.disconnect();
+});
+
+test("#162: an accepted connection that drops resets the backoff, as an open used to", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  for (let i = 0; i < 3; i += 1) {
+    h.openThenClose(4005, "computer_version_unsupported");
+    h.reconnectAtScheduledDelay();
+  }
+  assert.equal(h.last().backoff_ms, 4000);
+  h.openThenClose(1006);
+  assert.equal(h.last().reason, "disconnected");
+  assert.equal(h.last().backoff_ms, 1000, "reset to the minimum");
+  assert.equal(h.last().delay_ms, 1000);
+  h.reconnectAtScheduledDelay();
+  h.conn.disconnect();
+});
+
+test("#162: 1001 server_draining keeps the 0-5 s jitter of the drain spread", () => {
+  const random = Math.random;
+  try {
+    for (const r of [0, 0.5, 0.9999]) {
+      Math.random = () => r;
+      const h = admissionHarness({ realJitter: true });
+      h.conn.connect();
+      // Grow the backoff first; the drain close still resets it.
+      h.refuse(503, { "slock-reason": "server_draining" });
+      h.reconnectAtScheduledDelay();
+      h.refuse(503, { "slock-reason": "server_draining" });
+      h.reconnectAtScheduledDelay();
+      h.refuse(503, { "slock-reason": "server_draining" });
+      h.reconnectAtScheduledDelay();
+      h.openThenClose(1001, "server_draining");
+      assert.equal(h.last().reason, "server_draining");
+      assert.equal(h.last().backoff_ms, 1000);
+      assert.equal(h.last().floor_ms, 0);
+      assert.equal(h.last().delay_ms, Math.floor(r * 5000));
+      h.reconnectAtScheduledDelay();
+      h.conn.disconnect();
+    }
+  } finally {
+    Math.random = random;
+  }
+});
+
+test("#162: a 1013 close (no admission slot) backs off with jitter on top of 5 s instead of reconnecting at once", () => {
+  const random = Math.random;
+  try {
+    Math.random = () => 0;
+    const h = admissionHarness({ realJitter: true });
+    h.conn.connect();
+    h.openThenClose(1013, "admission_wait_timeout");
+    assert.equal(h.last().reason, "try_again_later");
+    assert.equal(h.last().delay_ms, 5000, "even the luckiest jitter waits 5 s");
+    h.reconnectAtScheduledDelay();
+    h.conn.disconnect();
+  } finally {
+    Math.random = random;
+  }
+
+  const h = admissionHarness();
+  h.conn.connect();
+  const delays: number[] = [];
+  for (const reason of ["admission_wait_timeout", "admission_queue_full", "admission_wait_timeout", "admission_queue_full"]) {
+    h.openThenClose(1013, reason);
+    assert.equal(h.last().reason, "try_again_later");
+    assert.equal(h.last().floor_ms, 5000);
+    delays.push(Number(h.last().delay_ms));
+    h.reconnectAtScheduledDelay();
+  }
+  assert.deepEqual(delays, [6000, 7000, 9000, 13000], "5 s plus a backoff that keeps growing");
+  h.conn.disconnect();
+});
+
+test("#162: a 503 server_busy Retry-After (seconds) is waited before the jittered backoff", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  h.refuse(503, { "slock-reason": "server_busy", "retry-after": "5" });
+  assert.equal(h.last().reason, "handshake_refused");
+  assert.equal(h.last().status_code, 503);
+  assert.equal(h.last().retry_after_ms, 5000);
+  assert.equal(h.last().delay_ms, 6000);
+  h.reconnectAtScheduledDelay();
+  h.refuse(503, { "slock-reason": "server_busy", "retry-after": "5" });
+  assert.equal(h.last().delay_ms, 7000, "the backoff under it keeps growing");
+  h.reconnectAtScheduledDelay();
+  // A draining task's 503 carries no Retry-After: the plain growing backoff, as before.
+  h.refuse(503, { "slock-reason": "server_draining" });
+  assert.equal(h.last().retry_after_ms, null);
+  assert.equal(h.last().delay_ms, 4000);
+  h.conn.disconnect();
+});
+
+test("#162: an attempt that fails before opening keeps today's growing backoff and leaks no earlier refusal", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  h.refuse(503, { "slock-reason": "server_busy", "retry-after": "5" });
+  assert.equal(h.last().delay_ms, 6000);
+  h.reconnectAtScheduledDelay();
+  // Network error: close 1006 without an open or a refusal.
+  h.sockets[h.sockets.length - 1]!.terminate();
+  assert.equal(h.last().reason, "connect_failed");
+  assert.equal(h.last().retry_after_ms, null, "the previous attempt's Retry-After is not reused");
+  assert.equal(h.last().delay_ms, 2000);
+  h.reconnectAtScheduledDelay();
+  // Connect timeout (30 s): terminated, still a plain growing backoff.
+  h.clock.advanceBy(30_000);
+  assert.equal(h.last().reason, "connect_failed");
+  assert.equal(h.last().delay_ms, 4000);
+  h.conn.disconnect();
+});
+
+test("#162: the duplicate-machine 5-minute delay still wins and is traced as the override", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  h.openThenClose(4003, "duplicate_machine_connection");
+  assert.equal(h.last().override_ms, DaemonConnection.DUPLICATE_RECONNECT_DELAY_MS);
+  assert.equal(h.last().delay_ms, DaemonConnection.DUPLICATE_RECONNECT_DELAY_MS);
+  h.reconnectAtScheduledDelay();
+  h.conn.disconnect();
+});
+
+const LONG_MIN = DaemonConnection.PERSISTENT_REFUSAL_RECONNECT_DELAY_MS * 0.9;
+const LONG_MAX = DaemonConnection.PERSISTENT_REFUSAL_RECONNECT_DELAY_MS * 1.1;
+const isLong = (value: unknown) => Number(value) >= LONG_MIN && Number(value) <= LONG_MAX;
+
+function refuseFor(h: ReturnType<typeof admissionHarness>, ms: number, reason: string) {
+  const started = h.clock.now();
+  while (h.clock.now() - started < ms) {
+    h.refuse(401, { "slock-reason": reason });
+    assert.equal(h.last().override_ms, null, `${reason}: normal backoff while unconfirmed`);
+    assert.ok(Number(h.last().delay_ms) <= 30_000);
+    h.reconnectAtScheduledDelay();
+  }
+}
+
+test("#431: a persistent 401 refusal switches to the ~30-minute delay once it has lasted 30 minutes, logs and traces once, and never stops", () => {
+  for (const reason of ["server_not_found", "machine_key_invalid"]) {
+    const h = admissionHarness();
+    h.conn.connect();
+    refuseFor(h, DaemonConnection.PERSISTENT_REFUSAL_CONFIRM_MS, reason);
+    assert.equal(h.traced.filter((name) => name === "daemon.connection.persistent_refusal").length, 0);
+    for (let i = 0; i < 3; i += 1) {
+      h.refuse(401, { "slock-reason": reason });
+      assert.ok(isLong(h.last().override_ms), `${reason}: long delay (${String(h.last().override_ms)})`);
+      assert.equal(h.last().delay_ms, h.last().override_ms);
+      h.reconnectAtScheduledDelay();
+    }
+    assert.equal(h.traced.filter((name) => name === "daemon.connection.persistent_refusal").length, 1, `${reason}: traced once`);
+    h.conn.disconnect();
+  }
+});
+
+test("#431: an open, a different answer, or a 409 starts the persistent-refusal clock over; an attempt with no answer does not", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  const almost = DaemonConnection.PERSISTENT_REFUSAL_CONFIRM_MS - 60_000;
+  refuseFor(h, almost, "server_not_found");
+  h.refuse(401, { "slock-reason": "machine_key_invalid" });
+  assert.equal(h.last().override_ms, null, "another reason: a new clock");
+  h.reconnectAtScheduledDelay();
+  refuseFor(h, almost, "machine_key_invalid");
+  h.refuse(503, { "retry-after": "1" });
+  h.reconnectAtScheduledDelay();
+  h.refuse(401, { "slock-reason": "machine_key_invalid" });
+  assert.equal(h.last().override_ms, null, "another answer in between: a new clock");
+  h.reconnectAtScheduledDelay();
+  refuseFor(h, almost, "machine_key_invalid");
+  h.openThenClose(1006);
+  h.reconnectAtScheduledDelay();
+  h.refuse(401, { "slock-reason": "machine_key_invalid" });
+  assert.equal(h.last().override_ms, null, "an open in between: a new clock");
+  h.reconnectAtScheduledDelay();
+  refuseFor(h, almost, "machine_key_invalid");
+  h.failWithoutAnswer();
+  h.reconnectAtScheduledDelay();
+  h.clock.advanceBy(60_000);
+  h.refuse(401, { "slock-reason": "machine_key_invalid" });
+  assert.ok(isLong(h.last().override_ms), "no answer in between: the clock kept running");
+  h.reconnectAtScheduledDelay();
+  h.refuse(409, { "slock-reason": "duplicate_machine_connection_held" });
+  h.reconnectAtScheduledDelay();
+  h.refuse(401, { "slock-reason": "machine_key_invalid" });
+  assert.equal(h.last().override_ms, null, "a 409 in between: a new clock");
+  h.conn.disconnect();
+});
+
+test("#431: other 401 reasons keep the normal backoff however long they last", () => {
+  const h = admissionHarness();
+  h.conn.connect();
+  refuseFor(h, 2 * DaemonConnection.PERSISTENT_REFUSAL_CONFIRM_MS, "computer_revoked");
+  h.conn.disconnect();
+});
+
+test("#162: a 409 Retry-After HTTP-date is waited; 429 too; caps and invalid values", () => {
+  const h = admissionHarness();
+  h.clock.advanceBy(Date.parse("Mon, 07 Dec 2026 12:00:00 GMT"));
+  h.conn.connect();
+  h.refuse(409, { "slock-reason": "computer_version_unsupported", "retry-after": "Mon, 07 Dec 2026 12:02:00 GMT" });
+  assert.equal(h.last().retry_after_ms, 120_000);
+  assert.equal(h.last().delay_ms, 121_000);
+  h.reconnectAtScheduledDelay();
+  h.refuse(429, { "slock-reason": "connect_rate_limited", "retry-after": "30" });
+  assert.equal(h.last().delay_ms, 32_000);
+  h.reconnectAtScheduledDelay();
+  h.refuse(503, { "slock-reason": "server_busy", "retry-after": "86400" });
+  assert.equal(h.last().retry_after_ms, MAX_RETRY_AFTER_MS);
+  assert.equal(h.last().delay_ms, MAX_RETRY_AFTER_MS + 4000);
+  h.reconnectAtScheduledDelay();
+  h.refuse(503, { "slock-reason": "server_busy", "retry-after": "soon" });
+  assert.equal(h.last().retry_after_ms, null);
+  assert.equal(h.last().delay_ms, 8000, "an invalid Retry-After is ignored, never faster than the backoff");
+  h.reconnectAtScheduledDelay();
+  // Only the admission/rate statuses carry a hint the daemon honours.
+  h.refuse(500, { "retry-after": "60" });
+  assert.equal(h.last().retry_after_ms, null);
+  assert.equal(h.last().delay_ms, 16000);
+  h.conn.disconnect();
 });
 
 test("DaemonConnection stops retrying a migrated legacy key and prints setup recovery guidance", async () => {
@@ -1588,14 +1911,16 @@ test("replays each agent's latest status and activity only after ready, in clien
   conn.send({ type: "agent:status", agentId: "agent-1", status: "active", launchId: "launch-1b", daemonInstanceId: "d-1", clientSeq: 4 });
 
   const sent = getWs().sent.map((payload) => JSON.parse(payload) as { type: string; agentId?: string; status?: string; clientSeq?: number });
+  // #185: one arrival order across agents (each kept frame at the position of
+  // its latest version); within an agent it is the client sequence.
   assert.deepEqual(
     sent.map((msg) => [msg.type, msg.agentId ?? null, msg.status ?? null, msg.clientSeq ?? null]),
     [
       ["ready", null, null, null],
       ["agent:activity", "agent-1", null, 2],
       ["agent:status", "agent-1", "inactive", 3],
-      ["agent:activity", "agent-3", null, 1],
       ["agent:status", "agent-2", "inactive", 2],
+      ["agent:activity", "agent-3", null, 1],
       ["agent:status", "agent-1", "active", 4],
     ],
   );
@@ -2014,4 +2339,264 @@ test("task #374: other server close codes keep the normal backoff", async () => 
   const { delays, duplicateEvents } = await reconnectDelayAfterCloses([[4001, "computer_machine_unlinked"]]);
   assert.deepEqual(delays, [1000]);
   assert.deepEqual(duplicateEvents, []);
+});
+
+// ---------------------------------------------------------------------------
+// #185: frames off the server's pre-ready list wait for `ready`
+// ---------------------------------------------------------------------------
+
+const ack = (seq: number): MachineToServerMessage => ({ type: "agent:deliver:ack", agentId: "agent-1", seq });
+const catalog = (n: number): MachineToServerMessage => ({ type: "machine:runtime_models:catalog", n } as unknown as MachineToServerMessage);
+const upgradeDone = (): MachineToServerMessage => ({ type: "computer:upgrade:done", requestId: "u-1" } as unknown as MachineToServerMessage);
+const sentTypes = (ws: FakeWebSocket) => ws.sent.map((payload) => (JSON.parse(payload) as { type: string }).type);
+const sentFrames = (ws: FakeWebSocket) => ws.sent.map((payload) => JSON.parse(payload) as { type: string; seq?: number; n?: number; agentId?: string });
+
+test("#185: a frame off the pre-ready list is held until ready, then flushed in arrival order before anything after it", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getWs } = makeConnection({ onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const leaves: string[] = [];
+  assert.equal(conn.send(catalog(1), (fate) => leaves.push(`catalog:${fate}`)), "held");
+  assert.equal(conn.send(ack(7)), "held");
+  conn.send({ type: "machine:workers:snapshot", snapshot: {} } as unknown as MachineToServerMessage);
+  // On the server's pre-ready list: at once, before the held ones.
+  assert.equal(conn.send({ type: "agent:session", agentId: "agent-1", sessionId: "s-1" } as unknown as MachineToServerMessage), "sent");
+  assert.equal(conn.send({ type: "ping" }), "sent");
+  assert.deepEqual(sentTypes(getWs()), ["agent:session", "ping"]);
+  assert.equal(conn.heldFrameCount, 3);
+  assert.equal(conn.readySent, false);
+  assert.deepEqual(leaves, [], "not left yet: its timer must not start");
+
+  sendReady(conn);
+  assert.equal(conn.readySent, true);
+  assert.equal(conn.send(catalog(2)), "sent");
+  assert.deepEqual(sentTypes(getWs()), [
+    "agent:session", "ping", "ready",
+    "machine:runtime_models:catalog", "agent:deliver:ack", "machine:workers:snapshot",
+    "machine:runtime_models:catalog",
+  ]);
+  assert.deepEqual(sentFrames(getWs()).filter((frame) => frame.type === "machine:runtime_models:catalog").map((frame) => frame.n), [1, 2]);
+  assert.deepEqual(leaves, ["catalog:sent"], "left the hold at the flush");
+  assert.equal(conn.heldFrameCount, 0);
+  const replayed = traces.filter((trace) => trace.name === "daemon.connection.outbound_replayed" && trace.attrs?.held_until_ready === true);
+  assert.deepEqual(replayed.map((trace) => [trace.attrs?.outbound_message_kind, trace.attrs?.message_count]), [
+    ["machine:runtime_models:catalog", 1], ["agent:deliver:ack", 1], ["machine:workers:snapshot", 1],
+  ]);
+});
+
+test("#185: the held frames and the latest-per-agent status/activity go out in one arrival order", async () => {
+  const { conn, getWs } = makeConnection({});
+  conn.connect();
+  await waitForOpen();
+  conn.send(ack(1));
+  conn.send({ type: "agent:status", agentId: "agent-1", status: "active", launchId: "l-1", daemonInstanceId: "d-1", clientSeq: 1 });
+  conn.send(catalog(1));
+  // Replaces the earlier status and takes its own (later) position.
+  conn.send({ type: "agent:status", agentId: "agent-1", status: "inactive", launchId: "l-1", daemonInstanceId: "d-1", clientSeq: 2 });
+  conn.send(ack(2));
+  sendReady(conn);
+  assert.deepEqual(sentFrames(getWs()).map((frame) => [frame.type, frame.seq ?? frame.n ?? null]), [
+    ["ready", null],
+    ["agent:deliver:ack", 1],
+    ["machine:runtime_models:catalog", 1],
+    ["agent:status", null],
+    ["agent:deliver:ack", 2],
+  ]);
+});
+
+test("#185: a sender's onLeave runs after every held frame is written, so a send from it cannot overtake one", async () => {
+  const { conn, getWs } = makeConnection({});
+  conn.connect();
+  await waitForOpen();
+  conn.send(catalog(1), () => conn.send(catalog(99)));
+  conn.send(catalog(2));
+  sendReady(conn);
+  assert.deepEqual(sentFrames(getWs()).map((frame) => frame.n ?? null), [null, 1, 2, 99]);
+});
+
+test("#185: the hold is bounded by count; full, the oldest frame not carried across a reconnect is dropped, counted and told", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getWs } = makeConnection({ onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const fates: string[] = [];
+  conn.send(ack(1));
+  conn.send(catalog(0), (fate) => fates.push(`0:${fate}`));
+  for (let n = 1; n < PRE_READY_HOLD_MAX_FRAMES - 1; n += 1) conn.send(catalog(n));
+  assert.equal(conn.heldFrameCount, PRE_READY_HOLD_MAX_FRAMES);
+  assert.equal(fates.length, 0);
+  conn.send(catalog(PRE_READY_HOLD_MAX_FRAMES), (fate) => fates.push(`last:${fate}`));
+  assert.equal(conn.heldFrameCount, PRE_READY_HOLD_MAX_FRAMES, "never more than the bound");
+  assert.deepEqual(fates, ["0:dropped"], "the oldest droppable one, told at once");
+  const full = traces.filter((trace) => trace.name === "daemon.connection.outbound_dropped" && trace.attrs?.reason === "pre_ready_hold_full");
+  assert.deepEqual(full.map((trace) => [trace.attrs?.outbound_message_kind, trace.attrs?.message_count]), [["machine:runtime_models:catalog", 1]]);
+
+  sendReady(conn);
+  const frames = sentFrames(getWs());
+  assert.equal(frames.length, PRE_READY_HOLD_MAX_FRAMES + 1);
+  assert.deepEqual([frames[1]?.type, frames[1]?.seq], ["agent:deliver:ack", 1], "the carried ack survived, still first");
+  assert.equal(frames[2]?.n, 1, "catalog 0 was the one dropped");
+  assert.equal(frames.at(-1)?.n, PRE_READY_HOLD_MAX_FRAMES);
+  assert.deepEqual(fates, ["0:dropped", "last:sent"]);
+});
+
+test("#185: full of carried frames only, the oldest carried one goes", async () => {
+  const { conn, getWs } = makeConnection({});
+  conn.connect();
+  await waitForOpen();
+  for (let seq = 1; seq <= PRE_READY_HOLD_MAX_FRAMES + 2; seq += 1) conn.send(ack(seq));
+  assert.equal(conn.heldFrameCount, PRE_READY_HOLD_MAX_FRAMES);
+  sendReady(conn);
+  const seqs = sentFrames(getWs()).slice(1).map((frame) => frame.seq);
+  assert.equal(seqs[0], 3);
+  assert.equal(seqs.at(-1), PRE_READY_HOLD_MAX_FRAMES + 2);
+});
+
+test("#185: the hold is bounded by bytes too; a single frame over the bound is kept alone", async () => {
+  const { conn, getWs } = makeConnection({});
+  conn.connect();
+  await waitForOpen();
+  const big = (n: number) => ({ type: "machine:runtime_models:catalog", n, pad: "x".repeat(PRE_READY_HOLD_MAX_BYTES / 3) } as unknown as MachineToServerMessage);
+  conn.send(big(1));
+  conn.send(big(2));
+  assert.equal(conn.heldFrameCount, 2);
+  conn.send(big(3));
+  assert.equal(conn.heldFrameCount, 2, "three would be over the byte bound: the oldest went");
+  conn.send({ type: "machine:runtime_models:catalog", n: 4, pad: "x".repeat(PRE_READY_HOLD_MAX_BYTES + 1) } as unknown as MachineToServerMessage);
+  assert.equal(conn.heldFrameCount, 1, "the oversized frame alone");
+  sendReady(conn);
+  assert.deepEqual(sentFrames(getWs()).map((frame) => frame.n ?? null), [null, 4]);
+});
+
+test("#185: a socket that closes before its ready keeps the carried frames for the next one and drops the rest, counted", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getAllWs } = makeConnection({ minReconnectDelayMs: 1, onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const fates: string[] = [];
+  conn.send(ack(1));
+  conn.send(catalog(1), (fate) => fates.push(fate));
+  conn.send(upgradeDone());
+  conn.send({ type: "machine:workers:snapshot", snapshot: {} } as unknown as MachineToServerMessage);
+  getAllWs()[0]!.serverClose(1006);
+  assert.deepEqual(fates, ["dropped"]);
+  assert.equal(conn.heldFrameCount, 2);
+  const closed = traces.filter((trace) => trace.name === "daemon.connection.outbound_dropped" && trace.attrs?.reason === "closed_before_ready");
+  assert.deepEqual(closed.map((trace) => [trace.attrs?.outbound_message_kind, trace.attrs?.message_count]).sort(), [
+    ["machine:runtime_models:catalog", 1], ["machine:workers:snapshot", 1],
+  ]);
+  assert.deepEqual(getAllWs()[0]!.sent, [], "nothing reached the closed socket");
+
+  // No socket: a carried type is held; anything else is dropped as before.
+  assert.equal(conn.send(ack(2)), "held");
+  assert.equal(conn.send(catalog(2)), "dropped");
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const next = getAllWs()[1]!;
+  assert.ok(next, "reconnected");
+  assert.deepEqual(next.sent, [], "still held on the new socket until its ready");
+  sendReady(conn);
+  assert.deepEqual(sentFrames(next).map((frame) => [frame.type, frame.seq ?? null]), [
+    ["ready", null],
+    ["agent:deliver:ack", 1],
+    ["computer:upgrade:done", null],
+    ["agent:deliver:ack", 2],
+  ]);
+});
+
+test("#185: a close after the ready finds nothing held; disconnect() drops what is held, counted", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getWs } = makeConnection({ onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const fates: string[] = [];
+  conn.send(ack(1), (fate) => fates.push(fate));
+  conn.send(catalog(1), (fate) => fates.push(fate));
+  conn.disconnect();
+  assert.deepEqual(fates, ["dropped", "dropped"], "the carried ones too: the daemon is stopping");
+  assert.equal(conn.heldFrameCount, 0);
+  const dropped = traces.filter((trace) => trace.name === "daemon.connection.outbound_dropped" && trace.attrs?.reason === "disconnect_requested");
+  assert.equal(dropped.length, 2);
+  assert.deepEqual(getWs().sent, []);
+});
+
+test("#185: the daemon's pre-ready list holds none of the latest-per-agent types and carries no allowed type", () => {
+  for (const type of ["agent:status", "agent:activity", "agent:runtime:ready", "agent:credential:restored"] as const) {
+    assert.equal(DAEMON_PRE_READY_ALLOWED_FRAME_TYPES.has(type), false, type);
+  }
+  for (const type of PRE_READY_CARRIED_FRAME_TYPES) assert.equal(DAEMON_PRE_READY_ALLOWED_FRAME_TYPES.has(type), false, type);
+  assert.ok(DAEMON_PRE_READY_ALLOWED_FRAME_TYPES.has("ready"));
+});
+
+test("#185: a write that throws during the flush drops what was not written and tells its sender", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getWs } = makeConnection({ onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const fates: string[] = [];
+  conn.send(catalog(1), (fate) => fates.push(`1:${fate}`));
+  conn.send(catalog(2), (fate) => fates.push(`2:${fate}`));
+  const ws = getWs();
+  const realSend = ws.send.bind(ws);
+  ws.send = (data: string) => {
+    if ((JSON.parse(data) as { n?: number }).n === 2) throw new Error("EPIPE");
+    realSend(data);
+  };
+  sendReady(conn);
+  assert.deepEqual(sentFrames(ws).map((frame) => frame.n ?? null), [null, 1]);
+  assert.deepEqual(fates.sort(), ["1:sent", "2:dropped"]);
+  assert.ok(traces.some((trace) => trace.name === "daemon.connection.outbound_dropped" && trace.attrs?.reason === "flush_failed"));
+  assert.equal(conn.heldFrameCount, 0);
+});
+
+test("#185: a write that throws mid-flush keeps the unwritten carried frames, in order, for the next socket; the rest is dropped and told", async () => {
+  const traces: Array<{ name: string; attrs?: Record<string, unknown> }> = [];
+  const { conn, getWs, getAllWs } = makeConnection({ minReconnectDelayMs: 1, onTraceEvent: (name, attrs) => traces.push({ name, attrs }) });
+  conn.connect();
+  await waitForOpen();
+  const fates: string[] = [];
+  const told = (label: string) => (fate: string) => fates.push(`${label}:${fate}`);
+  conn.send(ack(1), told("ack1"));
+  conn.send(catalog(1), told("catalog1"));
+  conn.send(ack(2), told("ack2"));
+  conn.send(catalog(2), told("catalog2"));
+  conn.send(upgradeDone(), told("done"));
+  conn.send(ack(3), told("ack3"));
+  const first = getWs();
+  const realSend = first.send.bind(first);
+  first.send = (data: string) => {
+    if ((JSON.parse(data) as { seq?: number }).seq === 2) throw new Error("EPIPE");
+    realSend(data);
+  };
+  sendReady(conn);
+  assert.deepEqual(sentFrames(first).map((frame) => [frame.type, frame.seq ?? frame.n ?? null]), [
+    ["ready", null], ["agent:deliver:ack", 1], ["machine:runtime_models:catalog", 1],
+  ]);
+  assert.deepEqual(fates.sort(), ["ack1:sent", "catalog1:sent", "catalog2:dropped"], "the kept ones have not left yet");
+  assert.equal(conn.heldFrameCount, 3);
+  const failed = traces.filter((trace) => trace.name === "daemon.connection.outbound_dropped" && trace.attrs?.reason === "flush_failed");
+  assert.deepEqual(failed.map((trace) => [trace.attrs?.outbound_message_kind, trace.attrs?.message_count]), [["machine:runtime_models:catalog", 1]]);
+
+  first.serverClose(1006);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const next = getAllWs()[1]!;
+  assert.ok(next, "reconnected");
+  assert.deepEqual(next.sent, [], "held until the new socket's ready");
+  fates.length = 0;
+  sendReady(conn);
+  assert.deepEqual(sentFrames(next).map((frame) => [frame.type, frame.seq ?? null]), [
+    ["ready", null], ["agent:deliver:ack", 2], ["computer:upgrade:done", null], ["agent:deliver:ack", 3],
+  ]);
+  assert.deepEqual(fates, ["ack2:sent", "done:sent", "ack3:sent"]);
+  assert.equal(conn.heldFrameCount, 0);
+});
+
+test("#185: after disconnect() a carried type is not held: there is no next socket", async () => {
+  const { conn } = makeConnection({});
+  conn.connect();
+  await waitForOpen();
+  conn.disconnect();
+  assert.equal(conn.send(ack(1)), "dropped");
+  assert.equal(conn.heldFrameCount, 0);
 });

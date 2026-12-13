@@ -125,3 +125,91 @@ function normalizeObjectStoreWorkspaceRelativePath(relativePath: unknown): strin
     "MIGRATION_OBJECT_STORE_UNSAFE_PATH",
   );
 }
+
+/** One path in the summary's `includedLargest`. */
+export interface AgentMigrationIncludedPathSize {
+  path: string;
+  bytes: number;
+  fileCount: number;
+}
+
+/** Top-level paths `includedLargest` names at most; the rest of its room goes one level inside the largest. */
+const INCLUDED_LARGEST_TOP_LEVEL = 5;
+/** Distinct second-level paths counted at most (a flat folder of many files cannot grow the map without bound). */
+const INCLUDED_SECOND_LEVEL_MAX_KEYS = 50_000;
+const ACCOUNTING_OTHER = "other/";
+
+/**
+ * Bytes and files that moved, per top-level path and per path one level
+ * deeper (`work/x/`, `work/file`), for the summary's `includedLargest`: the
+ * agent learns what a move carried (Kirby, #wg-agent-migration:#32: 10 GB
+ * moved for days and nobody knew what). Fed once per packed file.
+ */
+export class AgentMigrationIncludedPathTally {
+  private readonly topLevel = new Map<string, { bytes: number; fileCount: number }>();
+  private readonly secondLevel = new Map<string, { bytes: number; fileCount: number }>();
+
+  add(relativePath: string, bytes: number): void {
+    const topLevelPath = agentMigrationTopLevelPath(relativePath);
+    addSize(this.topLevel, topLevelPath, bytes);
+    if (!topLevelPath.endsWith("/")) return;
+    const rest = relativePath.slice(topLevelPath.length);
+    const slashIndex = rest.indexOf("/");
+    const secondLevelPath = `${topLevelPath}${slashIndex === -1 ? rest : rest.slice(0, slashIndex + 1)}`;
+    if (!rest || (!this.secondLevel.has(secondLevelPath) && this.secondLevel.size >= INCLUDED_SECOND_LEVEL_MAX_KEYS)) return;
+    addSize(this.secondLevel, secondLevelPath, bytes);
+  }
+
+  /**
+   * The largest top-level paths (at most INCLUDED_LARGEST_TOP_LEVEL), then
+   * the largest paths inside the largest top-level directory, up to `limit`
+   * in all, by bytes. A name that looks like a secret (.env, *token*, ...)
+   * is counted under `other/` (`work/other/` one level down), as in the
+   * too-large error's names.
+   */
+  largest(limit: number): AgentMigrationIncludedPathSize[] {
+    const top = rankSizes(maskSensitive(this.topLevel, ""), Math.min(limit, INCLUDED_LARGEST_TOP_LEVEL));
+    const biggest = top[0];
+    if (!biggest || !biggest.path.endsWith("/") || biggest.path === ACCOUNTING_OTHER) return top;
+    const inside = new Map<string, { bytes: number; fileCount: number }>();
+    for (const [secondLevelPath, size] of this.secondLevel) {
+      if (secondLevelPath.startsWith(biggest.path)) inside.set(secondLevelPath, size);
+    }
+    return [...top, ...rankSizes(maskSensitive(inside, biggest.path), limit - top.length)];
+  }
+}
+
+function addSize(sizes: Map<string, { bytes: number; fileCount: number }>, key: string, bytes: number): void {
+  const size = sizes.get(key);
+  if (size) {
+    size.bytes += bytes;
+    size.fileCount += 1;
+  } else {
+    sizes.set(key, { bytes, fileCount: 1 });
+  }
+}
+
+function maskSensitive(
+  sizes: ReadonlyMap<string, { bytes: number; fileCount: number }>,
+  parent: string,
+): Map<string, { bytes: number; fileCount: number }> {
+  const masked = new Map<string, { bytes: number; fileCount: number }>();
+  for (const [key, size] of sizes) {
+    const name = key.slice(parent.length);
+    const shown = isSensitiveAccountingPath(name) ? `${parent}${ACCOUNTING_OTHER}` : key;
+    const total = masked.get(shown) ?? { bytes: 0, fileCount: 0 };
+    masked.set(shown, { bytes: total.bytes + size.bytes, fileCount: total.fileCount + size.fileCount });
+  }
+  return masked;
+}
+
+function rankSizes(
+  sizes: ReadonlyMap<string, { bytes: number; fileCount: number }>,
+  limit: number,
+): AgentMigrationIncludedPathSize[] {
+  if (limit <= 0) return [];
+  return [...sizes]
+    .sort((left, right) => right[1].bytes - left[1].bytes || left[0].localeCompare(right[0]))
+    .slice(0, limit)
+    .map(([accountingPath, size]) => ({ path: accountingPath, bytes: size.bytes, fileCount: size.fileCount }));
+}

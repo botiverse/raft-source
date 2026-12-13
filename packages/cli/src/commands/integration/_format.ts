@@ -10,14 +10,17 @@ import type {
   AppSetupState,
 } from "@botiverse/raft-shared";
 import {
+  quoteAgentOneLineText,
   AGENT_BODY_CONTINUATION_PREFIX,
   AGENT_LOGIN_INTEGRATION_INVENTORY_PROJECTION,
   foldAgentOneLineText,
+  indentAgentBodyContinuationLines,
   formatAppResultLines,
   replaceAgentLineBreaks,
   formatManagedMcpAccountLabel,
   formatManagedMcpPromptName,
   formatManagedMcpWhoCanConnect,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 export interface RegisteredIntegrationService {
@@ -144,7 +147,7 @@ function mcpAppNextStep(app: IntegrationMcpApp): string {
   if (app.state === "ready" && mcpAppGranted(app)) {
     return "call its MCP tools from your runtime; they are in your tool list (if not yet, use raft_app_tools / raft_app_call)";
   }
-  const login = `raft integration login --service ${JSON.stringify(app.id)} --target <channel-or-thread>`;
+  const login = `raft integration login --service ${quoteAgentOneLineText(app.id)} --target <channel-or-thread>`;
   if (!mcpAppGranted(app)) {
     return `run \`${login}\` to post a request card in that conversation for a person who can grant you this App; use its tools after they have`;
   }
@@ -159,15 +162,15 @@ function mcpAppNextStep(app: IntegrationMcpApp): string {
 export function mcpAppIsNotAgentLoginMessage(app: IntegrationMcpApp, command: string): string {
   // App and tool names reach the model quoted on one line (formatManagedMcpPromptName).
   return `${formatManagedMcpPromptName(app.name)} is an MCP App (type: MCP), not an Agent Login service: \`raft integration ${command}\` does not apply to it. `
-    + `It is used through the MCP tools it gives your runtime. State: ${MCP_APP_STATE_LABEL[app.state] ?? app.state}; next: ${mcpAppNextStep(app)}.`;
+    + `It is used through the MCP tools it gives your runtime. State: ${MCP_APP_STATE_LABEL[app.state] ?? oneLineValue(app.state)}; next: ${mcpAppNextStep(app)}.`;
 }
 
 function pushMcpAppBlock(lines: string[], app: IntegrationMcpApp): void {
   lines.push(`- ${foldAgentOneLineText(app.name)}`);
   lines.push("  type: MCP");
-  lines.push(`  id: ${app.id}`);
-  if (app.grant !== undefined) lines.push(`  grant: ${MCP_APP_GRANT_LABEL[app.grant] ?? app.grant}`);
-  lines.push(`  state: ${MCP_APP_STATE_LABEL[app.state] ?? app.state}`);
+  lines.push(`  id: ${oneLineValue(app.id)}`);
+  if (app.grant !== undefined) lines.push(`  grant: ${MCP_APP_GRANT_LABEL[app.grant] ?? oneLineValue(app.grant)}`);
+  lines.push(`  state: ${MCP_APP_STATE_LABEL[app.state] ?? oneLineValue(app.state)}`);
   if (app.account) lines.push(`  account: ${formatManagedMcpAccountLabel(app.account)}`);
   if (app.state !== "ready" && app.state !== "disabled" && app.membersCanConnect !== undefined) {
     lines.push(`  members can connect: ${app.membersCanConnect ? "yes" : "no"}`);
@@ -176,7 +179,7 @@ function pushMcpAppBlock(lines: string[], app: IntegrationMcpApp): void {
   const shown = app.toolNames.slice(0, 10).map(formatManagedMcpPromptName);
   const more = app.toolNames.length - shown.length;
   lines.push(`  tools: ${app.toolCount}${shown.length > 0 ? ` (${shown.join(", ")}${more > 0 ? `, +${more} more` : ""})` : ""}`);
-  if (app.homepageUrl) lines.push(`  homepage: ${app.homepageUrl}`);
+  if (app.homepageUrl) lines.push(`  homepage: ${foldAgentOneLineText(app.homepageUrl)}`);
   if (app.description) lines.push(`  description: ${foldAgentOneLineText(app.description)}`);
   lines.push(`  next: ${mcpAppNextStep(app)}`);
 }
@@ -236,26 +239,26 @@ function pushServiceBlock(
   active: ActiveAgentLogin | undefined,
 ): void {
   lines.push(`- ${foldAgentOneLineText(service.name)}`);
-  lines.push(`  service: ${service.clientId}`);
+  lines.push(`  service: ${oneLineValue(service.clientId)}`);
   lines.push(`  id: ${service.id}`);
   lines.push(`  session: ${active ? "active login" : "not logged in"}`);
-  lines.push(`  return URL: ${formatMaybe(service.returnUrl)}`);
+  lines.push(`  return URL: ${foldAgentOneLineText(formatMaybe(service.returnUrl))}`);
   if (service.agentManifestUrl) {
-    lines.push(`  agent behavior manifest: ${service.agentManifestUrl}`);
-    lines.push(`  local CLI env: raft integration env --service ${JSON.stringify(service.clientId)}`);
-    lines.push(`  for login_with_raft HTTP API action manifests: raft integration invoke --service ${JSON.stringify(service.clientId)} --list-actions`);
+    lines.push(`  agent behavior manifest: ${foldAgentOneLineText(service.agentManifestUrl)}`);
+    lines.push(`  local CLI env: raft integration env --service ${quoteAgentOneLineText(service.clientId)}`);
+    lines.push(`  for login_with_raft HTTP API action manifests: raft integration invoke --service ${quoteAgentOneLineText(service.clientId)} --list-actions`);
   }
   if (service.setup) {
     lines.push(`  installation setup: ${service.setup.status}`);
-    if (service.setup.url) lines.push(`  setup link for a Server administrator: ${service.setup.url}`);
+    if (service.setup.url) lines.push(`  setup link for a Server administrator: ${foldAgentOneLineText(service.setup.url)}`);
   } else if (service.setupUrl) lines.push("  post-install setup: required");
-  if (service.homepageUrl) lines.push(`  homepage: ${service.homepageUrl}`);
+  if (service.homepageUrl) lines.push(`  homepage: ${foldAgentOneLineText(service.homepageUrl)}`);
   if (service.description) lines.push(`  description: ${foldAgentOneLineText(service.description)}`);
   // Contract rev3.1 §4b: the `official` mark is platform-set, never app-supplied, and
   // the list shows installed services only. Ordinary services print neither line.
   if (service.official === true) lines.push("  official: yes (set by the platform, never by the app)");
   if (service.official === true && service.purpose && service.purpose.trim()) lines.push(`  purpose: ${service.purpose.trim()}`);
-  if (!active) lines.push(`  next: raft integration login --service ${JSON.stringify(service.clientId)}`);
+  if (!active) lines.push(`  next: raft integration login --service ${quoteAgentOneLineText(service.clientId)}`);
 }
 
 export const formatIntegrationList = axSurface(
@@ -295,15 +298,15 @@ export const formatIntegrationList = axSurface(
   } else {
     for (const login of visibleActiveLogins) {
       lines.push(`- ${foldAgentOneLineText(login.name)}`);
-      lines.push(`  service: ${login.clientId}`);
+      lines.push(`  service: ${oneLineValue(login.clientId)}`);
       lines.push(`  grant id: ${login.id}`);
       lines.push("  session: active login");
       lines.push(`  scopes: ${login.scopes.length > 0 ? login.scopes.join(", ") : "-"}`);
-      lines.push(`  return URL: ${formatMaybe(login.returnUrl)}`);
+      lines.push(`  return URL: ${foldAgentOneLineText(formatMaybe(login.returnUrl))}`);
       if (login.agentManifestUrl) {
-        lines.push(`  agent behavior manifest: ${login.agentManifestUrl}`);
-        lines.push(`  local CLI env: raft integration env --service ${JSON.stringify(login.clientId)}`);
-        lines.push(`  for login_with_raft HTTP API action manifests: raft integration invoke --service ${JSON.stringify(login.clientId)} --list-actions`);
+        lines.push(`  agent behavior manifest: ${foldAgentOneLineText(login.agentManifestUrl)}`);
+        lines.push(`  local CLI env: raft integration env --service ${quoteAgentOneLineText(login.clientId)}`);
+        lines.push(`  for login_with_raft HTTP API action manifests: raft integration invoke --service ${quoteAgentOneLineText(login.clientId)} --list-actions`);
       }
       lines.push(`  created: ${login.createdAt}`);
     }
@@ -333,7 +336,8 @@ export const formatIntegrationList = axSurface(
  */
 export const formatIntegrationMcpLoginOutcome = axSurface(
   "raft integration login on an MCP App: the server's answer (request card posted or reused, already usable, or rerun with --target), with the next step.",
-  (message: string) => message,
+  // The Server's sentence, with an App's name in it: a later line stands behind the gutter.
+  (message: string) => indentAgentBodyContinuationLines(message),
   {
     examples: [{ args: ["\"Team Notion\" is an MCP App, used through its MCP tools rather than Agent Login. A request card was posted to #apps for a person who can connect it. When they grant it, a reply in the card's thread @mentions you: call its MCP tools then, not before (if they are not in your tool list yet, use raft_app_tools / raft_app_call)."] }],
   },
@@ -345,17 +349,17 @@ export const formatIntegrationLogin = axSurface(
   if (data.status === "install_required") {
     const lines = [
       `Marketplace install required: ${foldAgentOneLineText(data.service.name)}`,
-      `service: ${data.service.clientId}`,
+      `service: ${oneLineValue(data.service.clientId)}`,
       `id: ${data.service.id}`,
-      `server: ${data.installation?.serverName ?? "-"}`,
+      `server: ${data.installation?.serverName ? foldAgentOneLineText(data.installation.serverName) : "-"}`,
       `scopes: ${data.scopes.length > 0 ? data.scopes.join(", ") : "-"}`,
       `next action: ${data.nextAction ?? "install_from_marketplace"}`,
-      `marketplace: ${data.installation?.marketplaceUrl ?? "-"}`,
+      `marketplace: ${foldAgentOneLineText(data.installation?.marketplaceUrl ?? "-")}`,
     ];
     if (data.service.setupUrl) lines.push("post-install configuration is required; an administrator can continue from the installed App details");
     if (data.installation?.actionCardMessageId) {
       lines.push(`install card: ${data.installation.actionCardMessageId}`);
-      lines.push(`target: ${data.installation.target ?? "-"}`);
+      lines.push(`target: ${raftOneLineValue(data.installation.target ?? "-")}`);
       lines.push("next: ask a server owner/admin to install the app with this card; when they do, a reply in the card's thread @mentions you; then rerun this command");
     } else {
       lines.push("install card: not posted");
@@ -367,14 +371,14 @@ export const formatIntegrationLogin = axSurface(
   if (data.status === "approval_required") {
     const lines = [
       `Human approval required: ${foldAgentOneLineText(data.service.name)}`,
-      `service: ${data.service.clientId}`,
+      `service: ${oneLineValue(data.service.clientId)}`,
       `id: ${data.service.id}`,
       `scopes: ${data.scopes.length > 0 ? data.scopes.join(", ") : "-"}`,
       `request id: ${data.approval?.requestId ?? data.requestId}`,
     ];
     if (data.approval?.actionCardMessageId) {
       lines.push(`approval card: ${data.approval.actionCardMessageId}`);
-      lines.push(`target: ${data.approval.target ?? "-"}`);
+      lines.push(`target: ${raftOneLineValue(data.approval.target ?? "-")}`);
       lines.push("next: ask a server owner/admin to approve the card; when they do, a reply in the card's thread @mentions you; then rerun this command");
     } else {
       lines.push("approval card: not posted");
@@ -386,20 +390,20 @@ export const formatIntegrationLogin = axSurface(
   const verb = "Raft grant active";
   const lines = [
     `${verb}: ${foldAgentOneLineText(data.service.name)}`,
-    `service: ${data.service.clientId}`,
+    `service: ${oneLineValue(data.service.clientId)}`,
     `id: ${data.service.id}`,
     `scopes: ${data.scopes.length > 0 ? data.scopes.join(", ") : "-"}`,
-    `return URL: ${formatMaybe(data.service.returnUrl)}`,
+    `return URL: ${foldAgentOneLineText(formatMaybe(data.service.returnUrl))}`,
   ];
   if (data.service.agentManifestUrl) {
-    lines.push(`agent behavior manifest: ${data.service.agentManifestUrl}`);
-    lines.push(`local CLI env: raft integration env --service ${JSON.stringify(data.service.clientId)}`);
-    lines.push(`for login_with_raft HTTP API action manifests: raft integration invoke --service ${JSON.stringify(data.service.clientId)} --list-actions`);
+    lines.push(`agent behavior manifest: ${foldAgentOneLineText(data.service.agentManifestUrl)}`);
+    lines.push(`local CLI env: raft integration env --service ${quoteAgentOneLineText(data.service.clientId)}`);
+    lines.push(`for login_with_raft HTTP API action manifests: raft integration invoke --service ${quoteAgentOneLineText(data.service.clientId)} --list-actions`);
   }
   lines.push("grant: this agent is authorized in Raft; application authentication has not been verified");
   if (data.service.setup) {
     lines.push(`installation setup: ${data.service.setup.status}`);
-    if (data.service.setup.url) lines.push(`setup link for a Server administrator: ${data.service.setup.url}`);
+    if (data.service.setup.url) lines.push(`setup link for a Server administrator: ${foldAgentOneLineText(data.service.setup.url)}`);
   }
   lines.push("identity: run `raft profile show` if the service or human asks for your Raft Agent identity card");
   if (data.session) {
@@ -408,12 +412,12 @@ export const formatIntegrationLogin = axSurface(
       : "session: callback cookies stored for this agent; application authentication unverified");
     if (data.session.path) lines.push(`session store: ${data.session.path}`);
     lines.push(data.session.authentication === "verified"
-      ? `next: use \`raft integration invoke --service ${JSON.stringify(data.service.clientId)} --list-actions\` for login_with_raft HTTP API action manifests`
-      : `next: use \`raft integration invoke --service ${JSON.stringify(data.service.clientId)} --list-actions\` only for login_with_raft HTTP API action manifests; for session-cookie services, verify authentication with a documented read-only service check before use`);
+      ? `next: use \`raft integration invoke --service ${quoteAgentOneLineText(data.service.clientId)} --list-actions\` for login_with_raft HTTP API action manifests`
+      : `next: use \`raft integration invoke --service ${quoteAgentOneLineText(data.service.clientId)} --list-actions\` only for login_with_raft HTTP API action manifests; for session-cookie services, verify authentication with a documented read-only service check before use`);
   } else if (!data.service.returnUrl?.trim()) {
     // A token-only App: no redirect URL, so there is no sign-in to hand off to.
     lines.push("session: none; this App has no return URL, so it takes no sign-in (a token-only App)");
-    lines.push(`next: for its agent tokens use \`raft integration token --service ${JSON.stringify(data.service.clientId)} --exec <program>\``);
+    lines.push(`next: for its agent tokens use \`raft integration token --service ${quoteAgentOneLineText(data.service.clientId)} --exec <program>\``);
   } else {
     lines.push("session: no service callback session was established; Raft grant is active");
     lines.push("next: follow the service documentation to establish and verify application authentication");
@@ -427,6 +431,7 @@ export const formatIntegrationLogin = axSurface(
 
 // --- v1 invoke error/receipt surfaces (moved from invokeV1.ts, error-face AX coverage) ---
 import type { IntegrationActionReceiptV1, IntegrationErrorV1 } from "./invokeV1";
+import { oneLineValue } from "../../core/outsideText";
 
 // An App's answer under `result:`, every line behind `  │ `: the shared
 // formatAppResultLines (the SDK prints an answer through the same function);
@@ -441,7 +446,7 @@ export const formatIntegrationReceiptV1 = axSurface(
   }): string => {
   const lines = [
     `Action receipt: ${input.receipt.operation.status}`,
-    `service: ${input.receipt.target.service_id}`,
+    `service: ${oneLineValue(input.receipt.target.service_id)}`,
     `action: ${input.receipt.action.name}`,
     `effect: ${input.receipt.action.effect}`,
     `receipt id: ${input.receipt.receipt_id}`,
@@ -505,9 +510,10 @@ export const formatIntegrationErrorV1 = axSurface(
   (error: IntegrationErrorV1, receipt?: IntegrationActionReceiptV1): string => {
     const base = (() => {
   return [
-    `Error: ${error.message}`,
+    // The sentence may name a path built from an App's manifest or answer (a readback pointer, a key of its response): one line, like the path below.
+    `Error: ${foldAgentOneLineText(error.message)}`,
     `Code: ${error.code}`,
-    `Service: ${error.service_id}`,
+    `Service: ${oneLineValue(error.service_id)}`,
     `Action: ${error.action ?? "-"}`,
     `Effect: ${error.effect ?? "-"}`,
     `Fault domain: ${error.fault_domain}`,
@@ -518,11 +524,12 @@ export const formatIntegrationErrorV1 = axSurface(
     `Transport: ${error.evidence.transport}`,
     `Response schema: ${error.evidence.response_schema}`,
     `Readback: ${error.evidence.readback}`,
-    `Schema path: ${error.schema_path ?? "-"}`,
+    `Schema path: ${error.schema_path ? foldAgentOneLineText(error.schema_path) : "-"}`,
     `HTTP status: ${error.http_status ?? "-"}`,
-    `Request id: ${error.request_id ?? "-"}`,
+    `Request id: ${error.request_id ? foldAgentOneLineText(error.request_id) : "-"}`,
     ...notVerifiedLines(error.not_verified),
-    `Next action: ${error.next_action}`,
+    // The CLI's own sentence, around a value of the Server's or of the App's host (an approval request's id, a Retry-After header, a schema path): on one line.
+    `Next action: ${replaceAgentLineBreaks(error.next_action, " ")}`,
   ].join("\n");
 })();
     return base + (receipt ? `\nReceipt:\n${formatIntegrationReceiptV1({ receipt })}` : "");
@@ -567,7 +574,7 @@ export const formatIntegrationErrorV1 = axSurface(
 );
 
 export const formatIntegrationTokenReceiverOutput = axSurface(
-  "JWT-redacted output forwarded from the caller-selected receiving process.",
+  "JWT-redacted output forwarded from the caller-selected receiving process, each line behind the `  │ ` gutter.",
   (redactedOutput: string) => redactedOutput,
   { examples: [{ args: ["receiver result: <redacted>"] }] },
 );
@@ -577,6 +584,17 @@ export const formatIntegrationTokenReceipt = axSurface(
   (result: { audience: string; expiresAt: string }) =>
     `Agent JWT delivered for ${result.audience}; expires ${result.expiresAt}. Service authentication is determined by the receiver.`,
   { examples: [{ args: [{ audience: "example-service", expiresAt: "2026-10-05T00:05:00Z" }] }] },
+);
+
+/**
+ * `raft integration token --exec --stdout-file`'s one stdout line: where the receiving program's stdout went. The path
+ * is resolved from the working directory, so it is folded onto one line.
+ */
+export const formatIntegrationTokenStdoutFile = axSurface(
+  "raft integration token --stdout-file stdout line: the file the receiving program's redacted stdout was written to, and its size.",
+  (saved: { path: string; bytes: number }) =>
+    `child stdout written to ${oneLineValue(saved.path)} (${saved.bytes} ${saved.bytes === 1 ? "byte" : "bytes"})`,
+  { examples: [{ args: [{ path: "/work/result.json", bytes: 42 }] }] },
 );
 
 /**

@@ -1,0 +1,36 @@
+{
+  "formatVersion": 1,
+  "id": "done_request_dm_storage_frontier",
+  "rule": "done_request",
+  "title": "A DM row goes to the same endpoint as a channel row",
+  "why": "DMs and channels share POST /api/channels/inbox/done.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxStore.ts (markDone)",
+      "packages/web/src/store/inboxActivityWrites.ts (markDoneOnServer)"
+    ],
+    "app": [
+      "botiverse/mobile#3247 (Done request with the storage frontier)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "dm",
+      "id": "dm-1",
+      "doneFrontierSeq": "7"
+    }
+  },
+  "steps": [],
+  "expect": {
+    "request": {
+      "method": "POST",
+      "path": "/api/channels/inbox/done",
+      "body": {
+        "channelId": "dm-1",
+        "throughActivitySeq": "7",
+        "frontierSpace": "storage"
+      }
+    }
+  }
+}

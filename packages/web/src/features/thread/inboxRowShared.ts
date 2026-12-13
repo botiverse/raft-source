@@ -30,7 +30,7 @@ export function activityMentionsOnly(filter: InboxFilter): boolean {
 
 export const UNREAD_BODY_CLASS = "group-data-[unread=true]/inbox-item:text-foreground";
 
-// A phone's swipeable row (useRowSwipe): the row's box, its divider and its
+// A touch screen's swipeable row (useRowSwipe): the row's box, its divider and its
 // pressed fill stay put while its parts slide left by `--row-swipe-reveal`
 // (its end buttons) or right by `--row-swipe-reveal-start` (its start
 // button), so the dividers between rows (raft-ui draws them on the row after
@@ -87,7 +87,7 @@ export const SWIPE_START_BUTTON_CLASS = [
 /** The start button's icon over its word, 72px wide whatever the button's width. */
 export const SWIPE_START_LABEL_CLASS = "flex w-[72px] shrink-0 flex-col items-center gap-1 [&>svg]:size-[18px] [&>svg]:shrink-0";
 
-/** A phone row's swipe: whether it is the open one, and what its buttons do. */
+/** A touch screen row's swipe: whether it is the open one, and what its buttons do. */
 export type RowSwipeProps = {
   open: boolean;
   onOpenChange: (key: string, open: boolean) => void;
@@ -95,19 +95,31 @@ export type RowSwipeProps = {
 };
 
 /**
- * A phone's Mark as Done (raft-design #776): visually hidden (`sr-only`) and
- * shown while it holds keyboard focus, so focus never lands on something
- * invisible. It shows where a hover reveal does, over the end of the row on
- * the canvas, so the row keeps its height. `sr-only` is already absolute;
- * keyboard focus only undoes its clipping and 1px box.
+ * A touch screen's Mark as Done (raft-design #776; at any width since
+ * #proj-mobile:#481): only on a touch screen (`pointer: coarse`), and there
+ * visually hidden (`sr-only`) and shown while it holds keyboard focus, so
+ * focus never lands on something invisible. It shows where a hover reveal
+ * does, over the end of the row on the canvas, so the row keeps its height.
+ * `sr-only` is already absolute; keyboard focus only undoes its clipping and
+ * 1px box.
  */
-export const PHONE_DONE_ACTIONS_CLASS = [
-  "sr-only",
+export const TOUCH_DONE_ACTIONS_CLASS = [
+  "hidden pointer-coarse:flex sr-only",
   "has-[:focus-visible]:top-1/2 has-[:focus-visible]:right-0 has-[:focus-visible]:-translate-y-1/2",
   "has-[:focus-visible]:m-0 has-[:focus-visible]:size-auto has-[:focus-visible]:overflow-visible",
   "has-[:focus-visible]:whitespace-normal has-[:focus-visible]:[clip-path:none] has-[:focus-visible]:[clip:auto]",
   "has-[:focus-visible]:bg-layer-canvas",
 ].join(" ");
+
+/**
+ * An Activity row's InboxItemContent: on a touch screen it keeps no room at its
+ * end for a resting Mark as Done, since it has none there (TOUCH_DONE_ACTIONS_CLASS),
+ * so the time and the marks end on the content's edge. raft-ui keeps that
+ * room (`--inbox-item-actions-room`, 44px: a 32px button and 12px) for the
+ * hover-revealed actions, which rest in the row on a touch screen; this row's
+ * are hidden there (InboxRowDone). With a mouse the room is raft-ui's, as before.
+ */
+export const TOUCH_NO_DONE_ROOM_CLASS = "pointer-coarse:[--inbox-item-actions-room:0px]";
 
 /** One row's swipe props: the list's shared callbacks, and whether it is the open row. */
 export function rowSwipeFor(shared: Omit<RowSwipeProps, "open">, open: boolean): RowSwipeProps {

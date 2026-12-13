@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { withImageDecodeSlot } from "../lib/imageDecodeLimit";
+import { sniffUploadedImageKind } from "../lib/svgRaster";
 
 import { getCdnStorage, getStorage } from "./storageService";
 import type { StorageBackend } from "./storageService";
+import { publicImmutableAssetCacheControl, purgePublicCdnAssetKeyBestEffort } from "./cloudflareCachePurge";
 import type { Express } from "express";
 import type { Request } from "express";
 import multer from "multer";
@@ -14,6 +16,7 @@ import { and, isNull, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { agents, users } from "../db/schema";
 import { PROFILE_AVATAR_MAX_SIZE_LABEL } from "./avatarLimits";
+import { APP_LOGO_BAD_FORMAT_MESSAGE } from "./integrationIconImage";
 
 export { MAX_PROFILE_AVATAR_BYTES };
 
@@ -82,26 +85,38 @@ export function isShownUserAvatarUrl(avatarUrl: string | null | undefined): bool
 export async function deleteStoredUserAvatarIfUnused(
   avatarUrl: string | null | undefined,
   isHashStillShown: (contentHash: string) => Promise<boolean>,
+  options: { awaitPurge?: boolean } = {},
 ): Promise<boolean> {
   if (!avatarUrl || !isStoredUserAvatarUrl(avatarUrl)) return false;
   const contentHash = storedUserAvatarContentHash(avatarUrl);
   const storage = getAvatarStorage();
   if (!storage || !contentHash) return false;
   if (await isHashStillShown(contentHash)) return false;
-  await storage.delete(`avatars/users/${contentHash}.webp`);
+  const storageKey = `avatars/users/${contentHash}.webp`;
+  await storage.delete(storageKey);
+  if (options.awaitPurge === false) {
+    void purgePublicCdnAssetKeyBestEffort(storageKey);
+  } else {
+    await purgePublicCdnAssetKeyBestEffort(storageKey);
+  }
   return true;
 }
 
 /**
  * After a person's avatar changed away from a photo Raft stores (a built
- * avatar saved, PATCH /me to null): delete that image unless someone still shows it,
- * so a photo they took down is no longer served and doesn't outlive their
- * account. Best effort: the change itself is already saved.
+ * avatar saved, PATCH /me to null, or uploading a replacement photo): delete
+ * that image unless someone still shows it, so a photo they took down is no
+ * longer served and doesn't outlive their account. Best effort: the change
+ * itself is already saved, and CDN cache purge runs asynchronously so slow
+ * Cloudflare responses never stall profile endpoints.
  */
 export async function deleteReplacedUserAvatar(previousAvatarUrl: string | null | undefined, currentAvatarUrl: string | null | undefined): Promise<void> {
   if (!previousAvatarUrl || previousAvatarUrl === currentAvatarUrl || !isStoredUserAvatarUrl(previousAvatarUrl)) return;
+  const previousHash = storedUserAvatarContentHash(previousAvatarUrl);
+  const currentHash = storedUserAvatarContentHash(currentAvatarUrl);
+  if (previousHash && previousHash === currentHash) return;
   try {
-    await deleteStoredUserAvatarIfUnused(previousAvatarUrl, isUserAvatarHashStillShown);
+    await deleteStoredUserAvatarIfUnused(previousAvatarUrl, isUserAvatarHashStillShown, { awaitPurge: false });
   } catch (err) {
     console.warn("[Avatar] Failed to delete a replaced user avatar:", err);
   }
@@ -177,13 +192,24 @@ export async function readBoundedAvatarResponse(response: Response): Promise<Buf
   return Buffer.concat(chunks, total);
 }
 
-export function createAvatarUpload(): multer.Multer {
+/** What an App's logo and monochrome icon uploads may declare: the avatar types and SVG. */
+export const APP_IMAGE_UPLOAD_MIME_TYPES = new Set([...PROFILE_AVATAR_MIME_TYPES, "image/svg+xml"]);
+
+/**
+ * The multipart upload for an avatar, or with `app: true` for an App's logo
+ * or monochrome icon, which may also be SVG (#proj-apps:#152). The declared
+ * type only gates the upload; what the bytes are is read from them when they
+ * are processed (integrationIconImage.ts), and an SVG is rasterised there.
+ */
+export function createAvatarUpload(options: { app?: boolean } = {}): multer.Multer {
+  const allowed = options.app ? APP_IMAGE_UPLOAD_MIME_TYPES : PROFILE_AVATAR_MIME_TYPES;
+  const message = options.app ? APP_LOGO_BAD_FORMAT_MESSAGE : PROFILE_AVATAR_BAD_FORMAT_MESSAGE;
   return multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_PROFILE_AVATAR_BYTES },
     fileFilter: (_req, file, cb) => {
-      if (!PROFILE_AVATAR_MIME_TYPES.has(file.mimetype)) {
-        cb(new Error(PROFILE_AVATAR_BAD_FORMAT_MESSAGE));
+      if (!allowed.has(file.mimetype)) {
+        cb(new Error(message));
         return;
       }
       cb(null, true);
@@ -191,12 +217,15 @@ export function createAvatarUpload(): multer.Multer {
   });
 }
 
+/** The multipart field every avatar upload, and the agent API's App logo and icon uploads, carry the image in. */
+export const AVATAR_UPLOAD_FIELD = "avatar";
+
 export async function runSingleAvatarUpload(
   upload: multer.Multer,
   req: Request,
 ): Promise<Express.Multer.File | null> {
   return new Promise((resolve, reject) => {
-    upload.single("avatar")(req, {} as never, (err) => {
+    upload.single(AVATAR_UPLOAD_FIELD)(req, {} as never, (err) => {
       if (err) {
         reject(err);
         return;
@@ -210,11 +239,22 @@ function getAvatarStorage(): StorageBackend | null {
   return getCdnStorage() || getStorage();
 }
 
+/**
+ * A person's, an agent's or a Server's avatar (every createAvatarUpload route
+ * but the App logo and monochrome icon ones, and a provider avatar fetched at
+ * sign-in): a 256x256 WebP. SVG and gzip (a compressed SVG to libvips) are
+ * refused with the bad-format message, read from the bytes whatever the upload
+ * declared: libvips sniffs SVG by content, so an SVG sent as image/png would
+ * otherwise be rasterised here without the SVG caps (Tenny, #proj-apps:#152).
+ */
 export async function storeProfileAvatar(
   namespace: string,
   existingAvatarUrl: string | null,
   fileBuffer: Buffer,
 ): Promise<string> {
+  if (sniffUploadedImageKind(fileBuffer) !== "raster") {
+    throw new Error(PROFILE_AVATAR_BAD_FORMAT_MESSAGE);
+  }
   const storage = getAvatarStorage();
   if (!storage) {
     throw new Error("Storage not configured");
@@ -230,7 +270,8 @@ export async function storeProfileAvatar(
   const avatarUrl = getThumbnailUrl(storageKey) ?? `/api/avatars/${namespace}/${contentHash}.webp`;
 
   if (existingAvatarUrl !== avatarUrl) {
-    await storage.put(storageKey, processed, "image/webp");
+    const cacheControl = publicImmutableAssetCacheControl();
+    await storage.put(storageKey, processed, "image/webp", cacheControl ? { cacheControl } : undefined);
   }
 
   return avatarUrl;

@@ -138,7 +138,21 @@ function splitText(
     const replacement = matcher.replace(match, { escaped: alignment?.escaped.has(match.index) ?? false, inQuote });
     if (replacement === false) continue;
     if (match.index > cursor) out.push(slice(cursor, match.index));
-    out.push(...toNodes(replacement));
+    const parts = toNodes(replacement);
+    // Ref matchers can leave the leading space/task keyword and trailing
+    // punctuation as text. Only the intervening token belongs to the chip.
+    let from = match.index;
+    const end = from + match[0].length;
+    for (const [index, part] of parts.entries()) {
+      const trailing = parts[index + 1];
+      const to = part.type === "text" ? from + part.value.length
+        : end - (trailing?.type === "text" ? trailing.value.length : 0);
+      if (alignment && (part.type === "text" || part.type === "messageToken")) {
+        part.position = slice(from, to).position;
+      }
+      out.push(part);
+      from = to;
+    }
     cursor = match.index + match[0].length;
     changed = true;
   }
@@ -237,7 +251,9 @@ function splitTextAtSpans(node: Text, file: VFile, spans: readonly SourceSpanTok
     if (!range) continue;
     const [from, to] = range;
     if (from > cursor) out.push(slice(cursor, from));
-    out.push(span.replace(value.slice(from, to)));
+    const replacement = span.replace(value.slice(from, to));
+    replacement.position = slice(from, to).position;
+    out.push(replacement);
     cursor = to;
   }
   if (out.length === 0) return null;
@@ -273,7 +289,9 @@ export function replaceSourceSpansInTree(tree: Root, file: VFile | undefined, sp
       if (child.type === "inlineCode") {
         const span = live.find((candidate) => child.position?.start.offset === candidate.start
           && child.position?.end.offset === candidate.end);
-        next.push(span ? span.replace(child.value) : child);
+        const replacement = span?.replace(child.value) ?? child;
+        replacement.position = child.position;
+        next.push(replacement);
         changed ||= Boolean(span);
         continue;
       }
@@ -301,7 +319,11 @@ export function replaceLinksInTree(
 ): void {
   const visit = (parent: Parent, inQuote: boolean) => {
     parent.children = (parent.children as Nodes[]).map((child) => {
-      if (child.type === "link") return toToken(child, { inQuote }) ?? child;
+      if (child.type === "link") {
+        const replacement = toToken(child, { inQuote });
+        if (replacement) replacement.position = child.position;
+        return replacement ?? child;
+      }
       if (isParent(child) && !SKIPPED_PARENTS.has(child.type)) visit(child, inQuote || child.type === "blockquote");
       return child;
     }) as Parent["children"];

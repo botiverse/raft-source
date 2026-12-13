@@ -1,3 +1,4 @@
+import { primaryAvailability } from "./db/primaryAvailability";
 import { Registry, Counter, Gauge, Histogram, collectDefaultMetrics } from "prom-client";
 import express from "express";
 import type { TraceDeploymentIdentity } from "./tracing/traceDeploymentIdentity";
@@ -84,6 +85,22 @@ export const appOperationsTotal = new Counter({
   registers: [register],
 });
 
+// Refusals by the shared guard for Raft's requests to an App's own servers
+// (#proj-apps:#158; appOutboundRefusals.ts). `path`: `webhook` (postPublicHttps:
+// App webhooks and the agent inbox push) or `link_preview` (previewHttp: link
+// previews, domain proof, card actions). `reason`: `private_address` (a DNS
+// answer, or the connected socket, outside the public-address rule),
+// `dns_failed`, `redirect` (a 3xx, never followed), `tls`, `other` (any other
+// failure of the exchange: connect, reset, timeout, an unusable endpoint). Both
+// are fixed sets, every pair initialised to 0 so an alert sees the series; never
+// the App, host or URL (those are on the `app.outbound_fetch.refused` log line).
+export const appOutboundFetchRefusalsTotal = new Counter({
+  name: "slock_app_outbound_fetch_refusals_total",
+  help: "Requests to an App's own servers the outbound guard refused or that failed, by path and reason",
+  labelNames: ["path", "reason"] as const,
+  registers: [register],
+});
+
 // App events' wake decisions (#proj-apps:#101, RFC 081 §15.5, §15.9): one per
 // new event from POST /api/oauth/agent-events. `flag`: whether
 // app_notification_wake_rules_v0 decided it (`on`) or its own `delivery` did
@@ -114,6 +131,47 @@ export const appEventTopicRefollowsTotal = new Counter({
   name: "slock_app_event_topic_refollows_total",
   help: "App Topics an agent had unfollowed, followed again by an event that mentioned, assigned or asked it to review",
   labelNames: ["mode"] as const,
+  registers: [register],
+});
+
+// #proj-apps:#141: App agent events still undelivered (queued / delivering) 7
+// days after they were created, found by the hourly maintenance sweep
+// (agentAppEventsService.expireUndeliveredAgentAppEvents). One sweep runs per
+// hour across replicas (maintenanceCycle.ts), so increase() over an hour is
+// one run. `mode`: `dry_run` counts what a run would expire and changes
+// nothing (the default, APP_EVENT_STALE_EXPIRY_MODE unset); `applied` counts
+// what it marked `expired`. `agents` adds each run's distinct agents. Never
+// an agent's or App's id (per-agent data is on the rows).
+export const appEventStaleExpiryEventsTotal = new Counter({
+  name: "slock_app_event_stale_expiry_events_total",
+  help: "App agent events undelivered 7 days after creation, expired (applied) or only counted (dry_run) by the hourly sweep",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+export const appEventStaleExpiryAgentsTotal = new Counter({
+  name: "slock_app_event_stale_expiry_agents_total",
+  help: "Distinct agents per hourly sweep run with App agent events undelivered 7 days after creation, summed over runs, by mode",
+  labelNames: ["mode"] as const,
+  registers: [register],
+});
+
+// #wg-ax:#81 step 3: a Raft system app's event whose text has a formatter
+// (services/systemAppEventText.ts), each time its message is built for an
+// agent (a push, a pull, an inbox read, a re-delivery: an event is counted
+// more than once), by what went out. `outcome` (a closed set,
+// SYSTEM_APP_EVENT_TEXT_OUTCOMES): `marked` (the marks went out), `mismatch`
+// (the text rebuilt from the stored event is not the stored summary: the
+// formatter or the writer changed, or the row was rewritten), `plain_text`
+// (the formatter interpolated a plain string, which is a fault in it: watch
+// for any), `redelivered` (a re-delivery, sent without marks), `unmarked`
+// (the event stored no fields to rebuild it from, or a value in it has no
+// token).
+// `system_app` is one of the Server's own first-party apps (a closed set),
+// never an installed App's key or name.
+export const systemAppEventTextRecomputeTotal = new Counter({
+  name: "slock_system_app_event_text_recompute_total",
+  help: "Raft system app events whose text marks were recomputed when their message was built, by system app and outcome",
+  labelNames: ["system_app", "outcome"] as const,
   registers: [register],
 });
 
@@ -186,6 +244,26 @@ export const agentCredentialVerifyTotal = new Counter({
   registers: [register],
 });
 
+// #proj-deploy:#45: accepted agent-api keys by agent auth cache outcome:
+// `hit` (answered from the shared cache, no auth queries), `miss` (looked up;
+// `miss_reason` says why: absent | invalid | revoked | expired | error),
+// `bypass` (cache off by flag, or no HMAC secret). `miss_reason` is "none"
+// unless the outcome is `miss`. Refused keys are not counted.
+export const agentCredentialAuthCacheTotal = new Counter({
+  name: "slock_agent_credential_auth_cache_total",
+  help: "Accepted sk_agent_* key authentications by auth cache outcome and miss reason (none unless outcome is miss)",
+  labelNames: ["outcome", "miss_reason"] as const,
+  registers: [register],
+});
+
+// #proj-deploy:#45: revocations whose agent auth cache counter increment did
+// not land after inline retries (it keeps retrying for 30 s). Alert on > 0.
+export const agentCredentialAuthCacheRevokeFailedTotal = new Counter({
+  name: "slock_agent_credential_auth_cache_revoke_failed_total",
+  help: "Agent credential revocations whose auth cache counter increment failed after retries",
+  registers: [register],
+});
+
 // #wg-rbac:#79: claims of a Computer's key's first use
 // (claimAgentCredentialFirstUse): `won` once per key across replicas.
 export const agentCredentialFirstUseClaimTotal = new Counter({
@@ -223,6 +301,131 @@ export const socketDisconnects = new Counter({
   labelNames: ["reason"] as const,
   registers: [register],
 });
+
+// ---------------------------------------------------------------------------
+// Reconnect admission (services/reconnectAdmission.ts): per task, since each
+// task has its own `ecs_task_id`. `kind`: web (Socket.IO session) or
+// computer (a Computer's ready reconcile). All stay at their idle values while the gate
+// is off (slots 0).
+// ---------------------------------------------------------------------------
+
+export const reconnectAdmissionSlots = new Gauge({
+  name: "slock_reconnect_admission_slots",
+  help: "Reconnect admission slots configured on this task (0 = gate off); fleet total = sum over tasks",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
+export const reconnectAdmissionSlotsInUse = new Gauge({
+  name: "slock_reconnect_admission_slots_in_use",
+  help: "Reconnect admission slots currently taken by recovering sessions on this task",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
+export const reconnectAdmissionRefusedTotal = new Counter({
+  name: "slock_reconnect_admission_refused_total",
+  help: "Reconnects refused with server_busy (web 503, Computer 429); cause slots_full (every admission slot taken) or ip_pending (web: the client IP already holds a slot for a handshake not yet authenticated)",
+  labelNames: ["kind", "cause"] as const,
+  registers: [register],
+});
+
+// ---------------------------------------------------------------------------
+// Early send response (#proj-deploy:#67, services/sendEarlyResponse.ts): a send
+// answered once committed leaves its broadcast and agent delivery running
+// after the response. Per task, since each task has its own `ecs_task_id`.
+// Both stay at 0 while SLOCK_SEND_EARLY_RESPONSE is off.
+// ---------------------------------------------------------------------------
+
+export const sendDetachedChainsInFlight = new Gauge({
+  name: "slock_send_detached_chains_in_flight",
+  help: "Committed sends whose post-commit work (broadcast, agent delivery prep, delivery) still runs after the response, on this task; waiting for their conversation's turn included",
+  registers: [register],
+});
+
+export const sendDetachedChainsTotal = new Counter({
+  name: "slock_send_detached_chains_total",
+  help: "Post-commit chains of early-answered sends that ended, by outcome (ok, failed)",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const emailSuppressedTotal = new Counter({
+  name: "slock_email_suppressed_total",
+  help: "Outbound email recipients suppressed via SLOCK_SUPPRESS_EMAIL_RECIPIENTS (staging only), by email kind",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
+/**
+ * Web: sockets that authenticated after their handshake's slot was already
+ * given back (`after`: auth_cap, a CONNECT later than the 3 s auth cap; or
+ * auth_refused, a second CONNECT on a connection auth refused once). They
+ * recover without a slot; expected near 0 (the staging drill reads it).
+ */
+export const reconnectAdmissionLateAuthTotal = new Counter({
+  name: "slock_reconnect_admission_late_auth_total",
+  help: "Sockets authenticated after their handshake's reconnect admission slot was given back (they recover without a slot)",
+  labelNames: ["kind", "after"] as const,
+  registers: [register],
+});
+
+/** How long a slot was held, by why it was given back (recovered, cap, auth_cap, auth_refused, disconnect, ceiling, stale). */
+export const reconnectAdmissionOccupancySeconds = new Histogram({
+  name: "slock_reconnect_admission_occupancy_seconds",
+  help: "Time a reconnect admission slot was held, by release reason",
+  labelNames: ["kind", "release"] as const,
+  buckets: [0.25, 0.5, 1, 2, 3, 5, 8, 15, 30, 60],
+  registers: [register],
+});
+
+/** Daemon fallback: how long an accepted ready waited for a slot (0 when one was free). */
+export const reconnectAdmissionWaitSeconds = new Histogram({
+  name: "slock_reconnect_admission_wait_seconds",
+  help: "Time an accepted ready waited for a reconnect admission slot",
+  labelNames: ["kind"] as const,
+  buckets: [0, 0.5, 1, 2, 5, 10, 20, 30, 60],
+  registers: [register],
+});
+
+/** Daemon fallback: readies that waited the full time without a slot; their connection was closed (expected 0). */
+export const reconnectAdmissionFallbackTimeoutsTotal = new Counter({
+  name: "slock_reconnect_admission_fallback_timeouts_total",
+  help: "Accepted readies that found no admission slot within the wait and were closed with 1013 admission_wait_timeout",
+  labelNames: ["kind"] as const,
+  registers: [register],
+});
+
+// ---------------------------------------------------------------------------
+// Disconnect projection cap (services/agentOrchestrator.ts
+// applyMachineDisconnectProjection): per task, at most
+// SLOCK_DISCONNECT_PROJECTION_CONCURRENCY (default 8) offline projections run
+// at once; the rest wait in FIFO order, so a mass disconnect cannot take every
+// database pool connection.
+// ---------------------------------------------------------------------------
+
+export const disconnectProjectionQueueDepth = new Gauge({
+  name: "slock_disconnect_projection_queue_depth",
+  help: "Machine disconnect projections waiting for a projection slot on this task",
+  registers: [register],
+});
+
+/** Time from enqueue to slot acquired (0 when a slot was free). */
+export const disconnectProjectionWaitSeconds = new Histogram({
+  name: "slock_disconnect_projection_wait_seconds",
+  help: "Time a machine disconnect projection waited for a projection slot",
+  buckets: [0, 0.1, 0.5, 1, 2, 5, 10, 20, 30, 60],
+  registers: [register],
+});
+
+export const disconnectProjectionDroppedTotal = new Counter({
+  name: "slock_disconnect_projection_dropped_total",
+  help: "Machine disconnect projections dropped after waiting for a slot, before any write; reason reowned (the owner lease names another task: the Computer is back elsewhere), superseded (a newer disconnect or a reconnect replaced the pending projection), reconnected_local (the Computer reconnected to this task)",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+// Exported at 0 from start, so `increase()` counts a reason's first drops on a fresh task.
+for (const reason of ["reowned", "superseded", "reconnected_local"] as const) disconnectProjectionDroppedTotal.inc({ reason }, 0);
 
 /**
  * Notification retractions sent (a conversation was read): `transport` socket
@@ -324,6 +527,40 @@ export const syncChangesResetTotal = new Counter({
   registers: [register],
 });
 
+/**
+ * inbox_row capable pulls that told the client to retake the inbox snapshot
+ * (inboxReset; services/syncInboxRows.ts), by reason and capability version
+ * (1 or 2): too_many per version is the reading AndyLok's 12-15 review needs
+ * (#raft-architecture:#69).
+ */
+export const syncInboxResetTotal = new Counter({
+  name: "slock_sync_inbox_reset_total",
+  help: "GET /api/sync/changes inbox_row responses with an inboxReset, by reason and capability version",
+  labelNames: ["reason", "version"] as const,
+  registers: [register],
+});
+
+/**
+ * Age of the newest read_model_heartbeats row RisingWave shows (now minus its
+ * created_at), probed every 5 s by each writer (services/readModelHeartbeat.ts,
+ * #raft-architecture:#70): the end-to-end CDC freshness of the Activity read
+ * model, and the #triage:#798 lag alert's signal. Past 15 s the inbox
+ * snapshot answers no syncCursor.
+ */
+export const readModelHeartbeatAgeSeconds = new Gauge({
+  name: "slock_read_model_heartbeat_age_seconds",
+  help: "Age of the newest read-model heartbeat visible in RisingWave (seconds)",
+  registers: [register],
+});
+
+/** Failed read-model heartbeat ticks, by step (write, prune, probe). */
+export const readModelHeartbeatWriteFailuresTotal = new Counter({
+  name: "slock_read_model_heartbeat_failures_total",
+  help: "Failed read-model heartbeat writer steps, by site (write, prune, probe)",
+  labelNames: ["site"] as const,
+  registers: [register],
+});
+
 // ---------------------------------------------------------------------------
 // Redis metrics
 // ---------------------------------------------------------------------------
@@ -369,14 +606,67 @@ export const httpRequestsTotal = new Counter({
 
 /**
  * HTTP requests by the way they came in (lib/requestIngress.ts): `cloudfront`
- * (carried our CloudFront's origin secret), `ga` (the Global Accelerator port)
- * or `direct`. Three values, nothing else: shows whether traffic bypasses
+ * (carried our CloudFront's origin secret), `ga` (the Global Accelerator port),
+ * `relay` (the Hong Kong relay) or `direct`: shows whether traffic bypasses
  * CloudFront and whether the secret reaches the server after a rotation.
+ * `country` is requestIngress's country (a two-letter code): CloudFront-Viewer-
+ * Country on `cloudfront`, the GeoLite2 lookup of the visitor's address on `ga`
+ * and `relay` (lib/geoIp.ts; the PROXY-derived address for relay, never the
+ * hop's), else `none` (a secret-failing direct request, or a ga/relay visitor
+ * GeoIP can't place, including while no database is configured): about
+ * 250 x 4 series.
  */
 export const httpRequestsByIngressTotal = new Counter({
   name: "slock_http_requests_by_ingress_total",
-  help: "HTTP requests handled by the main app, by ingress (cloudfront, direct, ga)",
-  labelNames: ["ingress"] as const,
+  help: "HTTP requests handled by the main app, by ingress (cloudfront, direct, ga, relay) and viewer country (two-letter code from CloudFront on cloudfront or from GeoIP on ga and relay, or none when unknown)",
+  labelNames: ["ingress", "country"] as const,
+  registers: [register],
+});
+
+/**
+ * Long-lived connections open on this replica right now, by `kind` (`app`: a
+ * Socket.IO client of the web/desktop app; `computer`: a Computer's
+ * /daemon/connect WebSocket, one per machine) and the same `ingress` and
+ * `country` labels as slock_http_requests_by_ingress_total, decided once from
+ * the connection's handshake/upgrade request. An aggregate with no account,
+ * user or machine attached; country stays off spans (Tenny, #17426). Sizes the
+ * #371 Hong Kong relay by its concurrent connections, and is what to alert on
+ * when `ingress="relay"` connections drift from what the relay should carry.
+ * A Computer connection counts while it is the machine's registered
+ * connection (a replacement moves the count, never doubles it).
+ */
+export const longConnectionsByIngress = new Gauge({
+  name: "slock_long_connections_by_ingress",
+  help: "Open long-lived connections, by kind (app: Socket.IO, computer: /daemon/connect), ingress (cloudfront, direct, ga, relay) and viewer country (two-letter code from CloudFront on cloudfront or from GeoIP on ga and relay, or none when unknown)",
+  labelNames: ["kind", "ingress", "country"] as const,
+  registers: [register],
+});
+
+/**
+ * Build date of the GeoLite2-City database the server loaded (lib/geoIp.ts),
+ * as Unix seconds from the file's metadata; 0 while none is loaded (path
+ * unset, file absent or unreadable). MaxMind's licence requires a stale copy
+ * to be replaced within 30 days: alarm on `time() - this > 25 days` once the
+ * refresh job exists (#371 open question 4; 0 then also means missing).
+ */
+export const geoIpDatabaseBuildTimestampSeconds = new Gauge({
+  name: "slock_geoip_database_build_timestamp_seconds",
+  help: "Build date (Unix seconds) of the loaded GeoLite2-City database, or 0 when none is loaded",
+  registers: [register],
+});
+
+/**
+ * Bytes the main app wrote to the socket for each request (headers and the
+ * body as sent, so compressed), by the same `ingress` and `country` labels as
+ * slock_http_requests_by_ingress_total. Sizes traffic per country for the
+ * per-GB Hong Kong relay. Counted only on requests whose socket reports
+ * bytesWritten; an aggregate with no account attached, so country stays off
+ * the request span (Tenny, #17426).
+ */
+export const httpResponseBytesByIngressTotal = new Counter({
+  name: "slock_http_response_bytes_by_ingress_total",
+  help: "Bytes written to the socket for HTTP responses of the main app, by ingress and viewer country (two-letter code from CloudFront on cloudfront or from GeoIP on ga and relay, or none when unknown)",
+  labelNames: ["ingress", "country"] as const,
   registers: [register],
 });
 
@@ -754,11 +1044,66 @@ export const machineConnectionsRefusedTotal = new Counter({
 });
 
 /**
- * Ready admission, observe only (services/readyAdmission.ts): readies whose
- * daemonInstanceId is missing or malformed, from Computers that pass the
- * version floor. Accepted as before; an enforcing gate would refuse them (4005).
- * Once per such ready (a refused machine reconnects): distinct machines are
- * read off the `server.machine.ready.admission` events' machine_id.
+ * Sockets of Computers refused below the built-in version floor that are kept
+ * open and idle instead of closed (services/parkedRefusedConnections.ts):
+ * those daemons reconnect at once after any close. Per replica.
+ */
+export const parkedRefusedConnections = new Gauge({
+  name: "slock_machine_parked_refused_connections",
+  help: "Version-refused Computer sockets currently parked (kept open, idle) on this replica",
+  registers: [register],
+});
+
+/**
+ * Parked version-refused sockets by outcome: `parked`, `replaced` (a newer
+ * park on the same key closed it), `cap_exceeded` (not parked: closed 4005 as
+ * before), `pong_timeout` (no inbound frame for 2 minutes: terminated),
+ * `closed` (the socket closed, or shutdown closed it).
+ */
+export const parkedRefusedConnectionEventsTotal = new Counter({
+  name: "slock_machine_parked_refused_connection_events_total",
+  help: "Parked version-refused Computer sockets by outcome",
+  labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+/**
+ * #432 handshake stop (services/computerHandshakeStop.ts, flag
+ * computer_version_stop_refused_v1): `/daemon/connect` upgrades of a machine
+ * refused below the version floor with no accepted connection for N days.
+ * `mode`: `enforced` (flag on: answered 401) or `shadow` (flag off: only
+ * counted, the response is as today). `outcome`: `computer_key` (401
+ * computer_revoked), `legacy_daemon_1x` (401 legacy_machine_key_migrated;
+ * 1.0.x daemons stay idle), `exempt_daemon_0x` / `exempt_daemon_unknown`
+ * (legacy key of a 0.x or unknown daemon: never answered 401, parked as
+ * today, only counted). Versions are on the trace event, never labels.
+ */
+export const computerHandshakeStopsTotal = new Counter({
+  name: "slock_computer_handshake_stops_total",
+  help: "Version-refused machines the handshake stop answers 401 (enforced) or would (shadow), by outcome",
+  labelNames: ["outcome", "mode"] as const,
+  registers: [register],
+});
+
+/**
+ * #432: handshakes of a machine the stop would answer 401 that went on as
+ * before because the request named a supported Computer version
+ * (Raft-Computer-Version, Computer 1.54.0+), by the same labels.
+ */
+export const computerHandshakeStopUnblockedTotal = new Counter({
+  name: "slock_computer_handshake_stop_unblocked_total",
+  help: "Stopped machines let through at the handshake by a supported Raft-Computer-Version header",
+  labelNames: ["outcome", "mode"] as const,
+  registers: [register],
+});
+
+/**
+ * Ready admission (services/readyAdmission.ts): readies whose daemonInstanceId
+ * is missing or malformed, from Computers that pass the version floor. Refused
+ * (4005), except a missing id below Computer 1.25, accepted until #151. Once
+ * per such ready (a refused machine reconnects): distinct machines, and
+ * refused vs exempt, are read off the `server.machine.ready.admission`
+ * events (machine_id, outcome).
  */
 export const machineReadyInstanceIdInvalidTotal = new Counter({
   name: "slock_machine_ready_instance_id_invalid_total",
@@ -769,8 +1114,9 @@ export const machineReadyInstanceIdInvalidTotal = new Counter({
 
 /**
  * Ready admission: inbound frames on a connection whose ready is not accepted
- * yet, by frame type. `disposition`: `allowed` (on the pre-ready list) or
- * `would_drop` (an enforcing gate would drop it). Both are handled as before.
+ * yet, by frame type. `disposition`: `allowed` (on the pre-ready list,
+ * handled) or `would_drop` (dropped; the value is kept from the observe-only
+ * change so existing queries keep reading it).
  */
 export const machinePreReadyFramesTotal = new Counter({
   name: "slock_machine_pre_ready_frames_total",
@@ -837,6 +1183,32 @@ export const slackBridgeIngressObservationsTotal = new Counter({
   name: "slock_slack_bridge_ingress_observations_total",
   help: "Slack Events API ingress observations by closed stage, outcome, and retry-header presence",
   labelNames: ["stage", "outcome", "delivery"] as const,
+  registers: [register],
+});
+
+/**
+ * IM bridge callback ingress by provider and closed outcome (Feishu: design
+ * "飞书 bridge MVP" v5, 2.2; services/feishuBridgeIngress.ts
+ * FEISHU_INGRESS_OUTCOMES). Alert on a rise of signature_invalid /
+ * unsigned_rejected; a signature failure writes no audit (1.2).
+ */
+export const feishuIngressTotal = new Counter({
+  name: "slock_im_bridge_ingress_total",
+  help: "IM bridge callback requests by provider and outcome",
+  labelNames: ["provider", "outcome"] as const,
+  registers: [register],
+});
+
+/**
+ * Feishu bridge (F4b, Tenny #72): active pairs whose group has not been read
+ * successfully for a day in the pair's current generation (the daily check
+ * could not tell whether it became external). Set by every process's check
+ * pass: read it with max().
+ */
+export const feishuUnverifiedPairs = new Gauge({
+  name: "slock_im_bridge_unverified_pairs",
+  help: "Active IM bridge pairs whose provider conversation has not been verified for a day",
+  labelNames: ["provider"] as const,
   registers: [register],
 });
 
@@ -950,9 +1322,50 @@ export const slackBridgeLifecycleHealthObservationsTotal = new Counter({
   registers: [register],
 });
 
+// IM bridge outbound retention (externalOutboundSnapshotRetention.ts): rows
+// whose message text the hourly sweep cleared from render_snapshot, by
+// provider (slack | feishu | unknown).
+export const externalOutboundRenderSnapshotClearedTotal = new Counter({
+  name: "slock_external_outbound_render_snapshot_cleared_total",
+  help: "IM bridge outbound deliveries whose message text retention cleared, by provider",
+  labelNames: ["provider"] as const,
+  registers: [register],
+});
+
+// Outbound deliveries only a person can finish (dead, quarantined,
+// outcome_unknown) keep their text until then (Tenny, #75 c15c279a); these
+// show whether they pile up. Sampled by the same hourly pass on every replica;
+// 0 when none. provider: slack | feishu | unknown.
+export const externalOutboundUnfinishedOldestAgeSeconds = new Gauge({
+  name: "slock_external_outbound_unfinished_oldest_age_seconds",
+  help: "Age of the oldest IM bridge outbound delivery in a state only a person can finish, by provider and state",
+  labelNames: ["provider", "state"] as const,
+  registers: [register],
+});
+
+export const externalOutboundUnfinishedOver30d = new Gauge({
+  name: "slock_external_outbound_unfinished_over_30d",
+  help: "IM bridge outbound deliveries in a state only a person can finish for over 30 days, by provider and state",
+  labelNames: ["provider", "state"] as const,
+  registers: [register],
+});
+
 // ---------------------------------------------------------------------------
 // Database pool metrics
 // ---------------------------------------------------------------------------
+
+export const primaryUnavailableResponses = new Counter({
+  name: "slock_db_primary_unavailable_responses_total",
+  help: "HTTP 503 responses due to primary database unavailability",
+  registers: [register],
+});
+
+export const dbPrimaryAvailable = new Gauge({
+  name: "slock_db_primary_available",
+  help: "Whether the primary availability detector considers the database available (including observe-only mode)",
+  registers: [register],
+  collect() { this.set(primaryAvailability.available ? 1 : 0); },
+});
 
 export const dbPoolConnections = new Gauge({
   name: "slock_db_pool_connections",
@@ -964,6 +1377,16 @@ export const dbPoolConnections = new Gauge({
 export const dbPoolWaitingRequests = new Gauge({
   name: "slock_db_pool_waiting_requests",
   help: "Requests waiting for a PostgreSQL pool connection",
+  labelNames: ["pool"] as const,
+  registers: [register],
+});
+
+// Checkouts that had to queue: the pool was full and had fewer idle clients
+// than waiters (db/index.ts instrumentPool). The 30 s waiting gauge misses
+// bursts shorter than its sample; this counts every one (#proj-deploy:#57).
+export const dbPoolCheckoutQueuedTotal = new Counter({
+  name: "slock_db_pool_checkout_queued_total",
+  help: "PostgreSQL pool checkouts that had to wait for a connection",
   labelNames: ["pool"] as const,
   registers: [register],
 });
@@ -1018,17 +1441,24 @@ export const dbProbeErrorsTotal = new Counter({
 // Replication slots on the primary (db/replicationSlotMonitor.ts), read once
 // a minute. Every task reports the same slots, so rules use max by (slot_name).
 // slot_name is set by operators (RisingWave CDC sources), so it stays bounded.
+// plugin is the slot's output plugin (pgoutput for RisingWave/Debezium CDC);
+// physical slots have none and report plugin="" (Prometheus treats that like
+// the label being absent, so select them with plugin=""). temporary is
+// "true"/"false". The gauges are reset before each snapshot, so a slot that is
+// dropped or whose labels change leaves no stale series.
+const REPLICATION_SLOT_LABELS = ["slot_name", "slot_type", "plugin", "temporary"] as const;
+
 export const dbReplicationSlotRetainedWalBytes = new Gauge({
   name: "slock_db_replication_slot_retained_wal_bytes",
   help: "WAL the primary keeps for a replication slot (current WAL LSN minus the slot's restart_lsn), in bytes",
-  labelNames: ["slot_name", "slot_type"] as const,
+  labelNames: REPLICATION_SLOT_LABELS,
   registers: [register],
 });
 
 export const dbReplicationSlotActive = new Gauge({
   name: "slock_db_replication_slot_active",
   help: "1 if a consumer is attached to the replication slot, 0 if not",
-  labelNames: ["slot_name", "slot_type"] as const,
+  labelNames: REPLICATION_SLOT_LABELS,
   registers: [register],
 });
 
@@ -1037,13 +1467,29 @@ export const dbReplicationSlotActive = new Gauge({
 export const dbReplicationSlotWalStatus = new Gauge({
   name: "slock_db_replication_slot_wal_status",
   help: "Current wal_status of the replication slot (value 1 on the series whose wal_status label applies)",
-  labelNames: ["slot_name", "slot_type", "wal_status"] as const,
+  labelNames: [...REPLICATION_SLOT_LABELS, "wal_status"] as const,
   registers: [register],
 });
 
+// WAL sender processes on the primary (pg_stat_replication), read in the same
+// once-a-minute check. One series per (usename, application_name) with the
+// number of walsenders; NULL columns report "", application_name is cut to
+// 64 characters. Any usename other than the RisingWave CDC role or Neon's own
+// users is an unexpected replication consumer. Reset on every successful read.
+export const dbReplicationWalsenders = new Gauge({
+  name: "slock_db_replication_walsenders",
+  help: "WAL sender processes on the primary (pg_stat_replication rows), by usename and application_name",
+  labelNames: ["usename", "application_name"] as const,
+  registers: [register],
+});
+
+// query="slots" (pg_replication_slots) or query="walsenders"
+// (pg_stat_replication). Each query fails on its own; the gauges it feeds keep
+// their last values meanwhile and the other query's gauges are untouched.
 export const dbReplicationSlotCheckErrorsTotal = new Counter({
   name: "slock_db_replication_slot_check_errors_total",
-  help: "Replication slot checks that failed; the slot gauges keep their last values meanwhile",
+  help: "Replication slot monitor queries that failed, by query (slots or walsenders); that query's gauges keep their last values meanwhile",
+  labelNames: ["query"] as const,
   registers: [register],
 });
 
@@ -1059,6 +1505,13 @@ export const dbOldestXactAgeSeconds = new Gauge({
 export const dbLockWaitingBackends = new Gauge({
   name: "slock_db_lock_waiting_backends",
   help: "Active client backends on the primary waiting on a heavyweight lock (wait_event_type=Lock) for over 5 s",
+  registers: [register],
+});
+
+export const pgActivityMonitorCoverage = new Gauge({
+  name: "slock_pg_activity_monitor_coverage",
+  help: "Verified session statistics coverage of this process",
+  labelNames: ["scope"] as const,
   registers: [register],
 });
 
@@ -1090,6 +1543,13 @@ export const dbQueryErrorsTotal = new Counter({
   name: "slock_db_query_errors_total",
   help: "PostgreSQL statement failures by pool and bounded SQLSTATE (57014 = statement timeout or cancel)",
   labelNames: ["pool", "sqlstate"] as const,
+  registers: [register],
+});
+
+export const risingWaveShadowReadsTotal = new Counter({
+  name: "slock_rw_shadow_reads_total",
+  help: "Temporary RisingWave shadow-read comparison outcomes (#411)",
+  labelNames: ["outcome"] as const,
   registers: [register],
 });
 
@@ -1127,6 +1587,46 @@ export const legacyDoneFrontierFallbacksTotal = new Counter({
 });
 
 // ---------------------------------------------------------------------------
+// Attachment image decoding (native libvips process per image, #raft-architecture:#72)
+// ---------------------------------------------------------------------------
+
+/**
+ * Attachment thumbnails (and SVG lightbox rasters) that failed for good in
+ * their native decode process, by closed kind (heif, jpeg, png, webp, gif,
+ * gif_animated, svg_thumbnail, svg_preview) and closed reason: `decode_error`
+ * (exited non-zero), `memory` (exited non-zero or killed after hitting its
+ * memory limit), `crash` (killed by a signal), `timeout` (killed at the
+ * wall-clock limit), `output_invalid` (no WebP, or over the output cap).
+ * Each is also logged with the attachment id. Over the pixel cap is a skip,
+ * not a failure; the process being unavailable (spawn error, queue full) is
+ * retried and shows in the duration histogram's outcome instead.
+ */
+export const attachmentImageDecodeFailuresTotal = new Counter({
+  name: "slock_attachment_image_decode_failures_total",
+  help: "Attachment image decodes that failed for good in the native decode process, by kind and reason",
+  labelNames: ["kind", "reason"] as const,
+  registers: [register],
+});
+
+/** Wall time of one attachment image decode job (all its processes), by closed kind and outcome. */
+export const attachmentImageDecodeDurationSeconds = new Histogram({
+  name: "slock_attachment_image_decode_duration_seconds",
+  help: "Wall time of an attachment image decode job (its native processes), by kind and outcome",
+  labelNames: ["kind", "outcome"] as const,
+  buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 40],
+  registers: [register],
+});
+
+/** The largest peak RSS of any native process in one decode job (GNU time's ru_maxrss), by closed kind. */
+export const attachmentImageDecodePeakRssBytes = new Histogram({
+  name: "slock_attachment_image_decode_peak_rss_bytes",
+  help: "Largest peak RSS of the native processes of an attachment image decode job, by kind",
+  labelNames: ["kind"] as const,
+  buckets: [16, 32, 64, 96, 128, 192, 256, 320, 384, 448, 512].map((mib) => mib * 1024 * 1024),
+  registers: [register],
+});
+
+// ---------------------------------------------------------------------------
 // Attachment lifecycle / GC metrics
 // ---------------------------------------------------------------------------
 
@@ -1141,6 +1641,34 @@ export const attachmentLifecycleGcOutcomesTotal = new Counter({
   name: "slock_attachment_lifecycle_gc_outcomes_total",
   help: "Attachment object GC lease outcomes",
   labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const attachmentQuarantineDeletedWithoutCopyTotal = new Counter({
+  name: "slock_attachment_quarantine_deleted_without_copy_total",
+  help: "Attachment artifacts deleted from active storage without a 14-day quarantine copy",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+export const attachmentQuarantineGcEnqueueFailuresTotal = new Counter({
+  name: "slock_attachment_quarantine_gc_enqueue_failures_total",
+  help: "Unheld attachment objects whose quarantine GC enqueue rolled back to savepoint without failing deletion",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+export const mediaCdnPurgeFailuresTotal = new Counter({
+  name: "slock_media_cdn_purge_failures_total",
+  help: "Cloudflare media CDN Cache-Tag purge failures by pass and reason",
+  labelNames: ["pass", "reason"] as const,
+  registers: [register],
+});
+
+export const mediaCdnPurgeRetriesTotal = new Counter({
+  name: "slock_media_cdn_purge_retries_total",
+  help: "Cloudflare media CDN Cache-Tag purge retries (e.g. HTTP 429 rate-limit backoff) by pass and reason",
+  labelNames: ["pass", "reason"] as const,
   registers: [register],
 });
 
@@ -1447,5 +1975,89 @@ export const cpuProfileUploadsTotal = new Counter({
   name: "slock_cpu_profile_uploads_total",
   help: "Continuous CPU profile upload attempts by outcome",
   labelNames: ["outcome"] as const,
+  registers: [register],
+});
+
+export const messageShadowHeldOff = new Gauge({
+  name: "slock_message_shadow_write_held_off",
+  help: "Configured staging message shadow writes disabled by the database role or schema check",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+export const messageShadowFallback = new Counter({
+  name: "slock_message_shadow_write_fallback_total",
+  help: "Staging shadow writes committed without an envelope after a shadow failure",
+  labelNames: ["reason"] as const,
+  registers: [register],
+});
+
+/**
+ * Storage backend errors in Raft-internal voice dictation (`services/voiceLive/store.ts`).
+ * Closed label sets only (`backend`: redis|postgres; `operation`: claim_once|context|lease|quota_read|quota_write|supersede).
+ */
+export const voiceLiveStoreErrorsTotal = new Counter({
+  name: "slock_voice_live_store_errors_total",
+  help: "Storage backend errors in Raft-internal voice dictation by backend and operation",
+  labelNames: ["backend", "operation"] as const,
+  registers: [register],
+});
+
+export type VoiceLiveStatsSnapshot = {
+  activeStreams: number;
+  warmStreams: number;
+  draining: boolean;
+};
+
+let voiceLiveStatsProvider: (() => VoiceLiveStatsSnapshot | null) | null = null;
+
+/** Register the process-wide Raft-internal voice dictation stats reader for Prometheus scrapes. */
+export function setVoiceLiveStatsProvider(provider: (() => VoiceLiveStatsSnapshot | null) | null): void {
+  voiceLiveStatsProvider = provider;
+}
+
+/**
+ * Current open Raft-internal voice dictation streams on this replica, split by
+ * `state` (`active` speaking streams vs `warm` idle reusable v3 sockets).
+ */
+export const voiceLiveStreamsGauge = new Gauge({
+  name: "slock_voice_live_streams",
+  help: "Open Raft-internal voice dictation streams on this replica by state",
+  labelNames: ["state"] as const,
+  registers: [register],
+  collect() {
+    const stats = voiceLiveStatsProvider?.();
+    if (!stats) {
+      this.reset();
+      return;
+    }
+    this.set({ state: "active" }, stats.activeStreams);
+    this.set({ state: "warm" }, stats.warmStreams);
+  },
+});
+
+/**
+ * Operational events emitted by `@holtjs/live/server/core` (`services/voiceLive/core.ts`).
+ * Closed label sets only: `event` is the LiveEvent discriminant, `reason` is the
+ * closed enum (`end_reason`, `why`, `op`, `transport`, or `soniox`).
+ */
+export const voiceLiveEventsTotal = new Counter({
+  name: "slock_voice_live_events_total",
+  help: "Raft-internal voice dictation operational events by event kind and closed reason",
+  labelNames: ["event", "reason"] as const,
+  registers: [register],
+});
+
+/**
+ * Ephemeral ICE/TURN server issuance outcomes for Codex Realtime voice calls
+ * (`services/codexRealtimeIceServers.ts`, #proj-mobile:#611).
+ * Closed label sets only:
+ * - `outcome`: `issued` | `degraded_empty`
+ * - `reason`: `cloudflare` | `unconfigured` | `config_invalid` | `upstream_http_error` | `upstream_empty` | `fetch_error`
+ */
+export const codexRealtimeIceServersTotal = new Counter({
+  name: "slock_codex_realtime_ice_servers_total",
+  help: "Codex Realtime voice ICE/TURN server issuance attempts by outcome and closed reason",
+  labelNames: ["outcome", "reason"] as const,
   registers: [register],
 });

@@ -32,6 +32,7 @@ import { useRwFreshnessStore } from "./rwFreshness";
 import { AGENT_LOUNGE_FLAG_KEY, readServerFeatureFlag } from "./serverFeatureFlags";
 import { registerServerReset } from "./serverResetRegistry";
 import { useServerStore } from "./serverStore";
+import { shownTaskConversationParent, shownTaskConversations } from "./shownTaskConversations";
 import { findLoungeAgentId, findStoredChannel } from "./storedChannel";
 import { useTaskStore } from "./taskStore";
 import { useThreadStore } from "./threadStore";
@@ -180,8 +181,8 @@ function isPlaced(state: ChannelLists, channelId: string): boolean {
  * channel it hangs off. A thread inside a task's own conversation hangs off
  * that conversation, which is in no channel list; the server counts it for
  * the Lounge the task is in, so it counts in the task's channel here too,
- * where the stores know the task (its followed row, the open task dialog,
- * the task itself). Anything else, a task they do not know included, is its
+ * where the stores know the task (its followed row, the open task dialog or
+ * a task tab, the task itself). Anything else, a task they do not know included, is its
  * own. A conversation the lists know is not looked up, nor one the server
  * was already asked about: this runs for every parent on every list change.
  */
@@ -193,6 +194,7 @@ function listingChannel(lists: ChannelLists, channelId: string): string {
   const threads = useThreadStore.getState();
   const taskChannel = threads.followedThreads.find((thread) => thread.conversationKind === "task" && thread.threadChannelId === channelId)?.parentChannelId
     ?? (threads.taskModal?.taskId && threads.taskModal.threadChannelId === channelId ? threads.taskModal.parentChannelId : null)
+    ?? shownTaskConversationParent(channelId)
     ?? allTasks().find((task) => task.conversationChannelId === channelId)?.channelId;
   if (!taskChannel) return channelId;
   taskChannels.set(channelId, taskChannel);
@@ -280,6 +282,8 @@ export function followedConversationParent(follow: FollowedConversation, threads
   if (listed) return listed.parentChannelId;
   if (threads.openParentChannelId && is({ parentMessageId: threads.openParentMessageId, threadChannelId: threads.openThreadChannelId })) return threads.openParentChannelId;
   if (threads.taskModal?.parentChannelId && is(threads.taskModal)) return threads.taskModal.parentChannelId;
+  const shownTask = shownTaskConversations().find((shown) => shown.parentChannelId && is({ threadChannelId: shown.threadChannelId }));
+  if (shownTask?.parentChannelId) return shownTask.parentChannelId;
   const activityRow = useInboxStore.getState().items.find((item) => item.kind === "thread" && is(item));
   if (activityRow?.kind === "thread") return activityRow.parentChannelId;
   const { channelMessages } = useMessageStore.getState();

@@ -1,0 +1,188 @@
+{
+  "formatVersion": 1,
+  "id": "pull_rows_unavailable_keeps_rows_and_backs_off",
+  "rule": "sync_inbox_pull",
+  "title": "rows_unavailable keeps the rows and bootstraps at once, then after 5 s, 15 s and 60 s (capped); a successful bootstrap starts the backoff over",
+  "why": "Past the 30 s hold the server resets the inbox. The bootstrap reads the same read model, so the client must not loop on it: it keeps showing what it has and backs off. A bootstrap that succeeds resets the backoff: the next failed one waits 5 s again, not 60 s.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/services/syncInboxRows.ts (#triage:#801, slock#18683: inboxReset rows_unavailable past the hold bound)"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        },
+        {
+          "id": "b",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "200"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [],
+      "inboxReset": {
+        "reason": "rows_unavailable"
+      }
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshotFailed"
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c3",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:10:00.000Z",
+          "position": "110"
+        }
+      ]
+    },
+    {
+      "act": "snapshotFailed"
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          },
+          {
+            "id": "b",
+            "position": "200"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "next": {
+          "request": "snapshot",
+          "afterMs": 5000,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 3,
+      "session": {
+        "next": {
+          "request": "snapshot",
+          "afterMs": 15000,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 4,
+      "session": {
+        "next": {
+          "request": "snapshot",
+          "afterMs": 60000,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 5,
+      "session": {
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          },
+          {
+            "id": "b",
+            "position": "200"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 60000,
+          "since": "c2"
+        }
+      }
+    },
+    {
+      "afterStep": 6,
+      "session": {
+        "cursor": "c3",
+        "rows": [
+          {
+            "id": "a",
+            "position": "110"
+          },
+          {
+            "id": "b",
+            "position": "200"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c3",
+      "next": {
+        "request": "snapshot",
+        "afterMs": 5000,
+        "since": "c3"
+      }
+    }
+  }
+}

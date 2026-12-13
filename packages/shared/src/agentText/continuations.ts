@@ -11,6 +11,9 @@
 import type { AskOption, AskSpec, InvalidAnswerCategory } from "../continuations/index";
 import { CONTINUATION_ANSWER_TOOL_NAME } from "../continuations/tool";
 import { formatHintName, RAFT_HINTS } from "../agentOps/hint";
+import { AGENT_BODY_CONTINUATION_PREFIX, replaceAgentLineBreaks } from "../agentMessageText";
+import { RAFT_MESSAGE_FRAMES_WRITING } from "./attachedFrames";
+import { raftOneLineValue } from "./attachedFramesWrite";
 
 /** Typed where a heredoc closes; the same delimiter `raft message send` teaches. */
 const HEREDOC_DELIMITER = "RAFTMSG";
@@ -80,6 +83,12 @@ export function formatContinuationSpan(ms: number): string {
 }
 
 const indent = (text: string, by: string): string => text.split("\n").map((line) => (line ? `${by}${line}` : line)).join("\n");
+/**
+ * A preview's indent in the frames writing (RAFT_MESSAGE_FRAMES_WRITING): a
+ * quoted line (`  │ …`, someone else's text under a line of Raft's) keeps its
+ * own two spaces. Indented further it would no longer read as a content line.
+ */
+const indentPreview = (text: string, by: string): string => text.split("\n").map((line) => (line && !line.startsWith(AGENT_BODY_CONTINUATION_PREFIX) ? `${by}${line}` : line)).join("\n");
 
 const heredoc = (command: string, by: string): string[] => [
   `${by}${command} <<'${HEREDOC_DELIMITER}'`,
@@ -107,6 +116,8 @@ function answerLines(id: string, ask: AskSpec): string[] {
  */
 export interface ContinuationPausedOptions {
   answerTool?: boolean;
+  /** The writing (default: the writers' switch, RAFT_MESSAGE_FRAMES_WRITING). */
+  frames?: boolean;
 }
 
 /** The options as a list, without commands: what the tool's one line refers to. */
@@ -119,7 +130,7 @@ export function formatContinuationPaused(view: ContinuationPausedView, options: 
   const { id, ask } = view;
   const lines = [ask.question];
   const preview = ask.preview?.replace(/\n+$/, "");
-  if (preview) lines.push(indent(preview, "  "));
+  if (preview) lines.push((options.frames ?? RAFT_MESSAGE_FRAMES_WRITING) ? indentPreview(preview, "  ") : indent(preview, "  "));
   const where = `continuation ${id}, expires at ${utcClock(view.expiresAt)} UTC`;
   if (options.answerTool === true) {
     const tool = CONTINUATION_ANSWER_TOOL_NAME;
@@ -130,12 +141,14 @@ export function formatContinuationPaused(view: ContinuationPausedView, options: 
       lines.push(`Choose one of these (${where}):`);
       lines.push(...toolOptionLines(ask));
       const takesText = Object.values(ask.options).some((option) => typeof option !== "string");
-      lines.push(`Answer with the ${tool} tool (id ${id}, choice, and text for an option that takes text); or in a shell: cont ${id} <choice>${takesText ? " (text on stdin)" : ""}`);
+      lines.push(`Answer with the ${tool} tool (id ${id}, choice${takesText ? ", and text for an option that takes text" : ""}); or in a shell: cont ${id} <choice>${takesText ? " (text on stdin)" : ""}`);
     }
+    if (ask.note) lines.push(ask.note);
     return lines.join("\n");
   }
   lines.push(ask.options === undefined ? `Answer with your text on stdin (${where}):` : `Answer with one of these (${where}):`);
   lines.push(...answerLines(id, ask));
+  if (ask.note) lines.push(ask.note);
   return lines.join("\n");
 }
 
@@ -265,8 +278,8 @@ export function heldSendContinuationAsk(target: string, held: HeldSendAskData): 
     question: lead
       ? `${lead.charAt(0).toUpperCase()}${lead.slice(1)} is not in your current context yet.`
       : held.contextFirstTouch
-        ? `Your current context doesn't show the latest messages in ${target}.`
-        : `New messages arrived in ${target} since you last read it.`,
+        ? `Your current context doesn't show the latest messages in ${raftOneLineValue(target)}.`
+        : `New messages arrived in ${raftOneLineValue(target)} since you last read it.`,
     preview: held.preview,
     options: {
       a: lead
@@ -290,10 +303,10 @@ export function heldSendContinuationAsk(target: string, held: HeldSendAskData): 
  */
 export function threadTargetContinuationAsk(target: string, threadTarget: string): AskSpec {
   return {
-    question: `You last read the thread ${threadTarget}, but this message goes to ${target} at top level.`,
+    question: `You last read the thread ${raftOneLineValue(threadTarget)}, but this message goes to ${raftOneLineValue(target)} at top level.`,
     options: {
-      a: `Send it in the thread you just read (${threadTarget})`,
-      b: `Send it at top level as given (${target})`,
+      a: `Send it in the thread you just read (${raftOneLineValue(threadTarget)})`,
+      b: `Send it at top level as given (${raftOneLineValue(target)})`,
       c: "Don't send it",
     },
   };
@@ -321,7 +334,8 @@ function forwardAudienceWhoWhere(targets: readonly ForwardAudienceAskTarget[]): 
     const who: string[] = [];
     if (entry.outsideSourceHumanCount > 0) who.push(countWords(entry.outsideSourceHumanCount, "person", "people"));
     if (entry.outsideSourceAgentCount > 0) who.push(countWords(entry.outsideSourceAgentCount, "agent", "agents"));
-    const count = who.length > 0 ? `${who.join(" and ")} in ${entry.target}` : entry.target;
+    const target = raftOneLineValue(entry.target);
+    const count = who.length > 0 ? `${who.join(" and ")} in ${target}` : target;
     return entry.crossServer ? `${count}, shared with another server` : count;
   }).join("; ");
 }
@@ -361,7 +375,7 @@ function listTargets(targets: readonly string[]): string {
  * send's). Asked after the audience question, never merged with it.
  */
 export function heldForwardContinuationAsk(targets: readonly HeldForwardAskTarget[]): AskSpec {
-  const names = listTargets(targets.map((entry) => entry.target));
+  const names = listTargets(targets.map((entry) => raftOneLineValue(entry.target)));
   const allNew = targets.every((entry) => !entry.held.cardOnlyLead && !entry.held.contextFirstTouch);
   const only = targets.length === 1 ? targets[0] : undefined;
   return {
@@ -374,7 +388,7 @@ export function heldForwardContinuationAsk(targets: readonly HeldForwardAskTarge
     // One target: its preview as a held send's. Several: each says which target it is.
     preview: targets.map((entry) => {
       const preview = entry.held.preview.replace(/\n+$/, "");
-      return targets.length === 1 ? preview : `In ${entry.target}: ${preview}`;
+      return targets.length === 1 ? preview : `In ${raftOneLineValue(entry.target)}: ${preview}`;
     }).join("\n"),
     options: {
       a: "Don't forward it",
@@ -386,21 +400,43 @@ export function heldForwardContinuationAsk(targets: readonly HeldForwardAskTarge
 /** The verb a held task write's question names, per command (`unclaim` releases the task). */
 export type HeldTaskWriteVerb = "create" | "claim" | "assign" | "unassign" | "release" | "update" | "amend";
 
+const HELD_TASK_WRITE_DONE: Record<HeldTaskWriteVerb, string> = {
+  create: "created",
+  claim: "claimed",
+  assign: "assigned",
+  unassign: "unassigned",
+  release: "released",
+  update: "updated",
+  amend: "amended",
+};
+
+/** What a held task write says when the agent answers "don't": by the command's own verb, and that nothing changed. */
+export function heldTaskWriteNotDoneText(verb: HeldTaskWriteVerb): string {
+  return `Not ${HELD_TASK_WRITE_DONE[verb]}: nothing was changed.`;
+}
+
+/** What a held task write's options name: the task by number (`task #7`), several (`tasks #7 and #8`), else "it". */
+export type HeldTaskWriteObject = { name: string; several?: boolean };
+
 /**
  * The question a held task write (`raft task create`, `claim`, `assign`,
  * `unassign`, `unclaim`, `update`, `amend`) asks in the continuation pilot:
  * a held send's question and preview for the conversation the write lands
- * in, then don't do it (a, first, as for a send) or do it as it is (c; the
- * letters are a held send's). Nothing was applied before it.
+ * in, opened with what was held ("Not assigned yet: new messages arrived in
+ * #ops:#7 since you last read it."), then don't do it (a, first, as for a
+ * send) or do it as given (c; the letters are a held send's), each naming the
+ * task when `object` does, and the line for doing something else first.
+ * Nothing was applied before it.
  */
-export function heldTaskWriteContinuationAsk(target: string, held: Omit<HeldSendAskData, "anywayOffered">, verb: HeldTaskWriteVerb): AskSpec {
+export function heldTaskWriteContinuationAsk(target: string, held: Omit<HeldSendAskData, "anywayOffered">, verb: HeldTaskWriteVerb, object?: HeldTaskWriteObject): AskSpec {
   const send = heldSendContinuationAsk(target, { ...held, anywayOffered: false });
   return {
-    question: send.question,
+    question: `Not ${HELD_TASK_WRITE_DONE[verb]} yet: ${send.question.charAt(0).toLowerCase()}${send.question.slice(1)}`,
     preview: send.preview,
+    note: "To do something else first, don't answer: nothing was changed.",
     options: {
-      a: `Don't ${verb} it`,
-      c: `${verb.charAt(0).toUpperCase()}${verb.slice(1)} it as is`,
+      a: `Don't ${verb} ${object?.name ?? "it"}`,
+      c: `${verb.charAt(0).toUpperCase()}${verb.slice(1)} ${object?.several ? "them" : "it"} as given`,
     },
   };
 }
@@ -424,12 +460,31 @@ export function commandGuidanceContinuationAsk(): AskSpec {
 }
 
 /**
+ * The question `raft action prepare` asks in the continuation pilot before it
+ * posts a question card that would be answered in a form behind an Answer
+ * button for a reason the agent can avoid (a 4th question, a label too wide;
+ * `reasons` from questionCardFormAskReasons, the receipt's own words): don't
+ * post it (a) or post it as it is (c; a held send's letters). Nothing was
+ * posted before it.
+ */
+export function questionCardFormContinuationAsk(reasons: string): AskSpec {
+  return {
+    question: `Not posted yet: this card would be answered in a form behind an Answer button, not with one tap, because ${reasons}.`,
+    options: {
+      a: "Don't post it (shorten it, or ask where the person is already working on this)",
+      c: "Post it as it is",
+    },
+  };
+}
+
+/**
  * The question a `raft artifact push` the Server held asks in the
  * continuation pilot (409 UNSEEN_CHANGES, all the comments shown in full; or
  * SETTLED): the hold's first line as the question, the rest of it (the
  * comments shown, and the line that lists them again) as the preview, then
- * don't push (a) or push as is (c; a held send's letters). Nothing was pushed
- * before it.
+ * don't push (a) or push as is (c; a held send's letters), and the line for
+ * changing the files first (a changed file fits neither option). Nothing was
+ * pushed before it.
  */
 export function heldArtifactPushContinuationAsk(held: { message: string; listAgain?: string | null }): AskSpec {
   const [question = "", ...rest] = held.message.split("\n");
@@ -437,6 +492,7 @@ export function heldArtifactPushContinuationAsk(held: { message: string; listAga
   return {
     question,
     ...(preview ? { preview } : {}),
+    note: `To change your files first, don't answer: nothing was pushed, and your next \`${formatHintName(RAFT_HINTS.artifactPublishName())}\` starts fresh.`,
     options: {
       a: "Don't push",
       c: "Push as is",
@@ -448,13 +504,16 @@ export function heldArtifactPushContinuationAsk(held: { message: string; listAga
  * The question a command that holds itself once (a new artifact with no page:
  * `raft artifact push`; an HTML or Markdown file: `raft attachment upload`)
  * asks in the continuation pilot instead of asking for the same command
- * again: the hold's own sentences as the question, then don't do it (a; the
- * alternative's commands are printed then) or do it anyway (c). Nothing was
- * sent before it.
+ * again: the hold's own sentences as the question, the alternative's commands
+ * (`alternatives`, the ones printed again after a) as the preview, then don't
+ * do it (a) or do it anyway (c), and the line that says running the
+ * alternative needs no answer. Nothing was sent before it.
  */
-export function heldOnceContinuationAsk(message: string, verb: "push" | "upload"): AskSpec {
+export function heldOnceContinuationAsk(message: string, verb: "push" | "upload", alternatives?: string | null): AskSpec {
+  const preview = alternatives?.replace(/\n+$/, "");
   return {
     question: message,
+    ...(preview ? { preview, note: `If you run those instead, this question needs no answer: nothing was ${verb === "push" ? "pushed" : "uploaded"}.` } : {}),
     options: {
       a: `Don't ${verb}`,
       c: `${verb.charAt(0).toUpperCase()}${verb.slice(1)} it anyway`,
@@ -465,5 +524,16 @@ export function heldOnceContinuationAsk(message: string, verb: "push" | "upload"
 /** What a command that asked before pushing or uploading says when a file changed after the question: nothing was sent. */
 export function changedAfterQuestionText(file: string, command: "artifact push" | "attachment upload"): string {
   const name = formatHintName(command === "artifact push" ? RAFT_HINTS.artifactPublishName() : RAFT_HINTS.attachmentUploadName());
-  return `Not ${command === "artifact push" ? "pushed" : "uploaded"}: ${file} changed after the question. Run ${name} again.`;
+  // The file's name is the file system's: on one line.
+  return `Not ${command === "artifact push" ? "pushed" : "uploaded"}: ${replaceAgentLineBreaks(file, " ")} changed after the question. Run ${name} again.`;
+}
+
+/**
+ * A held `raft attachment upload`'s line in place of a check command (printed
+ * after "check before running anything again:" once its upload step may have
+ * run): an upload posts nothing, so no read shows whether it went through,
+ * and running it again costs only a second attachment id.
+ */
+export function attachmentUploadNothingToCheckText(): string {
+  return `An upload posts nothing, so there is nothing to check: running ${formatHintName(RAFT_HINTS.attachmentUploadName())} again only makes another attachment id.`;
 }

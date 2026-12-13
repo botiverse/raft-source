@@ -47,10 +47,27 @@ from outside it, until each piece finds its home:
   the merged flags of today's list (the clients row alone doesn't carry the
   permission and text flags). An App built here names its maker on its card
   ("Built in-house · by") when `serverStore.members` has them
-  (`appMakerNames`; no request of its own), and says "Built in-house" alone when
-  they left. The toolbar has the search and one filter,
-  where the App came from (`AppsFilters.origin`); Category is
-  Discover's. No scope names an App type (no Type filter) or has a Sort. Apps are cards only, `AppCard` (no grid/list switch, no
+  (`appMakerNames`; no request of its own), and says "Built in-house" alone
+  when they left (the source line stays as it is: cindyz, audit list-11). The
+  page's title carries Yours' count ("Apps 7") once the list is read. A member's page
+  has no line about who changes the Apps (v33 A1 m-yours). The toolbar has the
+  search and one filter, "Filter: …", where the App came from
+  (`AppsFilters.origin`: Internal, Shared with you, From marketplace, Added by
+  URL); Category is Discover's. + Add app (`RegisterAppMenu`, App managers, the
+  primary action, its look as before: audit list-08) ends it, its menu v33 A3
+  add-menu's: Explore apps (Discover), Install from
+  a share link (`ShareLinkInstallDialog`: the pasted
+  `/integration-invites/<token>` link, from any Raft address, opens its page
+  here, IntegrationInvitePage), Build your own (`BuildYourOwnDialog`, v7
+  part 5 E1, #wg-apps-ux:#54: what it should do, the agent that builds it
+  (this server's agents a member picker lists, not an App's bot), what it can
+  do to start with; Start makes the private `#build-<first words>` channel
+  with the person and the agent (`-2` … `-9` while a name is taken), posts
+  the request there @mentioning the agent (`buildRequestText`, English: the
+  agent reads it; it ends asking for `raft integration app prepare`, the
+  card the person approves once) and opens the channel; no developer form:
+  someone with a service says so in the text, cindyz/AppFather), and under a
+  line Connect with an MCP URL. No scope names an App type (no Type filter) or has a Sort. Apps are cards only, `AppCard` (no grid/list switch, no
   stored view preference; the old rows are gone). A card opens what the row opened: an installed Raft
   App's detail (everyone), a connected service's details (App managers, and
   members while MCP App accounts are on: McpAppDetail, below) and the editor
@@ -58,7 +75,7 @@ from outside it, until each piece finds its home:
   the card is not a button). A card has no Edit or Remove: the installed
   detail has the editor on its tabs (an App built here, below), Remove
   (another Server's App) and the App's homepage. A card's Review of an App
-  built here whose agent text waits opens its detail on App info.
+  built here whose agent text waits opens its detail on Listing.
   Pictures: the `screens.apps.yours.*` visual cases
   (`visual-testing/AppsYoursCases.tsx`).
 - Discover (`DiscoverAppsList.tsx`, `discoverListings.ts`): pages of
@@ -66,31 +83,75 @@ from outside it, until each piece finds its home:
   server's, its own order, Load more by cursor), each listing as `AppCard`
   in `variant="discover"` (`listingView`): Add, or Added; no state. R41
   (`useDiscoverDetail.ts`): a card opens the App's details, for everyone. A
-  Raft App opens its Marketplace detail (`MarketplaceListingDetail.tsx`,
-  added or not: its publisher's text review and its Danger zone are there),
-  with Add at the head's top-right for App managers while it isn't added. A
+  Raft App this Server has opens its installed detail, the page its Yours
+  card opens (#wg-apps-ux:#24; a `?marketplace_app=` link naming it too, and
+  Add of an App with setup lands there): Remove is on it (prompt text review is
+  in App Admin, #proj-apps:#147).
+  One not added opens its Marketplace detail (`MarketplaceListingDetail.tsx`,
+  App detail v6's "Discover, not added"): the installed detail's head (name,
+  its one line, who makes it, its homepage; no eyebrow, no badge), Add at
+  the head's top-right for App managers, Intro and Try it, "What it does in
+  Raft" (its Bot and Agent tools rows, what each is, no switches), Privacy
+  and permissions, Basic information, and Raft's review note as one line at
+  the end; no callback domain. What Add sends is drawn flat there, nothing
+  folded: "What it can see in Raft" and what it reads are from the very
+  scopes and groups Add sends (`effectiveAllowedOAuthScopes`, the current
+  data groups), "Also add @bot" under the Bot row (checked, Messages and
+  Files say what its bot reads: the channels it is invited to and DMs sent
+  to it; unchecked, "Can't see"), the agent text (the revision Add sends) as
+  the last Privacy card. While a permission update waits for Raft's review,
+  what it asks for follows (`AppNotificationRequestSummary`, its badge, no
+  approve action); Add still sends the current set. Its Add opens the card's add confirmation (below)
+  over the details, so who can use it is asked wherever it is added; Cancel
+  goes back to the details. A member reads the login lines, not the data it
+  reads (as on Yours). A
   connected service this Server has opens its details (McpAppDetail) for App
   managers, as its Yours card; one not added (or any for someone who can't
-  open them) opens what Raft's listing says (`DiscoverServiceDetail.tsx`, R40:
-  description, who makes it, Information; no Tools, the listing has none
+  open them) opens what Raft's listing says (`DiscoverServiceDetail.tsx`, R40,
+  App detail v6 #wg-apps-ux:#27: who makes it and its homepage in the head,
+  Introduction, Basic information; no Tools, the listing has none
   before a sign-in; no Try it, the listing has no examples). The card's
-  own Add adds without the details: a connected service is made from the
-  listing at once (its details open on Accounts, where its account is
-  picked; from its listing's details, in their place); a Raft App opens its install confirmation
+  own Add doesn't open the details: a connected service's opens "Add {app}"
+  (`AddServiceDialog.tsx`, v33 B1 add-notion; its listing's details' Add
+  opens it too, over them): who makes it and its server's host (from
+  `GET /mcp/app-templates`, which also says how it signs in), what it does,
+  Account type (Team account / My account, the per-App connect dialog's words, only while the Server flag
+  `mcp_personal_accounts` is on), Which agents (the account picker, All
+  agents being the App's default), and Sign in with {app}. Nothing is made
+  before that press: it opens the sign-in popup, makes the App
+  (`POST /mcp/apps`) and starts the account's sign-in
+  (`useMcpOAuthSignIn`'s `prepare` step); once it connects the dialog closes
+  on the App's details (in the listing's place). In Raft Desktop a service that
+  signs in here asks nothing and makes nothing: a notice in place of the name,
+  account type and agents says to sign in from the web app, and the commit is
+  Open in browser (the web app's Apps page, Discover for a listing, in the
+  system browser; `useMcpOAuthDesktopHandoff`, as every MCP sign-in surface in
+  Desktop, #proj-desktop:#64). A template that takes an API
+  key or none has Add instead (the key is entered on its page), as has one
+  whose sign-in needs a client registered by hand (`signsInWithoutClientSetup`
+  over its `oauthClientMode` and endpoint, decided before the press), which is
+  made and opened on its page. A failure says why in the dialog. While the App
+  is being made the dialog can't close; a sign-in that doesn't finish leaves
+  the App made (the button signs in to it again), and closing the dialog opens
+  its page. A Raft App opens its install confirmation
   (`MarketplaceInstallConfirm.tsx`: the permissions installing approves,
   "Also add @bot to …", who can use it (`InstallAgentAccessChoice.tsx`, a
   RadioGroup preselected from the App's `agentAccessDefault`, sent as
   `agentAccess`), its agent text with the consent flag on, then Add),
-  the same set and the same install as the details' Add. Whether a Raft
-  App's listing is open as its details or as that confirmation is one state
-  (`listingDialog`, `{ kind: "detail" | "confirm", listing }`), so a later
-  open (a link's `?marketplace_app=`) is always its details. One connected
-  service is added at a time: its card's Add (and its details' Add) says
-  Adding… and takes no press, and every other Add, Recommended's too, is
-  disabled meanwhile. A failure shows where its Add was pressed (raft-design
-  Feedback, errors by scope): under the card's text (raft-ui `SaveStatus`,
-  until the next Add) or in the details' banner (only that dialog's own
-  Add's error, gone when it closes), never in the page's banner.
+  the one confirmation the details' Add opens too (#wg-apps-ux:#24); its
+  Messages and Files lines follow its "Also add @bot" as the details' do.
+  Whether a Raft App's listing is open as its details or as that
+  confirmation is one state (`listingDialog`, `{ kind: "detail" | "confirm",
+  listing, confirming? }`: `confirming` is the confirmation over the
+  details), so a later open (a link's `?marketplace_app=`) is always its
+  details. A chat install card's dialog (`components/actions/InstallAppCardDialog.tsx`)
+  draws the same "What it can see in Raft" (`AppAddApproves`) and installs
+  only the card's bound set; it says, read-only and from the App's
+  Marketplace record by id (never the card), who can use it once added
+  (its `agentAccessDefault`: All agents, or Selected agents, none at first)
+  and, when it ships a bot, that the bot is decided in its details. A card's
+  Add only opens a dialog, which says what fails: cards have no Adding… or
+  failure line of their own.
   The details open in the same container Yours opens
   (`connected-apps/ConnectedAppDetail.tsx`, whose `actions` slot holds Add):
   see "The details container" below. Pictures: the
@@ -159,7 +220,10 @@ from outside it, until each piece finds its home:
   address. Settings uses a link once, then the link leaves the address.
 - The installed App's detail (App detail v6, in `IntegrationsSection`'s
   dialogs, in the container above): its head (the name, the App's
-  `whenToUse` as its tagline, who makes it, its homepage), what waits on an
+  `whenToUse` as its tagline, who makes it: "By {developer}", or an App built
+  here as its card says it, "Built in-house · by {name}"; its homepage as an
+  outline "Open {site} ↗" among the head's actions, `ConnectedAppUrlLink
+  variant="button"`), what waits on an
   admin first (an update to approve, its agent text included:
   `InstalledAppNotifications presentation="review"`, nothing while nothing
   waits, owners and admins only; D17: one warning banner,
@@ -186,17 +250,27 @@ from outside it, until each piece finds its home:
   whole server": the Bot row (`ConnectedAppBotRow`: "Posts as @handle" and
   "{app}'s own account in Raft", never "bot" in the copy (raft-design
   terminology.md, App as a sender; zh 账户,
-  `tests/appDetailTerminology.i18n.test.ts`), Add or
-  Remove for admins, and Don't add beside Add while no one decided
+  `tests/appDetailTerminology.i18n.test.ts`); the title wraps, a long handle
+  read whole, the state inline after it (wrapping with it), Add or
+  Remove for admins (zh 移出, not Remove {app}'s 移除), and Don't add beside Add while no one decided
   (`pending`; it records `revoke`, so the Marketplace stops offering the
   bot); members read what it is, not whether it was added; the handle of a
   bot in the Server opens its profile and is named so), the
   Card buttons row (`InstalledAppCardButtons`, `frame="row"`: a switch, never
   the action endpoint; a changed endpoint is approved in Approve update while
-  one waits there, otherwise the row is off and its switch allows it again) and
+  one waits there, otherwise the row is off and its switch allows it again;
+  anyone else reads `MemberCardButtonsRow`: the state in a word and who can
+  change it, "an admin", no switch) and
   Agent tools. "Only for you": the viewer's own link previews
-  (`LinkPreviewAppSwitch`, a switch on their answer; shown only once they were
-  asked about the App, as no endpoint says whether an App has link previews).
+  (`LinkPreviewAppSwitch`, a switch on their answer; for an owner or admin
+  shown only once they were asked about the App; for anyone else also when
+  their read says the App has link previews, with its `your_choice` where the
+  list has no answer: not asked reads as off).
+  Anyone but an owner or admin reads these from
+  `GET /integrations/clients/:id/installed-detail` (`useInstalledAppDetail.ts`,
+  #wg-apps-ux:#43: the card buttons' state, the link-preview registration and
+  their answer, what this Server approved it to see), as the admins' reads
+  refuse them; nothing of it when the read fails.
   Under the group, a line to Settings › App authorizations, where all the
   viewer's link previews are; the switch is the same as that page's
   (`components/settings/useLinkPreviewSwitch.ts`).
@@ -209,48 +283,46 @@ from outside it, until each piece finds its home:
   after a switch: off drops that agent's requests, which the server
   withdrew), as their rows with Approve request / Deny request, up to three,
   then "N more waiting", which opens the dialog; one the viewer can't answer
-  is only in the dialog. Then one card: another Server's App's range, "Available to"
-  (`AgentAccessScopeRow.tsx`, a SegmentedControl All agents / Selected agents
-  for `manageIntegrations`, no sentence of its own; read-only for anyone
-  else), or for an App built here the server vouch in its place
-  (`AgentAccessVouchRow.tsx`, one sentence; what the vouch means beyond the
-  agents is in its confirmation); either change asks first
-  (`AgentAccessChangeConfirm.tsx`: the preview's agents by name, towards
-  Selected agents orange, towards All agents and the vouch on pink, focus on
-  Cancel; a 409 shows the fresh lists). Attached under it (raft-ui ListRow
-  `attached`, a group named by the card's title) the summary
-  (`AgentAccessSummary.tsx`, built by `agentAccessSummaryModel.ts` from the
-  same list the dialog draws, so a switch flipped there updates it behind
-  it), which says what the option means: All agents (an App built here with
-  the vouch on), "30 agents, new ones too." and "Turned off for 3: …";
-  Selected agents (or no vouch), the faces (raft-ui AvatarGroup,
-  `FaceStack`) and names of the agents that are on, "Atlas, Bugen and 4
-  more. New agents start off.", or that none is; anyone but an owner or
-  admin, "2 of your 3 agents can use it." and the same names about theirs.
-  Names are the locale's list (`formatNameList`) up to three, else two and
-  "and N more". Its "Choose agents" (no ellipsis: a label never ends with
-  one) opens the list (`AgentAccessDialog.tsx`, raft-ui Dialog `md`, a sheet
-  on a phone, "Choose agents for {app}"): how many are on (owners and
-  admins), the search from nine agents (the MCP account picker's threshold),
-  one row per agent (`AgentAccessAgentRow.tsx`, rows from
-  `agentAccessRows.ts`, the requests first), and for anyone else how many
-  others an owner or admin decides. Switches apply at once, so it has no
-  footer: × closes it (as Settings' link previews), and focus goes back to
-  Choose agents, whatever opened it. The switch
+  is only in the dialog (only an owner or admin has it; anyone else has
+  every request they can answer on the detail). Then one card
+  (`AgentAccessCard.tsx`, App detail v6, cindyz 2026-11-30 in place of
+  #wg-apps-ux:#20's range control in the card): "Every agent" (another
+  Server's App open to All agents, an App built here with the vouch on) or
+  "N agents", "Each signs in as itself" (a Raft App's; an MCP App's agents
+  use its accounts), the faces of the agents that can (raft-ui AvatarGroup,
+  `FaceStack`, four), for an owner or admin "Turned off for 3: …"
+  (`agentAccessSummaryModel.ts`, from the same list the dialog draws, so a
+  switch flipped there updates it behind it; names are the locale's list,
+  `formatNameList`, up to three, else two and "and N more"), and Edit for
+  `manageIntegrations` (named "Edit who can use {app}"). Where the card is
+  wide (expanded) it is the design's table, Who · Signs in as · Agents over
+  one row (hand-rolled grid: raft-ui Table has no row that reflows); in the
+  panel the same row stacked. Anyone else reads the card alone: no Edit, no
+  switch (cindyz 2026-11-30). Edit opens the list (`AgentAccessDialog.tsx`,
+  raft-ui Dialog `md`, a sheet on a phone, "Choose agents for {app}"): at its
+  head another Server's App's range, "Available to" (`AgentAccessScopeRow.tsx`,
+  a SegmentedControl All agents / Selected agents), or for an App built here
+  the server vouch in its place (`AgentAccessVouchRow.tsx`, one sentence;
+  what the vouch means beyond the agents is in its confirmation); either
+  change asks first (`AgentAccessChangeConfirm.tsx`, over the dialog: the
+  preview's agents by name, towards Selected agents orange, towards All
+  agents and the vouch on pink, focus on Cancel; a 409 shows the fresh
+  lists). Then how many are on, the search from nine agents (the MCP account
+  picker's threshold), one row per agent (`AgentAccessAgentRow.tsx`, rows
+  from `agentAccessRows.ts`, the requests first). Switches apply at once, so
+  it has no footer: × closes it (as Settings' link previews), and focus goes
+  back to Edit, whatever opened it (an MCP App's Sharing "Go to Overview"
+  lands on Edit too). The switch
   (`PUT /integrations/agents/:agentId/apps/:clientId`) acts at once and off
   offers Undo (a toast, drawn over the dialog and reachable while it is
   open: a pointer, or F6 to the toasts), and shows as flipped until its own
   refresh lands (an earlier refresh, another switch's, doesn't flash it
   back); its error shows in the dialog while it is open. Who turned one off
   from `agentAccess.turnedOff` (a name for owners and admins while that
-  person is a member, "an admin" for the agent's creator, else no name).
-  Which switches the viewer may flip is the server's
-  `agentAccess.switchableAgentIds` (the switch route's own rule), never
-  worked out here: owners and admins (`manageExternalAuth`) see every agent,
-  one not in it disabled; anyone else only the agents in it, an admin's off
-  disabled with its request unanswerable. The summary and the button show
-  while the viewer has a row to show (`list.rows`); with none, neither, and
-  the dialog closes if it was open. No agents in the server: "No agents in
+  person is a member, else no name). Which switches may be flipped is the
+  server's `agentAccess.switchableAgentIds` (the switch route's own rule),
+  never worked out here: owners and admins see every agent, one not in it
+  disabled. With no agent row the dialog keeps the range alone. No agents in the server: "No agents in
   {server} yet." in the card. An App added for selected agents opens here
   with the list's dialog open (`agentListReveal.ts`, marked by the install
   confirmation's Add, taken once the access is read, so a detail with no
@@ -259,11 +331,14 @@ from outside it, until each piece finds its home:
   `tests/agentAccessSummaryModel.test.ts`;
   `tests/appsDiscover.behavior.test.tsx` adds for selected agents; pictures:
   `screens.apps.detail.agents.{many,many.phone,dialog,dialog.phone,pending}`
-  and the `screens.apps.detail.access.*` states (their dialog)),
+  and the `screens.apps.detail.access.*` states (their dialog; `member`: the
+  card alone)),
   "Privacy and permissions" (`InstalledAppPrivacy.tsx`, in place of the old
   login access and App permissions sections): "What it can see in Raft"
   for admins, from the installation Approve update reads (`onState`, the
-  latest read only: `InstalledAppNotifications` drops a late answer): one
+  latest read only: `InstalledAppNotifications` drops a late answer), and
+  for anyone else from their installed-detail read's `can_see` (what this
+  Server approved, never a waiting update's; its data groups too, Kirby): one
   line per approved login scope and data group (`appPrivacyLines.ts`, maps
   typed from `RaftOAuthScope` and `AppNotificationGroup`: name and avatar,
   which server, agents' names and avatars; `openid` has no line; a name
@@ -274,9 +349,13 @@ from outside it, until each piece finds its home:
   keeps itself" for everyone, the App's `dataAccessSummary` or that it said
   nothing, and a link to its privacy policy when it declared one. Then "Basic
   information" (developer, website, privacy policy, support, category,
+  Sharing for an App built here: to those who manage it Only this server,
+  Servers you send a link to or Everyone, in the marketplace (`ownAppSharingLine`: the Sharing tab's answer, and "Review pending" while a review is open),
+  to anyone else only "Only this server" while it is `server_local`,
   updated; privacy policy and support are links, shown only when the App
   declared them) and "Remove from {server}" (`AppRemoveSection.tsx`; the
-  same `DELETE .../install`). Its confirmation (`AppRemoveDialog.tsx`) lists
+  same `DELETE .../install`; its button at the row's end, beside the text, as
+  staging had it, cindyz 2026-11-30). Its confirmation (`AppRemoveDialog.tsx`) lists
   only what applies (`appRemoveLines.ts`, which names the server code each
   line follows): cards only while their buttons answer here, `@handle` only
   while its account is added, agent text only with a When to use. An MCP App
@@ -291,30 +370,66 @@ from outside it, until each piece finds its home:
   An App built here and installed here, opened by someone who can change it
   (`manageIntegrations`, as the old Edit; D22, `ownAppTabs.ts`): an info
   notice under the head (who made it, by name while a member, "you" for
-  its maker, else no name, and that the tabs after Overview are theirs and the
-  admins'; no "last changed" line, as no read says who changed what), then
+  its maker, else no name, and that only they and the admins see the tabs
+  after Overview; no "last changed" line, as no read says who changed what), then
   raft-ui Tabs (`OwnAppTabsList.tsx`, underline, one row that scrolls sideways
-  on a phone): Overview is the detail above, unchanged; App info, Login &
-  permissions, Cards & links and Sharing are the App editor's sections in
-  the panel, split by topic (App info: the editor's Profile, its heading
-  left to the tab and its status shown; Login &
-  permissions: Login with Raft and the client secret, Installation setup,
-  App permissions with the App's account and the server vouch, Webhook;
-  Cards & links: Card buttons and the link-preview version note, or a line
-  that it registered none; Sharing: Distribution, then the Danger zone's
+  when it doesn't fit, as English does in the 400px panel: raft-ui's TabsList
+  fades the hidden side, scrolls with the wheel and brings the selected tab
+  into view, so nothing here measures it; v33 E2's names: Overview, Listing, Sign-in and
+  permissions, Cards and links, Sharing). Overview is the detail above; the other
+  tabs are the App editor's sections in the panel, split by topic, as forms:
+  no identity head or Add to navigation bar over them (`identityShown`, the
+  panel named by the App instead). Listing: the editor's Profile, its heading
+  left to the tab and its status shown, each field saying where it shows,
+  example requests one box each with Add example (up to 3); Sign-in and
+  permissions: Login with Raft (the Client ID with Copy, `AppClientIdField`;
+  the client secret as a hidden field with Make a new one,
+  `AppClientSecretField`), Redirect URLs (`OwnAppRedirectUrlsSection` in
+  `AppReturnUrlFields.tsx`, build-11, slock #17632: one box per return URL
+  with ×, Add URL up to 5, the first the main one and a line saying so when
+  there are more; `ownAppReturnUrls.ts` checks them as the server does, a
+  duplicate in canonical form as typed, an unsafe or too long one (or an
+  empty first one under filled others) on Save, and puts the server's
+  APP_RETURN_URLS_INVALID on the box it names (`details.index`, slock
+  #17778; an older server's "Return URL n" text), the form's banner pointing
+  at it; a saved App's form, here or in the editor dialog, saves the whole
+  list as `returnUrls` and refills it from the answer), Permissions
+  (`OwnAppPermissionsChecklist`: one box per login scope and data group, a
+  plain line and its code name, the fixed sign-in lines checked and
+  disabled; then the server vouch's line), then Advanced, closed
+  (`OwnAppAdvancedSection`, build-12: what v33 doesn't draw, kept: the agent
+  manifest URL, Installation setup, the installation on this Server with its
+  ID, posting as the App, Webhook; closed, its fields stay mounted and Save
+  still sends them, and a field the browser finds invalid opens it);
+  Cards and links: Card buttons and the link-preview version note, or a line
+  that it registered none; Sharing: Who can install it (`OwnAppSharing.tsx`,
+  build-14, slock #17634; `useOwnAppShareLinks.ts`): Only this server (from a
+  shared App, POST …/server-only at once; off, with why, while the share-link
+  read's `serverOnly` says it can't; with links waiting it asks first, as
+  they stop working), Servers you send a link to (nothing is
+  sent until the first link) and Everyone, in Marketplace (Request
+  publishing, then where its review stands: `AppEditorShareRows`; a listed
+  or in-review App leaves it through those rows). Then Share links: Link for
+  a server (the editor's slug form, `ConnectedAppShareLinks listed={false}`)
+  and a table of used links (Installed date, Remove app: a confirmation and
+  a fresh second step, POST …/remove; or Not installed there now, no
+  action) and waiting ones (Revoke; Copy only for
+  a link made in this visit, as its URL is shown once), each by the slug it
+  was made for, never as a checked server name; then the Danger zone's
   Request offline and Delete). The editor's form state and save are
   `IntegrationsSection`'s, filled from the App's record when a tab after
   Overview first opens (Overview reads nothing more), its Save in the
-  footer on App info and Login & permissions (one PATCH for the whole form, as
+  footer on Listing and Sign-in and permissions (one PATCH for the whole form, as
   the dialog's), and the tab stays after a save; Delete closes the detail.
   The detail shows the App as the list now has it, so a save shows at once.
-  Members see the detail alone. The editor dialog stays for a new App and
-  for an App built here and not installed here. Tests:
+  Members see the detail alone. The editor dialog stays for an App built
+  here and not installed here; it no longer makes new Apps (Build your own
+  does, #wg-apps-ux:#54). Tests:
   `tests/appDetailV6.behavior.test.tsx` (D22 tests), pictures:
-  `screens.apps.detail.own.{tabs,access,access.phone,cards,cards.none,sharing,settings}`.
+  `screens.apps.detail.own.{tabs,access,access.phone,access.redirects,cards,cards.none,sharing,sharing.links,sharing.links.phone,settings}`.
   The installed detail (Overview) shows no agent prompt text: that is shown
   only while adding the App, in an update's review and in the editor's
-  Profile (an App built here's App info tab). Its content is keyed by the
+  Profile (an App built here's Listing tab). Its content is keyed by the
   App, so another App opened in the panel starts afresh. Tests:
   `tests/appDetailV6.behavior.test.tsx` (the row column, its resize and
   remembered width, Expand, Escape, the cover under 720px and on a phone,
@@ -331,12 +446,38 @@ from outside it, until each piece finds its home:
   makes it and its homepage (with Edit at its end for App managers, on
   Overview), and three tabs (`mcpAppTabs.ts`, `McpAppTabsList.tsx`, raft-ui
   Tabs as D22's; no fourth). Overview, nothing the head already says: its
-  description first, as body text with no heading (no "Intro"; shown at
+  description first, as body text with no heading (no "Intro", cindyz kept
+  it so after the 2026-11-30 audit, accounts-01; shown at
   every size, as a maximised panel or a phone hides the list's card; not
   when it is the head's when-to-use line again), then "MCP server" (`McpAppServerFacts`: the address, sign-in,
-  status, its tools and Refresh), "Who can use it" (`InstalledAppAgentAccess`
-  with an MCP App's `routes`: the server vouch at the card's head as an App
-  built here, the summary and Choose agents, each agent's switch
+  status, its tools and Refresh; until it is signed in only "Its tools show
+  once it's signed in"). Why it can't be used is the server's `health.reason`,
+  for every viewer (#wg-apps-ux:#51, `mcpAppHealthReason`), as the notice at
+  the top of Overview, before the description (`McpAppStatusNotice`,
+  #wg-apps-ux:#58 mcp-10, the design's F1 / R38): an account to sign in or add
+  (`sign_in_expired` warns, `needs_sign_in` and `needs_api_key` inform) says
+  who can fix it and that agents can't use the App until then, with the
+  viewer's step at its end (an App manager's Sign in / Sign in again / Add
+  key, or a member's Sign in again for their own expired account), which
+  does what it says through Accounts' own flows, in the click
+  (`McpAccountSteps`, #proj-workspace:#507): Sign in / Add key opens Connect
+  account on the shared account (the older UI's add form for an API key or
+  without personal accounts), Sign in again signs the one account that ran
+  out in again (with several, the account model focuses the first one's
+  Sign in again); nothing to start there, or an add form, brings the
+  Accounts heading to the top of the view and focuses it, never a tap that
+  seems to do nothing. Once it worked and the notice goes, focus goes to
+  the Accounts heading. A member otherwise reads that an admin signs
+  in, or they with their own account while members may connect their own;
+  never that the server is down (accounts-03). Only `unreachable` is the
+  orange "Can't reach this app" with Check again (App managers) and the
+  server's own error under it; when it answers, focus goes to the Tools'
+  status line. An older server's view falls back to
+  `mcpAppNeedsSignInToCheck`, App managers only. Edit's status (`McpAppServerFacts`)
+  shows the server's error only when it is `unreachable`, as data, never red
+  (mcp-11). Then "Who can use it" (`InstalledAppAgentAccess`
+  with an MCP App's `routes`: its card and Edit, the server vouch at the head
+  of Edit's dialog as an App built here's, each agent's switch
   `PUT /mcp/agents/:agentId/assignments/:appId`; no sign-in requests; its
   line (`usageLine`) says its agents use its accounts, the team account or a
   member's own they were given, not a Raft App's "signs in as itself"; the
@@ -352,7 +493,33 @@ from outside it, until each piece finds its home:
   one PATCH from the footer (Cancel puts the drafts back; a when to use
   over its limit can't be saved); focus goes to the name, then back to Edit
   after Cancel or a save. D22 keeps an App built here's profile on its App
-  info tab, an MCP App has no tab for it. The old Agents section's counts
+  info tab, an MCP App has no tab for it. What the App's server says about
+  itself (list-02, the view's `server.suggested`, App managers only) adds
+  two things for them. On Overview (not while Edit is open), the details'
+  notice under the head (`notice`: the panel's PanelNotice with its button
+  on the first line, the dialog's Banner), "The server calls itself
+  {name}." and what Use its details fills in ("Fills in the name,
+  description and icon.", a list in the locale's words): only what the
+  manager hasn't set (`mcpSuggestionOffer`, Kirby #wg-apps-ux:#53): the
+  name while it is still one the add flow fell back to (the handshake's
+  name or the host), the description and website while empty, and the
+  server's icon while the App has no logo; nothing left, no notice; no
+  Dismiss. The press writes the description and website in one PATCH, the
+  name in its own (a name taken by another App is refused and said, the
+  rest stays applied), then stores the icon
+  (`POST /mcp/apps/:id/logo/server-icon`); what was refused is said in the
+  details' error line. In Edit, while the App has no logo and the server
+  suggested an icon, Use the server's icon beside Upload (the same route; a
+  409 `managed_mcp_server_icon_unavailable` takes the button, and the icon
+  out of the notice, and says "This server's icon can't be used" under the
+  logo). Security (Tenny):
+  `mcpSuggestionForWeb` drops the server's `instructions` (text for a
+  model) and its icon's address (kept only as `hasIcon`) where every probe
+  and App view arrives (each call types its answer as `McpProbeWire` /
+  `McpAppViewWire`, which is not the web's type until `mcpProbeForWeb` /
+  `mcpAppViewForWeb` turns it into one), so neither reaches state or the
+  page; suggested text is React text only; a website is kept only as
+  https (the server caps suggested text to the profile's limits, #17669). The old Agents section's counts
   (following the default, pinned, off) are gone on purpose: the Accounts
   tab's rows say which agents use each account.
   Accounts: `McpAppConnectionsSection` (Connect account, Members can connect
@@ -365,14 +532,29 @@ from outside it, until each piece finds its home:
   account's ⋯ starts with Make default / Remove default (a personal one never
   has it; on a team account whose sign-in ran out Make default stays, disabled,
   with "Sign in again first" as its second line and `aria-describedby`, while
-  Remove default is always allowed), which asks first
+  Remove default is always allowed; a team account whose sign-in ran out
+  names who signed it in beside its badge, from `signedInBy`
+  (`mcpLapsedSignerLines`, #wg-apps-ux:#51): "Signed in by Bob · needs Bob to
+  sign in again" and "Signed in 3 days ago" when the server knows when, or
+  "The person who signed in has left · an admin needs to sign in again"), which asks first
   (`McpDefaultChangeDialog`, a ConfirmDialog: the agents that change account,
   `mcpDefaultFollowers` over
   `GET /mcp/apps/:id/account-agents`, as the member list's rows without their
   status lights; Make default primary, Remove default warning with Keep
   default), then `PUT /mcp/apps/:id/default` (`connectionId`, null for none).
-  Connect account asks "Whose account is this?", Mine or The team's (admins
-  only; values `personal` / `shared`); a team one's All agents starts on only
+  Connect account (v33 C2 connect-notion, accounts-08/09: the App's icon by
+  the title, "By {maker} · {host}" and its when to use under it; "Connect a
+  {App} account" while it has none, "another" after; agents only, no App's
+  bot unless it already uses an account (`mcpAgentRowsOnly`, every picker); Sign in with {App} for either kind; the OAuth client, cindyz / AppFather
+  2026-11-30: shown directly where automatic registration can't be used (a
+  registered-only template, a provider policy, unreadable settings, a probe
+  saying `manual_required`, which starts on a registered client); where it
+  can, Raft registers itself and "Use a registered client" waits under a
+  collapsed Advanced at the dialog's end, folding it goes back to automatic;
+  automatic registration refused or unsupported, `mcpOAuthRegistrationRefused`,
+  and only that, opens it with the box ticked and the error right above it)
+  asks "Whose account is this?", Team account (admins only, listed first) or
+  My account (the default; values `shared` / `personal`); a team one's All agents starts on only
   while there is no default, and turned on over one an info Banner above
   Connect says it replaces it and how many agents move. Edit only picks agents
   (no All agents switch; it sends `agentIds` alone, so the default stays), and
@@ -385,13 +567,28 @@ from outside it, until each piece finds its home:
   have shows Overview and the address says so, and with MCP App accounts
   off their `?mcp_app=` link leaves the address. The view, its background status check and the
   drafts are `useMcpAppView.ts`; the page's opening, address, tabs, Discover's
-  Add and the new-App form are `useMcpAppDetails.tsx`. Only the new-App form
-  (Add App ▸ Add a Custom MCP App, `McpAppEditor`: Profile and MCP server) stays a dialog; the App
+  Add and the add dialog are `useMcpAppDetails.tsx`. Add ▸ Connect with an
+  MCP URL is the same `AddServiceDialog` (v33 B1 mcp-url, mcp-tools), in
+  the order cindyz and AppFather set: address, Check, Sign in, then the tools
+  (most services list them only after a sign-in, so they show on the App's
+  Overview once it is added). Check URL (`POST /mcp/probe`; nothing is made)
+  shows what is known: the host and how it signs in ("… signs in with a
+  Feishu account. Its tools show once you sign in."), its name (list-02:
+  the server's suggested title, else its suggested name, else its
+  handshake's name, else its host; editable), the server's suggested
+  description under it (plain text, three lines at most; the App's profile
+  starts with it and its https website; the tile stays the initial: the
+  suggested icon is never loaded by the browser), and, only for a server that lists its tools
+  without a token, those tools by name (the check returns names only; "Use without
+  signing in anyway" under them while it lists them without a token, which
+  adds it with no sign-in), Account type and Which agents for one that signs
+  in here, then Back and Sign in with {name} (or Add: no sign-in, an API key,
+  or `registration: manual_required`); the App
   it adds opens here, on Overview, whose Accounts come first (v6; no Accounts tab). zh says 账号
   (帳號) for its accounts with the service, from its Overview's Accounts to Remove's
   lines; the App's own account in Raft stays 账户 (帳戶). The admins' account is
   "Team account" / 团队账号 wherever it is named (Overview's Accounts, an agent's
-  Apps tab and account drawer, the Connect card, Remove's lines, Who can use
+  Apps tab and Change account dialog, the Connect card, Remove's lines, Who can use
   it's line, Settings › App authorizations), never "shared account"
   (`tests/appDetailTerminology.i18n.test.ts`). Tests:
   `tests/mcpAppDetail.behavior.test.tsx`, `tests/mcpAppAutoCheck.behavior.test.tsx`,
@@ -478,18 +675,35 @@ from outside it, until each piece finds its home:
   still go through `connected-apps/connectedAppMapping.ts`. Its rules differ from that file on
   purpose: a connected service is never `official` (Raft's listing is
   `listedByRaft`), and no field names an App type to people (`kind` is for
-  behaviour only). States are ids (`normal`, `updateNeedsApproval`,
-  `signInExpired`, `cannotConnect`); the last two wait for the server's
-  `status.defaultConnectionStatus`. Every state but `normal` is produced for
-  App managers only (`context.canManage`), whatever the record carries. Tests: `tests/appView.test.ts`.
+  behaviour only). States are ids (`normal`, `updateNeedsApproval`, and a
+  connected service's `McpAppStatusReason`: the list item's `status.reason`,
+  every viewer's; an older server's item, with none, reads the default
+  account's status for App managers), and `step` is what this viewer can do
+  about it from the card (Review, or the reason's step: an App manager's
+  only; a member acts from the App's details). An update to approve is produced for App managers only
+  (`context.canManage`). Tests: `tests/appView.test.ts`.
+- `mcpAppStatusReason.ts` (#wg-apps-ux:#51): the one table of what each MCP
+  App status reason says (`sign_in_expired` "Sign-in expired",
+  `needs_sign_in` "Not signed in", `needs_api_key` "Needs an API key",
+  `unreachable` "Can't reach this app", `disabled` "Turned off") and the
+  App manager's step on the card (Sign in again, Sign in, Add key; a member
+  has none there and acts from the App's details, their own account under
+  Accounts, and the card says who fixes it instead, `waiting`: "Waiting for an
+  admin to sign in", #wg-apps-ux:#58 mcp-13); the
+  card, the details (`mcpAppHealthReason`, `mcpAppHealthWordId`) and an
+  Agent's Apps tab (`mcpAgentConnectionReason`) all read it. `onCard` turns a
+  reason off on the list's card alone (whether a never-signed-in App shows
+  "Not signed in" there is open with cindyz). Null, absent and a reason this
+  web doesn't know read as none. Tests: `tests/mcpAppStatusReason.test.ts`.
 - `AppCard.tsx`: the redesign's card (`AppCard`, `AppCardSkeleton`), drawn
   from an `AppView`, used by Yours and Discover. The whole card opens the detail
   through a cover button named after the App, and its one button (a state's
   step in `variant="yours"`, Add in `variant="discover"`) sits above the
   cover; a button whose callback the caller leaves out is not drawn (a
   member's view), and without `onOpen` the card is not a button at all. A state says its words in place of the source line, with
-  the attention dot on the logo (`AppCardAttentionDot`, the one place its
-  look is decided). The card is its own container: under 360px of card the
+  the mark on the logo (`AppCardAttentionDot`, the one place its look is
+  decided: an update to approve today's pink; a reason orange with its step,
+  grey without one (v33 R31), none when turned off). The card is its own container: under 360px of card the
   button takes its own line. It never names an App type, shows an address,
   or says reviewed. `appCardSource.ts` builds the source line's parts.
   Tests: `tests/appCard.behavior.test.tsx` (DOM); pictures:

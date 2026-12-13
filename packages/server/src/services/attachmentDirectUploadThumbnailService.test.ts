@@ -16,6 +16,22 @@ import {
   messages,
   users,
 } from "../db/schema";
+import { readFileSync } from "node:fs";
+import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { attachmentImageDecodeFailuresTotal } from "../metrics";
+import { useHostSafeHeicMemoryLimit } from "../test/nativeImageDecodeFixture";
+import {
+  NATIVE_IMAGE_DECODE_BACKGROUND_QUEUE_TIMEOUT_MS,
+  NATIVE_IMAGE_DECODE_CLEANUP_TIMEOUT_MS,
+  NATIVE_IMAGE_DECODE_JOB_TIMEOUT_MS,
+  NATIVE_IMAGE_DECODE_KILL_GRACE_MS,
+  nativeImageDecodeConfigFromEnv,
+  renderAttachmentThumbnail,
+  setNativeImageDecodeConfigForTests,
+  type NativeImageDecodeConfig,
+} from "./attachmentImageDecode/nativeThumbnail";
 import type { StorageBackend } from "./storageService";
 import { resetStorageForTests } from "./storageService";
 import { createChannel } from "./channelService";
@@ -23,8 +39,10 @@ import { createServer } from "./serverService";
 import { DurableAttachmentUploadSessionService } from "./attachmentUploadSessionService";
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import {
+  DIRECT_UPLOAD_THUMBNAIL_LEASE_MS,
   DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS,
   DIRECT_UPLOAD_THUMBNAIL_MAX_SOURCE_BYTES,
+  DIRECT_UPLOAD_THUMBNAIL_READ_TIMEOUT_MS,
   claimNextDirectUploadThumbnailForTests,
   processDirectUploadThumbnail,
   processNextDirectUploadThumbnail,
@@ -339,4 +357,177 @@ test("a worker whose lease was taken over cannot write the outcome", async () =>
   const [projection] = await getDb().select().from(attachments).where(eq(attachments.id, attachmentId));
   const [object] = await getDb().select().from(attachmentObjects).where(eq(attachmentObjects.id, projection!.objectId));
   assert.equal(object?.thumbnailKey, null);
+});
+
+// #raft-architecture:#72: decoding runs in a native libvips process per image,
+// by the type the bytes are; a failure caused by the bytes is final on the
+// first attempt, an infrastructure failure is retried.
+
+const heicSample = () => readFileSync(new URL("../routes/fixtures/preview-sample.heic", import.meta.url));
+
+async function objectOf(attachmentId: string) {
+  const [projection] = await getDb().select().from(attachments).where(eq(attachments.id, attachmentId));
+  const [object] = await getDb().select().from(attachmentObjects).where(eq(attachmentObjects.id, projection!.objectId!));
+  return object!;
+}
+
+/** Run the decoder with some of its tools replaced by shell scripts. */
+async function withFakeDecoderTools<R>(tools: Record<string, string>, run: () => Promise<R>, overrides: Partial<NativeImageDecodeConfig> = {}): Promise<R> {
+  const dir = await mkdtemp(path.join(tmpdir(), "direct-thumb-tools-"));
+  const binaries: Record<string, string> = { ...nativeImageDecodeConfigFromEnv().binaries };
+  try {
+    for (const [name, script] of Object.entries(tools)) {
+      const file = path.join(dir, name);
+      await writeFile(file, `#!/bin/sh\n${script}\n`);
+      await chmod(file, 0o755);
+      binaries[name] = file;
+    }
+    setNativeImageDecodeConfigForTests({
+      ...nativeImageDecodeConfigFromEnv(),
+      timeoutMs: 500,
+      headerTimeoutMs: 500,
+      ...overrides,
+      binaries: binaries as ReturnType<typeof nativeImageDecodeConfigFromEnv>["binaries"],
+    });
+    return await run();
+  } finally {
+    setNativeImageDecodeConfigForTests(null);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function failureCount(kind: string, reason: string): Promise<number> {
+  const metric = await attachmentImageDecodeFailuresTotal.get();
+  return metric.values.find((value) => value.labels.kind === kind && value.labels.reason === reason)?.value ?? 0;
+}
+
+test("a HEIC declared as a PNG is decoded as HEIC by the native decoder, and stored as HEIC", async () => {
+  const { storage, upload, session, clock } = await fixture();
+  const cdn = new CdnStorage();
+  const { uploadId, attachmentId } = await upload("image/png", heicSample(), "photo.png");
+  const restore = useHostSafeHeicMemoryLimit();
+  try {
+    assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "done");
+  } finally {
+    restore();
+  }
+  assert.equal((await session(uploadId)).thumbnailState, "done");
+  const object = await objectOf(attachmentId);
+  assert.equal(object.mimeType, "image/heic", "the type read from the bytes, not the declared one");
+  const written = cdn.puts.get(object.thumbnailKey!);
+  const metadata = await sharp(written!.bytes).metadata();
+  assert.deepEqual([metadata.format, metadata.width, metadata.height], ["webp", 32, 32]);
+});
+
+test("a truncated HEIC declared as a PNG fails on its first attempt, is never retried, and the next upload still gets its thumbnail", async () => {
+  const { storage, upload, session, clock, advance } = await fixture();
+  const cdn = new CdnStorage();
+  const heic = heicSample();
+  const { uploadId, attachmentId } = await upload("image/png", heic.subarray(0, Math.floor(heic.length / 2)), "photo.png");
+  const restore = useHostSafeHeicMemoryLimit();
+  try {
+    assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "failed");
+  } finally {
+    restore();
+  }
+  const final = await session(uploadId);
+  assert.equal(final.thumbnailState, "failed");
+  assert.equal(final.thumbnailAttempts, 1);
+  assert.equal((await objectOf(attachmentId)).mimeType, "image/heic");
+  advance(61_000);
+  assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "idle", "never retried");
+  assert.equal(cdn.puts.size, 0);
+
+  await upload("image/png", await png());
+  assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "done");
+});
+
+test("a decoder crash or timeout is final on the first attempt, logged with the attachment id and counted", async () => {
+  for (const [script, reason] of [["kill -SEGV $$", "crash"], ["sleep 30 & wait", "timeout"]] as const) {
+    const { storage, upload, session, clock } = await fixture();
+    const { uploadId, attachmentId } = await upload("image/png", await png());
+    const before = await failureCount("png", reason);
+    const logged: unknown[][] = [];
+    const consoleError = console.error;
+    console.error = (...args: unknown[]) => { logged.push(args); };
+    try {
+      const outcome = await withFakeDecoderTools({ vipsheader: script }, () =>
+        processNextDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }));
+      assert.equal(outcome, "failed");
+    } finally {
+      console.error = consoleError;
+    }
+    const final = await session(uploadId);
+    assert.equal(final.thumbnailState, "failed");
+    assert.equal(final.thumbnailAttempts, 1);
+    assert.equal(await failureCount("png", reason), before + 1);
+    assert.ok(logged.some(([message, meta]) => message === `[attachment-image-decode] decoder ${reason}`
+      && (meta as { attachmentId?: string }).attachmentId === attachmentId));
+  }
+});
+
+test("a decoder that cannot start is retried, not failed", async () => {
+  const { storage, upload, session, clock } = await fixture();
+  const { uploadId } = await upload("image/png", await png());
+  setNativeImageDecodeConfigForTests({
+    ...nativeImageDecodeConfigFromEnv(),
+    binaries: { ...nativeImageDecodeConfigFromEnv().binaries, prlimit: "/nonexistent/prlimit" },
+  });
+  try {
+    assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }), "retry");
+  } finally {
+    setNativeImageDecodeConfigForTests(null);
+  }
+  const after = await session(uploadId);
+  assert.equal(after.thumbnailState, "pending");
+  assert.equal(after.thumbnailAttempts, 1);
+});
+
+test("a failing thumbnail write is retried, not failed", async () => {
+  const { storage, upload, session, clock } = await fixture();
+  const { uploadId } = await upload("image/png", await png());
+  const cdn = new CdnStorage();
+  cdn.put = async () => { throw new Error("cdn unavailable"); };
+  assert.equal(await processNextDirectUploadThumbnail({ storage, cdnStorage: cdn, now: clock }), "retry");
+  const after = await session(uploadId);
+  assert.equal(after.thumbnailState, "pending");
+  assert.equal(after.thumbnailAttempts, 1);
+});
+
+test("a busy decoder costs a direct upload no attempt, and is not asked again until the retry delay passed", async () => {
+  const { storage, upload, session, clock, advance } = await fixture();
+  const image = await png();
+  const { uploadId } = await upload("image/png", image);
+  const deps = { storage, cdnStorage: new CdnStorage(), now: clock };
+  for (let round = 0; round <= DIRECT_UPLOAD_THUMBNAIL_MAX_ATTEMPTS; round += 1) {
+    // A slow decode holds the only slot, and the queue has no room.
+    await withFakeDecoderTools({ vipsheader: "exec sleep 30" }, async () => {
+      const holder = renderAttachmentThumbnail(image, { svg: false }).catch(() => undefined);
+      assert.equal(await processNextDirectUploadThumbnail(deps), "busy");
+      await holder;
+    }, { queueLimit: 0, timeoutMs: 2_000, headerTimeoutMs: 2_000 });
+    const after = await session(uploadId);
+    assert.equal(after.thumbnailState, "pending");
+    assert.equal(after.thumbnailAttempts, 0);
+    assert.equal(await processNextDirectUploadThumbnail(deps), "idle");
+    advance(61_000);
+  }
+  assert.equal(await processNextDirectUploadThumbnail(deps), "done");
+});
+
+test("a worker whose lease was taken over does not rewrite the stored type", async () => {
+  const { storage, upload, clock } = await fixture();
+  const { uploadId, attachmentId } = await upload("image/png", heicSample(), "photo.png");
+  const claim = await claimNextDirectUploadThumbnailForTests(clock());
+  assert.equal(claim?.id, uploadId);
+  await getDb().update(attachmentUploadSessions).set({ thumbnailLeaseExpiresAt: new Date(clock().getTime() + 1) })
+    .where(eq(attachmentUploadSessions.id, uploadId));
+  assert.equal(await processDirectUploadThumbnail({ storage, cdnStorage: new CdnStorage(), now: clock }, claim!), "lost_lease");
+  assert.equal((await objectOf(attachmentId)).mimeType, "image/png");
+});
+
+test("the slowest run fits its lease, with a minute to write", async () => {
+  const perDecode = NATIVE_IMAGE_DECODE_BACKGROUND_QUEUE_TIMEOUT_MS + NATIVE_IMAGE_DECODE_JOB_TIMEOUT_MS + NATIVE_IMAGE_DECODE_KILL_GRACE_MS + NATIVE_IMAGE_DECODE_CLEANUP_TIMEOUT_MS;
+  // An SVG decodes twice: its thumbnail and its lightbox preview.
+  assert.ok(DIRECT_UPLOAD_THUMBNAIL_READ_TIMEOUT_MS + 2 * perDecode + 60_000 < DIRECT_UPLOAD_THUMBNAIL_LEASE_MS);
 });

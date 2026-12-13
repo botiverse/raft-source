@@ -148,6 +148,12 @@ const CONFINED_IN_UNIT_REASON = new RegExp(String.raw`runs in systemd unit (${SY
  *     receiving data (raft-computer-installer#85; before it, `install_failed`
  *     with the engine's `DOWNLOAD_FAILED: idle timeout`); nothing changed.
  *     Retried once like DOWNLOAD_FAILED (INSTALLER_RECEIPT_RETRY_CODES).
+ *   download_failed — the download of the Computer artifact failed for any
+ *     other transfer reason (timeout, too slow to finish, connection or
+ *     response error), after the installer's own retries with resume
+ *     (raft-computer-installer upgrade candidate download; before it,
+ *     `install_failed` with a `DOWNLOAD_FAILED` diagnostic). Nothing changed.
+ *     Retried once (INSTALLER_RECEIPT_RETRY_CODES).
  *   disk_full — the machine is out of disk space (#140): the installer's
  *     receipt code (raft-computer-installer#91), or the Computer's own
  *     refusal before it starts the installer, which sends the same code with
@@ -155,7 +161,7 @@ const CONFINED_IN_UNIT_REASON = new RegExp(String.raw`runs in systemd unit (${SY
  *     the Server (not in INSTALLER_RECEIPT_RETRY_CODES): it fails the same
  *     way until space is freed. Projected as `diskFull`, not a failure hint.
  */
-export const INSTALLER_REASON_CLASS_CODES = ["earlier_recovery_pending", "candidate_check_timed_out", "candidate_check_failed", "download_stalled", COMPUTER_UPGRADE_DISK_FULL_CODE] as const;
+export const INSTALLER_REASON_CLASS_CODES = ["earlier_recovery_pending", "candidate_check_timed_out", "candidate_check_failed", "download_stalled", "download_failed", COMPUTER_UPGRADE_DISK_FULL_CODE] as const;
 export type InstallerReasonClassCode = (typeof INSTALLER_REASON_CLASS_CODES)[number];
 
 // FALLBACK ONLY, for Computers before the fixed fields (1.25.3 and older send
@@ -261,6 +267,7 @@ export const UPGRADE_REQUEST_REASON_CODES = [
   "candidate_check_timed_out",
   "candidate_check_failed",
   "download_stalled",
+  "download_failed",
   "disk_full",
   // #140: the Computer was running another request's installer for a different target.
   "upgrade_already_running",
@@ -980,6 +987,10 @@ export const UPGRADE_AUTO_RETRY_ABANDON_MS = 5 * 60 * 1000;
  *     same stall was `install_failed` + DOWNLOAD_FAILED. Only from the fixed
  *     fields: an older Computer relays only the installer's text, which was
  *     never retried.
+ *   download_failed — the same artifact download, failed for another transfer
+ *     reason after the installer's own retries (#proj-raft-computer:#151):
+ *     the receipt's own code, whatever the diagnostic code. Before it, the
+ *     same failure was `install_failed` + DOWNLOAD_FAILED.
  * Not listed, on purpose: the other download-step codes (installer_download_too_large,
  * installer_checksum_mismatch, invalid_installer_checksum,
  * invalid_immutable_installer_release, unsupported_installer_target,
@@ -996,6 +1007,7 @@ export const UPGRADE_AUTO_RETRY_FAILURE_CODES = [
   "installer_download_failed",
   "DOWNLOAD_FAILED",
   "download_stalled",
+  "download_failed",
 ] as const;
 export type UpgradeAutoRetryFailureCode = (typeof UPGRADE_AUTO_RETRY_FAILURE_CODES)[number];
 
@@ -1038,6 +1050,7 @@ const INSTALLER_RECEIPT_RETRY_CODES: ReadonlyArray<{ code: string; diagnosticCod
   { code: "release_resolution_failed", diagnosticCode: null, retry: "release_resolution_failed" },
   { code: "install_failed", diagnosticCode: "DOWNLOAD_FAILED", retry: "DOWNLOAD_FAILED" },
   { code: "download_stalled", diagnosticCode: null, retry: "download_stalled" },
+  { code: "download_failed", diagnosticCode: null, retry: "download_failed" },
 ];
 
 /** The allow-listed code for an installer receipt reported as fixed fields, or null. */

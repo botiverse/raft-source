@@ -33,6 +33,7 @@ import {
   createAttachmentStorageRouter,
   __setStorageForTests,
   resetStorageForTests,
+  StorageTimeoutError,
   type StorageBackend,
 } from "../services/storageService";
 import { WorkerPoolBusy } from "../services/workerPool/errors";
@@ -46,6 +47,7 @@ import {
   MAX_ATTACHMENT_UPLOAD_FILES,
   getAttachmentStreamingBaseUrl,
   isHtmlAttachmentMimeType,
+  resetVideoInfoReadsForTests,
   resolveAttachmentMimeType,
   shouldStreamAttachmentThroughServerForRequest,
 } from "./attachments";
@@ -850,6 +852,189 @@ test("GET /api/attachments/:id/preview returns bounded XLSX data and typed failu
   }
 });
 
+test("GET /api/attachments/:id/video-info reads the frame rate from the file's headers, for readers only", async ({ app }) => {
+  try {
+    const db = getDb();
+    const [user] = await db.insert(users).values({
+      email: "video-info-route@slock.test",
+      name: "video-info-route",
+      displayName: "Video Info Route",
+      passwordHash: await fixturePasswordHash("password123"),
+      emailVerified: true,
+      profileSetupCompletedAt: new Date(),
+    }).returning();
+    const server = await createServer("Video Info Route", "video-info-route", user.id);
+    const channel = await createChannel(server.id, "video-info-route", "channel");
+    const token = await tokenForHuman(user.email);
+    const fixtures = path.join(path.dirname(new URL(import.meta.url).pathname), "../test/fixtures/video");
+    const files: Record<string, Buffer> = {
+      [`${server.id}/clip.mp4`]: fs.readFileSync(path.join(fixtures, "25fps-moov-end.mp4")),
+      [`${server.id}/clip.webm`]: fs.readFileSync(path.join(fixtures, "25fps.webm")),
+      [`${server.id}/notes.txt`]: Buffer.from("not a video"),
+    };
+    const mp4Id = "00000000-0000-4000-8000-000000000301";
+    const webmId = "00000000-0000-4000-8000-000000000302";
+    const textId = "00000000-0000-4000-8000-000000000303";
+    const row = (id: string, filename: string, mimeType: string) => ({
+      id,
+      channelId: channel.id,
+      uploaderId: user.id,
+      uploaderType: "user" as const,
+      filename,
+      mimeType,
+      sizeBytes: files[`${server.id}/${filename}`]!.length,
+      storageKey: `${server.id}/${filename}`,
+      thumbnailKey: null,
+      contentHash: `video-info-${filename}`,
+    });
+    await insertLinkedAttachmentsWithObjects([
+      row(mp4Id, "clip.mp4", "video/mp4"),
+      row(webmId, "clip.webm", "video/webm"),
+      row(textId, "notes.txt", "text/plain"),
+    ]);
+    const ranges: Array<[string, number, number]> = [];
+    __setStorageForTests({
+      async put() {},
+      async get(key) { return Readable.from([files[key]!]); },
+      async readRange(key, start, end) {
+        ranges.push([key, start, end]);
+        return files[key]!.subarray(start, end + 1);
+      },
+      async delete() {},
+    });
+    const headers = { Authorization: `Bearer ${token}`, "X-Server-Id": server.id };
+
+    const mp4Res = await fetch(`${app.baseUrl}/api/attachments/${mp4Id}/video-info`, { headers });
+    assert.equal(mp4Res.status, 200);
+    assert.deepEqual(await mp4Res.json(), { frameRate: 25 });
+    assert.match(mp4Res.headers.get("cache-control") ?? "", /^private/);
+    const webmRes = await fetch(`${app.baseUrl}/api/attachments/${webmId}/video-info`, { headers });
+    assert.deepEqual(await webmRes.json(), { frameRate: 25 });
+    // Only video is read; anything else answers null without touching storage.
+    const readsBefore = ranges.length;
+    const textRes = await fetch(`${app.baseUrl}/api/attachments/${textId}/video-info`, { headers });
+    assert.deepEqual(await textRes.json(), { frameRate: null });
+    assert.equal(ranges.length, readsBefore);
+
+    const { userB, serverB } = await seedCrossServerFixture();
+    const outsiderRes = await fetch(`${app.baseUrl}/api/attachments/${mp4Id}/video-info`, {
+      headers: { Authorization: `Bearer ${await tokenForHuman(userB.email)}`, "X-Server-Id": serverB.id },
+    });
+    assert.equal(outsiderRes.status, 404);
+  } finally {
+    resetStorageForTests();
+  }
+});
+
+test("GET /api/attachments/:id/video-info reads each file once, a few at a time, and never answers 500 for a store that is busy, slow or short", async ({ app }) => {
+  try {
+    const db = getDb();
+    const [user] = await db.insert(users).values({
+      email: "video-info-limits@slock.test",
+      name: "video-info-limits",
+      displayName: "Video Info Limits",
+      passwordHash: await fixturePasswordHash("password123"),
+      emailVerified: true,
+      profileSetupCompletedAt: new Date(),
+    }).returning();
+    const server = await createServer("Video Info Limits", "video-info-limits", user.id);
+    const channel = await createChannel(server.id, "video-info-limits", "channel");
+    const token = await tokenForHuman(user.email);
+    const fixtures = path.join(path.dirname(new URL(import.meta.url).pathname), "../test/fixtures/video");
+    const clip = fs.readFileSync(path.join(fixtures, "25fps-moov-end.mp4"));
+    const ids = {
+      memo: "00000000-0000-4000-8000-000000000311",
+      short: "00000000-0000-4000-8000-000000000312",
+      slow: "00000000-0000-4000-8000-000000000313",
+      held: "00000000-0000-4000-8000-000000000314",
+      other: "00000000-0000-4000-8000-000000000315",
+    };
+    const row = (id: string, filename: string, sizeBytes: number) => ({
+      id,
+      channelId: channel.id,
+      uploaderId: user.id,
+      uploaderType: "user" as const,
+      filename,
+      mimeType: "video/mp4",
+      sizeBytes,
+      storageKey: `${server.id}/${filename}`,
+      thumbnailKey: null,
+      contentHash: `video-info-limits-${filename}`,
+    });
+    await insertLinkedAttachmentsWithObjects([
+      row(ids.memo, "memo.mp4", clip.length),
+      // The stored size is larger than the object (64 bytes): the walk reads past its end and S3 answers 416.
+      row(ids.short, "short.mp4", clip.length),
+      row(ids.slow, "slow.mp4", clip.length),
+      row(ids.held, "held.mp4", clip.length),
+      row(ids.other, "other.mp4", clip.length),
+    ]);
+    const ranges: string[] = [];
+    let releaseHeld: () => void = () => {};
+    const heldOpen = new Promise<void>((resolve) => { releaseHeld = resolve; });
+    let heldStarted: () => void = () => {};
+    const heldReading = new Promise<void>((resolve) => { heldStarted = resolve; });
+    let slowFails = true;
+    __setStorageForTests({
+      async put() {},
+      async get() { return Readable.from([clip]); },
+      async readRange(key, start, end) {
+        const name = key.split("/").pop()!;
+        ranges.push(name);
+        if (name === "slow.mp4" && slowFails) throw new StorageTimeoutError("readRange", 30_000);
+        if (name === "held.mp4") { heldStarted(); await heldOpen; }
+        const object = name === "short.mp4" ? clip.subarray(0, 64) : clip;
+        if (start >= object.length) {
+          throw Object.assign(new Error("The requested range is not satisfiable"), { name: "InvalidRange", $metadata: { httpStatusCode: 416 } });
+        }
+        return object.subarray(start, end + 1);
+      },
+      async delete() {},
+    });
+    const headers = { Authorization: `Bearer ${token}`, "X-Server-Id": server.id };
+    const get = (id: string) => fetch(`${app.baseUrl}/api/attachments/${id}/video-info`, { headers });
+    const count = (name: string) => ranges.filter((r) => r === name).length;
+
+    resetVideoInfoReadsForTests();
+    // Remembered by id: the second request does not touch storage.
+    assert.deepEqual(await (await get(ids.memo)).json(), { frameRate: 25 });
+    const memoReads = count("memo.mp4");
+    assert.ok(memoReads > 0);
+    const again = await get(ids.memo);
+    assert.deepEqual(await again.json(), { frameRate: 25 });
+    assert.equal(count("memo.mp4"), memoReads);
+
+    // 416: no rate, not a server error.
+    const short = await get(ids.short);
+    assert.equal(short.status, 200);
+    assert.deepEqual(await short.json(), { frameRate: null });
+
+    // A storage timeout: no rate, not cached anywhere, read again next time.
+    const slow = await get(ids.slow);
+    assert.equal(slow.status, 200);
+    assert.deepEqual(await slow.json(), { frameRate: null });
+    assert.equal(slow.headers.get("cache-control"), "no-store");
+    slowFails = false;
+    assert.deepEqual(await (await get(ids.slow)).json(), { frameRate: 25 });
+
+    // Over the cap (one read, no queue here): the next file answers null at once, not 500, and isn't remembered.
+    resetVideoInfoReadsForTests({ maxConcurrent: 1, maxQueued: 0 });
+    const held = get(ids.held);
+    await heldReading;
+    const busy = await get(ids.other);
+    assert.equal(busy.status, 200);
+    assert.deepEqual(await busy.json(), { frameRate: null });
+    assert.equal(busy.headers.get("cache-control"), "no-store");
+    assert.equal(count("other.mp4"), 0);
+    releaseHeld();
+    assert.deepEqual(await (await held).json(), { frameRate: 25 });
+    assert.deepEqual(await (await get(ids.other)).json(), { frameRate: 25 });
+  } finally {
+    resetVideoInfoReadsForTests();
+    resetStorageForTests();
+  }
+});
+
 test("GET /api/attachments/:id rejects query access token and enforces serverId + route binding on minted downloadToken", async ({ app }) => {
   const { userB, serverA, serverB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
@@ -1270,6 +1455,28 @@ test("POST /api/attachments/upload rejects zero-byte files", async ({ app }) => 
   assert.deepEqual(await res.json(), { error: "Empty files are not allowed", code: "invalid_input", errorCode: "invalid_input" });
 });
 
+test("POST /api/attachments/upload answers a channelId that is no uuid as a channel the caller can't access, not a 500", async ({ app }) => {
+  const { userB, serverB } = await seedCrossServerFixture();
+  const tokenB = await tokenForHuman(userB.email);
+  const upload = async (channelId: string) => {
+    const body = new FormData();
+    body.append("channelId", channelId);
+    body.append("files", new Blob(["bytes"], { type: "text/plain" }), "note.txt");
+    const res = await fetch(`${app.baseUrl}/api/attachments/upload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id },
+      body,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  // A uuid no channel has is the baseline; a non-uuid answers exactly as it does (no oracle).
+  const unknown = await upload(randomUUID());
+  assert.equal(unknown.status, 403);
+  for (const channelId of ["not-a-uuid", "1", "' OR 1=1 --", `${randomUUID()}x`]) {
+    assert.deepEqual(await upload(channelId), unknown, channelId);
+  }
+});
+
 test("identical uploads create distinct attachment projections instead of hash-deduping", async () => {
   const previousUploadsDir = process.env.UPLOADS_DIR;
   const previousUploadsLocal = process.env.UPLOADS_LOCAL;
@@ -1564,7 +1771,7 @@ test("ATTACHMENT_UPLOAD_ENABLED=false disables human and agent uploads", async (
 });
 
 test("GET /api/attachments/:id/url and POST /urls local-storage fallback mint short-lived scoped downloadToken (never raw access token)", async ({ app }) => {
-  const { userB, serverB, channelB, attachmentId } = await seedCrossServerFixture();
+  const { userA, userB, serverA, serverB, channelB, attachmentId } = await seedCrossServerFixture();
   const tokenB = await tokenForHuman(userB.email);
 
   // Calling /:id/url with ?token= and no Authorization header is rejected (401).
@@ -1652,6 +1859,101 @@ test("GET /api/attachments/:id/url and POST /urls local-storage fallback mint sh
     typeof batchMediaUrls[0]!.expiresAt === "string"
     && Math.abs((Date.parse(batchMediaUrls[0]!.expiresAt) - Date.now()) / 1000 - ATTACHMENT_MEDIA_PREVIEW_PRESIGNED_URL_TTL_SECONDS) < 30,
   );
+
+  // Batch POST /urls also returns additive thumbnailUrl and (for SVG) rasterPreviewUrl
+  // alongside expiresAt, and omits unauthorized cross-server attachments completely.
+  const thumbImageId = "00000000-0000-4000-8000-0000000000da";
+  const thumbSvgId = "00000000-0000-4000-8000-0000000000db";
+  const deniedThumbId = "00000000-0000-4000-8000-0000000000dc";
+  await insertLinkedAttachmentsWithObjects({
+    id: thumbImageId,
+    channelId: channelB.id,
+    uploaderId: userB.id,
+    uploaderType: "user",
+    filename: "photo.png",
+    mimeType: "image/png",
+    sizeBytes: 64,
+    storageKey: `${serverB.id}/photo.png`,
+    thumbnailKey: `thumbs/${serverB.id}/${thumbImageId}.webp`,
+    contentHash: "feedface9a",
+  });
+  await insertLinkedAttachmentsWithObjects({
+    id: thumbSvgId,
+    channelId: channelB.id,
+    uploaderId: userB.id,
+    uploaderType: "user",
+    filename: "diagram.svg",
+    mimeType: "image/svg+xml",
+    sizeBytes: 64,
+    storageKey: `${serverB.id}/diagram.svg`,
+    thumbnailKey: `thumbs/${serverB.id}/${thumbSvgId}.webp`,
+    contentHash: "feedface9b",
+  });
+  const channelA = await createChannel(serverA.id, "private-a", "channel");
+  await insertLinkedAttachmentsWithObjects({
+    id: deniedThumbId,
+    channelId: channelA.id,
+    uploaderId: userA.id,
+    uploaderType: "user",
+    filename: "secret.png",
+    mimeType: "image/png",
+    sizeBytes: 64,
+    storageKey: `${serverA.id}/secret.png`,
+    thumbnailKey: `thumbs/${serverA.id}/${deniedThumbId}.webp`,
+    contentHash: "feedface9c",
+  });
+  const prevCdnBaseUrl = process.env.CDN_BASE_URL;
+  process.env.CDN_BASE_URL = "https://cdn.raft.test";
+  try {
+    const batchThumbsRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+      method: "POST",
+      headers: { ...bearerHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ attachmentIds: [thumbImageId, thumbSvgId, deniedThumbId] }),
+    });
+    assert.equal(batchThumbsRes.status, 200);
+    const { urls: batchThumbUrls } = (await batchThumbsRes.json()) as {
+      urls: Array<{ id: string; url: string; expiresAt: string | null; thumbnailUrl?: string; rasterPreviewUrl?: string }>;
+    };
+    const byId = new Map(batchThumbUrls.map((entry) => [entry.id, entry]));
+    assert.equal(byId.has(deniedThumbId), false, "unauthorized attachment must be omitted with no thumbnail leak");
+    assert.equal(byId.get(thumbImageId)?.thumbnailUrl, `https://cdn.raft.test/thumbs/${serverB.id}/${thumbImageId}.webp`);
+    assert.equal(byId.get(thumbImageId)?.rasterPreviewUrl, undefined);
+    assert.equal(byId.get(thumbSvgId)?.thumbnailUrl, `https://cdn.raft.test/thumbs/${serverB.id}/${thumbSvgId}.webp`);
+    assert.equal(byId.get(thumbSvgId)?.rasterPreviewUrl, `https://cdn.raft.test/previews/${serverB.id}/${thumbSvgId}.webp`);
+
+    // S3 presigned URL branch also emits a real ISO expiresAt + thumbnailUrl + rasterPreviewUrl.
+    __setStorageForTests({
+      async put() {},
+      async get() { throw new Error("not implemented"); },
+      async delete() {},
+      async getPresignedUrl(key) { return `https://r2.example.test/${key}?sig=1`; },
+    });
+    try {
+      const presignedBatchRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+        method: "POST",
+        headers: { ...bearerHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ attachmentIds: [thumbImageId, thumbSvgId, deniedThumbId] }),
+      });
+      assert.equal(presignedBatchRes.status, 200);
+      const { urls: presignedUrls } = (await presignedBatchRes.json()) as {
+        urls: Array<{ id: string; url: string; expiresAt: string | null; thumbnailUrl?: string; rasterPreviewUrl?: string }>;
+      };
+      const presignedById = new Map(presignedUrls.map((entry) => [entry.id, entry]));
+      assert.equal(presignedById.has(deniedThumbId), false);
+      assert.ok(
+        typeof presignedById.get(thumbImageId)?.expiresAt === "string"
+        && Date.parse(presignedById.get(thumbImageId)!.expiresAt!) > Date.now(),
+        "S3 presigned POST /urls must emit a real future ISO expiresAt",
+      );
+      assert.equal(presignedById.get(thumbImageId)?.thumbnailUrl, `https://cdn.raft.test/thumbs/${serverB.id}/${thumbImageId}.webp`);
+      assert.equal(presignedById.get(thumbSvgId)?.rasterPreviewUrl, `https://cdn.raft.test/previews/${serverB.id}/${thumbSvgId}.webp`);
+    } finally {
+      resetStorageForTests();
+    }
+  } finally {
+    if (prevCdnBaseUrl === undefined) delete process.env.CDN_BASE_URL;
+    else process.env.CDN_BASE_URL = prevCdnBaseUrl;
+  }
 
   // Hop 2: fetch the URL that hop 1 handed back. Auth/scope must pass before storage.
   const hop2 = await fetch(streamUrl, { redirect: "manual" });
@@ -2032,4 +2334,138 @@ for (const denial of ["cannot-post", "quota"] as const) test(`legacy upload reje
     assert.equal(response.status, 403, await response.text());
     assert.equal(writes, 0);
   } finally { quota.mockRestore(); resetStorageForTests(); }
+});
+
+test("media CDN signing gates private thumbnails on X-Raft-Media-Capabilities and verifies end-to-end with WebCrypto", async ({ app }) => {
+  const { MEDIA_CAPABILITIES_HEADER, SIGNED_THUMBNAILS_CAPABILITY, mediaSignedUrlKey, verifyMediaSignedUrl } = await import("@botiverse/raft-shared/src/mediaSignedUrl");
+  const { __resetMediaSignedUrlServiceForTests } = await import("../services/mediaSignedUrlService");
+  const { buildPrivateAttachmentThumbnailKey } = await import("../services/storageService");
+  const { userB, serverB, channelB } = await seedCrossServerFixture();
+  const tokenB = await tokenForHuman(userB.email);
+  const bearerHeaders = { Authorization: `Bearer ${tokenB}`, "X-Server-Id": serverB.id };
+
+  const svgId = "00000000-0000-4000-8000-0000000000e1";
+  const privateThumbKey = buildPrivateAttachmentThumbnailKey(serverB.id, svgId);
+  await insertLinkedAttachmentsWithObjects({
+    id: svgId,
+    channelId: channelB.id,
+    uploaderId: userB.id,
+    uploaderType: "user",
+    filename: "arch.svg",
+    mimeType: "image/svg+xml",
+    sizeBytes: 128,
+    storageKey: `attachments/v2/${serverB.id}/server/${svgId}/obj-e1.svg`,
+    thumbnailKey: privateThumbKey,
+    contentHash: "feedfacee1",
+  });
+
+  const secret = "api-test-media-signing-secret-0123456789abcd";
+  const mediaOrigin = "https://media.raftusercontent.com";
+  const saved = {
+    MEDIA_CDN_BASE_URL: process.env.MEDIA_CDN_BASE_URL,
+    MEDIA_SIGNING_KEY: process.env.MEDIA_SIGNING_KEY,
+    MEDIA_CDN_ORIGINAL_ATTACHMENTS_ENABLED: process.env.MEDIA_CDN_ORIGINAL_ATTACHMENTS_ENABLED,
+  };
+  process.env.MEDIA_CDN_BASE_URL = mediaOrigin;
+  process.env.MEDIA_SIGNING_KEY = secret;
+  process.env.MEDIA_CDN_ORIGINAL_ATTACHMENTS_ENABLED = "1";
+  __resetMediaSignedUrlServiceForTests();
+  __setStorageForTests({
+    async put() {},
+    async delete() {},
+    async get() { return Readable.from([Buffer.from("<svg/>")]); },
+    async getPresignedUrl(key) { return `https://r2-fallback.example.test/${key}`; },
+  });
+
+  try {
+    const workerKey = await mediaSignedUrlKey(secret);
+
+    // 1. Channel files list WITHOUT X-Raft-Media-Capabilities omits private signed thumbnailUrl (old mobile safe).
+    const filesNoCap = await fetch(`${app.baseUrl}/api/channels/${channelB.id}/files`, { headers: bearerHeaders });
+    assert.equal(filesNoCap.status, 200);
+    const noCapBody = (await filesNoCap.json()) as { files: Array<{ id: string; thumbnailUrl: string | null }> };
+    assert.equal(noCapBody.files.find((f) => f.id === svgId)?.thumbnailUrl, null);
+
+    // 2. Channel files list WITH X-Raft-Media-Capabilities: signed_thumbnails_v1 emits signed raft-media URL.
+    const filesWithCap = await fetch(`${app.baseUrl}/api/channels/${channelB.id}/files`, {
+      headers: { ...bearerHeaders, [MEDIA_CAPABILITIES_HEADER]: SIGNED_THUMBNAILS_CAPABILITY },
+    });
+    assert.equal(filesWithCap.status, 200);
+    const withCapBody = (await filesWithCap.json()) as { files: Array<{ id: string; thumbnailUrl: string | null }> };
+    const signedThumb = withCapBody.files.find((f) => f.id === svgId)?.thumbnailUrl;
+    assert.ok(signedThumb?.startsWith(`${mediaOrigin}/v1/a/d/`));
+    const verifiedThumb = await verifyMediaSignedUrl(signedThumb!, [workerKey], { origin: mediaOrigin });
+    assert.equal(verifiedThumb.ok, true);
+
+    // 3. POST /api/attachments/urls always returns signed url, thumbnailUrl, rasterPreviewUrl, and expiresAt.
+    const batchRes = await fetch(`${app.baseUrl}/api/attachments/urls`, {
+      method: "POST",
+      headers: { ...bearerHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ attachmentIds: [svgId] }),
+    });
+    assert.equal(batchRes.status, 200);
+    const { urls } = (await batchRes.json()) as {
+      urls: Array<{ id: string; url: string; expiresAt: string; thumbnailUrl?: string; rasterPreviewUrl?: string }>;
+    };
+    const item = urls.find((u) => u.id === svgId)!;
+    assert.ok(item.url.startsWith(`${mediaOrigin}/v1/a/d/`));
+    assert.ok(item.thumbnailUrl?.startsWith(`${mediaOrigin}/v1/a/d/`));
+    assert.ok(item.rasterPreviewUrl?.startsWith(`${mediaOrigin}/v1/a/d/`));
+    const verifiedOrig = await verifyMediaSignedUrl(item.url, [workerKey], { origin: mediaOrigin });
+    const verifiedRaster = await verifyMediaSignedUrl(item.rasterPreviewUrl!, [workerKey], { origin: mediaOrigin });
+    assert.equal(verifiedOrig.ok, true);
+    assert.equal(verifiedRaster.ok, true);
+    if (verifiedOrig.ok) {
+      // Active MIME image/svg+xml preserves its base MIME type and downgrades to attachment (`cd="a"`).
+      assert.equal(verifiedOrig.claims.ct, "image/svg+xml");
+      assert.equal(verifiedOrig.claims.cd, "a");
+    }
+
+    // 3b. Raster image GET /:id/url defaults to inline (`cd="i"`) and switches to attachment (`cd="a"`) on `?download=1`.
+    const pngId = "00000000-0000-4000-8000-0000000000e2";
+    await insertLinkedAttachmentsWithObjects({
+      id: pngId,
+      channelId: channelB.id,
+      uploaderId: userB.id,
+      uploaderType: "user",
+      filename: "photo.png",
+      mimeType: "image/png",
+      sizeBytes: 64,
+      storageKey: `attachments/v2/${serverB.id}/server/${pngId}/obj-e2.png`,
+      thumbnailKey: null,
+      contentHash: "feedfacee2",
+    });
+    const pngInlineRes = await fetch(`${app.baseUrl}/api/attachments/${pngId}/url`, { headers: bearerHeaders });
+    assert.equal(pngInlineRes.status, 200);
+    const pngInlineBody = (await pngInlineRes.json()) as { url: string };
+    const verifiedPngInline = await verifyMediaSignedUrl(pngInlineBody.url, [workerKey], { origin: mediaOrigin });
+    assert.equal(verifiedPngInline.ok, true);
+    if (verifiedPngInline.ok) {
+      assert.equal(verifiedPngInline.claims.ct, "image/png");
+      assert.equal(verifiedPngInline.claims.cd, "i");
+    }
+    const pngDownloadRes = await fetch(`${app.baseUrl}/api/attachments/${pngId}/url?download=1`, { headers: bearerHeaders });
+    assert.equal(pngDownloadRes.status, 200);
+    const pngDownloadBody = (await pngDownloadRes.json()) as { url: string };
+    const verifiedPngDownload = await verifyMediaSignedUrl(pngDownloadBody.url, [workerKey], { origin: mediaOrigin });
+    assert.equal(verifiedPngDownload.ok, true);
+    if (verifiedPngDownload.ok) {
+      assert.equal(verifiedPngDownload.claims.ct, "image/png");
+      assert.equal(verifiedPngDownload.claims.cd, "a");
+    }
+
+    // 4. GET /api/attachments/:id?selectScreenshot=1 still streams same-origin instead of redirecting to media CDN.
+    const screenshotRes = await fetch(`${app.baseUrl}/api/attachments/${svgId}?disposition=inline&selectScreenshot=1`, {
+      headers: bearerHeaders,
+      redirect: "manual",
+    });
+    assert.equal(screenshotRes.status, 200);
+  } finally {
+    resetStorageForTests();
+    __resetMediaSignedUrlServiceForTests();
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
 });

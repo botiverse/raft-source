@@ -114,7 +114,7 @@ test("an incomplete push ends the wait with the new result and Retry", async () 
   fireEvent.click(retry()!);
   await tick();
   push({ status: "incomplete", reason: "child_failed", unfinishedRuntimes: [] });
-  assert.match(row().textContent!, /the detection process failed/);
+  assert.match(row().textContent!, /Couldn't finish checking runtimes/);
   assert.ok(retry());
   assert.ok(screen.queryByTestId("machine-runtime-detection-rescan-error") === null);
 });
@@ -126,7 +126,7 @@ test("no push within 10 s: no result, and Retry", async () => {
   await tick(9_900);
   assert.equal(row().textContent, DETECTING);
   await tick(200);
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "No detection result came back.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Checking again didn't work. Try again.");
   assert.ok(retry());
 });
 
@@ -146,7 +146,7 @@ test("403: whom to ask, no button", async () => {
   renderAs("admin");
   fireEvent.click(retry()!);
   await tick();
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Ask the Computer's creator or someone with the Edit Machines capability to retry.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Ask the Computer's creator, or a server owner or admin, to retry.");
   assert.ok(retry() === null);
 });
 
@@ -155,7 +155,7 @@ test("a network error: the request was not sent, and Retry", async () => {
   renderAs("admin");
   fireEvent.click(retry()!);
   await tick();
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Couldn't send the detection request.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Checking again didn't work. Try again.");
   fireEvent.click(retry()!);
   await tick();
   assert.equal(rescans(post), 2);
@@ -164,7 +164,7 @@ test("a network error: the request was not sent, and Retry", async () => {
 test("without permission: no button, only whom to ask", async () => {
   renderAs("member");
   assert.ok(retry() === null);
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-hint").textContent, "Ask the Computer's creator or someone with the Edit Machines capability to retry.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-hint").textContent, "Ask the Computer's creator, or a server owner or admin, to retry.");
 });
 
 test("an unrelated machine-list refetch during the wait is not an answer: still detecting", async () => {
@@ -188,7 +188,7 @@ test("a report that landed before the press is not this press's answer", async (
   await tick(5_000);
   assert.equal(row().textContent, DETECTING);
   await tick(5_100);
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "No detection result came back.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Checking again didn't work. Try again.");
 });
 
 test("other HTTP failures: the request failed, and Retry", async () => {
@@ -196,7 +196,7 @@ test("other HTTP failures: the request failed, and Retry", async () => {
   renderAs("admin");
   fireEvent.click(retry()!);
   await tick();
-  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "The detection request failed.");
+  assert.equal(screen.getByTestId("machine-runtime-detection-rescan-error").textContent, "Checking again didn't work. Try again.");
   assert.ok(retry() !== null);
 });
 

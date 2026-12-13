@@ -198,9 +198,30 @@ export interface RuntimeAuthSocketSource {
 /** Past the server's relay budget, for the last poll and transport. */
 const MACHINE_OPERATION_SLACK_MS = 10_000;
 
+/**
+ * Every request here names its server (`serverId`, sent as X-Server-Id): the
+ * URL carries a server id the server checks the header against
+ * (requireServerMatchesParam), and the current server may have changed since
+ * the caller took it, or while a Computer operation is polled. Left to the
+ * client's interceptor, the header would be the current server's and the
+ * request a 400 `server_id_mismatch` (#proj-frontend:#141).
+ */
 export interface RuntimeAuthHttp {
-  get<T>(url: string): Promise<T>;
-  post<T>(url: string, body?: unknown): Promise<T>;
+  get<T>(url: string, serverId: string): Promise<T>;
+  post<T>(url: string, body: unknown, serverId: string): Promise<T>;
+}
+
+/**
+ * A failed read of a Computer operation's answer that will not pass by
+ * reading again: a 4xx other than 408 (timeout) and 429 (rate limit). A 404
+ * (expired, another replica's restart) is the usual one; a 400 or 403 means
+ * this read is refused as asked, and repeating it every poll until the budget
+ * ends only hides that. A 401 reaching here is past the client's refresh and
+ * its one retry (api/client.ts, which resends the same X-Server-Id): the
+ * session is gone. A 5xx or a lost connection is a blip: read again.
+ */
+export function machineOperationPollGivesUp(status: number | null): boolean {
+  return status !== null && status >= 400 && status < 500 && status !== 408 && status !== 429;
 }
 
 /** Thrown by `startLogin` (no valid login id) or a provider call (no valid result) when the server's answer does not check out. */
@@ -237,6 +258,13 @@ function loginPushHeader(payload: unknown): { serverId: string; machineId: strin
   return id ? { serverId, machineId, runtime, loginId: id } : null;
 }
 
+export interface BrokenRuntimeUpgradeEntry {
+  readonly runtime: RuntimeAuthRuntime;
+  readonly state: { readonly kind: "done"; readonly result: Extract<RuntimeUpgradeResult, { kind: "broken" }> };
+}
+
+const EMPTY_BROKEN_UPGRADES: readonly BrokenRuntimeUpgradeEntry[] = [];
+
 export class RuntimeAuthClient {
   /**
    * A POST that waits on the Computer (#otter-lounge:#1): the edge in front of
@@ -248,7 +276,7 @@ export class RuntimeAuthClient {
    * with no response, an outcome never learned, as a cut request did.
    */
   private async postWaitingOnComputer<T>(serverId: string, url: string, body: Record<string, unknown>, budgetMs: number): Promise<T> {
-    const started = await this.http.post<T | { operationId?: unknown }>(url, { ...body, respondAsync: true });
+    const started = await this.http.post<T | { operationId?: unknown }>(url, { ...body, respondAsync: true }, serverId);
     const operationId = asMachineOperationId((started as { operationId?: unknown } | null)?.operationId);
     if (!operationId) return started as T;
     const deadline = this.now() + budgetMs + MACHINE_OPERATION_SLACK_MS;
@@ -257,10 +285,10 @@ export class RuntimeAuthClient {
       await this.sleep(MACHINE_OPERATION_POLL_MS);
       let view: MachineOperationView;
       try {
-        view = await this.http.get<MachineOperationView>(path);
+        view = await this.http.get<MachineOperationView>(path, serverId);
       } catch (error) {
-        // Gone (expired, another replica's restart): never learned. A blip: read again.
-        if (runtimeAuthRequestError(error).status === 404) break;
+        // Gone or refused (machineOperationPollGivesUp): never learned. A blip: read again.
+        if (machineOperationPollGivesUp(runtimeAuthRequestError(error).status)) break;
         continue;
       }
       if (view.state !== "done") continue;
@@ -273,6 +301,9 @@ export class RuntimeAuthClient {
   private readonly cache = new Map<string, { value: RuntimeAuthView; expiresAt: number }>();
   private readonly reads = new Map<string, Promise<RuntimeAuthView>>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly brokenUpgrades = new Map<string, Map<RuntimeAuthRuntime, BrokenRuntimeUpgradeEntry>>();
+  private readonly brokenUpgradeSnapshots = new Map<string, readonly BrokenRuntimeUpgradeEntry[]>();
+  private readonly brokenUpgradeListeners = new Map<string, Set<() => void>>();
   private readonly loginHandlers = new Set<LoginHandlers>();
   /** The socket instance the handlers below are on, or null when none is needed. */
   private attached: RuntimeAuthSocket | null = null;
@@ -291,10 +322,11 @@ export class RuntimeAuthClient {
     if (cached && cached.expiresAt > this.now()) return Promise.resolve(cached.value);
     const pending = this.reads.get(key);
     if (pending) return pending;
-    const request = this.http.get<RuntimeAuthView>(base(serverId, machineId)).then((value) => {
+    const request = this.http.get<RuntimeAuthView>(base(serverId, machineId), serverId).then((value) => {
       if (this.reads.get(key) === request) {
         this.cache.set(key, { value, expiresAt: this.now() + RUNTIME_AUTH_CLIENT_CACHE_MS });
       }
+      this.reconcileBrokenUpgrades(serverId, machineId, value);
       return value;
     }).finally(() => {
       if (this.reads.get(key) === request) this.reads.delete(key);
@@ -354,7 +386,7 @@ export class RuntimeAuthClient {
     const body = region || providerId || oauthMethod
       ? { ...(region ? { region } : {}), ...(providerId ? { providerId } : {}), ...(oauthMethod ? { oauthMethod } : {}) }
       : undefined;
-    const answer = await this.http.post<{ loginId?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/login`, body);
+    const answer = await this.http.post<{ loginId?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/login`, body, serverId);
     const loginId = typeof answer?.loginId === "string" ? asRuntimeAuthLoginId(answer.loginId) : null;
     if (!loginId) throw new RuntimeAuthMalformedResponseError();
     return { loginId };
@@ -362,11 +394,11 @@ export class RuntimeAuthClient {
 
   /** Sends the one-time code to that Computer's login. Never log `code`. */
   async submitCode(serverId: string, machineId: string, runtime: RuntimeAuthRuntime, loginId: RuntimeAuthLoginId, code: string): Promise<void> {
-    await this.http.post(`${base(serverId, machineId)}/${runtime}/login/${encodeURIComponent(loginId)}/code`, { code });
+    await this.http.post(`${base(serverId, machineId)}/${runtime}/login/${encodeURIComponent(loginId)}/code`, { code }, serverId);
   }
 
   async cancelLogin(serverId: string, machineId: string, runtime: RuntimeAuthRuntime, loginId: RuntimeAuthLoginId): Promise<void> {
-    await this.http.post(`${base(serverId, machineId)}/${runtime}/login/${encodeURIComponent(loginId)}/cancel`);
+    await this.http.post(`${base(serverId, machineId)}/${runtime}/login/${encodeURIComponent(loginId)}/cancel`, undefined, serverId);
   }
 
   /** `providerId`: the one provider to sign out, for a runtime that signs in per provider (Pi). */
@@ -382,15 +414,104 @@ export class RuntimeAuthClient {
 
   /**
    * Runs the runtime's own updater on the Computer (a person pressed Upgrade)
-   * and answers its outcome, checked here. The Computer re-detects its
-   * runtimes afterwards and reports the new status on its own.
+   * and answers its outcome, checked here. `brokenOutcome: true` tells the
+   * server this page reads `kind: "broken"` (an older tab gets `failed` instead).
+   * The Computer re-detects its runtimes afterwards and reports the new status on its own.
    */
   async upgradeRuntime(serverId: string, machineId: string, runtime: RuntimeAuthRuntime): Promise<RuntimeUpgradeResult> {
     const url = `/servers/${encodeURIComponent(serverId)}/machines/${encodeURIComponent(machineId)}/runtimes/${runtime}/upgrade`;
-    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, {}, RUNTIME_UPGRADE_RELAY_BUDGET_MS);
+    const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, { brokenOutcome: true }, RUNTIME_UPGRADE_RELAY_BUDGET_MS);
     const parsed = runtimeUpgradeResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
+    if (parsed.data.kind === "broken") {
+      this.recordBrokenUpgrade(serverId, machineId, runtime, parsed.data);
+    } else if (parsed.data.kind === "upgraded" || parsed.data.kind === "current" || parsed.data.kind === "unchanged") {
+      this.clearBrokenUpgrade(serverId, machineId, runtime);
+    }
     return parsed.data;
+  }
+
+  /**
+   * Broken upgrade outcomes remembered for this Computer so the Computer page
+   * keeps showing the reinstall guidance even after the post-failure rescan
+   * removes the broken runtime chip and unmounts its hover card. Returns a
+   * referentially stable snapshot for `useSyncExternalStore`.
+   */
+  brokenUpgradesOf(serverId: string, machineId: string): readonly BrokenRuntimeUpgradeEntry[] {
+    return this.brokenUpgradeSnapshots.get(viewKey(serverId, machineId)) ?? EMPTY_BROKEN_UPGRADES;
+  }
+
+  watchBrokenUpgrades(serverId: string, machineId: string, onChange: () => void): () => void {
+    const key = viewKey(serverId, machineId);
+    let set = this.brokenUpgradeListeners.get(key);
+    if (!set) {
+      set = new Set();
+      this.brokenUpgradeListeners.set(key, set);
+    }
+    set.add(onChange);
+    return () => {
+      const current = this.brokenUpgradeListeners.get(key);
+      current?.delete(onChange);
+      if (current && current.size === 0) this.brokenUpgradeListeners.delete(key);
+    };
+  }
+
+  private recordBrokenUpgrade(
+    serverId: string,
+    machineId: string,
+    runtime: RuntimeAuthRuntime,
+    result: Extract<RuntimeUpgradeResult, { kind: "broken" }>,
+  ): void {
+    const key = viewKey(serverId, machineId);
+    let map = this.brokenUpgrades.get(key);
+    if (!map) {
+      map = new Map();
+      this.brokenUpgrades.set(key, map);
+    }
+    map.set(runtime, { runtime, state: { kind: "done", result } });
+    this.brokenUpgradeSnapshots.set(key, [...map.values()]);
+    this.notifyBrokenUpgrades(key);
+  }
+
+  private clearBrokenUpgrade(serverId: string, machineId: string, runtime: RuntimeAuthRuntime): void {
+    const key = viewKey(serverId, machineId);
+    const map = this.brokenUpgrades.get(key);
+    if (!map || !map.delete(runtime)) return;
+    if (map.size === 0) {
+      this.brokenUpgrades.delete(key);
+      this.brokenUpgradeSnapshots.delete(key);
+    } else {
+      this.brokenUpgradeSnapshots.set(key, [...map.values()]);
+    }
+    this.notifyBrokenUpgrades(key);
+  }
+
+  private reconcileBrokenUpgrades(serverId: string, machineId: string, view: RuntimeAuthView): void {
+    const key = viewKey(serverId, machineId);
+    const map = this.brokenUpgrades.get(key);
+    if (!map || map.size === 0) return;
+    let changed = false;
+    for (const runtime of [...map.keys()]) {
+      const status = view.status?.runtimes[runtime];
+      if (status && status.kind !== "unavailable") {
+        map.delete(runtime);
+        changed = true;
+      }
+    }
+    if (!changed) return;
+    if (map.size === 0) {
+      this.brokenUpgrades.delete(key);
+      this.brokenUpgradeSnapshots.delete(key);
+    } else {
+      this.brokenUpgradeSnapshots.set(key, [...map.values()]);
+    }
+    this.notifyBrokenUpgrades(key);
+  }
+
+  private notifyBrokenUpgrades(key: string): void {
+    const set = this.brokenUpgradeListeners.get(key);
+    if (!set) return;
+    for (const listener of [...set]) listener();
   }
 
   /**
@@ -419,6 +540,9 @@ export class RuntimeAuthClient {
     const answer = await this.postWaitingOnComputer<{ result?: unknown } | null>(serverId, url, { failureReason: true, outputTail: true }, RUNTIME_INSTALL_RELAY_BUDGET_MS);
     const parsed = runtimeInstallResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
+    if (parsed.data.kind === "installed" || parsed.data.kind === "already_installed") {
+      this.clearBrokenUpgrade(serverId, machineId, runtime);
+    }
     return parsed.data;
   }
 
@@ -472,7 +596,7 @@ export class RuntimeAuthClient {
 
   /** The providers a runtime with `connect_provider` (Qwen Code, Pi) offers on the Computer, read there. */
   async listProviders(serverId: string, machineId: string, runtime: RuntimeAuthRuntime): Promise<RuntimeAuthProvidersResult> {
-    const answer = await this.http.get<{ result?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/providers`);
+    const answer = await this.http.get<{ result?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/providers`, serverId);
     const parsed = runtimeAuthProvidersResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
     return parsed.data;
@@ -484,7 +608,7 @@ export class RuntimeAuthClient {
    * by the caller once the Computer answers.
    */
   async connectProvider(serverId: string, machineId: string, runtime: RuntimeAuthRuntime, input: RuntimeAuthProviderConnectInput): Promise<RuntimeAuthProviderConnectResult> {
-    const answer = await this.http.post<{ result?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/connect-provider`, input);
+    const answer = await this.http.post<{ result?: unknown } | null>(`${base(serverId, machineId)}/${runtime}/connect-provider`, input, serverId);
     const parsed = runtimeAuthProviderConnectResultSchema.safeParse(answer?.result);
     if (!parsed.success) throw new RuntimeAuthMalformedResponseError();
     return parsed.data;
@@ -556,12 +680,16 @@ export class RuntimeAuthClient {
   }
 }
 
+/** The API client's requests, each sent as for the server it names (X-Server-Id). */
+export const runtimeAuthApiHttp: RuntimeAuthHttp = {
+  get: async <T,>(url: string, serverId: string) => (await api.get<T>(url, { headers: { "X-Server-Id": serverId } })).data,
+  // A limit reset answers with a usage snapshot: say this build reads window scopes.
+  post: async <T,>(url: string, body: unknown, serverId: string) =>
+    (await api.post<T>(url, body ?? {}, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS, "X-Server-Id": serverId } })).data,
+};
+
 export const runtimeAuthClient = new RuntimeAuthClient(
-  {
-    get: async <T,>(url: string) => (await api.get<T>(url)).data,
-    // A limit reset answers with a usage snapshot: say this build reads window scopes.
-    post: async <T,>(url: string, body?: unknown) => (await api.post<T>(url, body ?? {}, { headers: { ...RUNTIME_USAGE_REQUEST_HEADERS } })).data,
-  },
+  runtimeAuthApiHttp,
   { current: () => getSocket(), onReplaced: (listener) => onSocketCreated(() => listener()) },
 );
 

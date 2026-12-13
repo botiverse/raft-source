@@ -2,7 +2,7 @@
 // `worker:<name>` items (workerParentInbox.ts): progress lines, reports that
 // wake the parent, the travelling note.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import { formatConcreteMessagesRuntimeInput } from "../agentRuntimeInput";
 import { getDriver } from "../drivers/index";
@@ -143,12 +143,140 @@ test("a Worker's report and end wake its running parent with the item as inbox r
     const endAnswer = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Plan posted.\nWorth remembering: nothing" });
     assert.deepEqual([endAnswer.status, endAnswer.json.error], [200, undefined]);
     await until(() => parentInputs().length === 2, "the parent woken by the end");
-    assert.match(parentInputs()[1]!, /\] w1 \(#general:#7\) ended: done\.\n  │ Plan posted\.\n  │ Worth remembering: nothing\n#general:#7 is yours again\.$/u);
+    assert.match(parentInputs()[1]!, /\] w1 \(#general:#7\) ended: done\.\n  │ Plan posted\.\n  │ Worth remembering: nothing\nIt made no output in its last turn\.\n#general:#7 is yours again\.$/u);
     await until(() => events.filter((event) => event.name === "daemon.worker.parent_woken").length === 2, "the end's telemetry");
     assert.deepEqual(events.filter((event) => event.name === "daemon.worker.parent_woken").map((event) => [event.attrs.item, event.attrs.kind]), [["report", "needs_parent"], ["end", undefined]]);
   } finally {
     f.release();
     await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("#31 delivered: each one wakes the parent with its own item that expects no answer, none replaced; the end item lists them, and a daemon restart's too", async () => {
+  const f = await fixture();
+  const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  let wake: WorkerItemWake | null = null;
+  const workers = new WorkerHost({ ...f.deps, onParentItem: (agentId) => wake?.flush(agentId), recordEvent: (name, attrs) => { events.push({ name, attrs }); } });
+  wake = new WorkerItemWake({
+    inbox: () => workers.parentInbox,
+    running: (agentId) => f.h.host.getRunningAgentIds().includes(agentId),
+    deliver: (agentId, text) => f.h.host.deliverWorkerItem(agentId, text),
+    recordEvent: (name, attrs) => { events.push({ name, attrs }); },
+  });
+  setAgentProxyWorkerScope(workerProxyScopeProvider(workers));
+  try {
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    const report = (kind: string, text: string) => proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/report", { kind, text });
+    const parentInputs = () => f.h.inputs.filter((input) => input.includes("[target=worker:w1 "));
+    const first = await report("delivered", "agent/fix-login @ 3f9c2ab is ready to merge; tests pass (npx vitest run auth).\nDetails: two files.");
+    assert.deepEqual([first.status, first.json], [200, { parentHandle: "oar-agent" }]);
+    await until(() => parentInputs().length === 1, "the parent woken by the delivery");
+    assert.match(parentInputs()[0]!, /^\[target=worker:w1 msg=[0-9a-f]{8} time=[^\]]+ type=system\] w1 \(#general:#7\) delivered:\n  │ agent\/fix-login @ 3f9c2ab is ready to merge; tests pass \(npx vitest run auth\)\.\n  │ Details: two files\.\nw1 keeps working and expects no answer\.$/u);
+    await until(() => events.some((event) => event.name === "daemon.worker.parent_woken"), "its telemetry");
+    // A second one is its own item (never replacing the first), and wakes the parent again.
+    assert.equal((await report("delivered", "docs/plan.md written; lint clean")).status, 200);
+    await until(() => parentInputs().length === 2, "the parent woken by the second delivery");
+    assert.match(parentInputs()[1]!, /\] w1 \(#general:#7\) delivered:\n  │ docs\/plan\.md written; lint clean\nw1 keeps working and expects no answer\.$/u);
+    assert.equal(workers.listWorkers("agent-1").length, 1, "a delivery never ends it");
+    // Kept on disk with the Worker (a daemon restart's end item lists them too).
+    const file = path.join(f.h.dataDir, ".agent-state", "agent-1", "delegations.json");
+    const row = (JSON.parse(readFileSync(file, "utf8")).delegations as Array<{ deliveredLines?: string[]; deliveredCount?: number }>)[0]!;
+    assert.deepEqual([row.deliveredLines, row.deliveredCount], [["agent/fix-login @ 3f9c2ab is ready to merge; tests pass (npx vitest run auth).", "docs/plan.md written; lint clean"], 2]);
+    const endAnswer = await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Both merged-ready.\nWorth remembering: nothing" });
+    assert.deepEqual([endAnswer.status, endAnswer.json.error], [200, undefined]);
+    await until(() => parentInputs().length === 3, "the parent woken by the end");
+    assert.ok(parentInputs()[2]!.endsWith([
+      "#general:#7 is yours again.",
+      "Delivered during the run (2):",
+      "  │ agent/fix-login @ 3f9c2ab is ready to merge; tests pass (npx vitest run auth).",
+      "  │ docs/plan.md written; lint clean",
+    ].join("\n")), parentInputs()[2]);
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("#31 delivered: a daemon restart's end item lists what was delivered (kept on disk), at most 5 and how many more", async () => {
+  const f = await fixture();
+  try {
+    await f.workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    const key = f.workers.listWorkers("agent-1")[0]!.key;
+    for (let n = 1; n <= 7; n += 1) f.workers.report(key, "delivered", `agent/b${n} @ 000000${n} ready`);
+    // A progress line never replaces an unread delivery.
+    f.workers.report(key, "progress", "Next: the migration.");
+    assert.equal(f.workers.parentInbox.read("agent-1", "worker:w1")!.items.filter((item) => item.summary === "delivered").length, 7, "seven items, none replaced");
+    const restarted = new WorkerHost(f.deps);
+    await restarted.leftoversHandled;
+    const tail = restarted.parentInbox.read("agent-1", "worker:w1")!.items.at(-1)!.tail!;
+    assert.ok(tail.endsWith([
+      "Delivered during the run (7):",
+      "  │ agent/b1 @ 0000001 ready",
+      "  │ agent/b2 @ 0000002 ready",
+      "  │ agent/b3 @ 0000003 ready",
+      "  │ agent/b4 @ 0000004 ready",
+      "  │ agent/b5 @ 0000005 ready",
+      "and 2 more.",
+    ].join("\n")), tail);
+  } finally {
+    f.release();
+    await f.cleanup();
+  }
+});
+
+test("#39 heads_up: each one wakes the parent with its own item that expects no answer, none replaced (not by a progress line either); the end item does not list them", async () => {
+  const f = await fixture();
+  const events: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  let wake: WorkerItemWake | null = null;
+  const workers = new WorkerHost({ ...f.deps, onParentItem: (agentId) => wake?.flush(agentId), recordEvent: (name, attrs) => { events.push({ name, attrs }); } });
+  wake = new WorkerItemWake({
+    inbox: () => workers.parentInbox,
+    running: (agentId) => f.h.host.getRunningAgentIds().includes(agentId),
+    deliver: (agentId, text) => f.h.host.deliverWorkerItem(agentId, text),
+    recordEvent: (name, attrs) => { events.push({ name, attrs }); },
+  });
+  setAgentProxyWorkerScope(workerProxyScopeProvider(workers));
+  try {
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    const report = (kind: string, text: string) => proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/report", { kind, text });
+    const parentInputs = () => f.h.inputs.filter((input) => input.includes("[target=worker:w1 "));
+    const first = await report("heads_up", "main is broken at 9e1f2a0: pnpm typecheck fails in shared; reverting #18431 fixes it.\nSeen in three runs.");
+    assert.deepEqual([first.status, first.json], [200, { parentHandle: "oar-agent" }]);
+    await until(() => parentInputs().length === 1, "the parent woken by the heads_up");
+    assert.match(parentInputs()[0]!, /^\[target=worker:w1 msg=[0-9a-f]{8} time=[^\]]+ type=system\] w1 \(#general:#7\) heads up:\n  │ main is broken at 9e1f2a0: pnpm typecheck fails in shared; reverting #18431 fixes it\.\n  │ Seen in three runs\.\nw1 keeps working and expects no answer\.$/u);
+    // A progress line in between never replaces it; a second one is its own item and wakes the parent again.
+    assert.equal((await report("progress", "Next: the migration.")).status, 200);
+    assert.equal((await report("heads_up", "the test DB is down for everyone (ECONNREFUSED :5433)")).status, 200);
+    await until(() => parentInputs().length === 2, "the parent woken by the second heads_up");
+    assert.match(parentInputs()[1]!, /\] w1 \(#general:#7\) heads up:\n  │ the test DB is down for everyone \(ECONNREFUSED :5433\)\nw1 keeps working and expects no answer\.$/u);
+    assert.equal(workers.listWorkers("agent-1").length, 1, "a heads_up never ends it");
+    // Nothing kept for the end item: it is news for now, not something left to take (unlike a delivery).
+    const file = path.join(f.h.dataDir, ".agent-state", "agent-1", "delegations.json");
+    const row = (JSON.parse(readFileSync(file, "utf8")).delegations as Array<{ deliveredLines?: string[]; deliveredCount?: number }>)[0]!;
+    assert.deepEqual([row.deliveredLines, row.deliveredCount], [undefined, undefined]);
+    assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Done.\nWorth remembering: nothing" })).status, 200);
+    await until(() => parentInputs().length === 3, "the parent woken by the end");
+    assert.ok(parentInputs()[2]!.endsWith("#general:#7 is yours again."), parentInputs()[2]);
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("#39 heads_up: unread ones stay, each its own item; a progress line replaces none of them", async () => {
+  const f = await fixture();
+  try {
+    await f.workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
+    const key = f.workers.listWorkers("agent-1")[0]!.key;
+    for (let n = 1; n <= 3; n += 1) f.workers.report(key, "heads_up", `env problem ${n}`);
+    f.workers.report(key, "progress", "Next: the migration.");
+    const items = f.workers.parentInbox.read("agent-1", "worker:w1")!.items.filter((item) => item.summary === "heads up");
+    assert.deepEqual(items.map((item) => item.quote), ["env problem 1", "env problem 2", "env problem 3"]);
+  } finally {
+    f.release();
     await f.cleanup();
   }
 });
@@ -249,6 +377,24 @@ test("the parent inbox: a hand-back waiting holds its conversation (not one alre
     assert.deepEqual(inbox.pendingHandBack("agent-1"), []);
     assert.deepEqual(new WorkerParentInbox(dataDir).pendingHandBack("agent-1"), [], "gone from disk too");
     assert.deepEqual(new WorkerParentInbox(dataDir).rows("agent-1"), []);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the parent inbox: handBackWaits names a message still waiting to be handed back (not one handed back already), also after a restart", () => {
+  const dataDir = mkdtempSync(path.join(os.tmpdir(), "worker-parent-inbox-"));
+  try {
+    const inbox = new WorkerParentInbox(dataDir);
+    inbox.addHandBack("agent-1", [{ message: inTask("t-1"), worker: "w1", object: "#general:#7" }, { message: inTask("t-2"), worker: "w1", object: "#general:#7" }]);
+    inbox.handedBack("agent-1", "t-1");
+    assert.equal(inbox.handBackWaits("agent-1", "t-1"), false, "handed back already: its host took it, the model may not have been shown it");
+    assert.equal(inbox.handBackWaits("agent-1", "t-2"), true, "waiting");
+    assert.equal(inbox.handBackWaits("agent-1", "t-3"), false, "never a Worker's");
+    assert.equal(inbox.handBackWaits("agent-1", undefined), false, "no id");
+    assert.equal(inbox.handBackWaits("agent-2", "t-2"), false, "another parent's");
+    const reread = new WorkerParentInbox(dataDir);
+    assert.deepEqual(["t-1", "t-2", "t-3"].map((id) => reread.handBackWaits("agent-1", id)), [false, true, false], "from disk");
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

@@ -25,7 +25,7 @@ import type { MessageId } from "../../../i18n/messages";
 import { ConnectedAppEditorActionRow } from "./ConnectedAppEditorActionRow";
 import { ConnectedAppEditorSection } from "./ConnectedAppEditorSection";
 import { useOwnServerCardButtons } from "../useOwnServerCardButtons";
-import type { AllowCardButtonsOutcome, CardButtonsRead, OwnServerCardButtons, OwnServerCardButtonsState } from "./ownServerCardButtons";
+import type { AllowCardButtonsOutcome, CardButtonsMode, CardButtonsRead, OwnServerCardButtons, OwnServerCardButtonsState } from "./ownServerCardButtons";
 
 const STATUS: Record<OwnServerCardButtonsState, MessageId> = {
   no_endpoint: "settings.connectedApps.cardButtons.status.off",
@@ -139,7 +139,7 @@ function CardButtonsRow({ appName: app, titleId: givenTitleId, badge, state, con
  * Switch on, back to the default, does not. Allow repeats the endpoint and
  * sends exactly it; when the App changed it meanwhile the dialog stays open
  * with the new one and a warning, to be checked and allowed. There is no
- * view-only state: only owners and admins get an answer.
+ * view-only state here: only owners and admins get this answer (anyone else reads MemberCardButtonsRow).
  */
 export function ConnectedAppCardButtonsSection({ read, frame = "editor", appName, serverName, onAllow, onWithdraw }: {
   read: NonNullable<CardButtonsRead>;
@@ -472,6 +472,46 @@ function CardButtonsRowView({ view, appName, switching, switchFailed, switchRef,
       />
       {dialogs}
     </>
+  );
+}
+
+/**
+ * What a member reads of each state (App detail v6, 13-member-panel): the state in a word, and who can change it
+ * where someone has to (raft-design status.md, name who can act: "an admin", as a member sees no names here).
+ */
+const MEMBER_STATUS: Record<Exclude<OwnServerCardButtonsState, "no_endpoint">, MessageId> = {
+  on: "settings.connectedApps.cardButtons.status.on",
+  allowed: "settings.connectedApps.cardButtons.status.allowed",
+  off: "apps.detail.inRaft.cards.member.off",
+  not_allowed: "apps.detail.inRaft.cards.member.notAllowed",
+  endpoint_changed: "apps.detail.inRaft.cards.member.changed",
+  pending_review: "settings.connectedApps.cardButtons.status.pendingReview",
+  suspended: "settings.connectedApps.cardButtons.status.paused",
+};
+
+/**
+ * Card buttons as anyone but an owner or admin reads them on an installed App's page (#wg-apps-ux:#43, from
+ * `GET .../installed-detail`): the row with what they are and their state in words, never a switch. `cardButtons`:
+ * its view, or null with `linkPreviews` (an App with link previews whose buttons Raft decides: official), what they
+ * are alone; nothing for an App with no link previews or none to press (no endpoint), as the admins' row.
+ */
+export function MemberCardButtonsRow({ appName, cardButtons, linkPreviews }: {
+  appName: string;
+  cardButtons: { mode: CardButtonsMode; state: OwnServerCardButtonsState } | null;
+  linkPreviews: boolean;
+}) {
+  const { formatMessage } = useIntl();
+  if (!cardButtons) return linkPreviews ? <CardButtonsRow appName={appName} state="official" consequence={false} /> : null;
+  const { mode, state } = cardButtons;
+  if (state === "no_endpoint") return null;
+  return (
+    <CardButtonsRow
+      appName={appName}
+      state={state}
+      mode={mode}
+      consequence={mode === "allow"}
+      status={<ListRowDescription wrap data-testid="connected-app-card-buttons-status">{formatMessage({ id: MEMBER_STATUS[state] })}</ListRowDescription>}
+    />
   );
 }
 

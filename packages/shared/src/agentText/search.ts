@@ -3,8 +3,9 @@
 // registration and pins the bytes with its snapshot tests).
 
 import { AGENT_API_MESSAGE_SEARCH_DEFAULT_LIMIT, AGENT_API_MESSAGE_SEARCH_MAX_LIMIT } from "../agentApiContract";
-import { RAFT_HEADER_UNPRINTABLE, raftDelegatedBySlot } from "./attachedFramesWrite";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, formatAgentExternalSenderText, formatAgentPostedByHeaderField, formatAgentTaskCurrentProjection, indentAgentBodyContinuationLines, parseAgentExternalSender, type AgentMessageTaskCurrentProjectionLike } from "../agentMessageText";
+import { RAFT_HEADER_UNPRINTABLE } from "./attachedFrames";
+import { RAFT_DELEGATED_BY_UNRESOLVED, raftDelegatedBySlot, raftOneLineValue } from "./attachedFramesWrite";
+import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, replaceAgentLineBreaks, formatAgentExternalSenderText, formatAgentFormerSender, formatAgentPostedByHeaderField, formatAgentTaskCurrentProjection, indentAgentBodyContinuationLines, parseAgentExternalSender, type AgentMessageTaskCurrentProjectionLike } from "../agentMessageText";
 import { formatHint, formatHintFlag, RAFT_HINTS, type RaftHintStyle } from "../agentOps/hint";
 import { RAFT_MENTION_LEFT_BOUNDARY_PATTERN, RAFT_REF_CHANNEL_NAME_PATTERN, RAFT_REF_USER_NAME_PATTERN } from "../raftRefs";
 
@@ -22,8 +23,11 @@ export interface AgentSearchResultLike {
   /** The author is not a Raft account (shared AgentExternalSender); `Sender:` then reads `slack:"Cindy Z"`. */
   external_sender?: unknown;
   senderType?: string;
-  /** RFC 077: an assistant sent this for its owner (the sender); shown as on message lines. */
-  delegated_by?: { name: string } | null;
+  /** `true`: the Server says the sender's name is not a live account's own name: `Sender:` reads the fixed word of formatAgentFormerSender, never the name. */
+  senderNoCurrentHandle?: boolean;
+  sender_no_current_handle?: boolean;
+  /** RFC 077: an assistant sent this for its owner (the sender); shown as on message lines. Not shown for one the Server marks `no_current_handle`. */
+  delegated_by?: { name: string; no_current_handle?: boolean } | null;
   /** Raft voice calls: posted in the sender agent's name by something else (`voice_call`). */
   posted_by?: string | null;
   content?: string;
@@ -43,6 +47,7 @@ export interface AgentSearchData {
   incomplete?: boolean;
   /** Pass back as the cursor to continue (recent-sort text search). */
   nextCursor?: string;
+  nextOffset?: number;
   /** incomplete only: the oldest message time searched. */
   searchedThrough?: string;
   /** incomplete only: how many messages were read before the search stopped. */
@@ -268,7 +273,8 @@ export function formatAgentSearchResults(
   style: RaftHintStyle = "cli",
   filters: AgentSearchContinueFilters = {},
 ): string {
-  const trimmedQuery = query.trim();
+  // The query is said back in the heading and in the command that continues the search: on one line, whoever calls.
+  const trimmedQuery = replaceAgentLineBreaks(query, " ").trim();
   // Flags named in this prose are the operation's argument names in the tool form.
   const flag = (name: string) => formatHintFlag(name, name, style);
   const oldestShown = data.results?.length ? data.results[data.results.length - 1]?.createdAt : undefined;
@@ -290,6 +296,8 @@ export function formatAgentSearchResults(
       : [`Next page: ${continueCommand}`];
   const nextPageHint = continueCommand
     ? "the Next page command below continues exactly after this page"
+    : data.nextOffset !== undefined
+    ? `page with ${flag("offset")} ${data.nextOffset}`
     : sort === "recent" && oldestShown
     ? `page with ${flag("before")} ${oldestShown} (pages OLDER only; NOT a complete traversal: stored times `
       + `are microsecond but this key is millisecond, so rows inside the boundary millisecond can be `
@@ -332,6 +340,8 @@ export function formatAgentSearchResults(
           + "Older messages were not searched, so this does NOT mean no message matches. (incomplete=true)",
         ...continueLines,
       ].join("\n")
+      : data.hasMore === true
+      ? [`No matches on this page. (${truncation})`, ...continueLines].join("\n")
       : data.relaxedSkipped === "too_broad"
       ? [
         "No message contains all of these words. Matching any one of them was skipped: too many messages "
@@ -347,18 +357,23 @@ export function formatAgentSearchResults(
     const content = result.content ?? result.snippet ?? "";
     // An author that is not a Raft account reads `slack:"Cindy Z"`, from the structured field only.
     const externalSender = parseAgentExternalSender(result.external_sender);
+    // A sender the Server marks as not a live account reads as the fixed word: its stored name is no one's now.
+    const former = formatAgentFormerSender(result.senderNoCurrentHandle === true || result.sender_no_current_handle === true, result.senderType);
     const sender = neutralizeAgentRaftRefLiterals(externalSender
       ? formatAgentExternalSenderText(externalSender)
-      : foldAgentOneLineText(result.senderName ?? "unknown"));
+      : former ?? foldAgentOneLineText(result.senderName ?? "unknown"));
     const senderType = result.senderType ? ` (${result.senderType})` : "";
     // A handle or `?`, as in a message header (raftDelegatedBySlot): a name with a space in it would add fields of its own to this line.
-    const delegatedBy = raftDelegatedBySlot(result.delegated_by?.name)[0];
-    const delegated = delegatedBy ? ` delegated_by=${delegatedBy.legal ? `@${neutralizeAgentRaftRefLiterals(result.delegated_by!.name)}` : RAFT_HEADER_UNPRINTABLE}` : "";
+    const delegatedBy = raftDelegatedBySlot(result.delegated_by?.name, result.delegated_by?.no_current_handle)[0];
+    // An assistant that is not a live account: `delegated_by=<unresolved>`, the name printed nowhere.
+    const delegatedHandle = result.delegated_by?.no_current_handle === true ? RAFT_DELEGATED_BY_UNRESOLVED : `@${neutralizeAgentRaftRefLiterals(result.delegated_by?.name ?? "")}`;
+    const delegated = delegatedBy ? ` delegated_by=${delegatedBy.legal ? delegatedHandle : RAFT_HEADER_UNPRINTABLE}` : "";
     const postedBy = formatAgentPostedByHeaderField(result.posted_by);
     const taskProjection = formatAgentTaskCurrentProjection(result.taskCurrentProjection, result.taskNumber, renderAgentSearchPreviewText, "below").trimStart();
     return [
       `<result ref="${ref}">`,
-      `Source: ${renderSearchSource(result)}`,
+      // The source holds a channel's name as the Server stores it: one with a line break is `?` (raftOneLineValue).
+      `Source: ${raftOneLineValue(renderSearchSource(result))}`,
       `Sender: ${sender}${senderType}${delegated}${postedBy}`,
       `Time: ${result.createdAt ? formatLocalTimeWithOffset(result.createdAt) : "-"}`,
       ...(taskProjection ? [taskProjection] : []),

@@ -31,6 +31,7 @@ import {
   oauthClients,
   oauthGrants,
   serverAgentMembers,
+  servers,
   users,
 } from "../db/schema";
 import { asServerId, INTEGRATION_INVITE_PATH_PREFIX } from "@botiverse/raft-shared";
@@ -776,7 +777,7 @@ test("agent app management matches human fields and distribution lifecycle with 
 
   // A target means something only to share_link_create and share_link_revoke:
   // every other action refuses it instead of ignoring it, and does nothing.
-  for (const action of ["share_link_get", "request_publish", "request_unpublish", "clear_logo", "delete"]) {
+  for (const action of ["share_link_get", "request_publish", "request_unpublish", "clear_logo", "clear_monochrome_icon", "delete"]) {
     const misplaced = await manage(adminKey, { action, targetServerSlug: otherServer.slug });
     assert.equal(misplaced.status, 400, `${action} with a target`);
     assert.equal((await misplaced.json() as { errorCode: string }).errorCode, "SHARE_LINK_TARGET_NOT_APPLICABLE", action);
@@ -784,6 +785,16 @@ test("agent app management matches human fields and distribution lifecycle with 
   const [stillPrivate] = await getDb().select({ publishStatus: oauthClients.publishStatus })
     .from(oauthClients).where(eq(oauthClients.id, registered.id));
   assert.equal(stillPrivate?.publishStatus, "private", "the refused request_publish changed nothing");
+
+  // A new Marketplace listing needs a paid plan on the Server that owns the App (#proj-apps:#156):
+  // the CLI / agent API gets the same refusal as the web, and nothing changes.
+  const freeRequest = await manage(adminKey, { action: "request_publish" });
+  assert.equal(freeRequest.status, 403, "a Free Server can't ask for a Marketplace listing");
+  assert.equal((await freeRequest.json() as { errorCode: string }).errorCode, "publish_requires_paid_plan");
+  const [stillPrivateOnFree] = await getDb().select({ publishStatus: oauthClients.publishStatus })
+    .from(oauthClients).where(eq(oauthClients.id, registered.id));
+  assert.equal(stillPrivateOnFree?.publishStatus, "private", "the refused request_publish changed nothing");
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
 
   const requestPublish = await manage(adminKey, { action: "request_publish" });
   assert.equal(requestPublish.status, 200, "current server admin can request Marketplace review");
@@ -944,6 +955,41 @@ test("agent-API logo upload, logo clear and App deletion keep every bound bot's 
   }
 });
 
+test("#proj-deploy:#77: agent-API logo upload whose form multer refuses (file under another field, a second file) is a 400, not a 500", async ({ app }) => {
+  const owner = await seedUser("logo-form-owner@slock.test", "logo-form-owner");
+  const server = await createServer("Logo Form Server", "logo-form-server", owner.id);
+  const agent = await createAgent(server.id, "logo-form-agent", { runtime: "codex" });
+  const apiKey = (await mintAgentCredential({
+    agentId: agent.id,
+    scopes: ["read"],
+    name: "logo-form-credential",
+    issuedVia: "computer",
+    createdByUserId: null,
+  })).apiKey;
+  const post = (fields: Array<[string, Blob]>) => {
+    const form = new FormData();
+    form.set("clientKey", "logo-form-app");
+    for (const [name, file] of fields) form.append(name, file, "logo.gif");
+    return fetch(`${app.baseUrl}/internal/agent-api/integrations/app/logo`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: form,
+    });
+  };
+  const gif = () => new Blob([ONE_BY_ONE_GIF], { type: "image/gif" });
+  for (const fields of [[["logo", gif()]], [["file", gif()]], [["avatar", gif()], ["avatar", gif()]]] as Array<Array<[string, Blob]>>) {
+    const res = await post(fields);
+    const label = fields.map(([name]) => name).join(",");
+    assert.equal(res.status, 400, label);
+    const body = await res.json() as { code: string; error: string };
+    assert.equal(body.code, "image_upload_form_invalid", label);
+    assert.match(body.error, /form field avatar/, label);
+  }
+  // The field real clients send (CLI, SDK) still reaches the route: an App it can't see is its 404.
+  const res = await post([["avatar", gif()]]);
+  assert.equal(res.status, 404, await res.clone().text());
+});
+
 // Regression guard for the agent-API logo paths: an App's old logo object is
 // deleted only after the change commits. If anything after the logo write fails
 // in the same transaction, the change rolls back and the App and its bot still
@@ -1052,6 +1098,80 @@ test("agent-API logo upload, clear_logo or delete that rolls back deletes no log
     assert.equal((await manage("delete")).status, 200);
     assert.equal((await stored()).app, null, "the App is deleted");
     assert.deepEqual(bucket.deletes.splice(0), [lastKey], "delete: the App's logo object is deleted");
+  } finally {
+    bucket.restore();
+  }
+});
+
+test("#proj-apps:#152: agent-API monochrome icon upload and clear_monochrome_icon; App deletion deletes the icon too", async ({ app }) => {
+  const owner = await seedUser("mono-agent-owner@slock.test", "mono-agent-owner");
+  const server = await createServer("Mono Agent Server", "mono-agent-server", owner.id);
+  const adminAgent = await createAgent(server.id, "mono-admin-agent", { runtime: "codex" });
+  const plainAgent = await createAgent(server.id, "mono-plain-agent", { runtime: "codex" });
+  await getDb().update(serverAgentMembers)
+    .set({ role: "admin" })
+    .where(and(eq(serverAgentMembers.serverId, server.id), eq(serverAgentMembers.agentId, adminAgent.id)));
+  const keyFor = async (agentId: string) => (await mintAgentCredential({
+    agentId,
+    scopes: ["read"],
+    name: `mono-credential-${agentId}`,
+    issuedVia: "computer",
+    createdByUserId: null,
+  })).apiKey;
+  const adminKey = await keyFor(adminAgent.id);
+  const clientKey = "mono-agent-app";
+  const { client } = await createOAuthClient({
+    serverId: server.id,
+    createdByUserId: owner.id,
+    clientId: clientKey,
+    name: "Mono Agent App",
+  });
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z" fill="#123"/></svg>';
+  const uploadIcon = (key: string, bytes: string | Buffer, type: string) => {
+    const form = new FormData();
+    form.set("clientKey", clientKey);
+    form.set("avatar", new Blob([typeof bytes === "string" ? bytes : new Uint8Array(bytes)], { type }), "icon");
+    return fetch(`${app.baseUrl}/internal/agent-api/integrations/app/monochrome-icon`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}` },
+      body: form,
+    });
+  };
+  const manage = (action: "clear_monochrome_icon" | "delete") => fetch(`${app.baseUrl}/internal/agent-api/integrations/app/manage`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${adminKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ clientKey, action }),
+  });
+  const storedKey = async () => (await getDb().select({ key: oauthClients.monochromeIconStorageKey })
+    .from(oauthClients).where(eq(oauthClients.id, client.id)))[0]?.key ?? null;
+
+  const bucket = installRecordingLogoStorage();
+  try {
+    const plainRes = await uploadIcon(await keyFor(plainAgent.id), svg, "image/svg+xml");
+    assert.equal(plainRes.status, 403, `neither owner nor admin: ${await plainRes.clone().text()}`);
+    const opaque = await sharp({ create: { width: 16, height: 16, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 1 } } }).png().toBuffer();
+    const refused = await uploadIcon(adminKey, opaque, "image/png");
+    assert.equal(refused.status, 400);
+    assert.equal((await refused.json() as { code: string }).code, "APP_MONOCHROME_ICON_NOT_TRANSPARENT");
+
+    const uploaded = await uploadIcon(adminKey, svg, "image/svg+xml");
+    assert.equal(uploaded.status, 200, await uploaded.clone().text());
+    const body = await uploaded.json() as { clientKey: string; monochromeIconUrl: string };
+    assert.equal(body.clientKey, clientKey);
+    assert.match(body.monochromeIconUrl, new RegExp(`^/api/integration-logos/${client.id}/[0-9a-f]{32}\\.webp$`));
+    const firstKey = await storedKey();
+    assert.ok(firstKey && bucket.objects.has(firstKey));
+
+    const cleared = await manage("clear_monochrome_icon");
+    assert.equal(cleared.status, 200, await cleared.clone().text());
+    assert.equal((await cleared.json() as { monochromeIconUrl: string | null }).monochromeIconUrl, null);
+    assert.equal(await storedKey(), null);
+    assert.deepEqual(bucket.deletes.splice(0), [firstKey], "clear_monochrome_icon: the removed object is deleted");
+
+    assert.equal((await uploadIcon(adminKey, svg, "image/svg+xml")).status, 200);
+    const lastKey = await storedKey();
+    assert.equal((await manage("delete")).status, 200);
+    assert.deepEqual(bucket.deletes.splice(0), [lastKey], "delete: the App's monochrome icon object is deleted");
   } finally {
     bucket.restore();
   }

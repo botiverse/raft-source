@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { eq } from "drizzle-orm";
-import { asServerId, validateAnnouncementAudience, type AnnouncementClient, type AnnouncementRulePlatform } from "@botiverse/raft-shared";
+import { asServerId, validateAnnouncementAudience, type ActiveSpan, type AnnouncementClient, type AnnouncementRulePlatform, type TraceAttributes } from "@botiverse/raft-shared";
 import { dbTest as test } from "../test/integration/dbTest";
 import { closeTestDatabase } from "../test/integration/database";
-import { users, servers, serverMembers, announcements, channels, machines } from "../db/schema";
+import { users, servers, serverMembers, announcements, announcementAuditEvents, channels, machines, userAnnouncementDismissals } from "../db/schema";
+import { runWithTraceSpan } from "../tracing/semanticTrace";
 import { seedBoundGuest } from "../test/guestFixture";
 import { listUndismissedForUser, dismiss, resetAnnouncementComputerVersionsCacheForTest } from "./announcementService";
 afterEach(closeTestDatabase);
@@ -30,9 +31,10 @@ test("targeting precedes FIFO; workspace membership and dismissal remain authori
   assert.equal(delivered.deliveryVersion, 1);
   assert.deepEqual(delivered.deliveryScope, { type: "server", serverId: a.id });
   assert.equal("audience" in delivered, false, "recipient lists never enter user DTOs");
-  assert.equal(await dismiss(user.id, target.id, undefined, asServerId(b.id)), false);
-  assert.equal(await dismiss(outsider.id, target.id, undefined, asServerId(a.id)), false);
-  assert.equal(await dismiss(user.id, target.id, undefined, asServerId(a.id)), true);
+  // A dismissal is a fact about the reader: audience is not checked (#triage:#689).
+  assert.equal(await dismiss(outsider.id, target.id, undefined), true, "a reader outside the audience still records");
+  assert.equal((await load(user.id, a.id))[0].id, target.id, "an outsider's dismissal changes nothing for the audience");
+  assert.equal(await dismiss(user.id, target.id, undefined), true, "dismissing after switching to another Server still records");
   assert.equal((await load(user.id, a.id))[0].id, global.id);
   await db.update(announcements).set({ audience: validateAnnouncementAudience({ type: "server_members", serverIds: [b.id] }) }).where(eq(announcements.id, global.id));
   assert.equal((await load(user.id, b.id))[0].id, global.id);
@@ -89,7 +91,9 @@ test("Guest exclusion covers every audience and follows current Server role", as
     assert.deepEqual(await load(a.id), [], audience.type);
     assert.deepEqual(await load(), [], "context omission cannot bypass Guest-only exclusion");
     assert.deepEqual(await load(b.id), [], "spoofed context cannot bypass Guest-only exclusion");
-    assert.equal(await dismiss(user.id, row.id, undefined, asServerId(a.id)), false);
+    assert.equal(await dismiss(user.id, row.id, undefined), true, "a dismissal records even where the row is not delivered");
+    // announcement_audit_events.announcement_id is RESTRICT (production never deletes one): its records go first.
+    await db.delete(announcementAuditEvents).where(eq(announcementAuditEvents.announcementId, row.id));
     await db.delete(announcements).where(eq(announcements.id, row.id));
   }
   await db.insert(serverMembers).values({ serverId: b.id, userId: user.id });
@@ -124,6 +128,8 @@ test("historical Guest roles on deleted or joint storage Servers do not suppress
       const delivered = await listUndismissedForUser(user.id, undefined, undefined, undefined, context ? asServerId(context) : undefined);
       assert.equal(delivered[0].id, row.id, "inactive Guest rows are not current roles");
     }
+    // announcement_audit_events.announcement_id is RESTRICT (production never deletes one): its records go first.
+    await db.delete(announcementAuditEvents).where(eq(announcementAuditEvents.announcementId, row.id));
     await db.delete(announcements).where(eq(announcements.id, row.id));
   }
 });
@@ -155,9 +161,8 @@ test("client targets apply before FIFO and exclude requests that do not state a 
   assert.equal((await load())[0].id, global.id, "web and desktop never match a client filter");
   assert.equal((await load({ platform: "ios", buildNumber: 4 }))[0].id, global.id);
   assert.equal((await load({ platform: "ios", buildNumber: 5 }))[0].id, minOnly.id);
-  assert.equal(await dismiss(user.id, stuck.id, undefined, undefined, { platform: "android", buildNumber: 11501001, buildType: "play" }), false);
-  assert.equal(await dismiss(user.id, stuck.id), false);
-  assert.equal(await dismiss(user.id, stuck.id, undefined, undefined, { platform: "android", buildNumber: 11400009, buildType: "play" }), true);
+  assert.equal(await dismiss(user.id, stuck.id, undefined), true, "an upgraded client still records the read");
+  assert.equal(await dismiss(user.id, stuck.id), true, "idempotent");
   assert.equal((await load({ platform: "android", buildNumber: 11400009, buildType: "play" }))[0].id, global.id);
 });
 
@@ -187,12 +192,12 @@ test("devices: desktop-only and mobile-only rows reach only their platforms; abs
   assert.equal(await head("desktop"), desktopOnly.id);
   for (const platform of ["mobile_web", "ios", "android", "harmonyos"] as const) assert.equal(await head(platform), mobileOnly.id, platform);
   assert.equal(await head(null), desktopOnly.id, "an unknown platform is not hidden from");
-  assert.equal(await dismiss(user.id, mobileOnly.id, undefined, undefined, undefined, "web"), false, "a desktop request cannot dismiss a mobile-only row");
-  assert.equal(await dismiss(user.id, desktopOnly.id, undefined, undefined, undefined, "web"), true);
+  assert.equal(await dismiss(user.id, mobileOnly.id, undefined), true, "devices do not gate dismissal");
+  assert.equal(await dismiss(user.id, desktopOnly.id, undefined), true);
   assert.equal(await head("web"), both.id, "after the desktop row, desktop gets the legacy row, never the mobile one");
 });
 
-test("audience rules apply in queue order, follow live facts, and gate dismissal", async ({ db }) => {
+test("audience rules apply in queue order and follow live facts; they do not gate dismissal", async ({ db }) => {
   const now = new Date("2026-11-03T12:00:00Z");
   const [user] = await db.insert(users).values({ email: "rules@test.invalid", name: "rules", displayName: "Rules", passwordHash: "test", displayLanguage: "zh-cn", createdAt: new Date("2026-11-01T00:00:00Z") }).returning();
   const [server] = await db.insert(servers).values({ name: "R", slug: "rules-r", ownerId: user.id, plan: "free", createdAt: new Date("2026-09-01T00:00:00Z") }).returning();
@@ -215,8 +220,7 @@ test("audience rules apply in queue order, follow live facts, and gate dismissal
   await db.update(serverMembers).set({ role: "admin" }).where(eq(serverMembers.userId, user.id));
   assert.equal((await load("web"))[0].id, admins.id, "a role change applies on the next load");
   assert.equal((await load("web", null))[0].id, global.id, "outside a Server, a Server condition does not match");
-  assert.equal(await dismiss(user.id, desktop.id, now, asServerId(server.id), null, "web"), false, "dismissal is gated by the same rules");
-  assert.equal(await dismiss(user.id, desktop.id, now, asServerId(server.id), null, "desktop"), true);
+  assert.equal(await dismiss(user.id, desktop.id, now), true, "rules that no longer match do not lose the read");
   const stacked = await listUndismissedForUser(user.id, undefined, new Date("2026-12-01T00:00:00Z"), undefined, asServerId(server.id), null, 1, "desktop");
   assert.equal(stacked[0].id, admins.id, "account age is measured at load time");
 });
@@ -259,4 +263,56 @@ test("computer_version: the open Server's Computers in use (30 days) below the v
   await db.update(machines).set({ computerVersion: "1.0.53" }).where(eq(machines.id, oldComputer.id));
   assert.equal(await head(oldOne.id, new Date(now.getTime() + 60_000)), nudge.id, "cached within 5 minutes");
   assert.equal(await head(oldOne.id, new Date(now.getTime() + 6 * 60_000)), global.id, "re-read after the cache expires");
+});
+
+test("dismissal records on facts about the announcement only: ended still records; draft, deleted, expired, unscheduled and unknown do not", async ({ db }) => {
+  const now = new Date("2026-11-03T12:00:00Z");
+  const [user] = await db.insert(users).values({ email: "dismiss-facts@test.invalid", name: "dismiss-facts", displayName: "Facts", passwordHash: "test" }).returning();
+  const [ended, draft, deleted, expired, scheduled] = await db.insert(announcements).values([
+    { title: "Ended", pages: [{ body: "E" }], status: "published", startsAt: new Date("2026-01-01"), endsAt: new Date("2026-11-03T11:59:59Z") },
+    { title: "Draft", pages: [{ body: "D" }], status: "draft", startsAt: new Date("2026-01-01") },
+    { title: "Deleted", pages: [{ body: "X" }], status: "draft", startsAt: new Date("2026-01-01"), deletedAt: new Date("2026-02-01") },
+    { title: "Expired", pages: [{ body: "Ex" }], status: "expired", startsAt: new Date("2026-01-01"), endsAt: new Date("2026-02-01") },
+    { title: "Scheduled", pages: [{ body: "S" }], status: "published", startsAt: new Date("2026-12-01") },
+  ]).returning();
+  assert.equal(await dismiss(user.id, ended.id, now), true, "a click just after the end still records");
+  for (const row of [draft, deleted, expired, scheduled]) assert.equal(await dismiss(user.id, row.id, now), false, row.title);
+  assert.equal(await dismiss(user.id, crypto.randomUUID(), now), false, "unknown id");
+  const rows = await db.select().from(userAnnouncementDismissals).where(eq(userAnnouncementDismissals.userId, user.id));
+  assert.deepEqual(rows.map((row) => row.announcementId), [ended.id]);
+});
+
+test("announcement.dismiss trace: bounded outcome, not_found_reason and ended", async ({ db }) => {
+  const now = new Date("2026-11-03T12:00:00Z");
+  const [user] = await db.insert(users).values({ email: "dismiss-trace@test.invalid", name: "dismiss-trace", displayName: "Trace", passwordHash: "test" }).returning();
+  const [a, b] = await db.insert(servers).values([
+    { name: "A", slug: "dismiss-trace-a", ownerId: user.id },
+    { name: "B", slug: "dismiss-trace-b", ownerId: user.id },
+  ]).returning();
+  await db.insert(serverMembers).values([{ serverId: a.id, userId: user.id }, { serverId: b.id, userId: user.id }]);
+  const [targeted, global, draft] = await db.insert(announcements).values([
+    { title: "A only", pages: [{ body: "A" }], status: "published", startsAt: new Date("2026-01-01"), audience: validateAnnouncementAudience({ type: "server_members", serverIds: [a.id] }) },
+    { title: "Global", pages: [{ body: "G" }], status: "published", startsAt: new Date("2026-01-01"), endsAt: new Date("2026-02-01") },
+    { title: "Draft", pages: [{ body: "D" }], status: "draft", startsAt: new Date("2026-01-01") },
+  ]).returning();
+  const events: Array<{ name: string; attrs?: TraceAttributes }> = [];
+  const span = {
+    context: { traceId: "0".repeat(32), spanId: "0".repeat(16) },
+    addEvent(name: string, attrs?: TraceAttributes) { events.push({ name, attrs }); },
+    setAttrs() {},
+    end() {},
+  } as unknown as ActiveSpan;
+  const traced = async (work: () => Promise<boolean>) => {
+    events.length = 0;
+    const ok = await runWithTraceSpan(span, work);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].name, "announcement.dismiss");
+    return { ok, attrs: events[0].attrs };
+  };
+  assert.deepEqual(await traced(() => dismiss(user.id, targeted.id, now)), { ok: true, attrs: { outcome: "recorded", ended: false } }, "out of audience: still recorded");
+  assert.deepEqual(await traced(() => dismiss(user.id, targeted.id, now)), { ok: true, attrs: { outcome: "already_dismissed", ended: false } });
+  assert.deepEqual(await traced(() => dismiss(user.id, global.id, now)), { ok: true, attrs: { outcome: "recorded", ended: true } });
+  assert.deepEqual(await traced(() => dismiss(user.id, draft.id, now)), { ok: false, attrs: { outcome: "not_found", not_found_reason: "draft" } });
+  assert.deepEqual(await traced(() => dismiss(user.id, crypto.randomUUID(), now)), { ok: false, attrs: { outcome: "not_found", not_found_reason: "unknown" } });
+  assert.equal(JSON.stringify(events).includes(user.id), false, "no user ids in the event");
 });

@@ -32,13 +32,24 @@ function view(overrides: Partial<AppView> = {}): AppView {
     reach: null,
     added: true,
     state: "normal",
+    step: null,
     needsAttention: false,
     ...overrides,
   };
 }
 
+/** The step an App manager has for each state (`AppView.step`). */
+const MANAGER_STEP: Record<AppCardAction, AppView["step"]> = {
+  updateNeedsApproval: "review",
+  sign_in_expired: "signInAgain",
+  needs_sign_in: "signIn",
+  needs_api_key: "addKey",
+  unreachable: null,
+  disabled: null,
+};
+
 function attention(state: AppCardAction, overrides: Partial<AppView> = {}): AppView {
-  return view({ state, needsAttention: true, ...overrides });
+  return view({ state, step: MANAGER_STEP[state], needsAttention: true, ...overrides });
 }
 
 interface Calls {
@@ -102,6 +113,17 @@ test("Official shows only for Raft's own App, as the card's one badge", () => {
   assert.equal(within(listed).getByTestId("app-card-source").textContent, "Listed by Raft");
 });
 
+test("an App's one-line description takes the description's place; without one the description shows (#wg-apps-ux:#42 build-06)", () => {
+  const { card } = renderCard(view({ summary: "Notion pages, for agents." }));
+  assert.equal(within(card).getByTestId("app-card-description").textContent, "Notion pages, for agents.");
+  cleanup();
+  for (const summary of [null, ""]) {
+    const fallback = renderCard(view({ summary })).card;
+    assert.equal(within(fallback).getByTestId("app-card-description").textContent, "Search and edit your team's pages.");
+    cleanup();
+  }
+});
+
 test("a card without a description keeps the description's two lines", () => {
   const { card } = renderCard(view({ description: null }));
   const description = within(card).getByTestId("app-card-description");
@@ -143,8 +165,9 @@ test("the creator's name reaches the card's source line", () => {
 
 const STATES: Array<[AppCardAction, string, string]> = [
   ["updateNeedsApproval", "Update needs your approval", "Review"],
-  ["signInExpired", "Signed out", "Sign in"],
-  ["cannotConnect", "Can’t connect", "View"],
+  ["sign_in_expired", "Sign-in expired", "Sign in again"],
+  ["needs_sign_in", "Not signed in", "Sign in"],
+  ["needs_api_key", "Needs an API key", "Add key"],
 ];
 
 for (const [state, statusText, buttonLabel] of STATES) {
@@ -175,11 +198,32 @@ for (const [state, statusText, buttonLabel] of STATES) {
   });
 }
 
-test("a viewer who can't act sees the state without a button", () => {
-  const { card } = renderCard(attention("signInExpired"), { onAction: undefined });
-  assert.equal(within(card).getByTestId("app-card-status").textContent, "Signed out");
-  assert.ok(within(card).getByTestId("app-card-attention-dot"));
-  assert.deepEqual(buttonNames(card), ["Notion"]);
+test("a viewer who can't act sees the state without a button, and a grey mark", () => {
+  // No step for this viewer (a member's view), or no callback from the caller.
+  // A member's says who fixes it (#wg-apps-ux:#58 mcp-13); a manager's without the button doesn't wait on anyone.
+  const cases: Array<[AppView, Partial<AppCardProps>, string]> = [
+    [attention("sign_in_expired", { step: null }), {}, "Sign-in expired · Waiting for an admin to sign in again"],
+    [attention("sign_in_expired"), { onAction: undefined }, "Sign-in expired"],
+  ];
+  for (const [app, props, status] of cases) {
+    const { card } = renderCard(app, props);
+    assert.equal(within(card).getByTestId("app-card-status").textContent, status);
+    assert.equal(within(card).getByTestId("app-card-attention-dot").getAttribute("data-mark"), "muted");
+    assert.deepEqual(buttonNames(card), ["Notion"]);
+    cleanup();
+  }
+});
+
+test("a reason with no step on the card: Can't reach this app with a grey mark; Turned off with none", () => {
+  const { card } = renderCard(attention("unreachable", { kind: "connectedService" }));
+  assert.equal(within(card).getByTestId("app-card-status").textContent, "Can't reach this app");
+  assert.equal(within(card).getByTestId("app-card-attention-dot").getAttribute("data-mark"), "muted");
+  absent(card, "app-card-action");
+  cleanup();
+  const { card: off } = renderCard(attention("disabled", { kind: "connectedService" }));
+  assert.equal(within(off).getByTestId("app-card-status").textContent, "Turned off");
+  absent(off, "app-card-attention-dot");
+  absent(off, "app-card-action");
 });
 
 test("a card that opens nothing for this viewer is not a button, and shows no press states", () => {
@@ -234,8 +278,9 @@ test("no card names an App type, an address or a review verdict", () => {
     [view({ official: true }), {}],
     [view({ origin: "shared" }), {}],
     [attention("updateNeedsApproval"), {}],
-    [attention("signInExpired", { kind: "connectedService" }), {}],
-    [attention("cannotConnect", { kind: "connectedService" }), {}],
+    [attention("sign_in_expired", { kind: "connectedService" }), {}],
+    [attention("needs_api_key", { kind: "connectedService" }), {}],
+    [attention("unreachable", { kind: "connectedService" }), {}],
     [view({ added: false, kind: "connectedService" }), { variant: "discover" }],
     [view({ added: true }), { variant: "discover" }],
   ];
@@ -261,4 +306,31 @@ test("the skeleton draws the card's box, with a button's place only when asked",
   const withButton = screen.getByTestId("app-card-skeleton").querySelectorAll("[data-slot='skeleton']").length;
   assert.ok(plain > 0);
   assert.equal(withButton, plain + 1);
+});
+
+test("a ⋮ with no button beside it stays at the card's top right at every width, not on a line of its own", () => {
+  const { card } = renderCard(view({}), { onAction: undefined, menu: <button type="button" data-testid="menu">⋮</button> });
+  const trailing = within(card).getByTestId("menu").parentElement!;
+  assert.match(trailing.className, /(^| )col-start-3( |$)/);
+  assert.match(trailing.className, /(^| )row-start-1( |$)/);
+  // The card's grid has its third column at every width, not only from 360px of card.
+  assert.match(trailing.parentElement!.className, /(^| )grid-cols-\[auto_minmax\(0,1fr\)_auto\]/);
+
+  // With its state's button the two take a line under the text below 360px of card, as before.
+  cleanup();
+  const { card: withButton } = renderCard(attention("sign_in_expired"), { menu: <button type="button" data-testid="menu">⋮</button> });
+  const both = within(withButton).getByTestId("menu").parentElement!;
+  assert.match(both.className, /(^| )col-start-2( |$)/);
+});
+
+test("a member's card says who fixes an account it waits on; a server that doesn't answer says only that (#wg-apps-ux:#58 mcp-13)", () => {
+  const cases: Array<[AppCardAction, string]> = [
+    ["needs_sign_in", "Not signed in · Waiting for an admin to sign in"],
+    ["needs_api_key", "Needs an API key · Waiting for an admin to add a key"],
+  ];
+  for (const [state, status] of cases) {
+    const { card } = renderCard(attention(state, { step: null }));
+    assert.equal(within(card).getByTestId("app-card-status").textContent, status);
+    cleanup();
+  }
 });

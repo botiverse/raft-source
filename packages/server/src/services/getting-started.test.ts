@@ -22,7 +22,11 @@ test("getting-started body states the verified #all first-intro behavior (regres
   assert.ok(doc);
   const body = doc.content;
   assert.match(body, /self-introduction in `#all`/, "must describe the #all self-introduction");
-  assert.match(body, /feature-flagged/, "must note it is feature-flagged (opener-v2)");
+  assert.match(
+    body,
+    /enabled in the server's settings/,
+    "must note it is controlled by the server's onboarding setting (agentAllChannelGreetingEnabled)",
+  );
   assert.match(body, /one or two sentences/, "must carry the verified 1-2 sentence shape");
   assert.doesNotMatch(
     body,

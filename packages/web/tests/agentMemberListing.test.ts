@@ -64,11 +64,8 @@ test("isRemovedAppBot: only an App Bot out of member lists; its DM and the DM's 
   assert.equal(isRemovedAppBot(undefined), false, "no peer agent (not an agent DM, or not loaded yet)");
 });
 
-test("isSearchableAgent: search and pickers offer the viewer's own assistant, never another person's", () => {
-  assert.equal(isSearchableAgent(agent("plain"), "u1"), true);
-  assert.equal(isSearchableAgent(agent("plain"), null), true);
-  assert.equal(isSearchableAgent(agent("gone", { deletedAt: "2026-10-01T00:00:00.000Z" }), "u1"), false);
-  assert.equal(isSearchableAgent(agent("mine", { assistantOwnerUserId: "u1" }), "u1"), true, "the owner finds their own");
-  assert.equal(isSearchableAgent(agent("theirs", { assistantOwnerUserId: "u2" }), "u1"), false, "another person's never shows");
-  assert.equal(isSearchableAgent(agent("theirs", { assistantOwnerUserId: "u2" }), null), false, "nor before the viewer is known");
+test("isSearchableAgent: search and pickers offer live agents, never a legacy personal assistant", () => {
+  assert.equal(isSearchableAgent(agent("plain")), true);
+  assert.equal(isSearchableAgent(agent("gone", { deletedAt: "2026-10-01T00:00:00.000Z" })), false);
+  assert.equal(isSearchableAgent(agent("assistant", { assistantOwnerUserId: "u1" })), false, "not even the owner's own");
 });

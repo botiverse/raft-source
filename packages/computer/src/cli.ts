@@ -731,7 +731,7 @@ const diagnostics = program
   .description("Collect this Computer's logs for a support report.");
 diagnostics
   .command("export")
-  .argument("[serverSlug]", `${SERVER_SLUG_OPTIONAL_DESC} (only that server's runner logs; default all servers on this Computer)`)
+  .argument("[serverSlug]", `${SERVER_SLUG_OPTIONAL_DESC} (only that server's runner logs, without the machine-wide service log and installer records; default all servers on this Computer)`)
   .description("Write a zip of recent logs, installer and upgrade records, and status. Secrets are redacted. Works without login, service or network; prints the zip's path last.")
   .option("--since <span>", "how far back: 1h, 24h, 7d or 14d (default 24h)")
   .option("--from <time>", "window start, ISO time with zone (e.g. 2026-11-24T08:00:00Z)")
@@ -897,7 +897,7 @@ async function runCli(): Promise<void> {
       await core.verifyBundledPiBedrock();
       process.stdout.write("bedrock-bundle-ok\n");
     } else if (process.argv[2] === "__verify-bundled-oar") {
-      // RFC 060: the OAR host's runtimes (grok, qwen, qoder, dsh), their session paths and the observe entry, from the bundle.
+      // RFC 060: the OAR host's runtimes (grok, qwen, qoder, dsh, bottega, muse, devin), their session paths and the observe entry, from the bundle.
       await core.verifyBundledOarHost();
       process.stdout.write("oar-bundle-ok\n");
     } else {

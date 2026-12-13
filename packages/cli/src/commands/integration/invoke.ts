@@ -11,6 +11,8 @@ import {
   quoteAgentOneLineText,
   replaceAgentLineBreaks,
   type AppReplyText,
+  raftHoldsLineBreak,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -66,6 +68,7 @@ import {
   type ManifestProbeResult,
 } from "./readiness";
 import { buildIntegrationReadinessV1 } from "./readinessV1";
+import { exceptionText, joinOutside, oneLineValue, outside, outsideOneLine, outsidePath, type OutsideSentence } from "../../core/outsideText";
 
 /** Default maximum bytes allowed for a file-response download (100 MiB). */
 const DEFAULT_MAX_FILE_RESPONSE_BYTES = 100 * 1024 * 1024;
@@ -206,7 +209,8 @@ function formatTextActionErrorBody(value: string): string {
   return truncateActionErrorBody(redacted || "<empty>");
 }
 
-function formatActionErrorBody(rawBody: string): string {
+/** Exported for the column-0 guard (columnZeroGuard.test.ts). */
+export function formatActionErrorBody(rawBody: string): string {
   try {
     return formatJsonActionErrorBody(JSON.parse(rawBody));
   } catch {
@@ -303,7 +307,7 @@ function appFlatAnsweredMessage(status: number, body: Record<string, unknown>): 
  * reads as the App's answer, with no login step.
  */
 // refusal-ok: the integration service's own host answers, not the Raft Server's; its body is shown (reply text, typed error, or the bounded body) beside the login step.
-function actionFailureError(status: number, body: unknown, responseBody: string, serviceClientId: string) {
+export function actionFailureError(status: number, body: unknown, responseBody: string, serviceClientId: string) {
   const reply = appReplyText(redactActionErrorValue(body));
   if (reply) return appReplyTextFailureError(status, body, reply, responseBody, serviceClientId);
   const answered = appAnsweredMessage(status, body);
@@ -311,7 +315,7 @@ function actionFailureError(status: number, body: unknown, responseBody: string,
   if (status === 401 || (status === 403 && answered === null)) {
     return new AppActionAnswerError({
       message: rejectedSessionMessage(status, responseBody),
-      suggestedNextAction: `Run \`raft integration login --service ${serviceClientId}\` and retry the action.`,
+      suggestedNextAction: `Run \`raft integration login --service ${oneLineValue(serviceClientId)}\` and retry the action.`,
     }, answer);
   }
   return new AppActionAnswerError({ message: answered ?? actionFailureMessage(status, responseBody) }, answer);
@@ -340,7 +344,7 @@ function appReplyTextFailureError(
   if (status === 401) {
     return cliError(undefined, `service session was rejected or expired (HTTP ${status}):\n${block}`, {
       details,
-      suggestedNextAction: `Run \`raft integration login --service ${serviceClientId}\` and retry the action.`,
+      suggestedNextAction: `Run \`raft integration login --service ${oneLineValue(serviceClientId)}\` and retry the action.`,
     });
   }
   return new AppReplyTextError(
@@ -387,7 +391,7 @@ export class AppReplyTextError extends CliError {
 
 /**
  * The App answered an action with an error status and no reply text. Printed
- * exactly like any CliError; a command built on one App (`raft secret`) reads
+ * exactly like any CliError; a command built on one App reads
  * the status and the App's parsed answer (redacted as the printed body is) to
  * answer in its own words.
  */
@@ -406,7 +410,7 @@ export class AppActionAnswerError extends CliError {
 /**
  * A v0 manifest does not list the action. Printed exactly as before
  * (INVALID_ARG, "manifest does not define action X"); a command built on one
- * App (`raft secret`) tells "this App does not offer that action yet" by the
+ * App tells "this App does not offer that action yet" by the
  * type rather than by the wording. A v1 manifest's equivalent is the
  * IntegrationV1Error INTEGRATION_ACTION_UNDECLARED.
  */
@@ -471,7 +475,8 @@ function parseJsonObject(raw: string, label: string): Record<string, unknown> {
   try {
     parsed = JSON.parse(raw);
   } catch (err) {
-    throw cliError("INVALID_ARG", `${label} is not valid JSON: ${(err as Error).message}`);
+    // The JSON parser quotes a few characters of the text around the place it stopped at, line breaks and all.
+    throw cliError("INVALID_ARG", outside`${label} is not valid JSON: ${outsideOneLine((err as Error).message)}`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw cliError("INVALID_ARG", `${label} must be a JSON object`);
@@ -545,13 +550,14 @@ function coerceScalarParam(key: string, value: string, types: readonly string[])
   const label = types.join(" or ");
   throw cliError(
     "INVALID_ARG",
-    `--param ${key} is declared ${label}, but its value is ${JSON.stringify(value)}; pass a valid ${label} value, or use --data-json for typed JSON`,
+    `--param ${key} is declared ${label}, but its value is ${quoteAgentOneLineText(value)}; pass a valid ${label} value, or use --data-json for typed JSON`,
   );
 }
 
 function undeclaredParamError(key: string, declared: DeclaredParams & { names: readonly string[] }): CliError {
   const { service, action, names } = declared;
-  const listActions = `raft integration invoke --service ${service} --list-actions --action ${action}`;
+  // The service id is the Server's.
+  const listActions = `raft integration invoke --service ${oneLineValue(service)} --list-actions --action ${action}`;
   if (names.length === 0) {
     return cliError("INVALID_ARG", `--param ${key} is not a parameter of ${action}; it takes no parameters`, {
       suggestedNextAction: `Drop --param ${key}; this action takes no input (${listActions} shows it).`,
@@ -639,8 +645,9 @@ function declaredV1ParamType(
   return undefined;
 }
 
-function parseActionPayload(
-  opts: InvokeOptions,
+/** The request body from `--data-json`, `--data-file` and each `--param` (exported for columnZeroGuard.test.ts: its refusals write an argument back). */
+export function parseActionPayload(
+  opts: Pick<InvokeOptions, "param" | "dataJson" | "dataFile">,
   declared: DeclaredParams,
 ): Record<string, unknown> {
   if (opts.dataJson && opts.dataFile) {
@@ -663,6 +670,12 @@ function parseActionPayload(
     }
     const key = rawParam.slice(0, separator).trim();
     if (!key) throw cliError("INVALID_ARG", "--param keys must not be empty");
+    // The value may be text of several lines; the key is a name, and the sentences below write it back.
+    if (raftHoldsLineBreak(key)) {
+      throw cliError("INVALID_ARG", "--param keys must be one line: the part before = has a line break in it", {
+        suggestedNextAction: "Write --param as key=value with the key on one line and run the command again; a value of several lines can come from a file with key=@file.",
+      });
+    }
     // Only --param keys: --data-json / --data-file bodies are left to the schema and the service.
     if (declared.names && !declared.names.includes(key)) {
       throw undeclaredParamError(key, { ...declared, names: declared.names });
@@ -688,11 +701,30 @@ function parseActionPayload(
   return payload;
 }
 
+/**
+ * A required v0 parameter must be present. A JSON null from --data-json or
+ * --data-file counts as present when it goes in the JSON body, which sends it
+ * as written: an action may give null a meaning ("no answer yet"). A path
+ * segment or a GET's query string has no null, so there it is still refused,
+ * here, before login.
+ */
 function validateRequiredParams(action: AgentManifestActionV0, payload: Record<string, unknown>): void {
+  const pathParams = endpointPathParameterNames(action.endpoint.path);
   for (const [name, spec] of Object.entries(action.parameters ?? {})) {
     if (!spec.required) continue;
-    if (payload[name] === undefined || payload[name] === null || payload[name] === "") {
+    const value = payload[name];
+    if (value === undefined || value === "") {
       throw cliError("INVALID_ARG", `missing required parameter ${name}`);
+    }
+    if (value !== null) continue;
+    if (pathParams.has(name)) {
+      throw cliError("INVALID_ARG", `required parameter ${name} is null, but it is a path segment and a path cannot carry null`);
+    }
+    if (action.endpoint.method === "GET") {
+      throw cliError(
+        "INVALID_ARG",
+        `required parameter ${name} is null, but ${action.name} is a GET and a query string cannot carry null`,
+      );
     }
   }
 }
@@ -856,7 +888,7 @@ interface FileWriteResult {
 function fileWriteError(input: {
   code: "LOCAL_WRITE_SOURCE_FAILED" | "LOCAL_WRITE_DESTINATION_FAILED" | "LOCAL_WRITE_PARTIAL_FAILED" | "LOCAL_WRITE_POST_COMMIT_FAILED" | "LOCAL_WRITE_SIZE_EXCEEDED" | "LOCAL_WRITE_FAILED";
   phase: string;
-  message: string;
+  message: string | OutsideSentence;
   cause?: unknown;
   effectState: FileWriteEffectState;
   cleanupOutcome: CleanupOutcome;
@@ -881,7 +913,7 @@ function fileWriteError(input: {
 function fileWriteErrorBeforeEffects(input: {
   code: "LOCAL_WRITE_FAILED" | "LOCAL_WRITE_SIZE_EXCEEDED";
   phase: string;
-  message: string;
+  message: string | OutsideSentence;
   cause?: unknown;
   effectState: FileWriteEffectState;
 }): CliError {
@@ -903,11 +935,11 @@ class FileWriteFailure extends Error {
   constructor(public readonly descriptor: {
     code: "LOCAL_WRITE_SIZE_EXCEEDED" | "LOCAL_WRITE_SOURCE_FAILED" | "LOCAL_WRITE_DESTINATION_FAILED" | "LOCAL_WRITE_FAILED";
     phase: string;
-    message: string;
+    message: string | OutsideSentence;
     cause?: unknown;
     bytesWritten?: number;
   }) {
-    super(descriptor.message);
+    super(String(descriptor.message));
   }
 }
 
@@ -1152,7 +1184,7 @@ async function writeFileResponse(input: {
         throw fileWriteErrorBeforeEffects({
           code: "LOCAL_WRITE_FAILED",
           phase: "prepare",
-          message: `failed to create private temporary directory ${input.defaultTempDir}: ${error instanceof Error ? error.message : String(error)}`,
+          message: outside`failed to create private temporary directory ${outsidePath(input.defaultTempDir)}: ${exceptionText(error)}`,
           cause: error,
           effectState: effect,
         });
@@ -1169,8 +1201,8 @@ async function writeFileResponse(input: {
           code: "LOCAL_WRITE_FAILED",
           phase: "prepare",
           message: cleanupOutcome.kind === "retained"
-            ? `created private temporary directory ${dirCreatedPath} but could not enforce its mode or remove it: ${error instanceof Error ? error.message : String(error)}`
-            : `failed to enforce private mode for temporary directory ${dirCreatedPath}: ${error instanceof Error ? error.message : String(error)}`,
+            ? outside`created private temporary directory ${outsidePath(dirCreatedPath)} but could not enforce its mode or remove it: ${exceptionText(error)}`
+            : outside`failed to enforce private mode for temporary directory ${outsidePath(dirCreatedPath)}: ${exceptionText(error)}`,
           cause: error,
           effectState: effect,
           cleanupOutcome,
@@ -1192,7 +1224,7 @@ async function writeFileResponse(input: {
           throw fileWriteError({
             code: "LOCAL_WRITE_FAILED",
             phase: "prepare",
-            message: `failed to create output directory ${parentDir}: ${error instanceof Error ? error.message : String(error)}`,
+            message: outside`failed to create output directory ${outsidePath(parentDir)}: ${exceptionText(error)}`,
             cause: error,
             effectState: effect,
             cleanupOutcome: CleanupOutcome.retained(firstMissingAncestor),
@@ -1201,7 +1233,7 @@ async function writeFileResponse(input: {
         throw fileWriteErrorBeforeEffects({
           code: "LOCAL_WRITE_FAILED",
           phase: "prepare",
-          message: `failed to create output directory ${parentDir}: ${error instanceof Error ? error.message : String(error)}`,
+          message: outside`failed to create output directory ${outsidePath(parentDir)}: ${exceptionText(error)}`,
           cause: error,
           effectState: effect,
         });
@@ -1226,8 +1258,8 @@ async function writeFileResponse(input: {
           code: "LOCAL_WRITE_FAILED",
           phase: "prepare",
           message: cleanupOutcome.kind === "retained"
-            ? `failed to create private temporary write directory in ${parentDir} and could not clean up ${dirCreatedPath}: ${error instanceof Error ? error.message : String(error)}`
-            : `failed to create private temporary write directory in ${parentDir}: ${error instanceof Error ? error.message : String(error)}`,
+            ? outside`failed to create private temporary write directory in ${outsidePath(parentDir)} and could not clean up ${outsidePath(dirCreatedPath)}: ${exceptionText(error)}`
+            : outside`failed to create private temporary write directory in ${outsidePath(parentDir)}: ${exceptionText(error)}`,
           cause: error,
           effectState: effect,
           cleanupOutcome,
@@ -1242,7 +1274,7 @@ async function writeFileResponse(input: {
         throw fileWriteError({
           code: "LOCAL_WRITE_FAILED",
           phase: "prepare",
-          message: `failed to create private temporary write directory in ${parentDir}: ${error instanceof Error ? error.message : String(error)}`,
+          message: outside`failed to create private temporary write directory in ${outsidePath(parentDir)}: ${exceptionText(error)}`,
           cause: error,
           effectState: effect,
           cleanupOutcome: CleanupOutcome.retained(dirCreatedPath),
@@ -1252,7 +1284,7 @@ async function writeFileResponse(input: {
       throw fileWriteErrorBeforeEffects({
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
-        message: `failed to create private temporary write directory in ${parentDir}: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`failed to create private temporary write directory in ${outsidePath(parentDir)}: ${exceptionText(error)}`,
         cause: error,
         effectState: effect,
       });
@@ -1268,8 +1300,8 @@ async function writeFileResponse(input: {
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
         message: cleanupOutcome.kind === "retained"
-          ? `created temporary write directory ${failedTempDir} but could not enforce its mode or remove it: ${error instanceof Error ? error.message : String(error)}`
-          : `failed to enforce private mode for temporary write directory ${failedTempDir}: ${error instanceof Error ? error.message : String(error)}`,
+          ? outside`created temporary write directory ${outsidePath(failedTempDir)} but could not enforce its mode or remove it: ${exceptionText(error)}`
+          : outside`failed to enforce private mode for temporary write directory ${outsidePath(failedTempDir)}: ${exceptionText(error)}`,
         cause: error,
         effectState: effect,
         cleanupOutcome,
@@ -1303,7 +1335,7 @@ async function writeFileResponse(input: {
       throw new FileWriteFailure({
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
-        message: `failed to create private temporary file ${tempFile}: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`failed to create private temporary file ${outsidePath(tempFile)}: ${exceptionText(error)}`,
         cause: error,
       });
     }
@@ -1324,8 +1356,8 @@ async function writeFileResponse(input: {
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
         message: cleanupOutcome.kind === "retained"
-          ? `created private temporary file ${tempFile} but could not enforce its mode or remove it: ${error instanceof Error ? error.message : String(error)}`
-          : `failed to enforce private mode for temporary file ${tempFile}: ${error instanceof Error ? error.message : String(error)}`,
+          ? outside`created private temporary file ${outsidePath(tempFile)} but could not enforce its mode or remove it: ${exceptionText(error)}`
+          : outside`failed to enforce private mode for temporary file ${outsidePath(tempFile)}: ${exceptionText(error)}`,
         cause: error,
         effectState: effect,
         cleanupOutcome,
@@ -1341,7 +1373,7 @@ async function writeFileResponse(input: {
       throw new FileWriteFailure({
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
-        message: `failed to create destination stream for ${tempFile}: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`failed to create destination stream for ${outsidePath(tempFile)}: ${exceptionText(error)}`,
         cause: error,
       });
     }
@@ -1373,7 +1405,7 @@ async function writeFileResponse(input: {
         throw new FileWriteFailure({
           code: "LOCAL_WRITE_SOURCE_FAILED",
           phase: "source_read",
-          message: `failed to read response body from service: ${error instanceof Error ? error.message : String(error)}`,
+          message: outside`failed to read response body from service: ${exceptionText(error)}`,
           cause: error,
           bytesWritten,
         });
@@ -1381,7 +1413,7 @@ async function writeFileResponse(input: {
       throw new FileWriteFailure({
         code: "LOCAL_WRITE_DESTINATION_FAILED",
         phase: "destination_write",
-        message: `failed to write response body to temporary file: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`failed to write response body to temporary file: ${exceptionText(error)}`,
         cause: error,
         bytesWritten,
       });
@@ -1398,7 +1430,7 @@ async function writeFileResponse(input: {
       throw new FileWriteFailure({
         code: "LOCAL_WRITE_FAILED",
         phase: "commit",
-        message: `failed to commit downloaded file to ${target}: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`failed to commit downloaded file to ${outsidePath(target)}: ${exceptionText(error)}`,
         cause: error,
         bytesWritten: destination.bytesWritten,
       });
@@ -1420,7 +1452,7 @@ async function writeFileResponse(input: {
       throw fileWriteError({
         code: "LOCAL_WRITE_POST_COMMIT_FAILED",
         phase: "post_commit",
-        message: `file was written to ${target} but could not be verified: ${error instanceof Error ? error.message : String(error)}`,
+        message: outside`file was written to ${outsidePath(target)} but could not be verified: ${exceptionText(error)}`,
         cause: error,
         effectState: effect,
         cleanupOutcome: postCommitCleanupOutcome,
@@ -1452,7 +1484,7 @@ async function writeFileResponse(input: {
           bytesWritten: error.descriptor.bytesWritten,
         });
         const message = cleanupOutcome.kind === "retained"
-          ? `failed during file write and could not clean up partial artifact: ${error.descriptor.message}`
+          ? outside`failed during file write and could not clean up partial artifact: ${error.descriptor.message}`
           : error.descriptor.message;
         throw fileWriteError({
           code: error.descriptor.code,
@@ -1489,8 +1521,8 @@ async function writeFileResponse(input: {
         bytesWritten,
       });
       const message = cleanupOutcome.kind === "retained"
-        ? `failed during file write and could not clean up partial artifact: ${error instanceof Error ? error.message : String(error)}`
-        : `failed to write response to ${target}: ${error instanceof Error ? error.message : String(error)}`;
+        ? outside`failed during file write and could not clean up partial artifact: ${exceptionText(error)}`
+        : outside`failed to write response to ${outsidePath(target)}: ${exceptionText(error)}`;
       throw fileWriteError({
         code: "LOCAL_WRITE_FAILED",
         phase: "prepare",
@@ -1501,7 +1533,7 @@ async function writeFileResponse(input: {
       });
     }
     // No temporary artifact remains.
-    throw cliError("LOCAL_WRITE_FAILED", `failed to write response to ${target}: ${error instanceof Error ? error.message : String(error)}`, {
+    throw cliError("LOCAL_WRITE_FAILED", outside`failed to write response to ${outsidePath(target)}: ${exceptionText(error)}`, {
       cause: error,
       faultDomain: "file_write:prepare",
       effectState: effect,
@@ -1558,7 +1590,8 @@ async function invokeHttpAction(input: {
   } catch (cause) {
     if (!(cause instanceof CanonicalFetchTransportError)) throw cause;
     const diagnostics = cause.diagnostics;
-    const causeSuffix = diagnostics.causeCode ? `/${diagnostics.causeCode}` : "";
+    // The cause code is the `.code` of an exception.
+    const causeSuffix = diagnostics.causeCode ? `/${oneLineValue(diagnostics.causeCode)}` : "";
     throw cliError(
       undefined,
       `service action transport failed before a response (${diagnostics.causeClass}${causeSuffix} at ${diagnostics.url})`,
@@ -1720,8 +1753,8 @@ function formatV1Actions(input: {
 }): string {
   const lines = [
     `Actions for ${foldAgentOneLineText(input.service.name)}`,
-    `service: ${input.service.clientId}`,
-    `manifest: ${input.manifestUrl}`,
+    `service: ${oneLineValue(input.service.clientId)}`,
+    `manifest: ${foldAgentOneLineText(input.manifestUrl)}`,
     "schema: raft-agent-manifest.v1",
     `manifest status: ${input.observation.status}`,
     `action surface: ${humanSurface(input.observation.surface)}`,
@@ -1766,7 +1799,7 @@ function formatV1Actions(input: {
     lines.push(`  readiness: ${readiness.overall}`);
     lines.push(`  authority: ${readiness.authority.status}`);
   }
-  lines.push(`next: raft integration invoke --service ${JSON.stringify(input.service.clientId)} --action ${JSON.stringify(input.manifest.actions[0]?.name ?? "<name>")}`);
+  lines.push(`next: raft integration invoke --service ${quoteAgentOneLineText(input.service.clientId)} --action ${JSON.stringify(input.manifest.actions[0]?.name ?? "<name>")}`);
   return lines.join("\n");
 }
 
@@ -1776,8 +1809,8 @@ function formatMissingManifestActions(input: {
 }): string {
   return [
     `Actions for ${foldAgentOneLineText(input.service.name)}`,
-    `service: ${input.service.clientId}`,
-    `manifest: ${input.observation.manifest_url ?? "-"}`,
+    `service: ${oneLineValue(input.service.clientId)}`,
+    `manifest: ${foldAgentOneLineText(input.observation.manifest_url ?? "-")}`,
     `manifest status: ${input.observation.status}`,
     `action surface: ${humanSurface(input.observation.surface)}`,
     `observed at: ${input.observation.observed_at}`,
@@ -1803,7 +1836,7 @@ function formatActionResult(input: {
   if (reply && input.result.kind === "json") {
     // The App said what happened in its own words: those, not its JSON (`--json` has it all).
     const lines = [
-      `Action invoked: ${input.action.name} (${input.service.clientId}, HTTP ${input.result.status})`,
+      `Action invoked: ${input.action.name} (${oneLineValue(input.service.clientId)}, HTTP ${input.result.status})`,
       ...formatAppReplyTextBlock(reply),
     ];
     const viewerUrl = pickViewerUrl(input.result.value);
@@ -1812,7 +1845,7 @@ function formatActionResult(input: {
   }
   const lines = [
     `Action invoked: ${input.action.name}`,
-    `service: ${input.service.clientId}`,
+    `service: ${oneLineValue(input.service.clientId)}`,
     `status: HTTP ${input.result.status}`,
   ];
   if (input.result.kind === "file") {
@@ -1854,30 +1887,33 @@ function formatActionResult(input: {
   return lines.join("\n");
 }
 
-function approvalRequiredNextAction(input: {
+export function approvalRequiredNextAction(input: {
   service: RegisteredIntegrationService;
   login: IntegrationLoginResponse;
   requestedTarget?: string;
-}): string {
-  const requestId = input.login.approval?.requestId ?? input.login.requestId ?? "-";
+}): OutsideSentence {
+  // The Server's ids, inside a next step: placed as outside values, so the text envelope shows each on one line.
+  const requestId = outsideOneLine(input.login.approval?.requestId ?? input.login.requestId ?? "-");
   const target = input.login.approval?.target ?? input.requestedTarget?.trim() ?? null;
-  const actionCardMessageId = input.login.approval?.actionCardMessageId ?? null;
-  const loginTarget = target ?? "<current-channel-or-thread>";
-  const loginCommand = `raft integration login --service ${JSON.stringify(input.service.clientId)} --target ${JSON.stringify(loginTarget)}`;
+  const cardId = input.login.approval?.actionCardMessageId ?? null;
+  const actionCardMessageId = cardId === null ? null : outsideOneLine(cardId);
+  // A target that holds a line break is `?` in the sentence (raftOneLineValue) and stands in no command: the placeholder does.
+  const loginTarget = target !== null && !raftHoldsLineBreak(target) ? target : "<current-channel-or-thread>";
+  const loginCommand = `raft integration login --service ${quoteAgentOneLineText(input.service.clientId)} --target ${JSON.stringify(loginTarget)}`;
 
   if (actionCardMessageId) {
-    return [
-      `Approval request ${requestId} was posted to ${target ?? "-"} as card ${actionCardMessageId}.`,
+    return joinOutside([
+      outside`Approval request ${requestId} was posted to ${raftOneLineValue(target ?? "-")} as card ${actionCardMessageId}.`,
       "Ask a server owner/admin to approve the card; when they do, a reply in the card's thread @mentions you; then rerun the same integration invoke command.",
       `If the approval card must be posted again, run \`${loginCommand}\`.`,
-    ].join(" ");
+    ], " ");
   }
 
-  return [
-    `Approval request ${requestId} exists, but no approval card was posted.`,
+  return joinOutside([
+    outside`Approval request ${requestId} exists, but no approval card was posted.`,
     `Run \`${loginCommand}\` to post the owner/admin approval card in the current conversation,`,
     "then ask a server owner/admin to approve it and rerun the same integration invoke command.",
-  ].join(" ");
+  ], " ");
 }
 
 function manifestObservationErrorMessage(observation: ManifestObservation): string {
@@ -2038,7 +2074,7 @@ function authNotReadyV1Error(input: {
     schema_path: null,
     http_status: null,
     request_id: null,
-    next_action: `Run \`raft integration login --service ${JSON.stringify(input.service.clientId)}\` before invoking this action.`,
+    next_action: `Run \`raft integration login --service ${quoteAgentOneLineText(input.service.clientId)}\` before invoking this action.`,
   });
 }
 
@@ -2069,7 +2105,7 @@ function actionPreflightDataV1(input: {
 function formatActionPreflightV1(data: ReturnType<typeof actionPreflightDataV1>): string {
   return [
     `Preflight: ${data.invoke.status}`,
-    `service: ${data.service_id}`,
+    `service: ${oneLineValue(data.service_id)}`,
     `manifest: ${data.manifest.status}`,
     `action: ${data.action.name}`,
     `effect: ${data.action.effect}`,
@@ -2275,7 +2311,7 @@ async function invokeResolvedV1Action(input: ResolvedActionInvokeInput & {
         schema_path: null,
         http_status: loginRes.status,
         request_id: null,
-        next_action: `Run \`raft integration login --service ${JSON.stringify(service.clientId)}\` and retry.`,
+        next_action: `Run \`raft integration login --service ${quoteAgentOneLineText(service.clientId)}\` and retry.`,
       });
       raiseIntegrationV1Error(error, input.json);
     }
@@ -2305,7 +2341,7 @@ async function invokeResolvedV1Action(input: ResolvedActionInvokeInput & {
           service,
           login: loginRes.data,
           requestedTarget: input.target,
-        }),
+        }).raw,
       });
       raiseIntegrationV1Error(error, input.json);
     }
@@ -2433,7 +2469,8 @@ export async function invokeAppAction(
     /** A command that targets a first-party app by name: only the platform-marked official service counts, never a look-alike. */
     requireOfficial?: boolean;
     /**
-     * The payload holds values that are never printed (`raft secret create`):
+     * The payload holds values that are never printed (a command that sends
+     * a secret's values):
      * a refusal's next step leaves it out (no `--data-json`), and names
      * `nextStep` instead when given (how to send the values again).
      */
@@ -2576,14 +2613,14 @@ export const integrationInvokeCommand = defineCommand(
         description: "Check the exact manifest action and existing session without login or invocation",
       },
       {
-        flags: "--param <key=value>",
+        flags: "--param <key=value>", mayHoldLines: true,
         description: "Action parameter; repeatable; a key the action does not declare is refused when it takes no others. A v1 number, integer or boolean parameter is sent typed (count=3, done=true). Use key=@file or key=@- to read text. Use --data-json/--data-file for array or object fields. For non-GET actions, id is also sent as query ?id= when the manifest path has no {id}",
         parse: (value, previous: string[] = []) => {
           previous.push(value);
           return previous;
         },
       },
-      { flags: "--data-json <json>", description: "JSON object request body for the action" },
+      { flags: "--data-json <json>", mayHoldLines: true, description: "JSON object request body for the action" },
       { flags: "--data-file <path>", description: "JSON object request body file, or - for stdin" },
       {
         flags: "--scope <scope>",

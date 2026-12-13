@@ -8,7 +8,7 @@
  *   POST /api/servers/:id/computer-pairings → {pairingId, pairingRef, serverId, expiresAt}
  *   POST /api/computer-pairings/renew   {pairingId}  → {expiresAt}
  *   POST /api/computer-pairings/cancel  {pairingId}  → {state}
- *   POST /api/computer-pairings/status  {pairingId}  → {pairingRef, state, expiresAt, request?}
+ *   POST /api/computer-pairings/status  {pairingId}  → {pairingRef, state, expiresAt, request?, machine?}
  *   POST /api/computer-pairings/approve {pairingId, approvalTicket?, approve?}
  *        → the device approve's answer, for the authorization the server linked
  *
@@ -17,6 +17,7 @@
 import { Router, type Request, type Response, type Router as RouterType } from "express";
 import { webSessionFamilyOf } from "../services/sessionService";
 import {
+  alreadyAttachedMachineOf,
   cancelComputerPairing,
   COMPUTER_PAIRING_MIN_COMPUTER_VERSION,
   claimComputerPairing,
@@ -168,6 +169,9 @@ computerPairingRouter.post("/status", async (req, res) => {
         };
       }
     }
+    // #171: the machine already attached to this server that ran the
+    // command (its own key said so): its id and name, for "already connected".
+    const machine = pairing.state === "already_attached" ? await alreadyAttachedMachineOf(pairing.row) : null;
     res.setHeader("Cache-Control", "no-store");
     res.status(200).json({
       pairingRef: pairing.row.id,
@@ -175,6 +179,7 @@ computerPairingRouter.post("/status", async (req, res) => {
       state: pairing.state,
       expiresAt: pairing.row.expiresAt.toISOString(),
       ...(request ? { request } : {}),
+      ...(machine ? { machine } : {}),
     });
   } catch (err) {
     sendJsonServerError(req, res, { error: "Failed to read the computer pairing", logPrefix: "api.computer_pairings.status error:", err });

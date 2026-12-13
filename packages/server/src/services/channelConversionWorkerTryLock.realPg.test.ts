@@ -15,12 +15,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { test } from "vitest";
 import { and, eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { channelConversionJobs, channelConversionPhaseLedger, servers, users } from "../db/schema";
 import { closeTestDatabase, openTestDatabase } from "../test/integration/database";
 import { addHuman, createChannel } from "./channelService";
@@ -84,7 +82,7 @@ async function seedJob(prefix: string) {
   await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
   const channel = await createChannel(server.id, `${prefix}-room`, "convert me", "channel");
   await addHuman(channel.id, owner.id);
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   return { owner, server, channel, job };
 }
 
@@ -161,7 +159,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const url = databaseUrlFor(REAL_PG_URL, databaseName);
       const setup = new pg.Pool({ connectionString: url, max: 1 });
-      try { await migrate(drizzle(setup, { schema }), { migrationsFolder: MIGRATIONS_FOLDER }); } finally { await setup.end(); }
+      try { await migrateRealPgTestDatabase(setup, MIGRATIONS_FOLDER); } finally { await setup.end(); }
       await openTestDatabase(url);
       opened = true;
       observer = new pg.Pool({ connectionString: url, max: 1, application_name: "channel-conversion-trylock-observer" });

@@ -14,6 +14,8 @@ interface SenderFields {
   sender_type?: unknown;
   senderName?: unknown;
   sender_name?: unknown;
+  senderNoCurrentHandle?: unknown;
+  sender_no_current_handle?: unknown;
   senderDescription?: unknown;
   sender_description?: unknown;
   senderTimezone?: unknown;
@@ -49,7 +51,8 @@ export function elideSeenSenders<T extends object>(
         const m = message as SenderFields;
         return {
           type: text(m.senderType, m.sender_type),
-          name: text(m.senderName, m.sender_name),
+          // A sender the Server marks as not a live account prints no description: it claims nothing for that name.
+          name: m.senderNoCurrentHandle === true || m.sender_no_current_handle === true ? undefined : text(m.senderName, m.sender_name),
           description: text(m.senderDescription, m.sender_description),
           timezone: text(m.senderTimezone, m.sender_timezone),
         };

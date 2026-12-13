@@ -111,19 +111,21 @@ export function TaskModalHeadSkeleton() {
   );
 }
 
-export default function TaskModalHead({ task, propertyRows, divider = true, onOpenProfile }: {
+export default function TaskModalHead({ task, propertyRows, divider = true, onOpenProfile, titleTrailing }: {
   task: Task;
   /** Task v2 dialog: opens a person's or an agent's profile beside the
    *  conversation (the assignee's avatar). */
   onOpenProfile?: (kind: "agent" | "human", id: string) => void;
   /** Task v2 dialog: Source and the facts after Created by go into the
    *  properties list itself (reply-design §6), replacing the quoted Source. */
-  propertyRows?: { sourceRow?: ReactNode; trailingRows?: ReactNode; createdAt?: string };
+  propertyRows?: { sourceRow?: ReactNode; trailingRows?: ReactNode; createdAt?: string; history?: boolean };
   /** The hairline under the head. As the conversation's first row it is the
    *  rule under a thread's root (stdrc, #wg-task-v2:795535c1). Off where
    *  nothing sits flat under it: in the panel pulled down from the bar, whose
    *  edge is its shadow. */
   divider?: boolean;
+  /** At the end of the title row: the pull-down's Back to the top (tasks.md, Pulling the task head down). */
+  titleTrailing?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   // The task dialog is named by this title (TaskDialogShell).
@@ -262,6 +264,7 @@ export default function TaskModalHead({ task, propertyRows, divider = true, onOp
                 icon={<TextAlignStart aria-hidden />}
               />
             ) : null}
+            {titleTrailing}
           </div>
         )}
 
@@ -310,7 +313,7 @@ export default function TaskModalHead({ task, propertyRows, divider = true, onOp
         ) : null}
 
         {propertyRows ? (
-          <TaskProperties task={task} sourceRow={propertyRows.sourceRow} trailingRows={propertyRows.trailingRows} createdAt={propertyRows.createdAt} compact assigneeAsPerson onOpenProfile={onOpenProfile} />
+          <TaskProperties task={task} sourceRow={propertyRows.sourceRow} trailingRows={propertyRows.trailingRows} createdAt={propertyRows.createdAt} history={propertyRows.history} compact assigneeAsPerson onOpenProfile={onOpenProfile} />
         ) : (
           <>
             <TaskProperties task={task} />

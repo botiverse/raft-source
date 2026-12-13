@@ -46,7 +46,10 @@ export const actionListCommand = defineCommand(
     helpAfter:
       "\nLists the action cards you prepared on this server that nobody has finished yet: open, on hold while their\n" +
       "conversation moves into a shared channel, or waiting to be confirmed again. 20 a page, newest first.\n" +
-      "Answered, done, withdrawn, declined, closed and expired cards are not listed: see one with raft action view <id>.\n" +
+      "Answered, done, withdrawn, declined and closed cards are not listed, and neither is an expired card, except a\n" +
+      "question card: see one with raft action view <id>.\n" +
+      "A question card past its time is still listed, as expired: it can still be answered, and you can still withdraw it,\n" +
+      "until it ends 30 days after it was asked.\n" +
       "A card in a conversation you can no longer read is still listed, and you can still withdraw it.\n" +
       "Examples:\n" +
       "  raft action list\n" +

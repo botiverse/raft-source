@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { JSDOM } from "jsdom";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
@@ -40,6 +41,7 @@ const { useAuthStore } = await import("../src/store/authStore");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useAgentStore } = await import("../src/store/agentStore");
 const { useChannelStore } = await import("../src/store/channelStore");
+const { actorsTable } = await import("../src/store/localTables");
 
 const authAvatarUrl = "/api/avatars/users/0123456789abcdef.webp";
 const otherAvatarUrl = "/api/avatars/users/fedcba9876543210.webp";
@@ -322,8 +324,9 @@ test("structured mention facts do not link a visible handle with different case"
     }),
   );
 
-  assert.match(html, />ask @baoyu<\/p>/);
-  assert.doesNotMatch(html, /<a[^>]*>@baoyu<\/a>/);
+  const paragraph = JSDOM.fragment(html).querySelector("[data-message-selectable] p");
+  assert.equal(paragraph?.textContent, "ask @baoyu");
+  assert.ok(paragraph.querySelector("a") === null, "the mismatched mention stays plain text");
 });
 
 test("structured mention facts render the send-time name while the directory is cold", () => {
@@ -506,6 +509,30 @@ test("MessageItem resolves agent sender identity from agent store", () => {
   assert.match(html, /Agent description/);
 });
 
+test("a deleted agent of another server in a joint channel is marked from its actors-table row", () => {
+  resetStores();
+  const scope = { userId: "user-1", serverId: "server-1" };
+  const peerId = "00000000-0000-4000-8000-000000000785";
+  const jointChannel = makeChannel({ id: "channel-joint", type: "joint" });
+  const message = makeMessage({ channelId: jointChannel.id, senderType: "agent", senderId: peerId, senderName: "peer-bot" });
+  const row = { kind: "agent" as const, id: peerId, homeServerId: "server-2", name: "peer-bot", displayName: "Peer Bot", avatarUrl: null };
+  try {
+    actorsTable.upsert(scope, [row]);
+    const live = renderMessage(message, { channels: [jointChannel] });
+    assert.match(live, />Peer Bot</, "witness: the actors-table row names the sender");
+    assert.doesNotMatch(live, />Archived</);
+    assert.doesNotMatch(live, /grayscale/);
+
+    actorsTable.upsert(scope, [{ ...row, deletedAt: "2026-01-02T03:04:05.000Z" }]);
+    const deleted = renderMessage(message, { channels: [jointChannel] });
+    assert.match(deleted, />Peer Bot</);
+    assert.match(deleted, />Archived</);
+    assert.match(deleted, /grayscale/);
+  } finally {
+    actorsTable.clear(scope);
+  }
+});
+
 test("MessageItem prefers live agent identity over a stale channel preview", () => {
   resetStores({
     agents: [makeAgent({
@@ -664,10 +691,17 @@ test("generated-markdown repairs apply outside code only", () => {
   const html = renderMessage(makeMessage({
     content: "> quoted\nafter the quote\n\n- **Registration: **203 users\n\nline one\\nline two\n\n```\n> code\nnot lifted\n```",
   }));
-  assert.match(html, /<blockquote[^>]*>[\s\S]*quoted[\s\S]*<\/blockquote>\s*<p[^>]*>after the quote<\/p>/, "an unquoted line after a quote leaves the quote");
-  assert.match(html, /<strong[^>]*>Registration:<\/strong> 203 users/);
-  assert.match(html, /line one<br\/>\s*line two/);
-  assert.match(html, /<code[^>]*>[^<]*&gt; code\nnot lifted/, "code keeps its source");
+  const body = JSDOM.fragment(html).querySelector("[data-message-selectable]")!;
+  const quote = body.querySelector("blockquote")!;
+  assert.equal(quote.textContent.trim(), "quoted");
+  assert.equal(quote.nextElementSibling?.tagName, "P");
+  assert.equal(quote.nextElementSibling?.textContent, "after the quote");
+  assert.equal(body.querySelector("li strong")?.textContent, "Registration:");
+  assert.equal(body.querySelector("li")?.textContent.trim(), "Registration: 203 users");
+  const lineBreak = body.querySelector("p br")!;
+  assert.equal(lineBreak.previousSibling?.textContent, "line one");
+  assert.equal(lineBreak.nextSibling?.textContent?.trimStart(), "line two");
+  assert.match(body.querySelector("pre code")?.textContent ?? "", /> code\nnot lifted/, "code keeps its source");
 });
 
 test("dm refs with peer kinds are not read as strikethrough", () => {

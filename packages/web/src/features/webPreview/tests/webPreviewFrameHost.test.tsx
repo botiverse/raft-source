@@ -8,13 +8,14 @@
 import assert from "node:assert/strict";
 import "../../../../tests/helpers/domSetup";
 import "../../../../tests/helpers/installResizeObserver";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
 
 import { FrameHostLayer, FrameHostProvider, getActiveFrameHostController, getHostedFrameElement, isHostedFrameVisible } from "../../../components/layout/frameHost";
 import { WebPreviewPanel } from "../WebPreviewPanel";
+import { PAGE_FIRST_LOAD_BUSY_MS, useFirstLoadBusy } from "../pageFrames";
 import { useWebPreviewStore } from "../webPreviewStore";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 
@@ -184,6 +185,58 @@ test("busy until the page's first load; Refresh is a new frame and a new entry; 
   assert.equal(controller.hasEntry(second), false, "the entry unregisters with its owner");
   assert.ok(entry() === null, "no hosted entry is left");
   assert.ok(document.querySelector("iframe") === null, "no iframe is left");
+});
+
+test("a page whose first load never comes stops being busy after PAGE_FIRST_LOAD_BUSY_MS, so the layer may unload it (#470 follow-up)", () => {
+  vi.useFakeTimers();
+  try {
+    render(<Workspace place="beside" />);
+    layOut(600, 480);
+    const id = slotId();
+    const controller = getActiveFrameHostController()!;
+    assert.equal(controller.getEntrySnapshot(id)?.busy, true, "busy while the first load is on the way");
+    act(() => vi.advanceTimersByTime(PAGE_FIRST_LOAD_BUSY_MS - 1));
+    assert.equal(controller.getEntrySnapshot(id)?.busy, true, "still busy just before it gives up");
+    act(() => vi.advanceTimersByTime(1));
+    assert.equal(controller.getEntrySnapshot(id)?.busy, false, "no longer busy: it gave up on the load");
+    // A load that comes after all changes nothing.
+    fireEvent.load(frame());
+    assert.equal(controller.getEntrySnapshot(id)?.busy, false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("an evicted frame isn't busy until it comes back; the fresh frame gets the whole PAGE_FIRST_LOAD_BUSY_MS from then (#479)", () => {
+  vi.useFakeTimers();
+  try {
+    const { result } = renderHook(() => useFirstLoadBusy("web:https://example.com/#0:r1"));
+    const frameEl = document.createElement("iframe");
+    act(() => result.current.frameRef(frameEl));
+    assert.equal(result.current.busy, true, "busy on its first load");
+    act(() => result.current.onLoad());
+    assert.equal(result.current.busy, false, "settled once loaded");
+
+    // Evicted: no frame, so nothing to keep and no timer running, however long its tab stays hidden.
+    act(() => result.current.frameRef(null));
+    act(() => result.current.onEvict());
+    assert.equal(result.current.busy, false, "not busy while evicted");
+    act(() => vi.advanceTimersByTime(PAGE_FIRST_LOAD_BUSY_MS * 3));
+
+    // Its tab shows again: the fresh frame mounts and is busy, with the whole wait from now.
+    act(() => result.current.frameRef(document.createElement("iframe")));
+    assert.equal(result.current.busy, true, "the fresh frame is busy on its load");
+    act(() => vi.advanceTimersByTime(PAGE_FIRST_LOAD_BUSY_MS - 1));
+    assert.equal(result.current.busy, true, "still busy just before it gives up");
+    act(() => vi.advanceTimersByTime(1));
+    assert.equal(result.current.busy, false, "gave up a whole wait after it came back");
+
+    // A frame mounting again without an eviction (no reload) changes nothing.
+    act(() => result.current.frameRef(document.createElement("iframe")));
+    assert.equal(result.current.busy, false);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("Escape from the hosted page's box still closes the panel, and the foot's line opens the page in a new tab", () => {

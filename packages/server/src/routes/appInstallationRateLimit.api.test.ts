@@ -192,6 +192,25 @@ test("installation read endpoints are limited per verified installation (shared 
   assert.equal(await ipAuthBudgetLeft(app.baseUrl), before - 1, "valid installation reads must not spend authLimiter");
 });
 
+// #proj-apps:#137: the owners/admins list spends the same per-installation
+// budget as the per-person role read; its refusals count too.
+test("GET /members?role= shares the per-installation read budget with the per-person role read", async ({ app, db, seed }) => {
+  const f = await seedApps(db, seed);
+  const before = await ipAuthBudgetLeft(app.baseUrl);
+  const read = (path: string, token: string) => fetch(`${app.baseUrl}/api/app-installation${path}`, { headers: { Authorization: `Bearer ${token}` } });
+  const first = await read("/members?role=owner,admin", f.tokenA1First);
+  assert.equal(first.status, 403, "fixture: this installation lacks server_admins");
+  assert.equal(first.headers.get("ratelimit-limit"), String(PER_INSTALL));
+  assert.equal((await read(`/members/${f.owner.id}/role`, f.tokenA1Second)).status, 200);
+  assert.equal((await read("/members?role=owner", f.tokenA1First)).status, 403);
+  const limited = await read("/members?role=owner,admin", f.tokenA1Second);
+  assert.equal(limited.status, 429);
+  assert.deepEqual(await limited.json(), RATE_LIMITED);
+  assert.equal(limited.headers.get("cache-control"), "private, no-store");
+  assert.equal((await read("/members?role=owner", f.tokenA2)).status, 403, "another installation has its own budget");
+  assert.equal(await ipAuthBudgetLeft(app.baseUrl), before - 1, "installation reads must not spend authLimiter");
+});
+
 test("missing token, non-installation prefix, unknown 404 path, and write route stay on authLimiter", async ({ app, db, seed }) => {
   const f = await seedApps(db, seed);
   const before = await ipAuthBudgetLeft(app.baseUrl);

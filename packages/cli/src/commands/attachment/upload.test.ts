@@ -530,9 +530,9 @@ test("attachment upload declares a file over the plan limit and keeps the server
   fs.writeFileSync(filePath, "hello");
   // The server's next action on Free (agentUpgradeCardHint): a sentence, then a heredoc to run as it is.
   const hint = [
-    "The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):",
+    "The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     "raft action prepare --target \"#general\" <<'RAFTACTION'",
-    "{\"type\":\"plan:upgrade\",\"gate\":\"upload_file_size\",\"reason\":\"<one sentence: what the file is for>\"}",
+    "{\"type\":\"plan:upgrade\",\"gate\":\"upload_file_size\",\"reason\":\"<one sentence: what they were trying to do, and what they can do without upgrading>\"}",
     "RAFTACTION",
   ].join("\n");
   const requests: string[] = [];
@@ -566,9 +566,9 @@ test("attachment upload declares a file over the plan limit and keeps the server
     assert.equal(stderr.join(""), [
       "Error: --path is 5B; max upload size is 4B",
       "Code: INVALID_ARG",
-      "Next action: The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put what the file is for in place of the <…>):",
+      "Next action: The file was not uploaded: this server is on the Free plan and the file is over the Free plan's per-file limit. Pro would take it. Say in the conversation that the file wasn't uploaded and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
       "raft action prepare --target \"#general\" <<'RAFTACTION'",
-      "{\"type\":\"plan:upgrade\",\"gate\":\"upload_file_size\",\"reason\":\"<one sentence: what the file is for>\"}",
+      "{\"type\":\"plan:upgrade\",\"gate\":\"upload_file_size\",\"reason\":\"<one sentence: what they were trying to do, and what they can do without upgrading>\"}",
       "RAFTACTION",
       "",
     ].join("\n"));

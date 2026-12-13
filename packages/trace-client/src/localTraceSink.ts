@@ -209,9 +209,24 @@ export interface TraceSinkFsOps {
   truncateSync: typeof truncateSync;
   readdirSync: typeof readdirSync;
   rmSync: typeof rmSync;
+  mkdirSync: typeof mkdirSync;
+  openSync: typeof openSync;
+  writeSync: typeof writeSync;
+  closeSync: typeof closeSync;
 }
 
-const DEFAULT_FS_OPS: TraceSinkFsOps = { appendFileSync, writeFileSync, statSync, truncateSync, readdirSync, rmSync };
+const DEFAULT_FS_OPS: TraceSinkFsOps = {
+  appendFileSync,
+  writeFileSync,
+  statSync,
+  truncateSync,
+  readdirSync,
+  rmSync,
+  mkdirSync,
+  openSync,
+  writeSync,
+  closeSync,
+};
 
 /**
  * Families sharing the `daemon-trace-` prefix but NOT the rotation lifecycle.
@@ -277,6 +292,13 @@ export function traceFileFamily(name: string): TraceFileFamily {
   return "other";
 }
 // Contract v0 permits only schema-owned raw IDs; other IDs need explicit review.
+// This list is the one place that says which raw ids leave a Computer. Some
+// reviewed carriers pass the sink without an entry because their names do not
+// end in `_id`; they are recorded here so the list stays complete:
+// - `turn_targets`, `turn_task_refs` (daemon.runtime.turn): joined raw channel
+//   UUIDs and task numbers of the conversations a turn handled; DMs only as
+//   their conversation id. Reviewed by Tenny, #wg-worker-agent:#3 (slock#18165).
+// A new attribute carrying raw ids in a joined string needs the same review.
 const DIAGNOSTIC_ID_ATTRS = new Set([
   "serverId",
   "machineId",
@@ -391,6 +413,9 @@ const DIAGNOSTIC_ERROR_ATTRS = new Set([
   "stderr_excerpt",
   "credential_invalid_source",
   "original_message",
+  // #proj-runtime:#148: boolean `result.is_error` flag on Claude `token_usage`
+  // telemetry (guarded to strictly boolean in `sanitizeDiagnosticErrorValue`).
+  "resultIsError",
 ]);
 
 export interface LocalRotatingTraceSinkOptions {
@@ -429,10 +454,13 @@ export class LocalRotatingTraceSink implements TraceSink {
   private readonly maxOtherFiles: number;
   private readonly nowMsProvider: () => number;
   private currentFile: string | null = null;
+  private currentFd: number | null = null;
   private currentFileOpenedAtMs: number | null = null;
   private currentSize = 0;
+  private traceDirEnsured = false;
   private sequence = 0;
   private readonly fs: TraceSinkFsOps;
+  private readonly usePersistentFd: boolean;
   private lastWarnAtMs: number | null = null;
   private pruneFailures = 0;
   private readonly droppedAttrsByReason: Record<AttrDropReason, number> =
@@ -476,6 +504,15 @@ export class LocalRotatingTraceSink implements TraceSink {
     this.maxOtherFiles = Math.max(1, Math.floor(options.maxOtherFiles ?? DEFAULT_MAX_OTHER_FILES));
     this.nowMsProvider = options.nowMsProvider ?? Date.now;
     this.fs = { ...DEFAULT_FS_OPS, ...options.fsOps };
+    // Production (and tests that override openSync/writeSync) keeps one O_APPEND
+    // fd open across writes to avoid per-line open()/close() syscalls while
+    // preserving synchronous kernel-visible durability on every line. Legacy
+    // fault-injection tests that override appendFileSync/writeFileSync continue
+    // to exercise their injected hooks.
+    this.usePersistentFd =
+      options.fsOps?.openSync !== undefined
+      || options.fsOps?.writeSync !== undefined
+      || (options.fsOps?.appendFileSync === undefined && options.fsOps?.writeFileSync === undefined);
   }
 
   /** Exposed for observability — the effective rotation age after jitter. */
@@ -527,12 +564,52 @@ export class LocalRotatingTraceSink implements TraceSink {
     const file = this.currentFile!;
     const sizeBeforeAppend = this.currentSize;
     try {
-      this.fs.appendFileSync(file, line, { encoding: "utf8" });
+      this.appendCurrentLine(file, line, bytes);
       this.currentSize += bytes;
     } catch (err) {
+      // If a deleted trace directory caused ENOENT on a path-based append,
+      // recreate the directory and rotate to a fresh 0o600 file once before
+      // reporting a failure.
+      if (!this.usePersistentFd && this.traceDirEnsured && errorCodeOf(err) === "ENOENT") {
+        this.traceDirEnsured = false;
+        this.abandonCurrentFile();
+        try {
+          this.ensureFile(bytes);
+          this.appendCurrentLine(this.currentFile!, line, bytes);
+          this.currentSize += bytes;
+          return;
+        } catch (retryErr) {
+          this.abandonCurrentFile();
+          this.noteWriteFailure("ensure_failed", retryErr);
+          return;
+        }
+      }
       // Local tracing must never affect daemon/runtime behavior — but it must
       // no longer be silent about it either.
       this.noteWriteFailure(this.repairPartialAppend(file, sizeBeforeAppend, bytes), err);
+    }
+  }
+
+  private appendCurrentLine(file: string, line: string, bytes: number): void {
+    if (!this.usePersistentFd) {
+      this.fs.appendFileSync(file, line, { encoding: "utf8" });
+      return;
+    }
+    const fd = this.currentFd!;
+    const written = this.fs.writeSync(fd, line, null, "utf8");
+    if (written >= bytes) return;
+    // Handle any short write on the remaining UTF-8 bytes so we never silently
+    // drop a tail fragment.
+    const buf = Buffer.from(line, "utf8");
+    let offset = written;
+    while (offset < buf.length) {
+      const n = this.fs.writeSync(fd, buf, offset, buf.length - offset);
+      if (n <= 0) {
+        const shortErr = new Error(`short write (${offset}/${buf.length} bytes)`) as Error & { code?: string };
+        shortErr.code = "EIO";
+        throw shortErr;
+      }
+      offset += n;
     }
   }
 
@@ -581,11 +658,23 @@ export class LocalRotatingTraceSink implements TraceSink {
     }
   }
 
+  private closeCurrentFd(): void {
+    const fd = this.currentFd;
+    if (fd === null) return;
+    this.currentFd = null;
+    try {
+      this.fs.closeSync(fd);
+    } catch {
+      // Best-effort close on rotation/abandonment.
+    }
+  }
+
   /**
    * Stop writing to the current file. The next write re-enters rotation, which
    * creates a fresh file with an explicit 0o600 mode.
    */
   private abandonCurrentFile(): void {
+    this.closeCurrentFd();
     this.currentFile = null;
     this.currentFileOpenedAtMs = null;
     this.currentSize = 0;
@@ -836,17 +925,48 @@ export class LocalRotatingTraceSink implements TraceSink {
     return file;
   }
 
+  private ensureTraceDir(): void {
+    this.fs.mkdirSync(this.traceDir, { recursive: true, mode: 0o700 });
+    this.traceDirEnsured = true;
+  }
+
+  private openOrCreateCurrentFile(file: string): void {
+    const createOnce = (): void => {
+      if (this.usePersistentFd) {
+        this.currentFd = this.fs.openSync(file, "a", 0o600);
+      } else {
+        this.fs.writeFileSync(file, "", { flag: "a", mode: 0o600 });
+      }
+    };
+    try {
+      createOnce();
+    } catch (err) {
+      if (this.traceDirEnsured && errorCodeOf(err) === "ENOENT") {
+        // The trace directory was removed since we last ensured it; recreate
+        // once and retry so writes recover transparently.
+        this.traceDirEnsured = false;
+        this.ensureTraceDir();
+        createOnce();
+        return;
+      }
+      throw err;
+    }
+  }
+
   private ensureFile(nextBytes: number): void {
-    mkdirSync(this.traceDir, { recursive: true, mode: 0o700 });
+    if (!this.traceDirEnsured) {
+      this.ensureTraceDir();
+    }
 
     const nowMs = this.nowMsProvider();
     const shouldRotateForAge = this.currentFileOpenedAtMs !== null && nowMs - this.currentFileOpenedAtMs >= this.maxFileAgeMs;
-    if (!this.currentFile || this.currentSize + nextBytes > this.maxFileBytes || shouldRotateForAge) {
+    if (!this.currentFile || (this.usePersistentFd && this.currentFd === null) || this.currentSize + nextBytes > this.maxFileBytes || shouldRotateForAge) {
+      this.closeCurrentFd();
       this.currentFile = path.join(
         this.traceDir,
         `daemon-trace-${safeTimestamp(nowMs)}-${process.pid}-${String(this.sequence++).padStart(4, "0")}.jsonl`,
       );
-      this.fs.writeFileSync(this.currentFile, "", { flag: "a", mode: 0o600 });
+      this.openOrCreateCurrentFile(this.currentFile);
       this.currentSize = this.fs.statSync(this.currentFile).size;
       this.currentFileOpenedAtMs = nowMs;
       // Pruning runs AFTER the new file exists and is sized, so its failure must
@@ -1000,7 +1120,9 @@ function sanitizeEvent(event: TraceEvent, hooks?: SanitizeHooks): Record<string,
 function sanitizeAttrs(attrs: TraceAttributes | undefined, hooks?: SanitizeHooks): TraceAttributes | undefined {
   if (!attrs) return undefined;
   const sanitized: TraceAttributes = {};
-  for (const [key, value] of Object.entries(attrs)) {
+  for (const key in attrs) {
+    if (!Object.hasOwn(attrs, key)) continue;
+    const value = attrs[key];
     if (value === null || value === undefined || value === "") continue;
     if (isDiagnosticIdAttr(key)) {
       sanitized[key] = sanitizeValue(value);
@@ -1079,6 +1201,9 @@ function boundStderrScrubInput(raw: string): string {
 }
 
 function sanitizeDiagnosticErrorValue(key: string, value: unknown): unknown {
+  if (key === "resultIsError") {
+    return typeof value === "boolean" ? value : "";
+  }
   if (key === "stderr_excerpt" && typeof value === "string") {
     const scrubbed = scrubRuntimeErrorText(boundStderrScrubInput(value)).trim();
     return scrubbed.length > MAX_TRACE_STDERR_EXCERPT_CHARS
@@ -1176,7 +1301,10 @@ const ATTR_DROP_REASONS: readonly AttrDropReason[] = [
   "secret_like", "path_like", "content_like", "id_not_allowlisted", "session_hash_unavailable",
 ];
 
-function attrDropReason(key: string): AttrDropReason | null {
+const MAX_ATTR_DROP_REASON_CACHE_SIZE = 1024;
+const attrDropReasonCache = new Map<string, AttrDropReason | null>();
+
+function computeAttrDropReason(key: string): AttrDropReason | null {
   const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
   if (/(^|_)(api_key|auth_token|token|secret|password|cookie|credential)(_|$)/i.test(normalized)) {
     return "secret_like";
@@ -1198,6 +1326,18 @@ function attrDropReason(key: string): AttrDropReason | null {
     .test(normalized)
     ? "content_like"
     : null;
+}
+
+function attrDropReason(key: string): AttrDropReason | null {
+  const cached = attrDropReasonCache.get(key);
+  if (cached !== undefined) return cached;
+  const reason = computeAttrDropReason(key);
+  if (attrDropReasonCache.size >= MAX_ATTR_DROP_REASON_CACHE_SIZE) {
+    const oldest = attrDropReasonCache.keys().next().value;
+    if (oldest !== undefined) attrDropReasonCache.delete(oldest);
+  }
+  attrDropReasonCache.set(key, reason);
+  return reason;
 }
 
 function shouldDropAttr(key: string): boolean {

@@ -5,8 +5,7 @@ import { eq } from "drizzle-orm";
 import { afterEach, test as nativeTest } from "vitest";
 import pg from "pg";
 import { spawn } from "node:child_process";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { fileURLToPath } from "node:url";
 import { openTestApp } from "../test/integration/app";
 import { createSeed } from "../test/integration/seed";
@@ -446,7 +445,7 @@ if (process.env.APP_PREVIEW_TEST_DATABASE_URL) nativeTest("native PG: migrated A
   try {
     await control.query(`CREATE DATABASE "${name}"`); root.pathname = `/${name}`;
     clientDb = new pg.Client({ connectionString: root.toString() }); await clientDb.connect();
-    await migrate(drizzle(clientDb), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) });
+    await migrateRealPgTestDatabase({ client: clientDb, connectionString: root.toString() }, fileURLToPath(new URL("../../drizzle", import.meta.url)));
     app = await openTestApp(root.toString(), 0);
     const db = getDb(); const seed = createSeed(db);
     const owner = await seed.human(); const server = await seed.server({ owner }); const channel = await seed.channel({ server, members: [owner] });

@@ -48,13 +48,14 @@ import { CliError, CliExit } from "../../core/errors";
 import { NL, writeText, type CliReplyText } from "../../core/renderer";
 import { createCliContinuationStore } from "../../state/continuationStore";
 import { readCliVersion } from "../../version";
-import { formatContinuationPausedOutput, formatContinuationRefusalOutput } from "./_format";
+import { continuationRefusalRaw, formatContinuationPausedOutput, formatContinuationRefusalOutput } from "./_format";
 import {
   emitContinuationAnswered,
   emitContinuationCreated,
   emitContinuationRefused,
   type ContinuationTraceScope,
 } from "./_trace";
+import { oneLineValue } from "../../core/outsideText";
 
 /** How long `cont` waits for stdin to start before taking the answer as having no text (as `--send-draft` does). */
 const CONTINUATION_STDIN_WINDOW_MS = 1_000;
@@ -192,10 +193,11 @@ class ContinuationRefusedError extends CliError {
   readonly machinePayload: { ok: false; error: { code: string; message: string } };
   readonly typedText: CliReplyText;
 
-  constructor(code: string, text: CliReplyText) {
-    super({ code: code === "STORE_FAILED" ? "CONTINUATION_STORE_FAILED" : "CONTINUATION_REFUSED", message: text });
+  /** `text` is what stderr shows (what was typed, on one line); `raw` the same paragraph with it as typed, for the error and `--json`. */
+  constructor(code: string, text: CliReplyText, raw: string) {
+    super({ code: code === "STORE_FAILED" ? "CONTINUATION_STORE_FAILED" : "CONTINUATION_REFUSED", message: raw });
     this.name = "ContinuationRefusedError";
-    this.machinePayload = { ok: false, error: { code, message: text } };
+    this.machinePayload = { ok: false, error: { code, message: raw } };
     this.typedText = text;
   }
 }
@@ -252,7 +254,7 @@ function openSession(
 
 function refuse(session: Session, view: ContinuationRefusalView, trace: { id: string | undefined; invalidAnswerCategory?: string }): never {
   emitContinuationRefused(session.trace, { id: trace.id, code: view.code, invalidAnswerCategory: trace.invalidAnswerCategory });
-  throw new ContinuationRefusedError(view.code, formatContinuationRefusalOutput(view));
+  throw new ContinuationRefusedError(view.code, formatContinuationRefusalOutput(view), continuationRefusalRaw(view));
 }
 
 type StoreFailedView = Extract<ContinuationRefusalView, { code: "STORE_FAILED" }>;
@@ -492,7 +494,7 @@ export async function answerContinuation(
       ...(error.code === "INVALID_ANSWER" ? { invalidAnswerCategory: error.category } : {}),
     });
   }
-  if (!before) throw new Error(`continuation ${id} reached an outcome without a record`);
+  if (!before) throw new Error(`continuation ${oneLineValue(id)} reached an outcome without a record`);
   if (awaitingOutcome(before)) {
     emitContinuationAnswered(session.trace, {
       id,
@@ -505,6 +507,6 @@ export async function answerContinuation(
   }
   const entry = commands.find((command) => command.definition.name === before.command);
   if (outcome.kind === "paused") return await pause(session, outcome.continuation, { rootId: before.rootId, command: before.command }, entry);
-  if (!entry) throw new Error(`continuation ${id} finished a command this CLI does not have`);
+  if (!entry) throw new Error(`continuation ${oneLineValue(id)} finished a command this CLI does not have`);
   writeText(ctx.io, entry.renderResult(outcome.result));
 }

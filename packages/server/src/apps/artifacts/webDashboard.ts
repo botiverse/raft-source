@@ -135,10 +135,9 @@
 // keeps Artifacts by their item's author (created_by, the latest card's
 // `author`), as one more condition beside visibleArtifactsSql in the same
 // statement (authorCondition), so it only narrows what the reader sees and
-// a page's cap and cursor count only what it keeps. `my-agents` is
-// platform/visibility agentsManagedBy: the reader's live personal assistant(s)
-// in its server (canManageObject's manager rule), one
-// query; none and nothing else asked is no row. No index on created_by:
+// a page's cap and cursor count only what it keeps. `my-agents` matches no
+// agent (only personal assistants were managed by a person; they were
+// removed); nothing else asked is no row. No index on created_by:
 // the sections start from the reader's own rows anyway; the All tab sorts
 // the visible items as without it.
 //
@@ -205,6 +204,7 @@ import {
   type ArtifactCard,
   type ArtifactDashboardAllCounts,
   type ArtifactDashboardConversation,
+  type ChannelLoungeAgent,
   type ArtifactDashboardFollowing,
   type ArtifactDashboardHome,
   type ArtifactDashboardPage,
@@ -216,9 +216,9 @@ import {
   type ArtifactWebDashboardAuthors,
   type ArtifactWebDashboardConversations,
 } from "@botiverse/raft-shared";
-import { conversationNames, loungeAgentNames, readableConversation, readableConversations } from "../../platform/conversations";
+import { conversationNames, readableConversation, readableConversations } from "../../platform/conversations";
 import { getDb } from "../../platform/db";
-import { agentsManagedBy, jointHomeAliases, type HomeNarrowing } from "../../platform/visibility";
+import { jointHomeAliases, type HomeNarrowing } from "../../platform/visibility";
 import { ARTIFACT_CURSOR_ID, ARTIFACTS_NOT_ENABLED_ERROR, artifactsEnabled, excerptOf, json, type ArtifactActorRef, type ArtifactApiJson } from "./apiCommon";
 import { prepareArtifactSearch, updatedMs } from "./search";
 import { artifactCards, atCurrentVersions, cardAuthorRef, hasReadableCurrentVersion } from "./webCards";
@@ -303,9 +303,8 @@ function parseAuthors(author: unknown): AuthorFilter {
 /**
  * The `author` filter as a condition on the items' author (created_by: the
  * card's author at the current version), for the statement that also holds
- * visibleArtifactsSql: it only narrows. `my-agents` is the reader's managed
- * agents in its server (platform/visibility agentsManagedBy, one query);
- * none of them, and nothing else asked, matches nothing. Undefined: no
+ * visibleArtifactsSql: it only narrows. `my-agents` adds no agent; nothing
+ * else asked matches nothing. Undefined: no
  * filter.
  */
 async function authorCondition(reader: ArtifactWebReader, filter: AuthorFilter): Promise<SQL | undefined> {
@@ -313,7 +312,6 @@ async function authorCondition(reader: ArtifactWebReader, filter: AuthorFilter):
   const userIds = new Set(filter.users);
   if (filter.me) userIds.add(reader.userId);
   const agentIds = new Set(filter.agents);
-  if (filter.myAgents) for (const id of await agentsManagedBy({ id: reader.userId, serverId: reader.serverId })) agentIds.add(id);
   const branches = [
     ...(userIds.size > 0 ? [and(eq(artifactItems.createdByType, "user"), inArray(artifactItems.createdById, [...userIds]))!] : []),
     ...(agentIds.size > 0 ? [and(eq(artifactItems.createdByType, "agent"), inArray(artifactItems.createdById, [...agentIds]))!] : []),
@@ -659,7 +657,7 @@ export function createDashboardOperations() {
       const names = await conversationNames(reader, groups.flatMap((group) => (group.home ? [group.home] : [])));
       // The filter's own rule, as one batch: what it would refuse is no row, and `q` below reads only what is left.
       const readable = await readableConversations(reader, [...names.values()].map(({ id }) => id));
-      const merged = new Map<string, { id: string; name: string; type: ArtifactDashboardConversation["type"]; peerDisplayName?: string; peer?: { type: "user" | "agent"; id: string }; archived: boolean; count: number; at: Date }>();
+      const merged = new Map<string, { id: string; name: string; type: ArtifactDashboardConversation["type"]; peerDisplayName?: string; peer?: { type: "user" | "agent"; id: string }; archived: boolean; loungeAgent?: ChannelLoungeAgent; count: number; at: Date }>();
       for (const group of groups) {
         const conversation = group.home ? names.get(group.home) : undefined;
         if (!conversation || !readable.has(conversation.id)) continue;
@@ -668,10 +666,9 @@ export function createDashboardOperations() {
         merged.set(conversation.id, { ...conversation, count: (seen?.count ?? 0) + Number(group.count), at: seen && seen.at > at ? seen.at : at });
       }
       const contains = (text: string | undefined) => text?.toLowerCase().includes(q) === true;
-      // An Agent Lounge is shown by its agent's current name, not its reserved `_lounge-…` slug, so `q` matches that name too (one lookup, only when searching).
-      const loungeNames = q === "" ? new Map<string, string>() : await loungeAgentNames([...merged.keys()]);
+      // An Agent Lounge is shown by its agent's display name, else its name (`loungeAgent`, from conversationNames), not its reserved `_lounge-…` slug, so `q` matches both.
       const shown = [...merged.values()]
-        .filter((conversation) => q === "" || contains(conversation.name) || contains(conversation.peerDisplayName) || contains(loungeNames.get(conversation.id)))
+        .filter((conversation) => q === "" || contains(conversation.name) || contains(conversation.peerDisplayName) || contains(conversation.loungeAgent?.displayName ?? undefined) || contains(conversation.loungeAgent?.name ?? undefined))
         .sort((a, b) => b.at.getTime() - a.at.getTime() || b.id.localeCompare(a.id))
         .slice(0, ARTIFACT_DASHBOARD_CONVERSATIONS_LIMIT);
       // One lookup for the DM peers shown (their avatars).

@@ -1,0 +1,62 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_long_cap_new_message_shows",
+  "rule": "done_frontier_hold",
+  "title": "Inside the 90 s cap, an answer with a new latest message shows at once",
+  "why": "#triage:#767 (Tenny 2953b445): the longer cap only masks lag; a row that changed on the server still ends the hold early, as a reconnect's list read would serve it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6609 (ActivityDoneFrontierHold, capMs 90000, port of slock#18637 + slock#18641)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "thread",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "parent-1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeCommits",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 20000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "parent-1"
+      }
+    },
+    {
+      "act": "answer",
+      "atMs": 30000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "reply-1"
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 3,
+      "shown": false
+    }
+  ],
+  "expect": {
+    "shown": true
+  }
+}

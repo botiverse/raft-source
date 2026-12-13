@@ -19,6 +19,7 @@ const SK_COMPUTER = "sk_computer_fromgrant1234567890";
 type Reply = { status: number; body: unknown };
 
 interface FakeServerOptions {
+  authorize?: Reply;
   token?: Reply[];
   attach?: Reply;
   preflight?: Reply;
@@ -64,6 +65,10 @@ async function withFakeServer<T>(opts: FakeServerOptions, fn: (server: FakeServe
       };
       if (req.url === "/api/auth/device/authorize") {
         state.authorizeBodies.push(body);
+        if (opts.authorize) {
+          reply(opts.authorize);
+          return;
+        }
         reply({
           status: 201,
           body: { deviceCode: "dvc_test", userCode: "ABCD-1234", verificationUri: "/login/device", expiresIn: 30, interval: 1 },
@@ -405,6 +410,59 @@ test("attach by approval: an attach answer for another server id is not written 
   });
 });
 
+test("attach by approval: a grant the server refuses as grant_invalid (a name over 200 chars) is a hard error naming the field and the fix, never a session", async () => {
+  const longName = "n".repeat(201);
+  await withHome(async (home) => {
+    await withFakeServer(
+      { authorize: { status: 400, body: { code: "grant_invalid", error: "grant.machineName, grant.hostname and grant.os must be strings up to 200 chars" } } },
+      async (server) => {
+        const err = await rejectsWith(
+          () => attachWithApproval({ serverSlug: "alpha", serverUrl: server.baseUrl, slockHome: home, name: longName }),
+          "ATTACH_APPROVAL_GRANT_INVALID",
+        );
+        assert.match(err.message, /the Computer name is 201 characters long; the server allows at most 200\. To fix it, pass a shorter `--name <name>`, then run `raft-computer attach \/alpha` again\./);
+        assert.equal(server.authorizeBodies.length, 1);
+        assert.equal(server.tokenPolls(), 0);
+        assert.equal(await exists(sessionPath(home)), false);
+        assert.equal(await exists(attachmentPath(home)), false);
+      },
+    );
+  });
+  // Nothing over the limit here: the server's own sentence names the field.
+  await withHome(async (home) => {
+    await withFakeServer(
+      { authorize: { status: 400, body: { code: "grant_invalid", error: "grant.os must be a string" } } },
+      async (server) => {
+        const err = await rejectsWith(
+          () => attachWithApproval({ serverSlug: "alpha", serverUrl: server.baseUrl, slockHome: home }),
+          "ATTACH_APPROVAL_GRANT_INVALID",
+        );
+        assert.match(err.message, /refused this approval request \(grant_invalid\): grant\.os must be a string\./);
+      },
+    );
+  });
+  // A server with one-time grants from before grant_kind_unsupported: too old, not "run again".
+  await withHome(async (home) => {
+    await withFakeServer(
+      { authorize: { status: 400, body: { code: "grant_invalid", error: "grant.kind must be computer_attach or agent_key" } } },
+      async (server) => {
+        const err = await rejectsWith(
+          () => attachWithApproval({ serverSlug: "alpha", serverUrl: server.baseUrl, slockHome: home }),
+          "ATTACH_APPROVAL_GRANT_INVALID",
+        );
+        assert.match(err.message, /This server is too old for this approval: ask its admin to upgrade it/);
+      },
+    );
+  });
+});
+
+test("grantInvalidError names every label over the limit, each with its fix", async () => {
+  const { grantInvalidError } = await import("./attachGrant");
+  const { DeviceGrantRejectedError } = await import("../apiClient");
+  const err = grantInvalidError("X", { machineName: "n".repeat(201), hostname: "h".repeat(250), os: "Linux" }, new DeviceGrantRejectedError("grant_invalid", "grant.machineName, grant.hostname and grant.os must be strings up to 200 chars"), "raft-computer setup /alpha");
+  assert.match(err.message, /the Computer name is 201 characters long, and this machine's hostname is 250 characters long; the server allows at most 200\. To fix it, pass a shorter `--name <name>` and set a shorter hostname on this machine, then run `raft-computer setup \/alpha` again\. Nothing was changed\./);
+});
+
 test("attach by approval: a caller's retry command (setup) is the next step in failures", async () => {
   await withHome(async (home) => {
     await withFakeServer({ token: [{ status: 403, body: { code: "access_denied" } }] }, async (server) => {
@@ -501,6 +559,30 @@ test("attach with token (Desktop): an existing attachment for that server is res
       const result = await attachWithToken({ serverSlug: "alpha", serverId: SERVER_ID, serverUrl: server.baseUrl, attachToken: ATTACH_TOKEN, slockHome: home });
       assert.equal(result.resumed, true);
       assert.equal(server.attachAuth.length, 0);
+    });
+  });
+});
+
+test("handover approval: a grant_invalid with a label over the limit names it (HANDOVER_APPROVAL_GRANT_INVALID); otherwise it is a handover no longer pending", async () => {
+  const { requestMigrateApproval } = await import("./migrateGrant");
+  const handover = { handoverId: "33333333-3333-4333-8333-333333333333", computerId: "44444444-4444-4444-8444-444444444444" };
+  const refused = { status: 400, body: { code: "grant_invalid", error: "grant.machineName, grant.hostname and grant.os must be strings up to 200 chars" } };
+  await withHome(async (home) => {
+    await withFakeServer({ authorize: refused }, async (server) => {
+      const err = await rejectsWith(
+        () => requestMigrateApproval({ serverSlug: "alpha", serverUrl: server.baseUrl, slockHome: home, name: "n".repeat(201), retryCommand: "raft-computer handover accept /alpha", handover }),
+        "HANDOVER_APPROVAL_GRANT_INVALID",
+      );
+      assert.match(err.message, /the Computer name is 201 characters long/);
+      assert.equal(await exists(sessionPath(home)), false);
+    });
+  });
+  await withHome(async (home) => {
+    await withFakeServer({ authorize: { status: 400, body: { code: "grant_invalid", error: "grant.handoverId does not name a pending handover of that Computer" } } }, async (server) => {
+      await rejectsWith(
+        () => requestMigrateApproval({ serverSlug: "alpha", serverUrl: server.baseUrl, slockHome: home, name: "short", retryCommand: "raft-computer handover accept /alpha", handover }),
+        "HANDOVER_NOT_PENDING",
+      );
     });
   });
 });

@@ -181,6 +181,29 @@ async function archiveRefusedAttachmentForMachine(
 /** How long setup waits for its pending-handover read before going on without it. */
 const PENDING_HANDOVER_READ_TIMEOUT_MS = 3_000;
 
+/** How long setup waits for the already-attached report (#171) before going on without it. */
+const PAIRING_REPORT_TIMEOUT_MS = 3_000;
+
+/**
+ * #171: `setup --pair` on a machine already attached to that server starts
+ * no approval, so the Add Computer window would wait forever. Report it with
+ * this machine's own key; true when the server recorded it.
+ */
+async function reportPairingAlreadyAttached(
+  attachment: { serverUrl: string; apiKey: string },
+  pairingId: string,
+  deps: Pick<SetupDeps, "reportPairingAlreadyAttached">,
+): Promise<boolean> {
+  const report = deps.reportPairingAlreadyAttached
+    ?? ((serverUrl: string, apiKey: string, id: string) =>
+      new ComputerSelfClient(serverUrl, apiKey).reportPairingAlreadyAttached(id, { signal: AbortSignal.timeout(PAIRING_REPORT_TIMEOUT_MS) }));
+  try {
+    return await report(attachment.serverUrl, attachment.apiKey, pairingId);
+  } catch {
+    return false;
+  }
+}
+
 /** This Computer's pending handover on that server, read with its key; null on any failure (best effort). */
 async function readPendingHandover(
   attachment: { serverUrl: string; apiKey: string },
@@ -199,6 +222,8 @@ async function readPendingHandover(
 export interface SetupDeps {
   /** Seam: GET /internal/computer/self for an attached server (its pending handover). */
   readComputerSelf?: (serverUrl: string, apiKey: string) => Promise<ComputerSelfResult>;
+  /** Seam: POST /internal/computer/pairings/already-attached (#171); true when recorded. */
+  reportPairingAlreadyAttached?: (serverUrl: string, apiKey: string, pairingId: string) => Promise<boolean>;
   isTty?: boolean;
   /**
    * The terminal's loopback offer for the one-time approvals (runSetup builds
@@ -1631,6 +1656,15 @@ export async function setupCore(
         );
       }
       emit(`Attachment: already attached to ${label}.`);
+      // #171: the Add Computer window that gave this command waits for a new
+      // Computer; this one is already there. Tell it, with this machine's key.
+      // Not recorded (an older server, a key the server no longer takes, an
+      // ended pairing): the id stays for this setup's approval, should the
+      // recovery below reconnect this machine; the window's hint covers the rest.
+      if (opts.pairingId && await reportPairingAlreadyAttached(attachment, opts.pairingId, deps)) {
+        opts.pairingId = undefined;
+        emit(`Add Computer: told the window on ${label} that this Computer is already connected; it shows it now.`);
+      }
       // #599 PR B: a handover of this Computer is pending: setup on it never
       // takes it over; the designee runs the handover command here.
       const pendingHandover = await readPendingHandover(attachment, deps);

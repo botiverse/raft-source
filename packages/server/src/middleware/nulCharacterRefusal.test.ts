@@ -24,7 +24,7 @@ test("a left-out field and everything under it is not checked; its siblings stil
 });
 
 test("the refusal sentence is a valid refusal sentence for any path", () => {
-  for (const path of ["content", "tasks[0].title", ""]) {
+  for (const path of ["content", "tasks[0].title", "", "Query parameter q", "The query string", "The request path"]) {
     assert.equal(refusalSentenceProblem(nulCharacterRefusalSentence(path)), null, path);
   }
   assert.equal(nulCharacterRefusalSentence(""), "The request contains a NUL character (U+0000), which cannot be stored: remove it and send again.");
@@ -48,4 +48,40 @@ test("the agent API leaves out only the listed requests and fields", () => {
   assert.equal(agentApi("POST", "/send", { content: N }), 400);
   assert.equal(agentApi("GET", "/activity", { content: N }), 400, "the method is part of the match");
   assert.equal(run(refuseNulCharacterInBody, "POST", "/activity", { content: N }), 400, "the person's surfaces leave nothing out");
+});
+
+function runRequest(handler: typeof refuseNulCharacterInBody, req: { method: string; path: string; query?: unknown; body?: unknown }) {
+  const answer: { status: number | "next"; body?: { code?: string; error?: string } } = { status: "next" };
+  const res = {
+    status(code: number) { answer.status = code; return this; },
+    json(body: { code?: string; error?: string }) { answer.body = body; return this; },
+    setHeader() {}, getHeader() {}, locals: {},
+  };
+  handler(req as never, res as never, () => {});
+  return answer;
+}
+
+test("the query string and an encoded path NUL are refused on every mount, with the same code", () => {
+  const N = "\u0000";
+  for (const handler of [refuseNulCharacterInBody, refuseNulCharacterInAgentApiBody]) {
+    // GET /api/tasks/server?q=, GET /api/messages/search?q=&senderId=, reactions ?emoji=
+    for (const [query, field] of [
+      [{ q: `a${N}b` }, "Query parameter q"],
+      [{ q: "fine", senderId: N }, "Query parameter senderId"],
+      [{ emoji: [":ok:", `x${N}`] }, "Query parameter emoji[1]"],
+      [{ [`k${N}`]: "v" }, "The query string"],
+    ] as const) {
+      const answer = runRequest(handler, { method: "GET", path: "/search", query });
+      assert.equal(answer.status, 400, field);
+      assert.equal(answer.body?.code, "content_contains_nul", field);
+      assert.equal(answer.body?.error, nulCharacterRefusalSentence(field), field);
+    }
+    for (const path of ["/abc%00/reactions", "/x/%00"]) {
+      const answer = runRequest(handler, { method: "GET", path, query: {} });
+      assert.equal(answer.status, 400, path);
+      assert.equal(answer.body?.code, "content_contains_nul", path);
+    }
+    assert.equal(runRequest(handler, { method: "GET", path: "/search", query: { q: "%00 as text", emoji: "\u{1F44D}" } }).status, "next");
+    assert.equal(runRequest(handler, { method: "GET", path: "/a%2500b", query: {} }).status, "next", "an encoded percent sign is not a NUL");
+  }
 });

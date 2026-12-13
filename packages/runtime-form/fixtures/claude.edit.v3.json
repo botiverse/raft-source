@@ -80,7 +80,7 @@
     "localization": {
       "provider": {
         "label": "Provider",
-        "hint": "Default leaves Claude Code provider settings untouched. Custom sets ANTHROPIC_BASE_URL and, from the key, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this agent."
+        "hint": "Default keeps Claude Code's own provider settings on this computer. Custom uses the API URL and key below for this agent."
       },
       "apiUrl": {
         "label": "API URL",
@@ -91,7 +91,7 @@
         "hint": "Use Bearer token for a gateway that expects an Authorization header."
       },
       "apiKey": {
-        "label": "API Key",
+        "label": "API key",
         "placeholder": "sk-ant-..."
       },
       "model": {
@@ -100,7 +100,6 @@
       },
       "reasoningEffort": {
         "label": "Reasoning",
-        "hint": "Available values depend on the selected model.",
         "choices": {
           "off": {
             "label": "No reasoning",
@@ -138,16 +137,15 @@
       },
       "fastMode": {
         "label": "Fast mode",
-        "hint": "Launch this runtime with higher speed at a higher cost per token."
+        "hint": "Faster replies, at a higher cost per token."
       },
       "command": {
-        "label": "Claude Command",
-        "hint": "Executable path or command name; Slock adds the Claude stream-json runtime arguments.",
+        "label": "Claude command",
+        "hint": "The path or command that starts Claude Code.",
         "placeholder": "claude"
       },
       "envVars": {
-        "label": "Environment Variables",
-        "hint": "These will be injected into the runtime command environment."
+        "label": "Environment variables"
       }
     },
     "rules": [

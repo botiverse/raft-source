@@ -22,6 +22,7 @@ import {
 } from "../messageCard";
 import { failureFromClientResult, failureOutcome, keyedWriteFailure, opError, validateOpRequest, type RaftFailure, type RaftOutcome } from "./outcome";
 import { requestSchema } from "./requestSchema";
+import { raftTextHoldsBreak } from "../agentText/raftLineText";
 
 /**
  * A card in an operation's input, read loosely here: `parseMessageCard`
@@ -85,7 +86,7 @@ export function messageCardFailure<K extends AgentApiRouteKey>(result: Extract<A
   if (error.kind !== "http" || error.status < 400 || error.status >= 500 || error.status === 429) return failure;
   if (!error.errorCode || !CARD_REFUSAL_CODES.has(error.errorCode)) return failure;
   const sentence = error.message.trim();
-  return sentence && !/[\r\n]/.test(sentence) && sentence.length <= CARD_REFUSAL_SENTENCE_MAX_CHARS
+  return sentence && !raftTextHoldsBreak(sentence) && sentence.length <= CARD_REFUSAL_SENTENCE_MAX_CHARS
     ? failureOutcome({ ...failure.error, message: sentence })
     : failure;
 }

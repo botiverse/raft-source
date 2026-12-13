@@ -97,7 +97,7 @@ test("a Slack channel sits in External and its icon carries the Slack mark, not 
   // Its details don't tag it External: nobody from outside is a member.
   assert.equal(isExternalMembersChannel(slackPrivate), false);
 
-  assert.deepEqual(channelKindIconProps(slackPublic, false), { type: "channel", onPublicPage: false, external: false, slack: true });
-  assert.deepEqual(channelKindIconProps(slackPrivate, false), { type: "private", onPublicPage: false, external: false, slack: true });
-  assert.deepEqual(channelKindIconProps(plain, false), { type: "private", onPublicPage: false, external: false, slack: false });
+  assert.deepEqual(channelKindIconProps(slackPublic, false), { type: "channel", onPublicPage: false, external: false, slack: true, feishu: false });
+  assert.deepEqual(channelKindIconProps(slackPrivate, false), { type: "private", onPublicPage: false, external: false, slack: true, feishu: false });
+  assert.deepEqual(channelKindIconProps(plain, false), { type: "private", onPublicPage: false, external: false, slack: false, feishu: false });
 });

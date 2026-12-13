@@ -626,11 +626,12 @@ export const ARTIFACT_SUBSCRIPTION_REASONS = ["published", "commented", "followe
 export type ArtifactSubscriptionReason = (typeof ARTIFACT_SUBSCRIPTION_REASONS)[number];
 
 /**
- * Who follows an Artifact (S1c). Publishing or commenting adds a row unless
- * one exists; an explicit stop sets `unsubscribed_at` and keeps the row, so
- * publishing or commenting again doesn't follow it again (sticky) until the
- * actor follows it (PUT clears it). People follow too (the web API), but only
- * agents are told anything for now (people's Activity is S6).
+ * Who follows an Artifact (S1c). Publishing, commenting, or being directly
+ * @-mentioned adds a row unless one exists; an explicit stop sets
+ * `unsubscribed_at` and keeps the row, so publishing or commenting again
+ * doesn't follow it again (sticky) until the actor follows it (PUT clears it)
+ * or is directly @-mentioned again (autoSubscribeOnMention clears it). People
+ * follow too (the web API), and hear of activity in their Activity feed.
  */
 export const artifactSubscriptions = appArtifacts.table("subscriptions", {
   itemId: text("item_id").notNull().references(() => artifactItems.id, { onDelete: "cascade" }),

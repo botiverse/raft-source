@@ -551,7 +551,7 @@ test("login start asks the server for an agent_key grant for the requested agent
   assert.equal(typeof body.grant.hostname, "string");
   assert.equal(typeof body.grant.os, "string");
   assert.match(result.stdout, /^state: pending_human_action\n/);
-  assert.match(result.stdout, /Next: after the user approves, run `raft agent login wait --server \S+ --agent \S+ --device-code dev-grant`/);
+  assert.match(result.stdout, /Next: after the user approves, run `raft agent login wait --server \S+ --agent \S+ --device-code dev-grant --profile-dir \S+`/);
   // A non-UUID --agent is not sent as the grant's agentId (the server refuses one).
   const other = await runLogin(["start", "--server", serverUrl, "--agent", "agent_abc", "--profile-dir", profileDir]);
   assert.equal(other.error, null, other.stderr);
@@ -691,4 +691,159 @@ test("login wait says the previous key was already not active when self-revoke a
   assert.equal(JSON.parse(await readFile(profileFile, "utf8")).apiKey, "sk_agent_granted2");
   assert.match(second.stdout, /The key this profile held before \(credential cred-1\) was already not active on the server; nothing to revoke\.\n/);
   assert.doesNotMatch(second.stdout, /still active|ask the user to revoke|was revoked/);
+});
+
+// --- `--agent` is optional for start / wait (#wg-device-auth:#1): the user
+// picks the agent on the approval page, and the profile is named after the
+// picked agent. A profile of that name held by another agent or server is
+// never overwritten: the new key revokes itself and the login fails. ---
+
+const PICKED_AGENT_ID = "22222222-3333-4444-5555-666666666666";
+
+test("login start without --agent asks for an agent_key grant with no agent, and the wait command has no --agent", async () => {
+  const { serverUrl, requests, profileDir } = await startGrantServer(() => ({ status: 500, body: {} }));
+  const result = await runLogin(["start", "--server", serverUrl, "--profile-dir", profileDir]);
+  assert.equal(result.error, null, result.stderr);
+  const grant = (requests[0]!.body as { grant: Record<string, unknown> }).grant;
+  assert.equal(grant.kind, "agent_key");
+  assert.equal("agentId" in grant, false);
+  assert.match(result.stdout, /^state: pending_human_action\nLogin started for the profile named after the agent the user picks\./);
+  assert.match(result.stdout, /Enter code GRNT-CODE, choose the agent the key is for, and approve\./);
+  assert.match(result.stdout, new RegExp(`Next: after the user approves, run \`raft agent login wait --server ${serverUrl.replace(/[.]/g, "\\.")} --device-code dev-grant --profile-dir ${profileDir}\` to finish\\.\\n$`));
+  // An explicit --profile-slug names the profile and is carried to wait.
+  const named = await runLogin(["start", "--server", serverUrl, "--profile-slug", "ops", "--profile-dir", profileDir]);
+  assert.equal(named.error, null, named.stderr);
+  assert.match(named.stdout, /Login started for profile 'ops'\./);
+  assert.match(named.stdout, /raft agent login wait --server \S+ --device-code dev-grant --profile-slug ops --profile-dir \S+`/);
+});
+
+test("login wait without --agent saves the picked agent's key under a profile named after it", async () => {
+  const { serverUrl, requests, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID));
+  const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.equal(result.error, null, result.stderr);
+  const saved = JSON.parse(await readFile(path.join(profileDir, "credential.json"), "utf8"));
+  assert.equal(saved.agentId, PICKED_AGENT_ID);
+  assert.equal(saved.apiKey, "sk_agent_granted1");
+  assert.match(result.stdout, new RegExp(`RAFT_PROFILE=${PICKED_AGENT_ID}`));
+  assert.deepEqual(requests.map((r) => `${r.method} ${r.url}`), ["POST /api/auth/device/token"]);
+  // Again for the same agent: the profile is that agent's, so it is replaced as with --agent.
+  const again = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.equal(again.error, null, again.stderr);
+  assert.equal(JSON.parse(await readFile(path.join(profileDir, "credential.json"), "utf8")).apiKey, "sk_agent_granted2");
+});
+
+test("login wait without --agent never overwrites a profile held by another agent: the new key revokes itself and the login fails", async () => {
+  const revokes: Array<string | undefined> = [];
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID), {
+    selfRevoke: (authorization) => { revokes.push(authorization); return { status: 200, body: { revoked: true } }; },
+  });
+  const file = path.join(profileDir, "credential.json");
+  const others = [
+    JSON.stringify({ apiKey: "sk_agent_other", agentId: GRANT_AGENT_ID, agentName: "Other", serverUrl, credentialId: "cred-other" }),
+    JSON.stringify({ apiKey: "sk_agent_other", agentId: PICKED_AGENT_ID, agentName: "Keyed", serverUrl: "https://elsewhere.example", credentialId: "cred-other" }),
+    "not json",
+  ];
+  for (const original of others) {
+    revokes.length = 0;
+    await writeFile(file, original, { mode: 0o600 });
+    const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-slug", "shared", "--profile-dir", profileDir]);
+    assert.ok(result.error, "the login fails");
+    assert.equal(await readFile(file, "utf8"), original, "the other agent's profile is unchanged");
+    assert.deepEqual(revokes, ["Bearer sk_agent_granted" + (others.indexOf(original) + 1)], "the new key revokes itself");
+    assert.match(result.stderr, /Profile 'shared' already belongs to [^\n]+; it was not changed\. The new key for 'Keyed' was revoked\./);
+    // --profile-dir fixes the directory whatever the slug: another directory is the fix.
+    assert.match(result.stderr, new RegExp(`raft agent login start --server \\S+ --agent ${PICKED_AGENT_ID} --profile-dir <another-dir>`));
+    assert.ok(!/sk_agent_/.test(result.stdout + result.stderr), "no key material is printed");
+  }
+});
+
+test("login wait without --agent: when the new key cannot revoke itself, the error asks the user to revoke it", async () => {
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID), {
+    selfRevoke: () => ({ status: 500, body: { error: "boom" } }),
+  });
+  const file = path.join(profileDir, "credential.json");
+  const original = JSON.stringify({ apiKey: "sk_agent_other", agentId: GRANT_AGENT_ID, agentName: "Other", serverUrl, credentialId: "cred-other" });
+  await writeFile(file, original, { mode: 0o600 });
+  const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.ok(result.error);
+  assert.equal(await readFile(file, "utf8"), original);
+  assert.match(result.stderr, /already belongs to agent 'Other'/);
+  assert.match(result.stderr, /The new key for 'Keyed' is still active: ask the user to revoke it/);
+});
+
+test("login wait without --agent on a server older than agent-key approval saves nothing and asks for --agent", async () => {
+  const { serverUrl, requests, profileDir } = await startGrantServer(() => ({ status: 200, body: { accessToken: "a", refreshToken: "r", userId: "u" } }));
+  const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.ok(result.error);
+  assert.match(result.stderr, /could not pick the agent on the page\. Nothing was saved\./);
+  assert.match(result.stderr, /raft agent login start --server \S+ --agent <id>/);
+  assert.deepEqual(requests.map((r) => `${r.method} ${r.url}`), ["POST /api/auth/device/token"], "nothing is minted");
+  assert.deepEqual(await readdir(profileDir), []);
+});
+
+test("a token login and login status still need --agent, and say how to pick it on the approval page instead", async () => {
+  for (const args of [["--server", "https://raft.example"], ["status", "--server", "https://raft.example"]]) {
+    const result = await runLogin(args);
+    assert.ok(result.error);
+    assert.match(result.stderr, /--agent <agentId> is required here\./);
+    assert.match(result.stderr, /raft agent login start --server https:\/\/raft\.example`: the user picks the agent on the approval page/);
+    assert.doesNotMatch(result.stderr, /raft agent list/);
+  }
+});
+
+test("login wait with --agent also never overwrites a profile held by another agent (the refusal's own next step)", async () => {
+  const revokes: Array<string | undefined> = [];
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID), {
+    selfRevoke: (authorization) => { revokes.push(authorization); return { status: 200, body: { revoked: true } }; },
+  });
+  const file = path.join(profileDir, "credential.json");
+  const original = JSON.stringify({ apiKey: "sk_agent_other", agentId: GRANT_AGENT_ID, agentName: "Other", serverUrl, credentialId: "cred-other" });
+  await writeFile(file, original, { mode: 0o600 });
+  const result = await runLogin(["wait", "--server", serverUrl, "--agent", PICKED_AGENT_ID, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.ok(result.error);
+  assert.equal(await readFile(file, "utf8"), original);
+  assert.deepEqual(revokes, ["Bearer sk_agent_granted1"]);
+  assert.match(result.stderr, /already belongs to agent 'Other'/);
+});
+
+test("login wait with --agent: a key for a different agent revokes itself and is not saved", async () => {
+  const revokes: Array<string | undefined> = [];
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID), {
+    selfRevoke: (authorization) => { revokes.push(authorization); return { status: 200, body: { revoked: true } }; },
+  });
+  const result = await runLogin(["wait", "--server", serverUrl, "--agent", GRANT_AGENT_ID, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.ok(result.error);
+  assert.deepEqual(revokes, ["Bearer sk_agent_granted1"]);
+  assert.match(result.stderr, /The approval gave a key for a different agent \('Keyed'\)[^\n]*The new key for 'Keyed' was revoked\./);
+  assert.deepEqual(await readdir(profileDir), []);
+});
+
+test("login wait without --agent: an agent id that is not an id is never used as a profile slug; the key revokes itself", async () => {
+  const revokes: Array<string | undefined> = [];
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, "../escape"), {
+    selfRevoke: (authorization) => { revokes.push(authorization); return { status: 200, body: { revoked: true } }; },
+  });
+  const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-dir", profileDir]);
+  assert.ok(result.error);
+  assert.match(result.stderr, /did not name a valid agent id, so the key was not saved\. The new key for 'Keyed' was revoked\./);
+  assert.deepEqual(revokes, ["Bearer sk_agent_granted1"]);
+  assert.deepEqual(await readdir(profileDir), []);
+});
+
+test("login wait without --agent and without a fixed profile directory suggests a new --profile-slug", async () => {
+  const { serverUrl, profileDir } = await startGrantServer((n) => agentKeyAnswer(n, PICKED_AGENT_ID));
+  const home = profileDir;
+  const slugDir = path.join(home, "profiles", "shared");
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(slugDir, { recursive: true });
+  const original = JSON.stringify({ apiKey: "sk_agent_other", agentId: GRANT_AGENT_ID, agentName: "Other", serverUrl, credentialId: "cred-other" });
+  await writeFile(path.join(slugDir, "credential.json"), original, { mode: 0o600 });
+  const saved = { RAFT_HOME: process.env.RAFT_HOME, SLOCK_HOME: process.env.SLOCK_HOME, RAFT_PROFILE_DIR: process.env.RAFT_PROFILE_DIR, SLOCK_PROFILE_DIR: process.env.SLOCK_PROFILE_DIR };
+  onTestFinished(() => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+  delete process.env.RAFT_PROFILE_DIR; delete process.env.SLOCK_PROFILE_DIR;
+  process.env.RAFT_HOME = home; process.env.SLOCK_HOME = home;
+  const result = await runLogin(["wait", "--server", serverUrl, "--device-code", "dev-grant", "--profile-slug", "shared"]);
+  assert.ok(result.error, result.stdout);
+  assert.equal(await readFile(path.join(slugDir, "credential.json"), "utf8"), original);
+  assert.match(result.stderr, new RegExp(`--agent ${PICKED_AGENT_ID} --profile-slug <new-slug>`));
 });

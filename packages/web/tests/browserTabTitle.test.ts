@@ -104,3 +104,22 @@ test("host-shell detail titles fail soft before their entity store has loaded", 
     "A | B",
   );
 });
+
+test("in the host shell a page's own label (an App's details) is the title, alone", () => {
+  const server = { name: "Botiverse", slug: "botiverse" };
+  const fallbacks = { computers: "Computers", computer: "Computer", agent: "Agent", apps: "Apps" };
+  assert.equal(
+    getServerRouteDocumentTitle("/s/botiverse/apps", server, { pageLabel: "Hands" }, true, fallbacks),
+    "Hands",
+  );
+  // With no App open the Apps page names itself, not the Computers fallback (#wg-apps-ux:#44).
+  assert.equal(
+    getServerRouteDocumentTitle("/s/botiverse/apps", server, {}, true, fallbacks),
+    "Apps",
+  );
+  // The Artifacts home names itself too: its label (or the open Artifact's title) is the header.
+  assert.equal(
+    getServerRouteDocumentTitle("/s/botiverse/artifacts", server, { pageLabel: "Artifacts" }, true, fallbacks),
+    "Artifacts",
+  );
+});

@@ -1,10 +1,10 @@
 /**
  * #proj-raft-ui:#324: web reads people_activity_rows_v0 (#321) for the
  * reader's server and passes it to the shared rule on both live paths: the
- * legacy live patch (quietLine.ts quietLineLeavesRow: inboxStore
- * receiveThreadReply / receiveChannelMessage, socketBridge threadUpdated) and
- * the per-row position rule (inbox_row_position_v1, rowPositionVerdict's
- * activityLiveUnread). With it on, a line that is not activity for the person
+ * legacy live patch (quietLine.ts quietLineLeavesRow, for rows the position
+ * rule does not take) and the per-row position rule (rowPositionVerdict's
+ * activityLiveUnread; flag inbox_row_position_v1 retired, always on). These
+ * tests drive the position rule. With it on, a line that is not activity for the person
  * (history-only, agents-only, a noise subtype) leaves their thread and
  * channel rows' place, time, preview and read state, sends no re-read and
  * does not bring back a Done row; one that personally mentions them still
@@ -32,7 +32,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useThreadStore } = await import("../src/store/threadStore");
 const { buildMainLayoutSocketBindings, __cancelFollowedThreadsRefreshForTests } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
 const { PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY } = await import("@botiverse/raft-shared");
 const { default: api } = await import("../src/api/client");
 
@@ -122,14 +122,13 @@ function serve(served: InboxItem[]) {
   }) as typeof api.get;
 }
 
-function reset(items: InboxItem[], flagOn: boolean, peopleRows: boolean) {
+function reset(items: InboxItem[], peopleRows: boolean) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, flagOn);
   setServerFeatureFlagForTests(SERVER, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY, peopleRows);
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useThreadStore.setState({ followedThreads: [followed()] });
@@ -194,84 +193,80 @@ const shownChannel = (row: ChannelItem | undefined) => row && {
   lastMessageAt: row.lastMessageAt, unreadCount: row.unreadCount, hasMention: row.hasMention,
 };
 
-for (const flagOn of [false, true]) {
-  const mode = flagOn ? "inbox_row_position_v1 on" : "flag off (legacy live patch)";
-
-  for (const kind of KINDS) {
-    test(`${mode}, people_activity_rows_v0 on: a ${kind} line leaves the person's thread row`, async () => {
-      reset([newerRow(), threadRow()], flagOn, true);
-      try {
-        const before = shownThread(thread());
-        threadUpdated(systemLine("thread", kind));
-        assert.equal(indexOf(thread()), 1, "the row does not move to the top");
-        assert.deepEqual(shownThread(thread()), before, "nor change its time, reply count, preview or read state");
-        assert.equal(followedRow().lastReplyAt, "2026-11-25T09:00:00.000Z", "the followed thread's time stays");
-        await settle();
-        assert.deepEqual(reads, [], "nothing to re-read: the row is as the server keeps it");
-        assert.deepEqual(shownThread(thread()), before);
-      } finally { restore(); }
-    });
-
-    test(`${mode}, people_activity_rows_v0 off: a ${kind} line moves the thread row, as before`, async () => {
-      reset([newerRow(), threadRow()], flagOn, false);
-      try {
-        threadUpdated(systemLine("thread", kind));
-        assert.equal(indexOf(thread()), 0, "it moves to the top");
-        assert.equal(thread()!.latestActivityMessageId, "reply-51");
-        assert.equal(thread()!.lastActivityAt, "2026-11-25T11:00:00.000Z");
-        assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
-      } finally { restore(); }
-    });
-
-    test(`${mode}, people_activity_rows_v0 on: a ${kind} line leaves the person's channel row`, async () => {
-      reset([newerRow(), channelRow()], flagOn, true);
-      try {
-        const before = shownChannel(channel());
-        socketHandler("message:new")(systemLine("channel", kind));
-        assert.equal(indexOf(channel()), 1, "the row does not move to the top");
-        assert.deepEqual(shownChannel(channel()), before, "nor change its time, preview or read state");
-        await settle();
-        assert.deepEqual(reads, [], "nothing to re-read");
-        assert.deepEqual(shownChannel(channel()), before);
-      } finally { restore(); }
-    });
-
-    test(`${mode}, people_activity_rows_v0 off: a ${kind} line moves the channel row, as before`, async () => {
-      reset([newerRow(), channelRow()], flagOn, false);
-      try {
-        socketHandler("message:new")(systemLine("channel", kind));
-        assert.equal(indexOf(channel()), 0, "it moves to the top");
-        assert.equal(channel()!.lastMessageId, "message-101");
-        assert.equal(channel()!.lastMessageAt, "2026-11-25T11:00:00.000Z");
-      } finally { restore(); }
-    });
-  }
-
-  test(`${mode}, people_activity_rows_v0 on: a noise line that mentions the person still moves both rows`, async () => {
-    reset([newerRow(), threadRow()], flagOn, true);
+for (const kind of KINDS) {
+  test(`people_activity_rows_v0 on: a ${kind} line leaves the person's thread row`, async () => {
+    reset([newerRow(), threadRow()], true);
     try {
-      threadUpdated(systemLine("thread", "noise", MENTION));
-      assert.equal(indexOf(thread()), 0, "it moves to the top");
-      assert.equal(thread()!.latestActivityMessageId, "reply-51");
-      assert.equal(thread()!.latestActivityPreview, MENTION.content);
-      assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
-    } finally { restore(); }
-    reset([newerRow(), channelRow()], flagOn, true);
-    try {
-      socketHandler("message:new")(systemLine("channel", "noise", MENTION));
-      assert.equal(indexOf(channel()), 0, "it moves to the top");
-      assert.equal(channel()!.lastMessageId, "message-101");
-      assert.equal(channel()!.lastMessagePreview, MENTION.content);
+      const before = shownThread(thread());
+      threadUpdated(systemLine("thread", kind));
+      assert.equal(indexOf(thread()), 1, "the row does not move to the top");
+      assert.deepEqual(shownThread(thread()), before, "nor change its time, reply count, preview or read state");
+      assert.equal(followedRow().lastReplyAt, "2026-11-25T09:00:00.000Z", "the followed thread's time stays");
+      await settle();
+      assert.deepEqual(reads, [], "nothing to re-read: the row is as the server keeps it");
+      assert.deepEqual(shownThread(thread()), before);
     } finally { restore(); }
   });
 
-  test(`${mode}, people_activity_rows_v0 on: a history-only line does not bring back a channel row Done hid`, async () => {
-    reset([newerRow()], flagOn, true);
+  test(`people_activity_rows_v0 off: a ${kind} line moves the thread row, as before`, async () => {
+    reset([newerRow(), threadRow()], false);
     try {
-      socketHandler("message:new")(systemLine("channel", "history-only"));
+      threadUpdated(systemLine("thread", kind));
+      assert.equal(indexOf(thread()), 0, "it moves to the top");
+      assert.equal(thread()!.latestActivityMessageId, "reply-51");
+      assert.equal(thread()!.lastActivityAt, "2026-11-25T11:00:00.000Z");
+      assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
+    } finally { restore(); }
+  });
+
+  test(`people_activity_rows_v0 on: a ${kind} line leaves the person's channel row`, async () => {
+    reset([newerRow(), channelRow()], true);
+    try {
+      const before = shownChannel(channel());
+      socketHandler("message:new")(systemLine("channel", kind));
+      assert.equal(indexOf(channel()), 1, "the row does not move to the top");
+      assert.deepEqual(shownChannel(channel()), before, "nor change its time, preview or read state");
       await settle();
-      assert.equal(channel(), undefined);
       assert.deepEqual(reads, [], "nothing to re-read");
+      assert.deepEqual(shownChannel(channel()), before);
+    } finally { restore(); }
+  });
+
+  test(`people_activity_rows_v0 off: a ${kind} line moves the channel row, as before`, async () => {
+    reset([newerRow(), channelRow()], false);
+    try {
+      socketHandler("message:new")(systemLine("channel", kind));
+      assert.equal(indexOf(channel()), 0, "it moves to the top");
+      assert.equal(channel()!.lastMessageId, "message-101");
+      assert.equal(channel()!.lastMessageAt, "2026-11-25T11:00:00.000Z");
     } finally { restore(); }
   });
 }
+
+test(`people_activity_rows_v0 on: a noise line that mentions the person still moves both rows`, async () => {
+  reset([newerRow(), threadRow()], true);
+  try {
+    threadUpdated(systemLine("thread", "noise", MENTION));
+    assert.equal(indexOf(thread()), 0, "it moves to the top");
+    assert.equal(thread()!.latestActivityMessageId, "reply-51");
+    assert.equal(thread()!.latestActivityPreview, MENTION.content);
+    assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
+  } finally { restore(); }
+  reset([newerRow(), channelRow()], true);
+  try {
+    socketHandler("message:new")(systemLine("channel", "noise", MENTION));
+    assert.equal(indexOf(channel()), 0, "it moves to the top");
+    assert.equal(channel()!.lastMessageId, "message-101");
+    assert.equal(channel()!.lastMessagePreview, MENTION.content);
+  } finally { restore(); }
+});
+
+test(`people_activity_rows_v0 on: a history-only line does not bring back a channel row Done hid`, async () => {
+  reset([newerRow()], true);
+  try {
+    socketHandler("message:new")(systemLine("channel", "history-only"));
+    await settle();
+    assert.equal(channel(), undefined);
+    assert.deepEqual(reads, [], "nothing to re-read");
+  } finally { restore(); }
+});

@@ -135,7 +135,7 @@ interface MessageReadHint {
 }
 
 /** One shell word: single quotes, as the CLI's search commands print values. */
-function shellWord(value: string): string {
+export function shellWord(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
@@ -242,6 +242,11 @@ const RAFT_TASK_HINTS = {
   taskReadName: (): RaftHint => hint(["task", "read"], { name: "tasks.read", args: {} }, ["target", "taskNumber"]),
   /** The task status / assign / claim commands by name (prose, e.g. the idle task reminder). */
   taskUpdateName: (): RaftHint => hint(["task", "update"], { name: "tasks.updateStatus", args: {} }, ["target", "taskNumber", "status"]),
+  /** Set one task's status by its ref: `raft task update "#ops:#12" --status closed`. */
+  taskUpdateStatus: ({ ref, status }: { ref: string; status: "backlog" | "todo" | "in_progress" | "in_review" | "done" | "closed" }): RaftHint => {
+    const task = taskRefOpArgs(ref);
+    return hint(["task", "update", q(ref), "--status", status], task ? { name: "tasks.updateStatus", args: { ...task, status } } : undefined);
+  },
   taskAssignName: (): RaftHint => hint(["task", "assign"], { name: "tasks.assign", args: {} }, ["target", "taskNumber", "assignee"]),
   /** The hand-off a refusal asks for (task_assign_reason_required): the same task and assignee, with the reason left to fill. */
   taskAssignWithReason: ({ ref, target, taskNumber, assignee }: { ref: string; target: string; taskNumber: number; assignee: string }): RaftHint => hint(
@@ -354,6 +359,17 @@ export const RAFT_HINTS = {
     ),
   /** The send command's name alone (prose, never a call). */
   messageSendName: (): RaftHint => hint(["message", "send"], { name: "messages.send", args: {} }, ["target", "content"]),
+  /**
+   * Edit or delete one of the caller's own messages (#proj-chat:#56), by the short id a notice or a
+   * receipt prints; an edit's new text is the caller's (stdin).
+   */
+  messageEdit: ({ id }: { id: string }): RaftHint => hint(["message", "edit", "--id", id], { name: "messages.edit", args: { messageId: id } }, ["content"]),
+  messageDelete: ({ id }: { id: string }): RaftHint => hint(["message", "delete", "--id", id], { name: "messages.delete", args: { messageId: id } }),
+  messageEditName: (): RaftHint => hint(["message", "edit"], { name: "messages.edit", args: {} }, ["messageId", "content"]),
+  /** Replace a card message's card; the card file is the caller's. */
+  messageUpdateCard: ({ id }: { id: string }): RaftHint => hint(["message", "update-card", "--message-id", id, "--card", "<file>"], { name: "messages.updateCard", args: { messageId: id } }, ["card"]),
+  /** Read one message by its id. */
+  messageResolve: ({ id }: { id: string }): RaftHint => hint(["message", "resolve", id], { name: "messages.resolve", args: { messageId: id } }),
   messageCheck: (): RaftHint => hint(["message", "check"], { name: "inbox.check", args: {} }),
   inboxList: ({ view, before }: { view?: "mentions"; before?: number } = {}): RaftHint => hint(
     [
@@ -397,19 +413,23 @@ export const RAFT_HINTS = {
    * or a `<placeholder>`, printed bare. `target`: quoted, a `<placeholder>`
    * bare. `rule`: always quoted.
    */
-  workerStart: ({ target, runtime, model, effort, rule, expiresIn }: { target?: string; runtime?: string; model?: string; effort?: string; rule?: string; expiresIn?: string } = {}): RaftHint => hint([
+  workerStart: ({ target, briefFile, runtime, model, effort, rule, expiresIn, noOutputAfter }: { target?: string; briefFile?: string; runtime?: string; model?: string; effort?: string; rule?: string; expiresIn?: string; noOutputAfter?: string } = {}): RaftHint => hint([
     "worker", "start",
     ...(target === undefined ? [] : ["--target", placeholderOrQuoted(target)]),
+    ...(briefFile === undefined ? [] : ["--brief-file", q(briefFile)]),
     ...(runtime === undefined ? [] : ["--runtime", runtime]),
     ...(model === undefined ? [] : ["--model", model]),
     ...(effort === undefined ? [] : ["--effort", effort]),
     ...(rule === undefined ? [] : ["--rule", q(rule)]),
     ...(expiresIn === undefined ? [] : ["--expires-in", expiresIn]),
+    ...(noOutputAfter === undefined ? [] : ["--no-output-after", noOutputAfter]),
   ]),
   /** What a Worker of the caller can run on here (`raft worker runtimes`). */
   workerRuntimes: (): RaftHint => hint(["worker", "runtimes"]),
   workerList: (what?: string): RaftHint => hint(["worker", "list", ...(what === undefined ? [] : [workerOrQuoted(what)])]),
-  workerSend: (what: string): RaftHint => hint(["worker", "send", workerOrQuoted(what)]),
+  workerSend: (what: string, { interrupt }: { interrupt?: boolean } = {}): RaftHint => hint(["worker", "send", workerOrQuoted(what), ...(interrupt ? ["--interrupt"] : [])]),
+  /** #37: one message to several Workers: `--all`, or `--to` with names or conversations (`w3,w5`; a `<placeholder>` bare), comma-separated. CLI only. */
+  workerSendSeveral: (to: "all" | readonly string[]): RaftHint => hint(["worker", "send", ...(to === "all" ? ["--all"] : ["--to", to.map((each) => (each.startsWith("<") || /^w[1-9][0-9]*$/u.test(each) ? each : q(each))).join(",")])]),
   workerStop: (what: string): RaftHint => hint(["worker", "stop", workerOrQuoted(what)]),
   /**
    * #22: hand a running Worker more conversations (`raft worker delegate w1 "#eng:#7" "#eng:#8"`), or take
@@ -419,7 +439,7 @@ export const RAFT_HINTS = {
   workerDelegate: (worker: string, targets: readonly string[], { postOnly }: { postOnly?: boolean } = {}): RaftHint =>
     hint(["worker", "delegate", worker, ...targets.map(placeholderOrQuoted), ...(postOnly ? ["--post-only"] : [])]),
   workerUndelegate: (worker: string, targets: readonly string[]): RaftHint => hint(["worker", "undelegate", worker, ...targets.map(placeholderOrQuoted)]),
-  /** `kind`: `out_of_scope`, `needs_decision`, `needs_parent`, `progress` or the `<kind>` placeholder; none: the command by name. */
+  /** `kind`: `out_of_scope`, `needs_decision`, `needs_parent`, `progress`, `delivered`, `heads_up` or the `<kind>` placeholder; none: the command by name. */
   workerReport: (kind?: string): RaftHint => hint(["worker", "report", ...(kind === undefined ? [] : ["--kind", kind])]),
   /** `who`: a handle or a placeholder (`@<name>`), printed as given; no `how`: the command by name. */
   workerEnd: ({ how, who, object }: { how?: "done" | "waiting_on" | "stopped_by"; who?: string; /** #22 `--object`: give back only this one (quoted, a `<placeholder>` too). */ object?: string } = {}): RaftHint => hint([
@@ -431,6 +451,8 @@ export const RAFT_HINTS = {
   workerFollow: (target: string): RaftHint => hint(["worker", "follow", placeholderOrQuoted(target)]),
   /** A Manual topic by name, as prose names it (`raft manual get worker`); CLI only. */
   manualGetTopic: (topic: string): RaftHint => hint(["manual", "get", topic]),
+  /** Cancel a reminder by its id. CLI only. */
+  reminderCancel: (id: string): RaftHint => hint(["reminder", "cancel", "--id", id]),
   /** Ack one fired revision of a reminder (RFC 081 reminder items). CLI only. */
   reminderAck: ({ id, revision }: { id: string; revision: string }): RaftHint => hint([
     "reminder", "ack", "--id", id, "--revision", revision,
@@ -472,7 +494,20 @@ export const RAFT_HINTS = {
   channelInfo: (target?: string): RaftHint => target === undefined
     ? hint(["channel", "info", "<name>"], { name: "channels.info", args: {} }, ["target"])
     : hint(["channel", "info", q(target)], { name: "channels.info", args: { target } }),
-  channelMembers: (target: string): RaftHint => hint(["channel", "members", q(target)], { name: "channels.members", args: { target } }),
+  /**
+   * A channel's members; `im` pages the bridged Slack/Feishu members (#85).
+   * `imQuery: null` leaves the name to fill in (`--im-query <name>`).
+   */
+  channelMembers: (target: string, im: { imOffset?: number; imLimit?: number; imQuery?: string | null } = {}): RaftHint => hint(
+    [
+      "channel", "members", placeholderOrQuoted(target),
+      ...(im.imQuery === undefined ? [] : ["--im-query", im.imQuery === null ? "<name>" : shellWord(im.imQuery)]),
+      ...(im.imOffset === undefined ? [] : ["--im-offset", String(im.imOffset)]),
+      ...(im.imLimit === undefined ? [] : ["--im-limit", String(im.imLimit)]),
+    ],
+    { name: "channels.members", args: { target, imQuery: im.imQuery ?? undefined, imOffset: im.imOffset, imLimit: im.imLimit } },
+    im.imQuery === null ? ["imQuery"] : undefined,
+  ),
   /** Channel attention commands by name (prose). */
   channelJoinName: (): RaftHint => hint(["channel", "join"], { name: "channels.join", args: {} }, ["target"]),
   channelLeaveName: (): RaftHint => hint(["channel", "leave"], { name: "channels.leave", args: {} }, ["target"]),
@@ -556,6 +591,11 @@ export const RAFT_HINTS = {
   mentionPending: (): RaftHint => hint(["mention", "pending"], { name: "mentions.pending", args: {} }),
   /** Take back a question card you posted: its message id as prepare printed it (the short id, or the full one). */
   actionWithdraw: (messageId: string): RaftHint => hint(["action", "withdraw", "--message", messageId], { name: "actions.withdraw", args: { messageId } }),
+  /** Withdraw a question card as handled by a person's message (the open-card hint, shared openCardHint.ts): both ids as the Server gave them. */
+  actionWithdrawHandledBy: ({ messageId, handledBy }: { messageId: string; handledBy: string }): RaftHint => hint(
+    ["action", "withdraw", "--message", messageId, "--handled-by", handledBy],
+    { name: "actions.withdraw", args: { messageId, handledBy } },
+  ),
   /** List your own open action cards, newest first; `target` keeps one conversation's, `before` pages on. */
   actionList: ({ target, before }: { target?: string; before?: string } = {}): RaftHint => hint(
     ["action", "list", ...(target === undefined ? [] : ["--target", q(target)]), ...(before === undefined ? [] : ["--before", before])],

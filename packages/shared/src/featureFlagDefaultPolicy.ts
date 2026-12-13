@@ -56,7 +56,10 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   remote_computer_upgrade_hold_windows: "inverted: on holds Windows Computer upgrades",
   dm_main_timeline_lab_v0: "restrict: on refuses agents' new threads in every person-agent DM of the server; a Lab, on only for servers enrolled in it (#proj-chat:#49)",
   computer_version_enforcement: "restrict: on holds agents on Computers below a raised version floor (the built-in floor holds regardless)",
+  computer_version_stop_refused_v1: "stop: on makes Computers refused below the version floor for days stop reconnecting for good (irreversible for those clients); a human turns it on (#432)",
   runner_credential_reconcile_count_only: "emergency: evidence mode for runner credential reconcile, toggled by hand",
+  agent_api_read_budgets_enforce_v0: "restrict: on answers 429 to agent API reads past their per-route budget; off only traces them (#triage:#707)",
+  search_text_match_count_gate_v0: "restrict: on answers relevance searches over the counted match cap newest first and cuts every search's deadline on the server to 18 s; off only traces the count (one capped count per ranked search, up to 2 s) (#raft-architecture:#73)",
   sync_inbox_staging_held_v0: "restrict, staging testing aid: on holds every inbox_row of a capable sync pull, then resets held_too_long",
   // Destructive, or can lock people out.
   closed_server_purge: "destructive: purges closed servers' data",
@@ -72,24 +75,28 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   voice_dictation_v1: "billing: paid streaming speech-to-text calls through holt-live; needs HOLT_LIVE_DICTATION_API_TOKEN and Origin allowlist",
   pro_prepaid: "billing: starts prepaid Pro checkouts through Alipay",
   // External services, credentials or public indexing.
-  dictation_via_raft_edge_v0: "external: routes dictation WebSocket through Raft's production CloudFront /live/* origin (HOLT_LIVE_PUBLIC_STREAM_URL); staging API has no CloudFront distribution, and production rolls out per server via allow rules (#wg-call:#3)",
+  dictation_via_accel_v0: "external: routes dictation WebSocket through the accelerator URL configured in the flag variant (bare ws/wss URL or '<scope> <url>'); rolls out via allow rules and country/session-split variant after relay readiness checks (#wg-live:#26, #wg-live:#66)",
+  dictation_internal_v0: "rollout: switches composer voice dictation to Raft's built-in /api/voice/live/v1/{stream,dictate} engine (#wg-live:#67); deploy image BEFORE turning on and turn off BEFORE image rollback",
   mobile_push_fcm_v0: "external: sends through FCM and needs its credentials",
   slack_bridge_v0: "external: Slack bridge needs Slack app credentials",
   slack_attachment_transfer: "external: works only through the Slack bridge (an exception above)",
+  feishu_bridge_v0: "external: Feishu bridge needs a customer's Feishu self-built app credentials",
+  feishu_bridge_auto_reconcile_v0: "external: resends to Feishu by uuid; on only after staging confirms a repeated uuid returns the original message (design 8.5 item 8)",
+  feishu_bridge_inbound_files_v0: "rollout: hands Feishu files off as feishu.v2, which replicas of the release before cannot read; on only after every replica runs the release that reads it (docs/operations/feishu-bridge.md 4.5)",
   agent_migration_hosted_v0: "external: needs the hosted runtime, as antiproton_*",
   vault_app: "external: staging has no Vault app registered, so on would offer an app that is not there",
   "antiproton_*": "external: Antiproton hosted runtime and models need hosted credentials",
   "agent_runtime_oar_*": "external: OAR runtime host needs daemons that advertise it",
   grok_runtime_v0: "external: Grok runtime needs provider credentials",
-  assistant_wechat_v0: "external: WeChat channel needs WeChat credentials",
-  public_server_search_index_v0: "indexing: exposes servers to search engines; publicSearch also reads default_enabled in raw SQL",
   public_server_v0: "external: makes servers publicly reachable",
   // Data or legal prerequisites that a deploy does not satisfy.
   search_joint_conversation_walk_v0: "data: only after the 0764 conversation_id backfill verified 0/0 and its index is valid",
   reminder_app: "data: staging has no Reminder app, so on makes the built-in reminder commands refuse; lift once staging registers its own Reminder app",
   public_visitor_id_v0: "legal: cookie banner and visitor id only once the privacy policy and banner copy are published",
+  mcp_account_model: "data: the MCP account model reads managed_mcp_app_accounts/exclusions, so only after its backfill ran and the diff counts 0 unexplained (#wg-apps-ux:#61); turned on per server by rule",
   // Under staged acceptance: stays off until its acceptance is read.
-  inbox_row_position_v1: "acceptance: Activity list path; on only after its staging drift audit is accepted (#triage:#244)",
+  agent_migration_bundle_encryption: "security review: bundle encryption's server half (#wg-agent-migration:#35 part 2); on per server only after the review and the internal end-to-end move",
+  agent_migration_precopy_v0: "rollout: the two-pass move ships in parts (#wg-agent-migration:#32 PLAN-twopass) and needs bundle encryption's server half; on per server only after the internal end-to-end move",
   composer_live_markdown_v0: "acceptance: the expanded composer's live Markdown editor; on only after the real-device input method and dictation tests pass, a human's call (#triage:#671)",
   to_answer_list: "acceptance: Activity's \"To answer\" list (#triage:#654); on per server only when a human turns it on after trying it on staging",
   // Both halves exist (Computers advertise agent:focus-v1) and the focused-body size limits are in the code
@@ -99,6 +106,7 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   // server through the flag admin for that test; lift this once both hold.
   // Staged rollout: on first only for three servers, widened after a day of shadow data (Tenny f7d59744).
   // Notifications noise cut step 1a: the RisingWave inbox views do not read messages.counts_unread yet.
+  message_edit_delete_v0: "data: enable per server after the body revision and history migrations, mobile client support and unread projections are ready",
   system_messages_history_only: "data: do not enable on any server until the RisingWave counts_unread migration lands (the inbox views still count history-only notices as unread); then on per server through allow rules",
   // Notifications noise cut step 2c: the RisingWave people views do not read messages.quiet_for_people yet.
   // Remove once Ray's staging rebuild is read back (Tenny ad0a8670).
@@ -111,9 +119,16 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   // Worker v1 lands in phases (host, routing, scope checks, CLI, hand-back): a Worker started before the
   // proxy's scope checks would act as its parent everywhere. On per server through the flag admin until done.
   worker_v1: "half built: off for every server under default-on until Worker v1's scope checks and hand-back land; turned on per server through the flag admin",
+  // The workspace tabs shell lands in phases (#proj-workspace:#479): on before the shell and its modules exist
+  // would open objects in a shell that is not there.
+  workspace_tabs_v0: "half built: the workspace tabs shell lands in phases; off under default-on until it is complete, then on per server through the flag admin",
+  // The phone's navigation bar learns Apps in phases (#proj-mobile:#455): mobile 1.35.0+ and the web
+  // (only with `hostBar=apps`) read tab_bar_apps_v1 alongside tab_bar_places_v0 (#proj-workspace:#502/#503).
+  tab_bar_apps_v1: "half built: Apps in the phone navigation bar land in phases (#proj-mobile:#455, #proj-workspace:#503); on per server through the flag admin",
   // Under security review: stays off until the review closes.
   prepared_request_card_v0: "security: runs a request with the presser's authority; staged review (RFC 085)",
   external_invite_card_v0: "security: an agent prepares an invite of people outside the server; on per server after Tenny/Warden review and a real staging invite (#wg-rbac:#123)",
+  agent_create_external_card_v0: "security: an agent proposes an external agent and gets its login; on per server after Warden's review and the staging walk-through (#raft-architecture:#64)",
   data_export_v0: "security: copies personal and server data out of Raft; under Tenny/Warden review; on only through allow rules",
   // Rolled out per server: a new agent-facing notice whose text is under AX review (#proj-apps:#110).
   app_access_notices_v0: "rollout: agent-facing App access notices; on per server through allow rules once their text is reviewed (#proj-apps:#110)",
@@ -121,6 +136,7 @@ export const FEATURE_FLAG_DEFAULT_ON_EXCEPTIONS: Record<string, string> = {
   app_admin_review_digest_v0: "external: emails Botiverse's owners and admins about App Admin's review queues; on through an allow rule for Botiverse once Tenny/Warden reviewed it (#proj-apps:#111)",
   full_session_access_token_ttl_v0: "security: extends full-session access token lifetime beyond 15m; stays off until the attachment query-token channel is closed and human approval is recorded (#proj-desktop:#54)",
   voice_feedback_sample_v0: "privacy: lets internal servers attach explicit opt-in raw/refined/sent bad-case dictation samples (7-day TTL) on negative feedback; on per server through allow rules only (#wg-call:#6)",
+  codex_realtime_voice_v0: "security: experimental Codex Realtime WebRTC voice calls attached directly to a live Codex session (#oar-raft:#97); stays off until Warden security review and real-machine active-turn + background-handoff verification pass, then enabled per server by rule",
   // Protocol or worker-version gates: on before the other side is ready breaks old peers.
   interactive_link_cards: "protocol: on sends link-preview v2 with no v1 fallback; only for servers whose Apps answer v2",
   sidebar_mark_all_read_v0: "protocol: only after every read worker supports the mark-all-read mutation",

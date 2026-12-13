@@ -93,6 +93,17 @@ export function closeToast(id: string | null | undefined): void {
 }
 
 /**
+ * Closes every toast showing in `doc`'s viewport (an object window's own, else the app's): the person pressed in a
+ * built-in browser page the toasts covered (useNativeViewPlaceholder.ts).
+ */
+export function closeToastsIn(doc: Document): void {
+  const target = objectWindowManagers.get(doc) ?? manager;
+  for (const toast of target?.toasts ?? []) {
+    if (toast.transitionStatus !== "ending") target?.close?.(toast.id);
+  }
+}
+
+/**
  * Changes a toast `showToast` showed, in place (a running download's toast becoming its result, #proj-desktop:#58):
  * the whole content is replaced (a field `toast` leaves out goes), and its timeout starts over from now. A toast no
  * longer shown (closed, or replaced by a newer one) stays closed: the caller knows from its `onClose`.

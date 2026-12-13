@@ -7,6 +7,9 @@ import { MemoryRouter } from "react-router-dom";
 import api from "../../../api/client";
 import { loadComposerFormatBar } from "../composerFormatBarChunk";
 import { MessageInput } from "../MessageInput";
+import { registerShortcutHandler } from "../../shortcuts/dispatcher";
+import { appShortcutPhase } from "../../../../tests/helpers/shortcutAppPhase";
+import { publishShortcutUser } from "../../shortcuts/overridesState";
 import { clearDraftPendingFilesForTests, clearFailedSendMentionsForTests } from "../draftPendingFilesCache";
 import { useAuthStore } from "../../../store/authStore";
 import { useChannelStore } from "../../../store/channelStore";
@@ -258,6 +261,112 @@ test("a format tool writes its Markdown around the selection, the caret inside w
   assert.equal(textarea.value, "``make this **bold**");
   assert.deepEqual([textarea.selectionStart, textarea.selectionEnd], [1, 1]);
   assert.ok(document.activeElement === textarea, "focus stays in the box");
+});
+
+test("Kirby: the bar's inline tools toggle and show pressed (aria-pressed) while the caret or selection is in their format", async () => {
+  const { textarea } = await setupComposer();
+  fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+  await act(async () => {});
+  const bold = screen.getByRole("button", { name: "Bold" });
+  const italic = screen.getByRole("button", { name: "Italic" });
+  type(textarea, "make this bold");
+  textarea.setSelectionRange(10, 14);
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false"));
+  fireEvent.click(bold);
+  await act(async () => {});
+  assert.equal(textarea.value, "make this **bold**");
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "true", "the selection is now bold"));
+  assert.equal(italic.getAttribute("aria-pressed"), "false");
+  fireEvent.click(bold);
+  await act(async () => {});
+  assert.equal(textarea.value, "make this bold", "pressed again, the marks come off");
+  assert.deepEqual([textarea.selectionStart, textarea.selectionEnd], [10, 14]);
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false"));
+
+  textarea.setSelectionRange(0, 14);
+  fireEvent.click(bold);
+  await act(async () => {});
+  textarea.setSelectionRange(3, 3);
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "true", "a caret inside bold"));
+  fireEvent.click(bold);
+  await act(async () => {});
+  assert.equal(textarea.value, "make this bold", "the caret's whole span comes off");
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false"));
+});
+
+test("format shortcuts toggle in the textarea: off where the text has the format, merged where only part has it, an empty pair removed", async () => {
+  const { textarea } = await setupComposer();
+  type(textarea, "a **b** c");
+  textarea.setSelectionRange(0, 9);
+  await press(textarea, "b", { ctrlKey: true });
+  assert.equal(textarea.value, "**a b c**", "part bold: all of it bold, no marks inside");
+  await press(textarea, "b", { ctrlKey: true });
+  assert.equal(textarea.value, "a b c");
+  textarea.setSelectionRange(5, 5);
+  await press(textarea, "i", { ctrlKey: true });
+  assert.equal(textarea.value, "a b c**", "italic as `*` after a letter");
+  await press(textarea, "i", { ctrlKey: true });
+  assert.equal(textarea.value, "a b c", "the empty pair goes");
+});
+
+// shortcut-test: format-bold
+// shortcut-test: format-italic
+// shortcut-test: format-strikethrough
+// shortcut-test: format-code
+// shortcut-test: format-link
+test("format shortcuts in the collapsed textarea: the bar's marks, the caret between with nothing selected; not mid-IME, not ⌘K", async () => {
+  const { textarea, sendMessage } = await setupComposer();
+  type(textarea, "make this bold");
+  textarea.setSelectionRange(10, 14);
+  assert.equal(await press(textarea, "b", { ctrlKey: true }), false, "Ctrl+B is the composer's, not the browser's");
+  assert.equal(textarea.value, "make this **bold**");
+  assert.deepEqual([textarea.selectionStart, textarea.selectionEnd], [12, 16]);
+  textarea.setSelectionRange(0, 4);
+  await press(textarea, "i", { ctrlKey: true });
+  textarea.setSelectionRange(7, 11);
+  await press(textarea, "X", { ctrlKey: true, shiftKey: true });
+  assert.equal(textarea.value, "_make_ ~~this~~ **bold**");
+  textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  await press(textarea, "e", { ctrlKey: true });
+  assert.equal(textarea.value, "_make_ ~~this~~ **bold**``");
+  assert.equal(textarea.selectionStart, textarea.value.length - 1, "the caret between the marks");
+  fireEvent.keyDown(textarea, { key: "u", ctrlKey: true, shiftKey: true, isComposing: true });
+  fireEvent.keyDown(textarea, { key: "u", ctrlKey: true, shiftKey: true, keyCode: 229 });
+  assert.equal(await press(textarea, "k", { ctrlKey: true }), true, "Ctrl+K stays search's");
+  assert.equal(textarea.value, "_make_ ~~this~~ **bold**``", "nothing while an IME composes");
+  await press(textarea, "U", { ctrlKey: true, shiftKey: true });
+  assert.equal(textarea.value, "_make_ ~~this~~ **bold**`[](https://)`");
+  await press(textarea, "Enter");
+  await waitFor(() => assert.deepEqual(sendMessage.sent, ["_make_ ~~this~~ **bold**`[](https://)`"]));
+});
+
+test("a format shortcut yields keys the person gave another command: sidebar on Ctrl+B toggles the sidebar, no bold", async () => {
+  const { textarea } = await setupComposer();
+  let sidebar = 0;
+  // In MainLayout's phase (shortcutBubblePhaseDebt.ts).
+  const unregister = registerShortcutHandler("sidebar", () => () => { sidebar += 1; }, { phase: appShortcutPhase("src/components/layout/MainLayout.tsx useShortcut(sidebar)") });
+  try {
+    publishShortcutUser({ shortcutOverrides: { sidebar: [{ mod: true, key: "B" }] } });
+    type(textarea, "make this bold");
+    textarea.setSelectionRange(10, 14);
+    await press(textarea, "b", { ctrlKey: true });
+    assert.equal(textarea.value, "make this bold", "no marks");
+    assert.equal(sidebar, 1, "the person's sidebar key still works in the composer");
+    await press(textarea, "i", { ctrlKey: true });
+    assert.equal(textarea.value, "make this _bold_", "the other format keys are unchanged");
+  } finally {
+    unregister();
+    publishShortcutUser(null);
+  }
+});
+
+test("expanded, each inline tool's tooltip key is its shortcut (aria-keyshortcuts); the block tools have none", async () => {
+  await setupComposer();
+  fireEvent.click(screen.getByRole("button", { name: "Expand" }));
+  await act(async () => {});
+  const keysOf = (name: string) => screen.getByRole("button", { name }).getAttribute("aria-keyshortcuts");
+  assert.deepEqual(["Bold", "Italic", "Strikethrough", "Code", "Link"].map(keysOf), ["Control+B", "Control+I", "Control+Shift+X", "Control+E", "Control+Shift+U"]);
+  assert.equal(keysOf("Bulleted list"), null);
 });
 
 test("a line tool prefixes each line the selection touches, and the Markdown is what is sent", async () => {

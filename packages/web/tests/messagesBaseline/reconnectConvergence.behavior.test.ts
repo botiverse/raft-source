@@ -136,7 +136,7 @@ test("reconnect resume delivers disconnect-period messages once and preserves vi
     // server), so the resume goes out without one, exactly as before.
     assert.deepEqual(socket.emitted.map((entry) => entry.event), ["sync:horizon", "sync:resume"]);
     // The telemetry cause: the realm's first resume since its sync start.
-    assert.deepEqual(socket.emitted[1]?.args, [{ lastSeq: 1, cause: "load" }]);
+    assert.deepEqual(socket.emitted[1]?.args, [{ lastSeq: 1, cause: "load", catchUp: "refresh" }]);
     assert.deepEqual(harness.messages(CHANNEL_ID).map((item) => item.id), ["m-1", "m-2", "m-3"]);
 
     handlers.resumeResponse({

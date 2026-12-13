@@ -7,7 +7,7 @@
  */
 
 export type FileKind = "js" | "css";
-export type FileVia = "entry" | "modulepreload" | "stylesheet" | "static-import";
+export type FileVia = "entry" | "modulepreload" | "boot-entry" | "stylesheet" | "static-import";
 
 export interface FirstScreenFile {
   /** Path on the origin, with the content hash, e.g. /assets/app-shell-BCVSriIS.js */
@@ -36,6 +36,8 @@ export interface FirstScreenSnapshot {
   origin: string;
   takenAt: string;
   release: ReleaseIdentity;
+  /** Selected branch from `<script id="raft-boot-entries">`, when the page splits its boot entry dynamically. */
+  bootEntry?: string;
   html: { bytes: number; brBytes: number; cacheControl?: string | null };
   files: FirstScreenFile[];
   /** static-import URLs the origin answered 404 for (regex false positives), not counted. Absent in files from before it existed. */
@@ -43,10 +45,21 @@ export interface FirstScreenSnapshot {
   totals: { files: number; jsBytes: number; jsBrBytes: number; cssBytes: number; cssBrBytes: number; brBytes: number };
 }
 
+export interface ParseIndexHtmlOptions {
+  /**
+   * Which branch of `<script id="raft-boot-entries">` to include when the page
+   * splits its boot entry dynamically (e.g. `"full"` vs `"publicArtifact"`).
+   * Defaults to `"full"`.
+   */
+  bootEntry?: string;
+}
+
 export interface HtmlAssets {
   release: ReleaseIdentity;
   /** In document order, de-duplicated. */
   assets: { url: string; kind: FileKind; via: FileVia }[];
+  /** Named boot-entry file lists declared in `<script id="raft-boot-entries">`, when present. */
+  bootEntries?: Record<string, string[]>;
 }
 
 const attr = (tag: string, name: string): string | null => {
@@ -66,7 +79,7 @@ export function sameOriginPath(ref: string, origin: string, base = "/"): string 
   return u.pathname + u.search;
 }
 
-export function parseIndexHtml(html: string, origin: string): HtmlAssets {
+export function parseIndexHtml(html: string, origin: string, options: ParseIndexHtmlOptions = {}): HtmlAssets {
   const assets: HtmlAssets["assets"] = [];
   const seen = new Set<string>();
   const push = (ref: string | null, kind: FileKind, via: FileVia) => {
@@ -80,6 +93,13 @@ export function parseIndexHtml(html: string, origin: string): HtmlAssets {
     seen.add(path);
     assets.push({ url: path, kind, via });
   };
+  // Read inline JSON scripts before stripping script bodies, skipping HTML comments outside scripts.
+  const scriptBodies = new Map<string, string>();
+  for (const m of html.matchAll(/<!--[\s\S]*?-->|<script\b([^>]*)>([\s\S]*?)<\/script>/gi)) {
+    if (m[1] === undefined) continue;
+    const scriptId = attr(`<script${m[1]}>`, "id")?.toLowerCase();
+    if (scriptId && !scriptBodies.has(scriptId)) scriptBodies.set(scriptId, m[2] ?? "");
+  }
   // Inline script bodies first (SSR state can contain "<!--"), then comments.
   const markup = html.replace(/(<script\b[^>]*>)[\s\S]*?<\/script>/gi, "$1</script>").replace(/<!--[\s\S]*?-->/g, "");
   for (const m of markup.matchAll(/<(script|link)\b[^>]*>/gi)) {
@@ -92,17 +112,51 @@ export function parseIndexHtml(html: string, origin: string): HtmlAssets {
     if (rel.includes("modulepreload")) push(attr(tag, "href"), "js", "modulepreload");
     else if (rel.includes("stylesheet") && !rel.includes("alternate") && !/^print$/i.test(attr(tag, "media") ?? "")) push(attr(tag, "href"), "css", "stylesheet");
   }
-  let release: ReleaseIdentity = { commitSha: null, builtAt: null, deploymentEnvironment: null };
-  const id = html.match(/<script\b[^>]*\bid="raft-frontend-release-identity"[^>]*>([\s\S]*?)<\/script>/i);
-  if (id) {
+  let bootEntries: Record<string, string[]> | undefined;
+  const rawBootEntries = scriptBodies.get("raft-boot-entries");
+  if (rawBootEntries !== undefined) {
     try {
-      const j = JSON.parse(id[1]);
+      const parsed = JSON.parse(rawBootEntries) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const entries: Record<string, string[]> = {};
+        for (const [name, list] of Object.entries(parsed as Record<string, unknown>)) {
+          if (!Array.isArray(list)) continue;
+          const urls: string[] = [];
+          const entrySeen = new Set<string>();
+          for (const item of list) {
+            if (typeof item !== "string") continue;
+            const path = sameOriginPath(item, origin);
+            if (path && !entrySeen.has(path)) {
+              entrySeen.add(path);
+              urls.push(path);
+            }
+          }
+          entries[name] = urls;
+        }
+        if (Object.keys(entries).length > 0) bootEntries = entries;
+      }
+    } catch {
+      /* ignore malformed JSON: fall back to static HTML tags */
+    }
+  }
+  const selectedEntry = options.bootEntry ?? "full";
+  if (bootEntries && Array.isArray(bootEntries[selectedEntry])) {
+    for (const url of bootEntries[selectedEntry]) {
+      const kind: FileKind = url.split("?")[0].toLowerCase().endsWith(".css") ? "css" : "js";
+      push(url, kind, "boot-entry");
+    }
+  }
+  let release: ReleaseIdentity = { commitSha: null, builtAt: null, deploymentEnvironment: null };
+  const rawRelease = scriptBodies.get("raft-frontend-release-identity");
+  if (rawRelease !== undefined) {
+    try {
+      const j = JSON.parse(rawRelease);
       release = { commitSha: j.commitSha ?? j.releaseId ?? null, builtAt: j.builtAt ?? null, deploymentEnvironment: j.deploymentEnvironment ?? null };
     } catch {
       /* keep nulls: the snapshot still records sizes */
     }
   }
-  return { release, assets };
+  return { release, assets, ...(bootEntries ? { bootEntries } : {}) };
 }
 
 /**

@@ -18,6 +18,7 @@
  *   MCP_DEFAULT_MIRROR_REAL_PG_URL=postgres://postgres:probe@127.0.0.1:55441/postgres \
  *     pnpm --filter @botiverse/raft-server test:mcp-default-mirror
  */
+import { withRealPgMigrationLock } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -63,12 +64,17 @@ async function freshDatabaseUrl(): Promise<string> {
   const migrator = new pg.Client({ connectionString: url });
   migrator.on("error", () => {});
   await migrator.connect();
-  for (const entry of journal.entries) {
-    await migrator.query("BEGIN");
-    await migrator.query(readFileSync(`${drizzleDir}/${entry.tag}.sql`, "utf8"));
-    await migrator.query("COMMIT");
+  try {
+    await withRealPgMigrationLock({ connectionString: url.toString() }, async () => {
+      for (const entry of journal.entries) {
+        await migrator.query("BEGIN");
+        await migrator.query(readFileSync(`${drizzleDir}/${entry.tag}.sql`, "utf8"));
+        await migrator.query("COMMIT");
+      }
+    });
+  } finally {
+    await migrator.end();
   }
-  await migrator.end();
   return url;
 }
 

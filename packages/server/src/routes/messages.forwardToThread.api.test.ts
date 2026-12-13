@@ -2,6 +2,8 @@ import { fixturePasswordHash, tokenForHuman } from "../test/integration/credenti
 import { createApiTest } from "../test/integration/apiTest";
 import { seedBoundGuest } from "../test/guestFixture";
 import { seedJointChannel } from "../test/integration/jointFixture";
+import { waitForRequestSpans } from "../test/handlerTraceEvents";
+import { traceIdentityHash } from "../tracing/traceIdentity";
 /**
  * Forward into a thread or task conversation (#proj-chat:#20): a destination
  * may be a thread / task conversation id, admitted exactly like a reply there
@@ -14,9 +16,10 @@ import { randomUUID } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
 import { vi } from "vitest";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { channelHumans, inboxNotificationFacts, jointMembershipDepartures, jointMembershipRemovals, messages, servers, serverMembers, threadFollows, users } from "../db/schema";
+import { channelHumans, inboxNotificationFacts, jointChannelMembers, jointMembershipDepartures, jointMembershipRemovals, messages, servers, serverMembers, threadFollows, users } from "../db/schema";
 import {
   addHuman,
   archiveChannel,
@@ -673,4 +676,157 @@ test("a joint member removed after the route's check: a reply into the joint thr
   }
   assert.equal((await messagesIn(joint.canonical.id)).length, channelBefore, "nothing lands in the joint channel");
   assert.equal((await messagesIn(hostThread.canonicalThreadChannelId)).length, threadBefore, "nor in its thread");
+});
+
+test("a forward refused at commit names the failed check in its trace, and a joint access refusal in a batch is traced too", async ({ app }) => {
+  installFakeIo(app);
+  const sink = new MemoryTraceSink();
+  app.app.set("serverTracer", new BasicTracer({ sink }));
+  const { owner, server, room, sourceMessage, ownerToken } = await fixture("fwdauthreason");
+  // Leaves the destination as the forward opens its persistence transaction,
+  // after every route check: only persistForwardBundle's re-check refuses it.
+  const leaveRoomAtCommit = () => {
+    writerFence.beforeNext = async () => {
+      await getDb().delete(channelHumans).where(and(eq(channelHumans.channelId, room.id), eq(channelHumans.userId, owner.id)));
+    };
+  };
+  const forwardSpanEvents = (spanName: string, eventName: string) => sink.getAllSpans()
+    .filter((span) => span.name === spanName)
+    .flatMap((span) => span.events)
+    .filter((event) => event.name === eventName);
+
+  // Single destination: the terminal record carries the reason; the response is unchanged.
+  sink.clear();
+  leaveRoomAtCommit();
+  const single = await forward(app.baseUrl, ownerToken, server.id, room.id, [sourceMessage.id]);
+  assert.equal(single.status, 409, await single.clone().text());
+  assert.equal(((await single.json()) as { code: string }).code, "authority_changed");
+  const [terminal] = await waitForRequestSpans(() => forwardSpanEvents("server.message.forward", "messages.forward.terminal"));
+  assert.equal(terminal?.attrs?.stable_code, "authority_changed");
+  assert.equal(terminal?.attrs?.authority_reason, "destination_not_member");
+
+  // Batch: the per-destination event carries it.
+  await addHuman(room.id, owner.id);
+  sink.clear();
+  leaveRoomAtCommit();
+  const batch = await fetch(`${app.baseUrl}/api/messages/forward`, {
+    method: "POST",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ destinationChannelIds: [room.id], sourceMessageIds: [sourceMessage.id], requestId: randomUUID() }),
+  });
+  assert.equal(batch.status, 200, await batch.clone().text());
+  const batchBody = await batch.json() as { results: Array<{ status: string; code?: string }> };
+  assert.deepEqual(batchBody.results.map((result) => [result.status, result.code]), [["failed", "forward_failed"]]);
+  const [failed] = await waitForRequestSpans(() => forwardSpanEvents("server.http.request", "messages.forward.destination.failed"));
+  assert.deepEqual(failed?.attrs, {
+    route_family: "message_forward",
+    phase: "persist_broadcast",
+    code: "forward_failed",
+    stable_code: "authority_changed",
+    error_class: "ForwardPersistenceError",
+    authority_reason: "destination_not_member",
+  });
+
+  // A joint member removed at commit, in a batch: refused as before, and now traced.
+  const peerOwner = await seedUser("fwdauthreason-peer-owner");
+  const peerServer = await createServer("Forward authority reason peer", `fwdauthreason-peer-${randomUUID().slice(0, 8)}`, peerOwner.id);
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, peerServer.id));
+  const joint = await seedJointChannel({
+    name: `fwdauthreason-${randomUUID().slice(0, 6)}`,
+    serverIds: [server.id, peerServer.id],
+    createdByUserId: owner.id,
+  });
+  const hostProjection = joint.projections[0]!;
+  await addHuman(hostProjection.id, owner.id);
+  sink.clear();
+  writerFence.beforeNext = async () => {
+    const [departure] = await getDb().insert(jointMembershipDepartures).values({
+      jointChannelId: joint.jointChannelId,
+      serverId: server.id,
+      localChannelId: hostProjection.id,
+    }).returning();
+    await getDb().insert(jointMembershipRemovals).values({ departureId: departure!.id, userId: owner.id });
+  };
+  const jointBatch = await fetch(`${app.baseUrl}/api/messages/forward`, {
+    method: "POST",
+    headers: headers(ownerToken, server.id),
+    body: JSON.stringify({ destinationChannelIds: [hostProjection.id], sourceMessageIds: [sourceMessage.id], requestId: randomUUID() }),
+  });
+  assert.equal(jointBatch.status, 200, await jointBatch.clone().text());
+  const jointBody = await jointBatch.json() as { results: Array<{ status: string; code?: string }> };
+  assert.deepEqual(jointBody.results.map((result) => [result.status, result.code]), [["failed", "channel_access_changed"]]);
+  const [jointFailed] = await waitForRequestSpans(() => forwardSpanEvents("server.http.request", "messages.forward.destination.failed"));
+  assert.deepEqual(jointFailed?.attrs, {
+    route_family: "message_forward",
+    phase: "persist_broadcast",
+    code: "channel_access_changed",
+    stable_code: "channel_access_changed",
+    error_class: "JointChannelAccessChangedError",
+    conversation_id_hash: traceIdentityHash("conversation_id_hash", hostProjection.id),
+  });
+  assert.equal(JSON.stringify(jointFailed).includes(hostProjection.id), false);
+});
+
+test("a participant-side joint member with no channel_humans row forwards from the joint's thread; without J membership it is refused at commit", async ({ app }) => {
+  installFakeIo(app);
+  const sink = new MemoryTraceSink();
+  app.app.set("serverTracer", new BasicTracer({ sink }));
+  const { owner, server, room, sourceMessage, ownerToken } = await fixture("fwdjointsrc");
+  const hostOwner = await seedUser("fwdjointsrc-host-owner");
+  const hostServer = await createServer("Forward joint source host", `fwdjointsrc-host-${randomUUID().slice(0, 8)}`, hostOwner.id);
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, hostServer.id));
+  // The other server hosts it; this server is a participant.
+  const joint = await seedJointChannel({
+    name: `fwdjointsrc-${randomUUID().slice(0, 6)}`,
+    serverIds: [hostServer.id, server.id],
+    createdByUserId: hostOwner.id,
+  });
+  const participantProjection = joint.projections[1]!;
+  await addHuman(participantProjection.id, owner.id);
+  const root = await createMessage(joint.canonical.id, "user", owner.id, "joint plan");
+  const thread = await getOrCreateThreadForChannel(participantProjection.id, root.id, owner.id, "user");
+  const replies = [
+    await createMessage(thread.canonicalThreadChannelId, "user", owner.id, "joint reply one"),
+    await createMessage(thread.canonicalThreadChannelId, "user", owner.id, "joint reply two"),
+  ];
+  // As in production: J membership (joint_channel_members) but no
+  // channel_humans row on this server's projection.
+  await getDb().delete(channelHumans).where(and(eq(channelHumans.channelId, participantProjection.id), eq(channelHumans.userId, owner.id)));
+  const [jointMember] = await getDb().select().from(jointChannelMembers).where(and(
+    eq(jointChannelMembers.jointChannelId, joint.jointChannelId),
+    eq(jointChannelMembers.userId, owner.id),
+  ));
+  assert.ok(jointMember, "the fixture leaves the forwarder a J member");
+
+  const sourceIds = replies.map((reply) => reply.id);
+  const allowed = await forward(app.baseUrl, ownerToken, server.id, room.id, sourceIds);
+  assert.equal(allowed.status, 200, await allowed.clone().text());
+  const forwarded = (await messagesIn(room.id)).filter((message) => (message.actionMetadata as { kind?: string } | null)?.kind === "forwarded-bundle");
+  assert.equal(forwarded.length, 1);
+  // And into the joint channel from this side, on the same J membership.
+  const into = await forward(app.baseUrl, ownerToken, server.id, participantProjection.id, [sourceMessage.id]);
+  assert.equal(into.status, 200, await into.clone().text());
+
+  // Out of J by commit (and never in channel_humans): still refused, and named.
+  writerFence.beforeNext = async () => {
+    await getDb().delete(jointChannelMembers).where(and(
+      eq(jointChannelMembers.jointChannelId, joint.jointChannelId),
+      eq(jointChannelMembers.userId, owner.id),
+    ));
+  };
+  sink.clear();
+  const refused = await forward(app.baseUrl, ownerToken, server.id, room.id, sourceIds);
+  writerFence.beforeNext = null;
+  assert.equal(refused.status, 409, await refused.clone().text());
+  assert.equal(((await refused.json()) as { code: string }).code, "authority_changed");
+  const [terminal] = await waitForRequestSpans(() => sink.getAllSpans()
+    .filter((span) => span.name === "server.message.forward")
+    .flatMap((span) => span.events)
+    .filter((event) => event.name === "messages.forward.terminal"));
+  assert.equal(terminal?.attrs?.authority_reason, "source_not_member");
+  assert.equal(
+    (await messagesIn(room.id)).filter((message) => (message.actionMetadata as { kind?: string } | null)?.kind === "forwarded-bundle").length,
+    1,
+    "nothing more is written",
+  );
 });

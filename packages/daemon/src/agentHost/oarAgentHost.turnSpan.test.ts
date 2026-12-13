@@ -148,6 +148,10 @@ test("a completed OAR turn is one daemon.runtime.turn span: outcome, counters, R
     assert.equal(first!.attrs?.output_tokens, 300);
     assert.equal(first!.attrs?.cache_read_tokens, 200);
     assert.equal(first!.events[0]?.name, "daemon.turn.started");
+    // The same send in the turn's activity summary (the profile's "Recent activity"), as on the legacy host.
+    await until(() => turnSummaryEntries(h).length === 1, "first turn summary");
+    assert.equal(turnSummaryEntries(h)[0]!.summary.messagesSent, 1);
+    assert.equal(turnSummaryEntries(h)[0]!.summary.lastReplyMessageId, "m-sent");
     assert.ok(first!.events.some((event) => event.name === "runtime.event.received" && event.attrs?.kind === "tool_call_started"));
 
     // A delivery to the idle agent is the next turn: its own span, its message, and its share of the session's totals.
@@ -167,6 +171,53 @@ test("a completed OAR turn is one daemon.runtime.turn span: outcome, counters, R
     assert.equal(second.attrs?.cache_read_tokens, 100);
     trace.assertEachEndedOnce();
   } finally {
+    await h.cleanup();
+  }
+});
+
+// #wg-worker-agent:#3: the span names what the turn handled, the message that
+// started it and one steered in while it ran, as conversation and task ids.
+test("the turn span lists the conversations and tasks delivered into the turn, a steer's too, ids only", async () => {
+  const trace = recordingTracer();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let turns = 0;
+  const h = await harness({
+    turn: async (t) => { turns += 1; if (turns === 1) await gate; t.say("done"); },
+    deps: {
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "grok",
+        installation: { kind: "available", via: "bundled" },
+        options: { cwd: ctx.workingDirectory, systemPrompt: ctx.standingPrompt },
+        busyDelivery: "now",
+      }),
+    },
+  });
+  h.host.setTracer(trace.tracer);
+  try {
+    await h.host.start(request({ wakeMessage: message("m-1", { channel_id: "11111111-1111-4111-8111-111111111111", channel_name: "eng-name", content: "secret one" }) }));
+    await until(() => h.inputs.length === 1, "first turn running");
+    const task = message("m-2", {
+      channel_id: "33333333-3333-4333-8333-333333333333", channel_name: "task-7", channel_type: "thread",
+      parent_channel_id: "11111111-1111-4111-8111-111111111111", parent_channel_name: "eng-name", parent_channel_type: "channel",
+      task_conversation_number: 7, content: "secret two",
+    });
+    assert.equal(await h.host.deliverMessage("agent-1", task, { deliveryId: "d-2" }), true);
+    await until(() => h.events.some((event) => event.name === "daemon.agent.oar.delivery" && event.attrs.outcome === "steered"), "steered");
+    release();
+    await until(() => trace.turns().length === 1, "turn span ended");
+    const attrs = trace.turns()[0]!.attrs ?? {};
+    assert.equal(attrs.turn_input_count, 2);
+    assert.equal(attrs.turn_targets, "channel:11111111-1111-4111-8111-111111111111,task:11111111-1111-4111-8111-111111111111#7");
+    assert.equal(attrs.turn_task_refs, "11111111-1111-4111-8111-111111111111#7");
+    assert.equal(attrs.turn_targets_capped, false);
+    // What started the turn is unchanged: only the wake message's conversation.
+    assert.equal(attrs.messages_count, 1);
+    const text = JSON.stringify(attrs);
+    assert.equal(text.includes("secret"), false);
+    assert.equal(text.includes("eng-name"), false);
+  } finally {
+    release();
     await h.cleanup();
   }
 });
@@ -643,6 +694,31 @@ test("steered multi-prompt turn summary includes the final warm usage, not only 
     assert.equal(second.tokens?.input, 500);
     assert.equal(second.tokens?.output, 200);
     assert.equal(second.tokens?.cacheRead, 4_500);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test("ActivityTurnSummary carries the runtime's context reading (usage.context) and its window, for agent usage", async () => {
+  const h = await harness({
+    turn: async (t) => {
+      await t.tool("shell", "echo hi", () => "hi");
+      t.say("done");
+    },
+  });
+  try {
+    // The scripted runtime reads its context as all input and output so far, in a 200,000-token window.
+    await h.host.start(request({ wakeMessage: message("m-1") }));
+    await until(() => turnSummaryEntries(h).length === 1, "first turn summary");
+    const first = turnSummaryEntries(h)[0]!.summary.tokens;
+    assert.equal(first?.contextUsed, (first?.input ?? 0) + (first?.output ?? 0));
+    assert.equal(first?.contextWindow, 200_000);
+
+    await h.host.deliverMessage("agent-1", message("m-2"), { deliveryId: "d-2" });
+    await until(() => turnSummaryEntries(h).length === 2, "second turn summary");
+    const second = turnSummaryEntries(h)[1]!.summary.tokens;
+    assert.ok((second?.contextUsed ?? 0) > (first?.contextUsed ?? 0), "the second turn reads the grown context");
+    assert.equal(second?.contextWindow, 200_000);
   } finally {
     await h.cleanup();
   }

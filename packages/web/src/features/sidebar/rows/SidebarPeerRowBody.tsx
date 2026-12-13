@@ -1,13 +1,14 @@
 import { SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemSubtitle, SidebarItemTitle } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
-import { AtSign, Lock, Pencil } from "lucide-react";
+import { AtSign, Pencil } from "lucide-react";
+import { PrivateIcon } from "@botiverse/ricons";
 import { AgentLoungeIcon } from "../../../components/agent/agentLounge";
 import Tooltip from "../../../components/ui/Tooltip";
 import { getDmUnreadIndicatorState } from "../../../utils/channelUnreadIndicator";
 import { useAppearanceStore } from "../../../store/appearanceStore";
 import { QuietUnreadDot } from "../../../components/layout/QuietUnreadDot";
-import { SIDEBAR_ROW_TRAILING_CLASS } from "./sidebarRowClasses";
+import { SIDEBAR_ROW_CONTENT_CLASS, SIDEBAR_ROW_DESCRIPTION_CLASS, SIDEBAR_ROW_MARKS_CLASS, SIDEBAR_ROW_TRAILING_CLASS } from "./sidebarRowClasses";
 import { SidebarActivityMutedMark } from "./SidebarActivityMutedMark";
 import { SidebarBrowserInUseMark } from "./SidebarBrowserInUseMark";
 import type { SidebarBrowserInUse } from "./SidebarBrowserInUseMark";
@@ -61,58 +62,71 @@ export function SidebarPeerRowBody({ avatar, displayName, nameBadge, description
   // Muted unread is a grey mono number (`.rf-count`), not the pink badge.
   const { showQuietUnreadCount, showMarkedUnreadDot } = getDmUnreadIndicatorState({ unread, markedUnread, activityMuted });
   const UnreadCount = showQuietUnreadCount ? SidebarItemMeta : SidebarItemCount;
+  // No count and no dot: the agent's meta, after the draft pencil.
+  const showsMeta = unread <= 0 && !showMarkedUnreadDot;
+  // First in the trailing column: before the count / dot / pencil and the agent meta.
+  const marks = (
+    <>
+      <SidebarBrowserInUseMark inUse={browserInUse} />
+      {mentioned && (
+        <Tooltip content={formatMessage({ id: "layout.sidebar.mentionedYouTitle" })}>
+          <SidebarItemIndicator
+            data-slot="sidebar-item-indicator"
+            role="img"
+            data-testid="sidebar-agent-mention-marker"
+            aria-label={formatMessage({ id: "layout.sidebar.mentionedYouAria" })}
+          >
+            <AtSign />
+          </SidebarItemIndicator>
+        </Tooltip>
+      )}
+    </>
+  );
   return (
     <>
       {avatar}
-      <SidebarItemContent>
+      <SidebarItemContent className={SIDEBAR_ROW_CONTENT_CLASS}>
         {/* Unread is the row's `tone="unread"` (raft-ui SidebarItem): a 700 name. */}
         <SidebarItemTitle className={nameBadge ? "min-w-[3ch]" : undefined}>{displayName}</SidebarItemTitle>
         {nameBadge}
         {activityMuted && <SidebarActivityMutedMark />}
-        {showDescription && description ? <SidebarItemSubtitle data-sidebar-row-description="">{description}</SidebarItemSubtitle> : null}
+        {showDescription && description ? <SidebarItemSubtitle className={SIDEBAR_ROW_DESCRIPTION_CLASS} data-sidebar-row-description="">{description}</SidebarItemSubtitle> : null}
       </SidebarItemContent>
-      <span className={SIDEBAR_ROW_TRAILING_CLASS}>
-        {/* First in the trailing column: before the count / dot / pencil and the agent meta. */}
-        <SidebarBrowserInUseMark inUse={browserInUse} />
-        {mentioned && (
-          <Tooltip content={formatMessage({ id: "layout.sidebar.mentionedYouTitle" })}>
-            <SidebarItemIndicator
-              data-slot="sidebar-item-indicator"
-              role="img"
-              data-testid="sidebar-agent-mention-marker"
-              aria-label={formatMessage({ id: "layout.sidebar.mentionedYouAria" })}
-            >
-              <AtSign />
-            </SidebarItemIndicator>
-          </Tooltip>
-        )}
-        {unread > 0 && dmSideUnread !== undefined && loungeSideUnread !== undefined ? (
-          dmSideUnread > 0 || loungeSideUnread > 0 ? (
-            <>
-              {dmSideUnread > 0 && <SideCount Count={UnreadCount} side="private" count={dmSideUnread} />}
-              {loungeSideUnread > 0 && <SideCount Count={SidebarItemCount} side="lounge" count={loungeSideUnread} />}
-            </>
-          ) : (
-            <NoSideCount Count={UnreadCount} count={unread} />
-          )
-        ) : unread > 0 ? (
-          <UnreadCount>
-            {/* Stryker disable all: pre-existing unread cap is outside the workspace mutation corpus. */}
-            {unread > 99 ? "99+" : unread}
-            {/* Stryker restore all */}
-          </UnreadCount>
-        ) : showMarkedUnreadDot ? (
-          <QuietUnreadDot
-            data-testid="sidebar-marked-unread-dot"
-            aria-label={formatMessage({ id: "layout.sidebar.markedUnreadAria" })}
-          />
-        ) : (
-          <>
+      {showsMeta ? (
+        <>
+          {/* The marks beside the meta never shrink: the meta (an agent's status) gives way, never them. */}
+          <span className={SIDEBAR_ROW_MARKS_CLASS}>
+            {marks}
             {hasDraft && <SidebarItemMetaIcon><Pencil /></SidebarItemMetaIcon>}
-            {agentMeta}
-          </>
-        )}
-      </span>
+          </span>
+          <span className={SIDEBAR_ROW_TRAILING_CLASS}>{agentMeta}</span>
+        </>
+      ) : (
+        <span className={SIDEBAR_ROW_TRAILING_CLASS}>
+          {marks}
+          {unread > 0 && dmSideUnread !== undefined && loungeSideUnread !== undefined ? (
+            dmSideUnread > 0 || loungeSideUnread > 0 ? (
+              <>
+                {dmSideUnread > 0 && <SideCount Count={UnreadCount} side="private" count={dmSideUnread} />}
+                {loungeSideUnread > 0 && <SideCount Count={SidebarItemCount} side="lounge" count={loungeSideUnread} />}
+              </>
+            ) : (
+              <NoSideCount Count={UnreadCount} count={unread} />
+            )
+          ) : unread > 0 ? (
+            <UnreadCount>
+              {/* Stryker disable all: pre-existing unread cap is outside the workspace mutation corpus. */}
+              {unread > 99 ? "99+" : unread}
+              {/* Stryker restore all */}
+            </UnreadCount>
+          ) : (
+            <QuietUnreadDot
+              data-testid="sidebar-marked-unread-dot"
+              aria-label={formatMessage({ id: "layout.sidebar.markedUnreadAria" })}
+            />
+          )}
+        </span>
+      )}
     </>
   );
 }
@@ -125,7 +139,7 @@ const capUnread = (count: number) => (count > 99 ? "99+" : count);
  */
 function SideCount({ Count, side, count }: { Count: typeof SidebarItemCount; side: "private" | "lounge"; count: number }) {
   const { formatMessage } = useIntl();
-  const Icon = side === "private" ? Lock : AgentLoungeIcon;
+  const Icon = side === "private" ? PrivateIcon : AgentLoungeIcon;
   return (
     <Count data-testid={`sidebar-agent-unread-${side}`}>
       <span className="inline-flex items-center gap-0.5 [&>svg]:size-3 [&>svg]:shrink-0">

@@ -27,7 +27,8 @@ test("formatProfile renders agent computer context prominently", () => {
     deletedAt: null,
   });
 
-  assert.match(formatted, /Computer: dev-machine \(machine-1\)/);
+  // `machine-1` is no Computer id (a UUID), so it stands as a text under its label, like the name.
+  assert.match(formatted, /\n- Computer ID:\n {2}│ machine-1\n- Computer name:\n {2}│ dev-machine\n- Hostname: /);
   assert.match(formatted, /Role: member/);
   assert.match(formatted, /Hostname: mbp\.local/);
   assert.match(formatted, /Daemon: v1\.2\.3/);

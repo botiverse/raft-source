@@ -149,19 +149,19 @@ export function buildRuntimeSupportMatrixMdx(): string {
     "",
     "# Runtime Support Matrix",
     "",
-    "> **Note:** What an agent can actually do on your Computer depends on your Computer version, installed CLI version, and server settings. **Always treat the runtime picker hint on your Computer as the authoritative answer for that machine.** This page lists the canonical defaults.",
+    "> **Note:** What an agent can actually do on your Computer depends on your Computer version, installed CLI version, and server settings. **Always treat the runtime picker hint in Raft as the authoritative answer for that machine.** This page lists the canonical defaults.",
     "",
     "## Picker capabilities",
     "",
-    "These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability.",
+    "These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability. Experimental flag-gated runtimes (`Bottega`, `Muse Code`, `Devin CLI`) appear only on servers where they are enabled; `Devin CLI` is restricted to internal trial servers until compaction reporting or bounded prompt re-send is wired (a Devin session can drop its initial standing prompt after compaction).",
     "",
     "| Runtime | Mid-turn steering | Sub-agents | Compaction events | Default badge |",
     "| --- | --- | --- | --- | --- |",
     ...pickerActiveRows,
     "",
-    "## Deprecated runtimes",
+    "## Retired runtimes",
     "",
-    "Deprecated runtimes are hidden from new-agent selectors and show only their deprecated label (no limitation hint or `Limited` badge). Kept for existing agents:",
+    "Retired runtimes are hidden from new-agent selectors and no longer start: existing agents on them hold unread messages until switched to another runtime in the agent's settings (workspace files and `MEMORY.md` are kept):",
     "",
     "| Runtime | Mid-turn steering | Sub-agents | Compaction events |",
     "| --- | --- | --- | --- |",
@@ -191,7 +191,9 @@ export function buildInternalRuntimeSupportMatrixMd(): string {
     const byHost = RUNTIME_RAFT_CAPABILITIES_BY_HOST[runtime.id] ?? {};
     const alternateHost: RuntimeCapabilityHostRoute = defaultHost === "oar" ? "legacy" : "oar";
     const alternateRecord = byHost[alternateHost];
-    const note = isOarOnlyRuntime(runtime.id)
+    const note = runtime.id === "devin"
+      ? "OAR-only; internal trial only (`agent_runtime_oar_devin` goes no wider than internal servers until OAR reports compaction or Raft re-sends the standing prompt on a bound)"
+      : isOarOnlyRuntime(runtime.id)
       ? "OAR-only"
       : alternateRecord
         ? `Alternate route: \`${alternateHost}\``
@@ -258,9 +260,9 @@ export function buildInternalRuntimeSupportMatrixMd(): string {
     "| --- | --- | --- | --- | --- | --- | --- |",
     ...alternateRouteRows,
     "",
-    "## Deprecated runtimes",
+    "## Retired / deprecated runtimes",
     "",
-    "Deprecated runtimes are hidden from new-agent selectors and show only their deprecated label (no limitation hint or `Limited` badge). Kept for existing agents:",
+    "Retired runtimes (`kimi`, `gemini`, `copilot`) are hidden from new-agent selectors and refused at start (`runtime_retired`) until switched; deprecated `pi-sdk` (`Pi (Legacy SDK)`) stays hidden from new/switch selectors while remaining editable and launchable for migrated legacy agents:",
     "",
     "| Runtime | Mid-turn steering | Sub-agents | Compaction events | Per-turn tokens | Account usage read | Quota detection |",
     "| --- | --- | --- | --- | --- | --- | --- |",

@@ -8,8 +8,11 @@ import type { ListingDialogKind } from "./useDiscoverDetail";
 import { mcpAppTabsFor } from "./mcpAppTabs";
 import type { McpAppTab } from "./mcpAppTabs";
 
-/** A Raft App's listing: its details, or the install confirmation a card's Add opened. */
-export type ListingDialog = { kind: ListingDialogKind; listing: ConnectedAppListing };
+/**
+ * A Raft App's listing: its details, or the install confirmation a card's Add opened. `confirming`: its details'
+ * Add opened that same confirmation over them (Cancel goes back to the details; #wg-apps-ux:#24).
+ */
+export type ListingDialog = { kind: ListingDialogKind; listing: ConnectedAppListing; confirming?: boolean };
 
 /**
  * The one App whose details are open on the Apps page (or in Settings ›
@@ -165,6 +168,15 @@ export function useAppDetailFromAddress({
     }
     if (openDetail?.kind === "listing" && (openDetail.dialog.listing.id === target.id || openDetail.dialog.listing.clientId === target.id)) return;
     if (!loaded) return;
+    // A Marketplace link to an App this Server has: its installed detail (#wg-apps-ux:#24), at its own address.
+    const added = installedApps.find((entry) => entry.id === target.id || entry.clientId === target.id);
+    if (added) {
+      onInstalledShown();
+      setOpenDetail({ kind: "installed", app: added, fromLink: false });
+      if (addressed) openAddress({ kind: "installed", id: added.id }, { replace: true });
+      else leaveAddress();
+      return;
+    }
     const listing = listings.find((entry) => entry.id === target.id || entry.clientId === target.id);
     if (!listing) {
       leave();

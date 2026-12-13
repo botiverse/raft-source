@@ -331,3 +331,126 @@ export function sameArtifactCommentPlace(a: unknown, b: unknown): boolean {
 export function sameArtifactAnchor(a: AgentApiArtifactCommentAnchor | null | undefined, b: AgentApiArtifactCommentAnchor | null | undefined): boolean {
   return !!a && !!b && JSON.stringify(a) === JSON.stringify(b);
 }
+
+// ---- The frames writing (#wg-ax:#104): a comment's place with no text of
+// someone else's on a line of Raft's. `where` holds only what Raft words from
+// closed values (the kind, line numbers, an element's tag, a place's name);
+// the selector, the section, the region, the page and the text the anchor
+// quotes are each a text of the page's or the commenter's, printed under a
+// label line behind `  │ ` (rowText.ts), unchanged but for a cut Raft notes.
+
+/** One text of a comment's place: `label` names it (`selector`), `cut` when Raft cut it short. */
+export interface ArtifactCommentPlaceText { label: string; text: string; cut?: boolean }
+
+export interface ArtifactCommentPlaceTexts {
+  /** The place in Raft's words, closed values only (`lines 12-14`, `element <h2>`, `the whole artifact`); null when the anchor names none. */
+  where: string | null;
+  texts: ArtifactCommentPlaceText[];
+}
+
+const TEXT_ROW_LABELS: Record<ArtifactAnchorTextSource, string> = { page: "page text", file: "file text", comment: "anchor text" };
+
+/** A text as it is, at most `max` characters (never half of a character pair); null when it is no text or blank. */
+function placeText(label: string, value: unknown, max: number): ArtifactCommentPlaceText | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const chars = Array.from(value);
+  return chars.length > max ? { label, text: chars.slice(0, max).join(""), cut: true } : { label, text: value };
+}
+
+/** A section's headings as Porthole cleans them, outermost first, one a line, each at most its limit (as today's writing cuts them); the region. */
+function sectionTexts(data: Record<string, unknown>): ArtifactCommentPlaceText[] {
+  const context = data.context;
+  if (typeof context !== "object" || context === null || Array.isArray(context)) return [];
+  const { headings, region } = context as { headings?: unknown; region?: unknown };
+  const chain = (Array.isArray(headings) ? headings : [])
+    .flatMap((heading) => (typeof heading === "string" ? [cleanArtifactAnchorContextText(heading)] : []))
+    .flatMap((heading) => { const kept = placeText("section", heading, ARTIFACT_ANCHOR_CONTEXT_LIMITS.heading); return kept ? [kept] : []; })
+    .slice(-ARTIFACT_ANCHOR_CONTEXT_LIMITS.headings);
+  const named = placeText("region", typeof region === "string" ? cleanArtifactAnchorContextText(region) : null, ARTIFACT_ANCHOR_CONTEXT_LIMITS.region);
+  return [
+    ...(chain.length > 0 ? [{ label: "section", text: chain.map((heading) => heading.text).join("\n"), ...(chain.some((heading) => heading.cut) ? { cut: true } : {}) }] : []),
+    ...(named ? [named] : []),
+  ];
+}
+
+/** An element's tag as a line of Raft's may print it: a lower-case name of letters, digits and `-`, at most 32 characters. */
+const PLACE_TAG = /^[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * An annotation's place for a line of Raft's: its kind in Raft's words and
+ * the element's tag (annotationPlace's, read from the page's own label or
+ * selector) only when it is a tag by PLACE_TAG; any other tag is the page's
+ * text, quoted under `element:`.
+ */
+function annotationPlaceTexts(data: Record<string, unknown>): { where: string; texts: ArtifactCommentPlaceText[] } {
+  const css = selectorText(selector(data, "CssSelector")?.value);
+  const lastStep = css === null ? null : css.split(">").pop()!.trim();
+  const element = data.kind === "element";
+  const tag = element ? tagOf(typeof data.label === "string" ? data.label : null) ?? tagOf(lastStep) : tagOf(lastStep);
+  const kind = element ? "element" : "selected text";
+  if (tag === null) return { where: kind, texts: [] };
+  if (PLACE_TAG.test(tag)) return { where: element ? `element <${tag}>` : `selected text in <${tag}>`, texts: [] };
+  return { where: kind, texts: [{ label: "element", text: tag }] };
+}
+
+/**
+ * artifactCommentView for the frames writing: the same place, its closed
+ * part in `where` and each text someone else wrote in `texts` (in the order
+ * selector, section, region, page, then what the anchor quotes). Null when
+ * the comment has no place and quotes nothing.
+ */
+export function artifactCommentPlaceTexts(comment: { path: string | null; anchor?: AgentApiArtifactCommentAnchor | null; place?: unknown }): ArtifactCommentPlaceTexts | null {
+  const anchor = comment.path ? comment.anchor : null;
+  let where: string | null = null;
+  const texts: ArtifactCommentPlaceText[] = [];
+  const quotes: ArtifactCommentPlaceText[] = [];
+  const quote = (source: ArtifactAnchorTextSource, ...values: unknown[]): void => {
+    for (const value of values) {
+      const entry = placeText(TEXT_ROW_LABELS[source], value, ARTIFACT_ANCHOR_TEXT_SHOWN);
+      if (entry) quotes.push(entry);
+    }
+  };
+  if (anchor && typeof anchor.data === "object" && anchor.data !== null) {
+    const data = anchor.data as Record<string, unknown>;
+    switch (anchor.type) {
+      case "lines":
+        where = range(data, "line", "lines");
+        quote("file", data.quote);
+        break;
+      case "csv-rows":
+        where = range(data, "row", "rows");
+        quote("file", data.quote);
+        break;
+      case "annotation": {
+        const place = annotationPlaceTexts(data);
+        where = place.where;
+        texts.push(...place.texts);
+        const css = placeText("selector", selector(data, "CssSelector")?.value, SELECTOR_SHOWN);
+        if (css) texts.push(css);
+        texts.push(...sectionTexts(data));
+        const exact = selector(data, "TextQuoteSelector")?.exact;
+        quote("page", typeof exact === "string" && exact.trim() !== "" ? exact : data.kind === "element" ? labelWords(data.label) : data.label);
+        break;
+      }
+      case "page": {
+        const name = typeof data.name === "string" && ARTIFACT_PAGE_ANCHOR_NAME.test(data.name) ? data.name : null;
+        where = name ? `place ${name}, named by the page` : "a place the page names";
+        quote("page", data.label, data.quote);
+        break;
+      }
+      default: {
+        const type = typeof anchor.type === "string" ? typeName(anchor.type) : null;
+        where = type ? `${type} anchor` : null;
+        const given = typeof data.quote === "string" && data.quote.trim() !== "" ? data.quote : data.text;
+        quote("comment", data.label, given === data.label ? null : given);
+      }
+    }
+  }
+  const page = artifactCommentPlaceText(comment.place, comment.path);
+  if (page !== null) {
+    if (where === null && quotes.length === 0) where = comment.path ? WHOLE_FILE : WHOLE_ARTIFACT;
+    texts.push({ label: "page", text: page });
+  }
+  if (where === null && texts.length === 0 && quotes.length === 0) return null;
+  return { where, texts: [...texts, ...quotes] };
+}

@@ -244,7 +244,8 @@ test("task:updated socket handler refreshes DM thread surfaces outside taskStore
     });
 
     assert.deepEqual(useTaskStore.getState().tasks, [], "DM task should stay outside the current task list");
-    assert.deepEqual(useTaskStore.getState().serverTasks, [], "DM task should stay outside server-wide task list");
+    // The Tasks board lists the reader's own DM tasks (#triage:#726): a DM task update reaches only its participants.
+    assert.deepEqual(useTaskStore.getState().serverTasks.map((task) => task.id), ["task-34"], "DM task joins the server-wide task list");
     const taskMetadata = useTaskStore.getState().taskMetadataByMessageId["dm-parent-message-1"];
     assert.equal(taskMetadata?.status, "closed");
     assert.equal(taskMetadata?.claimedByName, "Cody");

@@ -172,3 +172,13 @@ export function summarizeAttachmentPreviewResponse(response: AttachmentPreviewRe
     ? { status: "ok", data: summary }
     : { status: "ok", data: summary, truncated: response.truncated };
 }
+
+/**
+ * `GET /attachments/:id/video-info`: what the web player needs from a video file that the
+ * browser doesn't report. `frameRate` is the video track's frames per second read from the
+ * container (MP4/MOV `stts`, WebM DefaultDuration), or null when the file doesn't say or isn't
+ * a video. New fields are added, never renamed.
+ */
+export interface AttachmentVideoInfoResponse {
+  frameRate: number | null;
+}

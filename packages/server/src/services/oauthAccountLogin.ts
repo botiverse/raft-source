@@ -22,7 +22,6 @@
 import { randomBytes } from "node:crypto";
 import {
   currentDate,
-  isSafeOAuthReturnUrl,
   RAFT_OAUTH_SCOPE_CATALOG,
   RAFT_OAUTH_SCOPES_SUPPORTED,
 } from "@botiverse/raft-shared";
@@ -71,7 +70,8 @@ import {
   type OAuthAuthorizationApprovalSource,
   type OAuthUserConsentSource,
 } from "./oauthService";
-import { oauthClientHasKey } from "./oauthClientKeys";
+import { oauthClientHasKey, tokenIssuedClientKey } from "./oauthClientKeys";
+import { lockReturnUrlForCode, matchRegisteredReturnUrl, readReturnUrlList } from "./oauthClientReturnUrls";
 import { endAppCardExecutorsForPerson, listAppCardExecutorApps } from "./appCardExecutors";
 
 /** A live account-mode token: a person's, for one App, on no Server. */
@@ -81,7 +81,10 @@ export interface OAuthAccountAccessTokenIdentity {
   principalType: "human";
   scopes: string[];
   clientRecordId: string;
+  /** The App's current client id. */
   clientKey: string;
+  /** The client id the token was issued under (tokenIssuedClientKey): userinfo's `client_id`. */
+  issuedClientKey: string;
   clientName: string;
   humanId: string;
   humanName: string;
@@ -120,6 +123,7 @@ export type AccountLoginGateSurface =
   | "membership_event"
   | "installation_member_role"
   | "installation_server_info"
+  | "installation_server_admins"
   | "account_login_status";
 
 const ACCOUNT_LOGIN_GATE_SURFACES: ReadonlySet<string> = new Set<AccountLoginGateSurface>([
@@ -135,6 +139,7 @@ const ACCOUNT_LOGIN_GATE_SURFACES: ReadonlySet<string> = new Set<AccountLoginGat
   "membership_event",
   "installation_member_role",
   "installation_server_info",
+  "installation_server_admins",
   "account_login_status",
 ]);
 
@@ -400,6 +405,7 @@ export async function getAccountIdentityByAccessToken(
     revokedAt: oauthAccessTokens.revokedAt,
     clientRecordId: oauthClients.id,
     clientKey: oauthClients.clientId,
+    issuedClientKey: tokenIssuedClientKey(),
     clientName: oauthClients.name,
     clientLoginMode: oauthClients.loginMode,
     accountLoginSuspendedAt: oauthClients.accountLoginSuspendedAt,
@@ -447,6 +453,7 @@ export async function getAccountIdentityByAccessToken(
     scopes: row.scopes,
     clientRecordId: row.clientRecordId,
     clientKey: row.clientKey,
+    issuedClientKey: row.issuedClientKey,
     clientName: row.clientName,
     humanId: row.humanId,
     humanName: row.humanName,
@@ -845,7 +852,10 @@ export async function issueAccountAuthorizationCode(input: {
   }
   if (input.serverHinted) throw new OAuthRootIssuerRequiredError();
 
-  if (!client.returnUrl || !isSafeOAuthReturnUrl(client.returnUrl) || input.returnUrl.trim() !== client.returnUrl) {
+  // One of the App's return URLs, exactly (oauthClientReturnUrls.ts); this login always names one.
+  const registeredReturnUrls = await readReturnUrlList(db, { id: client.clientRecordId, returnUrl: client.returnUrl });
+  const matchedReturnUrl = matchRegisteredReturnUrl(registeredReturnUrls, input.returnUrl);
+  if (matchedReturnUrl === "mismatch" || matchedReturnUrl === null) {
     await integrationAuditService.recordIntegrationAuditEventBestEffort({
       serverId: null,
       clientId: client.clientRecordId,
@@ -862,7 +872,7 @@ export async function issueAccountAuthorizationCode(input: {
     });
     throw new Error("returnUrl does not match registered OAuth client");
   }
-  const registeredReturnUrl: string = client.returnUrl;
+  const registeredReturnUrl: string = matchedReturnUrl;
 
   const requestedScopes = input.scopes === undefined || input.scopes === null
     ? ["openid", "profile"]
@@ -878,6 +888,8 @@ export async function issueAccountAuthorizationCode(input: {
   }
 
   const created = await db.transaction(async (tx) => {
+    // The URL is still listed, under a share lock an edit removing it waits on.
+    await lockReturnUrlForCode(tx, { clientId: client.clientRecordId, returnUrl: registeredReturnUrl });
     const [request] = await tx.insert(oauthAccessRequests).values({
       serverId: null,
       principalType: "human",
@@ -982,7 +994,7 @@ export interface AccountAccessExchange {
 export async function exchangeAccountAccessRequest(
   tx: DatabaseTransaction,
   request: typeof oauthAccessRequests.$inferSelect,
-  input: { now: Date; resource?: unknown },
+  input: { now: Date; resource?: unknown; issuedClientKey?: string },
 ): Promise<AccountAccessExchange> {
   const { now } = input;
   if (request.status === "pending") throw new Error("authorization_pending");
@@ -1034,6 +1046,7 @@ export async function exchangeAccountAccessRequest(
     requestId: request.id,
     grantId: null,
     issuedBySessionFamilyId: request.approverSessionFamilyId,
+    issuedClientKey: input.issuedClientKey || null,
     tokenHash: hashSecret(rawToken),
     scopes,
     resource: null,

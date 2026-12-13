@@ -2,10 +2,10 @@ import { useCallback, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuSeparator, ContextMenuShortcut,
-  ContextMenuSubmenu, ContextMenuSubmenuTrigger,
+  ContextMenuSubmenu, ContextMenuSubmenuTrigger, toast,
 } from "@botiverse/raft-ui";
 import { OpenInNewWindowIcon } from "@botiverse/ricons";
-import { Archive, DoorOpen, X, Pin, PinOff, Bell, BellOff, Check, FolderInput, FolderPlus, ListChecks } from "lucide-react";
+import { Archive, Copy, DoorOpen, X, Pin, PinOff, Bell, BellOff, Check, FolderInput, FolderPlus, ListChecks } from "lucide-react";
 import { chatNewWindowShortcutMessageId, useChatObjectWindowEnabled } from "../../objectWindows";
 import { canToggleActivityMute } from "../../../store/channelDomain";
 import { authorityAllows } from "../../../store/channelAuthorityStore";
@@ -20,6 +20,7 @@ import DismissBackdrop from "../../../components/ui/DismissBackdrop";
 import { SidebarReadToggleMenuItem } from "../../../components/layout/SidebarReadToggleMenuItem";
 import { MoveToSectionMenuItem } from "../../../components/layout/MoveToSectionMenuItem";
 import { hasSidebarPinnedRef } from "../../../utils/sidebarPinnedRefs";
+import { copyTextToClipboard } from "../../../utils/clipboard";
 import { stopSidebarContextMenuPropagation } from "../sidebarContextMenu";
 import { pinnedRefForDmChannel } from "../sidebarDisplayItems";
 import type { SidebarLoungeEntry } from "../sidebarDisplayItems";
@@ -77,6 +78,20 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
   const moveToSectionOpen = ctxMenu !== null && moveToSectionOpenIn === ctxMenu;
   const setMoveToSectionOpen = useCallback((open: boolean) => setMoveToSectionOpenIn(open ? ctxMenu : null), [ctxMenu]);
   const openMoveToSection = useCallback(() => setMoveToSectionOpenIn(ctxMenu), [ctxMenu]);
+  // Copy channel name: the bare name a `#name` ref targets on this server (`launch-week`, not `#launch-week`), so it
+  // can be handed to an agent or the CLI here as is (a joint channel may go by another name on the other server).
+  // Only a channel (public, private, joint) with a name has one; a DM's row has no item (a Lounge has its own menu).
+  const ctxChannelName = ctxMenu?.type === "channel" && ctxChannel && ctxChannel.name
+    && (ctxChannel.type === "channel" || ctxChannel.type === "private" || ctxChannel.type === "joint")
+    ? ctxChannel.name
+    : null;
+  const copyContextChannelName = useCallback(() => {
+    if (!ctxChannelName) return;
+    clearCtxMenu();
+    void copyTextToClipboard(ctxChannelName, formatMessage)
+      .then(() => { toast.success(formatMessage({ id: "layout.sidebar.channelNameCopied" })); })
+      .catch(() => { toast.error(formatMessage({ id: "message.chatPanel.clipboardBlocked" })); });
+  }, [clearCtxMenu, ctxChannelName, formatMessage]);
 
   // `alsoLounge`: the Lounge an agent's row also stands for; it counts and is read as the row shows it.
   const renderReadToggleAction = (channelId: string, hasUnread: boolean, includeThreads = false, alsoLounge?: SidebarLoungeEntry) => (
@@ -226,10 +241,16 @@ export function SidebarRowContextMenu({ data, view, sync, items, menuActions }: 
                 {renderReadToggleAction(ctxMenu.id, hasUnread, channel?.joined === true)}
                 {contextNotificationLevelAction}
                 {contextActivityMuteAction}
-                {openInNewWindowAction && (
+                {(openInNewWindowAction || ctxChannelName) && (
                   <>
                     <ContextMenuSeparator />
                     {openInNewWindowAction}
+                    {ctxChannelName ? (
+                      <ContextMenuItem onClick={copyContextChannelName} data-testid="sidebar-ctx-copy-channel-name">
+                        <Copy />
+                        <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.copyChannelName" })}</ContextMenuItemLabel>
+                      </ContextMenuItem>
+                    ) : null}
                   </>
                 )}
                 <ContextMenuSeparator />

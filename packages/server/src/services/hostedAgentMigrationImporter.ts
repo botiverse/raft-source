@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * The server-side "target" of a migration to Raft hosted (task #16, R4).
  *
@@ -351,7 +352,9 @@ export function startHostedAgentMigrationImporterWorker(input: {
     if (event.importSource !== HOSTED_MIGRATION_IMPORT_SOURCE) return;
     await onHostedMigrationImported(event.agentId, { orchestrator: input.orchestrator, onMigrationUpdated });
   });
+  const ready = primaryJobReady();
   const drain = async () => {
+    if (!ready()) return;
     if (stopped || running) return;
     running = true;
     try {

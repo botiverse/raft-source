@@ -143,14 +143,13 @@ test("workerRuntimes: absent while worker_v1 is off", async ({ db: _db }) => {
 test("workerRuntimes: the runtimes a new agent may take that this machine runs on its OAR host, the same in agent:start and server:features; none turned on yet", async ({ db: _db }) => {
   await createFeatureFlag({ key: WORKER_V1_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
   await createFeatureFlag({ key: AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS.claude, randomizationUnit: "server", defaultEnabled: true });
-  await createFeatureFlag({ key: AGENT_RUNTIME_OAR_FEATURE_FLAG_KEYS.pi, randomizationUnit: "server", defaultEnabled: false });
   const run = await startAndAsk("wr-on");
   try {
     const feature = run.config.workerRuntimes!;
     assert.ok(feature, "sent beside workerV1");
     assert.ok(feature.serverAllows.includes("claude"), "its flag on and the capability");
     assert.ok(feature.serverAllows.includes("codex"), "Codex needs only runtime-host:oar:codex");
-    assert.equal(feature.serverAllows.includes("pi"), false, "agent_runtime_oar_pi off: Pi runs on its legacy driver here, so no Worker");
+    assert.ok(feature.serverAllows.includes("pi"), "Pi needs only runtime-host:oar:pi (#proj-runtime:#124)");
     assert.equal(feature.serverAllows.includes("grok"), false, "no runtime-host:oar:grok on this machine");
     assert.deepEqual(feature.serverAllows, [...feature.serverAllows].sort());
     assert.deepEqual(feature.ownerTurnedOn, []);
@@ -180,10 +179,10 @@ test("workerRuntimes: a Computer without runtime-host:oar allows none", async ({
 
 test("workerRuntimes: the owner's list as the seam gives it, sorted and de-duplicated, even a runtime the Server does not allow", async ({ db: _db }) => {
   await createFeatureFlag({ key: WORKER_V1_FEATURE_FLAG_KEY, randomizationUnit: "server", defaultEnabled: true });
-  const run = await startAndAsk("wr-owner", { turnedOn: ["pi", "codex", "pi"] });
+  const run = await startAndAsk("wr-owner", { turnedOn: ["grok", "codex", "grok"] });
   try {
-    assert.deepEqual(run.config.workerRuntimes!.ownerTurnedOn, ["codex", "pi"]);
-    assert.equal(run.config.workerRuntimes!.serverAllows.includes("pi"), false, "the daemon tells the two apart: not allowed here, not the owner's to change");
+    assert.deepEqual(run.config.workerRuntimes!.ownerTurnedOn, ["codex", "grok"]);
+    assert.equal(run.config.workerRuntimes!.serverAllows.includes("grok"), false, "the daemon tells the two apart: not allowed here, not the owner's to change");
   } finally {
     await run.done();
   }
@@ -397,6 +396,26 @@ test("workerRuntimes: a rescan that adds or drops an OAR-only runtime tells that
     assert.equal(changed().length, 2, "dropped again");
   } finally {
     await orchestrator.shutdown();
+  }
+});
+
+test("workerRuntimes: the first report of a connection that carries an OAR-only runtime tells that machine to ask again; one without, nothing", async ({ db: _db }) => {
+  // #raft-airwing-1:#42: after a daemon restart, the ready carries no inventory (detection pending), so starts and
+  // the features answer saw no dsh; the first report must tell the machine, or Workers read "not allowed" for minutes.
+  for (const [slug, runtimes, expected] of [["wr-first-dsh", ["claude", "dsh"], 1], ["wr-first-plain", ["claude", "codex"], 0]] as const) {
+    const seeded = await seed(slug);
+    const orchestrator = new CapturingOrchestrator();
+    try {
+      bindMachine(orchestrator, seeded.machine.id, seeded.server.id, OAR_CAPABLE);
+      (orchestrator as any).machineConnections.get(seeded.machine.id).runtimes = null;
+      await (orchestrator as any).enqueueCapabilitiesPersist(seeded.machine.id, { runtimes: [...runtimes], runtimeVersions: {}, hostname: "h", os: "linux" });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const changed = orchestrator.sent.filter((message) => message.type === "server:features-changed");
+      assert.equal(changed.length, expected, slug);
+      if (expected === 1) assert.deepEqual(changed[0], { type: "server:features-changed", serverId: seeded.server.id, keys: ["worker_runtimes"] });
+    } finally {
+      await orchestrator.shutdown();
+    }
   }
 });
 

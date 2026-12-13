@@ -19,6 +19,10 @@
     ],
     "minimax": [
       {
+        "value": "minimax/MiniMax-M4",
+        "label": "MiniMax-M4"
+      },
+      {
         "value": "minimax/MiniMax-M3",
         "label": "MiniMax-M3"
       },
@@ -36,6 +40,10 @@
       }
     ],
     "minimax-cn": [
+      {
+        "value": "minimax-cn/MiniMax-M4",
+        "label": "MiniMax-M4"
+      },
       {
         "value": "minimax-cn/MiniMax-M3",
         "label": "MiniMax-M3"
@@ -95,14 +103,6 @@
       {
         "value": "zai-coding-cn/glm-5.3",
         "label": "GLM-5.3"
-      },
-      {
-        "value": "zai-coding-cn/glm-4.6v",
-        "label": "GLM-4.6V"
-      },
-      {
-        "value": "zai-coding-cn/glm-5.3-highspeed",
-        "label": "GLM-5.3 Highspeed"
       },
       {
         "value": "zai-coding-cn/glm-5.3-flash",
@@ -201,10 +201,6 @@
         "label": "Qwen4 Max"
       },
       {
-        "value": "qwen-token-plan/qwen4-max-preview",
-        "label": "Qwen4 Max Preview"
-      },
-      {
         "value": "qwen-token-plan/qwen3.8-max",
         "label": "Qwen3.8 Max"
       },
@@ -285,10 +281,6 @@
       {
         "value": "qwen-token-plan-cn/qwen4-max",
         "label": "Qwen4 Max"
-      },
-      {
-        "value": "qwen-token-plan-cn/qwen4-max-preview",
-        "label": "Qwen4 Max Preview"
       },
       {
         "value": "qwen-token-plan-cn/qwen3.8-max",
@@ -475,10 +467,6 @@
       {
         "value": "openrouter/anthropic/claude-sonnet-4.5",
         "label": "Anthropic: Claude Sonnet 4.5"
-      },
-      {
-        "value": "openrouter/anthropic/claude-sonnet-4.5:batch",
-        "label": "Anthropic: Claude Sonnet 4.5 (batch)"
       },
       {
         "value": "openrouter/~anthropic/claude-sonnet-latest",
@@ -701,14 +689,6 @@
         "label": "Xiaomi: MiMo-V2.6-Pro-UltraSpeed"
       },
       {
-        "value": "openrouter/google/gemini-2.5-pro",
-        "label": "Google: Gemini 2.5 Pro"
-      },
-      {
-        "value": "openrouter/nex-agi/nex-n2.5-pro",
-        "label": "Nex AGI: Nex-N2.5-Pro"
-      },
-      {
         "value": "openrouter/sakana/fugu-ultra-v2",
         "label": "Sakana: Fugu Ultra v2"
       },
@@ -727,6 +707,10 @@
       {
         "value": "openrouter/~google/gemini-pro-latest",
         "label": "Google: Gemini Pro Latest"
+      },
+      {
+        "value": "openrouter/~moonshotai/kimi-pro-latest",
+        "label": "MoonshotAI: Kimi Pro Latest"
       },
       {
         "value": "openrouter/sakana/fugu-max",
@@ -773,10 +757,6 @@
         "label": "Pareto Code Router"
       },
       {
-        "value": "openrouter/qwen/qwen3-235b-a22b-thinking-2507",
-        "label": "Qwen: Qwen3 235B A22B Thinking 2507"
-      },
-      {
         "value": "openrouter/google/gemini-3-pro-image",
         "label": "Google: Nano Banana Pro (Gemini 3 Pro Image)"
       },
@@ -803,6 +783,10 @@
       {
         "value": "openrouter/mistralai/mistral-large-2512",
         "label": "Mistral: Mistral Large 3 2512"
+      },
+      {
+        "value": "openrouter/mistralai/mistral-large-2512:batch",
+        "label": "Mistral: Mistral Large 3 2512 (batch)"
       },
       {
         "value": "openrouter/mistralai/mistral-large-2407",
@@ -841,6 +825,10 @@
         "label": "Mistral: Mistral Small 4"
       },
       {
+        "value": "openrouter/mistralai/mistral-small-2603:batch",
+        "label": "Mistral: Mistral Small 4 (batch)"
+      },
+      {
         "value": "openrouter/mistralai/devstral-2512",
         "label": "Mistral: Devstral 2 2512"
       },
@@ -857,8 +845,16 @@
         "label": "Mistral: Ministral 3 8B 2512"
       },
       {
+        "value": "openrouter/mistralai/ministral-8b-2512:batch",
+        "label": "Mistral: Ministral 3 8B 2512 (batch)"
+      },
+      {
         "value": "openrouter/mistralai/codestral-2508",
         "label": "Mistral: Codestral 2508"
+      },
+      {
+        "value": "openrouter/mistralai/codestral-2508:batch",
+        "label": "Mistral: Codestral 2508 (batch)"
       },
       {
         "value": "openrouter/mistralai/voxtral-small-24b-2507",
@@ -1003,18 +999,6 @@
       {
         "value": "openrouter/radixark/daisyrose-27b",
         "label": "RadixArk: DaisyRose 27B"
-      },
-      {
-        "value": "openrouter/unbiased/pareto-26.10",
-        "label": "Pareto 26.10"
-      },
-      {
-        "value": "openrouter/unbiased/pareto-26.10-preview",
-        "label": "Pareto 26.10 Preview"
-      },
-      {
-        "value": "openrouter/unbiased/pareto-26.9",
-        "label": "Pareto 26.9"
       },
       {
         "value": "openrouter/google/gemma-4-26b-a4b-it",
@@ -1169,6 +1153,10 @@
         "label": "OpenAI: GPT-5.4 (batch)"
       },
       {
+        "value": "openrouter/z-ai/glm-5.4",
+        "label": "Z.ai: GLM 5.4"
+      },
+      {
         "value": "openrouter/z-ai/glm-5.3",
         "label": "Z.ai: GLM 5.3"
       },
@@ -1205,10 +1193,6 @@
         "label": "Z.ai: GLM 5.2"
       },
       {
-        "value": "openrouter/z-ai/glm-5.2:batch",
-        "label": "Z.ai: GLM 5.2 (batch)"
-      },
-      {
         "value": "openrouter/openai/gpt-5.1",
         "label": "OpenAI: GPT-5.1"
       },
@@ -1229,8 +1213,8 @@
         "label": "OpenAI: GPT-5 (batch)"
       },
       {
-        "value": "openrouter/stepfun/step-5-preview",
-        "label": "StepFun: Step 5 Preview"
+        "value": "openrouter/stepfun/step-5",
+        "label": "StepFun: Step 5"
       },
       {
         "value": "openrouter/z-ai/glm-5",
@@ -1409,6 +1393,10 @@
         "label": "DeepSeek: DeepSeek V3.2 Exp"
       },
       {
+        "value": "openrouter/inclusionai/ling-3.2-air",
+        "label": "inclusionAI: Ling 3.2 Air"
+      },
+      {
         "value": "openrouter/liquid/lfm-3-1.7b",
         "label": "LiquidAI: LFM3-1.7B"
       },
@@ -1421,16 +1409,16 @@
         "label": "DeepSeek: DeepSeek V3.1 Terminus"
       },
       {
+        "value": "openrouter/inclusionai/lingsante-3.1-air-vl",
+        "label": "inclusionAI: LingSante 3.1 Air VL"
+      },
+      {
         "value": "openrouter/aion-labs/aion-3.0",
         "label": "AionLabs: Aion-3.0"
       },
       {
         "value": "openrouter/deepseek/deepseek-chat",
         "label": "DeepSeek: DeepSeek V3"
-      },
-      {
-        "value": "openrouter/inclusionai/ling-3.0-tiny",
-        "label": "inclusionAI: Ling 3.0 Tiny"
       },
       {
         "value": "openrouter/minimax/minimax-m3",
@@ -1471,10 +1459,6 @@
       {
         "value": "openrouter/moonshotai/kimi-k2.6",
         "label": "MoonshotAI: Kimi K2.6"
-      },
-      {
-        "value": "openrouter/nex-agi/nex-n2.6",
-        "label": "Nex AGI: Nex-N2.6"
       },
       {
         "value": "openrouter/liquid/lfm-2.5-24b-a2b",
@@ -1521,6 +1505,10 @@
         "label": "Meta: Muse Spark 1.1"
       },
       {
+        "value": "openrouter/amazon/ergo-1.0",
+        "label": "Amazon Ergo"
+      },
+      {
         "value": "openrouter/baidu/ernie-light-dt-1.0-intl",
         "label": "Baidu: ERNIE-Light-DT-1.0"
       },
@@ -1555,6 +1543,18 @@
       {
         "value": "openrouter/elorian/glimpse",
         "label": "Elorian: Glimpse"
+      },
+      {
+        "value": "openrouter/~google/gemini-carbon-latest",
+        "label": "Google: Gemini Carbon Latest"
+      },
+      {
+        "value": "openrouter/~google/gemini-hydrogen-latest",
+        "label": "Google: Gemini Hydrogen Latest"
+      },
+      {
+        "value": "openrouter/~google/gemini-neon-latest",
+        "label": "Google: Gemini Neon Latest"
       },
       {
         "value": "openrouter/meta/muse-ember",
@@ -1609,10 +1609,6 @@
         "label": "OpenRouter: Fusion"
       },
       {
-        "value": "openrouter/~unbiased/pareto-latest",
-        "label": "Pareto Latest"
-      },
-      {
         "value": "openrouter/qwen/qwen-plus",
         "label": "Qwen: Qwen-Plus"
       },
@@ -1649,6 +1645,10 @@
         "label": "DeepSeek: DeepSeek V4.1 Flash 1017 (batch)"
       },
       {
+        "value": "openrouter/deepseek/deepseek-v4.1-flash-1017:tee",
+        "label": "DeepSeek: DeepSeek V4.1 Flash 1017 (TEE)"
+      },
+      {
         "value": "openrouter/deepseek/deepseek-v4-flash-0731",
         "label": "DeepSeek: DeepSeek V4 Flash 0731"
       },
@@ -1677,6 +1677,10 @@
         "label": "Z.ai: GLM 5.3 Flash (batch)"
       },
       {
+        "value": "openrouter/z-ai/glm-5.3-flash:tee",
+        "label": "Z.ai: GLM 5.3 Flash (TEE)"
+      },
+      {
         "value": "openrouter/z-ai/glm-5-turbo",
         "label": "Z.ai: GLM 5 Turbo"
       },
@@ -1703,10 +1707,6 @@
       {
         "value": "openrouter/deepseek/deepseek-v4-flash-vision-exp",
         "label": "DeepSeek: DeepSeek V4 Flash Vision Exp"
-      },
-      {
-        "value": "openrouter/openai/gpt-4-turbo:batch",
-        "label": "OpenAI: GPT-4 Turbo (batch)"
       },
       {
         "value": "openrouter/tencent/hy4-flash",
@@ -1801,10 +1801,6 @@
         "label": "Xiaomi: MiMo-V2.6-Flash-MOPD"
       },
       {
-        "value": "openrouter/google/gemini-2.5-flash",
-        "label": "Google: Gemini 2.5 Flash"
-      },
-      {
         "value": "openrouter/bytedance-seed/seed-2-1-turbo",
         "label": "ByteDance Seed: Seed 2.1 Turbo"
       },
@@ -1813,12 +1809,20 @@
         "label": "DeepSeek: DeepSeek Flash Latest"
       },
       {
+        "value": "openrouter/~deepseek/deepseek-flash-latest:tee",
+        "label": "DeepSeek: DeepSeek Flash Latest (TEE)"
+      },
+      {
         "value": "openrouter/~google/gemini-flash-latest",
         "label": "Google: Gemini Flash Latest"
       },
       {
         "value": "openrouter/~z-ai/glm-flash-latest",
         "label": "Z.ai: GLM Flash Latest"
+      },
+      {
+        "value": "openrouter/~z-ai/glm-flash-latest:tee",
+        "label": "Z.ai: GLM Flash Latest (TEE)"
       },
       {
         "value": "openrouter/nvidia/nemotron-3.5-super-vl:free",
@@ -1866,7 +1870,7 @@
       },
       {
         "value": "openrouter/upstage/solar-mini-4-5",
-        "label": "Upstage: Solar Mini 4.5 (Preview)"
+        "label": "Upstage: Solar Mini 4.5"
       },
       {
         "value": "openrouter/openai/gpt-4.1-mini",
@@ -1881,10 +1885,6 @@
         "label": "OpenAI: GPT-4.1 Nano"
       },
       {
-        "value": "openrouter/openai/gpt-4.1-nano:batch",
-        "label": "OpenAI: GPT-4.1 Nano (batch)"
-      },
-      {
         "value": "openrouter/openai/gpt-4o-mini",
         "label": "OpenAI: GPT-4o-mini"
       },
@@ -1893,24 +1893,12 @@
         "label": "OpenAI: GPT-4o-mini (batch)"
       },
       {
-        "value": "openrouter/openai/o4-mini:batch",
-        "label": "OpenAI: o4 Mini (batch)"
-      },
-      {
-        "value": "openrouter/upstage/solar-mini4",
-        "label": "Upstage: Solar Mini 4"
-      },
-      {
         "value": "openrouter/aion-labs/aion-3.5-mini",
         "label": "AionLabs: Aion 3.5 Mini"
       },
       {
         "value": "openrouter/aion-labs/aion-3.0-mini",
         "label": "AionLabs: Aion-3.0-Mini"
-      },
-      {
-        "value": "openrouter/openai/o3-mini:batch",
-        "label": "OpenAI: o3 Mini (batch)"
       },
       {
         "value": "openrouter/google/gemini-nano-banana-2.1",
@@ -1965,16 +1953,24 @@
         "label": "LiquidAI: LFM3-1.7B (free)"
       },
       {
+        "value": "openrouter/recursive/flint-v1.1:free",
+        "label": "Recursive: Flint 1.1 (free)"
+      },
+      {
         "value": "openrouter/particle-ai/particle-1:free",
         "label": "Particle AI: Particle-1 (free)"
       },
       {
-        "value": "openrouter/recursive/flint-v1.0:free",
-        "label": "Recursive: Flint (free)"
-      },
-      {
         "value": "openrouter/openrouter/free",
         "label": "Free Models Router"
+      },
+      {
+        "value": "openrouter/~recursive/flint-latest:free",
+        "label": "Recursive: Flint Latest (free)"
+      },
+      {
+        "value": "openrouter/scaledown/toolcall:free",
+        "label": "ScaleDown: Toolcall (free)"
       },
       {
         "value": "openrouter/google/gemini-3.5-flash-lite",
@@ -2003,10 +1999,6 @@
       {
         "value": "openrouter/baidu/ernie-5.5-flash-preview:free",
         "label": "Baidu: ERNIE-5.5-Flash-Preview (free)"
-      },
-      {
-        "value": "openrouter/inclusionai/ling-3.2-flash:free",
-        "label": "inclusionAI: Ling 3.2 Flash (free)"
       }
     ],
     "openai": [
@@ -2047,12 +2039,24 @@
         "label": "GPT-6.2 Astra"
       },
       {
+        "value": "openai/gpt-6.2-astra-healthcare",
+        "label": "GPT-6.2 Astra Healthcare"
+      },
+      {
         "value": "openai/gpt-6.2-sol",
         "label": "GPT-6.2 Sol"
       },
       {
+        "value": "openai/gpt-6.2-sol-healthcare",
+        "label": "GPT-6.2 Sol Healthcare"
+      },
+      {
         "value": "openai/gpt-6.1-sol",
         "label": "GPT-6.1 Sol"
+      },
+      {
+        "value": "openai/gpt-6.1-sol-healthcare",
+        "label": "GPT-6.1 Sol Healthcare"
       },
       {
         "value": "openai/gpt-6.1-terra",
@@ -2061,6 +2065,10 @@
       {
         "value": "openai/gpt-6-astra",
         "label": "GPT-6 Astra"
+      },
+      {
+        "value": "openai/gpt-6-astra-healthcare",
+        "label": "GPT-6 Astra Healthcare"
       },
       {
         "value": "openai/gpt-6-cyber",
@@ -2201,10 +2209,6 @@
         "label": "Claude Opus 4.5 (latest)"
       },
       {
-        "value": "anthropic/claude-sonnet-4-5-20250929",
-        "label": "Claude Sonnet 4.5"
-      },
-      {
         "value": "anthropic/claude-sonnet-5-5",
         "label": "Claude Sonnet 5.5"
       },
@@ -2215,10 +2219,6 @@
       {
         "value": "anthropic/claude-sonnet-4-6",
         "label": "Claude Sonnet 4.6"
-      },
-      {
-        "value": "anthropic/claude-sonnet-4-5",
-        "label": "Claude Sonnet 4.5 (latest)"
       },
       {
         "value": "anthropic/claude-haiku-4-5-20251001",
@@ -2395,26 +2395,30 @@
     ],
     "ant-ling": [
       {
-        "value": "ant-ling/Ling-2.6-1T",
-        "label": "Ling 2.6 1T"
+        "value": "ant-ling/Ling-3.0-tiny",
+        "label": "Ling 3.0 Tiny"
       },
       {
-        "value": "ant-ling/Ring-2.6-1T",
-        "label": "Ring 2.6 1T"
+        "value": "ant-ling/Ling-3.2-flash",
+        "label": "Ling 3.2 Flash"
       },
       {
-        "value": "ant-ling/Ling-2.6-flash",
-        "label": "Ling 2.6 Flash"
+        "value": "ant-ling/Ling-3.1-flash",
+        "label": "Ling 3.1 Flash"
+      },
+      {
+        "value": "ant-ling/Ling-3.0-flash",
+        "label": "Ling 3.0 Flash"
+      },
+      {
+        "value": "ant-ling/Ling-3.0-flash-VL",
+        "label": "Ling 3.0 Flash VL"
       }
     ],
     "baseten": [
       {
         "value": "baseten/deepseek-ai/DeepSeek-V4-Pro-0813",
         "label": "DeepSeek V4 Pro 0813"
-      },
-      {
-        "value": "baseten/nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B",
-        "label": "Nemotron 3 Ultra"
       },
       {
         "value": "baseten/moonshotai/Kimi-K3.1-Pro",
@@ -2425,8 +2429,8 @@
         "label": "Nemotron 3.5 Super VL"
       },
       {
-        "value": "baseten/openai/gpt-oss-120b",
-        "label": "OpenAI GPT 120B"
+        "value": "baseten/zai-org/GLM-5.4",
+        "label": "GLM 5.4"
       },
       {
         "value": "baseten/zai-org/GLM-5.3",
@@ -2457,28 +2461,12 @@
         "label": "DeepSeek V4.1 Flash 1017 Fast"
       },
       {
-        "value": "baseten/deepseek-ai/DeepSeek-V4-Flash-0731",
-        "label": "DeepSeek V4 Flash 0731"
-      },
-      {
         "value": "baseten/zai-org/GLM-5.3-Fast",
         "label": "GLM 5.3 Fast"
       },
       {
         "value": "baseten/zai-org/GLM-5.3-Flash",
         "label": "GLM 5.3 Flash"
-      },
-      {
-        "value": "baseten/zai-org/GLM-5.2-Fast",
-        "label": "GLM 5.2 Fast"
-      },
-      {
-        "value": "baseten/deepseek-ai/DeepSeek-V4.1-Flash",
-        "label": "DeepSeek V4.1 Flash"
-      },
-      {
-        "value": "baseten/deepseek-ai/DeepSeek-V4.1-Flash-Fast",
-        "label": "DeepSeek V4.1 Flash Fast"
       }
     ],
     "cerebras": [
@@ -2492,6 +2480,10 @@
       }
     ],
     "fireworks": [
+      {
+        "value": "fireworks/accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "label": "Nemotron 3 Ultra 550B A55B"
+      },
       {
         "value": "fireworks/accounts/fireworks/models/qwen3p8-max",
         "label": "Qwen3.8 Max"
@@ -2521,8 +2513,16 @@
         "label": "DeepSeek V4.1 Flash 1017 Ultra-fast"
       },
       {
+        "value": "fireworks/accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+        "label": "Kimi K3.1 Pro Ultra-fast"
+      },
+      {
         "value": "fireworks/accounts/fireworks/models/qwen3p8-2p4t-a95b",
         "label": "Qwen3.8 2.4T A95B"
+      },
+      {
+        "value": "fireworks/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b",
+        "label": "Nemotron 3.5 Lightning 30B A3B"
       },
       {
         "value": "fireworks/accounts/fireworks/models/glm-5p3",
@@ -2531,6 +2531,10 @@
       {
         "value": "fireworks/accounts/fireworks/routers/glm-5p3-us",
         "label": "GLM 5.3 (US)"
+      },
+      {
+        "value": "fireworks/accounts/fireworks/routers/glm-5p3-flex",
+        "label": "GLM 5.3 Flex"
       },
       {
         "value": "fireworks/accounts/fireworks/routers/glm-5p3-spot",
@@ -2545,8 +2549,16 @@
         "label": "Kimi K3 (US)"
       },
       {
+        "value": "fireworks/accounts/fireworks/routers/kimi-k3-spot",
+        "label": "Kimi K3 Spot"
+      },
+      {
         "value": "fireworks/accounts/fireworks/models/minimax-m3",
         "label": "MiniMax-M3"
+      },
+      {
+        "value": "fireworks/accounts/fireworks/models/inkling-2-small",
+        "label": "Inkling 2 Small"
       },
       {
         "value": "fireworks/accounts/fireworks/models/ember-1",
@@ -2593,6 +2605,10 @@
         "label": "GLM 5.3 Flash"
       },
       {
+        "value": "fireworks/accounts/fireworks/routers/glm-5p3-flash-flex",
+        "label": "GLM 5.3 Flash Flex"
+      },
+      {
         "value": "fireworks/accounts/fireworks/routers/glm-flash-latest",
         "label": "GLM Flash Latest (GLM 5.3 Flash)"
       },
@@ -2631,6 +2647,10 @@
       {
         "value": "fireworks/accounts/fireworks/routers/kimi-fast-latest",
         "label": "Kimi Fast Latest"
+      },
+      {
+        "value": "fireworks/accounts/fireworks/models/inkling-2-mini",
+        "label": "Inkling 2 Mini"
       }
     ],
     "groq": [
@@ -2731,16 +2751,12 @@
         "label": "Ministral 3 8B (latest)"
       },
       {
+        "value": "mistral/zai-glm-5-4",
+        "label": "GLM-5.4"
+      },
+      {
         "value": "mistral/zai-glm-5-3",
         "label": "GLM-5.3"
-      },
-      {
-        "value": "mistral/glm-5-2",
-        "label": "GLM-5.2"
-      },
-      {
-        "value": "mistral/zai-glm-5-2",
-        "label": "GLM-5.2"
       },
       {
         "value": "mistral/ministral-3b-latest",
@@ -2781,8 +2797,16 @@
         "label": "Nemotron 3 Ultra 550B A55B"
       },
       {
+        "value": "nvidia/moonshotai/kimi-k3.1-pro",
+        "label": "Kimi K3.1 Pro"
+      },
+      {
         "value": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
         "label": "Nemotron 3.5 Super VL 120B A12B"
+      },
+      {
+        "value": "nvidia/mistralai/mistral-large-4-1t-a52b",
+        "label": "Mistral Large 4"
       },
       {
         "value": "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
@@ -2793,20 +2817,12 @@
         "label": "Nemotron 3.5 Lightning 30B A3B"
       },
       {
-        "value": "nvidia/google/gemma-3-12b-it",
-        "label": "Gemma 3 12B IT"
-      },
-      {
-        "value": "nvidia/nvidia/cosmos-reason2-8b",
-        "label": "Cosmos Reason2 8B"
-      },
-      {
         "value": "nvidia/stepfun-ai/step-5-preview",
         "label": "Step 5 Preview"
       },
       {
-        "value": "nvidia/google/gemma-3-4b-it",
-        "label": "Gemma 3 4B IT"
+        "value": "nvidia/nvidia/nemotron-3.5-bolt-e4b",
+        "label": "Nemotron 3.5 Bolt E4B"
       },
       {
         "value": "nvidia/poolside/laguna-xs-2.1",
@@ -2921,10 +2937,6 @@
       {
         "value": "opencode/gpt-5-codex",
         "label": "GPT-5 Codex"
-      },
-      {
-        "value": "opencode/kimi-k2.7-code",
-        "label": "Kimi K2.7 Code"
       },
       {
         "value": "opencode/mistral-large-4",
@@ -3123,12 +3135,12 @@
         "label": "Nemotron 3.5 Lightning Free"
       },
       {
-        "value": "opencode/beam-free",
-        "label": "Beam Free"
-      },
-      {
         "value": "opencode/iceman-free",
         "label": "Iceman Free"
+      },
+      {
+        "value": "opencode/seaglass-alpha-free",
+        "label": "Seaglass Alpha Free"
       },
       {
         "value": "opencode/tidepool-alpha-free",
@@ -3177,10 +3189,6 @@
         "label": "MiMo-V2.6-Pro"
       },
       {
-        "value": "opencode-go/kimi-k2.7-code",
-        "label": "Kimi K2.7 Code"
-      },
-      {
         "value": "opencode-go/gpt-6-luna",
         "label": "GPT-6 Luna"
       },
@@ -3189,12 +3197,16 @@
         "label": "GPT-5.6 Luna"
       },
       {
+        "value": "opencode-go/glm-5.4",
+        "label": "GLM-5.4"
+      },
+      {
         "value": "opencode-go/glm-5.3",
         "label": "GLM-5.3"
       },
       {
-        "value": "opencode-go/step-5-preview",
-        "label": "Step 5 Preview"
+        "value": "opencode-go/step-5",
+        "label": "Step 5"
       },
       {
         "value": "opencode-go/grok-4.7",
@@ -3241,12 +3253,20 @@
         "label": "Muse Spark 1.2 Contributor"
       },
       {
+        "value": "opencode-go/beam-contributor",
+        "label": "Beam Contributor"
+      },
+      {
         "value": "opencode-go/deepseek-v4.1-flash",
         "label": "DeepSeek V4.1 Flash 1017"
       },
       {
         "value": "opencode-go/glm-5.3-flash",
         "label": "GLM-5.3-Flash"
+      },
+      {
+        "value": "opencode-go/hy4-flash",
+        "label": "Hy4 flash"
       },
       {
         "value": "opencode-go/qwen3.8-flash",
@@ -3261,20 +3281,8 @@
         "label": "MiMo-V2.6-Flash"
       },
       {
-        "value": "opencode-go/beam-free",
-        "label": "Beam Free"
-      },
-      {
-        "value": "opencode-go/hungerg-free",
-        "label": "HungerG Free"
-      },
-      {
         "value": "opencode-go/iceman-contributor-free",
         "label": "Iceman Contributor Free"
-      },
-      {
-        "value": "opencode-go/hy4-flash-free",
-        "label": "Hy4 flash Free"
       }
     ],
     "qwen-token-plan-individual": [
@@ -3287,8 +3295,8 @@
         "label": "DeepSeek V4 Pro"
       },
       {
-        "value": "qwen-token-plan-individual/qwen4-max-preview",
-        "label": "Qwen4 Max Preview"
+        "value": "qwen-token-plan-individual/qwen4-max",
+        "label": "Qwen4 Max"
       },
       {
         "value": "qwen-token-plan-individual/qwen3.8-max",
@@ -3341,8 +3349,8 @@
         "label": "DeepSeek V4 Pro"
       },
       {
-        "value": "qwen-token-plan-individual-cn/qwen4-max-preview",
-        "label": "Qwen4 Max Preview"
+        "value": "qwen-token-plan-individual-cn/qwen4-max",
+        "label": "Qwen4 Max"
       },
       {
         "value": "qwen-token-plan-individual-cn/qwen3.8-max",
@@ -3387,10 +3395,6 @@
     ],
     "together": [
       {
-        "value": "together/deepseek-ai/DeepSeek-V4-Pro-0813",
-        "label": "DeepSeek V4 Pro 0813"
-      },
-      {
         "value": "together/Qwen/Qwen4-Max",
         "label": "Qwen4 Max"
       },
@@ -3415,20 +3419,12 @@
         "label": "Beam 1.0 501B A23B"
       },
       {
-        "value": "together/openai/gpt-oss-120b",
-        "label": "GPT OSS 120B"
-      },
-      {
         "value": "together/ricursive-ai/Ripple-65B-Preview",
         "label": "Ripple 65B Preview"
       },
       {
         "value": "together/meta-models/Muse-Glimmer-30B",
         "label": "Muse Glimmer 30B"
-      },
-      {
-        "value": "together/Prism-ML/Ternary-Bonsai-27B",
-        "label": "Ternary Bonsai 27B"
       },
       {
         "value": "together/Qwen/Qwen3.5-9B",
@@ -3713,10 +3709,6 @@
         "label": "Gemini 2.5 Pro"
       },
       {
-        "value": "vercel-ai-gateway/google/gemini-2.5-pro-batch",
-        "label": "Gemini 2.5 Pro (Batch)"
-      },
-      {
         "value": "vercel-ai-gateway/sakana/fugu-ultra-v2",
         "label": "Fugu Ultra v2"
       },
@@ -3997,6 +3989,10 @@
         "label": "GPT 5.5 (Batch)"
       },
       {
+        "value": "vercel-ai-gateway/zai/glm-5.4",
+        "label": "GLM 5.4"
+      },
+      {
         "value": "vercel-ai-gateway/openai/gpt-5.4",
         "label": "GPT 5.4"
       },
@@ -4043,6 +4039,10 @@
       {
         "value": "vercel-ai-gateway/openai/gpt-5-batch",
         "label": "GPT-5 (Batch)"
+      },
+      {
+        "value": "vercel-ai-gateway/stepfun/step-5",
+        "label": "Step 5"
       },
       {
         "value": "vercel-ai-gateway/stepfun/step-5-preview",
@@ -4249,6 +4249,10 @@
         "label": "Kimi K2 Instruct"
       },
       {
+        "value": "vercel-ai-gateway/subquadratic/subq-savant-1.4",
+        "label": "SubQ Savant 1.4"
+      },
+      {
         "value": "vercel-ai-gateway/meta/muse-spark-1.3",
         "label": "Muse Spark 1.3"
       },
@@ -4265,12 +4269,20 @@
         "label": "Muse Spark 1.2 Contributor"
       },
       {
+        "value": "vercel-ai-gateway/recursive/flint-v1.1",
+        "label": "Flint v1.1"
+      },
+      {
         "value": "vercel-ai-gateway/meta/muse-spark-1.1",
         "label": "Muse Spark 1.1"
       },
       {
         "value": "vercel-ai-gateway/reflection/beam",
         "label": "Beam 1.0"
+      },
+      {
+        "value": "vercel-ai-gateway/reflection/beam-contributor",
+        "label": "Beam 1.0 Contributor"
       },
       {
         "value": "vercel-ai-gateway/deepseek/deepseek-r1",
@@ -4281,8 +4293,8 @@
         "label": "Ember-1"
       },
       {
-        "value": "vercel-ai-gateway/recursive/flint-v1.0",
-        "label": "Flint"
+        "value": "vercel-ai-gateway/amazon/ergo-1.0",
+        "label": "Ergo 1.0"
       },
       {
         "value": "vercel-ai-gateway/meta/muse-wonder-1.0",
@@ -4347,6 +4359,10 @@
       {
         "value": "vercel-ai-gateway/sakana/namazu",
         "label": "Sakana Namazu"
+      },
+      {
+        "value": "vercel-ai-gateway/scaledown/toolcall",
+        "label": "Toolcall"
       },
       {
         "value": "vercel-ai-gateway/inclusionai/ling-3.1-flash-1019",
@@ -4478,7 +4494,7 @@
       },
       {
         "value": "vercel-ai-gateway/tencent/hy4-flash",
-        "label": "Tencent Hy4 Flash"
+        "label": "Hy4 Flash"
       },
       {
         "value": "vercel-ai-gateway/google/gemini-3.8-flash",
@@ -4567,10 +4583,6 @@
       {
         "value": "vercel-ai-gateway/google/gemini-2.5-flash",
         "label": "Gemini 2.5 Flash"
-      },
-      {
-        "value": "vercel-ai-gateway/google/gemini-2.5-flash-batch",
-        "label": "Gemini 2.5 Flash (Batch)"
       },
       {
         "value": "vercel-ai-gateway/bytedance/seed-2.1-turbo",
@@ -4669,10 +4681,6 @@
         "label": "Nemotron 3.5 Lightning Free"
       },
       {
-        "value": "vercel-ai-gateway/reflection/beam-free",
-        "label": "Beam 1.0 (Free)"
-      },
-      {
         "value": "vercel-ai-gateway/openai/gpt-5.4-mini-fast",
         "label": "GPT 5.4 Mini (Fast)"
       },
@@ -4736,7 +4744,7 @@
     "xiaomi-token-plan-cn": "xiaomi-token-plan-cn/mimo-v2.6-pro",
     "xiaomi-token-plan-sgp": "xiaomi-token-plan-sgp/mimo-v2.6-pro",
     "xiaomi-token-plan-ams": "xiaomi-token-plan-ams/mimo-v2.6-pro",
-    "ant-ling": "ant-ling/Ring-2.6-1T",
+    "ant-ling": "ant-ling/Ling-3.1-flash",
     "baseten": "baseten/zai-org/GLM-5.3",
     "cerebras": "cerebras/gpt-oss-120b",
     "fireworks": "fireworks/accounts/fireworks/models/kimi-k3",
@@ -4744,7 +4752,7 @@
     "meta": "meta/muse-spark-1.3",
     "mistral": "mistral/mistral-medium-latest",
     "nvidia": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "opencode": "opencode/kimi-k2.7-code",
+    "opencode": "opencode/kimi-k3.1-pro",
     "opencode-go": "opencode-go/kimi-k3.1-pro",
     "qwen-token-plan-individual": "qwen-token-plan-individual/qwen3.8-max",
     "qwen-token-plan-individual-cn": "qwen-token-plan-individual-cn/qwen3.8-max",

@@ -10,6 +10,10 @@
 // Returns the attachment id; pass it to `raft message send --attachment-id`
 // (`raft task reply <ref> --attachment-id` for a task ref).
 //
+// A file inside the agent workspace is then recorded in the local upload index
+// (`.raft/attachments-sent.jsonl`, _uploadIndex.ts): a best-effort hint for a
+// later migration step, which never changes the upload's result or output.
+//
 // An HTML or Markdown file is held once before any request, with the artifact
 // push to make instead (#347: the shared op words it, the
 // agent ledger keeps it, _artifactHold.ts); the same upload again within 10
@@ -20,9 +24,10 @@
 // callers that omit it will hit MISSING_CHANNEL until the server accepts
 // channel-less uploads. Tracked separately.
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, createReadStream, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { basename } from "node:path";
+import { pipeline, Transform } from "node:stream";
 import { finished } from "node:stream/promises";
 
 import type { Command } from "commander";
@@ -35,10 +40,12 @@ import { attachmentArtifactHold } from "./_artifactHold";
 import { askHeldUpload } from "./_uploadContinuation";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
 import { formatAttachmentUploaded } from "./_format";
+import { recordUploadInIndex } from "./_uploadIndex";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { apiFailureError } from "../_apiFailure";
 import { proxyAwareFetch } from "../../proxy";
 import { PEER_KIND_OPTION, resolveTargetAlias, type TargetAliasOpts } from "../_target";
+import { oneLineValue } from "../../core/outsideText";
 
 // Compatibility fallback for servers that predate the capability endpoint.
 // Current servers always project the active plan limit at command startup.
@@ -110,7 +117,8 @@ export function normalizeExplicitMimeType(mimeType: string | null | undefined): 
   if (!MIME_TYPE_RE.test(normalized)) {
     throw new AttachmentUploadArgError(
       "INVALID_ARG",
-      `--mime-type must look like type/subtype, got: ${mimeType}`,
+      // On `cont` the value comes back from the continuation's record.
+      `--mime-type must look like type/subtype, got: ${oneLineValue(mimeType ?? "")}`,
     );
   }
   return normalized;
@@ -188,9 +196,27 @@ export async function putFileToPresignedUrl(
   // The presigned URL is object storage, not the Raft server: it must honor
   // HTTPS_PROXY / NO_PROXY like the server requests do.
   fetchImpl: typeof fetch = (input, init) => proxyAwareFetch(input as string | URL, init),
+  // Called with the sha256 of an attempt's body when the request read all of
+  // it (exactly `sizeBytes`), so the upload index needs no second read.
+  onBodyRead?: (sha256: string) => void,
 ): Promise<"uploaded" | "already_exists"> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const body = createReadStream(filePath);
+    const source = createReadStream(filePath);
+    const hash = createHash("sha256");
+    let bytesRead = 0;
+    const body = new Transform({
+      transform(chunk: Buffer, _encoding, callback) {
+        hash.update(chunk);
+        bytesRead += chunk.length;
+        callback(null, chunk);
+      },
+      flush(callback) {
+        if (bytesRead === sizeBytes) onBodyRead?.(hash.digest("hex"));
+        callback();
+      },
+    });
+    // pipeline (not pipe): a read error destroys the body too, so the request fails as it did when the body was the file stream.
+    pipeline(source, body, () => undefined);
     try {
       let response: Response;
       try {
@@ -223,7 +249,9 @@ export async function putFileToPresignedUrl(
         objectMayExist,
       );
     } finally {
+      source.destroy();
       body.destroy();
+      await finished(source).catch(() => undefined);
       await finished(body).catch(() => undefined);
     }
   }
@@ -344,6 +372,48 @@ export async function sendAttachmentUpload(
   agentContext: ReturnType<CommandContext["loadAgentContext"]>,
   input: AttachmentUploadInput,
 ): Promise<Parameters<typeof formatAttachmentUploaded>[0]> {
+  // Taken before any byte is read: the index entry is written only if the file still matches it afterwards.
+  let before: { size: bigint; mtimeNs: bigint } | null = null;
+  try {
+    before = statSync(input.path, { bigint: true });
+  } catch {
+    before = null;
+  }
+  const sent: UploadedBytes = {};
+  const attachment = await uploadAttachmentBytes(ctx, agentContext, input, sent);
+  if (before && before.size === BigInt(input.size) && attachment.id) {
+    const sha256 = sent.sha256 ?? (sent.direct ? await sha256OfFile(input.path).catch(() => null) : null);
+    if (sha256) {
+      await recordUploadInIndex(
+        { filePath: input.path, size: input.size, mtimeNs: before.mtimeNs, sha256, attachmentId: attachment.id },
+        { env: ctx.env ?? process.env, agentId: agentContext.agentId },
+      );
+    }
+  }
+  return attachment;
+}
+
+/** What the upload learnt about the bytes it sent. */
+interface UploadedBytes {
+  /** sha256 of exactly the bytes sent, when they were all read in one go. */
+  sha256?: string;
+  /** Sent by a direct PUT: without `sha256` (a 412, a retried or unread body), the file is hashed once more. */
+  direct?: boolean;
+}
+
+/** sha256 of the file, streamed: for a direct upload whose body the request did not read to the end. */
+async function sha256OfFile(filePath: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk as Buffer);
+  return hash.digest("hex");
+}
+
+async function uploadAttachmentBytes(
+  ctx: CommandContext,
+  agentContext: ReturnType<CommandContext["loadAgentContext"]>,
+  input: AttachmentUploadInput,
+  sent: UploadedBytes,
+): Promise<Parameters<typeof formatAttachmentUploaded>[0]> {
       const { target, filename, uploadMimeType, explicitMimeType } = input;
       const stat = { size: input.size };
       const opts = { path: input.path };
@@ -407,12 +477,15 @@ export async function sendAttachmentUpload(
         if (!created.ok) throwUploadFailure(created);
 
         const uploadId = created.data!.uploadId;
+        sent.direct = true;
         try {
           await putFileToPresignedUrl(
             opts.path,
             stat.size,
             created.data!.upload.url,
             created.data!.upload.headers,
+            undefined,
+            (sha256) => { sent.sha256 = sha256; },
           );
         } catch (err) {
           if (err instanceof AttachmentUploadArgError && !err.objectMayExist) {
@@ -438,6 +511,7 @@ export async function sendAttachmentUpload(
       }
 
       const buffer = readFileSync(opts.path);
+      if (buffer.length === stat.size) sent.sha256 = createHash("sha256").update(buffer).digest("hex");
       const blob = new Blob([buffer], { type: uploadMimeType });
       const form = new FormData();
       form.append("file", blob, filename);

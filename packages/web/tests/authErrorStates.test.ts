@@ -30,6 +30,12 @@ test("auth server error mapper shows the refusal's sentence, else the fallback",
   const refusal = (status: number, data: Record<string, unknown>) => ({ response: { status, data } });
   assert.equal(authServerErrorMessage(refusal(401, { code: "AUTH_INVALID_CREDENTIALS", error: "Invalid email or password" }), "fallback"), "Invalid email or password");
   assert.equal(authServerErrorMessage(refusal(409, { error: "Email is already registered" }), "fallback"), "Email is already registered");
+  // #triage:#814: a verified password on a Terms of Service suspension is a 403
+  // with its own sentence; the login form shows it like any other refusal.
+  assert.equal(
+    authServerErrorMessage(refusal(403, { code: "account_suspended_tos", error: "This account has been suspended for violating the Terms of Service.", errorCode: "account_suspended_tos" }), "fallback"),
+    "This account has been suspended for violating the Terms of Service.",
+  );
   // The old shape (a code as error), a 5xx and no answer: the caller's fallback.
   assert.equal(authServerErrorMessage(refusal(401, { error: "AUTH_INVALID_CREDENTIALS" }), "fallback"), "fallback");
   assert.equal(authServerErrorMessage(refusal(500, { error: "Login failed" }), "fallback"), "fallback");

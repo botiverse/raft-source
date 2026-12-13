@@ -47,7 +47,7 @@ async function readPreviews(baseUrl: string, headers: Record<string, string>, me
 async function choices(baseUrl: string, headers: Record<string, string>) {
   const response = await fetch(`${baseUrl}/api/integrations/link-preview-consents`, { headers });
   assert.equal(response.status, 200, await response.clone().text());
-  return await response.json() as { allowed: Array<{ app: { id: string }; scopes: string[]; source: string; granted_at: string }>; declined: Array<{ app: { id: string }; declined_at: string }> };
+  return await response.json() as { allowed: Array<{ app: { id: string }; origin: string; scopes: string[]; source: string; granted_at: string }>; declined: Array<{ app: { id: string }; origin: string; declined_at: string }> };
 }
 
 async function consentOf(db: Database, userId: string, serverId: string, clientId: string) {
@@ -126,8 +126,9 @@ test("a viewer who has not answered gets one prompt per App per message and no c
   assert.ok(!called.includes('https://beta.example.test/callback'), 'a declined App is never called');
 
   const listed = await choices(app.baseUrl, headers);
-  assert.deepEqual(listed.allowed.map((row) => ({ ...row, granted_at: null })), [{ app: alphaView, scopes: ['openid', 'profile'], source: 'preview_prompt', granted_at: null }]);
-  assert.deepEqual(listed.declined.map((row) => row.app), [betaView]);
+  // `origin`: the App's registration origin, for the row's text in Settings › App authorizations; `additional_origins` its others (#proj-apps:#159).
+  assert.deepEqual(listed.allowed.map((row) => ({ ...row, granted_at: null })), [{ app: alphaView, origin: 'https://alpha.example.test', additional_origins: [], scopes: ['openid', 'profile'], source: 'preview_prompt', granted_at: null }]);
+  assert.deepEqual(listed.declined.map((row) => [row.app, row.origin]), [[betaView, 'https://beta.example.test']]);
 
   const audit = (clientId: string) => ({ serverId: server.id, clientId, actorId: owner.id, subjectId: owner.id, targetId: clientId });
   assert.deepEqual(await promptAudits(db), [

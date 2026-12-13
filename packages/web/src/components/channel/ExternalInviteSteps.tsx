@@ -1,3 +1,4 @@
+import { Server } from "lucide-react";
 import {
   Button,
   Field,
@@ -48,6 +49,7 @@ import {
 } from "./externalInvites";
 import type { ExternalInvitePreview, SendExternalInvitesResult } from "./externalInvites";
 import { currentExternalSlotContext } from "./externalChannelSlot";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 /**
  * The invite steps shared by Invite People Outside <server>
@@ -159,7 +161,7 @@ export function ExternalInviteEmailsField({
       hint={helperText(
         channelName ? (
           <span className="block" data-testid="external-invite-emails-audience">
-            {formatMessage({ id: "channel.externalInvite.dialog.emailsAudience" }, { channel: `#${channelName}` })}
+            {formatMessage({ id: "channel.externalInvite.dialog.emailsAudience" }, { channel: channelDisplayName({ name: channelName }, { formatMessage }).label })}
           </span>
         ) : <>
           <span className="block" data-testid="external-invite-emails-join-by-link">
@@ -571,8 +573,8 @@ export function ExternalInviteSteps({
   const handleUpgrade = useCallback(() => {
     onDismiss();
     // The channel holding the server's one Free external channel is another one.
-    openUpgradeDialog("external_channel_free_limit", { surface: upgradeSurface, externalContext: currentExternalSlotContext(channelId) });
-  }, [channelId, onDismiss, upgradeSurface]);
+    openUpgradeDialog("external_channel_free_limit", { surface: upgradeSurface, externalContext: currentExternalSlotContext(formatMessage, channelId) });
+  }, [channelId, formatMessage, onDismiss, upgradeSurface]);
 
   const errorBanner = error && (
     <Banner
@@ -687,7 +689,7 @@ export function ExternalInviteSteps({
       <ExternalInviteServersField servers={servers} value={serverIds} onChange={setServerIds} disabled={busy} historyHint={serversHistoryHint} />
       {/* The footer's one quiet link (dialog.md, "The footer"); a phone sheet hides the footer, so there it ends the body. */}
       {onConnectServers ? (
-        <DialogSheetFooterLink>
+        <DialogSheetFooterLink icon={Server}>
           <TextLink variant="muted" type="button" onClick={onConnectServers} disabled={busy} data-testid="external-invite-connect-servers-sheet">
             {formatMessage({ id: "channel.externalInvite.dialog.connectServersLink" })}
           </TextLink>

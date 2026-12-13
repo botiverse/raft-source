@@ -69,10 +69,10 @@ describe("truncateThreadReplyPreview", () => {
     expect(out).not.toContain("msg=c54e1234");
     expect(out).not.toContain(">");
 
-    // Quote-only message falls back to clean excerpt and cuts to the limit
+    // An unscoped quote-only preview cannot show the saved excerpt
     const quoteOnly = `> ${"字".repeat(250)}\n> msg=c54e1234`;
     const cutQuoteOnly = truncateThreadReplyPreview(quoteOnly, MAX);
-    expect(cutQuoteOnly).toBe(`${"字".repeat(MAX - 1)}…`);
+    expect(cutQuoteOnly).toBe("(quoted message unavailable)");
     expect(cutQuoteOnly).not.toContain("msg=");
   });
 });

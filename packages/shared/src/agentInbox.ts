@@ -1,7 +1,9 @@
 import type { AttentionHint } from "./attentionDependencyOracle";
+import type { OpenCardHint } from "./openCardHint";
 import { formatHint, RAFT_HINTS } from "./agentOps/hint";
 import { parseAgentTaskRef } from "./agentText/taskRef";
-import { formatAgentSenderRef, type AgentExternalSender } from "./agentMessageText";
+import { raftHoldsLineBreak, raftOneLineValue } from "./agentText/attachedFramesWrite";
+import { foldAgentOneLineText, formatAgentFormerSender, formatAgentSenderRef, type AgentExternalSender, type AgentFormerSender } from "./agentMessageText";
 
 const NON_MEMBER_MENTION_REPLY_GUIDANCE =
   "[Raft notice: You were notified as a non-member, so you cannot reply in that channel. If no reply is needed, no action is required. Otherwise, DM the person who mentioned you or join the channel to participate.]";
@@ -62,6 +64,14 @@ export type AgentInboxTargetRow = {
   latestExternalSender?: AgentExternalSender;
   latestSenderType?: "human" | "agent" | "system" | "third_party_app";
   /**
+   * The Server marked the latest message's sender as not a live account
+   * (`sender_no_current_handle` on the delivered message): the row prints the
+   * fixed word (`former agent` / `former member`), never `@name`. Set from a
+   * delivered message; the Server's own inbox rows carry the mark themselves
+   * (`latestSender.no_current_handle`, a conversation row's `latestSenderNoCurrentHandle`).
+   */
+  latestSenderNoCurrentHandle?: boolean;
+  /**
    * A person is waiting on the agent here: the timestamp (ISO) of the oldest
    * held message whose sender is a person and that is in a DM (or a DM
    * thread) or @mentions the agent (`mentioned`). Absent: nobody waits.
@@ -69,6 +79,8 @@ export type AgentInboxTargetRow = {
   waitingSince?: string;
   flags: AgentInboxFlag[];
   attentionHint?: AttentionHint;
+  /** Open-card hints of the held messages (openCardHint.ts), oldest first: lines under the wake-up notice's row. */
+  openCardHints?: OpenCardHint[];
   /**
    * How many notifications for this target were SUPPRESSED (muted, unfollowed
    * thread) rather than delivered.
@@ -94,10 +106,12 @@ export const AGENT_INBOX_TARGET_ROW_KEYS = [
   "latestSenderName",
   "latestExternalSender",
   "latestSenderType",
+  "latestSenderNoCurrentHandle",
   "waitingSince",
   "flags",
   "suppressedCount",
   "attentionHint",
+  "openCardHints",
 ] as const satisfies readonly (keyof AgentInboxTargetRow)[];
 
 /**
@@ -120,8 +134,9 @@ export function isThirdPartyEventsTarget(target: string): boolean {
   return target.startsWith(THIRD_PARTY_EVENTS_TARGET_PREFIX);
 }
 
+/** A row's first words: its target, or `?` for one that holds a line break (raftOneLineValue), whose rest would start lines of its own. */
 function formatAgentInboxRowTarget(row: AgentInboxTargetRow): string {
-  return isThirdPartyEventsTarget(row.target) ? THIRD_PARTY_EVENTS_LABEL : row.target;
+  return isThirdPartyEventsTarget(row.target) ? THIRD_PARTY_EVENTS_LABEL : raftOneLineValue(row.target);
 }
 
 export function formatAgentInboxSnapshot(rows: readonly AgentInboxTargetRow[]): string {
@@ -152,7 +167,7 @@ export function formatAgentInboxDelta(
   options: {
     totalPendingMessages?: number;
     /** Task #387: latest-message previews by target (managed runtime notice only). */
-    previews?: ReadonlyMap<string, { senderName?: string; externalSender?: AgentExternalSender; text: string; truncated: boolean }>;
+    previews?: ReadonlyMap<string, { senderName?: string; externalSender?: AgentExternalSender; former?: AgentFormerSender; text: string; truncated: boolean }>;
   } = {},
 ): string {
   const totalPendingMessages = options.totalPendingMessages;
@@ -188,11 +203,17 @@ export function formatAgentInboxDeltaHeader(changedTargets: number, totalPending
  */
 function formatAgentInboxPreviewLine(
   target: string,
-  preview: { senderName?: string; externalSender?: AgentExternalSender; text: string; truncated: boolean },
+  preview: { senderName?: string; externalSender?: AgentExternalSender; former?: AgentFormerSender; text: string; truncated: boolean },
 ): string {
-  const sender = preview.senderName ? ` ${formatAgentSenderRef(preview.senderName, preview.externalSender)}` : "";
+  // A sender the Server marked as not a live account reads as the fixed word, never `@name`.
+  const sender = preview.former
+    ? ` ${preview.former}`
+    // The name is kept to one line: a break in it would start a line of the notice (columnZeroGuard.test.ts).
+    : preview.senderName ? ` ${formatAgentSenderRef(foldAgentOneLineText(preview.senderName), preview.externalSender)}` : "";
   const quoted = JSON.stringify(preview.truncated ? `${preview.text}…` : preview.text);
   const cut = preview.truncated ? "truncated preview" : "preview";
+  // A target that holds a line break names no command: it could not be typed.
+  if (raftHoldsLineBreak(target)) return `  latest${sender}: ${quoted} (${cut}; still unread)`;
   // A task conversation (task v2, `#channel:#7`) is read with `raft task read`.
   const fullText = parseAgentTaskRef(target)
     ? formatHint(RAFT_HINTS.taskRead({ ref: target, unread: true }))
@@ -204,7 +225,10 @@ function formatAgentInboxRowDetails(row: AgentInboxTargetRow): string {
   const parts = [`pending: ${row.pendingCount} message${row.pendingCount === 1 ? "" : "s"}`];
   if (row.suppressedCount) parts.push(`${row.suppressedCount} suppressed (not delivered)`);
   if (row.firstPendingMsgId) parts.push(`first msg=${shortMessageId(row.firstPendingMsgId)}`);
-  if (row.latestSenderName) parts.push(`latest sender ${formatAgentSenderRef(row.latestSenderName, row.latestExternalSender)}`);
+  // A latest sender the Server marked as not a live account reads as the fixed word, never `@name`.
+  const former = formatAgentFormerSender(row.latestSenderNoCurrentHandle, row.latestSenderType);
+  if (former) parts.push(`latest sender ${former}`);
+  else if (row.latestSenderName) parts.push(`latest sender ${formatAgentSenderRef(foldAgentOneLineText(row.latestSenderName), row.latestExternalSender)}`);
   if (row.latestMsgId) parts.push(`latest msg=${shortMessageId(row.latestMsgId)}`);
   // The grouped third-party row rides a synthetic DM channel for transport;
   // its `dm` flag would make it read like a conversation it is not.
@@ -238,7 +262,12 @@ function shortMessageId(value: string): string {
   return value.slice(0, 8);
 }
 
-/** `attention_hint=` value as the inbox rows print it: a fixed key order, JSON. */
+/**
+ * `attention_hint=` value as the inbox rows print it: a fixed key order, JSON.
+ * JSON.stringify leaves NEL and the Unicode line and paragraph separators as
+ * they are, and a reader breaks lines on them: they are written as their
+ * `\u` escapes (the same JSON), so the value stays on the row's line.
+ */
 export function formatAttentionHintField(hint: AttentionHint): string {
   return JSON.stringify({
     schema: hint.schema,
@@ -249,5 +278,5 @@ export function formatAttentionHintField(hint: AttentionHint): string {
     copy_version: hint.copy_version,
     epoch_ms: hint.epoch_ms,
     thresholds: hint.thresholds,
-  });
+  }).replace(/[\u0085\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }

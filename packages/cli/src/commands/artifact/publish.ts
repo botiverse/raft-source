@@ -40,13 +40,15 @@ import {
   artifactPageManualHint,
   formatArtifactError,
   parseDmAnnouncementTarget,
+  raftTextHoldsBreak,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
-import { commandLineOf } from "../../core/commandLine";
+import { commandLineOf, shellWordOrSame } from "../../core/commandLine";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
+import { joinOutside, outside, outsideOneLine, outsidePath } from "../../core/outsideText";
 import { writeText } from "../../core/renderer";
 import { fileTarget, readDirState, scanDir, sha256Of } from "./_dir";
 import { formatArtifactNothingToPublish } from "./_format";
@@ -80,9 +82,9 @@ export const artifactPublishCommand = defineCommand(
       { flags: "--dir <dir>", description: "The directory, if not given as the first argument" },
       { flags: "--target <target>", description: "A new artifact's home: the conversation whose members can see it ('#channel', 'dm:@peer')" },
       { flags: "--title <title>", description: "Title (required for a new artifact unless its entry page has a <title>; for a pulled one with no file changed, renames it without a new version)" },
-      { flags: "--description <text>", description: "What the artifact is (up to 1000 characters)" },
+      { flags: "--description <text>", mayHoldLines: true, description: "What the artifact is (up to 1000 characters)" },
       { flags: "--entry <file>", description: "The file it opens at (default: the base's; for a new one index.html, else the only file, else its only HTML page (with none, its only Markdown file))" },
-      { flags: "--note <text>", description: "What changed in this version (up to 500 characters)" },
+      { flags: "--note <text>", mayHoldLines: true, description: "What changed in this version (up to 500 characters)" },
       { flags: "--label <text>", description: "A short name for this version (up to 60 characters)" },
       { flags: "--delete <path>", description: "Remove this file from the artifact and the directory (repeat for each file); files missing locally are kept otherwise", parse: collect },
       { flags: "--include-hidden", description: "Also push new hidden files (.name); they are left out by default" },
@@ -111,8 +113,9 @@ export const artifactPublishCommand = defineCommand(
     if (state && opts.target !== undefined) {
       throw new CliError({
         code: "ARTIFACT_DIR_CONFLICT",
-        message: `${dir} holds ${state.artifact} (pulled at v${state.version}); --target is only for a new artifact.`,
-        suggestedNextAction: `To push a new version of ${state.artifact}, drop it. To make a new artifact from these files, copy them (without .raft-artifact.json) into a new directory and push that with --target.`,
+        // The id is what the directory's state file says: someone else may have written that file.
+        message: outside`${dir} holds ${outsideOneLine(state.artifact)} (pulled at v${state.version}); --target is only for a new artifact.`,
+        suggestedNextAction: outside`To push a new version of ${outsideOneLine(state.artifact)}, drop it. To make a new artifact from these files, copy them (without .raft-artifact.json) into a new directory and push that with --target.`,
       });
     }
     if (!state && !opts.target) {
@@ -122,8 +125,8 @@ export const artifactPublishCommand = defineCommand(
     if (opts.announcement && state) {
       throw new CliError({
         code: "INVALID_ARG",
-        message: `--announcement is only for a new artifact pushed into a channel or DM with --target; ${dir} holds ${state.artifact}.`,
-        suggestedNextAction: `Push without it, then make it the announcement: raft channel update --target "<#channel or dm:@peer>" --announcement ${state.artifact}`,
+        message: outside`--announcement is only for a new artifact pushed into a channel or DM with --target; ${dir} holds ${outsideOneLine(state.artifact)}.`,
+        suggestedNextAction: outside`Push without it, then make it the announcement: raft channel update --target "<#channel or dm:@peer>" --announcement ${outsideOneLine(state.artifact)}`,
       });
     }
     const channelAnnouncementChannelName = opts.announcement ? parseRegularChannelTarget(opts.target ?? "") : null;
@@ -135,7 +138,10 @@ export const artifactPublishCommand = defineCommand(
     const scan = scanDir(dir, state ? Object.keys(state.files) : [], opts.includeHidden === true);
     const local = scan.files;
     if (!state && local.size === 0) {
-      throw new CliError({ code: "INVALID_ARG", message: `No files in ${dir} to push${scan.skipped.length > 0 ? ` (left out: ${scan.skipped.join(", ")})` : ""}.` });
+      throw new CliError({ code: "INVALID_ARG", message: scan.skipped.length > 0
+        // The names are the file system's: a line break in one starts no line of the error.
+        ? outside`No files in ${dir} to push (left out: ${joinOutside(scan.skipped.map((name) => outside`${outsidePath(name)}`), ", ")}).`
+        : `No files in ${dir} to push.` });
     }
     const deletes = opts.delete ?? [];
     const changed = state ? [...local].filter(([path, f]) => state.files[path] !== f.sha256).map(([path]) => path) : [...local.keys()];
@@ -181,10 +187,10 @@ export const artifactPublishCommand = defineCommand(
   },
 );
 
-/** `raft artifact push` again, as given (the line an expired question gives). */
-function pushRerunLine(dir: string, opts: PublishOpts): string {
+/** `raft artifact push` again, as given (the line an expired question gives). A description or note with a line break is not written back (shellWordOrSame); a title or label is one line. */
+export function pushRerunLine(dir: string, opts: PublishOpts): string {
   const words = ["raft artifact push", shellQuoteArg(dir)];
-  const flag = (name: string, value: string | undefined) => { if (value !== undefined) words.push(`${name} ${shellQuoteArg(value)}`); };
+  const flag = (name: string, value: string | undefined) => { if (value !== undefined) words.push(`${name} ${raftTextHoldsBreak(value) ? shellWordOrSame(value, name.replace(/^-+/, "")) : shellQuoteArg(value)}`); };
   flag("--target", opts.target);
   flag("--title", opts.title);
   flag("--description", opts.description);
@@ -236,8 +242,12 @@ async function channelAnnouncementChannelFor(client: Parameters<typeof createAge
  * server's announcement flag is off, so refuse before storing anything.
  */
 async function channelAnnouncementDmPreflight(client: Parameters<typeof createAgentApiSurfaceClient>[0], dmTarget: string): Promise<void> {
-  const info = await createAgentApiSurfaceClient(client).server.info();
-  if (!info.ok) return;
+  // Best effort: an unread inventory (a failure, or the read budget's 429) lets the push go on.
+  const info = await createAgentApiSurfaceClient(client).server.info().catch((err: unknown) => {
+    if (err instanceof CliError && err.code === "RATE_LIMITED") return null;
+    throw err;
+  });
+  if (!info?.ok) return;
   const channels = info.data?.channels ?? [];
   if (channels.length > 0 && !("announcement" in channels[0]!)) {
     throw new CliError({

@@ -8,19 +8,23 @@ import {
   type ZodOpenApiResponsesObject,
 } from "zod-openapi";
 
+import { agentCodexRealtimeContract } from "./agentCodexRealtimeContract";
 import { attachmentUploadContract } from "./attachmentUploadContract";
 import { readStateContract } from "./readStateContract";
+import { voiceDictationContract } from "./voiceDictationContract";
 
 type ResponseDefinition = Readonly<{
   description: string;
-  schema: z.ZodType;
+  schema?: z.ZodType;
 }>;
 
 type RegisteredOperation = Readonly<{
-  method: "get" | "post" | "delete";
+  method: "get" | "post" | "patch" | "delete";
   path: string;
   operationId: string;
   summary: string;
+  /** Default `bearerAndServer` requires `bearerAuth` + `X-Server-Id`; `bearerOnly` is for user-scoped endpoints where `X-Server-Id` is optional. */
+  security?: "bearerAndServer" | "bearerOnly";
   requestParams?: z.ZodObject;
   requestBody?: z.ZodType;
   responses: Readonly<Record<number, ResponseDefinition>>;
@@ -60,6 +64,20 @@ export const openApiContractModules = {
       description: "Read positions and unread marks of the authenticated member's conversations.",
     }],
     operations: readStateContract,
+  }),
+  voiceDictation: defineContractModule({
+    tags: [{
+      name: "Voice dictation",
+      description: "Issue streaming composer voice dictation permits, stream route hints, and client timing policies.",
+    }],
+    operations: voiceDictationContract,
+  }),
+  agentCodexRealtime: defineContractModule({
+    tags: [{
+      name: "Agent Codex Realtime voice",
+      description: "Issue ephemeral WebRTC ICE/TURN servers and manage direct Codex Realtime WebRTC voice calls.",
+    }],
+    operations: agentCodexRealtimeContract,
   }),
 } as const;
 
@@ -114,12 +132,16 @@ const buildResponses = (
       throw new Error(`Invalid OpenAPI response status: ${status}`);
     }
     const openApiStatus = status as `${1 | 2 | 3 | 4 | 5}${string}`;
-    result[openApiStatus] = {
-      description: response.description,
-      content: {
-        "application/json": { schema: response.schema },
-      },
-    };
+    result[openApiStatus] = response.schema
+      ? {
+          description: response.description,
+          content: {
+            "application/json": { schema: response.schema },
+          },
+        }
+      : {
+          description: response.description,
+        };
   }
   return result;
 };
@@ -131,7 +153,9 @@ const buildOperation = (
   operationId: definition.operationId,
   summary: definition.summary,
   tags: [...tags],
-  security: [{ bearerAuth: [], serverScope: [] }],
+  security: definition.security === "bearerOnly"
+    ? [{ bearerAuth: [] }, { bearerAuth: [], serverScope: [] }]
+    : [{ bearerAuth: [], serverScope: [] }],
   ...(definition.requestParams
     ? { requestParams: { path: definition.requestParams } }
     : {}),
@@ -163,6 +187,9 @@ export const buildOpenApiDocument = (): ReturnType<typeof createDocument> => {
       case "post":
         pathItem.post = operation;
         break;
+      case "patch":
+        pathItem.patch = operation;
+        break;
       case "delete":
         pathItem.delete = operation;
         break;
@@ -175,7 +202,7 @@ export const buildOpenApiDocument = (): ReturnType<typeof createDocument> => {
     info: {
       title: "Raft API",
       version: "0.1.0",
-      description: "Generated Raft API contract. The registry contains the attachment-upload pilot and Mark as Unread.",
+      description: "Generated Raft API contract. Registered modules: attachment uploads, Mark as Unread, voice dictation permits, and Agent Codex Realtime voice.",
     },
     servers: [{
       url: "/",

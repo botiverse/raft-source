@@ -11,6 +11,8 @@ import {
   featureFlags,
   oauthAppLinkPreviews,
   oauthAppPermissionRevisions,
+  oauthAppTextRevisions,
+  oauthClientInstalls,
   oauthClients,
   serverAgentMembers,
   serverMembers,
@@ -23,6 +25,7 @@ import {
   APP_ADMIN_REVIEW_DIGEST_TASK_KIND,
   appAdminReviewDigestRegistry,
   checkAppAdminReviewDigest,
+  appAdminReviewDigestDue,
   countAppAdminReviewQueues,
   DIGEST_MIN_INTERVAL_MS,
 } from "./appAdminReviewDigest";
@@ -428,4 +431,90 @@ test("a failed send retries that recipient alone, through recovery, with the sam
   assert.match(retried.subject, /App Admin 有 1 項審核待處理/);
   assert.equal(delivered.filter((email) => email.to === admin.email).length, 1);
   assert.equal(delivered.filter((email) => email.to === owner.email).length, 1);
+});
+
+/** A text revision of an App; marked so the email can be searched for it. */
+async function textRevision(clientId: string, authorId: string, revision: number, state: "active" | "pending_review", createdAt: Date) {
+  const [row] = await getDb().insert(oauthAppTextRevisions).values({
+    clientId, revision, name: "UNTRUSTED-TEXT-NAME", description: "UNTRUSTED-TEXT-DESCRIPTION", state,
+    createdByType: "human", createdById: authorId, createdAt,
+  }).returning();
+  return row!;
+}
+
+async function otherServer(ownerId: string) {
+  const [server] = await getDb().insert(servers).values({ name: "Installer", slug: `installer-${randomUUID().slice(0, 8)}`, ownerId }).returning();
+  return server!;
+}
+
+test("prompt text revisions are a queue; Servers yet to confirm an App's current text are told of but never send a digest by themselves", async ({ db: _db }) => {
+  await setDigestFlag(true);
+  const { owner } = await seedBotiverse();
+  // A third-party App with a current text (2 days old) and a revision waiting (4 hours old).
+  const app = await seedApp(owner.id);
+  const current = await textRevision(app.id, owner.id, 1, "active", at(-48 * HOUR));
+  // Three installs: one unconfirmed, one confirmed, one suspended (doesn't count).
+  const [unconfirmed, confirmed, suspended] = [await otherServer(owner.id), await otherServer(owner.id), await otherServer(owner.id)];
+  await getDb().insert(oauthClientInstalls).values([
+    { serverId: unconfirmed.id, clientId: app.id, installedByUserId: owner.id },
+    { serverId: confirmed.id, clientId: app.id, installedByUserId: owner.id, confirmedTextRevisionId: current.id },
+    { serverId: suspended.id, clientId: app.id, installedByUserId: owner.id, status: "suspended" },
+  ]);
+  await getDb().update(oauthClients).set({ textCurrentRevisionId: current.id }).where(eq(oauthClients.id, app.id));
+  // A disabled App's installs and an App with no current text count for nothing.
+  const disabled = await seedApp(owner.id, { enabled: false });
+  const disabledText = await textRevision(disabled.id, owner.id, 1, "active", at(-90 * HOUR));
+  await getDb().update(oauthClients).set({ textCurrentRevisionId: disabledText.id }).where(eq(oauthClients.id, disabled.id));
+  await getDb().insert(oauthClientInstalls).values({ serverId: unconfirmed.id, clientId: disabled.id, installedByUserId: owner.id });
+  const textless = await seedApp(owner.id);
+  await getDb().insert(oauthClientInstalls).values({ serverId: unconfirmed.id, clientId: textless.id, installedByUserId: owner.id });
+  // A server_local App its own Server hasn't confirmed.
+  const local = await seedApp(owner.id, { appType: "server_local" });
+  const localText = await textRevision(local.id, owner.id, 1, "active", at(-72 * HOUR));
+  await getDb().update(oauthClients).set({ textCurrentRevisionId: localText.id }).where(eq(oauthClients.id, local.id));
+
+  // Only Servers to confirm: nothing a reader decides waits, so no digest.
+  const onlyConfirmations = await countAppAdminReviewQueues();
+  assert.deepEqual(onlyConfirmations.map(({ queue, count }) => [queue, count]), [["prompt_text_confirmation", 2]]);
+  assert.equal(onlyConfirmations[0]!.oldestAt?.toISOString(), at(-72 * HOUR).toISOString());
+  assert.deepEqual(await checkAppAdminReviewDigest({ clock: () => T0 }), { outcome: "nothing_waiting" });
+  assert.equal(attempts.length, 0);
+
+  // A text revision waits: a digest, which also tells of the Servers to confirm.
+  const pending = await textRevision(app.id, owner.id, 2, "pending_review", at(-4 * HOUR));
+  await getDb().update(oauthClients).set({ textPendingRevisionId: pending.id }).where(eq(oauthClients.id, app.id));
+  // A pending revision the App does not point at does not count.
+  await textRevision(local.id, owner.id, 2, "pending_review", at(-90 * HOUR));
+  const counted = await countAppAdminReviewQueues();
+  assert.deepEqual(counted.map(({ queue, count, keys }) => [queue, count, keys.length]), [["prompt_text", 1, 1], ["prompt_text_confirmation", 2, 2]]);
+  assert.equal((await checkAppAdminReviewDigest({ clock: () => T0 })).outcome, "queued");
+  assert.equal(delivered.length, 1);
+  const [email] = delivered;
+  // The subject counts what its reader decides: the text revision, not the Servers to confirm.
+  assert.match(email!.subject, /^1 review is waiting in App Admin — Raft$/);
+  for (const line of [
+    "Prompt text (name, description, When to use): 1, the oldest waiting 4 hours",
+    "Servers yet to confirm an App's current prompt text (their admins confirm): 2, the oldest waiting 3 days",
+  ]) assert.ok(email!.text!.includes(line), line);
+  const everything = `${email!.subject}\n${email!.html}\n${email!.text}`;
+  assert.equal(everything.includes("UNTRUSTED"), false);
+  for (const task of [...await tasksOf(APP_ADMIN_REVIEW_DIGEST_TASK_KIND), ...await tasksOf(APP_ADMIN_REVIEW_DIGEST_EMAIL_TASK_KIND)]) {
+    const stored = JSON.stringify(task.payload);
+    assert.equal(stored.includes("UNTRUSTED"), false);
+    for (const id of [app.id, unconfirmed.id, pending.id]) assert.equal(stored.includes(id), false);
+  }
+
+  // Another Server installs it unconfirmed: told next time, but not a reason for a digest.
+  const later = await otherServer(owner.id);
+  await getDb().insert(oauthClientInstalls).values({ serverId: later.id, clientId: app.id, installedByUserId: owner.id });
+  assert.deepEqual(await checkAppAdminReviewDigest({ clock: () => at(2 * HOUR) }), { outcome: "nothing_new" });
+});
+
+test("a digest is due for what its readers decide; the confirmation queue alone, new or not, never makes it due", () => {
+  const queue = (name: "prompt_text" | "prompt_text_confirmation", keys: string[]) => ({ queue: name, count: keys.length, oldestAt: null, keys, truncated: false });
+  const last = { at: T0, queues: [queue("prompt_text", ["a"]), queue("prompt_text_confirmation", ["x"])] };
+  assert.equal(appAdminReviewDigestDue([queue("prompt_text_confirmation", ["x", "y"])], null, T0), "nothing_waiting");
+  assert.equal(appAdminReviewDigestDue([queue("prompt_text", ["a"]), queue("prompt_text_confirmation", ["x", "y"])], last, at(HOUR)), "nothing_new");
+  assert.equal(appAdminReviewDigestDue([queue("prompt_text", ["a", "b"]), queue("prompt_text_confirmation", ["x"])], last, at(HOUR)), "due");
+  assert.equal(appAdminReviewDigestDue([queue("prompt_text", ["a"])], last, at(25 * HOUR)), "due");
 });

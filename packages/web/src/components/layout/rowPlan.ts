@@ -12,7 +12,10 @@ import type { RowUnit } from "../ui/seamCascade";
  *   soon as the room allows.
  * - Rule 4: short of room every column gives up, in proportion, what it has above its content's minimum; then the
  *   thread folds; then the folded column gives way to 360; then all shrink in proportion and clip, to 160; past
- *   that the rightmost column becomes a tab in its left neighbour's head (`groups`). Saved widths never change.
+ *   that the rightmost column becomes a tab in its left neighbour's head (`groups`). Saved widths never change. The
+ *   workspace tabs shell's columns give way by the same steps; at the last one a shell column grouped with the shell
+ *   column left of it merges into it (`workspaceShellHosts`), and the shell's first column never joins the
+ *   conversation's.
  * - Rule 5: one region expanded fills the row; every other column is 160.
  *
  * The thread may stand in any column of the side layout, alone or stacked with sections (slock moves it, stdrc's
@@ -44,6 +47,12 @@ export const ARTIFACTS_PAGE_ARTIFACT = "artifacts-page-artifact";
  * clipped under 320), with the row's Expand (rule 5).
  */
 export const APPS_PAGE_APP = "apps-page-app";
+/**
+ * The workspace tabs shell's columns (workspace/WorkspaceShellEntry, `workspace_tabs_v0`): up to 4 columns of panes,
+ * each a column of the row while it shows tabs, at its own saved width (per anchor, the shell's store; the detail
+ * column's by default, lib/panelBounds `detail`), right of the side layout's columns. One key per place, left to right.
+ */
+export const WORKSPACE_SHELL_COLUMNS = ["workspace-shell", "workspace-shell-2", "workspace-shell-3", "workspace-shell-4"] as const;
 
 /** The unit key of the side layout's column `column` (ChannelSideArea `planColumns`). */
 export const sideColumnKey = (column: number) => `col:${column}`;
@@ -176,15 +185,51 @@ export function decideFold(input: PlanInput): { fold: boolean; rebalance: RowPla
 
 /**
  * Rule 4's last step: while the row can't give every column its 160, the rightmost column becomes a tab in its left
- * neighbour's head (the prototype's groupUnits). Indices into `units`.
+ * neighbour's head (the prototype's groupUnits). Indices into `units`. `apart(index)`: the unit at `index` never
+ * joins the conversation's column, alone or in a column it shares (the workspace tabs shell's first column,
+ * tabs-and-panes.md "Squeezed panes keep their titles"): where that is the next step, the row stops giving way there.
  */
-export function groupUnits(count: number, available: number): number[][] {
+export function groupUnits(count: number, available: number, apart?: (index: number) => boolean): number[][] {
   const groups = Array.from({ length: count }, (_, index) => [index]);
   while (groups.length > 1 && groups.length * ROW_COLUMN_MIN_WIDTH > available + 0.5) {
+    if (groups.length === 2 && apart && groups[1]!.some(apart)) break;
     const last = groups.pop()!;
     groups[groups.length - 1]!.push(...last);
   }
   return groups;
+}
+
+/** The shell's first column stays out of the conversation's column (`groupUnits`' `apart`). */
+function shellApart(units: readonly PlanUnit[]): (index: number) => boolean {
+  return (index) => units[index]?.key === WORKSPACE_SHELL_COLUMNS[0];
+}
+
+/**
+ * The workspace tabs shell's columns merged at rule 4's last step (tabs-and-panes.md, "Squeezed panes keep their
+ * titles"): a shell column in one group with the shell column left of it doesn't become a tab in a head; its panes'
+ * tabs join that column's top pane's tab bar after a divider. For each of the shell's `count` columns, left to right,
+ * the index of the shell column that shows it: its own where it stands on its own (no plan, or in a group of its own).
+ */
+export function workspaceShellHosts(plan: RowPlan | null, count: number): number[] {
+  const hosts = Array.from({ length: count }, (_, index) => index);
+  if (!plan) return hosts;
+  const groupOf = (index: number) => {
+    const unit = plan.units.findIndex((each) => each.key === WORKSPACE_SHELL_COLUMNS[index]);
+    return unit < 0 ? -1 : plan.groups.findIndex((group) => group.includes(unit));
+  };
+  for (let index = 1; index < count; index += 1) {
+    const group = groupOf(index);
+    if (group >= 0 && group === groupOf(index - 1)) hosts[index] = hosts[index - 1]!;
+  }
+  return hosts;
+}
+
+/** A unit that is a shell column merged into the shell column left of it, in the same group (`workspaceShellHosts`). */
+export function isMergedShellUnit(units: readonly PlanUnit[], group: readonly number[], index: number): boolean {
+  const at = (WORKSPACE_SHELL_COLUMNS as readonly string[]).indexOf(units[index]?.key ?? "");
+  if (at < 1) return false;
+  const left = units.findIndex((unit) => unit.key === WORKSPACE_SHELL_COLUMNS[at - 1]);
+  return left >= 0 && group.includes(left);
 }
 
 /** The unit holding `region` (a folded thread is the conversation's). */
@@ -198,7 +243,7 @@ export function planRow(input: PlanInput): RowPlan {
   if (input.expanded) {
     const fold = input.expandFold && !!input.thread && threadAt(input.columns) >= 0;
     const units = buildUnits(input, fold);
-    const groups = groupUnits(units.length, available);
+    const groups = groupUnits(units.length, available, shellApart(units));
     const unit = unitOf(units, input.expanded);
     const group = groups.findIndex((g) => g.includes(unit));
     if (unit >= 0 && group >= 0) {
@@ -212,7 +257,7 @@ export function planRow(input: PlanInput): RowPlan {
   }
   const { fold, rebalance } = decideFold(input);
   const units = buildUnits(input, fold);
-  const groups = groupUnits(units.length, available);
+  const groups = groupUnits(units.length, available, shellApart(units));
   const widths = solveUnits(groups.map((group) => units[group[0]!]!), available).widths;
   return { fold, units, groups, widths, expanded: null, expandedUnit: null, rebalance };
 }
@@ -274,6 +319,16 @@ export function withArtifactsPageArtifactColumn(columns: readonly PlanColumn[], 
  */
 export function withAppsPageAppColumn(columns: readonly PlanColumn[], app: { saved: number; contentMin: number }): PlanColumn[] {
   return [{ key: APPS_PAGE_APP, regions: [APPS_PAGE_APP], mins: [app.contentMin], saved: app.saved }, ...columns];
+}
+
+/**
+ * The row's columns with the workspace tabs shell showing: its columns after the side layout's (MainLayout's row puts
+ * them there, index.css `order: 50`; only the shortcuts panel stands right of them), each at its saved width, with
+ * its content minimum, each its own region (a maximized pane's column is the region expanded, rule 5). Each one's
+ * element is the one marked `data-row-column` with its key in the row (rowLayout).
+ */
+export function withWorkspaceShellColumns(columns: readonly PlanColumn[], shell: readonly { key: string; saved: number }[], contentMin: number): PlanColumn[] {
+  return [...columns, ...shell.map(({ key, saved }) => ({ key, regions: [key], mins: [contentMin], saved }))];
 }
 
 /** How many columns the row shows side by side: one leaves nothing to expand into (rule 5). */

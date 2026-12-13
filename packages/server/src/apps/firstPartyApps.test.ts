@@ -116,7 +116,7 @@ test("mounting: each app's agent API, web API and internal routes where the regi
   // Account routes (no server scoping) only where an app declares one: Artifacts' `GET /:id/open`.
   assert.deepEqual(web.accountRouters.map((entry) => entry.path), ["/api/artifacts"]);
   assert.ok(limits.every((key) => firstPartyApps().some((entry) => key.startsWith(`${entry.id}.`))), limits.join(", "));
-  assert.deepEqual(limits.filter((key) => key.startsWith("artifacts.")).sort(), ["artifacts.attachmentSaves", "artifacts.backlinks", "artifacts.commentImages", "artifacts.dashboard", "artifacts.downloadZip", "artifacts.frame", "artifacts.homeChange", "artifacts.links", "artifacts.locate", "artifacts.mentionCandidates", "artifacts.shareAudience", "artifacts.write"]);
+  assert.deepEqual(limits.filter((key) => key.startsWith("artifacts.")).sort(), ["artifacts.attachmentSaves", "artifacts.backlinks", "artifacts.commentImages", "artifacts.dashboard", "artifacts.details", "artifacts.downloadZip", "artifacts.frame", "artifacts.homeChange", "artifacts.links", "artifacts.locate", "artifacts.mentionCandidates", "artifacts.shareAudience", "artifacts.write"]);
   const internals = mountFirstPartyAppInternals().map((entry) => entry.path);
   assert.ok(internals.includes("/internal/artifacts-content"));
   // The publish check Worker's lease and result (task #130), behind a token of its own.
@@ -375,4 +375,35 @@ test("recordObjectEvent: a recipient marked read gets the event on its Activity 
   // The recipient rows themselves say nothing of it: one per recipient, its strongest reason.
   const recipients = await db.select().from(objectEventRecipients).where(eq(objectEventRecipients.eventId, settled.id));
   assert.equal(recipients.length, 5);
+});
+
+test("message change delivery rechecks the private conversation and live server membership at handover", async ({ db, seed }) => {
+  const { MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY } = await import("@botiverse/raft-shared");
+  const { addAgent, removeAgent } = await import("../services/channelService");
+  const { createAgent } = await import("../services/agentService");
+  const { serverAgentMembers, featureFlags } = await import("../db/schema");
+  await db.update(featureFlags).set({ defaultEnabled: true }).where(eq(featureFlags.key, MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY));
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  const privateRoom = await seed.channel({ server, members: [owner], visibility: "private" });
+  const publicRoom = await seed.channel({ server, members: [owner] });
+  const agent = await createAgent(server.id, "change-reader", { runtime: "codex" });
+  await addAgent(privateRoom.id, agent.id);
+  const event = async (channelId: string, actionChannelIds: string[] = []) => createSystemAppAgentEvent({
+    serverId: server.id, agentId: agent.id, systemApp: "system.message-change-notices",
+    kind: "notification", summary: "edited", ttlMs: 60_000,
+    payload: { app_event: { app: "message-change-notices", kind: "message-change", channelId,
+      messageId: randomUUID(), change: "edited", actionChannelIds } },
+  });
+  const privateNotice = await event(privateRoom.id);
+  const linkedNotice = await event(publicRoom.id, [privateRoom.id]);
+  const publicNotice = await event(publicRoom.id);
+  const before = await partitionDeliverableSystemAppEvents([privateNotice, linkedNotice, publicNotice], row => row);
+  assert.equal(before.deliverable.length, 3);
+  await removeAgent(privateRoom.id, agent.id);
+  const after = await partitionDeliverableSystemAppEvents([privateNotice, linkedNotice, publicNotice], row => row);
+  assert.deepEqual(after.deliverable.map(row => row.id), [publicNotice.id]);
+  await db.delete(serverAgentMembers).where(and(eq(serverAgentMembers.serverId, server.id), eq(serverAgentMembers.agentId, agent.id)));
+  const left = await partitionDeliverableSystemAppEvents([publicNotice], row => row);
+  assert.deepEqual(left.vetoed.map(row => row.id), [publicNotice.id]);
 });

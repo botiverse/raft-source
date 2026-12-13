@@ -44,7 +44,8 @@ import {
 } from "@botiverse/raft-shared";
 import { linkedObjectKinds } from "../apps/firstPartyApps";
 import { getDb } from "../db/index";
-import { channelHumans, channels, jointChannels, jointChannelServers, serverMembers } from "../db/schema";
+import { channels, jointChannelMembers, jointChannels, jointChannelServers, serverMembers } from "../db/schema";
+import { resolveHumanChannelMemberSql } from "./humanChannelMembership";
 import type { AppObjectHome } from "../platform/apps";
 import { agentConversationRefs } from "../platform/conversations";
 import { serverNames, serversOfUser } from "../platform/links";
@@ -265,22 +266,43 @@ async function audienceOf(owner: DescriptionOwner, person: PersonServers | null)
   });
 }
 
-/** Which of these servers' active joint channels (a live projection of a live joint) the person is a member of. One query. */
+/**
+ * Which of these servers' active joint channels (a live projection of a live
+ * joint) the person is a member of: their J entry there
+ * (resolveHumanChannelMemberSql), not a channel_humans row, which a J member
+ * may lack and a removed one may keep. Two queries.
+ */
 async function jointServersOfPerson(userId: string, serverIds: readonly ServerId[]): Promise<Set<string>> {
+  if (serverIds.length === 0) return new Set();
   const db = getDb();
-  const memberChannels = db.select({ channelId: channelHumans.channelId }).from(channelHumans).where(eq(channelHumans.userId, userId));
+  // Candidates: these servers' active projections of the joints the person is in.
+  const candidates = await db
+    .select({ channelId: jointChannelServers.localChannelId })
+    .from(jointChannelServers)
+    .innerJoin(jointChannelMembers, and(
+      eq(jointChannelMembers.jointChannelId, jointChannelServers.jointChannelId),
+      eq(jointChannelMembers.userId, userId),
+    ))
+    .where(and(
+      inArray(jointChannelServers.serverId, [...serverIds]),
+      eq(jointChannelServers.status, "active"),
+    ));
+  const localChannelIds = [...new Set(candidates.map((row) => row.channelId))];
+  if (localChannelIds.length === 0) return new Set();
+  const member = await resolveHumanChannelMemberSql({ localChannelIds }, db);
   const rows = await db
     .selectDistinct({ serverId: channels.serverId })
     .from(channels)
     .innerJoin(jointChannelServers, eq(jointChannelServers.localChannelId, channels.id))
     .innerJoin(jointChannels, eq(jointChannels.id, jointChannelServers.jointChannelId))
     .where(and(
-      inArray(channels.id, memberChannels),
+      inArray(channels.id, localChannelIds),
       inArray(channels.serverId, [...serverIds]),
       eq(channels.type, "joint"),
       isNull(channels.deletedAt),
       eq(jointChannelServers.status, "active"),
       eq(jointChannels.status, "active"),
+      member({ id: sql`${channels.id}`, type: sql`${channels.type}` }, sql`${userId}::uuid`),
     ));
   return new Set(rows.map((row) => row.serverId));
 }

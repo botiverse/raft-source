@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
@@ -76,6 +76,22 @@ test("deleteWorkspaceDirectory removes only valid workspace directories", async 
     assert.equal(await deleteWorkspaceDirectory(root, AGENT_ID, idleGuard), true);
     assert.deepEqual(await scanWorkspaceDirectories(root), []);
     assert.equal(await deleteWorkspaceDirectory(root, "../outside", idleGuard), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("deleteWorkspaceDirectory removes a workspace holding read-only directories", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-delete-ro-"));
+  try {
+    const modDir = path.join(root, AGENT_ID, "go", "pkg", "mod", "example.com@v1.0.0");
+    await mkdir(modDir, { recursive: true });
+    await writeFile(path.join(modDir, "a.go"), "package a\n");
+    await chmod(path.join(modDir, "a.go"), 0o444);
+    for (let dir = modDir; dir !== path.join(root, AGENT_ID); dir = path.dirname(dir)) await chmod(dir, 0o555);
+
+    assert.equal(await deleteWorkspaceDirectory(root, AGENT_ID, idleGuard), true);
+    assert.equal(existsSync(path.join(root, AGENT_ID)), false);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -404,6 +420,81 @@ test("WorkspaceScanCache shares one running scan, reuses its answer for the TTL,
   assert.deepEqual(calls.at(-1), "server-b");
 });
 
+test("scanWorkspaceDirectories with agentIds walks and reports only those agents' workspaces (#wg-agent-migration:#41)", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-"));
+  try {
+    await mkdir(path.join(root, AGENT_ID));
+    await writeFile(path.join(root, AGENT_ID, "MEMORY.md"), "memo");
+    await mkdir(path.join(root, OTHER_AGENT_ID, "big"), { recursive: true });
+    for (let i = 0; i < 50; i += 1) await writeFile(path.join(root, OTHER_AGENT_ID, "big", `f${i}`), "x");
+    let fsCalls = 0;
+    const base = createFsCallLimiter(4);
+    const counting: FsCallLimiter = (fn) => { fsCalls += 1; return base(fn); };
+
+    const scoped = await scanWorkspaceDirectories(root, { agentIds: [AGENT_ID.toUpperCase(), "not-here"], limiter: counting });
+    assert.deepEqual(scoped.map((dir) => [dir.directoryName, dir.totalSizeBytes, dir.fileCount]), [[AGENT_ID, 4, 1]]);
+    // The root's stat, its listing and MEMORY.md's stat (the Worker inbox lstat too): never the other workspace's 50 files.
+    assert.ok(fsCalls <= 4, `scoped scan made ${fsCalls} file system calls`);
+
+    const all = await scanWorkspaceDirectories(root);
+    assert.deepEqual(all.map((dir) => dir.directoryName).sort(), [AGENT_ID, OTHER_AGENT_ID].sort());
+    assert.deepEqual(await scanWorkspaceDirectories(root, { agentIds: [] }), []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("WorkspaceScanCache answers agentIds from a fresh full scan, else scans only them, never joining a running full scan", async () => {
+  let now = 0;
+  const releases: Array<() => void> = [];
+  const asked: Array<readonly string[] | undefined> = [];
+  const dir = (name: string) => ({ directoryName: name, totalSizeBytes: 1, lastModified: new Date(0).toISOString(), fileCount: 1 });
+  const scan = vi.fn(async (_dir: string, options?: { agentIds?: readonly string[] }) => {
+    asked.push(options?.agentIds);
+    await new Promise<void>((resolve) => { releases.push(resolve); });
+    return options?.agentIds ? options.agentIds.map(dir) : [dir(AGENT_ID), dir(OTHER_AGENT_ID)];
+  });
+  const cache = new WorkspaceScanCache("/data", scan, () => now, 1_000);
+
+  // A full scan is running: a scoped request does not wait on it.
+  const full = cache.get(SERVER_ID);
+  const scoped = cache.get(SERVER_ID, { agentIds: [AGENT_ID.toUpperCase()] });
+  const joined = cache.get(SERVER_ID, { agentIds: [AGENT_ID] });
+  assert.equal(scan.mock.calls.length, 2);
+  assert.deepEqual(asked, [undefined, [AGENT_ID]]);
+  releases[1]!();
+  assert.deepEqual((await scoped).map((d) => d.directoryName), [AGENT_ID]);
+  assert.equal(await joined, await scoped);
+  releases[0]!();
+  await full;
+
+  // A fresh full scan answers a scoped request, filtered, without scanning.
+  assert.deepEqual((await cache.get(SERVER_ID, { agentIds: [OTHER_AGENT_ID] })).map((d) => d.directoryName), [OTHER_AGENT_ID]);
+  assert.equal(scan.mock.calls.length, 2);
+
+  // A scoped answer never stands in for the full one.
+  now = 2_000;
+  const scopedAgain = cache.get(SERVER_ID, { agentIds: [AGENT_ID] });
+  const fullAgain = cache.get(SERVER_ID);
+  assert.equal(scan.mock.calls.length, 4);
+  releases[2]!();
+  releases[3]!();
+  assert.deepEqual((await scopedAgain).map((d) => d.directoryName), [AGENT_ID]);
+  assert.equal((await fullAgain).length, 2);
+});
+
+test("WorkspaceScanCache does not answer agentIds from a full scan that ran out of time for them", async () => {
+  const dir = (name: string, partial: boolean) => ({ directoryName: name, totalSizeBytes: 1, lastModified: new Date(0).toISOString(), fileCount: 1, ...(partial ? { partial: true } : {}) });
+  const scan = vi.fn(async (_dir: string, options?: { agentIds?: readonly string[] }) =>
+    options?.agentIds ? options.agentIds.map((id) => dir(id, false)) : [dir(AGENT_ID, true), dir(OTHER_AGENT_ID, false)]);
+  const cache = new WorkspaceScanCache("/data", scan, () => 0, 1_000);
+  await cache.get(SERVER_ID);
+  assert.deepEqual(await cache.get(SERVER_ID, { agentIds: [OTHER_AGENT_ID] }), [dir(OTHER_AGENT_ID, false)]);
+  assert.equal(scan.mock.calls.length, 1, "a complete entry comes from the full scan");
+  assert.deepEqual(await cache.get(SERVER_ID, { agentIds: [AGENT_ID] }), [dir(AGENT_ID, false)]);
+  assert.equal(scan.mock.calls.length, 2, "a partial entry is scanned on its own");
+});
+
 test("WorkspaceScanCache does not keep a scan that a delete overtook", async () => {
   let release!: () => void;
   let n = 0;
@@ -424,4 +515,25 @@ test("WorkspaceScanCache does not keep a scan that a delete overtook", async () 
   await stale;
   assert.equal((await fresh)[0]!.directoryName, "d2");
   assert.equal((await cache.get(null))[0]!.directoryName, "d2");
+});
+
+test("scanWorkspaceDirectories counts an agent's Worker inbox record, which a move packs into its workspace", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "daemon-workspaces-"));
+  try {
+    await mkdir(path.join(root, AGENT_ID));
+    await writeFile(path.join(root, AGENT_ID, "MEMORY.md"), "memo");
+    await mkdir(path.join(root, OTHER_AGENT_ID));
+    const record = JSON.stringify({ v: 1, handBack: [{ id: "m1", content: "x".repeat(500) }] });
+    await mkdir(path.join(root, ".agent-state", AGENT_ID), { recursive: true });
+    await writeFile(path.join(root, ".agent-state", AGENT_ID, "worker-inbox.json"), record);
+
+    const directories = await scanWorkspaceDirectories(root);
+    const withInbox = directories.find((entry) => entry.directoryName === AGENT_ID);
+    assert.equal(withInbox?.totalSizeBytes, Buffer.byteLength("memo") + Buffer.byteLength(record));
+    assert.equal(withInbox?.fileCount, 2);
+    assert.equal(directories.find((entry) => entry.directoryName === OTHER_AGENT_ID)?.totalSizeBytes, 0);
+    assert.equal(directories.some((entry) => entry.directoryName === ".agent-state"), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

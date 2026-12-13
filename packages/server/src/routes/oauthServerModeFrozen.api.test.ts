@@ -20,7 +20,7 @@
 // server-mode answer.
 //
 // Fixture: __fixtures__/oauthServerModeFrozen.json
-// sha256:  f6020f2ba76528a5d51d59fde67c8917a10c953e7f1333120dda36b2681a3aad
+// sha256:  2ef41c5bc1820371d1e23464efd29c011adaddb17f556c6a80659aafe8c8f2b7
 // From phase 3a PR 1 on, a PR that changes the fixture is blocked (review
 // rule; the last test pins the sha256 above, so the change shows here too).
 // Reviewed changes: per-App RS256 agent tokens (Tenny's design) add the RS256
@@ -34,6 +34,9 @@
 // on S ends its token answer with "installation_id", the first new UUID after
 // the token body, so later UUIDs in those records move up by one; server-local
 // rows without an installation row did not change.
+// Every ID token carries a random `jti` (#proj-apps:#132, for Stamp's custody
+// audit; Tenny asked for it): each recorded ID token payload gains
+// "jti":"<jti>" after "exp"; nothing else moved.
 //
 // Normalisation (Normaliser below), applied to request lines, header values,
 // bodies and the decoded ID token; everything else is kept byte for byte,
@@ -47,7 +50,8 @@
 //   of a kind by first appearance within the record (dates: by occurrence);
 // - `expires_in` -> <~Ns>, N rounded to the minute: the endpoint floors the
 //   time left on a token minted milliseconds earlier (3599 or 3600 for an hour);
-// - ID token: `iat` -> <now> (checked within 5 minutes of the clock), `exp` ->
+// - ID token: `jti` -> <jti> (checked to be 22 base64url characters; random per
+//   token), `iat` -> <now> (checked within 5 minutes of the clock), `exp` ->
 //   <now+expires_in> when it is exactly iat + expires_in; the signature, random
 //   in ES256, is verified against the JWKS and recorded as <verified ES256 signature>.
 //
@@ -283,9 +287,12 @@ class Recorder {
     );
     assert.ok(verified, "ID token: the signature verifies against the JWKS");
 
-    const claims = JSON.parse(payload) as { iat?: number; exp?: number };
+    const claims = JSON.parse(payload) as { iat?: number; exp?: number; jti?: unknown };
     assert.ok(typeof claims.iat === "number" && Math.abs(claims.iat - Date.now() / 1000) < 300, "ID token: iat is now");
+    // #proj-apps:#132: a fresh random jti on every token, 16 bytes base64url.
+    assert.ok(typeof claims.jti === "string" && /^[A-Za-z0-9_-]{22}$/.test(claims.jti), "ID token: jti is 22 base64url characters");
     const timed = payload
+      .replace(/"jti":"[A-Za-z0-9_-]{22}"/, '"jti":"<jti>"')
       .replace(/"iat":(\d+)/, '"iat":<now>')
       .replace(/"exp":(\d+)/, (_m, value: string) => {
         const lifetime = Number(value) - claims.iat!;

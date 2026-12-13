@@ -960,6 +960,115 @@
       }
     },
     {
+      "id": "voice-dictation-microphone",
+      "page": "voice-dictation",
+      "section": "this-device",
+      "platforms": [
+        "web",
+        "desktop"
+      ],
+      "aliases": {
+        "en": [
+          "mic",
+          "microphone",
+          "voice dictation",
+          "audio input",
+          "speech to text"
+        ],
+        "zh-cn": [
+          "麦克风",
+          "语音输入",
+          "语音听写",
+          "输入设备"
+        ],
+        "zh-tw": [
+          "麥克風",
+          "語音輸入",
+          "輸入裝置"
+        ],
+        "ja": [
+          "マイク",
+          "音声入力",
+          "入力デバイス"
+        ],
+        "ko": [
+          "마이크",
+          "음성 입력",
+          "입력 장치"
+        ],
+        "es": [
+          "micrófono",
+          "dictado por voz",
+          "entrada de audio"
+        ],
+        "pt-br": [
+          "microfone",
+          "ditado por voz",
+          "entrada de áudio"
+        ],
+        "ru": [
+          "микрофон",
+          "голосовой ввод",
+          "аудиовход"
+        ]
+      }
+    },
+    {
+      "id": "voice-dictation-personal-dictionary",
+      "page": "voice-dictation",
+      "section": "personal-dictionary",
+      "platforms": [
+        "web",
+        "desktop"
+      ],
+      "aliases": {
+        "en": [
+          "dictionary",
+          "vocabulary",
+          "hotwords",
+          "custom words",
+          "voice dictation"
+        ],
+        "zh-cn": [
+          "个人词典",
+          "热词",
+          "词条",
+          "语音输入",
+          "语音听写"
+        ],
+        "zh-tw": [
+          "個人詞典",
+          "詞條",
+          "語音輸入"
+        ],
+        "ja": [
+          "個人辞書",
+          "単語",
+          "音声入力"
+        ],
+        "ko": [
+          "개인 사전",
+          "단어",
+          "음성 입력"
+        ],
+        "es": [
+          "diccionario personal",
+          "vocabulario",
+          "dictado por voz"
+        ],
+        "pt-br": [
+          "dicionário pessoal",
+          "vocabulário",
+          "ditado por voz"
+        ],
+        "ru": [
+          "личный словарь",
+          "словарь",
+          "голосовой ввод"
+        ]
+      }
+    },
+    {
       "id": "theme",
       "page": "theme",
       "section": "theme",

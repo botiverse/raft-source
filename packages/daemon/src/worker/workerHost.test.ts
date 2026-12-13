@@ -733,7 +733,7 @@ test("a Worker's CLI reads its own queue and books it to its own ledger; its par
 // ── 1b review ──
 
 test("a DM target's ~agent / ~human kind and any case match the delivery's target", async () => {
-  assert.deepEqual(parseDelegationObject({ target: "dm:@Richard~human:ABCD1234" }), { ok: true, object: { kind: "thread", target: "dm:@richard:abcd1234" } });
+  assert.deepEqual(parseDelegationObject({ target: "dm:@Richard~human:ABCD1234" }), { ok: true, object: { kind: "thread", target: "dm:@richard:abcd1234", name: "dm:@Richard:abcd1234" } }, "keyed without case or kind; the peer's name as given");
   assert.deepEqual(parseDelegationObject({ target: "dm:@richard~agent:#3", taskSourceMessageId: "EEEE5555-0000-4000-8000-000000000005" }), {
     ok: true,
     object: { kind: "task", target: "dm:@richard:#3", sourceThread: "dm:@richard:eeee5555" },
@@ -747,8 +747,8 @@ test("a DM target's ~agent / ~human kind and any case match the delivery's targe
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "thread", object: { target: "#General:AAAA2222" } });
     assert.equal(routedTo(f.workers.deliverDelegated("agent-1", inThread("g-1", "aaaa2222"))), "w2");
     assert.equal(routedTo(f.workers.deliverDelegated("agent-1", inThread("g-2", "AAAA2222", { parent_channel_name: "GENERAL" }))), "w2");
-    // One conversation whatever the spelling: a second delegation of it is refused.
-    assert.match((await refusal(f, { target: "#general:aaaa2222" })).message, /^#general:aaaa2222 is already with w2 \(since \d\d:\d\dZ, on grok \/ its default model\)\./);
+    // One conversation whatever the spelling: a second delegation of it is refused, naming it as its holder was given it.
+    assert.match((await refusal(f, { target: "#general:aaaa2222" })).message, /^#General:aaaa2222 is already with w2 \(since \d\d:\d\dZ, on grok \/ its default model\)\./);
   } finally {
     await f.cleanup();
   }
@@ -870,7 +870,7 @@ test("the Workers panel's rows: one per live Worker with its runtime, model, rul
     assert.deepEqual(workers.parentInbox.rows("agent-1"), [{ target: "worker:w1", unread: 1, object: "#general:#7", summary: "ended: @alice stopped it in Raft" }]);
     const item = workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!;
     assert.equal(item.head, "w1 (#general:#7) ended: @alice stopped it in Raft.");
-    assert.match(item.tail!, /^#general:#7 is back with you[:;] .+\nDo not hand #general:#7 to a new Worker unless @alice asks you to\.$/);
+    assert.match(item.tail!, /^It made no output in its last turn\.\n#general:#7 is back with you[:;] .+\nDo not hand #general:#7 to a new Worker unless @alice asks you to\.$/);
   } finally {
     f.release();
     await workers.stopAll();
@@ -984,9 +984,9 @@ test("raft worker follow: the item's notices go to that Worker (reported deliver
     const held = await proxyCall(f, w2, "POST", "/internal/agent-api/worker/follow", { target: STAMP_ITEM });
     assert.deepEqual([held.status, held.json.error], [409, `${STAMP_ITEM} is followed by w1 (#general:00000001): its notices go there.\nNext: if you need them, tell @oar-agent: raft worker report --kind needs_parent.`]);
     const catchAll = await proxyCall(f, w1, "POST", "/internal/agent-api/worker/follow", { target: "app:stamp" });
-    assert.deepEqual([catchAll.status, catchAll.json.error], [400, `"app:stamp" is not an app item. Follow one item of an app, app:<app>/<ref>, as your inbox lists it.\nNext: raft worker follow "${STAMP_ITEM}"`]);
+    assert.deepEqual([catchAll.status, catchAll.json.error], [400, `"app:stamp" is not an app item. Follow one item of an app, app:<app>/<ref>, as your inbox lists it.\nNext: raft worker follow "app:<app>/<ref>" (e.g. app:stamp/github/<owner>/<repo>#<number>)`]);
     const missing = await proxyCall(f, w1, "POST", "/internal/agent-api/worker/follow", {});
-    assert.deepEqual([missing.status, missing.json.error], [400, `Name the app item to follow, as your inbox lists it.\nNext: raft worker follow "${STAMP_ITEM}"`]);
+    assert.deepEqual([missing.status, missing.json.error], [400, `Name the app item to follow, as your inbox lists it.\nNext: raft worker follow "app:<app>/<ref>" (e.g. app:stamp/github/<owner>/<repo>#<number>)`]);
     const byParent = await proxyCall(f, f.parentLaunch.token, "POST", "/internal/agent-api/worker/follow", { target: STAMP_ITEM });
     assert.deepEqual([byParent.status, byParent.json.error], [403, "raft worker follow is for a Worker, not for you: an app item's notices come to you unless one of your Workers follows it.\nNext: to see them, raft inbox check."]);
     // `raft worker list` says what each follows.
@@ -1398,7 +1398,7 @@ test("--also: a Worker's own end lists what it posted there; nothing posted says
     assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/worker/end", { how: "done", text: "Posted.\nWorth remembering:\n- nothing" })).status, 200);
     await until(() => f.ended.length === 1, "its end");
     const item = f.workers.parentInbox.read("agent-1", "worker:w1")!.items.at(-1)!;
-    assert.equal(item.tail, `${thread(1).target} is yours again.\nIt posted under --also: #general:#9 msg=reply-1.`);
+    assert.equal(item.tail, `It made no output in its last turn.\n${thread(1).target} is yours again.\nIt posted under --also: #general:#9 msg=reply-1.`);
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "go", object: thread(3), also: ["#announcements"] });
     assert.equal((await proxyCall(f, f.workerLaunches[1]!.token, "POST", "/internal/agent-api/worker/end", { how: "done", text: "x\nWorth remembering:\n- nothing" })).status, 200);
     await until(() => f.ended.length === 2, "its end");
@@ -1419,7 +1419,51 @@ test("--also and raft worker follow: its end item lists the posts, then the foll
     assert.equal((await proxyCall(f, token, "POST", "/internal/agent-api/worker/end", { how: "done", text: "Posted.\nWorth remembering:\n- nothing" })).status, 200);
     await until(() => f.ended.length === 1, "its end");
     const item = f.workers.parentInbox.read("agent-1", "worker:w1")!.items.at(-1)!;
-    assert.equal(item.tail, `${thread(1).target} is yours again.\nIt posted under --also: #general:#9 msg=reply-1.\nw1 followed ${STAMP_ITEM}: its notices come to you again.`);
+    assert.equal(item.tail, `It made no output in its last turn.\n${thread(1).target} is yours again.\nIt posted under --also: #general:#9 msg=reply-1.\nw1 followed ${STAMP_ITEM}: its notices come to you again.`);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test("a Grok Worker retries OAR open once without effort on UnsupportedOptionError(effort)", async () => {
+  const f = await fixture({ parentConfig: { runtime: "grok", reasoningEffort: "high" } });
+  try {
+    const openEfforts: Array<string | undefined> = [];
+    const runtime = scriptedRuntime({ turn: (turn) => { turn.say("ok"); } });
+    const workerHost = new WorkerHost({
+      dataDir: f.h.dataDir,
+      slockHome: f.h.dataDir,
+      slockCliPath: process.execPath,
+      daemonApiKey: "sk_machine_test",
+      parent: (agentId) => f.h.host.workerParent(agentId),
+      parentOnLegacyHost: () => false,
+      onParentWorkersEnded: () => {},
+      onParentWorkersChanged: () => {},
+      prepareLaunch: async (ctx) => ({
+        runtimeId: "grok",
+        installation: { kind: "available", via: "executable", command: "/fake/grok" },
+        options: { cwd: ctx.workingDirectory, effort: ctx.config.reasoningEffort ?? undefined },
+        busyDelivery: "now",
+      }),
+      openSession: async (launch) => {
+        openEfforts.push(launch.options.effort);
+        if (openEfforts.length === 1) {
+          throw Object.assign(new Error("session/new advertises no thought_level config option, so effort high cannot be applied"), {
+            name: "UnsupportedOptionError",
+            option: "effort",
+          });
+        }
+        return runtime.session(launch.installation, launch.options);
+      },
+      platform: "linux",
+    });
+    try {
+      const name = await workerHost.startWorker({ parentAgentId: "agent-1", brief: "check grok effort", object: thread(1) });
+      assert.equal(name, "w1");
+      assert.deepEqual(openEfforts, ["high", undefined]);
+    } finally {
+      await workerHost.stopAll();
+    }
   } finally {
     await f.cleanup();
   }

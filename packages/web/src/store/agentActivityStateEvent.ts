@@ -16,7 +16,7 @@ export function applyAgentActivityState(data: AgentActivityStatePayload): void {
   // The delivery hold rides the coarse state too: whoever mentions the agent sees it can't respond.
   useAgentStore.getState().updateActivity(data.agentId, data.activity, {
     serverSeq: data.serverSeq, timestamp: data.timestamp,
-    deliveryHold: data.deliveryHold, serviceTier: data.serviceTier, runningWorkers: data.runningWorkers,
+    deliveryHold: data.deliveryHold, serviceTier: data.serviceTier, appliedReasoningEffort: data.appliedReasoningEffort, runningWorkers: data.runningWorkers,
   });
   const agents = useAgentStore.getState().agents;
   const currentServerId = useServerStore.getState().current?.id;

@@ -15,7 +15,6 @@ import {
   agentApiSendV2BodySchema,
   agentApiTaskCreateBodySchema,
   agentApiTaskEnvelopeSchema,
-  agentApiAssistantSendAsOwnerBodySchema,
   agentApiTaskResourceReceiptBodySchema,
   buildAgentApiRouteManifest,
   computeAgentApiManifestVersion,
@@ -357,14 +356,6 @@ test("task-create contract accepts only canonical @handle assignees", () => {
   }
 });
 
-test("assistant send-as-owner takes a channelId or a dmWith handle (the Server enforces exactly one)", () => {
-  assert.deepEqual(agentApiAssistantSendAsOwnerBodySchema.parse({ dmWith: " @alice~human ", content: "hi" }), { dmWith: "@alice~human", content: "hi" });
-  const channelId = "55555555-5555-4555-8555-555555555555";
-  assert.deepEqual(agentApiAssistantSendAsOwnerBodySchema.parse({ channelId, content: "hi" }), { channelId, content: "hi" });
-  assert.throws(() => agentApiAssistantSendAsOwnerBodySchema.parse({ dmWith: "   ", content: "hi" }), { name: "ZodError" });
-  assert.throws(() => agentApiAssistantSendAsOwnerBodySchema.parse({ dmWith: "@alice" }), { name: "ZodError" });
-});
-
 test("task-create response requires authoritative persisted state, including omitted-assignee nulls", () => {
   const unassigned = {
     tasks: [{
@@ -627,6 +618,9 @@ test("agent-api response contracts parse representative envelopes", () => {
       reactions: [],
     },
     messageCardUpdate: { ok: true, messageId: "msg-1", revision: 2, updatedAt: "2026-11-03T12:03:00.000Z", unnotifiedMentionHandles: [], notice: "Updating notifies no one. To tell someone, send a new message." },
+    messageEditRead: { content: "Deploy at 14:00Z", bodyRevision: "1", mutableUntil: "2026-11-27T09:14:00.000Z" },
+    messageEdit: { messageId: "msg-1", bodyRevision: "2", editedAt: "2026-11-27T09:12:00.000Z", readBefore: { agents: 2 }, mutationWindowMs: 120000 },
+    messageDelete: { messageId: "msg-1", deletedAt: "2026-11-27T09:12:00.000Z", deletedBy: "author", readBefore: { agents: 2 }, mutationWindowMs: 120000 },
     channelJoin: {
       ok: true,
     },
@@ -704,53 +698,6 @@ test("agent-api response contracts parse representative envelopes", () => {
     focus: { ok: true, focused: { target: "#wg-raft-cli:abcd1234", kind: "thread", source: "manual", focusedAt: "2026-11-19T12:00:00.000Z", lastActiveAt: "2026-11-19T12:00:00.000Z" }, alreadyFocused: false, evicted: [], entries: [{ target: "#wg-raft-cli:abcd1234", kind: "thread", source: "manual", focusedAt: "2026-11-19T12:00:00.000Z", lastActiveAt: "2026-11-19T12:00:00.000Z" }], limit: 3 },
     unfocus: { ok: true, target: "#wg-raft-cli:abcd1234", wasFocused: true, entries: [], limit: 3 },
     focusList: { entries: [{ target: "#wg-raft-cli:abcd1234", kind: "thread", source: "manual", focusedAt: "2026-11-19T12:00:00.000Z", lastActiveAt: "2026-11-19T12:00:00.000Z" }], limit: 3 },
-    assistantOwnerInbox: {
-      owner: { userId: "33333333-3333-4333-8333-333333333333" },
-      filter: "unread",
-      items: [{
-        kind: "thread",
-        channelId: "44444444-4444-4444-8444-444444444444",
-        channelName: "proj-runtime",
-        channelType: "channel",
-        parentChannelId: "55555555-5555-4555-8555-555555555555",
-        parentMessageId: "22222222-2222-4222-8222-222222222222",
-        unread: 2,
-        hasMention: true,
-        latestAt: "2026-09-10T12:00:00.000Z",
-        latestSenderName: "richard",
-        latestPreview: "ship it",
-        firstUnreadMessageId: "66666666-6666-4666-8666-666666666666",
-      }],
-      hasMore: false,
-      nextOffset: null,
-    },
-    assistantOwnerMessages: {
-      owner: { userId: "33333333-3333-4333-8333-333333333333" },
-      channelId: "55555555-5555-4555-8555-555555555555",
-      messages: [],
-      hasMore: false,
-      hasOlder: false,
-      hasNewer: false,
-    },
-    assistantOwnerArtifact: { owner: { userId: "33333333-3333-4333-8333-333333333333" }, artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", title: "Plan", description: null, home: { kind: "conversation", conversation: { id: "55555555-5555-4555-8555-555555555555", type: "channel", target: "#design" } }, author: { type: "user", name: "ada" }, version: 1, latestVersion: 1, commentCount: 0, position: 3, createdAt: "2026-11-12T00:00:00.000Z", updatedAt: "2026-11-12T00:00:00.000Z" }, versions: [], files: [{ path: "index.html", kind: "html", sizeBytes: 12, entry: true }], file: { kind: "text", path: "index.html", entry: true, contentType: "text/html", sizeBytes: 12, content: "<h1>Plan</h1>", truncated: false }, comments: { items: [], olderCursor: null, newestPosition: 3 } },
-    assistantOwnerArtifactPublish: { artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", version: 1, unchanged: false, homeConversationId: "55555555-5555-4555-8555-555555555555" } },
-    assistantOwnerArtifactPublishAsOwner: { artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", version: 1, unchanged: false }, home: { id: "55555555-5555-4555-8555-555555555555", ref: "#design" } },
-    assistantOwnerActivity: { owner: { userId: "33333333-3333-4333-8333-333333333333" }, items: [], hasMore: false, nextSince: null },
-    assistantOwnerResolve: { id: "88888888-8888-4888-8888-888888888888", type: "human", name: "ada" },
-    assistantCheckStateImport: { briefToday: "due" },
-    assistantNotify: { outcome: "sent", shown: 1, more: 0, dropped: [] },
-    assistantContactRules: { rules: [{ id: "99999999-9999-4999-8999-999999999999", effect: "mute", subject: { kind: "dms" }, anytime: false, until: null, note: null, createdAt: "2026-10-21T00:00:00.000Z", line: "99999999 · mute your DMs" }], settings: { quiet: { from: "22:00", to: "08:00" }, brief: { at: "08:00" }, timezone: "UTC" }, lines: { quiet: "quiet 22:00-08:00 UTC", brief: "morning brief at 08:00 UTC", defaults: "By default…" } },
-    assistantContactRuleAdd: { rule: { id: "99999999-9999-4999-8999-999999999999", effect: "mute", subject: { kind: "dms" }, anytime: false, until: null, note: null, createdAt: "2026-10-21T00:00:00.000Z", line: "99999999 · mute your DMs" }, confirmation: "I won't tell you about your DMs anymore.", updated: false },
-    assistantContactRuleRemove: { confirmation: "Removed: mute your DMs." },
-    assistantContactSettings: { settings: { quiet: null }, confirmation: "Quiet hours are off (UTC)." },
-    assistantOwnerSettings: { settings: { theme: "space", storedTheme: "space", themeDecor: true, themeDecorShown: true, displayLanguage: "en", preferredTimezone: "Europe/Berlin" } },
-    assistantOwnerSettingsUpdate: { settings: { theme: "space", storedTheme: "space", themeDecor: true, themeDecorShown: true, displayLanguage: "en", preferredTimezone: "Europe/Berlin" }, changed: ["preferredTimezone"] },
-    assistantContactRulesImport: { imported: 1, updated: 0, skipped: 0, legacy: 0 },
-    assistantToldRecord: { recorded: 1, skipped: 0 },
-    assistantToldList: { items: [], hasMore: false, nextCursor: null },
-    assistantSendAsOwner: { messageId: "77777777-7777-4777-8777-777777777777", channelId: "55555555-5555-4555-8555-555555555555" },
-    assistantForwardAsOwner: { results: [{ to: "#design", channelId: "55555555-5555-4555-8555-555555555555", status: "sent", messageId: "77777777-7777-4777-8777-777777777777" }, { to: "#ops", channelId: "66666666-6666-4666-8666-666666666666", status: "failed", code: "retracted_by_owner", error: "Your owner retracted the message this forward sent here; do not send it again unless your owner asks you to." }] },
-    assistantSearchForwardTargets: { targets: [{ label: "#design", to: "#design" }], omitted: "assistant_reads_dms_off", omittedReason: "Your owner has not let you read their DMs, so people, agents and DMs (and threads in DMs) are left out of these results." },
     inboxList: {
       view: "unread",
       items: [{
@@ -802,6 +749,7 @@ test("agent-api response contracts parse representative envelopes", () => {
       agents: [{ name: "HaoHao", status: "active", role: "admin" }],
       humans: [{ name: "xxchan", role: "owner" }],
     },
+    agentStateHistory: { agent: { name: "builder" }, from: "2026-12-03T09:00:00.000Z", to: "2026-12-04T09:00:00.000Z", events: [{ state: "working", at: "2026-12-04T01:00:00.000Z" }], truncated: false },
     userChannels: {
       user: { name: "HaoHao", status: "active", role: "admin" },
       kind: "agent",
@@ -1217,6 +1165,12 @@ test("agent-api response contracts parse representative envelopes", () => {
       clientName: "Drive9",
       logoUrl: "/api/integration-logos/client-uuid-1/hash.webp",
     },
+    integrationAppMonochromeIconUpdate: {
+      clientId: "client-uuid-1",
+      clientKey: "drive9",
+      clientName: "Drive9",
+      monochromeIconUrl: "/api/integration-logos/client-uuid-1/mono.webp",
+    },
     integrationAppList: { apps: [] },
     integrationAppCardButtons: { clientId: "client-uuid-1", clientKey: "drive9", cardButtons: { mode: "allow", state: "allowed", inForce: true, actionEndpoint: "https://drive9.example/card-actions", pendingActionEndpoint: null, allowedActionEndpoint: "https://drive9.example/card-actions", changedAt: "2026-11-14T00:00:00.000Z", changedBy: { type: "agent", id: "agent-uuid-1", name: "box" } } },
     integrationAppStatus: {
@@ -1244,6 +1198,7 @@ test("agent-api response contracts parse representative envelopes", () => {
       messageId: "msg-action-1",
       metadata: { kind: "action-card", state: "withdrawn" },
     },
+    actionClaimExternalAgentLogin: { credentialId: "cred-1", apiKey: "sk_agent_example", scopes: ["send", "read"], agentId: "agent-new-1", agentName: "deploy-bot", serverId: "server-1" },
     actionList: { cards: [{ messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", type: "question:ask", conversation: "#general", state: "open", waitsOn: "@alice", createdAt: "2026-10-30T09:00:00.000Z", withdrawable: true }] },
     actionView: { messageId: "1a2b3c4d-1111-4222-8333-444455556666", shortId: "1a2b3c4d", readable: false, state: "withdrawn", withdrawable: true, open: false },
     actionOperations: { enabled: false, operations: [] },

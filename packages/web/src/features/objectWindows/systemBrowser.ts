@@ -11,3 +11,12 @@ export function openInSystemBrowser(url: string): boolean {
   bridge.openInSystemBrowser(url);
   return true;
 }
+
+/**
+ * A link to one of Raft's own web pages that must leave the app (WeChat's Open in browser): in Raft Desktop its
+ * click hands the address to the system browser and the link itself is not followed (Desktop's window-open handler
+ * takes an own-app address for an app route and opens it in the app); elsewhere the link does what it does.
+ */
+export function openLinkInSystemBrowser(event: { preventDefault(): void }, url: string): void {
+  if (openInSystemBrowser(url)) event.preventDefault();
+}

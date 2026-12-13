@@ -127,8 +127,11 @@ test("owner of agent's server mints sk_agent_* without X-Server-Id header", asyn
       const inventory = await list.json();
       assert.equal(inventory.credentials.length, 2);
       assert.ok(inventory.credentials.some((c: { id: string }) => c.id === old.credentialId));
-      assert.deepEqual(Object.keys(inventory.credentials[0]).sort(), ["createdAt", "id", "lastUsedAt", "maskedToken", "name", "revokedAt", "scopes"]);
+      assert.deepEqual(Object.keys(inventory.credentials[0]).sort(), ["createdAt", "deliveredToAgentId", "id", "issuedByUserId", "issuedVia", "lastUsedAt", "maskedToken", "name", "revokedAt", "scopes"]);
       assert.equal(inventory.credentials.find((c: { id: string }) => c.id === old.credentialId).maskedToken, `${old.apiKey.slice(0, 14)}***`);
+      // Who issued it: a person's key names the person and was handed to nobody else.
+      const issued = inventory.credentials.find((c: { id: string }) => c.id === body.credentialId);
+      assert.deepEqual([issued.issuedVia, issued.issuedByUserId, issued.deliveredToAgentId], ["human", owner.id, null]);
       assert.equal(inventory.credentials.find((c: { id: string }) => c.id === body.credentialId).maskedToken, `${body.apiKey.slice(0, 14)}***`);
       assert.ok(!JSON.stringify(inventory).includes(old.apiKey));
       assert.ok(!JSON.stringify(inventory).includes(body.apiKey));
@@ -356,6 +359,30 @@ test("unknown agent id returns 404 agent_missing (same shape as cross-server)", 
       assert.equal(res.status, 404, `expected 404, got ${res.status}`);
       const body = (await res.json()) as { code: string };
       assert.equal(body.code, "agent_missing");
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+test("a NUL in a minted credential's name is the 400 content_contains_nul, not the insert's 500", async () => {
+  await withDeviceAuthGateOn(async () => {
+    const app = await openTestApp("pglite://", 0, { humanActivityMuteFlagDefaultEnabled: true });
+    try {
+      const owner = await seedUser("owner-mint-nul@slock.test", "owner-mint-nul");
+      const server = await createServer("Mint NUL Test", "mint-nul-test", owner.id);
+      const agent = await createAgent(server.id, "mint-nul-agent", { runtime: "external" });
+      const token = await login(app.baseUrl, owner.email);
+      const credentialCount = async () => (await getDb().select().from(agentCredentials).where(eq(agentCredentials.agentId, agent.id))).length;
+      const before = await credentialCount();
+      const res = await fetch(`${app.baseUrl}/api/agents/${agent.id}/credentials`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ name: "deploy\u0000key" }),
+      });
+      assert.equal(res.status, 400, `expected 400, got ${res.status}`);
+      assert.equal(((await res.json()) as { code: string }).code, "content_contains_nul");
+      assert.equal(await credentialCount(), before, "nothing was minted");
     } finally {
       await app.close();
     }

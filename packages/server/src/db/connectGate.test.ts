@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import net from "node:net";
 import pg from "pg";
-import { afterEach, test } from "vitest";
+import { afterEach, test, vi } from "vitest";
 import {
   CONNECT_TRANSPORT_TIMEOUT,
   DEFAULT_PG_CONNECT_CONCURRENCY,
   DEFAULT_PG_CONNECT_TRANSPORT_TIMEOUT_MS,
+  DEFAULT_PG_RECONNECT_BURST,
+  DEFAULT_PG_RECONNECT_JITTER_MS,
+  RECONNECT_BURST_SPAN_MS,
+  RECONNECT_JITTER_WINDOW_MS,
   connectErrorCategory,
   connectPermitWaitMs,
   type ConnectAttemptFailure,
@@ -13,7 +17,14 @@ import {
   gatedClientClass,
   resolveConnectConcurrency,
   resolveConnectTransportTimeoutMs,
+  resolveReconnectBurst,
+  resolveReconnectJitterMs,
 } from "./connectGate";
+
+/** A burst of losses, as a database restart produces: enough to open the reconnect window. */
+function loseBurst(gate: { noteConnectionLost(): void }, count = DEFAULT_PG_RECONNECT_BURST) {
+  for (let i = 0; i < count; i += 1) gate.noteConnectionLost();
+}
 
 // A TCP server that accepts connections and never answers the startup packet,
 // so every pg handshake stays in progress until the test ends it. It records
@@ -148,7 +159,8 @@ test("createPool installs the gate (the server's primary and search pools)", asy
   const server = await hangingServer();
   cleanups.push(server.close);
   const { createPool } = await import("./index");
-  const pool = createPool(server.url, { label: "primary", connectConcurrency: 1 });
+  // Jitter off: this checks the concurrency cap, and the dropped handshakes would open a reconnect window.
+  const pool = createPool(server.url, { label: "primary", connectConcurrency: 1, reconnectJitterMs: 0 });
   cleanups.push(() => pool.end().catch(() => {}));
 
   const results = Array.from({ length: 3 }, () => pool.connect().catch(() => undefined));
@@ -190,6 +202,265 @@ test("queued connects fail at their own deadline, without dialing, while the per
   await new Promise((resolve) => setTimeout(resolve, 100));
   assert.equal(server.stats().accepted, 0);
   assert.deepEqual(gate.state(), { connecting: 0, queued: 0 });
+});
+
+test("PG_RECONNECT_JITTER_MS defaults to 2000, 0 disables, capped at 5000", () => {
+  assert.equal(DEFAULT_PG_RECONNECT_JITTER_MS, 2_000);
+  assert.equal(resolveReconnectJitterMs({}), 2_000);
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "" }), 2_000);
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "0" }), 0);
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "750" }), 750);
+  // Above 5 s the delay would eat too much of the pool's 10 s connection timeout.
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "60000" }), 5_000);
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "nope" }), 2_000);
+  assert.equal(resolveReconnectJitterMs({ PG_RECONNECT_JITTER_MS: "-1" }), 2_000);
+});
+
+test("PG_RECONNECT_BURST defaults to 3 losses within 1 s, never below 2", () => {
+  assert.equal(DEFAULT_PG_RECONNECT_BURST, 3);
+  assert.equal(RECONNECT_BURST_SPAN_MS, 1_000);
+  assert.equal(resolveReconnectBurst({}), 3);
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "" }), 3);
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "5" }), 5);
+  // 1 (or less) would let a single loss open the window again.
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "1" }), 2);
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "0" }), 2);
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "99999" }), 1_000);
+  assert.equal(resolveReconnectBurst({ PG_RECONNECT_BURST: "nope" }), 3);
+});
+
+test("single losses, and losses spread out, are only counted: no window, no delay", async () => {
+  let clock = 10_000;
+  const sleeps: number[] = [];
+  const windows: number[] = [];
+  const gate = createConnectGate(8, () => clock, {
+    reconnectJitterMs: 2_000,
+    random: () => 0.9,
+    sleep: async (ms) => { sleeps.push(ms); },
+    onReconnectWindow: (ms) => windows.push(ms),
+  });
+  // One idle connection closed by the proxy, then another a while later.
+  gate.noteConnectionLost();
+  assert.equal(gate.reconnecting(), false);
+  (await gate.acquire()).release();
+  clock += 5_000;
+  gate.noteConnectionLost();
+  // Two within 1 s are still below the burst of 3.
+  clock += 400;
+  gate.noteConnectionLost();
+  assert.equal(gate.reconnecting(), false);
+  // A third loss, but the first of the last three is now 1 s old: not a burst.
+  clock += 600;
+  gate.noteConnectionLost();
+  assert.equal(gate.reconnecting(), false);
+  (await gate.acquire()).release();
+  assert.deepEqual({ sleeps, windows }, { sleeps: [], windows: [] });
+});
+
+test("the burst threshold is configurable and never below 2", () => {
+  const five = createConnectGate(8, () => 0, { reconnectJitterMs: 2_000, reconnectBurst: 5 });
+  loseBurst(five, 4);
+  assert.equal(five.reconnecting(), false);
+  five.noteConnectionLost();
+  assert.equal(five.reconnecting(), true);
+
+  const one = createConnectGate(8, () => 0, { reconnectJitterMs: 2_000, reconnectBurst: 1 });
+  one.noteConnectionLost();
+  assert.equal(one.reconnecting(), false, "a burst of 1 is raised to 2");
+  one.noteConnectionLost();
+  assert.equal(one.reconnecting(), true);
+});
+
+test("no delay before a handshake unless the pool recently lost a connection", async () => {
+  const sleeps: number[] = [];
+  const gate = createConnectGate(8, Date.now, { reconnectJitterMs: 2_000, random: () => 0.9, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.equal(gate.reconnecting(), false);
+  for (let i = 0; i < 5; i += 1) (await gate.acquire()).release();
+  assert.deepEqual(sleeps, []);
+});
+
+test("after a burst of lost connections each handshake waits a random delay for the window, then none", async () => {
+  let clock = 10_000;
+  const sleeps: number[] = [];
+  const windows: Array<[number, number]> = [];
+  const randoms = [0.1, 0.5, 0.95];
+  const gate = createConnectGate(8, () => clock, {
+    reconnectJitterMs: 2_000,
+    random: () => randoms.shift() ?? 0.5,
+    sleep: async (ms) => { sleeps.push(ms); clock += ms; },
+    onReconnectWindow: (jitterMs, windowMs) => windows.push([jitterMs, windowMs]),
+  });
+
+  loseBurst(gate);
+  assert.equal(gate.reconnecting(), true);
+  const permits = [await gate.acquire(), await gate.acquire(), await gate.acquire()];
+  assert.deepEqual(sleeps, [200, 1_000, 1_900]);
+  // The delay is not a wait for a permit: permit wait metrics stay as they were.
+  assert.deepEqual(permits.map((p) => p.waitMs), [0, 0, 0]);
+  for (const permit of permits) permit.release();
+
+  // A further burst inside the window extends it without announcing a new one.
+  loseBurst(gate);
+  assert.deepEqual(windows, [[2_000, RECONNECT_JITTER_WINDOW_MS]]);
+  const extendedFrom = clock;
+  // A single loss inside the window does not extend it.
+  clock += 10_000;
+  gate.noteConnectionLost();
+  clock = extendedFrom + RECONNECT_JITTER_WINDOW_MS - 1;
+  assert.equal(gate.reconnecting(), true);
+
+  clock += 1;
+  assert.equal(gate.reconnecting(), false);
+  sleeps.length = 0;
+  (await gate.acquire()).release();
+  assert.deepEqual(sleeps, []);
+
+  gate.noteConnectionLost();
+  assert.equal(windows.length, 1, "a single loss after the window closed opens nothing");
+  loseBurst(gate);
+  assert.equal(windows.length, 2, "a burst after the window closed opens a new one");
+});
+
+test("jitter 0 turns the reconnect delay off", async () => {
+  const sleeps: number[] = [];
+  const windows: number[] = [];
+  const gate = createConnectGate(8, Date.now, { reconnectJitterMs: 0, sleep: async (ms) => { sleeps.push(ms); }, onReconnectWindow: (ms) => windows.push(ms) });
+  loseBurst(gate);
+  assert.equal(gate.reconnecting(), false);
+  (await gate.acquire()).release();
+  assert.deepEqual({ sleeps, windows }, { sleeps: [], windows: [] });
+});
+
+test("a connect given up during its reconnect delay never takes a permit", async () => {
+  // Real timers: the default sleep must honour the abort signal (pg-pool's connection timeout).
+  const gate = createConnectGate(1, Date.now, { reconnectJitterMs: 5_000, random: () => 0.99 });
+  loseBurst(gate);
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  const waiting = gate.acquire(controller.signal);
+  setTimeout(() => controller.abort(new Error("pool timeout")), 30);
+  await assert.rejects(waiting, /pool timeout/);
+  assert.ok(Date.now() - startedAt < 1_000, "must not sit out the whole delay");
+  assert.deepEqual(gate.state(), { connecting: 0, queued: 0 });
+});
+
+test("failed handshakes count as losses: one does not open the window, a burst does", async () => {
+  const gate = createConnectGate(8, Date.now, { reconnectJitterMs: 50 });
+  const GatedClient = gatedClientClass(gate);
+  // Port 1 refuses the connection: the database is down.
+  const connect = () => new GatedClient({ connectionString: "postgres://gate-test@127.0.0.1:1/none" }).connect();
+  await assert.rejects(connect());
+  assert.equal(gate.reconnecting(), false, "one failed handshake is only counted");
+  await assert.rejects(connect());
+  await assert.rejects(connect());
+  assert.equal(gate.reconnecting(), true);
+});
+
+// A server that completes the pg startup (trust auth) and can then drop every
+// connection at once, as a database restart does.
+async function acceptingServer() {
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.on("close", () => sockets.delete(socket));
+    socket.once("data", () => {
+      // AuthenticationOk, then ReadyForQuery (idle).
+      socket.write(Buffer.from([0x52, 0, 0, 0, 8, 0, 0, 0, 0, 0x5a, 0, 0, 0, 5, 0x49]));
+      socket.resume();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  return {
+    url: `postgres://gate-test@127.0.0.1:${port}/none`,
+    open: () => sockets.size,
+    restart() {
+      for (const socket of sockets) socket.destroy();
+    },
+    /** The proxy or pgbouncer closing one idle connection. */
+    dropOne() {
+      const [socket] = sockets;
+      socket?.destroy();
+    },
+    close: async () => {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function quietConsole() {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(async () => { warn.mockRestore(); error.mockRestore(); });
+  return () => warn.mock.calls.map((call) => String(call[0])).filter((m) => m.includes("new connections wait"));
+}
+
+for (const label of ["primary", "search"]) {
+  test(`createPool (${label}): a database restart dropping the idle connections opens the reconnect window`, async () => {
+    const server = await acceptingServer();
+    cleanups.push(server.close);
+    const windows = quietConsole();
+    // The highest delay, so the jittered connect below is measurable.
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.99);
+    cleanups.push(async () => { random.mockRestore(); });
+    const { createPool } = await import("./index");
+    const pool = createPool(server.url, { label, reconnectJitterMs: 300 });
+    cleanups.push(() => pool.end().catch(() => {}));
+
+    const clients = await Promise.all([pool.connect(), pool.connect(), pool.connect()]);
+    for (const client of clients) client.release();
+    assert.equal(pool.idleCount, 3);
+    assert.deepEqual(windows(), [], "no window while nothing was lost");
+
+    server.restart();
+    await until(() => pool.totalCount === 0);
+    assert.deepEqual(windows(), [`[db] ${label}: lost 3 connections within 1s; new connections wait a random 0-300ms for the next 30s`]);
+    const startedAt = Date.now();
+    (await pool.connect()).release();
+    assert.ok(Date.now() - startedAt >= 250, "the refill after a restart is jittered");
+  });
+}
+
+test("createPool: one idle connection closed by the server causes zero delay", async () => {
+  const server = await acceptingServer();
+  cleanups.push(server.close);
+  const windows = quietConsole();
+  // If a window opened, every connect would wait 0.99 x 5 s.
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.99);
+  cleanups.push(async () => { random.mockRestore(); });
+  const { createPool } = await import("./index");
+  const pool = createPool(server.url, { label: "search", reconnectJitterMs: 5_000 });
+  cleanups.push(() => pool.end().catch(() => {}));
+
+  const clients = await Promise.all([pool.connect(), pool.connect(), pool.connect()]);
+  for (const client of clients) client.release();
+  assert.equal(pool.idleCount, 3);
+
+  server.dropOne();
+  await until(() => pool.totalCount === 2);
+  const startedAt = Date.now();
+  const replacements = await Promise.all([pool.connect(), pool.connect(), pool.connect()]);
+  for (const client of replacements) client.release();
+  assert.ok(Date.now() - startedAt < 1_000, "connects after a single drop are not delayed");
+  assert.deepEqual(windows(), []);
+});
+
+test("12 tasks reconnecting after the same loss spread their handshakes over the jitter", async () => {
+  // 11-30 R4: every task saw the primary restart in the same second. Each task's
+  // gate picks its own delays, so the fleet's first handshakes are spread out.
+  const firstHandshakeDelays: number[] = [];
+  for (let task = 0; task < 12; task += 1) {
+    const delays: number[] = [];
+    const gate = createConnectGate(8, () => 0, { reconnectJitterMs: 2_000, sleep: async (ms) => { delays.push(ms); } });
+    loseBurst(gate);
+    (await gate.acquire()).release();
+    firstHandshakeDelays.push(delays[0] ?? 0);
+  }
+  assert.ok(firstHandshakeDelays.every((ms) => ms >= 0 && ms < 2_000));
+  const buckets = new Set(firstHandshakeDelays.map((ms) => Math.floor(ms / 100)));
+  assert.ok(buckets.size > 1, `expected spread delays, got ${firstHandshakeDelays.join(",")}`);
 });
 
 test("an aborted acquire leaves the queue without taking a permit", async () => {

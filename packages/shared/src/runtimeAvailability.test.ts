@@ -104,8 +104,11 @@ for (const runtimeId of ["copilot"]) {
   });
 }
 
-test("Antigravity CLI, Qwen Code, Qoder and DeepSeek Harness are experimental; no other runtime is", () => {
-  assert.deepEqual(RUNTIMES.filter((runtime) => isRuntimeExperimental(runtime.id)).map((runtime) => runtime.id).sort(), ["antigravity", "dsh", "qoder", "qwen"]);
+test("Antigravity CLI, Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code and Devin CLI are experimental; no other runtime is", () => {
+  assert.deepEqual(RUNTIMES.filter((runtime) => isRuntimeExperimental(runtime.id)).map((runtime) => runtime.id).sort(), ["antigravity", "bottega", "devin", "dsh", "muse", "qoder", "qwen"]);
+  // Flag-gated default-off runtimes stay out of the bundled Computer-page fallback while the server catalog loads.
+  assert.deepEqual(RUNTIMES.filter((runtime) => runtime.flagGated).map((runtime) => runtime.id).sort(), ["bottega", "devin", "muse"]);
+  assert.equal(getMachineRuntimeDisplayOptions().some((runtime) => runtime.flagGated), false);
 });
 
 test("retired runtimes are exactly the old Kimi CLI, Gemini CLI and Copilot CLI, each also deprecated; Kimi Code is not retired", () => {

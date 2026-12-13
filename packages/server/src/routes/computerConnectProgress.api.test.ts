@@ -1,7 +1,9 @@
 // computer_connect_progress (Nova, 2026-11-28, #raft-botiverse-user-analytics:#38):
 // one row per stage of a `computer_attach` device-login grant (requested →
-// sign_in_completed | denied → attached), each at most once per grant, through
-// the product-analytics gate like every server event.
+// request_viewed → sign_in_completed | denied → attached), each at most once
+// per grant, through the product-analytics gate like every server event.
+// `request_viewed` (Nova, 2026-12-08): describe showed the request to a
+// signed-in person.
 import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -118,7 +120,7 @@ async function resolve(app: TestApp, bearer: string, userCode: string, approve: 
   return post(app, "/api/auth/device/approve", { userCode, approvalTicket, ...(approve ? {} : { approve: false }), ...pick }, bearer);
 }
 
-test("computer_connect_progress: the CLI's grant records requested, sign_in_completed and attached once each; a reused code or token records nothing more", async () => {
+test("computer_connect_progress: the CLI's grant records requested, request_viewed, sign_in_completed and attached once each; a second describe, a reused code or token records nothing more", async () => {
   await withApp(async (app) => {
     const events = capture(app);
     const person = await seedUser();
@@ -130,6 +132,14 @@ test("computer_connect_progress: the CLI's grant records requested, sign_in_comp
     assert.deepEqual(requested, { stage: "requested", via: "cli", since: undefined, server: null, who: null, keys: ["stage", "via"] });
 
     const ticket = await ticketFor(app, person.bearer, login.userCode);
+    const [viewed] = await events.next(1, "describe");
+    // The person who was shown the request; no server is picked yet.
+    assert.deepEqual(viewed, { stage: "request_viewed", via: "cli", since: "under_30s", server: null, who: person.analyticsId, keys: ["since_requested", "stage", "via"] });
+    // A reload, a retyped code or a second tab describes again: still one row per grant.
+    await ticketFor(app, person.bearer, login.userCode);
+    const other = await seedUser();
+    await ticketFor(app, other.bearer, login.userCode);
+    await events.next(0, "a second describe");
     assert.equal((await resolve(app, person.bearer, login.userCode, true, { serverId: server.id }, ticket)).status, 200);
     const [signedIn] = await events.next(1, "approve");
     assert.deepEqual(signedIn, { stage: "sign_in_completed", via: "cli", since: "under_30s", server: server.id, who: person.analyticsId, keys: ["since_requested", "stage", "via"] });
@@ -165,7 +175,8 @@ test("computer_connect_progress: Raft Desktop is via desktop; a denial records d
     const login = await startGrant(app, "Raft Desktop");
     assert.equal((await events.next(1, "authorize"))[0]!.via, "desktop");
     assert.equal((await resolve(app, person.bearer, login.userCode, false)).status, 200);
-    const [denied] = await events.next(1, "deny");
+    const [viewed, denied] = await events.next(2, "describe, deny");
+    assert.deepEqual(viewed, { stage: "request_viewed", via: "desktop", since: "under_30s", server: null, who: person.analyticsId, keys: ["since_requested", "stage", "via"] });
     assert.deepEqual(denied, { stage: "denied", via: "desktop", since: "under_30s", server: null, who: person.analyticsId, keys: ["since_requested", "stage", "via"] });
 
     // Any other client name is `unknown`.
@@ -191,9 +202,11 @@ test("computer_connect_progress: a loopback request (the browser opened for the 
 test("computer_connect_progress: only computer_attach grants; a plain device login or a computer_migrate grant records nothing", async () => {
   await withApp(async (app) => {
     const events = capture(app);
-    await startGrant(app, "raft-computer", { kind: "computer_migrate", machineName: "Maria's laptop", hostname: "maria-mbp", os: "macOS" });
+    const migrate = await startGrant(app, "raft-computer", { kind: "computer_migrate", machineName: "Maria's laptop", hostname: "maria-mbp", os: "macOS" });
     await events.next(0, "a computer_migrate request");
     const person = await seedUser();
+    await ticketFor(app, person.bearer, migrate.userCode);
+    await events.next(0, "a computer_migrate request described");
     const login = await startGrant(app, "raft-computer", null);
     const approved = await resolve(app, person.bearer, login.userCode, true);
     assert.equal(approved.status, 200, JSON.stringify(approved.body));
@@ -210,7 +223,9 @@ test("computer_connect_progress: the gate applies: no analytics id for a person 
     const login = await startGrant(app, "raft-computer");
     await events.next(1, "authorize");
     assert.equal((await resolve(app, private_.bearer, login.userCode, true, { serverId: server.id })).status, 200);
-    const [signedIn] = await events.next(1, "approve");
+    const [viewedPrivately, signedIn] = await events.next(2, "describe, approve");
+    assert.equal(viewedPrivately!.stage, "request_viewed");
+    assert.equal(viewedPrivately!.who, null, "a count, no person");
     assert.equal(signedIn!.who, null, "counted toward the workspace only");
     assert.equal(signedIn!.server, server.id);
 
@@ -220,6 +235,9 @@ test("computer_connect_progress: the gate applies: no analytics id for a person 
     const second = await startGrant(app, "raft-computer");
     await events.next(1, "authorize");
     assert.equal((await resolve(app, person.bearer, second.userCode, true, { serverId: off.id })).status, 200);
+    // request_viewed comes before any server is picked, so only the person's choice applies (as for requested).
+    const [viewedBeforePick] = await events.next(1, "describe");
+    assert.deepEqual([viewedBeforePick!.stage, viewedBeforePick!.server, viewedBeforePick!.who], ["request_viewed", null, person.analyticsId]);
     const token = await post(app, "/api/auth/device/token", { deviceCode: second.deviceCode });
     assert.equal((await post(app, "/api/computer/attach", {}, token.body.attachToken as string)).status, 201);
     await events.next(0, "a workspace with product analytics off");

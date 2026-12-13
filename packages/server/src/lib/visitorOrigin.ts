@@ -8,7 +8,8 @@ import { requestIngress, type IngressRequest } from "./requestIngress";
 //
 // Location is CloudFront's geolocation headers (city, region, country), read
 // only for a request through our CloudFront, and forwarded only when the
-// distribution's origin request policy includes them.
+// distribution's origin request policy includes them; on `ga` and `relay` it
+// is the GeoIP lookup of the visitor's address (lib/geoIp.ts).
 // Storing these is a security-only decision (Tenny, device login): they live
 // on the record they describe and are cleared after 30 days.
 

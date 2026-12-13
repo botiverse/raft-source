@@ -1,5 +1,5 @@
 import { useCallback, useId, useMemo, useState } from "react";
-import type { ChangeEvent, ReactNode, Ref } from "react";
+import type { ChangeEvent, MouseEvent, ReactNode, Ref } from "react";
 import { useIntl } from "react-intl";
 import { Search, TriangleAlert } from "lucide-react";
 import {
@@ -34,6 +34,7 @@ import type { ArtifactHomeStatusFilter } from "./artifactHomeDateGroups";
 import { ArtifactDateGroupHead, ArtifactForYouHead, ArtifactSettledStrip } from "./ArtifactHomeGroupHeads";
 import { ArtifactHomeFollowContext } from "./artifactOwnFollows";
 import { ArtifactHomeSettleContext } from "./artifactSettled";
+import { ArtifactSettleOpenCommentsDialog } from "./ArtifactSettleOpenCommentsDialog";
 import { ArtifactTile } from "./ArtifactTile";
 import { useArtifactHomeGroups } from "./useArtifactHomeGroups";
 
@@ -66,6 +67,7 @@ export function DashboardList({
   onSort,
   listRef,
   onOpen,
+  onOpenComments,
   currentId = null,
   layout,
   phone,
@@ -95,6 +97,8 @@ export function DashboardList({
   onSort: (sort: ArtifactHomeSort) => void;
   listRef: Ref<HTMLDivElement>;
   onOpen: OpenRow;
+  /** Open an Artifact directly onto its comments pane (from the open-comments settle prompt, #516). */
+  onOpenComments?: (card: ArtifactCard) => void;
   /** Currently open Artifact id in the viewer (`#394` selected state). */
   currentId?: string | null;
   layout: DashboardLayout;
@@ -109,7 +113,7 @@ export function DashboardList({
   const listed = useMemo(() => allItems(rows, pageByOpened), [rows, pageByOpened]);
   const searching = query.trim() !== "";
   const reloadKey = `${readerId ?? ""}|${serverId ?? ""}|${state.reloadGeneration ?? 0}|${page === null ? "loading" : "ready"}`;
-  const { grouped, settledEnabled, settle, follow } = useArtifactHomeGroups({
+  const { grouped, settledEnabled, settle, settleDialog, follow } = useArtifactHomeGroups({
     items: listed,
     page,
     serverId,
@@ -123,6 +127,15 @@ export function DashboardList({
     extended: state.extended,
     read,
   });
+
+  const handleShowSettleComments = useCallback(() => {
+    const card = settleDialog.state?.card;
+    settleDialog.close();
+    if (card) onOpenComments?.(card);
+  }, [settleDialog, onOpenComments]);
+  const handleConfirmSettle = useCallback((resolveAll: boolean) => {
+    void settleDialog.confirm(resolveAll);
+  }, [settleDialog]);
 
   const [forYouOpen, setForYouOpen] = useState(true);
   const forYouId = useId();
@@ -353,6 +366,15 @@ export function DashboardList({
           </div>
         ) : null}
       </ScrollArea>
+      {settleDialog.state ? (
+        <ArtifactSettleOpenCommentsDialog
+          prompt={settleDialog.state.prompt}
+          busy={settleDialog.busy}
+          onClose={settleDialog.close}
+          onShowComments={handleShowSettleComments}
+          onSettle={handleConfirmSettle}
+        />
+      ) : null}
       </ArtifactHomeSettleContext.Provider>
     </ArtifactHomeFollowContext.Provider>
   );
@@ -437,6 +459,9 @@ function GridTile({ item, index, readerId, onOpen, current, dimmed, unfollowed }
   dimmed: boolean;
   unfollowed: boolean;
 }) {
-  const open = useCallback((card: ArtifactCard, from: HTMLElement) => onOpen(card, from, index), [onOpen, index]);
+  const open = useCallback(
+    (card: ArtifactCard, from: HTMLElement, event?: MouseEvent<HTMLElement>) => onOpen(card, from, index, event),
+    [onOpen, index],
+  );
   return <ArtifactTile item={item} readerId={readerId} onOpen={open} current={current} dimmed={dimmed} unfollowed={unfollowed} />;
 }

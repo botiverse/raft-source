@@ -1,6 +1,6 @@
 import type { Message } from "../../store/messageStore";
-import { rankComposerSuggestions } from "../../utils/composerSuggestionSearch";
-import type { ComposerSuggestionSearchEntry } from "../../utils/composerSuggestionSearch";
+import { rankComposerSuggestions } from "@botiverse/raft-shared/src/composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import type { ChannelAgent, ChannelHuman } from "../../hooks/useChannelMembers";
 import { memberServerBadgeLabels } from "../../utils/channelLocalMembership";
 import { isViewerServerGuest, memberOrigin } from "../../utils/memberOrigin";
@@ -33,6 +33,8 @@ export interface MentionCandidate {
   origin?: MemberOrigin;
   /** A Guest of the viewed server (never another server's person). */
   guest?: boolean;
+  /** An `external` candidate's IM (`slack`, `feishu`); absent reads as Slack. */
+  externalProvider?: string | null;
 }
 
 interface BuildMentionCandidateGroupsOptions {

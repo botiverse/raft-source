@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import type { ApiResponse } from "../../client";
 import type { AgentContext } from "../../auth/env";
 import { createCommandContext } from "../../core/context";
+import { formatTaskV2ConvertRefusal, formatTaskV2ConvertRefusalParts } from "@botiverse/raft-shared";
 import { CliError } from "../../core/errors";
+import { formatErrorEnvelope } from "../../core/renderer";
 import type { CliIo } from "../../core/io";
 import { taskConvertCommand } from "./convert";
 
@@ -144,4 +146,79 @@ test("task v2 server: convert surfaces task_v2_use_create with the create comman
     (err: unknown) => err instanceof CliError && err.code === "task_v2_use_create" && err.message === hint,
   );
   assert.deepEqual(stdout, []);
+});
+
+/**
+ * What `raft task convert` prints on stderr for the Server's refusal, whole:
+ * the text the Server composes (the shared builder its route calls), as the
+ * API answers it (409, `error`, `code`), through this command and the CLI's
+ * error envelope.
+ */
+async function printedConvertRefusal(frames: boolean): Promise<string> {
+  const { io } = memoryIo();
+  const error = formatTaskV2ConvertRefusal({ channel: "#proj-runtime", messageShortId: "abcdef12", messageText: "look at the \"retry\" storm", selfHandle: "cody", frames });
+  const ctx = contextReturning({ ok: false, status: 409, error, errorCode: "task_v2_use_create", data: null }, [], io);
+  let caught: unknown;
+  try {
+    await taskConvertCommand.handler(ctx, { target: "#proj-runtime", messageId: "abcdef12" });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof CliError);
+  return formatErrorEnvelope(caught);
+}
+
+test("task v2 server: what convert prints for the refusal, whole, in the writing from before", async () => {
+  assert.equal(await printedConvertRefusal(false), [
+    "Error: `task convert` is not available on this server: tasks here have their own conversations, and a message is never turned into a task. Nothing was converted.",
+    "Create a task from the message instead (the task stays linked to it; edit the title as needed):",
+    "  raft task create --target \"#proj-runtime\" --message-id abcdef12 --title \"look at the \\\"retry\\\" storm\"",
+    "To take it yourself in the same step, add --assignee @cody.",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+});
+
+test("task v2 server: what convert prints for the refusal, whole, in the frames writing", async () => {
+  assert.equal(await printedConvertRefusal(true), [
+    "Error: `task convert` is not available on this server: tasks here have their own conversations, and a message is never turned into a task. Nothing was converted.",
+    "Create a task from the message instead (the task stays linked to it; put the task's title in place of <title>):",
+    "  raft task create --target \"#proj-runtime\" --message-id abcdef12 --title \"<title>\"",
+    "To take it yourself in the same step, add --assignee @cody.",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+});
+
+test("task v2 server: a refusal that carries its command in the next step prints the sentence, then the step with the command on a line of its own", async () => {
+  // Not what the Server sends today (the whole text is in `error`, above): the two-part shape of a refusal, which this CLI reads too.
+  const printed = async (frames: boolean): Promise<string> => {
+    const { io } = memoryIo();
+    const { sentence, nextStep } = formatTaskV2ConvertRefusalParts({ channel: "#proj-runtime", messageShortId: "abcdef12", messageText: "look at the \"retry\" storm", selfHandle: "cody", frames });
+    const ctx = contextReturning({ ok: false, status: 409, error: sentence, errorCode: "task_v2_use_create", suggestedNextAction: nextStep, data: null }, [], io);
+    let caught: unknown;
+    try {
+      await taskConvertCommand.handler(ctx, { target: "#proj-runtime", messageId: "abcdef12" });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof CliError);
+    return formatErrorEnvelope(caught);
+  };
+  assert.equal(await printed(false), [
+    "Error: Turning a message into a task is not available on this server: tasks here have their own conversations. Nothing was converted.",
+    "Code: task_v2_use_create",
+    "Next action: Create a task from the message instead (the task stays linked to it; edit the title as needed):",
+    "  raft task create --target \"#proj-runtime\" --message-id abcdef12 --title \"look at the \\\"retry\\\" storm\"",
+    "To take it yourself in the same step, add --assignee @cody.",
+    "",
+  ].join("\n"));
+  assert.equal(await printed(true), [
+    "Error: Turning a message into a task is not available on this server: tasks here have their own conversations. Nothing was converted.",
+    "Code: task_v2_use_create",
+    "Next action: Create a task from the message instead (the task stays linked to it; put the task's title in place of <title>):",
+    "  raft task create --target \"#proj-runtime\" --message-id abcdef12 --title \"<title>\"",
+    "To take it yourself in the same step, add --assignee @cody.",
+    "",
+  ].join("\n"));
 });

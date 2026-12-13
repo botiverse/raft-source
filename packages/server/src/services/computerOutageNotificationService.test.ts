@@ -32,6 +32,7 @@ import {
   drainDueComputerOutageNotifications,
   recordComputerOfflineTransition,
   recordComputerOnlineTransition,
+  startComputerOutageNotificationWorker,
 } from "./computerOutageNotificationService";
 
 async function createFixture() {
@@ -638,5 +639,38 @@ test("unmanaged machine disconnects do not enter the app-facing Computer stream"
     assert.equal((await readEvents(fixture.db)).length, 0);
   } finally {
     await closeFixture(fixture);
+  }
+});
+
+test("worker skips a tick while the previous drain is still running", async () => {
+  let tick: (() => void) | undefined;
+  const settle: Array<(fail?: boolean) => void> = [];
+  let calls = 0;
+  const worker = startComputerOutageNotificationWorker({
+    scheduleEvery: (fn) => { tick = fn; return null; },
+    clear: () => {},
+    drain: () => {
+      calls += 1;
+      return new Promise<void>((resolve, reject) => {
+        settle.push((fail) => (fail ? reject(new Error("statement timeout")) : resolve()));
+      });
+    },
+  });
+  try {
+    assert.equal(calls, 1, "start runs one drain immediately");
+    tick!();
+    tick!();
+    assert.equal(calls, 1, "ticks during a running drain are skipped, not queued");
+    settle.shift()!(true);
+    await new Promise((resolve) => setImmediate(resolve));
+    tick!();
+    assert.equal(calls, 2, "a failed drain frees the next tick");
+    settle.shift()!();
+    await new Promise((resolve) => setImmediate(resolve));
+    tick!();
+    assert.equal(calls, 3, "a finished drain frees the next tick");
+    settle.shift()!();
+  } finally {
+    worker.stop();
   }
 });

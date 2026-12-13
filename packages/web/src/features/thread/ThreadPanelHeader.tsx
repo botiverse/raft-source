@@ -32,9 +32,12 @@ import { trackConversationHeaderAction } from "../../analytics/entries";
 import type { ThreadOverflowEntry } from "../../components/message/ThreadOverflowMenu";
 import type { ThreadWindowChrome } from "./threadPanelTypes";
 import type { Task } from "../../store/taskStore";
+import { useOpenTask } from "../../components/task/useOpenTask";
 import { ThreadOriginalPullDown, ThreadTaskSummaryText } from "./ThreadOriginalPullDown";
+import { ThreadHeadTabMenu } from "./ThreadHeadTabMenu";
 import type { ThreadOriginalSender } from "./ThreadOriginalPullDown";
 import type { ThreadTaskSummary } from "./threadTaskSummary";
+import { useChannelDisplayNameOf } from "../../components/agent/channelDisplayName";
 
 /** The subtitle's channel name: its own width, at most the subtitle's, ellipsized there. */
 const THREAD_SUBTITLE_LEAD_CLASS_NAME = "max-w-full shrink-0 truncate";
@@ -133,6 +136,7 @@ export function ThreadPanelHeader({
   originalOutOfView = false,
   focusedMessageId = null,
   inWindow,
+  inTab = false,
   originalPull = null,
 }: {
   headerLeading: ReactNode;
@@ -164,26 +168,30 @@ export function ThreadPanelHeader({
   originalOutOfView?: boolean;
   focusedMessageId?: string | null;
   inWindow?: ThreadWindowChrome;
+  /** A workspace tab's thread (ThreadPanelProps `inTab`): no title, Expand, Close or column moves (the tab has them). */
+  inTab?: boolean;
   /** The message and its tasks, to pull down from the title once it names the message; null where it can't. */
   originalPull?: ThreadOriginalPull | null;
 }) {
   const { formatMessage } = useIntl();
+  // The parent channel as channelDisplayName names it: also a Lounge known only by its slug.
+  const parentNamed = useChannelDisplayNameOf(parentChannel && parentChannel.type !== "dm" ? parentChannel : null);
   const isObjectWindow = useObjectWindow() !== null;
   // Its column holds the columns the row couldn't give 160 (#189 rule 4): their tabs in place of its title.
   const storeRowTabs = useRowTabs("thread");
-  const rowTabs = isObjectWindow ? null : storeRowTabs;
+  const rowTabs = isObjectWindow || inTab ? null : storeRowTabs;
   // The head always fits (#189 rule 6): its own action, the followers, folds into ⋯ where it doesn't; ⋯, Expand and
   // Close never fold. Folded over the conversation it has Back at its start and no Close.
   const [measure, headWidth, headElement] = useHeadWidth();
   const roster = useThreadAgentFollowerStore((state) => (threadChannelId ? state.rosters[threadChannelId] : undefined));
   const hasFollowers = !!threadChannelId && !!roster && (roster.error || (roster.loaded && roster.agents.length > 0));
   const rowFolded = useRowPlanStore((s) => !!s.plan?.fold);
-  const folded = !isObjectWindow && rowFolded;
+  const folded = !isObjectWindow && !inTab && rowFolded;
   const expand = useRowExpand("thread");
   // Its Expand is Focus Mode, which the row applies only to a thread beside its own conversation, the one open
   // (useThreadRowState): shown exactly where pressing it works, as every other head's (#189 rule 5).
   const focusApplies = useThreadRowState().focusApplies;
-  const expandShown = !isObjectWindow && presentation === "side" && allowExpand && expand.shown && focusApplies;
+  const expandShown = !isObjectWindow && !inTab && presentation === "side" && allowExpand && expand.shown && focusApplies;
   const followersShown = shownOwnActions({
     width: presentation === "side" ? headWidth : 0,
     lead: (folded ? 1 : 0) + (headerLeading ? 1 : 0),
@@ -279,7 +287,16 @@ export function ThreadPanelHeader({
       data-testid="thread-title-chevron"
     />
   ) : null;
-  const taskSummary = titleSwapped && originalPull ? <ThreadTaskSummaryText summary={originalPull.summary} /> : null;
+  // "N waiting on you" goes to what waits (#triage:#818): the one task's conversation, as its row in the list opens it;
+  // several, the pull-down with the message's tasks (the list the title opens; there is no list of only those).
+  const openTask = useOpenTask("conversation", originalPull?.message.channelId);
+  const waitingTasks = originalPull?.summary.waitingTasks;
+  const openWaiting = useCallback(() => {
+    if (!waitingTasks || waitingTasks.length === 0) return;
+    if (waitingTasks.length === 1) openTask(waitingTasks[0]!);
+    else onPullOpenChange?.(true);
+  }, [onPullOpenChange, openTask, waitingTasks]);
+  const taskSummary = titleSwapped && originalPull ? <ThreadTaskSummaryText summary={originalPull.summary} onOpenWaiting={openWaiting} /> : null;
   const canOpenChatWindow = useChatObjectWindowEnabled();
   const canPopOutThread = canOpenChatWindow && !inWindow && presentation === "side" && Boolean(parentChannelId && parentMessageId);
   const handlePopOutThread = useCallback(() => {
@@ -314,7 +331,7 @@ export function ThreadPanelHeader({
         </DropdownMenuItem>
       ) : undefined}
       // Move Left / Move Right where it stands in the row and can move (#189 rule 7), their own group.
-      trailingItems={!isObjectWindow && presentation === "side" ? <ColumnMoveMenuItems region="thread" lead={<DropdownMenuSeparator />} onMove={trackMove} /> : undefined}
+      trailingItems={!isObjectWindow && !inTab && presentation === "side" ? <ColumnMoveMenuItems region="thread" lead={<DropdownMenuSeparator />} onMove={trackMove} /> : undefined}
     />
     {/* Its Expand (Focus Mode; #189 rule 5), a window control right before Close, after ⋯ and never in it (stdrc, 2026-11-03).
         Shown where the row's plan shows it (RowExpandAction) and Focus Mode applies, whatever the channel lists hold
@@ -323,7 +340,7 @@ export function ThreadPanelHeader({
     {expandShown ? <RowExpandAction region="thread" testId="thread-focus-mode" conversation="thread" compact={compact} /> : null}
     </>
   );
-  const showCloseButton = !inWindow && presentation !== "mobile-modal";
+  const showCloseButton = !inWindow && !inTab && presentation !== "mobile-modal";
   const replyCount = Math.max(messages.length + (historyLimited ? hiddenThreadHistory?.hiddenCount ?? 0 : 0), displayedParentThreadSummary?.replyCount ?? 0);
   // Until the replies are read, a count we don't know isn't "0 replies".
   const replyCountUnknown = replyCount === 0 && (loading || repliesLoadFailed);
@@ -331,16 +348,24 @@ export function ThreadPanelHeader({
   // Stryker restore all
 
   return (
+    <ThreadHeadTabMenu
+      enabled={!isObjectWindow && !inTab && presentation === "side"}
+      parentChannelId={parentChannelId}
+      parentMessageId={parentMessageId}
+      threadChannelId={threadChannelId}
+      expandShown={expandShown}
+      onClose={closeThread}
+    >
     <PanelHeader
       leading={headerLeading}
-      onMobileBack={isObjectWindow ? undefined : mobileBackHandler}
+      onMobileBack={isObjectWindow || inTab ? undefined : mobileBackHandler}
       mobileBackProps={THREAD_MOBILE_BACK_PROPS}
       containerProps={threadContainerProps}
       // In modal presentation the back chevron is the close affordance, so
       // it should hide once the Rail kicks in (md+, centered card). In side
       // presentation the chevron stays through to lg- (mobile full-screen).
       mobileBreakpoint={presentation === "side" ? "lg" : "md"}
-      titleSlot={rowTabs ? <><RowTabs region="thread" />{headerDrag?.grip}</> : inWindow ? (
+      titleSlot={inTab ? <div className="min-w-0 flex-1" data-testid="thread-tab-head-spacer" /> : rowTabs ? <><RowTabs region="thread" />{headerDrag?.grip}</> : inWindow ? (
         <div className="flex min-w-0 items-baseline gap-2">
           {showWindowOriginal ? (
             <Tooltip content={titleTooltip}>
@@ -395,7 +420,7 @@ export function ThreadPanelHeader({
               ? `@${ch.peerDisplayName || ch.peerName || ch.name}`
               : ch.loungeAgentId
                 ? parentLoungeTitle ?? formatMessage({ id: "agent.lounge.label" })
-                : formatMessage({ id: "message.threadPanel.channelContext" }, { name: ch.name });
+                : formatMessage({ id: "message.threadPanel.channelContext" }, { channel: parentNamed?.label ?? "" });
             // Stryker restore all
             return (
               // A row whose end ellipsizes, as a title does (#189 rule 6): the channel name first, a link (a
@@ -483,5 +508,6 @@ export function ThreadPanelHeader({
         </>
       }
     />
+    </ThreadHeadTabMenu>
   );
 }

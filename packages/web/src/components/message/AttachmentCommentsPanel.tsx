@@ -1,6 +1,8 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { RefObject } from "react";
 import { useIntl } from "react-intl";
-import { ChevronDown, ChevronUp, MapPin, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Clock, MapPin, X } from "lucide-react";
+import { ComposerAnchor, ComposerAnchorRemove, formatTimecode } from "@botiverse/raft-ui/wip";
 import { MessageInput } from "../../features/composer/MessageInput";
 import AvatarSlot from "../ui/AvatarSlot";
 import {
@@ -43,6 +45,7 @@ import EmptyState from "../ui/EmptyState";
 import { ReferenceChip } from "./ReferenceChip";
 import { COMPOSER_DOCK_CLASS } from "./composerHost";
 import { useAttachmentComments } from "./useAttachmentComments";
+import type { PreviewVideoBridge } from "./video/previewVideoBridge";
 
 // Attachment comments panel (attachment-comments MVP spec §5/§5b).
 //
@@ -65,15 +68,18 @@ function AnchorJumpChip({ anchor, onAnchorJump }: { anchor: StoredAnchor; onAnch
     if (jumpToAnchor(anchor)) onAnchorJump?.();
   }, [anchor, onAnchorJump]);
   const quoteBelow = anchor.type === "html-region" && anchorQuote(anchor) !== undefined;
+  // A time in the video: the clock and the mono digits of the bar and the composer's chip.
+  const videoTime = anchor.type === "video-timestamp";
+  const label = quoteBelow ? formatMessage({ id: "message.attachmentComments.jumpToLocation" }) : anchorLabel(anchor, formatMessage);
   return (
     <ReferenceChip
       as="a"
       href="#"
       onClick={jump}
       data-message-affordance="attachment-comment-anchor"
-      icon={MapPin}
+      icon={videoTime ? Clock : MapPin}
       variant="muted"
-      label={quoteBelow ? formatMessage({ id: "message.attachmentComments.jumpToLocation" }) : anchorLabel(anchor, formatMessage)}
+      label={videoTime ? <span className="font-mono text-mono-meta tabular-nums">{label}</span> : label}
       title={anchorQuote(anchor) ?? formatMessage({ id: "message.attachmentComments.jumpToLocation" })}
     />
   );
@@ -89,6 +95,7 @@ export function AttachmentCommentsPanel({
   onAnchorJump,
   sheetControls,
   collapsedBody,
+  video,
 }: {
   attachmentId: string;
   filename: string;
@@ -113,6 +120,11 @@ export function AttachmentCommentsPanel({
   /** Hide list+composer (display:none → out of tab order/a11y tree) while
    *  the mobile sheet is collapsed to its header row. */
   collapsedBody?: boolean;
+  /**
+   * The video these comments are on (attachmentPreviewChrome): a comment takes its time at the first
+   * keystroke, Esc goes back to the video, and so does a sent comment.
+   */
+  video?: RefObject<PreviewVideoBridge | null>;
 }) {
   const { formatMessage } = useIntl();
   const { formatMessageTime } = useTimeFormatter();
@@ -141,6 +153,33 @@ export function AttachmentCommentsPanel({
     setAnchorCleared(true);
     onAnchorCleared?.();
   }, [onAnchorCleared]);
+  // × on a video's time: this comment goes without one, so the next keystroke doesn't take it again.
+  const timeRemovedRef = useRef(false);
+  const removeAnchor = useCallback(() => {
+    timeRemovedRef.current = true;
+    clearActiveAnchor();
+  }, [clearActiveAnchor]);
+  const dockRef = useRef<HTMLDivElement | null>(null);
+  // A comment on a video takes its time at its first keystroke (or paste, or dictation): what the
+  // person is writing about is on screen when they start. The video plays on.
+  useEffect(() => {
+    const dock = dockRef.current;
+    if (!dock || !video) return undefined;
+    const onBeforeInput = (event: Event) => {
+      const bridge = video.current;
+      if (!bridge || timeRemovedRef.current || getPendingAnchor?.()) return;
+      const field = event.target as HTMLElement | null;
+      const text = field && "value" in field ? String((field as HTMLTextAreaElement).value) : (field?.textContent ?? "");
+      if (text.trim() === "") bridge.anchorNow();
+    };
+    dock.addEventListener("beforeinput", onBeforeInput, true);
+    return () => dock.removeEventListener("beforeinput", onBeforeInput, true);
+  }, [video, getPendingAnchor]);
+  // Esc leaves the composer for the video and goes no further: the preview closes on the next one.
+  const backToVideo = useCallback(() => video?.current?.focusVideo(), [video]);
+  const stopEscapeAtVideo = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Escape" && event.defaultPrevented && video?.current) event.stopPropagation();
+  }, [video]);
 
   // Delivery for the inherited composer (task #20): comments must pair the
   // message with its ref/anchor in one request, so the composer's store send
@@ -149,6 +188,9 @@ export function AttachmentCommentsPanel({
   // the margin through useAttachmentComments.
   const sendComment = useCallback(async (content: string, mentions: MessageMention[]) => {
     const anchorForSend = getPendingAnchor ? getPendingAnchor() : activeAnchor;
+    // Sent with Enter: back to the video, so its keys work again; the next comment takes a time again.
+    timeRemovedRef.current = false;
+    if (video?.current) window.setTimeout(backToVideo, 0);
     const scrollToEnd = () => {
       window.setTimeout(() => listRef.current?.scrollTo({ top: listRef.current.scrollHeight }), 0);
     };
@@ -157,7 +199,7 @@ export function AttachmentCommentsPanel({
       onAccepted: clearActiveAnchor,
       onDelivered: scrollToEnd,
     });
-  }, [getPendingAnchor, activeAnchor, send, clearActiveAnchor]);
+  }, [getPendingAnchor, activeAnchor, send, clearActiveAnchor, video, backToVideo]);
 
   // Fixed order (cindyz 6/11, task #28): by anchor position in the document;
   // comments WITHOUT a position always sit on top. No user-facing sort
@@ -175,7 +217,18 @@ export function AttachmentCommentsPanel({
   /* Pending-anchor chip above the composer: the same reference chip as the
      anchors on the comments, with its remove button trailing. The quote
      tooltip wraps it below only when the anchor has a quote. */
-  const pendingAnchorChip = activeAnchor ? (
+  // A time in the video rides inside the composer, before the input (raft-ui ComposerAnchor): `at 0:42.567` ×.
+  const videoTime = activeAnchor?.type === "video-timestamp" ? activeAnchor.data.time : null;
+  const videoTimeAnchor = videoTime === null ? null : (
+    <ComposerAnchor data-message-affordance="attachment-comment-pending-anchor">
+      <Clock aria-hidden="true" />
+      {formatMessage({ id: "message.video.commentAnchor" }, { time: formatTimecode(videoTime) })}
+      <ComposerAnchorRemove aria-label={formatMessage({ id: "message.video.commentWithoutTime" })} onClick={removeAnchor}>
+        <X aria-hidden="true" />
+      </ComposerAnchorRemove>
+    </ComposerAnchor>
+  );
+  const pendingAnchorChip = activeAnchor && videoTime === null ? (
     <ReferenceChip
       data-message-affordance="attachment-comment-pending-anchor"
       icon={MapPin}
@@ -186,7 +239,7 @@ export function AttachmentCommentsPanel({
           <button
             type="button"
             aria-label={formatMessage({ id: "message.attachmentComments.removeAnchor" })}
-            onClick={clearActiveAnchor}
+            onClick={removeAnchor}
             className="shrink-0 rounded-chip text-foreground-muted outline-none hover:text-foreground focus-visible:shadow-focus"
           >
             <X size={12} aria-hidden="true" />
@@ -305,7 +358,7 @@ export function AttachmentCommentsPanel({
         )}
       </ScrollArea>
 
-      <div className={`${COMPOSER_DOCK_CLASS} ${collapsedBody ? "hidden" : ""}`} data-message-affordance="attachment-comment-composer">
+      <div ref={dockRef} onKeyDown={stopEscapeAtVideo} className={`${COMPOSER_DOCK_CLASS} ${collapsedBody ? "hidden" : ""}`} data-message-affordance="attachment-comment-composer">
         {canComment ? (
           <>
             {/* Inherited composer (task #20, cindyz + Dozy): the channel/
@@ -323,6 +376,8 @@ export function AttachmentCommentsPanel({
               mentionChannelId={parentMessage.channelId}
               isChannelThread
               onSendOverride={sendComment}
+              anchor={videoTimeAnchor}
+              onEscape={video ? backToVideo : undefined}
               accessoryRow={
                 /* Scope is already stated by the panel header + placeholder,
                    so no re: chip here (cindyz task #21); only the location

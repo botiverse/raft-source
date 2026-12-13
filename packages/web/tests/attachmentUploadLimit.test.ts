@@ -165,3 +165,18 @@ test("a capability probe that never answers is aborted and resolves as an unknow
     vi.useRealTimers();
   }
 });
+
+test("a fresh request doesn't join one still hanging, and leaves it to the others", async () => {
+  const hanging: AttachmentUploadLimitSource = { get: () => new Promise(() => undefined) };
+  void resolveAttachmentUploadLimits(hanging);
+  const answering = source([{ data: { maxBytes: 34 } }]);
+  assert.deepEqual(await resolveAttachmentUploadLimits(answering, { fresh: true }), { maxBytes: 34, monthlyUpload: null });
+  assert.deepEqual(answering.calls, ["/attachments/upload-capabilities"]);
+  // Without it, the one in flight is shared (asks nothing more).
+  const unused = source([{ data: { maxBytes: 56 } }]);
+  let settled = false;
+  void resolveAttachmentUploadLimits(unused).then(() => { settled = true; });
+  await Promise.resolve();
+  assert.equal(settled, false);
+  assert.deepEqual(unused.calls, []);
+});

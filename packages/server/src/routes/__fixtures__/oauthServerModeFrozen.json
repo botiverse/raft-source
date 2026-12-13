@@ -125,7 +125,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -549,7 +549,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -973,7 +973,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -1397,7 +1397,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -1821,7 +1821,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -2245,7 +2245,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -2669,7 +2669,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -3093,7 +3093,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -3517,7 +3517,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:2>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -3945,7 +3945,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -4369,7 +4369,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -4793,7 +4793,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -5217,7 +5217,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:2>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:3>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -5652,7 +5652,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -6087,7 +6087,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-guest\",\"preferred_username\":\"allowed-guest-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"guest\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -6522,7 +6522,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:4>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -6954,7 +6954,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
+          "payload": "{\"iss\":\"https://api.raft.test/oidc/allowed-<name:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"nonce\":\"nonce-<uuid:2>\",\"name\":\"allowed-member\",\"preferred_username\":\"allowed-member-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:3>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"member\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -7386,7 +7386,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test/oidc/<uuid:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"nonce\":\"nonce-<uuid:3>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test/oidc/<uuid:1>\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"nonce\":\"nonce-<uuid:3>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -7822,7 +7822,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-owner\",\"preferred_username\":\"allowed-owner-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"owner\"}",
           "signature": "<verified ES256 signature>"
         }
       },
@@ -8261,7 +8261,7 @@
         "body": "{\"access_token\":\"<access_token:1>\",\"token_type\":\"Bearer\",\"expires_in\":<~3600s>,\"scope\":\"openid profile\",\"id_token\":\"<id_token:1>\",\"installation_id\":\"<uuid:4>\"}",
         "idToken": {
           "header": "{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"w54NQt9_pl35YaDNZaGAiQ\"}",
-          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
+          "payload": "{\"iss\":\"https://api.raft.test\",\"sub\":\"<uuid:5>\",\"aud\":\"allowed-<name:1>\",\"iat\":<now>,\"exp\":<now+expires_in>,\"jti\":\"<jti>\",\"name\":\"allowed-admin\",\"preferred_username\":\"allowed-admin-<name:2>\",\"type\":\"human\",\"server_id\":\"<uuid:1>\",\"server_slug\":\"allowed-<name:1>\",\"server_role\":\"admin\"}",
           "signature": "<verified ES256 signature>"
         }
       },

@@ -3,7 +3,7 @@
 // registers this file, not boot/deferredUi or utils/dynamicImportRecovery
 // whole. See docs/frontend/boot-bundle.md.
 export { deferredModule, lazyDeferred, prefetchAfterFirstScreen } from "./deferredUi";
-export { sharedModule } from "./sharedModule";
+export { loadedModule, sharedModule } from "./sharedModule";
 export { LazyChunkBoundary, useRetryableLazy } from "./lazyChunk";
 export type { LazyChunkSlot } from "./lazyChunk";
 export { importHandledLocally, isDynamicImportFailure } from "../utils/dynamicImportRecovery";

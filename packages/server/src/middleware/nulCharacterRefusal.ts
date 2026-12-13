@@ -17,6 +17,10 @@
 // anchors) keep their field-level answers. Refused, not stripped: the sender
 // learns the content was not what they meant to send, and nothing is changed
 // behind their back.
+// The same mounts refuse a NUL in the query string (a search's q, a reaction's
+// emoji, a sender id: each is a SQL parameter, so it failed as a 500 too) and
+// an encoded one (%00) in the path, whose segments become route params. These
+// take no exclusions: nothing a query or path carries is kept outside Postgres.
 
 import type { NextFunction, Request, RequestHandler, Response } from "express";
 
@@ -119,8 +123,27 @@ function exclusionFor(exclusions: readonly NulCheckExclusion[], method: string, 
   return null;
 }
 
+/** An encoded NUL in the raw path: Express decodes `%00` into a route param. */
+const ENCODED_NUL_IN_PATH = /%00/;
+
+/** The query string's first NUL (in a value or a key) as the field to name, or null. */
+function findNulCharacterInQuery(query: unknown): string | null {
+  const found = findNulCharacter(query);
+  if (!found) return null;
+  return found.path ? `Query parameter ${found.path}` : "The query string";
+}
+
 function refuseNulCharacterInBodyExcept(exclusions: readonly NulCheckExclusion[]): RequestHandler {
   return (req: Request, res: Response, next: NextFunction): void => {
+    if (ENCODED_NUL_IN_PATH.test(req.path)) {
+      refuse(res, 400, { code: NUL_CHARACTER_REFUSAL_CODE, error: nulCharacterRefusalSentence("The request path") });
+      return;
+    }
+    const inQuery = findNulCharacterInQuery(req.query);
+    if (inQuery) {
+      refuse(res, 400, { code: NUL_CHARACTER_REFUSAL_CODE, error: nulCharacterRefusalSentence(inQuery) });
+      return;
+    }
     const body: unknown = req.body;
     if (body !== null && typeof body === "object" && !Buffer.isBuffer(body)) {
       const excluded = exclusionFor(exclusions, req.method, req.path);
@@ -134,8 +157,8 @@ function refuseNulCharacterInBodyExcept(exclusions: readonly NulCheckExclusion[]
   };
 }
 
-/** Mounted after authentication on the person's message-writing surfaces (see the top of this file). */
+/** Mounted after authentication on the person's message-writing surfaces (see the top of this file); also checks the query and path. */
 export const refuseNulCharacterInBody: RequestHandler = refuseNulCharacterInBodyExcept([]);
 
-/** Mounted after authentication on /internal/agent-api, less AGENT_API_NUL_CHECK_EXCLUSIONS. */
+/** Mounted after authentication on /internal/agent-api, less AGENT_API_NUL_CHECK_EXCLUSIONS (body only); also checks the query and path. */
 export const refuseNulCharacterInAgentApiBody: RequestHandler = refuseNulCharacterInBodyExcept(AGENT_API_NUL_CHECK_EXCLUSIONS);

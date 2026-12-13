@@ -109,7 +109,7 @@ export const taskAmendCommand = defineCommand(
       PEER_KIND_OPTION,
       { flags: "--number <n>", description: "Task number to amend (with --target)" },
       { flags: "--title <title>", description: "New current task title" },
-      { flags: "--description <text>", description: "New current task details / acceptance criteria" },
+      { flags: "--description <text>", mayHoldLines: true, description: "New current task details / acceptance criteria" },
       { flags: "--clear-description", description: "Clear current task details" },
       reviewerIsolationOption,
     ],

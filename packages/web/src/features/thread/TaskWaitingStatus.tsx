@@ -1,6 +1,7 @@
 import { memo, useContext, useSyncExternalStore } from "react";
 import { useIntl } from "react-intl";
-import { InboxItemHoverTarget, TaskStatusBadge, TaskStatusIcon } from "@botiverse/raft-ui";
+import { InboxItemHoverTarget } from "@botiverse/raft-ui";
+import { InboxItemStatusPixel, InboxItemStatusWord } from "@botiverse/raft-ui/wip";
 import type { TaskWaitingOnYou } from "@botiverse/raft-shared";
 import Tooltip from "../../components/ui/Tooltip";
 import { toRuiTaskStatus } from "../../components/task/taskStatusUi";
@@ -11,9 +12,6 @@ import { TaskWaitingStatusOpenContext, taskWaitingDetail } from "./taskWaitingDe
 
 /** The hold on the chip is its tooltip's, not the row's menu (DS Tooltip › Touch screens). */
 const TRIGGER_PROPS = { openOnLongPress: true } as const;
-// raft-ui InboxItemStatus's two forms: the word, and under a 320px row its pixel.
-const WORD_CLASS = "shrink-0 @max-[320px]/inbox-item-row:hidden";
-const PIXEL_CLASS = "hidden items-center @max-[320px]/inbox-item-row:inline-flex";
 
 /**
  * A task row's status chip while the task waits on the reader
@@ -26,6 +24,8 @@ const PIXEL_CLASS = "hidden items-center @max-[320px]/inbox-item-row:inline-flex
  * the hold from the row's menu there; a tap still opens the row). The same
  * words are in the chip as hidden text, so the row's trigger names them, for
  * the keyboard and screen readers (`id` goes in its aria-labelledby).
+ * It is raft-ui InboxItemStatus's two parts, so it shows only its pixel where
+ * the word would leave the message no room for its place and sender.
  */
 export const TaskWaitingStatus = memo(function TaskWaitingStatus({ waiting, status, statusLabel, id }: {
   waiting: TaskWaitingOnYou;
@@ -50,7 +50,7 @@ export const TaskWaitingStatus = memo(function TaskWaitingStatus({ waiting, stat
       <Tooltip defaultOpen={defaultOpen} triggerProps={TRIGGER_PROPS} content={content}>
         <InboxItemHoverTarget
           id={id}
-          render={<TaskStatusBadge status={ruiStatus} size="sm" className={WORD_CLASS} />}
+          render={<InboxItemStatusWord status={ruiStatus} />}
           data-status={status}
           data-testid="conversation-card-task-badge"
           data-waiting={waiting.via}
@@ -60,9 +60,7 @@ export const TaskWaitingStatus = memo(function TaskWaitingStatus({ waiting, stat
         </InboxItemHoverTarget>
       </Tooltip>
       <Tooltip triggerProps={TRIGGER_PROPS} content={content}>
-        <InboxItemHoverTarget className={PIXEL_CLASS} role="img" aria-label={named} data-slot="inbox-item-status-pixel">
-          <TaskStatusIcon status={ruiStatus} />
-        </InboxItemHoverTarget>
+        <InboxItemStatusPixel status={ruiStatus} aria-label={named} />
       </Tooltip>
     </>
   );

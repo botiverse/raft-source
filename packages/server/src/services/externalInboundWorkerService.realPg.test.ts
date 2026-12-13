@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import {
@@ -317,7 +317,7 @@ test(
         max: 2,
       });
       const db = drizzle(pool, { schema }) as Database;
-      await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
       const fixture = await seedFixture(db);
       const blocked = await enqueue(
         db,
@@ -410,7 +410,7 @@ test(
         max: 4,
       });
       const db = drizzle(pool, { schema }) as Database;
-      await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
       const fixture = await seedFixture(db);
       const { canonical } = await convertFixtureToJoint(db, fixture);
       const rootProviderMessageId = "provider-message-task131-root";
@@ -524,7 +524,7 @@ test(
       observer = new pg.Client({ connectionString: databaseUrl, application_name: "task118-joint-inbound-observer" });
       await Promise.all([blocker.connect(), observer.connect()]);
       const db = drizzle(pool, { schema }) as Database;
-      await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
       const fixture = await seedFixture(db);
       const { canonical } = await convertFixtureToJoint(db, fixture);
       await enqueue(
@@ -608,7 +608,7 @@ test(
       observer = new pg.Client({ connectionString: databaseUrl, application_name: "task118-joint-outbound-observer" });
       await Promise.all([blocker.connect(), observer.connect()]);
       const db = drizzle(pool, { schema }) as Database;
-      await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
       const fixture = await seedFixture(db);
       const { canonical } = await convertFixtureToJoint(db, fixture);
       const { canonicalThread, localThread } = await seedJointThreadProjection(db, fixture, canonical);
@@ -685,7 +685,7 @@ for (const joint of [false, true]) {
         await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
         pool = new pg.Pool({ connectionString: databaseUrl, max: 4 });
         const db = drizzle(pool, { schema }) as Database;
-        await migrate(db, { migrationsFolder: MIGRATIONS_FOLDER });
+        await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
         await initDatabase(databaseUrl);
         const fixture = await seedFixture(db);
         const registrationId = randomUUID();

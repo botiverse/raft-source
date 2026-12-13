@@ -1,3 +1,5 @@
+import { excludedSlackOriginal, recordExcludedSlackOriginal } from "./slackExcludedMessageOrigin";
+import { lockSlackConversations } from "./slackBridgeRowLocks";
 import type { SlackLifecycleMemberProfile } from "./slackChannelLifecycleObservation";
 import { parseSlackEditTimestamp } from "./slackMessageEditTimestamp";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
@@ -308,8 +310,10 @@ async function loadEndpoint(requestUrl: string, environment: Environment) {
       eq(externalAppIngressEndpoints.state, "active"),
     )).limit(1);
     if (!endpoint) return null;
+    // Slack's signed ingress: another provider's endpoint never verifies here.
     const [registration] = await tx.select().from(externalAppRegistrations).where(and(
       eq(externalAppRegistrations.id, endpoint.registrationId),
+      eq(externalAppRegistrations.provider, "slack"),
       eq(externalAppRegistrations.environment, environment),
       eq(externalAppRegistrations.state, "active"),
     )).limit(1);
@@ -318,8 +322,8 @@ async function loadEndpoint(requestUrl: string, environment: Environment) {
       eq(externalAppRegistrationSecrets.purpose, "signing_secret"),
       eq(externalAppRegistrationSecrets.secretRevision, endpoint.signingSecretRevision),
     )).limit(1);
-    if (!registration || !secret || secret.revokedAt) return null;
-    return { endpoint, registration, secret };
+    if (!registration || registration.provider !== "slack" || !secret || secret.revokedAt) return null;
+    return { endpoint, registration: { ...registration, provider: registration.provider }, secret };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
 
@@ -373,6 +377,7 @@ async function recordIntentionalDiscard(input: {
   outcomeReason: IntentionalDiscardReason;
   slackRetryNumHeader?: string | null;
   slackRetryReasonHeader?: string | null;
+  excludedOriginal?: ReturnType<typeof excludedSlackOriginal>;
   rawBody: Buffer;
   now: Date;
   executor?: DatabaseExecutor;
@@ -409,7 +414,18 @@ async function recordIntentionalDiscard(input: {
     }).returning({ id: externalIngressDiscardReceipts.id });
     return created?.id ?? null;
   };
-  const receiptId = input.executor ? await persist(input.executor) : await getDb().transaction(persist);
+  const receiptId = input.executor ? await persist(input.executor) : await getDb().transaction(async tx => {
+    if (!input.excludedOriginal || !input.providerConversationId) return persist(tx);
+    const scope = { registrationId: input.registrationId, environment: input.environment, providerAppId: input.providerAppId,
+      providerAuthorityId: input.providerAuthorityId, providerConversationId: input.providerConversationId };
+    await lockSlackConversations(tx, [scope]);
+    const [previous] = await tx.select({ id: externalIngressDiscardReceipts.id }).from(externalIngressDiscardReceipts)
+      .where(and(eq(externalIngressDiscardReceipts.provider, "slack"), eq(externalIngressDiscardReceipts.appRegistrationId, input.registrationId),
+        eq(externalIngressDiscardReceipts.providerEventId, input.providerEventId))).limit(1);
+    const id = await persist(tx);
+    if (id && !previous) await recordExcludedSlackOriginal(tx, scope, input.excludedOriginal, input.now, input.now);
+    return id;
+  });
   if (!receiptId) {
     throw new ExternalAppIngressError("External ingress authority changed", "external_ingress_endpoint_unavailable");
   }
@@ -1238,6 +1254,7 @@ export async function verifyAndAdmitSlackIngress(input: {
       providerAuthorityId,
       providerConversationId,
       providerEventId,
+      excludedOriginal: excludedSlackOriginal(outerEvent, discardReason),
       outcomeReason: discardReason,
       slackRetryNumHeader: input.slackRetryNumHeader,
       slackRetryReasonHeader: input.slackRetryReasonHeader,

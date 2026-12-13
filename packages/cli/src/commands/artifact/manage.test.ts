@@ -68,7 +68,8 @@ test("move: POST …/home { to: server } with a link sent as its id; the answer 
   assert.deepEqual(r.requests, [{ method: "POST", path: `${BASE}/pt_abc/home`, body: { to: "server" } }]);
   assert.equal(
     r.stdout,
-    `Moved "Workspace prototype" (pt_abc) to the whole server: every member and agent of this server can now see it (guests can't), with its comments and all its versions. An agent can't move it back; a person can, from the web, to #proj-workspace, unless that conversation is shared with another server or has guests.\n`
+    `Moved pt_abc to the whole server: every member and agent of this server can now see it (guests can't), with its comments and all its versions. An agent can't move it back; a person can, from the web, to #proj-workspace, unless that conversation is shared with another server or has guests.\n`
+    + "  │ Workspace prototype\n"
     + "Open: https://app.raft.build/artifacts/pt_abc\n",
   );
 });
@@ -117,7 +118,7 @@ test("delete: DELETE …/:artifact, then what went and that it can't be undone; 
   }));
   assert.equal(r.error, null, r.stderr);
   assert.deepEqual(r.requests, [{ method: "DELETE", path: `${BASE}/pt_abc`, body: undefined }]);
-  assert.equal(r.stdout, `Deleted "Workspace prototype" (pt_abc): no one can open it or any of its versions any more, and links to it say it can't be opened. This can't be undone.\n`);
+  assert.equal(r.stdout, `Deleted pt_abc: no one can open it or any of its versions any more, and links to it say it can't be opened. This can't be undone.\n  │ Workspace prototype\n`);
 
   const onlyAuthor = "Only the artifact's author, the person who manages an agent author, and the server's owners and admins can delete it: ask one of them to.";
   const forbidden = await run(["artifact", "delete", "--artifact", "workspace-prototype"], refusalSaying(403, "FORBIDDEN", onlyAuthor, { details: { title: "Workspace prototype", author: { type: "agent", name: "Remy" } } }));

@@ -1,3 +1,6 @@
+import { handleConfusableKeys, NAME_MAX_LENGTH, validateAgentNameReason } from "@botiverse/raft-shared";
+
+import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import { isElectronDesktopShell } from "../../utils/desktopShell";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { correlateSelfMachine } from "../machine/localComputer/localComputerLogic";
@@ -114,4 +117,91 @@ export function dirBasename(cwd: string | null): string | null {
   if (!cwd) return null;
   const parts = cwd.split("/").filter(Boolean);
   return parts[parts.length - 1] ?? null;
+}
+
+/** Prefix for a folder name that does not start with a letter (`2024-site` → `agent-2024-site`). */
+const AGENT_NAME_PREFIX = "agent-";
+
+/**
+ * A valid agent name (validateAgentNameReason) made from a session folder's
+ * name, or null when nothing usable remains. The folder name is only the
+ * DEFAULT the user may edit; the server refuses a name that does not start
+ * with a letter, has characters other than letters, digits, `-` and `_`, or
+ * is longer than NAME_MAX_LENGTH, so `my.app` would otherwise be a bare 400.
+ *
+ * Every run of other characters becomes one `-` (`my.app` → `my-app`,
+ * `my project` → `my-project`), `-`/`_` are trimmed from both ends, a name
+ * not starting with a letter gets the `agent-` prefix, and the result is cut
+ * to the maximum length (by code point, never splitting a character).
+ * Anything the server would still refuse (a reserved handle, mixed scripts)
+ * returns null so the caller falls back to its own default.
+ */
+export function agentNameFromFolder(folder: string | null): string | null {
+  if (!folder) return null;
+  let name = trimNameEnds(folder.normalize("NFC").replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/-{2,}/g, "-"));
+  if (!name) return null;
+  if (!/^\p{L}/u.test(name)) name = `${AGENT_NAME_PREFIX}${name}`;
+  name = trimNameEnds(cutToLength(name, NAME_MAX_LENGTH));
+  return validateAgentNameReason(name) === null ? name : null;
+}
+
+function trimNameEnds(value: string): string {
+  return value.replace(/^[-_]+|[-_]+$/g, "");
+}
+
+/** `value` cut to at most `max` UTF-16 units (the server's length), never splitting a character. */
+function cutToLength(value: string, max: number): string {
+  let cut = "";
+  for (const char of value) {
+    if (cut.length + char.length > max) break;
+    cut += char;
+  }
+  return cut;
+}
+
+/** How many numbered variants (`-2` … ) to try before giving up on a name. */
+const MAX_NAME_SUFFIX = 99;
+
+/**
+ * `name`, or the first of `name-2`, `name-3`, … not already `taken` (agents
+ * and members), so a second take-over from the same folder does not default
+ * to a name the server refuses only after the click. Compared the way the
+ * server compares handles: by confusable key (handleConfusableKeys, either
+ * key equal), which is case-insensitive and also catches look-alikes. The
+ * base is shortened so the suffixed name stays within NAME_MAX_LENGTH. Null
+ * when no variant is free and valid: the caller uses suggestAgentName, as
+ * Create Agent does.
+ */
+export function freeAgentName(name: string, taken: Iterable<string>): string | null {
+  const takenA = new Set<string>();
+  const takenB = new Set<string>();
+  for (const handle of taken) {
+    const keys = handleConfusableKeys(handle);
+    takenA.add(keys.a);
+    takenB.add(keys.b);
+  }
+  const isFree = (candidate: string) => {
+    const keys = handleConfusableKeys(candidate);
+    return !takenA.has(keys.a) && !takenB.has(keys.b);
+  };
+  if (isFree(name)) return name;
+  for (let n = 2; n <= MAX_NAME_SUFFIX; n += 1) {
+    const suffix = `-${n}`;
+    const base = trimNameEnds(cutToLength(name, NAME_MAX_LENGTH - suffix.length));
+    if (!base) return null;
+    const candidate = `${base}${suffix}`;
+    if (validateAgentNameReason(candidate) === null && isFree(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * A localized failure line followed by the server's own sentence when it sent
+ * one (refusalSentenceOf), e.g. why the briefing DM was refused. Without one
+ * (a network error, a 5xx), the localized line alone: never axios's
+ * "Request failed with status code 400".
+ */
+export function withServerSentence(message: string, error: unknown): string {
+  const sentence = refusalSentenceOf(error);
+  return sentence ? `${message} ${sentence}` : message;
 }

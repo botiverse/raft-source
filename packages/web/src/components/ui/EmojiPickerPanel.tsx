@@ -54,10 +54,19 @@ const PICKER_TOKEN_STYLE = {
 export default function EmojiPickerPanel({
   onEmojiClick,
   focusSearch = false,
+  width = "min(340px, calc(100vw - 48px))",
+  height = 360,
+  className,
 }: {
   onEmojiClick: NonNullable<PickerProps["onEmojiClick"]>;
   /** Move focus into the search field once the picker has loaded (opened from the keyboard). */
   focusSearch?: boolean;
+  /** Override picker width (e.g. `"100%"` inside a full-width mobile bottom sheet). */
+  width?: PickerProps["width"];
+  /** Override picker height (e.g. `"100%"` inside a full-height mobile bottom sheet). */
+  height?: PickerProps["height"];
+  /** Extra classes on the panel wrapper. */
+  className?: string;
 }) {
   const { formatMessage } = useIntl();
   const [EmojiPicker, setEmojiPicker] = useState<ComponentType<PickerProps> | null>(null);
@@ -115,11 +124,12 @@ export default function EmojiPickerPanel({
             "[&_.epr-emoji-category-label]:font-sans! [&_.epr-emoji-category-label]:text-footnote! [&_.epr-emoji-category-label]:font-bold!",
             "[&_.epr-cat-btn]:grayscale [&_.epr-cat-btn]:opacity-60 [&_.epr-cat-btn.epr-active]:opacity-100",
             "[&_.epr-cat-btn:focus-visible]:shadow-focus",
+            className ?? "",
           ].join(" ")}
         >
           <EmojiPicker
-            width="min(340px, calc(100vw - 48px))"
-            height={360}
+            width={width}
+            height={height}
             // Light always: Raft's tokens above already carry the dark values,
             // and the library's dark theme would swap in its own palette.
             theme={"light" as PickerProps["theme"]}

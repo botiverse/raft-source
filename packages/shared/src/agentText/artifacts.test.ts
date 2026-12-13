@@ -2,7 +2,15 @@
 // errors), in the CLI's words and the tool style a cloud agent reads. The
 // fixtures parse through the contract's response schemas, so a contract
 // change that breaks the text fails here.
+//
+// This file is the writing from before the frames switch
+// (RAFT_MESSAGE_FRAMES_WRITING, now on): it reads the switch as off, so every
+// writer's default here is what `frames` false prints. The frames writing,
+// today's default, is pinned in artifactsFrames.test.ts.
 import assert from "node:assert/strict";
+import { vi } from "vitest";
+
+vi.mock("./attachedFrames", async (original) => ({ ...(await original<typeof import("./attachedFrames")>()), RAFT_MESSAGE_FRAMES_WRITING: false }));
 
 import type { RaftHintStyle } from "../agentOps/hint";
 
@@ -951,9 +959,9 @@ test("FILE_UPLOAD_QUOTA_EXCEEDED with the Server's upgrade card (details.upgrade
   const quota = { plan: "free", limitBytes: 100 * 1024 * 1024, usedBytes: 100 * 1024 * 1024 };
   // As the Server words it for a push (agentUpgradeCardHint, `files`): a sentence, then a heredoc to run as it is.
   const upgradeHint = [
-    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put what the files are for in place of the <…>):",
+    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     `raft action prepare --target "#design" <<'RAFTACTION'`,
-    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the files are for>"}',
+    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}',
     "RAFTACTION",
   ].join("\n");
   const variants = [
@@ -1137,7 +1145,7 @@ test("subscription: following or not, and how to undo it", () => {
   assert.ok(formatArtifactSubscription({ artifact, following: true }).includes("others' comments on it reach you, each as it's posted,"), "not batched (#55)");
   assert.equal(
     formatArtifactSubscription({ artifact, following: false }, "tool"),
-    `You no longer follow "Workspace prototype" (pt_abc). Mentions still reach you; pushing or commenting won't follow it again. To follow it again: artifacts_follow({ artifact: "pt_abc" })\n`,
+    `You no longer follow "Workspace prototype" (pt_abc). A direct @mention still reaches you and follows it again; pushing or commenting won't. To follow it again: artifacts_follow({ artifact: "pt_abc" })\n`,
   );
 });
 
@@ -1264,7 +1272,8 @@ test("save refusals: no such attachment you can see, saved as one you can't see,
   // The tool style names operations only.
   for (const code of ["ATTACHMENT_NOT_FOUND", "ALREADY_SAVED", "FILE_UPLOAD_QUOTA_EXCEEDED"] as const) {
     const e = formatArtifactError(code, { ...input, details: { attachmentId: ATT, limit: 1 } }, "tool");
-    assert.ok(!/\braft [a-z]/.test(`${e.message} ${e.nextAction}`), `${code}: no CLI command in tool style`);
+    // `[raft attachment id=…]` is the file's line under a message, not a command.
+    assert.ok(!/\braft [a-z]/.test(`${e.message} ${e.nextAction}`.replaceAll("[raft attachment id=…]", "")), `${code}: no CLI command in tool style`);
   }
 });
 

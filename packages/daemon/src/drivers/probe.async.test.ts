@@ -10,7 +10,12 @@ import {
   POSIX_WHICH_TIMEOUT_MS,
   readCommandVersionAsync,
   WINDOWS_COMMAND_RESOLVE_TIMEOUT_MS,
+  withMemoizedWindowsEnvironment,
+  withMemoizedWindowsEnvironmentAsync,
+  withWindowsUserEnvironment,
+  withWindowsUserEnvironmentAsync,
   type CommandLookup,
+  type CommandLookupTiming,
   type ProbeDeps,
 } from "./probe";
 import { ProbeChildError, runProbeChild } from "./probeChild";
@@ -243,4 +248,99 @@ test("reviewer counterexample (Huaihuai, #9791): aborted lookup must not return 
     platform: "linux", homeDir: "/fake-home", signal: controller.signal,
     existsSyncFn: () => true,
   }), (e: unknown) => e instanceof Error && "code" in e && (e as { code?: unknown }).code === "ABORT_ERR");
+});
+
+test("#proj-runtime:#149: withMemoizedWindowsEnvironmentAsync caches failures, deduplicates concurrent reads, preserves per-candidate overrides, and honors AbortSignal on cached hits", async () => {
+  // 1) Failure caching + measured timing preserved on reuse
+  let timeoutReads = 0;
+  const timeoutScoped = withMemoizedWindowsEnvironmentAsync({
+    platform: "win32",
+    warn: () => {},
+    runProbeChildFn: async () => {
+      timeoutReads += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      throw new ProbeChildError("env timed out", { code: "ETIMEDOUT" });
+    },
+  });
+  const firstTiming: CommandLookupTiming[] = [];
+  const secondTiming: CommandLookupTiming[] = [];
+  await withWindowsUserEnvironmentAsync({ PATH: "C:\\base" }, timeoutScoped, firstTiming);
+  await withWindowsUserEnvironmentAsync({ PATH: "C:\\base" }, timeoutScoped, secondTiming);
+  assert.equal(timeoutReads, 1, "a timed-out env read is not re-spawned inside one resolution");
+  assert.equal(firstTiming[0]?.outcome, "timeout");
+  assert.equal(secondTiming[0]?.outcome, "timeout");
+  assert.equal(secondTiming[0]?.ms, firstTiming[0]?.ms, "cached reuse preserves the original measured duration instead of reporting 0 ms");
+
+  // 2) Concurrent Promise.all deduplication + per-candidate env override merging
+  let okReads = 0;
+  const controller = new AbortController();
+  const okScoped = withMemoizedWindowsEnvironmentAsync({
+    platform: "win32",
+    signal: controller.signal,
+    windowsEnvironmentReaderAsyncFn: async () => {
+      okReads += 1;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      return { machine: { Path: "C:\\machine\\bin" }, user: { Path: "C:\\user\\bin", USER_ONLY: "1" } };
+    },
+  });
+  const [envA, envB] = await Promise.all([
+    withWindowsUserEnvironmentAsync({ PATH: "C:\\base", ELECTRON_RUN_AS_NODE: "1" }, okScoped),
+    withWindowsUserEnvironmentAsync({ PATH: "C:\\other" }, okScoped),
+  ]);
+  assert.equal(okReads, 1, "concurrent reads share a single in-flight read");
+  assert.equal(envA.ELECTRON_RUN_AS_NODE, "1");
+  assert.equal(envA.USER_ONLY, "1");
+  assert.equal(envB.ELECTRON_RUN_AS_NODE, undefined);
+  assert.equal(envB.USER_ONLY, "1");
+
+  // 3) AbortSignal is checked even on a cached hit
+  controller.abort();
+  await assert.rejects(
+    withWindowsUserEnvironmentAsync({ PATH: "C:\\base" }, okScoped),
+    (error: unknown) => error instanceof ProbeChildError && error.code === "ABORT_ERR",
+  );
+
+  // 4) An aborted first read is NOT cached; a later non-aborted read succeeds
+  let attempt = 0;
+  const abortThenOkController = new AbortController();
+  const retryScoped = withMemoizedWindowsEnvironmentAsync({
+    platform: "win32",
+    windowsEnvironmentReaderAsyncFn: async (_env, _runChild, _warn, signal) => {
+      attempt += 1;
+      if (signal?.aborted) throw new ProbeChildError("aborted", { code: "ABORT_ERR" });
+      return { user: { RECOVERED: "yes" } };
+    },
+  });
+  abortThenOkController.abort();
+  await assert.rejects(
+    withWindowsUserEnvironmentAsync({}, { ...retryScoped, signal: abortThenOkController.signal }),
+    (error: unknown) => error instanceof ProbeChildError && error.code === "ABORT_ERR",
+  );
+  const recovered = await withWindowsUserEnvironmentAsync({}, retryScoped);
+  assert.equal(recovered.RECOVERED, "yes");
+  assert.equal(attempt, 1, "pre-aborted call did not invoke or cache the reader");
+
+  // 5) Sync twin + async precedence over sync reader
+  let syncCalls = 0;
+  const syncScoped = withMemoizedWindowsEnvironment({
+    platform: "win32",
+    windowsEnvironmentReaderFn: () => {
+      syncCalls += 1;
+      return { user: { SYNC_FLAG: "ok" } };
+    },
+  });
+  assert.equal(withWindowsUserEnvironment({ OVERRIDE: "a" }, syncScoped).SYNC_FLAG, "ok");
+  assert.equal(withWindowsUserEnvironment({ OVERRIDE: "b" }, syncScoped).OVERRIDE, "b");
+  assert.equal(syncCalls, 1);
+
+  let asyncWon = 0;
+  let syncCalled = 0;
+  const precedenceScoped = withMemoizedWindowsEnvironmentAsync({
+    platform: "win32",
+    windowsEnvironmentReaderFn: () => { syncCalled += 1; return { user: { SRC: "sync" } }; },
+    windowsEnvironmentReaderAsyncFn: async () => { asyncWon += 1; return { user: { SRC: "async" } }; },
+  });
+  assert.equal((await withWindowsUserEnvironmentAsync({}, precedenceScoped)).SRC, "async");
+  assert.equal(asyncWon, 1);
+  assert.equal(syncCalled, 0);
 });

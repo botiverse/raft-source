@@ -150,7 +150,7 @@ export const taskAssignCommand = defineCommand(
       { flags: "--number <n>", description: "Task number on that board (with --target)" },
       { flags: "--assignee <@who>", description: "Human or agent to assign to, e.g. @alice (or give it after the ref)" },
       {
-        flags: "--reason <text>",
+        flags: "--reason <text>", mayHoldLines: true,
         description: "Handing the task to someone else: what it now waits on them for. They see it in their notification and in the task, so make it stand on its own: what you need from them, why it is on them now, and links to what to look at. Required from an agent handing a task to someone else; not for assigning yourself",
       },
       {

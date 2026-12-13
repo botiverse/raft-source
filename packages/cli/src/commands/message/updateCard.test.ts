@@ -10,6 +10,7 @@ import { Readable } from "node:stream";
 
 import { afterEach, beforeEach, test } from "vitest";
 
+import { apiFailureError } from "../../core/apiFailure";
 import { createCommandContext } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { formatUpdateCardCommand, messageUpdateCardCommand, parseExpectedRevision } from "./updateCard";
@@ -256,6 +257,28 @@ test("a request that may not have reached the Server is sent once more under the
   const key = String(unknown.requests[0]!.body.idempotencyKey);
   assert.equal(err.retryable, true);
   assert.match(err.suggestedNextAction ?? "", new RegExp(`^It is not known whether the card was updated\\. Run the same command again with this key: raft message update-card --message-id 1a2b3c4d --card \\S+ --idempotency-key ${key}\\. `));
+
+  const proxy504 = apiFailureError({
+    status: 504,
+    error: "upstream HTTP response failed",
+    errorCode: "agent_proxy_failed",
+    suggestedNextAction: null,
+    proxy: {
+      layer: "local_daemon_proxy",
+      correlationId: "corr-card-504",
+      failureClass: "upstream_http_response",
+      causeCode: "HTTP_504",
+      routeFamily: "messages/card",
+      upstreamLayer: "http_status",
+      upstreamStatus: 504,
+      responseStarted: true,
+      responseComplete: true,
+    },
+  }, "CHECK_FAILED");
+  const retriedProxy504 = harness([proxy504, updated(2)]);
+  await messageUpdateCardCommand.handler(retriedProxy504.ctx, { messageId: MESSAGE_ID, card: cardFile() });
+  assert.equal(retriedProxy504.requests.length, 2);
+  assert.equal(retriedProxy504.requests[1]!.body.idempotencyKey, retriedProxy504.requests[0]!.body.idempotencyKey);
 });
 
 test("flags: --message-id and --card are required; --expected-revision is a positive whole number", async () => {

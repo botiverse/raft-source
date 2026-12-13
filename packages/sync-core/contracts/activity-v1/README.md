@@ -5,6 +5,11 @@ were retired in task #212. This packet still describes the existing inbox,
 read-all and Done HTTP operations, plus reusable sync-core model fixtures. The
 Kotlin canary verifies these model bindings; it is not a live sync client.
 
+The typed row models here are fixtures for the retired sync engine and do not
+track the live inbox rows (`items: unknown[]` in the inbox operation): live rows
+change only by optional additive fields, nothing renamed or removed, each
+addition with an API test (e.g. `loungeAgent`, #triage:#789).
+
 
 This packet supersedes the earlier proposal that used generated JSON Schema as
 the binding input. The only editable contract source is:

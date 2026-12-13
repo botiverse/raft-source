@@ -11,7 +11,7 @@
  * same font size, so equal bottoms mean equal baselines.
  */
 import { expect } from "@playwright/test";
-import type { Page } from "@playwright/test";
+import type { Locator } from "@playwright/test";
 import { assertApiOk } from "../fixtures/apiResponse";
 import { test } from "../fixtures/scenario";
 
@@ -20,33 +20,31 @@ const BODY_MARKER = "用简洁明了的语言陈述一遍";
 /** Sub-pixel tolerance: 0.5 CSS px is below what anti-aliasing can show. */
 const MAX_BASELINE_OFFSET_PX = 0.5;
 
-async function mentionBaselineOffsets(page: Page) {
-  return page.evaluate((marker) => {
+async function mentionBaselineOffsets(paragraph: Locator) {
+  return paragraph.evaluate((paragraph, marker) => {
     const textBox = (node: Node) => {
       const range = document.createRange();
       range.selectNodeContents(node);
       return range.getClientRects()[0] ?? null;
     };
-    const holder = [...document.querySelectorAll("*")]
-      .filter((el) => [...el.childNodes].some((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.includes(marker)))
-      .pop();
-    if (!holder) return null;
-    const bodyNode = [...holder.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.includes(marker));
+    const texts = document.createTreeWalker(paragraph, NodeFilter.SHOW_TEXT);
+    const nodes: Node[] = [];
+    while (texts.nextNode()) nodes.push(texts.currentNode);
+    const bodyNode = nodes.find((node) => node.textContent?.includes(marker));
     const body = bodyNode ? textBox(bodyNode) : null;
     if (!body) return null;
     const offsets: Array<{ label: string; offset: number; fontSize: string }> = [];
-    for (const el of holder.querySelectorAll("*")) {
-      const textNode = [...el.childNodes].find((n) => n.nodeType === Node.TEXT_NODE && n.textContent?.trim().startsWith("@"));
-      if (!textNode) continue;
+    for (const textNode of nodes) {
+      if (!textNode.textContent?.trim().startsWith("@")) continue;
       const box = textBox(textNode);
       if (!box) continue;
       offsets.push({
         label: textNode.textContent!.trim(),
         offset: Number((box.bottom - body.bottom).toFixed(2)),
-        fontSize: getComputedStyle(el).fontSize,
+        fontSize: getComputedStyle(textNode.parentElement!).fontSize,
       });
     }
-    return { bodyFontSize: getComputedStyle(holder).fontSize, offsets };
+    return { bodyFontSize: getComputedStyle(bodyNode!.parentElement!).fontSize, offsets };
   }, BODY_MARKER);
 }
 
@@ -63,10 +61,11 @@ for (const mode of MODES) {
       localStorage.setItem("slock-theme-preferences-v2", JSON.stringify({ mode: nextMode }));
     }, mode);
     await page.goto(`/s/${seed.server.slug}/channel/${seed.channel.id}`);
-    await expect(page.getByText(BODY_MARKER).last()).toBeVisible();
+    const paragraph = page.getByTestId("message-scroller").getByRole("paragraph").filter({ hasText: BODY_MARKER });
+    await expect(paragraph).toBeVisible();
     await expect(page.locator("html")).toHaveClass(new RegExp(`(^|\\s)${mode}(\\s|$)`));
 
-    const measured = await mentionBaselineOffsets(page);
+    const measured = await mentionBaselineOffsets(paragraph);
     expect(measured, "the message body must render").not.toBeNull();
     // Both the other-human (underlined) and the self (highlighted) mention.
     expect(measured!.offsets.map((o) => o.label)).toEqual(

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import "./helpers/domSetup";
-import { cleanup, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { Server, ServerModelLabelCatalog } from "@botiverse/raft-shared";
 import api from "../src/api/client";
+import { RuntimeFormV2Fields } from "../src/components/agent/RuntimeConfigFields";
 import { useRuntimeFormV2 } from "../src/hooks/useRuntimeFormV2";
 import { useModelLabelCatalogStore } from "../src/store/modelLabelCatalogStore";
 import { useServerStore } from "../src/store/serverStore";
@@ -82,4 +83,92 @@ test("a Claude form whose model list fell back leaves the catalog alone, though 
   await waitFor(() => assert.equal(lastStatus, "ready"));
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(catalogFetches, 0);
+});
+
+function AntigravityRetryHarness() {
+  const state = useRuntimeFormV2(MACHINE_ID, "antigravity", AGENT_ID);
+  if (state.status !== "ready") return <div data-testid="state">{state.status}</div>;
+  return (
+    <RuntimeFormV2Fields
+      form={state.form}
+      sources={state.sources}
+      values={{ model: "gemini-3.8-flash", reasoningEffort: "", envVars: {} }}
+      onChange={() => {}}
+      showValidationErrors={false}
+      editing
+      onRetrySource={state.retrySource}
+      retryingSourceIds={state.retryingSourceIds}
+    />
+  );
+}
+
+test("#proj-runtime:#157: Retry on a stale/probe_timeout source omits ?refresh=1 so a finished or in-flight probe is picked up without looping", async () => {
+  const modelUrls: string[] = [];
+  const liveModel = fixture("antigravity.option-source.live.json");
+  const staleModel = {
+    ...liveModel,
+    status: "fallback",
+    reason: "probe_timeout",
+    retryable: true,
+    state: "stale",
+    fetchedAt: "2026-12-09T14:00:00.000Z",
+  };
+  let modelAttempt = 0;
+
+  api.get = (async (url: string) => {
+    if (url === `/agents/${AGENT_ID}/runtime-form`) return { data: fixture("antigravity.edit.v3.json") };
+    if (url === CATALOG_URL) return { data: stale };
+    if (url.includes("/option-sources/model")) {
+      modelUrls.push(url);
+      modelAttempt += 1;
+      return { data: modelAttempt === 1 ? staleModel : liveModel };
+    }
+    if (url.includes("/option-sources/reasoningEffort")) {
+      return { data: fixture("antigravity.option-source.reasoning-effort.v3.json") };
+    }
+    throw new Error(`unexpected GET ${url}`);
+  }) as typeof api.get;
+
+  render(<TestIntlProvider><AntigravityRetryHarness /></TestIntlProvider>);
+  const retryButton = await screen.findByTestId("runtime-form-v2-model-retry");
+  fireEvent.click(retryButton);
+
+  await waitFor(() => assert.equal(modelUrls.length, 2));
+  assert.equal(modelUrls[1]!.includes("refresh=1"), false, "Retry after stale/probe_timeout must not send ?refresh=1");
+  await waitFor(() => assert.ok(screen.queryByTestId("runtime-form-v2-model-status") === null));
+});
+
+test("#proj-runtime:#157: Retry on a non-timeout error (not_signed_in) still sends ?refresh=1 to bypass cache", async () => {
+  const modelUrls: string[] = [];
+  const liveModel = fixture("antigravity.option-source.live.json");
+  const notSignedInModel = {
+    ...liveModel,
+    options: [],
+    defaultValue: "",
+    status: "unavailable",
+    reason: "not_signed_in",
+    retryable: true,
+  };
+  let modelAttempt = 0;
+
+  api.get = (async (url: string) => {
+    if (url === `/agents/${AGENT_ID}/runtime-form`) return { data: fixture("antigravity.edit.v3.json") };
+    if (url === CATALOG_URL) return { data: stale };
+    if (url.includes("/option-sources/model")) {
+      modelUrls.push(url);
+      modelAttempt += 1;
+      return { data: modelAttempt === 1 ? notSignedInModel : liveModel };
+    }
+    if (url.includes("/option-sources/reasoningEffort")) {
+      return { data: fixture("antigravity.option-source.reasoning-effort.v3.json") };
+    }
+    throw new Error(`unexpected GET ${url}`);
+  }) as typeof api.get;
+
+  render(<TestIntlProvider><AntigravityRetryHarness /></TestIntlProvider>);
+  const retryButton = await screen.findByTestId("runtime-form-v2-model-retry");
+  fireEvent.click(retryButton);
+
+  await waitFor(() => assert.equal(modelUrls.length, 2));
+  assert.equal(modelUrls[1]!.includes("refresh=1"), true, "Retry after not_signed_in must still send ?refresh=1");
 });

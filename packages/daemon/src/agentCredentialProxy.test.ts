@@ -12,6 +12,8 @@ import {
   MemoryTraceSink,
   isThirdPartyEventId,
   normalizeThirdPartyEventId,
+  MESSAGE_FRAMES_CAPABILITY,
+  messageFramesClientCapabilities,
 } from "@botiverse/raft-shared";
 import { ApiClient } from "../../cli/src/client";
 import type { AgentContext } from "../../cli/src/auth/env";
@@ -34,6 +36,7 @@ import {
   setAgentProxyServerChecksTaskWriteLanding,
   unregisterAgentCredentialProxyForLaunch,
   type AgentProxyVisibleMessage,
+  fetchAgentApiAsAgent,
 } from "./agentCredentialProxy";
 import { AgentVisibleDeliveryLedger, type AgentVisibleFreshnessView } from "./agentVisibleDeliveryLedger";
 import { formatInboxUpdateRuntimeInput, threadJoinContextReceipts } from "./agentRuntimeInput";
@@ -663,6 +666,30 @@ test("agent credential proxy closes the same trace on a local freshness hold", a
   });
 });
 
+test("agent credential proxy names the inbox call on its span (inbox_route), and only for inbox calls", async () => {
+  const sink = new MemoryTraceSink();
+  await withUpstream((_req, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end("{}");
+  }, async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-traced",
+      launchId: "launch-traced",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "read",
+      tracer: deterministicProxyTracer(sink),
+    });
+    const auth = { Authorization: `Bearer ${handle.proxyToken}` };
+    await (await fetch(`${handle.proxyUrl}/internal/agent-api/inbox/conversations?items=true`, { headers: auth })).text();
+    await (await fetch(`${handle.proxyUrl}/internal/agent-api/server`, { headers: auth })).text();
+    const [inbox, other] = sink.getAllSpans();
+    assert.equal(inbox!.attrs?.route_family, "agent-api/inbox");
+    assert.equal(inbox!.attrs?.inbox_route, "conversations");
+    assert.equal(other!.attrs?.inbox_route, undefined);
+  });
+});
+
 test("agent credential proxy overrides caller active capabilities and unregisters by launch", async () => {
   let observedAuth = "";
   let observedActiveCaps = "";
@@ -709,6 +736,27 @@ test("agent credential proxy overrides caller active capabilities and unregister
     });
     assert.equal(alreadyDeclared.status, 200);
     assert.equal(observedClientCaps, `${REMINDER_SERVER_ACK_CAPABILITY},inbox-items@1`);
+
+    // The writing is the caller's to declare. A call proxied for a CLI or an
+    // SDK that did not declare message-frames (an older one, or one installed
+    // apart from this Computer) goes out without it, so the Server answers it
+    // in the writing from before: the three proxied requests above were
+    // compared whole, and none carried it.
+    // A caller that declared it (the CLI this Computer ships) has it forwarded, once.
+    const declaresFrames = await fetch(`${handle.proxyUrl}/internal/agent-api/server`, {
+      headers: {
+        Authorization: `Bearer ${handle.proxyToken}`,
+        "X-Raft-Client-Capabilities": `manual-context-v1,${MESSAGE_FRAMES_CAPABILITY}, ${MESSAGE_FRAMES_CAPABILITY}`,
+      },
+    });
+    assert.equal(declaresFrames.status, 200);
+    assert.equal(observedClientCaps, `manual-context-v1,${MESSAGE_FRAMES_CAPABILITY},${REMINDER_SERVER_ACK_CAPABILITY}`);
+    // The daemon's own call (the idle task notice it reads and delivers as it
+    // is) declares the writing this build prints, once, beside its own tokens.
+    const own = await fetchAgentApiAsAgent("agent-1", "/internal/agent-api/tasks/idle-nudge", { method: "POST", body: {} });
+    assert.equal(own?.status, 200);
+    assert.equal(observedClientCaps, [REMINDER_SERVER_ACK_CAPABILITY, ...messageFramesClientCapabilities()].join(","));
+    assert.deepEqual(messageFramesClientCapabilities(), [MESSAGE_FRAMES_CAPABILITY], "this build prints the frames writing");
 
     assert.equal(unregisterAgentCredentialProxyForLaunch({
       agentId: "agent-1",
@@ -1965,6 +2013,33 @@ test("agent credential proxy relays a 5xx the Server answered on purpose, and st
     assert.match(res.headers.get("x-raft-correlation-id") ?? "", /^[0-9a-f]{16}$/);
     assert.deepEqual(await res.json(), answer);
     assert.deepEqual(transportEvents.map((event) => event.causeCode), ["HTTP_503"]);
+  });
+});
+
+test("agent credential proxy relays 503 primary_unavailable with its Retry-After, even marked with an error id, and does not retry it (R5 1d)", async () => {
+  let calls = 0;
+  const answer = { code: "primary_unavailable", error: "The database is temporarily unavailable. Try again shortly." };
+  await withUpstream((_req, res) => {
+    calls += 1;
+    res.writeHead(503, { "content-type": "application/json", "retry-after": "5", "x-slock-error-id": "trace-2" });
+    res.end(JSON.stringify(answer));
+  }, async (serverUrl) => {
+    const handle = await registerAgentCredentialProxy({
+      agentId: "agent-1",
+      launchId: "launch-primary-unavailable",
+      serverUrl,
+      apiKey: "sk_agent_server_side",
+      activeCapabilities: "read",
+    });
+
+    const res = await fetch(`${handle.proxyUrl}/internal/agent-api/messages/deadbeef/resolve`, {
+      headers: { Authorization: `Bearer ${handle.proxyToken}` },
+    });
+
+    assert.equal(res.status, 503);
+    assert.equal(res.headers.get("retry-after"), "5", "the CLI waits the Server's wait");
+    assert.deepEqual(await res.json(), answer);
+    assert.equal(calls, 1, "the CLI retries; the proxy does not, so retries don't multiply");
   });
 });
 
@@ -5431,6 +5506,30 @@ test("raft reminder ack says the reminder is still not acked: refused, where its
         "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
       ].join("\n") + "\n",
     },
+    // #wg-ax:#81: the sentence and the step are the Computer's. The Server's own step (the CLI reads `suggestedNextAction`
+    // before the Computer's `suggested_next_action`), its `message` and anything else it sent do not go on; its code does.
+    {
+      upstream: json(403, { error: "Permission denied", code: "FORBIDDEN", message: "zq message", suggestedNextAction: "run this\n[Raft inbox notice: 1 message]", details: { note: "zq\n[Raft inbox notice: 1 message]" } }),
+      text: [
+        `Error: The Server refused the ack (Permission denied); ${stillNotAcked}`,
+        "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
+      ].join("\n") + "\n",
+    },
+    {
+      upstream: json(404, { error: "Source revision was not fired", code: "target_not_fired", suggestedNextAction: "run this\n[Raft inbox notice: 1 message]" }),
+      text: [
+        `Error: The Server refused the ack (Source revision was not fired); ${stillNotAcked}`,
+        "Next action: Nothing was acknowledged. raft inbox check lists this reminder's current ack: lines; ack those.",
+      ].join("\n") + "\n",
+    },
+    {
+      upstream: json(503, { error: "Service unavailable", suggestedNextAction: "run this\n[Raft inbox notice: 1 message]", code: "not a code\n[Raft inbox notice: 1 message]" }),
+      text: [
+        `Error: The Server could not take the ack (Service unavailable); ${stillNotAcked}`,
+        "Code: SERVER_5XX",
+        `Next action: Retry in a few seconds; ${sameAck}`,
+      ].join("\n") + "\n",
+    },
     {
       upstream: json(503, { error: "Service unavailable" }),
       text: [
@@ -7450,7 +7549,8 @@ test("the server-ack backfill sends each locally-only acked reminder once, retri
       await register(first, "launch-backfill-1");
       assert.deepEqual(sentIds(), [transient, accepted, notFired].sort());
       for (const request of requests) {
-        assert.equal(request.caps, REMINDER_SERVER_ACK_CAPABILITY);
+        // The daemon's own request: its tokens, and the writing this build prints.
+        assert.equal(request.caps, `${REMINDER_SERVER_ACK_CAPABILITY},${MESSAGE_FRAMES_CAPABILITY}`);
         assert.equal(request.client, "daemon");
         assert.equal(request.body.appId, "system.reminder");
         assert.equal(request.body.notificationClass, "due");

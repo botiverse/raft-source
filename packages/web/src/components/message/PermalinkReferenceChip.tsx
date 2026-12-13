@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { Link } from "lucide-react";
+import { openRaftLinkInSystemBrowser } from "../../features/webPreview/raftLinkInBrowser";
 import { ReferenceChip } from "./ReferenceChip";
 
 /** Permalink chip for quoted-message links in markdown bodies — a real
@@ -21,10 +22,12 @@ export function PermalinkReferenceChip({
   onOpenPermalink?: (href: string) => void;
 }) {
   const handleClick = useCallback((event: React.MouseEvent) => {
+    // Cmd/Ctrl/Alt-click: the system browser, as every link (#proj-workspace:#514).
+    if (openRaftLinkInSystemBrowser(event, href)) return;
     event.preventDefault();
     onOpenPermalink?.(href);
   }, [onOpenPermalink, href]);
-  return (
+  const chip = (
     <ReferenceChip
       as={quotedMessageUnavailable ? "span" : "a"}
       href={quotedMessageUnavailable ? undefined : href}
@@ -40,4 +43,5 @@ export function PermalinkReferenceChip({
       )}
     />
   );
+  return quotedMessageUnavailable ? <span data-quote-source-unavailable="">{chip}</span> : chip;
 }

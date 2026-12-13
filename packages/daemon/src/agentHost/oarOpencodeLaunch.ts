@@ -62,6 +62,7 @@ import { resolveRaftHome } from "../raftHome";
 import { launchEnvOverlay } from "./oarGrokLaunch";
 import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions } from "./oarManagedMcp";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 /** The oldest OpenCode of each line the OAR host runs (the versions OAR's OpenCode adapter was checked against). */
 export const OAR_OPENCODE_MIN_VERSIONS = { 1: [1, 18, 30], 2: [2, 0, 27] } as const;
@@ -235,7 +236,7 @@ export function opencodeOarLaunch(
       version: `${release.major}.${release.minor}.${release.patch}`,
     },
     options: {
-      cwd: ctx.workingDirectory,
+      cwd: launchSessionCwd(ctx),
       env: launchEnvOverlay(plan.env, inherited),
       ...(pinned && model ? { model } : {}),
       ...(plan.resume ? { resume: plan.resume } : {}),

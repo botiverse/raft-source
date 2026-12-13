@@ -3,7 +3,7 @@ import { AsyncResource } from "node:async_hooks";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import pg from "pg";
 
@@ -289,7 +289,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationUrl = databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-migrator");
       const migrationPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
 
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName, serviceApplication);
@@ -652,7 +652,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationUrl = databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-idle-migrator");
       const migrationPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
 
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-idle-service");
@@ -748,7 +748,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationUrl = databaseUrlFor(REAL_PG_URL, databaseName, "b2-done-migrator");
       const migrationPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
 
       await initDatabase(databaseUrlFor(
@@ -1003,7 +1003,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationUrl = databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-membership-migrator");
       const migrationPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
 
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName, serviceApplication);
@@ -1105,7 +1105,7 @@ test(
     try {
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-lt-migrator"), max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
       await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, `read-mutation-lt-service-${process.pid}`));
       const [owner] = await getDb().insert(users).values({
@@ -1175,7 +1175,7 @@ test(
     try {
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName, "read-mutation-chain-migrator"), max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
       await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, `read-mutation-chain-service-${process.pid}`));
       const people = await getDb().insert(users).values([0, 1].map((index) => ({
@@ -1254,7 +1254,7 @@ test("real PostgreSQL joint reads serialize opposite-entry unread, fence member 
   try {
     await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
     const migrationPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName), max: 2 });
-    try { await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER }); }
+    try { await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER); }
     finally { await migrationPool.end(); }
     const testUrl = databaseUrlFor(REAL_PG_URL, databaseName, applicationName, true);
     await initDatabase(testUrl);

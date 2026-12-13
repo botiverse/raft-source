@@ -2,6 +2,7 @@
 // message body's Markdown, mentions, Raft refs and links, under the message
 // security rules (messageMarkdownSecurity). MessageItem draws a message with it;
 // MessageMarkdownText draws a text that isn't a message (an Artifact comment).
+import { quoteSourceRef } from "./quoteSourceRange";
 import { MessageAppLink, markdownLinkText } from "./AppLinkChip";
 import { appLinkBlockHosts } from "./appLinkBlockHosts";
 import { useStableMarkdownComponents } from "../markdown/stableMarkdownComponents";
@@ -32,7 +33,7 @@ import type { Agent } from "../../store/agentStore";
 import type { ServerMember } from "../../store/serverStore";
 import type { ChannelExternalMember } from "../../hooks/useChannelMembers";
 import { findStoredChannel } from "../../store/storedChannel";
-import { loungeTitleFromAgents, useLoungeRefAgents } from "../agent/agentLounge";
+import { useLoungeRefAgents } from "../agent/agentLounge";
 import { isLoungeRefTarget, loungeRefAgentNameOf } from "../../utils/loungeRef";
 import { LoungeRef } from "./LoungeRefChip";
 
@@ -53,29 +54,25 @@ import { highlightInlineCode } from "./highlightInlineCode";
 import { MessageTextMark } from "./MessageTextMark";
 import type { TimeFormatOptions } from "../../utils/timeFormatting";
 import type { ThreadRefIntent } from "../../utils/threadRefNavigation";
-import { MESSAGE_MARKDOWN_REHYPE_PLUGINS, messageMarkdownRemarkPlugins } from "./messageMarkdownSecurity";
+import { MESSAGE_MARKDOWN_REHYPE_PLUGINS, QUOTE_REHYPE_PLUGINS, messageMarkdownRemarkPlugins } from "./messageMarkdownSecurity";
 import {
   normalizeThreadSearchQuery,
   splitThreadSearchHighlight,
 } from "./threadSearch";
 import { splitSearchHighlight } from "../../features/search/searchHighlightParts";
-import { findDmByPeer, findJointTaskRefChannel, findTaskRefChannel, taskRefKey } from "../../utils/refTarget";
-import { createMessageRefsPlugin, resolveLoungeRef } from "./messageMarkdownRefs";
+import { findDmByPeer, findJointTaskRefChannel, findTaskRefChannel, taskRefKey, threadRefRouteForReader } from "../../utils/refTarget";
+import { createMessageRefsPlugin, getRaftRefProp, resolveLoungeRef } from "./messageMarkdownRefs";
 import type { MentionEntry } from "./messageMarkdownRefs";
 import type { MessageMarkdownSlots } from "./messageMarkdownSlots";
 import type { ExternalMentionSpan } from "./externalMentionSpans";
 import { ResolvingTaskRef, TaskRefBadge } from "./MessageTaskRefChips";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 // A text hit in a message: thread search's (`thread-search-fragment-highlight`)
 // or, without one, the search this message was opened from (task #83,
 // `message-search-hit-mark`). The test ids name which search marked it.
 const THREAD_SEARCH_MARK_TEST_ID = "thread-search-fragment-highlight";
 const SEARCH_HIT_MARK_TEST_ID = "message-search-hit-mark";
-
-function getRaftRefProp(node: any, prop: string): string | undefined {
-  const value = node?.properties?.[prop] ?? node?.properties?.[`data-${prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`];
-  return typeof value === "string" ? value : undefined;
-}
 
 /** A mention on a read-only projection: the member highlight, no link. */
 function renderDisplayOnlyMention(children: ReactNode) {
@@ -119,6 +116,7 @@ function useRenderMessageMarkdown(
   mentionsDisplayOnly = false,
   searchHitQuery?: string,
   slots?: MessageMarkdownSlots, externalMentionSpans?: readonly ExternalMentionSpan[],
+  mapQuoteSelection = false,
 ) {
   // An open thread search owns the marks; the opened search hit's marks show
   // only without one.
@@ -275,7 +273,11 @@ function useRenderMessageMarkdown(
               const crossServerAuthority = !!refAuthorityServerSlug
                 && !!currentServerSlug
                 && refAuthorityServerSlug !== currentServerSlug;
-              const channel = channels.find(
+              // Another server's ref names that server's channel: the reader's
+              // copy of it when it is one of their joint channels.
+              const channel = (crossServerAuthority
+                ? findJointTaskRefChannel(channels, { channelName: target.channelName }, refAuthorityServerSlug)
+                : undefined) ?? channels.find(
                 (entry) =>
                   entry.name.toLowerCase() === target.channelName.toLowerCase() &&
                   (entry.type === "channel" || entry.type === "private" || entry.type === "joint"),
@@ -305,10 +307,12 @@ function useRenderMessageMarkdown(
               if (target.kind === "channel-thread") {
                 if (threadRefAuthorityUnavailable) return <span>{children}</span>;
                 if (!onOpenThread) return <span>{children}</span>;
-                const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-                if (!routeServerSlug) return <span>{children}</span>;
-                const parentChannelId = crossServerAuthority ? null : channel?.id ?? null;
-                const threadRefKey = `${routeServerSlug}:${target.channelName.toLowerCase()}:${target.threadShortId.toLowerCase()}`;
+                const route = threadRefRouteForReader({
+                  refAuthorityServerSlug, currentServerSlug, channels,
+                  parentChannelName: target.channelName, localParentChannelId: channel?.id,
+                });
+                if (!route) return <span>{children}</span>;
+                const threadRefKey = `${route.serverSlug}:${route.parentChannelName.toLowerCase()}:${target.threadShortId.toLowerCase()}`;
                 const isResolvingThreadRef = resolvingThreadRefKey === threadRefKey;
                 return (
                   <MessageReferenceChip
@@ -320,12 +324,7 @@ function useRenderMessageMarkdown(
                         onClick={(e) => {
                           e.preventDefault();
                           if (isResolvingThreadRef) return;
-                          void onOpenThread({
-                            serverSlug: routeServerSlug,
-                            parentChannelName: target.channelName,
-                            parentChannelId,
-                            shortId: target.threadShortId,
-                          });
+                          void onOpenThread({ ...route, shortId: target.threadShortId });
                         }}>
                         <span>{children}</span>
                         {isResolvingThreadRef ? (
@@ -339,8 +338,11 @@ function useRenderMessageMarkdown(
 
               if (target.threadParentShortId && onOpenThread) {
                 if (threadRefAuthorityUnavailable) return <span>{children}</span>;
-                const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
-                if (!routeServerSlug) return <span>{children}</span>;
+                const route = threadRefRouteForReader({
+                  refAuthorityServerSlug, currentServerSlug, channels,
+                  parentChannelName: target.channelName, localParentChannelId: channel?.id,
+                });
+                if (!route) return <span>{children}</span>;
                 return (
                   <MessageReferenceChip
                     variant="link"
@@ -349,9 +351,7 @@ function useRenderMessageMarkdown(
                         onClick={(e) => {
                           e.preventDefault();
                           void onOpenThread({
-                            serverSlug: routeServerSlug,
-                            parentChannelName: target.channelName,
-                            parentChannelId: crossServerAuthority ? null : channel?.id ?? null,
+                            ...route,
                             shortId: target.threadParentShortId!,
                             focusedMessageId: target.messageId,
                           });
@@ -492,11 +492,13 @@ function useRenderMessageMarkdown(
             const parentId = node?.properties?.dataThreadParent as string | undefined;
             const parentName = node?.properties?.dataThreadParentName as string | undefined;
             const parentType = node?.properties?.dataThreadParentType === "dm" ? "dm" : "channel";
-            const routeServerSlug = refAuthorityServerSlug ?? currentServerSlug;
             const crossServerAuthority = !!refAuthorityServerSlug
               && !!currentServerSlug
               && refAuthorityServerSlug !== currentServerSlug;
-            if (!routeServerSlug || !parentName || (!parentId && !crossServerAuthority)) {
+            const route = parentName ? threadRefRouteForReader({
+              refAuthorityServerSlug, currentServerSlug, channels, parentChannelName: parentName, parentChannelType: parentType, localParentChannelId: parentId,
+            }) : null;
+            if (!route || (!parentId && !crossServerAuthority)) {
               return (
                 <MessageReferenceChip
                   variant="link"
@@ -507,7 +509,7 @@ function useRenderMessageMarkdown(
                 </MessageReferenceChip>
               );
             }
-            const threadRefKey = `${routeServerSlug}:${parentName.toLowerCase()}:${threadRef.toLowerCase()}`;
+            const threadRefKey = `${route.serverSlug}:${route.parentChannelName.toLowerCase()}:${threadRef.toLowerCase()}`;
             const isResolvingThreadRef = resolvingThreadRefKey === threadRefKey;
             return (
               <MessageReferenceChip
@@ -519,13 +521,7 @@ function useRenderMessageMarkdown(
                     onClick={(e) => {
                       e.preventDefault();
                       if (isResolvingThreadRef) return;
-                      void onOpenThread({
-                        serverSlug: routeServerSlug,
-                        parentChannelName: parentName,
-                        parentChannelType: parentType,
-                        parentChannelId: crossServerAuthority ? null : parentId,
-                        shortId: threadRef,
-                      });
+                      void onOpenThread({ ...route, parentChannelType: parentType, shortId: threadRef });
                     }}>
                     <span>{children}</span>
                     {isResolvingThreadRef ? (
@@ -618,12 +614,10 @@ function useRenderMessageMarkdown(
               ? (formatMessage
                 ? formatMessage({ id: "message.messageItem.unavailableLinkedMessage" })
                 : "Unavailable linked message")
-              : channel?.loungeAgentId && formatMessage
-              ? loungeTitleFromAgents(formatMessage, channel.loungeAgentId, agents)
-              : channel
-              ? channel.type === "dm"
-                ? `@${channel.peerDisplayName || channel.peerName || channel.name}`
-                : `#${channel.name}`
+              : channel?.type === "dm"
+              ? `@${channel.peerDisplayName || channel.peerName || channel.name}`
+              : channel && formatMessage
+              ? channelDisplayName(channel, { formatMessage, agents }).label
               : (formatMessage
                 ? formatMessage({ id: "message.messageItem.linkedMessageFallback" })
                 : "linked message");
@@ -653,12 +647,12 @@ function useRenderMessageMarkdown(
         },
         mark: ({ children }) => <MessageTextMark testId={markTestId}>{children}</MessageTextMark>,
         // A caller's structured part (messageMarkdownSlots), drawn as the caller draws it.
-        ...(slots ? {
-          span: ({ node, children, ...props }) => {
-            const slot = getRaftRefProp(node, "dataMessageSlot");
-            return slot === undefined ? <span {...props}>{children}</span> : <>{slots.render(Number(slot))}</>;
-          },
-        } : null),
+        span: ({ node, children, ...props }) => {
+          const ref = quoteSourceRef(node);
+          if (ref) return <span ref={ref} className="contents">{children}</span>;
+          const slot = getRaftRefProp(node, "dataMessageSlot");
+          return slots && slot !== undefined ? <>{slots.render(Number(slot))}</> : <span {...props}>{children}</span>;
+        },
       } as Components), [
       threadSearchHighlightQuery, markedSearchHitQuery, markTestId, structuredMentionMap, mentionMap,
       channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById,
@@ -680,7 +674,7 @@ function useRenderMessageMarkdown(
       density="compact"
       enableMermaid
       remarkPlugins={remarkPlugins}
-      rehypePlugins={MESSAGE_MARKDOWN_REHYPE_PLUGINS}
+      rehypePlugins={mapQuoteSelection ? QUOTE_REHYPE_PLUGINS : MESSAGE_MARKDOWN_REHYPE_PLUGINS}
       components={withBlockHosts}
     />
   );
@@ -688,6 +682,8 @@ function useRenderMessageMarkdown(
 
 export interface MessageMarkdownBodyProps {
   content: string;
+  /** Only the message's own visible Markdown can supply a jumpable selection quote. */
+  mapQuoteSelection?: boolean;
   channels: Channel[];
   mentionMap: Map<string, MentionEntry>;
   structuredMentionMap: Map<string, MentionEntry>;
@@ -790,7 +786,7 @@ export const MessageMarkdownBody = memo(function MessageMarkdownBody(props: Mess
     props.unavailableQuotedPermalinkUrl,
     props.mentionsDisplayOnly,
     props.searchHitQuery,
-    props.slots, props.externalMentionSpans,
+    props.slots, props.externalMentionSpans, props.mapQuoteSelection,
   );
   return (
     <MessageReadReceiptScopeProvider value={readReceiptScope}>

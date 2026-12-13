@@ -115,3 +115,20 @@ test("a system line (stored senderType user, messageType system) projects as a s
   assert.equal(frame.reply.senderType, "system");
   assert.equal(frame.replyCount, 2);
 });
+
+test("a frame carries the reply's attachment count: the server's field, else its attachments, else none", () => {
+  const counted = projectThreadReplyFrame({
+    parentMessageId: "parent-1",
+    replyCount: 8,
+    latestReply: { ...validLatestReply, content: "", attachmentCount: 2, attachments: [{ id: "a" }, { id: "b" }] },
+  });
+  assert.equal(counted?.reply.attachmentCount, 2);
+  const olderServer = projectThreadReplyFrame({
+    parentMessageId: "parent-1",
+    replyCount: 8,
+    latestReply: { ...validLatestReply, attachments: [{ id: "a" }] },
+  });
+  assert.equal(olderServer?.reply.attachmentCount, 1);
+  const none = projectThreadReplyFrame({ parentMessageId: "parent-1", replyCount: 8, latestReply: validLatestReply });
+  assert.equal(none !== null && "attachmentCount" in none.reply, false, "no attachments: no field");
+});

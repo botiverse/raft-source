@@ -7,10 +7,8 @@ import { useAppNavigate } from "./useAppNavigate";
 import type { RefNavContext } from "../utils/refTarget";
 import { useServerStore } from "../store/serverStore";
 import type { MessageId } from "../i18n/messages";
-import { useLegacyTaskPanelStore } from "../store/legacyTaskPanelStore";
 import { useProfileStore } from "../store/profileStore";
 import { openTaskByChannelNumber } from "../utils/openTaskRef";
-import { openTaskConversationDialog } from "../components/task/useOpenTask";
 import { ensureLoungeChannel, useLoungeRefAgents } from "../components/agent/agentLounge";
 
 /**
@@ -34,9 +32,7 @@ export function useRefNavigation(
   const { formatMessage } = useIntl();
   const serverSlug = useServerStore((s) => s.current?.slug ?? "");
   const openThread = useThreadStore((s) => s.openThread);
-  const closeThread = useThreadStore((s) => s.closeThread);
   const closeProfile = useProfileStore((s) => s.closeProfile);
-  const openLegacyTask = useLegacyTaskPanelStore((s) => s.openLegacyTask);
   const nav = useAppNavigate();
 
   return useMemo<RefNavContext>(() => {
@@ -65,14 +61,11 @@ export function useRefNavigation(
       openThread: (request) => openThread(request),
       openTask: (channelId, taskNumber) => openTaskByChannelNumber({
         closeProfile,
-        closeThread,
         toChannelTasks: (taskChannelId) => nav.toChannel(taskChannelId, { chatTab: "tasks" }),
-        openLegacyTask,
-        openTaskConversation: openTaskConversationDialog,
       }, channelId, taskNumber),
       lounges: { agents: loungeAgents, channels: [...loungeChannels, ...dmChannels] },
       loadLounge: (lounge) => ensureLoungeChannel(lounge, formatMessage),
       onThreadUnavailable,
     };
-  }, [channels, closeProfile, closeThread, dmChannels, formatMessage, loungeAgents, loungeChannels, nav, openLegacyTask, openThread, onThreadUnavailable, serverSlug]);
+  }, [channels, closeProfile, dmChannels, formatMessage, loungeAgents, loungeChannels, nav, openThread, onThreadUnavailable, serverSlug]);
 }

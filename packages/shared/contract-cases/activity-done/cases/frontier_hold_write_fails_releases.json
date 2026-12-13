@@ -1,0 +1,48 @@
+{
+  "formatVersion": 1,
+  "id": "frontier_hold_write_fails_releases",
+  "rule": "done_frontier_hold",
+  "title": "The Done write fails: no hold, the next answer shows the row",
+  "why": "A Done that did not happen must not hide the row.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxDoneFrontierHold.ts",
+      "packages/web/src/store/inboxStore.ts (markDone, armInboxLocalDoneHold, applyInboxLocalDoneSuppressions, receiveChannelMessage, receiveThreadReply)"
+    ],
+    "app": [
+      "botiverse/mobile#6351 (ActivityDoneFrontierHold, port of slock#17912)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "marker": null,
+      "doneFrontierSeq": "500",
+      "latestMessageId": "m1"
+    }
+  },
+  "steps": [
+    {
+      "act": "markDone",
+      "atMs": 0
+    },
+    {
+      "act": "writeFails",
+      "atMs": 500
+    },
+    {
+      "act": "answer",
+      "atMs": 1000,
+      "row": {
+        "marker": null,
+        "doneFrontierSeq": "500",
+        "latestMessageId": "m1"
+      }
+    }
+  ],
+  "expect": {
+    "shown": true,
+    "hold": "none"
+  }
+}

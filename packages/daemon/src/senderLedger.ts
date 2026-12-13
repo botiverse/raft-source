@@ -149,6 +149,8 @@ export function elideSeenSendersInMessages(
   messages: readonly AgentMessage[],
   claim: SenderClaim,
 ): { messages: AgentMessage[]; claimed: Array<{ id: string; rev: string }> } {
+  // A sender the Server marks as not a live account prints no description: it claims nothing for that name.
+  const senderNameToClaim = (m: { sender_name: string; sender_no_current_handle?: boolean }) => (m.sender_no_current_handle === true ? "" : m.sender_name);
   const copies = messages.map((message) => {
     const copy: AgentMessage = { ...message };
     if (message.thread_join_context) {
@@ -165,10 +167,10 @@ export function elideSeenSendersInMessages(
     const join = copy.thread_join_context;
     if (join) {
       for (const m of [join.parent_message, ...join.recent_messages]) {
-        refs.push({ type: m.sender_type, name: m.sender_name, description: m.sender_description, timezone: m.sender_timezone, drop: () => { m.sender_description = null; m.sender_timezone = null; } });
+        refs.push({ type: m.sender_type, name: senderNameToClaim(m), description: m.sender_description, timezone: m.sender_timezone, drop: () => { m.sender_description = null; m.sender_timezone = null; } });
       }
     }
-    refs.push({ type: copy.sender_type, name: copy.sender_name, description: copy.sender_description, timezone: copy.sender_timezone, drop: () => { copy.sender_description = null; copy.sender_timezone = null; } });
+    refs.push({ type: copy.sender_type, name: senderNameToClaim(copy), description: copy.sender_description, timezone: copy.sender_timezone, drop: () => { copy.sender_description = null; copy.sender_timezone = null; } });
   }
   const { claimed } = elideSeenSenderDescriptions(
     refs,

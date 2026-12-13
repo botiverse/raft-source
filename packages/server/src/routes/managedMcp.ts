@@ -1,8 +1,13 @@
-import { type ServerCapability, type ServerRole } from "@botiverse/raft-shared";
+import { managedMcpOAuthClientPolicy, type ServerCapability, type ServerRole } from "@botiverse/raft-shared";
 import { setRequestTraceErrorCode, setRequestTraceManagedMcpFailure } from "../middleware/requestObservability";
 import { Router, type NextFunction, type Request, type Response, type Router as RouterType } from "express";
-import { MANAGED_MCP_OAUTH_RESULT_CHANNEL } from "@botiverse/raft-shared";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import {
+  MANAGED_MCP_OAUTH_RESULT_CHANNEL,
+  type ManagedMcpOAuthAppCompleteResponse,
+  type ManagedMcpOAuthAppStartResponse,
+  type ManagedMcpOAuthWebStartResponse,
+} from "@botiverse/raft-shared";
+import { and, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import { getDb, type DatabaseTransaction } from "../db/index";
 import { agents, managedMcpAssignments, managedMcpServers } from "../db/schema";
 import { actorHasServerCapabilityInServer, actorRoleHasServerCapability, getActorServerRoleInServer, userCanActOnAgentResource } from "../lib/actorPermissions";
@@ -12,6 +17,7 @@ import {
   deleteManagedMcpServer,
   listAgentManagedMcpCatalog,
   listManagedMcpServerCatalog,
+  mcpAppsAgentHas,
   refreshManagedMcpCatalog,
   setManagedMcpAssignment,
   testManagedMcpConfiguration,
@@ -55,10 +61,33 @@ import {
   setMcpConnectionAgents,
   setMembersCanConnect,
 } from "../services/managedMcpAccountsService";
-import { notifyPersonalGrants } from "../services/managedMcpAccountNotices";
+import { notifyAgentAccessRevoked, notifyMcpAccountRequestDeclined, notifyPersonalGrants, notifyPersonalGrantTakenBack } from "../services/managedMcpAccountNotices";
+import {
+  declineMcpAccountRequest,
+  McpAccountRequestError,
+  readMcpAccountRequest,
+  useMcpAccountRequest,
+} from "../services/managedMcpAccountRequests";
 import { isOwnExistingPersonalConnection, mcpPersonalAccountsEnabled, PERSONAL_ACCOUNT_REFUSAL_MESSAGES, personalSignInRefusal } from "../services/managedMcpPersonalAccounts";
 import { MAX_AGENTS_PER_WRITE, requireAgentsVisibleTo } from "../services/managedMcpPersonalGrants";
 import { ManagedMcpServiceError } from "../services/managedMcpService";
+import {
+  accountSignInTarget,
+  connectSharedHeaderAccount,
+  deleteMcpAccount,
+  setMcpDefaultSharedAccount,
+  getMcpAppAccountsView,
+  listAgentMcpApps,
+  listMyMcpAccounts,
+  MCP_ACCOUNT_MODEL_OFF_MESSAGE,
+  personalAccountStartTarget,
+  removeMcpAccountAgent,
+  setMcpAccountAgents,
+  setMcpAgentExclusion,
+  setMcpAppExclusionsFenced,
+  sharedAccountSignInTarget,
+} from "../services/managedMcpAccountApi";
+import { isMcpSharedAccountTaken, mcpAccountModelEnabled } from "../services/managedMcpAccountModel";
 import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { agentIdAsFoundBy, hideUnfindableAgentsByParam } from "./unfindableAgentGate";
 import { handleLogoUploadError, isPersonsOwnSession, runSingleLogoUpload } from "./integrations";
@@ -76,6 +105,7 @@ import {
   setMcpAppServerVouch,
   updateMcpApp,
   updateMcpAppLogo,
+  applyMcpAppServerIcon,
   type McpAppProfileInput,
   type McpAppSource,
 } from "../services/managedMcpAppService";
@@ -83,6 +113,17 @@ import { probeManagedMcpEndpoint } from "../services/managedMcpProbe";
 import { getBundledMcpAppTemplates, listMcpAppTemplates } from "../services/mcpAppTemplates";
 import { clientLogoUrl } from "../config/privacyMode";
 import { UUID_RE } from "../lib/messageId";
+import {
+  completeManagedMcpOAuthFromApp,
+  findManagedMcpOAuthAppAttempt,
+  holdManagedMcpOAuthAppCallback,
+  managedMcpAppCompletionUnavailable,
+  managedMcpOAuthAppLoopbackRedirect,
+  managedMcpOAuthLaunchUrl,
+  mcpDesktopAppCompletionEnabled,
+  parseManagedMcpOAuthAppCompletion,
+  resolveManagedMcpOAuthLaunch,
+} from "../services/managedMcpOAuthAppCompletion";
 import {
   MANAGED_MCP_OAUTH_CALLBACK_PATH,
   clearManagedMcpOAuthBindingCookie,
@@ -100,6 +141,7 @@ guardUuidPathParams(managedMcpRouter, {
   mcpServerId: "MCP server",
   appId: "MCP App",
   connectionId: "MCP connection",
+  accountId: "MCP account",
   attemptId: "MCP OAuth attempt",
 });
 // Another person's personal assistant reads as an unknown agent (agentFindableBy).
@@ -119,14 +161,33 @@ function managedMcpServerOrigin(): string {
   return process.env.SERVER_URL?.trim() || `http://localhost:${process.env.PORT || 3001}`;
 }
 
-/** Answers a started sign-in, binding it to this browser (see managedMcpOAuthBrowserBinding). */
+/**
+ * Answers a started sign-in, binding it to this browser (see managedMcpOAuthBrowserBinding). A
+ * desktop app sign-in (#proj-desktop:#63) sets no cookie (the desktop page is cross-site, so it
+ * would never be stored; the app proves itself at completion instead) and gets its launch URL.
+ */
 function sendManagedMcpOAuthStart(
   res: Response,
-  started: { authorizationUrl: string; attemptId: string; connectionId: string; state: string },
+  started: { authorizationUrl: string; attemptId: string; connectionId: string; state: string; launchToken: string | null },
+  /** The account model's routes (#wg-apps-ux:#61) also name the Connection `accountId`. */
+  asAccount = false,
+  /**
+   * A shared account signed in again through a new Connection (#proj-apps:#143): `accountId` stays
+   * the account signed in again, and `connectionId` is the new Connection, which is the account's id
+   * once the sign-in completes (the old one goes then). Otherwise both are the same Connection.
+   */
+  replacesAccountId?: string,
 ): void {
-  const { state, ...body } = started;
+  const { state, launchToken, authorizationUrl, attemptId, connectionId } = started;
+  const account = asAccount ? { accountId: replacesAccountId ?? connectionId } : {};
+  if (launchToken) {
+    // Only the launch URL: the authorization URL carries the state, which the desktop's renderer
+    // never needs (the system browser gets it from the launch redirect).
+    res.json({ attemptId, connectionId, launchUrl: managedMcpOAuthLaunchUrl(managedMcpServerOrigin(), launchToken), ...account } satisfies ManagedMcpOAuthAppStartResponse);
+    return;
+  }
   res.append("Set-Cookie", managedMcpOAuthBindingCookie(state, MANAGED_MCP_OAUTH_ATTEMPT_TTL_SECONDS));
-  res.json(body);
+  res.json({ authorizationUrl, attemptId, connectionId, ...account } satisfies ManagedMcpOAuthWebStartResponse);
 }
 
 type ManagedMcpOAuthResultPage = "connected" | "cancelled" | "failed";
@@ -220,6 +281,15 @@ function optionalString(value: unknown, label: string, maxLength = 4_000): strin
     throw new ManagedMcpCredentialError(`${label} is invalid`, "managed_mcp_credential_invalid");
   }
   return value.trim();
+}
+
+/**
+ * A new Connection's name: optional, null when omitted or null (the service names it after the
+ * App); a provided one is validated as before (non-blank, at most 120 characters).
+ */
+function optionalConnectionName(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  return requiredString(value, "name", 120);
 }
 
 function optionalHeaders(value: unknown): Record<string, string> | undefined {
@@ -392,6 +462,7 @@ const FORBIDDEN_SERVICE_CODES = new Set<ManagedMcpServiceError["code"]>([
   "managed_mcp_members_cannot_connect",
   "managed_mcp_personal_not_member",
   "managed_mcp_connection_forbidden",
+  "managed_mcp_exclusion_forbidden",
 ]);
 
 function sendManagedMcpError(error: unknown, res: Response, next: NextFunction): void {
@@ -404,6 +475,8 @@ function sendManagedMcpError(error: unknown, res: Response, next: NextFunction):
       ? 503
       : error.code === "managed_mcp_oauth_busy"
         ? 503
+      : error.code === "managed_mcp_app_completion_unavailable" || error.code === "managed_mcp_legacy_write_retired" || error.code === "managed_mcp_account_exists"
+        ? 409
         // 503, not 502: Cloudflare replaces an origin's 502 body with its own error page, so the
         // reason below never reached the browser and the UI fell back to "try again".
         : error.code === "managed_mcp_unreachable"
@@ -419,6 +492,13 @@ function sendManagedMcpError(error: unknown, res: Response, next: NextFunction):
       return;
     }
     res.status(status).json({ error: error.message, code: error.code });
+    return;
+  }
+  // Two admins connecting the App's shared account at once: the loser meets the one-shared-account
+  // index (any path that writes the row); a 409 to reload and replace it, never a 500 (Tenny 07699945).
+  if (isMcpSharedAccountTaken(error)) {
+    setRequestTraceErrorCode(res, "managed_mcp_account_exists");
+    refuse(res, 409, { code: "managed_mcp_account_exists", error: "Someone just connected the App's shared account; reload and replace it instead." });
     return;
   }
   if (error instanceof ManagedMcpServiceError) {
@@ -512,7 +592,8 @@ function requireAgentCapabilityOrCreator(capability: ServerCapability) {
       const [agent] = await getDb()
         .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
         .from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!)));
+        // A leftover personal assistant is no Agent here, its owner included (#proj-assistant:#41).
+        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!), isNull(agents.assistantOwnerUserId)));
       const callerRole = await getActorServerRoleInServer(req.serverId!, "user", req.userId!);
       if (!agent || !userCanActOnAgentResource(callerRole, req.userId!, agent, capability)) {
         refuse(res, 403, { code: "managed_mcp_forbidden", error: AGENT_APP_ACCOUNTS_FORBIDDEN });
@@ -546,16 +627,17 @@ managedMcpRouter.get("/agents/:agentId", requireCapability("viewAgents"), async 
     const [agent] = await getDb()
       .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
       .from(agents)
-      .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!)));
+      // A leftover personal assistant is no Agent here, its owner included (#proj-assistant:#41).
+      .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!), isNull(agents.assistantOwnerUserId)));
+    if (!agent) throw new ManagedMcpServiceError("Agent not found", "managed_mcp_agent_not_found");
     // Connection names only for someone who may change this Agent's Apps; an observer sees each
     // App's state and nothing about which Connection it uses.
     const viewerRole = await resolveMcpConnectionViewerRole(req.serverId!, req.userId!, agent ?? null);
-    // The Agent was read just above; pass it on rather than reading it again (an unknown Agent is
-    // still answered 404 by the catalogue's own lookup).
+    // The Agent was read just above; pass it on rather than reading it again.
     res.json(await listAgentManagedMcpCatalog(req.serverId!, agentId, {
       includeConnectionNames: viewerRole !== "observer",
       viewer: { userId: req.userId!, role: viewerRole },
-      ...(agent ? { agent } : {}),
+      agent,
     }));
   } catch (error) {
     sendManagedMcpError(error, res, next);
@@ -781,8 +863,6 @@ managedMcpRouter.post(
   async (req, res, next) => {
     try {
       const input = body(req);
-      const kind = oauthStartKind(req);
-      const appId = pathParam(req.params.appId);
       const connectionId = input.connectionId === undefined ? undefined : requiredUuid(input.connectionId, "connectionId");
       if (input.makeDefault !== undefined && typeof input.makeDefault !== "boolean") {
         throw new ManagedMcpCredentialError("makeDefault must be a boolean", "managed_mcp_credential_invalid");
@@ -790,58 +870,113 @@ managedMcpRouter.post(
       const rawIntent = typeof input.intent === "object" && input.intent !== null && !Array.isArray(input.intent)
         ? input.intent as Record<string, unknown>
         : null;
-      let agentIds: string[] | undefined;
-      if (kind === "personal") {
-        // Signing in again one of the person's own personal Connections (one that was signed in
-        // before, not a pending new one): allowed while `mcp_personal_accounts` is off, so an owner
-        // can repair the account their Agents wait on. Choosing agents with it stays behind the flag.
-        const existing = connectionId !== undefined && await isOwnExistingPersonalConnection(getDb(), { serverId: req.serverId!, appId, connectionId, userId: req.userId! });
-        const refusal = await personalSignInRefusal(getDb(), { serverId: req.serverId!, appId, userId: req.userId!, existing });
-        if (refusal) throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES[refusal], refusal);
-        if (existing && rawIntent?.agentIds !== undefined && !await mcpPersonalAccountsEnabled(req.serverId!)) {
-          throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_accounts_off, "managed_mcp_personal_accounts_off");
-        }
-        if (input.makeDefault === true) {
-          throw new ManagedMcpServiceError("A member's own account can't be the App's default Connection.", "managed_mcp_connection_request_invalid");
-        }
-        if (rawIntent?.agentIds !== undefined) {
-          agentIds = agentIdList(rawIntent.agentIds, "intent.agentIds");
-          // Checked now as the agents API would; the callback checks again.
-          await requireAgentsVisibleTo(getDb(), req.serverId!, req.userId!, agentIds);
-        }
-      } else if (rawIntent?.agentIds !== undefined) {
-        // RFC 087 §7.1: the Connect card's "connect a new shared account" for its agent. Behind the
-        // flag (off: refused as before). The starter manages external auth (requireOAuthStartAuthority);
-        // the callback pins them, asking manageExternalAuth and the agents again then.
-        if (!await mcpPersonalAccountsEnabled(req.serverId!)) {
-          throw new ManagedMcpServiceError("A shared sign-in doesn't choose agents; pin them after it.", "managed_mcp_connection_request_invalid");
-        }
-        agentIds = agentIdList(rawIntent.agentIds, "intent.agentIds");
-        await requireAgentsVisibleTo(getDb(), req.serverId!, req.userId!, agentIds);
-      }
-      const intent: ManagedMcpOAuthIntent = {
-        kind,
-        ...(input.makeDefault === true ? { makeDefault: true } : {}),
-        ...(await optionalOAuthIntentOrigin(req.serverId!, rawIntent ? { ...rawIntent, agentIds: undefined } : input.intent)),
-        ...(agentIds && agentIds.length > 0 ? { agentIds } : {}),
-      };
-      const redirectUrl = new URL(MANAGED_MCP_OAUTH_CALLBACK_PATH, managedMcpServerOrigin()).toString();
-      sendManagedMcpOAuthStart(res, await startManagedMcpOAuthConnection({
-        serverId: req.serverId!,
-        userId: req.userId!,
-        mcpServerId: appId,
-        redirectUrl,
-        oauthClient: normalizeManagedMcpOAuthClient(input.oauthClient),
+      await startOAuthSignIn(req, res, {
+        appId: pathParam(req.params.appId),
+        kind: oauthStartKind(req),
         connection: connectionId !== undefined
           ? { connectionId }
-          : { newConnectionName: requiredString(input.name, "name", 120) },
-        intent,
-      }));
+          // Optional: omitted (or null), the new Connection takes the App's name.
+          : { newConnectionName: optionalConnectionName(input.name) },
+        makeDefault: input.makeDefault === true,
+        agentIds: rawIntent?.agentIds,
+        unavailableAgents: "refuse",
+        intentOrigin: rawIntent ? { ...rawIntent, agentIds: undefined } : input.intent,
+      });
     } catch (error) {
       sendManagedMcpError(error, res, next);
     }
   },
 );
+
+/**
+ * One OAuth sign-in start, for every route that starts one (the Connection routes above and the
+ * account model's POST /apps/:appId/accounts and POST /accounts/:accountId/sign-in), so the checks,
+ * the intent and the desktop app's completion (#proj-desktop:#63: body `appCompletion`, answered with
+ * `launchUrl`) are one path. `connection`: an existing Connection, a new one, or (`undefined`) the
+ * App's default (created and, under the account model, adopted as its shared account when it has none).
+ * `unavailableAgents`: `refuse` answers 404 for an Agent the starter can't find; `skip` keeps every id
+ * (the callback leaves those out and its `result` lists them `not_found`).
+ */
+async function startOAuthSignIn(req: Request, res: Response, spec: {
+  appId: string;
+  kind: "personal" | "shared";
+  connection: { connectionId: string } | { newConnectionName: string | null } | undefined;
+  makeDefault: boolean;
+  agentIds: unknown;
+  unavailableAgents: "refuse" | "skip";
+  intentOrigin: unknown;
+  /** The account model's routes name the Connection `accountId` too. */
+  asAccount?: boolean;
+  /**
+   * The App's shared account, signed in again through a new Connection swapped in at the callback
+   * (#proj-apps:#143): its tokens stay until then. Set by the account routes only.
+   */
+  replacesAccount?: { connectionId: string; name: string | null };
+}): Promise<void> {
+  const input = body(req);
+  const { kind, appId } = spec;
+  // A sign-in the desktop app finishes (#proj-desktop:#63). Off: a fixed refusal, never the
+  // cookie path instead, which would leave the desktop waiting for a callback that never comes.
+  let app: { codeChallenge: string; loopbackUrl: string; sessionFamilyId: string } | null = null;
+  if (input.appCompletion !== undefined) {
+    if (!await mcpDesktopAppCompletionEnabled(req.serverId!)) throw managedMcpAppCompletionUnavailable();
+    // Completion is bound to this session family; a session without one can't finish it.
+    const sessionFamilyId = webSessionFamilyOf(req);
+    if (!sessionFamilyId) throw managedMcpAppCompletionUnavailable();
+    app = { ...parseManagedMcpOAuthAppCompletion(input.appCompletion, req.get("x-raft-client-platform")), sessionFamilyId };
+  }
+  const connectionId = spec.connection && "connectionId" in spec.connection ? spec.connection.connectionId : undefined;
+  const checkAgents = async (ids: string[]) => {
+    if (spec.unavailableAgents === "refuse") await requireAgentsVisibleTo(getDb(), req.serverId!, req.userId!, ids);
+  };
+  let agentIds: string[] | undefined;
+  if (kind === "personal") {
+    // Signing in again one of the person's own personal Connections (one that was signed in
+    // before, not a pending new one): allowed while `mcp_personal_accounts` is off, so an owner
+    // can repair the account their Agents wait on. Choosing agents with it stays behind the flag.
+    const existing = connectionId !== undefined && await isOwnExistingPersonalConnection(getDb(), { serverId: req.serverId!, appId, connectionId, userId: req.userId! });
+    const refusal = await personalSignInRefusal(getDb(), { serverId: req.serverId!, appId, userId: req.userId!, existing });
+    if (refusal) throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES[refusal], refusal);
+    if (existing && spec.agentIds !== undefined && !await mcpPersonalAccountsEnabled(req.serverId!)) {
+      throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_accounts_off, "managed_mcp_personal_accounts_off");
+    }
+    if (spec.makeDefault) {
+      throw new ManagedMcpServiceError("A member's own account can't be the App's default Connection.", "managed_mcp_connection_request_invalid");
+    }
+    if (spec.agentIds !== undefined) {
+      agentIds = agentIdList(spec.agentIds, "intent.agentIds");
+      // Checked now as the agents API would; the callback checks again.
+      await checkAgents(agentIds);
+    }
+  } else if (spec.agentIds !== undefined) {
+    // RFC 087 §7.1: the Connect card's "connect a new shared account" for its agent. Behind the
+    // flag (off: refused as before). The starter manages external auth (requireOAuthStartAuthority);
+    // the callback pins them, asking manageExternalAuth and the agents again then.
+    if (!await mcpPersonalAccountsEnabled(req.serverId!)) {
+      throw new ManagedMcpServiceError("A shared sign-in doesn't choose agents; pin them after it.", "managed_mcp_connection_request_invalid");
+    }
+    agentIds = agentIdList(spec.agentIds, "intent.agentIds");
+    await checkAgents(agentIds);
+  }
+  const intent: ManagedMcpOAuthIntent = {
+    kind,
+    ...(spec.makeDefault ? { makeDefault: true } : {}),
+    ...(await optionalOAuthIntentOrigin(req.serverId!, spec.intentOrigin)),
+    ...(agentIds && agentIds.length > 0 ? { agentIds } : {}),
+  };
+  const redirectUrl = new URL(MANAGED_MCP_OAUTH_CALLBACK_PATH, managedMcpServerOrigin()).toString();
+  sendManagedMcpOAuthStart(res, await startManagedMcpOAuthConnection({
+    serverId: req.serverId!,
+    userId: req.userId!,
+    mcpServerId: appId,
+    redirectUrl,
+    oauthClient: normalizeManagedMcpOAuthClient(input.oauthClient),
+    connection: spec.replacesAccount ? { newConnectionName: spec.replacesAccount.name } : spec.connection,
+    intent,
+    app,
+    ...(spec.replacesAccount ? { replacesAccountConnectionId: spec.replacesAccount.connectionId } : {}),
+  }), spec.asAccount === true, spec.replacesAccount?.connectionId);
+}
 
 /**
  * Signs a Connection out (tokens deleted, the Connection kept): a shared one by those who manage
@@ -881,7 +1016,13 @@ managedMcpRouter.get("/app-templates", requireCapability("manageIntegrations"), 
     } catch (installedLookupError) {
       console.error("mcp.app_templates.installed_lookup_failed", installedLookupError);
     }
-    res.json({ templates: templates.map((template) => ({ ...template, logoUrl: clientLogoUrl(template.logoUrl), installed: installedKeys.has(template.key) })) });
+    res.json({ templates: templates.map((template) => ({
+      ...template,
+      logoUrl: clientLogoUrl(template.logoUrl),
+      // Google Workspace has its own setup steps in code (managedMcpOAuthClientPolicy), as in the App view.
+      setupNote: managedMcpOAuthClientPolicy(template.endpointUrl) ? null : template.setupNote,
+      installed: installedKeys.has(template.key),
+    })) });
   } catch (error) {
     next(error);
   }
@@ -1059,12 +1200,13 @@ managedMcpRouter.put(
         throw new ManagedMcpServiceError(PERSONAL_ACCOUNT_REFUSAL_MESSAGES.managed_mcp_personal_accounts_off, "managed_mcp_personal_accounts_off");
       }
       const appId = pathParam(req.params.appId);
-      await withActorMembershipFence(req.serverId!, req.userId!, async (tx, lockedRole) => {
+      const { affectedAgentIds } = await withActorMembershipFence(req.serverId!, req.userId!, async (tx, lockedRole) => {
         if (!actorRoleHasServerCapability(lockedRole, "manageIntegrations") || !actorRoleHasServerCapability(lockedRole, "manageExternalAuth")) {
           throw new FencedAuthorizationDeniedError("forbidden");
         }
-        await setMembersCanConnect(tx, { serverId: req.serverId!, appId, actorUserId: req.userId!, actorRole: lockedRole, enabled });
+        return setMembersCanConnect(tx, { serverId: req.serverId!, appId, actorUserId: req.userId!, actorRole: lockedRole, enabled });
       });
+      await applyChangedAgentConfigs(req, affectedAgentIds);
       res.json(await getMcpAppView(req.serverId!, appId, req.userId!));
     } catch (error) {
       sendFencedManagedMcpError(error, res, next);
@@ -1126,6 +1268,19 @@ managedMcpRouter.post("/apps/:appId/logo", requireCapability("manageIntegrations
   }
 });
 
+/**
+ * Uses the icon the MCP server suggested for itself (the App view's `server.suggested.iconUrl`) as
+ * the App's logo (list-02). Fetched server-side through the SSRF-safe fetch, so the browser never
+ * loads a third-party address; spends the outbound-request budget of /probe.
+ */
+managedMcpRouter.post("/apps/:appId/logo/server-icon", requireCapability("manageIntegrations"), probeLimiter, async (req, res, next) => {
+  try {
+    res.json(await applyMcpAppServerIcon({ serverId: req.serverId!, userId: req.userId!, appId: pathParam(req.params.appId) }));
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
 managedMcpRouter.delete("/apps/:appId/logo", requireCapability("manageIntegrations"), async (req, res, next) => {
   try {
     res.json(await clearMcpAppLogo({ serverId: req.serverId!, userId: req.userId!, appId: pathParam(req.params.appId) }));
@@ -1154,7 +1309,8 @@ managedMcpRouter.post("/apps/:appId/connections", requireCapability("manageInteg
       serverId: req.serverId!,
       userId: req.userId!,
       mcpServerId: pathParam(req.params.appId),
-      name: requiredString(input.name, "name", 120),
+      // Optional: omitted (or null), the Connection takes the App's name.
+      name: optionalConnectionName(input.name),
       headers: optionalHeaders(input.headers) ?? {},
       makeDefault: input.makeDefault === true,
     }, {}, closedCards);
@@ -1231,10 +1387,361 @@ managedMcpRouter.get("/accounts", requireCapability("viewAgents"), async (req, r
   }
 });
 
+/* ------------------------------------------------------------------------------------------------
+ * The account model's routes (#wg-apps-ux:#61, ea5cc160 as amended): live only while the Server flag
+ * `mcp_account_model` is on; otherwise 404 `managed_mcp_account_model_off`, before anything else is
+ * read. Shapes and who sees what: services/managedMcpAccountApi.ts.
+ * ---------------------------------------------------------------------------------------------- */
+
+async function requireMcpAccountModelRoute(req: Request, res: Response, next: NextFunction): Promise<void> {
+  try {
+    if (!await mcpAccountModelEnabled(req.serverId!)) {
+      refuse(res, 404, { code: "managed_mcp_account_model_off", error: MCP_ACCOUNT_MODEL_OFF_MESSAGE });
+      return;
+    }
+    next();
+  } catch (error) {
+    next(error);
+  }
+}
+
+/** The full exclusion set can be larger than one grant write (MAX_AGENTS_PER_WRITE). */
+const MAX_EXCLUDED_AGENTS_PER_WRITE = 1_000;
+
+function exclusionAgentIds(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > MAX_EXCLUDED_AGENTS_PER_WRITE) {
+    throw new ManagedMcpCredentialError(`agentIds must be an array of at most ${MAX_EXCLUDED_AGENTS_PER_WRITE} agent ids`, "managed_mcp_credential_invalid");
+  }
+  return [...new Set(value.map((item) => requiredUuid(item, "agentIds")))];
+}
+
+/** App detail › 账号: the shared account, the personal ones the viewer may see, and each visible Agent. */
+managedMcpRouter.get("/apps/:appId/accounts", requireMcpAccountModelRoute, requireCapability("viewAgents"), async (req, res, next) => {
+  try {
+    res.json(await getMcpAppAccountsView(req.serverId!, pathParam(req.params.appId), req.userId!));
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * The Agents this App is not given to (the full set, as the admin sees them). An admin
+ * (manageIntegrations + manageExternalAuth, re-read under the membership row lock) in their own
+ * session. Ids the admin can't find or not on this Server come back in `notGiven` (not_found).
+ */
+managedMcpRouter.put(
+  "/apps/:appId/exclusions",
+  requireMcpAccountModelRoute,
+  requirePersonsOwnSession,
+  requireCapability("manageExternalAuth"),
+  accountWriteLimiter,
+  async (req, res, next) => {
+    try {
+      const agentIds = exclusionAgentIds(body(req).agentIds);
+      res.json(await setMcpAppExclusionsFenced({
+        serverId: req.serverId!,
+        appId: pathParam(req.params.appId),
+        actorUserId: req.userId!,
+        agentIds,
+      }));
+    } catch (error) {
+      sendFencedManagedMcpError(error, res, next);
+    }
+  },
+);
+
+/**
+ * One Agent's exclusion from this App (Tenny 3d5aedcd, Kirby b440b5e7): `PUT` excludes it, `DELETE`
+ * removes the exclusion. An admin for any Agent they can find; the Agent's creator for their own, and
+ * removes only an exclusion a creator set (mcpExclusionPermissions, re-read under the membership row
+ * lock). Anyone else: 404. A person's own session. → `{ agentId, excluded, setBy, canExclude, canUnexclude }`.
+ */
+function agentExclusionHandler(exclude: boolean) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const { changed, ...result } = await setMcpAgentExclusion({
+        serverId: req.serverId!,
+        appId: pathParam(req.params.appId),
+        agentId: pathParam(req.params.agentId),
+        actorUserId: req.userId!,
+        exclude,
+      });
+      if (changed) await applyChangedAgentConfigs(req, [result.agentId]);
+      res.json(result);
+    } catch (error) {
+      sendFencedManagedMcpError(error, res, next);
+    }
+  };
+}
+managedMcpRouter.put("/apps/:appId/exclusions/:agentId", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, agentExclusionHandler(true));
+managedMcpRouter.delete("/apps/:appId/exclusions/:agentId", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, agentExclusionHandler(false));
+
+/** `?dryRun=1` (#61 round 2, Kirby 36df8533): judge a shared-account change without writing it. */
+function dryRunQuery(req: Request): boolean {
+  const raw = req.query.dryRun;
+  if (raw === undefined) return false;
+  if (raw === "1" || raw === "true") return true;
+  if (raw === "0" || raw === "false") return false;
+  throw new ManagedMcpCredentialError("dryRun must be 1 or 0", "managed_mcp_credential_invalid");
+}
+
+/**
+ * Removes an account: a member's own by its owner (204); any of the App's shared accounts by an owner
+ * or admin → 200 `{ accountId, dryRun, impact }` (#61 round 2): `impact` counts every Agent that moves
+ * to another account or is left with none, and lists those the caller can see. `?dryRun=1`: the same
+ * check and answer, nothing removed.
+ */
+managedMcpRouter.delete("/accounts/:accountId", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const result = await deleteMcpAccount({ serverId: req.serverId!, accountId: pathParam(req.params.accountId), actorUserId: req.userId!, dryRun: dryRunQuery(req) });
+    if (!result) {
+      res.status(204).end();
+      return;
+    }
+    const { changedAgentIds, ...answer } = result;
+    await applyChangedAgentConfigs(req, changedAgentIds);
+    res.json(answer);
+  } catch (error) {
+    sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * Makes this shared account the App's default (#61 round 2): an owner or admin, in their own session
+ * → `{ accountId, previousDefaultAccountId, dryRun, impact }`. Its named list is cleared; the old
+ * default keeps no list. `?dryRun=1`: the same check and answer, nothing written.
+ */
+managedMcpRouter.put("/accounts/:accountId/default", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const { changedAgentIds, ...answer } = await setMcpDefaultSharedAccount({ serverId: req.serverId!, accountId: pathParam(req.params.accountId), actorUserId: req.userId!, dryRun: dryRunQuery(req) });
+    await applyChangedAgentConfigs(req, changedAgentIds);
+    res.json(answer);
+  } catch (error) {
+    sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+function optionalAccountLabel(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.trim().length === 0 || value.trim().length > 100) {
+    throw new ManagedMcpCredentialError("label must be 1 to 100 characters", "managed_mcp_credential_invalid");
+  }
+  return value.trim();
+}
+
+/** Each Agent whose config changed takes it now (as the old agents API does). */
+async function applyChangedAgentConfigs(req: Request, agentIds: readonly string[]): Promise<void> {
+  const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+  for (const agentId of agentIds) await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
+}
+
+/**
+ * Connect an account on this App: `{ kind: "shared" | "personal", agentIds?, headers?, label? }`, in a
+ * person's own session.
+ * - `shared`: an owner or admin only (members_can_connect never opens it); it replaces the App's
+ *   default shared account if it has one, unless `add: true` (#61 round 2): then a new, non-default
+ *   shared account with no Agents (the App's first is the default either way). `accountId` with
+ *   `headers`: replace that shared account's key. `headers` (API-key Apps): the key, checked by a
+ *   handshake, never echoed or logged → 201 `{ accountId }` (200 when it replaced one). Otherwise an
+ *   OAuth sign-in on the shared account.
+ * - `personal` (OAuth only): the person's own, once per App (409 `managed_mcp_account_exists`);
+ *   `agentIds` are given it at the callback (the attempt's `result` says what happened; ids not
+ *   found are listed there `not_found`).
+ * OAuth answers `{ attemptId, authorizationUrl, accountId }`, or with `appCompletion` (the desktop
+ * app) `{ attemptId, launchUrl, accountId }`. `label`: typed, else a fixed name.
+ */
+managedMcpRouter.post("/apps/:appId/accounts", requireMcpAccountModelRoute, requirePersonsOwnSession, personalStartLimiter, async (req, res, next) => {
+  try {
+    const input = body(req);
+    const appId = pathParam(req.params.appId);
+    if (input.kind !== "shared" && input.kind !== "personal") {
+      throw new ManagedMcpCredentialError("kind must be shared or personal", "managed_mcp_credential_invalid");
+    }
+    const label = optionalAccountLabel(input.label);
+    if (input.kind === "shared") {
+      if (input.agentIds !== undefined) {
+        throw new ManagedMcpServiceError("A shared account is given to agents after it is connected (PUT /accounts/:accountId/agents); it doesn't take agentIds.", "managed_mcp_connection_request_invalid");
+      }
+      // #61 round 2: `add: true` adds another shared account; `accountId` replaces that one's key.
+      if (input.add !== undefined && typeof input.add !== "boolean") {
+        throw new ManagedMcpCredentialError("add must be a boolean", "managed_mcp_credential_invalid");
+      }
+      const add = input.add === true;
+      const replaceAccountId = input.accountId === undefined ? undefined : requiredUuid(input.accountId, "accountId");
+      if (replaceAccountId !== undefined && (add || input.headers === undefined)) {
+        throw new ManagedMcpServiceError("accountId replaces an API-key shared account's key; sign an OAuth one in again with POST /accounts/:accountId/sign-in.", "managed_mcp_connection_request_invalid");
+      }
+      if (input.headers !== undefined) {
+        const closedCards: string[] = [];
+        const connected = await connectSharedHeaderAccount({
+          serverId: req.serverId!,
+          appId,
+          actorUserId: req.userId!,
+          headers: optionalHeaders(input.headers) ?? {},
+          label,
+          add,
+          ...(replaceAccountId !== undefined ? { accountId: replaceAccountId } : {}),
+        }, closedCards);
+        await announceClosedConnectCards(req, closedCards, req.userId!);
+        await applyChangedAgentConfigs(req, connected.changedAgentIds);
+        res.status(connected.replaced ? 200 : 201).json({ accountId: connected.accountId });
+        return;
+      }
+      const target = await sharedAccountSignInTarget(req.serverId!, appId, req.userId!, add);
+      if (target) await applyChangedAgentConfigs(req, target.changedAgentIds);
+      await startOAuthSignIn(req, res, {
+        appId,
+        kind: "shared",
+        connection: target ? { connectionId: target.connectionId } : undefined,
+        makeDefault: false,
+        agentIds: undefined,
+        unavailableAgents: "refuse",
+        intentOrigin: undefined,
+        asAccount: true,
+        ...(target?.swapFrom ? { replacesAccount: target.swapFrom } : {}),
+      });
+      return;
+    }
+    if (input.headers !== undefined) {
+      throw new ManagedMcpServiceError("A member's own account signs in with OAuth.", "managed_mcp_personal_oauth_only");
+    }
+    const target = await personalAccountStartTarget(req.serverId!, appId, req.userId!);
+    await startOAuthSignIn(req, res, {
+      appId,
+      kind: "personal",
+      connection: target ?? { newConnectionName: label },
+      makeDefault: false,
+      agentIds: input.agentIds,
+      unavailableAgents: "skip",
+      intentOrigin: undefined,
+      asAccount: true,
+    });
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * Sign an account in again: the App's shared account by an owner or admin, a member's own by its
+ * owner. Answers as POST /apps/:appId/accounts' OAuth sign-in (desktop: `appCompletion` → `launchUrl`).
+ */
+managedMcpRouter.post("/accounts/:accountId/sign-in", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const target = await accountSignInTarget(req.serverId!, pathParam(req.params.accountId), req.userId!);
+    await applyChangedAgentConfigs(req, target.changedAgentIds);
+    await startOAuthSignIn(req, res, {
+      appId: target.appId,
+      kind: target.kind,
+      connection: { connectionId: target.connectionId },
+      makeDefault: false,
+      agentIds: undefined,
+      unavailableAgents: "refuse",
+      intentOrigin: undefined,
+      asAccount: true,
+      ...(target.swapFrom ? { replacesAccount: target.swapFrom } : {}),
+    });
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * Exactly these Agents use the owner's own account: `{ agentIds }`, its owner only, in their own
+ * session under the membership fence → `{ given, notGiven: [{agentId, reason}], removed }`. Ids the
+ * owner can't find, or not on this Server, are `not_found`.
+ */
+managedMcpRouter.put("/accounts/:accountId/agents", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const agentIds = agentIdList(body(req).agentIds, "agentIds");
+    const closedCards: string[] = [];
+    const written = await withActorMembershipFence(req.serverId!, req.userId!, (tx, lockedRole) => setMcpAccountAgents(tx, {
+      serverId: req.serverId!,
+      accountId: pathParam(req.params.accountId),
+      actorUserId: req.userId!,
+      actorRole: lockedRole,
+      agentIds,
+    }, closedCards));
+    await announceClosedConnectCards(req, closedCards, req.userId!);
+    if (written.notice) await notifyPersonalGrants(written.notice);
+    await applyChangedAgentConfigs(req, written.changedAgentIds);
+    res.json(written.result);
+  } catch (error) {
+    sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * Takes a member's own account off one Agent: its owner, an admin or the Agent's creator (the owner
+ * is told when someone else did it); anyone else, or an Agent not on it, 404. → `{ removed }`.
+ */
+managedMcpRouter.delete("/accounts/:accountId/agents/:agentId", requireMcpAccountModelRoute, requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const closedCards: string[] = [];
+    const written = await withActorMembershipFence(req.serverId!, req.userId!, (tx, lockedRole) => removeMcpAccountAgent(tx, {
+      serverId: req.serverId!,
+      accountId: pathParam(req.params.accountId),
+      agentId: pathParam(req.params.agentId),
+      actorUserId: req.userId!,
+      actorRole: lockedRole,
+    }, closedCards));
+    await announceClosedConnectCards(req, closedCards, req.userId!);
+    await notifyPersonalAccountTakenBack(req, written.personal);
+    await applyChangedAgentConfigs(req, written.changedAgentIds);
+    res.json({ removed: written.removed });
+  } catch (error) {
+    sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+/** Settings › 我授权的账号: the viewer's own accounts. */
+managedMcpRouter.get("/me/accounts", requireMcpAccountModelRoute, requireCapability("viewAgents"), async (req, res, next) => {
+  try {
+    res.json(await listMyMcpAccounts(req.serverId!, req.userId!));
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/** Agent profile › Apps: what this Agent uses on each App. 404 for an Agent the viewer can't find. */
+managedMcpRouter.get("/agents/:agentId/apps", requireMcpAccountModelRoute, requireCapability("viewAgents"), async (req, res, next) => {
+  try {
+    res.json(await listAgentMcpApps(req.serverId!, pathParam(req.params.agentId), req.userId!));
+  } catch (error) {
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * A member took their own account back from Agents (PersonalGrantsResult.removed): each Agent's
+ * owner is told, unless that is the member (notifyAgentAccessRevoked). After commit.
+ */
+async function notifyPersonalAccountTakenBack(req: Request, personal: { appId: string; removed: string[]; accountOwnerUserId?: string | null } | null): Promise<void> {
+  if (!personal || personal.removed.length === 0) return;
+  // Taken back by its owner, or (#wg-apps-ux:#61) by an admin or the Agent's creator: then the
+  // owner is told too.
+  const accountOwnerUserId = personal.accountOwnerUserId ?? req.userId!;
+  await notifyAgentAccessRevoked({
+    serverId: req.serverId!,
+    appId: personal.appId,
+    revokerUserId: req.userId!,
+    kind: "account",
+    agentIds: personal.removed,
+    accountOwnerUserId,
+  });
+  await notifyPersonalGrantTakenBack({
+    serverId: req.serverId!,
+    appId: personal.appId,
+    agentIds: personal.removed,
+    accountOwnerUserId,
+    takerUserId: req.userId!,
+  });
+}
+
 /**
  * Which Agents use this Connection (RFC 087 §6, §7.2): `{ allAgents?: boolean, agentIds: string[] }`.
- * A member's own Connection: its owner, while the Server flag is on (personal grants; a grant on
- * another member's agent moves it; `allAgents` refused). A shared one: manageExternalAuth
+ * A member's own Connection: its owner, while the Server flag is on (personal grants, by
+ * classifyPersonalGrantTarget: an Agent on another member's own account, or someone else's Agent
+ * the App is turned off for, is refused and listed in `notGiven`, never moved; `allAgents` refused). A shared one: manageExternalAuth
  * (`allAgents: true` makes it the default; `agentIds` are its pins). A person's own session, under
  * the membership fence. Answers what changed, including the Agents moved from another account.
  */
@@ -1257,6 +1764,7 @@ managedMcpRouter.put("/connections/:connectionId/agents", accountWriteLimiter, a
     }, closedCards));
     await announceClosedConnectCards(req, closedCards, req.userId!);
     if (written.personal?.notice) await notifyPersonalGrants(written.personal.notice);
+    await notifyPersonalAccountTakenBack(req, written.personal);
     const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
     for (const agentId of written.changedAgentIds) {
       await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
@@ -1271,8 +1779,8 @@ managedMcpRouter.put("/connections/:connectionId/agents", accountWriteLimiter, a
  * The Connect card's "use this account" (RFC 087 §7.1, D6): this Agent uses this Connection, and
  * the Connection keeps its other Agents (setMcpConnectionAgents `add`). No body.
  * A member's own Connection: its owner only, while the Server flag is on, an Agent they can find
- * (personal grant; a grant replacing another member's moves it; the agent's owner and the admins
- * told). A shared one: manageExternalAuth (a pin; the App's default is not touched; `enabled` is
+ * (personal grant, by classifyPersonalGrantTarget: a refused Agent is in `notGiven`; someone else's
+ * agent: its owner and the admins told). A shared one: manageExternalAuth (a pin; the App's default is not touched; `enabled` is
  * left alone). A person's own session, under the membership fence. Closes the card it satisfies.
  * An Agent the caller can't find answers 404 (hideUnfindableAgentsByParam).
  */
@@ -1300,9 +1808,11 @@ managedMcpRouter.put("/connections/:connectionId/agents/:agentId", requirePerson
 /**
  * Atomic single-agent take-back / unpin (RFC 087 W6 follow-up, #wg-apps-ux:#14): removes only this
  * Agent from this Connection without touching any other Agent or `allAgents`
- * (`setMcpConnectionAgents` `remove`). Idempotent when this Agent is not on this Connection.
- * A member's own Connection: its owner only (including expired/non-ready Connections), while the
- * Server flag is on. A shared one: `manageExternalAuth` (unpins back to the server default;
+ * (`setMcpConnectionAgents` `remove`). Idempotent for the account's owner when this Agent is not on
+ * it; anyone else gets 404 then, and never the account's other Agents (#wg-apps-ux:#61).
+ * A member's own Connection: its owner (including expired/non-ready Connections), an admin, or the
+ * Agent's creator (#wg-apps-ux:#61, mayTakeBackPersonalGrant; the owner is told when someone else
+ * did it). A shared one: `manageExternalAuth` (unpins back to the server default;
  * `enabled` is untouched). A person's own session, under the membership fence.
  * An Agent the caller can't find answers 404 (hideUnfindableAgentsByParam).
  */
@@ -1318,11 +1828,102 @@ managedMcpRouter.delete("/connections/:connectionId/agents/:agentId", requirePer
       mode: "remove",
     }, closedCards));
     await announceClosedConnectCards(req, closedCards, req.userId!);
+    await notifyPersonalAccountTakenBack(req, written.personal);
     const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
     for (const agentId of written.changedAgentIds) await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
     res.json(written.result);
   } catch (error) {
     sendFencedManagedMcpError(error, res, next);
+  }
+});
+
+/* ------------------------------------------------------------------ account requests (#wg-apps-ux:#49 item 4) */
+
+function sendAccountRequestError(error: unknown, res: Response, next: NextFunction): void {
+  if (error instanceof McpAccountRequestError) {
+    refuse(res, error.status, { code: error.code, error: error.message });
+    return;
+  }
+  sendFencedManagedMcpError(error, res, next);
+}
+
+/**
+ * The addressee's own view of a card asking them for their own account (managedMcpAccountRequests.ts):
+ * the App, the Agent, whether it is theirs, when the card expires, and their own answer (with the
+ * account given). 404 for anyone else, as for a card that doesn't exist.
+ */
+managedMcpRouter.get("/account-requests/:messageId", requireCapability("viewAgents"), async (req, res, next) => {
+  try {
+    res.json(await readMcpAccountRequest({ serverId: req.serverId!, messageId: requiredUuid(req.params.messageId, "messageId"), userId: req.userId! }));
+  } catch (error) {
+    sendAccountRequestError(error, res, next);
+  }
+});
+
+/**
+ * "Use my account" (Tenny, #wg-apps-ux:#49 6e1f52a8): decided now, on the server. `granted` (one
+ * tap: the person's own Agent and exactly one ready account of theirs; or the account they
+ * confirmed, `connectionId`), `confirm` (someone else's Agent, or several accounts: the Agent's
+ * owner and the accounts, then POST again with `connectionId`; someone else's Agent and no account:
+ * `accounts: []`, then POST again with `confirmed: true`), or `sign_in` (none ready: the normal
+ * personal sign-in with `intent: { agentIds: [agentId], actionCardMessageId }`). The addressee only
+ * (anyone else: 404),
+ * in their own session, under the membership fence and the account-write rate limit; the grant is
+ * the agents API's own write (via `request_card`).
+ */
+managedMcpRouter.post("/account-requests/:messageId/use", requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const messageId = requiredUuid(req.params.messageId, "messageId");
+    const input = body(req);
+    const raw = input.connectionId;
+    const connectionId = raw === undefined || raw === null ? undefined : requiredUuid(raw, "connectionId");
+    if (input.confirmed !== undefined && typeof input.confirmed !== "boolean") {
+      throw new ManagedMcpCredentialError("confirmed must be a boolean", "managed_mcp_credential_invalid");
+    }
+    const closedCards: string[] = [];
+    const written = await withActorMembershipFence(req.serverId!, req.userId!, (tx, role) => useMcpAccountRequest(tx, {
+      serverId: req.serverId!,
+      messageId,
+      userId: req.userId!,
+      role,
+      ...(connectionId ? { connectionId } : {}),
+      ...(input.confirmed === true ? { confirmed: true } : {}),
+    }, closedCards));
+    await announceClosedConnectCards(req, written.ended ? [...closedCards, messageId] : closedCards, req.userId!);
+    if (written.grantNotice) await notifyPersonalGrants(written.grantNotice);
+    const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    for (const agentId of written.changedAgentIds) await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
+    res.json(written.result);
+  } catch (error) {
+    sendAccountRequestError(error, res, next);
+  }
+});
+
+/**
+ * "Not now" (`stopAsking: true`: and don't ask again for this Agent and App; also accepted after a
+ * "Not now" while the card lasts). 204. The Agent's owner is told the request wasn't granted,
+ * unless they are the person; the channel sees only that the card was answered.
+ */
+managedMcpRouter.post("/account-requests/:messageId/decline", requirePersonsOwnSession, accountWriteLimiter, async (req, res, next) => {
+  try {
+    const messageId = requiredUuid(req.params.messageId, "messageId");
+    const stopAsking = body(req).stopAsking;
+    if (stopAsking !== undefined && typeof stopAsking !== "boolean") {
+      throw new ManagedMcpCredentialError("stopAsking must be a boolean", "managed_mcp_credential_invalid");
+    }
+    const declined = await withActorMembershipFence(req.serverId!, req.userId!, (tx) => declineMcpAccountRequest(tx, {
+      serverId: req.serverId!,
+      messageId,
+      userId: req.userId!,
+      stopAsking: stopAsking === true,
+    }));
+    if (declined.ended) await announceClosedConnectCards(req, [messageId], req.userId!);
+    if (declined.answered) {
+      await notifyMcpAccountRequestDeclined({ serverId: req.serverId!, appId: declined.mcpServerId, agentId: declined.agentId, personUserId: req.userId! });
+    }
+    res.status(204).end();
+  } catch (error) {
+    sendAccountRequestError(error, res, next);
   }
 });
 
@@ -1398,6 +1999,62 @@ managedMcpRouter.get("/oauth/attempts/:attemptId", async (req, res, next) => {
   }
 });
 
+/**
+ * The desktop app finishes its sign-in (#proj-desktop:#63; services/managedMcpOAuthAppCompletion.ts):
+ * the completion code its loopback received and its PKCE verifier, from the person's own session
+ * that started it. Every refusal reads the same (expired, used, another person or session, a wrong
+ * code); a wrong verifier also ends the sign-in. Then what the browser callback does after a
+ * sign-in: the cards it satisfied closed, the agents it was given told.
+ */
+managedMcpRouter.post("/oauth/attempts/:attemptId/complete", requirePersonsOwnSession, async (req, res, next) => {
+  try {
+    if (!await mcpDesktopAppCompletionEnabled(req.serverId!)) throw managedMcpAppCompletionUnavailable();
+    const input = body(req);
+    const closedCards: string[] = [];
+    const completion = await completeManagedMcpOAuthFromApp({
+      serverId: req.serverId!,
+      userId: req.userId!,
+      sessionFamilyId: webSessionFamilyOf(req),
+      attemptId: pathParam(req.params.attemptId),
+      code: typeof input.code === "string" ? input.code : "",
+      codeVerifier: typeof input.codeVerifier === "string" ? input.codeVerifier : "",
+    }, closedCards);
+    await announceClosedConnectCards(req, closedCards, completion.userId);
+    const orchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator | undefined;
+    for (const agentId of completion.changedAgentIds) {
+      await orchestrator?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
+    }
+    res.json({
+      attemptId: completion.attemptId,
+      status: "connected",
+      connectionId: completion.connectionId,
+      ...(completion.notGiven.length > 0 ? { notGiven: completion.notGiven } : {}),
+    } satisfies ManagedMcpOAuthAppCompleteResponse);
+  } catch (error) {
+    if (!(error instanceof ManagedMcpOAuthError || error instanceof ManagedMcpCredentialError || error instanceof ManagedMcpGatewayError)) {
+      sendManagedMcpError(error, res, next);
+      return;
+    }
+    // As the callback logs it: the code and the provider's reason, never a code, verifier or token.
+    console.warn("mcp.oauth.app_completion_failed", {
+      code: error.code,
+      detail: managedMcpOAuthFailureDetail(error) ?? error.name,
+    });
+    sendManagedMcpError(error, res, next);
+  }
+});
+
+/**
+ * The Apps an assignment write turned off (`enabled: false`) that the Agent had before it
+ * (mcpAppsAgentHas, read in the write's transaction): its owner is told who did it, unless they did
+ * it themselves (notifyAgentAccessRevoked). After commit.
+ */
+async function notifyAppTurnedOff(req: Request, agentId: string, hadApp: ReadonlySet<string>): Promise<void> {
+  for (const appId of hadApp) {
+    await notifyAgentAccessRevoked({ serverId: req.serverId!, appId, revokerUserId: req.userId!, kind: "app", agentIds: [agentId] });
+  }
+}
+
 // Granting, revoking and choosing an MCP App's Connection for one Agent: the agent's creator or
 // whoever manages external auth, exactly who may grant or revoke an ordinary App for it
 // (`canManageAgentAccess` in routes/integrations.ts). Changing which shared Connection it uses (a pin,
@@ -1414,6 +2071,7 @@ managedMcpRouter.put("/agents/:agentId/assignments/:mcpServerId", requirePersons
     const allowedTools = optionalAllowedTools(input.allowedTools);
     const connectionId = optionalConnectionId(input.connectionId);
     const enabled = input.enabled as boolean | undefined;
+    let hadApp = new Set<string>();
     // Task #91: re-authorize the assignment write inside the write transaction under a share lock on the caller's
     // membership row (member row first), then the agent row (same predicate as requireAgentCapabilityOrCreator).
     const closedCards: string[] = [];
@@ -1421,12 +2079,14 @@ managedMcpRouter.put("/agents/:agentId/assignments/:mcpServerId", requirePersons
       const [lockedAgent] = await tx
         .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
         .from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!)))
+        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!), isNull(agents.assistantOwnerUserId)))
         .for("share");
       if (!lockedAgent || !userCanActOnAgentResource(lockedRole, req.userId!, lockedAgent, "manageExternalAuth")) {
         throw new FencedAuthorizationDeniedError(lockedAgent ? "forbidden" : "not_found");
       }
       await assertMayChangeBinding(tx, lockedRole, agentId, [{ mcpServerId: pathParam(req.params.mcpServerId), connectionId }]);
+      // Item 3 (#wg-apps-ux:#49): an off that takes the App away tells the Agent's owner, after commit.
+      if (enabled === false) hadApp = await mcpAppsAgentHas(tx, req.serverId!, agentId, [pathParam(req.params.mcpServerId)]);
       const pinsAsked = connectionId === undefined ? [] : [{ agentId, mcpServerId: pathParam(req.params.mcpServerId) }];
       const pinsBefore = await readSharedPins(tx, req.serverId!, pinsAsked);
       const assigned = await setManagedMcpAssignment({
@@ -1451,6 +2111,7 @@ managedMcpRouter.put("/agents/:agentId/assignments/:mcpServerId", requirePersons
       return assigned;
     });
     await announceClosedConnectCards(req, closedCards, req.userId!);
+    await notifyAppTurnedOff(req, agentId, hadApp);
     // Reconciler step 11b + #proj-runtime:#80: push to capable daemons, or run
     // the idle-safe server fallback restart on older Computers.
     await (req.app.get("agentOrchestrator") as AgentOrchestrator | undefined)?.applyAgentConfig(agentId, { fallbackRestartMode: "restart" });
@@ -1474,6 +2135,7 @@ managedMcpRouter.put("/agents/:agentId/assignments", requirePersonsOwnSession, r
   try {
     const agentId = pathParam(req.params.agentId);
     const assignments = requiredAssignmentUpdates(body(req).assignments);
+    let hadApp = new Set<string>();
     // Task #91: the bulk write re-authorizes inside its transaction exactly like the single assignment route (member
     // row share lock first, then the agent row). The catalog read-back and the Agent restart run after commit; the
     // restart is a runtime effect that task #93 fences.
@@ -1482,12 +2144,13 @@ managedMcpRouter.put("/agents/:agentId/assignments", requirePersonsOwnSession, r
       const [lockedAgent] = await tx
         .select({ creatorType: agents.creatorType, creatorId: agents.creatorId, assistantOwnerUserId: agents.assistantOwnerUserId })
         .from(agents)
-        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!)))
+        .where(and(eq(agents.id, agentId), eq(agents.serverId, req.serverId!), isNull(agents.assistantOwnerUserId)))
         .for("share");
       if (!lockedAgent || !userCanActOnAgentResource(lockedRole, req.userId!, lockedAgent, "manageExternalAuth")) {
         throw new FencedAuthorizationDeniedError(lockedAgent ? "forbidden" : "not_found");
       }
       await assertMayChangeBinding(tx, lockedRole, agentId, assignments);
+      hadApp = await mcpAppsAgentHas(tx, req.serverId!, agentId, assignments.filter((assignment) => assignment.enabled === false).map((assignment) => assignment.mcpServerId));
       const pinsAsked = assignments
         .filter((assignment) => assignment.connectionId !== undefined)
         .map((assignment) => ({ agentId, mcpServerId: assignment.mcpServerId }));
@@ -1509,6 +2172,7 @@ managedMcpRouter.put("/agents/:agentId/assignments", requirePersonsOwnSession, r
       await bumpAgentConfigRevision(tx, [agentId]);
     });
     await announceClosedConnectCards(req, closedCards, req.userId!);
+    await notifyAppTurnedOff(req, agentId, hadApp);
     const catalog = await listAgentManagedMcpCatalog(req.serverId!, agentId);
     const agentOrchestrator = req.app.get("agentOrchestrator") as AgentOrchestrator;
     // Reconciler step 11b + #proj-runtime:#80: push to capable daemons, or run
@@ -1530,11 +2194,59 @@ managedMcpRouter.put("/agents/:agentId/assignments", requirePersonsOwnSession, r
   }
 });
 
+/**
+ * A desktop app sign-in's way into the system browser (#proj-desktop:#63): the pending attempt's
+ * authorization URL, found by the random launch token the start answered once (never the attempt
+ * id). The desktop opens only API-origin URLs, so this keeps its host allowlist intact. The token is
+ * a path segment: request spans record the route template, never the value.
+ */
+managedMcpOAuthCallbackRouter.get("/launch/:launchToken", async (req, res) => {
+  res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  const target = await resolveManagedMcpOAuthLaunch(pathParam(req.params.launchToken));
+  if (!target) {
+    sendManagedMcpOAuthResultPage(res, 404, "failed");
+    return;
+  }
+  res.redirect(302, target);
+});
+
+/**
+ * A desktop app sign-in's callback (#proj-desktop:#63): no binding cookie to check (it was never
+ * set). The provider's code is held for the app, not exchanged (holdManagedMcpOAuthAppCallback), and
+ * the browser goes to the loopback URL stored at the start, never one from the request, with the
+ * one-time completion code; a provider error (or a sign-in that can no longer be claimed) goes there
+ * with a fixed `error` so the app stops waiting at once.
+ */
+async function handleManagedMcpOAuthAppCallback(
+  req: Request,
+  res: Response,
+  app: { id: string; loopbackUrl: string },
+  state: string,
+  code: string,
+): Promise<void> {
+  res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  const providerError = typeof req.query.error === "string" ? req.query.error : null;
+  if (!code || providerError !== null) {
+    await failManagedMcpOAuthAttempt(state);
+    res.redirect(302, managedMcpOAuthAppLoopbackRedirect(app.loopbackUrl, app.id, { error: providerError === "access_denied" ? "denied" : "failed" }));
+    return;
+  }
+  const held = await holdManagedMcpOAuthAppCallback({ state, authorizationCode: code });
+  res.redirect(302, held
+    ? managedMcpOAuthAppLoopbackRedirect(held.loopbackUrl, held.attemptId, { code: held.completionCode })
+    : managedMcpOAuthAppLoopbackRedirect(app.loopbackUrl, app.id, { error: "failed" }));
+}
+
 managedMcpOAuthCallbackRouter.get("/callback", async (req, res) => {
   const state = typeof req.query.state === "string" ? req.query.state : "";
   const code = typeof req.query.code === "string" ? req.query.code : "";
   // One callback per sign-in: whatever happens next, this browser's binding is spent.
   if (state) res.append("Set-Cookie", clearManagedMcpOAuthBindingCookie(state));
+  const appAttempt = await findManagedMcpOAuthAppAttempt(state);
+  if (appAttempt) {
+    await handleManagedMcpOAuthAppCallback(req, res, appAttempt, state, code);
+    return;
+  }
   if (!state || !code || typeof req.query.error === "string") {
     await failManagedMcpOAuthAttempt(state);
     sendManagedMcpOAuthResultPage(res, 400, "cancelled");

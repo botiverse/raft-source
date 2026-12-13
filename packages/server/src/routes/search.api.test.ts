@@ -117,6 +117,15 @@ test("a timed-out app's group says so and a failing one's says failed; every oth
   assert.deepEqual(seen.inputs, [{ app: "steady", userId: w.owner.id, serverId: w.server.id, q: "plans", limit: 20, cursor: null, visibleChannels: roots.roots.length }]);
 });
 
+test("a NUL in the query string is refused with content_contains_nul before any app searches (#proj-deploy:#77)", async ({ app, seed }) => {
+  const w = await world(seed);
+  const before = seen.inputs.length;
+  const reply = await get(app, webSearchPath({ q: "pla\u0000ns" }), w.who);
+  assert.equal(reply.status, 400, JSON.stringify(reply.body));
+  assert.equal(reply.body.code, "content_contains_nul");
+  assert.equal(seen.inputs.length, before, "no app was asked");
+});
+
 test("with `app`: that app's group only, its cursor passed through; a switched-off app is 404 APP_NOT_FOUND, as an unknown one", async ({ app, seed }) => {
   const w = await world(seed);
   const slow = await get(app, webSearchPath({ q: "plans", app: "slowpoke" as "artifacts" }), w.who);

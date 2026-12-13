@@ -37,7 +37,6 @@ import {
 import { cancelReminder } from "../apps/reminder/service";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { recordAgentCredentialsBulkRevoked, type ServerAuditContext } from "./integrationAuditService";
-import { removeWeChatBridgeOfArchivedAssistant } from "./wechatBridgeCleanup";
 
 /** A delete answers within 15s; anything older was lost. */
 const DELETE_OP_LEASE_MS = 2 * 60_000;
@@ -71,8 +70,7 @@ function hasComputerWorkspace(agent: { runtime: string; executionMode: string })
  * Inside the archive transaction, before `deleteAgent` clears `daemon_id`:
  * record where the workspace is and the op the user chose, cancel the agent's
  * reminders, and revoke its credentials and unused bootstrap tokens (they were
- * only unusable through the `deleted_at` join until now). A personal
- * assistant's WeChat binding goes too: its DM no longer has anyone to answer.
+ * only unusable through the `deleted_at` join until now).
  */
 export async function recordAgentArchive(tx: DatabaseExecutor, input: {
   agentId: string;
@@ -150,7 +148,6 @@ export async function recordAgentArchive(tx: DatabaseExecutor, input: {
     isNull(agentBootstrapTokens.revokedAt),
     isNull(agentBootstrapTokens.consumedAt),
   ));
-  await removeWeChatBridgeOfArchivedAssistant(tx, { agentId: agent.id, actorUserId: input.userId });
   return row;
 }
 
@@ -370,7 +367,8 @@ async function dispatchOne(port: AgentArchiveDispatchPort, row: AgentArchiveRow,
 /**
  * Tells the server's clients that an archive changed. Only the agent id goes
  * out: the details are read back through the permission-checked
- * `GET /agents/:id/archive`. A personal assistant's goes to its owner only.
+ * `GET /agents/:id/archive`. A legacy personal assistant row's goes to its
+ * owner only (agentEventRoom).
  */
 export function emitAgentArchiveUpdated(
   io: SocketServer | null | undefined,

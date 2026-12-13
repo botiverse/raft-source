@@ -11,7 +11,7 @@ import { setAgentProxyWorkerScope } from "../agentCredentialProxy";
 import { writeAgentStateText } from "../agentStateFiles";
 import { RAFT_CONVERSATION_ENV, RAFT_CONVERSATION_FILE_ENV } from "../drivers/cliTransport";
 import { until } from "../testing/oarAgentHostHarness";
-import { fixture, type Fixture, inThread, proxyCall, parseName, task7 } from "../testing/workerHost.fixture";
+import { fixture, type Fixture, inThread, proxyCall, parseName, SOURCE, task7, worker } from "../testing/workerHost.fixture";
 import { workerConversationFile, workerConversationFileText, workerStateDir, WORKER_CONVERSATION_FILE_MAX_BYTES } from "./workerIdentity";
 import { WorkerHost } from "./workerHost";
 import { workerProxyScopeProvider } from "./workerProxyScopeProvider";
@@ -155,6 +155,72 @@ test("a write that fails removes the file (Tenny): Stamp then records none, with
     failing = false;
     await call(f, "undelegate", { worker: "w1", targets: [THREAD_B] });
     assert.equal(read(f), "#general:#7\n");
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("a channel with capitals (#Eng-Ops:#7): RAFT_CONVERSATION, the file, the start's answer and what the Worker is told name it as given; any spelling finds it", async () => {
+  const f = await fixture();
+  const workers = capableHost(f);
+  try {
+    const started = await call(f, "start", { target: "#Eng-Ops:#7", brief: "HOLD", taskSourceMessageId: SOURCE });
+    assert.equal(started.status, 200);
+    assert.equal(started.json.object, "#Eng-Ops:#7", "the start's answer");
+    await until(() => workers.listWorkers("agent-1")[0]?.state === "running", "it runs");
+    assert.equal(f.workerLaunches.at(-1)!.env[RAFT_CONVERSATION_ENV], "#Eng-Ops:#7");
+    assert.equal(read(f), "#Eng-Ops:#7\n");
+    assert.match(f.workerInputs[0]!, /one task conversation: #Eng-Ops:#7\b/u, "its frame");
+    // From inside: its own task, in any spelling, is in scope; a read elsewhere names its task as given.
+    for (const channel of ["%23Eng-Ops", "%23eng-ops"]) {
+      const own = await proxyCall(f, worker(f), "GET", `/internal/agent-api/tasks/read?channel=${channel}&task_number=7`);
+      assert.notEqual(own.status, 403, channel);
+    }
+    const outside = await proxyCall(f, worker(f), "GET", "/internal/agent-api/tasks/read?channel=%23Eng-Ops&task_number=8");
+    assert.equal(outside.status, 403);
+    assert.match(String(outside.json.error), /^You can only read #Eng-Ops:#7 while it is delegated to you\./u);
+    // The parent's lookups ignore case; what they answer names it as given.
+    const listed = await proxyCall(f, f.parentLaunch.token, "GET", "/internal/agent-api/worker/list");
+    assert.equal((listed.json.workers as Array<{ object: string }>)[0]!.object, "#Eng-Ops:#7");
+    const sent = await proxyCall(f, f.parentLaunch.token, "POST", "/internal/agent-api/worker/send", { to: "#ENG-OPS:#7", text: "x" });
+    assert.deepEqual([sent.status, sent.json.object], [200, "#Eng-Ops:#7"]);
+    const again = await call(f, "delegate", { worker: "w1", targets: ["#eng-ops:#7"], tasks: [{ target: "#eng-ops:#7", sourceMessageId: SOURCE }] });
+    assert.deepEqual((again.json.results as Array<{ outcome: string; object: string }>).map((each) => [each.outcome, each.object]), [["already", "#Eng-Ops:#7"]]);
+    // A delivery of the task's conversation reaches it.
+    const message = { ...inThread("t-1", "7a5c0000", { task_conversation_number: 7 }), parent_channel_name: "eng-ops" } as AgentMessage;
+    assert.equal(workers.deliverDelegated("agent-1", message)?.kind, "taken");
+  } finally {
+    f.release();
+    await workers.stopAll();
+    await f.cleanup();
+  }
+});
+
+test("a task in a channel with capitals: its source thread is named as given (#Eng-Ops:aaaa1111) in the start's answer, the frame, the same-source note, a delegate and a refusal", async () => {
+  const f = await fixture();
+  const workers = capableHost(f);
+  const source = `#Eng-Ops:${SOURCE.slice(0, 8)}`;
+  try {
+    const first = await call(f, "start", { target: "#Eng-Ops:#7", brief: "go", taskSourceMessageId: SOURCE });
+    assert.deepEqual([first.status, first.json.sourceThread], [200, source], "the start's answer");
+    await until(() => f.workerInputs.length >= 1, "w1's frame");
+    assert.ok(f.workerInputs[0]!.includes(`The thread the task was created from, ${source}, is where it was asked`), f.workerInputs[0]);
+    // A second task from the same message: its start names both as given; w1 hears of it the same way.
+    const second = await call(f, "start", { target: "#Eng-Ops:#9", brief: "go", taskSourceMessageId: SOURCE });
+    assert.deepEqual([second.json.sourceThread, second.json.sharesSourceWith], [source, [{ worker: "w1", object: "#Eng-Ops:#7" }]]);
+    const note = `w2 now has #Eng-Ops:#9, a task from the same message, so it may post in your source thread ${source} too. Read it before you post there: raft message read --target "${source}"`;
+    await until(() => f.workerInputs.some((input) => input.includes(note)), "w1's note");
+    // The thread itself, in any spelling, is refused as part of w1's task, named as given.
+    const refused = await call(f, "start", { target: "#ENG-OPS:AAAA1111", brief: "go" });
+    assert.match(JSON.stringify(refused.json), new RegExp(`${source} is part of #Eng-Ops:#7, which is with w1\\.`), JSON.stringify(refused.json));
+    // A task from the same message delegated to a running Worker: what it is told, and the parent's link.
+    await call(f, "start", { target: "#Eng-Ops:Cccc0001", brief: "go" });
+    await until(() => workers.listWorkers("agent-1").length === 3 && workers.listWorkers("agent-1").every((each) => each.state === "running"), "all run");
+    const delegated = await call(f, "delegate", { worker: "w3", targets: ["#Eng-Ops:#11"], tasks: [{ target: "#Eng-Ops:#11", sourceMessageId: SOURCE, title: "Plan it" }] });
+    assert.deepEqual((delegated.json.results as Array<{ linked?: unknown }>)[0]!.linked, [{ target: source, relation: "source_thread", holder: null }]);
+    await until(() => f.workerInputs.some((input) => input.includes(`It was asked in ${source}: you may post there too`)), "w3 is told where it was asked");
   } finally {
     f.release();
     await workers.stopAll();

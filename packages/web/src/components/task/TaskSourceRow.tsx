@@ -7,6 +7,7 @@ import { selectChannelMessageBucket, useMessageStore } from "../../store/message
 import { useThreadStore } from "../../store/threadStore";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import { taskSourceDisplay } from "../../utils/taskConversation";
+import { useShownHiddenForMe } from "../message/localMessageDeletes";
 
 /**
  * Task v2: the message a task hangs under, quoted in the task dialog. It leads
@@ -20,6 +21,8 @@ export default function TaskSourceRow({ task, onNavigate }: { task: Task; onNavi
   const display = taskSourceDisplay(task);
   const sourceId = display?.kind === "message" ? display.id : null;
   const source = useMessageStore((s) => (sourceId ? selectChannelMessageBucket(s, task.channelId).find((m) => m.id === sourceId) ?? null : null));
+  // Deleted for me (#proj-chat:#65): the store still holds it; its words don't show.
+  const hiddenForMe = useShownHiddenForMe(sourceId, source);
   const replyCount = useThreadStore((s) => (sourceId ? s.summaries[sourceId]?.replyCount ?? 0 : 0));
   const closeTaskModal = useThreadStore((s) => s.closeTaskModal);
   const goToSource = useCallback(() => {
@@ -42,8 +45,10 @@ export default function TaskSourceRow({ task, onNavigate }: { task: Task; onNavi
       </div>
     );
   }
-  const sender = source?.senderName ?? "";
-  const text = source?.content ?? formatMessage({ id: "task.source.unloaded" });
+  const sender = hiddenForMe ? "" : source?.senderName ?? "";
+  const text = hiddenForMe
+    ? formatMessage({ id: "message.deleted.forMeOnly" })
+    : source?.content ?? formatMessage({ id: "task.source.unloaded" });
   return (
     <div className="mt-3 flex items-start gap-4 text-callout" data-testid="task-modal-source">
       <span className="w-28 shrink-0 pt-1.5 text-footnote font-medium text-foreground-hint">

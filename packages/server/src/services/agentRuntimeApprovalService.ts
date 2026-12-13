@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 // antiproton held-call approvals, Raft's side (docs/contracts/hosted-agent-approvals.md;
 // the contract: botiverse/antiproton docs/raft-approvals.md).
 //
@@ -13,7 +14,7 @@
 //   covers lost hints;
 // - one agent_runtime_approvals row per hold keeps what the cards show; its
 //   state only moves forward and antiproton stays the source of truth;
-// - the cards: the agent's owner (an assistant's owner, else its creator) while they are on the server,
+// - the cards: the agent's owner (its human creator) while they are on the server,
 //   else every human server owner and admin, one card each in their DM with
 //   the agent, all for the same row. Whoever decides first wins and every
 //   card shows how it ended;
@@ -320,7 +321,6 @@ interface HostedAgent {
   serverId: string;
   name: string;
   displayName: string | null;
-  assistantOwnerUserId: string | null;
   creatorType: "user" | "agent" | null;
   creatorId: string | null;
 }
@@ -330,13 +330,16 @@ const hostedAgentColumns = {
   serverId: agents.serverId,
   name: agents.name,
   displayName: agents.displayName,
-  assistantOwnerUserId: agents.assistantOwnerUserId,
   creatorType: agents.creatorType,
   creatorId: agents.creatorId,
 };
 const LIVE_PROVISION_STATES = ["provisioning", "active", "failed"] as const;
 
-/** A live agent of this server provisioned at antiproton on `target`; null for anything else (another server's, a computer agent, deleted). */
+/**
+ * A live agent of this server provisioned at antiproton on `target`; null for anything else (another
+ * server's, a computer agent, deleted, or a leftover personal assistant: #proj-assistant:#41, it gets
+ * nothing, so its holds reach no card, owners and admins included, and can't be decided here).
+ */
 async function hostedAgent(target: AgentRuntimeProviderTarget, raftAgentId: string, raftServerId: string): Promise<HostedAgent | null> {
   if (!UUID.test(raftAgentId) || !UUID.test(raftServerId)) return null;
   const [row] = await getDb().select(hostedAgentColumns).from(agents)
@@ -345,6 +348,7 @@ async function hostedAgent(target: AgentRuntimeProviderTarget, raftAgentId: stri
       eq(agents.id, raftAgentId.toLowerCase()),
       eq(agents.serverId, raftServerId.toLowerCase()),
       isNull(agents.deletedAt),
+      isNull(agents.assistantOwnerUserId),
       eq(agentRuntimeProvisions.provider, "antiproton"),
       eq(agentRuntimeProvisions.providerTarget, target),
       inArray(agentRuntimeProvisions.state, [...LIVE_PROVISION_STATES]),
@@ -361,7 +365,7 @@ async function memberRole(serverId: string, userId: string): Promise<"owner" | "
   return row?.role ?? null;
 }
 
-/** The agent's owner while they are on its server (mcpAgentOwnerUserId: an assistant's owner, else the human who created it); else null. */
+/** The agent's owner while they are on its server (mcpAgentOwnerUserId: the human who created it); else null. */
 async function presentOwnerId(agent: HostedAgent): Promise<string | null> {
   const ownerId = mcpAgentOwnerUserId(agent);
   return ownerId && await memberRole(agent.serverId, ownerId) ? ownerId : null;
@@ -1026,9 +1030,10 @@ export async function reconcileApprovals(input: { target: AgentRuntimeProviderTa
   if (!config) return null;
   const db = getDb();
   const now = new Date();
+  const leaseUntil = new Date(now.getTime() + RECONCILE_LEASE_MS);
   await db.insert(agentRuntimeApprovalSync).values({ providerTarget: input.target }).onConflictDoNothing();
   const [leased] = await db.update(agentRuntimeApprovalSync)
-    .set({ leaseUntil: new Date(now.getTime() + RECONCILE_LEASE_MS), updatedAt: now })
+    .set({ leaseUntil, updatedAt: now })
     .where(and(eq(agentRuntimeApprovalSync.providerTarget, input.target), or(isNull(agentRuntimeApprovalSync.leaseUntil), lt(agentRuntimeApprovalSync.leaseUntil, now))))
     .returning({ watermark: agentRuntimeApprovalSync.watermark });
   if (!leased) return null;
@@ -1039,44 +1044,46 @@ export async function reconcileApprovals(input: { target: AgentRuntimeProviderTa
   let failed = 0;
   let errorCode: string | null = null;
   try {
-    const since = watermark ? new Date(watermark.getTime() - RECONCILE_OVERLAP_MS) : null;
-    let cursor: string | null = null;
-    do {
-      const query = new URLSearchParams({ limit: String(RECONCILE_PAGE_LIMIT) });
-      if (since) query.set("updatedSince", since.toISOString());
-      if (cursor) query.set("cursor", cursor);
-      const res: ProviderCallResult = await providerRequest(config.provider, "GET", `/provision/approvals?${query.toString()}`);
-      if (res.kind !== "response") { errorCode = `network_${res.code}`; break; }
-      if (res.status !== 200) { errorCode = `http_${res.status}`; break; }
-      const body = res.body as { approvals?: unknown; nextCursor?: unknown } | null;
-      for (const item of parseItems(body?.approvals)) {
-        rows += 1;
-        const changed = item.updatedAt ? new Date(item.updatedAt) : null;
-        try {
-          const agent = await hostedAgent(input.target, item.raftAgentId, item.raftServerId);
-          if (agent) await applyProviderItem(input.target, agent, item, { io: input.io });
-        } catch (err) {
-          failed += 1;
-          logFailure("reconcile row", err);
-          // A recent row holds the watermark here so the next run retries it; an old one is passed.
-          if (!changed || changed.getTime() > now.getTime() - RECONCILE_FAILED_ROW_GRACE_MS) blocked = true;
-          continue;
+    try {
+      const since = watermark ? new Date(watermark.getTime() - RECONCILE_OVERLAP_MS) : null;
+      let cursor: string | null = null;
+      do {
+        const query = new URLSearchParams({ limit: String(RECONCILE_PAGE_LIMIT) });
+        if (since) query.set("updatedSince", since.toISOString());
+        if (cursor) query.set("cursor", cursor);
+        const res: ProviderCallResult = await providerRequest(config.provider, "GET", `/provision/approvals?${query.toString()}`);
+        if (res.kind !== "response") { errorCode = `network_${res.code}`; break; }
+        if (res.status !== 200) { errorCode = `http_${res.status}`; break; }
+        const body = res.body as { approvals?: unknown; nextCursor?: unknown } | null;
+        for (const item of parseItems(body?.approvals)) {
+          rows += 1;
+          const changed = item.updatedAt ? new Date(item.updatedAt) : null;
+          try {
+            const agent = await hostedAgent(input.target, item.raftAgentId, item.raftServerId);
+            if (agent) await applyProviderItem(input.target, agent, item, { io: input.io });
+          } catch (err) {
+            failed += 1;
+            logFailure("reconcile row", err);
+            // A recent row holds the watermark here so the next run retries it; an old one is passed.
+            if (!changed || changed.getTime() > now.getTime() - RECONCILE_FAILED_ROW_GRACE_MS) blocked = true;
+            continue;
+          }
+          if (!blocked && changed && (!watermark || changed > watermark)) watermark = changed;
         }
-        if (!blocked && changed && (!watermark || changed > watermark)) watermark = changed;
-      }
-      pages += 1;
-      cursor = typeof body?.nextCursor === "string" && body.nextCursor ? body.nextCursor : null;
-    } while (cursor && pages < RECONCILE_MAX_PAGES);
-  } catch (err) {
-    errorCode = "internal_error";
-    logFailure("reconcile", err);
+        pages += 1;
+        cursor = typeof body?.nextCursor === "string" && body.nextCursor ? body.nextCursor : null;
+      } while (cursor && pages < RECONCILE_MAX_PAGES);
+    } catch (err) {
+      errorCode = "internal_error";
+      logFailure("reconcile", err);
+    }
+    await resendDeliveryReports(input.target).catch((err) => logFailure("delivery resend", err));
+    await sweepOpenHolds(input.target, input.io);
   } finally {
     await db.update(agentRuntimeApprovalSync)
       .set({ watermark, leaseUntil: null, lastRunAt: now, lastErrorCode: errorCode ?? (failed > 0 ? "row_failed" : null), updatedAt: new Date() })
-      .where(eq(agentRuntimeApprovalSync.providerTarget, input.target));
+      .where(and(eq(agentRuntimeApprovalSync.providerTarget, input.target), eq(agentRuntimeApprovalSync.leaseUntil, leaseUntil)));
   }
-  await resendDeliveryReports(input.target).catch((err) => logFailure("delivery resend", err));
-  await sweepOpenHolds(input.target, input.io);
   return { pages, rows, failed };
 }
 
@@ -1121,7 +1128,9 @@ const RECONCILE_INTERVAL_MS = 5 * 60_000;
 export function startAgentRuntimeApprovalWorker(input: { io?: SocketServer | null } = {}): { stop(): void } {
   // Read the configuration now, so a refused hint key value is logged at start.
   configuredApprovalTargets();
+  const ready = primaryJobReady();
   const run = () => {
+    if (!ready()) return;
     for (const target of configuredApprovalTargets()) {
       void reconcileApprovals({ target, io: input.io }).catch((err) => logFailure("reconcile", err));
     }

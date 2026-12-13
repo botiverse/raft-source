@@ -1,11 +1,11 @@
 import { setActivityRealtimeIO } from "../../services/activityRealtime";
+import { cancelPendingBadgeSnapshots, setBadgeEventsIO } from "../../services/notifications/badgeEvents";
 import { setObjectWatchRealtimeIO } from "../../services/objectWatchRealtime";
 import { setListChangedRealtimeIO } from "../../services/listChangedRealtime";
 import { setJointHumanReadRealtimeIO } from "../../services/jointHumanReadRealtime";
 import { configureJointHostSideArchiveEffects } from "../../services/jointHostSideArchive";
 import { onConversationsRead } from "../../services/notifications/retraction";
 import { createServer } from "node:http";
-import type { PublicSearchServiceBucketStore, PublicSearchServiceKeySource } from "../../lib/publicSearchServiceAccess";
 import type { OpsCpuProfileDeps } from "../../routes/opsCpuProfile";
 import express from "express";
 import type { RequestHandler } from "express";
@@ -22,9 +22,11 @@ import * as agentActivityLogService from "../../services/agentActivityLogService
 import type { AgentOrchestrator, AgentStartDispatchResult, MachineMigrationTransportState } from "../../services/agentOrchestrator";
 import type { AttachmentUploadSessionService } from "../../routes/attachmentUploadSessions";
 import type { SlackBridgeRouteDependencies } from "../../routes/slackBridge";
+import type { FeishuBridgeRouteDependencies } from "../../routes/feishuBridge";
 
 type StubAgentOrchestrator = {
   deliverMessage: () => Promise<void>;
+  codexRealtimeCapable: (machineId: string | null) => Promise<boolean>;
   deliverMessagesOnChannel: (channelId: string, deliveries: ReadonlyArray<{ agentId: string; message: unknown; options?: unknown }>) => Array<Promise<unknown>>;
   purgeAgentInboxForChannels: (agentId: string, channelIds: readonly string[], reason?: string) => Promise<{ localRemovedCount: number; machineSent: boolean }>;
   loadDeliveryGates: () => Promise<null>;
@@ -49,6 +51,8 @@ type StubAgentOrchestrator = {
   listTurnSummaries: (agentId: string, options?: { limit?: number; before?: { endedAt: number; id: string } }) => Promise<{ summaries: never[] }>;
   getRunningTurn: (agentId: string, afterMs: number | null) => Promise<null>;
   getLiveActivityObservedAtMs: (agentId: string) => Promise<number | null>;
+  /** App Installation Directory `activity` (#proj-runtime:#129): no live reading in the stub unless a test says so. */
+  readLiveActivities: (targets: ReadonlyArray<{ id: string; machineId: string | null }>) => Promise<Map<string, "busy" | "idle" | "unknown">>;
   getMachineStatus: (machineId: string) => Promise<"online" | "offline">;
   getMachineStatusVersion: (machineId: string) => Promise<number>;
   getMachineDaemonVersion: (machineId: string) => string | null;
@@ -145,7 +149,10 @@ function createAgentOrchestratorStub(): StubAgentOrchestrator {
     listTurnSummaries: async () => ({ summaries: [] }),
     getRunningTurn: async () => null,
     getLiveActivityObservedAtMs: async () => null,
+    readLiveActivities: async (targets) => new Map(targets.map((target) => [target.id, "unknown" as const])),
     getMachineStatus: async () => "offline",
+    // No Computer advertises Codex Realtime voice unless a test says so.
+    codexRealtimeCapable: async () => false,
     getMachineStatusVersion: async () => 0,
     getMachineDaemonVersion: () => null,
     // The machine list's upgrade policy reads the clock for a Computer row.
@@ -172,6 +179,7 @@ function createAgentOrchestratorStub(): StubAgentOrchestrator {
 }
 
 export type TestAppOptions = {
+  beforePrimaryRoutes?: RequestHandler;
   /** Standalone harness routes only; never mounted by the production app. */
   beforeApp?: RequestHandler;
   clock?: { now(): Date };
@@ -179,6 +187,8 @@ export type TestAppOptions = {
   attachmentUploadSessionService?: AttachmentUploadSessionService;
   slackBridge?: SlackBridgeRouteDependencies;
   slackBridgeFactory?: () => SlackBridgeRouteDependencies | Promise<SlackBridgeRouteDependencies>;
+  /** The Feishu bridge's settings API (routes/feishuBridge.ts), built when the app is. */
+  feishuBridgeFactory?: () => FeishuBridgeRouteDependencies | null | Promise<FeishuBridgeRouteDependencies | null>;
   skipAuthRateLimit?: boolean;
   /**
    * Idle keep-alive for the HTTP server; Node's default (5s) when absent. The
@@ -196,6 +206,8 @@ export type TestAppOptions = {
   enforceProductFeedbackRateLimit?: boolean;
   /** Enforce the question-card answer limit at this many an hour (skipped otherwise). */
   questionAnswerRateLimitMax?: number;
+  /** Enforce the per-person GET /api/me/badge limit at this many a minute (skipped otherwise). */
+  badgeReadRateLimitMax?: number;
   /** Enforce the OAuth identity endpoints' limits: this many a minute per access token (skipped otherwise)... */
   oauthIdentityTokenRateLimitMax?: number;
   /** ...and this many invalid tokens per IP (default 200). */
@@ -210,8 +222,6 @@ export type TestAppOptions = {
   oauthInstallationInvalidClientRateLimitMax?: number;
   /** Enforce the per-client limit on `GET /api/oauth/account-logins/:sub` at this many a minute (skipped otherwise). */
   oauthAccountLoginStatusRateLimitMax?: number;
-  publicSearchKeySource?: PublicSearchServiceKeySource;
-  publicSearchBucketStore?: PublicSearchServiceBucketStore;
   opsCpuProfile?: Partial<OpsCpuProfileDeps>;
 };
 
@@ -227,9 +237,12 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
   const slackBridge = opts.slackBridgeFactory
     ? await opts.slackBridgeFactory()
     : opts.slackBridge;
+  const feishuBridge = opts.feishuBridgeFactory ? await opts.feishuBridgeFactory() : null;
   const app = createApp({
+    beforePrimaryRoutes: opts.beforePrimaryRoutes,
     attachmentUploadSessionService: opts.attachmentUploadSessionService,
     slackBridge,
+    feishuBridge,
     testHarness: {
       skipAuthRateLimit: opts.skipAuthRateLimit ?? false,
       enforceMessageRateLimit: opts.enforceMessageRateLimit,
@@ -237,6 +250,7 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
       appRateLimitMax: opts.appRateLimitMax,
       enforceProductFeedbackRateLimit: opts.enforceProductFeedbackRateLimit,
       questionAnswerRateLimitMax: opts.questionAnswerRateLimitMax,
+      badgeReadRateLimitMax: opts.badgeReadRateLimitMax,
       oauthIdentityTokenRateLimitMax: opts.oauthIdentityTokenRateLimitMax,
       oauthIdentityInvalidTokenRateLimitMax: opts.oauthIdentityInvalidTokenRateLimitMax,
       appInstallationReadRateLimitMax: opts.appInstallationReadRateLimitMax,
@@ -244,8 +258,6 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
       oauthInstallationClientRateLimitMax: opts.oauthInstallationClientRateLimitMax,
       oauthInstallationInvalidClientRateLimitMax: opts.oauthInstallationInvalidClientRateLimitMax,
       oauthAccountLoginStatusRateLimitMax: opts.oauthAccountLoginStatusRateLimitMax,
-      publicSearchKeySource: opts.publicSearchKeySource,
-      publicSearchBucketStore: opts.publicSearchBucketStore,
       opsCpuProfile: opts.opsCpuProfile,
     },
   });
@@ -261,6 +273,7 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
 
   app.set("io", io);
   setActivityRealtimeIO(io);
+  setBadgeEventsIO(io);
   setObjectWatchRealtimeIO(io);
   setListChangedRealtimeIO(io);
   setJointHumanReadRealtimeIO(io, (userId, serverId, scopes) => onConversationsRead(io, userId, serverId, scopes));
@@ -287,6 +300,7 @@ export async function createTestApp(port = 0, opts: TestAppOptions = {}) {
           });
         } finally {
           configureJointHostSideArchiveEffects(null);
+          cancelPendingBadgeSnapshots();
           agentOrchestrator.shutdown();
         }
       });

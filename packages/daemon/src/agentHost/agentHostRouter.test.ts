@@ -7,6 +7,7 @@ import type { AgentStartAcceptance } from "../agentStartDispatchProjection";
 import { getDriver, registeredRuntimeIds } from "../drivers/index";
 import { NON_RETRYABLE_SPAWN_FAILURE_REASONS, UNCOUNTED_SPAWN_FAILURE_REASONS } from "@botiverse/raft-shared";
 import { installationSetupUserMessage, OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
+import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
 import { classifySpawnFailure, startFailureActivity } from "../spawnFailureClassification";
 import { SpecHandbacks } from "../specHandbacks";
 import { ServerStartLedgerService } from "../serverStartLedgerService";
@@ -92,6 +93,25 @@ class FakeOar {
   sideAskResult: { outcome: "answered" | "unsupported_runtime" | "agent_not_running"; text?: string } = { outcome: "answered", text: "oar" };
   async sideAsk(request: { agentId: string; kind: string }) { this.sideAskCalls.push({ agentId: request.agentId, kind: request.kind }); return this.sideAskResult; }
   stopSideAsk(agentId: string) { this.stoppedSideAsks.push(agentId); }
+  readonly codexRealtimeStarts: Array<{ agentId: string; callId: string }> = [];
+  readonly codexRealtimeStops: Array<{ agentId: string; callId: string }> = [];
+  readonly codexRealtimeAllStops: Array<string | undefined> = [];
+  codexRealtimeActive = new Set<string>();
+  async startCodexRealtime(request: { agentId: string; callId: string }) {
+    this.codexRealtimeStarts.push({ agentId: request.agentId, callId: request.callId });
+    this.codexRealtimeActive.add(request.agentId);
+    return { outcome: "ready" as const, sdp: "v=0\r\n", realtimeSessionId: "rt-1" };
+  }
+  stopCodexRealtime(request: { agentId: string; callId: string }) {
+    this.codexRealtimeStops.push({ agentId: request.agentId, callId: request.callId });
+    this.codexRealtimeActive.delete(request.agentId);
+  }
+  stopCodexRealtimeForAgent(agentId: string) { this.codexRealtimeActive.delete(agentId); }
+  stopAllCodexRealtime(reason?: string) {
+    this.codexRealtimeAllStops.push(reason);
+    this.codexRealtimeActive.clear();
+  }
+  codexRealtimeRunning(agentId: string) { return this.codexRealtimeActive.has(agentId); }
   reportDroppedAppEvents(agentId: string, launchId: string | null, reason: string, eventIds: readonly string[]): void {
     this.droppedReports.push({ agentId, launchId, reason, eventIds });
   }
@@ -277,7 +297,7 @@ async function rejectsOarOnly(promise: Promise<unknown>): Promise<OarOnlyStartEr
 
 test("structure: every OAR-only driver has an OAR launch, and its spawn is never a way to run it", () => {
   const oarOnly = registeredRuntimeIds().filter((id) => getDriver(id).oarOnly);
-  assert.deepEqual(oarOnly.sort(), ["codex", "dsh", "qoder", "qwen"]);
+  assert.deepEqual(oarOnly.sort(), ["bottega", "codex", "devin", "dsh", "muse", "pi", "qoder", "qwen"]);
   for (const id of oarOnly) {
     assert.ok(OAR_HOSTED_RUNTIMES.has(id), `${id} is launched by the OAR host`);
     assert.throws(() => getDriver(id).spawn({} as never), /runs only on the OAR host/);
@@ -352,6 +372,28 @@ test("task #113: a launch preparation's own refusal (a Codex access mode this Co
   const classified = classifySpawnFailure(error);
   assert.equal(classified.reason, "runtime_config_invalid");
   assert.equal(classified.userMessage, text);
+});
+
+test("OAR-only launch version-too-old refusals preserve runtime_version_too_old", async () => {
+  const { legacy, oar, hosts } = router();
+  const tooOld = new RuntimeVersionTooOldError({
+    runtimeId: "pi",
+    displayName: "Pi",
+    actualVersion: "1.2.0",
+    testedGoodVersion: "1.4.0",
+  });
+  const refused = oarOnlyFallback("error:RuntimeVersionTooOldError", { cause: tooOld });
+  oar.outcome = refused.outcome;
+  await assert.rejects(
+    hosts.startAgent("agent-1", oarOnlyConfig({ runtime: "pi" }), undefined, undefined, undefined, "launch-1"),
+    (err: unknown) => {
+      assert.equal(err, tooOld);
+      assert.equal(classifySpawnFailure(err).reason, "runtime_version_too_old");
+      return true;
+    },
+  );
+  assert.deepEqual(legacy.calls, []);
+  assert.equal(refused.settled(), false);
 });
 
 test("OAR's installation setup refusals fail the start as runtime_config_invalid (not retried), in words per code; held deliveries are not taken", async () => {
@@ -521,6 +563,19 @@ test("an OAR-only undecided runtime_not_found verdict (probe_timeout) preserves 
   assert.equal(classified.lookupReason, "lookup_timed_out");
   assert.match(classified.userMessage, /did not finish within 5000 ms/);
   assert.doesNotMatch(classified.userMessage, /is not installed/);
+});
+
+test("#proj-runtime:#149: an OAR-only confirmed probe-vocabulary miss (not_installed) still maps to the runtime-specific not-installed message", async () => {
+  const { oar, hosts } = router();
+  const missingErr = new RuntimeExecutableNotFoundError({
+    runtimeId: "qwen",
+    reason: "not_installed",
+    message: "Qwen Code CLI (qwen) was not found on this computer",
+  });
+  oar.outcome = oarOnlyFallback("error:RuntimeExecutableNotFoundError", { cause: missingErr }).outcome;
+  const error = await rejectsOarOnly(hosts.startAgent("agent-1", oarOnlyConfig(), undefined, undefined, undefined, "launch-1"));
+  assert.equal(error.spawnFailureCode, "runtime_not_found");
+  assert.match(error.userMessage, /Qwen Code is not installed on this Computer/);
 });
 
 // #wg-rbac:#27: an OAR-only start no host runs drops its config; the runner
@@ -875,5 +930,133 @@ test("server wake: OAR failures that never reach the legacy host keep it taken (
     await assert.rejects(hosts.startAgent("agent-1", cfg, undefined, undefined, undefined, "launch-1"));
     assert.deepEqual(legacyTook, []);
     assert.equal(ledger.takePendingServerWake("agent-1"), undefined);
+  }
+});
+
+test("recovery grant: restored before legacy fallback when OAR admitted and handed back, never when refused at gate", async () => {
+  const restored: unknown[] = [];
+  const legacyCalls: unknown[] = [];
+  const legacy = new FakeLegacy();
+  legacy.startAgent = (async (...args: unknown[]) => {
+    legacyCalls.push(args[11]);
+    return "started";
+  }) as FakeLegacy["startAgent"];
+  const oar = new FakeOar();
+  const hosts = new AgentHostRouter(legacy as unknown as LegacyAgentHost, oar as unknown as OarAgentHost, {
+    specHandbacks: { forget: () => {} },
+    recordEvent: () => {},
+    settleNotSpawned: () => {},
+    releaseUnusedCredential: () => {},
+    restoreRecoveryGrant: (grant) => { restored.push(grant); },
+  });
+
+  const grant = { grantId: "g-fallback", agentId: "agent-1", launchId: "launch-1" } as never;
+  oar.outcome = {
+    kind: "fallback",
+    reason: "open_failed:Error",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-1", wakeMessageTransient: false, recoveryGrant: grant, claimedConnectionEpochId: null },
+    held: [],
+    spentRecoveryGrant: grant,
+  };
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-1", undefined, undefined, undefined, undefined, undefined, grant);
+  assert.deepEqual(restored, [grant], "spent grant restored before forwarding to legacy");
+  assert.deepEqual(legacyCalls, [grant]);
+
+  restored.length = 0;
+  legacyCalls.length = 0;
+  oar.outcome = {
+    kind: "fallback",
+    reason: "start_refused",
+    request: { agentId: "agent-1", config: config(), launchId: "launch-2", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+    held: [],
+    refusal: { reason: "terminal_failure_needs_manual", detail: "needs a manual start" },
+    spentRecoveryGrant: grant,
+  };
+  await hosts.startAgent("agent-1", config(), undefined, undefined, undefined, "launch-2", undefined, undefined, undefined, undefined, undefined, grant);
+  assert.deepEqual(restored, [], "a refused start never restores its grant");
+  assert.deepEqual(legacyCalls, [null]);
+});
+
+test("AgentHostRouter delegates Codex Realtime WebRTC calls to OAR when OAR owns the agent and returns agent_not_running otherwise (#oar-raft:#97)", async () => {
+  const { oar, hosts } = router();
+  assert.deepEqual(
+    await hosts.startCodexRealtime({
+      type: "agent:codex-realtime:start",
+      agentId: "agent-1",
+      requestId: "req-1",
+      callId: "call-1",
+      sdp: "v=0\r\n",
+    }),
+    { outcome: "agent_not_running" },
+  );
+  assert.deepEqual(oar.codexRealtimeStarts, []);
+
+  oar.owned.add("agent-1");
+  assert.deepEqual(
+    await hosts.startCodexRealtime({
+      type: "agent:codex-realtime:start",
+      agentId: "agent-1",
+      requestId: "req-2",
+      callId: "call-2",
+      sdp: "v=0\r\n",
+    }),
+    { outcome: "ready", sdp: "v=0\r\n", realtimeSessionId: "rt-1" },
+  );
+  assert.equal(hosts.codexRealtimeRunning("agent-1"), true);
+
+  hosts.stopCodexRealtime({ type: "agent:codex-realtime:stop", agentId: "agent-1", callId: "call-2" });
+  assert.deepEqual(oar.codexRealtimeStops, [{ agentId: "agent-1", callId: "call-2" }]);
+  assert.equal(hosts.codexRealtimeRunning("agent-1"), false);
+
+  hosts.stopAllCodexRealtime("computer_disconnected");
+  assert.deepEqual(oar.codexRealtimeAllStops, ["computer_disconnected"]);
+});
+
+test("AgentHostRouter records prelaunchRoute declines as stage oar_prelaunch_route (not oar_fallback) and routes supports() claude_version_unsupported directly to legacy (#raft-feature-flag:#85)", async () => {
+  // 1. Synchronous supports() rejection: never enters OAR, traces stage="start" + fallback_reason="claude_version_unsupported".
+  {
+    const { legacy, oar, traces, hosts } = router();
+    oar.support = { ok: false, reason: "claude_version_unsupported" };
+    const outcome = await hosts.startAgent("agent-1", config({ runtime: "claude" }), undefined, undefined, undefined, "launch-1");
+    assert.equal(outcome, "started");
+    assert.equal(oar.started.length, 0, "supports() rejection must never call oar.start");
+    assert.equal(legacy.calls.length, 1);
+    assert.deepEqual(traces, [{
+      agentId: "agent-1",
+      launchId: "launch-1",
+      runtime: "claude",
+      requested: "oar",
+      host: "legacy",
+      stage: "start",
+      session_id_present: true,
+      fallback_reason: "claude_version_unsupported",
+    }]);
+  }
+
+  // 2. Async prelaunchRoute decline (e.g. boot pending detection or custom command): routes to legacy under stage="oar_prelaunch_route", never "oar_fallback".
+  {
+    const { legacy, oar, traces, hosts } = router();
+    const claudeCfg = config({ runtime: "claude" });
+    oar.outcome = {
+      kind: "fallback",
+      reason: "claude_version_unsupported",
+      prelaunchRoute: true,
+      request: { agentId: "agent-1", config: claudeCfg, launchId: "launch-2", wakeMessageTransient: false, recoveryGrant: null, claimedConnectionEpochId: null },
+      held: [],
+    };
+    const outcome = await hosts.startAgent("agent-1", claudeCfg, undefined, undefined, undefined, "launch-2");
+    assert.equal(outcome, "started");
+    assert.equal(legacy.calls.length, 1);
+    assert.equal(traces.some((t) => t.stage === "oar_fallback"), false, "prelaunchRoute must not trace stage=oar_fallback");
+    assert.deepEqual(traces.at(-1), {
+      agentId: "agent-1",
+      launchId: "launch-2",
+      runtime: "claude",
+      requested: "oar",
+      host: "legacy",
+      stage: "oar_prelaunch_route",
+      session_id_present: true,
+      fallback_reason: "claude_version_unsupported",
+    });
   }
 });

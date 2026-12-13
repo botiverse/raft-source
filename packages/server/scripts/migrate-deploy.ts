@@ -10,7 +10,9 @@ import "dotenv/config";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle, NodePgSession } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import {
@@ -20,7 +22,7 @@ import {
   runMigrationPhases,
   TRANSACTION_TIMEOUT_SQLSTATE,
 } from "../src/db/migrationPhases";
-import { classifyAppliedCountError, extractPgError, runDeployMigrations, sanitizeLogField } from "../src/db/migrateDeploy";
+import { clusterReaderPredicate, trustedReaderPredicate, classifyAppliedCountError, extractPgError, runDeployMigrations, sanitizeLogField } from "../src/db/migrateDeploy";
 
 const migrationsFolder =
   process.env.MIGRATIONS_FOLDER ??
@@ -81,10 +83,44 @@ async function main(): Promise<void> {
   try {
     await client.connect();
     const db = drizzle(client);
+    const rawReaders = process.env.SERVER_MIGRATION_TRUSTED_READER_LOGINS;
+    let trustedReaders: string[] = [];
+    if (rawReaders) {
+      try {
+        trustedReaders = JSON.parse(rawReaders);
+        if (!Array.isArray(trustedReaders) || !trustedReaders.every((name) =>
+          typeof name === "string" && name.length > 0 && Buffer.byteLength(name) <= 63 &&
+          !/[\u0000-\u001f\u007f]/u.test(name))) throw new Error();
+      } catch {
+        console.error("[MIGRATION_FAILED] SERVER_MIGRATION_TRUSTED_READER_LOGINS must be a JSON array of role names");
+        throw new Error("Invalid trusted reader logins");
+      }
+    }
+    if (trustedReaders.length) {
+      const names = JSON.stringify(trustedReaders);
+      await client.query("SELECT set_config('raft.migration_trusted_readers', $1, false)", [names]);
+      console.info(`[MIGRATION_TRUSTED_READER_LOGINS] ${names}`);
+    }
     const migrateAndReport = async (folder: string) => {
       migrationReports.length = 0;
       try {
-        await migrate(db, { migrationsFolder: folder });
+        const config = { migrationsFolder: folder };
+        if (trustedReaders.length === 0) {
+          await migrate(db, config);
+        } else {
+          const migrations = readMigrationFiles(config);
+          for (const migration of migrations) {
+            // Pin the exception to the exact 0870/0877 guards. Drizzle journals
+            // the canonical file hash, also used by release-QA hydration.
+            if (migration.hash !== "640022da2c3f4298164de3d62ba358a9040794efba99f8be5bfbc9dd8c987127" &&
+                migration.hash !== "390b72cb21f60a14e1c420cf5d86f3bc9425965e977a7522bc7e00080e68ea90") continue;
+            migration.sql = migration.sql.map((statement) => statement.replace(
+              clusterReaderPredicate, trustedReaderPredicate,
+            ));
+          }
+          const dialect = new PgDialect();
+          await dialect.migrate(migrations, new NodePgSession(client, dialect, undefined), config);
+        }
       } catch (error) {
         migrationReports.length = 0;
         throw error;

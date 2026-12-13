@@ -1,14 +1,17 @@
 import { useCallback, useRef } from "react";
+import { useIntl } from "react-intl";
 import { artifactLinkId } from "@botiverse/raft-shared";
 import type { ArtifactId } from "@botiverse/raft-shared";
 import type { Dispatch, RefObject, MouseEvent as ReactMouseEvent, SetStateAction } from "react";
 import type { Location, NavigateFunction } from "react-router-dom";
-import { capturePointAnchor } from "../../components/ui/popupAnchor";
+import { capturePointAnchor, ignoreOpeningRightRelease } from "../../components/ui/popupAnchor";
 import type { PopupAnchorTarget } from "../../components/ui/popupAnchor";
 import { useMobileBack } from "../../hooks/useAppNavigate";
 import { ARTIFACT_OPEN_PARAM } from "../../apps/artifacts";
 import type { useAppNavigate } from "../../hooks/useAppNavigate";
 import { useChannelStore } from "../../store/channelStore";
+import { useOpenAgentLounge } from "../../components/agent/agentLounge";
+import { resolveAgentLounge } from "../../components/agent/loungeTargets";
 import { formatSearchOpenParam, useSearchContentStore } from "../../store/searchContentStore";
 import { useSearchHitMarkStore } from "../../store/searchHitMarkStore";
 import type { SearchHitAnchor } from "../../store/searchHitMarkStore";
@@ -22,6 +25,8 @@ import type { MessageSearchResult } from "./searchResultTypes";
 import type { SearchScopeTarget } from "./searchScope";
 import { handOffFocusToComposer } from "./searchComposerHandoff";
 import { lastOpenedResultKeys } from "./searchSnapshot";
+import { taskObjectRef } from "../../components/task/openTaskObject";
+import { openObject } from "../../workspace/openObject";
 
 export interface SearchChannelContextMenuState {
   result: SearchEntityRecord;
@@ -90,6 +95,8 @@ export function useSearchResultActions({
 }) {
   const openDM = useChannelStore((s) => s.openDM);
   const openUserDM = useChannelStore((s) => s.openUserDM);
+  const openAgentLounge = useOpenAgentLounge();
+  const { formatMessage } = useIntl();
 
   // A conversation's own search goes back to the conversation.
   const scopePath = scope && slug ? `/s/${slug}/${scope.kind}/${scope.id}` : null;
@@ -169,15 +176,15 @@ export function useSearchResultActions({
   // joint channel (the dialog resolves a joint task's local conversation).
   const openTaskConversationHit = useCallback((result: MessageSearchResult) => {
     if (!result.taskId) return;
-    useThreadStore.getState().openTaskConversation({
+    openObject(taskObjectRef({
       taskId: result.taskId,
-      parentChannelId: result.parentChannelId,
+      channelId: result.parentChannelId,
       conversationChannelId: directTaskConversationChannelId({
         conversationChannelId: result.channelId,
         channelType: result.parentChannelType,
       }),
       focusedMessageId: result.id,
-    });
+    }), { from: "list", list: "search" });
   }, []);
 
   // Task #83: the opened message marks the query's words in its conversation
@@ -279,6 +286,16 @@ export function useSearchResultActions({
       openSearchContent({ kind: "machine", id: result.machineId });
       return;
     }
+    if (result.type === "agentLounge" && result.agentId) {
+      // Opened (made the first time) when this client doesn't hold it; a failure says so and stays.
+      const lounge = await resolveAgentLounge(result.agentId, formatMessage);
+      if (!lounge) return;
+      if (!slot || slot.kind !== "channel" || slot.id !== lounge.id) {
+        closeThread();
+      }
+      openSearchContent({ kind: "channel", id: lounge.id });
+      return;
+    }
     try {
       if (result.type === "agentDm" && result.agentId) {
         const dmChannel = result.channelId
@@ -314,7 +331,7 @@ export function useSearchResultActions({
         nav.toHuman(result.userId);
       }
     }
-  }, [closeThread, nav, openDM, openUserDM, openSearchContent, rememberCurrentSearchQuery, rememberSearchEntityOpen, slug, slot, syncSelectedKey]);
+  }, [closeThread, formatMessage, nav, openDM, openUserDM, openSearchContent, rememberCurrentSearchQuery, rememberSearchEntityOpen, slug, slot, syncSelectedKey]);
 
   const openResultInChat = useCallback(async (result: MessageSearchResult) => {
     if (!slug) return;
@@ -372,6 +389,10 @@ export function useSearchResultActions({
       nav.toComputer(result.machineId);
       return;
     }
+    if (result.type === "agentLounge" && result.agentId) {
+      await openAgentLounge(result.agentId);
+      return;
+    }
     try {
       if (result.type === "agentDm" && result.agentId) {
         const dmChannel = result.channelId
@@ -399,7 +420,7 @@ export function useSearchResultActions({
         nav.toHuman(result.userId);
       }
     }
-  }, [closeSearchContent, closeThread, nav, openDM, openUserDM, rememberCurrentSearchQuery, rememberSearchEntityOpen, slug, syncSelectedKey]);
+  }, [closeSearchContent, closeThread, nav, openAgentLounge, openDM, openUserDM, rememberCurrentSearchQuery, rememberSearchEntityOpen, slug, syncSelectedKey]);
 
   // The ⌘K overlay and a conversation's own search have no col-3 preview: a
   // hit opens in the conversation.
@@ -504,6 +525,7 @@ export function useSearchResultActions({
   ) => {
     event.preventDefault();
     event.stopPropagation();
+    ignoreOpeningRightRelease(event.clientX, event.clientY);
     setChannelContextMenu({
       result,
       anchor: capturePointAnchor(

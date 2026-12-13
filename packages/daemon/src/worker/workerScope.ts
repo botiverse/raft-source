@@ -46,7 +46,7 @@ import {
   type DaemonApiRouteKey,
 } from "@botiverse/raft-shared";
 import { formatProxyVisibleMessageTarget } from "../agentVisibleDeliveryLedger";
-import { requestTargetKey, scopeOf, type DelegationObject } from "./delegationTable";
+import { objectName, requestTargetKey, scopeOf, type DelegationObject } from "./delegationTable";
 import type { WorkerHeldConversation, WorkerUnnamedCommand } from "./workerText";
 import {
   parentChangesDelegatedText,
@@ -148,6 +148,10 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   messageReactionAdd: { allow: "react" },
   messageReactionRemove: { allow: "react" },
   messageCardUpdate: { deny: "post" },
+  // #proj-chat:#56: not a Worker's yet. Its credential is its parent's, so a rule here must hold it to messages it sent in its object.
+  messageEditRead: { deny: "read" },
+  messageEdit: { deny: "post" },
+  messageDelete: { deny: "post" },
   channelJoin: { deny: "post" },
   channelLeave: { deny: "post" },
   channelMute: { deny: "post" },
@@ -173,30 +177,10 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   inboxAppFollow: { deny: "post" },
   inboxAppMute: { deny: "post" },
   inboxRows: { deny: "read" },
-  assistantOwnerInbox: { deny: "read" },
-  assistantOwnerMessages: { deny: "read" },
-  assistantOwnerArtifact: { deny: "read" },
-  assistantOwnerArtifactPublish: { deny: "post" },
-  assistantOwnerArtifactPublishAsOwner: { deny: "post" },
-  assistantOwnerActivity: { deny: "read" },
-  assistantOwnerResolve: { deny: "read" },
-  assistantContactRules: { deny: "read" },
-  assistantContactRuleAdd: { deny: "post" },
-  assistantContactRuleRemove: { deny: "post" },
-  assistantContactSettings: { deny: "post" },
-  assistantOwnerSettings: { deny: "read" },
-  assistantOwnerSettingsUpdate: { deny: "post" },
-  assistantContactRulesImport: { deny: "post" },
-  assistantToldRecord: { deny: "post" },
-  assistantToldList: { deny: "read" },
-  assistantNotify: { deny: "post" },
-  assistantCheckStateImport: { deny: "post" },
-  assistantSendAsOwner: { deny: "post" },
-  assistantForwardAsOwner: { deny: "post" },
-  assistantSearchForwardTargets: { deny: "read" },
   agentContext: { allow: "always", why: "identity and features (cont, held sends)" },
   serverInfo: { deny: "read" },
   userChannels: { deny: "read" },
+  agentStateHistory: { deny: "read" },
   serverUpdate: { deny: "post" },
   serverLabs: { deny: "read" },
   serverLabsAccess: { deny: "post" },
@@ -245,6 +229,7 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   integrationAppUpdate: { deny: "post" },
   integrationAppManage: { deny: "post" },
   integrationAppLogoUpdate: { deny: "post" },
+  integrationAppMonochromeIconUpdate: { deny: "post" },
   integrationAppList: { deny: "read" },
   integrationAppCardButtons: { deny: "post" },
   integrationAppStatus: { deny: "read" },
@@ -254,6 +239,8 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   integrationReleaseNotes: { deny: "read" },
   actionPrepare: { allow: "card_prepare" },
   actionWithdraw: { allow: "own_card" },
+  // A Worker prepares only question cards, so it never proposed an external agent; the login is its parent's to claim.
+  actionClaimExternalAgentLogin: { deny: "post" },
   actionList: { allow: "card_list" },
   actionView: { allow: "own_card" },
   actionOperations: { deny: "read" },
@@ -309,6 +296,7 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
   workerList: { deny: "read" },
   workerRuntimes: { deny: "read" },
   workerSend: { deny: "post" },
+  workerBroadcast: { deny: "post" },
   workerStop: { deny: "post" },
   // #22: the parent's (a Worker hands nothing to another Worker, nor takes it back).
   workerDelegate: { deny: "post" },
@@ -324,7 +312,7 @@ export const WORKER_ROUTE_SCOPE: Readonly<Record<WorkerScopeRouteKey, WorkerRout
 const WORKER_LOCAL_PREFIX = "/internal/agent-api/worker/";
 const WORKER_OWN_VERBS: ReadonlySet<string> = new Set(["report", "end", "follow"]);
 /** The parent's own verbs (`raft worker list/send/stop`; #22: `delegate` / `undelegate`). */
-const WORKER_PARENT_VERBS: ReadonlySet<string> = new Set(["list", "runtimes", "send", "stop", "delegate", "undelegate"]);
+const WORKER_PARENT_VERBS: ReadonlySet<string> = new Set(["list", "runtimes", "send", "broadcast", "stop", "delegate", "undelegate"]);
 
 interface RouteEntry {
   key: WorkerScopeRouteKey;
@@ -461,7 +449,7 @@ function outsideOf(request: ScopeRequest): string | undefined {
 export function decideWorkerRequest(view: WorkerScopeView, request: ScopeRequest): ScopeDecision {
   // What it holds: the union of its full holdings' scopes (a task's with its source thread), and its post holdings.
   const fulls = view.holdings.flatMap((holding) => (holding.mode === "full" ? [holding.object] : []));
-  const held: WorkerHeldConversation[] = fulls.map((object) => ({ target: object.target, kind: object.kind }));
+  const held: WorkerHeldConversation[] = fulls.map((object) => ({ target: objectName(object), kind: object.kind }));
   const targets = new Set(fulls.flatMap((object) => scopeOf(object)));
   const inScope = (target: string | undefined) => target !== undefined && targets.has(requestTargetKey(target));
   // Its --also grant: a post there (a send, a task reply), nothing else.
@@ -513,7 +501,8 @@ export function decideWorkerRequest(view: WorkerScopeView, request: ScopeRequest
     const verb = request.pathname.slice(WORKER_LOCAL_PREFIX.length).split("/")[0] ?? "";
     if (WORKER_OWN_VERBS.has(verb)) return ALLOW;
     if (verb === "start") return { kind: "refuse", text: workerStartText(view.parentHandle) };
-    if (WORKER_PARENT_VERBS.has(verb)) return { kind: "refuse", text: workerParentVerbText(verb, view.parentHandle) };
+    // #37: `broadcast` is the CLI's `raft worker send --all / --to`.
+    if (WORKER_PARENT_VERBS.has(verb)) return { kind: "refuse", text: workerParentVerbText(verb === "broadcast" ? "send" : verb, view.parentHandle) };
     return outside;
   }
   const matched = matchWorkerScopeRoute(request.method, request.pathname);
@@ -648,7 +637,7 @@ export function decideWorkerRequest(view: WorkerScopeView, request: ScopeRequest
           const parsed = status >= 200 && status < 300 ? parseJson(responseText) : null;
           // Only a stored done/closed gets the receipt (a held write answers without `ok`; a status the server changed is not it).
           if (!parsed || parsed.ok !== true || (parsed.status !== undefined && parsed.status !== requested)) return { status, text: responseText };
-          const notice = workerMarkedHeldText(task.target, requested, held);
+          const notice = workerMarkedHeldText(objectName(task), requested, held);
           return { status, text: JSON.stringify({ ...parsed, workerNotice: notice }) };
         },
       };

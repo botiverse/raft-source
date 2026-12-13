@@ -39,6 +39,8 @@ import {
 import {
   recordInboxNotificationFacts
 } from "../services/inboxNotificationService";
+import { flushPendingBadgeSnapshotsForTests } from "../services/notifications/badgeEvents";
+import { flushPendingRetractionsForTests } from "../services/notifications/retraction";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { READ_RECEIPT_PEER_STATE_LIMIT } from "../services/readReceiptService";
 import {
@@ -431,6 +433,8 @@ test("GET /api/channels/inbox records inbox phases and query shape", async ({ ap
       // The overlay's cap / main-list dedup outcome (capped-rate measure).
       "inbox.unfollowed_overlay.loaded",
       "inbox.loaded",
+      // The first window of All: its syncCursor's source (#raft-architecture:#70).
+      "inbox.sync_cursor",
       "response.ready",
       "inbox.backpressure.released",
       "http.response.finished",
@@ -893,7 +897,11 @@ test("GET /channels/inbox mixes channels and followed threads with unread as a f
     };
     assert.deepEqual(
       Object.keys(body).sort(),
-      ["activeUnreadCount", "groups", "hasMore", "items", "totalCount", "totalUnreadCount"],
+      // The first window of All also carries inbox_row.v2's syncCursor (#raft-architecture:#70;
+      // null with retryAfterMs here: no read-model heartbeat written).
+      filter === "all" && !offset && channelId == null && q == null
+        ? ["activeUnreadCount", "groups", "hasMore", "items", "retryAfterMs", "syncCursor", "totalCount", "totalUnreadCount"]
+        : ["activeUnreadCount", "groups", "hasMore", "items", "totalCount", "totalUnreadCount"],
       "GET /channels/inbox must expose the deployed V1 page body, not an ingress envelope",
     );
     return body;
@@ -2093,6 +2101,16 @@ test("read receipts: exposes ONLY agent watermarks (never human) and emits only 
     body: JSON.stringify({ seq: third.seq }),
   });
   assert.equal(read.status, 200);
+  // The advancing human read schedules self-only notifications. Deliver them
+  // before measuring the native agent calls, including any delayed human receipt
+  // in the privacy assertion below.
+  await flushPendingBadgeSnapshotsForTests();
+  await flushPendingRetractionsForTests();
+  assert.ok(events.slice(eventCountBeforeAdvance).some(({ event, room, payload }) =>
+    event === "notification:retract" && room === `user:${member.id}:clientKind:web` &&
+    (payload as { throughSeq: number }).throughSeq === third.seq
+  ), "the advancing human read retracts notifications through its own cursor");
+
   assert.deepEqual(
     events.slice(eventCountBeforeAdvance).filter((event) => event.event === "scope_read:updated"),
     [],
@@ -2130,7 +2148,7 @@ test("read receipts: exposes ONLY agent watermarks (never human) and emits only 
   );
   assert.equal(repeatedAgentHistory.status, 200);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.equal(events.length, eventCountBeforeAgentNoop, "non-advancing agent reads must not emit peer frames");
+  assert.deepEqual(events.slice(eventCountBeforeAgentNoop).map(({ event, room }) => ({ event, room })), [], "non-advancing agent reads must not emit peer frames");
 
   const eventCountBeforeNoop = events.length;
   const repeated = await fetch(`${app.baseUrl}/api/channels/${channel.id}/read`, {
@@ -2139,7 +2157,7 @@ test("read receipts: exposes ONLY agent watermarks (never human) and emits only 
     body: JSON.stringify({ seq: second.seq }),
   });
   assert.equal(repeated.status, 200);
-  assert.equal(events.length, eventCountBeforeNoop, "non-advancing reads must not emit peer frames");
+  assert.deepEqual(events.slice(eventCountBeforeNoop).map(({ event, room }) => ({ event, room })), [], "non-advancing reads must not emit peer frames");
 
   const eventCountBeforeUnread = events.length;
   const unread = await fetch(`${app.baseUrl}/api/channels/${channel.id}/unread`, {

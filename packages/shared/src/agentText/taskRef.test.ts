@@ -52,8 +52,12 @@ test("a task conversation message is addressed by its ref everywhere (line, targ
   assert.equal(formatAgentMessageTarget(TASK_CONVERSATION_MESSAGE), "#proj:#7");
   assert.equal(formatInboxMessageTarget(TASK_CONVERSATION_MESSAGE), "#proj:#7");
   assert.equal(formatAgentMessageTarget({ ...TASK_CONVERSATION_MESSAGE, parent_channel_type: "dm", parent_channel_name: "richard" }), "dm:@richard:#7");
-  assert.match(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE), /^\[target=#proj:#7 msg=abcd1234 .*\] @cody: draft is in the PR \[task conversation — reply: raft task reply "#proj:#7"\]$/);
-  assert.doesNotMatch(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE, "cli", { omitTaskReplyHint: true }), /task conversation —/);
+  // The reply command is Raft's own line under the message.
+  assert.equal(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE), '[target=#proj:#7 msg=abcd1234 time=2026-10-20 01:02:03Z type=agent frames=1] @cody: draft is in the PR\nReply: raft task reply "#proj:#7"');
+  assert.doesNotMatch(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE, "cli", { omitTaskReplyHint: true }), /task conversation —|Reply:|raft task reply/);
+  // Switched off: the writing from before, the hint after the body.
+  assert.match(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE, "cli", { frames: false }), /^\[target=#proj:#7 msg=abcd1234 .*\] @cody: draft is in the PR \[task conversation — reply: raft task reply "#proj:#7"\]$/);
+  assert.doesNotMatch(formatAgentMessageLine(TASK_CONVERSATION_MESSAGE, "cli", { omitTaskReplyHint: true, frames: false }), /task conversation —/);
   // Without the number (flag off, older servers) a thread is a thread.
   const { task_conversation_number: _number, ...thread } = TASK_CONVERSATION_MESSAGE;
   assert.equal(formatAgentMessageTarget({ ...thread, channel_name: "thread-abcd1234" }), "#proj:abcd1234");
@@ -67,17 +71,22 @@ test("source tasks: listed by ref in a channel or DM, by number elsewhere", () =
 });
 
 test("task view: the ref names the task, a pre-v2 task without its conversation says the first reply starts it", () => {
-  const text = formatAgentTaskView({
+  const data = (thread: string): Parameters<typeof formatAgentTaskView>[0] => ({
     taskRef: "#proj:#2",
     task: { taskNumber: 2, status: "todo", title: "old one", createdByName: "rc", createdByHandle: "rc", description: "keep it short" },
     following: false,
     conversation: { exists: false, replyCount: 0 },
-    earlierDiscussion: { target: "#proj:host1234", replyCount: 4 },
+    earlierDiscussion: { target: thread, replyCount: 4 },
     recentMessages: [],
     hasOlder: false,
   });
+  // The frames writing names the old thread only by a target a line can print (its short id is hex, as the Server's are).
+  const text = formatAgentTaskView(data("#proj:0a571234"), "cli", true);
   assert.match(text, /^## Task #proj:#2 \[todo\]$/m);
-  assert.match(text, /^Earlier discussion \(before task conversations\): #proj:host1234 — 4 replies; read it with raft message read --target "#proj:host1234"$/m);
+  assert.match(text, /^Earlier discussion \(before task conversations\): #proj:0a571234 — 4 replies; read it with raft message read --target "#proj:0a571234"$/m);
+  assert.doesNotMatch(formatAgentTaskView(data("#proj:host1234"), "cli", true), /Earlier discussion/, "a thread whose id is no id is not named");
+  // Switched off: the writing from before prints the target as given.
+  assert.match(formatAgentTaskView(data("#proj:host1234"), "cli", false), /^Earlier discussion \(before task conversations\): #proj:host1234 — 4 replies; read it with raft message read --target "#proj:host1234"$/m);
   assert.match(text, /^Following: no — replies do not wake you unless you are @mentioned$/m);
   assert.match(text, /^Discussion: none yet — the first reply starts the task's conversation\.$/m);
   assert.match(text, /^  follow: raft task follow "#proj:#2"$/m);
@@ -86,8 +95,7 @@ test("task view: the ref names the task, a pre-v2 task without its conversation 
 });
 
 test("task create: a thread reply given as the source names the thread's root message once", () => {
-  const root = "root5678-0000-4000-8000-000000000000";
-  const text = formatAgentTasksCreated("#proj", {
+  const created = (root: string, reply: string, frames?: boolean) => formatAgentTasksCreated("#proj", {
     tasks: [1, 2].map((taskNumber) => ({
       taskNumber,
       messageId: `#${taskNumber}`,
@@ -98,11 +106,15 @@ test("task create: a thread reply given as the source names the thread's root me
       claimedAt: null,
       conversationAnchored: true,
       sourceMessageId: root,
-      sourceThreadReplyId: "reply123-0000-4000-8000-000000000000",
+      sourceThreadReplyId: reply,
     })),
-  });
-  const notes = text.split("\n").filter((line) => line.startsWith("Source: "));
-  assert.deepEqual(notes, ["Source: the thread's root message msg=root5678 (you gave a reply in its thread, msg=reply123)."]);
+  }, "cli", frames);
+  const notes = (text: string) => text.split("\n").filter((line) => line.startsWith("Source: "));
+  // The frames writing prints an id only when it is one (hex, as the Server's are).
+  assert.deepEqual(notes(created("ab0c5678-0000-4000-8000-000000000000", "0e9f1123-0000-4000-8000-000000000000")), ["Source: the thread's root message msg=ab0c5678 (you gave a reply in its thread, msg=0e9f1123)."]);
+  assert.deepEqual(notes(created("root5678-0000-4000-8000-000000000000", "reply123-0000-4000-8000-000000000000")), [], "ids that are no ids: no note");
+  // Switched off: the writing from before prints the first 8 characters, whatever they are.
+  assert.deepEqual(notes(created("root5678-0000-4000-8000-000000000000", "reply123-0000-4000-8000-000000000000", false)), ["Source: the thread's root message msg=root5678 (you gave a reply in its thread, msg=reply123)."]);
 });
 
 test("raftCliGuide: task conversations are taught", () => {
@@ -129,7 +141,7 @@ test("task view: a source behind the plan's history window reads as Raft's note,
     hasOlder: false,
     historyLimited: true,
     historyLimitMessage: note,
-  });
+  }, "cli", true);
   assert.ok(text.includes(`Source: msg=abcd1234 in #proj — a message from @richard at 2026-08-01 09:00:00Z. ${byId}`), text);
   assert.doesNotMatch(text, /@richard: This message/);
   assert.ok(text.includes(`Discussion: nothing in the history window. ${note}`));
@@ -158,11 +170,15 @@ test("task v2 report-back hints: tool style names task view in prose; one source
     claimedByName: "cody",
     claimedAt: "2026-10-26T08:00:00.000Z",
     conversationAnchored: true,
-    sourceMessageId: "src67890-0000-0000-0000-000000000000",
+    sourceMessageId: "5c067890-0000-0000-0000-000000000000",
   });
   const created = formatAgentTasksCreated("#general", { tasks: [task(7), task(8)] });
-  assert.match(created, /\n#general:#7, #general:#8 → raft message send --target "#general:src67890"/);
+  assert.match(created, /\n#general:#7, #general:#8 → raft message send --target "#general:5c067890"/);
   assert.equal(created.match(/raft message send/g)?.length, 1);
+  // Switched off: the writing from before, the same one target.
+  const before = formatAgentTasksCreated("#general", { tasks: [task(7), task(8)] }, "cli", false);
+  assert.match(before, /\n#general:#7, #general:#8 → raft message send --target "#general:5c067890"/);
+  assert.equal(before.match(/raft message send/g)?.length, 1);
 });
 
 test("formatAgentTaskStatusUpdated: a task v2 task asked for in_review was stored in_progress, and the receipt says so", () => {

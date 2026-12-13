@@ -52,9 +52,11 @@ export const RAFT_OAUTH_SCOPE_CATALOG = {
     requiresResource: false,
     label: "See which Apps the Server has installed",
   },
-  // Raft voice (#wg-runtime-form:#22): ask an agent what it is doing now, or
-  // ask it one question, as the signed-in person and only where that person
-  // may (oauth.ts `/agents/:agentId/voice/*`). People only; flag agent_voice_v1.
+  // Retired no-op scope (#wg-live:#68): the OAuth `/agents/:agentId/voice/{status,ask}`
+  // routes have been removed. Intentionally kept in the catalog (`defaultAllowed: false`,
+  // `publicDiscovery: false`) so existing app registrations, installation `approved_scopes`,
+  // user consents, and live tokens carrying `agent:voice` never fail login, refresh, or
+  // token validation; the scope grants access to no endpoint.
   "agent:voice": {
     phase: "agent_voice",
     defaultAllowed: false,

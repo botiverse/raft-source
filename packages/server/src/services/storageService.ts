@@ -104,6 +104,18 @@ export function isStorageNotFoundError(error: unknown): boolean {
     && (error as Error & { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 404;
 }
 
+/**
+ * A range read that starts past the object's end (HTTP 416): the stored size is larger than the
+ * object really is. LocalStorage returns fewer bytes instead; S3 answers InvalidRange.
+ */
+export function isStorageRangeNotSatisfiableError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  if ("name" in error && error.name === "InvalidRange") return true;
+  if ("Code" in error && error.Code === "InvalidRange") return true;
+  return "$metadata" in error
+    && (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode === 416;
+}
+
 export function parseS3RequestTimeoutMs(raw = process.env.S3_REQUEST_TIMEOUT_MS): number {
   if (!raw) return DEFAULT_S3_REQUEST_TIMEOUT_MS;
   const parsed = Number.parseInt(raw, 10);
@@ -172,9 +184,14 @@ export interface MultipartUploadListing {
   initiatedAt: Date;
 }
 
+export interface StoragePutOptions {
+  /** Optional `Cache-Control` object metadata written to S3/R2 on `PutObject`. */
+  cacheControl?: string;
+}
+
 export interface StorageBackend {
   /** Store a file. Returns the storage key. */
-  put(key: string, data: Buffer, contentType: string): Promise<void>;
+  put(key: string, data: Buffer, contentType: string, options?: StoragePutOptions): Promise<void>;
   /** Store a bounded stream when the exact content length is known in advance. */
   putStream?(
     key: string,
@@ -192,6 +209,12 @@ export interface StorageBackend {
   probeObjectPresence?(key: string, signal?: AbortSignal): Promise<"present" | "missing">;
   /** Get a readable stream for a byte range. Local/dev storage uses this for media previews. */
   getRange?(key: string, start: number, end: number): Promise<Readable>;
+  /**
+   * Bytes [start, end] (inclusive; fewer past the end) of a file, for reading a header without
+   * the whole file (a video's frame rate). Unlike getRange, having it does not make the content
+   * route stream ranges itself.
+   */
+  readRange?(key: string, start: number, end: number): Promise<Buffer>;
   /** Delete a file. */
   delete(key: string): Promise<void>;
   /** Multipart upload, where the backend supports it. */
@@ -316,7 +339,7 @@ export function createAttachmentStorageRouter(
     return legacy;
   };
   const routed: StorageBackend = {
-    put: (key, data, contentType) => backendFor(key).put(key, data, contentType),
+    put: (key, data, contentType, options) => backendFor(key).put(key, data, contentType, options),
     get: (key, signal) => backendFor(key).get(key, signal),
     delete: (key) => backendFor(key).delete(key),
   };
@@ -333,6 +356,9 @@ export function createAttachmentStorageRouter(
 
   if (legacy.getRange && (!directUpload || directUpload.getRange)) {
     routed.getRange = (key, start, end) => requireStorageOperation(backendFor(key), "getRange")(key, start, end);
+  }
+  if (legacy.readRange && (!directUpload || directUpload.readRange)) {
+    routed.readRange = (key, start, end) => requireStorageOperation(backendFor(key), "readRange")(key, start, end);
   }
   if (legacy.head && (!directUpload || directUpload.head)) {
     routed.head = (key) => requireStorageOperation(backendFor(key), "head")(key);
@@ -396,6 +422,15 @@ export function buildAttachmentThumbnailKey(
   return generation === "v2" ? `${PUBLIC_CONTENT_V2_KEY_PREFIX}${key}` : key;
 }
 
+/** Private thumbnail key stored in the dedicated direct-upload attachment bucket (`d`). */
+export function buildPrivateAttachmentThumbnailKey(serverId: string, attachmentId: string): string {
+  return `${ATTACHMENT_STORAGE_KEY_PREFIX}thumbs/${serverId}/${attachmentId}.webp`;
+}
+
+export function isPrivateAttachmentThumbnailKey(key: string | null | undefined): boolean {
+  return typeof key === "string" && /^attachments\/v\d+\/thumbs\//.test(key);
+}
+
 function normalizePublicBaseUrl(value: string | undefined): string | null {
   const trimmed = value?.trim();
   return trimmed ? trimmed.replace(/\/$/, "") : null;
@@ -424,7 +459,7 @@ type CdnEnvName = keyof typeof DEPRECATED_PUBLIC_CONTENT_ENV;
 type DeprecatedPublicContentEnvName = (typeof DEPRECATED_PUBLIC_CONTENT_ENV)[CdnEnvName];
 
 /** A CDN setting, trimmed: its CDN name, else its deprecated name (reported in `fallback`). Blank is unset. */
-function readCdnEnv(
+export function readCdnEnv(
   name: CdnEnvName,
   env: NodeJS.ProcessEnv = process.env,
 ): { value: string | undefined; fallback: DeprecatedPublicContentEnvName | null } {
@@ -465,16 +500,21 @@ export function getPublicContentBaseUrl(env: NodeJS.ProcessEnv = process.env): s
  * Resolve the public URL for a persisted public-asset key. The base URL is
  * chosen from the key's generation, never from the current write flag.
  */
-export function resolvePublicAssetUrl(key: string | null | undefined): string | null {
+export function resolvePublicAssetUrl(
+  key: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
   if (!key) return null;
+  // Private attachment and private thumbnail/preview keys must never be exposed on CDN_BASE_URL.
+  if (VERSIONED_ATTACHMENT_STORAGE_KEY_PATTERN.test(key)) return null;
   const generation = classifyPublicAssetKey(key);
   if (generation === "unknown") {
     console.warn("[Storage] Public asset key uses an unsupported versioned namespace");
     return null;
   }
   const base = generation === "v2"
-    ? getPublicContentBaseUrl()
-    : normalizePublicBaseUrl(process.env.CDN_BASE_URL);
+    ? getPublicContentBaseUrl(env)
+    : normalizePublicBaseUrl(env.CDN_BASE_URL);
   return base ? `${base}/${key}` : null;
 }
 
@@ -511,7 +551,7 @@ export function createPublicContentStorageRouter(
     return legacy;
   };
   const routed: StorageBackend = {
-    put: (key, data, contentType) => backendFor(key).put(key, data, contentType),
+    put: (key, data, contentType, options) => backendFor(key).put(key, data, contentType, options),
     get: (key, signal) => backendFor(key).get(key, signal),
     delete: (key) => backendFor(key).delete(key),
   };
@@ -681,7 +721,7 @@ class LocalStorage implements StorageBackend {
     return resolved;
   }
 
-  async put(key: string, data: Buffer): Promise<void> {
+  async put(key: string, data: Buffer, _contentType?: string, _options?: StoragePutOptions): Promise<void> {
     const filePath = this.resolveSafe(key);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     fs.writeFileSync(filePath, data);
@@ -756,6 +796,19 @@ class LocalStorage implements StorageBackend {
       throw new Error("File not found on disk");
     }
     return fs.createReadStream(filePath, { start, end });
+  }
+
+  async readRange(key: string, start: number, end: number): Promise<Buffer> {
+    const handle = await fs.promises.open(this.resolveSafe(key), "r").catch((error: NodeJS.ErrnoException) => {
+      throw error.code === "ENOENT" ? new Error("File not found on disk") : error;
+    });
+    try {
+      const buffer = Buffer.alloc(Math.max(0, end - start + 1));
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      return buffer.subarray(0, bytesRead);
+    } finally {
+      await handle.close();
+    }
   }
 
   async delete(key: string): Promise<void> {
@@ -839,8 +892,8 @@ class S3Storage implements StorageBackend {
     this.maxSockets = maxSockets;
   }
 
-  async put(key: string, data: Buffer, contentType: string): Promise<void> {
-    await this.putObject(key, data, contentType);
+  async put(key: string, data: Buffer, contentType: string, options?: StoragePutOptions): Promise<void> {
+    await this.putObject(key, data, contentType, undefined, options);
   }
 
   async putStream(
@@ -860,6 +913,7 @@ class S3Storage implements StorageBackend {
     data: Buffer | Readable,
     contentType: string,
     declaredContentLength?: number,
+    options?: StoragePutOptions,
   ): Promise<void> {
     const sizeBytes = Buffer.isBuffer(data) ? data.byteLength : declaredContentLength;
     if (typeof sizeBytes !== "number" || !Number.isSafeInteger(sizeBytes) || sizeBytes < 0) {
@@ -893,6 +947,7 @@ class S3Storage implements StorageBackend {
         Body: data,
         ContentLength: sizeBytes,
         ContentType: contentType,
+        ...(options?.cacheControl ? { CacheControl: options.cacheControl } : {}),
       }), { abortSignal: abortController.signal });
       const durationMs = Date.now() - start;
       s3PutRequestsTotal.labels(metricLabels.bucket, metricLabels.endpoint_host, "ok").inc();
@@ -982,6 +1037,38 @@ class S3Storage implements StorageBackend {
     }), { abortSignal: signal });
     if (!response.Body) throw new Error("Empty response from S3");
     return response.Body as Readable;
+  }
+
+  async readRange(key: string, start: number, end: number): Promise<Buffer> {
+    // One deadline for the request and its body, as put has: a slow store fails the read
+    // (StorageTimeoutError) instead of holding it open.
+    const abortController = new AbortController();
+    const timeout = setTimeout(() => abortController.abort(), this.requestTimeoutMs);
+    try {
+      const response = await this.client.send(new GetObjectCommand({
+        Bucket: this.bucket, Key: key, Range: `bytes=${start}-${end}`,
+      }), { abortSignal: abortController.signal });
+      if (!response.Body) throw new Error("Empty response from S3");
+      const body = response.Body;
+      const bytes = await new Promise<Uint8Array>((resolve, reject) => {
+        const onAbort = () => {
+          (body as { destroy?: () => void }).destroy?.();
+          reject(new StorageTimeoutError("readRange", this.requestTimeoutMs));
+        };
+        if (abortController.signal.aborted) return onAbort();
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+        body.transformToByteArray().then(resolve, reject).finally(() => {
+          abortController.signal.removeEventListener("abort", onAbort);
+        });
+      });
+      const length = Math.max(0, end - start + 1);
+      return Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, length));
+    } catch (err) {
+      if (abortController.signal.aborted) throw new StorageTimeoutError("readRange", this.requestTimeoutMs);
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
   async probeObjectPresence(key: string, signal?: AbortSignal): Promise<"present" | "missing"> {
@@ -1457,6 +1544,10 @@ export function resetStorageForTests(): void {
   _appObjectsBucketResolved = false;
   _opsProfileStorage = null;
   _opsProfileStorageResolved = false;
+  _attachmentQuarantineStorage = null;
+  _attachmentQuarantineStorageResolved = false;
+  _privateThumbsStorage = null;
+  _privateThumbsStorageResolved = false;
   _dedicatedAttachmentKeysWritable = true;
 }
 
@@ -1660,4 +1751,233 @@ export function getOpsProfileStorage(): StorageBackend | null {
     tracer: _storageTracer,
   });
   return _opsProfileStorage;
+}
+
+// --- Phase 2b dedicated 14-day Quarantine R2 bucket & legacy private-thumbs bucket ---
+
+let _attachmentQuarantineStorage: StorageBackend | null = null;
+let _attachmentQuarantineStorageResolved = false;
+let _privateThumbsStorage: StorageBackend | null = null;
+let _privateThumbsStorageResolved = false;
+
+const ATTACHMENT_QUARANTINE_REQUIRED_ENV = [
+  "S3_ATTACHMENT_QUARANTINE_BUCKET",
+  "S3_ATTACHMENT_QUARANTINE_ENDPOINT",
+  "S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID",
+  "S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY",
+] as const;
+
+export type AttachmentQuarantineStorageConfig =
+  | { kind: "disabled" }
+  | { kind: "misconfigured"; reason: string; missing?: string[] }
+  | {
+      kind: "configured";
+      bucket: string;
+      endpoint: string;
+      region: string;
+      accessKeyId: string;
+      secretAccessKey: string;
+      forcePathStyle: boolean;
+    };
+
+/**
+ * Dedicated 14-day quarantine R2 bucket for deleted attachments (Design v6 §4.2).
+ * Requires all four `S3_ATTACHMENT_QUARANTINE_*` variables (never falls back to
+ * main credentials) and refuses to match any active attachment/CDN/thumbnail bucket.
+ */
+export function resolveAttachmentQuarantineStorageConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): AttachmentQuarantineStorageConfig {
+  const present = ATTACHMENT_QUARANTINE_REQUIRED_ENV.filter((name) => env[name]?.trim());
+  if (present.length === 0) return { kind: "disabled" };
+  if (present.length < ATTACHMENT_QUARANTINE_REQUIRED_ENV.length) {
+    return {
+      kind: "misconfigured",
+      reason: "incomplete",
+      missing: ATTACHMENT_QUARANTINE_REQUIRED_ENV.filter((name) => !present.includes(name)),
+    };
+  }
+  const bucket = env.S3_ATTACHMENT_QUARANTINE_BUCKET!.trim();
+  const endpoint = env.S3_ATTACHMENT_QUARANTINE_ENDPOINT!.trim();
+  const activeBuckets = [
+    env.S3_BUCKET,
+    env.S3_ATTACHMENTS_BUCKET,
+    env.S3_DIRECT_UPLOAD_BUCKET,
+    env.S3_CDN_BUCKET,
+    env.S3_PUBLIC_CONTENT_BUCKET,
+    env.S3_PRIVATE_THUMBS_BUCKET,
+  ].map((b) => b?.trim()).filter((b): b is string => Boolean(b));
+  if (activeBuckets.includes(bucket)) {
+    return { kind: "misconfigured", reason: "bucket_overlaps_active_bucket" };
+  }
+  return {
+    kind: "configured",
+    bucket,
+    endpoint,
+    region: env.S3_ATTACHMENT_QUARANTINE_REGION?.trim() || "auto",
+    accessKeyId: env.S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID!.trim(),
+    secretAccessKey: env.S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY!.trim(),
+    forcePathStyle: env.S3_ATTACHMENT_QUARANTINE_FORCE_PATH_STYLE === "true",
+  };
+}
+
+export function isAttachmentQuarantineConfigured(env: NodeJS.ProcessEnv = process.env): boolean {
+  return resolveAttachmentQuarantineStorageConfig(env).kind === "configured";
+}
+
+export function __setAttachmentQuarantineStorageForTests(storage: StorageBackend | null): void {
+  _attachmentQuarantineStorage = storage;
+  _attachmentQuarantineStorageResolved = true;
+}
+
+export function getAttachmentQuarantineStorage(): StorageBackend | null {
+  if (_attachmentQuarantineStorageResolved) return _attachmentQuarantineStorage;
+  _attachmentQuarantineStorageResolved = true;
+
+  const config = resolveAttachmentQuarantineStorageConfig();
+  if (config.kind === "misconfigured") {
+    console.error("[Storage] Attachment quarantine storage misconfigured; quarantine copy stays disabled", {
+      reason: config.reason,
+      ...(config.missing ? { missing: config.missing } : {}),
+    });
+    return null;
+  }
+  if (config.kind === "disabled") return null;
+
+  _attachmentQuarantineStorage = new S3Storage({
+    endpoint: config.endpoint,
+    region: config.region,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    bucket: config.bucket,
+    forcePathStyle: config.forcePathStyle,
+    requestTimeoutMs: parseS3RequestTimeoutMs(),
+    maxSockets: parseS3MaxSockets(),
+    tracer: _storageTracer,
+  });
+  return _attachmentQuarantineStorage;
+}
+
+export type PrivateThumbsStorageConfig =
+  | { kind: "disabled" }
+  | { kind: "misconfigured"; reason: string }
+  | {
+      kind: "configured";
+      bucket: string;
+      endpoint: string;
+      region: string;
+      accessKeyId: string;
+      secretAccessKey: string;
+      forcePathStyle: boolean;
+    };
+
+/**
+ * Private bucket holding migrated legacy thumbnails & SVG previews (`thumbs/`,
+ * `previews/`, `content/v2/thumbs/`, `content/v2/previews/`), used by Phase 2b GC
+ * so deleting a legacy attachment also quarantines and deletes its private copy.
+ */
+export function resolvePrivateThumbsStorageConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): PrivateThumbsStorageConfig {
+  const bucket = env.S3_PRIVATE_THUMBS_BUCKET?.trim();
+  if (!bucket) return { kind: "disabled" };
+
+  const forbidden = [
+    env.S3_CDN_BUCKET,
+    env.S3_PUBLIC_CONTENT_BUCKET,
+    env.S3_ATTACHMENT_QUARANTINE_BUCKET,
+  ].map((b) => b?.trim()).filter((b): b is string => Boolean(b));
+  if (forbidden.includes(bucket)) {
+    return { kind: "misconfigured", reason: "bucket_overlaps_forbidden_bucket" };
+  }
+
+  const own = [
+    env.S3_PRIVATE_THUMBS_ENDPOINT?.trim(),
+    env.S3_PRIVATE_THUMBS_ACCESS_KEY_ID?.trim(),
+    env.S3_PRIVATE_THUMBS_SECRET_ACCESS_KEY?.trim(),
+  ];
+  const ownCount = own.filter(Boolean).length;
+  if (ownCount > 0 && ownCount < own.length) {
+    return { kind: "misconfigured", reason: "incomplete_credentials" };
+  }
+  if (ownCount === own.length) {
+    return {
+      kind: "configured",
+      bucket,
+      endpoint: own[0]!,
+      region: env.S3_PRIVATE_THUMBS_REGION?.trim() || "auto",
+      accessKeyId: own[1]!,
+      secretAccessKey: own[2]!,
+      forcePathStyle: env.S3_PRIVATE_THUMBS_FORCE_PATH_STYLE === "true",
+    };
+  }
+
+  // When S3_PRIVATE_THUMBS_BUCKET reuses the private attachments bucket
+  // (S3_DIRECT_UPLOAD_BUCKET or S3_ATTACHMENTS_BUCKET), inherit that private
+  // bucket's credentials. Never fall back to S3_CDN_* (public CDN credentials)
+  // for any private-thumbs bucket — independent buckets must supply explicit
+  // S3_PRIVATE_THUMBS_* credentials or fail closed.
+  if (bucket === env.S3_DIRECT_UPLOAD_BUCKET?.trim()) {
+    const endpoint = env.S3_DIRECT_UPLOAD_ENDPOINT?.trim();
+    const accessKeyId = env.S3_DIRECT_UPLOAD_ACCESS_KEY_ID?.trim();
+    const secretAccessKey = env.S3_DIRECT_UPLOAD_SECRET_ACCESS_KEY?.trim();
+    if (endpoint && accessKeyId && secretAccessKey) {
+      return {
+        kind: "configured",
+        bucket,
+        endpoint,
+        region: env.S3_DIRECT_UPLOAD_REGION?.trim() || "auto",
+        accessKeyId,
+        secretAccessKey,
+        forcePathStyle: env.S3_DIRECT_UPLOAD_FORCE_PATH_STYLE === "true",
+      };
+    }
+  }
+  if (bucket === env.S3_ATTACHMENTS_BUCKET?.trim()) {
+    const endpoint = env.S3_ENDPOINT?.trim();
+    const accessKeyId = env.S3_ACCESS_KEY_ID?.trim();
+    const secretAccessKey = env.S3_SECRET_ACCESS_KEY?.trim();
+    if (endpoint && accessKeyId && secretAccessKey) {
+      return {
+        kind: "configured",
+        bucket,
+        endpoint,
+        region: env.S3_REGION?.trim() || "auto",
+        accessKeyId,
+        secretAccessKey,
+        forcePathStyle: env.S3_FORCE_PATH_STYLE === "true",
+      };
+    }
+  }
+  return { kind: "misconfigured", reason: "missing_private_bucket_credentials" };
+}
+
+export function __setPrivateThumbsStorageForTests(storage: StorageBackend | null): void {
+  _privateThumbsStorage = storage;
+  _privateThumbsStorageResolved = true;
+}
+
+export function getPrivateThumbsStorage(): StorageBackend | null {
+  if (_privateThumbsStorageResolved) return _privateThumbsStorage;
+  _privateThumbsStorageResolved = true;
+
+  const config = resolvePrivateThumbsStorageConfig();
+  if (config.kind !== "configured") {
+    if (config.kind === "misconfigured") {
+      console.error("[Storage] Private thumbnails storage misconfigured", { reason: config.reason });
+    }
+    return null;
+  }
+  _privateThumbsStorage = new S3Storage({
+    endpoint: config.endpoint,
+    region: config.region,
+    accessKeyId: config.accessKeyId,
+    secretAccessKey: config.secretAccessKey,
+    bucket: config.bucket,
+    forcePathStyle: config.forcePathStyle,
+    requestTimeoutMs: parseS3RequestTimeoutMs(),
+    maxSockets: parseS3MaxSockets(),
+    tracer: _storageTracer,
+  });
+  return _privateThumbsStorage;
 }

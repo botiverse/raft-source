@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
-import { APP_INSTALLATION_NOTIFICATION_EVENTS, BasicTracer, MemoryTraceSink, PERMISSION_UPDATES_CHANGED_EVENT } from "@botiverse/raft-shared";
+import { APP_INSTALLATION_NOTIFICATION_EVENTS, BasicTracer, MemoryTraceSink, PERMISSION_UPDATES_CHANGED_EVENT, RAIL_PLACE_APPS_CHANGED_EVENT } from "@botiverse/raft-shared";
 import { APP_ADMIN_OPERATOR_ROLE, MARKETPLACE_PERMISSION_REVIEW_MARKER_FUNCTION } from "../db/appAdminPrivileges";
 import type { Database, DatabaseExecutor } from "../db/index";
 import {
@@ -168,6 +168,8 @@ function captured(agentIds: string[] = []) {
 }
 
 const ping = (serverId: string) => `server:${serverId} ${PERMISSION_UPDATES_CHANGED_EVENT} ${JSON.stringify({ serverId })}`;
+/** A permission-updates:changed and the rail_places:apps_changed it brings along (listChangedRealtime.ts). */
+const pings = (serverId: string) => [ping(serverId), `server:${serverId} ${RAIL_PLACE_APPS_CHANGED_EVENT} ${JSON.stringify({ serverId })}`];
 const agentDeleted = (serverId: string, agentId: string) => `server:${serverId} agent:deleted ${JSON.stringify({ agentId })}`;
 
 // ── The decision functions ──────────────────────────────────────────────────
@@ -366,7 +368,7 @@ test("the worker sends what the routes sent after their commit and marks each ro
   try {
     const summary = await drainMarketplaceReviewOutbox({ sinks: capture.sinks });
     assert.deepEqual(summary, { apps: 1, busy: 0, delivered: 3, failed: 0 });
-    assert.deepEqual(capture.take(), [agentDeleted(external.server.id, externalBot.id), ...serverIds.map(ping)]);
+    assert.deepEqual(capture.take(), [agentDeleted(external.server.id, externalBot.id), ...serverIds.flatMap(pings)]);
     assert.deepEqual(capture.revoked, [externalBot.id]);
     assert.deepEqual(capture.forgotten, [externalBot.id]);
     const rows = await outboxOf(db, [client.id]);
@@ -401,7 +403,8 @@ test("redelivery is harmless: rows a crash left undelivered are sent again and c
     await db.update(marketplaceReviewOutbox).set({ deliveredAt: null }).where(eq(marketplaceReviewOutbox.clientId, client.id));
 
     const again = await drainMarketplaceReviewOutbox({ sinks: capture.sinks });
-    assert.deepEqual([again.delivered, again.failed], [first.length, 0]);
+    // One frame per row delivered, besides the rail_places:apps_changed each permission ping brings along.
+    assert.deepEqual([again.delivered, again.failed], [first.filter((frame) => !frame.includes(RAIL_PLACE_APPS_CHANGED_EVENT)).length, 0]);
     assert.deepEqual(capture.take(), first);
     assert.deepEqual(capture.revoked, [externalBot.id, externalBot.id]);
     assert.deepEqual(await state(), settled);
@@ -733,8 +736,8 @@ test("decisions through App Admin's entries, under App Admin's role, reach clien
 
     assert.deepEqual(capture.take(), [
       agentDeleted(external.server.id, externalBot.id),
-      ...[offline.source.id, external.server.id].sort().map(ping),
-      ping(permission.source.id),
+      ...[offline.source.id, external.server.id].sort().flatMap(pings),
+      ...pings(permission.source.id),
     ]);
     assert.deepEqual(capture.revoked, [externalBot.id]);
   } finally {

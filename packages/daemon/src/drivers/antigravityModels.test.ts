@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 
-import type { ListModelsOptions, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
+import type { AvailableInstallation, ListModelsOptions, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
 
 import { AntigravityDriver } from "./antigravity";
-import { detectAntigravityModelSource, withAntigravityEffortLevels, withoutEmbeddedEffortLevels } from "./antigravityModels";
+import {
+  detectAntigravityModelSource,
+  resetAntigravityCommandCache,
+  resolveAntigravityModelCommand,
+  withAntigravityEffortLevels,
+  withoutEmbeddedEffortLevels,
+} from "./antigravityModels";
 
 /**
  * What OAR's (>= 0.111) agy lister returns for agy's `session/new` model
@@ -97,4 +103,102 @@ test("the Antigravity driver detects models and reports them launchable", () => 
   const driver = new AntigravityDriver();
   assert.equal(typeof driver.detectModels, "function");
   assert.equal(driver.model.detectedModelsVerifiedAs, "launchable");
+});
+
+test("#proj-runtime:#157: known version is passed through to OAR installation so agy --version is skipped, and retries live once if cached version is refused", async () => {
+  const seenInstallations: AvailableInstallation[] = [];
+  const lister: ModelLister = async (installation) => {
+    seenInstallations.push(installation);
+    return { kind: "ok", models: MODELS };
+  };
+  const live = await detectAntigravityModelSource({ ...withCommand, listModels: lister, version: "1.5.27" });
+  assert.equal(live.kind, "live");
+  assert.deepEqual([...seenInstallations], [{ kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.5.27" }]);
+
+  // Stale cached version refused by OAR -> retries once without version so OAR runs `agy --version` live.
+  const upgradedSeen: AvailableInstallation[] = [];
+  const upgradedLister: ModelLister = async (installation) => {
+    upgradedSeen.push(installation);
+    if (installation.via === "executable" && installation.version === "1.4.0") {
+      return { kind: "unsupported", code: "version_unsupported", reason: "too old" };
+    }
+    return { kind: "ok", models: MODELS };
+  };
+  const recovered = await detectAntigravityModelSource({ ...withCommand, listModels: upgradedLister, version: "1.4.0" });
+  assert.equal(recovered.kind, "live");
+  assert.deepEqual([...upgradedSeen], [
+    { kind: "available", via: "executable", command: "/usr/local/bin/agy", version: "1.4.0" },
+    { kind: "available", via: "executable", command: "/usr/local/bin/agy" },
+  ]);
+});
+
+test("#proj-runtime:#157: resolveAntigravityModelCommand does one async lookup + Windows direct launch and reuses cache while path exists and version matches", async () => {
+  resetAntigravityCommandCache();
+  let pathLookups = 0;
+  let directLookups = 0;
+  let fileExists = true;
+  const resolveOnPath = async () => {
+    pathLookups += 1;
+    return "C:\\Users\\dev\\bin\\agy.cmd";
+  };
+  const resolveWindowsDirect = async (target: string) => {
+    directLookups += 1;
+    assert.equal(target, "C:\\Users\\dev\\bin\\agy.cmd");
+    return "C:\\Users\\dev\\bin\\agy.exe";
+  };
+  const exists = () => fileExists;
+
+  const first = await resolveAntigravityModelCommand({
+    resolveOnPath,
+    resolveWindowsDirect,
+    exists,
+    platform: "win32",
+    version: "1.5.27",
+    useCache: true,
+  });
+  assert.equal(first, "C:\\Users\\dev\\bin\\agy.exe");
+  assert.equal(pathLookups, 1);
+  assert.equal(directLookups, 1);
+
+  // Second call reuses cached path with zero PATH or direct-launch lookups.
+  const second = await resolveAntigravityModelCommand({
+    resolveOnPath,
+    resolveWindowsDirect,
+    exists,
+    platform: "win32",
+    version: "1.5.27",
+    useCache: true,
+  });
+  assert.equal(second, "C:\\Users\\dev\\bin\\agy.exe");
+  assert.equal(pathLookups, 1);
+  assert.equal(directLookups, 1);
+
+  // Missing file on disk invalidates cache and re-resolves once.
+  fileExists = false;
+  const third = await resolveAntigravityModelCommand({
+    resolveOnPath,
+    resolveWindowsDirect,
+    exists,
+    platform: "win32",
+    version: "1.5.27",
+    useCache: true,
+  });
+  assert.equal(third, "C:\\Users\\dev\\bin\\agy.exe");
+  assert.equal(pathLookups, 2);
+  assert.equal(directLookups, 2);
+
+  // Changed CLI version invalidates cache and re-resolves once.
+  fileExists = true;
+  const fourth = await resolveAntigravityModelCommand({
+    resolveOnPath,
+    resolveWindowsDirect,
+    exists,
+    platform: "win32",
+    version: "1.5.28",
+    useCache: true,
+  });
+  assert.equal(fourth, "C:\\Users\\dev\\bin\\agy.exe");
+  assert.equal(pathLookups, 3);
+  assert.equal(directLookups, 3);
+  resetAntigravityCommandCache();
 });

@@ -55,6 +55,12 @@ export interface AgentActivityStatePayload {
    */
   serviceTier?: string;
   /**
+   * The session's reported live applied reasoning effort (`agent:activity`'s
+   * `appliedReasoningEffort`, e.g. `medium`, `high`). Carried on the coarse
+   * state so an unsubscribed tab's profile view reflects host-clamped effort.
+   */
+  appliedReasoningEffort?: string;
+  /**
    * How many of the agent's Workers are starting or running
    * (`agentRunningWorkersCount`): while the agent itself is online, it shows
    * as busy ("Working through a Worker"). A change of the count is sent as a

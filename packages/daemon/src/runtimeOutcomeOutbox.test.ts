@@ -654,6 +654,49 @@ test("RFC 071 outbox (retransmit): an ack lost while connected -> the SAME ident
   assert.deepEqual(sent[1], sent[0], "same frame, same (daemonInstanceId, clientSeq)");
 }));
 
+// #185: the connection holds a frame until its ready; the resend timer starts when the frame leaves the hold.
+function makeHeldOutbox(dir: string) {
+  const sent: MachineToServerMessage[] = [];
+  const leaves: Array<() => void> = [];
+  const outbox = new RuntimeOutcomeOutbox({
+    dir,
+    daemonInstanceId: "d1",
+    random: () => 0,
+    send: (msg, onLeave) => {
+      sent.push(msg);
+      leaves.push(onLeave!);
+      return "held";
+    },
+  });
+  return { outbox, sent, leaves };
+}
+
+test("#185 outbox: a frame held until ready starts its resend timer when it leaves the hold, not at send", withFakeTimers((dir) => {
+  const { outbox, sent, leaves } = makeHeldOutbox(dir);
+  outbox.onServerContext(true);
+  outbox.enqueue(e1(1));
+  assert.deepEqual(sent.map(seqOf), ["d1:1"]);
+  vi.advanceTimersByTime(OUTBOX_RETRANSMIT_BASE_MS * 10);
+  assert.equal(sent.length, 1, "no resend while held: the timer has not started");
+  leaves[0]!();
+  vi.advanceTimersByTime(OUTBOX_RETRANSMIT_BASE_MS - 1);
+  assert.equal(sent.length, 1, "the timeout counts from the flush");
+  vi.advanceTimersByTime(1);
+  assert.deepEqual(sent.map(seqOf), ["d1:1", "d1:1"], "resent once the timeout from the flush is over");
+}));
+
+test("#185 outbox: a held frame dropped (socket closed before ready) after a disconnect arms nothing", withFakeTimers((dir) => {
+  const { outbox, sent, leaves } = makeHeldOutbox(dir);
+  outbox.onServerContext(true);
+  outbox.enqueue(e1(1));
+  outbox.onDisconnected();
+  leaves[0]!();
+  vi.advanceTimersByTime(OUTBOX_RETRANSMIT_MAX_MS);
+  assert.equal(sent.length, 1, "nothing resent while disconnected");
+  outbox.onServerContext(true);
+  assert.deepEqual(sent.map(seqOf), ["d1:1", "d1:1"], "the next context resends it");
+}));
+
 test("RFC 071 outbox (retransmit): an in-flight marker is resent with the same gapId", withFakeTimers((dir) => {
   const { outbox, sent } = makeTimedOutbox(dir);
   for (let seq = 1; seq <= OUTBOX_NORMAL_CAP + 1; seq += 1) outbox.enqueue(e1(seq));
@@ -1307,6 +1350,19 @@ test("RFC 071 outbox (recovery grant): bound to its launch, spent on first use, 
   const released = admit("human-6");
   outbox.releaseRecoveryGrant(released);
   assert.notEqual(outbox.startRefusal(AGENT, "human-6", released), null, "a start that failed before its gate cannot keep its grant");
+  outbox.restoreRecoveryGrant(released);
+  assert.notEqual(outbox.startRefusal(AGENT, "human-6", released), null, "an explicitly released grant cannot be restored");
+  const fallback = admit("human-7");
+  assert.equal(outbox.startRefusal(AGENT, "human-7", fallback), null, "OAR gate spends the grant");
+  outbox.restoreRecoveryGrant(fallback);
+  assert.equal(outbox.startRefusal(AGENT, "human-7", fallback), null, "restored grant passes legacy fallback once");
+  assert.notEqual(outbox.startRefusal(AGENT, "human-7", fallback), null, "spent again after legacy fallback");
+  const superseded = admit("human-8");
+  assert.equal(outbox.startRefusal(AGENT, "human-8", superseded), null);
+  const fresh = admit("human-9");
+  assert.equal(outbox.startRefusal(AGENT, "human-9", fresh), null, "newer grant is also spent");
+  outbox.restoreRecoveryGrant(superseded);
+  assert.notEqual(outbox.startRefusal(AGENT, "human-8", superseded), null, "restoreRecoveryGrant never resurrects a superseded grant even after the newer grant is spent");
   assert.deepEqual(outbox.state(AGENT).entries.filter((entry) => entry.t !== "normal").length, 1, "the gap is kept throughout");
   outbox.stop();
 }));

@@ -116,8 +116,12 @@ export interface WorkerEventLogDeps {
 }
 
 export interface WorkerEventTransport {
-  /** Sends one frame; false when there is no connection to send it on. */
-  send(frame: WorkerEventsFrame): boolean;
+  /**
+   * Sends one frame; false when there is no connection to send it on.
+   * #185: `held` when the connection keeps it until its `ready`; it calls `onLeave` once the frame was written
+   * or dropped, and the ack wait starts then.
+   */
+  send(frame: WorkerEventsFrame, onLeave?: () => void): boolean | "held";
   /** Privacy mode (the Computer's or its server's): events go without rule, reported text or tool. */
   privacy(): boolean;
 }
@@ -132,7 +136,8 @@ export class WorkerEventLog {
   private transport: WorkerEventTransport | null = null;
   private serverReads = false;
   /** The frame out, until its ack (or the wait for one runs out). */
-  private inFlight: { timer: NodeJS.Timeout } | null = null;
+  /** The frame waiting for its ack; `timer` is null while the connection still holds it until ready (#185). */
+  private inFlight: { timer: NodeJS.Timeout | null } | null = null;
   /** The last `machine:context` said this server does not read events: none is queued (the waiting list goes on). */
   private serverLacksEvents = false;
   private stopped = false;
@@ -365,12 +370,32 @@ export class WorkerEventLog {
   private serverEndReports = false;
 
   /**
+   * The connection's server reads what the daemon saw (SERVER_CAPABILITY_WORKER_OBSERVED_V1): only then does a
+   * `no_output` go (to any other server it is forgotten here unsent: its strict schema would refuse it).
+   */
+  setServerObserved(reads: boolean): void {
+    this.serverObserved = reads;
+  }
+
+  private serverObserved = false;
+
+  /**
+   * #40: the connection's server reads a Worker's name (SERVER_CAPABILITY_WORKER_LABEL_V1): only then does a
+   * `handed_out` carry its `label` (any other server's strict schema would refuse the event).
+   */
+  setServerLabels(reads: boolean): void {
+    this.serverLabels = reads;
+  }
+
+  private serverLabels = false;
+
+  /**
    * This connection's server reads events (or no longer does: a disconnect).
    * Reading: what is unacked goes again, from the oldest.
    */
   setServerReads(reads: boolean): void {
     this.serverReads = reads;
-    if (this.inFlight) clearTimeout(this.inFlight.timer);
+    if (this.inFlight?.timer) clearTimeout(this.inFlight.timer);
     this.inFlight = null;
     if (reads) this.safely(() => this.sendNext());
   }
@@ -390,7 +415,7 @@ export class WorkerEventLog {
       }
     }
     this.deps.recordEvent?.("daemon.worker.events_acked", { launch_count: upTo.size, removed_count: removed });
-    if (this.inFlight) clearTimeout(this.inFlight.timer);
+    if (this.inFlight?.timer) clearTimeout(this.inFlight.timer);
     this.inFlight = null;
     this.safely(() => this.sendNext());
   }
@@ -465,6 +490,14 @@ export class WorkerEventLog {
           this.dropEvent(stored, "malformed", field);
           continue;
         }
+        if (!this.serverObserved && wire.kind === "no_output") {
+          this.forget(stored);
+          continue;
+        }
+        if (!this.serverLabels && wire.kind === "handed_out" && "label" in wire.data) {
+          const { label: _label, ...data } = wire.data;
+          wire = { ...wire, data };
+        }
         if (!this.serverEndReports) {
           if (wire.kind === "end_report_taken" || wire.kind === "end_report") {
             this.forget(stored);
@@ -482,20 +515,30 @@ export class WorkerEventLog {
       if (events.length >= maxPerFrame) break;
     }
     if (events.length === 0) return;
-    if (!this.transport.send({ protocolVersion: WORKER_EVENTS_PROTOCOL_VERSION, events })) return;
+    const flight: { timer: NodeJS.Timeout | null } = { timer: null };
+    // The ack wait starts when the frame is on the wire: at once, or when the
+    // connection's hold until ready lets it go (#185). A hold that drops it
+    // starts it too (the wait's end is the resend). A late call for a frame
+    // no longer in flight (a disconnect or an ack since) does nothing.
+    const startAckWait = () => {
+      if (this.inFlight !== flight || flight.timer || this.stopped) return;
+      flight.timer = setTimeout(() => {
+        // No ack within the wait: counted against each event (a reconnect's resend is not), then the same again
+        // (the server keeps each seq once), until an event's attempts run out.
+        this.inFlight = null;
+        for (const stored of sent) stored.attempts = (stored.attempts ?? 0) + 1;
+        for (const agentId of new Set(sent.map((stored) => stored.agentId))) this.touch(agentId);
+        this.safely(() => this.sendNext());
+      }, this.deps.ackWaitMs ?? DEFAULT_ACK_WAIT_MS);
+      flight.timer.unref?.();
+    };
+    const result = this.transport.send({ protocolVersion: WORKER_EVENTS_PROTOCOL_VERSION, events }, startAckWait);
+    if (!result) return;
     for (const stored of sent) stored.sent = true;
     for (const agentId of new Set(sent.map((stored) => stored.agentId))) this.touch(agentId);
     this.deps.recordEvent?.("daemon.worker.events_sent", { event_count: events.length });
-    const timer = setTimeout(() => {
-      // No ack within the wait: counted against each event (a reconnect's resend is not), then the same again
-      // (the server keeps each seq once), until an event's attempts run out.
-      this.inFlight = null;
-      for (const stored of sent) stored.attempts = (stored.attempts ?? 0) + 1;
-      for (const agentId of new Set(sent.map((stored) => stored.agentId))) this.touch(agentId);
-      this.safely(() => this.sendNext());
-    }, this.deps.ackWaitMs ?? DEFAULT_ACK_WAIT_MS);
-    timer.unref?.();
-    this.inFlight = { timer };
+    this.inFlight = flight;
+    if (result !== "held") startAckWait();
   }
 
   /** A send step never throws out to its caller (`machine:context` handling, an ack, a timer). */

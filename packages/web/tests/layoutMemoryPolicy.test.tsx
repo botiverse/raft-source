@@ -2,22 +2,27 @@ import assert from "node:assert/strict";
 import "./helpers/domSetup";
 import type { ComponentType } from "react";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
-import { BrowserRouter, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import { BrowserRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import ConnectedProfilePanel from "../src/components/profile/ProfilePanel";
 import { useHistoryStep, useHistoryTracker } from "../src/components/topbar/historyNavigation";
 import { searchEntryState } from "../src/features/search/searchOverlayLocation";
 import { placeFor, resetPlaceMigrationForTests, usePlaceMemory } from "../src/hooks/placeMemory";
 import { forgetRememberedPlaces } from "../src/hooks/placeMemoryKeys";
-import { NavigationDepthTracker } from "../src/hooks/useAppNavigate";
+import { NavigationDepthTracker, recordSynchronousMobileBackNavigation } from "../src/hooks/useAppNavigate";
 import { useRailMode } from "../src/hooks/useSidebarTab";
 import type { RailMode } from "../src/hooks/useSidebarTab";
 import { mobileTabForPath, placeOf, railModeForPath } from "../src/navigation/surfaces";
+import { useBesideMemory } from "../src/components/layout/useBesideMemory";
+import type { BesideVisibilityCheck } from "../src/components/layout/besideVisibility";
 import { useAgentStore } from "../src/store/agentStore";
+import { useAuthStore } from "../src/store/authStore";
+import { forgetBesideMemory } from "../src/store/besideMemory";
 import { useMachineStore } from "../src/store/machineStore";
 import type { Machine } from "../src/store/machineStore";
 import { useProfileStore } from "../src/store/profileStore";
 import { resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
+import { useThreadStore } from "../src/store/threadStore";
 import type { Server } from "../src/store/serverStore";
 import { getServerSwitcherTarget } from "../src/utils/serverSwitcherNavigation";
 import { stubDesktopWidth } from "./helpers/desktopWidth";
@@ -73,11 +78,13 @@ const machine: Machine = {
 const BASE = "/s/acme";
 const CHANNEL = `${BASE}/channel/c1`;
 const COMPUTER_PANEL = `${BASE}/computers?profile=computer%3Am1`;
-const RAIL_MODES: readonly RailMode[] = ["search", "activity", "chat", "members", "computers", "apps", "tasks", "settings", "assistant", "artifacts"];
+const RAIL_MODES: readonly RailMode[] = ["search", "activity", "chat", "members", "computers", "apps", "tasks", "settings", "artifacts"];
 const initialAgentState = useAgentStore.getState();
 const initialMachineState = useMachineStore.getState();
 const initialServerState = useServerStore.getState();
 const initialProfileState = useProfileStore.getState();
+const initialAuthState = useAuthStore.getState();
+const initialThreadState = useThreadStore.getState();
 let teardown: Array<() => void> = [];
 
 afterEach(() => {
@@ -90,6 +97,9 @@ afterEach(() => {
   useMachineStore.setState(initialMachineState, true);
   useServerStore.setState(initialServerState, true);
   useProfileStore.setState(initialProfileState, true);
+  forgetBesideMemory("user-1");
+  useAuthStore.setState(initialAuthState, true);
+  useThreadStore.setState(initialThreadState, true);
 });
 
 function LocationProbe() {
@@ -111,7 +121,7 @@ function Links({ links }: { links: Record<string, { to: string; state?: unknown 
 
 /** The layout's place memory, the rail's tabs, a server switch back to Acme and the top bar's ‹. */
 function Shell() {
-  usePlaceMemory(null);
+  usePlaceMemory();
   useHistoryTracker();
   const { selectRailMode } = useRailMode();
   const navigate = useNavigate();
@@ -132,9 +142,30 @@ function StoreClose() {
   return <button type="button" data-testid="close" onClick={() => useProfileStore.getState().closeProfile()} />;
 }
 
-async function mount(start: string, links: Record<string, { to: string; state?: unknown }> = {}, panel: "profile" | "store" | "none" = "none") {
+/** The conversation's beside memory (useBesideMemory), answering every visibility check with `visible`. */
+function BesideMemory() {
+  useBesideMemory(visibleCheck);
+  return null;
+}
+const visibleCheck: BesideVisibilityCheck = async (_conversationId, state) => Object.fromEntries(
+  (["thread", "artifact", "profile"] as const).filter((kind) => state[kind] !== undefined).map((kind) => [kind, "visible"]),
+);
+
+/** A thread opened as the message's replies open it: the store first, then the address sync writes `?thread=`. */
+function OpenThread() {
+  return (
+    <button
+      type="button"
+      data-testid="open-thread"
+      onClick={() => useThreadStore.setState({ openParentChannelId: "c1", openParentMessageId: "p1", openThreadChannelId: "t1", openIntent: "thread" })}
+    />
+  );
+}
+
+async function mount(start: string, links: Record<string, { to: string; state?: unknown }> = {}, panel: "profile" | "store" | "none" = "none", beside = false) {
   teardown.push(stubDesktopWidth());
   useServerStore.setState({ current: server, members: [] });
+  if (beside) useAuthStore.setState({ user: { id: "user-1" } as never });
   resolveServerFeatureFlagsForTests(server.id);
   useAgentStore.setState({ agents: [] });
   useMachineStore.setState({
@@ -160,6 +191,7 @@ async function mount(start: string, links: Record<string, { to: string; state?: 
     <BrowserRouter>
       <NavigationDepthTracker />
       <AddressSync />
+      {beside ? <><BesideMemory /><OpenThread /></> : null}
       <Shell />
       <Routes>
         <Route path="/s/:slug/computer/:machineId" element={<MachineRoute />} />
@@ -198,7 +230,6 @@ const PLACES: ReadonlyArray<readonly [string, string, RailMode, string]> = [
   ["a feedback ticket (an item of the feedback list, #customer-support:#73)", `${BASE}/settings/feedback/ticket/0b9e2c1a-6f4d-4a8b-9c3e-2d1f0a9b8c7d?platform=android`, "settings", `${BASE}/settings/feedback`],
   ["New feedback", `${BASE}/settings/feedback/new`, "settings", `${BASE}/settings/feedback`],
   ["Artifacts with one open", `${BASE}/artifacts?artifact=x1`, "artifacts", `${BASE}/artifacts`],
-  ["Assistant", `${BASE}/assistant`, "assistant", `${BASE}/assistant`],
 ];
 
 for (const [surface, visited, tab, landing] of PLACES) {
@@ -233,7 +264,7 @@ test("place: with nothing remembered, each rail tab lands on its home, a server 
   const homes: Record<RailMode, string> = {
     search: `${BASE}/search`, activity: `${BASE}/activity`, chat: BASE, members: `${BASE}/members`,
     computers: `${BASE}/computers`, apps: `${BASE}/apps`, tasks: `${BASE}/tasks`, settings: `${BASE}/settings/account`,
-    assistant: `${BASE}/assistant`, artifacts: `${BASE}/artifacts`,
+    artifacts: `${BASE}/artifacts`,
   };
   assert.equal(getServerSwitcherTarget("acme"), BASE);
   for (const mode of RAIL_MODES) {
@@ -241,13 +272,12 @@ test("place: with nothing remembered, each rail tab lands on its home, a server 
   }
 });
 
-test("place: not memorable — Settings › Applications, Delete Account, RaftBench, a conversation's search, the own assistant's DM", () => {
+test("place: not memorable — Settings › Applications, Delete Account, RaftBench, a conversation's search", () => {
   assert.equal(placeOf(`${BASE}/settings/integrations`, "acme"), null);
   assert.equal(placeOf(`${BASE}/settings/account/delete`, "acme"), null);
   assert.equal(placeOf(`${BASE}/raftbench`, "acme"), null);
   assert.equal(placeOf(`${CHANNEL}/search?q=x`, "acme"), null);
-  assert.equal(placeOf(`${BASE}/dm/ottie`, "acme", { assistantDmId: "ottie" }), null);
-  assert.deepEqual(placeOf(`${BASE}/dm/d1`, "acme", { assistantDmId: "ottie" }), { tab: "chat", place: `${BASE}/dm/d1` });
+  assert.deepEqual(placeOf(`${BASE}/dm/d1`, "acme"), { tab: "chat", place: `${BASE}/dm/d1` });
   // Another server's address, or no app address at all, is no place of this one.
   assert.equal(placeOf("/s/acme-two/channel/c1", "acme"), null);
   assert.equal(placeOf("https://example.com/s/acme/channel/c1", "acme"), null);
@@ -301,7 +331,7 @@ test("place: the route table — rail tab and phone tab of every server page", (
   const rows: ReadonlyArray<readonly [string, RailMode, string | null]> = [
     ["", "chat", "chat"], ["/channel/c1", "chat", "chat"], ["/dm/d1", "chat", "chat"], ["/saved", "chat", "chat"],
     ["/search", "search", "search"], ["/activity", "activity", "activity"], ["/inbox", "activity", "activity"],
-    ["/tasks", "tasks", "tasks"], ["/assistant", "assistant", "chat"], ["/artifacts", "artifacts", null],
+    ["/tasks", "tasks", "tasks"], ["/artifacts", "artifacts", null],
     ["/apps", "apps", null], ["/members", "members", null], ["/agent/a1", "members", null], ["/human/u1", "members", null],
     ["/computers", "computers", null], ["/computers/this-device", "computers", null], ["/computer/m1", "computers", null],
     ["/machine/m1", "computers", null], ["/settings/account", "settings", null], ["/release-notes", "settings", null],
@@ -337,23 +367,6 @@ test("place: a stored tab or place this build doesn't know (corrupt storage, a n
   assert.equal(placeFor("acme", "chat"), CHANNEL);
   assert.equal(placeFor("acme", "tasks"), `${BASE}/tasks`);
   localStorage.setItem("slock:place:v1:acme", "[1,");
-  assert.equal(placeFor("acme"), BASE);
-});
-
-function OwnAssistantPlaceMemory() {
-  usePlaceMemory("ottie");
-  return null;
-}
-
-test("place: the own assistant's DM migrated into Chat is dropped once the assistant is known", async () => {
-  forgetRememberedPlaces();
-  localStorage.setItem("slock:tabMemory:v2:acme:chat", `${BASE}/dm/ottie`);
-  localStorage.setItem("slock:serverSurface:v1:acme", `${BASE}/dm/ottie`);
-  resetPlaceMigrationForTests();
-  useServerStore.setState({ current: server, members: [] });
-  renderWithIntl(<MemoryRouter initialEntries={[`${BASE}/raftbench`]}><OwnAssistantPlaceMemory /></MemoryRouter>);
-  await settle();
-  assert.equal(placeFor("acme", "chat"), BASE);
   assert.equal(placeFor("acme"), BASE);
 });
 
@@ -486,4 +499,35 @@ test("close: a profile over a channel — × stays on the channel", async () => 
   await waitFor(() => assert.equal(useProfileStore.getState().profileId, "u1"));
   fireEvent.click(screen.getByTestId("close"));
   await waitFor(() => assert.equal(location(), CHANNEL));
+});
+
+// ---- What was open beside a conversation (useBesideMemory) ----
+
+// #proj-stamp:#124 (staging e2e folded-back-stays-in-channel, run 46963579672):
+// BrowserRouter renders each address in a transition, and a second navigation
+// before that render merges into it, so the thread's address is never rendered.
+// The thread was open on screen all the same; returning must bring it back.
+test("beside: a thread opened, then another channel picked before the router rendered the thread's address, comes back on return", async () => {
+  await mount(CHANNEL, { other: { to: `${BASE}/channel/c2` }, back: { to: CHANNEL } }, "none", true);
+  act(() => {
+    fireEvent.click(screen.getByTestId("open-thread"));
+    assert.equal(window.location.search, "?thread=c1%3Ap1");
+    fireEvent.click(screen.getByTestId("other"));
+  });
+  await waitFor(() => assert.equal(location(), `${BASE}/channel/c2`));
+  fireEvent.click(screen.getByTestId("back"));
+  await waitFor(() => assert.equal(location(), `${CHANNEL}?thread=c1%3Ap1`));
+});
+
+test("beside: an address written after the conversation was left (its render still to come) changes nothing remembered for it", async () => {
+  await mount(CHANNEL, { other: { to: `${BASE}/channel/c2` }, back: { to: CHANNEL } }, "none", true);
+  fireEvent.click(screen.getByTestId("open-thread"));
+  await waitFor(() => assert.equal(location(), `${CHANNEL}?thread=c1%3Ap1`));
+  act(() => {
+    fireEvent.click(screen.getByTestId("other"));
+    recordSynchronousMobileBackNavigation("REPLACE", `${BASE}/channel/c2`);
+  });
+  await waitFor(() => assert.equal(location(), `${BASE}/channel/c2`));
+  fireEvent.click(screen.getByTestId("back"));
+  await waitFor(() => assert.equal(location(), `${CHANNEL}?thread=c1%3Ap1`));
 });

@@ -32,6 +32,7 @@ import {
   clearResolvedQuotesHydration,
   hydrateLiveMessageResolvedQuotes,
 } from "../src/store/resolvedQuotesHydrationStore";
+import { refreshQuotesOfChangedMessage } from "../src/store/messageUpdatedApply";
 import { useServerStore } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 import { resetUploadCapability, withUploadCapability } from "./helpers/uploadCapability";
@@ -317,6 +318,204 @@ test("hydrateLiveMessageResolvedQuotes upgrades a WS-received message via per-vi
       assert.ok(screen.getByTestId("message-quote-reply-ws-live-1"));
     });
     assert.deepEqual(requestedUrls, ["/messages/ws-live-1/resolved-quotes"]);
+  } finally {
+    resetAll();
+  }
+});
+
+test("QuoteReplyBlocks draws what became of each quoted message (slock#18101): one muted line, never its words or msg=<id>", () => {
+  try {
+    seedStores();
+    const jumped: string[] = [];
+    // A list page's copy, as the server projects it for this reader.
+    const content = [
+      "> (quoted message deleted)",
+      "> msg=54a733de",
+      "",
+      "> (quoted text was edited)",
+      "> msg=99bbccdd",
+      "",
+      "> (quoted message unavailable)",
+      "> msg=0badc0de",
+      "",
+      "> (quoted message deleted)",
+      "> msg=7c3a2e5f",
+      "",
+      "> a status naming another message",
+      "> msg=1234abcd",
+      "",
+      "> msg=feedface",
+      "",
+      "```",
+      "> msg=c0ffee00",
+      "```",
+      "",
+      "My reply.",
+    ].join("\n");
+    const quoteStatuses = new Map([
+      [0, { index: 0, msgId: "54a733de", status: "deleted" as const }],
+      [1, { index: 1, msgId: "99bbccdd", status: "edited" as const }],
+      [2, { index: 2, msgId: "0badc0de", status: "unavailable" as const }],
+      [3, { index: 3, msgId: "7c3a2e5f", status: "deleted" as const }], // sent as `hidden`
+      [4, { index: 4, msgId: "ffff0000", status: "deleted" as const }],
+    ]);
+    const { container } = render(
+      <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+        <TestIntlProvider>
+          <QuotedMessageLocalJumpContext.Provider value={(id) => { jumped.push(id); return true; }}>
+            <QuoteReplyBlocks
+              {...baseMarkdownProps()}
+              messageId="reply-status-1"
+              resolvedQuotes={{ "1": SAMPLE_QUOTE_2 }}
+              quoteStatuses={quoteStatuses}
+              content={content}
+            />
+          </QuotedMessageLocalJumpContext.Provider>
+        </TestIntlProvider>
+      </MemoryRouter>,
+    );
+    assert.equal(screen.getByTestId("message-quote-status-reply-status-1-0").textContent, "This message was deleted");
+    assert.equal(screen.getByTestId("message-quote-status-reply-status-1-2").textContent, "You can't view this message");
+    assert.equal(screen.getByTestId("message-quote-status-reply-status-1-3").textContent, "This message was deleted");
+    assert.equal(screen.getByTestId("message-quote-status-reply-status-1-4").textContent, "You can't view this message");
+    const bare = container.querySelector("[data-testid^='message-quote-status-reply-status-1-bare-']");
+    assert.equal(bare?.textContent, "You can't view this message");
+    for (const line of ["message-quote-status-reply-status-1-0", "message-quote-status-reply-status-1-2"]) {
+      assert.ok(screen.getByTestId(line).querySelector("button, a") === null, "no jump, author or time");
+    }
+
+    // A passage edited out of its message: says so, keeps the author and the jump, no highlight.
+    const edited = screen.getByTestId("message-quote-reply-reply-status-1-1-chip");
+    assert.equal(edited.querySelector("[data-quote-chip-excerpt]")?.textContent, "The quoted text was edited");
+    assert.ok(screen.getByTestId("message-quote-reply-reply-status-1-1").textContent?.includes("Sage"));
+    fireEvent.click(edited);
+    assert.deepEqual(jumped, [SAMPLE_QUOTE_2.messageId]);
+    assert.equal(useQuoteJumpHighlightStore.getState().target, null);
+
+    const text = container.textContent ?? "";
+    assert.ok(!text.includes("(quoted"), "the server's placeholder words are never shown");
+    assert.ok(!text.includes("msg=feedface"), "a quote holding only msg=<id> never shows it");
+    assert.ok(text.includes("msg=c0ffee00"), "fenced code stays as written");
+    assert.ok(text.includes("My reply."));
+
+    // Cody (#64 a0646d9a): a deleted quote is exactly these two lines; with its status missing or late, still never the placeholder.
+    cleanup();
+    const exact = "> (quoted message deleted)\n> msg=12345678\n\nAfter the quote.";
+    const late = render(
+      <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+        <TestIntlProvider>
+          <QuoteReplyBlocks {...baseMarkdownProps()} messageId="reply-status-late" content={exact} />
+        </TestIntlProvider>
+      </MemoryRouter>,
+    );
+    assert.equal(screen.getByTestId("message-quote-status-reply-status-late-0").textContent, "This message was deleted");
+    assert.ok(!(late.container.textContent ?? "").includes("(quoted message deleted)"));
+    assert.ok(!(late.container.textContent ?? "").includes("msg=12345678"));
+  } finally {
+    resetAll();
+  }
+});
+
+test("a room broadcast's quote holds an empty box until this reader's answer, then a live delete refreshes the replies quoting it", async () => {
+  try {
+    seedStores();
+    const quoted = "54a733de-1111-4222-8333-1234567890ab";
+    const answers: Array<(data: unknown) => void> = [];
+    const requested: string[] = [];
+    api.get = ((url: string) => {
+      requested.push(url);
+      return new Promise((resolve) => answers.push((data) => resolve({ data })));
+    }) as typeof api.get;
+
+    // What `message:new` carries: no statuses, the "unavailable" placeholder where the words go.
+    const broadcast = "> (quoted message unavailable)\n> msg=54a733de\n\nLive reply.";
+    const reply = { id: "ws-live-status", channelId: CHANNEL_ID, content: broadcast } as Message;
+    useMessageStore.setState({ channelMessages: { [CHANNEL_ID]: [reply] } } as never);
+    act(() => hydrateLiveMessageResolvedQuotes(reply));
+    render(
+      <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+        <TestIntlProvider>
+          <QuoteReplyBlocks {...baseMarkdownProps()} messageId="ws-live-status" content={broadcast} />
+        </TestIntlProvider>
+      </MemoryRouter>,
+    );
+    const waiting = screen.getByTestId("message-quote-status-ws-live-status-0");
+    assert.equal(waiting.getAttribute("aria-busy"), "true");
+    assert.equal(waiting.textContent, "", "nothing said before the answer");
+
+    await act(async () => answers.shift()!({
+      content: "> follow raft design system\n> msg=54a733de\n\nLive reply.",
+      resolvedQuotes: { "0": SAMPLE_QUOTE_1 },
+      quoteStatuses: {},
+    }));
+    await waitFor(() => assert.ok(screen.getByTestId("message-quote-reply-ws-live-status")));
+    assert.ok(screen.getByTestId("message-quote-reply-ws-live-status").textContent?.includes("follow raft design system"));
+
+    // The quoted message is deleted live: the loaded replies quoting it ask again.
+    act(() => refreshQuotesOfChangedMessage({ id: quoted, channelId: CHANNEL_ID, deletedAt: "2026-12-03T10:00:00.000Z" }));
+    assert.deepEqual(requested, ["/messages/ws-live-status/resolved-quotes", "/messages/ws-live-status/resolved-quotes"]);
+    await act(async () => answers.shift()!({
+      content: "> (quoted message deleted)\n> msg=54a733de\n\nLive reply.",
+      resolvedQuotes: {},
+      quoteStatuses: { "0": { index: 0, msgId: "54a733de", status: "deleted" } },
+    }));
+    await waitFor(() => assert.equal(screen.getByTestId("message-quote-status-ws-live-status-0").textContent, "This message was deleted"));
+
+    // A message nobody quotes changing asks nothing.
+    act(() => refreshQuotesOfChangedMessage({ id: "99bbccdd-2222-4333-8444-1234567890cd", channelId: CHANNEL_ID, deletedAt: "2026-12-03T10:00:00.000Z" }));
+    assert.equal(requested.length, 2);
+  } finally {
+    useMessageStore.setState({ channelMessages: {} } as never);
+    resetAll();
+  }
+});
+
+test("an edit while resolved-quotes is out: the old answer never stands in for the new words, and the new words are asked for (Jasper, #18122)", async () => {
+  try {
+    seedStores();
+    const answers: Array<(data: unknown) => void> = [];
+    api.get = (() => new Promise((resolve) => answers.push((data) => resolve({ data })))) as typeof api.get;
+    const ref = "> (quoted message unavailable)\n> msg=54a733de\n\n";
+    const before = { id: "ws-edit-race", content: `${ref}first words` };
+    const after = { id: "ws-edit-race", content: `${ref}second words` };
+    const view = (content: string) => (
+      <MemoryRouter initialEntries={["/s/raft/channel/chan-quote-1"]}>
+        <TestIntlProvider>
+          <QuoteReplyBlocks {...baseMarkdownProps()} messageId="ws-edit-race" content={content} />
+        </TestIntlProvider>
+      </MemoryRouter>
+    );
+
+    // 1. The broadcast copy asks; 2. the author edits while that is out (message:updated forces).
+    act(() => hydrateLiveMessageResolvedQuotes(before));
+    const { container, rerender } = render(view(before.content));
+    act(() => hydrateLiveMessageResolvedQuotes(after, { force: true }));
+    rerender(view(after.content));
+    assert.equal(answers.length, 1, "one request at a time");
+
+    // 3. The old answer lands: dropped, and the new words are asked for.
+    await act(async () => answers.shift()!({
+      content: "> follow raft design system\n> msg=54a733de\n\nfirst words",
+      resolvedQuotes: { "0": SAMPLE_QUOTE_1 },
+      quoteStatuses: {},
+    }));
+    assert.ok(!(container.textContent ?? "").includes("first words"), "the pre-edit words never show");
+    assert.ok((container.textContent ?? "").includes("second words"));
+    await waitFor(() => assert.equal(answers.length, 1, "asked again for the edited words"));
+    await act(async () => answers.shift()!({
+      content: "> follow raft design system\n> msg=54a733de\n\nsecond words",
+      resolvedQuotes: { "0": SAMPLE_QUOTE_1 },
+      quoteStatuses: {},
+    }));
+    await waitFor(() => assert.ok(screen.getByTestId("message-quote-reply-ws-edit-race")));
+    assert.ok((container.textContent ?? "").includes("second words"));
+
+    // An answer already in: the next edit drops it at once, before anything is asked.
+    const third = { id: "ws-edit-race", content: `${ref}third words` };
+    act(() => hydrateLiveMessageResolvedQuotes(third, { force: true }));
+    rerender(view(third.content));
+    assert.ok(!(container.textContent ?? "").includes("second words"));
+    assert.ok((container.textContent ?? "").includes("third words"));
   } finally {
     resetAll();
   }

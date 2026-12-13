@@ -143,13 +143,30 @@ export function reportVoiceDictationOutcome(report: VoiceDictationOutcomeReport)
 /** Starting another dictation within this window without sending counts as a re-record. */
 export const RE_RECORD_WINDOW_MS = 10_000;
 
-/** In-memory snapshot of the most recent dictation for internal-only opt-in bad-case reporting (#wg-call:#6). */
+/** In-memory snapshot of a completed dictation outcome (submitted or abandoned) for optional feedback (#wg-call:#6, #wg-live:#28). */
 export interface VoiceDictationFeedbackTarget {
   readonly serverId: string;
   readonly sessionId: string;
   readonly raw: string;
   readonly refined: string;
   readonly sent?: string;
+  readonly editRatio: number;
+  readonly abandoned: boolean;
+  readonly reRecorded: boolean;
+}
+
+/**
+ * Ephemeral in-memory association from a submitted outcome target to the full
+ * post-dictation composer snapshot (`pending.dictatedText`), used strictly on
+ * device for local personal-dictionary edit-diff extraction (#wg-live:#47).
+ * Held in a WeakMap so it never enters controller state, telemetry, or JSON.
+ */
+const submittedDictatedTextByTarget = new WeakMap<VoiceDictationFeedbackTarget, string>();
+
+export function getSubmittedDictatedText(
+  target: VoiceDictationFeedbackTarget | null,
+): string | null {
+  return target ? (submittedDictatedTextByTarget.get(target) ?? null) : null;
 }
 
 export interface DictationTranscriptCapture {
@@ -203,6 +220,7 @@ interface PendingDictationOutcome {
   readonly clientConnectMs: number | null;
   readonly clientFirstPartialMs: number | null;
   readonly sentBeforeRefineDone: boolean;
+  readonly usedFallback: boolean;
 }
 
 export interface VoiceDictationOutcomeTrackerDeps {
@@ -211,13 +229,15 @@ export interface VoiceDictationOutcomeTrackerDeps {
   isApplyingEdit: () => boolean;
   now: () => number;
   onOutcomeReport: (report: VoiceDictationOutcomeReport) => void;
+  onFeedbackTargetReady?: (target: VoiceDictationFeedbackTarget) => void;
 }
 
-/** Tracks post-dictation edit/abandon/re-record outcomes and internal feedback target snapshots. */
+/** Tracks post-dictation edit/abandon/re-record outcomes and feedback target snapshots. */
 export class VoiceDictationOutcomeTracker {
   private readonly deps: VoiceDictationOutcomeTrackerDeps;
   private pending: PendingDictationOutcome | null = null;
   private detachClearListener: (() => void) | null = null;
+  private pendingReRecordPriority = false;
 
   constructor(deps: VoiceDictationOutcomeTrackerDeps) {
     this.deps = deps;
@@ -226,7 +246,13 @@ export class VoiceDictationOutcomeTracker {
   onStartNewSession(nowMs: number): void {
     if (!this.pending) return;
     const isReRecord = nowMs - this.pending.endedAt <= RE_RECORD_WINDOW_MS;
-    this.flushAbandoned(isReRecord);
+    if (isReRecord) this.pendingReRecordPriority = true;
+    this.flushAbandoned(isReRecord, false);
+  }
+
+  /** Clear pending re-record priority when a follow-up dictation is ignored/aborted without text (#wg-live:#46). */
+  clearReRecordPriority(): void {
+    this.pendingReRecordPriority = false;
   }
 
   capture(input: {
@@ -237,13 +263,20 @@ export class VoiceDictationOutcomeTracker {
     connectedAt: number | null;
     firstPartialAt: number | null;
     sentBeforeRefineDone: boolean;
-  }): VoiceDictationFeedbackTarget | null {
-    if (!input.sessionId) return null;
+    usedFallback?: boolean;
+  }): void {
+    if (!input.sessionId) {
+      this.pendingReRecordPriority = false;
+      return;
+    }
     const composerValue = this.deps.getComposerValue();
     const rawText = input.transcript.v2LastRawText || input.transcript.rawFinals.join(" ") || composerValue;
     const refinedText = input.transcript.v2LastRefinedText ?? input.transcript.v1LastSessionRefined ?? rawText;
     const dictatedText = composerValue.trim().length > 0 ? composerValue : refinedText;
-    if (dictatedText.trim().length === 0) return null;
+    if (dictatedText.trim().length === 0) {
+      this.pendingReRecordPriority = false;
+      return;
+    }
 
     this.clear();
     this.pending = {
@@ -260,15 +293,9 @@ export class VoiceDictationOutcomeTracker {
         ? Math.max(0, Math.round(input.firstPartialAt - input.startedAt))
         : null,
       sentBeforeRefineDone: input.sentBeforeRefineDone,
+      usedFallback: input.usedFallback === true,
     };
     this.attachClearWatcher();
-    if (input.sentBeforeRefineDone) return null;
-    return {
-      serverId: input.serverId,
-      sessionId: input.sessionId,
-      raw: rawText.trim().slice(0, 2_000),
-      refined: refinedText.trim().slice(0, 2_000),
-    };
   }
 
   reportSubmitted(sentText: string): VoiceDictationFeedbackTarget | null {
@@ -276,6 +303,8 @@ export class VoiceDictationOutcomeTracker {
     if (!pending) return null;
     this.clear();
     const metrics = computeDictationEditMetrics(pending.dictatedText, sentText);
+    const carriedReRecord = this.pendingReRecordPriority;
+    this.pendingReRecordPriority = false;
     this.deps.onOutcomeReport({
       serverId: pending.serverId,
       sessionId: pending.sessionId,
@@ -291,20 +320,27 @@ export class VoiceDictationOutcomeTracker {
         clientConnectMs: pending.clientConnectMs,
         clientFirstPartialMs: pending.clientFirstPartialMs,
         clientPlatform: detectVoiceFeedbackClientPlatform(),
+        usedFallback: pending.usedFallback,
       },
     });
-    return {
+    const target: VoiceDictationFeedbackTarget = {
       serverId: pending.serverId,
       sessionId: pending.sessionId,
       raw: pending.rawText.slice(0, 2_000),
       refined: pending.refinedText.slice(0, 2_000),
       sent: sentText.trim().slice(0, 2_000),
+      editRatio: metrics.editRatio,
+      abandoned: false,
+      reRecorded: carriedReRecord,
     };
+    submittedDictatedTextByTarget.set(target, pending.dictatedText);
+    this.deps.onFeedbackTargetReady?.(target);
+    return target;
   }
 
-  flushAbandoned(reRecorded: boolean): void {
+  flushAbandoned(reRecorded: boolean, emitFeedbackTarget = false): VoiceDictationFeedbackTarget | null {
     const pending = this.pending;
-    if (!pending) return;
+    if (!pending) return null;
     this.clear();
     const metrics = computeDictationEditMetrics(pending.dictatedText, "");
     this.deps.onOutcomeReport({
@@ -322,14 +358,34 @@ export class VoiceDictationOutcomeTracker {
         clientConnectMs: pending.clientConnectMs,
         clientFirstPartialMs: pending.clientFirstPartialMs,
         clientPlatform: detectVoiceFeedbackClientPlatform(),
+        usedFallback: pending.usedFallback,
       },
     });
+    if (!emitFeedbackTarget) return null;
+    const carriedReRecord = this.pendingReRecordPriority;
+    this.pendingReRecordPriority = false;
+    const target: VoiceDictationFeedbackTarget = {
+      serverId: pending.serverId,
+      sessionId: pending.sessionId,
+      raw: pending.rawText.slice(0, 2_000),
+      refined: pending.refinedText.slice(0, 2_000),
+      editRatio: 1,
+      abandoned: true,
+      reRecorded: reRecorded || carriedReRecord,
+    };
+    this.deps.onFeedbackTargetReady?.(target);
+    return target;
   }
 
   clear(): void {
     this.pending = null;
     this.detachClearListener?.();
     this.detachClearListener = null;
+  }
+
+  reset(): void {
+    this.clear();
+    this.pendingReRecordPriority = false;
   }
 
   private attachClearWatcher(): void {
@@ -340,7 +396,7 @@ export class VoiceDictationOutcomeTracker {
     const onInput = () => {
       if (this.deps.isApplyingEdit() || !this.pending) return;
       if (this.deps.getComposerValue().trim().length === 0) {
-        this.flushAbandoned(false);
+        this.flushAbandoned(false, true);
       }
     };
     fieldEl.addEventListener("input", onInput);

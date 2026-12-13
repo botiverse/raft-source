@@ -7,7 +7,7 @@ import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest"
 /** One Server's lookup of the requested App, as the host got it before showing anything. */
 export interface SignInLookup {
   serverId: string;
-  client: Pick<LoginClientSummary, "name" | "returnUrl" | "availability" | "loginMode" | "scopeValidation" | "consent">;
+  client: Pick<LoginClientSummary, "name" | "returnUrl" | "returnUrls" | "availability" | "loginMode" | "scopeValidation" | "consent">;
 }
 
 /** Where a sign-in the person already consented to goes without the sheet: the account, or one Server. */

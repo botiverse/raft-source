@@ -132,6 +132,36 @@ stamp run download <run-id> -R botiverse/slock --name visual-shots-pr-<n> --dir 
 runs before planning. Route shots are `tests/visual-shots-routes.spec.ts`,
 which defines no tests outside this job.
 
+## Alignment audit (on demand)
+
+raft-design's optical alignment audit
+([`scripts/align-audit.mjs`](https://github.com/botiverse/raft-design/blob/main/scripts/align-audit.mjs),
+[Checking alignment](https://raft-design.botiverse.build/foundations/alignment#checking-alignment))
+can measure every row of the cases this suite renders: it lists each part 0.75px
+or more off its row's main text, with an overlay picture. It is off unless
+`SLOCK_ALIGN_AUDIT` names a raft-design checkout (one whose script exports
+`auditPage`; no install is needed there); then
+[`tests/alignAudit.ts`](tests/alignAudit.ts) draws the cases in raft-design's
+pinned fonts and measures each one after its capture, into
+`<checkout>/align-audit/slock`. The measuring code stays in raft-design. From
+`packages/web`:
+
+```bash
+RD=~/src/raft-design   # a raft-design checkout
+node $RD/scripts/align-audit.mjs --reset --out $RD/align-audit/slock
+SLOCK_ALIGN_AUDIT=$RD SLOCK_VISUAL_RESULT_ROOT=/tmp/align-shots \
+  SLOCK_VISUAL_CASE_IDS=screens.wide.channel,components.thread.message.row \
+  pnpm exec playwright test --config playwright.visual-testing.config.ts tests/react-provider.spec.ts
+node $RD/scripts/align-audit.mjs --report-only --out $RD/align-audit/slock
+```
+
+The report is `$RD/align-audit/slock/report.md`. Without `SLOCK_VISUAL_CASE_IDS`
+it measures every case the suite captures. An audit run draws latin text in
+raft-design's font files, so its captures are not baselines: keep them out of
+`visual-testing-results` with `SLOCK_VISUAL_RESULT_ROOT`, as above. A case at
+density 1 is measured more coarsely than the 0.75px threshold; the 2x and 3x
+cases are exact.
+
 ## CLI
 
 ```bash
@@ -438,7 +468,7 @@ Every case whose captured surface is a whole phone screen that can scroll has
   `components.members.agent-lifecycle-actions`, every
   `screens.members.agent-detail.*` tab/state, `screens.members.human.profile`.
 - Lists: `screens.home.channel-list` (+ `.dark`), `components.home.search.results`,
-  `components.tasks.panel.states`, `components.channel.members.add-panel`,
+  `components.channel.members.add-panel`,
   `components.thread.forward-modal` (a full-screen page, not a dialog).
 - Thread surfaces: `components.thread.comment-anchor`,
   `components.thread.message-share.selection`.

@@ -95,6 +95,23 @@ export async function mayResolve(actor: ServerViewActor, item: ArtifactItemRow, 
   return asAuthor! || asModerator!;
 }
 
+/**
+ * Count how many of `roots` the actor may NOT resolve, by the exact same rule as `mayResolve`
+ * (using one batched standing lookup when any root is authored by someone else).
+ */
+export async function countUnresolvableThreads(
+  actor: ServerViewActor,
+  item: ArtifactItemRow,
+  roots: readonly Pick<ArtifactCommentRow, "authorType" | "authorId">[],
+  executor?: DatabaseExecutor,
+): Promise<number> {
+  if (roots.length === 0) return 0;
+  const others = roots.filter((root) => !sameActor(actor, threadAuthorOf(root)));
+  if (others.length === 0) return 0;
+  const [asAuthor, asModerator] = await canManageObjectActions(actor, { serverId: item.serverId, author: artifactAuthorOf(item) }, ["delete", "moderate"], { executor });
+  return asAuthor! || asModerator! ? 0 : others.length;
+}
+
 export type ResolvableThread =
   | { kind: "ok"; root: ArtifactCommentRow }
   | { kind: "not_found" }

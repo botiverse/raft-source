@@ -71,6 +71,8 @@ export const CLAIMED_AUTH_POLICY_PREFIXES: readonly string[] = [
  * mint endpoint. Legacy machine-on-behalf routes are intentionally not
  * registry-owned here.
  */
+import { REMOVED_ASSISTANT_AGENT_API_ROUTES } from "../lib/assistantRemovedRoutes";
+
 export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   // ---------------------------------------------------------------------------
   // RFC v0.8 — `/internal/agent-api/*`.
@@ -80,6 +82,7 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   // act on the credential's bound agent identity.
   // ---------------------------------------------------------------------------
   { method: "GET", path: "/internal/agent-api/raftbench/findings", principal: "sk_agent", note: "Explicit admin grant and caller source visibility" },
+  { method: "GET", path: "/internal/agent-api/agents/:name/state-history", principal: "sk_agent", note: "#wg-rbac:#142 — another agent's state and time only, for a reader agent whose own server role is admin; logged" },
   { method: "GET", path: "/internal/agent-api/raftbench/context", principal: "sk_agent", note: "Staging-only bound RaftBench source context" },
   { method: "POST", path: "/internal/agent-api/raftbench/submit", principal: "sk_agent", note: "Staging-only bound RaftBench result submission" },
   {
@@ -361,6 +364,7 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   { method: "POST", path: "/internal/agent-api/credentials/self/revoke", principal: "sk_agent", note: "the holder revokes the very key it authenticated with (self_revoked); person-minted keys only" },
   { method: "POST", path: "/internal/agent-api/activity", principal: "sk_agent", note: "external plugin activity ingest (#2886) — bridge-forwarded, plugin-reported telemetry" },
   { method: "POST", path: "/internal/agent-api/third-party-events/delivered", principal: "sk_agent", note: "task #175 — managed daemon reports third-party events it served from its Local Inbox" },
+  { method: "POST", path: "/internal/agent-api/inbox/revalidate", principal: "sk_agent", note: "#proj-runtime:#144 — managed daemon revalidates held inbox messages under the agent's own credential on reconnect" },
   { method: "POST", path: "/internal/agent-api/resolve-channel", principal: "sk_agent", note: "RFC v0.8 — agent-self channel resolution" },
   { method: "POST", path: "/internal/agent-api/upload", principal: "sk_agent", note: "RFC v0.8 — agent-self attachment upload" },
   { method: "GET", path: "/internal/agent-api/attachment-upload-capabilities", principal: "sk_agent", note: "direct attachment upload — server-authoritative agent capability" },
@@ -371,6 +375,9 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   { method: "GET", path: "/internal/agent-api/attachments/:attachmentId", principal: "sk_agent", note: "RFC v0.8 — agent-self attachment download" },
   { method: "GET", path: "/internal/agent-api/attachments/:attachmentId/url", principal: "sk_agent", note: "agent-self short-lived attachment download URL (same resolution as the download route)" },
   { method: "GET", path: "/internal/agent-api/attachments/:attachmentId/comments", principal: "sk_agent", note: "attachment-comments MVP — agent-self scoped comment list" },
+  { method: "GET", path: "/internal/agent-api/messages/:messageId/edit", principal: "sk_agent", note: "author snapshot for editing with send capability" },
+  { method: "PATCH", path: "/internal/agent-api/messages/:messageId", principal: "sk_agent", note: "author mutation with send capability" },
+  { method: "DELETE", path: "/internal/agent-api/messages/:messageId", principal: "sk_agent", note: "author mutation with send capability" },
   { method: "POST", path: "/internal/agent-api/attachments/:attachmentId/comments", principal: "sk_agent", note: "attachment-comments MVP — agent-self scoped comment create" },
   // First-party apps' agent API, each route from its app's fragment
   // (packages/shared/src/apps/<id>/agentApi.ts): the agent's own credential.
@@ -392,29 +399,13 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   { method: "POST", path: "/internal/agent-api/inbox/app-follow", principal: "sk_agent", note: "#proj-apps:#101 — agent-self: follow or unfollow an App Topic it has notices about" },
   { method: "POST", path: "/internal/agent-api/inbox/app-mute", principal: "sk_agent", note: "#proj-apps:#101 — agent-self: mute or unmute an App it has notices from, or one of its categories" },
   { method: "POST", path: "/internal/agent-api/inbox/rows", principal: "sk_agent", note: "agent-self: the raft inbox check rows of the conversations its Computer names (read-only; POST for its body)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-inbox", principal: "sk_agent", note: "RFC 074 assistant — owner's inbox, DMs unless the owner turned that off (RFC 077; assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-messages", principal: "sk_agent", note: "RFC 074 assistant — read an owner-visible conversation, DMs unless the owner turned that off (RFC 077; assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-artifact", principal: "sk_agent", note: "RFC 075 assistant — read an Artifact the owner can open, by the web's checks with the owner as reader (#proj-assistant:#31; assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/owner-artifact", principal: "sk_agent", note: "RFC 075 assistant — publish an Artifact as itself into its DM with its owner, or a new version of one it published (#proj-assistant:#31; assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/owner-artifact/as-owner", principal: "sk_agent", note: "assistant — publish an Artifact as its owner while \"send as me\" is on, into a conversation the owner may post in, under send-as-owner's rules (#proj-assistant:#33; assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-activity", principal: "sk_agent", note: "RFC 077 assistant — the owner's own actions since a time, references only (assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-resolve", principal: "sk_agent", note: "RFC 077 assistant — who @name is as the owner would find them; unseen = not found (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/check-state/import", principal: "sk_agent", note: "RFC 077 step 2c assistant — one-time brief-state push when raftCheck turns on (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/send-as-owner", principal: "sk_agent", note: "RFC 077 assistant — send as its owner, labeled delegated_by (assistants only, owner opt-in)" },
-  { method: "POST", path: "/internal/agent-api/assistant/forward-as-owner", principal: "sk_agent", note: "RFC 077 assistant — forward as its owner by the web's forward rules, labeled delegated_by (assistants only, owner opt-in)" },
-  { method: "GET", path: "/internal/agent-api/assistant/forward-targets", principal: "sk_agent", note: "RFC 077 assistant — the forward picker's search as its owner (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/notify", principal: "sk_agent", note: "RFC 077 step 2 assistant — the model's lines for a Raft check; Raft composes and sends the owner DM (assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/contact-rules", principal: "sk_agent", note: "RFC 077 step 1 assistant — the owner's contact rules, quiet hours and default lines (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/contact-rules", principal: "sk_agent", note: "RFC 077 step 1 assistant — store (or update) a contact rule for the owner (assistants only)" },
-  { method: "DELETE", path: "/internal/agent-api/assistant/contact-rules/:ruleId", principal: "sk_agent", note: "RFC 077 step 1 assistant — remove one of the owner's contact rules (assistants only)" },
-  { method: "PUT", path: "/internal/agent-api/assistant/contact-settings", principal: "sk_agent", note: "RFC 077 step 1 assistant — set or turn off the owner's quiet hours (assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/owner-settings", principal: "sk_agent", note: "assistant — the owner's theme in this server, UI language and time zone (assistants only)" },
-  { method: "PATCH", path: "/internal/agent-api/assistant/owner-settings", principal: "sk_agent", note: "assistant — change the owner's theme in this server, UI language or time zone; each change audited for the owner (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/contact-rules/import", principal: "sk_agent", note: "RFC 077 step 1 assistant — one-time import of the runtime's rules, idempotent by rule id (assistants only)" },
-  { method: "POST", path: "/internal/agent-api/assistant/told", principal: "sk_agent", note: "RFC 077 step 1 assistant — record what the owner was already told (owner-visible messages only) (assistants only)" },
-  { method: "GET", path: "/internal/agent-api/assistant/told", principal: "sk_agent", note: "RFC 077 step 1 assistant — list what the owner was already told (assistants only)" },
   { method: "POST", path: "/internal/agent-api/threads/follow", principal: "sk_agent", note: "agent-self thread follow (parity with raft task follow)" },
   { method: "POST", path: "/internal/agent-api/threads/unfollow", principal: "sk_agent", note: "RFC v0.8 — agent-self thread unfollow" },
+  // The removed personal assistant's routes (#proj-assistant:#41): old plugins still call them; an agent's
+  // key is authenticated as for any route (an assistant's is refused whole) and the route answers 410 assistant_removed.
+  ...REMOVED_ASSISTANT_AGENT_API_ROUTES.map((route) => ({
+    method: route.method, path: route.fullPath, principal: "sk_agent" as const, note: "removed personal assistant route: 410 assistant_removed",
+  })),
   { method: "POST", path: "/internal/agent-api/focus", principal: "sk_agent", note: "Focus (agent_focus_v0) — agent-self: focus a thread, DM or task conversation it can read" },
   { method: "POST", path: "/internal/agent-api/unfocus", principal: "sk_agent", note: "Focus (agent_focus_v0) — agent-self: stop focusing a conversation" },
   { method: "GET", path: "/internal/agent-api/focus", principal: "sk_agent", note: "Focus (agent_focus_v0) — agent-self: its focused conversations" },
@@ -434,6 +425,7 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   { method: "POST", path: "/internal/agent-api/integrations/app/update", principal: "sk_agent", note: "task #163 — owner-or-server-admin update of a source-owned app" },
   { method: "POST", path: "/internal/agent-api/integrations/app/manage", principal: "sk_agent", note: "task #163 — owner-or-server-admin app lifecycle and distribution management" },
   { method: "POST", path: "/internal/agent-api/integrations/app/logo", principal: "sk_agent", note: "task #163 — owner-or-server-admin app logo upload" },
+  { method: "POST", path: "/internal/agent-api/integrations/app/monochrome-icon", principal: "sk_agent", note: "#proj-apps:#152 — owner-or-server-admin app monochrome icon upload" },
   { method: "GET", path: "/internal/agent-api/integrations/app/release-notes", principal: "sk_agent", note: "#proj-apps:#111 — owner-or-server-admin list of a source-owned app's release notes" },
   { method: "POST", path: "/internal/agent-api/integrations/app/release-notes", principal: "sk_agent", note: "#proj-apps:#111 — owner-or-server-admin release note write for a source-owned app" },
   { method: "POST", path: "/internal/agent-api/integrations/app/release-notes/withdraw", principal: "sk_agent", note: "#proj-apps:#111 — owner-or-server-admin release note withdraw" },
@@ -467,6 +459,7 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
   { method: "PATCH", path: "/internal/agent-api/apps/:appId/config", principal: "sk_agent", note: "RAP App Config v0.1 — atomically update config for the bound agent" },
   { method: "POST", path: "/internal/agent-api/prepare-action", principal: "sk_agent", note: "RFC v0.8 — agent-self action card prepare" },
   { method: "POST", path: "/internal/agent-api/actions/:messageId/withdraw", principal: "sk_agent", note: "Question cards — the asking agent withdraws its own unanswered card" },
+  { method: "POST", path: "/internal/agent-api/actions/:messageId/external-agent-login/claim", principal: "sk_agent", note: "#raft-architecture:#64 — the proposing agent claims the login of the external agent its card made" },
   { method: "GET", path: "/internal/agent-api/actions", principal: "sk_agent", note: "Action cards — the agent lists its own open cards" },
   { method: "GET", path: "/internal/agent-api/actions/:messageId", principal: "sk_agent", note: "Action cards — the agent views one of its own cards" },
   { method: "GET", path: "/internal/agent-api/prepare-action/operations", principal: "sk_agent", note: "RFC 085 — the request-card operations the agent may prepare on its server" },
@@ -526,6 +519,108 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
     path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/source-progress",
     principal: "sk_computer",
     note: "Agent migration — source reports bundle-build progress between quiesce and control registration",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/target-key",
+    principal: "sk_computer",
+    note: "Agent migration bundle encryption — target posts its X25519 public key for the transport generation",
+  },
+  {
+    method: "GET",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/target-key",
+    principal: "sk_computer",
+    note: "Agent migration bundle encryption — source reads the target's public key before it stops the agent",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/begin",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source starts pass 1 while the agent runs",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/end",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source ends pass 1; messages queue from here",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/stream-chunks/:chunkIndex",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source gets an upload URL for one pass-1 chunk",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/chunks/:chunkIndex/receipt",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source or target records one pass-1 chunk uploaded / downloaded",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/control",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source registers pass 1's control manifest",
+  },
+  {
+    method: "GET",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/control",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source or target reads pass 1's control and where pass 1 stands",
+  },
+  {
+    method: "GET",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/chunks",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass target gets download URLs for pass-1 chunks",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/upload-complete",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source finished uploading pass 1",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/target-staged",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass target staged pass 1",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/target-failed",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass target could not stage pass 1",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit-request",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass target asks for the final-manifest entries its merged staging lacks",
+  },
+  {
+    method: "GET",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit-request",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source reads the retransmit round asked of it",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round/stream-chunks/:chunkIndex",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source gets an upload URL for one retransmit chunk",
+  },
+  {
+    method: "POST",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round/control",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass source completes a retransmit round with its control",
+  },
+  {
+    method: "GET",
+    path: "/internal/computer/agent-migrations/by-id/:migrationId/resumable/precopy/retransmit/:round",
+    principal: "sk_computer",
+    note: "Agent migration — two-pass target reads a retransmit round's control and download URLs",
   },
   {
     method: "POST",
@@ -617,6 +712,15 @@ export const routeAuthPolicy: readonly RouteAuthPolicyEntry[] = [
     path: "/internal/computer/self",
     principal: "sk_computer",
     note: "Device-auth 3c — this Computer's own server row for doctor",
+  },
+  {
+    // #171: `raft-computer setup --pair` on a machine already attached to the
+    // pairing's server tells the Add Computer window so. The handler takes the
+    // machine and server from the key's computers row, never from the request.
+    method: "POST",
+    path: "/internal/computer/pairings/already-attached",
+    principal: "sk_computer",
+    note: "#171 — an attached Computer reports it ran an Add Computer window's command (ends the pairing; grants nothing)",
   },
   {
     // #599 PR B: `raft-computer handover accept` takes this Computer over for

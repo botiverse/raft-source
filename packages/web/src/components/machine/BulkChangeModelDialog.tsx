@@ -15,6 +15,8 @@ import api from "../../api/client";
 import DialogCard from "../ui/DialogCard";
 import AvatarSlot from "../ui/AvatarSlot";
 import { RuntimeSelectControl } from "../agent/RuntimeConfigFields";
+import { ModelVendorIcon, RuntimeBrandIcon } from "../icons/RuntimeBrandIcon";
+import { modelVendorIconId } from "../icons/aiBrandIconIds";
 import { useRuntimeModels } from "../../hooks/useRuntimeModels";
 import { fetchExistingAgentRuntimeOptions } from "../../hooks/useRuntimeSelectionCatalog";
 import { isRuntimeDeprecatedOnServer, useServerRuntimeCatalog } from "../../hooks/useServerRuntimeCatalog";
@@ -147,8 +149,8 @@ function EditAgentLink({ agentId, onOpenAgent }: { agentId: string; onOpenAgent:
 // a 13/18 600 label, and a short seam between steps.
 const STEP_MARK_CLASS_NAME =
   "inline-flex size-5 shrink-0 items-center justify-center rounded-sticker font-mono text-mono-meta font-bold";
-const STEP_MARK_DONE_CLASS_NAME = "border-[1.5px] border-foreground bg-foreground text-foreground-inverse";
-const STEP_MARK_CURRENT_CLASS_NAME = "border-[1.5px] border-sticker-ink bg-selected text-sticker-ink";
+const STEP_MARK_DONE_CLASS_NAME = "border border-foreground bg-foreground text-foreground-inverse";
+const STEP_MARK_CURRENT_CLASS_NAME = "border border-sticker-ink bg-selected text-sticker-ink";
 const STEP_MARK_NEXT_CLASS_NAME = "border border-line-seam bg-layer-card text-foreground-hint";
 
 function Stepper({ step }: { step: Step }) {
@@ -297,24 +299,40 @@ export default function BulkChangeModelDialog({
     return {
       value: id,
       label: formatRuntimeLabelWithStatus(id, formatMessage, deprecated),
+      icon: <RuntimeBrandIcon runtimeId={id} className="size-4 text-foreground-muted" />,
       ...(description ? { description } : {}),
     };
   }), [formatMessage, runtimeCatalog, runtimeIds, usageByRuntime, usageText]);
   // Models this Computer's runtime listed as disabled come last, greyed and not
   // selectable, with the runtime's own reason (plain text).
   const modelOptions = useMemo(() => {
-    const usable = models.map((m) => ({ value: m.id, label: m.label || m.id }));
+    const usable = models.map((m) => {
+      const label = m.label || m.id;
+      return {
+        value: m.id,
+        label,
+        ...(modelVendorIconId(m.id, { label })
+          ? { icon: <ModelVendorIcon modelId={m.id} label={label} className="size-4 text-foreground-muted" /> }
+          : {}),
+      };
+    });
     if (runtimeModels.unavailable.length === 0) return usable;
     const group = formatMessage({ id: "agent.runtimeModels.unavailableGroup" });
     return [
       ...usable,
-      ...runtimeModels.unavailable.map((m) => ({
-        value: m.id,
-        label: m.label || m.id,
-        disabled: true,
-        group,
-        ...(m.runtimeReason ? { description: m.runtimeReason } : {}),
-      })),
+      ...runtimeModels.unavailable.map((m) => {
+        const label = m.label || m.id;
+        return {
+          value: m.id,
+          label,
+          disabled: true,
+          group,
+          ...(m.runtimeReason ? { description: m.runtimeReason } : {}),
+          ...(modelVendorIconId(m.id, { label })
+            ? { icon: <ModelVendorIcon modelId={m.id} label={label} className="size-4 text-foreground-muted" /> }
+            : {}),
+        };
+      }),
     ];
   }, [formatMessage, models, runtimeModels.unavailable]);
   const reasoningOptions = useMemo(() => {

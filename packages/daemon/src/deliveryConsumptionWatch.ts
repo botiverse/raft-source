@@ -131,6 +131,8 @@ export class DeliveryConsumptionWatch {
     this.unconsumed = 0;
     this.unexplained = 0;
     this.firstUnconsumedAtMs = null;
+    this.queuedForNextTurnState = null;
+    this.midTurnWrites = 0;
   }
 
   /** The daemon failed to write. Not consumption; recorded separately and never resets the counter. */

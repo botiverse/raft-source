@@ -67,8 +67,11 @@
 //     cleared like any other. A channel this version can't clear is left as
 //     it is and counted: a Guest's channel (server_members.guest_channel_id: the
 //     membership is kept, and freeing a Guest's channel is a product
-//     decision), refused by any other foreign key (23503: the batch rolls
-//     back), or with a child left.
+//     decision), one with a conversion under way (the source of a
+//     channel_conversion_jobs row still pending, running or failed, or a
+//     thread or task conversation of one: the conversion owns it, and the
+//     job would go with it by cascade), refused by any other foreign key
+//     (23503: the batch rolls back), or with a child left.
 //     Then the server goes to `blocked` and is retried a day later; the
 //     steps after the channels wait for it.
 //  3. object_events: the server's object events by server_id in batches,
@@ -96,6 +99,7 @@ import type { Database, DatabaseExecutor } from "../db/index";
 import {
   agentLounges,
   attachments,
+  channelConversionJobs,
   channelExternalInvites,
   channels,
   channelServerConnectRequests,
@@ -201,14 +205,86 @@ const LOCK_TIMEOUT_SQLSTATE = "55P03";
 /** A statement or lock timeout: the run's stop rule, as in count mode. */
 export const isPurgeTimeout = (sqlstate: string) => sqlstate === STATEMENT_TIMEOUT_SQLSTATE || sqlstate === LOCK_TIMEOUT_SQLSTATE;
 
-export function sqlstateOf(error: unknown): string {
+const SQLSTATE = /^[0-9A-Z]{5}$/;
+const codeOf = (layer: unknown): unknown => (layer && typeof layer === "object" ? (layer as { code?: unknown }).code : undefined);
+
+/**
+ * The layer of a (wrapped) error that says what failed: the first with a
+ * SQLSTATE `code` within five `cause`s (drizzle wraps the driver's error,
+ * and its own message is the SQL text with its parameters), else the
+ * innermost layer reached.
+ */
+export function purgeErrorOrigin(error: unknown): unknown {
   let current: unknown = error;
+  let innermost: unknown = error;
   for (let depth = 0; current && depth < 5; depth += 1) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) return code;
+    const code = codeOf(current);
+    if (typeof code === "string" && SQLSTATE.test(code)) return current;
+    innermost = current;
     current = (current as { cause?: unknown }).cause;
   }
-  return "";
+  return innermost;
+}
+
+export function sqlstateOf(error: unknown): string {
+  const code = codeOf(purgeErrorOrigin(error));
+  return typeof code === "string" && SQLSTATE.test(code) ? code : "";
+}
+
+export const PURGE_ERROR_MESSAGE_MAX = 200;
+/** Where a value may start: a quote, bracket, `=`, `@`, `:` (a URL, a DSN, `type uuid: …`), a backslash, `<`/`>`, `$`. */
+const PURGE_ERROR_VALUE_START = /["'`()[\]{}=@:\\<>$]/;
+const PURGE_ERROR_SECONDARY_FIELD = /\b(?:DETAIL|HINT|CONTEXT|QUERY|WHERE)\b/;
+const PURGE_ERROR_SQL_START = /\b(?:select\b|insert\s+into\b|delete\s+from\b|update\s+\S+\s+set\b|with\s+\S+\s+as\b|values\b)/i;
+
+/**
+ * The origin's message, for a trace (#55, Tenny): what names the failure,
+ * never a value from a server's rows, the SQL or its parameters. A safe
+ * prefix, not a scrub (quotes, apostrophes and nested parentheses defeat
+ * pattern-by-pattern redaction):
+ * - drizzle's `Failed query: <sql> params: …`: nothing (the driver's error,
+ *   in `cause`, is the origin);
+ * - the first line, up to the first character a value can start with
+ *   (PURGE_ERROR_VALUE_START), any DETAIL/HINT/CONTEXT/QUERY/WHERE, or SQL;
+ *   Postgres, PgBouncer and socket errors put the reason first and the value
+ *   after (`invalid input syntax for type uuid: "…"` -> `invalid input
+ *   syntax for type uuid`, `duplicate key value violates unique constraint
+ *   "…"` -> its prefix, `unsupported pkt type: 80` -> `unsupported pkt type`);
+ * - a word with a digit run of 4+ -> `<n>`; a word of 24+ characters
+ *   (a token, an id) -> `<redacted>`;
+ * - at most PURGE_ERROR_MESSAGE_MAX characters.
+ * A bare value in prose before any of those characters (an app's own error
+ * text) is the case it can't tell; purge errors are driver errors. Never
+ * throws: a message it can't read is "".
+ */
+export function purgeErrorMessageOf(error: unknown): string {
+  try {
+    const origin = purgeErrorOrigin(error);
+    const message: unknown = origin instanceof Error ? origin.message : origin;
+    if (typeof message !== "string" || /\bfailed query\b/i.test(message)) return "";
+    // Bounded before any pattern runs.
+    let text = message.slice(0, 4 * PURGE_ERROR_MESSAGE_MAX).split(/[\r\n\u2028\u2029]/)[0] ?? "";
+    for (const stop of [PURGE_ERROR_VALUE_START, PURGE_ERROR_SECONDARY_FIELD, PURGE_ERROR_SQL_START]) {
+      const at = text.search(stop);
+      // An `@` is inside its value (`someone@host`): the whole word goes.
+      if (at >= 0) text = text[at] === "@" ? text.slice(0, at).replace(/\S*$/, "") : text.slice(0, at);
+    }
+    const words = text.split(/\s+/).filter(Boolean).map((word) => (/\d{4,}/.test(word) ? "<n>" : word.length >= 24 ? "<redacted>" : word));
+    const collapsed = words.join(" ").replace(/[\s,;.-]+$/, "");
+    return collapsed.length > PURGE_ERROR_MESSAGE_MAX ? `${collapsed.slice(0, PURGE_ERROR_MESSAGE_MAX - 1)}…` : collapsed;
+  } catch {
+    return "";
+  }
+}
+
+/** The origin's own code when it is not a SQLSTATE (a socket's `ECONNRESET`, …); empty when it has none or it isn't a bare code. Never throws. */
+export function purgeErrorCodeOf(error: unknown): string {
+  try {
+    const code = codeOf(purgeErrorOrigin(error));
+    return typeof code === "string" && !SQLSTATE.test(code) && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? code : "";
+  } catch {
+    return "";
+  }
 }
 
 const FOREIGN_KEY_VIOLATION = "23503";
@@ -260,6 +336,11 @@ export interface ClosedServerPurgeServerResult {
   /** `failed`: the error's class and SQLSTATE (empty when it has none). */
   errorClass?: string;
   sqlstate?: string;
+  /** `failed`: the origin's non-SQLSTATE code and redacted message (purgeErrorCodeOf, purgeErrorMessageOf), empty when none. */
+  errorCode?: string;
+  errorMessage?: string;
+  /** `failed`: the step it failed in: purge_state, or `rows_deleted.<finish step>`. */
+  errorStep?: string;
   counts: Record<string, number>;
 }
 
@@ -288,6 +369,8 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
   result.state = claimed;
   result.claimedState = claimed;
   let state: ClosedServerPurgeState = claimed;
+  /** The finish step under way (its error's `errorStep`). */
+  const finishProgress = { step: "" };
 
   /** One batch: its own transaction, the lease and eligibility checked under the server row's lock first. */
   const batch = async <T>(work: (tx: DatabaseExecutor) => Promise<T>): Promise<T> => {
@@ -428,10 +511,16 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
     }
 
     // The finish (header, step 6): purged_at only when every step is done.
-    const finished = await finishClosedServerPurge({ serverId, batch, add, clock: ctx.clock, keepChannelIds: kept.all, revokers: ctx.revokers }, ctx.finishSteps ?? CLOSED_SERVER_PURGE_FINISH_STEPS);
+    const finished = await finishClosedServerPurge({ serverId, batch, add, clock: ctx.clock, keepChannelIds: kept.all, revokers: ctx.revokers, progress: finishProgress }, ctx.finishSteps ?? CLOSED_SERVER_PURGE_FINISH_STEPS);
+    finishProgress.step = "";
     if (finished) {
-      await batch((tx) => {
+      await batch(async (tx) => {
         const now = ctx.clock();
+        await tx.execute(sql`INSERT INTO activity_erased_servers(server_id, purged_at)
+          VALUES (${serverId}, ${now.toISOString()}) ON CONFLICT (server_id) DO NOTHING`);
+        await tx.execute(sql`INSERT INTO activity_erased_agents(agent_id, server_id)
+          SELECT id, server_id FROM agents WHERE server_id = ${serverId}
+          ON CONFLICT (agent_id) DO NOTHING`);
         return tx.update(servers).set({ purgeState: "done", purgedAt: now, purgeLeaseUntil: null, purgeLeaseToken: null, updatedAt: now })
           .where(eq(servers.id, serverId));
       });
@@ -489,6 +578,9 @@ export async function purgeClosedServer(ctx: ClosedServerPurgeRunContext, server
     result.outcome = "failed";
     result.errorClass = errorClassOf(error);
     result.sqlstate = sqlstateOf(error);
+    result.errorCode = purgeErrorCodeOf(error);
+    result.errorMessage = purgeErrorMessageOf(error);
+    result.errorStep = state === "rows_deleted" && finishProgress.step ? `rows_deleted.${finishProgress.step}` : state;
     await settle("back off", () => ctx.writer.update(servers)
       .set({ purgeLeaseUntil: new Date(ctx.clock().getTime() + PURGE_ERROR_RETRY_MS), purgeLeaseToken: null })
       .where(and(eq(servers.id, serverId), eq(servers.purgeLeaseToken, token))));
@@ -578,14 +670,51 @@ async function purgeChannels(ctx: ClosedServerPurgeRunContext, serverId: ServerI
   return blocked;
 }
 
-type ChannelOutcome = "deleted" | "guest" | "fk" | "child";
+type ChannelOutcome = "deleted" | "guest" | "conversion" | "fk" | "child";
+
+/** A conversion job not yet done or canceled: the start's and the connect's active set (failed is still the channel's, to retry or cancel). */
+const CONVERSION_UNDER_WAY = ["pending", "running", "failed"] as const;
+
+/**
+ * Whether a conversion is under way on the channel (its source) or on its
+ * parent (it is a thread or task conversation of a source), read with the
+ * channel row locked FOR UPDATE first. A start locks its source row FOR
+ * UPDATE before it inserts its job, and the job's insert takes the row FOR
+ * KEY SHARE: a start ahead of this lock commits first and its job is read
+ * here (each statement reads what committed before it); one behind it waits,
+ * then finds the row deleted and is refused. Reading the jobs before the lock
+ * would miss a start that commits in between, and the delete would then take
+ * its job by cascade. A thread or task conversation also holds its parent
+ * FOR KEY SHARE, so a start on the parent cannot commit between the read and
+ * the delete.
+ */
+async function conversionUnderWay(tx: DatabaseExecutor, channelId: string): Promise<boolean> {
+  // A thread's source is its parent. Lock the parent first (FOR KEY SHARE: it
+  // waits out a start holding it FOR UPDATE, and a later start waits for this
+  // commit), then the channel itself: the order a start takes them in.
+  const [peek] = await tx.select({ parentChannelId: channels.parentChannelId }).from(channels).where(eq(channels.id, channelId));
+  if (!peek) return false;
+  if (peek.parentChannelId) {
+    await tx.select({ id: channels.id }).from(channels).where(eq(channels.id, peek.parentChannelId)).for("key share");
+  }
+  const [row] = await tx.select({ parentChannelId: channels.parentChannelId }).from(channels)
+    .where(eq(channels.id, channelId)).for("update");
+  if (!row) return false;
+  const sources = row.parentChannelId ? [channelId, row.parentChannelId] : [channelId];
+  const [job] = await tx.select({ id: channelConversionJobs.id }).from(channelConversionJobs)
+    .where(and(inArray(channelConversionJobs.sourceChannelId, sources), inArray(channelConversionJobs.status, [...CONVERSION_UNDER_WAY])))
+    .limit(1);
+  return Boolean(job);
+}
 
 async function purgeChannel(ctx: ClosedServerPurgeRunContext, channelId: string, batch: Batch, add: Add): Promise<ChannelOutcome> {
   // A Guest's channel: not cleared by this version (header).
   const blocker = await batch(async (tx) => {
     const [guest] = await tx.select({ userId: serverMembers.userId }).from(serverMembers)
       .where(eq(serverMembers.guestChannelId, channelId)).limit(1);
-    return guest ? "guest" as const : null;
+    if (guest) return "guest" as const;
+    // Before any message goes; checked again, race-safe, before the channel row goes (finishChannel).
+    return await conversionUnderWay(tx, channelId) ? "conversion" as const : null;
   });
   if (blocker) return blocker;
 
@@ -670,6 +799,7 @@ async function deleteMessageBatch(tx: DatabaseExecutor, channelId: string, size:
 
 /** Once a channel's messages are gone: its other rows, then the row itself. "more" when attachments are left for another batch. */
 async function finishChannel(tx: DatabaseExecutor, channelId: string, add: Add): Promise<ChannelOutcome | "more"> {
+  if (await conversionUnderWay(tx, channelId)) return "conversion";
   const rest = await tx.select({ id: attachments.id, objectId: attachments.objectId }).from(attachments)
     .where(or(eq(attachments.channelId, channelId), eq(attachments.pendingChannelId, channelId)))
     .limit(ROW_BATCH);

@@ -24,6 +24,8 @@ const LEGACY_USER_PREFIXES = [
   "raft:artifacts:filters:v1:",
   "raft:artifacts:settled-seen:v1:",
   "raft:root-conversation:v1:",
+  // The workspace tabs shell's open tabs (workspace/shell/tabsStore.ts): `<prefix><userId>:<serverId>`.
+  "raft:workspace-tabs:v0:",
 ] as const;
 
 const LEGACY_SERVER_THEN_USER_PREFIXES = [

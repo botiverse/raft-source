@@ -45,13 +45,16 @@ import {
   artifactUploadFailure,
   artifactHeldListAgainLine,
   buildAgentApiRawRoutePath,
+  raftHoldsLineBreak,
+  raftOneLineValue,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import { changedAfterQuestionText, heldArtifactPushContinuationAsk, heldOnceContinuationAsk } from "@botiverse/raft-shared/src/agentText/continuations";
 import { defineCommand, type AskSpec, type JsonValue } from "@botiverse/raft-shared/src/continuations/index";
 
 import { createAgentApiContractSurfaceClient, createAgentApiSurfaceClient } from "../../agentApiPath";
 import type { CommandContext } from "../../core/context";
-import { CliError, listedCliErrorCode, toCliError } from "../../core/errors";
+import { CliError, cliErrorFromJournal, journalCliError, toCliError, type JournaledCliError } from "../../core/errors";
+import { outside, outsideOneLine } from "../../core/outsideText";
 import { adoptCliReplyText, writeText } from "../../core/renderer";
 import { defineCliContinuationCommand, runContinuable, type CliContinuationCommand, type ContinuationInvocation } from "../continuation/_runtime";
 import { continuationsPilotOn, continuationsSupportedRuntime } from "../message/send";
@@ -107,28 +110,24 @@ type PushLocal = { skipped: string[]; links: string[]; notDeleted: string[]; sta
 type PushStep =
   | { kind: "pushed"; published: JsonValue; local: PushLocal }
   | { kind: "held"; ask: JsonValue; heldOnce: boolean; alternatives: string | null }
-  | { kind: "failed"; error: { code: string | null; message: string; suggestedNextAction: string | null } }
+  | { kind: "failed"; error: JournaledCliError }
   | { kind: "changed"; file: string };
 
 type PushOutcome =
   | { status: "not_pushed"; alternatives: string | null }
   | { status: "changed"; file: string }
-  | { status: "failed"; error: { code: string | null; message: string; suggestedNextAction: string | null } }
-  | { status: "done"; text: string; announcementError: { code: string | null; message: string; suggestedNextAction: string | null } | null };
+  | { status: "failed"; error: JournaledCliError }
+  | { status: "done"; text: string; announcementError: JournaledCliError | null };
 
 /** JSON as the ledger keeps it (no undefined fields). */
 function asJson(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
 }
 
-function errorJson(error: CliError): { code: string | null; message: string; suggestedNextAction: string | null } {
-  return { code: error.code ?? null, message: error.message, suggestedNextAction: error.suggestedNextAction ?? null };
-}
-
-function errorOf(json: { code: string | null; message: string; suggestedNextAction: string | null }): CliError {
-  const code = listedCliErrorCode(json.code);
-  return new CliError({ ...(code ? { code } : {}), message: json.message, ...(json.suggestedNextAction ? { suggestedNextAction: json.suggestedNextAction } : {}) });
-}
+// A step's error goes through the journal: its outside values keep their places there (journalCliError), so the error
+// thrown after the step, or by `cont` later, shows them as safely as the first one would have.
+const errorJson = journalCliError;
+const errorOf = cliErrorFromJournal;
 
 /** The push request (ArtifactsPublishRequest) from the args and the bytes read now. */
 function pushRequest(args: ArtifactPushArgs, sent: Array<{ path: string; bytes: Uint8Array }>): ArtifactsPublishRequest {
@@ -178,7 +177,7 @@ function alternativesOf(nextAction: string): string {
 function heldQuestion(failure: RaftFailure, refusal: { code: string | null; details: Record<string, unknown> } | null, artifact: string): Extract<PushStep, { kind: "held" }> | null {
   const { error } = failure;
   if (error.heldOnce) {
-    return { kind: "held", ask: asJson(heldOnceContinuationAsk(error.message, "push")), heldOnce: true, alternatives: alternativesOf(error.nextAction) };
+    return { kind: "held", ask: asJson(heldOnceContinuationAsk(error.message, "push", alternativesOf(error.nextAction))), heldOnce: true, alternatives: alternativesOf(error.nextAction) };
   }
   if (error.serverCode === "SETTLED" && refusal?.code === "SETTLED") {
     return { kind: "held", ask: asJson(heldArtifactPushContinuationAsk({ message: error.message })), heldOnce: false, alternatives: null };
@@ -288,7 +287,9 @@ export async function followPush(
   });
   const announcement = args.announcement;
   if (!announcement) return { text, announcementError: null };
-  const target = "channel" in announcement ? `#${announcement.channel.name}` : announcement.dm;
+  // The channel's name is the Server's: with a line break in it the sentences say `?` (raftOneLineValue) and no command is built from it.
+  const typedTarget = "channel" in announcement ? `#${announcement.channel.name}` : announcement.dm;
+  const target = raftOneLineValue(typedTarget);
   const channelId = "channel" in announcement
     ? announcement.channel.id
     : (published.artifact.home.kind === "conversation" && published.artifact.home.conversation.id) || announcement.dm;
@@ -304,8 +305,9 @@ export async function followPush(
       text,
       announcementError: new CliError({
         code: set.status >= 500 ? "SERVER_5XX" : "CHANNEL_ANNOUNCEMENT_NOT_SET",
-        message: `Pushed ${id}, but it is not the announcement of ${target}: ${set.error ?? `HTTP ${set.status}`}`,
-        suggestedNextAction: set.suggestedNextAction ?? `Set it once that is fixed: raft channel update --target "${target}" --announcement ${id}`,
+        // The id is the Server's, and so is the sentence after the colon.
+        message: outside`Pushed ${outsideOneLine(id)}, but it is not the announcement of ${target}: ${outsideOneLine(set.error ?? `HTTP ${set.status}`)}`,
+        suggestedNextAction: set.suggestedNextAction ?? (raftHoldsLineBreak(typedTarget) ? undefined : outside`Set it once that is fixed: raft channel update --target "${target}" --announcement ${outsideOneLine(id)}`),
       }),
     };
   }
@@ -385,9 +387,10 @@ export function artifactPushContinuation(
     renderResult: (outcome) => {
       switch (outcome.status) {
         case "not_pushed":
-          return adoptCliReplyText(outcome.alternatives ? `Not pushed. Instead:\n${outcome.alternatives}\n` : "Not pushed.\n");
+          return adoptCliReplyText(outcome.alternatives ? `Not pushed: the artifact is unchanged. Instead:\n${outcome.alternatives}\n` : "Not pushed: the artifact is unchanged.\n");
         case "changed":
-          throw new CliError({ message: changedAfterQuestionText(outcome.file, "artifact push") });
+          // The file's name is the file system's or the state file's.
+          throw new CliError({ message: outside`${outsideOneLine(changedAfterQuestionText(outcome.file, "artifact push"))}` });
         case "failed":
           throw errorOf(outcome.error);
         case "done":

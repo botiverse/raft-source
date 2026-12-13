@@ -81,7 +81,7 @@ test("a Worker with no or several conversations: start, list label, send, stop, 
   assert.equal(formatWorkerSentWithoutConversation("w1", "now"), "Sent to w1 (no conversation): w1 starts on it now.");
   assert.equal(formatWorkerStoppedHolding({ worker: "w1", objects: ["#eng:#7", "#ops:5be3e1aa"], handedBack: 1, reads: [{ target: "#ops:5be3e1aa", kind: "thread", afterSeq: 2290120 }] }),
     "Stopped w1 and took back #eng:#7 and #ops:5be3e1aa. 1 message it had not handled comes to you next, as a message.\nTo read them now: raft message read --target \"#ops:5be3e1aa\" --after 2290120");
-  assert.equal(formatWorkerStoppedHolding({ worker: "w1", objects: [], handedBack: 0, reads: [] }), "Stopped w1. It held no conversation, so none comes back to you.");
+  assert.equal(formatWorkerStoppedHolding({ worker: "w1", objects: [], handedBack: 0, reads: [] }), "Stopped w1.");
   assert.equal(formatWorkerEndedHolding(["#eng:#7", "#ops:5be3e1aa"], "tenny"), "Ended. #eng:#7 and #ops:5be3e1aa are @tenny's again. End your turn now.");
   assert.equal(formatWorkerEndedHolding([], "tenny", "@alice"), "Ended. You held no conversation. When @alice answers, @tenny gets it with your note. End your turn now.");
   assert.equal(formatWorkerEndedHolding(["#eng:#7"], "tenny"), "Ended. #eng:#7 is @tenny's again. End your turn now.", "one: today's text");
@@ -106,7 +106,7 @@ test("the frame carries what the standing prompt said about the start's own conv
   assert.deepEqual(head.slice(3), [
     "The thread the task was created from, #eng:5be3e1aa, is where it was asked: you may read and post there too (raft message read --target \"#eng:5be3e1aa\", raft message send --target \"#eng:5be3e1aa\"). Its new messages go to @tenny, not to you: read it before you post your result there, so you see what was added meanwhile. It is shared with w1 (#eng:#7), on a task from the same message: read it before you post there.",
     "If someone else marks the task done or cancels it (a system line in the conversation says so), stop and end at once: raft worker end --stopped-by @<who did it>, one line on where you stopped.",
-    "A pull request you open with Stamp (stamp pr create, Stamp 0.59 or later) is recorded for #eng:#8 while it is the only conversation you hold: its notices (CI, reviews, merge) come to you, not to @tenny, until you end. Stamp 0.55 to 0.58 records #eng:#8 for every pull request you open.",
+    "If you open a pull request with Stamp, its notices (CI, reviews, merge) come to you, not to @tenny, until you end.",
     "@tenny also lets you post in #announcements, #ops: raft message send --target <it> (raft task reply for a task). Posting only: you cannot read there, its new messages go to @tenny, and each post is listed for @tenny when you end.",
   ]);
   const empty = formatWorkerFrameWithoutConversation({ parentHandle: "tenny", brief: "go", also: ["#announcements"] });

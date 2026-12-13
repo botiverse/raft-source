@@ -22,6 +22,7 @@ import {
   getWakeCrashLoopState,
   compareAndSetWakeCrashLoopState,
   getAgentDeliveryHold,
+  getAgentDeliveryHolds,
   compareAndSetAgentDeliveryHold,
   setAgentRuntimeError,
   getAgentRuntimeError,
@@ -60,7 +61,6 @@ import type {
   SpawnFailureActivityDiagnostic,
   ToolStuckActivityDiagnostic,
   CredentialHoldActivityDiagnostic,
-  DeliveryHoldActivityDiagnostic,
 } from "@botiverse/raft-shared";
 
 /**
@@ -79,10 +79,10 @@ export interface PersistedActivityTypedCarriers {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: the held notice's typed reason, when the snapshot is an idle write showing it. */
   credentialHold?: CredentialHoldActivityDiagnostic;
-  /** The daemon's delivery hold (DAEMON_CAPABILITY_DELIVERY_HOLD_V1), whatever the detail kind. */
-  deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** The session's reported live service tier (e.g. `default`, `priority`, `fast`). */
   serviceTier?: string;
+  /** The session's reported live applied reasoning effort (e.g. `medium`, `high`). */
+  appliedReasoningEffort?: string;
 }
 
 export interface PersistedAgentActivity {
@@ -192,7 +192,14 @@ export interface ReplicaStateStore {
   deliveryHoldEpisodes?: DeliveryHoldEpisodeStore;
   setMachineMeta(machineId: string, meta: MachineMeta): Promise<void>;
   getMachineMeta(machineId: string): Promise<MachineMeta | null>;
-  clearMachineMeta(machineId: string): Promise<void>;
+  /**
+   * Without `expectedGeneration`, deletes the meta unconditionally. With it,
+   * keeps the meta when another connection owns the machine (another task,
+   * or this task with another generation: the unregister's checks), so a
+   * disconnect cleanup never clears the meta of a connection that already
+   * re-registered; with no owner at all it still deletes.
+   */
+  clearMachineMeta(machineId: string, expectedGeneration?: string): Promise<void>;
   /**
    * Batch reads for list endpoints (one round trip each). Optional: a store
    * without them is read one key at a time (getActivities falls back).
@@ -200,6 +207,7 @@ export interface ReplicaStateStore {
   getAgentActivities?(agentIds: readonly string[]): Promise<Map<string, PersistedAgentActivity | null>>;
   getAgentRuntimeErrors?(agentIds: readonly string[]): Promise<Map<string, AgentRuntimeErrorMirror | null>>;
   getMachineReplicaOwners?(machineIds: readonly string[]): Promise<Map<string, string | null>>;
+  getAgentDeliveryHolds?(agentIds: readonly string[]): Promise<Map<string, AgentDeliveryHoldRecord | null>>;
 }
 
 export const redisReplicaStateStore: ReplicaStateStore = {
@@ -227,6 +235,7 @@ export const redisReplicaStateStore: ReplicaStateStore = {
   getWakeCrashLoopState,
   compareAndSetWakeCrashLoopState,
   getAgentDeliveryHold,
+  getAgentDeliveryHolds,
   compareAndSetAgentDeliveryHold,
   deliveryHoldEpisodes: redisDeliveryHoldEpisodeStore,
   setAgentRuntimeError,

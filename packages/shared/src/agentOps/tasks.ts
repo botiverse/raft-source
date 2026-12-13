@@ -39,6 +39,7 @@ import {
   formatAgentTaskUnclaimed,
   type AgentClaimResult,
 } from "../agentText/tasks";
+import { raftOneLineValue } from "../agentText/attachedFramesWrite";
 import {
   agentApiStructuredMentionSchema,
   type AgentApiHeldFreshnessResponse,
@@ -92,7 +93,13 @@ export interface RaftClaimRow {
   /** May the agent work on this task now? True for `claimed` and `already_yours`. */
   mayWork: boolean;
   reason: string | null;
-  holder: { type: "user" | "agent"; name: string | null } | null;
+  /**
+   * Who holds the task on a `conflict` row (the Server's `conflict.currentAssignee`). `noCurrentHandle` is `true` when
+   * `name` is not a live account's own name (a deleted agent, an agent of a closed server, a retired or deleted
+   * person): it is text, never a handle, so do not mention or DM it; `text` prints the fixed word (`former agent` /
+   * `former member`) for it. Absent otherwise, and from a Server older than the mark.
+   */
+  holder: { type: "user" | "agent"; name: string | null; noCurrentHandle?: true } | null;
   conflict: AgentApiTaskClaimResult["conflict"] | null;
   /** The Server's row, as the CLI formatter reads it. */
   raw: AgentClaimResult;
@@ -245,6 +252,7 @@ export async function claimTasks(
   }
   const rows: RaftClaimRow[] = (data.results ?? []).map((row) => {
     const state = rowState(row);
+    const holder = row.conflict?.currentAssignee ?? null;
     return {
       ref: row.taskNumber ? String(row.taskNumber) : row.messageId ?? "?",
       taskNumber: row.taskNumber ?? null,
@@ -252,7 +260,7 @@ export async function claimTasks(
       state,
       mayWork: state === "claimed" || state === "already_yours",
       reason: row.reason ?? null,
-      holder: row.conflict?.currentAssignee ?? null,
+      holder: holder ? { type: holder.type, name: holder.name ?? null, ...(holder.no_current_handle === true ? { noCurrentHandle: true as const } : {}) } : null,
       conflict: row.conflict ?? null,
       raw: row as AgentClaimResult,
     };
@@ -747,10 +755,10 @@ export async function showTask(
     const asserted = result.data.scope === "channel" && result.data.coverage?.status !== "incomplete"
       && result.data.pagination?.mode === "complete" && result.data.pagination.truncated === false;
     const message = asserted
-      ? `task #${taskNumber} not found in ${target} (searched ${tasks.length} task(s), status=all; server asserts this list is complete)`
+      ? `task #${taskNumber} not found in ${raftOneLineValue(target)} (searched ${tasks.length} task(s), status=all; server asserts this list is complete)`
       : tasks.length === 0
-        ? `task #${taskNumber} not found in ${target}: the server returned 0 tasks and did not assert the list is complete. That can mean the channel has no tasks, or that the server failed to read them (it currently reports some read errors as an empty list), and this command cannot tell which — so this is not evidence that task #${taskNumber} does not exist`
-        : `task #${taskNumber} not found in ${target} (searched ${tasks.length} task(s), status=all; this surface does NOT assert completeness — so this is "absent from what was returned", not "does not exist")`;
+        ? `task #${taskNumber} not found in ${raftOneLineValue(target)}: the server returned 0 tasks and did not assert the list is complete. That can mean the channel has no tasks, or that the server failed to read them (it currently reports some read errors as an empty list), and this command cannot tell which — so this is not evidence that task #${taskNumber} does not exist`
+        : `task #${taskNumber} not found in ${raftOneLineValue(target)} (searched ${tasks.length} task(s), status=all; this surface does NOT assert completeness — so this is "absent from what was returned", not "does not exist")`;
     return failureOutcome(opError("NOT_FOUND", {
       message,
       nextAction: `Check the number with \`${formatHint(RAFT_HINTS.taskListAll(target), options.hints)}\`.`,

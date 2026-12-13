@@ -4,6 +4,8 @@
 // each passes its own ways forward (the CLI keeps the message as a draft, the
 // SDK resumes the call with `targetConfirmed`).
 
+import { raftOneLineValue } from "./attachedFramesWrite";
+
 export interface AgentThreadTargetPaths {
   /** Lines (already indented) that send the message to the thread instead. */
   toThread: string[];
@@ -12,8 +14,10 @@ export interface AgentThreadTargetPaths {
 }
 
 export function formatAgentThreadTargetCheck(target: string, threadTarget: string, paths: AgentThreadTargetPaths): string {
+  // Both are named mid-line: one that holds a line break is `?` (raftOneLineValue).
+  const top = raftOneLineValue(target);
   return [
-    `Possible thread target mismatch: your latest read context under ${target} is ${threadTarget}, but this send targets ${target} top-level.`,
+    `Possible thread target mismatch: your latest read context under ${top} is ${raftOneLineValue(threadTarget)}, but this send targets ${top} top-level.`,
     "This guard is intentionally narrow: moving a thread conclusion to the parent channel can be correct, but it is uncommon enough to confirm once.",
     "",
     "If this reply belongs in the thread, send the message to the thread target instead:",

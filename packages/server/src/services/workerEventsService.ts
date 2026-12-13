@@ -270,6 +270,8 @@ export interface WorkerMovedOffAgent extends WorkerEventsAgent {
 
 /** What an ended record posts (workerEndedRecord.ts WorkerEndedRecordPlan). */
 export interface WorkerEndedRecordPlanShape {
+  /** The record's quoted spans (workerEndedRecord.ts), carried from the plan to the write. */
+  systemParts?: import("@botiverse/raft-shared").StoredSystemTextPart[];
   channelId: string;
   content: string;
   agentId: string;
@@ -695,10 +697,10 @@ export async function listRecentWorkerLaunches(agentId: string, nowMs: number, e
 
 /**
  * An event's data as people read it: a report keeps its text only for a
- * progress line (the one the Workers panel already shows). A report to the
- * parent (`needs_decision`, `needs_parent`, `out_of_scope`) is the Worker's
- * word to its parent: stored as it came, never read out (`needs_parent` for
- * good, Sage). An `ended` keeps its note: the server stores one only from a
+ * progress line (the one the Workers panel already shows). Every other
+ * report (`needs_decision`, `needs_parent`, `out_of_scope`, `delivered`,
+ * `heads_up` #39, and any kind not named here, #31 Tenny) is the Worker's word to its parent:
+ * stored as it came, never read out (`needs_parent` for good, Sage). An `ended` keeps its note: the server stores one only from a
  * daemon whose Workers are told it is public (ingestWorkerEvents).
  */
 function dataForReaders(kind: WorkerEvent["kind"], data: WorkerEvent["data"]): WorkerEvent["data"] {

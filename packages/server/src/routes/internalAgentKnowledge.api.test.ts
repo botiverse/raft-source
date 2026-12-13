@@ -949,3 +949,47 @@ test("agent-api Manual serves an App-gated page only on a Server where its App i
     lookup.mockRestore();
   }
 });
+
+test("agent-api Manual serves the secrets topic only on a Server with the App installed under client key `secrets` (or its old key `vault`)", async ({ app }) => {
+  const withApp = await seedFixture();
+  const withOldKey = await seedFixture();
+  const withoutApp = await seedFixture();
+  // The live Secrets App's client key (`raft integration list` shows it as `service: secrets`).
+  await oauthService.createOAuthClient({
+    serverId: withApp.serverId,
+    createdByUserId: withApp.ownerId,
+    clientId: "secrets",
+    name: "Gated Manual Test Secrets",
+  });
+  // A deployment whose App still has the key it had as Vault.
+  await oauthService.createOAuthClient({
+    serverId: withOldKey.serverId,
+    createdByUserId: withOldKey.ownerId,
+    clientId: "vault",
+    name: "Gated Manual Test Vault",
+  });
+  const get = (fixture: Fixture, topic: string) => fetch(
+    `${app.baseUrl}/internal/agent-api/knowledge?topic=${encodeURIComponent(topic)}${VALID_KNOWLEDGE_CONTEXT}`,
+    { headers: agentHeaders(fixture.apiKey) },
+  );
+
+  for (const fixture of [withApp, withOldKey]) {
+    const served = await get(fixture, "secrets");
+    assert.equal(served.status, 200, await served.clone().text());
+    const servedBody = await served.json() as { docId?: string; content?: string };
+    assert.equal(servedBody.docId, "secrets");
+    assert.match(servedBody.content ?? "", /^# Secrets$/m);
+    assert.doesNotMatch(servedBody.content ?? "", /raft secret/);
+  }
+
+  const hidden = await get(withoutApp, "secrets");
+  assert.equal(hidden.status, 404);
+  assert.equal((await hidden.json() as { code?: string }).code, "knowledge_not_found");
+
+  // integration does not carry the section anywhere.
+  for (const fixture of [withApp, withoutApp]) {
+    const integration = await get(fixture, "integration");
+    assert.equal(integration.status, 200);
+    assert.doesNotMatch((await integration.json() as { content?: string }).content ?? "", /raft secret|secrets app|\bvault\b/i);
+  }
+});

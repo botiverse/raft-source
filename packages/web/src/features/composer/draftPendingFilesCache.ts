@@ -118,7 +118,10 @@ export function adoptDraftPendingFiles(
 }
 export function markInterruptedUploads(files: PendingFile[], formatMessage: IntlShape["formatMessage"]): PendingFile[] {
   return files.map((file) => (
-    file.uploadStatus === "validating"
+    file.uploadStatus === "validating" && file.recheckOf
+      // A check again of a file whose ceiling couldn't be checked: back to "Not checked", Retry and all.
+      ? { ...file, uploadStatus: "error", uploadProgress: 0, uploadCanRetry: false, notAttached: { reason: "unchecked", maxBytes: null, entry: file.recheckOf }, recheckOf: undefined }
+      : file.uploadStatus === "validating"
       ? {
           ...file,
           uploadStatus: "error",

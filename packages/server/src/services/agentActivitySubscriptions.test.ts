@@ -113,6 +113,21 @@ test("a live serviceTier change on the same coarse state is forwarded on the coa
   assert.equal(sent.at(-1)?.serviceTier, "default");
 });
 
+test("a live appliedReasoningEffort change on the same coarse state is forwarded on the coarse payload", () => {
+  const clock = fakeClock();
+  const sent: AgentActivityStatePayload[] = [];
+  const fanout = new AgentActivityStateFanout((_serverId, payload) => sent.push(payload), clock);
+
+  fanout.observe("s1", "a", "working", 1, 1, null, { appliedReasoningEffort: "high" });
+  assert.equal(sent.at(-1)?.appliedReasoningEffort, "high");
+  clock.advance(5_000);
+  fanout.observe("s1", "a", "working", 2, 2, null, { appliedReasoningEffort: "high" });
+  assert.equal(sent.length, 1, "same effort: deduped");
+  fanout.observe("s1", "a", "working", 3, 3, null, { appliedReasoningEffort: "medium" });
+  assert.equal(sent.length, 2, "lowered effort: sent");
+  assert.equal(sent.at(-1)?.appliedReasoningEffort, "medium");
+});
+
 test("a deleted agent's held coarse state is dropped, not sent", () => {
   const clock = fakeClock();
   const sent: AgentActivityStatePayload[] = [];
@@ -192,6 +207,10 @@ function recordingIo(emitted: Emitted[]): SocketServer {
 }
 
 class EmitOnlyOrchestrator extends AgentOrchestrator {
+  protected override async loadServerHasJointActivityProjection(): Promise<boolean> {
+    return false;
+  }
+
   protected override async loadJointActivityProjectionChannelIdsForAgent(): Promise<string[]> {
     return [];
   }

@@ -5,7 +5,7 @@ import type { ShortcutCommand } from "./registry";
 import { currentShortcutOverrides } from "./overridesState";
 import type { ShortcutOverrides } from "./overridesState";
 
-export { currentShortcutOverrides, useShortcutOverrides, OTTER_COMMAND_ID } from "./overridesState";
+export { currentShortcutOverrides, useShortcutOverrides } from "./overridesState";
 export type { ShortcutOverrides } from "./overridesState";
 
 /** The command's keys on `platform` with the person's change applied; [] where it has none. */

@@ -131,7 +131,38 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * agent's view of it is withoutAgentHiddenActionCardSpec's.
  */
 export function withStoredActionCardSpec<T>(metadata: T): T {
-  return withServedActionCardState(withStoredActionCardSpecOnly(withoutExternalInviteAddresses(metadata)));
+  return withServedActionCardState(withStoredActionCardSpecOnly(withExternalAgentLoginServedState(withoutExternalInviteAddresses(metadata))));
+}
+
+/**
+ * An `agent:create_external` card whose login is still `waiting` past its
+ * claim window, served as `expired` (Tenny's note 2 on #18640): nothing
+ * writes the expiry until a late claim arrives (externalAgentCardService
+ * redraws then), so without this the card would say "Waiting … (within 24
+ * hours)" for good. Its result and presentation are built again with
+ * `login: "expired"`; the row is not rewritten. Anything else as is.
+ */
+export function withExternalAgentLoginServedState<T>(metadata: T, now: number = Date.now()): T {
+  if (!isRecord(metadata) || metadata.kind !== "action-card") return metadata;
+  const action = metadata.action;
+  const result = metadata.result;
+  if (!isRecord(action) || action.type !== "agent:create_external" || !isRecord(result) || result.kind !== "external-agent") return metadata;
+  if (result.login !== "waiting" || typeof result.loginClaimExpiresAt !== "string") return metadata;
+  const deadline = Date.parse(result.loginClaimExpiresAt);
+  if (!Number.isFinite(deadline) || now <= deadline) return metadata;
+  const expired = { ...result, login: "expired" } as ActionCardResult;
+  let presentation: ActionCardPresentation | null = null;
+  try {
+    presentation = actionCardPresentationFor(action as StoredActionCardAction, {
+      result: expired,
+      names: storedActionCardSpecNames(metadata.presentation),
+      ...(typeof metadata.requesterAgentId === "string" ? { requesterAgentId: metadata.requesterAgentId } : {}),
+      ...(typeof metadata.targetServerName === "string" ? { serverName: metadata.targetServerName } : {}),
+    });
+  } catch {
+    return { ...metadata, result: expired } as T;
+  }
+  return { ...metadata, result: expired, presentation } as T;
 }
 
 /**
@@ -206,7 +237,8 @@ function wholeActionCardPresentation(action: StoredActionCardAction, ctx: Action
 
 /**
  * Action-card metadata as an agent may read it: without `presentation.card`,
- * without an invite card's addresses (withoutExternalInviteAddresses), and with a closed question card's state as stored (`closed`), whether it
+ * without an invite card's addresses (withoutExternalInviteAddresses), without
+ * a request card's refusal sentence (withoutRefusalMessage), and with a closed question card's state as stored (`closed`), whether it
  * comes from storage or from a read built for people's clients, which has it
  * as `expired` (shared withAgentReadActionCardState). Every agent-facing
  * exit of a card passes here: the Agent API's message envelope, an agent's
@@ -214,11 +246,26 @@ function wholeActionCardPresentation(action: StoredActionCardAction, ctx: Action
  */
 export function withoutAgentHiddenActionCardSpec<T>(metadata: T): T {
   if (!isRecord(metadata) || metadata.kind !== "action-card") return metadata;
-  const read = withAgentReadActionCardState(withoutExternalInviteAddresses(metadata));
+  const read = withAgentReadActionCardState(withoutRefusalMessage(withExternalAgentLoginServedState(withoutExternalInviteAddresses(metadata))));
   const presentation = read.presentation;
   if (!isRecord(presentation) || !Object.hasOwn(presentation, "card")) return read;
   const { card: _card, ...legacy } = presentation;
   return { ...read, presentation: legacy };
+}
+
+/**
+ * A `request:prepare` card without its refusal's sentence (`refusal.message`):
+ * the route wrote it to the person it ran as, with their visibility, and the
+ * people in the conversation read it on the card (Tenny, #triage:#700); the
+ * preparing agent hears the code, as its reply says, and reads no more of the
+ * route's answer than that.
+ */
+function withoutRefusalMessage<T>(metadata: T): T {
+  if (!isRecord(metadata)) return metadata;
+  const action = metadata.action;
+  if (!isRecord(action) || action.type !== "request:prepare" || !isRecord(action.refusal) || !Object.hasOwn(action.refusal, "message")) return metadata;
+  const { message: _message, ...refusal } = action.refusal;
+  return { ...metadata, action: { ...action, refusal } };
 }
 
 /** A message row as an agent may read it: its action-card metadata without `presentation.card`. */

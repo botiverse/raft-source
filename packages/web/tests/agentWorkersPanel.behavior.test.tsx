@@ -33,7 +33,7 @@ const row = (overrides: Partial<WorkersSnapshotRow> = {}): WorkersSnapshotRow =>
 });
 
 function view(overrides: Partial<AgentWorkersView> = {}): AgentWorkersView {
-  return { status: "known", workers: [row()], receivedAtMs: NOW - 5_000, stale: false, nowMs: NOW, markStopped: vi.fn(), refresh: vi.fn(async () => {}), ...overrides };
+  return { status: "known", workers: [row()], receivedAtMs: NOW - 5_000, stale: false, nowMs: NOW, omitted: 0, markStopped: vi.fn(), refresh: vi.fn(async () => {}), ...overrides };
 }
 
 function mount(v: AgentWorkersView, options: { canStop?: boolean; computerOffline?: boolean } = {}) {
@@ -60,6 +60,20 @@ test("a Worker's row: its name, then object · model · how long · its latest p
   ]);
   expect(screen.getByText("Workers").textContent).toBe("Workers");
   expect(screen.queryAllByText(/rule:/).length).toBe(0);
+});
+
+test("#40: a Worker's label follows its id, muted (`w3 · reviewer`); none without one, and never a value that reads as an id", () => {
+  mount(view({ workers: [row({ worker: "w3", label: "reviewer" }), row({ worker: "w4" }), row({ worker: "w5", label: "w9" })] }));
+  const rows = screen.getAllByTestId("worker-row");
+  expect(rows[0]!.textContent).toBe("w3 · reviewer#eng:#7 · claude-opus-5-5 · 12m 0s · progress 4 minutes ago: @bob moved the window to Sunday.Stop");
+  const label = screen.getByTestId("worker-row-label");
+  expect(label.textContent).toBe(" · reviewer");
+  expect(label.getAttribute("class")).toContain("text-foreground-hint");
+  expect(rows[1]!.textContent?.startsWith("w4#eng:#7")).toBe(true);
+  expect(rows[2]!.textContent?.startsWith("w5#eng:#7")).toBe(true);
+  expect(screen.getAllByTestId("worker-row-label").length).toBe(1);
+  // Display only: Stop still names the Worker by its id.
+  expect(screen.getByRole("button", { name: "Stop w3" })).toBeTruthy();
 });
 
 test("a progress line under a minute old says just now; hours old says hours", () => {
@@ -103,6 +117,19 @@ test("unknown: it says it can't see them; loading or none: nothing", () => {
   cleanup();
   const none = mount(view({ workers: [] }));
   expect(none.container.textContent).toBe("");
+});
+
+test("#38: Workers the server's caps dropped are counted in the heading and named in one muted line; an agent that lost all of them says so, never nothing", () => {
+  mount(view({ workers: [row(), row({ worker: "w2" })], omitted: 3 }));
+  expect(screen.getByTestId("workers-omitted").textContent).toBe("3 more not shown");
+  expect(screen.getByText("5").textContent).toBe("5");
+  cleanup();
+  const all = mount(view({ workers: [], omitted: 7 }));
+  expect(screen.getByTestId("workers-omitted").textContent).toBe("7 more not shown");
+  expect(all.container.textContent).toContain("Workers");
+  cleanup();
+  mount(view());
+  expect(screen.queryAllByTestId("workers-omitted").length).toBe(0);
 });
 
 test("a failed Stop's Retry that goes through hides the row too (onStopped), and its toast says so", async () => {

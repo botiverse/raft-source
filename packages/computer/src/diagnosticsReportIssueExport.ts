@@ -5,7 +5,8 @@
 // file name, a path, a desktop-log directory or another server's id — the
 // server id is the runner's own attachment (`creds.serverId`), bound by the
 // Computer when the hook is made, so only `servers/<that id>/` runner logs
-// go in (exportDiagnostics' `serverId`).
+// go in (exportDiagnostics' `serverId`), and none of the machine-wide service
+// log or installer records, which name the machine's other servers (S-7).
 //
 // Machine-wide (per Raft home, i.e. per Computer install), because one
 // machine may run a runner for several servers:

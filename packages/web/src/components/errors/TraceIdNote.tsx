@@ -20,7 +20,7 @@ export function TraceIdNote({
   className?: string;
 }) {
   const { formatMessage } = useIntl();
-  const tone = surface === "dark" ? "text-foreground-on-hud/70" : "text-foreground-hint";
+  const tone = surface === "dark" ? "text-foreground-on-hud/70 selection-on-dark" : "text-foreground-hint";
   return (
     <span
       className={`group inline-flex items-center gap-1 text-footnote ${tone} ${className}`}

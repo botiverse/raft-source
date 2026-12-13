@@ -12,8 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../src/test/integration/realPgMigrate";
 
 const url = process.env.JOINT_MEMBERSHIP_TEST_DATABASE_URL;
 if (!url)
@@ -39,7 +38,7 @@ try {
       join(scratch, entry.tag + ".sql"),
     );
   writeFileSync(join(scratch, "meta/_journal.json"), JSON.stringify(earlier));
-  await migrate(drizzle(pool), { migrationsFolder: scratch });
+  await migrateRealPgTestDatabase(pool, scratch);
   const current = randomUUID(),
     departed = randomUUID(),
     h = randomUUID(),
@@ -90,7 +89,7 @@ try {
       "SELECT relname,relfilenode FROM pg_class WHERE relname IN ('joint_channel_members','joint_channel_admissions') ORDER BY relname",
     )
   ).rows;
-  await migrate(drizzle(pool), { migrationsFolder: migrations });
+  await migrateRealPgTestDatabase(pool, migrations);
   assert.deepEqual(
     (
       await pool.query(

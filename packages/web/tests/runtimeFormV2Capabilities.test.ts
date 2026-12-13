@@ -16,7 +16,7 @@ test("web implements every reserved runtime form v2 capability, so Codex, Grok, 
   for (const name of [
     "codex.form.json", "codex.edit.json", "grok.form.json", "choices.form.json", "capabilities.form.json",
     "claude.form.json", "claude.edit.json", "cursor.form.json", "cursor.edit.json", "copilot.edit.json",
-    "pi.form.json", "pi.edit.json", "pi.edit.configured.json",
+    "pi.form.json", "pi.edit.json", "pi.edit.configured.json", "pi-sdk.edit.json",
   ]) {
     const form = parseRuntimeFormV2(fixture(name));
     assert.ok(form, name);

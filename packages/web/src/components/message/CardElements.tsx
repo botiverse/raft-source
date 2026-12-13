@@ -4,7 +4,7 @@ import { useIntl } from "react-intl";
 import type { IntlShape } from "react-intl";
 import { Badge, Text } from "@botiverse/raft-ui";
 import { cn } from "@botiverse/raft-ui/cn";
-import { AppLinkCardBadge } from "@botiverse/raft-ui/wip";
+import { AppLinkCardBadge, Ellipsis } from "@botiverse/raft-ui/wip";
 import { clearClockInterval, currentTimeMs, setClockInterval } from "@botiverse/raft-shared";
 import { formatRelativeTime } from "../../utils/relativeTime";
 
@@ -65,23 +65,32 @@ export function CardText({ tone, mono, inRow, clamp, children, ...data }: {
  * A state in the sender's words, in a neutral soft Badge: no status color (DS
  * PreviewCard › Item card), but an App's own `fill` on its link card, under a
  * message or on hover; callers keep the element's tone on their data marker.
- * One line, truncated.
+ * One line. Shared by card messages, action cards and App link cards: on a
+ * line with other details or a button, the badge's text gives way first (raft-
+ * ui's Badge does not shrink by default; here it does, down to an ellipsis,
+ * the full text in a tooltip while it is cut), so a button beside it (which
+ * never shrinks) stays on the card (Kirby, UI audit #710 group D).
  */
 export function CardBadge({ inRow, fill, surface = "card", children, ...data }: { inRow: boolean; fill?: string | undefined; surface?: "card" | "popover"; children: ReactNode } & DataAttributes) {
-  const className = cn("max-w-full", !inRow && "self-start");
+  // In a row (cards-in-messages: a state keeps 8rem before its line wraps): it starts at 8rem (or its own width
+  // when shorter), grows to its full text while the line has room, and only then gives way; a row with a button
+  // wraps before the badge would go under 8rem (ActionCardSpecRenderer). Alone on a line it ends in "…" only
+  // when it is longer than the card. Out of a row it is the column's, at most its width.
+  const className = cn("min-w-0 shrink", inRow ? "basis-32 grow max-w-max" : "max-w-full self-start");
+  const text = <Ellipsis tooltip data-card-badge-text="">{children}</Ellipsis>;
   // fill: the App's colour for its state on its link card (AppLinkCardBadge: only the fill changes; without one it
   // is the same soft Badge). surface: the card it is on, which the badge's ring is decided against. Card messages
   // pass no fill.
   if (fill !== undefined) {
     return (
       <AppLinkCardBadge fill={fill} surface={surface} className={className} data-card-badge-fill="" {...data}>
-        <span className="min-w-0 truncate">{children}</span>
+        {text}
       </AppLinkCardBadge>
     );
   }
   return (
     <Badge appearance="soft" className={className} {...data}>
-      <span className="min-w-0 truncate">{children}</span>
+      {text}
     </Badge>
   );
 }

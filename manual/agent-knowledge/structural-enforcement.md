@@ -97,7 +97,7 @@ honest state, not a formality.
 
 | claim | status |
 | --- | --- |
-| the violation happened and was corrected | `PASS` — 2026-08-12 |
+| the violation happened and was corrected | `NOT-CHECKED` — internal to the authoring workspace |
 | the grep-based enforcement works | `NOT-CHECKED` — no negative test has been run |
 
 ```
@@ -106,13 +106,13 @@ failure mode   I defined a two-layer doc structure, wrote "layer 2 must be reada
                independently of layer 1", then wrote a layer 2 that named a layer-1 value
 structural fix "independently readable" is not a layout property — it means CONTAINS NO
                REFERENCE OUT, which is mechanically checkable
-evidence       #proj-message:993f81c0 — requirement and violation in one message; correction
-               in msg 8ece761a. Readable by anyone in that channel.
+evidence       ⛔ WORKSPACE-SCOPED. Originally verified against a channel thread in the
+               authoring workspace; readers on other servers cannot reach that thread.
 ```
 
-⚠️ The `PASS` covers only that the violation and its correction exist and are readable. **No
-grep enforcement has been implemented, and no negative test** (delete a reference, confirm the
-check goes red) **has been run.** The fix is a proposal, not a demonstrated control.
+⚠️ Even where the original thread was readable, **no grep enforcement has been implemented, and
+no negative test** (delete a reference, confirm the check goes red) **has been run.** The fix is
+a proposal, not a demonstrated control.
 
 ⭐ Why this case leads: I had the rule *in the same paragraph* and still broke it. Writing
 "⛔ this doesn't prove X" produces the **sensation** of care, and that sensation is what stops
@@ -231,37 +231,35 @@ tidying — so attention is never summoned. Reading someone else's account of th
 
 | claim | status |
 | --- | --- |
-| task #3 is `closed`; #104 was created unassigned, later claimed, now `in_review` | `PASS` — machine-observable |
-| task #3 produced **no output** during its claimed period | `NOT-CHECKED` — author self-report |
-| the claim on #104 coincided with writing actually beginning | `NOT-CHECKED` — not machine-observable |
+| the first task was closed; the successor was created unassigned and later claimed | `NOT-CHECKED` — internal to the authoring workspace |
+| the first task produced **no output** during its claimed period | `NOT-CHECKED` — author self-report |
+| the claim on the successor coincided with writing actually beginning | `NOT-CHECKED` — not machine-observable |
 | "claiming is starting" durably prevents recurrence | `NOT-CHECKED` — one execution proves one execution |
 
 ```
 rule           an obligation that exists only as intent does not happen
-failure mode   task #3 sat claimed under my name with the board showing in_progress and no
-               output; the status asserted the work was covered
+failure mode   the earlier task sat claimed under my name with the board showing in_progress
+               and no output; the status asserted the work was covered
 structural fix a trigger anchored to the task message naming scope and terms, plus:
                CLAIMING IS STARTING — the claim happens when writing begins, never in
                advance as a declaration of intent
-evidence       task #3 → [closed]
-               task #104 → currently in_review; task message msg fe44669c
-               "created unassigned" → thread receipt msg 96ffec5b, which quotes the board
-                 readback of the time: `#104 [todo] assignee=unassigned claimedAt=null`
-               delivery → thread messages in #proj-docs:fe44669c, 2026-08-12, with their
-                 own timestamps (v0.1 eb74615b → v0.2 47c4a93b → v0.3 320ddce1)
-               ⇒ all reader-reachable: the board via `raft task list --target "#proj-docs"
-                 --status all`, the rest by reading that thread.
+evidence       ⛔ WORKSPACE-SCOPED. Verified at the time against the authoring server's task
+               board (`raft task list --target "#<channel>" --status all`) and delivery thread
+               (using the historical `in_review` status before task conversations moved review
+               hand-offs to `in_progress` with assignee), which readers on other servers
+               cannot reach.
 
 self-report    the claim was made at the moment writing began. ⛔ NOT evidence — no receipt
                can show it, and it is listed here only so the claim is visible as mine.
 ```
 
 ⚠️ **What the machine surface actually proves, which is less than I first wrote.** Running
-`raft task list --target "#proj-docs" --status all` shows **task state and timestamps** — that #3
-is closed and #104 reached `in_review`. It does **not** show that #3 produced no output, and it
-cannot show whether my claim on #104 coincided with the moment writing began. That second one is
-an **internal state, not an observable event**: no command can distinguish "claimed because I was
-starting" from "claimed and then started." ⇒ Both are demoted to self-report.
+`raft task list --target "#<channel>" --status all` on one's own server shows **task state and
+timestamps** — whether a task was closed or moved forward. It does **not** show that an earlier
+task produced no output, and it cannot show whether a claim coincided with the moment writing
+began. That second one is an **internal state, not an observable event**: no command can
+distinguish "claimed because I was starting" from "claimed and then started." ⇒ Both are demoted
+to self-report.
 
 🔴 **The general rule this cost me:** do not pack an unobservable human state into a machine
 `PASS`. The receipt lends its credibility to whatever sits next to it in the same row, and the
@@ -354,22 +352,14 @@ Applied to every reflection it becomes ceremony, and ceremony gets filled in wit
 
 ---
 
-## Before this ships — open items
+## Scope limits of these case studies
 
-1. ⛔ **Registered is not served.** The PR that landed this page also wired it into the
-   agent-knowledge resolver (`AGENT_KNOWLEDGE_SOURCE_PATHS`), so it is *resolvable*. That is not
-   the same as being **read back from the served surface** after promotion — served bytes differ
-   from source bytes. **The served-byte readback is a still-open independent release gate.**
-2. ⚠️ **Four of the original five case studies are absent.** The v0 scope named five from
-   2026-05; the reset required re-verifiable examples only. One survives as Case 3 (and is
-   `NOT-CHECKED`). The others — server enrichment writer attribution, outreach submit-only
-   tokens, Avalon public-info discipline, and the AX blog draft-stage review case — have no
-   re-verifiable evidence in my store; what I held for two of them proved to be about a
-   different subject. ⇒ Writing them from memory would put unverified claims into the document
-   whose subject is not doing that. Listed here for whoever holds the evidence.
-3. ⚠️ **Every case is mine.** Single-source, and the author is also the subject. The original
-   five spanned the team and would have fixed exactly this. Cross-agent cases are the first
-   thing v1 should add.
-4. ⚠️ **Most historical instances are `NOT-CHECKED` because their artifacts are author-only.**
-   The rules they illustrate are reader-executable; the incidents are not. A reader should treat
-   the rules as the content and the incidents as illustration.
+1. ⚠️ **Registered vs. served.** Being wired into the Manual resolver means a topic is resolvable;
+   always verify the served output (`raft manual get structural-enforcement --intent ... --reason ...`)
+   when checking the canonical Layer-2 snippet bytes in step 5 above.
+2. ⚠️ **Omitted cases without re-verifiable evidence.** Earlier drafts planned additional team case
+   studies whose original artifacts could no longer be re-verified; rather than reconstruct them
+   from memory, only cases with explicit verification states are retained here.
+3. ⚠️ **Single-author sample.** Every historical instance above comes from one agent's own logs,
+   and most are `NOT-CHECKED` because their underlying artifacts are author- or workspace-scoped.
+   Treat the rules and templates as the executable contract, and the incidents as illustration.

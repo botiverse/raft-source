@@ -1,7 +1,8 @@
 // A Raft App's tab keeps to the App (DS navigation.md, "Keep a place to what it is"): the shell stops a link, a form
 // or a window of the App's page that leaves the App's origin and asks for it as `open-tab` with `outsideApp`
 // (apps/desktop webPreviewTabs.test.ts); the web opens it as How web links open says for another site, never in the
-// App's tab. And the address row: every page shows its domain only; an installed App's page has no Open in browser.
+// App's tab: decided by the one link decision (pageLinkOpener, #proj-workspace:#506), the first-time question until
+// it is chosen, then laid out here (workspace tabs off: a tab beside the conversation, after the App's). And the address row: every page shows its domain only; an installed App's page has no Open in browser.
 // Needs a DOM: run with RAFT_WEB_TEST_DOM=1.
 import "./helpers/domSetup";
 import { cleanup, render, screen } from "@testing-library/react";
@@ -14,7 +15,8 @@ import { BROWSER_MAX_TABS, mirrorBrowserTabsList, useBrowserTabsStore } from "..
 import type { BrowserTab } from "../src/features/webPreview/browserTabsStore";
 import { attachBrowserViews } from "../src/features/webPreview/browserViews";
 import { resetInstalledApps, useInstalledAppsStore } from "../src/features/webPreview/installedApps";
-import { writeWebLinkOpenPreference } from "../src/store/webLinkOpenPreference";
+import { answerWebLinkChoice, useWebLinkChoiceStore } from "../src/features/webPreview/pageLinkOpener";
+import { readWebLinkOpenPreference, writeWebLinkOpenPreference } from "../src/store/webLinkOpenPreference";
 
 const conversation = "c1";
 const APP_HOME = "https://app.example.com/home";
@@ -44,6 +46,7 @@ async function shell(count = 1) {
       onChange: () => () => {},
     },
   } satisfies DesktopWebPreviewTabsBridge;
+  (window as unknown as { raftDesktop?: unknown }).raftDesktop = { isDesktop: true, webPreview: { tabs } };
   mirrorBrowserTabsList(tabs.list, "user-1");
   await settle();
   detach = attachBrowserViews(tabs, conversation);
@@ -72,6 +75,8 @@ afterEach(() => {
   cleanup();
   window.open = realOpen;
   writeWebLinkOpenPreference(null);
+  useWebLinkChoiceStore.setState({ asking: null });
+  delete (window as unknown as { raftDesktop?: unknown }).raftDesktop;
 });
 
 describe("a link out of a Raft App's tab", () => {
@@ -87,10 +92,30 @@ describe("a link out of a Raft App's tab", () => {
     expect(opened).toEqual([]);
   });
 
-  it("before the question was answered: a tab of its own too (a page's link is in the built-in browser already)", async () => {
+  it("not chosen yet: asks first and opens nothing; answered In Raft, a tab of its own after the App's, and remembered (before: a tab, never asked)", async () => {
     const { intents, ask } = await shell();
     ask(OTHER);
+    expect(useWebLinkChoiceStore.getState().asking?.href).toBe(OTHER);
+    expect(intents).toEqual([]);
+    expect(opened).toEqual([]);
+    answerWebLinkChoice("beside");
+    expect(readWebLinkOpenPreference()).toBe("beside");
     expect(intents).toEqual([{ type: "open-tab", owner: conversation, url: OTHER, background: false, afterTabId: "m1" }]);
+    expect(opened).toEqual([]);
+  });
+
+  it("not chosen yet, behind: answered In Raft, a tab behind; answered Use my browser or dismissed, the system browser", async () => {
+    const { intents, ask } = await shell();
+    ask(OTHER, { background: true });
+    answerWebLinkChoice("beside");
+    expect(intents).toEqual([{ type: "open-tab", owner: conversation, url: OTHER, background: true, afterTabId: "m1" }]);
+    writeWebLinkOpenPreference(null);
+    ask("https://other.example.com/two");
+    answerWebLinkChoice(null);
+    ask("https://other.example.com/three");
+    answerWebLinkChoice("browser");
+    expect(opened).toEqual(["https://other.example.com/two", "https://other.example.com/three"]);
+    expect(intents).toHaveLength(1);
   });
 
   it("in the system browser where How web links open says so, and nothing changes in the App's tab", async () => {
@@ -111,6 +136,7 @@ describe("a link out of a Raft App's tab", () => {
   });
 
   it("with no room for another tab: the system browser, never the App's own tab", async () => {
+    writeWebLinkOpenPreference("beside");
     const { intents, ask } = await shell(BROWSER_MAX_TABS);
     ask(OTHER);
     expect(opened).toEqual([OTHER]);

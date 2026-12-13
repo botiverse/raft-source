@@ -1,0 +1,26 @@
+{
+  "formatVersion": 1,
+  "id": "left_out_lifted_row_kept_and_reread",
+  "rule": "left_out",
+  "title": "A tail row a live message lifted, then left out by a lagging first window: kept as it shows, and that one row is re-read",
+  "why": "A list answer speaks only for the rows it covers. The first window was read before the view had the live message (RisingWave lags the write by ~1-2 s), so it has not delivered the position the message moved the row to: it is silent on the row. The row is neither demoted nor removed; the client keeps it at its place by its activity time and re-reads that row alone (#raft-architecture:#66, Tenny 551b7bcc).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (reduceActivityRow: liveMovedSeq; activityRowLeftOut)",
+      "packages/web/src/store/inboxRowPosition.ts (receiveLiveByPosition, mergeAnswerByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#6621 (ActivityRowPosition.kt, ActivityRowPositionLedger.kt, SharedActivityStore.kt: mergeAnswerByPositionLocked)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "105", "counts": true, "mentionsViewer": false },
+    { "act": "leftOut", "by": "firstWindow" }
+  ],
+  "checkpoints": [
+    { "afterStep": 1, "row": { "unreadCount": 1, "position": "105" }, "reread": false }
+  ],
+  "expect": { "row": { "unreadCount": 1, "position": "105" }, "removed": false, "reread": true }
+}

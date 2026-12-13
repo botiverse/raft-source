@@ -291,7 +291,6 @@ export function reportListRowsLowered(input: {
   stages: ReadonlyArray<readonly [ListRowStep, readonly InboxItem[]]>;
   reason: string | undefined;
   trigger: string | undefined;
-  rowPosition: boolean;
   /** This client's accepted read-state projection for a scope at the time the answer was applied. */
   projectionOf?: (scopeId: string) => ReadStateProjection | null;
   /** A loaded message's seq in a scope, by id: the proof's fallback for a row served without activity seqs (proofActivitySeq). */
@@ -356,7 +355,7 @@ export function reportListRowsLowered(input: {
       "inbox.lowered.after": String(after),
       "inbox.lowered.fetch_reason": input.reason ?? "none",
       "inbox.lowered.fetch_trigger": input.trigger ?? "none",
-      "inbox.lowered.row_position": input.rowPosition ? "true" : "false",
+      "inbox.lowered.row_position": "true", // inbox_row_position_v1 retired (always on); kept for dashboards
       "inbox.lowered.row_kind": item.kind,
       "inbox.lowered.scope_id": facts.scopeId ?? "-",
       "inbox.lowered.row_latest_seq": facts.rowLatestSeq ?? "-",

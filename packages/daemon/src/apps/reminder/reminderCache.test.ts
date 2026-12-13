@@ -231,6 +231,179 @@ test("long-horizon timer re-arms at the bounded delay instead of firing early", 
   assert.deepEqual(fired, ["r-long-horizon"]);
 });
 
+/**
+ * Node timers run on the monotonic clock, which stops while the machine
+ * sleeps; wall time (`now()`) keeps going. `suspend` moves only wall time.
+ */
+class SuspendableClock extends FakeClock {
+  private suspendedMs = 0;
+  override now(): number {
+    return super.now() + this.suspendedMs;
+  }
+  suspend(ms: number): void {
+    this.suspendedMs += ms;
+  }
+}
+
+test("a reminder that came due during machine sleep fires within the default recheck after wake", () => {
+  const clock = new SuspendableClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  cache.snapshot("agentA", []);
+  const twoHoursMs = 2 * 60 * 60 * 1000;
+  cache.upsert(makeJob({
+    reminderId: "r-after-sleep",
+    ownerAgentId: "agentA",
+    fireAt: new Date(twoHoursMs).toISOString(),
+  }));
+
+  clock.advanceBy(10 * 60 * 1000);
+  // Sleep through fireAt: wall clock jumps, no timer elapses.
+  clock.suspend(3 * 60 * 60 * 1000);
+  assert.deepEqual(fired, []);
+
+  clock.advanceBy(60_000);
+  assert.deepEqual(fired, ["r-after-sleep"]);
+  assert.equal(cache.pendingFireReceipts()[0]!.catchup, true);
+});
+
+test("a same-version reconnect snapshot after machine sleep fires an overdue reminder at once", () => {
+  const clock = new SuspendableClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  const job = makeJob({
+    reminderId: "r-wake-resync",
+    ownerAgentId: "agentA",
+    fireAt: new Date(2 * 60 * 60 * 1000).toISOString(),
+  });
+  cache.snapshot("agentA", [job]);
+
+  clock.advanceBy(10 * 60 * 1000 + 30_000);
+  // Sleep through fireAt: wall clock jumps, no timer elapses.
+  clock.suspend(3 * 60 * 60 * 1000);
+  // On wake the daemon reconnects and the Server resends the same revision.
+  assert.equal(cache.snapshot("agentA", [job]).get("r-wake-resync"), "stale");
+  clock.advanceBy(0);
+
+  assert.deepEqual(fired, ["r-wake-resync"]);
+  assert.equal(cache.pendingFireReceipts().length, 1);
+  assert.equal(cache.pendingFireReceipts()[0]!.catchup, true);
+  clock.advanceBy(10 * 60 * 1000);
+  assert.deepEqual(fired, ["r-wake-resync"]);
+});
+
+test("a same-version reconnect snapshot re-arms a not-yet-due reminder without firing it early", () => {
+  const clock = new SuspendableClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  const job = makeJob({
+    reminderId: "r-wake-not-due",
+    ownerAgentId: "agentA",
+    fireAt: new Date(2 * 60 * 60 * 1000).toISOString(),
+  });
+  cache.snapshot("agentA", [job]);
+
+  clock.advanceBy(10 * 60 * 1000);
+  clock.suspend(30 * 60 * 1000);
+  cache.snapshot("agentA", [job]);
+  clock.advanceBy(0);
+  assert.deepEqual(fired, []);
+  assert.equal(clock.pendingTimerCount(), 1);
+  assert.equal(cache.isArmed(createReminderDueIdentity(job)), true);
+
+  // Wall time is now 40min; fireAt is 2h. Nothing early, then exactly once.
+  clock.advanceBy(80 * 60 * 1000 - 1);
+  assert.deepEqual(fired, []);
+  clock.advanceBy(60_000);
+  assert.deepEqual(fired, ["r-wake-not-due"]);
+});
+
+test("a same-version snapshot after stop/start arms a reminder that was left without a timer", () => {
+  const clock = new FakeClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  const job = makeJob({
+    reminderId: "r-restart-resync",
+    ownerAgentId: "agentA",
+    fireAt: new Date(5 * 60 * 1000).toISOString(),
+  });
+  cache.snapshot("agentA", [job]);
+  cache.stop();
+  cache.start();
+  assert.equal(clock.pendingTimerCount(), 0);
+
+  cache.snapshot("agentA", [job]);
+  assert.equal(clock.pendingTimerCount(), 1);
+  clock.advanceBy(5 * 60 * 1000);
+  assert.deepEqual(fired, ["r-restart-resync"]);
+});
+
+test("a same-version reconnect snapshot keeps a Server-requested fire retry delay and does not double-fire", () => {
+  const clock = new SuspendableClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  const job = makeJob({
+    reminderId: "r-wake-retry",
+    ownerAgentId: "agentA",
+    fireAt: new Date(60_000).toISOString(),
+  });
+  const identity = createReminderDueIdentity(job);
+  cache.snapshot("agentA", [job]);
+  clock.advanceBy(60_000);
+  const first = cache.pendingFireReceipts();
+  assert.equal(first.length, 1);
+  // Server says premature (clock skew): retry the fire request in 10 minutes.
+  assert.equal(cache.rearmFireRequest(identity, first[0]!.requestId, 10 * 60 * 1000), true);
+  assert.equal(cache.pendingFireReceipts().length, 0);
+  const firedBeforeResync = fired.length;
+
+  clock.advanceBy(2 * 60 * 1000);
+  clock.suspend(3 * 60 * 1000);
+  // Mid-retry resync: fireAt is past, but the Server retry is still 5min out.
+  cache.snapshot("agentA", [job]);
+  clock.advanceBy(0);
+  assert.equal(fired.length, firedBeforeResync);
+  assert.equal(cache.pendingFireReceipts().length, 0);
+  assert.equal(clock.pendingTimerCount(), 1);
+
+  clock.advanceBy(5 * 60 * 1000 - 1);
+  assert.equal(cache.pendingFireReceipts().length, 0);
+  clock.advanceBy(1);
+  assert.equal(cache.pendingFireReceipts().length, 1);
+  assert.notEqual(cache.pendingFireReceipts()[0]!.requestId, first[0]!.requestId);
+  clock.advanceBy(60 * 60 * 1000);
+  assert.equal(cache.pendingFireReceipts().length, 1);
+});
+
+test("a same-version reconnect snapshot does not re-fire a reminder whose fire receipt is pending", () => {
+  const clock = new SuspendableClock();
+  const fired: string[] = [];
+  const cache = new ReminderCache({ clock, onFire: (job) => { fired.push(job.reminderId); } });
+  cache.start();
+  const job = makeJob({
+    reminderId: "r-wake-pending",
+    ownerAgentId: "agentA",
+    fireAt: new Date(60_000).toISOString(),
+  });
+  cache.snapshot("agentA", [job]);
+  clock.advanceBy(60_000);
+  const pending = cache.pendingFireReceipts();
+  assert.equal(pending.length, 1);
+
+  clock.suspend(60 * 60 * 1000);
+  cache.snapshot("agentA", [job]);
+  clock.advanceBy(0);
+  const after = cache.pendingFireReceipts();
+  assert.equal(after.length, 1);
+  assert.equal(after[0]!.requestId, pending[0]!.requestId);
+  assert.equal(cache.getJob("r-wake-pending"), null);
+});
+
 test("newer upsert or cancel committed before fire intent makes old revision a zero-item no-op", () => {
   const clock = new FakeClock();
   const fired: number[] = [];
@@ -2186,15 +2359,17 @@ test("timer arm, clear and per-snapshot armed count are logged so an unarmed rem
   }
 });
 
-test("a long-horizon re-arm is logged as rearm", () => {
+test("wall-clock recheck re-arms stay out of the log; the initial arm and the fire are logged", () => {
   const logs = captureReminderLogs();
   try {
     const clock = new FakeClock();
     const cache = new ReminderCache({ clock, onFire: () => {}, maxDelayMs: 1_000 });
     cache.start();
     cache.snapshot("a1", [makeJob({ reminderId: "r1", ownerAgentId: "a1", fireAt: new Date(5_000).toISOString() })]);
-    clock.advanceBy(1_000);
-    assert.ok(logs.lines.some((l) => /timer armed r1 v1 .* \(rearm\)/.test(l)), logs.lines.join("\n"));
+    clock.advanceBy(5_000);
+    assert.equal(logs.lines.filter((l) => /timer armed r1 v1 /.test(l)).length, 1, logs.lines.join("\n"));
+    assert.ok(logs.lines.some((l) => /timer armed r1 v1 .* in 1000ms \(schedule\)/.test(l)), logs.lines.join("\n"));
+    assert.ok(logs.lines.some((l) => /timer fired r1 v1 /.test(l)), logs.lines.join("\n"));
   } finally {
     logs.restore();
   }
@@ -2223,5 +2398,153 @@ test("a same-revision snapshot that cannot re-arm a job-less record warns instea
     assert.deepEqual(fired, []);
   } finally {
     logs.restore();
+  }
+});
+
+/** #proj-deploy:#39: one accepted fire whose agent can't be woken; returns the cache, the receipt and the attempt times. */
+async function acceptedUnwokenFire(opts: { materialized: boolean; persistencePath: string; clock: FakeClock }) {
+  const attemptsAt: number[] = [];
+  const cache = new ReminderCache({
+    clock: opts.clock,
+    storageForAgent: () => createTestReminderStorage(opts.persistencePath),
+    fireRetryDelayMs: 10,
+    fireRetryMaxDelayMs: 40,
+    fireRetryMaxAttempts: 3,
+    fireRetryDeadlineMs: 1_000,
+    fireRetryEscalationMaxDelayMs: 160,
+    onFire: (_job, context) => {
+      if (!context.serverAcked) return { wakeEnqueued: false, retryStage: "fire_request" };
+      attemptsAt.push(opts.clock.now());
+      return {
+        wakeEnqueued: false,
+        retryStage: "inbox_materialization",
+        phaseTruth: {
+          ...context.phaseTruth,
+          app_item_materialized: opts.materialized
+            ? { state: true, evidence: "transition_provenance_missing", transition: null }
+            : { state: false, evidence: "not_reached", transition: null },
+        },
+      };
+    },
+  });
+  cache.start();
+  cache.snapshot("agent-a", []);
+  const job = makeJob({
+    reminderId: "unwoken",
+    ownerAgentId: "agent-a",
+    version: 1,
+    fireAt: new Date(5).toISOString(),
+    recurrence: { kind: "interval", description: "every day" },
+  });
+  cache.upsert(job);
+  opts.clock.advanceBy(5);
+  await new Promise((resolve) => setImmediate(resolve));
+  const [receipt] = cache.pendingFireReceipts();
+  assert.ok(receipt);
+  const identity = createReminderDueIdentity({ ownerAgentId: "agent-a", reminderId: job.reminderId, version: 1 });
+  assert.equal(cache.acceptFireRequest(identity, receipt.requestId, { fired: true, catchup: false }), true);
+  await new Promise((resolve) => setImmediate(resolve));
+  return { cache, receipt, attemptsAt };
+}
+
+async function advance(clock: FakeClock, ms: number) {
+  for (let i = 0; i < ms; i += 10) {
+    clock.advanceBy(10);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("an accepted fire whose agent can't be woken backs off past the budget, up to the cap, and never gives up", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-wake-backoff-"));
+  const clock = new FakeClock();
+  try {
+    const { receipt, attemptsAt } = await acceptedUnwokenFire({
+      materialized: true,
+      persistencePath: path.join(dir, "mirror.json"),
+      clock,
+    });
+    await advance(clock, 1_000);
+    const gaps = attemptsAt.slice(1).map((at, i) => at - attemptsAt[i]!);
+    // In budget: 20 (10 doubled). Past it: 40, 80, 160, then 160 at the cap.
+    assert.deepEqual(gaps.slice(0, 5), [20, 40, 80, 160, 160]);
+    assert.equal(receipt.retryTerminal?.stage, "inbox_materialization");
+    assert.equal(receipt.wakeEnqueued, false);
+    assert.equal(clock.pendingTimerCount(), 1, "still retrying");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the agent's Working -> Idle edge retries an unwoken accepted fire at once", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-wake-now-"));
+  const clock = new FakeClock();
+  try {
+    const { cache, attemptsAt } = await acceptedUnwokenFire({
+      materialized: true,
+      persistencePath: path.join(dir, "mirror.json"),
+      clock,
+    });
+    await advance(clock, 200);
+    const before = attemptsAt.length;
+    assert.equal(cache.retryAgentWakeNow("agent-b"), 0, "another agent's edge does nothing");
+    assert.equal(cache.retryAgentWakeNow("agent-a"), 1);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(attemptsAt.length, before + 1);
+    assert.equal(attemptsAt.at(-1), clock.now(), "tried now, not at the end of the backoff");
+    assert.equal(clock.pendingTimerCount(), 1, "one timer again, not two");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an owner stop hands an unwoken fire with its item to the next start; a delete drops it", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-wake-stop-"));
+  try {
+    const stopped = await acceptedUnwokenFire({
+      materialized: true,
+      persistencePath: path.join(dir, "a.json"),
+      clock: new FakeClock(),
+    });
+    await advance(stopped.cache["clock"] as FakeClock, 100);
+    assert.equal(stopped.cache.endAgentWakeRetries("agent-a", "owner_stop"), 1);
+    assert.equal(stopped.receipt.wakeEnqueued, true);
+    assert.equal(stopped.receipt.retryTerminal, null);
+    assert.equal((stopped.cache["clock"] as FakeClock).pendingTimerCount(), 0, "no retry left");
+    const tries = stopped.attemptsAt.length;
+    assert.equal(stopped.cache.retryAgentWakeNow("agent-a"), 0, "nothing left to retry");
+    assert.equal(stopped.attemptsAt.length, tries);
+    const identity = createReminderDueIdentity({ ownerAgentId: "agent-a", reminderId: "unwoken", version: 1 });
+    assert.equal(stopped.cache.ackLocalItem(identity), true, "reading the item later still acknowledges it");
+
+    const deleted = await acceptedUnwokenFire({
+      materialized: true,
+      persistencePath: path.join(dir, "b.json"),
+      clock: new FakeClock(),
+    });
+    assert.equal(deleted.cache.endAgentWakeRetries("agent-a", "deleted"), 1);
+    assert.equal((deleted.cache["clock"] as FakeClock).pendingTimerCount(), 0);
+    const persisted = JSON.parse(readFileSync(path.join(dir, "b.json"), "utf8"));
+    assert.deepEqual(persisted.records.flatMap((record: { receipts: unknown[] }) => record.receipts), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an owner stop keeps retrying a fire whose Inbox item was never made, so it is not lost", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "reminder-wake-stop-unmade-"));
+  const clock = new FakeClock();
+  try {
+    const { cache, receipt, attemptsAt } = await acceptedUnwokenFire({
+      materialized: false,
+      persistencePath: path.join(dir, "mirror.json"),
+      clock,
+    });
+    assert.equal(cache.endAgentWakeRetries("agent-a", "owner_stop"), 0);
+    assert.equal(receipt.wakeEnqueued, false);
+    const tries = attemptsAt.length;
+    await advance(clock, 200);
+    assert.ok(attemptsAt.length > tries);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

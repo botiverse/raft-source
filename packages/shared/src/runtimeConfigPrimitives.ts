@@ -27,6 +27,57 @@ export function claudeCustomProviderAuthEnvKey(
 export const CUSTOM_MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
 export const CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX = 1_000_000;
 
+/**
+ * Bottega's context size (`runtimeConfig.context`, bottega `defaults.context`):
+ * how many tokens of context the agent works within. Absent leaves it to
+ * bottega (its own default). The smallest choice is 32K.
+ */
+export const BOTTEGA_CONTEXT_MIN = 32_768;
+export function isBottegaContext(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= BOTTEGA_CONTEXT_MIN && value <= CUSTOM_MODEL_CONTEXT_WINDOW_MAX;
+}
+
+/** The Bottega context size a config launches with; undefined leaves it to bottega. */
+export function runtimeConfigBottegaContext(config: { runtime?: string; context?: unknown } | null | undefined): number | undefined {
+  return config?.runtime === "bottega" && isBottegaContext(config.context) ? config.context : undefined;
+}
+
+/**
+ * The context sizes offered for a model with this context window: 32K,
+ * doubling while below the window, then the window itself (262,144 -> 32K,
+ * 64K, 128K, 256K; 200,000 -> 32K, 64K, 128K, 200,000). Empty for a window
+ * under 32K; a window over CUSTOM_MODEL_CONTEXT_WINDOW_MAX ends at that max.
+ */
+export function bottegaContextSizes(window: number): number[] {
+  if (!Number.isFinite(window)) return [];
+  const top = Math.min(Math.floor(window), CUSTOM_MODEL_CONTEXT_WINDOW_MAX);
+  if (top < BOTTEGA_CONTEXT_MIN) return [];
+  const sizes: number[] = [];
+  for (let size = BOTTEGA_CONTEXT_MIN; size < top; size *= 2) sizes.push(size);
+  sizes.push(top);
+  return sizes;
+}
+
+/**
+ * A context size as the form labels it. Exact multiples read as such, decimal
+ * first (200,000 -> 200K, 1,000,000 -> 1M), then binary (32,768 -> 32K,
+ * 204,800 -> 200K, 1,048,576 -> 1M); any other size rounds, to whole K under
+ * a million (261,795 -> 262K) and to at most two decimals of M above
+ * (1,050,000 -> 1.05M).
+ */
+export function bottegaContextLabel(size: number): string {
+  const M = 1_000_000;
+  const MI = 1_048_576;
+  if (size >= M) {
+    if (size % M === 0) return `${size / M}M`;
+    if (size % MI === 0) return `${size / MI}M`;
+    return `${Number((size / M).toFixed(2))}M`;
+  }
+  if (size % 1000 === 0) return `${size / 1000}K`;
+  if (size % 1024 === 0) return `${size / 1024}K`;
+  return `${Math.round(size / 1000)}K`;
+}
+
 // ── Reasoning Effort ──
 
 export type KnownReasoningEffort = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
@@ -66,12 +117,20 @@ export const PI_REASONING_EFFORTS: readonly ReasoningEffort[] = ["off", "minimal
 const PI_REASONING_EFFORT_RUNTIMES: ReadonlySet<string> = new Set(["pi", "pi-sdk", "builtin"]);
 
 /**
+ * Runtimes that take Pi's `off` and `minimal` levels: Pi's own, and Bottega,
+ * which reaches models through pi-ai and spells its levels as Pi does
+ * (OAR `BOTTEGA_THINKING_LEVELS`, off to max). Bottega offers a level only for
+ * a model whose levels its Computer lists (runtimeOffersUndeclaredReasoningEfforts).
+ */
+const OFF_MINIMAL_REASONING_EFFORT_RUNTIMES: ReadonlySet<string> = new Set([...PI_REASONING_EFFORT_RUNTIMES, "bottega"]);
+
+/**
  * `off` and `minimal` are Pi thinking levels: in the shared vocabulary they
- * are offered and accepted on Pi runtimes only, whatever a model list
- * declares. Kimi Code is outside this rule: it owns its own effort strings.
+ * are offered and accepted on Pi runtimes (and Bottega) only, whatever a model
+ * list declares. Kimi Code is outside this rule: it owns its own effort strings.
  */
 export function isReasoningEffortOfferedOnRuntime(runtime: string, effort: string): boolean {
-  return (effort !== "off" && effort !== "minimal") || PI_REASONING_EFFORT_RUNTIMES.has(runtime);
+  return (effort !== "off" && effort !== "minimal") || OFF_MINIMAL_REASONING_EFFORT_RUNTIMES.has(runtime);
 }
 
 /** The efforts a model that declares none offers: Pi's full set on Pi runtimes, else BASE. */
@@ -85,10 +144,12 @@ export function defaultReasoningEffortsForRuntime(runtime: string): readonly Rea
  * thought levels are per model and it can only apply a level the Computer
  * listed for that model (OAR `listModels` reads them for the current model only).
  * Nor does DeepSeek Harness: OAR lists each model's own efforts (none for a
- * model without reasoning), and dsh refuses one it does not support.
+ * model without reasoning), and dsh refuses one it does not support. Nor
+ * Bottega: `bottega models --json` gives each model's levels, and bottega
+ * refuses one the model cannot run (`unsupported_thinking`).
  */
 export function runtimeOffersUndeclaredReasoningEfforts(runtime: string): boolean {
-  return runtime !== "antigravity" && runtime !== "dsh";
+  return runtime !== "antigravity" && runtime !== "dsh" && runtime !== "bottega";
 }
 
 /**
@@ -103,9 +164,9 @@ export const LEGACY_COLUMN_REASONING_EFFORTS: readonly LegacyColumnReasoningEffo
  * Runtimes that support configurable reasoning effort. Antigravity's is agy's
  * thought level, and DeepSeek Harness's its model's reasoning effort, each
  * offered only for a model whose levels the Computer lists (OAR `listModels`)
- * and passed as the OAR session's `effort`.
+ * and passed as the OAR session's `effort`; so is Bottega's thinking level.
  */
-export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi", "pi-sdk", "kimi-sdk", "dsh"]);
+export const REASONING_EFFORT_RUNTIMES = new Set(["builtin", "claude", "codex", "grok", "antigravity", "copilot", "pi", "pi-sdk", "kimi-sdk", "dsh", "bottega", "muse", "devin"]);
 
 /** Runtimes that support the shared fast-mode launch variant. */
 export const RUNTIME_FAST_MODE_RUNTIMES = new Set(["claude", "codex"]);
@@ -133,6 +194,31 @@ export function isRuntimeServiceTierId(value: unknown): value is string {
  */
 export function parseActivityServiceTier(value: unknown): string | undefined {
   return isRuntimeServiceTierId(value) ? value : undefined;
+}
+
+/** A runtime-native reasoning effort id carried on live activity frames (e.g. `low`, `medium`, `high`, `xhigh`, `max`). */
+const ACTIVITY_REASONING_EFFORT_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+
+/** Ordered canonical reasoning effort scale (lowest to highest). */
+const REASONING_EFFORT_ORDER: readonly string[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+/**
+ * Parse an untrusted live `appliedReasoningEffort` carried on `agent:activity`
+ * or `agent:activity_state`. Keeps only a valid runtime-native effort id;
+ * anything else is dropped.
+ */
+export function parseActivityReasoningEffort(value: unknown): string | undefined {
+  return typeof value === "string" && ACTIVITY_REASONING_EFFORT_PATTERN.test(value) ? value : undefined;
+}
+
+/**
+ * True when both `requested` and `actual` are known canonical effort levels and
+ * `actual` is strictly lower than `requested`.
+ */
+export function isLowerReasoningEffort(requested: string, actual: string): boolean {
+  const requestedRank = REASONING_EFFORT_ORDER.indexOf(requested);
+  const actualRank = REASONING_EFFORT_ORDER.indexOf(actual);
+  return requestedRank > 0 && actualRank !== -1 && actualRank < requestedRank;
 }
 
 /**

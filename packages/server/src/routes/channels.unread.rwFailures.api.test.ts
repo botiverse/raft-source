@@ -6,8 +6,14 @@ import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { RisingWaveOverloadedError } from "../db/risingwave";
 import { risingWaveUnavailableResponsesTotal } from "../metrics";
 import { installRisingWaveReadReferences, uninstallRisingWaveReadReferences } from "../test/risingWaveReadReference";
-import { __testRisingWaveInbox, addHuman, createChannel } from "../services/channelService";
-import { createServer, headers, seedUser } from "./channels.api.fixtures";
+import { __testRisingWaveInbox, addHuman, createChannel, getOrCreateThread } from "../services/channelService";
+import { createMessage } from "../services/messageService";
+import { and, eq } from "drizzle-orm";
+import { fillJointMembersFromChannelHumans } from "../test/jointMemberFill";
+import { seedJointChannel } from "../test/integration/jointFixture";
+import { channelHumans, serverMembers, threadFollows } from "../db/schema";
+import { getDb } from "../db/index";
+import { createServer, headers, recordTestInboxFact, seedThreadFixture, seedUser } from "./channels.api.fixtures";
 import { __setStaleReadStoreForTests, STALE_RESPONSE_HEADER } from "./rwStaleRead";
 import { getWebCorsOrigins } from "../config/appUrl";
 import { waitForRequestSpans } from "../test/handlerTraceEvents";
@@ -199,6 +205,90 @@ test("GET /api/channels/unread: a stale answer exposes X-Raft-Stale and Retry-Af
     const exposed = (res.headers.get("access-control-expose-headers") ?? "").toLowerCase().split(/\s*,\s*/);
     assert.ok(exposed.includes(STALE_RESPONSE_HEADER.toLowerCase()), `exposed: ${exposed.join(",")}`);
     assert.ok(exposed.includes("retry-after"), `exposed: ${exposed.join(",")}`);
+  } finally {
+    __setStaleReadStoreForTests(undefined);
+  }
+});
+
+test("cached inbox and unread responses respect current private channel membership", async ({ app }) => {
+  const fixture = await seedThreadFixture(app.baseUrl, "stale-membership");
+  const privateChannel = await createChannel(fixture.serverId, "restricted", undefined, "private", {
+    type: "user", id: fixture.ownerId, initialUserIds: [fixture.memberBId],
+  });
+  const parent = await createMessage(privateChannel.id, "user", fixture.ownerId, "synthetic restricted preview");
+  await recordTestInboxFact({ receiverId: fixture.memberBId, serverId: fixture.serverId, kind: "channel", sourceChannelId: privateChannel.id, message: parent });
+  const thread = await getOrCreateThread(parent.id, fixture.ownerId, "user");
+  await getDb().insert(threadFollows).values({
+    threadChannelId: thread.id, parentMessageId: parent.id, followerType: "user", followerId: fixture.memberBId, reason: "manual",
+  }).onConflictDoNothing();
+  await createMessage(thread.id, "user", fixture.ownerId, "synthetic private reply");
+  const request = { headers: headers(fixture.memberBToken, fixture.serverId) };
+  const paths = ["/api/channels/inbox", "/api/channels/unread?summary=1", "/api/channels/threads/followed"];
+  const memory = memoryStaleStore();
+  __setStaleReadStoreForTests(memory.store);
+  try {
+    for (const path of paths) {
+      const fresh = await fetch(app.baseUrl + path, request);
+      assert.equal(fresh.status, 200);
+      assert.ok((await fresh.text()).includes(privateChannel.id));
+    }
+    const crossServer = app.baseUrl + "/api/servers/unread-summary";
+    assert.equal((await fetch(crossServer, request)).status, 200);
+    await getDb().delete(channelHumans).where(and(
+      eq(channelHumans.channelId, privateChannel.id), eq(channelHumans.userId, fixture.memberBId),
+    ));
+    const aggregate = await withRisingWave({ getPool: configuredPool, query: overloadedQuery }, () => fetch(crossServer, request));
+    assert.equal(aggregate.status, 200);
+    assert.ok(!(await aggregate.text()).includes(privateChannel.id));
+    for (const path of paths) {
+      const stale = await withRisingWave({ getPool: configuredPool, query: overloadedQuery }, () =>
+        fetch(app.baseUrl + path, request));
+      assert.equal(stale.status, 200);
+      assert.equal(stale.headers.get(STALE_RESPONSE_HEADER), "rw_overloaded");
+      const body = await stale.json() as { items: { unreadCount: number }[]; totalUnreadCount: number; threads: { threadChannelId: string }[]; channels: Record<string, unknown>; threadUnread: Record<string, unknown> };
+      assert.ok(!JSON.stringify(body).includes(privateChannel.id));
+      assert.ok(!JSON.stringify(body).includes("synthetic restricted preview"));
+      if (path.endsWith("inbox")) {
+        assert.equal(body.totalUnreadCount, body.items.reduce((sum: number, row: { unreadCount: number }) => sum + row.unreadCount, 0));
+      } else if (path.endsWith("followed")) {
+        assert.ok(!body.threads.some((row: { threadChannelId: string }) => row.threadChannelId === thread.id));
+      } else {
+        assert.equal(body.channels[privateChannel.id], undefined);
+        assert.equal(body.threadUnread[privateChannel.id], undefined);
+      }
+    }
+    await getDb().delete(serverMembers).where(and(
+      eq(serverMembers.serverId, fixture.serverId), eq(serverMembers.userId, fixture.memberBId),
+    ));
+    const afterDeparture = await withRisingWave({ getPool: configuredPool, query: overloadedQuery }, () => fetch(crossServer, {
+      headers: { Authorization: `Bearer ${fixture.memberBToken}` },
+    }));
+    assert.equal(afterDeparture.status, 200);
+    assert.ok(!(await afterDeparture.text()).includes(fixture.serverId));
+  } finally {
+    __setStaleReadStoreForTests(undefined);
+  }
+});
+
+test("cached inbox preserves the participant server's readable joint projection", async ({ app }) => {
+  const fixture = await seedThreadFixture(app.baseUrl, "stale-joint-peer");
+  const host = await createServer("Stale Joint Host", "stale-joint-host", fixture.ownerId);
+  const joint = await seedJointChannel({ name: "shared", serverIds: [host.id, fixture.serverId], createdByUserId: fixture.ownerId });
+  const peer = joint.projections[1]!;
+  await addHuman(peer.id, fixture.memberBId);
+  await fillJointMembersFromChannelHumans();
+  const message = await createMessage(joint.canonical.id, "user", fixture.ownerId, "shared synthetic preview");
+  await recordTestInboxFact({ serverId: fixture.serverId, receiverId: fixture.memberBId, kind: "channel", sourceChannelId: peer.id, message });
+  const request = () => fetch(app.baseUrl + "/api/channels/inbox", { headers: headers(fixture.memberBToken, fixture.serverId) });
+  __setStaleReadStoreForTests(memoryStaleStore().store);
+  try {
+    const fresh = await request();
+    assert.equal(fresh.status, 200);
+    assert.ok(((await fresh.json()) as { items: { channelId: string }[] }).items.some((row: { channelId: string }) => row.channelId === peer.id));
+    const stale = await withRisingWave({ getPool: configuredPool, query: overloadedQuery }, request);
+    assert.equal(stale.status, 200);
+    assert.equal(stale.headers.get(STALE_RESPONSE_HEADER), "rw_overloaded");
+    assert.ok(((await stale.json()) as { items: { channelId: string }[] }).items.some((row: { channelId: string }) => row.channelId === peer.id));
   } finally {
     __setStaleReadStoreForTests(undefined);
   }

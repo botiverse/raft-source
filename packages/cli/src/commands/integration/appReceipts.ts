@@ -2,6 +2,7 @@ import type {
   AgentApiActionPrepareResponse,
   AgentApiIntegrationAppListResponse,
   AgentApiIntegrationAppLogoResponse,
+  AgentApiIntegrationAppMonochromeIconResponse,
   AgentApiIntegrationAppManageResponse,
   AgentApiIntegrationAppPrepareResponse,
   AgentApiIntegrationAppRotateSecretResponse,
@@ -137,6 +138,7 @@ export function projectAppManageReceipt(
     clientName: data.clientName,
     publishStatus: data.publishStatus,
     logoUrl: data.logoUrl,
+    ...(data.monochromeIconUrl !== undefined ? { monochromeIconUrl: data.monochromeIconUrl } : {}),
     shareUrl: data.shareUrl,
     link: data.link === undefined || data.link === null ? data.link : projectShareLinkReceipt(data.link),
     ...(data.links !== undefined ? { links: data.links.map(projectShareLinkReceipt) } : {}),
@@ -166,6 +168,17 @@ export function projectAppLogoReceipt(
     clientKey: data.clientKey,
     clientName: data.clientName,
     logoUrl: data.logoUrl,
+  };
+}
+
+export function projectAppMonochromeIconReceipt(
+  data: AgentApiIntegrationAppMonochromeIconResponse,
+): AgentApiIntegrationAppMonochromeIconResponse {
+  return {
+    clientId: data.clientId,
+    clientKey: data.clientKey,
+    clientName: data.clientName,
+    monochromeIconUrl: data.monochromeIconUrl,
   };
 }
 

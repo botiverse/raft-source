@@ -62,7 +62,6 @@ export function ReviewFilter() {
       <DropdownMenu>
         <DropdownMenuTrigger
           ref={buttonRef}
-          className="data-popup-open:bg-fill-medium"
           render={<PickerTriggerButton type="button" />}
           data-testid="artifact-comments-filter-button"
         >

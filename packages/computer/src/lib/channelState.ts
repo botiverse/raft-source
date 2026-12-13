@@ -7,7 +7,8 @@
 // Release channels (v6 §11 enum, extended by task #816):
 //   `latest`  — production. Tracks staging→production release cuts (default
 //               if no channel file present).
-//   `alpha`   — staging-tracking. Updated continuously from staging branch.
+//   `alpha`   — staging-tracking. Updated when the staging SEA workflow is
+//               dispatched on the staging branch (on demand since 2026-12-04).
 //   `pinned:<semver>` — user-pinned exact version. NEVER auto-bumped.
 //   `<named>` — a named release channel published for one feature branch
 //               (task #816, e.g. `constructed-wake-context`). Lowercase

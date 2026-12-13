@@ -159,10 +159,12 @@ export async function renamePasskey(id: string, name: string): Promise<PasskeySu
 /**
  * With two-step verification on it needs a step-up answer (403
  * `step_up_required` with `methods` without one), and never takes the last
- * factor (409 `last_factor`).
+ * factor (409 `last_factor`). Signs out the other sign-ins that used the
+ * passkey, or with `signOutAll` every other sign-in (Computers and the raft
+ * CLI stay either way).
  */
-export async function removePasskey(id: string, answer?: StepUpAnswer): Promise<void> {
-  await api.delete(`${BASE}/passkeys/${encodeURIComponent(id)}`, { data: answer ?? {} });
+export async function removePasskey(id: string, answer?: StepUpAnswer, options: { signOutAll?: boolean } = {}): Promise<void> {
+  await api.delete(`${BASE}/passkeys/${encodeURIComponent(id)}`, { data: { ...answer, signOutAll: options.signOutAll === true } });
 }
 
 /** 204: this sign-in counts as re-authenticated for 10 minutes. */

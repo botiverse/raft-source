@@ -96,10 +96,19 @@ function ShareLinkRow({
 
 export function ConnectedAppShareLinks<TClient>({
   clientId,
+  listed = true,
+  onCreated,
   onClientUpdated,
   onError,
 }: {
   clientId: string;
+  /**
+   * Lists the App's links here (the editor dialog). False where the caller lists them (an App built here's
+   * Sharing tab): only the form and the new link's URL, and no read of the links.
+   */
+  listed?: boolean;
+  /** A link was made: the link and its URL (shown only now). */
+  onCreated?: (link: ConnectedAppShareLink, url: string) => void;
   /** Creating the first link turns a server-local App into a privately shared one. */
   onClientUpdated: (client: TClient) => void;
   /** The editor's error line; "" clears it. */
@@ -121,6 +130,7 @@ export function ConnectedAppShareLinks<TClient>({
 
   // Effect Event: reloads only when the App changes, reading the current callbacks.
   const loadLinks = useEffectEvent(async () => {
+    if (!listed) return;
     try {
       const { data } = await api.get(`/integrations/clients/${clientId}/share-links`);
       setLinks(Array.isArray(data?.links) ? data.links : []);
@@ -155,7 +165,9 @@ export function ConnectedAppShareLinks<TClient>({
       onClientUpdated(data.client as TClient);
       // The new link replaces this target's previous one.
       setLinks((current) => [link, ...current.filter((item) => item.targetServerSlug !== link.targetServerSlug)]);
-      setCreated({ linkId: link.id, slug: link.targetServerSlug ?? slug, url: buildIntegrationInviteUrl(shareableWebOrigin(), data.token) });
+      const url = buildIntegrationInviteUrl(shareableWebOrigin(), data.token);
+      setCreated({ linkId: link.id, slug: link.targetServerSlug ?? slug, url });
+      onCreated?.(link, url);
       setCopied(false);
       setTargetSlug("");
     } catch (err: unknown) {
@@ -163,7 +175,7 @@ export function ConnectedAppShareLinks<TClient>({
     } finally {
       setSaving(false);
     }
-  }, [clientId, formatMessage, onClientUpdated, onError, saving, targetSlug]);
+  }, [clientId, formatMessage, onClientUpdated, onCreated, onError, saving, targetSlug]);
 
   const handleCreateClick = useCallback(() => { void handleCreate(); }, [handleCreate]);
   const handleTargetKeyDown = useCallback((event: KeyboardEvent<HTMLInputElement>) => {
@@ -267,7 +279,7 @@ export function ConnectedAppShareLinks<TClient>({
           </div>
         </div>
       ) : null}
-      {links.length > 0 ? (
+      {listed && links.length > 0 ? (
         <ListRowGroup data-testid="connected-app-share-link-list">
           {links.map((link) => (
             <ShareLinkRow key={link.id} link={link} disabled={saving} onRevoke={handleRevoke} />

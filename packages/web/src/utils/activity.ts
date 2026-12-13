@@ -320,21 +320,25 @@ const START_FAILURE_SHORT_IDS: Partial<Record<SpawnFailureReason, MessageId>> = 
  * The words of `AgentAttention` (Kirby, #proj-runtime:#121): `short` for a
  * status column or word (the readiness's title, as the status badge shows it;
  * "Model unavailable" for a failed start), `detail` for the tooltip after it
- * (the readiness's sentence; the failed start's copy).
+ * (the readiness's sentence; the failed start's copy), `step` where a row has
+ * room only for a word or two (the sidebar: "Verify account" for "Account
+ * needs verification", Kirby #triage:#710; else the same as `short`).
  */
 export function formatAgentAttentionParts(
   formatMessage: IntlShape["formatMessage"],
   attention: AgentAttention,
   activityDetail = "",
-): { short: string; detail: string } {
+): { short: string; detail: string; step: string } {
   if (attention.kind === "readiness") {
     const copy = formatReadiness(formatMessage, attention.readiness, attention.runtimeId, true);
-    return { short: copy.title, detail: readinessBody(formatMessage, copy) };
+    return { short: copy.title, detail: readinessBody(formatMessage, copy), step: copy.step ?? copy.title };
   }
   const reason = attention.spawnFailure.reason;
+  const short = String(formatMessage({ id: START_FAILURE_SHORT_IDS[reason] ?? "readiness.generic.title" }));
   return {
-    short: String(formatMessage({ id: START_FAILURE_SHORT_IDS[reason] ?? "readiness.generic.title" })),
+    short,
     detail: formatSpawnFailureDetail(formatMessage, attention.spawnFailure, activityDetail) ?? activityDetail,
+    step: short,
   };
 }
 
@@ -355,7 +359,6 @@ export interface AgentDisplayTextInput {
   isExternal?: boolean;
   lastSeenAt?: string | null;
   blocked?: AgentBlockedState;
-  paused?: true;
   /** #triage:#655: why it needs a person (the error light); its title is the text. */
   attention?: AgentAttention;
   /** #wg-rbac:#57: the error's code, while the activity is an error. */
@@ -383,7 +386,6 @@ export function formatAgentDisplayStateText(
       : formatAgentAttentionText(intl.formatMessage, state.attention, state.activityDetail);
   }
   if (state.likelyOnline) return String(intl.formatMessage({ id: "activity.status.likelyOnline" }));
-  if (state.paused) return intl.formatMessage({ id: "assistant.paused.chip" });
   if (state.isExternal && !state.isOnline && state.lastSeenAt) {
     const time = formatRelativeTime(state.lastSeenAt, intl.locale);
     if (time) return String(intl.formatMessage({ id: "activity.status.lastActive" }, { time }));
@@ -523,30 +525,29 @@ export function credentialInvalidReasonOf(input: {
 }
 
 /**
- * Whether the daemon holds the agent's deliveries now, so it can't respond
- * whatever its activity (online, working, ...): the hold every frame of a
- * current daemon states (`deliveryHold`). An older daemon states none; its
- * idle `credentialHold` keeps its own path (`credentialInvalidReasonOf`).
- * None while the agent is offline (that status already says it can't
- * respond) and once a provider-limit wait's end has passed (a release the
- * server has not heard of yet must not keep it shown).
+ * Whether the server says the daemon holds the agent's deliveries, so it
+ * can't respond whatever its activity (online, working, ...): exactly the
+ * `deliveryHold` the server sent, from its hold record (it alone decides
+ * when a hold ends, and drops a provider limit's end once passed while the
+ * hold stands; no expiry here, so the page never disagrees with it). An
+ * older daemon states none; its idle `credentialHold` keeps its own path
+ * (`credentialInvalidReasonOf`). None while the agent is offline (the
+ * server sends none then; that status already says it can't respond).
  */
 export function deliveryHoldOf(input: {
   activity: AgentActivity;
   deliveryHold?: DeliveryHoldActivityDiagnostic;
-  nowMs?: number;
 }): DeliveryHoldActivityDiagnostic | null {
   const hold = input.deliveryHold;
   if (!hold || input.activity === "offline") return null;
-  const nowMs = input.nowMs ?? currentTimeMs();
-  return hold.reason === "provider_limit" && hold.untilMs !== undefined && hold.untilMs <= nowMs ? null : hold;
+  return hold;
 }
 
 /**
  * The words for a provider limit's window. A model's own window (Claude's
  * per-model windows) is weekly unless the provider named the 5-hour one.
  */
-function deliveryHoldWindowLabelId(window: ProviderLimitWindow | undefined, ofModel: boolean): MessageId {
+export function deliveryHoldWindowLabelId(window: ProviderLimitWindow | undefined, ofModel: boolean): MessageId {
   if (window === "five_hour") return "agent.status.deliveryHold.window.fiveHour";
   if (window === "overage") return "agent.status.deliveryHold.window.extraUsage";
   if (!ofModel && window === "seven_day_opus") return "agent.status.deliveryHold.window.weeklyOpus";
@@ -555,13 +556,27 @@ function deliveryHoldWindowLabelId(window: ProviderLimitWindow | undefined, ofMo
 }
 
 /**
- * "Can't respond: <reason>" for `deliveryHoldOf`'s hold, naming the agent's
- * runtime (and model, for a plan without it) and, for a provider limit, when
- * the wait ends; for a limit the daemon scoped (#proj-runtime:#106), the
- * model whose own window is used up, the window and the reported reset
- * ("Claude Fable weekly limit, resets 19:00"). No account, error text or credential: every member sees it.
+ * "Can't respond: <reason>" for `deliveryHoldOf`'s hold (formatDeliveryHoldReason).
  */
 export function formatDeliveryHoldText(
+  formatMessage: IntlShape["formatMessage"],
+  hold: DeliveryHoldActivityDiagnostic,
+  agent: { runtime: string; model?: string | null },
+  timeOptions: TimeFormatOptions = {},
+): string {
+  const reason = formatDeliveryHoldReason(formatMessage, hold, agent, timeOptions);
+  return String(formatMessage({ id: "agent.status.cantRespond" }, { reason }));
+}
+
+/**
+ * Why a delivery hold holds the agent, naming its runtime (and model, for a
+ * plan without it) and, for a provider limit, when the wait ends; for a limit
+ * the daemon scoped (#proj-runtime:#106), the model whose own window is used
+ * up, the window and the reported reset ("Claude Fable weekly limit, resets
+ * 19:00"). Also the activity log's "Paused" row. No account, error text or
+ * credential: every member sees it.
+ */
+export function formatDeliveryHoldReason(
   formatMessage: IntlShape["formatMessage"],
   hold: DeliveryHoldActivityDiagnostic,
   agent: { runtime: string; model?: string | null },
@@ -591,7 +606,7 @@ export function formatDeliveryHoldText(
       : (until ? "agent.status.deliveryHold.usageLimitUntil" : "agent.status.deliveryHold.usageLimit");
     reason = String(formatMessage({ id }, { runtime, time: until ?? "" }));
   }
-  return String(formatMessage({ id: "agent.status.cantRespond" }, { reason }));
+  return reason;
 }
 
 /**
@@ -706,8 +721,8 @@ export function agentNeedsManualRestart(input: {
  * failed start (`spawnFailure.reason`) or on the stored record
  * (`lastRuntimeError.spawnFailureReason`, cleared by the next good start). Only
  * while the agent is offline or in error, and not while another state already
- * says why it is not running (its Computer offline or too old, a paused
- * assistant, an external agent, a guess before any state arrived).
+ * says why it is not running (its Computer offline or too old, an external
+ * agent, a guess before any state arrived).
  *
  * The one check every status surface uses (sidebar, member list, DM header,
  * profile badge): each shows the error light, "Sign-in needed" and the
@@ -718,12 +733,11 @@ export function runtimeSignInNeededOf(input: {
   spawnFailure?: Pick<SpawnFailureActivityDiagnostic, "reason"> | null;
   lastRuntimeError?: Pick<AgentRuntimeErrorState, "spawnFailureReason"> | null;
   blocked?: AgentBlockedState | null;
-  paused?: true;
   likelyOnline?: true;
   isExternal?: boolean;
 }): boolean {
   if (input.activity !== "offline" && input.activity !== "error") return false;
-  if (input.blocked || input.paused || input.likelyOnline || input.isExternal) return false;
+  if (input.blocked || input.likelyOnline || input.isExternal) return false;
   return input.spawnFailure?.reason === "runtime_login_required"
     || input.lastRuntimeError?.spawnFailureReason === "runtime_login_required";
 }

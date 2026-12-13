@@ -14,10 +14,14 @@ const excerpt = (over: Record<string, unknown> = {}) => ({
 });
 const notice = (over: Record<string, unknown>): ArtifactAgentNotice => artifactAgentNoticeSchema.parse({ artifact, following: null, comments: null, version: null, ...over });
 
-test("a mention: who, where, the comment, how to answer, no reply needed otherwise", () => {
+test("a mention: who, where, the comment, how to answer, no reply needed otherwise; follow note only when this mention started/restarted following", () => {
   assert.equal(
     formatArtifactNotice(notice({ reason: "mentioned", comments: { count: 1, latest: [excerpt()] } })),
     `@xxchan mentioned you in a comment on "Workspace prototype" (components.html): "Can you put the three card states side by side?". If it asks something of you, answer in the artifact (comment on stdin): raft artifact comment pt_abc --reply-to c_812. If it needs nothing from you, no reply is needed.`,
+  );
+  assert.equal(
+    formatArtifactNotice(notice({ reason: "mentioned", followedByMention: true, comments: { count: 1, latest: [excerpt()] } })),
+    `@xxchan mentioned you in a comment on "Workspace prototype" (components.html): "Can you put the three card states side by side?". If it asks something of you, answer in the artifact (comment on stdin): raft artifact comment pt_abc --reply-to c_812. If it needs nothing from you, no reply is needed. This mention made you follow the artifact. To stop its other notices: raft artifact unfollow pt_abc`,
   );
 });
 
@@ -187,6 +191,10 @@ test("tool style: the same line, tool calls for the next steps", () => {
     formatArtifactNotice(notice({ reason: "mentioned", comments: { count: 1, latest: [excerpt()] } }), "tool"),
     `@xxchan mentioned you in a comment on "Workspace prototype" (components.html): "Can you put the three card states side by side?". If it asks something of you, answer in the artifact: artifacts_comment({ artifact: "pt_abc", replyTo: "c_812", body: … }). If it needs nothing from you, no reply is needed.`,
   );
+  assert.equal(
+    formatArtifactNotice(notice({ reason: "mentioned", followedByMention: true, comments: { count: 1, latest: [excerpt()] } }), "tool"),
+    `@xxchan mentioned you in a comment on "Workspace prototype" (components.html): "Can you put the three card states side by side?". If it asks something of you, answer in the artifact: artifacts_comment({ artifact: "pt_abc", replyTo: "c_812", body: … }). If it needs nothing from you, no reply is needed. This mention made you follow the artifact. To stop its other notices: artifacts_unfollow({ artifact: "pt_abc" })`,
+  );
 });
 
 test("real ids and long titles, paths and file lists still fit, in both styles, without cutting a command", () => {
@@ -196,6 +204,9 @@ test("real ids and long titles, paths and file lists still fit, in both styles, 
   const cases = [
     notice({ artifact: { id, title: long(120) }, reason: "subscribed", following: { kind: "published", version: 12 }, comments: { count: 1, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html`, excerpt: "y".repeat(300), truncated: true, bodyChars: 900 })] } }),
     notice({ artifact: { id, title: long(120) }, reason: "mentioned", comments: { count: 1, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html`, excerpt: "y".repeat(300) })] } }),
+    notice({ artifact: { id, title: long(120) }, reason: "mentioned", followedByMention: true, comments: { count: 1, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html`, excerpt: "y".repeat(300) })] } }),
+    notice({ artifact: { id, title: long(120) }, reason: "mentioned", review: review({ summaryExcerpt: "y".repeat(300) }), comments: { count: 5, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html`, excerpt: "y".repeat(300) })] } }),
+    notice({ artifact: { id, title: long(120) }, reason: "mentioned", followedByMention: true, review: review({ summaryExcerpt: "y".repeat(300) }), comments: { count: 5, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html`, excerpt: "y".repeat(300) })] } }),
     notice({ artifact: { id, title: long(120) }, reason: "subscribed", following: { kind: "commented", version: null }, comments: { count: 7, latest: [excerpt({ id: commentId, path: `docs/${long(80)}.html` })] } }),
     notice({ artifact: { id, title: long(120) }, reason: "your_file_changed", version: { number: 14, publisher: remy, note: long(400), yourFiles: Array.from({ length: 9 }, (_, i) => `section-${i}-${long(30)}.html`), yourVersion: 12 } }),
   ];
@@ -205,6 +216,12 @@ test("real ids and long titles, paths and file lists still fit, in both styles, 
       assert.ok(text.length <= ARTIFACT_NOTICE_MAX_CHARS, `${style}: ${text.length} chars: ${text}`);
       assert.ok(text.includes(id), `${style}: the artifact id survives`);
       if (n.comments?.count === 1) assert.ok(text.includes(commentId), `${style}: the reply target survives`);
+      if (n.followedByMention) {
+        const expectedTail = style === "cli"
+          ? `To stop its other notices: raft artifact unfollow ${id}`
+          : `To stop its other notices: artifacts_unfollow({ artifact: "${id}" })`;
+        assert.ok(text.endsWith(expectedTail), `${style}: unfollow command survives intact: ${text}`);
+      }
     }
   }
 });
@@ -217,6 +234,10 @@ test("a review: one line for all of it, read with one command, a mention answere
   assert.equal(
     formatArtifactNotice(notice({ reason: "mentioned", review: review(), comments: { count: 5, latest: [excerpt()] } })),
     `@xxchan reviewed "Workspace prototype" (v12): 5 comments on 3 files; you're mentioned 2 times. Summary: "Close; two things before v13.". Read them: raft artifact comments pt_abc. If one asks something of you, answer it in the artifact (comment on stdin): raft artifact comment pt_abc --reply-to <comment>. If it needs nothing from you, no reply is needed.`,
+  );
+  assert.equal(
+    formatArtifactNotice(notice({ reason: "mentioned", followedByMention: true, review: review(), comments: { count: 5, latest: [excerpt()] } })),
+    `@xxchan reviewed "Workspace prototype" (v12): 5 comments on 3 files; you're mentioned 2 times. Summary: "Close; two things before v13.". Read them: raft artifact comments pt_abc. If one asks something of you, answer it in the artifact; otherwise no reply is needed. This mention made you follow the artifact. To stop its other notices: raft artifact unfollow pt_abc`,
   );
   assert.equal(
     formatArtifactNotice(notice({ reason: "subscribed", following: { kind: "published", version: 12 }, review: review({ mentionsYou: 0, fileCount: 0, commentCount: 1, summaryExcerpt: null }), comments: { count: 1, latest: [excerpt({ path: null })] } })),

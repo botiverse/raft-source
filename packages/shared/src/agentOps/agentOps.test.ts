@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 
 import { createAgentApiClient, type AgentApiClient } from "../agentApiClient";
-import { TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU } from "../index";
+import { formatTaskV2ClaimByMessageRefusal, formatTaskV2ConvertRefusal, TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU } from "../index";
+import { standardWebhookSecret } from "../standardWebhooks";
 import {
   checkInbox,
   claimTasks,
+  convertMessageToTask,
   isInterrupted,
   drainInbox,
   listInbox,
@@ -52,10 +54,10 @@ const eventsBody = (events: unknown[], extra: Record<string, unknown> = {}) => R
 
 test("projectRaftMessage renders the canonical header line and reply target for all four target shapes", () => {
   const cases: Array<[Record<string, unknown>, string, string]> = [
-    [sampleMessage, "#general", `[target=#general msg=00000000 time=2026-08-31 08:00:00Z type=human] @richard: hello everyone`],
-    [sampleMessageChannelThread, "#general:00000000", `[target=#general:00000000 msg=55555555 time=2026-08-31 08:00:00Z type=human] @richard: thread reply`],
-    [sampleMessageDm, "dm:@richard", `[target=dm:@richard msg=55555555 time=2026-08-31 08:00:00Z type=human] @richard: hey, can you help?`],
-    [sampleMessageDmThread, "dm:@richard:55555555", `[target=dm:@richard:55555555 msg=aaaabbbb time=2026-08-31 08:00:00Z type=human] @richard: DM thread reply`],
+    [sampleMessage, "#general", `[target=#general msg=00000000 time=2026-08-31 08:00:00Z type=human frames=1] @richard: hello everyone`],
+    [sampleMessageChannelThread, "#general:00000000", `[target=#general:00000000 msg=55555555 time=2026-08-31 08:00:00Z type=human frames=1] @richard: thread reply`],
+    [sampleMessageDm, "dm:@richard", `[target=dm:@richard msg=55555555 time=2026-08-31 08:00:00Z type=human frames=1] @richard: hey, can you help?`],
+    [sampleMessageDmThread, "dm:@richard:55555555", `[target=dm:@richard:55555555 msg=aaaabbbb time=2026-08-31 08:00:00Z type=human frames=1] @richard: DM thread reply`],
   ];
   for (const [envelope, target, text] of cases) {
     const message = projectRaftMessage(envelope)!;
@@ -65,7 +67,31 @@ test("projectRaftMessage renders the canonical header line and reply target for 
   const withTask = projectRaftMessage({ ...sampleMessage, senderType: "agent", senderName: "Alice", sender_type: undefined, sender_name: undefined, task_status: "in_progress", task_number: 42, task_assignee_id: "a-1", task_assignee_type: "agent", task_assignee_name: "Alice" });
   assert.equal(withTask?.sender.type, "agent");
   assert.deepEqual(withTask?.task, { number: 42, status: "in_progress", assigneeName: "Alice", assigneeId: "a-1", assigneeType: "agent" });
-  assert.match(withTask?.text ?? "", / \[task #42 status=in_progress assignee=@Alice\]$/);
+  assert.equal(withTask?.text, "[target=#general msg=00000000 time=2026-08-31 08:00:00Z type=agent frames=1] @Alice: hello everyone\n[raft task ref=#general:#42 status=in_progress assignee=@Alice]");
+});
+
+test("projectRaftMessage carries the Server's mark on a sender and a task assignee that are not live accounts", () => {
+  const agent = { ...sampleMessage, sender_type: "agent", sender_name: "atlas" };
+  const task = { task_status: "in_progress", task_number: 42, task_assignee_id: "a-1", task_assignee_type: "agent", task_assignee_name: "atlas" };
+  // Both spellings of each mark: snake_case envelopes and camelCase history rows.
+  for (const mark of [{ sender_no_current_handle: true }, { senderNoCurrentHandle: true }]) {
+    const message = projectRaftMessage({ ...agent, ...mark })!;
+    assert.deepEqual(message.sender, { type: "agent", name: "atlas", description: null, external: null, noCurrentHandle: true });
+    assert.match(message.text, /type=agent frames=1\] former agent: hello everyone$/, "the text prints the fixed word, as before");
+  }
+  for (const mark of [{ task_assignee_no_current_handle: true }, { taskAssigneeNoCurrentHandle: true }]) {
+    const message = projectRaftMessage({ ...sampleMessage, ...task, ...mark })!;
+    assert.deepEqual(message.task, { number: 42, status: "in_progress", assigneeName: "atlas", assigneeNoCurrentHandle: true, assigneeId: "a-1", assigneeType: "agent" });
+    assert.equal("noCurrentHandle" in message.sender, false, "the assignee's mark is not the sender's");
+    assert.match(message.text, /\n\[raft task ref=#general:#42 status=in_progress assignee_kind=unresolved\]$/, "the text names no handle, as before");
+  }
+  // No mark, or anything but `true`: the keys are absent, not false.
+  for (const mark of [{}, { sender_no_current_handle: false, senderNoCurrentHandle: false, task_assignee_no_current_handle: false, taskAssigneeNoCurrentHandle: false }]) {
+    const message = projectRaftMessage({ ...agent, ...task, ...mark })!;
+    assert.equal("noCurrentHandle" in message.sender, false);
+    assert.equal("assigneeNoCurrentHandle" in message.task!, false);
+    assert.match(message.text, /\] @atlas: hello everyone\n\[raft task ref=#general:#42 status=in_progress assignee=@atlas\]$/);
+  }
 });
 
 test("an envelope with no conversation identity is skipped, never rendered as #undefined", async () => {
@@ -238,6 +264,32 @@ test("listInbox is the Activity panel: the open command per row and exactly one 
   assert.match(outcome.text, /^Inbox: 7 unread conversations \(1 DMs, 2 with mentions\)\. Newest activity first\./);
   assert.match(outcome.text, /More: raft inbox check --view mentions --before 90/);
   assert.equal(outcome.text.split("\n").filter((line) => line.startsWith("Next:")).length, 1);
+});
+
+test("listInbox: a latest sender the Server marked as not a live account reads as the fixed word, never @name, and keeps its mark", async () => {
+  const api = client(() => Response.json({
+    view: "unread",
+    items: [
+      { target: "#ops", kind: "channel", unread: 2, mentions: 0, lastReadSeq: 100, activitySeq: 102, latestSenderName: "atlas", latestSenderType: "agent", latestSenderNoCurrentHandle: true, latestAt: T },
+      { target: "dm:@deleted_0123", kind: "dm", unread: 1, mentions: 0, lastReadSeq: 0, activitySeq: 90, latestSenderName: "deleted_0123", latestSenderType: "human", latestSenderNoCurrentHandle: true, latestAt: T },
+      { target: "#general", kind: "channel", unread: 1, mentions: 0, lastReadSeq: 0, activitySeq: 80, latestSenderName: "tygg", latestAt: T },
+      // The kind goes with every named sender; alone it marks nothing.
+      { target: "#eng", kind: "channel", unread: 1, mentions: 0, lastReadSeq: 0, activitySeq: 70, latestSenderName: "builder", latestSenderType: "agent", latestAt: T },
+    ],
+    hasMore: false,
+    nextBeforeSeq: null,
+    totals: { conversations: 4, dms: 1, mentions: 0 },
+  }));
+  const outcome = await listInbox(api);
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  assert.deepEqual(outcome.text.split("\n").filter((line) => line.includes(" unread")).slice(1), [
+    "#ops · 2 unread · latest former agent",
+    "dm:@deleted_0123 · 1 unread · latest former member",
+    "#general · 1 unread · latest @tygg",
+    "#eng · 1 unread · latest @builder",
+  ]);
+  assert.deepEqual(outcome.data.conversations.map((c) => [c.latestSenderName, c.latestSenderType, c.latestSenderNoCurrentHandle]), [["atlas", "agent", true], ["deleted_0123", "human", true], ["tygg", undefined, undefined], ["builder", "agent", undefined]]);
 });
 
 test("listInbox asks for inbox items; a Server that lists them gets every item with its inbox.read call (RFC 081 D15)", async () => {
@@ -466,7 +518,7 @@ test("sendMessage attests the frontier, surfaces a hold as an interrupt, and a r
   assert.equal(interrupt.reason, "unread_messages");
   assert.equal(interrupt.newMessageCount, 2);
   assert.equal(interrupt.formalMentionCount, 1);
-  assert.equal(interrupt.heldMessages[0]?.text, `[target=#general msg=55555555 time=2026-08-31 08:00:00Z type=human] @richard: newer`);
+  assert.equal(interrupt.heldMessages[0]?.text, "[target=#general msg=55555555 time=2026-08-31 08:00:00Z type=human frames=1] @richard: newer");
   // In-process the SDK stores no draft: resume is the original key only (call send again with it), no argv, and no cancel.
   assert.deepEqual(interrupt.resume, { idempotencyKey: generatedKey });
   assert.equal(interrupt.cancel, undefined, "nothing was stored, so cancelling needs no request");
@@ -511,7 +563,7 @@ test("held messages without conversation fields are projected under the send tar
     if (!isInterrupted(outcome)) return assert.fail("expected an interrupt");
     assert.equal(outcome.interrupt.heldMessages.length, 1, `${target}: the held message is kept`);
     assert.equal(outcome.interrupt.heldMessages[0]?.target, expected);
-    assert.equal(outcome.interrupt.heldMessages[0]?.text, `[target=${expected} msg=55555555 time=2026-08-31 08:00:00Z type=human] @richard: newer`);
+    assert.equal(outcome.interrupt.heldMessages[0]?.text, `[target=${expected} msg=55555555 time=2026-08-31 08:00:00Z type=human frames=1] @richard: newer`);
     assert.equal(outcome.interrupt.contextComplete, true);
     assert.equal(outcome.interrupt.seenUpToSeq, 1210);
     assert.equal(outcome.interrupt.resume.idempotencyKey, "k-1");
@@ -650,6 +702,7 @@ test("claimTasks reports per-row authorisation and treats 'already claimed by yo
   assert.equal(outcome.state, "partial");
   assert.deepEqual(outcome.data.rows.map((r) => [r.state, r.mayWork]), [["claimed", true], ["already_yours", true], ["conflict", false]]);
   assert.equal(outcome.data.rows[2]?.holder?.name, "Otter");
+  assert.equal("noCurrentHandle" in outcome.data.rows[2]!.holder!, false, "no mark sent, none read");
   // Text is the CLI's `raft task claim` output, byte for byte.
   assert.match(outcome.text, /^Claim results \(1 claimed, 2 failed\):/);
   assert.match(outcome.text, /#2: already claimed by you\./);
@@ -658,6 +711,14 @@ test("claimTasks reports per-row authorisation and treats 'already claimed by yo
   const refused = await claimTasks(client(() => Response.json({ results: [{ taskNumber: 9, success: false, reason: "task is closed" }] })), { target: "#proj-sdk", taskNumbers: [9] });
   assert.equal(refused.ok && refused.state, "refused");
   if (refused.ok && refused.state !== "interrupted") assert.equal(refused.next?.kind, "do_not_start");
+});
+
+test("claimTasks marks a conflict row's holder that is not a live account", async () => {
+  const conflict = { kind: "claim_conflict", conflictScope: "implementation_execution", blockedActions: ["implement"], unblockedActionExamples: [], currentAssignee: { type: "agent", name: "Otter", no_current_handle: true }, taskStatus: "in_progress", claimedAt: T, observedAt: T };
+  const outcome = await claimTasks(client(() => Response.json({ results: [{ taskNumber: 3, success: false, reason: "already assigned to former agent", conflict }] })), { target: "#proj-sdk", taskNumbers: [3] });
+  if (!outcome.ok || outcome.state === "interrupted") return assert.fail("expected claim rows");
+  assert.deepEqual(outcome.data.rows[0]?.holder, { type: "agent", name: "Otter", noCurrentHandle: true });
+  assert.doesNotMatch(outcome.text, /@Otter/);
 });
 
 test("claimTasks surfaces a freshness hold as an interrupt: resume is the identical claim, no cancel", async () => {
@@ -732,6 +793,14 @@ test("verifyInboxNotice accepts a correctly signed notice and rejects the rest, 
   assert.equal(ok.notice.targets[0]?.target, "#proj-sdk:2ad6c504");
   assert.equal(ok.notice.targets[0]?.mentionsYou, true);
   assert.equal(ok.notice.targets[0]?.latestSeq, "42", "the latest seq, for /events wait_for");
+  assert.equal("latestSenderNoCurrentHandle" in ok.notice.targets[0]!, false, "no mark sent, none read");
+  // The Server's mark on the latest sender's name is kept; only `true` is one.
+  const markedBody = (mark: unknown) => new TextEncoder().encode(JSON.stringify({ ...notice, targets: [{ ...notice.targets[0], latestSenderNoCurrentHandle: mark }] }));
+  for (const [mark, read] of [[true, true], [false, undefined], ["true", undefined]] as const) {
+    const signed = markedBody(mark);
+    const parsed = await verifyInboxNotice({ headers: new Headers({ "x-raft-signature-256": `sha256=${createHmac("sha256", secret).update(signed).digest("hex")}` }), body: signed, secret });
+    assert.equal(parsed.ok && parsed.notice.targets[0]?.latestSenderNoCurrentHandle, read, String(mark));
+  }
 
   const record = await verifyInboxNotice({ headers: { "X-Raft-Signature-256": signature }, body, secret });
   assert.equal(record.ok, true, "plain header records work too");
@@ -746,6 +815,58 @@ test("verifyInboxNotice accepts a correctly signed notice and rejects the rest, 
   const wrongSchema = new TextEncoder().encode(JSON.stringify({ ...notice, schema: "raft-agent-inbox-notice.v2" }));
   const unsupported = await verifyInboxNotice({ headers: new Headers({ "x-raft-signature-256": `sha256=${createHmac("sha256", secret).update(wrongSchema).digest("hex")}` }), body: wrongSchema, secret });
   assert.deepEqual(unsupported.ok ? null : unsupported.reason, "unsupported_schema");
+});
+
+test("verifyInboxNotice leads with the Standard Webhooks headers; the raw or whsec_ secret verifies either set", async () => {
+  // A receiver-chosen secret longer than 64 bytes: still signed, still verified.
+  const secret = "Zx9-" + "q7Lm2Pw4Rt8Vb1Nc".repeat(5);
+  const whsec = standardWebhookSecret(secret);
+  assert.equal(whsec, `whsec_${Buffer.from(secret, "utf8").toString("base64")}`);
+  const notice = {
+    schema: "raft-agent-inbox-notice.v1", noticeId: "ntc_std", recipientAgentId: "agent-1", occurredAt: "2020-01-01T00:00:00.000Z",
+    text: "Inbox update", targets: [{ target: "#general", channelId: "c-1", channelType: "channel", pendingCount: 1, firstPendingMsgId: "m-1", latestMsgId: "m-1", latestSenderName: "Tenny", latestSenderType: "agent", flags: [] }],
+  };
+  const raw = JSON.stringify(notice);
+  const body = new TextEncoder().encode(raw);
+  // Stale on purpose (2020): notices have no time window, standard headers included.
+  const timestamp = "1577836800";
+  const sign = (key: Buffer, id = "ntc_std", ts = timestamp, payload = raw) => `v1,${createHmac("sha256", key).update(`${id}.${ts}.${payload}`).digest("base64")}`;
+  const key = Buffer.from(secret, "utf8");
+  const standardHeaders = (signature: string) => new Headers({ "webhook-id": "ntc_std", "webhook-timestamp": timestamp, "webhook-signature": signature });
+
+  for (const given of [whsec, secret]) {
+    const ok = await verifyInboxNotice({ headers: standardHeaders(sign(key)), body, secret: given });
+    assert.equal(ok.ok, true, `standard headers with ${given === whsec ? "whsec_" : "raw"} secret`);
+    assert.equal(ok.ok && ok.notice.deliveryId, "ntc_std", "the delivery id is webhook-id");
+  }
+  const rotatedFirst = await verifyInboxNotice({ headers: standardHeaders(`v1,${"A".repeat(43)}= ${sign(key)}`), body, secret: whsec });
+  assert.equal(rotatedFirst.ok, true, "any one space-separated v1 entry may match");
+  const legacy = await verifyInboxNotice({
+    headers: { "x-raft-signature-256": `sha256=${createHmac("sha256", key).update(body).digest("hex")}` }, body, secret: whsec,
+  });
+  assert.equal(legacy.ok, true, "the whsec_ form verifies the old header too");
+
+  const reasonOf = (result: Awaited<ReturnType<typeof verifyInboxNotice>>) => result.ok ? null : result.reason;
+  const tamperedRaw = JSON.stringify({ ...notice, text: "changed" });
+  assert.equal(reasonOf(await verifyInboxNotice({ headers: standardHeaders(sign(key)), body: new TextEncoder().encode(tamperedRaw), secret: whsec })), "bad_signature", "tampered body");
+  assert.equal(reasonOf(await verifyInboxNotice({ headers: standardHeaders(sign(key)), body, secret: standardWebhookSecret(`${secret}x`) })), "bad_signature", "wrong secret");
+  assert.equal(reasonOf(await verifyInboxNotice({ headers: standardHeaders(sign(key, "ntc_other")), body, secret })), "bad_signature", "signed for another id");
+  assert.equal(reasonOf(await verifyInboxNotice({ headers: standardHeaders(sign(key, "ntc_std", "1577836801")), body, secret })), "bad_signature", "signed for another timestamp");
+  assert.equal(reasonOf(await verifyInboxNotice({ headers: standardHeaders(`v1=${createHmac("sha256", key).update(raw).digest("hex")}`), body, secret })), "bad_signature", "not a v1,<base64> entry");
+  const noId = await verifyInboxNotice({ headers: new Headers({ "webhook-timestamp": timestamp, "webhook-signature": sign(key) }), body, secret });
+  assert.equal(reasonOf(noId), "bad_signature", "webhook-signature without webhook-id");
+  // A present but bad standard signature is not rescued by a good old one.
+  const both = await verifyInboxNotice({
+    headers: new Headers({ "webhook-id": "ntc_std", "webhook-timestamp": timestamp, "webhook-signature": sign(Buffer.from("other")), "x-raft-signature-256": `sha256=${createHmac("sha256", key).update(body).digest("hex")}` }),
+    body, secret,
+  });
+  assert.equal(reasonOf(both), "bad_signature");
+  // A registered secret that itself starts with whsec_ is still its own UTF-8 bytes.
+  const prefixed = `whsec_${"k".repeat(10)}${"R4nd0mS7r1ng-".repeat(4)}`;
+  const prefixedKey = Buffer.from(prefixed, "utf8");
+  for (const given of [prefixed, standardWebhookSecret(prefixed)]) {
+    assert.equal((await verifyInboxNotice({ headers: standardHeaders(sign(prefixedKey)), body, secret: given })).ok, true, given);
+  }
 });
 
 test("readHistory retains bare camelCase messages using the returned conversation target", async () => {
@@ -793,4 +914,29 @@ test("listInbox: the conversations a person waits in come first, under their lab
   ]);
   assert.ok(lines.includes("Everything else, newest first:"));
   assert.deepEqual(outcome.next?.args, { target: "dm:@amida" });
+});
+
+test("tasks.convert and tasks.claim by message id: what the SDK returns for the Server's task_v2_use_create refusal, whole", async () => {
+  // The Server's answer: 409, the whole text (several lines, the command on a line of its own) in `error`.
+  // An `error` on several lines is not read as a sentence (refusalSentence), so today the SDK shows neither the text nor its commands.
+  const withoutTheText = [
+    "Error: The Raft Server refused the operation because of the current state.",
+    "Code: CONFLICT",
+    "Server code: task_v2_use_create",
+    "Retryable: no",
+    "Next action: Read the current state before repeating this operation.",
+  ].join("\n");
+  const refused = (error: string) => client(() => Response.json({ error, code: "task_v2_use_create" }, { status: 409 }));
+  const convert = await convertMessageToTask(
+    refused(formatTaskV2ConvertRefusal({ channel: "#proj-sdk", messageShortId: "aaaabbbb", messageText: "look at the retry storm", selfHandle: "cody", frames: true })),
+    { target: "#proj-sdk", messageId: "aaaabbbb" },
+  );
+  assert.equal(convert.ok, false);
+  assert.equal(convert.text, withoutTheText);
+  const claim = await claimTasks(
+    refused(formatTaskV2ClaimByMessageRefusal({ channel: "#proj-sdk", items: [{ requested: "aaaabbbb", messageShortId: "aaaabbbb", taskNumbers: [4] }], selfHandle: "cody", frames: true })),
+    { target: "#proj-sdk", messageIds: ["aaaabbbb"] },
+  );
+  assert.equal(claim.ok, false);
+  assert.equal(claim.text, withoutTheText);
 });

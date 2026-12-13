@@ -4,7 +4,7 @@
 // an AX contract, not an implementation detail. Pinned by `_format.test.ts`.
 
 import { T, sampleReminder } from "../_axExampleFixtures";
-import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, indentAgentBodyContinuationLines } from "@botiverse/raft-shared/src/agentCliSurface";
+import { AGENT_BODY_CONTINUATION_PREFIX, foldAgentOneLineText, indentAgentBodyContinuationLines, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { axSurface } from "../../core/renderer";
 import type { ReminderEventSummary, ReminderSummary } from "@botiverse/raft-shared";
 import type { TriggerLog, TriggerResult } from "./_triggerApp";
@@ -34,11 +34,12 @@ const MIGRATED_HINT = "Reminders marked [migrated] moved to the Reminder app and
 export const formatReminder = axSurface(
   "One reminder row incl. OVERDUE marker judged against the passed clock.",
   (r: ReminderSummary, now: Date): string => {
-  const ref = r.msgRef ? ` ref=${r.msgRef}` : "";
+  // The anchor's ref holds a channel's name as the Server stores it: one with a line break is `?` (raftOneLineValue).
+  const ref = r.msgRef ? ` ref=${raftOneLineValue(r.msgRef)}` : "";
   // Moved to the Reminder app by the legacy import: it fires there now, so no
   // `next=` here (the stored time is the last one this system knew).
   if (r.status === "migrated") {
-    return `#${r.reminderId.slice(0, 8)} [migrated] ${formatReminderType(r)} "${r.title}"${ref} -> now in the Reminder app`;
+    return `#${r.reminderId.slice(0, 8)} [migrated] ${formatReminderType(r)} "${foldAgentOneLineText(r.title)}"${ref} -> now in the Reminder app`;
   }
   const timeField = r.status === "fired"
     ? `fired_at=${r.firedAt ?? r.fireAt}`
@@ -50,7 +51,7 @@ export const formatReminder = axSurface(
   // "verified on time".
   const fireAtMs = Date.parse(r.fireAt);
   const overdue = r.status === "scheduled" && Number.isFinite(fireAtMs) && fireAtMs < now.getTime();
-  return (`#${r.reminderId.slice(0, 8)} [${r.status}] ${formatReminderType(r)} ${timeField}${overdue ? " OVERDUE" : ""} "${r.title}"${ref}`);
+  return (`#${r.reminderId.slice(0, 8)} [${r.status}] ${formatReminderType(r)} ${timeField}${overdue ? " OVERDUE" : ""} "${foldAgentOneLineText(r.title)}"${ref}`);
 },
   {
     examples: [{ args: [sampleReminder, new Date("2026-08-31T08:00:00.000Z")] }, { title: "OVERDUE", args: [{ ...sampleReminder, fireAt: "2026-08-31T07:00:00.000Z" }, new Date("2026-08-31T08:00:00.000Z")] }],
@@ -62,10 +63,10 @@ export const formatReminderScheduled = axSurface(
   "Schedule receipt with next-fire time.",
   (r: ReminderSummary, warning?: string | null): string => {
   const lines = [
-    `Reminder scheduled: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${r.title}"`,
+    `Reminder scheduled: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${foldAgentOneLineText(r.title)}"`,
     `Next: ${r.fireAt}`,
   ];
-  if (warning) lines.push(`Warning: ${warning}`);
+  if (warning) lines.push(`Warning: ${indentAgentBodyContinuationLines(warning)}`);
   return (lines.join("\n"));
 },
   {
@@ -96,7 +97,7 @@ export const formatReminderList = axSurface(
 export const formatReminderCanceled = axSurface(
   "Cancel receipt.",
   (r: ReminderSummary): string => {
-  return (`Reminder canceled: #${r.reminderId.slice(0, 8)} [${r.status}] "${r.title}"`);
+  return (`Reminder canceled: #${r.reminderId.slice(0, 8)} [${r.status}] "${foldAgentOneLineText(r.title)}"`);
 },
   {
     examples: [{ args: [{ ...sampleReminder, status: "canceled" }] }],
@@ -107,7 +108,7 @@ export const formatReminderSnoozed = axSurface(
   "Snooze receipt.",
   (r: ReminderSummary): string => {
   return ([
-    `Reminder snoozed: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${r.title}"`,
+    `Reminder snoozed: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${foldAgentOneLineText(r.title)}"`,
     `Next: ${r.fireAt}`,
   ].join("\n"));
 },
@@ -120,10 +121,10 @@ export const formatReminderUpdated = axSurface(
   "Update receipt.",
   (r: ReminderSummary, warning?: string | null): string => {
   const lines = [
-    `Reminder updated: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${r.title}"`,
+    `Reminder updated: #${r.reminderId.slice(0, 8)} ${formatReminderType(r)} "${foldAgentOneLineText(r.title)}"`,
     `Next: ${r.fireAt}`,
   ];
-  if (warning) lines.push(`Warning: ${warning}`);
+  if (warning) lines.push(`Warning: ${indentAgentBodyContinuationLines(warning)}`);
   return (lines.join("\n"));
 },
   {
@@ -147,7 +148,7 @@ export const formatReminderLog = axSurface(
 
 function formatReminderType(r: ReminderSummary): string {
   if (!r.recurrence) return "(one-time)";
-  return `(recurring · ${r.recurrence.description})`;
+  return `(recurring · ${foldAgentOneLineText(r.recurrence.description)})`;
 }
 
 /**

@@ -141,3 +141,169 @@ test("projection revoke is atomic, idempotent, audited, and sibling-local", asyn
   assert.equal(unheld?.lifecycleState, "active", "nothing deletes unheld bytes in this release");
   assert.equal(unheld?.unheldSince?.toISOString(), siblingRevoke.revokedAt.toISOString());
 });
+
+test("when Phase 2b quarantine GC is enabled, revoking the last projection queues GC, quarantines bytes, deletes active object, and leaves danglingProjectionCount at 0", async ({ app: _app }) => {
+  const { Readable } = await import("node:stream");
+  const {
+    __setAttachmentQuarantineStorageForTests,
+    __setStorageForTests,
+    resetStorageForTests,
+  } = await import("./storageService");
+  const {
+    __setPublicCdnPurgeFetchForTests,
+    resetPublicCdnPurgeForTests,
+  } = await import("./cloudflareCachePurge");
+  const {
+    waitForAttachmentLifecycleGcSweepKick,
+  } = await import("./attachmentLifecycleService");
+  const { inspectAttachmentArtifactInventory } = await import("./attachmentArtifactInventoryService");
+  const { addAttachmentObjectHoldWithExecutor } = await import("./attachmentObjectHoldService");
+  const { attachmentObjectArtifacts, attachmentStorageArtifacts } = await import("../db/schema");
+
+  const db = getDb();
+  const [owner] = await db.insert(users).values({
+    email: `quarantine-owner-${randomUUID()}@slock.test`,
+    name: `quarantine-owner-${randomUUID()}`,
+    passwordHash: "test-only",
+    emailVerified: true,
+  }).returning();
+  assert.ok(owner);
+  const server = await createServer("Quarantine Server", `quarantine-server-${randomUUID()}`, owner.id);
+  const [channel] = await db.insert(channels).values({
+    serverId: server.id,
+    name: `quarantine-ch-${randomUUID()}`,
+    type: "channel",
+  }).returning();
+  assert.ok(channel);
+  const [message] = await db.insert(messages).values({
+    channelId: channel.id,
+    senderType: "user",
+    senderId: owner.id,
+    content: "with file",
+  }).returning();
+  assert.ok(message);
+  const objectId = randomUUID();
+  const storageKey = `attachments/v2/${server.id}/server/${objectId}/doc.pdf`;
+  const [object] = await db.insert(attachmentObjects).values({
+    id: objectId,
+    originServerId: server.id,
+    uploaderId: owner.id,
+    uploaderType: "user",
+    storageKey,
+    mimeType: "application/pdf",
+    sizeBytes: 9,
+  }).returning();
+  assert.ok(object);
+  const [artifact] = await db.insert(attachmentStorageArtifacts).values({
+    backend: "attachment",
+    storageKey,
+    lifecycleState: "active",
+    availabilityState: "verified",
+    availabilityObservedAt: new Date(),
+  }).returning();
+  assert.ok(artifact);
+  await db.insert(attachmentObjectArtifacts).values({
+    objectId: object.id,
+    artifactId: artifact.id,
+    role: "original",
+  });
+  const [projection] = await db.insert(attachments).values({
+    objectId: object.id,
+    messageId: message.id,
+    channelId: channel.id,
+    uploaderId: owner.id,
+    uploaderType: "user",
+    filename: "doc.pdf",
+  }).returning();
+  assert.ok(projection);
+  await addAttachmentObjectHoldWithExecutor(db, {
+    holderType: "attachment",
+    holderId: projection.id,
+    objectId: object.id,
+  });
+
+  const activeObjects = new Map<string, Buffer>([[storageKey, Buffer.from("pdf-bytes")]]);
+  const quarantineObjects = new Map<string, Buffer>();
+  const activeStorage = {
+    async put(key: string, data: Buffer) { activeObjects.set(key, Buffer.from(data)); },
+    async get(key: string) {
+      const data = activeObjects.get(key);
+      if (!data) { const e = new Error("NoSuchKey"); e.name = "NoSuchKey"; throw e; }
+      return Readable.from([data]);
+    },
+    async delete(key: string) { activeObjects.delete(key); },
+    async head(key: string) {
+      const data = activeObjects.get(key);
+      return data ? { sizeBytes: data.byteLength, contentType: "application/pdf", etag: null } : null;
+    },
+  };
+  const quarantineStorage = {
+    async put(key: string, data: Buffer) { quarantineObjects.set(key, Buffer.from(data)); },
+    async get(key: string) { return Readable.from([quarantineObjects.get(key) ?? Buffer.alloc(0)]); },
+    async delete(key: string) { quarantineObjects.delete(key); },
+  };
+
+  const savedEnv = {
+    ATTACHMENT_UNHELD_QUARANTINE_GC_ENABLED: process.env.ATTACHMENT_UNHELD_QUARANTINE_GC_ENABLED,
+    S3_ATTACHMENT_QUARANTINE_BUCKET: process.env.S3_ATTACHMENT_QUARANTINE_BUCKET,
+    S3_ATTACHMENT_QUARANTINE_ENDPOINT: process.env.S3_ATTACHMENT_QUARANTINE_ENDPOINT,
+    S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID: process.env.S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID,
+    S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY: process.env.S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY,
+    CF_MEDIA_ZONE_ID: process.env.CF_MEDIA_ZONE_ID,
+    CF_MEDIA_PURGE_TOKEN: process.env.CF_MEDIA_PURGE_TOKEN,
+  };
+  let mediaPurgeCalls = 0;
+  process.env.ATTACHMENT_UNHELD_QUARANTINE_GC_ENABLED = "1";
+  process.env.S3_ATTACHMENT_QUARANTINE_BUCKET = "raft-quarantine-14d";
+  process.env.S3_ATTACHMENT_QUARANTINE_ENDPOINT = "https://acct.r2.cloudflarestorage.com";
+  process.env.S3_ATTACHMENT_QUARANTINE_ACCESS_KEY_ID = "ak";
+  process.env.S3_ATTACHMENT_QUARANTINE_SECRET_ACCESS_KEY = "sk";
+  process.env.CF_MEDIA_ZONE_ID = "0123456789abcdef0123456789abcdef";
+  process.env.CF_MEDIA_PURGE_TOKEN = "test-media-purge-token";
+  __setStorageForTests(activeStorage);
+  __setAttachmentQuarantineStorageForTests(quarantineStorage);
+  __setPublicCdnPurgeFetchForTests(async () => {
+    mediaPurgeCalls += 1;
+    return new Response(JSON.stringify({ success: true }), { status: 200 });
+  });
+
+  try {
+    await revokeAttachmentProjection({
+      projectionId: projection.id,
+      requestServerId: asServerId(server.id),
+      actor: { type: "user", id: owner.id },
+      reason: "user_deleted",
+      authorize: async () => true,
+    });
+
+    // Wait for the non-blocking post-commit GC kick triggered by revokeAttachmentProjection.
+    await waitForAttachmentLifecycleGcSweepKick();
+
+    const [deletedObj] = await db.select().from(attachmentObjects).where(eq(attachmentObjects.id, object.id));
+    assert.equal(deletedObj?.lifecycleState, "deleted");
+    assert.equal(activeObjects.has(storageKey), false, "active object deleted");
+    assert.equal(
+      [...quarantineObjects.keys()].some((k) => k.endsWith(`/d/${storageKey}`)),
+      true,
+      "bytes copied to dedicated quarantine bucket",
+    );
+    assert.ok(mediaPurgeCalls >= 1, "first-pass media CDN Cache-Tag purge fired");
+
+    // Inventory inspection MUST NOT count the revoked projection tombstone as dangling!
+    const snapshot = await inspectAttachmentArtifactInventory(db, {
+      evidenceSource: "test",
+      sourceRevision: "test",
+      scopeServerId: server.id,
+      attachmentStorage: activeStorage,
+      cdnStorage: null,
+    });
+    assert.equal(snapshot.danglingProjectionCount, 0);
+  } finally {
+    resetPublicCdnPurgeForTests();
+    resetStorageForTests();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});

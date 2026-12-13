@@ -42,15 +42,16 @@ import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/in
 import { computers, deviceLoginGrants, machines, servers, sessionFamilies } from "../db/schema";
 import { clearAuthCache, extractApiKeyPrefix } from "./machineService";
 import { DeviceSessionRevokedError, lockLiveSessionFamily } from "./sessionService";
-import { generateComputerApiKeyMaterial } from "./computerCredentialService";
+import { computerApiKeyFingerprint, generateComputerApiKeyMaterial } from "./computerCredentialService";
 import { computerControllerUserId } from "./computerControlAuthorization";
 import { isMember } from "./serverService";
 import { actorHasServerCapabilityInServer, actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { FencedAuthorizationDeniedError, ServerMembershipRevokedError, withActorMembershipFence } from "../lib/actorMembershipFence";
-import { fenceMachinePrincipalConnections } from "../replicaRouter";
+import { dropMachineConnectionEverywhere, fenceMachinePrincipalConnections } from "../replicaRouter";
 import type { ServerRole } from "@botiverse/raft-shared";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
 import { sanitizeClientName } from "./deviceAuthService";
+import { assertComputerName, sanitizeComputerName } from "./computerName";
 import { sendComputerKeyReplacedByOtherEmail, sendLegacyMachineMovedEmail } from "./emailService";
 import { computerNoticeRecipient } from "./computerNoticeRecipient";
 import { describeLegacyMachineMigratedRefusal, type LegacyMachineMigratedRefusal } from "./legacyMachineMigratedRefusal";
@@ -409,6 +410,8 @@ async function adoptMatchedLegacyMachine(input: {
   // eviction and connection fencing are effects and run only after commit.
   const material = await generateComputerApiKeyMaterial();
   const desiredName = sanitizeAdoptedName(input.name, matchedMachine.name);
+  // The name rule (computerName.ts), checked where `computers.name` is written as well as by machineService.
+  assertComputerName(desiredName);
 
   type FencedAdoption =
     | { kind: "requires_admin" }
@@ -762,6 +765,19 @@ async function adoptMatchedLegacyMachine(input: {
     clearAuthCache(matchedMachine.id);
   }
   await fenceMachinePrincipalConnections(matchedMachine.id, "legacy_machine");
+  // A resume replaced a live Computer's key in place: the socket the old key
+  // opened would otherwise keep working (every frame on it trusts its connect)
+  // until it drops on its own. Closed on every replica before the new key is
+  // returned; a connection the new key opened is kept (its fingerprint), so the
+  // new holder is never cut off whichever lands first on a replica. Committed
+  // already: a failed drop is logged, never a failed adoption.
+  if (outcome.resumed) {
+    await dropMachineConnectionEverywhere(matchedMachine.id, "computer_key_rotated", {
+      keepComputerKeyFingerprint: computerApiKeyFingerprint(material.apiKey),
+    }).catch((err: unknown) => {
+      console.error("[computer-adoption] connection drop after key rotation failed:", err instanceof Error ? err.message : String(err));
+    });
+  }
 
   return {
     ok: true,
@@ -884,13 +900,9 @@ export async function notifyComputerKeyReplacedByOther(input: {
   }
 }
 
+/** The adopted Computer's name: the one it sent, else its machine's, made to follow the name rule (computerName.ts). */
 function sanitizeAdoptedName(supplied: string | undefined, fallback: string): string {
-  if (typeof supplied === "string") {
-    const trimmed = supplied.trim();
-    if (trimmed.length > 0 && trimmed.length <= 200) return trimmed;
-  }
-  if (fallback.length > 0 && fallback.length <= 200) return fallback;
-  return "raft-computer";
+  return (typeof supplied === "string" ? sanitizeComputerName(supplied) : null) ?? sanitizeComputerName(fallback) ?? "raft-computer";
 }
 
 // Exposed for tests + Phase 3 typing.

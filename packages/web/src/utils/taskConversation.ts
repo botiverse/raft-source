@@ -42,6 +42,26 @@ export function formatTaskConversationRef(input: {
   return name ? formatRaftChannelTaskRef(name, input.taskNumber) : `#${input.taskNumber}`;
 }
 
+/**
+ * Where a task in a DM lives, as a list of tasks across conversations names
+ * it: `@Martin` for a task in a DM with Martin (a DM's own name is internal,
+ * so an unknown peer names nothing). Null for any other: a channel task's
+ * place is named by channelDisplayName (`#design`, a Lounge by its agent).
+ */
+export function taskConversationLabel(input: { channelType?: string | null }, dmPeerName: string | null): string | null {
+  return input.channelType === "dm" && dmPeerName ? dmPeerLabel(dmPeerName) : null;
+}
+
+/** A DM's peer as a task list names it: `@martin`. */
+export function dmPeerLabel(peerName: string): string {
+  return `@${peerName.replace(/^@/, "")}`;
+}
+
+/** The label of a task whose conversation is unknown: `#unknown`, or `@unknown` for a DM. */
+export function unknownTaskConversationLabel(channelType: string | null | undefined, unknown: string): string {
+  return `${channelType === "dm" ? "@" : "#"}${unknown}`;
+}
+
 /** `#channel:#7 title` (the task conversation's title in Activity and search). */
 export function formatTaskConversationTitle(ref: string, title: string | null | undefined): string {
   const trimmed = title?.trim();

@@ -79,13 +79,13 @@ test(`conditional runtime-config fields render and obey the field axis`, async (
   const labels = (await page.locator('[data-slot="field-label"]').allTextContents()).map((l) => l.trim());
   // The whole point: fields exist now that did not before the provider was chosen.
   expect(labels, `API URL revealed`).toContain("API URL");
-  expect(labels, `API Key revealed`).toContain("API Key");
+  expect(labels, `API key revealed`).toContain("API key");
 
   // Now the acceptance itself: those newly-revealed controls must sit on the
   // field metric axis like every other field.
   const t = await tokens(page);
   const measured = await page.evaluate(() => {
-    const wanted = ["API URL", "API Key"];
+    const wanted = ["API URL", "API key"];
     return [...document.querySelectorAll('[data-slot="field"]')]
       .map((f) => {
         const label = (f.querySelector('[data-slot="field-label"]')?.textContent || "").trim();
@@ -141,7 +141,7 @@ test(`the Advanced disclosure fields obey the field axis`, async ({ page }) => {
   ).toHaveCount(1);
 
   const labels = (await page.locator('[data-slot="field-label"]').allTextContents()).map((l) => l.trim());
-  expect(labels.some((l) => l.startsWith("Claude Command")), `command hint revealed`).toBe(true);
+  expect(labels.some((l) => l.startsWith("Claude command")), `command hint revealed`).toBe(true);
 
   const t = await tokens(page);
   const measured = await page.evaluate(() => {
@@ -149,7 +149,7 @@ test(`the Advanced disclosure fields obey the field axis`, async ({ page }) => {
       .map((f) => {
         const label = (f.querySelector('[data-slot="field-label"]')?.textContent || "").trim();
         const ctrl = f.querySelector("input") as HTMLElement | null;
-        if (!ctrl || !label.startsWith("Claude Command")) return null;
+        if (!ctrl || !label.startsWith("Claude command")) return null;
         const s = getComputedStyle(ctrl);
         return { label, fontSize: s.fontSize, fontWeight: s.fontWeight, lineHeight: s.lineHeight,
                  onAxis: ctrl.className.includes("text-field") && ctrl.className.includes("font-field") };

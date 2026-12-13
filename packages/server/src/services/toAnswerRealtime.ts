@@ -27,7 +27,7 @@ import { socketUserServerRoom } from "../socket/platformScope";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { servedActionCardMetadata } from "./actionCardExpiry";
 import { isAgentLoungeChannel } from "./agentLoungeService";
-import { filterUsersWithChannelAccess } from "./channelService";
+import { filterUsersWithChannelAccess, getJointThreadProjectionByLocalThread } from "./channelService";
 import { TO_ANSWER_ACTION_TYPES, toAnswerListEnabled } from "./toAnswerList";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -74,10 +74,15 @@ export function toAnswerChangeOf(carrier: ToAnswerCarrier, event: "message:new" 
  */
 async function audienceOf(serverId: string, surfaceChannelId: string, addresseeUserId: string | null): Promise<string[]> {
   const db = getDb();
-  const [surface] = await db.select({ parentChannelId: channels.parentChannelId })
+  const [surface] = await db.select({ type: channels.type, parentChannelId: channels.parentChannelId })
     .from(channels).where(eq(channels.id, surfaceChannelId)).limit(1);
   if (!surface) return [];
-  const readChannelId = surface.parentChannelId ?? surfaceChannelId;
+  // A Joint thread's local face carries no parent ids: it hangs off this
+  // Server's copy of the parent joint (its projection says which).
+  const jointThread = surface.type === "thread" || surface.type === "task"
+    ? await getJointThreadProjectionByLocalThread(surfaceChannelId, serverId, db)
+    : null;
+  const readChannelId = jointThread?.localParentChannelId ?? surface.parentChannelId ?? surfaceChannelId;
   let candidates: string[];
   if (addresseeUserId) {
     candidates = [addresseeUserId];

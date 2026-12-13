@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID, createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { test } from "vitest";
 import { getDb } from "../db";
@@ -35,7 +34,7 @@ async function databaseFixture() {
     root.pathname = `/${name}`;
     const client = new pg.Client({ connectionString: root.toString() });
     await client.connect();
-    try { await migrate(drizzle(client), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) }); }
+    try { await migrateRealPgTestDatabase({ client, connectionString: root.toString() }, fileURLToPath(new URL("../../drizzle", import.meta.url))); }
     finally { await client.end(); }
     return { url: root.toString(), close };
   } catch (error) { await close(); throw error; }

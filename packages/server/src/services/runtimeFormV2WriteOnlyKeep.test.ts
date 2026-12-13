@@ -43,7 +43,7 @@ const CASES: Case[] = [
     equivalent: [{ apiUrl: "https://gw.example.test/" }, { apiUrl: "  https://gw.example.test//  " }],
   },
   {
-    runtimeId: "pi",
+    runtimeId: "pi-sdk",
     base: {
       provider: "deepseek", apiKey: "sk-stored", providerModel: "deepseek/deepseek-v4-pro", providerReasoningEffort: "high",
       model: "default", reasoningEffort: "", envVars: { A: "1" },
@@ -119,9 +119,9 @@ test("the edit body carries writeOnlyKeepRequiresUnchanged only for runtimes wit
   assert.ok(claude);
   assert.deepEqual(claude.writeOnlyKeepRequiresUnchanged, { "/apiKey": ["/provider", "/apiUrl"] });
   assert.equal(JSON.stringify(claude).includes("sk-secret"), false);
-  assert.deepEqual(runtimeFormV2WriteOnlyKeepRequiresUnchanged("pi"), { "/apiKey": ["/provider"] });
+  assert.deepEqual(runtimeFormV2WriteOnlyKeepRequiresUnchanged("pi-sdk"), { "/apiKey": ["/provider"] });
   assert.deepEqual(runtimeFormV2WriteOnlyKeepRequiresUnchanged("builtin"), { "/apiKey": ["/providerId", "/baseUrl"] });
-  for (const runtimeId of ["codex", "cursor", "opencode", "kimi-sdk"]) {
+  for (const runtimeId of ["codex", "cursor", "opencode", "kimi-sdk", "pi"]) {
     assert.equal(runtimeFormV2WriteOnlyKeepRequiresUnchanged(runtimeId), undefined, runtimeId);
   }
   const codex = buildRuntimeFormV2EditBody("codex", { runtime: "codex", model: { kind: "preset", id: "gpt-5.5" }, envVars: {} });

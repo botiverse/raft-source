@@ -17,6 +17,7 @@ import { mcpAppDetailSearch } from "../../apps/useAppDetailAddress";
 import { useServerStore } from "../../../store/serverStore";
 import { AuthorizedAccountRow } from "./AuthorizedAccountRow";
 import { AuthorizedAccountSignInRow } from "./AuthorizedAccountSignInRow";
+import { useConnectedAccountsHead } from "./useConnectedAccountsHead";
 import { accountRowConnection, accountRowSignsIn, appsWithOwnAccountsInUse } from "./authorizedAccountsView";
 
 /** Rethrows a failed request as its explained message, for ConfirmDialog to show. */
@@ -82,6 +83,7 @@ function AccountsSection({
 export function AuthorizedAccountsSections({ view, onReload }: { view: McpAccountsView; onReload: () => Promise<void> }) {
   const { formatMessage } = useIntl();
   const navigate = useNavigate();
+  const connectedHead = useConnectedAccountsHead();
   const serverName = useServerStore((s) => s.current?.name ?? "");
   const serverSlug = useServerStore((s) => s.current?.slug ?? null);
   const [error, setError] = useState("");
@@ -177,8 +179,8 @@ export function AuthorizedAccountsSections({ view, onReload }: { view: McpAccoun
       {error ? <Banner intent="warning" density="sm" data-testid="authorized-accounts-error">{error}</Banner> : null}
       <AccountsSection
         id="connected-accounts"
-        title={formatMessage({ id: "settings.authorizedAccounts.mine.title" })}
-        description={helperText(formatMessage({ id: "settings.authorizedAccounts.mine.description" }, { serverName }), { why: "consequence", about: "authorized account" })}
+        title={connectedHead.title}
+        description={connectedHead.description}
         empty={noAccounts ? formatMessage({ id: "settings.authorizedAccounts.mine.empty" }) : undefined}
         rows={view.mine}
       >

@@ -269,7 +269,7 @@ test("the server's signals end waits: a deleted message by id, the agent out of 
 
 const REPORT = {
   head: "w1 (#eng:#7) ended: its turn failed. #eng:#7 is yours again.",
-  tail: "It left work in 1 repo:\n  repos/slock, branch main: 1 commit not pushed (a1b2c3d)\nNext: cd repos/slock && git status, then push main, or finish it yourself.",
+  tail: "It left work in 1 repo:\n  repo repos/slock, branch main: 1 commit not pushed (a1b2c3d)\nNext: cd repos/slock && git status, then push main, or finish it yourself.",
   summary: "ended: turn failed",
   counts: { repos: 1, reposWithWork: 1, unpushed: 1, changed: 0, untracked: 0, kept: false, incomplete: false },
 };
@@ -299,6 +299,35 @@ test("an end report and end_report_taken go only to a server that keeps them; to
   const sent = keeps.frames.flatMap((frame) => frame.events);
   assert.deepEqual(sent.map((event) => event.kind), ["ended", "end_report_taken"]);
   assert.deepEqual((sent[0]!.data as { report?: unknown }).report, REPORT);
+});
+
+const noOutput = (launchId = LAUNCH) => ({ agentId: "agent-1", launchId, worker: "w1", kind: "no_output" as const, data: { sinceAt: "2026-12-04T08:00:00.000Z", lastActionAt: "2026-12-04T08:23:20.000Z", doing: "tool" as const, tool: "Bash" } });
+
+test("no_output goes only to a server that reads what the daemon saw (machine:worker-observed-v1); to another it is forgotten unsent", async () => {
+  const older = log();
+  older.events.setServerReads(true);
+  older.events.append(delivered(1));
+  older.events.append(noOutput());
+  await tick();
+  assert.deepEqual(older.frames.flatMap((frame) => frame.events).map((event) => event.kind), ["delivered"]);
+  assert.deepEqual(older.events.queued("agent-1").map((event) => event.kind), ["delivered"], "the no_output is gone unsent; the delivered waits for its ack");
+
+  const reads = log();
+  reads.events.setServerObserved(true);
+  reads.events.setServerReads(true);
+  reads.events.append(noOutput());
+  await tick();
+  assert.deepEqual(reads.frames.flatMap((frame) => frame.events).map((event) => [event.kind, event.data]), [["no_output", noOutput().data]]);
+});
+
+test("privacy mode: a no_output goes without its tool, as quiet does", async () => {
+  const { events, frames, setPrivacy } = log();
+  setPrivacy(true);
+  events.setServerObserved(true);
+  events.setServerReads(true);
+  events.append(noOutput());
+  await tick();
+  assert.deepEqual(frames[0]!.events[0]!.data, { sinceAt: "2026-12-04T08:00:00.000Z", lastActionAt: "2026-12-04T08:23:20.000Z", doing: "tool" });
 });
 
 test("privacy mode: an end report goes as its counts only", async () => {
@@ -332,4 +361,43 @@ test("end_report_taken has its own seq, on a launch this daemon numbers or not; 
   second.events.append(delivered(3));
   assert.equal(second.events.queued("agent-1").at(-1)!.seq, 2, "its counter is not past the taken's seq");
   second.events.stop();
+});
+
+// #185: the connection holds the frame until its ready; the 30 s ack wait starts when the frame leaves the hold.
+test("a frame the connection holds until ready starts its ack wait when it leaves the hold, not when it was handed over", () => {
+  vi.useFakeTimers();
+  const frames: WorkerEventsFrame[] = [];
+  const leaves: Array<() => void> = [];
+  const events = new WorkerEventLog({ dataDir: dir, sendDelayMs: 0, ackWaitMs: 30_000 });
+  events.setTransport({ send: (frame, onLeave) => { frames.push(frame); leaves.push(onLeave!); return "held"; }, privacy: () => false });
+  events.append(delivered(1));
+  events.setServerReads(true);
+  assert.equal(frames.length, 1);
+  vi.advanceTimersByTime(120_000);
+  assert.equal(frames.length, 1, "no resend while it is held: the wait has not started");
+  events.append(delivered(2));
+  vi.advanceTimersByTime(1_000);
+  assert.equal(frames.length, 1, "still one in flight");
+  leaves[0]!();
+  vi.advanceTimersByTime(29_999);
+  assert.equal(frames.length, 1, "the wait counts from the flush");
+  vi.advanceTimersByTime(1);
+  assert.equal(frames.length, 2, "resent once the wait from the flush is over");
+  assert.deepEqual(frames[1]!.events.map((event) => event.seq), [1, 2]);
+});
+
+test("a held frame's late leave after a disconnect starts nothing; the next connection sends it again", () => {
+  vi.useFakeTimers();
+  const frames: WorkerEventsFrame[] = [];
+  const leaves: Array<() => void> = [];
+  const events = new WorkerEventLog({ dataDir: dir, sendDelayMs: 0, ackWaitMs: 30_000 });
+  events.setTransport({ send: (frame, onLeave) => { frames.push(frame); leaves.push(onLeave!); return "held"; }, privacy: () => false });
+  events.append(delivered(1));
+  events.setServerReads(true);
+  events.setServerReads(false);
+  leaves[0]!();
+  vi.advanceTimersByTime(60_000);
+  assert.equal(frames.length, 1, "no timer for a frame no longer in flight");
+  events.setServerReads(true);
+  assert.equal(frames.length, 2, "the next connection's context sends it again");
 });

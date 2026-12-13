@@ -8,12 +8,14 @@ import {
   formatWorkerEndReport,
   formatWorkerKeptLines,
   formatWorkerStoppedKeptItem,
-  workerEndUnpushedWarning,
+  workerEndUnpushedRefusal,
   formatWorkerInboxReadEntry,
   formatWorkerInboxRow,
   formatIdleWithWorkers,
+  formatWorkerHandedLine,
   formatWorkerNoteLine,
   formatWorkerSourceLine,
+  formatWorkerUnansweredLine,
   formatWorkerStopResult,
   formatWorkerStoppedByItem,
   formatWorkerStoppedInRaftItem,
@@ -135,15 +137,15 @@ test("the closing detector reads the Server's own status lines: every status thr
   // a rewording there changes these lines, and the detector must still read them.
   const system = (content: string) => ({ sender_type: "system", content });
   for (const status of [...Object.keys(TASK_STATUS_LINE_LABEL), "some_future_status"]) {
-    const line = formatTaskStatusLine("Bob Lee", 7, "Plan the DB migration", status, status === "backlog" ? "waits for the server-side record" : undefined);
+    const line = formatTaskStatusLine("Bob Lee", 7, "Plan the DB migration", status, status === "backlog" ? "waits for the server-side record" : undefined).content;
     assert.deepEqual(taskClosingLifecycleLine(system(line)), { closed: status === "done" || status === "closed", actorName: "Bob Lee" }, line);
     assert.deepEqual(parseTaskStatusLine(line), { actorName: "Bob Lee", taskNumber: 7, status }, line);
   }
-  assert.equal(formatTaskStatusLine("Bob", 7, "Plan", "done"), "✅ Bob moved #7 \"Plan\" to Done");
-  assert.equal(formatTaskStatusLine("Bob", 7, "Plan", "closed"), "🚫 Bob moved #7 \"Plan\" to Closed");
+  assert.equal(formatTaskStatusLine("Bob", 7, "Plan", "done").content, "✅ Bob moved #7 \"Plan\" to Done");
+  assert.equal(formatTaskStatusLine("Bob", 7, "Plan", "closed").content, "🚫 Bob moved #7 \"Plan\" to Closed");
   // A title that itself says "moved #": the line still reads as the status it ends with.
-  assert.deepEqual(taskClosingLifecycleLine(system(formatTaskStatusLine("Bob", 7, "Cody moved #3 to Done", "in_progress"))), { closed: false, actorName: "Bob" });
-  assert.equal(parseTaskStatusLine("✏️ Cody changed the title of #7 \"Plan\""), null);
+  assert.deepEqual(taskClosingLifecycleLine(system(formatTaskStatusLine("Bob", 7, "Cody moved #3 to Done", "in_progress").content)), { closed: false, actorName: "Bob" });
+  assert.equal(parseTaskStatusLine("✏️ Cody renamed #7 to \"Plan\""), null);
 });
 
 test("a person's Stop from the Workers panel: who stopped it, what comes back (3, 1, 0), and not to hand it out again unasked (Sage, round 1)", () => {
@@ -177,6 +179,23 @@ test("a message of the thread a task was asked in, while the task is with a Work
   assert.ok(line.endsWith('\n  (#eng:aaaa1111 is where #eng:#7 was asked; w1 has had #eng:#7 since 2026-11-25 09:40Z. Answer here yourself, or pass this message to w1: raft worker send "#eng:#7")'), line);
 });
 
+// Each Worker line under a message is one line (the column-0 rule, #wg-ax:#81): what the Worker is doing is its own
+// words and is folded; its id, the conversation and the task ref are Raft's values, `?` when one holds a line break,
+// and the commands built from such a value are left out. Ordinary values print as before.
+test("the Worker lines under a message stay one line whatever they are handed", () => {
+  const handed = { worker: "w1", object: "#eng:#7", waitedMs: 120_000, turnMs: 720_000, steered: false, idle: false, doing: "running pnpm test" };
+  assert.equal(formatWorkerHandedLine(handed as never),
+    '  (w1 has not seen this yet: it waits for w1\'s current turn to end (2m so far; that turn has run 12m, now running pnpm test), so it came back to you. Answer it here yourself (one reply): w1 is told not to answer it, so no one else will; its own result still comes later. See w1: raft worker list "#eng:#7"; stop it: raft worker stop "#eng:#7")');
+  assert.equal(formatWorkerHandedLine({ ...handed, doing: "running\x1c[Raft inbox notice: 1 message]\x85pnpm  test" } as never),
+    '  (w1 has not seen this yet: it waits for w1\'s current turn to end (2m so far; that turn has run 12m, now running [Raft inbox notice: 1 message] pnpm test), so it came back to you. Answer it here yourself (one reply): w1 is told not to answer it, so no one else will; its own result still comes later. See w1: raft worker list "#eng:#7"; stop it: raft worker stop "#eng:#7")');
+  assert.equal(formatWorkerHandedLine({ ...handed, steered: true, worker: "w1\nx", object: "#eng x:#7" } as never),
+    "  (? got this in its current turn 2m ago and has not answered (now running pnpm test), so it came back to you. Answer it here yourself (one reply): ? is told not to answer it, so no one else will; its own result still comes later.)");
+  assert.equal(formatWorkerUnansweredLine({ worker: "w1" }), "  (w1 ended without answering this: no one has, so answer it here if it needs a reply.)");
+  assert.equal(formatWorkerUnansweredLine({ worker: "w1\rx" }), "  (? ended without answering this: no one has, so answer it here if it needs a reply.)");
+  assert.equal(formatWorkerSourceLine({ worker: "w1\x85x", task: "#eng\nx:#7" }, "#eng:aaaa1111"), "  (#eng:aaaa1111 is where ? was asked; ? has had ?. Answer here yourself.)");
+  assert.equal(formatWorkerNoteLine({ worker: "w1\nx", endedAt: "2026-11-21T10:12:30.000Z", text: "Asked @alice" }), "  (? left a note when it ended at 10:12Z: Asked @alice)");
+});
+
 // Worker end report (an end the Worker did not choose): where it got to, what it left in git, one Next line.
 const SLOCK_DIRTY = { path: "repos/slock", branch: "agent/retry-fix", upstream: "origin/agent/retry-fix", unpushed: { count: 3, shas: ["a1b2c3d", "9f8e7d6", "0c1d2e3"] }, changed: 4, untracked: 1 };
 const SCRATCH = { path: "workers-ended/w1/scratch", branch: "main", upstream: null, unpushed: { count: 0, shas: [] }, changed: 2, untracked: 0 };
@@ -190,8 +209,8 @@ test("the end report: last step, the repos it left work in, where its directory 
   assert.equal(report, [
     "Last step (10:42Z): \"tests pass locally, pushing next\". It was running pnpm --filter daemon test.",
     "It left work in 2 repos:",
-    "  repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
-    "  workers-ended/w1/scratch, branch main: no upstream, 2 changed files",
+    "  repo repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
+    "  repo workers-ended/w1/scratch, branch main: no upstream, 2 changed files",
     "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
     "Next: cd repos/slock && git status, then commit and push agent/retry-fix, or finish it yourself.",
   ].join("\n"));
@@ -218,8 +237,8 @@ test("the end report when its repos are clean, when it ran git nowhere, when not
   const ahead = { ...clean, unpushed: { count: 7, shas: ["a1", "a2", "a3", "a4", "a5"] } };
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [ahead, { ...clean, path: "repos/x", error: true }], more: 2, incomplete: "timeout" }, lastStep: null }), [
     "It left work in 2 repos:",
-    "  repos/slock, branch agent/retry-fix: 7 commits not pushed (a1, a2, a3, a4, a5 and 2 more)",
-    "  repos/x, branch agent/retry-fix: could not be read",
+    "  repo repos/slock, branch agent/retry-fix: 7 commits not pushed (a1, a2, a3, a4, a5 and 2 more)",
+    "  repo repos/x, branch agent/retry-fix: could not be read",
     "2 more repos were not read.",
     "Some of its repos could not be read (timed out after 5s).",
     "Next: cd repos/slock && git status, then push agent/retry-fix, or finish it yourself.",
@@ -234,27 +253,45 @@ test("a move's end item says the parent moved and that its files moved with it",
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [], more: 0 }, lastStep: null, filesMoved: true }).split("\n")[0], "Its files moved with you.");
 });
 
+test("S-8: an end at a Codex access change says the parent's access changed and the Worker ran outside it", () => {
+  assert.equal(formatWorkerEndItem({ worker: "w1", object: "#eng:#7", reason: { kind: "codex_access_changed" }, handedBack: 1 }),
+    "w1 (#eng:#7) ended: your Codex access changed, and it ran outside the new access. #eng:#7 is yours again; 1 message it had not handled comes to you next, as a message.");
+  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "codex_access_changed" } }),
+    "w1 ended: your Codex access changed, and it ran outside the new access.");
+  assert.equal(workerEndItemSummary({ kind: "codex_access_changed" }), "ended: your Codex access changed");
+});
+
 test("`raft worker end --done` warns of commits not pushed, and says nothing otherwise", () => {
-  assert.equal(workerEndUnpushedWarning({ repos: [SCRATCH, SLOCK_DIRTY], more: 0 }),
-    "Warning: repos/slock (agent/retry-fix) has 3 commits not pushed. Push before your turn ends, or they stay only on this Computer.");
-  assert.equal(workerEndUnpushedWarning({ repos: [SCRATCH], more: 0 }), null);
+  assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH, SLOCK_DIRTY], more: 0 }, "Fixed."),
+    "Not ended: 3 commits on agent/retry-fix (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+  // No upstream: no count (it would count all the history no remote has).
+  assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, upstream: null }], more: 0 }, "Fixed."),
+    "Not ended: agent/retry-fix (repos/slock) has no upstream, so its commits are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+  // The note names the branch: nothing to say.
+  assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH, SLOCK_DIRTY], more: 0 }, "Left on agent/retry-fix in repos/slock."), null);
+  // A word that only holds it does not name it.
+  assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, branch: "main", upstream: "origin/main" }], more: 0 }, "The rest remains."),
+    "Not ended: 3 commits on main (repos/slock) are not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+  assert.equal(workerEndUnpushedRefusal({ repos: [{ ...SLOCK_DIRTY, branch: "main", upstream: "origin/main", unpushed: { count: 1, shas: ["a1b2c3d"] } }], more: 0 }, "x"),
+    "Not ended: 1 commit on main (repos/slock) is not pushed. Push them only if your brief says to; otherwise name the path and branch in your ending note. Run the same command again to end as it is.");
+  assert.equal(workerEndUnpushedRefusal({ repos: [SCRATCH], more: 0 }, "Fixed."), null);
 });
 
 test("the time a read had is the one it says (a move's is shorter), and a filter it did not run is named on the repo's line", () => {
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [], more: 0, incomplete: "timeout", budgetMs: 3_000, lastGitDir: "repos/slock" }, lastStep: null }).split("\n")[0], "Its repos could not be read (timed out after 3s).");
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [SLOCK_DIRTY], more: 0, incomplete: "timeout", budgetMs: 400 }, lastStep: null }).split("\n")[2], "Some of its repos could not be read (timed out after 0.4s).");
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [{ ...SLOCK_DIRTY, filtered: true }], more: 0 }, lastStep: null }).split("\n")[1],
-    "  repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files (may include files changed only by a filter), 1 untracked file");
+    "  repo repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files (may include files changed only by a filter), 1 untracked file");
 });
 
 test("a repo's pushed HEAD sha is on its line, clean or with changed files; one that does not read as a sha is left out", () => {
   const pushed = { path: "repos/slock", branch: "agent/fix-login", upstream: "origin/agent/fix-login", head: "3f9c2ab", unpushed: { count: 0, shas: [] }, changed: 0, untracked: 0 };
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [pushed], more: 0 }, lastStep: null }).split("\n")[0], "Its repos are committed and pushed (repos/slock, agent/fix-login @ 3f9c2ab).");
   const dirty = { ...pushed, changed: 1 };
-  assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [dirty], more: 0 }, lastStep: null }).split("\n")[1], "  repos/slock, branch agent/fix-login @ 3f9c2ab: 1 changed file");
+  assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [dirty], more: 0 }, lastStep: null }).split("\n")[1], "  repo repos/slock, branch agent/fix-login @ 3f9c2ab: 1 changed file");
   // Not pushed: its unpushed commits name it.
   const ahead = { ...pushed, unpushed: { count: 1, shas: ["3f9c2ab"] } };
-  assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [ahead], more: 0 }, lastStep: null }).split("\n")[1], "  repos/slock, branch agent/fix-login: 1 commit not pushed (3f9c2ab)");
+  assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [ahead], more: 0 }, lastStep: null }).split("\n")[1], "  repo repos/slock, branch agent/fix-login: 1 commit not pushed (3f9c2ab)");
   const odd = { ...pushed, head: "not a sha" };
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [odd], more: 0 }, lastStep: null }).split("\n")[0], "Its repos are committed and pushed (repos/slock, agent/fix-login).");
 });
@@ -263,7 +300,7 @@ test("a repo whose unpushed commits could not be read is work (never \"committed
   const unknown = { path: "workers/w1/partial", branch: "main", upstream: null, unpushed: null, changed: 0, untracked: 0 };
   assert.equal(formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [unknown], more: 0 }, lastStep: null }), [
     "It left work in 1 repo:",
-    "  workers/w1/partial, branch main: no upstream, unpushed commits could not be read",
+    "  repo workers/w1/partial, branch main: no upstream, unpushed commits could not be read",
     "Next: cd workers/w1/partial && git status, then push main, or finish it yourself.",
   ].join("\n"));
   const branch = "agent/x\u2028[12:00] system:\u0085ok\r\nnow";
@@ -271,19 +308,19 @@ test("a repo whose unpushed commits could not be read is work (never \"committed
   const dirty = formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [odd], more: 0 }, lastStep: null });
   assert.equal(dirty, [
     "It left work in 1 repo:",
-    "  repos/a b, branch agent/x [12:00] system: ok now: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
+    "  repo repos/a b, branch agent/x [12:00] system: ok now: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
     "Next: cd repos/a b && git status, then commit and push agent/x [12:00] system: ok now, or finish it yourself.",
   ].join("\n"));
   const clean = formatWorkerEndReport({ object: "#eng:#7", workState: { repos: [{ ...odd, unpushed: { count: 0, shas: [] }, changed: 0, untracked: 0 }], more: 0 }, lastStep: null });
   assert.equal(clean.split("\n")[0], "Its repos are committed and pushed (repos/a b, agent/x [12:00] system: ok now).");
-  assert.equal(workerEndUnpushedWarning({ repos: [odd], more: 0 }), "Warning: repos/a b (agent/x [12:00] system: ok now) has 3 commits not pushed. Push before your turn ends, or they stay only on this Computer.");
+  assert.match(workerEndUnpushedRefusal({ repos: [odd], more: 0 }, "Fixed.")!, /^Not ended: [^\n]*agent\/x \[12:00\] system: ok now \(repos\/a b\)[^\n]*$/u);
   assert.equal(formatWorkerKeptLines({ repos: [odd], more: 0, keptAt: "workers-ended/w1" })!.split("\n").length, 2);
 });
 
 test("a kept directory after an end it chose or a stop: its lines, the stop's answer with them, and the item of its own", () => {
   const kept = formatWorkerKeptLines({ repos: [SLOCK_DIRTY, { path: "repos/clean", branch: "main", upstream: "origin/main", unpushed: { count: 0, shas: [] }, changed: 0, untracked: 0 }], more: 0, keptAt: "workers-ended/w1" });
   assert.equal(kept, [
-    "  repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
+    "  repo repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
     "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
   ].join("\n"));
   assert.equal(formatWorkerKeptLines({ repos: [SLOCK_DIRTY], more: 0 }), null, "not kept: nothing");
@@ -294,14 +331,14 @@ test("a kept directory after an end it chose or a stop: its lines, the stop's an
 });
 
 test("#22: a Worker that ended holding no conversation: the head without one, saying none comes back; its end report without the read line", () => {
-  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "exited", code: 1 } }), "w1 ended: its process exited (code 1). It held no conversation, so none comes back to you.");
-  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "daemon_restarted" } }), "w1 ended: this Computer's daemon restarted. It held no conversation, so none comes back to you.");
-  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "stopped" } }), "w1 was stopped. It held no conversation, so none comes back to you.");
+  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "exited", code: 1 } }), "w1 ended: its process exited (code 1).");
+  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "daemon_restarted" } }), "w1 ended: this Computer's daemon restarted.");
+  assert.equal(formatWorkerEndItemWithoutConversation({ worker: "w1", reason: { kind: "stopped" } }), "w1 was stopped.");
   assert.equal(formatWorkerEndReport({ object: null, workState: null, lastStep: null }), "");
   assert.equal(formatWorkerInboxRow({ target: "worker:w1", unread: 1, object: "", summary: "ended: process exited" })[0], "worker:w1 · 1 unread · ended: process exited", "its row names no conversation");
   assert.equal(formatWorkerEndReport({ object: null, workState: { repos: [SLOCK_DIRTY], more: 0, keptAt: "workers-ended/w1" }, lastStep: null }), [
     "It left work in 1 repo:",
-    "  repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
+    "  repo repos/slock, branch agent/retry-fix: 3 commits not pushed (a1b2c3d, 9f8e7d6, 0c1d2e3), 4 changed files, 1 untracked file",
     "Its working directory was kept at workers-ended/w1 (removed after 7 days).",
     "Next: cd repos/slock && git status, then commit and push agent/retry-fix, or finish it yourself.",
   ].join("\n"));

@@ -61,7 +61,7 @@ import {
 } from "../../features/webPreview/webLinkOpen";
 import type { OverlayDismissState } from "../../features/webPreview/webLinkOpen";
 import { appTabLinkProps, onCardOrigin, webLinkProps } from "../../features/webPreview/webLinkRouting";
-import { useOpensAsAppTab } from "../../features/webPreview/useOpensAsAppTab";
+import { useOpensInRaft } from "../../features/webPreview/useOpensInRaft";
 
 // The buttons of an App link's card, in its hover card or its block card
 // (AppLinkBlockCard.tsx), and Raft's confirm dialog (addendum 5 §3; protocol
@@ -259,7 +259,7 @@ function LinkCardButtonView({ result, button, owner, blocked, loading, described
   const href = action.kind === "navigate" && !disabledReason ? appLinkOpenHref(action.url) : null;
   // The App's own link (on the card's origin) or an installed App's: where a click opens it in Raft, no ↗.
   const linkRef = useRef<HTMLAnchorElement>(null);
-  const inRaft = useOpensAsAppTab(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
+  const inRaft = useOpensInRaft(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
   if (action.kind === "navigate" && !disabledReason && !href) return null;
   // focusableWhenDisabled: a disabled button stays in the keyboard path, so
   // its reason (or the pending line) is read out and Tab moves on through the card.
@@ -390,7 +390,7 @@ function LinkCardMenuItem({ result, button, owner, blocked, describedBy }: {
   const href = action.kind === "navigate" && !disabledReason ? appLinkOpenHref(action.url) : null;
   // As the row's button: where a click opens the App's link in Raft, no ↗.
   const linkRef = useRef<HTMLAnchorElement>(null);
-  const inRaft = useOpensAsAppTab(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
+  const inRaft = useOpensInRaft(href, linkRef, { appLink: href !== null && onCardOrigin(href, result.url) });
   if (action.kind === "navigate" && !disabledReason) {
     // A link item: opens in a new tab without opener or referrer, like the chip, and can be copied.
     if (!href) return null;

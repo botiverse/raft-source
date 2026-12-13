@@ -1,6 +1,7 @@
 import type { IntlShape } from "react-intl";
-import { currentTimeMs } from "@botiverse/raft-shared";
-import type { MachineDiskStatus, MachineMemoryStatus } from "@botiverse/raft-shared";
+import { currentTimeMs, isMachineDiskLow, isRuntimeDeprecated, readinessActionOf } from "@botiverse/raft-shared";
+import type { ComputerReadiness, MachineDiskStatus, MachineMemoryStatus } from "@botiverse/raft-shared";
+import { formatDiskSizeBytes } from "../../utils/fileSizePresentation";
 
 /** What the picker knows of a computer's own state. */
 export interface TargetComputerState {
@@ -62,23 +63,23 @@ export function resourceUsedPercent(status: MachineDiskStatus): number {
 }
 
 /**
- * The target picker's second line, about the computer itself: how many
- * agents already live on it first (what people compare computers by, so it
- * is never the part a narrow row cuts off), then how much of its memory is
- * used (whether another agent fits), then of its disk, which almost always
- * has room ("3 agents · RAM 62% used · Disk 88% used"): what is used, as the
- * Computers rack says it (stdrc, 2026-10-29); the details popover has the
- * free sizes. Older Computers
+ * The facts on the target picker's second line, about the computer itself:
+ * how many agents already live on it first (what people compare computers
+ * by), then how much of its memory is used (whether another agent fits),
+ * then of its disk, which almost always has room ("3 agents · RAM 62% used ·
+ * Disk 88% used"): what is used, as the Computers rack says it (stdrc,
+ * 2026-10-29); the details popover has the free sizes. Older Computers
  * report no memory; that part is left out. An offline computer says so
  * first, with no memory or disk ("Offline · 3 agents"). A part the dialog
  * does not know is left out: no disk report, or the agent list not loaded
- * yet. Knowing nothing, there is no line.
+ * yet. Knowing nothing, there are no facts. Each fact is its own entry, so
+ * the row's line (a ChoiceList meta group) breaks between facts, never in one.
  */
-export function targetComputerInfoLine(
+export function targetComputerInfoFacts(
   machine: TargetComputerState,
   agentCount: number | null,
   formatMessage: IntlShape["formatMessage"],
-): string | undefined {
+): string[] {
   const parts: string[] = [];
   if (machine.status === "offline") parts.push(formatMessage({ id: "agent.migration.target.offline" }));
   if (agentCount !== null) {
@@ -89,8 +90,46 @@ export function targetComputerInfoLine(
     parts.push(formatMessage({ id: "agent.migration.target.memoryUsed" }, { percent: resourceUsedPercent(memory) }));
   }
   const disk = liveDiskStatus(machine);
-  if (disk) {
+  // A low disk is said by targetComputerDiskLowWarning instead, in the warning tone.
+  if (disk && !isMachineDiskLow(disk)) {
     parts.push(formatMessage({ id: "agent.migration.target.diskUsed" }, { percent: resourceUsedPercent(disk) }));
   }
-  return parts.length > 0 ? parts.join(" · ") : undefined;
+  return parts;
+}
+
+/**
+ * #wg-agent-migration:#30: the picker's warning for a target low on disk (the
+ * one rule, isMachineDiskLow, the Computers rack's "Low disk" chip uses):
+ * "Low disk: 1.8 GB free". It takes the place of "Disk N% used" in the info
+ * line. Only a warning: the row can still be chosen, and the Server refuses a
+ * move the target cannot fit (MIGRATION_TARGET_DISK_FULL).
+ */
+export function targetComputerDiskLowWarning(
+  machine: TargetComputerState,
+  formatMessage: IntlShape["formatMessage"],
+): string | undefined {
+  const disk = liveDiskStatus(machine);
+  if (!disk || !isMachineDiskLow(disk)) return undefined;
+  return formatMessage({ id: "agent.migration.target.diskLow" }, { free: formatDiskSizeBytes(disk.availableBytes, formatMessage) });
+}
+
+/**
+ * A runtime the Computer has but can't run now for want of a sign-in, as the
+ * Computer's readiness says it (#proj-raft-computer:#68): its mark is struck
+ * through in the row. Unknown (an older Server) reads as signed in.
+ */
+export function targetRuntimeSignedOut(readiness: ComputerReadiness | undefined, runtime: string): boolean {
+  const state = readiness?.runtimes?.[runtime];
+  if (!state || state.state === "ready") return false;
+  if (state.action === "sign_in") return true;
+  return state.primary ? readinessActionOf(state.primary.code) === "sign_in" : false;
+}
+
+/**
+ * The runtimes a target row marks (and names for a screen reader): a
+ * deprecated runtime (kimi, copilot, gemini, pi-sdk) is left out, except the
+ * moving agent's own, which the move keeps (#proj-mobile:12a5218b, artin).
+ */
+export function targetRowRuntimes(runtimes: readonly string[], agentRuntime: string): string[] {
+  return runtimes.filter((runtime) => runtime === agentRuntime || !isRuntimeDeprecated(runtime));
 }

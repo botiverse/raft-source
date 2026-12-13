@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { clearClockTimeout, setClockTimeout } from "@botiverse/raft-shared";
-import { rankBasicComposerSuggestions, rankComposerSuggestions } from "../utils/composerSuggestionSearch";
-import type { ComposerSuggestionSearchEntry, ComposerSuggestionSearchField } from "../utils/composerSuggestionSearch";
+import { rankBasicComposerSuggestions, rankComposerSuggestions } from "@botiverse/raft-shared/src/composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry, ComposerSuggestionSearchField } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 
 const DEFAULT_WORKER_THRESHOLD = 200;
 

@@ -181,7 +181,6 @@ export function ThreadPanelReplies({
                 threadSummary={displayedParentThreadSummary}
                 linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
           linkedTasks={parentSourceTasks}
-          foldDoneTasks
                 previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
                 previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
                 mentionComposerChannelId={threadMentionComposerChannelId}
@@ -219,7 +218,6 @@ export function ThreadPanelReplies({
                 threadSummary={displayedParentThreadSummary}
                 linkedTask={displayedParentTask ?? (parentSourceTasks.length === 1 ? parentSourceTasks[0] : undefined)}
           linkedTasks={parentSourceTasks}
-          foldDoneTasks
                 previewSenderAgent={getPreviewSenderAgent(displayedParentMessageWithThreadId)}
                 previewSenderMember={getPreviewSenderMember(displayedParentMessageWithThreadId)}
                 mentionComposerChannelId={threadMentionComposerChannelId}

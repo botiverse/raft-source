@@ -4,7 +4,7 @@ import type { ArtifactCard, ArtifactHome } from "@botiverse/raft-shared";
 
 import { useToast } from "@botiverse/raft-ui";
 import { hostMenuItems } from "../../embed";
-import { copyTextToClipboard } from "../../utils/selectMarkdown";
+import { copyTextToClipboard } from "../../utils/clipboard";
 import { useOwnerWindow } from "../../utils/ownerDocument";
 import { trackArtifactViewerAction } from "./artifactAnalytics";
 import { useLoungeNamedHome } from "./artifactHomeWords";

@@ -12,12 +12,15 @@
 // /proc/<pid>/stat, `ps:<lstart>` elsewhere), so a reused pid is never shown
 // or touched. Stop is the daemon's group stop: SIGTERM to the job's group,
 // the grace, SIGKILL. The ledger is not rewritten here: the next daemon finds
-// the stopped jobs gone and records them exited.
+// the stopped jobs gone and records them exited. A job with a restart policy
+// (#proj-raft-computer:#166) keeps a launch spec next to its log; `stop --jobs`
+// removes every job's spec first, so neither a daemon still running nor the
+// next one starts it again (the daemon restarts only a job whose spec exists).
 
 import { execFile } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { parseProcJobLedger, PROC_JOB_LEDGER_FILE, type ProcJobLedgerEntry } from "@botiverse/raft-shared";
+import { parseProcJobLedger, PROC_JOB_LEDGER_FILE, procJobSpecPathSegments, type ProcJobLedgerEntry } from "@botiverse/raft-shared";
 
 /** The daemon's stop grace (`AGENT_STOP_KILL_GRACE_MS`) and how long a SIGKILL is waited for. */
 export const PROC_JOB_STOP_GRACE_MS = 10_000;
@@ -48,6 +51,8 @@ export interface ProcJobsDeps {
   sleep?: (ms: number) => Promise<void>;
   graceMs?: number;
   confirmMs?: number;
+  /** Removes a job's restart spec (#166); tests replace it. */
+  removeFile?: (file: string) => void;
 }
 
 function runText(command: string, args: string[]): Promise<string> {
@@ -78,7 +83,7 @@ export async function readProcJobIdentity(pid: number, platform: NodeJS.Platform
   }
 }
 
-function ledgerEntries(raftHome: string): ProcJobLedgerEntry[] {
+function ledgerEntriesByMachine(raftHome: string): Array<{ machineDir: string; job: ProcJobLedgerEntry }> {
   const machinesDir = join(raftHome, "machines");
   let machines: string[];
   try {
@@ -87,12 +92,36 @@ function ledgerEntries(raftHome: string): ProcJobLedgerEntry[] {
     return [];
   }
   return machines.flatMap((machine) => {
+    const machineDir = join(machinesDir, machine);
     try {
-      return parseProcJobLedger(readFileSync(join(machinesDir, machine, PROC_JOB_LEDGER_FILE), "utf8"));
+      return parseProcJobLedger(readFileSync(join(machineDir, PROC_JOB_LEDGER_FILE), "utf8")).map((job) => ({ machineDir, job }));
     } catch {
       return [];
     }
   });
+}
+
+function ledgerEntries(raftHome: string): ProcJobLedgerEntry[] {
+  return ledgerEntriesByMachine(raftHome).map((entry) => entry.job);
+}
+
+/**
+ * #166: remove the launch spec of every job a ledger names (running, exited,
+ * or about to be started again): with no spec, no daemon restarts it. The
+ * path is built only from the agent id and a valid job name.
+ */
+export function removeProcJobSpecs(raftHome: string, remove: (file: string) => void = (file) => rmSync(file, { force: true })): number {
+  let removed = 0;
+  for (const { machineDir, job } of ledgerEntriesByMachine(raftHome)) {
+    if (!job.restart) continue;
+    try {
+      remove(join(machineDir, ...procJobSpecPathSegments(job.agentId, job.name)));
+      removed += 1;
+    } catch {
+      // Gone already, or not ours to remove.
+    }
+  }
+  return removed;
 }
 
 /** The jobs still running on this Computer, oldest first. */
@@ -135,6 +164,8 @@ export async function stopRunningProcJobs(raftHome: string, deps: ProcJobsDeps =
   const graceMs = deps.graceMs ?? PROC_JOB_STOP_GRACE_MS;
   const confirmMs = deps.confirmMs ?? PROC_JOB_KILL_CONFIRM_MS;
   const result: StopProcJobsResult = { stopped: [], killed: [], unconfirmed: [] };
+  // Before any signal: a job stopped here is never started again by its restart policy.
+  if (platform !== "win32") removeProcJobSpecs(raftHome, deps.removeFile);
   const jobs = await listRunningProcJobs(raftHome, { ...deps, platform, readIdentity });
   await Promise.all(jobs.map(async (job) => {
     // The daemon starts each job as its own group's leader; otherwise only the pid.

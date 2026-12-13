@@ -666,6 +666,10 @@ function idTokenClaims(input: OidcIdTokenInput<OidcIdentity | OidcAccountIdentit
     aud: input.identity.clientId,
     iat: nowSeconds,
     exp: nowSeconds + input.expiresInSeconds,
+    // #proj-apps:#132: a random id per issued token, stored nowhere, so a
+    // relying party's audit can tell the same ID token presented twice
+    // (Stamp's custody check records iat + jti). Not a replay guard on our side.
+    jti: toBase64Url(randomBytes(16)),
     ...(input.nonce ? { nonce: input.nonce } : {}),
     ...profile,
     ...email,

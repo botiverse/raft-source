@@ -35,6 +35,9 @@ import {
   canWriteDedicatedAttachmentKeys,
   resetStorageForTests,
   setStorageTracer,
+  createS3BucketStorage,
+  isStorageRangeNotSatisfiableError,
+  isStorageTimeoutError,
 } from "./storageService";
 import { s3SocketPoolSaturationTotal } from "../metrics";
 import { readStreamPrefix } from "./attachmentPreviews/utils";
@@ -101,6 +104,50 @@ test("attachment presence probe uses object-specific GET errors and preserves un
     resetStorageForTests();
     for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
   }
+});
+
+test("S3 readRange gives up after the request timeout, on the request and on its body", async () => {
+  const previousTimeout = process.env.S3_REQUEST_TIMEOUT_MS;
+  const originalSend = S3Client.prototype.send;
+  let stall: "request" | "body" | null = null;
+  let destroyed = 0;
+  try {
+    process.env.S3_REQUEST_TIMEOUT_MS = "40";
+    (S3Client.prototype as unknown as { send: typeof originalSend }).send = (async (command: unknown, options?: { abortSignal?: AbortSignal }) => {
+      assert.ok(command instanceof GetObjectCommand);
+      assert.equal(command.input.Range, "bytes=0-3");
+      assert.ok(options?.abortSignal, "readRange passes an abort signal");
+      if (stall === "request") {
+        // The SDK rejects a send whose signal aborts.
+        return await new Promise((_, reject) => options.abortSignal!.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" }))));
+      }
+      if (stall === "body") {
+        return { Body: { transformToByteArray: () => new Promise<Uint8Array>(() => {}), destroy: () => { destroyed += 1; } } };
+      }
+      // More than asked for is cut to the range.
+      return { Body: { transformToByteArray: async () => new Uint8Array([1, 2, 3, 4, 5, 6]) } };
+    }) as typeof originalSend;
+    const storage = createS3BucketStorage({ endpoint: "https://s3.example.test", accessKeyId: "k", secretAccessKey: "s", bucket: "b" }) as unknown as Required<Pick<StorageBackend, "readRange">>;
+    assert.deepEqual([...(await storage.readRange("k", 0, 3))], [1, 2, 3, 4]);
+    for (const where of ["request", "body"] as const) {
+      stall = where;
+      const started = Date.now();
+      await assert.rejects(storage.readRange("k", 0, 3), (error: unknown) => isStorageTimeoutError(error));
+      assert.ok(Date.now() - started < 2_000, `${where} stall ends at the timeout`);
+    }
+    assert.equal(destroyed, 1, "a stalled body is destroyed");
+  } finally {
+    (S3Client.prototype as unknown as { send: typeof originalSend }).send = originalSend;
+    if (previousTimeout === undefined) delete process.env.S3_REQUEST_TIMEOUT_MS; else process.env.S3_REQUEST_TIMEOUT_MS = previousTimeout;
+  }
+});
+
+test("a range past the object's end is told apart from other storage failures", () => {
+  assert.equal(isStorageRangeNotSatisfiableError(Object.assign(new Error("x"), { name: "InvalidRange", $metadata: { httpStatusCode: 416 } })), true);
+  assert.equal(isStorageRangeNotSatisfiableError(Object.assign(new Error("x"), { name: "Unknown", $metadata: { httpStatusCode: 416 } })), true);
+  assert.equal(isStorageRangeNotSatisfiableError(Object.assign(new Error("x"), { name: "NoSuchKey", $metadata: { httpStatusCode: 404 } })), false);
+  assert.equal(isStorageRangeNotSatisfiableError(new Error("socket hang up")), false);
+  assert.equal(isStorageRangeNotSatisfiableError(null), false);
 });
 
 test("local attachment presence distinguishes ENOENT from permission and routing failures", async () => {

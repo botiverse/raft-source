@@ -15,11 +15,9 @@
 // `home_kind = 'conversation'` with a NULL `home_channel_id`), or homed in a
 // joint its server has left (disconnected, deleted its projection, or the
 // joint closed; no other server sees it then). Only its
-// author, the author agent's manager (the owner of a personal assistant,
-// otherwise its human creator) and the server's owners and admins see one,
-// by id; no list or search shows it (visibleHomesSql). The same people (an
-// author while it stands in the server, a live agent author's manager, the
-// owners and admins) may manage an object of their server: canManageObject
+// author and the server's owners and admins see one, by id; no list or
+// search shows it (visibleHomesSql). The same people (an author while it
+// stands in the server, the owners and admins) may manage an object of their server: canManageObject
 // (a guest may delete their own, never widen it).
 import { and, asc, eq, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import type { ServerId } from "@botiverse/raft-shared";
@@ -30,8 +28,6 @@ import { listedServerAgent } from "../services/agentMemberListPolicy";
 import { keptChannelsOf } from "../services/closedServerKeptChannels";
 import { appEnabledOn, appEnabledOnLiveServers, liveServers } from "./flags";
 import {
-  agentManagerOf as agentManagerOfService,
-  agentsManagedBy as agentsManagedByService,
   assertNeverViewActor,
   canActorsViewHomedObject,
   canAnonymousViewHomedObjects,
@@ -41,7 +37,6 @@ import {
   canView,
   canViewHomedObjects,
   homeMatchesServerAudience as homeMatchesServerAudienceService,
-  liveAssistantOwners as liveAssistantOwnersService,
   jointHomeProjections,
   jointHomeRecords,
   isFullMemberOfOwnServer as actorIsFullMemberOfOwnServer,
@@ -88,7 +83,7 @@ export function homeOf(row: HomeRow): ObjectHome {
  * (visibilityService.canViewHomedObjects): the viewer's server's objects by
  * their home, another server's only when public or homed in a joint the
  * viewer sees through its own server's projection. An orphan: its author,
- * the author agent's manager, the server's owners and admins. `executor`:
+ * the server's owners and admins. `executor`:
  * read inside the caller's transaction.
  */
 export function canViewHomes(viewer: ViewActor, objects: readonly HomedObject[], opts?: { executor?: DatabaseExecutor }): Promise<boolean[]> {
@@ -216,8 +211,6 @@ export async function closedServerJointObjectManagedBy(
     case "agent":
       actorType = actor.type;
       break;
-    case "delegated":
-      return null;
     default:
       return assertNeverViewActor(actor);
   }
@@ -535,8 +528,7 @@ export async function visibleHomes(viewer: ViewActor, opts: { appFlags: readonly
 
 /**
  * Whether the actor may manage an object of its own server (`widen`: move it
- * to a larger home; `delete`): its author, the manager of a live agent
- * author, the server's owners and admins, each while standing in the server;
+ * to a larger home; `delete`): its author, the server's owners and admins, each while standing in the server;
  * widening only by a non-guest member or a live agent, so a guest may delete
  * their own and never widen it; `moderate` (take it down, restore it) only
  * by the server's owners and admins (visibilityService.canManageHomedObject). Not
@@ -573,29 +565,6 @@ export function canManageObjectActionsWithStanding(
   opts?: { executor?: DatabaseExecutor },
 ): Promise<{ manages: boolean[]; fullMember: boolean }> {
   return canManageHomedObjectActionsWithStanding(actor, object, actions, opts);
-}
-
-/**
- * The person who manages a live agent of the server, by user id (the owner of
- * a personal assistant: the same rule as canManageObject's); null when it has
- * none (any agent that is not a personal assistant).
- */
-export function agentManagerOf(agent: { id: string; serverId: ServerId }, opts?: { executor?: DatabaseExecutor }): Promise<string | null> {
-  return agentManagerOfService(agent.id, agent.serverId, opts);
-}
-
-/**
- * agentManagerOf turned the other way: the live agents of the server a
- * person manages, by id (their personal assistant: canManageObject's manager
- * rule). One query.
- */
-export function agentsManagedBy(user: { id: string; serverId: ServerId }, opts?: { executor?: DatabaseExecutor }): Promise<string[]> {
-  return agentsManagedByService(user.id, user.serverId, opts);
-}
-
-/** Live personal assistants and their human owners (services/visibilityService liveAssistantOwners). */
-export function liveAssistantOwners(opts?: { serverId?: ServerId; executor?: DatabaseExecutor }): Promise<Array<{ agentId: string; serverId: ServerId; ownerUserId: string }>> {
-  return liveAssistantOwnersService(opts);
 }
 
 /**

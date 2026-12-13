@@ -162,20 +162,23 @@ test("an Artifact in a private conversation: only those who can see it, its home
   assert.equal((await call(app, mentionAudiencePaths.audience(), world.who.other, objectAudience(world.page))).status, 404, "other can't see it any more");
 });
 
-// Only its owner finds a personal assistant (agentFindableBy): on a server
-// home, where every live agent is offered, nobody else is offered it.
-test("another person's assistant is never offered; its owner is offered it", async ({ app, seed }) => {
+// A legacy personal-assistant row is findable by nobody (agentFindableBy): on
+// a server home, where every live agent is offered, nobody is offered it, not
+// even its former owner.
+test("a legacy personal assistant is never offered, not even to its former owner", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
-  const assistant = await createAgent(world.server.id, `mau-assistant-${label()}`, {
-    runtime: "external", model: "external", creatorType: "user", creatorId: world.other.id, kind: "personal_assistant",
+  // The "x" keeps the name off the reserved `-assistant-<digits>` form when the label is all digits.
+  const assistant = await createAgent(world.server.id, `mau-assistant-x${label()}`, {
+    runtime: "external", model: "external", creatorType: "user", creatorId: world.other.id,
   });
   await getDb().update(agents).set({ assistantOwnerUserId: world.other.id }).where(eq(agents.id, assistant.id));
   await setHome(world, world.page, { homeKind: "server", homeChannelId: null });
-  for (const viewer of [world.who.reader, world.who.owner]) {
-    assert.equal(set(await candidates(app, viewer, world.page)).has(agent(assistant.id)), false, "not offered to another person");
+  for (const viewer of [world.who.reader, world.who.owner, world.who.other]) {
+    assert.equal(set(await candidates(app, viewer, world.page)).has(agent(assistant.id)), false, "not offered to anyone");
     assert.deepEqual(keys(await candidates(app, viewer, world.page, assistant.name)), [], "not even by its handle");
   }
-  assert.ok(set(await candidates(app, world.who.other, world.page)).has(agent(assistant.id)), "its owner is offered it");
+  // Witness: a live plain agent of the server is offered on its server home.
+  assert.ok(set(await candidates(app, world.who.other, world.page)).has(agent(world.agentA.id)), "a plain agent is offered");
 });
 
 test("the one 404: can't see it, unknown, deleted, another app's id, another server's reader, the app off", async ({ app, seed }) => {

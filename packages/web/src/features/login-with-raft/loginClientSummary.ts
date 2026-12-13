@@ -9,6 +9,8 @@ export type LoginClientSummary = {
   description: string | null;
   homepageUrl: string | null;
   returnUrl: string | null;
+  /** Every return URL the App registered, `returnUrl` first; absent from older servers. */
+  returnUrls?: string[];
   logoUrl?: string | null;
   setupUrl?: string | null;
   setupDescription?: string | null;

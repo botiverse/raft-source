@@ -1,4 +1,4 @@
-import { fetch as undiciFetch, type Dispatcher } from "undici";
+import { fetch as undiciFetch, Headers as UndiciHeaders, type Dispatcher } from "undici";
 import { providerRequestFetch, type ProviderRequestObserver } from "./providerRequestFetch";
 import {
   buildDirectFetchDispatcher,
@@ -91,6 +91,76 @@ function isRequest(input: DaemonFetchInput): input is Request {
   return typeof Request !== "undefined" && input instanceof Request;
 }
 
+function toNativeHeaders(headers: unknown): Headers | null {
+  if (!headers || typeof headers !== "object") return null;
+  if (typeof globalThis.Headers !== "function" || headers instanceof globalThis.Headers) return null;
+  const candidate = headers as {
+    get?: unknown;
+    entries?: () => Iterable<unknown>;
+    getSetCookie?: () => unknown;
+  };
+  const isHeadersLike = headers instanceof UndiciHeaders
+    || (!Array.isArray(headers) && !(headers instanceof Map) && typeof candidate.get === "function" && typeof candidate.entries === "function");
+  if (!isHeadersLike || typeof candidate.entries !== "function") return null;
+  const native = new globalThis.Headers();
+  const rawSetCookies = typeof candidate.getSetCookie === "function" ? candidate.getSetCookie() : [];
+  const setCookies = Array.isArray(rawSetCookies)
+    ? rawSetCookies.filter((cookie): cookie is string => typeof cookie === "string")
+    : [];
+  for (const entry of candidate.entries()) {
+    if (!Array.isArray(entry) || typeof entry[0] !== "string" || typeof entry[1] !== "string") continue;
+    const [key, value] = entry;
+    if (key.toLowerCase() === "set-cookie" && setCookies.length > 0) continue;
+    try {
+      native.append(key, value);
+    } catch {
+      // Skip malformed wire headers that undici accepted on the socket but Fetch Headers rejects.
+    }
+  }
+  for (const cookie of setCookies) {
+    try {
+      native.append("set-cookie", cookie);
+    } catch {
+      // Skip malformed Set-Cookie header.
+    }
+  }
+  return native;
+}
+
+/**
+ * npm `undici`'s `fetch` returns an `undici.Response` whose `.headers` is an
+ * `undici.Headers`, not `globalThis.Headers`. Downstream SDKs (`@earendil-works/pi-ai`
+ * `retryProviderRequest`) check `error.headers instanceof Headers`; a cross-realm
+ * `undici.Headers` fails that check, silently disabling both `onErrorResponse`
+ * (`http_responses_seen=0`) and 408/409/429/5xx provider retries. Swap only
+ * `headers` (and re-apply on `clone()`) so body streaming, `url`, `redirected`,
+ * and null-body status handling stay intact on the underlying response.
+ */
+function normalizeUndiciResponse<T>(response: T): T {
+  if (!response || typeof response !== "object") return response;
+  try {
+    const target = response as { headers?: unknown; clone?: () => unknown };
+    const nativeHeaders = toNativeHeaders(target.headers);
+    if (!nativeHeaders) return response;
+    Object.defineProperty(target, "headers", {
+      value: nativeHeaders,
+      enumerable: true,
+      configurable: true,
+    });
+    if (typeof target.clone === "function") {
+      const originalClone = target.clone.bind(target);
+      Object.defineProperty(target, "clone", {
+        value: () => normalizeUndiciResponse(originalClone()),
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  } catch {
+    // Non-extensible / non-configurable or non-standard mock Response in tests: leave untouched.
+  }
+  return response;
+}
+
 /** undici 7 cannot parse a Node 26 native Request ("Failed to parse URL from [object Request]"). */
 function undiciFetchArgs(
   input: DaemonFetchInput,
@@ -164,6 +234,7 @@ export async function daemonFetch(
         ),
       }
     : withDaemonFetchProxy(input, init, env);
+  let rawResponse: Awaited<ReturnType<DaemonFetchFn>>;
   try {
     // A resolved Response (ANY status, including 4xx/5xx) means the dispatcher
     // worked at the transport layer — keep it cached.
@@ -172,10 +243,10 @@ export async function daemonFetch(
     // bytes (Maria empty/INVALID_JSON). Always call the same undici as the
     // dispatcher.
     const [url, undiciInit] = undiciFetchArgs(input, fetchInit);
-    return await daemonFetchImpl(
+    rawResponse = await daemonFetchImpl(
       url,
       undiciInit as Parameters<typeof undiciFetch>[1],
-    ) as unknown as Response;
+    );
   } catch (err) {
     // `fetch` rejected → transport / pre-response failure (no Response produced):
     // connect/tunnel/TLS reset, headers timeout, socket close. Evict the cached
@@ -197,7 +268,19 @@ export async function daemonFetch(
     }
     throw err;
   }
+  return normalizeUndiciResponse(rawResponse) as unknown as Response;
 }
+
+/**
+ * How long a model request may wait for the provider's response headers.
+ * Not the daemon's 30s pre-response default (proxy.ts), which bounds the
+ * daemon's own calls to the Server: a slow model with a large context can
+ * take longer than that to start answering, and the provider adapters carry
+ * their own, longer request timeouts (Mistral's is 60s). 10 minutes matches
+ * the provider SDKs' default request timeout, so this only catches a request
+ * nothing else would end. Connecting and the proxy tunnel keep the 30s bound.
+ */
+export const PROVIDER_HEADERS_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * Build a fetch implementation owned by one provider session. Its proxy route
@@ -223,6 +306,7 @@ export function createProviderHttpClient(
       // Provider responses can be long-lived streams. Pi owns request and idle
       // cancellation; undici must not impose its default body-idle deadline.
       bodyTimeoutMs: 0,
+      headersTimeoutMs: PROVIDER_HEADERS_TIMEOUT_MS,
     });
     return requestOptions
       ? providerRequestFetch(transport, input, init, { ...requestOptions, provider })
@@ -236,7 +320,7 @@ export function createProviderHttpClient(
       if (disposed) return;
       disposed = true;
       for (const targetUrl of targetUrls) {
-        evictIsolatedFetchDispatcher(targetUrl, isolationKey, proxyEnv, undefined, 0);
+        evictIsolatedFetchDispatcher(targetUrl, isolationKey, proxyEnv, PROVIDER_HEADERS_TIMEOUT_MS, 0);
       }
       targetUrls.clear();
     },

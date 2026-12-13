@@ -20,9 +20,40 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
-function renderLink() {
-  return render(<TestIntlProvider><ConnectedAppUrlLink url={HOME} label="apps.example.test" /></TestIntlProvider>);
+function renderLink(variant?: "button") {
+  return render(<TestIntlProvider><ConnectedAppUrlLink url={HOME} label="apps.example.test" variant={variant} /></TestIntlProvider>);
 }
+
+test("the head's button (an installed App's Open {site}) is the same link: a new tab on the web, the request in the host shell", () => {
+  const web = __setEmbedModeForTests({ embedded: false, shell: "web" });
+  try {
+    const view = renderLink("button");
+    const link = view.getByRole("link", { name: /^apps\.example\.test/u });
+    assert.equal(link.tagName, "A");
+    assert.equal(link.getAttribute("target"), "_blank");
+    assert.equal(link.getAttribute("href"), HOME);
+    assert.ok(view.queryByTestId("connected-app-url-copy") === null, "no Copy link on the web");
+  } finally {
+    web();
+    cleanup();
+  }
+  const host = __setEmbedModeForTests({ embedded: true, shell: "host" });
+  const before = window.location.pathname + window.location.search;
+  try {
+    const view = renderLink("button");
+    const link = view.getByRole("link", { name: /^apps\.example\.test/u });
+    assert.equal(link.getAttribute("target"), null, "no new window");
+    assert.equal(link.getAttribute("href"), `#host=open-external&to=${encodeURIComponent(HOME)}`, "the href is the request, never the App's URL");
+    assert.equal(view.container.querySelector(`a[href^="http"]`) === null, true, "no anchor in the DOM points at the site");
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    link.dispatchEvent(click);
+    assert.equal(click.defaultPrevented, true, "the WebView stays on Raft's page");
+    assert.equal(window.location.pathname + window.location.search, before);
+    assert.ok(view.getByTestId("connected-app-url-copy"), "Copy link for an App that ignores the request");
+  } finally {
+    host();
+  }
+});
 
 test("on the web, the homepage opens in a new tab as before, with no Copy link", () => {
   const restore = __setEmbedModeForTests({ embedded: false, shell: "web" });

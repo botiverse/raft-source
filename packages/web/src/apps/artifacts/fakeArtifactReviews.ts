@@ -1,6 +1,7 @@
 import {
   ARTIFACT_DRAFT_MAX_PER_ARTIFACT,
   ARTIFACT_DRAFT_TTL_DAYS,
+  ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX,
   asArtifactCommentDraftId,
   asArtifactReviewId,
   currentTimeMs,
@@ -13,6 +14,7 @@ import type {
   ArtifactCommentPart,
   ArtifactId,
   ArtifactReviewDraftSent,
+  ArtifactReviewDraftSummary,
   ArtifactReviewId,
   ArtifactReviewRejected,
   ArtifactWebCommentInput,
@@ -90,12 +92,13 @@ export function resetFakeArtifactReviews(): void {
 
 export function createFakeReviewRoutes(deps: {
   ensureVisible: (id: ArtifactId) => void;
+  titleOf: (id: ArtifactId) => string | null;
   commentsOf: (id: ArtifactId) => ArtifactComment[];
   checkedComment: (id: ArtifactId, input: ArtifactWebCommentInput) => ArtifactCommentPart[];
   nextCommentId: () => ArtifactCommentId;
 }): Pick<
   ArtifactSource,
-  "reviewDrafts" | "createReviewDraft" | "editReviewDraft" | "deleteReviewDraft" | "sendReviewDraft" | "discardReviewDrafts" | "submitReview"
+  "reviewDraftSummaries" | "reviewDrafts" | "createReviewDraft" | "editReviewDraft" | "deleteReviewDraft" | "sendReviewDraft" | "discardReviewDrafts" | "submitReview"
 > {
   function liveParent(id: ArtifactId, replyTo: ArtifactCommentId): ArtifactComment {
     const parent = deps.commentsOf(id).find((c) => c.id === replyTo && !c.deletedAt);
@@ -104,6 +107,30 @@ export function createFakeReviewRoutes(deps: {
   }
 
   return {
+    async reviewDraftSummaries() {
+      const summaries: ArtifactReviewDraftSummary[] = [];
+      for (const [id] of drafts) {
+        const title = deps.titleOf(id);
+        if (title === null) continue;
+        const list = draftsOf(id);
+        if (list.length === 0) continue;
+        let latest = list[0]!;
+        for (const item of list) {
+          if (Date.parse(item.updatedAt) >= Date.parse(latest.updatedAt)) latest = item;
+        }
+        summaries.push({
+          artifactId: id,
+          title,
+          draftCount: list.length,
+          latestBody: latest.body,
+          latestHasImages: Boolean(latest.images && latest.images.length > 0),
+          updatedAt: latest.updatedAt,
+        });
+      }
+      summaries.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || a.artifactId.localeCompare(b.artifactId));
+      const hasMore = summaries.length > ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX;
+      return { drafts: hasMore ? summaries.slice(0, ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX) : summaries, hasMore };
+    },
     async reviewDrafts(id) {
       deps.ensureVisible(id);
       return { drafts: [...draftsOf(id)] };

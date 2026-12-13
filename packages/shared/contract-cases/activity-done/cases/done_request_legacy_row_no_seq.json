@@ -1,0 +1,33 @@
+{
+  "formatVersion": 1,
+  "id": "done_request_legacy_row_no_seq",
+  "rule": "done_request",
+  "title": "A row from an older server (no doneFrontierSeq): Done sends no seq at all",
+  "why": "The older server resolves its own latest; sending the display seq would be the #29 units mismatch.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxStore.ts (markDone)",
+      "packages/web/src/store/inboxActivityWrites.ts (markDoneOnServer)"
+    ],
+    "app": [
+      "botiverse/mobile#3247 (Done request with the storage frontier)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "channel",
+      "id": "channel-1"
+    }
+  },
+  "steps": [],
+  "expect": {
+    "request": {
+      "method": "POST",
+      "path": "/api/channels/inbox/done",
+      "body": {
+        "channelId": "channel-1"
+      }
+    }
+  }
+}

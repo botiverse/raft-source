@@ -631,6 +631,7 @@ it("phone Share sheet handles #host=share-link, navigator.share (success, cross-
   rectSpy.mockRestore();
 });
 
+// shortcut-test: artifact-find
 it("⋮ menu omits Find in page and Share file on both standalone page and side viewer while Ctrl+F / ⌘F still opens find (#408)", async () => {
   const canShareStub = vi.fn(() => true);
   const shareStub = vi.fn(async () => {});

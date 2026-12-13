@@ -129,3 +129,22 @@ test("corrupt or unavailable storage falls back without throwing", () => {
   assert.deepEqual(readDeviceThemePreferences(unavailable), DEFAULT_APP_THEME_PREFERENCES);
   assert.equal(writeDeviceThemePreferences(DEFAULT_APP_THEME_PREFERENCES, unavailable), false);
 });
+
+test("a throwing window.localStorage getter falls back to defaults without throwing", () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const blockedWindow = {};
+  Object.defineProperty(blockedWindow, "localStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("denied", "SecurityError");
+    },
+  });
+  (globalThis as { window?: unknown }).window = blockedWindow;
+  try {
+    assert.deepEqual(readDeviceThemePreferences(), DEFAULT_APP_THEME_PREFERENCES);
+    assert.equal(writeDeviceThemePreferences(DEFAULT_APP_THEME_PREFERENCES), false);
+  } finally {
+    if (originalWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});

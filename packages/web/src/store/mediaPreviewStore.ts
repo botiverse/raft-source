@@ -12,6 +12,8 @@ export type MediaPreviewKind = "html" | "video" | "audio";
 
 export type MediaPreviewCommentContext = {
   parentMessage: Pick<Message, "id" | "channelId" | "senderId" | "senderType">;
+  /** The message's permalink: a video's "Copy link to this moment" adds the attachment and the time to it. */
+  messageLink?: string;
 };
 
 export type MediaPreviewEntry = {

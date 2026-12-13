@@ -44,7 +44,6 @@ function render(item: InboxItem, { arrive = false } = {}) {
       markRead: vi.fn() as never,
       nav: { toThreadMessage } as never,
       openContentSlot: openContentSlot as never,
-      openTaskConversation: vi.fn() as never,
       openThread: openThread as never,
       visibleItems: [item],
     });

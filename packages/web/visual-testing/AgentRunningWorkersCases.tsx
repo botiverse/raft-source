@@ -4,6 +4,9 @@ import { AgentActivityInfo } from "../src/components/agent/channelMemberParts";
 import { ChannelMemberRow } from "../src/components/channel/ChannelMemberList";
 import { AvatarOriginCorner } from "../src/components/member/MemberLabelParts";
 import { AgentStatusBadge } from "../src/features/agent/AgentStatusBadge";
+import { PanelTitle } from "@botiverse/raft-ui";
+import { ActivityMutedBadge } from "../src/features/channel/ActivityMutedBadge";
+import { AgentConversationHeading } from "../src/features/channel/AgentConversationHeading";
 import { AgentDMStatus } from "../src/features/channel/AgentDMStatus";
 import { MemberRowName } from "../src/features/channel/MemberRowName";
 import { MembersAgentGroup } from "../src/features/members/MembersAgentList";
@@ -143,14 +146,21 @@ function ProfileChips() {
   );
 }
 
-/** The DM head's name row as ChatPanel lays it out for an agent DM: the name, then AgentDMStatus. */
+/**
+ * The DM head as ChatPanel lays it out for an agent DM: the name, AgentDMStatus and, when the DM's Activity is
+ * muted, the bell, in AgentConversationHeading with who can see it after them. All texts share one baseline
+ * and the bell is centred on the row (#proj-raft-ui:#335); the case is wider than md so the head is one line.
+ */
 function DmHeaders() {
   return (
-    <div className="flex w-[420px] flex-col">
-      {[BUSY, FREE].map((row) => (
-        <div key={row.id} className="flex h-12 items-center gap-2 border-b border-border px-4">
-          <span className="truncate text-body-strong text-foreground">{row.displayName}</span>
-          <AgentDMStatus agentId={row.id} />
+    <div className="flex w-[640px] flex-col">
+      {[{ row: BUSY, muted: false }, { row: FREE, muted: false }, { row: FREE, muted: true }].map(({ row, muted }) => (
+        <div key={`${row.id}-${muted}`} className="flex h-12 items-center gap-2 border-b border-border px-4">
+          <AgentConversationHeading agentName={row.displayName ?? row.name} side="private">
+            <PanelTitle render={<span className="min-w-0 truncate" />}>{row.displayName ?? row.name}</PanelTitle>
+            <AgentDMStatus agentId={row.id} />
+            {muted ? <ActivityMutedBadge /> : null}
+          </AgentConversationHeading>
         </div>
       ))}
     </div>

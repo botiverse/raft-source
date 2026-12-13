@@ -1,3 +1,4 @@
+import type { MouseEvent as ReactMouseEvent } from "react";
 import type { ArtifactCard, ArtifactDashboardAllCounts, ArtifactDashboardConversation, ArtifactDashboardHome, ArtifactWebDashboardAll } from "@botiverse/raft-shared";
 
 import type { ArtifactDashboardView } from "./artifactDashboardPrefs";
@@ -71,8 +72,8 @@ export interface AllState {
 
 export type DashboardLayout = ArtifactDashboardView;
 
-/** `index`: the row's place in the list, where focus goes back to when the viewer closes. */
-export type OpenRow = (card: ArtifactCard, from: HTMLElement, index: number) => void;
+/** `index`: the row's place in the list, where focus goes back to when the viewer closes; `event` hands raw clicks to `openObject`. */
+export type OpenRow = (card: ArtifactCard, from: HTMLElement, index: number, event?: ReactMouseEvent<HTMLElement>) => void;
 
 /** The list's reads (ArtifactsDashboard's useAllArtifacts). */
 export interface AllArtifacts {

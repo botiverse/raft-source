@@ -44,6 +44,7 @@ export function AgentUsageDayBars({
   selected,
   onSelect,
   formatTokens,
+  figuresInLegend = false,
 }: {
   days: UsageDay[];
   withCacheReads: boolean;
@@ -51,6 +52,12 @@ export function AgentUsageDayBars({
   selected: string | null;
   onSelect: (day: string | null) => void;
   formatTokens: (tokens: number) => string;
+  /**
+   * A phone's Members usage card (#proj-o11y:#63): no readout line over the
+   * bars (cut short at 390px); each kind's tokens in the legend instead, the
+   * range's or the shown day's, wrapping as the legend does.
+   */
+  figuresInLegend?: boolean;
 }) {
   const { formatMessage, formatDate } = useIntl();
   const [hover, setHover] = useState<number | null>(null);
@@ -122,6 +129,9 @@ export function AgentUsageDayBars({
     else if (right > element.scrollLeft + element.clientWidth - FADE_PAD) element.scrollLeft = right - element.clientWidth + FADE_PAD;
   }, [picked, slot]);
 
+  const shownAmount = (kind: UsageSeriesKey) => (shown === null
+    ? days.reduce((sum, day) => sum + value(day.sums, kind), 0)
+    : value(days[shown]!.sums, kind));
   const kindFigures = (amountOf: (kind: UsageSeriesKey) => number) => kinds
     .map((kind) => formatMessage({ id: "agent.usage.readoutKind" }, { kind: kindLabel(kind), tokens: formatTokens(amountOf(kind)) }))
     .join(formatMessage({ id: "agent.usage.readoutSeparator" }));
@@ -232,17 +242,32 @@ export function AgentUsageDayBars({
 
   return (
     <div className="flex flex-col gap-2" data-testid="agent-usage-chart">
-      <div className="min-h-[18px] truncate font-mono text-mono-meta text-foreground-muted" aria-live="polite" data-testid="agent-usage-readout">
-        {readout}
-      </div>
+      {figuresInLegend ? null : (
+        <div className="min-h-[18px] truncate font-mono text-mono-meta text-foreground-muted" aria-live="polite" data-testid="agent-usage-readout">
+          {readout}
+        </div>
+      )}
       {scrolls ? (
         <ScrollArea ref={scroller} orientation="horizontal" fade trigger="hover" style={scrollStyle} data-testid="agent-usage-chart-scroll">
           {svg}
         </ScrollArea>
       ) : svg}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-foreground-muted">
+      <div
+        className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-foreground-muted"
+        aria-live={figuresInLegend ? "polite" : undefined}
+        data-testid="agent-usage-legend"
+      >
+        {figuresInLegend && shownDay ? <span className="sr-only">{dayName(shownDay.day)}</span> : null}
         {kinds.slice().reverse().map((kind) => (
-          <span key={kind} className="inline-flex items-center gap-1.5"><UsageSwatch kind={kind} />{kindLabel(kind)}</span>
+          <span key={kind} className="inline-flex items-center gap-1.5" data-kind={kind}>
+            <UsageSwatch kind={kind} />
+            {kindLabel(kind)}
+            {figuresInLegend ? (
+              <span className="font-mono text-foreground tabular-nums" data-testid="agent-usage-legend-tokens">
+                {shownDay?.noData ? dash : formatTokens(shownAmount(kind))}
+              </span>
+            ) : null}
+          </span>
         ))}
         {hasPartial ? <span className="text-foreground-hint">{formatMessage({ id: "agent.usage.partialLegend" })}</span> : null}
       </div>

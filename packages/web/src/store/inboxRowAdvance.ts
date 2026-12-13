@@ -2,7 +2,6 @@
 import type { ActivityRowState } from "@botiverse/raft-shared";
 import { isRetractedMessage } from "../components/message/delegatedMessage";
 import type { DelegatedByWire } from "../components/message/delegatedMessage";
-import { skippedRereadFrontiers } from "./inboxInPlaceUnread";
 import type { ChannelInboxItem, InboxItem, ThreadInboxItem } from "./inboxStore";
 import type { Message } from "./messageStore";
 
@@ -44,11 +43,11 @@ export function advancedRow(row: ConversationRow, message: Message, seq: string)
   } satisfies ChannelInboxItem;
 }
 
-/** The frontiers move with the display seq when they were at it (as step 3b's skipped re-read). */
+/** The frontiers move with the display seq when they were at it, so a Done or a read hold covers the new message, as after a re-read. */
 export function movedFrontiers(row: ConversationRow, seq: string): Partial<ConversationRow> {
   const shown = row.latestActivitySeq;
   if (row.readStateLatestActivitySeq !== shown || (row.doneFrontierSeq !== undefined && row.doneFrontierSeq !== shown)) return {};
-  return skippedRereadFrontiers(row, seq);
+  return { readStateLatestActivitySeq: seq, ...(row.doneFrontierSeq !== undefined ? { doneFrontierSeq: seq } : {}) };
 }
 
 export function unreadFields(before: ConversationRow, after: ActivityRowState, messageId: string): Partial<ConversationRow> {

@@ -145,8 +145,8 @@ test("the × shows only where the server says the card can be closed, to who may
     assert.equal(hasClose(renderCard(cardMetadata({ answererCanClose: true, state })).container), false, state);
     cleanup();
   }
-  // Past the deadline the server served (it ran out while the page was open).
-  assert.equal(hasClose(renderCard(cardMetadata({ answererCanClose: true, expiresAt: "2001-01-01T00:00:00.000Z" })).container), false);
+  // Past the deadline the server served: its expiry is soft (#triage:#763), so it can still be closed, as answered.
+  assert.equal(hasClose(renderCard(cardMetadata({ answererCanClose: true, expiresAt: "2001-01-01T00:00:00.000Z" })).container), true);
   cleanup();
   // Another type of card never has it.
   const create = { type: "channel:create", name: "launch" } as const;
@@ -157,7 +157,8 @@ test("the × shows only where the server says the card can be closed, to who may
   seed(ADA);
   const other = renderCard(cardMetadata({ answererCanClose: true }));
   assert.equal(hasClose(other.container), false);
-  assert.equal(statusLine(other.container), "Waiting for Mei Lin to answer.");
+  // The action row names whom it waits on, so the line says only the time left (questionCardFrame.behavior.test.tsx).
+  assert.match(statusLine(other.container) ?? "", /^[\d,]+ days left$/);
   other.unmount();
   // A card asked of anyone: whoever may answer it may close it.
   assert.equal(hasClose(renderCard(cardMetadata({ answererCanClose: true }, { ...ACTION, addressee: { kind: "anyone" } })).container), true);
@@ -173,6 +174,10 @@ test("closing waits for the same Undo as an answer: nothing is sent while it wai
   fireEvent.click(closeButton(container)!);
   // "Closed · Undo" takes the ×'s place; the card is not answered meanwhile.
   assert.match(undoRow(container) ?? "", /^Closed.*Undo$/, "the Undo row is shown");
+  // #710 item 14: Undo is the step on "Closed": an outline Button right after it, no dot between.
+  const undoButton = card.getByRole("button", { name: "Undo" });
+  assert.ok(undoButton.className.split(" ").includes("border-line-strong"), "Undo is an outline Button");
+  assert.ok(container.querySelector("[data-question-submit-dot]") === null, "no dot between the state and its step");
   assert.equal(hasClose(container), false);
   assert.equal(container.querySelector("[data-question-submit-status]")?.textContent, "Closed", "said aloud");
   for (const radio of card.getAllByRole("radio")) assert.equal(radio.getAttribute("aria-disabled"), "true");

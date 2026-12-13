@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { openTestApp } from "../test/integration/app";
 import { getDb } from "../db/index";
-import { announcements, oauthAccessTokens, users } from "../db/schema";
+import { announcements, oauthAccessTokens, userAnnouncementDismissals, users } from "../db/schema";
 import { verifyToken } from "../middleware/auth";
 import * as announcementService from "../services/announcementService";
 import { createOAuthClient } from "../services/oauthService";
@@ -489,7 +489,7 @@ test("authorized operator identity still gets 404 for every removed announcement
 });
 
 
-test("targeted API validates context, rejects spoofed membership and keeps recipient IDs private", async ({ app }) => {
+test("targeted API validates context, rejects spoofed membership for delivery and keeps recipient IDs private", async ({ app }) => {
   const member = await createVerifiedUser("ann-member@slock.test");
   const outsider = await createVerifiedUser("ann-outsider@slock.test");
   const server = await createServer("Announcement context", `ann-context-${randomUUID()}`, member.id);
@@ -504,8 +504,50 @@ test("targeted API validates context, rejects spoofed membership and keeps recip
   const data = await (await request(memberToken, `?server_id=${server.id}`)).json();
   assert.equal(data.announcements[0].id, row.id);
   assert.equal("audience" in data.announcements[0], false);
-  const denied = await fetch(`${app.baseUrl}/api/announcements/${row.id}/dismiss?server_id=${server.id}`, { method: "POST", headers: { Authorization: `Bearer ${outsiderToken}` } });
-  assert.equal(denied.status, 404);
+  // A dismissal is a fact about the reader (#triage:#689): an outsider's dismissal
+  // records but changes nothing for anyone in the audience.
+  const outsiderDismiss = await fetch(`${app.baseUrl}/api/announcements/${row.id}/dismiss?server_id=${server.id}`, { method: "POST", headers: { Authorization: `Bearer ${outsiderToken}` } });
+  assert.equal(outsiderDismiss.status, 200);
+  const stillDelivered = await (await request(memberToken, `?server_id=${server.id}`)).json();
+  assert.deepEqual(stillDelivered.announcements.map((item: { id: string }) => item.id), [row.id], "the member in the audience still gets it");
+  assert.equal((await fetch(`${app.baseUrl}/api/announcements/${row.id}/dismiss?server_id=bad`, { method: "POST", headers: { Authorization: `Bearer ${memberToken}` } })).status, 400, "server_id is still validated");
+});
+
+test("dismissing from another Server, after the end, or from an unmatched client records the read", async ({ app }) => {
+  const user = await createVerifiedUser("ann-dismiss-reader@slock.test");
+  const serverA = await createServer("Dismiss A", `ann-dismiss-a-${randomUUID()}`, user.id);
+  const serverB = await createServer("Dismiss B", `ann-dismiss-b-${randomUUID()}`, user.id);
+  const [targeted, ended] = await getDb().insert(announcements).values([
+    { title: "A only", pages: [{ body: "A" }], status: "published", startsAt: new Date("2026-01-01"), audience: validateAnnouncementAudience({ type: "server_members", serverIds: [serverA.id] }) },
+    { title: "Ended", pages: [{ body: "E" }], status: "published", startsAt: new Date("2026-01-01"), endsAt: new Date(Date.now() - 1_000) },
+  ]).returning();
+  const token = await tokenForHuman(user.email);
+  const dismiss = (id: string, query = "") => fetch(`${app.baseUrl}/api/announcements/${id}/dismiss${query}`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+  const fromB = await dismiss(targeted.id, `?server_id=${serverB.id}`);
+  assert.equal(fromB.status, 200);
+  assert.deepEqual(await fromB.json(), { ok: true });
+  assert.equal((await dismiss(ended.id)).status, 200, "a click just after the end still records");
+  const recorded = await getDb().select().from(userAnnouncementDismissals).where(eq(userAnnouncementDismissals.userId, user.id));
+  assert.deepEqual(recorded.map((row) => row.announcementId).sort(), [targeted.id, ended.id].sort());
+  const active = await (await fetch(`${app.baseUrl}/api/announcements/active?server_id=${serverA.id}`, { headers: { Authorization: `Bearer ${token}` } })).json();
+  assert.deepEqual(active.announcements, [], "the read carries back to Server A");
+});
+
+test("draft, deleted, expired, scheduled and unknown ids all refuse dismissal with the same 404 body", async ({ app }) => {
+  const user = await createVerifiedUser("ann-dismiss-404s@slock.test");
+  const token = await tokenForHuman(user.email);
+  const rows = await getDb().insert(announcements).values([
+    { title: "Draft", pages: [{ body: "D" }], status: "draft", startsAt: new Date("2026-01-01") },
+    { title: "Deleted", pages: [{ body: "X" }], status: "draft", startsAt: new Date("2026-01-01"), deletedAt: new Date() },
+    { title: "Expired", pages: [{ body: "Ex" }], status: "expired", startsAt: new Date("2026-01-01"), endsAt: new Date("2026-02-01") },
+    { title: "Scheduled", pages: [{ body: "S" }], status: "published", startsAt: new Date(Date.now() + 24 * 60 * 60_000) },
+  ]).returning();
+  for (const id of [...rows.map((row) => row.id), randomUUID()]) {
+    const res = await fetch(`${app.baseUrl}/api/announcements/${id}/dismiss`, { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+    assert.equal(res.status, 404, id);
+    assert.deepEqual(await res.json(), { error: "Announcement not found", code: "announcement_not_found", errorCode: "announcement_not_found" });
+  }
+  assert.deepEqual(await getDb().select().from(userAnnouncementDismissals).where(eq(userAnnouncementDismissals.userId, user.id)), []);
 });
 
 test("client-targeted announcements follow the request User-Agent and never block unfiltered ones", async ({ app }) => {
@@ -525,7 +567,6 @@ test("client-targeted announcements follow the request User-Agent and never bloc
   assert.deepEqual(await active("Raft/1.16.1+11601001 (Android 36; release)"), [global.id], "an older filtered row does not block a newer one");
   assert.deepEqual(await active("Mozilla/5.0 (Linux; Android 14; SM-S918B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Mobile Safari/537.36"), [global.id]);
   const dismiss = (userAgent: string) => fetch(`${app.baseUrl}/api/announcements/${stuck.id}/dismiss`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "User-Agent": userAgent } });
-  assert.equal((await dismiss("Raft/1.16.1+11601001 (Android 36; release)")).status, 404);
-  assert.equal((await dismiss(stuckUa)).status, 200);
+  assert.equal((await dismiss("Raft/1.16.1+11601001 (Android 36; release)")).status, 200, "a client that no longer matches still records the read");
   assert.deepEqual(await active(stuckUa), [global.id]);
 });

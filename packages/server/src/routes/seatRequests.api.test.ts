@@ -13,16 +13,19 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 
 import { and, eq } from "drizzle-orm";
+import { vi } from "vitest";
 import type { Server as SocketServer } from "socket.io";
-import { PRO_AGENT_SEAT_BLOCK_SIZE, PRO_SEAT_ADD_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { PRO_AGENT_SEAT_BLOCK_SIZE, PRO_SEAT_ADD_FEATURE_FLAG_KEY, asServerId } from "@botiverse/raft-shared";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { actionCards, channelHumans, channels, featureFlags, inboxNotificationFacts, messages, productEvents, serverInvites, serverMembers, servers, subscriptions, users } from "../db/schema";
 import { createAgent } from "../services/agentService";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
-import { findOrCreateUserDM, listDMChannels } from "../services/channelService";
+import { createChannel, findOrCreateUserDM, listDMChannels } from "../services/channelService";
 import { createServer } from "../services/serverService";
-import { completeUpgradeRequests, sweepExpiredSeatRequests } from "../services/seatRequestService";
+import { completeUpgradeRequests, sweepExpiredSeatRequests, sweepUpgradeCardsOnPaidServers } from "../services/seatRequestService";
+import { postServerBuiltActionCard } from "../services/actionCardsService";
+import { agentActionCardStatus } from "../services/actionCardAgentStatus";
 import { seedBoundGuest } from "../test/guestFixture";
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
@@ -635,6 +638,130 @@ test("a member's open Pro request is done once the server is on Pro, and they're
   const [reply] = await replies(messageId);
   assert.equal(reply?.content, `Seat Requests is no longer on the Free plan, @${member.name}; your request for Pro is done.`);
   await assertMentions(reply!.id, member.id, owner.id);
+});
+
+/** An agent's `plan:upgrade` offer in a new channel of the server, as prepare posts it (requester: the agent). */
+async function agentUpgradeCard(serverId: string, agentId: string, gate: "history_30d" | "general" = "history_30d") {
+  const channel = await createChannel(serverId, `upgrade-${randomUUID().slice(0, 8)}`);
+  const { messageId } = await postServerBuiltActionCard({
+    serverId: asServerId(serverId),
+    requesterAgentId: agentId,
+    channelId: channel.id,
+    action: { type: "plan:upgrade", reason: "You asked for last quarter's notes, which are older than 30 days.", gate },
+  });
+  return { messageId, channelId: channel.id };
+}
+
+/** Records every `emit` made through `io.to(room)`: the room, the event and the message id. */
+function recordEmits(io: SocketServer) {
+  const emitted: Array<{ room: string; event: string; id: unknown }> = [];
+  const originalTo = io.to.bind(io);
+  vi.spyOn(io, "to").mockImplementation((room) => {
+    const operator = originalTo(room);
+    return new Proxy(operator, {
+      get(target, key) {
+        if (key === "emit") {
+          return (event: string, payload: { id?: unknown } | undefined) => {
+            emitted.push({ room: String(room), event, id: payload?.id });
+            return target.emit(event, payload);
+          };
+        }
+        const value = Reflect.get(target, key) as unknown;
+        return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+  });
+  return emitted;
+}
+
+test("once the server is paid every open upgrade card on it is done, an agent's offer as well as a person's request (#triage:#760)", async ({ app }) => {
+  const { owner, member, server } = await seedWorld();
+  await getDb().delete(subscriptions).where(eq(subscriptions.serverId, server.id));
+  const agent = await createAgent(server.id, "upgrade-offerer", { runtime: "claude" });
+  // A person's request, which the plan change always closed, and two agent
+  // offers in other conversations, which it left open.
+  const res = await call(app.baseUrl, member.email, server.id, "/actions/upgrade-requests", { ownerUserId: owner.id, reason: "I need more agents." });
+  const { messageId: personCard } = await res.json() as { messageId: string };
+  const offer = await agentUpgradeCard(server.id, agent.id);
+  const generalOffer = await agentUpgradeCard(server.id, agent.id, "general");
+  // An offer already ended stays as it is.
+  const closed = await agentUpgradeCard(server.id, agent.id);
+  const closedAt = new Date("2026-01-02T03:04:05.000Z");
+  await getDb().update(actionCards).set({ state: "expired", updatedAt: closedAt }).where(eq(actionCards.messageId, closed.messageId));
+  // Another paid server's open offer is not this server's.
+  const elsewhereOwner = await seedUser("elsewhere-owner");
+  const elsewhere = await createServer("Elsewhere", `elsewhere-${randomUUID().slice(0, 8)}`, elsewhereOwner.id);
+  const elsewhereAgent = await createAgent(elsewhere.id, "elsewhere-offerer", { runtime: "claude" });
+  const elsewhereOffer = await agentUpgradeCard(elsewhere.id, elsewhereAgent.id);
+  await setSeats(elsewhere.id, elsewhereOwner.id, 3);
+
+  const { io, orchestrator } = realtime(app);
+  assert.equal(await completeUpgradeRequests(io, server.id, orchestrator), 0, "still Free: nothing ends");
+  for (const id of [personCard, offer.messageId, generalOffer.messageId]) assert.equal((await card(id)).row.state, "prepared");
+
+  await setSeats(server.id, owner.id, 3);
+  const emitted = recordEmits(io);
+  try {
+    assert.equal(await completeUpgradeRequests(io, server.id, orchestrator), 3);
+    for (const id of [personCard, offer.messageId, generalOffer.messageId]) {
+      const { row, metadata } = await card(id);
+      assert.equal(row.state, "executed", id);
+      assert.ok(row.executedAt, "when it ended");
+      assert.equal(row.executedByUserId, null, "nobody pressed it");
+      assert.equal(metadata.state, "executed", "the carrier's card too");
+    }
+    // Open clients see the agents' cards end without a reload.
+    for (const { messageId, channelId } of [offer, generalOffer]) {
+      assert.ok(emitted.some((e) => e.room === `channel:${channelId}` && e.event === "message:updated" && e.id === messageId), `message:updated for ${messageId}`);
+    }
+    // The agent reads its card as ended by the payment, not by a press.
+    const status = agentActionCardStatus((await card(offer.messageId)).metadata);
+    assert.equal(status?.state, "done");
+    assert.equal(status?.sentence, "The server moved to a paid plan.");
+    assert.equal(status?.endedBy, null);
+    // The person who asked is told; an agent's offer has nobody to tell.
+    assert.equal((await replies(personCard)).length, 1);
+    assert.deepEqual(await replies(offer.messageId), []);
+    const untouched = await card(closed.messageId);
+    assert.equal(untouched.row.state, "expired");
+    assert.equal(untouched.row.updatedAt.toISOString(), closedAt.toISOString());
+    assert.equal((await card(elsewhereOffer.messageId)).row.state, "prepared", "another server's card is not touched");
+
+    // A repeat (another webhook for the same payment) ends nothing and tells nobody again.
+    emitted.length = 0;
+    assert.equal(await completeUpgradeRequests(io, server.id, orchestrator), 0);
+    assert.deepEqual(emitted, []);
+    assert.equal((await replies(personCard)).length, 1);
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+test("the hourly sweep closes open upgrade cards a paid server was left with, and none on a Free one", async ({ app }) => {
+  const { owner, server } = await seedWorld();
+  await setSeats(server.id, owner.id, 6);
+  // Paid already, projected on the row as billing does, with an offer no plan change will ever reach.
+  await getDb().update(servers).set({ plan: "pro" }).where(eq(servers.id, server.id));
+  const agent = await createAgent(server.id, "stale-offerer", { runtime: "claude" });
+  const stale = await agentUpgradeCard(server.id, agent.id);
+  const freeOwner = await seedUser("free-owner");
+  const free = await createServer("Still Free", `still-free-${randomUUID().slice(0, 8)}`, freeOwner.id);
+  const freeAgent = await createAgent(free.id, "free-offerer", { runtime: "claude" });
+  const freeOffer = await agentUpgradeCard(free.id, freeAgent.id);
+
+  const { io, orchestrator } = realtime(app);
+  const emitted = recordEmits(io);
+  try {
+    assert.ok(await sweepUpgradeCardsOnPaidServers(io, orchestrator) >= 1, "the shared test DB may hold other paid servers' cards");
+    assert.ok(emitted.some((e) => e.room === `channel:${stale.channelId}` && e.event === "message:updated" && e.id === stale.messageId));
+  } finally {
+    vi.restoreAllMocks();
+  }
+  assert.equal((await card(stale.messageId)).row.state, "executed");
+  assert.equal((await card(stale.messageId)).metadata.state, "executed");
+  assert.equal((await card(freeOffer.messageId)).row.state, "prepared", "a Free server's offer stays open");
+  await sweepUpgradeCardsOnPaidServers(io, orchestrator);
+  assert.equal((await card(stale.messageId)).row.state, "executed");
 });
 
 test("an open request past its time doesn't stand in for a new one; expiry clears the message too", async ({ app }) => {

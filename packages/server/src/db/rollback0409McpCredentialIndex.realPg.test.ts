@@ -14,8 +14,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import {
@@ -62,8 +61,7 @@ test("0409 rollback helper: restore re-enables the pre-0409 upsert, refuses on s
   });
   await client.connect();
 
-  const db = drizzle(client);
-  await runMigrationPhases(MIGRATIONS, (_phase, folder) => migrate(db, { migrationsFolder: folder }));
+  await runMigrationPhases(MIGRATIONS, (_phase, folder) => migrateRealPgTestDatabase({ client, connectionString: url.toString() }, folder));
 
   // Seed two Apps with one Connection each. FK targets (servers, managed_mcp_servers) are
   // irrelevant to the index, so FK triggers are off for this session. Unique indexes are not

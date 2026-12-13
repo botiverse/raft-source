@@ -20,11 +20,12 @@
  *   place before it there (mergeKeptRailPlaces), first when nothing is, so
  *   an older client's reorder keeps the person's own spot for them.
  * - An App's place (`app:<clientId>`) is returned only while the App is one
- *   the person can open from the rail: usableInstalledApps (enabled, actively
+ *   the person can open from the rail: usableAppOrigins (enabled, actively
  *   installed here, the viewer a member, no account-mode App for a guest),
- *   with a homepage a tab may open (appTabOrigin), and the viewer not a
- *   guest. Otherwise it is left out of what is read, not deleted: it comes
- *   back, in its place, when the App does.
+ *   with a web entry (its homepage, on an origin the App proved and no other
+ *   App here proved too: serverAppOrigins), and the viewer not a guest. A
+ *   homepage alone is only an intro link. Otherwise it is left out of what is
+ *   read, not deleted: it comes back, in its place, when the App does.
  * - A save keeps an App hidden for a while (Kirby, PR #16682; one rule,
  *   Tenny): a stored App key hidden at read is merged back into the list the
  *   client sent (withKeptRailPlaces) when an installation record for
@@ -40,8 +41,13 @@
  *   carry only the filtered list.
  * - `placeableApps`: every App a write would accept for this viewer now
  *   (railPlaceApps, the one rule), in it or not, for a client's picker. Empty
- *   for a guest. App changes (install, pause, uninstall) push nothing; a
- *   client sees them on its next read of the sidebar order.
+ *   for a guest. When it may have changed for a server (an App installed,
+ *   paused or resumed, removed or deleted, its homepage, name or icon
+ *   changed, a server-local App created) the server's room gets
+ *   `rail_places:apps_changed` (`{ serverId }` only, no App named;
+ *   listChangedRealtime.ts, held to it by listChangedWriters.contract.test.ts),
+ *   and a client reads the sidebar order again. The places lists themselves
+ *   are not pushed for it: each member's read filters them.
  * - A write is the whole list. Unknown keys, search, repeats and Apps that
  *   don't qualify now are refused, not dropped.
  * - A saved list is what the person picked: a built-in place added in a
@@ -76,19 +82,51 @@
  *   already bound it to the mobile built-ins plus the usable Apps. A partial list is accepted and stored as sent (an
  *   older phone app doesn't know places added later); the read appends what
  *   it lacks. A hidden App stored and not sent is merged back where it was
- *   (withKeptMobileRailPlaces: the same installation-record and non-guest
+ *   (mobileRailPlacesToStore: the same installation-record and non-guest
  *   rule as withKeptRailPlaces). A guest has no Apps on it.
+ * - `mobileBarCount` (#proj-mobile:#455, #456, #463): how many of the list,
+ *   from the first, the person put in the phone's bottom bar (the rest are
+ *   under the server tab): their choice, a whole number from
+ *   RAIL_MOBILE_BAR_MIN to RAIL_PLACES_MAX, or null: never saved here (read
+ *   as RAIL_MOBILE_BAR_DEFAULT, 4). The server holds only that choice, kept
+ *   and returned as stored: it encodes no device's bar size (RAIL_PLACES_MAX
+ *   is a sanity bound only). Each client clamps it to its own bar when it
+ *   draws it (Android's App up to 5, an iPhone 4) and never writes it back
+ *   because of a read; a change or reset from elsewhere shows as a new
+ *   `mobilePlacesVersion`, not as a different value or a missing one. Until
+ *   #463 the server refused anything over 4, a device's display size, so a
+ *   one-slot UI change needed a server release, and an older client that
+ *   read a count it didn't know as null snapped the bar back. Stored with the list,
+ *   in the same value of server_members.mobile_rail_places, under its
+ *   version: a write that leaves a count stores `{ places, barCount }`
+ *   (StoredMobileRailPlaces; `places` null: the list never saved or reset);
+ *   one with no count stores the plain key array (or null) as before, so no
+ *   row changes shape until a phone sets a count, and a server version from
+ *   before it (a rolling deploy, a rollback), which reads anything but an
+ *   array as never saved, keeps reading everyone else's list (Tenny). The
+ *   read takes either shape (an array: barCount null). One value because together they are one thing, the
+ *   phone's bar layout, and a write changes them under one version; and no
+ *   column of its own, since server_members is published to RisingWave and
+ *   a new column waited on the RW081 window (Tenny, #proj-mobile:#456).
+ *   RisingWave reads nothing of the places, so the value's shape is ours. A
+ *   PATCH may carry it with or without `mobilePlaces`, always with
+ *   `mobilePlacesVersion`; stale, the same 409, whose body carries it too, as
+ *   do the read and `mobile_places:updated`. Refused (rail_places_invalid):
+ *   anything but such a whole number or null; null resets it. A reset of the
+ *   list (`mobilePlaces: null`) resets it too, unless the same request sets
+ *   it. A tablet's rail doesn't read it.
  *
  * Retiring a built-in place (either list): a retired id must be accepted and
  * dropped on write, never refused, so an older client's reorder that still
  * sends it doesn't fail; only misspelt or garbage keys are refused. A stored
  * retired id is already dropped at read (it is not a known key any more). The
- * desktop list retired `code` (RETIRED_RAIL_PLACE_IDS); the phone list has
- * retired none, so `code` there is refused as unknown.
+ * desktop list retired `code` and `assistant` (RETIRED_RAIL_PLACE_IDS); the
+ * phone list has retired none, so either there is refused as unknown.
  */
 import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   RAIL_KEPT_PLACE_IDS,
+  RAIL_MOBILE_BAR_MIN,
   RAIL_MOBILE_PLACE_IDS,
   RAIL_PLACES_MAX,
   RETIRED_RAIL_PLACE_IDS,
@@ -102,7 +140,7 @@ import {
 import type { RailMobilePlace, RailMobilePlaceKey, RailPlace, RailPlaceApp, RailPlaceKey } from "@botiverse/raft-shared";
 import { getDb } from "../db";
 import { oauthClientInstalls, serverMembers, users } from "../db/schema";
-import { appTabOrigin, usableInstalledApps } from "./installedAppOrigins";
+import { usableAppOrigins } from "./installedAppOrigins";
 
 export interface MemberRailPlaces {
   /** The whole list, Chat and Activity where the person put them. */
@@ -115,6 +153,8 @@ export interface MemberRailPlaces {
   /** The phone-and-tablet list, always complete (mobileRailPlaces). */
   mobilePlaces: RailMobilePlace[];
   mobilePlacesVersion: number;
+  /** How many of mobilePlaces, from the first, the person put in the phone's bottom bar, as stored (each phone shows at most its own bar's size); null: never saved (read as 4). */
+  mobileBarCount: number | null;
 }
 
 /**
@@ -123,9 +163,17 @@ export interface MemberRailPlaces {
  */
 export async function railPlaceApps(serverId: string, userId: string): Promise<Map<string, RailPlaceApp>> {
   const apps = new Map<string, RailPlaceApp>();
-  for (const row of await usableInstalledApps(serverId, userId)) {
-    if (row.viewerRole === "guest" || !row.homepageUrl || !appTabOrigin(row.homepageUrl)) continue;
-    apps.set(row.id, { clientId: row.id, name: row.name, iconUrl: row.logoUrl ?? null, homepageUrl: row.homepageUrl });
+  const usable = await usableAppOrigins(serverId, userId);
+  if (usable.viewerRole === "guest") return apps;
+  for (const app of usable.apps) {
+    if (!app.webEntry) continue;
+    apps.set(app.id, {
+      clientId: app.id,
+      name: app.name,
+      iconUrl: app.logoUrl,
+      monochromeIconUrl: app.monochromeIconUrl,
+      homepageUrl: app.webEntry,
+    });
   }
   return apps;
 }
@@ -136,10 +184,28 @@ function storedRailPlaceKeys(raw: unknown): RailPlaceKey[] | null {
   return [...new Set(raw.map(canonicalRailPlaceKey).filter((key): key is RailPlaceKey => key !== null))];
 }
 
-/** The stored phone-and-tablet list's known keys, canonical, once each; null when nothing is saved here. */
-function storedMobileRailPlaceKeys(raw: unknown): RailMobilePlaceKey[] | null {
-  if (!Array.isArray(raw)) return null;
-  return [...new Set(raw.map(canonicalRailMobilePlaceKey).filter((key): key is RailMobilePlaceKey => key !== null))];
+/**
+ * What server_members.mobile_rail_places holds since #proj-mobile:#456: the
+ * list (null: never saved, or reset) and the phone's bar count with it.
+ */
+export interface StoredMobileRailPlaces {
+  places: RailMobilePlaceKey[] | null;
+  barCount: number | null;
+}
+
+/**
+ * The stored phone-and-tablet value, read: `{ places, barCount }`, or a plain
+ * key array (a row written before the count; barCount null). Known keys only,
+ * canonical, once each; places null when nothing is saved here.
+ */
+function storedMobileRailPlaces(raw: unknown): StoredMobileRailPlaces {
+  const keysOf = (value: unknown) => (Array.isArray(value)
+    ? [...new Set(value.map(canonicalRailMobilePlaceKey).filter((key): key is RailMobilePlaceKey => key !== null))]
+    : null);
+  if (Array.isArray(raw)) return { places: keysOf(raw), barCount: null };
+  if (!raw || typeof raw !== "object") return { places: null, barCount: null };
+  const record = raw as Record<string, unknown>;
+  return { places: keysOf(record.places), barCount: isMobileBarCount(record.barCount) ? record.barCount : null };
 }
 
 /** `apps` by name, then clientId: placeableApps' order, and the order the mobile read appends Apps in. */
@@ -218,13 +284,30 @@ export async function loadMemberRailPlaces(serverId: string, userId: string): Pr
   const stored = storedRailPlaceKeys(row.railPlaces);
   const desktopPlaces = hydrateRailPlaces(stored ? withRailKeptPlaces(stored) : railPlacesFromAccountOrder(row.accountOrder), apps);
   const placeableApps = appsByName(apps);
+  const mobile = storedMobileRailPlaces(row.mobileRailPlaces);
   return {
     desktopPlaces,
     places: desktopPlaces.filter((place) => !isRailKeptPlaceId(place.key)),
     placesVersion: Number(row.railPlacesVersion) || 0,
     placeableApps,
-    mobilePlaces: mobileRailPlaces(storedMobileRailPlaceKeys(row.mobileRailPlaces), apps, placeableApps),
+    mobilePlaces: mobileRailPlaces(mobile.places, apps, placeableApps),
     mobilePlacesVersion: Number(row.mobileRailPlacesVersion) || 0,
+    mobileBarCount: mobile.barCount,
+  };
+}
+
+/** A bar count the server keeps: a whole number from RAIL_MOBILE_BAR_MIN to RAIL_PLACES_MAX (a sanity bound, not any device's bar size). */
+function isMobileBarCount(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= RAIL_MOBILE_BAR_MIN && (value as number) <= RAIL_PLACES_MAX;
+}
+
+/** A PATCH's `mobileBarCount`: a whole number from RAIL_MOBILE_BAR_MIN to RAIL_PLACES_MAX, or null to reset it. */
+export function parseMobileBarCountInput(raw: unknown): { ok: true; count: number | null } | { ok: false; refusal: RailPlacesInputRefusal } {
+  if (raw === null) return { ok: true, count: null };
+  if (isMobileBarCount(raw)) return { ok: true, count: raw };
+  return {
+    ok: false,
+    refusal: { code: "rail_places_invalid", error: `mobileBarCount must be a whole number from ${RAIL_MOBILE_BAR_MIN} to ${RAIL_PLACES_MAX}, or null` },
   };
 }
 
@@ -339,29 +422,45 @@ export async function withKeptRailPlaces(
   return mergeKeptRailPlaces(keys, stored, keep);
 }
 
+/** A write of the phone-and-tablet list and/or the phone's bar count; undefined leaves each as it is stored. */
+export interface MobileRailPlacesWrite {
+  /** The keys (null = back to the default); undefined: the list as stored. */
+  keys?: RailMobilePlaceKey[] | null;
+  /** The bar count (null = never saved); undefined: as stored, except that a reset of the list (keys null) resets it too. */
+  barCount?: number | null;
+}
+
 /**
- * The phone-and-tablet list to store for a save of `keys` at
- * `expectedVersion`: `keys` as sent (a partial list stays partial) with the
- * member's stored App keys hidden at read merged back where they are stored
- * (mergeKeptRailPlaces), under withKeptRailPlaces' rule (an installation
- * record on this server, not a guest). No place is forced in. "stale" when
- * what is stored is not at `expectedVersion`; the write still carries the
- * version condition.
+ * The value to store for `write` at `expectedVersion` (StoredMobileRailPlaces):
+ * the keys as sent (a partial list stays partial) with the member's stored App
+ * keys hidden at read merged back where they are stored (mergeKeptRailPlaces),
+ * under withKeptRailPlaces' rule (an installation record on this server, not a
+ * guest), or the stored list when the write carries none; the count as sent,
+ * else as stored (a reset of the list resets it). No place is forced in.
+ * `apps` (railPlaceApps) is read only for a list sent. "stale" when what is
+ * stored is not at `expectedVersion`; the write still carries the version
+ * condition, which catches a change after this read.
  */
-export async function withKeptMobileRailPlaces(
+export async function mobileRailPlacesToStore(
   serverId: string,
   userId: string,
-  keys: RailMobilePlaceKey[],
-  apps: ReadonlyMap<string, RailPlaceApp>,
+  write: MobileRailPlacesWrite,
+  apps: () => Promise<ReadonlyMap<string, RailPlaceApp>>,
   expectedVersion: number,
-): Promise<RailMobilePlaceKey[] | "stale"> {
+): Promise<StoredMobileRailPlaces | "stale"> {
   const [member] = await getDb().select({ mobileRailPlaces: serverMembers.mobileRailPlaces, version: serverMembers.mobileRailPlacesVersion, role: serverMembers.role }).from(serverMembers)
     .where(and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, userId)));
-  if (!member) return keys;
-  if (member.version !== expectedVersion) return "stale";
-  const saved = storedMobileRailPlaceKeys(member.mobileRailPlaces);
-  if (!saved) return keys;
-  return mergeKeptRailPlaces(keys, saved, await keptHiddenApps(serverId, member.role, saved, keys, apps));
+  const saved = storedMobileRailPlaces(member?.mobileRailPlaces);
+  if (member && member.version !== expectedVersion) return "stale";
+  let places = saved.places;
+  if (write.keys === null) places = null;
+  else if (write.keys !== undefined) {
+    places = member && saved.places
+      ? mergeKeptRailPlaces(write.keys, saved.places, await keptHiddenApps(serverId, member.role, saved.places, write.keys, await apps()))
+      : write.keys;
+  }
+  const barCount = write.barCount !== undefined ? write.barCount : write.keys === null ? null : saved.barCount;
+  return { places, barCount };
 }
 
 /**
@@ -396,10 +495,20 @@ export function railPlacesUpdateColumns(keys: RailPlaceKey[] | null): Pick<typeo
   };
 }
 
-/** The columns updateMemberSidebarOrder sets for a phone-and-tablet list write; the version bump is in SQL. */
-export function mobileRailPlacesUpdateColumns(keys: RailMobilePlaceKey[] | null): Pick<typeof serverMembers.$inferInsert, "mobileRailPlaces" | "mobileRailPlacesVersion"> {
+/** A phone-and-tablet write as updateMemberSidebarOrder takes it: the value to store (mobileRailPlacesToStore), at its version. */
+export interface MobileRailPlacesUpdate {
+  stored: StoredMobileRailPlaces;
+  expectedVersion: number;
+}
+
+/**
+ * The columns updateMemberSidebarOrder sets for a phone-and-tablet write; the version bump is in SQL. With no count
+ * the list is stored as it always was (the key array, or null), so a server from before the count still reads it;
+ * `{ places, barCount }` only once a count is set.
+ */
+export function mobileRailPlacesUpdateColumns(stored: StoredMobileRailPlaces): Pick<typeof serverMembers.$inferInsert, "mobileRailPlaces" | "mobileRailPlacesVersion"> {
   return {
-    mobileRailPlaces: keys,
+    mobileRailPlaces: stored.barCount === null ? stored.places : { places: stored.places, barCount: stored.barCount },
     mobileRailPlacesVersion: sql`${serverMembers.mobileRailPlacesVersion} + 1` as unknown as number,
   };
 }

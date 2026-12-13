@@ -17,9 +17,11 @@
 // again later rather than remembered as no place. Lookups wait for the
 // sidebar's lists (they place most keys at once) and run three at a time.
 
+import type { ArtifactId } from "@botiverse/raft-shared";
 import { create } from "zustand";
 import api from "../api/client";
 import { useChannelStore } from "../store/channelStore";
+import { MESSAGE_EDIT_DRAFT_PREFIX } from "../store/draftStorage";
 import { findStoredChannel } from "../store/storedChannel";
 import { useTaskStore } from "../store/taskStore";
 import type { Task } from "../store/taskStore";
@@ -31,12 +33,13 @@ export type DraftRouteKind = "channel" | "dm";
 export type DraftPlace =
   | { kind: "channel"; channelId: string; routeKind: DraftRouteKind }
   | { kind: "thread"; parentChannelId: string; parentMessageId: string; parentRouteKind: DraftRouteKind }
-  | { kind: "task"; taskId: string; parentChannelId: string; parentRouteKind: DraftRouteKind };
+  | { kind: "task"; taskId: string; parentChannelId: string; parentRouteKind: DraftRouteKind }
+  | { kind: "artifact"; artifactId: ArtifactId; title: string; draftCount: number; hasImagesOnly?: boolean };
 
 const PENDING_THREAD_PREFIX = "pending-thread:";
 const PENDING_TASK_PREFIX = "pending-thread:task:";
 /** Keys a composer keeps that name no conversation. */
-const NOT_CONVERSATION_PREFIXES = ["forward-note:", "artifact-share-note:", "artifact-link-send-note:", "attachment-comment:", "send-prompt:"];
+const NOT_CONVERSATION_PREFIXES = ["forward-note:", "artifact-share-note:", "artifact-link-send-note:", "attachment-comment:", "send-prompt:", MESSAGE_EDIT_DRAFT_PREFIX];
 
 /** A draft key that names a conversation (not a dialog's note or an attachment's comments). */
 export function isConversationDraftKey(key: string): boolean {

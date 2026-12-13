@@ -9,12 +9,32 @@
  * opening a Postgres transaction (the dispatcher does it before the channel
  * writer fence). An unreadable badge is `undefined`: the push goes out
  * without one and the device keeps its current badge.
+ *
+ * Versioning (badge single-source-of-truth contract §2–§3): every badge
+ * carries `computedAt`, the Server process clock (epoch ms) read BEFORE the
+ * membership and RisingWave reads, so a computation that read older data can
+ * never carry the later stamp; and per server `readSeq`, the person's read
+ * revision read in the same RisingWave statement as the Activity total
+ * (getActivityUnreadTotalsBatch). Object Activity is read from Postgres and
+ * does not lag, so it adds nothing to `readSeq`.
+ *
+ * The triggering message (badge contract §1.4, "Alert badge"): RisingWave
+ * lags Postgres, so when a phone alert's badge is read the alert's own
+ * message is usually not in the total yet (production: an alert's badge was
+ * low in 71% of iOS / 93% of Android alerts, by exactly 1 in 90% of those).
+ * The dispatcher passes that message as the user's `trigger`; the same
+ * RisingWave statement that reads the totals says whether its snapshot
+ * already counts it (triggerOutcome), and if not, the badge adds it. When
+ * that cannot be told (the person has no Activity row there in the snapshot)
+ * it reads again a few times within the alert's head start, and failing that
+ * the badge is unreadable (`badge_omitted_reason=rw_behind`): the phone keeps
+ * its own number rather than getting one that is low.
  */
 import { and, inArray, ne } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../../db/index";
 import { serverMembers } from "../../db/schema";
 import { getRedis, isRedisAvailable } from "../../redis";
-import { getActivityUnreadTotalsBatch } from "../channelService";
+import { getActivityUnreadTotalsBatch, type ActivityTriggerSnapshot } from "../channelService";
 import { objectActivityUnreadBatch } from "../objectActivity";
 
 export const NOTIFICATION_BADGE_MAX = 9_999;
@@ -24,8 +44,12 @@ const LAST_BADGE_TTL_SECONDS = 3 * 24 * 60 * 60;
 
 /** One user's badge: the total and each notifying server's term (servers at `none` are absent). */
 export interface NotificationBadge {
+  /** Server process clock (UTC epoch ms) read before the reads this badge was computed from. */
+  computedAt: number;
   total: number;
   byServer: ReadonlyMap<string, number>;
+  /** Each notifying server's read revision (0: no read mutation yet); same keys as byServer. */
+  readSeqByServer: ReadonlyMap<string, number>;
 }
 
 /** The term of one server (`serverBadge`): 0 when it is at `none` or unknown. */
@@ -33,21 +57,120 @@ export function serverBadgeOf(badge: NotificationBadge | undefined, serverId: st
   return badge === undefined ? undefined : badge.byServer.get(serverId) ?? 0;
 }
 
-/** Per-server Activity unread (rows + object rows) for these servers of one user. */
-export type BadgeLoader = (userId: string, serverIds: readonly string[]) => Promise<ReadonlyMap<string, number>>;
+/** The read revision of one server (`readSeq`): 0 when it is at `none` or has none. */
+export function serverReadSeqOf(badge: NotificationBadge | undefined, serverId: string): number | undefined {
+  return badge === undefined ? undefined : badge.readSeqByServer.get(serverId) ?? 0;
+}
 
-const defaultBadgeLoader: BadgeLoader = async (userId, serverIds) => {
-  const terms = new Map<string, number>();
+/**
+ * The versioned fields a phone push carries beside `badge` (contract §6):
+ * `computedAt` and the triggering server's `serverBadge` and `readSeq`.
+ * Empty when the badge is unreadable (the push goes without a badge).
+ */
+export function pushBadgeFields(badge: NotificationBadge | undefined, serverId: string): PushBadgeFields {
+  if (badge === undefined) return {};
+  return {
+    computedAt: badge.computedAt,
+    serverBadge: serverBadgeOf(badge, serverId),
+    readSeq: serverReadSeqOf(badge, serverId),
+  };
+}
+
+export interface PushBadgeFields {
+  computedAt?: number;
+  serverBadge?: number;
+  readSeq?: number;
+}
+
+// The full snapshot body lives in badgeSnapshot.ts (no imports), so the
+// realtime event can build it without loading the badge's read graph.
+export { badgeSnapshotBody, type NotificationBadgeSnapshot } from "./badgeSnapshot";
+
+/**
+ * One server's term as a loader reads it: the count, and the read revision
+ * read with it; on the trigger's server, what that same read saw of the
+ * trigger (absent: the source does not lag, the count already has it).
+ */
+export type BadgeTerm = { count: number; readSeq: number; trigger?: ActivityTriggerSnapshot };
+
+/**
+ * The message a phone alert is for, for one receiver: its server, its
+ * conversation as Activity keys it (`targetId`) and seq, and what it adds to
+ * that receiver's Activity unread once counted (`unread`, 1; the dispatcher
+ * passes no trigger when it adds nothing).
+ */
+export interface BadgeTrigger {
+  serverId: string;
+  targetId: string;
+  seq: number;
+  unread: number;
+}
+
+/**
+ * What a read saw of the trigger:
+ * - `counted`: the total already has it (or the source does not lag);
+ * - `read`: not in yet, but the person had read past it: it will add nothing;
+ * - `added`: not in yet and unread: the badge adds `unread`;
+ * - `excluded`: not in yet, but the person's Activity row there is one the
+ *   totals never count (mention-only, or taken back out: below a parent they
+ *   cannot see, cut off by an online conversion): it will add nothing;
+ * - `unknown`: not in yet and the person has no Activity row there in that
+ *   snapshot (Done, not subscribed, a row RisingWave has not built yet): what
+ *   it will add cannot be told from this read.
+ */
+export type BadgeTriggerOutcome = "counted" | "read" | "added" | "excluded" | "unknown";
+
+/**
+ * Decided from ONE snapshot (the statement that read the total), so a message
+ * is never both in the total and added: `targetLatestSeq >= seq` means the
+ * total of that very snapshot counts it (every view of one RisingWave
+ * statement is read at the same epoch).
+ *
+ * The one way this errs is low, never high: the check is the conversation's
+ * NEWEST seq, so if a later message of the same conversation reached the
+ * snapshot before the trigger did (two sends committing out of seq order),
+ * the trigger reads as counted while it is not, and the badge is 1 low, as it
+ * was before this correction. It can never add a message the total has.
+ */
+export function triggerOutcome(snapshot: ActivityTriggerSnapshot | undefined, trigger: Pick<BadgeTrigger, "seq">): BadgeTriggerOutcome {
+  if (snapshot === undefined) return "counted";
+  if (snapshot.targetLatestSeq !== null && snapshot.targetLatestSeq >= trigger.seq) return "counted";
+  if (snapshot.rowLastReadSeq !== null) return snapshot.rowLastReadSeq >= trigger.seq ? "read" : "added";
+  return snapshot.rowExcluded ? "excluded" : "unknown";
+}
+
+/**
+ * Per-server Activity unread (rows + object rows) for these servers of one
+ * user, with each server's read revision, and with a trigger, what the read
+ * saw of it (BadgeTerm.trigger on its server). A bare number is a count with
+ * readSeq 0 (test loaders).
+ */
+export type BadgeLoader = (
+  userId: string,
+  serverIds: readonly string[],
+  trigger?: BadgeTrigger,
+) => Promise<ReadonlyMap<string, number | BadgeTerm>>;
+
+const defaultBadgeLoader: BadgeLoader = async (userId, serverIds, trigger) => {
+  const terms = new Map<string, BadgeTerm>();
   if (serverIds.length === 0) return terms;
   const inputs = serverIds.map((serverId) => ({ serverId }));
   const [totals, objects] = await Promise.all([
-    getActivityUnreadTotalsBatch(inputs, userId),
+    getActivityUnreadTotalsBatch(inputs, userId, {
+      withReadSeq: true,
+      ...(trigger ? { trigger: { serverId: trigger.serverId, targetId: trigger.targetId, seq: trigger.seq } } : {}),
+    }),
     objectActivityUnreadBatch(inputs, userId).catch(() => new Map<string, number>()),
   ]);
   for (const serverId of serverIds) {
     const activity = totals.get(serverId)?.totalUnreadCount ?? 0;
     const object = objects.get(serverId) ?? 0;
-    terms.set(serverId, (Number.isFinite(activity) && activity > 0 ? activity : 0) + (Number.isFinite(object) && object > 0 ? object : 0));
+    const seen = totals.get(serverId)?.trigger;
+    terms.set(serverId, {
+      count: (Number.isFinite(activity) && activity > 0 ? activity : 0) + (Number.isFinite(object) && object > 0 ? object : 0),
+      readSeq: totals.get(serverId)?.readSeq ?? 0,
+      ...(seen ? { trigger: seen } : {}),
+    });
   }
   return terms;
 };
@@ -62,16 +185,68 @@ function clampBadge(value: number): number {
   return Math.min(NOTIFICATION_BADGE_MAX, Math.max(0, Number.isFinite(value) ? Math.floor(value) : 0));
 }
 
+function cleanReadSeq(value: number): number {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+/** Test-only: the clock computedAt is read from (null restores Date.now). */
+let badgeClock: () => number = () => Date.now();
+export function __setNotificationBadgeClockForTests(clock: (() => number) | null): void {
+  badgeClock = clock ?? (() => Date.now());
+}
+
+/**
+ * Reads again when the trigger's outcome is `unknown`: at most this many more
+ * reads, this far apart, so the last one still lands inside the dispatcher's
+ * 250 ms alert head start (BADGE_HEAD_START_MS) on a typical ~40 ms read.
+ */
+export const BADGE_TRIGGER_RECHECKS = 2;
+export const BADGE_TRIGGER_RECHECK_MS = 60;
+const defaultRecheckSleep = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+let recheckSleep: (ms: number) => Promise<void> = defaultRecheckSleep;
+/** Test-only: the wait between rechecks (null restores the timer). */
+export function __setNotificationBadgeRecheckSleepForTests(sleep: ((ms: number) => Promise<void>) | null): void {
+  recheckSleep = sleep ?? defaultRecheckSleep;
+}
+
+/**
+ * Why an alert went without a badge (contract §8 `badge_omitted_reason`):
+ * `rw_behind` on purpose (the trigger stayed unknown), `load_error` when the
+ * read failed, `load_timeout` when it was not ready within the dispatcher's
+ * head start (set by the dispatcher, never here).
+ */
+export type BadgeOmittedReason = "rw_behind" | "load_error" | "load_timeout";
+
+/** How a user's badge read went beyond its number: the trigger and any rechecks (telemetry). */
+export interface BadgeLoadDetail {
+  trigger?: BadgeTriggerOutcome;
+  /** Time spent reading again for an `unknown` trigger (contract §8 `recompute_wait_ms`). */
+  recomputeWaitMs?: number;
+  /** Set when the badge is undefined on purpose (the trigger stayed unknown). */
+  omittedReason?: BadgeOmittedReason;
+}
+
+export interface LoadNotificationBadgesOptions {
+  /** Per user, the message their phone alert is for (dispatcher); others get the plain badge. */
+  triggers?: ReadonlyMap<string, BadgeTrigger>;
+}
+
 /** Badge of each user (undefined = unreadable). One membership query for all of them. */
 export async function loadNotificationBadges(
   userIds: readonly string[],
   executor: DatabaseExecutor = getDb(),
   /** Called as each user's badge is ready (the dispatcher attaches badges as they come). */
-  onEach?: (userId: string, badge: NotificationBadge | undefined) => void,
+  onEach?: (userId: string, badge: NotificationBadge | undefined, detail: BadgeLoadDetail) => void,
+  options: LoadNotificationBadgesOptions = {},
 ): Promise<Map<string, NotificationBadge | undefined>> {
   const result = new Map<string, NotificationBadge | undefined>();
   const unique = [...new Set(userIds)];
   if (unique.length === 0) return result;
+  // Read before the membership and RisingWave reads (contract §3): the stamp
+  // is never later than the data it versions, so a badge computed from older
+  // rows can never carry the newer stamp. Shared by the batch: an earlier
+  // stamp is only more conservative.
+  const computedAt = badgeClock();
   const memberships = await executor
     .select({ userId: serverMembers.userId, serverId: serverMembers.serverId })
     .from(serverMembers)
@@ -87,25 +262,68 @@ export async function loadNotificationBadges(
     while (next < unique.length) {
       const userId = unique[next++]!;
       const serverIds = serversByUser.get(userId) ?? [];
+      // A trigger on a server at `none` (or one the person left) adds nothing:
+      // that server is not in the badge at all.
+      const requested = options.triggers?.get(userId);
+      const trigger = requested && requested.unread > 0 && serverIds.includes(requested.serverId) ? requested : undefined;
+      const detail: BadgeLoadDetail = {};
       try {
-        const terms = await badgeLoader(userId, serverIds);
-        const byServer = new Map<string, number>();
-        let total = 0;
-        for (const serverId of serverIds) {
-          const term = clampBadge(terms.get(serverId) ?? 0);
-          byServer.set(serverId, term);
-          total += term;
+        let terms = await badgeLoader(userId, serverIds, trigger);
+        let outcome = trigger ? triggerOutcomeOf(terms, trigger) : undefined;
+        if (outcome === "unknown") {
+          // Read again (one whole statement each time, so the outcome and the
+          // total stay one snapshot) while RisingWave catches up.
+          const started = Date.now();
+          for (let attempt = 0; attempt < BADGE_TRIGGER_RECHECKS && outcome === "unknown"; attempt++) {
+            await recheckSleep(BADGE_TRIGGER_RECHECK_MS);
+            terms = await badgeLoader(userId, serverIds, trigger);
+            outcome = triggerOutcomeOf(terms, trigger!);
+          }
+          detail.recomputeWaitMs = Math.max(0, Date.now() - started);
         }
-        result.set(userId, { total: clampBadge(total), byServer });
+        if (outcome !== undefined) detail.trigger = outcome;
+        if (outcome === "unknown") {
+          // Still not in, and what it will add cannot be told: no number
+          // rather than a low one (the phone keeps its own badge).
+          detail.omittedReason = "rw_behind";
+          result.set(userId, undefined);
+        } else {
+          const byServer = new Map<string, number>();
+          const readSeqByServer = new Map<string, number>();
+          let total = 0;
+          for (const serverId of serverIds) {
+            const raw = terms.get(serverId) ?? 0;
+            // The trigger's message, not in this snapshot's total yet, is
+            // added to its server's term. computedAt (read before every read)
+            // still versions this number (contract §3): the message was
+            // committed to Postgres before the dispatcher claimed its outbox
+            // row, so before computedAt was read; the added 1 is data older
+            // than the stamp, not newer. readSeq is unchanged: the person's
+            // read revision is what the snapshot read, and `read` (read past
+            // it) adds nothing.
+            const added = outcome === "added" && serverId === trigger!.serverId ? trigger!.unread : 0;
+            const term = clampBadge((typeof raw === "number" ? raw : raw.count) + added);
+            byServer.set(serverId, term);
+            readSeqByServer.set(serverId, typeof raw === "number" ? 0 : cleanReadSeq(raw.readSeq));
+            total += term;
+          }
+          result.set(userId, { computedAt, total: clampBadge(total), byServer, readSeqByServer });
+        }
       } catch (err) {
         console.warn(`[NotificationBadge] badge unavailable, sending without badge: ${err instanceof Error ? err.message : String(err)}`);
         result.set(userId, undefined);
+        detail.omittedReason = "load_error";
       }
-      onEach?.(userId, result.get(userId));
+      onEach?.(userId, result.get(userId), detail);
     }
   };
   await Promise.all(Array.from({ length: Math.min(BADGE_CONCURRENCY, unique.length) }, worker));
   return result;
+}
+
+function triggerOutcomeOf(terms: ReadonlyMap<string, number | BadgeTerm>, trigger: BadgeTrigger): BadgeTriggerOutcome {
+  const raw = terms.get(trigger.serverId);
+  return triggerOutcome(raw === undefined || typeof raw === "number" ? undefined : raw.trigger, trigger);
 }
 
 /** The badge an alert carries: never 0 (the alert itself is unread activity). */
@@ -199,6 +417,8 @@ export function __resetNotificationBadgesForTests(): void {
   localLastBadge.clear();
   localStaleRef.clear();
   badgeLoader = defaultBadgeLoader;
+  badgeClock = () => Date.now();
+  recheckSleep = defaultRecheckSleep;
 }
 
 export type PhonePushKind = "alert" | "sync" | "retract";
@@ -207,13 +427,19 @@ export type PhonePushKind = "alert" | "sync" | "retract";
  * Badge telemetry on a phone push's transport trace events (contract §7):
  * the number sent, whether it was unreadable, whether alertBadge raised a
  * computed 0 to 1, and the last value the user's phones were sent. Ints and
- * flags only; an unknown number is absent, not 0.
+ * flags only; an unknown number is absent, not 0. With the computed badge:
+ * `badge_version` (its computedAt) and `badge_total` (its total before the
+ * alert floor), badge contract §8. With the load's detail: `recompute_wait_ms`
+ * when the trigger needed rechecks, and `badge_omitted_reason` when the alert
+ * went without a badge (`rw_behind`, `load_error`, `load_timeout`).
  */
 export function badgeTraceAttrs(
   kind: PhonePushKind,
   computed: number | undefined,
   sent: number | undefined,
   prevSent: number | undefined,
+  version?: Pick<NotificationBadge, "computedAt" | "total">,
+  detail?: Pick<BadgeLoadDetail, "recomputeWaitMs" | "omittedReason">,
 ): Record<string, string | number | boolean> {
   return {
     push_kind: kind,
@@ -221,5 +447,8 @@ export function badgeTraceAttrs(
     badge_unavailable: sent === undefined,
     badge_floor_applied: computed !== undefined && sent !== undefined && sent > computed,
     ...(prevSent !== undefined ? { badge_prev_sent: prevSent } : {}),
+    ...(version ? { badge_version: version.computedAt, badge_total: version.total } : {}),
+    ...(detail?.recomputeWaitMs !== undefined ? { recompute_wait_ms: Math.round(detail.recomputeWaitMs) } : {}),
+    ...(detail?.omittedReason !== undefined && sent === undefined ? { badge_omitted_reason: detail.omittedReason } : {}),
   };
 }

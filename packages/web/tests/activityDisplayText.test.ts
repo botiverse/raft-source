@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createIntl } from "react-intl";
 import { mergedMessages } from "../src/i18n/messages/index";
-import { getActivityErrorDisplayDetail, getActivityText, getActivityTextDescriptor, formatActivityTextDescriptor } from "../src/utils/activity";
+import { getActivityErrorDisplayDetail, getActivityText, getActivityTextDescriptor, formatActivityTextDescriptor, formatAgentAttentionParts } from "../src/utils/activity";
 
 test("agent activity errors display JSON payload messages instead of raw JSON", () => {
   const raw = JSON.stringify({
@@ -90,4 +90,36 @@ test("Claude root crash guidance is localized instead of collapsed to Offline", 
   const descriptor = getActivityTextDescriptor("offline", detail, "claude_root_privileges");
   const intl = createIntl({ locale: "zh-CN", messages: mergedMessages("zh-cn") });
   assert.match(formatActivityTextDescriptor(intl.formatMessage, descriptor), /非 root 用户/);
+});
+
+// Kirby (#triage:#710): a row with room for a word or two (the sidebar's agent
+// row) says the step itself, "Verify account", not the title's sentence
+// "Account needs verification", which squeezed the agent's name. The status
+// chip and the members table keep the title (`short`).
+test("a readiness's short form for a row is its step; the title stays the short state", () => {
+  const verification = {
+    kind: "readiness" as const,
+    runtimeId: "claude",
+    readiness: {
+      state: "blocked" as const,
+      primary: { resource: { kind: "login" as const, key: "shared:claude" }, code: "verification_required", behaviour: "blocked" as const, since: 0 },
+      scope: "computer" as const,
+      actor: "computer_owner" as const,
+      also: [],
+    },
+  };
+  for (const [locale, step, title] of [["en", "Verify account", "Account needs verification"], ["zh-cn", "验证账号", "账号需要验证"]] as const) {
+    const intl = createIntl({ locale, defaultLocale: "en", messages: mergedMessages(locale) });
+    const parts = formatAgentAttentionParts(intl.formatMessage, verification);
+    assert.equal(parts.step, step, locale);
+    assert.equal(parts.short, title, locale);
+  }
+  // A title that is short already is its own short form.
+  const intl = createIntl({ locale: "en", defaultLocale: "en", messages: mergedMessages("en") });
+  const offline = { ...verification, readiness: { ...verification.readiness, primary: { ...verification.readiness.primary, resource: { kind: "computer" as const }, code: "computer_too_old" } } };
+  const parts = formatAgentAttentionParts(intl.formatMessage, offline as never);
+  assert.equal(parts.step, parts.short);
+  assert.equal(parts.step, "Computer update required");
+  const startFailure = formatAgentAttentionParts(intl.formatMessage, { kind: "start_failure", spawnFailure: { reason: "runtime_login_required" } } as never);
+  assert.equal(startFailure.step, startFailure.short);
 });

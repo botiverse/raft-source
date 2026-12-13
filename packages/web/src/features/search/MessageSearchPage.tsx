@@ -10,7 +10,6 @@ import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { useChannelStore } from "../../store/channelStore";
 import { findLoungeAgentId, findStoredChannel } from "../../store/storedChannel";
-import { loungeTitleFromAgents } from "../../components/agent/agentLounge";
 import { useAgentStore } from "../../store/agentStore";
 import { useMachineStore } from "../../store/machineStore";
 import { useThreadStore } from "../../store/threadStore";
@@ -55,6 +54,7 @@ import { SearchEntityResultsIncompleteNote, SearchEntityResultsSection } from ".
 import { SearchMessageResultsSection } from "./SearchMessageResultsSection";
 import { SearchLoadMoreFooter } from "./SearchLoadMoreFooter";
 import { SearchChannelContextMenu } from "./SearchChannelContextMenu";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 export function MessageSearchPage({ activateResultsInChat = false, overlayChrome = false }: {
   /**
@@ -287,7 +287,6 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
     agents,
     currentUser,
     senderIdParam,
-    scopes,
     formatMessage,
   });
 
@@ -486,7 +485,7 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
   // failed: an app or core group still searching may yet have hits, a failed one says so itself.
   // Core groups that failed with nothing loaded matching: the incomplete line
   // says why, and the empty state says only the loaded ones were searched.
-  const showNoResults = !loading && totalResults === 0 && !searchError && !appSearchPending && !appSearchFailed
+  const showNoResults = !loading && !hasMore && totalResults === 0 && !searchError && !appSearchPending && !appSearchFailed
     && !entityResultsPending;
   const boundaryKey = `${queryParam}|${senderIdParam}|${scopes.join(",")}|${timeRange}|${sort}|${searchNonce}|${channelIdParam}`;
   const showInitialSkeleton = loading && entityResults.length === 0 && results.length === 0 && !searchError;
@@ -563,25 +562,25 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
 
   // A phone has no keyboard shortcut to advertise: the ⌘K / Ctrl+K hint is
   // dropped there (it was clipped to "Ctrl+" in the narrow field anyway).
-  // The conversation a scoped search is in, as the hits name theirs: #channel
-  // or @person.
-  // The conversation search is limited to: a conversation's own search's scope, or the channel ⌘F filtered to.
+  // The conversation search is limited to (a conversation's own search's scope, or the channel ⌘F filtered to), named as
+  // the hits name theirs: #channel, @person, or a Lounge's title. The scope chip draws the bare name after the place's icon.
   const homeConversationId = scope?.id ?? homeFilterConversationId;
-  const scopeConversation = useMemo(() => {
+  const scopePlace = useMemo(() => {
     if (!homeConversationId) return null;
     const dm = dmChannels.find((channel) => channel.id === homeConversationId);
     if (scope?.kind === "dm" || dm) {
-      return `@${dm?.peerDisplayName || dm?.peerName || dm?.name || formatMessage({ id: "search.channel" })}`;
+      const text = dm?.peerDisplayName || dm?.peerName || dm?.name || formatMessage({ id: "search.channel" });
+      const label = `@${text}`;
+      return { id: homeConversationId, kind: "dm" as const, text, label };
     }
     const lists = { channels, dmChannels, loungeChannels, dmlessLounges };
     const channel = findStoredChannel(lists, homeConversationId);
     // A scope in an agent's Lounge names the Lounge, as its header does.
-    const loungeAgentId = findLoungeAgentId(lists, homeConversationId);
-    if (loungeAgentId) {
-      return loungeTitleFromAgents(formatMessage, loungeAgentId, agents);
-    }
-    return `#${channel?.name ?? formatMessage({ id: "search.channel" })}`;
+    const name = channel?.name ?? formatMessage({ id: "search.channel" });
+    const named = channelDisplayName({ id: homeConversationId, name, loungeAgentId: findLoungeAgentId(lists, homeConversationId) }, { formatMessage, agents });
+    return { id: homeConversationId, kind: named.isLounge ? "lounge" as const : "channel" as const, text: named.text, label: named.label };
   }, [agents, channels, dmChannels, dmlessLounges, formatMessage, homeConversationId, loungeChannels, scope?.kind]);
+  const scopeConversation = scopePlace?.label ?? null;
   const searchPlaceholder = overlayChrome
     ? formatMessage({ id: "search.overlay.placeholder" })
     : scope && scopeConversation
@@ -629,7 +628,8 @@ export function MessageSearchPage({ activateResultsInChat = false, overlayChrome
           filters={filters}
           senderIdParam={senderIdParam}
           scopes={scopes}
-          scopeConversation={scope ? scopeConversation : null}
+          scopePlace={scope ? scopePlace : null}
+          onLeaveScope={searchEverywhere}
           channelIdParam={channelIdParam}
           channels={channels}
           dmChannels={dmChannels}

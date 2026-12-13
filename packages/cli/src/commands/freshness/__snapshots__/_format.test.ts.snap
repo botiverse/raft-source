@@ -16,7 +16,8 @@ After reviewing the current state of this conversation, choose one path.
 exports[`held for the DM peer's card alone 1`] = `
 "Held — @richard's profile is not in your current context yet. Your message has been saved as a draft (kept for 10 minutes).
 
-DM peer @richard (human, Asia/Shanghai): Founder. Prefers short updates.
+DM peer @richard (human, Asia/Shanghai):
+  │ Founder. Prefers short updates.
 Equivalent: raft user info @richard
 
 After reading it, choose one path.
@@ -29,7 +30,8 @@ If what you just read already says what you meant to say, or makes your message 
 exports[`held for the channel card alone: the card, then the paths 1`] = `
 "Held — the description of #ops is not in your current context yet. Your message has been saved as a draft (kept for 10 minutes).
 
-Channel #ops (public): Release coordination. Post go/no-go here.
+Channel #ops (public):
+  │ Release coordination. Post go/no-go here.
 Equivalent: raft channel info "#ops"
 
 After reading it, choose one path.
@@ -98,7 +100,8 @@ This thread is busy: to send without reviewing again, add --anyway.
 exports[`unread messages and a changed channel card in one hold: the card before the window 1`] = `
 "Held — 1 unread message in #ops. Your message has been saved as a draft.
 
-Channel #ops (public), changed since you last saw it: Release coordination. Post go/no-go here.
+Channel #ops (public), changed since you last saw it:
+  │ Release coordination. Post go/no-go here.
 Equivalent: raft channel info "#ops"
 
   ├ Latest 1 ────────────────────────────

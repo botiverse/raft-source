@@ -28,7 +28,7 @@ import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel } from "../../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
-import { billingUsageMonth, FileUploadQuotaExceededError } from "../../services/fileUploadQuotaService";
+import { billingUsageMonth, FileUploadQuotaExceededError, fileUploadQuotaExceededMessage } from "../../services/fileUploadQuotaService";
 import { recordMachineComputerVersion, registerMachine } from "../../services/machineService";
 import { __setStorageForTests, resetStorageForTests, type StorageBackend } from "../../services/storageService";
 import { placeAgentOnMachine } from "../../test/agentMachineFixture";
@@ -191,7 +191,9 @@ function assertQuotaRefusal(res: Reply, world: World, requestedBytes: number) {
   assert.equal(res.status, 403, JSON.stringify(res.body));
   assert.equal(res.body.errorCode, "FILE_UPLOAD_QUOTA_EXCEEDED");
   assert.equal(res.body.code, "FILE_UPLOAD_QUOTA_EXCEEDED");
-  assert.match(res.body.error, /^Monthly file upload quota exceeded\. Free includes 100 MB of file uploads per month/);
+  // How much is used and left, and when it resets (#customer-support:#135).
+  assert.equal(res.body.error, fileUploadQuotaExceededMessage(res.body.quota, requestedBytes));
+  assert.match(res.body.error, /^Monthly file upload quota exceeded: this upload is .+ monthly quota is left \(.+ used\)\. It resets on [A-Z][a-z]{2} 1, \d{4} at 00:00 UTC\. See usage in Settings > Plan & billing\. Free includes 100 MB of file uploads per month/);
   assert.equal(res.body.requestedBytes, requestedBytes);
   assert.equal(res.body.quota.plan, "free");
   assert.equal(res.body.quota.enforced, true);
@@ -500,9 +502,9 @@ async function onComputer(world: World, version: string) {
 /** The upgrade-card offer an agent's push over the monthly quota gets (agentUpgradeCardHint, its files), spelled out. */
 function quotaCardHint(target: string): string {
   return [
-    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put what the files are for in place of the <…>):",
+    "The files were not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take them. Say in the conversation that the files weren't stored and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     `raft action prepare --target "${target}" <<'RAFTACTION'`,
-    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the files are for>"}',
+    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}',
     "RAFTACTION",
   ].join("\n");
 }

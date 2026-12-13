@@ -1,7 +1,7 @@
 /**
- * #244 (inbox_row_position_v1, default off): a `thread:updated` for a thread
+ * #244 (formerly flag inbox_row_position_v1): a `thread:updated` for a thread
  * with no row in the loaded Activity list inserts the row it can build
- * (inboxInsertedThreadRow.ts) instead of re-reading the list. Flag off, or
+ * (inboxInsertedThreadRow.ts) instead of re-reading the list. For
  * anything this client cannot decide, and the list re-reads as before
  * (`X-Raft-Fetch-Refused: not_listed`):
  * - another server than the frame's, a reply gap (replies may be missed: for
@@ -19,10 +19,12 @@
  * An inserted row is the per-row rule's from then on: its state is the
  * followed entry's position with this reply applied above it (a repeat of the
  * reply, on `message:new`, changes nothing; a lagging answer adds it back).
- * A first-window answer without it within the stale-list bound is the read
- * model's lag: the row is kept, once, and re-read (`catch_up_retry`, scope
- * row); a row read that leaves it out re-reads the list (`row_missing`), and
- * the next answer without it wins (mergeAnswerByPosition).
+ * It is a live move (#raft-architecture:#66, shared activityRowLeftOut): a
+ * first-window answer that leaves it out before delivering its position is
+ * the read model's lag and says nothing about it: the row is kept and re-read
+ * (`catch_up_retry`, scope row), and the row read decides: one that leaves it
+ * out removes it (mergeAnswerByPosition, applyRowAnswer). The stale-list
+ * bound is only a fallback (LIVE_MOVED_KEEP_MS).
  * It is noted for the drift check (`inbox.inplace.reread=inserted`,
  * `row_existed=false`), audited as the rule's applied rows are, and counted
  * once (`activity:live_row_inserted`), since it sends no read.
@@ -31,12 +33,12 @@ import { currentTimeMs } from "@botiverse/raft-shared";
 import type { InboxInsertRefusal } from "@botiverse/raft-shared";
 import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { incrementInboxGroupCounts, hasInboxGroup, touchInboxGroupActivity } from "./inboxGroups";
-import { LIVE_ROW_SKIPPED, noteInPlaceRow, noteInsertedRow } from "./inboxInPlaceUnread";
+import { LIVE_ROW_SKIPPED, noteInPlaceRow, noteInsertedRowSeq } from "./inboxInPlaceUnread";
 import type { InboxLiveUnread, LiveRowReceipt } from "./inboxInPlaceUnread";
 import { buildInsertedThreadRow, insertedRowIndex } from "./inboxInsertedThreadRow";
 import { noteUncertainFacet } from "./inboxRowInsert";
 import type { ThreadUpdatedFrame } from "./inboxInsertedThreadRow";
-import { auditLiveApplied, keepRowState, rowPositionOn } from "./inboxRowPosition";
+import { auditLiveApplied, keepRowState } from "./inboxRowPosition";
 import { hasInboxLocalRowHold, inboxBackgroundRefreshPending, inboxListSettled, useInboxStore } from "./inboxStore";
 import { notFollowedRefusal } from "./inboxUnfollowedThreadReply";
 import { isScopeMarkedUnread } from "./markedUnreadStore";
@@ -67,7 +69,6 @@ export function receiveUnlistedThreadReply(
   if (!live) return refuse("no_live");
   if (replyGap) return refuse("reply_gap");
   if (!serverId || serverId !== (useServerStore.getState().current?.id ?? null)) return refuse("other_server");
-  if (!rowPositionOn(serverId)) return refuse("flag_off");
   const state = useInboxStore.getState();
   if (!inboxListSettled(state, true)) return refuse("not_settled");
   if (inboxBackgroundRefreshPending()) return refuse("read_pending");
@@ -83,13 +84,15 @@ export function receiveUnlistedThreadReply(
   const index = insertedRowIndex(state.items, row, state.hasMore);
   if (index === null) return refuse("below_window");
   const message = frame.latestReply!;
-  keepRowState(frame.threadChannelId, built.state);
   // New to the list unless more rows follow and its channel's group is listed: then it may be one past
   // the loaded window, which the totals already count (its earlier unread, followed.unreadCount, included).
   const known = state.hasMore && hasInboxGroup(state.groups, row);
   const baseline = known ? followed?.unreadCount ?? 0 : 0;
   const unreadDelta = row.unreadCount - baseline;
-  noteInsertedRow(frame.threadChannelId, row.latestActivitySeq!, baseline);
+  // A live move (#raft-architecture:#66): a first-window answer that leaves it out is silent on it, until
+  // an answer delivers this position (inboxRowPosition.ts mergeAnswerByPosition).
+  keepRowState(frame.threadChannelId, { ...built.state, liveMovedSeq: row.latestActivitySeq! }, baseline);
+  noteInsertedRowSeq(frame.threadChannelId, row.latestActivitySeq!);
   if (known) noteUncertainFacet(row.parentChannelId); // #triage:#618: its facet's count may be short by it
   noteInPlaceRow(row, live, message, "inserted");
   useInboxStore.setState((current) => ({

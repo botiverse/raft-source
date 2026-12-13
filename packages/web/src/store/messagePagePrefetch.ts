@@ -6,11 +6,10 @@
  * else (opening the channel in the store, unread and read marking, the
  * history-read bookkeeping) still happens at mount.
  */
-import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE } from "@botiverse/raft-shared";
 import { createHeldRead } from "./heldRead";
 import { latestPagePath } from "./channelPageQuery";
 import type { HeldIntentRead, HeldReadRequest, TakenRead } from "./heldRead";
-import { noteMessageHistoryRequest } from "./messageStore";
+import { messageHistoryRequestsSent, noteMessageHistoryRequest } from "./messageStore";
 import type { Message } from "./messageStore";
 
 const slot = createHeldRead();
@@ -25,6 +24,9 @@ export function messageWindowRequest(channelId: string, messageId: string): Held
   return { url: `/messages/context/${messageId}`, config: { params: { channelId } } };
 }
 
+/** Reads sent while no other history read had gone out (wasOnlyHistoryRead). */
+const firstHistoryReads = new WeakSet<Promise<unknown>>();
+
 /**
  * Sent at the click. It is a history read from now on, for the sync horizon
  * rules (startingSyncHorizon, loadMessages' page horizon); the loader counts
@@ -32,26 +34,22 @@ export function messageWindowRequest(channelId: string, messageId: string): Held
  * list at the click: rows after its newest arrived since (withLiveRowsAfter).
  */
 export function prefetchMessagePage(request: HeldReadRequest, userId: string | null, bucket: readonly Message[] | undefined, intent = false): void {
+  const first = messageHistoryRequestsSent() === 0;
   noteMessageHistoryRequest();
-  slot.send(request, userId, maxSeq(bucket ?? []), intent);
+  const sent = slot.send(request, userId, maxSeq(bucket ?? []), intent);
+  if (first && sent) firstHistoryReads.add(sent.request);
 }
 
 /**
- * The idle prefetch of an unread conversation (navigation/idleUnreadPrefetch.ts):
- * the same read, held as an intent read (a click joins it only while in
- * flight). Returns the read held, for the prefetch to keep its answer as a
- * cached page (idlePrefetchedPages.ts); null when none was sent.
+ * loadMessages, once its page answered: whether that page's read was the
+ * only history read so far (its own; or `prefetched`, sent while none had
+ * gone out, e.g. a route preload's, and counted once more at mount), so the
+ * page's sync start may be taken. `countBefore`: the count before the loader
+ * counted its read.
  */
-export function prefetchIdleMessagePage(request: HeldReadRequest, userId: string | null, bucket: readonly Message[] | undefined): TakenRead | null {
-  noteMessageHistoryRequest();
-  // Marked as a prefetch (the server records no paywall_hit for it); held under the same key, so the click joins it.
-  const marked: HeldReadRequest = { url: request.url, config: { ...request.config, headers: { ...request.config?.headers, [PREFETCH_REQUEST_HEADER]: PREFETCH_REQUEST_IDLE } } };
-  return slot.send(marked, userId, maxSeq(bucket ?? []), true, true);
-}
-
-/** Any page read (a hover's, a click's) is in flight: an idle prefetch sent now would replace it in the slot. */
-export function messagePageSlotBusy(): boolean {
-  return slot.busy();
+export function wasOnlyHistoryRead(countBefore: number, prefetched: TakenRead | null): boolean {
+  if (!prefetched) return countBefore === 0 && messageHistoryRequestsSent() === 1;
+  return firstHistoryReads.has(prefetched.request) && countBefore === 1 && messageHistoryRequestsSent() === 2;
 }
 
 function maxSeq(messages: readonly Message[]): number {

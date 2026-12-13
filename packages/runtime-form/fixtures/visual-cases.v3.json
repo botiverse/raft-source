@@ -91,11 +91,8 @@
       "runtimeId": "pi",
       "form": "pi.form.v3.json",
       "sources": {
-        "provider": "pi.option-source.provider.v3.json",
         "model": "pi.option-source.model.v3.json",
-        "providerModel": "pi.option-source.provider-model.v3.json",
-        "reasoningEffort": "pi.option-source.reasoning-effort.v3.json",
-        "providerReasoningEffort": "pi.option-source.provider-reasoning-effort.v3.json"
+        "reasoningEffort": "pi.option-source.reasoning-effort.v3.json"
       }
     },
     {

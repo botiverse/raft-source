@@ -10,7 +10,6 @@
 import { and, desc, eq, gt, ne } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { channelNameHistory, channels, messages } from "../db/schema";
-import * as assistantService from "./assistantService";
 import * as channelService from "./channelService";
 
 /** How many renames away from one name are tried, newest first. */
@@ -41,8 +40,7 @@ const RENAMED_TARGET_SUFFIX_RE = /^(?::(?:[0-9a-f]{8}|[0-9a-f]{8}-[0-9a-f]{4}-[0
  * the agent can see by the check a `#name` target resolves with
  * (channelService.resolveChannelByName), by its current name (renamed again
  * since: that name). A channel the agent can't see is skipped, whether it was
- * renamed away from the name or holds it now, so it is never revealed. Never
- * for a personal assistant, which posts and reads only in its owner's DM.
+ * renamed away from the name or holds it now, so it is never revealed.
  */
 export async function renamedChannelTarget(serverId: string, agentId: string, target: string): Promise<RenamedChannelTarget | null> {
   if (!target.startsWith("#")) return null;
@@ -58,7 +56,6 @@ export async function renamedChannelTarget(serverId: string, agentId: string, ta
     .orderBy(desc(channelNameHistory.renamedAt))
     .limit(RENAMED_CHANNEL_CANDIDATES);
   if (candidates.length === 0) return null;
-  if (await assistantService.getAssistantOwnerUserId(agentId)) return null;
   // The name still names a channel for this agent: what the target means (a suffixed target failed on its suffix).
   if (await channelService.resolveChannelByName(serverId, agentId, `#${oldName}`)) return null;
   for (const candidate of candidates) {
@@ -79,7 +76,7 @@ export async function renamedChannelTarget(serverId: string, agentId: string, ta
  * the agent can see by its current name (the renamedChannelTarget rule, so a
  * channel the agent can't see is never revealed). Only until the agent posts in
  * the sent channel after that rename (other than `sentMessageId`, the message
- * just sent), so it shows once. Never for a personal assistant. Best effort:
+ * just sent), so it shows once. Best effort:
  * any failure is null. One indexed query when no channel was renamed away from
  * `name` (the common case).
  */
@@ -102,7 +99,6 @@ export async function reusedChannelNameNote(
       .orderBy(desc(channelNameHistory.renamedAt))
       .limit(RENAMED_CHANNEL_CANDIDATES);
     if (candidates.length === 0) return null;
-    if (await assistantService.getAssistantOwnerUserId(agentId)) return null;
     for (const candidate of candidates) {
       if (candidate.deletedAt) continue;
       const current = `#${candidate.name}`;

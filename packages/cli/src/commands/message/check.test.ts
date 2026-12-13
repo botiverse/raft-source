@@ -135,29 +135,6 @@ test("message check is gone where the server lists inbox items: it points to the
   assert.deepEqual(stderr, []);
 });
 
-test("message check keeps draining for a personal assistant, whose inbox lists app rows only (appRowsOnly)", async () => {
-  process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-check-assistant-"));
-  const { io } = memoryIo();
-  const requests: string[] = [];
-  const ctx = createCommandContext({
-    io,
-    loadAgentContext: () => agentContext,
-    createApiClient: () => ({
-      request: async (_method: string, requestPath: string): Promise<ApiResponse<unknown>> => {
-        requests.push(requestPath);
-        if (requestPath.startsWith("/internal/agent-api/inbox/conversations")) {
-          return { ok: true, status: 200, error: null, data: { ...INBOX_LIST_EMPTY, rows: [], preLaunch: null, appRowsOnly: true } };
-        }
-        if (requestPath.startsWith("/internal/agent-api/events")) return { ok: true, status: 200, error: null, data: agentEvents([]) };
-        return { ok: true, status: 200, error: null, data: { ok: true } };
-      },
-    }) as any,
-  });
-
-  await messageCheckCommand.handler(ctx);
-  assert.ok(requests.some((p) => p.startsWith("/internal/agent-api/events")), "the owner DM still drains through /events");
-});
-
 test("message check reads as before whenever the inbox probe isn't a positive answer: 400, 403, 404, 500, 503 INBOX_UNAVAILABLE", async () => {
   for (const status of [400, 403, 404, 500, 503]) {
     process.env.SLOCK_CLI_CONSUMED_SEQ_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "slock-cli-check-probe-"));

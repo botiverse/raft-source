@@ -51,6 +51,7 @@ import type {
 import { useAuthStore } from "../store/authStore";
 import { useServerStore } from "../store/serverStore";
 import type { Server } from "../store/serverStore";
+import { channelDisplayName } from "../components/agent/channelDisplayName";
 
 /**
  * The page an external channel invite's email links to (#wg-rbac:#16, P2b-2,
@@ -146,7 +147,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     [pickedApproverIds],
   );
   const myServer = useCallback((id: string | null | undefined): Server | null => myServers.find((server) => server.id === id) ?? null, [myServers]);
-  const { externalContext, upgradeRow, upgradeInApp: upgradeServer, landingStep, refreshAfterPaid } = useInviteUpgrade({ token, channel: `#${invite?.channelName ?? ""}`, setView });
+  const { externalContext, upgradeRow, upgradeInApp: upgradeServer, landingStep, refreshAfterPaid } = useInviteUpgrade({ token, channel: channelDisplayName({ name: invite?.channelName ?? "" }, { formatMessage }).label, setView });
 
   useEffect(() => {
     let cancelled = false;
@@ -213,10 +214,10 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
   }, []);
 
   const values = useMemo(() => ({
-    channel: `#${invite?.channelName ?? ""}`,
+    channel: channelDisplayName({ name: invite?.channelName ?? "" }, { formatMessage }).label,
     server: invite?.serverName ?? "",
     inviter: invite?.inviterName ?? "",
-  }), [invite]);
+  }), [formatMessage, invite]);
 
   /** A refusal: the neutral 404 is the wrong account, a request already waiting re-reads the invite, the rest is a banner. */
   const handleFailure = useCallback((err: unknown, action: InviteeAction, serverId: string | null) => {
@@ -640,7 +641,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
     const target = serverById(step.serverId)?.name ?? myServer(step.serverId)?.name ?? (landing?.outcome === "guest" ? invite.serverName : null);
     const connected = step.kind === "connected";
     // Where they landed may be named differently on their server: "#that is ready", opened directly.
-    const channel = landing ? `#${landing.channelName}` : values.channel;
+    const channel = landing ? channelDisplayName({ name: landing.channelName }, { formatMessage }).label : values.channel;
     const title = connected
       ? formatMessage({ id: "externalInvite.connected.title" }, { ...values, channel })
       : target
@@ -835,7 +836,7 @@ export default function ExternalInvitePage({ pollMs = POLL_MS }: ExternalInviteP
   const noGuestWay = invite.status === "pending" && !canGuest && !inChannel && !invite.channelFull
     && invite.publicChannel === undefined && (canConnect || canCreateServer);
   // Beside the ways in, a quiet link; on a public channel it is the page's one action, so a button (a finger's target).
-  const openLabel = invite.openChannel ? formatMessage({ id: "externalInvite.openServer" }, { target: `#${invite.openChannel.channelName}` }) : "";
+  const openLabel = invite.openChannel ? formatMessage({ id: "externalInvite.openServer" }, { target: channelDisplayName({ name: invite.openChannel.channelName }, { formatMessage }).label }) : "";
   const openInChannel = inChannel && invite.openChannel ? (
     <div className="mb-4 text-center">
       {publicRefused

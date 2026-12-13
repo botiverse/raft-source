@@ -4,8 +4,9 @@ import type { ApiResponse } from "../../client";
 import type { AgentContext } from "../../auth/env";
 import { createCommandContext } from "../../core/context";
 import type { CliIo } from "../../core/io";
-import { TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU } from "@botiverse/raft-shared";
+import { formatTaskV2ClaimByMessageRefusal, formatTaskV2ClaimByMessageRefusalParts, TASK_CLAIM_REASON_ALREADY_CLAIMED_BY_YOU, type TaskV2ClaimByMessageRefusalItem } from "@botiverse/raft-shared";
 import { CliError, CliExit } from "../../core/errors";
+import { formatErrorEnvelope } from "../../core/renderer";
 import { readPassiveRenderCountsForTest, withPassiveAxContextForTest } from "../../state/passiveRenderCountsTestReader";
 import { taskClaimCommand } from "./claim";
 
@@ -225,6 +226,29 @@ test("zero-success claim with a structured conflict throws typed CLAIM_CONFLICT 
   assert.match(stdout.join(""), /@Cody currently holds the implementation lock/);
 });
 
+test("a claim refused for a holder the Server marks as not a live account names the fixed word, never its old handle", async () => {
+  for (const [type, word] of [["agent", "former agent"], ["user", "former member"]] as const) {
+    const { ctx, stdout } = refusalCtx([{
+      taskNumber: 57, messageId: "msg-57", success: false,
+      reason: `already assigned to ${word}`,
+      conflict: {
+        kind: "claim_conflict", conflictScope: "implementation_execution",
+        blockedActions: ["claim"], unblockedActionExamples: ["comment in thread"],
+        currentAssignee: { type, name: "Cody", no_current_handle: true },
+        taskStatus: "in_progress", claimedAt: null, observedAt: "2026-09-07T12:00:00.000Z",
+      },
+    }]);
+    await assert.rejects(
+      async () => taskClaimCommand.handler(ctx, undefined, { target: "#proj-task", number: ["57"] }),
+      (error: any) => error?.code === "CLAIM_CONFLICT"
+        && error.message.includes(`#57 held by ${word}.`)
+        && !error.message.includes("Cody"),
+    );
+    assert.ok(stdout.join("").includes(`${word} currently holds the implementation lock`), stdout.join(""));
+    assert.equal(stdout.join("").includes("Cody"), false);
+  }
+});
+
 test("zero-success claim without a conflict throws typed CLAIM_FAILED carrying the reason", async () => {
   const { ctx } = refusalCtx([{ taskNumber: 99, success: false, reason: "task not found" }]);
   await assert.rejects(
@@ -395,4 +419,172 @@ test("task claim takes one task by its ref", async () => {
     (err: unknown) => err instanceof CliError && err.code === "INVALID_ARG",
   );
   assert.equal(requests.length, 1);
+});
+
+/**
+ * What `raft task claim --message-id` prints on stderr for the Server's
+ * refusal, whole: the text the Server composes (the shared builder its routes
+ * call), as the API answers it (409, `error`, `code`), through this command
+ * and the CLI's error envelope.
+ */
+async function printedClaimByMessageRefusal(input: { items: TaskV2ClaimByMessageRefusalItem[]; frames: boolean; alsoHadTaskNumbers?: boolean }): Promise<string> {
+  const { io } = memoryIo();
+  const error = formatTaskV2ClaimByMessageRefusal({ channel: "#proj-task", selfHandle: "cody", ...input });
+  const ctx = createCommandContext({
+    io,
+    loadAgentContext: () => agentContext,
+    createApiClient: () => ({
+      request: async (): Promise<ApiResponse<unknown>> => ({ ok: false, status: 409, error, errorCode: "task_v2_use_create", data: null }),
+    }) as any,
+  });
+  let caught: unknown;
+  try {
+    await taskClaimCommand.handler(ctx, undefined, {
+      target: "#proj-task",
+      messageId: input.items.map((item) => item.requested),
+      ...(input.alsoHadTaskNumbers ? { number: ["3"] } : {}),
+    });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof CliError);
+  return formatErrorEnvelope(caught);
+}
+
+const CLAIM_REFUSAL_WITH_TASK: TaskV2ClaimByMessageRefusalItem = { requested: "abcdef12", messageShortId: "abcdef12", taskNumbers: [4], messageText: "look at the retry storm" };
+const CLAIM_REFUSAL_WITH_TASKS: TaskV2ClaimByMessageRefusalItem = { requested: "0a1b2c3d", messageShortId: "0a1b2c3d", taskNumbers: [4, 5], messageText: "two things" };
+const CLAIM_REFUSAL_WITHOUT_TASK: TaskV2ClaimByMessageRefusalItem = { requested: "abcdef12", messageShortId: "abcdef12", taskNumbers: [], messageText: "look at the \"retry\" storm" };
+const CLAIM_REFUSAL_NOT_FOUND: TaskV2ClaimByMessageRefusalItem = { requested: "ffff0000", messageShortId: null, taskNumbers: [] };
+
+test("task v2 server: what claim --message-id prints for a message that has a task, or several, whole (both writings)", async () => {
+  for (const frames of [false, true]) {
+    assert.equal(await printedClaimByMessageRefusal({ items: [CLAIM_REFUSAL_WITH_TASK], frames }), [
+      "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+      "Message abcdef12 has task #proj-task:#4 — claim by number:",
+      "  raft task claim --target \"#proj-task\" --number 4",
+      "Code: task_v2_use_create",
+      "",
+    ].join("\n"));
+    assert.equal(await printedClaimByMessageRefusal({ items: [CLAIM_REFUSAL_WITH_TASKS], frames }), [
+      "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+      "Message 0a1b2c3d has 2 tasks: #proj-task:#4, #proj-task:#5 — claim by number:",
+      "  raft task claim --target \"#proj-task\" --number 4",
+      "  raft task claim --target \"#proj-task\" --number 5",
+      "Code: task_v2_use_create",
+      "",
+    ].join("\n"));
+  }
+});
+
+test("task v2 server: what claim --message-id prints for a message that has no task, whole (both writings)", async () => {
+  assert.equal(await printedClaimByMessageRefusal({ items: [CLAIM_REFUSAL_WITHOUT_TASK], frames: false }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"look at the \\\"retry\\\" storm\" --assignee @cody",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+  assert.equal(await printedClaimByMessageRefusal({ items: [CLAIM_REFUSAL_WITHOUT_TASK], frames: true }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"<title>\" --assignee @cody",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+});
+
+test("task v2 server: what claim --message-id prints for a message that was not found, whole (both writings)", async () => {
+  for (const frames of [false, true]) {
+    assert.equal(await printedClaimByMessageRefusal({ items: [CLAIM_REFUSAL_NOT_FOUND], frames }), [
+      "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+      "Message ffff0000: not found in #proj-task.",
+      "Code: task_v2_use_create",
+      "",
+    ].join("\n"));
+  }
+  // An id that is not one: the writing from before prints it on the line; the frames writing puts it under the line, behind the gutter.
+  const notAnId: TaskV2ClaimByMessageRefusalItem = { requested: "the retry one", messageShortId: null, taskNumbers: [] };
+  assert.equal(await printedClaimByMessageRefusal({ items: [notAnId], frames: false }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+    "Message the retry one: not found in #proj-task.",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+  assert.equal(await printedClaimByMessageRefusal({ items: [notAnId], frames: true }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed.",
+    "Message ?: not found in #proj-task.",
+    "  requested:",
+    "  │ the retry one",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+});
+
+test("task v2 server: what claim prints when --message-id is mixed with --number, whole (both writings)", async () => {
+  const items = [CLAIM_REFUSAL_WITH_TASK, CLAIM_REFUSAL_WITHOUT_TASK, CLAIM_REFUSAL_NOT_FOUND];
+  assert.equal(await printedClaimByMessageRefusal({ items, frames: false, alsoHadTaskNumbers: true }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed (the --number tasks in this call included; claim them without --message-id).",
+    "Message abcdef12 has task #proj-task:#4 — claim by number:",
+    "  raft task claim --target \"#proj-task\" --number 4",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"look at the \\\"retry\\\" storm\" --assignee @cody",
+    "Message ffff0000: not found in #proj-task.",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+  assert.equal(await printedClaimByMessageRefusal({ items, frames: true, alsoHadTaskNumbers: true }), [
+    "Error: `task claim --message-id` is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed (the --number tasks in this call included; claim them without --message-id).",
+    "Message abcdef12 has task #proj-task:#4 — claim by number:",
+    "  raft task claim --target \"#proj-task\" --number 4",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"<title>\" --assignee @cody",
+    "Message ffff0000: not found in #proj-task.",
+    "Code: task_v2_use_create",
+    "",
+  ].join("\n"));
+});
+
+test("task v2 server: a claim refusal that carries its commands in the next step prints the sentence, then the step with each command on a line of its own", async () => {
+  // Not what the Server sends today (the whole text is in `error`, above): the two-part shape of a refusal, which this CLI reads too.
+  const printed = async (frames: boolean): Promise<string> => {
+    const { io } = memoryIo();
+    const { sentence, nextStep } = formatTaskV2ClaimByMessageRefusalParts({
+      channel: "#proj-task", selfHandle: "cody", items: [CLAIM_REFUSAL_WITH_TASK, CLAIM_REFUSAL_WITHOUT_TASK, CLAIM_REFUSAL_NOT_FOUND], alsoHadTaskNumbers: true, frames,
+    });
+    const ctx = createCommandContext({
+      io,
+      loadAgentContext: () => agentContext,
+      createApiClient: () => ({
+        request: async (): Promise<ApiResponse<unknown>> => ({ ok: false, status: 409, error: sentence, errorCode: "task_v2_use_create", suggestedNextAction: nextStep, data: null }),
+      }) as any,
+    });
+    let caught: unknown;
+    try {
+      await taskClaimCommand.handler(ctx, undefined, { target: "#proj-task", messageId: ["abcdef12", "abcdef12", "ffff0000"], number: ["3"] });
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught instanceof CliError);
+    return formatErrorEnvelope(caught);
+  };
+  assert.equal(await printed(false), [
+    "Error: Claiming a task by its message is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed, and that includes the numbered tasks in this call: claim those in a call of their own.",
+    "Code: task_v2_use_create",
+    "Next action: Message abcdef12 has task #proj-task:#4 — claim by number:",
+    "  raft task claim --target \"#proj-task\" --number 4",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"look at the \\\"retry\\\" storm\" --assignee @cody",
+    "Message ffff0000: not found in #proj-task.",
+    "",
+  ].join("\n"));
+  assert.equal(await printed(true), [
+    "Error: Claiming a task by its message is not available on this server: tasks here have their own conversations and are claimed by number. Nothing was claimed, and that includes the numbered tasks in this call: claim those in a call of their own.",
+    "Code: task_v2_use_create",
+    "Next action: Message abcdef12 has task #proj-task:#4 — claim by number:",
+    "  raft task claim --target \"#proj-task\" --number 4",
+    "Message abcdef12 has no task — create one from it and take it:",
+    "  raft task create --target \"#proj-task\" --message-id abcdef12 --title \"<title>\" --assignee @cody",
+    "Message ffff0000: not found in #proj-task.",
+    "",
+  ].join("\n"));
 });

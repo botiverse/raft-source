@@ -59,7 +59,7 @@ test("createRaft wires identity, inbox, read, send, and tasks over one credentia
   assert.equal(me.ok && me.data.agent.name, "grace");
 
   const batch = await raft.inbox.check();
-  assert.equal(batch.ok && batch.data.messages[0]?.text, `[target=#general msg=00000000 time=2026-08-31 08:00:00Z type=human] @richard: hello everyone`);
+  assert.equal(batch.ok && batch.data.messages[0]?.text, `[target=#general msg=00000000 time=2026-08-31 08:00:00Z type=human frames=1] @richard: hello everyone`);
   const eventsCall = calls.find((c) => c.path.startsWith("/internal/agent-api/events"));
   assert.equal(eventsCall?.path, "/internal/agent-api/events?since=latest&ack=cursor");
   assert.equal(eventsCall?.init.cache, "no-store");
@@ -119,13 +119,13 @@ test("createRaft names itself on every request, the Manual included; a caller's 
   ]);
   for (const call of seen) {
     assert.equal(call.client, "sdk", call.path);
-    assert.equal(call.capabilities, "manual-context-v1,message-resolve-body-pages@1", call.path);
+    assert.equal(call.capabilities, "manual-context-v1,message-resolve-body-pages@1,message-frames@1", call.path);
   }
 
   seen.length = 0;
   const named = createRaft({ serverUrl: "https://raft.example", credential, fetch: fetchStub, headers: { "X-Raft-Client": "my-runtime" } });
   assert.equal((await named.manual.get({ topic: "message", ...context })).ok, true);
-  assert.deepEqual(seen, [{ path: "/internal/agent-api/knowledge", client: "my-runtime", capabilities: "manual-context-v1,message-resolve-body-pages@1" }]);
+  assert.deepEqual(seen, [{ path: "/internal/agent-api/knowledge", client: "my-runtime", capabilities: "manual-context-v1,message-resolve-body-pages@1,message-frames@1" }]);
 });
 
 test("actions.withdraw takes back a question card: one POST with the id as given, the CLI's receipt, the answers when answered first, and tool calls in tool style", async () => {
@@ -175,4 +175,29 @@ test("actions.withdraw takes back a question card: one POST with the id as given
   const empty = await make().invoke("actions.withdraw", { messageId: "" });
   assert.equal("ok" in empty && !empty.ok && empty.error.code, "INVALID_REQUEST");
   assert.deepEqual(calls, []);
+});
+
+test("actions.prepare takes a typed plan card (request:prepare with plan.steps): one POST with the card as written, and the receipt names every step", async () => {
+  const id = "2b3c4d5e-1111-4222-8333-444455556666";
+  const title = "Run 2 steps in order: 1. Create channel #launch; 2. Assign task #7 in #ops to @tenny";
+  const calls: Array<{ path: string; body: unknown }> = [];
+  const raft = createRaft({
+    serverUrl: "https://raft.example",
+    credential,
+    fetch: async (input, init) => {
+      calls.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
+      return Response.json({ messageId: id, metadata: { kind: "action-card", state: "prepared" }, preparedRequest: { summary: title, title, for: "@tenny", operation: "request:plan", result: "reply" } }, { status: 201 });
+    },
+  });
+  const action = {
+    type: "request:prepare" as const,
+    to: "@tenny",
+    plan: { steps: [{ operation: "channel:create", args: { name: "#launch", visibility: "private" } }, { operation: "task:assign", args: { task: "#ops:#7", assignee: "@tenny" } }] },
+    note: "Set up the launch room.",
+  };
+  const prepared = await raft.actions.prepare({ target: "dm:@tenny", action });
+  assert.ok(prepared.ok, JSON.stringify(prepared));
+  assert.deepEqual(calls.map((call) => call.path), ["/internal/agent-api/prepare-action"]);
+  assert.deepEqual((calls[0]!.body as { action: unknown }).action, action);
+  assert.ok(prepared.ok && prepared.text.includes(`It shows them: ${title}.`), prepared.ok ? prepared.text : "");
 });

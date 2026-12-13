@@ -119,7 +119,7 @@ test("a client without card.v2: the version 1 callback exactly as the GET sends 
   for (const call of calls) {
     assert.deepEqual(Object.keys(call.body).sort(), ["request_id", "url", "version"]);
     assert.equal(call.body.version, 1);
-    assert.deepEqual(call.options, { response: "preview" }, "v1 answers get the C0-key check before JSON.parse, and no Accept-Language");
+    assert.deepEqual(call.options, { response: "preview", context: { appId: fx.client.id, serverId: fx.server.id } }, "v1 answers get the C0-key check before JSON.parse, and no Accept-Language");
     assert.equal(call.claims.iss, oidcIssuer(undefined, fx.server.slug), "v1 keeps the slug issuer");
     assert.equal(call.claims.jti, call.body.request_id);
   }
@@ -139,7 +139,7 @@ test("the version 2 callback carries capabilities and locale, Accept-Language an
   assert.deepEqual(Object.keys(call!.body).sort(), ["client_capabilities", "locale", "request_id", "url", "version"]);
   assert.deepEqual(call!.body, { version: 2, url: `${origin}/pr/1`, request_id: call!.body.request_id, client_capabilities: ["button.v1", "card.v2", "undo.v1"], locale: "zh-CN" },
     "only known capabilities, deduplicated; relative_time.v1 and unknown values are ignored");
-  assert.deepEqual(call!.options, { acceptLanguage: "zh-CN", response: "text" });
+  assert.deepEqual(call!.options, { acceptLanguage: "zh-CN", response: "text", context: { appId: fx.client.id, serverId: fx.server.id } });
   assert.equal(call!.claims.iss, oidcIssuer(undefined, fx.server.id), "v2 names the Server by id (addendum 1 §5)");
   assert.notEqual(call!.claims.iss, oidcIssuer(undefined, fx.server.slug));
   assert.equal(call!.claims.server_role, "owner");

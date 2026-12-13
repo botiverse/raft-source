@@ -7,6 +7,7 @@ import DismissBackdrop from "../../components/ui/DismissBackdrop";
 import { ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenClose } from "../../components/ui/useAnchorHiddenClose";
 import { focusFirstMenuItem, stopMouseDownPropagation } from "./searchMenuEvents";
 import type { SearchChannelContextMenuState } from "./useSearchResultActions";
+import { useChannelDisplayNameOf } from "../../components/agent/channelDisplayName";
 
 /** A channel result's context menu (right click): Open, in the conversation. */
 export function SearchChannelContextMenu({
@@ -19,6 +20,7 @@ export function SearchChannelContextMenu({
   onOpen: () => void;
 }) {
   const { formatMessage } = useIntl();
+  const menuPlace = useChannelDisplayNameOf(menu.result.type === "channel" ? { id: menu.result.channelId, name: menu.result.title } : null);
   const [menuNode, setMenuNode] = useState<HTMLDivElement | null>(null);
   useAnchorHiddenClose(menuNode, menu.anchor, onClose);
   // The first item takes the focus once the menu is mounted (and its items known to Base UI, so it shows highlighted).
@@ -44,7 +46,7 @@ export function SearchChannelContextMenu({
         <ContextMenuContent
           ref={setMenuNode}
           anchor={menu.anchor}
-          aria-label={formatMessage({ id: "search.channelMenuAria" }, { title: menu.result.title })}
+          aria-label={formatMessage({ id: "search.channelMenuAria" }, { channel: menuPlace?.label ?? menu.result.title })}
           className={`min-w-48 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
           onMouseDown={stopMouseDownPropagation}
           onKeyDown={handleChannelContextMenuKeyDown}

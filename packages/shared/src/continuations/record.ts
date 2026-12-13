@@ -68,6 +68,8 @@ export type AskOption = string | { label: string; input: "stdin" };
 type AskCommon = {
   question: string;
   preview?: string;
+  /** One line printed under the ways to answer: what the agent can do instead of answering (run something else first). */
+  note?: string;
   /** Overrides the default time this continuation can be answered in. */
   expiresInMs?: number;
 };

@@ -85,7 +85,8 @@ test("item 1: reasoning effort becomes a dependent_select on the model (Codex, G
     ["claude", { reasoningEffort: "model" }],
     ["copilot", { reasoningEffort: "model" }],
     ["kimi-sdk", { reasoningEffort: "model" }],
-    ["pi", { reasoningEffort: "model", providerReasoningEffort: "providerModel" }],
+    ["pi", { reasoningEffort: "model" }],
+    ["pi-sdk", { reasoningEffort: "model", providerReasoningEffort: "providerModel" }],
   ] as const) {
     const v3 = asV3(runtime);
     for (const [key, parent] of Object.entries(fields)) {

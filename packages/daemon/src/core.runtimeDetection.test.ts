@@ -6,7 +6,7 @@ import path from "node:path";
 import { test } from "vitest";
 import { SERVER_CAPABILITY_MIGRATION_BACKUP_IGNORE_SOURCES_V1, SERVER_CAPABILITY_RUNTIME_DETECTION_ASYNC_V1, type MachineToServerMessage, type ServerToMachineMessage } from "@botiverse/raft-shared";
 import { changedRuntimeVersions, DaemonCore, migrationSummaryMayReportIgnoreSources,
-  migrationSummaryMayReportIgnoredPartial, migrationSummaryMayReportSkippedUnreadable, migrationSummaryMayReportIgnoreLinesNotApplied, type RuntimeDetection } from "./core";
+  migrationSummaryMayReportIgnoredPartial, migrationSummaryMayReportSkippedUnreadable, migrationSummaryMayReportIgnoreLinesNotApplied, migrationSummaryMayReportIncludedLargest, migrationSummaryMayReportPhase0Measure, type RuntimeDetection } from "./core";
 import type { WebSocketLike } from "./connection";
 import type { RuntimeDetectionRoundOptions, RuntimeDetectionRoundResult } from "./runtimeDetectionRound";
 
@@ -462,6 +462,20 @@ test("naming ignore lines not applied needs both the Server and the target Compu
   assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, {}), false);
   assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(true, { targetAcceptsIgnoreLinesNotApplied: false }), false);
   assert.equal(migrationSummaryMayReportIgnoreLinesNotApplied(false, { targetAcceptsIgnoreLinesNotApplied: true }), false);
+});
+
+test("naming the largest paths that moved needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportIncludedLargest(true, { targetAcceptsIncludedLargest: true }), true);
+  assert.equal(migrationSummaryMayReportIncludedLargest(true, {}), false);
+  assert.equal(migrationSummaryMayReportIncludedLargest(true, { targetAcceptsIncludedLargest: false }), false);
+  assert.equal(migrationSummaryMayReportIncludedLargest(false, { targetAcceptsIncludedLargest: true }), false);
+});
+
+test("Phase 0 measuring needs both the Server and the target Computer to accept it", () => {
+  assert.equal(migrationSummaryMayReportPhase0Measure(true, { targetAcceptsPhase0Measure: true }), true);
+  assert.equal(migrationSummaryMayReportPhase0Measure(true, {}), false);
+  assert.equal(migrationSummaryMayReportPhase0Measure(true, { targetAcceptsPhase0Measure: false }), false);
+  assert.equal(migrationSummaryMayReportPhase0Measure(false, { targetAcceptsPhase0Measure: true }), false);
 });
 
 test("#proj-raft-computer:#120: the quiet version check re-announces only when a runtime CLI changed while connected", async () => {

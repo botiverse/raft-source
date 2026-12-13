@@ -1,7 +1,7 @@
 import { Badge, Button, Input, ListRow, ListRowBody, ListRowDescription, ListRowGroup, ListRowTitle } from "@botiverse/raft-ui";
 import { useCallback, useId, useState, useEffect, useMemo, useRef } from "react";
 import type { ChangeEvent, FormEvent } from "react";
-import { Check, ChevronDown, Plug, User, Shield } from "lucide-react";
+import { Check, ChevronDown, Plug, User } from "lucide-react";
 import { useAuthStore } from "../../../store/authStore";
 import ConfirmDialog from "../../../components/ConfirmDialog";
 import Banner from "../../../components/ui/Banner";
@@ -394,11 +394,7 @@ export function AccountSection({
             <FormField id="email" label={formatMessage({ id: "settings.account.emailLabel" })} size="compact">
               <div className="flex items-center gap-2">
                 <span className="min-w-0 truncate font-mono text-mono-code text-foreground">{user?.email}</span>
-                {user?.emailVerified ? (
-                  <Badge variant="success" appearance="soft">
-                    <Shield size={10} /> {formatMessage({ id: "settings.account.verified" })}
-                  </Badge>
-                ) : (
+                {user?.emailVerified ? null : (
                   <Badge variant="warning" appearance="soft">
                     {formatMessage({ id: "settings.account.unverified" })}
                   </Badge>

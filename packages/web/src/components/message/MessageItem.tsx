@@ -1,6 +1,8 @@
 import { ArtifactMessageRefs, ArtifactSavedAttachments, useArtifactAttachmentMenu } from "../../apps/artifacts";
 import { ProfileDescription } from "./ProfileDescription";
 import { channelAnnouncementNoticeLine } from "../channel/channelAnnouncementNotice";
+import { taskAmendNoticeLine } from "../task/taskAmendNotice";
+import { deliveryHoldNoticeLine } from "../channel/deliveryHoldNotice";
 import { trackMessageAction, messageMenuSurface } from "../../analytics/entries";
 import { MessageLinkCardsProvider, useMessageLinkCards } from "./useMessageLinkCards";
 import { serverReadsMessageLinks } from "./linkCardRead";
@@ -18,8 +20,9 @@ import { loadMessageCardBody } from "./messageCardBodyChunk";
 import { loadForwardedBundleRouteCard } from "./forwardedBundleRouteCardChunk";
 import type { ChangeEvent, FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent, PointerEvent as ReactPointerEvent, ReactNode, TouchEvent } from "react";
 import { useIntl } from "react-intl";
+import { useMediaQuery } from "../../hooks/effectPrimitives";
 import type { IntlShape } from "react-intl";
-import { Copy, Download, Play, Pause, Volume2, SquareCheckBig, Link, Bookmark, BookmarkMinus, Languages, AlertTriangle, Plus, Eye, Music, Paperclip, ListChecks, SquareDashedText, RefreshCw, MessageSquareDot, TextQuote } from "lucide-react";
+import { Copy, Download, Play, Pause, Volume2, SquareCheckBig, Link, Bookmark, BookmarkMinus, Languages, AlertTriangle, Plus, Music, Paperclip, ListChecks, SquareDashedText, MessageSquareDot, TextQuote, Trash2, Pencil } from "lucide-react";
 import {
   Badge,
   Button,
@@ -61,14 +64,6 @@ import {
   MessageReactionTooltipNameText,
   MessageReactionTooltipNames,
   MessageReactionTooltipSeparator,
-  MessageVideoPreview,
-  MessageVideoPreviewAction,
-  MessageVideoPreviewFailureAction,
-  MessageVideoPreviewFailureContent,
-  MessageVideoPreviewFailureIcon,
-  MessageVideoPreviewFailureTitle,
-  MessageVideoPreviewFallback,
-  MessageVideoPreviewMedia,
   Popover,
   PopoverContent,
   PreviewCard,
@@ -104,18 +99,23 @@ import {
   MessageItemDelegatedByName,
 } from "@botiverse/raft-ui/wip";
 import { delegatedByOf, isRetractedMessage } from "./delegatedMessage";
+import { canDeleteForEveryone, canEditMessage, canHideForMe, EDITED_MARKER_HEADER_ROOM, editedAtOf, formatDeletedNotice, mutationWindowMinutes } from "./messageMutation";
+import { MESSAGE_EDIT_LIMIT } from "./messageMutationClient";
+import { DeleteMessageDialog } from "./DeleteMessageDialog";
+import { useHiddenForMe, useLocalMessageDeletes, useRowToast } from "./localMessageDeletes";
+import { useRowAboveUndoToast } from "./useRowAboveUndoToast";
+import { quoteStatusesOf } from "./quoteBlockStatus";
+import { InlineMessageEditor } from "./InlineMessageEditor";
+import { startMessageEdit, useMessageEditStore } from "../../store/messageEditStore";
+import { EditedMarker } from "./EditedMarker";
 import type { DelegatedBy } from "./delegatedMessage";
-import { delegatedReceiptsOf, joinedNotForwardedOf } from "../../assistant/delegatedReceipt";
-import { isWeChatConnectedNotice } from "../../assistant/wechatNotice";
+import { delegatedReceiptsOf, joinedNotForwardedOf } from "./delegatedReceipt";
 import { readTaskHandoffNotice } from "../task/taskHandoffNotice";
 import type { TaskHandoffNotice, TaskHandoffTimeline } from "../task/taskHandoffNotice";
 import { useTaskPartyIdentity } from "../task/useTaskPartyIdentity";
 
 const DelegatedReceiptLines = lazyDeferred(() =>
-  import("../../assistant/DelegatedReceiptLines").then((mod) => ({ default: mod.DelegatedReceiptLines })),
-);
-const WeChatConnectedNotice = lazyDeferred(() =>
-  import("../../assistant/WeChatConnectedNotice").then((mod) => ({ default: mod.WeChatConnectedNotice })),
+  import("./DelegatedReceiptLines").then((mod) => ({ default: mod.DelegatedReceiptLines })),
 );
 const LazyTaskHandoffCard = lazy(loadTaskHandoffCard);
 const ReadOnlyMessageAttachments = lazyDeferred(() => import("./ReadOnlyMessageAttachments"));
@@ -127,10 +127,13 @@ import { useStore } from "zustand";
 import {
   buildWholeMessageQuoteExcerpt,
   extractQuoteReplyPreviewText,
+  isAttachmentsOnlyPlaceholder,
   isSubConversationType,
   messageReactionActorsDiscussion,
   messageRef as canonicalMessageRef,
+  MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY,
   WORKER_V1_FEATURE_FLAG_KEY,
+  currentTimeMs,
 } from "@botiverse/raft-shared";
 import type {
   ActionCardMetadata,
@@ -163,7 +166,7 @@ import type { Task } from "../../store/taskStore";
 // Parked with its render site below — see the note there.
 import TaskChipList from "../task/TaskChipList";
 import { CreateTaskDialog } from "../task/DeferredCreateTaskDialog";
-import { openTaskConversationDialog, useOpenTask } from "../task/useOpenTask";
+import { useOpenTask } from "../task/useOpenTask";
 import { isThreadFollowed, useThreadStore } from "../../store/threadStore";
 import { resolveMessageLinkIds } from "../../store/threadLinkIds";
 import { loadConversationIdentity } from "../../utils/messagePlace";
@@ -186,7 +189,6 @@ import { useRaftPermalinkHostnames } from "../../store/raftAppHosts";
 import { useActorFallback } from "../../store/localTables/useActorFallback";
 import { useTranslationStore } from "../../store/translationStore";
 import type { PreferredTranslationDisplay, TranslationEntry } from "../../store/translationStore";
-import { useLegacyTaskPanelStore } from "../../store/legacyTaskPanelStore";
 import {
   getMessageAvatarSizeClass,
   getMessageBodyFontSizeClass,
@@ -197,7 +199,8 @@ import {
   useAppearanceStore,
 } from "../../store/appearanceStore";
 import api from "../../api/client";
-import { downloadAttachmentById, useAttachmentDownloading } from "./downloadAttachment";
+import { DownloadProgressMark } from "./DownloadProgressMark";
+import { downloadAttachmentById, useAttachmentDownload } from "./downloadAttachment";
 import { useImageLightboxStore } from "../../store/imageLightboxStore";
 import type { LightboxCommentContext } from "../../store/imageLightboxStore";
 import QuotedMessagePermalinkPreview from "./QuotedMessagePermalinkPreview";
@@ -235,9 +238,19 @@ import { useReadReceiptStore } from "../../store/readReceiptStore";
 import { DmReadStatusLine } from "./MessageReadStatusLine";
 import { selectIsAgentDmSurface, selectIsDmSurface } from "../../store/channelDmSurface";
 import { fetchAttachmentPreviewCardSummary } from "./attachmentPreviewSummaryCache";
-import { fetchInlineAttachmentUrls } from "./inlineAttachmentUrlCache";
+import {
+  fetchInlineAttachmentEntries,
+  getCachedInlineAttachmentEntry,
+  invalidateInlineAttachmentUrl,
+  pickAttachmentPreviewUrl,
+  refreshInlineAttachmentEntry,
+} from "./inlineAttachmentUrlCache";
+import type { RefetchAttachmentImageSrc } from "./useImageSrcRefetchOnce";
 import { openDocumentPreview } from "./openDocumentPreview";
 import { openMediaPreview } from "./openMediaPreview";
+import { openObjectInShell } from "../../workspace/openObject";
+import { fileObjectRef } from "./fileObjectRef";
+import { useObjectDragSource } from "../../workspace/objectDragSource";
 import { useMediaPreviewStore } from "../../store/mediaPreviewStore";
 import { useDocumentPreviewStore } from "../../store/documentPreviewStore";
 import { DOCUMENT_PREVIEW_LABEL_ID, INLINE_AUDIO_PREVIEW_CARD_CLASS } from "./attachmentPreviewLabels";
@@ -267,6 +280,13 @@ import { MessageForwardContext } from "./messageForwardContext";
 import { MessageSelectIntentContext } from "./messageSelectIntent";
 import { ForwardIcon } from "./messageForwardIcon";
 import { MessageSelectTextDrawer } from "./DeferredMessageSelectTextDrawer";
+import { MessageActionSheet } from "./DeferredMessageActionSheet";
+import {
+  isLongPressMoveBeyondTolerance,
+  LONG_PRESS_HOLD_MS,
+} from "./messageActionSheetModel";
+import type { MessageActionSheetView } from "./messageActionSheetModel";
+import { PHONE_MEDIA_QUERY } from "../ui/NarrowDialog";
 import { getForwardableMessages } from "./forwardSelectionUtils";
 import { AttachmentChip } from "./AttachmentChip";
 import { AttachmentMetaText } from "./AttachmentMetaText";
@@ -276,13 +296,15 @@ import {
   getImageGalleryPreviewSrc,
   isOptimisticAttachment,
   isPreviewableImageAttachment,
+  parseImageInlineFallbackKey,
   removeImageInlineFallbackUrl,
   retainImageInlineFallbackUrls,
   setImageInlineFallbackUrl,
   shouldRenderImageAsAttachmentChip,
-  splitImageInlineFallbackKey,
 } from "./urlImageFallback";
 import { ThreadRepliesBadge } from "./ThreadRepliesBadge";
+import { WaitingOnYouTag } from "../thread/WaitingOnYouTag";
+import { useToAnswerWaitingInThreadOf } from "../../store/toAnswerWaiting";
 import CollapsibleMessageContent from "./CollapsibleMessageContent";
 import { MessageContentClampLinesContext } from "./messageContentClamp";
 import { readMessageCard } from "./messageCardRead";
@@ -309,7 +331,7 @@ import {
   cancelUnmanagedPopoverDismiss,
   useAnchorHiddenClose,
 } from "../ui/useAnchorHiddenClose";
-import { capturePointAnchor } from "../ui/popupAnchor";
+import { capturePointAnchor, ignoreOpeningRightRelease } from "../ui/popupAnchor";
 import type { PopupAnchorTarget } from "../ui/popupAnchor";
 import { MESSAGE_MENU_ITEM_SELECTOR, nextMessageMenuItem } from "./messageMenuKeyboard";
 import { isForwardedBundleMetadata } from "./forwardedBundleMetadata";
@@ -340,10 +362,10 @@ import type { MessageMarkdownRefProps } from "./MessageMarkdownBody";
 import { useOpenRaftPermalink } from "./useOpenRaftPermalink";
 import { taskNumberSigil } from "./messageMarkdownRefs";
 import type { MentionEntry } from "./messageMarkdownRefs";
-import { externalMentionSpansOf, NO_EXTERNAL_MENTION_SPANS } from "./externalMentionSpans";
+import { externalMentionSpansOf } from "./externalMentionSpans";
 import { LinkCardBoundary } from "./LinkCardBoundary";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
-import { mediaControlsCrashGuardProps } from "../../utils/desktopMediaControls";
+import { InlineVideoAttachmentCard } from "./video/InlineVideoAttachmentCard";
 
 export type { MentionEntry };
 
@@ -574,12 +596,17 @@ interface DocumentAttachmentPreviewState {
 
 const EMPTY_IMAGE_INLINE_FALLBACK_URLS: Record<string, string> = {};
 
+type ImageInlineFallbackChildren = (
+  fallbackUrls: Record<string, string>,
+  refetchFallbackUrl?: RefetchAttachmentImageSrc,
+) => ReactNode;
+
 function ImageInlineFallbackLoader({
   fallbackKey,
   children,
 }: {
   fallbackKey: string;
-  children: (fallbackUrls: Record<string, string>) => ReactNode;
+  children: ImageInlineFallbackChildren;
 }) {
   // The parent seam must keep empty keys off this state/effect-bearing path.
   // Stryker disable next-line all: this invariant is the oracle for mutations of that parent seam.
@@ -594,21 +621,35 @@ function ImageInlineFallbackLoader({
   // permanently to a file chip.
   // oxlint-disable-next-line react-doctor/no-cascading-set-state
   useEffect(() => {
-    const attachmentIds = splitImageInlineFallbackKey(fallbackKey);
+    const specs = parseImageInlineFallbackKey(fallbackKey);
+    const attachmentIds = specs.map((spec) => spec.id);
     let cancelled = false;
     const controller = new AbortController();
     // oxlint-disable-next-line react-doctor/no-adjust-state-on-prop-change
     setFallbackUrls((current) => retainImageInlineFallbackUrls(current, attachmentIds));
 
+    // When a direct-upload background thumbnail finishes and `message:updated`
+    // flips `hasThumbnail` to true while `thumbnailUrl` is scrubbed on the room
+    // broadcast, drop any cached entry that lacked a thumbnail so the batch
+    // fetch below picks up the newly generated signed thumbnail.
+    for (const spec of specs) {
+      if (spec.hasThumbnail) {
+        const cached = getCachedInlineAttachmentEntry(spec.id);
+        if (cached && !cached.thumbnailUrl && !cached.rasterPreviewUrl) {
+          invalidateInlineAttachmentUrl(spec.id);
+        }
+      }
+    }
+
     // One request for the whole gallery instead of one per image.
-    void fetchInlineAttachmentUrls(attachmentIds)
-      .then((urls) => {
+    void fetchInlineAttachmentEntries(attachmentIds)
+      .then((entries) => {
         if (cancelled) return;
-        for (const attachmentId of attachmentIds) {
-          const url = urls.get(attachmentId);
+        for (const spec of specs) {
+          const url = pickAttachmentPreviewUrl(entries.get(spec.id), { rasterOnly: spec.rasterOnly });
           setFallbackUrls((current) => url
-            ? setImageInlineFallbackUrl(current, attachmentId, url)
-            : removeImageInlineFallbackUrl(current, attachmentId));
+            ? setImageInlineFallbackUrl(current, spec.id, url)
+            : removeImageInlineFallbackUrl(current, spec.id));
         }
       });
 
@@ -619,12 +660,24 @@ function ImageInlineFallbackLoader({
   }, [fallbackKey]);
   // Stryker restore all
 
-  return children(fallbackUrls);
+  // The fetched URL can fail to load (seen on bridged images, which have no
+  // thumbnail, or expired signed thumbnails); the tile asks for one fresh URL
+  // before its placeholder.
+  const refetchFallbackUrl = useCallback<RefetchAttachmentImageSrc>(async (attachmentId) => {
+    const spec = parseImageInlineFallbackKey(fallbackKey).find((item) => item.id === attachmentId);
+    const entry = await refreshInlineAttachmentEntry(attachmentId);
+    const url = pickAttachmentPreviewUrl(entry, { rasterOnly: spec?.rasterOnly ?? false });
+    if (!url) return false;
+    setFallbackUrls((current) => setImageInlineFallbackUrl(current, attachmentId, url));
+    return true;
+  }, [fallbackKey]);
+
+  return children(fallbackUrls, refetchFallbackUrl);
 }
 
 function renderWithImageInlineFallback(
   fallbackKey: string,
-  children: (fallbackUrls: Record<string, string>) => ReactNode,
+  children: ImageInlineFallbackChildren,
 ) {
   if (!fallbackKey) return children(EMPTY_IMAGE_INLINE_FALLBACK_URLS);
   return <ImageInlineFallbackLoader fallbackKey={fallbackKey}>{children}</ImageInlineFallbackLoader>;
@@ -691,6 +744,8 @@ function AttachmentCard({
   onDownload,
   messageId,
   conversationId,
+  messageSenderId,
+  messageSenderType,
 }: {
   attachment: NonNullable<Message["attachments"]>[number];
   isOptimistic: boolean;
@@ -704,6 +759,9 @@ function AttachmentCard({
   /** The message and conversation the attachment is in (workspace Artifacts: Save as Artifact). */
   messageId: string;
   conversationId: string;
+  /** Its message's sender: a file's comments are about that message (the workspace file tab's, as the viewer's). */
+  messageSenderId: Message["senderId"];
+  messageSenderType: Message["senderType"];
 }) {
   const { formatMessage } = useIntl();
   const handleClick = useCallback(() => onClick(attachment), [onClick, attachment]);
@@ -714,6 +772,12 @@ function AttachmentCard({
   // be saved; nothing with the flag off. The "Saved as" lines go under the group.
   const artifactContext = useMemo(() => ({ messageId, conversationId, onDownload: handleDownload }), [messageId, conversationId, handleDownload]);
   const artifactMenu = useArtifactAttachmentMenu(attachment, artifactContext);
+  // What a drag of the card into the workspace panes opens (#proj-workspace:#487): this file, as its click does.
+  // Only registered: nothing here is draggable unless the shell (workspace_tabs_v0) asks (objectDragSource.ts).
+  const dragSource = useObjectDragSource(isOptimistic ? null : {
+    ref: fileObjectRef(attachment, { id: messageId, channelId: conversationId, senderId: messageSenderId, senderType: messageSenderType }),
+    title: attachment.filename,
+  });
 
   const audioSecondaryDownload = useMemo(() => isAudio
     ? { onClick: handleDownload, label: formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename }), affordanceName: "audio-download" }
@@ -766,6 +830,7 @@ function AttachmentCard({
   if (isDiffPatch) {
     return (
       <AttachmentChip
+        cardRef={dragSource}
         attachment={attachment}
         isOptimistic={isOptimistic}
         menu={artifactMenu}
@@ -780,6 +845,7 @@ function AttachmentCard({
   if (isDocumentPreview) {
     return (
       <AttachmentChip
+        cardRef={dragSource}
         attachment={attachment}
         isOptimistic={isOptimistic}
         menu={artifactMenu}
@@ -807,6 +873,7 @@ function AttachmentCard({
 
   return (
     <AttachmentChip
+        cardRef={dragSource}
       attachment={attachment}
       isOptimistic={isOptimistic}
       menu={artifactMenu}
@@ -838,155 +905,6 @@ function ScreenshotAttachmentSummary({ attachments }: { attachments: readonly Me
         </span>
       ))}
     </div>
-  );
-}
-
-function InlineVideoAttachmentCard({
-  attachment,
-  isOptimistic,
-  onOpenPreview,
-  onDownload,
-}: {
-  attachment: NonNullable<Message["attachments"]>[number];
-  isOptimistic: boolean;
-  onOpenPreview: (attachment: NonNullable<Message["attachments"]>[number]) => void | Promise<void>;
-  onDownload: (attachment: NonNullable<Message["attachments"]>[number]) => void | Promise<void>;
-}) {
-  const { formatMessage } = useIntl();
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const media = useRefreshingMediaUrl({
-    attachmentId: attachment.id,
-    localPreviewUrl: attachment.localPreviewUrl,
-    disabled: isOptimistic,
-    mediaKind: "video",
-  });
-  const { url: inlineUrl, loading: loadingUrl, failure, load: loadInlineVideoUrl, abort: abortInlineVideoUrl } = media;
-
-  const handleOpenPreview = useCallback(() => {
-    if (!isOptimistic) void onOpenPreview(attachment);
-  }, [onOpenPreview, attachment, isOptimistic]);
-  const handleDownload = useCallback(() => {
-    void onDownload(attachment);
-  }, [onDownload, attachment]);
-  const downloading = useAttachmentDownloading(attachment.id);
-
-  useEffect(() => {
-    const node = containerRef.current;
-    if (!node || isOptimistic) return;
-    if (typeof window === "undefined" || !("IntersectionObserver" in window)) {
-      loadInlineVideoUrl();
-      return abortInlineVideoUrl;
-    }
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) {
-          loadInlineVideoUrl();
-        } else {
-          videoRef.current?.pause();
-        }
-      },
-      { rootMargin: "160px 0px" },
-    );
-    observer.observe(node);
-    return () => {
-      observer.disconnect();
-      abortInlineVideoUrl();
-    };
-  }, [attachment.id, isOptimistic, loadInlineVideoUrl, abortInlineVideoUrl]);
-
-  const downloadAction = (
-    <MessageVideoPreviewFailureAction
-      onClick={handleDownload}
-      aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
-    >
-      <Download size={13} />
-      {formatMessage({ id: "message.messageItem.downloadToView" })}
-    </MessageVideoPreviewFailureAction>
-  );
-
-  return (
-    <Tooltip content={attachment.filename}>
-    <MessageVideoPreview
-      ref={containerRef}
-      data-message-affordance="inline-video-preview"
-    >
-      {inlineUrl && !failure ? (
-        <MessageVideoPreviewMedia
-          render={<video
-            ref={videoRef}
-            title={formatMessage({ id: "message.messageItem.videoAttachmentTitle" }, { filename: attachment.filename })}
-            src={inlineUrl}
-            controls
-            {...mediaControlsCrashGuardProps("video")}
-            playsInline
-            preload="metadata"
-            {...media.mediaEvents}
-          />}
-        />
-      ) : (
-        <MessageVideoPreviewFallback>
-          {isOptimistic || loadingUrl ? (
-            <Spinner size="md" variant="inverse" aria-label={formatMessage({ id: "common.loadingLabel" })} />
-          ) : failure === "unsupported" ? (
-            <MessageVideoPreviewFailureContent>
-              <MessageVideoPreviewFailureIcon>
-                <AlertTriangle size={24} />
-              </MessageVideoPreviewFailureIcon>
-              <MessageVideoPreviewFailureTitle>{formatMessage({ id: "message.messageItem.codecWarning" })}</MessageVideoPreviewFailureTitle>
-              {downloadAction}
-            </MessageVideoPreviewFailureContent>
-          ) : failure === "unavailable" ? (
-            <MessageVideoPreviewFailureContent>
-              <MessageVideoPreviewFailureIcon>
-                <AlertTriangle size={24} />
-              </MessageVideoPreviewFailureIcon>
-              <MessageVideoPreviewFailureTitle>{formatMessage({ id: "message.messageItem.videoLoadFailed" })}</MessageVideoPreviewFailureTitle>
-              <div className="flex items-center gap-3">
-                <MessageVideoPreviewFailureAction
-                  onClick={media.retry}
-                  aria-label={formatMessage({ id: "message.messageItem.retryVideoPreview" }, { filename: attachment.filename })}
-                >
-                  <RefreshCw size={13} />
-                  {formatMessage({ id: "message.messageItem.videoRetry" })}
-                </MessageVideoPreviewFailureAction>
-                {downloadAction}
-              </div>
-            </MessageVideoPreviewFailureContent>
-          ) : (
-            <Play size={32} />
-          )}
-        </MessageVideoPreviewFallback>
-      )}
-      {!isOptimistic && (
-        <>
-        {/* Our own download: Raft Desktop hides the native controls' download menu (crash guard,
-            utils/desktopMediaControls.ts), so the card offers it here, in the browser too.
-            Sits left of the Eye: the raft-ui action is pinned top-right, so shift one button (2rem) plus a 0.25rem gap. */}
-        <Tooltip content={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}>
-        <MessageVideoPreviewAction
-          onClick={handleDownload}
-          aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
-          data-message-affordance="inline-video-download"
-          className="right-[calc(var(--control-embedded-inset)-1px+2.25rem)]"
-          aria-busy={downloading ? "true" : undefined}
-        >
-          {downloading ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} /> : <Download size={12} />}
-        </MessageVideoPreviewAction>
-        </Tooltip>
-        <Tooltip content={formatMessage({ id: "message.messageItem.openInPreview" }, { filename: attachment.filename })}>
-        <MessageVideoPreviewAction
-          onClick={handleOpenPreview}
-          aria-label={formatMessage({ id: "message.messageItem.openInPreview" }, { filename: attachment.filename })}
-          data-message-affordance="inline-video-expand"
-        >
-          <Eye size={12} />
-        </MessageVideoPreviewAction>
-        </Tooltip>
-        </>
-      )}
-    </MessageVideoPreview>
-    </Tooltip>
   );
 }
 
@@ -1197,14 +1115,19 @@ function InlineAudioAttachmentCard({
   const { url: inlineUrl, loading: loadingUrl, load: loadInlineAudioUrl, abort: abortInlineAudioUrl } = media;
   const loadFailed = media.failure !== null;
 
+  const { downloading, progress: downloadProgress, cancel: cancelDownload } = useAttachmentDownload(attachment.id);
   const handleDownload = useCallback(() => {
     void onDownload(attachment);
   }, [onDownload, attachment]);
-  const downloading = useAttachmentDownloading(attachment.id);
-  // The card's own download: it must not also open the attachment under it.
+  // The card's own download: it must not also open the attachment under it. A press while it runs cancels it.
   const handleDownloadClick = useCallback((event: MouseEvent) => {
-    event.preventDefault(); event.stopPropagation(); handleDownload();
-  }, [handleDownload]);
+    event.preventDefault(); event.stopPropagation();
+    if (downloading && cancelDownload) cancelDownload();
+    else handleDownload();
+  }, [handleDownload, downloading, cancelDownload]);
+  const audioDownloadLabel = downloading && cancelDownload
+    ? formatMessage({ id: "message.attachment.cancelDownload" }, { filename: attachment.filename })
+    : formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename });
 
   useEffect(() => {
     const node = containerRef.current;
@@ -1229,17 +1152,18 @@ function InlineAudioAttachmentCard({
   }, [attachment.id, isOptimistic, loadInlineAudioUrl, abortInlineAudioUrl]);
 
   const downloadButton = (
-    <Tooltip content={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}>
+    <Tooltip content={audioDownloadLabel}>
     <Button
       variant="ghost"
       size="icon-md"
       data-message-affordance="audio-download"
-      aria-label={formatMessage({ id: "message.messageItem.downloadFile" }, { filename: attachment.filename })}
+      aria-label={audioDownloadLabel}
       onClick={handleDownloadClick}
-      loading={downloading}
+      loading={downloading && !downloadProgress}
       loadingLabel={formatMessage({ id: "message.attachment.downloading" })}
+      aria-busy={downloading ? "true" : undefined}
     >
-      <Download />
+      {downloading && downloadProgress ? <DownloadProgressMark progress={downloadProgress} size={16} /> : <Download />}
     </Button>
     </Tooltip>
   );
@@ -1370,9 +1294,6 @@ interface MessageItemProps {
   /** Every task linked to this message, by task number. With two or more the
    *  footer chip gives way to the TaskChipList (task v2, behind its flag). */
   linkedTasks?: readonly Task[];
-  /** The thread's first message: Done and Closed fold behind one row while a
-   *  task is still open (TaskChipList `foldDone`). */
-  foldDoneTasks?: boolean;
   senderAvatarTestId?: string;
   mentionComposerChannelId?: string;
   /**
@@ -2020,19 +1941,50 @@ function taskAssigneeHandle(claimedByName: string) {
 
 const ignoreReadOnlyProjectionNavigation = () => undefined;
 
-const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMessage, mentionMap, channels, previewSenderAgent, previewSenderMember, channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById, threadSummary, parentChannelId, parentMessageId, hideThreadActions, showThreadFollowAction, linkedTask: linkedTaskProp, linkedTasks, foldDoneTasks = false, senderAvatarTestId, mentionComposerChannelId, reactionParentScopeKey, canReact: canReactProp = true, readOnlyProjection = false, readOnlySender, readOnlyReplyScope, onReadOnlyNavigateChannel, onBeforeOpenThread, openThreadParentMessageId, onOpenThread, onOpenProfile, threadSearchHighlightQuery, threadSearchActive, located = false, groupState, followedBy, showDmReadStatus = false, taskHandoffTimeline = null, className }: MessageItemProps) {
+/** A hidden-for-me row on a surface that passes no grouping: on its own, without the header. */
+const HIDDEN_ROW_GROUP_DEFAULTS: MessageGroupState = {
+  isFirstInGroup: true,
+  previousMessageId: null,
+  showAvatar: false,
+  showName: false,
+  dayKey: "",
+  showDayDivider: false,
+};
+
+const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: storedMessage, mentionMap, channels, previewSenderAgent, previewSenderMember, channelParticipantAgentsById, channelParticipantMembersById, channelParticipantExternalsById, threadSummary, parentChannelId, parentMessageId, hideThreadActions, showThreadFollowAction, linkedTask: linkedTaskProp, linkedTasks, senderAvatarTestId, mentionComposerChannelId, reactionParentScopeKey, canReact: canReactProp = true, readOnlyProjection = false, readOnlySender, readOnlyReplyScope, onReadOnlyNavigateChannel, onBeforeOpenThread, openThreadParentMessageId, onOpenThread, onOpenProfile, threadSearchHighlightQuery, threadSearchActive, located = false, groupState: listGroupState, followedBy, showDmReadStatus = false, taskHandoffTimeline = null, className }: MessageItemProps) {
   // RFC 077: a retracted message (sent by an assistant, taken back by its
   // owner) is a single non-interactive record: its sender, time, delegated
   // marks and thread replies stay; its words, attachments, link previews,
   // quotes, reactions, hover actions and menus go. Everything below reads the
   // emptied message, so none of them can render from the stored row.
-  const retracted = isRetractedMessage(rawMessage);
+  // #proj-chat:#65: a delete this device confirmed but hasn't sent yet (its
+  // Undo is open) reads as deleted here already; a message hidden for me that
+  // still has a row (a thread root with replies) is one line the same way.
+  const localDeletedAt = useLocalMessageDeletes((state) => state.forEveryone[storedMessage.id]);
+  const rawMessage = useMemo(
+    () => (localDeletedAt && !storedMessage.deletedAt ? { ...storedMessage, deletedAt: localDeletedAt } : storedMessage),
+    [localDeletedAt, storedMessage],
+  );
+  // Deleted for me: hidden on this device (waiting for its Undo, or sent), or
+  // the server's placeholder for a hidden thread root that keeps its replies
+  // (#18123: only id, channelId, seq, createdAt, threadId, `hiddenForMe`).
+  // Either way one muted line, no author, avatar, actions or Undo.
+  const hiddenForMe = useHiddenForMe(storedMessage.id) || storedMessage.hiddenForMe === true;
+  // Its delete's Undo toast is showing: keep the row in sight above it.
+  const undoToastRoom = useRowAboveUndoToast(`message-${storedMessage.id}`, useRowToast(storedMessage.id));
+  const groupState = useMemo(
+    () => (hiddenForMe ? { ...(listGroupState ?? HIDDEN_ROW_GROUP_DEFAULTS), showAvatar: false, showName: false, previousMessageId: null } : listGroupState),
+    [hiddenForMe, listGroupState],
+  );
+  const retracted = isRetractedMessage(rawMessage) || hiddenForMe;
   const message = useMemo(
     () => (retracted ? { ...rawMessage, content: "", attachments: [], reactions: [] } : rawMessage),
     [rawMessage, retracted],
   );
   const canReact = canReactProp && !retracted;
   const actionable = !readOnlyProjection && !retracted;
+  // What became of the messages it quotes (slock#18101): quoteBlockStatus.ts.
+  const quoteStatuses = useMemo(() => quoteStatusesOf(storedMessage), [storedMessage]);
   // Task v2: every task linked to the message (linkedTasks) renders as the
   // list under it, one included — old tasks whose title is the message itself
   // too (@stdrc). A caller that passes none keeps the single footer chip
@@ -2067,11 +2019,12 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     ? null
     : getHumanDepartureLabel(message.senderMembershipStatus);
   const structuredMentionMap = useMemo(() => buildStructuredMentionMap(message.mentions), [message.mentions]);
-  // A Slack-bridged body's picked Slack members, chipped at their places (the body only).
+  // IM members a body names, chipped at their places (the body only): picked in the IM (a bridged body),
+  // or written with `@` by a Raft member or agent (the server records the place at send).
   const externalMentionSpansRaw = (message as { externalMentionSpans?: unknown }).externalMentionSpans;
   const externalMentionSpans = useMemo(
-    () => (isExternal ? externalMentionSpansOf({ externalMentionSpans: externalMentionSpansRaw }) : NO_EXTERNAL_MENTION_SPANS),
-    [isExternal, externalMentionSpansRaw],
+    () => externalMentionSpansOf({ externalMentionSpans: externalMentionSpansRaw }),
+    [externalMentionSpansRaw],
   );
   // A read-only projection has no member directory: its only mention facts are
   // the display-only ones carried on the message, which also supply the label.
@@ -2087,6 +2040,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const formatMessageRef = useRef(formatMessage);
   formatMessageRef.current = formatMessage;
   const time = formatMessageTime(message.createdAt);
+  // "(edited)" after the time (design 2b, flag on); an edited message then shows its header (messageGrouping rule 4).
+  const editedAt = editedAtOf(rawMessage);
   // Hour and minute only for the continuation-row hover gutter: the full
   // `time` ("Yesterday 3:04") and an AM/PM time like "06:35 PM" are too wide for the
   // 35px gutter. Full date+time in the tooltip. Both go through the shared
@@ -2174,7 +2129,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const agentModelLabelText = showAgentModelNameOption && !isPersonalAssistantSender && !isAppBotSender && !senderOrigin.external
     ? hostedModelLabelText ?? catalogModelLabelText ?? agentModelLabel(senderAgent)
     : null;
-  const isDeactivatedAgent = isAgent && !!senderAgent?.deletedAt;
+  // A deleted agent of another server is in neither the directory nor the
+  // roster: its actors-table row (from `/actors/resolve`) carries the mark.
+  const isDeactivatedAgent = isAgent && !!(senderAgent?.deletedAt ?? senderActor?.deletedAt);
   const viewerUserId = viewer?.id ?? null;
   const serverId = useServerStore((s) => s.current?.id ?? null);
 
@@ -2213,6 +2170,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const dmMainTimelineLab = useServerFeatureFlag(DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY).enabled;
   // Worker v1: a Worker's ended record is its own expandable row; off, the plain system line as before.
   const workerV1 = useServerFeatureFlag(WORKER_V1_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
+  // Deleting your own message for everyone (#proj-chat:#55). Off: no menu item and no request.
+  const messageEditDelete = useServerFeatureFlag(MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
+  const showEditedMarker = messageEditDelete && !!editedAt && !retracted;
   const isAgentDmSurface = useChannelStore((state) => selectIsAgentDmSurface(state, dmSurfaceChannelId));
   const threadReplyStartHidden = !!hideThreadActions || (dmMainTimelineLab && isAgentDmSurface);
   const dmReadReceiptScope = useReadReceiptStore(
@@ -2298,8 +2258,14 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     ? translationSettings.effectiveLanguage
     : null;
   const isOwnHumanMessage = message.senderType === "user" && viewerUserId === message.senderId;
+  // An attachments-only message stores a placeholder as its content ("[1
+  // attachment]", in the sender's language): not words, so it has no body
+  // paragraph and nothing to translate; the attachments below are the message.
+  const attachmentsOnlyPlaceholderBody = !isSystem
+    && (message.attachments?.length ?? 0) > 0
+    && isAttachmentsOnlyPlaceholder(message.content);
   const translationEligible =
-    !isSystem && !messageCard &&
+    !isSystem && !messageCard && !attachmentsOnlyPlaceholderBody &&
     // A retracted message has no words of the sender's left to translate.
     !retracted &&
     !!translationTargetLanguage &&
@@ -2363,8 +2329,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const generatedForwardContent = forwardedBundleMetadata
     ? `Forwarded ${forwardedItemCount} message${forwardedItemCount === 1 ? "" : "s"}`
     : null;
-  const forwardedBundleBodyContent = forwardedBundleMetadata
-    && visibleMessageContent.trim() === generatedForwardContent
+  const forwardedBundleBodyContent = attachmentsOnlyPlaceholderBody || (forwardedBundleMetadata
+    && visibleMessageContent.trim() === generatedForwardContent)
     ? ""
     : visibleMessageContent;
   const permalinkHostnames = useRaftPermalinkHostnames();
@@ -2472,6 +2438,12 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       : isAgent
         ? senderAgent?.displayName || senderAgentDmChannel?.peerDisplayName || senderAgent?.name || senderActor?.displayName || senderActor?.name || message.senderName || formatMessage({ id: "message.messageItem.senderAgentFallback" })
         : message.senderName || formatMessage({ id: "message.messageItem.senderUserFallback" });
+  // A deleted message's one line (design 2c), worded by who deleted it.
+  const deletedNotice = hiddenForMe
+    ? formatMessage({ id: "message.deleted.forMeOnly" })
+    : formatDeletedNotice(formatMessage, rawMessage, {
+      viewerId: viewer?.id, senderName: senderDisplayName, mutationsOn: messageEditDelete,
+    });
   // Member labels (#wg-rbac:#46): the author row says who this is and whether
   // they are from outside. A server role is the hover card's; the one role
   // written here is this server's Guest.
@@ -2548,7 +2520,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (isObjectWindow) void storeOpenThread(target);
     else void openThread(target);
   }, [isObjectWindow, message.channelId, onOpenThread, openThread, parentChannelId, storeOpenThread]);
-  const closeThread = useThreadStore((s) => s.closeThread);
   // Per-row answers, so a change to another thread does not re-render this row.
   const threadFollowedInStore = useThreadStore((s) => isThreadFollowed(s, message.id));
   const followedListThreadChannelId = useThreadStore((s) =>
@@ -2612,7 +2583,6 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     isPreviousGroupedMessageSelected,
   );
   // Stryker restore all
-  const openLegacyTask = useLegacyTaskPanelStore((s) => s.openLegacyTask);
   const closeProfile = useProfileStore((s) => s.closeProfile);
   const canShowThreadFollowAction = !readOnlyProjection && (!hideThreadActions || !!showThreadFollowAction);
   const messageRef = useRef<HTMLDivElement | null>(null);
@@ -2685,12 +2655,19 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const shouldShowThreadRepliesBadge =
     (hasThreadReplies || hasThreadDraft) && !hideThreadActions && !inlineReplySurfaceReplacesBadge;
   const hasThreadFooterMetadata = shouldShowThreadRepliesBadge;
+  // Cards in this message's thread still waiting on the reader (To answer, #raft-architecture:#65).
+  const threadToAnswerWaiting = useToAnswerWaitingInThreadOf(hideThreadActions ? null : message.id, threadDraftChannelId);
   // Stryker restore all
 
   // Stryker disable all: both thread opener payloads are source-contract pinned and
   // behavior-covered through the workspace host; dependency-array deletion is not
   // a meaningful one-shot click mutation.
   const handleReplyInThread = useCallback(() => {
+    // Kept as a workspace tab (#proj-workspace:#487): that tab comes to the front; else, as today.
+    if (!readOnlyProjection && !isObjectWindow && openObjectInShell(
+      { kind: "thread", parentMessageId: message.id, channelId: parentChannelId || message.channelId, ...(threadDraftChannelId ? { threadChannelId: threadDraftChannelId } : {}) },
+      { from: "conversation" },
+    )) return;
     onBeforeOpenThread?.();
     // A thread action is an explicit navigation to the conversation surface.
     // If a profile is currently covering the channel, dismiss it first so the
@@ -2704,7 +2681,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       parentMessageId: message.id,
       initialThreadChannelId: threadDraftChannelId,
     });
-  }, [closeProfile, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, threadDraftChannelId]);
+  }, [closeProfile, isObjectWindow, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, readOnlyProjection, threadDraftChannelId]);
 
   const handleOpenThreadReplies = useCallback((event?: MouseEvent<HTMLButtonElement>) => {
     const chId = parentChannelId || message.channelId;
@@ -2722,6 +2699,11 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
         return;
       }
     }
+    // Kept as a workspace tab (#proj-workspace:#487): its replies bring that tab to the front; else, as today.
+    if (!readOnlyProjection && !isObjectWindow && openObjectInShell(
+      { kind: "thread", parentMessageId: message.id, channelId: chId, ...(threadDraftChannelId ? { threadChannelId: threadDraftChannelId } : {}), ...(firstUnreadThreadMessageId ? { focusedMessageId: firstUnreadThreadMessageId } : {}) },
+      { from: "conversation", ...(event ? { trigger: event } : {}) },
+    )) return;
     onBeforeOpenThread?.();
     // Keep the reply badge/inline preview path consistent with the explicit
     // "Reply in thread" action above when Profile is open over the Channel.
@@ -2733,7 +2715,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       focusedMessageId: firstUnreadThreadMessageId,
       initialThreadChannelId: threadDraftChannelId,
     });
-  }, [closeProfile, firstUnreadThreadMessageId, formatMessage, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, readOnlyProjection, threadDraftChannelId]);
+  }, [closeProfile, firstUnreadThreadMessageId, formatMessage, isObjectWindow, message.channelId, message.id, onBeforeOpenThread, openThread, parentChannelId, readOnlyProjection, threadDraftChannelId]);
   // Stryker restore all
 
   // Scoped attachment comment (cindyz 6/11): clicking the `re:` chip jumps to
@@ -2752,7 +2734,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
         setPendingVideoSeek(ref.attachmentId, seekTime);
         const tryAutoOpen = (n: number) => {
           const el = document.getElementById(`message-${hostMessageId}`);
-          const btn = el?.querySelector('[data-message-affordance="video-preview"]')?.closest("button");
+          const btn = el?.querySelector<HTMLElement>(`[data-attachment-id="${CSS.escape(ref.attachmentId)}"] [data-message-affordance="inline-video-expand"]`);
           if (btn) { btn.click(); return; }
           if (n < 10) setTimeout(() => tryAutoOpen(n + 1), 200);
         };
@@ -3012,7 +2994,49 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     source: "pointer" | "touch";
     fromToolbar?: boolean;
     inQuotePreview?: boolean;
+    /** When it opened: what depends on the time (Delete's window) is judged then, never while it's open. */
+    openedAtMs: number;
   } | null>(null);
+  const isPhoneViewport = useMediaQuery(PHONE_MEDIA_QUERY);
+  const mobileSheetSeqRef = useRef(0);
+  const [mobileSheet, setMobileSheet] = useState<{
+    id: number;
+    phase: "open" | "closing";
+    initialView: MessageActionSheetView;
+    openedAtMs: number;
+    inQuotePreview?: boolean;
+  } | null>(null);
+  const openMobileSheet = useCallback((initialView: MessageActionSheetView, inQuotePreview?: boolean) => {
+    mobileSheetSeqRef.current += 1;
+    setMobileSheet({
+      id: mobileSheetSeqRef.current,
+      phase: "open",
+      initialView,
+      openedAtMs: Date.now(),
+      inQuotePreview,
+    });
+  }, []);
+  const closeMobileSheet = useCallback(() => {
+    setMobileSheet((prev) => (prev ? { ...prev, phase: "closing" } : null));
+  }, []);
+  const clearMobileSheet = useCallback(() => setMobileSheet(null), []);
+  const mobileSheetOpen = mobileSheet?.phase === "open";
+  // Delete (for everyone) on your own message within its window (design 2a),
+  // judged at the moment the menu or sheet opened: it never counts down or
+  // drops out while open; the server's refusal is the truth after that.
+  const menuOpenedAtMs = ctxMenu?.openedAtMs ?? mobileSheet?.openedAtMs ?? null;
+  // Neither while this message is being edited: the edit's own box ends it.
+  const beingEdited = useMessageEditStore((state) => state.session?.messageId === message.id);
+  const menuMutations = messageEditDelete && actionable && menuOpenedAtMs !== null && !beingEdited;
+  const deleteForEveryoneOffered = menuMutations && canDeleteForEveryone(message, viewer?.id, menuOpenedAtMs);
+  // #proj-chat:#65 (design c, v8): with "Delete for me", Delete is on every
+  // message one can see (not a system line); the confirm says for whom.
+  const showDeleteAction = deleteForEveryoneOffered || (menuMutations && canHideForMe(message));
+  // Edit: your own message within its window, unless already edited to the limit (2a, 2b).
+  const showEditAction = deleteForEveryoneOffered && canEditMessage(message, viewer?.id, menuOpenedAtMs, MESSAGE_EDIT_LIMIT);
+  // Whether the confirm offers Delete for everyone: judged when the menu opened, kept while it is open.
+  const [deleteDialog, setDeleteDialog] = useState<{ forEveryone: boolean } | null>(null);
+  const closeDeleteDialog = useCallback(() => setDeleteDialog(null), []);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const [ctxMenuNode, setCtxMenuNode] = useState<HTMLDivElement | null>(null);
   const setCtxMenuElement = useCallback((node: HTMLDivElement | null) => {
@@ -3021,8 +3045,13 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   }, []);
   /** An action chosen in the message menu, recorded with how the menu was opened. */
   const trackFromMenu = useCallback((action: Parameters<typeof trackMessageAction>[0]) => {
-    trackMessageAction(action, ctxMenu ? messageMenuSurface(ctxMenu) : "context_menu", inThread);
-  }, [ctxMenu, inThread]);
+    const surface = ctxMenu
+      ? messageMenuSurface(ctxMenu)
+      : mobileSheetOpen
+        ? "long_press"
+        : "context_menu";
+    trackMessageAction(action, surface, inThread);
+  }, [ctxMenu, inThread, mobileSheetOpen]);
   // Set when the toolbar's More button opened the menu from the keyboard:
   // focus moves into the menu, and Escape hands it back to this button.
   const ctxMenuReturnFocusRef = useRef<HTMLButtonElement | null>(null);
@@ -3100,10 +3129,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     e.preventDefault();
     e.stopPropagation();
     setCtxMenu(null);
+    closeMobileSheet();
     setReactionPicker(null);
-    setSenderCtxMenu({
-      anchor: capturePointAnchor(e.clientX, e.clientY, e.currentTarget),
-    });
+    ignoreOpeningRightRelease(e.clientX, e.clientY);
+    setSenderCtxMenu({ anchor: capturePointAnchor(e.clientX, e.clientY, e.currentTarget) });
   };
   const closeSenderCtxMenu = useCallback(() => setSenderCtxMenu(null), []);
   // The sender menu: closed by its anchor scrolling out of view or going, and by Esc (a "menu" layer).
@@ -3125,10 +3154,16 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const canOpenMenuFromToolbar = !isSystem && !selectionActive;
   const handleForward = useCallback((event?: MouseEvent) => {
     event?.stopPropagation();
-    trackMessageAction("forward", ctxMenu ? messageMenuSurface(ctxMenu) : "hover_toolbar", inThread);
+    const surface = ctxMenu
+      ? messageMenuSurface(ctxMenu)
+      : mobileSheetOpen
+        ? "long_press"
+        : "hover_toolbar";
+    trackMessageAction("forward", surface, inThread);
     setCtxMenu(null);
+    closeMobileSheet();
     forwardMessage?.(message);
-  }, [ctxMenu, forwardMessage, inThread, message]);
+  }, [closeMobileSheet, ctxMenu, forwardMessage, inThread, message, mobileSheetOpen]);
   const documentPreviewLoadingId = useDocumentPreviewStore((state) => state.loadingId);
   const mediaPreviewLoadingId = useMediaPreviewStore((state) => state.loadingId);
   const htmlPreviewLoadingId = mediaPreviewLoadingId;
@@ -3170,8 +3205,11 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   // Long-press to open context menu on mobile
   const longPressTimer = useRef<number | null>(null);
   const longPressFired = useRef(false);
-  // Where the current touch started; null when no finger is down on this row.
+  // Where the current touch started; null once moved > 10 px, pinched, or lifted.
   const touchPointRef = useRef<{ x: number; y: number; inQuotePreview?: boolean } | null>(null);
+  // Stays true for the whole touch contact even after >10 px drag cancels the hold,
+  // preventing Android Chrome's delayed `contextmenu` from opening desktop ContextMenu.
+  const touchGestureActiveRef = useRef(false);
 
   const openTouchContextMenu = useCallback((point: { x: number; y: number; inQuotePreview?: boolean }) => {
     if (longPressTimer.current) {
@@ -3180,19 +3218,25 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     }
     longPressFired.current = true;
     trackMessageAction("open_menu", "long_press", inThread);
+    setReactionPicker(null);
+    if (isPhoneViewport) {
+      setCtxMenu(null);
+      openMobileSheet("actions", point.inQuotePreview);
+      return;
+    }
     setCtxMenu({
       anchor: capturePointAnchor(point.x, point.y, messageRef.current),
       source: "touch",
       inQuotePreview: point.inQuotePreview,
+      openedAtMs: currentTimeMs(),
     });
-    setReactionPicker(null);
     setCtxMenuClickShielded(true);
     if (ctxMenuShieldTimerRef.current) ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
     ctxMenuShieldTimerRef.current = ownerTimers.setTimeout(() => {
       setCtxMenuClickShielded(false);
       ctxMenuShieldTimerRef.current = null;
     }, 600);
-  }, [inThread, ownerTimers]);
+  }, [inThread, isPhoneViewport, openMobileSheet, ownerTimers]);
 
   // Taps on a touch screen (raft-design states.md "Taps on a touch screen",
   // stdrc 2026-10-29): a tap opens the thread (nothing inside a thread), a
@@ -3202,8 +3246,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   // the finger.
   const openQuickReactionsAtTap = useCallback((point: MessageTapPoint) => {
     setCtxMenu(null);
+    closeMobileSheet();
     positionReactionPickerAtTap(point);
-  }, [positionReactionPickerAtTap]);
+  }, [closeMobileSheet, positionReactionPickerAtTap]);
   const readLongPressFired = useCallback(() => longPressFired.current, []);
   const touchTaps = useMessageTouchTaps({
     rowRef: messageRef,
@@ -3243,10 +3288,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     }
     selectThisMessage(e.shiftKey);
   }, [selectThisMessage]);
-  // Shift+mousedown would extend the browser's text selection across every
-  // row up to here; in select mode Shift+click is a range of messages.
+  // In select mode a press is the row's: Shift would extend a text selection, a double or
+  // triple click would select a word or paragraph (#proj-raft-ui:#344). Shift+click is a range.
   const handleSelectMouseDown = useCallback((e: MouseEvent) => {
-    if (e.shiftKey) e.preventDefault();
+    if (e.shiftKey || e.detail > 1) e.preventDefault();
   }, []);
   // A middle-click on a link would open it in a new tab: in select mode the
   // row is the target, so it does nothing.
@@ -3275,7 +3320,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (typeof ownerWindow.matchMedia === "function" && ownerWindow.matchMedia("(hover: hover)").matches) return;
     // Don't intercept clicks on interactive elements (links, buttons, code blocks, images)
     const target = e.target as HTMLElement;
-    if (target.closest("a, button, pre, code, img")) return;
+    if (target.closest("a, button, pre, code, img, [data-message-editor]")) return;
     handleReplyInThread();
   }, [threadReplyStartHidden, handleReplyInThread, ownerWindow, selectionScopedHere, touchTapsOwnClick]);
 
@@ -3296,6 +3341,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (isElementNode(e.target) && e.target.closest('a[target="_blank"]')) {
       return;
     }
+    // The edit box in the row keeps the browser's text menu (paste, spelling).
+    if (isElementNode(e.target) && e.target.closest("[data-message-editor]")) return;
     // Once select mode is active, a second right-click should not re-open the
     // context menu — the user is in a focused selection task and the menu's
     // "Share messages…" / "Copy link" entries either duplicate their current
@@ -3314,15 +3361,17 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       if (!longPressFired.current) openTouchContextMenu(touchPointRef.current);
       return;
     }
+    // Touch drag (> 10 px) or multi-touch cancelled the hold, but the finger is
+    // still down: swallow Android Chrome's delayed `contextmenu` rather than
+    // falling through to the desktop pointer ContextMenu.
+    if (touchGestureActiveRef.current) return;
     const inQuotePreview = isElementNode(e.target) && Boolean(e.target.closest("[data-quote-reply-preview='true']"));
     trackMessageAction("open_menu", "context_menu", inThread);
-    setCtxMenu({
-      anchor: capturePointAnchor(e.clientX, e.clientY, messageRef.current),
-      source: "pointer",
-      inQuotePreview,
-    });
+    closeMobileSheet();
+    ignoreOpeningRightRelease(e.clientX, e.clientY);
+    setCtxMenu({ anchor: capturePointAnchor(e.clientX, e.clientY, messageRef.current), source: "pointer", inQuotePreview, openedAtMs: currentTimeMs() });
     setReactionPicker(null);
-  }, [inThread, isSystem, selectionActive, openTouchContextMenu]);
+  }, [closeMobileSheet, inThread, isSystem, selectionActive, openTouchContextMenu]);
 
   // The hover toolbar's shortcuts (message_action_selected surface hover_toolbar).
   const handleToolbarReplyInThread = useCallback(() => {
@@ -3340,9 +3389,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     // detail 0: activated with Enter/Space rather than a pointer click.
     ctxMenuReturnFocusRef.current = e.detail === 0 ? e.currentTarget : null;
     trackMessageAction("open_menu", "toolbar_menu", inThread);
-    setCtxMenu({ anchor: e.currentTarget, source: "pointer", fromToolbar: true });
+    closeMobileSheet();
+    setCtxMenu({ anchor: e.currentTarget, source: "pointer", fromToolbar: true, openedAtMs: currentTimeMs() });
     setReactionPicker(null);
-  }, [inThread]);
+  }, [closeMobileSheet, inThread]);
 
   const handleTouchStart = useCallback((e: TouchEvent) => {
     if (isSystem) return;
@@ -3356,49 +3406,82 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     // (`openOnLongPress`, DS Tooltip › Touch screens): that hold is the tooltip's.
     if (startsInTooltipLongPress(e.target)) return;
     // External links keep the browser's link menu, matching handleContextMenu.
-    if (e.target.closest('a[target="_blank"]')) return;
+    if (e.target.closest('a[target="_blank"], [data-message-editor]')) return;
     // Parity with handleContextMenu: once select mode is active, long-press
     // should not re-open the context menu either. Mobile users toggle
     // selection by tapping rows in select mode; the popup menu here would
     // only get in the way.
     // Every touch starts a new gesture, including one that opens no menu: a
     // long-press before it must not swallow this tap's click.
+    touchGestureActiveRef.current = true;
     longPressFired.current = false;
     if (selectionActive) return;
+    // A second finger (pinch) cancels any active hold per foundations/states.md.
+    if (e.touches.length !== 1) {
+      touchPointRef.current = null;
+      if (longPressTimer.current) {
+        ownerTimers.clearTimeout(longPressTimer.current);
+        longPressTimer.current = null;
+      }
+      return;
+    }
+    if (longPressTimer.current) {
+      ownerTimers.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
     const touch = e.touches[0];
     const inQuotePreview = isElementNode(e.target) && Boolean(e.target.closest("[data-quote-reply-preview='true']"));
     const point = { x: touch.clientX, y: touch.clientY, inQuotePreview };
     touchPointRef.current = point;
-    longPressTimer.current = ownerTimers.setTimeout(() => openTouchContextMenu(point), 500);
+    longPressTimer.current = ownerTimers.setTimeout(() => openTouchContextMenu(point), LONG_PRESS_HOLD_MS);
   }, [isSystem, selectionActive, openTouchContextMenu, ownerTimers]);
 
   useEffect(() => () => {
+    if (longPressTimer.current) {
+      ownerTimers.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
     if (ctxMenuShieldTimerRef.current) {
       ownerTimers.clearTimeout(ctxMenuShieldTimerRef.current);
       ctxMenuShieldTimerRef.current = null;
     }
   }, [ownerTimers]);
 
-  const handleTouchEnd = useCallback((e: TouchEvent) => {
+  const cancelTouchLongPress = useCallback(() => {
     touchPointRef.current = null;
     if (longPressTimer.current) {
       ownerTimers.clearTimeout(longPressTimer.current);
       longPressTimer.current = null;
     }
+  }, [ownerTimers]);
+
+  const handleTouchCancel = useCallback(() => {
+    touchGestureActiveRef.current = false;
+    cancelTouchLongPress();
+  }, [cancelTouchLongPress]);
+
+  const handleTouchEnd = useCallback((e: TouchEvent) => {
+    if (e.touches.length === 0) touchGestureActiveRef.current = false;
+    cancelTouchLongPress();
     if (longPressFired.current) {
       // Prevent synthetic click from closing the menu
       e.preventDefault();
     }
-  }, [ownerTimers]);
+  }, [cancelTouchLongPress]);
 
-  const handleTouchMove = useCallback(() => {
-    // Cancel long press if finger moves (scrolling)
-    touchPointRef.current = null;
-    if (longPressTimer.current) {
-      ownerTimers.clearTimeout(longPressTimer.current);
-      longPressTimer.current = null;
+  const handleTouchMove = useCallback((e: TouchEvent) => {
+    const start = touchPointRef.current;
+    if (!start) return;
+    if (e.touches.length !== 1) {
+      cancelTouchLongPress();
+      return;
     }
-  }, [ownerTimers]);
+    const touch = e.touches[0];
+    // foundations/states.md: allow up to 10 px finger jitter before treating the hold as a scroll.
+    if (isLongPressMoveBeyondTolerance(start, { x: touch.clientX, y: touch.clientY })) {
+      cancelTouchLongPress();
+    }
+  }, [cancelTouchLongPress]);
 
   // Selection-quote v0 (#proj-chat task #32). Which composer the Quote lands
   // in — mirrors the "Share messages…" routing exactly so a thread reply
@@ -3412,6 +3495,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (hideThreadActions && enclosingThreadIdentity !== null && message.threadId) return message.threadId; // parent in ThreadPanel
     return parentChannelId || message.channelId; // channel timeline
   }, [mentionComposerChannelId, parentMessageId, hideThreadActions, enclosingThreadIdentity, message.threadId, parentChannelId, message.channelId]);
+  // The edit belongs to the row it was started from (a thread's parent is also in the channel).
+  const editSession = useMessageEditStore((state) => (
+    state.session?.messageId === message.id && state.session.composerKey === quoteComposerChannelId ? state.session : null
+  ));
 
   const quoteAuthorType: QuoteReplyAuthorType =
     message.senderType === "user" || message.senderType === "agent" || message.senderType === "external_projection"
@@ -3450,7 +3537,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     handleQuoteWholeMessage();
   }, [handleQuoteWholeMessage, trackFromMenu]);
 
-  const openTaskFromList = useOpenTask();
+  const openTaskFromList = useOpenTask("conversation", message.channelId);
   // Task v2: a task is created FROM a message (it hangs under it; several may),
   // never "converted" from it (@stdrc).
   const [createFromMessageOpen, setCreateFromMessageOpen] = useState(false);
@@ -3469,9 +3556,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (!linkedTask) return;
     // Task v2: the task's own conversation, not its message's thread. A legacy
     // task (no message) opens its panel.
-    if (linkedTask.isLegacy) openLegacyTask(linkedTask);
-    else openTaskConversationDialog(linkedTask);
-  }, [linkedTask, openLegacyTask]);
+    openTaskFromList(linkedTask);
+  }, [linkedTask, openTaskFromList]);
 
   const handleToggleTaskDone = useCallback(async () => {
     if (!linkedTask) return;
@@ -3706,11 +3792,15 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     const anchor = reactionPicker?.anchor ?? null;
     trackMessageAction("open_reaction_picker", "hover_toolbar", inThread);
     const fromKeyboard = event.detail === 0;
+    closeReactionPicker();
+    if (isPhoneViewport) {
+      openMobileSheet("emoji-picker");
+      return;
+    }
     // The bar closes as the picker opens: focus goes back to the row (see the menu's, above).
     emojiPickerReturnFocusRef.current = messageRef.current;
-    closeReactionPicker();
     openEmojiPickerAt(anchor, fromKeyboard);
-  }, [closeReactionPicker, inThread, openEmojiPickerAt, reactionPicker]);
+  }, [closeReactionPicker, inThread, isPhoneViewport, openEmojiPickerAt, openMobileSheet, reactionPicker]);
   // A press outside, an emoji chosen with a pointer, or its anchor scrolling out of view: the picker closes and
   // moves no focus.
   const closeEmojiPicker = useCallback(() => {
@@ -3748,7 +3838,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
 
   // The hover toolbar's reaction button (useToolbarQuickReaction): a click
   // toggles the favorite as its chip does; resting on it opens the reaction bar.
-  const { quickReaction, rowHandlers: quickReactionRowHandlers } = useToolbarQuickReaction(viewerUserId, !!reactionPicker || !!ctxMenu || !!emojiPickerAt);
+  const { quickReaction, rowHandlers: quickReactionRowHandlers } = useToolbarQuickReaction(viewerUserId, !!reactionPicker || !!ctxMenu || !!emojiPickerAt || mobileSheetOpen);
   const {
     toolbarMounted,
     hoverPortalsMounted,
@@ -3757,7 +3847,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     rowHoverHandlers,
   } = useRowHoverActivation({
     actionable,
-    popupOpen: !!reactionPicker || !!ctxMenu || !!emojiPickerAt,
+    popupOpen: !!reactionPicker || !!ctxMenu || !!emojiPickerAt || mobileSheetOpen,
     messageRef,
     quickReactionHandlers: quickReactionRowHandlers,
   });
@@ -3792,12 +3882,17 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   const handleMobileReactionAddClick = useCallback((event: MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation();
     setCtxMenu(null);
+    if (isPhoneViewport) {
+      closeReactionPicker();
+      openMobileSheet("emoji-picker");
+      return;
+    }
     if (reactionPicker) {
       closeReactionPicker();
     } else {
       openReactionPicker(event.currentTarget);
     }
-  }, [closeReactionPicker, openReactionPicker, reactionPicker]);
+  }, [closeReactionPicker, isPhoneViewport, openMobileSheet, openReactionPicker, reactionPicker]);
 
   useEffect(() => {
     const handlePeerPickerOpen = (event: Event) => {
@@ -3849,17 +3944,18 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     return { visibleNames, hiddenCount: Math.max(0, reaction.count - visibleNames.length) };
   };
 
-  const handleCopyLink = useCallback(() => {
-    if (!serverSlug) return;
-    trackFromMenu("copy_link");
+  const messagePermalink = useCallback(() => {
+    if (!serverSlug) return undefined;
     const channelForLink = parentChannelId || message.channelId;
     const routeKind = findNavigableChannel(channelForLink)?.type === "dm" ? "dm" : "channel";
-    const url = buildMessagePermalink(serverSlug, channelForLink, message.id, {
-      routeKind,
-      threadParentMessageId: parentMessageId ?? null,
-    });
+    return buildMessagePermalink(serverSlug, channelForLink, message.id, { routeKind, threadParentMessageId: parentMessageId ?? null });
+  }, [serverSlug, parentChannelId, parentMessageId, message.channelId, message.id, findNavigableChannel]);
+  const handleCopyLink = useCallback(() => {
+    const url = messagePermalink();
+    if (!url) return;
+    trackFromMenu("copy_link");
     void copyFromRow(url).then(() => setCtxMenu(null));
-  }, [copyFromRow, trackFromMenu, serverSlug, parentChannelId, parentMessageId, message.channelId, message.id, findNavigableChannel]);
+  }, [copyFromRow, trackFromMenu, messagePermalink]);
 
   const handleOpenPermalink = useOpenRaftPermalink(
     isObjectWindow && onOpenThread ? (parentChannelId || message.channelId) : null,
@@ -3910,11 +4006,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   // legacy refs resolve in the conversation being read.
   const handleOpenTaskRef = useCallback((taskNumber: number, channelId?: string) => openTaskByChannelNumber({
     closeProfile,
-    closeThread,
     toChannelTasks: (taskChannelId) => nav.toChannel(taskChannelId, { chatTab: "tasks" }),
-    openLegacyTask,
-    openTaskConversation: openTaskConversationDialog,
-  }, channelId ?? taskContextChannelId, taskNumber), [closeProfile, closeThread, nav, openLegacyTask, taskContextChannelId]);
+    conversationId: message.channelId,
+  }, channelId ?? taskContextChannelId, taskNumber), [closeProfile, message.channelId, nav, taskContextChannelId]);
 
   const handleDownloadAttachment = useCallback(
     (attachment: NonNullable<Message["attachments"]>[number]) => downloadAttachmentById(attachment),
@@ -3929,9 +4023,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
 
   const handleOpenVideoPreview = useCallback(async (attachment: NonNullable<Message["attachments"]>[number]) => {
     await openMediaPreview("video", attachment, {
-      commentContext: { parentMessage: { id: message.id, channelId: message.channelId, senderId: message.senderId, senderType: message.senderType } },
+      commentContext: { parentMessage: { id: message.id, channelId: message.channelId, senderId: message.senderId, senderType: message.senderType }, messageLink: messagePermalink() },
     });
-  }, [message.id, message.channelId, message.senderId, message.senderType]);
+  }, [message.id, message.channelId, message.senderId, message.senderType, messagePermalink]);
 
   // Stryker disable all: audio open/loading/fallback behavior is covered by audioAttachmentPreview.behavior.test.tsx (removed in the 2026-11 web DOM test prune); remaining handler mutants are stale-concurrent/dependency glue.
   const handleOpenAudioPreview = useCallback(async (attachment: NonNullable<Message["attachments"]>[number]) => {
@@ -3955,6 +4049,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   // image/html/video/document branching used to live in per-item closures.
   const handleOpenAttachmentCard = useCallback((att: NonNullable<Message["attachments"]>[number]) => {
     const isOptimistic = isOptimisticAttachment(att);
+    // A document or an HTML file opens as a workspace tab with the shell on (#proj-workspace:#487); else, as today.
+    if (!isOptimistic && !isObjectWindow && openObjectInShell(fileObjectRef(att, { id: message.id, channelId: message.channelId, senderId: message.senderId, senderType: message.senderType }), { from: "conversation" })) return;
     if (isPreviewableImageAttachment(att) && !isOptimistic) {
       const imageIndex = lightboxImages.findIndex((img) => img.id === att.id);
       // No comment contexts: image comments descoped (cindyz 6/11).
@@ -3972,7 +4068,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (isPreviewableDocumentAttachment(att) && !isOptimistic) {
       void handleOpenDocumentPreview(att);
     }
-  }, [lightboxImages, handleOpenHtmlPreview, handleOpenVideoPreview, handleOpenDocumentPreview]);
+  }, [lightboxImages, handleOpenHtmlPreview, handleOpenVideoPreview, handleOpenDocumentPreview, isObjectWindow, message.id, message.channelId, message.senderId, message.senderType]);
 
   const handleOpenForwardedAttachment = useCallback((snapshot: ForwardedBundleAttachmentSnapshot) => {
     if (!snapshot.id) return;
@@ -4090,6 +4186,83 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   }, [trackFromMenu]);
   const handleCloseSelectText = useCallback(() => setSelectTextSheet("closing"), []);
   const handleSelectTextClosed = useCallback(() => setSelectTextSheet("closed"), []);
+  const handleSheetQuickReact = useCallback((emoji: string) => {
+    trackFromMenu("react_quick");
+    handleQuickReactionClick(emoji);
+  }, [handleQuickReactionClick, trackFromMenu]);
+  const handleSheetEmojiPickerOpened = useCallback(() => trackFromMenu("open_reaction_picker"), [trackFromMenu]);
+  const handleSheetEmojiPicked = useCallback((emoji: string) => {
+    void handleToggleReaction(emoji);
+  }, [handleToggleReaction]);
+  const handleSheetSelectTextOpened = useCallback(() => trackFromMenu("select_text"), [trackFromMenu]);
+  const handleSheetReplyInThread = useCallback(() => {
+    closeMobileSheet();
+    handleOpenThreadFromContextMenu();
+  }, [closeMobileSheet, handleOpenThreadFromContextMenu]);
+  const handleSheetToggleOwnThreadFollow = useCallback(() => {
+    closeMobileSheet();
+    if (threadFollowed) handleUnfollowThread();
+    else handleFollowThread();
+  }, [closeMobileSheet, handleFollowThread, handleUnfollowThread, threadFollowed]);
+  const handleSheetToggleEnclosingThreadFollow = useCallback(() => {
+    closeMobileSheet();
+    handleEnclosingThreadFollowFromMenu();
+  }, [closeMobileSheet, handleEnclosingThreadFollowFromMenu]);
+  const handleSheetMarkThreadUnread = useCallback(() => {
+    closeMobileSheet();
+    handleMarkThreadUnreadFromMenu();
+  }, [closeMobileSheet, handleMarkThreadUnreadFromMenu]);
+  const handleSheetToggleTaskDone = useCallback(() => {
+    closeMobileSheet();
+    handleToggleTaskDone();
+  }, [closeMobileSheet, handleToggleTaskDone]);
+  const handleSheetCreateTask = useCallback(() => {
+    closeMobileSheet();
+    openCreateFromMessage();
+  }, [closeMobileSheet, openCreateFromMessage]);
+  const handleSheetQuoteWholeMessage = useCallback(() => {
+    trackFromMenu("quote");
+    handleQuoteWholeMessage();
+  }, [handleQuoteWholeMessage, trackFromMenu]);
+  const handleSheetToggleSave = useCallback(() => {
+    closeMobileSheet();
+    handleSaveFromMenu();
+  }, [closeMobileSheet, handleSaveFromMenu]);
+  // Edit in place on a desktop; on a phone in the conversation's bottom composer (design 2b).
+  const beginEdit = useCallback(() => {
+    startMessageEdit({
+      messageId: message.id,
+      channelId: message.channelId,
+      composerKey: quoteComposerChannelId,
+      surface: isPhoneViewport ? "composer" : "inline",
+      text: message.content,
+      windowMinutes: mutationWindowMinutes(message) ?? 2,
+    });
+  }, [isPhoneViewport, message, quoteComposerChannelId]);
+  const handleEditFromMenu = useCallback(() => {
+    setCtxMenu(null);
+    beginEdit();
+  }, [beginEdit]);
+  const handleSheetEdit = useCallback(() => {
+    closeMobileSheet();
+    beginEdit();
+  }, [beginEdit, closeMobileSheet]);
+  const handleDeleteFromMenu = useCallback(() => {
+    setCtxMenu(null);
+    setDeleteDialog({ forEveryone: deleteForEveryoneOffered });
+  }, [deleteForEveryoneOffered]);
+  const handleSheetDelete = useCallback(() => {
+    closeMobileSheet();
+    setDeleteDialog({ forEveryone: deleteForEveryoneOffered });
+  }, [closeMobileSheet, deleteForEveryoneOffered]);
+  const handleSheetManualTranslate = useCallback(() => {
+    closeMobileSheet();
+    handleManualTranslate();
+  }, [closeMobileSheet, handleManualTranslate]);
+  const handleSheetViewContext = useCallback(() => {
+    closeMobileSheet();
+    handleViewContextFromMenu();
+  }, [closeMobileSheet, handleViewContextFromMenu]);
   // "Select Message" (image-share) — the three entry modes (channel timeline,
   // thread reply row, thread parent in ThreadPanel) select only what is
   // mounted; the contract stays "what you see is what you share".
@@ -4118,6 +4291,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     // the panel and triggers select from there.
     enterSelection(message.channelId, [message.id]);
   }, [trackFromMenu, parentMessageId, parentChannelId, message.channelId, message.threadId, message.id, hideThreadActions, enclosingThreadIdentity, enterThreadSelection, enterSelection]);
+  const handleSheetSelectMessage = useCallback(() => {
+    closeMobileSheet();
+    handleSelectShare();
+  }, [closeMobileSheet, handleSelectShare]);
   // The message menu is for outside select mode: one open when select mode
   // starts or ends here closes.
   const ctxMenuSelectionScopeRef = useRef(selectionScopedHere);
@@ -4125,6 +4302,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     if (ctxMenuSelectionScopeRef.current === selectionScopedHere) return;
     ctxMenuSelectionScopeRef.current = selectionScopedHere;
     setCtxMenu(null);
+    setMobileSheet(null);
   }, [selectionScopedHere]);
 
   const ctxMenuOpen = Boolean(ctxMenu);
@@ -4214,10 +4392,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
   // defense-in-depth so any unexpectedly long body still renders on one line.
   if (isSystem) {
     // RFC 077: Raft's receipt for a message the assistant sent as its owner
-    // is a card with the place, the message and Retract, not an event line;
-    // so is the WeChat connected notice, with Disconnect WeChat.
+    // is a card with the place, the message and Retract, not an event line.
     const delegatedReceipts = delegatedReceiptsOf(message.actionMetadata);
-    const wechatNotice = isWeChatConnectedNotice(message);
     // A task handed to someone (with or without a reason) is a message of
     // whoever made the hand-off, its body a card, not the one-line notice (the
     // line's text stays the record). Claims and unassigns stay event lines.
@@ -4246,7 +4422,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
         />
       );
     }
-    if (wechatNotice || delegatedReceipts.length > 0 || joinedNotForwardedOf(message.actionMetadata).length > 0) {
+    if (delegatedReceipts.length > 0 || joinedNotForwardedOf(message.actionMetadata).length > 0) {
       // Its own row, its left edge on the text column like the messages
       // around it (DS Identity and presence › Sent by an assistant).
       return (
@@ -4254,9 +4430,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
           <MessageItemGutter />
           <MessageItemContent>
             <Suspense fallback={null}>
-              {wechatNotice
-                ? <WeChatConnectedNotice message={message} time={time} />
-                : <DelegatedReceiptLines message={message} receipts={delegatedReceipts} time={time} />}
+              <DelegatedReceiptLines message={message} receipts={delegatedReceipts} time={time} />
             </Suspense>
           </MessageItemContent>
           <TimelineRevealTime dateTime={sentAtIso}>{gutterClock}</TimelineRevealTime>
@@ -4265,8 +4439,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
     }
     // A Worker's ended record: one event line that opens to its whole text.
     if (workerV1 && (message as { systemSubtype?: unknown }).systemSubtype === WORKER_ENDED_RECORD_SUBTYPE) return <WorkerEndedRecordRow id={`message-${message.id}`} time={time} content={message.content} />;
-    // A channel or DM announcement's set, replace or remove line, in the reader's language (its text is the English record).
-    const systemText = channelAnnouncementNoticeLine(message.actionMetadata, formatMessage, { isDm: isDmSurface }) ?? message.content;
+    // A channel or DM announcement's set, replace or remove line, a task's rename, or a delivery hold's owner notice, in the reader's language (its text is the English record).
+    const systemText = channelAnnouncementNoticeLine(message.actionMetadata, formatMessage, { isDm: isDmSurface }) ?? taskAmendNoticeLine(message.actionMetadata, formatMessage) ?? deliveryHoldNoticeLine(message.actionMetadata, intl, timeFormatOptions) ?? message.content;
     const systemContentParts = splitReminderReceiptFireAtTokens(systemText);
     const systemContentTitle = formatReminderReceiptContentTitle(systemText, timeFormatOptions);
     return (
@@ -4314,7 +4488,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       onTouchStart={actionable ? handleTouchStart : undefined}
       onTouchEnd={actionable ? handleTouchEnd : undefined}
       onTouchMove={actionable ? handleTouchMove : undefined}
-      onTouchCancel={actionable ? handleTouchMove : undefined}
+      onTouchCancel={actionable ? handleTouchCancel : undefined}
       onPointerDown={actionable ? handleRowPointerDown : undefined}
       onPointerMove={actionable ? touchTaps.handlers.onPointerMove : undefined}
       onPointerUp={actionable ? touchTaps.handlers.onPointerUp : undefined}
@@ -4329,7 +4503,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       onMouseLeave={handleReactionPickerBoundaryLeave}
       {...rowHoverHandlers}
       compact={!showSelectedGroupedHeader}
-      data-popup-open={ctxMenu || reactionPicker ? "" : undefined}
+      data-popup-open={ctxMenu || reactionPicker || mobileSheetOpen ? "" : undefined}
       data-tap-pending={touchTaps.pressed ? "" : undefined}
       data-selected={isSelectedAsThreadParent || isSelected ? "true" : undefined}
       data-selection-active={selectionScopedHere ? "true" : undefined}
@@ -4345,7 +4519,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       // is painted here, in the medium tier (raft-design states.md, Hover and
       // press).
       located={isLocated}
-      className={`${isThreadSearchMatch
+      // Being edited in the bottom composer (a phone): held in the same fill (design 2b).
+      className={`${isThreadSearchMatch || editSession?.surface === "composer"
  ? "[--mi-row-fill:var(--info-soft)] hover:[--mi-row-fill:var(--info-soft)]"
  : ""} ${touchTaps.pressed
  ? "[--mi-row-fill:var(--fill-medium)]"
@@ -4369,8 +4544,10 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       {/* Hover action toolbar — the "骑线按钮组" pill. Extracted into its own
           component (stdrc). */}
       {/* Not in select mode: the row is a selection target there, and the
-          actions on the selection live in its bottom toolbar. */}
-      {actionable && !selectionScopedHere ? (
+          actions on the selection live in its bottom toolbar. Nor while the
+          row is edited in place (#proj-chat:#55): the toolbar would float
+          over the editor's corner; its line under the box saves or cancels. */}
+      {actionable && !selectionScopedHere && editSession?.surface !== "inline" ? (
         toolbarMounted ? (
           <MessageHoverToolbar
             isSaved={isSaved}
@@ -4462,7 +4639,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
           // raft-ui (0.102.1+) keeps the right fifth of a wide message's
           // header empty, so a long description stops there (cindyz,
           // #triage:12ce35d4); the message content is the size container.
-          <MessageItemHeader>
+          <MessageItemHeader className={showEditedMarker ? EDITED_MARKER_HEADER_ROOM : undefined}>
           {/* The name, notes and time stand on the name's baseline
               (raft-design alignment.md, "Text of different sizes on one
               line"): raft-ui's MessageItemHeader and MessageItemSenderGroup
@@ -4564,6 +4741,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
           <RowTooltip active={hoverPortalsMounted} content={gutterFullTimestamp}>
           <MessageItemTime dateTime={sentAtIso} className={messageTimeSizeClass}>{time}</MessageItemTime>
           </RowTooltip>
+          {showEditedMarker && editedAt ? <EditedMarker editedAt={editedAt} messageId={message.id} className={messageMetaSizeClass} /> : null}
           </MessageItemHeader>
         )}
         <AttachmentCommentRefChip
@@ -4577,7 +4755,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
           messageId={message.id}
           measurementKey={message.randomId ?? message.id}
           measureBeforePaint={message.id.startsWith("optimistic-")}
-          disabled={isActionCardMessage || !!messageCard || !!forwardedBundleMetadata || !collapseLongMessages}
+          disabled={isActionCardMessage || !!messageCard || !!forwardedBundleMetadata || !collapseLongMessages || !!editSession}
         >
         <MessageItemBody
           ref={messageBodyRef}
@@ -4597,7 +4775,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
             if (retracted) {
               return (
                 <span className="text-foreground-hint" data-testid={`message-retracted-${message.id}`}>
-                  {formatMessage({ id: "message.delegated.retracted" })}
+                  {deletedNotice}
                 </span>
               );
             }
@@ -4622,6 +4800,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
                 </Suspense>
               );
             }
+            // Being edited on a desktop: the box takes the text's place (design 2b).
+            if (editSession?.surface === "inline") return <InlineMessageEditor session={editSession} />;
             if (isTranslationPending) {
               return (
                 <Skeleton
@@ -4637,10 +4817,13 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
                 {...markdownRefProps}
                 messageId={message.id}
                 resolvedQuotes={message.resolvedQuotes}
+                quoteStatuses={quoteStatuses}
                 readOnly={readOnlyProjection}
                 readReceiptChannelId={message.channelId}
                 readReceiptMessageSeq={message.seq}
                 readReceiptEnabled={agentReadBadgesEnabled}
+                hasAttachments={(message.attachments?.length ?? 0) > 0}
+                mapQuoteSelection={canQuoteThisMessage && !translatedContent}
                 content={forwardedBundleBodyContent}
               />
             );
@@ -4720,7 +4903,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
           </div>
         ) : null}
         {!readOnlyProjection && !forwardedBundleMetadata && message.attachments && message.attachments.length > 0 && (() => {
-          return renderWithImageInlineFallback(imageFallbackKey, (imageFallbackUrls) => {
+          return renderWithImageInlineFallback(imageFallbackKey, (imageFallbackUrls, refetchFallbackUrl) => {
             // Stryker disable all: pre-existing attachment classification moved under the fallback seam.
             if (!message.attachments) return null;
             const renderedImages = imagePreviewAttachments.filter((att) => (
@@ -4760,6 +4943,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
                             lightboxImages={lightboxImages}
                             layout={item}
                             onDownload={handleDownloadAttachment}
+                            hostMessage={message}
+                            refetchPreviewSrc={previewSrc === imageFallbackUrls[att.id] ? refetchFallbackUrl : undefined}
                           />
                         );
                       })}
@@ -4820,6 +5005,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
                         onDownload={handleDownloadAttachment}
                         messageId={message.id}
                         conversationId={message.channelId}
+                        messageSenderId={message.senderId}
+                        messageSenderType={message.senderType}
                       />
                     );
                   })}
@@ -4844,7 +5031,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
 	        ) : null}
         {/* Many tasks per message (task v2): the list replaces the single footer chip,
             and sits above the replies, which stay the message's own discussion. */}
-        {linkedTaskList ? <TaskChipList tasks={linkedTaskList} onOpenTask={openTaskFromList} foldDone={foldDoneTasks} /> : null}
+        {linkedTaskList ? <TaskChipList tasks={linkedTaskList} onOpenTask={openTaskFromList} foldDone /> : null}
         {createFromMessageOpen ? (
           <CreateTaskDialog
             channelId={message.channelId}
@@ -4930,6 +5117,9 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
                 hasDraft={hasThreadDraft}
                 onClick={handleOpenThreadReplies}
               />
+            ) : null}
+            {shouldShowThreadRepliesBadge ? (
+              <WaitingOnYouTag count={threadToAnswerWaiting} data-testid="message-thread-waiting-on-you" />
             ) : null}
             {visibleReactions.map((reaction) => {
               const currentViewerReacted = hasCurrentUserReaction(reaction.emoji);
@@ -5029,6 +5219,7 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
             replyCount={replyScope.replyCount}
             unreadCount={threadUnreadCount}
             hasDraft={hasThreadDraft}
+            waitingCount={threadToAnswerWaiting}
             onOpenThread={handleOpenThreadReplies}
             channelParticipantAgentsById={channelParticipantAgentsById}
             channelParticipantMembersById={channelParticipantMembersById}
@@ -5046,6 +5237,8 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
       {/* Its time for the touch reveal: drag the conversation left. */}
       <TimelineRevealTime dateTime={sentAtIso}>{gutterClock}</TimelineRevealTime>
     </MessageItem>
+    {/* Room under the row while its delete's Undo toast would cover it (useRowAboveUndoToast). */}
+    {undoToastRoom > 0 ? <div aria-hidden style={{ height: undoToastRoom }} data-testid={`message-undo-toast-room-${message.id}`} /> : null}
     {reactionPicker && (
       <Popover open modal={false} onOpenChange={cancelUnmanagedPopoverDismiss}>
         <PopoverContent
@@ -5249,6 +5442,23 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
               </ContextMenuItemLabel>
             </ContextMenuItem>
           ) : null}
+          {/* Delete: its own last group, your own message within its window (#proj-chat:#55, design 2a).
+              Not red, like every item that takes something away: the confirm is the next step. */}
+          {showDeleteAction ? (
+            <>
+              <ContextMenuDivider />
+              {showEditAction ? (
+                <ContextMenuItem onClick={handleEditFromMenu} data-testid="message-context-edit">
+                  <Pencil />
+                  <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.editMessage" })}</ContextMenuItemLabel>
+                </ContextMenuItem>
+              ) : null}
+              <ContextMenuItem onClick={handleDeleteFromMenu} data-testid="message-context-delete">
+                <Trash2 />
+                <ContextMenuItemLabel>{formatMessage({ id: "message.messageItem.deleteMessage" })}</ContextMenuItemLabel>
+              </ContextMenuItem>
+            </>
+          ) : null}
           {/* View Context: its own last group, agent messages only, shown once the Server says the person may open it.
               Never in a joint channel: its messages live in the joint's storage channel (the
               joint-storage namespace, never a Server), so the route answers a bare 404 for every one. */}
@@ -5256,6 +5466,66 @@ const ConnectedMessageItem = memo(function ConnectedMessageItem({ message: rawMe
         </ContextMenuContent>
         </ContextMenu>
       </>
+    )}
+    {mobileSheet && !selectionScopedHere && (
+      <MessageActionSheet
+        key={mobileSheet.id}
+        open={mobileSheet.phase === "open"}
+        initialView={mobileSheet.initialView}
+        openedAtMs={mobileSheet.openedAtMs}
+        onClose={closeMobileSheet}
+        onClosed={clearMobileSheet}
+        showQuickReactions={!isSystem && canReact}
+        onQuickReact={handleSheetQuickReact}
+        onEmojiPickerOpened={handleSheetEmojiPickerOpened}
+        onEmojiPicked={handleSheetEmojiPicked}
+        showThreadSection={showThreadSection}
+        showReplyInThread={showMenuReplyInThread}
+        onReplyInThread={handleSheetReplyInThread}
+        showOwnThreadFollow={showOwnThreadFollowAction}
+        threadFollowed={threadFollowed}
+        onToggleOwnThreadFollow={handleSheetToggleOwnThreadFollow}
+        enclosingThreadFollowed={enclosingThreadFollowCommand ? enclosingThreadFollowCommand.followed : null}
+        enclosingThreadFollowDisabled={enclosingThreadFollowCommand ? enclosingThreadFollowCommand.disabled : false}
+        onToggleEnclosingThreadFollow={handleSheetToggleEnclosingThreadFollow}
+        showMarkThreadUnread={Boolean(markThreadUnread)}
+        onMarkThreadUnread={handleSheetMarkThreadUnread}
+        showTaskSection={showTaskSection}
+        linkedTaskStatus={linkedTask ? (linkedTask.status === "done" ? "done" : "open") : null}
+        onToggleTaskDone={handleSheetToggleTaskDone}
+        onCreateTask={handleSheetCreateTask}
+        showQuote={canQuoteThisMessage && !mobileSheet.inQuotePreview}
+        onQuoteWholeMessage={handleSheetQuoteWholeMessage}
+        onCopyMarkdown={handleCopyMarkdown}
+        onCopyLink={handleCopyLink}
+        showForward={canForwardThisMessage}
+        onForward={handleForward}
+        canSelectText={canSelectText}
+        onSelectTextOpened={handleSheetSelectTextOpened}
+        showSelectMessage={!isSystem && currentUserServerRole !== "guest"}
+        onSelectMessage={handleSheetSelectMessage}
+        isSaved={isSaved}
+        onToggleSave={handleSheetToggleSave}
+        showManualTranslation={showManualTranslationAction}
+        manualTranslationPending={manualTranslationPending}
+        onManualTranslate={handleSheetManualTranslate}
+        viewContextAgentId={isAgent && !onJointSurface ? message.senderId : null}
+        onViewContext={handleSheetViewContext}
+        showDelete={showDeleteAction}
+        onDelete={handleSheetDelete}
+        showEdit={showEditAction}
+        onEdit={handleSheetEdit}
+        senderName={senderDisplayName}
+        time={time}
+        markdown={messageCardFallbackText(message.content)}
+        quoteChannelId={quoteComposerChannelId}
+        messageId={message.id}
+        senderType={quoteAuthorType}
+        createdAt={message.createdAt}
+      />
+    )}
+    {deleteDialog && (
+      <DeleteMessageDialog message={message} senderName={senderDisplayName} forEveryone={deleteDialog.forEveryone} onClose={closeDeleteDialog} />
     )}
     {selectTextSheet !== "closed" && (
       <MessageSelectTextDrawer

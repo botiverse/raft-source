@@ -12,6 +12,9 @@
 // start's own conversation, its source thread, Stamp's record of it and the
 // start's --also are in the frame (formatWorkerFrame); later ones in each
 // delegate notice.
+//
+// #30: the report and end usage is spelled out here, not left to the first
+// message: compaction drops that message, and this prompt is what stays.
 
 import { MESSAGE_HEREDOC_DELIMITER, workerEndingNotePromptLineWithoutConversation } from "@botiverse/raft-shared";
 
@@ -35,7 +38,7 @@ You hold the conversations your first message names, and the ones ${parent} hand
 - A pull request: its notices (CI, reviews, merge) come to you, not to ${parent}, until you end, once you follow its item: \`raft worker follow "app:stamp/github/<owner>/<repo>#<number>"\` (your first message says when Stamp does this for you). \`raft inbox read --target <app item>\` reads them.
 - Where ${parent} lets you post only (your first message or a worker:parent line says where): \`raft message send --target <it>\` (\`raft task reply\` for a task). Posting only: you cannot read there, its new messages go to ${parent}, and each post is listed for ${parent} when you end.
 - \`cont <id> [choice]\`: answer a command that paused to ask you something.
-- \`raft worker report --kind <kind>\` and \`raft worker end\`: see your first message; \`--help\` on each. \`raft worker end --object "<conversation>" --done\` gives back one conversation and keeps the rest. Report only what you did: if a step was blocked or skipped, say so.
+- \`raft worker report --kind progress|delivered|heads_up|needs_decision|needs_parent|out_of_scope\` with the text on stdin: progress is one short line that wakes no one and replaces your last; delivered and heads_up wake ${parent} and expect no answer: delivered is something ready to take now, heads_up is something that affects more than your work; the others wake ${parent}. \`raft worker end --done\` (what came of it, then a "Worth remembering:" section), \`--waiting-on @<name>\` or \`--stopped-by @<name>\`, with the text on stdin. \`raft worker end --object "<conversation>" --done\` gives back one conversation and keeps the rest. Report only what you did: if a step was blocked or skipped, say so.
 - \`raft manual get <topic>\`, \`raft manual search <words>\`: how Raft works.
 
 CRITICAL RULES:

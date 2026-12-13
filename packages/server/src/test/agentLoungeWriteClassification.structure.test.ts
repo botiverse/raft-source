@@ -32,6 +32,8 @@ const AGENT_LOUNGE_WRITE_CLASSIFICATION: Readonly<Record<string, LoungeWriteClas
   messageReactionRemove: "membership",
   // RFC 082: only the card's sender, still able to post there (canAgentPostToChannel).
   messageCardUpdate: "membership",
+  // #proj-chat:#56: editing is posting (the same check as a send).
+  messageEdit: "membership",
   channelLeave: "membership",
   channelMute: "membership",
   channelUnmute: "membership",
@@ -66,13 +68,15 @@ const AGENT_LOUNGE_WRITE_CLASSIFICATION: Readonly<Record<string, LoungeWriteClas
   artifactPublish: "open",
   artifactImport: "open",
   artifactSaveAttachment: "open",
-  // A personal assistant's publish (#proj-assistant:#31) runs Artifacts' own publish.
-  assistantOwnerArtifactPublish: "open",
 
   // The upload session was opened under the membership check; finishing or
   // dropping it posts nothing (a send does).
   // Only the question card's own agent, which posted it under the membership check; posts nothing.
   actionWithdraw: "notChannel",
+  // #raft-architecture:#64: the agent's own handoff from a card it proposed; it posts nothing (the card is redrawn from the handoff).
+  actionClaimExternalAgentLogin: "notChannel",
+  // #proj-chat:#56: only the message's own author, which posted it under the membership check; posts nothing.
+  messageDelete: "notChannel",
   attachmentUploadSessionComplete: "notChannel",
   attachmentUploadSessionCancel: "notChannel",
   // The agent's own event stream (receiving acknowledges).
@@ -96,18 +100,6 @@ const AGENT_LOUNGE_WRITE_CLASSIFICATION: Readonly<Record<string, LoungeWriteClas
   taskUnfollow: "notChannel",
   taskIdleNudge: "notChannel",
   migrationRetry: "notChannel",
-  assistantContactRuleAdd: "notChannel",
-  assistantContactRuleRemove: "notChannel",
-  assistantContactSettings: "notChannel",
-  assistantOwnerSettingsUpdate: "notChannel",
-  assistantContactRulesImport: "notChannel",
-  assistantToldRecord: "notChannel",
-  assistantNotify: "notChannel",
-  assistantCheckStateImport: "notChannel",
-  assistantSendAsOwner: "notChannel",
-  assistantForwardAsOwner: "notChannel",
-  // #proj-assistant:#33: placed as the owner (a person: postableConversation), as send-as-owner is; no agent places it.
-  assistantOwnerArtifactPublishAsOwner: "notChannel",
   serverUpdate: "notChannel",
   serverLabsAccess: "notChannel",
   serverLabEnrollment: "notChannel",
@@ -126,6 +118,7 @@ const AGENT_LOUNGE_WRITE_CLASSIFICATION: Readonly<Record<string, LoungeWriteClas
   integrationAppUpdate: "notChannel",
   integrationAppManage: "notChannel",
   integrationAppLogoUpdate: "notChannel",
+  integrationAppMonochromeIconUpdate: "notChannel",
   integrationAppCardButtons: "notChannel",
   integrationAppReleaseNoteAdd: "notChannel",
   integrationAppReleaseNoteWithdraw: "notChannel",

@@ -17,7 +17,8 @@ import { overlayTitleBarSource } from "./layerGuard";
 import { HOST_TITLE_BAR_COMPACT_QUERY, HOST_TITLE_BAR_HEIGHT_PX, HOST_TITLE_BAR_HEIGHT_TOUCH_PX } from "./overlayTitleBar";
 import { installSteadyMacTitleBarArea, installWindowControlsOverlayAttributes } from "./windowControlsOverlayGeometry";
 
-type DesktopTitleBarBridge = Pick<RaftDesktopBridge, "titleBar" | "platform" | "isFullScreen" | "onFullScreenChange" | "window">;
+type DesktopTitleBarBridge = Pick<RaftDesktopBridge, "titleBar" | "platform" | "isFullScreen" | "onFullScreenChange" | "window">
+  & Partial<Pick<RaftDesktopBridge, "serverViews">>;
 
 /**
  * Mirrors the window's chrome onto <html> for titleBar.css:
@@ -33,8 +34,16 @@ type DesktopTitleBarBridge = Pick<RaftDesktopBridge, "titleBar" | "platform" | "
  * Returns a disposer.
  */
 export function installDesktopWindowChrome(root: HTMLElement, bridge: DesktopTitleBarBridge, win: Window = window): () => void {
-  const removeOverlay = bridge.titleBar === "overlay" ? installWindowControlsOverlayAttributes(root, win) : null;
-  const removeSteady = bridge.titleBar === "overlay" && bridge.platform === "darwin" ? installSteadyMacTitleBarArea(root, win) : null;
+  const initialInset = bridge.platform === "darwin" ? bridge.serverViews?.initialTitleBarStart ?? null : null;
+  const removeOverlay = bridge.titleBar === "overlay"
+    ? installWindowControlsOverlayAttributes(root, win, { initialInset })
+    : null;
+  const removeSteady = bridge.titleBar === "overlay" && bridge.platform === "darwin"
+    ? installSteadyMacTitleBarArea(root, win, {
+        initialInset,
+        onSteady: (inset) => bridge.serverViews?.reportTitleBarStartInset?.(inset),
+      })
+    : null;
   if (bridge.titleBar === "native") root.dataset.titleBar = "native";
   const apply = (fullScreen: boolean) => root.toggleAttribute("data-fullscreen", fullScreen);
   let disposed = false;

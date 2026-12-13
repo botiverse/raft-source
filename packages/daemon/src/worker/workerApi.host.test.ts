@@ -33,7 +33,11 @@ test("start -> list -> send -> report -> end, through the proxy: the frame, the 
     const listed = await proxyCall(f, parent, "GET", "/internal/agent-api/worker/list");
     const rows = listed.json.workers as Array<Record<string, unknown>>;
     assert.equal(rows.length, 1);
-    assert.deepEqual({ ...rows[0], forMs: undefined }, { object: "#general:#7", worker: "w1", doing: "starting", forMs: undefined, rule: "task conversations always go out", waitingFor: null, progress: null, runtime: "grok", model: null, reasoningEffort: null, sameAsYours: true, follows: [] });
+    assert.deepEqual({ ...rows[0], forMs: undefined, observed: undefined }, { object: "#general:#7", worker: "w1", doing: "starting", forMs: undefined, rule: "task conversations always go out", waitingFor: null, progress: null, runtime: "grok", model: null, reasoningEffort: null, sameAsYours: true, follows: [], observed: undefined });
+    // What the daemon saw (Worker observability): no output in its first turn yet, and the Computer; its steps only for a list filtered to it.
+    assert.equal((rows[0]!.observed as { noOutputThisTurn?: boolean }).noOutputThisTurn, true);
+    assert.equal(typeof (listed.json.computer as { cores?: unknown }).cores, "number");
+    assert.equal((rows[0]!.observed as { steps?: unknown }).steps, undefined);
     assert.equal(((await proxyCall(f, parent, "GET", "/internal/agent-api/worker/list?filter=w1")).json.workers as unknown[]).length, 1);
     assert.equal(((await proxyCall(f, parent, "GET", `/internal/agent-api/worker/list?filter=${encodeURIComponent(`#general:${SOURCE.slice(0, 8)}`)}`)).json.workers as unknown[]).length, 1, "a part of its task");
     assert.deepEqual((await proxyCall(f, parent, "GET", "/internal/agent-api/worker/list?filter=%23general%3A%239")).json.workers, []);
@@ -56,6 +60,8 @@ test("start -> list -> send -> report -> end, through the proxy: the frame, the 
     f.release();
     await until(() => f.workerSteered.length === 1, "the parent's message put into its turn");
     assert.match(f.workerSteered[0]!, /\[target=worker:parent [^\]]*\] @oar-agent[^\n]*: The password is in the vault\./);
+    // #30: answered with raft worker report, not a message (never the channel/thread line).
+    assert.ok(f.workerSteered[0]!.endsWith("\nAnswer with raft worker report; do not send a message for this."), f.workerSteered[0]);
     assert.equal(f.workerInputs.length, 1, "no turn of its own");
 
     // report: an item in the parent's inbox; the Worker keeps going.
@@ -79,7 +85,8 @@ test("start -> list -> send -> report -> end, through the proxy: the frame, the 
     assert.deepEqual([endItem.head, endItem.quote, endItem.tail], [
       "w1 (#general:#7) ended: waiting for @alice.",
       "Asked @alice whether Saturday 02:00 works.",
-      "#general:#7 is yours again. When @alice answers, it comes to you with this note.",
+      // Its post was output (a progress report is not).
+      "Its last output was less than a minute before it ended (a post in #general:#7).\n#general:#7 is yours again. When @alice answers, it comes to you with this note.",
     ]);
     assert.equal(f.workers.parentInbox.noteFor("agent-1", `#general:${SOURCE.slice(0, 8)}`)?.text, "Asked @alice whether Saturday 02:00 works.", "the note waits on the whole object");
   } finally {
@@ -97,7 +104,7 @@ test("end --done and --stopped-by: their items (what it held handed back), the t
     await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
     workers.deliverDelegated("agent-1", { ...inTask("t-1"), seq: 101 });
     const call = (body: unknown) => proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", body);
-    assert.equal((await call({ how: "done", text: "Plan agreed." })).json.error, "--done needs a \"Worth remembering:\" section, even if it only says \"nothing\".");
+    assert.equal((await call({ how: "done", text: "Plan agreed." })).json.error, "--done needs a \"Worth remembering:\" section (in these English words, whatever language the rest is in), even if it only says \"nothing\".");
     assert.equal((await call({ how: "done", text: "  " })).json.error, "The text is empty. Write on stdin what came of it, or where you stopped.");
     assert.equal((await call({ how: "waiting_on", who: "", text: "x" })).json.error, "--waiting-on needs a name, e.g. --waiting-on @alice.");
     assert.equal(workers.listWorkers("agent-1").length, 1, "still running");
@@ -112,7 +119,7 @@ test("end --done and --stopped-by: their items (what it held handed back), the t
     assert.deepEqual([item.head, item.quote, item.tail], [
       "w1 (#general:#7) ended: done.",
       "Plan agreed.\nWorth remembering:\n- Fridays are frozen.",
-      "#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.",
+      "It made no output in its last turn.\n#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.",
     ]);
     assert.deepEqual(workers.parentInbox.rows("agent-1"), []);
     assert.deepEqual(events.find((event) => event.name === "daemon.worker.reported")?.attrs.kind, "done");
@@ -222,9 +229,9 @@ test("raft worker refusals through the proxy: a Worker's parent verbs, a parent'
       "The brief is empty. Give it with --brief-file <file> or on stdin: what to get done, what you already know, what not to touch.");
     assert.equal((await proxyCall(f, parent, "POST", "/internal/agent-api/worker/stop", { to: "#general:#7" })).json.error, "No Worker holds #general:#7.\nNext: raft worker list");
     assert.equal((await proxyCall(f, parent, "POST", "/internal/agent-api/worker/report", { kind: "needs_parent", text: "x" })).json.error,
-      "raft worker report is for a Worker, not for you.\nNext: to tell a Worker something, raft worker send <object or worker>.");
+      "raft worker report is for a Worker, not for you.\nNext: to tell a Worker something, raft worker send <conversation or worker>.");
     assert.equal((await proxyCall(f, parent, "POST", "/internal/agent-api/worker/end", { how: "done", text: "x" })).json.error,
-      "raft worker end is for a Worker, not for you.\nNext: to take a conversation back, raft worker stop <object or worker>.");
+      "raft worker end is for a Worker, not for you.\nNext: to take a conversation back, raft worker stop <conversation or worker>.");
     // Too long: which, and the limit.
     assert.equal((await proxyCall(f, parent, "POST", "/internal/agent-api/worker/start", { target: "#general:00000002", brief: "x".repeat(64 * 1024 + 1) })).json.error, "The brief is too long: at most 64 KB. Put the long part in a file, give its path in the brief, and run the command again.");
     assert.equal((await proxyCall(f, parent, "POST", "/internal/agent-api/worker/start", { target: "#general:00000002", brief: "x", rule: "r".repeat(8 * 1024 + 1) })).json.error, "--rule is too long: at most 8 KB. Shorten it and run the command again.");
@@ -248,7 +255,7 @@ test("raft worker refusals through the proxy: a Worker's parent verbs, a parent'
     assert.equal((await proxyCall(f, worker(f), "GET", "/internal/agent-api/worker/list")).json.error,
       "raft worker list is for @oar-agent, not for a Worker.\nNext: to tell @oar-agent something, raft worker report --kind <kind>; when you are finished, raft worker end.");
     assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/report", { kind: "finished", text: "x" })).json.error,
-      "--kind is one of out_of_scope, needs_decision, needs_parent, progress. You gave \"finished\".\nNext: if you are finished, run raft worker end --done.");
+      "--kind is one of out_of_scope, needs_decision, needs_parent, progress, delivered, heads_up. You gave \"finished\".\nNext: if you are finished, run raft worker end --done.");
     f.workers.deliverDelegated("agent-1", { ...inTask("t-1"), seq: 2290115 });
     const stopped = await proxyCall(f, parent, "POST", "/internal/agent-api/worker/stop", { to: "w1", reason: "I'll answer it" });
     assert.deepEqual(stopped.json, { worker: "w1", object: "#general:#7", handedBack: 1, reads: [{ target: "#general:#7", kind: "task", afterSeq: 2290114 }] });
@@ -288,7 +295,7 @@ test("a Worker's own end hands back only what was still queued: the message its 
     assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "waiting_on", who: "@alice", text: "Asked @alice." })).status, 200);
     assert.deepEqual(queuedIds(f.workers), ["queued"], "the message it ended on counts as handled");
     const item = f.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!;
-    assert.equal(item.tail, "#general:#7 is yours again; 1 message it had not handled comes to you next, as a message. When @alice answers, it comes to you with this note.");
+    assert.equal(item.tail, "It made no output in its last turn.\n#general:#7 is yours again; 1 message it had not handled comes to you next, as a message. When @alice answers, it comes to you with this note.");
   } finally {
     f.release();
     await f.cleanup();
@@ -305,7 +312,7 @@ test("a Worker's own end hands back only what was still queued: the message its 
     await until(() => g.workerInputs.some((input) => input.includes("stop!")), "the stop handed over");
     assert.equal((await proxyCall(g, worker(g), "POST", "/internal/agent-api/worker/end", { how: "stopped_by", who: "@bob", text: "Stopped." })).status, 200);
     assert.deepEqual(queuedIds(g.workers), ["working"], "the aborted turn's message goes back; the stop it ended on does not");
-    assert.equal(g.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.");
+    assert.equal(g.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "It made no output in its last turn.\n#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.");
   } finally {
     g.release();
     await g.cleanup();
@@ -323,8 +330,17 @@ test("waiting for @x: cleared by that person's message; a ? in a link is no ques
     assert.equal(waitingFor(), "@alice");
     f.workers.deliverDelegated("agent-1", { ...inTask("from-bob"), sender_name: "bob", seq: 201 });
     assert.equal(waitingFor(), "@alice", "someone else's message changes nothing");
-    f.workers.deliverDelegated("agent-1", { ...inTask("from-alice"), sender_name: "Alice", seq: 202 });
+    // A sender marked as not a live account is not her: that name is no one's handle now (#wg-ax:#113).
+    f.workers.deliverDelegated("agent-1", { ...inTask("from-former-alice"), sender_name: "Alice", sender_no_current_handle: true, seq: 202 });
+    assert.equal(waitingFor(), "@alice", "a former account of that name did not answer");
+    f.workers.deliverDelegated("agent-1", { ...inTask("from-alice"), sender_name: "Alice", seq: 203 });
     assert.equal(waitingFor(), null, "she answered");
+    // A person's message handed to the Worker waits under their handle; a marked sender's waits under no one's.
+    f.workers.deliverDelegated("agent-1", { ...human("q-live", "which day?"), sender_name: "Alice", seq: 204 });
+    f.workers.deliverDelegated("agent-1", { ...human("q-former", "which day?"), sender_name: "Alice", sender_no_current_handle: true, seq: 205 });
+    const waits = new Map(f.workers.events.waitingOf("agent-1").map((entry) => [entry.messageId, entry.from]));
+    assert.deepEqual([waits.has("q-live"), waits.get("q-live")], [true, "Alice"]);
+    assert.deepEqual([waits.has("q-former"), waits.get("q-former")], [true, undefined], "no handle for a former account");
     // A held send (200, nothing posted): no line in the sent-on-behalf log.
     const log = path.join(f.h.dataDir, ".agent-state", "agent-1", "worker-sent-on-behalf.jsonl");
     const lines = () => readFileSync(log, "utf8").trim().split("\n").length;
@@ -369,12 +385,21 @@ test("a Worker's standing prompt names no conversation, whatever the start (#22 
   assert.ok(prompt.includes("- Your ending note: if you have held exactly one conversation, it is posted there for the people there to read, and it wakes no one."), prompt);
   // What today's one-conversation prompt told a task Worker, in its general form.
   assert.ok(prompt.includes("`raft task update \"<task>\" --status <status>` (not who it is assigned to; a Worker cannot amend or delete the task). Marking it done or closed keeps it with you until you give it back (`raft worker end --object \"<task>\" --done`) or end (`raft worker end --done`)."), prompt);
-  assert.ok(prompt.includes("\n- `raft worker report --kind <kind>` and `raft worker end`: see your first message; `--help` on each. `raft worker end --object \"<conversation>\" --done` gives back one conversation and keeps the rest. Report only what you did: if a step was blocked or skipped, say so.\n"), prompt);
+  assert.ok(prompt.includes("\n- `raft worker report --kind progress|delivered|heads_up|needs_decision|needs_parent|out_of_scope` with the text on stdin: progress is one short line that wakes no one and replaces your last; delivered and heads_up wake @tenny and expect no answer: delivered is something ready to take now, heads_up is something that affects more than your work; the others wake @tenny. `raft worker end --done` (what came of it, then a \"Worth remembering:\" section), `--waiting-on @<name>` or `--stopped-by @<name>`, with the text on stdin. `raft worker end --object \"<conversation>\" --done` gives back one conversation and keeps the rest. Report only what you did: if a step was blocked or skipped, say so.\n"), prompt);
   // As WorkerHost launches it: the same for a start with a conversation and one without.
   const f = await fixture();
   try {
     await f.workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: task7 });
     assert.equal(f.workerLaunches[0]!.ctx.standingPrompt, workerStandingPrompt({ parentHandle: "oar-agent" }));
+    // #30: one source, word for word for every runtime: a native carrier gets it as it is; a runtime without one
+    // gets the same bytes ahead of its first input (the report/end usage line included, so it outlives the brief).
+    const { prependOarFirstInputStandingPrompt } = await import("../agentHost/oarLaunch");
+    const standing = workerStandingPrompt({ parentHandle: "oar-agent" });
+    const usage = "`raft worker report --kind progress|delivered|heads_up|needs_decision|needs_parent|out_of_scope` with the text on stdin: progress is one short line that wakes no one and replaces your last; delivered and heads_up wake @oar-agent and expect no answer: delivered is something ready to take now, heads_up is something that affects more than your work; the others wake @oar-agent.";
+    assert.ok(standing.includes(usage));
+    assert.equal(prependOarFirstInputStandingPrompt({ options: { cwd: "/w" } }, standing, "BRIEF"), "BRIEF", "a native carrier: the first input is the brief alone");
+    const carried = prependOarFirstInputStandingPrompt({ standingPromptInFirstInput: true, options: { cwd: "/w" } }, standing, "BRIEF");
+    assert.ok(carried.startsWith(standing) && carried.endsWith("BRIEF"), carried);
   } finally {
     f.release();
     await f.cleanup();
@@ -401,7 +426,7 @@ test("a stop word's interrupted messages are settled once the next turn ends nor
     await until(() => f.workerInputs.some((input) => input.includes("go on, HOLD")), "the later turn");
     assert.equal((await proxyCall(f, worker(f), "POST", "/internal/agent-api/worker/end", { how: "done", text: "Done.\nWorth remembering:\n- nothing" })).status, 200);
     assert.deepEqual(queuedIds(f.workers), [], "handled: nothing goes back");
-    assert.equal(f.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "#general:#7 is yours again.");
+    assert.equal(f.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "It made no output in its last turn.\n#general:#7 is yours again.");
   } finally {
     f.release();
     await f.cleanup();
@@ -431,7 +456,7 @@ test("end --waiting-on its own parent is refused by the daemon (any case), and e
 test("a task Worker's frame names its source thread, with its read and send commands, and that Stamp records its conversation (moved from the standing prompt, #22 part 7)", async () => {
   const task = formatWorkerFrame({ parentHandle: "tenny", object: "#eng:#7", kind: "task", brief: "go", sourceThread: "#eng:9f8e7d6c" });
   assert.ok(task.includes('\nThe thread the task was created from, #eng:9f8e7d6c, is where it was asked: you may read and post there too (raft message read --target "#eng:9f8e7d6c", raft message send --target "#eng:9f8e7d6c"). Its new messages go to @tenny, not to you: read it before you post your result there, so you see what was added meanwhile.\n'), task);
-  assert.ok(task.includes("\nA pull request you open with Stamp (stamp pr create, Stamp 0.59 or later) is recorded for #eng:#7 while it is the only conversation you hold: its notices (CI, reviews, merge) come to you, not to @tenny, until you end. Stamp 0.55 to 0.58 records #eng:#7 for every pull request you open.\n"), task);
+  assert.ok(task.includes("\nIf you open a pull request with Stamp, its notices (CI, reviews, merge) come to you, not to @tenny, until you end.\n"), task);
   assert.doesNotMatch(formatWorkerFrame({ parentHandle: "tenny", object: "#eng:#7", kind: "task", brief: "go", sourceThread: null }), /created from/);
   assert.doesNotMatch(formatWorkerFrame({ parentHandle: "tenny", object: "#ops:5be3e1aa", kind: "thread", brief: "go" }), /created from/);
   // As WorkerHost passes it: the delegation's own source thread.
@@ -444,4 +469,61 @@ test("a task Worker's frame names its source thread, with its read and send comm
     f.release();
     await f.cleanup();
   }
+});
+
+// #37: `raft worker send --all / --to`, one message to several Workers (POST /worker/broadcast).
+test("broadcast through the proxy: each Worker gets it once, as worker:parent under Raft's notice, told no reply is needed; a Worker is refused it", async () => {
+  const f = await fixture();
+  try {
+    const parent = f.parentLaunch.token;
+    await proxyCall(f, parent, "POST", "/internal/agent-api/worker/start", { target: "#general:#7", brief: "HOLD", taskSourceMessageId: SOURCE, taskTitle: "Plan" });
+    const call = (body: unknown, token = parent) => proxyCall(f, token, "POST", "/internal/agent-api/worker/broadcast", body);
+    // Named twice (its name and its conversation): one row, one delivery; one not of the caller's: a row, not sent.
+    const sent = await call({ to: ["w1", "#general:#7", "w9"], text: "The API moved to v2." });
+    assert.deepEqual([sent.status, sent.json], [200, { results: [{ to: "w1", worker: "w1", object: "#general:#7", landed: "into_turn" }, { to: "w9", refused: "no_worker" }] }]);
+    f.release();
+    await until(() => f.workerSteered.length === 1, "put into its (starting) turn");
+    const input = f.workerSteered[0]!;
+    assert.equal(input.split("[Raft notice: @oar-agent sent the message below to 1 Worker at once, you among them.]\n[target=worker:parent ").length, 2, input);
+    assert.ok(input.endsWith("\nNo reply is needed: this went to several Workers. Take what it says into account and carry on. Use raft worker report only if it asks you for something, or if it means you cannot go on."), input);
+    // Refusals: both ways, too many, nothing to say; a Worker cannot.
+    assert.deepEqual([(await call({ all: true, to: ["w1"], text: "x" })).json.error, (await call({ text: "x" })).json.error], ["Name the Workers one way: a conversation or Worker, --to, or --all.", "Name the Workers one way: a conversation or Worker, --to, or --all."]);
+    assert.equal((await call({ to: Array.from({ length: 51 }, (_, i) => `w${i + 1}`), text: "x" })).json.error, "--to names at most 50 Workers. Use --all, or split the list.");
+    assert.equal((await call({ all: true, text: " " })).json.error, "The message is empty. Write it on stdin.");
+    assert.equal((await call({ all: true, text: "x" }, worker(f))).json.error,
+      "raft worker send is for @oar-agent, not for a Worker.\nNext: to tell @oar-agent something, raft worker report --kind <kind>; when you are finished, raft worker end.");
+  } finally {
+    f.release();
+    await f.cleanup();
+  }
+});
+
+test("broadcast: --all reaches every live Worker, starting ones too, in order of start; one ending is not sent; the parent's one event; none: refused", async () => {
+  const traces: Array<{ name: string; attrs: Record<string, unknown> }> = [];
+  const sends: Array<{ name: string; broadcast?: number }> = [];
+  const infos = [
+    { name: "w1", state: "running", holdings: [{ mode: "full", object: { target: "#eng:#7" } }] },
+    { name: "w2", state: "starting", holdings: [] },
+    { name: "w3", state: "running", holdings: [] },
+  ];
+  const host = {
+    listWorkers: () => infos,
+    findWorker: (_agent: string, what: string) => infos.find((info) => info.name === what) ?? null,
+    sendFromParent: async (_agent: string, name: string, _text: string, options: { broadcast?: number }) => {
+      sends.push({ name, broadcast: options.broadcast });
+      return name === "w3" ? null : name === "w2" ? "after_turn" : "now";
+    },
+    traceParentBroadcast: (_agent: string, attrs: Record<string, unknown>) => traces.push({ name: "daemon.worker.parent_broadcast", attrs }),
+  } as unknown as Parameters<typeof handleWorkerApiRequest>[0];
+  const request = (body: Record<string, unknown>) => ({ owner: "agent-1", agentId: "agent-1", method: "POST", verb: "broadcast", query: new URLSearchParams(), body });
+  const answer = await handleWorkerApiRequest(host, request({ all: true, text: "hello" }));
+  assert.deepEqual(answer, { status: 200, body: { results: [
+    { to: "w1", worker: "w1", object: "#eng:#7", landed: "now" },
+    { to: "w2", worker: "w2", landed: "after_turn" },
+    { to: "w3", worker: "w3", refused: "ending" },
+  ] } });
+  assert.deepEqual(sends, [{ name: "w1", broadcast: 3 }, { name: "w2", broadcast: 3 }, { name: "w3", broadcast: 3 }]);
+  assert.deepEqual(traces, [{ name: "daemon.worker.parent_broadcast", attrs: { all: true, recipients_count: 3, sent_count: 2, refused_count: 1, bytes: 5 } }]);
+  infos.length = 0;
+  assert.deepEqual(await handleWorkerApiRequest(host, request({ all: true, text: "hello" })), { status: 404, body: { error: "No Workers. Nothing was sent.", code: "worker_scope_refused" } });
 });

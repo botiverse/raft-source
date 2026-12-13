@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
+  isValidVoiceStreamUrlSource,
+  normalizeVoiceStreamUrlSource,
+  UNKNOWN_VOICE_STREAM_URL_SOURCE,
+  VOICE_STREAM_URL_SOURCE_RE,
+} from "./voiceStreamUrlSource";
+import {
   agentVoiceCallFeedbackRequestSchema,
   VOICE_FEEDBACK_NOTE_MAX_CHARS,
   VOICE_FEEDBACK_SAMPLE_TEXT_MAX_CHARS,
+  VOICE_STREAM_URL_SOURCES,
   voiceDictationFeedbackRequestSchema,
 } from "./voiceFeedback";
 
@@ -22,9 +29,14 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
         clientConnectMs: 185,
         clientFirstPartialMs: 410,
         clientPlatform: "web",
+        usedFallback: true,
       },
     });
     expect(parsed.success).toBe(true);
+    expect(voiceDictationFeedbackRequestSchema.safeParse({
+      sessionId: "jti_0123456789abcdef",
+      clientMetrics: { usedFallback: "true" },
+    }).success).toBe(false);
   });
 
   it("accepts explicit bad dictation feedback with opt-in sample consent", () => {
@@ -59,7 +71,7 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
       sessionId: "jti_1",
       clientMetrics: {
         sentAsIs: true,
-        streamUrlSource: "raft_edge",
+        streamUrlSource: "accel",
       },
     }).success).toBe(false);
 
@@ -122,5 +134,41 @@ describe("voice feedback schemas (#wg-call:#6)", () => {
       rating: "bad",
       note: "z".repeat(VOICE_FEEDBACK_NOTE_MAX_CHARS + 1),
     }).success).toBe(false);
+  });
+
+  it("keeps server VOICE_STREAM_URL_SOURCES within client pass-through format ^[a-z0-9_]{1,32}$ (#raft-feature-flag:#34)", () => {
+    for (const source of VOICE_STREAM_URL_SOURCES) {
+      expect(VOICE_STREAM_URL_SOURCE_RE.test(source)).toBe(true);
+      expect(isValidVoiceStreamUrlSource(source)).toBe(true);
+      expect(source).not.toBe(UNKNOWN_VOICE_STREAM_URL_SOURCE);
+    }
+
+    expect(isValidVoiceStreamUrlSource("future_edge_v2")).toBe(true);
+    expect(isValidVoiceStreamUrlSource("a".repeat(32))).toBe(true);
+    expect(isValidVoiceStreamUrlSource("0_9")).toBe(true);
+    expect(normalizeVoiceStreamUrlSource("tokyo_cn2_01")).toBe("tokyo_cn2_01");
+
+    for (const invalid of [
+      undefined,
+      null,
+      "",
+      "DIRECT",
+      "hk-edge",
+      " direct",
+      "direct ",
+      "direct\n",
+      "direct/1",
+      "直连",
+      "\u0430ccel", // Cyrillic homoglyph 'а'
+      "directé",
+      "a".repeat(33),
+      123,
+      true,
+      ["direct"],
+      {},
+    ]) {
+      expect(isValidVoiceStreamUrlSource(invalid)).toBe(false);
+      expect(normalizeVoiceStreamUrlSource(invalid)).toBe("unknown");
+    }
   });
 });

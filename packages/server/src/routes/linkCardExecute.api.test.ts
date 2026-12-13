@@ -107,7 +107,7 @@ test("execute end to end: a read's handle, one transaction, one dispatch record,
     operation_id: operationId, locale: "zh-CN", update_token: "x",
   });
   assert.match(call.body.update_token as string, /^lcu_[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500 }, "a 2.5 s budget, raw text for the strict parser");
+  assert.deepEqual(call.options, { response: "text", acceptLanguage: "zh-CN", timeoutMs: 2500, context: { appId: fx.client.id, serverId: fx.server.id } }, "a 2.5 s budget, raw text for the strict parser");
   assert.equal(call.header.typ, "raft-card-action+jwt");
   const [op] = await db.select().from(linkCardOperations).where(eq(linkCardOperations.operationId, operationId));
   assert.ok(op);

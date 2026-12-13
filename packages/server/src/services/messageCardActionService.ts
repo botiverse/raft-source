@@ -23,7 +23,7 @@
 
 import { and, eq, isNull } from "drizzle-orm";
 import { MESSAGE_CARD_ERROR_CODES, messageCardActionHasSecretInput, type MessageCardActingButton, type ServerId } from "@botiverse/raft-shared";
-import { publicPreviewUrl } from "@botiverse/raft-shared/src/appLinkPreview";
+import { appLinkPreviewOrigins, publicPreviewUrl } from "@botiverse/raft-shared/src/appLinkPreview";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agents, oauthAppLinkPreviews, oauthClientInstalls, oauthClients, serverMembers, users } from "../db/schema";
 import { LINK_PREVIEW_PROOF_HARD_TTL_MS, provenWithin } from "./appLinkPreviewService";
@@ -96,15 +96,21 @@ export async function messageCardAppEligibility(app: MessageCardSenderApp, serve
   return { basis: unreviewed ?? "official", registration };
 }
 
-/** Whether an acting button's fallback page is a public https URL on the App's verified link-preview origin. */
-export function onAppLinkPreviewOrigin(url: string, registration: Pick<MessageCardAppRegistration, "origin">): boolean {
+/**
+ * Whether an acting button's fallback page is a public https URL on one of the
+ * App's verified link-preview origins: its `origin` or an additional one
+ * (#proj-apps:#159), all proven alike.
+ */
+export function onAppLinkPreviewOrigin(url: string, registration: Pick<MessageCardAppRegistration, "origin"> & Partial<Pick<MessageCardAppRegistration, "additionalOrigins">>): boolean {
   const parsed = publicPreviewUrl(url);
   if (!parsed) return false;
-  try {
-    return parsed.origin === new URL(registration.origin).origin;
-  } catch {
-    return false;
-  }
+  return appLinkPreviewOrigins(registration).some((origin) => {
+    try {
+      return parsed.origin === new URL(origin).origin;
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** Whether a conversation is a joint channel or a thread in one (its root, walked as the archive check walks it). Never throws. */
@@ -220,7 +226,7 @@ export async function assertMessageCardActionsAllowed(input: {
   for (const button of input.buttons) {
     if (!onAppLinkPreviewOrigin(button.url, eligible.registration)) {
       throw new MessageCardActionsRefusedError(
-        `The acting button ${button.elementId} needs a fallback page (its navigate URL) that is https on ${app.name}'s verified link-preview origin.`,
+        `The acting button ${button.elementId} needs a fallback page (its navigate URL) that is https on one of ${app.name}'s verified link-preview origins.`,
       );
     }
   }

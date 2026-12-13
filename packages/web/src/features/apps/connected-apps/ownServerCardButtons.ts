@@ -143,3 +143,28 @@ export function readCardButtons(data: unknown, { installed = false }: { installe
   });
   return view ? { kind: "view", view } : null;
 }
+
+/**
+ * The App's link-preview registration as the same read gives it (slock #17622): its origin and the paths under it
+ * that show a preview, in the order the App registered them. Read-only: only the App's registration changes them.
+ */
+export type LinkPreviewRegistration = {
+  origin: string;
+  /** Its other origins (#proj-apps:#159), whose links it previews too; empty from a server that doesn't send them. */
+  additionalOrigins: string[];
+  /** Empty from a server older than #17622, which answers the origin alone. */
+  paths: string[];
+};
+
+const registrationSchema = z.object({
+  origin: z.string().min(1),
+  additional_origins: z.array(z.string().min(1)).default([]),
+  paths: z.array(z.string().min(1)).default([]),
+});
+
+/** The registration in a GET .../action-endpoint answer; null when it has none this client can read. */
+export function readLinkPreviewRegistration(data: unknown): LinkPreviewRegistration | null {
+  const parsed = registrationSchema.safeParse(data);
+  if (!parsed.success) return null;
+  return { origin: parsed.data.origin, additionalOrigins: parsed.data.additional_origins, paths: parsed.data.paths };
+}

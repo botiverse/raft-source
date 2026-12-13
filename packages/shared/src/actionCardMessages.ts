@@ -164,6 +164,20 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "授權 MCP 連線",
     },
   },
+  // A plain card's Close (PLAIN_ENDABLE_CARD_TYPES, the spec's `close` press): the person ends it, a no for that request.
+  "actionCard.verb.closeCard": {
+    source: null,
+    text: {
+      "en": "Close",
+      "es": "Cerrar",
+      "pt-br": "Fechar",
+      "ru": "Закрыть",
+      "ko": "닫기",
+      "ja": "閉じる",
+      "zh-cn": "关闭",
+      "zh-tw": "關閉",
+    },
+  },
   "actionCard.title.createPrivateChannel": {
     source: "actionCard.title.createPrivateChannel",
     text: {
@@ -724,14 +738,14 @@ export const ACTION_CARD_MESSAGES = {
   "actionCard.installDialog.unbound": {
     source: "actionCard.installDialog.unbound",
     text: {
-      "en": "This request was prepared before Raft recorded the app's permissions on it, so it can't be installed from here. Ask {agent} to prepare a fresh one.",
-      "es": "Esta solicitud se preparó antes de que Raft registrara en ella los permisos de la app, así que no se puede instalar desde aquí. Pide a {agent} que prepare una nueva.",
-      "pt-br": "Esta solicitação foi preparada antes de o Raft registrar nela as permissões do app, então não é possível instalá-lo por aqui. Peça a {agent} que prepare uma nova.",
-      "ru": "Этот запрос подготовлен до того, как Raft начал сохранять в запросах разрешения приложений, поэтому установить его отсюда нельзя. Попросите агента {agent} подготовить новый запрос.",
-      "ko": "이 요청은 Raft가 앱 권한을 기록하기 전에 준비된 것이라 여기서 설치할 수 없어요. {agent}에게 새 요청을 준비해 달라고 해 주세요.",
-      "ja": "このリクエストは Raft がアプリの権限を記録する前に作成されたため、ここからはインストールできません。{agent} にリクエストを作り直すよう依頼してください。",
-      "zh-cn": "这个请求是在 Raft 记录应用权限之前准备的，无法在这里安装。请让 {agent} 重新准备一个。",
-      "zh-tw": "這個要求是在 Raft 記錄應用程式權限之前準備的，因此無法從這裡安裝。請讓 {agent} 重新準備一個。",
+      "en": "This request can't be installed anymore. Ask {agent} to prepare a fresh one.",
+      "es": "Esta solicitud ya no se puede instalar. Pide a {agent} que prepare una nueva.",
+      "pt-br": "Esta solicitação não pode mais ser instalada. Peça a {agent} que prepare uma nova.",
+      "ru": "Этот запрос больше нельзя установить. Попросите агента {agent} подготовить новый запрос.",
+      "ko": "이 요청은 더 이상 설치할 수 없어요. {agent}에게 새 요청을 준비해 달라고 해 주세요.",
+      "ja": "このリクエストはもうインストールできません。{agent} にリクエストを作り直すよう依頼してください。",
+      "zh-cn": "这个请求已经不能安装了。请让 {agent} 重新准备一个。",
+      "zh-tw": "這個要求已經無法安裝了。請讓 {agent} 重新準備一個。",
     },
   },
   "actionCard.result.marketplaceInstalled": {
@@ -957,6 +971,19 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "將 Agent 遷移到另一台電腦是 Pro 功能。",
     },
   },
+  "actionCard.upgradeDialog.general.hint": {
+    source: "upgradeDialog.general.hint",
+    text: {
+      "en": "Pro lifts the Free limits on message history and external channels and raises the file upload limits.",
+      "es": "Pro quita los límites del plan Free en el historial de mensajes y los canales externos, y aumenta los límites de subida de archivos.",
+      "pt-br": "O Pro remove os limites do plano gratuito para histórico de mensagens e canais externos e aumenta os limites de envio de arquivos.",
+      "ru": "Pro снимает ограничения тарифа Free на историю сообщений и внешние каналы и повышает лимиты на загрузку файлов.",
+      "ko": "Pro로 업그레이드하면 메시지 기록과 외부 채널에 대한 무료 요금제 제한이 풀리고, 파일 업로드 한도도 늘어나요.",
+      "ja": "Pro にすると、メッセージ履歴と外部チャンネルに関する無料プランの制限がなくなり、ファイルのアップロード上限も上がります。",
+      "zh-cn": "升级到 Pro，免费版在消息历史和外部频道上的限制都会解除，文件上传的上限也会提高。",
+      "zh-tw": "Pro 會解除免費版在訊息歷史記錄和外部頻道上的限制，並提高檔案上傳的上限。",
+    },
+  },
   "actionCard.channel.edit.returnToChannel": {
     source: "channel.edit.returnToChannel",
     text: {
@@ -1016,6 +1043,77 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "為 {agent} 授權 {app}",
     },
   },
+  // A card asking one person for their own MCP account (#wg-apps-ux:#49 item 4,
+  // design acct-10): its title (the Agent as a reference, the App's name), the
+  // line naming who is asked, and the one result every viewer sees, whatever
+  // the answer.
+  "actionCard.title.mcpAccountRequest": {
+    source: null,
+    text: {
+      "en": "{agent} wants to use your {app} account",
+      "es": "{agent} quiere usar tu cuenta de {app}",
+      "pt-br": "{agent} quer usar sua conta do {app}",
+      "ru": "{agent} хочет использовать ваш аккаунт {app}",
+      "ko": "{agent}이(가) 내 {app} 계정을 사용하려고 합니다",
+      "ja": "{agent} があなたの {app} アカウントを使いたがっています",
+      "zh-cn": "{agent} 想用你的 {app} 账号",
+      "zh-tw": "{agent} 想用你的 {app} 帳號",
+    },
+  },
+  "actionCard.title.mcpAccountRequestNoApp": {
+    source: null,
+    text: {
+      "en": "{agent} wants to use your account",
+      "es": "{agent} quiere usar tu cuenta",
+      "pt-br": "{agent} quer usar sua conta",
+      "ru": "{agent} хочет использовать ваш аккаунт",
+      "ko": "{agent}이(가) 내 계정을 사용하려고 합니다",
+      "ja": "{agent} があなたのアカウントを使いたがっています",
+      "zh-cn": "{agent} 想用你的账号",
+      "zh-tw": "{agent} 想用你的帳號",
+    },
+  },
+  "actionCard.mcpAccountRequest.askedOf": {
+    source: null,
+    text: {
+      "en": "Asked of {person}",
+      "es": "Solicitado a {person}",
+      "pt-br": "Pedido a {person}",
+      "ru": "Запрос для {person}",
+      "ko": "{person}님에게 요청함",
+      "ja": "{person} さんへのリクエスト",
+      "zh-cn": "请求对象：{person}",
+      "zh-tw": "請求對象：{person}",
+    },
+  },
+  // The request card's own button (schemaVersion 12, `open` mcp_account_connect):
+  // the person asked connects their own account to the card's App.
+  "actionCard.verb.connectMyAccount": {
+    source: null,
+    text: {
+      "en": "Connect my account",
+      "es": "Conectar mi cuenta",
+      "pt-br": "Conectar minha conta",
+      "ru": "Подключить мой аккаунт",
+      "ko": "내 계정 연결",
+      "ja": "自分のアカウントを接続",
+      "zh-cn": "连接我的账号",
+      "zh-tw": "連接我的帳號",
+    },
+  },
+  "actionCard.result.mcpAccountRequestAnswered": {
+    source: null,
+    text: {
+      "en": "Answered",
+      "es": "Respondida",
+      "pt-br": "Respondida",
+      "ru": "Ответ получен",
+      "ko": "응답함",
+      "ja": "回答済み",
+      "zh-cn": "已回复",
+      "zh-tw": "已回覆",
+    },
+  },
   // A connect card's result: the Agent as a reference (a client shows it as a
   // mention), so no @ in the copy. Never the Connection: the result has no name for it.
   "actionCard.result.mcpConnectionGranted": {
@@ -1050,6 +1148,233 @@ export const ACTION_CARD_MESSAGES = {
       "zh-cn": "迁移 Agent",
     },
   },
+  // The agent:migrate_batch card (card-only copy, no web id): its title, one
+  // Field per move (its agent, from and to as references, and its state), the
+  // note that the card's checks are a snapshot, its button, and the line its
+  // result shows once a person confirmed it. Every display locale.
+  "actionCard.title.migrateAgentBatch.one": {
+    source: null,
+    branch: "one",
+    text: {
+      "en": "Move {count} agent to other computers",
+      "es": "Mover {count} agente a otras computadoras",
+      "pt-br": "Mover {count} agente para outros computadores",
+      "ru": "Перенести агентов на другие компьютеры: {count}",
+      "ko": "에이전트 {count}개를 다른 컴퓨터로 이동",
+      "ja": "{count} 件のエージェントを別のコンピューターに移動",
+      "zh-cn": "把 {count} 个 Agent 迁移到其他计算机",
+      "zh-tw": "將 {count} 個 Agent 遷移到其他電腦",
+    },
+  },
+  "actionCard.title.migrateAgentBatch.other": {
+    source: null,
+    branch: "other",
+    text: {
+      "en": "Move {count} agents to other computers",
+      "es": "Mover {count} agentes a otras computadoras",
+      "pt-br": "Mover {count} agentes para outros computadores",
+      "ru": "Перенести агентов на другие компьютеры: {count}",
+      "ko": "에이전트 {count}개를 다른 컴퓨터로 이동",
+      "ja": "{count} 件のエージェントを別のコンピューターに移動",
+      "zh-cn": "把 {count} 个 Agent 迁移到其他计算机",
+      "zh-tw": "將 {count} 個 Agent 遷移到其他電腦",
+    },
+  },
+  "actionCard.verb.migrateAgentBatch": {
+    source: null,
+    text: {
+      "en": "Check and confirm",
+      "es": "Revisar y confirmar",
+      "pt-br": "Verificar e confirmar",
+      "ru": "Проверить и подтвердить",
+      "ko": "확인 후 승인",
+      "ja": "確認して承認",
+      "zh-cn": "检查并确认",
+      "zh-tw": "檢查並確認",
+    },
+  },
+  "actionCard.migrateAgentBatch.move": {
+    source: null,
+    text: {
+      "en": "Move {n}",
+      "es": "Movimiento {n}",
+      "pt-br": "Movimento {n}",
+      "ru": "Перенос {n}",
+      "ko": "이동 {n}",
+      "ja": "移動 {n}",
+      "zh-cn": "第 {n} 项",
+      "zh-tw": "第 {n} 項",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.ready": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · checks passed",
+      "es": "{agent}: {from} → {to} · comprobaciones superadas",
+      "pt-br": "{agent}: {from} → {to} · verificações aprovadas",
+      "ru": "{agent}: {from} → {to} · проверки пройдены",
+      "ko": "{agent}: {from} → {to} · 확인 통과",
+      "ja": "{agent}: {from} → {to} · チェック合格",
+      "zh-cn": "{agent}：{from} → {to} · 检查通过",
+      "zh-tw": "{agent}：{from} → {to} · 檢查通過",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.notReady": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · check failed: {code}",
+      "es": "{agent}: {from} → {to} · comprobación fallida: {code}",
+      "pt-br": "{agent}: {from} → {to} · verificação falhou: {code}",
+      "ru": "{agent}: {from} → {to} · проверка не пройдена: {code}",
+      "ko": "{agent}: {from} → {to} · 확인 실패: {code}",
+      "ja": "{agent}: {from} → {to} · チェック不合格: {code}",
+      "zh-cn": "{agent}：{from} → {to} · 检查未通过：{code}",
+      "zh-tw": "{agent}：{from} → {to} · 檢查未通過：{code}",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.unchecked": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · not checked yet",
+      "es": "{agent}: {from} → {to} · sin comprobar",
+      "pt-br": "{agent}: {from} → {to} · ainda não verificado",
+      "ru": "{agent}: {from} → {to} · ещё не проверено",
+      "ko": "{agent}: {from} → {to} · 아직 확인 안 됨",
+      "ja": "{agent}: {from} → {to} · 未チェック",
+      "zh-cn": "{agent}：{from} → {to} · 尚未检查",
+      "zh-tw": "{agent}：{from} → {to} · 尚未檢查",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.pending": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · waiting",
+      "es": "{agent}: {from} → {to} · en espera",
+      "pt-br": "{agent}: {from} → {to} · aguardando",
+      "ru": "{agent}: {from} → {to} · ожидает",
+      "ko": "{agent}: {from} → {to} · 대기 중",
+      "ja": "{agent}: {from} → {to} · 待機中",
+      "zh-cn": "{agent}：{from} → {to} · 等待中",
+      "zh-tw": "{agent}：{from} → {to} · 等待中",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.running": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · moving",
+      "es": "{agent}: {from} → {to} · moviendo",
+      "pt-br": "{agent}: {from} → {to} · movendo",
+      "ru": "{agent}: {from} → {to} · переносится",
+      "ko": "{agent}: {from} → {to} · 이동 중",
+      "ja": "{agent}: {from} → {to} · 移動中",
+      "zh-cn": "{agent}：{from} → {to} · 迁移中",
+      "zh-tw": "{agent}：{from} → {to} · 遷移中",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.succeeded": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · ✓ moved",
+      "es": "{agent}: {from} → {to} · ✓ movido",
+      "pt-br": "{agent}: {from} → {to} · ✓ movido",
+      "ru": "{agent}: {from} → {to} · ✓ перенесён",
+      "ko": "{agent}: {from} → {to} · ✓ 이동됨",
+      "ja": "{agent}: {from} → {to} · ✓ 移動済み",
+      "zh-cn": "{agent}：{from} → {to} · ✓ 已迁移",
+      "zh-tw": "{agent}：{from} → {to} · ✓ 已遷移",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.failed": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · ✗ failed: {code}",
+      "es": "{agent}: {from} → {to} · ✗ falló: {code}",
+      "pt-br": "{agent}: {from} → {to} · ✗ falhou: {code}",
+      "ru": "{agent}: {from} → {to} · ✗ ошибка: {code}",
+      "ko": "{agent}: {from} → {to} · ✗ 실패: {code}",
+      "ja": "{agent}: {from} → {to} · ✗ 失敗: {code}",
+      "zh-cn": "{agent}：{from} → {to} · ✗ 失败：{code}",
+      "zh-tw": "{agent}：{from} → {to} · ✗ 失敗：{code}",
+    },
+  },
+  "actionCard.migrateAgentBatch.item.skipped": {
+    source: null,
+    text: {
+      "en": "{agent}: {from} → {to} · – skipped",
+      "es": "{agent}: {from} → {to} · – omitido",
+      "pt-br": "{agent}: {from} → {to} · – ignorado",
+      "ru": "{agent}: {from} → {to} · – пропущен",
+      "ko": "{agent}: {from} → {to} · – 건너뜀",
+      "ja": "{agent}: {from} → {to} · – スキップ",
+      "zh-cn": "{agent}：{from} → {to} · – 已跳过",
+      "zh-tw": "{agent}：{from} → {to} · – 已略過",
+    },
+  },
+  "actionCard.migrateAgentBatch.checkedAtPrepare": {
+    source: null,
+    text: {
+      "en": "Checks as of when the card was posted. The confirm page runs every check again.",
+      "es": "Comprobaciones de cuando se publicó la tarjeta. La página de confirmación las vuelve a ejecutar todas.",
+      "pt-br": "Verificações de quando o cartão foi publicado. A página de confirmação executa todas de novo.",
+      "ru": "Проверки на момент публикации карточки. Страница подтверждения выполнит их все заново.",
+      "ko": "카드를 게시할 때의 확인 결과입니다. 확인 페이지에서 모든 확인을 다시 실행합니다.",
+      "ja": "カード投稿時点のチェックです。確認ページですべてのチェックをもう一度実行します。",
+      "zh-cn": "以上是发卡时的检查结果，确认页会重新检查全部项目。",
+      "zh-tw": "以上是發卡時的檢查結果，確認頁會重新檢查全部項目。",
+    },
+  },
+  "actionCard.migrateAgentBatch.result.running": {
+    source: null,
+    text: {
+      "en": "Confirmed. The agents move one at a time; each result is posted in this card's thread.",
+      "es": "Confirmado. Los agentes se mueven de uno en uno; cada resultado se publica en el hilo de esta tarjeta.",
+      "pt-br": "Confirmado. Os agentes são movidos um de cada vez; cada resultado é publicado na conversa deste cartão.",
+      "ru": "Подтверждено. Агенты переносятся по одному; каждый результат публикуется в ветке этой карточки.",
+      "ko": "승인되었습니다. 에이전트를 하나씩 이동하며, 각 결과는 이 카드의 스레드에 게시됩니다.",
+      "ja": "承認されました。エージェントを 1 件ずつ移動し、結果はこのカードのスレッドに投稿されます。",
+      "zh-cn": "已确认。Agent 会逐个迁移，每项结果都会回复在这张卡的 thread 里。",
+      "zh-tw": "已確認。Agent 會逐一遷移，每項結果都會回覆在這張卡的討論串裡。",
+    },
+  },
+  "actionCard.migrateAgentBatch.result.completed": {
+    source: null,
+    text: {
+      "en": "Every move finished. The summary is in this card's thread.",
+      "es": "Todos los movimientos terminaron. El resumen está en el hilo de esta tarjeta.",
+      "pt-br": "Todos os movimentos terminaram. O resumo está na conversa deste cartão.",
+      "ru": "Все переносы завершены. Итог — в ветке этой карточки.",
+      "ko": "모든 이동이 완료되었습니다. 요약은 이 카드의 스레드에 있습니다.",
+      "ja": "すべての移動が完了しました。概要はこのカードのスレッドにあります。",
+      "zh-cn": "全部迁移完成，汇总在这张卡的 thread 里。",
+      "zh-tw": "全部遷移完成，摘要在這張卡的討論串裡。",
+    },
+  },
+  "actionCard.migrateAgentBatch.result.stoppedOnFailure": {
+    source: null,
+    text: {
+      "en": "Stopped: a move failed, so the rest were skipped. Moves that succeeded stay where they went. The summary is in this card's thread.",
+      "es": "Detenido: un movimiento falló y se omitió el resto. Los movimientos correctos se quedan donde fueron. El resumen está en el hilo de esta tarjeta.",
+      "pt-br": "Parado: um movimento falhou e os demais foram ignorados. Os que deram certo ficam onde foram. O resumo está na conversa deste cartão.",
+      "ru": "Остановлено: перенос не удался, остальные пропущены. Успешно перенесённые агенты остаются на новых компьютерах. Итог — в ветке этой карточки.",
+      "ko": "중지됨: 이동 하나가 실패해 나머지를 건너뛰었습니다. 성공한 이동은 그대로 유지됩니다. 요약은 이 카드의 스레드에 있습니다.",
+      "ja": "停止しました：移動が失敗したため残りをスキップしました。成功した移動はそのままです。概要はこのカードのスレッドにあります。",
+      "zh-cn": "已停止：有一项迁移失败，其余项已跳过。已成功的项留在新计算机上。汇总在这张卡的 thread 里。",
+      "zh-tw": "已停止：有一項遷移失敗，其餘項已略過。已成功的項留在新電腦上。摘要在這張卡的討論串裡。",
+    },
+  },
+  "actionCard.migrateAgentBatch.result.cancelled": {
+    source: null,
+    text: {
+      "en": "Stopped by a person after the move that was running. The summary is in this card's thread.",
+      "es": "Detenido por una persona después del movimiento en curso. El resumen está en el hilo de esta tarjeta.",
+      "pt-br": "Parado por uma pessoa após o movimento em andamento. O resumo está na conversa deste cartão.",
+      "ru": "Остановлено человеком после текущего переноса. Итог — в ветке этой карточки.",
+      "ko": "진행 중이던 이동 후 사용자가 중지했습니다. 요약은 이 카드의 스레드에 있습니다.",
+      "ja": "実行中の移動のあと、ユーザーが停止しました。概要はこのカードのスレッドにあります。",
+      "zh-cn": "已由人在当前项结束后停止。汇总在这张卡的 thread 里。",
+      "zh-tw": "已由人在目前項目結束後停止。摘要在這張卡的討論串裡。",
+    },
+  },
   // The agent:migrate card's field for the computer its Agent runs on when the
   // card was prepared, before Suggested computer.
   "actionCard.field.currentComputer": {
@@ -1061,6 +1386,141 @@ export const ACTION_CARD_MESSAGES = {
   },
   // Under the title when another agent prepared the card (an ops agent asking
   // for an agent's move): who asked, a reference to that agent.
+  // The agent:create_external card (card-only copy, no web id; #raft-architecture:#64):
+  // its title, who runs the agent (the informed-consent line, Tenny 228139be ruling 1), the
+  // channels it joins, the seat it takes, and once confirmed where its login stands. The
+  // proposing agent is a reference, so no @ in the copy. English and Simplified Chinese;
+  // other locales show English until they are translated.
+  "actionCard.title.createExternalAgent": {
+    source: null,
+    text: {
+      "en": "Create external agent {name}",
+      "zh-cn": "创建外部 Agent {name}",
+    },
+  },
+  "actionCard.field.runBy": {
+    source: null,
+    text: {
+      "en": "Run by",
+      "zh-cn": "运行方",
+    },
+  },
+  "actionCard.field.joinsChannels": {
+    source: null,
+    text: {
+      "en": "Joins",
+      "zh-cn": "加入频道",
+    },
+  },
+  "actionCard.createExternalAgent.runByProposer": {
+    source: null,
+    text: {
+      "en": "{agent} will run and control this agent and will get its login",
+      "zh-cn": "{agent} 将运行并控制这个 Agent，会拿到它的登录",
+    },
+  },
+  // Under the run-by line when the proposer runs it (Warden, #64 ebd9838e item 1): where the
+  // login it is handed ends up, so the person confirms that too. Server-built, so web and the
+  // App show the same sentence. "Machine", not "Computer": the proposer may be an external agent
+  // that runs on no Raft Computer, and the card is built without knowing which (Warden, #64 5417b26a).
+  "actionCard.createExternalAgent.loginStoredOn": {
+    source: null,
+    text: {
+      "en": "Its login will be stored on the machine where {agent} runs",
+      "zh-cn": "它的登录会保存在运行 {agent} 的机器上",
+    },
+  },
+  "actionCard.createExternalAgent.runByHuman": {
+    source: null,
+    text: {
+      "en": "You sign it in on the machine that runs it. Only enter a code shown in your own terminal.",
+      "zh-cn": "由你在运行它的机器上登录。只输入你自己终端上显示的代码。",
+    },
+  },
+  "actionCard.createExternalAgent.seat": {
+    source: null,
+    text: {
+      "en": "Uses 1 seat",
+      "zh-cn": "占用 1 个席位",
+    },
+  },
+  "actionCard.createExternalAgent.login.waiting": {
+    source: null,
+    text: {
+      "en": "Waiting for {agent} to claim its login (within 24 hours)",
+      "zh-cn": "等 {agent} 领取登录（24 小时内）",
+    },
+  },
+  "actionCard.createExternalAgent.login.claimed": {
+    source: null,
+    text: {
+      "en": "{agent} claimed its login",
+      "zh-cn": "{agent} 已领取登录",
+    },
+  },
+  "actionCard.createExternalAgent.cancelLogin": {
+    source: null,
+    text: {
+      "en": "Cancel login",
+      "zh-cn": "取消登录交付",
+    },
+  },
+  "actionCard.createExternalAgent.login.cancelled": {
+    source: null,
+    text: {
+      "en": "The login handoff was cancelled. Sign it in from its page.",
+      "zh-cn": "登录交付已取消，可以在它的页面上登录。",
+    },
+  },
+  "actionCard.createExternalAgent.login.expired": {
+    source: null,
+    text: {
+      "en": "{agent} did not claim its login within 24 hours. Sign it in from its page.",
+      "zh-cn": "{agent} 没有在 24 小时内领取登录，可以在它的页面上登录。",
+    },
+  },
+  "actionCard.createExternalAgent.login.refused.featureDisabled": {
+    source: null,
+    text: {
+      "en": "{agent} couldn't claim its login: external agent cards are off on this server right now. It can claim it once they are on again, within its 24 hours.",
+      "zh-cn": "{agent} 没能领取登录：这个服务器暂时关闭了外部 agent 卡片。重新打开后，在 24 小时内仍可领取。",
+    },
+  },
+  "actionCard.createExternalAgent.login.refused.proposerNotOnServer": {
+    source: null,
+    text: {
+      "en": "{agent} couldn't claim its login: it is no longer an active agent on this server. Sign the agent in from its page.",
+      "zh-cn": "{agent} 没能领取登录：它已不是这个服务器上的活跃 agent。可以在新 agent 的页面上登录。",
+    },
+  },
+  "actionCard.createExternalAgent.login.refused.agentDeleted": {
+    source: null,
+    text: {
+      "en": "{agent} couldn't claim the login: the agent was deleted.",
+      "zh-cn": "{agent} 没能领取登录：这个 agent 已被删除。",
+    },
+  },
+  "actionCard.createExternalAgent.login.refused.confirmerLostAccess": {
+    source: null,
+    text: {
+      "en": "{agent} couldn't claim its login: the person who confirmed can no longer create agents here. Someone who can should sign it in from its page.",
+      "zh-cn": "{agent} 没能领取登录：确认的人已没有创建 agent 的权限。请有权限的人在它的页面上登录。",
+    },
+  },
+  "actionCard.createExternalAgent.login.refused.confirmerSignedOut": {
+    source: null,
+    text: {
+      "en": "{agent} couldn't claim its login: the person who confirmed signed out of where they confirmed. Sign it in from its page.",
+      "zh-cn": "{agent} 没能领取登录：确认的人已退出确认时用的登录。可以在它的页面上登录。",
+    },
+  },
+  "actionCard.createExternalAgent.login.human": {
+    source: null,
+    text: {
+      "en": "It receives no messages until it is signed in on the machine that runs it.",
+      "zh-cn": "接入前它收不到消息：需要在运行它的机器上登录。",
+    },
+  },
   "actionCard.migrateAgent.requestedBy": {
     source: null,
     text: {
@@ -1646,55 +2106,8 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "拒絕這次呼叫",
     },
   },
-  // Card-only copy for assistant:owner_action (#proj-assistant:#19). Translated for cards with their own copy (`view`,
-  // e.g. moveAgent). A card without one shows Raft's English phrase and description, and the builder keeps that
-  // whole card English, frame and form included: a translated frame around Raft's English read worse than
-  // all-English (Sage). The generic title below stays English for that reason.
-  "actionCard.title.assistantOwnerAction": {
-    source: null,
-    text: {
-      "en": "{assistant} wants to {phrase} as you",
-    },
-  },
-  "actionCard.assistantOwnerAction.whatHappens": {
-    source: null,
-    text: {
-      "en": "What happens",
-      "es": "Qué ocurrirá",
-      "pt-br": "O que acontece",
-      "ru": "Что произойдёт",
-      "ko": "진행되는 일",
-      "ja": "実行される内容",
-      "zh-cn": "会发生什么",
-      "zh-tw": "會發生什麼",
-    },
-  },
-  "actionCard.assistantOwnerAction.askedBy": {
-    source: null,
-    text: {
-      "en": "{assistant} asked for this. If you didn't ask {assistant} to do it, decline.",
-      "es": "{assistant} lo pidió. Si no le pediste a {assistant} que lo hiciera, recházalo.",
-      "pt-br": "{assistant} pediu isto. Se você não pediu para {assistant} fazer isso, recuse.",
-      "ru": "Запрос от ассистента {assistant}. Если вы его об этом не просили, отклоните.",
-      "ko": "{assistant}이(가) 요청했어요. {assistant}에게 이 일을 부탁한 적이 없다면 거절하세요.",
-      "ja": "{assistant} がこれを求めています。{assistant} に頼んでいなければ、拒否してください。",
-      "zh-cn": "这是 {assistant} 发起的。如果你没有让 {assistant} 做这件事，请拒绝。",
-      "zh-tw": "這是 {assistant} 發起的。如果你沒有讓 {assistant} 做這件事，請拒絕。",
-    },
-  },
-  "actionCard.verb.decideOwnerAction": {
-    source: null,
-    text: {
-      "en": "Confirm or decline",
-      "es": "Confirmar o rechazar",
-      "pt-br": "Confirmar ou recusar",
-      "ru": "Подтвердить/отклонить",
-      "ko": "확인 또는 거절",
-      "ja": "確認または拒否",
-      "zh-cn": "确认或拒绝",
-      "zh-tw": "確認或拒絕",
-    },
-  },
+  // The decision form of a request:prepare card (RFC 085 §4.4). Named for the removed personal assistant's
+  // owner-action card (#proj-assistant:#19), which used them first; the names stay.
   "actionCard.assistantOwnerAction.form.title": {
     source: null,
     text: {
@@ -1773,59 +2186,7 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "傳送",
     },
   },
-  "actionCard.title.assistantOwnerAction.moveAgent": {
-    source: null,
-    text: {
-      "en": "{assistant} wants to move {agent} to {to} as you",
-      "es": "{assistant} quiere mover a {agent} a {to} en tu nombre",
-      "pt-br": "{assistant} quer mover {agent} para {to} em seu nome",
-      "ru": "{assistant} хочет от вашего имени перенести агента {agent} на компьютер {to}",
-      "ko": "{assistant}이(가) 내 이름으로 {agent}을(를) {to}(으)로 옮기려고 해요",
-      "ja": "{assistant} があなたの代わりに {agent} を {to} に移そうとしています",
-      "zh-cn": "{assistant} 想以你的身份把 {agent} 迁移到 {to}",
-      "zh-tw": "{assistant} 想以你的身分把 {agent} 遷移到 {to}",
-    },
-  },
-  "actionCard.assistantOwnerAction.moveAgent.description": {
-    source: null,
-    text: {
-      "en": "Moves {agent} from {from} to {to}. {agent} stops its current turn, its workspace folder moves to {to}, and it starts again there. It takes a few minutes, longer for a large workspace. Files outside its workspace folder stay on {from}.",
-      "es": "Mueve a {agent} de {from} a {to}. {agent} detiene su turno actual, la carpeta de su espacio de trabajo se mueve a {to} y vuelve a empezar allí. Tarda unos minutos, más si el espacio de trabajo es grande. Los archivos fuera de la carpeta de su espacio de trabajo se quedan en {from}.",
-      "pt-br": "Move {agent} de {from} para {to}. {agent} interrompe o turno atual, a pasta do espaço de trabalho vai para {to} e ele recomeça lá. Leva alguns minutos, mais se o espaço de trabalho for grande. Arquivos fora da pasta do espaço de trabalho ficam em {from}.",
-      "ru": "Агент {agent} будет перенесён с компьютера {from} на компьютер {to}: он завершит текущий ход, его рабочая папка переместится на {to}, и там он запустится снова. Это займёт несколько минут, а для большого рабочего пространства — дольше. Файлы вне рабочей папки останутся на компьютере {from}.",
-      "ko": "{agent}을(를) {from}에서 {to}(으)로 옮겨요. {agent}은(는) 현재 턴을 멈추고, 워크스페이스 폴더가 {to}(으)로 옮겨진 뒤 그곳에서 다시 시작해요. 몇 분 걸리고, 워크스페이스가 크면 더 오래 걸려요. 워크스페이스 폴더 밖의 파일은 {from}에 남아요.",
-      "ja": "{agent} を {from} から {to} に移します。{agent} は現在のターンを停止し、ワークスペースフォルダーが {to} に移り、そこで再開します。数分かかり、ワークスペースが大きいとさらにかかります。ワークスペースフォルダー外のファイルは {from} に残ります。",
-      "zh-cn": "把 {agent} 从 {from} 迁移到 {to}。{agent} 会停下当前这一轮，工作区文件夹迁移到 {to}，然后在那里重新开始。需要几分钟，工作区大的话更久。工作区文件夹以外的文件留在 {from}。",
-      "zh-tw": "把 {agent} 從 {from} 遷移到 {to}。{agent} 會停下目前這一輪，工作區資料夾遷移到 {to}，然後在那裡重新開始。需要幾分鐘，工作區大的話更久。工作區資料夾以外的檔案留在 {from}。",
-    },
-  },
-  "actionCard.assistantOwnerAction.moveAgent.descriptionNoSource": {
-    source: null,
-    text: {
-      "en": "Moves {agent} to {to}. {agent} stops its current turn, its workspace folder moves to {to}, and it starts again there. It takes a few minutes, longer for a large workspace.",
-      "es": "Mueve a {agent} a {to}. {agent} detiene su turno actual, la carpeta de su espacio de trabajo se mueve a {to} y vuelve a empezar allí. Tarda unos minutos, más si el espacio de trabajo es grande.",
-      "pt-br": "Move {agent} para {to}. {agent} interrompe o turno atual, a pasta do espaço de trabalho vai para {to} e ele recomeça lá. Leva alguns minutos, mais se o espaço de trabalho for grande.",
-      "ru": "Агент {agent} будет перенесён на компьютер {to}: он завершит текущий ход, его рабочая папка переместится на {to}, и там он запустится снова. Это займёт несколько минут, а для большого рабочего пространства — дольше.",
-      "ko": "{agent}을(를) {to}(으)로 옮겨요. {agent}은(는) 현재 턴을 멈추고, 워크스페이스 폴더가 {to}(으)로 옮겨진 뒤 그곳에서 다시 시작해요. 몇 분 걸리고, 워크스페이스가 크면 더 오래 걸려요.",
-      "ja": "{agent} を {to} に移します。{agent} は現在のターンを停止し、ワークスペースフォルダーが {to} に移り、そこで再開します。数分かかり、ワークスペースが大きいとさらにかかります。",
-      "zh-cn": "把 {agent} 迁移到 {to}。{agent} 会停下当前这一轮，工作区文件夹迁移到 {to}，然后在那里重新开始。需要几分钟，工作区大的话更久。",
-      "zh-tw": "把 {agent} 遷移到 {to}。{agent} 會停下目前這一輪，工作區資料夾遷移到 {to}，然後在那裡重新開始。需要幾分鐘，工作區大的話更久。",
-    },
-  },
-  // The result line of an owner-action card with its own copy (`view`); the assistant's event stays English.
-  "actionCard.result.assistantOwnerAction.declined": {
-    source: null,
-    text: {
-      "en": "Declined. Nothing changed.",
-      "es": "Rechazado. No cambió nada.",
-      "pt-br": "Recusado. Nada mudou.",
-      "ru": "Отклонено. Ничего не изменилось.",
-      "ko": "거절했어요. 바뀐 것은 없어요.",
-      "ja": "拒否しました。何も変わっていません。",
-      "zh-cn": "已拒绝，什么都没有改。",
-      "zh-tw": "已拒絕，什麼都沒有改。",
-    },
-  },
+  // A request:prepare card's unknown line (named as the form above).
   "actionCard.result.assistantOwnerAction.unknown": {
     source: null,
     text: {
@@ -1839,47 +2200,8 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "已確認，但 Raft 沒有及時收到回應，可能已經執行了。",
     },
   },
-  "actionCard.result.assistantOwnerAction.failed": {
-    source: null,
-    text: {
-      "en": "Confirmed, but it failed: {error}",
-      "es": "Confirmado, pero falló: {error}",
-      "pt-br": "Confirmado, mas falhou: {error}",
-      "ru": "Подтверждено, но не выполнено: {error}",
-      "ko": "확인했지만 실패했어요: {error}",
-      "ja": "確認しましたが、失敗しました: {error}",
-      "zh-cn": "已确认，但失败了：{error}",
-      "zh-tw": "已確認，但失敗了：{error}",
-    },
-  },
-  "actionCard.result.assistantOwnerAction.moveStarted": {
-    source: null,
-    text: {
-      "en": "Started moving {agent} to {to}. {agent} starts again there.",
-      "es": "Se empezó a mover a {agent} a {to}. {agent} volverá a empezar allí.",
-      "pt-br": "Começou a mover {agent} para {to}. {agent} recomeça lá.",
-      "ru": "Перенос агента {agent} на компьютер {to} начат. Там он запустится снова.",
-      "ko": "{agent}을(를) {to}(으)로 옮기기 시작했어요. {agent}은(는) 그곳에서 다시 시작해요.",
-      "ja": "{agent} の {to} への移動を開始しました。{agent} はそこで再開します。",
-      "zh-cn": "已开始把 {agent} 迁移到 {to}，{agent} 会在那里重新开始。",
-      "zh-tw": "已開始把 {agent} 遷移到 {to}，{agent} 會在那裡重新開始。",
-    },
-  },
-  "actionCard.result.assistantOwnerAction.arrivesBy": {
-    source: null,
-    text: {
-      "en": "Should arrive",
-      "es": "Debería llegar",
-      "pt-br": "Deve chegar",
-      "ru": "Ожидаемое завершение",
-      "ko": "도착 예정",
-      "ja": "到着予定",
-      "zh-cn": "预计到达",
-      "zh-tw": "預計抵達",
-    },
-  },
   // Card-only copy for request:prepare (RFC 085 §4.4): the frame around a route's template. Its form and its
-  // declined and unknown lines reuse the owner-action copy above, which says the same thing.
+  // unknown line are above; its declined line names who declined.
   "actionCard.preparedRequest.preparedFor": {
     source: null,
     text: {
@@ -1917,6 +2239,145 @@ export const ACTION_CARD_MESSAGES = {
       "ja": "前回の試行は完了しませんでした（{code}）。もう一度試せます。",
       "zh-cn": "上一次尝试没有成功（{code}），可以再试一次。",
       "zh-tw": "上一次嘗試沒有成功（{code}），可以再試一次。",
+    },
+  },
+  // The route's own sentence (English, as the route wrote it) as {reason}, plain text; it ends as a sentence ends.
+  // The reason first and the code last, as a reference; no "try again": a sentence the route's entry lets show is a
+  // fixed refusal, which pressing again doesn't change (Kirby, #proj-apps:#67 d26f834d).
+  "actionCard.preparedRequest.refusedWithReason": {
+    source: null,
+    text: {
+      "en": "The last try didn't go through: {reason} ({code})",
+      "es": "El último intento no se completó: {reason} ({code})",
+      "pt-br": "A última tentativa não deu certo: {reason} ({code})",
+      "ru": "Последняя попытка не удалась: {reason} ({code})",
+      "ko": "마지막 시도가 처리되지 않았어요: {reason} ({code})",
+      "ja": "前回の試行は完了しませんでした：{reason}（{code}）",
+      "zh-cn": "上一次尝试没有成功：{reason}（{code}）",
+      "zh-tw": "上一次嘗試沒有成功：{reason}（{code}）",
+    },
+  },
+  // A request:prepare plan card (RFC 085 §9): its title, its button, and each step's line label (its number and
+  // where it stands; a label holds 40 characters, so a failed step's code is the frame's refusal notice, not here);
+  // the step's own summary is the server's frozen text beside it.
+  "actionCard.preparedRequest.plan.title": {
+    source: null,
+    text: {
+      "en": "Run {count} steps in order",
+      "es": "Ejecutar {count} pasos en orden",
+      "pt-br": "Executar {count} etapas em ordem",
+      "ru": "Выполнить шаги по порядку: {count}",
+      "ko": "{count}개 단계를 순서대로 실행",
+      "ja": "{count} 個のステップを順に実行",
+      "zh-cn": "按顺序执行 {count} 个步骤",
+      "zh-tw": "依序執行 {count} 個步驟",
+    },
+  },
+  "actionCard.preparedRequest.plan.verb": {
+    source: null,
+    text: {
+      "en": "Run steps",
+      "es": "Ejecutar pasos",
+      "pt-br": "Executar etapas",
+      "ru": "Выполнить шаги",
+      "ko": "단계 실행",
+      "ja": "ステップを実行",
+      "zh-cn": "执行步骤",
+      "zh-tw": "執行步驟",
+    },
+  },
+  "actionCard.preparedRequest.plan.step.pending": {
+    source: null,
+    text: {
+      "en": "Step {number}",
+      "es": "Paso {number}",
+      "pt-br": "Etapa {number}",
+      "ru": "Шаг {number}",
+      "ko": "{number}단계",
+      "ja": "ステップ {number}",
+      "zh-cn": "第 {number} 步",
+      "zh-tw": "第 {number} 步",
+    },
+  },
+  "actionCard.preparedRequest.plan.step.ran": {
+    source: null,
+    text: {
+      "en": "Step {number} · done",
+      "es": "Paso {number} · hecho",
+      "pt-br": "Etapa {number} · feita",
+      "ru": "Шаг {number} · выполнен",
+      "ko": "{number}단계 · 완료",
+      "ja": "ステップ {number} · 完了",
+      "zh-cn": "第 {number} 步 · 已完成",
+      "zh-tw": "第 {number} 步 · 已完成",
+    },
+  },
+  "actionCard.preparedRequest.plan.step.failed": {
+    source: null,
+    text: {
+      "en": "Step {number} · didn't go through",
+      "es": "Paso {number} · no se completó",
+      "pt-br": "Etapa {number} · não deu certo",
+      "ru": "Шаг {number} · не удался",
+      "ko": "{number}단계 · 처리되지 않음",
+      "ja": "ステップ {number} · 完了しませんでした",
+      "zh-cn": "第 {number} 步 · 未成功",
+      "zh-tw": "第 {number} 步 · 未成功",
+    },
+  },
+  "actionCard.preparedRequest.plan.step.skipped": {
+    source: null,
+    text: {
+      "en": "Step {number} · not run",
+      "es": "Paso {number} · no ejecutado",
+      "pt-br": "Etapa {number} · não executada",
+      "ru": "Шаг {number} · не выполнялся",
+      "ko": "{number}단계 · 실행 안 됨",
+      "ja": "ステップ {number} · 未実行",
+      "zh-cn": "第 {number} 步 · 未执行",
+      "zh-tw": "第 {number} 步 · 未執行",
+    },
+  },
+  // A declined request card's result line: who declined, which its Declined badge can't say (Kirby, #proj-apps:#67).
+  "actionCard.result.preparedRequest.declinedBy": {
+    source: null,
+    text: {
+      "en": "{person} declined. Nothing changed.",
+      "es": "{person} lo rechazó. No cambió nada.",
+      "pt-br": "{person} recusou. Nada mudou.",
+      "ru": "Отклонено: {person}. Ничего не изменилось.",
+      "ko": "{person}이(가) 거절했어요. 바뀐 것은 없어요.",
+      "ja": "{person} が拒否しました。何も変わっていません。",
+      "zh-cn": "{person} 已拒绝，什么都没有改。",
+      "zh-tw": "{person} 已拒絕，什麼都沒有改。",
+    },
+  },
+  // The same with nobody recorded as declining.
+  "actionCard.result.preparedRequest.nothingChanged": {
+    source: null,
+    text: {
+      "en": "Nothing changed.",
+      "es": "No cambió nada.",
+      "pt-br": "Nada mudou.",
+      "ru": "Ничего не изменилось.",
+      "ko": "바뀐 것은 없어요.",
+      "ja": "何も変わっていません。",
+      "zh-cn": "什么都没有改。",
+      "zh-tw": "什麼都沒有改。",
+    },
+  },
+  // A confirmed stop (agent:stop) the route answered 2xx with nothing running: done, and nothing was stopped.
+  "actionCard.result.preparedRequest.notRunning": {
+    source: null,
+    text: {
+      "en": "Nothing was running, so nothing was stopped.",
+      "es": "No había nada en marcha, así que no se detuvo nada.",
+      "pt-br": "Nada estava em execução, então nada foi parado.",
+      "ru": "Ничего не выполнялось, поэтому ничего не остановлено.",
+      "ko": "실행 중인 것이 없어서 아무것도 멈추지 않았어요.",
+      "ja": "実行中のものがなかったため、何も停止していません。",
+      "zh-cn": "当时没有在运行的内容，所以没有停止任何东西。",
+      "zh-tw": "當時沒有在執行的內容，所以沒有停止任何東西。",
     },
   },
   "actionCard.preparedRequest.changedUnavailable": {
@@ -1986,6 +2447,32 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "停止 Agent",
     },
   },
+  "actionCard.preparedRequest.agentRestart.title": {
+    source: null,
+    text: {
+      "en": "Restart {agent}",
+      "es": "Reiniciar {agent}",
+      "pt-br": "Reiniciar {agent}",
+      "ru": "Перезапустить {agent}",
+      "ko": "{agent} 재시작",
+      "ja": "{agent} を再起動",
+      "zh-cn": "重新启动 {agent}",
+      "zh-tw": "重新啟動 {agent}",
+    },
+  },
+  "actionCard.preparedRequest.agentRestart.verb": {
+    source: null,
+    text: {
+      "en": "Restart agent",
+      "es": "Reiniciar agente",
+      "pt-br": "Reiniciar agente",
+      "ru": "Перезапустить агента",
+      "ko": "에이전트 재시작",
+      "ja": "エージェントを再起動",
+      "zh-cn": "重新启动 Agent",
+      "zh-tw": "重新啟動 Agent",
+    },
+  },
   "actionCard.preparedRequest.removeChannelAdmin.title": {
     source: null,
     text: {
@@ -2012,6 +2499,279 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "移除頻道管理員",
     },
   },
+  "actionCard.preparedRequest.channelArchive.title": {
+    source: null,
+    text: {
+      "en": "Archive {channel}",
+      "es": "Archivar {channel}",
+      "pt-br": "Arquivar {channel}",
+      "ru": "Архивировать {channel}",
+      "ko": "{channel} 보관",
+      "ja": "{channel} をアーカイブ",
+      "zh-cn": "归档 {channel}",
+      "zh-tw": "封存 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelArchive.verb": {
+    source: null,
+    text: {
+      "en": "Archive channel",
+      "es": "Archivar canal",
+      "pt-br": "Arquivar canal",
+      "ru": "Архивировать канал",
+      "ko": "채널 보관",
+      "ja": "チャンネルをアーカイブ",
+      "zh-cn": "归档频道",
+      "zh-tw": "封存頻道",
+    },
+  },
+  "actionCard.preparedRequest.channelUnarchive.title": {
+    source: null,
+    text: {
+      "en": "Unarchive {channel}",
+      "es": "Desarchivar {channel}",
+      "pt-br": "Desarquivar {channel}",
+      "ru": "Вернуть {channel} из архива",
+      "ko": "{channel} 보관 해제",
+      "ja": "{channel} のアーカイブを解除",
+      "zh-cn": "取消归档 {channel}",
+      "zh-tw": "取消封存 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelUnarchive.verb": {
+    source: null,
+    text: {
+      "en": "Unarchive channel",
+      "es": "Desarchivar canal",
+      "pt-br": "Desarquivar canal",
+      "ru": "Вернуть канал из архива",
+      "ko": "채널 보관 해제",
+      "ja": "チャンネルのアーカイブを解除",
+      "zh-cn": "取消归档频道",
+      "zh-tw": "取消封存頻道",
+    },
+  },
+  "actionCard.preparedRequest.channelMemberRemove.title": {
+    source: null,
+    text: {
+      "en": "Remove {member} from {channel}",
+      "es": "Quitar a {member} de {channel}",
+      "pt-br": "Remover {member} de {channel}",
+      "ru": "Удалить {member} из {channel}",
+      "ko": "{channel}에서 {member} 님 내보내기",
+      "ja": "{channel} から {member} を外す",
+      "zh-cn": "把 {member} 移出 {channel}",
+      "zh-tw": "將 {member} 移出 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelMemberRemove.verb": {
+    source: null,
+    text: {
+      "en": "Remove from channel",
+      "es": "Quitar del canal",
+      "pt-br": "Remover do canal",
+      "ru": "Удалить из канала",
+      "ko": "채널에서 내보내기",
+      "ja": "チャンネルから外す",
+      "zh-cn": "移出频道",
+      "zh-tw": "移出頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.guestsLosingAccess": {
+    source: null,
+    text: {
+      "en": "Guests who lose server access",
+      "es": "Invitados que pierden el acceso al servidor",
+      "pt-br": "Convidados que perdem o acesso ao servidor",
+      "ru": "Гости, теряющие доступ к серверу",
+      "ko": "서버 접근 권한을 잃는 게스트",
+      "ja": "サーバーへのアクセスを失うゲスト",
+      "zh-cn": "将失去服务器访问权限的访客",
+      "zh-tw": "將失去伺服器存取權限的訪客",
+    },
+  },
+  "actionCard.preparedRequest.channelUpdate.title": {
+    source: null,
+    text: {
+      "en": "Change the name, description or pinned Artifact of {channel}",
+      "es": "Cambiar el nombre, la descripción o el Artifact fijado de {channel}",
+      "pt-br": "Alterar o nome, a descrição ou o Artifact fixado de {channel}",
+      "ru": "Изменить название, описание или закреплённый Artifact канала {channel}",
+      "ko": "{channel}의 이름, 설명 또는 고정된 Artifact 변경",
+      "ja": "{channel} の名前、説明、固定した Artifact を変更",
+      "zh-cn": "修改 {channel} 的名字、描述或置顶的 Artifact",
+      "zh-tw": "修改 {channel} 的名稱、說明或釘選的 Artifact",
+    },
+  },
+  "actionCard.preparedRequest.channelUpdate.verb": {
+    source: null,
+    text: {
+      "en": "Update channel",
+      "es": "Actualizar canal",
+      "pt-br": "Atualizar canal",
+      "ru": "Обновить канал",
+      "ko": "채널 업데이트",
+      "ja": "チャンネルを更新",
+      "zh-cn": "修改频道",
+      "zh-tw": "修改頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.currentName": {
+    source: null,
+    text: {
+      "en": "Name before",
+      "es": "Nombre antes",
+      "pt-br": "Nome antes",
+      "ru": "Название до",
+      "ko": "변경 전 이름",
+      "ja": "変更前の名前",
+      "zh-cn": "原来的名字",
+      "zh-tw": "原本的名稱",
+    },
+  },
+  "actionCard.preparedRequest.field.newName": {
+    source: null,
+    text: {
+      "en": "Name after",
+      "es": "Nombre después",
+      "pt-br": "Nome depois",
+      "ru": "Название после",
+      "ko": "변경 후 이름",
+      "ja": "変更後の名前",
+      "zh-cn": "改后的名字",
+      "zh-tw": "修改後的名稱",
+    },
+  },
+  "actionCard.preparedRequest.field.newDescription": {
+    source: null,
+    text: {
+      "en": "Description after",
+      "es": "Descripción después",
+      "pt-br": "Descrição depois",
+      "ru": "Описание после",
+      "ko": "변경 후 설명",
+      "ja": "変更後の説明",
+      "zh-cn": "改后的描述",
+      "zh-tw": "修改後的說明",
+    },
+  },
+  "actionCard.preparedRequest.field.pinnedArtifactAfter": {
+    source: null,
+    text: {
+      "en": "Pinned Artifact after",
+      "es": "Artifact fijado después",
+      "pt-br": "Artifact fixado depois",
+      "ru": "Закреплённый Artifact после",
+      "ko": "변경 후 고정된 Artifact",
+      "ja": "変更後の固定 Artifact",
+      "zh-cn": "改后置顶的 Artifact",
+      "zh-tw": "修改後釘選的 Artifact",
+    },
+  },
+  "actionCard.preparedRequest.channelVisibility.title": {
+    source: null,
+    text: {
+      "en": "Change who can see {channel}",
+      "es": "Cambiar quién puede ver {channel}",
+      "pt-br": "Alterar quem pode ver {channel}",
+      "ru": "Изменить, кто видит {channel}",
+      "ko": "{channel}을(를) 볼 수 있는 사람 변경",
+      "ja": "{channel} を閲覧できる人を変更",
+      "zh-cn": "修改谁能看到 {channel}",
+      "zh-tw": "修改誰能看到 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelVisibility.verb": {
+    source: null,
+    text: {
+      "en": "Change visibility",
+      "es": "Cambiar visibilidad",
+      "pt-br": "Alterar visibilidade",
+      "ru": "Изменить видимость",
+      "ko": "공개 범위 변경",
+      "ja": "公開範囲を変更",
+      "zh-cn": "修改可见范围",
+      "zh-tw": "修改可見範圍",
+    },
+  },
+  "actionCard.preparedRequest.channelMembersAdd.title": {
+    source: null,
+    text: {
+      "en": "Add people and agents to {channel}",
+      "es": "Añadir personas y agentes a {channel}",
+      "pt-br": "Adicionar pessoas e agentes a {channel}",
+      "ru": "Добавить людей и агентов в {channel}",
+      "ko": "{channel}에 사람과 에이전트 추가",
+      "ja": "{channel} に人とエージェントを追加",
+      "zh-cn": "把人和 Agent 加入 {channel}",
+      "zh-tw": "將人和 Agent 加入 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelMembersAdd.verb": {
+    source: null,
+    text: {
+      "en": "Add to channel",
+      "es": "Añadir al canal",
+      "pt-br": "Adicionar ao canal",
+      "ru": "Добавить в канал",
+      "ko": "채널에 추가",
+      "ja": "チャンネルに追加",
+      "zh-cn": "加入频道",
+      "zh-tw": "加入頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.membersAdded": {
+    source: null,
+    text: {
+      "en": "Being added",
+      "es": "Se añaden",
+      "pt-br": "Serão adicionados",
+      "ru": "Добавляются",
+      "ko": "추가할 멤버",
+      "ja": "追加するメンバー",
+      "zh-cn": "要加入的成员",
+      "zh-tw": "要加入的成員",
+    },
+  },
+  "actionCard.preparedRequest.channelLeave.title": {
+    source: null,
+    text: {
+      "en": "Leave {channel}",
+      "es": "Salir de {channel}",
+      "pt-br": "Sair de {channel}",
+      "ru": "Покинуть {channel}",
+      "ko": "{channel} 나가기",
+      "ja": "{channel} から退出",
+      "zh-cn": "退出 {channel}",
+      "zh-tw": "退出 {channel}",
+    },
+  },
+  "actionCard.preparedRequest.channelLeave.verb": {
+    source: null,
+    text: {
+      "en": "Leave channel",
+      "es": "Salir del canal",
+      "pt-br": "Sair do canal",
+      "ru": "Покинуть канал",
+      "ko": "채널 나가기",
+      "ja": "チャンネルから退出",
+      "zh-cn": "退出频道",
+      "zh-tw": "退出頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.afterLeaving": {
+    source: null,
+    text: {
+      "en": "Getting back in",
+      "es": "Para volver a entrar",
+      "pt-br": "Para voltar",
+      "ru": "Как вернуться",
+      "ko": "다시 들어오려면",
+      "ja": "再参加するには",
+      "zh-cn": "之后如何回来",
+      "zh-tw": "之後如何回來",
+    },
+  },
   "actionCard.preparedRequest.field.member": {
     source: null,
     text: {
@@ -2023,6 +2783,331 @@ export const ACTION_CARD_MESSAGES = {
       "ja": "メンバー",
       "zh-cn": "成员",
       "zh-tw": "成員",
+    },
+  },
+  "actionCard.preparedRequest.threadFollowerRemove.title": {
+    source: null,
+    text: {
+      "en": "Remove {member} from a thread's followers in {channel}",
+      "es": "Quitar a {member} de los seguidores de un hilo en {channel}",
+      "pt-br": "Remover {member} dos seguidores de um tópico em {channel}",
+      "ru": "Убрать {member} из подписчиков треда в {channel}",
+      "ko": "{channel}의 스레드 팔로워에서 {member} 제거",
+      "ja": "{channel} のスレッドのフォロワーから {member} を外す",
+      "zh-cn": "把 {member} 移出 {channel} 中一个话题的关注者",
+      "zh-tw": "將 {member} 移出 {channel} 中一則討論串的追蹤者",
+    },
+  },
+  "actionCard.preparedRequest.threadFollowerRemove.verb": {
+    source: null,
+    text: {
+      "en": "Remove follower",
+      "es": "Quitar seguidor",
+      "pt-br": "Remover seguidor",
+      "ru": "Убрать подписчика",
+      "ko": "팔로워 제거",
+      "ja": "フォロワーを外す",
+      "zh-cn": "移除关注者",
+      "zh-tw": "移除追蹤者",
+    },
+  },
+  "actionCard.preparedRequest.field.thread": {
+    source: null,
+    text: {
+      "en": "Thread",
+      "es": "Hilo",
+      "pt-br": "Tópico",
+      "ru": "Тред",
+      "ko": "스레드",
+      "ja": "スレッド",
+      "zh-cn": "话题",
+      "zh-tw": "討論串",
+    },
+  },
+  "actionCard.preparedRequest.agentProfileUpdate.title": {
+    source: null,
+    text: {
+      "en": "Change {agent}'s display name or description",
+      "es": "Cambiar el nombre visible o la descripción de {agent}",
+      "pt-br": "Alterar o nome de exibição ou a descrição de {agent}",
+      "ru": "Изменить отображаемое имя или описание {agent}",
+      "ko": "{agent}의 표시 이름 또는 설명 변경",
+      "ja": "{agent} の表示名または説明を変更",
+      "zh-cn": "修改 {agent} 的显示名或描述",
+      "zh-tw": "修改 {agent} 的顯示名稱或說明",
+    },
+  },
+  "actionCard.preparedRequest.agentProfileUpdate.verb": {
+    source: null,
+    text: {
+      "en": "Save profile",
+      "es": "Guardar perfil",
+      "pt-br": "Salvar perfil",
+      "ru": "Сохранить профиль",
+      "ko": "프로필 저장",
+      "ja": "プロフィールを保存",
+      "zh-cn": "保存资料",
+      "zh-tw": "儲存資料",
+    },
+  },
+  "actionCard.preparedRequest.field.displayNameBefore": {
+    source: null,
+    text: {
+      "en": "Display name before",
+      "es": "Nombre visible antes",
+      "pt-br": "Nome de exibição antes",
+      "ru": "Отображаемое имя до",
+      "ko": "변경 전 표시 이름",
+      "ja": "変更前の表示名",
+      "zh-cn": "原显示名",
+      "zh-tw": "原顯示名稱",
+    },
+  },
+  "actionCard.preparedRequest.field.displayNameAfter": {
+    source: null,
+    text: {
+      "en": "Display name after",
+      "es": "Nombre visible después",
+      "pt-br": "Nome de exibição depois",
+      "ru": "Отображаемое имя после",
+      "ko": "변경 후 표시 이름",
+      "ja": "変更後の表示名",
+      "zh-cn": "新显示名",
+      "zh-tw": "新顯示名稱",
+    },
+  },
+  "actionCard.preparedRequest.taskAssign.title": {
+    source: null,
+    text: {
+      "en": "Assign task {task} in {channel} to {member}",
+      "es": "Asignar la tarea {task} de {channel} a {member}",
+      "pt-br": "Atribuir a tarefa {task} de {channel} a {member}",
+      "ru": "Назначить задачу {task} в {channel} на {member}",
+      "ko": "{channel}의 작업 {task}을(를) {member}에게 할당",
+      "ja": "{channel} のタスク {task} を {member} に割り当てる",
+      "zh-cn": "把 {channel} 的任务 {task} 分配给 {member}",
+      "zh-tw": "將 {channel} 的任務 {task} 指派給 {member}",
+    },
+  },
+  "actionCard.preparedRequest.taskAssign.verb": {
+    source: null,
+    text: {
+      "en": "Assign task",
+      "es": "Asignar tarea",
+      "pt-br": "Atribuir tarefa",
+      "ru": "Назначить задачу",
+      "ko": "작업 할당",
+      "ja": "タスクを割り当てる",
+      "zh-cn": "分配任务",
+      "zh-tw": "指派任務",
+    },
+  },
+  "actionCard.preparedRequest.field.task": {
+    source: null,
+    text: {
+      "en": "Task",
+      "es": "Tarea",
+      "pt-br": "Tarefa",
+      "ru": "Задача",
+      "ko": "작업",
+      "ja": "タスク",
+      "zh-cn": "任务",
+      "zh-tw": "任務",
+    },
+  },
+  "actionCard.preparedRequest.field.assignee": {
+    source: null,
+    text: {
+      "en": "Assign to",
+      "es": "Asignar a",
+      "pt-br": "Atribuir a",
+      "ru": "Назначить на",
+      "ko": "담당자",
+      "ja": "割り当て先",
+      "zh-cn": "分配给",
+      "zh-tw": "指派給",
+    },
+  },
+  "actionCard.preparedRequest.channelCreate.title": {
+    source: null,
+    text: {
+      "en": "Create channel #{name}",
+      "es": "Crear el canal #{name}",
+      "pt-br": "Criar o canal #{name}",
+      "ru": "Создать канал #{name}",
+      "ko": "채널 #{name} 만들기",
+      "ja": "チャンネル #{name} を作成",
+      "zh-cn": "创建频道 #{name}",
+      "zh-tw": "建立頻道 #{name}",
+    },
+  },
+  "actionCard.preparedRequest.channelCreate.verb": {
+    source: null,
+    text: {
+      "en": "Create channel",
+      "es": "Crear canal",
+      "pt-br": "Criar canal",
+      "ru": "Создать канал",
+      "ko": "채널 만들기",
+      "ja": "チャンネルを作成",
+      "zh-cn": "创建频道",
+      "zh-tw": "建立頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.visibility": {
+    source: null,
+    text: {
+      "en": "Who can see it",
+      "es": "Quién puede verlo",
+      "pt-br": "Quem pode ver",
+      "ru": "Кто его видит",
+      "ko": "볼 수 있는 사람",
+      "ja": "閲覧できる人",
+      "zh-cn": "谁能看到",
+      "zh-tw": "誰能看到",
+    },
+  },
+  "actionCard.preparedRequest.field.firstMembers": {
+    source: null,
+    text: {
+      "en": "First members",
+      "es": "Primeros miembros",
+      "pt-br": "Primeiros membros",
+      "ru": "Первые участники",
+      "ko": "처음 멤버",
+      "ja": "最初のメンバー",
+      "zh-cn": "初始成员",
+      "zh-tw": "初始成員",
+    },
+  },
+  "actionCard.preparedRequest.agentCreate.title": {
+    source: null,
+    text: {
+      "en": "Create agent {name} with the Computer, runtime and model below, with you as its creator",
+      "es": "Crear el agente {name} con el Computer, el runtime y el modelo de abajo, contigo como su creador",
+      "pt-br": "Criar o agente {name} com o Computer, o runtime e o modelo abaixo, com você como criador",
+      "ru": "Создать агента {name} с указанными ниже Computer, средой выполнения и моделью; вы станете его создателем",
+      "ko": "아래 Computer, 런타임, 모델로 에이전트 {name} 만들기 (내가 만든 사람이 됨)",
+      "ja": "下記の Computer、ランタイム、モデルでエージェント {name} を作成(あなたが作成者になります)",
+      "zh-cn": "用下面的 Computer、运行时和模型创建 Agent {name}，你将成为它的创建者",
+      "zh-tw": "以下方的 Computer、執行環境和模型建立 Agent {name}，你將成為它的建立者",
+    },
+  },
+  "actionCard.preparedRequest.agentCreate.verb": {
+    source: null,
+    text: {
+      "en": "Create agent",
+      "es": "Crear agente",
+      "pt-br": "Criar agente",
+      "ru": "Создать агента",
+      "ko": "에이전트 만들기",
+      "ja": "エージェントを作成",
+      "zh-cn": "创建 Agent",
+      "zh-tw": "建立 Agent",
+    },
+  },
+  "actionCard.preparedRequest.agentArchive.title": {
+    source: null,
+    text: {
+      "en": "Archive {handle}: it stops, leaves its channels and its open tasks are released; its workspace is kept, and it can't be restored",
+      "es": "Archivar a {handle}: se detiene, sale de sus canales y se liberan sus tareas abiertas; su espacio de trabajo se conserva y no se puede restaurar",
+      "pt-br": "Arquivar {handle}: ele para, sai dos seus canais e as tarefas abertas são liberadas; o espaço de trabalho é mantido, e ele não pode ser restaurado",
+      "ru": "Архивировать {handle}: он остановится, покинет свои каналы, его открытые задачи освободятся; рабочее пространство сохранится, восстановить его нельзя",
+      "ko": "{handle} 보관: 중지되고, 채널에서 나가며, 열린 작업은 해제됩니다. 작업 공간은 유지되며 복원할 수 없습니다",
+      "ja": "{handle} をアーカイブ: 停止し、チャンネルから抜け、未完了のタスクは解放されます。ワークスペースは残り、元に戻せません",
+      "zh-cn": "归档 {handle}：它会停止、离开所在频道，未完成的任务会被释放；工作区会保留，且无法恢复",
+      "zh-tw": "封存 {handle}：它會停止、離開所在頻道，未完成的任務會被釋出；工作區會保留，且無法還原",
+    },
+  },
+  "actionCard.preparedRequest.agentArchive.verb": {
+    source: null,
+    text: {
+      "en": "Archive agent",
+      "es": "Archivar agente",
+      "pt-br": "Arquivar agente",
+      "ru": "Архивировать агента",
+      "ko": "에이전트 보관",
+      "ja": "エージェントをアーカイブ",
+      "zh-cn": "归档 Agent",
+      "zh-tw": "封存 Agent",
+    },
+  },
+  "actionCard.preparedRequest.field.channelsLeft": {
+    source: null,
+    text: {
+      "en": "Channels it leaves",
+      "es": "Canales que deja",
+      "pt-br": "Canais que deixa",
+      "ru": "Каналы, которые он покинет",
+      "ko": "나가는 채널",
+      "ja": "抜けるチャンネル",
+      "zh-cn": "将离开的频道",
+      "zh-tw": "將離開的頻道",
+    },
+  },
+  "actionCard.preparedRequest.field.openTasksReleased": {
+    source: null,
+    text: {
+      "en": "Open tasks released",
+      "es": "Tareas abiertas liberadas",
+      "pt-br": "Tarefas abertas liberadas",
+      "ru": "Освобождаемые открытые задачи",
+      "ko": "해제되는 열린 작업",
+      "ja": "解放される未完了のタスク",
+      "zh-cn": "将释放的未完成任务",
+      "zh-tw": "將釋出的未完成任務",
+    },
+  },
+  "actionCard.preparedRequest.field.computer": {
+    source: null,
+    text: {
+      "en": "Computer",
+      "es": "Computer",
+      "pt-br": "Computer",
+      "ru": "Computer",
+      "ko": "Computer",
+      "ja": "Computer",
+      "zh-cn": "Computer",
+      "zh-tw": "Computer",
+    },
+  },
+  "actionCard.preparedRequest.field.runtime": {
+    source: null,
+    text: {
+      "en": "Runtime",
+      "es": "Runtime",
+      "pt-br": "Runtime",
+      "ru": "Среда выполнения",
+      "ko": "런타임",
+      "ja": "ランタイム",
+      "zh-cn": "运行时",
+      "zh-tw": "執行環境",
+    },
+  },
+  "actionCard.preparedRequest.field.model": {
+    source: null,
+    text: {
+      "en": "Model",
+      "es": "Modelo",
+      "pt-br": "Modelo",
+      "ru": "Модель",
+      "ko": "모델",
+      "ja": "モデル",
+      "zh-cn": "模型",
+      "zh-tw": "模型",
+    },
+  },
+  "actionCard.preparedRequest.field.seatsAfter": {
+    source: null,
+    text: {
+      "en": "Seats used, with it",
+      "es": "Plazas usadas, con él",
+      "pt-br": "Vagas usadas, com ele",
+      "ru": "Занято мест вместе с ним",
+      "ko": "사용 좌석 (포함 후)",
+      "ja": "使用シート数(追加後)",
+      "zh-cn": "占用名额（含它）",
+      "zh-tw": "占用名額（含它）",
     },
   },
   "actionCard.result.approveCall.approved": {
@@ -2426,32 +3511,6 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "問題 {n}",
     },
   },
-  "actionCard.question.answerLabel": {
-    source: null,
-    text: {
-      "en": "Answer",
-      "es": "Respuesta",
-      "pt-br": "Resposta",
-      "ru": "Ответ",
-      "ko": "답변",
-      "ja": "回答",
-      "zh-cn": "回答",
-      "zh-tw": "回答",
-    },
-  },
-  "actionCard.question.skipped": {
-    source: null,
-    text: {
-      "en": "No answer",
-      "es": "Sin respuesta",
-      "pt-br": "Sem resposta",
-      "ru": "Без ответа",
-      "ko": "답변 없음",
-      "ja": "回答なし",
-      "zh-cn": "未作答",
-      "zh-tw": "未作答",
-    },
-  },
   "actionCard.question.other": {
     source: null,
     text: {
@@ -2479,30 +3538,84 @@ export const ACTION_CARD_MESSAGES = {
       "zh-tw": "寫下你的回答",
     },
   },
-  "actionCard.question.ownAnswer": {
+  // An answered card's lines (questions.md: "Maya answered **Fix all 4 on a branch**"): the
+  // person by reference, what they chose or wrote as plain params. The first is also the
+  // folded card's record line; with several questions, the first answer and how many more.
+  "actionCard.question.answeredLine": {
     source: null,
     text: {
-      "en": "Own answer: {text}",
-      "es": "Respuesta propia: {text}",
-      "pt-br": "Resposta própria: {text}",
-      "ru": "Свой ответ: {text}",
-      "ko": "직접 입력: {text}",
-      "ja": "自分で入力: {text}",
-      "zh-cn": "自己填写：{text}",
-      "zh-tw": "自行填寫：{text}",
+      "en": "{user} answered {answer}",
+      "es": "{user} respondió {answer}",
+      "pt-br": "{user} respondeu {answer}",
+      "ru": "{user} ответил(а) {answer}",
+      "ko": "{user} 님이 {answer}(이)라고 답함",
+      "ja": "{user} が {answer} と回答",
+      "zh-cn": "{user} 回答了 {answer}",
+      "zh-tw": "{user} 回答了 {answer}",
     },
   },
-  "actionCard.question.choicesAndOwnAnswer": {
+  "actionCard.question.answeredMore": {
     source: null,
     text: {
-      "en": "{choices}, own answer: {text}",
-      "es": "{choices}, respuesta propia: {text}",
-      "pt-br": "{choices}, resposta própria: {text}",
-      "ru": "{choices}, свой ответ: {text}",
-      "ko": "{choices}, 직접 입력: {text}",
-      "ja": "{choices}、自分で入力: {text}",
-      "zh-cn": "{choices}，自己填写：{text}",
-      "zh-tw": "{choices}，自行填寫：{text}",
+      "en": "{user} answered {answer} +{count}",
+      "es": "{user} respondió {answer} +{count}",
+      "pt-br": "{user} respondeu {answer} +{count}",
+      "ru": "{user} ответил(а) {answer} +{count}",
+      "ko": "{user} 님이 {answer}(이)라고 답함 +{count}",
+      "ja": "{user} が {answer} と回答 +{count}",
+      "zh-cn": "{user} 回答了 {answer}，另有 {count} 项",
+      "zh-tw": "{user} 回答了 {answer}，另有 {count} 項",
+    },
+  },
+  "actionCard.question.wroteLine": {
+    source: null,
+    text: {
+      "en": "{user} wrote: {text}",
+      "es": "{user} escribió: {text}",
+      "pt-br": "{user} escreveu: {text}",
+      "ru": "{user} написал(а): {text}",
+      "ko": "{user} 님이 작성: {text}",
+      "ja": "{user} の記入: {text}",
+      "zh-cn": "{user} 写道：{text}",
+      "zh-tw": "{user} 寫道：{text}",
+    },
+  },
+  "actionCard.question.skippedLine": {
+    source: null,
+    text: {
+      "en": "{user} didn't answer",
+      "es": "{user} no respondió",
+      "pt-br": "{user} não respondeu",
+      "ru": "{user} не ответил(а)",
+      "ko": "{user} 님이 답하지 않음",
+      "ja": "{user} は未回答",
+      "zh-cn": "{user} 未作答",
+      "zh-tw": "{user} 未作答",
+    },
+  },
+  // A card of several questions is titled by who asks them (questions.md, B · The card).
+  "actionCard.question.titleMany.one": {
+    source: null,
+    branch: "one",
+    text: {
+      "en": "{agent} has {count} question",
+      "es": "{agent} tiene {count} pregunta",
+      "pt-br": "{agent} tem {count} pergunta",
+      "ru": "Вопросов от {agent}: {count}",
+    },
+  },
+  "actionCard.question.titleMany.other": {
+    source: null,
+    branch: "other",
+    text: {
+      "en": "{agent} has {count} questions",
+      "es": "{agent} tiene {count} preguntas",
+      "pt-br": "{agent} tem {count} perguntas",
+      "ru": "Вопросов от {agent}: {count}",
+      "ko": "{agent}의 질문 {count}개",
+      "ja": "{agent} から {count} 件の質問",
+      "zh-cn": "{agent} 有 {count} 个问题",
+      "zh-tw": "{agent} 有 {count} 個問題",
     },
   },
   // The frame's copy (clients paint it from metadata; the card does not carry it).
@@ -2613,14 +3726,14 @@ export const ACTION_CARD_MESSAGES = {
   "actionCard.question.waiting": {
     source: "actionCard.question.waiting",
     text: {
-      "en": "Waiting for {person} to answer.",
-      "es": "Esperando la respuesta de {person}.",
-      "pt-br": "Aguardando a resposta de {person}.",
-      "ru": "Ожидается ответ: {person}.",
-      "ko": "{person} 님의 답변을 기다리는 중이에요.",
-      "ja": "{person} の回答を待っています。",
-      "zh-cn": "等待 {person} 回答。",
-      "zh-tw": "等待 {person} 回答。",
+      "en": "Waiting on {person} to answer",
+      "es": "Esperando la respuesta de {person}",
+      "pt-br": "Aguardando a resposta de {person}",
+      "ru": "Ожидается ответ: {person}",
+      "ko": "{person} 님의 답변을 기다리는 중이에요",
+      "ja": "{person} の回答を待っています",
+      "zh-cn": "等 {person} 回答",
+      "zh-tw": "等待 {person} 回答",
     },
   },
   "actionCard.question.notAddressee": {

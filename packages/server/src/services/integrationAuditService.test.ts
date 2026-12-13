@@ -194,6 +194,7 @@ test("every server-wide audit type keeps actorRole and operationId; integration 
   const serverWide = new Set(["server.profile_updated", "channel.visitor_visibility_changed", "membership.role_changed", "membership.agent_role_changed", "membership.removed",
     "channel.member_left", "channel.member_removed", "channel.server_disconnected", "channel.server_connected", "channel.source_readmitted",
     "agent.context_view_granted", "agent.context_view_grant_revoked",
+    "agent.state_read_granted", "agent.state_read_grant_revoked",
     "agent.app_access_switched", "installation.agent_access_changed",
     "agent_credential.issued", "agent_credential.revoked", "agent_credential.bootstrap_token_issued", "agent_credential.expiry_shortened",
     // Hand over a Computer (#599 PR B): server-wide like the other computer.* events (expired is closed
@@ -205,7 +206,7 @@ test("every server-wide audit type keeps actorRole and operationId; integration 
     "sso.identity_linked", "sso.signed_in", "sso.sign_in_refused", "sso.connection_tested",
     "sso.domain_lookup_failing_notice", "sso.domain_unverified_notice",
     "mcp_connection.created", "mcp_connection.signed_in", "mcp_connection.deleted", "mcp_connection.signed_out", "mcp_connection.agents_changed",
-    "mcp_connection.members_can_connect_changed"]);
+    "mcp_connection.members_can_connect_changed", "mcp_app.renamed", "mcp_app.exclusions_changed", "mcp_app.shared_accounts_changed"]);
   const operationId = "11111111-1111-4111-8111-111111111111";
   for (const eventType of INTEGRATION_AUDIT_EVENT_TYPES) {
     const sanitized = sanitizeIntegrationAuditMetadata(eventType, { actorRole: "admin", operationId });

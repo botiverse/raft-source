@@ -1,17 +1,21 @@
 import "./helpers/domSetup";
+import "./helpers/installResizeObserver";
 
 import assert from "node:assert/strict";
-import { createElement } from "react";
+import { createElement, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { beforeAll, vi } from "vitest";
+import { beforeAll, onTestFinished, vi } from "vitest";
 
+import api from "../src/api/client";
+import { OtherServerMessageLinkGate } from "../src/components/deeplinks/otherServerMessageLink";
 import { requestServerSelection, ServerAccessDeniedPage, ServerRedirect, ServerResolver } from "../src/App";
 import { loadServerSelector } from "../src/pages/landingPages";
 import { en as enMessages } from "../src/i18n/messages/en";
 import { useMachineStore } from "../src/store/machineStore";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
+import { stubDesktopWidth } from "./helpers/desktopWidth";
 import { TestIntlProvider } from "./helpers/intl";
 
 const homeServer: Server = {
@@ -177,4 +181,148 @@ test("root redirect honors an explicit picker request over a persisted last serv
   assert.ok(screen.getByRole("heading", { name: "Choose server" }));
   assert.equal(screen.queryByTestId("location")?.textContent, "/");
   await waitFor(() => assert.equal(sessionStorage.getItem("slock_server_selection_requested"), null));
+});
+
+/** A host server's joint-channel link at /s/raft, opened by a reader who is
+ *  only in /home (where they take part in the joint channel); /home's own page
+ *  is a marker so the test needn't mount MainLayout. */
+function renderHostLink(path: string) {
+  // The loading frame shown while asking reads the shell width.
+  onTestFinished(stubDesktopWidth());
+  return renderAt(path, createElement(
+    Routes,
+    null,
+    createElement(Route, { path: "/s/raft/*", element: createElement(ServerResolver) }),
+    createElement(Route, { path: "/s/home/*", element: createElement("p", null, "home server") }),
+  ));
+}
+
+test("a host server's message link opened by a non-member opens the reader's own copy of the joint channel", async () => {
+  seedServers();
+  const get = vi.spyOn(api, "get").mockResolvedValue({
+    data: { serverId: homeServer.id, channelId: "joint-home", targetMessageId: "msg-1" },
+  } as never);
+  try {
+    renderHostLink("/s/raft/channel/joint-raft?msg=msg-1");
+
+    await waitFor(() => assert.equal(screen.getByTestId("location").textContent, "/s/home/channel/joint-home?msg=msg-1"));
+    assert.ok(screen.getByText("home server"));
+    assert.ok(screen.queryByRole("heading", { name: "Server not found" }) === null);
+    // Asked of the reader's own server only, with the link's channel.
+    assert.equal(get.mock.calls.length, 1);
+    const [url, config] = get.mock.calls[0]!;
+    assert.equal(url, "/messages/context/msg-1");
+    assert.deepEqual(config, { params: { channelId: "joint-raft" }, headers: { "X-Server-Id": homeServer.id } });
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("a host server's message link none of the reader's servers can show stays on the no-access page", async () => {
+  seedServers();
+  const get = vi.spyOn(api, "get").mockRejectedValue(new Error("404"));
+  try {
+    renderHostLink("/s/raft/channel/joint-raft?msg=msg-1");
+
+    assert.ok(await screen.findByRole("heading", { name: "Server not found" }));
+    assert.equal(get.mock.calls.length, 1);
+    assert.equal(screen.getByTestId("location").textContent, "/s/raft/channel/joint-raft?msg=msg-1");
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("a non-member's plain server link asks nothing and shows the no-access page at once", () => {
+  seedServers();
+  const get = vi.spyOn(api, "get");
+  try {
+    renderHostLink("/s/raft/channel/joint-raft");
+
+    assert.ok(screen.getByRole("heading", { name: "Server not found" }));
+    assert.equal(get.mock.calls.length, 0);
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("the public page's gate and the no-access page's ask once for the same link", async () => {
+  seedServers();
+  const get = vi.spyOn(api, "get").mockRejectedValue(new Error("404"));
+  // (msg-2: a link of its own, at MemoryRouter's one entry key.)
+  // A signed-in non-member meets the public server page first (its gate asks);
+  // a host with no public page then falls to ServerResolver at the same entry.
+  function PublicThenResolver() {
+    const [dismissed, setDismissed] = useState(false);
+    if (dismissed) return createElement(ServerResolver);
+    return createElement(
+      OtherServerMessageLinkGate,
+      { loading: createElement("p", null, "asking") },
+      createElement("button", { type: "button", onClick: () => setDismissed(true) }, "no public page"),
+    );
+  }
+  try {
+    onTestFinished(stubDesktopWidth());
+    renderAt("/s/raft/channel/joint-raft?msg=msg-2", createElement(
+      Routes,
+      null,
+      createElement(Route, { path: "/s/raft/*", element: createElement(PublicThenResolver) }),
+    ));
+
+    fireEvent.click(await screen.findByRole("button", { name: "no public page" }));
+    assert.ok(screen.getByRole("heading", { name: "Server not found" }));
+    assert.equal(get.mock.calls.length, 1);
+  } finally {
+    get.mockRestore();
+  }
+});
+
+/** The reader's /home copy of a joint channel /raft hosts as "Anton-X-Raft". */
+const homeJointChannel = {
+  id: "joint-home",
+  name: "anton-local",
+  type: "joint",
+  jointServers: [
+    { serverId: "server-raft", serverName: "Raft", serverSlug: "raft", role: "host", status: "active", channelName: "Anton-X-Raft" },
+    { serverId: homeServer.id, serverName: "Home", serverSlug: "home", role: "participant", status: "active", channelName: "anton-local" },
+  ],
+};
+
+test("a host server's thread ref handoff opened by a non-member moves to the reader's own copy of the joint channel", async () => {
+  seedServers();
+  const get = vi.spyOn(api, "get").mockResolvedValue({ data: [homeJointChannel] } as never);
+  try {
+    renderHostLink("/s/raft?threadRefChannel=Anton-X-Raft&threadRef=d8ffd69f&threadRefNonce=n-1");
+
+    await waitFor(() => assert.equal(
+      screen.getByTestId("location").textContent,
+      "/s/home?threadRefChannel=anton-local&threadRef=d8ffd69f&threadRefNonce=n-1",
+    ));
+    assert.ok(screen.getByText("home server"));
+    assert.ok(screen.queryByRole("heading", { name: "Server not found" }) === null);
+    assert.equal(get.mock.calls.length, 1);
+    const [url, config] = get.mock.calls[0]!;
+    assert.equal(url, "/channels");
+    assert.deepEqual(config, { headers: { "X-Server-Id": homeServer.id } });
+  } finally {
+    get.mockRestore();
+  }
+});
+
+test("a host server's thread ref handoff naming no joint channel of the reader's stays on the no-access page", async () => {
+  seedServers();
+  const get = vi.spyOn(api, "get").mockResolvedValue({
+    data: [{ id: "local-anton", name: "Anton-X-Raft", type: "channel" }],
+  } as never);
+  try {
+    renderHostLink("/s/raft?threadRefChannel=Anton-X-Raft&threadRef=d8ffd69f&threadRefNonce=n-2");
+
+    assert.ok(await screen.findByRole("heading", { name: "Server not found" }));
+    assert.equal(get.mock.calls.length, 1);
+    assert.equal(
+      screen.getByTestId("location").textContent,
+      "/s/raft?threadRefChannel=Anton-X-Raft&threadRef=d8ffd69f&threadRefNonce=n-2",
+    );
+  } finally {
+    get.mockRestore();
+  }
 });

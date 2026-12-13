@@ -310,6 +310,20 @@ export function isReplayedMessageNotFound(messageId: string | null, location?: M
   }
 }
 
+/**
+ * Nobody noted asking for this message: the app (or the browser) replayed the
+ * address, a known replay or not (`url_restore`, `other` included). A surface
+ * may check such a miss further before it says so (#triage:#713); a person's
+ * action, or a landed link, is told as it is.
+ */
+export function isAddressReplayMessageNotFound(messageId: string | null, location?: MessageNotFoundLocation): boolean {
+  try {
+    return messageNotFoundOrigin({ messageId, location }).trigger === "url_restore";
+  } catch {
+    return false;
+  }
+}
+
 /** Report one "message not found", told to the person or not (`shown`). Never throws. */
 export function reportMessageNotFound(report: MessageNotFoundReport): void {
   try {

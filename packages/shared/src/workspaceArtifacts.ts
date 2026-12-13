@@ -17,6 +17,7 @@
 //   server reads it all, history and comments, and writes nothing.
 // - Times are ISO 8601 strings; display text is the client's to format.
 
+import type { ChannelLoungeAgent } from "./agentLoungeSlug";
 import type { ArtifactCommentImageType } from "./artifactCommentLimits";
 import type { ArtifactExcerptBlock } from "./artifactExcerptBlocks";
 import type { Brand, ChannelId, MessageId } from "./brandedIds";
@@ -106,7 +107,7 @@ export type ArtifactShownActor = Omit<ArtifactActor, "id"> & { id?: string };
  * name, and a null `id` once its row is gone too (a hard delete).
  */
 export type ArtifactHome =
-  | { kind: "conversation"; conversation: { id: string | null; name: string; type: "channel" | "private" | "dm" | "joint"; /** A DM's peer by display name, as the reader's sidebar shows it (absent when it has none, and for other types). */ peerDisplayName?: string; /** `true`: the conversation is archived (still readable, ranked and shown as archived). Absent when it isn't (and from older servers, and on an orphan or unresolved joint home): read absent as not archived. Part of the search contract (docs/contracts/web-search.md): additive only. */ archived?: true } }
+  | { kind: "conversation"; conversation: { id: string | null; name: string; type: "channel" | "private" | "dm" | "joint"; /** A DM's peer by display name, as the reader's sidebar shows it (absent when it has none, and for other types). */ peerDisplayName?: string; /** `true`: the conversation is archived (still readable, ranked and shown as archived). Absent when it isn't (and from older servers, and on an orphan or unresolved joint home): read absent as not archived. Part of the search contract (docs/contracts/web-search.md): additive only. */ archived?: true; /** An Agent Lounge (`type` channel): its agent, so it is shown as "{name}'s Lounge", not by its slug (ChannelLoungeAgent, #triage:#789). Absent for any other conversation, and from older servers. */ loungeAgent?: ChannelLoungeAgent } }
   | { kind: "server" }
   | { kind: "public" };
 
@@ -619,6 +620,8 @@ export const asArtifactCommentDraftId = (id: string): ArtifactCommentDraftId => 
 
 /** At most this many review drafts per person and Artifact; one more: 409 DRAFT_LIMIT { limit }. */
 export const ARTIFACT_DRAFT_MAX_PER_ARTIFACT = 50;
+/** At most this many Artifacts returned by the reader's per-server review-draft summaries list (#proj-workspace:#508). */
+export const ARTIFACT_REVIEW_DRAFT_SUMMARIES_MAX = 50;
 /** A draft not changed for this many days is gone (left out of every answer, then purged). */
 export const ARTIFACT_DRAFT_TTL_DAYS = 30;
 /** From this many days after its last change the web warns when a draft goes (`expiresAt`). */
@@ -769,44 +772,3 @@ export interface ArtifactWebConversationArtifacts {
   rows: Array<{ card: ArtifactCard }>;
   nextCursor: string | null;
 }
-
-// ---- Reading one Artifact as a person (#proj-assistant:#31) ------------------
-// The answer of the Artifacts server app's readArtifactAsUser (apps/artifacts/readAsUser.ts), here so core can
-// read it through the app's registration (FirstPartyApp.actingFor) without importing the app.
-
-/** One file of the shown version: its text when it is a text kind (cut at the agent API's limit), else only what it is. */
-export type ArtifactReadAsUserFile =
-  & { path: string; entry: boolean; contentType: string; sizeBytes: number }
-  & ({ kind: "text"; text: string; truncated: boolean } | { kind: "binary" });
-
-export interface ArtifactReadAsUser {
-  item: {
-    id: string;
-    /** The canonical link, to the version shown when one was asked for. */
-    url: string;
-    title: string;
-    description: string | null;
-    home: ArtifactHome;
-    author: ArtifactShownActor;
-    /** The version this answer shows, and the newest published one. */
-    version: number;
-    latestVersion: number;
-    /**
-     * The Artifact's event counter when it was read: every comment and version up to it existed then.
-     * A publish may pass it as "seen" once the caller has shown the reader every comment it needs.
-     */
-    position: number;
-    commentCount: number;
-    createdAt: string;
-    updatedAt: string;
-  };
-  /** The versions the person may open, as the viewer lists them (an outsider: the current one only). */
-  versions: ArtifactViewerData["versions"];
-  /** Every file of the shown version, by path. */
-  files: ArtifactViewerData["files"];
-  file: ArtifactReadAsUserFile;
-  /** With `comments`: the newest page, oldest first, as the web lists them; `olderCursor` when there are more. */
-  comments?: { comments: ArtifactComment[]; olderCursor: string | null };
-}
-
-

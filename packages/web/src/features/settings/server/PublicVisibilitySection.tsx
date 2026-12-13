@@ -73,28 +73,6 @@ export function PublicVisibilitySection() {
     }
   }, [formatMessage, serverId]);
 
-  const updateSearch = useCallback(async (publicSearchEnabled: boolean) => {
-    if (!serverId) return;
-    dispatch({ type: "saving" });
-    try {
-      const { data } = await api.patch<{ publicSearchEnabled: boolean }>(
-        `/servers/${serverId}/public-search`,
-        { publicSearchEnabled },
-      );
-      if (useServerStore.getState().current?.id !== serverId) return;
-      dispatch({ type: "searchSaved", publicSearchEnabled: data.publicSearchEnabled });
-    } catch (err: unknown) {
-      if (useServerStore.getState().current?.id !== serverId) return;
-      const response = getApiErrorResponse(err);
-      dispatch({ type: "failed", error: response?.error || formatMessage({ id: "settings.publicVisibility.failedSearchUpdate" }) });
-      throw err;
-    }
-  }, [formatMessage, serverId]);
-
-  const handleSearchCheckedChange = useCallback((checked: boolean) => {
-    void updateSearch(checked).catch(() => {});
-  }, [updateSearch]);
-
   const handleVisibilityCheckedChange = useCallback((checked: boolean) => {
     if (checked) dispatch({ type: "confirm", open: true });
     else void updateVisibility(false).catch(() => {});
@@ -192,26 +170,6 @@ export function PublicVisibilitySection() {
             </div>
           </div>
         ) : null}
-
-        {/* Public server SEO: also second level. It never makes anything
-            readable; it only decides whether public content may be indexed. */}
-        <div className="ml-1 flex items-center justify-between gap-4 border-l border-line-hairline pl-4" data-testid="public-search-setting">
-          <div className="min-w-0">
-            <h3 id="public-search-label" className="text-subhead font-semibold text-foreground">
-              {formatMessage({ id: "settings.publicVisibility.allowSearch" })}
-            </h3>
-            <p className="mt-1 text-footnote text-foreground-muted">
-              {formatMessage({ id: "settings.publicVisibility.allowSearchDescription" })}
-            </p>
-          </div>
-          <Switch
-            checked={readback?.publiclyVisible === true && readback.publicSearchEnabled}
-            disabled={loading || saving || !readback || !readback.publiclyVisible}
-            onCheckedChange={handleSearchCheckedChange}
-            aria-labelledby="public-search-label"
-            data-testid="public-search-switch"
-          />
-        </div>
         </div>
 
         <div className="border-t border-line-hairline pt-4" data-testid="public-visibility-channels">

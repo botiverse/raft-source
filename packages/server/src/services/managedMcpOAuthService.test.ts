@@ -38,6 +38,8 @@ import {
   observeOAuthRefresh,
 } from "./managedMcpGateway";
 import type { ManagedMcpOAuthStorage } from "./managedMcpOAuthProvider";
+import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
+import { setDefaultTraceTracer } from "../tracing/semanticTrace";
 
 
 const originalCredentialKey = process.env.SLOCK_MCP_CREDENTIAL_KEY;
@@ -365,6 +367,18 @@ test("revoked refresh tokens require reconnect while transient requests keep the
     { cause: "refresh_refused", category: "invalid_grant", hadRefreshToken: true },
   ]);
   assert.ok(!JSON.stringify(warnings.entries).includes(SYNTHETIC_PRIVATE_TEXT), "the provider's text never reaches the log");
+  // The same verdict as a structured event (#proj-apps:#145), queryable in ScopeDB.
+  assert.deepEqual(warnings.events(), [{
+    name: "server.managed_mcp.oauth_reconnect_required",
+    attrs: {
+      server_id: server.id,
+      mcp_server_id: connection.id,
+      connection_id: warnings.entries[0]!.connectionId,
+      cause: "refresh_refused",
+      category: "invalid_grant",
+      had_refresh_token: true,
+    },
+  }]);
   let [storedConnection] = await getDb()
     .select()
     .from(managedMcpServers)
@@ -609,6 +623,7 @@ test("a reconnect verdict from stale credentials does not overwrite a newer gran
   warnings.restore();
   assert.equal(attempts, 2);
   assert.deepEqual(warnings.entries, [], "a verdict the fence rejected is not logged as reconnect-required");
+  assert.deepEqual(warnings.events(), [], "nor emitted as the reconnect-required event");
   const [storedConnection] = await getDb()
     .select()
     .from(managedMcpServers)
@@ -641,11 +656,11 @@ function tokenEndpointAnswer(response: () => Response): typeof fetch {
 test("a refresh refused with a 4xx the SDK cannot parse marks the connection expired and keeps its tokens", async () => {
   // Production (#triage:#637): the provider answers the refresh with 400 and a body that is not a
   // standard OAuth error, which the SDK swallows; the Connection used to stay ready for good.
-  const bodies: Array<{ body: string; type: string }> = [
-    { body: `<html>Bad Request for ${SYNTHETIC_PRIVATE_TEXT}</html>`, type: "text/html" },
-    { body: JSON.stringify({ error: "token_revoked_upstream", error_description: SYNTHETIC_PRIVATE_TEXT }), type: "application/json" },
+  const bodies: Array<{ body: string; type: string; refreshError: string }> = [
+    { body: `<html>Bad Request for ${SYNTHETIC_PRIVATE_TEXT}</html>`, type: "text/html", refreshError: "unparsed" },
+    { body: JSON.stringify({ error: "token_revoked_upstream", error_description: SYNTHETIC_PRIVATE_TEXT }), type: "application/json", refreshError: "token_revoked_upstream" },
   ];
-  for (const { body, type } of bodies) {
+  for (const { body, type, refreshError } of bodies) {
     const { server, connection } = await seedRefreshableOAuthConnection();
     const [before] = await getDb()
       .select()
@@ -677,6 +692,11 @@ test("a refresh refused with a 4xx the SDK cannot parse marks the connection exp
     ]);
     assert.ok(!JSON.stringify(warnings.entries).includes(SYNTHETIC_PRIVATE_TEXT));
     assert.ok(!storedConnection.lastCheckError?.includes(SYNTHETIC_PRIVATE_TEXT));
+    // The structured event names what the token endpoint said, as a code only (#proj-apps:#145).
+    assert.deepEqual(warnings.events().map(({ name, attrs }) => ({
+      name, cause: attrs?.cause, category: attrs?.category, had_refresh_token: attrs?.had_refresh_token, refresh_error: attrs?.refresh_error,
+    })), [{ name: "server.managed_mcp.oauth_reconnect_required", cause: "refresh_refused", category: "HTTP 400", had_refresh_token: true, refresh_error: refreshError }]);
+    assert.ok(!JSON.stringify(warnings.events()).includes(SYNTHETIC_PRIVATE_TEXT));
   }
 });
 
@@ -884,6 +904,8 @@ test("an endpoint rejection is recorded as its HTTP status only, in the status a
   assert.equal(storedConnection.lastCheckError, "OAuth authorization rejected (HTTP 403); reconnect required");
   assert.deepEqual(warnings.entries.map(({ cause, category }) => ({ cause, category })), [{ cause: "rejected", category: "HTTP 403" }]);
   assert.ok(!JSON.stringify(warnings.entries).includes(SYNTHETIC_PRIVATE_TEXT));
+  assert.deepEqual(warnings.events().map(({ attrs }) => ({ cause: attrs?.cause, category: attrs?.category })), [{ cause: "rejected", category: "HTTP 403" }]);
+  assert.ok(!JSON.stringify(warnings.events()).includes(SYNTHETIC_PRIVATE_TEXT), "nor the event");
 });
 
 test("a call that fails for a reason other than reconnect is not repeated", async () => {
@@ -1147,12 +1169,28 @@ test("⭐ the App's OAuth status reaches its default Connection, so a connected 
 /** Short, unlabelled private text a provider could put in an error; no redactor pattern matches it. */
 const SYNTHETIC_PRIVATE_TEXT = "alice.private@example.test pin 4821";
 
-function captureReconnectWarnings(): { entries: Array<Record<string, unknown>>; restore: () => void } {
+/** The `mcp.oauth.reconnect_required` log lines, and the trace events the server would export. */
+function captureReconnectWarnings(): {
+  entries: Array<Record<string, unknown>>;
+  events: () => Array<{ name: string; attrs?: Record<string, unknown> }>;
+  restore: () => void;
+} {
   const entries: Array<Record<string, unknown>> = [];
   const original = console.warn;
+  const sink = new MemoryTraceSink();
+  setDefaultTraceTracer(new BasicTracer({ sink }));
   console.warn = (...args: unknown[]) => {
     if (args[0] === "mcp.oauth.reconnect_required") entries.push(args[1] as Record<string, unknown>);
     else original(...args);
   };
-  return { entries, restore: () => { console.warn = original; } };
+  return {
+    entries,
+    events: () => sink.getAllLogEvents()
+      .filter((event) => event.name.startsWith("server.managed_mcp.oauth_"))
+      .map(({ name, attrs }) => ({ name, ...(attrs ? { attrs } : {}) })),
+    restore: () => {
+      console.warn = original;
+      setDefaultTraceTracer(null);
+    },
+  };
 }

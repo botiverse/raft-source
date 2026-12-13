@@ -6,8 +6,6 @@ import type { MessageId } from "../../i18n/messages";
 
 import AvatarSlot from "../ui/AvatarSlot";
 import SectionEyebrow from "../ui/SectionEyebrow";
-import Tooltip from "../ui/Tooltip";
-import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useChannelMembers } from "../../hooks/useChannelMembers";
 import { useAuthStore } from "../../store/authStore";
 import { useTaskStore } from "../../store/taskStore";
@@ -18,13 +16,14 @@ import { DescriptionDetails, DescriptionItem, DescriptionList, DescriptionTerm }
 import InlineBadgeEditor from "../InlineBadgeEditor";
 import { HistoryTimeline } from "./HistoryTimeline";
 import { TaskAssigneeAvatar, TaskAssigneeLabel } from "./TaskAssignee";
+import { TaskCreatedBy } from "./TaskCreatedBy";
 import { TaskBacklogReasonPopover } from "./TaskBacklogReasonPopover";
 import { TaskHandoffReasonPanel } from "./TaskHandoffReasonPanel";
 
 import { useCanWriteTaskChannel } from "./taskChannelWrite";
 import { STATUS_STYLES, canEditTaskStatus, getTaskStatusOptions, toRuiTaskStatus } from "./taskStatusUi";
 import { StatusBadge } from "./StatusBadge";
-import { dedupeTaskAssigneeMembers } from "./taskAssigneeCandidates";
+import { dedupeTaskAssigneeMembers, orderRecentAssigneesFirst, recentTaskAssigneeOptionIds } from "./taskAssigneeCandidates";
 
 const EMPTY_HISTORY: TaskHistoryEvent[] = [];
 
@@ -59,8 +58,11 @@ function mentionLabel(name: string): string {
   return `@${name}`;
 }
 
-export default function TaskProperties({ task, sourceRow, trailingRows, createdAt, compact = false, assigneeAsPerson = false, onOpenProfile }: {
+export default function TaskProperties({ task, sourceRow, trailingRows, createdAt, compact = false, assigneeAsPerson = false, onOpenProfile, history: historyShown = true }: {
   task: Task;
+  /** Off for a legacy task in its tab (from the old task list): the server keeps no history for it, so none is asked
+   *  for and there is no History. */
+  history?: boolean;
   /** Task v2 dialog: the assignee's avatar opens their profile, as a sender's
    *  avatar does in a conversation. It is a button of its own beside the
    *  picker's trigger (a button cannot hold another). */
@@ -101,7 +103,8 @@ export default function TaskProperties({ task, sourceRow, trailingRows, createdA
   // Task history is a store-owned read model. The socket task:updated bridge
   // requests a refresh for observed tasks, so manual and Agent mutations share
   // the same update path while this mounted dialog simply subscribes.
-  useEffect(() => registerTaskHistoryConsumer(task.id), [registerTaskHistoryConsumer, task.id, historyGeneration]);
+  const hasHistory = historyShown;
+  useEffect(() => (hasHistory ? registerTaskHistoryConsumer(task.id) : undefined), [hasHistory, registerTaskHistoryConsumer, task.id, historyGeneration]);
   // Resource receipts are an advanced CLI-only task capability. They are not
   // useful in the person-facing task timeline, so keep those internal events
   // out of the UI while the API remains available to CLI clients.
@@ -137,11 +140,13 @@ export default function TaskProperties({ task, sourceRow, trailingRows, createdA
   // Filtered here rather than inside the popover: SelectionPopover renders the
   // list it is given, exactly as the search page's filters do. Matching is on
   // the visible label — matching an id the user cannot read would make the list
-  // appear to filter at random. Humans first, then agents; "unassign" always
-  // survives so clearing never requires emptying the box first.
+  // appear to filter at random. People who recently owned this task come
+  // first, most recent first (from its assignee history, when loaded); then
+  // humans, then agents. "unassign" always survives so clearing never requires
+  // emptying the box first.
   const assigneeOptions = useMemo(() => {
     const needle = assigneeSearch.trim().toLowerCase();
-    const people = [
+    const members = [
       ...dedupeTaskAssigneeMembers(channelHumans).map((h) => ({
         id: assigneeOptionId("user", h.id),
         label: h.displayName || h.name,
@@ -158,9 +163,16 @@ export default function TaskProperties({ task, sourceRow, trailingRows, createdA
         label: a.displayName || a.name,
         avatar: <AvatarSlot context="compact-list" type="agent" agentAvatarUrl={a.avatarUrl ?? null} />,
       })),
-    ].filter((o) => !needle || o.label.toLowerCase().includes(needle));
+    ];
+    const recentIds = recentTaskAssigneeOptionIds(
+      history,
+      { type: task.claimedByType, id: task.claimedById },
+      new Set(members.map((o) => o.id)),
+    );
+    const people = orderRecentAssigneesFirst(members, recentIds)
+      .filter((o) => !needle || o.label.toLowerCase().includes(needle));
     return [{ id: UNASSIGN_ID, label: unassignedLabel }, ...people];
-  }, [assigneeSearch, channelAgents, channelHumans, unassignedLabel]);
+  }, [assigneeSearch, channelAgents, channelHumans, unassignedLabel, history, task.claimedByType, task.claimedById]);
 
   const selectedAssigneeId = task.claimedById && task.claimedByType
     ? assigneeOptionId(task.claimedByType, task.claimedById)
@@ -323,7 +335,10 @@ export default function TaskProperties({ task, sourceRow, trailingRows, createdA
       // overflow-visible: the agent avatar's presence badge hangs past
       // the avatar's corner and the trigger's box; the Badge's own
       // overflow-hidden cut its bottom. The name truncates itself.
-      buttonClassName={assigneeAsPerson && task.claimedById ? "mt-0 inline-flex h-auto items-baseline gap-1 overflow-visible bg-transparent text-foreground disabled:cursor-not-allowed" : undefined}
+      // h-auto with a mouse too (the Badge is h-5 there): the trigger is the
+      // name's 22px line, or the 20px box centered the chevron and the
+      // avatar 1px above the name (#proj-raft-ui:#336).
+      buttonClassName={assigneeAsPerson && task.claimedById ? "mt-0 inline-flex h-auto md:pointer-fine:h-auto items-baseline gap-1 overflow-visible bg-transparent text-foreground disabled:cursor-not-allowed" : undefined}
       buttonTestId="task-properties-assignee"
       dropdownTestId="task-assignee-dropdown"
       searchable
@@ -396,16 +411,16 @@ export default function TaskProperties({ task, sourceRow, trailingRows, createdA
       {sourceRow}
 
       <PropertyRow label={formatMessage({ id: "task.properties.createdBy" })}>
-        {createdAt ? <TaskCreatedByWithTime name={createdByDisplay} createdAt={createdAt} /> : <span>{createdByDisplay}</span>}
+        <TaskCreatedBy task={task} name={createdByDisplay} createdAt={createdAt} />
       </PropertyRow>
       {trailingRows}
     </DescriptionList>
     {task.readOnlyReason && <p className="mt-2 text-caption text-foreground-hint" data-testid="task-readonly-reason">
       {formatMessage({ id: "task.permissions.historicalJoint" })}
     </p>}
-    <div className={compact ? "pt-2" : "pt-4"}><SectionEyebrow as="button" className="flex w-full items-center gap-1 rounded-sticker text-left outline-none hover:text-foreground focus-visible:shadow-focus" aria-expanded={historyOpen} onClick={toggleHistory}><span>{formatMessage({ id: "task.properties.history" })}</span>{historyOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}</SectionEyebrow>
+    {hasHistory && <div className={compact ? "pt-2" : "pt-4"}><SectionEyebrow as="button" className="flex w-full items-center gap-1 rounded-sticker text-left outline-none hover:text-foreground focus-visible:shadow-focus" aria-expanded={historyOpen} onClick={toggleHistory}><span>{formatMessage({ id: "task.properties.history" })}</span>{historyOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}</SectionEyebrow>
       {historyOpen && <div className="mt-3 w-full">{historyError ? <p className="text-caption text-warning-strong">{formatMessage({ id: "task.history.error" })}</p> : visibleHistory.length === 0 ? <p className="text-caption text-foreground-hint">{formatMessage({ id: "task.history.empty" })}</p> : <HistoryTimeline history={visibleHistory} resolveName={displayNameFor} />}</div>}
-    </div>
+    </div>}
   </>);
 }
 
@@ -417,21 +432,6 @@ export function TimelineText({ text, bold = false, className = "" }: { text: str
 
 /** The creator's name, with the creation time in a tooltip and for screen
  *  readers (it is also the first entry of History). */
-function TaskCreatedByWithTime({ name, createdAt }: { name: string; createdAt: string }) {
-  const { formatMessage } = useIntl();
-  const { formatMediumDateTime24 } = useTimeFormatter();
-  const when = formatMediumDateTime24(createdAt);
-  const label = formatMessage({ id: "task.properties.createdAtValue" }, { time: when });
-  return (
-    <Tooltip content={label}>
-      <span data-testid="task-modal-created-at">
-        {name}
-        <time dateTime={createdAt} className="sr-only">{label}</time>
-      </span>
-    </Tooltip>
-  );
-}
-
 export function TimelineDetail({ event, resolveName, formatMessage }: { event: TaskHistoryEvent; resolveName: (type: "agent" | "user", id: string) => string | null; formatMessage: ReturnType<typeof useIntl>["formatMessage"] }) {
   const p = event.payload;
   if (["status_changed", "closed", "reopened"].includes(event.eventType) && p.from && p.to) {

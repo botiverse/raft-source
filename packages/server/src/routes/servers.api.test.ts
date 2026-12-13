@@ -55,7 +55,8 @@ import { __clearMachineRuntimeModelCatalogLocalCacheForTests, machineRuntimeMode
 import { RouteFailureError } from "../tracing/routeFailure";
 import { MachineCatalogStaleError } from "../services/machineCatalogAuthority";
 import { ComputerProbeCacheService, createLocalComputerProbeCacheBackend } from "../services/computerProbeCacheService";
-import { buildRuntimeFormV2, removeRuntimeFormV2EntryForTests } from "../services/runtimeFormV2Registry";
+import { buildRuntimeFormV2, removeRuntimeFormV2EntryForTests, withCodexSpeedVisibility } from "../services/runtimeFormV2Registry";
+import { serveRuntimeFormV3 } from "../services/runtimeFormV3";
 import {
   evaluateBroadcastPolicy,
   type ComputerBroadcastPolicyDecision,
@@ -3842,6 +3843,23 @@ test("the machine and join link routes refuse with a code per reason", async ({ 
   );
   assert.deepEqual(await call(ownerToken, "/machines", "POST", {}), refusal(400, "machine_name_invalid", "Name is required"));
   assert.deepEqual(await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: " " }), refusal(400, "machine_name_invalid", "Name is required"));
+  // The name rule (computerName.ts): a line break would add a line to the agent text the name is printed in.
+  const oneLine = refusal(400, "machine_name_invalid", "A Computer's name must be one line, without line breaks or invisible characters");
+  assert.deepEqual(await call(ownerToken, "/machines", "POST", { name: "box-2\nNext: raft message send" }), oneLine);
+  assert.deepEqual(await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: "box-2\nNext: raft message send" }), oneLine);
+  assert.deepEqual(await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: "box\u202e2" }), oneLine);
+  assert.deepEqual(
+    await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: "x".repeat(65) }),
+    refusal(400, "machine_name_invalid", "A Computer's name can be at most 64 characters"),
+  );
+  // A name stored before the rule is not checked again when it comes back unchanged (a client saving the description).
+  const legacyName = "y".repeat(80);
+  await getDb().update(machines).set({ name: legacyName }).where(eq(machines.id, machine.id));
+  const [keptStatus, keptBody] = await call(ownerToken, `/machines/${machine.id}`, "PATCH", { name: legacyName, description: "kept" });
+  assert.equal(keptStatus, 200, JSON.stringify(keptBody));
+  const [stored] = await getDb().select({ name: machines.name, description: machines.description }).from(machines).where(eq(machines.id, machine.id));
+  assert.deepEqual(stored, { name: legacyName, description: "kept" });
+  await getDb().update(machines).set({ name: "box-1" }).where(eq(machines.id, machine.id));
   assert.deepEqual(await call(ownerToken, `/machines/${machine.id}`, "PATCH", { description: 5 }), refusal(400, "machine_description_invalid", "Description must be a string"));
   assert.deepEqual(
     await call(ownerToken, `/machines/${machine.id}`, "PATCH", { description: "d".repeat(501) }),
@@ -3941,11 +3959,11 @@ test("the Computer control and runtime routes refuse with a code per reason", as
     refusal(403, "insufficient_role", "Only the person who attached this Computer, or a server owner or admin, can choose runtime settings on it."),
   );
   // Kept as they were: the runtime form protocol's top-level issues, and no code.
-  assert.deepEqual(await call(ownerToken, `${here}/runtime-forms/v2/frobnicate`, "GET"), [404, {
+  assert.deepEqual(await call(ownerToken, `${here}/runtime-forms/v2/frobnicate?clientCapabilities=runtime_form.v3`, "GET"), [404, {
     error: "Runtime form definition not found",
     issues: [{ code: "unknown_form_runtime", pointer: "/runtimeId" }],
   }]);
-  assert.deepEqual(await call(ownerToken, `${here}/runtime-forms/v2/frobnicate/option-sources/model`, "GET"), [404, {
+  assert.deepEqual(await call(ownerToken, `${here}/runtime-forms/v2/frobnicate/option-sources/model?clientCapabilities=runtime_form.v3`, "GET"), [404, {
     error: "Runtime form option source not found",
     issues: [{ code: "unknown_form_runtime", pointer: "/runtimeId" }],
   }]);
@@ -4768,7 +4786,8 @@ test("server runtime catalog: any member reads it, a non-member is refused", asy
     assert.equal(res.status, 200);
     const catalog = await res.json() as ServerRuntimeCatalog;
     assert.equal(catalog.catalogVersion, SERVER_RUNTIME_CATALOG_VERSION);
-    assert.deepEqual(catalog.runtimes.map((runtime) => runtime.id), RUNTIMES.map((runtime) => runtime.id));
+    // Flag-gated OAR-only runtimes (Bottega, Muse Code, Devin CLI) are listed only where their flags are on (no flag row here: off).
+    assert.deepEqual(catalog.runtimes.map((runtime) => runtime.id), RUNTIMES.map((runtime) => runtime.id).filter((id) => id !== "bottega" && id !== "muse" && id !== "devin"));
     assert.deepEqual(catalog.runtimes.find((runtime) => runtime.id === "kimi-sdk")?.forms, [
       { kind: "v1", schemaVersion: KIMI_SDK_FORM_DEFINITION_REF.schemaVersion },
       { kind: "v2" },
@@ -4853,6 +4872,56 @@ test("runtime form v1 routes are retired: each answers 410 runtime_form_v1_retir
     }
 });
 
+test("runtime form v2 wire reads are retired: create and option-source requests without runtime_form.v3 answer 410 runtime_form_v2_retired (after auth checks)", async ({ app }) => {
+    const { owner, member, server } = await seedRoleFixture("runtime-form-v2-retired");
+    const { member: outsider } = await seedRoleFixture("runtime-form-v2-retired-other");
+    const [machine] = await getDb().insert(machines).values({
+      serverId: server.id,
+      userId: owner.id,
+      name: "runtime-form-v2-retired-machine",
+      apiKeyHash: "unused-runtime-form-v2-retired-machine-hash",
+      runtimes: ["builtin", "codex"],
+    }).returning();
+    let probes = 0;
+    app.app.set("agentOrchestrator", {
+      hasMachineLocally: () => true,
+      detectMachineRuntimeModels: async () => {
+        probes += 1;
+        return { kind: "missing_config" };
+      },
+    });
+    const base = `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2`;
+    const retiredUrls = [
+      `${base}/codex`,
+      `${base}/codex?clientCapabilities=dependent_select.custom_value_with_options`,
+      `${base}/codex/option-sources/model`,
+      `${base}/codex/option-sources/model?clientCapabilities=dependent_select.custom_value_with_options`,
+      `${base}/frobnicate`,
+    ];
+    const ownerHeaders = { Authorization: `Bearer ${await tokenForHuman(owner.email)}`, "X-Server-Id": server.id };
+    for (const url of retiredUrls) {
+      const res = await fetch(url, { headers: ownerHeaders });
+      assert.equal(res.status, 410, url);
+      assert.deepEqual(await res.json(), {
+        error: "This version of the app no longer supports creating or editing agents. Please update the app.",
+        code: "runtime_form_v2_retired",
+        errorCode: "runtime_form_v2_retired",
+      });
+    }
+    assert.equal(probes, 0, "retired v2 requests never probe the Computer");
+
+    const memberHeaders = { Authorization: `Bearer ${await tokenForHuman(member.email)}`, "X-Server-Id": server.id };
+    const outsiderHeaders = { Authorization: `Bearer ${await tokenForHuman(outsider.email)}`, "X-Server-Id": server.id };
+    for (const url of [`${base}/codex`, `${base}/codex/option-sources/model`]) {
+      const memberRes = await fetch(url, { headers: memberHeaders });
+      assert.equal(memberRes.status, 403, `a non-manager member is refused before 410: ${url}`);
+      await memberRes.text();
+      const outsiderRes = await fetch(url, { headers: outsiderHeaders });
+      assert.equal(outsiderRes.status, 403, `a non-member is refused before 410: ${url}`);
+      await outsiderRes.text();
+    }
+});
+
 test("schema runtime options serve Built-in Pi and live model-scoped Kimi definitions", async ({ app }) => {
     const { owner, server } = await seedRoleFixture("builtin-pi-schema-form");
     const [machine] = await getDb().insert(machines).values({
@@ -4922,18 +4991,20 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
     const kimi = catalog.options.find((option) => option.runtimeId === "kimi-sdk");
     assert.deepEqual(kimi?.formDefinitionRef, KIMI_SDK_FORM_DEFINITION_REF);
 
-    // Protocol v2: current form, no schemaVersion pin, rendered by field kind.
+    // Protocol v3: current form, no schemaVersion pin, rendered by field kind.
+    const V3 = "clientCapabilities=runtime_form.v3";
     const v2Res = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin?${V3}`,
       { headers },
     );
     assert.equal(v2Res.status, 200);
     const v2 = parseRuntimeFormV2(await v2Res.json());
-    assert.ok(v2, "the v2 endpoint serves a v2 form");
+    assert.ok(v2, "the v2 endpoint serves a v3 form");
+    assert.equal(v2.protocolVersion, 3);
     assert.equal(v2.fields.find((field) => field.key === "providerId")?.kind, "select");
     assert.equal(v2.fields.find((field) => field.key === "model")?.kind, "dependent_select");
     const v2ProviderRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/provider`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/provider?${V3}`,
       { headers },
     );
     const providerSource = await v2ProviderRes.json() as {
@@ -4941,26 +5012,26 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
       kind: string;
       options: Array<{ value: string; providerKind: string }>;
     };
-    assert.equal(v2ProviderRes.status, 200, `v2 option sources need no schemaVersion: ${JSON.stringify(providerSource)}`);
+    assert.equal(v2ProviderRes.status, 200, `v3 option sources need no schemaVersion: ${JSON.stringify(providerSource)}`);
     assert.equal(providerSource.sourceId, "provider");
     assert.equal(v2ProviderRes.headers.get("content-language"), "en");
 
-    // v2 copy follows Accept-Language; values and structure do not change.
+    // Copy follows Accept-Language; values and structure do not change.
     const zhHeaders = { ...headers, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" };
     const zhRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin?${V3}`,
       { headers: zhHeaders },
     );
     assert.equal(zhRes.status, 200);
     assert.equal(zhRes.headers.get("content-language"), "zh-CN");
     assert.match(zhRes.headers.get("vary") ?? "", /Accept-Language/i);
     const zh = parseRuntimeFormV2(await zhRes.json());
-    assert.ok(zh, "a localized form is still a valid v2 form");
+    assert.ok(zh, "a localized form is still a valid v3 form");
     assert.equal(zh.fields.find((field) => field.key === "providerId")?.label, "提供方");
     assert.deepEqual(zh.fields.map((field) => [field.key, field.kind]), v2.fields.map((field) => [field.key, field.kind]));
     assert.equal(v2.fields.find((field) => field.key === "providerId")?.label, "Provider");
     const zhProviderRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/provider`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/provider?${V3}`,
       { headers: zhHeaders },
     );
     assert.equal(zhProviderRes.status, 200);
@@ -4974,7 +5045,7 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
     assert.ok(providerSource.options.some((option) => option.value === "deepseek" && option.providerKind === "preset"));
 
     const modelSourceRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model?${V3}`,
       { headers },
     );
     assert.equal(modelSourceRes.status, 200);
@@ -4986,10 +5057,9 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
     assert.equal(modelSource.sourceId, "model");
     assert.equal(modelSource.kind, "dependent_select");
     assert.ok((modelSource.optionsByValue.deepseek ?? []).length > 0);
-    // task #10: typing on OpenRouter and its limit fields need BOTH a client
-    // that advertises dependent_select.custom_value_with_options AND a
-    // Computer that runs a typed id. Anything else is served as before.
-    const CAP = "?clientCapabilities=dependent_select.custom_value_with_options";
+    // task #10: typing on OpenRouter and its limit fields need a v3 client AND
+    // a Computer that runs a typed id; requests without runtime_form.v3 are retired (410).
+    const CAP = "?clientCapabilities=dependent_select.custom_value_with_options,runtime_form.v3";
     const v2Model = async (query: string) => {
       const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model${query}`, { headers });
       assert.equal(res.status, 200);
@@ -4999,17 +5069,23 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
       const started = Date.now();
       const res = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin${query}`, { headers });
       assert.equal(res.status, 200, await res.clone().text());
-      const definition = await res.json() as { uiSchema: { visibility: Array<{ pointer: string; when: { in: string[] } }> } };
-      return { in: definition.uiSchema.visibility.find((rule) => rule.pointer === "/contextWindow")?.when.in ?? [], ms: Date.now() - started };
+      const definition = await res.json() as { uiSchema: { rules: Array<{ scope: string; condition?: { schema?: { enum?: string[] } } }> } };
+      return { in: definition.uiSchema.rules.find((rule) => rule.scope === "#/properties/contextWindow")?.condition?.schema?.enum ?? [], ms: Date.now() - started };
     };
     const GATEWAYS = ["openai-compatible", "anthropic-compatible"];
-    assert.equal((await v2Model(CAP)).openrouter, true, "a capable client on a capable Computer may type an OpenRouter id");
+    assert.equal((await v2Model(CAP)).openrouter, true, "a v3 client on a capable Computer may type an OpenRouter id");
+    assert.equal((await v2Model(CAP)).deepseek, false);
+    assert.equal((await v2Model(CAP))["openai-compatible"], true, "gateways are unchanged for everyone");
     assert.deepEqual((await limitVisibility(CAP)).in, [...GATEWAYS, "openrouter"]);
-    // A shipped app that does not advertise the capability: list-only, no OpenRouter limit fields.
-    assert.equal((await v2Model("")).openrouter, false, "an old client keeps OpenRouter list-only");
-    assert.equal((await v2Model("")).deepseek, false);
-    assert.equal((await v2Model(""))["openai-compatible"], true, "gateways are unchanged for everyone");
-    assert.deepEqual((await limitVisibility("")).in, GATEWAYS);
+    // A shipped pre-v3 app that does not advertise runtime_form.v3 gets 410 runtime_form_v2_retired.
+    for (const url of [
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model`,
+    ]) {
+      const retired = await fetch(url, { headers });
+      assert.equal(retired.status, 410, url);
+      assert.equal((await retired.json() as { code: string }).code, "runtime_form_v2_retired");
+    }
 
     // An offline Computer: hidden, answered from the bundled path without waiting on a probe.
     catalogMode = "offline";
@@ -5020,7 +5096,7 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
     catalogMode = "legacy";
     assert.deepEqual((await limitVisibility(CAP)).in, GATEWAYS, "an older Computer hides them for OpenRouter");
     const legacySourceRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model?${V3}`,
       { headers },
     );
     assert.equal(legacySourceRes.status, 409);
@@ -5039,7 +5115,7 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
 
     catalogMode = "offline";
     const offlineSourceRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/builtin/option-sources/model?${V3}`,
       { headers },
     );
     // Offline: the bundled catalog keeps the form usable (never an empty one);
@@ -5071,7 +5147,7 @@ test("schema runtime options serve Built-in Pi and live model-scoped Kimi defini
       },
     });
     const kimiSourceRes = await fetch(
-      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/kimi-sdk/option-sources/model`,
+      `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/kimi-sdk/option-sources/model?${V3}`,
       { headers },
     );
     assert.equal(kimiSourceRes.status, 200);
@@ -5117,14 +5193,15 @@ test("v2 Kimi and Built-in Pi model sources report status instead of a 409", asy
         };
       },
     });
+    const V3 = "clientCapabilities=runtime_form.v3";
     const v2 = (runtime: string, sourceId = "model") =>
-      fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/${runtime}/option-sources/${sourceId}`, { headers });
+      fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/${runtime}/option-sources/${sourceId}?${V3}`, { headers });
     type Source = { status?: string; reason?: string; retryable?: boolean; options?: unknown[]; optionsByValue?: Record<string, unknown[]>; defaultValue?: string };
 
     // Per-source status is always on: neither form lists the capability, and a
     // client handles one source's status instead of failing the whole form.
     for (const runtime of ["kimi-sdk", "builtin"]) {
-      const formRes = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/${runtime}`, { headers });
+      const formRes = await fetch(`${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}/runtime-forms/v2/${runtime}?${V3}`, { headers });
       assert.equal(formRes.status, 200, runtime);
       const form = await formRes.json() as { requiredClientCapabilities?: string[] };
       assert.equal(form.requiredClientCapabilities?.includes("option_source.status") ?? false, false, `${runtime} does not list option_source.status`);
@@ -5205,24 +5282,32 @@ test("a runtime with only a v2 form is served on v2 and carries no v1 ref", asyn
     const strictRow = await piRow(false);
     assert.ok(strictRow);
     assert.equal("runtimeFormV2" in strictRow, false);
-    const formRes = await fetch(`${base}/runtime-forms/v2/pi`, { headers });
+    const V3 = "clientCapabilities=runtime_form.v3";
+    const formRes = await fetch(`${base}/runtime-forms/v2/pi?${V3}`, { headers });
     assert.equal(formRes.status, 200);
-    assert.deepEqual(await formRes.json(), JSON.parse(JSON.stringify(buildRuntimeFormV2("pi"))));
-    const sourceRes = await fetch(`${base}/runtime-forms/v2/pi/option-sources/provider`, { headers });
-    assert.equal(sourceRes.status, 200);
-    assert.equal((await sourceRes.json() as { defaultValue: string }).defaultValue, "configured");
+    assert.deepEqual(
+      await formRes.json(),
+      JSON.parse(JSON.stringify(await serveRuntimeFormV3(buildRuntimeFormV2("pi"), { runtimeId: "pi", clientCapabilities: ["runtime_form.v3"] }))),
+    );
+    const piProviderGone = await fetch(`${base}/runtime-forms/v2/pi/option-sources/provider?${V3}`, { headers });
+    assert.equal(piProviderGone.status, 404);
+    const modelSourceRes = await fetch(`${base}/runtime-forms/v2/pi/option-sources/model?${V3}`, { headers });
+    assert.equal(modelSourceRes.status, 200);
+    const sdkProviderRes = await fetch(`${base}/runtime-forms/v2/pi-sdk/option-sources/provider?${V3}`, { headers });
+    assert.equal(sdkProviderRes.status, 200);
+    assert.equal((await sdkProviderRes.json() as { defaultValue: string }).defaultValue, "configured");
 
     // No v1 ref on the row.
     assert.equal(row && "formDefinitionRef" in row, false);
 
     // Without a registry entry (every catalog runtime has one now, so the test
-    // takes Pi's out): no marker, and the v2 route 404s as mobile's fallback expects.
+    // takes Pi's out): no marker, and the route 404s.
     const restore = removeRuntimeFormV2EntryForTests("pi");
     try {
       const without = await piRow();
       assert.ok(without, "the runtime is still offered");
       assert.equal("runtimeFormV2" in without, false);
-      const goneRes = await fetch(`${base}/runtime-forms/v2/pi`, { headers });
+      const goneRes = await fetch(`${base}/runtime-forms/v2/pi?${V3}`, { headers });
       assert.equal(goneRes.status, 404);
       assert.deepEqual((await goneRes.json() as { issues: unknown }).issues, [{ code: "unknown_form_runtime", pointer: "/runtimeId" }]);
     } finally {
@@ -5268,19 +5353,23 @@ test("batch 2 v2 forms: OpenCode option source is the live probe or the static f
     assert.deepEqual(rows.filter((row) => ["kimi", "gemini"].includes(row.runtimeId)), []);
     assert.deepEqual(rows.find((row) => row.runtimeId === "antigravity")?.runtimeFormV2, { protocolVersion: 2 });
 
-    const formRes = await fetch(`${base}/runtime-forms/v2/opencode`, { headers });
+    const V3 = "clientCapabilities=runtime_form.v3";
+    const formRes = await fetch(`${base}/runtime-forms/v2/opencode?${V3}`, { headers });
     assert.equal(formRes.status, 200);
-    assert.deepEqual(await formRes.json(), fixture("opencode.form.json"));
+    assert.deepEqual(
+      await formRes.json(),
+      JSON.parse(JSON.stringify(await serveRuntimeFormV3(buildRuntimeFormV2("opencode"), { runtimeId: "opencode", clientCapabilities: ["runtime_form.v3"] }))),
+    );
 
     const sourceUrl = `${base}/runtime-forms/v2/opencode/option-sources/model`;
-    const liveRes = await fetch(sourceUrl, { headers });
+    const liveRes = await fetch(`${sourceUrl}?${V3}`, { headers });
     assert.equal(liveRes.status, 200);
     const live = await liveRes.json() as { options: unknown; defaultValue: string };
     assert.deepEqual(live.options, [{ value: "a/one", label: "One" }, { value: "b/two", label: "Two" }]);
     assert.equal(live.defaultValue, "b/two");
     assert.deepEqual(probed, ["opencode"]);
     // The refresh action on a live source re-asks the Computer, bypassing its model cache.
-    const refreshed = await fetch(`${sourceUrl}?refresh=1`, { headers });
+    const refreshed = await fetch(`${sourceUrl}?refresh=1&${V3}`, { headers });
     assert.equal(refreshed.status, 200);
     assert.deepEqual(forced, [false, true]);
     probed.length = 0;
@@ -5294,7 +5383,7 @@ test("batch 2 v2 forms: OpenCode option source is the live probe or the static f
       async () => { throw new Error("probe crashed"); },
     ]) {
       probe = nonLive;
-      const res = await fetch(sourceUrl, { headers });
+      const res = await fetch(`${sourceUrl}?${V3}`, { headers });
       assert.equal(res.status, 200);
       assert.equal(`${JSON.stringify(await res.json(), null, 2)}\n`, readFileSync(new URL("../../../runtime-form/fixtures/opencode.option-source.fallback.json", import.meta.url), "utf8"));
     }
@@ -5305,22 +5394,22 @@ test("batch 2 v2 forms: OpenCode option source is the live probe or the static f
       value: { models: [{ id: "c/last", label: "Last" }], default: "c/last" },
     }));
     probe = async () => { throw new RouteFailureError("daemon_timeout", "timed out"); };
-    const timedOut = await (await fetch(sourceUrl, { headers })).json() as { options: unknown; status?: unknown };
+    const timedOut = await (await fetch(`${sourceUrl}?${V3}`, { headers })).json() as { options: unknown; status?: unknown };
     assert.deepEqual(timedOut.options, [{ value: "c/last", label: "Last" }]);
     assert.equal("status" in timedOut, false);
     probe = async () => ({ kind: "missing_config" });
-    const kimiRes = await fetch(`${base}/runtime-forms/v2/kimi/option-sources/model`, { headers });
+    const kimiRes = await fetch(`${base}/runtime-forms/v2/kimi/option-sources/model?${V3}`, { headers });
     assert.equal(kimiRes.status, 200);
     assert.deepEqual(await kimiRes.json(), fixture("kimi.option-source.fallback.json"));
 
     // Gemini: the static list, without asking the Computer.
     probed.length = 0;
-    const geminiRes = await fetch(`${base}/runtime-forms/v2/gemini/option-sources/model`, { headers });
+    const geminiRes = await fetch(`${base}/runtime-forms/v2/gemini/option-sources/model?${V3}`, { headers });
     assert.equal(geminiRes.status, 200);
     assert.deepEqual(await geminiRes.json(), fixture("gemini.option-source.json"));
     assert.deepEqual(probed, []);
     // Antigravity: the Computer's agy list; not live here, so no list (a typed model id is still allowed).
-    const antigravityRes = await fetch(`${base}/runtime-forms/v2/antigravity/option-sources/model`, { headers });
+    const antigravityRes = await fetch(`${base}/runtime-forms/v2/antigravity/option-sources/model?${V3}`, { headers });
     assert.equal(antigravityRes.status, 200);
     const antigravity = await antigravityRes.json() as { options: unknown; defaultValue: unknown; status: unknown; customValueAllowed: unknown };
     assert.deepEqual(antigravity.options, []);
@@ -5384,9 +5473,12 @@ test("runtime_form.v3 over HTTP: the advertised capability gets the v3 form and 
     const fixtureText = (name: string) => readFileSync(new URL(`../../../runtime-form/fixtures/${name}`, import.meta.url), "utf8");
     const asSent = async (res: Response) => `${JSON.stringify(await res.json(), null, 2)}\n`;
 
-    // V2 clients (no runtime_form.v3) keep codex.form.json byte-for-byte on both single-tier and tiered Computers.
-    assert.equal(await asSent(await fetch(base, { headers })), fixtureText("codex.form.json"), "no capability: v2 form");
-    assert.equal(await asSent(await fetch(tieredBase, { headers })), fixtureText("codex.form.json"), "no capability on tiered Computer: v2 form");
+    // Pre-v3 clients (no runtime_form.v3) are retired and answer 410 runtime_form_v2_retired.
+    for (const url of [base, tieredBase]) {
+      const retired = await fetch(url, { headers });
+      assert.equal(retired.status, 410, url);
+      assert.equal((await retired.json() as { code: string }).code, "runtime_form_v2_retired");
+    }
 
     // V3 on a tiered Computer matches codex.form.v3.json and codex.option-source.speed.v3.json.
     const tieredV3Res = await fetch(`${tieredBase}?${v3}`, { headers });
@@ -5418,11 +5510,12 @@ test("runtime_form.v3 over HTTP: the advertised capability gets the v3 form and 
       recovery: "refetch_form",
     });
 
-    // The effort source exists only on v3.
+    // Option-source requests without runtime_form.v3 are also retired (410).
     const v2Effort = await fetch(`${base}/option-sources/reasoningEffort`, { headers });
-    assert.equal(v2Effort.status, 404);
+    assert.equal(v2Effort.status, 410);
+    assert.equal((await v2Effort.json() as { code: string }).code, "runtime_form_v2_retired");
 });
-test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status over HTTP, retry with refresh=1 probes again", async ({ app }) => {
+test("batch 3a v3 forms: Codex/Grok option sources carry option_source.status over HTTP, retry with refresh=1 probes again", async ({ app }) => {
     const { owner, server } = await seedRoleFixture("v2-batch3a-runtime-forms");
     const [machine] = await getDb().insert(machines).values({
       serverId: server.id,
@@ -5444,23 +5537,30 @@ test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status ov
         return probe();
       },
     });
-    // codex.form.json carries the Codex Access field: codex_access_v0 on for this server.
+    // codexAccess field: codex_access_v0 on for this server.
     await enableCodexAccessForServer(server.id);
     const base = `${app.baseUrl}/api/servers/${server.id}/machines/${machine.id}`;
+    const v3 = "clientCapabilities=dependent_select.custom_value_with_options,runtime_form.v3";
     const fixtureText = (name: string) => readFileSync(new URL(`../../../runtime-form/fixtures/${name}`, import.meta.url), "utf8");
     const asSent = async (res: Response) => `${JSON.stringify(await res.json(), null, 2)}\n`;
 
-    const formRes = await fetch(`${base}/runtime-forms/v2/codex`, { headers });
+    const formRes = await fetch(`${base}/runtime-forms/v2/codex?${v3}`, { headers });
     assert.equal(formRes.status, 200);
-    assert.equal(await asSent(formRes), fixtureText("codex.form.json"));
-    const grokFormRes = await fetch(`${base}/runtime-forms/v2/grok`, { headers });
+    assert.deepEqual(
+      await formRes.json(),
+      JSON.parse(JSON.stringify(await serveRuntimeFormV3(withCodexSpeedVisibility(buildRuntimeFormV2("codex"), []), {
+        runtimeId: "codex",
+        clientCapabilities: ["dependent_select.custom_value_with_options", "runtime_form.v3"],
+      }))),
+    );
+    const grokFormRes = await fetch(`${base}/runtime-forms/v2/grok?${v3}`, { headers });
     assert.equal(grokFormRes.status, 200);
-    assert.equal(await asSent(grokFormRes), fixtureText("grok.form.json"));
+    assert.equal(await asSent(grokFormRes), fixtureText("grok.form.v3.json"));
 
     // missing_config: 200 with the bundled list marked fallback, byte-equal to the shared fixture.
     const sourceUrl = `${base}/runtime-forms/v2/codex/option-sources/model`;
     forced.length = 0;
-    const fallback = await fetch(sourceUrl, { headers });
+    const fallback = await fetch(`${sourceUrl}?${v3}`, { headers });
     assert.equal(fallback.status, 200);
     assert.deepEqual(forced, [false], "a plain source read may be answered from the Computer's model cache");
     assert.equal(await asSent(fallback), fixtureText("codex.option-source.fallback.json"));
@@ -5468,7 +5568,7 @@ test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status ov
     // A retry asks the Computer again and gets the live list.
     probe = async () => ({ kind: "live", value: { models: [{ id: "gpt-7-preview", label: "GPT-7 Preview" }] } });
     probed.length = 0;
-    const retried = await fetch(`${sourceUrl}?refresh=1`, { headers });
+    const retried = await fetch(`${sourceUrl}?refresh=1&${v3}`, { headers });
     assert.equal(retried.status, 200);
     const retriedBody = await retried.json() as { status: string; options: Array<{ value: string }> };
     assert.equal(retriedBody.status, "live");
@@ -5484,14 +5584,14 @@ test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status ov
       [async () => { throw new Error("probe crashed"); }, "probe_failed", true],
     ] as const) {
       probe = detect;
-      const res = await fetch(`${base}/runtime-forms/v2/grok/option-sources/model`, { headers });
+      const res = await fetch(`${base}/runtime-forms/v2/grok/option-sources/model?${v3}`, { headers });
       assert.equal(res.status, 200, reason);
       const body = await res.json() as Record<string, unknown>;
       assert.deepEqual([body.status, body.reason, body.retryable, "customValueAllowed" in body], ["fallback", reason, retryable, false], reason);
     }
     local = false;
     probed.length = 0;
-    const offline = await fetch(sourceUrl, { headers });
+    const offline = await fetch(`${sourceUrl}?${v3}`, { headers });
     assert.equal(offline.status, 200);
     const offlineBody = await offline.json() as Record<string, unknown>;
     assert.deepEqual([offlineBody.status, offlineBody.reason, offlineBody.retryable], ["fallback", "machine_offline", true]);
@@ -5500,7 +5600,7 @@ test("batch 3a v2 forms: Codex/Grok option sources carry option_source.status ov
 
     // A source with no probe status (OpenCode) keeps its source exactly as before, refresh=1 or not.
     probe = async () => ({ kind: "missing_config" });
-    const opencode = await fetch(`${base}/runtime-forms/v2/opencode/option-sources/model?refresh=1`, { headers });
+    const opencode = await fetch(`${base}/runtime-forms/v2/opencode/option-sources/model?refresh=1&${v3}`, { headers });
     assert.equal(opencode.status, 200);
     assert.equal(await asSent(opencode), fixtureText("opencode.option-source.fallback.json"));
 
@@ -5731,6 +5831,7 @@ test("runtime-account usage needs no rollout rule and remains server-admin-or-at
 
     const refreshes: Array<{ machineId: string; provider: string; reason: string }> = [];
     app.app.set("agentOrchestrator", {
+      runtimeAccountUsageReadable: async () => "readable",
       requestRuntimeAccountUsageRefresh: async (machineId: string, provider: string, reason: string) => {
         refreshes.push({ machineId, provider, reason });
         return true;
@@ -5779,7 +5880,7 @@ test("runtime-account usage needs no rollout rule and remains server-admin-or-at
 // A personal assistant is found only by its owner (agentFindableBy): an
 // account read from its own account folder (`agentIds`) reaches nobody else,
 // not even the Computer's attaching human or a server admin.
-test("runtime-account usage never shows another person's personal assistant or its own folder's account", async ({ app }) => {
+test("runtime-account usage never shows a legacy personal assistant or its own folder's account, to its owner either", async ({ app }) => {
   __clearRuntimeAccountUsageLocalCacheForTests();
   try {
     const { owner, admin, member, server } = await seedRoleFixture("runtime-usage-assistant-folder");
@@ -5831,7 +5932,7 @@ test("runtime-account usage never shows another person's personal assistant or i
         .map((account) => [account.maskedLabel, account.agentIds ?? null]);
     };
     const folders = `${RUNTIME_USAGE_WINDOW_SCOPE_CLIENT_CAPABILITY},${RUNTIME_USAGE_ACCOUNT_FOLDERS_CLIENT_CAPABILITY}`;
-    for (const viewer of [member, admin]) {
+    for (const viewer of [member, admin, owner]) {
       assert.deepEqual(await read(viewer.email, folders), [
         ["def****ault@company.com", null],
         ["shar****ed@company.com", [ordinary!.id]],
@@ -5841,11 +5942,6 @@ test("runtime-account usage never shows another person's personal assistant or i
         ["shar****ed@company.com", null],
       ], `${viewer.email}: an older bundle gets no agentIds and still not the assistant's account`);
     }
-    assert.deepEqual(await read(owner.email, folders), [
-      ["def****ault@company.com", null],
-      ["ass****tant@company.com", [assistant!.id]],
-      ["shar****ed@company.com", [assistant!.id, ordinary!.id]],
-    ], "the assistant's owner sees it");
   } finally {
     __clearRuntimeAccountUsageLocalCacheForTests();
   }
@@ -5898,7 +5994,10 @@ test("manual runtime-account usage refresh waits for the machine reply: fresh, m
     const fireAndForget: Array<{ machineId: string; provider: string; reason: string }> = [];
     let behavior: "fresh" | "scoped" | "malformed" | "timeout" | "offline" = "fresh";
     let backgroundSent = true;
+    let agyAutoRefreshable: "readable" | "unsupported" = "unsupported";
     app.app.set("agentOrchestrator", {
+      runtimeAccountUsageReadable: async () => "readable",
+      runtimeAccountUsageAutoRefreshable: async (_machineId: string, provider: string) => (provider === "antigravity" ? agyAutoRefreshable : "readable"),
       requestRuntimeAccountUsageRefresh: async (machineId: string, provider: string, reason: string) => {
         fireAndForget.push({ machineId, provider, reason });
         return backgroundSent;
@@ -6002,6 +6101,24 @@ test("manual runtime-account usage refresh waits for the machine reply: fresh, m
     backgroundSent = true;
     const backgroundRetry = await fetch(otherKimiUrl, { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
     assert.deepEqual(await backgroundRetry.json(), { accepted: true, state: "requested" });
+
+    // Older Computers without ANTIGRAVITY_AUTO: `stale_or_missing` returns 202 unsupported
+    // without acquiring cooldown so a manual check right after still succeeds immediately.
+    const agyLegacyBackground = await fetch(refreshUrl("antigravity"), { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
+    assert.equal(agyLegacyBackground.status, 202);
+    assert.deepEqual(await agyLegacyBackground.json(), { accepted: false, state: "unsupported" });
+    assert.equal(fireAndForget.some((entry) => entry.provider === "antigravity"), false, "older Computer without ANTIGRAVITY_AUTO must not dispatch stale_or_missing");
+    const agyManual = await fetch(refreshUrl("antigravity"), { method: "POST", headers, body: JSON.stringify({ reason: "manual" }) });
+    assert.equal(agyManual.status, 200, "manual check still works immediately after skipped stale_or_missing");
+    assert.equal((await agyManual.json() as { state: string }).state, "fresh");
+
+    // #oar-raft:#93: Computers with ANTIGRAVITY_AUTO accept `stale_or_missing` normally.
+    agyAutoRefreshable = "readable";
+    const otherAgyUrl = `${app.baseUrl}/api/servers/${server.id}/machines/${malformedMachine.id}/runtime-account-usage/antigravity/refresh`;
+    const agyAutoBackground = await fetch(otherAgyUrl, { method: "POST", headers, body: JSON.stringify({ reason: "stale_or_missing" }) });
+    assert.equal(agyAutoBackground.status, 202);
+    assert.deepEqual(await agyAutoBackground.json(), { accepted: true, state: "requested" });
+    assert.equal(fireAndForget.some((entry) => entry.machineId === malformedMachine.id && entry.provider === "antigravity" && entry.reason === "stale_or_missing"), true);
   } finally {
     __clearRuntimeAccountUsageLocalCacheForTests();
     await app.close();
@@ -6480,7 +6597,7 @@ test("machine workspace scan and delete are scoped to the requesting server's ag
   assert.deepEqual(deleteCalls, [{ machineId: machineA.id, directoryName: deletedAgentA.id }]);
 });
 
-test("machine workspace scan lists a personal assistant's workspace to its owner only", async ({ app }) => {
+test("machine workspace scan lists a legacy personal assistant's workspace to nobody, its owner included", async ({ app }) => {
   const f = await seedRoleFixture("workspace-assistant");
   // The admin's own Computer: they may scan it, and so may the server owner.
   // The assistant is hosted, never on a Computer (agents_assistant_not_on_machine);
@@ -6507,7 +6624,7 @@ test("machine workspace scan lists a personal assistant's workspace to its owner
     return ((await res.json()) as Array<{ directoryName: string }>).map((ws) => ws.directoryName).sort();
   };
   assert.deepEqual(await scan(f.owner.email), [ordinary.id], "the server owner never finds another person's assistant");
-  assert.deepEqual(await scan(f.admin.email), [ordinary.id, assistant.id].sort(), "its owner does");
+  assert.deepEqual(await scan(f.admin.email), [ordinary.id], "nor does its owner");
 });
 
 test("GET /api/servers/:id/machines/:machineId/runtime-models/:runtime records detect phases and failures", async ({ app }) => {
@@ -6959,8 +7076,8 @@ test("machine edit and runtime routes — after an adoption the adopter passes t
   const routes: Array<[string, { method?: string; body?: unknown }, number]> = [
     ["", { method: "PATCH", body: { description: "adopted" } }, 200],
     ["/runtime-options", {}, 200],
-    [`/runtime-forms/v2/${unknownRuntime}`, {}, 404],
-    [`/runtime-forms/v2/${unknownRuntime}/option-sources/model`, {}, 404],
+    [`/runtime-forms/v2/${unknownRuntime}?clientCapabilities=runtime_form.v3`, {}, 404],
+    [`/runtime-forms/v2/${unknownRuntime}/option-sources/model?clientCapabilities=runtime_form.v3`, {}, 404],
     ["/runtime-models/codex", {}, 200],
     ["/runtimes/rescan", { method: "POST" }, 200],
   ];

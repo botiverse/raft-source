@@ -7,7 +7,8 @@
  * does what a mention does; any other message moves the row as before. Both
  * paths: the legacy live patch (inboxStore receiveThreadReply,
  * applyTaskConversationReply) and the per-row position rule
- * (inbox_row_position_v1, shared activityLiveUnread's `moves`).
+ * (shared activityLiveUnread's `moves`; flag inbox_row_position_v1 retired,
+ * always on). These tests drive the position rule.
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -31,7 +32,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useThreadStore } = await import("../src/store/threadStore");
 const { buildMainLayoutSocketBindings, __cancelFollowedThreadsRefreshForTests } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { default: api } = await import("../src/api/client");
 
 const SERVER = "server-quiet";
@@ -121,14 +122,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(items: InboxItem[], flagOn: boolean) {
+function reset(items: InboxItem[]) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, flagOn);
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useThreadStore.setState({ followedThreads: [followed()] });
   useInboxStore.setState({
@@ -182,68 +182,64 @@ const shown = (row: ThreadItem | undefined) => row && {
   lastActivityAt: row.lastActivityAt, lastReplyAt: row.lastReplyAt, unreadCount: row.unreadCount, hasMention: row.hasMention,
 };
 
-for (const flagOn of [false, true]) {
-  const mode = flagOn ? "inbox_row_position_v1 on" : "flag off (legacy live patch)";
+test(`a quiet claim line leaves the person's task row: place, time, preview and read state`, async () => {
+  reset([channelRow(), taskRow()]);
+  try {
+    const before = shown(listed());
+    messageNew(claimLine());
+    assert.equal(indexOfTask(), 1, "the row does not move to the top");
+    assert.deepEqual(shown(listed()), before, "nor change its time, preview or read state");
+    assert.equal(followedRow().lastReplyAt, "2026-11-25T09:00:00.000Z", "the followed conversation's time stays");
+    assert.equal(followedRow().unreadCount, 1);
+    await settle();
+    assert.deepEqual(reads, [], "nothing to re-read: the row is as the server keeps it");
+    assert.equal(indexOfTask(), 1);
+    assert.deepEqual(shown(listed()), before);
+  } finally { restore(); }
+});
 
-  test(`${mode}: a quiet claim line leaves the person's task row: place, time, preview and read state`, async () => {
-    reset([channelRow(), taskRow()], flagOn);
-    try {
-      const before = shown(listed());
-      messageNew(claimLine());
-      assert.equal(indexOfTask(), 1, "the row does not move to the top");
-      assert.deepEqual(shown(listed()), before, "nor change its time, preview or read state");
-      assert.equal(followedRow().lastReplyAt, "2026-11-25T09:00:00.000Z", "the followed conversation's time stays");
-      assert.equal(followedRow().unreadCount, 1);
-      await settle();
-      assert.deepEqual(reads, [], "nothing to re-read: the row is as the server keeps it");
-      assert.equal(indexOfTask(), 1);
-      assert.deepEqual(shown(listed()), before);
-    } finally { restore(); }
-  });
+test(`a quiet line that mentions the person does what a mention does`, async () => {
+  reset([channelRow(), taskRow()]);
+  try {
+    messageNew(claimLine({ content: "Agent took the task from @me", mentions: [{ type: "user", id: ME, name: "me" }] }));
+    assert.equal(indexOfTask(), 0, "it moves to the top");
+    const row = listed()!;
+    assert.equal(row.latestActivityMessageId, "message-101");
+    assert.equal(row.hasMention, true, "its @ lights");
+    assert.equal(row.unreadCount, 1, "a lifecycle line does not count on a task row");
+    assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
+    assert.equal(followedRow().hasMention, true);
+  } finally { restore(); }
+});
 
-  test(`${mode}: a quiet line that mentions the person does what a mention does`, async () => {
-    reset([channelRow(), taskRow()], flagOn);
-    try {
-      messageNew(claimLine({ content: "Agent took the task from @me", mentions: [{ type: "user", id: ME, name: "me" }] }));
-      assert.equal(indexOfTask(), 0, "it moves to the top");
-      const row = listed()!;
-      assert.equal(row.latestActivityMessageId, "message-101");
-      assert.equal(row.hasMention, true, "its @ lights");
-      assert.equal(row.unreadCount, 1, "a lifecycle line does not count on a task row");
-      assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
-      assert.equal(followedRow().hasMention, true);
-    } finally { restore(); }
-  });
+test(`a chat message still moves the task row`, async () => {
+  reset([channelRow(), taskRow()]);
+  try {
+    messageNew(chat());
+    assert.equal(indexOfTask(), 0);
+    assert.equal(listed()!.latestActivityPreview, "done, have a look");
+    assert.equal(listed()!.lastActivityAt, "2026-11-25T11:00:00.000Z");
+    assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
+  } finally { restore(); }
+});
 
-  test(`${mode}: a chat message still moves the task row`, async () => {
-    reset([channelRow(), taskRow()], flagOn);
-    try {
-      messageNew(chat());
-      assert.equal(indexOfTask(), 0);
-      assert.equal(listed()!.latestActivityPreview, "done, have a look");
-      assert.equal(listed()!.lastActivityAt, "2026-11-25T11:00:00.000Z");
-      assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
-    } finally { restore(); }
-  });
+test(`an older line without the field (or the flag off on the server) moves the row as before`, async () => {
+  reset([channelRow(), taskRow()]);
+  try {
+    messageNew(claimLine({ quietForPeople: false }));
+    assert.equal(indexOfTask(), 0);
+    assert.equal(listed()!.latestActivityMessageId, "message-101");
+    assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
+  } finally { restore(); }
+});
 
-  test(`${mode}: an older line without the field (or the flag off on the server) moves the row as before`, async () => {
-    reset([channelRow(), taskRow()], flagOn);
-    try {
-      messageNew(claimLine({ quietForPeople: false }));
-      assert.equal(indexOfTask(), 0);
-      assert.equal(listed()!.latestActivityMessageId, "message-101");
-      assert.equal(followedRow().lastReplyAt, "2026-11-25T11:00:00.000Z");
-    } finally { restore(); }
-  });
-
-  test(`${mode}: a quiet line does not bring back a task row Done hid`, async () => {
-    reset([channelRow()], flagOn);
-    try {
-      // The server keeps the row Done (#16828: a quiet line clears no follower's done_at).
-      messageNew(claimLine());
-      await settle();
-      assert.equal(listed(), undefined);
-      assert.equal(useInboxStore.getState().items.length, 1);
-    } finally { restore(); }
-  });
-}
+test(`a quiet line does not bring back a task row Done hid`, async () => {
+  reset([channelRow()]);
+  try {
+    // The server keeps the row Done (#16828: a quiet line clears no follower's done_at).
+    messageNew(claimLine());
+    await settle();
+    assert.equal(listed(), undefined);
+    assert.equal(useInboxStore.getState().items.length, 1);
+  } finally { restore(); }
+});

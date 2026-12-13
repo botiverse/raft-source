@@ -2,24 +2,27 @@ import {
   Badge,
   Button,
   Checkbox,
-  Drawer,
-  DrawerBody,
-  DrawerContent,
-  DrawerFooter,
-  DrawerHeader,
-  DrawerTitle,
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   Input,
   RadioGroup,
   RadioGroupItem,
 } from "@botiverse/raft-ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ChangeEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import type { ManagedMcpServerView } from "@botiverse/raft-shared";
 import api from "../../api/client";
 import Banner from "../ui/Banner";
+import { DialogActions, DialogCommit, NarrowDialogContent } from "../ui/NarrowDialog";
+import { ConnectedAppLogo } from "../settings/ConnectedAppLogo";
 import { mcpAppErrorMessage } from "../settings/mcpApps/mcpAppApi";
 import type { McpConnectionAuthorizationView } from "../settings/mcpApps/mcpAppApi";
+import { mcpOAuthBlockedMessages, mcpOAuthWaitingMessage } from "../settings/mcpApps/mcpOAuthBlocked";
 import { useMcpOAuthSignIn } from "../settings/mcpApps/useMcpOAuthSignIn";
 import type { McpOAuthOutcome } from "../settings/mcpApps/useMcpOAuthSignIn";
 import { useAgentStore } from "../../store/agentStore";
@@ -54,7 +57,10 @@ function Option({ value, testId, label, description, disabled = false }: { value
  *
  * While the Server flag `mcp_personal_accounts` is on (the view carries `options`), the body is
  * McpAgentAccountPanel instead: which account the Agent uses, and the accounts the viewer may give it
- * (RFC 087). Without `options` the drawer is exactly as before.
+ * (RFC 087). Without `options` the body is as before.
+ *
+ * A centred dialog (v33 D2 agent-change, accounts-17; a bottom sheet on a phone), the App's icon before its title. It
+ * keeps its old name and test id (`mcp-agent-connection-drawer`) from when it slid in from the side.
  */
 export function McpAgentConnectionDrawer({
   agentId,
@@ -68,6 +74,7 @@ export function McpAgentConnectionDrawer({
   onSaved: () => void;
 }) {
   const { formatMessage } = useIntl();
+  const titleId = useId();
   const current = agentMcpConnection(server);
   const isOff = current.mode === "off";
   // Kept with the Agent and App it was read for, so a drawer reopened for another one never shows
@@ -170,7 +177,7 @@ export function McpAgentConnectionDrawer({
     }
   }, [formatMessage, isOff, isServerDefaultNow, onSaved, put]);
   const handleOAuthStartError = useCallback((err: unknown) => setError(mcpAppErrorMessage(err, formatMessage)), [formatMessage]);
-  const { start: startOAuth, cancel: cancelOAuth, openSignInPage, blockedUrl, waiting, starting } = useMcpOAuthSignIn({
+  const { start: startOAuth, cancel: cancelOAuth, openSignInPage, blocked, waiting, inBrowser, starting } = useMcpOAuthSignIn({
     appId: server.id,
     onOutcome: (outcome) => { void handleOAuthOutcome(outcome); },
     onStartError: handleOAuthStartError,
@@ -225,19 +232,30 @@ export function McpAgentConnectionDrawer({
   const unchanged = choice === initialChoice;
   const busy = saving || starting || waiting;
 
+  const title = accountsView
+    ? formatMessage({ id: "agent.mcpApps.accounts.title" }, { app: server.name, agent: agentName })
+    : formatMessage({ id: "agent.mcpApps.drawer.title" }, { name: server.name });
+  const closeLabel = formatMessage({ id: "common.confirm.closeDialog" });
   return (
-    <Drawer open onOpenChange={handleOpenChange} swipeDirection="right">
-      <DrawerContent data-testid="mcp-agent-connection-drawer">
-        <DrawerHeader>
-          {/* A side drawer's header is a row (title | close); the title fills its cell. */}
-          <div className="min-w-0 flex-1" data-testid="mcp-agent-connection-heading">
-            <DrawerTitle>
-              {accountsView
-                ? formatMessage({ id: "agent.mcpApps.accounts.title" }, { app: server.name, agent: agentName })
-                : formatMessage({ id: "agent.mcpApps.drawer.title" }, { name: server.name })}
-            </DrawerTitle>
-          </div>
-        </DrawerHeader>
+    // A centred dialog with the App's icon before its title (v33 D2 agent-change, accounts-17), not a side drawer.
+    <Dialog open onOpenChange={handleOpenChange}>
+      <NarrowDialogContent
+        narrow="sheet"
+        size="md"
+        aria-labelledby={titleId}
+        data-testid="mcp-agent-connection-drawer"
+        title={title}
+        titleId={titleId}
+        closeLabel={closeLabel}
+        header={null}
+      >
+        <DialogActions as={DialogHeader}>
+          <DialogTitle id={titleId} className="flex min-w-0 items-center gap-2" data-testid="mcp-agent-connection-heading">
+            <span aria-hidden className="contents"><ConnectedAppLogo name={server.name} logoUrl={server.logoUrl ?? null} seed={server.id} size="xs" /></span>
+            <span className="min-w-0">{title}</span>
+          </DialogTitle>
+          <DialogClose aria-label={closeLabel} />
+        </DialogActions>
         {accountsView ? (
           <McpAgentAccountPanel
             key={loadKey}
@@ -252,7 +270,7 @@ export function McpAgentConnectionDrawer({
             onReload={reload}
           />
         ) : (<>
-        <DrawerBody className="stack-y-4 md:pointer-fine:stack-y-3">
+        <DialogBody className="stack-y-4 md:pointer-fine:stack-y-3">
           {error ? <Banner intent="warning" density="sm" className="font-bold" data-testid="mcp-agent-connection-error">{error}</Banner> : null}
           {loadFailed ? (
             <Banner intent="warning" density="sm">{formatMessage({ id: "agent.mcpApps.drawer.loadFailed" })}</Banner>
@@ -353,38 +371,43 @@ export function McpAgentConnectionDrawer({
                   data-testid="mcp-agent-oauth-waiting"
                   actions={(
                     <>
-                      {blockedUrl ? (
+                      {blocked ? (
                         <Button type="button" size="md" variant="primary" onClick={openSignInPage} data-testid="mcp-agent-open-sign-in">
-                          {formatMessage({ id: "settings.mcpApp.connections.openSignInPage" })}
+                          {formatMessage({ id: mcpOAuthBlockedMessages(blocked).action })}
                         </Button>
                       ) : null}
                       <Button type="button" size="md" variant="outline" onClick={cancelOAuth} data-testid="mcp-agent-cancel-sign-in">
-                        {formatMessage({ id: "settings.mcpApp.connections.cancelSignIn" })}
+                        {formatMessage({ id: blocked ? mcpOAuthBlockedMessages(blocked).dismiss : "settings.mcpApp.connections.cancelSignIn" })}
                       </Button>
                     </>
                   )}
                 >
-                  {formatMessage({ id: blockedUrl ? "settings.mcpApp.connections.popupBlocked" : "agent.mcpApps.drawer.waiting" })}
+                  {formatMessage({ id: mcpOAuthWaitingMessage(blocked, inBrowser) })}
                 </Banner>
               ) : null}
             </>
           )}
-        </DrawerBody>
-        <DrawerFooter className="flex justify-end gap-2">
-          <Button variant="outline" size="md" onClick={close} data-testid="mcp-agent-connection-cancel">{formatMessage({ id: "common.confirm.cancel" })}</Button>
+        </DialogBody>
+        <DialogActions as={DialogFooter}>
+          <Button variant="ghost" size="lg" onClick={close} data-testid="mcp-agent-connection-cancel">{formatMessage({ id: "common.confirm.cancel" })}</Button>
           {canManage ? (
-            <Button
-              size="md"
-              onClick={handleSave}
-              disabled={choice === null || unchanged || busy || (choice === "new" && !newName.trim())}
-              data-testid="mcp-agent-connection-save"
-            >
-              {formatMessage({ id: saving ? "agent.mcpApps.drawer.saving" : "agent.mcpApps.drawer.save" })}
-            </Button>
+            <DialogCommit>
+              {(inHead) => (
+                <Button
+                  variant="primary"
+                  size={inHead ? "md" : "lg"}
+                  onClick={handleSave}
+                  disabled={choice === null || unchanged || busy || (choice === "new" && !newName.trim())}
+                  data-testid="mcp-agent-connection-save"
+                >
+                  {formatMessage({ id: saving ? "agent.mcpApps.drawer.saving" : "agent.mcpApps.drawer.save" })}
+                </Button>
+              )}
+            </DialogCommit>
           ) : null}
-        </DrawerFooter>
+        </DialogActions>
         </>)}
-      </DrawerContent>
-    </Drawer>
+      </NarrowDialogContent>
+    </Dialog>
   );
 }

@@ -1,0 +1,63 @@
+{
+  "formatVersion": 1,
+  "id": "fold_own_send_then_rewind_below_row_read_seq",
+  "rule": "read_state_fold",
+  "title": "The row's read seq is past the read state's cursor (a read here, never folded): the rewind is a Mark as Unread",
+  "why": "A send of mine raises the read seq with a version this client may never fold; a cursor below the row's read seq is a rewind all the same.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 0,
+      "hasMention": false,
+      "position": "120",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "read",
+      "seq": "120"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 3,
+      "maxReadSeq": "110"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "120",
+        "mentionOnly": false
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 2,
+      "events": [
+        "markUnread",
+        "read"
+      ],
+      "row": {
+        "readSeq": null,
+        "readSeqCeiling": "120"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 1
+    }
+  }
+}

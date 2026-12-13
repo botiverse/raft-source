@@ -232,7 +232,7 @@ export function cardsOf(
     const channelId = item.homeChannelId;
     if (channelId && unresolvedJoints.has(channelId)) return { kind: "conversation", conversation: { id: UNRESOLVED_JOINT_HOME.id, name: UNRESOLVED_JOINT_HOME.name, type: UNRESOLVED_JOINT_HOME.type } };
     const conversation = channelId ? conversations.get(channelId) : undefined;
-    return { kind: "conversation", conversation: { id: conversation?.id ?? channelId, name: conversation?.name ?? "", type: conversation?.type ?? "channel", ...(conversation?.peerDisplayName ? { peerDisplayName: conversation.peerDisplayName } : {}), ...(conversation?.archived ? { archived: true as const } : {}) } };
+    return { kind: "conversation", conversation: { id: conversation?.id ?? channelId, name: conversation?.name ?? "", type: conversation?.type ?? "channel", ...(conversation?.peerDisplayName ? { peerDisplayName: conversation.peerDisplayName } : {}), ...(conversation?.archived ? { archived: true as const } : {}), ...(conversation?.loungeAgent ? { loungeAgent: conversation.loungeAgent } : {}) } };
   };
   return shown.map(({ item, version, current, pinned }) => ({
     id: asArtifactId(item.id),

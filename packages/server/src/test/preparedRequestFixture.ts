@@ -21,7 +21,7 @@ import { getDb } from "../db/index";
 import { actionCards, channels, featureFlagRules, featureFlags, messages } from "../db/schema";
 import * as channelService from "../services/channelService";
 import * as serverService from "../services/serverService";
-import { setOwnerRouteDispatcherForTest, type OwnerRouteDispatcher } from "../services/assistantOwnerActionCards";
+import { setOwnerRouteDispatcherForTest, type OwnerRouteDispatcher } from "../services/ownerRouteDispatch";
 import { setDelegableCardRegistryForTest } from "../services/delegableCardRegistry";
 import type { DelegableCardRoute, DelegableRouteKey } from "../services/delegableCardRoutes";
 import type { DelegableSummaryTemplate, DelegableViewer } from "../services/delegableSummaryTemplates";
@@ -108,6 +108,8 @@ export const TEST_ROUTES: Record<string, DelegableCardRoute> = {
     paramsSchema: z.strictObject({ id: z.uuid() }),
     bodySchema: z.strictObject({}),
     permission: "archiveChannels",
+    // The route's fixed sentence for it ("Only admins can archive channels"): shown on the card.
+    shownRefusalCodes: ["channel_archive_forbidden"],
     operation: {
       name: "channel:archive",
       argsSchema: z.strictObject({ channel: z.string().min(1) }),

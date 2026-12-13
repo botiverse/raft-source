@@ -175,7 +175,7 @@ test("C12 convert to joint before a lazy task's conversation exists: the first u
   assert.equal(lazy.ownConversation, true);
   assert.equal(lazy.conversationChannelId, null, "no conversation before the conversion");
 
-  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: server.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   const completed = await runChannelConversionJob(job.id);
   assert.equal(completed.status, "done");
   const [parentProjection] = await db
@@ -439,7 +439,7 @@ async function seedConvertedHistoricalDiscussion(
   const earlier = await createMessage(opened.conversationChannelId, "user", hostOwner.id, "said before the conversion");
   await beforeConversion?.({ hostServer, hostLocalChannel: channel, conversationChannelId: opened.conversationChannelId });
 
-  const job = await startChannelToJointConversion({ serverId: hostServer.id, sourceChannelId: channel.id, createdByUserId: hostOwner.id });
+  const job = await startChannelToJointConversion({ serverId: hostServer.id, sourceChannelId: channel.id, createdByUserId: hostOwner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
   const sent = await inviteServerToJointChannel({
     localChannelId: channel.id,

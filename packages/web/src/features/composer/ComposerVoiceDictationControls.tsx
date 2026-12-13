@@ -8,9 +8,11 @@ import {
   PopoverArrow,
   PopoverContent,
 } from "@botiverse/raft-ui";
+import { labelWithShortcut } from "../../components/ui/LabelWithShortcut";
 import Tooltip from "../../components/ui/Tooltip";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
+import { useShortcutBinding } from "../shortcuts/useShortcutBinding";
 import type { VoiceDictationPhase } from "./voiceDictationController";
 import type { VoiceDictationGestureMode } from "./voiceDictationGesture";
 import {
@@ -31,6 +33,8 @@ export interface ComposerVoiceDictationControlsProps {
   quotaExhausted?: boolean;
   /** ISO reset timestamp shown in the disabled mic button's hover tooltip. */
   quotaResetsAt?: string;
+  onPointerEnter?: () => void;
+  onFocus?: () => void;
   onPointerDown: (e: PointerEvent<HTMLButtonElement>) => void;
   onPointerUp: (e: PointerEvent<HTMLButtonElement>) => void;
   onPointerCancel: (e: PointerEvent<HTMLButtonElement>) => void;
@@ -45,26 +49,28 @@ export interface ComposerVoiceDictationControlsProps {
 const MIC_ICON_SIZE = 18;
 
 const IDLE_BUTTON_CLASS = "size-8 rounded-chip [&_svg:not([class*='size-'])]:size-4.5 md:pointer-fine:size-(--bar-button-size) md:pointer-fine:rounded-(--bar-button-radius)";
+const SPINNING_BUTTON_CLASS = "size-8 overflow-visible rounded-full [&_svg:not([class*='size-'])]:size-4.5 md:pointer-fine:size-(--bar-button-size)";
 const ACTIVE_BUTTON_CLASS = "size-8 overflow-visible rounded-full hover:bg-transparent active:bg-transparent md:pointer-fine:size-(--bar-button-size)";
 
 /**
  * Single-button composer toolbar control for streaming voice dictation
- * (#raft-feature-flag:#24, Kirby design spec msg=da8249f9 + msg=8bbee671 + msg=a52e6c28):
+ * (#raft-feature-flag:#24, #proj-mobile:#532, #wg-live:#58):
  *
- * - One persistent `<Button>` DOM element across `idle -> starting -> listening -> idle`
+ * - One persistent `<Button>` DOM element across `idle -> starting -> listening -> finishing -> idle`
  *   so pointer capture and focus survive press-and-hold transitions cleanly.
  * - Idle: quiet ghost `Mic` icon button matching Attach / Expand.
- * - Starting (click -> mic live): switches to the active Raft-yellow circle immediately
- *   with a flat, still outer halo (`scale(1.143)`, opacity `0.25`) so the user gets
- *   zero-wait feedback while seeing audio capture hasn't started picking up sound yet.
- * - Listening: the yellow outer halo tracks speech volume (`0–6 px` outward expansion,
- *   opacity `0.25–0.60`, fast ~60 ms attack / smooth ~250 ms release via controller
- *   envelope smoothing), stays still below the noise floor, and renders a fixed static
- *   ring under `prefers-reduced-motion: reduce`.
- * - Non-blocking stop: clicking stop returns immediately to idle while final refinement
- *   settles silently in the background (no blocking "Finishing…" spinner).
- * - Press-and-hold mode: non-modal floating `<Popover>` above the Mic shows the live
- *   recording dot, "Release to stop", and elapsed clock (`0:04`).
+ * - Starting (click -> mic live, including lazy engine load): neutral thin spinner ring
+ *   around the `Mic` icon (no yellow circle, no volume halo, no premature hold red dot) so
+ *   users do not speak before the mic stream opens; static ring under `prefers-reduced-motion`.
+ * - Listening: active Raft-yellow circle with volume-reactive outer halo (`0–6 px` outward
+ *   expansion, opacity `0.25–0.60`, fast ~60 ms attack / smooth ~250 ms release via controller
+ *   envelope smoothing), static ring under `prefers-reduced-motion: reduce`.
+ * - Finishing (stopped -> awaiting final/refined text while provisional underline is active):
+ *   same neutral thin spinner ring around the `Mic` icon (no yellow circle or halo); remains
+ *   strictly non-blocking so users can edit, send, or tap again to restart immediately, and
+ *   exits on the exact same state update that clears the dashed composing underline.
+ * - Press-and-hold mode: non-modal floating `<Popover>` above the Mic opens once `listening`
+ *   begins, showing the live recording dot, "Release to stop", and elapsed clock (`0:00`).
  */
 export function ComposerVoiceDictationControls({
   phase,
@@ -73,6 +79,8 @@ export function ComposerVoiceDictationControls({
   elapsedMs,
   quotaExhausted = false,
   quotaResetsAt,
+  onPointerEnter,
+  onFocus,
   onPointerDown,
   onPointerUp,
   onPointerCancel,
@@ -83,42 +91,57 @@ export function ComposerVoiceDictationControls({
   const { options: timeOptions } = useTimeFormatter();
   const [buttonEl, setButtonEl] = useState<HTMLButtonElement | null>(null);
   const reducedMotion = useMediaQuery("(prefers-reduced-motion: reduce)");
+  const dictationShortcut = useShortcutBinding("voice-dictation");
+  const shortcutCombo = dictationShortcut.combos[0];
 
   const isStarting = phase === "starting";
   const isListening = phase === "listening";
+  const isFinishing = phase === "finishing";
   const isActive = isStarting || isListening;
+  const isSpinning = isStarting || isFinishing;
   const isHolding = isActive && gestureMode === "holding";
+  const isHoldingListening = isListening && gestureMode === "holding";
   const isDisabled = !isActive && quotaExhausted;
 
   const startLabel = formatMessage({ id: "message.composer.dictation.start" });
   const stopLabel = formatMessage({ id: "message.composer.dictation.stop" });
   const stopTooltip = formatMessage({ id: "message.composer.dictation.stopTooltip" });
+  const startingLabel = formatMessage({ id: "message.composer.dictation.starting" });
   const listeningLabel = formatMessage({ id: "message.composer.dictation.listening" });
+  const finishingLabel = formatMessage({ id: "message.composer.dictation.finishing" });
   const releaseToStopLabel = formatMessage({ id: "message.composer.dictation.releaseToStop" });
 
   // Screen-reader phase announcements only.
-  const announcement = isHolding
-    ? releaseToStopLabel
-    : isActive
-      ? listeningLabel
-      : "";
+  const announcement = isStarting
+    ? startingLabel
+    : isHoldingListening
+      ? releaseToStopLabel
+      : isListening
+        ? listeningLabel
+        : isFinishing
+          ? finishingLabel
+          : "";
 
-  const buttonClassName = isActive
+  const buttonClassName = isListening
     ? ACTIVE_BUTTON_CLASS
-    : isDisabled
-      ? `${IDLE_BUTTON_CLASS} cursor-not-allowed`
-      : IDLE_BUTTON_CLASS;
+    : isSpinning
+      ? (isDisabled ? `${SPINNING_BUTTON_CLASS} cursor-not-allowed` : SPINNING_BUTTON_CLASS)
+      : isDisabled
+        ? `${IDLE_BUTTON_CLASS} cursor-not-allowed`
+        : IDLE_BUTTON_CLASS;
   const buttonLabel = isActive ? stopLabel : startLabel;
-  const tooltipContent = isActive
-    ? stopTooltip
-    : isDisabled
-      ? voiceDictationQuotaExhaustedTooltip(quotaResetsAt, intl, timeOptions)
-      : startLabel;
+  const tooltipContent = isStarting
+    ? startingLabel
+    : isListening
+      ? (shortcutCombo ? labelWithShortcut(stopTooltip, shortcutCombo, formatMessage) : stopTooltip)
+      : isDisabled
+        ? voiceDictationQuotaExhaustedTooltip(quotaResetsAt, intl, timeOptions)
+        : isFinishing
+          ? finishingLabel
+          : (shortcutCombo ? labelWithShortcut(startLabel, shortcutCombo, formatMessage) : startLabel);
 
-  // Keep the halo flat and still during `starting` until mic capture is live.
-  const haloLevel = isListening ? audioLevel : 0;
-  const haloScale = dictationHaloScale(haloLevel, reducedMotion);
-  const haloOpacity = dictationHaloOpacity(haloLevel, reducedMotion);
+  const haloScale = dictationHaloScale(audioLevel, reducedMotion);
+  const haloOpacity = dictationHaloOpacity(audioLevel, reducedMotion);
 
   return (
     <div
@@ -140,15 +163,18 @@ export function ComposerVoiceDictationControls({
           className={buttonClassName}
           disabled={isDisabled}
           focusableWhenDisabled
+          onPointerEnter={isDisabled ? undefined : onPointerEnter}
+          onFocus={isDisabled ? undefined : onFocus}
           onPointerDown={isDisabled ? undefined : onPointerDown}
           onPointerUp={isDisabled ? undefined : onPointerUp}
           onPointerCancel={isDisabled ? undefined : onPointerCancel}
           onClick={isDisabled ? undefined : onClick}
           data-testid="composer-voice-dictation-button"
           aria-label={buttonLabel}
+          aria-keyshortcuts={!isDisabled && dictationShortcut.ariaKeyShortcuts ? dictationShortcut.ariaKeyShortcuts : undefined}
           aria-pressed={isActive}
         >
-          {isActive ? (
+          {isListening ? (
             <span className="relative flex size-7 items-center justify-center">
               <span
                 aria-hidden="true"
@@ -165,13 +191,46 @@ export function ComposerVoiceDictationControls({
                 <Mic size={MIC_ICON_SIZE} aria-hidden="true" />
               </span>
             </span>
+          ) : isSpinning ? (
+            <span className="relative flex size-7 items-center justify-center">
+              <Mic size={MIC_ICON_SIZE} aria-hidden="true" />
+              <svg
+                viewBox="0 0 28 28"
+                aria-hidden="true"
+                data-testid="composer-voice-dictation-spinner"
+                data-reduced-motion={reducedMotion ? "true" : "false"}
+                className={reducedMotion
+                  ? "pointer-events-none absolute inset-0 size-7"
+                  : "pointer-events-none absolute inset-0 size-7 animate-spin motion-reduce:animate-none"}
+              >
+                <circle
+                  cx="14"
+                  cy="14"
+                  r="12.75"
+                  fill="none"
+                  strokeWidth="1.5"
+                  className="stroke-line-hairline"
+                />
+                <circle
+                  cx="14"
+                  cy="14"
+                  r="12.75"
+                  fill="none"
+                  strokeWidth="1.5"
+                  strokeLinecap="round"
+                  strokeDasharray="21 80"
+                  transform="rotate(-90 14 14)"
+                  className="stroke-foreground-muted"
+                />
+              </svg>
+            </span>
           ) : (
             <Mic size={MIC_ICON_SIZE} aria-hidden="true" />
           )}
         </Button>
       </Tooltip>
 
-      <Popover open={isHolding} modal={false}>
+      <Popover open={isHoldingListening} modal={false}>
         <PopoverContent
           anchor={buttonEl}
           side="top"

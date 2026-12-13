@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   AppProfileValidationError,
+  normalizeAppDataAccessSummary,
   normalizeAppExamples,
   normalizeAppPrivacyPolicyUrl,
+  normalizeAppSummary,
   normalizeAppSupportUrl,
 } from "./appProfile";
 import { refusalSentenceProblem } from "./refusal";
@@ -117,9 +119,57 @@ it("every refusal is a sentence the server may send as a refusal's error", () =>
     () => normalizeAppExamples(["\u200B"]),
     () => normalizeAppPrivacyPolicyUrl(`https://x.test/${"é".repeat(600)}`),
     () => normalizeAppSupportUrl("a\u0085b@x.test"),
+    () => normalizeAppSummary(1),
+    () => normalizeAppSummary("a\nb"),
+    () => normalizeAppSummary("x".repeat(121)),
+    () => normalizeAppSummary("\u200B"),
+    () => normalizeAppDataAccessSummary(1),
+    () => normalizeAppDataAccessSummary("a\u0000b"),
+    () => normalizeAppDataAccessSummary("x".repeat(501)),
+    () => normalizeAppDataAccessSummary("\u200B"),
   ];
   for (const refusal of refusals) {
     const { message } = problemOf(refusal);
     expect(refusalSentenceProblem(message), message).toBeNull();
   }
+});
+
+describe("normalizeAppSummary", () => {
+  it("keeps one trimmed line of at most 120 characters, counted in code points, and clears on empty", () => {
+    expect(normalizeAppSummary("  Runs team retros.  ")).toBe("Runs team retros.");
+    expect(normalizeAppSummary("💬".repeat(120))).toBe("💬".repeat(120));
+    expect(normalizeAppSummary("")).toBeNull();
+    expect(normalizeAppSummary("   ")).toBeNull();
+    expect(normalizeAppSummary(null)).toBeNull();
+    expect(normalizeAppSummary(undefined)).toBeNull();
+  });
+
+  it("refuses more than one line, control characters, too long, nothing visible, and anything but text", () => {
+    for (const bad of ["a\nb", "a\rb", "a\tb", "a\u0085b", "a\u2028b", "a\u2029b", "a\u007Fb"]) {
+      expect(problemOf(() => normalizeAppSummary(bad)).problem, JSON.stringify(bad)).toBe("not_one_line");
+    }
+    expect(problemOf(() => normalizeAppSummary("x".repeat(121))).problem).toBe("too_long");
+    expect(problemOf(() => normalizeAppSummary("\u200B\u200D")).problem).toBe("blank");
+    expect(problemOf(() => normalizeAppSummary(42)).problem).toBe("not_text");
+    expect(problemOf(() => normalizeAppSummary(42)).field).toBe("summary");
+  });
+});
+
+describe("normalizeAppDataAccessSummary", () => {
+  it("keeps its lines, each break stored as \\n, trimmed, at most 500 characters, and clears on empty", () => {
+    expect(normalizeAppDataAccessSummary(" Keeps notes.\r\nDeletes them after 30 days.\u2028Never sells them. "))
+      .toBe("Keeps notes.\nDeletes them after 30 days.\nNever sells them.");
+    expect(normalizeAppDataAccessSummary("中".repeat(500))).toBe("中".repeat(500));
+    expect(normalizeAppDataAccessSummary("")).toBeNull();
+    expect(normalizeAppDataAccessSummary(null)).toBeNull();
+  });
+
+  it("refuses other control characters, too long, nothing visible, and anything but text", () => {
+    for (const bad of ["a\u0000b", "a\tb", "a\u0007b", "a\u009Fb"]) {
+      expect(problemOf(() => normalizeAppDataAccessSummary(bad)).problem, JSON.stringify(bad)).toBe("control_character");
+    }
+    expect(problemOf(() => normalizeAppDataAccessSummary("x".repeat(501))).problem).toBe("too_long");
+    expect(problemOf(() => normalizeAppDataAccessSummary("\u200B")).problem).toBe("blank");
+    expect(problemOf(() => normalizeAppDataAccessSummary(["x"])).problem).toBe("not_text");
+  });
 });

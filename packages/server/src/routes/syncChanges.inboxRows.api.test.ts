@@ -15,7 +15,7 @@ import { createMessage } from "../services/messageService";
 import { SYNC_INBOX_ROWS_FEATURE_FLAG_KEY, SYNC_INBOX_STAGING_HELD_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { parseSyncChangesCursor } from "../services/syncChanges";
 import {
-  __setSyncInboxCapsForTests, __setSyncInboxSourceStatesForTests, __setSyncInboxTargetLatestForTests, SYNC_INBOX_HELD_RETRY_MS, SYNC_INBOX_HOLD_MS, SYNC_INBOX_ROWS_PER_PULL,
+  __setSyncInboxCapsForTests, __setSyncInboxSourceStatesForTests, __setSyncInboxTargetLatestForTests, SYNC_INBOX_HELD_RETRY_MS, SYNC_INBOX_HOLD_MS, SYNC_INBOX_ROWS_PER_PULL, SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS,
   __setSyncInboxHoldMsForTests, withSyncInboxRows, type SyncInboxRowsReader,
 } from "../services/syncInboxRows";
 import { readSyncChanges } from "../services/syncChanges";
@@ -481,7 +481,7 @@ test("Done before the read model applied it: the stale row is a delete, and the 
   ]);
 });
 
-test("a failed row read does not fail the pull: the log's changes as before, m unchanged, no inbox_row", async ({ seed, db, http }) => {
+test("a failed row read holds the whole cursor: a Done logged meanwhile is delivered once the rows read again", async ({ seed, db, http }) => {
   const owner = await seed.human();
   const peer = await seed.human();
   const server = await seed.server({ owner, members: [peer] });
@@ -489,14 +489,72 @@ test("a failed row read does not fail the pull: the log's changes as before, m u
   const client = http.as(owner, server);
   await flagOn(db);
   const start = await sync(client);
-  const message = await seed.message({ channel, author: peer, content: "news" });
-  await setReadCursor(db, owner.id, channel.id, Number(message.seq));
-  const result = await pullWith(owner, server.id, start.cursor, async () => { throw new Error("rw overloaded"); });
-  assert.equal(result.stats.failed, true);
-  assert.equal(result.inboxReset, null);
-  assert.deepEqual(messagePosition(result.cursor), messagePosition(start.cursor), "nothing skipped: the position stays");
-  assert.ok(result.changes.some((change) => change.entity === "conversation" && change.id === channel.id), "the conversation change still goes");
-  assert.equal(result.changes.filter((change) => change.entity === "inbox_row").length, 0);
+  const latest = await seed.message({ channel, author: peer, content: "news, then Done" });
+  await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId: channel.id, doneAt: new Date() });
+  const failed = await pullWith(owner, server.id, start.cursor, async () => { throw new Error("rw overloaded"); });
+  assert.equal(failed.stats.failed, true);
+  assert.equal(failed.inboxReset, null);
+  assert.equal(failed.cursor, start.cursor, "held: neither the log part nor the message position moves");
+  assert.deepEqual(failed.changes, [], "nothing of the log goes while the rows cannot be read");
+  assert.equal(failed.hasMore, false);
+  assert.equal(failed.retryAfterMs, SYNC_INBOX_HELD_RETRY_MS);
+
+  // The rows read again: the Done comes as its delete.
+  const recovered = await sync(client, failed.cursor);
+  assert.deepEqual(rowsOf(recovered, channel.id).map(({ seq: _seq, ...rest }) => rest), [
+    { entity: "inbox_row", id: channel.id, op: "delete", position: String(latest.seq), reason: "done" },
+  ]);
+});
+
+test("a failed row read holding back no log change: the cursor is held, with a slow retry, not every 2 s", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const channel = await seed.channel({ server, members: [owner, peer] });
+  const client = http.as(owner, server);
+  await flagOn(db);
+  const start = await sync(client);
+  await seed.message({ channel, author: peer, content: "news, nothing logged" });
+  // Only the message arm has work: no log change after the cursor.
+  await db.execute(sql`DELETE FROM change_log WHERE seq > ${parseSyncChangesCursor(start.cursor)!.seq.toString()}::bigint`);
+  const failing: SyncInboxRowsReader = async () => { throw new Error("rw down"); };
+  const failed = await pullWith(owner, server.id, start.cursor, failing);
+  assert.equal(failed.stats.failed, true, "control: the rows read was made and failed");
+  assert.equal(failed.inboxReset, null);
+  assert.equal(failed.cursor, start.cursor, "held: neither the log part nor the message position moves");
+  assert.deepEqual(failed.changes, []);
+  assert.equal(failed.retryAfterMs, SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS, "nothing waits: pull slowly while the read model is in trouble");
+  assert.ok(SYNC_INBOX_ROWS_UNAVAILABLE_RETRY_MS >= 15_000);
+
+  // The same pull with a log change waiting: the fast retry (the hold bounds it).
+  await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId: channel.id, doneAt: new Date() });
+  const waiting = await pullWith(owner, server.id, start.cursor, failing);
+  assert.equal(waiting.cursor, start.cursor);
+  assert.equal(waiting.retryAfterMs, SYNC_INBOX_HELD_RETRY_MS);
+});
+
+test("a row read failing past the hold: inboxReset rows_unavailable, the log goes on, a fresh message position", async ({ seed, db, http }) => {
+  const owner = await seed.human();
+  const peer = await seed.human();
+  const server = await seed.server({ owner, members: [peer] });
+  const channel = await seed.channel({ server, members: [owner, peer] });
+  const client = http.as(owner, server);
+  await flagOn(db);
+  const start = await sync(client);
+  await seed.message({ channel, author: peer, content: "news" });
+  await db.insert(userChannelInboxStates).values({ userId: owner.id, channelId: channel.id, doneAt: new Date() });
+  const failing: SyncInboxRowsReader = async () => { throw new Error("rw down"); };
+  const held = await pullWith(owner, server.id, start.cursor, failing);
+  assert.equal(held.cursor, start.cursor, "control: fresh changes are held");
+
+  // The oldest change the hold keeps back is older than the hold.
+  await db.execute(sql`UPDATE change_log SET created_at = now() - interval '40 seconds' WHERE seq > ${parseSyncChangesCursor(start.cursor)!.seq.toString()}::bigint`);
+  const reset = await pullWith(owner, server.id, start.cursor, failing);
+  assert.deepEqual(reset.inboxReset, { reason: "rows_unavailable", snapshots: ["inbox"] });
+  assert.equal(reset.retryAfterMs, SYNC_INBOX_HELD_RETRY_MS, "the snapshot reads the same read model: after a delay");
+  assert.ok(reset.changes.some((change) => change.entity === "conversation" && change.id === channel.id), "the log's changes go, as without the capability");
+  assert.ok(parseSyncChangesCursor(reset.cursor)!.seq > parseSyncChangesCursor(start.cursor)!.seq, "the log part moves on");
+  assert.ok(messagePosition(reset.cursor)!.seq > messagePosition(start.cursor)!.seq, "a minted message position");
 });
 
 test("too_many counts the walk's messages of this server only, not other servers'", async ({ seed, db, http }) => {

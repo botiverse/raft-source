@@ -22,13 +22,16 @@
 // One list sends itself rather than a ping: the person's places on a server
 // (`rail_places:updated` on their own room, with the list and its version),
 // applied as it comes (railPlacesStore). An App installed or removed there
-// (permission-updates:changed) reads them again too.
+// (permission-updates:changed), or any change to the Apps one may put in them
+// (rail_places:apps_changed: an App paused, resumed, its homepage, name or
+// icon), reads them again too.
 import {
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   JOINT_INVITES_CHANGED_EVENT,
   LIST_CHANGED_EVENTS,
   PERMISSION_UPDATES_CHANGED_EVENT,
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
+  RAIL_PLACE_APPS_CHANGED_EVENT,
   SEAT_JOIN_BLOCKS_CHANGED_EVENT,
   SERVER_FEATURES_CHANGED_SOCKET_EVENT,
   TO_ANSWER_CHANGED_SOCKET_EVENT,
@@ -38,7 +41,7 @@ import { notifyAppPermissionUpdatesChanged } from "../components/layout/useAppPe
 import { notifyPendingJointInvitesChanged } from "../components/layout/usePendingJointInvites";
 import { notifySeatJoinBlocksChanged } from "../components/layout/useSeatJoinBlocks";
 import { createCoalescedRefresh } from "../utils/coalescedRefresh";
-import { applyRailPlacesUpdated, requestRailPlacesReload } from "./railPlacesStore";
+import { applyMobilePlacesUpdated, applyRailPlacesUpdated, requestRailPlacesReload } from "./railPlacesStore";
 import { applyToAnswerChanged, parseToAnswerChanged, requestToAnswerRefetch } from "./toAnswerStore";
 import type { CoalescedRefresh } from "../utils/coalescedRefresh";
 import type { SocketBinding } from "./socketBridge";
@@ -46,8 +49,11 @@ import type { SocketBinding } from "./socketBridge";
 /** The person's places on a server changed, on any of their clients: the event carries the list. */
 export const RAIL_PLACES_UPDATED_EVENT = "rail_places:updated";
 
+/** The person's phone-and-tablet list or bar count changed (kept for the Apps page inside the mobile App). */
+export const MOBILE_PLACES_UPDATED_EVENT = "mobile_places:updated";
+
 /** Every event listChangedSocketBindings binds (socketBridge MAIN_LAYOUT_SOCKET_EVENT_NAMES). */
-export const LIST_SOCKET_EVENTS = [...LIST_CHANGED_EVENTS, RAIL_PLACES_UPDATED_EVENT, TO_ANSWER_CHANGED_SOCKET_EVENT] as const;
+export const LIST_SOCKET_EVENTS = [...LIST_CHANGED_EVENTS, RAIL_PLACES_UPDATED_EVENT, MOBILE_PLACES_UPDATED_EVENT, TO_ANSWER_CHANGED_SOCKET_EVENT] as const;
 
 /** Pings for one list and server inside this window make one read. */
 export const LIST_CHANGED_COALESCE_MS = 100;
@@ -61,6 +67,8 @@ const NOTIFY: Record<ListChangedEventName, (serverId: string) => void> = {
   },
   [JOINT_INVITES_CHANGED_EVENT]: notifyPendingJointInvitesChanged,
   [SEAT_JOIN_BLOCKS_CHANGED_EVENT]: notifySeatJoinBlocksChanged,
+  // The Apps one may put in one's places here may have changed: read the places again (the server shown only).
+  [RAIL_PLACE_APPS_CHANGED_EVENT]: requestRailPlacesReload,
 };
 
 /** Flags whose value changes what a list's server read returns. */
@@ -90,9 +98,10 @@ function requestListRead(event: ListChangedEventName, serverId: string): void {
  * The socket bindings: each ping asks its list's hook to read again, and a
  * flag change naming a gating flag asks the list it gates.
  */
-export function listChangedSocketBindings(): Array<SocketBinding & { event: ListChangedEventName | typeof SERVER_FEATURES_CHANGED_SOCKET_EVENT | typeof RAIL_PLACES_UPDATED_EVENT | typeof TO_ANSWER_CHANGED_SOCKET_EVENT }> {
+export function listChangedSocketBindings(): Array<SocketBinding & { event: ListChangedEventName | typeof SERVER_FEATURES_CHANGED_SOCKET_EVENT | typeof RAIL_PLACES_UPDATED_EVENT | typeof MOBILE_PLACES_UPDATED_EVENT | typeof TO_ANSWER_CHANGED_SOCKET_EVENT }> {
   return [
     { event: RAIL_PLACES_UPDATED_EVENT, handler: applyRailPlacesUpdated },
+    { event: MOBILE_PLACES_UPDATED_EVENT, handler: applyMobilePlacesUpdated },
     {
       event: TO_ANSWER_CHANGED_SOCKET_EVENT,
       handler: (payload: unknown) => {
@@ -120,7 +129,10 @@ export function listChangedSocketBindings(): Array<SocketBinding & { event: List
   ];
 }
 
-/** After a reconnect's rooms:joined: each list of this server, once. */
+/**
+ * After a reconnect's rooms:joined: each list of this server, once, the places included (one read however many
+ * ask: reloadRailPlaces), which the Apps page inside the mobile App needs, as it reads no sidebar order of its own.
+ */
 export function requestListsAfterReconnect(serverId: string | null | undefined): void {
   if (!serverId) return;
   for (const event of LIST_CHANGED_EVENTS) requestListRead(event, serverId);

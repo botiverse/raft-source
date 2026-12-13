@@ -79,13 +79,13 @@ const notNewer = (a: string, b: string) => {
   return at === -1 || x![at]! < y![at]!;
 };
 
-test("Porthole is 0.23.0, and the web that mounts the frames is not ahead of what it bundles", () => {
+test("Porthole is 0.24.1, and the web that mounts the frames is not ahead of what it bundles", () => {
   const manifest = json("package.json");
   const pinned: string = manifest.dependencies["@botiverse/porthole"];
-  assert.equal(pinned, "0.23.0");
+  assert.equal(pinned, "0.24.1");
   const installed = json("node_modules/@botiverse/porthole/package.json");
   assert.equal(installed.name, "@botiverse/porthole");
-  assert.equal(installed.version, "0.23.0");
+  assert.equal(installed.version, "0.24.1");
   const web: string = json("../web/package.json").dependencies["@botiverse/porthole"];
   assert.match(web, /^\d+\.\d+\.\d+$/, "the web pins an exact version");
   if (notNewer(web, pinned)) return;
@@ -115,7 +115,7 @@ test("Raft's door is under Porthole's DOOR_PATH, where the host takes a door fro
   assert.doesNotMatch(ARTIFACT_CONTENT_DOOR_PATH.slice(DOOR_PATH.length), /^[a-z2-7]{16}$/);
 });
 
-test("a workspace frame runs Porthole 0.23.0's runtime, comments in its plan; the Worker bundles 0.23.0 only", async (t) => {
+test("a workspace frame runs Porthole 0.24.1's runtime, comments in its plan; the Worker bundles 0.24.1 only", async (t) => {
   const app = await startRaftContent();
   t.after(() => app.close());
   const published = await app.publish({ "index.html": `<!doctype html><title>t</title><h1>Decision sheet</h1>` });
@@ -145,11 +145,11 @@ test("a workspace frame runs Porthole 0.23.0's runtime, comments in its plan; th
   const workspace = await runtimeOf();
   const parts = workspace.composedRuntime(shellPlan(raftDisplays.guideConfig("artifact", "served"))).split("__PLAN__");
   assert.equal(parts.length, 2);
-  for (const part of parts) assert.ok(body.includes(part), "0.23.0's composed runtime, around the plan");
-  assert.ok(body.includes(workspace.USE_RUNTIME), "0.23.0's capability runtime");
+  for (const part of parts) assert.ok(body.includes(part), "0.24.1's composed runtime, around the plan");
+  assert.ok(body.includes(workspace.USE_RUNTIME), "0.24.1's capability runtime");
 
-  // The Worker as wrangler bundled it: Porthole's modules, every one 0.23.0's.
+  // The Worker as wrangler bundled it: Porthole's modules, every one 0.24.1's.
   const bundled = bundledPortholeModules();
   assert.ok(bundled.some((path) => path.endsWith("@botiverse/porthole/dist/shell/runtime.js")), "Porthole's shell runtime in the bundle");
-  assert.ok(bundled.every((path) => path.includes("/@botiverse+porthole@0.23.0")), `only 0.23.0's modules: ${bundled.filter((path) => !path.includes("/@botiverse+porthole@0.23.0"))}`);
+  assert.ok(bundled.every((path) => path.includes("/@botiverse+porthole@0.24.1")), `only 0.24.1's modules: ${bundled.filter((path) => !path.includes("/@botiverse+porthole@0.24.1"))}`);
 });

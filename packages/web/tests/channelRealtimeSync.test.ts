@@ -168,6 +168,7 @@ test("installed recovery persists lastSeq on pagehide but not beforeunload", asy
     reconnectSocket: () => undefined,
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   });
   try {
     window.dispatchEvent(new window.Event("beforeunload"));
@@ -557,6 +558,7 @@ test("thread updated socket event promotes followed-thread activity independentl
       latestActivitySenderType: "user",
       latestActivitySenderId: "user-other",
       latestActivityMessageId: "parent-1",
+      latestActivitySeq: "10",
       firstUnreadMessageId: null,
       firstMentionMessageId: null,
       replyCount: 1,
@@ -614,8 +616,8 @@ test("thread updated socket event promotes followed-thread activity independentl
   const inboxThread = useInboxStore.getState().items.find((item) => item.kind === "thread");
   assert.equal(inboxThread?.latestActivityMessageId, "reply-muted");
   assert.equal(inboxThread?.replyCount, 2);
-  assert.equal(inboxRefreshes, 1);
-  assert.deepEqual(triggers, ["thread_reply"], "the refresh names its event");
+  assert.equal(inboxRefreshes, 0, "applied in place by the per-row position rule: no list re-read");
+  assert.deepEqual(triggers, []);
 });
 
 test("message:new socket event promotes followed-thread activity independently from parent mute", async () => {
@@ -656,6 +658,7 @@ test("message:new socket event promotes followed-thread activity independently f
       latestActivitySenderType: "user",
       latestActivitySenderId: "user-other",
       latestActivityMessageId: "parent-1",
+      latestActivitySeq: "9",
       firstUnreadMessageId: null,
       firstMentionMessageId: null,
       replyCount: 1,
@@ -709,8 +712,8 @@ test("message:new socket event promotes followed-thread activity independently f
   assert.deepEqual(useChannelStore.getState().channelActivity, {
     "thread-muted": "2026-07-07T00:05:00.000Z",
   });
-  assert.equal(inboxRefreshes, 1);
-  assert.deepEqual(triggers, ["message_new"], "the refresh names its event");
+  assert.equal(inboxRefreshes, 0, "applied in place by the per-row position rule: no list re-read");
+  assert.deepEqual(triggers, []);
   assert.equal(useMessageStore.getState().channelMessages["thread-muted"]?.[0]?.id, "reply-boundary");
 });
 

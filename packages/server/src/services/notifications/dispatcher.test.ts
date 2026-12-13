@@ -38,7 +38,14 @@ import { runWithTraceSpan } from "../../tracing/semanticTrace";
 import { FcmDeliveryError, type FcmDeliveryInput, type FcmDeliveryResult } from "../fcmPushProvider";
 import { recordInboxNotificationFacts, type InboxNotificationFactInput } from "../inboxNotificationService";
 import { ensureFamilyRevokeCapability, revokePushFamilyByCapability, upsertPushRegistration } from "../pushService";
-import { __resetNotificationBadgesForTests, __setNotificationBadgeLoaderForTests } from "./badge";
+import {
+  __resetNotificationBadgesForTests,
+  __setNotificationBadgeClockForTests,
+  __setNotificationBadgeLoaderForTests,
+  __setNotificationBadgeRecheckSleepForTests,
+  type BadgeTrigger,
+} from "./badge";
+import { __resetBadgeEventsForTests, __setBadgeEventsRuntimeForTests } from "./badgeEvents";
 import {
   NOTIFICATION_EXTERNAL_CONCURRENCY,
   __resetNotificationDispatchRuntimeForTests,
@@ -47,15 +54,18 @@ import {
   drainMobileDeferrals,
   drainNotificationOutbox,
   drainNotificationRows,
+  NOTIFICATION_CLAIM_BATCH,
   __resetNotificationSendLedgerForTests,
   claimNotificationSend,
   __setNotificationSweepLockHeldElsewhereForTests,
   __resetNotificationSweepStatusOffsetForTests,
   registerNotificationSocketServer,
+  scheduleNotificationDrain,
   startNotificationDispatcher,
   sweepNotificationOutbox,
 } from "./dispatcher";
 import type { NotificationNoticePayload } from "./envelope";
+import { notifyLocalNotificationDrainWake, setNotificationDrainWakePublisher } from "./drainWakeBus";
 import { enqueueNotificationRows, enqueueNotificationsForFacts, type NotificationEnqueueRow } from "./enqueue";
 import { __resetNotificationPresenceForTests, recordPresenceActivity } from "./presence";
 import { clearPushDeliverySampleCache } from "./pushDeliverySampling";
@@ -105,6 +115,8 @@ let badgeValue: number | "unavailable" = 3;
 let badgeLoads = 0;
 let badgeServerId: string | null = null;
 let emits: Emit[] = [];
+/** `notification:badge` snapshots (badgeEvents.ts), kept apart from the notification emits. */
+let badgeEmits: Emit[] = [];
 let previousAppUrl: string | undefined;
 
 /**
@@ -114,7 +126,7 @@ let previousAppUrl: string | undefined;
  */
 let desktopAckers: string[] = ["default"];
 const fakeIo = {
-  to: (room: string) => ({ emit: (event: string, payload: unknown) => { emits.push({ room, event, payload }); } }),
+  to: (room: string) => ({ emit: (event: string, payload: unknown) => { (event === "notification:badge" ? badgeEmits : emits).push({ room, event, payload }); } }),
   // io.timeout(ms).to(rooms).emit(event, payload, ack): acks arrive (or not) after the emit.
   timeout: (ms: number) => ({
     to: (rooms: string | string[]) => ({
@@ -136,6 +148,7 @@ function installHarness(): void {
   webSends = [];
   webLookups = [];
   emits = [];
+  badgeEmits = [];
   badgeValue = 3;
   badgeServerId = null;
   desktopAckers = ["default"];
@@ -146,6 +159,7 @@ function installHarness(): void {
   process.env.APP_URL = APP_URL;
   __resetNotificationPresenceForTests();
   __resetNotificationBadgesForTests();
+  __setNotificationBadgeClockForTests(() => BADGE_COMPUTED_AT);
   __resetRetractionForTests();
   __setNotificationDispatchRuntimeForTests({
     schedule: (work) => { scheduled.push(work); },
@@ -159,7 +173,7 @@ function installHarness(): void {
     if (badgeValue === "unavailable") throw new Error("risingwave unavailable");
     const total = badgeValue;
     const holder = badgeServerId && serverIds.includes(badgeServerId) ? badgeServerId : serverIds[0];
-    return new Map(serverIds.map((serverId) => [serverId, serverId === holder ? total : 0]));
+    return new Map(serverIds.map((serverId) => [serverId, { count: serverId === holder ? total : 0, readSeq: serverId === holder ? BADGE_READ_SEQ : 0 }]));
   });
   __setApnsPushProviderForTests({ send: async (input) => { apnsCalls.push(input); return apnsBehavior(input); } });
   __setFcmPushProviderForTests({ send: async (input) => { fcmCalls.push(input); return fcmBehavior(input); } });
@@ -178,6 +192,10 @@ function installHarness(): void {
   });
   registerNotificationSocketServer(fakeIo);
 }
+
+/** The badge's version fields every push carries (badge contract §6), fixed for the asserts. */
+const BADGE_COMPUTED_AT = 1_764_300_000_000;
+const BADGE_READ_SEQ = 7;
 
 beforeEach(() => {
   installHarness();
@@ -414,6 +432,20 @@ test("a personal mention reaches every live registration of the user; muted ordi
   await recordInboxNotificationFacts([fact(f.owner.id, f.server.id, f.channel.id, f.message)]);
   assert.equal(scheduled.length, 0, "muted ordinary activity schedules no drain");
   assert.equal((await db.select().from(notificationOutbox)).length, before, "and writes no outbox row");
+});
+
+test("a queued quote-only notification reads the deleted target at dispatch", async ({ db }) => {
+  const f = await seedFixture();
+  const original = await f.post(f.channel.id, "synthetic quote sample");
+  const reply = await f.post(f.channel.id, `> synthetic quote sample\n> msg=${original.id}`);
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "quote-install" });
+  await enqueueNotificationRows([messageRow(f.owner.id, f.server.id, f.channel.id, reply)]);
+  await db.update(messages).set({ deletedAt: new Date(), content: "(deleted)" }).where(eq(messages.id, original.id));
+  await runScheduled();
+  assert.equal(alerts().length, 1);
+  const payload = JSON.stringify(apnsBody(alerts()[0]));
+  assert.ok(payload.includes("quoted message deleted"));
+  assert.ok(!payload.includes("synthetic quote sample"));
 });
 
 test("a fact on another server reaches a registration made under the first server", async ({ db }) => {
@@ -696,6 +728,13 @@ test("an Agent Lounge is titled by its agent's display name, never its `_lounge-
   const lateFrom = alerts().length;
   await enqueueAndDrain([messageRow(f.owner.id, f.server.id, lounge!.id, late)]);
   assert.equal(bodyOf("lounge-5", lateFrom).aps.alert?.title, "Tenny’s Lounge");
+
+  // A lounge still under its legacy `<agent>-lounge` name is one too (the agent_lounges row, not the name, #triage:#789).
+  await db.update(channels).set({ name: "tenny-lounge" }).where(eq(channels.id, lounge!.id));
+  const legacy = await f.post(lounge!.id, "old name");
+  const legacyFrom = alerts().length;
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, lounge!.id, legacy)]);
+  assert.equal(bodyOf("lounge-5", legacyFrom).aps.alert?.title, "Tenny’s Lounge");
 });
 
 test("a terminal APNs token error (410 BadDeviceToken) revokes the registration and the row records it", async ({ db }) => {
@@ -1040,7 +1079,14 @@ test("the presence plan picks the transports: active kinds only, else everything
   // Desktop in use: desktop only; the phone gets a badge sync (first time: the badge changed).
   let result = await deliver(() => recordPresenceActivity(f.owner.id, "desktop", { active: true, idleSeconds: 5 }, now()));
   assert.deepEqual([result.desktop, result.mobileSocket, result.web, result.alerts], [1, 1, 0, 0]);
-  assert.deepEqual(result.syncs, [{ aps: { "content-available": 1 }, type: "sync", badge: 3, serverBadge: 3 }]);
+  assert.deepEqual(result.syncs, [{ aps: { "content-available": 1 }, type: "sync", serverId: f.server.id, badge: 3, serverBadge: 3, computedAt: BADGE_COMPUTED_AT, readSeq: BADGE_READ_SEQ }]);
+  // The same badge goes to the person's own room as their full snapshot (badge contract §6), no second read.
+  const snapshot = badgeEmits.at(-1);
+  assert.equal(snapshot?.room, `user:${f.owner.id}`);
+  const body = snapshot?.payload as { computedAt: number; total: number; byServer: Array<{ serverId: string; count: number; readSeq: number }> };
+  assert.equal(body.computedAt, BADGE_COMPUTED_AT);
+  assert.equal(body.total, 3);
+  assert.deepEqual(body.byServer.find((term) => term.serverId === f.server.id), { serverId: f.server.id, count: 3, readSeq: BADGE_READ_SEQ });
   assert.deepEqual(result.counts.skippedByPresence, ["web", "mobile"]);
   assert.equal(result.counts.sync, 1);
   // Same badge again: no second sync.
@@ -1099,7 +1145,7 @@ test("while paused nothing alerts: the row is quiet and the phone gets one badge
   assert.equal(emits.length, 0, "no desktop or mobile socket notification");
   assert.equal(webSends.length, 0);
   assert.equal(alerts().length, 0);
-  assert.deepEqual(backgrounds().map((call) => [call.request.priority, apnsBody(call)]), [["5", { aps: { "content-available": 1 }, type: "sync", badge: 5, serverBadge: 5 }]]);
+  assert.deepEqual(backgrounds().map((call) => [call.request.priority, apnsBody(call)]), [["5", { aps: { "content-available": 1 }, type: "sync", serverId: f.server.id, badge: 5, serverBadge: 5, computedAt: BADGE_COMPUTED_AT, readSeq: BADGE_READ_SEQ }]]);
   const row = await outbox(first!);
   assert.equal(row.status, "quiet");
   assert.equal(row.decision, "quiet");
@@ -1144,7 +1190,7 @@ test("a row claimed more than 10 minutes after its activity does not alert: supp
 
   assert.equal(emits.length, 0);
   assert.equal(alerts().length, 0);
-  assert.deepEqual(backgrounds().map((call) => apnsBody(call)), [{ aps: { "content-available": 1 }, type: "sync", badge: 2, serverBadge: 2 }]);
+  assert.deepEqual(backgrounds().map((call) => apnsBody(call)), [{ aps: { "content-available": 1 }, type: "sync", serverId: f.server.id, badge: 2, serverBadge: 2, computedAt: BADGE_COMPUTED_AT, readSeq: BADGE_READ_SEQ }]);
   const row = await outbox(id!);
   assert.equal(row.status, "suppressed");
   assert.equal(row.decision, "suppressed:stale");
@@ -1193,6 +1239,89 @@ test("concurrent drains deliver each row exactly once; a fresh processing lock i
   const reclaimed = await outbox(locked!);
   assert.equal(reclaimed.status, "delivered");
   assert.equal(reclaimed.attemptCount, 2);
+});
+
+/** `count` pending rows that resolve to no event (no message, no payload): each claim finishes them in one write. */
+async function insertEventlessRows(db: ReturnType<typeof getDb>, receiverId: string, serverId: string, count: number): Promise<string[]> {
+  const rows = Array.from({ length: count }, () => ({ receiverType: "user" as const, receiverId, serverId, activityAt: new Date() }));
+  const inserted = await db.insert(notificationOutbox).values(rows).returning({ id: notificationOutbox.id });
+  return inserted.map((row) => row.id);
+}
+
+function claimSizes(sink: MemoryTraceSink): number[] {
+  return sink.getAllSpans().flatMap((span) => span.events)
+    .filter((event) => event.name === "notification.claim")
+    .map((event) => Number(event.attrs?.claimed_count));
+}
+
+test("a 5,000-row fan-out is never taken by one claim: the kick claims at most NOTIFICATION_CLAIM_BATCH rows at a time (#o11y-alerts:#8)", async ({ db }) => {
+  const f = await seedFixture();
+  const ids = await insertEventlessRows(db, f.owner.id, f.server.id, 5_000);
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+  const result = await runWithTraceSpan(span, () => drainNotificationRows(ids), tracer);
+  span.end();
+
+  assert.deepEqual(result, { claimed: 5_000, processed: 5_000 });
+  const sizes = claimSizes(sink);
+  assert.equal(sizes.length, Math.ceil(5_000 / NOTIFICATION_CLAIM_BATCH), "one claim per round");
+  assert.ok(sizes.every((size) => size <= NOTIFICATION_CLAIM_BATCH), `no claim above ${NOTIFICATION_CLAIM_BATCH}: ${sizes.join(",")}`);
+  const open = await db.select({ id: notificationOutbox.id }).from(notificationOutbox)
+    .where(and(inArray(notificationOutbox.id, ids), inArray(notificationOutbox.status, ["pending", "processing"])));
+  assert.equal(open.length, 0, "every row reached a terminal status");
+});
+
+test("the periodic drain keeps claiming while it gets full batches", async ({ db }) => {
+  const f = await seedFixture();
+  await insertEventlessRows(db, f.owner.id, f.server.id, 250);
+  assert.deepEqual(await drainNotificationOutbox(100), { claimed: 250, processed: 250 }, "100 + 100 + 50 in one run");
+  assert.deepEqual(await drainNotificationOutbox(100), { claimed: 0, processed: 0 });
+});
+
+test("a fan-out larger than one claim wakes the other replicas' workers; a smaller one does not", async () => {
+  let wakes = 0;
+  setNotificationDrainWakePublisher(async () => { wakes += 1; });
+  try {
+    const ids = (count: number) => Array.from({ length: count }, () => crypto.randomUUID());
+    scheduleNotificationDrain(ids(NOTIFICATION_CLAIM_BATCH));
+    assert.equal(wakes, 0, "one claim's worth: the kick alone");
+    scheduleNotificationDrain(ids(NOTIFICATION_CLAIM_BATCH + 1));
+    await Promise.resolve();
+    assert.equal(wakes, 1, "more than one claim: one wake");
+    // A failing publish never reaches the sender: the rows wait for the 15 s tick.
+    setNotificationDrainWakePublisher(async () => { throw new Error("redis down"); });
+    scheduleNotificationDrain(ids(NOTIFICATION_CLAIM_BATCH + 1));
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    setNotificationDrainWakePublisher(null);
+    scheduled = [];
+  }
+});
+
+test("a wake starts the worker's drain at once, not at the next tick", async ({ db }) => {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const worker = startNotificationDispatcher({
+    tracer,
+    intervalMs: 15_000,
+    clock: { scheduleEvery: () => Symbol("notification-worker-timer"), clearInterval() {} },
+  });
+  try {
+    await waitFor(() => sink.getAllSpans().length === 1, "the startup drain closes its trace root");
+    const f = await seedFixture();
+    await insertEventlessRows(db, f.owner.id, f.server.id, 150);
+    notifyLocalNotificationDrainWake();
+    await waitFor(() => sink.getAllSpans().length === 2, "the wake drain closes its trace root");
+    const wakeSpan = sink.getAllSpans()[1]!;
+    assert.equal(wakeSpan.attrs?.trigger, "wake");
+    assert.equal(wakeSpan.attrs?.claimed_count, 150, "100 + 50: it keeps claiming while batches come back full");
+  } finally {
+    await worker.stop();
+  }
+  // A stopped worker ignores wakes.
+  notifyLocalNotificationDrainWake();
+  assert.equal(sink.getAllSpans().length, 2);
 });
 
 test("rows a channel conversion revokes after the claim publish nothing; another row of the same event is still delivered", async ({ db }) => {
@@ -1383,7 +1512,7 @@ test("reading a conversation that alerted retracts it on every socket and once o
   assert.equal(apnsCalls.length, 1);
   assert.equal(apnsCalls[0]!.request.pushType, "background");
   assert.equal(apnsCalls[0]!.request.priority, "5");
-  assert.deepEqual(apnsBody(apnsCalls[0]), { aps: { "content-available": 1 }, type: "retract", badge: 1, serverBadge: 1, ...payload });
+  assert.deepEqual(apnsBody(apnsCalls[0]), { aps: { "content-available": 1 }, type: "retract", badge: 1, serverBadge: 1, computedAt: BADGE_COMPUTED_AT, readSeq: BADGE_READ_SEQ, ...payload });
   // Badge telemetry (contract §7): the read lowered 4 -> 1 and the retract push carried it.
   assert.deepEqual(socketRetract(), { transport: "socket", group_count: 1, shown_count: 1, phone_registrations: 1, phone_push_skipped_not_shown: 0, badge_after: 1 });
   const retractAttempt = traceEvents.find((event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns")?.attrs;
@@ -1625,7 +1754,8 @@ test("a 1,000-receiver channel event keeps at most 32 external sends in flight a
     processedAt: sql<number>`count(distinct ${notificationOutbox.processedAt})::int`,
   }).from(notificationOutbox).where(inArray(notificationOutbox.id, ids));
   assert.equal(summary?.delivered, RECEIVERS);
-  assert.equal(summary?.processedAt, 1, "the identical results are written in one batched UPDATE");
+  // One batched UPDATE per claim (#o11y-alerts:#8: a claim takes at most NOTIFICATION_CLAIM_BATCH rows).
+  assert.ok((summary?.processedAt ?? 0) <= Math.ceil(RECEIVERS / NOTIFICATION_CLAIM_BATCH), `each claim's identical results are written in one batched UPDATE, saw ${summary?.processedAt} write times`);
 });
 
 test("a provider stuck until its deadline fills only its own lane: Web Push still goes out to everyone", async ({ db }) => {
@@ -2700,4 +2830,166 @@ test("sampled phoneFallbacks and deferred mobile alerts carry deliveryId with de
 
   __resetNotificationDispatchRuntimeForTests();
   installHarness();
+});
+
+// ---------------------------------------------------------------------------
+// The alert's own message in its badge (RisingWave lags Postgres)
+// ---------------------------------------------------------------------------
+
+/** Drain rows under a trace span; the phone alert's transport attrs. */
+async function drainTraced(rows: NotificationEnqueueRow[]) {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const span = tracer.startSpan("server.notification.outbox.drain", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(span, async () => {
+    const ids = await enqueueNotificationRows(rows);
+    scheduled = [];
+    await drainNotificationRows(ids);
+  }, tracer);
+  span.end();
+  return sink.getAllSpans()[0]!.events.find((event) => event.name === "notification.transport.attempt" && event.attrs?.transport === "apns" && event.attrs?.push_kind === "alert")?.attrs;
+}
+
+test("an alert's badge counts its own message when RisingWave has not taken it in yet; the snapshot is the same number", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "trigger-install" });
+  const asked: Array<BadgeTrigger | undefined> = [];
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds, trigger) => {
+    asked.push(trigger);
+    // RisingWave's snapshot: 3 unread, the channel's newest seq is 1 (the mention, seq 2, is not in yet).
+    return new Map(serverIds.map((serverId) => [serverId, serverId === f.server.id
+      ? { count: 3, readSeq: BADGE_READ_SEQ, trigger: { targetLatestSeq: 1, rowLastReadSeq: 0, rowExcluded: false } }
+      : { count: 0, readSeq: 0 }]));
+  });
+
+  const attrs = await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.deepEqual(asked, [{ serverId: f.server.id, targetId: f.channel.id, seq: f.mention.seq, unread: 1 }], "the alert's message is the trigger");
+  assert.equal(alerts().length, 1);
+  const body = apnsBody(alerts()[0]);
+  assert.equal(body.aps.badge, 4, "3 counted + the alert's own message");
+  assert.equal(body.serverBadge, 4);
+  assert.equal(body.computedAt, BADGE_COMPUTED_AT, "stamped before the reads, as before");
+  assert.equal(attrs?.badge_total, 4);
+  assert.equal(attrs?.badge_omitted_reason, undefined);
+  assert.equal(attrs?.recompute_wait_ms, undefined, "decided from the first read");
+  assert.equal((badgeEmits.at(-1)?.payload as { total: number }).total, 4, "the person's own clients get the same badge");
+});
+
+test("an alert whose message RisingWave already counts is not counted twice", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "counted-install" });
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds) => new Map(serverIds.map((serverId) => [serverId, serverId === f.server.id
+    ? { count: 4, readSeq: BADGE_READ_SEQ, trigger: { targetLatestSeq: f.mention.seq, rowLastReadSeq: 0, rowExcluded: false } }
+    : { count: 0, readSeq: 0 }])));
+
+  await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.equal(apnsBody(alerts()[0]).aps.badge, 4);
+});
+
+test("when RisingWave stays behind and the message's unread cannot be told, the alert goes without a badge (rw_behind)", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "behind-install" });
+  let reads = 0;
+  const snapshotTimers: number[] = [];
+  __setBadgeEventsRuntimeForTests({ setTimer: (_fn, ms) => { snapshotTimers.push(ms); return null; }, clearTimer: () => undefined });
+  __setNotificationBadgeRecheckSleepForTests(async () => undefined);
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds) => {
+    reads += 1;
+    // No Activity row for the conversation in the snapshot, and the message not in it.
+    return new Map(serverIds.map((serverId) => [serverId, serverId === f.server.id
+      ? { count: 3, readSeq: BADGE_READ_SEQ, trigger: { targetLatestSeq: 1, rowLastReadSeq: null, rowExcluded: false } }
+      : { count: 0, readSeq: 0 }]));
+  });
+
+  const attrs = await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.ok(reads > 1, "read again before giving up");
+  assert.equal(alerts().length, 1, "the alert still goes");
+  const body = apnsBody(alerts()[0]);
+  assert.equal(body.aps.badge, undefined, "no badge: the phone keeps its own");
+  assert.equal(body.computedAt, undefined);
+  assert.equal(attrs?.badge_unavailable, true);
+  assert.equal(attrs?.badge_omitted_reason, "rw_behind");
+  assert.equal(typeof attrs?.recompute_wait_ms, "number");
+  assert.equal(backgrounds().length, 0, "no sync with an unknown badge");
+  assert.equal(snapshotTimers.length, 1, "the person's own snapshot is asked for again (coalesced)");
+  __resetBadgeEventsForTests();
+});
+
+test("an alert whose badge is not ready within the head start goes without one, marked load_timeout", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "timeout-install" });
+  // Ready well after the dispatcher's 250 ms head start.
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds) => {
+    await new Promise((resolve) => { setTimeout(resolve, 600); });
+    return new Map(serverIds.map((serverId) => [serverId, { count: 2, readSeq: 0 }]));
+  });
+
+  const attrs = await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.equal(alerts().length, 1, "the alert still goes");
+  assert.equal(apnsBody(alerts()[0]).aps.badge, undefined);
+  assert.equal(attrs?.badge_unavailable, true);
+  assert.equal(attrs?.badge_omitted_reason, "load_timeout");
+  assert.equal(attrs?.recompute_wait_ms, undefined);
+});
+
+test("an alert whose badge read fails goes without one, marked load_error, and asks for no extra snapshot", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "error-install" });
+  const snapshotTimers: number[] = [];
+  __setBadgeEventsRuntimeForTests({ setTimer: (_fn, ms) => { snapshotTimers.push(ms); return null; }, clearTimer: () => undefined });
+  __setNotificationBadgeLoaderForTests(async () => { throw new Error("rw down"); });
+
+  const attrs = await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.equal(alerts().length, 1);
+  assert.equal(apnsBody(alerts()[0]).aps.badge, undefined);
+  assert.equal(attrs?.badge_omitted_reason, "load_error");
+  assert.equal(snapshotTimers.length, 0, "only rw_behind asks for the snapshot again (unchanged)");
+  __resetBadgeEventsForTests();
+});
+
+test("an @mention alert on a mention-only Activity row goes with the badge as read, not omitted", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "mention-only-install" });
+  let reads = 0;
+  __setNotificationBadgeRecheckSleepForTests(async () => undefined);
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds) => {
+    reads += 1;
+    return new Map(serverIds.map((serverId) => [serverId, serverId === f.server.id
+      ? { count: 3, readSeq: BADGE_READ_SEQ, trigger: { targetLatestSeq: 1, rowLastReadSeq: null, rowExcluded: true } }
+      : { count: 0, readSeq: 0 }]));
+  });
+
+  const attrs = await drainTraced([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.equal(reads, 1, "no recheck");
+  assert.equal(apnsBody(alerts()[0]).aps.badge, 3, "the totals never count a mention-only row: nothing added");
+  assert.equal(attrs?.badge_omitted_reason, undefined);
+  assert.equal(attrs?.recompute_wait_ms, undefined);
+});
+
+test("a quiet row's badge sync carries no trigger", async ({ db }) => {
+  void db;
+  const f = await seedFixture();
+  await register({ userId: f.owner.id, serverId: f.server.id, familyId: f.family.id, installationId: "quiet-trigger-install" });
+  await getDb().insert(userNotificationSettings).values({ userId: f.owner.id, pausedUntil: new Date(Date.now() + 60 * MINUTE) });
+  const asked: Array<BadgeTrigger | undefined> = [];
+  __setNotificationBadgeLoaderForTests(async (_userId, serverIds, trigger) => {
+    asked.push(trigger);
+    return new Map(serverIds.map((serverId) => [serverId, { count: 2, readSeq: 0 }]));
+  });
+
+  await enqueueAndDrain([messageRow(f.owner.id, f.server.id, f.channel.id, f.mention, { personalMention: true, category: "mention" })]);
+
+  assert.deepEqual(asked, [undefined], "only an alert's badge counts its message ahead of RisingWave");
 });

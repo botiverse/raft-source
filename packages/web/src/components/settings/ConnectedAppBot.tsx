@@ -94,15 +94,18 @@ export function ConnectedAppBotRow({
     >
       <ListRowIcon><Bot /></ListRowIcon>
       <ListRowBody>
-        {/* The state sits beside the title (the title takes only its own width). */}
-        <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-          <ListRowTitle id={titleId} className="flex-initial">
+        {/* The state follows the title inline and wraps with it: the title wraps (a long handle in a narrow panel or on
+            a phone is read whole, never cut to "Posts as …"), and the state sits after its last word where it fits. */}
+        <span className="min-w-0 text-pretty">
+          <ListRowTitle id={titleId} className="inline whitespace-normal break-words">
             {/* The bot's profile, while it is in the Server: its handle opens it. */}
             {formatMessage({ id: "apps.detail.inRaft.bot.title" }, {
               handle: agentId ? (
-                // Named for what it does: the handle alone doesn't say it opens the profile.
+                // Named for what it does: the handle alone doesn't say it opens the profile. The inline link (a span,
+                // raft-ui's in-text form), so a long handle wraps with the title's words instead of being a box of its own.
                 <TextLink
                   key="handle"
+                  nativeButton={false}
                   variant="strong"
                   onClick={handleViewProfile}
                   aria-label={formatMessage({ id: "members.page.openProfile" }, { name: handle })}
@@ -114,7 +117,7 @@ export function ConnectedAppBotRow({
             })}
           </ListRowTitle>
           {canManage ? (
-            <Badge appearance="soft" variant={granted ? "success" : "muted"} className="shrink-0" data-testid="connected-app-bot-state">
+            <Badge appearance="soft" variant={granted ? "success" : "muted"} className="ms-1.5 align-text-bottom" data-testid="connected-app-bot-state">
               {formatMessage({ id: granted ? "settings.connectedApps.appIdentity.joined" : "apps.detail.inRaft.bot.notAdded" })}
             </Badge>
           ) : null}

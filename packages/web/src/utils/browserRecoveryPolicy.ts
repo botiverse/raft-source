@@ -20,11 +20,36 @@ export function shouldRecoverAuthOnBrowserSignal(params: {
   });
 }
 
+/**
+ * Safety valve for the reconnect admission gate (#raft-botiverse-deployment:#304).
+ * While the socket is down, the page's own rereads (unread counts, sync pull,
+ * sidebar order, the visible conversations, agents, machines, the cross-server
+ * unread summary) wait for the reconnect, whose `rooms:joined` reads them
+ * anyway: during a deploy a server task busy recovering other sessions refuses
+ * the handshake (503 server_busy) and the same reads fired at it then are the
+ * load the gate holds back. The browser cannot see why a handshake failed, so
+ * past this long down the page reads as it did before the gate. It is longer
+ * than the slowest expected admission wait (~2 min: ~800 sessions per batch
+ * through 30 slots at 4-5 s each).
+ */
+export const SOCKET_DOWN_REREAD_AFTER_MS = 3 * 60_000;
+
+/**
+ * Whether the page's own rereads run now. `socketDownForMs`: how long the
+ * socket has not been connected (api/socket.ts socketDownForMs), null when
+ * connected or never asked to connect: then they always run.
+ */
+export function shouldRereadWithSocketDown(socketDownForMs: number | null): boolean {
+  return socketDownForMs === null || socketDownForMs >= SOCKET_DOWN_REREAD_AFTER_MS;
+}
+
 export function getLiveSessionRecoveryPlan(params: {
   visible: boolean;
   online: boolean;
   hasStoredSession: boolean;
   socketConnected: boolean;
+  /** See shouldRereadWithSocketDown. */
+  socketDownForMs: number | null;
 }): {
   reconnectSocket: boolean;
   reloadLiveData: boolean;
@@ -38,7 +63,8 @@ export function getLiveSessionRecoveryPlan(params: {
 
   return {
     reconnectSocket: !params.socketConnected,
-    reloadLiveData: true,
+    // Socket down: the reconnect's rooms:joined reads them, unless it has been down too long.
+    reloadLiveData: params.socketConnected || shouldRereadWithSocketDown(params.socketDownForMs),
   };
 }
 

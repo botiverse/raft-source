@@ -11,6 +11,7 @@ import {
   agentActivityCapableServerRoom,
   agentActivityRoom,
   asServerId,
+  isSubConversationType,
   SOCKET_NOT_SERVER_MEMBER_ERROR,
   SOCKET_SSO_REQUIRED_ERROR,
   socketHandshakeCapabilities,
@@ -25,8 +26,10 @@ import * as channelService from "../services/channelService";
 import * as agentService from "../services/agentService";
 import type { AgentFinder } from "../services/agentMemberListPolicy";
 import * as messageService from "../services/messageService";
-import { socketConnectedClients, socketDisconnects } from "../metrics";
+import { longConnectionsByIngress, socketConnectedClients, socketDisconnects } from "../metrics";
+import { INGRESSES, ingressMetricLabels, requestIngress, upgradeIngressRequest } from "../lib/requestIngress";
 import { attachSyncHandlers } from "./syncResume";
+import { attachHeartbeatScopesHandler, type HeartbeatScopesController } from "./heartbeatScopes";
 import { isSocketClientKind, parseSocketClientKind, SOCKET_CLIENT_KINDS, socketClientKindRoom, socketServerGuestsRoom, socketUserServerRoom, type SocketClientKind } from "./platformScope";
 import { fanoutWithAck } from "./fanout";
 import { attachPresenceActivityHandler } from "./presenceEvents";
@@ -34,11 +37,21 @@ import { registerNotificationSocketServer } from "../services/notifications/disp
 import { onSocketAccessRevoked, type SocketAccessRevocation } from "./accessRevocation";
 import { socketsFailingSso, SSO_SOCKET_RECHECK_MS } from "../services/sso/ssoEnforcement";
 import { isDraining, recordDrainRefusal } from "../services/drainState";
+import {
+  admitWebHandshake,
+  RECONNECT_ADMISSION_REFUSAL_REASON,
+  RECONNECT_ADMISSION_RETRY_AFTER_SECONDS,
+  type WebRecoveryLease,
+  webAdmissionGate,
+} from "../services/reconnectAdmission";
+import { ipKeyGenerator } from "express-rate-limit";
+import { clientIpForRateLimit } from "../lib/clientIpForRateLimit";
 import { publishLocalChannelUpdate } from "../services/channelRealtimeEvents";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
 import { registerThreadFollowerSocketServer, unregisterThreadFollowerSocketServer } from "../services/threadFollowerRealtimeService";
 import { registeredObjectKind } from "../apps/firstPartyApps";
 import { attachObjectWatchHandlers, type ObjectWatchResolver } from "./objectWatch";
+import { scheduleCodexRealtimeCallerDisconnectCheck } from "../services/agentCodexRealtimeService";
 
 const HEARTBEAT_INTERVAL_MS = 15_000;
 
@@ -190,10 +203,9 @@ export function parseAgentActivitySubscriptionIds(value: unknown): string[] {
 /**
  * Join this socket to the detailed-activity rooms of the agents it may see:
  * only a capable, non-guest member socket, and only agents of its own server
- * that its user may find (exactly the agents whose detail the server room
- * carries for them: another person's assistant is not one, agentEventRoom;
- * joint agents keep their stripped projection push). Answers with the ids
- * joined.
+ * that its user may find (agentFindableBy: never a legacy personal assistant
+ * row, whose events go to its owner only, agentEventRoom; joint agents keep
+ * their stripped projection push). Answers with the ids joined.
  */
 export async function subscribeSocketToAgentActivity(
   socket: Pick<Socket, "join" | "emit" | "connected">,
@@ -235,8 +247,9 @@ const SOCKET_DISCONNECT_REASONS: ReadonlySet<string> = new Set([
 
 /**
  * Attributes of the trace event for one browser or app socket disconnecting:
- * why, how long it had been connected, and what kind of client it was. No
- * user, server or socket id. The Prometheus counter beside it has the totals
+ * why, how long it had been connected, what kind of client it was, and which
+ * ingress it came in through (#371: tell relayed sockets apart). No user,
+ * server or socket id, and no country (that stays metric-only). The Prometheus counter beside it has the totals
  * by reason; this adds the time and the task, so drops can be set against a
  * deploy's drain (`slock.server.drain_started`) per old task.
  */
@@ -244,6 +257,7 @@ export function socketDisconnectTraceAttrs(input: {
   reason: unknown;
   transport: unknown;
   clientKind: unknown;
+  ingress?: unknown;
   connectedAtMs: number;
   nowMs: number;
 }): Record<string, string | number> {
@@ -255,6 +269,7 @@ export function socketDisconnectTraceAttrs(input: {
     reason,
     transport: input.transport === "websocket" || input.transport === "polling" ? input.transport : "other",
     client_kind: isSocketClientKind(input.clientKind) ? input.clientKind : "other",
+    ingress: typeof input.ingress === "string" && (INGRESSES as readonly string[]).includes(input.ingress) ? input.ingress : "other",
     connected_ms: Math.max(0, Math.round(input.nowMs - input.connectedAtMs)),
   };
 }
@@ -290,11 +305,27 @@ export function refuseSocketHandshakeWhileDraining(
   res: http.ServerResponse,
   next: (err?: unknown) => void,
 ): void {
-  if (!isDraining() || new URL(req.url ?? "", "http://localhost").searchParams.has("sid")) {
+  if (!isDraining() || isExistingEngineSession(req)) {
     next();
     return;
   }
   recordDrainRefusal("socketio");
+  refuseHandshake(req, res, "server_draining", "This server is restarting; reconnect");
+}
+
+/** A request of an Engine.IO session that already exists (polling, or its upgrade): never refused. */
+function isExistingEngineSession(req: http.IncomingMessage): boolean {
+  return new URL(req.url ?? "", "http://localhost").searchParams.has("sid");
+}
+
+/** 503 with the reason, before any session exists, on either handshake transport. */
+function refuseHandshake(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  reason: "server_draining" | typeof RECONNECT_ADMISSION_REFUSAL_REASON,
+  message: string,
+): void {
+  const retryAfter = reason === RECONNECT_ADMISSION_REFUSAL_REASON ? `Retry-After: ${RECONNECT_ADMISSION_RETRY_AFTER_SECONDS}\r\n` : "";
   const isUpgrade = (req as http.IncomingMessage & { upgrade?: boolean }).upgrade === true
     || req.headers.upgrade?.toLowerCase() === "websocket";
   if (isUpgrade) {
@@ -303,19 +334,116 @@ export function refuseSocketHandshakeWhileDraining(
     const socket = res.socket;
     if (socket) {
       socket.on("error", () => {});
-      if (socket.writable) socket.write("HTTP/1.1 503 Service Unavailable\r\nSlock-Reason: server_draining\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      if (socket.writable) socket.write(`HTTP/1.1 503 Service Unavailable\r\nSlock-Reason: ${reason}\r\n${retryAfter}Connection: close\r\nContent-Length: 0\r\n\r\n`);
       socket.destroy();
     }
     return;
   }
-  res.writeHead(503, { "Content-Type": "application/json", Connection: "close" });
-  res.end(JSON.stringify({ code: "server_draining", message: "This server is restarting; reconnect" }));
+  res.writeHead(503, {
+    "Content-Type": "application/json",
+    Connection: "close",
+    ...(retryAfter ? { "Retry-After": String(RECONNECT_ADMISSION_RETRY_AFTER_SECONDS) } : {}),
+  });
+  res.end(JSON.stringify({ code: reason, message }));
+}
+
+/**
+ * Reconnect admission for browser sessions (services/reconnectAdmission.ts):
+ * a NEW Engine.IO session (no `sid`) takes one of this task's web slots, or
+ * is refused with 503 `server_busy` when all are taken, the same way and at
+ * the same point as a draining task's refusal above, so the client sees a
+ * failed connect and keeps backing off. The slot is held by the request
+ * (`webRecoveryLeaseOf`) until the session's recovery ends (WebRecoveryLease);
+ * a handshake that never becomes a session gives it back at once
+ * (`connection_error`) or at the auth cap (3 s), as does one the auth
+ * middleware refuses (`gateSocketAuth`). One client IP
+ * (`admissionClientKey`) holds at most one slot for a handshake not yet
+ * authenticated; a second is refused `server_busy` too. No-op while the gate
+ * is off.
+ */
+export function admitSocketHandshake(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  next: (err?: unknown) => void,
+): void {
+  const gate = webAdmissionGate();
+  if (!gate.enabled || req.method === "OPTIONS" || isExistingEngineSession(req) || webRecoveryLeases.has(req)) {
+    next();
+    return;
+  }
+  const lease = admitWebHandshake(admissionClientKey(req));
+  if (!lease) {
+    refuseHandshake(req, res, RECONNECT_ADMISSION_REFUSAL_REASON, "This server is busy reconnecting other sessions; retrying");
+    return;
+  }
+  webRecoveryLeases.set(req, lease);
+  next();
+}
+
+/**
+ * The per-IP key of a handshake for reconnect admission: its
+ * clientIpForRateLimit key as the IP rate limiters use it (IPv6 as its /56),
+ * but only when that is the visitor's own address. Null when this server
+ * cannot tell the visitor from a shared address (a CloudFront edge while
+ * production has no origin secret, #353; a direct request): one key would
+ * then stand for everyone behind that edge, so only the auth cap bounds such
+ * handshakes.
+ */
+export function admissionClientKey(req: http.IncomingMessage): string | null {
+  const ingressRequest = upgradeIngressRequest(req);
+  if (requestIngress(ingressRequest).viewerIp === null) return null;
+  return ipKeyGenerator(clientIpForRateLimit(ingressRequest));
+}
+
+/**
+ * The auth middleware's `next`, wrapped for the handshake's admission slot:
+ * a refusal (any error) gives the slot back at once. `authenticated()` marks
+ * the token's signature verified (the auth cap stops, the no-resume cap
+ * starts). A socket that authenticates on an Engine.IO connection whose slot
+ * already went back (a second CONNECT after a refusal) runs without one:
+ * socket.io-client closes the connection after its only namespace is refused,
+ * so its retry is a new handshake and is admitted again.
+ */
+export function gateSocketAuth(
+  recovery: Pick<WebRecoveryLease, "onAuthenticated" | "onAuthRefused"> | null,
+  next: (err?: Error) => void,
+): { next: (err?: Error) => void; authenticated: () => void } {
+  return {
+    next: (err) => {
+      if (err) recovery?.onAuthRefused();
+      next(err);
+    },
+    authenticated: () => recovery?.onAuthenticated(),
+  };
+}
+
+/** The admitted handshake request's slot; Engine.IO keeps the same request object as `conn.request` and `socket.request`. */
+const webRecoveryLeases = new WeakMap<http.IncomingMessage, WebRecoveryLease>();
+
+export function webRecoveryLeaseOf(req: http.IncomingMessage): WebRecoveryLease | null {
+  return webRecoveryLeases.get(req) ?? null;
 }
 
 /** `cors`: the API's (webCorsOptions), so a polling preflight is answered as any API path's. */
 export function setupSocket(server: http.Server, cors: CorsOptions) {
-  const io = new Server(server, { cors });
+  // Disable Engine.IO's cross-path 1 s `destroyUpgrade` timer (#wg-live:#67):
+  // Raft routes all HTTP upgrades by path through `lib/httpUpgradeRouter.ts`
+  // (`/socket.io/`, `/daemon/connect`, `/api/voice/live/v1/stream`), rejecting
+  // unknown paths immediately with 404 while each async path enforces its own
+  // pre-upgrade handshake timeout.
+  const io = new Server(server, { cors, destroyUpgrade: false });
   io.engine.use(refuseSocketHandshakeWhileDraining);
+  io.engine.use(admitSocketHandshake);
+  // An admitted handshake's slot (admitSocketHandshake) goes back when the
+  // session's transport closes, or at once if Engine.IO rejects the request
+  // after the middleware (bad transport, protocol, origin).
+  io.engine.on("connection", (conn: { request: http.IncomingMessage; once(event: "close", listener: () => void): unknown }) => {
+    const lease = webRecoveryLeaseOf(conn.request);
+    if (lease) conn.once("close", () => lease.onClosed());
+  });
+  io.engine.on("connection_error", (error: { req?: http.IncomingMessage }) => {
+    if (error.req) webRecoveryLeaseOf(error.req)?.onClosed();
+  });
 
   // Use Redis adapter for multi-replica broadcast when Redis is available
   if (isRedisAvailable()) {
@@ -401,7 +529,10 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
   });
 
   // Auth middleware — verify JWT + server membership
-  io.use(async (socket, next) => {
+  io.use(async (socket, nextAfterAuth) => {
+    // Reconnect admission: a refusal below gives the handshake's slot back at once.
+    const admission = gateSocketAuth(webRecoveryLeaseOf(socket.request), nextAfterAuth);
+    const next = admission.next;
     const auth = parseSocketHandshakeAuth(socket.handshake.auth);
     if (!auth.ok) {
       return next(new Error("Authentication required"));
@@ -413,6 +544,8 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
       // revocation during live-token validation can find this pending socket.
       const identity = verifyToken(token);
       if (identity.type !== "access") return next(new Error("Invalid token type"));
+      // A token we signed: past the auth cap. The checks below hit PG and keep the slot.
+      admission.authenticated();
       socket.data.userId = identity.sub;
       socket.data.familyId = identity.familyId;
       socket.data.serverId = serverId;
@@ -491,6 +624,11 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
     const connectedAtMs = Date.now();
     const transport = socket.conn.transport.name; // "websocket" or "polling"
     socketConnectedClients.labels(transport).inc();
+    // Decided once from the handshake request; the disconnect below
+    // decrements this same series. Country is metric only, never on a span;
+    // the ingress alone also goes on the disconnect event.
+    const ingressLabels = { kind: "app", ...ingressMetricLabels(upgradeIngressRequest(socket.request)) };
+    longConnectionsByIngress.labels(ingressLabels).inc();
 
     // Track transport upgrades (polling → websocket)
     socket.conn.on("upgrade", (newTransport: { name: string }) => {
@@ -547,15 +685,39 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
     // P0: Session resume — client sends last known seq (and its sync horizon),
     // server replays missed messages; `sync:horizon` returns the current
     // horizon. Contract and paging rule: ./syncResume.ts.
-    attachSyncHandlers(socket, { userId, serverId });
+    attachSyncHandlers(socket, { userId, serverId, clientKind, recovery: webRecoveryLeaseOf(socket.request) });
 
-    // P2: Application-layer heartbeat with current max seq. Redis sync is kept
-    // once per replica/server instead of once per connected socket.
+    // P2 + #proj-frontend:#138: Application-layer heartbeat with server max seq
+    // and optional per-visible-scope max seqs (Redis/memory only; zero DB reads on tick).
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let heartbeatScopes: HeartbeatScopesController | null = null;
     if (serverId) {
       messageService.startMaxSeqRedisSync(serverId);
+      heartbeatScopes = attachHeartbeatScopesHandler(socket, {
+        serverId,
+        getMaxSeq: messageService.getMaxSeq,
+        getChannelMaxSeqs: messageService.getChannelMaxSeqs,
+        readChannelMaxSeqFromDb: messageService.readChannelMaxSeqFromDb,
+        seedChannelMaxSeq: messageService.seedChannelMaxSeq,
+        authorizeScope: async (channelId) => {
+          const channel = await channelService.getChannel(channelId);
+          if (!channel || channel.serverId !== serverId) return null;
+          if (!(await channelService.canUserAccessChannel(channelId, userId, serverId))) return null;
+          if (channel.type === "joint") {
+            const resolved = await channelService.resolveChannelAccess({ serverId, channelId });
+            return resolved?.kind === "joint"
+              ? { channelId, storageChannelId: resolved.canonicalChannelId }
+              : null;
+          }
+          if (isSubConversationType(channel.type)) {
+            const projection = await channelService.getJointThreadProjectionByLocalThread(channelId, serverId);
+            return { channelId, storageChannelId: projection?.canonicalThreadChannelId ?? channelId };
+          }
+          return { channelId, storageChannelId: channelId };
+        },
+      });
       heartbeatTimer = setInterval(() => {
-        socket.emit("heartbeat", { seq: messageService.getMaxSeq(serverId), ts: Date.now() });
+        void heartbeatScopes?.emitHeartbeat();
       }, HEARTBEAT_INTERVAL_MS);
     }
 
@@ -608,6 +770,7 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
     socket.on("disconnect", (reason) => {
       if (ssoTimer) clearTimeout(ssoTimer);
       socketConnectedClients.labels(socket.conn.transport.name).dec();
+      longConnectionsByIngress.labels(ingressLabels).dec();
       socketDisconnects.labels(reason).inc();
       // Handlers here run outside a request's trace root, so this is recorded
       // as an event of its own. It must never throw into the cleanup below.
@@ -616,6 +779,7 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
           reason,
           transport: socket.conn.transport.name,
           clientKind,
+          ingress: ingressLabels.ingress,
           connectedAtMs,
           nowMs: Date.now(),
         }));
@@ -626,9 +790,12 @@ export function setupSocket(server: http.Server, cors: CorsOptions) {
         clearInterval(heartbeatTimer);
         heartbeatTimer = null;
       }
+      heartbeatScopes?.dispose();
+      heartbeatScopes = null;
       if (serverId) {
         messageService.stopMaxSeqRedisSync(serverId);
       }
+      void scheduleCodexRealtimeCallerDisconnectCheck(io, userId);
     });
   });
 

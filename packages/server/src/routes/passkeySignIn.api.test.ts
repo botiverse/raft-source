@@ -188,8 +188,14 @@ test("unknown, removed and retired look the same: passkey_not_recognized", async
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, retired.id));
   refusals.push((await signInWith(app.baseUrl, retiredPasskey.device)).body);
 
+  // A Terms of Service suspension is said only to a verified password (#triage:#814): a passkey still reads as unknown.
+  const suspended = await seed.human();
+  const suspendedPasskey = await withPasskey(app.baseUrl, suspended);
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "ops_suspended_tos" }).where(eq(users.id, suspended.id));
+  refusals.push((await signInWith(app.baseUrl, suspendedPasskey.device)).body);
+
   for (const body of refusals) assert.deepEqual(body, NOT_RECOGNIZED);
-  for (const person of [removed, retired]) {
+  for (const person of [removed, retired, suspended]) {
     const families = await getDb().select().from(sessionFamilies).where(and(eq(sessionFamilies.userId, person.id), eq(sessionFamilies.secondFactorMethod, "passkey")));
     assert.equal(families.length, 0);
   }

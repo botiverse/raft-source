@@ -59,7 +59,7 @@ export function ShortcutHelpColumn() {
   // The registry's dispatcher skips an IME composition (the `/` key reports "Process") and a key a surface took
   // for itself, and takes a held key without toggling again. Opening by key leaves focus where it is; closing
   // moves it out of the panel (the panel's layout effect).
-  useShortcut("open-help", toggleShortcutHelpFromKeyboard);
+  useShortcut("open-help", toggleShortcutHelpFromKeyboard, { phase: "bubble" });
 
   useEffect(() => {
     const stopThread = useThreadStore.subscribe((state, previous) => {

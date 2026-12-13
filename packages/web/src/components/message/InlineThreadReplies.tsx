@@ -21,6 +21,7 @@ import { memo, useMemo } from "react";
 import type { MouseEvent } from "react";
 import { useIntl } from "react-intl";
 import { Pencil } from "lucide-react";
+import { WaitingOnYouTag } from "../thread/WaitingOnYouTag";
 import {
   getMessagePreviewSizeClass,
   getMessagePreviewTimeSizeClass,
@@ -43,7 +44,7 @@ import type { ServerMember } from "../../store/serverStore";
 import type { ThreadReplyPreview } from "../../store/threadRepliesReadModel";
 import { resolveMessageSenderMember } from "../../utils/messageSenderMember";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
-import { extractQuoteReplyPreviewText } from "@botiverse/raft-shared";
+import { extractQuoteReplyPreviewText, messageTextBesideAttachments } from "@botiverse/raft-shared";
 import { messageCardFallbackText } from "../../utils/messageCardFallbackText";
 
 const MAX_INLINE_PREVIEWS = 3;
@@ -55,11 +56,31 @@ export function hasInlineThreadReplySurface(
   return replyCount > 0 && replies.some((reply) => reply.senderType !== "system");
 }
 
+/**
+ * A reply row's one line: the words the reply has (never the stored
+ * attachments-only placeholder, attachmentsOnlyPlaceholder.ts), and, when it
+ * has attachments, whether to label them ("text · N attachments", or the label
+ * alone).
+ */
+function inlineThreadReplyPreviewParts(
+  reply: Pick<ThreadReplyPreview, "preview" | "attachmentCount">,
+): { text: string; attachmentCount: number } {
+  const attachmentCount = reply.attachmentCount && reply.attachmentCount > 0 ? reply.attachmentCount : 0;
+  return {
+    // After the quote blocks are taken off: a quote sent with files and no
+    // words stores the quotes plus the placeholder (useComposerQuoteController).
+    text: messageTextBesideAttachments(extractQuoteReplyPreviewText(messageCardFallbackText(reply.preview)), attachmentCount),
+    attachmentCount,
+  };
+}
+
 export interface InlineThreadRepliesProps {
   replies: ThreadReplyPreview[];
   replyCount: number;
   unreadCount: number;
   hasDraft: boolean;
+  /** Cards in the thread still waiting on the reader (To answer, #raft-architecture:#65); 0 shows nothing. */
+  waitingCount?: number;
   onOpenThread: (event: MouseEvent<HTMLButtonElement>) => void;
   channelParticipantAgentsById?: ReadonlyMap<string, Agent>;
   channelParticipantMembersById?: ReadonlyMap<string, ServerMember>;
@@ -139,6 +160,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
   replyCount,
   unreadCount,
   hasDraft,
+  waitingCount = 0,
   onOpenThread,
   channelParticipantAgentsById,
   channelParticipantMembersById,
@@ -191,6 +213,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
           {formatMessage({ id: "message.inlineThreadReplies.draft" })}
         </>
       ) : null}
+      <WaitingOnYouTag count={waitingCount} className="ml-1.5" data-testid="inline-thread-replies-waiting-on-you" />
     </MessageRepliesSummary>
   );
 
@@ -206,6 +229,7 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
     >
       {countLabel}
       {previews.map((reply) => {
+        const { text, attachmentCount } = inlineThreadReplyPreviewParts(reply);
         return (
           <MessageRepliesItem
             key={reply.messageId}
@@ -226,7 +250,17 @@ export const InlineThreadReplies = memo(function InlineThreadReplies({
               {reply.senderDisplayName || reply.senderName}
             </MessageRepliesItemSender>
             <MessageRepliesItemContent className={previewSizeClass}>
-              {extractQuoteReplyPreviewText(messageCardFallbackText(reply.preview))}
+              {text}
+              {/* The label is in the viewer's language, computed here, never
+                  stored. It takes the content slot's tone (DS replies recipe:
+                  the preview line is already the hint ink), so no colour of
+                  its own is written. */}
+              {attachmentCount > 0 ? (
+                <span data-inline-thread-reply-attachments>
+                  {text ? " · " : null}
+                  {formatMessage({ id: "message.inlineThreadReplies.attachmentCount" }, { count: attachmentCount })}
+                </span>
+              ) : null}
             </MessageRepliesItemContent>
             <MessageRepliesItemTime
               dateTime={reply.createdAt}

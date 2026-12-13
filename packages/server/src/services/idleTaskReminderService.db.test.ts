@@ -13,10 +13,10 @@ import { and, eq, sql } from "drizzle-orm";
 
 
 import { getDb } from "../db/index";
-import { agents, agentTaskNudges, agentTaskNudgeSends, channelAgents, channels, messages, servers, tasks, taskEvents } from "../db/schema";
+import { agents, agentTaskNudges, agentTaskNudgeSends, channelAgents, channels, messages, servers, tasks, taskEvents, users } from "../db/schema";
 import { dbTest as test } from "../test/integration/dbTest";
 import type { createSeed } from "../test/integration/seed";
-import { createAgent } from "./agentService";
+import { createAgent, deleteAgent } from "./agentService";
 import { addAgent, getOrCreateThread } from "./channelService";
 import { computeIdleTaskReminder, ensureTaskV2OnSince, IDLE_TASK_REMINDER_HOURLY_CAP, IDLE_TASK_REMINDER_MAX_UNASSIGNED_PER_NOTICE } from "./idleTaskReminderService";
 import { TASK_V2_RETIRED_IN_REVIEW_REASON } from "./taskV2Mode";
@@ -99,8 +99,9 @@ async function sayInThread(parentMessageId: string, sender: Actor, createdAt: Da
   await getDb().update(messages).set({ createdAt }).where(eq(messages.id, message.id));
 }
 
-function remind(fx: Fixture, opts: { freshSession?: boolean; backgroundTasks?: number; runningWorkers?: Array<{ name: string; object: string }>; now?: Date } = {}) {
-  return computeIdleTaskReminder({ serverId: fx.server.id, agentId: fx.agent.id, now: opts.now ?? NOW, freshSession: opts.freshSession, backgroundTasks: opts.backgroundTasks, runningWorkers: opts.runningWorkers });
+/** `messageFrames`: the writing the asking Computer declared; the tests below read the frames writing unless one is about a Computer that declared none. */
+function remind(fx: Fixture, opts: { freshSession?: boolean; backgroundTasks?: number; runningWorkers?: Array<{ name: string; object: string }>; now?: Date; messageFrames?: boolean } = {}) {
+  return computeIdleTaskReminder({ serverId: fx.server.id, agentId: fx.agent.id, now: opts.now ?? NOW, freshSession: opts.freshSession, backgroundTasks: opts.backgroundTasks, runningWorkers: opts.runningWorkers, messageFrames: opts.messageFrames ?? true });
 }
 
 async function nudgeRows(agentId: string) {
@@ -133,7 +134,7 @@ test("newly yours: listed with who assigned it and the notice; recorded, a secon
   assert.equal(item!.why, `newly yours (assigned by @${fx.owner.name})`);
   assert.deepEqual(first.backlog, []);
   assert.match(first.text, /^\[Raft task notice: 1 task is waiting on you\.\n/);
-  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] Rollout checklist — newly yours (assigned by @${fx.owner.name})`));
+  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] — newly yours (assigned by @${fx.owner.name})\n  │ Rollout checklist\n`), first.text);
   assert.ok(first.text.endsWith("No change → no reply needed.]"));
   assert.doesNotMatch(first.text, /background/);
 
@@ -144,6 +145,20 @@ test("newly yours: listed with who assigned it and the notice; recorded, a secon
 
   const second = await remind(fx, { now: new Date(NOW.getTime() + MIN) });
   assert.deepEqual(second, { send: false, reason: "no_change", items: [], backlog: [], text: "" });
+});
+
+test("newly yours, assigned by an account that is not live any more: no handle is printed (a retired person, a deleted agent)", async ({ seed }) => {
+  const fx = await fixture(seed);
+  const byPerson = await openTask(fx, { title: "From a person", assignedBy: fx.ownerActor, assignedAt: ago(10 * MIN) });
+  const byAgent = await openTask(fx, { title: "From an agent", assignedBy: fx.peerActor, assignedAt: ago(10 * MIN) });
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, fx.owner.id));
+  await deleteAgent(fx.peer.id);
+
+  const notice = await remind(fx);
+  assert.equal(notice.send, true, JSON.stringify(notice));
+  assert.deepEqual(notice.items.map((item) => [item.taskNumber, item.why]).sort(), [[byPerson.taskNumber, "newly yours"], [byAgent.taskNumber, "newly yours"]].sort());
+  assert.equal(notice.text.includes(`@${fx.owner.name}`), false, notice.text);
+  assert.equal(notice.text.includes(`@${fx.peer.name}`), false, notice.text);
 });
 
 test("someone replied after the agent's last message: listed; the agent's reply quiets it; another agent's action lists it again", async ({ seed }) => {
@@ -354,7 +369,7 @@ test("no assignee: a todo past 8h is listed once with who and why, on the known 
   assert.equal(first.items.length, 1);
   assert.equal(first.items[0]!.reason, "stale");
   assert.equal(first.items[0]!.why, "you created it, nobody took it (untouched for 9h)");
-  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] Split-off work — you created it, nobody took it (untouched for 9h)`));
+  assert.ok(first.text.includes(`#${fx.channel.name}:#${task.taskNumber} [todo] — you created it, nobody took it (untouched for 9h)\n  │ Split-off work\n`), first.text);
   assert.match(first.text, /^- Yours to do: claim it \(raft task claim\)\.$/m);
   assert.match(first.text, /^- For someone else: assign it to them with why as the reason \(raft task assign "#channel:#N" @who --reason /m);
   assert.match(first.text, /^- Won't be done: set it closed/m);
@@ -630,7 +645,7 @@ test("backlog: listed compactly on a reminder sent for another task, not counted
   assert.deepEqual(result.items.map((item) => item.taskNumber), [open.taskNumber]);
   assert.deepEqual(result.backlog, [{ ref: `#${fx.channel.name}:#${parked.taskNumber}`, taskNumber: parked.taskNumber, channel: `#${fx.channel.name}`, title: "Parked" }]);
   assert.match(result.text, /^\[Raft task notice: 1 task is waiting on you\.\n/);
-  assert.ok(result.text.includes(`Parked (backlog): optional. Pick one up if it can be done now and is worth doing:\n#${fx.channel.name}:#${parked.taskNumber} Parked`));
+  assert.ok(result.text.includes(`Parked (backlog): optional. Pick one up if it can be done now and is worth doing:\n#${fx.channel.name}:#${parked.taskNumber}\n  │ Parked\n`), result.text);
   assert.ok(result.text.includes("- Not now: set it to backlog and say in its conversation what would bring it back."));
   assert.deepEqual((await nudgeRows(fx.agent.id)).map((row) => row.taskId), [open.id], "only the listed open task is recorded");
 });

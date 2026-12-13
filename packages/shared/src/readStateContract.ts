@@ -98,3 +98,16 @@ export const readStateContract = {
     },
   }),
 } as const;
+
+/**
+ * Response header of the person's own read writes (row read, channel /
+ * conversation / Activity read-all): their read revision on the write's
+ * server after it, the `readSeq` the badge snapshot reports for that server
+ * once RisingWave has it (badge single source of truth contract §4,
+ * #proj-notification:#9). A decimal non-negative integer. A header, not a
+ * body field, because the read-all bodies are pinned by activity-v1 and
+ * decoded strictly. Absent on Done, unfollow, mute and on agents' reads.
+ * Not CORS-exposed: only the phone's native client reads it (a browser
+ * reader needs it in the Server's exposedHeaders and the edge policy together).
+ */
+export const READ_SEQ_HEADER = "X-Raft-Read-Seq";

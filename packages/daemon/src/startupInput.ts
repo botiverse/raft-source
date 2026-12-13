@@ -191,7 +191,7 @@ export function planStartupInput(request: StartupInputRequest): StartupInputPlan
       ? NATIVE_STANDING_PROMPT_STARTUP_INPUT
       : formatRuntimeProfileControlStartupInput(runtimeConfig.runtimeProfileControl, driver);
     promptSource = "runtime_profile_control";
-  } else if (isResume && resumePrompt) {
+  } else if (resumePrompt) {
     prompt = adoptAxSurfaceText(resumePrompt);
     promptSource = "resume_prompt";
     wakeMessageWithheldByResumePrompt = Boolean(wakeMessage) && wakeMessageTransient !== true;

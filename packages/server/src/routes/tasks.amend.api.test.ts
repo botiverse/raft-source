@@ -7,7 +7,7 @@ import { createApiTest } from "../test/integration/apiTest";
  * Pinned, over HTTP with a logged-in session:
  *  - a saved edit changes the task, records the `amended` event (History) and
  *    writes ONE line in the task's own discussion, worded for what changed
- *    ("changed the title" / "the description" / "the title and description");
+ *    ("renamed #N to …" / "edited the description of #N …" / "renamed … and edited its description"), with the line's structure (`actionMetadata`);
  *    it mentions nobody and makes nobody follow;
  *  - a stale `expectedRevision` is 409 with the current revision and writes
  *    nothing (row, event, line);
@@ -170,7 +170,16 @@ test("a member edits the title: the task changes, History records it, one line i
   });
 
   const [notice] = await waitForNotices(task.id, 1);
-  assert.equal(notice!.content, `✏️ ${member.displayName} changed the title of #${task.taskNumber} "Ship the edit route"`);
+  assert.equal(notice!.content, `✏️ ${member.displayName} renamed #${task.taskNumber} to "Ship the edit route"`);
+  // The line's structure: what clients render in the reader's language and fold by.
+  assert.deepEqual(notice!.actionMetadata, {
+    kind: "task-amend",
+    taskNumber: task.taskNumber,
+    actor: { type: "user", id: member.id, name: member.name, displayName: member.displayName || member.name },
+    changed: { title: true, description: false },
+    title: "Ship the edit route",
+    foldKey: `task-amend:${task.taskNumber}:user:${member.id}`,
+  });
   assert.equal(notice!.systemSubtype, "task.lifecycle_thread");
   assert.equal(notice!.channelId, (await readTask(task.id)).conversationChannelId, "the line lives in the task's own conversation");
   assert.deepEqual(await getDb().select().from(messageMentions).where(eq(messageMentions.messageId, notice!.id)), [], "it mentions nobody");
@@ -194,7 +203,7 @@ test("clearing the description, and editing both: the line says what changed", a
   assert.equal(((await cleared.json()) as { task: { description: string | null } }).task.description, null);
   assert.equal((await readTask(task.id)).description, null);
   const [first] = await waitForNotices(task.id, 1);
-  assert.equal(first!.content, `✏️ ${owner.displayName} changed the description of #${task.taskNumber} "amend-desc task"`);
+  assert.equal(first!.content, `✏️ ${owner.displayName} edited the description of #${task.taskNumber} "amend-desc task"`);
 
   const both = await editTask(app.baseUrl, token, server.id, task.id, { title: "Renamed", description: "New details" });
   assert.equal(both.status, 200, await both.clone().text());
@@ -203,7 +212,7 @@ test("clearing the description, and editing both: the line says what changed", a
   assert.equal(after.description, "New details");
   const notices = await waitForNotices(task.id, 2);
   assert.ok(
-    notices.some((row) => row.content === `✏️ ${owner.displayName} changed the title and description of #${task.taskNumber} "Renamed"`),
+    notices.some((row) => row.content === `✏️ ${owner.displayName} renamed #${task.taskNumber} to "Renamed" and edited its description`),
     JSON.stringify(notices.map((row) => row.content)),
   );
   assert.equal((await amendedEvents(task.id)).length, 2);
@@ -296,7 +305,7 @@ test("raft task amend writes the same line as a web edit", async ({ app }) => {
   assert.equal((await readTask(task.id)).description, "Agent details");
 
   const [notice] = await waitForNotices(task.id, 1);
-  assert.match(notice!.content, new RegExp(`^✏️ .+ changed the description of #${task.taskNumber} "amend-agent task"$`, "u"));
+  assert.match(notice!.content, new RegExp(`^✏️ .+ edited the description of #${task.taskNumber} "amend-agent task"$`, "u"));
   assert.equal(notice!.messageType, "system");
 });
 

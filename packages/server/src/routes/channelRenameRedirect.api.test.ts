@@ -297,22 +297,6 @@ test("a public channel the agent isn't in: redirected, as #new resolves for it",
   assertRedirect(await read(app, f, `#${oldName}`), `#${oldName}`, `#${newName}`, "read");
 });
 
-test("a personal assistant gets the plain refusals on send and read", async ({ app }) => {
-  const f = await seed("assistant");
-  await addAgent(f.channel.id, f.agent.id);
-  await getDb().update(agents).set({ assistantOwnerUserId: f.owner.id, machineId: null }).where(eq(agents.id, f.agent.id));
-  const oldName = f.channel.name;
-  await renameAsOwner(app, f, f.channel.id, `rn-assistant-new-${f.suffix}`);
-
-  // An assistant sends through the v2 send (assistantRouteAllowlist).
-  const sent = await send(app, f, `#${oldName}`, {}, "v2/send");
-  assert.equal(sent.status, 404);
-  assert.deepEqual(sent.body, refusalBody(targetNotFoundRefusal(`#${oldName}`)));
-  const readBack = await read(app, f, `#${oldName}`);
-  assert.equal(readBack.status, 404);
-  assert.deepEqual(readBack.body, refusalBody(AGENT_CHANNEL_NOT_FOUND_REFUSAL));
-});
-
 test("a hidden private channel that holds the old name now does not stop the redirect", async ({ app }) => {
   const f = await seed("hidden-holder");
   await addAgent(f.channel.id, f.agent.id);

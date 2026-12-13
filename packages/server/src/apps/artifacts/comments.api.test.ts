@@ -10,9 +10,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { AGENT_API_ARTIFACT_COMMENT_EXCERPT_CHARS, artifactLinkId, asArtifactId, asServerId, type AgentMessage, type ArtifactAgentAppEvent } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { agents, objectEventRecipients, objectEvents, thirdPartyAgentEvents } from "../../db/schema";
+import { agents, objectEventRecipients, objectEvents, servers, thirdPartyAgentEvents, users } from "../../db/schema";
 import { AgentOrchestrator } from "../../services/agentOrchestrator";
-import { createAgent } from "../../services/agentService";
+import { createAgent, deleteAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
 import { addAgent, addHuman, createChannel, removeAgent } from "../../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
@@ -25,6 +25,7 @@ import type { createSeed } from "../../test/integration/seed";
 import { appNoticeOutbox } from "../../services/firstPartyAppHost";
 import type { SystemAppAgentEventDeliverer } from "../../services/systemAppAgentEvents";
 import { createArtifactAgentApi } from "./routes";
+import { namer } from "./apiCommon";
 import { artifactNoticeDeliveryVerdicts, flushDueArtifactNotices, sendQueued } from "./notices";
 import { artifactsApp } from "./register";
 import { __setArtifactR2StoreForTests } from "./blobStore";
@@ -174,6 +175,44 @@ test("flag off: comment, follow and unfollow answer 403 ARTIFACTS_NOT_ENABLED an
   assert.equal(await flushDue(world.orchestrator as never), 0);
   assert.equal(await pendingOf(id, world.agentA.id), null);
   assert.equal(world.delivered.length, 0);
+});
+
+test("an agent reads a name only for a live account: a retired person, a deleted agent and an agent of a closed server have none (the writers' fixed word, never a handle)", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const retired = await seed.human();
+  const refs = {
+    owner: { type: "user" as const, id: world.owner.id },
+    retired: { type: "user" as const, id: retired.id },
+    agentA: { type: "agent" as const, id: world.agentA.id },
+    agentB: { type: "agent" as const, id: world.agentB.id },
+    peerAgent: { type: "agent" as const, id: world.peerAgent.id },
+  };
+  const named = async () => {
+    const name = await namer(Object.values(refs));
+    return Object.fromEntries(Object.entries(refs).map(([key, ref]) => [key, name(ref).name]));
+  };
+  const live = { owner: world.owner.name, retired: retired.name, agentA: world.agentA.name, agentB: world.agentB.name, peerAgent: world.peerAgent.name };
+  assert.deepEqual(await named(), live);
+
+  // What an agent reads of a comment by B, before and after B is deleted and its handle taken by another agent.
+  const id = await createSite(world, app);
+  await read(app, world.keys.b, id);
+  assert.equal((await comment(app, world.keys.b, id, { body: "three card states?" })).status, 201);
+  const authors = async () => (await call(app.baseUrl, "GET", `/artifacts/${id}/comments?all=true`, world.keys.a)).body.comments.map((entry: { author: unknown }) => entry.author);
+  assert.deepEqual(await authors(), [{ type: "agent", name: world.agentB.name }]);
+
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, retired.id));
+  await deleteAgent(world.agentB.id);
+  assert.equal((await createAgent(world.server.id, world.agentB.name, { runtime: "claude", model: "sonnet" })).name, world.agentB.name, "the handle is free again");
+  const peerServerId = (await getDb().select({ serverId: agents.serverId }).from(agents).where(eq(agents.id, world.peerAgent.id)))[0]!.serverId;
+  await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, peerServerId));
+  assert.deepEqual(await named(), { ...live, retired: null, agentB: null, peerAgent: null });
+  assert.deepEqual(await authors(), [{ type: "agent", name: null }]);
+
+  // By the account's state, not the name: live again, named again.
+  await getDb().update(users).set({ retiredAt: null, retiredReason: null }).where(eq(users.id, retired.id));
+  await getDb().update(servers).set({ deletedAt: null }).where(eq(servers.id, peerServerId));
+  assert.deepEqual(await named(), { ...live, agentB: null });
 });
 
 test("a comment: on a file and place, a reply in the same place, on an older version; listed as S1a lists comments", async ({ app, seed }) => {
@@ -413,8 +452,8 @@ test("mentions: another person's assistant is an unknown name to an agent", asyn
   const world = await seedWorld(seed, app);
   const id = await createSite(world, app);
   await read(app, world.keys.b, id);
-  const assistant = await createAgent(world.server.id, `cm-assistant-${label()}`, {
-    runtime: "external", model: "external", creatorType: "user", creatorId: world.owner.id, kind: "personal_assistant",
+  const assistant = await createAgent(world.server.id, `cm-pa-${label()}`, {
+    runtime: "external", model: "external", creatorType: "user", creatorId: world.owner.id,
   });
   await getDb().update(agents).set({ assistantOwnerUserId: world.owner.id }).where(eq(agents.id, assistant.id));
   for (const home of [{ homeKind: "conversation" as const, homeChannelId: world.priv.id }, { homeKind: "server" as const, homeChannelId: null }]) {
@@ -464,10 +503,14 @@ test("mentions: an agent that sees it is told at once; a person, an unknown name
   assert.equal(notice.comments!.count, 1);
   assert.equal(notice.comments!.latest[0]!.id, res.body.comment.id);
   assert.equal(notice.comments!.latest[0]!.author.name, world.agentB.name);
-  // Mentioned isn't following; C's read position covers the comment it was shown.
-  assert.equal(await subscriptionOf(id, world.agentC.id), null);
+  // A direct @mention auto-follows a visible agent (reason: "followed") without advancing its read position, and sets followedByMention.
+  assert.equal(notice.followedByMention, true);
+  assert.ok(message!.content.includes(`This mention made you follow the artifact. To stop its other notices: raft artifact unfollow ${id}`), message!.content);
+  const cSub = await subscriptionOf(id, world.agentC.id);
+  assert.ok(cSub && cSub.reason === "followed" && cSub.unsubscribedAt === null);
   assert.equal(noticesTo(world, world.agentOut.id).length, 0);
   assert.equal((await eventsOf(world.agentOut.id)).length, 0);
+  assert.equal(await subscriptionOf(id, world.agentOut.id), null, "unseen agent is not auto-followed");
   // A, a follower, was pushed its own notice at once, as a message reaches it (#55): nothing waits.
   const [followerMessage, ...moreToA] = noticesTo(world, world.agentA.id);
   assert.equal(moreToA.length, 0);
@@ -479,10 +522,20 @@ test("mentions: an agent that sees it is told at once; a person, an unknown name
   assert.ok(followerMessage!.content.includes(`New comment by @${world.agentB.name} on "Site"`), followerMessage!.content);
   assert.equal(await pendingOf(id, world.agentA.id), null);
 
-  // A follower who is mentioned is told once, as mentioned (not also as a follower).
+  // A follower who is mentioned is told once, as mentioned (not also as a follower) without followedByMention; C, now following from the earlier @mention, hears it as a follower.
   const toA = await comment(app, world.keys.b, id, { body: `@${world.agentA.name} and you?` });
-  assert.deepEqual(toA.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "mentioned" }]);
-  assert.deepEqual(noticesTo(world, world.agentA.id).map((message) => appEventOf(message)!.reason), ["subscribed", "mentioned"]);
+  assert.deepEqual(
+    (toA.body.notified as Array<{ actor: { type: string; name: string }; reason: string }>).sort((x, y) => x.actor.name.localeCompare(y.actor.name)),
+    [
+      { actor: { type: "agent", name: world.agentA.name }, reason: "mentioned" },
+      { actor: { type: "agent", name: world.agentC.name }, reason: "subscribed" },
+    ].sort((x, y) => x.actor.name.localeCompare(y.actor.name)),
+  );
+  const aNotices = noticesTo(world, world.agentA.id);
+  assert.deepEqual(aNotices.map((message) => appEventOf(message)!.reason), ["subscribed", "mentioned"]);
+  assert.equal(appEventOf(aNotices[1]!)!.followedByMention, undefined, "already-following agent does not get followedByMention");
+  assert.ok(!aNotices[1]!.content.includes("This mention made you follow"), aNotices[1]!.content);
+  assert.deepEqual(noticesTo(world, world.agentC.id).map((message) => appEventOf(message)!.reason), ["mentioned", "subscribed"]);
   assert.equal(await pendingOf(id, world.agentA.id), null);
 });
 
@@ -659,7 +712,7 @@ test("a held comment with seen passes over versions that didn't hold it, counted
   assert.equal((await comment(app, world.keys.a, id, { body: "ok again", path: "a.html", seen: stopped.body.details.seen })).status, 409);
 });
 
-test("following: publishing and commenting follow; a stop sticks and drops a legacy batch; following again clears it; mentions still reach", async ({ app, seed }) => {
+test("following: publishing and commenting follow; a stop sticks for push/comment and drops a legacy batch; a direct @mention or explicit follow reactivates it", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const id = await createSite(world, app);
   assert.equal((await subscriptionOf(id, world.agentA.id))!.reason, "published");
@@ -679,19 +732,30 @@ test("following: publishing and commenting follow; a stop sticks and drops a leg
   assert.equal(mine.body.newlySubscribed, false);
   assert.equal((await publishOn(app, world.keys.a, id, [text("a.html", "a2")])).newlySubscribed, false);
   assert.notEqual((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null);
-  // A mention still reaches it.
+  // A direct @mention reaches it AND reactivates follow while keeping its original reason ("published").
   await read(app, world.keys.b, id);
   const mention = await comment(app, world.keys.b, id, { body: `@${world.agentA.name} ?` });
   assert.deepEqual(mention.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "mentioned" }]);
   assert.equal(noticesTo(world, world.agentA.id).length, 1);
+  assert.equal(appEventOf(noticesTo(world, world.agentA.id)[0]!)!.followedByMention, true, "re-mention after unfollow sets followedByMention");
+  assert.ok(noticesTo(world, world.agentA.id)[0]!.content.includes(`This mention made you follow the artifact. To stop its other notices: raft artifact unfollow ${id}`), "re-mention notice includes follow explanation and unfollow command");
+  const reactivated = await subscriptionOf(id, world.agentA.id);
+  assert.equal(reactivated!.unsubscribedAt, null, "direct @mention reactivates follow after explicit unfollow");
+  assert.equal(reactivated!.reason, "published", "reactivation preserves the earlier reason");
+  const afterMention = await comment(app, world.keys.b, id, { body: "follow-up after mention" });
+  assert.deepEqual(afterMention.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "subscribed" }]);
+  assert.equal(noticesTo(world, world.agentA.id).length, 2, "reactivated follower receives subsequent comments");
 
+  // Unfollowing again stops notices, and explicit follow clears it too.
+  assert.equal((await unfollow(app, world.keys.a, id)).status, 200);
+  assert.notEqual((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null);
   const again = await follow(app, world.keys.a, id);
   assert.deepEqual(again.body, { artifact: { id, name: artifactLinkId(asArtifactId(id)), title: "Site", currentVersion: 2 }, following: true });
   assert.equal((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null);
   await read(app, world.keys.b, id);
   const back = await comment(app, world.keys.b, id, { body: "welcome back" });
   assert.deepEqual(back.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "subscribed" }]);
-  assert.equal(noticesTo(world, world.agentA.id).length, 2, "the follower is told at once");
+  assert.equal(noticesTo(world, world.agentA.id).length, 3, "the follower is told at once");
   // Stopping drops a batch still waiting from before #55.
   await queueLegacyBatch(id, world.agentA.id, [back.body.comment.id], later(LEGACY_BATCH_MS));
   await unfollow(app, world.keys.a, id);
@@ -1415,16 +1479,18 @@ test("inbox/app-follow on app:system.artifacts/<ref> shares artifact_subscriptio
   assert.equal(stoppedAgain.status, 200);
   assert.equal(stoppedAgain.body.changed, false);
 
-  // Follower comments no longer reach A, while a direct @mention still reaches A and lists in inbox check.
+  // Follower comments no longer reach A, while a direct @mention reaches A, lists in inbox check, and reactivates follow.
   assert.deepEqual((await comment(app, world.keys.b, id, { body: "ignored follower comment" })).body.notified, []);
   assert.deepEqual(await listedFor(world.agentA.id), []);
   const mentioned = await comment(app, world.keys.b, id, { body: `hey @${world.agentA.name}` });
   assert.equal(mentioned.status, 201);
   assert.deepEqual(mentioned.body.notified, [{ actor: { type: "agent", name: world.agentA.name }, reason: "mentioned" }]);
   assert.deepEqual(await listedFor(world.agentA.id), [id], "a later @mention still lists");
+  assert.equal((await subscriptionOf(id, world.agentA.id))!.unsubscribedAt, null, "direct @mention reactivates follow");
 
-  // Re-following via link short id normalizes `target` to canonical `pt_<uuid>` and clears `unsubscribedAt`.
+  // Unfollow again, then re-follow via link short id: normalizes `target` to canonical `pt_<uuid>` and clears `unsubscribedAt`.
   await read(app, world.keys.a, id);
+  assert.equal((await inboxFollow(world.keys.a, `app:system.artifacts/${id}`, false)).body.changed, true);
   const refollowed = await inboxFollow(world.keys.a, `app:system.artifacts/${shortId}`, true);
   assert.equal(refollowed.status, 200, JSON.stringify(refollowed.body));
   assert.deepEqual(refollowed.body, { ok: true, target: `app:system.artifacts/${id}`, following: true, changed: true, applied: true });
@@ -1483,4 +1549,39 @@ test("inbox/app-follow on app:system.artifacts/<ref> shares artifact_subscriptio
   const outsiderUnfollow = await inboxFollow(world.keys.peer, `app:system.artifacts/${id}`, false);
   assert.equal(outsiderUnfollow.status, 200);
   assert.deepEqual(outsiderUnfollow.body, { ok: true, target: `app:system.artifacts/${id}`, following: false, changed: false, applied: true });
+});
+
+test("direct @mention in a review auto-follows a visible agent and reactivates follow after explicit unfollow without advancing read position (#471)", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  const id = await createSite(world, app);
+  await read(app, world.keys.b, id);
+  // First review mentions C (who has never read or followed the Artifact): C auto-follows, and C's read position stays absent so the comment remains unseen.
+  const firstReview = await call(app.baseUrl, "POST", `/artifacts/${id}/reviews`, world.keys.b, {
+    body: "Please check",
+    comments: [{ path: "a.html", body: `@${world.agentC.name} take a look` }],
+  });
+  assert.equal(firstReview.status, 201, JSON.stringify(firstReview.body));
+  const cSub = await subscriptionOf(id, world.agentC.id);
+  assert.ok(cSub && cSub.reason === "followed" && cSub.unsubscribedAt === null, "review @mention auto-follows visible agent");
+  const cReadPos = await getDb().select().from(artifactReadPositions).where(and(eq(artifactReadPositions.itemId, id), eq(artifactReadPositions.actorType, "agent"), eq(artifactReadPositions.actorId, world.agentC.id)));
+  assert.equal(cReadPos.length, 0, "mention auto-follow never advances an agent's read position");
+  assert.equal(appEventOf(noticesTo(world, world.agentC.id)[0]!)!.followedByMention, true);
+  assert.ok(noticesTo(world, world.agentC.id)[0]!.content.includes(`This mention made you follow the artifact. To stop its other notices: raft artifact unfollow ${id}`), "review mention notice includes follow explanation and unfollow command");
+
+  // Unfollow C, then re-mention C in another review: follow reactivates and subsequent non-mention comments reach C as subscribed.
+  assert.equal((await unfollow(app, world.keys.c, id)).status, 200);
+  assert.notEqual((await subscriptionOf(id, world.agentC.id))!.unsubscribedAt, null);
+  const secondReview = await call(app.baseUrl, "POST", `/artifacts/${id}/reviews`, world.keys.b, {
+    body: `Ping @${world.agentC.name}`,
+    comments: [{ path: "a.html", body: "one more detail" }],
+  });
+  assert.equal(secondReview.status, 201, JSON.stringify(secondReview.body));
+  assert.equal((await subscriptionOf(id, world.agentC.id))!.unsubscribedAt, null, "review @mention reactivates follow after unfollow");
+
+  const plain = await comment(app, world.keys.b, id, { body: "general update" });
+  assert.equal(plain.status, 201);
+  assert.ok(
+    (plain.body.notified as Array<{ actor: { name: string }; reason: string }>).some((n) => n.actor.name === world.agentC.name && n.reason === "subscribed"),
+    "reactivated agent receives subsequent follower notices",
+  );
 });

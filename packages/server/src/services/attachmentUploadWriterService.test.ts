@@ -1,10 +1,12 @@
 import { dbTestEveryCase as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Readable } from "node:stream";
 import { eq } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
+  attachmentObjects,
   attachmentTransferArtifacts,
   attachmentTransferIntents,
   attachments,
@@ -15,6 +17,15 @@ import type { StorageBackend } from "./storageService";
 import { createChannel } from "./channelService";
 import { createServer } from "./serverService";
 import { uploadAttachmentBuffers } from "./attachmentUploadWriterService";
+import {
+  canGenerateImagePreview,
+  generateSvgRasterPreview,
+  generateThumbnail,
+  isSvgAttachmentMimeType,
+  normalizeUploadedMimeType,
+} from "../routes/attachments";
+import { useHostSafeHeicMemoryLimit } from "../test/nativeImageDecodeFixture";
+import { nativeImageDecodeConfigFromEnv, setNativeImageDecodeConfigForTests } from "./attachmentImageDecode/nativeThumbnail";
 import {
   ATTACHMENT_STORAGE_KEY_PREFIX,
   PUBLIC_CONTENT_V2_KEY_PREFIX,
@@ -101,6 +112,39 @@ test("the common web and agent writer commits every transfer plan before its fir
     (await getDb().select().from(attachmentTransferArtifacts)).every((artifact) => artifact.state === "adopted"),
     true,
   );
+});
+
+test("an agent's buffer upload stores the sha256 of the bytes it wrote (#wg-agent-migration:#32)", async () => {
+  const { server, channel } = await fixture();
+  const written = new Map<string, Buffer>();
+  const storage: StorageBackend = {
+    put: async (key, data) => { written.set(key, data); },
+    get: async () => Readable.from([]),
+    delete: async () => undefined,
+  };
+  const bytes = Buffer.from("screenshot bytes \u0000\u00ff", "utf8");
+
+  const [row] = await uploadAttachmentBuffers({
+    serverId: server.id,
+    channelId: channel.id,
+    uploaderId: randomUUID(),
+    uploaderType: "agent",
+    files: [{ buffer: bytes, filename: "shot.bin", mimeType: "application/octet-stream" }],
+    storage,
+    cdnStorage: null,
+    preview: {
+      canGenerate: () => false,
+      generateThumbnail: async () => Buffer.alloc(0),
+      isSvg: () => false,
+      generateSvgRasterPreview: async () => Buffer.alloc(0),
+    },
+    now: new Date("2026-08-12T00:00:00.000Z"),
+  });
+
+  const [object] = await getDb().select().from(attachmentObjects).where(eq(attachmentObjects.storageKey, row.storageKey));
+  assert.equal(object.uploaderType, "agent");
+  assert.equal(object.contentHash, createHash("sha256").update(written.get(row.storageKey)!).digest("hex"));
+  assert.equal(object.contentHash, createHash("sha256").update(bytes).digest("hex"));
 });
 
 test("one failed PUT waits for every concurrent write to settle before cleanup becomes eligible", async () => {
@@ -360,4 +404,60 @@ test("a failed original waits for its in-flight preview before the transfer is f
     (await getDb().select().from(attachmentTransferIntents)).every((intent) => intent.state === "failed"),
     true,
   );
+});
+
+test("a multipart HEIC gets its thumbnail from the native decoder; a broken one, or no decoder, still uploads without (#raft-architecture:#72)", async () => {
+  const input = await fixture();
+  const heic = readFileSync(new URL("../routes/fixtures/preview-sample.heic", import.meta.url));
+  const upload = async (buffer: Buffer) => {
+    const puts = new Map<string, Buffer>();
+    const cdnStorage: StorageBackend = {
+      put: async (key: string, bytes: Buffer) => { puts.set(key, bytes); },
+      get: async () => Readable.from([]),
+      delete: async () => undefined,
+    };
+    const filename = "photo.heic";
+    const [row] = await uploadAttachmentBuffers({
+      serverId: input.server.id,
+      channelId: input.channel.id,
+      uploaderId: input.owner.id,
+      uploaderType: "user",
+      files: [{ buffer, filename, mimeType: normalizeUploadedMimeType(filename, "image/heic", buffer) }],
+      storage: recordingPreviewStorage(),
+      cdnStorage,
+      // What the multipart routes pass.
+      preview: {
+        canGenerate: canGenerateImagePreview,
+        generateThumbnail,
+        isSvg: isSvgAttachmentMimeType,
+        generateSvgRasterPreview,
+      },
+      now: new Date("2026-08-12T00:00:00.000Z"),
+    });
+    return { row: row!, puts };
+  };
+
+  const restore = useHostSafeHeicMemoryLimit();
+  try {
+    const good = await upload(heic);
+    assert.ok(good.row.thumbnailKey);
+    assert.equal(good.puts.get(good.row.thumbnailKey)?.subarray(8, 12).toString("ascii"), "WEBP");
+
+    const broken = await upload(heic.subarray(0, Math.floor(heic.length / 2)));
+    assert.equal(broken.row.thumbnailKey, null);
+    assert.equal(broken.puts.size, 0);
+  } finally {
+    restore();
+  }
+
+  setNativeImageDecodeConfigForTests({
+    ...nativeImageDecodeConfigFromEnv(),
+    binaries: { ...nativeImageDecodeConfigFromEnv().binaries, prlimit: "/nonexistent/prlimit" },
+  });
+  try {
+    const without = await upload(heic);
+    assert.equal(without.row.thumbnailKey, null);
+  } finally {
+    setNativeImageDecodeConfigForTests(null);
+  }
 });

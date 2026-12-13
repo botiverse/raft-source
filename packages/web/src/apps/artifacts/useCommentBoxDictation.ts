@@ -9,19 +9,41 @@ import { ArtifactConversationContext } from "./artifactRecentConversation";
 import { useArtifactViewerStore } from "./artifactViewerStore";
 
 /**
- * Settle dictation before a box sends (matching the message composer): when already stopped (including post-stop
- * background refinement), `waitForPendingFinal` returns `null` immediately (WYSIWYG); when the mic is still active,
- * it stops and flushes immediately and waits up to 1 s for trailing words before `endOnSubmit` cleans up. What to
- * send is read from the field after that, not from the render that started the send.
+ * Settle dictation before a box sends (matching the message composer): immediately stops any active mic/transport or
+ * post-stop refinement while preserving what is currently visible (unified WYSIWYG, `#wg-live:#32`). What to send is
+ * read from the field after that, not from the render that started the send.
  */
-export async function settleDictation(
-  dictation: Pick<ComposerVoiceDictationBinding, "waitForPendingFinal" | "endOnSubmit">,
+export function settleDictation(
+  dictation: Pick<ComposerVoiceDictationBinding, "endOnSubmit">,
   field: () => HTMLTextAreaElement | null,
-): Promise<string | null | undefined> {
-  const wait = dictation.waitForPendingFinal();
-  if (wait === false || (wait && !(await wait))) return null;
+): string | undefined {
   dictation.endOnSubmit();
   return field()?.value;
+}
+
+export type CommentBoxDictationSubmitResult =
+  | { readonly status: "ready"; readonly words: string | undefined }
+  | { readonly status: "cancelled" };
+
+/**
+ * Conditional Option A flush before posting a comment (`#wg-live:#71`): 0 ms synchronous WYSIWYG when settled or
+ * non-listening; bounded <= 700 ms tail flush only when an active mic has in-flight speech/transcript. Re-reads the
+ * field after flush resolves so newly arrived tail words are posted.
+ */
+export function settleDictationForSubmit(
+  dictation: Pick<ComposerVoiceDictationBinding, "flushBeforeSubmit">,
+  field: () => HTMLTextAreaElement | null,
+): CommentBoxDictationSubmitResult | Promise<CommentBoxDictationSubmitResult> {
+  const prepared = dictation.flushBeforeSubmit();
+  if ("then" in prepared) {
+    return prepared.then((res) => (
+      res.status === "cancelled"
+        ? { status: "cancelled" as const }
+        : { status: "ready" as const, words: field()?.value }
+    ));
+  }
+  if (prepared.status === "cancelled") return { status: "cancelled" };
+  return { status: "ready", words: field()?.value };
 }
 
 /**
@@ -66,5 +88,6 @@ export function useCommentBoxDictation({ artifactId, inputRef, write, disabled }
     syncComposerValue,
   });
   const settle = useCallback(() => settleDictation(dictation, () => inputRef.current), [dictation, inputRef]);
-  return { dictation, settle };
+  const settleForSubmit = useCallback(() => settleDictationForSubmit(dictation, () => inputRef.current), [dictation, inputRef]);
+  return { dictation, settle, settleForSubmit, reportSubmitted: dictation.reportSubmitted };
 }

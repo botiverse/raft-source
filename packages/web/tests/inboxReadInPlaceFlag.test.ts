@@ -2,8 +2,14 @@
  * #244 step 3a (inbox_read_inplace_v1, default off): a persisted read of a row
  * Activity already lists, still showing the read, sends no re-read; its row is
  * still judged by the next first-window read (`inbox.inplace.reread`).
- * A read of an unlisted row, live messages and thread replies re-read as
- * before, and with the flag off every persisted read re-reads.
+ * Live messages and thread replies re-read as before (a read of an unlisted
+ * row is #618's, inboxReadPersistedRow.ts), and with the flag off every
+ * persisted read of a listed row re-reads.
+ *
+ * The per-row position rule (inboxRowPosition.ts readPersistedSkipsListReread;
+ * flag inbox_row_position_v1 retired, always on) takes a persisted read of
+ * every listed row but a joint one, so step 3a is driven here on joint rows,
+ * the rows it still serves.
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -41,7 +47,7 @@ function channelRow(overrides: Partial<ChannelItem> = {}): ChannelItem {
     kind: "channel",
     channelId: "channel-244",
     channelName: "general",
-    channelType: "channel",
+    channelType: "joint",
     lastMessageId: "message-1",
     latestActivitySeq: "100",
     firstUnreadMessageId: "message-1",
@@ -188,16 +194,19 @@ test("flag on: a skipped read the server disagrees with is still recorded as dri
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "conflict");
     assert.equal(traces[0].attrs["inbox.inplace.result"], "unread");
+    assert.equal(traces[0].attrs["inbox.inplace.field"], "unread", "every conflict says what differs (#raft-architecture:#67)");
+    assert.match(traces[0].detail, /;field=unread/);
+    assert.equal(traces[0].attrs["inbox.inplace.check_id"], undefined);
     assert.equal(traces[0].attrs["inbox.inplace.reread"], "skipped");
   } finally { restore(); }
 });
 
-test("flag on: a persisted read of a row the list does not show still re-reads", async () => {
+test("flag on: a persisted read of a row the list does not show is #618's: nothing read on a settled list with no more rows", async () => {
   reset([channelRow()], true);
   try {
     readAndPersist("channel-unlisted");
     await vi.advanceTimersByTimeAsync(0);
-    assert.deepEqual(reads, [{ reason: "realtime_fallback", trigger: "read_persisted" }]);
+    assert.deepEqual(reads, [], "inboxReadPersistedRow.ts; its re-read cases: tests/inboxReadPersistedRow.test.ts");
   } finally { restore(); }
 });
 
@@ -258,7 +267,7 @@ test("flag on: reading a listed thread (threadStore clearThreadUnread) clears it
     kind: "thread",
     threadChannelId: "thread-244",
     parentMessageId: "parent-1",
-    parentChannelId: "channel-244",
+    parentChannelId: "channel-244", parentChannelType: "joint",
     latestActivityMessageId: "reply-1",
     latestActivitySeq: "50",
     replyCount: 1,
@@ -311,7 +320,7 @@ test("flag on: reading a row with an @ on an uncounted message clears the @ (no 
     kind: "thread",
     threadChannelId: "thread-244",
     parentMessageId: "parent-1",
-    parentChannelId: "channel-244",
+    parentChannelId: "channel-244", parentChannelType: "joint",
     latestActivityMessageId: "line-1",
     latestActivitySeq: "50",
     replyCount: 1,
@@ -378,16 +387,134 @@ test("an answer at a newer message that agrees on unread, @ and order is a match
   } finally { restore(); }
 });
 
-test("an answer at a newer message that disagrees still reports served_ahead with the drift", async () => {
+// #raft-architecture:#67: an answer ahead of the row that differs is the view
+// ahead, not a conflict: `served_ahead` (noop) with its field and a check id;
+// the next answer covering the row says whether the row converged.
+
+/** A read of the joint row noted, then an answer at a newer message, with one unread: `served_ahead`. */
+async function servedAheadOnce() {
+  readAndPersist();
+  await vi.advanceTimersByTimeAsync(0);
+  served = [channelRow({ lastMessageId: "message-2", latestActivitySeq: "101", unreadCount: 1, firstUnreadMessageId: "message-2" })];
+  requestInboxBackgroundRefresh("message_new");
+  await vi.advanceTimersByTimeAsync(0);
+  assert.equal(traces.length, 1);
+  const first = traces[0];
+  assert.equal(first.outcome, "noop", "not a conflict");
+  assert.equal(first.attrs["inbox.inplace.result"], "served_ahead");
+  assert.equal(first.attrs["inbox.inplace.field"], "unread");
+  assert.equal(first.attrs["inbox.inplace.sample_rate"], "1");
+  assert.equal(first.attrs["inbox.inplace.converged"], undefined);
+  assert.match(String(first.attrs["inbox.inplace.check_id"]), /^[0-9a-f-]{16,}$/);
+  assert.match(first.detail, /;result=served_ahead;unread=0\/1;.*;served_ahead_drift=unread;field=unread;check_id=/);
+  return first;
+}
+
+/** The next list read, past the background throttle. */
+async function nextListRead(trigger = "message_new") {
+  await vi.advanceTimersByTimeAsync(INBOX_BACKGROUND_REFRESH_INTERVAL_MS * 2);
+  requestInboxBackgroundRefresh(trigger as never);
+  await vi.advanceTimersByTimeAsync(INBOX_BACKGROUND_REFRESH_INTERVAL_MS * 2);
+}
+
+test("served_ahead, then the next answer agrees with the row: served_ahead_followup converged=true (noop), same check id and sample rate", async () => {
   reset([channelRow()], true);
   try {
-    readAndPersist();
-    await vi.advanceTimersByTimeAsync(0);
-    served = [channelRow({ lastMessageId: "message-2", latestActivitySeq: "101", unreadCount: 1, firstUnreadMessageId: "message-2" })];
-    requestInboxBackgroundRefresh("message_new");
-    await vi.advanceTimersByTimeAsync(0);
-    assert.equal(traces.length, 1);
-    assert.equal(traces[0].outcome, "conflict");
-    assert.equal(traces[0].attrs["inbox.inplace.result"], "served_ahead+unread");
+    const first = await servedAheadOnce();
+    // The row took the answer; the next one agrees.
+    await nextListRead();
+    assert.equal(traces.length, 2);
+    const followup = traces[1];
+    assert.equal(followup.outcome, "noop");
+    assert.equal(followup.attrs["inbox.inplace.result"], "served_ahead_followup");
+    assert.equal(followup.attrs["inbox.inplace.converged"], "true");
+    assert.equal(followup.attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+    assert.equal(followup.attrs["inbox.inplace.sample_rate"], first.attrs["inbox.inplace.sample_rate"]);
+    assert.equal(followup.attrs["inbox.inplace.field"], "unread");
+    assert.equal(followup.attrs["inbox.inplace.scope"], "list");
+    // Settled: a later answer says nothing more of it.
+    await nextListRead();
+    assert.equal(traces.length, 2);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    assert.equal(traces.length, 2, "no expiry after its follow-up");
   } finally { restore(); }
+});
+
+test("served_ahead, then the next answer still differs from the row: served_ahead_followup converged=false is a conflict under its field", async () => {
+  reset([channelRow()], true);
+  try {
+    const first = await servedAheadOnce();
+    const shown = useInboxStore.getState().items[0];
+    // The server's count moves on with no message here (no live patch): the row shown no longer agrees.
+    served = [channelRow({ lastMessageId: "message-2", latestActivitySeq: "101", unreadCount: shown.unreadCount + 2, firstUnreadMessageId: "message-2" })];
+    await nextListRead();
+    assert.equal(traces.length, 2);
+    const followup = traces[1];
+    assert.equal(followup.outcome, "conflict");
+    assert.equal(followup.attrs["inbox.inplace.result"], "served_ahead_followup");
+    assert.equal(followup.attrs["inbox.inplace.converged"], "false");
+    assert.equal(followup.attrs["inbox.inplace.field"], "unread");
+    assert.equal(followup.attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+    assert.equal(followup.attrs["inbox.inplace.sample_rate"], "1");
+  } finally { restore(); }
+});
+
+test("served_ahead: a list answer that leaves the row out does not cover it; the next one that has it does", async () => {
+  reset([channelRow()], true);
+  try {
+    const first = await servedAheadOnce();
+    const shown = useInboxStore.getState().items[0] as ChannelItem;
+    served = [channelRow({ channelId: "channel-other", lastMessageAt: "2026-11-11T11:00:00.000Z" })];
+    await nextListRead();
+    assert.equal(traces.filter((trace) => String(trace.attrs["inbox.inplace.result"]).startsWith("served_ahead_")).length, 0, "no follow-up from an answer without the row");
+    useInboxStore.setState({ items: [shown] });
+    served = [shown];
+    await nextListRead();
+    const followups = traces.filter((trace) => trace.attrs["inbox.inplace.result"] === "served_ahead_followup");
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0].attrs["inbox.inplace.converged"], "true");
+    assert.equal(followups[0].attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+  } finally { restore(); }
+});
+
+test("served_ahead no answer covers within 5 minutes: served_ahead_expired (followup_missing), same check id, field and sample rate", async () => {
+  reset([channelRow()], true);
+  try {
+    const first = await servedAheadOnce();
+    await vi.advanceTimersByTimeAsync(5 * 60_000 - 1);
+    assert.equal(traces.length, 1, "still waiting just before 5 minutes");
+    await vi.advanceTimersByTimeAsync(1);
+    assert.equal(traces.length, 2);
+    const expired = traces[1];
+    assert.equal(expired.outcome, "noop");
+    assert.equal(expired.attrs["inbox.inplace.result"], "served_ahead_expired");
+    assert.equal(expired.attrs["inbox.inplace.not_judged_cause"], "followup_missing");
+    assert.equal(expired.attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+    assert.equal(expired.attrs["inbox.inplace.field"], "unread");
+    assert.equal(expired.attrs["inbox.inplace.sample_rate"], "1");
+    assert.equal(expired.attrs["inbox.inplace.converged"], undefined);
+    // Expired: a later answer has no follow-up to make.
+    await nextListRead();
+    assert.equal(traces.length, 2);
+  } finally { restore(); }
+});
+
+test("served_ahead and the page hidden before an answer covers it: served_ahead_expired at once", async () => {
+  const page = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
+  Object.defineProperty(globalThis, "document", { value: page, configurable: true });
+  reset([channelRow()], true);
+  try {
+    const first = await servedAheadOnce();
+    page.visibilityState = "hidden";
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(traces.length, 2);
+    assert.equal(traces[1].attrs["inbox.inplace.result"], "served_ahead_expired");
+    assert.equal(traces[1].attrs["inbox.inplace.not_judged_cause"], "followup_missing");
+    assert.equal(traces[1].attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    assert.equal(traces.length, 2, "expired once");
+  } finally {
+    restore();
+    Reflect.deleteProperty(globalThis, "document");
+  }
 });

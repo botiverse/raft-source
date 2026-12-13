@@ -32,6 +32,9 @@
  *   sheet would sign them in, is approved without the sheet (`confirmSkipped`);
  *   `prompt=consent`/`login`, scopes not covered, no consent, another Server's
  *   consent, or the server's 409 show the sheet (#proj-workspace:#357).
+ * - Approved without the sheet, it is said beside the page, never over it (no toast: one over the page hid its
+ *   native view, so the page took no press; #proj-workspace:#496): a check on the App's rail item for an App in the
+ *   main area, "✓ Signed in with Raft" in the address row of a tab beside a conversation, the screen reader told once.
  * - The App is looked up first on the Server the decision prefers (the one the
  *   request names, else the conversation's); only where that answer alone
  *   cannot decide is every other Server asked (the sweep that the decision is
@@ -60,7 +63,9 @@ import type { Server } from "../src/store/serverStore";
 import { applyRailPlacesResponse, resetRailPlacesForTests } from "../src/store/railPlacesStore";
 import { setToastManager } from "../src/components/toastBridge";
 import { useBrowserTabsStore } from "../src/features/webPreview/browserTabsStore";
-import { attachBrowserViews, setBrowserShowing, SHOWN_PAGE_SETTLE_MS } from "../src/features/webPreview/browserViews";
+import { attachBrowserViews, setBrowserShowing } from "../src/features/webPreview/browserViews";
+import { SIGNED_IN_NOTICE_FADE_MS, SIGNED_IN_NOTICE_MS, useRailSignedInNotice, useSignedInNoticeStore } from "../src/features/desktopBrowserSignIn/signedInNoticeStore";
+import { RailAppSignedInCheck, SignedInWithRaftNotice } from "../src/features/desktopBrowserSignIn/SignedInWithRaftNotice";
 import { TestIntlProvider } from "./helpers/intl";
 import { answeringLookupBatches } from "./helpers/clientLookupBatches";
 
@@ -212,6 +217,55 @@ function findSheet() {
   return screen.findByTestId("desktop-browser-sign-in", {}, { timeout: 5000 });
 }
 
+/** The one Server's name, when there is no choice to make (#wg-apps-ux:#22): its avatar and name in a line. */
+function onlyServer(root: HTMLElement) {
+  return within(root).queryByTestId("login-setup-only-server-name")?.textContent ?? null;
+}
+
+/**
+ * The Server the consent would sign in on, as its facts say it: the one Server's line, else the Server field's value
+ * (a raft-ui Select). Null: none picked.
+ */
+function pickedServer(root: HTMLElement) {
+  const only = onlyServer(root);
+  if (only !== null) return only;
+  const value = root.querySelector('[data-slot="select-value"]');
+  return !value || value.hasAttribute("data-placeholder") ? null : value.textContent;
+}
+
+/**
+ * Opens the Server field and returns its options (in the Select's popup, outside the sheet), once the popup holds the
+ * focus: the options show before the focus moves in, and an Escape pressed on what had the focus then (the sheet's ×)
+ * closes the sheet, not the field (staging run 47332526128).
+ */
+async function openServerField(root: HTMLElement) {
+  fireEvent.click(within(root).getByRole("combobox", { name: en["pages.humanLogin.serverFact"] }));
+  const options = await screen.findAllByRole("option");
+  await waitFor(() => assert.ok(screen.getByRole("listbox").contains(document.activeElement), "the field's popup holds the focus"));
+  return options;
+}
+
+/** Every Server the consent offers, by the name it shows: the field's options, read and closed again. */
+async function offeredServers(root: HTMLElement) {
+  const only = onlyServer(root);
+  if (only !== null) return [only];
+  const options = await openServerField(root);
+  const names = options.map((option) => option.querySelector('[data-slot="select-item-text"]')?.textContent);
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+  await waitFor(() => assert.equal(screen.queryAllByRole("option").length, 0));
+  return names;
+}
+
+/** Picks a Server in the field, as a person does: open it, press the option. */
+async function chooseServer(root: HTMLElement, name: string) {
+  const options = await openServerField(root);
+  const option = options.find((candidate) => candidate.querySelector('[data-slot="select-item-text"]')?.textContent === name);
+  assert.ok(option, `${name} is offered`);
+  fireEvent.pointerDown(option, { pointerType: "mouse" });
+  fireEvent.click(option);
+  await waitFor(() => assert.equal(pickedServer(root), name));
+}
+
 /** The sheet's approving button takes no press for APPROVE_AFTER_MS after it can first be pressed. */
 async function clickWhenEnabled(button: HTMLElement) {
   await waitFor(() => assert.equal(button.hasAttribute("disabled"), false), { timeout: APPROVE_AFTER_MS + 3000 });
@@ -273,6 +327,7 @@ afterEach(() => {
   api.post = originalApiPost;
   delete (window as unknown as { raftDesktop?: unknown }).raftDesktop;
   localStorage.clear();
+  useSignedInNoticeStore.setState({ byPlace: {} });
 });
 
 test("in a browser the host is nothing", () => {
@@ -328,12 +383,15 @@ test("the sheet shows Raft's own facts, picks the conversation's Server, and aut
   const sheet = await findSheet();
   assert.equal(sheet.getAttribute("role"), "dialog");
   const text = () => sheet.textContent ?? "";
-  // The host the answer goes to.
-  assert.ok(within(sheet).getByTestId("desktop-browser-sign-in-notice").textContent?.includes("orbital.example.com"));
-  // The App as the lookup names it (the request carries no name), the account, the Server.
-  await within(sheet).findAllByText("Orbital Notes");
-  assert.ok(text().includes("owner@example.com") || text().includes("Owner"), "the account");
-  await waitFor(() => assert.ok(text().includes("Launch Server (launch)"), "the conversation's Server is picked, not the first by name"));
+  // Who asks, then exactly where the answer goes (the shell's checked return address), the account, the Server.
+  assert.equal(within(sheet).getByTestId("desktop-browser-sign-in-notice").textContent, en["desktopBrowserSignIn.leadBesideConversation"]);
+  assert.equal(within(sheet).getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
+  // The App as the lookup names it (the request carries no name).
+  assert.equal((await within(sheet).findByRole("heading", { name: "Orbital Notes" })).getAttribute("data-slot"), "dialog-title");
+  assert.equal(within(sheet).getByTestId("login-consent-account").textContent, "owner@example.com");
+  await waitFor(() => assert.equal(pickedServer(sheet), "Launch Server", "the conversation's Server is picked, not the first by name"));
+  assert.deepEqual(await offeredServers(sheet), ["Alpha Server", "Launch Server"], "every Server in the field, by its name alone");
+  assert.ok(screen.getByTestId("desktop-browser-sign-in"), "closing the field leaves the sheet open");
   assert.deepEqual([...new Set(lookups)].sort(), ["server-1", "server-a"], "the App is looked up on Raft's server");
   // Only the setup's card: no page header, no side card.
   assert.ok(within(sheet).queryByTestId("human-login-setup-scroller") === null);
@@ -346,7 +404,7 @@ test("the sheet shows Raft's own facts, picks the conversation's Server, and aut
   assert.deepEqual(shell.calls, [["arm", "user-1"]]);
 
   // The sheet has only just appeared: a press that was on its way to the page approves nothing.
-  const approve = within(sheet).getByRole("button", { name: "Login with Raft" });
+  const approve = within(sheet).getByRole("button", { name: "Allow and continue" });
   assert.equal(approve.hasAttribute("disabled"), true, "disabled at first");
   fireEvent.click(approve);
   assert.deepEqual(posts, []);
@@ -374,13 +432,10 @@ test("the sheet shows Raft's own facts, picks the conversation's Server, and aut
   await waitFor(() => assert.ok(screen.queryByTestId("desktop-browser-sign-in") === null, "the sheet closes"));
 });
 
-/** The sentences of the setup page that say nothing the person can act on: the page's, never the sheet's. */
+/** What only the setup page has around the consent (its FAQ): the page's, never the sheet's. */
 const PAGE_ONLY_SENTENCES = [
-  en["pages.humanLogin.appDetailsHelp"],
-  en["pages.humanLogin.serverHelp"],
-  en["oauth.consent.introIdentityOnly"],
-  "wants to connect to",
-  "on an available Raft Server",
+  en["pages.humanLogin.faqTitle"],
+  en["pages.humanLogin.faqWhatBody"],
 ];
 
 test("the sheet is a dialog's parts: the App's name as its title, Cancel and the approving button in the footer and not in the scrolling body, the focus on ×", async () => {
@@ -389,7 +444,7 @@ test("the sheet is a dialog's parts: the App's name as its title, Cancel and the
   renderHost();
   await shell.raise(REQUEST);
   const sheet = await findSheet();
-  const approve = await within(sheet).findByRole("button", { name: "Login with Raft" });
+  const approve = await within(sheet).findByRole("button", { name: "Allow and continue" });
   const cancel = within(sheet).getByRole("button", { name: en["common.confirm.cancel"] });
   const body = within(sheet).getByTestId("login-setup-sheet-body");
   const footer = within(sheet).getByTestId("login-setup-sheet-footer");
@@ -402,17 +457,21 @@ test("the sheet is a dialog's parts: the App's name as its title, Cancel and the
   assert.ok(footer.contains(cancel), "and so is Cancel");
   assert.equal(body.contains(approve), false, "not in what scrolls");
   assert.equal(body.contains(cancel), false);
-  assert.equal(within(body).queryAllByRole("button", { name: "Login with Raft" }).length, 0);
+  assert.equal(within(body).queryAllByRole("button", { name: "Allow and continue" }).length, 0);
   assert.equal(cancel.compareDocumentPosition(approve) & Node.DOCUMENT_POSITION_FOLLOWING, Node.DOCUMENT_POSITION_FOLLOWING, "Cancel first, the approving button last");
 
-  // The App's name: the dialog's title and the App's card, nothing else.
-  assert.equal(within(sheet).getByRole("heading", { name: "Sign in to Orbital Notes" }).getAttribute("data-slot"), "dialog-title");
-  assert.equal(within(sheet).getAllByRole("heading").length, 1, "one heading: the title");
-  assert.equal((sheet.textContent ?? "").split("Orbital Notes").length - 1, 2);
-  // What stays: where the answer goes, the account, what is asked for.
-  assert.ok(within(body).getByTestId("desktop-browser-sign-in-notice").querySelector("strong")?.textContent === "orbital.example.com");
-  assert.ok((body.textContent ?? "").includes(en["pages.humanLogin.signedInAsPrefix"]));
-  assert.ok(within(body).getByTestId("login-with-raft-requested-scopes").textContent?.includes(en["oauth.consent.requestedAccess"]));
+  // The App's name is the dialog's title, in the head with its logo and one sentence; nowhere else.
+  const title = within(sheet).getByRole("heading", { name: "Orbital Notes" });
+  assert.equal(title.getAttribute("data-slot"), "dialog-title");
+  assert.ok(within(sheet).getByTestId("login-app-head").contains(title));
+  assert.ok(within(sheet).getAllByRole("heading")[0] === title, "the title is the first heading");
+  assert.equal((sheet.textContent ?? "").split("Orbital Notes").length - 1, 1);
+  // The head says no address: the one address shown is where the answer goes, first among the facts.
+  assert.equal((within(sheet).getByTestId("login-app-head").textContent ?? "").includes("orbital.example.com"), false);
+  // What stays, in the body: where the answer goes, the account, what is asked for.
+  assert.equal(within(body).getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
+  assert.equal(within(body).getByTestId("login-consent-account").textContent, "owner@example.com");
+  assert.ok(within(body).getByTestId("login-with-raft-requested-scopes").textContent?.includes(en["apps.detail.privacy.sees.title"]));
   for (const sentence of PAGE_ONLY_SENTENCES) assert.equal((sheet.textContent ?? "").includes(sentence), false, sentence);
 
   // The focus starts on ×: Enter or Space on a sheet that has only just appeared cancels.
@@ -425,35 +484,55 @@ test("the sheet is a dialog's parts: the App's name as its title, Cancel and the
   assert.deepEqual(shell.calls.slice(1), [["cancel", "req-1"]]);
 });
 
-test("one available Server is said in a line; more than one is a picker", async () => {
+test("one available Server is said in a line; more than one is a choice", async () => {
   stubApi({}, { "server-a": null });
   const shell = fakeShell();
   renderHost();
   await shell.raise(REQUEST);
   let sheet = await findSheet();
-  assert.equal((await within(sheet).findByTestId("login-setup-only-server")).textContent, "Launch Server (launch)");
-  assert.ok(within(sheet).queryByRole("combobox") === null, "no picker");
+  assert.equal((await within(sheet).findByTestId("login-setup-only-server-name")).textContent, "Launch Server");
+  assert.ok(within(sheet).queryByRole("combobox") === null, "no field");
   fireEvent.click(within(sheet).getByRole("button", { name: en["common.confirm.cancel"] }));
   await waitFor(() => assert.ok(screen.queryByTestId("desktop-browser-sign-in") === null));
 
   stubApi();
   await shell.raise({ ...REQUEST, requestId: "req-2" });
   sheet = await findSheet();
-  await within(sheet).findByRole("combobox");
+  await within(sheet).findByRole("combobox", { name: en["pages.humanLogin.serverFact"] });
   assert.ok(within(sheet).queryByTestId("login-setup-only-server") === null, "no line");
+  assert.ok(within(sheet).queryByRole("radiogroup") === null, "a field, not radios: a person can be in many Servers");
+  await waitFor(() => assert.equal(pickedServer(sheet), "Launch Server", "the conversation's Server, preselected"));
+  assert.deepEqual(await offeredServers(sheet), ["Alpha Server", "Launch Server"]);
+  assert.ok(sheet.isConnected, "closing the field leaves the sheet open");
+  // Each option is the Server's avatar, then its name.
+  const options = await openServerField(sheet);
+  assert.deepEqual(options.map((option) => option.querySelectorAll('[data-testid="login-setup-server-avatar"]').length), [1, 1]);
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+  await waitFor(() => assert.equal(screen.queryAllByRole("option").length, 0));
+  await chooseServer(sheet, "Alpha Server");
+  assert.ok(within(sheet).getByRole("combobox", { name: en["pages.humanLogin.serverFact"] }).querySelector('[data-testid="login-setup-server-avatar"]'), "the field shows the picked Server's avatar");
 });
 
-test("the setup page itself is unchanged: its heading, its explanations and its button in the card", async () => {
+test("the setup page shows the same consent as a page: the App's name as its h1, the same facts, Back and no Cancel", async () => {
   stubApi();
   window.history.pushState({}, "", `/login-with-raft/setup${SETUP_SEARCH}`);
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
   const page = screen.getByTestId("human-login-setup-scroller");
-  await within(page).findByRole("button", { name: "Login with Raft" });
+  await within(page).findByRole("button", { name: "Allow and continue" });
   for (const sentence of PAGE_ONLY_SENTENCES) assert.ok((page.textContent ?? "").includes(sentence), sentence);
-  assert.ok(within(page).getByRole("heading", { level: 1 }).textContent?.includes("Orbital Notes"));
+  assert.equal(within(page).getByRole("heading", { level: 1 }).textContent, "Orbital Notes");
+  assert.ok(within(page).getByTestId("login-app-head").contains(within(page).getByRole("heading", { level: 1 })));
+  // The same facts as the sheet, the return address read from the request.
+  assert.equal(within(page).getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
+  assert.equal(within(page).getByTestId("login-consent-account").textContent, "owner@example.com");
+  // The page doesn't pick a Server for the person.
+  assert.equal(pickedServer(page), null);
+  assert.deepEqual(await offeredServers(page), ["Alpha Server", "Launch Server"]);
+  await chooseServer(page, "Launch Server");
   assert.ok(within(page).queryByTestId("login-setup-sheet-footer") === null, "no dialog footer");
+  // No Cancel on the page yet (it needs the server to send access_denied, #wg-apps-ux:#22): Back at the top.
   assert.ok(within(page).queryByRole("button", { name: en["common.confirm.cancel"] }) === null, "no Cancel");
-  assert.equal((page.textContent ?? "").includes("Sign in to Orbital Notes"), false);
+  assert.ok(within(page).getByRole("link", { name: en["pages.humanLogin.back"] }));
 });
 
 test("closing the sheet cancels the request; the shell dropping it closes the sheet; neither authorizes", async () => {
@@ -488,10 +567,10 @@ test("\"Verify it's you\" works over the sheet: the press is asked again after i
   renderHost();
   await shell.raise(REQUEST);
   const sheet = await findSheet();
-  await waitFor(() => assert.ok((sheet.textContent ?? "").includes("Launch Server (launch)")));
+  await waitFor(() => assert.equal(pickedServer(sheet), "Launch Server"));
 
   // Cancelled: the sheet stays, nothing is reported, the request lives.
-  await clickWhenEnabled(within(sheet).getByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(within(sheet).getByRole("button", { name: "Allow and continue" }));
   let verify = await screen.findByRole("dialog", { name: "Verify it's you" }, { timeout: 5000 });
   await clickWhenEnabled(within(verify).getByRole("button", { name: "Cancel" }));
   await waitFor(() => assert.ok(screen.queryByRole("dialog", { name: "Verify it's you" }) === null));
@@ -499,7 +578,7 @@ test("\"Verify it's you\" works over the sheet: the press is asked again after i
   assert.deepEqual(shell.calls, [["arm", "user-1"]]);
 
   // Verified: the same request goes once more and its answer goes to the shell.
-  await clickWhenEnabled(within(screen.getByTestId("desktop-browser-sign-in")).getByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(within(screen.getByTestId("desktop-browser-sign-in")).getByRole("button", { name: "Allow and continue" }));
   verify = await screen.findByRole("dialog", { name: "Verify it's you" }, { timeout: 5000 });
   fireEvent.change(within(verify).getByLabelText("Authenticator code"), { target: { value: "123456" } });
   await clickWhenEnabled(within(verify).getByRole("button", { name: "Verify" }));
@@ -518,7 +597,7 @@ test("a refusal the App is owed (its scopes not approved) goes to the shell as t
   renderHost();
   await shell.raise(REQUEST);
   const sheet = await findSheet();
-  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Allow and continue" }));
   await waitFor(() => assert.equal(shell.calls.length, 2));
   const [kind, requestId, url] = shell.calls[1] as [string, string, string];
   assert.equal(kind, "complete");
@@ -557,18 +636,23 @@ test("a request with a scope Raft has no words for, or no usable return address,
   assert.deepEqual(desktopBrowserSignInRequest(REQUEST), {
     requestId: "req-1",
     setupSearch: SETUP_SEARCH,
-    returnHost: "orbital.example.com",
+    returnOrigin: "orbital.example.com",
     clientId: "orbital-notes",
     returnUrl: RETURN_URL,
     scope: "openid profile",
   });
-  // The host is shown as the address bar would: ASCII, with a port it names.
+  // The host is shown as the address bar would: ASCII, with a port it names; not https, its `http://` is kept.
   assert.equal(
-    desktopBrowserSignInRequest({ requestId: "r", setupSearch: "?client_id=a&return_to=http%3A%2F%2Fxn--80ak6aa92e.com%3A8080%2Fcb" })?.returnHost,
-    "xn--80ak6aa92e.com:8080",
+    desktopBrowserSignInRequest({ requestId: "r", setupSearch: "?client_id=a&return_to=http%3A%2F%2Fxn--80ak6aa92e.com%3A8080%2Fcb" })?.returnOrigin,
+    "http://xn--80ak6aa92e.com:8080",
   );
   assert.equal(
-    desktopBrowserSignInRequest({ requestId: "r", setupSearch: `?client_id=a&return_to=${encodeURIComponent("https://аррӏе.com/cb")}` })?.returnHost,
+    desktopBrowserSignInRequest({ requestId: "r", setupSearch: "?client_id=a&return_to=https%3A%2F%2Fa.example%3A8443%2Fcb" })?.returnOrigin,
+    "a.example:8443",
+    "https is the host and port alone",
+  );
+  assert.equal(
+    desktopBrowserSignInRequest({ requestId: "r", setupSearch: `?client_id=a&return_to=${encodeURIComponent("https://аррӏе.com/cb")}` })?.returnOrigin,
     "xn--80ak6aa92e.com",
     "a lookalike name is shown in its ASCII form",
   );
@@ -626,7 +710,7 @@ test("the App is listed only on Servers where it is registered with the request'
   renderHost();
   await shell.raise(REQUEST);
   const sheet = await findSheet();
-  await waitFor(() => assert.ok((sheet.textContent ?? "").includes("Alpha Server (alpha)")));
+  await waitFor(async () => assert.deepEqual(await offeredServers(sheet), ["Alpha Server"]));
   assert.equal((sheet.textContent ?? "").includes("Launch Server"), false);
 });
 
@@ -653,7 +737,7 @@ test("a request the shell ends while its App is looked up is never shown; the ne
   await waitFor(() => assert.ok(screen.queryByTestId("desktop-browser-sign-in") === null));
   await shell.raise({ ...REQUEST, requestId: "req-3" });
   const sheet = await findSheet();
-  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Allow and continue" }));
   await waitFor(() => assert.deepEqual(shell.calls.slice(1), [["complete", "req-3", `${RETURN_URL}?code=code-3&state=state-1`]]));
 });
 
@@ -675,12 +759,12 @@ test("the lock starts when the approving button can first be pressed, not when t
   fakeTime();
   await shell.raise(REQUEST);
   const sheet = await sheetOnFakeTime();
-  assert.ok(within(sheet).queryByRole("button", { name: "Login with Raft" }) === null, "still looking the App up: no button yet");
+  assert.ok(within(sheet).queryByRole("button", { name: "Allow and continue" }) === null, "still looking the App up: no button yet");
   // Longer than the lock passes before there is a button.
   pass(APPROVE_AFTER_MS * 3);
   await act(async () => { release(); await gate; });
   await turn();
-  const approve = within(sheet).getByRole("button", { name: "Login with Raft" });
+  const approve = within(sheet).getByRole("button", { name: "Allow and continue" });
   assertLocked(approve, "the button has only just appeared: locked, however long the sheet has been open");
   pressEveryWay(approve);
   pass(APPROVE_AFTER_MS - 1);
@@ -703,7 +787,7 @@ test("while locked no click, Enter or Space approves, through the whole interval
   await shell.raise(REQUEST);
   const sheet = await sheetOnFakeTime();
   await turn();
-  const approve = within(sheet).getByRole("button", { name: "Login with Raft" });
+  const approve = within(sheet).getByRole("button", { name: "Allow and continue" });
   // At its first instant, 1 ms in, half way, and 1 ms short of the end.
   for (const step of [0, 1, APPROVE_AFTER_MS / 2 - 1, APPROVE_AFTER_MS / 2 - 1]) {
     pass(step);
@@ -771,7 +855,7 @@ test("an App that would first be installed is held to the same return address: a
   lookupWith({ "server-1": "https://evil.example/return" });
   await shell.raise({ ...REQUEST, requestId: "req-2" });
   const sheet = await findSheet();
-  await waitFor(() => assert.ok((sheet.textContent ?? "").includes("Alpha Server (alpha)")));
+  await waitFor(async () => assert.deepEqual(await offeredServers(sheet), ["Alpha Server"]));
   assert.equal((sheet.textContent ?? "").includes("Launch Server"), false, "the mismatching Server is not offered");
   assert.ok(within(sheet).queryByRole("button", { name: en["pages.humanLogin.installAndContinue"] }) === null);
   assert.ok(within(sheet).queryByTestId("marketplace-login-commit") === null);
@@ -819,7 +903,7 @@ test("the setup page opened directly (no authorize request): an account-mode App
   for (const [requestId, setupSearch] of [["req-authorize", SETUP_SEARCH], ["req-direct", DIRECT_SETUP_SEARCH]] as const) {
     await shell.raise({ requestId, setupSearch });
     const sheet = await findSheet();
-    const approve = await within(sheet).findByRole("button", { name: "Login with Raft" }, { timeout: 5000 });
+    const approve = await within(sheet).findByRole("button", { name: "Allow and continue" }, { timeout: 5000 });
     // The account card: no Server is offered or named (an account-mode App signs in with no Server).
     await waitFor(() => assert.ok((sheet.textContent ?? "").includes("Orbital Notes")));
     assert.ok(within(sheet).queryByRole("combobox") === null, "no Server picker");
@@ -859,16 +943,16 @@ test("the setup page opened directly (no authorize request): a Marketplace App t
 
 /** The layouts the sheet can show an App in, each with the lookup's fields that pick it and its approving button. */
 const LOGO_LAYOUTS: [string, Record<string, unknown>, string][] = [
-  ["ready on a Server", { availability: "ready" }, "Login with Raft"],
+  ["ready on a Server", { availability: "ready" }, "Allow and continue"],
   [
     "installed first from the Marketplace",
     { marketplace: true, availability: "install_required", installation: { canInstall: true } },
     en["pages.humanLogin.installAndContinue"],
   ],
-  ["signed in with the Raft account", { availability: "ready", loginMode: "account" }, "Login with Raft"],
+  ["signed in with the Raft account", { availability: "ready", loginMode: "account" }, "Allow and continue"],
 ];
 
-test.each(LOGO_LAYOUTS)("the App's card shows the logo its lookup returns: %s", async (_layout, fields, approve) => {
+test.each(LOGO_LAYOUTS)("the App's head shows the name and logo its lookup returns: %s", async (_layout, fields, approve) => {
   const LOGO = "/api/integration-logos/app-1/logo.webp";
   stubApi();
   // Only the client lookup is answered here; any other GET still meets stubApi's guard.
@@ -896,11 +980,12 @@ test.each(LOGO_LAYOUTS)("the App's card shows the logo its lookup returns: %s", 
   await shell.raise(REQUEST);
   const sheet = await findSheet();
   await within(sheet).findByRole("button", { name: approve }, { timeout: 5000 });
-  const body = within(sheet).getByTestId("login-setup-sheet-body");
-  const logos = [...body.querySelectorAll("img")].filter((image) => image.getAttribute("src") === LOGO);
+  const logos = [...sheet.querySelectorAll("img")].filter((image) => image.getAttribute("src") === LOGO);
   assert.equal(logos.length, 1, "the App's logo, once");
-  // In the App's card, beside its name.
-  assert.ok(logos[0]!.closest("[data-slot='card']")?.textContent?.includes("Orbital Notes"), "in the App's card");
+  // In the App's head, beside its name, the dialog's title.
+  const head = within(sheet).getByTestId("login-app-head");
+  assert.ok(head.contains(logos[0]!), "in the App's head");
+  assert.equal(within(head).getByRole("heading", { name: "Orbital Notes" }).getAttribute("data-slot"), "dialog-title");
 });
 
 test("another account right after the first, with no sign-out between: the shell is told who is signed in before it is armed", async () => {
@@ -992,7 +1077,7 @@ test("the server finds the consent no longer covers it (409 consent_required): t
   const sheet = await findSheet();
   assert.equal(posts.length, 1);
   assert.equal((posts[0]!.body as { confirmSkipped?: boolean }).confirmSkipped, true);
-  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Login with Raft" }));
+  await clickWhenEnabled(await within(sheet).findByRole("button", { name: "Allow and continue" }));
   await waitFor(() => assert.deepEqual(shell.calls.at(-1), ["complete", "req-1", `${RETURN_URL}?code=code-2&state=state-1`]));
   assert.equal((posts[1]!.body as { confirmSkipped?: boolean }).confirmSkipped, undefined, "the press is an ordinary approval");
 });
@@ -1101,8 +1186,8 @@ test("ready on the conversation's Server with no consent: only its lookup, then 
   await shell.raise(REQUEST);
   const sheet = await findSheet();
   assert.deepEqual(asked, [launch.id]);
-  await waitFor(() => assert.ok((sheet.textContent ?? "").includes("Launch Server (launch)")));
-  assert.ok((sheet.textContent ?? "").includes("Orbital Notes"));
+  await waitFor(() => assert.equal(pickedServer(sheet), "Launch Server"));
+  assert.equal(within(sheet).getByRole("heading", { name: "Orbital Notes" }).getAttribute("data-slot"), "dialog-title");
 });
 
 test("not registered with the address on the conversation's Server, or its lookup failing: every Server is asked, and decides as before", async () => {
@@ -1223,8 +1308,10 @@ test("asked by an App's page in the main area: the notice names the App, never a
     renderHost();
     await shell.raise(REQUEST);
     const notice = within(await findSheet()).getByTestId("desktop-browser-sign-in-notice");
-    assert.equal(notice.textContent, "Orbital asked you to sign in with Raft. If you continue, Raft sends the answer to orbital.example.com.");
+    assert.equal(notice.textContent, "Orbital wants to sign you in with your Raft account.");
     assert.equal(notice.textContent?.includes("conversation"), false);
+    // Where the answer goes is said once, first among the facts.
+    assert.equal(within(await findSheet()).getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
   } finally {
     hide();
   }
@@ -1235,47 +1322,149 @@ test("asked by an App's page in the main area: the notice names the App, never a
   renderHost();
   await shell.raise({ ...REQUEST, requestId: "req-2" });
   const notice = within(await findSheet()).getByTestId("desktop-browser-sign-in-notice");
-  assert.ok(notice.textContent?.startsWith("A page in the browser beside this conversation asked to sign you in with Raft."));
+  assert.equal(notice.textContent, en["desktopBrowserSignIn.leadBesideConversation"]);
 });
 
-test("approved without the sheet for an App's page in the main area: the toast waits for its page to load, so the still under it isn't a blank page", async () => {
+/** The page in front of a conversation's browser (beside it), shown; returns the undo. */
+function showConversationPage() {
+  const tabs = {
+    open: () => {}, activate: () => {}, close: () => {}, closeAll: () => {}, back: () => {}, forward: () => {}, reload: () => {},
+    setBounds: () => {}, setVisible: async () => null, onState: () => () => {},
+  } as unknown as DesktopWebPreviewTabsBridge;
+  useBrowserTabsStore.setState({
+    browsers: {
+      "conversation-1": {
+        tabs: [{ id: "t1", url: "https://orbital.example.com/", askedUrl: null, navigation: 1, title: "", canGoBack: false, canGoForward: false, loading: false, blocked: null, blockedDismissedAt: 0 }],
+        activeId: "t1",
+        frontAt: 1,
+        parkedAt: 0,
+      },
+    },
+  });
+  const detach = attachBrowserViews(tabs, "conversation-1");
+  setBrowserShowing("conversation-1", true);
+  return () => {
+    setBrowserShowing("conversation-1", false);
+    detach();
+    useBrowserTabsStore.setState({ browsers: {} });
+  };
+}
+
+/** Signs in without the sheet (already consented to) and waits for the answer to reach the shell; returns the toasts. */
+async function signInWithoutSheet() {
   const toasts: string[] = [];
   setToastManager({ add: (toast) => { toasts.push(toast.title); } });
   stubApi({ [AUTHORIZE_URL]: [() => ({ returnUrl: RETURN_URL, code: "code-1" })] });
   consentLookups({ [launch.id]: CONSENTED, [alpha.id]: CONSENTED });
+  const shell = fakeShell();
+  renderHost();
+  await shell.raise(REQUEST);
+  await waitFor(() => assert.deepEqual(shell.calls.at(-1), ["complete", "req-1", `${RETURN_URL}?code=code-1&state=state-1`]));
+  await settle();
+  return toasts;
+}
+
+// #proj-workspace:#496: a toast over the page hid the page's native view for its five seconds, so the page took no
+// press. Signed in without the sheet, it is said beside the page instead, never over it.
+test("approved without the sheet for an App's page in the main area: a check on its rail item, no toast; the screen reader hears it once", async () => {
   const hide = showRailAppPage();
   try {
-    const shell = fakeShell();
-    renderHost();
-    await shell.raise(REQUEST);
-    await waitFor(() => assert.deepEqual(shell.calls.at(-1), ["complete", "req-1", `${RETURN_URL}?code=code-1&state=state-1`]));
-    await settle();
-    // The shell loads the App's return address in its page: no toast over it while that is on its way.
-    assert.deepEqual(toasts, [], "no toast over a page still on its way");
-    act(() => setRailTabLoading(true));
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, SHOWN_PAGE_SETTLE_MS + 50)); });
-    assert.deepEqual(toasts, []);
-    // Loaded (and still so a moment later): the toast.
-    act(() => setRailTabLoading(false));
-    assert.deepEqual(toasts, [], "not the instant it stops: a page may send itself on by script");
-    await waitFor(() => assert.deepEqual(toasts, ["Signed in to Orbital Notes with Raft"]));
+    const toasts = await signInWithoutSheet();
+    assert.deepEqual(toasts, [], "nothing over the page");
+    assert.equal(useSignedInNoticeStore.getState().byPlace[RAIL_OWNER]?.app, "Orbital Notes");
+    assert.equal(screen.getByTestId("desktop-browser-signed-in-announcement").textContent, "Signed in to Orbital Notes with Raft");
+    assert.equal(screen.getByTestId("desktop-browser-signed-in-announcement").getAttribute("role"), "status");
   } finally {
     hide();
     setToastManager(null);
   }
 });
 
-test("approved without the sheet with no page of the browser showing: the toast at once", async () => {
-  const toasts: string[] = [];
-  setToastManager({ add: (toast) => { toasts.push(toast.title); } });
-  stubApi({ [AUTHORIZE_URL]: [() => ({ returnUrl: RETURN_URL, code: "code-1" })] });
-  consentLookups({ [launch.id]: CONSENTED, [alpha.id]: CONSENTED });
+test("approved without the sheet for a page beside a conversation: in its tab's address row, no toast", async () => {
+  const hide = showConversationPage();
+  try {
+    const toasts = await signInWithoutSheet();
+    assert.deepEqual(toasts, []);
+    assert.deepEqual(Object.keys(useSignedInNoticeStore.getState().byPlace), ["t1"]);
+  } finally {
+    hide();
+    setToastManager(null);
+  }
+});
+
+test("approved without the sheet with no page of the browser showing: only the screen reader hears it", async () => {
+  try {
+    const toasts = await signInWithoutSheet();
+    assert.deepEqual(toasts, []);
+    assert.deepEqual(useSignedInNoticeStore.getState().byPlace, {});
+    assert.equal(screen.getByTestId("desktop-browser-signed-in-announcement").textContent, "Signed in to Orbital Notes with Raft");
+  } finally {
+    setToastManager(null);
+  }
+});
+
+test("a sign-in that showed the sheet says nothing new: no notice, no announcement", async () => {
+  stubApi();
+  const hide = showConversationPage();
   try {
     const shell = fakeShell();
     renderHost();
     await shell.raise(REQUEST);
-    await waitFor(() => assert.deepEqual(toasts, ["Signed in to Orbital Notes with Raft"]));
+    await findSheet();
+    assert.deepEqual(useSignedInNoticeStore.getState().byPlace, {});
+    assert.equal(screen.getByTestId("desktop-browser-signed-in-announcement").textContent, "");
   } finally {
-    setToastManager(null);
+    hide();
+  }
+});
+
+test("the address row's notice: ✓ Signed in with Raft, no Manage, hidden from the screen reader; held while hovered, gone 5 s after", async () => {
+  vi.useFakeTimers();
+  try {
+    act(() => useSignedInNoticeStore.getState().show("t1", "Orbital Notes"));
+    render(<TestIntlProvider><SignedInWithRaftNotice tabId="t1" /></TestIntlProvider>);
+    const notice = screen.getByTestId("signed-in-notice");
+    assert.equal(notice.textContent, "Signed in with Raft");
+    assert.equal(notice.getAttribute("aria-hidden"), "true");
+    assert.ok(within(notice).queryByRole("button") === null, "no Manage until a sign-in consent can be withdrawn");
+    // Held while the pointer is on it, however long.
+    fireEvent.pointerEnter(notice);
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_MS * 2); });
+    assert.ok(screen.queryByTestId("signed-in-notice"));
+    // Let go: its five seconds start over, then it fades out and is gone.
+    fireEvent.pointerLeave(notice);
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_MS - 100); });
+    assert.ok(screen.queryByTestId("signed-in-notice"));
+    // Fading out, then gone.
+    act(() => { vi.advanceTimersByTime(100); });
+    assert.ok(screen.getByTestId("signed-in-notice").classList.contains("opacity-0"), "fading out");
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_FADE_MS); });
+    assert.ok(screen.queryByTestId("signed-in-notice") === null, "gone");
+    assert.deepEqual(useSignedInNoticeStore.getState().byPlace, {});
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("the rail item's check: shown for 5 s, then gone; a later sign-in's notice is not ended by an earlier one's timer", async () => {
+  vi.useFakeTimers();
+  try {
+    act(() => useSignedInNoticeStore.getState().show(RAIL_OWNER, "Orbital"));
+    function Check() {
+      const notice = useRailSignedInNotice(RAIL_OWNER);
+      return notice ? <RailAppSignedInCheck key={notice.key} owner={RAIL_OWNER} notice={notice} /> : null;
+    }
+    render(<Check />);
+    assert.ok(screen.getByTestId("left-rail-app-place-signed-in"));
+    const first = useSignedInNoticeStore.getState().byPlace[RAIL_OWNER]!.key;
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_MS - 1000); });
+    act(() => useSignedInNoticeStore.getState().show(RAIL_OWNER, "Orbital"));
+    act(() => useSignedInNoticeStore.getState().end(RAIL_OWNER, first));
+    assert.ok(screen.queryByTestId("left-rail-app-place-signed-in"), "the newer sign-in keeps its own");
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_MS); });
+    act(() => { vi.advanceTimersByTime(SIGNED_IN_NOTICE_FADE_MS); });
+    assert.ok(screen.queryByTestId("left-rail-app-place-signed-in") === null, "gone");
+  } finally {
+    vi.useRealTimers();
   }
 });

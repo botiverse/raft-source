@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { capturePointAnchor } from "../src/components/ui/popupAnchor";
+import { capturePointAnchor, ignoreOpeningRightRelease } from "../src/components/ui/popupAnchor";
 
 function fakeElement(initial: { left: number; top: number; width?: number; height?: number; connected?: boolean }) {
   const state = {
@@ -99,4 +99,38 @@ test("capturePointAnchor places keyboard (0, 0) context menu inside a laid-out e
   assert.equal(fallback.contextElement, undefined);
   assert.equal(fallback.getBoundingClientRect().left, 80);
   assert.equal(fallback.getBoundingClientRect().top, 140);
+});
+
+// #triage:#702: on macOS the right-click that opens a message menu is released
+// after the menu is open; over a menu item that release must not choose it.
+test("ignoreOpeningRightRelease stops the opening right-button release in a menu at the opening point, once", () => {
+  let listener: ((event: MouseEvent) => void) | null = null;
+  let options: AddEventListenerOptions | boolean | undefined;
+  const target = {
+    addEventListener: (type: string, fn: EventListenerOrEventListenerObject, opts?: AddEventListenerOptions | boolean) => {
+      assert.equal(type, "mouseup");
+      listener = fn as (event: MouseEvent) => void;
+      options = opts;
+    },
+  } as Pick<Window, "addEventListener">;
+  const release = (button: number, inMenu: boolean, clientX = 300, clientY = 200) => {
+    let stopped = false;
+    const event = {
+      button,
+      clientX,
+      clientY,
+      target: { closest: (selector: string) => (inMenu && selector === '[role="menu"]' ? {} : null) },
+      stopPropagation: () => { stopped = true; },
+    } as unknown as MouseEvent;
+    listener?.(event);
+    return stopped;
+  };
+
+  ignoreOpeningRightRelease(300, 200, target);
+  assert.deepEqual(options, { capture: true, once: true }, "before React, and only the next release");
+  assert.equal(release(2, true), true, "right release over a menu item: stopped");
+  assert.equal(release(2, false), false, "right release outside a menu: passes");
+  assert.equal(release(0, true), false, "left release: passes");
+  assert.equal(release(2, true, 301, 199), true, "within 1px of where it opened: stopped");
+  assert.equal(release(2, true, 340, 260), false, "pressed, dragged onto an item, released: chooses it");
 });

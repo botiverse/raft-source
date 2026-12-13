@@ -25,7 +25,7 @@ test("the checks catch what they guard", () => {
 });
 
 test("the web's entries are on web settings pages", () => {
-  const webPages = new Set(["account", "language-region", "appearance", "notifications", "theme", "server-notifications", "server", "billing", "administration", "im-bridges", "integrations", "labs", "providers", "about", "feedback"]);
+  const webPages = new Set(["account", "language-region", "appearance", "notifications", "voice-dictation", "theme", "server-notifications", "server", "billing", "administration", "im-bridges", "integrations", "labs", "providers", "about", "feedback"]);
   for (const entry of index.entries) {
     assert.ok(webPages.has(entry.page), `${entry.id}: ${entry.page} is not a web settings page`);
   }

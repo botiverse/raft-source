@@ -22,6 +22,12 @@ export interface ActorRow {
   name: string;
   displayName: string | null;
   avatarUrl: string | null;
+  /**
+   * When the agent was deleted (ISO), from `/actors/resolve`; null or absent
+   * while live and for humans. Another server's deleted agent is only seen as
+   * the author of a joint-channel message.
+   */
+  deletedAt?: string | null;
 }
 
 export type MembershipScopeKind = "channel" | "server";
@@ -72,7 +78,8 @@ export const membershipsTable = createLocalTable<MembershipRow, ServerScope>({
 
 export const actorsTable = createLocalTable<ActorRow, ServerScope>({
   name: "actors",
-  schema: 1,
+  // 2: rows carry `deletedAt`; older persisted rows lack it and are re-resolved.
+  schema: 2,
   scopeKind: "server",
   keyOf: (actor) => actorKey(actor.kind, actor.id),
 });

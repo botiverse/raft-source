@@ -252,8 +252,13 @@ test("acting (Warden 4): only the host's owner or admin; a member's execute, mar
   assert.deepEqual((declined.body.metadata as ActionCardMetadata).closedBy, { userId: w.hostAdmin.id, handle: w.hostAdmin.name });
   const [reply] = await w.replies(id);
   assert.match(reply ?? "", new RegExp(`was declined by @${w.hostAdmin.name}`));
-  // Declined is the end: neither a second Decline nor a mark reopens it.
-  assert.equal((await w.press(w.hostOwner, `/api/actions/${id}/close`)).status, 409);
+  // Declined is the end: neither a second Decline nor a mark reopens it. The second Decline is idempotent
+  // (the close press, action-card.v1 schemaVersion 11): the card as it is, and the agent is not told again.
+  const again = await w.press(w.hostOwner, `/api/actions/${id}/close`);
+  assert.equal(again.status, 200, again.text);
+  assert.equal(again.body.alreadyEnded, true);
+  assert.deepEqual((again.body.metadata as ActionCardMetadata).closedBy, { userId: w.hostAdmin.id, handle: w.hostAdmin.name });
+  assert.equal((await w.replies(id)).length, 1);
   assert.equal((await w.mark(w.hostOwner, id)).status, 409);
 });
 

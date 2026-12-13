@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -7,8 +7,9 @@ import type { RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 
 import { loadOarRuntime } from "../oarLoader";
 import { detectModelSourceViaOar } from "../runtimeModels/oarListModels";
-import { ANTIGRAVITY_ENV_OVERRIDES, resolveAntigravitySpawn } from "./index";
+import { ANTIGRAVITY_ENV_OVERRIDES } from "./index";
 import { resolveCommandOnPathAsync } from "./probe";
+import { resolveWindowsDirectLaunchAsync } from "./windowsLaunch";
 
 // OAR opens a temporary `agy` ACP session (no prompt), reads its model picker
 // and, from OAR 0.115, selects each model to read its own effort menu, then
@@ -98,6 +99,49 @@ async function antigravityModelLister(): Promise<ModelLister> {
   return antigravityLister;
 }
 
+let cachedAntigravityCommand: { command: string; version?: string } | null = null;
+
+/** Test seam: clears the cached resolved `agy` executable path. */
+export function resetAntigravityCommandCache(): void {
+  cachedAntigravityCommand = null;
+}
+
+/**
+ * Resolve the `agy` executable once asynchronously (no duplicate synchronous
+ * PowerShell PATH lookup on Windows) and reuse the resolved path while the file
+ * still exists and the known CLI version is unchanged (#proj-runtime:#157).
+ */
+export async function resolveAntigravityModelCommand(
+  deps: {
+    resolveOnPath?: () => Promise<string | null>;
+    resolveWindowsDirect?: (command: string) => Promise<string>;
+    exists?: (filePath: string) => boolean;
+    platform?: NodeJS.Platform;
+    version?: string;
+    useCache?: boolean;
+  } = {},
+): Promise<string | null> {
+  const exists = deps.exists ?? existsSync;
+  const useCache = deps.useCache ?? (!deps.resolveOnPath && !deps.resolveWindowsDirect && !deps.exists && !deps.platform);
+  if (useCache && cachedAntigravityCommand) {
+    if (
+      (deps.version === undefined || cachedAntigravityCommand.version === deps.version)
+      && exists(cachedAntigravityCommand.command)
+    ) {
+      return cachedAntigravityCommand.command;
+    }
+    cachedAntigravityCommand = null;
+  }
+  const found = await (deps.resolveOnPath ?? (() => resolveCommandOnPathAsync("agy")))();
+  if (!found) return null;
+  const platform = deps.platform ?? process.platform;
+  const command = platform === "win32"
+    ? await (deps.resolveWindowsDirect ?? (async (target) => (await resolveWindowsDirectLaunchAsync("antigravity", target, [])).command))(found)
+    : found;
+  if (useCache) cachedAntigravityCommand = { command, version: deps.version };
+  return command;
+}
+
 /**
  * The models this machine's `agy` login offers, through OAR's `listModels`.
  * agy's session reports a thinking-level menu for the model it starts on;
@@ -112,10 +156,13 @@ export async function detectAntigravityModelSource(
     /** OAR's raw Antigravity lister; tests pass a fake. */
     listModels?: ModelLister;
     resolveCommand?: () => Promise<string | null>;
+    /** Known `agy` CLI version from readiness probe; skips OAR's `agy --version` spawn when valid. */
+    version?: string;
     deadlineMs?: number;
   } = {},
 ): Promise<RuntimeModelSourceOutcome> {
-  const command = await (deps.resolveCommand ?? (async () => (await resolveCommandOnPathAsync("agy")) ? resolveAntigravitySpawn([]).command : null))();
+  const knownVersion = deps.version?.trim() || undefined;
+  const command = await (deps.resolveCommand ?? (() => resolveAntigravityModelCommand({ version: knownVersion })))();
   if (!command) return { kind: "error", retryable: true, code: "runtime_not_found" };
   let lister: ModelLister;
   try {
@@ -123,9 +170,9 @@ export async function detectAntigravityModelSource(
   } catch {
     return { kind: "error", retryable: false, code: "detect_failed" };
   }
-  return detectModelSourceViaOar({
+  const runDetect = (version: string | undefined) => detectModelSourceViaOar({
     lister,
-    installation: { kind: "available", via: "executable", command },
+    installation: { kind: "available", via: "executable", command, ...(version ? { version } : {}) },
     deadlineMs: deps.deadlineMs ?? ANTIGRAVITY_MODEL_DETECTION_DEADLINE_MS,
     label: (entry: ModelEntry) => entry.displayName ?? entry.id,
     keepReasoningEfforts: true,
@@ -135,4 +182,15 @@ export async function detectAntigravityModelSource(
     // its configured-default entry.
     onUnsupported: () => ({ kind: "unsupported" }),
   });
+  let outcome = await runDetect(knownVersion);
+  // If OAR rejected a cached version string without running `agy --version`,
+  // re-check once live so an out-of-band CLI upgrade outside Raft works at once.
+  if (knownVersion && outcome.kind === "error" && outcome.code === "protocol_unsupported") {
+    if (!deps.resolveCommand) cachedAntigravityCommand = null;
+    outcome = await runDetect(undefined);
+  }
+  if (!deps.resolveCommand && outcome.kind === "error" && outcome.code !== "runtime_not_authenticated") {
+    cachedAntigravityCommand = null;
+  }
+  return outcome;
 }

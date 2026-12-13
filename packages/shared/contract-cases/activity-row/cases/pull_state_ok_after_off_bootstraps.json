@@ -1,0 +1,119 @@
+{
+  "formatVersion": 1,
+  "id": "pull_state_ok_after_off_bootstraps",
+  "rule": "sync_inbox_pull",
+  "title": "In list mode, an ok answer switches the client back to sync and takes a snapshot (sending its cursor as since)",
+  "why": "The flag is turned on per server while clients are open. A client in list mode asks the capability again (on a bootstrap or every 10 minutes); when the answer says ok, its rows came from list reads, so it bootstraps: a first-window read with since= its cursor, then pulls from the syncCursor answered.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (state ok once the rows flag is on); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "off"
+      },
+      "changes": []
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": []
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": "c3",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:03:00.000Z",
+          "position": "103",
+          "unreadCount": 1
+        }
+      ]
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "mode": "list",
+        "cursor": "c2",
+        "next": {
+          "request": "pull",
+          "afterMs": 600000
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "mode": "sync",
+        "cursor": "c3",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "snapshot",
+          "afterMs": 0,
+          "since": "c3"
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "mode": "sync",
+      "cursor": "c3",
+      "rows": [
+        {
+          "id": "a",
+          "position": "103"
+        }
+      ],
+      "next": {
+        "request": "pull",
+        "afterMs": 0
+      }
+    }
+  }
+}

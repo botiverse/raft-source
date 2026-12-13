@@ -36,6 +36,7 @@ import { addTraceEvent, errorClassOf } from "../tracing/semanticTrace";
 import { pgSqlState } from "../db/migrationPreflight";
 import { apiKeyPrefixHashAttrs } from "../tracing/traceIdentity";
 import { agentCredentialFirstUseClaimTotal, agentCredentialVerifyTotal } from "../metrics";
+import { setAgentCredentialAuthCacheSecretSource } from "./agentCredentialAuthCache";
 
 const API_KEY_PREFIX_LENGTH = 16;
 const RAW_KEY_BYTES = 32;
@@ -110,14 +111,6 @@ export const HOSTED_RUNTIME_AGENT_CAPABILITIES: readonly AgentCapability[] = [
   "mcp",
 ];
 
-/**
- * A personal assistant's hosted credential (RFC 075 v4): only the scopes its
- * route allowlist (assistantRouteAllowlist.ts) needs. No `mcp` or `server`:
- * the runtime keys optional calls off these scopes, and every such call would
- * be refused.
- */
-export const ASSISTANT_AGENT_CAPABILITIES: readonly AgentCapability[] = ["read", "send", "reactions"];
-
 export type RequestedAgentCapabilities =
   | { ok: true; scopes: AgentCapability[] }
   | { ok: false; code: "scopes_invalid" | "scopes_empty"; error: string };
@@ -148,6 +141,37 @@ export function resolveRequestedAgentCapabilities(
     return { ok: false, code: "scopes_empty", error: "scopes must include at least one capability" };
   }
   return { ok: true, scopes };
+}
+
+export type RaftbenchScopeRefusal = {
+  code: "raftbench_scope_not_allowed" | "raftbench_service_credential_scope_invalid";
+  error: string;
+};
+
+/**
+ * `raftbench` marks a RaftBench service agent's key (raftbench/controls.ts
+ * registers the agent, then its provisioning mints read + raftbench). Only a
+ * registered service agent may hold it, and its keys carry exactly those two.
+ * The auth layer already confines any `raftbench` key, but a person could still
+ * issue one for an ordinary agent, which then only gets refused (#o11y-alerts:#11).
+ */
+export async function raftbenchScopeRefusal(
+  agentId: string,
+  scopes: readonly string[],
+  executor: DatabaseExecutor = getDb(),
+): Promise<RaftbenchScopeRefusal | null> {
+  const [service] = await executor.select({ agentId: raftbenchServiceAgents.agentId })
+    .from(raftbenchServiceAgents).where(eq(raftbenchServiceAgents.agentId, agentId));
+  if (service) {
+    return hasExactRaftbenchServiceScopes(scopes) ? null : {
+      code: "raftbench_service_credential_scope_invalid",
+      error: "This is a RaftBench service agent: its key can have only the read and raftbench permissions. Ask for exactly those two.",
+    };
+  }
+  return scopes.includes("raftbench") ? {
+    code: "raftbench_scope_not_allowed",
+    error: "The raftbench permission is only for a RaftBench service agent, whose key Raft issues itself. Leave raftbench out of the permissions and try again.",
+  } : null;
 }
 
 // Exported so the device-code grant (task #30 PR-A2, deviceAuthService.ts)
@@ -188,6 +212,9 @@ function getAgentApiKeyHmacSecret(): Buffer | null {
   }
   return Buffer.from(raw, "utf8");
 }
+
+// The agent auth cache signs its entries with this secret, under its own label.
+setAgentCredentialAuthCacheSecretSource(() => getAgentApiKeyHmacSecret());
 
 /** HMAC-SHA-256 of a raw `sk_agent_*` key, or null when the secret is unset. */
 export function computeAgentApiKeyHmac(apiKey: string): Buffer | null {
@@ -258,8 +285,9 @@ export async function getLatestActiveAgentCredential(
  * an expired credential (`authenticateAgentApiKey` tells that one apart).
  * The agent join ensures the credential's bound agent still exists.
  *
- * No in-memory caching in v0 — keep the current behavior and trace the
- * phase costs first so optimization can target the measured bottleneck.
+ * Uncached: every call reads the database. Only the agent-api middleware
+ * caches accepted keys (agentCredentialAuthCache.ts); callers that must see a
+ * revocation at once (the wake-hints stream's re-validation) call this.
  */
 export async function findAgentCredentialByApiKey(
   apiKey: string,
@@ -277,7 +305,8 @@ export const AGENT_CREDENTIAL_REVOKED_CODE = "agent_credential_revoked";
 export const AGENT_CREDENTIAL_UNKNOWN_CODE = "agent_credential_unknown";
 
 export type AgentApiKeyAuthOutcome =
-  | { ok: true; credential: AgentCredentialLookupResult }
+  /** `expiresAt`: the row's, for a caller that keeps the result (agentCredentialAuthCache.ts). */
+  | { ok: true; credential: AgentCredentialLookupResult; expiresAt: Date | null }
   /**
    * `expired`: the key verified, it is not revoked and would otherwise
    * authenticate, but its `expires_at` has passed.
@@ -301,8 +330,10 @@ export function isAgentCredentialExpired(expiresAt: Date | null, now: Date = cur
  * Expiry is checked only once the key has verified (by HMAC or argon2) and
  * every other condition holds, so the code reveals nothing about a key the
  * caller doesn't hold and never turns a terminal refusal into "renew me".
- * There is no auth cache: every request reads the row, so a key is refused
- * from the first request after its `expires_at`.
+ * Every call reads the row. The agent-api middleware may reuse an accepted
+ * result for up to 30 s (agentCredentialAuthCache.ts), but re-checks
+ * `expires_at` on each reuse, so a key is still refused from the first
+ * request after its `expires_at`.
  */
 export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiKeyAuthOutcome> {
   const unknown = { ok: false, reason: "unknown" } as const;
@@ -433,7 +464,7 @@ export async function authenticateAgentApiKey(apiKey: string): Promise<AgentApiK
     issuedVia: verifiedCredential.issuedVia,
     ...(verifiedCredential.issuedVia === "computer" && verifiedCredential.lastUsedAt === null ? { firstUseUnclaimed: true as const } : {}),
   } satisfies AgentCredentialLookupResult;
-  return { ok: true, credential: result };
+  return { ok: true, credential: result, expiresAt: verifiedCredential.expiresAt };
 }
 
 /**
@@ -863,6 +894,13 @@ export type AgentCredentialIssuance =
        * session revokes the credential, webSessionIssuedKeys.ts).
        */
       issuedByWebSessionFamilyId?: string | null;
+      /**
+       * The agent the raw key is answered to, when it is not the person who
+       * issued it (`agent_credentials.delivered_to_agent_id`): the proposing
+       * agent's claim of an `agent:create_external` card's login
+       * (externalAgentCardService.ts).
+       */
+      deliveredToAgentId?: string | null;
     }
   | {
       issuedVia: "computer";
@@ -950,11 +988,8 @@ export async function mintAgentCredential(
   }
 
   const scopes = normalizeAgentCapabilities(input.scopes);
-  const [raftbenchService] = await db.select({ agentId: raftbenchServiceAgents.agentId })
-    .from(raftbenchServiceAgents).where(eq(raftbenchServiceAgents.agentId, input.agentId));
-  if (raftbenchService && !hasExactRaftbenchServiceScopes(scopes)) {
-    throw new Error("raftbench_service_credential_scope_invalid");
-  }
+  const raftbenchRefusal = await raftbenchScopeRefusal(input.agentId, scopes, db);
+  if (raftbenchRefusal) throw new Error(raftbenchRefusal.code);
 
   // Hashing is slow (argon2): before the lock, never under it.
   const material = await generateAgentApiKeyMaterial();
@@ -1008,6 +1043,7 @@ export async function mintAgentCredential(
         issuedByMachineId: input.issuedVia === "computer" ? input.issuedByMachineId ?? null : null,
         issuedBySessionFamilyId: input.issuedVia === "human" || input.issuedVia === "computer" ? input.issuedBySessionFamilyId ?? null : null,
         issuedByWebSessionFamilyId: input.issuedVia === "human" ? input.issuedByWebSessionFamilyId ?? null : null,
+        deliveredToAgentId: input.issuedVia === "human" ? input.deliveredToAgentId ?? null : null,
         expiresAt: input.expiresAt ?? null,
       })
       .returning({ id: agentCredentials.id });
@@ -1028,6 +1064,15 @@ export async function mintAgentCredential(
 }
 
 /** Public management metadata only; never return key material or usage IPs. */
+/**
+ * An agent's credentials for its page (GET /api/agents/:id/credentials), with
+ * who issued each: `issuedVia` (`human`, `computer`, `provision`, `app`; null
+ * on unclassified rows), `issuedByUserId` (the person, for `human`) and
+ * `deliveredToAgentId`, the agent a person's key was handed to rather than
+ * to the person (an `agent:create_external` card's login, claimed by the
+ * proposing agent; #raft-architecture:#64, Warden ebd9838e item 3). Ids
+ * only: the page names them from its own lists.
+ */
 export async function listAgentCredentials(agentId: string) {
   const rows = await getDb().select({
     id: agentCredentials.id,
@@ -1037,6 +1082,9 @@ export async function listAgentCredentials(agentId: string) {
     createdAt: agentCredentials.createdAt,
     lastUsedAt: agentCredentials.lastUsedAt,
     revokedAt: agentCredentials.revokedAt,
+    issuedVia: agentCredentials.issuedVia,
+    issuedByUserId: agentCredentials.createdByUserId,
+    deliveredToAgentId: agentCredentials.deliveredToAgentId,
   }).from(agentCredentials).where(eq(agentCredentials.agentId, agentId))
     .orderBy(desc(agentCredentials.createdAt), desc(agentCredentials.id));
   // Existing rows retain only a lookup prefix, not a recoverable secret/tail.
@@ -1722,7 +1770,14 @@ async function revokeResetRunnerLineage(tx: DatabaseExecutor, input: {
   createdBefore: string;
   machineId: string | null;
   exceptId?: string;
-  via: "reset" | "reset_first_use";
+  via: "reset" | "reset_first_use" | "reset_idle";
+  /**
+   * reset_idle only: revoke nothing unless every key of the walk (the
+   * targets and the keys they were renewed from) was last used, or if never
+   * used created, before this instant. Checked in the revoking statement, so
+   * a use committed before it makes the whole walk stay.
+   */
+  idleBefore?: string;
   now?: Date;
 }): Promise<string[]> {
   const now = input.now ?? currentDate();
@@ -1752,6 +1807,9 @@ async function revokeResetRunnerLineage(tx: DatabaseExecutor, input: {
         AND k.revoked_at IS NULL
         AND ${input.exceptId ? sql`k.id <> ${input.exceptId}` : sql`TRUE`}
         AND k.id NOT IN (SELECT p.credential_id FROM agent_runtime_provisions p WHERE p.agent_id = ${input.agentId} AND p.credential_id IS NOT NULL)
+        AND ${input.idleBefore === undefined ? sql`TRUE` : sql`NOT EXISTS (
+          SELECT 1 FROM agent_credentials u WHERE u.id IN (SELECT id FROM lineage)
+            AND COALESCE(u.last_used_at, u.created_at) >= ${input.idleBefore}::timestamptz)`}
       -- Locked in id order: the exit path's revoke and a first use's may overlap.
       ORDER BY k.id
       FOR UPDATE OF k
@@ -1880,6 +1938,136 @@ async function revokeOnFirstUse(
   return { claimed: true, revoke: { agentId: row.agent_id, serverId: row.server_id, resetId: row.reset_id, boundAgeMs: Number(row.bound_age_ms), revoked } };
 }
 
+/** How long a replaced launch's keys must go unused before the idle sweep revokes them. */
+export const RESET_IDLE_REVOKE_AFTER = "24 hours";
+
+export type ResetIdleRevoke = {
+  agentId: string;
+  serverId: string;
+  machineId: string;
+  /** The reset's agent_operator_events row. */
+  resetId: string;
+  revoked: string[];
+};
+
+/**
+ * #wg-rbac:#79 step 3, the hourly sweep (resetIdleRevoke.ts). A person's
+ * reset whose stopped launch's exit the server did not see revokes nothing
+ * at the time, and a first use of the new launch's key completes it
+ * (revokeAgentRunnerCredentialsOnFirstUse). When that key is never used
+ * (its Computer went offline right after minting it), nothing did, and a
+ * runner root key has no expiry: the old key stayed live for good.
+ *
+ * Driven from the resets, not the keys (live idle runner keys number in the
+ * hundreds of thousands; person resets a few hundred a day): every person's
+ * reset (`actor_kind = 'user'`) that occurred before `now - 24 h` and, when
+ * `resetsSince` is given, at or after it; for each, that agent's live
+ * Computer-issued keys (idx_agent_credentials_live_computer_by_agent). A pair
+ * (agent, Machine) is completed as the latest of those resets for which all
+ * of these hold (so a later reset that minted no key does not hide an
+ * earlier one that did):
+ * - the reset began (`resetStartedAt`) more than RESET_IDLE_REVOKE_AFTER
+ *   ago. Not bound by a first use's 8-day lookback: the caller picks the
+ *   window (`resetsSince`; the sweep passes 14 days, null passes every reset);
+ * - a runner key of the agent on that Machine, created before the reset
+ *   began, is live, went unused (never used: created) for
+ *   RESET_IDLE_REVOKE_AFTER, isn't a provision's, and the key it was renewed
+ *   into, if any, is revoked or idle too (a lineage in use is not picked
+ *   again every hour);
+ * - the reset replaced the launch on that Machine: a runner root key (no
+ *   row's `replaced_by_credential_id` names it) of the agent was minted
+ *   there after the reset began. A start that rebinds onto a running
+ *   process mints no key, so where the old process kept running on its key
+ *   (by design) no newer root exists and nothing is revoked.
+ * The revoke itself (revokeResetRunnerLineage `idleBefore`) re-checks the
+ * whole old lineage for use within RESET_IDLE_REVOKE_AFTER in the revoking
+ * statement. The new key and anything minted after the reset began are
+ * never touched.
+ *
+ * One replica per run: the whole sweep holds a transaction advisory lock,
+ * taken with try (a replica that doesn't get it returns []). Each pair is
+ * revoked in its own savepoint. At most `limit` pairs per call.
+ */
+export async function revokeIdleResetRunnerCredentials(input: {
+  /** Only resets that occurred at or after this; null, every reset. */
+  resetsSince?: Date | null;
+  now?: Date;
+  limit?: number;
+} = {}, db: Database = getDb()): Promise<ResetIdleRevoke[]> {
+  const limit = input.limit ?? 200;
+  const since = input.resetsSince ?? null;
+  return db.transaction(async (tx) => {
+    const lock = await tx.execute(sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${RESET_IDLE_REVOKE_LOCK}, 0)) AS acquired`);
+    if (!(lock as unknown as { rows: Array<{ acquired: boolean }> }).rows[0]?.acquired) return [];
+    // A cold run read about 15 s on the prod replica (#wg-rbac:#79): bounded, so it can't hold the primary longer.
+    await tx.execute(sql`SET LOCAL statement_timeout = '30s'`);
+    const found = await tx.execute(resetIdleRevokeCandidatesSql(since, limit));
+    const rows = (found as unknown as { rows: Array<{
+      agent_id: string; issued_by_machine_id: string; server_id: string; reset_id: string; actor_user_id: string | null; started: string;
+    }> }).rows;
+    const results: ResetIdleRevoke[] = [];
+    for (const row of rows) {
+      const revoked = await tx.transaction(async (sp) => {
+        const actorUserId = await lockResetActorAndServer(sp, row.actor_user_id, row.server_id);
+        const idleBefore = await sp.execute(sql`SELECT (now() - ${RESET_IDLE_REVOKE_AFTER}::interval)::text AS bound`);
+        return revokeResetRunnerLineage(sp, {
+          agentId: row.agent_id,
+          serverId: row.server_id,
+          actorUserId,
+          createdBefore: row.started,
+          machineId: row.issued_by_machine_id,
+          via: "reset_idle",
+          idleBefore: (idleBefore as unknown as { rows: Array<{ bound: string }> }).rows[0]!.bound,
+          now: input.now,
+        });
+      });
+      results.push({ agentId: row.agent_id, serverId: row.server_id, machineId: row.issued_by_machine_id, resetId: row.reset_id, revoked });
+    }
+    return results;
+  });
+}
+
+const RESET_IDLE_REVOKE_LOCK = "agent-reset-idle-revoke";
+
+/** The sweep's candidate SELECT (exported for the EXPLAIN in the PR). */
+export function resetIdleRevokeCandidatesSql(resetsSince: Date | null, limit: number) {
+  const idle = sql`now() - ${RESET_IDLE_REVOKE_AFTER}::interval`;
+  const runner = (t: string) => sql.raw(`${t}.issued_via = 'computer' AND ${t}.name LIKE 'runner:%' AND ${t}.created_by_user_id IS NULL`);
+  return sql`
+    WITH resets AS (
+      -- Every person's reset in the window, not only the latest per agent: a later
+      -- reset that minted no key (Restart pressed again while the Computer is
+      -- silent) must not hide an earlier one that did. The outer DISTINCT ON
+      -- takes the latest that qualifies.
+      SELECT o.id, o.agent_id, o.actor_user_id, (o.details->>'resetStartedAt')::timestamptz AS started
+      FROM agent_operator_events o
+      WHERE o.actor_kind = 'user' AND o.kind IN ('restart', 'reset_session', 'reset_full')
+        AND o.occurred_at < ${idle}
+        AND ${resetsSince === null ? sql`TRUE` : sql`o.occurred_at >= ${resetsSince.toISOString()}::timestamptz`}
+        AND o.details->>'resetStartedAt' IS NOT NULL
+    )
+    SELECT DISTINCT ON (r.agent_id, c.issued_by_machine_id)
+      r.agent_id, c.issued_by_machine_id, a.server_id, r.id AS reset_id, r.actor_user_id, r.started::text AS started
+    FROM resets r
+    JOIN agents a ON a.id = r.agent_id AND a.deleted_at IS NULL
+    JOIN agent_credentials c ON c.agent_id = r.agent_id
+    LEFT JOIN agent_credentials nx ON nx.id = c.replaced_by_credential_id
+    WHERE r.started < ${idle}
+      AND c.revoked_at IS NULL AND ${runner("c")} AND c.issued_by_machine_id IS NOT NULL
+      AND c.created_at < r.started
+      AND COALESCE(c.last_used_at, c.created_at) < ${idle}
+      AND (nx.id IS NULL OR nx.revoked_at IS NOT NULL OR COALESCE(nx.last_used_at, nx.created_at) < ${idle})
+      AND NOT EXISTS (SELECT 1 FROM agent_runtime_provisions p WHERE p.agent_id = c.agent_id AND p.credential_id = c.id)
+      AND EXISTS (
+        SELECT 1 FROM agent_credentials n
+        WHERE n.agent_id = c.agent_id AND n.issued_by_machine_id = c.issued_by_machine_id AND ${runner("n")}
+          AND n.created_at > r.started
+          AND NOT EXISTS (SELECT 1 FROM agent_credentials m WHERE m.agent_id = n.agent_id AND m.replaced_by_credential_id = n.id)
+      )
+    ORDER BY r.agent_id, c.issued_by_machine_id, r.started DESC
+    LIMIT ${limit}`;
+}
+
 // ----------------------------------------------------------------------------
 // Bootstrap token mint + exchange (RFC v0.8 invariants).
 // ----------------------------------------------------------------------------
@@ -1925,6 +2113,9 @@ export async function issueAgentBootstrapToken(
   }
 
   const scopes = normalizeAgentCapabilities(input.scopes);
+  // Refused now rather than when the token is exchanged (mintAgentCredential).
+  const raftbenchRefusal = await raftbenchScopeRefusal(input.agentId, scopes, db);
+  if (raftbenchRefusal) throw new Error(raftbenchRefusal.code);
 
   // Generate the raw token. The "abtk_" prefix is human-recognizable so
   // accidental paste into other contexts is identifiable as an agent

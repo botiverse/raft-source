@@ -650,8 +650,23 @@ export const APP_LINK_PREVIEW_VERSIONS = [1, 2, 3] as const;
 export type AppLinkPreviewVersion = (typeof APP_LINK_PREVIEW_VERSIONS)[number];
 /** What an App that declares nothing answers: version 1 only. */
 export const DEFAULT_APP_LINK_PREVIEW_VERSIONS: readonly AppLinkPreviewVersion[] = [1];
+/** At most this many `additional_origins` beside a registration's `origin`. */
+export const MAX_APP_LINK_PREVIEW_ADDITIONAL_ORIGINS = 3;
+const previewOrigin = () => z.string().max(500).refine((s) => publicPreviewUrl(s)?.origin === s, "Expected an HTTPS origin without a trailing slash");
 export const appLinkPreviewRegistrationSchema = lazySchema("appLinkPreviewRegistrationSchema", () => z.object({
-  origin: z.string().max(500).refine((s) => publicPreviewUrl(s)?.origin === s, "Expected an HTTPS origin without a trailing slash"),
+  origin: previewOrigin(),
+  /**
+   * More origins whose links the App previews (a domain move: the old and the
+   * new domain both keep their cards). Each one is proven like `origin` (its
+   * own well-known file names this App) and held by one App across Raft, as
+   * `origin` is; `paths` apply on each. `endpoint` and `action_endpoint` stay
+   * on `origin`. Omitted = none (a PUT replaces the list). Distinct, without
+   * `origin`; stored sorted. Not a change in force: adding or removing one
+   * keeps the revision.
+   */
+  additional_origins: z.array(previewOrigin()).max(MAX_APP_LINK_PREVIEW_ADDITIONAL_ORIGINS)
+    .refine((origins) => new Set(origins).size === origins.length, "Additional origins must not repeat")
+    .optional(),
   endpoint: z.string().max(2000).refine(publicCallbackUrl, "Expected a public HTTPS endpoint without query or fragment"),
   paths: z.array(z.string().regex(/^\/(?:[A-Za-z0-9._~!$&'()*+,;=:@%/-]*)$/).max(300)).min(1).max(10),
   /**
@@ -679,7 +694,8 @@ export const appLinkPreviewRegistrationSchema = lazySchema("appLinkPreviewRegist
     .optional(),
 }).strict()
   .refine((v) => publicPreviewUrl(v.endpoint)?.origin === v.origin, "Callback must belong to the registered origin")
-  .refine((v) => !v.action_endpoint || publicPreviewUrl(v.action_endpoint)?.origin === v.origin, "Action endpoint must belong to the registered origin"));
+  .refine((v) => !v.action_endpoint || publicPreviewUrl(v.action_endpoint)?.origin === v.origin, "Action endpoint must belong to the registered origin")
+  .refine((v) => !v.additional_origins?.includes(v.origin), "An additional origin must not repeat the origin"));
 export type AppLinkPreviewRegistration = z.infer<typeof appLinkPreviewRegistrationSchema>;
 
 /**
@@ -707,9 +723,15 @@ export const appCardEncryptionKeySchema = lazySchema("appCardEncryptionKeySchema
 export type AppCardEncryptionKey = z.infer<typeof appCardEncryptionKeySchema>;
 /** `PUT /api/oauth/link-preview/encryption-key`'s body. */
 export const appCardEncryptionKeyRegistrationSchema = lazySchema("appCardEncryptionKeyRegistrationSchema", () => z.object({ jwk: appCardEncryptionKeySchema }).strict());
-export function matchesAppPreview(url: string, registration: AppLinkPreviewRegistration): boolean {
+/** The origins a registration previews: `origin` and its additional ones (a stored row names them `additionalOrigins`). */
+export type AppLinkPreviewOrigins = { origin: string; additionalOrigins?: readonly string[] | null };
+export function appLinkPreviewOrigins(registration: AppLinkPreviewOrigins): string[] {
+  return [registration.origin, ...registration.additionalOrigins ?? []];
+}
+/** Whether `url` is a link the registration previews: on its origin or one of its additional origins, under one of its paths. */
+export function matchesAppPreview(url: string, registration: AppLinkPreviewOrigins & { paths: readonly string[] }): boolean {
   const parsed = publicPreviewUrl(url);
-  return !!parsed && parsed.origin === registration.origin && registration.paths.some((path) =>
+  return !!parsed && appLinkPreviewOrigins(registration).includes(parsed.origin) && registration.paths.some((path) =>
     parsed.pathname === path || parsed.pathname.startsWith(path.endsWith("/") ? path : path + "/"));
 }
 /**

@@ -7,12 +7,12 @@
 /** #22: start takes a conversation, or none. */
 export const WORKER_START_DESCRIPTION = "Start a Worker on this Computer with one thread or task conversation, or with none; returns at once";
 
-export const WORKER_START_HELP = `Usage: raft worker start [--target <object>] [--brief-file <file>] [--rule <text>] [--expires-in <duration>] [--runtime <id>] [--model <id>] [--effort <level>] [--also <conversation>]...
+export const WORKER_START_HELP = `Usage: raft worker start [--target <conversation>] [--brief-file <file>] [--rule <text>] [--expires-in <duration>] [--no-output-after <dur>] [--runtime <id>] [--model <id>] [--effort <level>] [--also <conversation>]... [--cwd <dir>] [--name <label>]
 
 Start a Worker on this Computer with one thread or task conversation, or with none; returns at once
 
 Options:
-  --target <object>        A thread ('#eng:abcd1234', 'dm:@alice:abcd1234') or a task conversation ('#eng:#7').
+  --target <conversation>  A thread ('#eng:abcd1234', 'dm:@alice:abcd1234') or a task conversation ('#eng:#7').
                            Without it the Worker starts with no conversation and works on the brief;
                            hand it conversations with raft worker delegate
   --brief-file <file>      The brief: what to get done, what you already know, what not to touch,
@@ -21,6 +21,11 @@ Options:
                            Without this flag the brief is read from stdin
   --rule <text>            Which of your dispatch rules you followed (shown by raft worker list)
   --expires-in <duration>  When to take it back if the Worker has not finished, e.g. 90m or 4h. Default 8h, at most 24h
+  --no-output-after <dur>  Tell you once when, while its turn runs, the Worker has not committed, changed a file or posted
+                           for this long, e.g. 30m. Default 20m, at least 5m; off: never. Output is what the daemon saw
+                           the Worker produce: a commit, a file change, a post, or a task status change. The Worker's own
+                           progress line does not count. Nothing is stopped, and you are told again only after it makes
+                           output and then goes without output again
   --runtime <id>           Another runtime this Computer has turned on for Workers (raft worker runtimes), on this Computer's own
                            sign-in for it. Without it: your runtime
   --model <id>             Another model for the Worker (of --runtime when given). Without it: the model you run on (with --runtime: its default)
@@ -28,6 +33,10 @@ Options:
   --also <conversation>    Another conversation the Worker may post in ('#eng', '#eng:abcd1234', '#eng:#8', 'dm:@alice'); repeat, at most 5.
                            Posting only: it cannot read there, the conversation stays yours (its messages come to you), and
                            each of its posts there is listed in its end item
+  --cwd <dir>              Start the Worker's runtime and shell in this directory; it must exist. Its runtime loads that
+                           directory's project settings and instructions (CLAUDE.md, AGENTS.md, hooks), as if you had started it there
+  --name <label>           A name of yours shown next to its id, e.g. reviewer: lower-case letters, digits, . _ -, at most 24.
+                           Use it wherever a Worker is named
 
 Choosing a model: choose one each time. Work with clear bounds that follows rules (checking, summarising, collecting)
 runs on a cheaper or faster model or a lower effort. Judgement, design, or something important said to people runs on
@@ -58,7 +67,7 @@ export const WORKER_REPORT_HELP = `Usage: raft worker report --kind <kind>
 Tell the agent you work for something it must act on, or where the work stands (progress); the text is read from stdin. You keep working
 
 Options:
-  --kind <kind>  out_of_scope | needs_decision | needs_parent | progress
+  --kind <kind>  out_of_scope | needs_decision | needs_parent | progress | delivered | heads_up
 
   out_of_scope    someone wants something outside your conversation; quote them
   needs_decision  it needs someone who is not in your conversation, or your parent's own say
@@ -67,6 +76,8 @@ Options:
                   Send it when your parent, asked about this work elsewhere right now, would answer wrong:
                   a person changed their mind, something was decided, the direction changed, you are stuck.
                   Not for the ordinary back-and-forth. If the brief says how often, do that.
+  delivered       something is ready for your parent to take now (a commit to merge, a file); wakes it, no answer expected
+  heads_up        something your parent needs to know now that affects more than your work (a broken main branch, an environment problem); wakes it, no answer expected
 To finish, use raft worker end.
 `;
 export const WORKER_END_HELP = `Usage: raft worker end [--object <conversation>] (--done | --waiting-on @<name> | --stopped-by @<name>)
@@ -88,6 +99,9 @@ Have an app item's notices come to you, not to the agent you work for, while you
 
 Arguments:
   <app item>  One item of an app, as raft inbox check lists it: app:<app>/<ref>
+
+Options:
+  --target <app item>  The same as the argument
 
 After you open a pull request with Stamp, follow its item so its CI, review and merge notices come to you:
   raft worker follow "app:stamp/github/botiverse/slock#16909"

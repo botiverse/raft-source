@@ -2,8 +2,7 @@ import { noteActivityRowOpened, readActivityRowOnOpen } from "../../store/inboxU
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode, UIEvent } from "react";
 import { useIntl } from "react-intl";
-import Tooltip from "../../components/ui/Tooltip";
-import { ArrowUp, CheckCheck, TriangleAlert } from "lucide-react";
+import { ArrowUp, TriangleAlert } from "lucide-react";
 import { isUnreadInboxFilter, objectUnreadCountForFilter, useInboxStore } from "../../store/inboxStore";
 import type { InboxItem, MarkDoneOptions } from "../../store/inboxStore";
 import { inboxItemChannelId } from "../../store/inboxItem";
@@ -29,7 +28,7 @@ import { activityInboxTraceScope, currentActivityInboxTraceCycle, traceActivityI
 import { TabRootBar } from "../../components/layout/TabRootBar";
 import { isHostShell } from "../../embed";
 import EmptyState from "../../components/ui/EmptyState";
-import { capturePointAnchor } from "../../components/ui/popupAnchor";
+import { capturePointAnchor, ignoreOpeningRightRelease } from "../../components/ui/popupAnchor";
 import DismissBackdrop from "../../components/ui/DismissBackdrop";
 import { InboxContextMenu } from "../../components/thread/InboxContextMenu";
 import type { LongPressCoords } from "../../hooks/useLongPress";
@@ -46,9 +45,7 @@ import { recordActivityUnreadSnapshot, showActivityUnreadSnapshot, useActivityUn
 import { ContentLoading } from "../../components/ui/ContentLoading";
 import { ACTIVITY_SURFACES, StaleCountsNotice } from "../../components/layout/StaleCountsNotice";
 import { useRwUnconfigured } from "../../store/rwFreshness";
-import { ACTIVITY_FILTER_LABEL_ID } from "./activityFilterMenu";
-import { ActiveFilterChip } from "./ActiveFilterChip";
-import { ActivityFilterDropdown } from "./ActivityFilterDropdown";
+import { ActivityFilterRow } from "./ActivityFilterRow";
 import { sortInboxRowsByTime } from "./activityDayGroups";
 import { useActivityDayGroups } from "./useActivityDayGroups";
 import { InboxRow } from "./InboxRow";
@@ -60,6 +57,9 @@ import type { CtxMenu } from "./threadsInboxHelpers";
 import { useActivityNextUnread } from "./useActivityNextUnread";
 import { useRowFocusAcrossDays } from "./useRowFocusAcrossDays";
 import { useThreadsInboxOpen } from "./useThreadsInboxOpen";
+
+/** A count in the head's line that chooses a filter: the line's own text, not a link. */
+const HEADER_COUNT_BUTTON_CLASS = "cursor-pointer rounded-[2px] outline-none hover:text-foreground focus-visible:shadow-focus";
 
 export function ThreadsInbox() {
   const { formatMessage } = useIntl();
@@ -74,13 +74,11 @@ export function ThreadsInbox() {
   const inboxUnconfigured = useRwUnconfigured(ACTIVITY_SURFACES);
   const loadingMore = useInboxStore((s) => s.loadingMore);
   const hasMore = useInboxStore((s) => s.hasMore);
-  const totalCount = useInboxStore((s) => s.totalCount);
   const totalUnreadCount = useInboxStore((s) => s.totalUnreadCount);
   // Object rows (Artifacts) count apart from the conversations' (shared
   // activityObjectsContract); their unread as the filter lists them (under
   // Mentions, only the rows Mentions lists), as totalUnreadCount counts the
   // conversations'.
-  const objectCount = useInboxStore((s) => s.objectCount);
   const objectUnreadCount = useInboxStore((s) => s.objectUnreadCount);
   const filterObjectUnreadCount = useInboxStore((s) => objectUnreadCountForFilter(s.filter, s));
   const inboxSearchQuery = useInboxStore((s) => s.searchQuery);
@@ -95,7 +93,6 @@ export function ThreadsInbox() {
   const markAllRead = useInboxStore((s) => s.markAllRead);
   const markDone = useInboxStore((s) => s.markDone);
   const openThread = useThreadStore((s) => s.openThread);
-  const openTaskConversation = useThreadStore((s) => s.openTaskConversation);
   const openContentSlot = useSearchContentStore((s) => s.open);
   const contentSlot = useSearchContentStore((s) => s.slot);
   const nav = useAppNavigate();
@@ -174,11 +171,11 @@ export function ThreadsInbox() {
   // is the settled one"). Before the first page, the filter-independent
   // unread count is the hint.
   const activeUnreadCount = useInboxStore((s) => s.activeUnreadCount);
-  const shownTotalCount = useSettledValue(totalCount + objectCount, loaded);
   const shownTotalUnreadCount = useSettledValue(totalUnreadCount + filterObjectUnreadCount, loaded, activeUnreadCount + objectUnreadCount);
   const showMarkAllRead = shownTotalUnreadCount > 0;
   // Whether a page has ever settled: until then the head has no counts to
-  // keep, and says nothing rather than "0 in progress · 0 unread".
+  // keep, and says nothing rather than "0 unread". The head counts no
+  // conversations in progress (artin, #raft-architecture:#65).
   const countsKnown = useSettledValue(true, loaded, false);
   const prevItemsRef = useRef(shownInOrder);
 
@@ -302,7 +299,7 @@ export function ThreadsInbox() {
   }, [shownInOrder, setSavedScrollTop]);
 
   const { activateTimerRef, handleOpen, navigateToChat, openObjectRow, tryActivateInNewWindow } = useThreadsInboxOpen({
-    contentSlot, formatMessage, loaded, markRead, nav, openContentSlot, openTaskConversation, openThread, visibleItems,
+    contentSlot, formatMessage, loaded, markRead, nav, openContentSlot, openThread, visibleItems,
   });
   useActivityVisitSurface();
 
@@ -345,6 +342,7 @@ export function ThreadsInbox() {
   const openCtxMenu = useCallback((e: React.MouseEvent, item: InboxItem) => {
     e.preventDefault();
     const target = e.currentTarget instanceof Element ? e.currentTarget : null;
+    ignoreOpeningRightRelease(e.clientX, e.clientY);
     setCtxMenu({ anchor: capturePointAnchor(e.clientX, e.clientY, target), item });
   }, []);
   // iOS can land a synthetic click after the long-press touchend; it must
@@ -364,12 +362,12 @@ export function ThreadsInbox() {
     trackActivityMark("done");
     return markDone(item, options);
   }, [markDone]);
-  // A phone (the phone layout, by touch): no Mark as Done button in the row;
-  // a left swipe and the press-and-hold menu instead (stdrc, raft-design
-  // #769). A tablet and a desktop keep the button. A narrow window with a
-  // mouse is not a phone: a mouse can't swipe, and its hover-only button
-  // costs the list nothing at rest.
-  const phoneTouch = isPhoneTabRoot && coarsePointer;
+  // Rows swipe on a touch screen (`coarsePointer`), at any width: no Mark as
+  // Done button in the row; a left swipe and the press-and-hold menu instead
+  // (stdrc, raft-design #769; artin, #proj-mobile:#481, and the web follows on
+  // a tablet too). The row's hidden button is InboxRowDone's, by CSS. A mouse,
+  // at any width, keeps the hover-revealed button: a mouse can't swipe, and its
+  // hover-only button costs the list nothing at rest.
   const swipeActions = useActivitySwipeActions(handleRowDone);
   const swipeHiddenKeys = swipeActions.hiddenKeys;
   // Done and Unfollow take the row out of the list on every route, so every
@@ -396,13 +394,13 @@ export function ThreadsInbox() {
   const handleSwipeOpenChange = useCallback((key: string, open: boolean) => {
     setOpenSwipeKey((current) => (open ? key : current === key ? null : current));
   }, []);
-  // A row is open only while rows swipe (a phone, by touch) and it is still
+  // A row is open only while rows swipe (a touch screen) and it is still
   // listed: one that left the list (a refresh after a Done elsewhere) or a
-  // list that stopped swiping (rotated wider, a mouse) has none open, so no
+  // list that stopped swiping (a mouse took over) has none open, so no
   // press is taken for closing it.
   const liveOpenSwipeKey = useMemo(
-    () => (phoneTouch && openSwipeKey !== null && listedItems.some((item) => itemKey(item) === openSwipeKey) ? openSwipeKey : null),
-    [listedItems, openSwipeKey, phoneTouch],
+    () => (coarsePointer && openSwipeKey !== null && listedItems.some((item) => itemKey(item) === openSwipeKey) ? openSwipeKey : null),
+    [listedItems, openSwipeKey, coarsePointer],
   );
   useEffect(() => {
     if (liveOpenSwipeKey === null) return;
@@ -495,7 +493,6 @@ export function ThreadsInbox() {
   // the one <mono> tag, so each chunk gets its own key. Under To answer: the cards waiting.
   let monoChunk = 0;
   const mono = (chunks: ReactNode[]) => <span key={`mono-${monoChunk++}`} className="font-mono">{chunks}</span>;
-  const headerSubtitle = showingToAnswer ? formatMessage({ id: "thread.toAnswer.subtitle" }, { count: shownToAnswerCount, mono }) : formatMessage({ id: "thread.header.subtitle" }, { activeCount: shownTotalCount, unreadCount: shownTotalUnreadCount, mono });
 
   // Task #172 (stdrc, Option A): one Filter button opens the four lists; the
   // one shown, when it isn't All, is a chip beside it whose × goes back to
@@ -511,56 +508,48 @@ export function ThreadsInbox() {
   const handleFilterChange = useCallback((value: unknown) => {
     chooseFilter(parseActivityFilterChoice(value));
   }, [chooseFilter]);
+  // With to_answer_list on (#raft-architecture:#65, artin): the line goes on
+  // with "· 3 to answer" whatever the filter (none at 0), and "x unread" and
+  // "x to answer" choose those filters. They read as the rest of the line, not
+  // as links; the click stays theirs (not the phone bar's next unread).
+  const countButton = (choice: "unread" | "toAnswer", chunks: ReactNode[]) => (
+    <button
+      key={`count-${choice}`}
+      type="button"
+      className={HEADER_COUNT_BUTTON_CLASS}
+      data-testid={`inbox-header-count-${choice}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        chooseFilter(choice);
+      }}
+    >
+      {chunks}
+    </button>
+  );
+  const headerSubtitle = showingToAnswer
+    ? formatMessage({ id: "thread.toAnswer.subtitle" }, { count: shownToAnswerCount, mono })
+    : !toAnswer.on
+      ? formatMessage({ id: "thread.header.subtitle" }, { unreadCount: shownTotalUnreadCount, mono })
+      : formatMessage(
+        { id: shownToAnswerCount > 0 ? "thread.header.subtitleWithToAnswer" : "thread.header.subtitleLinked" },
+        { unreadCount: shownTotalUnreadCount, toAnswerCount: shownToAnswerCount, mono, unread: (chunks: ReactNode[]) => countButton("unread", chunks), toAnswer: (chunks: ReactNode[]) => countButton("toAnswer", chunks) },
+      );
   const clearFilter = useCallback(() => {
     chooseFilter("all");
     // The chip and its × go away: focus stays in the row, on the Filter button.
     filterTriggerRef.current?.focus();
   }, [chooseFilter]);
   const toolbar = (
-    <div
-      data-testid="inbox-toolbar"
-      // The toolbar over a list (raft-ui `list-toolbar`, shared with the apps):
-      // 49px with its seam on a phone and a touch screen, a 44px header row
-      // with a mouse on a desktop, as raft-ui's tab row and the Tasks toolbar.
-      // Its sides are the list column's margin, 20px at every width: the
-      // Filter button, the title above and the rows' leading content start
-      // on one line (raft-design patterns/lists.md, One edge).
-      // At least 16px between the filter chip and Mark all read: the chip's
-      // × tap area reaches 10px past its end (raft-ui 0.73 FilterChip).
-      className={`@container flex h-list-toolbar shrink-0 items-center justify-between gap-4 border-b border-line-seam bg-layer-canvas px-(--column-margin) ${isPhoneTabRoot ? "sticky top-0 z-chrome" : ""}`}
-    >
-      <div className="flex min-w-0 items-center gap-2">
-        <ActivityFilterDropdown activeFilter={activeFilter} onChange={handleFilterChange} toAnswerOn={toAnswer.on} toAnswerCount={shownToAnswerCount} triggerRef={filterTriggerRef} />
-        {activeFilter !== "all" && (
-          <ActiveFilterChip
-            choice={activeFilter}
-            label={formatMessage({ id: ACTIVITY_FILTER_LABEL_ID[activeFilter] })}
-            count={activeFilter === "toAnswer" && shownToAnswerCount > 0 ? shownToAnswerCount : undefined}
-            clearLabel={formatMessage({ id: "thread.filter.clear" })}
-            onClear={clearFilter}
-          />
-        )}
-      </div>
-      {showMarkAllRead && !showingToAnswer && (
-        <Tooltip content={formatMessage({ id: "thread.markAllRead.title" })}>
-          <Button
-            onClick={handleMarkAllRead}
-            size="md"
-            variant="ghost"
-            // Frameless at the bar's end: its words end on the margin, the
-            // line the rows' times end on, and its padding hangs outward
-            // (raft-design foundations/alignment.md); icon only, its icon box.
-            // With a mouse on a desktop it is a 28px bar button (r6), as a
-            // head's actions; its padding 10px and its icon box 6px in.
-            className="-mr-[calc(--spacing(3)+1.5px)] shrink-0 whitespace-nowrap @max-[30rem]:-mr-2 @max-[30rem]:size-8 @max-[30rem]:px-0 md:pointer-fine:h-(--bar-button-size) md:pointer-fine:rounded-(--bar-button-radius) md:pointer-fine:px-2.5 md:pointer-fine:-mr-[calc(--spacing(2.5)+1.5px)] md:pointer-fine:@max-[30rem]:size-(--bar-button-size) md:pointer-fine:@max-[30rem]:px-0 md:pointer-fine:@max-[30rem]:-mr-1.5"
-            data-testid="inbox-mark-all-read"
-          >
-            <CheckCheck aria-hidden className="hidden @max-[30rem]:block" />
-            <span className="@max-[30rem]:sr-only">{formatMessage({ id: "thread.markAllRead.label" })}</span>
-          </Button>
-        </Tooltip>
-      )}
-    </div>
+    <ActivityFilterRow
+      sticky={isPhoneTabRoot}
+      activeFilter={activeFilter}
+      onFilterChange={handleFilterChange}
+      onClearFilter={clearFilter}
+      toAnswerOn={toAnswer.on}
+      toAnswerCount={shownToAnswerCount}
+      filterTriggerRef={filterTriggerRef}
+      onMarkAllRead={showMarkAllRead && !showingToAnswer ? handleMarkAllRead : null}
+    />
   );
 
   const firstLoad = loading && visibleItems.length === 0;
@@ -641,7 +630,7 @@ export function ThreadsInbox() {
             onScroll={handleScroll}
           >
             {/* Phone tab root: the filter row is the scroller's first child
-                and pins under the bar, like Tasks' (TasksPanel). */}
+                and pins under the bar, like Tasks' (TasksPage). */}
             {isPhoneTabRoot && toolbar}
             {newUpdateCount > 0 && !showingToAnswer && (
               <Button
@@ -749,9 +738,9 @@ export function ThreadsInbox() {
                         focusRef: isFocused ? focusedRowRef : undefined,
                       };
                       return item.kind === "object" ? (
-                        <ObjectInboxRow key={key} item={item} swipe={phoneTouch ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
+                        <ObjectInboxRow key={key} item={item} swipe={coarsePointer ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
                       ) : (
-                        <InboxRow key={key} item={item} searchQuery={inboxSearchQuery} swipe={phoneTouch ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
+                        <InboxRow key={key} item={item} searchQuery={inboxSearchQuery} swipe={coarsePointer ? (key === liveOpenSwipeKey ? openRowSwipe : closedRowSwipe) : undefined} {...rowProps} />
                       );
                     })}
                   </InboxItemListGroup>

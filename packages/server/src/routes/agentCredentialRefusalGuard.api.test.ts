@@ -61,7 +61,7 @@ test("a revoked key: 401 agent_credential_revoked, then 429 with Retry-After wit
   const first = await call(app.baseUrl, minted.apiKey);
   assert.equal(first.status, 401);
   assert.equal(first.body.code, "agent_credential_revoked");
-  assert.equal(first.body.error, "Invalid agent credential", "older clients keep the sentence they know");
+  assert.equal(first.body.error, "This agent's credential was revoked. Stop until this agent is restarted or re-linked by its owner: until then, do not run any Raft command or call this API; retrying will not help.");
 
   // Proof that nothing is looked up from here: the row is live again, yet the
   // cached verdict and then the block still answer.
@@ -72,6 +72,7 @@ test("a revoked key: 401 agent_credential_revoked, then 429 with Retry-After wit
   assert.equal(blocked.status, 429);
   assert.equal(blocked.retryAfter, "600");
   assert.equal(blocked.body.code, "agent_credential_refusals_limited");
+  assert.equal(blocked.body.error, "This agent's credential was refused too many times in a row and is not checked for a while. Stop until this agent is restarted or re-linked by its owner: until then, do not run any Raft command or call this API; retrying will not help.");
   advance(300);
   assert.equal((await call(app.baseUrl, minted.apiKey)).retryAfter, "300", "blocked: no lookup");
 
@@ -87,7 +88,11 @@ test("a revoked key: 401 agent_credential_revoked, then 429 with Retry-After wit
 test("an unknown key: 401 agent_credential_unknown; another key is counted apart", async ({ app }) => {
   const minted = await mintKey();
   const unknown = `${minted.apiKey.slice(0, -1)}${minted.apiKey.at(-1) === "0" ? "1" : "0"}`;
-  for (let i = 0; i < LIMITS.limit; i += 1) assert.equal((await call(app.baseUrl, unknown)).body.code, "agent_credential_unknown");
+  for (let i = 0; i < LIMITS.limit; i += 1) {
+    const refused = (await call(app.baseUrl, unknown)).body;
+    assert.equal(refused.code, "agent_credential_unknown");
+    assert.equal(refused.error, "The server does not know this agent's credential. Stop until this agent is restarted or re-linked by its owner: until then, do not run any Raft command or call this API; retrying will not help.");
+  }
   assert.equal((await call(app.baseUrl, unknown)).status, 429);
   // Same prefix, live key: not blocked by the wrong key's refusals.
   assert.notEqual((await call(app.baseUrl, minted.apiKey)).status, 429);

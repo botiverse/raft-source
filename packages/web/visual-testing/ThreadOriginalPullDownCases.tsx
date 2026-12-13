@@ -4,6 +4,7 @@ import { ThreadPanelHeader } from "../src/features/thread/ThreadPanelHeader";
 import type { ThreadOriginalPull } from "../src/features/thread/ThreadPanelHeader";
 import { useThreadTaskSummary } from "../src/features/thread/threadTaskSummary";
 import TaskChipList from "../src/components/task/TaskChipList";
+import { TaskConversationBar } from "../src/components/task/TaskConversationDialog";
 import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 import type { Channel } from "../src/store/channelStore";
@@ -18,7 +19,9 @@ import fixtureData from "../../visual-testing/shared/fixtureData.json";
 // up the tasks ("2 个任务 · 1 个等你") and the title has its chevron. `.open` (and `.dark`): the title pulled the
 // message and its tasks down over the replies, Done and Closed folded into one row. `.no-tasks`: a thread without
 // tasks still pulls its message down. `.before`: the same head as it was (no summary, no chevron).
-// `components.thread.task-list.fold`: the list under the thread's first message, folded the same way. React only.
+// `components.thread.task-list.fold`: the list under the thread's first message, folded the same way.
+// `components.task.head-pull-down.open`: a task's bar with its head pulled down, Back to the top (chevrons-up) at the
+// end of its title row (#proj-mobile:e5d7dd27). React only.
 
 export const THREAD_ORIGINAL_PULL_DOWN_CASE_IDS = [
   "components.thread.original-pull-down.closed",
@@ -27,6 +30,7 @@ export const THREAD_ORIGINAL_PULL_DOWN_CASE_IDS = [
   "components.thread.original-pull-down.no-tasks",
   "components.thread.original-pull-down.before",
   "components.thread.task-list.fold",
+  "components.task.head-pull-down.open",
 ] as const;
 export type ThreadOriginalPullDownCaseId = (typeof THREAD_ORIGINAL_PULL_DOWN_CASE_IDS)[number];
 
@@ -127,12 +131,38 @@ function Column({ tasks, pull, open }: { tasks: readonly Task[]; pull: boolean; 
   );
 }
 
+const NULL_COMMAND = { current: null };
+const PULLED_TASK = { ...TASKS[2]!, channelName: "ops", channelType: "channel", description: "Dan 和我都要能放资料和文件。" } as Task;
+
+function TaskColumn() {
+  return (
+    <div className="relative flex h-[560px] w-[400px] flex-col overflow-hidden border-l border-line-seam bg-layer-canvas">
+      <TaskConversationBar
+        task={PULLED_TASK}
+        conversationChannelId={null}
+        onClose={noop}
+        onLeave={noop}
+        mobile={false}
+        searchCommandRef={NULL_COMMAND}
+        startCommandRef={NULL_COMMAND}
+        headInView={false}
+        headPanelOpen
+        onHeadPanelOpenChange={noop}
+        onOpenProfile={noop}
+      />
+      <div className="flex min-h-0 flex-1 flex-col gap-4 px-5 py-4 text-body text-foreground">
+        {REPLY_LINES.map((line) => <p key={line}>{line}</p>)}
+      </div>
+    </div>
+  );
+}
+
 export function ThreadOriginalPullDownCase({ caseId }: { caseId: ThreadOriginalPullDownCaseId }) {
   useMemo(() => primeStores(), []);
   return (
     <main className="min-h-dvh bg-layer-canvas font-display text-foreground">
       <div data-visual-case={caseId} className="w-fit bg-layer-canvas">
-        {caseId === "components.thread.task-list.fold" ? (
+        {caseId === "components.task.head-pull-down.open" ? <TaskColumn /> : caseId === "components.thread.task-list.fold" ? (
           <div className="w-[400px] px-5 py-4">
             <TaskChipList tasks={TASKS} onOpenTask={noop} foldDone />
           </div>

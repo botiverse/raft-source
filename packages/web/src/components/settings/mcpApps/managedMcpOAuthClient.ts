@@ -28,6 +28,14 @@ export function emptyOAuthClientDraft(
   }
   return { mode: configured ? "keep" : "automatic", clientId: "", clientSecret: "", method: "none", scope: "", offline: false };
 }
+/**
+ * Whether a new account of an App with these client settings signs in with no client to type in
+ * (automatic registration, or Raft's own client for a policy provider): `emptyOAuthClientDraft`'s
+ * `automatic` start. False while the mode can't be read: the server refuses that sign-in.
+ */
+export function signsInWithoutClientSetup(settings: Pick<McpAppOAuthClientSettings, "mode" | "policy" | "raftClient">): boolean {
+  return settings.mode !== null && emptyOAuthClientDraft(false, settings.policy, settings.raftClient, settings.mode).mode === "automatic";
+}
 export function editOAuthClientDraft(
   configured: boolean | undefined,
   policy: ManagedMcpOAuthClientPolicy | null = null,

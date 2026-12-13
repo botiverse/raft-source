@@ -1,3 +1,15 @@
+import { replayHeldSlackIngress } from "./slackVerifiedIngressWorker";
+import { compactTerminalSlackIngress } from "./slackVerifiedIngressRetention";
+import { enableTestSlackBotProtocol, enableTestSlackIngress } from "../test/integration/slackIngressRollout";
+import { createSlackVerifiedIngressPreparer } from "./slackVerifiedIngressPrepare";
+import { createSlackVerifiedIngressWorkerRuntime, processVerifiedSlackIngressOnce } from "./slackVerifiedIngressRuntime";
+import { slackBridgeDatabaseRuntimeRevision } from "./slackBridgeDatabaseRuntimeAuthority";
+import { sealSlackVerifiedIngress, openSlackVerifiedIngress } from "./slackVerifiedIngressCrypto";
+import type { SlackVerifiedIngressPayloadCrypto } from "./slackVerifiedIngressContracts";
+import type { ExternalIngressPayloadSealer, ExternalIngressRuntimeResolver } from "./externalAppIngressService";
+import { processExternalInboundEventOnce } from "./externalInboundWorkerService";
+import { sampleSlackBridgeQueues } from "./slackBridgeQueueMetrics";
+import { expireExcludedSlackOriginals, readExcludedSlackOriginal } from "./slackExcludedMessageOrigin";
 import { recoverSlackLifecyclePauses } from "./slackChannelLifecycleRecovery";
 import { projectSlackProviderChannelsForServer, refreshSlackConversationAuthority, type SlackBridgeProvisioningProvider } from "./slackBridgeProvisioningControlPlane";
 import { dbTestEveryCase as test } from "../test/integration/dbTest";
@@ -5,7 +17,7 @@ import { closeTestDatabase, openTestDatabase } from "../test/integration/databas
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
@@ -24,7 +36,7 @@ import {
   externalAppServerGrants,
   externalChannelBindings, slackChannelDeletions,
   externalIngressDiscardReceipts,
-  externalInboundEvents,
+  externalInboundEvents, externalMessageLinks, externalReactionFacts, externalReactionStates, slackExcludedMessageOrigins, slackVerifiedIngressEvents,
   externalOutboundDeliveries,
   featureFlagRules,
   featureFlags,
@@ -779,6 +791,247 @@ test("enabled reaction admission seals only normalized message/actor/reaction co
   const [row] = await getDb().select().from(externalInboundEvents)
     .where(eq(externalInboundEvents.id, result.eventInboxId));
   assert.equal(row.payloadSchemaVersion, 3);
+});
+
+
+async function reactionTargetFixture(durable = false) {
+  const surface = await seedIngressAuthority();
+  const db = getDb();
+  const master = SLACK_BRIDGE_FEATURE_FLAG_KEYS.master;
+  await updateFeatureFlag(master, { enabled: true, killSwitch: false });
+  await db.insert(featureFlagRules).values({ flagKey: master, stage: "server", priority: 999,
+    decision: "allow", values: [surface.channel.serverId] });
+  const ts = "1785931200.000306";
+  const custody = new Map<string, string>();
+  if (durable) await enableTestSlackIngress();
+  let syncOtherBots = false;
+  const testKey = Buffer.alloc(32, 7);
+  const crypto: SlackVerifiedIngressPayloadCrypto = {
+    async seal({ bytes, aad }) { return { encryptedPayload: sealSlackVerifiedIngress({ bytes, aad, key: testKey }), envelopeKeyId: "raw-key" }; },
+    async open({ encryptedPayload, aad }) { return openSlackVerifiedIngress({ envelope: encryptedPayload, aad, key: testKey }); },
+  };
+  const sealer: ExternalIngressPayloadSealer = { async sealNormalizedPayload({ plaintext, aad }) {
+    custody.set(aad.providerEventId, plaintext);
+    return { encryptedPayload: aad.providerEventId, envelopeKeyId: "fixture-key", aadVersion: 1 };
+  } };
+  const runtimeResolver: ExternalIngressRuntimeResolver = { async resolveCurrentRuntime({ authority }) {
+    return { runtimeRevision: slackBridgeDatabaseRuntimeRevision(authority) };
+  } };
+  function rawSettings(offset: number) {
+    const now = () => new Date(NOW.getTime() + offset);
+    return { db, crypto, leaseMs: 5_000, leaseOwner: "raw-reaction-test", now,
+      prepare: createSlackVerifiedIngressPreparer({ db, now, runtimeResolver, payloadSealer: sealer, botSyncEnabled: syncOtherBots }) };
+  }
+  const rawTick = (offset: number) => processVerifiedSlackIngressOnce(rawSettings(offset));
+  async function admit(eventId: string, event: Record<string, unknown>, retry?: string) {
+    const rawBody = Buffer.from(JSON.stringify({ type: "event_callback", api_app_id: "A_TEST_APP",
+      team_id: "T_TEST", event_id: eventId, event }));
+    const result = await verifyAndAdmitSlackIngress({ requestUrl: REQUEST_URL, environment: "test", rawBody,
+      ...signedRequest(rawBody), now: NOW, slackRetryNumHeader: retry, secretResolver: { async resolveSigningSecret() { return SIGNING_SECRET; } },
+      payloadSealer: sealer, runtimeResolver, ...(durable ? { verifiedIngressCrypto: crypto } : {}),
+    });
+    assert.equal(result.kind, "event");
+    return result;
+  }
+  const original = (id: string, fields: Record<string, unknown>, retry?: string) => admit(id,
+    { type: "message", channel: "C_TEST", ts, text: "fixture original", ...fields }, retry);
+  const reaction = (id: string, type: "reaction_added" | "reaction_removed" = "reaction_added", eventTs = "1785931201.000301") => admit(id,
+    { type, user: "U_HUMAN", reaction: "thumbsup", item: { type: "message", channel: "C_TEST", ts }, event_ts: eventTs });
+  const tick = (offset: number) => processExternalInboundEventOnce({ db, durableSlackMode: durable, leaseOwner: "reaction-target-test", dependencies: {
+    now: () => new Date(NOW.getTime() + offset), async decryptNormalizedPayload({ ciphertext }) { return custody.get(ciphertext)!; },
+    async resolveCurrentRuntime({ frozenAuthority }) { return frozenAuthority; },
+  } });
+  async function acceptOutbound() {
+    const [root] = await db.insert(messages).values({ channelId: surface.channel.id, senderType: "user",
+      senderId: surface.binding.consentedById, content: "local outbound", messageType: "chat" }).returning();
+    await db.insert(externalMessageLinks).values({ provider: "slack", installId: surface.install.id, providerAuthorityId: "T_TEST",
+      providerConversationId: "C_TEST", providerMessageId: ts, bindingId: surface.binding.id, bindingEpoch: surface.binding.bindingEpoch,
+      connectionEpoch: surface.install.connectionEpoch, raftMessageId: root.id, firstDirection: "raft_outbound",
+      payloadFingerprint: "a".repeat(64), outcomeState: "accepted", authorityState: "active" });
+    return root.id;
+  }
+  async function enableDurable() {
+    await enableTestSlackIngress();
+    durable = true;
+  }
+  function enableBotFlag() { syncOtherBots = true; }
+  return { ...surface, db, ts, original, reaction, tick, rawTick, rawSettings, acceptOutbound, enableDurable, enableBotFlag };
+}
+
+test("a skipped external bot creation settles adds and removes, without a message, failure alert or duplicate marker", async () => {
+  const f = await reactionTargetFixture();
+  const bot = { bot_id: "B_THIRD", app_id: "A_THIRD" };
+  await f.original("EvThird", bot, "1"); // The first successful database write may be a Slack retry.
+  await f.original("EvThird", bot, "2");
+  const rows = await f.db.select().from(slackExcludedMessageOrigins);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].reason, "legacy_bot_filter");
+  assert.equal(rows[0].configGeneration, 0);
+  for (const type of ["reaction_added", "reaction_removed"] as const) {
+    const input = await f.reaction("Ev_" + type, type);
+    assert.deepEqual(await f.tick(1000), { kind: "blocked", reason: "reaction_target_excluded", eventId: input.eventInboxId });
+  }
+  const terminal = await f.db.select().from(externalInboundEvents);
+  assert.equal(terminal.length, 2);
+  assert.ok(terminal.every(row => row.status === "dead" && row.excludedReactionOrigin === "legacy_bot_filter" &&
+    row.outcomeReason === "confirmed_thread_root_missing" && row.encryptedPayload === null && row.committedMessageId === null));
+  assert.equal((await f.db.select().from(externalReactionFacts)).length, 0);
+  const metrics = await sampleSlackBridgeQueues(f.db, { registrationId: f.registration.id, now: new Date(NOW.getTime() + 480_000) });
+  assert.ok(metrics.inboundPending.every(row => row.events === 0));
+  assert.ok(metrics.inboundFailed24h.every(row => row.events === 0));
+});
+
+test("a reaction can wait for a later excluded system original, but only in its pairing, epoch and retention window", async () => {
+  const f = await reactionTargetFixture();
+  const input = await f.reaction("EvBefore");
+  assert.deepEqual(await f.tick(1_000), { kind: "blocked", reason: "reaction_target_waiting", eventId: input.eventInboxId });
+  await f.original("EvMembership", { user: "U_HUMAN", subtype: "channel_join" });
+  const [row] = await f.db.select().from(externalInboundEvents);
+  for (const different of [{ ...row, bindingId: randomUUID() }, { ...row, bindingEpoch: row.bindingEpoch + 1 },
+    { ...row, connectionEpoch: row.connectionEpoch + 1 }, { ...row, providerConversationId: "C_OTHER" },
+    { ...row, appRegistrationId: randomUUID() }, { ...row, raftChannelId: randomUUID() },
+    { ...row, providerAuthorityId: "T_OTHER" }]) {
+    assert.equal(await readExcludedSlackOriginal(f.db, different, f.ts, NOW), null);
+  }
+  assert.equal(await readExcludedSlackOriginal(f.db, row, f.ts, new Date(NOW.getTime() + 31 * 86400_000)), null);
+  assert.deepEqual(await f.tick(32_000), { kind: "blocked", reason: "reaction_target_excluded", eventId: input.eventInboxId });
+});
+
+test("waiting add and remove preserve Slack event order when the newer removal retries first", async () => {
+  const f = await reactionTargetFixture();
+  const add = await f.reaction("EvOlderAdd", "reaction_added", "1785931201.000100");
+  const remove = await f.reaction("EvNewerRemove", "reaction_removed", "1785931202.000100");
+  for (const offset of [1_000, 2_000]) {
+    const result = await f.tick(offset);
+    assert.equal(result.kind === "blocked" && result.reason, "reaction_target_waiting");
+  }
+  await f.acceptOutbound();
+  // Stagger the retry clocks, without changing either signed Slack event timestamp.
+  await f.db.update(externalInboundEvents).set({ updatedAt: new Date(NOW.getTime() + 2_000) }).where(eq(externalInboundEvents.id, add.eventInboxId));
+  await f.db.update(externalInboundEvents).set({ updatedAt: new Date(NOW.getTime() + 1_000) }).where(eq(externalInboundEvents.id, remove.eventInboxId));
+  const first = await f.tick(31_001);
+  assert.equal(first.kind === "committed" && first.eventId, remove.eventInboxId);
+  const second = await f.tick(32_001);
+  assert.equal(second.kind === "committed" && second.eventId, add.eventInboxId);
+  const facts = await f.db.select().from(externalReactionFacts);
+  assert.equal(facts.find(row => row.inboundEventId === add.eventInboxId)?.outcome, "stale");
+  const [state] = await f.db.select().from(externalReactionStates);
+  assert.equal(state.present, false);
+  assert.equal(state.lastProviderEventId, "EvNewerRemove");
+});
+
+test("failed origin retention reports an error and still processes the current ingress batch", async () => {
+  const f = await reactionTargetFixture(true);
+  await f.original("EvForCleanup", { user: "U_HUMAN", subtype: "channel_join" });
+  assert.equal((await f.rawTick(10)).kind, "discarded");
+  await f.db.update(slackExcludedMessageOrigins).set({ receivedAt: new Date(NOW.getTime() - 31 * 86400_000) });
+  await f.db.execute(sql`CREATE FUNCTION fail_origin_cleanup() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN RAISE EXCEPTION 'local retention failure'; END; $$`);
+  await f.db.execute(sql`CREATE TRIGGER fail_origin_cleanup BEFORE DELETE ON slack_excluded_message_origins
+    FOR EACH ROW EXECUTE FUNCTION fail_origin_cleanup()`);
+  await f.original("EvIndependent", { user: "U_HUMAN", ts: "1785931202.000525" });
+  const errors: unknown[] = [];
+  const runtime = createSlackVerifiedIngressWorkerRuntime({ ...f.rawSettings(100), scope: { registrationId: f.registration.id, environment: "test" },
+    onError: error => { errors.push(error); } });
+  runtime.tick();
+  await runtime.stop();
+  assert.equal(errors.length, 1);
+  const [row] = await f.db.select().from(slackVerifiedIngressEvents).where(eq(slackVerifiedIngressEvents.providerEventId, "EvIndependent"));
+  assert.equal(row.state, "materialized");
+});
+
+test("a real accepted link takes precedence over an older exclusion for the same target", async () => {
+  const f = await reactionTargetFixture();
+  await f.original("EvOldSkip", { bot_id: "B_THIRD", app_id: "A_THIRD" });
+  assert.equal((await f.db.select().from(slackExcludedMessageOrigins)).length, 1);
+  const messageId = await f.acceptOutbound();
+  const input = await f.reaction("EvPositiveWins");
+  assert.deepEqual(await f.tick(1_000), { kind: "committed", eventId: input.eventInboxId, messageId });
+  assert.equal(await expireExcludedSlackOriginals(f.db, f.registration.id, new Date(NOW.getTime() + 31 * 86400_000)), 1);
+  assert.equal((await f.db.select().from(slackExcludedMessageOrigins)).length, 0);
+});
+
+test("a skipped edit or bridge echo never excludes a target; a late accepted outbound link wins", async () => {
+  const f = await reactionTargetFixture();
+  await f.original("EvEdit", { subtype: "message_changed", message: { ts: f.ts, bot_id: "B_THIRD", app_id: "A_THIRD",
+    text: "changed", edited: { ts: "1785931201.000200" } } });
+  await f.original("EvEcho", { bot_id: f.install.providerBotId, app_id: f.install.providerAppId });
+  assert.equal((await f.db.select().from(slackExcludedMessageOrigins)).length, 0);
+  const input = await f.reaction("EvHuman");
+  assert.deepEqual(await f.tick(1_000), { kind: "blocked", reason: "reaction_target_waiting", eventId: input.eventInboxId });
+  const messageId = await f.acceptOutbound();
+  assert.deepEqual(await f.tick(32_000), { kind: "committed", eventId: input.eventInboxId, messageId });
+  assert.equal((await f.db.select().from(externalReactionFacts)).length, 1);
+});
+
+for (const originalKind of ["accepted", "excluded"] as const) {
+  test(`durable FIFO yields only an unlinked reaction so its later ${originalKind} original can resolve it`, async () => {
+    const f = await reactionTargetFixture(true);
+    await f.reaction("EvReactionFirst");
+    await f.original("EvOriginalSecond", originalKind === "accepted" ? { user: "U_HUMAN" } : { bot_id: "B_OTHER", app_id: "A_OTHER" });
+    assert.equal((await f.rawTick(100)).kind, "materialized");
+    const first = await f.tick(200);
+    assert.equal(first.kind === "blocked" && first.reason, "reaction_target_waiting");
+    assert.equal((await f.rawTick(300)).kind, "empty"); // Records which dependency the materialized head is waiting on.
+    assert.equal((await f.rawTick(301)).kind, originalKind === "accepted" ? "materialized" : "discarded");
+    if (originalKind === "accepted") assert.equal((await f.tick(400)).kind, "committed");
+    const final = await f.tick(32_000);
+    if (originalKind === "accepted") {
+      assert.equal(final.kind, "committed");
+      assert.equal((await f.db.select().from(externalReactionFacts)).length, 1);
+    } else {
+      assert.equal(final.kind === "blocked" && final.reason, "reaction_target_excluded");
+    }
+    await f.rawTick(33_000);
+    await f.rawTick(34_000);
+    const raws = await f.db.select().from(slackVerifiedIngressEvents);
+    assert.equal(raws.length, 2);
+    assert.ok(raws.every(row => row.state === (originalKind === "accepted" ? "completed" : "discarded") && row.encryptedPayload === null));
+    if (originalKind === "excluded") {
+      const reactionRaw = raws.find(row => row.providerEventId === "EvReactionFirst")!;
+      const later = new Date(NOW.getTime() + 31 * 86400_000);
+      assert.equal(await replayHeldSlackIngress({ db: f.db, partitionId: reactionRaw.partitionId, eventId: reactionRaw.id,
+        now: () => later, authorize: async () => ({ kind: "human", id: f.binding.consentedById }) }), false);
+      assert.equal(await compactTerminalSlackIngress({ db: f.db, now: later, registrationId: f.registration.id, environment: "test" }), 2);
+      const [normalized] = await f.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.providerEventId, "EvReactionFirst"));
+      assert.equal(normalized.status, "dead");
+      assert.equal(normalized.excludedReactionOrigin, "legacy_bot_filter");
+    }
+  });
+}
+
+test("enabling protocol-2 bot synchronization admits new bot creations without reviving an earlier excluded original", async () => {
+  const f = await reactionTargetFixture(true);
+  const bot = { bot_id: "B_THIRD", app_id: "A_THIRD", subtype: "bot_message" };
+  await f.original("EvBotOff", bot);
+  assert.equal((await f.rawTick(50)).kind, "discarded");
+  await enableTestSlackBotProtocol();
+  const disabledTs = "1785931201.000400";
+  await f.original("EvBotFlagOff", { ...bot, ts: disabledTs });
+  assert.equal((await f.rawTick(75)).kind, "discarded");
+  f.enableBotFlag();
+  await f.original("EvBotOn", { ...bot, ts: "1785931202.000444" });
+  assert.equal((await f.rawTick(100)).kind, "materialized");
+  const origins = await f.db.select().from(slackExcludedMessageOrigins).orderBy(slackExcludedMessageOrigins.providerMessageId);
+  assert.deepEqual(origins.map(row => [row.providerMessageId, row.configGeneration, row.reason]),
+    [[f.ts, 0, "legacy_bot_filter"], [disabledTs, 1, "third_party_bot_disabled"]]);
+});
+
+test("a pre-cutover reaction with the old generic failure cannot strand later messages after W4 activation", async () => {
+  const f = await reactionTargetFixture();
+  const old = await f.reaction("EvLegacy");
+  await f.db.update(externalInboundEvents).set({ outcomeReason: "reaction_commit_blocked", updatedAt: new Date(NOW.getTime() - 31_000) })
+    .where(eq(externalInboundEvents.id, old.eventInboxId));
+  await f.enableDurable();
+  const waiting = await f.tick(1_000);
+  assert.equal(waiting.kind === "blocked" && waiting.reason, "reaction_target_waiting");
+  await f.original("EvAfterCutover", { user: "U_HUMAN", ts: "1785931202.000000" });
+  assert.equal((await f.rawTick(2_000)).kind, "materialized");
+  assert.equal((await f.tick(3_000)).kind, "committed");
+  const [unresolved] = await f.db.select().from(externalInboundEvents).where(eq(externalInboundEvents.id, old.eventInboxId));
+  assert.equal(unresolved.status, "queued");
+  assert.equal(unresolved.outcomeReason, "reaction_target_waiting");
+  assert.ok(unresolved.encryptedPayload);
 });
 
 test("Slack Web attachment messages preserve captions without admitting private file metadata", async () => {

@@ -14,6 +14,7 @@ import ConfirmDialog from "../ConfirmDialog";
 import { showToast } from "../toastBridge";
 import Banner from "../ui/Banner";
 import SectionHeader from "../ui/SectionHeader";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 type JointConnectionRole = "host" | "participant";
 
@@ -77,7 +78,7 @@ function OrphanedJointChannelsSectionContent({ serverId }: { serverId: string | 
     try {
       await disconnectJointChannel(channelId);
       setConnections((current) => current?.filter((connection) => connection.channelId !== channelId) ?? null);
-      showToast({ title: formatMessage({ id: "channel.edit.disconnectedToast" }, { server: currentServerName, channel: confirming.name }), type: "success" });
+      showToast({ title: formatMessage({ id: "channel.edit.disconnectedToast" }, { server: currentServerName, channel: channelDisplayName(confirming, { formatMessage }).label }), type: "success" });
     } catch (err: unknown) {
       setError(orphanedJointDisconnectErrorText(err, formatMessage));
     }

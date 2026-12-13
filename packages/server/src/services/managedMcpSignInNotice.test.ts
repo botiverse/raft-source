@@ -138,7 +138,8 @@ test("a refresh failure on a call notifies whoever signed the Connection in, onc
     return { content: [], isError: false };
   });
 
-  await assert.rejects(call(), { code: "managed_mcp_login_required" });
+  // #proj-apps:#146: the agent is told the shared Connection expired and who can fix it, not "not authorized".
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: SHARED_EXPIRED_TOLD, agentFacing: true });
   const expired = await connection(second!.id);
   assert.equal(expired.authStatus, "expired");
   const first = await notices(second!.id);
@@ -149,8 +150,9 @@ test("a refresh failure on a call notifies whoever signed the Connection in, onc
   assert.equal(payload.title, "Sign in to Docs again");
   assert.match(payload.body, /Notice Server/u);
 
-  await assert.rejects(call(), { code: "managed_mcp_login_required" });
-  await assert.rejects(call(), { code: "managed_mcp_login_required" });
+  // Refused at admission from now on, with the same words: the notice went out with the expiry.
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: SHARED_EXPIRED_TOLD });
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: SHARED_EXPIRED_TOLD });
   assert.equal((await notices(second!.id)).length, 1, "one notice per expiry");
 });
 
@@ -167,13 +169,27 @@ test("a refused call on a default Connection that expired before this shipped no
     return { content: [], isError: false };
   });
 
-  await assert.rejects(call(), { code: "managed_mcp_login_required" });
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: SHARED_EXPIRED_TOLD, agentFacing: true });
   assert.equal(reached, 0, "refused at admission, as before");
-  assert.deepEqual(receivers(await notices(f.defaultConnection.id)), [f.owner.id, f.admin.id].sort(), "no plain member");
+  const sent = await notices(f.defaultConnection.id);
+  assert.deepEqual(receivers(sent), [f.owner.id, f.admin.id].sort(), "no plain member");
+  // The admins' notice carries copy keys (key set 8), so it is shown translated (zh, ...); English is the fallback.
+  assert.deepEqual(sent[0]!.payload, {
+    title: "Sign in to Docs again",
+    titleKey: "push.title.mcp_sign_in_again",
+    titleArgs: ["Docs"],
+    body: "Agents on Notice Server can’t use Docs until someone signs in again: its sign-in was rejected. Settings › Apps › Docs.",
+    bodyKey: "push.body.mcp_shared_sign_in_again",
+    bodyArgs: ["Notice Server", "Docs"],
+    kind: "mention",
+    event: "system_notice",
+    route: { type: "channel", serverId: f.server.id, channelId: "", messageId: null },
+    opensActivity: true,
+  });
 
   // A restarted process has no memo: the outbox key still keeps it to one notice.
   __resetMcpSignInNoticeMemoForTests();
-  await assert.rejects(call(), { code: "managed_mcp_login_required" });
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: SHARED_EXPIRED_TOLD });
   assert.equal((await notices(f.defaultConnection.id)).length, 2);
 
   // Signed in again (credential_version moves) and expired again: a new notice.
@@ -182,6 +198,45 @@ test("a refused call on a default Connection that expired before this shipped no
     .where(eq(managedMcpCredentials.id, f.defaultConnection.id));
   await assert.rejects(call(), { code: "managed_mcp_login_required" });
   assert.equal((await notices(f.defaultConnection.id)).length, 4);
+});
+
+/** What an Agent reads when the shared "Docs" Connection expired and its admins were told (#proj-apps:#146, Sage). */
+const SHARED_EXPIRED_TOLD = "The shared \"Docs\" connection on this server has expired and needs signing in again; only a server owner or admin "
+  + "can do that, in Raft (Settings › Apps › \"Docs\"). They have been told. Tell the person who asked; retrying will not help until one of them signs in again.";
+
+test("an expired shared Connection whose admins could not be told does not say they were; one never signed in stays 'not authorized'", async () => {
+  const f = await seedOAuthApp();
+  const configVersion = await configVersionOf(f.appId);
+  const call = () => executeManagedMcpCall(f.server.id, f.agent.id, {
+    mcpServerId: f.appId, toolName: "search", arguments: {}, expectedConfigVersion: configVersion, expectedAssignmentVersion: 1,
+  }, undefined, async () => ({ content: [], isError: false }));
+
+  // Nobody left who can sign it in again (owner and admin retired): no notice, so no "They have been told".
+  await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, f.owner.id));
+  await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, f.admin.id));
+  await getDb().update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.id, f.defaultConnection.id));
+  await assert.rejects(call(), {
+    code: "managed_mcp_login_required",
+    message: SHARED_EXPIRED_TOLD.replace("They have been told. ", ""),
+  });
+  assert.equal((await notices(f.defaultConnection.id)).length, 0);
+
+  // Sent back to sign-in by an address change: says so, rather than "expired".
+  __resetMcpSignInNoticeMemoForTests();
+  await getDb().update(managedMcpCredentials)
+    .set({ authStatus: "needs_auth", authorizedEndpointUrl: "https://old-address.example.test/mcp", credentialVersion: f.defaultConnection.credentialVersion + 1 })
+    .where(eq(managedMcpCredentials.id, f.defaultConnection.id));
+  await assert.rejects(call(), (error: Error & { code?: string }) => {
+    assert.equal(error.code, "managed_mcp_login_required");
+    assert.match(error.message, /^The shared "Docs" connection on this server needs signing in again because the App's address changed; only a server owner or admin/u);
+    return true;
+  });
+
+  // Never signed in: not a sign-in-again case, the code and words are unchanged.
+  await getDb().update(managedMcpCredentials)
+    .set({ authStatus: "needs_auth", authorizedEndpointUrl: null })
+    .where(eq(managedMcpCredentials.id, f.defaultConnection.id));
+  await assert.rejects(call(), { code: "managed_mcp_login_required", message: "MCP connection is not authorized for this agent", agentFacing: false });
 });
 
 test("a signer who can no longer sign it in again is replaced by the Server's owners", async () => {

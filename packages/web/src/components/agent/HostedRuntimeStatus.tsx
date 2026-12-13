@@ -5,7 +5,8 @@ import type { Presence } from "@botiverse/raft-ui";
 import { Cloud } from "lucide-react";
 import type { AgentHostedRuntimeSummary } from "@botiverse/raft-shared";
 import StatusDot from "../ui/StatusDot";
-import { AssistantPausedChip } from "../../assistant/AssistantPaused";
+import { NameTruncatingLabel } from "../ui/NameTruncatingLabel";
+import Tooltip from "../ui/Tooltip";
 import { HostedModelChoice, useHostedRuntimeModels } from "./HostedModelChoice";
 
 export type HostedRuntimeStateLabelId =
@@ -55,16 +56,9 @@ const STATE_CHIP: Record<HostedRuntimeStateLabelId, { variant: "success" | "warn
 export function HostedRuntimeStatus({
   summary,
   onRetry,
-  paused = false,
 }: {
   summary: AgentHostedRuntimeSummary;
   onRetry: (options?: { model?: string | null }) => Promise<void>;
-  /**
-   * A paused personal assistant (#10654): its runtime is up but runs nothing,
-   * so "Running" would contradict the pause. Shows the Paused chip instead;
-   * any other state (setting up, syncing, failed) keeps its own chip.
-   */
-  paused?: boolean;
 }) {
   const { formatMessage } = useIntl();
   const [retrying, setRetrying] = useState(false);
@@ -96,17 +90,24 @@ export function HostedRuntimeStatus({
   }, [onRetry, needsModel, pickedModel]);
   const handleRetryClick = useCallback(() => void retry(), [retry]);
   const chip = STATE_CHIP[view.labelId];
+  const retryButton = needsModel ? (
+    <RetryWithModelButton
+      model={pickedLabel}
+      disabled={retrying || models.state.kind === "loading"}
+      onClick={handleRetryClick}
+    />
+  ) : (
+    <Button variant="outline" size="md" type="button" disabled={retrying} onClick={handleRetryClick}>
+      {formatMessage({ id: "agent.detail.hostedRuntime.retry" })}
+    </Button>
+  );
   return (
     <div className="stack-y-2" data-testid="agent-hosted-runtime-status" data-state={summary.state}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        {paused && view.labelId === "agent.detail.hostedRuntime.state.active" ? (
-          <AssistantPausedChip />
-        ) : (
-          <Badge appearance="soft" variant={chip.variant}>
-            <StatusDot presence={chip.presence} />
-            {formatMessage({ id: view.labelId })}
-          </Badge>
-        )}
+        <Badge appearance="soft" variant={chip.variant}>
+          <StatusDot presence={chip.presence} />
+          {formatMessage({ id: view.labelId })}
+        </Badge>
         {/* The provider's name is not shown to people: a cloud agent "runs in the cloud". */}
         <Badge appearance="soft" variant="information" data-testid="hosted-runtime-location">
           <Cloud size={14} aria-hidden="true" />
@@ -146,17 +147,7 @@ export function HostedRuntimeStatus({
       )}
       {view.canRetry && (
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="md"
-            type="button"
-            disabled={retrying || (needsModel && models.state.kind === "loading")}
-            onClick={handleRetryClick}
-          >
-            {needsModel
-              ? formatMessage({ id: "agent.detail.hostedRuntime.retryWithModel" }, { model: pickedLabel })
-              : formatMessage({ id: "agent.detail.hostedRuntime.retry" })}
-          </Button>
+          {retryButton}
           {retryError && (
             <span className="text-footnote font-semibold text-warning-strong">
               {formatMessage({ id: "agent.detail.hostedRuntime.retryFailed" })}
@@ -165,5 +156,33 @@ export function HostedRuntimeStatus({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * "Retry with {model}": a model's label can be long, so the button is at most
+ * the card's width and only the model's name gives up the width
+ * (NameTruncatingLabel). The full label is its tooltip and its accessible name.
+ */
+function RetryWithModelButton({ model, disabled, onClick }: { model: string; disabled: boolean; onClick: () => void }) {
+  const { formatMessage } = useIntl();
+  const messageId = "agent.detail.hostedRuntime.retryWithModel";
+  const label = formatMessage({ id: messageId }, { model });
+  const parts = formatMessage({ id: messageId }, { model: <span className="min-w-0 truncate" data-testid="agent-hosted-runtime-retry-model-name">{model}</span> });
+  return (
+    <Tooltip content={label}>
+      <Button
+        variant="outline"
+        size="md"
+        type="button"
+        className="min-w-0 max-w-full"
+        aria-label={label}
+        disabled={disabled}
+        onClick={onClick}
+        data-testid="agent-hosted-runtime-retry-with-model"
+      >
+        <NameTruncatingLabel parts={parts} />
+      </Button>
+    </Tooltip>
   );
 }

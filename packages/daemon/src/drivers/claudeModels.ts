@@ -97,9 +97,9 @@ async function claudeModelLister(): Promise<ModelLister> {
  * `listModels` (Claude's `list_models` control request, no tokens spent).
  *
  * Claude's bundled catalog is its declared source, so any outcome other than a
- * live list (no claude on PATH, not logged in, timeout, an older claude without
+ * live list (no Claude Code installation, not logged in, timeout, an older claude without
  * `list_models`) answers with that catalog, exactly as before this detection
- * existed. The listing runs the host's default `claude`; an agent's configured
+ * existed. The listing runs the host's default `claude` (OAR's installation); an agent's configured
  * command or custom provider is not consulted, as it was not for the catalog.
  */
 export async function detectClaudeModelSource(

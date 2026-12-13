@@ -10,7 +10,8 @@ describe("renderSendAttachment", () => {
   it("says what it is, then the cards, then the latest messages in window form", () => {
     expect(renderSendAttachment({ target: "#ops", channelCard: card, messages: [msg(1, "a"), msg(2, "b")] })).toEqual([
       HEADER,
-      "Channel #ops (public): Release coordination.",
+      "Channel #ops (public):",
+      "  │ Release coordination.",
       "Equivalent: raft channel info \"#ops\"",
       `  ├ Latest 2 ${"─".repeat(28)}`,
       "  │ @richard 10-15 09:00Z  a",
@@ -45,7 +46,7 @@ describe("renderSendAttachment", () => {
     const lines = renderSendAttachment({ target: "#ops", channelCard: longCard, messages }, budget);
     const text = lines.join("\n");
     expect(Array.from(text).length).toBeLessThanOrEqual(budget);
-    expect(text).toContain("more chars⟩");
+    expect(text).toContain("\n  (description cut; 140 more chars)\n");
     expect(text).toContain("Equivalent: raft channel info \"#ops\"");
     expect(text).toContain("aaaa");
     expect(text).not.toContain("skipped in this notice");

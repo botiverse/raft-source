@@ -30,6 +30,7 @@ import { enterOrActivateServer } from "../host/serverViews";
 import { useServerStore } from "../store/serverStore";
 import { openUpgradeDialog } from "../store/upgradeDialogStore";
 import type { ExternalLimitContext } from "../store/upgradeDialogStore";
+import { channelDisplayName } from "../components/agent/channelDisplayName";
 
 /**
  * "Upgrade … and approve" was pressed for this request in this tab: the
@@ -267,7 +268,7 @@ export default function ServerConnectRequestPage() {
     void logout();
   }, [logout]);
 
-  const channel = `#${request?.channelName ?? ""}`;
+  const channel = channelDisplayName({ name: request?.channelName ?? "" }, { formatMessage }).label;
   const externalContext = useMemo<ExternalLimitContext>(() => ({ kind: "connect", channel }), [channel]);
   const handleUpgradeAndApprove = useCallback(() => {
     if (!target) return;

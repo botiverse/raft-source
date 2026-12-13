@@ -8,6 +8,8 @@
  * buildGraph.test.ts.
  */
 
+import { stableName } from "./firstScreen";
+
 export interface GraphModule {
   /** Module id relative to the build root, forward slashes, no query. A module the bundler made up (no file) starts with `(virtual)/`. */
   id: string;
@@ -42,6 +44,11 @@ export interface BuildGraph {
   assets: { file: string; bytes: number }[];
   /** Per module: the modules that import it statically / dynamically. */
   importers: Record<string, { static: string[]; dynamic: string[] }>;
+  /**
+   * Additional first-visit entry chunks beyond `isEntry` (e.g. dynamic boot-split
+   * entries preloaded by `<script id="raft-boot-entries">`, such as `fullAppEntry`).
+   */
+  bootEntries?: string[];
 }
 
 export interface PackageRef {
@@ -122,11 +129,61 @@ export interface GraphAnalysis {
   duplicates: PackageBytes[];
 }
 
-/** The entries plus the static-import closure: what a cold visit must download. */
-export function initialFiles(graph: BuildGraph): Set<string> {
+/**
+ * Resolve entry selectors (chunk file path, stable name without hash, chunk
+ * name, or module id / path suffix such as `src/boot/fullAppEntry.tsx`) to
+ * emitted chunk `file` paths in graph order, de-duplicated.
+ */
+export function resolveEntryChunks(graph: Pick<BuildGraph, "chunks">, selectors: readonly string[]): string[] {
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of selectors) {
+    const sel = raw.trim().replace(/^\/+/, "");
+    if (!sel) continue;
+    for (const chunk of graph.chunks) {
+      if (seen.has(chunk.file)) continue;
+      const hit =
+        chunk.file === sel ||
+        chunk.name === sel ||
+        stableName(chunk.file) === sel ||
+        chunk.modules.some((m) => m.id === sel || m.id.endsWith(`/${sel}`));
+      if (hit) {
+        seen.add(chunk.file);
+        matched.push(chunk.file);
+      }
+    }
+  }
+  return matched;
+}
+
+/** Return a shallow copy of `graph` whose `bootEntries` are resolved from `selectors` (throws if any selector matches nothing). */
+export function withBootEntries(graph: BuildGraph, selectors: readonly string[]): BuildGraph {
+  const resolved: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of selectors) {
+    const sel = raw.trim();
+    if (!sel) continue;
+    const hits = resolveEntryChunks(graph, [sel]);
+    if (!hits.length) throw new Error(`--entry ${sel}: no chunk or module in the build graph matches it`);
+    for (const file of hits) {
+      if (!seen.has(file)) {
+        seen.add(file);
+        resolved.push(file);
+      }
+    }
+  }
+  return resolved.length ? { ...graph, bootEntries: resolved } : graph;
+}
+
+/** The entries (plus any configured dynamic boot entries) and their static-import closure: what a cold visit must download. */
+export function initialFiles(graph: BuildGraph, extraEntries?: readonly string[]): Set<string> {
   const byFile = new Map(graph.chunks.map((c) => [c.file, c]));
   const seen = new Set<string>();
-  const queue = graph.chunks.filter((c) => c.isEntry).map((c) => c.file);
+  const queue = [
+    ...graph.chunks.filter((c) => c.isEntry).map((c) => c.file),
+    ...(graph.bootEntries ?? []).filter((f) => byFile.has(f)),
+    ...(extraEntries ? resolveEntryChunks(graph, extraEntries) : []),
+  ];
   while (queue.length) {
     const file = queue.pop()!;
     if (seen.has(file)) continue;
@@ -385,7 +442,10 @@ export function lazyCandidates(graph: BuildGraph, minBytes = 20 * 1024): LazyCan
   for (const id of bytes.keys()) if ((graph.importers[id]?.static ?? []).every((importer) => importer.endsWith(".html"))) roots.add(id);
   // an entry that its own imports import back (a cycle) has importers: fall back to the entry files' modules.
   // Only when nothing else is a root: an entry in a cycle beside another root (a polyfill) is not handled, and its app gets no candidates.
-  if (roots.size === 0) for (const chunk of graph.chunks) if (chunk.isEntry) for (const m of chunk.modules) roots.add(m.id);
+  if (roots.size === 0) {
+    const entryFiles = new Set([...graph.chunks.filter((c) => c.isEntry).map((c) => c.file), ...(graph.bootEntries ?? [])]);
+    for (const chunk of graph.chunks) if (entryFiles.has(chunk.file)) for (const m of chunk.modules) roots.add(m.id);
+  }
 
   // reverse postorder from a virtual root above all roots (iterative depth-first walk)
   const ROOT = "\0root";

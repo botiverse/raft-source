@@ -231,16 +231,6 @@ export function WorkspacesSection({ machineId, canManageMachines }: { machineId:
                 <div className="mt-0.5 break-all font-mono text-mono-meta text-foreground-hint">
                   {workspaceLocation(ws)}
                 </div>
-                {ws.status === "deleted" && (
-                  <div className="mt-0.5 text-caption text-foreground-muted">
-                    {formatMessage({ id: "machine.detail.agentDeletedWorkspaceRetained" })}
-                  </div>
-                )}
-                {ws.status === "orphan" && (
-                  <div className="mt-0.5 text-caption font-semibold text-warning-strong">
-                    {formatMessage({ id: "machine.detail.noMatchingAgentRecord" })}
-                  </div>
-                )}
                 <div className="mt-0.5 flex items-center gap-3 font-mono text-mono-meta text-foreground-hint">
                   <span>{atLeastIfPartial(ws, formatFileSizeBytes(ws.totalSizeBytes, formatMessage), formatMessage)}</span>
                   <span>{atLeastIfPartial(ws, formatMessage({ id: "machine.detail.fileCount" }, { count: ws.fileCount }), formatMessage)}</span>

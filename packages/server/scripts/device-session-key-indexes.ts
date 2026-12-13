@@ -194,6 +194,35 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_agent_credentials_live_runner_by_ma
 `,
   },
   {
+    // An agent's live Computer-issued keys (migration agent_credentials_live_computer_by_agent_index):
+    // the idle reset revoke sweep (#wg-rbac:#79) looks a reset agent's keys up through it.
+    name: "idx_agent_credentials_live_computer_by_agent",
+    table: "agent_credentials",
+    unique: false,
+    columns: ["agent_id"],
+    predicate: "((revoked_at IS NULL) AND (issued_via = 'computer'::text))",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_agent_credentials_live_computer_by_agent"
+  ON "agent_credentials" USING btree ("agent_id")
+  WHERE revoked_at IS NULL AND issued_via = 'computer'
+`,
+  },
+  {
+    // Phase 2b quarantine GC sibling lookup by thumbnail_key (#raft-architecture:#56,
+    // migration attachment_objects_thumbnail_key_index): backs the split
+    // `WHERE lifecycle_state <> 'deleted' AND thumbnail_key IN (...)` query.
+    name: "idx_attachment_objects_thumbnail_key",
+    table: "attachment_objects",
+    unique: false,
+    columns: ["thumbnail_key"],
+    predicate: "(thumbnail_key IS NOT NULL)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_attachment_objects_thumbnail_key"
+  ON "attachment_objects" USING btree ("thumbnail_key")
+  WHERE thumbnail_key IS NOT NULL
+`,
+  },
+  {
     // Deleting a session family cascades here (every revoke path), and account deletion deletes by family: ~2.3M rows on production, no index led with family_id. (migration account_deletion_indexes)
     name: "idx_session_token_predecessors_family",
     table: "session_token_predecessors",
@@ -862,6 +891,23 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_action_cards_prepared_unknown_root"
 `,
   },
   {
+    // Open-card hint (migration open_card_hint): the open question cards not
+    // hinted yet, by the person asked and the asking agent. A few thousand rows
+    // at most of ~30K. An expression key first, so `keys` holds the key list.
+    name: "idx_action_cards_open_question_unhinted",
+    table: "action_cards",
+    unique: false,
+    columns: ["requester_agent_id"],
+    requiredColumn: "open_card_hint_at",
+    predicate: "((state = 'prepared'::text) AND (action_type = 'question:ask'::text) AND (open_card_hint_at IS NULL))",
+    keys: "(((payload -> 'addressee'::text) ->> 'userId'::text)), requester_agent_id",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_action_cards_open_question_unhinted"
+  ON "action_cards" USING btree (((payload -> 'addressee') ->> 'userId'), "requester_agent_id")
+  WHERE state = 'prepared' AND action_type = 'question:ask' AND open_card_hint_at IS NULL
+`,
+  },
+  {
     // Card messages by the channel they name (migration action_card_root_channel):
     // the freeze's channel:add_member candidates. An expression key only, so
     // `columns` is empty and `keys` holds it. Few rows, but the build reads all
@@ -895,6 +941,55 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_messages_action_named_channel"
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS "idx_computer_upgrade_requests_one_open"
   ON "computer_upgrade_requests" USING btree ("machine_id")
   WHERE outcome IS NULL
+`,
+  },  {
+    // The RESTRICT keys a Feishu member's delete checks in the closed-server
+    // purge (migration feishu_member_purge_indexes).
+    name: "idx_external_mention_fact_projection",
+    table: "external_mention_facts",
+    unique: false,
+    columns: ["projection_id"],
+    predicate: null,
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_external_mention_fact_projection"
+  ON "external_mention_facts" USING btree ("projection_id")
+`,
+  },
+  {
+    name: "idx_external_reaction_state_projection",
+    table: "external_reaction_states",
+    unique: false,
+    columns: ["projection_id"],
+    predicate: null,
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_external_reaction_state_projection"
+  ON "external_reaction_states" USING btree ("projection_id")
+`,
+  },
+  {
+    // Nullable (bot echoes and unsupported reactions name no member).
+    name: "idx_external_reaction_fact_projection",
+    table: "external_reaction_facts",
+    unique: false,
+    columns: ["projection_id"],
+    predicate: "(projection_id IS NOT NULL)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_external_reaction_fact_projection"
+  ON "external_reaction_facts" USING btree ("projection_id")
+  WHERE projection_id IS NOT NULL
+`,
+  },
+  {
+    // Nullable (outbound attachments name no source member).
+    name: "idx_external_attachment_source_actor",
+    table: "external_attachment_message_facts",
+    unique: false,
+    columns: ["source_actor_projection_id"],
+    predicate: "(source_actor_projection_id IS NOT NULL)",
+    createSql: `
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "idx_external_attachment_source_actor"
+  ON "external_attachment_message_facts" USING btree ("source_actor_projection_id")
+  WHERE source_actor_projection_id IS NOT NULL
 `,
   },
 ];

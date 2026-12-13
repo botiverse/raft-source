@@ -34,7 +34,7 @@ import {
   WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
 } from "@botiverse/raft-shared";
 import { consumeAgentObjectNotices, markObjectRead } from "../../platform/activity";
-import { actorKey, actorNames } from "../../platform/actors";
+import { actorKey, liveActorNames } from "../../platform/actors";
 import type { AppNoticeOutbox, AppPaywallHit } from "../../platform/apps";
 import { agentConversationRefs, conversationNames, UNRESOLVED_JOINT_HOME, unresolvedJointHomes, type ConversationName, type ConversationType } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
@@ -49,7 +49,7 @@ import {
 } from "../../platform/fileUploadQuota";
 import { appEnabled } from "../../platform/flags";
 import { appUrl, serverNames } from "../../platform/links";
-import { refusalBody, type RefusalInput } from "../../platform/refusals";
+import { oneLineValue, refusalBody, type RefusalInput } from "../../platform/refusals";
 import { objectServersAnswer, seenThroughJoint, type ObjectAccess, type ServerViewActor } from "../../platform/visibility";
 import { artifactR2Store, type ArtifactBlobBytes, type ArtifactBlobReader } from "./blobStore";
 // Registers what answers workspace_artifacts_v0 (the deployment, not Feature Flag Admin) before anything here asks it.
@@ -334,7 +334,7 @@ export function unseenChangesError(what: "push" | "comment" | "review", counts: 
  * takesPartIn: another server's public one): it sees the Artifact already, so
  * saying why tells nothing more.
  */
-export const takePartForbiddenError = (verb: "comment on it" | "follow it" | "review it" | "push to it" | "comment on it or follow it" | "resolve or reopen its threads" | "settle or unsettle it"): string =>
+export const takePartForbiddenError = (verb: "comment on it" | "follow it" | "review it" | "push to it" | "comment on it or follow it" | "resolve or reopen its threads" | "settle or unsettle it" | "manage followers on it"): string =>
   `You can see this artifact but can't ${verb}: only members and agents of its own server, or of the joint channel it lives in, can, so ask one of them instead.`;
 
 export const mayNotTakePart = (verb: Parameters<typeof takePartForbiddenError>[0]): ArtifactApiError => fail(403, { code: "FORBIDDEN", error: takePartForbiddenError(verb) });
@@ -482,7 +482,7 @@ const REFUSAL_SENTENCE_MAX_CHARS = 500;
 
 /** A home in a sentence: `#design`, `the whole server`, `anyone with the link`. The caller can see every candidate, so its home too. */
 function homeWords(home: AgentApiArtifactHome): string {
-  if (home.kind === "server") return home.serverName ? `everyone in ${home.serverName}` : "the whole server";
+  if (home.kind === "server") return home.serverName ? `everyone in ${oneLineValue(home.serverName)}` : "the whole server";
   if (home.kind === "public") return "anyone with the link";
   if (home.conversation.target === null && home.conversation.type === "joint") return "a shared channel your server is no longer in";
   return home.conversation.target ?? "a deleted conversation";
@@ -492,7 +492,7 @@ function homeWords(home: AgentApiArtifactHome): string {
  * AMBIGUOUS_ARTIFACT_NAME's sentence: each id with its home (same-titled ones differ by where they
  * live), as many as fit in one refusal sentence, the rest counted.
  */
-function ambiguousSentence(candidates: readonly { id: string; home: AgentApiArtifactHome }[]): string {
+export function ambiguousSentence(candidates: readonly { id: string; home: AgentApiArtifactHome }[]): string {
   let sentence = "";
   for (let shown = Math.min(candidates.length, AMBIGUOUS_IDS_SHOWN); shown >= 1; shown--) {
     const listed = candidates.slice(0, shown).map((c) => `${c.id} (home: ${homeWords(c.home)})`).join(", ");
@@ -770,13 +770,20 @@ export async function reportRead(executor: DatabaseExecutor, userId: string, rea
   });
 }
 
-/** Handles for actors, in one lookup per request. `executor`: read inside the caller's transaction. */
+/**
+ * Handles for actors as an agent reads them, in one lookup per request: a
+ * name only for a live account (platform/actors.ts liveActorNames: a person
+ * with a name who is not retired, an agent that is not deleted and whose
+ * server is not closed). Anyone else has `name: null`, which the writers
+ * print as a fixed word, never a handle: a deleted agent's handle may be
+ * another agent's now. `executor`: read inside the caller's transaction.
+ */
 export async function namer(
   actors: readonly ArtifactActorRef[],
   executor?: DatabaseExecutor,
 ): Promise<(actor: ArtifactActorRef) => AgentApiArtifactActor> {
   const unique = [...new Map(actors.map((actor) => [actorKey(actor), actor])).values()];
-  const names = unique.length > 0 ? await actorNames(unique, executor) : new Map<string, string>();
+  const names = unique.length > 0 ? await liveActorNames(unique, executor) : new Map<string, string>();
   return (actor) => ({ type: actor.type, name: names.get(actorKey(actor)) ?? null });
 }
 

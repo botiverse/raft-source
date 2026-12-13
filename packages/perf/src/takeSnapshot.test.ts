@@ -58,3 +58,41 @@ it("a regex false positive is skipped even when the server answers navigations t
   // the bogus path was asked for as a script, never as a navigation (which this server would answer 200 with HTML)
   expect(seen.filter((s) => s.path === "/assets/ghost.js").map((s) => s.mode)).toEqual(["cors"]);
 });
+
+it("follows raft-boot-entries (full by default, selectable via bootEntry) and errors on unknown branches", async () => {
+  const splitIndex = `<!doctype html><html><head><script type="application/json" id="raft-boot-entries">{"full":["/assets/fullAppEntry-AAAAAAAA.js"],"publicArtifact":["/assets/publicArtifactEntry-BBBBBBBB.js"]}</script><script type="module" src="/assets/loader-CCCCCCCC.js"></script><link rel="stylesheet" href="/assets/app.css"></head></html>`;
+  const splitFiles: Record<string, [string, string]> = {
+    "/assets/loader-CCCCCCCC.js": ["text/javascript", 'import("./fullAppEntry-AAAAAAAA.js");'],
+    "/assets/fullAppEntry-AAAAAAAA.js": ["text/javascript", 'import "./shell-DDDDDDDD.js";'],
+    "/assets/shell-DDDDDDDD.js": ["text/javascript", "export const shell = 1;"],
+    "/assets/publicArtifactEntry-BBBBBBBB.js": ["text/javascript", "export const pub = 1;"],
+    "/assets/app.css": ["text/css", "body{margin:0}"],
+  };
+  server = createServer((req, res) => {
+    const path = req.url ?? "/";
+    if (path === "/") {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(splitIndex);
+    } else if (splitFiles[path]) {
+      res.writeHead(200, { "content-type": splitFiles[path][0] }).end(splitFiles[path][1]);
+    } else {
+      res.writeHead(404).end("not found");
+    }
+  });
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", () => resolve()));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  const fullSnap = await takeSnapshot(origin);
+  expect(fullSnap.bootEntry).toBe("full");
+  expect(fullSnap.files.map((f) => [f.url, f.via])).toEqual([
+    ["/assets/loader-CCCCCCCC.js", "entry"],
+    ["/assets/app.css", "stylesheet"],
+    ["/assets/fullAppEntry-AAAAAAAA.js", "boot-entry"],
+    ["/assets/shell-DDDDDDDD.js", "static-import"],
+  ]);
+
+  const pubSnap = await takeSnapshot(origin, { bootEntry: "publicArtifact" });
+  expect(pubSnap.bootEntry).toBe("publicArtifact");
+  expect(pubSnap.files.map((f) => f.url)).toEqual(["/assets/loader-CCCCCCCC.js", "/assets/app.css", "/assets/publicArtifactEntry-BBBBBBBB.js"]);
+
+  await expect(takeSnapshot(origin, { bootEntry: "missing" })).rejects.toThrow(/no boot entry "missing" in raft-boot-entries \(available: full, publicArtifact\)/);
+});

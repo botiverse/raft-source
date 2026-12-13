@@ -107,17 +107,10 @@ export function artifactVisibility(data: ArtifactViewerData, actions: ArtifactVi
   return { home, options, originalConversationId, change };
 }
 
-const CHIP_CLASS = "relative z-raised max-w-full cursor-pointer [&_svg]:size-3";
-// On an Artifact card, where raft-ui gives a button badge its 44px touch
-// target (coarse pointer, anchor-scope), the chip stays static so that target
-// isn't clipped: it comes after the card's stretched link, so its own anchored
-// ::after paints above the link and takes the tap. Elsewhere (the details popover)
-// it keeps its own box, so it can't cover its neighbours.
-const HEADER_CHIP_CLASS = `${CHIP_CLASS} shrink`;
-// A chip that opens nothing (#250: any home but a DM's, read only) is a plain label: no pointer, and on a card no
-// layer of its own, so the card's stretched link covers it.
-const STATIC_CHIP_CLASS = "max-w-full [&_svg]:size-3";
-const CARD_CHIP_CLASS = `${CHIP_CLASS} supports-[anchor-scope:all]:pointer-coarse:static supports-[anchor-scope:all]:pointer-coarse:z-auto`;
+// The chip keeps its own box (the details popover), so it can't cover its neighbours.
+const CHIP_CLASS = "relative z-raised max-w-full shrink cursor-pointer [&_svg]:size-3";
+// A chip that opens nothing (#250: any home but a DM's, read only) is a plain label: no pointer.
+const STATIC_CHIP_CLASS = "max-w-full shrink [&_svg]:size-3";
 // Another server's chip says a fixed, short label, never cut (Raft DS writing.md: a label wraps or the layout makes
 // room): it doesn't shrink and isn't held to the line's width (raft-ui Badge clips at max-w-full), so its neighbours
 // give way instead.
@@ -137,7 +130,7 @@ const OUTSIDER_CHIP_CLASS = "max-w-none shrink-0";
  */
 const scopeText = artifactScopeText;
 
-export default function ArtifactScopeLabel({ home: rawHome, fromAnotherServer = false, onCard = false, iconOnly = false, className }: {
+export default function ArtifactScopeLabel({ home: rawHome, fromAnotherServer = false, iconOnly = false, className }: {
   home: ArtifactHome;
   /**
    * The icon alone, at the end of a home page tile's author line (design D7; #proj-workspace:#177: the tile no
@@ -148,8 +141,6 @@ export default function ArtifactScopeLabel({ home: rawHome, fromAnotherServer = 
   iconOnly?: boolean;
   /** The card's `fromAnotherServer`: another server's public Artifact, read as an outsider. */
   fromAnotherServer?: boolean;
-  /** On an Artifact card, under its stretched link (see CARD_CHIP_CLASS). */
-  onCard?: boolean;
   /** Added to the chip's own classes: where it sits shapes its touch target (a home page tile's, ArtifactTile). */
   className?: string;
 }) {
@@ -158,8 +149,7 @@ export default function ArtifactScopeLabel({ home: rawHome, fromAnotherServer = 
   const home = useLoungeNamedHome(rawHome);
   const server = useArtifactServerName();
   const whoId = useId();
-  const chipBase = onCard ? CARD_CHIP_CLASS : HEADER_CHIP_CLASS;
-  const chipClass = className ? `${chipBase} ${className}` : chipBase;
+  const chipClass = className ? `${CHIP_CLASS} ${className}` : CHIP_CLASS;
   // A long server name is cut off in the chip: its whole text as the title, while it is (a DM's
   // popover says who in full on hover already, so every other chip takes it).
   const overflowTitle = useOverflowTitle<HTMLSpanElement>();
@@ -208,9 +198,9 @@ export default function ArtifactScopeLabel({ home: rawHome, fromAnotherServer = 
     </>
   );
   if (!opens) {
-    // Nothing to open: a plain label (no button, no pointer), which a card's stretched link covers.
+    // Nothing to open: a plain label (no button, no pointer).
     return (
-      <Badge appearance="outline" variant="muted" className={`${STATIC_CHIP_CLASS} ${onCard ? "" : "shrink"} ${className ?? ""}`} data-testid="artifact-scope-label">
+      <Badge appearance="outline" variant="muted" className={`${STATIC_CHIP_CLASS} ${className ?? ""}`} data-testid="artifact-scope-label">
         {chip}
       </Badge>
     );

@@ -952,12 +952,12 @@ test("ignore lines that were not applied are named in the summary only when both
     await writeFile(path.join(workspace, "MEMORY.md"), "memory\n");
     await writeFile(path.join(workspace, "wt-a", "f.txt"), "x");
     await writeFile(path.join(workspace, "kept.txt"), "k");
-    await writeFile(path.join(workspace, ".raftbackupignore"), ["wt-*/", "data/[ab]", "*"].join("\n"));
-    await writeFile(path.join(workspace, ".raftmigrateignore"), "**/drizzle\n");
+    await writeFile(path.join(workspace, ".raftbackupignore"), ["wt-*/", "data/[ab", "*"].join("\n"));
+    await writeFile(path.join(workspace, ".raftmigrateignore"), "a/**/drizzle\n");
     const expected = [
-      { source: "agentFile", line: "data/[ab]", reason: "pattern" },
+      { source: "agentFile", line: "data/[ab", reason: "pattern" },
       { source: "agentFile", line: "*", reason: "too_broad" },
-      { source: "legacyFile", line: "**/drizzle", reason: "pattern" },
+      { source: "legacyFile", line: "a/**/drizzle", reason: "pattern" },
     ];
 
     const named = await streamToMemory(workspace, { reportIgnoreLinesNotApplied: () => true }, 0);
@@ -969,6 +969,194 @@ test("ignore lines that were not applied are named in the summary only when both
     assert.equal("ignoreLinesNotApplied" in older.control.transferSummary, false, "an older end gets the summary it always got");
     assert.deepEqual(older.ignoreLinesNotApplied, expected, "still logged");
     assert.equal(older.control.transferSummary.excludedIgnored?.count, 1, "applied the same either way");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the largest moved paths are named in the summary only when both ends accept it, and returned either way", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-streamed-included-largest-"));
+  const workspace = path.join(root, "agents", "agent-included-largest");
+  try {
+    await mkdir(path.join(workspace, "work", "repo", "src"), { recursive: true });
+    await mkdir(path.join(workspace, "work", "skipped"), { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), "memory\n");
+    await writeFile(path.join(workspace, "work", "repo", "src", "a.ts"), "x".repeat(3_000));
+    await writeFile(path.join(workspace, "work", "repo", "b.bin"), "y".repeat(1_000));
+    await writeFile(path.join(workspace, "work", "skipped", "big.bin"), "z".repeat(50_000));
+    await writeFile(path.join(workspace, "work", "readme.md"), "r".repeat(100));
+    await writeFile(path.join(workspace, ".raftbackupignore"), "work/skipped/\n");
+    const expected = [
+      { path: "work/", bytes: 4_100, fileCount: 3 },
+      { path: ".raftbackupignore", bytes: 14, fileCount: 1 },
+      { path: "MEMORY.md", bytes: 7, fileCount: 1 },
+      { path: "work/repo/", bytes: 4_000, fileCount: 2 },
+      { path: "work/readme.md", bytes: 100, fileCount: 1 },
+    ];
+
+    const named = await streamToMemory(workspace, { reportIncludedLargest: () => true }, 0);
+    assert.deepEqual(named.control.transferSummary.includedLargest, expected, "an ignored path is not counted as moved");
+    assert.deepEqual(named.includedLargest, expected);
+
+    const older = await streamToMemory(workspace, { reportIncludedLargest: () => false }, 0);
+    assert.equal("includedLargest" in older.control.transferSummary, false, "an older end gets the summary it always got");
+    assert.deepEqual(older.includedLargest, expected);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Phase 0: the measures ride the summary only when both ends accept them, and never change what moves", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-streamed-phase0-"));
+  const workspace = path.join(root, "agents", "agent-phase0");
+  const listingPath = path.join(root, "migrations", "migration-1", "generation-1", "change-measure.ndjson");
+  try {
+    await mkdir(path.join(workspace, "repo", ".git", "objects"), { recursive: true });
+    await mkdir(path.join(workspace, "repo", "node_modules", "dep"), { recursive: true });
+    await mkdir(path.join(workspace, "wt"), { recursive: true });
+    await mkdir(path.join(workspace, "scratch"), { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), "memory\n");
+    await writeFile(path.join(workspace, "repo", ".git", "objects", "pack.bin"), randomBytes(2_000_000));
+    await writeFile(path.join(workspace, "repo", ".git", "HEAD"), "ref: refs/heads/main\n");
+    await writeFile(path.join(workspace, "repo", "node_modules", "dep", "index.js"), "x".repeat(5_000));
+    await writeFile(path.join(workspace, "wt", ".git"), "gitdir: ../repo/.git/worktrees/wt\n");
+    await writeFile(path.join(workspace, "scratch", "data.bin"), "d".repeat(700));
+    await writeFile(path.join(workspace, ".raftbackupignore"), "scratch/\n");
+    await writeFile(path.join(workspace, "stays.txt"), "same");
+    await writeFile(path.join(workspace, "edited.txt"), "before");
+    await writeFile(path.join(workspace, "gone.txt"), "bye");
+    await writeFile(path.join(workspace, "old-name.txt"), "renamed");
+
+    const measured = await assertAgentMigrationWorkspaceMayFit({ workspacePath: workspace, phase0ChangeListingPath: listingPath });
+    assert.ok(measured?.phase0Measure?.changeListing, "the listing was written");
+    assert.equal(measured.phase0Measure.changeListing.filePath, listingPath);
+    assert.ok(!path.relative(workspace, listingPath).match(/^[^.]/), "outside the workspace");
+    const listed = (await readFile(listingPath, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as unknown[]);
+    assert.ok(listed.some((entry) => entry[0] === "edited.txt" && entry[1] === "f" && entry[2] === 6));
+    assert.ok(!listed.some((entry) => String(entry[0]).startsWith("scratch/") || String(entry[0]).includes("node_modules")));
+
+    // Between the size check and the pack, as if the agent were still working.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await writeFile(path.join(workspace, "edited.txt"), "after, longer");
+    // Created before anything is deleted: a file system may give a new file a
+    // just-freed inode (ext4 does), which reads as a likely rename.
+    await writeFile(path.join(workspace, "added.txt"), "fresh!");
+    await rm(path.join(workspace, "gone.txt"));
+    await rename(path.join(workspace, "old-name.txt"), path.join(workspace, "new-name.txt"));
+
+    const named = await streamToMemory(workspace, { phase0Measure: measured.phase0Measure, reportPhase0Measure: () => true }, 0);
+    const summary = named.control.transferSummary;
+    const change = summary.changeMeasure!;
+    assert.ok(change, "changeMeasure is sent");
+    assert.ok(change.windowMs >= 20);
+    assert.ok(Number.isInteger(change.finishMs) && change.finishMs! >= 0, "the compare's finish after packing is timed");
+    assert.equal(change.changedFileCount, 1, "edited.txt");
+    assert.equal(change.changedBytes, 13);
+    assert.equal(change.newFileCount, 2, "added.txt and new-name.txt");
+    assert.equal(change.newBytes, 6 + 7);
+    assert.equal(change.deletedFileCount, 2, "gone.txt and old-name.txt");
+    assert.equal(change.renamedLikelyFileCount, 1, "new-name.txt kept old-name.txt's inode");
+    assert.equal(change.renamedLikelyBytes, 7);
+    assert.deepEqual(change.changedLargest.map((entry) => entry.path).sort(), ["added.txt", "edited.txt", "new-name.txt"]);
+    assert.deepEqual(change.lookback.map((window) => window.minutes), [5, 10, 20, 30, 60]);
+    for (const window of change.lookback) {
+      // Every moved entry was just written, so each window holds them all.
+      assert.equal(window.fileCount, summary.includedFileCount - 1, "the directory-modes entry is not a workspace file");
+    }
+
+    const classes = summary.classBytes!;
+    assert.deepEqual(classes.regenerable, { fileCount: 1, bytes: 5_000 });
+    assert.deepEqual(classes.ignored, { fileCount: 1, bytes: 700 });
+    const gitBytes = 2_000_000 + "ref: refs/heads/main\n".length + "gitdir: ../repo/.git/worktrees/wt\n".length;
+    assert.deepEqual(classes.gitMetadata, { fileCount: 3, bytes: gitBytes });
+    assert.equal(classes.unique.bytes, summary.includedBytes - gitBytes);
+    assert.equal(classes.unique.fileCount, summary.includedFileCount - 3);
+
+    const hashes = summary.hashMeasure!;
+    // Every moved regular file (the directory-modes entry is not a workspace file).
+    assert.equal(hashes.fileCount, summary.includedFileCount - 1);
+    const movedFiles = ["MEMORY.md", "repo/.git/objects/pack.bin", "repo/.git/HEAD", "wt/.git", ".raftbackupignore", "stays.txt", "edited.txt", "new-name.txt", "added.txt"];
+    let movedFileBytes = 0;
+    for (const file of movedFiles) movedFileBytes += (await stat(path.join(workspace, file))).size;
+    assert.equal(hashes.fileCount, movedFiles.length);
+    assert.equal(hashes.bytes, movedFileBytes);
+    assert.ok(hashes.ms >= 0);
+    assert.deepEqual(named.phase0Measure, { changeMeasure: change, classBytes: classes, hashMeasure: hashes });
+
+    // The same workspace, packed by a Computer that does not measure, or for an end that does not accept them.
+    const plain = await streamToMemory(workspace, {}, 0);
+    const unreported = await streamToMemory(workspace, { phase0Measure: { changeListing: null, regenerable: null }, reportPhase0Measure: () => false }, 0);
+    for (const other of [plain, unreported]) {
+      for (const key of ["changeMeasure", "classBytes", "hashMeasure"]) assert.equal(key in other.control.transferSummary, false, key);
+      assert.equal(other.control.bundle.sha256, named.control.bundle.sha256, "the same bundle bytes move");
+      assert.deepEqual(other.control.archive, named.control.archive);
+    }
+    assert.equal(plain.phase0Measure, undefined, "nothing measured when not asked");
+    assert.equal(unreported.phase0Measure?.changeMeasure, undefined, "no listing, no change measure");
+    assert.ok(unreported.phase0Measure?.hashMeasure, "measured, for the log");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Phase 0: packing never waits for the regenerable sizing, and the work before the stop is capped in time", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-phase0-caps-"));
+  const workspace = path.join(root, "workspace");
+  const listingPath = path.join(root, "state", "change-measure.ndjson");
+  try {
+    await mkdir(path.join(workspace, "node_modules", "dep"), { recursive: true });
+    await writeFile(path.join(workspace, "MEMORY.md"), "m");
+    await writeFile(path.join(workspace, "node_modules", "dep", "index.js"), "x".repeat(50));
+
+    // A sizing that never finishes: what is counted when packing ends is
+    // reported as partial at once, with no grace wait (no ignored paths here).
+    const stop = new AbortController();
+    const started = Date.now();
+    const packed = await streamToMemory(workspace, {
+      phase0Measure: {
+        changeListing: null,
+        regenerable: {
+          stop,
+          measurement: {
+            snapshot: () => ({ entries: [{ path: "node_modules", reason: "raftmigrateignore", fileCount: 3, sizeBytes: 30 }], complete: false }),
+            finished: new Promise<void>(() => undefined),
+          },
+        },
+      },
+      reportPhase0Measure: () => true,
+    }, 0);
+    assert.ok(Date.now() - started < 1_500, "no 2 s grace for the regenerable sizing");
+    assert.equal(stop.signal.aborted, true, "the sizing is stopped when packing ends");
+    assert.deepEqual(packed.control.transferSummary.classBytes?.regenerable, { fileCount: 3, bytes: 30, partial: true });
+
+    // Past the wall-clock cap: no listing (so no change measure), the sizing stopped; the size answer is unchanged.
+    const capped = await assertAgentMigrationWorkspaceMayFit({ workspacePath: workspace, phase0ChangeListingPath: listingPath, phase0MaxMs: 0 });
+    assert.deepEqual({ entries: capped?.entries, bytes: capped?.bytes }, { entries: 1, bytes: 1 });
+    assert.equal(capped?.phase0Measure?.changeListing, null);
+    await assert.rejects(stat(listingPath), { code: "ENOENT" });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(capped?.phase0Measure?.regenerable?.stop.signal.aborted, true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Phase 0: a size check that fails drops its listing", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "migration-phase0-too-large-"));
+  const workspace = path.join(root, "workspace");
+  const listingPath = path.join(root, "state", "change-measure.ndjson");
+  try {
+    await mkdir(workspace, { recursive: true });
+    await writeFile(path.join(workspace, "big.bin"), Buffer.alloc(3_000_000));
+    await assert.rejects(
+      assertAgentMigrationWorkspaceMayFit({ workspacePath: workspace, maxExpandedBytes: 1_000_000, phase0ChangeListingPath: listingPath }),
+      /MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE/,
+    );
+    await assert.rejects(stat(listingPath), { code: "ENOENT" });
+    assert.equal(await assertAgentMigrationWorkspaceMayFit({ workspacePath: path.join(root, "missing"), phase0ChangeListingPath: listingPath }), null);
+    await assert.rejects(stat(listingPath), { code: "ENOENT" });
+    // Without the option, the answer is what it always was.
+    assert.deepEqual(await assertAgentMigrationWorkspaceMayFit({ workspacePath: workspace }), { entries: 1, bytes: 3_000_000 });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

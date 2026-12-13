@@ -3,11 +3,9 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dbTest as test } from "../test/integration/dbTest";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { channels, jointChannels, jointChannelServers, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { addHuman, createChannel, lockAndResolveMessageStorage } from "./channelService";
@@ -136,7 +134,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "route-lock-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
@@ -176,7 +174,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
           // (a2) The real conversion start ("source_lock": FOR UPDATE) waits
           //      for the writer too.
           let conversionSettled = false;
-          conversion = startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: source.id, createdByUserId: f.owner.id });
+          conversion = startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: source.id, createdByUserId: f.owner.id, mode: "fenced" });
           void conversion.then(() => { conversionSettled = true; }, () => { conversionSettled = true; });
           await waitUntilAnyBlocked(observer, "the conversion start");
           assert.equal(conversionSettled, false, "the conversion start must wait for the writer's transaction");

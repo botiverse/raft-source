@@ -274,7 +274,7 @@ test("a question card prepared 31 days ago keeps its own deadline: served prepar
   assert.equal(answered.body.metadata.state, "executed");
 });
 
-test("sweep: a card past its 30 days within the last day is announced to its agent once; one past it by more than a day, an executed one and an exempt one are not", async ({ app }) => {
+test("sweep: a card past its 30 days within the last day is announced to its agent once; one past it by more than a day, an executed one, an exempt one and a removed assistant one are not", async ({ app }) => {
   const f = await seedPro(app);
   const due = await prepareCreate(f, { name: "sweep-due", initialHumans: [] });
   const stale = await prepareCreate(f, { name: "sweep-stale", initialHumans: [] });
@@ -294,6 +294,10 @@ test("sweep: a card past its 30 days within the last day is announced to its age
   assert.equal(question.status, 201, questionText);
   const { messageId: exempt } = JSON.parse(questionText) as { messageId: string };
   await preparedDaysAgo(exempt, 30.5);
+  // An open card of the removed personal assistant's type (#proj-assistant:#41): shared no longer knows it.
+  const removed = await prepareCreate(f, { name: "sweep-removed-assistant", initialHumans: [] });
+  await getDb().update(actionCards).set({ actionType: "assistant:owner_action" }).where(eq(actionCards.messageId, removed.messageId));
+  await preparedDaysAgo(removed.messageId, 30.5);
 
   const io = app.app.get("io") as Parameters<typeof sweepExpiredActionCards>[0];
   const orchestrator = app.app.get("agentOrchestrator") as Parameters<typeof sweepExpiredActionCards>[1];
@@ -306,6 +310,7 @@ test("sweep: a card past its 30 days within the last day is announced to its age
   assert.deepEqual(await repliesTo(f, stale.messageId), [], "older than a day past its deadline: left alone");
   assert.deepEqual(await repliesTo(f, done.messageId), repliesBefore, "executed: no expiry reply");
   assert.deepEqual(await repliesTo(f, exempt), [], "an exempt type: no expiry reply");
+  assert.deepEqual(await repliesTo(f, removed.messageId), [], "the removed assistant's type: no expiry reply");
 
   // The claim changed nothing a read serves: still stored prepared, served expired, no marker key.
   assert.equal((await cardRow(due.messageId)).state, "prepared");

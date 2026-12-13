@@ -1,16 +1,14 @@
-import { useCallback, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowDownUp, CircleDot, Cpu, LayoutGrid, LayoutList, Plus, Rows3, X } from "lucide-react";
 import {
-  CheckboxIndicator,
   DropdownMenuSeparator,
   Select,
   SelectContent,
   SelectGroup,
   SelectItem,
   SelectItemIndicator,
-  SelectItemLeading,
   SelectItemText,
   SelectList,
   SelectSeparator,
@@ -25,10 +23,13 @@ import type { ComputersRackView } from "../../store/computersRackViewPreference"
 import type { ComputersRackSortDirection } from "../../store/computersRackSortPreference";
 import { LIST_TOOLBAR_AIR_CLASS, LIST_TOOLBAR_STEP, LIST_TOOLBAR_MORE_GROUP_CLASS } from "../../components/ui/listToolbar";
 import { ListToolbarMore, ListViewSwitch, MoreMenuChoices } from "../../components/ui/ListToolbarParts";
+import { ListToolbarTagFilter } from "../../components/ui/ListToolbarTagFilter";
+import { useFilterMenuHold, useHeldWhile, useStableAppliedFirstOrder } from "../../components/ui/useStableAppliedFirstOrder";
 import { computersListSortKey, trackComputersListControlChanged } from "../../analytics/computersList";
 import type { ComputersListControlChanged } from "../../analytics/computersList";
 import { useMachineStore } from "../../store/machineStore";
 import { useServerStore } from "../../store/serverStore";
+import { RuntimeBrandIcon } from "../../components/icons/RuntimeBrandIcon";
 import type { RackVariant } from "./computersRackTypes";
 import { useComputersListViewed } from "./useComputersListViewed";
 import {
@@ -47,13 +48,16 @@ import type { RackSortChoice, RackToolbarModel } from "./computersRackToolbarMod
 /**
  * The Computers overview's toolbar, the toolbar over a list (Raft DS ›
  * Patterns › Responsive › The toolbar over a list), on raft-ui's FitToolbar:
- * the search filling the line, the filters Status and Runtime (several),
- * outlined at their default and filled `info-soft` once applied, the applied
- * first, Clear all pinned at their end while the search, Status or Runtime
+ * the search filling the line, the filters Status and Runtime (several, a
+ * TagFilter: a tag per runtime), outlined at their default and filled
+ * `info-soft` once applied, the applied
+ * first (their order and Clear all settle only once no filter's list is
+ * open), Clear all pinned at their end while the search, Status or Runtime
  * differs from its default (it resets those three and leaves Group and Sort);
  * then Group, Sort (its key and, in their own group, its direction), Cards /
  * List and Add computer, the primary action, last. As the region narrows:
- * Group, Sort and the view switch show their icons, the filters theirs, the
+ * Group, Sort and the view switch show their icons, Runtime's tags fold to
+ * its first and +N, the filters show their icons, the
  * filters move to a scrolling second line with their words back (Clear all
  * as ×), Add computer becomes +, Group, Sort and the view fold into ⋯
  * together, and last an empty search becomes its button. A phone gets the
@@ -81,22 +85,19 @@ function sortKeyChange(key: RackSortChoice, surface: ChangeSurface): Parameters<
 }
 
 /** A filter's trigger (Raft DS › Select › Filters): its icon, what it shows, the chevron; filled once applied. */
-function FilterTrigger({ testId, name, applied, icon, labelOrder, value, children }: {
+function FilterTrigger({ testId, name, applied, icon, labelOrder, children }: {
   testId: string;
   /** The accessible name, which says the filter and its value. */
   name: string;
   applied: boolean;
   icon: ReactNode;
   labelOrder: number;
-  /** A count beside the words (several runtimes), in machine type. */
-  value?: number;
   children: ReactNode;
 }) {
   return (
     <FitToolbarPicker
       trigger={<SelectTrigger />}
       icon={icon}
-      value={value}
       labelOrder={labelOrder}
       aria-label={name}
       data-has-value={applied ? "" : undefined}
@@ -108,7 +109,10 @@ function FilterTrigger({ testId, name, applied, icon, labelOrder, value, childre
   );
 }
 
-function RackStatusSelect({ model, report }: { model: RackToolbarModel; report: ReportChange }) {
+/** A filter's Select reports its list opening and closing (a pick, Escape, a press outside), so the toolbar holds the filters' order meanwhile. */
+type FilterSelectProps = { model: RackToolbarModel; report: ReportChange; onOpenChange: (open: boolean) => void };
+
+function RackStatusSelect({ model, report, onOpenChange }: FilterSelectProps) {
   const { formatMessage } = useIntl();
   const { filters, setFilters } = model;
   const change = useCallback((next: ComputersRackStatusFilter | null) => {
@@ -119,7 +123,7 @@ function RackStatusSelect({ model, report }: { model: RackToolbarModel; report: 
   const value = statusFilterLabel(filters.status, formatMessage);
   const name = formatMessage({ id: "machine.rack.filter.applied" }, { filter: formatMessage({ id: "machine.rack.filter.status" }), value });
   return (
-    <Select<ComputersRackStatusFilter> value={filters.status} onValueChange={change}>
+    <Select<ComputersRackStatusFilter> value={filters.status} onValueChange={change} onOpenChange={onOpenChange}>
       <FilterTrigger testId="computers-rack-status" name={name} applied={filters.status !== "all"} icon={<CircleDot />} labelOrder={LIST_TOOLBAR_STEP.filterLabels}>
         {value}
       </FilterTrigger>
@@ -137,54 +141,47 @@ function RackStatusSelect({ model, report }: { model: RackToolbarModel; report: 
   );
 }
 
-function RackRuntimeSelect({ model, report }: { model: RackToolbarModel; report: ReportChange }) {
+/**
+ * Runtime, a filter of several values (Raft DS › TagFilter): a tag per
+ * runtime chosen, each row with its brand mark; no search (a few runtimes).
+ */
+function RackRuntimeFilter({ model, report, open, onOpenChange }: FilterSelectProps & { open: boolean }) {
   const { formatMessage } = useIntl();
   const { filters, setFilters } = model;
   // Picking prunes any runtime chosen earlier that is no longer offered. The runtimes chosen that the computers still have (the model's filters), in the list's order.
   const options = model.runtimeOptions;
   const chosen = useMemo(() => options.filter((runtime) => filters.runtimes.includes(runtime)), [filters.runtimes, options]);
-  const change = useCallback((next: ComputersRackRuntimeFilter[] | null, details: { reason: string }) => {
-    const picked = next ?? [];
-    setFilters({ runtimes: picked });
-    // Only a pick is the person's: the Select also drops the values of items that leave the list (a runtime whose computers have gone).
-    if (details.reason !== "item-press") return;
-    // Against what the Select showed (`chosen`), so a runtime pruned along the way is not counted as taken out.
-    for (const runtime of picked) if (!chosen.includes(runtime)) report({ control: "runtime", runtime, runtime_selected: true, surface: "toolbar" });
-    for (const runtime of chosen) if (!picked.includes(runtime)) report({ control: "runtime", runtime, runtime_selected: false, surface: "toolbar" });
+  const change = useCallback((next: ComputersRackRuntimeFilter[]) => {
+    setFilters({ runtimes: next });
+    // Against what the filter showed (`chosen`), so a runtime pruned along the way is not counted as taken out.
+    for (const runtime of next) if (!chosen.includes(runtime)) report({ control: "runtime", runtime, runtime_selected: true, surface: "toolbar" });
+    for (const runtime of chosen) if (!next.includes(runtime)) report({ control: "runtime", runtime, runtime_selected: false, surface: "toolbar" });
   }, [chosen, report, setFilters]);
-  const filterName = formatMessage({ id: "machine.rack.filter.runtime" });
-  const names = chosen.map((runtime) => runtimeFilterLabel(runtime, formatMessage));
-  const name = chosen.length > 0 ? formatMessage({ id: "machine.rack.filter.applied" }, { filter: filterName, value: names.join(", ") }) : filterName;
-  // Its runtimes come with the computers: while they load it holds its place, disabled, so the search beside it
-  // does not narrow when they arrive; with no runtime to offer once loaded, it goes.
+  const labelOf = useCallback((runtime: ComputersRackRuntimeFilter) => runtimeFilterLabel(runtime, formatMessage), [formatMessage]);
+  const renderItem = useCallback((runtime: ComputersRackRuntimeFilter) => (
+    <span className="flex min-w-0 items-center gap-2" data-testid={`computers-rack-runtime-${runtime}`}>
+      {runtime === "other" ? null : <RuntimeBrandIcon runtimeId={runtime} className="size-3.5 text-foreground-muted" fallback="none" />}
+      <span className="truncate">{labelOf(runtime)}</span>
+    </span>
+  ), [labelOf]);
+  // Its runtimes come with the computers: while they load it holds its place, disabled, so the search beside it does
+  // not narrow when they arrive; with no runtime to offer once loaded, it goes.
   const machinesLoading = useMachineStore((s) => s.loading);
   if (options.length === 0 && !machinesLoading) return null;
   return (
-    <Select<ComputersRackRuntimeFilter, true> multiple value={chosen} onValueChange={change} disabled={options.length === 0}>
-      {/* One runtime says its name; several, the filter's name and how many (Raft DS › Tasks › Filters). */}
-      <FilterTrigger
-        testId="computers-rack-runtime"
-        name={name}
-        applied={chosen.length > 0}
-        icon={<Cpu />}
-        labelOrder={LIST_TOOLBAR_STEP.filterLabels}
-        value={chosen.length > 1 ? chosen.length : undefined}
-      >
-        {chosen.length === 1 ? names[0] : filterName}
-      </FilterTrigger>
-      <SelectContent align="start" data-testid="computers-rack-runtime-list">
-        <SelectList>
-          {options.map((runtime) => (
-            <SelectItem key={runtime} value={runtime} data-testid={`computers-rack-runtime-${runtime}`}>
-              <SelectItemLeading>
-                <CheckboxIndicator checked={chosen.includes(runtime)} />
-              </SelectItemLeading>
-              <SelectItemText>{runtimeFilterLabel(runtime, formatMessage)}</SelectItemText>
-            </SelectItem>
-          ))}
-        </SelectList>
-      </SelectContent>
-    </Select>
+    <ListToolbarTagFilter<ComputersRackRuntimeFilter>
+      name={formatMessage({ id: "machine.rack.filter.runtime" })}
+      icon={<Cpu />}
+      items={options}
+      value={chosen}
+      onValueChange={change}
+      labelOf={labelOf}
+      renderItem={renderItem}
+      disabled={options.length === 0}
+      open={open}
+      onOpenChange={onOpenChange}
+      testId="computers-rack-runtime"
+    />
   );
 }
 
@@ -294,14 +291,14 @@ function RackSortSelect({ model, report }: { model: RackToolbarModel; report: Re
 }
 
 /** Clear all, while the search, Status or Runtime differs from its default: words, or × once the filters give way. */
-function ClearAll({ model, report }: { model: RackToolbarModel; report: ReportChange }) {
+function ClearAll({ model, report, shown }: { model: RackToolbarModel; report: ReportChange; shown: boolean }) {
   const { formatMessage } = useIntl();
   const { clearFilters } = model;
   const clear = useCallback(() => {
     clearFilters();
     report({ control: "clear_all", surface: "toolbar" });
   }, [clearFilters, report]);
-  if (!model.filtered) return null;
+  if (!shown) return null;
   return (
     <FitToolbarButton variant="ghost" collapsedIcon={<X />} labelOrder={LIST_TOOLBAR_STEP.filterLabels} onClick={clear} data-testid="computers-rack-clear">
       {formatMessage({ id: "machine.rack.filter.clearAll" })}
@@ -409,12 +406,21 @@ export function ComputersRackToolbar({ variant = "desktop", onAdd, onMountedChan
   }, [filters.query, report, serverId, setFilters]);
   const statusApplied = filters.status !== "all";
   const runtimeApplied = model.runtimeOptions.some((runtime) => filters.runtimes.includes(runtime));
+  const [openFilter, setOpenFilter] = useState<"status" | "runtime" | null>(null);
+  const statusOpenChange = useCallback((open: boolean) => setOpenFilter((previous) => (open ? "status" : previous === "status" ? null : previous)), []);
+  const runtimeOpenChange = useCallback((open: boolean) => setOpenFilter((previous) => (open ? "runtime" : previous === "runtime" ? null : previous)), []);
+  // Runtime goes once no runtime is offered and the computers have loaded, its list with it, without saying it closed:
+  // let go of it then, or the toolbar would hold its filters for good. (Only disabled while they load, an open list stays open.)
+  const machinesLoading = useMachineStore((s) => s.loading);
+  if (openFilter === "runtime" && model.runtimeOptions.length === 0 && !machinesLoading) setOpenFilter(null);
   const filterItems = [
-    { key: "status", applied: statusApplied, node: <RackStatusSelect key="status" model={model} report={report} /> },
-    { key: "runtime", applied: runtimeApplied, node: <RackRuntimeSelect key="runtime" model={model} report={report} /> },
+    { key: "status", applied: statusApplied, node: <RackStatusSelect key="status" model={model} report={report} onOpenChange={statusOpenChange} /> },
+    { key: "runtime", applied: runtimeApplied, node: <RackRuntimeFilter key="runtime" model={model} report={report} open={openFilter === "runtime"} onOpenChange={runtimeOpenChange} /> },
   ];
-  // The applied filters first, so they are in view before any scrolling.
-  const orderedFilters = [...filterItems.filter((item) => item.applied), ...filterItems.filter((item) => !item.applied)];
+  // The applied filters first, so they are in view before any scrolling; while a filter's list is open they and Clear all hold, and change at once on close.
+  const held = useFilterMenuHold(openFilter !== null);
+  const orderedFilters = useStableAppliedFirstOrder(filterItems, held);
+  const showClear = useHeldWhile(model.filtered, held);
   return (
     <div
       className={`shrink-0 ${variant === "phone" ? "px-4" : "px-(--surface-inset)"} ${LIST_TOOLBAR_AIR_CLASS}`}
@@ -436,7 +442,7 @@ export function ComputersRackToolbar({ variant = "desktop", onAdd, onMountedChan
           wrapOrder={LIST_TOOLBAR_STEP.filtersWrap}
           className="gap-2"
           data-testid="computers-rack-filter-strip"
-          end={<ClearAll model={model} report={report} />}
+          end={<ClearAll model={model} report={report} shown={showClear} />}
         >
           {orderedFilters.map((item) => item.node)}
         </FitToolbarGroup>

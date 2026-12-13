@@ -16,16 +16,19 @@ import {
   agentMessageTaskFrames,
   agentMessageUnderFrames,
   agentSenderAbout,
+  formatAgentFormerSender,
   agentTaskEditRef,
   formatAgentAttachmentSuffix,
   formatAgentMessageCardBlock,
   formatAgentMessageCardHeaderFields,
+  formatAgentMessageChangeHeaderFields,
   formatAgentMessageReactionsLine,
   formatAgentSourceTasksSuffix,
   formatAgentTaskAssigneeSuffix,
   formatAgentTaskStatusSuffix,
   formatAgentTaskCurrentProjection,
   formatSenderHandleText,
+  formatAgentSystemBody,
   indentAgentBodyContinuationLines,
   AGENT_BODY_CONTINUATION_PREFIX,
   type AgentMessageSourceTaskLike,
@@ -33,6 +36,7 @@ import {
 } from "./agentMessageText";
 import { RAFT_MESSAGE_FRAMES_WRITING } from "./agentText/attachedFrames";
 import { formatRaftAttachedFrames, formatRaftRowHeader, raftMessageCanBeFramed, raftRowHeaderValue } from "./agentText/attachedFramesWrite";
+import { agentSystemPartsPrint } from "./agentText/systemParts";
 import { parseAgentTaskRef } from "./agentText/taskRef";
 import { THREAD_TARGET_SUFFIX_RE } from "./dmPeerRef";
 import type { AgentMessageCardMarker } from "./messageCard";
@@ -64,6 +68,9 @@ export interface AgentHistoryMessageLike {
   taskAssigneeId?: string | null;
   taskAssigneeName?: string | null;
   task_assignee_name?: string | null;
+  /** `true`: the Server says the sender's name is not a live account's own name: never written as a handle (formatAgentFormerSender). */
+  senderNoCurrentHandle?: boolean;
+  sender_no_current_handle?: boolean;
   /** `true`: the Server says the assignee's name is not a live account's own name: never written as a handle. */
   taskAssigneeNoCurrentHandle?: boolean;
   task_assignee_no_current_handle?: boolean;
@@ -72,8 +79,16 @@ export interface AgentHistoryMessageLike {
   replyCount?: number | null;
   /** RFC 082: a card message (`card=r<revision>` in the header; `content` is its fallback; the card's own text under it). */
   message_card?: AgentMessageCardMarker | null;
+  /** When the author last edited the message (ISO), either spelling; `edited=<UTC>` in the header. */
+  editedAt?: string | null;
+  edited_at?: string | null;
+  /** When the message was deleted (ISO), either spelling; `deleted=<UTC>` in the header, and `content` is the Server's placeholder sentence. */
+  deletedAt?: string | null;
+  deleted_at?: string | null;
   /** The message's reactions, one entry per emoji; printed under it (formatAgentMessageReactionsLine). */
   reactions?: AgentApiMessageReaction[] | null;
+  /** A system message's text cut into Raft's segments and its quoted values (agentText/systemParts.ts); `content` is still the whole string. */
+  system_parts?: unknown;
   /** The Server cut this row's body to fit the page (cutAgentReadBody): it is not counted as seen. */
   body_cut?: boolean;
   /** With `body_cut`: the UTF-8 byte offset the cut stopped at, the `--from` that reads the rest. */
@@ -133,6 +148,9 @@ export function formatAgentHistoryMessageLine(channel: string, m: AgentHistoryMe
   // RFC 082: a card message is marked here, never in the body (`card=r3 updated=…` once replaced).
   const cardFields = formatAgentMessageCardHeaderFields(m.message_card).trim();
   if (cardFields) headerParts.push(cardFields);
+  // `edited=<UTC>` once the author edited it, `deleted=<UTC>` once it was deleted (the body is then the Server's placeholder).
+  const changeFields = formatAgentMessageChangeHeaderFields(m).trim();
+  if (changeFields) headerParts.push(changeFields);
   // No `threadId=`: the thread channel's own id is a second address for the
   // same thread, and agents replied to it instead of `replyTarget` (the root
   // message's short id), which the daemon then recorded as a different target
@@ -148,31 +166,36 @@ export function formatAgentHistoryMessageLine(channel: string, m: AgentHistoryMe
   const senderOrigin = m.senderOrigin ?? m.sender_origin;
   // RFC 082 §4.3: what the card says, under the body (`card:`, then its markdown).
   const under = `${formatAgentMessageCardBlock(m.message_card, m.content)}${formatAgentTaskCurrentProjection(m.taskCurrentProjection)}${formatAgentMessageReactionsLine(m.reactions)}`;
-  const content = indentAgentBodyContinuationLines(m.content ?? "");
-  const about = agentSenderAbout(senderName, senderDescription, senderOrigin, m.external_sender);
+  // A sender the Server marks as not a live account: the fixed word, and no `about` frame.
+  const former = formatAgentFormerSender(m.senderNoCurrentHandle === true || m.sender_no_current_handle === true, senderType);
+  const about = agentSenderAbout(senderName, senderDescription, senderOrigin, m.external_sender, former);
   const wanted = options.frames ?? RAFT_MESSAGE_FRAMES_WRITING;
   // Only the new writing reads the tasks as frames: today's prints them as it always has.
   const tasks = wanted ? agentMessageTaskFrames(channel, sourceTasks, { status: m.taskStatus, number: m.taskNumber, assigneeId: m.taskAssigneeId, assigneeName, assigneeNoCurrentHandle: m.taskAssigneeNoCurrentHandle === true || m.task_assignee_no_current_handle === true }) : [];
   // The edited task whose current text is printed under the row, when there is one (new writing only).
   const taskEdit = wanted && m.taskCurrentProjection?.superseded ? { ref: agentTaskEditRef(channel, m.taskNumber, sourceTasks) } : null;
   const header = formatRaftRowHeader(headerParts, wanted && raftMessageCanBeFramed({ about, tasks, taskEdit }));
+  // A system message whose quoted values the Server marked (system_parts): Raft's sentence, the values as frames under the row (new writing only).
+  // A row whose body the Server cut carries none.
+  const system = header.framed ? agentSystemPartsPrint(m.system_parts, senderType) : null;
+  const content = system ? formatAgentSystemBody(system) : indentAgentBodyContinuationLines(m.content ?? "");
   if (header.framed) {
     // The new writing: nothing of Raft's after the body on its line; the description, attachments and tasks are frames under the row,
     // then the card's text, the edited task's current text and the reactions, as under a message (agentMessageUnderFrames).
     const frames = [
-      ...formatRaftAttachedFrames({ about, attachments: m.attachments, tasks }),
+      ...formatRaftAttachedFrames({ values: system?.values, about, attachments: m.attachments, tasks }),
       ...agentMessageUnderFrames({ card: m.message_card, body: m.content, taskEdit: m.taskCurrentProjection, taskEditRef: taskEdit?.ref, reactions: m.reactions }),
     ];
-    const sender = formatSenderHandleText(senderName, null, senderTimezone, senderOrigin, m.external_sender);
+    const sender = formatSenderHandleText(senderName, null, senderTimezone, senderOrigin, m.external_sender, former);
     return `${header.header} ${sender}: ${content}${frames.map((frame) => `\n${frame}`).join("")}`;
   }
   const attachSuffix = formatAgentAttachmentSuffix(m.attachments);
   const taskSuffix = sourceTasks?.length
     ? formatAgentSourceTasksSuffix(sourceTasks, channel)
     : m.taskStatus
-      ? formatAgentTaskStatusSuffix(m.taskNumber, m.taskStatus, formatAgentTaskAssigneeSuffix(m.taskAssigneeId, assigneeName))
+      ? formatAgentTaskStatusSuffix(m.taskNumber, m.taskStatus, formatAgentTaskAssigneeSuffix(m.taskAssigneeId, assigneeName, m.taskAssigneeNoCurrentHandle === true || m.task_assignee_no_current_handle === true))
       : "";
-  const handle = formatSenderHandleText(senderName, senderDescription, senderTimezone, senderOrigin, m.external_sender);
+  const handle = formatSenderHandleText(senderName, senderDescription, senderTimezone, senderOrigin, m.external_sender, former);
   return `${header.header} ${handle}: ${content}${attachSuffix}${taskSuffix}${under}`;
 }
 

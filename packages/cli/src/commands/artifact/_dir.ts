@@ -8,9 +8,10 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
-import { artifactLinkId, asArtifactId, isWellFormedArtifactFilePath } from "@botiverse/raft-shared/src/agentCliSurface";
+import { artifactLinkId, asArtifactId, isWellFormedArtifactFilePath, raftTextHoldsBreak } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { CliError } from "../../core/errors";
+import { outside, outsidePath } from "../../core/outsideText";
 
 export const ARTIFACT_STATE_FILE = ".raft-artifact.json";
 
@@ -48,13 +49,14 @@ export function readDirState(dir: string): ArtifactDirState | null {
   if (!existsSync(path)) return null;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as ArtifactDirState;
-    if (typeof parsed.artifact === "string" && typeof parsed.version === "number" && parsed.files && typeof parsed.files === "object") return parsed;
+    // The artifact is a reference on one line (an id, a link, a name): a state file that says otherwise is not one this CLI wrote.
+    if (typeof parsed.artifact === "string" && !raftTextHoldsBreak(parsed.artifact) && typeof parsed.version === "number" && parsed.files && typeof parsed.files === "object") return parsed;
   } catch {
     // fall through
   }
   throw new CliError({
     code: "ARTIFACT_DIR_CONFLICT",
-    message: `${path} is not a valid artifact state file`,
+    message: outside`${outsidePath(path)} is not a valid artifact state file`,
     suggestedNextAction: "Pull the artifact again into a new directory: raft artifact pull <artifact> --dir <new dir>",
   });
 }
@@ -161,16 +163,16 @@ export function fileTarget(dir: string, path: string): string {
   if (!isWellFormedArtifactFilePath(path)) throw unsafeArtifactPath(path, dir);
   const root = resolve(dir);
   const target = resolve(root, ...path.split("/"));
-  const outside = () => new CliError({
+  const leavesDir = () => new CliError({
     code: "INVALID_PATH",
-    message: `"${path}" would be written outside ${dir}`,
-    suggestedNextAction: `Remove the symbolic link in ${dir} that leads out of it, or pull into a new directory.`,
+    message: outside`"${outsidePath(path)}" would be written outside ${outsidePath(dir)}`,
+    suggestedNextAction: outside`Remove the symbolic link in ${outsidePath(dir)} that leads out of it, or pull into a new directory.`,
   });
-  if (target === root || !target.startsWith(root + sep)) throw outside();
+  if (target === root || !target.startsWith(root + sep)) throw leavesDir();
   if (existsSync(root)) {
     const realRoot = realpathSync(root);
     const realParent = realExisting(dirname(target));
-    if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) throw outside();
+    if (realParent !== realRoot && !realParent.startsWith(realRoot + sep)) throw leavesDir();
   }
   return target;
 }
@@ -179,7 +181,8 @@ export function fileTarget(dir: string, path: string): string {
 export function unsafeArtifactPath(path: string, dir: string): CliError {
   return new CliError({
     code: "INVALID_PATH",
-    message: `"${path}" can't be written under ${dir}: an artifact file path may have no "..", empty or ".git" part (git would run the config it holds).`,
+    // The path is the Server's, of a file someone else pushed: a line break in it starts no line of the error.
+    message: outside`"${outsidePath(path)}" can't be written under ${outsidePath(dir)}: an artifact file path may have no "..", empty or ".git" part (git would run the config it holds).`,
     suggestedNextAction: "Nothing was written. Ask its author to push it without that file; to read the other files, download them one by one with raft artifact download.",
   });
 }

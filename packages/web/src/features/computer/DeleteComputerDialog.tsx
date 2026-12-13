@@ -183,6 +183,8 @@ export function DeleteComputerDialog({ machine, agents, onClose }: {
       confirmLabel={formatMessage({ id: "machine.detail.deleteComputer" })}
       loadingLabel={formatMessage({ id: "machine.detail.deleting" })}
       closeOnConfirm={false}
+      // Deleting revokes the Computer's key: on the database outage, not "deleted" (#proj-deploy:#50).
+      outageCopy="revoke"
       onConfirm={confirmDelete}
       onClose={onClose}
     />

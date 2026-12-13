@@ -51,3 +51,15 @@ export async function resolveAppSubjectToUserId(input: { clientId: string; sub: 
     .limit(1);
   return user?.id ?? null;
 }
+
+/**
+ * The `sub` an App gets for a Raft user it has not necessarily seen sign in:
+ * the reverse of {@link resolveAppSubjectToUserId}, and THE one place a user
+ * id becomes an App subject outside the sign-in itself. Today the identity
+ * (the same value Sign in with Raft gives), so the App can hand it back to
+ * `GET /api/app-installation/members/:sub/role` and `dm:sub:<sub>`. Adopting
+ * per-App subjects changes this function with the forward mapping.
+ */
+export function appSubjectForUser(input: { clientId: string; userId: string }): AppSubject {
+  return input.userId as AppSubject;
+}

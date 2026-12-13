@@ -13,7 +13,9 @@ import type { InboxItem } from "../../store/inboxStore";
 import { formatSearchOpenParam, useSearchContentStore } from "../../store/searchContentStore";
 import type { SearchContentSlot } from "../../store/searchContentStore";
 import { useTaskStore } from "../../store/taskStore";
-import { useThreadStore } from "../../store/threadStore";
+import { openTaskConversationSlot, useThreadStore } from "../../store/threadStore";
+import { openObject } from "../../workspace/openObject";
+import { taskObjectRef } from "../task/openTaskObject";
 import { directTaskConversationChannelId, formatTaskConversationParam, isTaskConversationItem } from "../../utils/taskConversation";
 import { slotItemKey } from "../../features/thread/threadsInboxHelpers";
 import { TaskConversationPage } from "../task/taskConversationDialogChunk";
@@ -115,18 +117,18 @@ export function TaskContentSlot({ slot, closeSlot, focusRowAfterClose }: {
     }
     const covered = coveredRef.current;
     coveredRef.current = false;
-    const target = covered && shownRef.current?.taskId === slot.id ? shownRef.current : openedRef.current ? null : known;
+    const reshown = covered && shownRef.current?.taskId === slot.id;
+    const target = reshown ? shownRef.current : openedRef.current ? null : known;
     if (!target) return;
     // Only while the address is still this slot's: a dialog over it that closed on its way out (View in channel
     // writes the channel's address before its route commits) must not bring the task back over the channel.
     if (new URLSearchParams(window.location.search).get("open") !== formatSearchOpenParam({ kind: "task", id: slot.id })) return;
     openedRef.current = true;
     replaceEntryParams(navigate, (params) => params.set("task", formatTaskConversationParam(target.parentChannelId, target.taskId)));
-    useThreadStore.getState().openTaskConversation({
-      taskId: target.taskId,
-      parentChannelId: target.parentChannelId,
-      conversationChannelId: target.conversationChannelId,
-    });
+    const request = { taskId: target.taskId, parentChannelId: target.parentChannelId, conversationChannelId: target.conversationChannelId };
+    // Showing again the task the slot already holds is the slot's own state; an address's first open is an open.
+    if (reshown) openTaskConversationSlot(request);
+    else openObject(taskObjectRef({ taskId: target.taskId, channelId: target.parentChannelId, conversationChannelId: target.conversationChannelId }), { from: "url" });
   }, [known, modal, navigate, slot.id]);
 
   // The page's own entry (a phone's) is popped: that drops ?open= and ?task=

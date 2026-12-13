@@ -12,8 +12,14 @@ import { actionCards, oauthClientInstalls, oauthClientMaintainers, oauthClients,
 import { isMessageShortId, UUID_RE, uuidShortIdRange } from "../lib/messageId";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { oauthClientHasKey } from "./oauthClientKeys";
+import { listExtraReturnUrls, returnUrlListOf } from "./oauthClientReturnUrls";
 
 const REGISTER_APP_ACTION = "integration:register_app";
+
+async function extraCallbackUrlsOf(row: { id: string; callbackUrl: string | null }): Promise<string[]> {
+  if (!row.callbackUrl) return [];
+  return (await listExtraReturnUrls(getDb(), [row.id])).get(row.id) ?? [];
+}
 
 function recoveryCommand(clientKey: string): string {
   return `raft integration app rotate-secret --client ${clientKey} --output <new-private-path>`;
@@ -44,10 +50,13 @@ function committedProjection(row: {
   category: string;
   dataAccessSummary: string | null;
   logoUrl: string | null;
+  monochromeIconUrl: string | null;
   appType: "server_local" | "slock_builtin" | "third_party_global";
   publishStatus: string;
   enabled: boolean;
   authority: "owner" | "admin";
+  /** The App's return URLs after the first (listExtraReturnUrls). */
+  extraCallbackUrls: readonly string[];
 }): AgentApiOwnedIntegrationApp {
   return {
     state: "committed",
@@ -63,6 +72,8 @@ function committedProjection(row: {
     supportUrl: row.supportUrl,
     examples: row.examples,
     callbackUrl: row.callbackUrl,
+    // Every return URL in order; callbackUrl is the first (the only one that proves the App's origin).
+    callbackUrls: returnUrlListOf(row.callbackUrl, row.extraCallbackUrls),
     agentManifestUrl: row.agentManifestUrl,
     ...(row.setupUrl ? {
       setupUrl: row.setupUrl,
@@ -77,6 +88,7 @@ function committedProjection(row: {
     category: canonicalizeOAuthClientCategory(row.category) ?? "Other",
     dataAccessSummary: row.dataAccessSummary,
     logoUrl: row.logoUrl,
+    monochromeIconUrl: row.monochromeIconUrl,
     appType: row.appType,
     publishStatus: row.publishStatus,
     enabled: row.enabled,
@@ -154,6 +166,7 @@ const MANAGEABLE_APP_COLUMNS = {
   category: oauthClients.category,
   dataAccessSummary: oauthClients.dataAccessSummary,
   logoUrl: oauthClients.logoUrl,
+  monochromeIconUrl: oauthClients.monochromeIconUrl,
   appType: oauthClients.appType,
   publishStatus: oauthClients.publishStatus,
   enabled: oauthClients.enabled,
@@ -186,7 +199,7 @@ async function findOwnedCommittedApp(opts: {
       ))
       .where(and(...conditions))
       .limit(1);
-    return row ? committedProjection({ ...row, authority: "admin" }) : null;
+    return row ? committedProjection({ ...row, authority: "admin", extraCallbackUrls: await extraCallbackUrlsOf(row) }) : null;
   }
   const [row] = await getDb()
     .select(MANAGEABLE_APP_COLUMNS)
@@ -204,7 +217,7 @@ async function findOwnedCommittedApp(opts: {
       isNull(oauthClientMaintainers.revokedAt),
     ))
     .limit(1);
-  return row ? committedProjection({ ...row, authority: "owner" }) : null;
+  return row ? committedProjection({ ...row, authority: "owner", extraCallbackUrls: await extraCallbackUrlsOf(row) }) : null;
 }
 
 export async function listAgentIntegrationApps(opts: {
@@ -266,9 +279,12 @@ export async function listAgentIntegrationApps(opts: {
       ))
       .orderBy(asc(oauthClients.createdAt));
 
+  const extras = await listExtraReturnUrls(db, committedRows.filter((row) => row.callbackUrl).map((row) => row.id));
   return [
     ...pendingRows.map(pendingProjection).filter((item): item is AgentApiOwnedIntegrationApp => item !== null),
-    ...committedRows.map((row) => committedProjection({ ...row, authority: admin ? "admin" : "owner" })),
+    ...committedRows.map((row) => committedProjection({
+      ...row, authority: admin ? "admin" : "owner", extraCallbackUrls: extras.get(row.id) ?? [],
+    })),
   ];
 }
 

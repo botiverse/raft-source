@@ -1,6 +1,8 @@
 import { renderThirdPartyInertText } from "@botiverse/raft-shared";
-import type { ManagedMcpToolCatalogEntry, MarketplaceInstallBucket, MarketplaceListing, McpAppListItem } from "@botiverse/raft-shared";
+import type { ManagedMcpToolCatalogEntry, MarketplaceInstallBucket, MarketplaceListing, McpAppListItem, McpAppStatusReason } from "@botiverse/raft-shared";
 import type { McpAppView } from "../../components/settings/mcpApps/mcpAppApi";
+import { MCP_APP_REASON_COPY, MCP_APP_STATUS_REASONS, mcpAppReasonStep, mcpAppStatusReason } from "./mcpAppStatusReason";
+import type { McpAppReasonStep } from "./mcpAppStatusReason";
 import type { MarketplaceOAuthClientRecord, OAuthClientRecord } from "./connected-apps/oauthClientRecords";
 
 /**
@@ -25,33 +27,32 @@ export type AppOrigin = "internal" | "shared" | "marketplace" | "url";
 /**
  * - `updateNeedsApproval`: a permission or agent-text update waits for an
  *   owner or admin. Produced for App managers only.
- * - `signInExpired`: the shared sign-in of a connected service expired or
- *   needs signing in (`expired`, `needs_auth`).
- * - `cannotConnect`: the shared account of a connected service fails
- *   (`error`); the detail's banner has the server's reason.
+ * - A connected service's reason (`McpAppStatusReason`: `sign_in_expired`,
+ *   `needs_sign_in`, `needs_api_key`, `unreachable`, `disabled`): why it can't
+ *   be used now, the list item's `status.reason`, for every viewer. Its words
+ *   and steps are `mcpAppStatusReason.ts`'s.
  *
- * The last two are read from the list item's `status.defaultConnectionStatus`
- * only, which no server sends yet: until it does, they are not produced. They
- * are App managers' too: the server sends null to anyone else, and the mapper
- * doesn't rely on that (`connectedServiceState`). A sign-in in progress
- * (`pending`) is normal.
- *
- * Ids only: the UI has the words. There is no "turned off by its maker"
- * state: the server has no such status.
+ * Ids only: the UI has the words.
  */
-export type AppCardState = "normal" | "updateNeedsApproval" | "signInExpired" | "cannotConnect";
+export type AppCardState = "normal" | "updateNeedsApproval" | McpAppStatusReason;
 
 /**
  * Which state a card shows when more than one applies, strongest first. A
- * tie-break only: today an update waits on Raft Apps and the other two come
+ * tie-break only: today an update waits on Raft Apps and the reasons come
  * from connected services, so no App has two.
  */
-export const APP_CARD_STATE_PRECEDENCE: readonly AppCardState[] = ["cannotConnect", "signInExpired", "updateNeedsApproval", "normal"];
+export const APP_CARD_STATE_PRECEDENCE: readonly AppCardState[] = [...MCP_APP_STATUS_REASONS, "updateNeedsApproval", "normal"];
 
 /** The strongest of the states that apply; normal when none does. */
 export function strongestAppCardState(states: readonly AppCardState[]): AppCardState {
   return APP_CARD_STATE_PRECEDENCE.find((state) => states.includes(state)) ?? "normal";
 }
+
+/**
+ * What the viewer can do about the card's state from the card: Review an
+ * update, or a reason's step (`mcpAppReasonStep`). Null: the state is text only.
+ */
+export type AppCardStep = "review" | McpAppReasonStep;
 
 export interface AppView {
   /** The row's key: the record id, the connected service's id, or the Discover listing's id (opaque). */
@@ -66,6 +67,11 @@ export interface AppView {
   name: string;
   /** The existing description; the UI clamps it. */
   description: string | null;
+  /**
+   * A Raft App's one-line description (`summary`, #wg-apps-ux:#42 build-06): its card shows it in place of the
+   * description. Absent or null when it has none (a connected service never has one).
+   */
+  summary?: string | null;
   logoUrl: string | null;
   /** What the initials fallback is coloured by, as today's rows. */
   logoSeed: string;
@@ -93,6 +99,8 @@ export interface AppView {
   /** This Server has it. Always true in Yours; Discover's "Added". */
   added: boolean;
   state: AppCardState;
+  /** The state's step for this viewer; null when they can't act (or the state is normal). */
+  step: AppCardStep | null;
   /** Sorted first in Yours (`compareAppViews`). */
   needsAttention: boolean;
 }
@@ -138,7 +146,10 @@ export function appToolGroup(annotations: ManagedMcpToolCatalogEntry["annotation
 export interface AppViewContext {
   /** The Server being viewed; undefined while it isn't known. */
   serverId: string | undefined;
-  /** The viewer can manage Apps here (`manageIntegrations`): every state but normal is theirs only. */
+  /**
+   * The viewer can manage Apps here (`manageIntegrations`): an update to approve is theirs only, and so is a
+   * connected service's step on its card (a member's card says the reason with no button).
+   */
   canManage: boolean;
   /** The agent-text consent flag (`app_prompt_text_consent`) is on. Off: text confirmations don't count. */
   promptTextConsent: boolean;
@@ -181,27 +192,42 @@ function reviewWaits(record: RaftAppRecord, context: AppViewContext): boolean {
     || (context.promptTextConsent && record.promptTextConfirmationRequired === true);
 }
 
-function stateOf(state: AppCardState): Pick<AppView, "state" | "needsAttention"> {
-  return { state, needsAttention: state !== "normal" };
+function stateOf(state: AppCardState, step: AppCardStep | null = null): Pick<AppView, "state" | "step" | "needsAttention"> {
+  return { state, step: state === "normal" ? null : step, needsAttention: state !== "normal" };
 }
 
 /**
- * Absent (today's servers), null (no default account), ready and pending:
- * normal. And normal for a viewer who doesn't manage Apps, whatever the item
- * carries: the shared account's state is not theirs to read or to fix.
+ * A server older than `status.reason` sends none: an App manager's card reads
+ * the default account's status as before (expired, never or no longer signed
+ * in, failing), anyone else's is normal. Removal: once no web build can meet a
+ * server older than slock#17645 (the first release after it ships), delete this
+ * and the "older server" test cases in tests/appView.test.ts and appsYours*.
  */
-function connectedServiceState(status: McpAppListItem["status"], context: Pick<AppViewContext, "canManage">): AppCardState {
-  if (!context.canManage) return "normal";
-  const connection = status.defaultConnectionStatus;
-  return strongestAppCardState([
-    connection === "error" ? "cannotConnect" : "normal",
-    connection === "expired" || connection === "needs_auth" ? "signInExpired" : "normal",
-  ]);
+function legacyConnectedServiceReason(status: McpAppListItem["status"], context: Pick<AppViewContext, "canManage">): McpAppStatusReason | null {
+  if (!context.canManage) return null;
+  switch (status.defaultConnectionStatus) {
+    case "expired": return "sign_in_expired";
+    case "needs_auth": return "needs_sign_in";
+    case "error": return "unreachable";
+    default: return null;
+  }
+}
+
+/**
+ * A connected service's state: its `status.reason` (every viewer's; a reason
+ * this web has no words for reads as none), unless the card doesn't show that
+ * reason (`onCard`). Its step: the App manager's, or none: a member acts from
+ * the App's details (their own account under Accounts).
+ */
+function connectedServiceState(status: McpAppListItem["status"], context: Pick<AppViewContext, "canManage">): Pick<AppView, "state" | "step" | "needsAttention"> {
+  const reason = status.reason === undefined ? legacyConnectedServiceReason(status, context) : mcpAppStatusReason(status.reason);
+  if (reason === null || !MCP_APP_REASON_COPY[reason].onCard) return stateOf("normal");
+  return stateOf(reason, mcpAppReasonStep(reason, context));
 }
 
 /** Another Server's text is shown inert, as the Marketplace rows do today. */
-function inert(field: "app_name" | "developer_name" | "description", value: string | null): string | null {
-  return value === null ? null : renderThirdPartyInertText({ field, value });
+function inert(field: "app_name" | "developer_name" | "description" | "summary", value: string | null | undefined): string | null {
+  return value === null || value === undefined ? null : renderThirdPartyInertText({ field, value });
 }
 
 /**
@@ -223,6 +249,7 @@ export function raftAppView(record: RaftAppRecord, context: AppViewContext): App
     appId: record.id,
     name: internal ? record.name : renderThirdPartyInertText({ field: "app_name", value: record.name }),
     description: internal ? record.description : inert("description", record.description),
+    summary: internal ? record.summary ?? null : inert("summary", record.summary),
     logoUrl: record.logoUrl,
     logoSeed: record.clientId,
     official: record.official === true,
@@ -234,7 +261,7 @@ export function raftAppView(record: RaftAppRecord, context: AppViewContext): App
     createdByUserId: internal ? record.createdByUserId : null,
     reach: badge?.kind === "bucket" ? badge.bucket : null,
     added: marketplace ? !!marketplace.installedAt : !!record.installationId,
-    ...stateOf(strongestAppCardState([reviewWaits(record, context) ? "updateNeedsApproval" : "normal"])),
+    ...stateOf(strongestAppCardState([reviewWaits(record, context) ? "updateNeedsApproval" : "normal"]), "review"),
   };
 }
 
@@ -250,7 +277,7 @@ export function raftAppDetailView(record: RaftAppRecord, context: AppViewContext
   };
 }
 
-/** A connected service on this Server (`GET /mcp/apps`). Its connection states are App managers' only (`context.canManage`). */
+/** A connected service on this Server (`GET /mcp/apps`). Its reason is every viewer's; its step an App manager's (`context.canManage`). */
 export function connectedServiceView(app: McpAppListItem, context: Pick<AppViewContext, "canManage">): AppView {
   return {
     id: app.id,
@@ -269,14 +296,14 @@ export function connectedServiceView(app: McpAppListItem, context: Pick<AppViewC
     createdByUserId: null,
     reach: null,
     added: true,
-    ...stateOf(connectedServiceState(app.status, context)),
+    ...connectedServiceState(app.status, context),
   };
 }
 
 /**
  * A connected service's detail (`GET /mcp/apps/:appId`). `appId` is the id it
  * was asked by: the view's own `id` can be a later version of the App. Its
- * state is always normal: the connection states come from the list item only.
+ * state is always normal: the card's states come from the list item only.
  */
 export function connectedServiceDetailView(appId: string, app: McpAppView): AppDetailView {
   return {

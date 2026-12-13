@@ -30,12 +30,17 @@
 // identity; an rc-file profile must never silently replace it.
 //
 // Required for mode (B): SLOCK_AGENT_ID, SLOCK_SERVER_URL.
-// Optional: SLOCK_SERVER_ID — server resolves it from machine auth in v0;
-// kept as forward-compat hook for milestone-2 agent-token mode.
+// Optional: SLOCK_SERVER_ID, else SLOCK_CURRENT_SERVER_ID — the agent's
+// canonical server id. The daemon injects SLOCK_CURRENT_SERVER_ID with the
+// launch's runtime context and never sets SLOCK_SERVER_ID; SLOCK_SERVER_ID
+// stays as an explicit override and wins when both are set. Empty or
+// whitespace-only values count as absent. Without either, serverId is null
+// (the server still scopes agent-api calls from the agent's own key, but
+// v1 manifest actions refuse to send without a canonical server id).
 
 import fs from "node:fs";
 import path from "node:path";
-import { RAFT_CLI_ENTRY_ENV, RAFT_CLI_STABLE_ENTRY } from "@botiverse/raft-shared/src/agentCliSurface";
+import { RAFT_CLI_ENTRY_ENV, RAFT_CLI_STABLE_ENTRY, replaceAgentLineBreaks } from "@botiverse/raft-shared/src/agentCliSurface";
 import { resolveRaftHome } from "../state/raftHome";
 
 export interface AgentContext {
@@ -193,6 +198,11 @@ function readProfileCredential(slug: string, env: NodeJS.ProcessEnv): {
   return { filePath, data: parsed as ProfileCredentialFile };
 }
 
+function nonEmptyEnv(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 function readTokenFromFile(filePath: string, envName: string): string {
   let raw: string;
   try {
@@ -251,7 +261,7 @@ export function loadAgentContext(env: NodeJS.ProcessEnv = process.env): AgentCon
     const shadowed = RAW_AGENT_ENV_KEYS.filter((k) => env[k]);
     if (shadowed.length > 0) {
       process.stderr.write(
-        `raft: RAFT_PROFILE=${profileSlug} active; ignoring ${shadowed.join(", ")} from env.\n`,
+        `raft: RAFT_PROFILE=${replaceAgentLineBreaks(profileSlug, " ")} active; ignoring ${shadowed.join(", ")} from env.\n`,
       );
     }
     const { filePath, data } = readProfileCredential(profileSlug, env);
@@ -271,7 +281,7 @@ export function loadAgentContext(env: NodeJS.ProcessEnv = process.env): AgentCon
   // (B) Daemon-injected runner bootstrap.
   const agentId = env.SLOCK_AGENT_ID;
   const serverUrl = env.SLOCK_SERVER_URL;
-  const serverId = env.SLOCK_SERVER_ID ?? null;
+  const serverId = nonEmptyEnv(env.SLOCK_SERVER_ID) ?? nonEmptyEnv(env.SLOCK_CURRENT_SERVER_ID) ?? null;
 
   if (!agentId) throw new AgentBootstrapError("MISSING_AGENT_ID", "SLOCK_AGENT_ID is required");
   if (!serverUrl) throw new AgentBootstrapError("MISSING_SERVER_URL", "SLOCK_SERVER_URL is required");

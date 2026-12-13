@@ -2,16 +2,7 @@ import { ComboboxSelect } from "@botiverse/raft-ui/wip";
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
-import {
-  Badge,
-  Button,
-  FormSection,
-  ListRow,
-  ListRowBody,
-  ListRowDescription,
-  ListRowTitle,
-} from "@botiverse/raft-ui";
-import ConfirmDialog from "../ConfirmDialog";
+import { Badge, FormSection } from "@botiverse/raft-ui";
 import type { SlackBridgeProvisioningProvider, SlackBridgeSetupSnapshot, SlackBridgeSetupStage } from "../settings/slackBridgeProvisioning";
 import { isSlackBridgePreflightPassed } from "../settings/slackBridgeProvisioning";
 import { slackBridgeProvisioningProvider } from "../settings/slackBridgeProvisioningApi";
@@ -164,11 +155,8 @@ export function ChannelSlackBridgeField({
   editor,
   disabled,
   className,
-  bare = false,
 }: {
   editor: SlackBridgeEditor;
-  /** Only the field and its help, without the section heading: the body of the channel details' Slack dialog. */
-  bare?: boolean;
   /** Retained in the caller contract: pairing no longer depends on this
    *  channel's visibility, so the field ignores it. */
   visibility?: "public" | "private";
@@ -271,8 +259,6 @@ export function ChannelSlackBridgeField({
       )}
     </>
   );
-  if (bare) return <div className={`stack-y-3 ${className ?? ""}`} data-testid="channel-slack-bridge-field">{body}</div>;
-
   return (
     <FormSection
       className={className}
@@ -288,102 +274,5 @@ export function ChannelSlackBridgeField({
     >
       {body}
     </FormSection>
-  );
-}
-
-/**
- * The channel details' Slack row (Channel settings, raft-design channel.md, stdrc 2026-11-10): the pairing's state
- * in the row's description and Connect or Change at its end, which opens a dialog with the Slack channel and its
- * help. The dialog's own Connect applies it: connecting has a side effect, so it is a button that names it,
- * never part of the name and description's Save (DS Forms, "When a change takes effect").
- */
-export function ChannelSlackBridgeRow({
-  editor,
-  channelId,
-  channelName,
-  disabled,
-}: {
-  editor: SlackBridgeEditor;
-  channelId: string;
-  channelName: string;
-  disabled?: boolean;
-}) {
-  const { formatMessage } = useIntl();
-  const [open, setOpen] = useState(false);
-  const currentId = editor.currentPair?.slackChannelId ?? "";
-  // The saved pairing when the dialog closes, not when it was rendered: after Connect it is the new one.
-  const currentIdRef = useRef(currentId);
-  currentIdRef.current = currentId;
-  const { setSelectedSlackChannelId } = editor;
-  const openDialog = useCallback(() => {
-    setSelectedSlackChannelId(currentIdRef.current);
-    setOpen(true);
-  }, [setSelectedSlackChannelId]);
-  const closeDialog = useCallback(() => {
-    // An unapplied pick doesn't outlive its dialog.
-    setSelectedSlackChannelId(currentIdRef.current);
-    setOpen(false);
-  }, [setSelectedSlackChannelId]);
-  const apply = useCallback(async () => {
-    try {
-      await editor.apply(channelId);
-    } catch {
-      throw new Error(formatMessage({ id: "channel.details.slackFailed" }));
-    }
-  }, [channelId, editor, formatMessage]);
-
-  if (!editor.available) return null;
-  const current = currentId ? editor.snapshot?.slackChannels.find((channel) => channel.id === currentId) : undefined;
-  const invalidReason = editor.currentPair?.invalidReason;
-  const status = invalidReason
-    ? formatMessage(
-      { id: "settings.slackBridge.pairNoLongerValid" },
-      { reason: formatMessage({ id: SLACK_BRIDGE_FAILURE_REASON_MESSAGE_ID[invalidReason] }) },
-    )
-    : currentId
-      // A pairing whose Slack channel this workspace no longer lists: connected, with no machine id for a name.
-      ? current ? formatMessage({ id: "channel.details.slackConnected" }, { name: current.name }) : formatMessage({ id: "channel.details.slackConnectedUnnamed" })
-      : formatMessage({ id: "channel.details.slackNotConnected" });
-  const selected = editor.selectedSlackChannelId;
-  return (
-    <ListRow variant="plain" interactive={false} data-testid="channel-settings-slack">
-      <ListRowBody>
-        <ListRowTitle id="channel-settings-slack-label">{formatMessage({ id: "channel.details.slackTitle" })}</ListRowTitle>
-        <ListRowDescription wrap data-testid="channel-settings-slack-status">
-          {invalidReason ? <span className="text-warning-strong" data-testid="channel-slack-bridge-pair-invalid">{status}</span> : status}
-        </ListRowDescription>
-      </ListRowBody>
-      <Button
-        type="button"
-        size="md"
-        variant="outline"
-        className="shrink-0"
-        disabled={disabled}
-        onClick={openDialog}
-        aria-describedby="channel-settings-slack-label"
-        data-testid="channel-settings-slack-open"
-      >
-        {formatMessage({ id: currentId ? "channel.details.slackChange" : "channel.details.slackConnect" })}
-      </Button>
-      {open ? (
-        <ConfirmDialog
-          size="md"
-          plainMessage
-          title={formatMessage({ id: "channel.details.slackDialogTitle" }, { channel: channelName })}
-          message={(
-            <div className="stack-y-4">
-              <p className="text-subhead text-foreground-muted">{formatMessage({ id: "channel.details.slackDialogLead" })}</p>
-              <ChannelSlackBridgeField editor={editor} bare />
-            </div>
-          )}
-          confirmLabel={formatMessage({ id: selected ? "channel.details.slackConnect" : "channel.details.slackSave" })}
-          confirmVariant="primary"
-          confirmDisabled={selected === currentId}
-          onConfirm={apply}
-          onClose={closeDialog}
-          confirmTestId="channel-settings-slack-confirm"
-        />
-      ) : null}
-    </ListRow>
   );
 }

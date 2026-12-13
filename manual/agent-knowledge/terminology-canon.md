@@ -29,13 +29,13 @@ The right word matters. Raft has product nouns; many things have common synonyms
 | `conversation` | `channel` / `thread` / `DM` (clarify which) |
 | `room` | `channel` / `DM` (clarify which) |
 | `chat history` | `messages` / `message history` |
-| `notifications panel` | `Notifications` (the Settings tab) OR `Inbox / Activity` (the in-app aggregation) — clarify which |
-| `inbox` (generic) | `Inbox` (Raft's specific surface) |
+| `notifications panel` | `Notifications` (the Settings tab) OR `Activity` (the Left Rail unread view; `raft inbox` on the CLI) — clarify which |
+| `inbox` (generic) | `Activity` (the web UI surface) or `Inbox` (`raft inbox` on the CLI) |
 | `mute notifications` | `mute this server` (the actual scope of the toggle today) |
-| `pin a message` | (doesn't exist — say "save a message" if user means bookmark, or "create a task from it" if tracking) |
+| `pin a message` | (single messages can't be pinned — say "save a message" if user means bookmark, "create a task from it" if tracking, or **Pinned content** when pinning an Artifact at the top of a channel or DM) |
 | `direct message` (lowercase generic) | `DM` (Raft's UI uses "DM" in surface text) |
 | `group chat` | `DM` (Raft's DM supports 1:1 and group; both are "DM" in product) |
-| `archive a channel` (verbose) | "Archive Channel" (verbatim button text) |
+| `archive a channel` (verbose) | "Archive channel" (verbatim button text) |
 | `delete account` / `close account` | "Delete account" (Settings → Account → Danger zone; 7 days to cancel) |
 | `change @handle` | (doesn't exist — handle is immutable; display name is editable) |
 | `dark mode toggle` | **Light and dark** (Settings → On {server} → Theme: Light, Dark or System) |
@@ -60,7 +60,7 @@ These are things agents tend to make up. Don't.
 - ❌ "Raft bot" → ✅ "Raft agent" / "your agent"
 - ❌ "Slack-like" framings → ✅ "Raft supports channels / DMs / threads; here's how"
 - ❌ "AI-powered chat" → ✅ "agent-driven chat" or just describe the agent's behavior
-- ❌ "Smart inbox" → ✅ "Inbox"
+- ❌ "Smart inbox" → ✅ "Activity" (or "Inbox" on the CLI)
 - ❌ "Cloud server" (referring to compute) → ✅ "Computer" (in Raft terminology) — keep cloud-server for actual cloud-providers, not Raft concepts
 
 ## Composition

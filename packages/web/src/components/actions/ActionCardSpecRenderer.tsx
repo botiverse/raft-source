@@ -91,8 +91,11 @@ function SpecNode({ tree, id, depth, inRow, inProperties, renderButton, fitLabel
         const buttonsOnly = role === undefined && childIds.length > 0 && childIds.every((childId) => tree.elements[childId]?.type === "Button");
         if (buttonsOnly && !renderButton) return null;
         if (buttonsOnly) return <MessageActionCardActions data-action-card-stack="actions">{buttons()}</MessageActionCardActions>;
+        // A row with a Button wraps whatever its `wrap` says: the button is kept whole on a line of its own rather
+        // than squeezing the state beside it under 8rem (cards-in-messages; huxijin: buttons show in full).
+        const holdsButton = childIds.some((childId) => tree.elements[childId]?.type === "Button");
         return (
-          <div className={cn("flex min-w-0 items-center gap-x-2 gap-y-1", node.props.wrap ? "flex-wrap" : "flex-nowrap")} data-action-card-stack="row">
+          <div className={cn("flex min-w-0 items-center gap-x-2 gap-y-1", node.props.wrap || holdsButton ? "flex-wrap" : "flex-nowrap")} data-action-card-stack="row">
             {buttons()}
           </div>
         );
@@ -303,6 +306,7 @@ function storedReasonHint(tree: ActionCardRenderedTree, childIds: readonly strin
 export function ActionCardRichText({ value }: { value: string | ActionCardSpecMsg }) {
   const { locale } = useIntl();
   if (typeof value === "string") return <>{value}</>;
+  if (ANSWER_LINE_KEYS.has(value.key)) return <ActionCardAnswerText value={value} />;
   return (
     <>
       {renderActionCardMsg(value, locale).map((segment, index) => "text" in segment
@@ -311,6 +315,30 @@ export function ActionCardRichText({ value }: { value: string | ActionCardSpecMs
     </>
   );
 }
+
+/**
+ * A question card's answer line or record line (questions.md): the person
+ * named in plain weight, as prose (no chip); in "Ava answered **Tue 10:00**"
+ * (and its "+2") only the option chosen is bold, while "Ava wrote: …" and
+ * "Ava didn't answer" stay all plain.
+ */
+function ActionCardAnswerText({ value }: { value: ActionCardSpecMsg }) {
+  const { locale } = useIntl();
+  const nameOf = useEntityNameResolver();
+  const answer = ANSWERED_KEYS.has(value.key) && typeof value.params?.answer === "string" ? value.params.answer : null;
+  return (
+    <>
+      {renderActionCardMsg(value, locale, { keepParams: true }).map((segment, index) => "text" in segment
+        ? segment.param && segment.text === answer ? <strong key={index} className="font-semibold" data-action-card-strong="">{segment.text}</strong> : <Fragment key={index}>{segment.text}</Fragment>
+        : <Fragment key={index}>{nameOf(segment.ref)}</Fragment>)}
+    </>
+  );
+}
+
+/** The lines whose option (their `answer` param) is drawn bold. */
+const ANSWERED_KEYS: ReadonlySet<string> = new Set(["actionCard.question.answeredLine", "actionCard.question.answeredMore"]);
+/** The keys ActionCardAnswerText draws. */
+const ANSWER_LINE_KEYS: ReadonlySet<string> = new Set([...ANSWERED_KEYS, "actionCard.question.wroteLine", "actionCard.question.skippedLine"]);
 
 /** Card copy where only text fits: entity params as plain names. */
 export function useActionCardMsgText(value: string | ActionCardSpecMsg): string {

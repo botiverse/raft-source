@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type pg from "pg";
-import { DEFAULT_PG_POOL_PREWARM, prewarmPool, resolvePoolPrewarmCount } from "./poolPrewarm";
+import { DEFAULT_PG_POOL_PREWARM, DEFAULT_PG_POOL_PREWARM_JITTER_MS, prewarmPool, resolvePoolPrewarmCount, resolvePoolPrewarmJitterMs } from "./poolPrewarm";
 
 // A pool double that behaves like pg.Pool for connect/release: a released
 // client goes back to the idle list and is handed out again, so holding clients
@@ -92,7 +92,9 @@ test("stops starting new connects once the overall deadline passes", async () =>
   assert.equal(result.stoppedBy, "deadline");
 });
 
-test("PG_POOL_PREWARM defaults to 10, 0 disables, and it never exceeds the pool max", () => {
+test("PG_POOL_PREWARM defaults to 5, 0 disables, and it never exceeds the pool max", () => {
+  // R4 (11-30): small by default so a whole fleet starting at once does not pre-warm hundreds.
+  assert.equal(DEFAULT_PG_POOL_PREWARM, 5);
   assert.equal(resolvePoolPrewarmCount({}, 50), DEFAULT_PG_POOL_PREWARM);
   assert.equal(resolvePoolPrewarmCount({ PG_POOL_PREWARM: "" }, 50), DEFAULT_PG_POOL_PREWARM);
   assert.equal(resolvePoolPrewarmCount({ PG_POOL_PREWARM: "0" }, 50), 0);
@@ -100,6 +102,59 @@ test("PG_POOL_PREWARM defaults to 10, 0 disables, and it never exceeds the pool 
   assert.equal(resolvePoolPrewarmCount({ PG_POOL_PREWARM: "80" }, 50), 50);
   assert.equal(resolvePoolPrewarmCount({ PG_POOL_PREWARM: "nope" }, 50), DEFAULT_PG_POOL_PREWARM);
   assert.equal(resolvePoolPrewarmCount({ PG_POOL_PREWARM: "-1" }, 50), DEFAULT_PG_POOL_PREWARM);
+});
+
+test("waits a random start delay before the first connect, outside the deadline", async () => {
+  const { pool } = fakePool();
+  let clock = 0;
+  const sleeps: number[] = [];
+  const result = await prewarmPool(pool, {
+    count: 3,
+    startJitterMs: 2_000,
+    random: () => 0.75,
+    staggerMs: 50,
+    deadlineMs: 1_000,
+    now: () => clock,
+    sleep: async (ms) => { sleeps.push(ms); clock += ms; },
+    log: () => {},
+  });
+  // 1500 ms of jitter first, then the usual stagger; the 1000 ms deadline starts after the jitter.
+  assert.deepEqual(sleeps, [1_500, 50, 50]);
+  assert.deepEqual({ opened: result.opened, jitterMs: result.jitterMs, stoppedBy: result.stoppedBy }, { opened: 3, jitterMs: 1_500, stoppedBy: "done" });
+});
+
+test("no start delay unless asked for", async () => {
+  const { pool } = fakePool();
+  const sleeps: number[] = [];
+  const result = await prewarmPool(pool, { count: 2, staggerMs: 0, random: () => 0.99, log: () => {}, sleep: async (ms) => { sleeps.push(ms); } });
+  assert.deepEqual(sleeps, []);
+  assert.equal(result.jitterMs, 0);
+});
+
+test("tasks starting together spread their pre-warm over the jitter window", async () => {
+  // 12 tasks with Math.random: their first connects should not all land in the same 100 ms.
+  const starts: number[] = [];
+  for (let task = 0; task < 12; task += 1) {
+    const { pool } = fakePool();
+    // Read the delay from the result: a delay of 0 skips the sleep, so counting sleep calls flakes.
+    const result = await prewarmPool(pool, { count: 1, startJitterMs: 2_000, log: () => {}, sleep: async () => {} });
+    starts.push(result.jitterMs);
+  }
+  assert.equal(starts.length, 12);
+  assert.ok(starts.every((ms) => ms >= 0 && ms < 2_000));
+  const buckets = new Set(starts.map((ms) => Math.floor(ms / 100)));
+  assert.ok(buckets.size > 1, `expected spread start delays, got ${starts.join(",")}`);
+});
+
+test("PG_POOL_PREWARM_JITTER_MS defaults to 2 s, 0 disables, capped at 10 s", () => {
+  assert.equal(DEFAULT_PG_POOL_PREWARM_JITTER_MS, 2_000);
+  assert.equal(resolvePoolPrewarmJitterMs({}), 2_000);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "" }), 2_000);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "0" }), 0);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "500" }), 500);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "60000" }), 10_000);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "nope" }), 2_000);
+  assert.equal(resolvePoolPrewarmJitterMs({ PG_POOL_PREWARM_JITTER_MS: "-1" }), 2_000);
 });
 
 test("createPool keeps `min` idle clients for the primary pool and none by default", async () => {

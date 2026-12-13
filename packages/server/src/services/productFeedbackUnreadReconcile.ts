@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * Product-feedback unread reconcile (spec #35 step 5): the server pushes each
  * user's web unread total (`product_feedback:unread`) instead of every open
@@ -1012,7 +1013,9 @@ export function startProductFeedbackUnreadReconcileWorker(opts: {
   let stopped = false;
   const stopping = new AbortController();
   // The web tick, as before the mobile apps: its own guard, nothing of a mobile app in its way.
+  const ready = primaryJobReady();
   const tick = async () => {
+    if (!ready()) return;
     if (running || stopped) return;
     running = runProductFeedbackUnreadReconcile({ ...opts.deps, config, tracer: opts.tracer, signal: stopping.signal })
       .then(() => undefined, () => undefined);
@@ -1089,6 +1092,7 @@ export function startProductFeedbackUnreadReconcileWorker(opts: {
   };
   let mobileRunning: Promise<void> | null = null;
   const tickMobile = async () => {
+    if (!ready()) return;
     if (mobileRunning || stopped || mobileSources.length === 0) return;
     mobileRunning = runMobileApps().then(() => undefined, () => undefined);
     try { await mobileRunning; } finally { mobileRunning = null; }

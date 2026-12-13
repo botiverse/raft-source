@@ -94,12 +94,19 @@ export function assertHostedAssetSet(actualRows, expected) {
 }
 
 const HANDS_STORAGE_HOST = /^[a-f0-9]{32}\.r2\.cloudflarestorage\.com$/;
+/** Hands' own CDN in front of that bucket (its /dl answers there since 2026-12-07). */
+const HANDS_CDN_HOST = 'cdn.hands.build';
 
-/** The one redirect target Hands' public /dl answers with: https, its R2
- *  account host, under /hands-artifacts/. Anything else (the former CDN,
- *  plain http) is refused by every reader of public Hands bytes. */
+/** The redirect targets Hands' public /dl answers with, over https only:
+ *  its R2 account host under /hands-artifacts/, or its CDN under /apps/.
+ *  Anything else (another CDN, another bucket, plain http) is refused by
+ *  every reader of public Hands bytes. Either way the bytes read are then
+ *  checked against the frozen size and sha256, so a stale cached copy
+ *  fails as an identity mismatch. */
 export function isHandsStorageLocation(location) {
-  return location.protocol === 'https:' && HANDS_STORAGE_HOST.test(location.hostname) && location.pathname.startsWith('/hands-artifacts/');
+  if (location.protocol !== 'https:') return false;
+  if (HANDS_STORAGE_HOST.test(location.hostname)) return location.pathname.startsWith('/hands-artifacts/');
+  return location.hostname === HANDS_CDN_HOST && location.pathname.startsWith('/apps/');
 }
 
 export async function verifyHostedRelease({ origin, appSlug, releaseId, assets, fetchImpl = fetch, timeoutMs = 300_000, attempts = 2, now = Date.now }) {
@@ -139,9 +146,8 @@ async function readPublic({ url, asset, fetchImpl, timeoutMs, attempt, attempts,
       throw failure;
     }
   };
-  // Public bytes must come from Hands, not a redirect to the former CDN.
-  // Hands answers with one signed redirect into its own R2 bucket; any
-  // other redirect target is refused.
+  // Public bytes must come from Hands: one redirect into its own R2 bucket
+  // or its own CDN (isHandsStorageLocation); any other target is refused.
   const headers = { 'accept-encoding': 'identity' };
   let response = await transport(() => fetchImpl(url, { redirect: 'manual', headers, signal }));
   if (response.status >= 300 && response.status < 400) {

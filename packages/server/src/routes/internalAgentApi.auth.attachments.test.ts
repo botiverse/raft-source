@@ -180,6 +180,27 @@ test("agent-api still publishes the plan upload limit when direct sessions are h
   });
 });
 
+test("agent-api upload answers a channelId that is no uuid as a channel the agent can't post in, not a 500", async ({ app }) => {
+  const fixture = await seedAuthFixture();
+  const upload = async (channelId: string) => {
+    const body = new FormData();
+    body.append("channelId", channelId);
+    body.append("file", new Blob([Buffer.from("bytes")], { type: "text/plain" }), "note.txt");
+    const res = await fetch(`${app.baseUrl}/internal/agent-api/upload`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${fixture.agentApiKey}` },
+      body,
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  // A uuid no channel has is the baseline; a non-uuid answers exactly as it does.
+  const unknown = await upload(randomUUID());
+  assert.equal(unknown.status, 403);
+  for (const channelId of ["not-a-uuid", "#general", `${fixture.channelId}x`]) {
+    assert.deepEqual(await upload(channelId), unknown, channelId);
+  }
+});
+
 test("agent-api attachment download serves unicode pdf filenames", async () => {
   const previousUploadsDir = process.env.UPLOADS_DIR;
   const previousUploadsLocal = process.env.UPLOADS_LOCAL;

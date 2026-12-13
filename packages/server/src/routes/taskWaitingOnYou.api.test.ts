@@ -28,7 +28,7 @@ import {
 } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
-import { createAgent } from "../services/agentService";
+import { createAgent, deleteAgent } from "../services/agentService";
 import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
 import { __testRisingWaveInbox, addAgent, addHuman, createChannel, type AgentInboxChainRow } from "../services/channelService";
@@ -397,7 +397,7 @@ test("agent inbox: the task row an agent holds carries waiting; an unheld one, a
   assert.deepEqual(heldItem.waiting, {
     since: await latestAssignmentAt(held.task.id, f.agent.id),
     via: "assign",
-    assignedBy: { type: "user", id: f.owner.id, name: f.owner.displayName },
+    assignedBy: { type: "user", id: f.owner.id, name: f.owner.name },
     reason: "please triage",
   });
   const unheldItem = listed.items.find((item) => item.taskNumber === unheld.task.taskNumber);
@@ -425,7 +425,7 @@ test("agent inbox items: `raft inbox check` rows (items=true) and POST /inbox/ro
   const expected = {
     since: await latestAssignmentAt(held.task.id, f.agent.id),
     via: "assign",
-    assignedBy: { type: "user", id: f.owner.id, name: f.owner.displayName },
+    assignedBy: { type: "user", id: f.owner.id, name: f.owner.name },
     reason: "please triage",
   };
   const { apiKey } = await mintAgentCredential({ agentId: f.agent.id, scopes: ["read"], name: "waiting-rows", issuedVia: "computer", createdByUserId: null });
@@ -463,6 +463,44 @@ test("agent inbox, flag off: the held task's row has no waiting", async ({ app }
   const item = (await agentInbox(f.agent.id)).items.find((row) => row.taskNumber === held.task.taskNumber);
   assert.ok(item);
   assert.equal("waiting" in item, false);
+});
+
+// ── Who handed the task over, when their account is not live: an agent's row marks the name; a person's row never carries the key. ──
+
+test("assignedBy of an account that is not live: no_current_handle on an agent's row only, beside the handle; a person's row reads the display name; live again, no key", async ({ app }) => {
+  baseUrl = app.baseUrl;
+  const f = await fixture("gone-by");
+  const forAgent = await discussedTask(f, "handed to the agent");
+  const forPerson = await discussedTask(f, "handed to a person");
+  const peer = await createAgent(f.server.id, `gone-by-peer-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
+  await assign(f, f.tokens.other, forAgent.task.id, { type: "agent", id: f.agent.id });
+  await assign(f, f.tokens.other, forPerson.task.id, { type: "user", id: f.member.id });
+  const byAgent = await discussedTask(f, "handed over by an agent");
+  await assign(f, f.tokens.owner, byAgent.task.id, { type: "agent", id: f.agent.id });
+  // The hand-over is recorded as the other agent's (the task routes are a person's).
+  await getDb().update(taskEvents).set({ actorType: "agent", actorId: peer.id })
+    .where(and(eq(taskEvents.taskId, byAgent.task.id), eq(taskEvents.eventType, "assignee_changed")));
+
+  const read = async (reader: { type: "user" | "agent"; id: string }, taskId: string) =>
+    (await taskWaitingForReader(getDb(), { serverId: f.server.id, reader, rows: [{ taskId, localParentChannelId: f.channel.id }] })).get(taskId)?.assignedBy;
+  const agentReader = { type: "agent" as const, id: f.agent.id };
+  const personReader = { type: "user" as const, id: f.member.id };
+  // An agent's row names the handle (its writer prints it after `@`); a person's row the display name, as before.
+  const shown = { type: "user", id: f.other.id, name: f.other.displayName };
+  const live = { ...shown, name: f.other.name };
+  assert.notEqual(live.name, shown.name);
+  assert.deepEqual(await read(agentReader, forAgent.task.id), live, "a live assigner: no key");
+  assert.deepEqual(await read(personReader, forPerson.task.id), shown, "a person's row: the display name");
+  assert.deepEqual(await read(agentReader, byAgent.task.id), { type: "agent", id: peer.id, name: peer.name });
+
+  await getDb().update(users).set({ retiredAt: new Date(), retiredReason: "staging_self_account" }).where(eq(users.id, f.other.id));
+  await deleteAgent(peer.id);
+  assert.deepEqual(await read(agentReader, forAgent.task.id), { ...live, no_current_handle: true }, "a retired person: marked, the name as before");
+  assert.deepEqual(await read(agentReader, byAgent.task.id), { type: "agent", id: peer.id, name: peer.name, no_current_handle: true }, "a deleted agent: marked");
+  assert.deepEqual(await read(personReader, forPerson.task.id), shown, "a person's row never carries the key");
+
+  await getDb().update(users).set({ retiredAt: null, retiredReason: null }).where(eq(users.id, f.other.id));
+  assert.deepEqual(await read(agentReader, forAgent.task.id), live, "live again: no key");
 });
 
 // ── A historical joint task (from before the conversion) is read-only on the participant server: it never waits there. ──

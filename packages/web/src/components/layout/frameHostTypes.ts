@@ -25,6 +25,12 @@ export interface FrameHostRect {
   top: number;
   width: number;
   height: number;
+  /**
+   * How much of the slot, from its left and right edges, a clipped column (#189 rule 2, rowSeams `data-clipped`)
+   * cuts off. The slot keeps the content's minimum width and its column clips the rest, but the hosted frame lives in
+   * the fixed layer, outside that clip: the layer cuts the frame here instead, so it never paints over the next column.
+   */
+  clip?: { left: number; right: number };
 }
 
 export interface FrameHostViewportRect {

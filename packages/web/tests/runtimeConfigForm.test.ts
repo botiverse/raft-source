@@ -4,8 +4,10 @@ import {
   buildRuntimeConfig,
   hydrateRuntimeConfigForm,
   isDisplayedFastModeFallback,
+  isDisplayedReasoningEffortFallback,
   PI_PROVIDER_CONFIGURED,
   resolveDisplayedFastMode,
+  resolveDisplayedReasoningEffort,
   runtimeConfigApiUrl,
   runtimeConfigCustomModelName,
   runtimeConfigFastMode,
@@ -210,9 +212,9 @@ test("buildRuntimeConfig maps Pi configured provider model selections into struc
   });
 });
 
-test("buildRuntimeConfig maps Pi built-in provider model selections and API key into structured config", () => {
+test("buildRuntimeConfig maps Pi (Legacy SDK) built-in provider model selections and API key into structured config", () => {
   const config = buildRuntimeConfig({
-    runtime: "pi",
+    runtime: "pi-sdk",
     model: "deepseek/deepseek-v4-pro",
     customModelMode: false,
     piProviderMode: "deepseek",
@@ -223,7 +225,7 @@ test("buildRuntimeConfig maps Pi built-in provider model selections and API key 
 
   assert.deepEqual(config, {
     version: 1,
-    runtime: "pi",
+    runtime: "pi-sdk",
     provider: { kind: "pi-builtin", providerId: "deepseek", apiKey: "sk-ds-test" },
     model: { kind: "preset", id: "deepseek/deepseek-v4-pro" },
     mode: { kind: "default" },
@@ -232,10 +234,32 @@ test("buildRuntimeConfig maps Pi built-in provider model selections and API key 
   });
 });
 
-test("buildRuntimeConfig rejects a Pi built-in provider without its API key", () => {
+test("buildRuntimeConfig ignores inline pi-builtin provider for external pi CLI", () => {
+  const config = buildRuntimeConfig({
+    runtime: "pi",
+    model: "default",
+    customModelMode: false,
+    piProviderMode: "deepseek",
+    piProviderApiKey: "sk-ds-test",
+    reasoningEffort: "high",
+    envVars: { SAFE_FLAG: "1" },
+  });
+
+  assert.deepEqual(config, {
+    version: 1,
+    runtime: "pi",
+    provider: { kind: "default" },
+    model: { kind: "preset", id: "default" },
+    mode: { kind: "default" },
+    reasoningEffort: "high",
+    envVars: { SAFE_FLAG: "1" },
+  });
+});
+
+test("buildRuntimeConfig rejects a Pi (Legacy SDK) built-in provider without its API key", () => {
   assert.throws(
     () => buildRuntimeConfig({
-      runtime: "pi",
+      runtime: "pi-sdk",
       model: "deepseek/deepseek-v4-pro",
       customModelMode: false,
       piProviderMode: "deepseek",
@@ -398,4 +422,23 @@ test("isDisplayedFastModeFallback is true only when fast mode was configured and
   assert.equal(isDisplayedFastModeFallback(fastClaude, undefined), false);
   assert.equal(isDisplayedFastModeFallback(defaultClaude, { activity: "online", serviceTier: "default" }), false);
   assert.equal(isDisplayedFastModeFallback(unsupportedFastClaude, { activity: "online", serviceTier: "default" }), false);
+});
+
+test("resolveDisplayedReasoningEffort and isDisplayedReasoningEffortFallback reflect live host-clamped effort", () => {
+  const highClaude = buildRuntimeConfig({ runtime: "claude", model: "opus", customModelMode: false, reasoningEffort: "high", envVars: null });
+  const defaultClaude = buildRuntimeConfig({ runtime: "claude", model: "opus", customModelMode: false, reasoningEffort: null, envVars: null });
+
+  assert.equal(resolveDisplayedReasoningEffort(highClaude, undefined), "high");
+  assert.equal(resolveDisplayedReasoningEffort(highClaude, { activity: "offline", appliedReasoningEffort: "medium" }), "high");
+  assert.equal(resolveDisplayedReasoningEffort(highClaude, { activity: "working", appliedReasoningEffort: "" }), "high");
+  assert.equal(resolveDisplayedReasoningEffort(highClaude, { activity: "online", appliedReasoningEffort: "medium" }), "medium");
+  assert.equal(resolveDisplayedReasoningEffort(defaultClaude, { activity: "online", appliedReasoningEffort: "medium" }), "medium");
+
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, { activity: "online", appliedReasoningEffort: "medium" }), true);
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, { activity: "working", appliedReasoningEffort: "low" }), true);
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, { activity: "online", appliedReasoningEffort: "high" }), false);
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, { activity: "online", appliedReasoningEffort: "xhigh" }), false, "upward mismatch is not labeled lowered");
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, { activity: "offline", appliedReasoningEffort: "medium" }), false);
+  assert.equal(isDisplayedReasoningEffortFallback(highClaude, undefined), false);
+  assert.equal(isDisplayedReasoningEffortFallback(defaultClaude, { activity: "online", appliedReasoningEffort: "medium" }), false);
 });

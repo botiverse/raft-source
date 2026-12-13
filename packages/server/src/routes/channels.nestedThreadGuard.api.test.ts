@@ -6,6 +6,7 @@
  * redirect to the containing conversation (the Follow route), and the
  * best-effort lifecycle notices skip quietly.
  */
+import { plainSystemText } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
 
 import { and, count, eq } from "drizzle-orm";
@@ -162,7 +163,7 @@ test("the lifecycle notices skip a host or source message inside a thread withou
     taskId: task!.id,
     localChannel: { id: f.room.id, serverId: f.server.id, deletedAt: new Date() },
     actor,
-    content: "✅ moved to Done",
+    content: plainSystemText("✅ moved to Done"),
   });
   assert.equal(posted, null, "no line");
   await announceTasksCreatedFromSourceMessages(io, orchestrator, {

@@ -190,28 +190,43 @@ test("turning two-step verification off: the other sign-in is signed out (sessio
   });
 });
 
-test("adding a passkey signs nobody out; removing it (two-step verification off) signs out the other sign-in", async ({ app, seed }) => {
+test("adding a passkey signs nobody out; removing it signs out only sign-ins that used it, or with signOutAll the other sign-in", async ({ app, seed }) => {
   const human = await seed.human();
   const signIns = await threeSignIns(human.id);
   const passkeyId = await registerPasskey(app.baseUrl, signIns.current.token);
   assert.equal((await revokedReasons(human.id)).get(signIns.other.familyId), null, "adding signs nobody out");
 
-  const removed = await secondFactor(app.baseUrl, signIns.current.token, `/passkeys/${passkeyId}`, {}, "DELETE");
+  // The other sign-in (a password one) never used it: it stays.
+  const scoped = await secondFactor(app.baseUrl, signIns.current.token, `/passkeys/${passkeyId}`, {}, "DELETE");
+  assert.equal(scoped.status, 200);
+  assert.equal((await revokedReasons(human.id)).get(signIns.other.familyId), null, "a sign-in that never used the passkey stays");
+  assert.equal((await refresh(app.baseUrl, signIns.other.refreshToken)).status, 200);
+  assert.deepEqual(await auditMetadata(human.id, "account.second_factor_passkey_removed"), {
+    sessionFamilyId: signIns.current.familyId, passkeyId, method: null, scope: "passkey", signedOutSessionCount: 0,
+  });
+});
+
+test("removing a passkey with signOutAll (two-step verification off) signs out the other sign-in, as every second-factor change does", async ({ app, seed }) => {
+  const human = await seed.human();
+  const signIns = await threeSignIns(human.id);
+  const passkeyId = await registerPasskey(app.baseUrl, signIns.current.token);
+
+  const removed = await secondFactor(app.baseUrl, signIns.current.token, `/passkeys/${passkeyId}`, { signOutAll: true }, "DELETE");
   assert.equal(removed.status, 200);
 
   await assertOthersSignedOut(app.baseUrl, human.id, signIns);
   assert.deepEqual(await auditMetadata(human.id, "account.second_factor_passkey_removed"), {
-    sessionFamilyId: signIns.current.familyId, passkeyId, method: null, signedOutSessionCount: 1,
+    sessionFamilyId: signIns.current.familyId, passkeyId, method: null, scope: "all", signedOutSessionCount: 1,
   });
 });
 
-test("removing a passkey with two-step verification on (step-up inline) signs out the other sign-in", async ({ app, seed }) => {
+test("removing a passkey with two-step verification on (step-up inline) and signOutAll signs out the other sign-in", async ({ app, seed }) => {
   const human = await seed.human();
   const signIns = await threeSignIns(human.id);
   const passkeyId = await registerPasskey(app.baseUrl, signIns.current.token);
   const { secret } = await enrollSecondFactor(human.id);
 
-  const removed = await secondFactor(app.baseUrl, signIns.current.token, `/passkeys/${passkeyId}`, { code: totpCode(secret) }, "DELETE");
+  const removed = await secondFactor(app.baseUrl, signIns.current.token, `/passkeys/${passkeyId}`, { code: totpCode(secret), signOutAll: true }, "DELETE");
   assert.equal(removed.status, 200);
 
   await assertOthersSignedOut(app.baseUrl, human.id, signIns);

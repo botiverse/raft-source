@@ -1,25 +1,24 @@
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
 import pg from "pg";
 import { test } from "vitest";
 import { parkInviteRowsAfterStarts } from "../test/externalInviteFixture";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
-import { channelConversionJobs, channelExternalInvites, channels, featureFlagRules, featureFlags, jointChannelServers, serverMembers, servers, users } from "../db/schema";
+import { channelConversionJobs, channelExternalInvites, channels, jointChannelServers, serverMembers, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import { acceptJointChannelInvite, acceptJointChannelInvites, archiveChannel, JointChannelArchivedError, updateChannel, createChannel, createJointChannelInvite, disconnectJointChannel, resendPendingJointChannelInvites } from "./channelService";
 import { withLockedChannelActorCapabilities, withLockedChannelActorCapability } from "../lib/channelActorPermissions";
-import { cancelChannelConversionJob, ChannelConversionError, CHANNEL_CONVERSION_ONLINE_START_BUDGET_MS, finishOnlineMoveSwitch, runChannelConversionJob, runOnlineMoveJob, runOnlineSwitchedCleanupBatch, startChannelToJointConversion } from "./channelConversionService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
+import { cancelChannelConversionJob, ChannelConversionError, CHANNEL_CONVERSION_ONLINE_START_BUDGET_MS, finishOnlineMoveSwitch, runOnlineMoveJob, runOnlineSwitchedCleanupBatch, startChannelToJointConversion } from "./channelConversionService";
 import { createMessage } from "./messageService";
 import { acceptExternalInviteAsGuest, ExternalInviteAcceptError } from "./externalInviteService";
 import { __setExternalConnectSettleBarrierForTests, advanceExternalConnect, approveServerConnectRequest, connectServerWithInvite, ExternalConnectError, requestServerConnectApproval } from "./externalInviteConnectService";
 import { cleanJointMembershipDepartureBatch, type JointMembershipDepartureId } from "./jointMembershipDeparture";
 import { createServer } from "./serverService";
+import { runConversionJobToEnd } from "../test/onlineMoveFixture";
 
 // Connecting a server with an external invite against what races it
 // (#wg-rbac:#16, P2a-3, Cody). PGlite runs one transaction at a time; real PG
@@ -138,8 +137,8 @@ async function seedInvite(host: Host, channelId: string, email: string) {
 
 async function jointChannel(host: Host) {
   const channel = await host.channel();
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channel.id, createdByUserId: host.owner.id });
-  assert.equal((await runChannelConversionJob(job.id)).status, "done");
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: channel.id, createdByUserId: host.owner.id, mode: "fenced" });
+  assert.equal((await runConversionJobToEnd(job.id)).status, "done");
   return channel;
 }
 
@@ -175,7 +174,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "external-connect-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       installQueryPauseHook();
@@ -345,7 +344,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         const reserved = await connectServerWithInvite(invite.token, connector.id, target.server.id);
         assert.equal(reserved.state, "connecting");
         if (reserved.state !== "connecting") return;
-        assert.equal((await runChannelConversionJob(reserved.conversionJobId)).status, "done");
+        assert.equal((await runConversionJobToEnd(reserved.conversionJobId)).status, "done");
         assert.equal((await inviteStatus(invite.id)).connectPhase, "connection");
 
         await park(invite.id);
@@ -458,6 +457,8 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         const first = await connectServerWithInvite(invite.token, connector.id, target.server.id);
         if (first.state !== "connecting") throw new Error("expected a reservation");
         await cancelChannelConversionJob(first.conversionJobId);
+        // An online move's cancel runs it back before the job is canceled.
+        assert.equal((await runConversionJobToEnd(first.conversionJobId)).status, "canceled");
         let resume!: () => void;
         const paused = new Promise<void>((resolve) => { resume = resolve; });
         let reached!: () => void;
@@ -484,7 +485,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
             "the stale worker reset the new reservation",
           );
           const [job] = await getDb().select().from(channelConversionJobs).where(eq(channelConversionJobs.id, second.conversionJobId));
-          assert.equal(job?.status, "pending");
+          assert.equal(job?.status, "running", "the new reservation's online move, untouched");
           assert.equal(job?.externalConnectGeneration, reserved.connectGeneration);
         } finally {
           __setExternalConnectSettleBarrierForTests(null);
@@ -793,7 +794,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
 );
 
 test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
-  "a connect on the online move (external_connect_online_move_v1): its whole reservation is bounded by the online start's budget against a held connecting server row or admission lock, a writer to the channel waits no longer than that, and the worker's connection and the cleanup after the switch both commit in either order",
+  "a connect on the online move: its whole reservation is bounded by the online start's budget against a held connecting server row or admission lock, a writer to the channel waits no longer than that, and the worker's connection and the cleanup after the switch both commit in either order",
   async () => {
     assert.ok(REAL_PG_URL, `${REAL_PG_URL_ENV} is required`);
     const databaseName = `slock_external_connect_online_${process.pid}_${randomBytes(4).toString("hex")}`;
@@ -807,7 +808,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       setupPool = new pg.Pool({ connectionString: testUrl, application_name: "external-connect-online-setup", max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       installQueryPauseHook();
@@ -816,10 +817,6 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
 
       const onlineHost = async (label: string) => {
         const host = await seedServer(label);
-        for (const key of [CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, EXTERNAL_CONNECT_ONLINE_MOVE_FEATURE_FLAG_KEY]) {
-          await getDb().insert(featureFlags).values({ key, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: key }).onConflictDoNothing();
-          await getDb().insert(featureFlagRules).values({ flagKey: key, stage: "server", decision: "allow", values: [host.server.id] });
-        }
         const room = await host.channel();
         await createMessage(room.id, "user", host.owner.id, "history");
         const connector = await seedUser(`${label}-connector`);

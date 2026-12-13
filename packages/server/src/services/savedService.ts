@@ -1,8 +1,12 @@
+import { visibleAfterPersonalHides } from "./personalMessageVisibility";
+import { projectInlineQuoteContent } from "@botiverse/raft-shared";
+import { attachResolvedInlineQuotesForViewer } from "./quoteReplyService";
 import { eq, and, asc, desc, gt, lte, sql, inArray, isNull, type SQL } from "drizzle-orm";
 import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import { getDb } from "../db/index";
 import { historyLimitedPreview } from "./historyPreview";
 import { getActorServerRoleInServer } from "../lib/actorPermissions";
+import { resolveHumanChannelMemberSql, type HumanChannelMemberSql } from "./humanChannelMembership";
 import * as channelService from "./channelService";
 import {
   userSaved,
@@ -10,7 +14,6 @@ import {
   channels,
   users,
   agents,
-  channelHumans,
   jointChannels,
   jointChannelServers,
   externalMessageAuthorFacts,
@@ -49,6 +52,64 @@ async function guestReadableRootIds(userId: string, serverId: string): Promise<s
 function savedRootInSql(allowed: readonly string[], rootIdSql: SQL) {
   if (allowed.length === 0) return sql`FALSE`;
   return sql`${rootIdSql} IN (${sql.join(allowed.map((id) => sql`${id}::uuid`), sql`, `)})`;
+}
+
+type SavedChannelRef = { id: AnyPgColumn; type: AnyPgColumn; deletedAt: AnyPgColumn };
+
+/**
+ * A storage channel's type as `serverId` sees it. A joint's canonical storage
+ * (a joint channel's, or a joint thread's or task conversation's) is seen only
+ * through this server's active projection `local` (a `joint` copy, or a
+ * thread/task face), and has no type without one: its own row says `channel`,
+ * which must never read as a public channel.
+ */
+function savedSeenTypeSql(storage: SavedChannelRef, local: SavedChannelRef) {
+  return sql<string | null>`CASE
+    WHEN EXISTS (SELECT 1 FROM joint_channels saved_seen_joint WHERE saved_seen_joint.canonical_channel_id = ${storage.id})
+    THEN ${local.type}
+    ELSE ${storage.type}
+  END`;
+}
+
+/**
+ * The saved row's root on this server: its own channel (a joint message's
+ * copy here), or for a thread/task message the channel it hangs off (a joint
+ * thread's or task's: the parent joint's copy here, `parentLocal`), and
+ * whether `userId` may see it: a public channel, or a member
+ * (resolveHumanChannelMemberSql: channel_humans for private/dm, J for joint).
+ */
+function savedRootSql(
+  input: {
+    channel: SavedChannelRef;
+    local: SavedChannelRef;
+    parent: SavedChannelRef;
+    parentLocal: SavedChannelRef;
+  },
+  member: HumanChannelMemberSql,
+  userId: string,
+) {
+  const { channel, local, parent, parentLocal } = input;
+  const ownType = savedSeenTypeSql(channel, local);
+  const ownId = sql`COALESCE(${local.id}, ${channel.id})`;
+  const parentType = savedSeenTypeSql(parent, parentLocal);
+  const parentId = sql`COALESCE(${parentLocal.id}, ${parent.id})`;
+  const isSub = sql`${ownType} IN ('thread', 'task')`;
+  const user = sql`${userId}::uuid`;
+  return {
+    id: sql`CASE WHEN ${isSub} THEN ${parentId} ELSE ${ownId} END`,
+    visible: sql`(CASE
+      WHEN ${isSub} THEN (
+        COALESCE(${parentLocal.deletedAt}, ${parent.deletedAt}) IS NULL
+        AND (${parentType} = 'channel' OR ${member({ id: parentId, type: parentType }, user)})
+      )
+      ELSE (${ownType} = 'channel' OR ${member({ id: ownId, type: ownType }, user)})
+    END) IS TRUE`,
+  };
+}
+
+/** One server's saved-row membership rule (resolveHumanChannelMemberSql), resolved once per read. */
+function savedMemberSql(serverId: string) {
+  return resolveHumanChannelMemberSql({ serverId });
 }
 
 /**
@@ -152,11 +213,14 @@ export async function isSaved(userId: string, messageId: string): Promise<boolea
 export async function canSaveMessage(userId: string, serverId: string, messageId: string): Promise<boolean> {
   const db = getDb();
   const guestRoots = await guestReadableRootIds(userId, serverId);
+  const member = await savedMemberSql(serverId);
   const parentMessages = alias(messages, "saved_can_parent_messages");
   const parentChannels = alias(channels, "saved_can_parent_channels");
+  const parentJointChannels = alias(jointChannels, "saved_can_parent_joint_channels");
+  const parentJointServers = alias(jointChannelServers, "saved_can_parent_joint_servers");
+  const parentLocalChannels = alias(channels, "saved_can_parent_local_channels");
   const localChannels = alias(channels, "saved_can_local_channels");
-  const directChannelHumans = alias(channelHumans, "saved_can_direct_channel_humans");
-  const parentChannelHumans = alias(channelHumans, "saved_can_parent_channel_humans");
+  const root = savedRootSql({ channel: channels, local: localChannels, parent: parentChannels, parentLocal: parentLocalChannels }, member, userId);
   const rows = await db
     .select({ messageId: messages.id })
     .from(messages)
@@ -173,34 +237,23 @@ export async function canSaveMessage(userId: string, serverId: string, messageId
     .leftJoin(localChannels, eq(localChannels.id, jointChannelServers.localChannelId))
     .leftJoin(parentMessages, eq(parentMessages.id, channels.parentMessageId))
     .leftJoin(parentChannels, savedParentChannelJoin(parentChannels, parentMessages))
-    .leftJoin(directChannelHumans, and(sql`${directChannelHumans.channelId} = COALESCE(${localChannels.id}, ${channels.id})`, eq(directChannelHumans.userId, userId)))
-    .leftJoin(parentChannelHumans, and(eq(parentChannelHumans.channelId, parentChannels.id), eq(parentChannelHumans.userId, userId)))
+    .leftJoin(parentJointChannels, and(
+      eq(parentJointChannels.canonicalChannelId, parentChannels.id),
+      eq(parentJointChannels.status, "active"),
+    ))
+    .leftJoin(parentJointServers, and(
+      eq(parentJointServers.jointChannelId, parentJointChannels.id),
+      eq(parentJointServers.serverId, serverId),
+      eq(parentJointServers.status, "active"),
+    ))
+    .leftJoin(parentLocalChannels, eq(parentLocalChannels.id, parentJointServers.localChannelId))
     .where(and(
+      visibleAfterPersonalHides(userId, messages.id),
       eq(messages.id, messageId),
       sql`(${channels.serverId} = ${serverId} OR ${jointChannelServers.serverId} = ${serverId})`,
       sql`${channels.deletedAt} IS NULL`,
-      guestRoots ? savedRootInSql(guestRoots, sql`CASE
-        WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN ${parentChannels.id}
-        ELSE COALESCE(${localChannels.id}, ${channels.id})
-      END`) : undefined,
-      sql`(
-        COALESCE(${localChannels.type}, ${channels.type}) = 'channel'
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('private', 'joint', 'dm')
-          AND ${directChannelHumans.userId} IS NOT NULL
-        )
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task')
-          AND ${parentChannels.deletedAt} IS NULL
-          AND (
-            ${parentChannels.type} = 'channel'
-            OR (
-              ${parentChannels.type} IN ('private', 'joint', 'dm')
-              AND ${parentChannelHumans.userId} IS NOT NULL
-            )
-          )
-        )
-      )`,
+      guestRoots ? savedRootInSql(guestRoots, root.id) : undefined,
+      root.visible,
     ))
     .limit(1);
   return rows.length > 0;
@@ -248,6 +301,7 @@ export async function listSaved(userId: string, serverId: string, opts?: {
 }): Promise<SavedEntry[]> {
   const db = getDb();
   const guestRoots = await guestReadableRootIds(userId, serverId);
+  const member = await savedMemberSql(serverId);
   const limit = opts?.limit ?? 50;
   const offset = opts?.offset ?? 0;
   const parentMessages = alias(messages, "saved_parent_messages");
@@ -256,8 +310,7 @@ export async function listSaved(userId: string, serverId: string, opts?: {
   const parentJointServers = alias(jointChannelServers, "saved_parent_joint_servers");
   const parentLocalChannels = alias(channels, "saved_parent_local_channels");
   const localChannels = alias(channels, "saved_local_channels");
-  const directChannelHumans = alias(channelHumans, "saved_direct_channel_humans");
-  const parentChannelHumans = alias(channelHumans, "saved_parent_channel_humans");
+  const root = savedRootSql({ channel: channels, local: localChannels, parent: parentChannels, parentLocal: parentLocalChannels }, member, userId);
   const savedSenderUsers = alias(users, "saved_sender_users");
   const savedSenderAgents = alias(agents, "saved_sender_agents");
   const savedExternalAuthors = alias(externalMessageAuthorFacts, "saved_external_authors");
@@ -301,7 +354,7 @@ export async function listSaved(userId: string, serverId: string, opts?: {
         THEN COALESCE(${parentLocalChannels.type}, ${parentChannels.type})
         ELSE NULL
       END`,
-      parentMessagePreview: parentMessages.content,
+      parentMessagePreview: sql<string | null>`CASE WHEN ${visibleAfterPersonalHides(userId, parentMessages.id)} THEN ${parentMessages.content} END`,
       parentMessageCreatedAt: parentMessages.createdAt,
       parentMessageSenderType: parentMessages.senderType,
       parentMessageSenderId: parentMessages.senderId,
@@ -340,11 +393,6 @@ export async function listSaved(userId: string, serverId: string, opts?: {
       eq(parentJointServers.status, "active"),
     ))
     .leftJoin(parentLocalChannels, eq(parentLocalChannels.id, parentJointServers.localChannelId))
-    .leftJoin(directChannelHumans, and(sql`${directChannelHumans.channelId} = COALESCE(${localChannels.id}, ${channels.id})`, eq(directChannelHumans.userId, userId)))
-    .leftJoin(parentChannelHumans, and(
-      sql`${parentChannelHumans.channelId} = COALESCE(${parentLocalChannels.id}, ${parentChannels.id})`,
-      eq(parentChannelHumans.userId, userId),
-    ))
     .leftJoin(savedSenderUsers, and(
       sql`${messages.senderType} = 'user'`,
       sql`${savedSenderUsers.id}::text = ${messages.senderId}`,
@@ -360,6 +408,7 @@ export async function listSaved(userId: string, serverId: string, opts?: {
     .leftJoin(savedExternalAvatars, eq(savedExternalAvatars.id, savedExternalAuthors.avatarArtifactId))
     .leftJoin(savedTasks, and(sql`${channels.type} = 'task'`, eq(savedTasks.id, channels.taskId)))
     .where(and(
+      visibleAfterPersonalHides(userId, messages.id),
       eq(userSaved.userId, userId),
       eq(userSaved.serverId, serverId),
       sql`(${channels.serverId} = ${serverId} OR ${jointChannelServers.serverId} = ${serverId})`,
@@ -370,42 +419,19 @@ export async function listSaved(userId: string, serverId: string, opts?: {
         ? opts.history.side === "inside" ? gt(messages.createdAt, opts.history.cutoff) : lte(messages.createdAt, opts.history.cutoff)
         : undefined,
       opts?.channelId
-        ? sql`CASE
-            WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN COALESCE(${parentLocalChannels.id}, ${parentChannels.id})
-            ELSE COALESCE(${localChannels.id}, ${channels.id})
-          END = ${opts.channelId}::uuid`
+        ? sql`${root.id} = ${opts.channelId}::uuid`
         : undefined,
-      guestRoots ? savedRootInSql(guestRoots, sql`CASE
-        WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN COALESCE(${parentLocalChannels.id}, ${parentChannels.id})
-        ELSE COALESCE(${localChannels.id}, ${channels.id})
-      END`) : undefined,
+      guestRoots ? savedRootInSql(guestRoots, root.id) : undefined,
       searchPattern
         ? sql`(
             COALESCE(${localChannels.name}, ${channels.name}) ILIKE ${searchPattern}
             OR COALESCE(${parentLocalChannels.name}, ${parentChannels.name}) ILIKE ${searchPattern}
-            OR (${historyCutoff ? sql`${parentMessages.createdAt} > ${historyCutoff}` : sql`true`} AND COALESCE(${parentMessages.content}, '') ILIKE ${searchPattern})
+            OR (${historyCutoff ? sql`${parentMessages.createdAt} > ${historyCutoff}` : sql`true`} AND ${visibleAfterPersonalHides(userId, parentMessages.id)} AND COALESCE(${parentMessages.content}, '') ILIKE ${searchPattern})
             OR ${messages.content} ILIKE ${searchPattern}
             OR COALESCE(${savedExternalAuthors.displayName}, ${savedSenderUsers.displayName}, ${savedSenderUsers.name}, ${savedSenderAgents.displayName}, ${savedSenderAgents.name}, '') ILIKE ${searchPattern}
           )`
         : undefined,
-      sql`(
-        COALESCE(${localChannels.type}, ${channels.type}) = 'channel'
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('private', 'joint', 'dm')
-          AND ${directChannelHumans.userId} IS NOT NULL
-        )
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task')
-          AND COALESCE(${parentLocalChannels.deletedAt}, ${parentChannels.deletedAt}) IS NULL
-          AND (
-            COALESCE(${parentLocalChannels.type}, ${parentChannels.type}) = 'channel'
-            OR (
-              COALESCE(${parentLocalChannels.type}, ${parentChannels.type}) IN ('private', 'joint', 'dm')
-              AND ${parentChannelHumans.userId} IS NOT NULL
-            )
-          )
-        )
-      )`,
+      root.visible,
     ))
     .orderBy(
       opts?.sort === "asc" ? asc(userSaved.createdAt) : desc(userSaved.createdAt),
@@ -418,7 +444,8 @@ export async function listSaved(userId: string, serverId: string, opts?: {
     throw new Error("External projection saved row is missing immutable author fact");
   }
 
-  return rows.map(r => {
+  const projected = await attachResolvedInlineQuotesForViewer(rows.map(row => ({ ...row, id: row.messageId })), { userId, serverId, historyCutoff });
+  return projected.map(r => {
     return {
       messageId: r.messageId,
       channelId: r.channelId,
@@ -439,7 +466,7 @@ export async function listSaved(userId: string, serverId: string, opts?: {
       // Activity and search show it, never its full text.
       parentMessagePreview: historyCutoff && r.parentMessageCreatedAt && r.parentMessageCreatedAt <= historyCutoff
         ? historyLimitedPreview(r.parentMessagePreview)
-        : r.parentMessagePreview ?? null,
+        : r.parentMessagePreview ? projectInlineQuoteContent(r.parentMessagePreview) : null,
       parentMessageSenderType: r.parentMessageSenderType ?? null,
       parentMessageSenderId: r.parentMessageSenderId ?? null,
       replyCount: r.replyCount,
@@ -462,14 +489,14 @@ export async function countSaved(userId: string, serverId: string, opts?: {
 }): Promise<number> {
   const db = getDb();
   const guestRoots = await guestReadableRootIds(userId, serverId);
+  const member = await savedMemberSql(serverId);
   const parentMessages = alias(messages, "saved_count_parent_messages");
   const parentChannels = alias(channels, "saved_count_parent_channels");
   const parentJointChannels = alias(jointChannels, "saved_count_parent_joint_channels");
   const parentJointServers = alias(jointChannelServers, "saved_count_parent_joint_servers");
   const parentLocalChannels = alias(channels, "saved_count_parent_local_channels");
   const localChannels = alias(channels, "saved_count_local_channels");
-  const directChannelHumans = alias(channelHumans, "saved_count_direct_channel_humans");
-  const parentChannelHumans = alias(channelHumans, "saved_count_parent_channel_humans");
+  const root = savedRootSql({ channel: channels, local: localChannels, parent: parentChannels, parentLocal: parentLocalChannels }, member, userId);
   const savedSenderUsers = alias(users, "saved_count_sender_users");
   const savedSenderAgents = alias(agents, "saved_count_sender_agents");
   const savedExternalAuthors = alias(externalMessageAuthorFacts, "saved_count_external_authors");
@@ -501,11 +528,6 @@ export async function countSaved(userId: string, serverId: string, opts?: {
       eq(parentJointServers.status, "active"),
     ))
     .leftJoin(parentLocalChannels, eq(parentLocalChannels.id, parentJointServers.localChannelId))
-    .leftJoin(directChannelHumans, and(sql`${directChannelHumans.channelId} = COALESCE(${localChannels.id}, ${channels.id})`, eq(directChannelHumans.userId, userId)))
-    .leftJoin(parentChannelHumans, and(
-      sql`${parentChannelHumans.channelId} = COALESCE(${parentLocalChannels.id}, ${parentChannels.id})`,
-      eq(parentChannelHumans.userId, userId),
-    ))
     .leftJoin(savedSenderUsers, and(
       sql`${messages.senderType} = 'user'`,
       sql`${savedSenderUsers.id}::text = ${messages.senderId}`,
@@ -519,6 +541,7 @@ export async function countSaved(userId: string, serverId: string, opts?: {
       eq(savedExternalAuthors.messageId, messages.id),
     ))
     .where(and(
+      visibleAfterPersonalHides(userId, messages.id),
       eq(userSaved.userId, userId),
       eq(userSaved.serverId, serverId),
       sql`(${channels.serverId} = ${serverId} OR ${jointChannelServers.serverId} = ${serverId})`,
@@ -527,42 +550,19 @@ export async function countSaved(userId: string, serverId: string, opts?: {
         ? opts.history.side === "inside" ? gt(messages.createdAt, opts.history.cutoff) : lte(messages.createdAt, opts.history.cutoff)
         : undefined,
       opts?.channelId
-        ? sql`CASE
-            WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN COALESCE(${parentLocalChannels.id}, ${parentChannels.id})
-            ELSE COALESCE(${localChannels.id}, ${channels.id})
-          END = ${opts.channelId}::uuid`
+        ? sql`${root.id} = ${opts.channelId}::uuid`
         : undefined,
-      guestRoots ? savedRootInSql(guestRoots, sql`CASE
-        WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN COALESCE(${parentLocalChannels.id}, ${parentChannels.id})
-        ELSE COALESCE(${localChannels.id}, ${channels.id})
-      END`) : undefined,
+      guestRoots ? savedRootInSql(guestRoots, root.id) : undefined,
       searchPattern
         ? sql`(
             COALESCE(${localChannels.name}, ${channels.name}) ILIKE ${searchPattern}
             OR COALESCE(${parentLocalChannels.name}, ${parentChannels.name}) ILIKE ${searchPattern}
-            OR (${opts?.history ? sql`${parentMessages.createdAt} > ${opts.history.cutoff}` : sql`true`} AND COALESCE(${parentMessages.content}, '') ILIKE ${searchPattern})
+            OR (${opts?.history ? sql`${parentMessages.createdAt} > ${opts.history.cutoff}` : sql`true`} AND ${visibleAfterPersonalHides(userId, parentMessages.id)} AND COALESCE(${parentMessages.content}, '') ILIKE ${searchPattern})
             OR ${messages.content} ILIKE ${searchPattern}
             OR COALESCE(${savedExternalAuthors.displayName}, ${savedSenderUsers.displayName}, ${savedSenderUsers.name}, ${savedSenderAgents.displayName}, ${savedSenderAgents.name}, '') ILIKE ${searchPattern}
           )`
         : undefined,
-      sql`(
-        COALESCE(${localChannels.type}, ${channels.type}) = 'channel'
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('private', 'joint', 'dm')
-          AND ${directChannelHumans.userId} IS NOT NULL
-        )
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task')
-          AND COALESCE(${parentLocalChannels.deletedAt}, ${parentChannels.deletedAt}) IS NULL
-          AND (
-            COALESCE(${parentLocalChannels.type}, ${parentChannels.type}) = 'channel'
-            OR (
-              COALESCE(${parentLocalChannels.type}, ${parentChannels.type}) IN ('private', 'joint', 'dm')
-              AND ${parentChannelHumans.userId} IS NOT NULL
-            )
-          )
-        )
-      )`,
+      root.visible,
     ));
   return row?.count ?? 0;
 }
@@ -572,11 +572,14 @@ export async function getSavedMessageIds(userId: string, serverId: string, messa
   if (messageIds.length === 0) return new Set();
   const db = getDb();
   const guestRoots = await guestReadableRootIds(userId, serverId);
+  const member = await savedMemberSql(serverId);
   const parentMessages = alias(messages, "saved_check_parent_messages");
   const parentChannels = alias(channels, "saved_check_parent_channels");
+  const parentJointChannels = alias(jointChannels, "saved_check_parent_joint_channels");
+  const parentJointServers = alias(jointChannelServers, "saved_check_parent_joint_servers");
+  const parentLocalChannels = alias(channels, "saved_check_parent_local_channels");
   const localChannels = alias(channels, "saved_check_local_channels");
-  const directChannelHumans = alias(channelHumans, "saved_check_direct_channel_humans");
-  const parentChannelHumans = alias(channelHumans, "saved_check_parent_channel_humans");
+  const root = savedRootSql({ channel: channels, local: localChannels, parent: parentChannels, parentLocal: parentLocalChannels }, member, userId);
   const rows = await db.select({ messageId: userSaved.messageId })
     .from(userSaved)
     .innerJoin(messages, eq(userSaved.messageId, messages.id))
@@ -593,36 +596,25 @@ export async function getSavedMessageIds(userId: string, serverId: string, messa
     .leftJoin(localChannels, eq(localChannels.id, jointChannelServers.localChannelId))
     .leftJoin(parentMessages, eq(parentMessages.id, channels.parentMessageId))
     .leftJoin(parentChannels, savedParentChannelJoin(parentChannels, parentMessages))
-    .leftJoin(directChannelHumans, and(sql`${directChannelHumans.channelId} = COALESCE(${localChannels.id}, ${channels.id})`, eq(directChannelHumans.userId, userId)))
-    .leftJoin(parentChannelHumans, and(eq(parentChannelHumans.channelId, parentChannels.id), eq(parentChannelHumans.userId, userId)))
+    .leftJoin(parentJointChannels, and(
+      eq(parentJointChannels.canonicalChannelId, parentChannels.id),
+      eq(parentJointChannels.status, "active"),
+    ))
+    .leftJoin(parentJointServers, and(
+      eq(parentJointServers.jointChannelId, parentJointChannels.id),
+      eq(parentJointServers.serverId, serverId),
+      eq(parentJointServers.status, "active"),
+    ))
+    .leftJoin(parentLocalChannels, eq(parentLocalChannels.id, parentJointServers.localChannelId))
     .where(and(
+      visibleAfterPersonalHides(userId, messages.id),
       eq(userSaved.userId, userId),
       eq(userSaved.serverId, serverId),
       sql`(${channels.serverId} = ${serverId} OR ${jointChannelServers.serverId} = ${serverId})`,
       inArray(userSaved.messageId, messageIds),
       sql`${channels.deletedAt} IS NULL`,
-      guestRoots ? savedRootInSql(guestRoots, sql`CASE
-        WHEN COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task') THEN ${parentChannels.id}
-        ELSE COALESCE(${localChannels.id}, ${channels.id})
-      END`) : undefined,
-      sql`(
-        COALESCE(${localChannels.type}, ${channels.type}) = 'channel'
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('private', 'joint', 'dm')
-          AND ${directChannelHumans.userId} IS NOT NULL
-        )
-        OR (
-          COALESCE(${localChannels.type}, ${channels.type}) IN ('thread', 'task')
-          AND ${parentChannels.deletedAt} IS NULL
-          AND (
-            ${parentChannels.type} = 'channel'
-            OR (
-              ${parentChannels.type} IN ('private', 'joint', 'dm')
-              AND ${parentChannelHumans.userId} IS NOT NULL
-            )
-          )
-        )
-      )`,
+      guestRoots ? savedRootInSql(guestRoots, root.id) : undefined,
+      root.visible,
     ));
   return new Set(rows.map(r => r.messageId));
 }

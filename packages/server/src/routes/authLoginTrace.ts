@@ -12,7 +12,8 @@ import { addTraceEvent, getCurrentTraceContext } from "../tracing/semanticTrace"
  * rejected request can be correlated without changing the public error body.
  */
 export function recordEmailLoginRejectedTrace(
-  reason: EmailLoginRejectionReason,
+  // `user_suspended_tos`: the password verified on a Terms of Service suspension (403 account_suspended_tos).
+  reason: EmailLoginRejectionReason | "user_suspended_tos",
 ): string | undefined {
   addTraceEvent("auth.login.rejected", {
     event_kind: "auth_login",

@@ -1,3 +1,4 @@
+import { hiddenUserRooms } from "./personalMessageVisibility";
 import type { Server as SocketServer } from "socket.io";
 import type { messages } from "../db/schema";
 import { messageAudience, projectMessageSocketPayload, type MessageRealtimeTarget } from "./messageRealtimeEvents";
@@ -73,13 +74,15 @@ export function projectTaskMessageUpdated(
   return projectMessageSocketPayload(row, senderName);
 }
 
-export function emitTaskMessageUpdated(
+export async function emitTaskMessageUpdated(
   io: SocketServer,
   row: TaskMessageUpdateRow,
   senderName: string,
 ) {
+  const excludedRooms = await hiddenUserRooms(row.id);
+  const audience = excludedRooms.length ? io.except(excludedRooms) : io;
   // message-realtime-producer: task-message.updated.projector
-  io.to(`channel:${row.channelId}`).emit(
+  audience.to(`channel:${row.channelId}`).emit(
     "message:updated",
     projectTaskMessageUpdated(row, senderName),
   );

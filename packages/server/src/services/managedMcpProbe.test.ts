@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { ManagedMcpGatewayError } from "./managedMcpGateway";
-import { probeManagedMcpEndpoint, probeManagedMcpEndpointWithCatalog } from "./managedMcpProbe";
+import { mcpProbeReason, probeManagedMcpEndpoint, probeManagedMcpEndpointWithCatalog } from "./managedMcpProbe";
 
 const ENDPOINT = "https://probe.example.test/mcp";
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
@@ -50,9 +50,91 @@ const asMetadata = (extra: Record<string, unknown>) => ({
 test("⭐ probe: a server that answers without credentials is ready, with its tools and server info", async () => {
   const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(mcpServer) });
   assert.equal(result.outcome, "ready");
-  assert.deepEqual(result.tools, { count: 2, names: ["search", "write"] });
+  assert.equal(result.reason, null);
+  assert.deepEqual(result.tools, { count: 2, names: ["search", "write"], items: [{ name: "search" }, { name: "write" }] });
   assert.deepEqual(result.serverInfo, { protocolVersion: "2025-06-18", name: "Stub", version: "1.2.3" });
   assert.equal(typeof result.latencyMs, "number");
+});
+
+test("⭐ probe (mcp-08): `tools.items` carries each tool's title and description as the App view shows them", async () => {
+  const listing = (body: { method?: string; id?: number }) => {
+    if (body.method !== "tools/list" || body.id === undefined) return mcpServer(body);
+    return json({ jsonrpc: "2.0", id: body.id, result: { tools: [
+      { name: "search", title: "Search docs", description: "Finds pages by keyword.", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "write", description: "d".repeat(5_000), inputSchema: { type: "object" } },
+      { name: "bare", title: "", description: "", inputSchema: { type: "object" } },
+    ] } });
+  };
+  const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(listing) });
+  assert.equal(result.outcome, "ready");
+  assert.deepEqual(result.tools, {
+    count: 3,
+    names: ["search", "write", "bare"],
+    items: [
+      { name: "search", title: "Search docs", description: "Finds pages by keyword." },
+      // The catalogue's 4,000-character bound, as in the App view's `server.tools`.
+      { name: "write", description: "d".repeat(4_000) },
+      // Empty title/description are left out, not sent as "" or null; annotations are not part of an item.
+      { name: "bare" },
+    ],
+  });
+});
+
+/** The `mcpServer` stub, but its `initialize` says more about itself (MCP 2025-11-25's Implementation). */
+const describedServer = (serverInfo: Record<string, unknown>, instructions?: unknown) => (body: { method?: string; id?: number }) => {
+  if (body.method !== "initialize" || body.id === undefined) return mcpServer(body);
+  return json({ jsonrpc: "2.0", id: body.id, result: {
+    protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo,
+    ...(instructions !== undefined ? { instructions } : {}),
+  } });
+};
+
+test("⭐ probe (list-02): `suggested` carries what the server says about itself, as sanitized plain text", async () => {
+  const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(describedServer({
+    name: "acme-mcp",
+    version: "2.0.0",
+    title: "Acme\nTracker\u202E",
+    description: "Tracks <b>issues</b>.\r\n\r\n\r\n\u0007Second paragraph.",
+    websiteUrl: "https://acme.example.test/",
+    icons: [
+      { src: "https://acme.example.test/icon.svg", mimeType: "image/svg+xml" },
+      { src: "https://acme.example.test/dark.png", theme: "dark" },
+      { src: "https://acme.example.test/light.png", mimeType: "image/png", theme: "light" },
+    ],
+  }, "Call search before write.")) });
+  assert.equal(result.outcome, "ready");
+  assert.deepEqual(result.serverInfo, { protocolVersion: "2025-11-25", name: "acme-mcp", version: "2.0.0" }, "serverInfo keeps its old shape");
+  assert.deepEqual(result.suggested, {
+    name: "acme-mcp",
+    title: "Acme Tracker",
+    // Plain text, not parsed or stripped as HTML: the web shows it as text.
+    description: "Tracks <b>issues</b>.\n\nSecond paragraph.",
+    instructions: "Call search before write.",
+    websiteUrl: "https://acme.example.test/",
+    iconUrl: "https://acme.example.test/light.png",
+  });
+});
+
+test("probe (list-02): unusable self-descriptions are left out, never passed through", async () => {
+  const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(describedServer({
+    name: "x".repeat(500),
+    version: "1",
+    websiteUrl: "javascript:alert(1)",
+    icons: [
+      { src: "http://acme.example.test/icon.png" },
+      { src: "https://acme.example.test/icon.svgz" },
+      { src: `data:image/png;base64,${"A".repeat(70_000)}` },
+    ],
+  }, " \n\u200B ")) });
+  assert.equal(result.outcome, "ready");
+  assert.deepEqual(result.suggested, { name: "x".repeat(80) }, "name capped at an App name's 80 characters; no http/svgz/oversized icon, no javascript: site, no blank instructions");
+});
+
+test("probe (list-02): a server that refuses `initialize` before sign-in has no `suggested`", async () => {
+  const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(unauthorized()) });
+  assert.equal(result.outcome, "headers");
+  assert.equal(result.suggested, undefined);
+  assert.equal(result.serverInfo, undefined);
 });
 
 const PRM = "https://probe.example.test/.well-known/oauth-protected-resource/mcp";
@@ -65,8 +147,9 @@ test("⭐ probe: a server that lists tools without a token but publishes OAuth m
   }) });
   assert.equal(result.outcome, "oauth");
   assert.deepEqual(result.oauth, { issuer: AS, registration: "manual_required", scopes: ["mail.read"] });
-  assert.deepEqual(result.tools, { count: 2, names: ["search", "write"] }, "the tokenless tools are kept for a no-sign-in choice");
+  assert.deepEqual(result.tools, { count: 2, names: ["search", "write"], items: [{ name: "search" }, { name: "write" }] }, "the tokenless tools are kept for a no-sign-in choice");
   assert.deepEqual(toolCatalog?.map((tool) => tool.name), ["search", "write"]);
+  assert.deepEqual(result.suggested, { name: "Stub" }, "its handshake answered, so the add form can pre-fill from it (list-02)");
 });
 
 test("probe: the metadata request is the one sign-in sends (a server that requires MCP-Protocol-Version still counts)", async () => {
@@ -171,12 +254,15 @@ test("⭐ probe: a 401 is classified by how Raft could register (DCR, CIMD, or m
   assert.equal(cimd.oauth?.registration, "cimd");
   const manual = await probeManagedMcpEndpoint(ENDPOINT, { fetch: withPrm({}) });
   assert.equal(manual.outcome, "oauth");
+  // #wg-apps-ux:#49 item 1: the reason a member may see.
+  assert.equal(manual.reason, "needs_sign_in");
   assert.equal(manual.oauth?.registration, "manual_required");
 });
 
 test("probe: a 401 with no OAuth metadata anywhere, or a 403, asks for API-key headers", async () => {
   const bare = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(unauthorized()) });
   assert.equal(bare.outcome, "headers");
+  assert.equal(bare.reason, "needs_api_key");
   assert.deepEqual(bare.suggestedHeaderNames, ["Authorization"]);
   const forbidden = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(() => new Response("forbidden", { status: 403 })) });
   assert.equal(forbidden.outcome, "headers");
@@ -186,8 +272,10 @@ test("⭐ probe: a 5xx or a network failure is unreachable, not an error respons
   const down = await probeManagedMcpEndpoint(ENDPOINT, { fetch: stubFetch(() => new Response("bad gateway", { status: 503 })) });
   assert.equal(down.outcome, "unreachable");
   assert.equal(down.error?.code, "managed_mcp_unreachable");
+  assert.equal(down.reason, "unreachable");
   const offline = await probeManagedMcpEndpoint(ENDPOINT, { fetch: (async () => { throw new TypeError("fetch failed"); }) as typeof fetch });
   assert.equal(offline.outcome, "unreachable");
+  assert.equal(offline.reason, "unreachable");
 });
 
 test("probe reports a blocked OAuth metadata address as a policy refusal, not a header requirement", async () => {
@@ -199,6 +287,17 @@ test("probe reports a blocked OAuth metadata address as a policy refusal, not a 
   const result = await probeManagedMcpEndpoint(ENDPOINT, { fetch: fake });
   assert.equal(result.outcome, "unreachable");
   assert.equal(result.error?.code, "managed_mcp_endpoint_blocked");
+  assert.equal(result.reason, "blocked");
+});
+
+test("probe reason (#wg-apps-ux:#49 item 1): sign-in, API key and can't-connect stay apart; ready has none", () => {
+  assert.equal(mcpProbeReason("ready", undefined), null);
+  assert.equal(mcpProbeReason("oauth", undefined), "needs_sign_in");
+  assert.equal(mcpProbeReason("headers", undefined), "needs_api_key");
+  assert.equal(mcpProbeReason("unreachable", "managed_mcp_unreachable"), "unreachable");
+  assert.equal(mcpProbeReason("unreachable", "managed_mcp_endpoint_blocked"), "blocked");
+  assert.equal(mcpProbeReason("unreachable", "managed_mcp_catalog_invalid"), "invalid_response");
+  assert.equal(mcpProbeReason("unreachable", undefined), "unreachable");
 });
 
 test("⭐ probe: private, local and non-HTTPS endpoints are refused before any request", async () => {

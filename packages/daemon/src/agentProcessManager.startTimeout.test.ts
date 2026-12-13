@@ -17,9 +17,16 @@ import os from "node:os";
 import path from "node:path";
 import { asAxSurfaceText, BasicTracer, type MachineToServerMessage, type Tracer } from "@botiverse/raft-shared";
 import { LocalRotatingTraceSink } from "@botiverse/raft-trace-client";
+import type { Event as KimiSdkEvent, KimiHarness, Session as KimiSession } from "@botiverse/kimi-code-sdk";
 import { AgentProcessManager, runtimeStartTimeoutMs } from "./agentProcessManager";
 import { setDaemonFetchImplForTests } from "./daemonFetch";
-import type { ParsedEvent, RuntimeDriver } from "./drivers/index";
+import type { ParsedEvent, RuntimeDriver, RuntimeSession, SpawnContext } from "./drivers/index";
+import { KimiSdkDriver, KimiSdkRuntimeSession, type KimiSessionFactory } from "./drivers/kimi-sdk";
+import {
+  LAUNCH_RUNTIME_READINESS_TRANSITION_SPAN,
+  assertLaunchReadinessPairing,
+  type LaunchTransitionRow,
+} from "./launchPhaseTransition";
 import { promptConfig } from "./testing/promptFixture";
 import type { AgentLifecycleRecords } from "./agentLifecycleRecord";
 import { drainAgentManagerForTests } from "./testing/agentManagerTeardown";
@@ -147,10 +154,12 @@ test("runtimes whose first event waits for the model's first token get 10 minute
     assert.equal(runtimeStartTimeoutMs("opencode"), 10 * 60_000);
     assert.equal(runtimeStartTimeoutMs("grok"), 10 * 60_000);
     assert.equal(runtimeStartTimeoutMs("antigravity"), 10 * 60_000);
+    assert.equal(runtimeStartTimeoutMs("kimi-sdk"), 10 * 60_000);
     assert.equal(runtimeStartTimeoutMs("claude"), 2 * 60_000);
     assert.equal(runtimeStartTimeoutMs("gemini"), 2 * 60_000);
     process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = "45000";
     assert.equal(runtimeStartTimeoutMs("opencode"), 45_000);
+    assert.equal(runtimeStartTimeoutMs("kimi-sdk"), 45_000);
     assert.equal(runtimeStartTimeoutMs("claude"), 45_000);
   } finally {
     if (previous === undefined) delete process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
@@ -283,5 +292,334 @@ test("the turn span of a timed-out start carries the CLI version and why it fail
     assert.ok(!JSON.stringify(turns).includes("Too Many Requests"), "stderr text never reaches the trace");
   } finally {
     await rm(machineDir, { recursive: true, force: true });
+  }
+}, 15_000);
+
+function makeInProcessSessionDriver(options: {
+  id: string;
+  startupReadiness?: "first_event" | "initial_turn";
+  onStart?: (emit: (event: ParsedEvent) => void) => void;
+}) {
+  const sessions: Array<{ emit: (event: ParsedEvent) => void; stopped: boolean }> = [];
+  const driver: RuntimeDriver = {
+    id: options.id,
+    lifecycle: { kind: "persistent", stdin: "direct", inFlightWake: "steer" },
+    communication: { chat: "slock_cli", runtimeControl: "none" },
+    session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "does_not_stick" } as const,
+    model: { detectedModelsVerifiedAs: "suggestion_only" },
+    ...(options.startupReadiness ? { startupReadiness: options.startupReadiness } : {}),
+    supportsStdinNotification: true,
+    busyDeliveryMode: "direct",
+    supportsNativeStandingPrompt: true,
+    buildSystemPrompt: () => asAxSurfaceText("standing"),
+    createSession: () => {
+      const ee = new EventEmitter();
+      const handle = {
+        emit: (event: ParsedEvent) => { ee.emit("runtime_event", event); },
+        stopped: false,
+      };
+      sessions.push(handle);
+      let closed = false;
+      const runtimeSession: RuntimeSession = {
+        descriptor: {
+          transport: "sdk",
+          lifecycle: "sdk_session",
+          stdout: { channel: "diagnostic" },
+          input: { initial: "start", idle: "sdk_prompt", busy: "sdk_steer" },
+          readiness: "sdk_ready",
+          turnBoundary: "sdk_event",
+          startPolicy: "immediate",
+          inFlightWake: "steer",
+          busyDelivery: "direct",
+          postTurn: "keep_alive",
+        },
+        pid: undefined,
+        currentSessionId: "sess-inproc-1",
+        exitCode: null,
+        signalCode: null,
+        get closed() { return closed; },
+        isAlive: () => undefined,
+        on: (event, cb) => { ee.on(event, cb as (...args: unknown[]) => void); },
+        start: async () => {
+          options.onStart?.(handle.emit);
+          return { ok: true, acceptedAs: "prompt" };
+        },
+        send: () => ({ ok: true, acceptedAs: "steer" }),
+        stop: async () => {
+          handle.stopped = true;
+          if (!closed) {
+            closed = true;
+            ee.emit("exit", { code: 0, signal: "SIGTERM" });
+            ee.emit("close", { code: 0, signal: "SIGTERM" });
+          }
+        },
+      };
+      return runtimeSession;
+    },
+    spawn: async () => { throw new Error("in-process session only"); },
+    parseLine: () => [],
+    encodeStdinMessage: () => null,
+  };
+  return { driver, sessions };
+}
+
+test("#proj-runtime:#132: KimiSdkDriver + KimiSdkRuntimeSession use 10m initial_turn readiness so synchronous session_init and dropped turn lifecycle events do not bypass startup timeout", async () => {
+  const previousTimeout = process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
+  let machineDir: string | undefined;
+  let dataDir: string | undefined;
+  let manager: AgentProcessManager | undefined;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    if (url.includes("/internal/computer/runners/") && method === "POST") {
+      return Response.json({ apiKey: "sk_agent_kimi_timeout", credentialId: "kimi-timeout" }, { status: 201 });
+    }
+    if (url.includes("/internal/computer/runners/") && method === "DELETE") return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  });
+  setDaemonFetchImplForTests(fetch as never);
+
+  try {
+    machineDir = await mkdtemp(path.join(os.tmpdir(), "raft-kimi-timeout-"));
+    dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-kimi-timeout-data-"));
+    const sink = new LocalRotatingTraceSink({ machineDir, maxFileBytes: 4 * 1024 * 1024, maxFiles: 4 });
+    const sent: MachineToServerMessage[] = [];
+
+    type FakeKimiHandle = {
+      emit: (event: KimiSdkEvent) => void;
+      cancelled: boolean;
+      disposed: boolean;
+    };
+    const handles: FakeKimiHandle[] = [];
+    const sessionFactory: KimiSessionFactory = async (_ctx, sessionId) => {
+      const listeners = new Set<(event: KimiSdkEvent) => void>();
+      const handle: FakeKimiHandle = {
+        emit: (event) => {
+          for (const listener of listeners) listener(event);
+        },
+        cancelled: false,
+        disposed: false,
+      };
+      handles.push(handle);
+      const fakeSession = {
+        id: sessionId,
+        setApprovalHandler() {},
+        onEvent(listener: (event: KimiSdkEvent) => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+        // Never resolves on its own, mirroring a hung Moonshot upstream request.
+        prompt() {
+          return new Promise<void>(() => {});
+        },
+        steer() {
+          return Promise.resolve();
+        },
+        cancel() {
+          handle.cancelled = true;
+          return Promise.resolve();
+        },
+        dispose() {
+          handle.disposed = true;
+          return Promise.resolve();
+        },
+      } as unknown as KimiSession;
+      return {
+        harness: { close: () => Promise.resolve() } as unknown as KimiHarness,
+        session: fakeSession,
+        wrapperPath: path.join(dataDir!, "fake-raft-wrapper"),
+      };
+    };
+
+    class TestKimiSdkDriver extends KimiSdkDriver {
+      override createSession(ctx: SpawnContext): RuntimeSession {
+        return new KimiSdkRuntimeSession(ctx, () => {}, sessionFactory);
+      }
+    }
+    const driver = new TestKimiSdkDriver();
+    assert.equal(driver.startupReadiness, "initial_turn");
+
+    manager = new AgentProcessManager((msg) => sent.push(msg), "sk_machine_test", {
+      dataDir,
+      slockHome: dataDir,
+      runtimeSessionHomeDir: dataDir,
+      daemonVersion: "1.0.1-test",
+      computerVersion: "2.0.1-test",
+      serverUrl: "https://raft.example.test",
+      driverResolver: () => driver,
+      tracer: new BasicTracer({ sink }),
+    });
+
+    // 0. Default timeout when env is unset: Kimi SDK arms 10 minutes (model-first-token), not 2.
+    delete process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    try {
+      await manager.startAgent(
+        AGENT,
+        promptConfig({ name: "Jony", runtime: "kimi-sdk", model: "kimi-code/k3.1-pro-highspeed", sessionId: "sess-kimi-0" }),
+        undefined,
+        undefined,
+        undefined,
+        "launch-kimi-default-10m",
+      );
+      const delays = timers.mock.calls.map(([, ms]) => ms);
+      assert.ok(delays.includes(10 * 60_000), `kimi-sdk start timer armed for 10m; armed: ${delays.filter((ms) => typeof ms === "number" && ms >= 1_000).join(", ")}`);
+      assert.ok(!delays.includes(2 * 60_000), "kimi-sdk must not use the 2-minute default");
+    } finally {
+      timers.mockRestore();
+    }
+    await manager.stopAgent(AGENT);
+
+    // 1. Hung start: KimiSdkRuntimeSession.start() emits session_init synchronously, then dropped
+    //    turn lifecycle events arrive while prompt() hangs -> must NOT mark ready and must time out.
+    process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = String(START_TIMEOUT_MS);
+    await manager.startAgent(
+      AGENT,
+      promptConfig({ name: "Jony", runtime: "kimi-sdk", model: "kimi-code/k3.1-pro-highspeed", sessionId: "sess-kimi-1" }),
+      undefined,
+      undefined,
+      undefined,
+      "launch-kimi-hang",
+    );
+    const hangHandle = handles[1]!;
+    hangHandle.emit({ type: "turn.started", agentId: "main", sessionId: "sess-kimi-1", turnId: 1 } as unknown as KimiSdkEvent);
+    hangHandle.emit({ type: "turn.step.started", agentId: "main", sessionId: "sess-kimi-1", turnId: 1, step: 1 } as unknown as KimiSdkEvent);
+    hangHandle.emit({ type: "turn.step.retrying", agentId: "main", sessionId: "sess-kimi-1", turnId: 1, step: 1 } as unknown as KimiSdkEvent);
+
+    await waitUntil(
+      () => sent.some((m) => m.type === "agent:activity" && m.detailKind === "runtime_unavailable" && m.launchId === "launch-kimi-hang"),
+      "kimi-sdk startup timeout",
+    );
+    const failed = sent.find(
+      (m): m is Extract<MachineToServerMessage, { type: "agent:activity" }> =>
+        m.type === "agent:activity" && m.detailKind === "runtime_unavailable" && m.launchId === "launch-kimi-hang",
+    )!;
+    assert.equal(failed.spawnFailure?.reason, "runtime_start_timeout");
+    assert.equal(hangHandle.cancelled, true, "hung KimiSdkRuntimeSession was cancelled by startup timeout");
+    assert.equal(readyFrames(sent).length, 0, "session_init + dropped turn events never emitted agent:runtime:ready");
+
+    // 2. Healthy start: real model thinking.delta arrives after session_init -> ready and stays alive.
+    await manager.startAgent(
+      AGENT,
+      promptConfig({ name: "Jony", runtime: "kimi-sdk", model: "kimi-code/k3.1-pro-highspeed", sessionId: "sess-kimi-1" }),
+      undefined,
+      undefined,
+      undefined,
+      "launch-kimi-ok",
+    );
+    const okHandle = handles[2]!;
+    okHandle.emit({ type: "thinking.delta", agentId: "main", sessionId: "sess-kimi-1", delta: "checking" } as unknown as KimiSdkEvent);
+    await waitUntil(() => readyFrames(sent).some((f) => f.launchId === "launch-kimi-ok"), "kimi-sdk runtime ready");
+    await new Promise((resolve) => setTimeout(resolve, START_TIMEOUT_MS * 3));
+    assert.equal(okHandle.cancelled, false, "healthy KimiSdkRuntimeSession stays running past timeout");
+
+    const rows: LaunchTransitionRow[] = [];
+    for (const name of readdirSync(path.join(machineDir, "traces"))) {
+      for (const line of (await readFile(path.join(machineDir, "traces", name), "utf8")).split("\n").filter(Boolean)) {
+        const record = JSON.parse(line) as { name?: string; attrs?: Record<string, unknown> };
+        if (record.name === LAUNCH_RUNTIME_READINESS_TRANSITION_SPAN) {
+          rows.push({ name: record.name, attrs: record.attrs ?? {} });
+        }
+      }
+    }
+    assertLaunchReadinessPairing("kimi-sdk-startup-readiness", rows);
+    const stopClose = rows.find((r) => r.attrs.agent_launch_id === "launch-kimi-default-10m" && r.attrs.transition_kind === "close");
+    const hangClose = rows.find((r) => r.attrs.agent_launch_id === "launch-kimi-hang" && r.attrs.transition_kind === "close");
+    const okClose = rows.find((r) => r.attrs.agent_launch_id === "launch-kimi-ok" && r.attrs.transition_kind === "close");
+    assert.equal(stopClose?.attrs.close_result, "terminal");
+    assert.equal(hangClose?.attrs.close_result, "timeout");
+    assert.equal(okClose?.attrs.close_result, "advanced");
+  } finally {
+    try {
+      if (manager) {
+        await drainAgentManagerForTests(manager);
+        await manager.stopAll();
+      }
+    } finally {
+      fetch.mockRestore();
+      setDaemonFetchImplForTests(undefined);
+      if (previousTimeout === undefined) delete process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
+      else process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = previousTimeout;
+      if (dataDir) await rm(dataDir, { recursive: true, force: true });
+      if (machineDir) await rm(machineDir, { recursive: true, force: true });
+    }
+  }
+}, 15_000);
+
+test("#proj-runtime:#132: first_event driver that satisfies readiness synchronously in start() does not open an orphaned readiness transition", async () => {
+  const previousTimeout = process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
+  let machineDir: string | undefined;
+  let dataDir: string | undefined;
+  let manager: AgentProcessManager | undefined;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const url = String(input instanceof Request ? input.url : input);
+    const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+    if (url.includes("/internal/computer/runners/") && method === "POST") {
+      return Response.json({ apiKey: "sk_agent_sync_ready", credentialId: "sync-ready" }, { status: 201 });
+    }
+    if (url.includes("/internal/computer/runners/") && method === "DELETE") return new Response(null, { status: 204 });
+    throw new Error(`Unexpected request: ${method} ${url}`);
+  });
+  setDaemonFetchImplForTests(fetch as never);
+
+  try {
+    machineDir = await mkdtemp(path.join(os.tmpdir(), "raft-sync-ready-trace-"));
+    dataDir = await mkdtemp(path.join(os.tmpdir(), "raft-sync-ready-data-"));
+    const sink = new LocalRotatingTraceSink({ machineDir, maxFileBytes: 4 * 1024 * 1024, maxFiles: 4 });
+    process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = String(START_TIMEOUT_MS);
+    const sent: MachineToServerMessage[] = [];
+
+    const { driver } = makeInProcessSessionDriver({
+      id: "pi-sdk",
+      startupReadiness: "first_event",
+      onStart: (emit) => {
+        emit({ kind: "session_init", sessionId: "sess-inproc-1" });
+      },
+    });
+    manager = new AgentProcessManager((msg) => sent.push(msg), "sk_machine_test", {
+      dataDir,
+      slockHome: dataDir,
+      runtimeSessionHomeDir: dataDir,
+      daemonVersion: "1.0.1-test",
+      computerVersion: "2.0.1-test",
+      serverUrl: "https://raft.example.test",
+      driverResolver: () => driver,
+      tracer: new BasicTracer({ sink }),
+    });
+
+    await manager.startAgent(
+      AGENT,
+      promptConfig({ name: "PiAgent", runtime: "pi-sdk", model: "openai/gpt-5", sessionId: "sess-inproc-1" }),
+      undefined,
+      undefined,
+      undefined,
+      "launch-sync-ready",
+    );
+    assert.equal(readyFrames(sent).length, 1);
+
+    const rows: LaunchTransitionRow[] = [];
+    for (const name of readdirSync(path.join(machineDir, "traces"))) {
+      for (const line of (await readFile(path.join(machineDir, "traces", name), "utf8")).split("\n").filter(Boolean)) {
+        const record = JSON.parse(line) as { name?: string; attrs?: Record<string, unknown> };
+        if (record.name === LAUNCH_RUNTIME_READINESS_TRANSITION_SPAN) {
+          rows.push({ name: record.name, attrs: record.attrs ?? {} });
+        }
+      }
+    }
+    assert.equal(rows.length, 0, "no orphaned readiness wait enter emitted when already ready");
+  } finally {
+    try {
+      if (manager) {
+        await drainAgentManagerForTests(manager);
+        await manager.stopAll();
+      }
+    } finally {
+      fetch.mockRestore();
+      setDaemonFetchImplForTests(undefined);
+      if (previousTimeout === undefined) delete process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS;
+      else process.env.SLOCK_DAEMON_RUNTIME_START_TIMEOUT_MS = previousTimeout;
+      if (dataDir) await rm(dataDir, { recursive: true, force: true });
+      if (machineDir) await rm(machineDir, { recursive: true, force: true });
+    }
   }
 }, 15_000);

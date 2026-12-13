@@ -1,149 +1,41 @@
-import { Fragment } from "react";
 import { useIntl } from "react-intl";
-import { Card, Separator } from "@botiverse/raft-ui";
 
-import {
-  IDENTITY_SCOPE_GROUP_SUMMARY_ID,
-  OAUTH_SCOPE_PRESENTATION,
-  OAUTH_SCOPE_TIERS,
-  hasAgentInboundOAuthScope,
-  normalizeVisibleOAuthScopes,
-  scopeGroupLabelId,
-} from "../../lib/oauthScopePresentation";
-import type {
-  OAuthScopeTier,
-} from "../../lib/oauthScopePresentation";
+import { AppAccessLines } from "../../features/apps/InstalledAppPrivacy";
+import { appPrivacyRequestLines } from "../../features/apps/appPrivacyLines";
+import { hasAgentInboundOAuthScope } from "../../lib/oauthScopePresentation";
 
+/**
+ * What a Login with Raft request lets the App see, the same block on the web authorize page (/login-with-raft/setup)
+ * and in Raft Desktop's sheet (#wg-apps-ux:#22), drawn as the App detail's "What it can see in Raft"
+ * (InstalledAppPrivacy's AppAccessLines, as an add confirmation draws it): one ✓ line per requested login scope, in
+ * the order the request lists them (as the server accepted it) and in the detail's words (`openid` has none: signing
+ * in is the whole request), a scope this build has no line for on a line of its own by its raw name ("Another
+ * permission: …", never dropped or merged), then Messages and Files, "Can't see" unless the App's bot joins with
+ * this step (`sender`: the same "Also add @bot" value Install and continue sends). Flat: no box around it, nothing
+ * folded. Agent messaging, which needs Agent Login, says so under the lines.
+ */
 export default function RequestedScopeConsent({
   scopes,
+  sender = null,
   className = "mt-5",
-  intro = true,
 }: {
   scopes: readonly string[];
+  /** The bot that joins with this step ("Also add @bot" checked); null: none. */
+  sender?: { handle: string } | null;
   className?: string;
-  /** The sentence under the heading that says what the list is; a dialog that only has room for the list leaves it out. */
-  intro?: boolean;
 }) {
   const { formatMessage } = useIntl();
-  const visibleScopes = normalizeVisibleOAuthScopes(scopes);
-  const visibleScopeSet = new Set<string>(visibleScopes);
-  const unpresentedScopes = Array<string>();
-  for (const scope of scopes) {
-    const trimmed = scope.trim();
-    if (trimmed && !visibleScopeSet.has(trimmed) && !unpresentedScopes.includes(trimmed)) {
-      unpresentedScopes.push(trimmed);
-    }
-  }
-  const grouped = Object.fromEntries(OAUTH_SCOPE_TIERS.map((tier) => [
-    tier,
-    visibleScopes.filter((scope) => OAUTH_SCOPE_PRESENTATION[scope].tier === tier),
-  ])) as Record<OAuthScopeTier, typeof visibleScopes>;
-  const hasAgentInboundRequest = hasAgentInboundOAuthScope(visibleScopes);
-  // Use complete messages; clause order differs between languages.
-  const requestedAccessCopy = formatMessage({
-    id: unpresentedScopes.length > 0
-      ? "oauth.consent.introUnrecognized"
-      : visibleScopes.includes("agent:read") || visibleScopes.includes("agent_computer:read")
-        ? "oauth.consent.introAgentDirectory"
-        : visibleScopes.includes("app:read")
-          ? "oauth.consent.introAppDirectory"
-          : visibleScopes.includes("agent:voice")
-            ? "oauth.consent.introAgentVoice"
-            : hasAgentInboundRequest
-              ? "oauth.consent.introAgentMessaging"
-              : "oauth.consent.introIdentityOnly",
-  });
-
-  function renderEmptyRecognizedScopes() {
-    // Stryker disable next-line ConditionalExpression,EqualityOperator: covered by DOM tests; generated mutants hang tsx.
-    if (visibleScopes.length !== 0) return null;
-    return (
-      <div className="rounded-control bg-fill-muted px-3 py-2 text-footnote font-semibold text-foreground-muted">
-        {formatMessage({ id: "oauth.consent.noRecognizedScopes" })}
-      </div>
-    );
-  }
-
-  function renderTierScopes(tier: OAuthScopeTier) {
-    const tierScopes = grouped[tier];
-    // Stryker disable next-line ConditionalExpression: covered by DOM tests; generated mutants hang tsx.
-    if (tierScopes.length === 0) return null;
-    return (
-      <details key={tier} open={tier !== "identity"} className="rounded-control border border-line-hairline px-3 py-2">
-        <summary className="rounded-sticker text-callout font-bold text-foreground outline-none focus-visible:shadow-focus">
-          <span>{formatMessage({ id: scopeGroupLabelId(tier) })}</span>
-          {tier === "identity" ? (
-            <span className="font-normal text-foreground-muted">
-              {formatMessage({ id: IDENTITY_SCOPE_GROUP_SUMMARY_ID })}
-            </span>
-          ) : null}
-        </summary>
-        <div className="mt-2">
-          {tierScopes.map((scope) => {
-            const detail = OAUTH_SCOPE_PRESENTATION[scope];
-            return (
-              <Fragment key={scope}>
-              <Separator />
-              <div data-oauth-scope-row={scope} className="py-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <code className="break-all font-mono text-mono-meta font-bold text-foreground">{scope}</code>
-                </div>
-                <div className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: detail.copyId })}</div>
-              </div>
-              </Fragment>
-            );
-          })}
-        </div>
-      </details>
-    );
-  }
-
-  function renderAgentInboundNotice() {
-    // Stryker disable next-line BooleanLiteral,ConditionalExpression: covered by DOM tests; generated mutants hang tsx.
-    if (!hasAgentInboundRequest) return null;
-    return (
-      <div className="text-footnote font-semibold text-foreground-muted">
-        {/* ONE message. This was two English sentences concatenated in JSX, so a
-            translation could not reorder them or merge them into the single
-            sentence Chinese wants. */}
-        {formatMessage({ id: "oauth.consent.agentLoginRequiredNotice" })}
-      </div>
-    );
-  }
-
-  function renderUnpresentedScopes() {
-    // Stryker disable next-line ConditionalExpression,EqualityOperator: covered by DOM tests; generated mutants hang tsx.
-    if (unpresentedScopes.length === 0) return null;
-    return (
-      <div className="text-footnote font-semibold text-foreground-muted">
-        <span>{formatMessage({ id: "oauth.consent.unrecognizedScopes" })} </span>
-        <span className="inline-flex flex-wrap gap-1.5">
-          {unpresentedScopes.map((scope) => (
-            <code key={scope} className="break-all rounded-sticker bg-fill-muted px-1 font-mono text-mono-meta font-normal text-foreground">
-              {scope}
-            </code>
-          ))}
-        </span>
-      </div>
-    );
-  }
-
+  const requested = scopes.map((scope) => scope.trim()).filter(Boolean);
   return (
-    <div className={className} data-testid="login-with-raft-requested-scopes">
-      <div className="text-footnote font-bold text-foreground">
-        {formatMessage({ id: "oauth.consent.requestedAccess" })}
-      </div>
-      {intro ? (
-        <div className="mt-1 text-callout text-foreground-muted">
-          {requestedAccessCopy}
-        </div>
+    <section className={`stack-y-2 ${className}`.trim()} data-testid="login-with-raft-requested-scopes" aria-labelledby="login-with-raft-requested-scopes-title">
+      <h2 id="login-with-raft-requested-scopes-title" className="text-subhead font-semibold text-foreground">
+        {formatMessage({ id: "apps.detail.privacy.sees.title" })}
+      </h2>
+      <AppAccessLines sees={appPrivacyRequestLines(requested)} reads={null} sender={sender} />
+      {hasAgentInboundOAuthScope(requested) ? (
+        // ONE message: a translation can reorder or merge its sentences.
+        <p className="pt-1 text-callout text-foreground">{formatMessage({ id: "oauth.consent.agentLoginRequiredNotice" })}</p>
       ) : null}
-      <Card className={`${intro ? "mt-3" : "mt-1.5"} stack-y-3 p-3`}>
-        {renderEmptyRecognizedScopes()}
-        {OAUTH_SCOPE_TIERS.map(renderTierScopes)}
-        {renderAgentInboundNotice()}
-        {renderUnpresentedScopes()}
-      </Card>
-    </div>
+    </section>
   );
 }

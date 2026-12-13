@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef } from "react";
 import { createIntl } from "react-intl";
-import { afterEach } from "vitest";
+import { afterEach, vi } from "vitest";
+import { ToastProvider } from "@botiverse/raft-ui";
 import { asArtifactId } from "@botiverse/raft-shared";
-import type { ArtifactCard, ArtifactSettled } from "@botiverse/raft-shared";
+import type { ArtifactCard, ArtifactSettled, ArtifactViewerData, ArtifactWebSettleInput, ArtifactWebSettlement } from "@botiverse/raft-shared";
 
+import { ArtifactSettleOpenCommentsDialog } from "../src/apps/artifacts/ArtifactSettleOpenCommentsDialog";
 import { ArtifactStatusSection } from "../src/apps/artifacts/ArtifactSettledParts";
+import type { ArtifactDataSource } from "../src/apps/artifacts/artifactApi";
+import { setArtifactSourceForTests } from "../src/apps/artifacts/artifactSource";
+import { useArtifactSettle } from "../src/apps/artifacts/useArtifactSettle";
+import type { ArtifactSettleCommentsBridge } from "../src/apps/artifacts/useArtifactSettle";
 import type { ArtifactDashboardItem } from "../src/apps/artifacts/artifactDashboardItems";
 import { TestIntlProvider } from "./helpers/intl";
 import { readArtifactDashboardPrefs } from "../src/apps/artifacts/artifactDashboardPrefs";
@@ -184,6 +191,7 @@ test("words: the tag's who, when and version; a refusal by its code", () => {
 });
 
 afterEach(() => {
+  setArtifactSourceForTests(null);
   cleanup();
 });
 
@@ -254,4 +262,281 @@ test("ArtifactStatusSection renders hover/focus toggle pill for updaters and rea
   assert.ok(screen.queryByTestId("artifact-details-settle") === null);
   assert.ok(screen.getByTestId("artifact-settled-tag") !== null);
   assert.ok(screen.getByTestId("artifact-details-status-body").querySelector("p") !== null);
+});
+
+const SETTLE_ACTOR = { type: "user" as const, id: "u1", name: "alice", displayName: "Alice", avatarUrl: null };
+const SETTLE_DONE: ArtifactSettled = { by: SETTLE_ACTOR, at: "2026-12-10T07:00:00.000Z", version: 1 };
+
+function settleViewerData(): ArtifactViewerData {
+  const id = asArtifactId("pt_open_comments");
+  return {
+    card: {
+      id,
+      url: `https://app.raft.build/artifacts/${id}`,
+      title: "Proposal",
+      description: null,
+      kind: "markdown",
+      facts: { sizeBytes: 120, fileCount: 1 },
+      preview: { kind: "none" },
+      version: 1,
+      pinned: false,
+      latestVersion: 1,
+      author: SETTLE_ACTOR,
+      createdAt: "2026-12-10T06:00:00.000Z",
+      updatedAt: "2026-12-10T06:00:00.000Z",
+      commentCount: 3,
+      home: { kind: "server" },
+      settled: null,
+      reopened: null,
+    },
+    files: [{ path: "doc.md", kind: "markdown", sizeBytes: 120, entry: true }],
+    versions: [{ number: 1, entry: "doc.md", title: "Proposal", note: null, fileCount: 1, sizeBytes: 120, publisher: SETTLE_ACTOR, createdAt: "2026-12-10T06:00:00.000Z", current: true }],
+    capabilities: { publish: true, comment: true, changeHome: true, unpublish: false, narrowHome: false, delete: true },
+    viewer: SETTLE_ACTOR,
+    following: true,
+    savedFrom: null,
+    origin: null,
+    originalHome: null,
+  };
+}
+
+function fakeSettleSource(setSettled: NonNullable<ArtifactDataSource["setSettled"]>): ArtifactDataSource {
+  return {
+    kind: "api",
+    setSettled,
+    viewer: vi.fn(async () => ({ status: "ok" as const, data: settleViewerData() })),
+  } as unknown as ArtifactDataSource;
+}
+
+test("open-comments dialog (#516): with canResolveAll shows choice title, unchecked checkbox, Show comments and Settle", () => {
+  const settled: boolean[] = [];
+  const showed: number[] = [];
+  const prompt = { openThreadCount: 3, canResolveAll: true, error: null };
+  const onClose = () => {};
+  const onShowComments = () => { showed.push(1); };
+  const onSettle = (resolveAll: boolean) => { settled.push(resolveAll); };
+  render(
+    <TestIntlProvider locale="en">
+      <ArtifactSettleOpenCommentsDialog
+        prompt={prompt}
+        busy={false}
+        onClose={onClose}
+        onShowComments={onShowComments}
+        onSettle={onSettle}
+      />
+    </TestIntlProvider>,
+  );
+
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-title").textContent, "Settle Artifact");
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-body").textContent, "3 comments are still open.");
+  const checkbox = screen.getByTestId("artifact-settle-resolve-all");
+  assert.equal(checkbox.getAttribute("aria-checked"), "false");
+
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  assert.deepEqual(settled, [false]);
+
+  fireEvent.click(checkbox);
+  assert.equal(checkbox.getAttribute("aria-checked"), "true");
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  assert.deepEqual(settled, [false, true]);
+
+  fireEvent.click(screen.getByTestId("artifact-settle-show-comments"));
+  assert.equal(showed.length, 1);
+});
+
+test("open-comments dialog (#516): without canResolveAll shows question title, hides checkbox, and shows warning banner on error", () => {
+  const settled: boolean[] = [];
+  const prompt = {
+    openThreadCount: 2,
+    canResolveAll: false,
+    error: "You can't resolve 1 of them. Settle without resolving, or show comments.",
+  };
+  const onClose = () => {};
+  const onShowComments = () => {};
+  const onSettle = (resolveAll: boolean) => { settled.push(resolveAll); };
+  render(
+    <TestIntlProvider locale="en">
+      <ArtifactSettleOpenCommentsDialog
+        prompt={prompt}
+        busy={false}
+        onClose={onClose}
+        onShowComments={onShowComments}
+        onSettle={onSettle}
+      />
+    </TestIntlProvider>,
+  );
+
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-title").textContent, "Settle this Artifact?");
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-body").textContent, "2 comments are still open.");
+  assert.ok(screen.queryByTestId("artifact-settle-resolve-all") === null);
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-error").getAttribute("role"), "alert");
+
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  assert.deepEqual(settled, [false]);
+});
+
+test("useArtifactSettle (#516): 0 open threads settles in one click via require_none", async () => {
+  const calls: Array<{ settled: boolean; options?: ArtifactWebSettleInput }> = [];
+  setArtifactSourceForTests(fakeSettleSource(async (_id, settled, options): Promise<ArtifactWebSettlement> => {
+    calls.push({ settled, options });
+    return { settled: SETTLE_DONE, changed: true };
+  }));
+
+  const data = settleViewerData();
+  function Harness() {
+    const bridgeRef = useRef<ArtifactSettleCommentsBridge | null>({
+      getLoadedOpenSummary: () => null,
+      openComments: () => {},
+      reloadComments: () => {},
+    });
+    const { view, settle } = useArtifactSettle(data, data, () => {}, bridgeRef);
+    return (
+      <div>
+        <button type="button" data-testid="trigger" onClick={settle?.toggle}>Settle</button>
+        <div data-testid="status">{view?.card.settled ? "settled" : "working"}</div>
+        {settle?.confirm ? <div data-testid="dialog-open">open</div> : null}
+      </div>
+    );
+  }
+
+  render(
+    <TestIntlProvider locale="en">
+      <ToastProvider>
+        <Harness />
+      </ToastProvider>
+    </TestIntlProvider>,
+  );
+
+  fireEvent.click(screen.getByTestId("trigger"));
+  await waitFor(() => assert.equal(screen.getByTestId("status").textContent, "settled"));
+  assert.ok(screen.queryByTestId("dialog-open") === null);
+  assert.deepEqual(calls, [{ settled: true, options: { openComments: "require_none" } }]);
+});
+
+test("useArtifactSettle (#516): 409 OPEN_COMMENTS opens dialog, 403 OPEN_COMMENTS_RESOLVE_FORBIDDEN keeps dialog open with banner, then ignore settles", async () => {
+  const calls: Array<{ settled: boolean; options?: ArtifactWebSettleInput }> = [];
+  const openComments = vi.fn();
+  const reloadComments = vi.fn();
+  setArtifactSourceForTests(fakeSettleSource(async (_id, settled, options): Promise<ArtifactWebSettlement> => {
+    calls.push({ settled, options });
+    if (options?.openComments === "require_none") {
+      throw { status: 409, code: "OPEN_COMMENTS", details: { openThreadCount: 3, canResolveAll: true } };
+    }
+    if (options?.openComments === "resolve_all") {
+      throw { status: 403, code: "OPEN_COMMENTS_RESOLVE_FORBIDDEN", details: { openThreadCount: 4, unresolvableCount: 1 } };
+    }
+    return { settled: SETTLE_DONE, changed: true };
+  }));
+
+  const data = settleViewerData();
+  function Harness() {
+    const bridgeRef = useRef<ArtifactSettleCommentsBridge | null>({
+      getLoadedOpenSummary: () => null,
+      openComments,
+      reloadComments,
+    });
+    const { view, settle } = useArtifactSettle(data, data, () => {}, bridgeRef);
+    return (
+      <div>
+        <button type="button" data-testid="trigger" onClick={settle?.toggle}>Settle</button>
+        <div data-testid="status">{view?.card.settled ? "settled" : "working"}</div>
+        {settle?.confirm ? (
+          <ArtifactSettleOpenCommentsDialog
+            prompt={settle.confirm}
+            busy={settle.busy}
+            onClose={settle.closeConfirm}
+            onShowComments={settle.showComments}
+            onSettle={settle.confirmSettle}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  render(
+    <TestIntlProvider locale="en">
+      <ToastProvider>
+        <Harness />
+      </ToastProvider>
+    </TestIntlProvider>,
+  );
+
+  fireEvent.click(screen.getByTestId("trigger"));
+  await waitFor(() => assert.ok(screen.getByTestId("artifact-settle-open-comments-dialog")));
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-body").textContent, "3 comments are still open.");
+
+  fireEvent.click(screen.getByTestId("artifact-settle-resolve-all"));
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  await waitFor(() => assert.ok(screen.getByTestId("artifact-settle-open-comments-error")));
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-body").textContent, "4 comments are still open.");
+  assert.ok(screen.queryByTestId("artifact-settle-resolve-all") === null);
+  assert.equal(screen.getByTestId("status").textContent, "working");
+
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  await waitFor(() => assert.equal(screen.getByTestId("status").textContent, "settled"));
+  assert.ok(screen.queryByTestId("artifact-settle-open-comments-dialog") === null);
+  assert.deepEqual(calls.map((c) => c.options?.openComments), ["require_none", "resolve_all", "ignore"]);
+  assert.equal(reloadComments.mock.calls.length, 0);
+});
+
+test("useArtifactSettle (#516): local loaded open threads open dialog immediately; resolve_all reloads comments; Show comments opens pane", async () => {
+  const calls: Array<{ settled: boolean; options?: ArtifactWebSettleInput }> = [];
+  const openComments = vi.fn();
+  const reloadComments = vi.fn();
+  setArtifactSourceForTests(fakeSettleSource(async (_id, settled, options): Promise<ArtifactWebSettlement> => {
+    calls.push({ settled, options });
+    return { settled: SETTLE_DONE, changed: true, resolvedCount: 2 };
+  }));
+
+  const data = settleViewerData();
+  function Harness() {
+    const bridgeRef = useRef<ArtifactSettleCommentsBridge | null>({
+      getLoadedOpenSummary: () => ({ openThreadCount: 2, canResolveAll: true }),
+      openComments,
+      reloadComments,
+    });
+    const { view, settle } = useArtifactSettle(data, data, () => {}, bridgeRef);
+    return (
+      <div>
+        <button type="button" data-testid="trigger" onClick={settle?.toggle}>Settle</button>
+        <div data-testid="status">{view?.card.settled ? "settled" : "working"}</div>
+        {settle?.confirm ? (
+          <ArtifactSettleOpenCommentsDialog
+            prompt={settle.confirm}
+            busy={settle.busy}
+            onClose={settle.closeConfirm}
+            onShowComments={settle.showComments}
+            onSettle={settle.confirmSettle}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  render(
+    <TestIntlProvider locale="en">
+      <ToastProvider>
+        <Harness />
+      </ToastProvider>
+    </TestIntlProvider>,
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("trigger"));
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(screen.getByTestId("artifact-settle-open-comments-body").textContent, "2 comments are still open.");
+
+  fireEvent.click(screen.getByTestId("artifact-settle-show-comments"));
+  assert.ok(screen.queryByTestId("artifact-settle-open-comments-dialog") === null);
+  assert.equal(openComments.mock.calls.length, 1);
+
+  await act(async () => {
+    fireEvent.click(screen.getByTestId("trigger"));
+  });
+  fireEvent.click(screen.getByTestId("artifact-settle-resolve-all"));
+  fireEvent.click(screen.getByTestId("artifact-settle-confirm"));
+  await waitFor(() => assert.equal(screen.getByTestId("status").textContent, "settled"));
+  assert.deepEqual(calls.map((c) => c.options?.openComments), ["resolve_all"]);
+  assert.equal(reloadComments.mock.calls.length, 1);
 });

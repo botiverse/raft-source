@@ -113,7 +113,8 @@ function sharedWithoutSideEffectsPlugin(): Plugin {
   };
 }
 
-const webEntry = resolve(webRoot, "src/main.tsx");
+const fullAppEntry = resolve(webRoot, "src/boot/fullAppEntry.tsx");
+const publicArtifactEntry = resolve(webRoot, "src/boot/publicArtifactEntry.tsx");
 
 // Diagnostic builds only: RAFT_WEB_KEEP_NAMES=1 keeps the `name` of functions
 // and classes through minification, so a render probe run against the built
@@ -213,6 +214,9 @@ export default defineConfig({
   build: {
     outDir: "dist",
     manifest: true,
+    // Keep the standalone @holtjs/live/dictation-worklet asset as a real same-origin
+    // JS file (never a data: URL) so strict script-src 'self' CSP always passes.
+    assetsInlineLimit: (filePath) => (/[\\/]dictation[\\/]worklet\.js$/i.test(filePath) ? false : undefined),
     // Vite 8 bundles with Rolldown: the object form of `manualChunks` is gone,
     // `codeSplitting` groups replace it.
     rolldownOptions: {
@@ -221,7 +225,7 @@ export default defineConfig({
         codeSplitting: {
           // The startup chunk groups (scripts/startupChunkGroups.ts, shared with
           // Raft Desktop's renderer build).
-          groups: startupCodeSplittingGroups(webEntry, { appStable: true }),
+          groups: startupCodeSplittingGroups(fullAppEntry, { appStable: true, publicArtifactEntry }),
         },
       },
     },

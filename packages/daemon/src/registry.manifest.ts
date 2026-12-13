@@ -15,7 +15,7 @@ import { REMINDER_AGENT_INBOX_REGISTRY } from "./apps/reminder/inboxDefinition";
 import { createReminderRuntime } from "./apps/reminder/runtime";
 import { receiveCleanerConfigMessage } from "./apps/cleaner/configReceiver";
 import { createSystemCleanerAppRegistry } from "./apps/cleaner/definition";
-import { notifyProcMemoryLimit, notifyProcOwnerStop, PROC_AGENT_INBOX_REGISTRY } from "./apps/proc/definition";
+import { notifyProcMemoryLimit, notifyProcOwnerStop, notifyProcRestartGaveUp, notifyProcRestartWaiting, PROC_AGENT_INBOX_REGISTRY, type ProcRestartGaveUpInput, type ProcRestartWaitingInput } from "./apps/proc/definition";
 import {
   SystemCleanerRuntime,
   type CleanerClock,
@@ -171,8 +171,24 @@ export function createBuiltInLocalScheduleRuntime(options: BuiltInLocalAppRuntim
       try {
         idleTaskReminder?.onAgentWorkingToIdle(agentId);
       } finally {
-        cleaner.onAgentWorkingToIdle(agentId);
+        try {
+          cleaner.onAgentWorkingToIdle(agentId);
+        } finally {
+          reminder.onAgentWakeable(agentId);
+        }
       }
+    },
+    /** agent:stop with its reason (owner_stop, deleted, migrated, or a lifecycle stop). */
+    onAgentStopped(agentId: string, reason: unknown) {
+      reminder.onAgentStopped(agentId, reason);
+    },
+    /** The agent-migration transport stopped the agent to move it off this Computer. */
+    onAgentMovingAway(agentId: string) {
+      reminder.onAgentMovingAway(agentId);
+    },
+    /** The move away ended; `staysHere`: it was cancelled or failed, or the agent started here again. */
+    onAgentMoveEnded(agentId: string, staysHere: boolean) {
+      reminder.onAgentMoveEnded(agentId, staysHere);
     },
     /** AgentConfig.migrationReadiness from agent:start or agent:config. */
     noteMigrationReadiness(agentId: string, readiness: unknown) {
@@ -189,6 +205,14 @@ export function createBuiltInLocalScheduleRuntime(options: BuiltInLocalAppRuntim
     /** A person stopped one of the agent's `raft proc` jobs from the Computer page (procJobs.ts stopByOwner). */
     notifyProcOwnerStop(input: { agentId: string; name: string; stoppedBy: string | null }): Promise<boolean> {
       return notifyProcOwnerStop({ getInbox: options.getInbox, notifyInbox: options.notifyInbox }, input);
+    },
+    /** #166: a `raft proc` job's `on-failure:N` policy was used up (procJobs.ts onRestartGaveUp). */
+    notifyProcRestartGaveUp(input: ProcRestartGaveUpInput): Promise<boolean> {
+      return notifyProcRestartGaveUp({ getInbox: options.getInbox, notifyInbox: options.notifyInbox }, input);
+    },
+    /** #166: a `raft proc` job's due restart waits for the agent's next session (procJobs.ts onRestartWaiting); wakes the agent. */
+    notifyProcRestartWaiting(input: ProcRestartWaitingInput): Promise<boolean> {
+      return notifyProcRestartWaiting({ getInbox: options.getInbox, notifyInbox: options.notifyInbox }, input);
     },
     /** The agent's own provider credential hit a usage limit (ProviderLimitLedger). */
     noteProviderLimitHit(agentId: string) {

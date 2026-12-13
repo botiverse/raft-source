@@ -1,5 +1,6 @@
-import type { ExecutableInstallation, ProviderAuthFacade, Runtime } from "@botiverse/oar";
+import type { ExecutableInstallation, ProviderAuthFacade, Runtime, Session } from "@botiverse/oar";
 import { installedSessionCapabilities } from "@botiverse/oar/capabilities";
+import type { CodexRealtimeSession } from "@botiverse/oar/runtimes/codex";
 import type { OpencodeProviderAuth, OpencodeProviderAuthOptions } from "@botiverse/oar/runtimes/opencode";
 import type { PiDurableRuntimeOptions } from "@botiverse/oar/pi-durable";
 import type { QwenProviderAuth, QwenProviderAuthOptions } from "@botiverse/oar/runtimes/qwen";
@@ -26,13 +27,13 @@ import { CURSOR_SDK_MIN_NODE } from "./runtimeNative/cursorSdkPins";
  * which loads any runtime adapter or native SDK (oarLoader.test.ts source guard).
  */
 /** The runtimes with no legacy driver, which only the OAR host runs (drivers/oarOnly.ts). */
-export type OarOnlyRuntimeId = "qwen" | "qoder" | "dsh";
+export type OarOnlyRuntimeId = "qwen" | "qoder" | "dsh" | "bottega" | "muse" | "devin";
 
 type OarRuntimeId = RuntimeAccountUsageProvider | "antigravity" | "cursor" | "opencode" | "pi" | OarOnlyRuntimeId;
 
 /**
  * The Cursor SDK (`@cursor/sdk`, OAR's optional peer, pinned by OAR to
- * 1.4.1): a daemon dependency, so npm and Electron installs of the Computer
+ * 1.5.3): a daemon dependency, so npm and Electron installs of the Computer
  * ship it with its native companion (`@cursor/sdk-<platform>-<arch>`). The
  * daemon never imports it: OAR runs it in a Node child per session
  * (`execution: "subprocess"`), which imports it from the file URL resolved
@@ -137,30 +138,20 @@ export function cursorSdkAdvertised(input: { sea?: boolean | undefined; supporte
   return (input.available ?? (() => cursorSdkAvailable({ sea })))();
 }
 
-const PI_RPC_ENTRY = "@earendil-works/pi-coding-agent/rpc-entry";
-
 /**
  * Whether this daemon can run Pi through OAR's subprocess RPC runtime
- * (#oar-raft:#48, #oar-raft:#64, `runtime-host:oar:pi`): Linux, macOS, and
- * Windows (OAR CI-verified on all three), never the single-file (SEA) build
- * (OAR cannot resolve Pi's rpc-entry without node_modules), never packaged
- * Electron (OAR spawns `process.execPath` without `ELECTRON_RUN_AS_NODE=1`),
- * and where Pi's rpc-entry resolves. Synchronous, for `ready`.
+ * (#oar-raft:#48, #oar-raft:#64, #proj-runtime:#124, `runtime-host:oar:pi`):
+ * OAR spawns the user-installed external `pi` CLI (`command: "pi"`), so it
+ * runs on Linux, macOS, and Windows including single-file (SEA) and Electron
+ * builds without resolving a bundled `rpc-entry` from `node_modules`.
  */
-export function piRpcAvailable(input: {
+export function piRpcAvailable(_input: {
   platform?: NodeJS.Platform;
   sea?: boolean | undefined;
   electron?: boolean;
   resolve?: (specifier: string) => string;
 } = {}): boolean {
-  if (("sea" in input ? input.sea : seaDetected()) !== false) return false;
-  if ("electron" in input ? input.electron : Boolean(process.versions.electron)) return false;
-  const resolve = input.resolve ?? ((specifier: string) => import.meta.resolve(specifier));
-  try {
-    return Boolean(resolve(PI_RPC_ENTRY));
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 const LOADERS = {
@@ -176,17 +167,26 @@ const LOADERS = {
   kimi: async () => (await import("@botiverse/oar/runtimes/kimi")).kimiRuntime,
   grok: async () => (await import("@botiverse/oar/runtimes/grok")).grokRuntime,
   opencode: async () => (await import("@botiverse/oar/runtimes/opencode")).opencodeRuntime,
-  // #oar-raft:#48: Pi in a subprocess per session with workspace code execution
-  // disabled (#14773) so per-agent PI_CODING_AGENT_DIR and HTTP proxies stay
-  // isolated without mutating the daemon's global undici dispatcher.
+  // #proj-runtime:#124: user-installed external `pi` CLI in a subprocess per
+  // session with workspace code execution disabled (#14773) so per-agent
+  // PI_CODING_AGENT_DIR, HTTP proxies, and user extensions stay isolated.
   pi: async () => (await import("@botiverse/oar/runtimes/pi")).createPiRuntime({
     execution: "subprocess",
+    command: "pi",
     projectTrusted: false,
     allowProjectPackageInstall: false,
   }),
   qwen: async () => (await import("@botiverse/oar/runtimes/qwen")).qwenRuntime,
   qoder: async () => (await import("@botiverse/oar/runtimes/qoder")).qoderRuntime,
   dsh: async () => (await import("@botiverse/oar/runtimes/dsh")).dshRuntime,
+  // OAR 0.141: `bottega serve` over stdio, one process per session. On a
+  // single-file Computer it runs the `bottega` on PATH (or npm's global bin),
+  // never the optional `@botiverse/bottega` package (no Node to run it with).
+  bottega: async () => (await import("@botiverse/oar/runtimes/bottega")).bottegaRuntime,
+  // OAR 0.147: Meta Muse Code (`muse serve` over MSP stdio, one process per session).
+  muse: async () => (await import("@botiverse/oar/runtimes/muse")).museRuntime,
+  // OAR `devinRuntime` (`devin acp` over stdio, one process per session; #oar-raft:#105).
+  devin: async () => (await import("@botiverse/oar/runtimes/devin")).devinRuntime,
 } as const satisfies Record<OarRuntimeId, () => Promise<Runtime>>;
 
 /**
@@ -201,7 +201,6 @@ const BUNDLE_SMOKE_SKIPPED: Partial<Record<OarRuntimeId, string>> = {
   // import from a file URL) is smoked against a fake SDK instead
   // (verifyBundledCursorChild); a session needs the real SDK's Agent.
   cursor: "a session needs the real @cursor/sdk, which a SEA only installs on a Cursor agent's first start; verifyBundledCursorChild smokes the child path with a fake SDK",
-  pi: "a SEA never runs Pi on OAR (piRpcAvailable): its rpc-entry needs node_modules",
 };
 
 /** The OAR runtimes the bundle smoke opens a session for: every wired one not in BUNDLE_SMOKE_SKIPPED. */
@@ -303,6 +302,22 @@ export async function loadOarOpencodeProviderAuth(installation: ExecutableInstal
   return createOpencodeProviderAuth(installation, options);
 }
 
+/**
+ * OAR 0.146.0 experimental Codex Realtime helper (`experimentalCodexRealtime`),
+ * loaded lazily from `@botiverse/oar/runtimes/codex` (never OAR's root entry).
+ */
+export type OarCodexRealtimeAccessor = (session: Session) => CodexRealtimeSession | null;
+let codexRealtimeLoading: Promise<OarCodexRealtimeAccessor> | null = null;
+
+export function loadOarCodexRealtime(): Promise<OarCodexRealtimeAccessor> {
+  if (!codexRealtimeLoading) {
+    const loading = import("@botiverse/oar/runtimes/codex").then(({ experimentalCodexRealtime }) => experimentalCodexRealtime);
+    loading.catch(() => { if (codexRealtimeLoading === loading) codexRealtimeLoading = null; });
+    codexRealtimeLoading = loading;
+  }
+  return codexRealtimeLoading;
+}
+
 export type OarObserve = typeof import("@botiverse/oar/observe");
 let observeLoading: Promise<OarObserve> | null = null;
 
@@ -321,7 +336,7 @@ export function loadOarObserve(): Promise<OarObserve> {
 
 /**
  * The OAR host's modules as a launch reaches them, for every runtime the host
- * runs (antigravity, claude, codex, grok, kimi, and the OAR-only qwen, qoder and dsh): the runtime entry, the observe
+ * runs (antigravity, claude, codex, grok, kimi, and the OAR-only qwen, qoder, dsh, bottega and muse): the runtime entry, the observe
  * entry, and the session path (opened on an executable that does not exist,
  * so it fails at the spawn, after every module it needs was loaded),
  * Grok's sign-in module (OAR 0.99, loaded apart from its session), and
@@ -352,11 +367,13 @@ export async function verifyBundledOarHost(): Promise<void> {
     // #proj-raft-computer:#151) and fails at the spawn.
     const version = id === "dsh"
       ? { version: runtime.minVersion ?? "0.2.1-rc.5" }
-      : id === "kimi"
-        ? { version: "2.7.2-botiverse.1" }
-        : id === "opencode"
-          ? { version: "opencode v2.0.0" }
-          : {};
+      : id === "pi"
+        ? { version: runtime.minVersion ?? "1.4.0" }
+        : id === "kimi"
+          ? { version: "2.7.2-botiverse.1" }
+          : id === "opencode"
+            ? { version: "opencode v2.0.0" }
+            : {};
     try {
       const session = await runtime.session({ kind: "available", via: "executable", command: missing, ...version }, { cwd: tmpdir() });
       await session.dispose();
@@ -392,6 +409,9 @@ export async function verifyBundledOarHost(): Promise<void> {
   }
   // Only a SEA has the `__cursor-child` entry; elsewhere OAR's own `node -e` child runs Cursor.
   if (seaDetected() === true) await verifyBundledCursorChild(seaCursorChildProcess());
+  // OAR 0.146.0: Codex experimental realtime accessor must resolve cleanly from the bundled codex subpath.
+  const codexRealtime = await loadOarCodexRealtime();
+  if (typeof codexRealtime !== "function") throw new Error("bundled OAR codex runtime missing experimentalCodexRealtime");
 }
 
 /** What the fake SDK's status answers: the companion directory OAR's child found, so the smoke proves createRequire resolved it. */
@@ -460,6 +480,9 @@ export function isMissingExecutableFailure(error: unknown, platform: NodeJS.Plat
   // From OAR 0.76.2 Qoder reads `--version` first; a failed spawn there is
   // OAR's process failure, the native error kept in `cause.error`.
   if (failure?.cause?.error?.code === "ENOENT") return true;
+  // OAR's external Pi RPC adapter reads `--version` before opening the session
+  // and surfaces a missing executable as an Error whose message carries `ENOENT: spawn ...`.
+  if (typeof failure?.message === "string" && /ENOENT:\s*spawn\s/u.test(failure.message)) return true;
   if (platform !== "win32") return false;
   const moduleMissing = failure?.code === "ERR_MODULE_NOT_FOUND" || failure?.code === "MODULE_NOT_FOUND"
     || (typeof failure?.message === "string" && /Cannot find (module|package)/u.test(failure.message));

@@ -11,6 +11,7 @@ import {
 import {
   __resetOAuthServiceDbForTests,
   __setOAuthServiceDbForTests,
+  __setOAuthServiceMarketplacePlanForTests,
   __setOAuthServiceReviewEmailSenderForTests,
   AUTHORIZATION_CODE_EXPIRED_ERROR,
   HUMAN_AUTHORIZATION_CODE_TTL_MS,
@@ -29,6 +30,7 @@ import {
   updateOAuthClient,
 } from "./oauthService";
 import { __setCdnStorageForTests, resetStorageForTests, type StorageBackend } from "./storageService";
+import { RefusalError } from "../lib/refusal";
 
 // These tests pin each service's own queries against a scripted transaction.
 // "Require SSO" on App tokens (RFC 083 §6.2) reads its own tables and is
@@ -418,6 +420,7 @@ test("marketplace publish requests email the fixed review summary with a stable 
     sends.push({ input: emailInput, idempotencyKey: options?.idempotencyKey });
     return "email-1";
   });
+  __setOAuthServiceMarketplacePlanForTests(async () => true);
 
   const result = await requestOAuthClientPublish({
     serverId: "server-1",
@@ -481,6 +484,9 @@ test("repeated queued requests reuse the same provider idempotency key for deliv
     keys.push(options?.idempotencyKey ?? "");
     return "email-1";
   });
+  // A request already queued is answered as it stands even on a Free Server
+  // (#proj-apps:#156: only a new request needs a paid plan; reviewers decide queued ones).
+  __setOAuthServiceMarketplacePlanForTests(async () => false);
 
   await requestOAuthClientPublish({
     serverId: "server-1",
@@ -489,6 +495,40 @@ test("repeated queued requests reuse the same provider idempotency key for deliv
   });
 
   assert.deepEqual(keys, ["oauth-client-review:publish:client-1:2026-07-23T12:00:00.000Z"]);
+});
+
+test("a new marketplace publish request from a Server without a paid plan is refused and changes nothing", async () => {
+  for (const publishStatus of ["private", "rejected"] as const) {
+    const tx = makeTx({
+      selects: [{ result: [{ id: "client-1", description: "A useful app", publishStatus }] }],
+    });
+    const asked: string[] = [];
+    let sent = false;
+    __setOAuthServiceDbForTests(() => ({
+      transaction: async (fn: (arg: typeof tx) => Promise<unknown>) => fn(tx),
+    }) as any);
+    __setOAuthServiceReviewEmailSenderForTests(async () => {
+      sent = true;
+      return "email-1";
+    });
+    __setOAuthServiceMarketplacePlanForTests(async (serverId) => {
+      asked.push(serverId);
+      return false;
+    });
+
+    await assert.rejects(
+      requestOAuthClientPublish({ serverId: "server-1", clientId: "client-1", requestedByUserId: "user-1" }),
+      (err: unknown) => {
+        assert.ok(err instanceof RefusalError, publishStatus);
+        assert.equal(err.status, 403);
+        assert.equal(err.refusal.code, "publish_requires_paid_plan");
+        return true;
+      },
+    );
+    // makeTx throws on any update or insert it wasn't given: no status change, no audit row.
+    assert.deepEqual(asked, ["server-1"], "the plan of the Server that owns the App, read at request time");
+    assert.equal(sent, false, "no review email");
+  }
 });
 
 test("marketplace offline email failures surface only after the audit transaction commits", async () => {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  AgentMigrationIncludedPathTally,
   AgentMigrationObjectStoreEntryCountLimitError,
   assertAgentMigrationObjectStoreEntryLimit,
   largestWorkspaceEntryCounts,
@@ -139,4 +140,41 @@ test("workspace-relative path normalization rejects host-independent unsafe path
     ),
     "nested/safe/file.txt",
   );
+});
+
+test("includedLargest: the largest top-level paths, then the largest inside the largest directory, secrets counted as other/", () => {
+  const tally = new AgentMigrationIncludedPathTally();
+  tally.add("work/repo-a/.git/pack", 5_000);
+  tally.add("work/repo-a/src/x.ts", 1_000);
+  tally.add("work/repo-b/big.bin", 2_000);
+  tally.add("work/notes.txt", 10);
+  tally.add("work/.env", 300);
+  tally.add("work/api-token.txt", 200);
+  tally.add("MEMORY.md", 50);
+  tally.add("notes/a.md", 40);
+  tally.add("notes/b.md", 40);
+  tally.add(".env.local", 900);
+  tally.add("secrets/k", 100);
+  tally.add("downloads/x.zip", 700);
+
+  assert.deepEqual(tally.largest(10), [
+    { path: "work/", bytes: 8_510, fileCount: 6 },
+    { path: "other/", bytes: 1_000, fileCount: 2 },
+    { path: "downloads/", bytes: 700, fileCount: 1 },
+    { path: "notes/", bytes: 80, fileCount: 2 },
+    { path: "MEMORY.md", bytes: 50, fileCount: 1 },
+    { path: "work/repo-a/", bytes: 6_000, fileCount: 2 },
+    { path: "work/repo-b/", bytes: 2_000, fileCount: 1 },
+    { path: "work/other/", bytes: 500, fileCount: 2 },
+    { path: "work/notes.txt", bytes: 10, fileCount: 1 },
+  ]);
+  assert.deepEqual(tally.largest(6).map((entry) => entry.path), ["work/", "other/", "downloads/", "notes/", "MEMORY.md", "work/repo-a/"]);
+  assert.deepEqual(tally.largest(2).map((entry) => entry.path), ["work/", "other/"]);
+
+  // The largest is a file, or only secrets: nothing inside to name.
+  const flat = new AgentMigrationIncludedPathTally();
+  flat.add("dump.sql", 10);
+  flat.add("work/a", 1);
+  assert.deepEqual(flat.largest(10), [{ path: "dump.sql", bytes: 10, fileCount: 1 }, { path: "work/", bytes: 1, fileCount: 1 }]);
+  assert.deepEqual(new AgentMigrationIncludedPathTally().largest(10), []);
 });

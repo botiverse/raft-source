@@ -2,30 +2,6 @@
   "comment": "Intentional React↔Android divergences for visual testing (task #370/#373, artin 2026-07-06). Each entry documents a KNOWN, ACCEPTED difference so triage sweeps do not re-report it as a bug. direction values: 'react-adopts-later' = the android behavior is the desired product feature and React should eventually catch up (do NOT change android; react work is deferred); 'platform-difference' = both sides are correct for their platform, never align. Optional appliesTo key (spec: provider-pair-first PR-3, task #430) scopes an entry to a pair class: 'baselineOnly' (react__<platform> pairs), 'crossPlatform' (mobile↔mobile pairs like android__ios), 'allPairs'. When appliesTo is absent it defaults by direction: react-adopts-later → baselineOnly (it describes distance from the react reference), platform-difference → allPairs. Update this file in the same PR whenever the owner declares a new intentional divergence or retires one.",
   "divergences": [
     {
-      "caseId": "components.tasks.panel.states",
-      "area": "task card top-right timestamp",
-      "direction": "react-adopts-later",
-      "note": "Android shows a per-task timestamp at the card's top-right (relative format). React's panel currently shows none — react should adopt it. Declared by artin 2026-07-06 (task #373 thread).",
-      "declaredBy": "artin",
-      "declaredAt": "2026-07-06"
-    },
-    {
-      "caseId": "components.tasks.panel.states",
-      "area": "task card bottom-left assignee line",
-      "direction": "react-adopts-later",
-      "note": "Android shows the assignee (Unassigned/@name) at the card's bottom-left. React should adopt it; do not remove from android.",
-      "declaredBy": "artin",
-      "declaredAt": "2026-07-06"
-    },
-    {
-      "caseId": "components.tasks.panel.states",
-      "area": "filter row presence and wrap layout",
-      "direction": "platform-difference",
-      "note": "The filter chip row (Channel/Creator/Assignee) is an android feature; its single-row layout vs react's wrapped layout is a platform difference and must not be 'fixed'. Chip casing and visual styling DO align to react (Title case, shared chip tokens).",
-      "declaredBy": "artin",
-      "declaredAt": "2026-07-06"
-    },
-    {
       "caseId": "components.thread.composer.file-previews",
       "area": "entire case",
       "direction": "platform-difference",
@@ -158,15 +134,6 @@
       "note": "The phone app reserves two excerpt lines per row so all rows are the same height (mobile #3653); artin kept this when phone rows took the web's compact spacing (mobile #5123). The web is compact (one line) at every width; the app's wide layout matches it.",
       "declaredBy": "artin",
       "declaredAt": "2026-11-20"
-    },
-    {
-      "caseId": "components.tasks.panel.states",
-      "area": "empty status groups in the list view (Backlog/Closed at 0)",
-      "direction": "platform-difference",
-      "appliesTo": "baselineOnly",
-      "note": "Web TasksPanel lists every status group, folded ones included, even when empty. The app's list hides empty groups to avoid a wall of empty headers (artin, mobile 3aac9e5f, SharedTasksPage.kt), as the web's own Tasks section beside a conversation does. Production Tasks pages on both platforms are the v2 Mine/All list, which has no status groups.",
-      "declaredBy": "artin",
-      "declaredAt": "2026-05-24"
     },
     {
       "caseId": "components.home.search.results",

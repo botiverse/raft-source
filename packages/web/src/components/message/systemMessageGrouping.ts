@@ -1,7 +1,7 @@
 import { DELEGATED_RECEIPT_KIND } from "@botiverse/raft-shared";
 import type { IntlShape } from "react-intl";
 
-import { isWeChatConnectedNotice } from "../../assistant/wechatNotice";
+import { readTaskAmendFold, taskAmendFoldSummary } from "../task/taskAmendNotice";
 import { readTaskHandoffNotice } from "../task/taskHandoffNotice";
 import type { Message } from "../../store/messageStore";
 
@@ -98,13 +98,11 @@ function classifySystemMessage(message: MessageSlice): SystemMessageCategory | n
   // RFC 077: a receipt for a message the assistant sent as its owner is a card
   // with Retract, not an event line: it never folds into a group's summary.
   if (message.actionMetadata?.kind === DELEGATED_RECEIPT_KIND) return null;
-  // Nor does the WeChat connected notice, a card with Disconnect WeChat.
-  if (isWeChatConnectedNotice(message)) return null;
   // Nor does a task handed to someone: its actor's message, with a card.
   if (readTaskHandoffNotice(message)) return null;
   const content = stripLeadingStatusGlyph(message.content);
 
-  if (parseTaskSystemEvent(message)) return "taskUpdate";
+  if (parseTaskSystemEvent(message) || readTaskAmendFold(message)) return "taskUpdate";
   if (/\b(?:new tasks? created|converted a message to task #\d+|claimed #\d+|released #\d+|moved #\d+|deleted #\d+)\b/iu.test(content)) {
     return "taskUpdate";
   }
@@ -158,6 +156,18 @@ function formatSystemMessageBlockSummary(
 }
 
 /**
+ * A run that is all one actor's edits of one task (the lines share the fold
+ * key the Server gave them) reads as what happened: "✏️ Cody renamed #7 5
+ * times", not a count of system messages. Null for any other run.
+ */
+function sameTaskAmendSummary(run: readonly MessageSlice[], formatMessage: FormatMessage): string | null {
+  const folds = run.map(readTaskAmendFold);
+  const first = folds[0];
+  if (!first || !folds.every((fold) => fold?.foldKey === first.foldKey)) return null;
+  return taskAmendFoldSummary(folds as NonNullable<(typeof folds)[number]>[], formatMessage);
+}
+
+/**
  * Produces render-only grouping for adjacent system-message runs.
  * The underlying message list stays untouched so history, scroll anchoring,
  * and agent/CLI-visible system events remain exact.
@@ -183,7 +193,8 @@ export function buildSystemMessageRenderStates(
       const groupId = `system-group:${messages[i].id}:${messages[end - 1].id}`;
       states[i] = {
         kind: "summary",
-        content: formatSystemMessageBlockSummary(groupCategories, formatMessage),
+        content: sameTaskAmendSummary(messages.slice(i, end), formatMessage)
+          ?? formatSystemMessageBlockSummary(groupCategories, formatMessage),
         groupId,
         messageIndexes: Array.from({ length: runLength }, (_value, offset) => i + offset),
       };

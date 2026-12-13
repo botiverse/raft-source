@@ -71,9 +71,9 @@ async function seedUser(name: string) {
 
 /**
  * The pre-batch per-channel algorithm, kept here as the equivalence oracle.
- * The board's candidates are public, private and joint channels (private
- * joined the board with the visibility entry; DMs stay off it), the same for
- * guests.
+ * The board's candidates are public, private and joint channels and DMs
+ * (private joined the board with the visibility entry, DMs with #triage:#726;
+ * canUserAccessChannel keeps a DM to its participants), the same for guests.
  */
 async function perChannelOracle(serverId: string, statusFilter: TaskStatus | undefined, userId: string) {
   const serverChannels = await getDb()
@@ -81,7 +81,7 @@ async function perChannelOracle(serverId: string, statusFilter: TaskStatus | und
     .from(channels)
     .where(and(
       eq(channels.serverId, serverId),
-      or(eq(channels.type, "channel"), eq(channels.type, "private"), eq(channels.type, "joint")),
+      or(eq(channels.type, "channel"), eq(channels.type, "private"), eq(channels.type, "joint"), eq(channels.type, "dm")),
       isNull(channels.archivedAt),
     ))
     .orderBy(asc(channels.name), asc(channels.id));
@@ -141,6 +141,9 @@ async function buildFixture() {
   // A guest in a guest-visible public channel that is not its own: nothing of it on its board.
   await seedStrayGuestChannelRow({ channelId: guestOpen.id, userId: guest.id });
 
+  // A DM between the owner and the reader: on their two boards, nobody else's.
+  const dm = (await channelService.findOrCreateUserDM(host.id, owner.id, reader.id))!;
+
   // Joint: canonical storage row on the host server (itself a `channel`, so
   // it is a candidate that must be excluded), host + participant projections,
   // a done conversion whose source is the host projection (equivalence set).
@@ -179,6 +182,7 @@ async function buildFixture() {
   await taskService.createTasks(open.id, "user", owner.id, [{ title: "open-1" }, { title: "open-2", description: "body" }, { title: "open-3" }]);
   const { tasks: [guestTask] } = await taskService.createTasks(guestOpen.id, "user", guest.id, [{ title: "guest-1" }]);
   await taskService.createTasks(priv.id, "user", owner.id, [{ title: "private-1" }]);
+  await taskService.createTasks(dm.id, "user", reader.id, [{ title: "dm-1" }]);
   await taskService.createTasks(archived.id, "user", owner.id, [{ title: "archived-1" }]);
   await taskService.createTasks(deleted.id, "user", owner.id, [{ title: "deleted-1" }]);
   const { tasks: jointTasks } = await taskService.createTasks(canonical.id, "user", owner.id, [{ title: "joint-historical" }, { title: "joint-fresh" }]);
@@ -193,7 +197,7 @@ async function buildFixture() {
   await db.update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, archived.id));
   await db.update(channels).set({ deletedAt: new Date() }).where(eq(channels.id, deleted.id));
 
-  return { owner, peerOwner, reader, guest, host, peer, open, hiddenJoint, hostJoint, peerJoint };
+  return { owner, peerOwner, reader, guest, host, peer, open, hiddenJoint, hostJoint, peerJoint, dm };
 }
 
 test("server task lists equal the per-channel algorithm across channel shapes, legacy and paginated", async ({ db: _db }) => {
@@ -207,6 +211,7 @@ test("server task lists equal the per-channel algorithm across channel shapes, l
   ];
   let sawParticipantReadOnly = false;
   let sawJointProjection = false;
+  const dmReaders = new Set<string>();
   for (const [serverId, userId] of cases) {
     for (const status of [undefined, "todo", "in_progress"] as const) {
       const expected = await perChannelOracle(serverId, status, userId);
@@ -217,10 +222,12 @@ test("server task lists equal the per-channel algorithm across channel shapes, l
       }
       sawParticipantReadOnly ||= expected.some((task) => (task as { readOnlyReason?: string | null }).readOnlyReason === "historical_joint_task");
       sawJointProjection ||= expected.some((task) => task.channelId === f.peerJoint.id);
+      if (expected.some((task) => task.channelId === f.dm.id)) dmReaders.add(`${serverId}:${userId}`);
     }
   }
   assert.ok(sawParticipantReadOnly, "fixture must exercise the participant historical cutoff");
   assert.ok(sawJointProjection, "fixture must exercise joint projection to the local channel");
+  assert.deepEqual([...dmReaders].sort(), [`${f.host.id}:${f.owner.id}`, `${f.host.id}:${f.reader.id}`].sort(), "a DM's tasks list for its two participants only");
   const otherPrivate = await channelService.createChannel(f.host.id, "z-private-no-guest", undefined, "private");
   await channelService.addHuman(otherPrivate.id, f.owner.id);
   await taskService.createTasks(otherPrivate.id, "user", f.owner.id, [{ title: "private-no-guest-1" }]);

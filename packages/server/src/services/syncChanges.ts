@@ -176,8 +176,34 @@ export type SyncChangesRead = {
    * user scope (a Done watermark or a mute: their read model state is checked).
    */
   inboxRowEntries: ReadonlyMap<string, SyncInboxRowEntry>;
+  /**
+   * inboxRows only (null otherwise, or without rows): the oldest created_at of
+   * the rows this read took past the cursor (late ones included), i.e. how long
+   * the oldest change it delivers has waited (./syncInboxRows bounds a hold
+   * after a failed row read by it).
+   */
+  oldestAt: Date | null;
+  /**
+   * subConversations only (empty otherwise): the thread and task conversation
+   * channel rows of this read (created, renamed, moved, archived, deleted:
+   * never a change of their own, they are left out of `changes`), the last
+   * seq per conversation id. inbox_row.v2's log arm (./syncInboxRows) re-reads
+   * the ones gone (a deleted task's conversation) for a `not_listed` delete.
+   */
+  subConversations: ReadonlyArray<{ seq: number; id: string }>;
+  /**
+   * subConversations only (empty otherwise): every change_log row this read
+   * delivers (the page as cut to `limit`, and the late rows), with its
+   * transaction id and created_at: inbox_row.v2's heartbeat gate
+   * (./syncInboxRows) delivers a log re-read only for the rows the read
+   * model's heartbeat covers.
+   */
+  rowPositions: ReadonlyArray<SyncRowPosition>;
   stats: { rowsScanned: number; lateRows: number; horizonLag: number | null; skippedRows: number };
 };
+
+/** A change_log row a read delivers: its seq, transaction id (xid8, as bigint) and created_at (null: a read without the inbox_row capability). */
+export type SyncRowPosition = { seq: bigint; xid: bigint; createdAt: Date | null; late: boolean };
 
 export type SyncInboxRowEntry = { position: string | null; firstSeq: bigint; firstAt: Date; lastAt: Date; late: boolean; own: boolean };
 
@@ -199,6 +225,7 @@ type StatementRow = {
   op: string | null;
   ref_seq: unknown;
   created_at?: unknown;
+  xid?: unknown;
   late: unknown;
 };
 
@@ -213,6 +240,8 @@ type ChangeRow = {
   scopeId: string;
   parentId: string | null;
   createdAt: Date | null;
+  /** Read only with rowXids (else null). */
+  xid: bigint | null;
   late: boolean;
 };
 
@@ -281,6 +310,8 @@ function syncChangesStatement(input: {
   scopedCap: number;
   /** Whether to read the `inbox_row` rows (the inbox_row capability); left out otherwise. */
   inboxRows: boolean;
+  /** Also each row's transaction id (`xid`; inbox_row.v2's heartbeat gate). */
+  rowXids?: boolean;
 }): SQL {
   const highSeq = sql`(SELECT CASE WHEN s.is_called THEN s.last_value ELSE 0 END FROM public.change_log_seq_seq s)`;
   if (!input.since) {
@@ -304,7 +335,7 @@ function syncChangesStatement(input: {
   // Without the capability the inbox_row rows are not there at all: the same pages, cursor and counts as before them.
   const entities = input.inboxRows ? sql`` : sql` AND c.entity <> 'inbox_row'`;
   // created_at only for a capable read (the inbox arm's hold age of an inbox_row row).
-  const columns = sql`c.seq, c.entity, c.entity_id, c.op, c.ref_seq, c.server_id, c.scope_kind, c.scope_id, c.parent_id${input.inboxRows ? sql`, c.created_at` : sql``}`;
+  const columns = sql`c.seq, c.entity, c.entity_id, c.op, c.ref_seq, c.server_id, c.scope_kind, c.scope_id, c.parent_id${input.inboxRows ? sql`, c.created_at` : sql``}${input.rowXids ? sql`, c.xid::text AS xid` : sql``}`;
   return sql`
     WITH sync_horizon AS MATERIALIZED (
       SELECT pg_snapshot_xmin(s.snap) AS h, pg_snapshot_xmax(s.snap) AS xmax
@@ -372,7 +403,7 @@ function syncChangesStatement(input: {
     SELECT h.h::text AS horizon, h.xmax::text AS xmax,
       head.min_seq::text AS min_seq, head.min_xid AS min_xid, head.high_seq::text AS high_seq, head.forced, head.scoped_count::text AS scoped_count,
       r.seq::text AS seq, r.entity, r.entity_id, r.op, r.ref_seq::text AS ref_seq, r.late,
-      r.server_id::text AS server_id, r.scope_kind, r.scope_id::text AS scope_id, r.parent_id::text AS parent_id${input.inboxRows ? sql`, r.created_at` : sql``}
+      r.server_id::text AS server_id, r.scope_kind, r.scope_id::text AS scope_id, r.parent_id::text AS parent_id${input.inboxRows ? sql`, r.created_at` : sql``}${input.rowXids ? sql`, r.xid` : sql``}
     FROM sync_horizon h
     CROSS JOIN sync_head head
     LEFT JOIN (SELECT * FROM sync_page UNION ALL SELECT * FROM sync_late) r ON TRUE
@@ -732,6 +763,8 @@ export async function readSyncChanges(input: {
   traceQuery?: DbQueryTracer;
   /** The inbox_row capability is served for this pull (./syncInboxRows): also read the `inbox_row` rows. */
   inboxRows?: boolean;
+  /** inbox_row.v2 is served for this pull: also return the thread and task conversation channel rows (`subConversations`). */
+  subConversations?: boolean;
 }): Promise<SyncChangesRead> {
   const { viewer, since, limit } = input;
   const inboxRows = input.inboxRows === true;
@@ -762,6 +795,7 @@ export async function readSyncChanges(input: {
       countScoped: !since?.counted,
       scopedCap,
       inboxRows,
+      rowXids: input.subConversations === true,
     })),
     (rows) => ({ rows_count: rows.rows.length }),
   );
@@ -773,7 +807,7 @@ export async function readSyncChanges(input: {
   const current = formatSyncChangesCursor(highSeq, horizon);
   const currentPosition = { seq: highSeq, horizon, counted: false };
   const stats = { rowsScanned: 0, lateRows: 0, horizonLag, skippedRows: 0 };
-  if (!since) return { cursor: current, position: currentPosition, hasMore: false, reset: null, changes: [], inboxRowEntries: new Map(), stats };
+  if (!since) return { cursor: current, position: currentPosition, hasMore: false, reset: null, changes: [], inboxRowEntries: new Map(), oldestAt: null, subConversations: [], rowPositions: [], stats };
 
   const page: ChangeRow[] = [];
   const late: ChangeRow[] = [];
@@ -790,6 +824,7 @@ export async function readSyncChanges(input: {
       scopeId: row.scope_id!,
       parentId: row.parent_id,
       createdAt: row.created_at instanceof Date ? row.created_at : row.created_at ? new Date(String(row.created_at)) : null,
+      xid: bigintOrNull(row.xid),
       late: isTrue(row.late),
     };
     (isTrue(row.late) ? late : page).push(change);
@@ -817,7 +852,7 @@ export async function readSyncChanges(input: {
   if (minXid !== null && minSeq !== null && since.seq >= minSeq && BigInt(since.horizon) < minXid) reset = "too_old";
   if (reset === null && (isTrue(head?.forced) || late.some(resetRow))) reset = "forced";
   if (reset === null && (late.length > lateCap || Number(head?.scoped_count ?? 0) > scopedCap)) reset = "too_many";
-  if (reset) return { cursor: current, position: currentPosition, hasMore: false, reset, changes: [], inboxRowEntries: new Map(), stats };
+  if (reset) return { cursor: current, position: currentPosition, hasMore: false, reset, changes: [], inboxRowEntries: new Map(), oldestAt: null, subConversations: [], rowPositions: [], stats };
 
   const hasMore = page.length > limit;
   if (hasMore) page.length = limit;
@@ -831,7 +866,12 @@ export async function readSyncChanges(input: {
     .map((row) => row.entityId);
   const removedProjections = await localProjectionsOfCanonical(unmappedRemovals, viewer.serverId);
   const mapped: MappedRow[] = [];
+  const subConversations = new Map<string, number>();
   for (const row of [...late, ...page]) {
+    if (input.subConversations && row.entity === "channel" && row.parentId !== null && (row.op === "upsert" || row.op === "delete")) {
+      const id = row.entityId.toLowerCase();
+      subConversations.set(id, Math.max(subConversations.get(id) ?? 0, Number(row.seq)));
+    }
     const projection = row.op === "scope_removed" ? removedProjections.get(row.entityId) : undefined;
     const change = mapChangeRow(row, viewer, projection ? new Map([[row.entityId, projection]]) : localByStorage, localByPeerProjection);
     if (change) mapped.push(change);
@@ -874,6 +914,11 @@ export async function readSyncChanges(input: {
     reset: null,
     changes: await withConversationStates(changes, kinds, viewer, traceQuery),
     inboxRowEntries,
+    oldestAt: [...late, ...page].reduce<Date | null>((oldest, row) => (row.createdAt && (!oldest || row.createdAt < oldest) ? row.createdAt : oldest), null),
+    subConversations: [...subConversations].map(([id, seq]) => ({ seq, id })).sort((a, b) => a.seq - b.seq),
+    rowPositions: input.subConversations
+      ? [...late, ...page].map((row) => ({ seq: row.seq, xid: row.xid ?? INT8_MAX, createdAt: row.createdAt, late: row.late }))
+      : [],
     stats,
   };
 }

@@ -4,7 +4,7 @@
 // keeps the list.
 
 import type { AgentApiResponseByRoute } from "@botiverse/raft-shared";
-import { foldAgentOneLineText, formatHint, parseAgentTaskRef, RAFT_HINTS } from "@botiverse/raft-shared/src/agentCliSurface";
+import { foldAgentOneLineText, formatHint, parseAgentTaskRef, raftHoldsLineBreak, RAFT_HINTS } from "@botiverse/raft-shared/src/agentCliSurface";
 import { formatWorkerProgressPart, WORKER_ROW_PROGRESS_MAX_CHARS } from "@botiverse/raft-shared/src/agentText/workerCli";
 
 type FocusEntry = AgentApiResponseByRoute["focusList"]["entries"][number];
@@ -34,7 +34,7 @@ function focusedLine({ entries, limit }: FocusListing): string | null {
 }
 
 function evictedLine(entry: FocusEntry): string {
-  return `Unfocused ${focusTargetLabel(entry.target)} (least recently active). Its updates go to your inbox again. To return: ${formatHint(RAFT_HINTS.focus(entry.target))}`;
+  return `Unfocused ${focusTargetLabel(entry.target)} (least recently active). Its updates go to your inbox again.${raftHoldsLineBreak(entry.target) ? "" : ` To return: ${formatHint(RAFT_HINTS.focus(entry.target))}`}`;
 }
 
 export function formatFocusResult(result: AgentApiResponseByRoute["focus"]): string {
@@ -49,7 +49,8 @@ export function formatFocusResult(result: AgentApiResponseByRoute["focus"]): str
     `Focused ${focusTargetLabel(result.focused.target)}.`,
     ...result.evicted.map(evictedLine),
     ...(listing ? [listing] : []),
-    `Unfocus: ${formatHint(RAFT_HINTS.unfocus(result.focused.target))}`,
+    // No command is built from a target that could not be typed.
+    ...(raftHoldsLineBreak(result.focused.target) ? [] : [`Unfocus: ${formatHint(RAFT_HINTS.unfocus(result.focused.target))}`]),
   ].join("\n");
 }
 

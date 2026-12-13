@@ -1,12 +1,13 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
   useState,
 } from "react";
-import type { ReactNode } from "react";
+import type { MouseEvent as ReactMouseEvent, ReactNode } from "react";
 import { useIntl } from "react-intl";
 import { ArrowLeft } from "lucide-react";
 import {
@@ -42,13 +43,15 @@ import { useArtifactDashboardPrefs } from "./artifactDashboardPrefs";
 import type { ArtifactHomeSort } from "./artifactDashboardPrefs";
 import { DashboardList } from "./ArtifactDashboardList";
 import { ViewToggle } from "./ArtifactDashboardToolbar";
+import { openObject } from "../../workspace/openObject";
+import { artifactObjectRef, withArtifactTitleHint } from "./artifactLegacyOpener";
 import type { ArtifactLinkTarget, ArtifactOpenAddress, ArtifactOpenShown } from "./artifactLinks";
 import type { ArtifactOpenSource } from "./artifactAnalytics";
+import { rememberArtifactCard } from "./artifactOpenIntent";
 import { PHONE_QUERY } from "./artifactPhoneHistory";
 import { artifactSource } from "./artifactSource";
-import { setArtifactReturnFocus } from "./artifactViewerStore";
 import ArtifactViewer from "./ArtifactViewer";
-import { registerArtifactsPageOpener } from "./openArtifactInPlace";
+import { isPlainPrimaryClick, registerArtifactsPageOpener } from "./openArtifactInPlace";
 import { useArtifactActivityChanged } from "./useArtifactActivityRefresh";
 
 /**
@@ -246,13 +249,30 @@ export default function ArtifactsDashboard({ serverId, onMobileBack, address: ho
   const { extended } = all.state;
   useArtifactActivityChanged(enabled && serverId && (beside || open === null) ? serverId : null, null, () => (extended ? Promise.resolve() : read(true)));
 
+  const [openCommentsFor, setOpenCommentsFor] = useState<{ id: ArtifactCard["id"]; open: { at: null } } | null>(null);
   const { open: openAddress, close: closeViewer } = address;
-  useEffect(() => registerArtifactsPageOpener((target, source) => openAddress(target, source)), [openAddress]);
-  const openArtifact = useCallback((card: ArtifactCard, from: HTMLElement, index: number) => {
-    setArtifactReturnFocus(from);
-    openedFrom.current = index;
-    openAddress({ id: card.id, version: null }, "all");
-  }, [openAddress]);
+  useLayoutEffect(() => registerArtifactsPageOpener((target, source) => openAddress(target, source)), [openAddress]);
+  const openArtifact = useCallback((card: ArtifactCard, from: HTMLElement, index: number, event?: ReactMouseEvent<HTMLElement>) => {
+    setOpenCommentsFor(null);
+    rememberArtifactCard(card);
+    const took = withArtifactTitleHint(card.id, card.title, () => openObject(artifactObjectRef({ id: card.id, version: null }), {
+      from: "list",
+      list: "artifacts",
+      ...(event ? { trigger: event } : { triggerEl: from }),
+      analyticsSource: "all",
+    }));
+    if (took && (!event || isPlainPrimaryClick(event))) openedFrom.current = index;
+  }, []);
+  const openArtifactComments = useCallback((card: ArtifactCard) => {
+    rememberArtifactCard(card);
+    setOpenCommentsFor({ id: card.id, open: { at: null } });
+    const ref = { ...artifactObjectRef({ id: card.id, version: null }), openComments: true as const };
+    withArtifactTitleHint(card.id, card.title, () => openObject(ref, {
+      from: "list",
+      list: "artifacts",
+      analyticsSource: "all",
+    }));
+  }, []);
 
   const restoreAt = useRef<number | null>(null);
   const restoreFocus = useFocusRestore(() => {
@@ -316,6 +336,7 @@ export default function ArtifactsDashboard({ serverId, onMobileBack, address: ho
       key={open.id}
       target={open}
       source={open.source}
+      comments={openCommentsFor?.id === open.id ? openCommentsFor.open : null}
       expanded={covering}
       covering={covering && phone}
       ownBack={covering && phone}
@@ -349,6 +370,7 @@ export default function ArtifactsDashboard({ serverId, onMobileBack, address: ho
           onSort={setSort}
           listRef={listRef}
           onOpen={openArtifact}
+          onOpenComments={openArtifactComments}
           currentId={open?.id ?? null}
           layout={layout}
           phone={phone}

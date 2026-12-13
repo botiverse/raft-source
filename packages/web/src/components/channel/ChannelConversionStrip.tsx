@@ -20,6 +20,7 @@ import {
 } from "@botiverse/raft-ui";
 import { PopoverActions, PopoverBody } from "@botiverse/raft-ui/wip";
 import ConfirmDialog from "../ConfirmDialog";
+import { PaneRow } from "../layout/PaneRow";
 import { useServerPermissions } from "../../hooks/useServerPermissions";
 import { useChannelConversionController } from "./useChannelConversionController";
 import type { ChannelConversionController } from "./useChannelConversionController";
@@ -127,8 +128,8 @@ export function ChannelConversionStatus({ channelName, conversion }: {
         </PanelNotice>
       ) : null}
       {!failed ? (
-        <div ref={stripRef} className="@container relative shrink-0 border-b border-line-seam bg-layer-canvas" data-testid="channel-conversion-strip">
-          <div className="flex h-10 items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3">
+        <PaneRow ref={stripRef} phone="line" className="@container" data-testid="channel-conversion-strip">
+          <div className="flex h-full items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3">
             <span className="flex size-4 shrink-0 items-center justify-center text-foreground-muted">
               <Spinner size="sm" aria-hidden="true" />
             </span>
@@ -187,7 +188,7 @@ export function ChannelConversionStatus({ channelName, conversion }: {
               </PopoverContent>
             </Popover>
           </div>
-        </div>
+        </PaneRow>
       ) : null}
       {confirmingCancel ? (
         <ConfirmDialog

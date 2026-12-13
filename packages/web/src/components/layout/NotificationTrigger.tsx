@@ -182,11 +182,10 @@ const NotificationTriggerButton = forwardRef<HTMLButtonElement, NotificationTrig
 }, ref) {
   // Raft Design System: the bell always sits on the frame (the rail, the phone
   // Home bar, the top bar), so it is a frame item: on-frame ink, the frame's
-  // pressed wash, and the white (dark: yellow) "you are here" sticker while
-  // its list is open.
-  const stateClass = open
-    ? "border-line-frame-active bg-layer-frame-active text-foreground-on-frame-active"
-    : "border-transparent text-foreground-on-frame hover:bg-fill-frame-medium active:bg-fill-frame-medium";
+  // pressed wash on hover and press, held while its list is open. The list
+  // floats, so it is not "you are here" yellow; the held tier comes from the
+  // PopoverTrigger's own aria-expanded (raft-design states.md#open).
+  const stateClass = "border-transparent text-foreground-on-frame hover:bg-fill-frame-medium active:bg-fill-frame-medium open-popup:bg-fill-frame-medium";
   return (
     <button
       {...buttonProps}

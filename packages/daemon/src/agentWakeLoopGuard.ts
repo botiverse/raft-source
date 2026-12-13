@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@botiverse/raft-shared";
+import { applyInboxMessageMutation, type AgentMessage, type NormalizedAgentInboxPurgeFilter } from "@botiverse/raft-shared";
 import type { RuntimeTraceCounters } from "./runtimeCommunicationTrace";
 
 /**
@@ -235,6 +235,41 @@ export class WakeLoopGuard {
     const out: Array<{ key: string; message: AgentMessage }> = [];
     for (const [key, record] of this.#parked.get(agentId) ?? []) if (record.message) out.push({ key, message: record.message });
     return out;
+  }
+
+  agentIdsWithParkedMessages(): string[] {
+    const ids: string[] = [];
+    for (const [agentId, byKey] of this.#parked) {
+      for (const record of byKey.values()) {
+        if (record.message) {
+          ids.push(agentId);
+          break;
+        }
+      }
+    }
+    return ids;
+  }
+
+  mutateParked(agentId: string, filter: NormalizedAgentInboxPurgeFilter): { removedKeys: string[]; updatedCount: number } {
+    if (filter.isEmpty) return { removedKeys: [], updatedCount: 0 };
+    const byKey = this.#parked.get(agentId);
+    if (!byKey || byKey.size === 0) return { removedKeys: [], updatedCount: 0 };
+    const removedKeys: string[] = [];
+    let updatedCount = 0;
+    for (const [key, record] of [...byKey.entries()]) {
+      if (!record.message) continue;
+      const outcome = applyInboxMessageMutation(record.message, filter);
+      if (outcome.kind === "drop") {
+        byKey.delete(key);
+        this.#backoffUntil.get(agentId)?.delete(key);
+        removedKeys.push(key);
+      } else if (outcome.kind === "update") {
+        record.message = outcome.message;
+        updatedCount += 1;
+      }
+    }
+    if (byKey.size === 0) this.#parked.delete(agentId);
+    return { removedKeys, updatedCount };
   }
 
   /**

@@ -4,6 +4,8 @@ import { PHONE_MEDIA_QUERY } from "../../components/ui/NarrowDialog";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { isShortcutOverridden, useShortcutOverrides } from "../shortcuts/overrides";
 import { SHORTCUT_COMMANDS } from "../shortcuts/registry";
+import { useWorkspaceTabKeysShown } from "../../workspace/workspaceTabKeysShown";
+import { useVoiceDictationAvailable } from "../composer/voiceDictationGate";
 import { openShortcutsToCustomize } from "./shortcutHelpStore";
 import "../shortcuts/shortcutAccountBridge";
 
@@ -16,8 +18,11 @@ export function ShortcutSettingsEntry() {
   const { formatMessage } = useIntl();
   const phone = useMediaQuery(PHONE_MEDIA_QUERY);
   const overrides = useShortcutOverrides();
+  // Flag-gated commands count only while their rows are listed (registry `workspaceTabs` / `voiceDictation`).
+  const workspaceTabs = useWorkspaceTabKeysShown((s) => s.shown);
+  const voiceDictation = useVoiceDictationAvailable();
   if (phone) return null;
-  const changed = SHORTCUT_COMMANDS.filter((command) => command.rebindable && isShortcutOverridden(command.id, overrides)).length;
+  const changed = SHORTCUT_COMMANDS.filter((command) => command.rebindable && (workspaceTabs || !command.workspaceTabs) && (voiceDictation || !command.voiceDictation) && isShortcutOverridden(command.id, overrides)).length;
   return (
     <ListRow variant="plain" interactive={false} data-testid="keyboard-shortcuts-settings-entry">
       <ListRowBody>

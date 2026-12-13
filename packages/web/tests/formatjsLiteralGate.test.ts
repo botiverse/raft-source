@@ -2469,7 +2469,31 @@ test("real corpus: structural, catalog-id, and template-glue filters remove audi
   // its waiting count with `{" · "}`, as the subtitle's place and count are: structural punctuation, not copy: 98 -> 99.
   // The private App invite page (IntegrationInvitePage, #wg-apps-ux:#28) says its installed line in one message and
   // no longer shows the target's `/slug`, so its glue (the line's spaces and stop, the slug's `/`) went: 99 -> 97.
-  assert.equal(filteredKeys, 97, `audited structural key count; got ${filteredKeys}`);
+  // A message's Artifact card says its details in one meta line (ArtifactMetaLine, #proj-mobile:#440): author,
+  // time, comments (and an older version) between aria-hidden `·` separators, each part its own element so only
+  // the author is cut: structural punctuation, not copy: 97 -> 98.
+  // The server-mode TasksPanel was deleted (unreachable since the Tasks page, #proj-workspace:#474), and with its
+  // header the `{" "}` spacer before "Channel tasks": 98 -> 97.
+  // The Move agent dialog's target list (TargetComputerList, TargetListControls, #wg-agent-migration:#33) puts an
+  // sr-only `, ` between a row's name and its This device tag or owner, and between a runtime's name, its tag and its
+  // count in the filter menu, so a screen reader pauses between them: structural punctuation, not copy: 97 -> 99.
+  // Its runtime filter's button shows at most two marks, then `+{more}` for the rest (TargetListControls,
+  // #wg-agent-migration:#37), aria-hidden as the button is named by the runtimes in words: a `+` before a count,
+  // the shape of the channel overflow's former `+`, structural punctuation, not copy: 99 -> 100.
+  // The workspace New tab (workspace/newTab/NewTabPage.tsx, #proj-workspace:#490): a part's heading joins its name
+  // and the channel's with ` · ` ("This channel · #launch-week"), and a row's end joins who and when with `{" · "}`,
+  // each its own element so the time is never cut: structural punctuation, not copy: 100 -> 102.
+  // An inline thread reply row (InlineThreadReplies, #triage:#725) joins the reply's words and its attachment
+  // label with `" · "` ("test · 1 个附件"), the label its own element: structural punctuation, not copy: 102 -> 103.
+  // Failed turn notice (AgentTypingLine, AgentFailedTurnLine, #proj-runtime:#139) joins failed-turn and
+  // working/typing segments and manager `Retry · View logs` actions with `" · "` / `"·"`: structural punctuation: 103 -> 105.
+  // MCP accounts under the account model (#wg-apps-ux:#61): the shared row, a person's row, the agent profile's App
+  // row and Settings › Accounts I've authorized (McpModelSharedRow, McpModelPersonalRow, McpModelAgentAppRows,
+  // McpModelMyAccounts) each join the row's line and its sign-in-expired status with ` · `, the status its own
+  // element: structural punctuation, not copy: 105 -> 109.
+  // Settings › IM bridges' What syncs table (ImBridgeConnectionPage, #botiverse-raft-IM-bridge:#87) marks a direction
+  // that doesn't apply with "—", its meaning in the cell's aria-label and the table's caption: 109 -> 110.
+  assert.equal(filteredKeys, 110, `audited structural key count; got ${filteredKeys}`);
   assert.ok(filteredHits > 100, `hits must exceed prior 100; got ${filteredHits}`);
   // HandoffCreateFlow's `· ${session.model}` suffix is dynamic metadata glue, the
   // same shape as EditChannelDialog's `· ${…}` suffixes.
@@ -2507,14 +2531,17 @@ test("real corpus: structural, catalog-id, and template-glue filters remove audi
   // 12 -> 11 keys and hits: Settings › AI Providers went with provider
   // connections (provider_connections_v0), and with it VerifiedOnRow's chip
   // title `` `${runtime} · ${model} · ${verifiedAt}` ``.
+  // 11 -> 10 keys and hits: MessageInput's external-mention description moved to
+  // externalMemberMentionDescription() (Feishu bridge step 0-D: the member's own
+  // provider label, then its workspace), a plain .ts helper outside the JSX surface.
   assert.equal(
     glueFilteredOut.length,
-    11,
+    10,
     `audited dynamic/translated template-glue key count; got ${JSON.stringify(glueFilteredOut)}`,
   );
   assert.equal(
     glueFilteredOut.reduce((n, e) => n + e.count, 0),
-    11,
+    10,
     "each audited glue key currently occurs once",
   );
   // Structural drops 75 (including the two compatibility source paths);
@@ -2583,8 +2610,10 @@ test("real corpus: structural, catalog-id, and template-glue filters remove audi
     // (every card renders from its spec, #proj-apps:#40 P9): 11 -> 10.
     // A task hand-off card's "→" between who handed it and to whom (TaskHandoffCard, #wg-task-v2:#20): 10 -> 11.
     // The card's title became "Assigned to {name}" and the "→" went (#wg-task-v2:#29): 11 -> 10.
-    10,
-    `expected 10 former-gap keys filtered; got ${JSON.stringify(formerGapFiltered)}`,
+    // The Move agent target list's sr-only ", " (TargetComputerList: "miles-dev, Miles"; TargetListControls:
+    // "Claude Code, Kirby uses, 5"), as ServerRowUnread's: two new per-file "," keys (#wg-agent-migration:#33): 10 -> 12.
+    12,
+    `expected 12 former-gap keys filtered; got ${JSON.stringify(formerGapFiltered)}`,
   );
 
   // B examples + technical tokens remain; catalog MessageIds and safe glue are gone.

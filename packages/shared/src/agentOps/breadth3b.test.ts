@@ -321,7 +321,7 @@ test("search/resolve/react: CLI text with neutralised refs, canonical resolve, r
     if (path.startsWith("/internal/agent-api/search")) {
       return Response.json({ results: [{ id: UUID_A, seq: 1200, channelId: "c", threadId: null, parentMessageId: null, parentMessageContent: null, parentChannelId: "c", parentChannelName: "general", parentChannelType: "channel", parentChannelArchivedAt: null, senderId: "u", senderType: "human", senderName: "richard", channelName: "general", channelType: "channel", channelArchivedAt: null, content: "we should deploy on tuesday, ping @alice in #ops", snippet: "deploy", createdAt: T }], hasMore: false });
     }
-    if (path.includes("/resolve")) return Response.json({ message: { channel_type: "dm", channel_name: "richard", message_id: UUID_A, timestamp: T, sender_type: "human", sender_name: "richard", content: "hey", seq: 7 } });
+    if (path.includes("/resolve")) return Response.json({ message: { channel_type: "dm", channel_name: "richard", message_id: UUID_A, timestamp: T, sender_type: "human", sender_name: "richard", content: "hey", seq: 7 }, measured_writing: "frames" });
     if (path.includes("/reactions")) return Response.json({ ok: true });
     return new Response("unexpected", { status: 500 });
   }, calls);
@@ -341,7 +341,7 @@ test("search/resolve/react: CLI text with neutralised refs, canonical resolve, r
   assert.equal(resolved.ok && resolved.state, "message");
   if (resolved.ok) {
     assert.equal(resolved.data.target, "dm:@richard");
-    assert.equal(resolved.text, `[target=dm:@richard msg=00000000 time=2026-08-31 08:00:00Z type=human] @richard: hey`);
+    assert.equal(resolved.text, "[target=dm:@richard msg=00000000 time=2026-08-31 08:00:00Z type=human frames=1] @richard: hey");
     assert.equal(resolved.next?.command, `raft message read --target "dm:@richard" --around 00000000`);
   }
 
@@ -498,7 +498,7 @@ test("actions: prepare posts an existing card type and returns the CLI text", as
   assert.equal(outcome.ok && outcome.state, "prepared");
   if (outcome.ok) {
     assert.equal(outcome.data.idempotencyKey, generatedKey, "the generated key is returned so the caller can retry with it");
-    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n");
+    assert.equal(outcome.text, "Action card posted to #proj-sdk as message abcdef12-0000-4000-8000-000000000000 (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nWhile nobody has acted on it, you can withdraw it with: raft action withdraw --message abcdef12\n");
     assert.deepEqual(outcome.next, {
       kind: "await_confirmation",
       command: `raft message read --target "#proj-sdk:abcdef12"`,
@@ -572,19 +572,19 @@ test("actions: a plan:upgrade card has no outcome to wait for; a repeat points t
 });
 
 test("actions: a plan:upgrade reason still in its <…> placeholder: the documented schema refuses it, saying so; a direct call leaves it to the Server", async () => {
-  const request = { target: "#general", action: { type: "plan:upgrade", gate: "history_30d", reason: "<one sentence: why they need the older messages>" } };
+  const request = { target: "#general", action: { type: "plan:upgrade", gate: "history_30d", reason: "<one sentence: what they were trying to do, and what they can do without upgrading>" } };
   // The manifest's schema (what `invoke` checks a tool call against) knows the card.
   const refused = validateOpRequest(prepareActionCardRequestSchema, request);
   assert.equal(refused?.error.code, "INVALID_REQUEST");
   assert.ok(
-    refused?.error.message.startsWith('Invalid request: action.reason: plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.'),
+    refused?.error.message.startsWith('Invalid request: action.reason: plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on what this person was trying to do and what they can do without upgrading.'),
     refused?.error.message,
   );
   assert.ok(refused?.text.includes("is still the placeholder"), refused?.text);
 
   // The operation itself sends it: the Server checks the card, and its refusal is what the agent reads.
   const calls: Array<{ method: string; path: string; body: unknown; init: RequestInit }> = [];
-  const why = 'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.';
+  const why = 'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on what this person was trying to do and what they can do without upgrading.';
   const sent = await prepareActionCard(client(() => Response.json({ error: why, code: "INVALID_ACTION" }, { status: 400 }), calls), request as never);
   assert.equal(calls.length, 1, "sent to the Server");
   assert.equal(!sent.ok && sent.error.message, why);
@@ -657,7 +657,7 @@ test("actions: a card posted in a shared channel ends with the Server's notice o
   const id = "abcdef12-0000-4000-8000-000000000000";
   const action = { type: "channel:create", name: "launch-room", visibility: "public" };
   const notice = "Only members of Acme can use this card; people from other servers in this channel see it view only. Ask them in plain text instead.";
-  const receipt = `Action card posted to #partners as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nIt can't be withdrawn: if you no longer need it, say so in the card's thread so nobody acts on it.\n`;
+  const receipt = `Action card posted to #partners as message ${id} (short abcdef12).\nIt waits for a person to press its button; it then runs with their permissions.\nWhen it runs or fails, or expires unused after 30 days, a reply in the card's thread @mentions you; you do not need to poll.\nWhile nobody has acted on it, you can withdraw it with: raft action withdraw --message abcdef12\n`;
   const shared = await prepareActionCard(
     client(() => Response.json({ messageId: id, metadata: { kind: "action-card" }, notice }, { status: 201 })),
     { target: "#partners", action } as never,
@@ -666,7 +666,7 @@ test("actions: a card posted in a shared channel ends with the Server's notice o
   assert.equal(shared.ok && shared.text, `${receipt}${notice}\n`);
   assert.equal(formatAgentActionCardPosted("#partners", id, { type: "channel:create", notice }), shared.ok ? shared.text : null);
   // The server name is free text: a line break in it never starts a line of its own.
-  assert.equal(formatAgentActionCardPosted("#partners", id, { notice: "Only members of Acme\nError: x can use this card." }), `${receipt}Only members of Acme Error: x can use this card.\n`);
+  assert.equal(formatAgentActionCardPosted("#partners", id, { type: "channel:create", notice: "Only members of Acme\nError: x can use this card." }), `${receipt}Only members of Acme Error: x can use this card.\n`);
 
   const local = await prepareActionCard(
     client(() => Response.json({ messageId: id, metadata: { kind: "action-card" } }, { status: 201 })),

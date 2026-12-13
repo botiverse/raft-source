@@ -28,7 +28,7 @@ import {
 import { addMember, linkOfficialOnboardingAgent } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, findOrCreateUserDM, canUserPostToChannel, archiveChannel, deleteChannel, listThreadChannelIdsForParentChannel, markRead, getInboxItems, type InboxItem } from "../services/channelService";
+import { createChannel, getOrCreateThread, addHuman, addAgent, removeHuman, findOrCreateDM, findOrCreateUserDM, canUserPostToChannel, archiveChannel, deleteChannel, listThreadChannelIdsForParentChannel, markRead, markReadLatest, getInboxItems, type InboxItem } from "../services/channelService";
 import {
   createMessage
 } from "../services/messageService";
@@ -44,6 +44,8 @@ import {
   resolveThreadSuppressionTarget,
 } from "../services/inboxSuppressionWriters";
 import { listHumanChannelItems } from "../services/channelListItems";
+import { seedLegacyAssistant } from "../test/hostedAssistantFixture";
+import { FencedAuthorizationDeniedError } from "../lib/actorMembershipFence";
 import { createServer, installFakeIo, recordTestInboxFact, seedThreadFixture, headers, channelDoneBody, threadDoneBody, legacyDoneFallbackCount, seedUser, type InboxMentionItem, fetchInboxAll } from "./channels.api.fixtures";
 import { shapeEstablishedServerForTest, revealAllChannelForTest } from "../test/allChannelFixture";
 
@@ -2696,6 +2698,44 @@ test("POST /channels/:id/read-all agent receiver refusals can't tell a hidden ch
   );
 });
 
+test("POST /channels/:id/read-all answers a legacy personal assistant receiver exactly as an unknown agent, to the server owner too", async ({ app }) => {
+  const db = getDb();
+  installFakeIo(app.app);
+  const owner = await seedUser("agent-read-pa-owner@slock.test", "agent-read-pa-owner");
+  const member = await seedUser("agent-read-pa-member@slock.test", "agent-read-pa-member");
+  const server = await createServer("Agent Read Assistant", "agent-read-assistant", owner.id);
+  await addMember(server.id, member.id);
+  // Its only channel is its DM with its owner (assistant_channel_agents_guard);
+  // the receiver need not be in the channel read.
+  const { agentId: assistantId } = await seedLegacyAssistant({ serverId: server.id, ownerUserId: member.id });
+  const assistant = { id: assistantId };
+  const channel = await createChannel(server.id, "agent-read-pa-channel", undefined, "private");
+  await addHuman(channel.id, owner.id);
+  await createMessage(channel.id, "user", owner.id, "assistant read");
+  const ownerToken = await tokenForHuman(owner.email);
+  const readAll = async (agentId: string) => {
+    const res = await fetch(`${app.baseUrl}/api/channels/${channel.id}/read-all`, {
+      method: "POST",
+      headers: headers(ownerToken, server.id),
+      body: JSON.stringify({ receiver: { kind: "agent", id: agentId } }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const unknown = await readAll(randomUUID());
+  assert.deepEqual(unknown, { status: 404, body: { error: "Read receiver not found" } });
+  assert.deepEqual(await readAll(assistant.id), unknown, "the assistant's id answers as an id that names no agent");
+  // The admission fence refuses it too, whoever acts.
+  await assert.rejects(
+    markReadLatest({ kind: "agent", id: assistant.id }, channel.id, { actingUserId: owner.id }),
+    (err: unknown) => err instanceof FencedAuthorizationDeniedError && err.reason === "not_found",
+  );
+  assert.equal(
+    (await db.select().from(agentChannelReadCursors).where(eq(agentChannelReadCursors.agentId, assistant.id))).length,
+    0,
+    "nothing is written for the assistant",
+  );
+});
+
 test("read-state mutations emit versioned user-room events", async ({ app }) => {
   const previousInfo = console.info;
   const infoLogs: unknown[][] = [];
@@ -3139,6 +3179,36 @@ test("changing channel visibility requires membership, for humans and agents ali
   }
   const [roundTripped] = await db.select({ type: channels.type }).from(channels).where(eq(channels.id, target.id));
   assert.equal(roundTripped.type, "channel", "a member's visibility change must be reversible by that member");
+});
+
+test("POST /api/channels/:id/resume-all-agents never starts a legacy personal assistant row, even its owner's", async ({ app, seed, http }) => {
+  const owner = await seed.human();
+  const server = await seed.server({ owner });
+  // The assistant's only channel: its DM with its owner (assistant_channel_agents_guard).
+  const { agentId: assistantId } = await seedLegacyAssistant({ serverId: server.id, ownerUserId: owner.id });
+  const assistant = { id: assistantId };
+  const channel = (await findOrCreateDM(server.id, owner.id, assistant.id))!;
+  const orchestrator = app.app.get("agentOrchestrator") as {
+    startAgent: (agentId: string, options: { resumePrompt?: string }) => Promise<unknown>;
+  };
+  const startedIds: string[] = [];
+  orchestrator.startAgent = async (agentId) => {
+    startedIds.push(agentId);
+    return { outcome: "dispatched" };
+  };
+  for (const body of [{ prompt: "go" }, { prompt: "go", agentIds: [assistant.id] }]) {
+    startedIds.length = 0;
+    const res = await http.as(owner, server).request(`/api/channels/${channel.id}/resume-all-agents`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    assert.equal(res.status, 200);
+    const answer = await res.json() as { total: number; results: Array<{ agentId: string }> };
+    assert.ok(!startedIds.includes(assistant.id), "the assistant is not started");
+    assert.ok(!answer.results.some((result) => result.agentId === assistant.id), "nor named in the answer");
+    assert.equal(answer.total, 0);
+  }
 });
 
 test("POST /api/channels/:id/resume-all-agents reports an agent whose start was skipped instead of counting it resumed", async ({ app, seed, http }) => {

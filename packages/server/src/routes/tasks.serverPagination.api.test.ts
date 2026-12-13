@@ -174,6 +174,8 @@ test("GET /api/tasks/server?detail=summary omits description bodies and keeps na
   assert.equal(body.next_cursor, null, "single page must close the cursor");
   assert.equal(body.tasks.length, 2);
 
+  // `conversationUnreadCount` is added only for a task whose conversation the
+  // reader follows (none here): tasks.serverConversationUnread.api.test.ts.
   const expectedKeys = [
     "activityAt", "channelId", "channelName", "channelType", "claimedAt", "claimedById",
     "claimedByName", "claimedByType", "completedAt", "conversationReplyCount", "createdAt", "createdById",
@@ -293,7 +295,7 @@ test("GET /api/tasks/server composes the status filter with pagination", async (
   assert.equal(inProgress.pages, 2, "2 in_progress at limit 1 must take 2 pages");
 });
 
-test("GET /api/tasks/server lists private-channel tasks to members only, never DM or archived tasks, legacy and paginated alike", async ({ app }) => {
+test("GET /api/tasks/server lists private-channel and DM tasks to their members only, never archived tasks, legacy and paginated alike", async ({ app }) => {
   const db = getDb();
   const owner = await seedUser("vis-owner@slock.test", "vis-owner");
   const reader = await seedUser("vis-reader@slock.test", "vis-reader");
@@ -312,30 +314,30 @@ test("GET /api/tasks/server lists private-channel tasks to members only, never D
   const { tasks: openTasks } = await taskService.createTasks(open.id, "user", owner.id, [{ title: "open-1" }, { title: "open-2" }]);
   const { tasks: closedTasks } = await taskService.createTasks(closed.id, "user", owner.id, [{ title: "closed-1" }]);
   await taskService.createTasks(archived.id, "user", owner.id, [{ title: "archived-1" }]);
-  await taskService.createTasks(dm.id, "user", owner.id, [{ title: "dm-1" }]);
+  const { tasks: dmTasks } = await taskService.createTasks(dm.id, "user", owner.id, [{ title: "dm-1" }]);
   await db.update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, archived.id));
 
   const readerHeaders = authHeaders(await tokenForHuman(reader.email), server.id);
   const ownerHeaders = authHeaders(await tokenForHuman(owner.email), server.id);
 
-  // A non-member of the private channel sees only the public channel's tasks, archived excluded.
+  // A non-member of the private channel and the DM sees only the public channel's tasks, archived excluded.
   const readerPages = await fetchAllPages(app.baseUrl, readerHeaders, "limit=1");
   assert.deepEqual(
     readerPages.items.map((task) => task.id).sort(),
     openTasks.map((task) => task.id).sort(),
   );
 
-  // The board is the visibility entry's public, private and joint channels,
-  // non-archived: the private channel's member sees its tasks; DM tasks stay
-  // off the board (product choice). Pagination reproduces the legacy read.
+  // The board is the visibility entry's public, private and joint channels
+  // and the reader's own DMs, non-archived: the private channel's member sees
+  // its tasks, the DM's participant its DM's. Pagination reproduces the legacy read.
   const legacyRes = await fetch(`${app.baseUrl}/api/tasks/server`, { headers: ownerHeaders });
   assert.equal(legacyRes.status, 200);
   const legacyBody = await legacyRes.json() as { tasks: Array<{ id: string }> };
   const ownerPages = await fetchAllPages(app.baseUrl, ownerHeaders, "limit=1");
   assert.deepEqual(
     ownerPages.items.map((task) => task.id).sort(),
-    [...openTasks, ...closedTasks].map((task) => task.id).sort(),
-    "public and private-member tasks; archived and DM tasks stay off the board",
+    [...openTasks, ...closedTasks, ...dmTasks].map((task) => task.id).sort(),
+    "public, private-member and own-DM tasks; archived tasks stay off the board",
   );
   assert.deepEqual(
     ownerPages.items.map((task) => task.id).sort(),

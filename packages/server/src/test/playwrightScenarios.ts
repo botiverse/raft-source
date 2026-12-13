@@ -9,6 +9,7 @@ import { addMember, createServer } from "../services/serverService";
 import { acceptJointChannelInvite, createJointChannel, getOrCreateThread } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { shapeEstablishedServerForTest } from "./allChannelFixture";
+import { deleteAuditRowsOfServersForDisposableDatabase } from "./auditRowsOfServers";
 
 /** Per-attempt tenants in the disposable Playwright database. No production mount. */
 export function playwrightScenarios(capability: string): RouterType {
@@ -21,8 +22,12 @@ export function playwrightScenarios(capability: string): RouterType {
     const db = getDb();
     // Hard deletion is confined to this ephemeral database and a server created
     // by this registry. Never accept an arbitrary server/user id from a test.
-    await db.delete(servers).where(eq(servers.id, serverId));
-    await db.delete(users).where(inArray(users.id, userIds));
+    // The audit tables' keys to servers and agents are RESTRICT: their rows go first.
+    await db.transaction(async (tx) => {
+      await deleteAuditRowsOfServersForDisposableDatabase(tx, [serverId]);
+      await tx.delete(servers).where(eq(servers.id, serverId));
+      await tx.delete(users).where(inArray(users.id, userIds));
+    });
     owned.delete(serverId);
   }
 

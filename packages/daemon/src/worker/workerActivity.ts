@@ -5,7 +5,7 @@
 // session's events (`noteActivity`) and tells the WorkerHost through a
 // timeline port: the events, traces and row changes go out there.
 
-import { WORKER_EVENT_IDS_MAX, WORKER_TOOL_NAME_PATTERN, type WorkerEventData, type WorkerEventKind } from "@botiverse/raft-shared";
+import { foldAgentOneLineText, WORKER_EVENT_IDS_MAX, WORKER_TOOL_NAME_PATTERN, type WorkerEventData, type WorkerEventKind } from "@botiverse/raft-shared";
 import type { WorkerDeliveryQueue } from "./workerDeliveryQueue";
 import type { WorkerInfo } from "./workerHost";
 import { turnTokens } from "./workerLaunchConfig";
@@ -35,7 +35,8 @@ export interface WorkerTimelinePort {
 
 /** The first words of a line, at most `words` and ~40 characters, for `raft worker list`. */
 function fewWords(text: string, words = 6): string {
-  const folded = text.replace(/\s+/gu, " ").trim();
+  // Every line separator, not `\s` alone (it misses U+001C to U+001E and U+0085): the shared one-line fold.
+  const folded = foldAgentOneLineText(text);
   let out = folded.split(" ").slice(0, words).join(" ");
   if (out.length > 40) out = `${out.slice(0, 39).trimEnd()}…`;
   return out.replace(/[.:;,]+$/u, "");

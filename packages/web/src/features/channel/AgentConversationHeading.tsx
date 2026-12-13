@@ -23,7 +23,7 @@ export function AgentConversationHeading({ agentName, side, children }: {
     <div className="flex min-w-0 flex-1 items-center gap-3" data-testid="agent-conversation-heading">
       {/* raft-ui's head rule: one line from md up (who can see it after the name, giving way first), stacked on a phone. */}
       <PanelHeaderContent className="min-w-14 flex-initial">
-        {children ? <div className="flex min-w-0 items-center gap-2">{children}</div> : null}
+        {children ? <div className="flex min-w-0 items-baseline gap-2">{children}</div> : null}
         <PanelMeta render={<p />} className="truncate" data-testid="agent-conversation-audience">{agentConversationAudience(formatMessage, side, agentName)}</PanelMeta>
       </PanelHeaderContent>
     </div>

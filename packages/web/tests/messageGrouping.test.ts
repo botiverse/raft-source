@@ -12,6 +12,7 @@ import {
 import type {
   GroupableMessage,
 } from "../src/components/message/messageGrouping";
+import { opensOwnGroupAfterMutation } from "../src/components/message/messageMutation";
 
 function msg(overrides: Partial<GroupableMessage> & Pick<GroupableMessage, "id">): GroupableMessage {
   return {
@@ -192,4 +193,19 @@ test("external messages only share a header while their frozen display name and 
   assert.equal(group.get("b")?.showName, false);
   assert.equal(group.get("c")?.showName, true);
   assert.equal(group.get("d")?.showAvatar, true);
+});
+
+test("with edit/delete on, an edited or deleted message opens its own group; the next one may continue it", () => {
+  const messages = [
+    msg({ id: "a", createdAt: "2026-07-01T15:00:00Z" }),
+    { ...msg({ id: "b", createdAt: "2026-07-01T15:00:30Z" }), editedAt: "2026-07-01T15:01:00Z" },
+    msg({ id: "c", createdAt: "2026-07-01T15:00:40Z" }),
+    msg({ id: "d", createdAt: "2026-07-01T15:00:50Z", deletedAt: "2026-07-01T15:01:10Z" }),
+  ];
+  const on = computeMessageGrouping(messages, undefined, undefined, undefined, opensOwnGroupAfterMutation);
+  assert.equal(on.get("b")?.showName, true, "edited: \"(edited)\" follows its time");
+  assert.equal(on.get("c")?.showName, false, "the next one continues it");
+  assert.equal(on.get("d")?.showName, true, "deleted: its notice keeps avatar, name and time");
+  const off = computeMessageGrouping(messages);
+  assert.deepEqual(["b", "c", "d"].map((id) => off.get(id)?.showName), [false, false, false], "flag off: grouped as before");
 });

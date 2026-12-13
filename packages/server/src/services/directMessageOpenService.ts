@@ -33,7 +33,13 @@ async function existingDmWithUser(serverId: string, requesterUserId: string, use
     .find((dm) => dm.peerType === "user" && dm.peerId === userId)?.id ?? null;
 }
 
-/** The agent `findOrCreateDM` would accept: live in this server, and not someone else's assistant (RFC 074 §2). */
+/**
+ * The agent a person may DM: live in this server, and not a legacy personal
+ * assistant row of someone else. Its owner may still reopen the DM they had
+ * with it (the DB's assistant_channel_agents_guard allows it no other
+ * channel); it no longer answers there (its credentials are refused,
+ * assistant_removed). Until P5 drops the column (#proj-assistant:#41 P5).
+ */
 async function dmableAgent(serverId: string, requesterUserId: string, agentId: string): Promise<boolean> {
   const [agent] = await getDb()
     .select({ assistantOwnerUserId: agents.assistantOwnerUserId })
@@ -45,11 +51,10 @@ async function dmableAgent(serverId: string, requesterUserId: string, agentId: s
 
 /**
  * Every rule of "Send DM", writing nothing: whether `requesterUserId` may
- * open (or reuse) this DM, and the DM when it already exists. A personal
- * assistant's dry-run forward answers "creates a DM" from this.
+ * open (or reuse) this DM, and the DM when it already exists.
  * - a Guest has no DMs, new or existing (#wg-rbac:#15);
- * - an agent must be live in this server, and an assistant's only DM is the
- *   one with its owner (RFC 074 §2; `findOrCreateDM` checks it again as it writes);
+ * - an agent must be live in this server and not someone else's legacy
+ *   personal assistant row (dmableAgent);
  * - a person: while the human directory is hidden from the requester, only an
  *   existing DM (self-DM always OK); they must be a member of this server; a
  *   Guest cannot be added to a new DM.

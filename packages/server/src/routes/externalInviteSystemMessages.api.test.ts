@@ -85,7 +85,7 @@ async function expectStatus(response: Response, status: number) {
 }
 
 async function convertToJoint(host: Host) {
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: host.room.id, createdByUserId: host.owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: host.room.id, createdByUserId: host.owner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
 }
 

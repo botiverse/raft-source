@@ -19,6 +19,7 @@ import {
   isReminderOfferedMessage,
   type OfferedMessage,
 } from "./agentRepeatedWakeGuard";
+import { agentPageOf } from "../test/agentPageToken";
 import { agentRepeatedWakeStoppedNoticeText } from "./agentActionRequiredNoticeService";
 
 const AGENT = "agent-1";
@@ -661,14 +662,14 @@ test("the owner notice names the message, says it stays unread and how to hand i
     emptyTurns: 10,
     messageRef: "#general msg=abcd1234",
     excluded: true,
-    agentUrl: "https://app.example/s/x/agent/1",
-  });
+    agentPage: agentPageOf("https://app.example/s/x/agent/1"),
+  }).content;
   assert.match(text, /^Raft stopped @grok-bot: it was woken 10 times in a row by the same message and did nothing with it\./);
   assert.match(text, /That message \(#general msg=abcd1234\) stays unread/);
   assert.match(text, /until you start the agent from its page\. New messages still wake it as usual\./);
   assert.match(text, /Agent page: https:\/\/app\.example\/s\/x\/agent\/1$/);
-  assert.match(agentRepeatedWakeStoppedNoticeText({ agentName: "a", emptyTurns: 12, messageRef: null, excluded: true, agentUrl: null }), /^Raft stopped @a: .*\nThat message stays unread, /);
-  const backlog = agentRepeatedWakeStoppedNoticeText({ agentName: "a", emptyTurns: 12, messageRef: null, excluded: false, agentUrl: null });
+  assert.match(agentRepeatedWakeStoppedNoticeText({ agentName: "a", emptyTurns: 12, messageRef: null, excluded: true, agentPage: null }).content, /^Raft stopped @a: .*\nThat message stays unread, /);
+  const backlog = agentRepeatedWakeStoppedNoticeText({ agentName: "a", emptyTurns: 12, messageRef: null, excluded: false, agentPage: null }).content;
   assert.match(backlog, /\nThat message stays unread\. New messages still wake it as usual; if it keeps getting stuck, start it again from its page\.$/);
   assert.doesNotMatch(backlog, /no longer offers/);
 });

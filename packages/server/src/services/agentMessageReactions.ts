@@ -10,11 +10,12 @@
 // reader requires one name per id), with one difference from the row a
 // person reads: a reactor that is not a Raft account is named in
 // `reactorNames` as in `reactors`, never by the other service's display name.
-import { inArray } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { AGENT_API_MESSAGE_REACTION_REACTORS_MAX, type AgentApiMessageReactor } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, externalActorProjections, users } from "../db/schema";
+import { agents, externalActorProjections, servers, users } from "../db/schema";
 import { UUID_RE } from "../lib/messageId";
+import { isLiveAgentRow, isLiveUserRow } from "../platform/actors";
 import { toAgentVisibleExternalSender } from "./externalAgentProvenance";
 
 type WebReactionSummary = { emoji: string; count: number; reactorIds: readonly string[]; reactorNames: readonly string[] };
@@ -30,8 +31,8 @@ function isWebReactionSummary(value: unknown): value is WebReactionSummary {
  * These messages with `reactors` on each of their reactions: the first
  * AGENT_API_MESSAGE_REACTION_REACTORS_MAX per emoji, in the order they
  * reacted. A person or an agent is named by handle (no `@`, so the text
- * pings no one); one whose account is not live (a deleted agent, a retired
- * person) or has no name keeps the name it is shown by and is marked
+ * pings no one); one whose account is not live (a deleted agent, an agent of
+ * a closed server, a retired person) or has no name keeps the name it is shown by and is marked
  * `no_current_handle: true`, so that name is never written as a handle;
  * someone mirrored from another service, or whose row is
  * gone, as `external`: `+<source>:<the name the web shows>` with
@@ -62,7 +63,8 @@ export async function withAgentMessageReactions<T extends { reactions?: unknown 
   // An id that is no Raft id has no row to read: its reactor is named as an outside one below.
   const [userRows, agentRows] = ids.length === 0 ? [[], []] : await Promise.all([
     db.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(inArray(users.id, ids)),
-    db.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt }).from(agents).where(inArray(agents.id, ids)),
+    db.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+      .innerJoin(servers, eq(servers.id, agents.serverId)).where(inArray(agents.id, ids)),
   ]);
   const people = new Map(userRows.map((row) => [row.id, row]));
   const agentsById = new Map(agentRows.map((row) => [row.id, row]));
@@ -74,12 +76,13 @@ export async function withAgentMessageReactions<T extends { reactions?: unknown 
   const reactorOf = (id: string, shownName: string): AgentApiMessageReactor => {
     // `no_current_handle`: the name printed is not a live account's own name, so no reader may write it as a handle.
     const agent = agentsById.get(id);
-    // A deleted agent's handle may be another agent's now: the name it is shown by (a display name, free text).
-    if (agent) return agent.deletedAt ? { name: shownName, kind: "agent", no_current_handle: true } : { name: agent.name, kind: "agent" };
+    // A deleted agent's handle may be another agent's now, and a closed server's agent's name may be the purge's
+    // placeholder: the name it is shown by (a display name, free text). The one rule: platform isLiveAgentRow.
+    if (agent) return isLiveAgentRow(agent) ? { name: agent.name, kind: "agent" } : { name: shownName, kind: "agent", no_current_handle: true };
     const person = people.get(id);
     if (person) {
       // A retired account (deleted, or a retired staging self-account) is not live; one with no name is shown by its display name.
-      if (person.name && !person.retiredAt) return { name: person.name, kind: "human" };
+      if (isLiveUserRow(person)) return { name: person.name, kind: "human" };
       return { name: person.name || shownName, kind: "human", no_current_handle: true };
     }
     // Not a Raft account (or its row is gone): the shown name is free text, never a handle.

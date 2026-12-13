@@ -30,7 +30,6 @@ import { objectFiles, serverFileUploadUsageMonths } from "../../db/schema";
 import { createAgent } from "../../services/agentService";
 import { __setAgentApiWriteBudgetsForTests } from "../../services/agentApiWriteLimits";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
-import { ASSISTANT_ROUTE_DECISIONS } from "../../services/assistantRouteAllowlist";
 import { addAgent, addHuman, createChannel } from "../../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../../services/featureFlagService";
 import { billingUsageMonth } from "../../services/fileUploadQuotaService";
@@ -291,9 +290,9 @@ test("upload: over the quota on Free, an agent whose Computer can post an upgrad
   await getDb().insert(serverFileUploadUsageMonths).values({ serverId: world.server.id, month: billingUsageMonth(), usedBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, reservedBytes: 0 })
     .onConflictDoUpdate({ target: [serverFileUploadUsageMonths.serverId, serverFileUploadUsageMonths.month], set: { usedBytes: FREE_MONTHLY_FILE_UPLOAD_LIMIT_BYTES, reservedBytes: 0 } });
   const hint = [
-    "The image was not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the image wasn't stored and why, then offer an upgrade card unless that is clearly out of place here (put what the image is for in place of the <…>):",
+    "The image was not stored: this server is on the Free plan and has used this month's upload allowance. Pro would take it. Say in the conversation that the image wasn't stored and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):",
     `raft action prepare --target "#${world.priv.name}" <<'RAFTACTION'`,
-    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what the image is for>"}',
+    '{"type":"plan:upgrade","gate":"upload_monthly_quota","reason":"<one sentence: what they were trying to do, and what they can do without upgrading>"}',
     "RAFTACTION",
   ].join("\n");
   const over = await agentUpload(app, world.keys.a, world.site, testPng("over"));
@@ -678,8 +677,6 @@ test("an agent reads a comment's image as it reads the comments (artifactComment
   const shot = await putObjectFile({ object: { kind: ARTIFACT_OBJECT_KIND, id: world.site }, parent: `version:${randomUUID()}`, bytes: testPng("shot"), uploadedBy: { type: "user", id: world.owner.id }, quota: "exempt" });
   const notComment = await agentRead(app, world.keys.b, world.site, shot.id);
   assert.deepEqual([notComment.status, notComment.code], [404, "IMAGE_NOT_FOUND"], "only a comment's or a draft's image");
-  // No assistant reaches either route (Artifacts is no assistant's app).
-  assert.deepEqual([ASSISTANT_ROUTE_DECISIONS.artifactCommentImage.allow, ASSISTANT_ROUTE_DECISIONS.artifactCommentImageUpload.allow], [false, false]);
 });
 
 test("an agent's upload: only one who takes part in the Artifact, raw bytes with a Content-Length within the limit", async ({ app, seed }) => {

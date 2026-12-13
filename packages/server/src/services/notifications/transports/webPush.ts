@@ -28,7 +28,7 @@ import webpush from "web-push";
 import { formatPushSurfaceTitle, PUSH_ENDPOINT_HASH_LENGTH } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../../../db/index";
 import { pushSubscriptions } from "../../../db/schema";
-import { createAppWebhookPinnedLookup } from "../../appNotificationDeliveryService";
+import { createAppWebhookPinnedLookup, pickPinnedWebhookAddress } from "../../appNotificationDeliveryService";
 import { isPublicWebhookAddress } from "../../appWebhookConfigService";
 import type { BuiltNotification, ExternalSendResult, WebPushSubscriptionTarget } from "../types";
 import { WEB_PUSH_PAYLOAD_MAX_BYTES, jsonByteLength, shrinkTextToFit } from "./payloadBudget";
@@ -122,7 +122,7 @@ export async function resolvePublicWebPushAddress(endpoint: string): Promise<Web
   if (!hostname) return null;
   const addresses = await lookupWithDeadline(hostname);
   if (addresses.length === 0 || addresses.some((entry) => !isPublicWebhookAddress(entry.address))) return null;
-  return addresses[0];
+  return pickPinnedWebhookAddress(addresses);
 }
 
 /** The stored endpoint is not a public HTTPS host (or resolves to a non-public address). */

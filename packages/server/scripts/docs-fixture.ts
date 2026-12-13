@@ -63,6 +63,7 @@ import { getOrCreateThread } from "../src/services/channelService";
 import { recordInboxFactsForPersistedMessages } from "../src/services/messageService";
 import { buildSearchText } from "../src/services/searchTokenizer";
 import { getStorage } from "../src/services/storageService";
+import { deleteAuditRowsOfServersForDisposableDatabase } from "../src/test/auditRowsOfServers";
 
 const {
   users,
@@ -366,6 +367,8 @@ async function main() {
       await db.execute(sql`delete from workflow_instances where server_id in ${oldIds}`);
       await db.execute(sql`delete from agent_runtime_profiles where server_id in ${oldIds}`);
       await db.execute(sql`update servers set onboarding_agent_id = null, official_onboarding_agent_id = null where id in ${oldIds}`);
+      // The audit tables' keys to servers and agents are RESTRICT (production only soft-deletes).
+      await deleteAuditRowsOfServersForDisposableDatabase(db, oldIds);
       for (const id of oldIds) {
         await db.delete(servers).where(eq(servers.id, id));
       }

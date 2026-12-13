@@ -3,6 +3,7 @@ import type { ConversationContext } from "../../store/messageStore";
 import type { useAppNavigate } from "../../hooks/useAppNavigate";
 import { isConversationTarget } from "./forwardComposerModel";
 import type { ForwardSearchTarget } from "./forwardComposerModel";
+import type { ChannelNamer } from "../agent/channelDisplayName";
 
 type AppNavigate = ReturnType<typeof useAppNavigate>;
 
@@ -20,11 +21,23 @@ function conversationRow(delivery: ForwardViewDelivery): ForwardSearchTarget | n
   return delivery.target && isConversationTarget(delivery.target) ? delivery.target : null;
 }
 
-/** The toast's name for the destination: a DM, `#channel`, or a thread / task row's own title. */
-export function forwardDeliveryLabel(delivery: ForwardViewDelivery): string {
+/**
+ * The toast's name for the destination: a DM, a channel as `nameChannel` names
+ * it (`#channel`, a Lounge by its title), or a thread / task row's own title.
+ * `named` gives the name a destination must be called by where it has one
+ * ("{Name} (private chat)" for an agent's DM while Lounges are on), null where
+ * the default does.
+ */
+export function forwardDeliveryLabel(
+  delivery: ForwardViewDelivery,
+  nameChannel: ChannelNamer,
+  named: (channel: Channel) => string | null = () => null,
+): string {
   const row = conversationRow(delivery);
   if (row) return row.title;
-  return delivery.destination.type === "dm" ? "DM" : `#${delivery.destination.name}`;
+  const name = named(delivery.destination);
+  if (name) return name;
+  return delivery.destination.type === "dm" ? "DM" : nameChannel(delivery.destination).label;
 }
 
 /**

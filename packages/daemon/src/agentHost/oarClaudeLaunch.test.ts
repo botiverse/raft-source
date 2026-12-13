@@ -2,12 +2,20 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hydrateRuntimeConfig, runtimeConfigToLaunchFields, type AgentConfig } from "@botiverse/raft-shared";
+import { hydrateRuntimeConfig, RUNTIME_CONFIG_VERSION, runtimeConfigToLaunchFields, type AgentConfig } from "@botiverse/raft-shared";
 import { CONTINUATION_ANSWER_TOOL_NAME, RAFT_CONTINUATION_TOOL_ENV } from "@botiverse/raft-shared/src/continuations/index";
 import { CLAUDE_CODE_ENTRYPOINT, CLAUDE_DISALLOWED_TOOLS, type SpawnContext } from "../drivers/index";
 import { loadOarSessionRuntime, oarInstalledSessionCapabilities } from "../oarLoader";
-import { buildOarClaudeProviderIsolationEnv, prepareClaudeOarLaunch, type PrepareClaudeOarLaunchDeps } from "./oarClaudeLaunch";
+import {
+  buildOarClaudeProviderIsolationEnv,
+  isOarClaudeVersion,
+  OAR_CLAUDE_MIN_VERSION,
+  prepareClaudeOarLaunch,
+  type PrepareClaudeOarLaunchDeps,
+} from "./oarClaudeLaunch";
 import { OarLaunchDeclined } from "./oarLaunch";
+import { parseWorkerName, workerKey } from "../worker/workerIdentity";
+import type { Runtime } from "@botiverse/oar";
 
 function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
   return {
@@ -95,6 +103,8 @@ test("prepareClaudeOarLaunch builds a default OAR Claude launch matching legacy 
     assert.equal(launch.options.appendSystemPrompt, "You are a Raft agent.");
     assert.equal(launch.options.systemPrompt, undefined);
     assert.equal(launch.options.serviceTier, undefined);
+    assert.equal(launch.options.effort, undefined);
+    assert.equal(launch.options.effortFallback, undefined, "effortFallback must be omitted when effort is unset");
     assert.equal(launch.options.userConfiguration, undefined);
     assert.deepEqual(launch.options.disallowedTools, CLAUDE_DISALLOWED_TOOLS.split(","));
     assert.equal(launch.options.env?.CLAUDECODE, null, "strips inherited CLAUDECODE");
@@ -120,6 +130,50 @@ test("prepareClaudeOarLaunch builds a default OAR Claude launch matching legacy 
   });
 });
 
+test("prepareClaudeOarLaunch turns Claude Code's silent-turn reminder off for a Worker and leaves an agent's own launch as it was", async () => {
+  // #raft-airwing-1:#35: "The user hasn't heard from you in a while" has no audience inside a Worker.
+  await withTempDir(async (cwd) => {
+    const claudeRuntime = await loadOarSessionRuntime("claude");
+    const launchFor = (ctx: SpawnContext, inherited: NodeJS.ProcessEnv = { PATH: "/usr/bin:/bin", HOME: "/home/tester" }) => prepareClaudeOarLaunch(ctx, {
+      loadRuntime: async () => claudeRuntime,
+      resolveCommand: async () => "/usr/local/bin/claude",
+      prepareTransport: fakeTransport(inherited),
+      prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+      inheritedEnv: inherited,
+      platform: "linux",
+    });
+    const asWorker = (ctx: SpawnContext): SpawnContext => ({
+      ...ctx,
+      worker: { key: workerKey("agent-claude-1", parseWorkerName("w1")!), cliStateDir: path.join(cwd, "w1-cli-state") },
+    });
+    const deepseek: Partial<AgentConfig> = {
+      runtimeConfig: {
+        version: RUNTIME_CONFIG_VERSION,
+        runtime: "claude",
+        model: { kind: "custom", name: "deepseek-v4-pro" },
+        mode: { kind: "default" },
+        provider: { kind: "custom", apiUrl: "https://api.deepseek.com/anthropic", authType: "api_key", apiKey: "sk-deepseek-test" },
+      },
+    } as Partial<AgentConfig>;
+
+    const own = await launchFor(makeSpawnContext(cwd));
+    assert.equal(own.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, undefined, "an agent's own launch is left to Claude Code");
+    const ownDeepseek = await launchFor(makeSpawnContext(cwd, deepseek));
+    assert.equal(ownDeepseek.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, undefined, "an agent's own DeepSeek launch too");
+
+    const worker = await launchFor(asWorker(makeSpawnContext(cwd)));
+    assert.equal(worker.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0", "a Worker's launch turns the reminder off");
+    const workerDeepseek = await launchFor(asWorker(makeSpawnContext(cwd, deepseek)));
+    assert.equal(workerDeepseek.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0", "so does a Worker's Claude Code launch on DeepSeek");
+
+    const operatorOn = await launchFor(asWorker(makeSpawnContext(cwd)), { PATH: "/usr/bin:/bin", HOME: "/home/tester", CLAUDE_CODE_SILENT_TURN_REMINDER: "1" });
+    assert.notEqual(operatorOn.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "0", "the operator's own value is never overridden");
+    assert.notEqual(operatorOn.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, null, "nor stripped");
+    const envVarsOn = await launchFor(asWorker(makeSpawnContext(cwd, { envVars: { CLAUDE_CODE_SILENT_TURN_REMINDER: "1" } })));
+    assert.equal(envVarsOn.options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER, "1", "nor is the agent's own envVars value");
+  });
+});
+
 test("prepareClaudeOarLaunch maps fast mode, effort, model, and resume onto OAR SessionOptions", async () => {
   await withTempDir(async (cwd) => {
     const claudeRuntime = await loadOarSessionRuntime("claude");
@@ -134,7 +188,7 @@ test("prepareClaudeOarLaunch maps fast mode, effort, model, and resume onto OAR 
       },
     }), {
       loadRuntime: async () => claudeRuntime,
-      resolveCommand: async () => "/Applications/Claude Code URL Handler.app/Contents/MacOS/claude",
+      resolveCommand: async () => "/Users/tester/.local/bin/claude",
       prepareTransport: fakeTransport({ PATH: "/usr/bin" }),
       prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
       inheritedEnv: { PATH: "/usr/bin" },
@@ -143,6 +197,7 @@ test("prepareClaudeOarLaunch maps fast mode, effort, model, and resume onto OAR 
 
     assert.equal(launch.options.model, "opus");
     assert.equal(launch.options.effort, "high");
+    assert.equal(launch.options.effortFallback, "any");
     assert.equal(launch.options.serviceTier, "fast");
     assert.equal(launch.options.serviceTierFallback, "default");
     assert.equal(launch.options.resume, "sess-claude-42");
@@ -394,5 +449,283 @@ test("#oar-raft:#64: prepareClaudeOarLaunch falls back to OAR installation probe
       (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "claude_not_found",
     );
     assert.equal(probeCalls, 0);
+  });
+});
+
+test("prepareClaudeOarLaunch launches the command of OAR's own installation; a cancelled start rejects rather than reading as not found", async () => {
+  await withTempDir(async (cwd) => {
+    const claudeRuntime = await loadOarSessionRuntime("claude");
+    let probes = 0;
+    const withInstallation = (installation: Runtime["installation"]): Runtime => Object.assign(Object.create(Object.getPrototypeOf(claudeRuntime)), claudeRuntime, { installation });
+    const runtime = withInstallation(async () => {
+      probes += 1;
+      return { kind: "available", via: "executable", command: "/home/tester/.local/bin/claude", version: "2.1.300 (Claude Code)" };
+    });
+    const launch = await prepareClaudeOarLaunch(makeSpawnContext(cwd), {
+      loadRuntime: async () => runtime,
+      prepareTransport: fakeTransport({ PATH: "/usr/bin" }),
+      prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+      inheritedEnv: { PATH: "/usr/bin" },
+      platform: "linux",
+    });
+    assert.equal(launch.installation.via === "executable" ? launch.installation.command : null, "/home/tester/.local/bin/claude");
+    assert.equal(launch.installation.via === "executable" ? launch.installation.version : null, "2.1.300 (Claude Code)");
+    assert.equal(probes, 1);
+
+    // A claude that is not Claude Code is never launched: the start declines as not found.
+    const node = withInstallation(async () => ({ kind: "unsupported", code: "unrecognized_executable", via: "executable", command: "/usr/local/bin/claude", reason: "did not identify as Claude Code" }));
+    await assert.rejects(
+      prepareClaudeOarLaunch(makeSpawnContext(cwd), { loadRuntime: async () => node, platform: "linux" }),
+      (err: unknown) => err instanceof OarLaunchDeclined && err.reason === "claude_not_found",
+    );
+
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(
+      prepareClaudeOarLaunch({ ...makeSpawnContext(cwd), launchSignal: cancelled.signal }, { loadRuntime: async () => runtime, platform: "linux" }),
+      (err: unknown) => !(err instanceof OarLaunchDeclined) && (err as { code?: unknown }).code === "ABORT_ERR",
+    );
+  });
+});
+
+test("prepareClaudeOarLaunch strips inherited CLAUDE_CODE_EFFORT_LEVEL when reasoningEffort is configured (#raft-feature-flag:#41)", async () => {
+  await withTempDir(async (cwd) => {
+    const claudeRuntime = await loadOarSessionRuntime("claude");
+    const inherited = { PATH: "/usr/bin", CLAUDE_CODE_EFFORT_LEVEL: "medium" };
+
+    // 1. Agent sets reasoningEffort="high": inherited CLAUDE_CODE_EFFORT_LEVEL is stripped via null overlay.
+    const withEffort = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd, {
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "claude-opus-5[1m]" },
+          mode: { kind: "default" },
+          reasoningEffort: "high",
+        },
+      }),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => "/usr/local/bin/claude",
+        prepareTransport: fakeTransport(inherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: inherited,
+        platform: "darwin",
+      },
+    );
+    assert.equal(withEffort.options.effort, "high");
+    assert.equal(withEffort.options.env?.CLAUDE_CODE_EFFORT_LEVEL, null);
+
+    // 2. Agent does not configure reasoningEffort: inherited host value is left alone.
+    const withoutEffort = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => "/usr/local/bin/claude",
+        prepareTransport: fakeTransport(inherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: inherited,
+        platform: "darwin",
+      },
+    );
+    assert.equal(withoutEffort.options.effort, undefined);
+    assert.equal(withoutEffort.options.env?.CLAUDE_CODE_EFFORT_LEVEL, "medium");
+
+    // 3. Agent explicitly sets CLAUDE_CODE_EFFORT_LEVEL in envVars: explicit env wins.
+    const explicitOverride = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd, {
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "claude-opus-5[1m]" },
+          mode: { kind: "default" },
+          reasoningEffort: "high",
+          envVars: { CLAUDE_CODE_EFFORT_LEVEL: "low" },
+        },
+      }),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => "/usr/local/bin/claude",
+        prepareTransport: fakeTransport(inherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: inherited,
+        platform: "darwin",
+      },
+    );
+    assert.equal(explicitOverride.options.env?.CLAUDE_CODE_EFFORT_LEVEL, "low");
+
+    // 4. Empty/whitespace CLAUDE_CODE_EFFORT_LEVEL in envVars does not block stripping.
+    const emptyOverride = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd, {
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "claude-opus-5[1m]" },
+          mode: { kind: "default" },
+          reasoningEffort: "high",
+          envVars: { CLAUDE_CODE_EFFORT_LEVEL: "   " },
+        },
+      }),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => "/usr/local/bin/claude",
+        prepareTransport: fakeTransport(inherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: inherited,
+        platform: "darwin",
+      },
+    );
+    assert.equal(emptyOverride.options.env?.CLAUDE_CODE_EFFORT_LEVEL, null);
+
+    // 5. Windows case-insensitive inherited `claude_code_effort_level` is stripped to null.
+    const winInherited = { PATH: "C:\\Windows", claude_code_effort_level: "medium" };
+    const winWithEffort = await prepareClaudeOarLaunch(
+      makeSpawnContext(cwd, {
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "claude",
+          provider: { kind: "default" },
+          model: { kind: "preset", id: "claude-opus-5[1m]" },
+          mode: { kind: "default" },
+          reasoningEffort: "high",
+        },
+      }),
+      {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => "C:\\Users\\tester\\.local\\bin\\claude.exe",
+        prepareTransport: fakeTransport(winInherited),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: winInherited,
+        platform: "win32",
+      },
+    );
+    assert.equal(winWithEffort.options.env?.claude_code_effort_level, null);
+  });
+});
+
+test("isOarClaudeVersion enforces the 2.1.280 get_status floor (#raft-feature-flag:#85)", () => {
+  assert.equal(OAR_CLAUDE_MIN_VERSION, "2.1.280");
+  for (const ok of ["2.1.280", "2.1.280 (Claude Code)", "2.1.326 (Claude Code)", "2.2.0", "3.0.0"]) {
+    assert.equal(isOarClaudeVersion(ok), true, ok);
+  }
+  for (const bad of ["2.1.279", "2.1.278 (Claude Code)", "2.1.114 (Claude Code)", "2.0.76", "1.0.88", "unknown", "", null, undefined]) {
+    assert.equal(isOarClaudeVersion(bad), false, String(bad));
+  }
+});
+
+test("prepareClaudeOarLaunch routes Claude CLI < 2.1.280 to legacy via prelaunchRoute without running transport/MCP (#raft-feature-flag:#85)", async () => {
+  await withTempDir(async (cwd) => {
+    const claudeRuntime = await loadOarSessionRuntime("claude");
+    const withInstallation = (installation: Runtime["installation"]): Runtime =>
+      Object.assign(Object.create(Object.getPrototypeOf(claudeRuntime)), claudeRuntime, { installation });
+    let transportCalls = 0;
+    let mcpCalls = 0;
+    const oldHostRuntime = withInstallation(async () => ({
+      kind: "available",
+      via: "executable",
+      command: "/usr/local/bin/claude",
+      version: "2.1.278 (Claude Code)",
+    }));
+
+    // 1. Default host installation older than 2.1.280 declines pre-launch with prelaunchRoute: true.
+    await assert.rejects(
+      prepareClaudeOarLaunch(makeSpawnContext(cwd), {
+        loadRuntime: async () => oldHostRuntime,
+        prepareTransport: async (ctx, extraEnv) => {
+          transportCalls += 1;
+          return fakeTransport({ PATH: "/usr/bin" })(ctx, extraEnv);
+        },
+        prepareManagedMcp: async () => {
+          mcpCalls += 1;
+          return { endpoint: null, hasContinuationRunner: false };
+        },
+        inheritedEnv: { PATH: "/usr/bin" },
+        platform: "linux",
+      }),
+      (err: unknown) =>
+        err instanceof OarLaunchDeclined
+        && err.reason === "claude_version_unsupported"
+        && err.prelaunchRoute === true,
+    );
+    assert.equal(transportCalls, 0, "must not prepare transport for unsupported CLI");
+    assert.equal(mcpCalls, 0, "must not start managed MCP proxy for unsupported CLI");
+
+    // 2. Agent-env installation fallback older than 2.1.280 also declines with prelaunchRoute: true.
+    await assert.rejects(
+      prepareClaudeOarLaunch(makeSpawnContext(cwd, { envVars: { PATH: "/opt/old-claude/bin" } }), {
+        loadRuntime: async () => claudeRuntime,
+        resolveCommand: async () => null,
+        readInstallation: async () => ({
+          kind: "available",
+          via: "executable",
+          command: "/opt/old-claude/bin/claude",
+          version: "2.1.274 (Claude Code)",
+        }),
+        prepareTransport: fakeTransport({ PATH: "/usr/bin" }),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: { PATH: "/usr/bin" },
+        platform: "linux",
+      }),
+      (err: unknown) =>
+        err instanceof OarLaunchDeclined
+        && err.reason === "claude_version_unsupported"
+        && err.prelaunchRoute === true,
+    );
+
+    // 3. Explicit custom command older than 2.1.280 is probed via OAR_CLAUDE_BIN and routed pre-launch.
+    const probedBins: Array<string | null | undefined> = [];
+    const customCmdConfig: Partial<AgentConfig> = {
+      runtimeConfig: {
+        version: RUNTIME_CONFIG_VERSION,
+        runtime: "claude",
+        provider: { kind: "default" },
+        model: { kind: "preset", id: "sonnet" },
+        mode: { kind: "default" },
+        command: "/opt/old-claude/claude",
+      } as unknown as AgentConfig["runtimeConfig"],
+    };
+    const probingRuntime = withInstallation(async (opts) => {
+      probedBins.push(opts?.env?.OAR_CLAUDE_BIN);
+      return {
+        kind: "available",
+        via: "executable",
+        command: "/opt/old-claude/claude",
+        version: "2.1.278 (Claude Code)",
+      };
+    });
+    await assert.rejects(
+      prepareClaudeOarLaunch(makeSpawnContext(cwd, customCmdConfig), {
+        loadRuntime: async () => probingRuntime,
+        prepareTransport: fakeTransport({ PATH: "/usr/bin" }),
+        prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+        inheritedEnv: { PATH: "/usr/bin" },
+        platform: "linux",
+      }),
+      (err: unknown) =>
+        err instanceof OarLaunchDeclined
+        && err.reason === "claude_version_unsupported"
+        && err.prelaunchRoute === true,
+    );
+    assert.deepEqual(probedBins, ["/opt/old-claude/claude"]);
+
+    // 4. Explicit custom wrapper script that does not identify as Claude Code is not blocked.
+    const wrapperRuntime = withInstallation(async () => ({
+      kind: "unsupported",
+      code: "unrecognized_executable",
+      via: "executable",
+      command: "/opt/custom-wrapper/claude",
+      reason: "wrapper",
+    }));
+    const wrapperLaunch = await prepareClaudeOarLaunch(makeSpawnContext(cwd, customCmdConfig), {
+      loadRuntime: async () => wrapperRuntime,
+      prepareTransport: fakeTransport({ PATH: "/usr/bin" }),
+      prepareManagedMcp: async () => ({ endpoint: null, hasContinuationRunner: false }),
+      inheritedEnv: { PATH: "/usr/bin" },
+      platform: "linux",
+    });
+    assert.equal(wrapperLaunch.installation.via === "executable" ? wrapperLaunch.installation.command : null, "/opt/old-claude/claude");
   });
 });

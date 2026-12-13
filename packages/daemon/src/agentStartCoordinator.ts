@@ -1,4 +1,4 @@
-import type { AgentConfig, AgentMessage, AgentStartOpenTasks, TraceContext } from "@botiverse/raft-shared";
+import type { AgentConfig, AgentMessage, AgentStartActiveWorkbench, AgentStartOpenTasks, TraceContext } from "@botiverse/raft-shared";
 import type { RecoveryGrant } from "./runtimeOutcomeOutbox";
 
 /**
@@ -21,6 +21,8 @@ export type AgentStartQueueItem = {
   unreadSummary?: Record<string, number>;
   /** The open tasks the server's resume start named (`agent:start` `openTasks`). */
   openTasks?: AgentStartOpenTasks;
+  /** Live Raft workbench snapshot for the recycle screen's `<active-state>` block (`#proj-runtime:#128`). */
+  activeWorkbench?: AgentStartActiveWorkbench;
   resumePrompt?: string;
   launchId?: string;
   // RFC 071: the recovery grant of the admitted human start this start is

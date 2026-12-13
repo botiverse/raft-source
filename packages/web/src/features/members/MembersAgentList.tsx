@@ -3,8 +3,9 @@ import { memo, useCallback, useContext, useId } from "react";
 import type { ReactNode } from "react";
 import { useIntl } from "react-intl";
 import StatusDot from "../../components/ui/StatusDot";
+import { TruncatedTooltip } from "../../components/message/TruncatedTooltip";
 import { SkeletonTextBar } from "../../components/ui/Skeleton";
-import { useAgentDisplayState } from "../../store/agentStore";
+import { useAgentCurrentActivityState, useAgentDisplayState } from "../../store/agentStore";
 import type { MessageId } from "../../i18n/messages/en";
 import type { Machine } from "../../store/machineStore";
 import { formatActivityText, formatAgentDisplayStateText, membersStatusWordActivity } from "../../utils/activity";
@@ -43,9 +44,14 @@ const COL_ACTIONS = "w-8 shrink-0";
 
 // The name line: the name, then the role word and the app tag on its baseline.
 const NAME_LINE = "flex min-w-0 items-baseline gap-2";
+// The name keeps at least 3ch and otherwise gives way, ending in an ellipsis
+// (the whole name in a tooltip only while it is cut, and in the row's
+// accessible name): a long one ran over the Status column, which keeps its
+// width (Kirby, #triage:#710).
+const NAME_CLASS = "min-w-[3ch] flex-initial";
 
 // The short presence words a Status cell can say (the column's sizer): an
-// agent's activity, "Likely online" before its state arrives, a paused assistant.
+// agent's activity, "Likely online" before its state arrives.
 const STATUS_WORD_IDS: readonly MessageId[] = [
   "activity.status.online",
   "activity.status.likelyOnline",
@@ -53,7 +59,6 @@ const STATUS_WORD_IDS: readonly MessageId[] = [
   "activity.status.workingEllipsis",
   "activity.status.error",
   "activity.status.offline",
-  "assistant.paused.chip",
 ];
 
 /**
@@ -117,17 +122,18 @@ const AgentRow = memo(function AgentRow({ entry, machine, showComputer, selected
   const id = useId();
   // One read of the agent's state for both its avatar light and its Status column.
   const state = useAgentDisplayState(agent.id, agent);
+  const activityState = useAgentCurrentActivityState(agent.id);
   // The column says the short presence word; the full state (an external
-  // agent's "Last active this minute", a block, a pause) is its title.
+  // agent's "Last active this minute", a block) is its title.
   const statusText = formatAgentDisplayStateText(intl, state, { withDetail: false });
   // Working through its Workers (Kirby): the column says the short "Working", as for an agent working itself;
   // the full sentence ("Working through 2 Workers") is the cell's title, like every other state's.
-  const statusWord = state.blocked || state.attention || state.paused || state.likelyOnline
+  const statusWord = state.blocked || state.attention || state.likelyOnline
     ? statusText
     : formatActivityText(formatMessage, membersStatusWordActivity(state), "");
   const external = Boolean(state.isExternal && !state.isOnline);
   const { runtime, model } = agentRuntimeFacts(agent, formatMessage, deprecatedHere);
-  const reasoning = agentReasoningEffortFact(agent, formatMessage);
+  const reasoning = agentReasoningEffortFact(agent, formatMessage, activityState);
   const folded = usage
     ? [model, runtime].filter(Boolean).join(" · ")
     : [runtime, model, showComputer ? machine?.name : null].filter(Boolean).join(" · ");
@@ -164,7 +170,11 @@ const AgentRow = memo(function AgentRow({ entry, machine, showComputer, selected
       />
       <ListRowBody>
         <span className={NAME_LINE}>
-          <ListRowTitle className="min-w-[3ch] flex-none" data-testid="member-entry-name">{entry.name}</ListRowTitle>
+          <ListRowTitle className={NAME_CLASS} data-testid="member-entry-name">
+            <TruncatedTooltip content={entry.name} preset="plain" measureOnHover className="block truncate" testId="member-entry-name-text">
+              {entry.name}
+            </TruncatedTooltip>
+          </ListRowTitle>
           <span id={`${id}-meta`} className="contents">
             <MemberEntryRoleWord entry={entry} className="shrink-0 text-caption font-medium text-foreground-hint" />
             <MemberEntryAppTag entry={entry} className="self-center" />

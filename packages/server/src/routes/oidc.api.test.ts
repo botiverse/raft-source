@@ -405,6 +405,10 @@ test("standard OIDC discovery, authorization, PKCE, ID token, JWKS, and email cl
     const scopedJwt = parseJwt(sameServerBody.id_token);
     assert.equal(scopedJwt.payload.iss, `https://api.raft.test/oidc/${server.slug}`);
     assert.equal(scopedJwt.payload.server_id, server.id);
+    // #proj-apps:#132: every ID token carries its own random jti.
+    assert.match(String(jwt.payload.jti), /^[A-Za-z0-9_-]{22}$/);
+    assert.match(String(scopedJwt.payload.jti), /^[A-Za-z0-9_-]{22}$/);
+    assert.notEqual(jwt.payload.jti, scopedJwt.payload.jti);
 
     // The segment may name the Server by id as well as by slug.
     const sameServerById = await exchangeAtMount(`/oidc/${server.id}`);

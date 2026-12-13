@@ -13,6 +13,10 @@ const REGION_TITLE: Record<string, MessageId> = {
   artifact: "artifacts.viewer.regionLabel",
   profile: "agent.detail.tab.profile",
   shortcuts: "keyboardShortcuts.title",
+  "workspace-shell": "workspace.tabs.label",
+  "workspace-shell-2": "workspace.tabs.label",
+  "workspace-shell-3": "workspace.tabs.label",
+  "workspace-shell-4": "workspace.tabs.label",
 };
 
 /**

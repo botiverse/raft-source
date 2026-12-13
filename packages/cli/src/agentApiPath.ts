@@ -230,7 +230,7 @@ function cliErrorFromClientFailure(failure: AgentApiClientFailure): CliError {
   }
 }
 
-function apiResponseFromClientResult<K extends AgentApiRouteKey>(
+export function apiResponseFromClientResult<K extends AgentApiRouteKey>(
   result: AgentApiClientResult<K>,
 ): ApiResponse<AgentApiResponseByRoute[K]> {
   if (result.ok) {
@@ -420,6 +420,15 @@ export function createAgentApiClient(client: CliAgentApiHttpClient, agentId: str
         body: AgentApiRequestBodyByRoute["messageCardUpdate"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
+      readForEdit: (params: AgentApiRequestParamsByRoute["messageEditRead"]) =>
+        requestClientAsApiResponse(agentApi.messages.readForEdit(params)),
+      edit: (
+        params: AgentApiRequestParamsByRoute["messageEdit"],
+        body: AgentApiRequestBodyByRoute["messageEdit"],
+      ) =>
+        requestClientAsApiResponse(agentApi.messages.edit(params, body)),
+      delete: (params: AgentApiRequestParamsByRoute["messageDelete"]) =>
+        requestClientAsApiResponse(agentApi.messages.delete(params)),
     },
     channels: {
       join: (params: AgentApiRequestParamsByRoute["channelJoin"]) =>
@@ -571,6 +580,15 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         body: AgentApiRequestBodyByRoute["messageCardUpdate"],
       ) =>
         requestClientAsApiResponse(agentApi.messages.updateCard(params, body)),
+      readForEdit: (params: AgentApiRequestParamsByRoute["messageEditRead"]) =>
+        requestClientAsApiResponse(agentApi.messages.readForEdit(params)),
+      edit: (
+        params: AgentApiRequestParamsByRoute["messageEdit"],
+        body: AgentApiRequestBodyByRoute["messageEdit"],
+      ) =>
+        requestClientAsApiResponse(agentApi.messages.edit(params, body)),
+      delete: (params: AgentApiRequestParamsByRoute["messageDelete"]) =>
+        requestClientAsApiResponse(agentApi.messages.delete(params)),
     },
     channels: {
       join: (params: AgentApiRequestParamsByRoute["channelJoin"]) =>
@@ -660,6 +678,8 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
         requestClientAsApiResponse(agentApi.integrations.manageApp(body)),
       updateAppLogo: (form: FormData) =>
         requestMultipartContractAgentApiRoute(client, "integrationAppLogoUpdate", form),
+      updateAppMonochromeIcon: (form: FormData) =>
+        requestMultipartContractAgentApiRoute(client, "integrationAppMonochromeIconUpdate", form),
       listApps: () =>
         requestClientAsApiResponse(agentApi.integrations.listApps()),
       cardButtons: (body: AgentApiRequestBodyByRoute["integrationAppCardButtons"]) =>
@@ -678,6 +698,9 @@ export function createAgentApiSurfaceClient(client: CliAgentApiHttpClient, optio
     actions: {
       prepare: (body: AgentApiRequestBodyByRoute["actionPrepare"]) =>
         requestClientAsApiResponse(agentApi.actions.prepare(body)),
+      // `raft agent login claim`: the answer holds the new agent's key, shown this once.
+      claimExternalAgentLogin: (params: AgentApiRequestParamsByRoute["actionClaimExternalAgentLogin"]) =>
+        requestClientAsApiResponse(agentApi.actions.claimExternalAgentLogin(params)),
     },
     mentions: {
       pendingActions: (query?: AgentApiRequestQueryByRoute["mentionActionsPending"]) =>

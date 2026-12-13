@@ -125,3 +125,21 @@ test("a plain send failure with no echo still removes the row, restores the draf
   assert.equal(textarea.value, "hello retry");
   assert.deepEqual(channelRows(), []);
 });
+
+test("#proj-deploy:#50: a send answered 503 primary_unavailable keeps the draft and says unconfirmed, not failed", async () => {
+  console.error = () => {};
+  const send = async (): Promise<SendMessageResult> => {
+    throw Object.assign(new Error("HTTP 503"), {
+      isAxiosError: true,
+      response: { status: 503, data: { error: "The database is temporarily unavailable", code: "primary_unavailable" }, headers: { "retry-after": "5" } },
+    });
+  };
+  const { textarea, form } = setupComposer(send as never);
+
+  await typeAndSubmit(textarea, form, "hello during the outage");
+
+  await waitFor(() => assert.ok(screen.queryByText("Couldn't confirm this was saved. Check, then try again in a moment.") !== null));
+  assert.equal(textarea.value, "hello during the outage");
+  assert.ok(screen.queryByText("Failed to send message") === null);
+  assert.deepEqual(channelRows(), []);
+});

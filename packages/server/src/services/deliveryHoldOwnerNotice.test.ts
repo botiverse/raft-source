@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import type { DeliveryHoldActivityDiagnostic } from "@botiverse/raft-shared";
+import { readDeliveryHoldNotice, type DeliveryHoldActivityDiagnostic } from "@botiverse/raft-shared";
 
 import {
   DELIVERY_HOLD_EPISODE_END_CONFIRM_MS,
@@ -13,6 +13,8 @@ import {
   InMemoryDeliveryHoldEpisodeStore,
   decodeDeliveryHoldEpisode,
   deliveryHeldLongNoticeText,
+  deliveryHoldNoticeMetadata,
+  deliveryHoldRecoveredNoticeText,
   deliveryHoldEpisodeKey,
   deliveryHoldEpisodeTtlMs,
   deliveryHoldSweepAction,
@@ -273,6 +275,39 @@ test("#106: the long-hold text names a model's own window, or the window the pro
   assert.equal(first(deliveryHeldLongNoticeText({ ...base, window: "seven_day", model: "Fable" })), "@alice on the computer \"Studio\" has not been able to reply for over an hour: the account they use has reached its Fable weekly limit.");
   assert.equal(first(deliveryHeldLongNoticeText({ ...base, window: null, model: "Fable" })), "@alice on the computer \"Studio\" has not been able to reply for over an hour: the account they use has reached its Fable weekly limit.");
   assert.equal(first(deliveryHeldLongNoticeText({ ...base, window: "five_hour", model: null })), "@alice on the computer \"Studio\" has not been able to reply for over an hour: the account they use has reached its 5-hour usage limit.");
+});
+
+test("both notices carry the facts of their English text as actionMetadata (shared DeliveryHoldNotice)", () => {
+  const untilMs = Date.UTC(2026, 10, 24, 15, 30);
+  const agents = [{ id: "a", name: "alice", runtime: "claude", model: "opus" }, { id: "b", name: "bob", runtime: "claude", model: null }];
+  const held: Extract<DeliveryHoldOwnerNoticeMessage, { kind: "delivery_held_long" }> = { kind: "delivery_held_long", computerName: "Studio", agents, reason: "provider_limit", detail: "quota_exhausted", window: "seven_day", model: "Fable", untilMs };
+  // The record is unchanged (agents, notifications and older clients read it).
+  assert.equal(deliveryHeldLongNoticeText(held), [
+    "@alice and @bob on the computer \"Studio\" have not been able to reply for over an hour: the account they use has reached its Fable weekly limit.",
+    "Model: Claude Code opus, Claude Code.",
+    "The limit should reset around 2026-11-24 15:30 UTC. Messages are kept and will be delivered then; or move the agents to another computer.",
+  ].join("\n"));
+  const heldMetadata = deliveryHoldNoticeMetadata(held);
+  assert.deepEqual(heldMetadata, {
+    kind: "delivery-hold-notice",
+    version: 1,
+    notice: "held_long",
+    computerName: "Studio",
+    agents,
+    reason: "provider_limit",
+    detail: "quota_exhausted",
+    window: "seven_day",
+    model: "Fable",
+    untilMs,
+  });
+  assert.deepEqual(readDeliveryHoldNotice(heldMetadata), heldMetadata, "what the server writes, the shared reader reads back");
+
+  const noticeAtMs = Date.UTC(2026, 10, 24, 9, 5);
+  const recovered: Extract<DeliveryHoldOwnerNoticeMessage, { kind: "delivery_hold_recovered" }> = { kind: "delivery_hold_recovered", computerName: "Studio", agents: [{ id: "a", name: "alice" }], noticeAtMs };
+  assert.equal(deliveryHoldRecoveredNoticeText(recovered), "Update on the notice of 2026-11-24 09:05 UTC: @alice on the computer \"Studio\" can reply again.");
+  const recoveredMetadata = deliveryHoldNoticeMetadata(recovered);
+  assert.deepEqual(recoveredMetadata, { kind: "delivery-hold-notice", version: 1, notice: "recovered", computerName: "Studio", agents: [{ id: "a", name: "alice" }], noticeAtMs });
+  assert.deepEqual(readDeliveryHoldNotice(recoveredMetadata), recoveredMetadata);
 });
 
 // ── Coordinator, on the in-process store ──

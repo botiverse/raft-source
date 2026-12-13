@@ -22,7 +22,7 @@ function realBudgets() {
 }
 
 test("artifact uploads: an agent's 600 and a server's 1200 a minute hold across replicas", async () => {
-  const fake = installFakeRedis();
+  const fake = installFakeRedis({ bounded: true });
   restore = fake.restore;
   realBudgets();
   fake.clock.now = 1_000_000;
@@ -41,7 +41,7 @@ test("artifact uploads: an agent's 600 and a server's 1200 a minute hold across 
 });
 
 test("a review spends one write per comment, counted with the agent's other writes on every replica; one over the whole budget is refused outright", async () => {
-  const fake = installFakeRedis();
+  const fake = installFakeRedis({ bounded: true });
   restore = fake.restore;
   realBudgets();
   fake.clock.now = 2_000_000;

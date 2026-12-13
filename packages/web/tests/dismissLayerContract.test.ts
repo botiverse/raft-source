@@ -30,8 +30,11 @@ const NOT_A_LAYER = new Map<string, string>([
   ["components/message/useMessageTouchTaps.ts", "swallows the click of the touch that closed a quick-reaction bar and ignores that touch in message rows; dismisses nothing (the bar's close is MessageItem's)"],
   ["features/sidebar/hooks/useSidebarSync.ts", "the Sidebar's leftover user-menu close: nothing sets showUserMenu (the account menu is the LeftRail's), so no layer opens; the Sidebar's own menus render DismissBackdrop (features/sidebar/menus)"],
   ["components/task/ChannelSideArea.tsx", "tracks which side section holds the focus, so the cover's tabs keep it when they move the section; dismisses nothing"],
-  ["assistant/assistantOtterLayers.ts", "notes whether a layer above the otter's panel is open as a press begins, so the panel stays open for that press; dismisses nothing (the panel is AssistantOtter's, marked with dismissLayerProps)"],
+  ["features/composer/useComposerActiveFormats.ts", "follows focus to the composer field whose formats the bar shows pressed; dismisses nothing"],
   ["components/layout/paneFocus.ts", "tracks which pane holds the focus for the shell; dismisses nothing"],
+  ["workspace/shell/shellDrag.tsx", "a press on an object in a message arms its drag into the panes (the stand-in's sensor), and the next press lets go of the click guard after a drag; dismisses nothing"],
+  ["workspace/shell/keepFocus.ts", "remembers the element last focused in each workspace tabs pane, so the focus stays with it when panes merge; dismisses nothing"],
+  ["workspace/shell/WorkspaceShell.tsx", "tracks which workspace tabs pane is focused (a press or focus outside every pane leaves none focused); dismisses nothing"],
   ["components/message/ForwardComposerMobile.tsx", "re-measures the visual viewport when the focus moves (the phone keyboard); dismisses nothing"],
   ["components/ui/narrowSheet.ts", "re-measures the visual viewport when the focus moves (the phone keyboard); dismisses nothing"],
   ["utils/visualViewport.ts", "re-measures the visual viewport when the focus moves; dismisses nothing"],
@@ -41,6 +44,7 @@ const NOT_A_LAYER = new Map<string, string>([
   ["hooks/useFocusRestore.ts", "a press before the focus is restored cancels the restore; dismisses nothing"],
   ["utils/focusRequest.ts", "a press or focus move of the person's own cancels a pending focus request; dismisses nothing"],
   ["store/autoReadActivity.ts", "notes user activity for auto-read; dismisses nothing"],
+  ["features/webPreview/useNativeViewPlaceholder.ts", "a press in a built-in browser page's place while only toasts cover it closes those toasts (#proj-workspace:#496); toasts are not a dismiss layer (no popup opens, the shell's title bar needs no hold)"],
 ]);
 // Files that hold a surface's outside press for a component in another file, which carries the marker on the
 // surface itself: the scan checks that file instead.

@@ -1,13 +1,18 @@
 import { useLocale } from "../../i18n/LocaleProvider";
 import { useCallback, useMemo } from "react";
+import { useIntl } from "react-intl";
 import type { Location } from "react-router-dom";
 import { useRankedComposerSuggestions } from "../../hooks/useRankedComposerSuggestions";
 import { conversationChannelIdFromPath } from "./recentConversations";
 import { MAX_ENTITY_RESULTS } from "./searchConstants";
+import { loungeTitleFromAgents } from "../../components/agent/agentLounge";
+import { useAgentLoungeTargetLookup } from "../../components/agent/loungeTargets";
 import {
+  agentLoungeEntity,
   buildSearchEntityEntriesWhenQueryPresent,
   composeSearchEntityGroups,
   filterSearchEntityEntriesForQuery,
+  withAgentLounges,
 } from "./searchEntities";
 import type { SearchEntityGroupId, SearchEntitySourceParams } from "./searchEntities";
 import { getCommittedSearchQuery } from "./searchComposition";
@@ -103,7 +108,14 @@ export function useSearchEntityResults({
     enabled: !scope,
     serverId: serverId ?? null,
   });
-  const { groups: entityGroups, incomplete: entityResultsIncomplete, retrying: entityResultsRetrying, pending: entityResultsPending } = useMemo(
+  const { formatMessage } = useIntl();
+  const loungeFor = useAgentLoungeTargetLookup();
+  // An agent found is followed by its Lounge, held here or not (opened on pick).
+  const loungeEntityOf = useCallback((agentId: string) => {
+    const lounge = loungeFor(agentId);
+    return lounge ? agentLoungeEntity(agentId, loungeTitleFromAgents(formatMessage, agentId, agents), lounge.channelId) : null;
+  }, [agents, formatMessage, loungeFor]);
+  const { groups: composedEntityGroups, incomplete: entityResultsIncomplete, retrying: entityResultsRetrying, pending: entityResultsPending } = useMemo(
     () => composeSearchEntityGroups({
       // oxlint-disable-next-line react-doctor/no-event-handler -- YMNNE-family: render-derived composition of the local first paint and the server's groups; no Effect.
       query: getCommittedSearchQuery(query, isComposing) ?? "",
@@ -114,6 +126,7 @@ export function useSearchEntityResults({
     }),
     [coreSearch.state.channels, coreSearch.state.people, currentUser?.id, isComposing, localRankedEntityResults, query],
   );
+  const entityGroups = useMemo(() => withAgentLounges(composedEntityGroups, loungeEntityOf), [composedEntityGroups, loungeEntityOf]);
   // Every destination row, in the sections' order (the exact-destination match reads the whole of it).
   const entityResults = useMemo(() => entityGroups.flatMap((group) => group.results), [entityGroups]);
   // A group's next page (Load more). Computers come only from the local list, so they never page;

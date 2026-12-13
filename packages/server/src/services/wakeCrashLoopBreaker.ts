@@ -1165,6 +1165,13 @@ export class WakeCrashLoopBreaker {
    * Wakes nothing: the next wake starts the agent. `sign_in`: the sign-in
    * blocks only (`CredentialsChangeLiftScope`).
    */
+  /** Whether `agentId` currently holds a block that `liftForCredentialsChange(..., scope)` would lift. */
+  async hasCredentialsChangeLiftableBlock(agentId: string, scope: CredentialsChangeLiftScope = "credentials_change"): Promise<boolean> {
+    const lifts = CREDENTIALS_CHANGE_LIFTS_BY_SCOPE[scope];
+    const { state } = await this.read(agentId);
+    return state.blocked && lifts.has(state.needsActionReason ?? "");
+  }
+
   async liftForCredentialsChange(agentId: string, scope: CredentialsChangeLiftScope = "credentials_change"): Promise<boolean> {
     const lifts = CREDENTIALS_CHANGE_LIFTS_BY_SCOPE[scope];
     return this.mutate(agentId, (state) => state.blocked && lifts.has(state.needsActionReason ?? "")

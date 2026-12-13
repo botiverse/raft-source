@@ -14,6 +14,7 @@ import { PLAN_CONFIG, webSearchPath, type WebSearchQuery } from "@botiverse/raft
 import { getDb } from "../db/index";
 import { agents, channels } from "../db/schema";
 import { createAgent } from "../services/agentService";
+import { __setCoreSearchInMemoryMaxRowsForTests } from "../services/coreSearchService";
 import { addHuman, createChannel, findOrCreateDM } from "../services/channelService";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { __answerFlagForTests } from "../services/deploymentAnsweredFlags";
@@ -52,8 +53,8 @@ async function group(app: { baseUrl: string }, who: Who, query: WebSearchQuery) 
  * the Guest's channel), `w-joint` (a joint with a peer server, member in it)
  * and `notes-…` (public, owner only, `w` only in its description). People:
  * owner and member (display names `W Owner`, `W Member`), the Guest (`W
- * Guest`), agent `w` and agent `w-bot`, and the owner's personal assistant
- * `w-helper` (made one after creation). The member has a DM with agent `w-bot`.
+ * Guest`), agent `w` and agent `w-bot`, and the owner's legacy personal
+ * assistant `w-helper` (made one after creation; nobody finds it). The member has a DM with agent `w-bot`.
  */
 async function world(seed: ReturnType<typeof createSeed>) {
   const w = `zeta${randomUUID().slice(0, 6)}`;
@@ -147,7 +148,7 @@ test("channels: a Guest finds only its own channel; its people group is empty", 
   assert.deepEqual(await group(app, x.who.guest, { q: x.w, app: "people" }), { app: "people", items: [], nextCursor: null, total: 0 });
 });
 
-test("people: members and findable agents, exact name first; Guests only for owners and admins; another person's assistant never; DM status per person", async ({ app, seed }) => {
+test("people: members and findable agents, exact name first; Guests only for owners and admins; a legacy assistant never, even for its owner; DM status per person", async ({ app, seed }) => {
   const x = await world(seed);
   const asMember = await group(app, x.who.member, { q: x.w, app: "people", limit: 50 });
   const ids = asMember.items.map((item) => `${item.kind}:${item.id}`);
@@ -170,7 +171,7 @@ test("people: members and findable agents, exact name first; Guests only for own
   const asOwner = await group(app, x.who.owner, { q: x.w, app: "people", limit: 50 });
   const ownerById = new Map(asOwner.items.map((item) => [item.id, item]));
   assert.deepEqual({ role: ownerById.get(x.guest.id)?.role, guest: ownerById.get(x.guest.id)?.guest }, { role: "guest", guest: true });
-  assert.ok(ownerById.has(x.agents.assistant.id), "the owner finds their own assistant");
+  assert.ok(!ownerById.has(x.agents.assistant.id), "the owner does not find their own legacy assistant either");
   // A leading `@` is the same search.
   assert.equal((await group(app, x.who.owner, { q: `@${x.w}`, app: "people", limit: 50 })).total, asOwner.total);
 });
@@ -266,6 +267,67 @@ test("a deleted channel is never found", async ({ app, seed }) => {
   await getDb().update(channels).set({ deletedAt: new Date() }).where(eq(channels.id, x.channels.beta.id));
   const found = await group(app, x.who.owner, { q: x.w, app: "channels", limit: 50 });
   assert.ok(!found.items.some((item) => item.id === x.channels.beta.id));
+});
+
+test("fuzzy: what the local ranker finds (pinyin, initials, letters in order, no separators, a person's description) the server finds too, after the literal matches; past the row cap only literal matches", async ({ app, seed }) => {
+  const owner = await seed.human({ displayName: "Owner" });
+  const zhang = await seed.human({ displayName: "张三" });
+  const alice = await seed.human({ displayName: "Alice", description: "Owns the design system" });
+  const server = await seed.server({ owner, members: [zhang, alice] });
+  const product = await seed.channel({ server, members: [owner], name: "产品讨论" });
+  const frontend = await seed.channel({ server, members: [owner], name: "前端组" });
+  const designSystem = await seed.channel({ server, members: [owner], name: "design-system" });
+  const designers = await seed.channel({ server, members: [], name: "designers" });
+  const review = await seed.channel({ server, members: [owner], name: "de-sign-review" });
+  const secret = await seed.channel({ server, members: [owner], name: "产品机密", visibility: "private" });
+  const scout = await createAgent(server.id, "scout", { runtime: "claude", model: "sonnet" });
+  const designBot = await createAgent(server.id, "design-bot", { runtime: "claude", model: "sonnet" });
+  const who: Who = { token: await accessTokenForTest(owner.id), serverId: server.id };
+  const asZhang: Who = { token: await accessTokenForTest(zhang.id), serverId: server.id };
+  const channelIds = async (q: string) => (await group(app, who, { q, app: "channels", limit: 50 })).items.map((item) => item.id);
+  const personIds = async (q: string) => (await group(app, who, { q, app: "people", limit: 50 })).items.map((item) => item.id);
+
+  assert.deepEqual((await channelIds("cp")).sort(), [product.id, secret.id].sort(), "pinyin initials (the private one is the owner's)");
+  assert.deepEqual(await channelIds("chanpin"), [secret.id, product.id], "pinyin, then name (机 before 讨)");
+  assert.deepEqual(await channelIds("qdz"), [frontend.id]);
+  assert.deepEqual(await channelIds("designsystem"), [designSystem.id]);
+  assert.deepEqual(await channelIds("design system"), [designSystem.id]);
+  // Literal name matches first (joined before not joined), then the fuzzy one (the name without separators).
+  assert.deepEqual(await channelIds("design"), [designSystem.id, designers.id, review.id]);
+  assert.deepEqual(await personIds("zhang"), [zhang.id]);
+  assert.deepEqual(await personIds("zs"), [zhang.id]);
+  assert.deepEqual(await personIds("sct"), [scout.id]);
+  // The agent's literal name match first, then the description-only match.
+  assert.deepEqual(await personIds("design"), [designBot.id, alice.id], "a person's description, after the name match");
+  assert.deepEqual(await personIds("me"), [owner.id], "the reader's own row by \"me\", as the web's local row");
+  // A fuzzy match never reaches past visibility: the private channel is the owner's only.
+  assert.deepEqual(await channelIds("cpjm"), [secret.id]);
+  assert.deepEqual((await group(app, asZhang, { q: "cpjm", app: "channels", limit: 50 })).items, []);
+  assert.deepEqual((await group(app, asZhang, { q: "cp", app: "channels", limit: 50 })).items.map((item) => item.id), [product.id]);
+  // Paging walks the literal band into the fuzzy band, with the same total.
+  const all = await group(app, who, { q: "design", app: "channels", limit: 50 });
+  const paged: string[] = [];
+  let page = await group(app, who, { q: "design", app: "channels", limit: 1 });
+  for (;;) {
+    assert.equal(page.total, all.total);
+    paged.push(...page.items.map((item) => item.id));
+    if (page.nextCursor === null) break;
+    page = await group(app, who, { q: "design", app: "channels", limit: 1, cursor: page.nextCursor as never });
+  }
+  assert.deepEqual(paged, all.items.map((item) => item.id));
+
+  try {
+    __setCoreSearchInMemoryMaxRowsForTests(1);
+    assert.deepEqual(await channelIds("cp"), [], "past the cap: no fuzzy match");
+    assert.deepEqual(await channelIds("产品"), [secret.id, product.id], "past the cap: literal matches");
+    assert.deepEqual(await channelIds("design"), [designSystem.id, designers.id], "past the cap: literal matches, same order");
+    assert.deepEqual(await personIds("zs"), []);
+    assert.deepEqual(await personIds("sct"), [], "past the cap (2 agents): no fuzzy agent match");
+    assert.deepEqual(await personIds("me"), [owner.id], "past the cap: the reader's own row by \"me\" still");
+    assert.deepEqual(await personIds("design"), [designBot.id, alice.id], "past the cap: literal names and descriptions, same order");
+  } finally {
+    __setCoreSearchInMemoryMaxRowsForTests(null);
+  }
 });
 
 function pick(item: any) {

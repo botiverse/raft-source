@@ -9,6 +9,7 @@ import {
 import { and, desc, eq, gte, lte, lt, or, sql, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { oauthClients, thirdPartyAgentEvents } from "../db/schema";
+import { appEventStaleExpiryAgentsTotal, appEventStaleExpiryEventsTotal } from "../metrics";
 import { THIRD_PARTY_EVENT_APP_COLUMNS } from "./oauthService";
 
 /** The RFC 074 assistant doorbell's system app (third_party_agent_events.system_app). */
@@ -268,4 +269,113 @@ export async function pruneExpiredAgentAppEvents(opts: {
     if (count < batchSize) break;
   }
   return total;
+}
+
+/**
+ * #proj-apps:#141: an event still undelivered (`queued` / `delivering`) this
+ * long after it was created is marked `expired`: never retried, never
+ * delivered later. By the event's age, not its agent's Computer heartbeat.
+ */
+export const AGENT_APP_EVENT_UNDELIVERED_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const STALE_EXPIRY_BATCH_SIZE = 1_000;
+const STALE_EXPIRY_MAX_BATCHES = 20;
+
+/**
+ * What the hourly sweep does, read on every run (no restart to change it):
+ * `dry_run` (unset, or any other value) counts what it would expire and
+ * writes nothing; `apply` (`on`, `true`, `1`) marks those events `expired`;
+ * `off` (`false`, `0`) skips it.
+ */
+export const AGENT_APP_EVENT_STALE_EXPIRY_MODE_ENV = "APP_EVENT_STALE_EXPIRY_MODE";
+export type AgentAppEventStaleExpiryMode = "off" | "dry_run" | "apply";
+
+export function agentAppEventStaleExpiryMode(env: NodeJS.ProcessEnv = process.env): AgentAppEventStaleExpiryMode {
+  const raw = env[AGENT_APP_EVENT_STALE_EXPIRY_MODE_ENV]?.trim().toLowerCase();
+  if (raw === "apply" || raw === "on" || raw === "true" || raw === "1") return "apply";
+  if (raw === "off" || raw === "false" || raw === "0") return "off";
+  return "dry_run";
+}
+
+export type AgentAppEventStaleExpiryResult = {
+  mode: AgentAppEventStaleExpiryMode;
+  /** Events found (dry_run) or marked `expired` (apply). */
+  events: number;
+  /** Their distinct agents. */
+  agents: number;
+  /** apply: the run stopped at its batch limit; the rest wait for the next run. */
+  capped: boolean;
+};
+
+/**
+ * The hourly maintenance sweep (server.ts) of events undelivered past
+ * AGENT_APP_EVENT_UNDELIVERED_MAX_AGE_MS. Only the status changes (and
+ * updated_at): no row is deleted, delivered or rejected rows are never
+ * touched, and nothing is sent to anyone.
+ *
+ * Every delivery path takes only `queued` / `delivering` rows (the push and
+ * its re-delivery passes, the pull, the inbox items, the Activity overview),
+ * so an `expired` one is not delivered when its agent comes back. The App
+ * sees no delivery status (the POST answers `queued` / `duplicate`, the
+ * receipt never carries it, #proj-apps:#140); the Agent panel shows
+ * `expired`, as it does for an event past its `expires_at`.
+ *
+ * Index: both queries match `status in ('queued', 'delivering')`, the
+ * predicate of idx_third_party_agent_events_agent_unconsumed_item, so they
+ * read only that partial index's pending rows (created_at is in its keys),
+ * never the delivered history. apply works in batches of `batchSize`, each its
+ * own short statement whose rows are taken with FOR UPDATE SKIP LOCKED (a
+ * row a delivery is claiming right now is left for the next run), at most
+ * `maxBatches` per run.
+ */
+export async function expireUndeliveredAgentAppEvents(opts: {
+  now?: Date;
+  mode?: AgentAppEventStaleExpiryMode;
+  batchSize?: number;
+  maxBatches?: number;
+  executor?: DatabaseExecutor;
+} = {}): Promise<AgentAppEventStaleExpiryResult> {
+  const mode = opts.mode ?? agentAppEventStaleExpiryMode();
+  if (mode === "off") return { mode, events: 0, agents: 0, capped: false };
+  const db = opts.executor ?? getDb();
+  const now = opts.now ?? currentDate();
+  const cutoff = new Date(now.getTime() - AGENT_APP_EVENT_UNDELIVERED_MAX_AGE_MS);
+
+  if (mode === "dry_run") {
+    const counted = await db.execute<{ events: number | string; agents: number | string }>(sql`
+      SELECT count(*) AS events, count(DISTINCT agent_id) AS agents
+      FROM ${thirdPartyAgentEvents}
+      WHERE status IN ('queued', 'delivering') AND created_at <= ${cutoff}`);
+    const events = Number(counted.rows[0]?.events ?? 0);
+    const agents = Number(counted.rows[0]?.agents ?? 0);
+    appEventStaleExpiryEventsTotal.inc({ mode: "dry_run" }, events);
+    appEventStaleExpiryAgentsTotal.inc({ mode: "dry_run" }, agents);
+    return { mode, events, agents, capped: false };
+  }
+
+  const batchSize = opts.batchSize ?? STALE_EXPIRY_BATCH_SIZE;
+  const maxBatches = opts.maxBatches ?? STALE_EXPIRY_MAX_BATCHES;
+  const agentIds = new Set<string>();
+  let events = 0;
+  let capped = false;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const expired = await db.execute<{ id: string; agent_id: string }>(sql`
+      UPDATE ${thirdPartyAgentEvents}
+      SET status = 'expired', updated_at = ${now}
+      WHERE id IN (
+        SELECT id FROM ${thirdPartyAgentEvents}
+        WHERE status IN ('queued', 'delivering') AND created_at <= ${cutoff}
+        LIMIT ${batchSize}
+        FOR UPDATE SKIP LOCKED
+      )
+      AND status IN ('queued', 'delivering')
+      RETURNING id, agent_id`);
+    const count = expired.rows.length;
+    events += count;
+    for (const row of expired.rows) agentIds.add(row.agent_id);
+    if (count < batchSize) break;
+    if (batch === maxBatches - 1) capped = true;
+  }
+  appEventStaleExpiryEventsTotal.inc({ mode: "applied" }, events);
+  appEventStaleExpiryAgentsTotal.inc({ mode: "applied" }, agentIds.size);
+  return { mode, events, agents: agentIds.size, capped };
 }

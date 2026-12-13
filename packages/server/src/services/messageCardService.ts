@@ -1,4 +1,5 @@
-import { updateMessageBody } from "./messageBodyWriter";
+import { withDiscoveredEnvelope } from "./messageShadowWrite";
+import { editMessageBody } from "./messageBodyWriter";
 // Card messages (RFC 082): what the agent API needs to post a message with a
 // card and to update it. The shared module (packages/shared/src/messageCard.ts)
 // owns the card's rules; this file decides a send (flag, card, fallback,
@@ -499,7 +500,7 @@ export async function applyMessageCardUpdate(input: {
   // the commit (services/messageReferences.ts; typed by assertion: the
   // transaction's callback sets it, which narrowing doesn't see).
   let previousContent = null as string | null;
-  const outcome = await getDb().transaction(async (tx): Promise<MessageCardUpdateOutcome> => {
+  const outcome = await withDiscoveredEnvelope(match => getDb().transaction(async (tx): Promise<MessageCardUpdateOutcome> => {
     // Lock order: the Joint posting authority first (the local channel row
     // FOR SHARE, the server and the agent's server membership FOR SHARE, the
     // joint membership lock when that mode is on), then the message row FOR
@@ -564,9 +565,8 @@ export async function applyMessageCardUpdate(input: {
     const updatedAt = new Date(Math.max(now.getTime(), row.updatedAt.getTime() + 1));
     // Compare-and-swap on the stored revision (the row lock already orders
     // writers; this keeps two updates from both winning without it).
-    const swapped = await updateMessageBody(tx, { actionMetadata: next, content: input.content, searchText: buildSearchText(input.content), updatedAt })
-      .where(and(eq(messages.id, row.id), sql`(${messages.actionMetadata}->>'revision')::int = ${current.revision}`))
-      .returning({ id: messages.id });
+    const swapped = await editMessageBody(tx, row.id, { actionMetadata: next, content: input.content, searchText: buildSearchText(input.content), updatedAt },
+      sql`(${messages.actionMetadata}->>'revision')::int = ${current.revision}`, match);
     if (swapped.length === 0) throw new Error("message card revision moved under its row lock");
     previousContent = row.content;
     await insertMessageCardRevision(tx, {
@@ -587,7 +587,7 @@ export async function applyMessageCardUpdate(input: {
       channelId: row.channelId,
       answer: messageCardUpdateAnswer({ messageId: row.id, revision: next.revision, updatedAt: now, content: input.content }),
     };
-  });
+  }));
   // The card's text's links to first-party objects (#proj-workspace:#336):
   // after the commit, never awaited; nothing for text (old and new) without an
   // address on Raft's hosts.

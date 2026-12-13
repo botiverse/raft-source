@@ -238,7 +238,7 @@ test("the card draws each state: enabled with a handle, Waiting for {name} in vi
 
   const declined = draw({ answer: answer({ consent: "declined", app: APP }) });
   assert.ok(declined.includes("You turned off Vault."));
-  assert.ok(/data-message-card-action-allow="app-vault"[^>]*>Allow Vault</.test(declined), "with the way to change it");
+  assert.ok(/<button[^>]*aria-label="Allow Vault"[^>]*data-message-card-action-allow="app-vault"/.test(declined), "with the way to change it");
 
   for (const html of [draw({ answer: null }), draw(null)]) {
     assert.ok(html.includes("These buttons aren’t available right now"), html);
@@ -249,7 +249,22 @@ test("the card draws each state: enabled with a handle, Waiting for {name} in vi
   }
 });
 
-test("a button with open: beside opens beside the conversation with no server flag read; one without it stays a new-tab link", () => {
+test("Allow {App} after the declined reason is an outline Button where only a long App's name gives way, named in full", () => {
+  const name = "Vault Secrets Manager for the Botiverse production workspace";
+  const html = draw({ answer: answer({ consent: "declined", app: { ...APP, name } }) });
+  const allow = /<button[^>]*data-message-card-action-allow="app-vault"[^>]*>/.exec(html)?.[0] ?? "";
+  assert.ok(allow, "a button, not a text link");
+  assert.ok(allow.includes(`aria-label="Allow ${name}"`), allow);
+  assert.ok(allow.includes('data-variant="outline"') || /\boutline\b/.test(allow), allow);
+  const classes = /class="([^"]*)"/.exec(allow)?.[1]?.split(/\s+/) ?? [];
+  assert.ok(classes.includes("min-w-0") && classes.includes("max-w-full"), "at most the card's width");
+  assert.ok(!classes.includes("shrink"), "the button itself never shrinks below its words");
+  assert.ok(new RegExp(`<span class="min-w-0 truncate" data-message-card-action-allow-name="">${name}</span>`).test(html), "the App's name truncates");
+  assert.ok(/<span class="shrink-0 whitespace-pre">Allow <\/span>/.test(html), "the words around it stay whole");
+  assert.ok(!html.includes("data-message-card-action-allow-name=\"\">Allow"), "only the name is in the truncating part");
+});
+
+test("in a browser, a button with open: beside opens beside the conversation with no server flag read; one without it stays a new-tab link, marked as a web link (#proj-workspace:#506)", () => {
   const parsed = parseMessageCard({
     version: 1,
     root: "root",
@@ -265,8 +280,8 @@ test("a button with open: beside opens beside the conversation with no server fl
   assert.ok(card);
   const html = renderToStaticMarkup(createElement(TestIntlProvider, null, createElement(MessageCardBody, { read: card })));
   // Each link's name says where it opens.
-  assert.ok(/<a [^>]*aria-label="Open preview · preview\.example\.test, opens beside the conversation"[^>]*data-message-card-button="beside"/.test(html), html);
-  assert.ok(/<a [^>]*aria-label="Read the docs · docs\.example\.test[^"]*"[^>]*data-message-card-button="navigate"/.test(html), html);
+  assert.ok(/<a [^>]*data-web-link-beside=""[^>]*aria-label="Open preview · preview\.example\.test, opens in Raft"[^>]*data-message-card-button="beside"/.test(html), html);
+  assert.ok(/<a [^>]*data-web-link=""[^>]*aria-label="Read the docs · docs\.example\.test[^"]*"[^>]*data-message-card-button="navigate"/.test(html), html);
 });
 
 test("the prompt a card button opens asks in a button's words, with Not now in place of Keep plain links; the link-preview prompt names its steps", () => {

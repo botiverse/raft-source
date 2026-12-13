@@ -1,10 +1,11 @@
 {
-  "runner": "PROVISIONAL lines from ONE collection (2026-11-23 18:34-18:39Z, staging web edb2ab13, perf a8cb86cb, one daily-raft-pages collection on Browser Run (4 cores, colo ARN; 5 cold + 3 repeat loads per page; qa-perf-bench with 170 tasks in #bench-tasks); tasks-all, 3 runs x 3 steps, 40 rows per page). Re-set after a week of daily runs.",
+  "runner": "Lines from 3 daily-raft-pages collections on Browser Run (2026-12-02, 12-03 and 12-05, about 00:20Z; staging web 9d216faf, beb7fad5, 606ad768; perf 0.34.0-0.36.0), only sessions at colo HKG on the ordinary machine tier (in-browser CPU benchmark 6.6 ms, 4 cores); tasks-all, 3 runs x 3 steps per day (27 steps), qa-perf-bench with 170 tasks in #bench-tasks, 40 rows per page. The 12-01 and 12-04 sessions (benchmark 8.3/8.9 ms) and the 11-30 one (6.8 ms) were not used; cohort.maxBenchmarkMs = 7.5 makes raft-perf check exit 2 (NOT COMPARABLE) on slow-tier sessions. Day-to-day spread is wide (staging API stalls of 1.5-2.4 s and paint delays of up to 1.6 s with no long tasks on 2 of 3 days), so the slowest-step lines sit above what the window saw rather than at 1.5x; re-check after more ordinary-tier days. Replaces the PROVISIONAL ARN lines of 2026-11-23.",
   "cohort": {
     "browserWhere": "browser-run",
     "net": "fast",
     "cpuSlowdown": 1,
-    "addedRttMs": 0
+    "addedRttMs": 0,
+    "maxBenchmarkMs": 7.5
   },
   "page": {
     "preset": "tasks-all",
@@ -13,20 +14,20 @@
   },
   "marks": {
     "response_to_paint_ms": {
-      "max": 150,
-      "note": "page API response to its rows painted, median of steps; 52 ms at set time"
+      "max": 450,
+      "note": "page API response to its rows painted, median of steps; 286 ms at set time (daily 136-304 ms, 230 ms over all 27 steps)"
     },
     "max_response_to_paint_ms": {
-      "max": 250,
-      "note": "slowest step; 62 ms at set time"
+      "max": 2000,
+      "note": "slowest step; 754 ms at set time (daily 467-1573 ms): a paint 2 s or more after the response breaches"
     },
     "total_ms": {
-      "max": 900,
-      "note": "scroll to rows painted, median of steps; 324 ms at set time (mostly API time)"
+      "max": 1500,
+      "note": "scroll to rows painted, median of steps; 680 ms at set time (daily 317-1123 ms; mostly API time)"
     },
     "max_total_ms": {
-      "max": 1200,
-      "note": "slowest step; 498 ms at set time"
+      "max": 4000,
+      "note": "slowest step; 2536 ms at set time (daily 695-2774 ms, staging API stalls of 1.5-2.4 s included)"
     },
     "longtask_ms": {
       "max": 100,
@@ -34,7 +35,7 @@
     },
     "forced_reflow_ms": {
       "max": 10,
-      "note": "forced reflow per step; 0.9 ms at set time"
+      "note": "forced reflow per step; 1.1 ms at set time"
     }
   }
 }

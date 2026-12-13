@@ -17,12 +17,14 @@ import { sidebarCustomContainerId, SIDEBAR_CHANNELS_CONTAINER_ID, SIDEBAR_DMS_CO
 import { isSidebarSelecting, startSidebarSelection } from "../selection/sidebarSelection";
 import { pinnedRefForDmChannel, toMovableChange } from "../sidebarDisplayItems";
 import type { SidebarMovableItem } from "../sidebarDisplayItems";
+import { sectionAddCandidatesFor, sidebarConversationSectionKey } from "../sectionAddCandidates";
 import type { SidebarData } from "./useSidebarData";
 import type { SidebarViewState } from "./useSidebarViewState";
 import type { SidebarSync } from "./useSidebarSync";
 import type { SidebarItems } from "./useSidebarItems";
 import type { SidebarDnd } from "./useSidebarDnd";
 import { trackSidebarAction } from "../../../analytics/entries";
+import { NEW_CHANNEL_SIDEBAR_HOME } from "../../../components/channel/newChannelSidebarSection";
 import { NOTIFY_ACTION, SIDEBAR_SORT_ACTION, trackSidebarRowAction } from "../sidebarActionTracking";
 
 /* oxlint-disable react-hooks/exhaustive-deps -- the dependency arrays are the single Sidebar component's,
@@ -146,8 +148,36 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
           appBot: peerAgent?.managedByAppInstallId ? { appName: peerAgent.managedByApp?.name ?? null } : null,
         };
       });
-    return [...channelCandidates, ...dmCandidates];
-  }, [agentById, closedDmIds, dmChannels, orderedJointChannels, sectionDialog?.mode, visibleRegularChannels]);
+    const all = [...channelCandidates, ...dmCandidates];
+    if (sectionDialog.mode !== "add" || !sectionDialog.standalone) return all;
+    // A section's own Add conversations… (task #589): what is shown elsewhere, saying where.
+    const labelOfSection = (key: string) => {
+      if (key === "system:pinned") return formatMessage({ id: "layout.sidebar.pinned" });
+      if (key === "system:dms") return formatMessage({ id: "layout.sidebar.directMessages" });
+      if (key === "system:joint") return formatMessage({ id: jointSectionLabelId });
+      if (key === "system:channels") return formatMessage({ id: "layout.sidebar.channels" });
+      return customSections.find((section) => section.id === key)?.name ?? null;
+    };
+    const dmById = new Map(dmChannels.map((dm) => [dm.id, dm]));
+    const channelById = new Map([...visibleRegularChannels, ...orderedJointChannels].map((channel) => [channel.id, channel]));
+    return sectionAddCandidatesFor(all, sectionDialog.sectionId, (candidate) => {
+      const dm = dmById.get(candidate.id);
+      const channel = channelById.get(candidate.id);
+      const homeKey = dm ? "system:dms" : channel ? sidebarChannelHomeSectionKey(channel) : null;
+      if (!homeKey) return null;
+      const key = sidebarConversationSectionKey({
+        channelId: candidate.id,
+        homeKey,
+        pinnedRef: dm ? pinnedRefForDmChannel(dm) : { kind: "channel", id: candidate.id },
+        agentPeerId: dm?.peerType === "agent" ? dm.peerId ?? null : null,
+        pinnedRefs,
+        sectionPlacements,
+        customSections,
+      });
+      const label = labelOfSection(key);
+      return label === null ? null : { key, label };
+    });
+  }, [agentById, closedDmIds, customSections, dmChannels, formatMessage, jointSectionLabelId, orderedJointChannels, pinnedRefs, sectionDialog, sectionPlacements, visibleRegularChannels]);
   const submitCreateSection = useCallback((value: { name: string; emoji: string | null }) => {
     if (sectionDialog?.mode === "create") createCustomSection(value, sectionDialog.moveItem, sectionDialog.insertBefore, sectionDialog.moveEntries);
   }, [createCustomSection, sectionDialog]);
@@ -241,7 +271,7 @@ export function useSidebarMenuActions(data: SidebarData, view: SidebarViewState,
   // Sidebar surface context-menu actions.
   const createChannelFromSurfaceMenu = useCallback(() => {
     trackSidebarAction("create_channel", "surface_menu");
-    setShowCreateChannel(true);
+    setShowCreateChannel(NEW_CHANNEL_SIDEBAR_HOME);
     closeSidebarSurfaceCtx();
   }, [closeSidebarSurfaceCtx]);
   // Create External Channel; the Free plan's one external channel taken: the upgrade dialog instead.

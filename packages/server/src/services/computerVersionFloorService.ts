@@ -144,3 +144,18 @@ export function refusedComputerVersionOf(
   const stored = row.computerVersion?.trim();
   return stored && computerVersionFloor.refusesAtConnect(stored) ? stored : null;
 }
+
+/**
+ * The machine list's `versionGate`. The listed `computerVersion` is null for
+ * an offline machine (machineReadModel), so a Computer refused at `ready` for
+ * an old version would read `computer_version_unknown`; its refused version
+ * (refusedComputerVersionOf) is the version it reported, so the gate says
+ * `computer_version_unsupported` for it, as the refusal itself did.
+ */
+export function machineListVersionGate(
+  machine: { computerVersion: string | null; refusedComputerVersion: string | null },
+  policy: ComputerVersionFloorPolicy | null,
+  nowMs: number,
+): ComputerVersionGate | null {
+  return evaluateComputerVersionGate(machine.computerVersion ?? machine.refusedComputerVersion, policy, nowMs);
+}

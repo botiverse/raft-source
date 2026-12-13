@@ -202,12 +202,12 @@ test("a failed automatic read keeps the notice and says nothing; a failed press 
   await tick();
   assert.equal(p.load.mock.calls.length, 2);
   assert.ok(screen.getByText("Slack channel access was removed"));
-  assert.ok(screen.queryByText(/The Slack bridge operation failed/) === null);
+  assert.ok(screen.queryByText(/Something went wrong/) === null);
   await tick(SLACK_BRIDGE_READ_FLOOR_MS);
   fireEvent.click(checkAgain()!);
   await tick();
   assert.equal(p.load.mock.calls.length, 3);
-  assert.ok(screen.getByText(/The Slack bridge operation failed/));
+  assert.ok(screen.getByText(/Something went wrong/));
 });
 
 test("when access is back, focus on Check again moves to the health status", async () => {
@@ -278,10 +278,10 @@ test("a look the page takes by itself leaves an error on show", async () => {
   await tick();
   fireEvent.click(screen.getByRole("button", { name: "Retry stalled message" }));
   await tick();
-  assert.ok(screen.getByText(/The Slack bridge operation failed/));
+  assert.ok(screen.getByText(/Something went wrong/));
   await tick(SLACK_BRIDGE_READ_FLOOR_MS);
   comeBack();
   await tick();
   assert.equal(p.load.mock.calls.length, 2);
-  assert.ok(screen.getByText(/The Slack bridge operation failed/));
+  assert.ok(screen.getByText(/Something went wrong/));
 });

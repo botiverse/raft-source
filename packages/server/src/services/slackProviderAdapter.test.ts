@@ -497,6 +497,25 @@ test("protocol 3 renders bot IDs literally and preserves user mention ambiguity"
     raftMentionSubstitutions: [] })), null);
 });
 
+test("#82: an IM member's @ read at send renders <@U…> only at its recorded place, only while the text there is still the label, and never fails the render", () => {
+  const base = snapshot();
+  const placed = { ...base.externalMentions[0]!, externalActorId: "UBOB12345", handleSnapshot: "@Bob Smith（Slack）" };
+  const text = "hi @Bob Smith（Slack） and @Bob Smith（Slack） <x>";
+  // From its fact (the current render): the first place only, the second stays text.
+  assert.equal(renderSlackBridgeText(snapshot({ sanitizedText: text, externalMentions: [{ ...placed, span: { start: 3, end: 20 } }],
+    raftMentionSubstitutions: [] })), "hi <@UBOB12345> and @Bob Smith（Slack） &lt;x&gt;");
+  // The text at the place changed (an edit): plain text, not searched for elsewhere.
+  assert.equal(renderSlackBridgeText(snapshot({ sanitizedText: `x${text}`, externalMentions: [{ ...placed, span: { start: 3, end: 20 } }],
+    raftMentionSubstitutions: [] })), "xhi @Bob Smith（Slack） and @Bob Smith（Slack） &lt;x&gt;");
+  // From the frozen snapshot alone (no place): plain text, and the render still succeeds.
+  assert.equal(renderSlackBridgeText(snapshot({ sanitizedText: text, externalMentions: [placed], raftMentionSubstitutions: [] })),
+    "hi @Bob Smith（Slack） and @Bob Smith（Slack） &lt;x&gt;");
+  // A Raft member's mention next to it still renders, and inside the placed label nothing else is read.
+  const bare = { ...placed, handleSnapshot: "@bob" };
+  assert.equal(renderSlackBridgeText(snapshot({ sanitizedText: "@bob @alice", externalMentions: [{ ...bare, span: { start: 0, end: 4 } }],
+    raftMentionSubstitutions: [{ kind: "user", handle: "alice", token: "<@UALICE123>" }] as never })), "<@UBOB12345> <@UALICE123>");
+});
+
 test("an external member and Raft member sharing one handle renders literal text for both", async () => {
   const calls: SlackWebApiRequest[] = [];
   const prepare = createSlackProviderPreparation({

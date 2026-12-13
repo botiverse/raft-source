@@ -111,7 +111,7 @@ export function TaskDeleteConfirmDialog({ open, onOpenChange, title, count, conf
             variant="danger"
             size="lg"
             loading={busy}
-            loadingLabel={formatMessage({ id: "common.confirm.processing" })}
+            loadingLabel={formatMessage({ id: "task.delete.deleting" })}
             onClick={confirm}
             data-testid={`${testId}-action`}
           >

@@ -1,5 +1,7 @@
 import { currentTimeMs } from "@botiverse/raft-shared";
+import type { IntlShape } from "react-intl";
 import { isLoungeChannel } from "../../store/channelDomain";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 type PaywallChannel = { type?: string; name?: string | null; loungeAgentId?: string | null } | null | undefined;
 
@@ -8,9 +10,9 @@ type PaywallChannel = { type?: string; name?: string | null; loungeAgentId?: str
  * named channel as people read it (`#roadmap`). A DM, a thread or an agent's
  * lounge has none; the dialog calls those "this conversation" or "this thread".
  */
-export function historyPaywallChannelName(channel: PaywallChannel): string | undefined {
+export function historyPaywallChannelName(channel: PaywallChannel, formatMessage: IntlShape["formatMessage"]): string | undefined {
   if (!channel?.name || channel.type === "dm" || channel.type === "thread" || isLoungeChannel(channel)) return undefined;
-  return `#${channel.name}`;
+  return channelDisplayName({ name: channel.name }, { formatMessage }).label;
 }
 
 /**
@@ -18,9 +20,9 @@ export function historyPaywallChannelName(channel: PaywallChannel): string | und
  * "here" in a DM; a thread shown as a channel counts replies and its first
  * message) and the channel name it gives the upgrade dialog.
  */
-export function historyPaywallPlace(channel: PaywallChannel): { scope: "dm" | "thread" | "channel"; channelName: string | undefined } {
+export function historyPaywallPlace(channel: PaywallChannel, formatMessage: IntlShape["formatMessage"]): { scope: "dm" | "thread" | "channel"; channelName: string | undefined } {
   const scope = channel?.type === "dm" ? "dm" : channel?.type === "thread" ? "thread" : "channel";
-  return { scope, channelName: historyPaywallChannelName(channel) };
+  return { scope, channelName: historyPaywallChannelName(channel, formatMessage) };
 }
 
 /**

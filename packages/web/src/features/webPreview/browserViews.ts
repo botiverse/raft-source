@@ -1,13 +1,18 @@
-import { isRailBrowserOwner } from "@botiverse/raft-shared";
+import { isPageTabOwner, isRailBrowserOwner } from "@botiverse/raft-shared";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 
 import { trackWebPreviewOpened } from "../../analytics/webPreview";
 import { useServerStore } from "../../store/serverStore";
-import { readWebLinkOpenPreference } from "../../store/webLinkOpenPreference";
 import { browserOf, browserTabsListInShell, useBrowserTabsStore } from "./browserTabsStore";
 import { installedAppFor } from "./installedApps";
-import { handleRailBrowserRequest } from "./railAppTabs";
+import { openRailAppRequest } from "./railAppTabs";
 import { openWebPreviewInNewTab } from "./webPreviewStore";
+import { openObject } from "../../workspace/openObject";
+import type { OpenOptions, PageObjectRef } from "../../workspace/openObject";
+import { openerTabOf, registerPageRequestOpener } from "./pageOpener";
+import { runWorkspaceTabKey } from "./workspaceTabKeys";
+import { pageRequestRule } from "./pageViewPlace";
+import { asTabId } from "../../workspace/tabId";
 
 /**
  * Keeps the shell's native views (raftDesktop.webPreview.tabs, one per tab)
@@ -65,7 +70,13 @@ let unsubscribeFound: (() => void) | null = null;
 let searching: { owner: string; tabId: string; text: string; step: number; loading: boolean } | null = null;
 /** The conversations whose channel panel is mounted, each with how many mounts hold it. */
 const attached = new Map<string, number>();
-/** The conversation whose browser panel (its placeholder) is on screen. */
+/**
+ * The browser panels (placeholders) that say they are on screen, oldest first, one entry per panel: two can be mounted
+ * at once (an App's page in the main area and the conversation's browser a link out of it opened beside,
+ * #triage:#792). The last one shows; when it goes, the one before it, still mounted, shows again.
+ */
+const showers: string[] = [];
+/** The conversation whose browser panel (its placeholder) is on screen: the last of `showers`. */
 let showing: string | null = null;
 /** Whose views the shell holds now. */
 let owner: string | null = null;
@@ -86,14 +97,27 @@ function presentOptions(tabs: DesktopWebPreviewTabsBridge): { backgroundMedia: b
   };
 }
 
-/** The attached conversation with a browser; of several (two channel panels), the one in front last. */
+/**
+ * The attached conversation with a browser; of several (two channel panels), the one whose panel shows (`showing`),
+ * else one whose panel is on screen (`showers`) before one parked (an App's page in the main area before the side
+ * browser behind an Artifact, #triage:#792), then the one in front last. `showing` first: with an App's page and the
+ * side browser both on screen, a click back on the App's page brings its browser to the front (`frontAt`), and the
+ * owner presented must still be the one whose panel shows, or neither page is (#triage:#792).
+ */
 function wantedOwner(): string | null {
   // A conversation with no tabs of its own has the pinned tabs' browser, while their panel is open (browserOf).
   const state = useBrowserTabsStore.getState();
+  const rank = (conversationId: string): number => (conversationId === showing ? 2 : showers.includes(conversationId) ? 1 : 0);
   let wanted: string | null = null;
+  let wantedRank = -1;
   for (const conversationId of attached.keys()) {
     const browser = browserOf(state, conversationId);
-    if (browser && (wanted === null || browser.frontAt > browserOf(state, wanted)!.frontAt)) wanted = conversationId;
+    if (!browser) continue;
+    const at = rank(conversationId);
+    if (at > wantedRank || (at === wantedRank && browser.frontAt > browserOf(state, wanted!)!.frontAt)) {
+      wanted = conversationId;
+      wantedRank = at;
+    }
   }
   return wanted;
 }
@@ -178,10 +202,11 @@ function reconcileViews(): void {
 
 /**
  * A link out of a Raft App's tab (the shell's `open-tab` with `outsideApp`; DS navigation.md, "Keep a place to what it
- * is"): never in the App's tab, which keeps the App's page. A link to an installed App opens as that App's tab, as
- * from every other entry; another site as How web links open says: the system browser where it says so, else a tab
- * of its own beside the conversation, after the App's (behind it for a background open; also before the question
- * was answered: a page's link is in the built-in browser already), and the system browser where no tab has room.
+ * is"), laid out with workspace tabs off: never in the App's tab, which keeps the App's page. A link to an installed
+ * App opens as that App's tab, as from every other entry; another site only gets here once the one link decision
+ * (pageLinkOpener, #proj-workspace:#506) has sent it to Raft (How web links open, the first-time question): a tab of its
+ * own beside the conversation, after the App's (behind it for a background open), and the system browser where no tab
+ * has room.
  */
 export function openOutsideApp(conversationId: string, url: string, background: boolean, afterTabId: string | undefined): void {
   const store = useBrowserTabsStore.getState();
@@ -191,12 +216,79 @@ export function openOutsideApp(conversationId: string, url: string, background: 
     trackWebPreviewOpened("page_link", "beside");
     return;
   }
-  if (readWebLinkOpenPreference() !== "browser" && store.openUrlInTab(conversationId, url, { background, afterTabId })) {
+  if (store.openUrlInTab(conversationId, url, { background, afterTabId })) {
     trackWebPreviewOpened("page_link", background ? "background" : "beside");
     return;
   }
   openWebPreviewInNewTab(url);
 }
+
+/**
+ * A tab's page asked for a new tab or window (the shell's `open-tab`, through openObject; the page opener hands it
+ * here, where the browser on screen is known: `owner`). An App in the main area (a rail-owned browser): its rules
+ * (railAppTabs openRailAppRequest). A link out of a Raft App's tab (`leavesApp`): openOutsideApp. Else a new tab after the
+ * one that asked (behind it for `background`); at the cap the tab that asked takes it instead (as a page opened beside
+ * does). False where nothing opened.
+ */
+function openRequestedPage(ref: PageObjectRef, opts: OpenOptions): boolean {
+  const url = ref.url;
+  if (owner === null || !url) return false;
+  const opener: string | undefined = opts.openerTab ?? undefined;
+  const background = opts.background === true;
+  // By where the page shows, not by its browser alone (pageViewPlace): an App's page is the same browser in the main
+  // area and in its tab.
+  const rule = pageRequestRule(owner);
+  if (rule.rule === "railApp") {
+    openRailAppRequest(owner, url, { background, opener: opener ?? null, leavesApp: opts.leavesApp === true });
+    return true;
+  }
+  if (rule.rule === "workspaceTab") return openFromPageTab(owner, url, rule.tabId, opts);
+  if (opts.leavesApp === true) {
+    openOutsideApp(owner, url, background, opener);
+    return true;
+  }
+  const store = useBrowserTabsStore.getState();
+  if (store.openUrlInTab(owner, url, { background, afterTabId: opener })) {
+    trackWebPreviewOpened("page_link", background ? "background" : "beside");
+    return true;
+  }
+  if (background || !opener) return false;
+  store.navigate(owner, opener, url);
+  return true;
+}
+
+/** Set while openFromPageTab hands a request back to openObject: what comes back here was taken by nothing else. */
+let reopening = false;
+
+/**
+ * A new tab or window an App tab's or a web page tab's page asked for (workspace tabs; Kirby 4459a355): an App's own
+ * window on its own origin loads in the App's one tab (as in the main area); anything else is a new workspace tab
+ * after the tab that asked (`tabId`), through openObject, whose shell places it. A link out of the App goes there
+ * too, a web tab after the App's, which stays. Never a second tab in the page's browser: what no one else takes
+ * (no shell yet, or the tab is gone) leaves for the system browser.
+ */
+function openFromPageTab(browserOwner: string, url: string, tabId: string | null, opts: OpenOptions): boolean {
+  const background = opts.background === true;
+  const leavesApp = opts.leavesApp === true;
+  const opener = opts.openerTab ?? null;
+  if (isRailBrowserOwner(browserOwner) && !leavesApp && opener && !background) {
+    useBrowserTabsStore.getState().navigate(browserOwner, opener, url);
+    return true;
+  }
+  if (tabId !== null && !reopening) {
+    reopening = true;
+    try {
+      // Already decided in Raft (a link out of the App): laid out, never decided again.
+      if (openObject({ kind: "page", url }, { from: "page", pageAction: "link", openerTab: asTabId(tabId), background, leavesApp, ...(opts.inRaft ? { inRaft: opts.inRaft } : null) })) return true;
+    } finally {
+      reopening = false;
+    }
+  }
+  openWebPreviewInNewTab(url);
+  return true;
+}
+
+registerPageRequestOpener(openRequestedPage);
 
 function connect(next: DesktopWebPreviewTabsBridge): void {
   if (bridge === next) return;
@@ -210,32 +302,32 @@ function connect(next: DesktopWebPreviewTabsBridge): void {
     // An answer for a search already ended or replaced by another tab's is nobody's.
     if (searching?.tabId === found.tabId) useBrowserTabsStore.getState().applyFound(owner, found.tabId, found.matches, found.active);
   }) ?? null;
-  // What a tab's page asks the browser for (the link router's outcome, from the shell): a new tab, after the one
-  // that asked. At the cap a tab in front takes the tab that asked instead (as a page opened beside does).
+  // What a tab's page asks the browser for (the link router's outcome, from the shell): a browser key's command, carried
+  // out here; a new tab or window, opened through openObject (`from: "page"`, the page opener: openRequestedPage).
   unsubscribeRequest = next.onRequest?.((request) => {
-    if (owner === null || !request) return;
-    // An App in the main area: its page alone, no strip (railAppTabs).
-    if (isRailBrowserOwner(owner)) {
-      handleRailBrowserRequest(owner, request);
+    if (request?.type === "workspace-tab") {
+      // A tab key pressed in a page whose tab is a workspace tab (a page tab's own browser, an App tab's): the
+      // workspace's tabs carry it out (workspaceTabKeys), whoever's browser is presented here, if any.
+      runWorkspaceTabKey(request);
       return;
     }
-    const store = useBrowserTabsStore.getState();
-    // A browser key pressed in a tab's page: the shell decided which command it is, the tab list carries it out.
-    if (request.type === "command" && typeof request.tabId === "string") {
-      store.runCommand(owner, request);
+    if (owner === null || !request) return;
+    if (request.type === "command") {
+      // A browser key pressed in a tab's page: the shell decided which command it is, the tab list carries it out.
+      // An App in the main area has no strip (railAppTabs), nor has a web page tab's own browser (its tab is the
+      // shell's): their keys do nothing here.
+      if (!isRailBrowserOwner(owner) && !isPageTabOwner(owner) && typeof request.tabId === "string") useBrowserTabsStore.getState().runCommand(owner, request);
       return;
     }
     if (request.type !== "open-tab" || typeof request.url !== "string") return;
-    const opener = typeof request.openerTabId === "string" ? request.openerTabId : undefined;
-    if (request.outsideApp === true) {
-      openOutsideApp(owner, request.url, request.background === true, opener);
-      return;
-    }
-    if (store.openUrlInTab(owner, request.url, { background: request.background === true, afterTabId: opener })) {
-      trackWebPreviewOpened("page_link", request.background === true ? "background" : "beside");
-      return;
-    }
-    if (request.background !== true && opener) store.navigate(owner, opener, request.url);
+    openObject({ kind: "page", url: request.url }, {
+      from: "page",
+      pageAction: "link",
+      // An older shell's request that doesn't say which tab asked: none.
+      openerTab: typeof request.openerTabId === "string" ? openerTabOf(request.openerTabId) : null,
+      background: request.background === true,
+      leavesApp: request.outsideApp === true,
+    });
   }) ?? null;
   unsubscribeStore = useBrowserTabsStore.subscribe(reconcile);
   unsubscribeServer = useServerStore.subscribe(reconcile);
@@ -302,11 +394,18 @@ export function closeBrowserFind(conversationId: string): void {
   useBrowserTabsStore.getState().closeFind(conversationId);
 }
 
-/** The browser's panel for `conversationId` is on screen (its placeholder mounted), or no longer. */
+/**
+ * The browser's panel for `conversationId` is on screen (its placeholder mounted), or no longer. Each panel says both,
+ * once each (DesktopBrowserView's effect); the panel that said so last shows.
+ */
 export function setBrowserShowing(conversationId: string, on: boolean): void {
-  if (on) showing = conversationId;
-  else if (showing === conversationId) showing = null;
-  else return;
+  if (on) showers.push(conversationId);
+  else {
+    const at = showers.lastIndexOf(conversationId);
+    if (at === -1) return;
+    showers.splice(at, 1);
+  }
+  showing = showers.at(-1) ?? null;
   reconcile();
 }
 
@@ -317,69 +416,4 @@ export function setBrowserShowing(conversationId: string, on: boolean): void {
  */
 export function shownBrowserOwner(): string | null {
   return owner !== null && showing === owner ? owner : null;
-}
-
-/** How long the page in front may take to start loading what it was sent (the shell's list says) before it isn't waited for. */
-export const SHOWN_PAGE_START_MS = 2_000;
-/** How long a page that stopped loading stays so to count as loaded: a page that sends itself on by script starts again. */
-export const SHOWN_PAGE_SETTLE_MS = 300;
-/** The longest wait, however the page loads. */
-export const SHOWN_PAGE_MAX_MS = 8_000;
-
-/**
- * Calls `done` once the page in front of the browser the window shows has loaded what it was just sent (a sign-in's
- * answer): it started loading within SHOWN_PAGE_START_MS and then stopped for SHOWN_PAGE_SETTLE_MS; else, at the
- * latest, after SHOWN_PAGE_MAX_MS. At once where no page shows, and as soon as that page goes (another tab, another
- * browser, closed). Returns the cancel.
- *
- * Why: a toast over the page hides its native view for the toast's whole life, showing the still taken as the toast
- * came (the overlay rule, useNativeViewPlaceholder). Taken while the page was still on its way, that still is a blank
- * page: an App in the main area, whose page every toast covers, stayed white for the toast's five seconds after a
- * sign-in that needed no sheet, while its page had loaded under the still.
- */
-export function afterShownPageLoads(done: () => void): () => void {
-  const who = shownBrowserOwner();
-  const tabId = who !== null ? browserOf(useBrowserTabsStore.getState(), who)?.activeId : undefined;
-  if (who === null || tabId === undefined) {
-    done();
-    return () => {};
-  }
-  let started = false;
-  let over = false;
-  let settle: ReturnType<typeof setTimeout> | undefined;
-  const stop = () => {
-    over = true;
-    clearTimeout(settle);
-    clearTimeout(start);
-    clearTimeout(cap);
-    unsubscribe();
-  };
-  const finish = () => {
-    if (over) return;
-    stop();
-    done();
-  };
-  const check = () => {
-    if (over) return;
-    const browser = shownBrowserOwner() === who ? browserOf(useBrowserTabsStore.getState(), who) : undefined;
-    const tab = browser?.activeId === tabId ? browser.tabs.find((each) => each.id === tabId) : undefined;
-    if (!tab) {
-      finish();
-      return;
-    }
-    if (tab.loading) {
-      started = true;
-      clearTimeout(settle);
-      settle = undefined;
-    } else if (started && settle === undefined) {
-      settle = setTimeout(finish, SHOWN_PAGE_SETTLE_MS);
-    }
-  };
-  const unsubscribe = useBrowserTabsStore.subscribe(check);
-  const start = setTimeout(() => {
-    if (!started) finish();
-  }, SHOWN_PAGE_START_MS);
-  const cap = setTimeout(finish, SHOWN_PAGE_MAX_MS);
-  check();
-  return stop;
 }

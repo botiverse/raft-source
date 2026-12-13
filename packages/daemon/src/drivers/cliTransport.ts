@@ -20,9 +20,10 @@ import type { SpawnContext } from "./types";
 import { buildCliSystemPrompt, type SystemPromptOptions } from "./systemPrompt";
 import type { AxSurfaceText } from "@botiverse/raft-shared";
 import { migrateLegacyBridgeArtifacts } from "../legacyBridgeArtifacts";
-import { SLOCK_HOME_ENV, resolveRaftHome } from "../raftHome";
+import { OAR_FALLBACK_TEMP_DIR_ENV, SLOCK_HOME_ENV, resolveRaftHome } from "../raftHome";
 import { registerAgentCredentialProxy } from "../agentCredentialProxy";
 import { daemonRunsProcJobs } from "../procJobs";
+import { noteAgentLaunchEnvLayer } from "../agentLaunchEnvLayer";
 import { configPassiveAx, publishSpawnContextGeneration } from "../contextGeneration";
 import { LOOPBACK_NO_PROXY, applyLoopbackNoProxyEnv } from "../loopbackNoProxy";
 import { detectNodeHostKind, resolveNodeHostLaunch, type NodeHostKind } from "./nodeHostLaunch";
@@ -609,6 +610,8 @@ export function removeWorkerLaunchFiles(slockHome: string, workerKey: string): v
   const home = path.resolve(slockHome);
   rmSync(path.join(home, "cli-transport", safePathPart(workerKey)), { recursive: true, force: true });
   rmSync(path.join(home, "agent-proxy-tokens", safePathPart(workerKey)), { recursive: true, force: true });
+  // A Worker's own bottega home (agentHost/bottegaProviderHome.ts): no key, but its endpoint goes with it.
+  rmSync(path.join(home, "bottega-home", safePathPart(workerKey)), { recursive: true, force: true });
 }
 
 /**
@@ -1502,12 +1505,29 @@ export async function prepareCliTransport(
   delete spawnEnv.SLOCK_AGENT_PROXY_TOKEN_FILE;
   delete spawnEnv.SLOCK_AGENT_ACTIVE_CAPABILITIES;
   delete spawnEnv.SLOCK_AGENT_TOKEN_FILE;
+  // #raft-feature-flag:#82 / OAR #1332: OAR_FALLBACK_TEMP_DIR is the daemon's
+  // own OAR temp-spill path under RAFT_HOME; do not leak it into agent shells
+  // unless explicitly configured by the agent's envVars or driver extraEnv.
+  const explicitOarFallbackTempDirKey = (record: Record<string, string | undefined> | null | undefined): string | undefined =>
+    record
+      ? Object.keys(record).find(
+          (key) => record[key] !== undefined && (caseInsensitive ? key.toUpperCase() : key) === OAR_FALLBACK_TEMP_DIR_ENV,
+        )
+      : undefined;
+  const explicitOarFallbackKey = explicitOarFallbackTempDirKey(extraEnv) ?? explicitOarFallbackTempDirKey(launchRuntimeFields.envVars);
+  for (const key of Object.keys(spawnEnv)) {
+    if ((caseInsensitive ? key.toUpperCase() : key) === OAR_FALLBACK_TEMP_DIR_ENV && key !== explicitOarFallbackKey) {
+      delete spawnEnv[key];
+    }
+  }
   applyLoopbackNoProxyEnv(spawnEnv);
   const launchEnv: Record<string, string> = {};
   for (const key of [...Object.keys(launchOwned), "NO_PROXY", "no_proxy"]) {
     const value = spawnEnv[key];
     if (value !== undefined) launchEnv[key] = value;
   }
+  // #166: restarting `raft proc` jobs take this layer from the agent's latest launch, never from their spec.
+  if (!ctx.worker) noteAgentLaunchEnvLayer(ctx.agentId, launchEnv);
 
   return {
     slockDir,

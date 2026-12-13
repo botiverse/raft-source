@@ -6,6 +6,7 @@ import { applyComposerMarkdown } from "../composerMarkdown";
 import { textareaComposerField } from "../composerField";
 import type { ComposerField } from "../composerField";
 import { insertPastedText } from "../composerPaste";
+import { handleComposerFormatShortcut } from "../composerFormatShortcuts";
 import { continueList, createLiveMarkdownEditor, exitListAtStart, liveMarkdownDecorations } from "../liveMarkdownEditor";
 import type { LiveMarkdownEditor, LiveMarkdownEditorOptions } from "../liveMarkdownEditor";
 import { pastedMarkdown } from "../liveMarkdownPaste";
@@ -275,3 +276,161 @@ test("Esc is not the editor's: it reaches the composer (which collapses the expa
   field.setSelection({ start: 0, end: 3 });
   assert.equal(key(view, { key: "Escape" }).defaultPrevented, false);
 });
+
+// cindyz: the format bar's inline tools on the keyboard (Ctrl here: jsdom's platform is not a Mac). Tenny's rule:
+// the same keys make the same text in the textarea and the editor, so both go through one handler and one field.
+const FORMAT_KEYS: Array<{ init: KeyboardEventInit; selected: string; empty: string; caret: number }> = [
+  { init: { key: "b", code: "KeyB", ctrlKey: true }, selected: "a **word** b", empty: "a ****word b", caret: 4 },
+  { init: { key: "i", code: "KeyI", ctrlKey: true }, selected: "a _word_ b", empty: "a **word b", caret: 3 },
+  { init: { key: "X", code: "KeyX", ctrlKey: true, shiftKey: true }, selected: "a ~~word~~ b", empty: "a ~~~~word b", caret: 4 },
+  { init: { key: "e", code: "KeyE", ctrlKey: true }, selected: "a `word` b", empty: "a ``word b", caret: 3 },
+  { init: { key: "U", code: "KeyU", ctrlKey: true, shiftKey: true }, selected: "a [word](https://) b", empty: "a [](https://)word b", caret: 3 },
+];
+
+function formatFields() {
+  const textarea = document.createElement("textarea");
+  document.body.appendChild(textarea);
+  const area = textareaComposerField(textarea);
+  textarea.addEventListener("keydown", (event) => handleComposerFormatShortcut(event, area));
+  let liveField: ComposerField | null = null;
+  const live = editor("", { onKeyDown: (event) => handleComposerFormatShortcut(event, liveField) });
+  liveField = live.field;
+  const press = (field: ComposerField, init: KeyboardEventInit) => {
+    field.focus();
+    const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+    (field === area ? textarea : live.view.contentDOM).dispatchEvent(event);
+    return event;
+  };
+  return { area, live, press };
+}
+
+test("format shortcuts: the selection wrapped in the bar's marks, the same text in the textarea and the editor", () => {
+  const { area, live, press } = formatFields();
+  for (const { init, selected } of FORMAT_KEYS) {
+    const results = [area, live.field].map((field) => {
+      field.setValue("a word b");
+      field.focus();
+      field.setSelection({ start: 2, end: 6 });
+      const event = press(field, init);
+      assert.equal(event.defaultPrevented, true, `${init.key}: the browser's own ${init.key} stays out`);
+      return { value: field.getValue(), selection: field.getSelection() };
+    });
+    assert.equal(results[0]!.value, selected, init.key);
+    assert.deepEqual(results[1], results[0], `${init.key}: the editor writes what the textarea writes`);
+    const inner = selected.indexOf("word");
+    assert.deepEqual(results[0]!.selection, { start: inner, end: inner + 4 }, "the selection stays on the text, as the bar leaves it");
+  }
+});
+
+test("format shortcuts: with nothing selected the pair goes in with the caret between (italic `*` before a letter); pressed again, it goes", () => {
+  const { area, live, press } = formatFields();
+  for (const { init, empty, caret } of FORMAT_KEYS) {
+    for (const field of [area, live.field]) {
+      field.setValue("a word b");
+      field.focus();
+      field.setSelection({ start: 2, end: 2 });
+      press(field, init);
+      assert.equal(field.getValue(), empty, init.key);
+      assert.deepEqual(field.getSelection(), { start: caret, end: caret });
+      press(field, init);
+      assert.equal(field.getValue(), "a word b", `${init.key}: the empty pair goes`);
+    }
+  }
+});
+
+// Kirby: the tools toggle, the same text in both fields. `{`..`}` the selection, `|` a caret.
+const TOGGLES: Array<[string, KeyboardEventInit, string]> = [
+  ["a {**word**} b", FORMAT_KEYS[0]!.init, "a {word} b"],
+  ["a **{word}** b", FORMAT_KEYS[0]!.init, "a {word} b"],
+  ["**hello {world}**", FORMAT_KEYS[0]!.init, "**hello** {world}"],
+  ["{a **b** c}", FORMAT_KEYS[0]!.init, "**{a b c}**"],
+  ["a **wo|rd** b", FORMAT_KEYS[0]!.init, "a wo|rd b"],
+  ["{***both***}", FORMAT_KEYS[1]!.init, "{**both**}"],
+  ["这是{~~重要~~}的", FORMAT_KEYS[2]!.init, "这是{重要}的"],
+  ["x `co|de` y", FORMAT_KEYS[0]!.init, "x **`co|de`** y"],
+  ["see [do|cs](https://d.e)", FORMAT_KEYS[4]!.init, "see do|cs"],
+  ["{- one\n- two}", FORMAT_KEYS[0]!.init, "- **{one**\n- **two}**"],
+  ["{foo}**bar**", FORMAT_KEYS[0]!.init, "**{foobar}**"],
+  ["hi **word|**", FORMAT_KEYS[0]!.init, "hi **word**|"],
+  ["**foo-{bar}-baz**", FORMAT_KEYS[0]!.init, "foo-{bar}-baz"],
+  ["**|word**", FORMAT_KEYS[0]!.init, "|**word**"],
+  ["{- [ ] task}", FORMAT_KEYS[2]!.init, "- [ ] ~~{task}~~"],
+];
+
+test("format shortcuts toggle: off where the text has the format, on (merged) where it has not, the same in the textarea and the editor", () => {
+  const { area, live, press } = formatFields();
+  const show = (field: ComposerField) => {
+    const value = field.getValue();
+    const { start, end } = field.getSelection();
+    return start === end ? `${value.slice(0, start)}|${value.slice(start)}` : `${value.slice(0, start)}{${value.slice(start, end)}}${value.slice(end)}`;
+  };
+  for (const [from, init, to] of TOGGLES) {
+    const caret = from.indexOf("|");
+    const value = from.replace(/[{}|]/g, "");
+    const start = caret >= 0 ? caret : from.indexOf("{");
+    const end = caret >= 0 ? caret : from.indexOf("}") - 1;
+    for (const field of [area, live.field]) {
+      field.setValue(value);
+      field.focus();
+      field.setSelection({ start, end });
+      press(field, init);
+      assert.equal(show(field), to, `${from} (${field === area ? "textarea" : "editor"})`);
+    }
+  }
+});
+
+test("format shortcuts: nothing while an input method composes, nor on Ctrl+K (search's)", () => {
+  const { area, live, press } = formatFields();
+  for (const field of [area, live.field]) {
+    field.setValue("a word b");
+    field.focus();
+    field.setSelection({ start: 2, end: 6 });
+    assert.equal(press(field, { key: "b", ctrlKey: true, isComposing: true }).defaultPrevented, false);
+    assert.equal(press(field, { key: "Process", code: "KeyB", ctrlKey: true, keyCode: 229 } as KeyboardEventInit).defaultPrevented, false);
+    assert.equal(press(field, { key: "k", code: "KeyK", ctrlKey: true }).defaultPrevented, false, "Ctrl+K stays search's");
+    assert.equal(field.getValue(), "a word b");
+  }
+});
+
+test("format shortcuts in the editor: one Undo takes the marks back, not what was typed before; ⌘I is not the editor's select-parent", () => {
+  let liveField: ComposerField | null = null;
+  const { view, field } = editor("", { onKeyDown: (event) => handleComposerFormatShortcut(event, liveField) });
+  liveField = field;
+  view.focus();
+  type(view, "Note ");
+  key(view, { key: "b", code: "KeyB", ctrlKey: true });
+  assert.equal(field.getValue(), "Note ****");
+  type(view, "x");
+  undo(view);
+  undo(view);
+  assert.equal(field.getValue(), "Note ", "the shortcut is one undo step of its own");
+  field.setSelection({ start: 0, end: 4 });
+  key(view, { key: "i", code: "KeyI", ctrlKey: true });
+  assert.equal(field.getValue(), "_Note_ ");
+  assert.deepEqual(field.getSelection(), { start: 1, end: 5 });
+});
+
+test("ComposerField.subscribe: both fields call back after a caret move, an edit and setValue (the bar's pressed state)", () => {
+  const textarea = document.createElement("textarea");
+  document.body.appendChild(textarea);
+  const live = editor("abc");
+  for (const field of [textareaComposerField(textarea), live.field]) {
+    let calls = 0;
+    const stop = field.subscribe!(() => { calls += 1; });
+    field.setValue("hello", 2);
+    assert.ok(calls > 0, "setValue (a send, a restored draft)");
+    if (field === live.field) {
+      calls = 0;
+      field.setSelection({ start: 1, end: 3 });
+      assert.ok(calls > 0, "a caret move, read after CodeMirror's update");
+      calls = 0;
+      live.view.dispatch({ changes: { from: 0, insert: "x" } });
+      assert.ok(calls > 0, "an edit");
+    }
+    stop();
+    calls = 0;
+    field.setValue("bye", 0);
+    assert.equal(calls, 0, "stopped");
+  }
+});
+

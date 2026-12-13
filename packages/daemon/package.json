@@ -1,6 +1,6 @@
 {
   "name": "@botiverse/raft-daemon",
-  "version": "1.44.0",
+  "version": "1.62.0",
   "private": true,
   "license": "LicenseRef-Raft-License",
   "type": "module",
@@ -20,6 +20,10 @@
     "./context-view-restore-child": {
       "types": "./src/agentContextView/contextViewRestoreChild.ts",
       "import": "./dist/agentContextView/contextViewRestoreChild.js"
+    },
+    "./pi-model-detection-child": {
+      "types": "./src/piModelDetectionChild.ts",
+      "import": "./dist/piModelDetectionChild.js"
     },
     "./runtime-detection-child": {
       "types": "./src/runtimeDetectionChild.ts",
@@ -55,12 +59,12 @@
   },
   "dependencies": {
     "@botiverse/kimi-code-sdk": "2.3.1-botiverse.1",
-    "@botiverse/oar": "0.138.1",
-    "@cursor/sdk": "1.4.1",
-    "@earendil-works/chord": "1.6.1",
-    "@earendil-works/pi-ai": "1.6.1",
-    "@earendil-works/pi-coding-agent": "1.6.1",
-    "@earendil-works/pi-durable": "1.6.1",
+    "@botiverse/oar": "0.147.0",
+    "@cursor/sdk": "1.5.3",
+    "@earendil-works/chord": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-durable": "1.8.0",
     "@jackwener/opencli": "^2.0.2",
     "@modelcontextprotocol/sdk": "^1.32.0",
     "ajv": "^8.20.0",
@@ -71,7 +75,7 @@
     "tar-stream": "2.2.0",
     "typebox": "1.1.38",
     "undici": "8.12.4",
-    "ws": "^8.22.0",
+    "ws": "^8.23.1",
     "zod": "^4.6.6"
   },
   "devDependencies": {
@@ -87,6 +91,6 @@
     "fast-check": "^4.10.2",
     "tsdown": "^0.23.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.0.3"
+    "vitest": "^5.1.2"
   }
 }

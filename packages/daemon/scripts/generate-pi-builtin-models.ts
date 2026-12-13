@@ -40,6 +40,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { LoginProvider, ProviderAuthFacade, ProviderLoginPrompt } from "@botiverse/oar";
+import { PI_BUILTIN_SUPPLEMENTAL_MODELS } from "../src/drivers/piSupplementalModels";
 
 /**
  * Pi providers Built-in does not surface, each with the reason. Every provider
@@ -197,6 +198,7 @@ interface GeneratedProvider {
 interface GeneratedModel {
   id: string;
   label: string;
+  contextWindow: number;
 }
 
 interface PiSdkModel {
@@ -207,6 +209,7 @@ interface PiSdkModel {
   baseUrl: string;
   headers?: Record<string, string>;
   reasoning?: boolean;
+  contextWindow?: number;
 }
 
 type PiSdkModelsByProvider = Record<string, Record<string, PiSdkModel>>;
@@ -312,7 +315,26 @@ async function loadPiModelsByProvider(): Promise<PiSdkModelsByProvider> {
   if (!module.MODELS) {
     throw new Error("Pi SDK no longer exposes MODELS from its generated model registry artifact");
   }
-  return module.MODELS;
+  const merged: PiSdkModelsByProvider = {};
+  for (const [providerId, models] of Object.entries(module.MODELS)) {
+    merged[providerId] = { ...models };
+  }
+  // Merge Raft-supplemental Built-in models that ship ahead of an upstream
+  // `@earendil-works/pi-ai` bump; upstream definitions take precedence once present.
+  for (const entry of PI_BUILTIN_SUPPLEMENTAL_MODELS) {
+    const providerBucket = merged[entry.provider] ?? (merged[entry.provider] = {});
+    if (Object.prototype.hasOwnProperty.call(providerBucket, entry.id)) continue;
+    providerBucket[entry.id] = {
+      id: entry.id,
+      name: entry.name,
+      provider: entry.provider,
+      api: entry.api,
+      baseUrl: entry.baseUrl,
+      reasoning: entry.reasoning,
+      contextWindow: entry.contextWindow,
+    };
+  }
+  return merged;
 }
 
 function buildModelList(
@@ -324,10 +346,14 @@ function buildModelList(
   // detectPiModelsFromRegistry's existing `id` shape, and use `model.name` as
   // the human label (already brand-cased, e.g. "DeepSeek V4 Pro").
   const sdkModels = Object.values(modelsByProvider[providerId] ?? {});
-  const list: GeneratedModel[] = sdkModels.map((m) => ({
-    id: `${m.provider}/${m.id}`,
-    label: m.name ?? m.id,
-  }));
+  const list: GeneratedModel[] = sdkModels.map((m) => {
+    // The model's context window in tokens: Bottega's context-size choices
+    // (bottegaContextSizes) stop at it.
+    if (typeof m.contextWindow !== "number" || !Number.isSafeInteger(m.contextWindow) || m.contextWindow <= 0) {
+      throw new Error(`Pi SDK model ${m.provider}/${m.id} has no positive integer contextWindow`);
+    }
+    return { id: `${m.provider}/${m.id}`, label: m.name ?? m.id, contextWindow: m.contextWindow };
+  });
   // The UI list is sorted by a stable "newer/stronger first" heuristic so
   // users are not forced to scroll through older/cheaper models before seeing
   // current frontier options. The SDK default is emitted separately below and
@@ -530,7 +556,7 @@ function buildSource(providers: readonly GeneratedProvider[], versions: PiSdkVer
   const connectionProbeEntries: string[] = [];
   for (const provider of providers) {
     const { providerId, apiKeyEnvKey, blockedHostEnvKeys, defaultModelId, connectionProbe, models } = provider;
-    const entries = models.map((m) => `    { id: ${JSON.stringify(m.id)}, label: ${JSON.stringify(m.label)} },`);
+    const entries = models.map((m) => `    { id: ${JSON.stringify(m.id)}, label: ${JSON.stringify(m.label)}, contextWindow: ${m.contextWindow} },`);
     modelBlocks.push(`  ${JSON.stringify(providerId)}: [\n${entries.join("\n")}\n  ],`);
     apiKeyEnvEntries.push(`  ${JSON.stringify(providerId)}: ${JSON.stringify(apiKeyEnvKey)},`);
     blockedHostEnvEntries.push(
@@ -559,6 +585,8 @@ function buildSource(providers: readonly GeneratedProvider[], versions: PiSdkVer
     "export interface PiBuiltinModel {",
     "  id: string;",
     "  label: string;",
+    "  /** The model's context window in tokens (pi-ai `contextWindow`). */",
+    "  contextWindow: number;",
     "}",
     "",
     "export const PI_BUILTIN_PROVIDER_API_KEY_ENV_KEYS_GENERATED = {",

@@ -28,6 +28,11 @@ const zh = zhMessages as Record<string, string>;
 
 const TRANSCRIPT = /transcript/;
 const KEY = /(?<![A-Za-z])[Kk]ey(?![A-Za-z])/;
+// A third party's field names, not Raft's own terms: they stay as written because admins look for them on
+// that product's screen. Feishu's Chinese developer console labels these fields "Encrypt Key" (and
+// "Verification Token") (开发者后台 › 事件与回调 › 加密策略), and the Feishu card tells admins to copy them
+// from there (Kirby #74). Describing the thing in Raft's own words still says 密钥.
+const KEY_NAMES = /Encrypt Key/g;
 
 test("no zh display text holds standalone 'transcript'", () => {
   const offenders = Object.entries(zh)
@@ -38,7 +43,7 @@ test("no zh display text holds standalone 'transcript'", () => {
 
 test("no zh display text holds standalone credential 'key' / 'API key'", () => {
   const offenders = Object.entries(zh)
-    .filter(([, v]) => KEY.test(displayText(v)))
+    .filter(([, v]) => KEY.test(displayText(v).replace(KEY_NAMES, "")))
     .map(([id]) => id);
   assert.deepEqual(offenders, []);
 });

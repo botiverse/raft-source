@@ -4,4 +4,4 @@
 // core writes the envelope as it is; a route of the app's own (an internal
 // router) answers with refuse(). Either way `error` is one sentence that says
 // why and what to change, naming no command; the step goes in `next`.
-export { rateLimitRefusal, refusalBody, refuse, RefusalError, type RefusalInput, type RefusalStatus } from "../lib/refusal";
+export { oneLineValue, rateLimitRefusal, refusalBody, refuse, RefusalError, type RefusalInput, type RefusalStatus } from "../lib/refusal";

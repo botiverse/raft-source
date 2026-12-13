@@ -18,7 +18,7 @@ import {
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { getDb } from "../db/index";
-import { agentChannelReadCursors, agents, channelAgents, channels, featureFlags, messageMentions, messages, users } from "../db/schema";
+import { agentChannelReadCursors, agents, channelAgents, channels, messageMentions, messages, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import {
@@ -33,7 +33,7 @@ import {
 } from "../services/channelService";
 import { createMessage } from "../services/messageService";
 import { mintAgentCredential } from "../services/agentCredentialService";
-import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
+import { AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY, createFeatureFlag } from "../services/featureFlagService";
 import { agentProgressAtMs } from "../services/agentProgressMarks";
 import { INBOX_ITEMS_LAUNCH_AT_ENV } from "../services/agentInboxItems";
 import { __resetInboxItemsLaunchWarningsForTests } from "../services/inboxItemsLaunch";
@@ -213,15 +213,16 @@ test("the rows are the ones inbox check lists for the same conversations, newest
     { channelId: f.general.id, newestSeq: generalLater.seq },
   ]);
   assert.equal(all.status, 200, all.text);
-  // The list's rows, each with the channel id it answers (the list's own rows have none).
+  // The push renderer also needs the exact source of each preview; inbox check does not.
   assert.equal(listed.body.rows.some((row: any) => "channelId" in row), false);
   // The answer keeps the view's order (newest activity first): the notice groups the rows itself.
   const byTarget = new Map<string, any>(listed.body.rows.map((row: any) => [row.target, row]));
+  assert.ok(listed.body.rows.every((row: object) => !("previewMessageId" in row)));
   const withId = [
-    { ...(byTarget.get(`#${f.general.name}`)), channelId: f.general.id },
-    { ...(byTarget.get(`#${f.second.name}`)), channelId: f.second.id },
-    { ...(byTarget.get(`dm:@${f.owner.name}`)), channelId: dm.id },
-    { ...(byTarget.get(`#${f.general.name}:${parent.id.slice(0, 8)}`)), channelId: thread.id },
+    { ...(byTarget.get(`#${f.general.name}`)), channelId: f.general.id, previewMessageId: generalLater.id },
+    { ...(byTarget.get(`#${f.second.name}`)), channelId: f.second.id, previewMessageId: secondMsg.id },
+    { ...(byTarget.get(`dm:@${f.owner.name}`)), channelId: dm.id, previewMessageId: dmMsg.id },
+    { ...(byTarget.get(`#${f.general.name}:${parent.id.slice(0, 8)}`)), channelId: thread.id, previewMessageId: reply.id },
   ];
   assert.deepEqual(all.body, { rows: withId, behind: 0, otherUnread: other(0, 0) });
   assert.equal(all.body.rows[0].lastReadSeq, generalMsg.seq, "the durable read position, as the list patches it");
@@ -420,9 +421,6 @@ test("a DM whose row arrived between the two view reads is still listed; a chann
 
 test("a personal assistant's credential is refused 403 before any read", async ({ app }) => {
   const f = await seed("assistant");
-  const [existing] = await getDb().select().from(featureFlags).where(eq(featureFlags.key, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY));
-  if (existing) await getDb().update(featureFlags).set({ defaultEnabled: true }).where(eq(featureFlags.key, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY));
-  else await createFeatureFlag({ key: PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, randomizationUnit: "server", enabled: true, defaultEnabled: true });
   const assistant = await createAgent(f.server.id, `rows-ottie-${randomUUID().slice(0, 8)}`, { runtime: "codex", creatorType: "user", creatorId: f.owner.id });
   await getDb().update(agents).set({ assistantOwnerUserId: f.owner.id, displayName: "Ottie" }).where(eq(agents.id, assistant.id));
   const { apiKey } = await mintAgentCredential({ agentId: assistant.id, scopes: ["read", "send"], name: "inbox-rows-assistant", issuedVia: "computer", createdByUserId: null });
@@ -432,7 +430,7 @@ test("a personal assistant's credential is refused 403 before any read", async (
   const queries = stubView([viewRow(assistant.id, { targetId: dm.id, kind: "dm", serverId: f.server.id, channelName: dm.name, channelType: "dm", latestSeq: dmMsg.seq })]);
 
   const refused = await rowsOf(app.baseUrl, apiKey, [{ channelId: dm.id, newestSeq: dmMsg.seq }]);
-  assert.deepEqual([refused.status, refused.body.code], [403, "assistant_route_not_allowed"], refused.text);
+  assert.deepEqual([refused.status, refused.body.code], [403, "assistant_removed"], refused.text);
   assert.deepEqual(queries, []);
 });
 

@@ -37,7 +37,8 @@ export function isLoungeHome(home: ArtifactHome): boolean {
  * string), so a store change elsewhere doesn't re-render every card.
  */
 export function useLoungeNamedHome(home: ArtifactHome): ArtifactHome {
-  const loungeTitle = useHostLoungeTitle(homeConversationId(home));
+  const conversation = home.kind === "conversation" ? home.conversation : null;
+  const loungeTitle = useHostLoungeTitle(homeConversationId(home), conversation?.name ?? null, conversation?.loungeAgent);
   return useMemo(() => loungeNamedHome(home, loungeTitle), [home, loungeTitle]);
 }
 

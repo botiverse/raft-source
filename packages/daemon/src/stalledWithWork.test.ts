@@ -1,6 +1,6 @@
 // Reconciler step 9: the pure stalled-with-work rule (rows C14, C15). The
 // host-side triggers are in agentProcessManager.stalledWithWork.test.ts.
-import { STALLED_WITH_WORK_THRESHOLDS, stalledWithWork, type StalledWithWorkFacts } from "./stalledWithWork";
+import { OPEN_TOOL_CAP_MS, STALLED_WITH_WORK_THRESHOLDS, openToolCapVerdict, stalledWithWork, type StalledWithWorkFacts } from "./stalledWithWork";
 
 const MIN = 60_000;
 
@@ -83,4 +83,37 @@ test("non-stdin: alive waits 60 minutes with no open tool; not known alive, or l
 test("thresholds are the rule's input", () => {
   expect(STALLED_WITH_WORK_THRESHOLDS).toEqual({ stallMs: 15 * MIN, nonStdinAliveStallMs: 60 * MIN });
   expect(stalledWithWork(facts({ staleForMs: 2 * MIN }), { stallMs: MIN, nonStdinAliveStallMs: 4 * MIN }).broken).toBe(true);
+});
+
+// #proj-raft-computer:#183 step 2: the open tool cap.
+describe("openToolCapVerdict", () => {
+  const HOUR = 60 * MIN;
+  /** A Claude turn with one open tool call, a message queued, silent past the cap. */
+  const capFacts = (overrides: Partial<StalledWithWorkFacts> = {}) => facts({ outstandingToolUses: 1, staleForMs: 3 * HOUR, ...overrides });
+
+  test("the cap is 3 hours", () => {
+    expect(OPEN_TOOL_CAP_MS).toBe(3 * HOUR);
+  });
+
+  test("fires at and past the cap with every condition held; says how long it was silent", () => {
+    expect(openToolCapVerdict(capFacts())).toEqual({ fire: true, silentMs: 3 * HOUR, capMs: 3 * HOUR });
+    expect(openToolCapVerdict(capFacts({ staleForMs: 5 * HOUR }))).toEqual({ fire: true, silentMs: 5 * HOUR, capMs: 3 * HOUR });
+    expect(openToolCapVerdict(capFacts({ inboxLength: 0, appInboxNoticeWaiting: true })).fire, "an app notice is queued work").toBe(true);
+    expect(stalledWithWork(capFacts()), "the case it is for: stalledWithWork keeps the open tool").toMatchObject({ broken: false, reason: "runtime_not_restartable" });
+  });
+
+  test("before the cap: no fire, with the time left until it", () => {
+    expect(openToolCapVerdict(capFacts({ staleForMs: 3 * HOUR - MIN }))).toEqual({ fire: false, deadlineInMs: MIN });
+    expect(openToolCapVerdict(capFacts({ staleForMs: 2 * HOUR }), HOUR)).toEqual({ fire: true, silentMs: 2 * HOUR, capMs: HOUR });
+  });
+
+  test.each<[string, Partial<StalledWithWorkFacts>]>([
+    ["no queued work", { inboxLength: 0, appInboxNoticeWaiting: false }],
+    ["no turn under way", { turnInProgress: false }],
+    ["a delivery hold", { deliveryHold: "provider_limit" }],
+    ["a stop underway", { recoveryUnderway: true }],
+    ["no open tool", { outstandingToolUses: 0 }],
+  ])("%s: no fire, no deadline", (_label, overrides) => {
+    expect(openToolCapVerdict(capFacts(overrides))).toEqual({ fire: false });
+  });
 });

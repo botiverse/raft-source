@@ -42,7 +42,7 @@ export interface RaftEventExternalMessage {
  * handle; `senderName` is then `+<source>:<display_name>`.
  */
 export interface RaftEventExternalSender {
-  source: "slack" | "external";
+  source: "slack" | "feishu" | "external";
   display_name: string;
 }
 
@@ -55,6 +55,21 @@ export interface RaftEvent {
   timestamp?: string;
   senderType: "human" | "agent" | "system" | "third_party_app" | "unknown";
   senderName?: string;
+  /**
+   * `true` when `senderName` is not a live account's own name: a deleted
+   * agent's (its handle may belong to another agent now), a deleted or retired
+   * person's, a nameless person's stand-in, or an account the Server could not
+   * read. Treat that name as text, never as a handle to mention or reply to.
+   * Absent otherwise, and from a Server older than the field.
+   */
+  senderNoCurrentHandle?: true;
+  /**
+   * The personal assistant that sent this message for its owner (the
+   * sender). `noCurrentHandle: true` when that assistant is not a live account
+   * (deleted): its `name` is text, never a handle. Absent when the message was
+   * not sent by an assistant, and from a Server older than the field.
+   */
+  delegatedBy?: { name: string; noCurrentHandle?: true };
   channelId?: string;
   channelName?: string;
   channelType?: string;
@@ -124,6 +139,12 @@ function projectMessage(message: AgentApiMessageEnvelope): RaftEvent {
     timestamp: message.timestamp ?? message.createdAt,
     senderType,
     senderName: message.sender_name ?? message.senderName,
+    ...(message.sender_no_current_handle === true || message.senderNoCurrentHandle === true
+      ? { senderNoCurrentHandle: true as const } : {}),
+    ...(message.delegated_by ? { delegatedBy: {
+      name: message.delegated_by.name,
+      ...(message.delegated_by.no_current_handle === true ? { noCurrentHandle: true as const } : {}),
+    } } : {}),
     channelId: metadata.channel_id ?? metadata.channelId,
     channelName: message.channel_name,
     channelType: message.channel_type,

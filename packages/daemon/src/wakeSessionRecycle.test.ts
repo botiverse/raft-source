@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   DEFAULT_WAKE_RECYCLE_FAILURE_TTL_MS,
   WakeRecycleFailureMemory,
+  buildFreshConstructedInit,
   buildRecycleBriefing,
   buildWarmRecycleNotice,
   wakeRecycleActivityEntry,
@@ -16,6 +17,7 @@ import {
   coldIdleGate,
   describeAppliedWakeRecycle,
   describeRecycledWakeLogLine,
+  priorityTargetsFromStartupMessages,
   recycleThresholds,
   resolveAgentWakeRecycleConfig,
   decideColdIdle,
@@ -28,7 +30,7 @@ import {
   type SessionResumeFacts,
   type WakeRecycleConfig,
 } from "./wakeSessionRecycle";
-import type { AgentConfig } from "@botiverse/raft-shared";
+import type { AgentConfig, AgentMessage } from "@botiverse/raft-shared";
 import { emptySessionSummary, type SessionSummary } from "./agentHost/oarSessionSummary";
 
 const HOUR_MS = 3_600_000;
@@ -931,4 +933,85 @@ test("#wg-ax:#3: WakeRecycleFailureMemory TTL, noteYield dedup, decideWakeRecycl
     nowMs,
   });
   assert.deepEqual(gate, { pass: false, reason: "prior_recycle_start_failed" });
+});
+
+test("#proj-runtime:#128 priorityTargetsFromStartupMessages pins wake and focused targets without inflating broad catch-ups", () => {
+  const mk = (channelName: string, opts: { focused?: boolean; parent?: string; thread?: boolean } = {}): AgentMessage => ({
+    message_id: `m-${channelName}`,
+    channel_id: `ch-${channelName}`,
+    channel_name: opts.thread ? "abcd1234" : channelName,
+    channel_type: opts.thread ? "thread" : "channel",
+    ...(opts.thread ? { parent_channel_name: opts.parent ?? channelName, parent_channel_type: "channel" as const } : {}),
+    sender_id: "u1",
+    sender_name: "tygg",
+    sender_type: "human",
+    content: "hi",
+    timestamp: "2026-11-29T04:00:00.000Z",
+    seq: 1,
+    ...(opts.focused ? { focused: true } : {}),
+  });
+
+  // Wake target + focused target are both pinned; unfocused catch-up channels are not.
+  assert.deepEqual(
+    priorityTargetsFromStartupMessages({
+      wakeMessage: mk("proj-runtime", { thread: true }),
+      resumeMessages: [mk("alpha", { focused: true }), mk("beta"), mk("gamma")],
+    }),
+    ["#proj-runtime:abcd1234", "#alpha"],
+  );
+
+  // Without wake or focused messages, a narrow <=2-target catch-up pins its targets...
+  assert.deepEqual(
+    priorityTargetsFromStartupMessages({
+      resumeMessages: [mk("alpha"), mk("beta")],
+    }),
+    ["#alpha", "#beta"],
+  );
+
+  // ...while a broad multi-channel catch-up (>2 targets) leaves priority empty.
+  assert.deepEqual(
+    priorityTargetsFromStartupMessages({
+      resumeMessages: [mk("alpha"), mk("beta"), mk("gamma")],
+    }),
+    [],
+  );
+});
+
+test("#proj-runtime:#128 buildFreshConstructedInit forwards priorityTargets and activeState into the summary panel", async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), "raft-constructed-init-128-"));
+  const summary: SessionSummary = {
+    ...emptySessionSummary("codex", "sess-1", Date.parse("2026-11-29T04:00:00.000Z")),
+    lastActivityAt: "2026-11-29T04:00:00.000Z",
+    messages: [
+      { sessionId: "sess-1", direction: "received", at: "2026-11-29 03:50:00Z", target: "#proj-runtime:cc3cf476", msgId: "1111aaaa", raw: "[target=#proj-runtime:cc3cf476 msg=1111aaaa time=2026-11-29 03:50:00Z type=human] @tygg: keep it compact" },
+    ],
+  };
+  const result = await buildFreshConstructedInit({
+    config: {
+      name: "otter",
+      displayName: "Otter",
+      description: "",
+      model: "gpt-5.4",
+      runtime: "codex",
+      reasoningEffort: null,
+      envVars: null,
+      sessionId: null,
+      serverUrl: "http://localhost:3001",
+      authToken: "sk_machine_test",
+    },
+    workspacePath: workspace,
+    readSessionSummary: () => summary,
+    priorityTargets: ["#proj-runtime:cc3cf476"],
+    activeState: {
+      workers: [{ name: "w1", object: "#proj-runtime:#128", since: "2026-11-29T04:10:00.000Z" }],
+      procJobs: [{ name: "watcher", command: "pnpm watch", startedAt: "2026-11-29T04:12:00.000Z" }],
+    },
+  });
+  assert.equal(result.hasPanel, true);
+  assert.equal(result.panelSource, "summary");
+  const text = String(result.briefing ?? "");
+  assert.match(text, /keep it compact/);
+  assert.match(text, /<active-state note="live state on this Computer right now">/);
+  assert.match(text, /w1 · #proj-runtime:#128/);
+  assert.match(text, /watcher · pnpm watch/);
 });

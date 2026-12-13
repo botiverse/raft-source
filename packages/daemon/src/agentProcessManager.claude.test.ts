@@ -7253,6 +7253,97 @@ test("task #25: while stuck, every activity frame (heartbeats and probe replies 
   });
 });
 
+test("#proj-runtime:#142: periodic Pi tool_execution_update internal_progress past 10m and 15m suppresses both stuck and stale alerts", async () => {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    const ap = getProcess(manager, "agent-1");
+    // Simulate in-process Pi SDK runtime where subprocess pid liveness is unavailable
+    // and bash-only tool observer does not track subagents / custom tools.
+    ap.runtime.isAlive = () => undefined;
+    ap.runtime.emitToolDiagnosticSnapshots = () => [{ classification: "runtime_inactive_without_pending_tool" }];
+
+    driver.parsedLines.set("subagent-start", [
+      { kind: "tool_call", name: "subagent", input: { task: "long analysis" }, callId: "toolu_sub_1" },
+    ]);
+    driver.parsedLines.set("subagent-progress", [
+      { kind: "internal_progress", source: "pi_tool_execution_update", itemType: "tool_execution_update" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("subagent-start\n"));
+    await flush();
+
+    // Emit periodic tool_execution_update progress at 5m, 10m, 15m, and 20m.
+    for (const minutes of [5, 10, 15, 20]) {
+      await withNowOffset(minutes * 60_000, async () => {
+        driver.processes[0].stdout.emit("data", Buffer.from("subagent-progress\n"));
+        await flush();
+        (manager as any).reportStuckToolCallIfNeeded("agent-1", ap);
+        assert.equal((manager as any).markRuntimeProgressStaleIfNeeded("agent-1", ap), false);
+      });
+    }
+
+    assert.equal(traceRows(sink).filter((span) => span.name === "daemon.runtime.tool.stuck").length, 0);
+    assert.equal(ap.runtimeProgress.isStale, false);
+    assert.equal(activityMessages(sent).some((frame) => frame.toolStuck || frame.detailKind === "runtime_stalled"), false);
+  }, { tracer });
+});
+
+test("#proj-runtime:#142: Pi tool_execution_update after a 10m stuck alert clears both toolStuck and the Stuck detail", async () => {
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    const ap = getProcess(manager, "agent-1");
+    driver.parsedLines.set("slow-tool-start", [
+      { kind: "tool_call", name: "Bash", input: { command: "long-job" }, callId: "toolu_slow_1" },
+    ]);
+    driver.parsedLines.set("slow-tool-update", [
+      { kind: "internal_progress", source: "pi_tool_execution_update", itemType: "tool_execution_update" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("slow-tool-start\n"));
+    await flush();
+
+    await withNowOffset(10 * 60_000 + 1_000, async () => {
+      (manager as any).reportStuckToolCallIfNeeded("agent-1", ap);
+    });
+    assert.match(String(ap.lastActivityDetail), /^Stuck:/);
+
+    const before = activityMessages(sent).length;
+    await withNowOffset(11 * 60_000, async () => {
+      driver.processes[0].stdout.emit("data", Buffer.from("slow-tool-update\n"));
+      await flush();
+    });
+    const after = activityMessages(sent).slice(before);
+    assert.ok(after.length > 0, "resuming tool progress broadcasts a refreshed non-stuck activity");
+    assert.equal(after.some((frame) => frame.toolStuck), false);
+    assert.equal(ap.lastActivityDetail, "Running command…");
+  });
+});
+
+test("#proj-runtime:#142: truly silent open non-bash tool at 15m never broadcasts 'no pending tool call was found'", async () => {
+  await withManager(async ({ driver, manager, sent }) => {
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    const ap = getProcess(manager, "agent-1");
+    ap.runtime.isAlive = () => undefined;
+    ap.runtime.emitToolDiagnosticSnapshots = () => [{ classification: "runtime_inactive_without_pending_tool" }];
+
+    driver.parsedLines.set("silent-subagent", [
+      { kind: "tool_call", name: "subagent", input: { task: "silent" }, callId: "toolu_sub_silent" },
+    ]);
+    driver.processes[0].stdout.emit("data", Buffer.from("silent-subagent\n"));
+    await flush();
+    assert.equal(ap.gatedSteering.outstandingToolUses, 1);
+
+    await withNowOffset(15 * 60_000 + 1_000, async () => {
+      assert.equal((manager as any).markRuntimeProgressStaleIfNeeded("agent-1", ap), true);
+    });
+
+    const stalledFrame = activityMessages(sent).filter((frame) => frame.detailKind === "runtime_stalled").at(-1);
+    assert.ok(stalledFrame, "still reports the 15m runtime_stalled observation");
+    assert.doesNotMatch(String(stalledFrame.detail), /no pending tool call was found/i);
+    assert.match(String(stalledFrame.detail), /tools=1/);
+  });
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Task #25 step 2: a person stops the current turn, not the agent.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -7810,7 +7901,7 @@ const PARITY_REMINDER_ROW_NOTICE = [
   "[Raft inbox notice:",
   "Inbox update: 1 message pending your read across all conversations; 1 changed target",
   "reminder:1598ee1a · 1 fired, not acked · latest just now",
-  "  \"查看「今日待办」页面有没有新评论\" (preview)",
+  "  │ 查看「今日待办」页面有没有新评论",
   "  read: raft inbox read --target \"reminder:1598ee1a\"",
   `  ack: raft reminder ack --id ${PARITY_REMINDER_ID} --revision 1`,
   "]",
@@ -7822,8 +7913,11 @@ const PARITY_REMINDER_DAEMON_SECTION_NOTICE = [
   "",
   "App items: 1",
   "",
-  "app:system.reminder/1598ee1a · \"查看「今日待办」页面有没有新评论\"",
-  "  \"Reminder due\" (preview)",
+  "app:system.reminder/1598ee1a",
+  "  title:",
+  "  │ 查看「今日待办」页面有没有新评论",
+  "  preview:",
+  "  │ Reminder due",
   "  do: raft reminder ack --id 1598ee1a --revision 1",
   "]",
 ].join("\n");
@@ -7924,7 +8018,7 @@ test("RFC 081 inbox items: in the notice a local-only cleaner item's row is foll
     assert.equal(await manager.notifyAgentAppInbox("agent-1", cleaner.item), true);
   });
   const lines = notice.split("\n");
-  const cleanerRow = lines.findIndex((line) => line.startsWith(`app:system.cleaner/${cleanerItemId.slice(0, 8)} · `));
+  const cleanerRow = lines.findIndex((line) => line === `app:system.cleaner/${cleanerItemId.slice(0, 8)}`);
   assert.ok(cleanerRow >= 0, notice);
   const cleanerEnd = lines.findIndex((line, index) => index > cleanerRow && !line.startsWith("  "));
   assert.equal(lines[cleanerEnd - 1], `  dismiss: raft inbox dismiss --target "app:system.cleaner/${cleanerItemId.slice(0, 8)}"`);
@@ -7987,14 +8081,14 @@ test("app Inbox notice: an item removed and minted again is announced again, als
     assert.equal(await manager.notifyAgentAppInbox("agent-1", again), true);
     assert.equal(notices().length, 2, "the item that came back is announced");
     assert.equal(outcomes().at(-1), "written");
-    assert.match(notices()[1]!.text, /^ {2}"again" \(preview\)$/m);
+    assert.match(notices()[1]!.text, /^ {2}preview:\n {2}│ again$/m);
 
     // Withdrawn by its app (an ack) and minted again with no wake of its own: the next idle drain offers it.
     assert.equal(store.ack(first.itemId), true);
     mint("third");
     goIdle();
     await waitFor(() => notices().length === 3, "the idle drain's notice");
-    assert.match(notices()[2]!.text, /^ {2}"third" \(preview\)$/m);
+    assert.match(notices()[2]!.text, /^ {2}preview:\n {2}│ third$/m);
 
     goIdle();
     await flush();
@@ -8261,5 +8355,135 @@ test("#triage:#601 A6/B9: immediate failure with unclassified stderr includes sc
         msg.type === "agent:activity" && msg.detailKind === "runtime_error",
     ).at(-1)!;
     assert.equal(latestActivity.detail, "Execution failed", "post-output turn error must not show immediate-start-failure hint");
+  }, { tracer });
+});
+
+test("#proj-runtime:#148: legacy Claude silent zero-usage empty turns surface runtime_error (not idle), omit trace excerpt on result text, and trip fingerprint fence at 3/3", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager, sent }) => {
+    const normalizer = new ClaudeEventNormalizer();
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    const secretNotice = "Claude returned an empty notice for user@example.com";
+    const emitEmptyTurn = async (tag: string, resultText: string) => {
+      const events = [
+        ...normalizer.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "session-1", event: { type: "content_block_start", index: 0 } })),
+        ...normalizer.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "session-1", event: { type: "content_block_stop", index: 0 } })),
+        ...normalizer.normalizeLine(JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          stop_reason: "end_turn",
+          num_turns: 2,
+          duration_ms: 4800,
+          duration_api_ms: 4200,
+          result: resultText,
+          usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          session_id: "session-1",
+        })),
+      ];
+      driver.parsedLines.set(tag, events);
+      driver.processes[0].stdout.emit("data", Buffer.from(`${tag}\n`));
+      await flush();
+    };
+
+    await emitEmptyTurn("empty-1", secretNotice);
+    const lastAfter1 = activityMessages(sent).at(-1)!;
+    assert.equal(lastAfter1.detailKind, "runtime_error");
+    assert.ok(lastAfter1.detail.includes("Claude returned an empty notice"));
+
+    const emptyTurnTrace = traceRows(sink).find((row) => row.name === "daemon.agent.claude.zero_usage_empty_turn");
+    assert.ok(emptyTurnTrace?.attrs);
+    assert.equal(emptyTurnTrace.attrs.host, "legacy");
+    assert.equal(emptyTurnTrace.attrs.num_turns, 2);
+    assert.equal(emptyTurnTrace.attrs.stop_reason, "end_turn");
+    assert.equal(emptyTurnTrace.attrs.result_text_present, true);
+    assert.equal(emptyTurnTrace.attrs.result_char_count, secretNotice.length);
+
+    const runtimeErrEvents = traceRows(sink)
+      .flatMap((span) => span.events ?? [])
+      .filter((ev) => ev.name === "runtime.error");
+    assert.ok(runtimeErrEvents.length >= 1);
+    assert.equal("runtime_error_message_excerpt" in (runtimeErrEvents[0]!.attrs ?? {}), false, "raw result text must stay out of runtime.error excerpt");
+
+    // Turns 2 and 3 with the same empty-turn error trip the 3/3 fingerprint fence instead of looping indefinitely.
+    await emitEmptyTurn("empty-2", secretNotice);
+    await emitEmptyTurn("empty-3", secretNotice);
+    const tripped = traceRows(sink).find((row) => row.name === "daemon.agent.runtime_error_fingerprint_fence.tripped");
+    assert.ok(tripped, "3 consecutive silent zero-usage empty turns must trip the fingerprint fence");
+  }, { tracer });
+});
+
+test("#proj-runtime:#148: synthetic is_api_error_message without sdkError does not reset fingerprint fence at turn_end", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager }) => {
+    const normalizer = new ClaudeEventNormalizer();
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    for (const i of [1, 2, 3]) {
+      const tag = `synth-err-${i}`;
+      const events = [
+        ...normalizer.normalizeLine(JSON.stringify({
+          type: "assistant",
+          is_api_error_message: true,
+          session_id: "session-1",
+          message: {
+            model: "<synthetic>",
+            stop_reason: "stop_sequence",
+            content: [{ type: "text", text: "API Error: Unexpected empty backend response" }],
+          },
+        })),
+        ...normalizer.normalizeLine(JSON.stringify({
+          type: "result",
+          subtype: "success",
+          is_error: true,
+          stop_reason: "stop_sequence",
+          num_turns: 1,
+          usage: { input_tokens: 0, output_tokens: 0 },
+          result: "API Error: Unexpected empty backend response",
+          session_id: "session-1",
+        })),
+      ];
+      driver.parsedLines.set(tag, events);
+      driver.processes[0].stdout.emit("data", Buffer.from(`${tag}\n`));
+      await flush();
+    }
+
+    const progressResets = traceRows(sink).filter(
+      (row) => row.name === "daemon.agent.runtime_error_fingerprint_fence.reset"
+        && String(row.attrs?.reset_source ?? "").startsWith("runtime_progress:"),
+    );
+    assert.equal(progressResets.length, 0, "synthetic error must never trigger a runtime_progress fence reset");
+    assert.ok(traceRows(sink).some((row) => row.name === "daemon.agent.runtime_error_fingerprint_fence.tripped"));
+  }, { tracer });
+});
+
+test("#proj-runtime:#148: legacy Claude zero-usage empty turn carrying billing/auth result text omits runtime_error_message_excerpt from credential_invalid.recorded", async () => {
+  const { sink, tracer } = makeDeterministicTracer();
+  await withManager(async ({ driver, manager }) => {
+    const normalizer = new ClaudeEventNormalizer();
+    await manager.startAgent("agent-1", makeConfig({ sessionId: "session-1" }));
+    await flush();
+
+    const events = normalizer.normalizeLine(JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      stop_reason: "end_turn",
+      num_turns: 1,
+      usage: { input_tokens: 0, output_tokens: 0 },
+      result: "Credit balance is too low for org-acme (owner@acme.example)",
+      session_id: "session-1",
+    }));
+    driver.parsedLines.set("billing-empty", events);
+    driver.processes[0].stdout.emit("data", Buffer.from("billing-empty\n"));
+    await flush();
+
+    const credRec = traceRows(sink).find((row) => row.name === "daemon.agent.credential_invalid.recorded");
+    assert.ok(credRec?.attrs);
+    assert.equal(credRec.attrs.credential_invalid_reason, "billing");
+    assert.equal("runtime_error_message_excerpt" in credRec.attrs, false, "raw result text must stay out of credential_invalid.recorded excerpt");
   }, { tracer });
 });

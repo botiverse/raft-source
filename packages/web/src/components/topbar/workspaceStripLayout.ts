@@ -101,3 +101,37 @@ export function stripItems<T extends { id: string }>(servers: readonly T[], curr
   if (at === -1 || at < n) return { items: head, currentOutside: false };
   return { items: [...servers.slice(0, n - 1), servers[at]], currentOutside: true };
 }
+
+// The CJK characters between which and a letter or digit `text-autospace:
+// normal` draws its gap (raft-ui 0.108.0 sets it on the root). Chrome 158
+// spaces Han, kana (with the marks kana share, such as ー), Bopomofo and
+// Hangul alike; punctuation and full-width letters and digits get none, and a
+// combining mark belongs to the letter before it.
+const AUTOSPACE_IDEOGRAPH = /[\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Bopomofo}\p{scx=Hangul}]/u;
+const AUTOSPACE_ALNUM = /[\p{L}\p{Nd}]/u;
+const AUTOSPACE_FULLWIDTH = /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/u;
+const AUTOSPACE_MARK = /\p{M}/u;
+
+function autospaceClass(char: string): "ideograph" | "alnum" | null {
+  if (AUTOSPACE_IDEOGRAPH.test(char)) return "ideograph";
+  if (AUTOSPACE_FULLWIDTH.test(char)) return null;
+  return AUTOSPACE_ALNUM.test(char) ? "alnum" : null;
+}
+
+/**
+ * The width `text-autospace` adds to `text`: 1/8 em at each place an
+ * ideograph meets a letter or a digit. Canvas `measureText` leaves it out, so
+ * a name measured there would come out narrower than it renders
+ * (#proj-raft-ui:#334).
+ */
+export function autospaceGapPx(text: string, fontPx: number): number {
+  let gaps = 0;
+  let prev: ReturnType<typeof autospaceClass> = null;
+  for (const char of text) {
+    if (AUTOSPACE_MARK.test(char)) continue;
+    const cls = autospaceClass(char);
+    if (prev && cls && prev !== cls) gaps += 1;
+    prev = cls;
+  }
+  return (gaps * fontPx) / 8;
+}

@@ -120,13 +120,3 @@ export function buildSelectedMessagePermalinks({
 export function formatCopyLinksToast(count: number, formatMessage: FormatMessage) {
   return formatMessage({ id: "message.forward.linkCopied" }, { count });
 }
-
-export function formatForwardSentToast(
-  destination: Pick<Channel, "type" | "name">,
-  formatMessage: FormatMessage,
-) {
-  const destinationLabel = destination.type === "dm"
-    ? formatMessage({ id: "message.forward.dmLabel" })
-    : `#${destination.name}`;
-  return formatMessage({ id: "message.forward.sentToast" }, { destination: destinationLabel });
-}

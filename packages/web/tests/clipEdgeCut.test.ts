@@ -46,7 +46,12 @@ test("index.css takes the clipped column's fade off a body marked data-clip-edge
 test("the full-bleed bodies under a head carry the marker", () => {
   // The Artifact's body (SurfaceBody: the masked node, RowRegionBody being display: contents).
   assert.match(read("src/apps/artifacts/ArtifactSurface.tsx"), /useShownCutsAtClipEdge\(data\)[\s\S]*?data-clip-edge=\{cut \? "cut" : undefined\}[^>]*data-testid=\{`artifact-\$\{kind\}-layout`\}/);
-  // The page beside the conversation, framed and in Raft Desktop's browser.
-  assert.match(read("src/features/webPreview/WebPreviewPanel.tsx"), /\{framed \? \([\s\S]{0,200}data-clip-edge="cut"/);
-  assert.match(read("src/features/webPreview/BrowserPanel.tsx"), /<RowRegionBody>[\s\S]{0,200}data-clip-edge=\{active\.url === null && !active\.askedUrl \? undefined : "cut"\}/);
+  // The page beside the conversation, framed and in Raft Desktop's browser: each panel's body is the shared page
+  // body (also a page tab's), which carries the marker.
+  assert.match(read("src/features/webPreview/WebPreviewPanel.tsx"), /<RowRegionBody>\s*<WebPreviewPageBody\b/);
+  assert.match(read("src/features/webPreview/WebPreviewPageBody.tsx"), /if \(!framed\) return[\s\S]{0,300}data-clip-edge="cut"/);
+  assert.match(read("src/features/webPreview/BrowserPanel.tsx"), /<RowRegionBody>\s*<BrowserTabPage\b/);
+  const tabPage = read("src/features/webPreview/BrowserTabPage.tsx");
+  assert.match(tabPage, /const empty = tab\.url === null && !tab\.askedUrl;/);
+  assert.match(tabPage, /data-clip-edge=\{empty \? undefined : "cut"\}/);
 });

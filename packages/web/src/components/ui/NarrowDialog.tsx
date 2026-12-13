@@ -1,8 +1,10 @@
 import { createContext, isValidElement, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, ComponentType, HTMLAttributes, ReactElement, ReactNode, Ref, RefObject } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
-import { Button, cn, DialogClose, DialogContent, DialogFooter, DialogTitle, PanelAction, PanelHeader, PanelHeaderContent, PanelTitle, ScrollArea, TextLink } from "@botiverse/raft-ui";
+import { ChevronRight, X } from "lucide-react";
+import type { LucideIcon } from "lucide-react";
+import { useIntl } from "react-intl";
+import { Button, cn, DialogClose, DialogContent, DialogFooter, DialogTitle, PanelAction, PanelHeader, PanelHeaderContent, PanelTitle, ScrollArea, Separator, TextLink } from "@botiverse/raft-ui";
 import type { ButtonProps, TextLinkProps } from "@botiverse/raft-ui";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useMergedRef } from "../layout/headFit";
@@ -212,20 +214,32 @@ export function DialogCancel({ children }: { children: ReactElement }) {
  * is hidden: nothing on a desktop, where the footer shows it. Write it last in
  * the body, with the same TextLink the footer has.
  *
- * In the sheet a TextLink becomes a full-width outline Button (`default`,
- * `md`: 32px, a 44px hit area): at the end of the body it is the only thing
- * a finger must hit, which a TextLink, with no box and no hover underline on
- * touch, can't be (raft-design dialog.md, "The sheet"; artin, 2026-11-27). It
- * keeps its children, `render` (a real link) and handlers; its variant and
- * class were for text and are left out. Anything else stays footnote text.
+ * In the sheet a TextLink becomes a way out to somewhere else (raft-design
+ * dialog.md, "The sheet"; artin, #triage:#802): an "or" divider, then a
+ * full-width outline row (`default`, 40px) with `icon` at the start, the
+ * words left-aligned and a trailing chevron. Centred in a box it read as the
+ * sheet's commit; it keeps a box because at the end of the body it is the only
+ * thing a finger must hit, which a TextLink, with no box and no hover
+ * underline on touch, can't be (artin, 2026-11-27). It keeps its children,
+ * `render` (a real link) and handlers; its variant and class were for text and
+ * are left out. Anything else stays footnote text, with no divider.
  */
-export function DialogSheetFooterLink({ children }: { children: ReactElement }) {
+export function DialogSheetFooterLink({ children, icon }: { children: ReactElement; icon?: LucideIcon }) {
   const sheet = useNarrowSheet();
   if (!sheet) return null;
-  return <div className="mt-4 empty:hidden">{sheetFooterLinkItem(children)}</div>;
+  return <div className="mt-4 empty:hidden">{sheetFooterLinkItem(children, icon)}</div>;
 }
 
-function sheetFooterLinkItem(link: ReactElement) {
+function SheetOrDivider() {
+  const { formatMessage } = useIntl();
+  return (
+    <Separator className="mb-2" data-testid="sheet-footer-link-or">
+      {formatMessage({ id: "dialog.sheet.or" })}
+    </Separator>
+  );
+}
+
+function sheetFooterLinkItem(link: ReactElement, Icon: LucideIcon | undefined) {
   if (!isValidElement<TextLinkProps>(link) || link.type !== TextLink) {
     return <div className="text-footnote">{link}</div>;
   }
@@ -234,16 +248,24 @@ function sheetFooterLinkItem(link: ReactElement) {
     className: _className,
     nativeButton: _nativeButton,
     render,
+    children,
     ...props
   } = link.props;
   return (
-    <Button
-      {...(props as ButtonProps)}
-      render={render as ButtonProps["render"]}
-      variant="default"
-      size="md"
-      className="w-full"
-    />
+    <>
+      <SheetOrDivider />
+      <Button
+        {...(props as ButtonProps)}
+        render={render as ButtonProps["render"]}
+        variant="default"
+        size="lg"
+        className="w-full justify-start gap-2 text-start font-normal [&>[data-slot=button-content]]:w-full [&>[data-slot=button-content]]:justify-start"
+      >
+        {Icon ? <Icon aria-hidden="true" data-testid="sheet-footer-link-icon" className="shrink-0" /> : null}
+        <span className="min-w-0 flex-1 truncate">{children}</span>
+        <ChevronRight aria-hidden="true" data-testid="sheet-footer-link-chevron" className="shrink-0 text-foreground-muted" />
+      </Button>
+    </>
   );
 }
 

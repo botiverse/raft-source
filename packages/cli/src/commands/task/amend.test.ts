@@ -81,7 +81,8 @@ test("task amend sends explicit fields and renders the durable revision/event re
   assert.deepEqual(stderr, []);
   assert.equal(stdout.join(""), [
     "#99 amended — revision 3, event seq 123.",
-    "title: Current title",
+    "title:",
+    "  │ Current title",
     "details:",
     "  │ criterion A",
     "  │ criterion B",

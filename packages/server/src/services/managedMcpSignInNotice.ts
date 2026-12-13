@@ -10,12 +10,13 @@
 // this on every retry, so before any lookup it checks a per-process memo of the expiries already
 // handled: an Agent retrying in a loop costs no query after the first (Tenny ac632235).
 //
-// Plain English with no copy key, as `notifyNewComputerOwner`: a new key would reach mobile apps
-// whose string tables do not have it. Acceptable for a rare notice; not a pattern for anything
-// people read every day.
+// The notice about a shared Connection (to the people who manage the Server's Apps) carries copy
+// keys (key set 8, `push.title.mcp_sign_in_again` / `push.body.mcp_shared_sign_in_again`), so web
+// and apps that ship the set show it translated; older apps get the English text. The notice to a
+// personal account's owner is still plain English with no copy key.
 
 import { and, asc, eq, inArray, isNull, ne } from "drizzle-orm";
-import type { ServerRole } from "@botiverse/raft-shared";
+import { formatNotificationCopy, type ServerRole } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   agents,
@@ -66,15 +67,16 @@ export function mcpSignInNoticeEventKey(connectionId: string, credentialVersion:
 }
 
 const MEMO_LIMIT = 5_000;
-const handled = new Set<string>();
+/** Expiries already handled, and whether someone was told of each (a notice is in the outbox). */
+const handled = new Map<string, boolean>();
 
-function remember(key: string): void {
-  if (handled.size >= MEMO_LIMIT) {
-    // Oldest first (a Set keeps insertion order). Forgetting one costs one more insert-or-ignore.
-    const oldest = handled.values().next().value;
+function remember(key: string, told: boolean): void {
+  if (!handled.has(key) && handled.size >= MEMO_LIMIT) {
+    // Oldest first (a Map keeps insertion order). Forgetting one costs one more insert-or-ignore.
+    const oldest = handled.keys().next().value;
     if (oldest !== undefined) handled.delete(oldest);
   }
-  handled.add(key);
+  handled.set(key, told);
 }
 
 export function __resetMcpSignInNoticeMemoForTests(): void {
@@ -220,6 +222,13 @@ async function personalWaitingAgents(
 }
 
 /**
+ * Whether someone who can sign the Connection in again has been told of this expiry: `told` once
+ * its notice is in the outbox (sent now or earlier, by this or another instance), `not_told` when
+ * nobody could be told or sending failed, `not_needed` when the Connection needs no new sign-in.
+ */
+export type McpSignInNoticeResult = "told" | "not_told" | "not_needed";
+
+/**
  * Sends the notice for this expiry if it has not gone yet. After commit and best effort: it never
  * throws, so a refused call still answers its refusal.
  */
@@ -228,16 +237,17 @@ export async function notifyMcpConnectionNeedsSignIn(input: {
   serverId: string;
   mcpServerId: string;
   connection: McpSignInNoticeConnection;
-}): Promise<void> {
+}): Promise<McpSignInNoticeResult> {
   const trace = (outcome: "sent" | "duplicate" | "no_recipient" | "failed", recipientCount: number) =>
     addTraceEvent("server.managed_mcp.signin_notice", { outcome, trigger: input.trigger, recipient_count: recipientCount });
-  if (!connectionNeedsSignInAgain(input.connection)) return;
+  if (!connectionNeedsSignInAgain(input.connection)) return "not_needed";
   const eventKey = mcpSignInNoticeEventKey(input.connection.id, input.connection.credentialVersion);
-  if (handled.has(eventKey)) {
+  const memo = handled.get(eventKey);
+  if (memo !== undefined) {
     trace("duplicate", 0);
-    return;
+    return memo ? "told" : "not_told";
   }
-  remember(eventKey);
+  remember(eventKey, false);
   try {
     const personal = input.connection.ownerKind === "personal";
     const personalOwner = personal ? await personalRecipient(input.serverId, input.connection.ownerUserId) : null;
@@ -250,7 +260,7 @@ export async function notifyMcpConnectionNeedsSignIn(input: {
       // trigger retry queries.
       if (personal) handled.delete(eventKey);
       trace("no_recipient", 0);
-      return;
+      return "not_told";
     }
     const [app] = await getDb()
       .select({
@@ -270,11 +280,12 @@ export async function notifyMcpConnectionNeedsSignIn(input: {
       .limit(1);
     if (!app) {
       trace("no_recipient", 0);
-      return;
+      return "not_told";
     }
     const appName = oneLine(app.name, 80);
     const serverName = oneLine(app.serverName, 80);
     let body: string;
+    let localization: Pick<NotificationNoticePayload, "titleKey" | "titleArgs" | "bodyKey" | "bodyArgs"> = {};
     if (personal && personalOwner) {
       const reason = input.connection.authStatus === "needs_auth" ? "the App's address changed" : "its sign-in was rejected";
       const waiting = await personalWaitingAgents(input.serverId, app, input.connection, personalOwner);
@@ -290,10 +301,18 @@ export async function notifyMcpConnectionNeedsSignIn(input: {
         body = `Your ${appName} account on ${serverName} needs signing in again (${reason}). Settings › Apps › ${appName}.`;
       }
     } else {
-      body = `Agents on ${serverName} can't use ${appName} until someone signs in again: its sign-in was rejected. Settings › Apps › ${appName}.`;
+      const bodyArgs = [serverName, appName];
+      body = formatNotificationCopy("push.body.mcp_shared_sign_in_again", bodyArgs);
+      localization = {
+        titleKey: "push.title.mcp_sign_in_again",
+        titleArgs: [appName],
+        bodyKey: "push.body.mcp_shared_sign_in_again",
+        bodyArgs,
+      };
     }
     const payload: NotificationNoticePayload = {
-      title: `Sign in to ${appName} again`,
+      title: formatNotificationCopy("push.title.mcp_sign_in_again", [appName]),
+      ...localization,
       body,
       kind: "mention",
       event: "system_notice",
@@ -315,10 +334,14 @@ export async function notifyMcpConnectionNeedsSignIn(input: {
       payload: payload as unknown as Record<string, unknown>,
     })));
     trace(inserted.length > 0 ? "sent" : "duplicate", inserted.length);
+    // Nothing inserted: the outbox already had this expiry's notice (another instance sent it).
+    remember(eventKey, true);
+    return "told";
   } catch (error) {
     // Forget it, so the next refused call tries again.
     handled.delete(eventKey);
     trace("failed", 0);
     console.error("[managed-mcp] sign-in notice failed:", serializeErrorForLog(error));
+    return "not_told";
   }
 }

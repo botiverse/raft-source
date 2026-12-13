@@ -1,0 +1,123 @@
+{
+  "formatVersion": 1,
+  "id": "pull_state_off_list_mode",
+  "rule": "sync_inbox_pull",
+  "title": "state off: the client keeps its rows in list mode and asks the capability again only on a bootstrap or every 10 minutes; the cursor goes on for the other entities",
+  "why": "The flag is stated per viewer on every answer, so the client needs no \"field is absent\" guess. The flag is turned on per server while clients are open, so a client in list mode must ask again: on every bootstrap (cold start, manual refresh, reconnect), otherwise no more often than every 10 minutes (INBOX_ROWS_LIST_MODE_RECHECK_MS). Its other pulls in list mode leave the capability out. A snapshot in list mode is a list read: its rows are applied, no cursor is taken from it.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "packages/server/src/routes/sync.ts (inboxRows state off on every v2 answer while the rows flag is off for the viewer); pinned by packages/server/src/routes/syncChanges.inboxRowsV2.api.test.ts"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100"
+        }
+      ]
+    }
+  },
+  "steps": [
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "off"
+      },
+      "changes": []
+    },
+    {
+      "act": "snapshot",
+      "syncCursor": null,
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:01:00.000Z",
+          "position": "101"
+        }
+      ]
+    },
+    {
+      "act": "pull",
+      "cursor": "c3",
+      "inboxRows": {
+        "version": 2,
+        "state": "off"
+      },
+      "changes": []
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "mode": "list",
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "a",
+            "position": "100"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 600000
+        }
+      }
+    },
+    {
+      "afterStep": 2,
+      "session": {
+        "mode": "list",
+        "cursor": "c2",
+        "rows": [
+          {
+            "id": "a",
+            "position": "101"
+          }
+        ],
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "mode": "list",
+      "cursor": "c3",
+      "rows": [
+        {
+          "id": "a",
+          "position": "101"
+        }
+      ],
+      "next": {
+        "request": "pull",
+        "afterMs": 600000
+      }
+    }
+  }
+}

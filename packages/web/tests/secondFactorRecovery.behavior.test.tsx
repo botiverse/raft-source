@@ -489,21 +489,67 @@ test("the reset comes before every other entry", async () => {
   assert.ok(listed.indexOf("Reset requested") < listed.indexOf("App permissions need review"));
 });
 
-test("no request, no entry and no marker; one started elsewhere shows when the window comes back", async () => {
-  seedSignedIn();
-  const server = stubRecovery(null);
-  const bell = renderBell();
-  await waitFor(() => assert.deepEqual(server.calls, [`GET ${RECOVERY_URL}`]));
-  assert.equal(bell.getAttribute("data-security-alert"), "false");
-  assert.ok(!hasSecurityMarker());
-  assert.equal(bell.getAttribute("aria-label"), "Notification center");
+test("no request, no entry and no marker; one started elsewhere shows when the window comes back after cooldown", async () => {
+  const { SECOND_FACTOR_RECOVERY_FOCUS_COOLDOWN_MS } = await import("../src/components/auth/useSecondFactorRecoveryNotification");
+  let clock = 5_000_000;
+  const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => clock);
+  try {
+    seedSignedIn();
+    const server = stubRecovery(null);
+    const bell = renderBell();
+    await waitFor(() => assert.deepEqual(server.calls, [`GET ${RECOVERY_URL}`]));
+    assert.equal(bell.getAttribute("data-security-alert"), "false");
+    assert.ok(!hasSecurityMarker());
+    assert.equal(bell.getAttribute("aria-label"), "Notification center");
 
-  server.set(recoveryView("waiting"));
-  await act(async () => {
-    window.dispatchEvent(new window.Event("focus"));
-  });
-  await waitFor(() => assert.equal(bell.getAttribute("data-security-alert"), "true"));
-  await openCenter(bell);
-  await screen.findByText("Reset requested");
+    server.set(recoveryView("waiting"));
+    // Focus within the 60s cooldown skips the re-read.
+    clock += 10_000;
+    await act(async () => {
+      window.dispatchEvent(new window.Event("focus"));
+    });
+    assert.equal(server.calls.length, 1, "focus within 60s cooldown does not refetch");
+
+    // Focus once 60s has elapsed re-reads and shows the security alert.
+    clock += SECOND_FACTOR_RECOVERY_FOCUS_COOLDOWN_MS;
+    await act(async () => {
+      window.dispatchEvent(new window.Event("focus"));
+    });
+    await waitFor(() => assert.equal(bell.getAttribute("data-security-alert"), "true"));
+    await openCenter(bell);
+    await screen.findByText("Reset requested");
+  } finally {
+    nowSpy.mockRestore();
+  }
+});
+
+test("second-factor recovery stays silent while Raft Desktop serverView is behind front, then reads once on foreground", async () => {
+  type BridgeHost = { raftDesktop?: unknown };
+  let foreground = false;
+  const fgHandlers = new Set<(value: boolean) => void>();
+  (window as BridgeHost).raftDesktop = {
+    serverViews: {
+      isForeground: () => foreground,
+      onForegroundChange: (handler: (value: boolean) => void) => {
+        fgHandlers.add(handler);
+        return () => fgHandlers.delete(handler);
+      },
+    },
+  };
+  try {
+    seedSignedIn();
+    const server = stubRecovery(null);
+    renderBell();
+    await act(async () => { await Promise.resolve(); });
+    assert.equal(server.calls.length, 0, "behind Desktop serverView makes no mount read");
+    await act(async () => { window.dispatchEvent(new window.Event("focus")); });
+    assert.equal(server.calls.length, 0, "behind Desktop serverView ignores focus");
+
+    foreground = true;
+    await act(async () => { for (const h of fgHandlers) h(true); });
+    await waitFor(() => assert.deepEqual(server.calls, [`GET ${RECOVERY_URL}`]));
+  } finally {
+    delete (window as BridgeHost).raftDesktop;
+  }
 });
 

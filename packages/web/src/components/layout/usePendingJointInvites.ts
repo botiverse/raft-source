@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import api from "../../api/client";
 import { useServerStore } from "../../store/serverStore";
-import { createVisiblePoll, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
+import { createVisiblePoll, PINGED_LIST_FOCUS_COOLDOWN_MS, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
 
 const CHANGE_EVENT = "raft:joint-invites-changed";
 
@@ -64,9 +64,14 @@ export function usePendingJointInvites(): {
       return;
     }
     // Reads on the joint-invites:changed ping (CHANGE_EVENT); the poll is only
-    // the safety poll (an invite expiring), paused while hidden. The mount
-    // read and the ping's (a reconnect's too) wait for show.
-    const poll = createVisiblePoll(() => void refresh(), { intervalMs: PINGED_LIST_SAFETY_POLL_MS });
+    // the safety poll (an invite expiring), paused while hidden or behind in
+    // Desktop. Mount and ping/reconnect reads run immediately (or wait for
+    // show), while un-pinged returns obey the 60s cooldown (#proj-frontend:#140).
+    const poll = createVisiblePoll(() => void refresh(), {
+      intervalMs: PINGED_LIST_SAFETY_POLL_MS,
+      minFocusIntervalMs: PINGED_LIST_FOCUS_COOLDOWN_MS,
+      foregroundOnly: true,
+    });
     poll.request();
     const onChanged = (event: Event) => {
       if ((event as CustomEvent<{ serverId: string }>).detail?.serverId === serverId) poll.request();

@@ -82,7 +82,8 @@ test("a stale holder whose proof now names another App is suspended at once: rev
   assert.notEqual(after.revision, before.revision);
   assert.deepEqual(after.verifiedAt, before.verifiedAt, "a failed proof never refreshes verified_at");
   assert.deepEqual((await linkPreviewAudits(db, fx.client.id)).map((a) => a.metadata),
-    [{ changedFields: ["linkPreview"], clientKey: "recheck-mismatch", linkPreview: "suspended", reason: "proof_mismatch" }]);
+    [{ changedFields: ["linkPreview"], clientKey: "recheck-mismatch", linkPreview: "suspended", reason: "proof_mismatch", origin }]);
+  assert.equal(after.proofFailedOrigin, origin, "the readback names the origin whose proof failed");
   // Consent is untouched; the suspension alone stops callbacks.
   assert.equal((await db.select().from(oauthUserConsents).where(eq(oauthUserConsents.clientId, fx.client.id)))[0]!.revokedAt, null);
   const callbacksBefore = callbacks;

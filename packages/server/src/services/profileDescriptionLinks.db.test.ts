@@ -12,6 +12,7 @@ import { agents, featureFlagRules, featureFlags, serverMembers } from "../db/sch
 import type { AppObjectHome, AppObjectKind, FirstPartyApp } from "../platform/apps";
 import { dbTest as test } from "../test/integration/dbTest";
 import { seedJointChannel } from "../test/integration/jointFixture";
+import { seedJointMemberWithoutChannelRow } from "../test/jointMemberWithoutChannelRowFixture";
 import { addAgent, addHuman, createChannel } from "./channelService";
 import { changedDescriptionLinkWarnings, descriptionLinkWarnings, MAX_DESCRIPTION_LINKS, MAX_DESCRIPTION_WARNINGS } from "./profileDescriptionLinks";
 
@@ -124,6 +125,20 @@ test("a person's description: a server home warns server_partial where the serve
   const joint = await seedJointChannel({ name: `joint-${tag()}`, serverIds: [server.id, peer.id], createdByUserId: person.id });
   await addHuman(joint.projections[0]!.id, person.id);
   assert.deepEqual(summary(await descriptionLinkWarnings({ description: link("whole"), owner: me, writer: me })), [`whole:server_partial@${server.name}(guests+other_servers)`]);
+});
+
+test("a person's joint servers are their J entries: a J member without a channel_humans row on the copy is in the joint there, a stale row holder is not (#735)", async ({ db, seed }) => {
+  const j = await seedJointMemberWithoutChannelRow(db, seed);
+  await allowFlag(db, [j.a.id, j.b.id]);
+  const onB = (id: string): AppObjectHome => ({ serverId: asServerId(j.b.id), homeKind: "server", homeChannelId: null, author: { type: "user", id } });
+  const warnings = async (id: string) => {
+    setHomes({ whole: onB(id) });
+    const me = { type: "user" as const, id };
+    return summary(await descriptionLinkWarnings({ description: link("whole"), owner: me, writer: me }));
+  };
+  // The peer also reads it from A, where a B object is another server's.
+  assert.deepEqual(await warnings(j.peer.id), [`whole:other_server@${j.b.name}`, `whole:server_partial@${j.b.name}(other_servers)`]);
+  assert.deepEqual(await warnings(j.stale.id), []);
 });
 
 test("an editor who can't see the object gets only its link: no home, no channel, no server", async ({ db, seed }) => {

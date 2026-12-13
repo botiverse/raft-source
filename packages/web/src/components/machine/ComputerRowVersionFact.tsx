@@ -1,8 +1,6 @@
 import { useIntl } from "react-intl";
-import type { MessageId } from "../../i18n/messages/en";
 import type { Machine } from "../../store/machineStore";
 import { useComputerVersionTier } from "../../hooks/useComputerVersionTier";
-import type { ResolvedComputerVersionTier } from "../../hooks/useComputerVersionTier";
 import {
   getComputerRowDotLight,
   getComputerRowDotStatus,
@@ -12,23 +10,15 @@ import StatusDot from "../ui/StatusDot";
 import Tooltip from "../ui/Tooltip";
 import { useDeferredTooltip } from "../ui/DeferredTooltip";
 import { attentionItemLines } from "../../utils/readinessCopy";
+import { computerVersionChipLabel, computerVersionTierTitle } from "./computerVersionTierTitle";
 
 type RowMachine = Pick<Machine, "id" | "isComputer" | "status" | "computerVersion" | "versionGate" | "versionRefusedAt" | "refusedComputerVersion" | "attention">;
-
-/** The version notice's title for a below-floor tier: the row chip's tooltip,
- *  and the row dot's when there is no newer version to name. */
-function versionTierTitleId(tier: Exclude<ResolvedComputerVersionTier, { kind: "none" }>): MessageId {
-  if (tier.reason === "computer_version_unknown") {
-    return tier.enforced ? "machine.versionNotice.enforcedTitleUnknown" : "machine.versionNotice.unknownTitle";
-  }
-  if (tier.enforced) return "machine.versionNotice.enforcedTitle";
-  return tier.kind === "upgrade" ? "machine.versionNotice.upgradeTitle" : "machine.versionNotice.reinstallTitle";
-}
 
 /**
  * The version fact on a Computer list row (desktop sidebar, rack, phone list):
  * below the version floor, a short orange "Update required" in the row's
- * machine type (the same treatment as "Low disk"; whether it takes an upgrade
+ * machine type ("Update by Dec 9" while its floor is not enforced yet: the
+ * row is where that deadline is read, #triage:#748) (the same treatment as "Low disk"; whether it takes an upgrade
  * or a reinstall is in its tooltip and on the detail page); otherwise the
  * available version (`→ v1.0.50`) when there is one, orange too: an update,
  * available or required, needs handling (the words keep them apart). One of the two, so the narrow sidebar row
@@ -45,16 +35,16 @@ export function ComputerRowVersionFact({
   arrowClassName: string;
   chipClassName: string;
 }) {
-  const { formatMessage } = useIntl();
+  const intl = useIntl();
   const tier = useComputerVersionTier(machine);
   if (tier.kind !== "none") {
     return (
       <span
         className={chipClassName}
         data-testid={`computer-version-chip-${machine.id}`}
-        title={formatMessage({ id: versionTierTitleId(tier) })}
+        title={computerVersionTierTitle(tier, intl)}
       >
-        {formatMessage({ id: "machine.versionNotice.chipRequired" })}
+        {computerVersionChipLabel(tier, intl)}
       </span>
     );
   }
@@ -81,14 +71,15 @@ export function ComputerRowStatusDot({
   className: string;
   reconnecting?: boolean;
 }) {
-  const { formatMessage } = useIntl();
+  const intl = useIntl();
+  const { formatMessage } = intl;
   const tier = useComputerVersionTier(machine);
   const status = getComputerRowDotStatus(machine, availableVersion, tier.kind !== "none");
   const descriptor = getComputerRowDotTitleDescriptor(status, machine.status, availableVersion);
   const title = reconnecting
     ? formatMessage({ id: "machine.detail.upgradeV2.inProgress" })
     : tier.kind !== "none" && availableVersion === null
-      ? formatMessage({ id: versionTierTitleId(tier) })
+      ? computerVersionTierTitle(tier, intl)
       : formatMessage({ id: descriptor.id }, descriptor.values);
   const { engaged, defaultOpen, onOpenChange, idleProps } = useDeferredTooltip();
   // #68: the server says a person must act here: the orange light; its

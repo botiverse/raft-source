@@ -709,7 +709,7 @@ export function AttachmentCommentMargin({
     const current = readSelection();
     if (!current) return false;
     commentOn(current);
-  }, { enabled: canStartComment, ambient: true });
+  }, { enabled: canStartComment, ambient: true, phase: "bubble" });
 
   // A new comment's words are kept (the composer's drafts) but on Cancel.
   const newDraftKey = `attachment-comment:${attachmentId}:new`;

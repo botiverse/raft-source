@@ -19,9 +19,9 @@ describe("send prompt agent pick", () => {
     expect(defaultSendPromptAgent(all, null, [])).toMatchObject({ agent: { id: "a" }, kind: "first_agent" });
     expect(defaultSendPromptAgent([], null, [])).toEqual({ agent: null, kind: "none" });
   });
-  it("leaves out deleted agents, bench services and other people's assistants", () => {
+  it("leaves out deleted agents, bench services and every legacy assistant", () => {
     const list = [agent("a", null, { deletedAt: "x" }), agent("b", null, { raftbenchService: true }), agent("c", null, { assistantOwnerUserId: "u2" }), agent("d", null, { assistantOwnerUserId: "u1" }), agent("e")];
-    expect(sendPromptRecipients(list, "u1").map((x) => x.id)).toEqual(["d", "e"]);
+    expect(sendPromptRecipients(list).map((x) => x.id)).toEqual(["e"]);
   });
   it("lists the suggested agent first, then the ones DM'd most recently, then the rest as listed", () => {
     expect(orderSendPromptAgents(all, "cindy", ["c", "b"]).map((x) => x.id)).toEqual(["cindy", "c", "b", "a"]);

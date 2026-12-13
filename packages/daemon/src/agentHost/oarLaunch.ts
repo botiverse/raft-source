@@ -143,13 +143,25 @@ export function prependOarFirstInputStandingPrompt(
 /**
  * A launch preparation that decides the OAR host should not run this start
  * (an OpenCode version outside the verified range, a session from another
- * OpenCode major): the start is handed back to the legacy host before
- * anything ran, traced with `reason`.
+ * OpenCode major, or an older Claude Code CLI routed pre-launch to the legacy
+ * driver): the start is handed back to the legacy host before anything ran,
+ * traced with `reason`.
  */
 export class OarLaunchDeclined extends Error {
   override readonly name = "OarLaunchDeclined";
-  constructor(readonly reason: string, message: string = reason) {
+  /**
+   * When true, this is an expected pre-launch compatibility route (not an OAR
+   * runtime fallback): `OarAgentHost` skips `daemon.agent.oar.fallback` and
+   * `AgentHostRouter` records it under `stage: "oar_prelaunch_route"`.
+   */
+  readonly prelaunchRoute: boolean;
+  constructor(
+    readonly reason: string,
+    message: string = reason,
+    options?: { prelaunchRoute?: boolean },
+  ) {
     super(message);
+    this.prelaunchRoute = options?.prelaunchRoute === true;
   }
 }
 

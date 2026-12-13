@@ -7,12 +7,13 @@ import Banner from "../../components/ui/Banner";
 import { useAuthStore } from "../../store/authStore";
 import { AccountLoginRefusalBanner } from "./AccountLoginRefusalBanner";
 import type { AccountLoginPanelProps } from "./AccountLoginPanel";
-import { LoginAppDetailsCard } from "./LoginAppDetailsCard";
+import { LoginAppHead } from "./LoginAppHead";
+import { LoginConsentFacts } from "./LoginConsentFacts";
 import { LoginLookupLoadingCard } from "./LoginLookupLoadingCard";
 import { LoginScopeConfigurationAlert } from "./LoginScopeConfigurationAlert";
 import type { LoginClientSummary } from "./loginClientSummary";
 import type { AccountLoginRefusal } from "./loginErrors";
-import { FIELD_HELP_CLASS, FIELD_LABEL_CLASS, LOGIN_STATUS_CLASS } from "./loginSetupClassNames";
+import { LOGIN_STATUS_CLASS } from "./loginSetupClassNames";
 
 /** The approving button as the setup worded and wired it; where it is drawn is the layout's. */
 export type LoginSetupCommit = Pick<ComponentProps<typeof Button>, "disabled" | "loading" | "loadingLabel" | "onClick" | "children"> & { "data-testid"?: string };
@@ -22,19 +23,23 @@ export type LoginSetupCommit = Pick<ComponentProps<typeof Button>, "disabled" | 
  * Dialog (loginSetupHost.ts `embedded`: Raft Desktop's sheet): the dialog's
  * own parts, written straight into its `DialogContent`.
  *
- * - Header: the App's name, once, as the dialog's title, and ×.
- * - Body (it scrolls when the window is short): the host's notice (where the
- *   answer goes), who is signed in, the App's card, the Server, what is asked
- *   for, and anything that stops or failed. No sentence that only explains
- *   the page: the web page keeps those.
- * - Footer (always in view): Cancel, then the one approving button, when
- *   there is one to press.
+ * - Header: who is asking, as the Apps pages head an App (LoginAppHead: logo,
+ *   name as the dialog's title, one sentence), and ×.
+ * - Body (it scrolls when the window is short): the host's one sentence (who
+ *   asks, for what), then the facts (LoginConsentFacts: exactly where the
+ *   answer goes, first; the account; the Server, a line or a choice), what
+ *   it will see (RequestedScopeConsent: the App detail's lines, flat), and anything that stops or
+ *   failed (#wg-apps-ux:#22).
+ * - Footer (always in view): Cancel, as visible as the approving button
+ *   (outline, the same size), then the one approving button, named for this
+ *   step: Allow and continue (Install and continue for an App installed first).
  *
  * The page decides everything shown here and owns the button's state (the
  * approve lock, `disabled`, `loading`); this is layout only.
  */
 export function EmbeddedLoginSetup({
   notice,
+  returnOrigin,
   loading,
   notAvailable,
   serviceName,
@@ -43,9 +48,9 @@ export function EmbeddedLoginSetup({
   client,
   clientError,
   serverChoice,
-  onlyServer,
   serverHelp,
   scopes,
+  scopeSender,
   scopeAlert,
   commitBody,
   commitBusy,
@@ -54,6 +59,8 @@ export function EmbeddedLoginSetup({
   titleRef,
 }: {
   notice: ReactNode;
+  /** Where the answer goes (returnOrigin.ts: host[:port], `http://` kept when not https), first among the facts; null: none. */
+  returnOrigin: string | null;
   /** The App is still looked up: its mode is unknown, so neither layout below. */
   loading: boolean;
   /** The App isn't open to this person: one sentence, nothing to approve. */
@@ -66,13 +73,13 @@ export function EmbeddedLoginSetup({
   accountRefusal: AccountLoginRefusal | null;
   client: LoginClientSummary | null;
   clientError: string;
-  /** The rows or the picker, as on the page. */
+  /** The Server, as on the page: the Marketplace rows, the one Server in a line, or the Select. */
   serverChoice: ReactNode;
-  /** The one Server the App can be used on, when there is no choice to make: said in a line, no picker. */
-  onlyServer: string | null;
   /** Help the person can act on (install it on a Server to go on); null: none. */
   serverHelp: string | null;
   scopes: string[];
+  /** The bot that joins with this step ("Also add @bot" checked): the Messages and Files lines say what it reads. */
+  scopeSender: { handle: string } | null;
   scopeAlert: ReactNode;
   /** What the Marketplace commit says about the Server picked; null for an App with no install step. */
   commitBody: ReactNode;
@@ -101,16 +108,21 @@ export function EmbeddedLoginSetup({
     loading: account.submitting,
     loadingLabel: formatMessage({ id: "pages.humanLogin.continuing" }),
     onClick: account.onLogin,
-    children: formatMessage({ id: "pages.humanLogin.loginWithRaft" }),
+    children: formatMessage({ id: "pages.humanLogin.allowAndContinue" }),
   }) : commit;
-  const title = ready && (account?.serviceName || serviceName)
+  // The App the head names: the account's, else the setup's; before the lookup (or when none answered), the step's name.
+  const headClient = ready ? (account ? account.client : client) : null;
+  const plainTitle = ready && (account?.serviceName || serviceName)
     ? formatMessage({ id: "pages.humanLogin.sheetTitle" }, { serviceName: account?.serviceName || serviceName })
     : formatMessage({ id: "pages.humanLogin.loginWithRaft" });
+  const titleNode = (text: string) => (
+    <DialogTitle ref={titleRef} tabIndex={-1} className="break-words outline-none">{text}</DialogTitle>
+  );
 
   return (
     <>
-      <DialogHeader>
-        <DialogTitle ref={titleRef} tabIndex={-1} className="break-words outline-none">{title}</DialogTitle>
+      <DialogHeader className="items-start">
+        {headClient ? <LoginAppHead client={headClient} title={titleNode(headClient.name)} /> : titleNode(plainTitle)}
         <DialogClose aria-label={formatMessage({ id: "common.confirm.closeDialog" })} />
       </DialogHeader>
       <DialogBody data-testid="login-setup-sheet-body">
@@ -131,15 +143,14 @@ export function EmbeddedLoginSetup({
                   {formatMessage({ id: "pages.humanLogin.account.loginModeChanged" }, { serviceName: account.serviceName })}
                 </Banner>
               ) : null}
-              {signedInAs}
-              {account.client ? <LoginAppDetailsCard client={account.client} /> : null}
               {/* Account mode names no Server: what the App learns, and who decides the rest, is said instead. */}
-              <p className="text-callout text-foreground-muted">
+              <p className="text-callout text-foreground">
                 {formatMessage({ id: "pages.humanLogin.account.body" }, { serviceName: account.serviceName, b: (chunks) => <strong key="service">{chunks}</strong> })}
               </p>
-              <RequestedScopeConsent scopes={account.scopes} className="" intro={false} />
+              <LoginConsentFacts returnOrigin={returnOrigin} server={null} />
+              <RequestedScopeConsent scopes={account.scopes} className="" />
               {accountDisallowed.length > 0 ? (
-                <LoginScopeConfigurationAlert reason={account.client?.scopeValidation?.reason ?? null} appName={account.serviceName} scopeList={accountDisallowed.join(", ")} />
+                <LoginScopeConfigurationAlert appName={account.serviceName} scopeList={accountDisallowed.join(", ")} />
               ) : null}
               {account.notice}
               {statusLine(account.status)}
@@ -147,22 +158,15 @@ export function EmbeddedLoginSetup({
           ) : (
             <>
               <AccountLoginRefusalBanner refusal={accountRefusal} error="" takeFocus />
-              {signedInAs}
-              {client ? <LoginAppDetailsCard client={client} /> : (
-                <p className="text-callout text-foreground-muted">{clientError || formatMessage({ id: "pages.humanLogin.selectServerFallback" })}</p>
+              {client ? null : (
+                <p className="text-callout text-foreground">{clientError || formatMessage({ id: "pages.humanLogin.selectServerFallback" })}</p>
               )}
-              <div>
-                <div className={FIELD_LABEL_CLASS} id="slock-login-server-label">
-                  {formatMessage({ id: "pages.humanLogin.raftServerLabel" })}
-                </div>
-                {onlyServer ? (
-                  <p className="mt-1 break-words text-callout text-foreground" data-testid="login-setup-only-server">{onlyServer}</p>
-                ) : (
-                  <div id="slock-login-server" className="mt-1.5">{serverChoice}</div>
-                )}
-                {serverHelp ? <p className={FIELD_HELP_CLASS}>{serverHelp}</p> : null}
-              </div>
-              <RequestedScopeConsent scopes={scopes} className="" intro={false} />
+              <LoginConsentFacts
+                returnOrigin={returnOrigin}
+                server={serverChoice}
+                serverHelp={serverHelp}
+              />
+              <RequestedScopeConsent scopes={scopes} sender={scopeSender} className="" />
               {scopeAlert}
               {commitBody ? (
                 <div className="rounded-container border border-line-hairline bg-fill-muted p-4" data-testid="marketplace-login-commit-zone" aria-busy={commitBusy}>
@@ -175,7 +179,8 @@ export function EmbeddedLoginSetup({
         </div>
       </DialogBody>
       <DialogFooter data-testid="login-setup-sheet-footer">
-        <DialogClose render={<Button variant="ghost" size="lg" />}>{formatMessage({ id: "common.confirm.cancel" })}</DialogClose>
+        {/* Cancel as visible as the button that grants: outline, the same size. */}
+        <DialogClose render={<Button variant="outline" size="lg" />}>{formatMessage({ id: "common.confirm.cancel" })}</DialogClose>
         {approve ? <Button {...approve} size="lg" variant="accent" /> : null}
       </DialogFooter>
     </>

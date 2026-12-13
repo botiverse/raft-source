@@ -1,8 +1,9 @@
 /**
  * Runtime form protocol v3 at the edge (packages/runtime-form README,
- * "Protocol v3"). The registry keeps building v2 forms and sources; a request
- * that advertises `runtime_form.v3` gets them converted here, and any other
- * request gets exactly the v2 bodies it always got.
+ * "Protocol v3"). The registry keeps building v2 forms internally and converts
+ * them here for `runtime_form.v3` requests; requests without `runtime_form.v3`
+ * are retired (#wg-runtime-form:#20) and receive HTTP 410
+ * `runtime_form_v2_retired`.
  *
  * - visibility -> `uiSchema.rules` (SHOW on an enum condition)
  * - `x-optionsFrom` (a reasoning effort) -> an `x-optionSource`
@@ -24,6 +25,12 @@ import {
   type RuntimeFormOptionSourceResolution,
   type RuntimeFormV2OptionSourceBody,
 } from "./runtimeFormV2Registry";
+
+/** Refusal for retired v2 runtime-form read requests (omitting `runtime_form.v3`, #wg-runtime-form:#20). */
+export const RUNTIME_FORM_V2_RETIRED_REFUSAL = {
+  code: "runtime_form_v2_retired",
+  error: "This version of the app no longer supports creating or editing agents. Please update the app.",
+} as const;
 
 /** Whether the request advertised `runtime_form.v3`. */
 export function isRuntimeFormV3Request(clientCapabilities: readonly string[] | undefined): boolean {

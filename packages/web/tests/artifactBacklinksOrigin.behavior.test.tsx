@@ -2,7 +2,7 @@
 import "./helpers/domSetup";
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { asArtifactId, asChannelId, asMessageId } from "@botiverse/raft-shared";
 import type { ArtifactBacklinkMessage, ArtifactViewerData } from "@botiverse/raft-shared";
@@ -326,4 +326,12 @@ test("ArtifactBacklinksList pins the Original message first ahead of both Docume
   assert.deepEqual(Array.from(originRows, (el) => el.getAttribute("data-message-id")), ["m-pinned-origin"]);
   const otherRows = screen.getByTestId("artifact-backlinks-discussions").querySelectorAll('[data-testid="artifact-backlinks-discussion"]');
   assert.deepEqual(Array.from(otherRows, (el) => el.getAttribute("data-message-id")), ["m-other-discussion"]);
+  // A document names the other Artifact as every Artifact row does (#proj-mobile:#440): the type chip and the title,
+  // no 40px tile; then the meta line with where it lives (the documents come from many places), and no version.
+  const doc = screen.getByTestId("artifact-backlinks-document");
+  assert.equal(within(doc).getByTestId("artifact-card-type").textContent, "MD");
+  assert.ok(doc.querySelector('[data-slot="file-preview"]') === null, "no 40px tile");
+  const meta = within(doc).getByTestId("artifact-backlinks-document-meta");
+  assert.equal(within(meta).getByTestId("artifact-meta-location").textContent, "proj-workspace");
+  assert.ok(within(meta).queryByTestId("artifact-card-version") === null, "no version");
 });

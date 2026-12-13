@@ -1,0 +1,21 @@
+{
+  "family": "agent-activity-week-export",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "4096",
+  "ephemeralStorage": {"sizeInGiB": 200},
+  "taskRoleArn": "<export-task-role-arn>",
+  "executionRoleArn": "<execution-role-arn>",
+  "containerDefinitions": [{
+    "name": "archive",
+    "image": "<image-at-sha256-digest>",
+    "essential": true,
+    "secrets": [{"name": "DATABASE_URL", "valueFrom": "<read-only-replica-dsn-secret-arn>"},
+                {"name": "ARCHIVE_FENCE_DATABASE_URL", "valueFrom": "<read-only-primary-session-dsn-secret-arn>"}],
+    "logConfiguration": {"logDriver": "awslogs", "options": {
+      "awslogs-group": "<precreated-restricted-log-group>", "awslogs-region": "<region>",
+      "awslogs-stream-prefix": "archive"
+    }}
+  }]
+}

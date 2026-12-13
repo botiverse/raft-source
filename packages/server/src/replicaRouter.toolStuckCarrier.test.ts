@@ -25,3 +25,10 @@ test("mirrored live serviceTier carrier round-trips valid tier ids and drops inv
   assert.equal(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "INVALID TIER!" })), undefined);
   assert.equal(decodeActivityTypedCarriers(JSON.stringify({ serviceTier: "" })), undefined);
 });
+
+test("mirrored live appliedReasoningEffort carrier round-trips valid effort ids and drops invalid values", () => {
+  assert.deepEqual(decodeActivityTypedCarriers(JSON.stringify({ appliedReasoningEffort: "medium" })), { appliedReasoningEffort: "medium" });
+  assert.deepEqual(decodeActivityTypedCarriers(JSON.stringify({ appliedReasoningEffort: "xhigh", serviceTier: "default" })), { serviceTier: "default", appliedReasoningEffort: "xhigh" });
+  assert.equal(decodeActivityTypedCarriers(JSON.stringify({ appliedReasoningEffort: "INVALID EFFORT!" })), undefined);
+  assert.equal(decodeActivityTypedCarriers(JSON.stringify({ appliedReasoningEffort: "" })), undefined);
+});

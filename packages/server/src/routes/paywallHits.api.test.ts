@@ -3,7 +3,7 @@ import { createApiTest } from "../test/integration/apiTest";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
-import { PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE } from "@botiverse/raft-shared";
+import { PREFETCH_REQUEST_APP_TIERS, PREFETCH_REQUEST_HEADER, PREFETCH_REQUEST_IDLE } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { serverMembers, servers, users } from "../db/schema";
@@ -85,6 +85,12 @@ test("the 30-day history is a paywall hit when it left messages out: channel pag
   assert.equal((await get(`/api/messages/channel/${channel.id}`, { [PREFETCH_REQUEST_HEADER]: PREFETCH_REQUEST_IDLE })).status, 200);
   await quiet();
   assert.deepEqual(hits(), [], "no hit for a prefetch");
+  // An App's background prefetch (X-Raft-Prefetch: p1-p3, #triage:#776): no hit either.
+  for (const tier of PREFETCH_REQUEST_APP_TIERS) {
+    assert.equal((await get(`/api/messages/channel/${channel.id}`, { [PREFETCH_REQUEST_HEADER]: tier })).status, 200);
+  }
+  await quiet();
+  assert.deepEqual(hits(), [], "no hit for an App prefetch");
 
   // Each route alone records it (a new day for each: the hit is once a day).
   assert.equal((await get(`/api/messages/channel/${channel.id}`)).status, 200);

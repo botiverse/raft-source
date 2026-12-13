@@ -238,6 +238,77 @@ export type SyncScopeChange = {
 export const SYNC_CAPABILITY_INBOX_ROW = "inbox_row";
 
 /**
+ * inbox_row.v2 (#raft-architecture:#67, contract cases rule `sync_inbox_pull`):
+ * GET /api/sync/changes?capabilities=inbox_row.v2. Everything v1 does, plus
+ * every answer states what it served (`inboxRows`), the `not_listed` delete,
+ * `historyCutoff`, the `rows_unavailable` reset, and the inbox first window's
+ * `syncCursor` (SyncInboxSnapshotCursor). A server that does not know `.v2`
+ * answers as v1 (no `inboxRows`). Client rule: shared reduceInboxRowsPull.
+ */
+export const SYNC_CAPABILITY_INBOX_ROW_V2 = "inbox_row.v2";
+
+/** Rows a v2 pull says nothing about: the client keeps them from list reads (joint conversations; object rows on activity:changed). */
+export type SyncInboxRowsExcluded = "joint" | "object";
+
+/**
+ * inbox_row.v2: what this answer served, on every v2 answer.
+ * - ok: the answer speaks for every row but `excludes`.
+ * - held: the rows could not be read (the read model is down or overloaded):
+ *   `cursor` is `since` unchanged, `changes` is empty, `retryAfterMs` is set.
+ *   Keep the cursor, pull again after `retryAfterMs`, read no list. Past the
+ *   30 s hold bound the server sends inboxReset `rows_unavailable` instead.
+ * - off: the inbox rows flag is off for this viewer (stated on every answer,
+ *   it can turn on later). Keep the rows in list mode; ask the capability
+ *   again only on a bootstrap (cold start, manual refresh, reconnect) and
+ *   otherwise no more often than every 10 minutes. An `ok` answer in list
+ *   mode switches back to sync and takes a snapshot (the rows came from list
+ *   reads).
+ */
+export type SyncInboxRowsServed = { version: 2; state: "ok" | "held" | "off"; excludes?: SyncInboxRowsExcluded[] };
+
+/**
+ * inbox_row.v2: fields GET /api/channels/inbox adds to a first-window answer
+ * (offset 0; later pages never carry them). `syncCursor` (in the cursor format
+ * of GET /api/sync/changes) is a position the content has reached: it may be
+ * older than the rows, never newer, so a pull from it may re-send a row the
+ * snapshot holds (a whole-row upsert, harmless). On a bootstrap (cold start,
+ * manual refresh, inboxReset) pull from it at once. null: re-read the first
+ * window after `retryAfterMs`; never take a cursor first and read the list
+ * second. Absent (a server before v2): the v1 loop.
+ *
+ * `since`: the first-window read takes an optional `since=<the cursor the
+ * client holds>` (a bootstrap after an inboxReset, a manual refresh or a
+ * reconnect; none on a cold start). The server answers `syncCursor` = the
+ * older of `since` and its own position, compared part by part, so a pull
+ * from it misses neither the other entities' changes after `since` nor the
+ * inbox changes the snapshot does not hold (a replay is harmless). With no
+ * `since` it answers its own position. A `since` it cannot parse, or one from
+ * another epoch, gets `syncCursor: null` with `retryAfterMs`, never its own
+ * position alone. The client sends it as it holds it (cursors stay opaque)
+ * and takes the answered `syncCursor` as it is.
+ */
+export type SyncInboxSnapshotCursor = { syncCursor: SyncChangesCursor | null; retryAfterMs?: number };
+
+/**
+ * inbox_row.v2 (#raft-architecture:#67 §4, Tenny 547281f9 option (i)): the
+ * viewer's Activity totals for "All", computed at the answer's cursor or
+ * later, never earlier. A pull that carries at least one `inbox_row` change,
+ * and the bootstrap pull after a first-window read, carry it; a held answer
+ * never does. The client replaces its totals with it whenever present: no
+ * local arithmetic on totals, and no list read to correct them. Between
+ * pulls a live message may move the shown count by one; the next totals
+ * overwrite it. Filtered views keep the counts of their own list read.
+ */
+export type SyncInboxTotals = {
+  totalCount: number;
+  totalUnreadCount: number;
+  activeUnreadCount: number;
+  groups: { key: string; count: number; unreadCount: number }[];
+  objectCount: number;
+  objectUnreadCount: number;
+};
+
+/**
  * One Activity row (inbox_row capability): `id` = the row's own id, as
  * GET /api/channels/inbox?ids= takes it (a channel / DM row's channelId, a
  * thread / task row's threadChannelId). At most one change per id per response.
@@ -256,6 +327,11 @@ export const SYNC_CAPABILITY_INBOX_ROW = "inbox_row";
  *   was archived or deleted; `position` null). Apply it when `position` is null
  *   or position >= the held row's latestActivitySeq (as BigInt); otherwise a
  *   newer message brought the row back: keep it.
+ *   inbox_row.v2 only: `not_listed` (`position` null), the row is not listed
+ *   for the viewer any more for a reason with no change of its own (unfollow,
+ *   an undone Done, a task deleted or moved, a thread or task row under a
+ *   channel the viewer lost): remove it as `left`. A v1 client only gets
+ *   `done` and `left`.
  *
  * Changes of `conversation` keep coming as before, usually with an
  * `inbox_row` for the same id. A `conversation` change with no `inbox_row`
@@ -266,7 +342,7 @@ export type SyncInboxRowChange<Row extends object = object> =
   | { seq: number; entity: "inbox_row"; id: string; op: "upsert"; row: Row; source: "log" | "message" }
   | SyncInboxRowDelete;
 
-export type SyncInboxRowDelete = { seq: number; entity: "inbox_row"; id: string; op: "delete"; position: string | null; reason: "done" | "left" };
+export type SyncInboxRowDelete = { seq: number; entity: "inbox_row"; id: string; op: "delete"; position: string | null; reason: "done" | "left" | "not_listed" };
 
 export type SyncChange<Rows extends SyncRowTypes = SyncRowTypes> = SyncRowChange<Rows> | SyncConversationChange | SyncScopeChange | SyncInboxRowChange;
 
@@ -283,6 +359,17 @@ export type SyncChangesResponse<Rows extends SyncRowTypes = SyncRowTypes> = {
   hasMore: boolean;
   changes: SyncChange<Rows>[];
   reset: null | { reason: SyncResetReason; snapshots: SyncSnapshotName[] };
+  /** inbox_row.v2 only (absent otherwise): what this answer served (SyncInboxRowsServed). */
+  inboxRows?: SyncInboxRowsServed;
+  /**
+   * inbox_row.v2 only: the viewer's history window. Drop the rows the answer
+   * speaks for (not `inboxRows.excludes`) whose latest activity time is before
+   * it (ISO 8601); a row ageing out of the window gets no change of its own.
+   * null: no window.
+   */
+  historyCutoff?: string | null;
+  /** inbox_row.v2 only: the totals at this answer (SyncInboxTotals); absent on an answer with no inbox_row change and on a held one. */
+  inboxTotals?: SyncInboxTotals;
   /**
    * inbox_row capability only (absent otherwise): retake the inbox snapshot.
    * `changes` still apply (it does not empty them); the cursor continues.
@@ -292,6 +379,11 @@ export type SyncChangesResponse<Rows extends SyncRowTypes = SyncRowTypes> = {
    * - held_too_long: a row's newest message, or the viewer's own change of it
    *   (a Done, a mute), has not reached the inbox read model within 30 s. Comes with `retryAfterMs`: take the snapshot after
    *   that delay (the snapshot is read from the same lagging read model).
+   * - rows_unavailable: the inbox read model could not be read for 30 s (the
+   *   server holds the cursor meanwhile, with `retryAfterMs` and no changes);
+   *   the response's `changes` go on without their rows. Comes with
+   *   `retryAfterMs`, as held_too_long.
+   * A reason a client does not know is a reset all the same: retake the inbox snapshot.
    */
   inboxReset?: SyncInboxReset | null;
   /**
@@ -301,10 +393,11 @@ export type SyncChangesResponse<Rows extends SyncRowTypes = SyncRowTypes> = {
    * with it, so the cursor stays before it): pull again
    * (from `cursor`) after about this many milliseconds, even without a new
    * event. Not `hasMore`: the row is not ready yet, so pulling at once would loop.
-   * With inboxReset held_too_long: take the inbox snapshot after this delay.
+   * Also while the inbox read model cannot be read (no changes then, the cursor unmoved).
+   * With inboxReset held_too_long or rows_unavailable: take the inbox snapshot after this delay.
    */
   retryAfterMs?: number;
 };
 
-export type SyncInboxResetReason = "init" | "too_many" | "held_too_long";
+export type SyncInboxResetReason = "init" | "too_many" | "held_too_long" | "rows_unavailable";
 export type SyncInboxReset = { reason: SyncInboxResetReason; snapshots: ["inbox"] };

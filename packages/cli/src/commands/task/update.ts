@@ -175,7 +175,7 @@ export const taskUpdateCommand = defineCommand(
         parse: (value, prev: string[] = []) => prev.concat(value),
       },
       { flags: "--status <status>", description: `New status. One of: ${STATUSES.join(", ")}` },
-      { flags: "--reason <text>", description: "With --status backlog (not now; needs task conversations): what would bring the task back. Optional; it goes on the task's history and the line in its conversation. Any other status refuses it" },
+      { flags: "--reason <text>", mayHoldLines: true, description: "With --status backlog (not now; needs task conversations): what would bring the task back. Optional; it goes on the task's history and the line in its conversation. Any other status refuses it" },
       reviewerIsolationOption,
     ],
   },

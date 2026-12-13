@@ -118,6 +118,7 @@ async function boot() {
     reconnectSocket: () => { reconnects += 1; },
     ensureSocketConnected: () => undefined,
     isSocketConnected: () => true,
+    socketDownForMs: () => null,
   });
   const { connect, roomsJoined } = handlers();
   driver.bootstrap();

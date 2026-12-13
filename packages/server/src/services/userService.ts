@@ -16,6 +16,7 @@ import * as legalAcceptanceService from "./legalAcceptanceService";
 import { DEPRECATED_GRAVATAR_HASH, currentDate, isReservedHandle, nameValidationSentence, normalizeRailTabOrder, normalizeShortcutOverrides, validateHandle } from "@botiverse/raft-shared";
 import { handleKeyColumns, isConfusableHandleKeyViolation, isPersonHandleConfusable } from "./principalHandleService";
 import type { StoredComposerSendKey, StoredShortcutOverrides } from "@botiverse/raft-shared";
+import { oneLineNameBreakRefusal, sanitizeOneLineName } from "./oneLineName";
 import { createSession, denyLoginCodesApprovedBy, revokeAllUserSessionsInTransaction } from "./sessionService";
 import { revokeKeysOfRevokedDeviceSessions } from "./deviceSessionKeys";
 import type { ApproverSessionRevokeTrigger } from "./approverSessionGrants";
@@ -26,6 +27,7 @@ import { isHumanAvatarBuilderOnForServer } from "./humanAvatarBuilderFlag";
 import { forgetTraceUserId } from "../tracing/traceUserId";
 import { proofForPasswordLogin, type SessionIssueProof } from "./sessionIssueGate";
 import { passwordFingerprint } from "./secondFactor/signIn";
+import { isOpsSuspendedTosRetiredReason } from "./accountSuspension";
 
 export const PROFILE_SETUP_PLACEHOLDER_PREFIX = "pending_";
 const PROFILE_SETUP_PLACEHOLDER_RANDOM_BYTES = 10;
@@ -129,6 +131,29 @@ export type CompleteProfileErrorCode =
   | "PROFILE_SETUP_NAME_CONFUSABLE"
   | "PROFILE_SETUP_USER_NOT_FOUND";
 
+/**
+ * A person's display name is at most this many characters: complete-profile
+ * refuses a longer one (its body schema in routes/auth.ts holds the same
+ * number), and a name taken from a sign-in provider is cut to it.
+ */
+export const DISPLAY_NAME_MAX_LENGTH = 80;
+/** A display name as the one-line rule's refusal names it (oneLineName.ts). */
+export const DISPLAY_NAME_NOUN = "A display name";
+
+/**
+ * Why a person's new display name (PATCH /api/auth/me) can't be saved: it is
+ * not one line of visible text (oneLineName.ts). Null when it can, and for the
+ * name already stored, kept as it is: a name saved before the rule never
+ * blocks an unrelated profile edit. The stored name is read only for a name
+ * that breaks the rule.
+ */
+export async function displayNameChangeRefusal(userId: string, next: string): Promise<string | null> {
+  const notOneLine = oneLineNameBreakRefusal(next, DISPLAY_NAME_NOUN);
+  if (!notOneLine) return null;
+  const stored = (await getUser(userId))?.displayName ?? null;
+  return stored === next ? null : notOneLine;
+}
+
 export class CompleteProfileError extends Error {
   constructor(public readonly code: CompleteProfileErrorCode, message: string) {
     super(message);
@@ -150,6 +175,25 @@ export class EmailLoginRejectedError extends Error {
   constructor(public readonly reason: EmailLoginRejectionReason) {
     super("Invalid email or password");
     this.name = "EmailLoginRejectedError";
+  }
+}
+
+export const ACCOUNT_SUSPENDED_TOS_CODE = "account_suspended_tos";
+export const ACCOUNT_SUSPENDED_TOS_MESSAGE = "This account has been suspended for violating the Terms of Service.";
+
+/**
+ * An email login whose password verified, on an account ops suspended for a
+ * Terms of Service violation. Thrown only after argon2 accepted the password:
+ * a wrong password or an unknown email on such an account stays the uniform
+ * EmailLoginRejectedError, so the refusal can't be used to find suspended
+ * addresses.
+ */
+export class AccountSuspendedTosError extends Error {
+  readonly code = ACCOUNT_SUSPENDED_TOS_CODE;
+
+  constructor(public readonly userId: string) {
+    super(ACCOUNT_SUSPENDED_TOS_MESSAGE);
+    this.name = "AccountSuspendedTosError";
   }
 }
 
@@ -586,6 +630,15 @@ export async function authenticateUser(
     throw new EmailLoginRejectedError("user_missing");
   }
   if (user.retiredAt) {
+    // A Terms of Service suspension says so, but only to the right password:
+    // the hash check runs first, and a wrong one is today's uniform refusal.
+    // Every other retirement is refused as before, without a hash check. The
+    // account was suspended by hand: a hash ops overwrote with something argon2
+    // can't read is a wrong password, never a 500 that would give it away.
+    if (isOpsSuspendedTosRetiredReason(user.retiredReason)
+      && await argon2.verify(user.passwordHash, password).catch(() => false)) {
+      throw new AccountSuspendedTosError(user.id);
+    }
     throw new EmailLoginRejectedError("user_retired");
   }
 
@@ -813,8 +866,6 @@ export type UserUpdateFields = {
   preferredTimeFormat?: "12h" | "24h" | null;
   preferredMessageBodyFontSize?: "sm" | "md" | "lg" | null;
   railTabOrder?: string[] | null;
-  assistantOtterVisible?: boolean;
-  assistantOtterShortcut?: string | null;
   composerSendKey?: StoredComposerSendKey;
   shortcutOverrides?: StoredShortcutOverrides | null;
   shareUsageData?: boolean | null;
@@ -1208,7 +1259,8 @@ export async function createSocialUser(
 
         assertRegistrationEnabled();
 
-        const providerDisplayName = profile.displayName?.trim() || null;
+        // The provider's name, made one line of visible text (oneLineName.ts): there is no one to ask.
+        const providerDisplayName = sanitizeOneLineName(profile.displayName, DISPLAY_NAME_MAX_LENGTH);
         const nameSeed = providerDisplayName || normalizedEmail.split("@")[0] || "user";
         const suggestedHandle = await generateAvailableUserName(nameSeed, transaction);
         const userName = options.deferProfileSetup ? createPendingHandle() : suggestedHandle;
@@ -1282,7 +1334,8 @@ export async function createSsoUserInTransaction(
   const normalizedEmail = normalizeEmail(input.email);
   const accepted = legalAcceptanceService.requireCurrentLegalAcceptance(input.legalAcceptance);
   assertRegistrationEnabled();
-  const displayName = input.displayName?.trim() || null;
+  // The identity provider's name, made one line of visible text (oneLineName.ts): there is no one to ask.
+  const displayName = sanitizeOneLineName(input.displayName, DISPLAY_NAME_MAX_LENGTH);
   const suggestedHandle = await generateAvailableUserName(displayName || normalizedEmail.split("@")[0] || "user", tx);
   const [created] = await tx.insert(users).values({
     email: normalizedEmail,
@@ -1409,12 +1462,15 @@ export async function completeProfile(
       nameError ?? "This username is reserved. Choose another name.",
     );
   }
-  if (!displayName || displayName.length > 80) {
+  if (!displayName || displayName.length > DISPLAY_NAME_MAX_LENGTH) {
     throw new CompleteProfileError(
       "PROFILE_SETUP_NAME_INVALID",
-      "Display name must be between 1 and 80 characters",
+      `Display name must be between 1 and ${DISPLAY_NAME_MAX_LENGTH} characters`,
     );
   }
+  // One line of visible text (oneLineName.ts): Raft prints a person's display name into text agents read.
+  const displayNameNotOneLine = oneLineNameBreakRefusal(displayName, DISPLAY_NAME_NOUN);
+  if (displayNameNotOneLine) throw new CompleteProfileError("PROFILE_SETUP_NAME_INVALID", displayNameNotOneLine);
 
   let completed: PublicUser;
   let completedNow = false;

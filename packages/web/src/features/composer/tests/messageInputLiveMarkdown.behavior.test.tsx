@@ -14,6 +14,7 @@ import { useMessageStore } from "../../../store/messageStore";
 import type { SendMessageResult } from "../../../store/messageStore";
 import { COMPOSER_LIVE_MARKDOWN_FLAG_KEY, resetServerFeatureFlagsForTests } from "../../../store/serverFeatureFlags";
 import { EditorView } from "@codemirror/view";
+import { undo } from "@codemirror/commands";
 import { useServerStore } from "../../../store/serverStore";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { resetUploadCapability, withUploadCapability } from "../../../../tests/helpers/uploadCapability";
@@ -177,6 +178,75 @@ test("flag on: expanded, the field is the live editor with the draft; typed text
   await waitFor(() => assert.deepEqual(sendMessage.sent, ["hi **there** now"]));
   assert.equal(isExpanded(root), false, "the send collapses it; the textarea is back");
   assert.ok(screen.getByPlaceholderText("Message #general") instanceof HTMLTextAreaElement);
+});
+
+test("flag on: the format shortcuts make in the editor what they make in the textarea; not mid-IME", async () => {
+  const { textarea, sendMessage } = await setupComposer();
+  type(textarea, "make this bold");
+  await expand();
+  const view = await waitFor(async () => {
+    const found = await liveEditor();
+    assert.ok(found);
+    return found;
+  });
+  await act(async () => { view.dispatch({ selection: { anchor: 10, head: 14 } }); });
+  assert.equal(await press(view.contentDOM, "b", { ctrlKey: true }), false, "Ctrl+B is the composer's");
+  await act(async () => { view.dispatch({ selection: { anchor: 0, head: 4 } }); });
+  await press(view.contentDOM, "i", { ctrlKey: true });
+  await act(async () => { view.dispatch({ selection: { anchor: 7, head: 11 } }); });
+  await press(view.contentDOM, "X", { ctrlKey: true, shiftKey: true });
+  await act(async () => { view.dispatch({ selection: { anchor: view.state.doc.length } }); });
+  await press(view.contentDOM, "e", { ctrlKey: true });
+  assert.equal(view.state.doc.toString(), "_make_ ~~this~~ **bold**``");
+  assert.equal(view.state.selection.main.head, view.state.doc.length - 1, "the caret between the marks");
+  fireEvent.keyDown(view.contentDOM, { key: "U", ctrlKey: true, shiftKey: true, isComposing: true });
+  assert.equal(view.state.doc.toString(), "_make_ ~~this~~ **bold**``", "nothing while an IME composes");
+  await press(view.contentDOM, "U", { ctrlKey: true, shiftKey: true });
+  assert.equal(view.state.doc.toString(), "_make_ ~~this~~ **bold**`[](https://)`");
+  await press(view.contentDOM, "Enter", { ctrlKey: true });
+  await waitFor(() => assert.deepEqual(sendMessage.sent, ["_make_ ~~this~~ **bold**`[](https://)`"]));
+});
+
+test("flag on: in the editor the bar's tools and shortcuts toggle as in the textarea, and the bar shows the caret's formats pressed", async () => {
+  const { textarea } = await setupComposer();
+  type(textarea, "a **b** c");
+  await expand();
+  const view = await waitFor(async () => {
+    const found = await liveEditor();
+    assert.ok(found);
+    return found;
+  });
+  const bold = screen.getByTestId("composer-format-bold");
+  const italic = screen.getByTestId("composer-format-italic");
+  await act(async () => { view.focus(); view.dispatch({ selection: { anchor: 5 } }); });
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "true", "the caret is in bold"));
+  assert.equal(italic.getAttribute("aria-pressed"), "false");
+  await act(async () => { view.dispatch({ selection: { anchor: 0 } }); });
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false", "it follows the caret"));
+  await act(async () => { view.dispatch({ selection: { anchor: 5 } }); });
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "true"));
+  await press(view.contentDOM, "b", { ctrlKey: true });
+  assert.equal(view.state.doc.toString(), "a **b** c", "at the end of bold's text: no text change");
+  assert.equal(view.state.selection.main.head, 7, "the caret steps out past the closing marks");
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false"));
+
+  await act(async () => { view.dispatch({ selection: { anchor: 0, head: 9 } }); });
+  await act(async () => { fireEvent.click(bold); });
+  assert.equal(view.state.doc.toString(), "**a b c**", "part bold: all of it bold, no marks inside");
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "true"));
+  await press(view.contentDOM, "b", { ctrlKey: true });
+  assert.equal(view.state.doc.toString(), "a b c", "the shortcut takes it off again");
+  assert.deepEqual([view.state.selection.main.from, view.state.selection.main.to], [0, 5]);
+  await waitFor(() => assert.equal(bold.getAttribute("aria-pressed"), "false"));
+  undo(view);
+  assert.equal(view.state.doc.toString(), "**a b c**", "one Undo, one toggle");
+
+  await act(async () => { view.dispatch({ selection: { anchor: view.state.doc.length } }); });
+  await press(view.contentDOM, "i", { ctrlKey: true });
+  assert.equal(view.state.doc.toString(), "**a b c**__");
+  await waitFor(() => assert.equal(italic.getAttribute("aria-pressed"), "true", "between an empty pair"));
+  await act(async () => { fireEvent.click(italic); });
+  assert.equal(view.state.doc.toString(), "**a b c**", "the empty pair goes");
 });
 
 test("flag on: Collapse gives the textarea back with the editor's text", async () => {

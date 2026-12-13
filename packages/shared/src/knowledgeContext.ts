@@ -152,6 +152,83 @@ export function hasResolveBodyPagesCapability(raw: unknown): boolean {
   });
 }
 
+/**
+ * A reader's declaration that it reads the attached-frames writing
+ * (agentText/attachedFrames.ts: a header that says `frames=1`, Raft's own
+ * `[raft …]` lines under a message, someone else's text behind `│`) and that
+ * its standing prompt explains it. The Server composes a few agent-facing
+ * texts itself (the external agent's guide, the idle task notice, the task v2
+ * refusals) and measures read pages in the form the reader prints: it does
+ * both in the frames writing only for a request that declares this, and in
+ * the writing from before for every other (older Computers, CLIs and SDKs).
+ * A client declares it exactly when it is built with
+ * RAFT_MESSAGE_FRAMES_WRITING on (messageFramesClientCapabilities). The
+ * Computer declares it on its own Server calls only: a call it proxies for a
+ * CLI or an SDK carries what that caller declared. Versioned like the other
+ * tokens.
+ */
+const MESSAGE_FRAMES_CAPABILITY_VERSION = 1;
+export const MESSAGE_FRAMES_CAPABILITY = `message-frames@${MESSAGE_FRAMES_CAPABILITY_VERSION}`;
+
+/**
+ * `measured_writing` of a read page (a history read, an inbox read of a
+ * conversation, a message resolve): the Server measured it in the frames
+ * writing, because the request declared MESSAGE_FRAMES_CAPABILITY. The
+ * reader prints that page in the writing the response names; a response
+ * without the field (an older or rolled-back Server, a request that declared
+ * nothing) is printed in the writing from before. So what was measured is
+ * what is printed, whichever of the Server and the reader is the newer.
+ */
+export const AGENT_READ_MEASURED_WRITING_FRAMES = "frames";
+
+/** Whether a response's `measured_writing` names the frames writing (anything else, or nothing: the writing from before). */
+export function isMeasuredInFrames(response: { measured_writing?: unknown } | null | undefined): boolean {
+  return response?.measured_writing === AGENT_READ_MEASURED_WRITING_FRAMES;
+}
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares MESSAGE_FRAMES_CAPABILITY, at its version or later. */
+export function hasMessageFramesCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^message-frames@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= MESSAGE_FRAMES_CAPABILITY_VERSION;
+  });
+}
+
+/**
+ * A CLI's declaration that its printers never put someone else's text at the
+ * start of a line: what a member, an agent or an App wrote follows a sender
+ * on a header line or stands behind `│`, in every command's output (the
+ * column-0 rule, #wg-ax:#81; guard: columnZeroGuard.test.ts in the daemon
+ * and the Server). It means exactly that and nothing else, with one exception
+ * stated by name: the output of the program `raft integration exec` runs
+ * is that program's, passed through as it comes (the
+ * CLI writes nothing of its own, on stdout or stderr, once that program has
+ * started). The promise covers everything else
+ * the CLI prints. The external
+ * agent's guide says where a `[Raft …]` notice counts
+ * (RAFT_NOTICE_LINES_SENTENCE) only to a CLI that declares it: an older CLI
+ * prints an App event's later lines at the left in `raft message check` and
+ * `raft inbox read`, where the sentence would be false. No client declares
+ * it yet: the CLI will, alone, once its own guard has no open row
+ * (packages/cli/src/client.ts says when). The Computer does not declare it on its own calls: its standing
+ * prompt says the sentence itself, and it ships the CLI it was built with.
+ * Versioned like the other tokens: a later version must still mean
+ * everything version 1 means (the reader takes `@2` for `@1`); a narrower or
+ * different claim gets a new token name.
+ */
+const COLUMN_ZERO_CAPABILITY_VERSION = 1;
+export const COLUMN_ZERO_CAPABILITY = `column-zero@${COLUMN_ZERO_CAPABILITY_VERSION}`;
+
+/** Whether a request's `X-Raft-Client-Capabilities` value declares COLUMN_ZERO_CAPABILITY, at its version or later. */
+export function hasColumnZeroCapability(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  return raw.split(",").some((value) => {
+    const match = /^column-zero@([1-9][0-9]*)$/u.exec(value.trim());
+    return match !== null && Number(match[1]) >= COLUMN_ZERO_CAPABILITY_VERSION;
+  });
+}
+
 /** Whether a request's `X-Raft-Client-Capabilities` value declares FORWARDED_RESOLVE_CAPABILITY, at its version or later. */
 export function hasForwardedResolveCapability(raw: unknown): boolean {
   if (typeof raw !== "string") return false;

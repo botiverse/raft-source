@@ -5,17 +5,19 @@
 // select mode's click selected nothing. They ask the cross-window helpers now (utils/ownerDocument.ts). The menu's
 // Copy items wrote to the main window's clipboard, which a browser refuses while another window has the focus, and
 // the hold was timed by the main window, whose timers are slowed while it is hidden: both are that window's own now.
+// In the main window too, the menu keeps its own keys: Esc closes the menu only, not the panel it was opened in
+// (#triage:#727).
 import "./helpers/domSetup";
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, test, vi } from "vitest";
-import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createPortal } from "react-dom";
 import { MemoryRouter } from "react-router-dom";
 import { PortalContainerProvider, createToastManager } from "@botiverse/raft-ui";
 
 import LocalizedToastProvider from "../src/components/LocalizedToastProvider";
 import MessageItem from "../src/components/message/MessageItem";
-import { attachShortcutDocument } from "../src/features/shortcuts/dispatcher";
+import { attachShortcutDocument, pushShortcutLayer } from "../src/features/shortcuts/dispatcher";
 import { useChannelStore } from "../src/store/channelStore";
 import type { Channel } from "../src/store/channelStore";
 import type { Message } from "../src/store/messageStore";
@@ -43,6 +45,7 @@ const message = {
 
 let iframe: HTMLIFrameElement | null = null;
 let detachShortcuts: (() => void) | null = null;
+let closePanelLayer: (() => void) | null = null;
 
 beforeEach(() => {
   useServerStore.setState({ current: { id: "srv-1", slug: "raft", name: "Raft" } as never, serverEpoch: 1 });
@@ -50,6 +53,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  closePanelLayer?.();
+  closePanelLayer = null;
   cleanup();
   Reflect.deleteProperty(navigator, "clipboard");
   useSelectionStore.getState().exit();
@@ -97,6 +102,7 @@ function renderInObjectWindow() {
   return { own, page, text, menuOpen: () => page.queryByRole("menu", { name: MENU }) !== null };
 }
 
+// shortcut-test: message-menu:navigate
 test("a right-click on a message in an object window opens its menu there, and the menu's keys work", () => {
   const { own, page, text, menuOpen } = renderInObjectWindow();
   assert.equal(menuOpen(), false);
@@ -115,6 +121,12 @@ test("a right-click on a message in an object window opens its menu there, and t
   const second = own.doc.activeElement;
   assert.equal(second?.getAttribute("role"), "menuitem");
   assert.equal(second !== first, true, "the next arrow moves on to the next item");
+  fireEvent.keyDown(second!, { key: "End" });
+  const last = own.doc.activeElement;
+  assert.equal(last?.getAttribute("role"), "menuitem", "End focuses the last item");
+  assert.equal(last !== first && last !== second, true, "End moves past the items the arrows reached");
+  fireEvent.keyDown(last!, { key: "Home" });
+  assert.ok(own.doc.activeElement === first, "Home goes back to the first item");
 
   fireEvent.keyDown(second!, { key: "Escape" });
   assert.equal(menuOpen(), false, "Esc in that window closes it");
@@ -149,8 +161,8 @@ test("a copy the window refuses still closes the menu, and says so in that windo
   await waitFor(() => assert.equal(menuOpen(), false));
   // The window's own toasts (its provider's manager), not the app-wide ones the main window shows.
   // (The toast's title and its announcement both carry the text.)
-  await waitFor(() => assert.equal(page.queryAllByText("Clipboard write blocked.").length > 0, true, "said where the copy was refused"));
-  assert.equal(within(document.body).queryAllByText("Clipboard write blocked.").length, 0, "not in the main window");
+  await waitFor(() => assert.equal(page.queryAllByText("Couldn't copy. Try again.").length > 0, true, "said where the copy was refused"));
+  assert.equal(within(document.body).queryAllByText("Couldn't copy. Try again.").length, 0, "not in the main window");
 });
 
 test("a right-click on an external link in a message there keeps the browser's link menu", () => {
@@ -184,4 +196,67 @@ test("in select mode a click on a message in an object window selects it", () =>
   assert.equal(useSelectionStore.getState().selectedIds.has("msg-1"), true, "the row took the click");
   fireEvent.click(text);
   assert.equal(useSelectionStore.getState().selectedIds.has("msg-1"), false, "and takes it back");
+});
+
+test("in select mode a double or triple click selects no text", () => {
+  useSelectionStore.getState().enter("ch-general");
+  const { text } = renderInObjectWindow();
+  // fireEvent returns false when the handler called preventDefault.
+  assert.equal(fireEvent.mouseDown(text, { detail: 1 }), true, "a single press keeps the browser's default");
+  assert.equal(fireEvent.mouseDown(text, { detail: 2 }), false, "a double click selects no word");
+  assert.equal(fireEvent.mouseDown(text, { detail: 3 }), false, "a triple click selects no paragraph");
+  assert.equal(fireEvent.mouseDown(text, { detail: 1, shiftKey: true }), false, "Shift extends no text selection");
+});
+
+/** The message in the main window, in a panel (a thread or task panel: sidePanelEscape.ts's layer) open before its menu. */
+function renderMessageInPanel() {
+  // The panel the message is shown in (a thread or task panel: sidePanelEscape.ts's layer), open before the menu.
+  let panelEscapes = 0;
+  closePanelLayer = pushShortcutLayer("panel", { onEscape: () => () => { panelEscapes += 1; } });
+  render(
+    <MemoryRouter>
+      <TestIntlProvider>
+        <LocalizedToastProvider>
+          <MessageItem message={message} channels={[general]} mentionMap={new Map()} />
+        </LocalizedToastProvider>
+      </TestIntlProvider>
+    </MemoryRouter>,
+  );
+  return {
+    text: screen.getByText(/hello from the chat window/),
+    menuOpen: () => screen.queryByRole("menu", { name: MENU }) !== null,
+    panelEscapes: () => panelEscapes,
+  };
+}
+
+// shortcut-test: message-menu:navigate
+test("in a message's menu the arrows, End and Home move through its items; Esc closes the menu, not the panel", () => {
+  const { text, menuOpen, panelEscapes } = renderMessageInPanel();
+  fireEvent.contextMenu(text, { clientX: 40, clientY: 20 });
+  assert.equal(menuOpen(), true, "the message menu opened");
+
+  // Opened with the pointer, the focus is not on an item yet: the first arrow focuses one, wherever the focus is.
+  act(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+  fireEvent.keyDown(document.body, { key: "ArrowDown" });
+  const first = document.activeElement;
+  assert.equal(first?.getAttribute("role"), "menuitem", "the first arrow focuses an item");
+  fireEvent.keyDown(first!, { key: "ArrowDown" });
+  const second = document.activeElement;
+  assert.equal(second?.getAttribute("role"), "menuitem");
+  assert.ok(second !== first, "the next arrow moves on to the next item");
+  fireEvent.keyDown(second!, { key: "ArrowUp" });
+  assert.ok(document.activeElement === first, "ArrowUp goes back");
+  fireEvent.keyDown(first!, { key: "End" });
+  const last = document.activeElement;
+  assert.equal(last?.getAttribute("role"), "menuitem", "End focuses the last item");
+  assert.ok(last !== first && last !== second, "End moves past the items the arrows reached");
+  fireEvent.keyDown(last!, { key: "Home" });
+  assert.ok(document.activeElement === first, "Home goes back to the first item");
+
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  assert.equal(menuOpen(), false, "Esc closes the menu");
+  assert.equal(panelEscapes(), 0, "and only the menu: the panel under it stays");
+
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+  assert.equal(panelEscapes(), 1, "the next Esc is the panel's");
 });

@@ -10,9 +10,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 
 import { getDb } from "../db/index";
-import { appLoginRequests, authChallenges, featureFlags, sessionFamilies, webauthnCredentials } from "../db/schema";
+import { appLoginRequests, authChallenges, sessionFamilies, webauthnCredentials } from "../db/schema";
 import { createAgent } from "../services/agentService";
-import { APP_WEB_STEP_UP_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { androidApkKeyHashOrigin } from "../services/secondFactor/webauthn";
 import { completeAppStepUp } from "../services/appStepUpService";
 import { revokeSessionFamilyInTransaction } from "../services/sessionService";
@@ -70,12 +69,6 @@ async function call(baseUrl: string, method: "GET" | "POST", path: string, body?
 const post = (baseUrl: string, path: string, body?: unknown, token?: string) => call(baseUrl, "POST", path, body, token);
 const get = (baseUrl: string, path: string, token?: string) => call(baseUrl, "GET", path, undefined, token);
 
-async function setFlag(on: boolean) {
-  const values = { enabled: true, killSwitch: !on, defaultEnabled: true };
-  await getDb().insert(featureFlags).values({ key: APP_WEB_STEP_UP_FEATURE_FLAG_KEY, randomizationUnit: "user", salt: "app-step-up-test", ...values })
-    .onConflictDoUpdate({ target: featureFlags.key, set: values });
-}
-
 /**
  * A person with two-step verification on and only a legacy passkey
  * (registered before the RP ID move), signed in to the app (`app`) and on
@@ -97,8 +90,8 @@ async function person(baseUrl: string, seed: { human(values?: Json): Promise<any
   const { backupCodes } = await enrollSecondFactor(human.id);
   await getDb().update(sessionFamilies).set({ secondFactorVerifiedAt: null, secondFactorMethod: null }).where(eq(sessionFamilies.userId, human.id));
   afterMove();
-  await setFlag(true);
-  return { userId: human.id as string, email: human.email as string, agentId: agent.id, app, other, legacy, backupCodes };
+  const passkeyId = (registered.body.passkey as Json).id as string;
+  return { userId: human.id as string, email: human.email as string, agentId: agent.id, app, other, legacy, passkeyId, backupCodes };
 }
 
 function pkce() {
@@ -146,7 +139,9 @@ const mintAgentKey = (baseUrl: string, agentId: string, token: string) => post(b
 
 test("happy path: start, describe, legacy options, verify, then the app's own redeem marks its sign-in verified as of the passkey", async ({ app, seed }) => {
   const p = await person(app.baseUrl, seed);
-  assert.equal((await mintAgentKey(app.baseUrl, p.agentId, p.app.token)).status, 403, "step-up required first");
+  const gatedBefore = await mintAgentKey(app.baseUrl, p.agentId, p.app.token);
+  assert.equal(gatedBefore.status, 403, "step-up required first");
+  assert.equal(gatedBefore.body.code, "second_factor_step_up_required");
 
   const started = await start(app.baseUrl, p.app.token);
   assert.equal(started.res.status, 201, JSON.stringify(started.res.body));
@@ -193,12 +188,29 @@ test("happy path: start, describe, legacy options, verify, then the app's own re
   assert.equal(marked.secondFactorVerifiedAt?.getTime(), approvedAt.getTime(), "as of the passkey, not the redeem");
   assert.equal(new Date(done.body.verifiedAt).getTime(), approvedAt.getTime());
   assert.equal(marked.secondFactorMethod, "passkey");
+  assert.equal(marked.stepUpPasskeyId, p.passkeyId, "removing that passkey signs this sign-in out");
   assert.equal((await family(p.other.familyId)).secondFactorVerifiedAt, null, "only the app's sign-in");
+  assert.equal((await family(p.other.familyId)).stepUpPasskeyId, null);
   assert.equal((await mintAgentKey(app.baseUrl, p.agentId, p.app.token)).status, 201, "the gated action now passes");
 
   const again = await complete(app.baseUrl, p.app.token, callback.code!, started.verifier);
   assert.equal(again.status, 410);
   assert.equal(again.body.code, "code_consumed");
+});
+
+test("an approval never redeemed leaves the sign-in's step-up passkey as it was; the request keeps the one that answered", async ({ app, seed }) => {
+  const p = await person(app.baseUrl, seed);
+  // F last stepped up with another passkey (P1).
+  const earlier = "99999999-9999-4999-8999-999999999999";
+  await getDb().update(sessionFamilies).set({ stepUpPasskeyId: earlier }).where(eq(sessionFamilies.id, p.app.familyId));
+
+  const started = await start(app.baseUrl, p.app.token);
+  assert.equal(started.res.status, 201, JSON.stringify(started.res.body));
+  const verified = await verify(app.baseUrl, started.requestId, p.legacy);
+  assert.equal(verified.status, 200, JSON.stringify(verified.body));
+
+  assert.equal((await requestRow(started.requestId)).stepUpPasskeyId, p.passkeyId);
+  assert.equal((await family(p.app.familyId)).stepUpPasskeyId, earlier, "approve alone writes nothing on F");
 });
 
 test("the code is bound to the start's sign-in and person, its verifier and return URI; a wrong one does not use it up", async ({ app, seed }) => {
@@ -319,7 +331,7 @@ test("origin and RP: only a legacy passkey from a WEBAUTHN_ORIGINS origin; Andro
   assert.equal((await verify(app.baseUrl, started.requestId, p.legacy)).status, 200);
 });
 
-test("start: flag, return URIs (mobile and Mac only, never loopback), action, two-step verification and a legacy passkey", async ({ app, seed }) => {
+test("start: return URIs (mobile and Mac only, never loopback), action, two-step verification and a legacy passkey", async ({ app, seed }) => {
   const p = await person(app.baseUrl, seed);
   const loopback = await start(app.baseUrl, p.app.token, { returnUri: "http://127.0.0.1:49152/callback" });
   assert.equal(loopback.res.status, 400);
@@ -333,15 +345,11 @@ test("start: flag, return URIs (mobile and Mac only, never loopback), action, tw
   assert.deepEqual(mac.res.body.client, { id: "raft-mac", name: "Raft for Mac" });
   assert.equal((await post(app.baseUrl, `${BASE}/step-up/start`, { returnUri: RETURN_URI, codeChallenge: pkce().codeChallenge, action: "data_export" })).status, 401, "the app's bearer is required");
 
-  await setFlag(false);
-  const off = await start(app.baseUrl, p.app.token);
-  assert.equal(off.res.status, 404);
-  assert.equal(off.res.body.code, "not_enabled");
-  assert.equal((await get(app.baseUrl, `${BASE}/step-up/requests/${mac.requestId}`)).status, 404, "off: an open request is gone too");
-  assert.equal((await options(app.baseUrl, mac.requestId)).status, 404);
-  await getDb().delete(featureFlags).where(eq(featureFlags.key, APP_WEB_STEP_UP_FEATURE_FLAG_KEY));
-  assert.equal((await start(app.baseUrl, p.app.token)).res.status, 404, "no flag row: off");
-  await setFlag(true);
+  const withoutSecondFactor = await seed.human({ passwordCredentialEstablishedAt: new Date() });
+  const withoutSession = await signInForTest(withoutSecondFactor.id);
+  const noSecondFactor = await start(app.baseUrl, withoutSession.token);
+  assert.equal(noSecondFactor.res.status, 409);
+  assert.equal(noSecondFactor.res.body.code, "second_factor_not_enabled");
 
   await getDb().update(webauthnCredentials).set({ revokedAt: new Date() }).where(eq(webauthnCredentials.userId, p.userId));
   const noPasskey = await start(app.baseUrl, p.app.token);
@@ -372,33 +380,6 @@ test("a new start ends the previous one for the same sign-in; cancel tells the a
   assert.equal((await requestRow(third.requestId)).status, "denied", "the revoke denies a verified, unredeemed step-up");
   assert.equal((await complete(app.baseUrl, p.app.token, code!, third.verifier)).status, 401);
   assert.equal((await family(p.app.familyId)).secondFactorVerifiedAt, null);
-});
-
-test("flag off: verify and complete refuse too, before using the challenge or the code", async ({ app, seed }) => {
-  const p = await person(app.baseUrl, seed);
-  const started = await start(app.baseUrl, p.app.token);
-  const opts = await options(app.baseUrl, started.requestId);
-  assert.equal(opts.status, 200, JSON.stringify(opts.body));
-  const answer = p.legacy.assert(opts.body.options as Options);
-
-  await setFlag(false);
-  const verifyOff = await post(app.baseUrl, `${BASE}/step-up/requests/${started.requestId}/verify`, { webauthn: answer });
-  assert.equal(verifyOff.status, 404, JSON.stringify(verifyOff.body));
-  assert.equal(verifyOff.body.code, "request_not_found");
-  assert.equal((await requestRow(started.requestId)).status, "pending");
-  await setFlag(true);
-  const verified = await post(app.baseUrl, `${BASE}/step-up/requests/${started.requestId}/verify`, { webauthn: answer });
-  assert.equal(verified.status, 200, "the refused answer was not consumed");
-  const { code } = codeOf(verified.body.redirectUrl);
-
-  await setFlag(false);
-  const completeOff = await complete(app.baseUrl, p.app.token, code!, started.verifier);
-  assert.equal(completeOff.status, 404, JSON.stringify(completeOff.body));
-  assert.equal(completeOff.body.code, "not_enabled");
-  assert.equal((await requestRow(started.requestId)).status, "approved");
-  assert.equal((await family(p.app.familyId)).secondFactorVerifiedAt, null);
-  await setFlag(true);
-  assert.equal((await complete(app.baseUrl, p.app.token, code!, started.verifier)).status, 200, "the refused code was not used up");
 });
 
 test("someone else's passkey: another person's legacy passkey cannot answer the request", async ({ app, seed }) => {

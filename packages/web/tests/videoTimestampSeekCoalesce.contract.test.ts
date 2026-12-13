@@ -67,7 +67,8 @@ test("the mounted video preview coalesces timestamp jumps and cancels pending wo
     const pendingFrameId = [...frames.keys()][0];
     assert.notEqual(pendingFrameId, undefined);
     view.unmount();
-    assert.deepEqual(cancelled, [pendingFrameId]);
+    // The bar's time (raft-ui useVideoTime) cancels its idle frame handle, 0, on unmount: no frame of the jump's.
+    assert.deepEqual(cancelled.filter((frameId) => frameId !== 0), [pendingFrameId]);
     assert.equal(frames.size, 0);
     assert.equal(
       jumpToAnchor({ type: "video-timestamp", data: { time: 7 } }),

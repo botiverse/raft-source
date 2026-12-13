@@ -7,6 +7,7 @@ import { currentDate } from "@botiverse/raft-shared/src/agentCliSurface";
 import type { AgentContext } from "../../auth/env";
 import type { AgentManifestActionV1 } from "./manifestV1";
 import { resolveRaftHome } from "../../state/raftHome";
+import { oneLineValue } from "../../core/outsideText";
 
 export type InvocationTerminalStateV1 =
   | "dispatching"
@@ -134,7 +135,8 @@ function writeAtomic(filePath: string, record: InvocationRecordV1, exclusive: bo
       // The temporary file may already have been atomically renamed.
     }
     throw new InvocationStoreError(
-      `could not durably persist the invocation binding: ${(error as Error).message}`,
+      // The file system's words, with the state path in them: on one line.
+      `could not durably persist the invocation binding: ${oneLineValue((error as Error).message)}`,
       "INTEGRATION_RETRY_PERSISTENCE_REQUIRED",
     );
   }

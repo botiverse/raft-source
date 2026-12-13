@@ -305,10 +305,12 @@ export function withWindowsUserEnvironment(
   // environment read is recorded as a truncated timeout, not as a plain
   // failure; injected readers may still return bare scopes or null.
   const startedAt = process.hrtime.bigint();
-  const read = normalizeWindowsEnvironmentRead(reader(env, execFileSyncFn, warn));
+  const rawRead = reader(env, execFileSyncFn, warn);
+  const read = normalizeWindowsEnvironmentRead(rawRead);
+  const measuredMs = memoizedWindowsEnvElapsedMs(rawRead) ?? elapsedMs(startedAt);
   timing?.push({
     phase: "windows_environment",
-    ms: elapsedMs(startedAt),
+    ms: measuredMs,
     budgetMs: WINDOWS_ENVIRONMENT_READ_TIMEOUT_MS,
     outcome: read.scopes ? "ok" : (read.failure?.outcome ?? "spawn_error"),
     truncated: read.scopes ? false : (read.failure?.truncated ?? false),
@@ -316,6 +318,46 @@ export function withWindowsUserEnvironment(
   if (!read.scopes) return env;
 
   return mergeWindowsEnvironmentScopes(env, read.scopes);
+}
+
+const MEMOIZED_WINDOWS_ENV_ELAPSED_MS = Symbol("memoizedWindowsEnvElapsedMs");
+
+type MemoizedWindowsEnvironmentReadResult = WindowsEnvironmentReadResult & {
+  [MEMOIZED_WINDOWS_ENV_ELAPSED_MS]?: number;
+};
+
+function memoizedWindowsEnvElapsedMs(value: unknown): number | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const ms = (value as MemoizedWindowsEnvironmentReadResult)[MEMOIZED_WINDOWS_ENV_ELAPSED_MS];
+  return typeof ms === "number" ? ms : undefined;
+}
+
+function tagMemoizedWindowsEnvRead(
+  value: WindowsEnvironmentScopes | WindowsEnvironmentReadResult | null,
+  ms: number,
+): MemoizedWindowsEnvironmentReadResult {
+  return { ...normalizeWindowsEnvironmentRead(value), [MEMOIZED_WINDOWS_ENV_ELAPSED_MS]: ms };
+}
+
+/**
+ * Reuses one Machine/User environment read across the Windows lookups and
+ * candidate probes of a single resolution call (#proj-runtime:#149), without
+ * caching across separate starts or detection rounds.
+ */
+export function withMemoizedWindowsEnvironment(deps: ProbeDeps = {}): ProbeDeps {
+  if ((deps.platform ?? process.platform) !== "win32") return deps;
+  const baseReader = deps.windowsEnvironmentReaderFn ?? readWindowsMachineUserEnvironment;
+  let cached: MemoizedWindowsEnvironmentReadResult | undefined;
+  return {
+    ...deps,
+    windowsEnvironmentReaderFn: (env, execFileSyncFn, warn) => {
+      if (!cached) {
+        const startedAt = process.hrtime.bigint();
+        cached = tagMemoizedWindowsEnvRead(baseReader(env, execFileSyncFn, warn), elapsedMs(startedAt));
+      }
+      return cached;
+    },
+  };
 }
 
 /** Readers may return scopes (or null) directly; the default reader also says why it failed. */
@@ -581,22 +623,56 @@ export async function withWindowsUserEnvironmentAsync(
   const startedAt = process.hrtime.bigint();
   // An injected synchronous reader is honoured so one test double serves both
   // twins; otherwise the async reader runs the same PowerShell script.
-  const read = normalizeWindowsEnvironmentRead(
-    deps.windowsEnvironmentReaderAsyncFn
-      ? await deps.windowsEnvironmentReaderAsyncFn(env, runChild, warn, deps.signal)
-      : deps.windowsEnvironmentReaderFn
-        ? deps.windowsEnvironmentReaderFn(env, deps.execFileSyncFn ?? execFileSync, warn)
-        : await readWindowsMachineUserEnvironmentAsync(env, runChild, warn, deps.signal),
-  );
+  const rawRead = deps.windowsEnvironmentReaderAsyncFn
+    ? await deps.windowsEnvironmentReaderAsyncFn(env, runChild, warn, deps.signal)
+    : deps.windowsEnvironmentReaderFn
+      ? deps.windowsEnvironmentReaderFn(env, deps.execFileSyncFn ?? execFileSync, warn)
+      : await readWindowsMachineUserEnvironmentAsync(env, runChild, warn, deps.signal);
+  const read = normalizeWindowsEnvironmentRead(rawRead);
+  const measuredMs = memoizedWindowsEnvElapsedMs(rawRead) ?? elapsedMs(startedAt);
   timing?.push({
     phase: "windows_environment",
-    ms: elapsedMs(startedAt),
+    ms: measuredMs,
     budgetMs: WINDOWS_ENVIRONMENT_READ_TIMEOUT_MS,
     outcome: read.scopes ? "ok" : (read.failure?.outcome ?? "spawn_error"),
     truncated: read.scopes ? false : (read.failure?.truncated ?? false),
   });
   if (!read.scopes) return env;
   return mergeWindowsEnvironmentScopes(env, read.scopes);
+}
+
+/** Async twin of {@link withMemoizedWindowsEnvironment}: one Machine/User environment read per resolution call. */
+export function withMemoizedWindowsEnvironmentAsync(deps: ProbeDeps = {}): ProbeDeps {
+  if ((deps.platform ?? process.platform) !== "win32") return deps;
+  let cached: MemoizedWindowsEnvironmentReadResult | undefined;
+  let pending: Promise<MemoizedWindowsEnvironmentReadResult> | undefined;
+  return {
+    ...deps,
+    windowsEnvironmentReaderAsyncFn: async (env, runChild, warn, signal) => {
+      if (signal?.aborted) throw new ProbeChildError("probe aborted", { code: "ABORT_ERR" });
+      if (cached) return cached;
+      if (!pending) {
+        const startedAt = process.hrtime.bigint();
+        pending = (async () => {
+          try {
+            const result = deps.windowsEnvironmentReaderAsyncFn
+              ? await deps.windowsEnvironmentReaderAsyncFn(env, runChild, warn, signal)
+              : deps.windowsEnvironmentReaderFn
+                ? deps.windowsEnvironmentReaderFn(env, deps.execFileSyncFn ?? execFileSync, warn)
+                : await readWindowsMachineUserEnvironmentAsync(env, runChild, warn, signal);
+            const tagged = tagMemoizedWindowsEnvRead(result, elapsedMs(startedAt));
+            cached = tagged;
+            return tagged;
+          } finally {
+            pending = undefined;
+          }
+        })();
+      }
+      const resolved = await pending;
+      if (signal?.aborted) throw new ProbeChildError("probe aborted", { code: "ABORT_ERR" });
+      return resolved;
+    },
+  };
 }
 
 async function resolveCommandOnWindowsAsync(

@@ -21,6 +21,7 @@
 // PLAN_UPGRADE_CARD_CAPABILITY, or its agent's Computer is at or above the
 // version floor, whose CLI posts it but declares nothing), nor during the cooldown.
 
+import { oneLineValue } from "../lib/refusal";
 import { isStripeConfigured } from "./billingService";
 import { and, desc, eq, gt, isNull, sql } from "drizzle-orm";
 import {
@@ -225,7 +226,7 @@ export async function findServerAgentUpgradeCard(
  */
 export function agentUpgradeCardAlreadyOfferedRefusal(address: string | null): { error: string; suggestedNextAction: string } {
   const sentence = address
-    ? `An upgrade card for this limit was already offered on this server in the last ${AGENT_UPGRADE_CARD_SERVER_DEDUP_DAYS} days (${address}): don't offer another; tell the person the limit and point them to that card.`
+    ? `An upgrade card for this limit was already offered on this server in the last ${AGENT_UPGRADE_CARD_SERVER_DEDUP_DAYS} days (${oneLineValue(address)}): don't offer another; tell the person the limit and point them to that card.`
     : `An upgrade card for this limit was already offered on this server in the last ${AGENT_UPGRADE_CARD_SERVER_DEDUP_DAYS} days, in a conversation not everyone here can open: don't offer another; tell the person the limit and why, without a card, and that a server owner can upgrade in Settings → Plan & Billing.`;
   return { error: sentence, suggestedNextAction: sentence };
 }
@@ -289,13 +290,19 @@ const UPLOAD_GATE_LIMITS = {
  */
 export type UpgradeCardUploadSubject = "file" | "files" | "saved_file" | "image";
 
-/** Each subject's words: the lead, the pronoun Pro takes, what the agent says, and what the card's reason is about. */
+/** Each subject's words: the lead, the pronoun Pro takes, and what the agent says. */
 const UPLOAD_SUBJECT_WORDS = {
-  file: { lead: "The file was not uploaded", it: "it", say: "the file wasn't uploaded", purpose: "what the file is for" },
-  files: { lead: "The files were not stored", it: "them", say: "the files weren't stored", purpose: "what the files are for" },
-  saved_file: { lead: "The file was not saved", it: "it", say: "the file wasn't saved", purpose: "what the file is for" },
-  image: { lead: "The image was not stored", it: "it", say: "the image wasn't stored", purpose: "what the image is for" },
-} as const satisfies Record<UpgradeCardUploadSubject, { lead: string; it: string; say: string; purpose: string }>;
+  file: { lead: "The file was not uploaded", it: "it", say: "the file wasn't uploaded" },
+  files: { lead: "The files were not stored", it: "them", say: "the files weren't stored" },
+  saved_file: { lead: "The file was not saved", it: "it", say: "the file wasn't saved" },
+  image: { lead: "The image was not stored", it: "it", say: "the image wasn't stored" },
+} as const satisfies Record<UpgradeCardUploadSubject, { lead: string; it: string; say: string }>;
+
+/**
+ * The `reason` placeholder in every hint's card: what the agent writes there
+ * (the card itself states the limit and what Pro gives).
+ */
+const UPGRADE_CARD_REASON_PLACEHOLDER = "<one sentence: what they were trying to do, and what they can do without upgrading>";
 
 /** The delimiter `raft action prepare`'s own heredoc example uses (packages/cli action prepare). */
 const ACTION_HEREDOC_DELIMITER = "RAFTACTION";
@@ -330,7 +337,7 @@ function isUploadGate(gate: UpgradeGate): gate is keyof typeof UPLOAD_GATE_LIMIT
  * uploaded and why (`uploadSubject` names what else was refused, if not an
  * attachment's file), which the agent says in the conversation; then, where
  * suggesting Pro would help the person, a card it may offer, the `<…>`
- * replaced with what the file is for (whether someone asked for the file or
+ * replaced with what the person was trying to do (whether someone asked for the file or
  * the agent shares it unasked). Offering one is the agent's call: Raft never
  * requires payment, it suggests a person consider it (cindyz). Then the
  * command, a heredoc that runs once the agent writes the reason (unindented,
@@ -355,7 +362,7 @@ export async function agentSearchUpgradeCardHint(input: { serverId: string; clie
   const card = JSON.stringify({
     type: "plan:upgrade",
     gate: "history_30d",
-    reason: "<one sentence: why they need the older messages>",
+    reason: UPGRADE_CARD_REASON_PLACEHOLDER,
   });
   return `If someone asked you for these, you can offer an upgrade card in their conversation: pipe ${card} into raft action prepare --target "<their conversation>" (a heredoc, as with raft message send).`;
 }
@@ -385,10 +392,10 @@ export async function agentUpgradeCardHint(input: {
     const uploadCard = JSON.stringify({
       type: "plan:upgrade",
       gate: input.gate,
-      reason: `<one sentence: ${words.purpose}>`,
+      reason: UPGRADE_CARD_REASON_PLACEHOLDER,
     });
     return [
-      `${words.lead}: this server is on the Free plan and ${UPLOAD_GATE_LIMITS[input.gate]}. Pro would take ${words.it}. Say in the conversation that ${words.say} and why, then offer an upgrade card unless that is clearly out of place here (put ${words.purpose} in place of the <…>):`,
+      `${words.lead}: this server is on the Free plan and ${UPLOAD_GATE_LIMITS[input.gate]}. Pro would take ${words.it}. Say in the conversation that ${words.say} and why, then offer an upgrade card unless that is clearly out of place here (put your own sentence in place of the <…>):`,
       `raft action prepare --target "${input.target}" <<'${ACTION_HEREDOC_DELIMITER}'`,
       uploadCard,
       ACTION_HEREDOC_DELIMITER,
@@ -401,7 +408,7 @@ export async function agentUpgradeCardHint(input: {
   const card = JSON.stringify({
     type: "plan:upgrade",
     gate: input.gate,
-    reason: history ? "<one sentence: why they need the older messages>" : "<one sentence: why they need Pro>",
+    reason: UPGRADE_CARD_REASON_PLACEHOLDER,
   });
   return `${lead}, you can offer an upgrade card: pipe ${card} into raft action prepare --target "${input.target}" (a heredoc, as with raft message send).`;
 }

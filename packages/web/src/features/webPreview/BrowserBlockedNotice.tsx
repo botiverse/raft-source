@@ -9,7 +9,8 @@ import { mediaMessageId } from "./browserSitePermissions";
 import { useBrowserTabsStore } from "./browserTabsStore";
 import type { BrowserTab } from "./browserTabsStore";
 import { blockedAddressParts } from "./webPreviewAddress";
-import { openWebPreviewInNewTab } from "./webPreviewStore";
+import { openObject } from "../../workspace/openObject";
+import { openerTabOf } from "./pageOpener";
 
 /** The scheme of a refused link, for the notice's words ("mailto"), or "" where it has none. */
 function schemeOf(url: string): string {
@@ -53,13 +54,13 @@ export function BrowserBlockedNotice({ conversationId, tab, blocked }: { convers
   const pageUrl = tab.url ?? tab.askedUrl;
   const address = blocked.reason === "raft" || blocked.reason === "scheme" ? blockedAddressParts(blocked.url) : null;
   const openBlocked = useCallback(() => {
-    openWebPreviewInNewTab(blocked.url);
+    openObject({ kind: "page", url: blocked.url }, { from: "page", openerTab: openerTabOf(tab.id), pageAction: "openInBrowser" });
     dismiss();
-  }, [blocked.url, dismiss]);
+  }, [blocked.url, dismiss, tab.id]);
   const openPage = useCallback(() => {
-    if (pageUrl) openWebPreviewInNewTab(pageUrl);
+    if (pageUrl) openObject({ kind: "page", url: pageUrl }, { from: "page", openerTab: openerTabOf(tab.id), pageAction: "openInBrowser" });
     dismiss();
-  }, [dismiss, pageUrl]);
+  }, [dismiss, pageUrl, tab.id]);
   const words = blocked.reason === "raft"
     ? formatMessage({ id: "webPreview.blocked.raft" })
     : blocked.reason === "raft-sign-in"

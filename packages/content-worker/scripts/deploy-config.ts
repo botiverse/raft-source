@@ -119,6 +119,19 @@ function checkBase(base: Json): { d1: D1Database } {
   }
   if (base.workers_dev !== true) throw new Error("wrangler.jsonc must keep workers_dev: true (the issue route's host)");
   if (base.preview_urls !== false) throw new Error("wrangler.jsonc must keep preview_urls: false");
+  if ("observability" in base) {
+    const obs = base.observability as Json | null;
+    if (obs === null || typeof obs !== "object" || Array.isArray(obs))
+      throw new Error("wrangler.jsonc observability must be an object");
+    if (obs.enabled !== false)
+      throw new Error("wrangler.jsonc observability.enabled must be false (Cloudflare attaches request URL and ?ticket= to console logs)");
+    const logs = obs.logs as Json | null | undefined;
+    if (logs !== undefined && (logs === null || typeof logs !== "object" || Array.isArray(logs) || logs.enabled !== false))
+      throw new Error("wrangler.jsonc observability.logs.enabled must be false (Cloudflare attaches request URL and ?ticket= to console logs)");
+    const traces = obs.traces as Json | null | undefined;
+    if (traces !== undefined && (traces === null || typeof traces !== "object" || Array.isArray(traces) || traces.enabled !== false))
+      throw new Error("wrangler.jsonc observability.traces.enabled must be false (traces record subrequest URLs)");
+  }
   // An R2 binding can put, delete and list across its whole bucket: the Worker reads with a read-only token.
   if ("r2_buckets" in base) throw new Error("wrangler.jsonc must not bind an R2 bucket (the Worker reads R2 with a read-only token)");
   const d1 = base.d1_databases;

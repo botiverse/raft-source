@@ -28,7 +28,10 @@ import {
   agentReadinessChain,
   composeReadiness,
   composeReadinessAttention,
+  hydrateRuntimeConfig,
   isModelOfferedInClosedCatalog,
+  normalizeComputerReleaseVersion,
+  staticComputerFeatureRequirementForAgent,
   trimReadinessAttentionForViewer,
   type AgentActivity,
   type MachineRuntimeModelCatalog,
@@ -50,6 +53,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agentConfigChangeEvents, agents, computerOutageOccurrences, computerReadinessReports, computers, computerUpgradeRequests, machines, serverMembers, users } from "../db/schema";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
+import { builtInCatalogModelNeedingNewerComputer } from "./builtinModelCatalogCompatibility";
 import { computerOutageIsOpen } from "./computerOutageNotificationService";
 import { agentFindableBy, type AgentFinder } from "./agentMemberListPolicy";
 import { machineRuntimeModelCatalogService } from "./machineRuntimeModelCatalogService";
@@ -81,6 +85,12 @@ export interface ComputerServerFactInput {
   versionHeld: boolean;
   /** Raft Desktop's bundled Computer (installKind `electron`): its copy says to update Raft Desktop. */
   managedByDesktop: boolean;
+  /**
+   * The Computer's reported version (`computerVersion`, falling back to
+   * `daemonVersion`), used for shipped feature-version floors
+   * (`#proj-runtime:#150`). Null/absent when unknown (fails quiet).
+   */
+  computerVersion?: string | null;
   /**
    * The runtimes the Computer has, when its detection confirmed them
    * (`runtimeDetection.status === "complete"`); null otherwise. A Computer
@@ -233,6 +243,79 @@ export function agentModelUnavailableFact(
     since: catalogUpdatedAtMs,
     params: { model },
   };
+}
+
+/**
+ * #proj-runtime:#150 (cs70): derive a `computer_feature_too_old` readiness fact
+ * when an online Computer above the enforced floor (`!versionHeld`) is too old
+ * for the agent's configured runtime/model setting:
+ * 1. Shipped static feature floor (`antigravity` explicit model selection below
+ *    Computer `1.25.8`, #15445) -> `advisory` (agent still runs default model).
+ * 2. Dynamic Built-in catalog mismatch (`builtin` agent whose server-listed
+ *    model is absent from this older Computer's reported non-empty `builtin`
+ *    catalog, e.g. MiniMax-M4) -> `advisory` while a warm session is live,
+ *    `blocked` when cold (matching `model_unavailable`).
+ */
+export function agentComputerFeatureTooOldFact(
+  agent: ReadinessAgentInput,
+  computer: Pick<ComputerServerFactInput, "online" | "versionHeld" | "managedByDesktop" | "computerVersion" | "modelCatalog">,
+  nowMs: number,
+  options?: { hasLiveSession?: boolean },
+): ReadinessFact | null {
+  if (!computer.online || computer.versionHeld) return null;
+  const rawModel = typeof agent.model === "string" ? agent.model : "";
+  const trimmedModel = rawModel.trim();
+  if (!trimmedModel) return null;
+
+  const staticGap = staticComputerFeatureRequirementForAgent({
+    runtime: agent.runtime,
+    model: trimmedModel,
+    computerVersion: computer.computerVersion,
+  });
+  if (staticGap) {
+    return {
+      resource: { kind: "model", key: agentLoginKey(agent), model: rawModel },
+      code: "computer_feature_too_old",
+      behaviour: "advisory",
+      since: nowMs,
+      params: {
+        featureKind: staticGap.featureKind,
+        runtime: agent.runtime,
+        model: trimmedModel,
+        minVersion: staticGap.minVersion,
+        currentVersion: staticGap.currentVersion,
+        managedByDesktop: computer.managedByDesktop,
+      },
+    };
+  }
+
+  if (agent.runtime === "builtin") {
+    const slice = computer.modelCatalog?.runtimes?.builtin;
+    if (!slice || slice.models.length === 0) return null;
+    const supportedModelIds = new Set(slice.models.map((entry) => entry.id));
+    const missingCatalogModel = builtInCatalogModelNeedingNewerComputer(
+      hydrateRuntimeConfig(agent),
+      supportedModelIds,
+    );
+    if (missingCatalogModel) {
+      return {
+        resource: { kind: "model", key: agentLoginKey(agent), model: rawModel },
+        code: "computer_feature_too_old",
+        behaviour: options?.hasLiveSession ? "advisory" : "blocked",
+        since: parseTimestampMs(slice.updatedAt) ?? nowMs,
+        params: {
+          featureKind: "builtin_catalog_model",
+          runtime: "builtin",
+          model: missingCatalogModel,
+          minVersion: null,
+          currentVersion: normalizeComputerReleaseVersion(computer.computerVersion),
+          managedByDesktop: computer.managedByDesktop,
+        },
+      };
+    }
+  }
+
+  return null;
 }
 
 /** The login an agent depends on: its Computer's machine login for its runtime, else its own (the daemon's rule). */
@@ -447,6 +530,7 @@ export async function loadComputerReadinessInputs(
     getMachineStatus(machineId: string): Promise<"online" | "offline">;
     getMachineRuntimeDetection(machineId: string): Promise<{ status: string } | null>;
     isMachineAgentWorkHeld(machineId: string): Promise<boolean>;
+    getMachineComputerVersion?(machineId: string): Promise<string | null>;
     machineCapabilityIfKnown?(machineId: string, capability: string): Promise<boolean | null>;
   },
   versionHeld?: ReadonlySet<string>,
@@ -464,6 +548,8 @@ export async function loadComputerReadinessInputs(
       lastHeartbeat: machines.lastHeartbeat,
       runtimes: machines.runtimes,
       installKind: machines.installKind,
+      computerVersion: machines.computerVersion,
+      daemonVersion: machines.daemonVersion,
     }).from(machines).where(inArray(machines.id, ids)),
     loadRuntimeReadinessFacts(ids, executor),
     executor.select({ machineId: computers.machineId }).from(computers)
@@ -495,11 +581,14 @@ export async function loadComputerReadinessInputs(
   const managed = new Set(managedRows.map((row) => row.machineId));
   const outages = new Map(outageRows.map((row) => [row.machineId, { state: row.state as "pending" | "notified", sinceMs: row.firstOfflineAt.getTime() }]));
   await mapWithConcurrency(rows, 16, async (row) => {
-    const [status, detection, held, modelCatalog, piSdkCapable] = await Promise.all([
+    const [status, detection, held, modelCatalog, liveComputerVersion, piSdkCapable] = await Promise.all([
       orchestrator.getMachineStatus(row.id),
       orchestrator.getMachineRuntimeDetection(row.id).catch(() => null),
       versionHeld ? Promise.resolve(versionHeld.has(row.id)) : orchestrator.isMachineAgentWorkHeld(row.id).catch(() => false),
       machineRuntimeModelCatalogService.read(row.id).catch(() => null),
+      orchestrator.getMachineComputerVersion
+        ? orchestrator.getMachineComputerVersion(row.id).catch(() => null)
+        : Promise.resolve(null),
       Array.isArray(row.runtimes) && row.runtimes.includes("pi") && !row.runtimes.includes("pi-sdk") && orchestrator.machineCapabilityIfKnown
         ? orchestrator.machineCapabilityIfKnown(row.id, DAEMON_CAPABILITY_RUNTIME_PI_SDK).catch(() => null)
         : Promise.resolve(null),
@@ -516,6 +605,7 @@ export async function loadComputerReadinessInputs(
         managed: managed.has(row.id),
         versionHeld: held,
         managedByDesktop: row.installKind === "electron",
+        computerVersion: liveComputerVersion?.trim() || row.computerVersion?.trim() || row.daemonVersion?.trim() || null,
         confirmedRuntimes,
         modelCatalog,
       },
@@ -591,13 +681,17 @@ export function agentReadinessForViewer(
   options?: { hasLiveSession?: boolean },
 ): Readiness {
   const modelFact = agentModelUnavailableFact(agent, computer.server, options);
+  const featureFloorFact = agentComputerFeatureTooOldFact(agent, computer.server, nowMs, options);
   const facts = [
     ...serverFactsForComputer(computer.server, [agent.runtime], nowMs),
     ...(modelFact ? [modelFact] : []),
+    ...(featureFloorFact ? [featureFloorFact] : []),
     ...computer.daemonFacts,
   ];
   const composed = composeAgentReadiness(agent, facts, nowMs);
-  const readiness = composed.state === "blocked" || composed.state === "waiting" ? withActorName(composed, viewer, computer.ownerName, agentOwnerName) : composed;
+  const readiness = composed.state === "blocked" || composed.state === "waiting" || composed.state === "advisory"
+    ? withActorName(composed, viewer, computer.ownerName, agentOwnerName)
+    : composed;
   const agentOwnerUserId = readinessAgentOwnerUserId(agent);
   return trimReadinessForViewer(readiness, canSeeReadinessReason({
     viewerUserId: viewer.userId,
@@ -681,8 +775,11 @@ export function computerAttentionForViewer(
 ): ReadinessAttention {
   const modelFacts: ReadinessFact[] = [];
   for (const agent of computerAgents) {
-    const fact = agentModelUnavailableFact(agent, computer.server, { hasLiveSession: liveAgentIds?.has(agent.id) === true });
+    const hasLiveSession = liveAgentIds?.has(agent.id) === true;
+    const fact = agentModelUnavailableFact(agent, computer.server, { hasLiveSession });
     if (fact) modelFacts.push(fact);
+    const featureFact = agentComputerFeatureTooOldFact(agent, computer.server, nowMs, { hasLiveSession });
+    if (featureFact) modelFacts.push(featureFact);
   }
   const facts = [...serverFactsForComputer(computer.server, computerAgents.map((agent) => agent.runtime), nowMs), ...modelFacts, ...computer.daemonFacts];
   const attention = composeReadinessAttention({

@@ -4,7 +4,7 @@ import { and, eq } from "drizzle-orm";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
 import { getDb } from "../db/index";
-import { integrationAuditEvents, oauthClients, users } from "../db/schema";
+import { integrationAuditEvents, oauthClients, servers, users } from "../db/schema";
 import { createServer } from "../services/serverService";
 import { createOAuthClient } from "../services/oauthService";
 
@@ -30,6 +30,7 @@ async function seedUser(label: string) {
 test("a pending publish request can be withdrawn back to private; nothing else can be", async ({ app }) => {
   const owner = await seedUser("withdraw-owner");
   const server = await createServer("Publisher", `withdraw-${randomUUID().slice(0, 8)}`, owner.id);
+  await getDb().update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id)); // A paid plan asks for a Marketplace listing (#proj-apps:#156).
   const { client, clientSecret } = await createOAuthClient({
     serverId: server.id,
     createdByUserId: owner.id,

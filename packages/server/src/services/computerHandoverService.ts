@@ -55,7 +55,7 @@ import { agentCredentials, computerAttacherHandovers, computers, deviceLoginGran
 import { actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { computerActorAllowed } from "./computerControlAuthorization";
-import { generateComputerApiKeyMaterial, roleMayAttachComputer } from "./computerCredentialService";
+import { computerApiKeyFingerprint, generateComputerApiKeyMaterial, roleMayAttachComputer } from "./computerCredentialService";
 import { RUNNER_CREDENTIAL_RENEW_OVERLAP_MS } from "./agentCredentialService";
 import { findPendingAccountDeletion } from "./accountDeletion/requests";
 import { clearAuthCache } from "./machineService";
@@ -912,6 +912,14 @@ export async function finishComputerHandoverAccept(result: Extract<HandoverAccep
   if (result.legacyKeyRetired) clearAuthCache(result.machineId);
   await dropMachineConnectionEverywhere(result.machineId, "credential_rotated").catch((err: unknown) => {
     console.error("[computer-handover] connection drop after accept failed:", serializeErrorForLog(err));
+  });
+  // The Computer's own key was replaced in place: the socket it opened goes
+  // too (`credential_rotated` reaches a legacy connection only); one the new
+  // key already opened stays.
+  await dropMachineConnectionEverywhere(result.machineId, "computer_key_rotated", {
+    keepComputerKeyFingerprint: computerApiKeyFingerprint(result.apiKey),
+  }).catch((err: unknown) => {
+    console.error("[computer-handover] Computer connection drop after accept failed:", serializeErrorForLog(err));
   });
   addTraceEvent("computer.handover_accepted", {
     handover_id: result.handover.id,

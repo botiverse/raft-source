@@ -19,6 +19,14 @@
       "types": "./src/displayLocales.ts",
       "default": "./src/displayLocales.ts"
     },
+    "./src/composerSuggestionSearch": {
+      "types": "./src/composerSuggestionSearch.ts",
+      "default": "./src/composerSuggestionSearch.ts"
+    },
+    "./src/searchEntityRanking": {
+      "types": "./src/searchEntityRanking.ts",
+      "default": "./src/searchEntityRanking.ts"
+    },
     "./src/settingsSearch": {
       "types": "./src/settingsSearch.ts",
       "default": "./src/settingsSearch.ts"
@@ -131,6 +139,10 @@
       "types": "./src/agentCliSurface.ts",
       "default": "./src/agentCliSurface.ts"
     },
+    "./src/primaryUnavailable": {
+      "types": "./src/primaryUnavailable.ts",
+      "default": "./src/primaryUnavailable.ts"
+    },
     "./src/manualRecoverySnapshot": {
       "types": "./src/manualRecoverySnapshot.ts",
       "default": "./src/manualRecoverySnapshot.ts"
@@ -203,6 +215,14 @@
       "types": "./src/artifactContentTicket.ts",
       "default": "./src/artifactContentTicket.ts"
     },
+    "./src/mediaSignedUrl": {
+      "types": "./src/mediaSignedUrl.ts",
+      "default": "./src/mediaSignedUrl.ts"
+    },
+    "./src/r2Read": {
+      "types": "./src/r2Read.ts",
+      "default": "./src/r2Read.ts"
+    },
     "./src/artifactFiles": {
       "types": "./src/artifactFiles.ts",
       "default": "./src/artifactFiles.ts"
@@ -271,6 +291,10 @@
       "types": "./src/noProxy.ts",
       "default": "./src/noProxy.ts"
     },
+    "./src/publicNetworkAddress": {
+      "types": "./src/publicNetworkAddress.ts",
+      "default": "./src/publicNetworkAddress.ts"
+    },
     "./src/agentLeftovers": {
       "types": "./src/agentLeftovers.ts",
       "default": "./src/agentLeftovers.ts"
@@ -310,6 +334,8 @@
     "./src/testVectors/messageRepliesDiscussionGraph.vectors.json": "./src/testVectors/messageRepliesDiscussionGraph.vectors.json",
     "./src/testVectors/threadRepliesReadModel.vectors.json": "./src/testVectors/threadRepliesReadModel.vectors.json",
     "./src/testVectors/appObjectKeys.vectors.json": "./src/testVectors/appObjectKeys.vectors.json",
+    "./src/testVectors/voiceDictationClientPolicy.vectors.json": "./src/testVectors/voiceDictationClientPolicy.vectors.json",
+    "./src/testVectors/voiceDictationDictionaryDiff.vectors.json": "./src/testVectors/voiceDictationDictionaryDiff.vectors.json",
     "./assets/pixelAvatars.json": "./assets/pixelAvatars.json",
     "./assets/humanAvatarLayers.json": "./assets/humanAvatarLayers.json",
     "./src/settingsSearch.v1.json": "./src/settingsSearch.v1.json",
@@ -349,6 +375,14 @@
     "./src/runtimeConfigEngine": {
       "types": "./src/runtimeConfigEngine.ts",
       "default": "./src/runtimeConfigEngine.ts"
+    },
+    "./src/voiceDictationPolicy": {
+      "types": "./src/voiceDictationPolicy.ts",
+      "default": "./src/voiceDictationPolicy.ts"
+    },
+    "./src/voiceDictationDictionary": {
+      "types": "./src/voiceDictationDictionary.ts",
+      "default": "./src/voiceDictationDictionary.ts"
     }
   },
   "scripts": {
@@ -359,7 +393,9 @@
     "check:openapi-consumer": "tsrs --noEmit --project tsconfig.openapi.json",
     "test:attachment-upload-contract": "vitest run src/attachmentUploadContract.test.ts",
     "test:read-state-contract": "vitest run src/readStateContract.test.ts",
-    "check:openapi": "pnpm check:openapi-fresh && pnpm check:openapi-deterministic && pnpm lint:openapi && pnpm check:openapi-consumer && pnpm test:attachment-upload-contract && pnpm test:read-state-contract",
+    "test:voice-dictation-contract": "vitest run src/voiceDictationContract.test.ts",
+    "test:agent-codex-realtime-contract": "vitest run src/agentCodexRealtimeContract.test.ts",
+    "check:openapi": "pnpm check:openapi-fresh && pnpm check:openapi-deterministic && pnpm lint:openapi && pnpm check:openapi-consumer && pnpm test:attachment-upload-contract && pnpm test:read-state-contract && pnpm test:voice-dictation-contract && pnpm test:agent-codex-realtime-contract",
     "generate:confusables": "node --import @oxc-node/core/register scripts/generate-confusables.ts",
     "generate:runtime-provider-display-names": "node --import @oxc-node/core/register scripts/generate-runtime-provider-display-names.ts",
     "check:runtime-provider-display-names-fresh": "pnpm generate:runtime-provider-display-names && git diff --exit-code src/generated/runtimeProviderDisplayNames.ts",
@@ -399,7 +435,7 @@
     "micromark-util-types": "2.0.2",
     "openapi-typescript": "7.13.0",
     "typescript": "^6.0.3",
-    "vitest": "^5.0.3",
+    "vitest": "^5.1.2",
     "zod-openapi": "6.0.0"
   }
 }

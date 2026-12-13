@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { isWorkerLaunchId, WORKER_FOLLOW_MAX_ITEMS, type AgentMessage, type WorkerFollowedItemLast, type WorkerLastStep, type WorkerWorkState } from "@botiverse/raft-shared";
 import { agentStateFile, readPlainSmallFile } from "../agentStateFiles";
-import { DelegationTable, parseAppItemTarget, type AppItemTarget, type Delegation, type DelegationObject, type TaskTarget, type ThreadTarget } from "./delegationTable";
+import { DelegationTable, objectName, parseAppItemTarget, parseDelegationObject, sourceThreadName, type AppItemTarget, type Delegation, type DelegationObject, type TaskTarget, type ThreadTarget } from "./delegationTable";
 import { parseWorkerName } from "./workerIdentity";
 import { WORK_STATE_GIT_DIRS_MAX } from "./workerWorkState";
 
@@ -339,6 +339,42 @@ test("the one-holding view's unfinished messages are in seq order across holding
     const [left] = new DelegationTable(d.dir).leftovers();
     assert.deepEqual(left!.delegations.map((each) => each.worker), [w("w1"), w("w2")]);
     assert.deepEqual(left!.holdingless.map((record) => [record.worker, record.gitDirs, record.endReport, record.launchId]), [[w("w3"), [path.join(d.dir, "repo")], report, LAUNCH]]);
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("a conversation keeps the spelling it was given (#Eng-Ops:#7): shown as given, looked up without case; the file keeps it, and a record without it shows its key", () => {
+  const d = dirs();
+  try {
+    const parsed = parseDelegationObject({ target: "#Eng-Ops:#7", taskSourceMessageId: "AAAA1111-0000" });
+    assert.deepEqual(parsed, { ok: true, object: { kind: "task", target: "#eng-ops:#7", sourceThread: "#eng-ops:aaaa1111", sourceThreadName: "#Eng-Ops:aaaa1111", name: "#Eng-Ops:#7" } });
+    const thread = parseDelegationObject({ target: "#Eng-Ops:Bbbb0001" });
+    assert.deepEqual(thread, { ok: true, object: { kind: "thread", target: "#eng-ops:bbbb0001", name: "#Eng-Ops:bbbb0001" } });
+    // A lower-case name is its key: nothing beside it (the record stays as before).
+    assert.deepEqual(parseDelegationObject({ target: "#general:#7", taskSourceMessageId: null }), { ok: true, object: { kind: "task", target: "#general:#7", sourceThread: null } });
+    if (!parsed.ok) throw new Error("parsed");
+    const table = new DelegationTable(d.dir);
+    table.add(AGENT, { worker: w("w1"), object: parsed.object, since: SINCE });
+    for (const spelling of ["#Eng-Ops:#7", "#eng-ops:#7", "#ENG-OPS:#7"]) assert.equal(table.holderOf(AGENT, spelling), w("w1"), spelling);
+    assert.equal(objectName(table.list(AGENT)[0]!.object), "#Eng-Ops:#7");
+    const conflict = table.conflictWith(AGENT, { kind: "task", target: "#eng-ops:#7" as TaskTarget, sourceThread: null });
+    assert.deepEqual([conflict?.heldObject, conflict?.collides], ["#Eng-Ops:#7", "#Eng-Ops:#7"], "one conversation: \"is with\", as named");
+    // The next start reads it back, name and all.
+    const [left] = new DelegationTable(d.dir).leftovers();
+    assert.equal(objectName(left!.delegations[0]!.object), "#Eng-Ops:#7");
+    assert.equal(left!.delegations[0]!.object.target, "#eng-ops:#7");
+    assert.equal(sourceThreadName(left!.delegations[0]!.object), "#Eng-Ops:aaaa1111", "its source thread as spelled");
+    assert.equal(left!.delegations[0]!.object.kind === "task" ? left!.delegations[0]!.object.sourceThread : null, "#eng-ops:aaaa1111", "keyed without case");
+    // A record written before names were kept, and one whose name is not its key's: each shows its key.
+    writeFileSync(d.file, JSON.stringify({ v: 2, delegations: [
+      { worker: "w1", object: { kind: "task", target: "#eng-ops:#7", sourceThread: "#eng-ops:aaaa1111" } },
+      { worker: "w2", object: { kind: "thread", target: "#eng-ops:bbbb0001", name: "#Other:Bbbb0001" } },
+      { worker: "w3", object: { kind: "task", target: "#eng-ops:#8", sourceThread: "#eng-ops:aaaa1111", sourceThreadName: "#Other:aaaa1111" } },
+    ] }));
+    const [old] = new DelegationTable(d.dir).leftovers();
+    assert.deepEqual(old!.delegations.map((each) => objectName(each.object)), ["#eng-ops:#7", "#eng-ops:bbbb0001", "#eng-ops:#8"]);
+    assert.deepEqual(old!.delegations.map((each) => sourceThreadName(each.object)), ["#eng-ops:aaaa1111", null, "#eng-ops:aaaa1111"], "a source thread without its spelling, or with another key's, shows its key");
   } finally {
     d.cleanup();
   }

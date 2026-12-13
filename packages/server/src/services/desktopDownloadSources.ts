@@ -1,4 +1,4 @@
-// The Mac download's source token (#proj-analytics:#52, Tenny 2026-11-23).
+// The desktop download's source token (#proj-analytics:#52, Tenny 2026-11-23; Windows #65).
 //
 // macOS keeps no download link on the app a person copies out of a dmg (Chrome
 // writes none to the quarantine table), and reading the dmg file's own
@@ -6,7 +6,10 @@
 // can see without touching any file is the mounted image's file name
 // (`hdiutil info`). So the download redirect names the dmg after a token,
 // Hands puts it in `Content-Disposition` (`?name=`), and the app asks
-// GET /api/desktop-download/source/<token> for the values.
+// GET /api/desktop-download/source/<token> for the values. The Windows
+// installer is named the same way (#proj-analytics:#65): the browser records
+// Hands' signed R2 address, not the link, and the installer leaves the app
+// only its own path.
 //
 // The token is a hash of the cleaned values (parseSignupCampaign): the same
 // link always gives the same token, so a token names a campaign, never a

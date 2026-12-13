@@ -5,7 +5,9 @@
  * Explicit `login start` / `login wait` are the browser flow: `start` asks
  * the server for an `agent_key` grant, a person approves it and picks the
  * agent, and `wait` saves the `sk_agent_*` the token poll returns, then has
- * the key the profile held before revoke itself. No user session is
+ * the key the profile held before revoke itself. `--agent` is optional there:
+ * without it the profile is named after the picked agent, and a profile of
+ * that name held by another agent or server is never overwritten. No user session is
  * requested or kept on that path. `raft agent logout` (logout.ts) revokes the
  * profile's key the same way and removes the file.
  * `login status` verifies an existing profile. Subsequent commands select
@@ -27,11 +29,13 @@ import {
   DeviceCodeLoginError,
   describeDeviceCodeLoginError,
   pollAgentKey,
+  type AgentKeyCredential,
   type AgentKeyGrantRequest,
   type AgentKeyTokenResult,
   type DeviceAuthorization,
 } from "../../agentLogin/deviceAuthClient";
 import { resolveProfileDir } from "../../auth/env";
+import { forgetCredentialRefusal } from "../../state/credentialRefusalMemory";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandContext, CommandRuntimeOptions } from "../../core/context";
 import { cliError, listedCliErrorCode, serverRefusalCode } from "../../core/errors";
@@ -51,11 +55,14 @@ import {
   type PreviousKeyOutcome,
 } from "./_format";
 import { selfRevokeAgentKey } from "../../agentLogin/selfRevoke";
+import { agentLoginClaimCommand } from "./loginClaim";
+import { foldAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
+import { outside, outsideOneLine, outsidePath } from "../../core/outsideText";
 
 // Re-export for existing test imports; canonical home is agent/_format.ts.
 export { formatAuthorizedLoginReport } from "./_format";
 
-interface AgentCredentialResponse {
+export interface AgentCredentialResponse {
   credentialId: string;
   apiKey: string;
   scopes: string[];
@@ -73,7 +80,8 @@ interface MintErrorDetail {
 
 interface BaseLoginOptions {
   server: string;
-  agent: string;
+  /** Required for a token login and `status`; optional for `start` / `wait` (the user picks on the page). */
+  agent?: string;
   profileSlug?: string;
   profileDir?: string;
 }
@@ -91,6 +99,11 @@ const AGENT_OPTION = {
   flags: "--agent <agentId>",
   description: "Agent id to log in as",
 } as const;
+const AGENT_PICK_OPTION = {
+  flags: "--agent <agentId>",
+  description:
+    "Agent id to log in as (optional: without it the user picks the agent on the approval page and the profile is named after that agent)",
+} as const;
 const CLIENT_NAME_OPTION = {
   flags: "--client-name <label>",
   description: "Human-readable label shown on the web approval page",
@@ -98,7 +111,7 @@ const CLIENT_NAME_OPTION = {
 const PROFILE_SLUG_OPTION = {
   flags: "--profile-slug <slug>",
   description:
-    "Slug to save the new profile under (defaults to the agent id). Distinct from root `raft --profile`, which selects an existing profile to use.",
+    "Slug to save the new profile under (defaults to the agent id, or the picked agent's id). Distinct from root `raft --profile`, which selects an existing profile to use.",
 } as const;
 const PROFILE_DIR_OPTION = {
   flags: "--profile-dir <path>",
@@ -121,7 +134,7 @@ const DEVICE_CODE_OPTION = {
  * sees the flag wherever the user wrote it. Same root-shadow class as the
  * `--profile` contract pinned in login.test.ts — one level down.
  */
-function mergeParentLoginOpts<T extends object>(options: T, command?: Command): T {
+export function mergeParentLoginOpts<T extends object>(options: T, command?: Command): T {
   if (command && typeof command.optsWithGlobals === "function") {
     return { ...command.optsWithGlobals(), ...options } as T;
   }
@@ -151,8 +164,8 @@ Token input:
       PROFILE_DIR_OPTION,
     ],
   },
-  async (ctx, options: BaseLoginOptions & { clientName?: string }) => {
-    validateServerAgent(options);
+  async (ctx, rawOptions: BaseLoginOptions & { clientName?: string }) => {
+    const options = { ...rawOptions, agent: requireServerAgent(rawOptions) };
     const paths = resolveProfilePaths(options);
 
     // Idempotency: re-running login on an existing profile verifies the
@@ -228,12 +241,15 @@ export const agentLoginStartCommand = defineCommand(
     name: "start",
     description:
       "Ask for an agent key through browser approval and print the handoff, then exit (does not wait for approval).",
-    options: [SERVER_OPTION, AGENT_OPTION, CLIENT_NAME_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
+    options: [SERVER_OPTION, AGENT_PICK_OPTION, CLIENT_NAME_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
   },
   async (ctx, rawOptions: BaseLoginOptions & { clientName?: string }, command?: Command) => {
     const options = mergeParentLoginOpts(rawOptions, command);
-    validateServerAgent(options);
-    const paths = resolveProfilePaths(options);
+    validateServerOptionalAgent(options);
+    // Without --agent (and --profile-slug) the profile is named after the
+    // agent the user picks, known only once `wait` has the key.
+    const named = options.agent ?? options.profileSlug;
+    const paths = named ? resolveProfilePaths({ ...options, agent: named }) : null;
 
     let authorization: DeviceAuthorization;
     try {
@@ -259,21 +275,20 @@ export const agentLoginWaitCommand = defineCommand(
     name: "wait",
     description:
       "Wait for the user to approve a `login start` request, then save the agent key it gives.",
-    options: [SERVER_OPTION, AGENT_OPTION, DEVICE_CODE_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
+    options: [SERVER_OPTION, AGENT_PICK_OPTION, DEVICE_CODE_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
   },
   async (ctx, rawOptions: BaseLoginOptions & { deviceCode: string }, command?: Command) => {
-    const options = mergeParentLoginOpts(rawOptions, command);
-    validateServerAgent(options);
-    if (!options.deviceCode?.trim()) {
+    const asked = mergeParentLoginOpts(rawOptions, command);
+    validateServerOptionalAgent(asked);
+    if (!asked.deviceCode?.trim()) {
       throw cliError("INVALID_ARG", "--device-code is required (the value printed by `raft agent login start`).");
     }
-    const paths = resolveProfilePaths(options);
 
     let answer: AgentKeyTokenResult;
     try {
       answer = await pollAgentKey({
-        serverUrl: options.server,
-        deviceCode: options.deviceCode,
+        serverUrl: asked.server,
+        deviceCode: asked.deviceCode,
         pollIntervalMs: 5000,
         deadlineMs: Date.now() + WAIT_MAX_POLL_MS,
       });
@@ -287,22 +302,47 @@ export const agentLoginWaitCommand = defineCommand(
       // profile's key), then drop it. It is never written or signed out on
       // the server: revoking it revokes the credential it just minted
       // (server deviceSessionKeys.ts).
-      await mintAndPersist(ctx, options, answer.session.accessToken, paths);
+      if (!asked.agent) {
+        // Such a server cannot let the person pick: nothing to mint for.
+        throw cliError(
+          undefined,
+          "This server is older than agent-key approval, so the user could not pick the agent on the page. Nothing was saved.",
+          { suggestedNextAction: `Get the agent's id from its External setup card in Raft, then run \`raft agent login start --server ${asked.server} --agent <id>\`.` },
+        );
+      }
+      const options = { ...asked, agent: asked.agent };
+      await mintAndPersist(ctx, options, answer.session.accessToken, resolveProfilePaths(options));
       return;
     }
 
     const { credential } = answer;
+    const agentName = foldAgentOneLineText(credential.agentName);
+    // The server's agent id may become the profile's slug (a path) and is
+    // printed in commands: only an id is taken.
+    if (!UUID_RE.test(credential.agentId)) {
+      const newKey = await revokeNewKey(ctx, asked.server, credential);
+      throw cliError(undefined, `The server's answer did not name a valid agent id, so the key was not saved. ${newKey}`);
+    }
+    // Without --agent the key is for the agent the user picked, and the
+    // profile is named after it unless --profile-slug named one.
+    const options = { ...asked, agent: asked.agent ?? credential.agentId };
+    const paths = resolveProfilePaths(options);
     // The person picks the agent on the approval page; `--agent` only asks.
-    // A key for another agent never lands in this profile.
+    // A key for another agent never lands in this profile, and revokes itself.
     if (credential.agentId.toLowerCase() !== options.agent.toLowerCase()) {
+      const newKey = await revokeNewKey(ctx, options.server, credential);
       throw cliError(
         undefined,
-        `The approval gave a key for a different agent ('${credential.agentName}'), not ${options.agent}. The profile was not changed.`,
+        `The approval gave a key for a different agent ('${agentName}'), not ${options.agent}. The profile was not changed. ${newKey}`,
         {
-          suggestedNextAction: `Ask the user to revoke the new key in the token list on the External setup card of '${credential.agentName}', then run \`${startCommandLine(options, paths)}\` and have them pick agent ${options.agent} on the approval page.`,
+          suggestedNextAction: `Run \`${startCommandLine(options, paths)}\` and have the user pick agent ${options.agent} on the approval page.`,
         },
       );
     }
+    // Never overwrite a profile that belongs to another agent or server
+    // (#wg-device-auth:#1), with or without --agent.
+    const holder = await profileHeldByAnother(paths.credentialPath, options);
+    if (holder) await refuseProfileHeldByAnother(ctx, options, credential, paths, holder);
     // The grant cannot rotate. Once the new key is saved, the key this
     // profile held revokes itself (it is the bearer, so only it can end);
     // the report says once what became of it. A failed revoke never fails
@@ -334,18 +374,18 @@ export const agentLoginWaitCommand = defineCommand(
  * it is a UUID (the server refuses anything else); the approval page shows
  * the machine fields as this machine's own account of itself.
  */
-function agentKeyGrantRequest(options: { agent: string; clientName?: string }): AgentKeyGrantRequest {
+function agentKeyGrantRequest(options: { agent?: string; clientName?: string }): AgentKeyGrantRequest {
   const label = (value: string): string | null => value.trim().slice(0, 200) || null;
   return {
     kind: "agent_key",
     machineName: label(options.clientName ?? "") ?? DEFAULT_DEVICE_LOGIN_CLIENT_NAME,
     hostname: label(osHostname()),
     os: process.platform === "darwin" ? "macOS" : process.platform === "win32" ? "Windows" : process.platform === "linux" ? "Linux" : process.platform,
-    ...(UUID_RE.test(options.agent) ? { agentId: options.agent } : {}),
+    ...(options.agent && UUID_RE.test(options.agent) ? { agentId: options.agent } : {}),
   };
 }
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 // ---------------------------------------------------------------------------
 // `raft agent login status` — classify the existing profile credential
@@ -358,8 +398,8 @@ export const agentLoginStatusCommand = defineCommand(
     options: [SERVER_OPTION, AGENT_OPTION, PROFILE_SLUG_OPTION, PROFILE_DIR_OPTION],
   },
   async (ctx, rawOptions: BaseLoginOptions, command?: Command) => {
-    const options = mergeParentLoginOpts(rawOptions, command);
-    validateServerAgent(options);
+    const merged = mergeParentLoginOpts(rawOptions, command);
+    const options = { ...merged, agent: requireServerAgent(merged) };
     const paths = resolveProfilePaths(options);
 
     if (!(await profileFileExists(paths.credentialPath))) {
@@ -381,30 +421,110 @@ export function registerAgentLoginCommand(parent: Command, runtimeOptions: Comma
   registerCliCommand(loginCmd, agentLoginStartCommand, runtimeOptions);
   registerCliCommand(loginCmd, agentLoginWaitCommand, runtimeOptions);
   registerCliCommand(loginCmd, agentLoginStatusCommand, runtimeOptions);
+  registerCliCommand(loginCmd, agentLoginClaimCommand, runtimeOptions);
 }
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
 
-function validateServerAgent(options: { server: string; agent: string }): void {
+/** The next step when the agent id is unknown or wrong: let the user pick it on the approval page. */
+function pickAgentHint(server: string): string {
+  return `Leave out --agent and run \`raft agent login start --server ${server}\`: the user picks the agent on the approval page, and the profile is saved under that agent's id.`;
+}
+
+/** `start` / `wait`: --server required; --agent optional, but checked when given. */
+function validateServerOptionalAgent(options: { server: string; agent?: string }): void {
   if (!options.server?.trim()) {
     throw cliError("INVALID_ARG", "--server is required");
   }
-  if (!options.agent?.trim()) {
-    throw cliError(undefined, "--agent must not be empty.");
+  if (options.agent === undefined) return;
+  if (!options.agent.trim()) {
+    throw cliError(undefined, "--agent must not be empty.", { suggestedNextAction: pickAgentHint(options.server) });
   }
   // Catches the most common operator confusion (passing a handle / channel
   // name / URL where the server expects an agent id) before any browser step.
   const invalidShape = describeInvalidAgentIdShape(options.agent);
   if (invalidShape) {
-    throw cliError(undefined, invalidShape, {
-      suggestedNextAction: `Run \`raft agent list --server ${options.server}\` to see valid agent ids, then rerun login with --agent <id>.`,
-    });
+    throw cliError(undefined, invalidShape, { suggestedNextAction: pickAgentHint(options.server) });
   }
 }
 
-function resolveProfilePaths(options: BaseLoginOptions): ProfilePaths {
+/** A token login and `status`: --server and --agent are both required. */
+function requireServerAgent(options: { server: string; agent?: string }): string {
+  validateServerOptionalAgent(options);
+  if (options.agent === undefined) {
+    throw cliError(undefined, "--agent <agentId> is required here.", { suggestedNextAction: pickAgentHint(options.server) });
+  }
+  return options.agent;
+}
+
+/**
+ * `login wait` without --agent: what already holds the profile the picked
+ * agent's key would be saved to, when it is not that agent on this server
+ * (another agent, another server, or a file that cannot be read as a
+ * profile). Null when the profile is free or already this agent's.
+ */
+async function profileHeldByAnother(
+  credentialPath: string,
+  options: { server: string; agent: string },
+): Promise<{ agentName: string | null } | null> {
+  if (!(await profileFileExists(credentialPath))) return null;
+  let credential: { agentId?: unknown; agentName?: unknown; serverUrl?: unknown };
+  try {
+    credential = JSON.parse(await readFile(credentialPath, "utf-8"));
+  } catch {
+    return { agentName: null };
+  }
+  const sameServer = typeof credential?.serverUrl === "string"
+    && credential.serverUrl.replace(/\/+$/, "") === options.server.replace(/\/+$/, "");
+  if (typeof credential?.agentId === "string" && credential.agentId.toLowerCase() === options.agent.toLowerCase() && sameServer) return null;
+  return { agentName: typeof credential?.agentName === "string" && credential.agentName ? foldAgentOneLineText(credential.agentName) : null };
+}
+
+/**
+ * Never overwrite another agent's profile (#wg-device-auth:#1): the new key
+ * is not saved, it revokes itself (it is the bearer, so only it can), and
+ * the error asks for an explicit --profile-slug / --agent.
+ */
+async function refuseProfileHeldByAnother(
+  ctx: CommandContext,
+  options: { server: string; agent: string; profileDir?: string },
+  credential: AgentKeyCredential,
+  paths: ProfilePaths,
+  holder: { agentName: string | null },
+): Promise<never> {
+  const newKey = await revokeNewKey(ctx, options.server, credential);
+  const heldBy = holder.agentName ? `agent '${holder.agentName}'` : "a different agent or server";
+  // A directory not named after the slug (--profile-dir, RAFT_PROFILE_DIR)
+  // stays the same whatever the slug: another directory is the fix there.
+  const fixedDir = options.profileDir ?? process.env.RAFT_PROFILE_DIR ?? process.env.SLOCK_PROFILE_DIR;
+  const where = fixedDir ? "--profile-dir <another-dir>" : "--profile-slug <new-slug>";
+  const what = fixedDir ? "a profile directory no other agent uses" : "a profile slug no other agent uses";
+  throw cliError(
+    undefined,
+    outside`Profile '${paths.profileSlug}' already belongs to ${heldBy} (${outsidePath(paths.credentialPath)}); it was not changed. ${newKey}`,
+    {
+      suggestedNextAction: `Run \`raft agent login start --server ${options.server} --agent ${credential.agentId} ${where}\` with ${what}, and have the user pick '${foldAgentOneLineText(credential.agentName)}' again.`,
+    },
+  );
+}
+
+/** A key `wait` will not save revokes itself (only its bearer can); the sentence says what became of it. */
+async function revokeNewKey(ctx: CommandContext, server: string, credential: AgentKeyCredential): Promise<string> {
+  const outcome = await selfRevokeAgentKey(ctx, {
+    serverUrl: server,
+    agentId: credential.agentId,
+    serverId: credential.serverId,
+    apiKey: credential.apiKey,
+  });
+  const name = foldAgentOneLineText(credential.agentName);
+  return outcome === "revoked" || outcome === "already_inactive"
+    ? `The new key for '${name}' was revoked.`
+    : `The new key for '${name}' is still active: ask the user to revoke it in the token list on the External setup card of '${name}'.`;
+}
+
+export function resolveProfilePaths(options: BaseLoginOptions & { agent: string }): ProfilePaths {
   // Share the same resolver auth/env.ts uses so a login write at path X is
   // always read back at path X. Honors SLOCK_HOME isolation.
   const profileSlug = options.profileSlug ?? options.agent;
@@ -434,7 +554,8 @@ async function handleExistingCredential(
   if (outcome === "mismatch") {
     throw cliError(
       undefined,
-      `Profile '${paths.profileSlug}' is already bound to a different agent or server at ${paths.credentialPath}.`,
+      // The path may come from RAFT_PROFILE_DIR.
+      outside`Profile '${paths.profileSlug}' is already bound to a different agent or server at ${outsidePath(paths.credentialPath)}.`,
       {
         suggestedNextAction: `Use a different \`--profile-slug <slug>\` to save another agent's token.`,
       },
@@ -550,7 +671,7 @@ async function persistCredential(
 }
 
 /** Atomically replace the profile's credential.json (mode 0600). */
-async function writeCredentialFile(
+export async function writeCredentialFile(
   options: { server: string },
   minted: AgentCredentialResponse,
   paths: ProfilePaths,
@@ -602,7 +723,8 @@ function writeAuthorizedLoginReport(
 
 function asCliError(err: unknown): Error {
   if (err instanceof DeviceCodeLoginError) {
-    return cliError(listedCliErrorCode(err.code), err.message, { cause: err });
+    // The sentence may hold a code the Server sent that the CLI has no words for: one line of it.
+    return cliError(listedCliErrorCode(err.code), outside`${outsideOneLine(err.message)}`, { cause: err });
   }
   return err instanceof Error ? err : new Error(String(err));
 }
@@ -672,6 +794,9 @@ async function tryIdempotentLogin(
         return "unverified";
       }
       if (body.agentId === localAgentId && (body.serverId === localServerId || !localServerId)) {
+        // The Server took this key: a refusal another `raft` process
+        // remembered for it no longer holds (#proj-o11y:#47).
+        forgetCredentialRefusal(localAgentId, localApiKey);
         return "already_logged_in";
       }
       // 200 but identity mismatch — the apiKey resolves to a different
@@ -695,7 +820,7 @@ async function tryIdempotentLogin(
   }
 }
 
-async function profileFileExists(filePath: string): Promise<boolean> {
+export async function profileFileExists(filePath: string): Promise<boolean> {
   try {
     await stat(filePath);
     return true;
@@ -736,7 +861,7 @@ export function describeMintError(code: string, serverUrl: string): MintErrorDet
       return {
         message:
           "Agent id is not known on this server, or the user you approved with isn't a member of the agent's server.",
-        suggestedNextAction: `Run \`raft agent list --server ${serverUrl}\` to see manageable agents, then rerun login with --agent <id>.`,
+        suggestedNextAction: `Check the agent id on the agent's External setup card in Raft and rerun login with --agent <id>, or ${pickAgentHint(serverUrl).replace(/^L/, "l")}`,
       };
     case "insufficient_role":
       return {

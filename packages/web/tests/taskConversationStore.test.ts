@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import api from "../src/api/client";
-import { isTaskConversationFollowed, useThreadStore } from "../src/store/threadStore";
+import { isTaskConversationFollowed, openTaskConversationSlot, useThreadStore } from "../src/store/threadStore";
 import type { FollowedThread } from "../src/store/threadStore";
 import { useServerStore } from "../src/store/serverStore";
 import {
@@ -61,10 +61,10 @@ test("a joint task's canonical conversation is not used as the local one", () =>
   assert.equal(directTaskConversationChannelId({ conversationChannelId: null }), null);
 });
 
-test("openTaskConversation fills the task-keyed slot and leaves the side thread alone", () => {
+test("openTaskConversationSlot fills the task-keyed slot and leaves the side thread alone", () => {
   seedServer();
   useThreadStore.setState({ openParentMessageId: "p", openThreadChannelId: "t", openParentChannelId: "c", openIntent: "thread" });
-  useThreadStore.getState().openTaskConversation({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
+  openTaskConversationSlot({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
   const state = useThreadStore.getState();
   // focusNonce names the jump (new on every open), so only its kind is pinned.
   const { focusNonce, ...slot } = state.taskModal ?? { focusNonce: undefined };
@@ -83,7 +83,7 @@ test("openTaskConversation fills the task-keyed slot and leaves the side thread 
   assert.equal(state.openThreadChannelId, "t");
 
   // Re-opening the same task keeps a conversation already bound.
-  useThreadStore.getState().openTaskConversation({ taskId: "task-1", parentChannelId: "channel-1" });
+  openTaskConversationSlot({ taskId: "task-1", parentChannelId: "channel-1" });
   assert.equal(useThreadStore.getState().taskModal?.threadChannelId, "conv-1");
   // Binding only applies to the dialog of that task.
   useThreadStore.getState().bindTaskConversationChannel("other-task", "conv-x");
@@ -97,7 +97,7 @@ test("the first durable send of a pre-v2 task creates its conversation and answe
     posts.push(url);
     return { data: { conversationChannelId: "conv-local", canonicalConversationChannelId: "conv-canonical", created: true } };
   }) as typeof api.post;
-  useThreadStore.getState().openTaskConversation({ taskId: "task-2", parentChannelId: "channel-1" });
+  openTaskConversationSlot({ taskId: "task-2", parentChannelId: "channel-1" });
 
   const channelId = await useThreadStore.getState().ensureTaskModalThreadChannel();
   assert.equal(channelId, "conv-local");
@@ -109,10 +109,10 @@ test("the first durable send of a pre-v2 task creates its conversation and answe
 test("a task conversation that changed under the send is refused", async () => {
   seedServer();
   api.post = (async () => {
-    useThreadStore.getState().openTaskConversation({ taskId: "task-other", parentChannelId: "channel-1" });
+    openTaskConversationSlot({ taskId: "task-other", parentChannelId: "channel-1" });
     return { data: { conversationChannelId: "conv-local" } };
   }) as typeof api.post;
-  useThreadStore.getState().openTaskConversation({ taskId: "task-2", parentChannelId: "channel-1" });
+  openTaskConversationSlot({ taskId: "task-2", parentChannelId: "channel-1" });
   await assert.rejects(() => useThreadStore.getState().ensureTaskModalThreadChannel());
 });
 

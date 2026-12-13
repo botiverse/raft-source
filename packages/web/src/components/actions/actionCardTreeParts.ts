@@ -1,9 +1,9 @@
 // What the spec card frame (ActionCardSpecCard) leaves out of a tree it
-// draws: buttons a viewer can't use, and a question card's question rows when
-// the card itself asks them (question-card spec §5.9: QuestionInlineForm draws
-// each question with its options in their place).
+// draws: buttons a viewer can't use, and a question card's question rows and
+// descriptions when the card itself asks them (question-card spec §5.9:
+// QuestionInlineForm draws each question with its options in their place).
 
-import { questionElementId } from "@botiverse/raft-shared";
+import { ACTION_CARD_RAW_TEXT_KEY, QUESTION_ANSWER_SUMMARY_ID, questionElementId } from "@botiverse/raft-shared";
 import type { ActionCardRenderedCard, ActionCardSpecEntityRef, ActionCardSpecForm, ActionCardSpecField, ActionCardSpecMsg, ActionCardSpecMsgParam, ActionCardSpecUnsupportedField } from "@botiverse/raft-shared";
 import type { ActionCardRenderedButton, ActionCardRenderedTree } from "./ActionCardSpecRenderer";
 
@@ -31,6 +31,28 @@ export function withoutElements(tree: ActionCardRenderedTree, hide: (id: string,
     if (node.type === "Stack" && node.children?.some((child) => hidden.has(child))) elements[id] = { ...node, children: node.children.filter((child) => !hidden.has(child)) };
   }
   return { ...tree, elements };
+}
+
+/**
+ * The copy of the notice a connect card stored before #proj-apps:#41 keeps
+ * (stored cards keep their spec; the server no longer writes it). It told the
+ * person to choose a connection: wrong wherever the picker isn't, and the DS
+ * keeps a notice for standing facts about consequences or permissions. Never
+ * shown; that notice only, by its copy's key.
+ */
+const STORED_MCP_INSTRUCTION = "actionCard.mcp.loginRequired";
+/**
+ * The muted "Asked of {person}" of a connect card asking one person for their
+ * account: the action row says whom it waits on, and the person asked reads the
+ * card's own line (mcpAccountRequestCard.tsx). Not drawn on the web.
+ */
+const MCP_REQUEST_ASKED_OF = "actionCard.mcpAccountRequest.askedOf";
+
+/** A connect card's body without the lines above, each by its copy's key. */
+export function withoutConnectCardLines(tree: ActionCardRenderedTree): ActionCardRenderedTree {
+  return withoutElements(tree, (_id, node) => (node.type === "Notice" || node.type === "Text")
+    && typeof node.props.text !== "string"
+    && node.props.text.key === (node.type === "Notice" ? STORED_MCP_INSTRUCTION : MCP_REQUEST_ASKED_OF));
 }
 
 /**
@@ -121,13 +143,17 @@ export function inlineQuestionForm(card: ActionCardRenderedCard): InlineQuestion
 }
 
 /**
- * The body without what the inline form draws itself: its button, and each
+ * The body without what the inline form draws itself: its button, each
  * question's row (the server's Field `questionElementId("q", id)`, shared
- * buildQuestionAskCard), which the form shows numbered, over its options.
+ * buildQuestionAskCard), which the form shows numbered, over its options, and
+ * each question's description (its Text `questionElementId("d", id)`), which
+ * the form shows under its question.
  */
 export function withoutInlineQuestions(tree: ActionCardRenderedTree, inline: InlineQuestionForm): ActionCardRenderedTree {
   const rows = new Set(inline.fields.map((field) => questionElementId("q", field.name)));
-  return withoutElements(tree, (id, node) => (node.type === "Button" && id === inline.buttonId) || (node.type === "Field" && rows.has(id)));
+  const descriptions = new Set(inline.fields.map((field) => questionElementId("d", field.name)));
+  return withoutElements(tree, (id, node) => (node.type === "Button" && id === inline.buttonId)
+    || (node.type === "Field" && rows.has(id)) || (node.type === "Text" && descriptions.has(id)));
 }
 
 /**
@@ -240,4 +266,59 @@ export function withResultRows(body: ActionCardRenderedTree, result: ActionCardR
   elements[body.root] = { ...(elements[body.root] as Extract<TreeNode, { type: "Stack" }>), children: rootChildren };
   const moved = new Set([...rows, ...items]);
   return { body: { ...body, elements }, result: withoutElements(result, (id) => moved.has(id)) };
+}
+
+/**
+ * A question card's body without its For row and its reason (questions.md, B
+ * · The card): the frame's line under the title says whom it asks
+ * (QuestionCardAskLine), and the frame draws the reason as one hint line
+ * (QuestionCardReason); a properties column left empty goes with them. Any
+ * other card as it is.
+ */
+export function withoutQuestionFrameRows(tree: ActionCardRenderedTree, isQuestion: boolean): ActionCardRenderedTree {
+  if (!isQuestion) return tree;
+  const reason = questionReasonId(tree);
+  const shown = withoutElements(tree, (id, node) => (id === "for" && node.type === "Field") || id === reason);
+  return withoutElements(shown, (id, node) => id === "properties" && node.type === "Stack" && (node.children?.length ?? 0) === 0);
+}
+
+/** The id of a card's reason Stack (shared reasonParts, `role: "reason"`), or null. */
+function questionReasonId(tree: ActionCardRenderedTree): string | null {
+  const found = Object.entries(tree.elements).find(([, node]) => node.type === "Stack" && node.props.role === "reason");
+  return found ? found[0] : null;
+}
+
+/** The agent's reason on a question card: the note of its reason Stack (its last Text), or null. */
+export function questionReasonText(tree: ActionCardRenderedTree): string | ActionCardSpecMsg | null {
+  const id = questionReasonId(tree);
+  const stack = id === null ? undefined : tree.elements[id];
+  const note = stack?.type === "Stack" ? stack.children?.map((child) => tree.elements[child]).at(-1) : undefined;
+  return note?.type === "Text" ? note.props.text : null;
+}
+
+/**
+ * The answered question card's record line, the first item of its result
+ * (shared questionAnswersResult, QUESTION_ANSWER_SUMMARY_ID): what its folded
+ * header says. Null on a card answered before the result had one.
+ */
+export function questionRecordLine(tree: ActionCardRenderedTree | null): TreeNode | null {
+  if (!tree || !Object.hasOwn(tree.elements, QUESTION_ANSWER_SUMMARY_ID)) return null;
+  const node = tree.elements[QUESTION_ANSWER_SUMMARY_ID];
+  return node?.type === "Text" ? node : null;
+}
+
+/**
+ * The answered question card's result as its open body shows it: each
+ * answer. With several questions (a Stack each) the record line sums them up
+ * and stays out; with one it is that question's first line, so it stays.
+ */
+export function withoutQuestionRecord(tree: ActionCardRenderedTree): ActionCardRenderedTree {
+  const root = tree.elements[tree.root];
+  const several = root?.type === "Stack" && (root.children ?? []).some((id) => tree.elements[id]?.type === "Stack");
+  return several && questionRecordLine(tree) ? withoutElements(tree, (id) => id === QUESTION_ANSWER_SUMMARY_ID) : tree;
+}
+
+/** Whether the card's title is the agent's own text (a question card's one question), so nothing under it repeats it. */
+export function titleIsAgentText(card: ActionCardRenderedCard): boolean {
+  return card.title.key === ACTION_CARD_RAW_TEXT_KEY;
 }

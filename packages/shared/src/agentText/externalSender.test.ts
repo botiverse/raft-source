@@ -119,7 +119,7 @@ test("@ + sender_name holds no mention and no ref, for every source and any disp
   for (const provider of [...AGENT_EXTERNAL_SENDER_SOURCES, "another-service"]) {
     for (const name of names) {
       const shown = `@${formatAgentExternalSenderName(toAgentExternalSender(provider, name))}`;
-      assert.match(shown, /^@\+(?:slack|external):[^@#:+[\]\u2502\u2014\u2013\u2015\uff20\uff03\uff1a\uff0b\uff3b\uff3d\n]+$/u, shown);
+      assert.match(shown, /^@\+(?:slack|feishu|external):[^@#:+[\]\u2502\u2014\u2013\u2015\uff20\uff03\uff1a\uff0b\uff3b\uff3d\n]+$/u, shown);
       assert.deepEqual(extractRaftMentionHandles(shown), [], shown);
       assert.deepEqual(extractRaftRefTargets(shown, { includeMarkdownCode: true }), [], shown);
       // In a header line too, where a body follows the name: only the header's own ref.
@@ -152,8 +152,10 @@ test("message lines: delivery/check line, read window row, in both hint styles",
   const message = { ...wire, channel_type: "channel", channel_name: "general", message_id: "aaaa1111-0000-4000-8000-000000000000", timestamp: "2026-11-27T00:00:00.000Z", content: "hello" };
   for (const style of ["cli", "tool"] as const) {
     const line = formatAgentMessageLine(message, style);
-    assert.equal(line, `[target=#general msg=aaaa1111 time=2026-11-27 00:00:00Z type=third_party_app] ${QUOTED}: hello`);
+    assert.equal(line, `[target=#general msg=aaaa1111 time=2026-11-27 00:00:00Z type=third_party_app frames=1] ${QUOTED}: hello`);
     assertNeverAHandle(`message line (${style})`, line);
+    // Switched off: the writing from before.
+    assert.equal(formatAgentMessageLine(message, style, { frames: false }), `[target=#general msg=aaaa1111 time=2026-11-27 00:00:00Z type=third_party_app] ${QUOTED}: hello`);
   }
   const row = formatAgentHistoryMessageLine("#general", { ...message, id: message.message_id, seq: 7, senderName: wire.sender_name, senderType: "third_party_app" }, 0, 1);
   assert.match(row, /^\[1\/1 seq=7 msg=aaaa1111-0000-4000-8000-000000000000 time=2026-11-27 00:00:00Z type=third_party_app[^\]]*\] slack:"cindyz": hello$/);
@@ -168,7 +170,7 @@ test("a formatter that does not read external_sender prints @+slack:…, which i
   // What a Computer that never upgrades does: `@` + sender_name.
   const { external_sender: _dropped, ...old } = wire;
   const line = formatAgentMessageLine({ ...old, channel_type: "channel", channel_name: "general", message_id: "aaaa1111-0000-4000-8000-000000000000", timestamp: "2026-11-27T00:00:00.000Z", content: "hello" });
-  assert.equal(line, "[target=#general msg=aaaa1111 time=2026-11-27 00:00:00Z type=third_party_app] @+slack:cindyz: hello");
+  assert.equal(line, "[target=#general msg=aaaa1111 time=2026-11-27 00:00:00Z type=third_party_app frames=1] @+slack:cindyz: hello");
   assert.equal(/@cindyz\b/.test(line), false);
   assert.equal(NAME_REGEX.test("+slack:cindyz"), false);
 });
@@ -184,9 +186,14 @@ test("inbox notice rows and previews", () => {
   // The item row carries the author under the name a message does: `external_sender`.
   const built = agentInboxItemRowFromPendingTarget(rows[0]!, null, { as: "unread" });
   assert.deepEqual(built.latestSender, { name: wire.sender_name, type: "app", external_sender: sender });
-  const itemRow = formatAgentInboxItemRow(built, { nowMs: Date.parse("2026-11-27T00:00:00.000Z") }).join("\n");
-  assert.match(itemRow, /latest slack:"cindyz"/);
-  assertNeverAHandle("inbox item row", itemRow);
+  // The row's line names the source; the outside name stands under it, behind `│`.
+  const itemRow = formatAgentInboxItemRow(built, { nowMs: Date.parse("2026-11-27T00:00:00.000Z") });
+  assert.deepEqual(itemRow, ["#general · 1 unread · latest slack sender", "  sender:", "  │ cindyz", '  read: raft message read --target "#general" --unread']);
+  assert.doesNotMatch(itemRow.join("\n"), /@cindyz\b|@slack/, "inbox item row never prints a handle for the outside author");
+  // Switched off: the writing from before.
+  const before = formatAgentInboxItemRow(built, { nowMs: Date.parse("2026-11-27T00:00:00.000Z"), frames: false }).join("\n");
+  assert.match(before, /latest slack:"cindyz"/);
+  assertNeverAHandle("inbox item row, the writing from before", before);
 });
 
 test("hold and send previews, task conversation lines, and search", () => {
@@ -199,7 +206,7 @@ test("hold and send previews, task conversation lines, and search", () => {
     conversation: { exists: true, replyCount: 1 },
     recentMessages: [{ ...wire, message_id: "bbbb1111-0000-4000-8000-000000000000", content: "a reply" }],
     hasOlder: false,
-  });
+  }, "cli", true);
   assert.match(view, /^- \[msg=bbbb1111 [^\]]*\] slack:"cindyz": a reply$/m);
   assertNeverAHandle("task view", view);
   const search = formatAgentSearchResults("hello", {

@@ -7,6 +7,7 @@ import { useInboxStore } from "../src/store/inboxStore";
 import type { InboxItem } from "../src/store/inboxStore";
 import { useMarkedUnreadStore } from "../src/store/markedUnreadStore";
 import { useServerStore } from "../src/store/serverStore";
+import { openTaskConversationSlot } from "../src/store/threadStore";
 
 // #628: a task opened in Activity's right pane came back empty after Apps and
 // back to Activity. The arrival reopen skipped task conversation rows.
@@ -29,9 +30,17 @@ function taskRow(unreadCount: number): InboxItem {
   } as unknown as InboxItem;
 }
 
+
+// The task dialog slot's write (the task opener calls it), recorded only.
+vi.mock("../src/store/threadStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/store/threadStore")>();
+  return { ...actual, openTaskConversationSlot: vi.fn() };
+});
+
 async function arriveWith(item: InboxItem, beforeReopen: () => void = () => {}) {
   writeLastOpenedActivityKey(SERVER_ID, "thread:task-conv-127");
-  const openTaskConversation = vi.fn();
+  const openTaskConversation = vi.mocked(openTaskConversationSlot);
+  openTaskConversation.mockClear();
   const openContentSlot = vi.fn();
   const openThread = vi.fn();
   renderHook(() => {
@@ -43,7 +52,6 @@ async function arriveWith(item: InboxItem, beforeReopen: () => void = () => {}) 
       markRead: vi.fn() as never,
       nav: {} as never,
       openContentSlot: openContentSlot as never,
-      openTaskConversation: openTaskConversation as never,
       openThread: openThread as never,
       visibleItems: [item],
     });

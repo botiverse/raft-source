@@ -1,7 +1,8 @@
 // DOM nodes never go to node:assert as values (tests/assertionNullCompareGuard.test.ts).
 // An agent on a retired runtime (the server's `blockedReason: runtime_retired`)
-// reads "Change runtime" on the error light in the member list, "<runtime> is no longer supported"
-// in its DM's header and profile chip, and above its DM's composer the
+// reads "Change runtime" on the error light in the member list (plain text,
+// why on hover: nothing there changes the runtime), "<runtime> is no longer
+// supported" in its DM's header and profile chip, and above its DM's composer the
 // sentence with Change runtime for whoever may edit it. When its Computer is
 // too old for the suggested replacement (it reports no Kimi Code)
 // the sentence and the action lead with updating the Computer.
@@ -18,15 +19,16 @@ import { useAgentStore } from "../src/store/agentStore";
 import { useMachineStore } from "../src/store/machineStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useAuthStore } from "../src/store/authStore";
-import { AgentActivityInfo } from "../src/components/agent/channelMemberParts";
+import { AgentActivityInfo, AgentActivityStatus, AgentActivityStatusDetail } from "../src/components/agent/channelMemberParts";
+import ProfilePreviewCardContent from "../src/components/message/ProfilePreviewCardContent";
 import { AgentDMStatus } from "../src/features/channel/AgentDMStatus";
 import { AgentStatusBadge } from "../src/features/agent/AgentStatusBadge";
 import { AgentRuntimeRetiredNotice } from "../src/components/agent/AgentRuntimeRetiredNotice";
 
 const AGENT = "agent-old";
 const MACHINE = "machine-1";
-const KIMI_SENTENCE = "The old Kimi CLI is retired, so this agent can't start. Switch its runtime to Kimi Code in the agent's settings to keep using it. Its workspace and MEMORY.md are kept; the conversation starts fresh.";
-const KIMI_UPDATE_FIRST = "The old Kimi CLI is retired, so this agent can't start. This Computer is too old to run Kimi Code: update the Computer first, then switch the runtime in the agent's settings. Its workspace and MEMORY.md are kept; the conversation starts fresh.";
+const KIMI_SENTENCE = "The old Kimi CLI is retired, so this agent can't start. Switch its runtime to Kimi Code in the agent's settings to keep using it. It keeps its memory and files, but not the conversation in progress.";
+const KIMI_UPDATE_FIRST = "The old Kimi CLI is retired, so this agent can't start. Update this Computer, then switch the runtime to Kimi Code in the agent's settings. It keeps its memory and files, but not the conversation in progress.";
 
 function seed({ runtime = "kimi", creator = "user-mei", computerUpdateFirst = false, blocked = true }: {
   runtime?: string;
@@ -65,16 +67,28 @@ function lightOf(container: HTMLElement): "error" | "offline" | "other" {
   return "other";
 }
 
-test("the member list reads Change runtime; the DM header and profile chip name the runtime on the error light", () => {
+test("the member list reads Change runtime as plain text; the DM header and profile chip name the runtime on the error light", () => {
   seed();
-  mount(<AgentActivityInfo agentId={AGENT} fallbackStatus="active" />);
-  assert.ok(screen.queryByText("Change runtime"), "member list: the action as the short words");
+  const row = mount(<AgentActivityInfo agentId={AGENT} fallbackStatus="active" />);
+  // #710 group E: the next step, as in every status place (status.md), but plain text, not link-like; why on hover.
+  assert.equal(screen.getByTestId("member-row-runtime-retired").textContent, "Change runtime");
+  assert.ok(row.container.querySelector("button, a, [data-slot='text-link']") === null, "member list: nothing that looks pressable");
+  assert.ok(screen.queryByText(KIMI_SENTENCE), "member list: why, for a screen reader");
+  cleanup();
+  seed();
+  mount(<AgentActivityStatus agentId={AGENT} fallbackStatus="active" />);
+  assert.equal(screen.getByTestId("member-row-runtime-retired").textContent, "Change runtime");
+  cleanup();
+  seed();
+  mount(<AgentActivityStatusDetail agentId={AGENT} fallbackStatus="active" />);
+  assert.ok(screen.queryByTestId("member-row-sign-in-detail") === null, "member list detail slot: nothing more");
   cleanup();
 
   // Its Computer too old for Kimi Code: the short words are the Computer's update.
   seed({ computerUpdateFirst: true });
   mount(<AgentActivityInfo agentId={AGENT} fallbackStatus="active" />);
-  assert.ok(screen.queryByText("Computer update required"), "member list: update first");
+  assert.equal(screen.getByTestId("member-row-runtime-retired").textContent, "Computer update required");
+  assert.ok(screen.queryByText(KIMI_UPDATE_FIRST), "member list: why, update first");
   cleanup();
 
   seed();
@@ -122,4 +136,23 @@ test("reverse: Kimi Code (not retired) and a saved switch show no retired state 
   seed({ runtime: "kimi-sdk" });
   mount(<AgentDMStatus agentId={AGENT} />);
   assert.ok(screen.queryByTestId("agent-dm-status-runtime-retired") === null);
+});
+
+test("Computer offline in the DM header and the profile card is a strong TextLink, not muted like the words beside it", () => {
+  seed({ blocked: false });
+  useMachineStore.setState({ machines: [{ id: MACHINE, name: "Mei's PC", status: "offline", runtimes: ["kimi-sdk"] }] } as never);
+  useAgentStore.setState({ trajectoryLogs: { [AGENT]: [] }, loadTrajectoryLog: async () => {} } as never);
+  const isStrongLink = (el: HTMLElement) => el.tagName === "BUTTON"
+    && el.getAttribute("data-slot") === "text-link"
+    && el.className.split(" ").includes("text-foreground")
+    && !el.className.split(" ").includes("text-foreground-muted");
+  mount(<AgentDMStatus agentId={AGENT} />);
+  const header = screen.getByTestId("agent-dm-status-computer-offline");
+  assert.equal(header.textContent, "Computer offline");
+  assert.ok(isStrongLink(header), "DM header: a strong TextLink");
+  cleanup();
+  mount(<ProfilePreviewCardContent mentionType="agent" mentionId={AGENT} />);
+  const card = screen.getByTestId("mention-card-computer-offline");
+  assert.equal(card.textContent, "Computer offline");
+  assert.ok(isStrongLink(card), "profile card: a strong TextLink");
 });

@@ -143,67 +143,6 @@ export function sidebarSkeletonRows(remembered: number | null, fallback: number)
   return remembered ?? fallback;
 }
 
-// Whether each entry row that appears only once an answer arrives (Assistant:
-// the assistant API) was shown the last time it
-// was known on this server, so on the next start it is drawn from the outset
-// instead of pushing everything below it down when the answer lands.
-// `slock:sidebarEntry:{userId}:{serverId}:{entry}` = "1" | "0".
-
-export type SidebarEntryRow = "assistant";
-
-const ENTRY_STORAGE_PREFIX = "slock:sidebarEntry";
-
-export function sidebarEntryStorageKey(
-  userId: string,
-  serverId: string,
-  entry: SidebarEntryRow,
-): string {
-  return `${ENTRY_STORAGE_PREFIX}:${encodeURIComponent(userId)}:${encodeURIComponent(serverId)}:${entry}`;
-}
-
-/** Whether the row was shown last time; null when never known here (or unreadable). */
-export function readSidebarEntryShown(
-  userId: string | null | undefined,
-  serverId: string | null | undefined,
-  entry: SidebarEntryRow,
-  storage?: SidebarRowCountStorage,
-): boolean | null {
-  const target = storage ?? getDefaultStorage();
-  if (!userId || !serverId || !target) return null;
-  try {
-    const stored = target.getItem(sidebarEntryStorageKey(userId, serverId, entry));
-    return stored === "1" ? true : stored === "0" ? false : null;
-  } catch {
-    return null;
-  }
-}
-
-export function writeSidebarEntryShown(
-  userId: string | null | undefined,
-  serverId: string | null | undefined,
-  entry: SidebarEntryRow,
-  shown: boolean,
-  storage?: SidebarRowCountStorage,
-): void {
-  const target = storage ?? getDefaultStorage();
-  if (!userId || !serverId || !target) return;
-  const key = sidebarEntryStorageKey(userId, serverId, entry);
-  const value = shown ? "1" : "0";
-  try {
-    if (target.getItem(key) !== value) target.setItem(key, value);
-  } catch {
-    // Storage can be unavailable in private/embedded browser contexts.
-  }
-}
-
-/**
- * Whether an entry row shows: the answer once known; until then what was shown
- * last time, and hidden when that was never known.
- */
-export function sidebarEntryShown(answer: boolean | null, remembered: boolean | null): boolean {
-  return answer ?? remembered ?? false;
-}
-
 /**
  * The skeleton rows a held section draws: the remembered count, or when this
  * section has never loaded here, `fallback` or the rows it already has if more

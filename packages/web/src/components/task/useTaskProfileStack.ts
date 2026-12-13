@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ProfilePanelTarget } from "../profile/ProfilePanel";
 import { useFocusRestore } from "../../hooks/useFocusRestore";
+import { useTaskSurface } from "../../features/thread/taskSurface";
 import { interceptTaskConversationDismiss } from "./taskConversationDialogChunk";
 
 const EMPTY_STACK: ProfilePanelTarget[] = [];
@@ -13,8 +14,9 @@ const EMPTY_STACK: ProfilePanelTarget[] = [];
  * belongs to the task: another task opened in place starts with none.
  *
  * Escape and the backdrop close the profile before the dialog, wherever focus
- * is in it (MainLayout's Modal asks through dismissTaskConversationDialog), and
- * closing it returns focus to what opened it if the close lost it
+ * is in it (MainLayout's Modal asks through dismissTaskConversationDialog; a
+ * surface with its own Escape, a task tab, asks through its registerEscape),
+ * and closing it returns focus to what opened it if the close lost it
  * (useFocusRestore).
  */
 export function useTaskProfileStack(taskId: string | null) {
@@ -40,13 +42,14 @@ export function useTaskProfileStack(taskId: string | null) {
   }, [restoreFocus, taskId]);
 
   const isOpen = stack.length > 0;
+  const intercept = useTaskSurface().registerEscape ?? interceptTaskConversationDismiss;
   useEffect(() => {
     if (!isOpen) return undefined;
-    return interceptTaskConversationDismiss(() => {
+    return intercept(() => {
       close();
       return true;
     });
-  }, [close, isOpen]);
+  }, [close, intercept, isOpen]);
 
   return { stack, profile: stack.at(-1) ?? null, open, openNested, back, close };
 }

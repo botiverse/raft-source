@@ -23,3 +23,8 @@ export function noteMachineOfflineRefusal(error: unknown, machineId: string | nu
 export function startRefusalText(error: unknown, formatMessage: IntlShape["formatMessage"]): string {
   return refusalSentenceOf(error) ?? formatMessage({ id: "agent.detail.startAgentFailed" });
 }
+
+/** What to say about a Stop the server refused: its own words when they are a showable sentence, else the generic failure (never the raw `error`). */
+export function stopRefusalText(error: unknown, formatMessage: IntlShape["formatMessage"]): string {
+  return refusalSentenceOf(error) ?? formatMessage({ id: "agent.detail.stopAgentFailed" });
+}

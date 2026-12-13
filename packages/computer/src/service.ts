@@ -820,6 +820,29 @@ export function parseDaemonLockConflictLockPath(text: string): string | null {
   return lockPath ? lockPath : null;
 }
 
+/**
+ * The boot-time runner record for a managed server, from its health.json:
+ * `degraded` for a crash/config degrade or a terminal unlink marker (then also
+ * `parkedUnlinked`), otherwise `stopped` so the first reconcile spawns it. A
+ * marker `readTerminalUnlinked` finds stale is cleared there and parks nothing:
+ * after an upgrade, a `computer_revoked` marker from the previous version
+ * (task #432) gets the runner one new handshake.
+ */
+export async function rehydrateRunnerRecordFromDisk(
+  slockHome: string,
+  serverId: string,
+  options: { currentComputerVersion?: string | null } = {},
+): Promise<RunnerRecord> {
+  const attachment = await readServerAttachment(slockHome, serverId);
+  const degraded = await isDegraded(slockHome, serverId);
+  const unlinked = (await readTerminalUnlinked(
+    slockHome, serverId, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null, options,
+  )) !== null;
+  const rec = rehydrateRunnerRecord(serverId, degraded || unlinked);
+  if (unlinked) rec.parkedUnlinked = true;
+  return rec;
+}
+
 export function classifyRunnerExit(
   code: number | null,
   signal: NodeJS.Signals | null,
@@ -1991,12 +2014,7 @@ export async function runService(deps: RunServiceDeps = {}): Promise<void> {
   // in-memory side of "degraded survives a service restart/upgrade", which the
   // daemon-upgrade-compat behavior depends on.
   for (const id of await listManagedServerIds(slockHome)) {
-    const attachment = await readServerAttachment(slockHome, id);
-    const degraded = await isDegraded(slockHome, id);
-    const unlinked = (await readTerminalUnlinked(slockHome, id, attachment?.serverMachineId ?? null, attachment?.apiKey ?? null)) !== null;
-    const rec = rehydrateRunnerRecord(id, degraded || unlinked);
-    if (unlinked) rec.parkedUnlinked = true;
-    runners.set(id, rec);
+    runners.set(id, await rehydrateRunnerRecordFromDisk(slockHome, id));
   }
 
   // The stale-upgrade attestation at the end of the initial pass is strictly

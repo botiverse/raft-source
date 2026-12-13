@@ -8,8 +8,8 @@
 // producer exists yet.
 import assert from "node:assert/strict";
 import { and, eq } from "drizzle-orm";
-import { afterEach, beforeEach } from "vitest";
-import { asServerId, type DataExportKind } from "@botiverse/raft-shared";
+import { afterEach, beforeEach, vi } from "vitest";
+import { asServerId, BasicTracer, MemoryTraceSink, type DataExportKind } from "@botiverse/raft-shared";
 
 import { getDb } from "../../db/index";
 import { dataExports, durableTasks, notificationOutbox, serverMembers, servers } from "../../db/schema";
@@ -19,6 +19,7 @@ import type { createSeed } from "../../test/integration/seed";
 import { accountDeletionCleanupSteps } from "../accountDeletion/cleanup";
 import { CLOSED_SERVER_PURGE_FINISH_STEPS } from "../closedServerPurgeFinish";
 import { runDurableTask } from "../durableTasks";
+import { runWithTraceSpan } from "../../tracing/semanticTrace";
 import { __setStorageForTests, resetStorageForTests } from "../storageService";
 import { createDataExport, dataExportVolumeKey, deleteDataExport, deleteDataExportsOfDeletedUser, listDataExports } from "./jobs";
 import { DATA_EXPORT_ORPHAN_UPLOAD_MS, DATA_EXPORT_STUCK_MS, runDataExportMaintenance } from "./maintenance";
@@ -456,4 +457,105 @@ test("a path named again is a producer bug: the export fails producer_error at o
   const open = scriptedProducer({ kind: "personal", batches: [{ ops: [lines("c/2026-11.jsonl", 2)] }, { ops: [lines("c/2026-11.jsonl", 2, 2)] }] });
   await generateDataExport(row.id, lease, { producers: registry(open), notify: quiet });
   assert.equal((await rowOf(row.id))!.status, "ready");
+});
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** `work` under a root span of a tracer whose spans are kept: the spans it recorded. */
+async function traced(work: () => Promise<unknown>) {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const root = tracer.startSpan("test.root", { surface: "server", kind: "internal" });
+  await runWithTraceSpan(root, work, tracer).catch(() => undefined);
+  root.end("ok");
+  return sink.getAllSpans();
+}
+
+test("a run's span, under its durable task's: the kind, conversations, messages and files written, size and volumes, and where the time went (read, archive, upload: disjoint)", async ({ seed }) => {
+  await setDataExportFlag(true);
+  const { row, claim } = await queued(seed);
+  storage.objects.set("attachments/a", Buffer.from("attachment bytes"));
+  dataExportProducers.register(scriptedProducer({
+    kind: "personal",
+    batches: [
+      { ops: [lines("conversations/general/2026-11.jsonl", 3), { type: "file", path: "files/a-holiday.png", storageKey: "attachments/a" }], counts: { messages: 3, contextMessages: 2 } },
+      { ops: [{ type: "json", path: "channels.json", value: [] }], conversationCount: 2 },
+    ],
+    // Reading the data: the producer's batches.
+    beforeBatch: () => sleep(60),
+  }));
+  // Archiving: an attachment's bytes read into the zip. Uploading: the volume's completion.
+  storage.onGet = () => sleep(60);
+  storage.onComplete = () => sleep(500);
+  const sink = new MemoryTraceSink();
+  assert.equal(await runDurableTask(claim, dataExportTaskRegistry, { tracer: new BasicTracer({ sink }) }), "succeeded");
+
+  const done = await rowOf(row.id);
+  assert.equal(done!.status, "ready");
+  const task = sink.getAllSpans().find((span) => span.name === "server.durable_task.run")!;
+  const run = sink.getAllSpans().find((span) => span.name === "server.data_export.generate")!;
+  assert.equal(run.context.parentSpanId, task.context.spanId);
+  assert.equal(run.status, "ok");
+  const { read_ms: readMs, archive_ms: archiveMs, upload_ms: uploadMs, duration_ms: _duration, ...attrs } = run.attrs as Record<string, unknown>;
+  assert.deepEqual(attrs, {
+    export_kind: "personal",
+    outcome: "ready",
+    resumed: false,
+    conversation_count: 2,
+    message_count: 5,
+    file_count: 1,
+    volume_count: 1,
+    size_bytes: done!.sizeBytes,
+  });
+  assert.ok(Number(readMs) >= 115, `read_ms ${readMs}: two batches`);
+  assert.ok(Number(archiveMs) >= 55 && Number(archiveMs) < 400, `archive_ms ${archiveMs}: the attachment's read, not the upload it waited on`);
+  assert.ok(Number(uploadMs) >= 495, `upload_ms ${uploadMs}`);
+  // Counts and timings only: no path, file or conversation name.
+  assert.doesNotMatch(JSON.stringify(run), /holiday|general|channels\.json/);
+});
+
+test("a failure is on the run's span and in one [data-export] line: its code, and for producer_error the error's class and stage, never the path; a thrown error (retried) names the stage it left", async ({ seed }) => {
+  await setDataExportFlag(true);
+  const logged = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const warned = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const { row } = await queued(seed);
+    const repeated = scriptedProducer({ kind: "personal", batches: [{ ops: [lines("conversations/secret-plans/2026-11.jsonl", 1)] }, { ops: [{ type: "json", path: "conversations/secret-plans/2026-11.jsonl", value: {} }] }] });
+    const spans = await traced(() => generateDataExport(row.id, lease, { producers: registry(repeated), notify: quiet }));
+    assert.equal((await rowOf(row.id))!.errorCode, "producer_error");
+    const run = spans.find((span) => span.name === "server.data_export.generate")!;
+    assert.equal(run.status, "error");
+    assert.deepEqual([run.attrs?.outcome, run.attrs?.error_code, run.attrs?.failed_stage, run.attrs?.message_count], ["failed", "producer_error", "archive", 0]);
+    const failed = run.events.find((event) => event.name === "data_export.failed");
+    assert.deepEqual(failed?.attrs, { export_kind: "personal", error_code: "producer_error", failed_stage: "archive", error_class: "DataExportPathRepeatedError" });
+    const lines_ = logged.mock.calls.map((call) => call.join(" ")).filter((line) => line.includes(row.id));
+    assert.deepEqual(lines_, [`[data-export] personal export ${row.id} failed: error_code=producer_error failed_stage=archive error_class=DataExportPathRepeatedError`]);
+    assert.doesNotMatch(JSON.stringify(spans) + logged.mock.calls.join(" "), /secret-plans/);
+
+    // A code with no underlying error: the code alone.
+    const disabled = await queued(seed);
+    const off = await traced(() => generateDataExport(disabled.row.id, lease, { producers: registry(repeated), notify: quiet, flagEnabled: async () => false }));
+    assert.deepEqual(off.find((span) => span.name === "server.data_export.generate")!.attrs?.error_code, "export_disabled");
+    // An expected failure (the feature off) is a warning, so error-level alerts fire only for faults.
+    assert.ok(warned.mock.calls.some((call) => call.join(" ") === `[data-export] personal export ${disabled.row.id} failed: error_code=export_disabled`));
+    assert.ok(!logged.mock.calls.some((call) => call.join(" ").includes(disabled.row.id)));
+
+    // Thrown (an upload that failed): not failed but retried; the span says where.
+    const retried = await queued(seed);
+    storage.failPart = 1;
+    const thrown = await traced(() => generateDataExport(retried.row.id, lease, { producers: registry(scriptedProducer({ kind: "personal", batches: [{ ops: [lines("a.jsonl", 1)] }] })), notify: quiet }));
+    assert.equal((await rowOf(retried.row.id))!.status, "running");
+    const errored = thrown.find((span) => span.name === "server.data_export.generate")!;
+    assert.deepEqual([errored.status, errored.attrs?.outcome, errored.attrs?.failed_stage, errored.attrs?.error_class, errored.attrs?.error_code], ["error", "error", "upload", "Error", undefined]);
+
+    // Maintenance's `stuck` logs its code too.
+    const stuck = await queued(seed);
+    await getDb().delete(durableTasks).where(eq(durableTasks.id, stuck.claim.task.id));
+    await runDataExportMaintenance({ multipart: null });
+    assert.equal((await rowOf(stuck.row.id))!.errorCode, "stuck");
+    assert.ok(logged.mock.calls.some((call) => call.join(" ") === `[data-export] personal export ${stuck.row.id} failed: error_code=stuck`));
+  } finally {
+    logged.mockRestore();
+    warned.mockRestore();
+  }
 });

@@ -3,6 +3,7 @@
 // mention actions, reminders, account notices) and reads the outbox; the
 // post-commit drain is captured so the rows stay pending.
 import { dbTest as test } from "../../test/integration/dbTest";
+import { plainSystemText } from "@botiverse/raft-shared";
 import assert from "node:assert/strict";
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { getDb } from "../../db/index";
@@ -345,7 +346,7 @@ test("D10: a task status change is a state-change line: it records its facts but
       taskId: task!.id,
       localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
       actor: { type: "user", id: act.id },
-      content: `${act.name} moved #${task!.taskNumber} to ${status}`,
+      content: plainSystemText(`${act.name} moved #${task!.taskNumber} to ${status}`),
     });
     const notice = await latestMessage(conversationId);
     assert.equal(notice.systemSubtype, "task.lifecycle_thread");
@@ -379,7 +380,7 @@ test("D10: a task status change on a pre-v2 task lands in its new conversation a
     taskId: task!.id,
     localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
     actor: { type: "agent", id: agent.id },
-    content: `ferris moved #${task!.taskNumber} "Fix login" to In Review`,
+    content: plainSystemText(`ferris moved #${task!.taskNumber} "Fix login" to In Review`),
   });
   const [taskRow] = await getDb().select().from(tasks).where(eq(tasks.id, task!.id));
   assert.ok(taskRow!.conversationChannelId, "the first write gives the pre-v2 task its conversation");
@@ -420,7 +421,7 @@ test("D10: taking a task from someone else (\"took #N … from @prev\") notifies
     taskId: task!.id,
     localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
     actor,
-    content: notice.content,
+    content: notice,
     attention: notice.attention,
     previousAttention: notice.previousAttention,
     follower: notice.follower,
@@ -449,7 +450,7 @@ test("D10: an assignment receipt notifies only the assignee, as task_assigned", 
     taskId: task!.id,
     localChannel: { id: channel.id, serverId: server.id, deletedAt: null },
     actor: { type: "user", id: cre.id },
-    content: `cre assigned #${task!.taskNumber} "ship" to @${asg.name}`,
+    content: plainSystemText(`cre assigned #${task!.taskNumber} "ship" to @${asg.name}`),
     attention: { type: "user", id: asg.id, name: asg.name },
   });
   const notice = await latestMessage(taskRow!.conversationChannelId!);

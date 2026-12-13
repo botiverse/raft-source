@@ -338,15 +338,29 @@ async function refreshSubscriptionBeforeEntitlementGate(serverId: string, now: D
   await refreshSubscriptionForServerIfStale(serverId, now);
 }
 
+/**
+ * Whether the server's plan has the Pro features now (canUseProBillingFeatures:
+ * pro, founder or partner), read fresh: a stale subscription is refreshed from
+ * Stripe first. The refresh may call Stripe, so call this before a transaction
+ * that holds row locks, not inside it.
+ */
+export async function serverCanUseProBillingFeatures(
+  executor: DatabaseExecutor,
+  serverId: string,
+  now: Date = new Date(),
+): Promise<boolean> {
+  await refreshSubscriptionBeforeEntitlementGate(serverId, now);
+  const entitlement = await getServerBillingEntitlement(executor, serverId, now);
+  return canUseProBillingFeatures(entitlement.plan, now);
+}
+
 export async function requireTeamBillingFeature(
   executor: DatabaseExecutor,
   serverId: string,
   featureName: string,
   now: Date = new Date(),
 ): Promise<void> {
-  await refreshSubscriptionBeforeEntitlementGate(serverId, now);
-  const entitlement = await getServerBillingEntitlement(executor, serverId, now);
-  if (!canUseProBillingFeatures(entitlement.plan, now)) {
+  if (!await serverCanUseProBillingFeatures(executor, serverId, now)) {
     throw new Error(`${featureName} requires the Pro plan.`);
   }
 }

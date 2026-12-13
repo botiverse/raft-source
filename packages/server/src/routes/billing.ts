@@ -120,7 +120,7 @@ billingRouter.post("/checkout", async (req: Request, res: Response) => {
       return;
     }
 
-    const url = await billingService.createCheckoutSession(
+    const { url, closedEarlier } = await billingService.createCheckoutSession(
       req.serverId!,
       req.userId!,
       successUrl,
@@ -129,7 +129,7 @@ billingRouter.post("/checkout", async (req: Request, res: Response) => {
       { productEvents: getProductEventSink(req.app) },
     );
 
-    res.json({ url });
+    res.json({ url, closedEarlierCheckout: closedEarlier });
   } catch (err: any) {
     if (err instanceof CheckoutOutcomeUnknownError || err instanceof BillingSourceCheckBusyError || err instanceof PrepaidActiveError) {
       refuse(res, 409, { code: err.code, error: err.message });
@@ -170,6 +170,7 @@ async function handleSeatPackQuantityUpdate(req: Request, res: Response) {
 
     const { cancellationWithdrawn, ...result } = await billingService.updateProPackQuantity(req.serverId!, req.userId!, req.body);
     const entry = billingService.toBillingEntry(req.body?.entry);
+    // Not `processing`: Stripe has not answered whether it took the change (a timeout), and this event is a change Stripe accepted.
     if (result.status === "updated" || result.status === "pending_payment" || result.status === "pending_webhook") {
       void recordServerProductEvent(getProductEventSink(req.app), {
         event: "billing_seats_updated",
@@ -396,7 +397,7 @@ billingRouter.post("/prepaid/checkout", async (req: Request, res: Response) => {
     }
     const { months, seatQuantity } = parsePrepaidCheckoutBody(req.body);
     const { entry, openedFrom, surface, defaultSeatQuantity } = req.body;
-    const url = await billingService.createPrepaidCheckoutSession(req.serverId!, req.userId!, {
+    const { url, closedEarlier } = await billingService.createPrepaidCheckoutSession(req.serverId!, req.userId!, {
       months,
       seatQuantity,
       successUrl,
@@ -407,7 +408,7 @@ billingRouter.post("/prepaid/checkout", async (req: Request, res: Response) => {
       surface: typeof surface === "string" ? surface : undefined,
       defaultSeatQuantity: typeof defaultSeatQuantity === "number" ? defaultSeatQuantity : undefined,
     }, { productEvents: getProductEventSink(req.app) });
-    res.json({ url });
+    res.json({ url, closedEarlierCheckout: closedEarlier });
   } catch (err) {
     if (err instanceof PrepaidRequestError) {
       sendPrepaidRequestError(res, err);

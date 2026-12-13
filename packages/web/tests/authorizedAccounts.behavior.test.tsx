@@ -1,13 +1,15 @@
 // Settings › App authorizations (formerly Authorized accounts; App detail v6; RFC 087, Q5, Q27, R18;
 // design settings, m-settings, the Members' accounts mock): everyone's page, with two sections.
-// Connected accounts shows only while the Server flag `mcp_personal_accounts` is on and never for a
-// guest; Link previews, the viewer's own switch per App, always. A member sees Connected accounts;
+// Link previews first, the viewer's own switch per App, always; then Connected accounts, only while
+// the Server flag `mcp_personal_accounts` is on and never for a guest. A member sees Connected accounts;
 // an admin also Team accounts and Members' accounts, where Disconnect is the only action (it signs
 // the account out, takes it from every agent and tells the member). The Apps page links here.
+// At the end: Settings' other gated tab, IM bridges, a list of provider cards shown while any IM
+// provider's flag is on (Slack and Feishu).
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
-import { MANAGED_MCP_OAUTH_RESULT_CHANNEL, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { FEISHU_BRIDGE_FEATURE_FLAG_KEY, MANAGED_MCP_OAUTH_RESULT_CHANNEL, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
 import "./helpers/domSetup";
 import { TestIntlProvider } from "./helpers/intl";
 import { SettingsPanel } from "../src/components/settings/SettingsPanel";
@@ -16,7 +18,7 @@ import { DEFAULT_APPS_FILTERS } from "../src/components/apps/appsFilters";
 import type { McpAccountRow, McpAccountsView } from "../src/components/settings/mcpApps/mcpAppApi";
 import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
-import { resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
+import { MCP_ACCOUNT_MODEL_FLAG_KEY, resetServerFeatureFlagsForTests, resolveServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useServerStore } from "../src/store/serverStore";
 import { useSidebarRoute } from "../src/features/sidebar/hooks/useSidebarRoute";
 import type { Server } from "../src/store/serverStore";
@@ -93,12 +95,13 @@ const STAMP = { id: "app-stamp", name: "Stamp", icon: null };
 const SENTRY = { id: "app-sentry", name: "Sentry", icon: null };
 const CONSENTS = {
   allowed: [
+    // No `origin`: as a server from before it answered.
     { app: STAMP, scopes: ["profile"], source: "prompt", granted_at: "2026-11-02T00:00:00.000Z" },
-    { app: HANDS, scopes: ["profile"], source: "prompt", granted_at: "2026-11-01T00:00:00.000Z" },
+    { app: HANDS, origin: "https://hands.build", scopes: ["profile"], source: "prompt", granted_at: "2026-11-01T00:00:00.000Z" },
   ],
-  declined: [{ app: SENTRY, declined_at: "2026-11-03T00:00:00.000Z" }],
+  declined: [{ app: SENTRY, origin: "https://sentry.example.test:8443", declined_at: "2026-11-03T00:00:00.000Z" }],
 };
-type Consents = { allowed: { app: typeof HANDS; granted_at: string }[]; declined: { app: typeof HANDS; declined_at: string }[] };
+type Consents = { allowed: { app: typeof HANDS; origin?: string; additional_origins?: string[]; granted_at: string }[]; declined: { app: typeof HANDS; origin?: string; additional_origins?: string[]; declined_at: string }[] };
 
 function setUp({ role, flag, view, consents = CONSENTS }: { role: Server["role"]; flag: boolean; view?: McpAccountsView; consents?: Consents }) {
   const current = server(role);
@@ -282,7 +285,7 @@ test("someone who isn't a member of the server is shown Account", () => {
   expect(shownTab()).toBe("account");
 });
 
-test("the page is App authorizations: Connected accounts (and an admin's parts), then Link previews", async () => {
+test("the page is App authorizations: Link previews, then Connected accounts (and an admin's parts)", async () => {
   setUp({ role: "admin", flag: true, view: ADMIN_VIEW });
   renderSettings();
   await screen.findByTestId("members-accounts");
@@ -290,13 +293,73 @@ test("the page is App authorizations: Connected accounts (and an admin's parts),
   expect(within(screen.getByTestId("connected-accounts")).getByRole("heading", { name: "Accounts you connected" })).toBeTruthy();
   const linkPreviews = screen.getByTestId("link-previews");
   expect(within(linkPreviews).getByRole("heading", { name: "Link previews" })).toBeTruthy();
-  const order = ["connected-accounts", "shared-accounts", "members-accounts", "link-previews"].map((id) => screen.getByTestId(id));
+  const order = ["link-previews", "connected-accounts", "shared-accounts", "members-accounts"].map((id) => screen.getByTestId(id));
   for (let i = 1; i < order.length; i++) {
     expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   }
+  // Link previews is the page's first section; the accounts below it are parted by their own hairline.
+  expect(screen.getByTestId("app-authorizations").firstElementChild).toBe(linkPreviews);
 });
 
-test("Link previews lists every App the viewer answered for, by name, with a switch saying its state", async () => {
+// Skeleton audit round 13 (#proj-raft-ui:#351): while the accounts load, nothing above them waits on
+// them (Link previews is drawn first, whole), and there is no tall spinner block to vanish.
+test("while Connected accounts load, Link previews is above and they hold their own heading and one placeholder row", async () => {
+  setUp({ role: "member", flag: true });
+  const consentsAnswer = fixture.get.getMockImplementation()!;
+  fixture.get.mockImplementation((url: string) => (url === "/mcp/accounts" ? new Promise(() => {}) : consentsAnswer(url)));
+  renderSettings();
+  await screen.findByTestId("link-preview-switch-app-hands");
+  const loading = screen.getByTestId("authorized-accounts-loading");
+  expect(loading.getAttribute("aria-busy")).toBe("true");
+  const section = loading.closest("section")!;
+  expect(within(section).getByRole("heading", { name: "Accounts you connected" })).toBeTruthy();
+  expect(loading.querySelectorAll("[data-slot=list-row]").length).toBe(1);
+  expect(screen.getByTestId("app-authorizations").querySelector(".min-h-40")).toBeNull();
+  expect(screen.getByTestId("link-previews").compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+test("opened before the server's flags arrive, it shows Link previews at once; the accounts come below once they do", async () => {
+  const current = server("member");
+  useServerStore.setState({ servers: [current], current, members: [], loading: false } as never);
+  // The flags' read never answers here: they stay unknown until the test sets them.
+  fixture.post.mockImplementation((url: string) => (url === "/feature-flags/evaluate" ? new Promise(() => {}) : Promise.resolve({ data: {} })));
+  fixture.get.mockImplementation(async (url: string) => {
+    if (url === "/mcp/accounts") return { data: MEMBER_VIEW };
+    if (url === "/integrations/link-preview-consents") return { data: CONSENTS };
+    return { data: {} };
+  });
+  renderSettings();
+  expect(await screen.findByTestId("link-preview-switch-app-hands")).toBeTruthy();
+  expect(shownTab()).toBe("authorized-accounts");
+  expect(screen.queryByTestId("settings-tab-pending")).toBeNull();
+  expect(screen.queryByTestId("connected-accounts")).toBeNull();
+  act(() => {
+    resolveServerFeatureFlagsForTests(SERVER_ID);
+    setServerFeatureFlagForTests(SERVER_ID, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, true);
+  });
+  const connected = await screen.findByTestId("connected-accounts");
+  expect(screen.getByTestId("link-previews").compareDocumentPosition(connected) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+});
+
+test("with the account model on, its accounts draw nothing while they load and nothing when there are none", async () => {
+  setUp({ role: "member", flag: false });
+  setServerFeatureFlagForTests(SERVER_ID, MCP_ACCOUNT_MODEL_FLAG_KEY, true);
+  const consentsAnswer = fixture.get.getMockImplementation()!;
+  let answerMine: (value: { data: unknown[] }) => void = () => {};
+  fixture.get.mockImplementation((url: string) => (url === "/mcp/me/accounts" ? new Promise((resolve) => { answerMine = resolve; }) : consentsAnswer(url)));
+  renderSettings();
+  await screen.findByTestId("link-preview-switch-app-hands");
+  const loading = await screen.findByTestId("mcp-model-my-accounts-loading");
+  expect(loading.getAttribute("aria-busy")).toBe("true");
+  expect(loading.className).toContain("sr-only");
+  const accounts = screen.getByTestId("app-authorizations-accounts");
+  expect(accounts.querySelector("[data-slot=form-section]")).toBeNull();
+  await act(async () => { answerMine({ data: [] }); });
+  expect(screen.queryByTestId("mcp-model-my-accounts-loading")).toBeNull();
+  expect(accounts.childElementCount).toBe(0);
+});
+
+test("Link previews lists every App the viewer answered for, by name, with a switch saying its state for the App's address", async () => {
   setUp({ role: "member", flag: true });
   renderSettings();
   await screen.findByTestId("link-preview-switch-app-hands");
@@ -305,9 +368,31 @@ test("Link previews lists every App the viewer answered for, by name, with a swi
   expect(rows.map((row) => row.getAttribute("data-link-preview-app"))).toEqual(["app-hands", "app-sentry", "app-stamp"]);
   const hands = screen.getByRole("switch", { name: "Link previews from Hands" });
   expect(hands.getAttribute("aria-checked")).toBe("true");
-  expect(within(rows[0]).getByText("Hands links expand into cards")).toBeTruthy();
+  // The text names the host of the App's link-preview origin (v6 19-accounts-panel), the switch the App.
+  expect(within(rows[0]).getByText("hands.build links expand into cards")).toBeTruthy();
   expect(screen.getByRole("switch", { name: "Link previews from Sentry" }).getAttribute("aria-checked")).toBe("false");
-  expect(within(rows[1]).getByText("Sentry links show only the address")).toBeTruthy();
+  expect(within(rows[1]).getByText("sentry.example.test:8443 links show only the address")).toBeTruthy();
+  // No origin sent: the App's name.
+  expect(within(rows[2]).getByText("Stamp links expand into cards")).toBeTruthy();
+});
+
+test("an App registered for more domains (#proj-apps:#159): the row names its domain and \"N more\", which opens every domain", async () => {
+  setUp({ role: "member", flag: true, consents: {
+    allowed: [{ app: HANDS, origin: "https://hands.build", additional_origins: ["https://hands.dev", "https://new.hands.build", "not a url"], granted_at: "2026-11-01T00:00:00.000Z" }],
+    declined: [{ app: SENTRY, origin: "https://sentry.example.test:8443", additional_origins: ["https://sentry.example.org"], declined_at: "2026-11-03T00:00:00.000Z" }],
+  } });
+  renderSettings();
+  await screen.findByTestId("link-preview-switch-app-hands");
+  const [hands, sentry] = screen.getAllByTestId("link-preview-switch-row");
+  // The whole sentence, the count a control inside it (an unreadable origin is left out).
+  expect(within(hands!).getByText((_, node) => node?.getAttribute("data-slot") === "list-row-description" && node.textContent === "hands.build and 2 more domains links expand into cards")).toBeTruthy();
+  expect(within(sentry!).getByText((_, node) => node?.getAttribute("data-slot") === "list-row-description" && node.textContent === "sentry.example.test:8443 and 1 more domain links show only the address")).toBeTruthy();
+  fireEvent.click(within(hands!).getByTestId("link-preview-more-sites-app-hands"));
+  const sites = await screen.findByTestId("link-preview-sites-app-hands");
+  expect(within(sites).getByText("Domains")).toBeTruthy();
+  expect(within(sites).getAllByRole("listitem").map((item) => item.textContent)).toEqual(["hands.build", "hands.dev", "new.hands.build"]);
+  // The switch is still the App's one switch.
+  expect(screen.getByRole("switch", { name: "Link previews from Hands" }).getAttribute("aria-checked")).toBe("true");
 });
 
 test("turning an App's link previews off declines them, and on allows them, then the list is read again", async () => {
@@ -449,7 +534,7 @@ test("the settings sidebar lists App authorizations among the viewer's own on th
         location: { pathname: "/s/acme/settings/account" },
         raftBenchEnabled: false,
         labsUiEnabled: false,
-        slackBridgeEnabled: false,
+        imBridgesEnabled: false,
       } as never,
       { currentRole: role, canViewBillingSettings: false, canViewAdministrationSettings: false } as never,
       { openComputerId: null } as never,
@@ -538,4 +623,104 @@ test("a reload still in flight when the server changes never replaces the new se
   expect(screen.getByText("alice@beta.com")).toBeTruthy();
   expect(screen.queryByText("alice@acme.com")).toBeNull();
   expect(screen.queryByTestId("authorized-accounts-loading")).toBeNull();
+});
+
+// Settings › IM bridges: shown while any IM provider's flag is on. The page is one overview of the providers that are
+// on, read from GET /im-bridges; each connection has its own sub-page. Production today: Slack on, Feishu off.
+function setUpIMBridges(slackFlag: boolean | "loading", feishuFlag = false) {
+  const current = server("owner");
+  useServerStore.setState({ servers: [current], current, members: [], loading: false } as never);
+  if (slackFlag !== "loading") {
+    resolveServerFeatureFlagsForTests(SERVER_ID);
+    setServerFeatureFlagForTests(SERVER_ID, SLACK_BRIDGE_FEATURE_FLAG_KEYS.master, slackFlag);
+    setServerFeatureFlagForTests(SERVER_ID, FEISHU_BRIDGE_FEATURE_FLAG_KEY, feishuFlag);
+  }
+  // The overview (and a provider's card) loads; leave it loading.
+  fixture.get.mockImplementation(() => new Promise(() => {}));
+}
+
+/** Settings at a full address, so the page reads its sub-page (`/settings/im-bridges/<provider>`). */
+function renderSettingsAt(path: string) {
+  return render(
+    <TestIntlProvider>
+      <MemoryRouter initialEntries={[path]}>
+        <Routes>
+          <Route path="/s/:serverSlug/settings/im-bridges/*" element={<SettingsPanel tab="im-bridges" />} />
+        </Routes>
+      </MemoryRouter>
+    </TestIntlProvider>,
+  );
+}
+
+const readUrls = () => fixture.get.mock.calls.map(([url]) => String(url).split("?")[0]);
+
+test("IM bridges with the Slack flag on shows the one overview, read from /im-bridges", () => {
+  setUpIMBridges(true);
+  renderSettings("im-bridges");
+  expect(shownTab()).toBe("im-bridges");
+  expect(screen.getByTestId("im-bridges-overview")).toBeTruthy();
+  expect(readUrls()).toEqual(["/im-bridges"]);
+});
+
+test("IM bridges with only the Feishu flag on shows the same overview", () => {
+  setUpIMBridges(false, true);
+  renderSettings("im-bridges");
+  expect(shownTab()).toBe("im-bridges");
+  expect(screen.getByTestId("im-bridges-overview")).toBeTruthy();
+  expect(readUrls()).toEqual(["/im-bridges"]);
+});
+
+test("Feishu off (production): Feishu's own address shows the overview under IM bridges, never Feishu's setup", () => {
+  setUpIMBridges(true, false);
+  renderSettingsAt("/s/acme/settings/im-bridges/feishu");
+  expect(screen.getByTestId("im-bridges-overview")).toBeTruthy();
+  expect(screen.queryByTestId("im-bridge-connection-page-feishu")).toBeNull();
+  expect(screen.getByTestId("settings-panel-header").textContent ?? "").not.toMatch(/Feishu/);
+  expect(readUrls().some((url) => url.includes("feishu"))).toBe(false);
+});
+
+test("Feishu on: Feishu's address is its connection page, titled IM bridges › Feishu", () => {
+  setUpIMBridges(true, true);
+  renderSettingsAt("/s/acme/settings/im-bridges/feishu");
+  expect(screen.getByTestId("im-bridge-connection-page-feishu")).toBeTruthy();
+  expect(screen.getByTestId("settings-panel-header").textContent ?? "").toMatch(/Feishu/);
+});
+
+test("IM bridges with the Slack flag off falls back to Account and reads nothing", () => {
+  setUpIMBridges(false);
+  renderSettings("im-bridges");
+  expect(shownTab()).toBe("account");
+  expect(screen.queryByTestId("im-bridges-overview")).toBeNull();
+  expect(fixture.get.mock.calls.some(([url]) => /^\/(slack-bridge|im-bridges)/.test(String(url)))).toBe(false);
+});
+
+test("IM bridges waits on its tab while the flags load, showing no provider", () => {
+  setUpIMBridges("loading");
+  renderSettings("im-bridges");
+  expect(shownTab()).toBe("im-bridges");
+  expect(screen.queryByTestId("im-bridges-overview")).toBeNull();
+  expect(fixture.get.mock.calls.some(([url]) => String(url).startsWith("/im-bridges"))).toBe(false);
+});
+
+test("the settings sidebar lists IM bridges only when an IM provider is on", () => {
+  const ids = (imBridgesEnabled: boolean) => {
+    const { result, unmount } = renderHook(() => useSidebarRoute(
+      false,
+      {
+        formatMessage: ({ id }: { id: string }) => id,
+        navigate: vi.fn(),
+        location: { pathname: "/s/acme/settings/account" },
+        raftBenchEnabled: false,
+        labsUiEnabled: false,
+        imBridgesEnabled,
+      } as never,
+      { currentRole: "owner", canViewBillingSettings: false, canViewAdministrationSettings: false } as never,
+      { openComputerId: null } as never,
+    ));
+    const found = result.current.settingsSidebarGroups.flatMap((group) => group.items.map((item) => item.id));
+    unmount();
+    return found;
+  };
+  expect(ids(true)).toContain("im-bridges");
+  expect(ids(false)).not.toContain("im-bridges");
 });

@@ -1566,3 +1566,237 @@ test("an accepted result that the Server did not fire is logged, since no `fired
     harness.cleanup();
   }
 });
+
+test("#proj-deploy:#39: an unwoken accepted fire retries on the agent's Working -> Idle edge, and an owner stop ends its retries", async () => {
+  let wakeable = false;
+  const harness = createHarness({ notifyInbox: async () => wakeable });
+  try {
+    harness.runtime.handleServerMessage({
+      type: "reminder.upsert",
+      agentId: AGENT_B,
+      reminder: makeJob({ fireAt: new Date(5).toISOString() }),
+    });
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    await acceptLatestRequest(harness, AGENT_B);
+    const tries = harness.wakes.length;
+    assert.ok(tries >= 1);
+
+    wakeable = true;
+    harness.runtime.onAgentWakeable(AGENT_B);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.wakes.length, tries + 1, "tried at once on the edge");
+    harness.clock.advanceBy(60 * 60 * 1_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.wakes.length, tries + 1, "woken: nothing left to retry");
+  } finally {
+    harness.cleanup();
+  }
+
+  const stopped = createHarness({ notifyInbox: async () => false });
+  try {
+    stopped.runtime.handleServerMessage({
+      type: "reminder.upsert",
+      agentId: AGENT_B,
+      reminder: makeJob({ fireAt: new Date(5).toISOString() }),
+    });
+    stopped.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    await acceptLatestRequest(stopped, AGENT_B);
+    stopped.runtime.onAgentStopped(AGENT_B, "lifecycle");
+    stopped.runtime.onAgentStopped(AGENT_B, "owner_stop");
+    const tries = stopped.wakes.length;
+    for (let i = 0; i < 120; i += 1) {
+      stopped.clock.advanceBy(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(stopped.wakes.length, tries, "no retry after an owner stop");
+    assert.equal(stopped.getInbox(AGENT_B).list().length, 1, "the item stays for the next start");
+  } finally {
+    stopped.cleanup();
+  }
+});
+
+test("#triage:#778: a snapshot's unseen fire becomes an item and a wake on a Computer that doesn't hold it; a second snapshot adds neither", async () => {
+  const harness = createHarness();
+  try {
+    const job = makeJob({ fireAt: new Date(5).toISOString(), version: 3 });
+    const snapshot = {
+      type: "reminder.snapshot" as const,
+      agentId: AGENT_B,
+      reminders: [],
+      unseenFires: [{ job, firedAt: new Date(5).toISOString(), catchup: false }],
+    };
+    harness.runtime.handleServerMessage(snapshot);
+    await new Promise((resolve) => setImmediate(resolve));
+    const items = harness.getInbox(AGENT_B).list();
+    assert.deepEqual(items.map((item) => item.sourceRef), [{ kind: "reminder", id: job.reminderId, revision: "3" }]);
+    assert.deepEqual(harness.wakes, [AGENT_B]);
+    assert.equal(findLatestRequest(harness.sent, AGENT_B), undefined, "no new fire request: the Server already accepted it");
+
+    harness.runtime.handleServerMessage(snapshot);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.getInbox(AGENT_B).list().length, 1);
+    assert.deepEqual(harness.wakes, [AGENT_B], "no second wake");
+
+    harness.runtime.handleServerMessage({ ...snapshot, unseenFires: [{ ...snapshot.unseenFires[0]!, job: { ...job, ownerAgentId: AGENT_A } }] });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.getInbox(AGENT_A).list().length, 0, "another agent's fire is refused");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("#triage:#778: a fire still retrying its wake here gets no second item and no extra wake from a snapshot that re-sends it", async () => {
+  const harness = createHarness({ notifyInbox: async () => false });
+  try {
+    const job = makeJob({ fireAt: new Date(5).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: job });
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    await acceptLatestRequest(harness, AGENT_B);
+    // Into the backoff: the budget is spent, a long retry timer is armed.
+    for (let i = 0; i < 20; i += 1) {
+      harness.clock.advanceBy(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const wakes = harness.wakes.length;
+    assert.equal(harness.getInbox(AGENT_B).list().length, 1);
+
+    harness.runtime.handleServerMessage({
+      type: "reminder.snapshot",
+      agentId: AGENT_B,
+      reminders: [],
+      unseenFires: [{ job, firedAt: new Date(5).toISOString(), catchup: false }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(harness.getInbox(AGENT_B).list().length, 1, "no second item");
+    assert.equal(harness.wakes.length, wakes, "no extra wake");
+
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("#triage:#778: a fire this Computer acked only locally (before reminder-server-ack@1, backfill not yet run) is not re-sent by a snapshot", async () => {
+  const harness = createHarness();
+  try {
+    const job = makeJob({ fireAt: new Date(5).toISOString(), version: 4 });
+    const inbox = harness.getInbox(AGENT_B);
+    const mint = inbox.mint({
+      appId: "system.reminder",
+      notificationClass: "due",
+      sourceRef: { kind: "reminder", id: job.reminderId, revision: "4" },
+      summary: "Reminder due",
+    });
+    assert.ok(mint.ok);
+    const [item] = inbox.list();
+    assert.ok(inbox.ack(item!.itemId));
+    assert.equal(inbox.list().length, 0);
+
+    harness.runtime.handleServerMessage({
+      type: "reminder.snapshot",
+      agentId: AGENT_B,
+      reminders: [],
+      unseenFires: [{ job, firedAt: new Date(5).toISOString(), catchup: false }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(inbox.list().length, 0, "no item for a fire acked here");
+    assert.deepEqual(harness.wakes, [], "no wake");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("an agent moved off this Computer: its reminders neither fire nor retry here, and the Server's pushes during the move don't re-arm them", async () => {
+  const harness = createHarness();
+  try {
+    const later = makeJob({ reminderId: "22222222-2222-4222-8222-222222222222", fireAt: new Date(60_000).toISOString() });
+    const due = makeJob({ fireAt: new Date(5).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: later });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: due });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_A, reminder: makeJob({ reminderId: "33333333-3333-4333-8333-333333333333", ownerAgentId: AGENT_A, fireAt: new Date(60_000).toISOString() }) });
+    // One fire already sent, never answered (the Server drops a moved agent's fire request).
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(findLatestRequest(harness.sent, AGENT_B));
+
+    harness.runtime.onAgentMovingAway(AGENT_B);
+    const dropped = harness.traces.find((trace) => trace.name === "daemon.app_source.owner_departed");
+    assert.equal(dropped?.attrs.outcome, "dropped");
+    assert.equal(dropped?.attrs.schedules_dropped, 1);
+    assert.equal(dropped?.attrs.receipts_dropped, 1);
+
+    // During the move the Server still names this Computer: its re-push and snapshot are ignored.
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: { ...later, version: later.version + 1 } });
+    harness.runtime.handleServerMessage({ type: "reminder.snapshot", agentId: AGENT_B, reminders: [later] });
+    harness.runtime.requestSnapshot(AGENT_B);
+
+    harness.sent.length = 0;
+    for (let i = 0; i < 240; i += 1) {
+      harness.clock.advanceBy(60_000);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(
+      harness.sent.filter((message) => "agentId" in message && message.agentId === AGENT_B).map((message) => message.type),
+      [],
+      "nothing for the moved agent: no fire request, no retry, no arm receipt, no snapshot request",
+    );
+    assert.equal(
+      harness.traces.filter((trace) => trace.name === "daemon.app_source.retry" && trace.attrs.owner_agent_id === AGENT_B).length,
+      0,
+    );
+    assert.ok(findLatestRequest(harness.sent, AGENT_A), "another agent's reminder still fires");
+
+    // The cutover wait ran out (it moved): nothing is asked for it.
+    harness.runtime.onAgentMoveEnded(AGENT_B, false);
+    assert.equal(harness.sent.filter((message) => message.type === "reminder.snapshot.request").length, 0);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a cancelled move keeps the agent's reminders here: the move's end asks for them again and they fire", async () => {
+  const harness = createHarness();
+  try {
+    // A fire that already woke the agent, its item not read yet.
+    const woken = makeJob({ reminderId: "44444444-4444-4444-8444-444444444444", fireAt: new Date(5).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: woken });
+    harness.clock.advanceBy(5);
+    await new Promise((resolve) => setImmediate(resolve));
+    await acceptLatestRequest(harness, AGENT_B);
+    const [item] = harness.getInbox(AGENT_B).list();
+    assert.ok(item);
+
+    const job = makeJob({ fireAt: new Date(60_000).toISOString() });
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: job });
+    harness.runtime.onAgentMovingAway(AGENT_B);
+    harness.sent.length = 0;
+
+    harness.runtime.onAgentMoveEnded(AGENT_B, true);
+    assert.deepEqual(harness.sent, [{ type: "reminder.snapshot.request", agentId: AGENT_B }]);
+    harness.runtime.handleServerMessage({ type: "reminder.snapshot", agentId: AGENT_B, reminders: [job] });
+    assert.ok(harness.sent.some((message) => message.type === "reminder.armed" && message.agentId === AGENT_B));
+
+    harness.clock.advanceBy(60_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(findLatestRequest(harness.sent, AGENT_B)?.reminderId, job.reminderId, "it fires here again");
+    assert.equal(harness.runtime.beforeAck(AGENT_B, item), true, "the woken fire's item can still be read here");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("a deleted agent's reminders stop on this Computer (agent:stop deleted)", async () => {
+  const harness = createHarness();
+  try {
+    harness.runtime.handleServerMessage({ type: "reminder.upsert", agentId: AGENT_B, reminder: makeJob({ fireAt: new Date(60_000).toISOString() }) });
+    harness.runtime.onAgentStopped(AGENT_B, "deleted");
+    harness.sent.length = 0;
+    harness.clock.advanceBy(120_000);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(findLatestRequest(harness.sent, AGENT_B), undefined);
+  } finally {
+    harness.cleanup();
+  }
+});

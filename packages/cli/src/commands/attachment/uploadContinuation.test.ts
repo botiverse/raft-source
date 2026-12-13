@@ -164,13 +164,18 @@ test("on: asks instead (exit 10, nothing sent); c uploads the file once and prin
   const run = await runRaft(UPLOAD(), server);
   const id = continuationIdOf(run);
   assert.equal(run.stderr, "");
+  // The push the question tells the agent to make is in the ask (not only after answer a), and running it needs no answer.
+  const alternatives = hold().nextAction.split("\n").slice(0, -1);
+  assert.ok(alternatives.some((line) => line.includes("raft artifact push ")), "the alternative's commands");
   assert.equal(run.stdout, [
     hold().message,
+    ...alternatives.map((line) => `  ${line}`),
     `Answer with one of these (continuation ${id}, expires at 10:10 UTC):`,
     "  a) Don't upload",
     `     cont ${id} a`,
     "  c) Upload it anyway",
     `     cont ${id} c`,
+    "If you run those instead, this question needs no answer: nothing was uploaded.",
     "",
   ].join("\n"));
   assert.deepEqual(server.requests, [], "nothing sent before the question");
@@ -187,6 +192,11 @@ test("on: asks instead (exit 10, nothing sent); c uploads the file once and prin
   assert.deepEqual(again, done);
   assert.equal(server.uploads, 1, "uploaded once");
 
+  // What a refusal prints after "check before running anything again:" once the upload may have run (kept on the
+  // tombstone): an upload posts nothing, so it is no read of the conversation, and a second upload is harmless.
+  const tombstone = await createCliContinuationStore(agentId, { SLOCK_CLI_STATE_DIR: process.env.SLOCK_CLI_STATE_DIR, RAFT_HOME: process.env.RAFT_HOME }).getTombstone(parseContinuationId(id)!);
+  assert.equal(tombstone?.check, "An upload posts nothing, so there is nothing to check: running raft attachment upload again only makes another attachment id.");
+
   // The ledger kept no hold: the same upload again asks again.
   continuationIdOf(await runRaft(UPLOAD(), server));
 });
@@ -196,7 +206,7 @@ test("on: a prints the push to make instead; nothing is uploaded", async () => {
   const id = continuationIdOf(await runRaft(UPLOAD(), server));
   const none = await cont(server, id, "a");
   assert.equal(none.exitCode, 0, none.stderr);
-  assert.equal(none.stdout, `Not uploaded. Instead:\n${hold().nextAction.split("\n").slice(0, -1).join("\n")}\n`);
+  assert.equal(none.stdout, `Not uploaded: nothing was sent. Instead:\n${hold().nextAction.split("\n").slice(0, -1).join("\n")}\n`);
   assert.ok(none.stdout.includes(`  raft artifact push ${root}/work/plan --target "#proj-workspace" --title "plan"\n`), none.stdout);
   assert.ok(!none.stdout.includes("run the same command again"), none.stdout);
   assert.deepEqual(server.requests, []);

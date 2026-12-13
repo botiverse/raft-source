@@ -76,7 +76,7 @@ import {
   versionNotFound,
   viewActor,
 } from "./apiCommon";
-import { autoSubscribeMentionedUsers, checkCommentFields, checkFileIn, evaluateHold, held, newCommentId, resolveMentions, type CommentHold } from "./comments";
+import { autoSubscribeMentionedActors, checkCommentFields, checkFileIn, evaluateHold, held, newCommentId, resolveMentions, type CommentHold } from "./comments";
 import { claimCommentImages, commentImagesPart } from "./commentImages";
 import { followerRecipients, recordArtifactEvent } from "./events";
 import { reopenThreadsOf } from "./resolutions";
@@ -266,7 +266,7 @@ async function writeReview(tx: DatabaseExecutor, input: {
     ],
   });
   const newlySubscribed = await autoSubscribe(tx, locked.id, author, "commented");
-  await autoSubscribeMentionedUsers(tx, locked, all.flatMap((comment) => comment.mentions), author, locked.lastPosition);
+  const newlyFollowedAgents = await autoSubscribeMentionedActors(tx, locked, all.flatMap((comment) => comment.mentions), author, locked.lastPosition);
   const entries = rows.map((row, index) => ({ row, mentioned: all[index]!.mentionedAgents }));
   const noticed = await noticeReview({
     executor: tx,
@@ -277,6 +277,7 @@ async function writeReview(tx: DatabaseExecutor, input: {
     summary: summary ? entries[entries.length - 1]! : null,
     now,
     following,
+    newlyFollowedAgents,
   });
   return { review: written, comments: summary ? rows.slice(0, -1) : rows, summary, newlySubscribed, eventId: event.id, ...noticed };
 }

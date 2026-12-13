@@ -1,0 +1,36 @@
+{
+  "formatVersion": 1,
+  "id": "done_request_thread_storage_frontier",
+  "rule": "done_request",
+  "title": "A thread row past 2^53: Done sends the frontier exactly, to the threads endpoint",
+  "why": "Seqs are 64-bit; a frontier through a float would be off by one here.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxStore.ts (markDone)",
+      "packages/web/src/store/inboxActivityWrites.ts (markDoneOnServer)"
+    ],
+    "app": [
+      "botiverse/mobile#3247 (Done request with the storage frontier)"
+    ]
+  },
+  "given": {
+    "row": {
+      "kind": "thread",
+      "id": "thread-1",
+      "doneFrontierSeq": "9007199254740993"
+    }
+  },
+  "steps": [],
+  "expect": {
+    "request": {
+      "method": "POST",
+      "path": "/api/channels/threads/done",
+      "body": {
+        "threadChannelId": "thread-1",
+        "throughActivitySeq": "9007199254740993",
+        "frontierSpace": "storage"
+      }
+    }
+  }
+}

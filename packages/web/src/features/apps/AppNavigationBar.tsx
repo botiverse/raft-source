@@ -3,7 +3,10 @@ import { EllipsisVertical, Plus, X } from "lucide-react";
 import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@botiverse/raft-ui";
 import { useAppNavigationBar } from "./useAppNavigationBar";
 
-/** The App's ⋮ on its card on the Apps page: Add to navigation bar, or Remove from navigation bar. */
+/**
+ * The App's ⋮ on its card on the Apps page: Add to navigation bar, or Remove from navigation bar (shown disabled
+ * where it can't be done: the phone's bar keeps at least one place).
+ */
 export function AppCardMenu({ clientId, name }: { clientId: string; name: string }) {
   const { formatMessage } = useIntl();
   const bar = useAppNavigationBar(clientId, name);
@@ -19,7 +22,7 @@ export function AppCardMenu({ clientId, name }: { clientId: string; name: string
         )}
       />
       <DropdownMenuContent align="end" aria-label={label}>
-        <DropdownMenuItem onClick={bar.toggle} data-testid={bar.onList ? "app-card-menu-remove-from-bar" : "app-card-menu-add-to-bar"}>
+        <DropdownMenuItem onClick={bar.toggle} disabled={bar.disabled} data-testid={bar.onList ? "app-card-menu-remove-from-bar" : "app-card-menu-add-to-bar"}>
           {bar.onList ? <X aria-hidden /> : <Plus aria-hidden />}
           <span>{formatMessage({ id: bar.onList ? "layout.railPlaces.remove" : "layout.railPlaces.add" })}</span>
         </DropdownMenuItem>
@@ -32,7 +35,7 @@ export function AppCardMenu({ clientId, name }: { clientId: string; name: string
 export function AppNavigationBarButton({ bar }: { bar: NonNullable<ReturnType<typeof useAppNavigationBar>> }) {
   const { formatMessage } = useIntl();
   return (
-    <Button type="button" variant="outline" size="md" onClick={bar.toggle} data-testid={bar.onList ? "app-detail-remove-from-bar" : "app-detail-add-to-bar"}>
+    <Button type="button" variant="outline" size="md" onClick={bar.toggle} disabled={bar.disabled} data-testid={bar.onList ? "app-detail-remove-from-bar" : "app-detail-add-to-bar"}>
       {bar.onList ? <X aria-hidden /> : <Plus aria-hidden />}
       {formatMessage({ id: bar.onList ? "layout.railPlaces.remove" : "layout.railPlaces.add" })}
     </Button>

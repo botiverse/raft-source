@@ -65,14 +65,12 @@ test("someone who can't read a message is never told it is behind the window", a
   assert.equal(readable.kind === "readable" && readable.localChannelId, fx.secret.id);
 
   // An agent outside the channel: not found, not "old". Once it may read: the window.
-  const asAgent = (messageId: string, alsoRequire?: () => Promise<boolean>) =>
-    resolveMessageResourceAccess({ messageId, serverId: fx.server.id, actor: { type: "agent", id: fx.agent.id, alsoRequire } });
+  const asAgent = (messageId: string) =>
+    resolveMessageResourceAccess({ messageId, serverId: fx.server.id, actor: { type: "agent", id: fx.agent.id } });
   assert.equal((await asAgent(fx.old.id)).kind, "no_access");
   await addAgent(fx.secret.id, fx.agent.id);
   assert.equal((await asAgent(fx.old.id)).kind, "history_limited");
   assert.equal((await asAgent(fx.recent.id)).kind, "readable");
-  const confined = await asAgent(fx.old.id, async () => false);
-  assert.equal(confined.kind === "no_access" && confined.reason, "not_found", "a route's extra condition is part of access");
 
   const invalid = await asAgent("not-an-id");
   assert.deepEqual(invalid.kind === "no_access" && { reason: invalid.reason, status: invalid.status }, { reason: "id_invalid", status: 400 });

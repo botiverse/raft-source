@@ -2,7 +2,7 @@ import {
   ContextMenu, ContextMenuCheckboxItem, ContextMenuContent, ContextMenuItem, ContextMenuItemLabel, ContextMenuLabel,
   ContextMenuRadioGroup, ContextMenuSeparator,
 } from "@botiverse/raft-ui";
-import { Plus, Trash2, Pencil, FolderPlus, ListChecks } from "lucide-react";
+import { Plus, Trash2, Pencil, FolderPlus, ListChecks, ListPlus, Hash } from "lucide-react";
 import { ExternalChannelIcon } from "../../../components/channel/channelKindIcon";
 import { ANCHORED_MENU_CLASS, cancelUnmanagedPopoverDismiss, useAnchorHiddenCloseRef } from "../../../components/ui/useAnchorHiddenClose";
 import DismissBackdrop from "../../../components/ui/DismissBackdrop";
@@ -35,7 +35,7 @@ export function SidebarSectionContextMenu({ data, view, sync, createActions, ite
     jointChannelSortMode, dmSortMode, pinnedSortMode, joinedChannelsOnly, hideEmptySections,
   } = view;
   const { closeSectionCtx } = sync;
-  const { openCreateChannelFromSectionMenu, openCreateJointChannelDialog } = createActions;
+  const { openCreateChannelFromSectionMenu, openCreateJointChannelDialog, addToContextSection, createChannelInContextSection } = createActions;
   const { jointSectionLabelId } = items;
   const {
     contextCustomSection, selectSectionSortMode, toggleJoinedChannelsOnlyFromMenu,
@@ -67,6 +67,22 @@ export function SidebarSectionContextMenu({ data, view, sync, createActions, ite
               className={`min-w-60 max-w-(--available-width) ${ANCHORED_MENU_CLASS}`}
               onMouseDown={stopSidebarContextMenuPropagation}
             >
+              {/* A custom section's + menu, first (task #589). */}
+              {contextCustomSection && (
+                <>
+                  <ContextMenuItem onClick={addToContextSection} data-testid="sidebar-section-menu-add-conversations">
+                    <ListPlus />
+                    <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.addConversationsMenu" })}</ContextMenuItemLabel>
+                  </ContextMenuItem>
+                  {canCreateChannel && (
+                    <ContextMenuItem onClick={createChannelInContextSection} data-testid="sidebar-section-menu-create-channel">
+                      <Hash />
+                      <ContextMenuItemLabel>{formatMessage({ id: "layout.sidebar.createChannelMenu" })}</ContextMenuItemLabel>
+                    </ContextMenuItem>
+                  )}
+                  <ContextMenuSeparator />
+                </>
+              )}
               <ContextMenuLabel>
                 {formatMessage({ id: "layout.sidebar.sortMenuTitle" })}
               </ContextMenuLabel>

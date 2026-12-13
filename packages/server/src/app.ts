@@ -1,3 +1,7 @@
+import { primaryAvailabilityEnforced, withPrimaryRequestGuard } from "./db/primaryAvailability";
+import { pingDatabase } from "./db/index";
+import { getDbLivenessTracker, livezStatus } from "./dbLiveness";
+import { probeSeqHeadroom } from "./services/seqHeadroomTripwire";
 import { conversationWorkerStateRouter } from "./routes/conversationWorkerState";
 import { appSumoHandlers } from "./routes/appSumo";
 import { ssoRouter } from "./routes/sso";
@@ -12,7 +16,9 @@ import {
 import express, { type Express, type NextFunction, type Request, type RequestHandler, type Response } from "express";
 import helmet from "helmet";
 import cors, { type CorsOptions } from "cors";
-import { AGENT_CONTEXT_VIEW_RESULT_ROUTE, INBOX_BACKEND_HEADER, aiTrainingCrawlerRobotsLines } from "@botiverse/raft-shared";
+import { AGENT_API_RATE_LIMITED_CODE, AGENT_CONTEXT_VIEW_RESULT_ROUTE, INBOX_BACKEND_HEADER, RAFT_DAEMON_VERSION_HEADER, aiTrainingCrawlerRobotsLines } from "@botiverse/raft-shared";
+import { MEDIA_CAPABILITIES_HEADER } from "@botiverse/raft-shared/src/mediaSignedUrl";
+import { runWithMediaCapabilities } from "./services/mediaSignedUrlService";
 import { sharedRateLimit } from "./services/sharedRateLimitStore";
 import rateLimit, { ipKeyGenerator, MemoryStore, type ClientRateLimitInfo, type Store } from "express-rate-limit";
 import { channelRouter } from "./routes/channels";
@@ -20,8 +26,6 @@ import { syncRouter } from "./routes/sync";
 import { publicServerRouter } from "./routes/publicServer";
 import { publicFeatureFlagsRouter } from "./routes/publicFeatureFlags";
 import { publicClientConfigRouter } from "./routes/publicClientConfig";
-import { publicSearchRouter } from "./routes/publicSearch";
-import { createPublicSearchAccess, type PublicSearchServiceBucketStore, type PublicSearchServiceKeySource } from "./lib/publicSearchServiceAccess";
 import {
   PUBLIC_VISITS_PATH,
   publicVisitsBodyErrorHandler,
@@ -31,7 +35,7 @@ import {
 import { countIngest } from "./services/productEventIngest";
 import { SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER } from "./services/syncHorizon";
 import { getPublicContentBaseUrl } from "./services/storageService";
-import { STALE_RESPONSE_HEADER } from "./routes/rwStaleRead";
+import { STALE_AGE_HEADER, STALE_RESPONSE_HEADER } from "./routes/rwStaleRead";
 import { isLinkCardReadRequest, LINK_CARD_READ_PATH, linkCardReadBodyErrorHandler, linkCardReadBodyParser, messageRouter, messageV2Router } from "./routes/messages";
 import {
   LINK_CARD_CHANGED_PATH, LINK_CARD_EXECUTE_PATH, LINK_CARD_PREPARE_PATH, LINK_CARD_STATUS_PATH, LINK_CARD_UPDATES_PATH, linkCardBodyErrorHandler, linkCardChangedBodyParser, linkCardExecuteBodyParser,
@@ -39,6 +43,7 @@ import {
 } from "./routes/linkCards";
 import { agentRouter, agentAvatarRouter } from "./routes/agents";
 import { agentMigrationLogRouter } from "./routes/agentMigrationLog";
+import { agentMigrationBatchRouter, refuseAgentBatchConfirm } from "./routes/agentMigrationBatches";
 import { agentCredentialsHandler, listAgentCredentialsHandler, revokeAgentCredentialHandler } from "./routes/agentCredentials";
 import { listManageableAgentsHandler } from "./routes/agentDiscovery";
 import { internalRouter } from "./routes/internal";
@@ -67,16 +72,15 @@ import { computerAdoptRouter } from "./routes/computerAdopt";
 import { computerLegacyMachinesRouter } from "./routes/computerLegacyMachines";
 import { isDeviceAuthSurfaceEnabled } from "./services/deviceAuthService";
 import { internalComputerRouter } from "./routes/internalComputer";
-import { firstPartyAppAgentApiLargeBodies, internalAgentApiRouter } from "./routes/internalAgentApi";
+import { agentHistoryAfterReadInterval, firstPartyAppAgentApiLargeBodies, internalAgentApiRouter } from "./routes/internalAgentApi";
 import { appBodyErrorHandler, appEnabledBeforeBody, appWebLimitAcrossReplicas, mountFirstPartyAppInternals, mountFirstPartyAppPublicApis, mountFirstPartyAppPublicPages, mountFirstPartyAppWebApis } from "./routes/firstPartyAppRoutes";
 import { objectsRouter } from "./routes/objects";
 import { mentionsRouter } from "./routes/mentions";
 import { searchRouter } from "./routes/search";
-import { agentApiErrorTrace } from "./routes/agentApiErrorTrace";
+import { agentApiErrorOneLine, agentApiErrorTrace } from "./routes/agentApiErrorTrace";
 import { serverRouter } from "./routes/servers";
 import { billingRouter, isBillingPreviewPath, stripeWebhookHandler } from "./routes/billing";
 import { resendNewsletterWebhookHandler } from "./routes/newsletterWebhooks";
-import { handleAgentVoiceCallCallback } from "./services/agentVoiceCallService";
 import type { AgentOrchestrator } from "./services/agentOrchestrator";
 import type { Server as SocketServer } from "socket.io";
 import { raftbenchRouter } from "./routes/raftbench";
@@ -107,6 +111,13 @@ import {
 } from "./routes/appInstallations";
 import { actionsRouter, PRODUCT_FEEDBACK_LIMITER, QUESTION_ANSWER_LIMITER, QUESTION_ANSWER_RATE_LIMIT_PER_HOUR } from "./routes/actions";
 import { voiceDictationRouter } from "./routes/voiceDictation";
+import { voiceDictationDictionaryRouter } from "./routes/voiceDictationDictionary";
+import {
+  createVoiceLiveDictateHandler,
+  createVoiceLiveHealthRouter,
+} from "./routes/voiceLive";
+import { VOICE_LIVE_DICTATE_PATH } from "./services/voiceLive/config";
+import type { LiveCore } from "@holtjs/live/server/core";
 import { ACTOR_RESOLVE_PATH, actorResolveBodyErrorHandler, actorResolveBodyParser, actorRouter } from "./routes/actors";
 import { productEventsRouter } from "./routes/productEvents";
 import { managedMcpOAuthCallbackRouter, managedMcpRouter } from "./routes/managedMcp";
@@ -119,6 +130,7 @@ import { mobileDownloadRouter } from "./routes/mobileDownload";
 import { desktopDownloadRouter } from "./routes/desktopDownload";
 import { mobileAppEmailUnsubscribeRouter } from "./routes/mobileAppEmailUnsubscribe";
 import { featureFlagsRouter } from "./routes/featureFlags";
+import { clientConfigRouter } from "./routes/clientConfig";
 import { readMutationRouter } from "./routes/readMutations";
 import {
   hasOAuthClientCredentials,
@@ -134,12 +146,19 @@ import {
 import { messageTranslationBatchHandler } from "./routes/messageTranslations";
 import { otlpRelayHandler } from "./routes/otlpRelay";
 import { requestedPath, unknownRouteBody } from "./lib/unknownRoute";
+import { refuse } from "./lib/refusal";
 import {
   createSlackBridgeRouteHandlers,
   type SlackBridgeRouteDependencies,
 } from "./routes/slackBridge";
+import { createFeishuBridgeRouteHandlers, type FeishuBridgeRouteDependencies } from "./routes/feishuBridge";
+import { createImBridgesRouteHandlers } from "./routes/imBridges";
+import { createImBridgeChannelRouteHandlers } from "./routes/imBridgeChannel";
+import { createImBridgeChannelLinks } from "./services/imBridgeChannelLinks";
+import { createFeishuImBridgeAdapter, createSlackImBridgeAdapter } from "./services/imBridgeProviderAdapters";
+import { createImBridgeProviderRegistry } from "./services/imBridgeProviderRegistry";
 import { requireAuth, requireVerified, requireServer, requireMachineAuth, requireFlexAuth, requireServerForFlex } from "./middleware/auth";
-import { serverFromChannelResource, serverFromMessageResource } from "./middleware/serverFromResource";
+import { serverFromAgentResource, serverFromChannelResource, serverFromMessageResource, serverFromMessageV2Resource, serverFromTaskResource } from "./middleware/serverFromResource";
 import { authFromRegistry } from "./middleware/authFromRegistry";
 import { agentContextViewForwardHandler, agentContextViewResultHandler } from "./routes/agentContextViewResult";
 import { AGENT_CONTEXT_VIEW_FORWARD_ROUTE } from "./services/agentContextViewRelay";
@@ -151,7 +170,8 @@ import {
   forwardAdmissionTraceMiddleware,
   markForwardAdmissionStage,
 } from "./tracing/messageForwardTrace";
-import { withMiddlewarePhaseTrace } from "./tracing/semanticTrace";
+import { addTraceEvent, withMiddlewarePhaseTrace } from "./tracing/semanticTrace";
+import { AGENT_API_READ_COUNT_DEADLINE_MS } from "./services/agentApiReadLimits";
 import { raftdevActivityMiddleware } from "./middleware/raftdevActivity";
 import { inboxRouteBackpressureMiddleware } from "./middleware/inboxRouteBackpressure";
 import { AGENT_BOOTSTRAP_SURFACE_ENABLED_ENV, isAgentBootstrapSurfaceEnabled } from "./services/agentCredentialService";
@@ -192,7 +212,7 @@ export function webCorsOptions(): CorsOptions {
     origin: getWebCorsOriginOption(),
     credentials: true,
     maxAge: CORS_PREFLIGHT_MAX_AGE_SECONDS,
-    exposedHeaders: [SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER, STALE_RESPONSE_HEADER, "Retry-After", TRACE_ID_RESPONSE_HEADER, INBOX_BACKEND_HEADER, "X-Amz-Cf-Pop"],
+    exposedHeaders: [SYNC_HORIZON_HEADER, SYNC_HORIZON_RESET_HEADER, SYNC_SEQ_HEADER, STALE_RESPONSE_HEADER, STALE_AGE_HEADER, "Retry-After", TRACE_ID_RESPONSE_HEADER, INBOX_BACKEND_HEADER, "X-Amz-Cf-Pop"],
   };
 }
 
@@ -276,6 +296,147 @@ export function createProductFeedbackLimiter(input: {
     message: PRODUCT_FEEDBACK_RATE_LIMITED_BODY,
     keyGenerator: rateLimitUserOrIpKey,
     skip: input.skip,
+  });
+}
+
+/** `GET /api/me/badge` reads one person may make a minute (badge single source of truth, #proj-notification:#9). */
+export const BADGE_READ_RATE_LIMIT_PER_MINUTE = 30;
+
+/**
+ * The per-person limit on `GET /api/me/badge` (routes/me.ts): each call is one
+ * RisingWave read, and nothing else limits `/api/me`. A client reads it on
+ * foreground and reconnect; realtime `notification:badge` carries the rest.
+ * Counted across replicas (SharedRateLimitStore, key `rl:badge-read:<key>`;
+ * memory when Redis is down), keyed per person (rateLimitUserOrIpKey; the
+ * route requires auth). Only that route is counted: the rest of `/api/me`
+ * passes through. Past it 429 `badge_rate_limited` with RateLimit-* headers
+ * and Retry-After; the client keeps its own badge and tries later.
+ */
+export function createBadgeReadLimiter(input: {
+  max: number;
+  validate: false | undefined;
+  skip: () => boolean;
+}): RequestHandler {
+  return rateLimit({
+    // Counted across replicas (SharedRateLimitStore; memory if Redis is down); a 429 names the limiter on the span.
+    ...sharedRateLimit("badge-read"),
+    windowMs: 60 * 1000,
+    max: input.max,
+    validate: input.validate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many badge reads. Please try again later.", code: "badge_rate_limited" },
+    keyGenerator: rateLimitUserOrIpKey,
+    skip: (req) => !isBadgeReadRequest(req) || input.skip(),
+  });
+}
+
+/** `GET` / `HEAD /api/me/badge`, as seen under the `/api/me` mount. */
+export function isBadgeReadRequest(req: Pick<Request, "method" | "path">): boolean {
+  return (req.method === "GET" || req.method === "HEAD") && req.path.replace(/\/+$/, "") === "/badge";
+}
+
+/** Default history reads one agent may make an hour (createAgentHistoryReadLimiter). */
+export const AGENT_HISTORY_RATE_LIMIT_PER_HOUR_DEFAULT = 5_000;
+export const AGENT_HISTORY_RATE_LIMIT_WINDOW_SECONDS = 60 * 60;
+/** The limiter's name: its Redis counters (`rl:agent-history:<agent>`), a 429's `rate_limiter`, the log-mode trace event's `limiter`. */
+export const AGENT_HISTORY_RATE_LIMITER_NAME = "agent-history";
+
+/** `off` counts nothing; `log` counts and traces an agent past its budget but answers it; `enforce` answers it 429. */
+export type AgentHistoryRateLimitMode = "off" | "log" | "enforce";
+export interface AgentHistoryRateLimitConfig {
+  /** History reads per agent an hour; 0 turns the limit off. */
+  perHour: number;
+  mode: AgentHistoryRateLimitMode;
+}
+
+/**
+ * The history limit from the environment: `AGENT_HISTORY_RATE_LIMIT_PER_HOUR`
+ * (a whole number, default 5000, 0 off) and `AGENT_HISTORY_RATE_LIMIT_MODE`
+ * (`off` | `log` | `enforce`, default `log`). A value that isn't one of these
+ * keeps the default.
+ */
+export function agentHistoryRateLimitConfigFromEnv(env: NodeJS.ProcessEnv = process.env): AgentHistoryRateLimitConfig {
+  const rawLimit = env.AGENT_HISTORY_RATE_LIMIT_PER_HOUR?.trim();
+  const parsedLimit = rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : NaN;
+  const rawMode = env.AGENT_HISTORY_RATE_LIMIT_MODE?.trim().toLowerCase();
+  return {
+    perHour: Number.isSafeInteger(parsedLimit) ? parsedLimit : AGENT_HISTORY_RATE_LIMIT_PER_HOUR_DEFAULT,
+    mode: rawMode === "off" || rawMode === "log" || rawMode === "enforce" ? rawMode : "log",
+  };
+}
+
+/** `GET` / `HEAD /history` (the agent API's `historyRead`: channel, DM and thread targets alike), as seen under the `/internal/agent-api` mount. */
+export function isAgentHistoryReadRequest(req: Pick<Request, "method" | "path">): boolean {
+  return (req.method === "GET" || req.method === "HEAD") && req.path.replace(/\/+$/, "") === "/history";
+}
+
+function agentHistoryWait(seconds: number): string {
+  if (seconds < 120) return `${seconds} second${seconds === 1 ? "" : "s"}`;
+  return `${Math.ceil(seconds / 60)} minutes`;
+}
+
+/**
+ * The per-agent limit on agent history reads (`GET /internal/agent-api/history`),
+ * mounted after the agent credential's auth so it keys on the credential's
+ * agent (`req.actingAgentId`), never an address. Sized against two runaway
+ * scripts at 5,400-8,600 reads an hour, while a busy normal agent reaches
+ * about 2,000 (median 2-3, p90 at most ~135). Counted across replicas
+ * (SharedRateLimitStore, key `rl:agent-history:<agentId>`, a fixed hour) on
+ * the bounded Redis client: past AGENT_API_READ_COUNT_DEADLINE_MS, or with
+ * Redis down or erroring, each replica counts in its own memory, so a read
+ * never waits on Redis. This sits beside the per-minute read budgets of
+ * routes/internalAgentApi.ts (agentApiReadBudget), which catch bursts.
+ *
+ * `log` (the default) answers every read and traces one past the budget
+ * (`agent_api.history_rate_limit.over` on the request's span, which carries
+ * the agent's agent_id_hash, never its id); `enforce` answers it 429
+ * RATE_LIMITED, the agent API's rate-limit body (shared agentApiRateLimit.ts),
+ * with Retry-After and `rate_limiter: agent-history` on the span; `off`, or a
+ * limit of 0, counts nothing.
+ */
+export function createAgentHistoryReadLimiter(input: {
+  config: AgentHistoryRateLimitConfig;
+  validate: false | undefined;
+}): RequestHandler {
+  const { perHour, mode } = input.config;
+  if (mode === "off" || perHour <= 0) return (_req, _res, next) => next();
+  const enforce = mode === "enforce";
+  return rateLimit({
+    ...sharedRateLimit(AGENT_HISTORY_RATE_LIMITER_NAME, { deadlineMs: AGENT_API_READ_COUNT_DEADLINE_MS }),
+    windowMs: AGENT_HISTORY_RATE_LIMIT_WINDOW_SECONDS * 1000,
+    max: perHour,
+    validate: input.validate,
+    // Only an enforced limit says so in headers (Retry-After on a 429); a logged one answers as before.
+    standardHeaders: enforce,
+    legacyHeaders: false,
+    // Auth answered already when it set no agent.
+    skip: (req) => !req.actingAgentId || !isAgentHistoryReadRequest(req),
+    keyGenerator: (req) => req.actingAgentId!,
+    handler: (req, res, next) => {
+      const resetTime = (req as Request & { rateLimit?: { resetTime?: Date } }).rateLimit?.resetTime;
+      const retryAfterSeconds = Math.max(1, Math.ceil(((resetTime?.getTime() ?? Date.now() + 1000) - Date.now()) / 1000));
+      addTraceEvent("agent_api.history_rate_limit.over", {
+        limiter: AGENT_HISTORY_RATE_LIMITER_NAME,
+        limit: perHour,
+        window_seconds: AGENT_HISTORY_RATE_LIMIT_WINDOW_SECONDS,
+        retry_after_seconds: retryAfterSeconds,
+        managed: Boolean(req.header(RAFT_DAEMON_VERSION_HEADER)),
+        enforced: enforce,
+      });
+      if (!enforce) {
+        next();
+        return;
+      }
+      setRequestTraceRateLimiter(res, AGENT_HISTORY_RATE_LIMITER_NAME);
+      res.setHeader("Cache-Control", "private, no-store");
+      refuse(res, 429, {
+        code: AGENT_API_RATE_LIMITED_CODE,
+        error: `This agent is reading message history too often: the limit is ${perHour} history reads an hour. Wait ${agentHistoryWait(retryAfterSeconds)} before reading history again.`,
+        retryAfterSeconds,
+        details: { operation: "historyRead", limit: perHour, windowSeconds: AGENT_HISTORY_RATE_LIMIT_WINDOW_SECONDS, retryAfterSeconds },
+      });
+    },
   });
 }
 
@@ -670,6 +831,8 @@ export function oauthLookupBatchRateLimit(input: {
 }
 
 export type CreateAppOptions = Readonly<{
+  /** Optional exact-route handler, before the primary-dependent routes and auth. */
+  beforePrimaryRoutes?: RequestHandler;
   testHarness?: {
     skipAuthRateLimit?: boolean;
     enforceMessageRateLimit?: boolean;
@@ -686,6 +849,12 @@ export type CreateAppOptions = Readonly<{
     enforceProductFeedbackRateLimit?: boolean;
     /** Apply the per-person question-card answer limit in the pglite harness, at this many an hour (skipped otherwise). */
     questionAnswerRateLimitMax?: number;
+    /** Apply the per-person `GET /api/me/badge` limit in the pglite harness, at this many a minute (skipped otherwise). */
+    badgeReadRateLimitMax?: number;
+    /** Override in-process concurrency cap for `POST /api/voice/live/v1/dictate` (default 16). */
+    voiceLiveDictateMaxInFlight?: number;
+    /** Override streaming body-read timeout for `POST /api/voice/live/v1/dictate` (default 30 s). */
+    voiceLiveDictateBodyReadTimeoutMs?: number;
     /**
      * Enforce the OAuth identity endpoints' limits (skipped in the pglite
      * harness otherwise): this many a minute per access token, and invalid
@@ -716,14 +885,16 @@ export type CreateAppOptions = Readonly<{
      * credentials per IP at the production 200.
      */
     oauthAccountLoginStatusRateLimitMax?: number;
-    publicSearchKeySource?: PublicSearchServiceKeySource;
-    publicSearchBucketStore?: PublicSearchServiceBucketStore;
     opsCpuProfile?: Partial<OpsCpuProfileDeps>;
   };
   attachmentUploadSessionService?: AttachmentUploadSessionService;
   /** The process's `service.instance.id`, named in ops CPU profile keys. */
   serviceInstanceId?: string;
   slackBridge?: SlackBridgeRouteDependencies;
+  /** The Feishu bridge's settings API; null or absent answers 503 (feishuBridgeServerRuntime.ts). */
+  feishuBridge?: FeishuBridgeRouteDependencies | null;
+  /** Optional override for the Raft-internal voice dictation engine (used by `/api/voice/live/health` in tests). */
+  voiceLiveCore?: (() => LiveCore | null) | LiveCore | null;
 }>;
 
 // Advisory contract marker for the new v0.8 internal surfaces. It lets
@@ -767,6 +938,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
   const isSlockdev = Boolean(process.env.SLOCKDEV_LAST_ACTIVITY_FILE);
   const rateLimitValidate = isTestEnv ? false : undefined;
   const slackBridgeHandlers = createSlackBridgeRouteHandlers(options.slackBridge);
+  const feishuBridgeHandlers = createFeishuBridgeRouteHandlers(options.feishuBridge);
+  // IM bridges across providers (#botiverse-raft-IM-bridge:#87): one adapter per provider over its own control plane.
+  const imBridgeRegistry = createImBridgeProviderRegistry({
+    adapters: [createSlackImBridgeAdapter(options.slackBridge), createFeishuImBridgeAdapter(options.feishuBridge)],
+  });
+  const imBridgesHandlers = createImBridgesRouteHandlers(imBridgeRegistry);
+  const imBridgeChannelHandlers = createImBridgeChannelRouteHandlers(createImBridgeChannelLinks({ registry: imBridgeRegistry }));
 
   if (process.env.NODE_ENV === "production") {
     app.set("trust proxy", 1);
@@ -813,6 +991,13 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // After cors(), which answers every preflight itself: a preflight's headers
   // stay exactly cors()'s (they must equal the CloudFront edge function's).
   app.use(responseCompression);
+  app.use((req, _res, next) => {
+    runWithMediaCapabilities(req.headers[MEDIA_CAPABILITIES_HEADER], next);
+  });
+  app.use((req, _res, next) => {
+    if (req.path.toLowerCase().replace(/\/$/, "") === "/health") return next();
+    withPrimaryRequestGuard(next);
+  });
   app.get("/robots.txt", (_req, res) => {
     res.type("text/plain").send([
       "# Raft API host: authenticated API surface. Only public Artifacts' Markdown versions may be fetched by crawlers (they carry noindex).",
@@ -827,7 +1012,8 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   app.post("/api/appsumo/webhook", express.raw({ type: "application/json", limit: "64kb" }), appSumoHandlers.webhook);
   // Stripe webhook must be registered BEFORE express.json() to preserve raw body for signature verification
-  app.post("/api/webhooks/stripe", express.raw({ type: "application/json" }), stripeWebhookHandler);
+  // and so before the global request observability: attach it here for the webhook's request span.
+  app.post("/api/webhooks/stripe", requestObservabilityMiddleware, express.raw({ type: "application/json" }), stripeWebhookHandler);
   // Resend webhook must also use the raw body because Svix signatures are payload-sensitive.
   app.post("/api/webhooks/resend", express.raw({ type: "application/json" }), resendNewsletterWebhookHandler);
   // antiproton's signed approval hints (routes/antiprotonApprovals.ts): ids
@@ -846,35 +1032,46 @@ export function createApp(options: CreateAppOptions = {}): Express {
     express.raw({ type: "application/json", limit: "16kb" }),
     receiveAntiprotonApprovalHint,
   );
-  // Raft voice calls: holt-live's signed callbacks for one call (each call has
-  // its own secret; agentVoiceCallService verifies the raw body).
-  // Per call, not per IP: holt-live calls back from a few addresses for every call.
-  const holtLiveCallbackLimiter = rateLimit({
-    keyGenerator: (req) => `holt-live-call:${String(req.params.callId).slice(0, 64)}`,
+  // Raft-internal HTTP dictation fallback (`POST /api/voice/live/v1/dictate`, #wg-live:#67):
+  // registered BEFORE `express.json()` so the handler runs `core.precheckDictate()` (Ed25519
+  // permit signature, mode, origin, expiry, Content-Type) and an in-process concurrency cap
+  // BEFORE reading a single byte of the raw binary body, AFTER `cors(webCorsOptions())` so
+  // browser preflights and CORS headers match CloudFront parity.
+  const rawVoiceLiveCore = options.voiceLiveCore;
+  const voiceLiveCoreGetter: (() => LiveCore | null) | undefined = rawVoiceLiveCore !== undefined
+    ? (typeof rawVoiceLiveCore === "function" ? rawVoiceLiveCore : () => rawVoiceLiveCore)
+    : undefined;
+  const voiceLiveDictateLimiter = rateLimit({
+    keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
     windowMs: 60 * 1000,
-    max: 600,
+    max: 60,
     standardHeaders: true,
     legacyHeaders: false,
+    message: { error: { code: "E_BUSY", message: "Too many dictation uploads; please retry shortly." } },
     skip: () => isTestEnv,
   });
   app.post(
-    "/api/webhooks/holt-live/calls/:callId",
-    // Registered before express.json() for raw-body signature verification, so attach
-    // request observability explicitly to trace the callback HTTP span and agent.voice_call_callback events.
+    VOICE_LIVE_DICTATE_PATH,
     requestObservabilityMiddleware,
-    holtLiveCallbackLimiter,
-    express.raw({ type: "application/json", limit: "64kb" }),
-    (req, res, next) => {
-      handleAgentVoiceCallCallback({
-        orchestrator: req.app.get("agentOrchestrator") as AgentOrchestrator,
-        io: req.app.get("io") as SocketServer,
-        callId: String(req.params.callId),
-        payload: Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0),
-        headers: { id: req.headers["webhook-id"], timestamp: req.headers["webhook-timestamp"], signature: req.headers["webhook-signature"] },
-      }).then((answer) => {
-        res.status(answer.status).json(answer.body);
-      }, next);
-    },
+    voiceLiveDictateLimiter,
+    createVoiceLiveDictateHandler({
+      ...(voiceLiveCoreGetter ? { getCore: voiceLiveCoreGetter } : {}),
+      ...(options.testHarness?.voiceLiveDictateMaxInFlight !== undefined
+        ? { maxInFlight: options.testHarness.voiceLiveDictateMaxInFlight }
+        : {}),
+      ...(options.testHarness?.voiceLiveDictateBodyReadTimeoutMs !== undefined
+        ? { bodyReadTimeoutMs: options.testHarness.voiceLiveDictateBodyReadTimeoutMs }
+        : {}),
+    }),
+  );
+
+  // Feishu event callbacks (design "飞书 bridge MVP" v5, 2.1): the raw body for
+  // the signature; 512 KB covers a 150 KB text message encrypted and wrapped.
+  // Literal provider path; the route budgets itself (feishuBridgeIngressRateLimit.ts).
+  app.post(
+    "/api/im-bridges/feishu/events/:endpointId",
+    express.raw({ type: "application/json", limit: "512kb" }),
+    feishuBridgeHandlers.receiveEvents,
   );
   app.post(
     "/api/slack-bridge/events",
@@ -1034,6 +1231,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use(raftdevActivityMiddleware);
   app.use(requestObservabilityMiddleware);
   app.use(perfAttributionMiddleware);
+  if (options.beforePrimaryRoutes && primaryAvailabilityEnforced()) app.use(options.beforePrimaryRoutes);
 
   // Public-unlisted share pages made by the retired Share to X: existing links
   // answer 410 "no longer available" while SHARE_ARTIFACTS_RETIRED is on
@@ -1274,86 +1472,68 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // live for existing integrations; retiring them is a separate cutover.
   app.get("/oidc/:server/.well-known/openid-configuration", authLimiter, oidcDiscoveryHandler);
   app.use("/oidc/:server/api/oauth", oauthIdentityLimiter, authLimiter, oauthLookupBatchLimiter, oidcScopedMountGuard, express.urlencoded({ extended: false }), oauthRouter);
-  app.post(
-    "/api/slack-bridge/oauth/start",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.startOAuth,
-  );
-  app.get(
-    "/api/slack-bridge/provisioning",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.loadProvisioning,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/connect",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.connectProvisioning,
-  );
-  app.put(
-    "/api/slack-bridge/provisioning/channel-pairs",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.saveChannelPairs,
-  );
-  app.delete(
-    "/api/slack-bridge/provisioning/channel-pairs",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.removeChannelPairs,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/disconnect",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.disconnectProvisioning,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/preflight",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.runPreflight,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/enable",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.enable,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/retry-delivery",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.retryDelivery,
-  );
-  app.post(
-    "/api/slack-bridge/provisioning/replay-inbound",
-    authLimiter,
-    requireAuth,
-    requireVerified,
-    requireServer,
-    slackBridgeHandlers.replayInbound,
-  );
+  // The Slack bridge's settings API answers under two prefixes: the original
+  // `/api/slack-bridge` (kept for clients already deployed) and
+  // `/api/im-bridges/slack`, where the web now calls it and where other IM
+  // providers' settings APIs will sit beside it. Both run the same middleware
+  // and handlers. The provider is a literal segment, not a `:provider` param:
+  // only Slack has these routes. The URLs registered in the Slack app (events,
+  // OAuth callback) stay at `/api/slack-bridge` only.
+  const slackBridgeSettingsRoutes = [
+    ["post", "/oauth/start", slackBridgeHandlers.startOAuth],
+    ["get", "/provisioning", slackBridgeHandlers.loadProvisioning],
+    ["post", "/provisioning/connect", slackBridgeHandlers.connectProvisioning],
+    ["put", "/provisioning/channel-pairs", slackBridgeHandlers.saveChannelPairs],
+    ["delete", "/provisioning/channel-pairs", slackBridgeHandlers.removeChannelPairs],
+    ["post", "/provisioning/disconnect", slackBridgeHandlers.disconnectProvisioning],
+    ["post", "/provisioning/preflight", slackBridgeHandlers.runPreflight],
+    ["post", "/provisioning/enable", slackBridgeHandlers.enable],
+    ["post", "/provisioning/retry-delivery", slackBridgeHandlers.retryDelivery],
+    ["post", "/provisioning/replay-inbound", slackBridgeHandlers.replayInbound],
+  ] as const;
+  for (const prefix of ["/api/slack-bridge", "/api/im-bridges/slack"] as const) {
+    for (const [method, suffix, handler] of slackBridgeSettingsRoutes) {
+      app[method](`${prefix}${suffix}`, authLimiter, requireAuth, requireVerified, requireServer, handler);
+    }
+  }
+  // The Feishu bridge's settings API (design "飞书 bridge MVP" 1.1): literal
+  // routes and Feishu's own handlers (routes/feishuBridge.ts), the same
+  // middleware as Slack's. Its callback ingress is a later PR.
+  const feishuBridgeSettingsRoutes = [
+    ["get", "/provisioning", feishuBridgeHandlers.load],
+    ["post", "/provisioning/credentials", feishuBridgeHandlers.connect],
+    ["put", "/provisioning/credentials", feishuBridgeHandlers.replaceCredentials],
+    ["post", "/provisioning/disconnect", feishuBridgeHandlers.disconnect],
+    ["get", "/provisioning/chats", feishuBridgeHandlers.listChats],
+    ["get", "/provisioning/outbound-notes", feishuBridgeHandlers.outboundNotes],
+    ["put", "/provisioning/channel-pairs", feishuBridgeHandlers.pair],
+    ["delete", "/provisioning/channel-pairs", feishuBridgeHandlers.unpair],
+    ["post", "/provisioning/channel-pairs/pause", feishuBridgeHandlers.pause],
+    ["post", "/provisioning/channel-pairs/resume", feishuBridgeHandlers.resume],
+    ["post", "/provisioning/channel-pairs/preflight", feishuBridgeHandlers.preflight],
+    ["post", "/provisioning/channel-pairs/enable", feishuBridgeHandlers.enable],
+    ["post", "/provisioning/group-msg-statement", feishuBridgeHandlers.stateGroupMsgApproval],
+    ["get", "/provisioning/deliveries", feishuBridgeHandlers.listDeliveries],
+    ["post", "/provisioning/deliveries/retry", feishuBridgeHandlers.retryDelivery],
+    ["post", "/provisioning/deliveries/skip", feishuBridgeHandlers.skipDelivery],
+  ] as const;
+  for (const [method, suffix, handler] of feishuBridgeSettingsRoutes) {
+    app[method](`/api/im-bridges/feishu${suffix}`, authLimiter, requireAuth, requireVerified, requireServer, handler);
+  }
+  // The overview across providers (routes/imBridges.ts): the same middleware as the providers' settings routes.
+  app.get("/api/im-bridges", authLimiter, requireAuth, requireVerified, requireServer, imBridgesHandlers.overview);
+  // One channel's IM link, any provider (routes/imBridgeChannel.ts); literal paths, ahead of the channels router.
+  const imBridgeChannelRoutes = [
+    ["get", "/api/channels/:id/im-bridge", imBridgeChannelHandlers.state],
+    ["put", "/api/channels/:id/im-bridge", imBridgeChannelHandlers.link],
+    ["delete", "/api/channels/:id/im-bridge", imBridgeChannelHandlers.unlink],
+    ["get", "/api/channels/:id/im-bridge/conversations", imBridgeChannelHandlers.conversations],
+    ["post", "/api/channels/:id/im-bridge/pause", imBridgeChannelHandlers.pause],
+    ["post", "/api/channels/:id/im-bridge/resume", imBridgeChannelHandlers.resume],
+  ] as const;
+  for (const [method, path, handler] of imBridgeChannelRoutes) {
+    app[method](path, authLimiter, requireAuth, requireVerified, requireServer, handler);
+  }
   app.get(
     "/api/slack-bridge/oauth/callback",
     authLimiter,
@@ -1414,8 +1594,14 @@ export function createApp(options: CreateAppOptions = {}): Express {
   app.use("/api/me/data-exports", requireAuth, requireVerified, myDataExportsMount(authLimiter));
   // Unified notification settings (docs/contracts/notifications.md §2) and
   // the person's account-mode app logins (docs/raft-app/README.md).
-  app.use("/api/me", requireAuth, requireVerified, meRouter);
+  const badgeReadLimiter = createBadgeReadLimiter({
+    max: options.testHarness?.badgeReadRateLimitMax ?? BADGE_READ_RATE_LIMIT_PER_MINUTE,
+    validate: rateLimitValidate,
+    skip: () => isTestEnv && options.testHarness?.badgeReadRateLimitMax === undefined,
+  });
+  app.use("/api/me", requireAuth, requireVerified, badgeReadLimiter, meRouter);
   app.use("/api/notification-levels", requireAuth, requireVerified, notificationLevelsRouter);
+  app.use("/api/client-config", requireAuth, requireVerified, clientConfigRouter);
   app.use("/api/feature-flags", requireAuth, requireVerified, featureFlagsRouter);
 
   const productFeedbackLimiter = createProductFeedbackLimiter({
@@ -1601,32 +1787,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // No router-wide requireAuth/requireVerified/requireServer on purpose — its GETs
   // serve logged-out visitors. Task #74's one membership write attaches auth and
   // verification on that route itself; see routes/publicServer.ts.
-  // Public server SEO: the read-only search API raft.build renders from. A
-  // narrower predicate than the guest view (owner search switch + indexing
-  // master switch); see routes/publicSearch.ts. Mounted before /api/public so
-  // the guest router never sees these paths.
-  // Every service-scheme request is limited per client IP before its key
-  // lookup (task #4), so forged credentials cannot drive unbounded reads of
-  // the key table. Above the shared service bucket, so it never binds first
-  // for genuine raft.build traffic spread over Cloudflare egress addresses.
-  const publicSearchVerifyLimiter = rateLimit({
-    keyGenerator: (req) => ipKeyGenerator(clientIpForRateLimit(req)),
-    windowMs: 60 * 1000,
-    max: 600,
-    standardHeaders: true,
-    legacyHeaders: false,
-    message: { error: "Too many requests, please try again later" },
-  });
-  // Anonymous callers keep the per-IP authLimiter; raft.build's service
-  // credential gets its own finite bucket instead (lib/publicSearchServiceAccess.ts).
-  app.use("/api/public/search", createPublicSearchAccess({
-    anonymousLimiter: authLimiter,
-    verifyLimiter: publicSearchVerifyLimiter,
-    // Test harnesses inject these explicitly; production never falls back to
-    // a process-local bucket or an unchecked key source.
-    ...(options.testHarness?.publicSearchKeySource ? { keySource: options.testHarness.publicSearchKeySource } : {}),
-    ...(options.testHarness?.publicSearchBucketStore ? { bucketStore: options.testHarness.publicSearchBucketStore } : {}),
-  }), publicSearchRouter);
   // Before-login feature flags (task #205): pre_auth_evaluable flags only, no credentials read.
   app.use("/api/public/feature-flags", authLimiter, publicFeatureFlagsRouter);
   // Per-deploy client config (Raft's app hosts): no credentials read, the same answer for everyone.
@@ -1722,7 +1882,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
     markForwardAdmissionStage("handler"),
     messageRouter,
   );
-  app.use("/api/v2/messages", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, messageLimiter, messageV2Router);
+  app.use("/api/v2/messages", requireAuth, requireVerified, serverFromMessageV2Resource, requireServer, refuseNulCharacterInBody, messageLimiter, messageV2Router);
   // Mount the agent CLI resource-explicit surfaces BEFORE the generic
   // agentRouter so Express's first-match wins and we skip `requireServer`.
   // These routes derive server context from the subject (agent row /
@@ -1732,19 +1892,22 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // resource-explicit surfaces never use the web active-server header.
   // See `#proj-runtime:3d515727` (XX msg=dc316ca3 / Hao msg=b50c93bd).
   app.get("/api/agents/manageable", requireAuth, requireVerified, listManageableAgentsHandler);
-  app.post("/api/agents/:id/credentials", requireAuth, requireVerified, agentCredentialsHandler);
-  app.get("/api/agents/:id/credentials", requireAuth, requireVerified, listAgentCredentialsHandler);
-  app.delete("/api/agents/:id/credentials/:credentialId", requireAuth, requireVerified, revokeAgentCredentialHandler);
+  // The credential's name is stored as text: a NUL in it is the 400, not the insert's 500.
+  app.post("/api/agents/:id/credentials", requireAuth, requireVerified, refuseNulCharacterInBody, agentCredentialsHandler);
+  app.get("/api/agents/:id/credentials", requireAuth, requireVerified, refuseNulCharacterInBody, listAgentCredentialsHandler);
+  app.delete("/api/agents/:id/credentials/:credentialId", requireAuth, requireVerified, refuseNulCharacterInBody, revokeAgentCredentialHandler);
   app.use("/api/raftbench", requireAuth, requireVerified, requireServer, raftbenchRouter);
-  app.use("/api/agents", requireAuth, requireVerified, requireServer, agentRouter);
+  app.use("/api/agents", requireAuth, requireVerified, serverFromAgentResource, requireServer, agentRouter);
   // Worker v1 observability (docs/contracts/worker-events.md): who handles a conversation now.
   app.use("/api/conversations", requireAuth, requireVerified, requireServer, conversationWorkerStateRouter);
   app.use("/api/agent-migrations", requireAuth, requireVerified, requireServer, agentMigrationLogRouter);
+  // Batch migration cards' confirm page (#wg-agent-migration:#31); an agent's key asking to confirm is refused first.
+  app.use("/api/agent-migration-batches", refuseAgentBatchConfirm, requireAuth, requireVerified, requireServer, agentMigrationBatchRouter);
   app.use("/api/billing", requireAuth, requireVerified, requireServer, billingLimiter, billingPreviewLimiter, billingRouter);
   // Task writes post messages (a created task's system message, claim and
   // status notices) and wake agents: they spend the message budget too. The
   // limiter skips GETs, so reading the board is not counted.
-  app.use("/api/tasks", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, messageLimiter, taskRouter);
+  app.use("/api/tasks", requireAuth, requireVerified, serverFromTaskResource, requireServer, refuseNulCharacterInBody, messageLimiter, taskRouter);
   app.use("/api/reminders", requireAuth, requireVerified, requireServer, reminderRouter);
   // Attachment-comment creation is MESSAGE-shaped traffic, not an upload:
   // it must ride the message limiter (120/min/user, skipped in the pglite
@@ -1820,11 +1983,65 @@ export function createApp(options: CreateAppOptions = {}): Express {
     // Skipped in the pglite harness unless a test sets the limit.
     skip: () => isTestEnv && searchMax === undefined,
   });
-  app.use("/api/search", requireAuth, requireVerified, requireServer, searchLimiter, searchRouter);
+  // The NUL guard also reads the query string: a NUL in ?q= reached SQL as a 500 (#proj-deploy:#77).
+  app.use("/api/search", requireAuth, requireVerified, requireServer, refuseNulCharacterInBody, searchLimiter, searchRouter);
   app.use("/api/integration-invites", requireAuth, requireVerified, integrationInviteRouter);
   app.use("/api/integrations", requireAuth, requireVerified, requireServer, integrationRouter);
   app.use("/api/actions", requireAuth, requireVerified, requireServer, actionsRouter);
   app.use("/api/actors", requireAuth, requireVerified, requireServer, actorRouter);
+  // User-scoped personal voice dictation dictionary (#wg-live:#47): no
+  // `requireServer` so Account Settings can view, export, manage, and delete
+  // entries without a server context. Mounted before `/api/voice` so the more
+  // specific prefix wins.
+  // replica-local: abuse guard only, per-replica budget is acceptable
+  const voiceDictationDictionaryReadLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 120,
+    validate: rateLimitValidate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      refuse(res, 429, {
+        code: "dictionary_rate_limited",
+        error: "Too many dictionary reads. Try again shortly.",
+      });
+    },
+    keyGenerator: rateLimitUserOrIpKey,
+    skip: () => isTestEnv,
+  });
+  const voiceDictationDictionaryWriteLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 60,
+    validate: rateLimitValidate,
+    standardHeaders: true,
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.setHeader("Cache-Control", "no-store");
+      refuse(res, 429, {
+        code: "dictionary_rate_limited",
+        error: "Too many dictionary changes. Try again shortly.",
+      });
+    },
+    keyGenerator: rateLimitUserOrIpKey,
+    skip: () => isTestEnv,
+  });
+  app.use(
+    "/api/voice/dictation/dictionary",
+    requireAuth,
+    requireVerified,
+    (req, res, next) => (
+      req.method === "GET" || req.method === "HEAD"
+        ? voiceDictationDictionaryReadLimiter(req, res, next)
+        : voiceDictationDictionaryWriteLimiter(req, res, next)
+    ),
+    voiceDictationDictionaryRouter,
+  );
+  // Unauthenticated Raft-internal voice dictation codec/readiness probe
+  // (`GET /api/voice/live/health`, #wg-live:#67): mounted BEFORE `/api/voice`
+  // so shipped mobile clients (`1.36.0`+) can probe `{ codecs: ["pcm16", "opus"] }`
+  // without a Raft session cookie/JWT.
+  app.use("/api/voice/live", createVoiceLiveHealthRouter(voiceLiveCoreGetter ? { getCore: voiceLiveCoreGetter } : {}));
   app.use("/api/voice", requireAuth, requireVerified, requireServer, voiceDictationRouter);
   // Interactive link card actions: their own cross-replica limits (services/linkCardActionLimits.ts).
   app.use("/api/link-cards", requireAuth, requireVerified, requireServer, linkCardRouter);
@@ -1854,6 +2071,10 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // Apply the same upload concurrency guard to the agent upload surface before
   // the general internal router. Uploads can now be up to 50MB and still use the
   // server-proxy path, so the agent path must not bypass the upload limiter.
+  // The legacy machine routes an agent's CLI still calls from a Computer older than the Agent API
+  // (`/internal/agent/:id/*`): a failed answer's sentence leaves on one line there too (#wg-ax:#81), with the
+  // same exemption as the Agent API (routes/agentApiErrorTrace.ts). Before auth and the router, as below.
+  app.use("/internal/agent/:id", agentApiErrorOneLine);
   app.use("/internal/agent/:id/upload", requireMachineAuth, uploadLimiter);
 
   // `rfcs/034-slock-credential-rfc.zh.html#section-api-auth-surface` —
@@ -1875,7 +2096,12 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // param. Cross-principal rejection (sk_machine_* / sk_computer_* / JWT) is
   // handled inside `requireAgentCredentialAuth`.
   // agentApiErrorTrace before auth: auth refusals (401/403) are classified too.
-  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorTrace, authFromRegistry(), refuseNulCharacterInAgentApiBody, internalAgentApiRouter);
+  // agentApiErrorOneLine first: every failed answer's sentence leaves on one line.
+  // The per-agent hourly history limit after auth: it keys on the credential's agent.
+  // Before it, the `after`-cursor poll interval (#proj-deploy:#43), per credential
+  // and conversation, ahead of any database query: a refused poll is not counted again.
+  const agentHistoryReadLimiter = createAgentHistoryReadLimiter({ config: agentHistoryRateLimitConfigFromEnv(), validate: rateLimitValidate });
+  app.use("/internal/agent-api", experimentalInternalSurfaceContract("agent-api"), agentApiErrorOneLine, agentApiErrorTrace, authFromRegistry(), agentHistoryAfterReadInterval, agentHistoryReadLimiter, refuseNulCharacterInAgentApiBody, internalAgentApiRouter);
 
   // First-party apps' internal routes (apps/firstPartyApps.ts): callers the app
   // authenticates itself (its own bearer tokens, never a machine, agent or
@@ -1896,8 +2122,7 @@ export function createApp(options: CreateAppOptions = {}): Express {
 
   // Liveness for the ALB/ECS health check: no database query on the request
   // path, so a Neon pause cannot fail every task at once. See dbLiveness.ts.
-  app.get("/livez", async (_req, res) => {
-    const { getDbLivenessTracker, livezStatus } = await import("./dbLiveness");
+  app.get("/livez", (_req, res) => {
     const verdict = getDbLivenessTracker().verdict();
     const status = livezStatus(verdict);
     // The ALB polls this route, not /health, so the int4 seq-headroom tripwire
@@ -1905,7 +2130,6 @@ export function createApp(options: CreateAppOptions = {}): Express {
     // throttled, fail-open, fire-and-forget, never part of the verdict. Its
     // one MAX(seq) query per ten minutes runs off the request path.
     if (status === 200) {
-      const { probeSeqHeadroom } = await import("./services/seqHeadroomTripwire");
       probeSeqHeadroom();
     }
     res.status(status).json({ status: status === 200 ? "ok" : "error", ...verdict });
@@ -1915,11 +2139,9 @@ export function createApp(options: CreateAppOptions = {}): Express {
   // smoke checks, the Web deploy gate and canary smoke depend on this meaning.
   app.get("/health", async (_req, res) => {
     try {
-      const { pingDatabase } = await import("./db/index");
       await pingDatabase();
       // Piggyback the read-only int4 seq-headroom tripwire on health polling.
       // Throttled + fail-open inside; must never affect the health verdict.
-      const { probeSeqHeadroom } = await import("./services/seqHeadroomTripwire");
       probeSeqHeadroom();
       res.json({ status: "ok" });
     } catch (err) {

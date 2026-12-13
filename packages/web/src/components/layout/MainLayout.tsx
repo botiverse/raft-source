@@ -45,10 +45,11 @@ import ColumnResizeHandle from "../ui/ColumnResizeHandle";
 import ShellSidebarColumn from "./ShellSidebarColumn";
 import ShellArtifactHost from "./ShellArtifactHost";
 import { FrameHostLayer, FrameHostProvider } from "./frameHost";
+import { WorkspaceShellEntry } from "../../workspace/WorkspaceShellEntry";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import { Routes, Route, Navigate, UNSAFE_NavigationContext as NavigationContext, useParams, useNavigate, useLocation, useNavigationType } from "react-router-dom";
-import { directTaskConversationChannelId, parseTaskConversationParam } from "../../utils/taskConversation";
+import { parseTaskConversationParam } from "../../utils/taskConversation";
 import { dismissTaskConversationDialog, TaskConversationDialog } from "../task/taskConversationDialogChunk";
 import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { ArtifactReviewId } from "@botiverse/raft-shared";
@@ -66,7 +67,7 @@ import { useMachineStore } from "../../store/machineStore";
 import { watchModelLabelCatalog } from "../../store/modelLabelCatalogStore";
 import { useServerStore } from "../../store/serverStore";
 import { rememberRootConversation, ROOT_REDIRECT_MEDIA_QUERY, rootLandingChannelId } from "../../store/rootConversation";
-import { retargetServerViewSwitch } from "../../observability/viewSwitchSpan";
+import { retargetServerViewSwitch, useServerViewContentPaint } from "../../observability/viewSwitchSpan";
 import { useAuthStore } from "../../store/authStore";
 import { shouldSuppressAnnouncements, useOnboardingAnnouncementGateStore } from "../../store/onboardingAnnouncementGateStore";
 import { mainLayoutRealtimeBridgeDriver } from "../../store/mainLayoutRealtimeBridgeDriver";
@@ -93,6 +94,7 @@ import { MobileServerTab } from "./DeferredMobileServerTab";
 const MobileComputersPanel = deferredPanel(() => import("../machine/MobileComputersPanel"));
 import { useMarkComputerAttentionSeen } from "../../hooks/useComputerAttentionDot";
 import { ThreadPanel } from "../../features/thread/DeferredThreadPanel";
+import { useToAnswerListLive } from "../../features/thread/useToAnswerListLive";
 import { useProfileStore } from "../../store/profileStore";
 import { ComputerPanelRedirect } from "../machine/ComputerPanelRedirect";
 import { useThreadStore } from "../../store/threadStore";
@@ -133,14 +135,13 @@ import api from "../../api/client";
 import type { HumanProfile } from "../member/HumanDetailPanel";
 import { resolveHumanProfile } from "../member/resolveHumanProfile";
 import { canRenderAgentDetail } from "../agent/agentDetailAvailability";
+import { useChannelDisplayNameOf } from "../agent/channelDisplayName";
 import { useCachedAgentProfile } from "../profile/profileFallbackCache";
 import { ProfilePanelFallback } from "../profile/ProfilePanelSkeleton";
 import type { ProfilePanelProps } from "../profile/ProfilePanel";
 import { recordSynchronousMobileBackNavigation, useMobileBack } from "../../hooks/useAppNavigate";
 import { useTaskConversationRedirect } from "../../hooks/useTaskConversationRedirect";
-import { useOwnAssistantDmId, useOwnAssistantPageForDm } from "../../assistant/assistantClient";
-import { AssistantOtterLayer } from "../../assistant/AssistantOtterShortcut";
-import { loadArtifactActivityViewer } from "../../apps/artifacts";
+import { ensureArtifactLegacyOpener, loadArtifactActivityViewer } from "../../apps/artifacts";
 import { artifactAddressTidying, artifactOpenEntryOf, artifactSlotInAddress, liveArtifactAddressEntry, readArtifactAddress, withArtifactAddress, writeArtifactAddress, writeArtifactSlotAddress } from "./artifactOpenAddress";
 import { useArtifactViewerAddress } from "./artifactViewerAddress";
 import { useBesideMemory } from "./useBesideMemory";
@@ -158,6 +159,7 @@ import { ACTIVITY_MASTER_DETAIL_QUERY, isActivityMasterDetailViewport } from "..
 import { useActivityVisitSurface } from "../thread/activityVisit";
 import { focusActivityRowAfterClose } from "../thread/activityRowFocus";
 import { useClearLiveAgentActivityOnServerChange } from "./WorkingNowSummary";
+import { useShellLegacyOpeners } from "../../workspace/legacyOpeners/shellLegacyOpeners";
 import { TaskDialogShell } from "../task/TaskDialogShell";
 import { isSettingsApplicationsSlug, legacySettingsRouteRedirectSlug, settingsRouteSlugForTab } from "../settings/settingsNavigation";
 import { isChangePasswordSettingsIntent } from "../../utils/changePasswordNavigation";
@@ -200,7 +202,6 @@ const ComputersRackOverview = deferredPanel(loadComputersRack);
 const ThisDevicePanel = lazyPanel(() => import("../machine/localComputer/ThisDevicePanel").then((m) => ({ default: m.ThisDevicePanel })));
 const HumanDetailPanel = deferredPanel(() => import("../member/HumanDetailPanel"));
 const RaftBenchPage = lazyPanel(() => import("../../raftbench/RaftBenchPage"));
-const AssistantRoute = lazyPanel(() => import("../../assistant/AssistantRoute"));
 const SettingsPanel = lazyPanel(() => import("../settings/SettingsPanel").then((m) => ({ default: m.SettingsPanel })));
 const AppsPage = lazyPanel(() => import("../apps/AppsPage"));
 const MigrationLogPage = lazyPanel(() => import("../agentMigration/log/MigrationLogPage").then((m) => ({ default: m.MigrationLogPage })));
@@ -294,13 +295,11 @@ function useMobileTabBarVisible(): boolean {
   const isDraftsList = path === `${pathBase}/drafts` || path.startsWith(`${pathBase}/drafts/`);
   // The Artifacts home page has no phone tab: the server tab's popover pushes it (#proj-workspace:#203), like Apps.
   const isArtifactsPage = path === `${pathBase}/artifacts` || path.startsWith(`${pathBase}/artifacts/`);
-  // The assistant is a Home row on a phone, so its page is a push like Saved.
-  const isAssistantPage = path === `${pathBase}/assistant` || path.startsWith(`${pathBase}/assistant/`);
 
   if (
     isChannelDetail || isDMDetail || isSearchDetail || isAgentDetail || isHumanDetail || isMembersPage ||
     isComputerDetail || isComputersList || isAppsPage || isSettingsPage ||
-    isInboxDetail || isThreadsList || isSavedList || isDraftsList || isArtifactsPage || isAssistantPage
+    isInboxDetail || isThreadsList || isSavedList || isDraftsList || isArtifactsPage
   ) {
     return false;
   }
@@ -457,6 +456,8 @@ import SeatJoinDialogHost from "../billing/SeatJoinDialog";
 import { SearchScopeContext } from "../../features/search/searchScope";
 import { isSearchOverlayEnabled, overlayCloseTarget, rememberNonSearchLocation, resolveSearchOverlayBackground } from "../../features/search/searchOverlayLocation";
 import { useToastViewportFloor } from "../toastViewportBottom";
+import { taskObjectRefOf } from "../task/openTaskObject";
+import { openObject } from "../../workspace/openObject";
 
 /** Channel content body — used by both /channel/:channelId AND the
  *  /search master/detail layout (col 3 when slot.kind === "channel").
@@ -584,13 +585,10 @@ export function DmById({ dmId }: { dmId: string }) {
   return channel ? <ChatPanel channel={channel} /> : <NoConversation unavailable={unavailable} />;
 }
 
-/** Route: /dm/:dmId. The viewer's own assistant's DM is its page: in place beside the sidebar on a desktop, else /assistant (replace). */
+/** Route: /dm/:dmId. */
 function DmRoute() {
   const { dmId } = useParams<{ dmId: string }>();
-  const assistantPage = useOwnAssistantPageForDm(dmId);
-  const isDesktop = useIsDesktopShell();
-  if (!assistantPage) return dmId ? <DmById dmId={dmId} /> : <ChatPanel channel={null} />;
-  return isDesktop ? <Suspense fallback={<PanelFallback />}><AssistantRoute /></Suspense> : <Navigate to={assistantPage} replace />;
+  return dmId ? <DmById dmId={dmId} /> : <ChatPanel channel={null} />;
 }
 
 /** A conversation's own search (its header's Search button on a phone): a
@@ -1174,9 +1172,13 @@ function DefaultRoute() {
   const defaultChannelId = !loading ? rootLandingChannelId(channels) : null;
   const defaultChannelPath = slug && defaultChannelId ? `/s/${slug}/channel/${defaultChannelId}` : null;
   // On mobile, don't auto-redirect — the sidebar (channel list) is shown inline
-  // as the main content via the master-detail layout in MainLayout.
+  // as the main content via the master-detail layout in MainLayout. That is the
+  // server's root only: a path no route knows (a removed page's old link, such
+  // as the personal assistant's /assistant) falls back to the default channel
+  // on a phone too, as on desktop, instead of an empty "no conversation" page.
+  const unknownSubpath = /^\/s\/[^/]+\/[^/]/.test(location.pathname);
   const shouldRedirect = Boolean(
-    (isDesktop || guest)
+    (isDesktop || guest || unknownSubpath)
     && defaultChannelPath
     && !suppressDefaultRouteRedirect
     && location.pathname !== defaultChannelPath,
@@ -1280,9 +1282,9 @@ export function MoreRoute() {
  */
 /** The task whose host message anchors this thread, if any.
  *
- *  Opening a v1 task IS opening its message's thread (`TasksPanel.openTask`),
- *  so the task is found by matching the thread's parent message rather than by
- *  any task-specific routing state. Returns null for an ordinary thread, which
+ *  Opening a v1 task IS opening its message's thread, so the task is found
+ *  by matching the thread's parent message rather than by any task-specific
+ *  routing state. Returns null for an ordinary thread, which
  *  is what keeps the Properties block off non-task threads. */
 function useThreadHostTask(parentMessageId: string | null) {
   const parentChannelId = useThreadStore((s) => s.openParentChannelId);
@@ -1325,12 +1327,6 @@ function useThreadHostTask(parentMessageId: string | null) {
   );
 }
 
-/** The `#` is markup, not translatable copy — kept out of JSX so the i18n
- *  literal-disposition guard does not count it. */
-function channelSigil(name: string): string {
-  return `#${name}`;
-}
-
 /** Persistent bar for a task modal: where you are, and the way out.
  *
  *  It exists because suppressing ThreadPanel's header — needed so the modal
@@ -1352,6 +1348,8 @@ function TaskModalBar({
   mobile?: boolean;
 }) {
   const { formatMessage } = useIntl();
+  // Where it lives: `#channel`, a Lounge by its agent (never its slug).
+  const place = useChannelDisplayNameOf(task.channelName ? { id: task.channelId, name: task.channelName } : null);
   return (
     // raft-ui PanelHeader owns the edges, as on every other panel head: the
     // first and last icon boxes sit on the content margin and mirror
@@ -1372,7 +1370,7 @@ function TaskModalBar({
           body, because a long one cannot be bounded by a fixed bar. */}
       <div className="min-w-0 flex-1">
         <div className="truncate text-caption font-bold text-foreground-muted">
-          {channelSigil(task.channelName || formatMessage({ id: "task.properties.unknownChannel" }))}
+          {place?.label ?? formatMessage({ id: "task.properties.unknownChannel" })}
         </div>
         <div className="truncate text-subhead font-bold" data-testid="task-modal-bar-label">
           {formatMessage({ id: "task.modal.taskWithNumber" }, { taskNumber: task.taskNumber })}
@@ -1395,7 +1393,7 @@ function TaskModalBar({
 
 function ThreadPanelWrapper({ presentation = "side" }: { presentation?: "side" | "modal" | "mobile-modal" }) {
   // Task v2: a dialog keyed by the task (its own conversation, no parent
-  // message). Only `openTaskConversation` fills that slot, behind the flag.
+  // message). Only `openTaskConversationSlot` (the task opener's) fills that slot.
   const taskConversationOpen = useThreadStore((s) => !!s.taskModal?.taskId && !s.taskModal.parentMessageId);
   if (presentation !== "side" && taskConversationOpen) {
     return <TaskConversationDialogHost presentation={presentation} />;
@@ -1444,16 +1442,11 @@ function MessageThreadPanelWrapper({ presentation = "side" }: { presentation?: "
   // task sheet keyed by its message (an older `task=<ch>:<msg>` link) moves
   // onto the task-keyed dialog as soon as the task is known. Only a legacy
   // task (no message at all) stays on the message-keyed sheet.
-  const openTaskConversation = useThreadStore((s) => s.openTaskConversation);
   const redirectToTaskConversation = isTaskSurface && !!taskModal && !!hostTask && !hostTask.isLegacy;
   useEffect(() => {
     if (!redirectToTaskConversation || !hostTask) return;
-    openTaskConversation({
-      taskId: hostTask.id,
-      parentChannelId: hostTask.channelId,
-      conversationChannelId: directTaskConversationChannelId(hostTask),
-    });
-  }, [hostTask, openTaskConversation, redirectToTaskConversation]);
+    openObject(taskObjectRefOf(hostTask), { from: "url" });
+  }, [hostTask, redirectToTaskConversation]);
   // The task sheet owns the current history entry. Close the store first so
   // the panel disappears synchronously, then consume the PUSH that opened it.
   // On a cold deep link there is no safe entry to pop, so the callback fallback
@@ -1515,7 +1508,6 @@ function SideThreadColumn() {
       ref={setColumnElement}
       className="thread-side-column flex flex-col bg-layer-canvas"
       data-testid="thread-side-column"
-      data-otter-dock="thread"
       // With the channel folded (Thread | Profile, index.css), the thread is the conversation the profile takes its
       // width from (ColumnResizeHandle); elsewhere it is hidden or is the column being resized, and does not count.
       data-main-column=""
@@ -2172,7 +2164,6 @@ const MainColumnRoutes = memo(function MainColumnRoutes({ location }: { location
       <Route path="more" element={<MoreRoute />} />
       <Route path="search" element={<SearchContentRoute />} />
       <Route path="raftbench" element={<Suspense fallback={<PanelFallback />}><RaftBenchPage /></Suspense>} />
-      <Route path="assistant" element={<Suspense fallback={<PanelFallback />}><AssistantRoute /></Suspense>} />
       <Route path="settings/:tab?/*" element={<SettingsRoute />} />
       <Route path="activity" element={<InboxContentRoute />} />
       {/* Legacy /inbox + /threads → /activity (stdrc renamed the route
@@ -2194,6 +2185,9 @@ const MainColumnRoutes = memo(function MainColumnRoutes({ location }: { location
 });
 
 export default function MainLayout() {
+  // Boot timing's layout_render_ms: the first render starts here (not an
+  // effect, which waits for the whole subtree); the first time counts.
+  markBootMilestone("layout_render");
   const [announcementHost, setAnnouncementHost] = useState<HTMLDivElement | null>(null);
   // Shared model-label catalog (task #700): the shell owns the load trigger
   // (server changes while the app is up); rows and panels only subscribe, so
@@ -2208,7 +2202,7 @@ export default function MainLayout() {
   useBesideMemory();
   useSearchHitMarkLifetime();
   useRailLegacyRedirect();
-  usePlaceMemory(useOwnAssistantDmId());
+  usePlaceMemory();
 
   const channels = useChannelStore((s) => s.channels);
   const dmChannels = useChannelStore((s) => s.dmChannels);
@@ -2258,6 +2252,9 @@ export default function MainLayout() {
 
   const serverSlug = useServerStore((s) => s.current?.slug);
   const currentServerId = useServerStore((s) => s.current?.id);
+  // To answer's list, read wherever the person is: its counts mark threads, tasks and channels (#raft-architecture:#65).
+  useToAnswerListLive(currentServerId);
+  useServerViewContentPaint(null, !!currentServerId, location.pathname + location.search);
   const announcementGateState = useOnboardingAnnouncementGateStore((state) => (
     currentServerId ? state.byServerId[currentServerId] ?? "pending" : "pending"
   ));
@@ -2318,6 +2315,11 @@ export default function MainLayout() {
   }, [channelsLoading, formatMessage, location.pathname, location.search, navigate, serverSlug, threadRefHandoff, channels, dmChannels]);
 
   useClearLiveAgentActivityOnServerChange(currentServerId);
+  // Hands the router's navigation to openObject's channel panel opener (workspace/legacyOpeners),
+  // and guarantees Artifact's legacy opener is registered before any openObject("artifact", ...) runs.
+  // (Tab modules register in the workspace shell's own chunk only: workspace/shell/moduleList.ts.)
+  useShellLegacyOpeners();
+  ensureArtifactLegacyOpener();
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => { blurFocusedControlForScreenshotShortcut(event); };
@@ -2348,7 +2350,7 @@ export default function MainLayout() {
       }),
     });
     trackNavEntrySelected("search", "keyboard_shortcut", outcome === "focused");
-  });
+  }, { phase: "bubble" });
 
   // One-time hash migration: redirect old hash URLs to new paths. Runs when the
   // server slug resolves or changes, not on every navigation.
@@ -2385,7 +2387,6 @@ export default function MainLayout() {
   const guest = useIsGuest();
   // Which panes this URL gets (shellRouteLayout.ts, shared with PendingServerLayout).
   const {
-    assistantPageOtter,
     mobileShowSidebarInline,
     isInboxRoute,
     searchMasterDetail,
@@ -2428,7 +2429,7 @@ export default function MainLayout() {
 
   // ⌘\ / Ctrl+\ (or the person's own keys), through the registry: held down it toggles once;
   // toggleSidebarFromKeyboard moves focus out of a collapsing sidebar itself.
-  useShortcut("sidebar", () => { toggleSidebarFromKeyboard(document, collapseColumn); }, { enabled: sidebarCollapsible });
+  useShortcut("sidebar", () => { toggleSidebarFromKeyboard(document, collapseColumn); }, { enabled: sidebarCollapsible, phase: "bubble" });
 
   // The top bar (workspace switcher + search) spans the window at desktop
   // width. The desktop shell draws its own title bar, and the host-shell embed
@@ -2458,7 +2459,7 @@ export default function MainLayout() {
       // - Mobile root: relative, full width, inline as main content (the "Chat tab")
       // - Mobile detail: hidden (no drawer on mobile — detail views cover everything)
       // - Desktop: always relative inline at resizable width
-      // - Tasks rail mode: hidden (TasksPanel takes the full main area).
+      // - Tasks rail mode: hidden (the Tasks page takes the full main area).
       sidebar={hideSidebar ? null : (
         <AppShellSidebarSlot
           id={SIDEBAR_REGION_ID}
@@ -2553,14 +2554,12 @@ export default function MainLayout() {
             data-testid="thread-main-column"
             // The conversation a thread or detail column takes its width from (ColumnResizeHandle).
             data-main-column=""
-            data-otter-dock="conversation"
           >
             <RowColumnSlotContext.Provider value={rowColumnSlot}>
             <MainColumnRoutes location={backgroundLocation ?? location} />
             </RowColumnSlotContext.Provider>
             {/* Workspace Artifacts: where one clicked outside a channel panel opens (the opening rule). */}
             <ShellArtifactHost />
-            <AssistantOtterLayer pageOtter={assistantPageOtter && !mobileShowSidebarInline} />
           </div>
           {/* An App's place that isn't usable any more: its empty state over the main area. */}
           <RailPlaceUnavailable />
@@ -2568,6 +2567,8 @@ export default function MainLayout() {
               task beside its list. `contents`: the column is the row's flex item, right after the conversation. */}
           <div ref={setRowColumnSlot} className="contents" data-testid="row-column-slot" />
           <RightPanel />
+          {/* The workspace tabs shell (workspace_tabs_v0): nothing at all while the flag is off. */}
+          <WorkspaceShellEntry />
           <ShortcutHelpColumn />
           {/* Where every content link is decided (the link router; Raft Desktop's built-in browser). */}
           <WebLinkRouter />

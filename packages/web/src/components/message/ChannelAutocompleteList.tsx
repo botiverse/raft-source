@@ -13,6 +13,8 @@ import {
 } from "@botiverse/raft-ui";
 import type { Channel } from "../../store/channelStore";
 import { ChannelIcon } from "../channel/channelKindIcon";
+import { AgentLoungeIcon } from "../agent/agentLounge";
+import { useChannelDisplayName } from "../agent/channelDisplayName";
 import { AutocompleteOptionRow } from "./AutocompleteOptionRow";
 
 const preventOptionMouseDown = (event: MouseEvent<HTMLElement>) => {
@@ -22,12 +24,17 @@ const preventOptionMouseDown = (event: MouseEvent<HTMLElement>) => {
 
 const ChannelAutocompleteRow = memo(function ChannelAutocompleteRow({
   channel,
+  title,
+  isLounge,
   flatIndex,
   highlighted,
   archivedLabel,
   onSelect,
 }: {
   channel: Channel;
+  /** What the row is called (a Lounge by its agent, never its slug), and whether it is a Lounge (its sofa). */
+  title: string;
+  isLounge: boolean;
   flatIndex: number;
   highlighted: boolean;
   archivedLabel: string;
@@ -43,10 +50,10 @@ const ChannelAutocompleteRow = memo(function ChannelAutocompleteRow({
       onSelect={onSelect}
     >
       <ComposerSuggestionIcon variant="framed">
-        <ChannelIcon channel={channel} size={12} />
+        {isLounge ? <AgentLoungeIcon size={12} aria-hidden /> : <ChannelIcon channel={channel} size={12} />}
       </ComposerSuggestionIcon>
       <ComposerSuggestionContent>
-        <ComposerSuggestionTitle>{channel.name}</ComposerSuggestionTitle>
+        <ComposerSuggestionTitle>{title}</ComposerSuggestionTitle>
         {channel.description && (
           <ComposerSuggestionMeta>{channel.description}</ComposerSuggestionMeta>
         )}
@@ -76,6 +83,7 @@ export function ChannelAutocompleteList({
   onSelect: (channel: Channel) => void;
 }): ReactNode {
   const { formatMessage } = useIntl();
+  const displayName = useChannelDisplayName();
   if (!visible || channels.length === 0) return null;
   const archivedLabel = formatMessage({ id: "message.composer.archivedBadge" });
   return (
@@ -84,16 +92,21 @@ export function ChannelAutocompleteList({
       data-testid="channel-autocomplete-popover"
     >
       <ComposerSuggestionGroup>
-        {channels.map((ch, i) => (
-          <ChannelAutocompleteRow
-            key={ch.id}
-            channel={ch}
-            flatIndex={i}
-            highlighted={i === highlightedIndex}
-            archivedLabel={archivedLabel}
-            onSelect={onSelect}
-          />
-        ))}
+        {channels.map((ch, i) => {
+          const named = displayName(ch);
+          return (
+            <ChannelAutocompleteRow
+              key={ch.id}
+              channel={ch}
+              title={named.text}
+              isLounge={named.isLounge}
+              flatIndex={i}
+              highlighted={i === highlightedIndex}
+              archivedLabel={archivedLabel}
+              onSelect={onSelect}
+            />
+          );
+        })}
       </ComposerSuggestionGroup>
     </ComposerSuggestionList>
   );

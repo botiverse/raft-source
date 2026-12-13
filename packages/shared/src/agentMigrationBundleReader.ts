@@ -19,6 +19,16 @@ import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
 import { extract } from "tar-stream";
+import {
+  AgentMigrationBundleDecryptError,
+  AgentMigrationBundleTruncatedError,
+  type AgentMigrationBundleOpener,
+} from "./agentMigrationBundleEncryption";
+
+// Bundle encryption (#wg-agent-migration:#35) is read and written through this
+// subpath too, so the daemon keeps one Node-only shared entry (and the PR
+// lane filter that lists it covers both).
+export * from "./agentMigrationBundleEncryption";
 import { AGENT_MIGRATION_COMMIT_MARKER_PATH, type AgentMigrationControlChunk, type AgentMigrationControlManifest } from "./agentMigrationResumable";
 
 const ARCHIVE_WORKSPACE_PREFIX = "workspace/";
@@ -142,6 +152,67 @@ export async function* readVerifiedAgentMigrationChunks(
   }
 }
 
+const decryptedChunkStreams = new WeakSet<object>();
+
+/**
+ * The plaintext of an encrypted bundle (`control.encryption`), chunk by chunk.
+ * Each chunk is read whole (at most `chunkSizeBytes`), checked against its
+ * manifest size and sha256, and opened (tag checked) before any of its
+ * plaintext is yielded: unauthenticated bytes never reach gunzip or tar. The
+ * last chunk must be sealed final and every other one non-final. After the
+ * last chunk the ciphertext's total size and sha256 must match the manifest's
+ * `bundle.totalBytes`/`sha256` (which describe ciphertext when encrypted).
+ *
+ * Throws AgentMigrationChunkDigestMismatchError for a size or digest
+ * mismatch, AgentMigrationBundleDecryptError (with the chunk index) for a
+ * chunk that does not authenticate, AgentMigrationBundleTruncatedError when the
+ * last chunk was not sealed as the last.
+ */
+export function readDecryptedAgentMigrationChunks(
+  control: AgentMigrationControlManifest,
+  opener: AgentMigrationBundleOpener,
+  openChunk: (chunk: AgentMigrationControlChunk) => AsyncIterable<Uint8Array>,
+): AsyncGenerator<Buffer> {
+  const generator = (async function* () {
+    const chunks = control.bundle.chunks;
+    const wholeHash = createHash("sha256");
+    let totalBytes = 0;
+    for (let position = 0; position < chunks.length; position += 1) {
+      const expected = chunks[position]!;
+      if (expected.index !== position) throw new AgentMigrationChunkDigestMismatchError(expected.index);
+      const parts: Buffer[] = [];
+      let bytes = 0;
+      for await (const value of openChunk(expected)) {
+        const part = Buffer.from(value);
+        bytes += part.byteLength;
+        if (bytes > expected.sizeBytes || bytes > control.bundle.chunkSizeBytes) {
+          throw new AgentMigrationChunkDigestMismatchError(expected.index);
+        }
+        parts.push(part);
+      }
+      const sealed = Buffer.concat(parts, bytes);
+      if (bytes !== expected.sizeBytes || createHash("sha256").update(sealed).digest("hex") !== expected.sha256) {
+        throw new AgentMigrationChunkDigestMismatchError(expected.index);
+      }
+      wholeHash.update(sealed);
+      totalBytes += bytes;
+      const final = position === chunks.length - 1;
+      const plaintext = opener.openChunk(expected.index, sealed, final);
+      if (!plaintext) {
+        // The last chunk sealed as not-last: the stream was cut after it.
+        if (final && opener.openChunk(expected.index, sealed, false)) throw new AgentMigrationBundleTruncatedError(expected.index);
+        throw new AgentMigrationBundleDecryptError(expected.index);
+      }
+      yield plaintext;
+    }
+    if (totalBytes !== control.bundle.totalBytes || wholeHash.digest("hex") !== control.bundle.sha256) {
+      throw new AgentMigrationWholeBundleDigestMismatchError();
+    }
+  })();
+  decryptedChunkStreams.add(generator);
+  return generator;
+}
+
 export type AgentMigrationBundleEntry =
   | {
     type: "file";
@@ -162,7 +233,11 @@ export type AgentMigrationBundleEntry =
 
 export interface ReadAgentMigrationBundleInput {
   control: AgentMigrationControlManifest;
-  /** The bundle's bytes in order, e.g. from `readVerifiedAgentMigrationChunks`. */
+  /**
+   * The bundle's bytes in order, e.g. from `readVerifiedAgentMigrationChunks`.
+   * For an encrypted manifest it must be `readDecryptedAgentMigrationChunks`,
+   * which checks the ciphertext digests; anything else is refused.
+   */
   chunks: AsyncIterable<Uint8Array>;
   /** Called once per accepted entry, in archive order; the next entry waits for it. */
   onEntry: (entry: AgentMigrationBundleEntry) => Promise<void>;
@@ -175,10 +250,18 @@ export interface ReadAgentMigrationBundleInput {
  */
 export async function readAgentMigrationBundle(input: ReadAgentMigrationBundleInput): Promise<{ entries: number; bytes: number }> {
   const { control } = input;
+  // Encrypted: the bundle digest and size describe ciphertext and the
+  // decrypting reader checks them; the plaintext layer has no digest to meet.
+  const encrypted = control.encryption !== undefined;
+  if (encrypted && !decryptedChunkStreams.has(input.chunks)) throw new Error("MIGRATION_BUNDLE_DECRYPT_REQUIRED");
   const wholeHash = createHash("sha256");
   let bundleBytes = 0;
   const hashingBundle = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      if (encrypted) {
+        callback(null, chunk);
+        return;
+      }
       bundleBytes += chunk.byteLength;
       if (bundleBytes > control.bundle.totalBytes) {
         callback(new AgentMigrationWholeBundleDigestMismatchError());
@@ -237,7 +320,7 @@ export async function readAgentMigrationBundle(input: ReadAgentMigrationBundleIn
     })().then(() => next(), next);
   });
   await pipeline(Readable.from(input.chunks), hashingBundle, createGunzip(), tarExtract);
-  if (bundleBytes !== control.bundle.totalBytes || wholeHash.digest("hex") !== control.bundle.sha256) {
+  if (!encrypted && (bundleBytes !== control.bundle.totalBytes || wholeHash.digest("hex") !== control.bundle.sha256)) {
     throw new AgentMigrationWholeBundleDigestMismatchError();
   }
   if (entries !== control.archive.entryCount || bytes !== control.archive.expandedBytes) {

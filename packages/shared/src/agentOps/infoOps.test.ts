@@ -191,6 +191,6 @@ test("tasks.show reads the whole board (status=all), so closed tasks are found",
   const calls: Call[] = [];
   const outcome = await showTask(client(script, calls), { target: "#general", taskNumber: 7 });
   assert.equal(calls[0]?.path, "/internal/agent-api/tasks?channel=%23general&status=all");
-  assert.equal(outcome.ok && outcome.text, "#7 [closed] in #general\nCurrent title: old\nCurrent description: (none set)\n");
+  assert.equal(outcome.ok && outcome.text, "#7 [closed] in #general\nCurrent title:\n  │ old\nCurrent description: (none set)\n");
   assert.equal(outcome.ok && outcome.data.task.taskNumber, 7);
 });

@@ -195,3 +195,41 @@ test("#oar-raft:#61: child model events attach to nested child-session and agent
     },
   );
 });
+
+test("#proj-runtime:#156: with reopenOnTaskUpdated=false (Codex), late task_updated never reopens ended tasks; child turn_active does", () => {
+  let nowMs = 0;
+  const rows = new OarTaskRows(() => nowMs, { reopenOnTaskUpdated: false });
+  rows.onTaskEvent({ kind: "task_started", taskId: "child-1", taskType: "agent", childSessionId: "child-1", toolCallId: "call-1", nativeType: "subAgent" });
+  // Initial turn_active on an already-running child only refreshes liveness; no duplicate progress row.
+  nowMs = 500;
+  assert.equal(rows.onChildTurnActive("child-1"), null);
+  nowMs = 1_200;
+  assert.equal(rows.runningCount(1_000), 1, "turn_active refreshed liveness past the initial 1000ms window");
+  assert.equal(rows.onTaskEvent({ kind: "task_updated", taskId: "child-1", status: "running" })?.subagent.phase, "progress");
+  assert.equal(rows.runningCount(1_000), 1);
+
+  // cs96: task ends stopped, then two queue-only send_message interacted events arrive as task_updated(running).
+  rows.onTaskEvent({ kind: "task_ended", taskId: "child-1", status: "stopped" });
+  assert.equal(rows.runningCount(), 0);
+  assert.equal(rows.onTaskEvent({ kind: "task_updated", taskId: "child-1", status: "running" }), null);
+  assert.equal(rows.onTaskEvent({ kind: "task_updated", taskId: "child-1", status: "running" }), null);
+  assert.equal(rows.isRunning("child-1"), false);
+  assert.equal(rows.runningCount(), 0);
+  assert.equal(rows.endedTaskAtWork({ sessionId: "child-1", agentPath: [] }), null, "stopped child does not reopen on tool call");
+
+  // Genuine followup_task: child thread starts a new turn -> turn_active reopens even after stopped.
+  assert.deepEqual(rows.onChildTurnActive("child-1"), {
+    detail: "Subagent working",
+    subagent: { taskId: "child-1", phase: "progress", parentToolUseId: "call-1" },
+  });
+  assert.equal(rows.isRunning("child-1"), true);
+  assert.equal(rows.runningCount(), 1);
+
+  // After completing, queue-only task_updated(running) also does not reopen it; forceReopen still can.
+  rows.onTaskEvent({ kind: "task_ended", taskId: "child-1", status: "completed" });
+  assert.equal(rows.onTaskEvent({ kind: "task_updated", taskId: "child-1", status: "running" }), null);
+  assert.equal(rows.runningCount(), 0);
+  assert.equal(rows.endedTaskAtWork({ sessionId: "child-1", agentPath: [] }), "child-1", "stopped flag was cleared on reopen");
+  assert.equal(rows.onTaskEvent({ kind: "task_updated", taskId: "child-1", status: "running" }, { forceReopen: true })?.subagent.phase, "progress");
+  assert.equal(rows.runningCount(), 1);
+});

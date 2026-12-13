@@ -1,3 +1,4 @@
+import { quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -14,6 +15,7 @@ import {
 import { buildAgentCallbackHandoffUrl, type IntegrationLoginResponse, type RegisteredIntegrationService } from "./_format";
 import type { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { agentHandoffProtocol, establishAgentSession, verifyCachedAgentSession, type AgentHandoffBinding } from "./agentHandoffDirect";
+import { oneLineValue } from "../../core/outsideText";
 
 export interface SessionCookie {
   pair: string;
@@ -254,7 +256,8 @@ function sessionHandoffError(input: {
   serviceError?: ServiceErrorNote | null;
 }) {
   const actualUrl = credentialFreeDiagnosticUrl(input.url);
-  const causeSuffix = input.causeCode ? `/${input.causeCode}` : "";
+  // The cause code is the `.code` of an exception.
+  const causeSuffix = input.causeCode ? `/${oneLineValue(input.causeCode)}` : "";
   const baseMessage = input.message
     ?? `Raft grant is active, but the service session handoff failed before a session was stored (${input.stage} ${input.causeClass}${causeSuffix} at ${actualUrl}).`;
   return cliError(
@@ -266,7 +269,7 @@ function sessionHandoffError(input: {
       faultDomain: "integration_session_transport",
       retryable: true,
       suggestedNextAction: input.suggestedNextAction
-        ?? `Retry raft integration login --service ${JSON.stringify(input.service.clientId)}; the existing Raft grant does not prove that a service session was stored.`,
+        ?? `Retry raft integration login --service ${quoteAgentOneLineText(input.service.clientId)}; the existing Raft grant does not prove that a service session was stored.`,
       details: {
         grant_status: "active",
         service_session_status: "not_stored",

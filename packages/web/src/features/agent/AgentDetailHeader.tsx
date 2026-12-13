@@ -19,7 +19,7 @@ import { useRowExpand, useRowPlanned } from "../../components/layout/rowPlanStor
 
 // Isolated header component — only re-renders on activity changes for this agent,
 // without triggering re-render of ChatPanel / tabs below.
-export function AgentDetailHeader({ agent, canControlAgentRuntime, canStopAgent, canMessageAgent, onMessage, onOpenLounge, onCall, onClose, onBack, onShowResetDialog, onShowStopConfirm, onPauseAssistant, onStartSettled, computerOffline }: {   agent: Agent;
+export function AgentDetailHeader({ agent, canControlAgentRuntime, canStopAgent, canMessageAgent, onMessage, onOpenLounge, onCall, onClose, onBack, onShowResetDialog, onShowStopConfirm, onStartSettled, computerOffline }: {   agent: Agent;
   canControlAgentRuntime: boolean;
   canStopAgent: boolean;
   canMessageAgent: boolean;
@@ -32,8 +32,6 @@ export function AgentDetailHeader({ agent, canControlAgentRuntime, canStopAgent,
   onBack?: () => void;
   onShowResetDialog: () => void;
   onShowStopConfirm: () => void;
-  /** A server owner/admin on someone else's assistant: Pause Assistant (confirmed by the caller). */
-  onPauseAssistant?: () => void;
   /** Start answered: null when it went through, else the refusal (#triage:#206: the panel says why). */
   onStartSettled?: (error: unknown) => void;
   /** Its Computer is offline: Start gives way to the profile's offline card (#triage:#206). */
@@ -111,7 +109,6 @@ export function AgentDetailHeader({ agent, canControlAgentRuntime, canStopAgent,
       onMessage={onMessage}
       onStartStop={handleStartStop}
       onRestartReset={onShowResetDialog}
-      onPauseAssistant={onPauseAssistant}
       onOpenLounge={onOpenLounge}
       onCall={onCall}
       messageInMenu={messageInMenu}

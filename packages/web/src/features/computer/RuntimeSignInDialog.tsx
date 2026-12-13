@@ -12,6 +12,7 @@ import { runtimeAuthRequestError } from "../../utils/runtimeAuthClient";
 import { refusalSentenceOf } from "../../utils/apiErrorResponse";
 import type { RuntimeAuthClient, RuntimeAuthLoginEventMessage, RuntimeAuthLoginResultMessage } from "../../utils/runtimeAuthClient";
 import Banner from "../../components/ui/Banner";
+import { MuseTrainingNotice } from "../../components/machine/MuseTrainingNotice";
 import { DialogActions, DialogCommit, NarrowDialogContent } from "../../components/ui/NarrowDialog";
 import { useComputerName } from "./useComputerName";
 import { accountText } from "./accountText";
@@ -401,6 +402,7 @@ export function RuntimeSignInDialog({
         )}
       >
         <DialogBody className="grid gap-4 font-normal">
+          {runtime === "muse" ? <MuseTrainingNotice trainingOptIn={state.done?.account?.trainingOptIn} /> : null}
           {choosingRegion ? (
             <div className="grid gap-3" data-testid="runtime-sign-in-region">
               <p id={regionPromptId} className="text-subhead text-foreground-muted">

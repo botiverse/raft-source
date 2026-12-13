@@ -4,8 +4,12 @@ import { useEffect, useLayoutEffect } from "react";
 import type { ReactNode } from "react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import type { NavigateFunction } from "react-router-dom";
+import { ownAppSharingId } from "../src/features/apps/ownAppTabs";
+import { returnUrlRefusalRow } from "../src/features/apps/ownAppReturnUrls";
 import api from "../src/api/client";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
+import { AppEditorShareRows } from "../src/features/apps/AppEditorShareRows";
+import type { OAuthClientRecord } from "../src/features/apps/connected-apps/oauthClientRecords";
 import { forgetMarketplaceRecords } from "../src/lib/marketplaceRecords";
 import { useAuthStore } from "../src/store/authStore";
 import { useLinkPreviewChoicesStore } from "../src/store/linkPreviewChoicesStore";
@@ -165,7 +169,7 @@ const ledger = () => tracker({
   record: { id: "ledger", clientId: "ledger-key", name: "Ledger", installationId: "ledger-install", description: "Ledger keeps the books." },
 });
 
-function serveTracker({ manager = true, bot = { offered: true, grant: "pending", handle: "tracker" } as Bot, approval = false, setup = false, setupStatus = "pending" as "pending" | "complete", cards = "allowed" as CardState, preview = "allowed" as "allowed" | "declined", record = {} as Record<string, unknown>, setupFailures = 0, previewAnswerFails = false, withLedger = false, holdTrackerInstall = false } = {}) {
+function serveTracker({ manager = true, bot = { offered: true, grant: "pending", handle: "tracker" } as Bot, approval = false, setup = false, setupStatus = "pending" as "pending" | "complete", cards = "allowed" as CardState, preview = "allowed" as "allowed" | "declined" | "not_asked", record = {} as Record<string, unknown>, setupFailures = 0, previewAnswerFails = false, withLedger = false, holdTrackerInstall = false } = {}) {
   let answer = preview;
   let setupReadsToFail = setupFailures;
   let currentBot = bot;
@@ -183,7 +187,16 @@ function serveTracker({ manager = true, bot = { offered: true, grant: "pending",
       const apps = [{ id: "tracker", name: "Tracker", icon: null }, ...(withLedger ? [{ id: "ledger", name: "Ledger", icon: null }] : [])];
       return { data: answer === "allowed"
         ? { allowed: apps.map((app) => ({ app, granted_at: "2026-11-01T00:00:00.000Z" })), declined: [] }
-        : { allowed: [], declined: apps.map((app) => ({ app, declined_at: "2026-11-01T00:00:00.000Z" })) } };
+        : answer === "declined" ? { allowed: [], declined: apps.map((app) => ({ app, declined_at: "2026-11-01T00:00:00.000Z" })) }
+        : { allowed: [], declined: [] } };
+    }
+    // Anyone's read of the installed App (#wg-apps-ux:#43): what a member's detail shows besides the record.
+    if (url === "/integrations/clients/tracker/installed-detail") {
+      return { data: {
+        card_buttons: { mode: "allow", state: cards, in_force: cards === "allowed" },
+        link_previews: { origin: "https://tracker.example.test", your_choice: answer },
+        can_see: { approved_scopes: ["openid", "profile"], approved_groups: ["server"] },
+      } };
     }
     if (url === "/integrations/marketplace/ledger/install/app-notifications") {
       return { data: { ...installState(false, "allowed"), installation_id: "ledger-install", approved_scopes: ["openid", "email"], requested_scopes: ["openid", "email"] } };
@@ -265,9 +278,12 @@ test("the detail reads intro, then What it does in Raft, then Who can use it", a
   assert.equal(within(inRaft).getByRole("heading").textContent, "What it does in Raft");
   // Who can use it has only which agents can (the bot is not there any more).
   assert.equal(within(body).getByRole("heading", { name: "Introduction" }).id, about.closest("section")?.getAttribute("aria-labelledby"));
-  // Its range: Available to, All agents (#proj-apps:#102; the agents' rows: installedAppAgentAccess.behavior.test.tsx).
-  assert.equal(within(usage).getByTestId("agent-access-scope").getAttribute("data-mode"), "all");
-  assert.equal(within(usage).getByRole("radio", { name: "All agents" }).getAttribute("aria-checked"), "true");
+  // Its card (App detail v6): All agents, and Edit, behind which are the range and the agents
+  // (installedAppAgentAccess.behavior.test.tsx).
+  assert.equal(within(usage).getByTestId("agent-access-card").getAttribute("data-reach"), "all");
+  assert.equal(within(usage).getByTestId("agent-access-card-title").textContent, "Every agent");
+  assert.ok(within(usage).getByRole("button", { name: "Edit who can use Tracker" }));
+  assert.ok(within(usage).queryByTestId("agent-access-scope") === null, "the range is behind Edit");
   assert.ok(within(usage).queryByTestId("connected-app-bot-section") === null);
 });
 
@@ -306,11 +322,11 @@ test("an added bot's row has Remove for an admin, which asks first", async () =>
   const bot = within(body).getByTestId("connected-app-bot-section");
   assert.equal(within(bot).getByTestId("connected-app-bot-state").textContent, "Added to server");
   assert.ok(within(bot).queryByRole("button", { name: "Add" }) === null);
-  fireEvent.click(within(bot).getByRole("button", { name: "Remove" }));
+  fireEvent.click(within(bot).getByRole("button", { name: "Remove from server" }));
   assert.ok(await screen.findByText("Remove @tracker?"));
 });
 
-test("a member reads what each thing is: no bot state, no Add or Remove, no card-button switch, Who can use it read-only", async () => {
+test("a member reads what each thing is (App detail v6, 13-member-panel): no bot state or buttons, the card buttons' state with no switch, their own link previews, what it can see, who can use it read-only", async () => {
   setViewer("member");
   serveTracker({ manager: false });
   const body = await openTracker();
@@ -318,13 +334,73 @@ test("a member reads what each thing is: no bot state, no Add or Remove, no card
   const bot = within(body).getByTestId("connected-app-bot-section");
   assert.ok(within(bot).queryByTestId("connected-app-bot-state") === null);
   assert.ok(within(bot).queryByRole("button") === null);
-  assert.ok(within(body).queryByTestId("connected-app-card-buttons-row") === null);
-  // The range is read-only for a member (their own agents' switches: installedAppAgentAccess.behavior.test.tsx).
-  const usage = within(body).getByTestId("connected-app-usage");
-  assert.equal(within(usage).getByTestId("agent-access-scope").textContent, "Available toAll agents. An owner or admin chooses.");
-  assert.ok(within(usage).queryByRole("radio") === null);
+  // Card buttons: what they are and their state in a word, never a switch (their read: installed-detail).
+  const cards = await within(body).findByTestId("connected-app-card-buttons-row");
+  assert.ok(within(cards).queryByRole("switch") === null, "no switch");
+  assert.equal(within(cards).getByTestId("connected-app-card-buttons-status").textContent, "Allowed");
+  assert.ok(before(bot, cards), "after the bot, as the admin's row");
   // Their own link previews are theirs to switch.
   assert.ok(within(yourGroup).getByRole("switch", { name: "Link previews" }));
+  // What it can see in Raft, from what this Server approved: its login lines and what it reads with no one signed in.
+  const sees = await within(body).findByTestId("connected-app-privacy-sees");
+  assert.deepEqual(within(sees).getAllByTestId("connected-app-privacy-sees-line").map((line) => line.textContent), ["Your name and avatar"]);
+  assert.deepEqual(within(sees).getAllByTestId("connected-app-privacy-reads-line").map((line) => line.textContent), ["The server and members’ roles"]);
+  // Who can use it, read only (cindyz 2026-11-30: staging was right to show it).
+  const usage = within(body).getByTestId("connected-app-usage");
+  assert.equal(within(usage).getByTestId("agent-access-card-title").textContent, "Every agent");
+  assert.ok(within(usage).queryByRole("button") === null, "no Edit");
+});
+
+test("a member's card buttons not allowed here say who can allow them; changed, who approves the update", async () => {
+  setViewer("member");
+  serveTracker({ manager: false, cards: "not_allowed" });
+  let body = await openTracker();
+  const status = async () => within(await within(body).findByTestId("connected-app-card-buttons-row")).getByTestId("connected-app-card-buttons-status").textContent;
+  assert.equal(await status(), "Not allowed · an admin can allow them");
+  cleanup();
+  serveTracker({ manager: false, cards: "endpoint_changed" });
+  body = await openTracker();
+  assert.equal(await status(), "Changed · waiting for an admin to approve the update");
+});
+
+test("a member never asked about an App's link previews: the switch shows off, and on answers as Allow, then reads the list again", async () => {
+  setViewer("member");
+  const { posts } = serveTracker({ manager: false, preview: "not_asked" });
+  const body = await openTracker();
+  const yourGroup = await within(body).findByRole("group", { name: "Only for you" });
+  const previews = within(yourGroup).getByRole("switch", { name: "Link previews" });
+  assert.equal(previews.getAttribute("aria-checked"), "false", "not asked reads as off");
+  fireEvent.click(previews);
+  await waitFor(() => assert.ok(posts.includes("/integrations/clients/tracker/link-preview-consent")));
+  await waitFor(() => assert.equal(within(yourGroup).getByRole("switch", { name: "Link previews" }).getAttribute("aria-checked"), "true"));
+});
+
+test("a member who allowed link previews elsewhere since the list was read: the switch says on, from their read", async () => {
+  setViewer("member");
+  serveTracker({ manager: false, preview: "not_asked" });
+  // The list (read once) has no answer for Tracker; the member's installed-detail read, newer, says allowed.
+  const get = api.get;
+  api.get = (async (url: string, config?: unknown) => {
+    const answer = await get(url, config as never) as { data: Record<string, unknown> };
+    return url.endsWith("/installed-detail")
+      ? { data: { ...answer.data, link_previews: { origin: "https://tracker.example.test", your_choice: "allowed" } } }
+      : answer;
+  }) as typeof api.get;
+  const body = await openTracker();
+  const yourGroup = await within(body).findByRole("group", { name: "Only for you" });
+  await waitFor(() => assert.equal(within(yourGroup).getByRole("switch", { name: "Link previews" }).getAttribute("aria-checked"), "true"));
+});
+
+test("an owner or admin's detail doesn't read the member's installed detail", async () => {
+  setViewer("owner");
+  const gets: string[] = [];
+  serveTracker();
+  const get = api.get;
+  api.get = (async (url: string, config?: unknown) => { gets.push(url); return get(url, config as never); }) as typeof api.get;
+  const body = await openTracker();
+  await within(body).findByTestId("connected-app-card-buttons-row");
+  assert.ok(!gets.includes("/integrations/clients/tracker/installed-detail"));
+  assert.ok(within(within(body).getByTestId("connected-app-card-buttons-row")).getByRole("switch"), "the admin's row keeps its switch");
 });
 
 test("the link-preview switch answers at once: off declines, on allows again", async () => {
@@ -804,6 +880,10 @@ test("an added bot's handle opens its profile and says so", async () => {
   const link = within(body).getByTestId("connected-app-bot-profile");
   assert.equal(link.textContent, "@tracker");
   assert.equal(link.getAttribute("aria-label"), "Open @tracker's profile");
+  // The in-text link (a span that wraps with the title's words, not a button box of its own), still a reachable button.
+  assert.equal(link.tagName, "SPAN");
+  assert.equal(link.getAttribute("role"), "button");
+  assert.equal(link.tabIndex, 0);
 });
 
 test("setup that can't be read says so, and Retry reads it again", async () => {
@@ -848,6 +928,11 @@ test("Privacy and permissions: what it can see for an admin, what it keeps for e
   const body = await openTracker();
   // The tagline under the name: the App's own line on when to use it.
   assert.equal(within(body).getByTestId("connected-app-installed-tagline").textContent, "File a bug when a test fails.");
+  // Who makes it under the name, and its website as "Open tracker.example.test ↗" among the head's actions (App detail v6).
+  assert.equal(within(body).getByTestId("connected-app-installed-maker").textContent, "By Acme");
+  const openWebsite = within(within(body).getByTestId("connected-app-detail-actions")).getByRole("link", { name: /^Open tracker\.example\.test/u });
+  assert.equal(openWebsite.getAttribute("href"), "https://tracker.example.test");
+  assert.equal(openWebsite.getAttribute("data-testid"), "connected-app-installed-open-website");
   const sees = await within(body).findByTestId("connected-app-privacy-sees");
   // The design's lines: openid (signed in) has none of its own.
   assert.deepEqual(within(sees).getAllByTestId("connected-app-privacy-sees-line").map((line) => line.textContent),
@@ -876,6 +961,8 @@ test("Privacy and permissions: what it can see for an admin, what it keeps for e
   assert.equal(within(info).getByTestId("connected-app-information-developer").textContent, "DeveloperAcme");
   assert.equal(within(info).getByTestId("connected-app-information-website").textContent, "Websitetracker.example.test");
   assert.equal(within(info).getByTestId("connected-app-information-category").textContent, "CategoryDeveloper tools");
+  // Sharing is said of an App built here only, never of another Server's.
+  assert.ok(within(info).queryByTestId("connected-app-information-sharing") === null, "no Sharing for another Server's App");
   assert.equal(within(info).getByTestId("connected-app-information-updated").textContent, "Last changedNovember 3, 2026");
   // Four facts: no row ends in empty cells (two columns: two full rows; three columns: the last spans its row).
   const lastCell = within(info).getByTestId("connected-app-information-updated");
@@ -888,6 +975,10 @@ test("Privacy and permissions: what it can see for an admin, what it keeps for e
   assert.equal(within(remove).getByRole("heading").textContent, "Remove from Launch Server");
   assert.ok(within(remove).getByText("Agents can’t use it anymore, and its cards stop responding. You can add it again later."));
   assert.equal(within(remove).getByTestId("connected-app-installed-uninstall").textContent, "Remove Tracker");
+  // At the row's end, beside the text, as staging has it (cindyz 2026-11-30): the editor row's layout, by the window's width.
+  const removeRow = remove.firstElementChild as HTMLElement;
+  assert.doesNotMatch(removeRow.className, /@container/u);
+  assert.match((removeRow.firstElementChild as HTMLElement).className, /\bsm:flex-row\b/u);
 });
 
 const trackerProfile = {
@@ -954,13 +1045,20 @@ test("a member reads the App's profile as an admin does", async () => {
   assert.ok(within(info).getByTestId("connected-app-information-support"));
 });
 
-test("a member's Privacy card is only what the App keeps, and says when it stated nothing", async () => {
+test("a member's Privacy card says when the App stated nothing it keeps; with no read of what it can see, that card waits", async () => {
   setViewer("member");
   serveTracker({ manager: false });
+  // The member's read fails (an older server, or not installed any more): no "What it can see", as before.
+  const get = api.get;
+  api.get = (async (url: string, config?: unknown) => {
+    if (url.endsWith("/installed-detail")) throw { response: { status: 404, data: { code: "installation_not_found" } } };
+    return get(url, config as never);
+  }) as typeof api.get;
   const body = await openTracker();
   const keeps = await within(body).findByTestId("connected-app-privacy-keeps");
   assert.equal(within(keeps).getByTestId("connected-app-privacy-keeps-none").textContent, "The developer hasn’t said.");
   assert.ok(within(body).queryByTestId("connected-app-privacy-sees") === null);
+  assert.ok(within(body).queryByTestId("connected-app-card-buttons-row") === null, "no card-button row without the read");
   assert.ok(within(body).getByTestId("connected-app-information"));
 });
 
@@ -1127,9 +1225,23 @@ const standup = (record: Record<string, unknown> = {}) => ({
   ...record,
 });
 
-function serveStandup({ manager = true, record = {} as Record<string, unknown> } = {}) {
+function serveStandup({
+  manager = true,
+  record = {} as Record<string, unknown>,
+  actionEndpoint = null as Record<string, unknown> | null,
+  // GET …/share-links (slock #17634); null: 404, as before the App is shared.
+  shareLinks = null as Record<string, unknown> | null,
+  // A refusal the next PATCH answers.
+  patchRefusal = null as { status: number; data: Record<string, unknown> } | null,
+  // POST …/server-only's 409 code; null: it turns the App server_local.
+  serverOnlyRefusal = null as string | null,
+} = {}) {
   const gets: string[] = [];
+  const posts: string[] = [];
+  const deletes: string[] = [];
   const patches: Array<{ url: string; body: unknown }> = [];
+  let refusal = patchRefusal;
+  const puts: Array<{ url: string; body: unknown }> = [];
   let current = standup(record);
   api.get = (async (url: string) => {
     gets.push(url);
@@ -1142,21 +1254,50 @@ function serveStandup({ manager = true, record = {} as Record<string, unknown> }
     }
     if (url === "/integrations/clients/standup/action-endpoint") {
       if (!manager) throw { response: { status: 404, data: { error: "not found" } } };
-      return { data: { card_buttons: { mode: "own_server", state: "on", action_endpoint: "https://standup.example.test/actions", changed_at: null, changed_by: null } } };
+      if (actionEndpoint) return { data: actionEndpoint };
+      return { data: {
+        origin: "https://standup.example.test",
+        additional_origins: ["https://standup.example.org"],
+        paths: ["/standups/", "/teams/"],
+        card_buttons: { mode: "own_server", state: "on", action_endpoint: "https://standup.example.test/actions", changed_at: null, changed_by: null },
+      } };
     }
-    if (url.endsWith("/share-links")) throw { response: { status: 404, data: { error: "not found" } } };
+    if (url.endsWith("/share-links")) {
+      if (!shareLinks) throw { response: { status: 404, data: { error: "not found" } } };
+      return { data: shareLinks };
+    }
     return { data: [] };
   }) as typeof api.get;
   api.post = (async (url: string) => {
     if (url === "/feature-flags/evaluate") return { data: { enabled: false } };
+    posts.push(url);
+    if (url.endsWith("/server-only")) {
+      if (serverOnlyRefusal) throw { response: { status: 409, data: { code: serverOnlyRefusal, error: "refused" } } };
+      current = { ...current, appType: "server_local" };
+      return { data: current };
+    }
     return { data: {} };
   }) as typeof api.post;
+  api.delete = (async (url: string) => {
+    deletes.push(url);
+    return { data: {} };
+  }) as typeof api.delete;
   api.patch = (async (url: string, body?: unknown) => {
     patches.push({ url, body });
+    if (refusal) {
+      const answer = refusal;
+      refusal = null;
+      throw { response: answer };
+    }
     current = { ...current, ...(body as Record<string, unknown>) };
     return { data: current };
   }) as typeof api.patch;
-  return { gets, patches };
+  api.put = (async (url: string, body?: unknown) => {
+    puts.push({ url, body });
+    const groups = (body as { groups?: string[] } | undefined)?.groups ?? [];
+    return { data: { request_revision: 1, current_revision_id: null, current_groups: groups, current_events: [], pending_revision: null, webhook: null } };
+  }) as typeof api.put;
+  return { gets, posts, deletes, patches, puts };
 }
 
 async function openStandup(): Promise<HTMLElement> {
@@ -1189,11 +1330,15 @@ test("an App built here, for an admin: the notice names its maker, five tabs, Ov
   const { gets } = serveStandup();
   const panel = await openStandup();
   const notice = within(panel).getByTestId("connected-app-own-notice");
-  assert.equal(notice.textContent, "Your team made this app. Only Jo and admins can change it here, and changes apply right away.");
+  assert.equal(notice.textContent, "Your team made this app. Only Jo and admins see the tabs after Overview, and changes apply right away.");
+  // Who made it, under its name, as its card says it; and in Basic information, that it is for this Server alone.
+  assert.equal(within(panel).getByTestId("connected-app-installed-maker").textContent, "Built in-house · by Jo");
+  assert.equal((await within(panel).findByTestId("connected-app-information-sharing")).textContent, "SharingOnly this server");
   // No "last changed" line: the record says when, not who or what (no such read yet).
   assert.deepEqual(
     within(within(panel).getByTestId("connected-app-own-tabs")).getAllByRole("tab").map((tab) => tab.textContent),
-    ["Overview", "App info", "Login & permissions", "Cards & links", "Sharing"],
+    // v33 E2 app-ff's names.
+    ["Overview", "Listing", "Sign-in and permissions", "Cards and links", "Sharing"],
   );
   assert.equal(within(panel).getByRole("tab", { name: "Overview" }).getAttribute("aria-selected"), "true");
   // The selected tab controls the panel that holds its content (raft-ui Tabs around the row and the content).
@@ -1223,13 +1368,13 @@ test("an App built here, for an admin: the notice names its maker, five tabs, Ov
 
 test("each tab after Overview is the editor's sections for its topic, in the panel, with Save where it edits", async () => {
   setViewer("owner");
-  const { patches } = serveStandup();
+  const { patches, puts } = serveStandup();
   const panel = await openStandup();
   // Maker not a member here: no name.
-  assert.match(within(panel).getByTestId("connected-app-own-notice").textContent ?? "", /Only its maker and admins can change it here, and changes apply right away\./u);
+  assert.match(within(panel).getByTestId("connected-app-own-notice").textContent ?? "", /Only its maker and admins see the tabs after Overview, and changes apply right away\./u);
 
   const profile = await openStandupTab(panel, "profile");
-  const appInfoTab = within(panel).getByRole("tab", { name: "App info" });
+  const appInfoTab = within(panel).getByRole("tab", { name: "Listing" });
   assert.equal(appInfoTab.getAttribute("aria-selected"), "true");
   const appInfoPanel = document.getElementById(appInfoTab.getAttribute("aria-controls") ?? "");
   assert.equal(appInfoPanel?.getAttribute("role"), "tabpanel");
@@ -1241,34 +1386,335 @@ test("each tab after Overview is the editor's sections for its topic, in the pan
   assert.ok(within(profile).queryByTestId("connected-app-editor-section-login") === null);
   assert.ok(within(profile).queryByTestId("connected-app-installed-about") === null, "Overview's body is not on it");
   assert.ok(screen.queryByTestId("connected-app-editor") === null, "no editor dialog");
+  // A form, not the App's head again (v33 E2): the panel's head names it, and the panel takes its name.
+  assert.ok(within(panel).queryByTestId("connected-app-detail-actions") === null, "no Add to navigation bar over the form");
+  assert.ok(document.getElementById("connected-app-installed-title") === null);
+  assert.equal(panel.getAttribute("aria-label"), "Standup Notes");
+  // Each field says where it shows (Q3); the Client ID is under Sign-in and permissions.
+  assert.ok(within(profile).getByText("Shows on its card and its page."));
+  // build-06: the one line its cards show, then the full description (Shows under Introduction, the Overview's heading).
+  const oneLine = within(profile).getByTestId("app-editor-summary") as HTMLInputElement;
+  assert.equal(oneLine.value, "");
+  assert.ok(within(profile).getByText("Shows on app cards."));
+  assert.ok(within(profile).getByText("Full description"));
+  assert.ok(within(profile).getByText("Shows under Introduction on its page."));
+  // Every limited field's counter is raft-ui's, in one style: count/limit.
+  assert.equal(within(profile).getByTestId("app-editor-summary-count").textContent, "0/120");
+  assert.equal(within(profile).getByTestId("app-editor-when-to-use-count").textContent, "0/160");
+  assert.equal(within(profile).getByTestId("app-editor-data-access-summary-count").textContent, "0/500");
+  for (const id of ["app-editor-summary-count", "app-editor-when-to-use-count", "app-editor-data-access-summary-count"]) {
+    assert.equal(within(profile).getByTestId(id).getAttribute("data-slot"), "textarea-counter", id);
+  }
+  assert.ok(before(oneLine, within(profile).getByPlaceholderText("What this integration is for")), "the one line before the full description");
+  // build-07: Privacy, after the profile, with what it keeps.
+  const privacy = within(profile).getByTestId("connected-app-editor-section-privacy");
+  assert.ok(before(profileSection, privacy));
+  assert.ok(within(privacy).getByRole("heading", { name: "Privacy" }));
+  assert.equal((within(privacy).getByRole("textbox", { name: /^What it keeps/u }) as HTMLTextAreaElement).value, "");
+  assert.ok(within(profile).queryByTestId("connected-app-client-id-input") === null);
 
   const access = await openStandupTab(panel, "access");
-  for (const section of ["login", "setup", "permissions", "notifications"]) {
-    assert.ok(within(access).getByTestId(`connected-app-editor-section-${section}`), section);
-  }
+  // v33 E2 app-ff-signin's order: Sign in with Raft, Permissions; what it doesn't draw after them, under Advanced.
+  const accessSections = ["login", "permissions", "setup", "notifications"].map((section) => within(access).getByTestId(`connected-app-editor-section-${section}`));
+  accessSections.slice(1).forEach((section, index) => assert.ok(before(accessSections[index]!, section), `section ${index + 1} comes after section ${index}`));
+  // build-12: the agent manifest, setup, the installation, posting as the App and the webhook, in one Advanced section, closed.
+  const advanced = within(access).getByTestId("own-app-advanced");
+  const advancedToggle = within(advanced).getByRole("button", { name: "Advanced" });
+  const advancedBody = within(advanced).getByTestId("own-app-advanced-body");
+  assert.equal(advancedToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(advancedToggle.getAttribute("aria-controls"), advancedBody.id);
+  assert.ok(advancedBody.hidden, "closed until opened");
+  for (const section of ["setup", "notifications"]) assert.ok(advancedBody.contains(within(access).getByTestId(`connected-app-editor-section-${section}`)), section);
+  assert.ok(advancedBody.contains(within(access).getByTestId("connected-app-enable-bot")), "posting as the App");
+  assert.ok(within(advancedBody).getByText("Agent manifest URL"));
+  assert.ok(!within(access).getByTestId("connected-app-editor-section-login").contains(within(advancedBody).getByText("Agent manifest URL")));
+  // A field the browser finds invalid on Save opens it, so the browser can focus it and say why.
+  const manifest = within(advancedBody).getByPlaceholderText("https://example.com/.well-known/raft-agent-manifest.json") as HTMLInputElement;
+  fireEvent.change(manifest, { target: { value: "not an address" } });
+  act(() => { assert.equal(manifest.form?.checkValidity(), false, "the browser's own check"); });
+  assert.equal(advancedToggle.getAttribute("aria-expanded"), "true");
+  assert.ok(!advancedBody.hidden);
+  fireEvent.change(manifest, { target: { value: "" } });
+  fireEvent.click(advancedToggle);
+  assert.ok(advancedBody.hidden, "closes again");
   assert.ok(within(access).getByTestId("connected-app-regenerate-secret-button"));
   assert.ok(within(access).getByTestId("connected-app-enable-bot"));
+  // Sign in with Raft (v33 E2 app-ff-signin): the Client ID with Copy, the secret hidden with Make a new one.
+  const login = within(access).getByTestId("connected-app-editor-section-login");
+  assert.equal((within(login).getByTestId("connected-app-client-id-input") as HTMLInputElement).value, "standup-key");
+  assert.ok(within(login).getByRole("button", { name: "Copy client ID" }));
+  assert.equal(within(login).getByTestId("connected-app-regenerate-secret-button").textContent, "Make a new one");
+  assert.ok(within(login).getByText("Shown once when it is made."));
+  // Permissions: one box per permission, a sentence and its code; no scope chips, no access table.
+  const permissions = within(access).getByTestId("connected-app-editor-section-permissions");
+  assert.ok(within(permissions).getByText("Adding one asks an admin here to approve the update."));
+  assert.ok(within(access).queryByTestId("connected-app-declared-scopes") === null);
+  assert.ok(within(access).queryByTestId("app-permissions-resources") === null);
+  const checklist = within(permissions).getByTestId("own-app-permissions");
+  const box = (key: string) => within(within(checklist).getByTestId(`own-app-permission-${key}`)).getByRole("checkbox");
+  assert.equal(within(checklist).getByTestId("own-app-permission-profile").textContent, "Who’s signed in: name and avatar" + "openid profile");
+  assert.equal(box("profile").getAttribute("aria-checked"), "true");
+  assert.ok(box("profile").hasAttribute("data-disabled"), "the sign-in lines every App has are fixed");
+  assert.match(permissions.querySelector('[data-slot="form-section-status"]')?.textContent ?? "", /^2 /u, "the two fixed lines count");
+  assert.equal(box("email").getAttribute("aria-checked"), "false");
+  fireEvent.click(box("email"));
+  assert.equal(box("email").getAttribute("aria-checked"), "true");
+  await waitFor(() => assert.ok(!box("server").hasAttribute("data-disabled"), "groups wait for the permissions read"));
+  fireEvent.click(box("server"));
+  assert.equal(box("server").getAttribute("aria-checked"), "true");
 
   const cards = await openStandupTab(panel, "cards");
   assert.ok(await within(cards).findByTestId("connected-app-editor-section-card-buttons"));
+  // build-13: Link previews first, the registration's domain and paths in its order, read-only (no fields, no Add path).
+  const previews = within(cards).getByTestId("connected-app-editor-section-link-previews");
+  assert.ok(before(previews, within(cards).getByTestId("connected-app-editor-section-card-buttons")));
+  assert.equal(within(previews).getByTestId("own-app-link-preview-domain").textContent, "https://standup.example.test");
+  // #proj-apps:#159: its additional origins follow the origin, under one "Domains" term.
+  assert.deepEqual(within(previews).getAllByTestId("own-app-link-preview-additional-domain").map((item) => item.textContent), ["https://standup.example.org"]);
+  assert.ok(within(previews).getByText("Domains"));
+  assert.deepEqual(within(within(previews).getByTestId("own-app-link-preview-paths")).getAllByRole("listitem").map((item) => item.textContent), ["/standups/", "/teams/"]);
+  assert.ok(within(previews).queryByRole("textbox") === null && within(previews).queryByRole("button") === null);
+  assert.ok(within(cards).queryByTestId("connected-app-own-cards-none") === null);
   assert.ok(within(panel).queryByTestId("connected-app-own-save") === null, "card buttons act at once: no Save");
 
   const sharing = await openStandupTab(panel, "sharing");
   assert.ok(within(sharing).getByTestId("connected-app-editor-section-distribution"));
-  assert.ok(within(sharing).getByTestId("connected-app-private-share-card"));
+  // build-14: Who can install it; a server_local App is Only this server, with no share links to list.
+  assert.equal(within(sharing).getByTestId("own-app-install-server-radio").getAttribute("aria-checked"), "true");
+  assert.ok(within(sharing).queryByTestId("own-app-share-links") === null);
   const danger = within(sharing).getByTestId("connected-app-editor-section-danger");
   assert.ok(within(danger).getByTestId("connected-app-delete-card"));
-  assert.ok(within(danger).queryByTestId("connected-app-regenerate-secret-button") === null, "the secret is under Login & permissions");
+  assert.ok(within(danger).queryByTestId("connected-app-regenerate-secret-button") === null, "the secret is under Sign-in and permissions");
 
-  // Profile's Save sends the editor's PATCH and stays on the tab; the panel's name follows.
+  // Profile's Save sends the editor's PATCH (the checked scope with it) and stays on the tab; the panel's name follows.
   const profileAgain = await openStandupTab(panel, "profile");
   fireEvent.change(within(profileAgain).getByPlaceholderText("db9 Cloud Drive"), { target: { value: "Standup" } });
+  fireEvent.change(within(profileAgain).getByTestId("app-editor-summary"), { target: { value: "Everyone’s progress in one card" } });
+  fireEvent.change(within(profileAgain).getByTestId("app-editor-data-access-summary"), { target: { value: "Each day’s updates.\nThe summary card." } });
   fireEvent.click(within(panel).getByTestId("connected-app-own-save"));
   await waitFor(() => assert.equal(patches.length, 1));
   assert.equal(patches[0]!.url, "/integrations/clients/standup");
   assert.equal((patches[0]!.body as { name: string }).name, "Standup");
+  // The one line and what it keeps go with the same PATCH, as typed (#17622 writes both at once).
+  assert.equal((patches[0]!.body as { summary: string }).summary, "Everyone’s progress in one card");
+  assert.equal((patches[0]!.body as { dataAccessSummary: string }).dataAccessSummary, "Each day’s updates.\nThe summary card.");
+  assert.deepEqual((patches[0]!.body as { allowedScopes: string[] }).allowedScopes, ["openid", "profile", "identity", "email"]);
   await waitFor(() => assert.equal(within(panel).getByTestId("connected-app-own-tab-body").getAttribute("data-tab"), "profile"));
-  await waitFor(() => assert.equal(document.getElementById("connected-app-installed-title")?.textContent, "Standup"));
+  await waitFor(() => assert.equal(panel.getAttribute("aria-label"), "Standup"));
+  // The checked data group goes with the same Save.
+  await waitFor(() => assert.deepEqual(puts.map((put) => [put.url, (put.body as { groups: string[] }).groups]), [["/integrations/clients/standup/app-notifications/permissions", ["server"]]]));
+  // Saved, Overview's "What it keeps itself" reads it at once, its lines kept (build-07).
+  fireEvent.click(within(panel).getByTestId("connected-app-own-tab-overview"));
+  const keeps = await within(panel).findByTestId("connected-app-privacy-keeps-text");
+  assert.equal(keeps.textContent, "Each day’s updates.\nThe summary card.");
+  assert.match(keeps.className, /whitespace-pre-line/u);
+});
+
+test("Cards and links of an App whose buttons aren't this Server's to switch: its link previews, and no 'hasn't registered' line", async () => {
+  setViewer("owner");
+  // card_buttons null (an official App, or not installed here): no Card buttons section, but the registration is read.
+  serveStandup({ actionEndpoint: { origin: "https://standup.example.test", paths: ["/standups/"], action_endpoint: null, card_buttons: null } });
+  const panel = await openStandup();
+  const cards = await openStandupTab(panel, "cards");
+  const previews = await within(cards).findByTestId("connected-app-editor-section-link-previews");
+  assert.equal(within(previews).getByTestId("own-app-link-preview-domain").textContent, "https://standup.example.test");
+  assert.ok(within(cards).queryByTestId("connected-app-editor-section-card-buttons") === null);
+  assert.ok(within(cards).queryByTestId("connected-app-own-cards-none") === null, "it did register link previews");
+});
+
+test("Sign-in and permissions' Redirect URLs (build-11): a box per URL, × and Add URL up to 5, problems on their box, the whole list saved", async () => {
+  setViewer("owner");
+  const first = "https://standup.example.test/callback";
+  const local = "http://localhost:5173/callback";
+  const { patches } = serveStandup({
+    record: { returnUrls: [first, local] },
+    patchRefusal: { status: 400, data: { code: "APP_RETURN_URLS_INVALID", error: "Return URL 2 must be HTTPS (or HTTP on localhost), without credentials or a fragment." } },
+  });
+  const panel = await openStandup();
+  const access = await openStandupTab(panel, "access");
+  const section = within(access).getByTestId("connected-app-editor-section-redirects");
+  // After Sign in with Raft, before Permissions; no single Return URL field left.
+  assert.ok(before(within(access).getByTestId("connected-app-editor-section-login"), section));
+  assert.ok(before(section, within(access).getByTestId("connected-app-editor-section-permissions")));
+  assert.ok(within(access).queryByText("Return URL") === null);
+  assert.ok(within(section).getByRole("heading", { name: "Redirect URLs" }));
+  assert.ok(within(section).getByText("Raft sends people back only to these addresses."));
+  const boxes = () => within(section).getAllByTestId("own-app-redirect-url") as HTMLInputElement[];
+  assert.deepEqual(boxes().map((box) => box.value), [first, local]);
+  assert.equal(boxes()[1]!.getAttribute("aria-label"), "Redirect URL 2");
+  // With more than one, the first says it is the main one.
+  assert.equal(within(section).getByTestId("own-app-redirect-url-main").textContent, "The main one. The others are only for sending people back.");
+
+  // A duplicate is flagged as it is typed, compared as the server compares them (host case, canonical form).
+  fireEvent.click(within(section).getByTestId("own-app-redirect-url-add"));
+  fireEvent.change(boxes()[2]!, { target: { value: "https://STANDUP.example.test/callback" } });
+  assert.deepEqual(within(section).getAllByTestId("own-app-redirect-url-error").map((error) => error.textContent), ["Already listed above."]);
+  assert.equal(boxes()[2]!.getAttribute("aria-invalid"), "true");
+  // Up to 5: then Add URL goes and says why.
+  fireEvent.click(within(section).getByTestId("own-app-redirect-url-add"));
+  fireEvent.click(within(section).getByTestId("own-app-redirect-url-add"));
+  assert.equal(boxes().length, 5);
+  assert.ok(within(section).queryByTestId("own-app-redirect-url-add") === null);
+  assert.equal(within(section).getByTestId("own-app-redirect-url-max").textContent, "Up to 5 URLs.");
+  // × removes that box only.
+  fireEvent.click(within(section).getAllByRole("button", { name: "Remove redirect URL 3" })[0]!);
+  assert.equal(boxes().length, 4);
+  assert.ok(within(section).queryByTestId("own-app-redirect-url-error") === null, "the duplicate went with its box");
+
+  // Save: an address the server won't take stops it, on its box; nothing is sent.
+  fireEvent.change(boxes()[2]!, { target: { value: "http://standup.example.test/other" } });
+  fireEvent.click(within(panel).getByTestId("connected-app-own-save"));
+  await waitFor(() => assert.deepEqual(within(section).getAllByTestId("own-app-redirect-url-error").map((error) => error.textContent), ["Use an https:// address (http:// only for localhost), with no sign-in details or # part."]));
+  assert.equal(patches.length, 0);
+  // The form's banner points at it too (Save is in the footer, the box may be out of view).
+  assert.ok(within(panel).getByText("Fix the address marked under Redirect URLs first."));
+  // An empty main URL with others filled would quietly make the next one main: it is flagged, not dropped.
+  fireEvent.change(boxes()[2]!, { target: { value: "https://standup.example.test/other" } });
+  fireEvent.change(boxes()[0]!, { target: { value: "" } });
+  fireEvent.click(within(panel).getByTestId("connected-app-own-save"));
+  await waitFor(() => assert.equal(within(section).getByTestId("own-app-redirect-url-error").textContent, "The main URL can't be empty. To make the next one main, remove this box with ×."));
+  assert.equal(patches.length, 0);
+  // Fixed, it saves the whole list in order, empty boxes left out; the server's refusal of URL 2 shows on box 2.
+  fireEvent.change(boxes()[0]!, { target: { value: first } });
+  fireEvent.change(boxes()[1]!, { target: { value: "" } });
+  fireEvent.click(within(panel).getByTestId("connected-app-own-save"));
+  await waitFor(() => assert.equal(patches.length, 1));
+  const body = patches[0]!.body as Record<string, unknown>;
+  assert.deepEqual(body.returnUrls, [first, "https://standup.example.test/other"]);
+  assert.ok(!("returnUrl" in body), "the list alone: returnUrl would have to agree with its first entry");
+  await waitFor(() => assert.equal(within(section).getByTestId("own-app-redirect-url-error").textContent, "Return URL 2 must be HTTPS (or HTTP on localhost), without credentials or a fragment."));
+  assert.equal(boxes()[2]!.getAttribute("aria-invalid"), "true", "the second URL sent is the third box (the second was empty)");
+});
+
+test("a refused list names its box by the server's details.index (slock #17778), the English text only when it has none", () => {
+  const refusal = (data: Record<string, unknown>) => ({ response: { status: 400, data: { code: "APP_RETURN_URLS_INVALID", ...data } } });
+  // Boxes: an address, an empty one (not sent), another. Sent: [0] the first box, [1] the third.
+  const boxes = ["https://a.example.test/cb", "", "https://b.example.test/cb"];
+  // details.index wins over the text (here naming another entry on purpose).
+  assert.equal(returnUrlRefusalRow(refusal({ error: "Return URL 1 is listed twice.", details: { index: 1 } }), boxes), 2);
+  assert.equal(returnUrlRefusalRow(refusal({ error: "Return URL 2 is listed twice.", details: { index: 0 } }), boxes), 0);
+  // An index that isn't one of the URLs sent, or isn't an integer, names no box (and the text isn't read then).
+  for (const index of [2, -1, 0.5, "1", null]) {
+    assert.equal(returnUrlRefusalRow(refusal({ error: "Return URL 1 is listed twice.", details: { index } }), boxes), null, String(index));
+  }
+  // An older server: no details, the 1-based position in its text.
+  assert.equal(returnUrlRefusalRow(refusal({ error: "Return URL 2 must be HTTPS (or HTTP on localhost), without credentials or a fragment." }), boxes), 2);
+  // A refusal of the whole list names none.
+  assert.equal(returnUrlRefusalRow(refusal({ error: "An App can have at most 5 return URLs; this list has 6." }), boxes), null);
+  assert.equal(returnUrlRefusalRow({ response: { status: 400, data: { code: "APP_RETURN_URLS_CONFLICT", error: "Return URL 1", details: { index: 0 } } } }, boxes), null);
+});
+
+const SHARED_LINKS = {
+  links: [{
+    id: "link-contoso", clientId: "standup", targetServerSlug: "contoso", expiresAt: "2026-12-13T00:00:00.000Z", revokedAt: null,
+    consumedAt: null, lastUsedAt: null, createdAt: "2026-11-13T00:00:00.000Z", updatedAt: "2026-11-13T00:00:00.000Z",
+  }],
+  usedLinks: [
+    { id: "link-northwind", targetServerSlug: "northwind", consumedAt: "2026-11-10T00:00:00.000Z", installed: true, installedAt: "2026-11-10T00:00:00.000Z" },
+    { id: "link-fabrikam", targetServerSlug: "fabrikam", consumedAt: "2026-11-02T00:00:00.000Z", installed: false, installedAt: null },
+  ],
+  serverOnly: { available: false, blockedBy: ["installed_elsewhere"] },
+};
+
+test("Sharing's Who can install it (build-14): a shared App's answer, why it can't be only here, and its links by slug: remove a used one's install, revoke a waiting one", async () => {
+  setViewer("owner");
+  const { posts, deletes } = serveStandup({ record: { appType: "third_party_global" }, shareLinks: SHARED_LINKS });
+  const panel = await openStandup();
+  const sharing = await openStandupTab(panel, "sharing");
+  const who = within(sharing).getByTestId("own-app-who-can-install");
+  assert.ok(within(who).getByRole("heading", { name: "Who can install it" }));
+  const radio = (tier: string) => within(who).getByTestId(`own-app-install-${tier}-radio`);
+  assert.equal(radio("links").getAttribute("aria-checked"), "true");
+  assert.ok(within(who).getByText("Each link installs it on one server you name, once. It doesn't show in Discover."));
+  // The server says up front what keeps it from Only this server: that answer is off, and says why.
+  await waitFor(() => assert.ok(radio("server").hasAttribute("data-disabled")));
+  assert.equal(within(who).getByTestId("own-app-install-server-blocked").textContent, "Another server still has it installed.");
+  // Request publishing waits until Everyone, in Marketplace is chosen.
+  assert.ok(within(sharing).queryByTestId("connected-app-publish-request-card") === null);
+  assert.ok(within(sharing).queryByTestId("connected-app-private-share-card") === null, "no second share-link form");
+
+  const table = within(sharing).getByTestId("own-app-share-link-table");
+  assert.deepEqual(within(table).getAllByRole("columnheader").map((head) => head.textContent), ["Server", "Status", "Actions"]);
+  const [northwind, fabrikam] = within(table).getAllByTestId("own-app-share-link-used");
+  assert.match(northwind!.textContent ?? "", /^northwindInstalled Nov 10(, 2026)?Used/u);
+  // Used, and no longer installed there: nothing to remove.
+  assert.equal(fabrikam!.textContent, "fabrikamNot installed there nowUsed");
+  const contoso = within(table).getByTestId("own-app-share-link-waiting");
+  assert.match(contoso.textContent ?? "", /^contosoLink made Nov 13(, 2026)? · not used yetWaiting/u);
+  // Its URL was shown once, when it was made (not in this visit): no copy.
+  assert.ok(within(contoso).queryByTestId("own-app-share-link-copy") === null);
+  assert.ok(within(sharing).getByTestId("own-app-share-link-new"));
+
+  // Remove app asks first, naming that server's notice, then removes once.
+  fireEvent.click(within(northwind!).getByRole("button", { name: "Remove the app from northwind" }));
+  const dialog = await screen.findByRole("dialog", { name: "Remove Standup Notes from northwind?" });
+  assert.match(dialog.textContent ?? "", /That server's owners and admins get a notice\./u);
+  assert.equal(posts.length, 0);
+  fireEvent.click(within(dialog).getByTestId("own-app-share-link-remove-confirm"));
+  await waitFor(() => assert.deepEqual(posts, ["/integrations/clients/standup/share-links/link-northwind/remove"]));
+  // Revoke a waiting link.
+  fireEvent.click(within(contoso).getByTestId("own-app-share-link-revoke"));
+  await waitFor(() => assert.deepEqual(deletes, ["/integrations/clients/standup/share-links/link-contoso"]));
+});
+
+test("Who can install it: a server_local App chooses links (nothing sent until a link is made); a shared one with nothing in the way goes back to Only this server at once", async () => {
+  setViewer("owner");
+  const { posts } = serveStandup();
+  const panel = await openStandup();
+  let sharing = await openStandupTab(panel, "sharing");
+  fireEvent.click(within(sharing).getByTestId("own-app-install-links-radio"));
+  await waitFor(() => assert.ok(within(sharing).getByTestId("own-app-share-links")));
+  assert.equal(posts.length, 0);
+  assert.ok(within(sharing).queryByTestId("own-app-share-link-table") === null, "no links yet");
+  fireEvent.click(within(sharing).getByTestId("own-app-share-link-new"));
+  assert.ok(within(sharing).getByTestId("connected-app-share-target-input"));
+  // Everyone, in Marketplace: Request publishing shows; choosing doesn't send it.
+  fireEvent.click(within(sharing).getByTestId("own-app-install-marketplace-radio"));
+  await waitFor(() => assert.ok(within(sharing).getByTestId("connected-app-publish-request-card")));
+  assert.equal(posts.length, 0);
+  cleanup();
+
+  // A shared App with one link waiting: Only this server asks first (that link stops working), then acts.
+  const shared = serveStandup({ record: { appType: "third_party_global" }, shareLinks: { ...SHARED_LINKS, usedLinks: [], serverOnly: { available: true, blockedBy: [] } } });
+  const again = await openStandup();
+  sharing = await openStandupTab(again, "sharing");
+  await within(sharing).findByTestId("own-app-share-link-waiting");
+  fireEvent.click(within(sharing).getByTestId("own-app-install-server-radio"));
+  const confirm = await screen.findByRole("dialog", { name: "Make it only for this server?" });
+  assert.match(confirm.textContent ?? "", /1 link not used yet stops working\./u);
+  assert.deepEqual(shared.posts, []);
+  fireEvent.click(within(confirm).getByTestId("own-app-install-server-confirm"));
+  await waitFor(() => assert.deepEqual(shared.posts, ["/integrations/clients/standup/server-only"]));
+  await waitFor(() => assert.equal(within(sharing).getByTestId("own-app-install-server-radio").getAttribute("aria-checked"), "true"));
+  cleanup();
+
+  // Refused after all (a request came in since the read): the reason in plain words, and it stays shared.
+  serveStandup({ record: { appType: "third_party_global" }, shareLinks: { links: [], usedLinks: [], serverOnly: { available: true, blockedBy: [] } }, serverOnlyRefusal: "APP_REQUESTS_PENDING" });
+  const third = await openStandup();
+  sharing = await openStandupTab(third, "sharing");
+  await waitFor(() => assert.ok(!within(sharing).getByTestId("own-app-install-server-radio").hasAttribute("data-disabled")));
+  fireEvent.click(within(sharing).getByTestId("own-app-install-server-radio"));
+  assert.ok(await within(third).findByText("Another server has an install or sign-in request for it open."));
+  assert.equal(within(sharing).getByTestId("own-app-install-links-radio").getAttribute("aria-checked"), "true");
+});
+
+test("an App in Marketplace review: Overview's Sharing says the Marketplace and that its review waits, as the Sharing tab has it", async () => {
+  setViewer("owner");
+  serveStandup({ record: { appType: "third_party_global", publishStatus: "in_review" }, shareLinks: { links: [], usedLinks: [], serverOnly: { available: false, blockedBy: ["marketplace"] } } });
+  const panel = await openStandup();
+  assert.equal((await within(panel).findByTestId("connected-app-information-sharing")).textContent, "SharingEveryone, in the marketplace · Review pending");
+  const sharing = await openStandupTab(panel, "sharing");
+  assert.equal(within(sharing).getByTestId("own-app-install-marketplace-radio").getAttribute("aria-checked"), "true");
+});
+
+test("Basic information's Sharing: only here, the Servers its links name, or the Marketplace", () => {
+  assert.equal(ownAppSharingId({ appType: "server_local", publishStatus: "private" }), "apps.detail.sharing.serverOnly");
+  // Its first share link made it third_party_global, which never goes back.
+  assert.equal(ownAppSharingId({ appType: "third_party_global", publishStatus: "private" }), "apps.detail.own.sharing.links");
+  // In review: the Marketplace, as the Sharing tab has it chosen (Basic information adds that it waits: ownAppSharingLine).
+  assert.equal(ownAppSharingId({ appType: "third_party_global", publishStatus: "in_review" }), "apps.detail.own.sharing.marketplace");
+  assert.equal(ownAppSharingId({ appType: "third_party_global", publishStatus: "published" }), "apps.detail.own.sharing.marketplace");
+  assert.equal(ownAppSharingId({ appType: "third_party_global", publishStatus: "unpublish_requested" }), "apps.detail.own.sharing.marketplace");
 });
 
 test("a member reads an App built here as any other: no notice, no tabs, no Edit", async () => {
@@ -1298,4 +1744,85 @@ test("on a phone the tabs are one row that scrolls sideways in its own box", asy
   } finally {
     restore();
   }
+});
+
+// A new Marketplace listing needs a paid plan on the App's Server
+// (#proj-apps:#156): on Free, Request publish (AppEditorShareRows) is off, and
+// the reason shows as text (no hover on mobile) with the way to Plan & billing.
+const paidPlanClient = {
+  id: "client-row-1",
+  serverId: "server-1",
+  clientId: "tracker",
+  appType: "server_local",
+  publishStatus: "private",
+  category: "Productivity & Collaboration",
+  dataAccessSummary: null,
+  publishRejectionReason: null,
+  name: "Tracker",
+  description: "Tracks things",
+  whenToUse: null,
+  homepageUrl: null,
+  returnUrl: null,
+  agentManifestUrl: null,
+  allowedScopes: null,
+  logoUrl: null,
+  humanMarketplaceVisible: false,
+  enableBot: false,
+} as unknown as OAuthClientRecord;
+
+function mountShareRows(plan: string, publishStatus: OAuthClientRecord["publishStatus"] = "private") {
+  const current = { ...server, plan, role: "owner" as const };
+  useServerStore.setState({ servers: [current], current, billing: null, members: [], loading: false } as never);
+  api.get = (async (url: string) => {
+    if (url === "/billing/subscription") return { data: { plan } };
+    throw new Error(`unexpected GET ${url}`);
+  }) as typeof api.get;
+  return render(
+    <MemoryRouter>
+      <TestIntlProvider>
+        <AppEditorShareRows
+          client={{ ...paidPlanClient, publishStatus }}
+          saving={false}
+          publishDisabled={false}
+          onWithdrawPublish={() => {}}
+          onRequestPublish={() => {}}
+          onClientUpdated={() => {}}
+          onError={() => {}}
+          shareLinks={false}
+        />
+      </TestIntlProvider>
+    </MemoryRouter>,
+  );
+}
+
+
+test("on a Free Server, Request publish is off and says why, with a link to Plan & billing", async () => {
+  mountShareRows("free");
+  const card = screen.getByTestId("connected-app-publish-request-card");
+  const button = within(card).getByTestId("connected-app-request-publish-button") as HTMLButtonElement;
+  assert.equal(button.disabled, true);
+  const reason = within(card).getByTestId("connected-app-publish-paid-plan");
+  assert.match(reason.textContent ?? "", /needs a paid plan/);
+  assert.equal(button.getAttribute("aria-describedby"), reason.id, "the reason describes the button");
+  const link = within(reason).getByRole("link", { name: "Upgrade in Plan & billing" });
+  assert.equal(link.getAttribute("href"), "/s/launch/settings/billing");
+  // The billing summary is read for the fresh plan.
+  await waitFor(() => assert.equal(useServerStore.getState().billing?.plan, "free"));
+});
+
+test("on a pro, founder or partner Server, Request publish is on and there is no paid-plan note", async () => {
+  for (const plan of ["pro", "founder", "partner"]) {
+    mountShareRows(plan);
+    const button = screen.getByTestId("connected-app-request-publish-button") as HTMLButtonElement;
+    assert.equal(button.disabled, false, plan);
+    assert.ok(screen.queryByTestId("connected-app-publish-paid-plan") === null, plan);
+    cleanup();
+  }
+});
+
+test("on a Free Server, an App already waiting for review can still be withdrawn", () => {
+  mountShareRows("free", "publish_requested");
+  assert.ok(screen.queryByTestId("connected-app-publish-request-card") === null, "no new request while one waits");
+  const withdraw = screen.getByTestId("connected-app-withdraw-publish-button") as HTMLButtonElement;
+  assert.equal(withdraw.disabled, false);
 });

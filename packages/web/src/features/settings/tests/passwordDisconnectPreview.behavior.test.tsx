@@ -79,7 +79,7 @@ test("reset page: the link's Computers named in a warning with how to reconnect;
   assert.deepEqual(reads, [{ token: "tok-123" }]);
   assert.ok(within(notice).getByText(en["pages.resetPassword.signsOutEverywhere"]));
   assert.equal(within(notice).getByTestId("disconnect-preview-computer").textContent, "studio-macAcme · 3 agents stop");
-  assert.match(within(notice).getByTestId("disconnect-preview-reconnect").textContent ?? "", /raft-computer setup --machine/);
+  assert.match(within(notice).getByTestId("disconnect-preview-reconnect").textContent ?? "", /follow the steps on its page under Computers/);
   assert.doesNotMatch(notice.textContent ?? "", /agent key|raft CLI/);
   assert.equal(screen.queryByText(en["pages.resetPassword.deviceLoginNotice"]) === null, true);
 });
@@ -108,7 +108,7 @@ test("reset page, two-step verification on: totals only (how many Computers and 
   wrap(<ResetPasswordPage token="tok-123" onBack={() => {}} />);
   const notice = await screen.findByTestId("password-disconnect-totals");
   assert.ok(within(notice).getByText("2 Computers with 5 agents will go offline. You can see which after signing in."));
-  assert.match(notice.textContent ?? "", /raft-computer setup --machine/);
+  assert.match(notice.textContent ?? "", /follow the steps on its page under Computers/);
   assert.doesNotMatch(notice.textContent ?? "", /agent key|raft CLI/);
   assert.equal(screen.queryByTestId("disconnect-preview") === null, true);
   cleanup();

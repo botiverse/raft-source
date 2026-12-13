@@ -65,27 +65,27 @@ test("the full words name the runtime; the short words are the action, the butto
 test("each retired runtime's sentence says where to switch and what is kept", () => {
   assert.equal(
     formatRuntimeRetiredDetail(en.formatMessage, "kimi"),
-    "The old Kimi CLI is retired, so this agent can't start. Switch its runtime to Kimi Code in the agent's settings to keep using it. Its workspace and MEMORY.md are kept; the conversation starts fresh.",
+    "The old Kimi CLI is retired, so this agent can't start. Switch its runtime to Kimi Code in the agent's settings to keep using it. It keeps its memory and files, but not the conversation in progress.",
   );
   assert.equal(
     formatRuntimeRetiredDetail(en.formatMessage, "gemini"),
-    "Gemini CLI is retired, so this agent can't start. Switch it to Antigravity or another runtime in the agent's settings to keep using it. Its workspace and MEMORY.md are kept; the conversation starts fresh.",
+    "Gemini CLI is retired, so this agent can't start. Switch it to Antigravity or another runtime in the agent's settings to keep using it. It keeps its memory and files, but not the conversation in progress.",
   );
   assert.equal(
     formatRuntimeRetiredDetail(en.formatMessage, "copilot"),
-    "GitHub Copilot CLI is retired, so this agent can't start. Switch it to another runtime in the agent's settings to keep using it. Its workspace and MEMORY.md are kept; the conversation starts fresh.",
+    "GitHub Copilot CLI is retired, so this agent can't start. Switch it to another runtime in the agent's settings to keep using it. It keeps its memory and files, but not the conversation in progress.",
   );
   assert.equal(
     formatRuntimeRetiredDetail(zh.formatMessage, "kimi"),
-    "旧版 Kimi CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里把运行时改成 Kimi Code 即可继续使用。工作区和 MEMORY.md 都保留，会话重新开始。",
+    "旧版 Kimi CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里把运行时改成 Kimi Code 即可继续使用。它的记忆和文件都保留，但不会记得正在进行的对话。",
   );
   assert.equal(
     formatRuntimeRetiredDetail(zh.formatMessage, "gemini"),
-    "Gemini CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里换成 Antigravity 或其他运行时即可继续使用。工作区和 MEMORY.md 都保留，会话重新开始。",
+    "Gemini CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里换成 Antigravity 或其他运行时即可继续使用。它的记忆和文件都保留，但不会记得正在进行的对话。",
   );
   assert.equal(
     formatRuntimeRetiredDetail(zh.formatMessage, "copilot"),
-    "GitHub Copilot CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里换成其他运行时即可继续使用。工作区和 MEMORY.md 都保留，会话重新开始。",
+    "GitHub Copilot CLI 已停止支持，这个 Agent 无法启动。在 Agent 设置里换成其他运行时即可继续使用。它的记忆和文件都保留，但不会记得正在进行的对话。",
   );
   // Every locale now has its own words (the 2026-11-26 sync translated ja); merged messages still resolve them.
   const ja = createIntl({ locale: "ja", messages: mergedMessages("ja") }, createIntlCache());
@@ -98,11 +98,11 @@ test("a Computer too old for Kimi Code: the sentence leads with updating it; the
   assert.equal(runtimeRetiredLeadsWithComputerUpdate("gemini", true), false);
   assert.equal(
     formatRuntimeRetiredDetail(en.formatMessage, "kimi", true),
-    "The old Kimi CLI is retired, so this agent can't start. This Computer is too old to run Kimi Code: update the Computer first, then switch the runtime in the agent's settings. Its workspace and MEMORY.md are kept; the conversation starts fresh.",
+    "The old Kimi CLI is retired, so this agent can't start. Update this Computer, then switch the runtime to Kimi Code in the agent's settings. It keeps its memory and files, but not the conversation in progress.",
   );
   assert.equal(
     formatRuntimeRetiredDetail(zh.formatMessage, "kimi", true),
-    "旧版 Kimi CLI 已停止支持，这个 Agent 无法启动。这台计算机的版本太旧，先更新计算机，再在 Agent 设置里把运行时改成 Kimi Code。工作区和 MEMORY.md 都保留，会话重新开始。",
+    "旧版 Kimi CLI 已停止支持，这个 Agent 无法启动。先更新这台计算机，再在 Agent 设置里把运行时改成 Kimi Code。它的记忆和文件都保留，但不会记得正在进行的对话。",
   );
   assert.equal(formatRuntimeRetiredDetail(en.formatMessage, "gemini", true), formatRuntimeRetiredDetail(en.formatMessage, "gemini"));
 });

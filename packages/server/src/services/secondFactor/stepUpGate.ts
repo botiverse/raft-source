@@ -75,6 +75,8 @@ export const STEP_UP_ACTIONS = {
   machine_key_rotate: "Confirm it's you with your second step before creating a new machine key.",
   integration_client_secret_regenerate: "Confirm it's you with your second step before creating a new app client secret.",
   integration_webhook_secret_rotate: "Confirm it's you with your second step before creating a new app webhook signing secret.",
+  // POST /api/integrations/clients/:clientId/share-links/:linkId/remove: ends another server's use of the app (#wg-apps-ux:#48).
+  app_remove_from_server: "Confirm it's you with your second step before removing this app from another server.",
   // POST /api/integrations/clients, and the register_app action card (services/actionCardSecondFactor.ts).
   integration_app_register: "Confirm it's you with your second step before registering an app.",
   // DELETE /api/me/sessions/:familyId and POST /api/me/sessions/revoke-others with `reason: "lost_device"` (routes/mySessions.ts).

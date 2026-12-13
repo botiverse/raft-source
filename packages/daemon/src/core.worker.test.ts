@@ -4,6 +4,7 @@
 // the parent, and the Worker's end gives the conversation back.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,7 @@ import type { WebSocketLike } from "./connection";
 import { DaemonCore } from "./core";
 import { installDaemonFetchMockForTests } from "./daemonFetch";
 import { parseWorkerName } from "./worker/workerIdentity";
+import { WORKER_MOVED_HAND_BACK_FILE } from "./worker/workerMovedHandBack";
 
 class FakeWebSocket extends EventEmitter implements WebSocketLike {
   readyState = 0;
@@ -77,6 +79,8 @@ interface CoreContext {
   deliver(message: AgentMessage): number;
   /** The CLI wrappers launches wrote under the Raft home: each one's proxy URL and token (the parent's first). */
   wrappers(): Promise<Array<{ file: string; url: string; token: string }>>;
+  /** The agents directory (agent-1's workspace is `<dataDir>/agent-1`). */
+  dataDir: string;
 }
 
 /** A daemon core with agent-1 (grok, OAR) started and its first turn done; scripted runtimes for it and its Workers. */
@@ -162,7 +166,7 @@ async function withCore(fn: (ctx: CoreContext) => Promise<void>, configOverrides
       }
       return found.sort((a, b) => a.mtime - b.mtime).map(({ mtime: _mtime, ...each }) => each);
     };
-    await fn({ core, socket, config, parentInputs, workerInputs, ofType, parentFrames, acked, deliver, wrappers });
+    await fn({ core, socket, config, parentInputs, workerInputs, ofType, parentFrames, acked, deliver, wrappers, dataDir });
   } finally {
     restoreFetch();
     await core.stop();
@@ -271,6 +275,62 @@ test("hand-back: what a Worker held reaches its parent's next session through th
     assert.deepEqual(handedToParent.filter((id) => id === "t-1"), ["t-1"]);
     assert.ok(ofType("agent:deliver:ack").some((ack) => ack.seq === resent));
   });
+});
+
+test("a move: what the Worker took and did not finish, its unread end item, a report and a --waiting-on note are packed at the stop, and the next start hands each over exactly once", { skip: process.platform === "win32" }, async () => {
+  await withCore(async ({ core, socket, config, parentInputs, acked, deliver, dataDir }) => {
+    const workers = core.workerHost!;
+    const hosts = (core as unknown as { agentHosts: { deliverMessage: (agentId: string, message: AgentMessage, context?: unknown) => unknown } }).agentHosts;
+    const original = hosts.deliverMessage.bind(hosts);
+    const handedToParent: string[] = [];
+    hosts.deliverMessage = (agentId, message, context) => { handedToParent.push(message.message_id ?? ""); return original(agentId, message, context); };
+    await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD", object: { target: "#general:#7", taskSourceMessageId: SOURCE } });
+    const taken = [deliver(inTask("t-1")), deliver(inTask("t-2"))];
+    await waitFor(() => taken.every(acked), "the Worker's custody");
+
+    // The move's stop step (core.ts stopMovingAgent): moving, the stop, the Workers' ends, then the pack.
+    workers.parentMoving("agent-1", 20_000);
+    socket.emitServerMessage({ type: "agent:stop", agentId: "agent-1" });
+    await waitFor(() => workers.listWorkers("agent-1").length === 0, "the Worker's end");
+    await workers.endWorkersForMove("agent-1");
+    // What else waits for the stopped parent: a report another Worker sent, a note one left.
+    workers.parentInbox.addItem("agent-1", { target: "worker:w9", worker: "w9", object: "#general:#9", head: "w9 (#general:#9) reported needs_decision:", quote: "Ship it?", summary: "reported needs_decision" });
+    workers.parentInbox.leaveNote("agent-1", { worker: "w8", targets: ["#general:#8"], endedAt: new Date().toISOString(), text: "Waiting on @bob." });
+    assert.deepEqual(workers.parentInbox.queuedHandBack("agent-1").map((entry) => entry.message.message_id), ["t-1", "t-2"]);
+    assert.deepEqual(workers.packHandBackForMove("agent-1"), { handBack: 2, items: 2, notes: 1 }, "the queue, w1's end item and w9's report, the note");
+    assert.deepEqual(workers.parentInbox.queuedHandBack("agent-1"), [], "out of .agent-state, which does not move");
+    assert.deepEqual(workers.parentInbox.unreadItems("agent-1"), []);
+    const file = path.join(dataDir, "agent-1", WORKER_MOVED_HAND_BACK_FILE);
+    const packed = JSON.parse(await readFile(file, "utf8")) as { agentId: string; handBack: Array<{ message: AgentMessage; worker: string }>; items: Array<{ launchId?: string; head: string }> };
+    assert.deepEqual([packed.agentId, packed.handBack.map((entry) => [entry.message.message_id, entry.worker])], ["agent-1", [["t-1", "w1"], ["t-2", "w1"]]]);
+    const launchId = packed.items.find((item) => item.launchId)!.launchId!;
+    assert.deepEqual(handedToParent, []);
+
+    // The start on the new Computer (here: only the workspace file holds them), with the server's report of
+    // w1's end too: the items and then the deliveries, in order, each once; the file gone.
+    socket.emitServerMessage({
+      type: "agent:start", agentId: "agent-1", startDispatchId: "dispatch-3", launchId: "launch-3", config,
+      workerEndReports: [{
+        launchId, worker: "w1", object: "#general:#7", endedAt: new Date().toISOString(), reason: "stopped",
+        report: { head: "w1 (#general:#7) ended: you moved to another Computer. #general:#7 is yours again.", tail: "Its files moved with you.", summary: "ended: you moved to another Computer", counts: { repos: 0, reposWithWork: 0, unpushed: 0, changed: 0, untracked: 0, kept: false, incomplete: false } },
+      }],
+    });
+    await waitFor(() => handedToParent.length >= 2, "the hand-back");
+    assert.deepEqual(handedToParent.slice(0, 2), ["t-1", "t-2"]);
+    await waitFor(() => parentInputs.join("\n").includes("t-1") && parentInputs.join("\n").includes("t-2"), "the parent's model");
+    await waitFor(() => parentInputs.join("\n").includes("reported needs_decision"), "the report reached the parent");
+    const all = parentInputs.join("\n");
+    const count = (text: string) => all.split(text).length - 1;
+    assert.equal(count("w1 (#general:#7) ended: you moved to another Computer."), 1, "w1's end once: the server's copy skipped");
+    assert.equal(count("w9 (#general:#9) reported needs_decision:"), 1);
+    assert.equal(workers.parentInbox.noteFor("agent-1", "#general:#8")?.text, "Waiting on @bob.", "the note waits for its conversation's next message");
+    assert.equal(existsSync(file), false);
+
+    // A Server re-send of one is still dropped.
+    const resent = deliver(inTask("t-1"));
+    await waitFor(() => acked(resent), "the re-send's ack");
+    assert.deepEqual(handedToParent.filter((id) => id === "t-1"), ["t-1"]);
+  }, {}, [SERVER_CAPABILITY_WORKER_EVENTS_V1, SERVER_CAPABILITY_WORKER_END_REPORT]);
 });
 
 /** Every delivery the parent's hosts are handed (message id and delivery id), with `answer` deciding hand-back ones. */
@@ -398,6 +458,88 @@ test("hand-back to a stopped parent: a new message of the object is not held bac
   });
 });
 
+test("hand-back at a start: the catch-up leaves out what still waits in the hand-back; one handed back already stays in it (its read position moves only when the model is shown it)", { skip: process.platform === "win32" }, async () => {
+  await withCore(async ({ core, socket, config, parentInputs }) => {
+    const workers = core.workerHost!;
+    await stopParent(core, socket);
+    // h-0 was handed back in an earlier session, but the Server still has it unread; t-1 still waits.
+    queue(core, ["h-0"], (id) => ({ ...inTask(id), seq: 400 }));
+    workers.parentInbox.handedBack("agent-1", "h-0");
+    queue(core, ["t-1"], (id) => ({ ...inTask(id), seq: 401 }));
+    const handed = spyParentHosts(core);
+    // So the start's catch-up carries both, with a message the Worker never had.
+    socket.emitServerMessage({
+      type: "agent:start", agentId: "agent-1", startDispatchId: "dispatch-5", launchId: "launch-5", config,
+      resumeMessages: [{ ...inTask("h-0"), seq: 400 }, { ...inTask("t-1"), seq: 401 }, { ...inChannel("c-1"), seq: 9 }],
+    } as ServerToMachineMessage);
+    await waitFor(() => handed.some((each) => each.id === "t-1"), "the hand-back");
+    await waitFor(() => ["about h-0", "about t-1", "about c-1"].every((text) => parentInputs.join("\n").includes(text)), "the parent's model");
+    const all = parentInputs.join("\n");
+    const count = (text: string) => all.split(text).length - 1;
+    assert.equal(count("about t-1"), 1, "t-1 once: through the hand-back, not the catch-up as well");
+    assert.equal(count("about h-0"), 1, "handed back already, still unread: once, through the catch-up");
+    assert.equal(count("about c-1"), 1, "the rest of the catch-up stays");
+    assert.deepEqual(handed.filter((each) => each.id === "t-1").map((each) => each.deliveryId), ["worker-handback:t-1"]);
+    assert.deepEqual(workers.parentInbox.pendingHandBack("agent-1"), []);
+  });
+});
+
+test("hand-back: the parent's host itself reports the read (agent:model-seen of its launch) when the model is shown a handed-back message in full; for a notice it reports nothing, as for any delivery", { skip: process.platform === "win32" }, async () => {
+  for (const focused of [true, false]) {
+    await withCore(async ({ core, socket, config, parentInputs, ofType }) => {
+      await stopParent(core, socket);
+      queue(core, ["t-1"], (id) => ({ ...inTask(id), seq: 401, ...(focused ? { focused: true as const } : {}) }));
+      const handed = spyParentHosts(core);
+      const before = ofType("agent:model-seen").length;
+      socket.emitServerMessage({ type: "agent:start", agentId: "agent-1", startDispatchId: "dispatch-5", launchId: "launch-5", config } as ServerToMachineMessage);
+      await waitFor(() => handed.some((each) => each.id === "t-1" && each.deliveryId === "worker-handback:t-1"), "the hand-back");
+      await waitFor(() => parentInputs.join("\n").includes("about t-1"), "the parent's model");
+      if (focused) {
+        assert.ok(parentInputs.some((input) => input.startsWith("New message received:") && input.includes("about t-1")), "shown in full");
+        await waitFor(() => ofType("agent:model-seen").length > before, "the host's read report");
+        assert.deepEqual(ofType("agent:model-seen").slice(before), [{ type: "agent:model-seen", agentId: "agent-1", launchId: "launch-5", items: [{ channelId: "ch-1", seqs: [401] }] }]);
+      } else {
+        assert.ok(parentInputs.some((input) => input.includes("Raft inbox notice") && input.includes("about t-1")), "a notice: the agent reads it with the CLI");
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        assert.deepEqual(ofType("agent:model-seen").slice(before), [], "nothing reported for a notice");
+      }
+    }, { agentFocus: true });
+  }
+});
+
+test("hand-back: the host took it, the agent stopped before the model was shown it; no read was reported, and the next start's catch-up delivers it once", { skip: process.platform === "win32" }, async () => {
+  await withCore(async ({ core, socket, config, parentInputs, ofType }) => {
+    const workers = core.workerHost!;
+    await stopParent(core, socket);
+    queue(core, ["t-1"], (id) => ({ ...inTask(id), seq: 401, focused: true as const }));
+    // The host takes it into its queue and the model is never shown it.
+    const handed = spyParentHosts(core, (deliveryId) => (deliveryId === "worker-handback:t-1" ? true : undefined));
+    socket.emitServerMessage({ type: "agent:start", agentId: "agent-1", startDispatchId: "dispatch-5", launchId: "launch-5", config } as ServerToMachineMessage);
+    await waitFor(() => handed.some((each) => each.deliveryId === "worker-handback:t-1"), "the host's take");
+    await waitFor(() => workers.parentInbox.pendingHandBack("agent-1").length === 0, "the record of the take");
+    await stopParent(core, socket);
+    assert.ok(!parentInputs.join("\n").includes("about t-1"), "never shown");
+    const seen401 = () => ofType("agent:model-seen").filter((frame) => frame.items.some((item) => item.seqs.includes(401)));
+    assert.deepEqual(seen401(), [], "no read reported: the Server still has it unread");
+
+    // So the next start's catch-up carries it again.
+    socket.emitServerMessage({
+      type: "agent:start", agentId: "agent-1", startDispatchId: "dispatch-6", launchId: "launch-6", config,
+      resumeMessages: [{ ...inTask("t-1"), seq: 401, focused: true }],
+    } as ServerToMachineMessage);
+    await waitFor(() => parentInputs.join("\n").includes("about t-1"), "the parent's model");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(parentInputs.join("\n").split("about t-1").length - 1, 1, "once");
+    assert.equal(handed.filter((each) => each.id === "t-1").length, 1, "not handed back a second time");
+  }, { agentFocus: true });
+});
+
+async function stopParent(core: DaemonCore, socket: FakeWebSocket): Promise<void> {
+  socket.emitServerMessage({ type: "agent:stop", agentId: "agent-1" });
+  const hosts = (core as unknown as { agentHosts: { getRunningAgentIds(): string[]; holdsAgentStart(agentId: string): boolean } }).agentHosts;
+  await waitFor(() => !hosts.getRunningAgentIds().includes("agent-1") && !hosts.holdsAgentStart("agent-1"), "the stop");
+}
+
 /** A request through the daemon's proxy with a launch's token, as its `raft` CLI sends it. */
 async function viaProxy(wrapper: { url: string; token: string }, method: "GET" | "POST", route: string, body?: unknown) {
   const response = await fetch(`${wrapper.url}${route}`, {
@@ -470,7 +612,7 @@ test("the Workers panel: a snapshot soon after a start with its row; a person's 
     // The parent did nothing itself: its end item (which wakes it) says who stopped it and not to hand it out again unasked.
     await waitFor(() => parentInputs.join("\n").includes("w1 (#general:#7) ended: @alice stopped it in Raft."), "the parent told");
     const all = parentInputs.join("\n");
-    assert.match(all, /ended: @alice stopped it in Raft\.\n#general:#7 is back with you[:;] [^\n]+\nDo not hand #general:#7 to a new Worker unless @alice asks you to\./);
+    assert.match(all, /ended: @alice stopped it in Raft\.\nIt made no output in its last turn\.\n#general:#7 is back with you[:;] [^\n]+\nDo not hand #general:#7 to a new Worker unless @alice asks you to\./);
     await waitFor(() => ofType("machine:workers:snapshot").at(-1)!.snapshot.workers.length === 0, "a fresh snapshot without it");
 
     // Idempotent: the same Stop again.
@@ -540,6 +682,38 @@ test("Worker observability: the daemon offers the ending note and the wait signa
   }, {}, [SERVER_CAPABILITY_WORKER_EVENTS_V1]);
 });
 
+test("agent:inbox:purge with messageIds/messageUpdates mutates Worker queues and does not settle waits as agent_left when channelIds is empty", { skip: process.platform === "win32" }, async () => {
+  await withCore(async ({ core, socket, deliver }) => {
+    const workers = core.workerHost!;
+    assert.equal(await workers.startWorker({ parentAgentId: "agent-1", brief: "HOLD: plan it", object: { target: "#general:#7", taskSourceMessageId: SOURCE } }), "w1");
+    deliver({ ...inTask("p-del"), channel_id: "ch-task", content: "OLD_DEL_TEXT" });
+    deliver({ ...inTask("p-edit"), channel_id: "ch-task", content: "OLD_EDIT_TEXT" });
+    await waitFor(() => workers.events.waitingOf("agent-1").length === 2, "both waiting");
+
+    socket.emitServerMessage({
+      type: "agent:inbox:purge",
+      agentId: "agent-1",
+      channelIds: [],
+      messageIds: ["p-del"],
+      messageUpdates: [{ messageId: "p-edit", content: "NEW_EDIT_TEXT", editedAt: "2026-12-02T20:09:00.000Z" }],
+      reason: "message_edited",
+    });
+    // Empty channelIds must NOT trigger agent_left wait settling on p-edit.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(workers.events.waitingOf("agent-1").length, 2, "empty channelIds did not settle waits as agent_left");
+    const hosted = [...((workers as any).workers as Map<string, any>).values()][0];
+    assert.ok(hosted, "worker is live");
+    const unfinished = hosted.deliveries.unfinished() as Array<{ message_id?: string; content: string; edited_at?: string }>;
+    assert.deepEqual(
+      unfinished.map((m) => [m.message_id, m.content, m.edited_at]),
+      [["p-edit", "NEW_EDIT_TEXT", "2026-12-02T20:09:00.000Z"]],
+      "p-del dropped and p-edit updated in place inside Worker custody",
+    );
+    assert.equal(hosted.answerWatch.has("p-del"), false, "deleted message answerWatch timer cleared");
+    assert.equal(hosted.answerWatch.has("p-edit"), true, "edited message keeps its answerWatch timer");
+  }, {}, [SERVER_CAPABILITY_WORKER_EVENTS_V1]);
+});
+
 test("#22: the daemon's ready says agent:worker-holdings (part 6: it answers delegate / undelegate)", { skip: process.platform === "win32" }, async () => {
   await withCore(async ({ ofType }) => {
     const readies = ofType("ready") as Array<{ capabilities?: string[] }>;
@@ -547,3 +721,4 @@ test("#22: the daemon's ready says agent:worker-holdings (part 6: it answers del
     assert.equal(readies.every((ready) => ready.capabilities!.includes(DAEMON_CAPABILITY_WORKER_HOLDINGS)), true);
   });
 });
+

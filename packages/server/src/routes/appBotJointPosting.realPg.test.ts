@@ -4,8 +4,7 @@ import { fileURLToPath } from "node:url";
 import { sql, eq } from "drizzle-orm";
 import { issueManagedAppBotCredential } from "../services/appBotIdentityService";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import * as schema from "../db/schema";
 import { createTestApp } from "../test/integration/app";
@@ -29,7 +28,7 @@ test("joint posting pins the current bot grant against concurrent revocation (re
     await admin.connect(); await admin.query(`CREATE DATABASE "${name}"`);
     const url = new URL(PG_URL); url.pathname = `/${name}`;
     const pool = new pg.Pool({ connectionString: url.toString() });
-    try { await migrate(drizzle(pool, { schema }), { migrationsFolder: fileURLToPath(new URL("../../drizzle", import.meta.url)) }); }
+    try { await migrateRealPgTestDatabase(pool, fileURLToPath(new URL("../../drizzle", import.meta.url))); }
     finally { await pool.end(); }
     await initDatabase(url.toString());
     app = await createTestApp(0, { humanActivityMuteFlagDefaultEnabled: true });

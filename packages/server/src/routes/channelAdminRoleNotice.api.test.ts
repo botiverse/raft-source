@@ -8,7 +8,7 @@ import { tokenForHuman } from "../test/integration/credentials";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
-import { SYSTEM_MESSAGES_HISTORY_ONLY_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { formatAgentMessageLine, SYSTEM_MESSAGES_HISTORY_ONLY_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
 import { featureFlagRules, inboxNotificationFacts, jointChannels, jointChannelServers, messages } from "../db/schema";
@@ -23,8 +23,8 @@ const test = createApiTest();
 
 const PRODUCER = "channel.agent_admin_role";
 
-type Delivery = { agentId: string; content: string; mentioned?: boolean; channelId?: string };
-type DeliveredMessage = { content: string; mentioned?: boolean; channel_id?: string };
+type Delivery = { agentId: string; content: string; mentioned?: boolean; channelId?: string; systemParts?: unknown };
+type DeliveredMessage = { content: string; mentioned?: boolean; channel_id?: string; system_parts?: unknown };
 
 function recordDeliveries(app: { app: { get(key: string): unknown } }): Delivery[] {
   const deliveries: Delivery[] = [];
@@ -32,7 +32,7 @@ function recordDeliveries(app: { app: { get(key: string): unknown } }): Delivery
     deliverMessage: (agentId: string, message: DeliveredMessage) => Promise<unknown>;
   };
   orchestrator.deliverMessage = async (agentId, message) => {
-    deliveries.push({ agentId, content: message.content, mentioned: message.mentioned, channelId: message.channel_id });
+    deliveries.push({ agentId, content: message.content, mentioned: message.mentioned, channelId: message.channel_id, systemParts: message.system_parts });
     return { status: "queued", reason: "replayable_inbox" };
   };
   return deliveries;
@@ -125,6 +125,16 @@ test("a person makes an agent a channel admin, then removes it: the line for eve
     assert.deepEqual(told.map((d) => d.agentId), [f.subject.id], "only the agent whose role changed; not the bystander agent");
     assert.equal(told[0]!.content, `${made}\nYou can now manage #${f.channelName}: ${ALL_COMMANDS}. This applies now. Check with: raft channel members "#${f.channelName}"`);
     assert.equal(told[0]!.mentioned, true);
+    // Regression guard (row 1): the hint is Raft's own line (a text built of its words, the channel's name as a token and the
+    // command names), so the agent is sent the row's content as one segment of Raft's and the hint as a flagged line.
+    // The row itself stores nothing: the hint is not on it.
+    assert.equal(madeRow?.systemParts, null);
+    assert.deepEqual(told[0]!.systemParts, [
+      { kind: "raft", text: made },
+      { kind: "raft", line: true, text: `\nYou can now manage #${f.channelName}: ${ALL_COMMANDS}. This applies now. Check with: raft channel members "#${f.channelName}"` },
+    ]);
+    assert.equal(formatAgentMessageLine({ channel_type: "channel", channel_name: f.channelName, message_id: madeRow!.id, timestamp: "2026-12-04T10:00:00.000Z", sender_type: "system", sender_name: "system", content: told[0]!.content, system_parts: told[0]!.systemParts }, "cli", { frames: true }).split("\n")[1],
+      `  ↳ You can now manage #${f.channelName}: ${ALL_COMMANDS}. This applies now. Check with: raft channel members "#${f.channelName}"`);
 
     const facts = await factsFor(madeRow!.id);
     const subjectFact = facts.find((fact) => fact.receiverType === "agent" && fact.receiverId === f.subject.id);
@@ -144,6 +154,10 @@ test("a person makes an agent a channel admin, then removes it: the line for eve
     const toldRemoved = deliveries.filter((d) => d.content.startsWith(removed));
     assert.deepEqual(toldRemoved.map((d) => d.agentId), [f.subject.id]);
     assert.equal(toldRemoved[0]!.content, `${removed}\nIn #${f.channelName}, ${ALL_COMMANDS_AND} now refuse you. This applies now. Check with: raft channel members "#${f.channelName}"`);
+    assert.deepEqual(toldRemoved[0]!.systemParts, [
+      { kind: "raft", text: removed },
+      { kind: "raft", line: true, text: `\nIn #${f.channelName}, ${ALL_COMMANDS_AND} now refuse you. This applies now. Check with: raft channel members "#${f.channelName}"` },
+    ]);
   }
 });
 

@@ -1,4 +1,4 @@
-import { TextLink } from "@botiverse/raft-ui";
+import { Button } from "@botiverse/raft-ui";
 import { getRuntimeDisplayName } from "@botiverse/raft-shared";
 import { useCallback, useState } from "react";
 import type { FormEvent } from "react";
@@ -21,21 +21,22 @@ function stopSubmit(event: FormEvent) {
  * as the notice (`runtimeSignInOffered`): a viewer who may see the Computer's
  * sign-in state, whom the server lets act on it from here, while the Computer
  * says the runtime is signed out. Anyone else, and any other live state
- * (signed in since, `unknown`, `unavailable`), gets nothing. A quiet text
- * action (DS TextLink), as the profile badge's Retry and Change model are; its
- * accessible name names the runtime ("Sign in to Kimi Code"), so a list of
- * them can be told apart.
+ * (signed in since, `unknown`, `unavailable`), gets nothing. It acts on the
+ * status, so it is that status's action (Kirby, #triage:#710): an outline
+ * Button right after the status, at size="compact" (a status line's action,
+ * as tall as a status chip), never shrinking or wrapping; a grey text
+ * link beside grey status text did not read as clickable. Its accessible
+ * name names the runtime ("Sign in to Kimi Code"), so a list of them can be
+ * told apart.
  */
 export function RuntimeSignInAction({
   machineId,
   runtimeId,
-  className,
   testId,
   client = runtimeAuthClient,
 }: {
   machineId: string | null;
   runtimeId: string;
-  className?: string;
   testId?: string;
   client?: RuntimeAuthClient;
 }) {
@@ -47,15 +48,16 @@ export function RuntimeSignInAction({
   if (!offered || !authRuntime || !serverId || !machineId) return null;
   return (
     <>
-      <TextLink
+      <Button
         type="button"
-        className={className ?? "shrink-0 whitespace-nowrap text-footnote"}
+        variant="default"
+        size="compact"
         onClick={openSignIn}
         aria-label={formatMessage({ id: "machine.runtimeAuth.signIn.title" }, { runtime: getRuntimeDisplayName(runtimeId) })}
         data-testid={testId}
       >
         {formatMessage({ id: "machine.runtimeAuth.signInAction" })}
-      </TextLink>
+      </Button>
       {signingIn && (
         // The dialog portals out of the DOM but not out of the React tree: its code form's submit stays its own.
         <div className="contents" onSubmit={stopSubmit}>

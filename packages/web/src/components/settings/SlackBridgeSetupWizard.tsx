@@ -55,6 +55,7 @@ import {
 import { useSlackChannelListRead } from "./useSlackChannelListRead";
 import { AuthorizerMissingNotice, PreflightResults } from "./SlackBridgePreflightResults";
 import type { StatusBadgeVariant } from "./SlackBridgePreflightResults";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 type SlackBridgeDisplayStage = "connect" | "channels" | "health";
 
@@ -263,7 +264,7 @@ function HealthPanel({
               { id: "settings.slackBridge.membershipRecoveryDescription" },
               {
                 channels: channelsMissingMembership
-                  .map((channel) => `#${channel.name}`)
+                  .map((channel) => channelDisplayName(channel, { formatMessage }).label)
                   .join(", "),
               },
             )}</p>
@@ -322,9 +323,10 @@ function HealthPanel({
           {canManage && onRetryDelivery && <div className="mt-3 flex flex-wrap gap-2">
             {rawHealth.outboundDeliveries?.map((delivery) => {
               const binding = rawHealth.bindings.find((candidate) => candidate.id === delivery.bindingId);
+              const raftName = channelNames.raft.get(delivery.raftChannelId);
               return <DeliveryRetryButton key={delivery.deliveryId} delivery={delivery} onRetry={onRetryDelivery}
                 disabled={busy || binding?.state !== "active"}
-                channelName={channelNames.raft.get(delivery.raftChannelId) ?? formatMessage({ id: "settings.slackBridge.raftChannel" })} />;
+                channelLabel={raftName ? channelDisplayName({ id: delivery.raftChannelId, name: raftName }, { formatMessage }).label : formatMessage({ id: "settings.slackBridge.raftChannel" })} />;
             })}
           </div>}
         </Banner>
@@ -715,10 +717,6 @@ export default function SlackBridgeSetupWizard({
     })),
     [formatMessage, snapshot],
   );
-  const availableSlackChannelCount = snapshot?.slackChannels
-    .filter((channel) => channel.isMember === true).length ?? 0;
-  const inviteRequiredSlackChannelCount = snapshot?.slackChannels
-    .filter((channel) => channel.isMember !== true).length ?? 0;
   const selectedSlackChannelIsMember = snapshot?.slackChannels
     .find((channel) => channel.id === slackChannelId)?.isMember === true;
   const preflightPassed = isSlackBridgePreflightPassed(snapshot?.preflight ?? null);
@@ -898,9 +896,8 @@ export default function SlackBridgeSetupWizard({
     <Card render={<section />} className="stack-y-4 p-4" data-testid="slack-bridge-setup-wizard">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <SectionEyebrow as="div">{formatMessage({ id: "settings.slackBridge.eyebrow" })}</SectionEyebrow>
           {/* The title and the step rail say it; each step keeps its own setup line (setup steps are out of scope for cuts). */}
-          <h3 ref={titleRef} tabIndex={-1} className="mt-1 rounded-control text-headline text-foreground" data-testid="slack-bridge-title">{formatMessage({ id: "settings.slackBridge.title" })}</h3>
+          <h3 ref={titleRef} tabIndex={-1} className="rounded-control text-headline text-foreground" data-testid="slack-bridge-title">{formatMessage({ id: "settings.slackBridge.title" })}</h3>
         </div>
         {!canManage && (
           <Badge appearance="soft" variant="muted">
@@ -951,19 +948,7 @@ export default function SlackBridgeSetupWizard({
               {formatMessage({ id: "settings.slackBridge.privateReauthorizationHint" })}
             </Banner>
           )}
-          <div>
-            <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.slackBridge.channelsTitle" })}</div>
-            <p className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.slackBridge.channelsDescription" })}</p>
-          </div>
-          <p className="text-footnote font-semibold text-foreground-muted" aria-live="polite">
-            {formatMessage(
-              { id: "settings.slackBridge.channelAvailabilitySummary" },
-              {
-                availableCount: availableSlackChannelCount,
-                inviteRequiredCount: inviteRequiredSlackChannelCount,
-              },
-            )}
-          </p>
+          <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.slackBridge.channelsTitle" })}</div>
           {canManage && (
             <div
               className="grid gap-x-2 gap-y-1 @lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
@@ -1072,7 +1057,6 @@ export default function SlackBridgeSetupWizard({
       {snapshot.stage === "preflight" && (
         <div className="border-t border-line-hairline pt-4">
           <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.slackBridge.preflightTitle" })}</div>
-          <p className="mt-1 text-footnote text-foreground-muted">{formatMessage({ id: "settings.slackBridge.preflightDescription" })}</p>
           {snapshot.preflight && (
             <PreflightResults preflight={snapshot.preflight} passed={preflightPassed} />
           )}

@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import api from "../../api/client";
-import { createVisiblePoll, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
+import { createVisiblePoll, PINGED_LIST_FOCUS_COOLDOWN_MS, PINGED_LIST_SAFETY_POLL_MS } from "../../utils/visiblePoll";
 
 const CHANGE_EVENT = "raft:app-permission-updates-changed";
 
@@ -89,9 +89,14 @@ function retain(serverId: string, userId: string): () => void {
     const created: PollEntry = { serverId, consumers: 0, summary: null, inFlight: false, again: false, stop: () => undefined };
     entries.set(key, created);
     // Reads on the permission-updates:changed ping (CHANGE_EVENT); the poll
-    // is only the safety poll, paused while hidden, one read when shown
-    // again. The first read and the ping's (a reconnect's too) wait for show.
-    const poll = createVisiblePoll(() => void refresh(key, created), { intervalMs: PINGED_LIST_SAFETY_POLL_MS });
+    // is only the safety poll, paused while hidden or behind in Desktop.
+    // Mount and ping/reconnect reads run immediately (or wait for show), while
+    // un-pinged returns obey the 60s cooldown (#proj-frontend:#140).
+    const poll = createVisiblePoll(() => void refresh(key, created), {
+      intervalMs: PINGED_LIST_SAFETY_POLL_MS,
+      minFocusIntervalMs: PINGED_LIST_FOCUS_COOLDOWN_MS,
+      foregroundOnly: true,
+    });
     const onChanged = (event: Event) => {
       if ((event as CustomEvent<{ serverId: string }>).detail?.serverId === serverId) poll.request();
     };

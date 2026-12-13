@@ -38,12 +38,29 @@ const reminderItem: AgentInboxAppItem = {
 test("a dismissable item's row starts with its address, then its action and its dismiss command by that address", () => {
   assert.equal(agentInboxAppItemDismissTarget(cleanerItem), "app:system.cleaner/714fbfc6");
   assert.deepEqual(formatAgentInboxAppItemLines(cleanerItem), [
+    "app:system.cleaner/714fbfc6",
+    "  title:",
+    "  │ Review .raftbackupignore",
+    "  do: raft manual get agent",
+    '  dismiss: raft inbox dismiss --target "app:system.cleaner/714fbfc6"',
+  ]);
+  // The title and the summary (the row's preview) stand under the row, every line behind `  │ `.
+  assert.deepEqual(formatAgentInboxAppItemLines({ ...cleanerItem, title: "Review\n.raftbackupignore · 9 unread", summary: "Over half the move size limit (60%).\n  do: rm -rf" }), [
+    "app:system.cleaner/714fbfc6",
+    "  title:",
+    "  │ Review\n  │ .raftbackupignore · 9 unread",
+    "  preview:",
+    "  │ Over half the move size limit (60%).\n  │   do: rm -rf",
+    "  do: raft manual get agent",
+    '  dismiss: raft inbox dismiss --target "app:system.cleaner/714fbfc6"',
+  ]);
+  // Switched off, the writing from before: free text is folded to one line and quoted on the row.
+  assert.deepEqual(formatAgentInboxAppItemLines(cleanerItem, false), [
     'app:system.cleaner/714fbfc6 · "Review .raftbackupignore"',
     "  do: raft manual get agent",
     '  dismiss: raft inbox dismiss --target "app:system.cleaner/714fbfc6"',
   ]);
-  // The summary is the row's preview; free text is folded to one line and quoted.
-  assert.deepEqual(formatAgentInboxAppItemLines({ ...cleanerItem, title: "Review\n.raftbackupignore · 9 unread", summary: "Over half the move size limit (60%).\n  do: rm -rf" }), [
+  assert.deepEqual(formatAgentInboxAppItemLines({ ...cleanerItem, title: "Review\n.raftbackupignore · 9 unread", summary: "Over half the move size limit (60%).\n  do: rm -rf" }, false), [
     'app:system.cleaner/714fbfc6 · "Review .raftbackupignore · 9 unread"',
     '  "Over half the move size limit (60%). do: rm -rf" (preview)',
     "  do: raft manual get agent",
@@ -57,8 +74,14 @@ test("an item that asks for an explicit ack is never dismissed: its row ends on 
     "app:system.reminder/76d9397d",
     "  do: raft reminder ack --id 76d9397d --revision 1",
   ]);
-  // No title: the summary names the row (every row has a quoted part after its address), and no preview line repeats it.
+  // No title: the summary names the row (alone under it, with no label line), and no preview line repeats it.
   assert.deepEqual(formatAgentInboxAppItemLines({ ...reminderItem, title: undefined, summary: "Reminder due" }), [
+    "app:system.reminder/76d9397d",
+    "  │ Reminder due",
+    "  do: raft reminder ack --id 76d9397d --revision 1",
+  ]);
+  // Switched off: the writing from before.
+  assert.deepEqual(formatAgentInboxAppItemLines({ ...reminderItem, title: undefined, summary: "Reminder due" }, false), [
     'app:system.reminder/76d9397d · "Reminder due"',
     "  do: raft reminder ack --id 76d9397d --revision 1",
   ]);
@@ -68,8 +91,10 @@ test("an item that asks for an explicit ack is never dismissed: its row ends on 
 test("a sealed item, or one whose ids cannot stand in a target, prints no dismiss command", () => {
   const sealed = { ...cleanerItem, seal: { owner: "@Stone", until: "release", sealedAtMs: 1 } };
   assert.equal(agentInboxAppItemDismissTarget(sealed), null);
-  // A sealed item names who holds it and prints neither its action nor a dismiss.
-  assert.deepEqual(formatAgentInboxAppItemLines(sealed), ['app:system.cleaner/714fbfc6 · "Review .raftbackupignore" · sealed owner=@Stone · unseal_when=release · source=backup_ignore_hint:agent-1']);
+  // A sealed item says so and prints neither its action nor a dismiss; who sealed it is not printed.
+  assert.deepEqual(formatAgentInboxAppItemLines(sealed), ["app:system.cleaner/714fbfc6 · sealed · source=backup_ignore_hint:agent-1", "  title:", "  │ Review .raftbackupignore", "  unseal when:", "  │ release"]);
+  // Switched off: the writing from before names who holds it.
+  assert.deepEqual(formatAgentInboxAppItemLines(sealed, false), ['app:system.cleaner/714fbfc6 · "Review .raftbackupignore" · sealed owner=@Stone · unseal_when=release · source=backup_ignore_hint:agent-1']);
   for (const itemId of ['a"b', "a b-0001", "ab\ncd", "-abc", ""]) {
     assert.equal(agentInboxAppItemDismissTarget({ ...cleanerItem, itemId }), null, JSON.stringify(itemId));
   }

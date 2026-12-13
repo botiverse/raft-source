@@ -1,7 +1,7 @@
 // `computer_connect_progress` (Nova, 2026-11-28, #raft-botiverse-user-analytics:#38):
 // how far a Computer's one-time attach approval (a `computer_attach`
-// device-login grant) got: requested → sign_in_completed (or denied) →
-// attached. A server fact: best effort, never throws, never changes or delays
+// device-login grant) got: requested → request_viewed → sign_in_completed (or
+// denied) → attached. A server fact: best effort, never throws, never changes or delays
 // the answer. Every row goes through recordServerProductEvent, so the
 // workspace switch and the person's "Share usage data" choice apply as for
 // any server event; `requested` has no person or server yet (nobody has
@@ -18,7 +18,7 @@ import {
 import { getDb } from "../db/index";
 import { deviceAuthorizations, deviceLoginGrants } from "../db/schema";
 import { getProductEventSink } from "./productEventIngest";
-import { recordServerProductEvent } from "./serverProductEvents";
+import { firstSeenToday, recordServerProductEvent } from "./serverProductEvents";
 
 /** What asked, from the authorization's (sanitized) client name: the two names Raft's own clients send. */
 export function computerConnectVia(clientName: string | null | undefined): ComputerConnectVia {
@@ -65,6 +65,40 @@ function record(app: Application, input: {
 /** authorize wrote a `computer_attach` grant: the Computer asked. Nobody has signed in, so no person and no server. */
 export function recordComputerConnectRequested(app: Application, clientName: string | null): void {
   record(app, { stage: "requested", via: computerConnectVia(clientName), userId: null, serverId: null });
+}
+
+/**
+ * describe showed a pending `computer_attach` request to a signed-in person
+ * (the device page after the code or the loopback link, or Add Computer's code
+ * field): they reached the confirm screen. At most once per authorization: the
+ * page describes again on a reload, a retyped code or a second tab, so the
+ * first describe takes a once-a-day key (firstSeenToday: Redis and this
+ * process; the request lives 10 minutes, the key 26 hours). The key holds the
+ * grant's row id (one grant per authorization) and lives only there, never in
+ * the event.
+ */
+export function recordComputerConnectRequestViewed(app: Application, input: {
+  grantId: string;
+  userId: string;
+  clientName: string | null;
+  requestedAt: Date;
+}): void {
+  const now = Date.now();
+  void (async () => {
+    try {
+      if (!await firstSeenToday(`computer-connect-request-viewed:${input.grantId}`, now)) return;
+      record(app, {
+        stage: "request_viewed",
+        via: computerConnectVia(input.clientName),
+        userId: input.userId,
+        serverId: null,
+        requestedAt: input.requestedAt,
+        now,
+      });
+    } catch (err) {
+      console.warn("[product-events] computer_connect_progress not recorded:", err instanceof Error ? err.name : "unknown");
+    }
+  })();
 }
 
 /**

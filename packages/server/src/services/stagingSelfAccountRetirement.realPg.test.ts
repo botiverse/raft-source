@@ -1,12 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { eq } from "drizzle-orm";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { sessionFamilies, sessions, users } from "../db/schema";
 import { createSession, refreshSession, refreshSessionWithTrace } from "./sessionService";
 import { proofForPasswordLogin } from "./sessionIssueGate";
@@ -60,7 +58,7 @@ test("real PostgreSQL retirement wins queued session issuance and refresh at the
     await admin.query(`CREATE DATABASE ${ident(name)}`);
     const url = dbUrl(ADMIN_URL, name);
     setup = new pg.Pool({ connectionString: url, max: 2 });
-    await migrate(drizzle(setup, { schema }), { migrationsFolder: MIGRATIONS });
+    await migrateRealPgTestDatabase(setup, MIGRATIONS);
     await setup.end(); setup = null;
     await initDatabase(url); process.env.SLOCK_RELEASE_BRANCH = "staging";
     const capability = "real-pg-retirement-capability";

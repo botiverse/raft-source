@@ -20,6 +20,7 @@ import {
 
 import type { ApiResponse } from "../../client";
 import { CliError, cliError } from "../../core/errors";
+import { exceptionText, OutsideSentence, type OutsideValue, outside, outsideOneLine } from "../../core/outsideText";
 
 /**
  * A card file larger than this is refused unread. A card is at most 8 KiB of
@@ -36,11 +37,15 @@ export interface LoadedCard {
   card: MessageCard;
 }
 
-function cardInvalid(problem: MessageCardProblem, file: string): CliError {
-  return cliError(undefined, `${formatMessageCardProblem(problem)} Nothing was sent.`, {
+function cardInvalid(problem: MessageCardProblem, file: string, quoted?: OutsideValue): CliError {
+  const text = `${formatMessageCardProblem(problem)} Nothing was sent.`;
+  // The problem's words go through the shared formatter as a plain string; an exception's text quoted in them is placed where it came out.
+  const at = quoted && quoted.shown !== quoted.raw ? text.indexOf(quoted.raw) : -1;
+  // Without one, the problem may name a key, an id or a type the card file holds: the sentence is one line, shown as one.
+  return cliError(undefined, at < 0 ? outside`${outsideOneLine(text)}` : new OutsideSentence(text, [{ at, raw: quoted!.raw, shown: quoted!.shown }]), {
     details: { path: problem.path, limit: problem.limit, ...(problem.node === undefined ? {} : { node: problem.node }) },
     retryable: false,
-    suggestedNextAction: `Fix ${problem.path} in ${file}, then run the same command again.`,
+    suggestedNextAction: outside`Fix ${outsideOneLine(problem.path)} in ${file}, then run the same command again.`,
   });
 }
 
@@ -83,11 +88,12 @@ export function loadCardFile(file: string): LoadedCard {
   try {
     raw = JSON.parse(bytes.toString("utf8"));
   } catch (err) {
+    const why = exceptionText(err);
     throw cardInvalid({
       path: "card",
       limit: "shape",
-      message: `The card file is not JSON (${err instanceof Error ? err.message : String(err)})`,
-    }, path);
+      message: `The card file is not JSON (${why.raw})`,
+    }, path, why);
   }
   const parsed = parseMessageCard(raw);
   if (!parsed.ok) throw cardInvalid(parsed.problem, path);
@@ -160,7 +166,8 @@ export function messageCardRefusal(res: ApiResponse<unknown>, command: "send" | 
           ...(typeof node === "string" ? { node } : {}),
         },
         retryable: false,
-        suggestedNextAction: `Fix ${typeof path === "string" ? `${path} in ` : ""}${file}, then run the same command again.`,
+        // The path is the Server's, of a place in the card.
+        suggestedNextAction: outside`Fix ${typeof path === "string" ? outside`${outsideOneLine(path)} in ` : ""}${file}, then run the same command again.`,
       });
     }
     case MESSAGE_CARD_ERROR_CODES.disabled:

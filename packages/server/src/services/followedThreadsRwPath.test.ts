@@ -12,6 +12,7 @@ import {
   agents,
   channelHumans,
   channels,
+  jointChannelMembers,
   jointChannels,
   jointChannelServers,
   messages,
@@ -358,7 +359,8 @@ test("a joint thread is served from rw_followed_threads_v5 with the local joint 
     { jointChannelId: joint.id, serverId: senderServer.id, localChannelId: senderLocal.id, role: "host", status: "active", joinedByUserId: sender.id },
     { jointChannelId: joint.id, serverId: receiverServer.id, localChannelId: receiverLocal.id, role: "participant", status: "active", joinedByUserId: owner.id },
   ]);
-  await db.insert(channelHumans).values({ channelId: receiverLocal.id, userId: owner.id });
+  // A member of the joint by J; no channel_humans row on the receiver's copy.
+  await db.insert(jointChannelMembers).values({ jointChannelId: joint.id, userId: owner.id });
   // Canonical thread in storage; the receiver's local thread projection has no parent message.
   const canonicalThread = await insertThread(db, { serverId: storage.id, channelId: canonical.id, authorId: sender.id, content: "joint parent", createdAt: at(0) });
   await reply(db, canonicalThread.thread.id, sender.id, "joint reply", at(1));
@@ -390,14 +392,16 @@ test("a joint thread is served from rw_followed_threads_v5 with the local joint 
   assert.equal(selected?.rw_regular_threads, 2, "the joint projection is served like a regular thread");
   assert.ok(!queryNames(events).includes("channels.followed_joint_threads_by_user"), "no Postgres joint query on the RW path");
 
-  // Not a member of the local joint channel: hidden on both paths (the joint
-  // query's parent_member rule). Archived local joint channel: hidden too.
-  await db.delete(channelHumans).where(and(eq(channelHumans.channelId, receiverLocal.id), eq(channelHumans.userId, owner.id)));
+  // Not a member of the joint (a channel_humans row on the copy is not J):
+  // hidden on both paths (the parent membership rule). Archived local joint
+  // channel: hidden too.
+  await db.delete(jointChannelMembers).where(and(eq(jointChannelMembers.jointChannelId, joint.id), eq(jointChannelMembers.userId, owner.id)));
+  await db.insert(channelHumans).values({ channelId: receiverLocal.id, userId: owner.id });
   const legacyNonMember = await getFollowedThreads(receiverServer.id, owner.id, undefined, { forceLegacyPath: true });
   const rwNonMember = await getFollowedThreads(receiverServer.id, owner.id);
   assert.deepEqual(byThread(rwNonMember), byThread(legacyNonMember));
   assert.equal(rwNonMember.some((t) => t.threadChannelId === localThread.id), false);
-  await db.insert(channelHumans).values({ channelId: receiverLocal.id, userId: owner.id });
+  await db.insert(jointChannelMembers).values({ jointChannelId: joint.id, userId: owner.id });
   await db.update(channels).set({ archivedAt: new Date() }).where(eq(channels.id, receiverLocal.id));
   const legacyArchived = await getFollowedThreads(receiverServer.id, owner.id, undefined, { forceLegacyPath: true });
   const rwArchived = await getFollowedThreads(receiverServer.id, owner.id);

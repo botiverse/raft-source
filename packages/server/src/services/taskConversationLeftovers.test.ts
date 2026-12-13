@@ -9,7 +9,7 @@ import { dbTest as test } from "../test/integration/dbTest";
  *    joint and is never a top-level joint;
  *  - agent typing line: `raft task reply "#chan:#7"` resolves read-only to the
  *    task's conversation (its own room) and the emitted line names the task;
- *  - agent inbox purge lists, assistant DM scoping.
+ *  - agent inbox purge lists.
  */
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -22,7 +22,6 @@ import { channels, jointChannels, jointChannelServers, serverMembers, threadFoll
 import { createAgent } from "./agentService";
 import { previewAgentTaskReplyTarget } from "./agentTypingTaskTarget";
 import { AgentTypingRegistry } from "./agentTypingService";
-import { isDmScopedChannel } from "./assistantService";
 import {
   addAgent,
   addHuman,
@@ -197,7 +196,7 @@ test("typing line: `raft task reply` targets resolve read-only to the task conve
   assert.equal(emits[1]!.payload.taskId, task.id);
 });
 
-test("agent inbox purge lists a channel's task conversations; a task conversation under a DM is DM-scoped for assistants", async ({ db: _db }) => {
+test("agent inbox purge lists a channel's task conversations", async ({ db: _db }) => {
   const fx = await ordinary("purge");
   const { conversation } = await taskWithConversation(fx.channel.id, fx.owner.id, "purge me", fx.server.id);
   assert.ok((await listThreadChannelIdsForParentChannel(fx.channel.id)).includes(conversation.canonicalChannelId));
@@ -207,14 +206,6 @@ test("agent inbox purge lists a channel's task conversations; a task conversatio
   const peerLocal = jointTask.conversation.localByServer.get(jx.peerServer.id)!.localChannelId;
   assert.ok((await listThreadChannelIdsForParentChannel(jx.peerProjection.id)).includes(peerLocal), "a joint server's local task conversation");
 
-  const agent = await createAgent(fx.server.id, `dm-agent-${randomUUID().slice(0, 6)}`, { runtime: "claude" });
-  const dm = await findOrCreateDM(fx.server.id, fx.owner.id, agent.id);
-  assert.ok(dm);
-  const dmTask = await taskWithConversation(dm!.id, fx.owner.id, "dm task", fx.server.id);
-  const dmConversation = await getChannel(dmTask.conversation.canonicalChannelId);
-  assert.equal(await isDmScopedChannel(dmConversation!), true, "under a DM");
-  const channelConversation = await getChannel(conversation.canonicalChannelId);
-  assert.equal(await isDmScopedChannel(channelConversation!), false, "under a channel");
 });
 
 test("task conversations get their parent channel at insert, without the task_conversations/0297 triggers (schema-pushed dev databases)", async ({ db: _db }) => {

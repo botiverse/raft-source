@@ -1,7 +1,7 @@
 // A link to an App installed on this Server, plainly clicked anywhere in Raft Desktop, opens in Raft, never by How
 // web links open (that setting is for ordinary web pages): beside the conversation as the App's tab where there is
 // one to put it beside; else the App's page in the main area on the clicked page (a shell that keeps rail-owned
-// browsers, the person's places on: the page its place opens, on the rail or not); else its tab beside the
+// browsers, workspace_tabs_v0 on: the page its place opens, on the rail or not); else its tab beside the
 // conversation opened last, which comes back. Only where none of that can, the system browser. A Cmd/Ctrl-click and
 // a middle click keep the link's own way; the web is unchanged.
 import "../../../../tests/helpers/domSetup";
@@ -32,7 +32,7 @@ import { useAuthStore } from "../../../store/authStore";
 import { useChannelStore } from "../../../store/channelStore";
 import { applyRailPlacesResponse, resetRailPlacesForTests } from "../../../store/railPlacesStore";
 import { useRecentConversationStore } from "../../../store/recentConversationStore";
-import { RAIL_PLACES_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
+import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests, WORKSPACE_TABS_FLAG_KEY } from "../../../store/serverFeatureFlags";
 import { useServerStore } from "../../../store/serverStore";
 import { writeWebLinkOpenPreference } from "../../../store/webLinkOpenPreference";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
@@ -149,7 +149,7 @@ beforeEach(() => {
   resetRailPlacesForTests();
   resetInstalledApps();
   resetServerFeatureFlagsForTests();
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
   // The installed Apps' origins, as the link router reads them in Raft Desktop.
   origins = [ORIGIN];
   api.get.mockImplementation(async (url: string) => ({ data: url === "/integrations/app-origins" ? { origins } : {} }));
@@ -209,7 +209,7 @@ test("the App's page already open: its tab goes to the clicked page", async () =
 });
 
 for (const [name, setup] of [
-  ["the person's places off", () => { setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false); return installShell({ railTabs: true }); }],
+  ["workspace_tabs_v0 off", () => { setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false); return installShell({ railTabs: true }); }],
   ["an older shell (no rail-owned browsers)", () => installShell({ railTabs: false })],
 ] as const) {
   test(`${name}: the App's tab beside the conversation opened last, which comes back`, async () => {
@@ -238,7 +238,7 @@ test("a link on the App's link-preview origin, not its homepage's: no App's page
 });
 
 test("no App's page and no conversation ever opened here: the system browser, without asking How web links open", async () => {
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   const intents = installShell({ railTabs: true });
   writeWebLinkOpenPreference(null);
   readPlaces();
@@ -300,7 +300,7 @@ test("an App's homepage on the Apps page (no conversation): the App's page, and 
 });
 
 test("the ↗ follows where it can open: none on the Apps page with no App's page and no conversation opened last, then gone once the App's page can show it", () => {
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, true);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, true);
   installShell({ railTabs: true });
   readPlaces([]);
   renderShell("/s/hq/apps", <ConnectedAppUrlLink url={`${ORIGIN}/home`} label="deck.example.test" />);
@@ -348,7 +348,7 @@ for (const [name, railTabs, expected] of [
 }
 
 test("where it can't open in Raft, nothing Raft shows is closed: the system browser alone", () => {
-  setServerFeatureFlagForTests(SERVER, RAIL_PLACES_FLAG_KEY, false);
+  setServerFeatureFlagForTests(SERVER, WORKSPACE_TABS_FLAG_KEY, false);
   installShell({ railTabs: true });
   readPlaces();
   renderShell();

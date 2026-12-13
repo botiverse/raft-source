@@ -1,7 +1,7 @@
 import { expect, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { createApiTest } from "../test/integration/apiTest";
-import { agents, channels, channelAgents, channelHumans, featureFlags, messages, raftbenchConfigs, raftbenchFindings, serverAgentMembers, serverMembers, servers, raftbenchReaderGrants } from "../db/schema";
+import { agents, channels, channelAgents, channelHumans, featureFlags, messages, raftbenchConfigs, raftbenchFindings, serverAgentMembers, serverMembers, servers, raftbenchReaderGrants, raftbenchServiceAgents } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { setReaderGrant } from "../raftbench/readers";
 import { sourceContentVersion } from "../raftbench/service";
@@ -42,6 +42,8 @@ async function setUp({ app, db, seed, onTestFinished }: Ctx) {
   await db.insert(channelAgents).values([{ channelId:a.id,agentId:service.id },{channelId:b.id,agentId:service.id},{channelId:a.id,agentId:reader.id}]);
   const [ma,mb] = await db.insert(messages).values([a,b].map(c=>({channelId:c.id,senderId:owner.id,senderType:"user" as const,content:`Synthetic ${c.name}`}))).returning();
   await db.insert(raftbenchConfigs).values({serverId,configuredByUserId:owner.id,enabled:true,agentId:service.id,channelIds:[a.id,b.id],revision:1});
+  // A raftbench key is issued only to a registered service agent (raftbench/controls.ts registers it first).
+  await db.insert(raftbenchServiceAgents).values({ serverId, agentId: service.id });
   await mintAgentCredential({agentId:service.id,scopes:["read","raftbench"],name:"Service",issuedVia: "human", createdByUserId:owner.id});
   const cred=await mintAgentCredential({agentId:reader.id,scopes:["read"],name:"Reader",issuedVia: "human", createdByUserId:owner.id});
   const ref=(m:typeof ma)=>({channelId:m.channelId,storageChannelId:m.channelId,messageId:m.id,sourceVersion:sourceContentVersion(m.content)});

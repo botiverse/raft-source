@@ -12,8 +12,7 @@ import { createAppOutboundPermissionRevision } from "../services/appOutboundPerm
 const test = createApiTest();
 
 // App permission updates are reviewed in App Admin (#proj-apps task #19):
-// Raft lists what waits but has no route to approve it, not even for a
-// prompt-text reviewer (SLOCK_MARKETPLACE_REVIEWER_USER_IDS).
+// Raft lists what waits but has no route to approve it.
 test("a pending permission update is listed with the revision to review, and Raft has no route to approve it", async ({ app }) => {
   const suffix = randomUUID();
   const [owner] = await getDb().insert(users).values({
@@ -43,32 +42,25 @@ test("a pending permission update is listed with the revision to review, and Raf
     "X-Server-Id": server.id,
     "Content-Type": "application/json",
   };
-  const prior = process.env.SLOCK_MARKETPLACE_REVIEWER_USER_IDS;
-  process.env.SLOCK_MARKETPLACE_REVIEWER_USER_IDS = owner.id;
-  try {
-    const listing = await (await fetch(`${app.baseUrl}/api/integrations/marketplace`, { headers })).json();
-    const row = listing.find((entry: { id: string }) => entry.id === client.id);
-    assert.equal(row.appNotificationReviewPending, true);
-    assert.deepEqual(row.appNotificationPendingGroups, ["agent"]);
-    assert.equal(row.appNotificationPendingRevisionId, firstRevisionId);
-    assert.equal("canReviewAppNotifications" in row, false);
+  const listing = await (await fetch(`${app.baseUrl}/api/integrations/marketplace`, { headers })).json();
+  const row = listing.find((entry: { id: string }) => entry.id === client.id);
+  assert.equal(row.appNotificationReviewPending, true);
+  assert.deepEqual(row.appNotificationPendingGroups, ["agent"]);
+  assert.equal(row.appNotificationPendingRevisionId, firstRevisionId);
+  assert.equal("canReviewAppNotifications" in row, false);
 
-    const approveResponse = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/app-notifications/permissions/review`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ expected_revision_id: firstRevisionId }),
-    });
-    assert.equal(approveResponse.status, 404);
-    const [stored] = await getDb().select({
-      groups: oauthClients.outboundCurrentGroups,
-      pending: oauthClients.outboundPendingRevisionId,
-    }).from(oauthClients).where(eq(oauthClients.id, client.id));
-    assert.equal(stored.pending, firstRevisionId, "nothing was approved");
-    assert.deepEqual(stored.groups, []);
-  } finally {
-    if (prior === undefined) delete process.env.SLOCK_MARKETPLACE_REVIEWER_USER_IDS;
-    else process.env.SLOCK_MARKETPLACE_REVIEWER_USER_IDS = prior;
-  }
+  const approveResponse = await fetch(`${app.baseUrl}/api/integrations/clients/${client.id}/app-notifications/permissions/review`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ expected_revision_id: firstRevisionId }),
+  });
+  assert.equal(approveResponse.status, 404);
+  const [stored] = await getDb().select({
+    groups: oauthClients.outboundCurrentGroups,
+    pending: oauthClients.outboundPendingRevisionId,
+  }).from(oauthClients).where(eq(oauthClients.id, client.id));
+  assert.equal(stored.pending, firstRevisionId, "nothing was approved");
+  assert.deepEqual(stored.groups, []);
 });
 
 // #proj-apps:#71: the official registry accepts unpublished Apps, so an

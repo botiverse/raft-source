@@ -24,7 +24,9 @@ import { lazySchema } from "./lazySchema";
 import { FEEDBACK_SUBMIT_MESSAGE_MAX_LENGTH, FEEDBACK_SUBMIT_TYPES } from "./feedbackSubmit";
 import { AGENT_UPGRADE_CARD_GATES } from "./upgradeGates";
 import { validateEmailAddress } from "./emailValidation";
-import { preparedRequestActionSchema, type PreparedRequestCardOutcome } from "./preparedRequestCard";
+import { validateName } from "./handleValidation";
+import type { ExternalAgentLoginClaimRefusal, ExternalAgentLoginHandoffState } from "./externalAgentLoginHandoff";
+import { preparedRequestStoredActionSchema, type PreparedRequestCardOutcome, type PreparedRequestSuccessNote } from "./preparedRequestCard";
 
 const uuidSchema = lazySchema("uuidSchema", () => z.uuid());
 
@@ -63,7 +65,14 @@ const draftHintSchema = lazySchema("draftHintSchema", () => z
 
 export const channelCreateOperationSchema = lazySchema("channelCreateOperationSchema", () => z.object({
   type: z.literal("channel:create"),
-  name: z.string().trim().min(1).max(80),
+  // The rule every other way of creating a channel applies (validateName): a
+  // channel name is printed into agent text (`[target=#...]`), so a line break
+  // or space in it could add a line of its own. A leading `#` is allowed here
+  // and dropped by the server.
+  name: z.string().trim().min(1).max(80).superRefine((name, ctx) => {
+    const nameError = validateName(name.replace(/^#/, ""), "Channel name");
+    if (nameError) ctx.addIssue({ code: "custom", message: nameError });
+  }),
   visibility: z.enum(["public", "private"]).default("public"),
   description: z.string().trim().max(500).optional(),
   /**
@@ -138,6 +147,55 @@ export const agentCreateOperationSchema = lazySchema("agentCreateOperationSchema
     .describe('Cloud agent model id, only with hosting: "antiproton"; omit for the default. An id the cloud runtime does not offer is refused, and the refusal lists the offered ids.'),
   draftHint: draftHintSchema,
 }));
+
+/** How many channels an `agent:create_external` card may list for the new agent to join. */
+export const AGENT_CREATE_EXTERNAL_MAX_CHANNELS = 10;
+/** Who runs an `agent:create_external` card's new agent (`proposer` gets its login; `human` signs in themselves). */
+export const AGENT_CREATE_EXTERNAL_RUN_BY = ["proposer", "human"] as const;
+export type AgentCreateExternalRunBy = (typeof AGENT_CREATE_EXTERNAL_RUN_BY)[number];
+
+/**
+ * `agent:create_external` (#raft-architecture:#64, proposal v3) — an agent of
+ * this server proposes a new external agent (one that runs outside Raft's
+ * Computers: a deploy bot, a monitor, an agent on another platform, a test
+ * agent). A person with createAgents opens the external agent dialog from the
+ * card (open intent `create_external_agent`), may tighten it (rename, edit the
+ * description, drop channels, switch `runBy` from `proposer` to `human`), and
+ * confirms: one transaction creates the agent as "Connect external agent"
+ * does (POST /api/agents with `external: true`, the same seat, name and
+ * capacity checks), adds it to each listed channel the person may add members
+ * to (each channel's own add rule), and, with `runBy: "proposer"`, records a
+ * one-time login handoff to the proposing agent.
+ *
+ * `runBy: "proposer"` (the default): the proposing agent will run and control
+ * the new agent and gets its login. It claims the login with its own identity
+ * within EXTERNAL_AGENT_LOGIN_CLAIM_WINDOW_MS (externalAgentLoginHandoff.ts);
+ * the key is made at the claim, never before, and never travels in a message
+ * or card. `runBy: "human"`: a person signs it in on the machine that runs it.
+ *
+ * A new card type rather than a value on `agent:create`: an older web opens a
+ * hosted agent's dialog for an `agent:create` it does not fully know. Behind
+ * `agent_create_external_card_v0`; prepare also refuses it while the server
+ * has no seat for one more agent, and past
+ * AGENT_CREATE_EXTERNAL_MAX_PENDING_PER_AGENT open cards of the agent.
+ */
+export const agentCreateExternalOperationSchema = lazySchema("agentCreateExternalOperationSchema", () => z.object({
+  type: z.literal("agent:create_external"),
+  /** The same bounds as agent:create; the create route's name rules (taken, confusable) are checked at prepare and confirm. */
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(500).optional(),
+  runBy: z.enum(AGENT_CREATE_EXTERNAL_RUN_BY).default("proposer")
+    .describe('Who runs the new agent. "proposer" (default): you run and control it, and you get its login after the person confirms (claim it within 24 hours). "human": it runs somewhere else and a person signs it in there.'),
+  /**
+   * Channels the new agent joins when the person confirms. Handle (`#name`)
+   * or UUID; prepare resolves each and stores UUIDs. The person may join it
+   * only to those they may add members to.
+   */
+  channels: z.array(idOrHandleSchema).max(AGENT_CREATE_EXTERNAL_MAX_CHANNELS).optional()
+    .describe(`Channels the new agent joins when the person confirms, by name (#name), at most ${AGENT_CREATE_EXTERNAL_MAX_CHANNELS}. The person can drop any of them.`),
+  draftHint: draftHintSchema,
+}));
+export type AgentCreateExternalAction = z.infer<typeof agentCreateExternalOperationSchema>;
 
 /**
  * `channel:add_member` — agent prepares a list of humans and/or agents to add
@@ -337,6 +395,16 @@ export const integrationConnectMcpOperationSchema = lazySchema("integrationConne
   reason: z.literal("login_required"),
   /** The server config revision this was raised against, so a stale card is detectable. */
   revision: z.number().int().nonnegative(),
+  /**
+   * The one person the card asks for their own account (#wg-apps-ux:#49 item 4, design acct-10):
+   * "{agent} wants to use your {app} account". Set only by the server when it raises the card
+   * (agents can't prepare this type); absent on today's open card. Only this person may answer it
+   * (POST /api/mcp/account-requests/:messageId/use | decline), and once answered every viewer sees
+   * the same "answered", whatever the answer.
+   */
+  addressee: z.strictObject({ kind: z.literal("user"), userId: uuidSchema }).optional(),
+  /** With `addressee`: when the card stops taking an answer (set by the server; ACTION_CARD_EXPIRY_MS). */
+  expiresAt: z.iso.datetime().optional(),
   draftHint: draftHintSchema,
 }));
 
@@ -394,6 +462,76 @@ export const storedAgentMigrateActionSchema = lazySchema("storedAgentMigrateActi
 }));
 export type AgentMigrateAction = z.infer<typeof storedAgentMigrateActionSchema>;
 
+/**
+ * `agent:migrate_batch` — an agent (an ops agent) asks a person to move up to
+ * 10 agents to other Computers on one card (#wg-agent-migration:#31,
+ * docs/contracts/agent-migration-batch.md). Each move names its agent, the
+ * Computer it is on now (`from`) and the Computer to move it to (`to`), in the
+ * order they run. Prepare checks the whole list and refuses it on the first
+ * problem (BATCH_TOO_LARGE past 10, BATCH_DUPLICATE_AGENT,
+ * BATCH_SOURCE_MISMATCH, BATCH_AGENT_IN_OTHER_BATCH, ...), freezes it as the
+ * batch's manifest and stores ids only (storedAgentMigrateBatchActionSchema).
+ * The card's one button opens the confirm page (intent `migrate_agent_batch`),
+ * where a person sees every check run live and confirms once; the server
+ * then runs the moves one at a time. The agent gets no migration right: it
+ * can only prepare, or withdraw the card before anyone confirms it.
+ */
+/**
+ * A batch migration move's runtime check when the target could not confirm the
+ * agent's runtime is signed in there (nobody was asked, as at prepare): the
+ * card and the receipt show it as "not checked yet", never as a failure; the
+ * confirm page asks the target and blocks on it.
+ */
+export const TARGET_RUNTIME_UNVERIFIED = "TARGET_RUNTIME_UNVERIFIED";
+
+export const agentMigrateBatchOperationSchema = lazySchema("agentMigrateBatchOperationSchema", () => z.object({
+  type: z.literal("agent:migrate_batch"),
+  items: z.array(z.object({
+    agent: idOrHandleSchema.describe("The agent to move, by handle (@name)."),
+    from: idOrHandleSchema.describe("The Computer the agent is on now, by name."),
+    to: idOrHandleSchema.describe("The Computer to move it to, by name."),
+  })).min(1)
+    .describe("The moves, 1 to 10, in the order they run. Each agent once."),
+  // A batch card: 10 to 1440, default 60 (prepare refuses others with BATCH_INVALID).
+  expiresInMinutes: z.number().int().optional(),
+  // Shown to everyone who can see the card: `raft action prepare --help` says to keep secrets out of it.
+  draftHint: draftHintSchema,
+}));
+export type AgentMigrateBatchAgentAction = z.infer<typeof agentMigrateBatchOperationSchema>;
+
+/** A batch's state as its card shows it once confirmed (agent_migration_batches.state past pending). */
+export const AGENT_MIGRATION_BATCH_CARD_STATES = ["running", "completed", "stopped_on_failure", "cancelled"] as const;
+export type AgentMigrationBatchCardState = typeof AGENT_MIGRATION_BATCH_CARD_STATES[number];
+/** A move's state (agent_migration_batch_items.state). */
+export const AGENT_MIGRATION_BATCH_CARD_ITEM_STATES = ["pending", "running", "succeeded", "failed", "skipped"] as const;
+export type AgentMigrationBatchCardItemState = typeof AGENT_MIGRATION_BATCH_CARD_ITEM_STATES[number];
+
+/** A move's check when the card was prepared: a snapshot only, never what confirm goes by (it checks again). */
+export const AGENT_MIGRATE_BATCH_PRECHECK_MARKS = ["pass", "fail", "unknown"] as const;
+
+/**
+ * A stored `agent:migrate_batch` card's action: the batch it is the card of,
+ * its moves as ids (the manifest's, in order) with each move's check at
+ * prepare, when it expires, and the agent's note. The batch's own record
+ * (agent_migration_batches) is what confirm and the executor read; this is
+ * what the card shows.
+ */
+export const storedAgentMigrateBatchActionSchema = lazySchema("storedAgentMigrateBatchActionSchema", () => z.object({
+  type: z.literal("agent:migrate_batch"),
+  batchId: uuidSchema,
+  items: z.array(z.object({
+    agentId: uuidSchema,
+    sourceMachineId: uuidSchema,
+    targetMachineId: uuidSchema,
+    precheck: z.enum(AGENT_MIGRATE_BATCH_PRECHECK_MARKS).optional(),
+    /** The first failing check's code (the single move's: TARGET_COMPUTER_OFFLINE, MIGRATION_TARGET_DISK_FULL, ...). */
+    precheckCode: z.string().max(80).optional(),
+  })).min(1).max(10),
+  expiresAt: z.iso.datetime(),
+  draftHint: draftHintSchema,
+}));
+export type AgentMigrateBatchAction = z.infer<typeof storedAgentMigrateBatchActionSchema>;
+
 export { FEEDBACK_SUBMIT_MESSAGE_MAX_LENGTH, FEEDBACK_SUBMIT_TYPES } from "./feedbackSubmit";
 export type { FeedbackSubmitType } from "./feedbackSubmit";
 
@@ -437,18 +575,18 @@ export const PLAN_UPGRADE_EXTRA_FIELDS_MESSAGE =
 
 /** The validation error for a missing, empty or too long `reason` on a `plan:upgrade` card. */
 export const PLAN_UPGRADE_REASON_MESSAGE =
-  `plan:upgrade needs "reason": one plain sentence (up to ${PLAN_UPGRADE_REASON_MAX_LENGTH} characters) saying why this person needs Pro.`;
+  `plan:upgrade needs "reason": one plain sentence (up to ${PLAN_UPGRADE_REASON_MAX_LENGTH} characters) saying what this person was trying to do and what they can do without upgrading.`;
 
 /** The validation error for a `reason` still wrapped whole in `<…>`, like the hint's placeholder. */
 export const PLAN_UPGRADE_REASON_PLACEHOLDER_MESSAGE =
-  'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on why this person needs Pro.';
+  'plan:upgrade "reason" is still the placeholder: replace <…> with your own sentence on what this person was trying to do and what they can do without upgrading.';
 
 /**
  * `plan:upgrade` — an agent offers Pro to a person who needs it, usually
  * because they ran into a Free-plan limit. The card executes nothing: its
  * button opens the web's existing upgrade dialog for the card's server (an
  * owner pays there, anyone else messages an owner). Strict: `reason` (the
- * agent's one sentence on why, shown as plain text) and an optional `gate`
+ * agent's one sentence on what the person was trying to do, shown as plain text) and an optional `gate`
  * (the limit hit; Raft adds that limit's fact to the card; absent means
  * `general`). The server refuses to prepare it unless the server is on Free,
  * refuses it in a shared (joint) channel, answers a repeat for the same
@@ -466,7 +604,7 @@ export const planUpgradeOperationSchema = lazySchema("planUpgradeOperationSchema
     .refine((reason) => !isPlanUpgradeReasonPlaceholder(reason), { error: PLAN_UPGRADE_REASON_PLACEHOLDER_MESSAGE })
     // Scoped in its own words: the SDK's flattened card merges it with
     // integration:connect_mcp's `reason`.
-    .describe(`For plan:upgrade: one plain sentence (up to ${PLAN_UPGRADE_REASON_MAX_LENGTH} characters) saying why this person needs Pro, shown on the card as plain text (no markup; links are not clickable).`),
+    .describe(`For plan:upgrade: one plain sentence (up to ${PLAN_UPGRADE_REASON_MAX_LENGTH} characters) saying what this person was trying to do and what they can do without upgrading, shown on the card as plain text (no markup; links are not clickable).`),
   gate: z.enum(AGENT_UPGRADE_CARD_GATES).optional()
     .describe("The Free limit the person ran into, when there is one (history_30d: messages older than 30 days; uploads; shared channels; agent migration). Raft adds that limit's fact to the card. Leave it out (or `general`) when no specific limit applies."),
 }, {
@@ -480,6 +618,7 @@ function agentActionCardOperationSchemasStoredAsSent() {
   return [
     channelCreateOperationSchema,
     agentCreateOperationSchema,
+    agentCreateExternalOperationSchema,
     channelAddMemberOperationSchema,
     integrationApproveAgentLoginOperationSchema,
     integrationConnectMcpOperationSchema,
@@ -670,73 +809,6 @@ export const agentApproveCallOperationSchema = lazySchema("agentApproveCallOpera
 }));
 export type AgentApproveCallAction = z.infer<typeof agentApproveCallOperationSchema>;
 
-// ── Server-built cards: a personal assistant's owner actions ────────────────
-//
-// `assistant:owner_action` (#proj-assistant:#19): a personal assistant asked
-// to do something as its owner that is in its owner-action table at tier
-// `confirm` (services/assistantOwnerActions.ts). Raft builds the card from the
-// table entry and the parameters it resolved as the owner, and posts it as the
-// assistant's message in its DM with its owner; the assistant writes none of
-// the text. Only the owner may decide. Confirm runs the stored route as the
-// owner (their own session, the route's own handler); Decline runs nothing.
-
-/** The route a confirmed card runs, as admitted when the card was posted. */
-export const ASSISTANT_OWNER_ACTION_METHODS = ["POST", "PUT", "PATCH", "DELETE"] as const;
-export const ASSISTANT_OWNER_ACTION_TEXT_MAX = 1000;
-
-export const assistantOwnerActionOperationSchema = lazySchema("assistantOwnerActionOperationSchema", () => z.strictObject({
-  type: z.literal("assistant:owner_action"),
-  /** The personal assistant that asked (the card's requester). */
-  assistantAgentId: uuidSchema,
-  /** Its display name ("Ottie"), as the card names it. */
-  assistantName: z.string().min(1).max(120),
-  /** The only person who may decide. */
-  ownerUserId: uuidSchema,
-  /** The table entry (`key`) and its tool. */
-  actionKey: z.string().min(1).max(80),
-  tool: z.string().min(1).max(80),
-  /** What it does, Raft's text with names, lower case: "move Sage to build-box-1". */
-  phrase: z.string().min(1).max(200),
-  /** Its past form, for the confirmed event: "Moved Sage to build-box-1". */
-  done: z.string().min(1).max(200),
-  /** What confirming does, Raft's text with names. */
-  description: z.string().min(1).max(ASSISTANT_OWNER_ACTION_TEXT_MAX),
-  /**
-   * The same card as names the web shows in the viewer's language (actionCardMessages):
-   * an entry with its own copy says which, and the names that fill it. Absent on
-   * cards posted before views (and on an entry without its own copy): then the
-   * card shows `phrase` and `description` as they are.
-   */
-  view: z.discriminatedUnion("kind", [
-    z.strictObject({
-      kind: z.literal("moveAgent"),
-      agent: z.string().min(1).max(200),
-      from: z.string().min(1).max(200).nullable(),
-      to: z.string().min(1).max(200),
-    }),
-  ]).optional(),
-  /** The owner route Confirm runs, exactly as admitted (path with ids filled in, the route's own body). */
-  request: z.strictObject({
-    method: z.enum(ASSISTANT_OWNER_ACTION_METHODS),
-    path: z.string().min(1).max(600),
-    body: z.record(z.string(), z.unknown()),
-  }),
-  /** Same entry and same request: the same card (idempotency key, sha256 hex). */
-  paramsKey: z.string().regex(/^[0-9a-f]{64}$/),
-  /** The tool's arguments as the assistant named things ("@Sage"), for its events. */
-  args: z.record(z.string(), z.string()),
-  createdAt: z.iso.datetime(),
-  expiresAt: z.iso.datetime(),
-}));
-export type AssistantOwnerActionCardAction = z.infer<typeof assistantOwnerActionOperationSchema>;
-
-/** How an owner-action card ended, as names (the result's `line`). `failed.error` is the route's own text, in English. */
-export type AssistantOwnerActionResultLine =
-  | { kind: "declined" }
-  | { kind: "unknown" }
-  | { kind: "moveStarted"; agent: string; to: string; arrivalAt: string | null }
-  | { kind: "failed"; error: string };
-
 // ── Question cards: an agent asks a person (question-card spec) ──────────────
 //
 // `question:ask`: an agent's questions (single choice, multiple choice, free
@@ -788,7 +860,14 @@ export const QUESTION_ASK_LIMITS = {
   singleLineMaxLength: 500,
   /** One page a question at most: a page per question is the default. */
   pages: 4,
-  expiresInMinutes: { min: 5, max: 43_200, default: 10_080 },
+  /**
+   * How long a question card waits before its agent is told nobody answered
+   * (1 day by default; 7 days before #triage:#763). The expiry is soft: the
+   * card stays open and can still be answered after it, and a late answer
+   * reaches the agent as any answer does, until ACTION_CARD_EXPIRY_MS (30
+   * days) after it was created: then it ends as stored `expired`.
+   */
+  expiresInMinutes: { min: 5, max: 43_200, default: 1_440 },
   /**
    * How much of each answer the answered card shows, in code points, cut with
    * an ellipsis: the chosen options' labels and the person's own text
@@ -992,8 +1071,10 @@ const questionAskAgentShape = () => ({
  * `question:ask` — an agent asks a person (`to`: a handle, or "anyone" in a
  * channel; in a DM it may be left out) 1-4 questions on one card (QUESTION_ASK_LIMITS). `pages`
  * groups them into the sheet's pages (default: one question a page). It
- * expires after `expiresInMinutes`; only the agent that asked may withdraw
- * it. `ref` comes back with the answers.
+ * expires after `expiresInMinutes` (1 day by default), softly: its agent is
+ * told, and the card can still be answered (#triage:#763), up to 30 days
+ * after it was asked, when it ends `expired`. Only the agent
+ * that asked may withdraw it. `ref` comes back with the answers.
  */
 export const questionAskOperationSchema = lazySchema("questionAskOperationSchema", () => z.strictObject(questionAskAgentShape()).superRefine(checkQuestionAsk));
 
@@ -1017,7 +1098,7 @@ export type QuestionAskQuestion = z.infer<typeof questionAskQuestionSchema>;
 
 /** The card types an agent may prepare (the Agent API, CLI and SDK take these). */
 function agentActionCardOperationSchemas() {
-  return [...agentActionCardOperationSchemasStoredAsSent(), channelInviteExternalOperationSchema, agentMigrateOperationSchema, questionAskOperationSchema] as const;
+  return [...agentActionCardOperationSchemasStoredAsSent(), channelInviteExternalOperationSchema, agentMigrateOperationSchema, questionAskOperationSchema, agentMigrateBatchOperationSchema] as const;
 }
 
 export const actionCardActionSchema = lazySchema("actionCardActionSchema", () => z.discriminatedUnion("type", agentActionCardOperationSchemas()));
@@ -1030,12 +1111,13 @@ export const storedActionCardActionSchema = lazySchema("storedActionCardActionSc
   ...agentActionCardOperationSchemasStoredAsSent(),
   storedChannelInviteExternalActionSchema,
   storedAgentMigrateActionSchema,
+  storedAgentMigrateBatchActionSchema,
   seatsAddOperationSchema,
   agentApproveCallOperationSchema,
   storedQuestionAskActionSchema,
-  assistantOwnerActionOperationSchema,
-  // RFC 085: an agent prepares it (preparedRequestCard.ts), but what it stores is the server's.
-  preparedRequestActionSchema,
+  // RFC 085: an agent prepares it (preparedRequestCard.ts), but what it stores is the server's: one operation, or a
+  // plan of several (the same type, told apart by `plan`).
+  preparedRequestStoredActionSchema,
 ]));
 export type StoredActionCardAction = z.infer<typeof storedActionCardActionSchema>;
 export type StoredActionCardActionType = StoredActionCardAction["type"];
@@ -1073,6 +1155,7 @@ export interface ActionCardPresentation {
 const ACTION_CARD_ACTION_TYPE_KEYS = {
   "channel:create": true,
   "agent:create": true,
+  "agent:create_external": true,
   "channel:add_member": true,
   "integration:approve_agent_login": true,
   "integration:install_marketplace_app": true,
@@ -1084,6 +1167,7 @@ const ACTION_CARD_ACTION_TYPE_KEYS = {
   "plan:upgrade": true,
   "channel:invite_external": true,
   "agent:migrate": true,
+  "agent:migrate_batch": true,
   "question:ask": true,
 } satisfies Record<ActionCardActionType, true>;
 
@@ -1096,7 +1180,6 @@ export const STORED_ACTION_CARD_ACTION_TYPES: readonly StoredActionCardActionTyp
   ...ACTION_CARD_ACTION_TYPES,
   "seats:add",
   "agent:approve_call",
-  "assistant:owner_action",
   "request:prepare",
 ] satisfies StoredActionCardActionType[]);
 
@@ -1227,6 +1310,28 @@ export function buildActionCardPresentation(action: StoredActionCardAction): Act
         displayItems,
         riskLevel: "normal",
       };
+    case "agent:create_external":
+      // Created from the external agent dialog's own route (one transaction: the agent, its channels, its login
+      // handoff), never by a generic confirm.
+      return {
+        title: `Create external Agent @${action.name.replace(/^@/, "")}`,
+        confirmLabel: "Create Agent",
+        genericApprovalAllowed: false,
+        displayItems,
+        warning: action.runBy === "human"
+          ? "A person signs this agent in on the machine that runs it."
+          : "The agent that proposed this will run and control the new agent and will get its login.",
+        riskLevel: "elevated",
+      };
+    case "agent:migrate_batch":
+      // Confirmed on its confirm page (POST /api/agent-migration-batches/:id/confirm), never by a generic confirm.
+      return {
+        title: action.items.length === 1 ? "Move 1 agent to other computers" : `Move ${action.items.length} agents to other computers`,
+        confirmLabel: "Check and confirm",
+        genericApprovalAllowed: false,
+        displayItems,
+        riskLevel: "elevated",
+      };
     case "agent:migrate":
       // Started from the migration dialog (POST /api/agents/:id/migrate), never by a generic confirm.
       return {
@@ -1312,18 +1417,6 @@ export function buildActionCardPresentation(action: StoredActionCardAction): Act
           ...(action.request ? [{ key: "request", value: action.request }] : []),
           { key: "summary", value: action.summaryWithheld ? "Withheld" : clipPresentationValue(action.summary) },
           ...(action.expiresAt ? [{ key: "expiresAt", value: action.expiresAt }] : []),
-        ],
-        riskLevel: "elevated",
-      };
-    case "assistant:owner_action":
-      // Decided in its form (confirm or decline, no default), only by the owner.
-      return {
-        title: `${action.assistantName} wants to ${action.phrase} as you`,
-        confirmLabel: "Decide",
-        genericApprovalAllowed: false,
-        displayItems: [
-          { key: "What happens", value: clipPresentationValue(action.description) },
-          { key: "expiresAt", value: action.expiresAt },
         ],
         riskLevel: "elevated",
       };
@@ -1715,11 +1808,16 @@ export function formatInvalidActionCardFields(issues: readonly ActionCardActionI
 /**
  * `expired` ends a person-requested card (`seats:add`, a person's
  * `plan:upgrade`) without acting: no owner answered it within
- * `SEAT_REQUEST_TTL_MS`; and a `question:ask` card nobody answered by its
- * `expiresAt`. `withdrawn` (question cards): the agent that asked took it
+ * `SEAT_REQUEST_TTL_MS`; and a `question:ask` card that ended unanswered at
+ * its `expiresAt` before #triage:#763 (since then a question card's expiry
+ * is soft: it stays `prepared` and answerable past it, and its agent is told
+ * once; it ends `expired`, untold, ACTION_CARD_EXPIRY_MS after it was
+ * created). `withdrawn` (question cards, and the plain cards of
+ * PLAIN_ENDABLE_CARD_TYPES): the agent that asked took it
  * back while it was still `prepared` (POST
  * /agent-api/actions/:messageId/withdraw); `withdrawnAt` says when, and no
- * reply follows. `closed` (question cards): a person who may answer it closed
+ * reply follows. `closed` (question cards, and the plain cards, for which it
+ * is a no): a person who may answer (press) it closed
  * it without answering while it was still `prepared` (POST
  * /api/actions/:messageId/close); `closedAt` and `closedBy` say when and who,
  * and its agent is told in a reply. It is the stored state, and what an agent
@@ -1781,6 +1879,19 @@ export function isClosedActionCard(metadata: { state?: unknown; closedBy?: unkno
 }
 
 /**
+ * Whether a card is a `request:prepare` card its person declined, however it
+ * reached the reader: `declined` as stored, or `expired` as every client is
+ * served it (ACTION_CARD_STATES_SERVED_AS), told from an expiry by its
+ * result (`prepared-request`, outcome `declined`): only a decline writes it.
+ */
+export function isDeclinedActionCard(metadata: { state?: unknown; result?: unknown }): boolean {
+  if (metadata.state === "declined") return true;
+  const result = metadata.result as { kind?: unknown; outcome?: unknown } | null | undefined;
+  return metadata.state === ACTION_CARD_STATES_SERVED_AS.declined && typeof result === "object" && result !== null
+    && result.kind === "prepared-request" && result.outcome === "declined";
+}
+
+/**
  * Card metadata (or anything) with its state as an agent reads it: a closed
  * card as `closed`, the stored state, also where it comes from a payload
  * built for people's clients (a message read serves both). Every other state
@@ -1806,17 +1917,104 @@ export const ACTION_CARD_EXPIRED_ERROR_CODE = "ACTION_CARD_EXPIRED";
 
 /**
  * Types the 30-day rule leaves alone. They end by a deadline of their own:
- * `question:ask`, `agent:approve_call` and `assistant:owner_action` at their
- * `action.expiresAt`, `seats:add` at its `expiresAt`, a person's
+ * `question:ask` and `agent:approve_call` at their `action.expiresAt`, `seats:add` at its `expiresAt`, a person's
  * `plan:upgrade` SEAT_REQUEST_TTL_MS after it was asked; or by none: an
  * agent's `plan:upgrade` only opens the upgrade dialog, and nothing completes
  * it on the server.
  */
-export const ACTION_CARD_EXPIRY_EXEMPT_TYPES = ["question:ask", "agent:approve_call", "assistant:owner_action", "seats:add", "plan:upgrade"] as const;
+export const ACTION_CARD_EXPIRY_EXEMPT_TYPES = ["question:ask", "agent:approve_call", "seats:add", "plan:upgrade"] as const;
 
 export function isActionCardExpiryExempt(actionType: string): boolean {
   return (ACTION_CARD_EXPIRY_EXEMPT_TYPES as readonly string[]).includes(actionType);
 }
+
+/**
+ * The plain card types: an agent prepares the card, a person presses its
+ * button, and it runs with that person's permissions, with no lifecycle of
+ * its own besides that. Named one by one (Tenny: no "everything except"
+ * rule), and the one list both ends read, so they never drift: the agent
+ * that prepared such a card may withdraw it (`raft action withdraw`, ends
+ * `withdrawn`), and a person who may press it may close it instead (the
+ * `close` press, ends `closed`, which is a no for that request), each only
+ * while it is `prepared` and not held by a conversation move. A press on it
+ * after either end is refused 409 CARD_WITHDRAWN / CARD_CLOSED with the card
+ * (ACTION_CARD_ENDED_ERROR_CODES).
+ *
+ * Left out, each with a lifecycle of its own: `question:ask`,
+ * `request:prepare`, `agent:migrate_batch` (withdrawn by their own paths, in
+ * WITHDRAWABLE_CARD_TYPES); `channel:invite_external` (its Decline);
+ * `integration:approve_agent_login` (the face of a pending App access
+ * request, which ends on its own); `integration:connect_mcp` (an account
+ * card the server raises); `integration:update_app_registration` (disabled,
+ * nothing to press); `plan:upgrade` (only opens the upgrade dialog, or a
+ * person's own request), `seats:add` (a person's request to an owner) and
+ * `agent:approve_call` (a held call the server raises, with a deadline).
+ */
+export const PLAIN_ENDABLE_CARD_TYPES = [
+  "channel:create",
+  "agent:create",
+  "agent:create_external",
+  "channel:add_member",
+  "agent:migrate",
+  "integration:install_marketplace_app",
+  "integration:register_app",
+  "integration:recover_app_owner",
+  "feedback:submit",
+] as const satisfies readonly ActionCardActionType[];
+export type PlainEndableCardType = (typeof PLAIN_ENDABLE_CARD_TYPES)[number];
+
+/**
+ * Whether buildActionCardSpec puts Close in a plain card's actions row
+ * (withPlainCardClose in actionCardSpecBuilder.ts), and so whether agents
+ * are told a person may close their plain card (the prepare receipt, raft
+ * action prepare and withdraw help). Off until under 10% of 24h-active iOS and Android
+ * devices are on mobile < 1.35.0 (first with close.v1); turning it on is a
+ * one-line PR. Decision: Tenny, #triage:#790 msg=90c21496.
+ *
+ * Off, a person closes a plain card only through a client that offers it
+ * otherwise; the close route and its refusals stand either way.
+ */
+export const PLAIN_CARD_CLOSE_BUTTON_ENABLED: boolean = false;
+
+/** Whether a card of this type is a plain one its agent may withdraw and a person may close (PLAIN_ENDABLE_CARD_TYPES). */
+export function isPlainEndableCardType(actionType: unknown): actionType is PlainEndableCardType {
+  return typeof actionType === "string" && (PLAIN_ENDABLE_CARD_TYPES as readonly string[]).includes(actionType);
+}
+
+/**
+ * The card types `raft action withdraw` takes back (also what `raft action
+ * list` / `view` call withdrawable): the three with a withdraw of their own,
+ * and the plain ones (PLAIN_ENDABLE_CARD_TYPES).
+ */
+export const WITHDRAWABLE_CARD_TYPES = ["question:ask", "request:prepare", "agent:migrate_batch", ...PLAIN_ENDABLE_CARD_TYPES] as const;
+
+/**
+ * 409 on a press (execute, mark-executed, a feedback card's send) that finds
+ * a card other than a question card already ended without running: its agent
+ * withdrew it, or a person closed it. The body carries the card's metadata
+ * as served (`metadata`, as ALREADY_EXECUTED's), so a client redraws it; the
+ * `error` is a sentence a person reads, with no code or id in it. A question
+ * card keeps its own codes (QUESTION_CARD_ERROR_CODES).
+ */
+export const ACTION_CARD_ENDED_ERROR_CODES = { withdrawn: "CARD_WITHDRAWN", closed: "CARD_CLOSED" } as const;
+export const ACTION_CARD_ENDED_STATUS = 409;
+/** The `error` of CARD_WITHDRAWN and CARD_CLOSED: what a client shows when it shows the server's words. */
+export const ACTION_CARD_ENDED_MESSAGES = {
+  withdrawn: "The agent withdrew this card",
+  closed: "This card was closed",
+} as const;
+export interface ActionCardEndedBody {
+  error: string;
+  code: (typeof ACTION_CARD_ENDED_ERROR_CODES)[keyof typeof ACTION_CARD_ENDED_ERROR_CODES];
+  errorCode: (typeof ACTION_CARD_ENDED_ERROR_CODES)[keyof typeof ACTION_CARD_ENDED_ERROR_CODES];
+  metadata: ActionCardMetadata;
+}
+
+/**
+ * What an agent does once a person closed its plain card (PLAIN_ENDABLE_CARD_TYPES):
+ * said in the reply that tells it, and as the next step of a withdraw that finds it closed.
+ */
+export const PLAIN_CARD_CLOSED_NEXT_STEP = "Treat it as a no for this request: nothing ran. Don't prepare the same card again unless they ask for it.";
 
 /**
  * When a card stops being completable, as a read serves it
@@ -1885,7 +2083,8 @@ export interface ActionCardMetadata {
    *
    * A client's `now > expiresAt` only decides whether it shows the card's
    * buttons (and so opens no dialog for a card that ran out while the page
-   * was open). The server's refusal (409 ACTION_CARD_EXPIRED, or the type's
+   * was open); not on a question card, whose expiry is soft (#triage:#763):
+   * it is drawn Expired and stays answerable. The server's refusal (409 ACTION_CARD_EXPIRED, or the type's
    * own) is the only authority: no client treats its own clock as final.
    */
   expiresAt?: string;
@@ -1901,8 +2100,8 @@ export interface ActionCardMetadata {
   /**
    * Served only, never stored: whoever may answer this card may close it
    * without answering (POST /api/actions/:messageId/close); never the agent
-   * that asked, which reads the same card. True on a `prepared` question card
-   * not past its `expiresAt`; absent from a server that predates closing, and
+   * that asked, which reads the same card. True on a `prepared` question card,
+   * past its `expiresAt` too (soft expiry, #triage:#763); absent from a server that predates closing, and
    * on a card in any other state. Not per viewer: a card goes to a whole
    * channel in one payload, so a client shows the control to a viewer its own
    * access check lets answer; the server's check on close is the authority.
@@ -2007,6 +2206,9 @@ export const ACTION_CARD_ACTION_KEYS = {
   clientKey: "v2-keeps",
   clientName: "v2-keeps",
   scopes: "v2-keeps",
+  // agent:create_external (the App has no external agent dialog in v1; its card reads the plain row)
+  runBy: "v2-drops",
+  channels: "v2-drops",
   // agent:create
   hosting: "v2-drops",
   model: "v2-drops",
@@ -2041,6 +2243,9 @@ export const ACTION_CARD_ACTION_KEYS = {
   // channel:invite_external (the App has no external invite dialog in v1; its card reads the plain row).
   // Its count only: the addresses never travel with the message (storedChannelInviteExternalActionSchema).
   addresses: "v2-drops",
+  // agent:migrate_batch (the App's card reads the plain row; its button opens the web confirm page)
+  batchId: "v2-drops",
+  items: "v2-drops",
   // seats:add
   purpose: "v2-drops",
   seats: "v2-drops",
@@ -2063,17 +2268,6 @@ export const ACTION_CARD_ACTION_KEYS = {
   questions: "v2-drops",
   ref: "v2-drops",
   to: "v2-drops",
-  // assistant:owner_action
-  actionKey: "v2-drops",
-  args: "v2-drops",
-  assistantAgentId: "v2-drops",
-  assistantName: "v2-drops",
-  done: "v2-drops",
-  ownerUserId: "v2-drops",
-  paramsKey: "v2-drops",
-  phrase: "v2-drops",
-  tool: "v2-drops",
-  view: "v2-drops",
   // request:prepare (RFC 085)
   attempt: "v2-drops",
   body: "v2-drops",
@@ -2089,11 +2283,37 @@ export const ACTION_CARD_ACTION_KEYS = {
   route: "v2-drops",
   summaryModel: "v2-drops",
   template: "v2-drops",
+  // request:prepare plan cards (RFC 085 §9)
+  plan: "v2-drops",
 } as const satisfies Record<KeysOfUnion<StoredActionCardAction>, "v2-keeps" | "v2-drops">;
 
 export type ActionCardResult =
   | { kind: "channel"; id: string; name: string }
   | { kind: "agent"; id: string; name: string }
+  | {
+      /**
+       * An `agent:create_external` card a person confirmed: the agent made
+       * (`id`, `name`), who runs it (`runBy`, as confirmed: the person may
+       * have switched it to `human`), the channels it joined, and, with
+       * `runBy: "proposer"`, where its login handoff stands
+       * (EXTERNAL_AGENT_LOGIN_HANDOFF_STATES) and until when it may be
+       * claimed: the server rewrites the result when the proposer claims it,
+       * a person cancels it, or a claim finds it expired.
+       * `loginRefusal`: the last claim the server refused while the login
+       * still stood `waiting` (EXTERNAL_AGENT_LOGIN_CARD_REFUSALS: the
+       * confirmer lost access or signed out, the proposer left, the agent was
+       * deleted, the flag is off), and when; the card says why the handoff
+       * failed and what to do. Cleared by a later successful claim.
+       */
+      kind: "external-agent";
+      id: string;
+      name: string;
+      runBy: AgentCreateExternalRunBy;
+      channelIds: string[];
+      login?: ExternalAgentLoginHandoffState;
+      loginClaimExpiresAt?: string;
+      loginRefusal?: { code: ExternalAgentLoginClaimRefusal; at: string };
+    }
   | {
       /**
        * An `agent:migrate` card's migration started (the card is done then;
@@ -2104,6 +2324,18 @@ export type ActionCardResult =
       kind: "agent-migration";
       agentId: string;
       targetMachineId: string;
+    }
+  | {
+      /**
+       * An `agent:migrate_batch` card a person confirmed: the batch's state
+       * and each move's, in order, as the server last redrew the card
+       * (agentMigrationBatchCard.ts). Set and updated by the server only,
+       * never by a client's mark-executed.
+       */
+      kind: "agent-migration-batch";
+      batchId: string;
+      state: AgentMigrationBatchCardState;
+      items: Array<{ state: AgentMigrationBatchCardItemState; failureCode?: string }>;
     }
   | {
       /**
@@ -2247,29 +2479,6 @@ export type ActionCardResult =
     }
   | {
       /**
-       * How an `assistant:owner_action` card ended: the owner declined it
-       * (nothing ran), or confirmed it and the route answered `status`.
-       * `summary` is Raft's line about it (the route's own error when it
-       * failed), plain text.
-       */
-      kind: "assistant-owner-action";
-      decision: "confirmed" | "declined";
-      /** The route's HTTP status; null when declined. */
-      status: number | null;
-      ok: boolean;
-      /** Confirmed, but no answer came in time (it may have run): neither done nor failed. */
-      unknown?: boolean;
-      summary: string;
-      /**
-       * The same line as names, so a card with its own copy (the action's `view`) shows it in the viewer's
-       * language. Absent on results written before it, and on a card without a view: `summary` as it is.
-       * The assistant's event stays English either way.
-       */
-      line?: AssistantOwnerActionResultLine;
-      decidedAt: string;
-    }
-  | {
-      /**
        * A `question:ask` card's answers. The one exception to "submitted
        * values stay in submitted_input": the card exists to hand them to the
        * agent, so everyone who can see the card sees them (the form says so).
@@ -2303,6 +2512,8 @@ export type ActionCardResult =
       /** Who decided (confirmed or declined); null when nobody did. */
       decidedByUserId: string | null;
       decidedAt: string;
+      /** On `success`, what the route said beyond done (PREPARED_REQUEST_SUCCESS_NOTES); absent otherwise. */
+      note?: PreparedRequestSuccessNote;
     };
 
 /**
@@ -2311,8 +2522,8 @@ export type ActionCardResult =
  * The App keeps the keys its list for the result's kind names
  * (`CANONICAL_ACTION_CARD_RESULT_KEYS_BY_KIND`, App 1.16.1 and later) and
  * drops the rest from the V2 copy only; for a kind it does not list it keeps
- * only `kind`, so every other key of `agent-call-approval`,
- * `assistant-owner-action` and `question-answers` is `"v2-drops"`. App 1.16.0
+ * only `kind`, so every other key of `agent-call-approval`
+ * and `question-answers` is `"v2-drops"`. App 1.16.0
  * has one strict set for every kind instead (the `channel` / `agent` /
  * `channel-members` keys before `changed`): any other key fails the row's V2
  * conversion there. Its own card code still reads the plain row.
@@ -2325,7 +2536,13 @@ export const ACTION_CARD_RESULT_KEYS = {
   channel: { kind: "v2-keeps", id: "v2-keeps", name: "v2-keeps" },
   agent: { kind: "v2-keeps", id: "v2-keeps", name: "v2-keeps" },
   // An App that does not list this kind keeps `kind` only; its card reads the plain row.
+  "external-agent": {
+    kind: "v2-keeps", id: "v2-drops", name: "v2-drops", runBy: "v2-drops", channelIds: "v2-drops", login: "v2-drops", loginClaimExpiresAt: "v2-drops", loginRefusal: "v2-drops",
+  },
+  // An App that does not list this kind keeps `kind` only; its card reads the plain row.
   "agent-migration": { kind: "v2-keeps", agentId: "v2-drops", targetMachineId: "v2-drops" },
+  // As agent-migration: an App that does not list this kind keeps `kind` only; its card reads the plain row.
+  "agent-migration-batch": { kind: "v2-keeps", batchId: "v2-drops", state: "v2-drops", items: "v2-drops" },
   // As agent-migration: an App that does not list this kind keeps `kind` only.
   "external-invites": { kind: "v2-keeps", channelId: "v2-drops", addresses: "v2-drops" },
   "channel-members": {
@@ -2389,16 +2606,6 @@ export const ACTION_CARD_RESULT_KEYS = {
     decidedAt: "v2-drops",
     outcome: "v2-drops",
   },
-  "assistant-owner-action": {
-    kind: "v2-keeps",
-    decision: "v2-drops",
-    status: "v2-drops",
-    ok: "v2-drops",
-    unknown: "v2-drops",
-    summary: "v2-drops",
-    line: "v2-drops",
-    decidedAt: "v2-drops",
-  },
   "question-answers": {
     kind: "v2-keeps",
     ref: "v2-drops",
@@ -2413,6 +2620,7 @@ export const ACTION_CARD_RESULT_KEYS = {
     attempt: "v2-drops",
     decidedByUserId: "v2-drops",
     decidedAt: "v2-drops",
+    note: "v2-drops",
   },
 } as const satisfies {
   [Kind in ActionCardResult["kind"]]: Record<KeysOfUnion<Extract<ActionCardResult, { kind: Kind }>>, "v2-keeps" | "v2-drops">;

@@ -5,8 +5,8 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { and, desc, eq } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { agents, featureFlags, oauthAccessTokens, servers, oauthClientInstalls, serverMembers, serverSsoConnections, serverSsoDomains, sessionFamilies, ssoIdentities, users } from "../db/schema";
-import { PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { featureFlags, oauthAccessTokens, servers, oauthClientInstalls, serverMembers, serverSsoConnections, serverSsoDomains, sessionFamilies, ssoIdentities, users } from "../db/schema";
+import { SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { createServer } from "../services/serverService";
 import { createAgent } from "../services/agentService";
 import { mintAgentCredential } from "../services/agentCredentialService";
@@ -278,7 +278,7 @@ test("require SSO: a device or app login approved from an SSO session inherits i
   assert.deepEqual(await facts(foreign.familyId), { connectionId: null, at: null });
 });
 
-test("require SSO: Agents, Computers and App bots use their own credentials and never meet it; an assistant acts as its owner and is held to the owner's (docs/development/sso.md)", async ({ app }) => {
+test("require SSO: Agents, Computers and App bots use their own credentials and never meet it (docs/development/sso.md)", async ({ app }) => {
   const s = await setup(app.baseUrl);
   // An admin (still managed: only owners are exempt) may attach a Computer and add an App's bot.
   await getDb().update(serverMembers).set({ role: "admin" }).where(and(eq(serverMembers.serverId, s.server.id), eq(serverMembers.userId, s.alice.id)));
@@ -287,11 +287,6 @@ test("require SSO: Agents, Computers and App bots use their own credentials and 
   const agent = await createAgent(s.server.id, `alice-agent-${randomUUID().slice(0, 6)}`, { runtime: "external", model: "external", creatorType: "user", creatorId: s.alice.id });
   const agentKey = (await mintAgentCredential({ agentId: agent.id, scopes: ["read", "send"], issuedVia: "human", createdByUserId: s.alice.id, name: "sso" })).apiKey;
   assert.match(agentKey, /^sk_agent_/u);
-  // Her assistant's key: it acts as her, so her organization's rule holds it too.
-  await setFlag(PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, true);
-  const assistant = await createAgent(s.server.id, "assistant", { runtime: "external", model: "external", kind: "personal_assistant" });
-  await getDb().update(agents).set({ assistantOwnerUserId: s.alice.id }).where(eq(agents.id, assistant.id));
-  const assistantKey = (await mintAgentCredential({ agentId: assistant.id, scopes: ["read", "send"], issuedVia: "human", createdByUserId: s.alice.id, name: "sso" })).apiKey;
   // Her Computer's key.
   const computer = await attachComputer({ userId: s.alice.id, serverSlug: s.server.slug, name: "alice-laptop" });
   assert.ok(computer.ok, JSON.stringify(computer));
@@ -320,14 +315,9 @@ test("require SSO: Agents, Computers and App bots use their own credentials and 
     ["Computer key", async () => (await call("/internal/computer/self", computer.apiKey)).status],
     ["App bot key", async () => (await call("/internal/agent-api/", botKey)).status],
   ];
-  const asAssistant: Array<[string, () => Promise<Response>]> = [
-    ["assistant on the agent API", () => call("/internal/agent-api/", assistantKey)],
-    ["assistant on her own route", () => fetch(`${app.baseUrl}/api/notification-levels`, { headers: { Authorization: `Bearer ${assistantKey}`, "X-Server-Id": s.server.id } })],
-  ];
 
   assert.equal((await s.inServer(s.aliceToken)).status, 200, "not required yet");
   for (const [label, status] of credentials) assert.equal(await status(), 200, `${label}, not required yet`);
-  for (const [label, request] of asAssistant) assert.equal((await request()).status, 200, `${label}, not required yet`);
 
   const turnedOn = await s.rules(s.ownerToken, { required: true, sessionMaxAgeDays: 7 });
   assert.equal(turnedOn.status, 200, await turnedOn.text());
@@ -337,19 +327,4 @@ test("require SSO: Agents, Computers and App bots use their own credentials and 
   assert.equal(blocked.status, 403, "control: her own password session is refused");
   assert.equal(((await blocked.json()) as { code: string }).code, "SSO_REQUIRED");
   for (const [label, status] of credentials) assert.equal(await status(), 200, `${label}, required`);
-  for (const [label, request] of asAssistant) {
-    const refused = await request();
-    assert.equal(refused.status, 403, `${label}: her only session is a password one`);
-    assert.equal(((await refused.json()) as { code: string }).code, "assistant_owner_sso_required", label);
-  }
-
-  // She signs in with SSO: her assistant may act for her again, until that sign-in passes the max age.
-  await login(app.baseUrl, s.alice.email);
-  const family = await markSsoSession(s.alice.id, s.connection.id, new Date());
-  for (const [label, request] of asAssistant) assert.equal((await request()).status, 200, `${label}, she signed in with SSO`);
-  // She signs out (the session family revoked): her assistant stops with it.
-  await getDb().update(sessionFamilies).set({ revokedAt: new Date() }).where(eq(sessionFamilies.id, family));
-  for (const [label, request] of asAssistant) assert.equal((await request()).status, 403, `${label}, she signed out`);
-  await getDb().update(sessionFamilies).set({ revokedAt: null, ssoAuthenticatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000) }).where(eq(sessionFamilies.id, family));
-  for (const [label, request] of asAssistant) assert.equal((await request()).status, 403, `${label}, her SSO sign-in is past the max age`);
 });

@@ -66,11 +66,11 @@ export const knowledgeSearchCommand = defineCommand(
         description: "Optional search scope. Currently supports: recipes",
       },
       {
-        flags: "--intent <text>",
+        flags: "--intent <text>", mayHoldLines: true,
         description: "Required: what the user ultimately wants to accomplish with Raft (12-500 chars)",
       },
       {
-        flags: "--reason <text>",
+        flags: "--reason <text>", mayHoldLines: true,
         description: "Required: why Manual is needed at this point (12-500 chars)",
       },
       {

@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { eq } from "drizzle-orm";
 import pg from "pg";
 
@@ -189,7 +188,7 @@ for (const concurrentCreate of [false, true]) test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const setupUrl = databaseUrlFor(REAL_PG_URL, databaseName, "slack-oauth-real-pg-setup");
       const setupPool = new pg.Pool({ connectionString: setupUrl, max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
 
       const serviceUrl = databaseUrlFor(REAL_PG_URL, databaseName, "slack-oauth-real-pg-completion");
@@ -310,7 +309,7 @@ for (const { operation, churn } of [
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const setupUrl = databaseUrlFor(REAL_PG_URL, databaseName, "oauth-race-setup");
       const pool = new pg.Pool({ connectionString: setupUrl, max: 2 });
-      await migrate(drizzle(pool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(pool, MIGRATIONS_FOLDER);
       await pool.end();
       await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName, "oauth-race-service"));
       opened = true;

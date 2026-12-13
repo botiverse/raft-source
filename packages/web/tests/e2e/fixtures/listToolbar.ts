@@ -162,11 +162,13 @@ export async function expectKeyboardReadingOrder(page: Page, frame: Locator) {
   // moves under the keys, so positions read at different moments don't compare.
   const names: string[] = [];
   for (let step = 0; step < 24; step += 1) {
-    const before = await page.evaluate(() => {
+    const before = await page.evaluate((first) => {
       const element = document.activeElement as HTMLElement;
-      (window as unknown as { __listToolbarPrevious?: HTMLElement }).__listToolbarPrevious = element;
+      const walk = window as unknown as { __listToolbarPrevious?: HTMLElement; __listToolbarFirst?: HTMLElement };
+      walk.__listToolbarPrevious = element;
+      if (first) walk.__listToolbarFirst = element;
       return element.getAttribute("aria-label") || element.textContent?.trim() || element.tagName;
-    });
+    }, step === 0);
     if (names.includes(before) && names.length > 1) break;
     names.push(before);
     await page.keyboard.press("ArrowRight");
@@ -184,10 +186,11 @@ export async function expectKeyboardReadingOrder(page: Page, frame: Locator) {
     if (order === "stayed") break;
     if (order !== "after") {
       // Base UI's toolbar loops: back to the first control on screen ends the walk; anything else is out of order.
-      const loopedToStart = names.length >= 2 && order.startsWith("before") && (await page.evaluate((first) => {
-        const element = document.activeElement as HTMLElement;
-        return (element.getAttribute("aria-label") || element.textContent?.trim() || element.tagName) === first;
-      }, names[0]!));
+      // The same element, not the same name: a name can change under the keys (a scope segment's count arriving).
+      const loopedToStart = names.length >= 2 && order.startsWith("before") && (await page.evaluate(() => {
+        const walk = window as unknown as { __listToolbarFirst?: HTMLElement };
+        return document.activeElement === walk.__listToolbarFirst;
+      }));
       expect(loopedToStart, `reading order after ${before}: ${order}`).toBe(true);
       break;
     }
@@ -195,4 +198,34 @@ export async function expectKeyboardReadingOrder(page: Page, frame: Locator) {
   expect(names.length, "the arrow keys reach more than one control").toBeGreaterThan(1);
   await page.keyboard.press("Tab");
   expect(await inToolbar(), "one Tab stop: the next Tab leaves the toolbar").toBe(false);
+}
+
+/**
+ * An applied filter of several values (a TagFilter) in a FitToolbar: its
+ * trigger and its clear × are toolbar items, so the toolbar stays one Tab
+ * stop and Right goes trigger → clear × → the next item; its tags' × are for
+ * a pointer (tabIndex -1), never a stop. The clear × names its filter.
+ */
+export async function expectAppliedTagFilterArrowOrder(
+  page: Page,
+  frame: Locator,
+  filter: { testId: string; clearName: string; nextName: string },
+) {
+  await settled(frame.locator("[data-slot=fit-toolbar]"));
+  const group = frame.getByTestId(filter.testId);
+  await expect(group, `${filter.testId} is applied`).toHaveAttribute("data-has-value", "");
+  for (const remove of await group.locator("[data-slot=tag-filter-tag] [aria-label]").all()) {
+    await expect(remove, "a tag's × is for a pointer").toHaveAttribute("tabindex", "-1");
+  }
+  const trigger = frame.getByTestId(`${filter.testId}-trigger`);
+  await trigger.focus();
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(group.getByRole("button", { name: filter.clearName }), "Right from the trigger: its clear ×").toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  const next = await page.evaluate(() => {
+    const element = document.activeElement as HTMLElement;
+    return element.getAttribute("aria-label") || element.textContent?.trim() || element.tagName;
+  });
+  expect(next, "Right from the clear ×: the next filter").toBe(filter.nextName);
 }

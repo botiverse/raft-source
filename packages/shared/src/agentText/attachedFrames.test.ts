@@ -1,10 +1,12 @@
 // #wg-ax:#90, #wg-ax:#91: readers accept the new writing of a message's
 // description, attachments, task and reply hint (attached frames under the
 // body) beside today's (on the message line). The header's `frames=1` alone
-// says which writing a message is in. No writer prints the new one yet.
+// says which writing a message is in. The writers print the new one
+// (RAFT_MESSAGE_FRAMES_WRITING is on; attachedFramesWrite.test.ts).
 import assert from "node:assert/strict";
 
 import {
+  emptyRaftAttached,
   formatRaftFrameContentLine,
   formatRaftFrameHeader,
   isRaftFrameHandle,
@@ -127,7 +129,7 @@ test("frames belong to the message above them, up to the next message, a blank l
   assert.deepEqual(first.attached, ATTACHED_NEW_EXAMPLE_READ);
   assert.equal(text.slice(first.start, first.end), ATTACHED_NEW_EXAMPLE);
   assert.equal(last.body, "second");
-  assert.deepEqual(last.attached, { about: null, attachments: [{ id: "cd34ef56", filename: "b.png" }], tasks: [], replyRef: null, values: [], skipped: [] });
+  assert.deepEqual(last.attached, { ...emptyRaftAttached(), attachments: [{ id: "cd34ef56", filename: "b.png" }], tasks: [], replyRef: null, values: [], skipped: [] });
   // A reply sentence alone (a task conversation's message with nothing else attached).
   const alone = onlyMessage(`${second}\nReply: raft task reply "#c:#7"`);
   assert.equal(alone.body, "second");
@@ -169,7 +171,7 @@ test("a frame of a kind this build doesn't know is skipped with its content; a v
   assert.deepEqual(message.attached, { ...ATTACHED_NEW_EXAMPLE_READ, values: [{ key: "assignee", text: "@two words" }], skipped: ["future"] });
   // A known kind without a field it needs gives nothing either, and its content is not another frame's.
   const lines = ["[raft attachment id=not-an-id]", "│ a.png", "[raft task ref=#c:#7]", "[raft task ref=#c:#7 status=In-Progress]", "[raft about who=@bob by=admin]", "│ not self-written", "[raft attachment id=ab12cd34]"];
-  assert.deepEqual(readRaftAttached(lines, 0, { sender: "@bob" })!.attached, { about: null, attachments: [], tasks: [], replyRef: null, values: [], skipped: ["attachment", "task", "task", "about", "attachment"] });
+  assert.deepEqual(readRaftAttached(lines, 0, { sender: "@bob" })!.attached, { ...emptyRaftAttached(), attachments: [], tasks: [], replyRef: null, values: [], skipped: ["attachment", "task", "task", "about", "attachment"] });
 });
 
 test("every task frame under a message is read; a second description is not", () => {
@@ -204,7 +206,7 @@ test("a sentence is taken by its label, whatever form its hint has; the task ref
   const run = readRaftAttached(lines, 0, { sender: null })!;
   assert.equal(run.end, 8);
   assert.deepEqual(run.units, [{ start: 0, end: 3 }, { start: 3, end: 6 }, { start: 6, end: 7 }, { start: 7, end: 8 }]);
-  assert.deepEqual(run.attached, { about: null, attachments: [{ id: "ab12cd34", filename: "a.png" }], tasks: [{ ref: "#c:#7", status: "todo", assignee: null }], replyRef: null, values: [], skipped: ["attachment"] });
+  assert.deepEqual(run.attached, { ...emptyRaftAttached(), attachments: [{ id: "ab12cd34", filename: "a.png" }], tasks: [{ ref: "#c:#7", status: "todo", assignee: null }], replyRef: null, values: [], skipped: ["attachment"] });
   // A label alone starts no run, and `Download:` follows an attachment frame only.
   for (const line of ["Reply: tasks_reply({})", "Reply: not the sentence", "Download: raft attachment view --id ab12cd34 --output <path>"]) {
     assert.equal(startsRaftAttached(line), false, line);

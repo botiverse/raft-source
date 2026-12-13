@@ -26,3 +26,26 @@ export function agentLoungeSlug(agentName: string, agentId: string, idChars = 4)
 export function isAgentLoungeSlug(name: string): boolean {
   return name.trim().toLowerCase().startsWith(AGENT_LOUNGE_SLUG_PREFIX);
 }
+
+/**
+ * What a channel reference says when the channel is an Agent Lounge
+ * (#triage:#789): every surface shows a lounge as "{name}'s Lounge" /
+ * "{name} 的会客厅", never its slug (the `_lounge-…` form above, or a legacy
+ * `<agent>-lounge` name), so the server says whose lounge it is beside the
+ * channel's name and clients need not know the lounge mapping.
+ *
+ * Sent as an optional `loungeAgent` field (beside `loungeAgentId` where a
+ * payload has that), additive: present only when the channel is a lounge;
+ * absent for any other channel, and from servers before it (fall back to
+ * what the client knows, else the channel's name).
+ * - `id`: the lounge's agent; null once the agent row is gone (the channel
+ *   stays a lounge with no agent: show a bare "Lounge").
+ * - `name`: its handle; `displayName` its display name (null when it has
+ *   none). Show `displayName || name`. A soft-deleted agent keeps its last
+ *   names; both are null when `id` is.
+ */
+export interface ChannelLoungeAgent {
+  id: string | null;
+  name: string | null;
+  displayName: string | null;
+}

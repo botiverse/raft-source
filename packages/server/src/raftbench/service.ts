@@ -86,7 +86,60 @@ export async function assertLiveSources(config: Config, agentId: string): Promis
   return withTraceChildSpan("server.raftbench.thread_sources", { surface: "server", kind: "internal", attrs: { root_count: sources.length } },
     () => includeThreadSources(sources, config.serverId, config.configuredByUserId, agentId));
 }
-async function ownedRun(tx: DatabaseTransaction, serverId: string, agentId: string, runId?: string) {
+
+/** The config fields assertLiveSources reads. */
+type SourceScope = Pick<Config, "serverId" | "enabled" | "agentId" | "configuredByUserId" | "channelIds">;
+function sameSourceScope(a: SourceScope, b: SourceScope): boolean {
+  return a.serverId === b.serverId && a.enabled === b.enabled && a.agentId === b.agentId && a.configuredByUserId === b.configuredByUserId &&
+    a.channelIds.length === b.channelIds.length && a.channelIds.every((id, index) => id === b.channelIds[index]);
+}
+/** The locked config no longer has the scope that was checked: check again. */
+class SourceScopeChanged extends Error {}
+/** The outcome of assertLiveSources for one config, kept to be thrown or used where the check used to run. */
+export type CheckedSources = { scope: SourceScope; outcome: { sources: AnalysisSource[] } | { error: RaftbenchError } } | null;
+const SOURCE_CHECK_ATTEMPTS = 3;
+
+/**
+ * Runs the source check before `work` opens its locking transaction. The check
+ * makes several queries per channel; run inside the transaction, it kept the
+ * config/run FOR UPDATE locks and a pool connection for 10–75 s under staging
+ * load (#proj-deploy:#64). Nothing it reads was locked there either, so only
+ * the config needs re-checking: `checkedSources` accepts the result under the
+ * lock only if the fields the check read are unchanged, and otherwise the whole
+ * attempt runs again. `agentId` null checks for the config's own agent.
+ */
+export async function withSourcesCheckedFirst<T>(serverId: string, agentId: string | null, work: (checked: CheckedSources) => Promise<T>): Promise<T> {
+  requirePilot(serverId);
+  for (let attempt = 1; ; attempt++) {
+    const [config] = await getDb().select().from(raftbenchConfigs).where(eq(raftbenchConfigs.serverId, serverId));
+    const owner = agentId ?? config?.agentId;
+    let checked: CheckedSources = null;
+    if (config && owner && config.agentId === owner) {
+      try {
+        const sources = await withTraceChildSpan("server.raftbench.authorize_sources", { surface: "server", kind: "internal" }, () => assertLiveSources(config, owner));
+        checked = { scope: config, outcome: { sources } };
+      } catch (error) {
+        if (!(error instanceof RaftbenchError)) throw error;
+        checked = { scope: config, outcome: { error } };
+      }
+    }
+    try {
+      return await work(checked);
+    } catch (error) {
+      if (!(error instanceof SourceScopeChanged)) throw error;
+      if (attempt >= SOURCE_CHECK_ATTEMPTS) fail(409, "raftbench_revision_conflict", "The settings changed while this request was being checked.", "Read context again and use its current run ID and revision.");
+    }
+  }
+}
+
+/** Under the config lock, at the point the check used to run: its result, or its error. */
+export function checkedSources(checked: CheckedSources, locked: Config, agentId: string): AnalysisSource[] {
+  if (!checked || locked.agentId !== agentId || !sameSourceScope(checked.scope, locked)) throw new SourceScopeChanged();
+  if ("error" in checked.outcome) throw checked.outcome.error;
+  return checked.outcome.sources;
+}
+
+async function ownedRun(tx: DatabaseTransaction, serverId: string, agentId: string, checked: CheckedSources, runId?: string) {
   requirePilot(serverId);
   const [config] = await tx.select().from(raftbenchConfigs).where(eq(raftbenchConfigs.serverId, serverId)).for("update");
   const [run] = await tx.select().from(raftbenchLatestRuns).where(eq(raftbenchLatestRuns.serverId, serverId)).for("update");
@@ -102,15 +155,15 @@ async function ownedRun(tx: DatabaseTransaction, serverId: string, agentId: stri
   const flag = await evaluateFeatureFlag({ key: RAFTBENCH_OVERVIEW_FEATURE_FLAG_KEY, serverId, userId: config.configuredByUserId }, tx);
   if (!flag.enabled) fail(409, "raftbench_disabled", "RaftBench was disabled for this server.", "Stop this run. Ask the administrator to review enrollment before reading context again.");
   if (config.revision !== run.revision) fail(409, "raftbench_revision_conflict", "The configuration revision changed.", "Read context again and use its current run ID and revision.");
-  const sources = await withTraceChildSpan("server.raftbench.authorize_sources", { surface: "server", kind: "internal" }, () => assertLiveSources(config, agentId));
+  const sources = checkedSources(checked, config, agentId);
   if (!await sourceVersionsLive(tx, run, sources, true)) fail(409, "raftbench_source_unavailable", "A message used by this run changed or was deleted. The old result cannot be accepted.", "Stop this run and wait for a new assignment with refreshed source material.");
   return { config, run, sources };
 }
 
 /** Read-only semantics: replaying the same cursor never counts source references twice. */
 export async function readContext(serverId: string, agentId: string, query: { runId?: string; cursor?: string }) {
-  const { context, progress } = await getDb().transaction(async tx => {
-    const { run, sources } = await withTraceChildSpan("server.raftbench.owned_run", { surface: "server", kind: "internal" }, () => ownedRun(tx, serverId, agentId, query.runId));
+  const { context, progress } = await withSourcesCheckedFirst(serverId, agentId, checked => getDb().transaction(async tx => {
+    const { run, sources } = await withTraceChildSpan("server.raftbench.owned_run", { surface: "server", kind: "internal" }, () => ownedRun(tx, serverId, agentId, checked, query.runId));
     if (run.status === "failed") fail(409, "raftbench_run_finished", "This run ended before a result was accepted.", "Stop this run and wait for a new assignment.");
     if (run.submissionHash) fail(409, "raftbench_run_finished", "A result has already been accepted for this run.", "Do not restart its read loop. Retry only the identical submit request to recover its receipt, or wait for a new assigned run.");
     let after = run.startAfterSeq;
@@ -165,15 +218,15 @@ export async function readContext(serverId: string, agentId: string, query: { ru
         page_after_seq: after, page_next_seq: last, next_seq: nextRun.nextSeq,
         page_count: refs.length, fetched_count: fetched.length, exhausted, stop_reason: stopReason },
     };
-  });
+  }));
   // Emit only after the progress transaction commits; never include source text or refs.
   recordTraceEvent("raftbench.read_progress", progress);
   return context;
 }
 
 export async function submitReport(serverId: string, agentId: string, report: RaftbenchReport) {
-  const result = await getDb().transaction(async tx => {
-    const { run, config, sources } = await ownedRun(tx, serverId, agentId, report.runId);
+  const result = await withSourcesCheckedFirst(serverId, agentId, checked => getDb().transaction(async tx => {
+    const { run, config, sources } = await ownedRun(tx, serverId, agentId, checked, report.runId);
     if (run.revision !== report.revision) fail(409, "raftbench_revision_conflict", "This result uses an old revision.", "Read context again; regenerate the result using its current run ID and revision.");
     const hash = createHash("sha256").update(JSON.stringify(report)).digest("hex");
     if (run.submissionHash) {
@@ -192,7 +245,7 @@ export async function submitReport(serverId: string, agentId: string, report: Ra
     if (!report.failure) await accumulateReport(tx, config, run, sources, safeReport);
     await tx.update(raftbenchLatestRuns).set({ report: safeReport, submissionHash: hash, receiptId, status: report.failure ? "failed" : report.status === "complete" ? "ready" : "partial", failureReason: report.failure ? safeReport.reason : null, updatedAt: currentDate() }).where(eq(raftbenchLatestRuns.serverId, serverId));
     return { runId: run.runId, revision: run.revision, status: report.status, receiptId, coverage: runCoverage(run) };
-  });
+  }));
   recordTraceEvent("raftbench.report_accepted", { run_id: result.runId, revision: result.revision,
     receipt_id: result.receiptId, report_status: result.status, failure: report.failure === true });
   return result;

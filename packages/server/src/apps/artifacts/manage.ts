@@ -17,15 +17,11 @@
 // 2. the actor may widen it (else forbidden);
 // 3. `public` only by a person (else forbidden), so no agent route can;
 // 4. the home only grows, conversation → server → public (else not_wider);
-// 5. an agent only for what the person who manages it (platform/visibility
-//    agentManagerOf) could move on the web now (decided 2026-10-27): that
-//    person sees it (canViewArtifacts as them in the Artifact's server) and
-//    may widen it (mayManageArtifact: so not a guest, nor one who left).
-//    Moving shows its pages and comments to more people, so a person who
-//    sees what it would show and may show it stands behind it. Else
-//    forbidden, `agentMove` saying why (`no_manager`, `manager_cannot_see`,
-//    `manager_cannot_move`). Under the same lock, so a home or role change
-//    can't slip between the check and the move. deleteArtifact has no such
+// 5. an agent only when the move leaves the audience unchanged
+//    (homeMatchesServerAudience): an agent has no person who manages it
+//    (decided 2026-10-27), so a move that shows it to more people is
+//    forbidden, `agentMove` saying why (`no_manager`). Under the same lock,
+//    so a home or role change can't slip between the check and the move. deleteArtifact has no such
 //    check (decided): deleting narrows who sees it, never widens, and an
 //    author may delete their own on the web too;
 // 6. no live Artifact of the larger home has its name (else name_taken);
@@ -47,8 +43,7 @@
 // (narrowingTarget; previewNarrowing runs it without the lock):
 // 1. the actor sees it now (else not_visible);
 // 2. the actor may widen it (mayManageArtifact "widen": no guest) and is a
-//    person (an agent, a delegated actor: forbidden; no agent route
-//    narrows);
+//    person (an agent: forbidden; no agent route narrows);
 // 3. `to` is smaller than its home (else not_narrower);
 // 4. a conversation: the original one (else not_original_home, naming it
 //    only as shownOriginalHome would to this actor: null when there is none,
@@ -128,7 +123,7 @@ import { clearChannelAnnouncementsOf } from "../../platform/channelAnnouncements
 import { conversationGuestAccess, isConversationMember, topLevelConversationOf } from "../../platform/conversations";
 import { getDb, type DatabaseExecutor } from "../../platform/db";
 import { deleteObjectFileBytes, deleteObjectFiles } from "../../platform/objectFiles";
-import { agentManagerOf, assertNeverViewActor, canManageObject, canManageObjectActionsWithStanding, homeMatchesServerAudience, homeOf, type HomedObjectManagement, type ServerViewActor, type ViewActor } from "../../platform/visibility";
+import { assertNeverViewActor, canManageObject, canManageObjectActionsWithStanding, homeMatchesServerAudience, homeOf, type HomedObjectManagement, type ServerViewActor, type ViewActor } from "../../platform/visibility";
 import { forgetArtifactActivity, forgetArtifactActivityOfThoseWhoLost } from "./activity";
 import { forgetArtifactWatchers } from "./live";
 import {
@@ -239,34 +234,14 @@ class Refused extends Error {
 
 const homeFacts = (item: Pick<ArtifactItemRow, "homeKind" | "homeChannelId">) => ({ home_kind: item.homeKind, home_channel_id: item.homeChannelId });
 
-/**
- * Who manages an Artifact as `actor`: a person or an agent. An assistant
- * acting for its owner (RFC 080 `delegated`) manages none yet
- * (visibilityService serverStanding): null.
- */
-function managerKind(actor: ViewActor): "person" | "agent" | null {
+/** Who manages an Artifact as `actor`: a person or an agent. */
+function managerKind(actor: ViewActor): "person" | "agent" {
   switch (actor.type) {
     case "user": return "person";
     case "agent": return "agent";
-    case "delegated": return null;
     default: return assertNeverViewActor(actor);
   }
 }
-
-/** `actor` itself when it may manage an Artifact at all (a person or an agent); null for a delegated actor (managerKind). */
-function managingActor(actor: ViewActor): ServerViewActor | null {
-  switch (actor.type) {
-    case "user":
-    case "agent":
-      return actor;
-    case "delegated":
-      return null;
-    default:
-      return assertNeverViewActor(actor);
-  }
-}
-
-const DELEGATED_MANAGES_NONE: ArtifactManageRefusal = { kind: "forbidden", reason: "An assistant acting for its owner can't move, delete or rename an artifact: ask the owner to do it themselves." };
 
 const MAY_NOT_MOVE: ArtifactManageRefusal = { kind: "forbidden", reason: "Only the artifact's author, the person who manages an agent author, and the server's owners and admins (none of them guests) can move it: ask one of them to." };
 
@@ -277,8 +252,7 @@ const MAY_NOT_MOVE: ArtifactManageRefusal = { kind: "forbidden", reason: "Only t
  * someone who may not move the Artifact hears that first, as from either move.
  */
 export async function mayNotMove(viewer: ViewActor, item: ArtifactItemRow): Promise<ArtifactManageRefusal | null> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   return (await mayManageArtifact(actor, item, "widen")) ? null : MAY_NOT_MOVE;
 }
 
@@ -299,31 +273,22 @@ async function widenRefusal(executor: DatabaseExecutor, actor: ServerViewActor, 
   if (kind === "agent") {
     // Runs in the move's transaction without locking `channels`: a public-to-private
     // conversion landing concurrently is equivalent to moving just before the conversion.
-    // Applies to every agent (personal assistants included) when the audience is unchanged.
+    // Applies to every agent when the audience is unchanged.
     const sameAudience = await homeMatchesServerAudience(
       { serverId: item.serverId, home: homeOf(item), author: { type: item.createdByType, id: item.createdById } },
       { executor },
     );
     if (!sameAudience) {
-      const managerId = await agentManagerOf({ id: actor.id, serverId: item.serverId }, { executor });
-      if (!managerId) {
-        const homeConv = item.homeKind === "conversation" && item.homeChannelId !== null
-          ? await topLevelConversationOf(item.serverId, item.homeChannelId)
-          : null;
-        return {
-          kind: "forbidden",
-          reason: homeConv?.type === "dm"
-            ? "Moving this artifact from a direct message to the whole server would show it to everyone: push a new artifact to a channel instead, or if the person in this direct message is a server owner or admin, ask them to move it on the web."
-            : "Moving this artifact to the whole server would change who can see it: ask a server owner or admin who can see it to move it on the web, or push a new artifact to a public channel.",
-          agentMove: { code: "no_manager" },
-        };
-      }
-      const manager: ViewActor = { type: "user", id: managerId, serverId: item.serverId };
-      const [managerSees] = await canViewArtifacts(manager, [item], { executor });
-      if (!managerSees) return { kind: "forbidden", reason: "The person who manages this agent can't see the artifact where it is, and moving it would show its pages and comments to the whole server: ask a server owner or admin who can see it to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_see", managerId } };
-      if (!(await mayManageArtifact(manager, item, "widen", { executor }))) {
-        return { kind: "forbidden", reason: "The person who manages this agent may not move the artifact to the whole server either: ask a server owner or admin to make it visible to the whole server on the web.", agentMove: { code: "manager_cannot_move", managerId } };
-      }
+      const homeConv = item.homeKind === "conversation" && item.homeChannelId !== null
+        ? await topLevelConversationOf(item.serverId, item.homeChannelId)
+        : null;
+      return {
+        kind: "forbidden",
+        reason: homeConv?.type === "dm"
+          ? "Moving this artifact from a direct message to the whole server would show it to everyone: push a new artifact to a channel instead, or if the person in this direct message is a server owner or admin, ask them to move it on the web."
+          : "Moving this artifact to the whole server would change who can see it: ask a server owner or admin who can see it to move it on the web, or push a new artifact to a public channel.",
+        agentMove: { code: "no_manager" },
+      };
     }
   }
   // Only an Artifact from before titles has an old name to keep unique.
@@ -334,14 +299,13 @@ async function widenRefusal(executor: DatabaseExecutor, actor: ServerViewActor, 
 /**
  * Each home larger than `item`'s, narrowest first, with widenRefusal's answer
  * for `viewer` now (null: it may move it there; no lock: the move itself
- * checks again under it). A delegated actor is refused each.
+ * checks again under it).
  */
 export async function widerHomeChoices(viewer: ViewActor, item: ArtifactItemRow): Promise<Array<{ to: ArtifactWiderHome; refusal: ArtifactManageRefusal | null }>> {
-  const actor = managingActor(viewer);
   const choices: Array<{ to: ArtifactWiderHome; refusal: ArtifactManageRefusal | null }> = [];
   for (const to of ["server", "public"] as const) {
     if (!isWiderHome(item.homeKind, to)) continue;
-    choices.push({ to, refusal: actor === null ? DELEGATED_MANAGES_NONE : await widenRefusal(getDb(), actor, item, to) });
+    choices.push({ to, refusal: await widenRefusal(getDb(), viewer, item, to) });
   }
   return choices;
 }
@@ -358,8 +322,7 @@ export async function widerHomesFor(viewer: ViewActor, item: ArtifactItemRow): P
  * background (publicText.ts).
  */
 export async function widenArtifactHome(viewer: ViewActor, itemId: string, to: ArtifactWiderHome): Promise<{ kind: "moved"; item: ArtifactItemRow } | ArtifactManageRefusal> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   try {
     const result = await getDb().transaction(async (tx) => {
       const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, itemId)).for("update");
@@ -489,8 +452,7 @@ async function narrowingImpact(item: ArtifactItemRow, home: ArtifactHomeRef): Pr
  * write: the move checks again.
  */
 export async function previewNarrowing(viewer: ViewActor, item: ArtifactItemRow, to: ArtifactNarrowerHome): Promise<{ kind: "impact"; impact: ArtifactNarrowingImpact } | ArtifactManageRefusal> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   const target = await narrowingTarget(getDb(), actor, item, to);
   if ("refusal" in target) return target.refusal;
   return { kind: "impact", impact: await narrowingImpact(item, target.home) };
@@ -503,8 +465,7 @@ export async function narrowArtifactHome(
   to: ArtifactNarrowerHome,
   opts: { expectedLost?: number } = {},
 ): Promise<{ kind: "moved"; item: ArtifactItemRow; impact: ArtifactNarrowingImpact; forgotten: ForgottenActivityRow[] } | ArtifactManageRefusal> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   try {
     const result = await getDb().transaction(async (tx) => {
       const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, itemId)).for("update");
@@ -567,14 +528,13 @@ export async function narrowArtifactHome(
 
 /** Move a public item back to the server (unpublishArtifact's checks in the file's header). */
 export async function unpublishArtifact(viewer: ViewActor, itemId: string): Promise<{ kind: "moved"; item: ArtifactItemRow } | ArtifactManageRefusal> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   try {
     const result = await getDb().transaction(async (tx) => {
       const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, itemId)).for("update");
       if (!locked || !(await canViewArtifacts(actor, [locked], { executor: tx }))[0]) throw new Refused({ kind: "not_visible" });
       if (!(await mayManageArtifact(actor, locked, "widen", { executor: tx })) || managerKind(actor) !== "person") {
-        throw new Refused({ kind: "forbidden", reason: "Only the artifact's author, the person who manages an agent author, and the server's owners and admins (none of them guests) can turn its link sharing off: ask one of them to." });
+        throw new Refused({ kind: "forbidden", reason: "Only the artifact's author and the server's owners and admins (none of them guests) can turn its link sharing off: ask one of them to." });
       }
       if (locked.homeKind !== "public") throw new Refused({ kind: "not_public", home: locked.homeKind });
       if (locked.name !== null && await isNameTakenInHome(tx, locked.serverId, { kind: "server" }, locked.name)) throw new Refused({ kind: "name_taken", name: locked.name });
@@ -619,8 +579,7 @@ export async function unpublishArtifact(viewer: ViewActor, itemId: string): Prom
  * objects after it commits (checks.ts).
  */
 export async function deleteArtifact(viewer: ViewActor, itemId: string): Promise<{ kind: "deleted"; forgotten: ForgottenActivityRow[] } | ArtifactManageRefusal> {
-  const actor = managingActor(viewer);
-  if (actor === null) return DELEGATED_MANAGES_NONE;
+  const actor = viewer;
   try {
     const { files, ...deleted } = await getDb().transaction(async (tx) => {
       const [locked] = await tx.select().from(artifactItems).where(eq(artifactItems.id, itemId)).for("update");
@@ -630,7 +589,7 @@ export async function deleteArtifact(viewer: ViewActor, itemId: string): Promise
         const [visible] = await canViewArtifacts(actor, [locked], { executor: tx });
         throw new Refused(!visible
           ? { kind: "not_visible" }
-          : { kind: "forbidden", reason: (await itemWritable(locked)) ? "Only the artifact's author, the person who manages an agent author, and the server's owners and admins can delete it: ask one of them to." : CLOSED_SERVER_READ_ONLY_ERROR });
+          : { kind: "forbidden", reason: (await itemWritable(locked)) ? "Only the artifact's author and the server's owners and admins can delete it: ask one of them to." : CLOSED_SERVER_READ_ONLY_ERROR });
       }
       const [deleted] = await tx.update(artifactItems).set({ deletedAt: sql`now()` })
         .where(eq(artifactItems.id, locked.id)).returning();

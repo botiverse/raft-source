@@ -38,6 +38,10 @@ export function actionCardTypeAuthority(type: StoredActionCardActionType, payloa
     }
     case "agent:create":
       return { kind: "capability", capability: "createAgents", why: "creates an Agent, as the Create Agent dialog" };
+    case "agent:create_external":
+      // Each listed channel's own add rule is checked at confirm, as channel:add_member's; a channel the person may
+      // not add to is left out, never a reason to refuse the agent.
+      return { kind: "capability", capability: "createAgents", why: "creates an external Agent, as Connect external agent (POST /api/agents with external: true)" };
     case "channel:add_member":
       return { kind: "capability", capability: "addChannelMembers", why: "adds people; the target channel's own add rule is checked at commit" };
     case "channel:invite_external":
@@ -57,6 +61,9 @@ export function actionCardTypeAuthority(type: StoredActionCardActionType, payloa
       return { kind: "capability", capability: "manageIntegrations", why: "moves an app's ownership" };
     case "agent:migrate":
       return { kind: "agent", capability: "migrateAgents", why: "moves the Agent to another computer, as POST /api/agents/:id/migrate (its creator, or migrateAgents)" };
+    case "agent:migrate_batch":
+      // Never executed by the card: its confirm route checks the single move's rule on every agent of the batch.
+      return { kind: "capability", capability: "migrateAgents", why: "moves agents to other Computers; POST /api/agent-migration-batches/:id/confirm checks migrateAgents on every agent of the batch, as POST /api/agents/:id/migrate does for one" };
     case "integration:connect_mcp":
       return { kind: "agent", capability: "manageExternalAuth", why: "chooses an MCP Connection for the Agent, as its assignment route" };
     case "plan:upgrade":
@@ -69,8 +76,6 @@ export function actionCardTypeAuthority(type: StoredActionCardActionType, payloa
       return { kind: "none", why: "the decider (the Agent's owner, else a server owner or admin) is checked when the call is decided" };
     case "question:ask":
       return { kind: "none", why: "answering an Agent's question in the channel takes no server permission" };
-    case "assistant:owner_action":
-      return { kind: "none", why: "only the assistant's owner may decide (its form handler); a confirmed card runs the owner's own route on their own session, with that route's checks" };
     case "request:prepare":
       return { kind: "none", why: "only the person named may decide (its form handler); a confirmed card runs that person's own route on their own session, through the route's own checks (the list's permission only folds the card)" };
     default:

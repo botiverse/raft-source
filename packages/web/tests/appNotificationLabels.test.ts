@@ -68,3 +68,11 @@ test("inherited object keys are not labels", () => {
   assert.equal(appNotificationEventLabel("constructor", formatMessage), "constructor");
   assert.equal(permissionGroupLabel("toString", formatMessage), "toString");
 });
+
+test("bot_tasks reads as a write grant (its label alone), like agent_reminder_write; read groups say Read", () => {
+  // #raft-feature-flag:#50: the App's Bot creating and updating tasks is a write, not "Read: Tasks".
+  assert.equal(permissionGroupLabel("bot_tasks", formatMessage), formatMessage({ id: "settings.connectedApps.appNotifications.group.bot_tasks.label" }));
+  assert.equal(permissionGroupLabel("agent_reminder_write", formatMessage), formatMessage({ id: "settings.connectedApps.appNotifications.group.agent_reminder_write.label" }));
+  assert.notEqual(permissionGroupLabel("server", formatMessage), formatMessage({ id: "settings.connectedApps.appNotifications.group.server.label" }));
+  assert.ok((APP_NOTIFICATION_GROUPS as readonly string[]).includes("bot_tasks"));
+});

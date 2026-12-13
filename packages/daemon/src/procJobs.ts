@@ -70,7 +70,43 @@
  *   the cap. A process that left the group (`setsid`), or outlived the job's
  *   lead process, is not counted there: a known gap. Either way the job's
  *   record says `exitReason: "memory_limit"` and the agent gets one Inbox
- *   notice per job (`onMemoryLimit`, apps/proc). A job is never restarted.
+ *   notice per job (`onMemoryLimit`, apps/proc), unless its restart policy
+ *   starts it again (below): a memory_limit stop counts as a failure.
+ * - Restart (#proj-raft-computer:#166, `proc@2`): `raft proc start --restart
+ *   no|on-failure[:N]|always`, default `no` (never). After an exit the policy
+ *   allows (`on-failure`: any but code 0, an unknown one included), the job
+ *   is started again under the same name after a wait that starts at 1 s and
+ *   doubles per restart in a row, at most 60 s, back to 1 s after a run of
+ *   10 min (`procRestartBackoffMs`). Never after a stop: `raft proc stop`, a
+ *   person's Stop, the agent's stop/delete/move or Codex access change
+ *   (`stopAllForAgent`), `raft-computer stop --jobs` (it removes the spec,
+ *   below). When `on-failure:N` is used up the agent gets one Inbox notice
+ *   (`onRestartGaveUp`); none per restart.
+ *   - Spec: such a job's argv, directory and environment are kept in
+ *     `<machine dir>/proc/<agent>/<name>.spec.json` (0600, written
+ *     atomically; `writeProcJobSpec`) so a later daemon can start it again.
+ *     The environment is the caller's WITHOUT any variable Raft sets
+ *     (`procJobSpecEnvironment`: every `SLOCK_*` / `RAFT_*`, the per-session
+ *     channel, the launch directory on PATH) and without the calling
+ *     runtime's own session variables (`PROC_RUNTIME_SESSION_ENV`: Claude's
+ *     session id and messaging token, Codex's thread id, ...; also dropped
+ *     from an older spec when it is read): no agent token, server or agent
+ *     id, CLI channel or runtime session is written. A restart takes those from the agent's
+ *     launch configuration at that moment (`restartEnvironment`, core.ts)
+ *     and the stable entry, whose `raft` reads the agent's current
+ *     credential at each call. Without a launch layer for the agent (this
+ *     daemon started after its latest launch) a due restart is not run: it
+ *     waits (`restartWaiting`, no attempt used) for the agent's next launch
+ *     (`agentLaunched`, from `noteAgentLaunchEnvLayer`), which runs it at
+ *     once; the agent gets one Inbox notice per job (`onRestartWaiting`)
+ *     that wakes it, so that launch happens. The spec is removed when the job ends for
+ *     good, on any stop, and when the agent is deleted or moved; it never
+ *     goes into a trace, a log, `raft proc list` or a diagnostics bundle
+ *     (those read only `traces/` and `<Raft home>/computer/`).
+ *   - Daemon restart: an adopted job keeps its policy (ledger `restart`, the
+ *     spec); a job found gone at adoption (one that stopped with the service,
+ *     Linux without user systemd) and a restart that was due are started
+ *     again by the policy.
  * - Windows: not in v1 (no daemon support, `proc@1` not declared).
  *
  * Invariant: a job runs as the daemon's user, outside the agent's runtime,
@@ -87,6 +123,7 @@
  */
 
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
   accessSync,
   closeSync,
@@ -95,9 +132,11 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
+  rmSync,
   statSync,
   truncateSync,
   writeFileSync,
@@ -107,8 +146,12 @@ import {
   CLI_STABLE_ENTRY_DIRNAME,
   daemonApiProcStartBodySchema,
   isValidProcName,
+  workerOneLine as one,
   isValidProcStoppedBy,
+  formatProcRestartPolicy,
   parseProcJobLedger,
+  parseProcRestartPolicy,
+  PROC_CAPABILITIES,
   PROC_CAPABILITY,
   PROC_CONFIG_FILE,
   PROC_CONFIG_MEMORY_MAX_KEY,
@@ -118,12 +161,17 @@ import {
   PROC_LOGS_MAX_TAIL,
   PROC_MAX_JOBS_PER_AGENT,
   PROC_MEMORY_MAX_DEFAULT_BYTES,
+  PROC_JOB_SPEC_SUFFIX,
   PROC_NAME_MAX_LENGTH,
+  PROC_RESTART_BACKOFF_RESET_MS,
+  procJobSpecPathSegments,
+  procRestartBackoffMs,
   type ProcErrorCode,
   type ProcExitReason,
   type ProcJobLedgerEntry,
   type ProcJobStopOutcome,
   type ProcJobsSnapshotJob,
+  type ProcRestartPolicy,
 } from "@botiverse/raft-shared";
 import { AGENT_STOP_KILL_CONFIRM_MS, AGENT_STOP_KILL_GRACE_MS } from "./drivers/processStop";
 import { ancestorChain, readProcessIdentity, type ProcessIdentityDeps, type ProcessTreeDeps } from "./drivers/processTree";
@@ -133,7 +181,8 @@ import {
   type RuntimeProcessRecord,
 } from "./drivers/runtimeProcessLedger";
 import { ambientProcessEnv } from "./processEnvPatch";
-import { CODEX_ACCESS_PROC_REFUSALS, runtimeRunsWithFullAccess } from "./procRuntimeAccess";
+import { CODEX_ACCESS_PROC_REFUSALS, restrictingCodexAccess, runtimeRunsWithFullAccess, startCodexAccess, type CodexAccessSide } from "./procRuntimeAccess";
+import { PROC_RUNTIME_SESSION_ENV, PROC_SHELL_SESSION_ENV_NAMES, type ProcRuntimeSessionEnv } from "./procRuntimeSessionEnv";
 import type { CodexAccess } from "@botiverse/raft-shared";
 
 export { PROC_JOB_LEDGER_FILE };
@@ -235,6 +284,15 @@ export interface ProcJobWire {
   exitReason: ProcExitReason | null;
   /** With `owner_stop`: the handle of the person who stopped it; null: not known. */
   stoppedBy: string | null;
+  /** `proc@2`, a policy other than `no`: the policy, restarts so far, the next start, whether it gave up, the previous run's end. */
+  restart?: string;
+  restartCount?: number;
+  restartAt?: string;
+  restartGaveUp?: boolean;
+  /** With `restartAt`: it waits for the agent's next session on this Computer. */
+  restartWaiting?: boolean;
+  lastExitCode?: number | null;
+  lastExitSignal?: string | null;
 }
 
 export type ProcTrace = (name: string, attrs: Record<string, unknown>, status?: "ok" | "error") => void;
@@ -263,6 +321,12 @@ export interface ProcJobManagerOptions {
   tree?: ProcessTreeDeps;
   /** The agent's runtime processes, from the runtime ledger (`RuntimeProcessLedgerService.runtimeProcessesForAgent`). */
   runtimeRoots?: (agentId: string) => readonly ProcRuntimeRoot[];
+  /**
+   * S-8: the Codex access of the config the agent has taken but not restarted
+   * into (OarAgentHost `takenCodexAccess`); a start stays within it as well
+   * as within the calling launch's (`startCodexAccess`). Absent: the launch's only.
+   */
+  takenCodexAccess?: (agentId: string) => CodexAccessSide | null;
   /** A new job's memory cap in bytes, null for none; read at each start. Default: `PROC_MEMORY_MAX_DEFAULT_BYTES`. */
   memoryMaxBytes?: () => number | null;
   /** Resident memory per process group (bytes); groups it can't see are absent. Default: `ps`. */
@@ -277,9 +341,50 @@ export interface ProcJobManagerOptions {
   onChange?: () => void;
   /**
    * #154: a job of `agentId` was found exited (its child's exit, an adopted
-   * job gone at the sweep, a stop): once per job, after its record says so.
+   * job gone at the sweep, a stop) and will not be started again: once per
+   * job, after its record says so. A job its policy restarts still counts as
+   * the agent's (`hasRunningJobs`) until it ends for good.
    */
   onJobExited?: (agentId: string) => void;
+  /**
+   * #166: what Raft sets on a job of `agentId` started again by its policy,
+   * from the agent's launch configuration now (never from the spec file):
+   * its Raft variables, its stable entry and runtime. Null: the daemon can't
+   * name them, and the job is not started again.
+   */
+  restartEnvironment?: (agentId: string) => ProcRestartEnvironment | null;
+  /**
+   * #166: what the daemon set on the agent's latest launch over its own
+   * environment (agentLaunchEnvLayer.ts), or null when it knows none. A start
+   * with a restart policy needs it (those variables are left out of the
+   * spec); none: refused. Default: none.
+   */
+  launchEnvLayer?: (agentId: string) => Readonly<Record<string, string>> | null;
+  /** #166: more provider credential names never saved in a spec (core.ts: the Claude driver's list). */
+  providerCredentialEnvNames?: readonly string[];
+  /** #166: `on-failure:N` was used up: called once, after the record says so (`restartGaveUp`). */
+  onRestartGaveUp?: (job: ProcJobRecord) => void;
+  /**
+   * #166: a restart came due while the daemon knows no launch layer for the
+   * agent (`launchEnvLayer` null: this daemon started after the agent's
+   * latest launch), so it waits for the agent's next session
+   * (`restartWaiting`, `agentLaunched`). Called once per job per daemon,
+   * after the record says so: its notice wakes the agent, and that launch
+   * runs the restart.
+   */
+  onRestartWaiting?: (job: ProcJobRecord) => void;
+  /** When a restart is due (tests replace it). Returns its cancel. Default: an unref'ed timer. */
+  scheduleRestart?: (run: () => void, delayMs: number) => () => void;
+}
+
+/** What a restart puts back on the job's environment (`ProcJobManagerOptions.restartEnvironment`). */
+export interface ProcRestartEnvironment {
+  /** Raft's own variables for the agent (identity, home, runtime); the channel comes from `stableEntryDir`. */
+  env: Record<string, string>;
+  /** The agent's stable entry `cli-transport/<agent>/current/`, or null. */
+  stableEntryDir: string | null;
+  /** The agent's runtime (`claude`, `codex`, ...), for the full-access check; null when not known. */
+  runtime: string | null;
 }
 
 export interface ProcScopeUnitOps {
@@ -310,6 +415,8 @@ export interface ProcStartInput {
   codexAccess?: CodexAccess | null;
   /** The calling launch, when it has an id. */
   launchId: string | null;
+  /** #166: the restart policy; absent is `no`. */
+  restart?: ProcRestartPolicy;
 }
 
 export type ProcFailure = { ok: false; status: number; code: ProcErrorCode; message: string };
@@ -331,6 +438,196 @@ export function procJobLogPath(machineDir: string, agentId: string, name: string
   return path.join(machineDir, "proc", safePathPart(agentId), `${name}.log`);
 }
 
+/** `<machine dir>/proc/<agent>/<name>.spec.json`: a restarting job's launch spec (see the header). */
+export function procJobSpecPath(machineDir: string, agentId: string, name: string): string {
+  return path.join(machineDir, ...procJobSpecPathSegments(agentId, name));
+}
+
+/** A restarting job's launch spec. Never traced, logged or listed. */
+export interface ProcJobSpec {
+  version: 1;
+  agentId: string;
+  name: string;
+  argv: string[];
+  cwd: string;
+  /** The caller's environment without Raft's variables (`procJobSpecEnvironment`). */
+  env: Record<string, string>;
+  restart: string;
+  /** The runtime the job was started from (its full-access check), for a restart before the daemon knows the agent's current one. */
+  runtime: string | null;
+}
+
+/** Variable families Raft sets on an agent's runtime and CLI (cliTransport.ts `prepareCliTransport`, the wrappers). */
+const RAFT_ENV_PREFIXES = ["SLOCK_", "RAFT_"] as const;
+
+/**
+ * Model provider credentials and config a runtime may get from the daemon,
+ * from a launch or from the daemon's own environment: never saved in a spec,
+ * by name, even when the launch layer doesn't list them. core.ts adds the
+ * Claude driver's full list (`CLAUDE_CUSTOM_PROVIDER_HOST_ENV_KEYS`,
+ * `ProcJobManagerOptions.providerCredentialEnvNames`).
+ */
+export const PROC_PROVIDER_CREDENTIAL_ENV_NAMES: readonly string[] = [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_CUSTOM_HEADERS",
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK",
+  "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+  "ANTHROPIC_BEDROCK_MANTLE_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "CODEX_API_KEY",
+  "OPENCODE_CONFIG_CONTENT",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "XAI_API_KEY",
+  "OPENROUTER_API_KEY",
+  "MOONSHOT_API_KEY",
+  "KIMI_API_KEY",
+  "CURSOR_API_KEY",
+];
+
+
+/**
+ * Whether the daemon knows a runtime's session variables
+ * (`PROC_RUNTIME_SESSION_ENV`, procRuntimeSessionEnv.ts). A `--restart`
+ * start from a runtime it doesn't (grok: not measured yet) is refused, and a spec from one
+ * is not run again: its session variables would be saved and passed on. A
+ * spec with no runtime gets every runtime's list.
+ */
+export function procRestartKnowsRuntimeSessionEnv(runtime: string | null): boolean {
+  return runtime === null || Object.prototype.hasOwnProperty.call(PROC_RUNTIME_SESSION_ENV, runtime);
+}
+
+/** Runtimes `--restart` is offered for (the CLI help and the manual name them). */
+export const PROC_RESTART_RUNTIMES: readonly string[] = Object.keys(PROC_RUNTIME_SESSION_ENV);
+
+/** The runtime's session variables (`PROC_RUNTIME_SESSION_ENV`); an unknown or missing runtime: every runtime's. */
+function runtimeSessionEnv(runtime: string | null): ProcRuntimeSessionEnv {
+  const own = runtime && Object.prototype.hasOwnProperty.call(PROC_RUNTIME_SESSION_ENV, runtime) ? PROC_RUNTIME_SESSION_ENV[runtime] : null;
+  const lists = own ? [own] : Object.values(PROC_RUNTIME_SESSION_ENV);
+  return {
+    names: [...PROC_SHELL_SESSION_ENV_NAMES, ...lists.flatMap((list) => list.names)],
+    prefixes: lists.flatMap((list) => list.prefixes),
+  };
+}
+
+/** `env` without the runtime's session variables and shell bookkeeping; the names removed. */
+export function withoutRuntimeSessionEnv(
+  env: Record<string, string>,
+  runtime: string | null,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const session = runtimeSessionEnv(runtime);
+  const names = new Set(session.names.map(fold));
+  const prefixes = session.prefixes.map(fold);
+  const removed: string[] = [];
+  for (const name of Object.keys(env)) {
+    const folded = fold(name);
+    if (names.has(folded) || prefixes.some((prefix) => folded.startsWith(prefix))) {
+      delete env[name];
+      removed.push(name);
+    }
+  }
+  return removed;
+}
+
+/**
+ * The environment a spec keeps: only what the caller added itself. Without
+ * every variable the daemon set on the calling agent's launch (`launchLayer`,
+ * agentLaunchEnvLayer.ts: its configured env vars, provider credentials,
+ * runtime context, Raft's own; PATH excepted, kept without the CLI transport
+ * directories), every `SLOCK_*` / `RAFT_*` variable (ids, the per-session
+ * channel and its token file, a raw token an older wrapper might have
+ * passed) and every provider credential by name
+ * (`PROC_PROVIDER_CREDENTIAL_ENV_NAMES`). A restart puts the agent's current
+ * ones back. Also without the calling runtime's own session variables
+ * (`PROC_RUNTIME_SESSION_ENV`, `runtime`; unknown: every runtime's), which
+ * nothing puts back: the next session has its own.
+ */
+export function procJobSpecEnvironment(
+  callerEnv: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform = process.platform,
+  launchLayer: Readonly<Record<string, string>> | null = null,
+  extraCredentialNames: readonly string[] = [],
+  runtime: string | null = null,
+): Record<string, string> {
+  const env = procJobEnvironment(callerEnv, null, platform);
+  withoutRuntimeSessionEnv(env, runtime, platform);
+  const fold = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const layered = new Set(Object.keys(launchLayer ?? {}).map(fold).filter((name) => name.toUpperCase() !== "PATH"));
+  const named = new Set([...PROC_PROVIDER_CREDENTIAL_ENV_NAMES, ...extraCredentialNames].map(fold));
+  for (const name of Object.keys(env)) {
+    const folded = fold(name);
+    if (RAFT_ENV_PREFIXES.some((prefix) => folded.startsWith(prefix)) || layered.has(folded) || named.has(folded)) delete env[name];
+  }
+  const delimiter = platform === "win32" ? ";" : ":";
+  const pathKey = platform === "win32" ? Object.keys(env).find((name) => name.toLowerCase() === "path") : "PATH";
+  if (pathKey && env[pathKey] !== undefined) {
+    const marker = `${path.sep}cli-transport${path.sep}`;
+    env[pathKey] = env[pathKey]!.split(delimiter).filter((entry) => entry.length > 0 && !`${entry}${path.sep}`.includes(marker)).join(delimiter);
+  }
+  return env;
+}
+
+/** Write a spec atomically, 0600 from its first byte, in a 0700 directory. False when it could not be written. */
+export function writeProcJobSpec(file: string, spec: ProcJobSpec): boolean {
+  const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(spec), { mode: 0o600, flag: "wx" });
+    renameSync(tmp, file);
+    return true;
+  } catch {
+    rmSync(tmp, { force: true });
+    return false;
+  }
+}
+
+/**
+ * A spec as written for this job, or null (missing, unreadable, another
+ * job's). Without its runtime's session variables (`withoutRuntimeSessionEnv`):
+ * a spec written before they were left out is rewritten without them, so the
+ * next restart neither passes them on nor leaves them on disk.
+ */
+export function readProcJobSpec(file: string, agentId: string, name: string, platform: NodeJS.Platform = process.platform): ProcJobSpec | null {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<ProcJobSpec> | null;
+    if (!parsed || parsed.version !== 1 || parsed.agentId !== agentId || parsed.name !== name) return null;
+    if (!Array.isArray(parsed.argv) || parsed.argv.length === 0 || !parsed.argv.every((arg) => typeof arg === "string")) return null;
+    if (typeof parsed.cwd !== "string" || !path.isAbsolute(parsed.cwd)) return null;
+    if (!parsed.env || typeof parsed.env !== "object" || Array.isArray(parsed.env)) return null;
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed.env)) if (typeof value === "string") env[key] = value;
+    const policy = parseProcRestartPolicy(parsed.restart);
+    if (!policy || policy.mode === "no") return null;
+    const runtime = typeof parsed.runtime === "string" && /^[a-z0-9-]{1,40}$/.test(parsed.runtime) ? parsed.runtime : null;
+    const spec: ProcJobSpec = { version: 1, agentId, name, argv: [...parsed.argv], cwd: parsed.cwd, env, restart: formatProcRestartPolicy(policy), runtime };
+    // Best effort: unwritten, the restart still runs without them and the next read tries again.
+    if (withoutRuntimeSessionEnv(env, runtime, platform).length > 0) writeProcJobSpec(file, spec);
+    return spec;
+  } catch {
+    return null;
+  }
+}
+
+function removeFile(file: string): void {
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    // Gone already, or not ours to remove.
+  }
+}
+
+/** Every job's exit that its policy restarts: a stop never is. */
+function exitedWithFailure(job: ProcJobRecord): boolean {
+  return job.exitCode !== 0 || job.exitSignal !== null || job.exitReason === "memory_limit";
+}
+
 /** Every refusal that leaves the agent no `raft proc` way ends with the one thing it can do instead. */
 const PROC_FALLBACK = "start it with nohup inside your own process group and stop it with kill -- -<pgid>";
 
@@ -346,7 +643,7 @@ export const PROC_SCOPE_UNCONFIRMED_MESSAGE =
   `This agent's commands run in their own resource scope on this Computer, and the daemon couldn't confirm this command runs inside it, so it won't start a job outside that budget; ${PROC_FALLBACK}`;
 
 function failure(status: number, code: ProcErrorCode, message: string): ProcFailure {
-  return { ok: false, status, code, message };
+  return { ok: false, status, code, message: one(message) };
 }
 
 function key(agentId: string, name: string): string {
@@ -448,7 +745,14 @@ const inCgroupSubtree = (cgroup: string, root: string) => cgroup === root || cgr
  * Off Linux there are no cgroups: `none`.
  */
 export async function decideJobScope(
-  input: { callerPid: number | undefined; launchId: string | null; roots: readonly ProcRuntimeRoot[]; platform: NodeJS.Platform },
+  input: {
+    callerPid: number | undefined;
+    launchId: string | null;
+    roots: readonly ProcRuntimeRoot[];
+    platform: NodeJS.Platform;
+    /** #166: the daemon itself starts the job again (no caller): it joins a live runtime's own cgroup. */
+    daemonOwned?: boolean;
+  },
   deps: ProcScopeDeps = {},
 ): Promise<ProcScopeDecision> {
   if (input.platform !== "linux") return { kind: "none" };
@@ -470,6 +774,10 @@ export async function decideJobScope(
   const rootCgroups = new Map(live.map((root) => [root.pid, readCgroup(root.pid)]));
   const scoped = (cg: string | null | undefined): cg is string => Boolean(cg) && cg !== "/" && cg !== own;
   if (![...rootCgroups.values()].some(scoped)) return { kind: "none" };
+  if (input.daemonOwned) {
+    const root = live.find((candidate) => scoped(rootCgroups.get(candidate.pid)));
+    return root ? { kind: "agent", cgroup: rootCgroups.get(root.pid)! } : { kind: "none" };
+  }
   const chain = input.callerPid ? await ancestorChain(input.callerPid, { platform: input.platform, ...deps.tree }) : [];
   const confirmed = live.find((root) => chain.includes(root.pid));
   if (!confirmed) return { kind: "refuse" };
@@ -684,6 +992,13 @@ export function procJobToWire(job: ProcJobRecord): ProcJobWire {
     memoryMaxBytes: job.memoryMaxBytes ?? null,
     exitReason: job.exitReason ?? null,
     stoppedBy: job.exitReason === "owner_stop" ? job.stoppedBy ?? null : null,
+    ...(job.restart ? { restart: job.restart } : {}),
+    ...(job.restart || job.restartCount ? { restartCount: job.restartCount ?? 0 } : {}),
+    ...(job.state === "exited" && job.restartAtMs !== undefined ? { restartAt: new Date(job.restartAtMs).toISOString() } : {}),
+    ...(job.restartGaveUp ? { restartGaveUp: true } : {}),
+    ...(job.state === "exited" && job.restartAtMs !== undefined && job.restartWaiting ? { restartWaiting: true } : {}),
+    ...(job.lastExitCode !== undefined ? { lastExitCode: job.lastExitCode } : {}),
+    ...(job.lastExitSignal !== undefined ? { lastExitSignal: job.lastExitSignal } : {}),
   };
 }
 
@@ -761,6 +1076,12 @@ export class ProcJobManager {
   private sampling = false;
   /** Exit classifications under way (a scope's `Result`); `settled()` waits for them. */
   private readonly pending = new Set<Promise<void>>();
+  /** #166: jobs being stopped on purpose (any stop but the memory cap's): never started again. */
+  private readonly stopping = new WeakSet<ProcJobRecord>();
+  /** #166: a due restart's cancel, by job key. */
+  private readonly restartTimers = new Map<string, () => void>();
+  /** #166: jobs whose `onRestartWaiting` was called by this daemon (once each). */
+  private readonly waitNoticed = new WeakSet<ProcJobRecord>();
 
   private constructor(private readonly options: ProcJobManagerOptions) {
     this.file = path.join(options.machineDir, PROC_JOB_LEDGER_FILE);
@@ -810,6 +1131,9 @@ export class ProcJobManager {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.closed = true;
+    // A due restart stays in the ledger (`restartAtMs`) and the spec: the next daemon runs it.
+    for (const cancel of this.restartTimers.values()) cancel();
+    this.restartTimers.clear();
     return this.ready;
   }
 
@@ -820,9 +1144,9 @@ export class ProcJobManager {
     return false;
   }
 
-  /** #154: whether `agentId` has a job in state "running" (jobs are never restarted: none is ever "about to run"). */
+  /** #154: whether `agentId` has a job in state "running", or one its policy is about to start again (#166). */
   hasRunningJobs(agentId: string): boolean {
-    for (const job of this.jobs.values()) if (job.agentId === agentId && job.state === "running") return true;
+    for (const job of this.jobs.values()) if (job.agentId === agentId && (job.state === "running" || job.restartAtMs !== undefined)) return true;
     return false;
   }
 
@@ -831,6 +1155,14 @@ export class ProcJobManager {
     return [...this.jobs.values()]
       .filter((job) => job.state === "running")
       .map((job) => ({ pid: job.pid, startIdentity: job.startIdentity, agentId: job.agentId }));
+  }
+
+  /** Sync snapshot of this agent's currently running `raft proc` jobs for constructed wake panels (zero I/O). */
+  runningJobsForAgent(agentId: string): Array<{ name: string; command: string; startedAt: string }> {
+    return this.agentJobs(agentId)
+      .filter((job) => job.state === "running")
+      .sort((a, b) => a.startedAtMs - b.startedAtMs)
+      .map((job) => ({ name: job.name, command: job.command, startedAt: new Date(job.startedAtMs).toISOString() }));
   }
 
   private userSystemdEnabled(): boolean {
@@ -906,6 +1238,12 @@ export class ProcJobManager {
       }
     }));
     for (const job of recorded) this.jobs.set(key(job.agentId, job.name), job);
+    // #166: a restart the previous daemon had due (or found due above) runs here.
+    for (const job of recorded) {
+      if (job.state === "exited" && job.restartAtMs !== undefined && !this.restartTimers.has(key(job.agentId, job.name))) {
+        this.scheduleRestart(job, Math.max(0, job.restartAtMs - this.now()));
+      }
+    }
     this.prune();
     this.persist();
     if (recorded.length > 0) {
@@ -993,6 +1331,8 @@ export class ProcJobManager {
       ...(usedBytes !== undefined ? { used_mb: Math.round(usedBytes / (1024 * 1024)) } : {}),
       run_ms: Math.max(0, (job.exitedAtMs ?? this.now()) - job.startedAtMs),
     });
+    // #166: a job with a restart policy is started again (or gave up, with its own notice): no notice per restart.
+    if (job.restart) return;
     try {
       this.options.onMemoryLimit?.(job);
     } catch {
@@ -1064,18 +1404,248 @@ export class ProcJobManager {
       adopted: job.adopted,
       run_ms: Math.max(0, job.exitedAtMs - job.startedAtMs),
     });
+    this.afterExit(job);
+  }
+
+  private noteJobExited(agentId: string): void {
     try {
-      this.options.onJobExited?.(job.agentId);
+      this.options.onJobExited?.(agentId);
     } catch {
       // The caller's: never the job manager's problem.
     }
+  }
+
+  /**
+   * #166: once per exit, what the job's restart policy does: start it again
+   * after its backoff, or end it for good (spec removed, `onJobExited`). The
+   * caller persists the record.
+   */
+  private afterExit(job: ProcJobRecord): void {
+    const policy = parseProcRestartPolicy(job.restart);
+    if (this.closed || !policy || policy.mode === "no") {
+      this.noteJobExited(job.agentId);
+      return;
+    }
+    // A stop, or a spec someone removed (`raft-computer stop --jobs`): ends it.
+    if (this.stopping.has(job) || !existsSync(this.specPath(job))) {
+      this.endForGood(job);
+      return;
+    }
+    if (policy.mode === "on-failure" && !exitedWithFailure(job)) {
+      this.endForGood(job);
+      return;
+    }
+    if (policy.mode === "on-failure" && policy.maxRetries !== null && (job.restartCount ?? 0) >= policy.maxRetries) {
+      job.restartGaveUp = true;
+      this.endForGood(job);
+      this.trace("daemon.proc.restart_gave_up", { agentId: job.agentId, restart_count: job.restartCount ?? 0, code: job.exitCode ?? "unknown", signal: job.exitSignal ?? "none" });
+      try {
+        this.options.onRestartGaveUp?.(job);
+      } catch {
+        // A notice never breaks the record.
+      }
+      return;
+    }
+    // A long enough run starts the backoff over.
+    const ranMs = Math.max(0, (job.exitedAtMs ?? this.now()) - job.startedAtMs);
+    if (ranMs >= PROC_RESTART_BACKOFF_RESET_MS) job.restartStreak = 0;
+    const delayMs = procRestartBackoffMs(job.restartStreak ?? 0);
+    job.restartAtMs = this.now() + delayMs;
+    this.scheduleRestart(job, delayMs);
+  }
+
+  private specPath(job: Pick<ProcJobRecord, "agentId" | "name">): string {
+    return procJobSpecPath(this.options.machineDir, job.agentId, job.name);
+  }
+
+  /** #166: not started again: no due restart, no spec; the agent may lose the credential kept for its jobs (#154). */
+  private endForGood(job: ProcJobRecord): void {
+    const k = key(job.agentId, job.name);
+    if (this.jobs.get(k) === job || !this.jobs.has(k)) {
+      this.restartTimers.get(k)?.();
+      this.restartTimers.delete(k);
+    }
+    delete job.restartAtMs;
+    delete job.restartWaiting;
+    if (job.restart && !this.closed) removeFile(this.specPath(job));
+    this.noteJobExited(job.agentId);
+  }
+
+  private scheduleRestart(job: ProcJobRecord, delayMs: number): void {
+    const k = key(job.agentId, job.name);
+    this.restartTimers.get(k)?.();
+    const run = () => {
+      this.restartTimers.delete(k);
+      void this.restart(job).catch(() => {});
+    };
+    const cancel = this.options.scheduleRestart
+      ? this.options.scheduleRestart(run, delayMs)
+      : (() => {
+          const timer = setTimeout(run, delayMs);
+          timer.unref?.();
+          return () => clearTimeout(timer);
+        })();
+    this.restartTimers.set(k, cancel);
+  }
+
+  /**
+   * #166: start an exited job again from its spec, with Raft's variables from
+   * the agent's launch configuration now. A start that fails counts as a
+   * failed run (the policy decides again). Never while closed, never for a
+   * job stopped or replaced meanwhile.
+   */
+  private async restart(job: ProcJobRecord): Promise<void> {
+    await this.ready;
+    const k = key(job.agentId, job.name);
+    if (this.closed || this.jobs.get(k) !== job || job.state !== "exited" || job.restartAtMs === undefined) return;
+    const spec = readProcJobSpec(this.specPath(job), job.agentId, job.name, this.platform);
+    // A spec from a runtime whose session variables the daemon doesn't know
+    // (an older daemon wrote it) is not run again, nor waited for.
+    if (spec && !procRestartKnowsRuntimeSessionEnv(spec.runtime)) {
+      this.trace("daemon.proc.restart_failed", { agentId: job.agentId, code: "runtime_session_env_unknown" }, "error");
+      this.endForGood(job);
+      this.persist();
+      return;
+    }
+    // No launch layer known (this daemon started after the agent's latest
+    // launch): the job would run without the agent's configured variables and
+    // provider credentials. It waits for the agent's next session instead,
+    // without using up an attempt (`agentLaunched`).
+    if (spec && !this.launchLayerKnown(job.agentId)) {
+      this.waitForLaunch(job);
+      return;
+    }
+    delete job.restartWaiting;
+    const environment = spec ? this.restartEnvironment(job.agentId) : null;
+    if (!spec || !environment) {
+      this.trace("daemon.proc.restart_failed", { agentId: job.agentId, code: spec ? "no_environment" : "no_spec" }, "error");
+      this.endForGood(job);
+      this.persist();
+      return;
+    }
+    const failed = (code: string) => {
+      this.trace("daemon.proc.restart_failed", { agentId: job.agentId, code }, "error");
+      // Closed, replaced, or stopped meanwhile (the stop already ended it).
+      if (this.closed || this.jobs.get(k) !== job || job.restartAtMs === undefined) return;
+      // The attempt counts as a run that failed at once.
+      job.restartCount = (job.restartCount ?? 0) + 1;
+      job.restartStreak = (job.restartStreak ?? 0) + 1;
+      job.startedAtMs = this.now();
+      job.exitedAtMs = job.startedAtMs;
+      job.exitCode = null;
+      job.exitSignal = null;
+      delete job.restartAtMs;
+      this.afterExit(job);
+      this.persist();
+    };
+    if (!runtimeRunsWithFullAccess(environment.runtime ?? spec.runtime, null)) return failed("proc_runtime_restricted");
+    const scope = await decideJobScope({
+      callerPid: undefined,
+      launchId: null,
+      roots: this.options.runtimeRoots?.(job.agentId) ?? [],
+      platform: this.platform,
+      daemonOwned: true,
+    }, this.scopeDeps());
+    if (scope.kind === "refuse") return failed("proc_scope_unconfirmed");
+    const systemdRun = scope.kind === "none" ? await this.detectUserSystemdOnce() : null;
+    const oomPolicy = systemdRun ? await (this.scopeOomPolicy ??= scopesTakeOomPolicy(systemdRun).catch(() => false)) : false;
+    try {
+      if (!statSync(spec.cwd).isDirectory()) return failed("proc_invalid_cwd");
+    } catch {
+      return failed("proc_invalid_cwd");
+    }
+    // Re-checked after the awaits: a stop may have come in between.
+    if (this.closed || this.jobs.get(k) !== job || job.restartAtMs === undefined) return;
+    const env = procJobEnvironment({ ...spec.env, ...environment.env }, environment.stableEntryDir, this.platform);
+    const result = await this.launch(job.agentId, {
+      name: job.name,
+      argv: spec.argv,
+      cwd: spec.cwd,
+      env,
+      scope,
+      systemdRun,
+      oomPolicy,
+      carry: {
+        restart: spec.restart,
+        restartCount: (job.restartCount ?? 0) + 1,
+        restartStreak: (job.restartStreak ?? 0) + 1,
+        lastExitCode: job.exitCode,
+        lastExitSignal: job.exitSignal,
+      },
+    });
+    if (!result.ok) return failed(result.code);
+    this.trace("daemon.proc.restarted", {
+      agentId: job.agentId,
+      restart_count: result.job.restartCount ?? 0,
+      scope: result.job.scope,
+    });
+  }
+
+  private launchLayerKnown(agentId: string): boolean {
+    try {
+      return Boolean(this.options.launchEnvLayer?.(agentId));
+    } catch {
+      return false;
+    }
+  }
+
+  /** #166: a due restart waits for the agent's next session (`agentLaunched`); one notice per job per daemon. */
+  private waitForLaunch(job: ProcJobRecord): void {
+    if (!job.restartWaiting) {
+      job.restartWaiting = true;
+      this.persist();
+      this.trace("daemon.proc.restart_waiting", { agentId: job.agentId, restart_count: job.restartCount ?? 0 });
+    }
+    if (this.waitNoticed.has(job)) return;
+    this.waitNoticed.add(job);
+    try {
+      this.options.onRestartWaiting?.(job);
+    } catch {
+      // A notice never breaks the record.
+    }
+  }
+
+  /**
+   * #166: the agent's runtime launched on this daemon and its launch layer is
+   * known now (cliTransport.ts `noteAgentLaunchEnvLayer`): its restarts that
+   * were waiting for it start at once (their backoff applies after).
+   */
+  agentLaunched(agentId: string): void {
+    if (this.closed) return;
+    for (const job of this.agentJobs(agentId)) {
+      if (job.state !== "exited" || job.restartAtMs === undefined || !job.restartWaiting) continue;
+      const k = key(job.agentId, job.name);
+      this.restartTimers.get(k)?.();
+      this.restartTimers.delete(k);
+      // Taken here, so a second launch meanwhile starts it only once.
+      delete job.restartWaiting;
+      this.persist();
+      void this.restart(job).catch(() => {});
+    }
+  }
+
+  private restartEnvironment(agentId: string): ProcRestartEnvironment | null {
+    try {
+      return this.options.restartEnvironment?.(agentId) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  private scopeDeps(): ProcScopeDeps {
+    return {
+      ...(this.options.cgroup ? { cgroup: this.options.cgroup } : {}),
+      ...(this.options.tree ? { tree: this.options.tree } : {}),
+      ...(this.options.identity ? { identity: this.options.identity } : {}),
+    };
   }
 
   /** Keep the newest exited records per agent. */
   private prune(): void {
     const exitedByAgent = new Map<string, ProcJobRecord[]>();
     for (const job of this.jobs.values()) {
-      if (job.state !== "exited") continue;
+      // A job about to start again is not one that exited for good.
+      if (job.state !== "exited" || job.restartAtMs !== undefined) continue;
       const list = exitedByAgent.get(job.agentId) ?? [];
       list.push(job);
       exitedByAgent.set(job.agentId, list);
@@ -1150,25 +1720,25 @@ export class ProcJobManager {
         `The Computer can't enter the working directory ${input.cwd}; run the command from a directory it can enter, or pass --cwd`,
       );
     }
-    if (!runtimeRunsWithFullAccess(input.runtime, input.codexAccess)) {
+    // S-8: the Codex access the start stays within: the calling launch's, or the one a config the agent has
+    // taken but not restarted into names (an `agent:config` push to Auto reaches a running session only at its restart).
+    const codexAccess = startCodexAccess({ runtime: input.runtime, codexAccess: input.codexAccess }, this.options.takenCodexAccess?.(agentId) ?? null);
+    if (codexAccess || !runtimeRunsWithFullAccess(input.runtime, null)) {
       this.trace("daemon.proc.start_refused", {
         agentId,
         code: "proc_runtime_restricted",
         runtime_known: Boolean(input.runtime),
-        ...(input.codexAccess ? { codex_access: input.codexAccess } : {}),
+        ...(codexAccess ? { codex_access: codexAccess } : {}),
+        ...(codexAccess && !restrictingCodexAccess(input.runtime, input.codexAccess) ? { codex_access_taken: true } : {}),
       }, "error");
-      return failure(403, "proc_runtime_restricted", procRuntimeRestrictedMessage(input.runtime, input.codexAccess));
+      return failure(403, "proc_runtime_restricted", procRuntimeRestrictedMessage(codexAccess ? "codex" : input.runtime, codexAccess));
     }
     const scope = await decideJobScope({
       callerPid: input.callerPid,
       launchId: input.launchId,
       roots: this.options.runtimeRoots?.(agentId) ?? [],
       platform: this.platform,
-    }, {
-      ...(this.options.cgroup ? { cgroup: this.options.cgroup } : {}),
-      ...(this.options.tree ? { tree: this.options.tree } : {}),
-      ...(this.options.identity ? { identity: this.options.identity } : {}),
-    });
+    }, this.scopeDeps());
     if (scope.kind === "refuse") {
       this.trace("daemon.proc.start_refused", { agentId, code: "proc_scope_unconfirmed" }, "error");
       return failure(403, "proc_scope_unconfirmed", PROC_SCOPE_UNCONFIRMED_MESSAGE);
@@ -1181,16 +1751,90 @@ export class ProcJobManager {
 
     // From here to the record, nothing awaits: two starts can't both pass the checks.
     const mine = this.agentJobs(agentId);
-    const running = mine.filter((job) => job.state === "running");
-    if (input.name !== undefined && running.some((job) => job.name === input.name)) {
-      return failure(409, "proc_name_taken", `A job named ${input.name} is already running; stop it (raft proc stop ${input.name}) or pick another --name`);
+    // A job its policy is about to start again holds its name and its place (#166).
+    const live = mine.filter((job) => job.state === "running" || job.restartAtMs !== undefined);
+    if (input.name !== undefined && live.some((job) => job.name === input.name)) {
+      const pending = live.find((job) => job.name === input.name)?.state !== "running";
+      return failure(409, "proc_name_taken", pending
+        ? `A job named ${input.name} is about to be restarted by its policy; stop it (raft proc stop ${input.name}) or pick another --name`
+        : `A job named ${input.name} is already running; stop it (raft proc stop ${input.name}) or pick another --name`);
     }
-    if (running.length >= this.maxJobs) {
-      return failure(409, "proc_limit", `This agent already runs ${running.length} jobs, the most it can run at once`);
+    if (live.length >= this.maxJobs) {
+      return failure(409, "proc_limit", `This agent already runs ${live.length} jobs, the most it can run at once`);
     }
     const autoNamed = input.name === undefined;
     const name = input.name ?? automaticName(input.argv[0], (candidate) => mine.some((job) => job.name === candidate));
-    const jobEnv = procJobEnvironment(input.env, input.stableEntryDir, this.platform);
+    const restart = input.restart && input.restart.mode !== "no" ? formatProcRestartPolicy(input.restart) : null;
+    let launchLayer: Readonly<Record<string, string>> | null = null;
+    if (restart && (input.runtime === null || !procRestartKnowsRuntimeSessionEnv(input.runtime))) {
+      this.trace("daemon.proc.start_refused", { agentId, code: "proc_restart_unavailable", reason: "runtime_session_env_unknown" }, "error");
+      const named = input.runtime && /^[a-z0-9-]{1,40}$/.test(input.runtime) ? `your runtime (${input.runtime})` : "your runtime";
+      return failure(409, "proc_restart_unavailable", `This Computer doesn't know which environment variables ${named} sets for its own session, so it can't keep them out of what it saves for a restart; start it without --restart (--restart works for ${PROC_RESTART_RUNTIMES.join(", ")})`);
+    }
+    if (restart) {
+      try {
+        launchLayer = this.options.launchEnvLayer?.(agentId) ?? null;
+      } catch {
+        launchLayer = null;
+      }
+      if (!launchLayer) {
+        this.trace("daemon.proc.start_refused", { agentId, code: "proc_restart_unavailable" }, "error");
+        return failure(409, "proc_restart_unavailable", "This Computer can't tell which of your environment variables it set itself, so it won't save them for a restart; start it without --restart, or again after your next session starts");
+      }
+    }
+    const specFile = procJobSpecPath(this.options.machineDir, agentId, name);
+    // A spec an earlier job of this name left behind is never this job's.
+    removeFile(specFile);
+    if (restart && !writeProcJobSpec(specFile, {
+      version: 1,
+      agentId,
+      name,
+      argv: [...input.argv],
+      cwd: input.cwd,
+      env: procJobSpecEnvironment(input.env, this.platform, launchLayer, this.options.providerCredentialEnvNames, input.runtime),
+      restart,
+      runtime: input.runtime,
+    })) {
+      this.trace("daemon.proc.start_failed", { agentId, code: "spec_write_failed" }, "error");
+      return failure(500, "proc_spawn_failed", "The Computer couldn't save what it needs to restart this job; it was not started. Try again, or start it without --restart");
+    }
+    const result = await this.launch(agentId, {
+      name,
+      autoNamed,
+      argv: input.argv,
+      cwd: input.cwd,
+      env: procJobEnvironment(input.env, input.stableEntryDir, this.platform),
+      scope,
+      systemdRun,
+      oomPolicy,
+      runningBefore: live.length,
+      ...(restart ? { carry: { restart, restartCount: 0, restartStreak: 0 } } : {}),
+    });
+    if (!result.ok && restart) removeFile(specFile);
+    return result;
+  }
+
+  /**
+   * Spawn a job and record it: `start` after its checks, and a restart (#166)
+   * with the job's spec. Synchronous up to the record (spawn included), so
+   * the caller's checks still hold when it is written.
+   */
+  private async launch(agentId: string, input: {
+    name: string;
+    autoNamed?: boolean;
+    argv: string[];
+    cwd: string;
+    /** The job's final environment (`procJobEnvironment`). */
+    env: Record<string, string>;
+    scope: Exclude<ProcScopeDecision, { kind: "refuse" }>;
+    systemdRun: string | null;
+    oomPolicy: boolean;
+    runningBefore?: number;
+    carry?: Pick<ProcJobRecord, "restart" | "restartCount" | "restartStreak" | "lastExitCode" | "lastExitSignal">;
+  }): Promise<ProcStartResult> {
+    const { name, scope, systemdRun, oomPolicy } = input;
+    const autoNamed = input.autoNamed ?? false;
+    const jobEnv = input.env;
     const memoryMaxBytes = this.memoryCap();
     const startedAtMs = this.now();
     let argv = input.argv;
@@ -1203,7 +1847,7 @@ export class ProcJobManager {
       }
       // systemd-run execs the command itself, so a missing one would only
       // show as an exited job: refuse it here, as a direct spawn does.
-      const command = input.argv[0];
+      const command = input.argv[0]!;
       const found = command.includes("/")
         ? (() => { try { accessSync(path.resolve(input.cwd, command), fsConstants.X_OK); return true; } catch { return false; } })()
         : whichOnPath(command, jobEnv.PATH ?? "") !== null;
@@ -1241,7 +1885,7 @@ export class ProcJobManager {
         closeSync(fd);
       }
     } catch (err) {
-      return failure(500, "proc_spawn_failed", `Could not start ${path.basename(input.argv[0])}: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`);
+      return failure(500, "proc_spawn_failed", `Could not start ${path.basename(input.argv[0]!)}: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`);
     }
     // Later signal errors are expected (a job that already exited); never let them throw.
     const spawnError = new Promise<NodeJS.ErrnoException>((resolve) => child.once("error", resolve));
@@ -1250,7 +1894,7 @@ export class ProcJobManager {
     if (typeof pid !== "number") {
       const err = await spawnError;
       this.trace("daemon.proc.start_failed", { agentId, code: err.code ?? "unknown" }, "error");
-      return failure(400, "proc_spawn_failed", `Could not start ${path.basename(input.argv[0])}: ${err.code === "ENOENT" ? "command not found" : err.code ?? err.message}`);
+      return failure(400, "proc_spawn_failed", `Could not start ${path.basename(input.argv[0]!)}: ${err.code === "ENOENT" ? "command not found" : err.code ?? err.message}`);
     }
     child.unref();
     if (scope.kind === "agent" && !moveJobIntoCgroup(scope.cgroup, pid, this.options.cgroup)) {
@@ -1266,7 +1910,7 @@ export class ProcJobManager {
       pid,
       pgid: pid,
       startIdentity: null,
-      command: path.basename(input.argv[0]),
+      command: path.basename(input.argv[0]!),
       startedAtMs,
       logPath,
       scope: jobScope,
@@ -1280,6 +1924,7 @@ export class ProcJobManager {
       // Until the scope is seen to carry the cap, it is sampled.
       memoryEnforcedBy: memoryMaxBytes ? "sampler" : null,
       ...(scopeUnit && memoryMaxBytes ? { scopeUnit } : {}),
+      ...(input.carry ?? {}),
     };
     this.jobs.set(key(agentId, name), job);
     child.once("exit", (code, signal) => {
@@ -1303,10 +1948,11 @@ export class ProcJobManager {
       agentId,
       scope: job.scope,
       auto_named: autoNamed,
-      running_count: running.length + 1,
+      running_count: (input.runningBefore ?? this.agentJobs(agentId).filter((other) => other.state === "running" && other !== job).length) + 1,
       identity_read: job.startIdentity !== null,
       cap_mb: memoryMaxBytes === null ? 0 : Math.round(memoryMaxBytes / (1024 * 1024)),
       memory_enforced_by: job.memoryEnforcedBy ?? "none",
+      ...(job.restart ? { restart: parseProcRestartPolicy(job.restart)?.mode ?? "no", restart_count: job.restartCount ?? 0 } : {}),
     });
     // Linux, in the service's cgroup: a restart of the Computer service ends it.
     const stopsWithService = this.userSystemdEnabled() && jobScope === "none";
@@ -1318,8 +1964,24 @@ export class ProcJobManager {
     const job = this.jobs.get(key(agentId, name));
     if (!job) return failure(404, "proc_not_found", `No job named ${name}; list them: raft proc list`);
     const graceMs = options.force ? 0 : this.graceMs;
+    // #166: any stop but the memory cap's ends the job for good: its spec goes
+    // first, so even a daemon that dies mid-stop leaves nothing to restart.
+    const final = options.reason !== "memory_limit";
+    if (final) {
+      this.stopping.add(job);
+      if (job.restart) removeFile(this.specPath(job));
+    }
     await this.refresh(job);
-    if (job.state === "exited") return { ok: true, job, outcome: "already_exited", graceMs };
+    if (job.state === "exited") {
+      if (final && job.restartAtMs !== undefined) {
+        // About to start again: that restart is called off.
+        this.endForGood(job);
+        this.prune();
+        this.persist();
+        this.trace("daemon.proc.stopped", { agentId, reason: options.reason ?? (options.force ? "force" : "agent"), outcome: "restart_cancelled", grace_ms: graceMs });
+      }
+      return { ok: true, job, outcome: "already_exited", graceMs };
+    }
     if (!job.startIdentity) {
       const identity = await readProcessIdentity(job.pid, this.identityDeps());
       if (identity && this.children.has(job.pid)) {
@@ -1397,9 +2059,24 @@ export class ProcJobManager {
    */
   async stopAllForAgent(agentId: string, reason: ProcStopReason): Promise<number> {
     await this.ready;
-    const running = this.agentJobs(agentId).filter((job) => job.state === "running");
-    const results = await Promise.all(running.map((job) => this.stop(agentId, job.name, { reason })));
+    // Running, or about to be started again by its policy (#166).
+    const live = this.agentJobs(agentId).filter((job) => job.state === "running" || job.restartAtMs !== undefined);
+    const results = await Promise.all(live.map((job) => this.stop(agentId, job.name, { reason })));
+    // No spec of the agent's outlives this (deleted, moved, stopped by a person).
+    this.removeAgentSpecs(agentId);
     return results.filter((result) => result.ok && result.outcome !== "already_exited").length;
+  }
+
+  /** Every `*.spec.json` in the agent's job directory (#166). */
+  private removeAgentSpecs(agentId: string): void {
+    const dir = path.dirname(procJobSpecPath(this.options.machineDir, agentId, "x"));
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) if (name.endsWith(PROC_JOB_SPEC_SUFFIX)) removeFile(path.join(dir, name));
   }
 
   async logs(agentId: string, name: string, options: { tail?: number; offset?: number } = {}): Promise<ProcLogsResult> {
@@ -1452,7 +2129,7 @@ export interface ProcEndpointResponse {
 }
 
 function errorResponse(result: ProcFailure): ProcEndpointResponse {
-  return { status: result.status, body: { capability: PROC_CAPABILITY, error: result.message, code: result.code } };
+  return { status: result.status, body: { capability: PROC_CAPABILITY, capabilities: [...PROC_CAPABILITIES], error: one(result.message), code: result.code } };
 }
 
 function queryInt(value: string | null): number | undefined {
@@ -1472,7 +2149,7 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
   const route = request.pathname === base ? "" : request.pathname.slice(base.length);
   if (request.method === "GET" && route === "") {
     const jobs = await manager.list(request.agentId);
-    return { status: 200, body: { capability: PROC_CAPABILITY, jobs: jobs.map(procJobToWire), maxJobs: manager.maxJobsPerAgent } };
+    return { status: 200, body: { capability: PROC_CAPABILITY, capabilities: [...PROC_CAPABILITIES], jobs: jobs.map(procJobToWire), maxJobs: manager.maxJobsPerAgent } };
   }
   if (request.method === "GET" && route === "/logs") {
     const name = request.query.get("name") ?? "";
@@ -1482,7 +2159,7 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
       offset: queryInt(request.query.get("offset")),
     });
     if (!result.ok) return errorResponse(result);
-    return { status: 200, body: { capability: PROC_CAPABILITY, job: procJobToWire(result.job), text: result.text, offset: result.offset, rotated: result.rotated } };
+    return { status: 200, body: { capability: PROC_CAPABILITY, capabilities: [...PROC_CAPABILITIES], job: procJobToWire(result.job), text: result.text, offset: result.offset, rotated: result.rotated } };
   }
   if (request.method === "POST" && (route === "/start" || route === "/stop")) {
     let parsed: unknown;
@@ -1494,7 +2171,12 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
     if (route === "/start") {
       const body = daemonApiProcStartBodySchema.safeParse(parsed);
       if (!body.success) return errorResponse(failure(400, "proc_invalid_argv", "Give the command after --: raft proc start -- <command> [args...]"));
+      const restart = body.data.restart === undefined ? undefined : parseProcRestartPolicy(body.data.restart);
+      if (restart === null) {
+        return errorResponse(failure(400, "proc_invalid_restart", "--restart takes no, on-failure, on-failure:<N> (N from 1 to 1000) or always"));
+      }
       const result = await manager.start(request.agentId, {
+        ...(restart ? { restart } : {}),
         ...(body.data.name !== undefined ? { name: body.data.name } : {}),
         argv: body.data.argv,
         cwd: body.data.cwd,
@@ -1510,6 +2192,7 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
         status: 200,
         body: {
           capability: PROC_CAPABILITY,
+          capabilities: [...PROC_CAPABILITIES],
           job: procJobToWire(result.job),
           autoNamed: result.autoNamed,
           ...(result.stopsWithService ? { stopsWithService: true } : {}),
@@ -1521,7 +2204,7 @@ export async function handleProcRequest(manager: ProcJobManager | null, request:
     if (!isValidProcName(name)) return errorResponse(failure(400, "proc_invalid_name", "Name a job: raft proc stop <name>"));
     const result = await manager.stop(request.agentId, name, { force: body?.force === true });
     if (!result.ok) return errorResponse(result);
-    return { status: 200, body: { capability: PROC_CAPABILITY, job: procJobToWire(result.job), outcome: result.outcome, graceMs: result.graceMs } };
+    return { status: 200, body: { capability: PROC_CAPABILITY, capabilities: [...PROC_CAPABILITIES], job: procJobToWire(result.job), outcome: result.outcome, graceMs: result.graceMs } };
   }
-  return { status: 404, body: { capability: PROC_CAPABILITY, error: `No such proc route: ${request.method} ${request.pathname}`, code: "proc_not_found" } };
+  return { status: 404, body: { capability: PROC_CAPABILITY, capabilities: [...PROC_CAPABILITIES], error: `No such proc route: ${one(request.method)} ${one(request.pathname)}`, code: "proc_not_found" } };
 }

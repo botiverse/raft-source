@@ -6,12 +6,7 @@ import type { MobileTabId } from "../store/mobileNavStore";
  * (no query parameter does; old `?sidebarTab=` / `?tab=` are normalized away by
  * useRailLegacyRedirect).
  */
-export type RailMode = "search" | "activity" | "chat" | "members" | "computers" | "apps" | "tasks" | "settings" | "assistant" | "artifacts" | "app";
-
-/** What a place is checked against: the viewer's own assistant's DM, which shows the assistant page (MainLayout's DmRoute). */
-export interface PlaceContext {
-  assistantDmId?: string | null;
-}
+export type RailMode = "search" | "activity" | "chat" | "members" | "computers" | "apps" | "tasks" | "settings" | "artifacts" | "app";
 
 /**
  * One server page (a route under `/s/<slug>`) and how navigation treats it.
@@ -35,7 +30,7 @@ interface SurfaceSpec {
   pattern: RegExp;
   rail: RailMode;
   phone: MobileTabId | null;
-  memorable: boolean | ((rest: string, context: PlaceContext) => boolean);
+  memorable: boolean | ((rest: string) => boolean);
   place?: string;
   pageParams?: readonly string[];
 }
@@ -49,12 +44,7 @@ const SURFACES: readonly SurfaceSpec[] = [
   // A conversation's own search: a transient view of it.
   { pattern: /^\/(?:channel|dm)\/[^/]+\/search$/, rail: "chat", phone: "chat", memorable: false },
   { pattern: /^\/channel\/[^/]+$/, rail: "chat", phone: "chat", memorable: true, pageParams: ["chatTab"] },
-  // The viewer's own assistant's DM is the assistant page, no Chat place:
-  // remembered as one, every click on Chat landed on the assistant page.
-  {
-    pattern: /^\/dm\/[^/]+$/, rail: "chat", phone: "chat", pageParams: ["chatTab"],
-    memorable: (rest, { assistantDmId }) => !assistantDmId || rest !== `/dm/${assistantDmId}`,
-  },
+  { pattern: /^\/dm\/[^/]+$/, rail: "chat", phone: "chat", memorable: true, pageParams: ["chatTab"] },
   { pattern: /^\/(?:saved|drafts)$/, rail: "chat", phone: "chat", memorable: true },
   { pattern: /^\/threads(?:\/|$)/, rail: "chat", phone: "chat", memorable: false }, // legacy redirect
   // Search keeps its query and filters itself (raft:search-state): its place is the bare page, never a result.
@@ -62,8 +52,6 @@ const SURFACES: readonly SurfaceSpec[] = [
   { pattern: /^\/activity(?:\/|$)/, rail: "activity", phone: "activity", memorable: true, place: "/activity" },
   { pattern: /^\/inbox(?:\/|$)/, rail: "activity", phone: "activity", memorable: false }, // legacy redirect
   { pattern: /^\/tasks(?:\/|$)/, rail: "tasks", phone: "tasks", memorable: true, place: "/tasks", pageParams: TASKS_PAGE_PARAMS },
-  // A Home row on a phone, not a tab.
-  { pattern: /^\/assistant(?:\/|$)/, rail: "assistant", phone: "chat", memorable: true, place: "/assistant" },
   { pattern: /^\/artifacts(?:\/|$)/, rail: "artifacts", phone: null, memorable: true, place: "/artifacts" },
   { pattern: /^\/apps(?:\/|$)/, rail: "apps", phone: null, memorable: true, place: "/apps" },
   // An App opened from the rail into the main area (Raft Desktop, task #415 step 3): its own rail item is selected,
@@ -128,7 +116,6 @@ const TAB_HOMES: Record<RailMode, { home: string; alwaysHomeFor?: readonly ("gue
   computers: { home: "/computers" },
   apps: { home: "/apps" },
   settings: { home: "/settings/account" },
-  assistant: { home: "/assistant" },
   artifacts: { home: "/artifacts" },
   // No rail tab of Raft's lands on an App's page; asked for one, the Apps page.
   app: { home: "/apps" },
@@ -157,7 +144,6 @@ export function tabAlwaysLandsHome(tab: RailMode, viewer: { guest?: boolean; pho
 export function placeOf(
   address: string,
   serverSlug: string,
-  context: PlaceContext = {},
 ): { tab: RailMode; place: string } | null {
   if (!address.startsWith("/")) return null;
   const [pathname = "", query = ""] = address.split("#", 1)[0]!.split(/\?(.*)/s);
@@ -165,7 +151,7 @@ export function placeOf(
   const rest = restOf(pathname, pathBase);
   if (rest === null) return null;
   const surface = surfaceOf(rest);
-  const memorable = typeof surface.memorable === "function" ? surface.memorable(rest, context) : surface.memorable;
+  const memorable = typeof surface.memorable === "function" ? surface.memorable(rest) : surface.memorable;
   if (!memorable) return null;
   const allowed = surface.pageParams ?? [];
   const kept = query.split("&").filter((part) => part !== "" && allowed.includes(part.split("=", 1)[0]!));

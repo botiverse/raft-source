@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { artifactFileType, currentTimeMs, isArtifactFramedKind, keepArtifactCommentPlace } from "@botiverse/raft-shared";
 import type { ArtifactComment, ArtifactCommentId, ArtifactCommentPlace, ArtifactReviewId, ArtifactViewerData, ArtifactWebCommentsPage } from "@botiverse/raft-shared";
@@ -7,7 +7,6 @@ import type { PortholeFrameHandle } from "@botiverse/porthole/react";
 
 import { artifactSource } from "./artifactSource";
 import { useShownFile } from "./artifactShownFile";
-import type { ArtifactViewerActor } from "./artifactApi";
 import { useCommentBoxesAndPageOpens } from "./usePageOpenGate";
 import type { PageCommentRequest } from "./artifactPageComments";
 import { heldKeyboard } from "./artifactCardHold";
@@ -16,15 +15,11 @@ import { commentMarks } from "./artifactCommentMarks";
 import { useArtifactActivityRefresh } from "./useArtifactActivityRefresh";
 import { useArtifactCommentReading } from "./useArtifactCommentReading";
 import { useArtifactFramePage } from "./useArtifactFramePage";
-import type { ArtifactFramePage } from "./useArtifactFramePage";
-import type { ArtifactCommentReadMark, ArtifactMarkPlaces } from "./artifactCommentListOrder";
-import type { CommentBoxState } from "./useCommentBoxes";
 import { useUnsentCommentOffer } from "./useUnsentCommentOffer";
 import { followedPlace, inClient, sameRect, trackedPlaces } from "./artifactTrackedPlaces";
-import type { FrameBox, TrackedPlace, TrackedPlaces } from "./artifactTrackedPlaces";
+import type { FrameBox, TrackedPlace } from "./artifactTrackedPlaces";
 import { useArtifactMargin } from "./useArtifactMargin";
 import { landingStep } from "./artifactLandingPlace";
-import type { ArtifactMarginLayer } from "./useArtifactMargin";
 import type { ArtifactCommentsOpening } from "./artifactViewerStore";
 
 export type { TrackedPlace } from "./artifactTrackedPlaces";
@@ -33,190 +28,12 @@ export type { ArtifactCommentBubble, ArtifactCommentsReview, ArtifactCommentTarg
 import { captureLiveAnchor } from "./artifactCommentsShapes";
 import type { ArtifactCommentBubble, ArtifactCommentsReview, ArtifactCommentTarget, ArtifactFrameLayer, SentFrom, ShownReview } from "./artifactCommentsShapes";
 import { useReviewFilter } from "./artifactReviewFilter";
-import type { ArtifactReviewFilter } from "./artifactReviewFilter";
+import { ArtifactCommentsContext as Context, useArtifactComments } from "./artifactCommentsContextRef";
+import type { ArtifactCommentsState } from "./artifactCommentsContextRef";
 import { useOwnerTimers } from "../../utils/ownerDocument";
 
-export { followedPlace, inClient };
-export type { FrameBox };
-
-export interface ArtifactCommentsState {
-  data: ArtifactViewerData;
-  /** The file shown: comments start on it. */
-  shownPath: string | null;
-  /** The file the frame is on (a link in the page may have opened another, Porthole `page`): its comments are marked, new ones go there. */
-  framePage: ArtifactFramePage;
-  /** Who is signed in (the viewer data's `viewer`). */
-  viewer: ArtifactViewerActor;
-  /** The comments loaded so far (the newest page, then earlier ones on request); null while loading. */
-  comments: ArtifactComment[] | null;
-  failed: boolean;
-  /** Earlier comments are on pages not loaded yet. */
-  hasEarlier: boolean;
-  loadingEarlier: boolean;
-  /** The last request for earlier comments failed (the list offers to try again). */
-  earlierFailed: boolean;
-  loadEarlier: () => void;
-  /** Load the newest page again (what others or an earlier attempt posted meanwhile). */
-  reload: () => void;
-  /**
-   * The review (S8) the list shows alone, opened from its Activity row: its comments are loaded
-   * with the newest page (`comments(id, { review })`) and the list shows only those until
-   * `showAllComments` (which the slot's owner answers, its address losing `review`). Null: every
-   * comment.
-   */
-  reviewShown: ArtifactReviewId | null;
-  /**
-   * What the server answered for it, once loaded (null until then): `ok` with the review (its
-   * summary is `review.body`, not a comment of the list) and the ids of its comments; `missing`
-   * (`page.review` null: not a review of this Artifact, nothing to list); `failed` (`reload` tries
-   * again).
-   */
-  shownReview: ShownReview | null;
-  showAllComments: () => void;
-  /** The review opened at, for the list's Filter button (useReviewFilter); null: none. */
-  reviewFilter: ArtifactReviewFilter | null;
-  panelOpen: boolean;
-  setPanelOpen: (open: boolean) => void;
-  /**
-   * The comment the viewer landed on (`landOn`, a comment's Activity row), once the loaded list
-   * had it: its thread became the one being read, and its bubble opens at its place (a framed
-   * page's beside its mark's box once the frame says where, `anchored`, however long that takes up
-   * to LANDING_FRAME_CAP_MS: no report says where a marker is, and since Porthole's P133 a posted
-   * one sits at its paragraph's end, not always on that box; a text or csv file's at its marker).
-   * A comment with no marker (on the whole Artifact, a page's place, a lost passage) opens the list on it instead; so does a frame
-   * that failed (`frameFailed`) while it waits, until the frame says where after all. Null until
-   * then, and with none to land on.
-   */
-  landedOn: ArtifactCommentId | null;
-  /** The thread being read: highlighted in the list and in the page. */
-  activeThreadId: ArtifactCommentId | null;
-  /** Raft's own: a click in the list, a shell marker, a landing. */
-  setActiveThreadId: (id: ArtifactCommentId | null) => void;
-  /**
-   * The key of the frame's report that made `activeThreadId` the one being read in the list (its
-   * marker clicked while the list was open, Porthole `activated`), new for each; null when Raft set
-   * it. A view the page's report opens takes no focus and no press for its first moments
-   * (THREAT_MODEL §6).
-   */
-  threadFromFrame: number | null;
-  /**
-   * A marker in the page was clicked (the page's word, with the marker's box in client px): its
-   * thread's bubble opens beside it, or, while the list is open, the list on it (one list at a
-   * time, co-design S8). Either takes no focus and is armed, but for a card opened with the focus
-   * in this frame (`focusedFrame`, read as the report arrived), or in place of a held one: that one
-   * takes it on its container, and is held (`keyboard`, P134). Whether it opened (only a thread the
-   * frame was given a mark for).
-   */
-  openThreadFromFrame: (id: string, rect: AnnotationRect | null, focusedFrame?: HTMLIFrameElement | null) => boolean;
-  /** The thread a marker is hovered for (the page shows its passage as active). */
-  hoveredThreadId: ArtifactCommentId | null;
-  setHoveredThreadId: (id: ArtifactCommentId | null) => void;
-  /**
-   * The card floating beside a marker or a selection (ArtifactCommentBubble; a bottom sheet on a
-   * phone): a thread to read and reply to, or a new comment to write (a selection's Comment, the
-   * page's own button). One at a time.
-   */
-  bubble: ArtifactCommentBubble | null;
-  /** Raft's own marker (a text or csv file's) clicked: the thread's bubble beside it. */
-  openThreadBubble: (id: ArtifactCommentId, rect: AnnotationRect, anchorEl?: Element | null) => void;
-  /** The held card's way on (artifactCardHold): the list, with the focus on this thread's card, which answers no key. */
-  openThreadInList: (id: ArtifactCommentId) => void;
-  /** A selection's Comment (Raft's own button): a new comment's bubble at the selection, focused. */
-  composeAt: (target: ArtifactCommentTarget, rect: AnnotationRect | null, anchorEl?: Element | null) => void;
-  closeBubble: () => void;
-  /** The person pressed in the bubble: from now on it stays where it is (the page can't move it), and it is no longer held. */
-  pinBubble: () => void;
-  /** The focus went into the bubble's controls: it stays where it is, re-armed by no move of the page's, and stays held. */
-  keepBubble: () => void;
-  /** The open card is held (artifactCardHold): no report of the frame's opens anything else. */
-  cardHeld: boolean;
-  /** Puts the keyboard back on a mark's marker in the frame (`focusMark`, P134). False: no frame to tell. */
-  focusMark: (id: ArtifactCommentId) => boolean;
-  /**
-   * Where in the page the reader is now (Porthole P155 `annotations.place()`), for a comment on the whole Artifact as
-   * its box opens: the page and hash as Raft keeps them (keepArtifactCommentPlace, the scroll left out). Null where
-   * there is none to tell: no frame, `"unsupported"` (an older shell, no answer in 3 s), a frame without annotations.
-   */
-  pagePlace: () => Promise<ArtifactCommentPlace | null>;
-  /** A landed thread on a text or csv file, whose bubble waits for its marker (ArtifactShellComments). */
-  shellLanding: ArtifactCommentId | null;
-  /** The landed thread's marker is here (client px; null: none drawn, the list opens on it instead). */
-  landBubble: (rect: AnnotationRect | null, anchorEl?: Element | null) => void;
-  /**
-   * The framed page failed or fell back (ArtifactFrame's error or fallback view: a real failure,
-   * not a slow page) while `failed`, and is back (a retry) once it isn't. A landing waiting for the
-   * frame shows the list on its comment meanwhile, and still opens its card if the frame says where.
-   */
-  frameFailed: (failed: boolean) => void;
-  /** The framed page has loaded (its loading splash is gone; ArtifactFrame reports it): false until then and once it goes. */
-  pageShown: boolean;
-  pageLoaded: (loaded: boolean) => void;
-  /**
-   * The page asked to open the box at its anchor (Porthole `comments.open`,
-   * already checked: parsePageCommentRequest), with the frame's box to open
-   * it beside. Whether it opened: not where the viewer may not comment, not
-   * within a second of the last one, and never over a comment the person is
-   * writing or a place they chose (a page can't replace or move their words).
-   */
-  openFromPage: (request: PageCommentRequest, frameRect?: AnnotationRect | null) => boolean;
-  askPageOpen: (stillOpen: boolean) => boolean; // whether the page may open its box now, counted when it may (artifactPageOpenGate); comment mode's box asks it too
-  /** A new-comment box says whether it holds words the person wrote (not a page's untouched draft). */
-  setComposerHasOwnText: (own: boolean) => void;
-  /**
-   * Some comment box here holds the person's own words: any box (a new comment's, a reply, an
-   * edit, a draft's, the one at the foot), not a page's untouched draft. A newer version then
-   * waits behind its strip (useFollowLatest): content never moves under someone writing.
-   */
-  holdsOwnWords: boolean;
-  /** Some box is focused, or open on the person's act (any but the list's foot), even empty (voice text may not have landed): a newer version waits too. */
-  boxEngaged: boolean;
-  /** A box (`box`: its own id) says what it is now (CommentBoxState); null when it goes. */
-  reportBox: (box: string, state: CommentBoxState | null) => void;
-  /**
-   * A new comment left unsent before a reload, at lines or rows of the file shown, waiting for them
-   * to be drawn (ArtifactShellComments answers `reopenUnsent`: its card opens where they are; null,
-   * not found, it goes to the list's foot). Null: none waiting (useUnsentCommentOffer).
-   */
-  unsentAt: ArtifactCommentTarget | null;
-  reopenUnsent: (rect: AnnotationRect | null, anchorEl?: Element | null) => void;
-  /** An unsent comment's draft key the list's foot box takes the words of (made again on it), or null. */
-  unsentForList: string | null;
-  /**
-   * For a framed page, without comment mode (ArtifactReviewContext adds its drafts and selections
-   * on top): the posted threads' marks, the one being read, the open card's mark followed, and the
-   * frame's reports (a marker clicked opens its thread; the followed mark's moves move its card).
-   */
-  frame: ArtifactFrameLayer;
-  /** Where the open thread card's mark moved to (`tracked`); read through `useTrackedPlace`. */
-  trackedPlaces: TrackedPlaces;
-  /** A Markdown Artifact's comments as cards in the margin beside it (useArtifactMargin, #152). */
-  margin: ArtifactMarginLayer;
-  /** The lines or rows of the file the shell draws, for line and row anchors (null: a page, or not loaded). */
-  shellUnits: { path: string; units: readonly string[] } | null;
-  setShellUnits: (units: { path: string; units: readonly string[] } | null) => void;
-  added: (comment: ArtifactComment) => void;
-  /**
-   * A comment just sent from a box that closes or clears when it sends (stdrc, #proj-workspace:#119:
-   * there it seemed to vanish): added, its thread the one being read. From a card at a place a
-   * marker shows (`from`: a selection's Comment, a new comment's card; a passage, region, lines,
-   * rows), that card becomes its thread's card in place, marked sent (`sentId`) until it closes; the
-   * list doesn't open (xxchan). Else (the list's foot, a page's place, the list open, another card
-   * open meanwhile) the list opens on it (the DS active card), marked sent until the list closes.
-   */
-  revealSent: (comment: ArtifactComment, from?: SentFrom | null) => void;
-  /** The comment `revealSent` showed, marked sent there; null once its card or the list closes. */
-  sentId: ArtifactCommentId | null;
-  replaced: (comment: ArtifactComment) => void;
-  removed: (id: ArtifactCommentId) => void;
-  /** Where the reader had read the comments to, for the list's "new" as it opens (useArtifactCommentReading). */
-  readMark: ArtifactCommentReadMark;
-  /** Where the frame last said each posted thread's mark is in the file shown, for Page order; null before it said. */
-  markPlaces: () => ArtifactMarkPlaces | null;
-  /** The frame has said where marks are in the file and version shown. */
-  placesKnown: boolean;
-}
-
-const Context = createContext<ArtifactCommentsState | null>(null);
+export { followedPlace, inClient, useArtifactComments };
+export type { ArtifactCommentsState, FrameBox };
 
 /** How many comments the Artifact has: with earlier pages not loaded, the card's count; else what's loaded (placeholders don't count). */
 export function commentCount(comments: ArtifactCommentsState): number {
@@ -230,9 +47,9 @@ export function useTrackedPlace(): TrackedPlace | null {
   return useSyncExternalStore(subscribe, () => places?.get() ?? null);
 }
 
-/** The comments of the Artifact open in the viewer, shared by the list, the box and the page's markers. */
-export function useArtifactComments(): ArtifactCommentsState | null {
-  return useContext(Context);
+/** Replays a captured comments context value into a workspace tab slot without remounting or portaling. */
+export function ArtifactCommentsContextReplay({ value, children }: { value: ArtifactCommentsState | null; children: ReactNode }) {
+  return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 
 interface Loaded {
@@ -312,7 +129,7 @@ function withNewest(prev: Loaded | null, id: string, [page, reviewed]: NewestAns
   return { ...prev, comments: withReview(withReview(page.comments, before), reviewed?.comments ?? []), failed: false, shownReview };
 }
 
-export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRow = null, listOn = null, children }: {
+export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRow = null, landSeq = 0, listOn = null, children }: {
   data: ArtifactViewerData;
   /** At a review (its Activity row): the list opens on its comments alone, until its `onShowAll`. */
   review?: ArtifactCommentsReview | null;
@@ -324,6 +141,8 @@ export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRo
    * nothing to land on.
    */
   landOn?: ArtifactCommentId | null;
+  /** Bumped on tab re-open (`TabState.openSeq`) so opening the same `landOn` comment again re-lands. */
+  landSeq?: number;
   /**
    * Opened on its comments (a message card's count, or a card with new comments): the list opens,
    * once per opening (a new object), on the thread of its first new comment (`at`) when there is
@@ -420,14 +239,14 @@ export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRo
   // A comment the list doesn't have (posted since it loaded: a row opened again) loads the newest
   // page again once, `waiting` on the list it wasn't in, and lands in that answer.
   // oxlint-disable-next-line react-doctor/no-derived-useState -- the comment last landed on (or given up on), so each one asked for lands once.
-  const [landing, setLanding] = useState<{ asked: ArtifactCommentId; landed: boolean; waiting?: Loaded } | null>(null);
+  const [landing, setLanding] = useState<{ asked: ArtifactCommentId; seq: number; landed: boolean; waiting?: Loaded } | null>(null);
   const shownFile = useShownFile(data), shownPath = shownFile.file?.path ?? null;
   const framePage = useArtifactFramePage(data, shownPath), framePath = framePage.path, commentPath = framePage.of(null);
   const [loads, setLoads] = useState(0);
-  if (landOn !== null && current !== null && comments !== null && (landing?.asked !== landOn || (landing.waiting && landing.waiting !== current))) {
+  if (landOn !== null && current !== null && comments !== null && (landing?.asked !== landOn || landing?.seq !== landSeq || (landing.waiting && landing.waiting !== current))) {
     const thread = threadOfComment(comments, landOn, olderCursor !== null);
-    const reloading = thread === null && landing?.asked !== landOn;
-    setLanding({ asked: landOn, landed: thread !== null, ...(reloading ? { waiting: current } : {}) });
+    const reloading = thread === null && (landing?.asked !== landOn || landing?.seq !== landSeq);
+    setLanding({ asked: landOn, seq: landSeq, landed: thread !== null, ...(reloading ? { waiting: current } : {}) });
     if (reloading) setLoads((n) => n + 1);
     if (thread !== null) {
       setActiveThreadRaft(thread);
@@ -774,6 +593,8 @@ export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRo
   const shellLanding = landingBubble?.where === "shell" ? landingBubble.id : null;
   const sentId = listSentId ?? (bubble?.kind === "thread" ? bubble.sent ?? null : null);
 
+  const postComment = useCallback<ArtifactCommentsState["postComment"]>((targetId, input) => artifactSource().postComment(targetId, input), []);
+
   const value = useMemo<ArtifactCommentsState>(() => ({
     data, shownPath, framePage, viewer, comments, failed,
     hasEarlier: olderCursor !== null, loadingEarlier, earlierFailed, loadEarlier, reload,
@@ -782,7 +603,7 @@ export function ArtifactCommentsProvider({ data, review = null, landOn: landOnRo
     bubble, openThreadBubble, openThreadInList, composeAt, closeBubble, pinBubble, keepBubble, cardHeld,
     focusMark, pagePlace, shellLanding, landBubble, frameFailed, pageShown, pageLoaded, openFromPage, askPageOpen,
     setComposerHasOwnText, holdsOwnWords, boxEngaged, reportBox, unsentAt, reopenUnsent, unsentForList,
-    frame, trackedPlaces: places, margin, shellUnits, setShellUnits, added, revealSent, sentId, replaced, removed, readMark, markPlaces, placesKnown,
-  }), [readMark, markPlaces, placesKnown, data, shownPath, framePage, viewer, comments, failed, olderCursor, loadingEarlier, earlierFailed, loadEarlier, reload, reviewShown, shownReview, showAllComments, reviewFilter, panelOpen, setPanelOpen, landedOn, activeThreadId, setActiveThreadId, threadFromFrame, openThreadFromFrame, hoveredThreadId, bubble, openThreadBubble, openThreadInList, composeAt, closeBubble, pinBubble, keepBubble, cardHeld, focusMark, pagePlace, shellLanding, landBubble, frameFailed, pageShown, pageLoaded, openFromPage, askPageOpen, setComposerHasOwnText, frame, places, margin, shellUnits, added, revealSent, sentId, replaced, removed, holdsOwnWords, boxEngaged, reportBox, unsentAt, reopenUnsent, unsentForList]);
+    frame, trackedPlaces: places, margin, shellUnits, setShellUnits, added, postComment, revealSent, sentId, replaced, removed, readMark, markPlaces, placesKnown,
+  }), [readMark, markPlaces, placesKnown, data, shownPath, framePage, viewer, comments, failed, olderCursor, loadingEarlier, earlierFailed, loadEarlier, reload, reviewShown, shownReview, showAllComments, reviewFilter, panelOpen, setPanelOpen, landedOn, activeThreadId, setActiveThreadId, threadFromFrame, openThreadFromFrame, hoveredThreadId, bubble, openThreadBubble, openThreadInList, composeAt, closeBubble, pinBubble, keepBubble, cardHeld, focusMark, pagePlace, shellLanding, landBubble, frameFailed, pageShown, pageLoaded, openFromPage, askPageOpen, setComposerHasOwnText, frame, places, margin, shellUnits, added, postComment, revealSent, sentId, replaced, removed, holdsOwnWords, boxEngaged, reportBox, unsentAt, reopenUnsent, unsentForList]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }

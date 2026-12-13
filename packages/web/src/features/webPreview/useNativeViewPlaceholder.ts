@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import type { DesktopWebPreviewBounds, DesktopWebPreviewHideOptions } from "@botiverse/raft-shared";
 
+import { closeToastsIn } from "../../components/toastBridge";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import { emitExternalLeave } from "../../utils/externalLeave";
 import { docOf, viewOf } from "../../utils/ownerDocument";
 import { openNativeViewHole } from "./nativeViewHole";
 import type { NativeViewHole } from "./nativeViewHole";
-import { overlayCovers } from "./webPreviewOverlayDom";
+import { OVERLAY_PORTAL_SELECTOR, onlyToastsCover, overlayCovers } from "./webPreviewOverlayDom";
 import { useOverlayCovers } from "./webPreviewOverlays";
 
 /** What a placeholder needs of the shell: the single view's bridge, or the tabs' (both have these). */
@@ -55,13 +56,16 @@ function painted(): Promise<void> {
  * closes. Returns whether it is covered and that still. `stillKey` names the
  * page the still is of (the tab): a still of another one is never shown.
  * `native`: whether a view lies under the placeholder now (an empty tab has
- * none and shows its own content there: no hole is cut over it).
+ * none and shows its own content there: no hole is cut over it). `active` false: the placeholder is mounted but not
+ * on screen (a page tab hidden under workspace tabs): it reports nothing (no box, no visibility, no press), so the
+ * view shown elsewhere is never moved to it.
  */
 export function useNativeViewPlaceholder(
   placeholderRef: RefObject<HTMLElement | null>,
   view: NativeViewPlacement,
   stillKey = "",
   native = true,
+  active = true,
 ): { covered: boolean; snapshot: string | null } {
   const [still, setStill] = useState<{ key: string; image: string } | null>(null);
   // The still is taken when the overlay comes, of the page showing then: the key only labels it.
@@ -81,7 +85,7 @@ export function useNativeViewPlaceholder(
   useEffect(() => {
     const element = placeholderRef.current;
     elementRef.current = element;
-    if (!element) return;
+    if (!element || !active) return;
     let frame = 0;
     const send = () => {
       if (frame) cancelAnimationFrame(frame);
@@ -105,7 +109,7 @@ export function useNativeViewPlaceholder(
       window.removeEventListener("scroll", schedule, true);
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [placeholderRef, view]);
+  }, [active, placeholderRef, view]);
 
   // The overlay rule: hidden (with its still shown here) while an overlay overlaps.
   const covered = useOverlayCovers(placeholderRef);
@@ -113,6 +117,7 @@ export function useNativeViewPlaceholder(
   // (detected synchronously in effect via overlayCovers before useOverlayCovers catches up) hides without capturing.
   const visibilityStateRef = useRef<"init" | "shown" | "hidden">("init");
   useEffect(() => {
+    if (!active) return;
     const coveredNow = covered || (elementRef.current !== null && overlayCovers(elementRef.current));
     let current = true;
     if (view.raisesPage === true) {
@@ -182,7 +187,19 @@ export function useNativeViewPlaceholder(
     return () => {
       current = false;
     };
-  }, [view, covered, native]);
+  }, [active, view, covered, native]);
+
+  // No longer active (a page tab hidden): as unmounted below, and it starts over as new when it is active again, so
+  // an overlay still over it then hides the view at once instead of being taken as already hidden.
+  useEffect(() => {
+    if (active) return;
+    visibilityStateRef.current = "init";
+    raiseRequestRef.current += 1;
+    holeRef.current?.close();
+    holeRef.current = null;
+    if (raisedRef.current) void view.setVisible(false, { snapshot: false }).catch(() => {});
+    raisedRef.current = false;
+  }, [active, view]);
 
   // Unmounted (or another view) while raised: the hole goes with the placeholder, and the view hides as it would
   // have under a still, which lowers the page too (nothing is left for it to be above).
@@ -196,11 +213,33 @@ export function useNativeViewPlaceholder(
     visibilityStateRef.current = "init";
   }, [view]);
 
+  // Covered by toasts only (no menu, dialog or drag): a press in the page's place closes them, so the page is back
+  // at once instead of a still (or, raised, a page whose presses all go to Raft) for the toasts' whole life: the
+  // "signed in without asking" toast over a rail App just signed in kept it unclickable for seconds
+  // (#proj-workspace:#496). The press itself lands nowhere (it reaches the Raft page, not the browser page).
+  useEffect(() => {
+    if (!covered || !active) return;
+    const element = elementRef.current;
+    if (!element) return;
+    const doc = docOf(element);
+    const onPress = (event: PointerEvent) => {
+      if (!element.isConnected) return;
+      const rect = element.getBoundingClientRect();
+      if (event.clientX < rect.left || event.clientX >= rect.right || event.clientY < rect.top || event.clientY >= rect.bottom) return;
+      // On a toast itself: the toast's own (its close button, a swipe, its action).
+      const target = event.target as Element | null;
+      if (typeof target?.closest === "function" && target.closest(OVERLAY_PORTAL_SELECTOR)) return;
+      if (onlyToastsCover(element, doc)) closeToastsIn(doc);
+    };
+    doc.addEventListener("pointerdown", onPress, true);
+    return () => doc.removeEventListener("pointerdown", onPress, true);
+  }, [active, covered]);
+
   // A press inside the shell's native browser view never reaches this document: emit an external
   // leave (`area: "native-browser"`, `kind: "press"`, as the shell reports it) while this
   // placeholder is uncovered and connected (#proj-workspace:#385).
   useEffect(() => {
-    if (covered) return;
+    if (covered || !active) return;
     const onLeave = getDesktopBridge()?.webPreview?.onLeave;
     if (!onLeave) return;
     return onLeave((kind) => {
@@ -209,7 +248,7 @@ export function useNativeViewPlaceholder(
       const doc = docOf(element);
       emitExternalLeave({ area: "native-browser", kind, host: element, view: viewOf(doc) });
     });
-  }, [covered]);
+  }, [active, covered]);
 
   return { covered, snapshot: covered && still && still.key === stillKey ? still.image : null };
 }

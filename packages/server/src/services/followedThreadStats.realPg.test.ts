@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
 import { sql } from "drizzle-orm";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { closeDatabase, getDb, initDatabase } from "../db/index";
@@ -102,7 +101,7 @@ test(
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationUrl = databaseUrlFor(REAL_PG_URL, databaseName, "b1-followed-migrator");
       const migrationPool = new pg.Pool({ connectionString: migrationUrl, max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
 
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName, "b1-followed-service");

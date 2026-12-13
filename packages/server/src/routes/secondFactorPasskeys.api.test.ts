@@ -414,19 +414,29 @@ test("step-up and turning it off with a passkey; options are bound to the signed
   assert.equal((await auditsOf(human.id, "account.second_factor_backup_code_used")).length, 0, "no backup code was used");
 });
 
-test("native Android: an allow-listed apk-key-hash origin answers the step-up; any other apk-key-hash, or registering from it, is refused", async ({ app, seed }) => {
+test("native Android: an allow-listed apk-key-hash origin registers and answers step-up; any other apk-key-hash is refused", async ({ app, seed }) => {
   const { session, device } = await enforcedWithPasskey(app.baseUrl, seed);
   const otherApp = androidApkKeyHashOrigin(ANDROID_CERT_SHA256.replace(/^..:/, "00:"));
-  for (const origin of [otherApp, "android:apk-key-hash:", "android:apk-key-hash:*", `${ANDROID_ORIGIN}=`, "ios:bundle-id:build.raft.app"]) {
+  const disallowedOrigins = [otherApp, "android:apk-key-hash:", "android:apk-key-hash:*", `${ANDROID_ORIGIN}=`, "ios:bundle-id:build.raft.app"];
+  for (const origin of disallowedOrigins) {
     const refused = await post(app.baseUrl, `${BASE}/step-up`, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token), { origin }) }, session.token);
     assert.equal(refused.status, 400, origin);
     assert.equal(refused.body.code, "second_factor_code_invalid", origin);
   }
-  const registration = await registrationOptions(app.baseUrl, session.token, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token)) });
-  const fromApp = await post(app.baseUrl, `${BASE}/passkeys/registration/verify`, { response: authenticator().register(registration, { origin: ANDROID_ORIGIN }) }, session.token);
-  assert.notEqual(fromApp.status, 200, "registration stays web-only");
+  for (const origin of disallowedOrigins) {
+    const registration = await registrationOptions(app.baseUrl, session.token, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token)) });
+    const refusedReg = await post(app.baseUrl, `${BASE}/passkeys/registration/verify`, { response: authenticator().register(registration, { origin }) }, session.token);
+    assert.equal(refusedReg.status, 400, origin);
+    assert.equal(refusedReg.body.code, "passkey_invalid", origin);
+  }
 
-  const stepped = await post(app.baseUrl, `${BASE}/step-up`, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token), { origin: ANDROID_ORIGIN }) }, session.token);
+  const androidDevice = authenticator();
+  const registration = await registrationOptions(app.baseUrl, session.token, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token)) });
+  const fromApp = await post(app.baseUrl, `${BASE}/passkeys/registration/verify`, { response: androidDevice.register(registration, { origin: ANDROID_ORIGIN }) }, session.token);
+  assert.equal(fromApp.status, 200, JSON.stringify(fromApp.body));
+  assert.ok((fromApp.body.passkey as Json).id);
+
+  const stepped = await post(app.baseUrl, `${BASE}/step-up`, { webauthn: androidDevice.assert(await stepUpOptions(app.baseUrl, session.token), { origin: ANDROID_ORIGIN }) }, session.token);
   assert.equal(stepped.status, 200, JSON.stringify(stepped.body));
   assert.deepEqual(stepped.body, { verified: true });
 });
@@ -436,13 +446,14 @@ test("turning it on with an existing passkey (A9): backup codes, this sign-in ve
   const session = await signInForTest(human.id);
   const elsewhere = await signInForTest(human.id);
   const device = authenticator();
-  await registerPasskey(app.baseUrl, session.token, device);
+  const passkeyId = await registerPasskey(app.baseUrl, session.token, device);
 
   const enabled = await post(app.baseUrl, `${BASE}/enable`, { webauthn: device.assert(await stepUpOptions(app.baseUrl, session.token)) }, session.token);
   assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
   assert.equal((enabled.body.backupCodes as string[]).length, 10);
   const families = await getDb().select().from(sessionFamilies).where(eq(sessionFamilies.userId, human.id));
   assert.equal(families.find((f) => f.id === session.familyId)!.secondFactorMethod, "passkey");
+  assert.equal(families.find((f) => f.id === session.familyId)!.stepUpPasskeyId, passkeyId, "removing that passkey would sign this one out");
   assert.ok(families.find((f) => f.id === elsewhere.familyId)!.revokedAt);
   const refresh = (refreshToken: string) => post(app.baseUrl, "/api/auth/refresh", { refreshToken });
   const refreshedElsewhere = await refresh(elsewhere.refreshToken);

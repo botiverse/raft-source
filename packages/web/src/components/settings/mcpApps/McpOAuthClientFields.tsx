@@ -61,7 +61,6 @@ export function McpOAuthClientFields({ value, onChange, policy = null, raftClien
         <FormField label={t({ id: "settings.mcpApp.oauthClient.clientSecret" })} size="compact"><Input required type="password" autoComplete="new-password" maxLength={16000} disabled={disabled} value={value.clientSecret} onChange={handleClientSecretChange} /></FormField>
         <p className="text-caption text-foreground-muted" data-testid="mcp-oauth-client-fixed">
           {t({ id: "settings.mcpApp.google.fixed" }, {
-            method: <InlineCode key="method">{policy.tokenEndpointAuthMethod}</InlineCode>,
             scopes: <InlineCode key="scopes">{policy.scopes.map(googleScopeName).join(" ")}</InlineCode>,
           })}
         </p>

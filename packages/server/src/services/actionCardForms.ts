@@ -24,8 +24,7 @@
 //
 // Production form cards: feedback:submit (services/feedbackCardForm.ts),
 // agent:approve_call (services/agentApproveCallForm.ts), question:ask
-// (services/questionAskForm.ts), assistant:owner_action
-// (services/assistantOwnerActionCards.ts) and request:prepare
+// (services/questionAskForm.ts) and request:prepare
 // (services/preparedRequestCards.ts).
 // Tests register others with setActionCardFormHandlerForTest.
 
@@ -45,7 +44,7 @@ import { actionCardFormIssue, checkActionCardFormValues } from "@botiverse/raft-
 import type { Server as SocketServer } from "socket.io";
 import type { getDb } from "../db/index";
 import { agentApproveCallFormHandler } from "./agentApproveCallForm";
-import { assistantOwnerActionFormHandler, type OwnerConfirmRequest } from "./assistantOwnerActionCards";
+import { type OwnerConfirmRequest } from "./ownerRouteDispatch";
 import { feedbackCardFormHandler } from "./feedbackCardForm";
 import { questionAskFormHandler } from "./questionAskForm";
 import { preparedRequestFormHandler } from "./preparedRequestCards";
@@ -89,8 +88,7 @@ export interface ActionCardFormContext<T extends StoredActionCardActionType = St
   io?: SocketServer | null;
   /**
    * The submitter's own request (the app and their Authorization header), for
-   * a handler whose action runs one of their own routes: an assistant
-   * owner-action card's Confirm (assistantOwnerActionCards.ts), a
+   * a handler whose action runs one of their own routes: a
    * request:prepare card's (preparedRequestCards.ts). Absent outside a request.
    */
   ownerRequest?: OwnerConfirmRequest;
@@ -156,7 +154,6 @@ type Registry = { [T in StoredActionCardActionType]?: ActionCardFormHandler<T, u
 const HANDLERS: Registry = {
   "feedback:submit": feedbackCardFormHandler,
   "agent:approve_call": agentApproveCallFormHandler,
-  "assistant:owner_action": assistantOwnerActionFormHandler,
   "question:ask": questionAskFormHandler,
   "request:prepare": preparedRequestFormHandler,
 };

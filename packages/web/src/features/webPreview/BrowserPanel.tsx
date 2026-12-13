@@ -1,27 +1,21 @@
 import { useCallback, useContext, useEffect, useRef } from "react";
 import type { KeyboardEvent } from "react";
 import { useIntl } from "react-intl";
-import { ArrowLeft, Globe, X } from "lucide-react";
+import { ArrowLeft, X } from "lucide-react";
 import type { DesktopWebPreviewTabsBridge } from "@botiverse/raft-shared";
 import { Panel, PanelAction, PanelActions, PanelHeader, PanelHeaderContent } from "@botiverse/raft-ui";
 
 import Tooltip from "../../components/ui/Tooltip";
-import EmptyState from "../../components/ui/EmptyState";
 import { PanelHeadChromeContext, RowExpandAction, RowRegionBody, useHeadWidth, useRowExpand, useRowInRow } from "../../components/layout/appPanelHead";
 import { useOpenArtifactTitle } from "../../apps/artifacts";
 import { usePaneFrame } from "../../components/layout/paneFocus";
-import { isApplePlatform } from "../../utils/keyboardShortcuts";
-import { BrowserAddressBar } from "./BrowserAddressBar";
-import { BrowserBlockedNotice } from "./BrowserBlockedNotice";
-import { BrowserFindBar } from "./BrowserFindBar";
-import { BrowserPermissionPrompt } from "./BrowserPermissionPrompt";
 import { BrowserTabStrip } from "./BrowserTabStrip";
+import { BrowserTabNotices } from "./BrowserTabNotices";
+import { BrowserTabPage } from "./BrowserTabPage";
+import { BrowserToolRow } from "./BrowserToolRow";
+import { useBrowserFindKeys } from "./useBrowserFindKeys";
 import { fitBrowserHead, GRIP_ROOM } from "./browserHeadFit";
 import { browserOf, browserTabLabel, useBrowserTabsStore } from "./browserTabsStore";
-import { hasBrowserFind } from "./browserViews";
-import { DesktopBrowserView } from "./DesktopBrowserView";
-import { useNewTabApps, useNewTabRecent } from "./newTabData";
-import { NewTabPage } from "./NewTabPage";
 import { ArtifactSwitchChip } from "./SwitchChip";
 
 const GRIP_ROOM_STYLE = { minWidth: GRIP_ROOM };
@@ -32,7 +26,8 @@ const GRIP_ROOM_STYLE = { minWidth: GRIP_ROOM };
  * place: a tab row (the switch chip while the conversation's Artifact is open
  * behind it, the tabs, New tab, then the row's Expand and Close), an address
  * row for the tab in front, the find row while a search of its page is open
- * (BrowserFindBar: Cmd/Ctrl+F in the page or in the panel), and that tab's
+ * (BrowserFindBar: Cmd/Ctrl+F in the page or in the panel), the tab's device
+ * prompt and refusals (BrowserToolRow, BrowserTabNotices), and that tab's
  * page in the shell's native view (DesktopBrowserView). An empty tab shows a
  * line in the page's place.
  *
@@ -53,12 +48,9 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
   const browser = useBrowserTabsStore((s) => browserOf(s, conversationId));
   const closeBrowser = useBrowserTabsStore((s) => s.close);
   const close = useCallback(() => closeBrowser(conversationId), [closeBrowser, conversationId]);
-  const find = useBrowserTabsStore((s) => s.find[conversationId]);
-  const openFind = useBrowserTabsStore((s) => s.openFind);
-  const stepFind = useBrowserTabsStore((s) => s.stepFind);
-  const canFind = hasBrowserFind(bridge);
   const frontId = browser ? (browser.tabs.find((tab) => tab.id === browser.activeId) ?? browser.tabs[0])?.id ?? null : null;
   const frontHasPage = browser ? (browser.tabs.find((tab) => tab.id === frontId)?.url ?? null) !== null : false;
+  const findKeys = useBrowserFindKeys(bridge, conversationId, frontId, frontHasPage);
   const chrome = useContext(PanelHeadChromeContext);
   const rowTabs = chrome?.tabs ?? null;
   const inRow = useRowInRow("artifact");
@@ -66,8 +58,6 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
   const [measureHead, headWidth] = useHeadWidth();
   const [measureFront, frontWidth] = useHeadWidth();
   const artifactTitle = useOpenArtifactTitle(artifactBehind ? conversationId : null);
-  const newTabApps = useNewTabApps();
-  const newTabRecent = useNewTabRecent(conversationId);
   const panelRef = useRef<HTMLElement | null>(null);
   const hasBrowser = Boolean(browser);
   // Focus moves into the panel when the browser opens unless a child (such as BrowserAddressBar on a new tab)
@@ -83,26 +73,12 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
   usePaneFrame(panelRef, "browser", conversationId, frontId);
   const handleKeyDown = useCallback((event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;
-    // The shell's find keys (apps/desktop webPreviewCommands.ts), with the keyboard in the panel instead of the page
-    // (the address field, the find field): Mod+F, Mod+G and Mod+Shift+G, and F3 and Shift+F3 off macOS. A shell with
-    // pane keys (raftDesktop.paneFocus) takes them before they get here and hands them over as commands; this stays
-    // for a shell that predates it (none of these keys is a menu accelerator, so they reach the page there).
-    const apple = isApplePlatform(navigator.platform);
-    const mod = apple ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
-    const letter = mod && !event.altKey ? (event.key?.toLowerCase() ?? "") : "";
-    const f3 = !apple && event.key === "F3" && !event.ctrlKey && !event.metaKey && !event.altKey;
-    if (canFind && frontId !== null && frontHasPage && ((letter === "f" && !event.shiftKey) || letter === "g" || f3)) {
-      // The next or previous match with no search to step through is left alone: the key is someone else's.
-      if (letter !== "f" && !(find?.tabId === frontId && find.text !== "")) return;
-      event.preventDefault();
-      if (letter === "f") openFind(conversationId, frontId);
-      else stepFind(conversationId, frontId, !event.shiftKey);
-      return;
-    }
+    // The find keys with the keyboard in the panel instead of the page (useBrowserFindKeys).
+    if (findKeys(event)) return;
     if (event.key !== "Escape") return;
     event.preventDefault();
     close();
-  }, [canFind, close, conversationId, find, frontHasPage, frontId, openFind, stepFind]);
+  }, [close, findKeys]);
   // The grip is rendered wherever the head has one: with its column's tabs in the title's place (#189 rule 4) it
   // draws nothing but stays the head's draggable node. Only a grip that shows takes room in the row.
   const grip = covering ? null : chrome?.grip ?? null;
@@ -167,33 +143,10 @@ export function BrowserPanel({ bridge, conversationId, covering, artifactBehind 
           )}
         </PanelActions>
       </PanelHeader>
-      <BrowserAddressBar key={active.id} bridge={bridge} conversationId={conversationId} tab={active} />
-      {canFind && find && find.tabId === active.id && active.url !== null ? (
-        <BrowserFindBar key={active.id} conversationId={conversationId} find={find} />
-      ) : null}
-      {active.permissionPrompt && bridge.answerPermission ? (
-        <BrowserPermissionPrompt key={active.permissionPrompt.id} bridge={bridge} tabId={active.id} prompt={active.permissionPrompt} />
-      ) : null}
-      {active.blocked && active.blocked.at !== active.blockedDismissedAt ? (
-        <BrowserBlockedNotice key={active.blocked.at} conversationId={conversationId} tab={active} blocked={active.blocked} />
-      ) : null}
+      <BrowserToolRow bridge={bridge} conversationId={conversationId} tab={active} />
+      <BrowserTabNotices bridge={bridge} conversationId={conversationId} tab={active} />
       <RowRegionBody>
-        {/* A page is full-bleed: cut on a hard line where a clipped column ends (index.css Rule 2). */}
-        <div className="min-h-0 flex-1 overflow-hidden" data-clip-edge={active.url === null && !active.askedUrl ? undefined : "cut"}>
-          <DesktopBrowserView bridge={bridge} conversationId={conversationId} tabId={active.id} title={activeLabel ?? formatMessage({ id: "webPreview.newTab" })}>
-            {active.url === null && !active.askedUrl && (newTabApps.length > 0 || newTabRecent.length > 0) ? (
-              <NewTabPage apps={newTabApps} recent={newTabRecent} conversationId={conversationId} tabId={active.id} />
-            ) : active.url === null && !active.askedUrl ? (
-              <div className="flex size-full items-center justify-center px-(--column-margin)" data-testid="web-preview-empty-tab">
-                <EmptyState
-                  icon={<Globe size={36} />}
-                  title={formatMessage({ id: "webPreview.newTab" })}
-                  titleHeading="h3"
-                />
-              </div>
-            ) : undefined}
-          </DesktopBrowserView>
-        </div>
+        <BrowserTabPage bridge={bridge} conversationId={conversationId} tab={active} />
       </RowRegionBody>
     </Panel>
   );

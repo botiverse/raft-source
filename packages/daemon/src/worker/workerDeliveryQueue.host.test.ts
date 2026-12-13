@@ -531,7 +531,7 @@ test("a Worker that ends without answering a person's message it read hands it b
     assert.deepEqual(queuedIds(f.workers), ["q-1"], "unanswered: back to the parent");
     const back = f.workers.parentInbox.pendingHandBack("agent-1")[0]!.message;
     assert.match(formatConcreteMessagesRuntimeInput([back], getDriver("grok")), /\n {2}\(w1 ended without answering this: no one has, so answer it here if it needs a reply\.\)/);
-    assert.equal(f.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.");
+    assert.equal(f.workers.parentInbox.read("agent-1", "worker:w1")!.items[0]!.tail, "It made no output in its last turn.\n#general:#7 is yours again; 1 message it had not handled comes to you next, as a message.");
   } finally {
     f.release();
     await f.cleanup();

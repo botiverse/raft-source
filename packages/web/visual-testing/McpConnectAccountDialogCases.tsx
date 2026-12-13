@@ -1,20 +1,24 @@
 import { useState } from "react";
 import api from "../src/api/client";
 import { McpConnectAccountDialog } from "../src/components/settings/mcpApps/McpConnectAccountDialog";
+import type { McpConnectAccountApp } from "../src/components/settings/mcpApps/mcpAccountView";
 import { mcpAppOAuthClientSettings } from "../src/components/settings/mcpApps/managedMcpOAuthClient";
 import type { McpAppAccountAgent, McpAppView } from "../src/components/settings/mcpApps/mcpAppApi";
 import { useAgentStore } from "../src/store/agentStore";
 import { useAuthStore } from "../src/store/authStore";
 
-// The MCP App "Connect account" dialog (RFC 087 §7.1; design settings-add, m-connect-linear), open,
-// for Kirby's review of its OAuth client choice: Whose account is this?, Which agents, then OAuth
-// client right above Connect. The admin cases switch to The team's (the case's click); the App has no
-// default in them, so All agents is on.
+// The MCP App "Connect account" dialog (RFC 087 §7.1; design settings-add, m-connect-linear, v33 C2
+// connect-notion), open, for Kirby's review of its OAuth client choice: the head (the App's icon, who
+// runs its server and where, what agents do with it), Whose account is this? (Team account first),
+// Which agents, then the OAuth client where one must be chosen (else a collapsed Advanced) above Sign in with {App}. The admin cases switch to Team
+// account (the case's click); the App has no account in them (so the title is "Connect a {App}
+// account") and no default, so All agents is on.
 //
 // automatic: an App that only registers automatically: no OAuth client section.
-// either (+ .dark): an App added by URL: the client dropdown on "Automatic registration".
-// either-own-client: the same, switched to "Use a registered client": the redirect URI, Client ID,
-//   method, scope and offline access, inline.
+// either (+ .dark): an App added by URL: it registers itself, so no OAuth client choice, only a
+//   collapsed Advanced at the end (cindyz / AppFather, accounts-08).
+// either-own-client: the same, Advanced opened and "Use a registered client" ticked: the redirect URI,
+//   Client ID, method, scope and offline access, inline.
 // registered (+ .phone, a 390px sheet): a template that takes only a registered client and Raft has
 //   none: the fields directly, Connect off until the Client ID is in.
 // google-raft-client: Google Docs, where Raft has its own client: the dropdown on "Sign in with Raft
@@ -25,6 +29,8 @@ import { useAuthStore } from "../src/store/authStore";
 // team-replaces-default (#proj-apps:#121): Notion while team@acme.com is its default: All agents
 //   starts off; the case's second click turns it on, and the info Banner above Connect says it
 //   replaces team@acme.com and that Atlas and Scout (they follow the default) move to it.
+// desktop (#proj-desktop:#64): Notion in Raft Desktop, where the sign-in can't finish: the notice in place of the
+//   account type, agents and client, Close and Open in browser.
 
 const AUTOMATIC_CASE = "components.mcp-connect-account.automatic";
 const EITHER_CASE = "components.mcp-connect-account.either";
@@ -36,6 +42,7 @@ const GOOGLE_CASE = "components.mcp-connect-account.google-raft-client";
 const UNAVAILABLE_CASE = "components.mcp-connect-account.mode-unavailable";
 const MEMBER_CASE = "components.mcp-connect-account.member-registered";
 const REPLACES_DEFAULT_CASE = "components.mcp-connect-account.team-replaces-default";
+const DESKTOP_CASE = "components.mcp-connect-account.desktop";
 export const MCP_CONNECT_ACCOUNT_CASE_IDS = [
   AUTOMATIC_CASE,
   EITHER_CASE,
@@ -47,6 +54,7 @@ export const MCP_CONNECT_ACCOUNT_CASE_IDS = [
   UNAVAILABLE_CASE,
   MEMBER_CASE,
   REPLACES_DEFAULT_CASE,
+  DESKTOP_CASE,
 ] as const;
 type CaseId = (typeof MCP_CONNECT_ACCOUNT_CASE_IDS)[number];
 
@@ -92,6 +100,7 @@ const CASES: Record<CaseId, { appName: string; server: Server; admin: boolean; c
   [UNAVAILABLE_CASE]: { appName: "Notion", server: { ...BASE_SERVER, oauthClientMode: null }, admin: true },
   [MEMBER_CASE]: { appName: "Linear", server: LINEAR, admin: false },
   [REPLACES_DEFAULT_CASE]: { appName: "Notion", server: BASE_SERVER, admin: true, currentDefault: "team@acme.com" },
+  [DESKTOP_CASE]: { appName: "Notion", server: BASE_SERVER, admin: true },
 };
 
 function prime() {
@@ -106,9 +115,21 @@ function prime() {
 
 const noop = () => {};
 
+/** What the head says of each App: who runs its server, where, and what its agents do with an account. */
+const SUMMARY: Record<string, string> = {
+  Notion: "Agents can search, read, and edit pages the account can see.",
+  Linear: "Agents can file, update, and comment on issues the account can see.",
+  "Google Docs": "Agents can read and edit documents the account can open.",
+};
+function appOf(appName: string, server: Server, hasAccount: boolean): McpConnectAccountApp {
+  return { logoUrl: null, maker: appName, host: new URL(server.endpointUrl).hostname, summary: SUMMARY[appName] ?? null, firstAccount: !hasAccount, manualClientRequired: false };
+}
+
 export function McpConnectAccountDialogCase({ caseId }: { caseId: CaseId }) {
   const [ready] = useState(() => {
     prime();
+    // Raft Desktop's preload marks the page (one case per page).
+    if (caseId === DESKTOP_CASE) (window as unknown as { raftDesktop?: unknown }).raftDesktop = { isDesktop: true, openInSystemBrowser: noop };
     return true;
   });
   if (!ready) return null;
@@ -118,13 +139,15 @@ export function McpConnectAccountDialogCase({ caseId }: { caseId: CaseId }) {
       <McpConnectAccountDialog
         appId={APP_ID}
         appName={appName}
+        app={appOf(appName, server, currentDefault !== null)}
         canConnectShared={admin}
         currentDefault={currentDefault}
         clientSettings={mcpAppOAuthClientSettings(server)}
         error=""
         starting={false}
         waiting={false}
-        blockedUrl={null}
+        blocked={null}
+        inBrowser={false}
         onOpenSignInPage={noop}
         onCancelSignIn={noop}
         onConnect={noop}

@@ -12,7 +12,7 @@ import { afterEach, beforeEach } from "vitest";
 import type { PersonalDataExportScope } from "@botiverse/raft-shared";
 
 import { getDb } from "../../db/index";
-import { agents, attachmentObjects, attachments, channelAgents, channelHumans, channels, dataExports, messageMentions, messages, serverMembers } from "../../db/schema";
+import { agents, attachmentObjects, attachments, channelAgents, channelHumans, channels, dataExports, messageMentions, messages, serverMembers, userVoiceDictationSettings, userVoiceDictationTerms } from "../../db/schema";
 import { MemoryExportStorage, setDataExportFlag, zipEntry, zipEntryNames } from "../../test/dataExportFixture";
 import { dbTest as test } from "../../test/integration/dbTest";
 import { seedJointChannel } from "../../test/integration/jointFixture";
@@ -51,10 +51,19 @@ async function exportOf(requesterUserId: string, scope: PersonalDataExportScope,
   });
   assert.ok(created.ok);
   const producer = createPersonalDataExportProducer(deps);
-  const producers = new DataExportProducerRegistry().register(producer);
+  /** What the batches reported for the run's span (`conversation_count`). */
+  let conversationCount = 0;
+  const producers = new DataExportProducerRegistry().register({
+    ...producer,
+    nextBatch: async (job, cursor) => {
+      const batch = await producer.nextBatch(job, cursor);
+      conversationCount += batch.conversationCount ?? 0;
+      return batch;
+    },
+  });
   await deps.between?.();
   await generateDataExport(created.row.id, { extendLease: async () => true }, { producers, notify: quiet, ...(deps.volumeBytes ? { volumeBytes: deps.volumeBytes } : {}) });
-  return archiveOf(created.row.id);
+  return Object.assign(await archiveOf(created.row.id), { conversationCount });
 }
 
 async function archiveOf(exportId: string) {
@@ -100,6 +109,12 @@ test("only the requester's own messages, in the conversations they see, up to wh
   const late = await createMessage(general.id, "user", me.id, "after asking");
   await getDb().update(messages).set({ createdAt: new Date(at.getTime() + 60_000) }).where(eq(messages.id, late.id));
 
+  await getDb().insert(userVoiceDictationSettings).values({ userId: me.id, enabled: false, autoLearnEnabled: true });
+  await getDb().insert(userVoiceDictationTerms).values([
+    { userId: me.id, term: "ScopeDB", normalizedTerm: "scopedb", source: "manual" },
+    { userId: other.id, term: "OtherUsersPrivateTerm", normalizedTerm: "otherusersprivateterm", source: "manual" },
+  ]);
+
   const archive = await exportOf(me.id, scopeOf(), { at });
   const all = archive.lines();
   assert.deepEqual(all.map((line) => line.id).sort(), [mine.id, retracted.id, all.find((line) => line.content === "mine in the thread").id].sort());
@@ -118,6 +133,7 @@ test("only the requester's own messages, in the conversations they see, up to wh
   const conversations = archive.json(`${dir}/channels.json`).conversations;
   assert.deepEqual(conversations.map((c: { id: string; type: string; parentConversationId: string | null }) => [c.id, c.type, c.parentConversationId]).sort(),
     [[general.id, "channel", null], [thread.id, "thread", general.id]].sort());
+  assert.equal(archive.conversationCount, conversations.length, "the conversations reported for the run's span are channels.json's");
   assert.deepEqual(archive.json(`${dir}/users.json`), [{ id: me.id, type: "user", handle: "me", displayName: "me" }]);
 
   const account = archive.json("account.json");
@@ -128,6 +144,13 @@ test("only the requester's own messages, in the conversations they see, up to wh
   assert.deepEqual(account.memberships.map((m: { serverId: string; role: string }) => [m.serverId, m.role]), [[server.id, "owner"]]);
   assert.ok(account.memberships[0].channels.some((c: { id: string }) => c.id === general.id));
   assert.ok(!account.memberships[0].channels.some((c: { id: string }) => c.id === secret.id));
+  assert.equal(account.preferences.voiceDictationDictionary.settings.enabled, false);
+  assert.equal(account.preferences.voiceDictationDictionary.settings.autoLearnEnabled, true);
+  assert.deepEqual(
+    account.preferences.voiceDictationDictionary.entries.map((entry: { term: string; source: string }) => ({ term: entry.term, source: entry.source })),
+    [{ term: "ScopeDB", source: "manual" }],
+  );
+  assert.ok(!JSON.stringify(account).includes("OtherUsersPrivateTerm"), "never exports another user's dictionary");
   assert.deepEqual(archive.manifest.servers, [{ serverId: server.id, status: "exported", contextIncluded: false }]);
   assert.deepEqual(archive.manifest.rules, JSON.parse(JSON.stringify(PERSONAL_EXPORT_RULES)), "the manifest says what was exported");
   assert.deepEqual(archive.manifest.counts, { messages: 3, contextMessages: 0 });
@@ -370,6 +393,7 @@ test("a server left while it was being written: what was written stays, and the 
   assert.ok(created.ok);
   const producer = createPersonalDataExportProducer({ messageBatch: 1 });
   let left = false;
+  let conversationCount = 0;
   const producers = new DataExportProducerRegistry().register({
     ...producer,
     nextBatch: async (job, cursor) => {
@@ -378,6 +402,7 @@ test("a server left while it was being written: what was written stays, and the 
         left = true;
         await getDb().delete(serverMembers).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, me.id)));
       }
+      conversationCount += batch.conversationCount ?? 0;
       return batch;
     },
   });
@@ -385,6 +410,7 @@ test("a server left while it was being written: what was written stays, and the 
   const archive = await archiveOf(created.row.id);
   assert.deepEqual(contents(archive.lines()), ["mine 1"]);
   assert.deepEqual(archive.manifest.servers, [{ serverId: server.id, status: "partial", reason: "not_a_member" }]);
+  assert.equal(conversationCount, 1, "the conversation written before the server was left still counts");
 });
 
 test("the owner's switch decides context: off (the default) refuses it, on lets the export hold others' messages there, and turned off during the run the next batches hold only the requester's", async ({ seed }) => {

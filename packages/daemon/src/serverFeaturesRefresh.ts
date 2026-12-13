@@ -31,7 +31,8 @@ import { axSurface } from "./agentRuntimeInput";
  * Server deciding visibility by the agent's own rules. The answer goes to both agent hosts
  * (`applyServerFeatures`, through the host router): every agent's config is
  * updated, a running agent whose session drifted from it is stopped once it is
- * idle (`serverFeaturesDrift`, reconciler step 6; one kind of runtime spec
+ * idle (an agent idle at the answer within a random window,
+ * ServerFeaturesStopWindow; `serverFeaturesDrift`, reconciler step 6; one kind of runtime spec
  * drift since step 7, runtimeSpec.ts) so its next wake starts on the new
  * prompt, and on the legacy host that next start tells it what
  * changed (`formatServerFeaturesNotice`).
@@ -39,6 +40,98 @@ import { axSurface } from "./agentRuntimeInput";
 
 /** A request goes out a uniform random 0..30 s after the trigger, so one flag change does not make every Computer ask at once. */
 export const SERVER_FEATURES_REFRESH_MAX_DELAY_MS = 30_000;
+
+/**
+ * An agent that is idle when a server features answer drifts its session
+ * (serverFeaturesDrift) is stopped a uniform random 0..10 minutes later, not
+ * at once: one flag change reaches every Computer within the refresh delay
+ * above, and an immediate stop of every idle agent (each revoking its runner
+ * credential) is a burst the Server feels (#proj-deploy:#68, 2026-12-07).
+ * A wake inside the window ends it: the agent is stopped then and starts on
+ * the new instructions with that wake (ServerFeaturesStopWindow).
+ */
+export const SERVER_FEATURES_IDLE_STOP_MAX_DELAY_MS = 10 * 60_000;
+
+export interface ServerFeaturesStopWindowOptions {
+  /** In [0, 1); picks each window's length. */
+  random?: () => number;
+  setTimeout?: (callback: () => void, ms: number) => unknown;
+  clearTimeout?: (handle: unknown) => void;
+  maxDelayMs?: number;
+}
+
+/**
+ * The idle stops a server features answer spreads (both agent hosts), one
+ * per agent, owned by the process (or session) that drifted: a window held
+ * for another owner is no window (that process is gone or replaced). Nothing
+ * is decided here: the host opens a window only for an agent it would
+ * otherwise stop now, asks `holds` before such a stop, and decides again
+ * when the window's `onDue` runs. A later answer while a window runs joins
+ * it (no new length, no second stop); `cancel` ends it (a wake, the
+ * process's end, a change undone), `cancelAll` at shutdown.
+ */
+export class ServerFeaturesStopWindow<Owner> {
+  private readonly windows = new Map<string, { owner: Owner; timer: unknown; dueAtMs: number }>();
+  private readonly random: () => number;
+  private readonly setTimer: (callback: () => void, ms: number) => unknown;
+  private readonly clearTimer: (handle: unknown) => void;
+  private readonly maxDelayMs: number;
+
+  constructor(options: ServerFeaturesStopWindowOptions = {}) {
+    this.random = options.random ?? currentRandomUnit;
+    this.setTimer = options.setTimeout ?? ((callback, ms) => {
+      // Never keeps the daemon process alive on its own.
+      const handle = setClockTimeout(callback, ms) as { unref?: () => void };
+      handle.unref?.();
+      return handle;
+    });
+    this.clearTimer = options.clearTimeout ?? clearClockTimeout;
+    this.maxDelayMs = Math.max(0, options.maxDelayMs ?? SERVER_FEATURES_IDLE_STOP_MAX_DELAY_MS);
+  }
+
+  /**
+   * Open a window for `owner` (one already open for it is kept), `onDue`
+   * running once at its end. Returns the window's length in ms, or null when
+   * none is open: a zero length means stop now.
+   */
+  open(agentId: string, owner: Owner, onDue: () => void, nowMs: number = currentTimeMs()): number | null {
+    const current = this.windows.get(agentId);
+    if (current?.owner === owner) return Math.max(0, current.dueAtMs - nowMs);
+    if (current) this.cancel(agentId);
+    const delayMs = Math.min(this.maxDelayMs, Math.max(0, Math.floor(this.random() * this.maxDelayMs)));
+    if (delayMs <= 0) return null;
+    const entry = { owner, dueAtMs: nowMs + delayMs, timer: null as unknown };
+    entry.timer = this.setTimer(() => {
+      if (this.windows.get(agentId) !== entry) return;
+      this.windows.delete(agentId);
+      onDue();
+    }, delayMs);
+    this.windows.set(agentId, entry);
+    return delayMs;
+  }
+
+  /** Whether a window runs for this agent's `owner`. */
+  holds(agentId: string, owner: Owner): boolean {
+    return this.windows.get(agentId)?.owner === owner;
+  }
+
+  /** End the window of this agent (of `owner` only, when given); true when one ran. */
+  cancel(agentId: string, owner?: Owner): boolean {
+    const current = this.windows.get(agentId);
+    if (!current || (owner !== undefined && current.owner !== owner)) return false;
+    this.clearTimer(current.timer);
+    this.windows.delete(agentId);
+    return true;
+  }
+
+  cancelAll(): void {
+    for (const agentId of [...this.windows.keys()]) this.cancel(agentId);
+  }
+
+  get size(): number {
+    return this.windows.size;
+  }
+}
 
 export interface ServerFeaturesRefreshOptions {
   /** Sends `server:features:request` with this id. */
@@ -175,7 +268,8 @@ export function changedAgentServerFeatureKeys(before: AgentServerFeatures, after
  * tool, fixed for a launch with its token); `agentFocus` only how a later
  * delivery is shown; `inboxNoticeServerRows` only how the daemon builds the
  * next wake-up notice; `heldCutPreviewUnseen` only what the daemon books from
- * a held response; `workerV1` only whether the next Worker of the agent may
+ * a held response; `openToolCap` only what both hosts decide of a
+ * turn's silent open tool; `workerV1` only whether the next Worker of the agent may
  * start; `workerRuntimes` only what the next Worker may run on; and `taskConversations`, `subagentDelegation`, `piSessionRotation`,
  * `wakeRecycleOar` and `wakeRecycleTierGate` nothing (retired, kept for older Computers). A key
  * that does not need a restart still updates the config the next spawn reads.
@@ -201,6 +295,10 @@ export function serverFeatureChangeNeedsRestart(
     if (key === "wakeRecycleWarm") return false;
     // Read by the OAR host when a turn's 60-minute silence is reached, never baked into a running session.
     if (key === "silentTurnEnd") return false;
+    // Read by both daemon hosts at turn end / re-wake timer fire, never baked into a running session.
+    if (key === "transientFailureAutoRewake") return false;
+    // Read by both daemon hosts at turn end when reporting failed turns, never baked into a running session.
+    if (key === "failedTurnNotice") return false;
     // Read when a start's recycle is applied (both hosts), to show an Activity Log entry; never by the session.
     if (key === "wakeRecycleActivityEntry") return false;
     // Read when a launch registers its managed MCP endpoint (the answer tool and its env var): the next start.
@@ -211,6 +309,10 @@ export function serverFeatureChangeNeedsRestart(
     if (key === "inboxNoticeServerRows") return false;
     // Read at each held response, never by the session.
     if (key === "heldCutPreviewUnseen") return false;
+    // Read by both hosts at each health check (the open tool cap), never by the session.
+    if (key === "openToolCap") return false;
+    // Read at each screen send (agentHost/oarBottegaScreen.ts), never by the session.
+    if (key === "bottegaScreen") return false;
     // Read when a Worker starts (worker/workerHost.ts), never by the agent's own session.
     if (key === "workerV1") return false;
     // Read when a Worker starts or `raft worker runtimes` lists them, never by the agent's own session:

@@ -10,7 +10,7 @@ import { buildCliTransportSystemPrompt, prepareCliTransport } from "./cliTranspo
 import { lookupCommandOnPath, resolveCommandOnPath, readCommandVersion, type ProbeDeps } from "./probe";
 import { resolveWindowsDirectLaunch, type DirectLaunch } from "./windowsLaunch";
 import { detectAntigravityModelSource } from "./antigravityModels";
-import type { ParsedEvent, RuntimeDriver, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
+import type { ParsedEvent, RuntimeDriver, RuntimeModelDetectionContext, RuntimeProbeResult, SpawnContext, SpawnResult } from "./types";
 import {
   installManagedMcpRuntimeJsonOverlay,
   prepareManagedMcpRuntimeProxy,
@@ -443,7 +443,7 @@ export class AntigravityDriver implements RuntimeDriver {
   }
 
   /** The `agy` login's models through OAR's `listModels` (antigravityModels.ts). */
-  async detectModels(): Promise<RuntimeModelSourceOutcome> {
-    return detectAntigravityModelSource();
+  async detectModels(ctx?: RuntimeModelDetectionContext): Promise<RuntimeModelSourceOutcome> {
+    return detectAntigravityModelSource({ version: ctx?.runtimeVersion });
   }
 }

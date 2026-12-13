@@ -6,13 +6,16 @@ import type { PanelHeadChrome } from "../../src/components/layout/panelHeadChrom
 import { BrowserPanel } from "../../src/features/webPreview/BrowserPanel";
 import { mirrorBrowserTabsList, useBrowserTabsStore } from "../../src/features/webPreview/browserTabsStore";
 import { useInstalledAppsStore } from "../../src/features/webPreview/installedApps";
+import { useSignedInNoticeStore } from "../../src/features/desktopBrowserSignIn/signedInNoticeStore";
 import { preloadInitialLocaleMessages } from "../../src/i18n/preloadLocaleMessages";
 import { VisualTestingRoot } from "../VisualTestingRoot";
 import "../../src/index.css";
 
 // Raft Desktop's built-in browser panel head with pinned tabs (#proj-workspace:#297), drawn with the real
 // BrowserPanel over a shell that only answers with a fixed tab list, for local screenshots
-// (desktop-browser-tabs.shot.mjs): ?mode=light|dark&width=<panel px>&pinned=<n>&own=<n>&front=<tab id>&grip=0|1&site=0|1&icons=0|1&favicon=0|1.
+// (desktop-browser-tabs.shot.mjs): ?mode=light|dark&width=<panel px>&pinned=<n>&own=<n>&front=<tab id>&grip=0|1&site=0|1&icons=0|1&favicon=0|1&signedIn=0|1&lang=<locale>.
+// signedIn=1 (#proj-workspace:#496): the front tab's page was just signed in with Raft without asking, so its
+// address row shows SignedInWithRaftNotice (take the shot within its five seconds).
 // Tabs are p1… (pinned) and t1… (the conversation's own). `own=0` is a conversation with no tabs of its own.
 // icons=1 (#proj-workspace:#420): the tabs' icons: the pages are an installed App with a registered icon, a site, a
 // site without a favicon, a local page, a new tab and a second App whose icon is a dark logo on a transparent
@@ -29,6 +32,7 @@ const withGrip = params.get("grip") !== "0";
 const withSite = params.get("site") === "1";
 const withIcons = params.get("icons") === "1";
 const withFavicon = params.get("favicon") === "1";
+const withSignedIn = params.get("signedIn") === "1";
 
 const PAGES = [
   ["https://mail.example.com/inbox", "Inbox (3) - Mail"],
@@ -98,6 +102,8 @@ if (withSite) {
     clearInterval(timer);
   }, 100);
 }
+
+if (withSignedIn) useSignedInNoticeStore.getState().show(front, "Vault");
 
 // The head as a side section's: the grip that moves the panel, its bar drawn as under the pointer.
 const chrome: PanelHeadChrome = {

@@ -5,6 +5,7 @@ import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { InputGroup, InputGroupInput, PanelAction } from "@botiverse/raft-ui";
 
 import Tooltip from "../../components/ui/Tooltip";
+import { PaneRow } from "../../components/layout/PaneRow";
 import { useBrowserTabsStore } from "./browserTabsStore";
 import type { BrowserFind } from "./browserTabsStore";
 import { closeBrowserFind } from "./browserViews";
@@ -62,10 +63,10 @@ export function BrowserFindBar({ conversationId, find }: { conversationId: strin
   const closeLabel = formatMessage({ id: "webPreview.find.close" });
   const none = found === null || found.matches === 0;
   return (
-    <div
+    <PaneRow
       role="search"
       aria-label={label}
-      className="flex h-(--shell-header-height,var(--header-height)) shrink-0 items-center justify-end gap-1 border-b border-line-seam bg-layer-canvas px-(--column-margin)"
+      className="flex items-center justify-end gap-1 px-(--column-margin)"
       data-testid="web-preview-find"
     >
       <InputGroup size="md" className="mx-1 min-w-0 max-w-80 flex-1">
@@ -103,6 +104,6 @@ export function BrowserFindBar({ conversationId, find }: { conversationId: strin
           <X />
         </PanelAction>
       </Tooltip>
-    </div>
+    </PaneRow>
   );
 }

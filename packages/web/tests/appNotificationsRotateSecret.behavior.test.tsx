@@ -1,7 +1,7 @@
 import "./helpers/domSetup";
 
 import assert from "node:assert/strict";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useCallback, useState } from "react";
 import { DeveloperAppNotifications } from "../src/components/settings/AppNotificationsControls";
 import type { AppNotificationSelection, AppNotificationsDeveloperState } from "../src/components/settings/AppNotificationsControls";
@@ -81,5 +81,14 @@ test("Rotate Secret asks first: Cancel rotates nothing; confirming rotates and s
   // The banner says it is shown once (its title); the secret is data under it, not in the banner's message.
   assert.ok(!screen.getByTestId("app-notifications-secret-reveal").textContent?.includes("whsec-new-once"), "not inside the banner");
   assert.ok(screen.getByTestId("app-notifications-secret-value").textContent?.includes("whsec-new-once"));
+  // The same key in Standard Webhooks form (#proj-apps:#153): whsec_ + base64 of the secret's UTF-8 bytes.
+  const standard = `whsec_${Buffer.from("whsec-new-once", "utf8").toString("base64")}`;
+  assert.ok(screen.getByTestId("app-notifications-secret-standard").textContent?.includes(standard));
+  const copied: string[] = [];
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+  fireEvent.click(within(screen.getByTestId("app-notifications-secret-standard")).getByRole("button", { name: "Copy Standard Webhooks secret" }));
+  await waitFor(() => assert.deepEqual(copied, [standard]));
+  await waitFor(() => assert.ok(within(screen.getByTestId("app-notifications-secret-standard")).getByRole("button", { name: "Copied" })));
+  assert.ok(within(screen.getByTestId("app-notifications-secret-value")).getByRole("button", { name: "Copy signing secret" }), "only the copied form says Copied");
   await waitFor(() => assert.ok(screen.queryByTestId("app-notifications-rotate-secret-confirm") === null, "the confirmation closes"));
 });

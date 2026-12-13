@@ -5,7 +5,6 @@ import {
   Kbd,
   SearchEntityResult,
   SearchEntityResultContent,
-  SearchEntityResultSubtitle,
   SearchEntityResultHeader,
   SearchEntityResultIcon,
   SearchEntityResultLeading,
@@ -54,9 +53,6 @@ export function SearchOverlayHead({
                 : formatMessage({ id: "search.overlay.viewAllResults" })}
             </SearchEntityResultTitle>
           </SearchEntityResultHeader>
-          <SearchEntityResultSubtitle>
-            {formatMessage({ id: "search.overlay.viewAllResultsHint" })}
-          </SearchEntityResultSubtitle>
         </SearchEntityResultContent>
         <Kbd aria-hidden="true">{RETURN_KEY_GLYPH}</Kbd>
       </SearchEntityResult>

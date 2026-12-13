@@ -15,11 +15,12 @@ import { and, eq } from "drizzle-orm";
 import type { MachineToServerMessage, ServerToMachineMessage } from "@botiverse/raft-shared";
 
 import { getDb } from "../db/index";
-import { agents, machines, messages, serverMembers, servers, users } from "../db/schema";
+import { agentFailedTurns, agents, featureFlags, machines, messages, serverMembers, servers, users } from "../db/schema";
 import { referenceAgentInboxChain } from "../test/agentInboxChainReference";
 import { seedRunningConnection } from "../test/machineConnectionFixture";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import * as channelService from "./channelService";
+import { FAILED_TURN_NOTICE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage, deliverMessageToAgent } from "./messageService";
 import { runtimeAuthService } from "./runtimeAuthService";
 import { launchIdHashAttrs } from "../tracing/traceIdentity";
@@ -592,6 +593,152 @@ test("step 15 PR 3: a frame on a socket that is not the machine's current connec
     await blockedCodexAgent(orchestrator, agent.id, machine.id, "launch-1");
     await orchestrator.handleMachineMessage(machine.id, credentialsChanged("codex"), {} as never);
     assert.deepEqual(await breaker.automaticWakeHold(agent.id, Date.now()), { kind: "blocked", reason: "user_reauth" });
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("#proj-runtime:#155: runtime_auth status lifts sign-in pauses only on last-definite logged_out -> logged_in (across unknown); logged_in -> unknown -> logged_in and (none) -> unknown -> logged_in lift nothing, and idle transitions do not burn the 15m window", async ({ db: _db }) => {
+  const { owner, server, machine, agent } = await seed();
+  const orchestrator = new AttachedOrchestrator();
+  orchestrator.setIO(fakeIo());
+  const statusMsg = (runtime: "antigravity" | "codex" | "claude", kind: "logged_in" | "logged_out" | "unknown"): MachineToServerMessage => ({
+    type: "machine:runtime_auth:status",
+    report: { collectedAt: new Date().toISOString(), runtimes: { [runtime]: { kind } } },
+  } as MachineToServerMessage);
+  try {
+    bindMachine(orchestrator, machine.id, server.id);
+    const events = captureEvents(orchestrator);
+    const breaker = (orchestrator as any).wakeCrashLoopBreaker;
+    await getDb().update(agents).set({ runtime: "antigravity", model: "gemini-4-neon", machineId: machine.id }).where(eq(agents.id, agent.id));
+
+    // 1. logged_out -> unknown -> logged_in lifts runtime_login_required once per 15m window.
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("antigravity", "logged_out"));
+    await breaker.recordStart(agent.id, "launch-1", Date.now());
+    await breaker.recordStartFailure(agent.id, { launchId: "launch-1", reason: "runtime_login_required", nowMs: Date.now() });
+    assert.deepEqual(await breaker.automaticWakeHold(agent.id, Date.now()), { kind: "blocked", reason: "runtime_login_required" });
+
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("antigravity", "unknown"));
+    assert.deepEqual(await breaker.automaticWakeHold(agent.id, Date.now()), { kind: "blocked", reason: "runtime_login_required" }, "unknown does not lift");
+
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("antigravity", "logged_in"));
+    assert.equal(await breaker.automaticWakeHold(agent.id, Date.now()), null, "last definite logged_out -> logged_in lifts runtime_login_required");
+    assert.deepEqual(lifts(events), [{
+      cause: "runtime_credentials_changed",
+      source: "credentials_change",
+      release_cause: "credentials_changed",
+      runtime: "antigravity",
+      credentials_change: "status_recovery",
+    }]);
+
+    // A second logged_out -> logged_in transition inside the 15m anti-cycle window lifts nothing.
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("antigravity", "logged_out"));
+    await breaker.recordStart(agent.id, "launch-2", Date.now());
+    await breaker.recordStartFailure(agent.id, { launchId: "launch-2", reason: "runtime_login_required", nowMs: Date.now() });
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("antigravity", "logged_in"));
+    assert.deepEqual(await breaker.automaticWakeHold(agent.id, Date.now()), { kind: "blocked", reason: "runtime_login_required" }, "throttled within 15m window");
+    assert.equal(lifts(events).length, 1);
+
+    // 2. logged_in -> unknown -> logged_in (revoked Codex token + probe timeout flap) must NOT lift user_reauth.
+    const [codexAgent] = await getDb().insert(agents).values({
+      serverId: server.id, name: "codex-revoked", status: "inactive", runtime: "codex", model: "gpt-5.5", executionMode: "byoc",
+      machineId: machine.id, creatorType: "user", creatorId: owner.id,
+    }).returning();
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("codex", "logged_in"));
+    await blockedCodexAgent(orchestrator, codexAgent!.id, machine.id, "launch-codex-1");
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("codex", "unknown"));
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("codex", "logged_in"));
+    assert.deepEqual(await breaker.automaticWakeHold(codexAgent!.id, Date.now()), { kind: "blocked", reason: "user_reauth" }, "logged_in -> unknown -> logged_in must not lift");
+
+    // 3. (none) -> unknown -> logged_in (no prior definite logged_out) must NOT lift user_reauth.
+    const [claudeAgent] = await getDb().insert(agents).values({
+      serverId: server.id, name: "claude-unknown-first", status: "inactive", runtime: "claude", model: "claude-sonnet-4-5", executionMode: "byoc",
+      machineId: machine.id, creatorType: "user", creatorId: owner.id,
+    }).returning();
+    await breaker.recordStart(claudeAgent!.id, "launch-claude-1", Date.now());
+    await orchestrator.handleMachineMessage(machine.id, authErrorActivity(claudeAgent!.id, "launch-claude-1"));
+    assert.deepEqual(await breaker.automaticWakeHold(claudeAgent!.id, Date.now()), { kind: "blocked", reason: "user_reauth" });
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("claude", "unknown"));
+    await orchestrator.handleMachineMessage(machine.id, statusMsg("claude", "logged_in"));
+    assert.deepEqual(await breaker.automaticWakeHold(claudeAgent!.id, Date.now()), { kind: "blocked", reason: "user_reauth" }, "(none) -> unknown -> logged_in must not lift");
+
+    // 4. An idle logged_out -> logged_in transition (no paused agents) does NOT consume the 15m window.
+    const [otherMachine] = await getDb().insert(machines).values({
+      serverId: server.id, userId: owner.id, name: "idle-recovery-box", apiKeyHash: "hash-idle-rec",
+    }).returning();
+    const [idleCodex] = await getDb().insert(agents).values({
+      serverId: server.id, name: "codex-idle-rec", status: "inactive", runtime: "codex", model: "gpt-5.5", executionMode: "byoc",
+      machineId: otherMachine!.id, creatorType: "user", creatorId: owner.id,
+    }).returning();
+    bindMachine(orchestrator, otherMachine!.id, server.id);
+    await orchestrator.handleMachineMessage(otherMachine!.id, statusMsg("codex", "logged_out"));
+    await orchestrator.handleMachineMessage(otherMachine!.id, statusMsg("codex", "logged_in"));
+    // Now block the agent and send a real disk credential change: window must still be available.
+    await blockedCodexAgent(orchestrator, idleCodex!.id, otherMachine!.id, "launch-idle-1");
+    await orchestrator.handleMachineMessage(otherMachine!.id, credentialsChanged("codex"));
+    assert.equal(await breaker.automaticWakeHold(idleCodex!.id, Date.now()), null, "idle status recovery did not burn the 15m window");
+  } finally {
+    await orchestrator.shutdown();
+  }
+});
+
+test("#proj-runtime:#158: liftRuntimeCredentialBlocks flips quota_exhausted failed-turn notices to retryable on login, while disk only flips AuthError", async ({ db }) => {
+  const { owner, server, machine, agent } = await seed();
+  await db.update(agents).set({ runtime: "antigravity", model: "gemini-4-neon" }).where(eq(agents.id, agent.id));
+  await db
+    .insert(featureFlags)
+    .values({
+      key: FAILED_TURN_NOTICE_FEATURE_FLAG_KEY,
+      randomizationUnit: "server",
+      enabled: true,
+      defaultEnabled: true,
+      salt: "test-failed-turn-notice",
+    })
+    .onConflictDoUpdate({
+      target: featureFlags.key,
+      set: { enabled: true, defaultEnabled: true, killSwitch: false },
+    });
+  const dm = await channelService.findOrCreateDM(server.id, owner.id, agent.id);
+  const now = new Date();
+  const futureReset = new Date(now.getTime() + 4 * 3600_000);
+  const [quotaRow] = await db.insert(agentFailedTurns).values({
+    agentId: agent.id,
+    serverId: server.id,
+    turnId: "11111111-1111-4111-8111-111111111111",
+    failureClass: "quota_exhausted",
+    resetsAt: futureReset,
+    state: "failed",
+    targets: [{ channelId: dm!.id, parentMessageId: null, triggerMessageIds: [] }],
+  }).returning();
+  const [authRow] = await db.insert(agentFailedTurns).values({
+    agentId: agent.id,
+    serverId: server.id,
+    turnId: "22222222-2222-4222-8222-222222222222",
+    failureClass: "AuthError",
+    state: "failed",
+    targets: [{ channelId: dm!.id, parentMessageId: null, triggerMessageIds: [] }],
+  }).returning();
+
+  const orchestrator = new CapturingOrchestrator();
+  orchestrator.setIO(fakeIo());
+  try {
+    // Disk credential change only lifts sign-in (`AuthError`), leaving `quota_exhausted` untouched.
+    await (orchestrator as any).liftRuntimeCredentialBlocks(machine.id, "antigravity", "disk");
+    const afterDiskAuth = await db.query.agentFailedTurns.findFirst({
+      where: and(eq(agentFailedTurns.agentId, agent.id), eq(agentFailedTurns.turnId, authRow!.turnId)),
+    });
+    const afterDiskQuota = await db.query.agentFailedTurns.findFirst({
+      where: and(eq(agentFailedTurns.agentId, agent.id), eq(agentFailedTurns.turnId, quotaRow!.turnId)),
+    });
+    assert.ok(afterDiskAuth?.blockerClearedAt, "disk change marks AuthError blocker cleared");
+    assert.equal(afterDiskQuota?.blockerClearedAt, null, "disk change leaves quota_exhausted waiting");
+
+    // Explicit web login switches accounts: `quota_exhausted` flips to blocker-cleared (retryable).
+    await (orchestrator as any).liftRuntimeCredentialBlocks(machine.id, "antigravity", "login");
+    const afterLoginQuota = await db.query.agentFailedTurns.findFirst({
+      where: and(eq(agentFailedTurns.agentId, agent.id), eq(agentFailedTurns.turnId, quotaRow!.turnId)),
+    });
+    assert.ok(afterLoginQuota?.blockerClearedAt, "explicit login marks quota_exhausted blocker cleared");
   } finally {
     await orchestrator.shutdown();
   }

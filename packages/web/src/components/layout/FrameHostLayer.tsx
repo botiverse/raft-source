@@ -1,8 +1,10 @@
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import type { ReactNode } from "react";
+import type { FocusEvent, ReactNode } from "react";
 
 import { resizeObserverOf } from "../../utils/ownerDocument";
+import { claimedSlotElement, entryTabbables, FRAME_FOCUS_GUARD_ATTR, focusBeyond, slotGuard } from "./frameHostFocus";
+import type { FrameFocusGuardKind } from "./frameHostFocus";
 import { FrameHostController, pushActiveFrameHostController } from "./frameHostStore";
 import type { FrameHostId, FrameHostLayerTier } from "./frameHostTypes";
 import { FrameHostContext, useFrameHost, useHostedFrame } from "./useFrameHost";
@@ -28,6 +30,33 @@ function isElementVisuallyVisible(el: HTMLElement): boolean {
     return win.getComputedStyle(el).visibility !== "hidden";
   }
   return true;
+}
+
+/** Out of sight and out of layout: a focus guard is only ever a stop that hands the focus on (frameHostFocus.ts). */
+const FOCUS_GUARD_STYLE = {
+  position: "fixed",
+  top: 0,
+  left: 0,
+  width: 1,
+  height: 0,
+  padding: 0,
+  margin: -1,
+  overflow: "hidden",
+  clip: "rect(0 0 0 0)",
+  whiteSpace: "nowrap",
+  border: 0,
+} as const;
+
+/**
+ * A zero-size tab stop that hands the focus on as soon as it gets it (keyboard Tab order across the layer:
+ * frameHostFocus.ts). Hidden from assistive technology: it is never where the focus stays.
+ */
+function FrameFocusGuard({ kind, onFocus }: { kind: FrameFocusGuardKind; onFocus: (event: FocusEvent<HTMLSpanElement>) => void }) {
+  const attributes = { [FRAME_FOCUS_GUARD_ATTR]: kind };
+  // A focus guard is a tab stop by design and never keeps the focus (Floating UI's portal guards are the same):
+  // the stop is the point, and assistive technology has nothing to read on it.
+  // oxlint-disable-next-line react-doctor/no-noninteractive-tabindex, react-doctor/no-aria-hidden-on-focusable
+  return <span tabIndex={0} aria-hidden="true" style={FOCUS_GUARD_STYLE} onFocus={onFocus} {...attributes} />;
 }
 
 /**
@@ -182,10 +211,12 @@ const HostedFrameShell = memo(function HostedFrameShell({
       el.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
       el.style.width = `${rect.width}px`;
       el.style.height = `${rect.height}px`;
+      el.style.clipPath = rect.clip ? `inset(0px ${rect.clip.right}px 0px ${rect.clip.left}px)` : "";
     } else {
       el.style.transform = "translate3d(0px, 0px, 0)";
       el.style.width = "0px";
       el.style.height = "0px";
+      el.style.clipPath = "";
     }
     // Base slots use `z-raised` (1), not `z-base` (0): workspace flex columns
     // carry `position: relative; z-index: auto` with CSS `order > 0`, which
@@ -225,6 +256,30 @@ const HostedFrameShell = memo(function HostedFrameShell({
     [applyLayout, controller, id],
   );
 
+  // Keyboard Tab order (frameHostFocus.ts): leaving the entry goes to what precedes or follows its slot; reaching
+  // a guard from outside the entry (sequential focus at the layer's own place) passes the layer by. A focus coming
+  // out of the iframe's own document has no related target here: that is leaving too.
+  const onStartGuard = useCallback((event: FocusEvent<HTMLSpanElement>) => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const from = event.relatedTarget;
+    if (from instanceof Node && !shell.contains(from)) {
+      focusBeyond(shell, "next");
+      return;
+    }
+    focusBeyond(slotGuard(claimedSlotElement(shell.ownerDocument, id), "slot-enter") ?? shell, "previous");
+  }, [id]);
+  const onEndGuard = useCallback((event: FocusEvent<HTMLSpanElement>) => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const from = event.relatedTarget;
+    if (from instanceof Node && !shell.contains(from)) {
+      focusBeyond(shell, "previous");
+      return;
+    }
+    focusBeyond(slotGuard(claimedSlotElement(shell.ownerDocument, id), "slot-exit") ?? shell, "next");
+  }, [id]);
+
   const snapshot = controller.getEntrySnapshot(id);
   if (!snapshot) return null;
 
@@ -235,12 +290,14 @@ const HostedFrameShell = memo(function HostedFrameShell({
       {...snapshot.dataAttributes}
       className="absolute top-0 left-0 flex flex-col overflow-hidden will-change-transform"
     >
+      <FrameFocusGuard kind="entry-start" onFocus={onStartGuard} />
       {snapshot.render ? snapshot.render() : null}
       {snapshot.overlay ? (
         <div className="pointer-events-none absolute inset-0 z-float [&>*]:pointer-events-auto">
           {snapshot.overlay}
         </div>
       ) : null}
+      <FrameFocusGuard kind="entry-end" onFocus={onEndGuard} />
     </div>
   );
 });
@@ -269,6 +326,22 @@ export function HostedFramePortal({
   const container = useHostedFrame(entry);
   if (!controller) return <>{children}</>;
   return container ? createPortal(children, container) : null;
+}
+
+/**
+ * What a clipped column (#189 rule 2: rowSeams `data-clipped`, index.css) cuts off the slot: the slot keeps the
+ * content's minimum width against the column's start edge and the column clips the rest. Null when nothing is cut.
+ * Measured against the column's own box, which is where its panel's clip falls (index.css `[data-clipped] :has(>
+ * [data-slot="panel-header"])` fills the column). markClipped writes the column's style, so the row's
+ * MutationObserver (FrameHostLayer) remeasures when a column starts or stops clipping without the slot moving.
+ */
+function clippedColumnCut(slot: HTMLElement, slotRect: DOMRect): { left: number; right: number } | null {
+  const column = slot.closest("[data-clipped]");
+  if (!column) return null;
+  const columnRect = column.getBoundingClientRect();
+  const left = Math.max(0, columnRect.left - slotRect.left);
+  const right = Math.max(0, slotRect.right - columnRect.right);
+  return left > 0 || right > 0 ? { left, right } : null;
 }
 
 export interface FrameSlotProps {
@@ -339,12 +412,14 @@ export function FrameSlot({
     const layerRect = layerEl?.getBoundingClientRect();
     const { visible: v, interactive: i, layer: l, label: lbl, overlay: ov } = propsRef.current;
     const cssVisible = isElementVisuallyVisible(el);
+    const clip = clippedColumnCut(el, slotRect);
     controller.registerSlot(id, slotId, {
       rect: {
         left: layerRect ? slotRect.left - layerRect.left : slotRect.left,
         top: layerRect ? slotRect.top - layerRect.top : slotRect.top,
         width: slotRect.width,
         height: slotRect.height,
+        ...(clip ? { clip } : {}),
       },
       viewportRect: {
         left: slotRect.left,
@@ -413,6 +488,29 @@ export function FrameSlot({
     };
   }, [controller, id, measureAndReport, slotId]);
 
+  // Keyboard Tab order (frameHostFocus.ts): the hosted entry is reached here, at the slot's place in the document.
+  // Tab onto the enter guard goes to the entry's first tabbable, Shift+Tab onto the exit guard to its last; an entry
+  // with none (hidden, inert, nothing focusable) is passed by in the same direction.
+  const onEnterGuard = useCallback((event: FocusEvent<HTMLSpanElement>) => {
+    const container = controller?.getFrameContainer(id) ?? null;
+    const first = container ? entryTabbables(container)[0] : undefined;
+    if (first) {
+      first.focus({ preventScroll: true });
+      return;
+    }
+    focusBeyond(slotGuard(slotRef.current, "slot-exit") ?? event.currentTarget, "next");
+  }, [controller, id]);
+  const onExitGuard = useCallback((event: FocusEvent<HTMLSpanElement>) => {
+    const container = controller?.getFrameContainer(id) ?? null;
+    const last = container ? entryTabbables(container).at(-1) : undefined;
+    if (last) {
+      last.focus({ preventScroll: true });
+      return;
+    }
+    focusBeyond(slotGuard(slotRef.current, "slot-enter") ?? event.currentTarget, "previous");
+  }, [controller, id]);
+  const guarded = controller !== null && !claimedElsewhere;
+
   return (
     <div
       ref={slotRef}
@@ -421,7 +519,9 @@ export function FrameSlot({
       data-testid={testId}
       className={className}
     >
+      {guarded ? <FrameFocusGuard kind="slot-enter" onFocus={onEnterGuard} /> : null}
       {claimedElsewhere && renderClaimedElsewhere ? renderClaimedElsewhere({ claim, claimedByLabel }) : null}
+      {guarded ? <FrameFocusGuard kind="slot-exit" onFocus={onExitGuard} /> : null}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { currentDate } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import type { AttachmentUploaderType } from "../db/schema";
@@ -15,11 +15,13 @@ import { withFileUploadQuota } from "./fileUploadQuotaService";
 import {
   buildAttachmentThumbnailKey,
   buildLegacyServerAttachmentStorageKey,
+  buildPrivateAttachmentThumbnailKey,
   buildServerAttachmentStorageKey,
   canWriteDedicatedAttachmentKeys,
   isPublicContentV2WriteConfigured,
   type StorageBackend,
 } from "./storageService";
+import { shouldWritePrivateAttachmentThumbnails } from "./mediaSignedUrlService";
 
 export const ATTACHMENT_TRANSFER_INTENT_TTL_MS = 15 * 60 * 1000;
 
@@ -27,14 +29,14 @@ export type AttachmentUploadBuffer = Readonly<{
   buffer: Buffer;
   filename: string;
   mimeType: string;
-  contentHash?: string | null;
 }>;
 
 export type AttachmentPreviewWriter = Readonly<{
   canGenerate: (mimeType: string) => boolean;
-  generateThumbnail: (buffer: Buffer, mimeType: string) => Promise<Buffer>;
+  /** Made by a native decode process; the attachment id is for its crash/timeout log. */
+  generateThumbnail: (buffer: Buffer, mimeType: string, context: { attachmentId: string }) => Promise<Buffer>;
   isSvg: (mimeType: string) => boolean;
-  generateSvgRasterPreview: (buffer: Buffer) => Promise<Buffer>;
+  generateSvgRasterPreview: (buffer: Buffer, context: { attachmentId: string }) => Promise<Buffer>;
 }>;
 
 export type UploadAttachmentBuffersInput = Readonly<{
@@ -80,6 +82,8 @@ export async function uploadAttachmentBuffers(
   let planned: PlannedUpload[] = [];
 
   return withFileUploadQuota(input.serverId, requestedBytes, async () => {
+    const writePrivateThumbnails = shouldWritePrivateAttachmentThumbnails();
+    const previewStorage = writePrivateThumbnails ? input.storage : input.cdnStorage;
     // Public previews switch generation independently of originals. Missing
     // public-content bucket or domain config keeps fresh writes on legacy keys,
     // so no content/v2 key is persisted without a place to store and serve it.
@@ -97,8 +101,10 @@ export async function uploadAttachmentBuffers(
       const storageKey = dedicatedKeys
         ? buildServerAttachmentStorageKey(input.serverId, id, objectId, extension)
         : buildLegacyServerAttachmentStorageKey(input.serverId, id, extension);
-      const plannedThumbnailKey = input.cdnStorage && input.preview.canGenerate(file.mimeType)
-        ? buildAttachmentThumbnailKey(input.serverId, id, thumbnailGeneration)
+      const plannedThumbnailKey = previewStorage && input.preview.canGenerate(file.mimeType)
+        ? (writePrivateThumbnails
+          ? buildPrivateAttachmentThumbnailKey(input.serverId, id)
+          : buildAttachmentThumbnailKey(input.serverId, id, thumbnailGeneration))
         : null;
       return { transferIntentId, id, objectId, storageKey, plannedThumbnailKey, file };
     });
@@ -128,21 +134,22 @@ export async function uploadAttachmentBuffers(
 
     async function writePreview(item: PlannedUpload): Promise<string | null> {
       let thumbnailKey: string | null = null;
-      if (input.cdnStorage && item.plannedThumbnailKey) {
+      if (previewStorage && item.plannedThumbnailKey) {
         try {
-          const thumbnail = await input.preview.generateThumbnail(item.file.buffer, item.file.mimeType);
+          const thumbnail = await input.preview.generateThumbnail(item.file.buffer, item.file.mimeType, { attachmentId: item.id });
           if (input.preview.isSvg(item.file.mimeType)) {
-            const raster = await input.preview.generateSvgRasterPreview(item.file.buffer);
-            await input.cdnStorage.put(
+            const raster = await input.preview.generateSvgRasterPreview(item.file.buffer, { attachmentId: item.id });
+            await previewStorage.put(
               buildSvgRasterTransferKey(item.plannedThumbnailKey),
               raster,
               "image/webp",
             );
           }
-          await input.cdnStorage.put(item.plannedThumbnailKey, thumbnail, "image/webp");
+          await previewStorage.put(item.plannedThumbnailKey, thumbnail, "image/webp");
           thumbnailKey = item.plannedThumbnailKey;
         } catch {
-          // The original remains publishable. Every preview key was already
+          // No thumbnail (the decoder refused the bytes, crashed, timed out
+          // or was busy; it logged and counted that). The original remains publishable. Every preview key was already
           // planned, so partial writes are swept instead of becoming blobs
           // with no durable owner.
         }
@@ -159,7 +166,7 @@ export async function uploadAttachmentBuffers(
         // Both settle before the item does: if the original fails, cleanup
         // (which may sweep the planned preview keys for good) must not start
         // while the preview PUT is still in flight, or that PUT lands after
-        // the sweep and leaves a public file nothing owns.
+        // the sweep and leaves an unowned preview object behind.
         const [originalWrite, previewWrite] = await Promise.allSettled([
           input.storage.put(item.storageKey, item.file.buffer, item.file.mimeType),
           writePreview(item),
@@ -193,7 +200,10 @@ export async function uploadAttachmentBuffers(
             sizeBytes: item.file.buffer.length,
             storageKey: item.storageKey,
             thumbnailKey: item.thumbnailKey,
-            contentHash: item.file.contentHash ?? null,
+            // Every buffer upload (people and agents alike) records the
+            // sha256 of the bytes it stored: a later agent migration checks
+            // "this file is already on Raft" against it (#wg-agent-migration:#32).
+            contentHash: createHash("sha256").update(item.file.buffer).digest("hex"),
           }, now));
         }
         return rows;

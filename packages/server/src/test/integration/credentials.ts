@@ -40,10 +40,11 @@ export async function signInForTest(userId: string) {
  * for the second step (refused otherwise: use signInForTest), then a
  * second_factor_login challenge is created and consumed as a right answer
  * would consume it, and the session comes from proofForSecondFactorVerified
- * (verified now, by `method`). Checking the answer itself is the second-step
- * route's own tests' job; this only stands in for "they answered it".
+ * (verified now, by `method`; with `passkeyId`, by that passkey). Checking
+ * the answer itself is the second-step route's own tests' job; this only
+ * stands in for "they answered it".
  */
-export async function signInThroughSecondStepForTest(userId: string, method: SecondFactorMethod = "totp") {
+export async function signInThroughSecondStepForTest(userId: string, method: SecondFactorMethod = "totp", passkeyId?: string) {
   const gate = await proofForPasswordLogin(userId);
   if (!gate.secondFactorRequired) throw new Error(`signInThroughSecondStepForTest: ${userId} has two-step verification off; use signInForTest`);
   const now = new Date();
@@ -51,7 +52,7 @@ export async function signInThroughSecondStepForTest(userId: string, method: Sec
   const consumed = await consumeAuthChallenge(getDb(), challenge, "second_factor_login", now);
   if (!consumed) throw new Error("signInThroughSecondStepForTest: the challenge was not consumed");
   process.env.JWT_SECRET ||= "test-jwt-secret";
-  const session = await createSession(proofForSecondFactorVerified(consumed, method));
+  const session = await createSession(proofForSecondFactorVerified(consumed, method, passkeyId));
   return { ...session, token: signAccessToken(userId, session.familyId) };
 }
 

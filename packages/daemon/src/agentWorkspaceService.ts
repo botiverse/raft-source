@@ -123,9 +123,9 @@ export class AgentWorkspaceService {
    * This daemon's server's workspaces (another server's agents' are skipped
    * by their owner marker), bounded and cached: workspaces.ts
    * `scanWorkspaceDirectories` and `WorkspaceScanCache`. `refresh`: skip the
-   * cached answer.
+   * cached answer. `agentIds`: only those agents' workspaces.
    */
-  async scanAllWorkspaces(options: { refresh?: boolean } = {}): Promise<WorkspaceDirectoryInfo[]> {
+  async scanAllWorkspaces(options: { refresh?: boolean; agentIds?: readonly string[] } = {}): Promise<WorkspaceDirectoryInfo[]> {
     this.workspaceScans ??= new WorkspaceScanCache(this.dataDir);
     return this.workspaceScans.get(this.connectedServerId(), options);
   }

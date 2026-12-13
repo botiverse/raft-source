@@ -15,7 +15,7 @@ export type ConversionRevokedPrincipal = { kind: "user" | "agent"; id: string };
 
 /**
  * The conversations a principal was cut off from by an online conversion's
- * switch (channel_conversion_online_move_v1, finishOnlineMoveSwitch), and
+ * switch (finishOnlineMoveSwitch), and
  * still has no access to: every id of the conversion's scope (the source, its
  * canonical channel, their threads and task conversations, local faces and
  * canonical ones). Only while that can still matter: the cleanup after the

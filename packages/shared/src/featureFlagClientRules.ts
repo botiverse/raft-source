@@ -1,5 +1,6 @@
 /**
- * `client` feature-flag rule stage (task #1144): the single definition shared by the server evaluator,
+ * `client` feature-flag rule stage (task #1144) and the flag-level client gate
+ * ({@link FeatureFlagClientGate}): the single definition shared by the server evaluator,
  * the server rule writers and the Feature Flag Admin (validation + preview). Migration 0287's CHECK
  * constraints mirror {@link clientRuleShapeError}.
  *
@@ -122,6 +123,78 @@ export function clientRuleConstraintsSatisfied(
     if (typeof build !== "number" || !Number.isSafeInteger(build) || build < minClientBuild) return false;
   }
   return clientOs !== null || minClientBuild !== null || clientBuildTypes !== null;
+}
+
+/**
+ * Flag-level client gate: the client OSes allowed to receive the flag, each with its own minimum build
+ * number (`{ "android": 13100000 }`). Stored in `feature_flags.client_gate`; null means no gate.
+ *
+ * A gate is checked after the kill switch and the enabled bit and before every rule stage: a client
+ * that fails it always gets the flag off, whatever the rules or the default say. A client that passes
+ * it goes through the rules and the default exactly as on a flag without a gate, so a gated flag can
+ * use per-server rules, percentages, cohorts and default-on. An OS the gate does not list is not
+ * allowed; a client that does not report its OS or build number (web, older apps, server-side reads,
+ * pre-auth reads) never passes (fail closed).
+ */
+export type FeatureFlagClientGate = Partial<Record<FeatureFlagClientOs, number>>;
+
+/** Human-readable reason a client gate is invalid, or null when valid (null itself is "no gate"). */
+export function clientGateError(gate: unknown): string | null {
+  if (gate === null) return null;
+  if (typeof gate !== "object" || Array.isArray(gate)) {
+    return "clientGate must be null or an object mapping a client OS to its minimum build number.";
+  }
+  const entries = Object.entries(gate as Record<string, unknown>);
+  if (entries.length === 0) {
+    return "clientGate must list at least one client OS; use null for no gate.";
+  }
+  for (const [os, minBuild] of entries) {
+    if (!isOneOf(FEATURE_FLAG_CLIENT_OS_VALUES, os)) {
+      return `clientGate keys must be from: ${FEATURE_FLAG_CLIENT_OS_VALUES.join(", ")}.`;
+    }
+    if (typeof minBuild !== "number" || !Number.isSafeInteger(minBuild) || minBuild < 0) {
+      return `clientGate.${os} must be a non-negative integer minimum build number.`;
+    }
+  }
+  return null;
+}
+
+/**
+ * True only when the client reported an OS the gate lists and a build number at or above that OS's
+ * minimum. A malformed gate passes nobody.
+ */
+export function clientGateSatisfied(
+  gate: FeatureFlagClientGate,
+  client: FeatureFlagClientFacts | null | undefined,
+): boolean {
+  const os = client?.os;
+  if (!os || !Object.hasOwn(gate, os)) return false;
+  const minBuild = gate[os];
+  const build = client.buildNumber;
+  return typeof minBuild === "number"
+    && Number.isSafeInteger(minBuild)
+    && typeof build === "number"
+    && Number.isSafeInteger(build)
+    && build >= minBuild;
+}
+
+/** The gate with its OSes in FEATURE_FLAG_CLIENT_OS_VALUES order, so equal gates serialize equally. */
+export function canonicalClientGate(gate: FeatureFlagClientGate | null): FeatureFlagClientGate | null {
+  if (gate === null) return null;
+  const out: FeatureFlagClientGate = {};
+  for (const os of FEATURE_FLAG_CLIENT_OS_VALUES) {
+    if (Object.hasOwn(gate, os)) out[os] = gate[os];
+  }
+  // Keys outside the known OSes (impossible under the CHECK) are dropped; with none left the gate
+  // passes nobody, as an empty gate.
+  return out;
+}
+
+/** A stored gate as read from the database: null stays null, anything else is kept as a gate. */
+export function storedClientGate(value: unknown): FeatureFlagClientGate | null {
+  if (value === null || value === undefined) return null;
+  // Not an object (should be impossible under the CHECK): an empty gate, which passes nobody.
+  return typeof value === "object" && !Array.isArray(value) ? value as FeatureFlagClientGate : {};
 }
 
 /**

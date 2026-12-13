@@ -1,10 +1,12 @@
-import { SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle } from "@botiverse/raft-ui";
+import { SidebarItem, SidebarItemChannelIcon, SidebarItemContent, SidebarItemCount, SidebarItemIndicator, SidebarItemMeta, SidebarItemMetaIcon, SidebarItemTitle, Status } from "@botiverse/raft-ui";
 import Tooltip from "../../../components/ui/Tooltip";
-import { useCallback, memo } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, memo } from "react";
+import type { RefObject } from "react";
 import { useIntl } from "react-intl";
 import { Pencil, AtSign } from "lucide-react";
 import type { Channel } from "../../../store/channelStore";
-import { ChannelSlackSyncBadge } from "../../channel/ChannelSlackSyncBadge";
+import { ChannelBridgeSyncBadge } from "../../channel/ChannelBridgeSyncBadge";
+import { bridgeSyncHeaderState } from "../../../components/channel/bridgeSyncHeaderState";
 import { useMessageStore } from "../../../store/messageStore";
 import { ChannelIcon } from "../../../components/channel/channelKindIcon";
 import { getChannelUnreadIndicatorState, shouldShowActivityMutedIcon } from "../../../utils/channelUnreadIndicator";
@@ -21,6 +23,8 @@ import { ChannelUnreadSegments } from "./ChannelUnreadSegments";
 import { SidebarActivityMutedMark } from "./SidebarActivityMutedMark";
 import { SidebarBrowserInUseMark } from "./SidebarBrowserInUseMark";
 import type { SidebarBrowserInUse } from "./SidebarBrowserInUseMark";
+import { channelDisplayName } from "../../../components/agent/channelDisplayName";
+import { useToAnswerWaitingInChannel } from "../../../store/toAnswerWaiting";
 
 // Per-row leaf components. Two properties make them the fix for the
 // channel-switch freeze:
@@ -73,6 +77,8 @@ export const ChannelRow = memo(function ChannelRow({
   const hasDraft = useMessageStore((s) => !!s.drafts[channel.id]);
   // Not joined: no scan, no thread-unread mark.
   const threadUnread = useParentThreadUnread(channel.joined ? channel.id : null);
+  // Cards in the channel, its threads or its tasks still waiting on the person (To answer, #raft-architecture:#65).
+  const toAnswerWaiting = useToAnswerWaitingInChannel(channel.id);
   // Display-language (react-intl) — the row owns its own marker copy so the
   // memoized leaf does not need a new prop from the parent.
   const { formatMessage } = useIntl();
@@ -111,6 +117,10 @@ export const ChannelRow = memo(function ChannelRow({
   const tone = dimmed ? "away" : activityMuted ? "muted" : unreadTone ? "unread" : "default";
   // A first visit's read goes out while the mouse rests on the row (useRowIntentPrefetch).
   const intentPrefetch = useRowIntentPrefetch("channel", channel.id);
+  // A stopped sync's Badge sits at the row's end, in the count's column; what follows it keeps close to it.
+  const syncStopped = bridgeSyncHeaderState(channel) !== null;
+  const toEnd = syncStopped ? "ml-1" : "ml-auto";
+  const titleRef = useRef<HTMLSpanElement>(null);
   return (
     <SidebarItem
       data-sidebar-channel-id={channel.id}
@@ -133,10 +143,7 @@ export const ChannelRow = memo(function ChannelRow({
       <SidebarItemContent className="items-center">
         {/* One line with an ellipsis, as every sidebar row (DS `rf-srow__name`).
             The row's tone sets its ink and weight (raft-ui SidebarItem `tone`). */}
-        <SidebarItemTitle>{channel.name}</SidebarItemTitle>
-        {/* The icon says Slack (the mark in its corner); the row shows only a
-            stopped sync, with the header's warning Badge (raft-design channel.md). */}
-        <ChannelSlackSyncBadge channel={channel} />
+        <SidebarItemTitle ref={titleRef}>{channelDisplayName(channel, { formatMessage }).text}</SidebarItemTitle>
         {showMutedIcon && <SidebarActivityMutedMark />}
       </SidebarItemContent>
       {/* @you is the yellow @ sticker (Badge `rf-badge--mention`), drawn by raft-ui. */}
@@ -153,10 +160,26 @@ export const ChannelRow = memo(function ChannelRow({
         </SidebarItemIndicator>
         </Tooltip>
       )}
+      {/* Waiting on you: the square status light in the information colour, after the name and the @. */}
+      {toAnswerWaiting > 0 && (
+        <Tooltip content={formatMessage({ id: "thread.toAnswer.waitingTag" }, { count: toAnswerWaiting })}>
+          <Status
+            variant="information"
+            size="sm"
+            className="ml-1.5"
+            role="img"
+            data-testid="sidebar-to-answer-marker"
+            aria-label={formatMessage({ id: "thread.toAnswer.waitingTag" }, { count: toAnswerWaiting })}
+          />
+        </Tooltip>
+      )}
       {/* After the name and the @, before the count / dot / pencil. */}
       <SidebarBrowserInUseMark inUse={browserInUse} />
+      {/* The icon says which chat app; the row shows only a stopped sync, with the header's warning Badge
+          (raft-design channel.md), at the row's end. */}
+      {syncStopped && <RowSyncBadge channel={channel} titleRef={titleRef} />}
       {showLoudUnreadBadge ? (
-        <SidebarItemCount className="ml-auto">
+        <SidebarItemCount className={toEnd}>
           {unreadSegments}
         </SidebarItemCount>
       ) : showQuietUnreadCount ? (
@@ -166,20 +189,64 @@ export const ChannelRow = memo(function ChannelRow({
         </SidebarItemMeta>
       ) : showQuietNewDot ? (
         <QuietUnreadDot
-          className="ml-auto"
+          className={toEnd}
           data-testid="sidebar-quiet-new-dot"
           aria-label={formatMessage({ id: "layout.sidebar.newMessagesAria" })}
         />
       ) : showMarkedUnreadDot ? (
         <QuietUnreadDot
-          className={showMutedIcon || showMentionMarker ? "ml-1" : "ml-auto"}
+          className={showMutedIcon || showMentionMarker ? "ml-1" : toEnd}
           data-testid="sidebar-marked-unread-dot"
           aria-label={formatMessage({ id: "layout.sidebar.markedUnreadAria" })}
         />
       ) : hasDraft && (
-        <SidebarItemMetaIcon className={showMutedIcon ? "ml-1" : "ml-auto"}><Pencil /></SidebarItemMetaIcon>
+        <SidebarItemMetaIcon className={showMutedIcon ? "ml-1" : toEnd}><Pencil /></SidebarItemMetaIcon>
       )}
     </SidebarItem>
   );
 });
 // Stryker restore all
+
+/** The text width of an element's content, whatever width its box flexes to. */
+function contentWidth(element: HTMLElement): number {
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  return range.getBoundingClientRect().width;
+}
+
+/**
+ * The row's sync Badge, at its end. When the channel's whole name and the full Badge don't both fit, the
+ * name wins and the Badge shrinks to its warning pixel (tooltip and accessible name unchanged; Kirby #74,
+ * the InboxItem rule). Measured against an unseen full Badge, so the choice doesn't flip with itself.
+ */
+function RowSyncBadge({ channel, titleRef }: { channel: Channel; titleRef: RefObject<HTMLSpanElement | null> }) {
+  const [compact, setCompact] = useState(false);
+  const shownRef = useRef<HTMLSpanElement>(null);
+  const fullRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const title = titleRef.current;
+    if (!title) return;
+    const measure = () => {
+      const shown = shownRef.current;
+      const full = fullRef.current;
+      if (!shown || !full) return;
+      // The room the name and the Badge share now, against what the whole name and the full Badge need.
+      const available = title.clientWidth + shown.offsetWidth;
+      const needed = contentWidth(title) + full.offsetWidth;
+      setCompact(needed > available + 0.5);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(title);
+    return () => observer.disconnect();
+  }, [channel.name, titleRef]);
+  return (
+    <span className="relative ml-auto flex shrink-0 items-center" data-testid="sidebar-sync-badge">
+      <ChannelBridgeSyncBadge ref={shownRef} channel={channel} compact={compact} />
+      <span aria-hidden className="pointer-events-none invisible absolute right-0 top-0">
+        <ChannelBridgeSyncBadge ref={fullRef} channel={channel} />
+      </span>
+    </span>
+  );
+}

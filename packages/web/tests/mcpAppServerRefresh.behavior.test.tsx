@@ -119,3 +119,14 @@ test("a member's read-only view has neither button", () => {
   assert.ok(refresh() === null);
   assert.ok(checkAgain() === null);
 });
+
+test("Edit's status says not signed in without the check's English under it; a server that doesn't answer keeps its words, as data (#wg-apps-ux:#58 mcp-11)", () => {
+  renderFacts({ status: "unreachable", checkedAt: null, error: "MCP OAuth is not connected", latencyMs: null, reason: "needs_sign_in" });
+  assert.ok(screen.queryByText("MCP OAuth is not connected") === null);
+  assert.ok(screen.queryByTestId("mcp-app-health-facts-error") === null);
+  cleanup();
+  renderFacts({ status: "unreachable", checkedAt: null, error: "connect ECONNREFUSED 203.0.113.7:443", latencyMs: null, reason: "unreachable" });
+  const error = screen.getByTestId("mcp-app-health-facts-error");
+  assert.equal(error.textContent, "connect ECONNREFUSED 203.0.113.7:443");
+  assert.doesNotMatch(error.className, /danger/);
+});

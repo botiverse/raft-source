@@ -9,11 +9,9 @@ export interface SendPromptAgentInfo {
   assistantOwnerUserId?: string | null;
 }
 
-/** Agents a person can send a prompt to: live, a chat recipient, not someone else's personal assistant. */
-export function sendPromptRecipients<A extends SendPromptAgentInfo>(agents: readonly A[], userId: string | undefined): A[] {
-  return agents.filter(
-    (agent) => !agent.deletedAt && !agent.raftbenchService && (!agent.assistantOwnerUserId || agent.assistantOwnerUserId === userId),
-  );
+/** Agents a person can send a prompt to: live, a chat recipient, not a legacy personal assistant. */
+export function sendPromptRecipients<A extends SendPromptAgentInfo>(agents: readonly A[]): A[] {
+  return agents.filter((agent) => !agent.deletedAt && !agent.raftbenchService && !agent.assistantOwnerUserId);
 }
 
 /**

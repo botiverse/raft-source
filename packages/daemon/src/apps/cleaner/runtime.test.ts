@@ -888,12 +888,12 @@ test("#27: a reminder that is going out names the agent's ignore lines that are 
   await withWorkspace(async ({ root, workspace }) => {
     const fixture = runtimeFixture({ agentsDataDir: root, measurement: smallMemory });
     fixture.runtime.applyConfig(config());
-    await writeFile(path.join(workspace, ".raftbackupignore"), "data/[ab]\nwork/x/*\n");
+    await writeFile(path.join(workspace, ".raftbackupignore"), "data/[ab\nwork/x/*\n");
     // Raft writes the user file and checks it: never named.
     await writeFile(path.join(workspace, ".raftbackupignore.user"), "*\n");
     await idleA(fixture);
     assert.deepEqual(tiersAndTriggers(fixture), ["baseline:first"]);
-    assert.equal(lastSummary(fixture), `${CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY} Not applied (see the manual): "data/[ab]".`);
+    assert.equal(lastSummary(fixture), `${CLEANER_BACKUP_IGNORE_REMINDER_GENERIC_SUMMARY} Not applied (see the manual): "data/[ab".`);
     assert.equal(reminderTraces(fixture)[0]!.not_applied_count, 1);
     assert.equal(reminderTraces(fixture)[0]!.extras_shown, 1);
 

@@ -2,7 +2,6 @@ import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
 import { Dialog, DialogContent } from "@botiverse/raft-ui";
 
-import Banner from "../../components/ui/Banner";
 import { useSecondFactorStepUpStore } from "../../components/settings/secondFactorStepUp";
 import HumanLoginSetupPage from "../../pages/HumanLoginSetupPage";
 import { LoginSetupHostContext } from "../login-with-raft/loginSetupHost";
@@ -19,11 +18,11 @@ import type { DesktopBrowserSignInRequest } from "./desktopBrowserSignInRequest"
  * nor take a press meant for it.
  *
  * What it shows is Raft's: the Login with Raft setup itself, as the dialog's
- * parts (features/login-with-raft/EmbeddedLoginSetup.tsx). The title is the
- * App's registered name from the lookup; the body, which scrolls in a short
- * window, starts with the host the answer will go to, then the account, the
- * App, the Server and what is asked for, fed the request Raft's server
- * answered with; the footer, always in view, holds Cancel and the setup's own
+ * parts (features/login-with-raft/EmbeddedLoginSetup.tsx). The head is the
+ * App as the lookup returns it (logo, registered name as the title, one
+ * sentence); the body, which scrolls in a short window, says who asks, then
+ * where the answer will go, the account, the Server and what is asked for,
+ * fed the request Raft's server answered with; the footer, always in view, holds Cancel and the setup's own
  * approving button. Nothing is approved without a press on that button, every
  * time, and not in the first APPROVE_AFTER_MS it can be pressed, nor in the
  * first after the window regains the focus (useApproveLock.ts: the setup
@@ -52,27 +51,27 @@ export function DesktopBrowserSignInSheet({ request, preferredServerId, railApp 
   onClose: () => void;
 }) {
   const { formatMessage } = useIntl();
-  const { returnHost } = request;
+  const { returnOrigin } = request;
   const host = useMemo<LoginSetupHost>(() => ({
     search: request.setupSearch,
     deliver: onResult,
     embedded: true,
+    // Who asks, and for what, in one sentence (#wg-apps-ux:#22); where the answer goes is the first of the facts
+    // under it (`returnOrigin`), never folded.
     notice: (
-      <Banner intent="info" density="sm" data-testid="desktop-browser-sign-in-notice">
+      <p className="text-callout text-foreground" data-testid="desktop-browser-sign-in-notice">
         {railApp !== null ? formatMessage(
-          { id: "desktopBrowserSignIn.noticeRailApp" },
-          { app: railApp, host: returnHost, b: (chunks) => <strong key="host" className="break-all">{chunks}</strong> },
-        ) : formatMessage(
-          { id: "desktopBrowserSignIn.notice" },
-          { host: returnHost, b: (chunks) => <strong key="host" className="break-all">{chunks}</strong> },
-        )}
-      </Banner>
+          { id: "pages.humanLogin.lead" },
+          { serviceName: railApp, b: (chunks) => <strong key="app">{chunks}</strong> },
+        ) : formatMessage({ id: "desktopBrowserSignIn.leadBesideConversation" })}
+      </p>
     ),
+    returnOrigin,
     preferredServerId,
     source: "desktop_browser",
     registeredReturnOnly: true,
     approveAfterMs: APPROVE_AFTER_MS,
-  }), [formatMessage, onResult, preferredServerId, railApp, request.setupSearch, returnHost]);
+  }), [formatMessage, onResult, preferredServerId, railApp, request.setupSearch, returnOrigin]);
   const handleOpenChange = useCallback((open: boolean) => {
     if (open || useSecondFactorStepUpStore.getState().pending) return;
     onClose();

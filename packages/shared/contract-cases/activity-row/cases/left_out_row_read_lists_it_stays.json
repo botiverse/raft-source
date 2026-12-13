@@ -1,0 +1,27 @@
+{
+  "formatVersion": 1,
+  "id": "left_out_row_read_lists_it_stays",
+  "rule": "left_out",
+  "title": "The row a lagging first window left out is re-read, and the row read lists it at the live position: it stays",
+  "why": "The row read's answer decides. It has caught up with the live message (it delivers the position the message moved the row to), so the row stays as that answer has it and nothing more is read.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/activityRowPosition.ts (activityRowLeftOut, mergeAnswer: liveMovedSeq)",
+      "packages/web/src/store/inboxRowPosition.ts (mergeAnswerByPosition, applyRowAnswer)"
+    ],
+    "app": [
+      "botiverse/mobile#6621 (ActivityRowPosition.kt, SharedActivityStore.kt: mergeAnswerByPositionLocked, applyRowAnswerLocked)"
+    ]
+  },
+  "given": { "row": { "unreadCount": 0, "hasMention": false, "position": "100", "mentionOnly": false } },
+  "steps": [
+    { "act": "liveMessage", "seq": "105", "counts": true, "mentionsViewer": false },
+    { "act": "leftOut", "by": "firstWindow" },
+    { "act": "answer", "row": { "unreadCount": 1, "hasMention": false, "position": "105", "mentionOnly": false } }
+  ],
+  "checkpoints": [
+    { "afterStep": 2, "row": { "unreadCount": 1, "position": "105" }, "removed": false, "reread": true }
+  ],
+  "expect": { "row": { "unreadCount": 1, "position": "105" }, "removed": false, "reread": true }
+}

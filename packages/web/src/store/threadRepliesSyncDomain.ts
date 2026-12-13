@@ -641,6 +641,7 @@ function projectThreadReplySnapshotMessage(message: Message): ThreadRepliesDomai
     senderAvatarUrl: null,
     createdAt: typeof message.createdAt === "string" ? message.createdAt : "",
     ...(typeof message.updatedAt === "string" ? { updatedAt: message.updatedAt } : {}),
+    ...(message.attachments && message.attachments.length > 0 ? { attachmentCount: message.attachments.length } : {}),
   };
 }
 
@@ -710,6 +711,8 @@ export function consumeThreadReplyUpdateWithSyncCore(
   const updated = applyThreadReplyUpdate(current, {
     messageId: message.id, seq: message.seq, preview: message.content, updatedAt: message.updatedAt,
     cardRevision: messageCardRevision(message.actionMetadata),
+    // Only when the frame carries the list: a patch without it says nothing about the count.
+    ...(Array.isArray(message.attachments) ? { attachmentCount: message.attachments.length } : {}),
   });
   if (updated === current) return null;
   const sync = core.scopeSyncState(THREAD_REPLIES_SYNC_DOMAIN, scopeId);

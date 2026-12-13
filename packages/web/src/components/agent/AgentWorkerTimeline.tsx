@@ -45,7 +45,7 @@ import { formatTurnDuration } from "./AgentActivityOverview";
 import { useWorkerTimeline } from "./agentWorkers";
 import type { AgentWorkersView, OpenWorkerTimeline, RecentWorker } from "./agentWorkers";
 import { WorkerStopControl } from "./AgentWorkerRows";
-import { formatWorkerEndReason, formatWorkerSpan } from "./workerObservabilityText";
+import { formatWorkerComputer, formatWorkerEndReason, formatWorkerSpan, workerObservedLine, workerProcessText } from "./workerObservabilityText";
 
 /**
  * Worker observability (step 4; Kirby's layout, Sage's words, 2026-11-25):
@@ -162,6 +162,21 @@ function endedWithError(reason: WorkerEventEndReason): boolean {
 }
 
 /**
+ * A report's title (not progress, not needs_parent): a kind this page does
+ * not know (a newer daemon's, on a tab loaded before the deploy) gets the
+ * neutral "Reported to @parent", never another kind's title (#31, Tenny).
+ */
+function reportTitleId(kind: string): MessageId {
+  switch (kind) {
+    case "needs_decision": return "activity.workers.event.needsDecision";
+    case "out_of_scope": return "activity.workers.event.outOfScope";
+    case "delivered": return "activity.workers.event.delivered";
+    case "heads_up": return "activity.workers.event.headsUp";
+    default: return "activity.workers.event.reported";
+  }
+}
+
+/**
  * The events as the timeline shows them: a turn's start folds into its end
  * (one item per turn; a turn still running shows its start); a report that
  * is only the Worker's word to its parent (`needs_parent`) is left out
@@ -224,7 +239,7 @@ function eventItems(intl: IntlShape, events: readonly TimelineEvent[], parentHan
         if (data.reportKind === "needs_parent") break;
         const title = data.reportKind === "progress"
           ? data.text ? formatMessage({ id: "activity.workers.event.progress" }, { text: data.text }) : formatMessage({ id: "activity.workers.event.progressReported" })
-          : formatMessage({ id: data.reportKind === "needs_decision" ? "activity.workers.event.needsDecision" : "activity.workers.event.outOfScope" }, { parent: parentHandle });
+          : formatMessage({ id: reportTitleId(data.reportKind) }, { parent: parentHandle });
         push(event, { variant: "default", title, detail: [] });
         break;
       }
@@ -246,6 +261,20 @@ function eventItems(intl: IntlShape, events: readonly TimelineEvent[], parentHan
       case "human_waiting": {
         const data = event.data as WorkerEventData<"human_waiting">;
         push(event, { variant: "warning", warning: true, title: formatMessage({ id: "activity.workers.event.humanWaiting" }, { span: span(between(data.sinceAt, event.occurredAt)) }), detail: join([view(data.messageId)]) });
+        break;
+      }
+      case "no_output": {
+        // The no-output notice went to the parent (what the daemon saw): one warning item, with the open call's tool.
+        const data = event.data as WorkerEventData<"no_output">;
+        push(event, {
+          variant: "warning",
+          warning: true,
+          title: formatMessage({ id: "activity.workers.event.noOutput" }, { span: span(between(data.sinceAt, event.occurredAt)) }),
+          detail: join([
+            ...(data.tool ? [formatMessage({ id: "activity.workers.event.quiet.tool" }, { tool: data.tool })] : []),
+            formatMessage({ id: "activity.workers.event.noOutput.told" }, { parent: parentHandle }),
+          ]),
+        });
         break;
       }
       case "handed_to_parent": {
@@ -352,6 +381,9 @@ export function WorkerTimelineDetail({
   const title = open.object ? `${open.worker} · ${open.object}` : open.worker;
   const heldMs = startedAt ? Math.max(0, (endedAt ? Date.parse(endedAt) : view.nowMs) - Date.parse(startedAt)) : null;
   const who = ended ?? { stoppedBy: endData?.stoppedBy, waitingOn: endData?.waitingOn };
+  // What the daemon saw (PR 5, Kirby): its output as its row words it, with what counts as output; its process (CPU, memory) beside its Computer.
+  const observedOutput = live && !view.stale ? workerObservedLine(formatMessage, live, view.nowMs, view.readAtMs)?.output ?? null : null;
+  const processText = live ? workerProcessText(formatMessage, live) : null;
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="worker-timeline">
       <div className="flex items-start gap-2 border-b border-line-seam px-(--surface-inset) py-3 max-md:px-4">
@@ -382,6 +414,17 @@ export function WorkerTimelineDetail({
                   <DescriptionDetails>{[formatWorkerSpan(formatMessage, heldMs), ...(turns > 0 ? [formatMessage({ id: "activity.workers.detail.turns" }, { count: turns })] : [])].join(" · ")}</DescriptionDetails>
                 </DescriptionItem>
               ) : null}
+              {observedOutput ? (
+                <DescriptionItem>
+                  <DescriptionTerm>{formatMessage({ id: "activity.workers.detail.output" })}</DescriptionTerm>
+                  <DescriptionDetails data-testid="worker-timeline-output">
+                    <span className="block">{observedOutput.text}</span>
+                    <Text.Sans size="caption" variant="note" className="block" data-testid="worker-timeline-output-note">{formatMessage({ id: "activity.workers.detail.outputNote" })}</Text.Sans>
+                  </DescriptionDetails>
+                </DescriptionItem>
+              ) : null}
+              {live && view.computer ? <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.workers.detail.computer" })}</DescriptionTerm><DescriptionDetails data-testid="worker-timeline-computer">{formatWorkerComputer(formatMessage, view.computer)}</DescriptionDetails></DescriptionItem> : null}
+              {processText ? <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.workers.detail.process" })}</DescriptionTerm><DescriptionDetails data-testid="worker-timeline-process">{processText}</DescriptionDetails></DescriptionItem> : null}
               {reason ? <DescriptionItem><DescriptionTerm>{formatMessage({ id: "activity.workers.detail.ended" })}</DescriptionTerm><DescriptionDetails>{formatWorkerEndReason(formatMessage, reason, parentHandle, who)}</DescriptionDetails></DescriptionItem> : null}
             </DescriptionList>
             {timeline.status === "loading" ? (

@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import type { InstallationSnapshot, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { InstallationSnapshot, ListModelsOptions, ListModelsResult, ModelEntry, ModelLister } from "@botiverse/oar";
 import { formatRuntimeProviderModelLabel, type RuntimeModelSourceOutcome } from "@botiverse/raft-shared";
 
 import { detectOpenCodeModelSourceViaOar, parseOpenCodeModelsOutput } from "../drivers/opencode";
@@ -210,6 +213,71 @@ test("opencode: the installation listed is OAR's own, a Windows npm shim include
   assert.equal(outcome.kind, "live");
 });
 
+test("opencode (#proj-runtime:#140): 2.x listModels receives launch-aligned plugin-isolation env while keeping explicit providers; 1.x passes no env overlay", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "opencode-probe-iso-"));
+  try {
+    const fakeHome = path.join(root, "home");
+    const fakeSlockHome = path.join(root, "slock-home");
+    mkdirSync(path.join(fakeHome, ".config", "opencode"), { recursive: true });
+    writeFileSync(
+      path.join(fakeHome, ".config", "opencode", "opencode.json"),
+      JSON.stringify({
+        plugin: ["some-custom-provider-plugin"],
+        provider: { deepseek: { name: "DeepSeek", models: { "deepseek-chat": {} } } },
+      }),
+    );
+
+    const captured: Array<ListModelsOptions | undefined> = [];
+    const lister: ModelLister = async (_installation, options) => {
+      captured.push(options);
+      return { kind: "ok", models: [{ id: "deepseek/deepseek-chat" }] };
+    };
+
+    const outcomeV2 = await detectOpenCodeModelSourceViaOar(
+      lister,
+      1_000,
+      async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/opencode", version: "opencode v2.3.0" }),
+      { home: fakeHome, slockHome: fakeSlockHome },
+    );
+    assert.equal(outcomeV2.kind, "live");
+    assert.equal(captured.length, 1);
+    const envV2 = captured[0]?.env;
+    assert.ok(envV2, "2.x passes isolation env overlay to OAR listModels");
+    assert.equal(envV2.OPENCODE_DISABLE_PROJECT_CONFIG, "1");
+    assert.equal(envV2.OPENCODE_CONFIG_DIR, path.join(fakeSlockHome, "opencode-config-empty"));
+    const injected = JSON.parse(String(envV2.OPENCODE_CONFIG_CONTENT)) as Record<string, unknown>;
+    assert.equal("plugin" in injected, false, "plugin list stripped from local config");
+    assert.deepEqual(Object.keys((injected.provider as Record<string, unknown>) ?? {}), ["deepseek"]);
+
+    // When ~/.config/opencode/opencode.json is absent on 2.x, OPENCODE_CONFIG_CONTENT is still
+    // set to "{}" so any inherited daemon-ambient value cannot leak plugins or ambient-only providers.
+    const emptyHome = path.join(root, "empty-home");
+    mkdirSync(emptyHome, { recursive: true });
+    const outcomeV2Empty = await detectOpenCodeModelSourceViaOar(
+      lister,
+      1_000,
+      async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/opencode", version: "opencode v2.3.0" }),
+      { home: emptyHome, slockHome: fakeSlockHome },
+    );
+    assert.equal(outcomeV2Empty.kind, "live");
+    assert.equal(captured.length, 2);
+    assert.equal(captured[1]?.env?.OPENCODE_CONFIG_CONTENT, "{}");
+
+    // 1.x has no 2.x config isolation env overlay.
+    const outcomeV1 = await detectOpenCodeModelSourceViaOar(
+      lister,
+      1_000,
+      async () => ({ kind: "available", via: "executable", command: "/usr/local/bin/opencode", version: "1.18.35" }),
+      { home: fakeHome, slockHome: fakeSlockHome },
+    );
+    assert.equal(outcomeV1.kind, "live");
+    assert.equal(captured.length, 3);
+    assert.equal(captured[2]?.env, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("opencode: no installation is runtime_not_found and a failed installation probe is detect_failed, both retryable, nothing listed", async () => {
   let listed = 0;
   const lister: ModelLister = async () => { listed += 1; return { kind: "ok", models: [] }; };
@@ -256,4 +324,34 @@ test("a request after our deadline joins the listing still running instead of st
   // Once it settled, the next request starts a new listing.
   await detectModelSourceViaOar({ ...BASE, lister });
   assert.equal(started, 2);
+});
+
+test("in-flight listing coalescing is scoped by env overlay", async () => {
+  const seenEnvs: Array<Record<string, string | null> | undefined> = [];
+  const pending: Array<(result: ListModelsResult) => void> = [];
+  const lister: ModelLister = (_installation, options) => {
+    seenEnvs.push(options?.env ? { ...options.env } : undefined);
+    return new Promise<ListModelsResult>((resolve) => { pending.push(resolve); });
+  };
+
+  // Same lister + same env (different key order) coalesce into one listing.
+  const a1 = detectModelSourceViaOar({ ...BASE, deadlineMs: 1_000, lister, env: { A: "1", B: "2" } });
+  const a2 = detectModelSourceViaOar({ ...BASE, deadlineMs: 1_000, lister, env: { B: "2", A: "1" } });
+  // Same lister + different env starts a distinct listing with its own env.
+  const b1 = detectModelSourceViaOar({ ...BASE, deadlineMs: 1_000, lister, env: { A: "1", B: "3" } });
+
+  assert.equal(seenEnvs.length, 2);
+  assert.deepEqual(seenEnvs[0], { A: "1", B: "2" });
+  assert.deepEqual(seenEnvs[1], { A: "1", B: "3" });
+
+  pending[0]!({ kind: "ok", models: [{ id: "m/one" }] });
+  pending[1]!({ kind: "ok", models: [{ id: "m/two" }] });
+
+  const [resA1, resA2, resB1] = await Promise.all([a1, a2, b1]);
+  assert.equal(resA1.kind, "live");
+  assert.equal(resA2.kind, "live");
+  assert.equal(resB1.kind, "live");
+  assert.deepEqual(resA1.value.models.map((m) => m.id), ["m/one"]);
+  assert.deepEqual(resA2.value.models.map((m) => m.id), ["m/one"]);
+  assert.deepEqual(resB1.value.models.map((m) => m.id), ["m/two"]);
 });

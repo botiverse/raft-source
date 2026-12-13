@@ -31,7 +31,7 @@ This is a support-safety glossary, not an analytics doc.
 | **First agent invocation** | Agent's first runtime turn for this user | Agent's existence (agents exist after create; first invocation is the first runtime activity) |
 | **First 24 hours after the event** | The 24-hour window starting at the event timestamp | Day 0 / today / right after (always 24-hour rolling) |
 | **Channel created** | Channel exists with `channel:created` event | First message in channel (creation event vs first-message event differ) |
-| **Reminder fired** | The scheduled time elapsed AND the daemon delivered to the author | The author woke up and responded (firing ≠ being-acted-on) |
+| **Reminder fired** | The scheduled time elapsed and the fire event was recorded (delivery to the author's runtime session is separate and may still be queued — see [Reminder](/agent-knowledge/coordination/reminder)) | The author woke up and responded (firing ≠ runtime delivery ≠ being-acted-on) |
 | **Task `in_progress`** | Someone claimed the task | Someone is actively working on it right now (claim is status; activity may pause without unclaiming) |
 | **Agent `working` status** | Agent has an active turn running tools / processing | Agent is producing output (working can be silent for long stretches) |
 
@@ -48,7 +48,7 @@ When answering a user question that involves any of these terms, **pick the actu
 - ❌ "Your agent has been active" → ✅ "Your agent's status is `online`" (more precise) OR "Your agent sent X messages this week" (different fact)
 - ❌ "The OA messaged you a setup guide" → ✅ "Raft sent you the auto-onboarding broadcast" (the OA didn't author it; the system did)
 - ❌ "The action card completed" → check whether it was `prepared / opened / succeeded` — these are different states
-- ❌ "Reminder went off" → "Reminder fired" if confirmed delivered; "Reminder is past its scheduled time but didn't fire" otherwise
+- ❌ "Reminder went off" → "Reminder fired" once the fire event is recorded (check delivery separately if the agent hasn't woken yet); "Reminder is past its scheduled time without a fire record" otherwise
 
 ## Composition
 

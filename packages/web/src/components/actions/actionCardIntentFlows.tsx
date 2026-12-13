@@ -35,6 +35,7 @@ import { purposeCopyValues, seatActionCopyValues } from "../billing/seatRequestC
 import { CreateChannelDialog } from "../channel/DeferredCreateChannelDialog";
 import ConfirmDialog from "../ConfirmDialog";
 import { actionCardErrorText, classifyClientError } from "./actionCardCommon";
+import { readActionCardEndedRefusal } from "./actionCardEndedRefusal";
 import type { ActionCardMutationResponse, useActionCardEvents } from "./actionCardCommon";
 import { deferredDialog, lazyDialog } from "../../boot/deferredUi";
 import type { FeedbackCardDialog as FeedbackCardDialogComponent } from "./FeedbackCardDialog";
@@ -300,6 +301,10 @@ export function useMarkActionCardExecuted({ messageId, metadata, emitEvent, appl
       // authorized, and in that case nothing was created: the operator closed the dialog believing
       // the Agent can now use the MCP server, while the runtime keeps refusing it. Everything else
       // keeps the old behaviour -- the resource really does exist and the card catches up on refresh.
+      // Withdrawn by its agent or closed by a person while the dialog was open (CARD_WITHDRAWN / CARD_CLOSED):
+      // the card is drawn as it ended; what the dialog made stands, and the card no longer claims it.
+      const ended = readActionCardEndedRefusal(err);
+      if (ended) applyMutation({ messageId, metadata: ended });
       const shown = shownMarkExecutedRefusal(err);
       if (shown) setError(shown.text ?? formatMessage({ id: "actionCard.executeFailed" }));
       // Don't surface other mark-executed failures — the resource is already

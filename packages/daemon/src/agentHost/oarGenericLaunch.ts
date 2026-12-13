@@ -5,19 +5,22 @@
 // share one standard SessionOptions builder instead of duplicating per-runtime
 // launch plumbing.
 
-import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readSync } from "node:fs";
+import { chmodSync, closeSync, constants as fsConstants, copyFileSync, lstatSync, mkdirSync, openSync, readdirSync, readSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AvailableInstallation, Runtime, SessionOptions } from "@botiverse/oar";
 import { hydrateRuntimeConfig, runtimeConfigToLaunchFields } from "@botiverse/raft-shared";
-import { buildPiSpawnEnv, buildPiSessionDir } from "../drivers/index";
+import { buildPiSpawnEnv, buildPiSessionDir, isOarInstallationSetupProblem, PI_CLI_MIN_VERSION, readPiCliInstallation } from "../drivers/index";
 import type { SpawnContext } from "../drivers/types";
 import { logger } from "../logger";
 import type { ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { loadOarSessionRuntime, oarInstalledSessionCapabilities } from "../oarLoader";
+import { RuntimeVersionTooOldError } from "../runtimeLaunchVersion";
+import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError } from "../spawnFailureErrors";
 import { launchEnvOverlay } from "./oarGrokLaunch";
-import { OarLaunchDeclined, type OarLaunch } from "./oarLaunch";
+import type { OarLaunch } from "./oarLaunch";
 import { managedMcpSessionOptions, prepareOarManagedMcp } from "./oarManagedMcp";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 function nonEmpty(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
@@ -35,6 +38,7 @@ export interface GenericOarLaunchInput {
   userConfiguration?: SessionOptions["userConfiguration"];
   model?: string | null;
   effort?: string | null;
+  effortFallback?: SessionOptions["effortFallback"];
   serviceTier?: string | null;
   serviceTierFallback?: SessionOptions["serviceTierFallback"];
   resume?: string | null;
@@ -76,11 +80,12 @@ export function genericOarLaunch(
   }
 
   const options: SessionOptions = {
-    cwd: ctx.workingDirectory,
+    cwd: launchSessionCwd(ctx),
     ...(!refused.env ? { env: launchEnvOverlay(launchEnv, input.inherited ?? process.env, input.platform ?? process.platform) } : {}),
     ...promptOption,
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
+    ...(effort && input.effortFallback && !refused.effortFallback ? { effortFallback: input.effortFallback } : {}),
     ...(input.serviceTier && !refused.serviceTier ? { serviceTier: input.serviceTier } : {}),
     ...(input.serviceTier && input.serviceTierFallback && !refused.serviceTier ? { serviceTierFallback: input.serviceTierFallback } : {}),
     ...(resume ? { resume } : {}),
@@ -225,31 +230,6 @@ export function migrateLegacyPiSessionFile(
   }
 }
 
-const PI_WORKSPACE_SKILL_PATHS = [
-  path.join(".pi", "skills"),
-  path.join(".pi", "prompts"),
-  path.join(".agents", "skills"),
-] as const;
-
-/**
- * True when the workspace carries project-scoped Pi skills or prompts that
- * OAR's `projectTrusted: false` mode deliberately withholds.
- */
-export function hasPiWorkspaceSkillsOrPrompts(cwd: string): boolean {
-  for (const rel of PI_WORKSPACE_SKILL_PATHS) {
-    const full = path.join(cwd, rel);
-    if (!existsSync(full)) continue;
-    try {
-      const stat = lstatSync(full);
-      if (!stat.isDirectory()) return true;
-      if (readdirSync(full).length > 0) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
-}
-
 export interface PreparePiOarLaunchDeps {
   buildEnv?: (ctx: SpawnContext) => Promise<NodeJS.ProcessEnv>;
   loadRuntime?: () => Promise<Runtime>;
@@ -259,24 +239,45 @@ export interface PreparePiOarLaunchDeps {
 }
 
 /**
- * Prepares a Pi launch on OAR (`agent_runtime_oar_pi`, #oar-raft:#48) through
- * `genericOarLaunch`, with canary decline guards for capabilities that keep
- * legacy `PiDriver` during rollout.
+ * Prepares a Pi external CLI launch on OAR (#proj-runtime:#124) through
+ * `genericOarLaunch`. External `pi` CLI (`@earendil-works/pi-coding-agent >= 1.4.0`)
+ * is the sole host for `runtime = "pi"` (`oarOnly = true`), so missing,
+ * outdated, or misconfigured installations fail with typed errors instead of
+ * falling back to legacy in-process `PiDriver`.
  */
 export async function preparePiOarLaunch(
   ctx: SpawnContext,
   deps: PreparePiOarLaunchDeps = {},
 ): Promise<OarLaunch> {
   if ((ctx.config.runtime || "claude") !== "pi") {
-    throw new OarLaunchDeclined("pi_runtime_mismatch", `Expected runtime "pi", got ${ctx.config.runtime || "claude"}`);
+    throw new OarOnlyStartError({
+      runtimeId: ctx.config.runtime || "claude",
+      hostReason: "pi_runtime_mismatch",
+      spawnFailureCode: "runtime_config_invalid",
+      userMessage: `Expected runtime "pi", got ${ctx.config.runtime || "claude"}.`,
+    });
   }
 
   const hydrated = hydrateRuntimeConfig(ctx.config);
   if (hydrated.runtime !== "pi") {
-    throw new OarLaunchDeclined("pi_runtime_mismatch", `Hydrated runtime config is ${hydrated.runtime}, not pi`);
+    throw new OarOnlyStartError({
+      runtimeId: "pi",
+      hostReason: "pi_runtime_mismatch",
+      spawnFailureCode: "runtime_config_invalid",
+      userMessage: `Hydrated runtime config is ${hydrated.runtime}, not pi.`,
+    });
   }
+  // External `pi` CLI authenticates via `~/.pi/agent/auth.json` (which beats
+  // env vars in Pi's ModelRuntime), so inline `pi-builtin` API keys cannot be
+  // enforced safely on external `pi` CLI without risking silent credential
+  // override. Inline `pi-builtin` stays on deprecated `pi-sdk` only.
   if (hydrated.provider && hydrated.provider.kind !== "default") {
-    throw new OarLaunchDeclined("pi_custom_provider", `Pi provider ${hydrated.provider.kind} stays on legacy driver during OAR canary`);
+    throw new OarOnlyStartError({
+      runtimeId: "pi",
+      hostReason: "pi_builtin_provider_unsupported",
+      spawnFailureCode: "runtime_config_invalid",
+      userMessage: "Pi CLI uses the providers signed in on this Computer (or ~/.pi/agent/auth.json) rather than an inline provider API key. Sign in to that provider on the Computer's Pi card, or switch to Built-in Pi.",
+    });
   }
 
   const launchFields = runtimeConfigToLaunchFields(hydrated);
@@ -284,30 +285,55 @@ export async function preparePiOarLaunch(
   if (model) {
     const slash = model.indexOf("/");
     if (slash <= 0 || slash === model.length - 1) {
-      throw new OarLaunchDeclined("pi_unqualified_model", `Pi OAR requires a provider/model id; got ${JSON.stringify(model)}`);
+      throw new OarOnlyStartError({
+        runtimeId: "pi",
+        hostReason: "pi_unqualified_model",
+        spawnFailureCode: "runtime_config_invalid",
+        userMessage: `Pi requires a provider/model id (for example anthropic/claude-sonnet-4-5); got ${JSON.stringify(model)}. Update the agent's model in Settings.`,
+      });
     }
   }
 
-  if (hasPiWorkspaceSkillsOrPrompts(ctx.workingDirectory)) {
-    throw new OarLaunchDeclined("pi_workspace_skills_present", "Workspace contains .pi/skills, .pi/prompts, or .agents/skills; keeping legacy Pi driver");
-  }
-
   const runtime = await (deps.loadRuntime ? deps.loadRuntime() : loadOarSessionRuntime("pi"));
-  const installation = runtime.installation ? await runtime.installation() : { kind: "not_found" as const };
-  if (installation.kind !== "available") {
-    throw new OarLaunchDeclined("pi_installation_unavailable", `OAR Pi installation is ${installation.kind}`);
+  const installation = runtime.installation
+    ? await readPiCliInstallation({
+        loadRuntime: () => Promise.resolve(runtime),
+        platform: deps.platform,
+        env: deps.inheritedEnv,
+      })
+    : { kind: "not_found" as const };
+  if (installation.kind === "not_found") {
+    throw new RuntimeExecutableNotFoundError({
+      runtimeId: "pi",
+      message: "Pi CLI (pi) was not found on this computer",
+    });
+  }
+  if (isOarInstallationSetupProblem(installation)) {
+    throw new RuntimeInstallationSetupError({
+      runtimeId: "pi",
+      displayName: "Pi",
+      setupCode: installation.code,
+      setupReason: installation.reason,
+      ...("command" in installation ? { command: installation.command } : {}),
+    });
+  }
+  if (installation.kind === "unsupported") {
+    throw new RuntimeVersionTooOldError({
+      runtimeId: "pi",
+      displayName: "Pi",
+      actualVersion: installation.installedVersion ?? "(version unreadable)",
+      testedGoodVersion: installation.requiredVersion ?? PI_CLI_MIN_VERSION,
+    });
   }
 
   const refused = oarInstalledSessionCapabilities(runtime, installation).refusedSessionOptions ?? {};
-  // Fail-safe until legacy PiDriver is removed: never silently drop managed MCP
-  // if a future OAR build or installation refuses it, and decline BEFORE
-  // migrating legacy `.pi-sessions/` so legacy PiDriver never collides with a
-  // stale snapshot in OAR's session directory.
   if (refused.mcpServers || refused.mcpServerCredentials) {
-    throw new OarLaunchDeclined(
-      "pi_managed_mcp_refused",
-      `OAR refuses managed MCP for this Pi installation (${refused.mcpServers ?? refused.mcpServerCredentials}); falling back to legacy PiDriver`,
-    );
+    throw new OarOnlyStartError({
+      runtimeId: "pi",
+      hostReason: "pi_managed_mcp_refused",
+      spawnFailureCode: "runtime_config_invalid",
+      userMessage: `Pi CLI cannot start with managed MCP tools on this installation (${refused.mcpServers ?? refused.mcpServerCredentials}).`,
+    });
   }
 
   const spawnEnv = await (deps.buildEnv ? deps.buildEnv(ctx) : buildPiSpawnEnv(ctx));

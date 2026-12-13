@@ -64,7 +64,8 @@ test("save: POST …/save-attachment { attachmentId }; the answer says where it 
   assert.deepEqual(r.requests, [{ method: "POST", path: PATH, body: { attachmentId: ATT } }]);
   assert.equal(
     r.stdout,
-    `Saved Q3 report.md as "Q3 report" (pt_def) in #proj-workspace: whoever can see #proj-workspace can open it, and on the web the attachment now links to it. You follow it, so others' comments on it reach you.\n`
+    `Saved the attachment as pt_def in #proj-workspace: whoever can see #proj-workspace can open it, and on the web the attachment now links to it. You follow it, so others' comments on it reach you.\n`
+    + "  title:\n  │ Q3 report\n  file:\n  │ Q3 report.md\n"
     + "Open: https://app.raft.build/artifacts/pt_def\n"
     + "Next: to revise it, pull it, edit, then push: raft artifact pull pt_def\n",
   );
@@ -77,7 +78,8 @@ test("save: one saved before answers that artifact, nothing new", async () => {
   assert.equal(r.error, null, r.stderr);
   assert.equal(
     r.stdout,
-    `Q3 report.md was already saved as "Q3 report" (pt_def); nothing new was made.\n`
+    "The attachment was already saved as pt_def; nothing new was made.\n"
+    + "  title:\n  │ Q3 report\n  file:\n  │ Q3 report.md\n"
     + "Open: https://app.raft.build/artifacts/pt_def\n"
     + "Next: read it, raft artifact read pt_def, or to revise it, pull it: raft artifact pull pt_def\n",
   );
@@ -86,7 +88,7 @@ test("save: one saved before answers that artifact, nothing new", async () => {
 test("save: no id, or more than one, is refused before any request", async () => {
   const none = await run(["artifact", "save"], noRequest);
   assert.equal(none.requests.length, 0);
-  assert.ok(none.stderr.includes("Which attachment? Pass its id: raft message read shows it after the file name, as (id:<id>)") && none.stderr.includes("Code: INVALID_ARG"), none.stderr);
+  assert.ok(none.stderr.includes("Which attachment? Pass its id: raft message read shows it on the file's line under the message, [raft attachment id=<id>]") && none.stderr.includes("Code: INVALID_ARG"), none.stderr);
   const two = await run(["artifact", "save", ATT, "other"], noRequest);
   assert.equal(two.requests.length, 0);
   assert.ok(two.stderr.includes("Unexpected argument: other") && two.stderr.includes("Save one attachment at a time."), two.stderr);

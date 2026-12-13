@@ -272,3 +272,89 @@ test("opening the Lounge from the agent's profile still POSTs (it makes one the 
   assert.deepEqual(requests, [`POST /agents/${KIRBY.id}/lounge`]);
   assert.deepEqual(useChannelStore.getState().loungeChannels.map((c) => c.id), [LOUNGE.id]);
 });
+
+// --- #triage:#799: a joint channel's thread ref written on another server opens
+// in the reader's own copy of the joint channel (never a handoff to a server
+// the reader may not be a member of); one naming no joint channel of theirs, or
+// written on their own server, is unchanged.
+/** The reader's (/nut-a) copy of a joint channel /raft hosts as "Anton-X-Raft". */
+const JOINT_COPY = {
+  id: "joint-nut-a",
+  name: "anton-x-raft-local",
+  type: "joint",
+  jointServers: [
+    { serverId: "server-raft", serverName: "Raft", serverSlug: "raft", role: "host", status: "active", channelName: "Anton-X-Raft" },
+    { serverId: "server-nut-a", serverName: "NUT.A", serverSlug: "nut-a", role: "participant", status: "active", isCurrentServer: true, channelName: "anton-x-raft-local" },
+  ],
+} as Channel;
+/** A channel of the reader's own that happens to share the host's name. */
+const SAME_NAME_LOCAL = { id: "local-anton", name: "Anton-X-Raft", type: "channel" } as Channel;
+
+function renderJointBody(content: string, intents: ThreadRefIntent[], authority: string, channels: Channel[]) {
+  return render(
+    <TestIntlProvider>
+      <MessageMarkdownBody
+        content={content}
+        channels={channels}
+        mentionMap={NO_MENTIONS}
+        structuredMentionMap={NO_MENTIONS}
+        onNavigateChannel={ignore}
+        onNavigateDm={ignore}
+        onNavigateAgent={ignore}
+        onNavigateHuman={ignore}
+        onNavigateExternal={ignore}
+        onOpenThread={(intent: ThreadRefIntent) => {
+          intents.push(intent);
+        }}
+        onOpenMessage={ignore}
+        onOpenTask={ignore}
+        serverSlug="nut-a"
+        refAuthorityServerSlug={authority}
+        timeFormatOptions={{}}
+        readReceiptChannelId=""
+        readReceiptMessageSeq={undefined}
+        readReceiptEnabled={false}
+      />
+    </TestIntlProvider>,
+  );
+}
+
+async function clickThreadRef(shortId: string) {
+  const link = screen.getAllByRole("link").find((candidate) => candidate.textContent?.includes(shortId));
+  assert.ok(link, `a link for ${shortId}`);
+  await act(async () => {
+    fireEvent.click(link);
+  });
+}
+
+test("a host author's thread ref opens in the reader's own copy of the joint channel", async () => {
+  const intents: ThreadRefIntent[] = [];
+  renderJointBody("see #Anton-X-Raft:d8ffd69f", intents, "raft", [JOINT_COPY]);
+  await clickThreadRef("d8ffd69f");
+  assert.equal(intents.length, 1);
+  assert.equal(intents[0]!.serverSlug, "nut-a");
+  assert.equal(intents[0]!.parentChannelName, JOINT_COPY.name);
+  assert.equal(intents[0]!.parentChannelId, JOINT_COPY.id);
+  assert.equal(intents[0]!.shortId, "d8ffd69f");
+});
+
+test("a host author's thread ref naming no joint channel of the reader's stays on the author's server, never a same-named local channel", async () => {
+  const intents: ThreadRefIntent[] = [];
+  renderJointBody("see #Anton-X-Raft:d8ffd69f", intents, "raft", [SAME_NAME_LOCAL]);
+  await clickThreadRef("d8ffd69f");
+  assert.equal(intents.length, 1);
+  assert.equal(intents[0]!.serverSlug, "raft");
+  assert.equal(intents[0]!.parentChannelName, "Anton-X-Raft");
+  assert.equal(intents[0]!.parentChannelId, null);
+});
+
+test("a same-server thread ref is unchanged: the reader's channel by its own name", async () => {
+  const intents: ThreadRefIntent[] = [];
+  renderJointBody("see #anton-x-raft-local:d8ffd69f", intents, "nut-a", [JOINT_COPY]);
+  await clickThreadRef("d8ffd69f");
+  assert.equal(intents.length, 1);
+  assert.equal(intents[0]!.serverSlug, "nut-a");
+  assert.equal(intents[0]!.parentChannelName, "anton-x-raft-local");
+  assert.equal(intents[0]!.parentChannelId, JOINT_COPY.id);
+});
+

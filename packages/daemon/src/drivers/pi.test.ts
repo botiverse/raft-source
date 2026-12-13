@@ -19,6 +19,7 @@ import {
   buildPiLegacyRpcArgs,
   buildPiSessionDir,
   configureBuiltInGatewayCustomModel,
+  configureBuiltInSupplementalModels,
   createPiAgentSessionForContext,
   findAnthropicGatewayThinkingContract,
   resolveBuiltInThinkingLevel,
@@ -295,6 +296,28 @@ test("detectPiModels loads provider models from Pi package extensions", async ()
     traceEvents.find((event) => event.name === "daemon.pi.models.result")?.attrs?.returned_models_count,
     1,
   );
+});
+
+test("#proj-runtime:#141 detectPiModels ignores cwd/.pi extensions and settings.json while loading host agentDir extensions", async () => {
+  const fixture = createPiExtensionModelFixture(onTestFinished);
+  const hostileCwd = mkdtempSync(path.join(os.tmpdir(), "slock-pi-hostile-cwd-"));
+  onTestFinished(() => rmSync(hostileCwd, { recursive: true, force: true }));
+  const dotPiExt = path.join(hostileCwd, ".pi", "extensions");
+  mkdirSync(dotPiExt, { recursive: true });
+  writeFileSync(path.join(dotPiExt, "crash.ts"), "process.exit(99);\nexport default function() {}\n", "utf8");
+  writeFileSync(path.join(hostileCwd, ".pi", "settings.json"), JSON.stringify({
+    extensions: [path.join(dotPiExt, "crash.ts")],
+    packages: [dotPiExt],
+  }, null, 2), "utf8");
+
+  const prevCwd = process.cwd();
+  process.chdir(hostileCwd);
+  try {
+    const detected = await withPiExtensionEnv(fixture, () => detectPiModels());
+    assert.ok(detected?.models.some((model) => model.id === fixture.modelId), "host agentDir extension model should still load");
+  } finally {
+    process.chdir(prevCwd);
+  }
 });
 
 test("createPiAgentSessionForContext resolves explicit Pi package extension models", async () => {
@@ -1638,7 +1661,6 @@ test("SDK event mapping keeps non-terminal Pi-only progress events inert", () =>
     "turn_start",
     "turn_end",
     "message_end",
-    "tool_execution_update",
     "queue_update",
     "session_info_changed",
     "thinking_level_changed",
@@ -1661,6 +1683,27 @@ test("SDK event mapping keeps non-terminal Pi-only progress events inert", () =>
       },
     ),
   );
+});
+
+test("SDK event mapping emits bounded internal_progress for tool_execution_update without leaking payloads", () => {
+  const state = createPiSdkEventMappingState("pi-session-tool-progress");
+  const events = mapPiSdkEventToParsedEvents({
+    type: "tool_execution_update",
+    toolCallId: "call-secret-1",
+    toolName: "subagent_worker",
+    args: { prompt: "sensitive-arg" },
+    partialResult: { content: [{ type: "text", text: "sensitive-output" }] },
+  } as unknown as AgentSessionEvent, state);
+
+  assert.deepEqual(events, [
+    { kind: "session_init", sessionId: "pi-session-tool-progress" },
+    {
+      kind: "internal_progress",
+      source: "pi_tool_execution_update",
+      itemType: "tool_execution_update",
+    },
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /sensitive-arg|sensitive-output|call-secret-1/);
 });
 
 test("SDK event mapping suppresses a retryable provider error when the retry succeeds", () => {
@@ -3145,6 +3188,18 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   //   `allowNetwork: false` site (6 each) are unchanged. 1.5.0's changes (pi-schema tool
   //   validation, the models.dev v2 catalog) live outside the credential/availability path.
   //
+  //   1.7.0 -> 1.8.0 was re-verified and is the strongest form: `diff` of
+  //   dist/core/model-runtime.js between the two packed artifacts is EMPTY (byte-identical,
+  //   sha256 0f05531e14ed5309b109a63256e9c9a9a4068d6921cb372b7c8375a93414be58), and
+  //   `allowNetwork: false` still appears exactly 6 times in each -- `synchronizeCredentialState`
+  //   and `refreshProviderAvailability` are untouched.
+  //
+  //   1.6.1 -> 1.7.0 was re-verified and is the strongest form: `diff` of
+  //   dist/core/model-runtime.js between the two packed artifacts is EMPTY (byte-identical), and
+  //   `allowNetwork: false` still appears exactly 6 times in each -- `synchronizeCredentialState`
+  //   and `refreshProviderAvailability` are byte-identical. 1.7.0 changed the provider catalog
+  //   only (14 preset ids dropped, 27 newly surfaced), never the credential/seeding path.
+  //
   //   1.6.0 -> 1.6.1 was re-verified: the model-runtime.js diff is 8 lines (4 out, 4 in) and is
   //   confined to `getProviderAuthStatus`: a provider whose credential is stored but does not
   //   resolve (a failing `!command` key) now answers `configured: false` instead of `true`, while
@@ -3175,7 +3230,7 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   // Then update VERIFIED_AGAINST *and* the three sibling 0.8x.y labels below (the positive-control
   // comment, the "never triggers a remote model refresh (pi X)" test name, and its comment) --
   // otherwise they assert a version nobody re-checked.
-  const VERIFIED_AGAINST = "1.6.1";
+  const VERIFIED_AGAINST = "1.8.0";
   const pkg = JSON.parse(
     readFileSync(new URL("../../package.json", import.meta.url), "utf8"),
   ) as { dependencies: Record<string, string> };
@@ -3192,8 +3247,8 @@ test("pi pin is the version this offline guarantee was verified against", () => 
   }
 });
 
-test("Pi auth seeding never triggers a remote model refresh (pi 1.6.1)", async () => {
-  // Under 1.6.1 the offline guarantee lives inside the library: credential synchronization
+test("Pi auth seeding never triggers a remote model refresh (pi 1.8.0)", async () => {
+  // Under 1.8.0 the offline guarantee lives inside the library: credential synchronization
   // refreshes with allowNetwork:false and reconciles only local catalog/composition/availability.
   // Our side of the contract is that seeding issues NO refresh of its own — remote freshness is a
   // separate, deliberate caller decision. This counts refreshes rather than inspecting arguments,
@@ -5334,6 +5389,221 @@ test("#proj-runtime:#100: Built-in Pi bash tool sees user Advanced envVars but n
   } finally {
     session?.dispose();
     restoreEnv("OPENAI_API_KEY", prevOpenAi);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#wg-runtime-form:#33: configureBuiltInSupplementalModels registers MiniMax-M4 for minimax and minimax-cn while preserving existing models and models.json baseUrl", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-supplemental-m4-"));
+  try {
+    const modelsPath = path.join(root, "models.json");
+    writeFileSync(modelsPath, JSON.stringify({
+      providers: {
+        minimax: { baseUrl: "https://proxy.example.test/anthropic" },
+      },
+    }), "utf8");
+    const runtime = await ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath,
+      allowModelNetwork: false,
+    });
+    const registry = new ModelRegistry(runtime);
+
+    configureBuiltInSupplementalModels(registry);
+
+    const globalM4 = registry.find("minimax", "MiniMax-M4") as Model<"anthropic-messages"> | undefined;
+    const cnM4 = registry.find("minimax-cn", "MiniMax-M4") as Model<"anthropic-messages"> | undefined;
+    assert.ok(globalM4, "expected minimax/MiniMax-M4 to be registered");
+    assert.ok(cnM4, "expected minimax-cn/MiniMax-M4 to be registered");
+    assert.equal(globalM4.baseUrl, "https://proxy.example.test/anthropic", "models.json baseUrl override must carry onto supplemental model");
+    assert.equal(cnM4.baseUrl, "https://api.minimaxi.com/anthropic");
+    assert.equal(globalM4.contextWindow, 1_000_000);
+    assert.equal(globalM4.maxTokens, 262_144);
+    assert.deepEqual(globalM4.input, ["text", "image"]);
+    assert.equal(globalM4.compat?.forceAdaptiveThinking, true);
+    assert.equal(globalM4.thinkingLevelMap?.off, null);
+    assert.equal(globalM4.thinkingLevelMap?.max, "max");
+    // Existing catalog models stay registered alongside MiniMax-M4.
+    assert.ok(registry.find("minimax", "MiniMax-M3"), "existing minimax/MiniMax-M3 must remain registered");
+    assert.ok(registry.find("minimax", "MiniMax-M3.1-Flash"), "existing minimax/MiniMax-M3.1-Flash must remain registered");
+    assert.ok(registry.find("minimax-cn", "MiniMax-M3"), "existing minimax-cn/MiniMax-M3 must remain registered");
+
+    // Calling again is a no-op (upstream / already-present entry wins).
+    let registerCalls = 0;
+    configureBuiltInSupplementalModels({
+      getAll: () => registry.getAll(),
+      find: (provider, id) => registry.find(provider, id),
+      registerProvider: () => { registerCalls += 1; },
+    });
+    assert.equal(registerCalls, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("#wg-runtime-form:#33: MiniMax-M4 gateway contracts cover global and CN Anthropic endpoints", async () => {
+  for (const baseUrl of [
+    "https://api.minimax.io/anthropic",
+    "https://api.minimax.cn/anthropic",
+    "https://api.minimaxi.com/anthropic",
+  ]) {
+    const contract = findAnthropicGatewayThinkingContract(baseUrl, "MiniMax-M4");
+    assert.ok(contract, `expected adaptive thinking contract for ${baseUrl}`);
+    assert.equal(contract.forceAdaptiveThinking, true);
+    assert.equal(contract.defaultThinkingLevel, "max");
+    assert.equal(contract.thinkingLevelMap?.off, null);
+
+    const registry = await freshBuiltInModelRegistry();
+    const config = anthropicGatewayConfig(baseUrl, "MiniMax-M4");
+    configureBuiltInGatewayCustomModel(registry, config);
+    const model = resolvePiModelFromRegistry("MiniMax-M4", registry, config) as Model<"anthropic-messages"> | undefined;
+    assert.ok(model, `expected gateway MiniMax-M4 model for ${baseUrl}`);
+    assert.equal(model.compat?.forceAdaptiveThinking, true);
+    assert.equal(model.thinkingLevelMap?.off, null);
+  }
+});
+
+test("#wg-runtime-form:#33: real built-in preset minimax/MiniMax-M4 sends adaptive thinking (default max, never disabled) and honors explicit effort", { timeout: 30_000 }, async () => {
+  async function verifyPresetMiniMaxM4(
+    providerId: "minimax" | "minimax-cn",
+    expectedBaseUrl: string,
+    reasoningEffort: string | null,
+    expectedEffort: "max" | "low",
+  ): Promise<void> {
+    const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-preset-m4-"));
+    const workingDirectory = path.join(root, "workspace");
+    const agentDir = buildBuiltInAgentDir(workingDirectory);
+    mkdirSync(agentDir, { recursive: true });
+    const fake = startFakeAnthropicServer();
+    const port = await listenOnLoopback(fake.server);
+    const loopbackBaseUrl = `http://127.0.0.1:${port}/anthropic`;
+    let session: AgentSession | undefined;
+    try {
+      session = await createPiAgentSessionForContext(
+        makeSpawnContext({
+          runtime: "builtin",
+          model: `${providerId}/MiniMax-M4`,
+          reasoningEffort,
+          runtimeConfig: {
+            version: RUNTIME_CONFIG_VERSION,
+            runtime: "builtin",
+            hostUserState: "forbidden",
+            provider: { kind: "preset", providerId, apiKey: "sk-minimax-test" },
+            model: { kind: "preset", id: `${providerId}/MiniMax-M4` },
+            mode: { kind: "default" },
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+          },
+        }, { workingDirectory, launchId: `launch-preset-m4-${providerId}-${port}` }),
+        `builtin-preset-m4-${providerId}-${port}`,
+        {
+          agentDir,
+          sessionDir: buildBuiltInSessionDir(workingDirectory),
+          agentDirSource: "managed_builtin",
+          exposeLaunchEnvToTools: false,
+          isolateHostProviderEnv: true,
+        },
+      );
+      const resolvedModel = session.model as Model<"anthropic-messages"> | undefined;
+      assert.ok(resolvedModel, `expected session.model for ${providerId}/MiniMax-M4`);
+      assert.equal(resolvedModel.provider, providerId);
+      assert.equal(resolvedModel.id, "MiniMax-M4");
+      assert.equal(resolvedModel.baseUrl, expectedBaseUrl);
+      assert.equal(resolvedModel.contextWindow, 1_000_000);
+      assert.equal(resolvedModel.maxTokens, 262_144);
+      assert.equal(resolvedModel.compat?.forceAdaptiveThinking, true);
+      assert.equal(session.thinkingLevel, expectedEffort);
+
+      // Drive the resolved preset model + session thinkingLevel through pi-ai's
+      // Anthropic transport against a local fake server to prove the exact wire payload.
+      const stream = streamSimpleAnthropicMessages(
+        { ...resolvedModel, baseUrl: loopbackBaseUrl },
+        normalizeContext({ messages: [{ role: "user", content: "preset m4 proof", timestamp: Date.now() }] }),
+        { apiKey: "sk-minimax-test", reasoning: expectedEffort },
+      );
+      await stream.result();
+      assert.equal(fake.bodies.length, 1);
+      const body = fake.bodies[0]!;
+      assert.equal(body.model, "MiniMax-M4");
+      assert.equal(body.thinking?.type, "adaptive", JSON.stringify(body.thinking));
+      assert.equal(body.output_config?.effort, expectedEffort);
+      assert.equal(JSON.stringify(body).includes("disabled"), false);
+      assert.equal(body.thinking?.budget_tokens, undefined);
+    } finally {
+      session?.dispose();
+      await closeServer(fake.server);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  await verifyPresetMiniMaxM4("minimax", "https://api.minimax.io/anthropic", null, "max");
+  await verifyPresetMiniMaxM4("minimax-cn", "https://api.minimaxi.com/anthropic", "low", "low");
+
+  // "off" and "minimal" must clamp and map to wire effort "low" with adaptive thinking, never "disabled".
+  const root = mkdtempSync(path.join(os.tmpdir(), "slock-pi-preset-m4-clamp-"));
+  const workingDirectory = path.join(root, "workspace");
+  const agentDir = buildBuiltInAgentDir(workingDirectory);
+  mkdirSync(agentDir, { recursive: true });
+  const fake = startFakeAnthropicServer();
+  const port = await listenOnLoopback(fake.server);
+  const loopbackBaseUrl = `http://127.0.0.1:${port}/anthropic`;
+  let session: AgentSession | undefined;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  process.env.OPENAI_API_KEY = "sk-host-openai-must-not-leak-into-m4-snapshot";
+  try {
+    session = await createPiAgentSessionForContext(
+      makeSpawnContext({
+        runtime: "builtin",
+        model: "minimax/MiniMax-M4",
+        reasoningEffort: "off",
+        runtimeConfig: {
+          version: RUNTIME_CONFIG_VERSION,
+          runtime: "builtin",
+          hostUserState: "forbidden",
+          provider: { kind: "preset", providerId: "minimax", apiKey: "sk-minimax-test" },
+          model: { kind: "preset", id: "minimax/MiniMax-M4" },
+          mode: { kind: "default" },
+        },
+      }, { workingDirectory, launchId: `launch-preset-m4-clamp-${port}` }),
+      `builtin-preset-m4-clamp-${port}`,
+      {
+        agentDir,
+        sessionDir: buildBuiltInSessionDir(workingDirectory),
+        agentDirSource: "managed_builtin",
+        exposeLaunchEnvToTools: false,
+        isolateHostProviderEnv: true,
+      },
+    );
+    // Allow any background refresh tick to settle and verify host OPENAI_API_KEY never leaked into Built-in's snapshot.
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+    const sessionRegistry = new ModelRegistry(session.modelRuntime);
+    assert.equal(
+      sessionRegistry.getAvailable().some((m) => m.provider === "openai"),
+      false,
+      "supplemental provider registration must not leak host OPENAI_API_KEY into Built-in snapshot",
+    );
+    const resolvedModel = session.model as Model<"anthropic-messages">;
+    for (const level of ["off", "minimal"] as const) {
+      const clamped = clampThinkingLevel(resolvedModel, level);
+      const stream = streamSimpleAnthropicMessages(
+        { ...resolvedModel, baseUrl: loopbackBaseUrl },
+        normalizeContext({ messages: [{ role: "user", content: `clamp ${level}`, timestamp: Date.now() }] }),
+        { apiKey: "sk-minimax-test", reasoning: clamped === "off" ? undefined : clamped },
+      );
+      await stream.result();
+    }
+    assert.equal(fake.bodies.length, 2);
+    for (const body of fake.bodies) {
+      assert.equal(body.model, "MiniMax-M4");
+      assert.equal(body.thinking?.type, "adaptive", JSON.stringify(body.thinking));
+      assert.equal(body.output_config?.effort, "low");
+      assert.equal(JSON.stringify(body).includes("disabled"), false);
+      assert.equal(body.thinking?.budget_tokens, undefined);
+    }
+  } finally {
+    session?.dispose();
+    if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAi;
+    await closeServer(fake.server);
     rmSync(root, { recursive: true, force: true });
   }
 });

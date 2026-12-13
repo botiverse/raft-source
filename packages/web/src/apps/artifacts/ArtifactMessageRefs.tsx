@@ -9,6 +9,7 @@ import type { ArtifactDeletedShown } from "./artifactFacts";
 import { artifactLinkTarget, useArtifactAppHosts } from "./artifactLinks";
 import type { ArtifactLinkTarget } from "./artifactLinks";
 import { ArtifactMessageCardLoading } from "./ArtifactMessageCardSkeleton";
+import { useArtifactCardPreload } from "./artifactPreload";
 import { useWorkspaceArtifactsEnabled } from "./useWorkspaceArtifactsEnabled";
 
 const ArtifactMessageCard = lazyDeferred(() => import("./ArtifactMessageCard"));
@@ -85,6 +86,15 @@ type DrawnRef =
  * workspace_artifacts_v0: with the flag off a message has no Artifact links
  * (useArtifactLinkTargets), so nothing is drawn and the links stay plain.
  */
+function PreloadedArtifactCard({ reference }: { reference: ArtifactReference }) {
+  const preloadRef = useArtifactCardPreload(reference.status === "ok" ? reference.card : null);
+  return (
+    <div ref={preloadRef} className="min-w-0">
+      <ArtifactMessageCard reference={reference} />
+    </div>
+  );
+}
+
 export default function ArtifactMessageRefs({ links }: { links: readonly ArtifactLink[] }) {
   // What is drawn, keyed by the link's reference (and place: a repeat is drawn again).
   const drawn = useMemo(() => links.flatMap((link, index): DrawnRef[] => {
@@ -104,7 +114,7 @@ export default function ArtifactMessageRefs({ links }: { links: readonly Artifac
     <div className="mt-2 flex min-w-0 flex-col gap-2" data-testid="artifact-message-refs" data-select-screenshot-viewer-only="true">
       <Suspense fallback={<ArtifactMessageCardLoading />}>
         {drawn.map(({ key, reference, deleted }) => (
-          reference ? <ArtifactMessageCard key={key} reference={reference} /> : <ArtifactDeletedCard key={key} deleted={deleted} />
+          reference ? <PreloadedArtifactCard key={key} reference={reference} /> : <ArtifactDeletedCard key={key} deleted={deleted} />
         ))}
       </Suspense>
     </div>

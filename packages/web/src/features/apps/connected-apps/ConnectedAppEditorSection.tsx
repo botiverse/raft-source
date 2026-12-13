@@ -15,14 +15,15 @@ export function ConnectedAppEditorSection({
   titleHidden = false,
   children,
 }: {
-  /** An ordinary App's section id, or an MCP App's (`McpAppEditor`). */
+  /** An ordinary App's section id, or an MCP App's. */
   sectionId: string;
   title: ReactNode;
   description?: HelperText;
-  status: string;
+  /** Where the section stands (Complete, Off …); none for a section with nothing to report (Privacy). */
+  status?: string;
   /**
    * The heading is for assistive tech only, its status still shown: where a
-   * tab already names the section (an App built here's App info tab).
+   * tab already names the section (an App built here's Listing tab).
    */
   titleHidden?: boolean;
   children: ReactNode;

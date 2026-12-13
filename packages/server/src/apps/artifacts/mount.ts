@@ -144,6 +144,8 @@ export function mountArtifactWebApi(mount: WebApiMount): void {
   const shareAudience = mount.rateLimit("shareAudience", { perMinute: 300, message: "Too many share audience lookups in a minute: wait a minute, then open the share dialog again." });
   // The narrowing preview: as share-audience, a count over a roster.
   const homeChange = mount.rateLimit("homeChange", { perMinute: 300, message: "Too many home change previews in a minute: wait a minute, then try the change again." });
+  // Read-only details (the App's native bar and card viewport preloading): moves no read position and signs no ticket.
+  const details = mount.rateLimit("details", { perMinute: 300, message: "Too many artifact details lookups in a minute: wait a moment, then try again." });
   // Where a canonical link opens: asked once per link opened, and each asks about every server the reader is in.
   const locate = mount.rateLimit("locate", { perMinute: 120, message: "Too many artifact links opened in a minute: wait a minute, then open the link again." });
   // A whole version in one zip (a read: up to 100 MiB of storage reads per request, so far fewer than files): 20 a
@@ -160,6 +162,9 @@ export function mountArtifactWebApi(mount: WebApiMount): void {
   mount.route("post", "/save-attachment", "saveAttachment", (call) => api.saveAttachment(call.reader, call.body), { rateLimit: write });
   mount.route("get", "/attachment-saves", "attachmentSaves", (call) => api.attachmentSaves(call.reader, call.query), { rateLimit: attachmentSaves });
 
+  // The reader's own pending review drafts across visible Artifacts in this server (#proj-workspace:#508). Before `/:id`.
+  mount.route("get", "/review-drafts", "reviewDraftSummaries", (call) => api.reviewDraftSummaries(call.reader), { rateLimit: dashboard });
+
   // The Artifacts home page (S7); reads only. Before `/:id`, which would take "dashboard" as an id.
   mount.route("get", "/dashboard", "dashboard", (call) => api.dashboard(call.reader, call.query), { rateLimit: dashboard });
   // Its All tab (every Artifact the reader can see). Before `/dashboard/:section`, which would take "all" as a section.
@@ -174,8 +179,8 @@ export function mountArtifactWebApi(mount: WebApiMount): void {
 
   // Its answer carries a framed version's ticket (`frame`): in the frame route's budget.
   mount.route("get", "/:id", "viewer", (call) => api.viewer(call.reader, id(call), call.query), { rateLimit: frame });
-  // The same answer without `frame` and without moving the read position (the App's own bar): no ticket, so not in that budget.
-  mount.route("get", "/:id/details", "details", (call) => api.details(call.reader, id(call), call.query));
+  // The same answer without `frame` and without moving the read position (the App's own bar and read-only preloading): no ticket, so not in the frame budget.
+  mount.route("get", "/:id/details", "details", (call) => api.details(call.reader, id(call), call.query), { rateLimit: details });
   mount.route("get", "/:id/locate", "locate", (call) => api.locate(call.reader, id(call)), { rateLimit: locate });
   mount.route("get", "/:id/links", "links", (call) => api.links(call.reader, id(call), call.query), { rateLimit: links });
   mount.route("get", "/:id/backlinks", "backlinks", (call) => api.backlinks(call.reader, id(call)), { rateLimit: backlinks });
@@ -207,10 +212,14 @@ export function mountArtifactWebApi(mount: WebApiMount): void {
   mount.route("get", "/:id/mention-candidates", "mentionCandidates", (call) => api.mentionCandidates(call.reader, id(call), call.query), { rateLimit: mentionCandidates });
   mount.route("get", "/:id/presence", "presence", (call) => api.presence(call.reader, id(call)));
   mount.route("put", "/:id/subscription", "follow", (call) => api.follow(call.reader, id(call)), { rateLimit: write });
-  // Settled (#334, settle.ts): writes.
-  mount.route("post", "/:id/settle", "settle", (call) => api.settle(call.reader, id(call), call.noticeOutbox), { rateLimit: write });
+  // Settled (#334, #516, settle.ts): writes.
+  mount.route("post", "/:id/settle", "settle", (call) => api.settle(call.reader, id(call), call.body, call.noticeOutbox), { rateLimit: write });
   mount.route("delete", "/:id/settle", "unsettle", (call) => api.unsettle(call.reader, id(call), call.noticeOutbox), { rateLimit: write });
   mount.route("delete", "/:id/subscription", "unfollow", (call) => api.unfollow(call.reader, id(call)), { rateLimit: write });
+  // Agent followers (#proj-workspace:#515): list, remove, and undo/restore.
+  mount.route("get", "/:id/followers/agents", "listAgentFollowers", (call) => api.listAgentFollowers(call.reader, id(call)));
+  mount.route("delete", "/:id/followers/agents/:agentId", "removeAgentFollower", (call) => api.removeAgentFollower(call.reader, id(call), call.params.agentId!, call.noticeOutbox), { rateLimit: write });
+  mount.route("post", "/:id/followers/agents/:agentId/restore", "restoreAgentFollower", (call) => api.restoreAgentFollower(call.reader, id(call), call.params.agentId!, call.body), { rateLimit: write });
   // Moving to a larger home and deleting share the writes' budget.
   mount.route("post", "/:id/home", "changeHome", (call) => api.home(call.reader, id(call), call.body), { rateLimit: write });
   mount.route("get", "/:id/home-change", "homeChangePreview", (call) => api.homeChange(call.reader, id(call), call.query), { rateLimit: homeChange });

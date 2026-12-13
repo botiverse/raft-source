@@ -11,7 +11,7 @@
 // Server (packages/daemon/src/agentCredentialProxy.ts).
 
 import type { Command } from "commander";
-import { AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION, formatHint, RAFT_HINTS, refusalSentence } from "@botiverse/raft-shared/src/agentCliSurface";
+import { AGENT_INBOX_DISMISS_BEFORE_NEXT_ACTION, formatHint, RAFT_HINTS, raftOneLineValue, refusalSentence } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import type { ApiResponse } from "../../client";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
@@ -82,7 +82,7 @@ function mapDismissFailure(res: ApiResponse<unknown>, request: DismissRequest): 
     case "NOT_FOUND":
       return new CliError({
         code: "NOT_FOUND",
-        message: `No inbox item ${"target" in request ? request.target : request.before} that you can dismiss.`,
+        message: `No inbox item ${raftOneLineValue("target" in request ? request.target : request.before)} that you can dismiss.`,
         suggestedNextAction: LIST_ITEMS,
       });
     default:

@@ -217,6 +217,7 @@ async function seedComputer(home: string): Promise<string> {
     "2026-11-20 08:00:00Z [INFO] old service line",
     "2026-11-24 08:00:00Z [INFO] service started in /home/bob/.raft",
     "2026-11-24 08:00:01Z [WARN] token=supersecretvalue123",
+    `2026-11-24 08:00:02Z [INFO] server ${S1} unlinked`,
   ].join("\n"), recent);
   await put(join(c, "run", "service.state.json"), JSON.stringify({ crashHistory: [{ at: "2026-11-24T07:00:00Z" }] }), old);
   await put(join(c, "run", "service.2026-11-23.log"), "2026-11-23 20:00:00Z [INFO] archived in window\n", recent);
@@ -238,6 +239,8 @@ async function seedComputer(home: string): Promise<string> {
   await put(join(c, "installer", "upgrade-trace", `${hex(10)}.jsonl`), `${JSON.stringify({ step: "a", reason: "ok" })}\nnot json\n`, recent);
   await put(join(c, "installer", "launches", `${hex(11)}.log`), "installer stdout without timestamps\n", recent);
   await put(join(c, "installer", "active.json"), JSON.stringify({ id: "op" }), old);
+  // Machine-wide records that name a server (S-7).
+  await put(join(c, "installer", "last-remote-upgrade.json"), JSON.stringify({ requestId: "r1", originServerId: S1 }), recent);
   await put(join(c, "installer", "bin", "raft-computer"), "BINARY", recent);
   await put(join(c, "quarantine", "x.log"), "nope", recent);
   await put(join(home, "agents", "a1", ".env"), "OPENAI_API_KEY=sk-live", recent);
@@ -271,6 +274,7 @@ describe("exportDiagnostics", () => {
       "computer/installer/active.json",
       "computer/upgrade.log",
       "computer/installer/diagnostics/cli-0f0e0d0c-0b0a-4908-8706-050403020100.json",
+      "computer/installer/last-remote-upgrade.json",
       "computer/installer/operations/" + hex(9) + "/plan.json",
       ...[3, 4, 5, 6, 7].map((i) => `computer/installer/receipts/${hex(i)}.json`),
       `computer/installer/upgrade-trace/${hex(10)}.jsonl`,
@@ -319,6 +323,22 @@ describe("exportDiagnostics", () => {
     assert.ok(names.includes(`computer/servers/${S2}/runner.log`));
     assert.ok(!names.some((n) => n.includes(S1)));
     assert.deepEqual(result.manifest.servers, [S2]);
+    // S-7: the machine-wide logs and installer records name the other servers, so one server's bundle leaves them out.
+    assert.deepEqual(names.filter((n) => /^computer\/(run\/service.*\.log|upgrade\.log|installer\/(last-remote-upgrade\.json|receipts|operations|diagnostics|upgrade-trace|launches))/.test(n)), []);
+    assert.ok(!names.includes("computer/installer/last-remote-upgrade.json"));
+    assert.ok(names.includes("computer/run/service.state.json"));
+    assert.ok(names.includes("computer/installer/active.json"));
+    assert.equal(result.manifest.machineWideLeftOut, true);
+    assert.ok(!(await readFile(result.path)).includes(Buffer.from(S1)));
+  }));
+
+  test("with all servers the machine-wide logs and installer records go in", () => withHome(async (home) => {
+    await seedComputer(home);
+    const result = await exportDiagnostics(home, { window: WINDOW, now: NOW, statusSnapshot });
+    const names = [...readZip(await readFile(result.path)).keys()];
+    for (const name of ["computer/run/service.log", "computer/upgrade.log", "computer/installer/last-remote-upgrade.json"]) assert.ok(names.includes(name), name);
+    assert.ok(names.some((n) => n.startsWith("computer/installer/receipts/")));
+    assert.equal(result.manifest.machineWideLeftOut, undefined);
   }));
 
   test("statusForServer leaves a snapshot without a servers list alone", () => {

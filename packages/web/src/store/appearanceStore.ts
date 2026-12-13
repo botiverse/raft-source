@@ -60,7 +60,6 @@ function normalizeMessageBodyFontSize(value: unknown): MessageBodyFontSize {
 }
 
 function readStoredMessageBodyFontSize(): MessageBodyFontSize {
-  if (typeof localStorage === "undefined") return "md";
   try {
     return normalizeMessageBodyFontSize(localStorage.getItem(MESSAGE_BODY_FONT_SIZE_STORAGE_KEY));
   } catch {
@@ -69,7 +68,6 @@ function readStoredMessageBodyFontSize(): MessageBodyFontSize {
 }
 
 function persistMessageBodyFontSize(size: MessageBodyFontSize) {
-  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(MESSAGE_BODY_FONT_SIZE_STORAGE_KEY, size);
   } catch {
@@ -78,7 +76,6 @@ function persistMessageBodyFontSize(size: MessageBodyFontSize) {
 }
 
 function readStoredShowLiveAgentActivityBar(): boolean {
-  if (typeof localStorage === "undefined") return true;
   try {
     return localStorage.getItem(SHOW_LIVE_AGENT_ACTIVITY_BAR_STORAGE_KEY) !== "false";
   } catch {
@@ -87,7 +84,6 @@ function readStoredShowLiveAgentActivityBar(): boolean {
 }
 
 function persistShowLiveAgentActivityBar(show: boolean) {
-  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(SHOW_LIVE_AGENT_ACTIVITY_BAR_STORAGE_KEY, String(show));
   } catch {
@@ -99,7 +95,6 @@ function persistShowLiveAgentActivityBar(show: boolean) {
 // agent name now shows by default on web AND desktop — previously desktop-only.
 // An explicit stored choice (either way) always wins.
 function readStoredShowAgentModelName(): boolean {
-  if (typeof localStorage === "undefined") return true;
   try {
     const stored = localStorage.getItem(SHOW_AGENT_MODEL_NAME_STORAGE_KEY);
     return stored === null ? true : stored === "true";
@@ -109,7 +104,6 @@ function readStoredShowAgentModelName(): boolean {
 }
 
 function persistShowAgentModelName(show: boolean) {
-  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(SHOW_AGENT_MODEL_NAME_STORAGE_KEY, String(show));
   } catch {
@@ -123,7 +117,6 @@ function persistShowAgentModelName(show: boolean) {
 // It also covers the description after the name on the sidebar's DM rows
 // (SidebarPeerRowBody, #triage:#621).
 function readStoredShowSenderDescription(): boolean {
-  if (typeof localStorage === "undefined") return true;
   try {
     const stored = localStorage.getItem(SHOW_SENDER_DESCRIPTION_STORAGE_KEY);
     return stored === null ? true : stored === "true";
@@ -133,7 +126,6 @@ function readStoredShowSenderDescription(): boolean {
 }
 
 function persistShowSenderDescription(show: boolean) {
-  if (typeof localStorage === "undefined") return;
   try {
     localStorage.setItem(SHOW_SENDER_DESCRIPTION_STORAGE_KEY, String(show));
   } catch {
@@ -289,7 +281,7 @@ export const useAppearanceStore = create<AppearanceState>((set) => ({
 export function seedMessageBodyFontSizeFromProfile(
   size: MessageBodyFontSize | null | undefined,
 ) {
-  if (!isMessageBodyFontSize(size) || typeof localStorage === "undefined") return;
+  if (!isMessageBodyFontSize(size)) return;
   try {
     if (isMessageBodyFontSize(localStorage.getItem(MESSAGE_BODY_FONT_SIZE_STORAGE_KEY))) {
       return;

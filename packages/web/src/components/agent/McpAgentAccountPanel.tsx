@@ -1,9 +1,9 @@
 /**
- * The agent profile's Apps drawer while the Server flag `mcp_personal_accounts` is on (the
+ * The agent profile's Change account dialog while the Server flag `mcp_personal_accounts` is on (the
  * `connection-authorization` view carries `options`; RFC 087 §6, §7.1; design D2 `agent-change`,
  * `agent-change-linear`): which account this Agent uses for the App, and the accounts the viewer may
  * give it. The choices and what saving writes are `mcpAgentAccountChoices.ts`; this renders them in
- * McpAgentConnectionDrawer's frame (its body and footer).
+ * McpAgentConnectionDrawer's frame (its body and footer: a centred dialog, v33 D2 agent-change).
  *
  * - "Uses now": the account admission picks (`account`): "Team account · …", "Your account · …",
  *   "Bob's account · …", or none.
@@ -16,12 +16,13 @@
  *
  * Reasons are words on the row (R34), never a tooltip.
  */
-import { Button, DrawerBody, DrawerFooter, RadioGroup, RadioGroupItem } from "@botiverse/raft-ui";
+import { Button, DialogBody, DialogFooter, RadioGroup, RadioGroupItem } from "@botiverse/raft-ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useIntl } from "react-intl";
 import api from "../../api/client";
 import { useAuthStore } from "../../store/authStore";
 import Banner from "../ui/Banner";
+import { DialogActions, DialogCommit } from "../ui/NarrowDialog";
 import { addMcpConnectionAgent, removeMcpConnectionAgent } from "../settings/mcpApps/mcpAccountsApi";
 import { mcpAccountOwnerName, mcpAgentAccountLine, mcpAgentAccountOwnerName, mcpAgentAccountWho } from "../settings/mcpApps/mcpAccountView";
 import { mcpAppErrorMessage } from "../settings/mcpApps/mcpAppApi";
@@ -115,7 +116,7 @@ export function McpAgentAccountPanel({
     startedKindRef.current = null;
     setError(mcpAppErrorMessage(err, formatMessage));
   }, [formatMessage]);
-  const { start, cancel, openSignInPage, blockedUrl, waiting, starting } = useMcpOAuthSignIn({
+  const { start, cancel, openSignInPage, blocked, waiting, inBrowser, starting } = useMcpOAuthSignIn({
     appId,
     onOutcome: (outcome) => { void handleOAuthOutcome(outcome); },
     onStartError: handleStartError,
@@ -225,7 +226,7 @@ export function McpAgentAccountPanel({
 
   return (
     <>
-      <DrawerBody className="stack-y-4 md:pointer-fine:stack-y-3">
+      <DialogBody className="stack-y-4 md:pointer-fine:stack-y-3">
         {error ? <Banner intent="warning" density="sm" className="font-bold" data-testid="mcp-agent-connection-error">{error}</Banner> : null}
         {/* Off for a viewer who can't turn it on: the warning below says so instead of "saving turns it on". */}
         {isOff && !model.canEnable ? null : <p className="text-subhead text-foreground" data-testid="mcp-agent-account-current">{currentLine}</p>}
@@ -282,17 +283,21 @@ export function McpAgentAccountPanel({
           <p className="text-caption text-foreground-muted">{formatMessage({ id: "agent.mcpApps.drawer.newHeadersElsewhere" })}</p>
         ) : null}
         {waiting ? (
-          <McpOAuthWaitingBanner blockedUrl={blockedUrl} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid="mcp-agent-oauth-waiting" />
+          <McpOAuthWaitingBanner blocked={blocked} inBrowser={inBrowser} onOpenSignInPage={openSignInPage} onCancel={cancel} data-testid="mcp-agent-oauth-waiting" />
         ) : null}
-      </DrawerBody>
-      <DrawerFooter className="flex justify-end gap-2">
-        <Button variant="outline" size="md" onClick={onClose} data-testid="mcp-agent-connection-cancel">{formatMessage({ id: "common.confirm.cancel" })}</Button>
-        <Button size="md" onClick={handleSave} disabled={!canSave || busy} data-testid="mcp-agent-connection-save">
-          {selected?.type === "new"
-            ? formatMessage({ id: "actionCard.mcp.accounts.signIn" }, { app: appName })
-            : formatMessage({ id: saving ? "agent.mcpApps.drawer.saving" : "agent.mcpApps.drawer.save" })}
-        </Button>
-      </DrawerFooter>
+      </DialogBody>
+      <DialogActions as={DialogFooter}>
+        <Button variant="ghost" size="lg" onClick={onClose} data-testid="mcp-agent-connection-cancel">{formatMessage({ id: "common.confirm.cancel" })}</Button>
+        <DialogCommit>
+          {(inHead) => (
+            <Button variant="primary" size={inHead ? "md" : "lg"} onClick={handleSave} disabled={!canSave || busy} data-testid="mcp-agent-connection-save">
+              {selected?.type === "new"
+                ? formatMessage({ id: "actionCard.mcp.accounts.signIn" }, { app: appName })
+                : formatMessage({ id: saving ? "agent.mcpApps.drawer.saving" : "agent.mcpApps.drawer.save" })}
+            </Button>
+          )}
+        </DialogCommit>
+      </DialogActions>
     </>
   );
 }

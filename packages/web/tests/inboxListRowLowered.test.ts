@@ -27,7 +27,7 @@ test("a row the answer served at 8 and the page left at 0 names the first step t
     served: [row("a", 8), row("b", 2)],
     before: [row("a", 8), row("b", 2)],
     stages: [["ledger", [row("a", 8), row("b", 2)]], ["read_hold", [row("a", 0), row("b", 2)]], ["projection", [row("a", 0), row("b", 2)]]],
-    reason: "reconnect", trigger: undefined, rowPosition: true, now: 1,
+    reason: "reconnect", trigger: undefined, now: 1,
   });
   assert.equal(events.length, 1);
   assert.equal(events[0]["inbox.lowered.step"], "read_hold");
@@ -43,7 +43,7 @@ test("nothing is sent when every row ends at or above what was served", () => {
   reportListRowsLowered({
     served: [row("a", 8)], before: [row("a", 9)],
     stages: [["merge", [row("a", 9)]], ["projection", [row("a", 8)]]],
-    reason: "resume_gap", trigger: undefined, rowPosition: false, now: 1,
+    reason: "resume_gap", trigger: undefined, now: 1,
   });
   assert.equal(events.length, 0);
 });
@@ -60,7 +60,7 @@ test("a ledger step with a newer read that covers the answer's latest activity i
     ledgerOf: () => ({ readStateVersion: 5, maxReadSeq: 100 }),
     before: [],
     stages: [["ledger", [row("a", 0)]], ["projection", [row("a", 0)]]],
-    reason: "initial", trigger: undefined, rowPosition: true, now: 1,
+    reason: "initial", trigger: undefined, now: 1,
   });
   assert.equal(events.length, 1);
   assert.equal(eventName(events[0]), "activity:list_row_corrected");
@@ -78,7 +78,7 @@ test("a ledger step whose read stops below the answer's latest activity, or isn'
     ledgerOf: (scopeId) => (scopeId === "a" ? { readStateVersion: 5, maxReadSeq: 99 } : { readStateVersion: 5, maxReadSeq: 100 }),
     before: [],
     stages: [["ledger", [row("a", 0), row("b", 0)]], ["projection", [row("a", 0), row("b", 0)]]],
-    reason: "visibility", trigger: undefined, rowPosition: true, now: 1,
+    reason: "visibility", trigger: undefined, now: 1,
   });
   assert.deepEqual(events.map(eventName), ["activity:list_row_lowered", "activity:list_row_lowered"]);
 });
@@ -91,7 +91,7 @@ test("other steps stay lowerings even with a covering ledger read", () => {
     ledgerOf: () => ({ readStateVersion: 5, maxReadSeq: 100 }),
     before: [],
     stages: [["ledger", [row("a", 3)]], ["read_hold", [row("a", 0)]], ["projection", [row("a", 0)]]],
-    reason: "reconnect", trigger: undefined, rowPosition: true, now: 1,
+    reason: "reconnect", trigger: undefined, now: 1,
   });
   assert.deepEqual(events.map(eventName), ["activity:list_row_lowered"]);
   assert.equal(events[0]["inbox.lowered.step"], "read_hold");
@@ -103,7 +103,7 @@ test("a row served twice in one answer is reported once", () => {
     served: [row("a", 3), row("a", 3)],
     before: [],
     stages: [["read_hold", [row("a", 0)]], ["projection", [row("a", 0)]]],
-    reason: "reconnect", trigger: undefined, rowPosition: true, now: 1,
+    reason: "reconnect", trigger: undefined, now: 1,
   });
   assert.equal(events.length, 1);
 });
@@ -116,7 +116,7 @@ function lowerByLocalRead(scopeId: string, latestSeq: string) {
     ledgerOf: () => ({ readStateVersion: 4, maxReadSeq: 80 }),
     before: [row(scopeId, 20)],
     stages: [["ledger", [row(scopeId, 20)]], ["local_read", [row(scopeId, 0)]], ["projection", [row(scopeId, 0)]]],
-    reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now: 1_000,
+    reason: "realtime_fallback", trigger: "thread_reply", now: 1_000,
   });
 }
 
@@ -211,7 +211,7 @@ test("held_end says how each hold ended, and is '-' for a row that was never hel
   vi.advanceTimersByTime(LOCAL_READ_ACK_WINDOW_MS);
   reportListRowsLowered({
     served: [row("a", 3)], before: [], stages: [["read_hold", [row("a", 0)]]],
-    reason: "initial", trigger: undefined, rowPosition: true, now: 1,
+    reason: "initial", trigger: undefined, now: 1,
   });
   assert.deepEqual(events.map((e) => e["inbox.lowered.held_end"]), ["ack", "window", "-"]);
 });
@@ -226,7 +226,7 @@ test("class: a correction is expected, a local_read hold that saw no ack is ack_
   vi.advanceTimersByTime(LOCAL_READ_ACK_WINDOW_MS);
   reportListRowsLowered({
     served: [row("a", 3)], before: [], stages: [["read_hold", [row("a", 0)]]],
-    reason: "initial", trigger: undefined, rowPosition: true, now: 1,
+    reason: "initial", trigger: undefined, now: 1,
   });
   assert.deepEqual(events.map((e) => e["inbox.lowered.class"]), ["expected", "ack_pending", "unexplained"]);
 });
@@ -241,7 +241,7 @@ test("class: a merge or projection lowering of an answer read under an older rea
     reportListRowsLowered({
       served: [row(scope, 3)], servedFrontiers: [frontier(4, "90", "100")], ledgerOf: () => ledger,
       before: [], stages: [["ledger", [row(scope, 3)]], [step, [row(scope, 1)]]],
-      reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now: 1,
+      reason: "realtime_fallback", trigger: "thread_reply", now: 1,
     });
   }
   assert.deepEqual(events.map((e) => [e["inbox.lowered.step"], e["inbox.lowered.class"]]), [["merge", "expected"], ["projection", "expected"], ["projection", "unexplained"]]);
@@ -254,7 +254,7 @@ test("the same lowering is sent once per window; the next after it is a repeat c
   const reread = (now: number, after = 1) => reportListRowsLowered({
     served: [row("a", 53)], servedFrontiers: [frontier(4, "90", "143")],
     before: [row("a", 1)], stages: [["merge", [row("a", 53)]], ["projection", [row("a", after)]]],
-    reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now,
+    reason: "realtime_fallback", trigger: "thread_reply", now,
   });
   reread(1_000);
   reread(3_500);
@@ -274,7 +274,7 @@ test("a repeat is carried one window from the end of the reported window, not fr
   const reread = (scope: string, now: number) => reportListRowsLowered({
     served: [row(scope, 53)], servedFrontiers: [frontier(4, "90", "143")],
     before: [row(scope, 1)], stages: [["projection", [row(scope, 1)]]],
-    reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now,
+    reason: "realtime_fallback", trigger: "thread_reply", now,
   });
   reread("a", 1_000);
   reread("a", 2_000); // suppressed: the window [1 000, 1 000 + W] carries a repeat
@@ -292,7 +292,7 @@ test("a projection lowering carries the projection's inputs and how its coverage
     servedFrontiers: [frontier(4, "90", "120")],
     projectionOf: (scopeId) => (scopeId === "a" ? projection : null),
     before: [row("a", 1)], stages: [["projection", [row("a", 1)]]],
-    reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now: 1,
+    reason: "realtime_fallback", trigger: "thread_reply", now: 1,
   });
   assert.deepEqual(
     ["proj_unread", "proj_read_seq", "proj_through_seq", "proj_loaded_above_read", "proj_loaded_count", "proj_loaded_min_seq", "proj_coverage"].map((k) => events[0][`inbox.lowered.${k}`]),
@@ -307,7 +307,7 @@ test("a row with no activity seq is judged by its loaded last message, as the pr
   const report = (loadedSeqOf?: (scopeId: string) => (messageId: string) => number | null, now = 1) => reportListRowsLowered({
     served: [served], projectionOf: (scopeId) => (scopeId === "noseq" ? projection : null), loadedSeqOf,
     before: [row("noseq", 1)], stages: [["projection", [row("noseq", 1)]]],
-    reason: "realtime_fallback", trigger: "thread_reply", rowPosition: true, now,
+    reason: "realtime_fallback", trigger: "thread_reply", now,
   });
   report((scopeId) => (messageId) => (scopeId === "noseq" && messageId === "m143" ? 143 : null));
   assert.equal(events[0]["inbox.lowered.proj_coverage"], "proven");

@@ -3,6 +3,7 @@ import { agentApiRateLimitedSentence, localProxyLifecycleCliCode, parseAgentApiR
 
 import type { ApiProxyDiagnostics, ApiResponse } from "../client";
 import { CliError, serverRefusalCode, type CliErrorCode } from "./errors";
+import { oneLineValue } from "./outsideText";
 
 /**
  * Core's 429 RATE_LIMITED (a first-party app's writes over the agent's
@@ -57,6 +58,32 @@ export function rateLimitedResponseError(
   const limited = rateLimitedResponse(response);
   return limited ? rateLimitedCliError(limited, again, leftBehind) : null;
 }
+
+/**
+ * #triage:#707: core's 429 RATE_LIMITED for a read over the agent's read
+ * budget (the Server's agentApiReadBudget: per agent and route, a minute),
+ * as rateLimitedCliError: the Server's sentence (that this was read too often,
+ * the limit, the wait; it names no route key), retryable, and the wait. Its body is the write budgets' shape, but
+ * the stand-in sentence (a Server sentence that is not one short line) names
+ * reads, never writes. Null for any other response.
+ */
+export function readRateLimitedResponseError(
+  response: Pick<ApiResponse<unknown>, "status" | "errorBody">,
+): CliError | null {
+  if (response.status !== 429) return null;
+  const body = parseAgentApiRateLimitedBody(response.errorBody);
+  if (!body) return null;
+  const { limit, windowSeconds, retryAfterSeconds } = body.details;
+  // Several lines (CR, LF): the stand-in, as before. Any other break character becomes a space, so the Server's wording is kept.
+  const sentence = /[\r\n]/.test(body.error.trim()) ? "" : oneLineValue(body.error.trim());
+  const message = sentence && sentence.length <= READ_RATE_LIMITED_SENTENCE_MAX_CHARS
+    ? sentence
+    : `Too many reads of this kind: the limit is ${limit} per ${windowSeconds} seconds. Retry in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}.`;
+  return rateLimitedCliError({ message, retryAfterSeconds }, null);
+}
+
+/** The longest Server sentence shown as it is: shared agentApiRateLimit.ts RATE_LIMITED_SENTENCE_MAX_CHARS, kept equal. */
+const READ_RATE_LIMITED_SENTENCE_MAX_CHARS = 300;
 
 /**
  * The daemon proxy's refusal of a request it can no longer serve
@@ -136,7 +163,7 @@ export function agentCredentialRefusedError(
     ? "Do not retry this or any other raft command: each one will be refused the same way. "
       + "The agent was deleted or moved to another Computer, or its owner needs to restart it to give it a new credential."
     : "Do not retry: each command with this credential will be refused the same way. "
-      + `Ask the agent's owner for access again and log in anew with \`raft agent login --profile-slug ${holder.profileSlug ?? "<slug>"}\`.`;
+      + `Ask the agent's owner for access again and log in anew with \`raft agent login --profile-slug ${oneLineValue(holder.profileSlug ?? "<slug>")}\`.`;
   return new CliError({
     code: serverRefusalCode(code),
     message: why,

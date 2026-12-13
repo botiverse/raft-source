@@ -1,6 +1,8 @@
+import { visibleAfterPersonalHides, hiddenUserRooms } from "./personalMessageVisibility";
+import { attachResolvedInlineQuotesForViewer, type ResolveInlineQuotesViewer } from "./quoteReplyService";
 import { DEPRECATED_GRAVATAR_HASH, isSubConversationType, makeIsMember, type ServerId } from "@botiverse/raft-shared";
 import type { Server as SocketServer } from "socket.io";
-import { eq, inArray, sql, asc } from "drizzle-orm";
+import { and, eq, inArray, sql, asc } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { attachmentCommentRefs, attachments, messages, messageReactions, users, agents } from "../db/schema";
 import * as channelService from "./channelService";
@@ -385,8 +387,10 @@ export async function createAttachmentComment(
     anchorQuote: rawQuote || null,
   };
 
+  const excludedRooms = await hiddenUserRooms(commentMessageId);
+  const audience = excludedRooms.length ? io.except(excludedRooms) : io;
   // message-realtime-producer: attachment-comment.privacy-scrub
-  io.to(`channel:${reviewChannelId}`).emit(
+  audience.to(`channel:${reviewChannelId}`).emit(
     "message:updated",
     messageService.stripViewerScopedAttachmentCommentMetadata({
       id: commentMessageId,
@@ -402,27 +406,26 @@ export async function listAttachmentComments(
   attachmentId: string,
   opts: {
     limit?: number;
+    viewer?: ResolveInlineQuotesViewer;
   },
-): Promise<{
-  comments: Array<Record<string, unknown> & { reactions: Array<{ emoji: string; reactorType: string; reactorId: string; createdAt: Date }> }>;
-  threadChannelId: string | null;
-}> {
+) {
   const db = getDb();
   const limit = Math.min(Math.max(opts.limit ?? 200, 1), 500);
 
   const rows = await db
     .select({
-      message: messages,
+      message: messageService.messageReadColumns,
       anchorType: attachmentCommentRefs.anchorType,
       anchorData: attachmentCommentRefs.anchorData,
     })
     .from(attachmentCommentRefs)
     .innerJoin(messages, eq(attachmentCommentRefs.commentMessageId, messages.id))
-    .where(eq(attachmentCommentRefs.attachmentId, attachmentId))
+    .where(and(eq(attachmentCommentRefs.attachmentId, attachmentId), visibleAfterPersonalHides(opts.viewer?.userId, messages.id)))
     .orderBy(asc(messages.seq))
     .limit(limit);
 
-  const commentMessages = rows.map((r) => r.message);
+  const rawMessages = rows.map(r => r.message);
+  const commentMessages = opts.viewer ? await attachResolvedInlineQuotesForViewer(rawMessages, opts.viewer) : rawMessages;
   const anchorByMessage = new Map(
     rows
       .filter((r) => r.anchorType)

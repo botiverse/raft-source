@@ -3,7 +3,7 @@ import { createApiTest } from "../test/integration/apiTest";
 // `GET /api/agents/:id/context-view/status`: whether a context view can be
 // opened for the agent now (its Computer online, the daemon capable, a report
 // from that Computer). Behind agent_context_view_v0; only the agent's creator
-// and owners/admins (a personal assistant: its owner) see it, everyone else
+// and owners/admins see it, everyone else
 // gets the unknown-agent 404.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -152,20 +152,6 @@ test("another Server's agent is the same 404", async ({ app }) => {
   const unknown = await getStatus(app.baseUrl, randomUUID(), f.owner.email, f.server.id);
   assert.equal(res.status, 404);
   assert.equal(res.raw, unknown.raw);
-});
-
-test("a personal assistant: 404 for an admin and the server owner, visible to its owner", async ({ app }) => {
-  const f = await seed();
-  // An assistant is on no Computer (agents_assistant_not_on_machine).
-  await getDb().update(agents).set({ assistantOwnerUserId: f.creator.id, machineId: null }).where(eq(agents.id, f.agent.id));
-  fakeComputers(app, { online: [f.machine.id], capable: [f.machine.id], records: { [f.agent.id]: record(f.machine.id, f.agent.id) } });
-  for (const viewer of [f.admin, f.owner]) {
-    const res = await getStatus(app.baseUrl, f.agent.id, viewer.email, f.server.id);
-    assert.equal(res.status, 404);
-    assert.deepEqual(res.body, { error: "Agent not found" });
-  }
-  // Its owner passes the gate; an assistant is on no Computer.
-  assert.equal((await expectStatus(app.baseUrl, f.agent.id, f.creator.email, f.server.id)).state, "unavailable");
 });
 
 test("an agent with no Computer is no_computer", async ({ app }) => {

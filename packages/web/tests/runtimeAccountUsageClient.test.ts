@@ -141,9 +141,10 @@ test("a refresh that brought back no reading gives its two-minute window back, s
   // #587 site 6: the server gives back its cooldown lock on a timeout, an
   // offline Computer or a refresh it could not send; the client's own window
   // follows, or Retry would be answered "cooldown" without asking.
-  const replies: Array<() => Promise<{ accepted: boolean; state: "timeout" | "computer_offline" | "requested" }>> = [
+  const replies: Array<() => Promise<{ accepted: boolean; state: "timeout" | "computer_offline" | "unsupported" | "requested" }>> = [
     async () => ({ accepted: true, state: "timeout" }),
     async () => ({ accepted: false, state: "computer_offline" }),
+    async () => ({ accepted: false, state: "unsupported" }),
     async () => { throw new Error("network"); },
     async () => ({ accepted: true, state: "requested" }),
   ];
@@ -155,12 +156,13 @@ test("a refresh that brought back no reading gives its two-minute window back, s
   );
   assert.equal((await client.refresh("server", "machine", "claude", "manual")).state, "timeout");
   assert.equal((await client.refresh("server", "machine", "claude", "manual")).state, "computer_offline");
+  assert.equal((await client.refresh("server", "machine", "claude", "stale_or_missing")).state, "unsupported");
   await assert.rejects(client.refresh("server", "machine", "claude", "manual"));
   assert.equal((await client.refresh("server", "machine", "claude", "stale_or_missing")).state, "requested");
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
   // One the Computer took keeps the window.
   assert.deepEqual(await client.refresh("server", "machine", "claude", "manual"), { accepted: false, state: "cooldown" });
-  assert.equal(calls, 4);
+  assert.equal(calls, 5);
 });
 
 test("peek reads non-expired cache synchronously and subscribe delivers targeted cache change metadata", async () => {

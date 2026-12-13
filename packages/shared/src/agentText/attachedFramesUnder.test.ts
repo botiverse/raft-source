@@ -8,6 +8,8 @@ import { formatAgentMessageLine, type AgentMessageLike } from "../agentMessageTe
 import { toAgentMessageLike } from "../agentOps/message";
 import { formatAgentHistoryMessageLine } from "../agentReadPage";
 import {
+  emptyRaftAttached,
+  type RaftAttached,
   formatRaftFrameTime,
   isRaftFrameEmoji,
   parseRaftFrameHeader,
@@ -84,6 +86,17 @@ const ALL: AgentMessageLike = {
   ],
 };
 
+/** What View Context holds for ALL's frames. */
+const ALL_READ: RaftAttached = {
+  ...emptyRaftAttached(),
+  tasks: [{ ref: "#eng:#7", status: "in_progress", assignee: null }],
+  card: { revision: 2, text: "# Card\nits second line" },
+  taskEdit: { ref: "#eng:#7", revision: 3, editor: "@amy", bySystem: false, time: "2026-11-27T12:01:02Z", title: "New title", description: "line 1\n\nline 3" },
+  note: { worker: "w1", ended: "2026-11-27T12:10:00Z", text: "Asked @alice\nwaiting" },
+  reactions: [{ emoji: "👍", count: 3, reactors: ["@alice", "@Remy"], more: 1 }, { emoji: "✅", count: 1, reactors: ["@tygg"], more: 0 }],
+  cardStatus: { state: "answered", detail: "@alice", view: { text: "raft action view abcd1234", command: true } },
+};
+
 test("the new writing: card, task-edit with title and description, note, reactions, card-status last, in that order, each a frame", () => {
   assert.equal(formatAgentMessageLine(ALL, "cli", ON), [
     "[target=#eng msg=abcd1234 time=2026-11-27 11:39:29Z type=human card=r2 updated=2026-11-27 12:00:00Z frames=1] @bob: first body line",
@@ -127,23 +140,26 @@ test("today's writing is unchanged: the same message with the switch off", () =>
     "  · reactions: 👍 3 (alice, Remy, +1) · ✅ tygg",
     "  (w1 left a note when it ended at 12:10Z: Asked @alice waiting)",
   ].join("\n"));
-  // The default is the switch.
-  assert.equal(formatAgentMessageLine(ALL), formatAgentMessageLine(ALL, "cli", OFF));
+  // The default is the switch, which is on.
+  assert.equal(formatAgentMessageLine(ALL), formatAgentMessageLine(ALL, "cli", ON));
+  assert.notEqual(formatAgentMessageLine(ALL), formatAgentMessageLine(ALL, "cli", OFF));
 });
 
 // ── round trips: write, read back, the same message and frames ──
 
-const ROUND_TRIPS: Array<{ kind: string; message: AgentMessageLike; frames: ReadFrame[]; sentences?: string[] }> = [
+const ROUND_TRIPS: Array<{ kind: string; message: AgentMessageLike; frames: ReadFrame[]; sentences?: string[]; read: Partial<RaftAttached> }> = [
   {
     kind: "card",
     message: { ...PLAIN, message_card: { revision: 1, updated_at: "2026-11-27T12:00:00.000Z", text: "# Card\n\nlast" } },
     frames: [{ kind: "card", fields: { revision: "1" }, content: ["# Card", "", "last"] }],
+    read: { card: { revision: 1, text: "# Card\n\nlast" } },
   },
   {
     kind: "card-status",
     message: { ...PLAIN, action_card: { state: "needs confirming again", detail: "waits on a person\nsecond line", own: true } },
     frames: [{ kind: "card-status", fields: {}, content: ["needs confirming again", "waits on a person", "second line"] }],
     sentences: ["View: raft action view abcd1234"],
+    read: { cardStatus: { state: "needs confirming again", detail: "waits on a person\nsecond line", view: { text: "raft action view abcd1234", command: true } } },
   },
   {
     kind: "task-edit",
@@ -153,11 +169,13 @@ const ROUND_TRIPS: Array<{ kind: string; message: AgentMessageLike; frames: Read
       { kind: "title", fields: { of: "task-edit" }, content: ["T"] },
       { kind: "description", fields: { of: "task-edit" }, content: ["d1", "d2"] },
     ],
+    read: { taskEdit: { ref: "#eng:#7", revision: 2, editor: null, bySystem: true, time: "2026-11-27T12:01:02Z", title: "T", description: "d1\nd2" } },
   },
   {
     kind: "note",
     message: { ...PLAIN, worker_note: { worker: "w12", endedAt: "2026-11-27T12:10:00.000Z", text: "one\ntwo" } },
     frames: [{ kind: "note", fields: { from: "w12", ended: "2026-11-27T12:10:00Z" }, content: ["one", "two"] }],
+    read: { note: { worker: "w12", ended: "2026-11-27T12:10:00Z", text: "one\ntwo" } },
   },
   {
     kind: "reaction",
@@ -166,10 +184,11 @@ const ROUND_TRIPS: Array<{ kind: string; message: AgentMessageLike; frames: Read
       { kind: "reaction", fields: { emoji: "👍🏽", count: "2", reactors: "@alice,@Remy" }, content: [] },
       { kind: "reaction", fields: { emoji: ":shipit:", count: "5", more: "5" }, content: [] },
     ],
+    read: { reactions: [{ emoji: "👍🏽", count: 2, reactors: ["@alice", "@Remy"], more: 0 }, { emoji: ":shipit:", count: 5, reactors: [], more: 5 }] },
   },
 ];
 
-for (const { kind, message, frames, sentences } of ROUND_TRIPS) {
+for (const { kind, message, frames, sentences, read: expected } of ROUND_TRIPS) {
   test(`round trip, ${kind}: what is written reads back as the same message and the same frames`, () => {
     const text = formatAgentMessageLine(message, "cli", ON);
     assert.ok(text.split("\n")[0]!.endsWith(" frames=1] @bob: first body line"), text);
@@ -177,7 +196,8 @@ for (const { kind, message, frames, sentences } of ROUND_TRIPS) {
     // View Context: one message, its body the sender's text alone, every frame inside its range and none read as body.
     const read = onlyMessage(text);
     assert.equal(read.body, message.content);
-    assert.deepEqual(read.attached?.skipped, frames.map((frame) => frame.kind));
+    // And every frame is read for what it says: none is left in `skipped`.
+    assert.deepEqual(read.attached, { ...emptyRaftAttached(), ...expected });
     // The shared reader takes every line under the body, in one run.
     const lines = text.split("\n");
     assert.equal(readRaftAttached(lines, 2, { sender: "@bob" })?.end, lines.length);
@@ -356,7 +376,7 @@ test("task-edit: editor= only for a handle (a system edit says editor_kind=syste
   assert.deepEqual(edit({ superseded: false, title: "t" }), []);
 });
 
-test("task-edit: an editor the Server marks as no live account gets no editor=, though its name passes the handle grammar; today's writing is the same with or without the mark", () => {
+test("task-edit: an editor the Server marks as no live account gets no editor=, though its name passes the handle grammar, in either writing", () => {
   const edit = (projection: AgentMessageLike["task_current_projection"]) => formatAgentMessageLine({ ...PLAIN, task_number: 7, task_current_projection: projection }, "cli", ON).split("\n").slice(2);
   // A deleted agent's stored name is a handle another agent may hold now: here a live account's.
   const stale = { superseded: true, title: "t", revision: 3, amended_by_type: "agent", amended_by_name: "tygg", amended_at: "2026-11-27T12:01:02.000Z" };
@@ -371,9 +391,10 @@ test("task-edit: an editor the Server marks as no live account gets no editor=, 
   // A system edit is no account's: `editor_kind=system`, as before.
   assert.deepEqual(edit({ superseded: true, title: "t", amended_by_type: "system" }).slice(0, 1), ["[raft task-edit ref=#eng:#7 editor_kind=system original=above]"]);
   assert.deepEqual(edit({ superseded: true, title: "t", amended_by_type: "system", amended_by_no_current_handle: true }).slice(0, 1), ["[raft task-edit ref=#eng:#7 editor_kind=system original=above]"]);
-  // Today's writing prints the same bytes, marked or not.
+  // Today's writing leaves a marked editor out too (#wg-ax:#113); an unmarked one is as before.
   const off = (projection: AgentMessageLike["task_current_projection"]) => formatAgentMessageLine({ ...PLAIN, task_number: 7, task_current_projection: projection }, "cli", OFF);
-  assert.equal(off({ ...stale, amended_by_no_current_handle: true }), off(stale));
+  assert.equal(off({ ...stale, amended_by_no_current_handle: true }).split("\n").at(-2), "[task edited at 2026-11-27 12:01:02Z; the text above is the original]");
+  assert.equal(off({ ...stale, amended_by_no_current_handle: true }).includes("tygg"), false);
   assert.equal(off(stale).split("\n").at(-2), "[task edited by @tygg at 2026-11-27 12:01:02Z; the text above is the original]");
   // A row of a read page carries the camel-case fields and goes through the same writer.
   const projection = { superseded: true, title: "t", revision: 3, amendedByType: "agent", amendedByName: "tygg", amendedAt: "2026-11-27T12:01:02.000Z" };
@@ -381,10 +402,11 @@ test("task-edit: an editor the Server marks as no live account gets no editor=, 
   const marked = { ...row, taskCurrentProjection: { ...projection, amendedByNoCurrentHandle: true } };
   assert.equal(formatAgentHistoryMessageLine("#eng", row, 0, 1, ON).split("\n").at(-3), "[raft task-edit ref=#eng:#7 revision=3 editor=@tygg time=2026-11-27T12:01:02Z original=above]");
   assert.equal(formatAgentHistoryMessageLine("#eng", marked, 0, 1, ON).split("\n").at(-3), "[raft task-edit ref=#eng:#7 revision=3 time=2026-11-27T12:01:02Z original=above]");
-  assert.equal(formatAgentHistoryMessageLine("#eng", marked, 0, 1, OFF), formatAgentHistoryMessageLine("#eng", row, 0, 1, OFF));
+  assert.equal(formatAgentHistoryMessageLine("#eng", marked, 0, 1, OFF), formatAgentHistoryMessageLine("#eng", row, 0, 1, OFF).replace("[task edited by @tygg at ", "[task edited at "));
+  assert.equal(formatAgentHistoryMessageLine("#eng", marked, 0, 1, OFF).includes("tygg"), false);
 });
 
-test("task: an assignee the Server marks as no live account gets assignee_kind=unresolved and its name is printed nowhere, though it passes the handle grammar; today's writing is the same with or without the mark", () => {
+test("task: an assignee the Server marks as no live account gets assignee_kind=unresolved and its name is printed nowhere, though it passes the handle grammar, in either writing", () => {
   const task = (message: AgentMessageLike) => formatAgentMessageLine({ ...PLAIN, ...message }, "cli", ON).split("\n").slice(2);
   // A task from before task v2: the message's own task fields.
   const single = { task_status: "todo", task_number: 7, task_assignee_id: "u-1", task_assignee_type: "human", task_assignee_name: "tygg" };
@@ -402,17 +424,20 @@ test("task: an assignee the Server marks as no live account gets assignee_kind=u
     { number: 4, status: "todo", assignee_id: "u-2", assignee_name: "alice" },
   ];
   assert.deepEqual(task({ source_tasks: sourceTasks }), ["[raft task ref=#eng:#2 status=in_progress assignee_kind=unresolved]", "[raft task ref=#eng:#4 status=todo assignee=@alice]"]);
-  // Today's writing prints the same bytes, marked or not.
+  // Today's writing names a marked assignee `unknown` too (#wg-ax:#113); an unmarked one is as before.
   const off = (message: AgentMessageLike) => formatAgentMessageLine({ ...PLAIN, ...message }, "cli", OFF);
-  assert.equal(off({ ...single, task_assignee_no_current_handle: true }), off(single));
+  assert.match(off({ ...single, task_assignee_no_current_handle: true }), / \[task #7 status=todo assignee=unknown\]$/);
   assert.match(off(single), / \[task #7 status=todo assignee=@tygg\]$/);
-  assert.equal(off({ source_tasks: sourceTasks }), off({ source_tasks: sourceTasks.map(({ assignee_no_current_handle: _mark, ...rest }) => rest) }));
+  assert.equal(off({ source_tasks: sourceTasks }).includes("cody"), false);
+  assert.ok(off({ source_tasks: sourceTasks }).includes("in_progress unknown"));
+  assert.ok(off({ source_tasks: sourceTasks.map(({ assignee_no_current_handle: _mark, ...rest }) => rest) }).includes("in_progress @cody"));
   // A row of a read page: the camel-case mark, and the same writer.
   const row = { id: PLAIN.message_id, createdAt: PLAIN.timestamp, senderType: "human", senderName: "bob", content: PLAIN.content, seq: 5, taskStatus: "todo", taskNumber: 7, taskAssigneeId: "u-1", taskAssigneeName: "tygg" };
   assert.equal(formatAgentHistoryMessageLine("#eng", row, 0, 1, ON).split("\n").at(-1), "[raft task ref=#eng:#7 status=todo assignee=@tygg]");
   assert.equal(formatAgentHistoryMessageLine("#eng", { ...row, taskAssigneeNoCurrentHandle: true }, 0, 1, ON).split("\n").at(-1), "[raft task ref=#eng:#7 status=todo assignee_kind=unresolved]");
   assert.equal(formatAgentHistoryMessageLine("#eng", { ...row, source_tasks: sourceTasks }, 0, 1, ON).split("\n").slice(-2)[0], "[raft task ref=#eng:#2 status=in_progress assignee_kind=unresolved]");
-  assert.equal(formatAgentHistoryMessageLine("#eng", { ...row, taskAssigneeNoCurrentHandle: true }, 0, 1, OFF), formatAgentHistoryMessageLine("#eng", row, 0, 1, OFF));
+  assert.equal(formatAgentHistoryMessageLine("#eng", { ...row, taskAssigneeNoCurrentHandle: true }, 0, 1, OFF), formatAgentHistoryMessageLine("#eng", row, 0, 1, OFF).replace("assignee=@tygg]", "assignee=unknown]"));
+  assert.equal(formatAgentHistoryMessageLine("#eng", { ...row, taskAssigneeNoCurrentHandle: true }, 0, 1, OFF).includes("tygg"), false);
 });
 
 test("an envelope in the camel shape keeps both marks through toAgentMessageLike (inbox read pages, held-send messages)", () => {
@@ -425,7 +450,9 @@ test("an envelope in the camel shape keeps both marks through toAgentMessageLike
   assert.deepEqual(frames(envelope), ["[raft task ref=#eng:#7 status=todo assignee=@tygg]", "[raft task-edit ref=#eng:#7 revision=3 editor=@cody original=above]"]);
   const marked = { ...envelope, taskAssigneeNoCurrentHandle: true, taskCurrentProjection: { ...envelope.taskCurrentProjection, amendedByNoCurrentHandle: true } };
   assert.deepEqual(frames(marked), ["[raft task ref=#eng:#7 status=todo assignee_kind=unresolved]", "[raft task-edit ref=#eng:#7 revision=3 original=above]"]);
-  assert.equal(formatAgentMessageLine(toAgentMessageLike(marked), "cli", OFF), formatAgentMessageLine(toAgentMessageLike(envelope), "cli", OFF));
+  const todays = formatAgentMessageLine(toAgentMessageLike(marked), "cli", OFF);
+  assert.equal(todays, formatAgentMessageLine(toAgentMessageLike(envelope), "cli", OFF).replace("assignee=@tygg", "assignee=unknown").replace("[task edited by @cody;", "[task edited;"));
+  assert.ok(todays.includes("assignee=unknown") && todays.includes("[task edited;"), todays);
 });
 
 test("an edited task with no printable ref keeps the whole message in today's writing", () => {
@@ -488,12 +515,13 @@ test("readers keep a frame of a kind they do not know, and one with of=, with th
   assert.ok(run);
   assert.equal(run.end, lines.length);
   assert.deepEqual(run.units, [{ start: 2, end: 4 }, { start: 4, end: 6 }, { start: 6, end: 7 }, { start: 7, end: 8 }]);
-  assert.deepEqual(run.attached.skipped, ["some-later-kind", "title", "description", "reaction"]);
-  // Nothing is taken from them: `of=` names no value, an unknown kind no task or attachment.
-  assert.deepEqual({ ...run.attached, skipped: [] }, { about: null, attachments: [], tasks: [], replyRef: null, values: [], skipped: [] });
+  // A title with no task edit above it and a description of a kind that has none are not read; the reaction is.
+  assert.deepEqual(run.attached.skipped, ["some-later-kind", "title", "description"]);
+  // Nothing is taken from the three: `of=` names no value, an unknown kind no task or attachment.
+  assert.deepEqual(run.attached, { ...emptyRaftAttached(), reactions: [{ emoji: "👍", count: 2, reactors: ["@alice", "@Remy"], more: 0 }], skipped: ["some-later-kind", "title", "description"] });
   const read = onlyMessage(text);
   assert.equal(read.body, PLAIN.content);
-  assert.deepEqual(read.attached?.skipped, ["some-later-kind", "title", "description", "reaction"]);
+  assert.deepEqual(read.attached?.skipped, ["some-later-kind", "title", "description"]);
 });
 
 test("the View: sentence belongs to the card-status frame right above it, and to nothing else", () => {
@@ -522,8 +550,10 @@ test("card-status is the last frame: a reader from before the View: sentence sto
   const old = lines.map((line) => line.replace(/^View: /, "Seen: "));
   const run = readRaftAttached(old, 2, { sender: "@bob" });
   assert.equal(run?.end, view);
-  assert.deepEqual(run?.attached.skipped, ["card", "task-edit", "title", "description", "note", "reaction", "reaction", "card-status"]);
+  assert.deepEqual(run?.attached.skipped, []);
   assert.equal(run?.attached.tasks.length, 1);
+  // The card's state is read; the line under it, not being its sentence, gives no command.
+  assert.deepEqual(run?.attached.cardStatus, { state: "answered", detail: "@alice", view: null });
   // View Context: still one message; the unknown line and the Worker line are body text, no frame is.
   const read = onlyMessage(old.join("\n"));
   assert.equal(read.body, `${PLAIN.content}\nSeen: raft action view abcd1234\n  (w1 ended without answering this: no one has, so answer it here if it needs a reply.)`);
@@ -541,7 +571,7 @@ test("a non-member notice comes after every frame, so View Context keeps the fra
   const message = parseRaftDelivery(text)!.segments[0] as MessageSegment;
   assert.equal(message.kind, "message");
   assert.equal(text.slice(message.start, message.end), lines.slice(0, notice).join("\n"));
-  assert.deepEqual(message.attached?.skipped, ["card", "task-edit", "title", "description", "note", "reaction", "reaction", "card-status"]);
+  assert.deepEqual(message.attached, ALL_READ);
   // Switch off: the notice stands where it always has, right after the body's line.
   assert.ok(formatAgentMessageLine({ ...ALL, non_member_mention: true }, "cli", OFF).split("\n")[2]!.startsWith("[Raft "));
 });

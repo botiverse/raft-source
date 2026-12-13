@@ -24,7 +24,7 @@ import { getDb } from "../db/index";
 import { actionCards, channelHumans, messages, productEvents } from "../db/schema";
 import * as channelService from "../services/channelService";
 import { prepareActionCard, setBeforeActionCardExecutionLockForTest } from "../services/actionCardsService";
-import { retractDelegatedMessage } from "../services/assistantSendAsOwnerService";
+import { retractDelegatedMessage } from "../services/delegatedMessageRetraction";
 import { setActionCardFormHandlerForTest } from "../services/actionCardForms";
 import {
   FORM, SENTINEL, barrier, cardRow, channelCreateFormHandler, channelsNamed, goodValues, msg, post, prepareCreate, seed, submit, type Fixture,

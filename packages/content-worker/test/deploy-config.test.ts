@@ -49,6 +49,11 @@ test("render adds one environment with the deploy's names and keeps the committe
   assert.equal("routes" in rendered || "routes" in env, false, "routes are never declared");
   assert.equal(rendered.workers_dev, true);
   assert.equal(rendered.preview_urls, false);
+  assert.deepEqual(rendered.observability, {
+    enabled: false,
+    logs: { enabled: false },
+    traces: { enabled: false },
+  });
   assert.throws(() => deployEnvOf(rendered, "production"), /exactly the environment production/);
 });
 
@@ -208,4 +213,24 @@ test("the readback selects the run's deployment and requires exactly the rendere
     /D1 database readback mismatch/,
   );
   assert.throws(() => verifyVersion(version([...bindings, ...secrets]), { ...expected, message: "other" }), /message readback mismatch/);
+});
+
+test("render refuses observability configs that enable Workers Logs or traces", () => {
+  const withObs = (obs: unknown) => {
+    const parsed = JSON.parse(
+      BASE.replace(/^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1"),
+    ) as Record<string, unknown>;
+    parsed.observability = obs;
+    return JSON.stringify(parsed);
+  };
+  assert.throws(() => renderDeployConfig(withObs({ enabled: true }), "staging", VALUES), /observability\.enabled must be false/);
+  assert.throws(() => renderDeployConfig(withObs({ logs: { enabled: true, invocation_logs: false } }), "staging", VALUES), /observability\.enabled must be false/);
+  assert.throws(
+    () => renderDeployConfig(withObs({ enabled: false, logs: { enabled: true, invocation_logs: false } }), "staging", VALUES),
+    /observability\.logs\.enabled must be false/,
+  );
+  assert.throws(
+    () => renderDeployConfig(withObs({ enabled: false, logs: { enabled: false }, traces: { enabled: true } }), "staging", VALUES),
+    /observability\.traces\.enabled must be false/,
+  );
 });

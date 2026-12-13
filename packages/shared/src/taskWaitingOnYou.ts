@@ -29,8 +29,14 @@ export type TaskWaitingVia = (typeof TASK_WAITING_VIA)[number];
 export interface TaskWaitingAssignedBy {
   type: "user" | "agent";
   id: string;
-  /** Display name (or name); null when the actor is gone. */
+  /** On a person's row the display name (or name); on an agent's row the handle, which its writer prints after `@`. Null when the actor is gone. */
   name: string | null;
+  /**
+   * An agent's row only, sent only as `true`: `name` is not a live account's
+   * own (a deleted agent, an agent of a closed server, a retired or deleted
+   * person): text, never a handle.
+   */
+  no_current_handle?: true;
 }
 
 export interface TaskWaitingOnYou {

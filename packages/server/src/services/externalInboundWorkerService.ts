@@ -1,22 +1,49 @@
-import { updateMessageBody } from "./messageBodyWriter";
+import { ReactionTargetWaiting, SLACK_REACTION_TARGET_WAITING } from "./slackExcludedMessageOrigin";
+import { withDiscoveredEnvelope } from "./messageShadowWrite";
+import { editMessageBody } from "./messageBodyWriter";
 import { slackFallbackWaitElapsed } from "./slackFallbackPolicy";
 import { ConfirmedHistoricalReceiptMissing, externalMessageReceiptScope, historicalProviderReceiptIsAbsent } from "./externalMessageReceiptScope";
-import { renderSlackEmojiShortcodes } from "./slackEmojiShortcodes";
+import {
+  externalInboundProviderRenderer,
+  type ExternalInboundMemberSpan,
+  type ExternalInboundProviderRenderer,
+  type ExternalInboundRenderContext,
+  type ExternalInboundRendered,
+} from "./externalInboundProviderRenderers";
+import { SLACK_NATIVE_USER_MENTION } from "./slackInboundRenderer";
+import {
+  decideFeishuReplyPlacement,
+  endFeishuSharedEventForPairChange,
+  FEISHU_BINDING_CHANGED,
+  FEISHU_REACTION_TARGET_DROPPED,
+  feishuReactionTargetDropped,
+  FEISHU_PAYLOAD_KEY_UNAVAILABLE,
+  FEISHU_RAFT_AUDIENCE_WIDENED,
+  FEISHU_THREAD_ROOT_WAITING,
+  FeishuPayloadKeyUnavailable,
+  feishuInboundPairState,
+  feishuOrderedHead,
+  markFeishuReplyDelivered,
+  wakeFeishuRepliesWaitingFor,
+  type FeishuReplyPlacement,
+} from "./feishuInboundSharedEvents";
 import { parseSlackEditTimestamp, slackEditTimestampIsNewer } from "./slackMessageEditTimestamp";
 import { createHash } from "node:crypto";
 
 import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
+import { humanChannelJoinedIdsSql, resolveHumanChannelMemberSql } from "./humanChannelMembership";
 
 import {
-  AGENT_EXTERNAL_SENDER_UNNAMED,
-  clearClockInterval,
+  clearClockTimeout,
   currentDate,
+  currentRandomUnit,
+  externalProviderCapabilities,
   extractRaftMentionHandles,
   isMessageCardMetadata,
-  normalizeAgentExternalSenderDisplayName,
   normalizeExternalHandle,
   resolveRaftMentionHandle,
-  setClockInterval,
+  extractRaftMentionHandlePlaces,
+  setClockTimeout,
 } from "@botiverse/raft-shared";
 import { logMessageChanged } from "./messageChangeLog";
 import { recordMessageReferences } from "./messageReferences";
@@ -28,13 +55,13 @@ import type { Database, DatabaseExecutor, DatabaseTransaction } from "../db/inde
 import {
   agents,
   channelAgents,
-  channelHumans,
   channels,
   externalActorProjections,
   externalAttachmentAssets,
   externalAttachmentMessageFacts,
   externalAddressabilityProjections,
   externalAppInstalls,
+  externalChannelBindings,
   externalInboundEvents,
   externalMessageLinks,
   externalMessageAuthorFacts,
@@ -53,8 +80,6 @@ import {
   insertSlackProvisionalProfileMessage,
   insertSlackFallbackAuthorMessage,
   SLACK_PROFILE_WAIT_MS,
-  MAX_EXTERNAL_MESSAGE_BYTES,
-  MAX_SLACK_EXTERNAL_MESSAGE_BYTES,
   insertExternalMentionFact,
   resolveExternalMentionFromDurableAuthority,
   lockSlackMentionAuthority,
@@ -62,37 +87,59 @@ import {
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
 import { recordInboxFactsForPersistedMessages } from "./messageService";
 import { slackBotWakeIsLimited } from "./slackBotWakeLimit";
+import { imMemberInboundLabeler, type ImMemberInboundLabeler } from "./imMemberMentionService";
 import type { JointThreadProjection } from "./channelService";
 import {
   getActiveJointChannelProjectionsByLocalChannel,
   getActiveJointThreadProjectionsByCanonicalThread,
+  getChannelAudienceAgentIds,
   isChannelAgent,
   isChannelHuman,
   lockAndResolveMessageStorage,
   startReadPositionAtJoin,
 } from "./channelService";
+import { agentsNamedAfterBotMention } from "./botMentionAgentNaming";
 import { assertChannelWritableInTransaction, ChannelConversionInProgressError } from "./channelConversionFenceService";
 import {
   createInboundExternalAttachmentTransferWithExecutor,
 } from "./externalAttachmentTransferService";
 import { linkAttachmentsToMessageWithExecutor } from "./attachmentLinkingService";
 import { applyExternalReactionObservation } from "./externalReactionSyncService";
-import {
-  formatSlackOutsideName,
-  normalizeSlackMentionHandle,
-  renderSlackUsergroupMentions,
-  SLACK_OUTSIDE_UNKNOWN_NAME,
-  type SlackUsergroupMention,
-} from "./slackMentionTokens";
+import { normalizeSlackMentionHandle, renderSlackUsergroupMentions, type SlackUsergroupMention } from "./slackMentionTokens";
+// Moved to the Slack inbound renderer (step 0-A); re-exported for existing callers.
+export {
+  renderSlackInboundMentionLabels,
+  renderSlackInboundMentionLabelsWithSpans,
+  type SlackPickedMemberSpan,
+} from "./slackInboundRenderer";
 
 const INBOUND_LEASE_MS = 60_000;
 const INBOUND_BLOCKED_RETRY_MS = 30_000;
+// The production claim normally takes well under 100 ms. Measure pool acquisition and
+// the claim transaction together, separately from decrypting or delivering a message.
+const SLOW_INBOUND_CLAIM_MS = 250;
+const INITIAL_CLAIM_BACKOFF_WINDOW_MS = 4_000;
+const MAX_CLAIM_BACKOFF_WINDOW_MS = 30_000;
 const INBOUND_PAYLOAD_SCHEMA_V1 = "external-inbound-normalized-event.v1" as const;
 const INBOUND_PAYLOAD_SCHEMA_V2 = "external-inbound-normalized-event.v2" as const;
 const INBOUND_PAYLOAD_SCHEMA_V3 = "external-inbound-normalized-event.v3" as const;
 // Old workers quarantine and erase unknown v4 payloads. Do not add a producer
 // until every old reader has exited and deployment/rollback is fenced.
 const INBOUND_PAYLOAD_SCHEMA_V4 = "external-inbound-normalized-event.v4" as const;
+/**
+ * A Feishu message (payload_schema_version 5; design "飞书 bridge MVP" 4.1,
+ * F4): the common fields, with `content` the message as Feishu sent it
+ * (FeishuNormalizedBody), rendered by the Feishu row of the renderer table.
+ */
+const INBOUND_PAYLOAD_SCHEMA_FEISHU_V1 = "external-inbound-normalized-event.feishu.v1" as const;
+/**
+ * A Feishu message with files (②, #botiverse-raft-IM-bridge:#81): feishu.v1 plus `providerFileIds`, the files the
+ * Feishu inbound attachment adapter brings in as Raft attachments. Same payload_schema_version 5. A message without
+ * files is still written as feishu.v1, so a rollback reads it.
+ */
+const INBOUND_PAYLOAD_SCHEMA_FEISHU_V2 = "external-inbound-normalized-event.feishu.v2" as const;
+/** A Feishu body holds Feishu's own content JSON (a post can be long); the rendered body is capped by the renderer. */
+const FEISHU_NORMALIZED_CONTENT_MAX_CHARS = 600_000;
 const INBOUND_EDIT_PAYLOAD_SCHEMA = "external-inbound-normalized-edit.v1" as const;
 const INBOUND_REACTION_PAYLOAD_SCHEMA = "external-inbound-normalized-reaction.v1" as const;
 const ATTACHMENT_UNAVAILABLE_MARKER = "[One or more attachments unavailable]";
@@ -126,6 +173,12 @@ export function __setExternalInboundCanonicalCommitHookForTests(
 }
 
 type ExternalInboundNormalizedMessageFields = {
+  /**
+   * Feishu only: the bound Raft channel's audience when the message was handed off (`private`, or `channel`
+   * for any wider one), or `unknown` when the hand-off came too long after the callback was stored for that
+   * sample to stand for the audience the message was sent to.
+   */
+  raftAudience?: "private" | "channel" | "unknown";
   projectionId: string;
   actorProjectionRevision: number;
   externalActorId: string;
@@ -140,6 +193,8 @@ type ExternalInboundNormalizedMessageFields = {
 export type ExternalInboundNormalizedMessage = ExternalInboundNormalizedMessageFields & (
   | { schema: typeof INBOUND_EDIT_PAYLOAD_SCHEMA; providerFileIds: string[]; providerAgentMentions: SlackUsergroupMention[]; providerEditedTs: string }
   | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V1 }
+  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_FEISHU_V1 }
+  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_FEISHU_V2; providerFileIds: string[] }
   | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V2; providerFileIds: string[] }
   | {
       schema: typeof INBOUND_PAYLOAD_SCHEMA_V3;
@@ -159,7 +214,7 @@ type ParsedExternalInboundNormalizedMessage = ExternalInboundNormalizedMessageFi
   providerAgentMentions: SlackUsergroupMention[];
 } & (
   | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V4; botPresentation: { displayName: string | null; avatarArtifactId: string | null }; providerEditedTs?: never }
-  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V1 | typeof INBOUND_PAYLOAD_SCHEMA_V2 | typeof INBOUND_PAYLOAD_SCHEMA_V3 | typeof INBOUND_EDIT_PAYLOAD_SCHEMA; providerEditedTs?: string; botPresentation?: never }
+  | { schema: typeof INBOUND_PAYLOAD_SCHEMA_V1 | typeof INBOUND_PAYLOAD_SCHEMA_V2 | typeof INBOUND_PAYLOAD_SCHEMA_V3 | typeof INBOUND_EDIT_PAYLOAD_SCHEMA | typeof INBOUND_PAYLOAD_SCHEMA_FEISHU_V1 | typeof INBOUND_PAYLOAD_SCHEMA_FEISHU_V2; providerEditedTs?: string; botPresentation?: never }
 );
 
 type ParsedExternalInboundNormalizedReaction = {
@@ -197,7 +252,7 @@ export interface ExternalInboundWorkerDependencies {
     aad: {
       purpose: "external-inbound-normalized-event";
       aadVersion: 1;
-      schemaVersion: 1 | 2 | 3 | 4;
+      schemaVersion: 1 | 2 | 3 | 4 | 5;
       provider: string;
       environment: "test" | "production";
       appRegistrationId: string;
@@ -292,7 +347,7 @@ function sameAuthority(left: ExternalInboundRuntimeAuthority, right: ExternalInb
 
 function appendAttachmentUnavailableMarker(content: string, provider: string): string {
   const suffix = `\n\n${ATTACHMENT_UNAVAILABLE_MARKER}`;
-  const maximumContentBytes = (provider === "slack" ? MAX_SLACK_EXTERNAL_MESSAGE_BYTES : MAX_EXTERNAL_MESSAGE_BYTES)
+  const maximumContentBytes = externalProviderCapabilities(provider).maxInboundContentBytes
     - Buffer.byteLength(suffix, "utf8");
   let prefix = "";
   let prefixBytes = 0;
@@ -305,167 +360,66 @@ function appendAttachmentUnavailableMarker(content: string, provider: string): s
   return `${prefix}${suffix}`;
 }
 
-const SLACK_NATIVE_USER_MENTION = /<@([A-Z0-9]{2,160})(?:\|[^>\r\n]{1,160})?>/gu;
-
-/**
- * The Slack handle of a member picked in Slack, when it is one: a single word
- * of letters, digits, `.`, `_`, `-`, and not the opaque member ID itself.
- */
-function slackMentionHandle(
-  providerUserId: string,
-  actor: Pick<typeof externalActorProjections.$inferSelect, "handles">,
-): string | null {
-  const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
-  return actor.handles.find((candidate) => (
-    /^[\p{L}\p{N}._-]{1,80}$/u.test(candidate)
-    && candidate.trim().toLocaleLowerCase("en-US") !== opaqueId
-  )) ?? null;
-}
-
-/**
- * How a Slack member picked in Slack (`<@U…>`) is written into a Raft body:
- * `+slack:<name>` (formatSlackOutsideName), never `@<name>`. A Slack member
- * chooses their own handle and display name, and a Slack member is not a Raft
- * account even when the names match, so the body must not read like a Raft
- * mention. The name is the Slack handle (one word: `+slack:bob`), else the
- * display name (quoted: `+slack:"Bob Smith"`), else `unknown`.
- */
-function slackMentionLabel(
-  providerUserId: string,
-  actor: Pick<typeof externalActorProjections.$inferSelect, "displayName" | "handles">,
-): string {
-  const opaqueId = providerUserId.trim().toLocaleLowerCase("en-US");
-  const displayName = actor.displayName.trim();
-  const name = [
-    slackMentionHandle(providerUserId, actor) ?? "",
-    displayName.toLocaleLowerCase("en-US") === opaqueId ? "" : displayName,
-  ].find((candidate) => normalizeAgentExternalSenderDisplayName(candidate) !== AGENT_EXTERNAL_SENDER_UNNAMED);
-  return formatSlackOutsideName(name ?? "");
-}
-
-const SLACK_RENDERED_MENTION_MAX_BYTES = 40_000;
-
-/**
- * Where the bridge wrote the label of a Slack member picked in Slack into a
- * body: JS string indices (UTF-16 code units) into that body, end exclusive.
- * `label` is the exact text written there (slackMentionLabel's output).
- */
-export type SlackPickedMemberSpan = {
-  providerUserId: string;
-  label: string;
-  start: number;
-  end: number;
-};
-
-/**
- * Writes each `<@U…>` token as its member's label (`+slack:<name>`), or
- * `+slack:unknown` when the member has none, and returns where each label
- * from `labelsByProviderUserId` was written: the same pass writes the text
- * and the spans, so they cannot differ. `+slack:unknown` gets no span.
- */
-export function renderSlackInboundMentionLabelsWithSpans(
-  content: string,
-  labelsByProviderUserId: ReadonlyMap<string, string>,
-): { content: string; spans: SlackPickedMemberSpan[] } {
-  let rendered = "";
-  let cursor = 0;
-  const spans: SlackPickedMemberSpan[] = [];
-  for (const match of content.matchAll(SLACK_NATIVE_USER_MENTION)) {
-    rendered += content.slice(cursor, match.index);
-    const providerUserId = match[1]!;
-    const label = labelsByProviderUserId.get(providerUserId);
-    if (label === undefined) {
-      rendered += SLACK_OUTSIDE_UNKNOWN_NAME;
-    } else {
-      spans.push({ providerUserId, label, start: rendered.length, end: rendered.length + label.length });
-      rendered += label;
-    }
-    cursor = match.index + match[0].length;
-  }
-  rendered += content.slice(cursor);
-  if (Buffer.byteLength(rendered, "utf8") <= SLACK_RENDERED_MENTION_MAX_BYTES) return { content: rendered, spans };
-  // A pathological body can contain thousands of short mention tokens. Keep
-  // the accepted content bound without restoring opaque provider identifiers:
-  // `+slack:unknown` is longer than the shortest token, so it is written only
-  // while it fits, and any token after that is dropped. No member is named,
-  // so there are no spans.
-  let budget = SLACK_RENDERED_MENTION_MAX_BYTES
-    - Buffer.byteLength(content.replace(SLACK_NATIVE_USER_MENTION, ""), "utf8");
-  const unknownBytes = Buffer.byteLength(SLACK_OUTSIDE_UNKNOWN_NAME, "utf8");
-  return {
-    content: content.replace(SLACK_NATIVE_USER_MENTION, () => {
-      if (budget < unknownBytes) return "";
-      budget -= unknownBytes;
-      return SLACK_OUTSIDE_UNKNOWN_NAME;
-    }),
-    spans: [],
-  };
-}
-
-export function renderSlackInboundMentionLabels(
-  content: string,
-  labelsByProviderUserId: ReadonlyMap<string, string>,
-): string {
-  return renderSlackInboundMentionLabelsWithSpans(content, labelsByProviderUserId).content;
-}
-
 /**
  * The spans whose label is still at its place in `content`. A body that
  * changed after rendering (the attachment marker cut its end) keeps only the
  * labels it still has where they were written.
  */
-function slackPickedMemberSpansIn(content: string, spans: readonly SlackPickedMemberSpan[]): SlackPickedMemberSpan[] {
+function pickedMemberSpansIn(content: string, spans: readonly ExternalInboundMemberSpan[]): ExternalInboundMemberSpan[] {
   return spans.filter((span) => content.slice(span.start, span.end) === span.label);
 }
 
 /**
- * A Slack-bridged body: emoji shortcodes, then Slack user groups (`@<Raft
- * name>` for one Raft recognises, `+slack:<label>` otherwise), then picked
- * Slack members (`+slack:<name>`). Members are written last, so the spans
- * their pass returns are already positions in the finished body; only the
- * attachment marker can still change it (slackPickedMemberSpansIn).
+ * `line` put first in a rendered body, with the picked members' places moved
+ * after it, and no typed `@name` read (a body committed late, top-level,
+ * wakes nobody).
  */
-async function renderProviderInboundBody(
-  executor: DatabaseExecutor,
-  event: InboundEvent,
-  content: string,
-  providerProfiles: readonly { providerUserId: string; displayName: string; handle: string | null }[],
-  usergroupLabels: ReadonlyMap<string, string>,
-): Promise<{ content: string; spans: SlackPickedMemberSpan[] }> {
-  if (event.provider !== "slack") return { content: renderSlackUsergroupMentions(content, usergroupLabels), spans: [] };
-  const groupContent = renderSlackUsergroupMentions(renderSlackEmojiShortcodes(content), usergroupLabels);
-  const providerUserIds = [...new Set(
-    [...content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
-  )];
-  if (providerUserIds.length === 0) return { content: groupContent, spans: [] };
-  const actors = await executor.select({
-    externalActorId: externalActorProjections.externalActorId,
-    displayName: externalActorProjections.displayName,
-    handles: externalActorProjections.handles,
-  }).from(externalActorProjections).where(and(
-    eq(externalActorProjections.provider, "slack"),
-    eq(externalActorProjections.appRegistrationId, event.appRegistrationId),
-    eq(externalActorProjections.installId, event.installId),
-    eq(externalActorProjections.workspaceId, event.workspaceId),
-    inArray(externalActorProjections.externalActorId, providerUserIds),
-    eq(externalActorProjections.state, "active"),
-    eq(externalActorProjections.deactivated, false),
-  ));
-  const labels = new Map(providerProfiles.map((profile) => [
-    profile.providerUserId,
-    slackMentionLabel(profile.providerUserId, {
-      displayName: profile.displayName,
-      handles: profile.handle ? [profile.handle] : [],
-    }),
-  ]));
-  for (const actor of actors) {
-    labels.set(actor.externalActorId, slackMentionLabel(actor.externalActorId, actor));
-  }
-  return renderSlackInboundMentionLabelsWithSpans(groupContent, labels);
+function withLeadingLine(rendered: ExternalInboundRendered, line: string): ExternalInboundRendered {
+  const prefix = `${line}\n\n`;
+  return {
+    content: `${prefix}${rendered.content}`,
+    spans: rendered.spans.map((span) => ({ ...span, start: span.start + prefix.length, end: span.end + prefix.length })),
+    mentionScanText: null,
+    ...(rendered.botMentioned === undefined ? {} : { botMentioned: rendered.botMentioned }),
+    // A leading line has no typed `@name` scan (mentionScanText null), so no scan positions either.
+    ...(rendered.textsAfterBotMention === undefined ? {} : { textsAfterBotMention: rendered.textsAfterBotMention }),
+  };
 }
 
 /**
- * Display-only structured mentions for Slack members picked in Slack: an
+ * How this channel's inbound bodies write picked IM members (#82 PR2,
+ * imMemberInboundLabeler). A thread is seen by whoever sees its parent
+ * channel, so the Raft names are read for that channel's servers.
+ */
+function inboundImMemberLabels(
+  executor: DatabaseExecutor,
+  channel: { id: string; serverId: string; type: string; parentMessageId: string | null },
+): ImMemberInboundLabeler {
+  return imMemberInboundLabeler(executor, channel.serverId, async () => (
+    channel.type === "thread" && channel.parentMessageId
+      ? ((await executor.select({ channelId: messages.channelId }).from(messages)
+        .where(eq(messages.id, channel.parentMessageId)).limit(1))[0]?.channelId ?? channel.id)
+      : channel.id
+  ));
+}
+
+/**
+ * The event's provider renderer (body, picked members). A provider without a
+ * renderer keeps what the worker did for a non-Slack body before the table:
+ * one Slack user-group pass, no picked members.
+ */
+async function renderInboundBody(
+  renderer: ExternalInboundProviderRenderer | null,
+  content: string,
+  context: ExternalInboundRenderContext,
+): Promise<ExternalInboundRendered> {
+  return renderer
+    ? renderer.render(content, context)
+    : { content: renderSlackUsergroupMentions(content, context.principalLabels), spans: [], mentionScanText: null };
+}
+
+/**
+ * Display-only structured mentions for members picked in the IM (Slack: `<@U…>`): an
  * `external_mention_facts` row per member, with where the bridge wrote that
  * member's label in the stored body (`span_start`, `span_end`) and the label
  * itself as `handle_at_send_time`, so Raft shows that place, and only that
@@ -479,20 +433,21 @@ async function renderProviderInboundBody(
  * to refuse the provider message. A member picked more than once gets one
  * fact, at the first place (one fact per message and member).
  */
-async function recordSlackInboundExternalMentionFacts(input: {
+async function recordInboundExternalMentionFacts(input: {
   executor: DatabaseExecutor;
   event: InboundEvent;
+  renderer: ExternalInboundProviderRenderer | null;
   messageId: string;
   /** The body as stored. */
   content: string;
-  spans: readonly SlackPickedMemberSpan[];
+  spans: readonly ExternalInboundMemberSpan[];
   botUserId: string | null;
   now: Date;
 }): Promise<void> {
-  const { executor, event } = input;
-  if (event.provider !== "slack") return;
-  const firstSpanByMember = new Map<string, SlackPickedMemberSpan>();
-  for (const span of slackPickedMemberSpansIn(input.content, input.spans)) {
+  const { executor, event, renderer } = input;
+  if (!renderer) return;
+  const firstSpanByMember = new Map<string, ExternalInboundMemberSpan>();
+  for (const span of pickedMemberSpansIn(input.content, input.spans)) {
     if (span.providerUserId === input.botUserId || firstSpanByMember.has(span.providerUserId)) continue;
     firstSpanByMember.set(span.providerUserId, span);
   }
@@ -503,7 +458,7 @@ async function recordSlackInboundExternalMentionFacts(input: {
     externalActorId: externalActorProjections.externalActorId,
     handles: externalActorProjections.handles,
   }).from(externalActorProjections).where(and(
-    eq(externalActorProjections.provider, "slack"),
+    eq(externalActorProjections.provider, event.provider),
     eq(externalActorProjections.appRegistrationId, event.appRegistrationId),
     eq(externalActorProjections.installId, event.installId),
     eq(externalActorProjections.workspaceId, event.workspaceId),
@@ -531,10 +486,10 @@ async function recordSlackInboundExternalMentionFacts(input: {
     )).orderBy(desc(externalAddressabilityProjections.memberRevision)).limit(1);
     if (!observed) continue;
     // The member is selected by projection id (explicit_projection); the
-    // resolver only needs a well-formed handle to go with it: the Slack handle
-    // when it is one, else the member ID (a member named by display name).
-    // What is stored is the label below, never this.
-    const resolverHandle = [slackMentionHandle(actor.externalActorId, actor), actor.externalActorId]
+    // resolver only needs a well-formed handle to go with it: the provider's
+    // (Slack: the Slack handle when it is one, else the member ID), else the
+    // member ID. What is stored is the label below, never this.
+    const resolverHandle = [renderer.memberResolverHandle(actor), actor.externalActorId]
       .find((candidate) => candidate && normalizeExternalHandle(candidate));
     if (!resolverHandle) continue;
     const resolution = await resolveExternalMentionFromDurableAuthority({
@@ -544,7 +499,7 @@ async function recordSlackInboundExternalMentionFacts(input: {
       raftPrincipalCollision: false,
       now: input.now,
       context: {
-        provider: "slack",
+        provider: event.provider,
         appRegistrationId: event.appRegistrationId,
         installId: event.installId,
         workspaceId: event.workspaceId,
@@ -616,10 +571,7 @@ async function resolveSlackAgentMentions(
   return [...resolved.values()].sort((left, right) => left.agentId.localeCompare(right.agentId));
 }
 
-// Every Slack-encoded entity: user/usergroup/channel mentions, links, specials.
-const SLACK_ANGLE_TOKEN = /<[^<>\r\n]*>/gu;
-
-type SlackPlainTextMentionTarget = {
+type PlainTextMentionTarget = {
   targetType: "user" | "agent";
   targetId: string;
   handle: string;
@@ -627,23 +579,39 @@ type SlackPlainTextMentionTarget = {
 
 /**
  * Typed `@name` text that names a Raft member (Agent or human) of the mention
- * scope. Slack sends typed text unchanged when the author does not pick from
+ * scope. An IM sends typed text unchanged when the author does not pick from
  * autocomplete — the only way to reach Raft-only humans, and Agents in
- * workspaces where Slack refuses the Agent usergroups. Slack's own `<…>`
- * tokens are removed first, so a picked Slack user or usergroup is never
+ * workspaces where Slack refuses the Agent usergroups. `scanText` is the
+ * provider renderer's mentionScanText: the provider's own mention tokens are
+ * already removed (Slack's `<…>`), so a picked member or user group is never
  * matched a second time by its label; a target reached both ways keeps one
  * row (unique mention index). Matching follows Raft free-text mentions (word
- * boundary, code spans ignored, CJK suffix rule). Slack handles are
+ * boundary, code spans ignored, CJK suffix rule). IM handles are often
  * lower-case, so a case-insensitive match is accepted when exactly one scope
  * member has that name; any name shared by two members stays text.
  */
-async function resolveSlackPlainTextMentions(
+async function resolveExternalPlainTextMentions(
   executor: DatabaseExecutor,
-  content: string,
+  scanText: string,
   scopeChannelIds: readonly string[],
-): Promise<SlackPlainTextMentionTarget[]> {
-  const tokens = extractRaftMentionHandles(content.replace(SLACK_ANGLE_TOKEN, " ")).slice(0, 50);
+  /**
+   * Places in `scanText` another reader already took (the name right after a Feishu bot @, peng #18186): a typed
+   * `@name` written only inside them is not read again; one written anywhere else still counts. The text itself is
+   * read as written, so Markdown and mention boundaries are those of the message.
+   */
+  takenRanges: ReadonlyArray<{ start: number; end: number }> = [],
+): Promise<PlainTextMentionTarget[]> {
+  const tokens = (takenRanges.length === 0
+    ? extractRaftMentionHandles(scanText)
+    // The same reader with where each `@handle` is written: a place inside a taken name is skipped, any other kept.
+    : [...new Set(extractRaftMentionHandlePlaces(scanText)
+      .filter((place) => !takenRanges.some((taken) => place.start < taken.end && place.end > taken.start))
+      .map((place) => place.handle))]
+  ).slice(0, 50);
   if (tokens.length === 0 || scopeChannelIds.length === 0) return [];
+  // A person by isChannelHuman's rule, as a picked usergroup is checked: on a
+  // joint face, its J members entering there (humanChannelJoinedIdsSql).
+  const member = await resolveHumanChannelMemberSql({ localChannelIds: scopeChannelIds }, executor);
   const [agentRows, humanRows] = await Promise.all([
     executor.select({ id: agents.id, name: agents.name })
       .from(channelAgents)
@@ -654,12 +622,14 @@ async function resolveSlackPlainTextMentions(
         isNull(agents.deletedAt),
       ))
       .where(inArray(channelAgents.channelId, [...scopeChannelIds])),
-    executor.select({ id: users.id, name: users.name })
-      .from(channelHumans)
-      .innerJoin(users, eq(users.id, channelHumans.userId))
-      .where(inArray(channelHumans.channelId, [...scopeChannelIds])),
+    executor.execute<{ id: string; name: string }>(sql`
+      SELECT DISTINCT u.id::text AS id, u.name
+      FROM channels scope_channel
+      CROSS JOIN LATERAL (${humanChannelJoinedIdsSql(member, { id: sql`scope_channel.id`, type: sql`scope_channel.type` })}) scope_member
+      JOIN users u ON u.id = scope_member.user_id
+      WHERE scope_channel.id IN (${sql.join(scopeChannelIds.map((id) => sql`${id}::uuid`), sql`, `)})`).then((result) => result.rows),
   ]);
-  const members = new Map<string, SlackPlainTextMentionTarget>();
+  const members = new Map<string, PlainTextMentionTarget>();
   for (const row of agentRows) {
     members.set(`agent:${row.id}`, { targetType: "agent", targetId: row.id, handle: row.name });
   }
@@ -667,7 +637,7 @@ async function resolveSlackPlainTextMentions(
     members.set(`user:${row.id}`, { targetType: "user", targetId: row.id, handle: row.name });
   }
   const index = (key: (name: string) => string) => {
-    const byName = new Map<string, SlackPlainTextMentionTarget | null>();
+    const byName = new Map<string, PlainTextMentionTarget | null>();
     for (const member of members.values()) {
       const name = key(member.handle);
       byName.set(name, byName.has(name) ? null : member);
@@ -676,7 +646,7 @@ async function resolveSlackPlainTextMentions(
   };
   const byName = index((name) => name);
   const byFoldedName = index((name) => name.toLocaleLowerCase("en-US"));
-  const resolved = new Map<string, SlackPlainTextMentionTarget>();
+  const resolved = new Map<string, PlainTextMentionTarget>();
   for (const token of tokens) {
     const exact = resolveRaftMentionHandle(token, (name) => byName.has(name));
     const member = exact
@@ -787,30 +757,33 @@ function parseNormalizedMessage(
     "providerThreadId",
   ];
   const isEdit = message.schema === INBOUND_EDIT_PAYLOAD_SCHEMA;
+  const isFeishuWithFiles = message.schema === INBOUND_PAYLOAD_SCHEMA_FEISHU_V2;
+  const isFeishu = message.schema === INBOUND_PAYLOAD_SCHEMA_FEISHU_V1 || isFeishuWithFiles;
   const isBotPresentation = message.schema === INBOUND_PAYLOAD_SCHEMA_V4;
   const fallbackAuthor = message.schema === INBOUND_PAYLOAD_SCHEMA_V3
     && (message.fallbackAuthor === "anonymous" || message.fallbackAuthor === "unresolved") ? message.fallbackAuthor : undefined;
   const sourceVerifiedEdit = isEdit && message.sourceVerifiedEdit === true;
   if (fallbackAuthor) commonKeys.push("fallbackAuthor");
   if (sourceVerifiedEdit) commonKeys.push("sourceVerifiedEdit");
+  if (isFeishu) commonKeys.push("raftAudience");
   if (isEdit) commonKeys.push("providerEditedTs");
   const expectedKeys = isBotPresentation
     ? [...commonKeys, "botPresentation", "providerAgentMentions", "providerFileIds", "schema"].sort()
     : message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isEdit
     ? [...commonKeys, "providerAgentMentions", "providerFileIds", "schema"].sort()
-    : message.schema === INBOUND_PAYLOAD_SCHEMA_V2
+    : message.schema === INBOUND_PAYLOAD_SCHEMA_V2 || isFeishuWithFiles
       ? [...commonKeys, "providerFileIds", "schema"].sort()
       : [...commonKeys, "schema"].sort();
   if (Object.keys(message).sort().join("\0") !== expectedKeys.join("\0")) return null;
   const providerFileIds = message.schema === INBOUND_PAYLOAD_SCHEMA_V2
-    || message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isBotPresentation || isEdit
+    || message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isBotPresentation || isEdit || isFeishuWithFiles
     ? message.providerFileIds
     : [];
   const providerAgentMentions = message.schema === INBOUND_PAYLOAD_SCHEMA_V3 || isBotPresentation || isEdit
     ? message.providerAgentMentions
     : [];
   if (
-    (message.schema !== INBOUND_PAYLOAD_SCHEMA_V1
+    (message.schema !== INBOUND_PAYLOAD_SCHEMA_V1 && !isFeishu
       && message.schema !== INBOUND_PAYLOAD_SCHEMA_V2
       && message.schema !== INBOUND_PAYLOAD_SCHEMA_V3 && !isBotPresentation && !isEdit)
     || (isEdit && (!parseSlackEditTimestamp(message.providerEditedTs)
@@ -820,13 +793,15 @@ function parseNormalizedMessage(
     || !(fallbackAuthor === "anonymous" || sourceVerifiedEdit ? message.externalActorId === "" : nonEmpty(message.externalActorId))
     || !nonEmpty(message.providerMessageId, 160)
     || !(message.providerThreadId === null || nonEmpty(message.providerThreadId, 160))
-    || !nonEmpty(message.content, 40_000)
+    || !nonEmpty(message.content, isFeishu ? FEISHU_NORMALIZED_CONTENT_MAX_CHARS : 40_000)
+    || (isFeishu && message.raftAudience !== "private" && message.raftAudience !== "channel" && message.raftAudience !== "unknown")
     || !nonEmpty(message.createdAt, 80)
     || !Number.isFinite(Date.parse(message.createdAt))
     || new Date(message.createdAt).toISOString() !== message.createdAt
     || (isBotPresentation && !parseBotPresentation(message.botPresentation))
     || !Array.isArray(providerFileIds)
     || (isEdit && providerFileIds.length !== 0)
+    || (isFeishuWithFiles && providerFileIds.length === 0)
     || providerFileIds.length > 10
     || providerFileIds.some((fileId) => !nonEmpty(fileId, 320))
     || new Set(providerFileIds).size !== providerFileIds.length
@@ -852,6 +827,17 @@ function parseNormalizedMessage(
     providerFileIds,
     providerAgentMentions,
   } as unknown as ParsedExternalInboundNormalizedMessage;
+}
+
+/** The `schema` a normalized payload names; null when it is not a JSON object naming one. */
+function normalizedPayloadSchema(plaintext: string): string | null {
+  try {
+    const value: unknown = JSON.parse(plaintext);
+    return value && typeof value === "object" && !Array.isArray(value)
+      && typeof (value as { schema?: unknown }).schema === "string" ? (value as { schema: string }).schema : null;
+  } catch {
+    return null;
+  }
 }
 
 function parseNormalizedReaction(
@@ -993,6 +979,12 @@ async function resolveTargetChannel(
   executor: DatabaseExecutor,
   event: InboundEvent,
   payload: ExternalInboundNormalizedMessageFields,
+  /**
+   * Feishu: the exact root link the thread placement chose (its pair and generation's accepted link, or a
+   * wait's stored choice). Only that receipt is locked and checked against the receipt scope; other
+   * receipts of the same provider message (another install's, an earlier pair's) are not consulted.
+   */
+  rootLinkId?: string,
 ): Promise<{
   channel: typeof channels.$inferSelect;
   canonicalRootMessageId: string | null;
@@ -1066,6 +1058,7 @@ async function resolveTargetChannel(
   }
 
   const rootLinks = await executor.select().from(externalMessageLinks).where(and(
+    rootLinkId ? eq(externalMessageLinks.id, rootLinkId) : undefined,
     eq(externalMessageLinks.providerMessageId, payload.providerThreadId),
     externalMessageReceiptScope(executor, { ...event, canonicalRaftChannelId: parentChannel.id }),
   )).for("update").limit(2);
@@ -1275,7 +1268,7 @@ export async function enqueueExternalInboundEvent(input: {
   normalizedPayloadDigest: string;
   encryptedPayload: string;
   envelopeKeyId: string;
-  payloadSchemaVersion?: 1 | 2 | 3 | 4;
+  payloadSchemaVersion?: 1 | 2 | 3 | 4 | 5;
   payloadExpiresAt: Date;
   receivedAt?: Date;
 }): Promise<{ event: InboundEvent; duplicate: boolean }> {
@@ -1289,12 +1282,15 @@ export async function enqueueExternalInboundEvent(input: {
     || !/^[0-9a-f]{64}$/.test(input.normalizedPayloadDigest)
     || !nonEmpty(input.encryptedPayload, 1_000_000)
     || !nonEmpty(input.envelopeKeyId, 320)
-    || (payloadSchemaVersion !== 1 && payloadSchemaVersion !== 2 && payloadSchemaVersion !== 3 && payloadSchemaVersion !== 4)
+    || (payloadSchemaVersion !== 1 && payloadSchemaVersion !== 2 && payloadSchemaVersion !== 3 && payloadSchemaVersion !== 4
+      && payloadSchemaVersion !== 5)
   ) throw new Error("External inbound sealed event admission is invalid");
   const authority = input.authority;
   if (
     !nonEmpty(authority.runtimeRevision)
     || (payloadSchemaVersion === 3 && authority.provider !== "slack")
+    // Feishu messages are always version 5, and only Feishu's are (the 0851 CHECK).
+    || ((payloadSchemaVersion === 5) !== (authority.provider === "feishu"))
     || !nonEmpty(authority.provider, 80)
     || !nonEmpty(authority.appRegistrationId)
     || !nonEmpty(authority.installId, 160)
@@ -1361,7 +1357,15 @@ export async function processExternalInboundEventOnce(input: {
   signal?: AbortSignal;
   /** Enabled only after all replicas can safely retain and order Slack events. */
   durableSlackMode?: boolean;
-  providerScope?: "slack" | "other";
+  /** The polling runtime backs off as one replica if any lane's database claim fails or is slow. */
+  onClaimPressure?(): void;
+  /**
+   * Which providers' events this call may claim. Feishu events are claimed
+   * only under `"feishu"`, by the Feishu bridge's own loop with its own
+   * decryptor and pair checks (design "飞书 bridge MVP" 4.1); every other
+   * scope (and none) leaves them alone.
+   */
+  providerScope?: "slack" | "other" | "feishu";
 }): Promise<ExternalInboundWorkerResult> {
   if (!input.dependencies) return { kind: "disabled" };
   if (!nonEmpty(input.leaseOwner, 160)) throw new Error("External inbound lease owner is invalid");
@@ -1370,12 +1374,15 @@ export async function processExternalInboundEventOnce(input: {
   const blockedRetryThreshold = new Date(claimAt.getTime() - INBOUND_BLOCKED_RETRY_MS);
 
   const durableSlack = input.durableSlackMode === true && input.providerScope !== "other";
+  const claimStarted = input.onClaimPressure ? performance.now() : undefined;
+  let claimFailed = false;
   let claimResult: InboundEvent | null | undefined;
   try {
     claimResult = await inboundTransaction(input.db, durableSlack, "claim", async (executor) => {
     const eligibleAt = sql<Date>`CASE
       WHEN ${externalInboundEvents.status} = 'processing' THEN ${externalInboundEvents.leaseExpiresAt}
       WHEN ${externalInboundEvents.outcomeReason} IS NULL THEN ${externalInboundEvents.receivedAt}
+      WHEN ${externalInboundEvents.outcomeReason} = ${FEISHU_THREAD_ROOT_WAITING} THEN ${externalInboundEvents.receivedAt}
       ELSE ${externalInboundEvents.updatedAt} + (${INBOUND_BLOCKED_RETRY_MS} * interval '1 millisecond')
     END`;
     const eligible = or(
@@ -1384,6 +1391,9 @@ export async function processExternalInboundEventOnce(input: {
         or(
           isNull(externalInboundEvents.outcomeReason),
           lte(externalInboundEvents.updatedAt, blockedRetryThreshold),
+          // A Feishu reply waiting for its thread root is claimable as soon as
+          // its wait is decided or past its deadline (feishuOrderedHead below).
+          eq(externalInboundEvents.outcomeReason, FEISHU_THREAD_ROOT_WAITING),
         ),
       ),
       and(
@@ -1400,14 +1410,20 @@ export async function processExternalInboundEventOnce(input: {
         AND prior.provider_conversation_id = ${externalInboundEvents.providerConversationId}
         AND prior.raft_channel_id = ${externalInboundEvents.raftChannelId}
         AND prior.status IN ('queued', 'processing')
+        AND NOT (prior.status = 'queued' AND prior.payload_schema_version = 3
+          AND prior.outcome_reason IS NOT DISTINCT FROM ${SLACK_REACTION_TARGET_WAITING})
         AND (prior.received_at, prior.id) < (${externalInboundEvents.receivedAt}, ${externalInboundEvents.id})
     ))`;
+    const feishuScope = input.providerScope === "feishu";
     const providerFilter = input.providerScope === "slack" ? eq(externalInboundEvents.provider, "slack")
-      : input.providerScope === "other" ? sql`${externalInboundEvents.provider} <> 'slack'` : undefined;
+      : feishuScope ? eq(externalInboundEvents.provider, "feishu")
+      : input.providerScope === "other" ? sql`${externalInboundEvents.provider} NOT IN ('slack', 'feishu')`
+      : sql`${externalInboundEvents.provider} <> 'feishu'`;
     const [candidate] = await executor.select().from(externalInboundEvents)
-      .where(and(eligible, providerFilter, input.durableSlackMode ? orderedSlackHead : undefined))
+      .where(and(eligible, providerFilter, input.durableSlackMode ? orderedSlackHead : undefined,
+        feishuScope ? feishuOrderedHead(claimAt) : undefined))
       .orderBy(asc(eligibleAt), asc(externalInboundEvents.receivedAt), asc(externalInboundEvents.id))
-      .for("update", input.durableSlackMode ? { skipLocked: true } : undefined).limit(1);
+      .for("update", input.durableSlackMode || feishuScope ? { skipLocked: true } : undefined).limit(1);
     if (!candidate) return null;
     const leaseGeneration = candidate.leaseGeneration + 1;
     const [claimed] = await executor.update(externalInboundEvents).set({
@@ -1424,7 +1440,12 @@ export async function processExternalInboundEventOnce(input: {
     if (error instanceof SlackIngressRolloutUnavailable && (error.reason === "paused" || error.reason === "not_enabled")) {
       return { kind: "disabled" };
     }
+    claimFailed = true;
     throw error;
+  } finally {
+    if (claimStarted !== undefined && (claimFailed || performance.now() - claimStarted >= SLOW_INBOUND_CLAIM_MS)) {
+      input.onClaimPressure?.();
+    }
   }
   const claim = claimResult;
   if (!claim) return { kind: "empty" };
@@ -1465,7 +1486,7 @@ export async function processExternalInboundEventOnce(input: {
       aad: {
         purpose: "external-inbound-normalized-event",
         aadVersion: 1,
-        schemaVersion: claim.payloadSchemaVersion as 1 | 2 | 3 | 4,
+        schemaVersion: claim.payloadSchemaVersion as 1 | 2 | 3 | 4 | 5,
         provider: claim.provider,
         environment: claim.environment,
         appRegistrationId: claim.appRegistrationId,
@@ -1489,16 +1510,35 @@ export async function processExternalInboundEventOnce(input: {
         "quarantined", "payload_invalid", claimAt, true);
       return { kind: "blocked", eventId: claim.id, reason: "payload_invalid" };
     }
+    if (claim.provider === "feishu" && error instanceof FeishuPayloadKeyUnavailable) {
+      // A key this replica does not hold yet (a rotation in progress): released and retried, never ended.
+      await releaseClaim(FEISHU_PAYLOAD_KEY_UNAVAILABLE);
+      return { kind: "blocked", eventId: claim.id, reason: FEISHU_PAYLOAD_KEY_UNAVAILABLE };
+    }
+    if (claim.provider === "feishu") {
+      // Tenny #72 0f23d968: a Feishu payload that does not open under a key held here is ended, not retried forever.
+      await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+        "quarantined", "payload_decrypt_failed", claimAt);
+      return { kind: "blocked", eventId: claim.id, reason: "payload_decrypt_failed" };
+    }
     await releaseClaim("payload_decrypt_failed");
     return { kind: "blocked", eventId: claim.id, reason: "payload_decrypt_failed" };
   }
-  const reactionPayload = claim.payloadSchemaVersion === 3
+  // A reaction: Slack's are version 3; a Feishu reaction is version 5 like every Feishu event, told from a
+  // Feishu message by its payload's schema.
+  const isReaction = claim.payloadSchemaVersion === 3
+    || (claim.payloadSchemaVersion === 5 && normalizedPayloadSchema(plaintext) === INBOUND_REACTION_PAYLOAD_SCHEMA);
+  const reactionPayload = isReaction
     ? parseNormalizedReaction(plaintext, claim.normalizedPayloadDigest)
     : null;
-  const payload = claim.payloadSchemaVersion === 3
+  const payload = isReaction
     ? null
     : parseNormalizedMessage(plaintext, claim.normalizedPayloadDigest);
+  const feishuMessage = payload?.schema === INBOUND_PAYLOAD_SCHEMA_FEISHU_V1 || payload?.schema === INBOUND_PAYLOAD_SCHEMA_FEISHU_V2;
   if ((claim.payloadSchemaVersion === 4 && claim.provider !== "slack")
+    || (claim.payloadSchemaVersion === 5 && !feishuMessage && !reactionPayload)
+    || (claim.payloadSchemaVersion !== 5 && feishuMessage)
+    || ((claim.payloadSchemaVersion === 5) !== (claim.provider === "feishu"))
     || (!payload && !reactionPayload)
     || (payload && (payload.schema === INBOUND_EDIT_PAYLOAD_SCHEMA) !== (claim.payloadSchemaVersion === 4))) {
     await terminalizeLeaseWithoutMessage(
@@ -1526,6 +1566,24 @@ export async function processExternalInboundEventOnce(input: {
   const operationMatchesPair = !operation || (frozen.provider === "slack"
     && (["provider", "environment", "workspaceId", "providerAuthorityId", "providerConversationId", "raftChannelId"] as const)
       .every((key) => operation[key] === frozen[key]));
+  if (!runtime && claim.provider === "feishu") {
+    // A Feishu pair that moved (new pair, reinstall, disconnect) ends its events; a paused one keeps them waiting.
+    const endedAt = input.dependencies.now?.() ?? currentDate();
+    const ended = await input.db.transaction(async (tx) => {
+      // The pair's rows before the event row (the commit's order).
+      if (await feishuInboundPairState(tx, claim, { lock: true }) !== "gone") return false;
+      const [event] = await tx.select().from(externalInboundEvents).where(and(
+        eq(externalInboundEvents.id, claim.id),
+        eq(externalInboundEvents.status, "processing"),
+        eq(externalInboundEvents.leaseOwner, input.leaseOwner),
+        eq(externalInboundEvents.leaseGeneration, claim.leaseGeneration),
+      )).for("update").limit(1);
+      if (!event) return false;
+      await endFeishuSharedEventForPairChange(tx, event, terminalEraseWithoutMessage(event, "revoked", FEISHU_BINDING_CHANGED, endedAt), endedAt);
+      return true;
+    });
+    if (ended) return { kind: "blocked", eventId: claim.id, reason: FEISHU_BINDING_CHANGED };
+  }
   if (!runtime || !sameAuthority(runtime, frozen) || !operationMatchesPair) {
     await releaseClaim("runtime_authority_inactive_or_mismatched");
     return { kind: "blocked", eventId: claim.id, reason: "runtime_authority_inactive_or_mismatched" };
@@ -1556,6 +1614,8 @@ export async function processExternalInboundEventOnce(input: {
     }
   }
 
+  // The event's provider renderer (body, picked members, typed `@name`, bot mention); none keeps the body as written.
+  const inboundRenderer = externalInboundProviderRenderer(frozen.provider);
   let providerMentionProfiles: readonly {
     providerUserId: string;
     displayName: string;
@@ -1610,16 +1670,56 @@ export async function processExternalInboundEventOnce(input: {
   }
 
   if (reactionPayload) {
-    const reactionAt = input.dependencies.now?.() ?? currentDate();
+    let reactionAt = input.dependencies.now?.() ?? currentDate();
+    // Why a Feishu reaction did not commit (null: the lease was lost).
+    let reactionBlock = null as "payload_expired_before_canonical_commit" | "feishu_pair_paused" | "invalid_commit_clock" | null;
     try {
       const applied = await inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (tx) => {
+        // A Feishu reaction commits like a Feishu message (peng #18216): the channel's conversion fence, then its
+        // pair (registration, install, binding) FOR SHARE, then the event row, so a pause, re-pair or disconnect
+        // either commits first and is seen here, or waits for this commit.
+        const feishu = claim.provider === "feishu";
+        if (feishu) await assertChannelWritableInTransaction(tx, claim.raftChannelId);
+        const feishuPair = feishu ? await feishuInboundPairState(tx, claim, { lock: true }) : null;
+        // The pair's epoch now (held FOR SHARE above): a pause and resume advance it, and the member listing is
+        // written for it.
+        const [lockedPair] = feishu
+          ? await tx.select({ bindingEpoch: externalChannelBindings.bindingEpoch }).from(externalChannelBindings)
+            .where(eq(externalChannelBindings.id, claim.bindingId)).limit(1)
+          : [];
         const [event] = await tx.select().from(externalInboundEvents).where(and(
           eq(externalInboundEvents.id, claim.id),
           eq(externalInboundEvents.status, "processing"),
           eq(externalInboundEvents.leaseOwner, input.leaseOwner),
           eq(externalInboundEvents.leaseGeneration, claim.leaseGeneration),
         )).for("update").limit(1);
+        if (event && inboundEventRowLockHookForTests) await inboundEventRowLockHookForTests();
+        if (feishu) {
+          // The clock read after the locks, as a Feishu message's commit reads it.
+          const fresh = input.dependencies?.now?.() ?? currentDate();
+          if (!validClock(fresh)) {
+            reactionBlock = "invalid_commit_clock";
+            return null;
+          }
+          reactionAt = fresh;
+        }
         if (!event || !event.leaseExpiresAt || event.leaseExpiresAt <= reactionAt) return null;
+        if (feishu) {
+          if (!event.payloadExpiresAt || event.payloadExpiresAt <= reactionAt) {
+            reactionBlock = "payload_expired_before_canonical_commit";
+            return null;
+          }
+          // A moved pair ends the reaction; a paused one keeps it waiting.
+          if (feishuPair === "gone") {
+            await endFeishuSharedEventForPairChange(tx, event,
+              terminalEraseWithoutMessage(event, "revoked", FEISHU_BINDING_CHANGED, reactionAt), reactionAt);
+            return { status: "pair_changed" as const, messageId: null, changed: false };
+          }
+          if (feishuPair === "paused") {
+            reactionBlock = "feishu_pair_paused";
+            return null;
+          }
+        }
         const result = await applyExternalReactionObservation({
           tx,
           inboundEventId: event.id,
@@ -1633,7 +1733,14 @@ export async function processExternalInboundEventOnce(input: {
           botUserId: reactionPayload.botUserId,
           operationAuthority: runtime.operationAuthority,
           now: reactionAt,
+          ...(lockedPair ? { memberBindingEpoch: lockedPair.bindingEpoch } : {}),
         });
+        if (result.outcome === "target_excluded") {
+          // Older raw workers already know how to settle a conclusively missing target.
+          await tx.update(externalInboundEvents).set({ ...terminalEraseWithoutMessage(event, "dead", "confirmed_thread_root_missing", reactionAt),
+            excludedReactionOrigin: result.reason }).where(eq(externalInboundEvents.id, event.id));
+          return { status: "excluded" as const, messageId: null, changed: false };
+        }
         if (result.outcome === "quarantined") {
           await tx.update(externalInboundEvents).set(terminalEraseWithoutMessage(
             event,
@@ -1649,9 +1756,17 @@ export async function processExternalInboundEventOnce(input: {
         return { status, messageId: result.raftMessageId, changed: result.changed };
       });
       if (!applied) {
-        await releaseClaim("reaction_commit_authority_lost");
-        return { kind: "blocked", eventId: claim.id, reason: "reaction_commit_authority_lost" };
+        if (reactionBlock === "payload_expired_before_canonical_commit") {
+          await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+            "dead", reactionBlock, reactionAt, false);
+          return { kind: "blocked", eventId: claim.id, reason: reactionBlock };
+        }
+        const reason = reactionBlock ?? "reaction_commit_authority_lost";
+        await releaseClaim(reason);
+        return { kind: "blocked", eventId: claim.id, reason };
       }
+      if (applied.status === "pair_changed") return { kind: "blocked", eventId: claim.id, reason: FEISHU_BINDING_CHANGED };
+      if (applied.status === "excluded") return { kind: "blocked", eventId: claim.id, reason: "reaction_target_excluded" };
       if (applied.status === "quarantined") {
         return { kind: "blocked", eventId: claim.id, reason: "reaction_event_order_conflict" };
       }
@@ -1679,6 +1794,15 @@ export async function processExternalInboundEventOnce(input: {
         console.warn("[SlackBridge] historical dependency discarded", { event: "server.slack_bridge.history.discarded",
           direction: "provider_inbound", operation: "reaction", bindingId: claim.bindingId, operationId: claim.id, reason: error.reason });
         return { kind: "blocked", eventId: claim.id, reason: error.reason };
+      }
+      if (error instanceof ReactionTargetWaiting) {
+        if (claim.provider === "feishu" && await feishuReactionTargetDropped(input.db, claim, reactionPayload.providerMessageId)) {
+          await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
+            "dead", FEISHU_REACTION_TARGET_DROPPED, reactionAt, false);
+          return { kind: "blocked", eventId: claim.id, reason: FEISHU_REACTION_TARGET_DROPPED };
+        }
+        await releaseClaim(SLACK_REACTION_TARGET_WAITING);
+        return { kind: "blocked", eventId: claim.id, reason: SLACK_REACTION_TARGET_WAITING };
       }
       await releaseClaim("reaction_commit_blocked");
       return { kind: "blocked", eventId: claim.id, reason: "reaction_commit_blocked" };
@@ -1761,12 +1885,16 @@ export async function processExternalInboundEventOnce(input: {
   // (Typed by assertion: the transaction's callback sets it, which narrowing doesn't see.)
   let committedContent = null as { messageId: string; content: string; previousContent: string | null } | null;
   try {
-    committed = await inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (executor): Promise<ExternalInboundWorkerResult | null> => {
+    committed = await withDiscoveredEnvelope(match => inboundTransaction(input.db, durableSlack && claim.provider === "slack", "settle", async (executor): Promise<ExternalInboundWorkerResult | null> => {
       // The conversion fence of the bound channel (its event row's channel
       // never changes), first: before the event row, the Slack authority rows
       // and the channel rows, as conversion takes its exclusive form of the
       // same advisory lock before the channel, binding and event rows.
       await assertChannelWritableInTransaction(executor, claim.raftChannelId);
+      // A Feishu event commits only into the pair it was handed off for (design 4.1): its registration,
+      // install and binding are held FOR SHARE until this commit, taken before the event row, in the order
+      // disconnect takes them before it ends shared events (registration, install, binding, then events).
+      const feishuPair = claim.provider === "feishu" ? await feishuInboundPairState(executor, claim, { lock: true }) : null;
       const [event] = await executor.select().from(externalInboundEvents).where(and(
         eq(externalInboundEvents.id, claim.id),
         eq(externalInboundEvents.status, "processing"),
@@ -1794,6 +1922,19 @@ export async function processExternalInboundEventOnce(input: {
         && !(input.durableSlackMode && event.provider === "slack"))) {
         commitBlockReason = "payload_expired_before_canonical_commit";
         return null;
+      }
+      // A moved Feishu pair ends the event; a paused one keeps it waiting.
+      if (feishuPair) {
+        const pair = feishuPair;
+        if (pair === "gone") {
+          await endFeishuSharedEventForPairChange(executor, event,
+            terminalEraseWithoutMessage(event, "revoked", FEISHU_BINDING_CHANGED, commitAt), commitAt);
+          return { kind: "blocked" as const, eventId: event.id, reason: FEISHU_BINDING_CHANGED };
+        }
+        if (pair === "paused") {
+          commitBlockReason = "feishu_pair_paused";
+          return null;
+        }
       }
 
       if (payload.sourceVerifiedEdit) {
@@ -1961,9 +2102,11 @@ export async function processExternalInboundEventOnce(input: {
         // Render group labels from the same scoped resolver used for new messages.
         const rendered = historicalEdit
           ? { content: payload.content, spans: [] }
-          : await renderProviderInboundBody(executor, event, payload.content, providerMentionProfiles, new Map(
-            providerAgentMentionHandles.map((mention) => [mention.providerUsergroupId, `@${mention.handle}`]),
-          ));
+          : await renderInboundBody(inboundRenderer, payload.content, {
+            executor, event, memberProfiles: providerMentionProfiles,
+            principalLabels: new Map(providerAgentMentionHandles.map((mention) => [mention.providerUsergroupId, `@${mention.handle}`])),
+            imMemberLabels: inboundImMemberLabels(executor, target.channel),
+          });
         const content = message.content.endsWith(ATTACHMENT_UNAVAILABLE_MARKER)
           ? appendAttachmentUnavailableMarker(rendered.content, event.provider) : rendered.content;
         await executor.update(externalMessageLinks).set({ lastProviderEditTs: payload.providerEditedTs!, updatedAt: commitAt })
@@ -1973,8 +2116,7 @@ export async function processExternalInboundEventOnce(input: {
         // Reply previews use updatedAt as their content revision. Consecutive
         // accepted edits may share a millisecond, so keep this field monotonic.
         const updatedAt = new Date(Math.max(commitAt.getTime(), message.updatedAt.getTime() + 1));
-        await updateMessageBody(executor, { content, searchText: content, updatedAt })
-          .where(eq(messages.id, message.id));
+        await editMessageBody(executor, message.id, { content, searchText: content, updatedAt }, undefined, match);
         committedContent = { messageId: message.id, content, previousContent: message.content };
         // RFC 082 §4.4: clients that were away replace it through sync (one
         // `message` change row, in this transaction).
@@ -1989,8 +2131,8 @@ export async function processExternalInboundEventOnce(input: {
         await executor.delete(externalMentionFacts).where(eq(externalMentionFacts.messageId, message.id));
         const [install] = await executor.select({ botUserId: externalAppInstalls.botUserId }).from(externalAppInstalls)
           .where(eq(externalAppInstalls.id, event.installId)).limit(1);
-        await recordSlackInboundExternalMentionFacts({
-          executor, event, messageId: message.id, content, spans: rendered.spans,
+        await recordInboundExternalMentionFacts({
+          executor, event, renderer: inboundRenderer, messageId: message.id, content, spans: rendered.spans,
           botUserId: install?.botUserId ?? null, now: commitAt,
         });
         return finish("committed");
@@ -2018,8 +2160,40 @@ export async function processExternalInboundEventOnce(input: {
         return { kind: status, eventId: event.id, messageId: existingLink.raftMessageId };
       }
 
-      const target = await resolveTargetChannel(executor, { ...event, ...runtime.operationAuthority }, payload);
+      // A Feishu reply (design 4.3; 0-A2): its parent channel locked first (as the root's own commit
+      // locks it before waking waiters), then placed by the root's accepted link in its own pair and
+      // generation: into that root's thread, top-level with the notice, or back to the queue to wait
+      // without holding anyone back.
+      let feishuPlacement: Exclude<FeishuReplyPlacement, { kind: "waiting" | "ended" }> | null = null;
+      if (event.provider === "feishu" && payload.providerThreadId) {
+        const parent = await resolveTargetChannel(executor, event, { ...payload, providerThreadId: null });
+        if (!parent) return null;
+        const placement = await decideFeishuReplyPlacement(executor, event, {
+          providerRootId: payload.providerThreadId,
+          parentChannelId: parent.channel.id,
+          at: commitAt,
+          terminal: (reason) => terminalEraseWithoutMessage(event, "revoked", reason, commitAt),
+        });
+        if (placement.kind === "waiting") {
+          return { kind: "blocked" as const, eventId: event.id, reason: FEISHU_THREAD_ROOT_WAITING };
+        }
+        if (placement.kind === "ended") return { kind: "blocked" as const, eventId: event.id, reason: placement.reason };
+        feishuPlacement = placement;
+      }
+      const target = await resolveTargetChannel(executor, { ...event, ...runtime.operationAuthority },
+        feishuPlacement?.kind === "top_level" ? { ...payload, providerThreadId: null } : payload,
+        feishuPlacement?.kind === "thread" ? feishuPlacement.rootLinkId : undefined);
       if (!target) return null;
+      // A reply going top-level late, received while the Raft channel was private, is not put before the
+      // wider audience a now-public channel has (read under the channel lock resolveTargetChannel holds):
+      // ended, as a pair change would end it (peng #72 95785420).
+      // With no audience sampled close to the callback's receipt (`unknown`), only a channel that is private
+      // now is narrow enough.
+      if (feishuPlacement?.kind === "top_level" && payload.raftAudience !== "channel" && target.channel.type !== "private") {
+        await endFeishuSharedEventForPairChange(executor, event,
+          terminalEraseWithoutMessage(event, "revoked", FEISHU_RAFT_AUDIENCE_WIDENED, commitAt), commitAt);
+        return { kind: "blocked" as const, eventId: event.id, reason: FEISHU_RAFT_AUDIENCE_WIDENED };
+      }
       // Joint commits store on the canonical channel/thread, which carries no
       // member rows of its own — facts fan out per active local projection
       // (each face's own channel id as sourceChannelId). Threads resolve
@@ -2083,18 +2257,26 @@ export async function processExternalInboundEventOnce(input: {
         providerAgentMentionHandles,
         mentionScopeChannelIds,
       );
-      const providerRendered = payload.fallbackAuthor
-        ? { content: payload.content, spans: [] as SlackPickedMemberSpan[] }
-        : await renderProviderInboundBody(
+      // A fallback author is always provisional (its body is stored as written, no picked members, no
+      // typed `@name` scan), so its body is not rendered at all (peng, 0-A1 #17768).
+      const rendered: ExternalInboundRendered = payload.fallbackAuthor
+        ? { content: payload.content, spans: [], mentionScanText: null }
+        : await renderInboundBody(inboundRenderer, payload.content, {
           executor,
           event,
-          payload.content,
-          providerMentionProfiles,
-          new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
+          memberProfiles: providerMentionProfiles,
+          principalLabels: new Map([...resolvedAgentMentions, ...resolvedHumanMentions].map((mention) => [
             mention.providerUsergroupId,
             mention.label,
           ])),
-        );
+          imMemberLabels: inboundImMemberLabels(executor, target.channel),
+        });
+      // A reply whose root never arrived opens with the provider's notice (design 4.3); its picked members'
+      // labels move with the text after it. It wakes nobody (design 4.3, peng #72): no typed `@name` is read.
+      const rootMissingNotice = feishuPlacement?.kind === "top_level" ? inboundRenderer?.threadRootMissingNotice ?? null : null;
+      const providerRendered: ExternalInboundRendered = rootMissingNotice
+        ? withLeadingLine(rendered, rootMissingNotice)
+        : rendered;
       const agentRenderedContent = providerRendered.content;
       const [sourceInstall] = await executor
         .select({ workspaceName: externalAppInstalls.workspaceName, botUserId: externalAppInstalls.botUserId, providerBotId: externalAppInstalls.providerBotId })
@@ -2132,8 +2314,11 @@ export async function processExternalInboundEventOnce(input: {
         eq(externalActorProjections.externalActorId, payload.externalActorId),
         runtime.operationAuthority ? undefined : eq(externalActorProjections.id, payload.projectionId),
         // #11844 revalidates the current Slack identity independently of its
-        // mutable display revision; preserve that behavior in both modes.
-        (event.provider === "slack" || runtime.operationAuthority) ? undefined : eq(externalActorProjections.projectionRevision, payload.actorProjectionRevision),
+        // mutable display revision; preserve that behavior in both modes. A
+        // Feishu name refreshed after the hand-off (a later message's
+        // mentions[].name) does not orphan the event either.
+        (event.provider === "slack" || event.provider === "feishu" || runtime.operationAuthority)
+          ? undefined : eq(externalActorProjections.projectionRevision, payload.actorProjectionRevision),
         eq(externalActorProjections.state, "active"), eq(externalActorProjections.deactivated, false),
       )).limit(2);
       let historicalProfile = false;
@@ -2231,9 +2416,6 @@ export async function processExternalInboundEventOnce(input: {
       // never notify a linked human or wake an agent — fail-closed by
       // omission (task #221, yezizp directive: match normal Raft mention
       // semantics, no fail-closed).
-      const mentionedProviderUserIds = provisionalProfile ? [] : [...new Set(
-        [...payload.content.matchAll(SLACK_NATIVE_USER_MENTION)].map((match) => match[1]!),
-      )].slice(0, 50);
 
       // Mention rows carry the sender's local-face coordinates, not the
       // canonical storage channel (mention-v6 contract): the inbound event
@@ -2256,42 +2438,77 @@ export async function processExternalInboundEventOnce(input: {
         handle: string;
         notifiableAtSend: boolean;
       }[] = [];
-      if (event.provider === "slack" && !provisionalProfile) {
-        for (const mention of await resolveSlackPlainTextMentions(
+      // A reply committed late, top-level (rootMissingNotice) wakes nobody, by the bot either (design 4.3, peng #72).
+      // A picked Slack user is a Slack identity, never a Raft one: even an
+      // installer's linked Slack account does not mint a Raft mention
+      // (yezizp, #wg-slack-bridge:54ae7275 msg d6f3bb0d). Raft people and
+      // Agents are reached through their managed usergroups or typed names.
+      // A mention of the bridge bot itself addresses the bound channel's
+      // agents — that is the only addressable Raft agent set a Slack user
+      // can mean. Agents are minted from the same scope set as humans, so
+      // every Joint face's agents get the mention on their own face.
+      const botUserId = !provisionalProfile && rootMissingNotice === null
+        && inboundRenderer?.nativeBotMentionWakesAgents(payload.content, sourceInstall?.botUserId ?? null, providerRendered)
+        ? sourceInstall?.botUserId ?? null
+        : null;
+      const mentionScanText = provisionalProfile ? null : providerRendered.mentionScanText;
+      const takenScanRanges: Array<{ start: number; end: number }> = [];
+      let botWokenAgentIds: string[] = [];
+      if (botUserId) {
+        const audienceAgentIds = new Set<string>();
+        for (const scopeChannelId of mentionScopeChannelIds) {
+          // The channel's own audience (getChannelAudienceAgentIds): an enabled #all's agents are the server's,
+          // not `channel_agents` rows (peng #17974).
+          for (const agentId of await getChannelAudienceAgentIds(executor, scopeChannelId)) audienceAgentIds.add(agentId);
+        }
+        // `@机器人 Kirby 帮我看下` wakes only Kirby: an Agent of that audience named right after the bot @
+        // (botMentionAgentNaming.ts for the exact rule; #botiverse-raft-IM-bridge:#81). A bare @, a name that is
+        // no Agent's, or one that is several Agents' wakes every Agent, as before.
+        botWokenAgentIds = [...audienceAgentIds];
+        const textsAfterBotMention = providerRendered.textsAfterBotMention ?? [];
+        if (textsAfterBotMention.length > 0 && audienceAgentIds.size > 0) {
+          const candidates = await executor.select({ id: agents.id, name: agents.name, displayName: agents.displayName })
+            .from(agents).where(inArray(agents.id, botWokenAgentIds));
+          const naming = agentsNamedAfterBotMention(textsAfterBotMention, candidates);
+          if (naming.kind === "named") {
+            botWokenAgentIds = botWokenAgentIds.filter((agentId) => naming.agentIds.includes(agentId));
+            // The name the bot @ took is read once: a typed `@name` written only there is skipped by the scan, so
+            // `@机器人 @Code Reviewer` is not also an Agent called Code; a typed `@name` anywhere else in the message
+            // still counts (peng #18186).
+            const starts = providerRendered.botMentionScanStarts ?? [];
+            if (starts.length === naming.consumed.length) {
+              naming.consumed.forEach((length, index) => {
+                if (length > 0) takenScanRanges.push({ start: starts[index]!, end: starts[index]! + length });
+              });
+            }
+          }
+          if (naming.kind === "ambiguous") {
+            console.info("[ExternalInbound] bot @ names more than one Agent; every channel Agent is woken", {
+              event: "server.external_inbound.bot_mention_agent_ambiguous",
+              provider: event.provider,
+              bindingId: event.bindingId,
+            });
+          }
+        }
+      }
+      if (mentionScanText !== null) {
+        for (const mention of await resolveExternalPlainTextMentions(
           executor,
-          payload.content,
+          mentionScanText,
           mentionScopeChannelIds,
+          takenScanRanges,
         )) {
           mentionTargetRows.push({ ...mention, notifiableAtSend: true });
         }
       }
-      if (event.provider === "slack" && mentionedProviderUserIds.length > 0) {
-        // A picked Slack user is a Slack identity, never a Raft one: even an
-        // installer's linked Slack account does not mint a Raft mention
-        // (yezizp, #wg-slack-bridge:54ae7275 msg d6f3bb0d). Raft people and
-        // Agents are reached through their managed usergroups or typed names.
-        // A mention of the bridge bot itself addresses the bound channel's
-        // agents — that is the only addressable Raft agent set a Slack user
-        // can mean. Agents are minted from the same scope set as humans, so
-        // every Joint face's agents get the mention on their own face.
-        if (sourceInstall?.botUserId && mentionedProviderUserIds.includes(sourceInstall.botUserId)) {
-          const mintedAgentIds = new Set<string>();
-          for (const scopeChannelId of mentionScopeChannelIds) {
-            const scopedAgents = await executor.select({ id: agents.id })
-              .from(channelAgents)
-              .innerJoin(agents, eq(agents.id, channelAgents.agentId))
-              .where(eq(channelAgents.channelId, scopeChannelId));
-            for (const agent of scopedAgents) {
-              if (mintedAgentIds.has(agent.id)) continue;
-              mintedAgentIds.add(agent.id);
-              mentionTargetRows.push({
-                targetType: "agent",
-                targetId: agent.id,
-                handle: sourceInstall.botUserId,
-                notifiableAtSend: true,
-              });
-            }
-          }
+      if (botUserId) {
+        for (const agentId of botWokenAgentIds) {
+          mentionTargetRows.push({
+            targetType: "agent",
+            targetId: agentId,
+            handle: botUserId,
+            notifiableAtSend: true,
+          });
         }
       }
 
@@ -2389,6 +2606,15 @@ export async function processExternalInboundEventOnce(input: {
         }
       }
 
+      // Count prior bot messages with an agent mention, including messages
+      // whose wake was suppressed. The current message and all mention rows
+      // remain visible; human notifications are unaffected.
+      const botWakeLimited = event.provider === "slack" && currentActor.actorKind === "bot"
+        && (mentionTargetRows.some(row => row.targetType === "agent") || resolvedAgentMentions.length > 0)
+        && await slackBotWakeIsLimited({ db: executor, projectionId: currentActor.id,
+          registrationId: operationAuthority.appRegistrationId, installId: operationAuthority.installId,
+          workspaceId: event.workspaceId, providerConversationId: event.providerConversationId,
+          bindingId: operationAuthority.bindingId, messageId: result.message.id, now: commitAt });
       if (mentionTargetRows.length > 0) {
         await executor.insert(messageMentions).values(
           mentionTargetRows.map((mentionTarget) => ({
@@ -2401,7 +2627,7 @@ export async function processExternalInboundEventOnce(input: {
             handleAtSendTime: mentionTarget.handle,
             source: "send_path" as const,
             confidence: "exact" as const,
-            notifiableAtSend: mentionTarget.notifiableAtSend,
+            notifiableAtSend: mentionTarget.notifiableAtSend && !(botWakeLimited && mentionTarget.targetType === "agent"),
           })),
         ).onConflictDoNothing();
       }
@@ -2416,16 +2642,17 @@ export async function processExternalInboundEventOnce(input: {
           handleAtSendTime: mention.handle,
           source: "send_path" as const,
           confidence: "exact" as const,
-          notifiableAtSend: true,
+          notifiableAtSend: !botWakeLimited,
         }))).onConflictDoNothing();
       }
       // A provisional, historical or fallback author's body is written without
       // picked members' labels, so it has no member facts. A duplicate keeps
       // the facts its first commit recorded.
       if (!provisionalProfile && result.kind === "created") {
-        await recordSlackInboundExternalMentionFacts({
+        await recordInboundExternalMentionFacts({
           executor,
           event,
+          renderer: inboundRenderer,
           messageId: result.message.id,
           content: result.message.content,
           spans: providerRendered.spans,
@@ -2454,6 +2681,11 @@ export async function processExternalInboundEventOnce(input: {
         updatedAt: commitAt,
       }).returning();
       if (!messageLink) throw new Error("External attachment message link was not created");
+      if (event.provider === "feishu") {
+        // This reply's wait result is delivered with it; replies waiting for this message as their root wake.
+        if (feishuPlacement) await markFeishuReplyDelivered(executor, feishuPlacement.waitId, commitAt);
+        await wakeFeishuRepliesWaitingFor(executor, event, payload.providerMessageId, commitAt);
+      }
       const storedFacts = attachmentFacts.filter((fact) => fact.state === "stored");
       if (storedFacts.length > 0) {
         const projectionIds = storedFacts.map((fact) => fact.attachmentProjectionId!);
@@ -2485,17 +2717,14 @@ export async function processExternalInboundEventOnce(input: {
           updatedAt: commitAt,
         }).where(inArray(externalAttachmentMessageFacts.id, unavailableFacts.map((fact) => fact.id)));
       }
-      // Count prior bot messages with an agent mention, including messages
-      // whose wake was suppressed. The current message and all mention rows
-      // remain visible; human notifications are unaffected.
-      const botWakeLimited = event.provider === "slack" && currentActor.actorKind === "bot"
-        && (mentionTargetRows.some(row => row.targetType === "agent") || resolvedAgentMentions.length > 0)
-        && await slackBotWakeIsLimited({ db: executor, projectionId: currentActor.id,
-          registrationId: operationAuthority.appRegistrationId, installId: operationAuthority.installId,
-          workspaceId: event.workspaceId, providerConversationId: event.providerConversationId,
-          bindingId: operationAuthority.bindingId, messageId: result.message.id, now: commitAt });
       await recordInboxFactsForPersistedMessages([result.message], {
-        suppressAgentDelivery: provisionalProfile || botWakeLimited,
+        // A Feishu reply committed late, top-level, is readable in the channel but wakes no Agent (design 4.3,
+        // peng #72): no Agent inbox fact, so the post-commit delivery reaches none.
+        suppressAgentDelivery: provisionalProfile || botWakeLimited || rootMissingNotice !== null,
+        // A Feishu message wakes only the Agents it mentions: the one a typed `@Agent名` uniquely names
+        // (design 4.3, peng #72 630b5fbe), or every channel Agent when it @s the app's bot (#81, as Slack):
+        // no other channel Agent gets a fact, so delivery starts none of them.
+        agentFactsOnlyForMentioned: event.provider === "feishu",
         executor,
         channel: target.channel,
         // resolveTargetChannel locks the permission-facing binding anchor,
@@ -2520,7 +2749,7 @@ export async function processExternalInboundEventOnce(input: {
           : botWakeLimited ? { outcomeReason: "provider_bot_wake_rate_limited" } : {}) })
         .where(eq(externalInboundEvents.id, event.id));
       return { kind: status, eventId: event.id, messageId: result.message.id };
-    });
+    }));
   } catch (error) {
     if (error instanceof ConfirmedHistoricalReceiptMissing) {
       await terminalizeLeaseWithoutMessage(input.db, claim, input.leaseOwner, claim.leaseGeneration,
@@ -2618,55 +2847,88 @@ export function createExternalInboundWorkerRuntime(input: {
   if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
     throw new Error("External inbound worker interval must be positive");
   }
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let running: Promise<unknown> | null = null;
   let controller: AbortController | null = null;
-  const tick = () => {
-    if (running) return;
+  let backoffWindowMs = 0;
+  let retryAt = 0;
+
+  function schedule(delayMs: number) {
+    if (timer !== null) clearClockTimeout(timer);
+    timer = setClockTimeout(() => {
+      // The relative timer admits the scheduled tick. retryAt also guards manual ticks.
+      retryAt = 0;
+      schedule(intervalMs);
+      tick();
+    }, delayMs) as ReturnType<typeof setTimeout>;
+    timer.unref?.();
+  }
+
+  function tick() {
+    const started = performance.now();
+    if (running || started < retryAt) return;
     const tickController = new AbortController();
     controller = tickController;
     const signal = tickController.signal;
+    let underPressure = false;
+    const onClaimPressure = () => { underPressure = true; };
     const rollout = input.slackRolloutDb
       ? readSlackIngressRollout(input.slackRolloutDb).then(state => state.mode)
       : Promise.resolve(input.durableSlackMode ? "verified_active" : "legacy");
     running = rollout.then(mode => {
       if (signal.aborted) return;
+      if (input.slackRolloutDb && performance.now() - started >= SLOW_INBOUND_CLAIM_MS) onClaimPressure();
+      const worker = { db: input.db, leaseOwner: input.leaseOwner, dependencies: input.dependencies, signal, onClaimPressure };
       if (mode === "legacy") {
-        // Preserve the landed worker's error/reporting behavior while disabled.
-        return processExternalInboundEventOnce({ db: input.db, leaseOwner: input.leaseOwner,
-          dependencies: input.dependencies, signal })
+        return processExternalInboundEventOnce(worker)
           .then(result => input.onResult?.(result))
           .catch((error: unknown) => { if (!signal.aborted) input.onError?.(error); });
       }
       const calls = [
-        ...(mode === "verified_active" ? Array.from({ length: 4 }, () => processExternalInboundEventOnce({ db: input.db,
-          leaseOwner: input.leaseOwner, dependencies: input.dependencies, signal,
-          durableSlackMode: true, providerScope: "slack" })) : []),
-        processExternalInboundEventOnce({ db: input.db, leaseOwner: input.leaseOwner,
-          dependencies: input.dependencies, signal, providerScope: "other" }),
+        ...(mode === "verified_active" ? Array.from({ length: 4 }, () => processExternalInboundEventOnce({
+          ...worker, durableSlackMode: true, providerScope: "slack" })) : []),
+        processExternalInboundEventOnce({ ...worker, providerScope: "other" }),
       ];
       // fanout-ok: at most four ordered Slack claims and one legacy-provider claim.
       return Promise.allSettled(calls).then(results => {
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          try { input.onResult?.(result.value); }
-          catch (error) { if (!signal.aborted) input.onError?.(error); }
-        } else if (!signal.aborted) input.onError?.(result.reason);
-      }
+        for (const result of results) {
+          if (result.status === "fulfilled") {
+            try { input.onResult?.(result.value); }
+            catch (error) { if (!signal.aborted) input.onError?.(error); }
+          } else if (!signal.aborted) input.onError?.(result.reason);
+        }
       });
-    }, (error: unknown) => { if (!signal.aborted) input.onError?.(error); })
-      .finally(() => { running = null; controller = null; });
-  };
+    }, (error: unknown) => {
+      onClaimPressure();
+      if (!signal.aborted) input.onError?.(error);
+    }).finally(() => {
+      running = null;
+      controller = null;
+      if (signal.aborted) return;
+      if (!underPressure) {
+        backoffWindowMs = 0;
+        retryAt = 0;
+        return;
+      }
+      // Count the whole batch once. Equal jitter disperses replicas even when they
+      // all hit the same pool timeout, and the first healthy round restores normal polling.
+      backoffWindowMs = Math.min(MAX_CLAIM_BACKOFF_WINDOW_MS, Math.max(INITIAL_CLAIM_BACKOFF_WINDOW_MS, backoffWindowMs * 2));
+      const delay = Math.max(intervalMs, Math.ceil(backoffWindowMs * (1 + currentRandomUnit()) / 2));
+      retryAt = performance.now() + delay;
+      if (timer !== null) schedule(delay);
+    });
+  }
   return {
     start() {
-      if (timer || !input.dependencies) return;
+      if (timer !== null || !input.dependencies) return;
+      schedule(intervalMs);
       tick();
-      timer = setClockInterval(tick, intervalMs) as ReturnType<typeof setInterval>;
-      timer.unref?.();
     },
     async stop() {
-      if (timer) clearClockInterval(timer);
+      if (timer !== null) clearClockTimeout(timer);
       timer = null;
+      retryAt = 0;
+      backoffWindowMs = 0;
       controller?.abort();
       await running?.catch(() => undefined);
     },
@@ -2676,3 +2938,4 @@ export function createExternalInboundWorkerRuntime(input: {
 
 /** Exposes target resolution (and its row-lock order) to the real-PostgreSQL lock-order test. */
 export const __resolveExternalInboundTargetForTests = resolveTargetChannel;
+export const __resolveSlackPlainTextMentionsForTests = resolveExternalPlainTextMentions;

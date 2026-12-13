@@ -1,4 +1,10 @@
-import type { AgentMessage } from "@botiverse/raft-shared";
+import {
+  agentMessageReferencesMessageId,
+  applyInboxMessageMutation,
+  normalizeAgentInboxPurgeFilter,
+  type AgentInboxPurgeFilter,
+  type AgentMessage,
+} from "@botiverse/raft-shared";
 import {
   partitionAcknowledgedMessages,
   partitionTargetScopedAcknowledgedMessages,
@@ -197,5 +203,43 @@ export class LocalAgentInboxes {
     const ids = new Set(channelIds.filter(id => typeof id === "string" && id.length > 0));
     if (ids.size === 0) return { removedCount: 0 };
     return this.retain(agentId, message => !ids.has(message.channel_id));
+  }
+
+  /** Agent ids on this replica whose volatile inbox holds a message referencing `messageId`. */
+  agentIdsReferencingMessage(messageId: string): string[] {
+    if (!messageId) return [];
+    const matched: string[] = [];
+    for (const [agentId, inbox] of this.entries) {
+      if (inbox.messages.some((message) => agentMessageReferencesMessageId(message, messageId))) {
+        matched.push(agentId);
+      }
+    }
+    return matched;
+  }
+
+  /** Apply a server-issued delete/edit filter to one agent's volatile inbox. */
+  applyMessageMutation(agentId: string, input: AgentInboxPurgeFilter): { removedCount: number; updatedCount: number } {
+    const filter = normalizeAgentInboxPurgeFilter(input);
+    if (filter.isEmpty) return { removedCount: 0, updatedCount: 0 };
+    const inbox = this.entries.get(agentId);
+    if (!inbox || inbox.messages.length === 0) return { removedCount: 0, updatedCount: 0 };
+    let removedCount = 0;
+    let updatedCount = 0;
+    const retained: AgentMessage[] = [];
+    for (const message of inbox.messages) {
+      const outcome = applyInboxMessageMutation(message, filter);
+      if (outcome.kind === "drop") {
+        removedCount += 1;
+        continue;
+      }
+      if (outcome.kind === "update") {
+        retained.push(outcome.message);
+        updatedCount += 1;
+        continue;
+      }
+      retained.push(message);
+    }
+    if (removedCount > 0 || updatedCount > 0) inbox.messages = retained;
+    return { removedCount, updatedCount };
   }
 }

@@ -1,5 +1,6 @@
-// Pure presentation helpers for composer voice dictation (#raft-feature-flag:#24).
+// Pure presentation helpers for composer voice dictation (#raft-feature-flag:#24, #36).
 import type { IntlShape } from "react-intl";
+import type { VoiceDictationQuotaWarningLevel } from "@botiverse/raft-shared/src/voiceDictationPolicy";
 import { getDesktopBridge } from "../../utils/desktopBridge";
 import {
   cachedDateTimeFormat,
@@ -7,20 +8,13 @@ import {
   detectBrowserTimeFormat,
 } from "../../utils/timeFormatting";
 import type { TimeFormatOptions } from "../../utils/timeFormatting";
-import type { VoiceDictationError, VoiceDictationQuota } from "./voiceDictationTransport";
-
-/** Minimum remaining permit count where the low-quota warning appears (v1). */
-const MIN_LOW_QUOTA_PERMITS = 5;
-/** Cap on the low-quota threshold so paid tiers (1200/day) warn near exhaustion, not at 120 permits (v1). */
-const MAX_LOW_QUOTA_PERMITS = 20;
-/** Minimum remaining seconds where the low-quota warning appears (v2, parity with 5 × 30 s). */
-const MIN_LOW_QUOTA_SECONDS = 150;
-/** Cap on the v2 low-quota threshold (10 min, parity with 20 × 30 s). */
-const MAX_LOW_QUOTA_SECONDS = 600;
-/** Degraded fail-open cap in seconds (180 s with used === 0); never warn as "almost used up". */
-const DEGRADED_FAIL_OPEN_CAP_SECONDS = 180;
-/** Fraction of daily limit considered nearly exhausted when smaller than the unit cap. */
-const LOW_QUOTA_FRACTION = 0.1;
+import type {
+  VoiceDictationDurationWarning,
+  VoiceDictationError,
+  VoiceDictationFallbackNotice,
+  VoiceDictationInfoNotice,
+  VoiceDictationQuota,
+} from "./voiceDictationTransport";
 
 /** Active mic circle diameter (px); the halo constants below keep their pixel geometry around it. */
 export const ACTIVE_MIC_DISC_PX = 28;
@@ -100,27 +94,16 @@ export function dictationHaloOpacity(audioLevel: number, reducedMotion: boolean)
 }
 
 /**
- * Whether to show the quiet low-quota banner: only when nearly exhausted
- * (remaining > 0 and <= ~10% of limit, bounded to [5, 20] permits on v1 or
- * [150, 600] seconds on v2). Zero remaining is surfaced by `quota_exceeded`.
+ * Whether to show the quiet low-quota banner based on server-authoritative
+ * `clientPolicy.quotaWarning` (#raft-feature-flag:#36). Zero remaining is
+ * surfaced as `quota_exceeded` instead of a low-quota warning.
  */
-export function isVoiceDictationQuotaLow(quota: VoiceDictationQuota | null): boolean {
+export function isVoiceDictationQuotaLow(
+  quota: VoiceDictationQuota | null,
+  quotaWarning: VoiceDictationQuotaWarningLevel = "none",
+): boolean {
   if (!quota || quota.limit <= 0 || quota.remaining <= 0) return false;
-  if (quota.unit === "seconds") {
-    if (quota.used === 0 && quota.remaining <= DEGRADED_FAIL_OPEN_CAP_SECONDS && quota.limit > quota.remaining) {
-      return false;
-    }
-    const threshold = Math.min(
-      MAX_LOW_QUOTA_SECONDS,
-      Math.max(MIN_LOW_QUOTA_SECONDS, Math.ceil(quota.limit * LOW_QUOTA_FRACTION)),
-    );
-    return quota.remaining <= threshold;
-  }
-  const threshold = Math.min(
-    MAX_LOW_QUOTA_PERMITS,
-    Math.max(MIN_LOW_QUOTA_PERMITS, Math.ceil(quota.limit * LOW_QUOTA_FRACTION)),
-  );
-  return quota.remaining <= threshold;
+  return quotaWarning === "low" || quotaWarning === "critical";
 }
 
 /** The calendar day after `dayKey` ("YYYY-MM-DD"; noon UTC so no zone or DST shifts it). */
@@ -230,6 +213,8 @@ export function voiceDictationErrorMessage(
       return formatMessage({ id: "message.composer.dictation.error.micUnsupported" });
     case "mic_ended":
       return formatMessage({ id: "message.composer.dictation.error.micEnded" });
+    case "mic_silent":
+      return formatMessage({ id: "message.composer.dictation.error.micSilent" });
     case "quota_exceeded": {
       const reset = formatDictationResetTime(error.quota?.resetsAt, resolveResetOptions(intl, options));
       if (!reset) {
@@ -259,13 +244,79 @@ export function voiceDictationErrorMessage(
       return formatMessage({ id: "message.composer.dictation.error.unavailable" });
     case "disabled":
       return formatMessage({ id: "message.composer.dictation.error.disabled" });
+    case "http_fallback_disabled":
     case "connection_lost":
       return formatMessage({ id: "message.composer.dictation.error.connectionLost" });
+    case "duration_exceeded":
+      return formatMessage({ id: "message.composer.dictation.error.durationExceeded" });
+    case "too_large":
+      return formatMessage({ id: "message.composer.dictation.error.tooLarge" });
+    case "timeout":
+      return formatMessage({ id: "message.composer.dictation.error.timeout" });
     case "invalid_request":
     case "failed":
     default:
       return formatMessage({ id: "message.composer.dictation.error.failed" });
   }
+}
+
+/**
+ * Format retained weak-network recording duration for Kirby's State B retry
+ * banner (`Math.max(1, Math.ceil(durationMs / 1000))` seconds; #wg-live:#50):
+ * - `< 60 s`: `{seconds} 秒` / `{seconds} s`
+ * - `>= 60 s`: `{minutes} 分 {remSeconds} 秒` (or `{minutes} 分`) / `{minutes} min {remSeconds} s` (or `{minutes} min`)
+ */
+export function formatDictationFallbackDuration(
+  durationMs: number,
+  intl: Pick<IntlShape, "formatMessage">,
+): string {
+  const safeMs = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 0;
+  const totalSeconds = Math.max(1, Math.ceil(safeMs / 1000));
+  if (totalSeconds < 60) {
+    return intl.formatMessage(
+      { id: "message.composer.dictation.fallback.durationSeconds" },
+      { seconds: totalSeconds },
+    );
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const remSeconds = totalSeconds % 60;
+  if (remSeconds === 0) {
+    return intl.formatMessage(
+      { id: "message.composer.dictation.fallback.durationMinutes" },
+      { minutes },
+    );
+  }
+  return intl.formatMessage(
+    { id: "message.composer.dictation.fallback.durationMinutesSeconds" },
+    { minutes, seconds: remSeconds },
+  );
+}
+
+/** Build Kirby's State B warning banner body for a failed HTTP fallback upload. */
+export function voiceDictationFallbackFailedMessage(
+  durationMs: number,
+  intl: Pick<IntlShape, "formatMessage">,
+): string {
+  return intl.formatMessage(
+    { id: "message.composer.dictation.fallback.failed" },
+    { duration: formatDictationFallbackDuration(durationMs, intl) },
+  );
+}
+
+/** Build Kirby's final-60s remaining duration countdown label (#wg-live:#46). */
+export function voiceDictationDurationWarningMessage(
+  warning: VoiceDictationDurationWarning,
+  intl: Pick<IntlShape, "formatMessage">,
+): string {
+  const seconds = Math.max(1, Math.ceil(warning.remainingSeconds));
+  return intl.formatMessage(
+    {
+      id: warning.capReason === "quota"
+        ? "message.composer.dictation.durationCountdown.quota"
+        : "message.composer.dictation.durationCountdown.session",
+    },
+    { seconds },
+  );
 }
 
 /** Build the low-quota warning sentence once `isVoiceDictationQuotaLow(quota)` holds. */
@@ -337,5 +388,25 @@ export function voiceDictationQuotaExhaustedTooltip(
         : "message.composer.dictation.quotaExhaustedTooltip",
     },
     { time: reset.time },
+  );
+}
+
+/** Whether any synchronous banner takes precedence over the post-dictation feedback popover. */
+export function hasVoiceDictationBanner(props: {
+  error: VoiceDictationError | null;
+  infoNotice?: VoiceDictationInfoNotice | null;
+  lowQuota: VoiceDictationQuota | null;
+  durationWarning?: VoiceDictationDurationWarning | null;
+  fallbackNotice?: VoiceDictationFallbackNotice | null;
+  autoLearnFirstUseNotice?: boolean;
+  onDismissAutoLearnFirstUseNotice?: () => void;
+}): boolean {
+  return Boolean(
+    props.error
+    || props.fallbackNotice
+    || props.durationWarning
+    || props.infoNotice
+    || props.lowQuota
+    || (props.autoLearnFirstUseNotice && props.onDismissAutoLearnFirstUseNotice),
   );
 }

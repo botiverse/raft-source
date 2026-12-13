@@ -88,6 +88,7 @@ function mergeListedRows(
     const waitingSince = earlierWaitingSince(server.waitingSince, row.waitingSince);
     const own = {
       ...(row.attentionHint ? { attentionHint: row.attentionHint } : {}),
+      ...(row.openCardHints ? { openCardHints: row.openCardHints } : {}),
       ...(row.nonMemberMention ? { nonMemberMention: true as const } : {}),
       ...(waitingSince ? { waitingSince } : {}),
     };
@@ -98,6 +99,7 @@ function mergeListedRows(
       unread: server.unread + after,
       mentions: Math.max(server.mentions ?? 0, row.mentions ?? 0),
       latestSender: row.latestSender,
+      previewMessageId: row.previewMessageId,
       preview: row.preview,
       previewTruncated: row.previewTruncated,
       latestAt: row.latestAt,

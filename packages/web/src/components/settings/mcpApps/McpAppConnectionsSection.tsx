@@ -1,8 +1,10 @@
 import { Plus } from "lucide-react";
 import { Button, ListRowGroup } from "@botiverse/raft-ui";
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useImperativeHandle, useMemo, useRef, useState } from "react";
+import type { Ref } from "react";
 import { useIntl } from "react-intl";
 import api from "../../../api/client";
+import type { McpAppReasonStep } from "../../../features/apps/mcpAppStatusReason";
 import { useAuthStore } from "../../../store/authStore";
 import ConfirmDialog from "../../ConfirmDialog";
 import Banner from "../../ui/Banner";
@@ -11,8 +13,9 @@ import { McpConnectionForm } from "./McpConnectionForm";
 import type { McpConnectionFormValues } from "./McpConnectionForm";
 import { connectionDisplayName, McpConnectionRow } from "./McpConnectionRow";
 import { McpAccountColumnHeads, McpAccountRow } from "./McpAccountRow";
-import { MCP_ACCOUNTS_CONTAINER_CLASS, MCP_ACCOUNT_ROWS_CLASS, mcpAccountKind, mcpAccountLabel, mcpAccountOwnerName } from "./mcpAccountView";
+import { MCP_ACCOUNTS_CONTAINER_CLASS, MCP_ACCOUNT_ROWS_CLASS, mcpAccountKind, mcpAccountLabel, mcpAccountOwnerName, mcpConnectAccountApp } from "./mcpAccountView";
 import { McpAccountEditAgentsDialog } from "./McpAccountEditAgentsDialog";
+import type { McpAccountSteps } from "./mcpAccountSteps";
 import { McpConnectAccountDialog } from "./McpConnectAccountDialog";
 import { McpDefaultChangeDialog } from "./McpDefaultChangeDialog";
 import { mcpDefaultFollowers } from "./mcpAccountAgentRows";
@@ -20,10 +23,11 @@ import { mcpAppOAuthClientSettings } from "./managedMcpOAuthClient";
 import type { McpConnectAccountRequest } from "./McpConnectAccountDialog";
 import { McpMembersCanConnectRow } from "./McpMembersCanConnectRow";
 import { McpOAuthWaitingBanner } from "./McpOAuthWaitingBanner";
+import { mcpOAuthBlockedMessages, mcpOAuthWaitingMessage } from "./mcpOAuthBlocked";
 import { deleteMcpConnection, ensureMcpAppEnabled, fetchMcpAccountAgents } from "./mcpAccountsApi";
-import { mcpAppErrorMessage } from "./mcpAppApi";
-import type { McpAppAccountAgent, McpAppView, McpConnectionView, McpDefaultImpact } from "./mcpAppApi";
-import { reauthStartBody, useMcpOAuthSignIn } from "./useMcpOAuthSignIn";
+import { mcpAppErrorMessage, mcpOAuthRegistrationRefused } from "./mcpAppApi";
+import type { McpAccountKind, McpAppAccountAgent, McpAppView, McpConnectionView, McpDefaultImpact } from "./mcpAppApi";
+import { reauthStartBody, useMcpOAuthDesktopHandoff, useMcpOAuthSignIn } from "./useMcpOAuthSignIn";
 import type { McpOAuthOutcome } from "./useMcpOAuthSignIn";
 
 /** Rethrows a failed request as its explained message, for ConfirmDialog to show. */
@@ -45,16 +49,23 @@ function explained(error: unknown, formatMessage: Parameters<typeof mcpAppErrorM
  * `GET /mcp/apps/:id/account-agents`, then `PUT /mcp/apps/:id/default`; #proj-apps:#121), Revoke for
  * a member's own account, and "Members can connect their own account". With the flag off it is
  * today's Connections list, unchanged.
+ *
+ * The details' top notice starts its step here (`stepsRef`, McpAccountSteps): Sign in opens Connect account with the
+ * team's account chosen (an API-key App's Add key, and the list without the flag, the add form), Sign in again signs
+ * the default team account in again, or the only account that ran out.
  */
 export function McpAppConnectionsSection({
   view,
   canManage,
   onReload,
+  stepsRef,
 }: {
   view: McpAppView;
   canManage: boolean;
   /** Re-read the App (connections, default, catalogue) after a change. */
   onReload: () => Promise<void>;
+  /** The details' top notice's step, started from here (McpAccountSteps). */
+  stepsRef?: Ref<McpAccountSteps>;
 }) {
   const { formatMessage } = useIntl();
   const [adding, setAdding] = useState(false);
@@ -67,6 +78,8 @@ export function McpAppConnectionsSection({
   const [editTarget, setEditTarget] = useState<McpConnectionView | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<McpConnectionView | null>(null);
   const [connecting, setConnecting] = useState(false);
+  /** Whose account Connect account starts on: the admin's own, or the team's from the details' notice. */
+  const [connectKind, setConnectKind] = useState<McpAccountKind>("personal");
   /** Make default / Remove default, asked with the Agents that follow the default now. */
   const [defaultChange, setDefaultChange] = useState<{ mode: "make" | "remove"; connection: McpConnectionView; followers: McpAppAccountAgent[] } | null>(null);
   /** A new shared account's Agents without the App: turned on once its sign-in connects. */
@@ -110,9 +123,13 @@ export function McpAppConnectionsSection({
     }
     void onReload();
   }, [formatMessage, onReload, view.id]);
+  const [refusedMessage, setRefusedMessage] = useState<string | null>(null);
   const handleOAuthStartError = useCallback((startError: unknown) => {
     pendingEnableRef.current = [];
-    setError(mcpAppErrorMessage(startError, formatMessage));
+    const message = mcpAppErrorMessage(startError, formatMessage);
+    setError(message);
+    // Which message is the provider refusing automatic registration: the Connect dialog offers a registered client on it.
+    setRefusedMessage(mcpOAuthRegistrationRefused(startError) ? message : null);
     void onReload();
   }, [formatMessage, onReload]);
   const handleOAuthLateResult = useCallback(() => {
@@ -122,10 +139,16 @@ export function McpAppConnectionsSection({
     start: startOAuth,
     cancel: cancelOAuth,
     openSignInPage,
-    blockedUrl: oauthBlockedUrl,
+    blocked: oauthBlocked,
     waiting: oauthWaiting,
+    inBrowser: oauthInBrowser,
     starting: oauthStarting,
   } = useMcpOAuthSignIn({ appId: view.id, onOutcome: handleOAuthOutcome, onStartError: handleOAuthStartError, onLateResult: handleOAuthLateResult });
+  // Raft Desktop: an OAuth form (a name, a client) would be thrown away, so its place says to go on in the web app.
+  const handoff = useMcpOAuthDesktopHandoff(view.id);
+  const desktopHandoff = (testId: string) => handoff ? (
+    <McpOAuthWaitingBanner blocked={handoff.blocked} inBrowser={false} onOpenSignInPage={handoff.open} onCancel={handleCancelForm} data-testid={testId} />
+  ) : null;
 
   const handleStartAdd = useCallback(() => {
     setAdding(true);
@@ -141,6 +164,7 @@ export function McpAppConnectionsSection({
   const handleOpenConnect = useCallback(() => {
     setError("");
     setRenewing(null);
+    setConnectKind("personal");
     // An API-key App has only shared accounts: straight to the add form.
     if (authKind === "oauth") setConnecting(true);
     else setAdding(true);
@@ -218,6 +242,34 @@ export function McpAppConnectionsSection({
     setRenewing(connection);
     setError("");
   }, []);
+
+  // The top notice's step, through the same flows as the rows and Connect account (#proj-workspace:#507).
+  const startStep = useCallback((step: McpAppReasonStep): boolean => {
+    if (busy || oauthStarting || oauthWaiting || adding || renewing !== null || connecting) return false;
+    if (step === "signInAgain") {
+      // As a row's Sign in again: a team account that ran out (the default first, else the only one), else the
+      // admin's own; never another member's.
+      const expired = view.connections.filter((connection) => connection.authKind === "oauth" && connection.status === "expired");
+      const team = expired.filter((connection) => mcpAccountKind(connection) === "shared");
+      const own = expired.filter((connection) => mcpAccountKind(connection) === "personal" && viewerUserId !== null && connection.owner?.userId === viewerUserId);
+      const target = team.find((connection) => connection.id === view.defaultConnectionId)
+        ?? (team.length === 1 ? team[0] : team.length === 0 && own.length === 1 ? own[0] : undefined);
+      if (!target) return false;
+      handleRenew(target);
+      return true;
+    }
+    if (accountsUi && authKind === "oauth") {
+      // Connect account, the team's account chosen: what the notice says is missing.
+      setError("");
+      setConnectKind("shared");
+      setConnecting(true);
+      return true;
+    }
+    // The add form opens under the rows, with no dialog to take focus: the caller brings Accounts into view.
+    handleStartAdd();
+    return false;
+  }, [accountsUi, adding, authKind, busy, connecting, handleRenew, handleStartAdd, oauthStarting, oauthWaiting, renewing, view.connections, view.defaultConnectionId, viewerUserId]);
+  useImperativeHandle(stepsRef, () => ({ start: startStep }), [startStep]);
 
   const handleReplaceKey = useCallback(async (values: McpConnectionFormValues) => {
     if (!renewing) return;
@@ -355,7 +407,7 @@ export function McpAppConnectionsSection({
   const defaultConnection = view.connections.find((connection) => connection.isServerDefault);
   const hasDefault = defaultConnection !== undefined;
   // Replace key / OAuth client under a row, and the add form: the same in both layouts.
-  const replaceForm = (connection: McpConnectionView) => (
+  const replaceForm = (connection: McpConnectionView) => (connection.authKind === "oauth" ? desktopHandoff("mcp-connection-form-replace-desktop") : null) ?? (
     <McpConnectionForm
       mode="replace"
       title={formatMessage({ id: connection.authKind === "oauth" ? "settings.mcpApp.oauthClient.label" : "settings.mcpApp.connections.replaceKey" })}
@@ -374,7 +426,7 @@ export function McpAppConnectionsSection({
       onCancel={handleCancelForm}
     />
   );
-  const addForm = (
+  const addForm = (authKind === "oauth" ? desktopHandoff("mcp-connection-form-add-desktop") : null) ?? (
     <McpConnectionForm
       mode="add"
       authKind={authKind}
@@ -401,7 +453,6 @@ export function McpAppConnectionsSection({
         <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-2">
           <p className="min-w-0 flex-1 basis-60 text-caption text-foreground-muted" data-testid="mcp-accounts-intro">{formatMessage({ id: "settings.mcpApp.accounts.intro" })}</p>
           <Button type="button" size="md" variant="outline" onClick={handleOpenConnect} disabled={oauthWaiting || adding} data-testid="mcp-account-connect">
-            <Plus size={13} />
             {formatMessage({ id: "settings.mcpApp.accounts.connect" })}
           </Button>
         </div>
@@ -435,7 +486,7 @@ export function McpAppConnectionsSection({
           </ListRowGroup>
         ) : null}
         {oauthWaiting && !connecting ? (
-          <McpOAuthWaitingBanner blockedUrl={oauthBlockedUrl} onOpenSignInPage={openSignInPage} onCancel={cancelOAuth} data-testid="mcp-connections-oauth-waiting" />
+          <McpOAuthWaitingBanner blocked={oauthBlocked} inBrowser={oauthInBrowser} onOpenSignInPage={openSignInPage} onCancel={cancelOAuth} data-testid="mcp-connections-oauth-waiting" />
         ) : null}
         {adding ? addForm : null}
         {/* Personal accounts are OAuth only (G10): an API-key App has no members' accounts to allow. */}
@@ -445,13 +496,17 @@ export function McpAppConnectionsSection({
           <McpConnectAccountDialog
             appId={view.id}
             appName={appName}
+            app={mcpConnectAccountApp(view)}
             canConnectShared={canManage}
+            initialKind={connectKind}
             currentDefault={defaultConnection ? mcpAccountLabel(defaultConnection, unnamed) : null}
             clientSettings={clientSettings}
             error={error}
+            registrationRefused={refusedMessage !== null && refusedMessage === error}
             starting={oauthStarting}
             waiting={oauthWaiting}
-            blockedUrl={oauthBlockedUrl}
+            blocked={oauthBlocked}
+            inBrowser={oauthInBrowser}
             onOpenSignInPage={openSignInPage}
             onCancelSignIn={handleCancelSignIn}
             onConnect={handleConnect}
@@ -582,18 +637,18 @@ export function McpAppConnectionsSection({
           data-testid="mcp-connections-oauth-waiting"
           actions={(
             <>
-              {oauthBlockedUrl ? (
+              {oauthBlocked ? (
                 <Button type="button" size="md" variant="primary" onClick={openSignInPage} data-testid="mcp-connections-open-sign-in">
-                  {formatMessage({ id: "settings.mcpApp.connections.openSignInPage" })}
+                  {formatMessage({ id: mcpOAuthBlockedMessages(oauthBlocked).action })}
                 </Button>
               ) : null}
               <Button type="button" size="md" variant="outline" onClick={cancelOAuth} data-testid="mcp-connections-cancel-sign-in">
-                {formatMessage({ id: "settings.mcpApp.connections.cancelSignIn" })}
+                {formatMessage({ id: oauthBlocked ? mcpOAuthBlockedMessages(oauthBlocked).dismiss : "settings.mcpApp.connections.cancelSignIn" })}
               </Button>
             </>
           )}
         >
-          {formatMessage({ id: oauthBlockedUrl ? "settings.mcpApp.connections.popupBlocked" : "settings.mcpApp.connections.waitingForSignIn" })}
+          {formatMessage({ id: mcpOAuthWaitingMessage(oauthBlocked, oauthInBrowser, "settings.mcpApp.connections.waitingForSignIn") })}
         </Banner>
       ) : null}
       {adding ? (

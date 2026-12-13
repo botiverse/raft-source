@@ -9,6 +9,7 @@ import { useIntl } from "react-intl";
 import SectionHeader from "../../../components/ui/SectionHeader";
 import { PendingInviteRow } from "../../../components/settings/PendingInviteRow";
 import type { PendingInvite } from "../shared/inviteRecords";
+import { isPrimaryUnavailableError } from "../../../api/primaryUnavailable";
 
 export function InvitesSection() {
   const { formatMessage } = useIntl();
@@ -47,8 +48,10 @@ export function InvitesSection() {
     try {
       await api.delete(`/servers/${serverId}/invites/${inviteId}`);
       await loadInvites();
-    } catch {
-      // Ignore
+    } catch (err) {
+      // The database outage is not a revocation: the dialog stays open and
+      // says it is unconfirmed (#proj-deploy:#50). Anything else: ignored, as before.
+      if (isPrimaryUnavailableError(err)) throw err;
     }
   }, [loadInvites, serverId]);
 
@@ -94,6 +97,7 @@ export function InvitesSection() {
           message={formatMessage({ id: "settings.invites.confirmMessage" }, { email: revokeTarget.invitedEmail })}
           confirmLabel={formatMessage({ id: "settings.invites.confirmLabel" })}
           loadingLabel={formatMessage({ id: "settings.invites.revoking" })}
+          outageCopy="revoke"
           onConfirm={handleConfirmRevoke}
           onClose={handleCloseRevoke}
         />

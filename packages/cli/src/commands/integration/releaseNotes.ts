@@ -104,7 +104,7 @@ export const integrationAppReleaseNoteAddCommand = defineCommand(
     options: [
       { flags: "--client <key>", description: "App client key / OAuth client_id" },
       { flags: "--title <text>", description: `One line, at most ${APP_RELEASE_NOTE_TITLE_MAX_CHARS} characters` },
-      { flags: "--body <text>", description: `What changed, plain text or light Markdown, at most ${APP_RELEASE_NOTE_BODY_MAX_CHARS} characters` },
+      { flags: "--body <text>", mayHoldLines: true, description: `What changed, plain text or light Markdown, at most ${APP_RELEASE_NOTE_BODY_MAX_CHARS} characters` },
       { flags: "--body-file <path>", description: "Read the body from this UTF-8 file instead of --body" },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],

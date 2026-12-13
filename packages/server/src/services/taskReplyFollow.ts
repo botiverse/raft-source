@@ -17,8 +17,13 @@ import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 import { evaluateFeatureFlag } from "./featureFlagService";
 
-/** Outside any transaction (the flag read uses its own connection when the cache misses). */
-async function taskReplyHumanNoFollowEnabled(serverId: string): Promise<boolean> {
+/**
+ * Whether task_reply_human_no_follow_v0 is on for `serverId`. Outside any
+ * transaction (the flag read uses its own connection when the cache misses).
+ * Also read by the agent task reply's `notFollowingWriters`
+ * (taskReplyNotFollowingWriters.ts).
+ */
+export async function taskReplyHumanNoFollowEnabled(serverId: string): Promise<boolean> {
   try {
     const [enabled] = await cachedServerFlagAnswers([serverId], TASK_REPLY_HUMAN_NO_FOLLOW_FEATURE_FLAG_KEY, async () => [
       (await evaluateFeatureFlag({ key: TASK_REPLY_HUMAN_NO_FOLLOW_FEATURE_FLAG_KEY, serverId })).enabled === true,

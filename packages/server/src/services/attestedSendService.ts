@@ -10,11 +10,13 @@ import {
   inboxNotificationFacts,
   messageMentions,
   messages,
+  servers,
   users,
 } from "../db/schema";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import { isWorkerLaunchId } from "@botiverse/raft-shared";
 import { HISTORY_ONLY_SYSTEM_SUBTYPES } from "./systemMessageBornReadRegistry";
+import { isLiveAgentRow, isLiveUserRow } from "./agentAccountMarks";
 
 export type AttestedSendEventType = "gate_triggered" | "continue" | "silence" | "e1_exempt";
 export type AttestedSendTargetType = "channel" | "dm" | "thread";
@@ -138,6 +140,7 @@ export type AgentAttentionMessageOptions = FreshnessMessageRangeOptions;
 function messageAnchorConditions(channelId: string, options?: FreshnessMessageAnchorOptions) {
   const conditions = [
     eq(messages.channelId, channelId),
+    isNull(messages.deletedAt),
     not(and(
       eq(messages.messageType, "system"),
       eq(messages.countsUnread, false),
@@ -404,6 +407,7 @@ function agentAttentionConditions(
   options?: AgentAttentionMessageOptions,
 ) {
   const conditions = [
+    isNull(messages.deletedAt),
     eq(inboxNotificationFacts.receiverType, "agent" as const),
     eq(inboxNotificationFacts.receiverId, agentId),
     eq(inboxNotificationFacts.sourceChannelId, channelId),
@@ -633,6 +637,10 @@ export async function getThreadParentMessage(channelId: string): Promise<{
   seq: number;
   messageId: string;
   senderName: string | null;
+  /** As an agent reads the sender's type: `human` or `agent`; null for any other sender (Raft itself, someone outside Raft). */
+  senderType: "human" | "agent" | null;
+  /** `true` when `senderName` is not a live account's own handle (isLiveUserRow / isLiveAgentRow): never written as one. */
+  senderNoCurrentHandle?: true;
   createdAt: Date | null;
   content: string;
 } | null> {
@@ -643,8 +651,15 @@ export async function getThreadParentMessage(channelId: string): Promise<{
       parentSeq: messages.seq,
       content: messages.content,
       createdAt: messages.createdAt,
+      senderType: messages.senderType,
+      messageType: messages.messageType,
+      userId: users.id,
       userName: users.name,
+      userRetiredAt: users.retiredAt,
+      agentId: agents.id,
       agentName: agents.name,
+      agentDeletedAt: agents.deletedAt,
+      agentServerDeletedAt: servers.deletedAt,
     })
     .from(channels)
     .innerJoin(messages, eq(messages.id, channels.parentMessageId))
@@ -655,16 +670,26 @@ export async function getThreadParentMessage(channelId: string): Promise<{
     // field as thread-clustered send UNKNOWNs while DMs pass (task #41).
     .leftJoin(users, and(eq(messages.senderType, "user"), sql`${users.id}::text = ${messages.senderId}`))
     .leftJoin(agents, and(eq(messages.senderType, "agent"), sql`${agents.id}::text = ${messages.senderId}`))
+    // The agent's own server: closed, its agents are not live (isLiveAgentRow).
+    .leftJoin(servers, eq(servers.id, agents.serverId))
     .where(and(
       eq(channels.id, channelId),
       eq(channels.type, "thread"),
     ))
     .limit(1);
   if (!row?.parentMessageId || row.parentSeq <= 0) return null;
+  // The name and its mark together: a handle only for an account found live.
+  const accountSender = row.messageType !== "system" && (row.senderType === "user" || row.senderType === "agent");
+  const live = row.senderType === "user"
+    ? isLiveUserRow(row.userId ? { name: row.userName, retiredAt: row.userRetiredAt } : null)
+    : isLiveAgentRow(row.agentId ? { deletedAt: row.agentDeletedAt, serverDeletedAt: row.agentServerDeletedAt } : null);
+  const senderName = row.userName ?? row.agentName ?? null;
   return {
     seq: row.parentSeq,
     messageId: row.parentMessageId,
-    senderName: row.userName ?? row.agentName ?? null,
+    senderName,
+    senderType: !accountSender ? null : row.senderType === "user" ? "human" : "agent",
+    ...(accountSender && senderName !== null && !live && { senderNoCurrentHandle: true as const }),
     createdAt: row.createdAt,
     content: row.content ?? "",
   };

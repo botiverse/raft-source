@@ -5,6 +5,7 @@ import ExperimentalBadge from "../ui/ExperimentalBadge";
 import {
   APP_NOTIFICATION_EVENT_GROUPS,
   APP_NOTIFICATION_GROUPS,
+  standardWebhookSecret,
 } from "@botiverse/raft-shared";
 import type {
   AppNotificationEvent,
@@ -162,7 +163,7 @@ export function AppNotificationPermissionPicker({
       </Card> : null}
       {section !== "groups" ? APP_NOTIFICATION_GROUPS.filter((group) => selectedGroups.has(group)).map((group) => {
         const events = ALL_EVENTS.filter((event) => APP_NOTIFICATION_EVENT_GROUPS[event][0] === group);
-        // Write grants (agent_reminder_write) carry no events.
+        // Write grants (agent_reminder_write, bot_tasks) and server_admins carry no events.
         if (events.length === 0) return null;
         return (
           <details key={group} open>
@@ -238,35 +239,9 @@ export function DeveloperAppPermissions({ clientId, value, onChange, state, load
           </TableBody>
         </Table>
       </Card>
-      {state?.pending_revision ? (
-        <Banner intent="warning" density="sm" live={false}>{formatMessage({ id: "settings.connectedApps.appNotifications.revisionPendingReview" }, { revision: state.pending_revision.revision })}</Banner>
-      ) : null}
-      {state?.source_installation ? (
-        <Card className="stack-y-3 p-4" data-testid="app-notifications-source-installation">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.appNotifications.sourceInstallation" })}</div>
-            <Badge
-              appearance="soft"
-              variant={!state.source_installation.enabled
-                ? "muted"
-                : state.source_installation.status === "suspended"
-                  ? "warning"
-                  : "success"}
-            >
-              {formatMessage({ id: !state.source_installation.enabled
-                ? "settings.connectedApps.appNotifications.sourceDisabled"
-                : state.source_installation.status === "suspended"
-                  ? "settings.connectedApps.appNotifications.sourceSuspended"
-                  : "settings.connectedApps.appNotifications.sourceActive" })}
-            </Badge>
-          </div>
-          <label className="block">
-            <span className="mb-1.5 block text-footnote font-semibold text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.installationId" })}</span>
-            <Input readOnly value={state.source_installation.installation_id} onFocus={selectInputOnFocus}
-              className="w-full font-mono text-mono-code" />
-          </label>
-        </Card>
-      ) : null}
+      {/* What waits for review, then its installation on its own Server (an App built here's tabs show the two apart). */}
+      <DeveloperAppPermissionsPending state={state} />
+      <DeveloperAppSourceInstallation state={state} />
     </section>
   );
 }
@@ -322,7 +297,8 @@ export function DeveloperAppNotifications({
   const [secretState, setSecretState] = useState<{
     clientId: string;
     value: string;
-    copied: boolean;
+    /** Which of the two forms of the secret was copied last. */
+    copied: "raft" | "standard" | null;
   } | null>(null);
   const endpoint = endpointDraft?.clientId === clientId && endpointDraft.sourceEndpoint === sourceEndpoint
     ? endpointDraft.value
@@ -369,7 +345,7 @@ export function DeveloperAppNotifications({
         try {
           const { data } = await api.put(`/integrations/clients/${clientId}/app-notifications/webhook`, { endpointUrl: endpoint });
           // Shown until dismissed; a save that rotates nothing keeps it.
-          if (data?.signing_secret) setSecretState({ clientId, value: data.signing_secret, copied: false });
+          if (data?.signing_secret) setSecretState({ clientId, value: data.signing_secret, copied: null });
           stored = {
             ...state,
             webhook: {
@@ -424,7 +400,7 @@ export function DeveloperAppNotifications({
     onError("");
     try {
       const { data } = await withSecondFactorStepUp(() => api.post(`/integrations/clients/${clientId}/app-notifications/webhook/rotate-secret`), "secret");
-      setSecretState({ clientId, value: data.signing_secret, copied: false });
+      setSecretState({ clientId, value: data.signing_secret, copied: null });
       await refresh();
     } catch (error: unknown) {
       if (isSecondFactorStepUpCancelled(error)) return;
@@ -456,17 +432,19 @@ export function DeveloperAppNotifications({
     });
   }, [clientId, sourceEndpoint]);
 
-  const copySecret = useCallback(async () => {
+  const copySecret = useCallback(async (form: "raft" | "standard") => {
     if (!signingSecret) return;
     try {
-      await navigator.clipboard.writeText(signingSecret);
+      await navigator.clipboard.writeText(form === "standard" ? standardWebhookSecret(signingSecret) : signingSecret);
       setSecretState((current) => current?.clientId === clientId
-        ? { ...current, copied: true }
+        ? { ...current, copied: form }
         : current);
     } catch (error: unknown) {
       onError(apiErrorMessage(error, formatMessage({ id: "settings.connectedApps.appNotifications.failedCopySecret" })));
     }
   }, [clientId, formatMessage, onError, signingSecret]);
+  const copyRaftSecret = useCallback(() => void copySecret("raft"), [copySecret]);
+  const copyStandardSecret = useCallback(() => void copySecret("standard"), [copySecret]);
 
   const showConfiguration = checked && !!clientId;
   // Save shows while there is something it can save: the endpoint of a checked
@@ -558,8 +536,18 @@ export function DeveloperAppNotifications({
               />
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center" data-testid="app-notifications-secret-value">
                 <code className="min-w-0 flex-1 break-all rounded-control border border-line-hairline bg-layer-code px-3 py-2 font-mono text-mono-code text-foreground">{signingSecret}</code>
-                <Button type="button" size="md" onClick={copySecret}>
-                  {secretState?.copied ? <Check size={16} /> : <Copy size={16} />} {secretState?.copied ? formatMessage({ id: "settings.connectedApps.appNotifications.copied" }) : formatMessage({ id: "settings.connectedApps.appNotifications.copy" })}
+                <Button type="button" size="md" onClick={copyRaftSecret} aria-label={secretState?.copied === "raft" ? undefined : formatMessage({ id: "settings.connectedApps.appNotifications.copySigningSecretLabel" })}>
+                  {secretState?.copied === "raft" ? <Check size={16} /> : <Copy size={16} />} {secretState?.copied === "raft" ? formatMessage({ id: "settings.connectedApps.appNotifications.copied" }) : formatMessage({ id: "settings.connectedApps.appNotifications.copy" })}
+                </Button>
+              </div>
+              {/* The same key for Standard Webhooks libraries (the webhook-* headers): whsec_ + base64 of the secret. */}
+              <div className="text-footnote text-foreground" data-testid="app-notifications-secret-standard-label">
+                {formatMessage({ id: "settings.connectedApps.appNotifications.standardWebhooksSecret" })}
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center" data-testid="app-notifications-secret-standard">
+                <code className="min-w-0 flex-1 break-all rounded-control border border-line-hairline bg-layer-code px-3 py-2 font-mono text-mono-code text-foreground">{standardWebhookSecret(signingSecret)}</code>
+                <Button type="button" size="md" onClick={copyStandardSecret} aria-label={secretState?.copied === "standard" ? undefined : formatMessage({ id: "settings.connectedApps.appNotifications.copyStandardSecretLabel" })}>
+                  {secretState?.copied === "standard" ? <Check size={16} /> : <Copy size={16} />} {secretState?.copied === "standard" ? formatMessage({ id: "settings.connectedApps.appNotifications.copied" }) : formatMessage({ id: "settings.connectedApps.appNotifications.copy" })}
                 </Button>
               </div>
               </div>
@@ -623,6 +611,45 @@ export function DeveloperAppNotifications({
       ) : null}
     </section>
   );
+}
+
+/** A permissions update waiting for review, if one is. */
+export function DeveloperAppPermissionsPending({ state }: { state: AppNotificationsDeveloperState | null }) {
+  const { formatMessage } = useIntl();
+  return state?.pending_revision ? (
+    <Banner intent="warning" density="sm" live={false}>{formatMessage({ id: "settings.connectedApps.appNotifications.revisionPendingReview" }, { revision: state.pending_revision.revision })}</Banner>
+  ) : null;
+}
+
+/** The App's installation on its own Server, with its installation ID, if it has one. */
+export function DeveloperAppSourceInstallation({ state }: { state: AppNotificationsDeveloperState | null }) {
+  const { formatMessage } = useIntl();
+  return state?.source_installation ? (
+    <Card className="stack-y-3 p-4" data-testid="app-notifications-source-installation">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "settings.connectedApps.appNotifications.sourceInstallation" })}</div>
+        <Badge
+          appearance="soft"
+          variant={!state.source_installation.enabled
+            ? "muted"
+            : state.source_installation.status === "suspended"
+              ? "warning"
+              : "success"}
+        >
+          {formatMessage({ id: !state.source_installation.enabled
+            ? "settings.connectedApps.appNotifications.sourceDisabled"
+            : state.source_installation.status === "suspended"
+              ? "settings.connectedApps.appNotifications.sourceSuspended"
+              : "settings.connectedApps.appNotifications.sourceActive" })}
+        </Badge>
+      </div>
+      <label className="block">
+        <span className="mb-1.5 block text-footnote font-semibold text-foreground-muted">{formatMessage({ id: "settings.connectedApps.appNotifications.installationId" })}</span>
+        <Input readOnly value={state.source_installation.installation_id} onFocus={selectInputOnFocus}
+          className="w-full font-mono text-mono-code" />
+      </label>
+    </Card>
+  ) : null;
 }
 
 function ScopeChips({ values, empty }: { values: readonly string[]; empty: string }) {

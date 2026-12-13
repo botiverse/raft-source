@@ -1,11 +1,14 @@
-import type { AppInstallationBotChangedData, AppInstallationBotState } from "@botiverse/raft-shared";
+import { timingSafeEqual } from "node:crypto";
+import { APP_NAME_MAX_LENGTH, APP_SERVER_ADMINS_GROUP, type AppInstallationBotChangedData, type AppInstallationBotState, type AppNotificationGroup } from "@botiverse/raft-shared";
 import { and, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 
 import { getAppUrl } from "../config/appUrl";
 import { agentConfigValues, recordAgentConfigChange } from "./agentConfigChangeEvents";
 import { releaseDeletedAgentTaskClaims } from "./agentService";
+import { listAgentJointAudienceChannelIds, type AgentJointInvalidation } from "./actorUpdatedBroadcastService";
 import {
   agentCredentials,
+  agentHandleAliases,
   agents,
   appBotBindings,
   oauthClientInstalls,
@@ -16,18 +19,23 @@ import {
 } from "../db/schema";
 import type { DatabaseExecutor } from "../db/index";
 import { getDb } from "../db/index";
+import { afterAmbientCommit } from "../db/ambientTransaction";
+import { broadcastAgentCredentialRevocation } from "../replicaRouter";
 import {
   MANAGED_APP_BOT_CAPABILITIES,
   mintAgentCredential,
   type AgentCapability,
 } from "./agentCredentialService";
 import { emitAgentsRemovedFromDirectory, emitAppInstallationNotificationEvent } from "./appNotificationDeliveryService";
-import { appAgentDirectoryIdsAmong } from "./appOutboundProjectionService";
+import { computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
+import { APP_SERVER_ADMIN_ROLES, appAgentDirectoryIdsAmong, deriveAppMemberRef, parseAppMemberRef } from "./appOutboundProjectionService";
 import { type AppSubject, resolveAppSubjectToUserId } from "./appSubjectService";
 import { recordIntegrationAuditEvent } from "./integrationAuditService";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { createFixedWindowCounter, type FixedWindowAdmission } from "./fixedWindowRateLimit";
-import { handleKeyColumns, isAssistantReservedAgentHandle } from "./principalHandleService";
+import { agentHandleHeldAsAlias } from "./agentHandleAliases";
+import { handleKeyColumns, isAssistantReservedAgentHandle, lockServerPrincipalHandles } from "./principalHandleService";
+import { sanitizeOneLineName } from "./oneLineName";
 
 // ─── Design-v3 contract ───────────────────────────────────────────────────────
 // One App has at most one live Bot per installation; the binding (not the
@@ -38,7 +46,9 @@ import { handleKeyColumns, isAssistantReservedAgentHandle } from "./principalHan
 // Handle derivation: the stable client-id-derived short handle of the owning
 // App (e.g. "my-slack-app" from OAuth client "my-slack-app"). It is not the
 // Raft-visible agent name — that stays display-name-driven and may collide.
-// The binding.handle is what lifecycle/reattach uses.
+// The binding.handle is what lifecycle/reattach uses. Both the handle and the
+// display name follow the App when its client id or name changes
+// (appBotIdentitySync.ts, #proj-apps:#160).
 // ────────────────────────────────────────────────────────────────────────────
 
 export type AppBotState = "active" | "disabled" | "uninstalled";
@@ -206,6 +216,15 @@ export async function createManagedAppBot(
     throw new AppBotHandleConflictError(handle, "reserved for personal assistants");
   }
 
+  // The Server's handle lock, as every other handle write takes it: a
+  // concurrent agent create or bot handle move can't take it meanwhile.
+  await lockServerPrincipalHandles(executor, input.serverId);
+  // Another live agent's earlier handle (agentHandleAliases.ts) still reaches
+  // that agent, so a new bot may not take it: `@old` would land on this one.
+  if (await agentHandleHeldAsAlias(executor, input.serverId, handle)) {
+    throw new AppBotHandleConflictError(handle, "an earlier handle of another agent");
+  }
+
   // Handle conflict: any non-managed agent already holding this handle is a
   // hard failure — the binding handle is the App's stable client-id-derived
   // identity and must not silently adopt or suffix.
@@ -230,7 +249,10 @@ export async function createManagedAppBot(
       name: handle,
       // Derived from the client id, not chosen: compared with new handles, held in no unique index.
       ...handleKeyColumns(handle, { exempt: true }),
-      displayName: client.name,
+      // The App's name, made one line of visible text (oneLineName.ts), the rule every agent's display name
+      // follows: an App named before the rule could still carry a hidden character, and no one is here to ask.
+      // (A display name someone types is refused instead: agentRouteRefusals.agentDisplayNameOneLineRefusal.)
+      displayName: sanitizeOneLineName(client.name, APP_NAME_MAX_LENGTH) ?? handle,
       // The bot's avatar IS its App's logo (agentService.syncAppBotAvatarsToLogo
       // keeps it so on every logo write); set here at insert time.
       avatarUrl: client.logoUrl,
@@ -693,6 +715,12 @@ export interface UninstalledManagedAppBotEffects {
    * (taskMutationBroadcast.broadcastTasksUpdated).
    */
   releasedTaskIds: string[];
+  /**
+   * The joint rooms on other servers that saw the Bot, read before it was
+   * marked deleted: the caller sends them `actor:invalidated` after its commit
+   * (emitAgentInvalidatedToJointRooms). Empty when no Bot was bound.
+   */
+  jointInvalidations: AgentJointInvalidation[];
 }
 
 /** Permanently unbind the Bot (install deleted / explicit uninstall). */
@@ -715,21 +743,29 @@ export async function uninstallManagedAppBot(
     ))
     .returning({ agentId: appBotBindings.agentId });
   if (row) {
+    // Read while it is still live, as an archived agent's is before its memberships go.
+    const [bot] = await executor.select({ serverId: agents.serverId, assistantOwnerUserId: agents.assistantOwnerUserId })
+      .from(agents).where(eq(agents.id, row.agentId)).limit(1);
+    const channelIds = bot ? await listAgentJointAudienceChannelIds(executor, { id: row.agentId, ...bot }) : [];
+    const jointInvalidations = channelIds.length > 0 ? [{ agentId: row.agentId, channelIds }] : [];
     // Keep the agent row for history/attribution; mark it deleted so it no
     // longer counts or is usable.
     await executor
       .update(agents)
       .set({ deletedAt: now, updatedAt: now })
       .where(eq(agents.id, row.agentId));
+    // Its earlier handles stop reaching it and are free again on this Server
+    // (agentHandleAliases.ts; every read also joins the live agent).
+    await executor.delete(agentHandleAliases).where(eq(agentHandleAliases.agentId, row.agentId));
     await revokeManagedAppBotCredentials(executor, input.installId, "bot_uninstalled", now);
     // Every caller deletes the installation next: its own queued delivery is
     // suppressed at send, so the other installations on its Server get it.
     await emitAgentsRemovedFromDirectory({ listedBefore, reason: "deleted", occurredAt: now }, executor);
     // Its claims go with it, as a deleted agent's do: otherwise its tasks stay
     // claimed by a deleted agent nobody can unclaim.
-    return { releasedTaskIds: await releaseDeletedAgentTaskClaims(executor, row.agentId, now) };
+    return { releasedTaskIds: await releaseDeletedAgentTaskClaims(executor, row.agentId, now), jointInvalidations };
   }
-  return { releasedTaskIds: [] };
+  return { releasedTaskIds: [], jointInvalidations: [] };
 }
 
 /** Revoke all live credentials for a managed bot's agent(s). */
@@ -745,13 +781,20 @@ async function revokeManagedAppBotCredentials(
     .where(eq(appBotBindings.installId, installId));
   if (bindings.length === 0) return;
   const agentIds = bindings.map((b) => b.agentId);
-  await executor
+  const revoked = await executor
     .update(agentCredentials)
     .set({ revokedAt: now, revokedReason: reason })
     .where(and(
       inArray(agentCredentials.agentId, agentIds),
       isNull(agentCredentials.revokedAt),
-    ));
+    ))
+    .returning({ agentId: agentCredentials.agentId });
+  // Every disable / uninstall path reaches here inside its caller's
+  // transaction: once that commits, end the bot's cached agent auth on every
+  // task (#proj-deploy:#47), not at the cache's 30 s bound.
+  for (const agentId of new Set(revoked.map((row) => row.agentId))) {
+    afterAmbientCommit(`agent-credential-revocation:${agentId}`, () => void broadcastAgentCredentialRevocation(agentId));
+  }
 }
 
 /** Read the live binding for an install, if any. */
@@ -1044,11 +1087,89 @@ export async function resolveAppBotHandleDmPeer(input: {
 }
 
 /**
+ * What an App Bot's `dm:member:<member_ref>` (agentWritableTarget,
+ * #proj-apps:#139, Tenny) names, decided before anything is sent:
+ *
+ * - null: the caller is not a live App Bot speaking with its App's own key
+ *   (liveAppBot). The send answers it as any target it cannot resolve.
+ * - `not_granted`: the Bot's installation does not hold the `server_admins`
+ *   group now (the App declares it and an admin of this Server approved it).
+ *   Decided before the ref is read, so it is the same for every ref and says
+ *   nothing about anyone.
+ * - otherwise the installation, and the person or null. The person only when
+ *   the ref is the `member_ref` this installation's
+ *   `GET /api/app-installation/members` (and `/server`) gives for someone who
+ *   holds owner or admin on the Bot's Server now, with an account that is not
+ *   retired. Everything else is null, alike: a malformed ref, a ref nobody
+ *   has, another installation's or another App's ref, an ex-admin, an
+ *   ordinary member, a guest, someone who left, a retired account.
+ *
+ * A `member_ref` is a one-way HMAC (deriveAppMemberRef), so the ref is
+ * matched against the refs of the Server's current owners and admins only:
+ * nobody else can ever be named this way. Only the current key version's
+ * refs match.
+ */
+/**
+ * Whether the caller is a live App Bot speaking with its App's own key
+ * (liveAppBot) whose installation holds `group` now: the App declares it and
+ * an admin of this Server approved it, as an installation token's groups are
+ * checked (computeEffectiveAppOutboundAuthority). False for everyone else,
+ * including an agent, or a key a person issued for the Bot's agent.
+ */
+export async function appBotHoldsGroup(input: {
+  serverId: string;
+  agentId: string;
+  credentialId: string | undefined;
+}, group: AppNotificationGroup): Promise<boolean> {
+  const bot = await liveAppBot(input);
+  if (!bot) return false;
+  const held = computeEffectiveAppOutboundAuthority({ currentGroups: bot.currentGroups, approvedGroups: bot.approvedGroups, currentEvents: [], subscribedEvents: [] });
+  return held.groups.includes(group);
+}
+
+export type AppBotMemberRefDmPeer =
+  | { kind: "not_granted"; installId: string }
+  | { kind: "checked"; installId: string; userId: string | null };
+
+export async function resolveAppBotMemberRefDmPeer(input: {
+  serverId: string;
+  agentId: string;
+  credentialId: string | undefined;
+  memberRef: string;
+}): Promise<AppBotMemberRefDmPeer | null> {
+  const bot = await liveAppBot(input);
+  if (!bot) return null;
+  // What the installation holds now, as an installation token's groups are checked (verifyAppInstallationCredential).
+  const held = computeEffectiveAppOutboundAuthority({ currentGroups: bot.currentGroups, approvedGroups: bot.approvedGroups, currentEvents: [], subscribedEvents: [] });
+  if (!held.groups.includes(APP_SERVER_ADMINS_GROUP)) return { kind: "not_granted", installId: bot.installId };
+  const miss = { kind: "checked" as const, installId: bot.installId, userId: null };
+  const memberRef = parseAppMemberRef(input.memberRef);
+  if (!memberRef) return miss;
+  const candidates = await getDb()
+    .select({ userId: serverMembers.userId })
+    .from(serverMembers)
+    .innerJoin(users, eq(users.id, serverMembers.userId))
+    .where(and(
+      eq(serverMembers.serverId, input.serverId),
+      inArray(serverMembers.role, [...APP_SERVER_ADMIN_ROLES]),
+      isNull(users.retiredAt),
+    ));
+  const wanted = Buffer.from(memberRef, "utf8");
+  let userId: string | null = null;
+  for (const candidate of candidates) {
+    const ref = Buffer.from(deriveAppMemberRef({ clientId: bot.clientId, installationId: bot.installId, principalId: candidate.userId }).member_ref, "utf8");
+    if (ref.length === wanted.length && timingSafeEqual(ref, wanted)) userId = candidate.userId;
+  }
+  return { ...miss, userId };
+}
+
+/**
  * Warden (#proj-apps:#130): an App Bot opens at most this many new DMs an
- * hour per installation through `dm:@<handle>` with `for: "@<handle>"` (the
- * path that reaches people who never used the App); over it, 429. A miss
- * spends a unit too, so the 429 never tells whether a person exists; a DM
- * already open spends none. A fixed window counted across replicas
+ * hour per installation with people its App may never have seen: through
+ * `dm:@<handle>` with `for: "@<handle>"`, and through `dm:member:<ref>`
+ * (#proj-apps:#139), one budget for both. Over it, 429. A miss spends a unit
+ * too, so the 429 never tells whether a person exists; a DM already open
+ * spends none. A fixed window counted across replicas
  * (fixedWindowRateLimit.ts).
  */
 export const APP_BOT_HANDLE_DM_OPENS_PER_HOUR = 30;
@@ -1056,7 +1177,7 @@ const HANDLE_DM_OPEN_WINDOW_SECONDS = 3600;
 const handleDmOpens = createFixedWindowCounter();
 let handleDmOpenLimitForTests: number | null = null;
 
-/** Spends one unit of the installation's hourly budget of new DMs by handle with `for`. */
+/** Spends one unit of the installation's hourly budget of new DMs by handle with `for` or by `member_ref`. */
 export async function admitAppBotHandleDmOpen(installId: string, nowMs = Date.now()):
   Promise<FixedWindowAdmission & { limit: number; windowSeconds: number }> {
   const limit = handleDmOpenLimitForTests ?? APP_BOT_HANDLE_DM_OPENS_PER_HOUR;
@@ -1079,10 +1200,21 @@ export function __setAppBotHandleDmOpenLimitForTests(limit: number | null): void
  * binding, on this Server. Agents, and a key a person issued for the Bot's
  * agent, get null.
  */
-async function liveAppBot(input: { serverId: string; agentId: string; credentialId: string | undefined }): Promise<{ clientId: string; installId: string } | null> {
+async function liveAppBot(input: { serverId: string; agentId: string; credentialId: string | undefined }): Promise<{
+  clientId: string;
+  installId: string;
+  /** The groups the App declares now and the installation approved: what it holds is both. */
+  currentGroups: string[];
+  approvedGroups: string[];
+} | null> {
   if (!input.credentialId) return null;
   const [bot] = await getDb()
-    .select({ clientId: oauthClients.id, installId: oauthClientInstalls.id })
+    .select({
+      clientId: oauthClients.id,
+      installId: oauthClientInstalls.id,
+      currentGroups: oauthClients.outboundCurrentGroups,
+      approvedGroups: oauthClientInstalls.approvedGroups,
+    })
     .from(agentCredentials)
     .innerJoin(agents, eq(agents.id, agentCredentials.agentId))
     .innerJoin(appBotBindings, and(

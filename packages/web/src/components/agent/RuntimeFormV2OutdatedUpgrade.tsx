@@ -44,7 +44,7 @@ export function RuntimeFormV2OutdatedUpgrade({
   hint: RuntimeModelUpgradeHint;
   sourceId: string;
   hasFallback: boolean;
-  onRetrySource?: (sourceId: string) => void;
+  onRetrySource?: (sourceId: string, options?: { force?: boolean }) => void;
   retrying: boolean;
   children: ReactNode;
 }) {
@@ -125,8 +125,8 @@ export function RuntimeFormV2OutdatedUpgrade({
 
   const failure = runtimeModelUpgradeFailureCopy(upgrade.state);
   if (failure) {
-    const failureText = formatMessage({ id: failure.id });
-    const retryAction = failure.retryable ? (
+    const failureText = formatMessage({ id: failure.id }, { runtime: runtimeName });
+    const retryAction = failure.retryable && upgrade.offered ? (
       <FieldAction
         tone="link"
         type="button"

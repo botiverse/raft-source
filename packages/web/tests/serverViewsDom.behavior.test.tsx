@@ -12,6 +12,9 @@ import type { User } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { webPreviewOpensBeside } from "../src/features/webPreview/useWebPreview";
+import { __resetLocalTablesHydrationForTest, noteLocalTablesHydrationPromise } from "../src/boot/localTablesReadiness";
+import { __resetServerViewBootstrapForTest } from "../src/boot/serverViewBootstrap";
+import { __resetViewSwitchForTest, pageView, useServerViewContentPaint } from "../src/observability/viewSwitchSpan";
 
 const acme = { id: "s1", slug: "acme", name: "Acme" } as Server;
 const beta = { id: "s2", slug: "beta", name: "Beta" } as Server;
@@ -218,5 +221,158 @@ describe("HostIntegration and serverViews DOM wiring", () => {
     assert.deepEqual(activations, [{ serverId: "s2", route: "/s/beta/channel/c9" }]);
     assert.equal(focusWindowCalls, 1);
     assert.equal(raiseMainCalls, 0);
+  });
+
+  it("releases cold desktop views for page:tasks sub-views and uninstrumented fallback subroutes", async () => {
+    let frames: Array<() => void> = [];
+    let timers: Array<{ at: number; callback: () => void }> = [];
+    let now = 0;
+    const prevHref = `${window.location.pathname}${window.location.search}`;
+    let readyCount = 0;
+    __resetViewSwitchForTest({
+      clock: () => now,
+      raf: (cb) => {
+        frames.push(cb);
+        return () => {
+          frames = frames.filter((f) => f !== cb);
+        };
+      },
+      setTimer: (cb, ms) => {
+        const entry = { at: now + ms, callback: cb };
+        timers.push(entry);
+        return () => {
+          timers = timers.filter((t) => t !== entry);
+        };
+      },
+    });
+    setDesktopServerViews({
+      serverId: "s2",
+      contentReady: () => { readyCount += 1; },
+    });
+
+    function Probe({ view, ready, route }: { view: string | null; ready: boolean; route: string }) {
+      useServerViewContentPaint(view, ready, route);
+      return null;
+    }
+
+    try {
+      window.history.pushState(null, "", "/s/beta/tasks");
+      render(<Probe view={pageView("tasks", "mine")} ready route="/s/beta/tasks" />);
+      assert.equal(readyCount, 0);
+      while (frames.length > 0) frames.shift()!();
+      assert.equal(readyCount, 1, "page:tasks:mine matches /s/:slug/tasks");
+      cleanup();
+
+      readyCount = 0;
+      frames = [];
+      timers = [];
+      __resetViewSwitchForTest({
+        clock: () => now,
+        raf: (cb) => {
+          frames.push(cb);
+          return () => {
+            frames = frames.filter((f) => f !== cb);
+          };
+        },
+        setTimer: (cb, ms) => {
+          const entry = { at: now + ms, callback: cb };
+          timers.push(entry);
+          return () => {
+            timers = timers.filter((t) => t !== entry);
+          };
+        },
+      });
+      setDesktopServerViews({
+        serverId: "s2",
+        contentReady: () => { readyCount += 1; },
+      });
+      window.history.pushState(null, "", "/s/beta/settings");
+      render(<Probe view={null} ready route="/s/beta/settings" />);
+      now += 79;
+      for (const t of [...timers]) {
+        if (t.at <= now) t.callback();
+      }
+      assert.equal(readyCount, 0);
+      now += 1;
+      for (const t of [...timers]) {
+        if (t.at <= now) t.callback();
+      }
+      assert.equal(readyCount, 0, "still waits for 2 rAF commits after 80ms cap");
+      while (frames.length > 0) frames.shift()!();
+      assert.equal(readyCount, 1, "shell-ready handoff fires after 80ms cap + double rAF");
+      cleanup();
+
+      readyCount = 0;
+      frames = [];
+      timers = [];
+      __resetServerViewBootstrapForTest();
+      __resetLocalTablesHydrationForTest();
+      __resetViewSwitchForTest({
+        clock: () => now,
+        raf: (cb) => {
+          frames.push(cb);
+          return () => {
+            frames = frames.filter((f) => f !== cb);
+          };
+        },
+        setTimer: (cb, ms) => {
+          const entry = { at: now + ms, callback: cb };
+          timers.push(entry);
+          return () => {
+            timers = timers.filter((t) => t !== entry);
+          };
+        },
+      });
+      setDesktopServerViews({
+        serverId: "s2",
+        contentReady: () => { readyCount += 1; },
+      });
+      window.history.pushState(null, "", "/s/beta/channel/c1");
+      noteLocalTablesHydrationPromise(Promise.resolve());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      render(<Probe view={null} ready route="/s/beta/channel/c1" />);
+      while (frames.length > 0) frames.shift()!();
+      assert.equal(readyCount, 1, "settled localTables triggers immediate double-rAF shell handoff");
+      cleanup();
+
+      readyCount = 0;
+      timers = [];
+      __resetServerViewBootstrapForTest();
+      __resetLocalTablesHydrationForTest();
+      __resetViewSwitchForTest({
+        clock: () => now,
+        raf: () => () => {},
+        setTimer: (cb, ms) => {
+          const entry = { at: now + ms, callback: cb };
+          timers.push(entry);
+          return () => {
+            timers = timers.filter((t) => t !== entry);
+          };
+        },
+      });
+      setDesktopServerViews({
+        serverId: "s2",
+        contentReady: () => { readyCount += 1; },
+      });
+      window.history.pushState(null, "", "/s/beta/channel/c2");
+      noteLocalTablesHydrationPromise(Promise.resolve());
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      render(<Probe view={null} ready route="/s/beta/channel/c2" />);
+      now += 63;
+      for (const t of [...timers]) {
+        if (t.at <= now) t.callback();
+      }
+      assert.equal(readyCount, 0, "does not fire before 64ms paint cap when rAF is throttled");
+      now += 1;
+      for (const t of [...timers]) {
+        if (t.at <= now) t.callback();
+      }
+      assert.equal(readyCount, 1, "offscreen BrowserWindow fallback fires contentReady at 64ms when rAF is throttled");
+    } finally {
+      window.history.pushState(null, "", prevHref || "/");
+      __resetServerViewBootstrapForTest();
+      __resetLocalTablesHydrationForTest();
+      __resetViewSwitchForTest();
+    }
   });
 });

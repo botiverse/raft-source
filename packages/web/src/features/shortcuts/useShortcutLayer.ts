@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import { useOwnerDocument } from "../../utils/ownerDocument";
 import { pushShortcutLayer } from "./dispatcher";
 import type { LayerOptions, ShortcutHandler } from "./dispatcher";
@@ -18,7 +18,10 @@ export interface UseShortcutLayerOptions extends Omit<LayerOptions, "onEscape" |
  */
 export function useShortcutLayer(scope: ShortcutScope, open: boolean, options: UseShortcutLayerOptions = {}): void {
   const optionsRef = useRef(options);
-  useEffect(() => {
+  // In the commit that draws the state the handlers read (a layout effect, not a passive one): a key pressed between
+  // that paint and the passive effects (which React may flush a task later) must not reach the previous render's
+  // handler, e.g. the image viewer paging on ArrowRight though it is drawn zoomed (#triage:#746).
+  useLayoutEffect(() => {
     optionsRef.current = options;
   });
   const { modal, phase, ignoreDefaultPrevented, stopPropagation } = options;

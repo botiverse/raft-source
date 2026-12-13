@@ -179,7 +179,8 @@ export function classifyAgentMigrationRemediationDrain(input: {
   autoStart: boolean;
   cancellation: boolean;
   deadline: boolean;
+  precopyBeginTimeout?: boolean;
   sourceArchive: boolean;
 }): AgentMigrationWorkerDrainOutcome {
-  return input.autoStart || input.cancellation || input.deadline || input.sourceArchive ? "served" : "empty";
+  return input.autoStart || input.cancellation || input.deadline || input.precopyBeginTimeout || input.sourceArchive ? "served" : "empty";
 }

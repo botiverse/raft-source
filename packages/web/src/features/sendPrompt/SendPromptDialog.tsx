@@ -126,7 +126,6 @@ export function SendPromptDialog({
 }) {
   const { formatMessage } = useIntl();
   const nav = useAppNavigate();
-  const userId = useAuthStore((state) => state.user?.id);
   const agents = useAgentStore((state) => state.agents);
   const officialId = useServerStore((state) => state.current?.officialOnboardingAgentId);
   const dmChannels = useChannelStore((state) => state.dmChannels);
@@ -134,7 +133,7 @@ export function SendPromptDialog({
   const openDM = useChannelStore((state) => state.openDM);
   const phone = useMediaQuery(PHONE_MEDIA_QUERY);
 
-  const recipients = useMemo(() => sendPromptRecipients(agents, userId), [agents, userId]);
+  const recipients = useMemo(() => sendPromptRecipients(agents), [agents]);
   const dmByAgent = useMemo(() => {
     const map = new Map<string, string>();
     for (const dm of dmChannels) if (dm.peerType === "agent" && dm.peerId) map.set(dm.peerId, dm.id);

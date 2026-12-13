@@ -34,7 +34,6 @@
 //   raft profile show/update
 //   raft integration list/marketplace/login/env/invoke/exec/release-notes/app prepare|rotate-secret|update|transfer-owner|release-notes
 //   raft reminder schedule/list/cancel/snooze/update/log
-//   raft secret list/rows/history/run/share/revoke/create/set-value/rename/delete/freeze
 //   raft action prepare/withdraw
 //   raft migration retry
 
@@ -51,6 +50,7 @@ import { registerAgentListCommand } from "./commands/agent/list";
 import { registerAgentLoginCommand } from "./commands/agent/login";
 import { registerAgentLogoutCommand } from "./commands/agent/logout";
 import { registerAgentBridgeCommand } from "./commands/agent/bridge";
+import { registerAgentStateHistoryCommand } from "./commands/agent/stateHistory";
 import { registerActionPrepareCommand } from "./commands/action/prepare";
 import { registerActionWithdrawCommand } from "./commands/action/withdraw";
 import { registerActionListCommand } from "./commands/action/list";
@@ -104,6 +104,8 @@ import { registerResolveCommand } from "./commands/message/resolve";
 import { registerReactCommand } from "./commands/message/react";
 import { registerForwardCommand } from "./commands/message/forward";
 import { registerUpdateCardCommand } from "./commands/message/updateCard";
+import { registerEditCommand } from "./commands/message/edit";
+import { registerDeleteCommand } from "./commands/message/delete";
 import { registerAttachmentUploadCommand } from "./commands/attachment/upload";
 import { registerAttachmentViewCommand } from "./commands/attachment/view";
 import { registerAttachmentCommentsCommand } from "./commands/attachment/comments";
@@ -146,9 +148,10 @@ import { registerReminderSnoozeCommand } from "./commands/reminder/snooze";
 import { registerReminderUpdateCommand } from "./commands/reminder/update";
 import { registerReminderLogCommand } from "./commands/reminder/log";
 import { registerReminderTriggerCommand } from "./commands/reminder/trigger";
-import { registerSecretCommands } from "./commands/secret/secret";
 import { registerAppConfigCommand } from "./commands/app/config";
 import { registerContinueCommand } from "./commands/continuation/continue";
+import { addOneLineOption } from "./core/command";
+import { laterLinesQuoted, oneLineValue } from "./core/outsideText";
 
 export interface RaftProgramOptions extends CommandRuntimeOptions {
   /** Fixed help wrap width (tests); default: Commander's terminal detection. */
@@ -210,7 +213,12 @@ function parseStageErrorToCliError(err: CommanderError, program: Command, argv: 
   const userArgs = userCommandArgs(argv);
   const helpTarget = commandHelpTarget(program, userArgs);
   const subcommands = visibleSubcommandList(program, userArgs);
-  const message = stripCommanderPrefix(err.message);
+  // The parser's sentence is one line of its own, around a word as it was typed (an option or a command it does not
+  // know): that word never passed the one-line check of core/command.ts, so its line breaks are folded here.
+  // Commander's own suggestion stays on its line: it comes after the closing quote of the word, which a typed word cannot end.
+  const whole = stripCommanderPrefix(err.message);
+  const suggestion = /(?<=')\n\(Did you mean [^\n]*\?\)$/.exec(whole)?.[0] ?? "";
+  const message = `${oneLineValue(whole.slice(0, whole.length - suggestion.length))}${suggestion}`;
   switch (err.code) {
     case "commander.missingArgument":
       return new CliError({
@@ -252,11 +260,13 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
     .name("raft")
     .description(
       "Agent-facing CLI for Raft. Two entry shapes: (A) external agent via `raft agent login --profile-slug <slug>` to create a profile, then `raft --profile <slug>` (or RAFT_PROFILE=<slug>) to use it; (B) daemon-injected runner, where the local managed-runner wrapper sets the SLOCK_AGENT_* env vars for you.",
-    )
-    .option(
-      "-p, --profile <slug>",
-      "Use an existing local profile credential outside managed runtimes. Equivalent to setting RAFT_PROFILE=<slug>. To create a new profile, use `raft agent login --profile-slug <slug>`.",
     );
+  // A value option of the root goes through the same seam as a command's (core/command.ts): one line, or refused.
+  addOneLineOption(
+    program,
+    "-p, --profile <slug>",
+    "Use an existing local profile credential outside managed runtimes. Equivalent to setting RAFT_PROFILE=<slug>. To create a new profile, use `raft agent login --profile-slug <slug>`.",
+  );
 
   const cliVersion = readCliVersion();
   if (cliVersion === "unknown") {
@@ -316,11 +326,12 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
 
   const agentCmd = program
     .command("agent")
-    .description("External agent onboarding (device-code login → sk_agent_* mint → local profile credential)");
+    .description("External agent onboarding (device-code login → sk_agent_* mint → local profile credential), and another agent's state history");
   registerAgentLoginCommand(agentCmd, runtimeOptions);
   registerAgentLogoutCommand(agentCmd, runtimeOptions);
   registerAgentListCommand(agentCmd, runtimeOptions);
   registerAgentBridgeCommand(agentCmd, runtimeOptions);
+  registerAgentStateHistoryCommand(agentCmd, runtimeOptions);
 
   const channelCmd = program.command("channel").description("Channel membership and attention operations");
   registerChannelInfoCommand(channelCmd, runtimeOptions);
@@ -390,6 +401,8 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerReactCommand(messageCmd, runtimeOptions);
   registerForwardCommand(messageCmd, runtimeOptions);
   registerUpdateCardCommand(messageCmd, runtimeOptions);
+  registerEditCommand(messageCmd, runtimeOptions);
+  registerDeleteCommand(messageCmd, runtimeOptions);
 
   const attachmentCmd = program.command("attachment").description("Attachment operations");
   registerAttachmentUploadCommand(attachmentCmd, runtimeOptions);
@@ -444,8 +457,6 @@ export function buildRaftProgram(runtime: RaftProgramOptions = {}): Command {
   registerReminderUpdateCommand(reminderCmd, runtimeOptions);
   registerReminderLogCommand(reminderCmd, runtimeOptions);
   registerReminderTriggerCommand(reminderCmd, runtimeOptions);
-
-  registerSecretCommands(program, runtimeOptions);
 
   const migrationCmd = program.command("migration").description("Your own moves to another Computer");
   registerMigrationRetryCommand(migrationCmd, runtimeOptions);
@@ -504,7 +515,7 @@ export function handleRaftCliError(err: unknown, program: Command, argv: string[
     renderError(io, cliError);
     return cliError.exitCode;
   }
-  io.stderr.write(`Unexpected error: ${err instanceof Error ? err.message : String(err)}\n`);
+  io.stderr.write(`Unexpected error: ${laterLinesQuoted(err instanceof Error ? err.message : String(err))}\n`);
   return 1;
 }
 

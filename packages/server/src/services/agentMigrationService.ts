@@ -1,5 +1,8 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { clearFailedTurnsByClassesForAgent } from "./agentFailedTurnService";
+import { deleteAgentScreen } from "./agentScreenService";
 import { watchMigrationLanding } from "./agentMigrationLanding";
+import { recordTraceEvent } from "../tracing/semanticTrace";
 import { AssistantCannotUseComputerError, findAccessRevokedMachineIds, lockMachineIfTakesAgents, lockMachineTakingAgents } from "./computerAgents";
 import { recordIntegrationAuditEvent, serverAuditContextMetadata } from "./integrationAuditService";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
@@ -8,6 +11,9 @@ import { and, asc, desc, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizz
 import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import {
   AGENT_MIGRATION_BUNDLE_CONTENT_TYPE,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME,
+  AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE,
   AGENT_MIGRATION_COMMIT_MARKER_PATH,
   AGENT_MIGRATION_CONTROL_SCHEMA_VERSION,
   AGENT_MIGRATION_DEFAULT_CHUNK_BYTES,
@@ -16,12 +22,22 @@ import {
   AGENT_MIGRATION_MAX_CONTROL_MANIFEST_BYTES,
   AGENT_MIGRATION_MIN_CHUNK_BYTES,
   AGENT_MIGRATION_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY,
+  AGENT_RECOVERY_CLEARED_FAILED_TURN_CLASSES,
   AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS,
+  AGENT_MIGRATION_PRECOPY_BUDGET_MS,
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
   AGENT_MIGRATION_SOURCE_BUILD_PHASES,
   MAX_AGENT_MIGRATION_TRANSPORT_BYTES,
   agentMigrationSourceBuildProgressReportSchema,
   agentMigrationSourceDrainProgressReportSchema,
+  agentMigrationPrecopyBeginSchema,
+  agentMigrationPrecopyEndSchema,
+  agentMigrationPrecopyTargetStagedSchema,
+  agentMigrationPrecopyTargetFailedSchema,
+  agentMigrationPrecopyRetransmitRequestSchema,
+  AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS,
+  type AgentMigrationPrecopyRetransmitRound,
   agentMigrationTransferSummarySchema,
   normalizeAgentMigrationSourceDrainWaitingFor,
   agentMigrationWorkspaceSizeErrorCode,
@@ -35,18 +51,26 @@ import {
   type AgentMigrationTerminalFailureCode,
   type AgentMigrationTransferProgress,
   type AgentMigrationTransferSummary,
+  type AgentMigrationTransportBundleEncryption,
   type AgentMigrationUpdatedPayload,
   type AgentMigrationLeaveOutRecord,
   type AgentMigrationUserIgnoreAdditions,
   type ServerRole,
   type ServerToMachineMessage,
 } from "@botiverse/raft-shared";
+import {
+  agentMigrationX25519SharedSecret,
+  importAgentMigrationX25519PublicKey,
+  parseAgentMigrationBundleEncryption,
+} from "@botiverse/raft-shared/src/agentMigrationBundleReader";
+import { enqueueAgentMigrationChunkCleanup } from "./agentMigrationChunkCleanupTask";
 import { getDb, isDatabaseInitialized, withDbTraceAttributes, type DatabaseExecutor } from "../db/index";
 import { FencedAuthorizationDeniedError, lockActorMembershipRow } from "../lib/actorMembershipFence";
 import { userCanActOnAgentResource } from "../lib/actorPermissions";
 import {
   agentMigrationChunkReceipts,
   agentMigrationHostedTargets,
+  agentMigrationPrecopyChunkReceipts,
   agentMigrationReceiptChannels,
   agentMigrations,
   agentRuntimeProfiles,
@@ -123,7 +147,7 @@ const TRANSFER_ACTIVE_AGENT_MIGRATION_STATES = [
   "arriving",
   "starting",
 ] as const satisfies readonly ActiveAgentMigrationState[];
-const FINISHED_AGENT_MIGRATION_STATES = [
+export const FINISHED_AGENT_MIGRATION_STATES = [
   "canceled_pre_flip",
   "canceled_post_flip",
   "completed",
@@ -224,6 +248,25 @@ interface BeginAgentMigrationBaseInput {
    */
   sourceDrainsBeforeStop?: boolean;
   /**
+   * Two-pass move (#wg-agent-migration:#32 §C): agent_migration_precopy_v0 is
+   * on for the server, the target is a Computer, the source advertises
+   * AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY (and drains before stop) and the
+   * target AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY. The row gets
+   * `precopyDeadlineAt` = start + AGENT_MIGRATION_PRECOPY_BUDGET_MS, and the
+   * prep and transfer deadlines move out by the same budget. Ignored without
+   * `sourceDrainsBeforeStop` or for a hosted target.
+   */
+  precopy?: boolean;
+  /**
+   * Bundle encryption (#wg-agent-migration:#35 §4.2 step 1), as the start
+   * found it: which Computers advertise AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY
+   * and whether agent_migration_bundle_encryption is on for the server. The
+   * row records the decision (decideAgentMigrationBundleEncryption); absent
+   * counts as neither Computer advertising it. A hosted target is never
+   * encrypted (§6.4).
+   */
+  bundleEncryption?: { sourceCapable: boolean; targetCapable: boolean; flagOn: boolean; flagUnavailable?: boolean };
+  /**
    * An agent's own retry of its size-failed migration
    * (POST /internal/agent-api/migrations/retry). Under the row locks of this
    * start (after the starter's actorFence), the failed migration is checked
@@ -232,6 +275,13 @@ interface BeginAgentMigrationBaseInput {
    * unique index idx_agent_migrations_retry_of keeps it to one retry.
    */
   agentRetry?: { retryOfMigrationId: string; triggeredByAgentId: string };
+  /**
+   * A batch item's start (#wg-agent-migration:#31): the row records the batch
+   * (`batch_id`) and the agent that prepared it (`triggered_by_agent_id`,
+   * acting for `initiatedByUserId`, the person who confirmed). Never together
+   * with agentRetry.
+   */
+  batch?: { batchId: string; triggeredByAgentId: string | null };
   /**
    * Paths the starter chose to leave out (the start route checked them with
    * readAgentMigrationLeaveOut and the source's AGENT_MIGRATION_SOURCE_USER_IGNORE_CAPABILITY).
@@ -319,7 +369,7 @@ export type AgentMigrationTransferLeaseReadyVerdict =
     };
 
 export type ZenMigratingDeliveryDecision =
-  | { action: "deliver"; reason: "no-active-migration" | "target-starting" | "hosted-provider-holds" }
+  | { action: "deliver"; reason: "no-active-migration" | "target-starting" | "hosted-provider-holds" | "precopy" }
   | { action: "queue"; reason: "zen-migrating" }
   | { action: "deadline-expired"; reason: "prep-deadline" | "transfer-deadline" | "arrival-deadline" };
 
@@ -557,6 +607,10 @@ export async function recordAgentMigrationSourceQuiesced(input: {
       .set({
         sourceQuiesceReceipt: receipt,
         sourceQuiescedAt: now,
+        // The agent is stopped, so pass 1 is over for good: record its end
+        // here so a reprovision (which clears sourceQuiescedAt) cannot reopen
+        // the delivery window (agentMigrationPrecopyDelivers).
+        ...(row.precopyDeadlineAt && !row.precopyEndedAt ? { precopyEndedAt: now } : {}),
         // The wait is over: the drain report gives way to build progress.
         ...(isSourceDrainRecord(row.sourceBuildProgress) ? { sourceBuildProgress: null } : {}),
         revision: row.revision + 1,
@@ -567,6 +621,250 @@ export async function recordAgentMigrationSourceQuiesced(input: {
     if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
     return await extendDeadlinesOnProgress(tx, updated, now, SOURCE_BUNDLE_BUILD_WINDOW_MS);
   });
+}
+
+/**
+ * Two-pass move, POST /resumable/precopy/begin (#wg-agent-migration:#32 §C2):
+ * the source starts pass 1. Records `precopyStartedAt` once (a repeat, or a
+ * pass 1 redone after a re-provision, keeps the first). Refused with
+ * MIGRATION_PRECOPY_NOT_OFFERED for a single-pass migration and
+ * AgentMigrationPrecopyClosedError (MIGRATION_PRECOPY_CLOSED) once pass 1 is
+ * over (ended, quiesced, past its deadline or its begin timeout, or no longer
+ * in provisioning/prep): the source then moves the workspace in one pass and
+ * drains until the error's `sourceDrainUntil`. A begin past the begin timeout
+ * on a window still open ends it first (as /precopy/end abandoned, trace
+ * reason `begin_timeout`), so that drain runs from now, not from the budget's
+ * end. Does not bump `revision` or slide deadlines otherwise: the pass-1
+ * budget was set at start.
+ */
+export async function recordAgentMigrationPrecopyBegin(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<AgentMigrationRow> {
+  const parsed = agentMigrationPrecopyBeginSchema.safeParse(input.body);
+  if (!parsed.success) throw new Error("MIGRATION_PRECOPY_REPORT_INVALID");
+  const now = input.now ?? currentDate();
+  const result = await getDb().transaction(async (tx) => {
+    const row = await lockPrecopySourceRow(tx, input, parsed.data.migrationGeneration, now);
+    if (!agentMigrationPrecopyDelivers(row, now)) {
+      const closed = agentMigrationPrecopyBeginTimedOut(row, now)
+        ? await endAgentMigrationPrecopyWindow(tx, row, now)
+        : { migration: row, changed: false };
+      return { closed: true as const, ...closed };
+    }
+    if (row.precopyStartedAt) return { closed: false as const, migration: row };
+    const [updated] = await tx.update(agentMigrations)
+      .set({ precopyStartedAt: now })
+      .where(eq(agentMigrations.id, row.id))
+      .returning();
+    return { closed: false as const, migration: updated };
+  });
+  if (!result.closed) return result.migration;
+  if (result.changed) recordAgentMigrationPrecopyEndedTrace(result.migration, now, "abandoned", "begin_timeout");
+  throw new AgentMigrationPrecopyClosedError(result.migration, result.changed);
+}
+
+/**
+ * MIGRATION_PRECOPY_CLOSED from /precopy/begin, with what the route answers
+ * besides the code: the drain deadline the source has now (null: stop at
+ * once), and whether the begin itself ended the window (emit the update).
+ */
+export class AgentMigrationPrecopyClosedError extends Error {
+  readonly sourceDrainUntil: Date | null;
+  constructor(readonly migration: AgentMigrationRow, readonly changed: boolean) {
+    super("MIGRATION_PRECOPY_CLOSED");
+    this.name = "AgentMigrationPrecopyClosedError";
+    this.sourceDrainUntil = sourceDrainUntil(migration);
+  }
+}
+
+function agentMigrationPrecopyBeginTimedOut(row: AgentMigrationRow, now: Date): boolean {
+  const beginBy = agentMigrationPrecopyBeginTimedOutAt(row);
+  return Boolean(beginBy) && now.getTime() >= beginBy!.getTime()
+    && !row.precopyEndedAt && !row.sourceQuiescedAt && now.getTime() < row.precopyDeadlineAt!.getTime();
+}
+
+/**
+ * The remediation worker's half of the begin timeout: ends pass 1 on one row
+ * whose source never called /precopy/begin within the ordinary prep window
+ * (agentMigrationPrecopyBeginTimedOutAt), through the same helper as
+ * /precopy/end abandoned (trace reason `begin_timeout`): messages queue, the
+ * drain and the ordinary prep window run from now. The gate already stopped
+ * delivering at the timeout; this makes it durable and pulls the prep
+ * deadline in. Null when no row is due. Rows past the pass-1 deadline are left
+ * to the deadline path as before.
+ */
+export async function closeAgentMigrationPrecopyBeginTimeout(input: {
+  now?: Date;
+} = {}): Promise<AgentMigrationRow | null> {
+  const now = input.now ?? currentDate();
+  // beginBy = precopyDeadlineAt − budget + prep window <= now
+  const dueDeadlineBefore = new Date(now.getTime() + AGENT_MIGRATION_PRECOPY_BUDGET_MS - DEFAULT_PREP_DEADLINE_MS);
+  const result = await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(and(
+        inArray(agentMigrations.state, ["provisioning", "prep"]),
+        isNull(agentMigrations.precopyStartedAt),
+        isNull(agentMigrations.precopyEndedAt),
+        isNull(agentMigrations.sourceQuiescedAt),
+        lte(agentMigrations.precopyDeadlineAt, dueDeadlineBefore),
+        gt(agentMigrations.precopyDeadlineAt, now),
+      ))
+      .orderBy(asc(agentMigrations.precopyDeadlineAt))
+      .for("update", { skipLocked: true })
+      .limit(1);
+    if (!row || !agentMigrationPrecopyBeginTimedOut(row, now)) return null;
+    return await endAgentMigrationPrecopyWindow(tx, row, now);
+  });
+  if (!result?.changed) return null;
+  recordAgentMigrationPrecopyEndedTrace(result.migration, now, "abandoned", "begin_timeout");
+  return result.migration;
+}
+
+/**
+ * Two-pass move, POST /resumable/precopy/end: pass 1 is over (the target
+ * staged it, or the source gave it up), and the source drains and stops the
+ * agent next. From here messages queue (agentMigrationPrecopyDelivers), the
+ * drain runs at most AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS from now
+ * (sourceDrainUntil, decoupled from the prep deadline, §C6), and the prep
+ * deadline is pulled in to now + drain + the ordinary prep window, so the
+ * agent waits no longer than in a single-pass move. The first end stands
+ * (`changed: false` on a repeat, whatever its outcome); an end after the
+ * quiesce or the deadline is still recorded, since the source drains either
+ * way. The new `sourceDrainUntil` reaches the source in the route's response,
+ * not by a lease re-send (that would mint a new source token mid-transfer);
+ * `changed` only tells the caller to emit the migration update. Bumps
+ * `revision`: the gate changed.
+ */
+export async function recordAgentMigrationPrecopyEnd(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const parsed = agentMigrationPrecopyEndSchema.safeParse(input.body);
+  if (!parsed.success) throw new Error("MIGRATION_PRECOPY_REPORT_INVALID");
+  const now = input.now ?? currentDate();
+  const result = await getDb().transaction(async (tx) => {
+    const row = await lockPrecopySourceRow(tx, input, parsed.data.migrationGeneration, now);
+    return await endAgentMigrationPrecopyWindow(tx, row, now);
+  });
+  if (result.changed) {
+    recordAgentMigrationPrecopyEndedTrace(result.migration, now, parsed.data.outcome, parsed.data.abandonedReason);
+  }
+  return result;
+}
+
+/**
+ * The source lease is going out without `precopy` (AgentOrchestrator
+ * withPrecopyAcceptance: the source no longer advertises
+ * AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY, e.g. a downgrade or a restart
+ * onto an older build since the start), so that source runs the single-pass
+ * path. Ends pass 1 on the Server with the effect of /precopy/end outcome
+ * `abandoned` (reason `source_single_pass`): messages queue from now, the
+ * drain runs from now, and the prep deadline is pulled in to now + drain +
+ * the ordinary window, exactly what a single-pass source started now would
+ * get. Idempotent (every lease send passes here): a migration that offered no
+ * precopy, already ended pass 1, is past provisioning/prep, or no longer has
+ * this machine as its source is returned unchanged. null: no such migration.
+ * The caller rebuilds the lease's `sourceDrainUntil` from the returned row.
+ */
+export async function closeAgentMigrationPrecopyForSinglePassSource(input: {
+  migrationId: string;
+  sourceMachineId: string;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean } | null> {
+  const now = input.now ?? currentDate();
+  const result = await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(eq(agentMigrations.id, input.migrationId))
+      .limit(1)
+      .for("update");
+    if (!row) return null;
+    if (!row.precopyDeadlineAt || row.sourceMachineId !== input.sourceMachineId) return { migration: row, changed: false };
+    return await endAgentMigrationPrecopyWindow(tx, row, now);
+  });
+  if (result?.changed) recordAgentMigrationPrecopyEndedTrace(result.migration, now, "abandoned", "source_single_pass");
+  return result;
+}
+
+/**
+ * Ends pass 1 on a locked row that offered it (/precopy/end, or a source
+ * lease without `precopy`): records `precopyEndedAt`, pulls the prep deadline
+ * in to now + drain + the ordinary window, bumps `revision`. The first end
+ * stands; nothing changes once pass 1 ended or the move left provisioning/prep.
+ */
+async function endAgentMigrationPrecopyWindow(
+  tx: DatabaseExecutor,
+  row: AgentMigrationRow,
+  now: Date,
+): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  if (row.precopyEndedAt || (row.state !== "provisioning" && row.state !== "prep")) {
+    return { migration: row, changed: false };
+  }
+  const prepCapMs = now.getTime() + AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS + DEFAULT_PREP_DEADLINE_MS;
+  const [updated] = await tx.update(agentMigrations)
+    .set({
+      precopyEndedAt: now,
+      // Already quiesced: the prep window belongs to the bundle build; leave it.
+      ...(row.sourceQuiescedAt || row.prepDeadlineAt.getTime() <= prepCapMs ? {} : { prepDeadlineAt: new Date(prepCapMs) }),
+      revision: row.revision + 1,
+      updatedAt: now,
+    })
+    .where(and(eq(agentMigrations.id, row.id), eq(agentMigrations.revision, row.revision)))
+    .returning();
+  if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
+  return { migration: updated, changed: true };
+}
+
+/** After the commit, and never failing the caller (as the completed trace). */
+function recordAgentMigrationPrecopyEndedTrace(
+  migration: AgentMigrationRow,
+  now: Date,
+  outcome: "staged" | "abandoned",
+  abandonedReason: string | undefined,
+  targetFailureReason?: string,
+): void {
+  try {
+    const startedAt = migration.precopyStartedAt;
+    recordTraceEvent("server.agent_migration.precopy_ended", {
+      migration_id: migration.id,
+      outcome,
+      ...(abandonedReason ? { abandoned_reason: abandonedReason } : {}),
+      ...(targetFailureReason ? { target_failure_reason: targetFailureReason } : {}),
+      ...(startedAt ? { pass1_ms: Math.max(0, now.getTime() - startedAt.getTime()) } : {}),
+    });
+  } catch (error) {
+    console.warn(`[AgentMigration] precopy end trace not recorded for ${migration.id}:`, error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function lockPrecopySourceRow(
+  tx: DatabaseExecutor,
+  input: { migrationId: string; serverId: string; sourceMachineId: string; transportToken: string },
+  migrationGeneration: string,
+  now: Date,
+): Promise<AgentMigrationRow> {
+  const [row] = await tx.select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1)
+    .for("update");
+  assertResumableMigrationActor(row, {
+    serverId: input.serverId,
+    machineId: input.sourceMachineId,
+    role: "source",
+    transportToken: input.transportToken,
+    now,
+  });
+  if (migrationGeneration !== row.transportGeneration) throw new Error("MIGRATION_GENERATION_STALE");
+  if (!row.precopyDeadlineAt) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+  return row;
 }
 
 /**
@@ -758,7 +1056,7 @@ export async function registerAgentMigrationControlManifest(input: {
 }): Promise<{ migration: AgentMigrationRow; controlSha256: string; missingChunkIndexes: number[] }> {
   const db = getDb();
   const now = input.now ?? currentDate();
-  return await db.transaction(async (tx) => {
+  const { registeredNow, ...result } = await db.transaction(async (tx) => {
     const [row] = await tx.select().from(agentMigrations)
       .where(eq(agentMigrations.id, input.migrationId))
       .limit(1)
@@ -817,8 +1115,11 @@ export async function registerAgentMigrationControlManifest(input: {
       migration,
       controlSha256: validation.sha256,
       missingChunkIndexes: receipts.filter((receipt) => !receipt.sourceReceiptAt).map((receipt) => receipt.chunkIndex),
+      registeredNow: !row.transportControlSha256,
     };
   });
+  if (registeredNow) recordAgentMigrationBundleEncryptionTrace(result.migration, "final");
+  return result;
 }
 
 export async function getAgentMigrationResumableControl(input: {
@@ -1257,10 +1558,70 @@ function assertResumableMigrationActor(
   }
 }
 
+/**
+ * `capability.required` is exactly `expected`, in order: migration/v3; then
+ * AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY for an encrypted generation
+ * (§3.6: an older target refuses the control instead of gunzipping
+ * ciphertext); then, for a pass-2 delta (`precopy`),
+ * AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY, so a target downgraded after it
+ * staged pass 1 refuses the control in its own validator before extracting
+ * (Tenny, #17756). Any other control lists neither. The same order as the
+ * daemon's agentMigrationControlRequiredCapabilities.
+ */
+function controlRequiresExactly(control: AgentMigrationControlManifest, expected: readonly string[]): boolean {
+  const required = control.capability.required as readonly unknown[];
+  return required.length === expected.length && expected.every((capability, index) => required[index] === capability);
+}
+
+/**
+ * An encrypted generation's control (§3.6, §4.2 step 4): a well-formed
+ * `encryption` block (lengths exactly 32 bytes for `runSalt` and both public
+ * keys, as the daemon checks it), sealed chunks of exactly 8 MiB, and wrapped
+ * to the public key this generation's target posted. The last one the Server
+ * can check without any secret: a source that wrapped the data key to another
+ * key (a bug, or a key from another generation) is refused here instead of
+ * failing at the target after the download.
+ */
+function assertControlSealedToTargetKey(control: AgentMigrationControlManifest, row: AgentMigrationRow): void {
+  let block: ReturnType<typeof parseAgentMigrationBundleEncryption>;
+  try {
+    block = parseAgentMigrationBundleEncryption(control.encryption);
+  } catch {
+    throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+  }
+  if (control.bundle.chunkSizeBytes !== AGENT_MIGRATION_DEFAULT_CHUNK_BYTES) {
+    throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+  }
+  const targetKey = agentMigrationTargetPublicKey(row);
+  if (!targetKey || block.recipientPublicKey !== targetKey) {
+    throw new Error("MIGRATION_BUNDLE_RECIPIENT_MISMATCH");
+  }
+}
+
+/**
+ * `pass`: "final" for the control the target imports (today's single pass, or
+ * pass 2 of a two-pass move), "precopy" for pass 1's, "retransmit" for one of
+ * pass 2's retransmit rounds. Only a final control
+ * may carry `precopy` (the pass-1 control it builds on), and only on a
+ * migration that offered precopy and whose target staged exactly that
+ * pass-1 control.
+ */
 function validateControlManifestForMigration(
   control: AgentMigrationControlManifest,
   row: AgentMigrationRow,
+  pass: "final" | "precopy" | "retransmit" = "final",
 ): { sha256: string; bytes: number; transferSummary: AgentMigrationTransferSummary } {
+  // Bundle encryption (#wg-agent-migration:#35 §8.3), on every pass (pass 1,
+  // pass 2 and each retransmit round put workspace bytes in object storage):
+  // an encrypted generation takes only a sealed control to this generation's
+  // target key; a plaintext one takes none.
+  const encrypted = agentMigrationBundleEncrypted(row);
+  if (encrypted && control && typeof control === "object" && control.encryption === undefined) {
+    throw new Error("MIGRATION_BUNDLE_ENCRYPTION_REQUIRED");
+  }
+  if (!encrypted && control && typeof control === "object" && control.encryption !== undefined) {
+    throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+  }
   if (
     !control
     || typeof control !== "object"
@@ -1280,7 +1641,7 @@ function validateControlManifestForMigration(
     || control.identity.agentId !== row.agentId
     || control.identity.sourceMachineId !== row.sourceMachineId
     || control.identity.targetMachineId !== migrationTargetControlIdentity(row)
-    || control.bundle.contentType !== AGENT_MIGRATION_BUNDLE_CONTENT_TYPE
+    || control.bundle.contentType !== (encrypted ? AGENT_MIGRATION_ENCRYPTED_BUNDLE_CONTENT_TYPE : AGENT_MIGRATION_BUNDLE_CONTENT_TYPE)
     || !Number.isSafeInteger(control.bundle.totalBytes)
     || control.bundle.totalBytes <= 0
     || control.bundle.totalBytes > (row.transportMaxBytes ?? 0)
@@ -1290,8 +1651,11 @@ function validateControlManifestForMigration(
     || control.bundle.chunks.length === 0
     || control.bundle.chunks.length > AGENT_MIGRATION_MAX_CHUNKS
     || !Array.isArray(control.capability?.required)
-    || control.capability.required.length !== 1
-    || control.capability.required[0] !== AGENT_MIGRATION_CAPABILITY
+    || !controlRequiresExactly(control, [
+      AGENT_MIGRATION_CAPABILITY,
+      ...(encrypted ? [AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY] : []),
+      ...(control.precopy !== undefined ? [AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY] : []),
+    ])
     || control.archive.format !== "tar+gzip"
     || control.archive.allowedEntryTypes.length !== 2
     || control.archive.allowedEntryTypes[0] !== "file"
@@ -1329,6 +1693,18 @@ function validateControlManifestForMigration(
   }
   if (offsetBytes !== control.bundle.totalBytes) {
     throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+  }
+  if (encrypted) assertControlSealedToTargetKey(control, row);
+  if (control.precopy !== undefined) {
+    if (pass !== "final" || !isPrecopyControlRef(control.precopy)) throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+    if (
+      !row.precopyDeadlineAt
+      || !row.precopyTargetStagedAt
+      || !row.precopyControlSha256
+      || control.precopy.controlSha256 !== row.precopyControlSha256
+    ) {
+      throw new Error("MIGRATION_PRECOPY_CONTROL_MISMATCH");
+    }
   }
   const transferSummary = agentMigrationTransferSummarySchema.safeParse(control.transferSummary);
   if (
@@ -1372,8 +1748,991 @@ function assertChunkRowsMatchControl(
 }
 
 export function resumableChunkStorageKey(sessionId: string, generation: string, chunkIndex: number): string {
+  return `${resumableGenerationKeyPrefix(sessionId, generation)}/chunks/${chunkIndex}`;
+}
+
+function resumableGenerationKeyPrefix(sessionId: string, generation: string): string {
   const safeGeneration = createHash("sha256").update(generation).digest("hex").slice(0, 24);
-  return `agent-migrations/${sessionId}/resumable/${safeGeneration}/chunks/${chunkIndex}`;
+  return `agent-migrations/${sessionId}/resumable/${safeGeneration}`;
+}
+
+// ── Bundle encryption (#wg-agent-migration:#35 §4, part 2) ──
+//
+// The start decides once whether a migration is encrypted
+// (decideAgentMigrationBundleEncryption, kept in
+// agent_migrations.transport_bundle_encryption); both leases say so in
+// `bundleEncryption`. The target posts its X25519 public key for the
+// generation (/resumable/target-key; the first one stands), the source reads
+// it before it stops the agent and wraps its data key to it. The Server only
+// ever holds public keys: the data key and the target's private key never
+// leave the Computers, and nothing here logs or traces a key.
+
+/**
+ * The decision at start (§4.2 step 1, §6.4, §6.5): encrypted only for a
+ * Computer target whose two Computers advertise
+ * AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY, with the flag on. Otherwise
+ * plaintext with the first reason that applies, in
+ * AGENT_MIGRATION_BUNDLE_PLAINTEXT_REASONS order.
+ */
+export function decideAgentMigrationBundleEncryption(input: {
+  hostedTarget: boolean;
+  sourceCapable: boolean;
+  targetCapable: boolean;
+  flagOn: boolean;
+  /** The flag read failed (flagOn is then false): recorded as `flag_unavailable`, not `flag_off`. */
+  flagUnavailable?: boolean;
+}): AgentMigrationTransportBundleEncryption {
+  if (input.hostedTarget) return { scheme: "none", reason: "hosted_target" };
+  if (!input.sourceCapable) return { scheme: "none", reason: "source_capability_missing" };
+  if (!input.targetCapable) return { scheme: "none", reason: "target_capability_missing" };
+  if (!input.flagOn) return { scheme: "none", reason: input.flagUnavailable === true ? "flag_unavailable" : "flag_off" };
+  return { scheme: AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME };
+}
+
+/** Whether the migration's workspace moves encrypted (its row's decision; a row from before the column: no). */
+export function agentMigrationBundleEncrypted(row: Pick<AgentMigrationRow, "transportBundleEncryption">): boolean {
+  return row.transportBundleEncryption?.scheme === AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME;
+}
+
+/** The target's public key for the row's current generation, or null (not posted yet, or another generation's). */
+function agentMigrationTargetPublicKey(row: Pick<AgentMigrationRow, "transportBundleEncryption" | "transportGeneration">): string | null {
+  const decision = row.transportBundleEncryption;
+  if (decision?.scheme !== AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME) return null;
+  return decision.targetPublicKey && decision.targetKeyGeneration === row.transportGeneration ? decision.targetPublicKey : null;
+}
+
+/** A reprovision's new generation: the same decision, without the old generation's target key (§5.7). */
+function agentMigrationBundleEncryptionForNewGeneration(
+  decision: AgentMigrationTransportBundleEncryption | null,
+): AgentMigrationTransportBundleEncryption | null {
+  return decision?.scheme === AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME ? { scheme: decision.scheme } : decision;
+}
+
+/**
+ * The control's bundle encryption, traced once per registered control
+ * (§6.5): every plaintext move carries its reason, so the switch to
+ * "encryption required" (§6.2) can be read off these counts. Scheme and
+ * reason only, never a key. After the commit; never fails the caller.
+ */
+function recordAgentMigrationBundleEncryptionTrace(
+  migration: AgentMigrationRow,
+  pass: "final" | "precopy" | "retransmit",
+): void {
+  try {
+    const decision = migration.transportBundleEncryption;
+    recordTraceEvent("server.agent_migration.bundle_encryption", {
+      migration_id: migration.id,
+      server_id: migration.serverId,
+      pass,
+      bundle_encryption: agentMigrationBundleEncrypted(migration) ? "aead-v1" : "none",
+      ...(decision?.scheme === "none" ? { reason: decision.reason } : {}),
+      ...(decision ? {} : { reason: "not_recorded" }),
+    });
+  } catch (error) {
+    console.warn(`[AgentMigration] bundle encryption trace not recorded for ${migration.id}:`, error instanceof Error ? error.message : String(error));
+  }
+}
+
+const TARGET_KEY_BODY_FIELDS = new Set(["migrationGeneration", "leaseId", "publicKey"]);
+
+/**
+ * A key a source can wrap to: 32 bytes that import as X25519 and whose
+ * shared secret with a throwaway key is not all zero (a low-order point would
+ * stand as the generation's key and fail every source with
+ * MIGRATION_BUNDLE_KEY_WRAP_FAILED).
+ */
+function usableTargetPublicKey(publicKey: string): boolean {
+  const key = importAgentMigrationX25519PublicKey(publicKey);
+  if (!key) return false;
+  const probe = generateKeyPairSync("x25519");
+  const shared = agentMigrationX25519SharedSecret(probe.privateKey, key);
+  if (!shared) return false;
+  shared.fill(0);
+  return true;
+}
+
+/**
+ * POST /resumable/target-key (target only, §4.2 step 2, §5.4): this
+ * generation's X25519 public key, 32 bytes that import as X25519
+ * (MIGRATION_TARGET_KEY_INVALID otherwise). First one stands: the same key
+ * again answers unchanged (a target restart re-posts it), another one is
+ * MIGRATION_TARGET_KEY_CONFLICT (the target lost the key it posted). A
+ * plaintext migration has no key to take (MIGRATION_BUNDLE_ENCRYPTION_NOT_OFFERED).
+ * Bookkeeping only: no revision bump, no deadline change.
+ */
+export async function registerAgentMigrationTargetKey(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const now = input.now ?? currentDate();
+  const body = input.body;
+  const result = await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(eq(agentMigrations.id, input.migrationId))
+      .limit(1)
+      .for("update");
+    assertResumableMigrationActor(row, {
+      serverId: input.serverId,
+      machineId: input.targetMachineId,
+      role: "target",
+      transportToken: input.transportToken,
+      now,
+    });
+    if (
+      !body
+      || typeof body !== "object"
+      || Array.isArray(body)
+      || Object.keys(body).some((key) => !TARGET_KEY_BODY_FIELDS.has(key))
+    ) {
+      throw new Error("MIGRATION_TARGET_KEY_INVALID");
+    }
+    const { migrationGeneration, leaseId, publicKey } = body as Record<string, unknown>;
+    if (typeof migrationGeneration !== "string" || typeof leaseId !== "string" || typeof publicKey !== "string") {
+      throw new Error("MIGRATION_TARGET_KEY_INVALID");
+    }
+    if (migrationGeneration !== row.transportGeneration || leaseId !== row.transportLeaseId) {
+      throw new Error("MIGRATION_GENERATION_STALE");
+    }
+    if (!agentMigrationBundleEncrypted(row)) throw new Error("MIGRATION_BUNDLE_ENCRYPTION_NOT_OFFERED");
+    if (!usableTargetPublicKey(publicKey)) throw new Error("MIGRATION_TARGET_KEY_INVALID");
+    const held = agentMigrationTargetPublicKey(row);
+    if (held !== null) {
+      if (held !== publicKey) return { migration: row, changed: false, conflict: true } as const;
+      return { migration: row, changed: false, conflict: false } as const;
+    }
+    const [updated] = await tx.update(agentMigrations)
+      .set({
+        transportBundleEncryption: {
+          scheme: AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME,
+          targetPublicKey: publicKey,
+          targetKeyGeneration: row.transportGeneration!,
+        },
+        updatedAt: now,
+      })
+      .where(and(eq(agentMigrations.id, row.id), eq(agentMigrations.transportGeneration, row.transportGeneration!)))
+      .returning();
+    if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
+    return { migration: updated, changed: true, conflict: false } as const;
+  });
+  recordTargetKeyTrace(result.migration, result.conflict ? "conflict" : result.changed ? "registered" : "unchanged");
+  if (result.conflict) throw new Error("MIGRATION_TARGET_KEY_CONFLICT");
+  return { migration: result.migration, changed: result.changed };
+}
+
+/** Outcome only; never the key. After the commit; never fails the caller. */
+function recordTargetKeyTrace(migration: AgentMigrationRow, outcome: "registered" | "unchanged" | "conflict"): void {
+  try {
+    recordTraceEvent("server.agent_migration.target_key", { migration_id: migration.id, outcome });
+  } catch (error) {
+    console.warn(`[AgentMigration] target key trace not recorded for ${migration.id}:`, error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * GET /resumable/target-key?role=source (source only, §4.2 step 3): the
+ * target's public key for the current generation, named with it.
+ * MIGRATION_TARGET_KEY_PENDING (409) until the target posted it; the source
+ * polls it, with its agent still running, until its lease ends.
+ */
+export async function getAgentMigrationTargetKey(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  now?: Date;
+}): Promise<{ migrationGeneration: string; publicKey: string }> {
+  const now = input.now ?? currentDate();
+  const [row] = await getDb().select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1);
+  assertResumableMigrationActor(row, {
+    serverId: input.serverId,
+    machineId: input.sourceMachineId,
+    role: "source",
+    transportToken: input.transportToken,
+    now,
+  });
+  if (!agentMigrationBundleEncrypted(row)) throw new Error("MIGRATION_BUNDLE_ENCRYPTION_NOT_OFFERED");
+  const publicKey = agentMigrationTargetPublicKey(row);
+  if (!publicKey) throw new Error("MIGRATION_TARGET_KEY_PENDING");
+  return { migrationGeneration: row.transportGeneration!, publicKey };
+}
+
+// ── Two-pass move: pass 1's own transfer (#wg-agent-migration:#32 §C2, §C8) ──
+//
+// Pass 1 has its own control manifest (agent_migrations.precopy_control_*)
+// and chunk set (agent_migration_precopy_chunk_receipts, object keys
+// …/resumable/<gen>/precopy/chunks/<i>), under the same transport generation,
+// lease and tokens as pass 2, which keeps today's routes and tables. Only a
+// migration that offered precopy (precopyDeadlineAt) has any of it.
+// - The source writes (a streamed chunk, its receipt, the control, upload
+//   complete) only while pass 1 is open (agentMigrationPrecopyDelivers);
+//   after it: MIGRATION_PRECOPY_CLOSED, and the source moves in one pass.
+// - The target reads and stages pass 1 from the upload completion until the
+//   flip, also after the source ended pass 1: a target still downloading
+//   finishes pass 1, then pass 2 (§C2).
+// - Nothing here slides a deadline or bumps `revision`: the pass-1 budget was
+//   set at the start, and pass 1 changes neither the state nor the gate.
+
+/** Pre-flip states in which the target may still read and stage pass 1. */
+const PRECOPY_TARGET_STATES: ReadonlySet<AgentMigrationState> = new Set(["provisioning", "prep", "ready", "in_transit"]);
+
+export function precopyChunkStorageKey(sessionId: string, generation: string, chunkIndex: number): string {
+  return `${resumableGenerationKeyPrefix(sessionId, generation)}/precopy/chunks/${chunkIndex}`;
+}
+
+function assertStreamedChunkShape(input: { chunkIndex: number; sizeBytes: number; sha256: string }): void {
+  if (
+    !Number.isSafeInteger(input.chunkIndex)
+    || input.chunkIndex < 0
+    || input.chunkIndex >= AGENT_MIGRATION_MAX_CHUNKS
+    || !Number.isSafeInteger(input.sizeBytes)
+    || input.sizeBytes <= 0
+    // Streaming sources cut fixed default-size chunks; the chunk-count cap bounds the total.
+    || input.sizeBytes > AGENT_MIGRATION_DEFAULT_CHUNK_BYTES
+    || !/^[0-9a-f]{64}$/.test(input.sha256)
+  ) {
+    throw new Error("MIGRATION_STREAMED_CHUNK_INVALID");
+  }
+}
+
+/** The source's pass-1 write: its row, locked, with pass 1 still open for this generation and lease. */
+async function lockOpenPrecopySourceRow(
+  tx: DatabaseExecutor,
+  input: { migrationId: string; serverId: string; sourceMachineId: string; transportToken: string },
+  migrationGeneration: string,
+  leaseId: string,
+  now: Date,
+): Promise<AgentMigrationRow> {
+  const row = await lockPrecopySourceRow(tx, input, migrationGeneration, now);
+  if (leaseId !== row.transportLeaseId) throw new Error("MIGRATION_GENERATION_STALE");
+  if (!agentMigrationPrecopyDelivers(row, now)) throw new Error("MIGRATION_PRECOPY_CLOSED");
+  return row;
+}
+
+function assertPrecopyTargetRow(row: AgentMigrationRow): void {
+  if (!row.precopyDeadlineAt) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+  if (!PRECOPY_TARGET_STATES.has(row.state)) throw new Error("MIGRATION_PRECOPY_CLOSED");
+}
+
+/**
+ * POST /resumable/precopy/stream-chunks/:i: as prepareAgentMigrationStreamedChunk,
+ * for pass 1 and before the agent stops. Records the chunk's receipt row and
+ * returns a PUT URL under the precopy key; once the pass-1 control is
+ * registered its chunk set is fixed.
+ */
+export async function prepareAgentMigrationPrecopyStreamedChunk(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  migrationGeneration: string;
+  leaseId: string;
+  chunkIndex: number;
+  sizeBytes: number;
+  sha256: string;
+  now?: Date;
+  storage?: StorageBackend | null;
+}): Promise<{ uploaded: boolean; url: string | null }> {
+  assertStreamedChunkShape(input);
+  const storage = input.storage ?? getStorage();
+  if (!storage?.getPresignedPutUrl) throw new Error("MIGRATION_TRANSPORT_PROVISION_FAILED");
+  const now = input.now ?? currentDate();
+  const { row, receipt } = await getDb().transaction(async (tx) => {
+    const row = await lockOpenPrecopySourceRow(tx, input, input.migrationGeneration, input.leaseId, now);
+    if (!row.transportSessionId) throw new Error("MIGRATION_RESUMABLE_PROTOCOL_REQUIRED");
+    if (!row.precopyControlSha256) {
+      await tx.insert(agentMigrationPrecopyChunkReceipts)
+        .values({
+          migrationId: row.id,
+          transportGeneration: input.migrationGeneration,
+          leaseId: input.leaseId,
+          chunkIndex: input.chunkIndex,
+          sizeBytes: input.sizeBytes,
+          sha256: input.sha256,
+          createdAt: now,
+          updatedAt: now,
+        })
+        .onConflictDoNothing();
+    }
+    const [receipt] = await tx.select().from(agentMigrationPrecopyChunkReceipts)
+      .where(and(
+        eq(agentMigrationPrecopyChunkReceipts.migrationId, row.id),
+        eq(agentMigrationPrecopyChunkReceipts.transportGeneration, input.migrationGeneration),
+        eq(agentMigrationPrecopyChunkReceipts.chunkIndex, input.chunkIndex),
+      ))
+      .limit(1);
+    if (
+      !receipt
+      || receipt.leaseId !== input.leaseId
+      || receipt.sizeBytes !== input.sizeBytes
+      || receipt.sha256 !== input.sha256
+    ) {
+      throw new Error("MIGRATION_CHUNK_RECEIPT_MISMATCH");
+    }
+    return { row, receipt };
+  });
+  if (receipt.sourceReceiptAt) return { uploaded: true, url: null };
+  const expiresIn = storagePresignExpiresInSeconds(Math.max(1_000, row.transportExpiresAt!.getTime() - now.getTime()));
+  return {
+    uploaded: false,
+    url: await storage.getPresignedPutUrl(
+      precopyChunkStorageKey(row.transportSessionId!, row.transportGeneration!, input.chunkIndex),
+      { expiresIn, contentType: "application/octet-stream" },
+    ),
+  };
+}
+
+/**
+ * POST /resumable/precopy/chunks/:i/receipt: the source uploaded (only while
+ * pass 1 is open) or the target downloaded (once the upload is complete) one
+ * pass-1 chunk. Same rules as recordAgentMigrationChunkReceipt, without the
+ * deadline slide.
+ */
+export async function recordAgentMigrationPrecopyChunkReceipt(input: {
+  migrationId: string;
+  serverId: string;
+  machineId: string;
+  role: "source" | "target";
+  transportToken: string;
+  migrationGeneration: string;
+  leaseId: string;
+  chunkIndex: number;
+  sizeBytes: number;
+  sha256: string;
+  etag?: string | null;
+  now?: Date;
+}): Promise<{ outcome: "recorded" | "reused" }> {
+  const now = input.now ?? currentDate();
+  return await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(eq(agentMigrations.id, input.migrationId))
+      .limit(1)
+      .for("update");
+    assertResumableMigrationActor(row, { ...input, now });
+    if (input.migrationGeneration !== row.transportGeneration || input.leaseId !== row.transportLeaseId) {
+      throw new Error("MIGRATION_GENERATION_STALE");
+    }
+    if (input.role === "source") {
+      if (!row.precopyDeadlineAt) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+      if (!agentMigrationPrecopyDelivers(row, now)) throw new Error("MIGRATION_PRECOPY_CLOSED");
+    } else {
+      assertPrecopyTargetRow(row);
+      if (!row.precopyUploadCompletedAt) throw new Error("MIGRATION_NOT_READY");
+    }
+    const where = and(
+      eq(agentMigrationPrecopyChunkReceipts.migrationId, row.id),
+      eq(agentMigrationPrecopyChunkReceipts.transportGeneration, input.migrationGeneration),
+      eq(agentMigrationPrecopyChunkReceipts.chunkIndex, input.chunkIndex),
+    );
+    const [receipt] = await tx.select().from(agentMigrationPrecopyChunkReceipts).where(where).limit(1).for("update");
+    if (
+      !receipt
+      || receipt.leaseId !== input.leaseId
+      || receipt.sizeBytes !== input.sizeBytes
+      || receipt.sha256 !== input.sha256
+    ) {
+      throw new Error("MIGRATION_CHUNK_RECEIPT_MISMATCH");
+    }
+    const alreadyRecorded = input.role === "source" ? receipt.sourceReceiptAt !== null : receipt.targetReceiptAt !== null;
+    if (alreadyRecorded) return { outcome: "reused" };
+    await tx.update(agentMigrationPrecopyChunkReceipts)
+      .set(input.role === "source"
+        ? { sourceEtag: input.etag ?? null, sourceReceiptAt: now, updatedAt: now }
+        : { targetReceiptAt: now, updatedAt: now })
+      .where(where);
+    return { outcome: "recorded" };
+  });
+}
+
+/**
+ * POST /resumable/precopy/control: the source registers pass 1's control
+ * manifest (validated as a pass-2 control is, and it must not name a pass-1
+ * control itself). The first one stands; a different one for the generation
+ * is MIGRATION_CONTROL_MANIFEST_CONFLICT. Answers the chunks still to upload.
+ */
+export async function registerAgentMigrationPrecopyControlManifest(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  control: AgentMigrationControlManifest;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; controlSha256: string; missingChunkIndexes: number[] }> {
+  const now = input.now ?? currentDate();
+  const { registeredNow, ...result } = await getDb().transaction(async (tx) => {
+    const identity = input.control && typeof input.control === "object" ? input.control.identity : undefined;
+    if (!identity || typeof identity.migrationGeneration !== "string" || typeof identity.leaseId !== "string") {
+      throw new Error("MIGRATION_CONTROL_MANIFEST_INVALID");
+    }
+    const row = await lockOpenPrecopySourceRow(tx, input, identity.migrationGeneration, identity.leaseId, now);
+    const validation = validateControlManifestForMigration(input.control, row, "precopy");
+    if (row.precopyControlSha256 && row.precopyControlSha256 !== validation.sha256) {
+      throw new Error("MIGRATION_CONTROL_MANIFEST_CONFLICT");
+    }
+    let migration = row;
+    if (!row.precopyControlSha256) {
+      const [updated] = await tx.update(agentMigrations)
+        .set({ precopyControlManifest: input.control, precopyControlSha256: validation.sha256, updatedAt: now })
+        .where(eq(agentMigrations.id, row.id))
+        .returning();
+      migration = updated;
+      await tx.insert(agentMigrationPrecopyChunkReceipts)
+        .values(input.control.bundle.chunks.map((chunk) => ({
+          migrationId: row.id,
+          transportGeneration: input.control.identity.migrationGeneration,
+          leaseId: input.control.identity.leaseId,
+          chunkIndex: chunk.index,
+          sizeBytes: chunk.sizeBytes,
+          sha256: chunk.sha256,
+          createdAt: now,
+          updatedAt: now,
+        })))
+        .onConflictDoNothing();
+    }
+    const receipts = await tx.select().from(agentMigrationPrecopyChunkReceipts)
+      .where(and(
+        eq(agentMigrationPrecopyChunkReceipts.migrationId, row.id),
+        eq(agentMigrationPrecopyChunkReceipts.transportGeneration, input.control.identity.migrationGeneration),
+      ))
+      .orderBy(asc(agentMigrationPrecopyChunkReceipts.chunkIndex));
+    assertChunkRowsMatchControl(receipts, input.control);
+    return {
+      migration,
+      controlSha256: validation.sha256,
+      missingChunkIndexes: receipts.filter((receipt) => !receipt.sourceReceiptAt).map((receipt) => receipt.chunkIndex),
+      registeredNow: !row.precopyControlSha256,
+    };
+  });
+  if (registeredNow) recordAgentMigrationBundleEncryptionTrace(result.migration, "precopy");
+  return result;
+}
+
+/**
+ * GET /resumable/precopy/control: pass 1's control for either side, and
+ * where pass 1 stands. The source polls it for `targetStagedAt` before it
+ * ends pass 1; the target for `uploadComplete` before it downloads.
+ */
+export async function getAgentMigrationPrecopyControl(input: {
+  migrationId: string;
+  serverId: string;
+  machineId: string;
+  role: "source" | "target";
+  transportToken: string;
+  now?: Date;
+}): Promise<{
+  control: AgentMigrationControlManifest;
+  controlSha256: string;
+  uploadComplete: boolean;
+  targetStagedAt: string | null;
+  precopyEndedAt: string | null;
+}> {
+  const now = input.now ?? currentDate();
+  const [row] = await getDb().select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1);
+  assertResumableMigrationActor(row, { ...input, now });
+  if (!row.precopyDeadlineAt) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+  if (!row.precopyControlManifest || !row.precopyControlSha256) throw new Error("MIGRATION_CONTROL_MANIFEST_MISSING");
+  validateControlManifestForMigration(row.precopyControlManifest, row, "precopy");
+  return {
+    control: row.precopyControlManifest,
+    controlSha256: row.precopyControlSha256,
+    uploadComplete: Boolean(row.precopyUploadCompletedAt),
+    targetStagedAt: row.precopyTargetStagedAt?.toISOString() ?? null,
+    precopyEndedAt: row.precopyEndedAt?.toISOString() ?? null,
+  };
+}
+
+/**
+ * GET /resumable/precopy/chunks (target only): GET URLs for the pass-1
+ * chunks the target has not received, in batches, once the upload is
+ * complete. Same shape as planAgentMigrationChunkTransfers.
+ */
+export async function planAgentMigrationPrecopyChunkDownloads(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  cursor?: number;
+  storage?: StorageBackend | null;
+  now?: Date;
+}): Promise<AgentMigrationChunkTransferPlan> {
+  const db = getDb();
+  const now = input.now ?? currentDate();
+  const [row] = await db.select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1);
+  assertResumableMigrationActor(row, { ...input, machineId: input.targetMachineId, role: "target", now });
+  assertPrecopyTargetRow(row);
+  if (
+    !row.precopyControlManifest
+    || !row.precopyControlSha256
+    || !row.transportGeneration
+    || !row.transportLeaseId
+    || !row.transportSessionId
+    || !row.transportExpiresAt
+  ) {
+    throw new Error("MIGRATION_CONTROL_MANIFEST_MISSING");
+  }
+  if (!row.precopyUploadCompletedAt) throw new Error("MIGRATION_NOT_READY");
+  const storage = input.storage ?? getStorage();
+  if (!storage?.getPresignedUrl) throw new Error("MIGRATION_TRANSPORT_PROVISION_FAILED");
+  const receipts = await db.select().from(agentMigrationPrecopyChunkReceipts)
+    .where(and(
+      eq(agentMigrationPrecopyChunkReceipts.migrationId, row.id),
+      eq(agentMigrationPrecopyChunkReceipts.transportGeneration, row.transportGeneration),
+    ))
+    .orderBy(asc(agentMigrationPrecopyChunkReceipts.chunkIndex));
+  assertChunkRowsMatchControl(receipts, row.precopyControlManifest);
+  const cursor = Number.isSafeInteger(input.cursor) && (input.cursor ?? 0) >= 0 ? input.cursor ?? 0 : 0;
+  const candidates = receipts.filter((receipt) =>
+    receipt.chunkIndex >= cursor && receipt.sourceReceiptAt !== null && receipt.targetReceiptAt === null);
+  const batch = candidates.slice(0, AGENT_MIGRATION_CHUNK_URL_BATCH_LIMIT);
+  const expiresIn = storagePresignExpiresInSeconds(Math.max(1_000, row.transportExpiresAt.getTime() - now.getTime()));
+  // fanout-ok: at most AGENT_MIGRATION_CHUNK_URL_BATCH_LIMIT items, each a local presign with no DB query
+  const chunks = await Promise.all(batch.map(async (receipt) => ({
+    index: receipt.chunkIndex,
+    sizeBytes: receipt.sizeBytes,
+    sha256: receipt.sha256,
+    method: "GET" as const,
+    url: await storage.getPresignedUrl!(
+      precopyChunkStorageKey(row.transportSessionId!, row.transportGeneration!, receipt.chunkIndex),
+      { expiresIn, responseContentType: "application/octet-stream" },
+    ),
+  })));
+  const nextCandidate = candidates[batch.length];
+  return {
+    migrationId: row.id,
+    migrationGeneration: row.transportGeneration,
+    leaseId: row.transportLeaseId,
+    controlSha256: row.precopyControlSha256,
+    chunks,
+    nextCursor: nextCandidate?.chunkIndex ?? null,
+    complete: candidates.length === 0,
+  };
+}
+
+/**
+ * POST /resumable/precopy/upload-complete: every pass-1 chunk is uploaded,
+ * so the target may download it. Only while pass 1 is open; a repeat after
+ * it was recorded answers the same row.
+ */
+export async function completeAgentMigrationPrecopyUpload(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  migrationGeneration: string;
+  leaseId: string;
+  controlSha256: string;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const now = input.now ?? currentDate();
+  return await getDb().transaction(async (tx) => {
+    const row = await lockPrecopySourceRow(tx, input, input.migrationGeneration, now);
+    if (
+      row.transportLeaseId !== input.leaseId
+      || row.precopyControlSha256 !== input.controlSha256
+      || !row.precopyControlManifest
+    ) {
+      throw new Error("MIGRATION_GENERATION_STALE");
+    }
+    if (row.precopyUploadCompletedAt) return { migration: row, changed: false };
+    if (!agentMigrationPrecopyDelivers(row, now)) throw new Error("MIGRATION_PRECOPY_CLOSED");
+    const receipts = await tx.select().from(agentMigrationPrecopyChunkReceipts)
+      .where(and(
+        eq(agentMigrationPrecopyChunkReceipts.migrationId, row.id),
+        eq(agentMigrationPrecopyChunkReceipts.transportGeneration, input.migrationGeneration),
+      ))
+      .orderBy(asc(agentMigrationPrecopyChunkReceipts.chunkIndex));
+    assertChunkRowsMatchControl(receipts, row.precopyControlManifest);
+    if (receipts.some((receipt) => !receipt.sourceReceiptAt)) throw new Error("MIGRATION_CHUNKS_MISSING");
+    const [updated] = await tx.update(agentMigrations)
+      .set({ precopyUploadCompletedAt: now, updatedAt: now })
+      .where(eq(agentMigrations.id, row.id))
+      .returning();
+    return { migration: updated, changed: true };
+  });
+}
+
+/**
+ * POST /resumable/precopy/target-staged (target only): the target extracted
+ * pass 1 into its precopy staging and names the pass-1 control it staged.
+ * From here pass 2's control may name it (`precopy.controlSha256`). The
+ * first report stands. Recorded only while the move is still in
+ * provisioning/prep (later, pass 2's control is already registered without
+ * it); `stagedAt` null then, and the target merges nothing.
+ */
+export async function recordAgentMigrationPrecopyTargetStaged(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const parsed = agentMigrationPrecopyTargetStagedSchema.safeParse(input.body);
+  if (!parsed.success) throw new Error("MIGRATION_PRECOPY_REPORT_INVALID");
+  const now = input.now ?? currentDate();
+  return await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(eq(agentMigrations.id, input.migrationId))
+      .limit(1)
+      .for("update");
+    assertResumableMigrationActor(row, { ...input, machineId: input.targetMachineId, role: "target", now });
+    if (parsed.data.migrationGeneration !== row.transportGeneration) throw new Error("MIGRATION_GENERATION_STALE");
+    assertPrecopyTargetRow(row);
+    if (!row.precopyUploadCompletedAt) throw new Error("MIGRATION_NOT_READY");
+    if (parsed.data.controlSha256 !== row.precopyControlSha256) throw new Error("MIGRATION_PRECOPY_CONTROL_MISMATCH");
+    if (row.precopyTargetStagedAt || (row.state !== "provisioning" && row.state !== "prep")) {
+      return { migration: row, changed: false };
+    }
+    const [updated] = await tx.update(agentMigrations)
+      .set({ precopyTargetStagedAt: now, updatedAt: now })
+      .where(eq(agentMigrations.id, row.id))
+      .returning();
+    return { migration: updated, changed: true };
+  });
+}
+
+/**
+ * POST /resumable/precopy/target-failed (target only): the target could not
+ * stage pass 1. Ends pass 1 as /precopy/end abandoned does (trace reason
+ * `target_failed`, with the target's step): messages queue from now, the
+ * drain and the ordinary prep window run from now, and the source, polling
+ * GET /precopy/control, sees `precopyEndedAt` and moves the workspace in one
+ * pass now, instead of waiting out AGENT_MIGRATION_PRECOPY_TARGET_STAGED_WAIT_MS.
+ * Nothing changes once the target staged it (that report stands), pass 1
+ * already ended, or the move left provisioning/prep. A stale generation is
+ * MIGRATION_GENERATION_STALE.
+ */
+export async function recordAgentMigrationPrecopyTargetFailed(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<{ migration: AgentMigrationRow; changed: boolean }> {
+  const parsed = agentMigrationPrecopyTargetFailedSchema.safeParse(input.body);
+  if (!parsed.success) throw new Error("MIGRATION_PRECOPY_REPORT_INVALID");
+  const now = input.now ?? currentDate();
+  const result = await getDb().transaction(async (tx) => {
+    const [row] = await tx.select().from(agentMigrations)
+      .where(eq(agentMigrations.id, input.migrationId))
+      .limit(1)
+      .for("update");
+    assertResumableMigrationActor(row, { ...input, machineId: input.targetMachineId, role: "target", now });
+    if (parsed.data.migrationGeneration !== row.transportGeneration) throw new Error("MIGRATION_GENERATION_STALE");
+    assertPrecopyTargetRow(row);
+    if (row.precopyTargetStagedAt) return { migration: row, changed: false };
+    return await endAgentMigrationPrecopyWindow(tx, row, now);
+  });
+  if (result.changed) {
+    recordAgentMigrationPrecopyEndedTrace(result.migration, now, "abandoned", "target_failed", parsed.data.reason);
+  }
+  return result;
+}
+
+// ── Two-pass move: pass 2's retransmit rounds (#wg-agent-migration:#32 §00.6 (1), PLAN-twopass PR 5) ──
+
+/**
+ * A retransmit round can be asked for, uploaded and read only on a move whose
+ * pass 2 is a delta of a staged pass 1 (its control names it), between the
+ * upload's completion and the flip: in the same downtime window, and never
+ * after the target holds authority.
+ */
+const PRECOPY_RETRANSMIT_STATES: ReadonlySet<AgentMigrationState> = new Set(["ready", "in_transit"]);
+
+function assertPrecopyRetransmitRow(row: AgentMigrationRow): void {
+  if (!row.precopyDeadlineAt || !row.transportControlManifest?.precopy) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+  if (!PRECOPY_RETRANSMIT_STATES.has(row.state)) throw new Error("MIGRATION_PRECOPY_CLOSED");
+  if (!row.transportUploadCompletedAt) throw new Error("MIGRATION_NOT_READY");
+}
+
+/** The current generation's rounds, in round order. */
+function currentRetransmitRounds(row: AgentMigrationRow): AgentMigrationPrecopyRetransmitRound[] {
+  return (row.precopyRetransmits ?? [])
+    .filter((round) => round.migrationGeneration === row.transportGeneration)
+    .sort((a, b) => a.round - b.round);
+}
+
+/** The row's rounds with `round` (current generation) replaced. */
+function withRetransmitRound(row: AgentMigrationRow, round: AgentMigrationPrecopyRetransmitRound): AgentMigrationPrecopyRetransmitRound[] {
+  const others = (row.precopyRetransmits ?? [])
+    .filter((existing) => existing.migrationGeneration !== round.migrationGeneration || existing.round !== round.round);
+  return [...others, round];
+}
+
+export function precopyRetransmitChunkStorageKey(sessionId: string, generation: string, round: number, chunkIndex: number): string {
+  return `${resumableGenerationKeyPrefix(sessionId, generation)}/precopy/retransmit/${round}/chunks/${chunkIndex}`;
+}
+
+async function lockRetransmitRow(
+  tx: DatabaseExecutor,
+  input: { migrationId: string; serverId: string; machineId: string; role: "source" | "target"; transportToken: string },
+  migrationGeneration: string,
+  now: Date,
+): Promise<AgentMigrationRow> {
+  const [row] = await tx.select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1)
+    .for("update");
+  assertResumableMigrationActor(row, { ...input, now });
+  if (migrationGeneration !== row.transportGeneration) throw new Error("MIGRATION_GENERATION_STALE");
+  assertPrecopyRetransmitRow(row);
+  return row;
+}
+
+/**
+ * POST /resumable/precopy/retransmit-request (target only): the final-manifest
+ * entries the target's merged staging does not match, for the next round
+ * (1, then 2 once round 1 is uploaded). A repeat of a recorded round with the
+ * same entries answers it again; anything else for a recorded round, or a
+ * round out of turn, is MIGRATION_PRECOPY_RETRANSMIT_INVALID.
+ */
+export async function requestAgentMigrationPrecopyRetransmit(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  body: unknown;
+  now?: Date;
+}): Promise<{ round: AgentMigrationPrecopyRetransmitRound; changed: boolean }> {
+  const parsed = agentMigrationPrecopyRetransmitRequestSchema.safeParse(input.body);
+  if (!parsed.success) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+  const request = parsed.data;
+  const now = input.now ?? currentDate();
+  return await getDb().transaction(async (tx) => {
+    const row = await lockRetransmitRow(tx, { ...input, machineId: input.targetMachineId, role: "target" }, request.migrationGeneration, now);
+    const rounds = currentRetransmitRounds(row);
+    const existing = rounds.find((round) => round.round === request.round);
+    if (existing) {
+      const same = existing.finalManifestSha256 === request.finalManifestSha256
+        && existing.entries.length === request.entries.length
+        && existing.entries.every((entry, index) => entry === request.entries[index]);
+      if (!same) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+      return { round: existing, changed: false };
+    }
+    const previous = rounds.at(-1);
+    if (
+      request.round !== rounds.length + 1
+      || request.round > AGENT_MIGRATION_PRECOPY_RETRANSMIT_MAX_ROUNDS
+      || (previous && (!previous.completedAt || previous.finalManifestSha256 !== request.finalManifestSha256))
+      || !row.transportSessionId
+    ) {
+      throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+    }
+    const round: AgentMigrationPrecopyRetransmitRound = {
+      migrationGeneration: request.migrationGeneration,
+      sessionId: row.transportSessionId,
+      round: request.round,
+      finalManifestSha256: request.finalManifestSha256,
+      entries: request.entries,
+      requestedAt: now.toISOString(),
+      chunks: [],
+    };
+    await tx.update(agentMigrations)
+      .set({ precopyRetransmits: withRetransmitRound(row, round), updatedAt: now })
+      .where(eq(agentMigrations.id, row.id));
+    return { round, changed: true };
+  });
+}
+
+/**
+ * GET /resumable/precopy/retransmit-request (source only): the round the
+ * target asked for that the source has not uploaded yet, if any. `open` false:
+ * no round can come any more (the move is past the flip, or its pass 2 is not
+ * a delta); the source stops asking.
+ */
+export async function getAgentMigrationPrecopyRetransmitRequest(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  now?: Date;
+}): Promise<{ open: boolean; request: { round: number; finalManifestSha256: string; entries: number[] } | null }> {
+  const now = input.now ?? currentDate();
+  const [row] = await getDb().select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1);
+  assertResumableMigrationActor(row, { ...input, machineId: input.sourceMachineId, role: "source", now });
+  if (!row.precopyDeadlineAt) throw new Error("MIGRATION_PRECOPY_NOT_OFFERED");
+  const open = PRECOPY_RETRANSMIT_STATES.has(row.state) && Boolean(row.transportControlManifest?.precopy);
+  const pending = open ? currentRetransmitRounds(row).find((round) => !round.completedAt) : undefined;
+  return {
+    open,
+    request: pending ? { round: pending.round, finalManifestSha256: pending.finalManifestSha256, entries: pending.entries } : null,
+  };
+}
+
+/**
+ * POST /resumable/precopy/retransmit/:round/stream-chunks/:i (source only): a
+ * PUT URL for one chunk of a round the target asked for and the source has not
+ * completed. The chunk is recorded first (the cleanup's key list); once the
+ * round is complete its chunk set is fixed.
+ */
+export async function prepareAgentMigrationPrecopyRetransmitChunk(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  migrationGeneration: string;
+  leaseId: string;
+  round: number;
+  chunkIndex: number;
+  sizeBytes: number;
+  sha256: string;
+  now?: Date;
+  storage?: StorageBackend | null;
+}): Promise<{ uploaded: boolean; url: string | null }> {
+  assertStreamedChunkShape(input);
+  const storage = input.storage ?? getStorage();
+  if (!storage?.getPresignedPutUrl) throw new Error("MIGRATION_TRANSPORT_PROVISION_FAILED");
+  const now = input.now ?? currentDate();
+  const { row, round } = await getDb().transaction(async (tx) => {
+    const row = await lockRetransmitRow(tx, { ...input, machineId: input.sourceMachineId, role: "source" }, input.migrationGeneration, now);
+    if (input.leaseId !== row.transportLeaseId) throw new Error("MIGRATION_GENERATION_STALE");
+    const round = currentRetransmitRounds(row).find((candidate) => candidate.round === input.round);
+    if (!round) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+    const recorded = round.chunks.find((chunk) => chunk.index === input.chunkIndex);
+    if (recorded) {
+      if (recorded.sizeBytes !== input.sizeBytes || recorded.sha256 !== input.sha256) throw new Error("MIGRATION_CHUNK_RECEIPT_MISMATCH");
+      return { row, round };
+    }
+    if (round.completedAt) throw new Error("MIGRATION_CHUNK_RECEIPT_MISMATCH");
+    const updated: AgentMigrationPrecopyRetransmitRound = {
+      ...round,
+      chunks: [...round.chunks, { index: input.chunkIndex, sizeBytes: input.sizeBytes, sha256: input.sha256 }]
+        .sort((a, b) => a.index - b.index),
+    };
+    await tx.update(agentMigrations)
+      .set({ precopyRetransmits: withRetransmitRound(row, updated), updatedAt: now })
+      .where(eq(agentMigrations.id, row.id));
+    return { row, round: updated };
+  });
+  if (round.completedAt) return { uploaded: true, url: null };
+  const expiresIn = storagePresignExpiresInSeconds(Math.max(1_000, row.transportExpiresAt!.getTime() - now.getTime()));
+  return {
+    uploaded: false,
+    url: await storage.getPresignedPutUrl(
+      precopyRetransmitChunkStorageKey(round.sessionId, round.migrationGeneration, round.round, input.chunkIndex),
+      { expiresIn, contentType: "application/octet-stream" },
+    ),
+  };
+}
+
+/**
+ * POST /resumable/precopy/retransmit/:round/control (source only): the
+ * round's control, once every chunk it names was uploaded (exactly the chunks
+ * recorded for the round). Checked as pass 2's control is (identity, limits,
+ * summary), without a `precopy` ref; the round is then complete and the
+ * target may download it. A repeat with the same control answers it again.
+ */
+export async function completeAgentMigrationPrecopyRetransmit(input: {
+  migrationId: string;
+  serverId: string;
+  sourceMachineId: string;
+  transportToken: string;
+  migrationGeneration: string;
+  leaseId: string;
+  round: number;
+  control: AgentMigrationControlManifest;
+  now?: Date;
+}): Promise<{ controlSha256: string; changed: boolean }> {
+  const now = input.now ?? currentDate();
+  const { completedRow, ...result } = await getDb().transaction(async (tx): Promise<{ controlSha256: string; changed: boolean; completedRow: AgentMigrationRow | null }> => {
+    const row = await lockRetransmitRow(tx, { ...input, machineId: input.sourceMachineId, role: "source" }, input.migrationGeneration, now);
+    if (input.leaseId !== row.transportLeaseId) throw new Error("MIGRATION_GENERATION_STALE");
+    const round = currentRetransmitRounds(row).find((candidate) => candidate.round === input.round);
+    if (!round) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+    const validated = validateControlManifestForMigration(input.control, row, "retransmit");
+    if (round.completedAt) {
+      if (round.controlSha256 !== validated.sha256) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+      return { controlSha256: validated.sha256, changed: false, completedRow: null };
+    }
+    const chunks = input.control.bundle.chunks;
+    if (
+      chunks.length !== round.chunks.length
+      || chunks.some((chunk, index) => {
+        const recorded = round.chunks[index];
+        return !recorded || recorded.index !== chunk.index || recorded.sizeBytes !== chunk.sizeBytes || recorded.sha256 !== chunk.sha256;
+      })
+    ) {
+      throw new Error("MIGRATION_CHUNK_RECEIPT_SET_MISMATCH");
+    }
+    const completed: AgentMigrationPrecopyRetransmitRound = {
+      ...round,
+      control: input.control,
+      controlSha256: validated.sha256,
+      completedAt: now.toISOString(),
+    };
+    await tx.update(agentMigrations)
+      .set({ precopyRetransmits: withRetransmitRound(row, completed), updatedAt: now })
+      .where(eq(agentMigrations.id, row.id));
+    return { controlSha256: validated.sha256, changed: true, completedRow: row };
+  });
+  if (completedRow) recordAgentMigrationBundleEncryptionTrace(completedRow, "retransmit");
+  return result;
+}
+
+/**
+ * GET /resumable/precopy/retransmit/:round (target only): the round's
+ * control and a GET URL for each of its chunks once the source completed it;
+ * `complete` false until then.
+ */
+export async function getAgentMigrationPrecopyRetransmit(input: {
+  migrationId: string;
+  serverId: string;
+  targetMachineId: string;
+  transportToken: string;
+  round: number;
+  now?: Date;
+  storage?: StorageBackend | null;
+}): Promise<{
+  complete: boolean;
+  control: AgentMigrationControlManifest | null;
+  controlSha256: string | null;
+  chunks: Array<{ index: number; sizeBytes: number; sha256: string; method: "GET"; url: string }>;
+}> {
+  const now = input.now ?? currentDate();
+  const [row] = await getDb().select().from(agentMigrations)
+    .where(eq(agentMigrations.id, input.migrationId))
+    .limit(1);
+  assertResumableMigrationActor(row, { ...input, machineId: input.targetMachineId, role: "target", now });
+  assertPrecopyRetransmitRow(row);
+  const round = currentRetransmitRounds(row).find((candidate) => candidate.round === input.round);
+  if (!round) throw new Error("MIGRATION_PRECOPY_RETRANSMIT_INVALID");
+  if (!round.completedAt || !round.control || !round.controlSha256) {
+    return { complete: false, control: null, controlSha256: null, chunks: [] };
+  }
+  const storage = input.storage ?? getStorage();
+  if (!storage?.getPresignedUrl) throw new Error("MIGRATION_TRANSPORT_PROVISION_FAILED");
+  const expiresIn = storagePresignExpiresInSeconds(Math.max(1_000, row.transportExpiresAt!.getTime() - now.getTime()));
+  // fanout-ok: a retransmit round's chunks (a handful; at most AGENT_MIGRATION_MAX_CHUNKS), each a local presign with no DB query
+  const chunks = await Promise.all(round.chunks.map(async (chunk) => ({
+    index: chunk.index,
+    sizeBytes: chunk.sizeBytes,
+    sha256: chunk.sha256,
+    method: "GET" as const,
+    url: await storage.getPresignedUrl!(
+      precopyRetransmitChunkStorageKey(round.sessionId, round.migrationGeneration, round.round, chunk.index),
+      { expiresIn, responseContentType: "application/octet-stream" },
+    ),
+  })));
+  return { complete: true, control: round.control, controlSha256: round.controlSha256, chunks };
+}
+
+function isPrecopyControlRef(value: unknown): value is { controlSha256: string } {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const keys = Object.keys(value);
+  const sha = (value as { controlSha256?: unknown }).controlSha256;
+  return keys.length === 1 && keys[0] === "controlSha256" && typeof sha === "string" && /^[0-9a-f]{64}$/.test(sha);
 }
 
 function safeHashEquals(leftHex: string, rightHex: string): boolean {
@@ -1578,7 +2937,8 @@ function deadlineForState(row: Pick<AgentMigrationRow, "state" | "prepDeadlineAt
 }
 
 export function planZenMigratingDelivery(input: {
-  migration: Pick<AgentMigrationRow, "state" | "prepDeadlineAt" | "transferDeadlineAt" | "arrivalDeadlineAt"> & Partial<Pick<AgentMigrationRow, "targetKind">> | null;
+  migration: Pick<AgentMigrationRow, "state" | "prepDeadlineAt" | "transferDeadlineAt" | "arrivalDeadlineAt">
+    & Partial<Pick<AgentMigrationRow, "targetKind">> & AgentMigrationPrecopyWindow | null;
   now?: Date;
 }): ZenMigratingDeliveryDecision {
   if (!input.migration || !isActiveState(input.migration.state)) {
@@ -1598,7 +2958,68 @@ export function planZenMigratingDelivery(input: {
   if (now.getTime() > deadline.getTime()) {
     return { action: "deadline-expired", reason };
   }
+  if (agentMigrationPrecopyDelivers(input.migration, now)) {
+    return { action: "deliver", reason: "precopy" };
+  }
   return { action: "queue", reason: "zen-migrating" };
+}
+
+type AgentMigrationPrecopyWindow = Partial<Pick<AgentMigrationRow, "precopyDeadlineAt" | "precopyStartedAt" | "precopyEndedAt" | "sourceQuiescedAt">>;
+type AgentMigrationPrecopyTimes = Partial<Pick<AgentMigrationRow, "precopyDeadlineAt" | "precopyStartedAt" | "precopyEndedAt">>;
+
+/**
+ * Two-pass move (§00.7, Tenny: messages keep reaching the agent during pass 1;
+ * they queue from the drain): true while the migration offered precopy, is
+ * still in provisioning/prep, and pass 1 has not ended (no precopy end, no
+ * source quiesce, before precopyDeadlineAt). A single-pass migration never
+ * delivers here, exactly as before.
+ */
+export function agentMigrationPrecopyDelivers(
+  migration: Pick<AgentMigrationRow, "state"> & AgentMigrationPrecopyWindow,
+  now: Date,
+): boolean {
+  if (migration.state !== "provisioning" && migration.state !== "prep") return false;
+  if (!migration.precopyDeadlineAt || migration.precopyEndedAt || migration.sourceQuiescedAt) return false;
+  const beginBy = agentMigrationPrecopyBeginTimedOutAt(migration);
+  if (beginBy && now.getTime() >= beginBy.getTime()) return false;
+  return now.getTime() < migration.precopyDeadlineAt.getTime();
+}
+
+/**
+ * Begin timeout (#wg-agent-migration:#32 PLAN-twopass PR 3, Tenny on #17739):
+ * a source must call /precopy/begin within the ordinary prep window from the
+ * start (start + DEFAULT_PREP_DEADLINE_MS; the start is precopyDeadlineAt −
+ * the budget). Past it, with no begin, pass 1 is over: the gate closes at
+ * once (agentMigrationPrecopyDelivers), the remediation worker ends the window
+ * (closeAgentMigrationPrecopyBeginTimeout) and a late begin is CLOSED. Null
+ * when it no longer applies: single pass, or the source has begun.
+ */
+export function agentMigrationPrecopyBeginTimedOutAt(
+  migration: AgentMigrationPrecopyWindow,
+): Date | null {
+  if (!migration.precopyDeadlineAt || migration.precopyStartedAt) return null;
+  return new Date(migration.precopyDeadlineAt.getTime() - AGENT_MIGRATION_PRECOPY_BUDGET_MS + DEFAULT_PREP_DEADLINE_MS);
+}
+
+/**
+ * When messages to the agent start queuing for this move: the start of its
+ * downtime (#wg-agent-migration:#32 §00.3, Tenny: from the queue's start to
+ * the agent starting on the target). A single-pass move queues from its
+ * creation: planZenMigratingDelivery queues in every active state before
+ * `starting` (provisioning and prep included), and a row is created active. A
+ * two-pass move delivers during pass 1 (agentMigrationPrecopyDelivers), so
+ * its queue starts at the earliest of the precopy end, the source quiesce,
+ * the precopy deadline and, while the source has not begun, the begin timeout. The tests "the queue starts at creation ..." and
+ * "a two-pass move queues from ..." pin this to the gate.
+ */
+export function agentMigrationQueueStartedAt(
+  row: Pick<AgentMigrationRow, "createdAt"> & AgentMigrationPrecopyWindow,
+): Date {
+  if (!row.precopyDeadlineAt) return row.createdAt;
+  const ends = [row.precopyEndedAt, row.sourceQuiescedAt, row.precopyDeadlineAt, agentMigrationPrecopyBeginTimedOutAt(row)]
+    .filter((at): at is Date => at instanceof Date)
+    .map((at) => at.getTime());
+  return new Date(Math.max(row.createdAt.getTime(), Math.min(...ends)));
 }
 
 async function abortElapsedDeadlineMigration(
@@ -1749,6 +3170,40 @@ export async function getAgentMigrationGateActive(
   executor?: DatabaseExecutor,
   now: Date = currentDate(),
 ): Promise<Map<string, boolean>> {
+  return await readAgentMigrationGates(agentIds, executor, now, false);
+}
+
+/**
+ * Whether an active migration holds each agent's deliveries (the wake gate,
+ * `zen_migrating`): getAgentMigrationGateActive, except while a two-pass move
+ * is in pass 1 (agentMigrationPrecopyDelivers), when messages still reach the
+ * agent. Only delivery reads this; "has an active migration" stays
+ * getAgentMigrationGateActive / getActiveAgentMigration.
+ */
+export async function getAgentMigrationDeliveryGates(
+  agentIds: readonly string[],
+  executor?: DatabaseExecutor,
+  now: Date = currentDate(),
+): Promise<Map<string, boolean>> {
+  return await readAgentMigrationGates(agentIds, executor, now, true);
+}
+
+/** getAgentMigrationDeliveryGates for one agent. */
+export async function getAgentMigrationDeliveryGated(
+  agentId: string,
+  executor?: DatabaseExecutor,
+  now: Date = currentDate(),
+): Promise<boolean> {
+  const { migration } = await getAgentMigrationGateStatus(agentId, executor, now);
+  return Boolean(migration) && !agentMigrationPrecopyDelivers(migration!, now);
+}
+
+async function readAgentMigrationGates(
+  agentIds: readonly string[],
+  executor: DatabaseExecutor | undefined,
+  now: Date,
+  precopyDelivers: boolean,
+): Promise<Map<string, boolean>> {
   const gated = new Map(agentIds.map((id) => [id, false]));
   if (agentIds.length === 0 || (!executor && !isDatabaseInitialized())) return gated;
   const rows = await withDbTraceAttributes(
@@ -1761,7 +3216,9 @@ export async function getAgentMigrationGateActive(
       )),
   );
   for (const row of rows) {
-    if (planZenMigratingDelivery({ migration: row, now }).action !== "deadline-expired") gated.set(row.agentId, true);
+    if (planZenMigratingDelivery({ migration: row, now }).action === "deadline-expired") continue;
+    if (precopyDelivers && agentMigrationPrecopyDelivers(row, now)) continue;
+    gated.set(row.agentId, true);
   }
   return gated;
 }
@@ -1865,11 +3322,16 @@ async function insertAgentMigration(
 ): Promise<AgentMigrationRow> {
   if (input.actorFence) await lockAgentMigrationActorAuthority(executor, input.agentId, input.actorFence);
   const now = input.now ?? currentDate();
-  const transferDeadlineAt = addMs(now, input.transferDeadlineMs ?? DEFAULT_TRANSFER_DEADLINE_MS);
+  // Two-pass: pass 1 runs first, with the agent working; everything after it
+  // keeps today's windows, shifted by the pass-1 budget.
+  const precopy = input.precopy === true && input.sourceDrainsBeforeStop === true && !input.hostedTarget;
+  const precopyDeadlineAt = precopy ? addMs(now, AGENT_MIGRATION_PRECOPY_BUDGET_MS) : null;
+  const precopyMs = precopy ? AGENT_MIGRATION_PRECOPY_BUDGET_MS : 0;
+  const transferDeadlineAt = addMs(now, precopyMs + (input.transferDeadlineMs ?? DEFAULT_TRANSFER_DEADLINE_MS));
   const deadlines: AgentMigrationDeadlines = {
     prepDeadlineAt: addMs(
       now,
-      (input.prepDeadlineMs ?? DEFAULT_PREP_DEADLINE_MS) + (input.sourceDrainsBeforeStop ? AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS : 0),
+      precopyMs + (input.prepDeadlineMs ?? DEFAULT_PREP_DEADLINE_MS) + (input.sourceDrainsBeforeStop ? AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS : 0),
     ),
     transferDeadlineAt,
     arrivalDeadlineAt: addMs(transferDeadlineAt, input.arrivalDeadlineMs ?? DEFAULT_ARRIVAL_DEADLINE_MS),
@@ -1896,6 +3358,7 @@ async function insertAgentMigration(
     .for("update");
   const sourceMachine = migrationMachines.find((machine) => machine.id === agent.machineId);
   if (!sourceMachine) throw new Error("AGENT_HAS_NO_SOURCE_MACHINE");
+  if (input.agentRetry && input.batch) throw new Error("MIGRATION_RETRY_AND_BATCH_EXCLUSIVE");
   if (input.agentRetry) {
     await lockAndCheckAgentMigrationRetry(executor, {
       agentId: agent.id,
@@ -1935,11 +3398,20 @@ async function insertAgentMigration(
         grantKey: `agent_migration:${randomUUID()}`,
         initiatedByUserId: input.initiatedByUserId ?? null,
         retryOfMigrationId: input.agentRetry?.retryOfMigrationId ?? null,
-        triggeredByAgentId: input.agentRetry?.triggeredByAgentId ?? null,
+        triggeredByAgentId: input.agentRetry?.triggeredByAgentId ?? input.batch?.triggeredByAgentId ?? null,
+        batchId: input.batch?.batchId ?? null,
         userIgnoreAdditions: input.leaveOut ?? null,
         prepDeadlineAt: deadlines.prepDeadlineAt,
         transferDeadlineAt: deadlines.transferDeadlineAt,
         arrivalDeadlineAt: deadlines.arrivalDeadlineAt,
+        precopyDeadlineAt,
+        transportBundleEncryption: decideAgentMigrationBundleEncryption({
+          hostedTarget: target.kind === "hosted",
+          sourceCapable: input.bundleEncryption?.sourceCapable === true,
+          targetCapable: input.bundleEncryption?.targetCapable === true,
+          flagOn: input.bundleEncryption?.flagOn === true,
+          flagUnavailable: input.bundleEncryption?.flagUnavailable === true,
+        }),
         createdAt: now,
         updatedAt: now,
       });
@@ -2021,9 +3493,18 @@ async function insertAgentMigrationRow(
  * source has quiesced, or for a migration without that room: the source
  * stops at once.
  */
-export function sourceDrainUntil(migration: Pick<AgentMigrationRow, "prepDeadlineAt" | "createdAt" | "sourceQuiescedAt">): Date | null {
+export function sourceDrainUntil(
+  migration: Pick<AgentMigrationRow, "prepDeadlineAt" | "createdAt" | "sourceQuiescedAt">
+    & Partial<Pick<AgentMigrationRow, "precopyEndedAt">>,
+): Date | null {
   if (migration.sourceQuiescedAt) return null;
-  const untilMs = migration.prepDeadlineAt.getTime() - DEFAULT_PREP_DEADLINE_MS;
+  let untilMs = migration.prepDeadlineAt.getTime() - DEFAULT_PREP_DEADLINE_MS;
+  // Two-pass (§C6): the drain starts when pass 1 ends, not at creation, and
+  // gets the drain cap from there (recordAgentMigrationPrecopyEnd also pulls
+  // the prep deadline in to match, so this is normally the same instant).
+  if (migration.precopyEndedAt) {
+    untilMs = Math.min(untilMs, migration.precopyEndedAt.getTime() + AGENT_MIGRATION_SOURCE_DRAIN_MAX_MS);
+  }
   return untilMs > migration.createdAt.getTime() ? new Date(untilMs) : null;
 }
 
@@ -2094,6 +3575,19 @@ function buildTransportLeaseDelivery(input: {
       targetMachineId: migrationTargetControlIdentity(migration),
       expectedMigrationRevision: migration.transportExpectedMigrationRevision,
       ...(drainUntil ? { sourceDrainUntil: drainUntil.toISOString() } : {}),
+      // Both roles, from the row's decision only (§6.1): the source waits for
+      // the target's key and seals, the target makes one and refuses plaintext.
+      ...(agentMigrationBundleEncrypted(migration) ? { bundleEncryption: { scheme: AGENT_MIGRATION_BUNDLE_ENCRYPTION_SCHEME } } : {}),
+      // Both roles; AgentOrchestrator drops it for a Computer that does not
+      // advertise its role's precopy capability (now).
+      ...(migration.precopyDeadlineAt
+        ? {
+          precopy: {
+            deadlineAt: migration.precopyDeadlineAt.toISOString(),
+            ...(migration.precopyEndedAt ? { endedAt: migration.precopyEndedAt.toISOString() } : {}),
+          },
+        }
+        : {}),
     },
   };
 }
@@ -2131,6 +3625,8 @@ async function insertAgentMigrationProvisioning(
     .where(and(eq(agentMigrations.id, row.id), eq(agentMigrations.revision, row.revision)))
     .returning();
   if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
+  // Its bundle chunks are deleted from object storage once it ends (agentMigrationChunkCleanup.ts).
+  await enqueueAgentMigrationChunkCleanup(executor, updated.id, now);
   return {
     migration: updated,
     source: buildTransportLeaseDelivery({ migration: updated, role: "source", token: sourceToken }),
@@ -2192,6 +3688,14 @@ export async function reprovisionAgentMigrationTransport(input: {
         transportControlSha256: null,
         transportControlRegisteredAt: null,
         transportUploadCompletedAt: null,
+        // Pass 1 belongs to the old generation too (§C5): its chunks stay
+        // under that generation's receipts for the chunk cleanup.
+        precopyControlManifest: null,
+        precopyControlSha256: null,
+        precopyUploadCompletedAt: null,
+        precopyTargetStagedAt: null,
+        // The decision stands (§6.1); the target's key was this generation's (§5.7).
+        transportBundleEncryption: agentMigrationBundleEncryptionForNewGeneration(row.transportBundleEncryption),
         sourceQuiesceReceipt: null,
         sourceQuiescedAt: null,
         // A drain report belongs to the lost generation's wait.
@@ -2898,6 +4402,8 @@ export async function flipAgentMigrationTargetImport(input: {
 }): Promise<AgentMigrationTargetImportView> {
   const db = getDb();
   const now = input.now ?? currentDate();
+  // Set when this call moved the agent (not on a replay of a flip already done).
+  let flippedAgentId: string | null = null;
   const view = await db.transaction(async (tx): Promise<AgentMigrationTargetImportView | null> => {
     const [row] = await tx.select().from(agentMigrations).where(eq(agentMigrations.id, input.migrationId)).limit(1);
     const migration = assertTargetImportRow({ row, serverId: input.serverId, targetMachineId: input.targetMachineId });
@@ -2942,6 +4448,7 @@ export async function flipAgentMigrationTargetImport(input: {
     // The source's runner credentials go with the flip. The target can mint
     // only once it holds the agent, i.e. after this flip; its keys are spared anyway.
     await revokeRunnerCredentialsOffMachine(tx, { agentIds: [migration.agentId], machineId: migration.targetMachineId, now });
+    flippedAgentId = migration.agentId;
 
     const [updated] = await tx.update(agentMigrations)
       .set({
@@ -2960,6 +4467,8 @@ export async function flipAgentMigrationTargetImport(input: {
     if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
     return targetImportView(updated);
   });
+  // The source Computer's screen is not the target's (docs/contracts/agent-screen.md), deleted after the flip commits.
+  if (flippedAgentId) await deleteAgentScreen(flippedAgentId);
   if (!view) throw new Error("MIGRATION_TARGET_COMPUTER_DETACHED");
   return view;
 }
@@ -3155,13 +4664,92 @@ export async function completeAgentMigrationAutoStart(input: {
       ))
       .returning();
     if (!updated) throw new Error("MIGRATION_CONCURRENT_UPDATE");
-    await enqueueAgentMigrationCompletedReceipt(tx, updated, now, receiptHooks);
+    await enqueueAgentMigrationCompletedReceipt(tx, updated, now, receiptHooks, agentMigrationMoveTimes(updated));
     transitioned = true;
     return updated;
   });
+  if (transitioned) recordAgentMigrationCompletedTrace(result);
+  if (transitioned) {
+    // Computer-to-Computer migration preserves the agent's session, so only clear
+    // old-machine account/model blockers (`InputTooLargeError` & retryable turns remain accurate).
+    await clearFailedTurnsByClassesForAgent(
+      result.agentId,
+      AGENT_RECOVERY_CLEARED_FAILED_TURN_CLASSES,
+      "migrated",
+      result.serverId,
+    ).catch((err) => {
+      console.warn(`[AgentMigration] failed-turn clear after migration ${result.id} failed:`, err instanceof Error ? err.message : String(err));
+    });
+  }
   // #proj-raft-computer:#135: watched until its first completed turn on the target (agentMigrationLanding.ts).
   if (transitioned) await watchMigrationLanding(result, now.getTime());
   return result;
+}
+
+/**
+ * `server.agent_migration.completed`, once per move, on both completion
+ * writes: a Computer target's (completeAgentMigrationAutoStart) and a hosted
+ * target's (hostedAgentMigrationCompletion.ts completeHostedAgentMigration).
+ * Measurement only: called after the commit, and a failure is logged and
+ * swallowed, so it never turns a completed move into an error.
+ */
+export function recordAgentMigrationCompletedTrace(
+  row: Pick<AgentMigrationRow, "id" | "createdAt" | "completedAt" | "sourceQuiescedAt" | "arrivedAt" | "targetKind">
+    & AgentMigrationPrecopyTimes,
+): void {
+  try {
+    recordTraceEvent("server.agent_migration.completed", agentMigrationCompletedTraceAttrs(row));
+  } catch (error) {
+    console.warn(`[AgentMigration] completed trace not recorded for ${row.id}:`, error instanceof Error ? error.message : String(error));
+  }
+}
+
+/**
+ * Phase 0 (#wg-agent-migration:#32 §00.3, Tenny): a completed move's
+ * downtime, from when messages to the agent start queuing
+ * (agentMigrationQueueStartedAt) to when the agent starts on the target.
+ * `completed_at` is when the start on the target was dispatched (no column
+ * records the runtime actually up; that is the closest). From existing
+ * columns only. `quiesced_to_arrived_ms` is the older, smaller reading
+ * (`arrived_at - source_quiesced_at`), kept to compare. A two-pass move also
+ * reports `pass1_ms` (precopy begin to end), never added to the downtime
+ * (§00.7).
+ */
+export function agentMigrationCompletedTraceAttrs(
+  row: Pick<AgentMigrationRow, "id" | "createdAt" | "completedAt" | "sourceQuiescedAt" | "arrivedAt" | "targetKind">
+    & AgentMigrationPrecopyTimes,
+): Record<string, string | number | boolean> {
+  const queueStartedAt = agentMigrationQueueStartedAt(row);
+  const { downtimeMs, pass1Ms } = agentMigrationMoveTimes(row);
+  const quiescedToArrivedMs = msBetween(row.sourceQuiescedAt, row.arrivedAt);
+  return {
+    migration_id: row.id,
+    outcome: "completed",
+    target_kind: row.targetKind,
+    queue_started_at: queueStartedAt.toISOString(),
+    ...(downtimeMs !== null ? { downtime_ms: downtimeMs } : {}),
+    ...(quiescedToArrivedMs !== null ? { quiesced_to_arrived_ms: quiescedToArrivedMs } : {}),
+    ...(row.precopyDeadlineAt ? { precopy: true } : {}),
+    ...(pass1Ms !== null ? { pass1_ms: pass1Ms } : {}),
+  };
+}
+
+function msBetween(from: Date | null | undefined, to: Date | null | undefined): number | null {
+  return from && to ? Math.max(0, to.getTime() - from.getTime()) : null;
+}
+
+/**
+ * A completed move's downtime and, for a two-pass move, pass 1's time (as
+ * agentMigrationCompletedTraceAttrs reports them): the trace and the receipt
+ * (§C9) read the same numbers.
+ */
+export function agentMigrationMoveTimes(
+  row: Pick<AgentMigrationRow, "createdAt" | "completedAt"> & AgentMigrationPrecopyWindow,
+): { downtimeMs: number | null; pass1Ms: number | null } {
+  return {
+    downtimeMs: msBetween(agentMigrationQueueStartedAt(row), row.completedAt),
+    pass1Ms: msBetween(row.precopyStartedAt, row.precopyEndedAt),
+  };
 }
 
 export async function recordAgentMigrationAutoStartFailure(input: {

@@ -1,7 +1,18 @@
+import { afterAmbientCommit, isHistoryReplicaRequest } from "../db/ambientTransaction";
+import { CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { primaryAvailabilityEnforced, primaryAvailability, isPrimaryUnavailableError } from "../db/primaryAvailability";
+
+// Presentation-only, server-scoped answers. Security, routing and transactional
+// evaluations retain their own failure semantics.
+const staleSafeServerFlags = new Set<string>([
+  CHANNEL_MUTE_HINT_FEATURE_FLAG_KEY, OPEN_CARD_HINT_FEATURE_FLAG_KEY, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
+]);
+
 /**
  * A short per-process cache of server-scoped flag answers, for hot read paths
  * that ask the same flag for the same server on every request (Activity's
- * object rows: the inbox, mark all read, the badge; objectActivity.ts), so
+ * object rows: the inbox, mark all read, the badge; objectActivity.ts; the
+ * agent inbox calls' inbox-items flag, inboxItemsLaunch.ts), so
  * they don't add flag queries to each request, flag off or on.
  *
  * An answer lives FLAG_READ_CACHE_TTL_MS. This replica's change notifier
@@ -49,7 +60,7 @@ export function onCachedFlagForgotten(flag: string, listener: () => void): () =>
  * Synchronous read of a cached global flag answer when fresh (within TTL), or null on cache miss / disabled cache.
  */
 export function peekCachedGlobalFlagEvaluation(flag: string): CachedGlobalFlagAnswer | null {
-  if (ttlMs <= 0) return null;
+  if (isHistoryReplicaRequest() || ttlMs <= 0) return null;
   const cached = globalAnswers.get(flag);
   if (cached && cached.expiresAt > Date.now()) return cached.answer;
   return null;
@@ -63,7 +74,7 @@ export async function cachedGlobalFlagEvaluation(
   flag: string,
   read: () => Promise<CachedGlobalFlagAnswer>,
 ): Promise<CachedGlobalFlagAnswer> {
-  if (ttlMs <= 0) return read();
+  if (isHistoryReplicaRequest() || ttlMs <= 0) return read();
   const now = Date.now();
   const cached = globalAnswers.get(flag);
   if (cached && cached.expiresAt > now) return cached.answer;
@@ -84,7 +95,10 @@ export async function cachedServerFlagAnswers(
   flag: string,
   readMissing: (serverIds: string[]) => Promise<boolean[]>,
 ): Promise<boolean[]> {
-  if (ttlMs <= 0) return readMissing([...serverIds]);
+  if (isHistoryReplicaRequest() || ttlMs <= 0) return readMissing([...serverIds]);
+  const staleSafe = staleSafeServerFlags.has(flag);
+  const lastKnown = () => serverIds.map((id) => answers.get(flag)?.get(id)?.enabled ?? false);
+  if (staleSafe && primaryAvailabilityEnforced() && !primaryAvailability.available) return lastKnown();
   const now = Date.now();
   const known = answers.get(flag);
   const missing = [...new Set(serverIds.filter((serverId) => {
@@ -94,7 +108,13 @@ export async function cachedServerFlagAnswers(
   const fresh = new Map<string, boolean>();
   if (missing.length > 0) {
     const startedAt = generation;
-    const read = await readMissing(missing);
+    let read: boolean[];
+    try {
+      read = await readMissing(missing);
+    } catch (error) {
+      if (staleSafe && primaryAvailabilityEnforced() && isPrimaryUnavailableError(error)) return lastKnown();
+      throw error;
+    }
     missing.forEach((serverId, index) => fresh.set(serverId, read[index] === true));
     if (generation === startedAt) store(flag, fresh);
   }
@@ -134,6 +154,44 @@ export function clearFlagReadCache(): void {
   for (const listeners of invalidationListeners.values()) {
     for (const listener of listeners) listener();
   }
+}
+
+/**
+ * The flag definitions copy's own generation (featureFlagService.ts): it moves
+ * only when a real flag or rule may have changed, i.e. the change notifier saw
+ * flag keys change (forgetChangedFlags) or this replica wrote one
+ * (forgetFlagsAfterLocalWrite). Forgets of other cached answers (Computer
+ * owners, Worker runtimes) and the answer cache starting over at MAX_ANSWERS
+ * leave it alone, so they neither drop the copy nor disable its
+ * keep-the-old-copy-on-failure fallback.
+ */
+let definitionsGeneration = 0;
+
+export function flagDefinitionsGeneration(): number {
+  return definitionsGeneration;
+}
+
+/** The change notifier: these flag keys changed. Drops their answers and the definitions copy. */
+export function forgetChangedFlags(flags: Iterable<string>): void {
+  definitionsGeneration++;
+  forgetCachedFlags(flags);
+}
+
+/**
+ * A flag or rule write on this replica (bumpFeatureFlagConfigVersion, the
+ * rollout writer's version step): drop every cached answer and definition once
+ * its transaction has committed (at once with none open), before the writer's
+ * await returns, so this replica reads its own write back. Not before the
+ * commit: listeners would re-read inside the writer's transaction and could
+ * adopt a change that then rolls back. A load that ran meanwhile is not kept
+ * (the generation moved). Other replicas learn it from the change notifier, or
+ * at the latest when their copy ages out.
+ */
+export function forgetFlagsAfterLocalWrite(): void {
+  afterAmbientCommit("feature-flag-read-cache:local-write", () => {
+    definitionsGeneration++;
+    clearFlagReadCache();
+  });
 }
 
 /** Tests: the TTL (0 = off, as under NODE_ENV=test); also empties the cache. */

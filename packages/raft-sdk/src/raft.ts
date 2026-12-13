@@ -22,6 +22,7 @@ import {
   updateChannel,
   updateServer,
   type ChannelLeaveRequest,
+  type ChannelMembersRequest,
   type ChannelMemberRemoveRequest,
   type ChannelMemberRequest,
   type ChannelMemberRoleRequest,
@@ -76,6 +77,8 @@ import {
   sendMessage,
   serverInfo,
   updateMessageCard,
+  editMessage,
+  deleteMessage,
   showProfile,
   showTask,
   taskHistory,
@@ -120,6 +123,7 @@ import {
   type AssignTaskOutcome,
   type CreateTasksOutcome,
   type PrepareActionCardRequest,
+  type PrepareRequestCardRequest,
   type RaftPreparedCard,
   type RaftQuestionWithdrawal,
   type WithdrawQuestionCardRequest,
@@ -180,6 +184,10 @@ import {
   type SendMessageRequest,
   type RaftCardUpdate,
   type UpdateMessageCardRequest,
+  type EditMessageRequest,
+  type DeleteMessageRequest,
+  type RaftMessageEdit,
+  type RaftMessageDeletion,
   type VerifyNoticeInput,
   type VerifyNoticeResult,
 } from "@botiverse/raft-shared/src/agentOps/index";
@@ -209,7 +217,6 @@ import type {
 
 import type { RaftbenchContextResponse, RaftbenchReport } from "@botiverse/raft-shared/src/agentOps/index";
 import { requireAgentCredential, requireServerUrl, sdkRequestHeaders, type CreateRaftClientOptions } from "./client";
-import { createRaftAssistantOwnerActions, type RaftAssistantOwnerActions } from "./assistantOwnerActions";
 import { getRaftContext, type RaftContextData, type RaftContextResult } from "./context";
 import { uploadRaftAvatar, type RaftApiResult, type RaftAvatarUpload } from "./manage";
 import { formatAgentProfile } from "@botiverse/raft-shared/src/agentText/index";
@@ -427,6 +434,18 @@ export interface Raft {
      * logical update (generated when omitted, returned as `data.idempotencyKey`).
      */
     updateCard(request: UpdateMessageCardRequest): Promise<RaftOutcome<RaftCardUpdate, "updated">>;
+    /**
+     * Replace the text of a message this agent sent, within the Server's
+     * window after sending it (#proj-chat:#56). Text only. `text` says who
+     * is told: agents that may have read the earlier text get a notice.
+     */
+    edit(request: EditMessageRequest): Promise<RaftOutcome<RaftMessageEdit, "edited">>;
+    /**
+     * Delete, for everyone, a message this agent sent, within the Server's
+     * window after sending it. What was already read cannot be recalled:
+     * `text` says so and names where to say more.
+     */
+    delete(request: DeleteMessageRequest): Promise<RaftOutcome<RaftMessageDeletion, "deleted">>;
   };
   attachments: {
     /** Small-file multipart upload into a conversation; the upload alone posts nothing. */
@@ -466,9 +485,12 @@ export interface Raft {
      * human who clicks it executes it as themselves. A `plan:upgrade` card
      * executes nothing (its button opens the upgrade dialog, no reply
      * follows); a repeat within a day returns the card already there with
-     * `data.existing: true`.
+     * `data.existing: true`. A request card (`request:prepare`, where the
+     * server has request cards on) asks one named person to run an operation
+     * as them; with `plan.steps` it is 2-8 operations confirmed once, run in
+     * order and stopped at the first refused one (PrepareRequestCardRequest).
      */
-    prepare(request: PrepareActionCardRequest): Promise<RaftOutcome<RaftPreparedCard, "prepared">>;
+    prepare(request: PrepareActionCardRequest | PrepareRequestCardRequest): Promise<RaftOutcome<RaftPreparedCard, "prepared">>;
     /**
      * Withdraw a question card (`question:ask`) this agent posted, while
      * nobody has answered it: `messageId` is its id as `prepare` returned it,
@@ -538,7 +560,8 @@ export interface Raft {
     /** Mute ordinary Activity delivery; @mentions, DMs, and followed threads still arrive. */
     mute(request: { target: string }): Promise<RaftOutcome<RaftChannelMuteState, "muted" | "unmuted">>;
     unmute(request: { target: string }): Promise<RaftOutcome<RaftChannelMuteState, "muted" | "unmuted">>;
-    members(request: { target: string }): Promise<RaftOutcome<AgentApiChannelMembersResponse, "members">>;
+    /** A bridged channel also lists its Slack/Feishu members, paged by `imOffset` / `imLimit`, found by `imQuery`. */
+    members(request: ChannelMembersRequest): Promise<RaftOutcome<AgentApiChannelMembersResponse, "members">>;
     /** A regular channel's facts: visibility, whether you joined, description, member counts (`raft channel info`). */
     info(request: { target: string }): Promise<RaftOutcome<RaftChannelInfo, "info">>;
     /**
@@ -685,14 +708,6 @@ export interface Raft {
     /** The current state value, as it would be saved. */
     snapshot(): import("@botiverse/raft-shared/src/agentOps/index").RaftState;
   };
-  /**
-   * A personal assistant acting as its owner (#proj-assistant:#19): the actions
-   * its context lists (`ownerActions.list()`), each run on the owner's own route
-   * (`ownerActions.run(tool, args)`). Empty for any other agent.
-   */
-  assistant: {
-    ownerActions: RaftAssistantOwnerActions;
-  };
   /** Every Agent API route, typed from the shared contract. */
   routes: RaftRoutes;
 }
@@ -769,7 +784,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     authorization,
   };
   // A first-page text search also asks whether an artifact matches (searchMessages). Where Raft refuses that ask
-  // (Artifacts off for the Server, or a credential that can't reach it, such as a personal assistant's), the
+  // (Artifacts off for the Server, or a credential that can't reach it), the
   // search stops asking for a while: one refused ask per pause, not one per search.
   let artifactsProbeRefusedAt: number | null = null;
   const searchApi: typeof api = {
@@ -901,6 +916,8 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
       react: (request) => reactToMessage(api, request, "add").then(styled),
       unreact: (request) => reactToMessage(api, request, "remove").then(styled),
       updateCard: (request) => updateMessageCard(api, request).then(styled),
+      edit: (request) => editMessage(api, request, style).then(styled),
+      delete: (request) => deleteMessage(api, request, style).then(styled),
     },
     attachments: {
       upload: (request) => uploadAttachment(api, {
@@ -951,7 +968,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
       leave: (request) => leaveChannel(api, request, style).then(styled),
       mute: (request) => muteChannel(api, request, style).then(styled),
       unmute: (request) => unmuteChannel(api, request, style).then(styled),
-      members: (request) => channelMembers(api, request).then(styled),
+      members: (request) => channelMembers(api, request, style).then(styled),
       info: (request) => channelInfo(api, request, style).then(styled),
       create: (request) => createChannel(api, request, style).then(styled),
       update: (request) => updateChannel(api, request, style).then(styled),
@@ -1018,9 +1035,6 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
       load: () => session.ensureLoaded(),
       snapshot: () => session.snapshot(session.version ?? 0),
     },
-    assistant: {
-      ownerActions: createRaftAssistantOwnerActions({ api, serverUrl, fetch: options.fetch ?? fetch, headers, authorization }),
-    },
     routes,
   };
 
@@ -1067,6 +1081,8 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     "messages.react": (args: ReactRequest) => raft.messages.react(args),
     "messages.unreact": (args: ReactRequest) => raft.messages.unreact(args),
     "messages.updateCard": (args: UpdateMessageCardRequest) => raft.messages.updateCard(args),
+    "messages.edit": (args: EditMessageRequest) => raft.messages.edit(args),
+    "messages.delete": (args: DeleteMessageRequest) => raft.messages.delete(args),
     "attachments.downloadUrl": (args: { attachmentId: string }) => raft.attachments.downloadUrl(args),
     "attachments.comments": (args: { attachmentId: string; limit?: number }) => raft.attachments.comments(args),
     ...raftArtifactsHandlers(raft),
@@ -1103,7 +1119,7 @@ export function createRaftAgent(options: CreateRaftAgentOptions): RaftAgent {
     "channels.leave": (args: ChannelLeaveRequest) => raft.channels.leave(args),
     "channels.mute": (args: { target: string }) => raft.channels.mute(args),
     "channels.unmute": (args: { target: string }) => raft.channels.unmute(args),
-    "channels.members": (args: { target: string }) => raft.channels.members(args),
+    "channels.members": (args: ChannelMembersRequest) => raft.channels.members(args),
     "channels.info": (args: { target: string }) => raft.channels.info(args),
     "channels.create": (args: CreateChannelRequest) => raft.channels.create(args),
     "channels.update": (args: UpdateChannelRequest) => raft.channels.update(args),

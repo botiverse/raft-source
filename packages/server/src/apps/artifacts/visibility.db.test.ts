@@ -228,8 +228,8 @@ type ItemName = keyof Awaited<ReturnType<typeof seedItems>>;
 // nothing), never a server home (D4); agents follow the same rules (D5);
 // another server's actor is an outsider: public only (C8); a removed member
 // or deleted agent: public only, whatever rows it left; deleted: nobody;
-// orphans (soft-deleted home or cleared channel alike): author, the author
-// agent's manager, owner/admin, never listed; a home that is not a top-level
+// orphans (soft-deleted home or cleared channel alike): author, owner/admin,
+// never listed; a home that is not a top-level
 // conversation of the item's server: nobody. A home in a joint (its
 // canonical channel): the joint's members on every participating server,
 // each through its own server's projection, whichever server published it;
@@ -332,18 +332,19 @@ test("a revoked Artifact is seen by nobody and listed for nobody, its author inc
   }
 });
 
-test("an orphan's agent author stays visible to its personal-assistant owner, not to its creator", async ({ seed }) => {
+test("an orphan by a legacy personal assistant is not visible to its former owner nor to its creator", async ({ seed }) => {
   const world = await seedWorld(seed);
   const { serverId, channels: c, people } = world;
   const assistant = await createAgent(serverId, `art-helper-${randomUUID().slice(0, 8)}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: people.memberIn.id });
   await getDb().execute(sql`UPDATE agents SET assistant_owner_user_id = ${people.memberOut.id} WHERE id = ${assistant.id}`);
   const orphan = await insertItem({ serverId, homeKind: "conversation", homeChannelId: c.gone.id, author: { type: "agent", id: assistant.id } });
   await getDb().update(channels).set({ deletedAt: new Date() }).where(eq(channels.id, c.gone.id));
-  assert.deepEqual(await canViewArtifacts(world.actors.memberOut, [orphan]), [true], "the assistant's owner");
-  assert.deepEqual(await canViewArtifacts(world.actors.memberIn, [orphan]), [false], "the creator of someone else's assistant");
+  assert.deepEqual(await canViewArtifacts(world.actors.memberOut, [orphan]), [false], "the assistant's former owner");
+  assert.deepEqual(await canViewArtifacts(world.actors.memberIn, [orphan]), [false], "the assistant's creator");
+  assert.deepEqual(await canViewArtifacts(world.actors.admin, [orphan]), [true], "witness: an admin");
 });
 
-test("a hard-deleted home channel: the delete goes through, its Artifacts become orphans the author, its agent's manager, owner and admin see by id; never listed", async ({ seed }) => {
+test("a hard-deleted home channel: the delete goes through, its Artifacts become orphans the author, owner and admin see by id; never listed", async ({ seed }) => {
   const world = await seedWorld(seed);
   const { serverId, people } = world;
   const home = await createChannel(serverId, `art-hard-${randomUUID().slice(0, 8)}`, undefined, "private");
@@ -368,7 +369,7 @@ test("a hard-deleted home channel: the delete goes through, its Artifacts become
   const [memberOrphan, agentOrphan] = [await reread(byMember), await reread(byAgent)];
   assert.equal(memberOrphan.homeKind, "conversation");
   assert.equal(memberOrphan.homeChannelId, null);
-  // The author, the owner and the admin (a plain agent has no human manager; a guest never, even its author's channel-mate).
+  // The author, the owner and the admin (never an agent's creator; a guest never, even its author's channel-mate).
   assert.deepEqual(await seenBy(memberOrphan), ["admin", "memberOut", "owner"]);
   assert.deepEqual(await seenBy(agentOrphan), ["admin", "agentIn", "owner"]);
   for (const name of all) {
@@ -596,10 +597,10 @@ test("a joint Artifact when the reader's server disconnects: that server's membe
 // The publisher's server leaving the joint (disconnecting, deleting its
 // projection, or the joint closing) takes the Artifact from every other
 // server, and leaves it on the publisher's server as an orphan (Tenny, F3):
-// its author, the author agent's manager and the server's owners and admins
-// see it by id; no list shows it.
+// its author and the server's owners and admins see it by id; no list shows
+// it.
 for (const leaving of ["disconnects", "deletes its projection", "closes the joint"] as const) {
-  test(`a joint Artifact when its publisher's server ${leaving}: the other servers see it no more; on the publisher's server it is an orphan (author, the author agent's manager, owners and admins, by id only)`, async ({ seed }) => {
+  test(`a joint Artifact when its publisher's server ${leaving}: the other servers see it no more; on the publisher's server it is an orphan (author, owners and admins, by id only)`, async ({ seed }) => {
     const db = getDb();
     const label = () => randomUUID().slice(0, 8);
     const owner = await seed.human();
@@ -661,7 +662,7 @@ for (const leaving of ["disconnects", "deletes its projection", "closes the join
     else await db.execute(sql`UPDATE joint_channels SET status = 'closed' WHERE id = ${joint.jointChannelId}`);
 
     assert.deepEqual(await answers(items.byMember), { byId: ["admin", "author", "owner"], listed: [] }, "a member's Artifact");
-    assert.deepEqual(await answers(items.byAgent), { byId: ["admin", "authorAgent", "owner"], listed: [] }, "a plain agent's Artifact (its creator is not its manager)");
+    assert.deepEqual(await answers(items.byAgent), { byId: ["admin", "authorAgent", "owner"], listed: [] }, "a plain agent's Artifact (its creator does not see it)");
   });
 }
 
@@ -740,7 +741,7 @@ test("an Artifact published in a channel that then becomes a joint is homed in t
   await addHuman(channel.id, member.id);
   const item = await insertItem({ serverId: hostId, homeKind: "conversation", homeChannelId: channel.id, author: { type: "user", id: member.id } });
 
-  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: channel.id, createdByUserId: owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.id, sourceChannelId: channel.id, createdByUserId: owner.id, mode: "fenced" });
   await runChannelConversionJob(job.id);
   const [converted] = await db.select().from(channels).where(eq(channels.id, channel.id));
   assert.equal(converted!.type, "joint", "fixture: the channel is now the host's projection of a joint");

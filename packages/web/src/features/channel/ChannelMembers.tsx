@@ -1,5 +1,6 @@
 import { Badge, Button, InputGroup, ScrollArea, InputGroupAddon, InputGroupInput, PanelAction, PanelHeader, Spinner } from "@botiverse/raft-ui";
 import { Suspense, useCallback, useId, useMemo, useRef, useState } from "react";
+import { formatExternalProviderLabel } from "../../components/message/externalIdentityPresentation";
 import { useIntl } from "react-intl";
 import { ArrowLeft, Users, Plug, Mail, UserPlus, X, Search, AlertTriangle } from "lucide-react";
 import { isAgentInMemberLists, useAgentStore } from "../../store/agentStore";
@@ -34,7 +35,7 @@ import { canUseChannelMemberAction } from "../../utils/channelMemberPermissions"
 import { MemberRoleActions } from "../../components/agent/MemberRoleActions";
 import { ICON_SM_END_PULL, ICON_SM_START_PULL } from "../../components/ui/headEdges";
 import AgentActivitySubscription from "../../components/agent/AgentActivitySubscription";
-import { AgentActivityInfo, agentStatusFallbackActivity, JointServerBadges } from "../../components/agent/channelMemberParts";
+import { AgentActivityStatus, AgentActivityStatusDetail, agentStatusFallbackActivity, JointServerBadges } from "../../components/agent/channelMemberParts";
 import { AgentRuntimeSignInRowAction } from "../../components/agent/AgentRuntimeSignInRowAction";
 import AddExternalMemberDialog from "../../components/channel/AddExternalMemberDialog";
 import ExternalInviteRows from "../../components/channel/ExternalInviteRows";
@@ -50,6 +51,8 @@ import { ViewerServerGroupPage, ViewerServerGroupPanel } from "./ViewerServerGro
 import { OpenAgentSetup } from "./OpenAgentSetup";
 import { CreateAgentEntry } from "./CreateAgentEntry";
 import { lazyPanel } from "../../boot/deferredUi";
+import { EXTERNAL_PARTICIPANTS_ID, externalMembersWording } from "../../components/channel/externalMemberWording";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 const ProfilePanel = lazyPanel<ProfilePanelProps>(() => import("../../components/profile/ProfilePanel"));
 
@@ -454,15 +457,12 @@ export function ChannelMembers({
         agentFallbackActivity={agentStatusFallbackActivity(agent.status)}
         name={<MemberRowName name={agent.displayName || agent.name} origin={origin} localTags={<JointServerBadges labels={serverLabels} />} />}
         avatarCorner={<AvatarOriginCorner origin={origin} />}
-        secondary={<AgentActivityInfo agentId={agent.id} fallbackStatus={agent.status} serverId={agent.serverId} />}
+        status={<AgentActivityStatus agentId={agent.id} fallbackStatus={agent.status} serverId={agent.serverId} />}
+        statusDetail={<AgentActivityStatusDetail agentId={agent.id} fallbackStatus={agent.status} serverId={agent.serverId} />}
         onAvatarClick={!canOpenAgentProfiles || pageMode ? undefined : openAgentProfile}
         onRowClick={canOpenAgentProfiles && pageMode ? openAgentProfile : undefined}
-        trailing={(
-          <>
-            <AgentRuntimeSignInRowAction agentId={agent.id} fallbackStatus={agent.status} />
-            <ChannelMemberRoleAndActions role={role} actions={actions} />
-          </>
-        )}
+        statusAction={<AgentRuntimeSignInRowAction agentId={agent.id} fallbackStatus={agent.status} />}
+        trailing={<ChannelMemberRoleAndActions role={role} actions={actions} />}
       />
     );
   };
@@ -514,7 +514,7 @@ export function ChannelMembers({
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="truncate">{member.displayName}</span>
           <Badge appearance="outline" className="shrink-0">
-            {formatMessage({ id: "settings.slackBridge.providerBadge" })}
+            {formatExternalProviderLabel(member.provider, formatMessage) ?? member.provider}
           </Badge>
         </span>
       )}
@@ -661,7 +661,7 @@ export function ChannelMembers({
   // viewer can't use is noise; the external-member row still shows if allowed.
   const createAgentAutoJoinLine = formatMessage(
     { id: "channel.addMembers.createAgentAutoJoin" },
-    { channel: `#${currentChannel?.name ?? ""}` },
+    { channel: channelDisplayName({ id: currentChannel?.id, name: currentChannel?.name ?? "" }, { formatMessage }).label },
   );
   const createAgentFooter = capabilities.createAgents ? (
     <>
@@ -789,7 +789,7 @@ export function ChannelMembers({
         {!membersLoading && channelExternalMembers.length > 0 && (
           <>
             <ChannelMemberSectionHeader>
-              {formatMessage({ id: "agent.channelMembers.slackParticipants" })}
+              {formatMessage({ id: EXTERNAL_PARTICIPANTS_ID[externalMembersWording(channelExternalMembers)] })}
             </ChannelMemberSectionHeader>
             {channelExternalMembers.map(renderExternalRow)}
           </>
@@ -830,7 +830,7 @@ export function ChannelMembers({
           data-testid="add-member-create-agent-join-failed"
           title={formatMessage(
             { id: "channel.addMembers.createAgentJoinFailedTitle" },
-            { name: pendingJoinAgent.name, channel: `#${currentChannel?.name ?? ""}` },
+            { name: pendingJoinAgent.name, channel: channelDisplayName({ id: currentChannel?.id, name: currentChannel?.name ?? "" }, { formatMessage }).label },
           )}
           actions={(
             <Button size="md" variant="outline"
@@ -1146,7 +1146,7 @@ export function ChannelMembers({
         {!membersLoading && visibleExternalMembers.length > 0 && (
           <MemberPageSection
             kind="external"
-            label={formatMessage({ id: "agent.channelMembers.slackParticipants" })}
+            label={formatMessage({ id: EXTERNAL_PARTICIPANTS_ID[externalMembersWording(channelExternalMembers)] })}
             count={visibleExternalMembers.length}
           >
             {visibleExternalMembers.map(renderExternalRow)}

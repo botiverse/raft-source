@@ -374,9 +374,20 @@ test("the agent header carries card=r<revision>, and updated= with a full UTC ti
     channel_type: "channel", channel_name: "builds", message_id: "11112222-3333-4444-5555-666677778888",
     timestamp: "2026-11-03T12:00:00.000Z", sender_type: "agent", sender_name: "hands", content: "Raft App 1.19.0 · In review",
   };
-  // The card's own text follows the body: Raft's `card:` line, then every line of it quoted like a body.
+  // The card's own text follows the body: Raft's `[raft card revision=…]` line, then every line of it behind `│`.
   assert.equal(
     formatAgentMessageLine({ ...base, message_card: agentMessageCardMarker(first) }),
+    "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent card=r1 frames=1] @hands: Raft App 1.19.0 · In review\n"
+      + "[raft card revision=1]\n"
+      + "│ Raft App 1.19.0 (11900001)\n"
+      + "│\n"
+      + "│ [In review] · Internal, Botiverse · 2026-11-03 12:03:00Z · 2026-11-03 11:40:00Z – 2026-11-03 12:03:00Z\n"
+      + "│\n"
+      + "│ [Open in App Store Connect](https://appstoreconnect.apple.com/apps/1)",
+  );
+  // Switched off, the writing from before: Raft's `card:` line, then every line of it quoted like a body.
+  assert.equal(
+    formatAgentMessageLine({ ...base, message_card: agentMessageCardMarker(first) }, "cli", { frames: false }),
     "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent card=r1] @hands: Raft App 1.19.0 · In review\n"
       + "card:\n"
       + "  │ Raft App 1.19.0 (11900001)\n"
@@ -388,17 +399,23 @@ test("the agent header carries card=r<revision>, and updated= with a full UTC ti
   // From a Server older than the card's text: the header alone, as before.
   assert.equal(
     formatAgentMessageLine({ ...base, message_card: { revision: 3, updated_at: "2026-11-03T12:03:00.000Z" } }),
+    "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent card=r3 updated=2026-11-03 12:03:00Z frames=1] @hands: Raft App 1.19.0 · In review",
+  );
+  assert.equal(
+    formatAgentMessageLine({ ...base, message_card: { revision: 3, updated_at: "2026-11-03T12:03:00.000Z" } }, "cli", { frames: false }),
     "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent card=r3 updated=2026-11-03 12:03:00Z] @hands: Raft App 1.19.0 · In review",
   );
   // A body that already is the card's text (a fallback Raft derived, not cut) is not repeated.
   const derived = { ...base, content: deriveMessageCardFallback(card), message_card: agentMessageCardMarker(first) };
-  assert.equal(formatAgentMessageLine(derived).includes("\ncard:"), false);
+  assert.equal(formatAgentMessageLine(derived).includes("[raft card"), false);
+  assert.equal(formatAgentMessageLine(derived, "cli", { frames: false }).includes("\ncard:"), false);
   assert.equal(formatAgentMessageCardBlock({ revision: 1, updated_at: "x", text: "a\nb" }, "a\nb"), "");
   assert.equal(formatAgentMessageCardBlock({ revision: 1, updated_at: "x", text: "a\nb" }, "other"), "\ncard:\n  │ a\n  │ b");
   assert.equal(formatAgentMessageCardBlock({ revision: 1, updated_at: "x", text: "  " }, "other"), "");
   assert.equal(formatAgentMessageCardBlock(null, "other"), "");
-  // Every other message keeps its bytes.
-  assert.equal(formatAgentMessageLine(base), "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent] @hands: Raft App 1.19.0 · In review");
+  // Every other message has no card line.
+  assert.equal(formatAgentMessageLine(base), "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent frames=1] @hands: Raft App 1.19.0 · In review");
+  assert.equal(formatAgentMessageLine(base, "cli", { frames: false }), "[target=#builds msg=11112222 time=2026-11-03 12:00:00Z type=agent] @hands: Raft App 1.19.0 · In review");
 });
 
 test("an update's metadata is the next revision, and its answer names every mention nobody told (RFC 082 §4.2)", () => {

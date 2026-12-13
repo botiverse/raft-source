@@ -7,7 +7,7 @@ import { useAgentStore } from "../src/store/agentStore";
 import { actorKey, actorsTable } from "../src/store/localTables";
 import type { ServerScope } from "../src/store/localTables";
 import { ACTOR_RESOLVE_MAX_ACTORS } from "@botiverse/raft-shared";
-import { requestActors, resetActorResolve, setActorScopeUserIdGetter } from "../src/store/localTables/actorResolve";
+import { applyActorInvalidatedEvent, forgetAskedActors, requestActors, resetActorResolve, setActorScopeUserIdGetter } from "../src/store/localTables/actorResolve";
 import { triggerServerReset } from "../src/store/serverResetRegistry";
 import { useServerStore } from "../src/store/serverStore";
 
@@ -93,8 +93,8 @@ test("an id that is not a UUID is never sent: it would fail the whole batch", as
   assert.deepEqual(calls.map((call) => call.body.actors), [[{ kind: "agent", id: uuid(3) }]]);
 });
 
-test("ids the server leaves out are not asked again; known rows are never asked", async () => {
-  actorsTable.upsert(scope, [{ kind: "agent", id: uuid(1), homeServerId: "server-2", name: "k", displayName: null, avatarUrl: null }]);
+test("ids the server leaves out are not asked again; this server's known rows are never asked", async () => {
+  actorsTable.upsert(scope, [{ kind: "agent", id: uuid(1), homeServerId: "server-1", name: "k", displayName: null, avatarUrl: null }]);
   requestActors(scope, [{ kind: "agent", id: uuid(1) }, { kind: "agent", id: uuid(2) }]);
   await settle();
   assert.deepEqual(calls.map((call) => call.body.actors), [[{ kind: "agent", id: uuid(2) }]]);
@@ -108,6 +108,50 @@ test("ids the server leaves out are not asked again; known rows are never asked"
   requestActors(scope, [{ kind: "agent", id: uuid(2) }]);
   await settle();
   assert.equal(calls.length, 2);
+});
+
+test("another server's actor kept from before (device, earlier connection) is asked once, in place, then again after a reconnect", async () => {
+  const kept = { kind: "agent" as const, id: uuid(1), homeServerId: "server-2", name: "k", displayName: "Kept", avatarUrl: null };
+  actorsTable.hydrate(scope, [kept]);
+  answer = async () => ({ data: { actors: [resolved("agent", uuid(1), { deletedAt: "2026-01-02T03:04:05.000Z" })] } });
+  requestActors(scope, [{ kind: "agent", id: uuid(1) }]);
+  assert.equal(actorsTable.get(scope, actorKey("agent", uuid(1)))?.displayName, "Kept", "the row stays while it is asked");
+  await settle();
+  assert.deepEqual(calls.map((call) => call.body.actors), [[{ kind: "agent", id: uuid(1) }]]);
+  assert.equal(actorsTable.get(scope, actorKey("agent", uuid(1)))?.deletedAt, "2026-01-02T03:04:05.000Z");
+
+  requestActors(scope, [{ kind: "agent", id: uuid(1) }]);
+  await settle();
+  assert.equal(calls.length, 1, "asked once per connection");
+
+  forgetAskedActors();
+  requestActors(scope, [{ kind: "agent", id: uuid(1) }]);
+  await settle();
+  assert.equal(calls.length, 2, "a reconnect may have missed a push: asked once more");
+});
+
+test("actor:invalidated drops the rows in the current scope and lets them be asked again", async () => {
+  answer = echo;
+  requestActors(scope, [{ kind: "agent", id: uuid(1) }, { kind: "agent", id: uuid(2) }]);
+  await settle();
+  assert.equal(calls.length, 1);
+  const other: ServerScope = { userId: "me", serverId: "server-9" };
+  actorsTable.upsert(other, [{ kind: "agent", id: uuid(1), homeServerId: "server-2", name: "x", displayName: null, avatarUrl: null }]);
+
+  applyActorInvalidatedEvent({ actors: [{ kind: "agent", id: uuid(1) }, { kind: "agent", id: "not-a-uuid" }, null], extra: true });
+  assert.equal(actorsTable.get(scope, actorKey("agent", uuid(1))), undefined);
+  assert.ok(actorsTable.get(scope, actorKey("agent", uuid(2))), "other actors keep their rows");
+  assert.ok(actorsTable.get(other, actorKey("agent", uuid(1))), "only the current scope");
+
+  answer = async () => ({ data: { actors: [resolved("agent", uuid(1), { deletedAt: "2026-01-02T03:04:05.000Z" })] } });
+  requestActors(scope, [{ kind: "agent", id: uuid(1) }]);
+  await settle();
+  assert.deepEqual(calls[1]!.body.actors, [{ kind: "agent", id: uuid(1) }]);
+  assert.equal(actorsTable.get(scope, actorKey("agent", uuid(1)))?.deletedAt, "2026-01-02T03:04:05.000Z");
+  actorsTable.clear(other);
+
+  for (const payload of [null, "x", {}, { actors: "agent" }, { actors: [{ kind: "bot", id: uuid(2) }] }]) applyActorInvalidatedEvent(payload);
+  assert.ok(actorsTable.get(scope, actorKey("agent", uuid(2))), "malformed payloads drop nothing");
 });
 
 test("a sender a roster learned while the batch waited is not asked", async () => {
@@ -153,6 +197,32 @@ test("the resolver ignores an older server's gravatarHash, whatever its value, a
   assert.ok(remote, "the other server's person is kept, even with a malformed hash");
   assert.equal("gravatarHash" in remote, false, "the hash is not stored");
   assert.deepEqual(actorsTable.list(scope).map((row) => row.id).sort(), [uuid(1), uuid(2)]);
+});
+
+test("a deleted agent keeps its deletedAt; live agents, humans and older servers carry none", async () => {
+  const deletedAt = "2026-01-02T03:04:05.000Z";
+  answer = async () => ({
+    data: {
+      actors: [
+        resolved("agent", uuid(1), { deletedAt }),
+        resolved("agent", uuid(2), { deletedAt: null }),
+        resolved("agent", uuid(3)),
+        resolved("agent", uuid(4), { deletedAt: 42 }),
+        resolved("human", uuid(5), { deletedAt }),
+      ],
+    },
+  });
+  requestActors(scope, [1, 2, 3, 4, 5].map((n) => ({ kind: n < 5 ? "agent" as const : "human" as const, id: uuid(n) })));
+  await settle();
+  assert.equal(actorsTable.get(scope, actorKey("agent", uuid(1)))?.deletedAt, deletedAt);
+  for (const n of [2, 3, 4]) {
+    const row = actorsTable.get(scope, actorKey("agent", uuid(n)));
+    assert.ok(row, `agent ${n} is kept`);
+    assert.equal("deletedAt" in row, false, `agent ${n} reads as live`);
+  }
+  const human = actorsTable.get(scope, actorKey("human", uuid(5)));
+  assert.ok(human);
+  assert.equal("deletedAt" in human, false, "a human never carries deletedAt");
 });
 
 test("a 404 (older server) or 403 (guest) turns the resolver off for the scope", async () => {

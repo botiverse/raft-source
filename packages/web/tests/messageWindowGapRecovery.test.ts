@@ -2562,7 +2562,7 @@ test("shows a non-contiguous socket message at once and fills the missing seqs b
     assert.equal(afterRecovery.hasGap, false);
     assert.equal(afterRecovery.loadingGap, false);
     assert.equal(afterRecovery.unreadCount, 1);
-    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1"]);
+    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap"]);
   } finally {
     harness.restore();
   }
@@ -2585,7 +2585,7 @@ test("a seq jump with nothing missing (global seqs): the fill answers empty and 
     assert.deepEqual(afterRecovery.messageIds, ["m-10", "m-11", "m-12", "m-13"]);
     assert.equal(afterRecovery.hasGap, false);
     assert.equal(afterRecovery.loadingGap, false);
-    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1"]);
+    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap"]);
   } finally {
     harness.restore();
   }
@@ -2609,7 +2609,7 @@ test("live rows arriving out of seq order are shown at once, in seq order, once 
     assert.equal(after.hasGap, false);
     assert.equal(after.loadingGap, false);
     assert.equal(channelOwesGapFill(CHANNEL_ID), false);
-    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1"], "one burst, one read");
+    assert.deepEqual(harness.getCalls(), ["/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap"], "one burst, one read");
   } finally {
     harness.restore();
   }
@@ -2633,7 +2633,7 @@ test("a gap fill whose read fails is retried with backoff and fills the hole", S
     assert.equal(harness.getCalls().length, 1, "not before the backoff");
     await vi.advanceTimersByTimeAsync(1);
     assert.equal(harness.getCalls().length, 2, "retried after it");
-    assert.equal(harness.getCalls()[1], "/messages/sync?since_seq=10&limit=200&channel_id=channel-1");
+    assert.equal(harness.getCalls()[1], "/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap");
 
     const after = harness.snapshot(CHANNEL_ID);
     assert.deepEqual(after.messageIds, ["m-10", "m-11", "m-12"]);
@@ -2705,8 +2705,8 @@ test("a live row that lands while a gap read is in flight gets a read of its own
     await flushAsyncWork();
 
     assert.deepEqual(harness.getCalls(), [
-      "/messages/sync?since_seq=10&limit=200&channel_id=channel-1",
-      "/messages/sync?since_seq=40&limit=200&channel_id=channel-1",
+      "/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap",
+      "/messages/sync?since_seq=40&limit=200&channel_id=channel-1&trigger=live_gap",
     ]);
     const after = harness.snapshot(CHANNEL_ID);
     assert.deepEqual(after.messageIds, ["m-10", "m-40", "m-75"]);
@@ -2860,8 +2860,8 @@ test("gap recovery paginates until the missing range is fully stitched back toge
     assert.equal(snapshot.messageIds[0], "m-10");
     assert.equal(snapshot.messageIds.at(-1), "m-213");
     assert.deepEqual(harness.getCalls(), [
-      "/messages/sync?since_seq=10&limit=200&channel_id=channel-1",
-      "/messages/sync?since_seq=210&limit=200&channel_id=channel-1",
+      "/messages/sync?since_seq=10&limit=200&channel_id=channel-1&trigger=live_gap",
+      "/messages/sync?since_seq=210&limit=200&channel_id=channel-1&trigger=live_gap",
     ]);
   } finally {
     harness.restore();

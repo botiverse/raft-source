@@ -340,6 +340,8 @@ const SERVICE_ARCHIVE_RE = /^service\.(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log$/;
 const RUNNER_ARCHIVE_RE = /^(?:runner|server-runner)\.(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log$/;
 
 const INSTALLER_STATE_FILES = ["active.json", "last-remote-upgrade.json", "product-state.json", "metadata-damage.json"];
+/** Installer state that names a server (the one that asked for the last upgrade): left out of one server's bundle. */
+const MACHINE_WIDE_STATE_FILES = new Set(["last-remote-upgrade.json"]);
 const SERVER_STATE_FILES = ["health.json", "runner-version.json", "lifecycle-operations.json", "runner.lock-conflict.json", "runner.lock-conflict.report.json"];
 const SERVER_LOG_FILES = ["runner.log", "server-runner.log"];
 
@@ -383,6 +385,13 @@ export interface DiagnosticsManifest {
   arch: string;
   window: { from: string; to: string };
   servers: "all" | string[];
+  /**
+   * With one server: the machine-wide logs and installer records
+   * (`run/service*.log`, `upgrade.log`, `installer/last-remote-upgrade.json`,
+   * receipts, operations, installer diagnostics, upgrade traces, launches) were
+   * left out, as they name the machine's other servers. Absent with all servers.
+   */
+  machineWideLeftOut?: true;
   /** `desktop/<index>/…` in the zip is from the directory at that index (home account masked). */
   desktopLogDirs: string[];
   limits: {
@@ -400,7 +409,10 @@ export interface DiagnosticsManifest {
 
 export interface ExportDiagnosticsOptions {
   window: DiagnosticsWindow;
-  /** Only this server's directory; all servers when absent. */
+  /**
+   * Only this server's directory, and none of the machine-wide logs and
+   * installer records (they name the other servers); all servers when absent.
+   */
   serverId?: string;
   /** A file path, or an existing directory to put the default name in. */
   outPath?: string;
@@ -550,13 +562,21 @@ async function enumerateCandidates(c: Collector, window: DiagnosticsWindow, serv
 
   state.push({ rel: ["run", "service.state.json"], kind: "json", always: true });
   state.push({ rel: ["service-version.json"], kind: "json", always: true });
-  for (const name of INSTALLER_STATE_FILES) state.push({ rel: ["installer", name], kind: "json", always: true });
-  activeLogs.push({ rel: ["run", "service.log"], kind: "log", always: false });
-  activeLogs.push({ rel: ["upgrade.log"], kind: "log", always: false });
-
-  for (const name of (await c.listDir(["run"])) ?? []) {
-    const m = SERVICE_ARCHIVE_RE.exec(name);
-    if (m && m[1]! >= fromDay) archives.push({ rel: ["run", name], kind: "log", always: false, archiveDate: m[1], archiveIndex: Number(m[2] ?? -1) });
+  for (const name of INSTALLER_STATE_FILES) {
+    if (serverId && MACHINE_WIDE_STATE_FILES.has(name)) continue;
+    state.push({ rel: ["installer", name], kind: "json", always: true });
+  }
+  // One server's bundle (a server asked for it, or `--server`) leaves out the
+  // machine-wide logs and installer records: they name the machine's other
+  // servers and when each upgraded or was unlinked (S-7), and they cannot be
+  // cut to one server reliably.
+  if (!serverId) {
+    activeLogs.push({ rel: ["run", "service.log"], kind: "log", always: false });
+    activeLogs.push({ rel: ["upgrade.log"], kind: "log", always: false });
+    for (const name of (await c.listDir(["run"])) ?? []) {
+      const m = SERVICE_ARCHIVE_RE.exec(name);
+      if (m && m[1]! >= fromDay) archives.push({ rel: ["run", name], kind: "log", always: false, archiveDate: m[1], archiveIndex: Number(m[2] ?? -1) });
+    }
   }
 
   const serverIds = serverId
@@ -583,6 +603,9 @@ async function enumerateCandidates(c: Collector, window: DiagnosticsWindow, serv
       records.push({ rel, kind, always: false, mtimeMs: info.mtime.getTime() });
     }
   };
+  if (serverId) {
+    return { state, keptRecords: [], activeLogs, records: [], archives: sortArchives(archives) };
+  }
   await addRecords(["installer", "receipts"], RECEIPT_RE, "json");
   // Newest receipts are kept whatever the window.
   records
@@ -605,18 +628,21 @@ async function enumerateCandidates(c: Collector, window: DiagnosticsWindow, serv
   await addRecords(["installer", "launches"], LAUNCH_LOG_RE, "log");
   records.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
-  // Newest archives first, so the size cap drops the oldest.
-  archives.sort((a, b) => (a.archiveDate! !== b.archiveDate!
-    ? (a.archiveDate! < b.archiveDate! ? 1 : -1)
-    : (b.archiveIndex ?? -1) - (a.archiveIndex ?? -1)));
   const strip = ({ mtimeMs: _m, ...rest }: Candidate & { mtimeMs: number }): Candidate => rest;
   return {
     state,
     keptRecords: records.filter((r) => r.always).map(strip),
     activeLogs,
     records: records.filter((r) => !r.always).map(strip),
-    archives,
+    archives: sortArchives(archives),
   };
+}
+
+/** Newest archives first, so the size cap drops the oldest. */
+function sortArchives(archives: Candidate[]): Candidate[] {
+  return archives.sort((a, b) => (a.archiveDate! !== b.archiveDate!
+    ? (a.archiveDate! < b.archiveDate! ? 1 : -1)
+    : (b.archiveIndex ?? -1) - (a.archiveIndex ?? -1)));
 }
 
 interface Rendered {
@@ -854,6 +880,7 @@ export async function exportDiagnostics(slockHome: string, opts: ExportDiagnosti
     arch: process.arch,
     window: { from: opts.window.from.toISOString(), to: opts.window.to.toISOString() },
     servers: opts.serverId ? [opts.serverId] : "all",
+    ...(opts.serverId ? { machineWideLeftOut: true as const } : {}),
     desktopLogDirs: (opts.desktopLogDirs ?? []).map((dir) => maskHomeAccounts(path.resolve(dir))),
     limits: {
       logTailMaxBytes: DIAGNOSTICS_LOG_TAIL_MAX_BYTES,
@@ -865,7 +892,8 @@ export async function exportDiagnostics(slockHome: string, opts: ExportDiagnosti
     redaction:
       "Best effort, not a guarantee: shared diagnostic rules (tokens, keys, JWTs, auth headers, private keys, cloud keys, emails); "
       + "home-directory account names replaced by ~; URL query and credentials masked; JSON values under token/key/secret/password/env-like keys masked; "
-      + "a file still holding a Raft key prefix after redaction is left out. Log lines from every agent on this machine are included.",
+      + "a file still holding a Raft key prefix after redaction is left out. "
+      + (opts.serverId ? "Only this server's logs are included; the machine-wide logs and installer records are left out." : "Log lines from every agent on this machine are included."),
     files: collector.files,
     skipped: collector.skipped,
     totals: { files: collector.files.length, uncompressedBytes: uncompressed + statusData.length },

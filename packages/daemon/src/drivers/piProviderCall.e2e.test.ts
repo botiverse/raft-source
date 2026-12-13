@@ -10,6 +10,10 @@ import {
   MemoryTraceSink,
   RUNTIME_CONFIG_VERSION,
 } from "@botiverse/raft-shared";
+import { stream as streamAnthropicMessages } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import type { Model } from "@earendil-works/pi-ai";
+import { createProviderHttpClient } from "../daemonFetch";
 import { DAEMON_CORE_TRACE_ATTR_CONTRACTS } from "../core";
 import { traceRows } from "../testing/traceRows";
 import { restorePiContextView } from "../agentContextView/piRequestRestore";
@@ -22,10 +26,11 @@ import { answerGatewayModelListRead } from "../testing/gatewayModelListProbe";
 
 const COMPACT_MARKER = "COMPACT-NOW";
 
-type Mode = "answer" | "headers_then_silence";
+type Mode = "answer" | "headers_then_silence" | "error_403_billing" | "retry_500_then_answer";
 
 async function fakeAnthropic(mode: () => Mode, bodies: unknown[] = []) {
   const held: ServerResponse[] = [];
+  let messageRequests = 0;
   const server = createServer((req, res) => {
     if (answerGatewayModelListRead(req, res)) return;
     if (req.url?.endsWith("/internal/agent-api/mcp/tools")) {
@@ -36,10 +41,29 @@ async function fakeAnthropic(mode: () => Mode, bodies: unknown[] = []) {
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
-      bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { system?: unknown; messages?: Array<{ content?: unknown }> };
+      messageRequests += 1;
+      const bodyText = Buffer.concat(chunks).toString("utf8");
+      bodies.push(JSON.parse(bodyText));
+      const parsed = JSON.parse(bodyText) as { system?: unknown; messages?: Array<{ content?: unknown }> };
+      const currentMode = mode();
+      if (currentMode === "error_403_billing") {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          type: "error",
+          error: { type: "permission_error", message: "insufficient balance" },
+        }));
+        return;
+      }
+      if (currentMode === "retry_500_then_answer" && messageRequests <= 2) {
+        res.writeHead(500, { "content-type": "application/json", "retry-after-ms": "10" });
+        res.end(JSON.stringify({
+          type: "error",
+          error: { type: "api_error", message: "transient upstream error" },
+        }));
+        return;
+      }
       res.writeHead(200, { "content-type": "text/event-stream" });
-      if (mode() === "headers_then_silence") {
+      if (currentMode === "headers_then_silence") {
         res.flushHeaders();
         held.push(res);
         return;
@@ -261,5 +285,58 @@ test("message threads: the LOG holds every request in full, whatever the wire ca
     assert.equal(event.source, "pi_anthropic_request");
     assert.equal(typeof event.attrs.request_bytes, "number");
     assert.ok(Number(event.attrs.request_bytes) > 0);
+  }
+});
+
+test("HTTP 403 error response records http_responses_seen=1, last_http_status=403, phase=headers, error_class=provider_http (#proj-runtime:#143)", { timeout: 60_000 }, async () => {
+  const { port } = await fakeAnthropic(() => "error_403_billing");
+  const { runtime, ended } = builtIn(port);
+  try {
+    await runtime.start({ text: "hello", sessionId: "pi-provider-call-403" });
+    await waitUntil(() => ended().length >= 1, "provider call ended row");
+    const [row] = ended();
+    assert.equal(row!.outcome, "error");
+    assert.equal(row!.phase, "headers");
+    assert.equal(row!.http_responses_seen, 1);
+    assert.equal(row!.last_http_status, 403);
+    assert.equal(row!.error_class, "provider_http");
+  } finally {
+    await runtime.stop();
+  }
+});
+
+test("transient HTTP 500 responses are retried by pi-ai retryProviderRequest through createProviderHttpClient (#proj-runtime:#143)", { timeout: 30_000 }, async () => {
+  const bodies: unknown[] = [];
+  const { port } = await fakeAnthropic(() => "retry_500_then_answer", bodies);
+  const client = createProviderHttpClient({ NO_PROXY: "127.0.0.1" }, "pi-provider-call-500-retry");
+  const statuses: number[] = [];
+  try {
+    const model: Model<"anthropic-messages"> = {
+      id: "fake-model",
+      name: "fake-model",
+      api: "anthropic-messages",
+      provider: "anthropic",
+      baseUrl: `http://127.0.0.1:${port}/anthropic`,
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200_000,
+      maxTokens: 1_000,
+    };
+    const result = await streamAnthropicMessages(
+      model,
+      normalizeContext({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }),
+      {
+        apiKey: "fake",
+        fetch: client.fetch,
+        maxRetries: 2,
+        onResponse: (response) => { statuses.push(response.status); },
+      },
+    ).result();
+    assert.equal(bodies.length, 3, "two 500s retried until the 200 succeeds");
+    assert.deepEqual(statuses, [500, 500, 200]);
+    assert.equal(result.stopReason, "stop");
+  } finally {
+    client.dispose();
   }
 });

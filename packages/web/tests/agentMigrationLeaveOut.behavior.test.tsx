@@ -25,7 +25,7 @@ const TARGET_ID = "5a6b7c8d-9e0f-4a1b-8c3d-4e5f60718293";
 const GIB = 1024 ** 3;
 
 const agent = { id: AGENT_ID, name: "kirby", displayName: "Kirby", runtime: "custom", machineId: SOURCE_ID, executionMode: "byoc" } as unknown as Agent;
-const machine = (id: string, name: string) => ({ id, name, status: "online", runtimes: [], isComputer: true }) as unknown as Machine;
+const machine = (id: string, name: string) => ({ id, name, status: "online", runtimes: ["custom"], isComputer: true }) as unknown as Machine;
 const machines = [machine(SOURCE_ID, "homura"), machine(TARGET_ID, "hetzner-ex63-3")];
 
 const TOO_BIG = "MIGRATION_OBJECT_STORE_BUNDLE_TOO_LARGE:actualBytes=10737418241:maxBytes=10737418240"

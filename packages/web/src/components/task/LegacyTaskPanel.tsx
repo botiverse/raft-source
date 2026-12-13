@@ -15,6 +15,7 @@ import Tooltip from "../ui/Tooltip";
 import { isCoveredByShortcutHelp } from "../../features/keyboard-shortcuts/shortcutHelpStore";
 import { useShortcutLayer } from "../../features/shortcuts/useShortcutLayer";
 import { useTaskDialogTitleId } from "./taskDialogTitle";
+import { channelDisplayName } from "../agent/channelDisplayName";
 
 const NON_INTERACTIVE_TOOLTIP_PROPS = { className: "pointer-events-none" };
 
@@ -120,7 +121,7 @@ export default function LegacyTaskPanel({
         </div>
         <div className="min-w-0 flex-1">
           <h2 className="truncate text-headline text-foreground">
-            #{task.channelName || formatMessage({ id: "task.legacyPanel.unknownChannel" })}
+            {channelDisplayName({ id: task.channelId, name: task.channelName || formatMessage({ id: "task.legacyPanel.unknownChannel" }) }, { formatMessage }).label}
           </h2>
           <p className="truncate font-mono text-mono-meta text-foreground-hint">
             {formatMessage({ id: "task.legacyPanel.taskNumberLegacy" }, { taskNumber: task.taskNumber })}
@@ -216,7 +217,7 @@ export default function LegacyTaskPanel({
 
         {/* Read before acting: the Raft DS info Banner, part of the page
             rather than news, so it does not announce itself. */}
-        <Banner intent="info" live={false} title={formatMessage({ id: "task.legacyPanel.readOnly" })}>
+        <Banner intent="info" live={false}>
           {formatMessage({ id: "task.legacyPanel.metadataOnlyHint" })}
         </Banner>
       </ScrollArea>

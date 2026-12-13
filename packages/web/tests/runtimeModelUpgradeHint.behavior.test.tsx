@@ -2,9 +2,14 @@
 // #oar-raft:#72: model field runtime CLI upgrade hints (v5 unified single-line UX + Layer 1 & Layer 2).
 import assert from "node:assert/strict";
 import "./helpers/domSetup";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { RuntimeFormV2Field, RuntimeFormV2Sources } from "@botiverse/raft-runtime-form";
 import type { RuntimeUpgradeResult } from "@botiverse/raft-shared";
+import { useAgentStore } from "../src/store/agentStore";
+import { useAuthStore } from "../src/store/authStore";
+import { useMachineStore } from "../src/store/machineStore";
+import type { Machine } from "../src/store/machineStore";
+import { useServerStore } from "../src/store/serverStore";
 
 import { RuntimeFormV2FieldControl } from "../src/components/agent/RuntimeFormV2FieldControl";
 import {
@@ -362,4 +367,185 @@ test("header refresh icon is removed; Refresh list lives inside the dropdown foo
 
   assert.equal(screen.getByTestId("runtime-form-v2-model-retrying").textContent, "Retrying…");
   assert.ok(screen.queryByTestId("runtime-form-v2-model-retry") === null);
+});
+
+test("runtimeModelUpgradeFailureCopy marks broken outcome non-retryable with reinstall copy", () => {
+  assert.deepEqual(
+    runtimeModelUpgradeFailureCopy({ kind: "done", result: { kind: "broken", exitCode: null } }),
+    { id: "agent.runtimeFormV2.upgradeHint.failedBroken", retryable: false },
+  );
+});
+
+test("#proj-runtime:#150: RuntimeFormV2FieldControl marks Antigravity options with Needs v1.25.8, shows inline Upgrade computer CTA, and guards Built-in edit mode", async () => {
+  const machine: Machine = {
+    id: "m1",
+    name: "Mac mini",
+    status: "online",
+    runtimes: ["antigravity", "builtin"],
+    isComputer: true,
+    controlledByCurrentUser: true,
+    computerAttachedByCurrentUser: true,
+    computerVersion: "1.25.7",
+    daemonVersion: "1.25.7",
+    remoteUpgradeSupported: true,
+    computerUpgradeAvailable: true,
+    computerBroadcastPolicy: {
+      eligibility: "eligible",
+      targetVersion: "1.54.0",
+      targetRole: "post_K",
+      migrationClass: "seamless",
+      policyRevision: "rev-1",
+      reasonCode: "eligible",
+    },
+    owner: { id: "user-olive", name: "olive", displayName: "Olive" },
+    lastHeartbeat: "2026-12-04T07:00:00Z",
+    createdAt: "2026-01-01T00:00:00Z",
+  };
+  useServerStore.setState({ current: { id: "s1", slug: "team", name: "Team", role: "member" } } as never);
+  useAuthStore.setState({ user: { id: "user-olive" } } as never);
+  useMachineStore.setState({
+    machines: [machine],
+    latestComputerVersion: "1.54.0",
+    loadStatus: "loaded",
+    computerUpgradeSubmitting: {},
+    computerUpgradeAccepted: {},
+  } as never);
+  useAgentStore.setState({ agents: [] } as never);
+
+  const agySources: RuntimeFormV2Sources = {
+    model: {
+      sourceId: "model",
+      kind: "select",
+      pointer: "/model",
+      status: "live",
+      options: [
+        { value: "claude-opus-4-6-thinking", label: "Claude Opus 4.6" },
+        { value: "gemini-3-pro", label: "Gemini 3 Pro" },
+      ],
+      defaultValue: "",
+    } as RuntimeFormV2Sources[string],
+  };
+
+  // 1. Antigravity on Computer 1.25.7 -> option meta "Needs v1.25.8" + advisory picker line + Upgrade computer -> named confirm.
+  render(
+    <TestIntlProvider locale="en">
+      <RuntimeUpgradeTargetContext.Provider
+        value={{ serverId: "s1", machineId: "m1", runtimeId: "antigravity", computerVersion: "1.25.7", canManage: true }}
+      >
+        <RuntimeFormV2FieldControl
+          runtimeId="antigravity"
+          field={MODEL_FIELD}
+          sources={agySources}
+          values={{ model: "claude-opus-4-6-thinking" }}
+          onChange={() => {}}
+          error={undefined}
+          editing={false}
+          retryingSourceIds={[]}
+        />
+      </RuntimeUpgradeTargetContext.Provider>
+    </TestIntlProvider>,
+  );
+
+  const upgradeAction = await waitFor(() => screen.getByTestId("runtime-form-v2-model-computer-upgrade"));
+  assert.equal(upgradeAction.textContent, "Upgrade computer");
+  assert.ok(
+    screen.getByTestId("runtime-form-v2-model-computer-version-notice").textContent?.includes(
+      "Picking a model needs Raft Computer v1.25.8 or later; Mac mini has v1.25.7. Until it's upgraded, Antigravity CLI uses its default model.",
+    ),
+  );
+  fireEvent.click(upgradeAction);
+  assert.ok(screen.getByText("Upgrade Mac mini to v1.54.0?"));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  const input = screen.getByTestId("runtime-form-v2-model");
+  fireEvent.focus(input);
+  fireEvent.keyDown(input, { key: "ArrowDown" });
+  const needsMeta = await waitFor(() => screen.getAllByText("Needs v1.25.8"));
+  assert.ok(needsMeta.length >= 2, "every explicit Antigravity option shows Needs v1.25.8");
+  cleanup();
+
+  // 2. Computer 1.25.8 -> no notice.
+  render(
+    <TestIntlProvider locale="en">
+      <RuntimeUpgradeTargetContext.Provider
+        value={{ serverId: "s1", machineId: "m1", runtimeId: "antigravity", computerVersion: "1.25.8", canManage: true }}
+      >
+        <RuntimeFormV2FieldControl
+          runtimeId="antigravity"
+          field={MODEL_FIELD}
+          sources={agySources}
+          values={{ model: "claude-opus-4-6-thinking" }}
+          onChange={() => {}}
+          error={undefined}
+          editing={false}
+          retryingSourceIds={[]}
+        />
+      </RuntimeUpgradeTargetContext.Provider>
+    </TestIntlProvider>,
+  );
+  assert.ok(screen.queryByTestId("runtime-form-v2-model-computer-version-notice") === null);
+  cleanup();
+
+  // 3. Built-in edit mode: missing server-listed MiniMax-M4 shows blocked picker line; OpenRouter / unprefixed supported model do NOT.
+  useMachineStore.setState({ machines: [{ ...machine, computerVersion: "1.52.0", daemonVersion: "1.52.0" }] } as never);
+  const builtInSources: RuntimeFormV2Sources = {
+    model: {
+      sourceId: "model",
+      kind: "select",
+      pointer: "/model",
+      status: "live",
+      options: [{ value: "minimax/MiniMax-M2.5", label: "MiniMax M2.5" }],
+      defaultValue: "minimax/MiniMax-M2.5",
+    } as RuntimeFormV2Sources[string],
+  };
+  const builtInTarget = { serverId: "s1", machineId: "m1", runtimeId: "builtin", computerVersion: "1.52.0", canManage: true };
+
+  render(
+    <TestIntlProvider locale="en">
+      <RuntimeUpgradeTargetContext.Provider value={builtInTarget}>
+        <RuntimeFormV2FieldControl
+          runtimeId="builtin"
+          field={MODEL_FIELD}
+          sources={builtInSources}
+          values={{ providerId: "minimax", model: "minimax/MiniMax-M4" }}
+          onChange={() => {}}
+          error={undefined}
+          editing
+          retryingSourceIds={[]}
+        />
+      </RuntimeUpgradeTargetContext.Provider>
+    </TestIntlProvider>,
+  );
+  const builtInUpgrade = await waitFor(() => screen.getByTestId("runtime-form-v2-model-computer-upgrade"));
+  assert.equal(builtInUpgrade.textContent, "Upgrade computer");
+  assert.ok(
+    screen.getByTestId("runtime-form-v2-model-computer-version-notice").textContent?.includes(
+      "minimax/MiniMax-M4 needs a newer Raft Computer; Mac mini has v1.52.0. The agent won't start on it until it's upgraded.",
+    ),
+  );
+  cleanup();
+
+  for (const vals of [
+    { providerId: "openrouter", model: "minimax/MiniMax-M4" },
+    { providerId: "minimax", model: "MiniMax-M2.5" },
+  ]) {
+    render(
+      <TestIntlProvider locale="en">
+        <RuntimeUpgradeTargetContext.Provider value={builtInTarget}>
+          <RuntimeFormV2FieldControl
+            runtimeId="builtin"
+            field={MODEL_FIELD}
+            sources={builtInSources}
+            values={vals}
+            onChange={() => {}}
+            error={undefined}
+            editing
+            retryingSourceIds={[]}
+          />
+        </RuntimeUpgradeTargetContext.Provider>
+      </TestIntlProvider>,
+    );
+    assert.ok(screen.queryByTestId("runtime-form-v2-model-computer-version-notice") === null, JSON.stringify(vals));
+    cleanup();
+  }
+  useMachineStore.setState({ machines: [], latestComputerVersion: null } as never);
 });

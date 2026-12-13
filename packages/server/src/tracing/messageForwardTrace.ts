@@ -71,6 +71,8 @@ export function recordForwardTerminal(req: Request, input: {
   stableCode: string;
   errorClass: string;
   commitState?: ForwardCommitState;
+  /** ForwardPersistenceError's closed `reason` vocabulary; never free text or ids. */
+  authorityReason?: string;
 }): void {
   if (req.forwardTraceState?.terminalRecorded) return;
   const attrs = {
@@ -82,6 +84,7 @@ export function recordForwardTerminal(req: Request, input: {
     stable_code: input.stableCode,
     error_class: input.errorClass,
     commit_state: input.commitState ?? forwardCommitState(input.phase),
+    ...(input.authorityReason ? { authority_reason: input.authorityReason } : {}),
     ...req.forwardTraceState?.targets,
   };
   if (req.forwardTraceState) {

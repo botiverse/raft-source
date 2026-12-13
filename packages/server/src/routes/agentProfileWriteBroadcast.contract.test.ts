@@ -45,6 +45,22 @@ const PROFILE_WRITERS = new Set([
   // An App bot's avatar IS its App's logo: every logo upload, clear and App deletion rewrites it.
   "syncAppBotAvatarsToLogo",
 ]);
+/**
+ * The one profile writer no route calls: an App bot's display name and handle
+ * follow its App (#proj-apps:#160). Any writer of the App's name or client id
+ * fires a trigger that queues an outbox row, and the outbox worker
+ * (services/marketplaceReviewOutbox.ts) calls the entry, then its
+ * `agentsUpdated` sink emits `agent:updated` for each bot it changed once the
+ * drain commits. The writer may only be the named function in its file, the
+ * entry may only be called from the worker's file, and that file must emit.
+ */
+const OUTBOX_PROFILE_WRITER = {
+  writer: "syncBotsOnServer",
+  file: "services/appBotIdentitySync.ts",
+  entry: "syncAppBotIdentity",
+  deliveredBy: "services/marketplaceReviewOutbox.ts",
+  emit: "emitAgentUpdated",
+} as const;
 const WRITER_DECLARATION_FILE = "services/agentService.ts";
 const WRITER_NAMESPACE = "agentService";
 const BROADCAST = "broadcastAgentUpdated";
@@ -134,7 +150,8 @@ export function findContractOffenders(files: SourceInput[]): { offenders: string
         && node.arguments[0].text === "agents"
       ) {
         const fn = enclosingNamedFunction(node);
-        if (!PROFILE_WRITERS.has(fn)) {
+        const outboxWriter = fn === OUTBOX_PROFILE_WRITER.writer && file.path === OUTBOX_PROFILE_WRITER.file;
+        if (!PROFILE_WRITERS.has(fn) && !outboxWriter) {
           const setAccess = node.parent;
           const setCall = setAccess?.parent;
           if (
@@ -232,6 +249,16 @@ test("every agent profile write in the server source is listed and followed by i
   // PATCH /my-assistant no longer renames, an assistant is always Ottie); zero
   // would mean the scan stopped matching anything.
   assert.equal(writerCalls, 13);
+});
+
+test("the outbox-delivered App bot identity writer is called only by the outbox worker, which emits agent:updated", () => {
+  const sources = serverSources();
+  const callers = sources
+    .filter((file) => file.path !== OUTBOX_PROFILE_WRITER.file && new RegExp(`\\b${OUTBOX_PROFILE_WRITER.entry}\\(`).test(file.source))
+    .map((file) => file.path);
+  assert.deepEqual(callers, [OUTBOX_PROFILE_WRITER.deliveredBy]);
+  const worker = sources.find((file) => file.path === OUTBOX_PROFILE_WRITER.deliveredBy)!;
+  assert.match(worker.source, new RegExp(`\\b${OUTBOX_PROFILE_WRITER.emit}\\(`));
 });
 
 // The checker itself, on small sources. Each rejected shape below got past an earlier version.

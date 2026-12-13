@@ -10,7 +10,7 @@
  * standing prompt update. A name ends where the tag's does: `<object-store>`
  * is not one of them.
  */
-export const RAFT_BLOCK_TAG_NAMES = "objects-in-play|object|recent-messages|recent-actions|last-notes|last-note|turn-note|open-todos|memory-index|interrupted-turn|raft-standing-prompt-update";
+export const RAFT_BLOCK_TAG_NAMES = "objects-in-play|object|recent-messages|recent-actions|last-notes|last-note|turn-note|open-todos|active-state|memory-index|interrupted-turn|raft-standing-prompt-update";
 
 /** A line that opens or closes one of those blocks. */
 export const RAFT_BLOCK_TAG_LINE_RE = new RegExp(`^</?(?:${RAFT_BLOCK_TAG_NAMES})(?![\\w-])`);

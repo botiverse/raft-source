@@ -18,12 +18,16 @@ import { artifactUrl, openChannelAnnouncement, useArtifactOpenBeside } from "../
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useAnnouncementAuthor } from "./channelAnnouncementParts";
 import { formatShortRelativeTime } from "../../utils/relativeTime";
+import { PaneRow } from "../layout/PaneRow";
 import AvatarSlot from "../ui/AvatarSlot";
 import { SkeletonTextBar } from "../ui/Skeleton";
 import { useListSkeletonShown } from "../ui/useListSkeletonShown";
 import Tooltip from "../ui/Tooltip";
 import { showToast } from "../toastBridge";
 import { trackConversationHeaderAction } from "../../analytics/entries";
+
+/** The strip's line, inside its PaneRow (the row's height: one 40px line on a phone, a pane head's beside other panes). */
+const STRIP_ROW_CLASS = "flex h-full items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3";
 
 /**
  * A channel's announcement (#proj-chat:#29, flag channel_announcement_v0;
@@ -64,10 +68,8 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
   const href = artifactUrl(announcement.artifactId);
 
   const handleOpen = useCallback((event: MouseEvent<HTMLAnchorElement>) => {
-    // Cmd/Ctrl, Shift and middle clicks are the browser's own: the Artifact's page in a new tab or window.
-    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if (!openChannelAnnouncement(announcement.artifactId, event.currentTarget, channelId, event)) return;
     trackConversationHeaderAction("open_announcement", "announcement", conversation, compact);
-    if (openChannelAnnouncement(announcement.artifactId, event.currentTarget, channelId)) event.preventDefault();
   }, [announcement.artifactId, channelId, compact, conversation]);
 
   const handleCopyLink = useCallback(() => {
@@ -96,15 +98,15 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
   const optionsLabel = formatMessage({ id: "channel.announcement.strip.options" });
 
   return (
-    <div
-      className="relative shrink-0 border-b border-line-seam bg-layer-canvas"
+    <PaneRow
+      phone="line"
       data-testid="channel-announcement-strip"
       data-state={unread ? "unread" : "read"}
       data-open={open || undefined}
     >
       <div
         className={[
-          "group relative flex h-10 items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3",
+          "group relative", STRIP_ROW_CLASS,
           open ? "bg-fill-subtle" : "hover:bg-fill-subtle",
         ].join(" ")}
       >
@@ -183,27 +185,27 @@ export function ChannelAnnouncementStrip({ channelId, announcement, onOpenSettin
           </DropdownMenuContent>
         </DropdownMenu>
       </div>
-    </div>
+    </PaneRow>
   );
 }
 
 /**
  * Reserved 1-line placeholder while a pinned channel/DM's announcement loads
- * (#proj-raft-ui:#323): holds the exact `h-10 border-b` box from frame 0 so the
+ * (#proj-raft-ui:#323): holds the strip's PaneRow box from frame 0 so the
  * timeline never shifts down, and paints quiet raft-ui skeleton bars only once
  * the wait passes 1 second (`useListSkeletonShown`, matching DeferredActionCard).
  */
 export function ChannelAnnouncementStripPlaceholder({ delay }: { delay?: number }) {
   const shown = useListSkeletonShown(delay);
   return (
-    <div
+    <PaneRow
+      phone="line"
       aria-hidden="true"
-      className="relative shrink-0 border-b border-line-seam bg-layer-canvas"
       data-testid="channel-announcement-strip-placeholder"
       data-shown={shown}
       data-select-screenshot-transient-state="true"
     >
-      <div className="flex h-10 items-center gap-2.5 ps-4 pe-2 md:ps-5 md:pe-3">
+      <div className={STRIP_ROW_CLASS}>
         {shown ? (
           <>
             <Skeleton variant="block" className="size-4 shrink-0" />
@@ -221,6 +223,6 @@ export function ChannelAnnouncementStripPlaceholder({ delay }: { delay?: number 
           </>
         ) : null}
       </div>
-    </div>
+    </PaneRow>
   );
 }

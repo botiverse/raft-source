@@ -8,6 +8,7 @@ import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { writeText, adoptCliReplyText } from "../../core/renderer";
+import { raftHoldsLineBreak, raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { applyDmPeerKind, PEER_KIND_OPTION } from "../_target";
 import { apiFailureError } from "../_apiFailure";
@@ -20,11 +21,12 @@ interface FollowOpts {
 }
 
 export function formatFollowThreadResult(target: string, changed: boolean): string {
+  // A target that holds a line break is `?` (raftOneLineValue), and the command that names it is left out.
   return [
     changed
-      ? `Following ${target}. New replies in this thread wake you; earlier replies are not unread.`
-      : `Already following ${target}. Nothing changed.`,
-    `To stop: raft thread unfollow --target ${JSON.stringify(target)}`,
+      ? `Following ${raftOneLineValue(target)}. New replies in this thread wake you; earlier replies are not unread.`
+      : `Already following ${raftOneLineValue(target)}. Nothing changed.`,
+    ...(raftHoldsLineBreak(target) ? [] : [`To stop: raft thread unfollow --target ${JSON.stringify(target)}`]),
   ].join("\n");
 }
 

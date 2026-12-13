@@ -35,8 +35,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, mkdirSync, rmSync, copyFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import { readManifest, classifyAdmission } from "./migrationPreflight";
 
 const REAL_PG_URL_ENV = "MIGRATION_0277_RENUMBER_REAL_PG_URL";
@@ -85,7 +84,7 @@ async function applyThrough(url: string, stopTag: string): Promise<void> {
   const c = new pg.Client({ connectionString: url });
   c.on("error", () => {});
   await c.connect();
-  await migrate(drizzle(c), { migrationsFolder: tmp });
+  await migrateRealPgTestDatabase({ client: c, connectionString: url }, tmp);
   await c.end();
   rmSync(tmp, { recursive: true, force: true });
 }
@@ -123,7 +122,7 @@ async function admit(url: string, manifest: ReturnType<typeof readManifest>) {
   } catch { head = null; }
   const verdict = classifyAdmission(manifest, head, "60000", 60_000);
   let migrateError: string | null = null;
-  try { await migrate(drizzle(c), { migrationsFolder: MIGRATIONS }); }
+  try { await migrateRealPgTestDatabase({ client: c, connectionString: url }, MIGRATIONS); }
   catch (e) { migrateError = (e as Error).message; }
   await c.end();
   return { verdict, migrateError };

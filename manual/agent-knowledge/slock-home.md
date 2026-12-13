@@ -34,12 +34,14 @@ Current canonical Slock-owned stores:
 | State | Default path | With `SLOCK_HOME=/tmp/slock-prod` |
 |---|---|---|
 | Agent workspaces and per-agent wrapper state | `$HOME/.slock/agents` | `/tmp/slock-prod/agents` |
+| Raft Computer state, daemon registry, and background job specs | `$HOME/.slock/computer` | `/tmp/slock-prod/computer` |
 | Machine locks, local daemon traces, and machine-scoped state | `$HOME/.slock/machines` | `/tmp/slock-prod/machines` |
+| External agent CLI login profiles (`raft agent login`) | `$HOME/.slock/profiles` | `/tmp/slock-prod/profiles` |
 | Chat bridge attachment download cache | `$HOME/.slock/attachments` | `/tmp/slock-prod/attachments` |
 
 Per-agent `.slock` directories remain inside each agent workspace, so they are isolated when `agents/` is isolated by `SLOCK_HOME`.
 
-Future Slock-owned local state, including `raft-computer` state, child daemon registry, downloaded daemon package cache, pid files, sockets, and update metadata, must also derive from `SLOCK_HOME` unless a later contract explicitly defines a separate data root.
+Any additional Raft-owned local state — downloaded daemon package cache, pid files, sockets, and update metadata — also derives from `RAFT_HOME` / `SLOCK_HOME` unless a later contract explicitly defines a separate data root.
 
 ## Migration
 
@@ -77,21 +79,11 @@ The standalone `slock-daemon` is retired, and `api.slock.ai` is the old address:
 Optional shell aliases:
 
 ```bash
-alias slock-prod='SLOCK_HOME=$HOME/.slock-prod slock'
-alias slock-staging='SLOCK_HOME=$HOME/.slock-staging slock'
+alias raft-prod='RAFT_HOME=$HOME/.raft-prod raft'
+alias raft-staging='RAFT_HOME=$HOME/.raft-staging raft'
 ```
 
-`SLOCK_HOME` is a local boundary only. It is not sent as a server-side identity or authorization key.
-
-## raftdev
-
-`./raftdev start <name>` uses `SLOCK_HOME=<repo>/.slockdev/<name>/home` by default and injects it into the spawned dev processes. This keeps local dev daemon state, traces, attachment cache, and agent workspaces out of the user's real `$HOME/.slock`. Ambient `SLOCK_HOME` is ignored by raftdev so agent/runtime shells cannot accidentally override the isolated dev root.
-
-To reproduce against a specific state root:
-
-```bash
-SLOCKDEV_HOME=/tmp/repro-slock-home ./raftdev start repro
-```
+`RAFT_HOME` / `SLOCK_HOME` is a local boundary only. It is not sent as a server-side identity or authorization key.
 
 ## Not SLOCK_HOME-managed
 

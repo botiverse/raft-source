@@ -1,0 +1,160 @@
+{
+  "formatVersion": 1,
+  "id": "snapshot_totals_then_bootstrap_pull_totals",
+  "rule": "sync_inbox_pull",
+  "title": "A first window's totals replace the client's; the bootstrap pull after it brings newer totals, taken as they are",
+  "why": "On a bootstrap the first window's own counts are shown first. The pull from its syncCursor (the bootstrap pull) carries inboxTotals even with no inbox_row change, and those may be newer than the cursor (the server's rule: never older): the client takes them without checking them against its rows.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/shared/src/inboxRowsPull.ts (reduceInboxRowsPull)"
+    ],
+    "server": [
+      "not yet: inboxTotals on GET /api/sync/changes, #raft-architecture:#67 server step 4"
+    ]
+  },
+  "knownGaps": [
+    {
+      "client": "web",
+      "reason": "Web does not request inbox_row.v2 yet; it consumes v2 in its own store in the consumer PR (shared reduceInboxRowsPull is the reference).",
+      "followUp": "#raft-architecture:#68 consumers"
+    },
+    {
+      "client": "app",
+      "reason": "The app does not request inbox_row.v2 yet; it ports this case with its v2 consumer.",
+      "followUp": "#raft-architecture:#68 consumers"
+    }
+  ],
+  "given": {
+    "session": {
+      "cursor": null,
+      "rows": []
+    }
+  },
+  "steps": [
+    {
+      "act": "snapshot",
+      "syncCursor": "c1",
+      "rows": [
+        {
+          "id": "a",
+          "activityAt": "2026-12-01T10:00:00.000Z",
+          "position": "100",
+          "unreadCount": 3
+        }
+      ],
+      "totals": {
+        "totalCount": 10,
+        "totalUnreadCount": 4,
+        "activeUnreadCount": 4,
+        "groups": [
+          {
+            "key": "today",
+            "count": 3,
+            "unreadCount": 3
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    },
+    {
+      "act": "pull",
+      "cursor": "c2",
+      "inboxRows": {
+        "version": 2,
+        "state": "ok"
+      },
+      "changes": [],
+      "inboxTotals": {
+        "totalCount": 11,
+        "totalUnreadCount": 5,
+        "activeUnreadCount": 5,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 4
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "session": {
+        "cursor": "c1",
+        "totals": {
+          "totalCount": 10,
+          "totalUnreadCount": 4,
+          "activeUnreadCount": 4,
+          "groups": [
+            {
+              "key": "today",
+              "count": 3,
+              "unreadCount": 3
+            },
+            {
+              "key": "earlier",
+              "count": 7,
+              "unreadCount": 1
+            }
+          ],
+          "objectCount": 0,
+          "objectUnreadCount": 0
+        },
+        "next": {
+          "request": "pull",
+          "afterMs": 0
+        }
+      }
+    }
+  ],
+  "expect": {
+    "session": {
+      "cursor": "c2",
+      "rows": [
+        {
+          "id": "a",
+          "position": "100"
+        }
+      ],
+      "totals": {
+        "totalCount": 11,
+        "totalUnreadCount": 5,
+        "activeUnreadCount": 5,
+        "groups": [
+          {
+            "key": "today",
+            "count": 4,
+            "unreadCount": 4
+          },
+          {
+            "key": "earlier",
+            "count": 7,
+            "unreadCount": 1
+          }
+        ],
+        "objectCount": 0,
+        "objectUnreadCount": 0
+      },
+      "next": {
+        "request": "none",
+        "afterMs": 0
+      }
+    }
+  }
+}

@@ -90,6 +90,7 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "data_exports.requester_user_id": del,
   "onboarding_email_journeys.user_id": del,
   // ── Personal state in conversations: delete ──
+  "personal_message_hides.user_id": del,
   "user_channel_read_cursors.user_id": del,
   "user_channel_inbox_states.user_id": del,
   "user_channel_display_prefs.user_id": del,
@@ -104,11 +105,16 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "agent_runtime_approval_cards.user_id": del,
   // Raft voice calls (#14860): the caller's call rows, which hold the call's transcript until it is posted.
   "agent_voice_calls.caller_user_id": del,
-  // Composer voice dictation (#raft-feature-flag:#24): per-user daily permit quota buckets.
+  // Composer voice dictation (#raft-feature-flag:#24): per-user daily permit quota buckets & 7-day settlement idempotency log.
   "voice_dictation_quota_buckets.user_id": del,
+  "voice_dictation_settlements.user_id": del,
+  // Composer voice dictation personal dictionary (#wg-live:#47): per-user settings and vocabulary terms.
+  "user_voice_dictation_settings.user_id": del,
+  "user_voice_dictation_terms.user_id": del,
   "paid_lifecycle_journeys.user_id": del,
   "appsumo_redemption_claims.user_id": del, // only claims not redeemed: a consumed one is the license's audit
   "user_analytics_ids.user_id": del,
+  "message_revisions.editor_user_id": del,
   // The WeChat bridge: already removed (and audited) when the deletion is
   // requested (wechatBridgeCleanup); the inbound tags (context tokens) go here.
   "wechat_bridge_bindings.user_id": del,
@@ -131,6 +137,8 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "joint_membership_removals.user_id": keep(),
   "raftbench_reader_grants.granted_by": keep(),
   "user_retirement_receipts.user_id": keep(),
+  // The record that the Terms of Service suspension email went out (when, the run, its approval): an enforcement record, kept like user_retirement_receipts.
+  "account_suspension_emails.user_id": keep(),
   "user_legal_acceptances.user_id": keep(),
   "account_deletion_requests.user_id": keep(),
   "channel_humans.user_id": keep(),
@@ -161,15 +169,24 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   "agent_archives.op_requested_by_user_id": setNull,
   "agent_bootstrap_tokens.revoked_by_user_id": setNull,
   "agent_context_view_grants.revoked_by_user_id": setNull,
+  "agent_state_read_grants.granted_by_user_id": setNull,
+  "agent_state_read_grants.ended_by_user_id": setNull,
   "agent_credentials.created_by_user_id": setNull, // revoked when the deletion was requested
   "agent_credentials.revoked_by_user_id": setNull,
+  // #raft-architecture:#64: who confirmed / cancelled an external agent card's login. A waiting
+  // login whose confirmer is gone can't be claimed (confirmer_lost_access: the key would be issued
+  // in their name), so nothing stays live to end.
+  "external_agent_card_origins.confirmed_by_user_id": setNull,
+  "external_agent_card_origins.login_cancelled_by_user_id": setNull,
+  "agent_migration_batches.confirmed_by_user_id": setNull,
+  "agent_migration_batches.stopped_by_user_id": setNull,
   "agent_migrations.cancel_requested_by_user_id": setNull,
   "agent_migrations.initiated_by_user_id": setNull,
-  "agent_operator_events.actor_user_id": setNull,
+  "agent_operator_events.actor_user_id": restrict,
   "agent_scopes.updated_by_user_id": setNull,
-  "agents.assistant_owner_user_id": setNull, // the assistants are disposed of in the first phase
+  "agents.assistant_owner_user_id": setNull, // legacy assistants (until P5, #proj-assistant:#41 P5) are archived before the owner goes: on leaving each server (archiveAssistantsOfDepartingOwner) and in the first phase (disposeAgentsOfDeletedUser)
   "agents.assistant_paused_by_user_id": setNull,
-  "announcement_audit_events.actor_user_id": setNull,
+  "announcement_audit_events.actor_user_id": restrict,
   "announcement_image_assets.created_by_user_id": setNull,
   "announcements.created_by_user_id": setNull,
   "announcements.published_by_user_id": setNull,
@@ -218,7 +235,15 @@ export const USER_FOREIGN_KEY_CLASSIFICATION = {
   // RFC 087: a member's personal Connection exists only for their own use on that Server; its tokens
   // are revoked first through signed_in_by_user_id (revoke_managed_mcp_sign_ins), then it goes.
   "managed_mcp_credentials.owner_user_id": del,
+  // #wg-apps-ux:#61: the person's own MCP account goes with them, and its Connection with it (trigger
+  // managed_mcp_app_accounts_delete_credential; its tokens were revoked through signed_in_by_user_id).
+  "managed_mcp_app_accounts.owner_user_id": del,
+  "managed_mcp_app_accounts.created_by_user_id": setNull,
+  // Who excluded an Agent from an App: the exclusion is the Server's and stays.
+  "managed_mcp_app_exclusions.excluded_by_user_id": setNull,
   "managed_mcp_personal_grants.granted_by_user_id": setNull,
+  // #61 round 2: who named an agent on a shared account; the name stays (it is the App's, not theirs).
+  "managed_mcp_shared_account_agents.created_by_user_id": setNull,
   "managed_mcp_servers.created_by_user_id": setNull,
   "managed_mcp_servers.updated_by_user_id": setNull,
   // Only who vouched: the vouch is the Server's and stays when the person goes.

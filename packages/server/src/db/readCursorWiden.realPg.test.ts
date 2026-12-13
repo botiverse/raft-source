@@ -19,8 +19,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import {
   WIDEN_BACKFILL_TABLES,
@@ -190,7 +189,7 @@ async function openScenario(): Promise<Scenario> {
   const pool = quietPool(url, "widen-test", 6);
   const pre0215Folder = makeMigrationsFolder("widen-pre0215-", { through: false });
   try {
-    await migrate(drizzle(pool), { migrationsFolder: pre0215Folder });
+    await migrateRealPgTestDatabase(pool, pre0215Folder);
   } finally {
     rmSync(pre0215Folder, { recursive: true, force: true });
   }
@@ -207,7 +206,7 @@ async function openScenario(): Promise<Scenario> {
 /** Apply exactly 0215. */
 async function apply0215(sc: Scenario): Promise<{ startedAt: number; endedAt: number }> {
   const startedAt = Date.now();
-  await migrate(drizzle(sc.pool), { migrationsFolder: sc.through0215Folder });
+  await migrateRealPgTestDatabase(sc.pool, sc.through0215Folder);
   return { startedAt, endedAt: Date.now() };
 }
 
@@ -857,7 +856,7 @@ async function runS8WindowScenario(gapMs: number, probeLockTimeoutMs: number | n
     const applyResult = capture((async () => {
       const startedAt = Date.now();
       try {
-        await migrate(drizzle(migrationPool), { migrationsFolder });
+        await migrateRealPgTestDatabase(migrationPool, migrationsFolder);
         return { startedAt, endedAt: Date.now() };
       } finally {
         await migrationPool.end().catch(() => {});

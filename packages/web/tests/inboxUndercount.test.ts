@@ -20,6 +20,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useThreadStore } = await import("../src/store/threadStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
+const { inboxRowRereadsForTests } = await import("../src/store/inboxRowPosition");
 const { __setStateTransitionEmitterForTest } = await import("../src/utils/stateTransitionTrace");
 const { default: api } = await import("../src/api/client");
 
@@ -175,7 +176,7 @@ test("sync:resume with messages for a listed row asks for a re-read; for another
   } finally { restore(); }
 });
 
-test("thread:updated with a replyCount more than one past the row's asks for a re-read named for it", async () => {
+test("thread:updated with a replyCount more than one past the row's re-reads that row (row_reply_gap), not the list", async () => {
   await reset([thread()]);
   try {
     const { asked, handler } = bridge();
@@ -184,9 +185,10 @@ test("thread:updated with a replyCount more than one past the row's asks for a r
       latestReply: message({ id: `t-${seq}`, channelId: "thread-t", seq }),
     });
     update(2, 51);
-    assert.equal(asked.at(-1), "thread_reply");
+    assert.deepEqual(asked, [], "the next reply is applied in place: no list re-read");
     update(5, 60);
-    assert.equal(asked.at(-1), "reply_gap");
+    assert.deepEqual(asked, [], "a reply gap on a listed thread row re-reads that row, not the list");
+    assert.deepEqual(inboxRowRereadsForTests().pending, ["thread-t"]);
   } finally { restore(); }
 });
 

@@ -1,9 +1,10 @@
+import { readExcludedSlackOriginal, ReactionTargetWaiting } from "./slackExcludedMessageOrigin";
 import { ConfirmedHistoricalReceiptMissing, externalMessageReceiptLocation, externalMessageReceiptScope, historicalProviderReceiptIsAbsent } from "./externalMessageReceiptScope";
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
 import { createHash } from "node:crypto";
 
 import { SLACK_BRIDGE_FEATURE_FLAG_KEYS } from "@botiverse/raft-shared";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 
 import type { Database, DatabaseTransaction } from "../db/index";
 import {
@@ -19,11 +20,14 @@ import {
   messageReactionDiscussionVersions,
   messages,
 } from "../db/schema";
-import { evaluateFeatureFlag } from "./featureFlagService";
+import { evaluateFeatureFlag, FEISHU_BRIDGE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import {
   EXTERNAL_REACTION_MAPPING_REVISION,
+  externalReactionFromFeishu,
   externalReactionFromSlack,
+  externalReactionToFeishu,
   externalReactionToSlack,
+  type ExternalReactionMapping,
 } from "./externalReactionEmojiMap";
 
 function digest(value: unknown): string {
@@ -63,7 +67,13 @@ export async function applyExternalReactionObservation(input: {
   botUserId: string;
   now: Date;
   operationAuthority?: import("./externalInboundWorkerService").ExternalInboundRuntimeAuthority;
-}): Promise<{ outcome: "applied" | "noop" | "stale" | "quarantined" | "bot_echo" | "unsupported"; changed: boolean; raftMessageId: string }> {
+  /**
+   * Feishu: the pair's binding epoch now (its row locked by the caller). The member listing is written for the pair's
+   * current epoch, which a pause and resume advance; the event keeps its own epoch as provenance (peng #18216).
+   */
+  memberBindingEpoch?: number;
+}): Promise<{ outcome: "applied" | "noop" | "stale" | "quarantined" | "bot_echo" | "unsupported"; changed: boolean; raftMessageId: string }
+  | { outcome: "target_excluded"; reason: NonNullable<typeof externalInboundEvents.$inferSelect.excludedReactionOrigin>; changed: false; raftMessageId: null }> {
   const [event] = await input.tx.select().from(externalInboundEvents).where(and(
     eq(externalInboundEvents.id, input.inboundEventId),
     eq(externalInboundEvents.providerEventId, input.providerEventId),
@@ -84,12 +94,18 @@ export async function applyExternalReactionObservation(input: {
     eq(externalMessageLinks.providerMessageId, input.providerMessageId),
     externalMessageReceiptScope(input.tx, { ...event, canonicalRaftChannelId: receiptTarget.storageChannelId }),
   )).for("update").limit(2);
-  if (links.length === 0 && await historicalProviderReceiptIsAbsent(input.tx, event, input.providerMessageId)) {
-    throw new ConfirmedHistoricalReceiptMissing();
+  if (links.length === 0) {
+    const excluded = await readExcludedSlackOriginal(input.tx, event, input.providerMessageId, input.now);
+    if (excluded) return { outcome: "target_excluded", reason: excluded, changed: false, raftMessageId: null };
+    if (await historicalProviderReceiptIsAbsent(input.tx, event, input.providerMessageId)) throw new ConfirmedHistoricalReceiptMissing();
+    throw new ReactionTargetWaiting("External reaction message link is unavailable");
   }
   if (links.length !== 1) throw new Error("External reaction message link is unavailable");
   const link = links[0]!;
-  const mapping = externalReactionFromSlack(input.providerReactionKey);
+  // A Feishu reaction is one of Feishu's named stickers (③); the rest are Slack emoji names.
+  const mapping = event.provider === "feishu"
+    ? externalReactionFromFeishu(input.providerReactionKey)
+    : externalReactionFromSlack(input.providerReactionKey);
   const botEcho = input.externalActorId === input.botUserId;
   if (botEcho || !mapping) {
     const outcome = botEcho ? "bot_echo" as const : "unsupported" as const;
@@ -116,7 +132,9 @@ export async function applyExternalReactionObservation(input: {
       outcome,
       createdAt: input.now,
     });
-    if (botEcho && mapping) {
+    // Slack confirms the bot's own reaction commands by their echo. Feishu's callback drops the bot's reactions
+    // (an app's), and its reaction worker confirms its writes by listing.
+    if (botEcho && mapping && event.provider === "slack") {
       const desiredPresent = input.operation === "add";
       const [command] = await input.tx.select().from(externalReactionCommands).where(and(
         eq(externalReactionCommands.messageLinkId, link.id),
@@ -158,11 +176,18 @@ export async function applyExternalReactionObservation(input: {
     eq(externalAddressabilityProjections.workspaceId, operation.workspaceId),
     eq(externalAddressabilityProjections.connectionEpoch, operation.connectionEpoch),
     eq(externalAddressabilityProjections.bindingId, operation.bindingId),
-    eq(externalAddressabilityProjections.bindingEpoch, operation.bindingEpoch),
+    eq(externalAddressabilityProjections.bindingEpoch, input.memberBindingEpoch ?? operation.bindingEpoch),
     eq(externalAddressabilityProjections.conversationId, operation.providerConversationId),
     eq(externalAddressabilityProjections.state, "active"),
+    // Feishu's member listing counts only until it expires (35 minutes; a failed refresh leaves the old row): an add
+    // needs a current one (peng #18216). Slack keeps its rule.
+    operation.provider === "feishu" ? gt(externalAddressabilityProjections.expiresAt, input.now) : undefined,
   )).orderBy(desc(externalAddressabilityProjections.contextRevision)).limit(1);
-  if (!address) throw new Error("External reaction actor addressability is unavailable");
+  // A Feishu person who left the group (or is no longer listed) can still take back their own reaction; adding one
+  // needs them in the group. Slack keeps needing it for both.
+  if (!address && !(operation.provider === "feishu" && input.operation === "remove")) {
+    throw new Error("External reaction actor addressability is unavailable");
+  }
 
   // The locked message link above serializes updates to this provider
   // message. Presence is mutable state for the same actor/message/emoji;
@@ -243,7 +268,7 @@ export async function applyExternalReactionObservation(input: {
   return { outcome, changed, raftMessageId: link.raftMessageId };
 }
 
-export async function enqueueSlackReactionAggregateTransition(input: {
+type ReactionAggregateTransition = {
   tx: DatabaseTransaction;
   raftMessageId: string;
   canonicalEmoji: string;
@@ -251,8 +276,47 @@ export async function enqueueSlackReactionAggregateTransition(input: {
   localAggregateCount: number;
   desiredPresent: boolean;
   now: Date;
-}): Promise<number> {
-  const mapping = externalReactionToSlack(input.canonicalEmoji);
+};
+
+/** A provider Raft reactions are sent to: its message links, its sticker names, and the flag its bridge runs under. */
+type ReactionProvider = Readonly<{
+  provider: "slack" | "feishu";
+  toProvider(canonicalEmoji: string): ExternalReactionMapping | null;
+  enabled(tx: DatabaseTransaction, serverId: string): Promise<boolean>;
+}>;
+
+const SLACK_REACTIONS: ReactionProvider = {
+  provider: "slack",
+  toProvider: externalReactionToSlack,
+  enabled: async (tx, serverId) => (await evaluateFeatureFlag({
+    key: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
+    serverId,
+  }, tx as unknown as Database)).enabled,
+};
+
+/** #botiverse-raft-IM-bridge:#81 ③: Feishu, under the bridge's own flag (`feishu_bridge_v0`), as its messages are. */
+const FEISHU_REACTIONS: ReactionProvider = {
+  provider: "feishu",
+  toProvider: externalReactionToFeishu,
+  enabled: async (tx, serverId) => (await evaluateFeatureFlag({
+    key: FEISHU_BRIDGE_FEATURE_FLAG_KEY,
+    serverId,
+  }, tx as unknown as Database)).enabled,
+};
+
+export function enqueueSlackReactionAggregateTransition(input: ReactionAggregateTransition): Promise<number> {
+  return enqueueReactionAggregateTransition(SLACK_REACTIONS, input);
+}
+
+export function enqueueFeishuReactionAggregateTransition(input: ReactionAggregateTransition): Promise<number> {
+  return enqueueReactionAggregateTransition(FEISHU_REACTIONS, input);
+}
+
+async function enqueueReactionAggregateTransition(
+  target: ReactionProvider,
+  input: ReactionAggregateTransition,
+): Promise<number> {
+  const mapping = target.toProvider(input.canonicalEmoji);
   const rows = await input.tx.select({
     link: externalMessageLinks,
     binding: externalChannelBindings,
@@ -272,7 +336,7 @@ export async function enqueueSlackReactionAggregateTransition(input: {
     .innerJoin(messages, eq(messages.id, externalMessageLinks.raftMessageId))
     .where(and(
       eq(externalMessageLinks.raftMessageId, input.raftMessageId),
-      eq(externalMessageLinks.provider, "slack"),
+      eq(externalMessageLinks.provider, target.provider),
       eq(externalMessageLinks.outcomeState, "accepted"),
     ));
   const currentPairRows: typeof rows = [];
@@ -291,11 +355,7 @@ export async function enqueueSlackReactionAggregateTransition(input: {
     // Conflicting historical provider identities are not a license to write
     // reactions to both messages. Other, unambiguous pairs remain independent.
     if (receiptsPerBinding.get(row.binding.id) !== 1) continue;
-    const flag = await evaluateFeatureFlag({
-      key: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
-      serverId: row.serverId,
-    }, input.tx as unknown as Database);
-    if (!flag.enabled) continue;
+    if (!(await target.enabled(input.tx, row.serverId))) continue;
     const providerReactionKey = mapping?.providerReactionKey
       ?? `unsupported:${digest(input.canonicalEmoji).slice(0, 32)}`;
     const [latest] = await input.tx.select().from(externalReactionCommands).where(and(

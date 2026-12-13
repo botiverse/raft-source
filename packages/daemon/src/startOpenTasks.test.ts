@@ -2,7 +2,12 @@
 // once, so the resume surfaces can trust the typed value.
 import assert from "node:assert/strict";
 
-import { MAX_AGENT_START_OPEN_TASKS, normalizeAgentStartOpenTasks } from "./startOpenTasks";
+import {
+  MAX_AGENT_START_OPEN_TASKS,
+  MAX_AGENT_START_WORKBENCH_ITEMS,
+  normalizeAgentStartActiveWorkbench,
+  normalizeAgentStartOpenTasks,
+} from "./startOpenTasks";
 
 const task = { ref: "#proj:#7", title: "Ship it", status: "in_progress" };
 
@@ -43,4 +48,49 @@ test("a list longer than the cap is cut, and the cut tasks are counted", () => {
   const normalized = normalizeAgentStartOpenTasks({ tasks, more: 1 });
   assert.equal(normalized?.tasks.length, MAX_AGENT_START_OPEN_TASKS);
   assert.equal(normalized?.more, 4);
+});
+
+test("#proj-runtime:#128 normalizeAgentStartActiveWorkbench validates, caps, and drops malformed sections", () => {
+  assert.equal(normalizeAgentStartActiveWorkbench(undefined), undefined);
+  assert.equal(normalizeAgentStartActiveWorkbench({}), undefined);
+  assert.equal(normalizeAgentStartActiveWorkbench({ actionCards: { items: [null, { shortId: "" }] } }), undefined);
+
+  const normalized = normalizeAgentStartActiveWorkbench({
+    tasks: { tasks: [task], more: 1 },
+    actionCards: {
+      items: [
+        { shortId: "a1b2c3d4", type: "question:ask", conversation: "#proj", waitsOn: "@alice", createdAt: "2026-12-02T08:00:00.000Z" },
+        { shortId: "bad", type: 123 },
+      ],
+      hasMore: true,
+    },
+    reminders: {
+      items: [
+        { shortId: "58ec2d1d", summary: "Check backfill", fireAt: "2026-12-03T08:06:00.000Z", overdue: true },
+        { shortId: "", summary: "Missing id", fireAt: "2026-12-03T08:06:00.000Z" },
+      ],
+      hasMore: true,
+    },
+  });
+  assert.deepEqual(normalized, {
+    tasks: { tasks: [task], more: 1 },
+    actionCards: {
+      items: [{ shortId: "a1b2c3d4", type: "question:ask", conversation: "#proj", waitsOn: "@alice", createdAt: "2026-12-02T08:00:00.000Z" }],
+      hasMore: true,
+    },
+    reminders: {
+      items: [{ shortId: "58ec2d1d", summary: "Check backfill", fireAt: "2026-12-03T08:06:00.000Z", overdue: true }],
+      hasMore: true,
+    },
+  });
+
+  const manyCards = Array.from({ length: MAX_AGENT_START_WORKBENCH_ITEMS + 2 }, (_, i) => ({
+    shortId: `card${i}`,
+    type: "question:ask",
+    conversation: null,
+    createdAt: "2026-12-02T08:00:00.000Z",
+  }));
+  const capped = normalizeAgentStartActiveWorkbench({ actionCards: { items: manyCards, hasMore: false } });
+  assert.equal(capped?.actionCards?.items.length, MAX_AGENT_START_WORKBENCH_ITEMS);
+  assert.equal(capped?.actionCards?.hasMore, true);
 });

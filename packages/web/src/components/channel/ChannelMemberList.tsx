@@ -14,10 +14,10 @@ import { useAppBotAgent } from "../../store/agentStore";
 // DS ListRow for a member: 35px identity, the name 15/20 600, the role or
 // handle 12/16 ink-3; rows hover with fill-subtle and are separated by a
 // hairline that starts where the text starts (16 + 35 + 12 = 63px). Its
-// height is ListRow default's: the shared `list-row` tokens on a touch screen
-// (at least 56px, 8px above and below), 64px and 12px with a mouse.
+// height is ListRow default's, the shared `list-row` tokens: at least 56px on a
+// touch screen, no floor with a mouse, 8px above and below with every pointer.
 const MEMBER_ROW_CLASS = [
-  "group relative flex min-h-list-row items-center gap-3 px-4 py-list-row-inset pointer-fine:min-h-16 pointer-fine:py-3",
+  "group relative flex min-h-list-row items-center gap-3 px-4 py-list-row-inset",
   "hover:bg-fill-subtle [@media(max-height:600px)]:min-h-0 [@media(max-height:600px)]:py-1.5",
   "[[data-member-row]+&]:before:pointer-events-none [[data-member-row]+&]:before:absolute [[data-member-row]+&]:before:top-0 [[data-member-row]+&]:before:right-0 [[data-member-row]+&]:before:left-[63px] [[data-member-row]+&]:before:border-t [[data-member-row]+&]:before:border-line-hairline",
   "[li+li>&]:before:pointer-events-none [li+li>&]:before:absolute [li+li>&]:before:top-0 [li+li>&]:before:right-0 [li+li>&]:before:left-[63px] [li+li>&]:before:border-t [li+li>&]:before:border-line-hairline",
@@ -26,6 +26,14 @@ const MEMBER_ROW_TITLE_CLASS = "truncate text-subhead font-semibold text-foregro
 // The title with the App badge after the name: the name truncates, the badge stays.
 const MEMBER_ROW_TITLE_WITH_BADGE_CLASS = "flex min-w-0 items-center gap-1.5 text-subhead font-semibold text-foreground";
 const MEMBER_ROW_SUB_CLASS = "truncate text-caption text-foreground-hint";
+// A row given its status in slots (`status`, `statusDetail`, `statusAction`):
+// the avatar, then the text on three lines (name; the status and its action;
+// the status's sentence) on one grid, so the action sits right after the
+// status text however long that is, and the status text gives way first
+// (Kirby, #triage:#710). The row's profile button is a subgrid of it, so the
+// action is on its line but never inside the button.
+const MEMBER_ROW_STATUS_GRID_CLASS = "grid min-w-0 flex-1 grid-cols-[auto_minmax(0,max-content)_auto_minmax(0,1fr)] grid-rows-[auto_auto_auto] items-center";
+const MEMBER_ROW_STATUS_CELLS_CLASS = "col-span-full row-span-full grid grid-cols-subgrid grid-rows-subgrid items-center";
 
 export function ChannelMemberListShell({
   children,
@@ -145,6 +153,9 @@ export function ChannelMemberRow({
   media,
   avatarCorner,
   activity = true,
+  status,
+  statusDetail,
+  statusAction,
 }: {
   type: "agent" | "human";
   name: ReactNode;
@@ -168,6 +179,15 @@ export function ChannelMemberRow({
   /** An agent's status light on its avatar. Off where the list names who a
    *  change affects, not who is online (an MCP App's default change). */
   activity?: boolean;
+  /** The status line under the name, in place of `secondary`: given, the
+   *  row lays out as MEMBER_ROW_STATUS_GRID_CLASS and places the status's
+   *  parts itself. */
+  status?: ReactNode;
+  /** A line under the status (its sentence); may render nothing. */
+  statusDetail?: ReactNode;
+  /** An action on the status (an agent's Sign in), right after the status
+   *  text on that line, not in the trailing slot; may render nothing. */
+  statusAction?: ReactNode;
 }) {
   // An App bot (the agent list's record; member, follower and picker rows
   // carry only its id) has no presence: the App badge follows its name.
@@ -185,18 +205,66 @@ export function ChannelMemberRow({
     />
   );
 
+  const title = appBot ? (
+    <div className={MEMBER_ROW_TITLE_WITH_BADGE_CLASS}>
+      <span className="min-w-0 truncate">{name}</span>
+      <AppBadge className="shrink-0" appName={appBot.managedByApp?.name} botName={appBot.displayName || appBot.name} />
+    </div>
+  ) : (
+    <div className={MEMBER_ROW_TITLE_CLASS}>
+      {name}
+    </div>
+  );
+
+  if (status !== undefined) {
+    const avatarCell = "relative col-start-1 row-span-3 row-start-1 me-3 self-center";
+    // Each slot may render nothing (no sentence; nothing to act on, or not for this viewer): then it takes no room.
+    const textCells = (
+      <>
+        <div className="col-span-3 col-start-2 row-start-1 min-w-0">{title}</div>
+        <div className="col-start-2 row-start-2 min-w-0 empty:hidden">{status}</div>
+        {statusDetail ? <div className="col-span-3 col-start-2 row-start-3 min-w-0 empty:hidden">{statusDetail}</div> : null}
+      </>
+    );
+    const action = statusAction ? <span className="col-start-3 row-start-2 ms-2 flex empty:hidden">{statusAction}</span> : null;
+    return (
+      <div className={MEMBER_ROW_CLASS} data-member-row="">
+        <div className={MEMBER_ROW_STATUS_GRID_CLASS} data-member-row-status-grid="">
+          {onRowClick ? (
+            <button
+              type="button"
+              onClick={onRowClick}
+              className={`${MEMBER_ROW_STATUS_CELLS_CLASS} rounded-control text-left outline-none focus-visible:shadow-focus`}
+            >
+              <span className={avatarCell}>{avatar}</span>
+              {textCells}
+            </button>
+          ) : (
+            <div className={MEMBER_ROW_STATUS_CELLS_CLASS}>
+              {onAvatarClick ? (
+                <button
+                  type="button"
+                  onClick={onAvatarClick}
+                  className={`${avatarCell} rounded-sticker outline-none focus-visible:shadow-focus`}
+                >
+                  {avatar}
+                </button>
+              ) : (
+                <span className={avatarCell}>{avatar}</span>
+              )}
+              {textCells}
+            </div>
+          )}
+          {action}
+        </div>
+        {trailing}
+      </div>
+    );
+  }
+
   const text = (
     <div className="min-w-0 flex-1">
-      {appBot ? (
-        <div className={MEMBER_ROW_TITLE_WITH_BADGE_CLASS}>
-          <span className="min-w-0 truncate">{name}</span>
-          <AppBadge className="shrink-0" appName={appBot.managedByApp?.name} botName={appBot.displayName || appBot.name} />
-        </div>
-      ) : (
-        <div className={MEMBER_ROW_TITLE_CLASS}>
-          {name}
-        </div>
-      )}
+      {title}
       {secondary ? (
         <div className={MEMBER_ROW_SUB_CLASS}>
           {secondary}

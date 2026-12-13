@@ -284,18 +284,18 @@ test("agent-facing release notice: public Alpha 1.0.24 -> 1.0.25 carries the exa
   assert.doesNotMatch(allCopy, /stable promotion|production deployment/);
 });
 
-// Repository carrier tuple for the next Computer release. Computer
-// 1.43.0-rc.1 was cut from staging 6dbef47c (2026-11-27,
-// #proj-raft-computer:#168), so staging moves to the next free Raft minor,
-// 1.44.0, and one version name never maps to two sources (an alpha
-// `1.43.0-staging.*` and the candidate) (docs/operations/computer-release-sop.md step 3).
+// Repository carrier tuple for the next Computer release. Computer 1.61.0
+// was cut from staging (rc.1 913b64f6; 1.60.0 was abandoned, Hands keeps one
+// build per version), so staging moves to the next free Raft minor, 1.62.0
+// (numbers only go up, component-number.ts;
+// docs/operations/computer-release-sop.md step 4).
 // Every Raft product shares one release number since 1.22.0 (tygg,
 // #proj-deploy:#7). The CLI carries the Computer number (xxchan), so all three
-// are 1.44.0. The daemon is not released on its own
+// are 1.62.0. The daemon is not released on its own
 // (docs/operations/computer-release-version.md). This does not describe the CLI
 // inside an already-published Computer artifact. Deliberate package bumps must
 // update this snapshot, so an unaccounted version change goes red here.
-test("Computer 1.44.0 closes the Computer, CLI, and daemon carrier tuple", () => {
+test("Computer 1.62.0 closes the Computer, CLI, and daemon carrier tuple", () => {
   assert.deepEqual(
     {
       computer: readPackageVersion("computer"),
@@ -303,9 +303,9 @@ test("Computer 1.44.0 closes the Computer, CLI, and daemon carrier tuple", () =>
       daemon: readPackageVersion("daemon"),
     },
     {
-      computer: "1.44.0",
-      cli: "1.44.0",
-      daemon: "1.44.0",
+      computer: "1.62.0",
+      cli: "1.62.0",
+      daemon: "1.62.0",
     },
   );
 });

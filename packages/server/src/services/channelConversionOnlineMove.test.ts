@@ -4,8 +4,8 @@ import { and, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { executeSearchSql as executeSearchSqlFromDb, getDb } from "../db/index";
 import {
-  agents, channelConversionFences, channelConversionPhaseLedger, channels, featureFlagRules,
-  featureFlags, jointChannels, jointChannelServers, messages, serverMembers, servers as serversTable, tasks,
+  agents, channelConversionFences, channelConversionPhaseLedger, channels,
+  jointChannels, jointChannelServers, messages, serverMembers, servers as serversTable, tasks,
   userChannelReadCursors, users,
 } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
@@ -16,7 +16,6 @@ import {
   runChannelConversionJob, runOnlineMoveJob, startChannelToJointConversion,
 } from "./channelConversionService";
 import { addAgent, addHuman, createChannel, getJointThreadProjectionByLocalThread, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { broadcastAndDeliver, createMessage } from "./messageService";
 import { withChannelDelivery } from "../test/orchestratorStub";
 import {
@@ -25,10 +24,10 @@ import {
 } from "./searchService";
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction, ensureTaskConversation } from "./taskConversationService";
-import { retractDelegatedMessage } from "./assistantSendAsOwnerService";
+import { retractDelegatedMessage } from "./delegatedMessageRetraction";
 import { prepareOnlineMoveThreads, startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// channel_conversion_online_move_v1, step 3: the start prepares the channel's
+// The online move, step 3: the start prepares the channel's
 // own pair in its own transaction and leaves the job in
 // `online_prepare_threads` (its threads and task conversations are paired in
 // batches, then `online_move`) with no fence, so
@@ -50,28 +49,17 @@ async function seedUser(email: string, name: string) {
   return user!;
 }
 
-async function enableOnlineMove(serverId: string) {
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false,
-    randomizationUnit: "server", salt: "online-move",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({
-    flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [serverId],
-  });
-}
-
 /**
  * A channel with an old root message carrying a thread (with a reply), a
  * task with its task conversation, and a task-number high water of 7.
  */
-async function seed(prefix: string, opts: { onlineMove?: boolean } = {}) {
+async function seed(prefix: string) {
   const owner = await seedUser(`${prefix}-owner@slock.test`, `${prefix}-owner`);
   const member = await seedUser(`${prefix}-member@slock.test`, `${prefix}-member`);
   const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner.id);
   await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, server.id));
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: member.id, role: "member" });
   const [agent] = await getDb().insert(agents).values({ serverId: server.id, name: `${prefix}-agent`, runtime: "codex" }).returning();
-  if (opts.onlineMove !== false) await enableOnlineMove(server.id);
   const channel = await createChannel(server.id, `${prefix}-room`, "move me", "channel");
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);
@@ -127,10 +115,10 @@ async function canonicalThreadOf(parentMessageId: string) {
   return row;
 }
 
-test("flag off: a start fences the source as before", async ({ app }) => {
+test("an explicitly fenced start fences the source", async ({ app }) => {
   assert.ok(app.baseUrl);
-  const f = await seed(`online-off-${randomUUID().slice(0, 8)}`, { onlineMove: false });
-  const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
+  const f = await seed(`online-off-${randomUUID().slice(0, 8)}`);
+  const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id, mode: "fenced" });
   assert.equal(job.phase, "prepare");
   assert.equal(job.status, "pending");
   assert.equal(job.canonicalChannelId, null);
@@ -138,7 +126,7 @@ test("flag off: a start fences the source as before", async ({ app }) => {
   assert.equal(await onlineMoveCanonicalForRoot(getDb(), f.channel.id), null);
 });
 
-test("flag on: the start prepares the canonical channel and numbering inline and admits writers; online_prepare_threads pairs the threads and task conversations", async ({ app }) => {
+test("a start prepares the canonical channel and numbering inline and admits writers; online_prepare_threads pairs the threads and task conversations", async ({ app }) => {
   const f = await seed(`online-start-${randomUUID().slice(0, 8)}`);
   const started = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
   assert.equal(started.phase, "online_prepare_threads");
@@ -222,7 +210,7 @@ test("flag on: the start prepares the canonical channel and numbering inline and
 // in the source. The send path's refusal of a Joint face without a resolved
 // projection (messageService.broadcastAndDeliver) must not catch them: their
 // projection resolves through the online move's route at every step.
-test("flag on: sends into the source's thread and task conversation land in canonical at every step of the move, the switch and a cancel", async ({ app }) => {
+test("sends into the source's thread and task conversation land in canonical at every step of the move, the switch and a cancel", async ({ app }) => {
   const orchestrator = withChannelDelivery({ deliverMessage: async () => undefined }) as any;
   const sendAs = (owner: { id: string; name: string }, channelId: string, content: string) =>
     broadcastAndDeliver(app.io, orchestrator, { channelId, senderType: "user", senderId: owner.id, senderName: owner.name, content });
@@ -272,7 +260,7 @@ test("flag on: sends into the source's thread and task conversation land in cano
   await expectLands(g, "canceled", g.thread.id, g.taskConversationId);
 });
 
-test("flag on: cancel of an online move undoes the prepared threads, task conversations and numbering and returns the route to the source", async ({ app }) => {
+test("cancel of an online move undoes the prepared threads, task conversations and numbering and returns the route to the source", async ({ app }) => {
   const f = await seed(`online-cancel-${randomUUID().slice(0, 8)}`);
   const job = await startOnlineMoveWithThreadsPrepared({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
   const canonicalId = job.canonicalChannelId!;
@@ -387,7 +375,7 @@ async function jointFaceOf(localId: string) {
   return { local: local!, projection, canonical };
 }
 
-test("flag on: a thread started during the move, on a new or an old message, is a joint thread; replies land in canonical; cancel restores both", async ({ app }) => {
+test("a thread started during the move, on a new or an old message, is a joint thread; replies land in canonical; cancel restores both", async ({ app }) => {
   const f = await seed(`online-thread-${randomUUID().slice(0, 8)}`);
   const oldMessage = await createMessage(f.channel.id, "user", f.owner.id, "old message, no thread yet");
   const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
@@ -438,7 +426,7 @@ test("flag on: a thread started during the move, on a new or an old message, is 
   }
 });
 
-test("flag on: a task conversation started during the move (an old task's, a new task's) is a joint one; cancel restores it", async ({ app }) => {
+test("a task conversation started during the move (an old task's, a new task's) is a joint one; cancel restores it", async ({ app }) => {
   const f = await seed(`online-taskconv-${randomUUID().slice(0, 8)}`);
   const [oldTask] = await getDb().insert(tasks).values({
     channelId: f.channel.id, taskNumber: 8, title: "old task, no conversation yet", createdByType: "user", createdById: f.owner.id, ownConversation: true,
@@ -484,7 +472,7 @@ test("flag on: a task conversation started during the move (an old task's, a new
   }
 });
 
-test("flag on: send-as-task during the move is still refused to a non-member of the source channel", async ({ app }) => {
+test("send-as-task during the move is still refused to a non-member of the source channel", async ({ app }) => {
   const f = await seed(`online-nonmember-${randomUUID().slice(0, 8)}`);
   const outsider = await seedUser(`online-nonmember-${randomUUID().slice(0, 8)}@slock.test`, "outsider");
   await getDb().insert(serverMembers).values({ serverId: f.server.id, userId: outsider.id, role: "member" });
@@ -506,7 +494,7 @@ test("flag on: send-as-task during the move is still refused to a non-member of 
   assert.equal(await channelOf(ok.id), job.canonicalChannelId);
 });
 
-test("flag on: a member joining during the move starts reading at the latest message of the pair", async ({ app }) => {
+test("a member joining during the move starts reading at the latest message of the pair", async ({ app }) => {
   assert.ok(app.baseUrl);
   const f = await seed(`online-join-${randomUUID().slice(0, 8)}`);
   const last = await createMessage(f.channel.id, "user", f.owner.id, "last before the move");
@@ -519,7 +507,7 @@ test("flag on: a member joining during the move starts reading at the latest mes
   assert.equal(Number(cursor?.lastReadSeq ?? 0), Number(last.seq), "the unmoved history counts: nothing old reads as unread");
 });
 
-test("flag on: reactions on a message stored in canonical during the move: a member of the source reacts, a non-member is refused", async ({ app }) => {
+test("reactions on a message stored in canonical during the move: a member of the source reacts, a non-member is refused", async ({ app }) => {
   const f = await seed(`online-react-${randomUUID().slice(0, 8)}`);
   await getDb().update(channels).set({ type: "private" }).where(eq(channels.id, f.channel.id));
   const outsider = await seedUser(`online-react-out-${randomUUID().slice(0, 8)}@slock.test`, "outsider");
@@ -539,7 +527,7 @@ test("flag on: reactions on a message stored in canonical during the move: a mem
   assert.ok(refused.status === 403 || refused.status === 404, `a non-member of the source is refused, got ${refused.status}`);
 });
 
-test("flag on: an owner retracts a delegated message stored in canonical during the move; nobody else can", async ({ app }) => {
+test("an owner retracts a delegated message stored in canonical during the move; nobody else can", async ({ app }) => {
   const f = await seed(`online-retract-${randomUUID().slice(0, 8)}`);
   const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
   const [delegated] = await getDb().insert(messages).values({
@@ -557,7 +545,7 @@ test("flag on: an owner retracts a delegated message stored in canonical during 
   assert.ok(row!.deletedAt, "retracted");
 });
 
-test("flag on: a forward into the root during the move is stored in canonical, answered with the root's id, and replays idempotently", async ({ app }) => {
+test("a forward into the root during the move is stored in canonical, answered with the root's id, and replays idempotently", async ({ app }) => {
   const f = await seed(`online-forward-${randomUUID().slice(0, 8)}`);
   const job = await startChannelToJointConversion({ serverId: f.server.id, sourceChannelId: f.channel.id, createdByUserId: f.owner.id });
   const token = await tokenForHuman(f.owner.email);

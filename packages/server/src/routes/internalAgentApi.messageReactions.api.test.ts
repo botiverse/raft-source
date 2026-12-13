@@ -10,7 +10,7 @@ import { AGENT_API_MESSAGE_REACTION_REACTORS_MAX, agentApiMessageEnvelopeSchema,
 import { createApiTest } from "../test/integration/apiTest";
 import type { createSeed } from "../test/integration/seed";
 import { getDb } from "../db/index";
-import { agents, messageReactions, thirdPartyAgentEvents, users } from "../db/schema";
+import { agents, messageReactions, servers, thirdPartyAgentEvents, users } from "../db/schema";
 import { mintAgentCredential } from "../services/agentCredentialService";
 import { createAgent, deleteAgent } from "../services/agentService";
 import { addAgent } from "../services/channelService";
@@ -133,6 +133,34 @@ test("a deleted agent's reaction is marked no_current_handle: its name is the di
     { name: live.name, kind: "agent" },
     { name: read.owner.name, kind: "human" },
   ]);
+});
+
+test("a reaction from an agent of a closed server is marked no_current_handle, purged (the placeholder name) or not; a reopened server's agent is named again", async ({ app, seed }) => {
+  for (const state of ["purged", "closed", "reopened"] as const) {
+    let agent!: { id: string; name: string };
+    let live!: { id: string; name: string };
+    const read = await reactorsAsAnAgentReads({ app, seed }, async ({ suffix, serverId }) => {
+      const other = await seed.server({ owner: await seed.human() });
+      agent = await createAgent(other.id, `Elsewhere${suffix}`, { runtime: "claude", model: "sonnet" });
+      live = await createAgent(serverId, `Live${suffix}`, { runtime: "claude", model: "sonnet" });
+      return {
+        reactors: [["agent", agent.id], ["agent", live.id]],
+        change: async () => {
+          await getDb().update(servers).set({ deletedAt: new Date() }).where(eq(servers.id, other.id));
+          // What the closed-server purge leaves: the row kept, not deleted, renamed to the placeholder.
+          if (state === "purged") await getDb().update(agents).set({ name: `deleted-agent-${agent.id.replaceAll("-", "")}`, displayName: null }).where(eq(agents.id, agent.id));
+          if (state === "reopened") await getDb().update(servers).set({ deletedAt: null }).where(eq(servers.id, other.id));
+        },
+      };
+    });
+    const [first, ...rest] = read.reactors!;
+    assert.deepEqual(rest, [{ name: live.name, kind: "agent" }, { name: read.owner.name, kind: "human" }], state);
+    if (state === "reopened") assert.deepEqual(first, { name: agent.name, kind: "agent" });
+    else {
+      assert.equal(first!.kind, "agent", state);
+      assert.equal(first!.no_current_handle, true, state);
+    }
+  }
 });
 
 test("a person with no name, and a retired person, are marked no_current_handle: the name printed is not a live account's own", async ({ app, seed }) => {

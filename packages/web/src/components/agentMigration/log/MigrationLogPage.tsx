@@ -256,7 +256,8 @@ export function MigrationLogPage() {
     const n = nodeById.get(id);
     return n ? t({ id: "agent.migrationLog.fmt.codeName" }, { code: n.code, name: nodeName(n) }) : id;
   }, [nodeById, nodeName, t]);
-  const computerShort = useCallback((id: string) => nodeById.get(id)?.code ?? id, [nodeById]);
+  // A computer's tag says its code alone; its title, its ×, the trigger's name and the search keep code and name.
+  const computerTag = useCallback((id: string) => nodeById.get(id)?.code ?? id, [nodeById]);
   const onAgentsChange = useCallback((agents: string[]) => setFilters({ ...filters, agents }), [filters, setFilters]);
   const onComputersChange = useCallback((computers: string[]) => setFilters({ ...filters, computers }), [filters, setFilters]);
   const onOutcomesChange = useCallback((outcomes: LogFilters["outcomes"]) => setFilters({ ...filters, outcomes }), [filters, setFilters]);
@@ -295,26 +296,26 @@ export function MigrationLogPage() {
       <ListFilter
         icon={<Bot aria-hidden />}
         name={t({ id: "agent.migrationLog.filter.agents" })}
-        searchLabel={t({ id: "agent.migrationLog.filter.searchAgents" })}
+        search={t({ id: "agent.migrationLog.filter.searchAgents" })}
         ids={agentIds}
         labelOf={agentName}
         value={filters.agents}
         onChange={onAgentsChange}
         renderItem={renderAgentItem}
-        className="w-[280px]"
+        popupClassName="w-[280px]"
         testId="migration-log-filter-agents"
       />
       <ListFilter
         icon={<Monitor aria-hidden />}
         name={t({ id: "agent.migrationLog.filter.computers" })}
-        searchLabel={t({ id: "agent.migrationLog.filter.searchComputers" })}
+        search={t({ id: "agent.migrationLog.filter.searchComputers" })}
         ids={computerIds}
         labelOf={computerLabel}
-        shortLabelOf={computerShort}
+        tagLabelOf={computerTag}
         value={filters.computers}
         onChange={onComputersChange}
         renderItem={renderComputerItem}
-        className="w-[280px]"
+        popupClassName="w-[280px]"
         testId="migration-log-filter-computers"
       />
       {filters.from.map((id) => <DirectionChip key={`from:${id}`} side="from" id={id} filters={filters} setFilters={setFilters} nodeById={nodeById} />)}
@@ -322,11 +323,14 @@ export function MigrationLogPage() {
       <OutcomeFilter value={filters.outcomes} onChange={onOutcomesChange} />
       <TimeFilter value={filters.days} onChange={onDaysChange} />
       {isFiltered(filters) ? <Button variant="ghost" size="md" className="shrink-0" onClick={clearFilters}>{t({ id: "agent.migrationLog.filter.clearAll" })}</Button> : null}
-      <SegmentedControl aria-label={t({ id: "agent.migrationLog.view.label" })} value={logView} onValueChange={onViewChange} iconsOnlyBelow="auto" className="ms-auto" data-testid="migration-log-view">
-        <SegmentedControlItem value="chart"><ChartPie /><SegmentedControlLabel>{t({ id: "agent.migrationLog.view.chart" })}</SegmentedControlLabel></SegmentedControlItem>
-        <SegmentedControlItem value="table"><Table2 /><SegmentedControlLabel>{t({ id: "agent.migrationLog.view.table" })}</SegmentedControlLabel></SegmentedControlItem>
-      </SegmentedControl>
     </>
+  );
+  // The view switch is the whole page's: it stays at the first line's end, and the filters wrap when they don't fit.
+  const viewSwitch = (
+    <SegmentedControl aria-label={t({ id: "agent.migrationLog.view.label" })} value={logView} onValueChange={onViewChange} iconsOnlyBelow="auto" className="ms-auto shrink-0" data-testid="migration-log-view">
+      <SegmentedControlItem value="chart"><ChartPie /><SegmentedControlLabel>{t({ id: "agent.migrationLog.view.chart" })}</SegmentedControlLabel></SegmentedControlItem>
+      <SegmentedControlItem value="table"><Table2 /><SegmentedControlLabel>{t({ id: "agent.migrationLog.view.table" })}</SegmentedControlLabel></SegmentedControlItem>
+    </SegmentedControl>
   );
 
   const details = (target: ChordTarget) => target.kind === "computer"
@@ -339,8 +343,10 @@ export function MigrationLogPage() {
           On a phone the row is a horizontal raft-ui ScrollArea (a small scrollbar only while it scrolls, no tab stop of
           its own: each filter is one), the row and its padding its content. On desktop it wraps and never scrolls. */}
       {desktop ? (
-        <div className="flex flex-wrap items-center gap-2 px-(--surface-inset) pt-4" data-testid="migration-log-filters">
-          {filterControls}
+        <div className="flex items-start gap-2 px-(--surface-inset) pt-4" data-testid="migration-log-filters">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{filterControls}</div>
+          {/* As high as the first line of filters, so the switch (taller, with its track) centres on it. */}
+          <div className="flex h-control-small shrink-0 items-center">{viewSwitch}</div>
         </div>
       ) : (
         <ScrollArea
@@ -355,6 +361,7 @@ export function MigrationLogPage() {
           data-testid="migration-log-filters"
         >
           {filterControls}
+          {viewSwitch}
         </ScrollArea>
       )}
 

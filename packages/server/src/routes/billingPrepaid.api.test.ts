@@ -120,7 +120,7 @@ test("an owner's prepaid checkout must cover the seats in use and takes no price
     assert.equal((await tooFew.json() as { code: string }).code, "seat_quantity_below_usage");
     const ok = await checkout({ ...body, unitAmount: 1 });
     assert.equal(ok.status, 200);
-    assert.equal((await ok.json() as { url: string }).url, "https://checkout.stripe.test/prepaid");
+    assert.deepEqual(await ok.json(), { url: "https://checkout.stripe.test/prepaid", closedEarlierCheckout: false });
     assert.deepEqual(created.at(-1)?.line_items, [{ price: "price_prepaid_12m", quantity: 2 }], "a price in the request is ignored");
   });
 });

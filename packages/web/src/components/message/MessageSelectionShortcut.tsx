@@ -229,8 +229,11 @@ export default function MessageSelectionShortcut() {
   useShortcutLayer("selection", !!target, { onEscape: () => { close(); }, phase: "capture", ignoreDefaultPrevented: true });
 
   const handleQuote = useCallback(() => {
-    if (!target) return;
-    const source: SelectedTextQuoteSource | undefined = target.messageId
+    if (!target || !target.quoteIsCurrent()) {
+      close();
+      return;
+    }
+    const source: SelectedTextQuoteSource | undefined = target.hasSource && target.messageId
       ? {
           messageId: target.messageId,
           authorName: target.authorName,
@@ -239,9 +242,9 @@ export default function MessageSelectionShortcut() {
           isPartial: true,
         }
       : undefined;
-    emitSelectedTextQuote(target.quoteChannelId, target.text, source);
+    emitSelectedTextQuote(target.quoteChannelId, target.quoteText, source);
     dismissCurrentSelection();
-  }, [dismissCurrentSelection, target]);
+  }, [close, dismissCurrentSelection, target]);
 
   const handleCopy = useCallback(() => {
     if (!target) return;

@@ -20,7 +20,7 @@ import {
   type AgentApiSendV2Body,
   type AgentApiStructuredMention,
 } from "../agentApiMessageContract";
-import { formatAgentMessages, parseAgentExternalSender } from "../agentMessageText";
+import { agentFormerSenderOf, formatAgentMessages, parseAgentExternalSender } from "../agentMessageText";
 import type { SeenFrontier } from "./frontier";
 import { formatHint, hintStep, RAFT_HINTS, type RaftHint, type RaftHintOptions, type RaftHintStyle } from "./hint";
 import {
@@ -36,6 +36,7 @@ import { heldSendNothing, renderAgentHold } from "../agentText/hold";
 import { formatAgentThreadTargetCheck } from "../agentText/threadTarget";
 import { AGENT_MESSAGE_CARD_NOT_STORED_NOTICE } from "../agentText/messageCards";
 import { detectThreadTargetMismatch, type ThreadTargetMismatch } from "./seenPolicy/threadTarget";
+import { raftHoldsLineBreak, raftOneLineValue } from "../agentText/attachedFramesWrite";
 import { agentChannelRef } from "../agentText/server";
 import {
   formatAgentDeliveredToAgentsLine,
@@ -45,6 +46,7 @@ import {
   type AgentNotStartedAgent,
 } from "../agentText/mentions";
 import { parseDmPeerRef } from "../dmPeerRef";
+import { isMeasuredInFrames } from "../knowledgeContext";
 import type { MessageCardInput } from "../messageCard";
 import { messageCardFailure, messageCardRequestFailure, RAFT_MESSAGE_CARD_FIELD_DESCRIPTION, raftMessageCardInputSchema } from "./messageCards";
 import { parseRaftRefTarget } from "../raftRefs";
@@ -192,16 +194,16 @@ function readStep(kind: string, hint: RaftHint, why: string, style: RaftHintStyl
   return hintStep(kind, hint, why, style, hint.op?.args);
 }
 
-function historyText(page: RaftHistoryPage, style: RaftHintStyle): string {
-  const body = historyBodyText(page, style);
+function historyText(page: RaftHistoryPage, style: RaftHintStyle, frames: boolean): string {
+  const body = historyBodyText(page, style, frames);
   return page.historyLimitMessage ? `${page.historyLimitMessage}\n${body}` : body;
 }
 
-function historyBodyText(page: RaftHistoryPage, style: RaftHintStyle): string {
+function historyBodyText(page: RaftHistoryPage, style: RaftHintStyle, frames: boolean): string {
   if (page.messages.length === 0) {
     return page.unreadAfterSeq !== undefined
-      ? `No unread messages in ${page.target}. You have read through seq ${page.readThroughSeq ?? page.unreadAfterSeq}.`
-      : `No messages in ${page.target}.`;
+      ? `No unread messages in ${raftOneLineValue(page.target)}. You have read through seq ${page.readThroughSeq ?? page.unreadAfterSeq}.`
+      : `No messages in ${raftOneLineValue(page.target)}.`;
   }
   const folded = new Set(page.alreadyShownSeqs ?? []);
   const shown = page.messages.filter((m) => m.seq === null || !folded.has(m.seq));
@@ -210,9 +212,9 @@ function historyBodyText(page: RaftHistoryPage, style: RaftHintStyle): string {
     const seqs = [...folded].sort((a, b) => a - b);
     const range = seqs.length === 1 ? `${seqs[0]}` : `${seqs[0]}-${seqs[seqs.length - 1]}`;
     const again = formatHint(RAFT_HINTS.messageRead({ target: page.target, after: page.unreadAfterSeq }), style);
-    lines.push(`${shown.length === 0 ? `No new unread messages in ${page.target}. ` : ""}${seqs.length} message${seqs.length === 1 ? "" : "s"} you were already shown (seq ${range}) ${seqs.length === 1 ? "is" : "are"} not repeated. To see ${seqs.length === 1 ? "it" : "them"} again: ${again}`);
+    lines.push(`${shown.length === 0 ? `No new unread messages in ${raftOneLineValue(page.target)}. ` : ""}${seqs.length} message${seqs.length === 1 ? "" : "s"} you were already shown (seq ${range}) ${seqs.length === 1 ? "is" : "are"} not repeated.${raftHoldsLineBreak(page.target) ? "" : ` To see ${seqs.length === 1 ? "it" : "them"} again: ${again}`}`);
   }
-  if (shown.length > 0) lines.push(formatAgentMessages(shown.map((m) => toAgentMessageLike(m.raw)), style));
+  if (shown.length > 0) lines.push(formatAgentMessages(shown.map((m) => toAgentMessageLike(m.raw)), style, frames));
   lines.push(...historyCursorLines(page, style));
   return lines.join("\n");
 }
@@ -224,6 +226,8 @@ function historyBodyText(page: RaftHistoryPage, style: RaftHintStyle): string {
  * forward, so it names only the next unread page.
  */
 function historyCursorLines(page: RaftHistoryPage, style: RaftHintStyle): string[] {
+  // Each line is a read of the page's target: one that holds a line break names none.
+  if (raftHoldsLineBreak(page.target)) return [];
   const seqs = page.messages.map((m) => m.seq).filter((s): s is number => s !== null);
   if (page.unreadAfterSeq !== undefined || seqs.length === 0) {
     const next = historyNext(page, style);
@@ -343,7 +347,8 @@ export async function readConversationWindow(
       const elided = elideSeenSenderDescriptions(printed, {
         get: (m) => ({
           type: m.sender_type ?? null,
-          name: m.sender_name ?? null,
+          // A sender the Server marks as not a live account prints no description: it claims nothing for that name.
+          name: m.sender_no_current_handle === true || m.senderNoCurrentHandle === true ? null : m.sender_name ?? null,
           description: m.sender_description ?? null,
           timezone: m.sender_timezone ?? null,
         }),
@@ -376,7 +381,8 @@ export async function readConversationWindow(
     if (alreadyShown.length > 0) page.alreadyShownSeqs = alreadyShown;
   }
   if (request.consume !== false) recordHistorySeen(frontier, request.target, page, request.around !== undefined);
-  const text = historyText(page, style);
+  // The page in the writing the Server measured it in (`measured_writing`); the writing from before when the response names none.
+  const text = historyText(page, style, isMeasuredInFrames(data));
   return {
     ok: true,
     state: page.messages.length > 0 ? "page" : "empty",
@@ -656,7 +662,7 @@ function sentOutcome(
     next: sent.recentUnread.length > 0
       ? hintStep("read_target", RAFT_HINTS.messageRead({ target }), "Newer messages arrived while you were sending.", style, { target })
       : null,
-    text: `Message sent to ${target}. Message ID: ${sent.messageId}${warn}${delivered ? `\n${delivered}` : ""}${textOnly}`,
+    text: `Message sent to ${raftOneLineValue(target)}. Message ID: ${sent.messageId}${warn}${delivered ? `\n${delivered}` : ""}${textOnly}`,
   };
 }
 
@@ -710,6 +716,7 @@ async function sendAttachmentText(
         seq: typeof m.seq === "number" ? m.seq : undefined,
         sender: m.sender_name ?? null,
         externalSender: parseAgentExternalSender(m.external_sender),
+        former: agentFormerSenderOf(m),
         timestamp: m.timestamp ?? null,
         content: m.content ?? "",
         attachmentCount: windowAttachmentCount(m),

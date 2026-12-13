@@ -146,6 +146,25 @@ test("on Claude's older program with this week's reset gone, nothing is used and
   await waitFor(() => assert.deepEqual(notes, ["Weekly reset already used · nothing was used"]));
 });
 
+test("on Claude's older program at a non-5-hour limit, nothing is used and the line points to claude.ai", async () => {
+  const notes: Array<{ note: string; usageChanged: boolean }> = [];
+  const { client } = clientAnswering(() => ({
+    kind: "read",
+    program: "legacy",
+    resets: [
+      { kind: "five_hour", state: "not_offered" },
+      { kind: "weekly", state: "not_offered" },
+      { kind: "fable", state: "not_offered" },
+      { kind: "full", state: "not_offered" },
+    ],
+  }));
+  open(client, { atFiveHourLimit: true, canUse: true }, { onNote: (note, usageChanged) => notes.push({ note, usageChanged }) });
+  await waitFor(() => assert.deepEqual(notes, [{
+    note: "Only the 5-hour limit can be reset here · nothing was used · for other resets, go to Settings › Usage on claude.ai",
+    usageChanged: false,
+  }]));
+});
+
 test("no usable kind ends with a line; at the 5-hour limit it says where the other kinds are", async () => {
   const notes: string[] = [];
   const none = clientAnswering(() => ({ kind: "read", resets: [{ kind: "five_hour", state: "none" }, { kind: "weekly", state: "none" }] }));

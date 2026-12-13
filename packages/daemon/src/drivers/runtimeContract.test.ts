@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { getDriver, registeredRuntimeIds, runtimeIdsShippedWithComputer } from "./index";
 
-const runtimeIds = ["builtin", "claude", "grok", "cursor", "opencode", "pi", "pi-sdk"] as const;
+const runtimeIds = ["builtin", "claude", "grok", "cursor", "opencode", "pi-sdk"] as const;
 const stdinSteerablePersistentRuntimeIds = ["claude", "grok"] as const;
 const perTurnRuntimeIds = ["cursor", "opencode"] as const;
 
@@ -48,14 +48,6 @@ const expectedContracts = {
     communication: { chat: "slock_cli", runtimeControl: "none" },
     stdoutChannel: "diagnostic",
     session: { recovery: "resume_or_fresh", compaction: "unreported", compactionFailure: "does_not_stick" },
-    modelVerifiedAs: "launchable",
-    nativeStandingPrompt: true,
-  },
-  pi: {
-    lifecycle: { kind: "persistent", stdin: "direct", inFlightWake: "steer" },
-    communication: { chat: "slock_cli", runtimeControl: "none" },
-    stdoutChannel: "diagnostic",
-    session: { recovery: "resume_or_fresh", compaction: "reported", compactionFailure: "sticks_to_session" },
     modelVerifiedAs: "launchable",
     nativeStandingPrompt: true,
   },
@@ -109,7 +101,7 @@ test("retired legacy runtimes are no longer registered as daemon drivers", () =>
 // (a Computer downgrade would then report it as an older copy on PATH), so
 // add the flag and the id here when adding one.
 test("the runtimes that ship with the Computer are the in-process SDK drivers", () => {
-  assert.deepEqual([...runtimeIdsShippedWithComputer()].sort(), ["builtin", "kimi-sdk", "pi", "pi-sdk"]);
+  assert.deepEqual([...runtimeIdsShippedWithComputer()].sort(), ["builtin", "kimi-sdk", "pi-sdk"]);
 });
 
 test("structured contracts preserve daemon delivery behavior", () => {

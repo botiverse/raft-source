@@ -31,7 +31,7 @@
 import { and, eq, inArray, isNull, sql, type SQL, type Column } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import { agentLoungeLegacyNames, agentLounges, agents, channelAgents, channelHumans, channels } from "../db/schema";
-import { agentLoungeSlug } from "@botiverse/raft-shared";
+import { agentLoungeSlug, type ChannelLoungeAgent } from "@botiverse/raft-shared";
 import { UUID_RE } from "../lib/messageId";
 import { withServerLock } from "./planService";
 
@@ -214,6 +214,49 @@ export async function resolveLoungeChannelIdByAgentName(
   return rows.length === 1 ? rows[0]!.channelId : null;
 }
 
+/**
+ * channelId -> the agent a reference to it names when it is a lounge
+ * (ChannelLoungeAgent, #triage:#789), for the lounges among `channelIds`; absent for any other
+ * channel. The agent is left-joined: a soft-deleted agent keeps its last
+ * names, and a lounge whose agent row is gone (agent_id set null) answers
+ * all-null fields (clients show a bare "Lounge"). Legacy-named lounges are
+ * lounges here too (the agent_lounges row is what makes one, not its name).
+ * One query (agent_lounges by primary key, agents by primary key); none for
+ * no ids.
+ */
+export async function resolveLoungeRefs(
+  channelIds: readonly string[],
+  executor: DatabaseExecutor = getDb(),
+): Promise<Map<string, ChannelLoungeAgent>> {
+  const ids = [...new Set(channelIds)].filter((id) => UUID_RE.test(id));
+  if (ids.length === 0) return new Map();
+  const rows = await executor
+    .select({ channelId: agentLounges.channelId, agentId: agentLounges.agentId, name: agents.name, displayName: agents.displayName })
+    .from(agentLounges)
+    .leftJoin(agents, eq(agents.id, agentLounges.agentId))
+    .where(inArray(agentLounges.channelId, ids));
+  return new Map(rows.map((row) => [row.channelId, {
+    id: row.agentId,
+    name: row.agentId ? row.name ?? null : null,
+    displayName: row.agentId ? row.displayName?.trim() || null : null,
+  }]));
+}
+
+/**
+ * `loungeAgentId` and, for a lounge, `loungeAgent` (ChannelLoungeAgent) on each row:
+ * withLoungeAgentIds plus the agent's names, in the same one query.
+ */
+export async function withLoungeRefs<T extends { id: string }>(
+  rows: readonly T[],
+  executor: DatabaseExecutor = getDb(),
+): Promise<Array<T & { loungeAgentId: string | null; loungeAgent?: ChannelLoungeAgent }>> {
+  const lounges = await resolveLoungeRefs(rows.map((row) => row.id), executor);
+  return rows.map((row) => {
+    const loungeAgent = lounges.get(row.id);
+    return loungeAgent ? { ...row, loungeAgentId: loungeAgent.id, loungeAgent } : { ...row, loungeAgentId: null };
+  });
+}
+
 /** `loungeAgentId` on each row: the agent whose lounge it is, or null for any other channel. */
 export async function withLoungeAgentIds<T extends { id: string }>(
   rows: readonly T[],
@@ -291,15 +334,60 @@ export type ListedLoungeRow = {
 };
 
 /**
+ * A per-request memo of followedLoungeChannelIds for one person (the DM list
+ * asks both listedLoungeChannelIds and listListedLoungesInServer): their
+ * follows are read once. Use one only for one `userId` and one executor.
+ */
+export type LoungeFollowMemo = { followedLoungeIds?: Promise<ReadonlySet<string>> };
+
+/**
+ * The lounges (any Server, deleted or not) in which `userId` follows (not
+ * unfollowed) at least one live thread or task conversation, a thread of a
+ * task conversation included: the followed channel's parent, or its parent's
+ * parent, is the lounge. Their follows are read once (by follower, indexed);
+ * per follow two channel lookups by id, instead of rescanning every follow
+ * per lounge. One query, or none with a `memo` that has it.
+ */
+export function followedLoungeChannelIds(
+  userId: string,
+  executor: DatabaseExecutor = getDb(),
+  memo?: LoungeFollowMemo,
+): Promise<ReadonlySet<string>> {
+  if (memo?.followedLoungeIds) return memo.followedLoungeIds;
+  const pending = (async () => {
+    const result = await executor.execute<{ channel_id: string }>(sql`
+      WITH followed AS (
+        SELECT t.parent_channel_id AS parent_id, tp.parent_channel_id AS grandparent_id
+        FROM thread_follows tf
+        JOIN channels t ON t.id = tf.thread_channel_id AND t.deleted_at IS NULL
+        LEFT JOIN channels tp ON tp.id = t.parent_channel_id
+        WHERE tf.follower_type = 'user'
+          AND tf.follower_id = ${userId}::uuid
+          AND tf.unfollowed_at IS NULL
+      )
+      SELECT l.channel_id
+      FROM agent_lounges l
+      WHERE l.channel_id IN (SELECT parent_id FROM followed UNION SELECT grandparent_id FROM followed)
+    `);
+    return new Set(result.rows.map((row) => row.channel_id)) as ReadonlySet<string>;
+  })();
+  if (memo) memo.followedLoungeIds = pending;
+  return pending;
+}
+
+/**
  * The live lounges of `serverId` (channel not deleted, agent there) that are
- * listed for `userId` (listedLoungeChannelIds' rule), with their agent. One
- * query.
+ * listed for `userId` (listedLoungeChannelIds' rule), with their agent. Two
+ * queries (followedLoungeChannelIds', none with a `memo` that has it, then
+ * the lounges).
  */
 export async function listListedLoungesInServer(
   serverId: string,
   userId: string,
   executor: DatabaseExecutor = getDb(),
+  memo?: LoungeFollowMemo,
 ): Promise<ListedLoungeRow[]> {
+  const followed = [...await followedLoungeChannelIds(userId, executor, memo)];
   const result = await executor.execute<{
     channel_id: string; archived: boolean; joined: boolean;
     agent_id: string; agent_name: string; agent_display_name: string | null; agent_description: string | null; agent_avatar_url: string | null;
@@ -314,16 +402,7 @@ export async function listListedLoungesInServer(
     WHERE l.server_id = ${serverId}::uuid
       AND (
         EXISTS (SELECT 1 FROM channel_humans ch WHERE ch.channel_id = l.channel_id AND ch.user_id = ${userId}::uuid)
-        OR EXISTS (
-          SELECT 1
-          FROM thread_follows tf
-          JOIN channels t ON t.id = tf.thread_channel_id AND t.deleted_at IS NULL
-          LEFT JOIN channels tp ON tp.id = t.parent_channel_id
-          WHERE tf.follower_type = 'user'
-            AND tf.follower_id = ${userId}::uuid
-            AND tf.unfollowed_at IS NULL
-            AND (t.parent_channel_id = l.channel_id OR tp.parent_channel_id = l.channel_id)
-        )
+        OR l.channel_id = ANY(${sql.param(followed)}::uuid[])
       )
   `);
   return result.rows.map((row) => ({
@@ -338,45 +417,37 @@ export async function listListedLoungesInServer(
  * The lounges among `loungeChannelIds` that `userId`'s sidebar lists: they
  * are a member of it (channel_humans), or follow (not unfollowed) at least
  * one thread or task conversation in it, a thread of a task conversation
- * included. One query for the whole list.
+ * included (followedLoungeChannelIds). Two queries for the whole list (one
+ * with a `memo` that has the follows).
  */
 export async function listedLoungeChannelIds(
   loungeChannelIds: readonly string[],
   userId: string,
   executor: DatabaseExecutor = getDb(),
+  memo?: LoungeFollowMemo,
 ): Promise<Set<string>> {
   const ids = [...new Set(loungeChannelIds)];
   if (ids.length === 0) return new Set();
-  const idList = sql.join(ids.map((id) => sql`${id}::uuid`), sql`, `);
-  const result = await executor.execute<{ channel_id: string }>(sql`
-    SELECT ch.channel_id
-    FROM channel_humans ch
-    WHERE ch.user_id = ${userId}::uuid AND ch.channel_id IN (${idList})
-    UNION
-    SELECT CASE WHEN c.parent_channel_id IN (${idList}) THEN c.parent_channel_id ELSE p.parent_channel_id END
-    FROM thread_follows tf
-    JOIN channels c ON c.id = tf.thread_channel_id
-    LEFT JOIN channels p ON p.id = c.parent_channel_id
-    WHERE tf.follower_type = 'user'
-      AND tf.follower_id = ${userId}::uuid
-      AND tf.unfollowed_at IS NULL
-      AND c.deleted_at IS NULL
-      AND (c.parent_channel_id IN (${idList}) OR p.parent_channel_id IN (${idList}))
-  `);
-  return new Set(result.rows.map((row) => row.channel_id));
+  const followed = await followedLoungeChannelIds(userId, executor, memo);
+  const joined = await executor
+    .select({ channelId: channelHumans.channelId })
+    .from(channelHumans)
+    .where(and(eq(channelHumans.userId, userId), inArray(channelHumans.channelId, ids)));
+  return new Set([...joined.map((row) => row.channelId), ...ids.filter((id) => followed.has(id))]);
 }
 
 /**
  * agentId -> its lounge (if it has one that is not deleted), whether
  * `userId` has joined it and whether it is listed for them, for the agents of
  * a DM list; its unread from `unreadOf` (one batched read for all of them).
- * Three queries plus `unreadOf`'s.
+ * Three queries (two with a `memo` that has the follows) plus `unreadOf`'s.
  */
 export async function loungeSummariesForAgents(
   agentIds: readonly string[],
   userId: string,
   unreadOf: (loungeChannelIds: string[]) => Promise<Map<string, { unreadCount: number; mentionCount: number }>>,
   executor: DatabaseExecutor = getDb(),
+  memo?: LoungeFollowMemo,
 ): Promise<Map<string, AgentLoungeDmSummary>> {
   const ids = [...new Set(agentIds)];
   if (ids.length === 0) return new Map();
@@ -392,11 +463,13 @@ export async function loungeSummariesForAgents(
     .select({ channelId: channelHumans.channelId })
     .from(channelHumans)
     .where(and(eq(channelHumans.userId, userId), inArray(channelHumans.channelId, loungeIds)));
-  const listed = await listedLoungeChannelIds(loungeIds, userId, executor);
+  const joined = new Set(joinedRows.map((row) => row.channelId));
+  // listedLoungeChannelIds' rule, with the membership read above.
+  const followed = await followedLoungeChannelIds(userId, executor, memo);
+  const listed = new Set(loungeIds.filter((id) => joined.has(id) || followed.has(id)));
   // A lounge not listed for them counts nothing by definition: read unread only for listed ones (none: no read).
   const listedIds = loungeIds.filter((id) => listed.has(id));
   const unread = listedIds.length > 0 ? await unreadOf(listedIds) : new Map<string, { unreadCount: number; mentionCount: number }>();
-  const joined = new Set(joinedRows.map((row) => row.channelId));
   return new Map(lounges.map((row) => [row.agentId!, {
     channelId: row.channelId,
     joined: joined.has(row.channelId),

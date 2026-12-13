@@ -423,3 +423,70 @@ test("a handler-thrown CliExit passes through without an INTERNAL_BUG rendering 
   assert.doesNotMatch(rendered, /INTERNAL_BUG/);
   assert.doesNotMatch(rendered, /Unexpected error/);
 });
+
+/** A fixture command with every shape of argument, and what its handler was given. */
+async function parseShapes(argv: string[]): Promise<{ given: unknown[] | null; error: unknown }> {
+  const program = new Command();
+  program.exitOverride();
+  let given: unknown[] | null = null;
+  registerCliCommand(
+    program,
+    defineCommand(
+      {
+        name: "fixture",
+        description: "fixture command",
+        arguments: ["<first>", "[rest...]"],
+        argumentsMayHoldLines: ["[rest...]"],
+        options: [
+          { flags: "--id <id>", description: "one line" },
+          { flags: "--tag <tag...>", description: "one line, repeated" },
+          { flags: "--count <n>", description: "one line, its own parser", parse: (value) => Number(value) },
+          { flags: "--note <text>", description: "free text", mayHoldLines: true },
+          { flags: "--maybe [name]", description: "an optional value" },
+          { flags: "--dry", description: "a flag" },
+        ],
+      },
+      (_ctx, first: string, rest: string[], opts: Record<string, unknown>) => { given = [first, rest, opts]; },
+    ),
+    { io: memoryIo().io },
+  );
+  try {
+    await program.parseAsync(["node", "raft", "fixture", ...argv]);
+    return { given, error: null };
+  } catch (error) {
+    return { given, error };
+  }
+}
+
+test("values on one line reach the handler as Commander alone would give them", async () => {
+  assert.deepEqual((await parseShapes(["a"])).given, ["a", [], {}]);
+  assert.deepEqual(
+    (await parseShapes(["a", "b", "c", "--id", "x", "--tag", "t1", "t2", "--tag", "t3", "--count", "7", "--note", "n", "--maybe", "--dry"])).given,
+    ["a", ["b", "c"], { id: "x", tag: ["t1", "t2", "t3"], count: 7, note: "n", maybe: true, dry: true }],
+  );
+  assert.deepEqual((await parseShapes(["a", "--maybe", "m"])).given, ["a", [], { maybe: "m" }]);
+});
+
+test("a one-line argument with a line break is refused at parsing; free text keeps its lines", async () => {
+  const refused = async (argv: string[], named: string): Promise<void> => {
+    const { given, error } = await parseShapes(argv);
+    assert.equal(given, null, "the handler did not run");
+    assert.ok(error instanceof CliError, String(error));
+    assert.equal(error.code, "INVALID_ARG");
+    assert.equal(error.message, `${named} must be one line. The value given has a line break in it.`);
+    assert.equal(error.suggestedNextAction, `Give ${named} on one line and run the command again. \`raft fixture --help\` shows the syntax.`);
+  };
+  await refused(["a\nb"], "<first>");
+  await refused(["a", "--id", "x\ny"], "--id");
+  await refused(["a", "--tag", "t1", "t2\u{2028}x"], "--tag");
+  await refused(["a", "--count", "7\r"], "--count");
+  await refused(["a", "--maybe", "m\u{85}n"], "--maybe");
+  assert.deepEqual((await parseShapes(["a", "b\nc", "--note", "n\nm"])).given, ["a", ["b\nc"], { note: "n\nm" }]);
+});
+
+test("a command that names a free-text positional it does not have is refused when it is registered", () => {
+  assert.throws(
+    () => registerCliCommand(new Command(), defineCommand({ name: "fixture", description: "fixture", arguments: ["<first>"], argumentsMayHoldLines: ["[rest...]"] }, () => undefined)),
+    /argumentsMayHoldLines names "\[rest\.\.\.\]", which is not one of its arguments/,
+  );
+});

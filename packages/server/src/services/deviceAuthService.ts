@@ -29,7 +29,8 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import argon2 from "argon2";
 import { and, eq, gt, isNotNull, isNull, lt, or, sql, type SQL } from "drizzle-orm";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { deviceAuthorizationRevokeTokens, deviceAuthorizations, deviceLoginGrants, integrationAuditEvents, users, type DeviceAuthorizationMode, type DeviceLoginGrantKind, type DeviceLoginRevokeReason, type SessionScope, type RequestSessionScope } from "../db/schema";
+import { sanitizeComputerName } from "./computerName";
+import { deviceAuthorizationRevokeTokens, deviceAuthorizations, deviceLoginGrants, users, type DeviceAuthorizationMode, type DeviceLoginGrantKind, type DeviceLoginRevokeReason, type SessionScope, type RequestSessionScope } from "../db/schema";
 import { isHandoverBoundGrant, type DeviceLoginGrantRequest } from "./deviceLoginGrantService";
 import { attachableServer, keyableAgent } from "./deviceLoginGrantChoices";
 import { addTraceEvent } from "../tracing/semanticTrace";
@@ -102,26 +103,15 @@ export function normalizeUserCode(raw: unknown): string | null {
   return `${chars.slice(0, 4)}-${chars.slice(4)}`;
 }
 
-const CLIENT_NAME_MAX_LENGTH = 64;
-
 /**
  * The client name as the approval page may show it: the requester chooses it,
  * so control characters and bidirectional overrides (which reorder what
  * follows them on screen) are dropped, whitespace collapsed, and the length
- * capped. Null when nothing is left.
+ * capped. Null when nothing is left. The same rule as a Computer's name
+ * (computerName.ts), which an attach takes from it.
  */
 export function sanitizeClientName(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const kept = Array.from(raw).filter((ch) => {
-    const code = ch.codePointAt(0)!;
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return false;
-    if (code === 0x061c || code === 0x200e || code === 0x200f) return false;
-    if (code >= 0x202a && code <= 0x202e) return false;
-    if (code >= 0x2066 && code <= 0x2069) return false;
-    return true;
-  }).join("").replace(/\s+/g, " ").trim();
-  if (!kept) return null;
-  return Array.from(kept).slice(0, CLIENT_NAME_MAX_LENGTH).join("");
+  return sanitizeComputerName(raw);
 }
 
 /**
@@ -1139,6 +1129,8 @@ export async function revokeDeviceLoginByLink(rawToken: unknown, now = new Date(
 const REQUESTER_DETAILS_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const SCRUB_BATCH_SIZE = 500;
 const SCRUB_MAX_BATCHES = 20;
+/** scrub_retired_device_session_request_ip refuses (22023) a batch outside 1..1000. */
+const AUDIT_SCRUB_MAX_BATCH_SIZE = 1000;
 
 /**
  * Clears who started and who finished each login (IP, location, user agent)
@@ -1183,23 +1175,20 @@ export async function scrubDeviceAuthorizationRequesterDetails(opts: {
   }
   // A Computer retiring its device session recorded the address it asked
   // from in its audit record (computer.device_session_retired): same 30 days;
-  // the record itself stays.
+  // the record itself stays. Audit records are insert-only for the runtime
+  // role, so the owner function does it (migration audit_tables_insert_only:
+  // that event and key only, never a cutoff younger than 30 days, at most
+  // 1000 rows a call). The batch is clamped to what the function takes, so a
+  // larger caller value cannot abort the hourly job before the grants' scrub.
+  const auditBatchSize = Number.isFinite(batchSize)
+    ? Math.min(AUDIT_SCRUB_MAX_BATCH_SIZE, Math.max(1, Math.trunc(batchSize)))
+    : SCRUB_BATCH_SIZE;
   for (let batch = 0; batch < maxBatches; batch += 1) {
-    const scrubbed = await db
-      .update(integrationAuditEvents)
-      .set({ metadata: sql`${integrationAuditEvents.metadata} - 'requestIp'` })
-      .where(sql`${integrationAuditEvents.id} IN (
-        SELECT ${integrationAuditEvents.id} FROM ${integrationAuditEvents}
-        WHERE ${and(
-          eq(integrationAuditEvents.eventType, "computer.device_session_retired"),
-          lt(integrationAuditEvents.createdAt, cutoff),
-          sql`${integrationAuditEvents.metadata} -> 'requestIp' IS NOT NULL`,
-        )}
-        LIMIT ${batchSize}
-      )`)
-      .returning({ id: integrationAuditEvents.id });
-    total += scrubbed.length;
-    if (scrubbed.length < batchSize) break;
+    const result = await db.execute(sql`
+      SELECT public.scrub_retired_device_session_request_ip(${cutoff.toISOString()}::timestamptz, ${auditBatchSize}::integer) AS scrubbed`);
+    const scrubbed = Number((result.rows[0] as { scrubbed?: unknown } | undefined)?.scrubbed ?? 0);
+    total += scrubbed;
+    if (scrubbed < auditBatchSize) break;
   }
   // A one-time grant keeps who asked too (the user agent): same 30 days.
   for (let batch = 0; batch < maxBatches; batch += 1) {

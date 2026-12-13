@@ -201,7 +201,8 @@ test("batch equals per-server oracle across contract states (DoD 9d) and empty s
       `oracle aggregates must be pagination-invariant (server ${input.serverId})`);
     const batched = batch.get(input.serverId);
     assert.ok(batched, `batch must return an entry for input server ${input.serverId}`);
-    assert.deepEqual(batched, oracle1,
+    // readSeq (badge contract §2) is the batch's own field; the oracle has only the counts.
+    assert.deepEqual({ totalUnreadCount: batched.totalUnreadCount, activeUnreadCount: batched.activeUnreadCount }, oracle1,
       `batch totals must equal oracle totals (server ${input.serverId})`);
   }
 
@@ -230,7 +231,8 @@ test("batch equals per-server oracle across contract states (DoD 9d) and empty s
     owner.id,
   );
   const ownerOracle = await oracleTotals(serverA.id, owner.id, undefined, 100);
-  assert.deepEqual(strangerBatch.get(serverA.id), ownerOracle,
+  const stranger = strangerBatch.get(serverA.id)!;
+  assert.deepEqual({ totalUnreadCount: stranger.totalUnreadCount, activeUnreadCount: stranger.activeUnreadCount }, ownerOracle,
     "batch must equal oracle for a different principal too");
 
   // Empty input: no rows, no query surprises.

@@ -41,7 +41,8 @@ export function useSearchSlotSelectionSync({
       }
       if (entry.kind !== "entity") return false;
       const e = entry.result;
-      if (e.type === "channel") {
+      // A Lounge opens on the channel slot, as a channel does.
+      if (e.type === "channel" || e.type === "agentLounge") {
         return slot.kind === "channel" && slot.id === e.channelId && !slot.messageId;
       }
       if (e.type === "computer") {

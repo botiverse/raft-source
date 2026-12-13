@@ -1,0 +1,32 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_cannot_tell_no_rows",
+  "rule": "remote_done",
+  "title": "No row held for the conversation: read the lists",
+  "why": "Nothing here to judge against.",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": []
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": "41"
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "cannotTell"
+  }
+}

@@ -12,6 +12,7 @@ import { and, desc, eq, inArray, or, sql, type SQL } from "drizzle-orm";
 import {
   ACTION_CARD_EXPIRY_EXEMPT_TYPES,
   ACTION_CARD_EXPIRY_MS,
+  isPlainEndableCardType,
   looksLikeUuid,
   RAFT_HINTS,
   type AgentApiActionListResponse,
@@ -21,11 +22,11 @@ import {
   type ServerId,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { actionCards, messages } from "../db/schema";
+import { actionCards, agentMigrationBatches, messages } from "../db/schema";
 import { RefusalError } from "../lib/refusal";
 import { agentActionCardStatus, AGENT_OPEN_ACTION_CARD_STATES } from "./actionCardAgentStatus";
 import { servedActionCardMetadata } from "./actionCardExpiry";
-import { describeActionCardResult } from "./actionCardsService";
+import { describeActionCardResult, WITHDRAWABLE_CARD_TYPES } from "./actionCardsService";
 import { withoutAgentHiddenActionCardSpec, withStoredActionCardSpec } from "./actionCardPresentation";
 import { renderRelatedTargets, resolveRelatedConversationForAgent } from "./agentInboxItems";
 import * as channelService from "./channelService";
@@ -36,8 +37,6 @@ export const AGENT_ACTION_CARD_LIST_LIMIT = 20;
 /** How many reads of limit + 1 rows one page may take while it skips cards that ended. */
 const MAX_LIST_BATCHES = 5;
 
-/** The two card types `raft action withdraw` takes. */
-const WITHDRAWABLE_TYPES: readonly string[] = ["question:ask", "request:prepare"];
 
 type CardRef = { kind: "uuid"; id: string } | { kind: "prefix"; prefix: string };
 
@@ -112,8 +111,39 @@ function agentMetadataOf(row: CardRow): Record<string, unknown> | null {
   return withoutAgentHiddenActionCardSpec(served) as Record<string, unknown>;
 }
 
-/** Past its deadline (a 30-day card, or an exempt type's own `expiresAt` the sweep has not reached yet). */
+/**
+ * The cards of these that `raft action withdraw` takes (withdrawQuestionCard):
+ * a question or request card by its type; a plain card while it is prepared; a batch migration card only while
+ * its batch is pending, i.e. before anyone confirmed it and while it has not
+ * been withdrawn or expired (withdrawAgentMigrationBatch). The batch row, not
+ * the card, says so: the card is redrawn after the batch moves on, and not at
+ * all while it is frozen. (Withdrawing one again only answers that it already
+ * was; that is not counted, as nothing is left to take back.)
+ */
+async function withdrawableCards(serverId: string, rows: readonly Pick<CardRow, "messageId" | "actionType" | "actionMetadata">[]): Promise<Set<string>> {
+  const types: readonly string[] = WITHDRAWABLE_CARD_TYPES;
+  // A plain card (PLAIN_ENDABLE_CARD_TYPES) only while nobody has acted on it: once it ran or ended there is nothing to take back.
+  const open = (row: Pick<CardRow, "actionType" | "actionMetadata">) => !isPlainEndableCardType(row.actionType)
+    || (row.actionMetadata as { state?: unknown } | null)?.state === "prepared";
+  const out = new Set(rows.filter((row) => types.includes(row.actionType) && row.actionType !== "agent:migrate_batch" && open(row)).map((row) => row.messageId));
+  const batchCards = rows.filter((row) => row.actionType === "agent:migrate_batch").map((row) => row.messageId);
+  if (batchCards.length === 0) return out;
+  const pending = await getDb().select({ cardMessageId: agentMigrationBatches.cardMessageId }).from(agentMigrationBatches)
+    .where(and(
+      eq(agentMigrationBatches.serverId, serverId),
+      inArray(agentMigrationBatches.cardMessageId, batchCards),
+      eq(agentMigrationBatches.state, "pending"),
+    ));
+  for (const { cardMessageId } of pending) out.add(cardMessageId);
+  return out;
+}
+
+/**
+ * Past its deadline (a 30-day card, or an exempt type's own `expiresAt` the sweep has not reached yet). Never a
+ * question card: its expiry is soft (#triage:#763), so past it it is still open, answerable and withdrawable.
+ */
 function pastDeadline(metadata: Record<string, unknown>, now: number): boolean {
+  if ((metadata.action as { type?: unknown } | undefined)?.type === "question:ask") return false;
   const own = typeof metadata.expiresAt === "string"
     ? metadata.expiresAt
     : typeof (metadata.action as { expiresAt?: unknown } | undefined)?.expiresAt === "string"
@@ -174,10 +204,12 @@ export async function listAgentActionCards(args: {
   const conditions: SQL[] = [
     ownScope(args.serverId, args.agentId),
     eq(actionCards.state, "prepared"),
-    // Not past its deadline, as servedActionCardMetadata reads one: 30 days for most types, an exempt type's own expiresAt.
+    // Not past its deadline, as servedActionCardMetadata reads one: 30 days for most types, an exempt type's own
+    // expiresAt; a question card past its own is still open (soft expiry, #triage:#763).
     or(
       and(sql`${actionCards.actionType} not in (${sql.join(ACTION_CARD_EXPIRY_EXEMPT_TYPES.map((type) => sql`${type}`), sql`, `)})`,
         sql`${actionCards.createdAt} > ${new Date(now - ACTION_CARD_EXPIRY_MS).toISOString()}::timestamptz`),
+      eq(actionCards.actionType, "question:ask"),
       and(inArray(actionCards.actionType, [...ACTION_CARD_EXPIRY_EXEMPT_TYPES]),
         sql`(${actionCards.payload} ->> 'expiresAt' is null or (${actionCards.payload} ->> 'expiresAt')::timestamptz > ${new Date(now).toISOString()}::timestamptz)`),
     )!,
@@ -201,6 +233,7 @@ export async function listAgentActionCards(args: {
       .orderBy(desc(actionCards.createdAt), desc(actionCards.messageId))
       .limit(limit + 1) as CardRow[];
     const refs = await readableConversations(args.serverId, args.agentId, rows.map((row) => row.channelId));
+    const withdrawable = await withdrawableCards(args.serverId, rows);
     for (const row of rows) {
       if (cards.length === limit) {
         more = true;
@@ -221,7 +254,7 @@ export async function listAgentActionCards(args: {
         // Whom it waits on only where the agent can still read the conversation.
         ...(conversation ? { waitsOn: status.waitsOn } : {}),
         createdAt: row.createdAt.toISOString(),
-        withdrawable: WITHDRAWABLE_TYPES.includes(row.actionType),
+        withdrawable: withdrawable.has(row.messageId),
       });
     }
     if (more || rows.length <= limit) break;
@@ -256,7 +289,7 @@ export async function viewAgentActionCard(args: {
     shortId: row.messageId.slice(0, 8),
     state,
     open,
-    withdrawable: WITHDRAWABLE_TYPES.includes(row.actionType),
+    withdrawable: (await withdrawableCards(args.serverId, [row])).has(row.messageId),
   };
   const conversation = (await readableConversations(args.serverId, args.agentId, [row.channelId])).get(row.channelId) ?? null;
   if (!conversation) return { ...base, readable: false };

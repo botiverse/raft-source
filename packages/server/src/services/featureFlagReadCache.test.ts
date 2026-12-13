@@ -2,6 +2,8 @@
 // one read for what isn't cached, an answer kept for the TTL, forgotten as
 // soon as this replica's change notifier sees its flag change, and nothing
 // kept from a failed read or from a read a change overtook.
+import { OPEN_CARD_HINT_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { PrimaryUnavailableError } from "../db/primaryAvailability";
 import assert from "node:assert/strict";
 import { createFeatureFlagChangeNotifier, type FeaturesChangedTransport } from "./featureFlagChangeNotifier";
 import { __setFlagReadCacheTtlForTests, cachedGlobalFlagEvaluation, cachedServerFlagAnswers, forgetCachedFlags, FLAG_READ_CACHE_TTL_MS } from "./featureFlagReadCache";
@@ -129,3 +131,23 @@ test("cachedGlobalFlagEvaluation caches enabled+variant within TTL and forgets o
   assert.deepEqual(await cachedGlobalFlagEvaluation("global_flag", read), { enabled: true, variant: "strict" });
   assert.equal(reads, 2);
 });
+
+test("presentation fallback is per server, cold-off, and honors invalidation", async () => {
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "true");
+  const flag = OPEN_CARD_HINT_FEATURE_FLAG_KEY;
+  vi.useFakeTimers();
+  __setFlagReadCacheTtlForTests(10);
+  await cachedServerFlagAnswers(["a"], flag, async () => [true]);
+  vi.advanceTimersByTime(11);
+  const offline = async () => { throw new PrimaryUnavailableError(); };
+  assert.deepEqual(await cachedServerFlagAnswers(["b", "a", "a"], flag, offline), [false, true, true]);
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "false");
+  await assert.rejects(cachedServerFlagAnswers(["a"], flag, offline), PrimaryUnavailableError);
+  vi.stubEnv("PRIMARY_AVAILABILITY_ENFORCE", "true");
+  forgetCachedFlags([flag]);
+  assert.deepEqual(await cachedServerFlagAnswers(["a"], flag, offline), [false]);
+  await assert.rejects(cachedServerFlagAnswers(["a"], "agent_auth_cache", offline), PrimaryUnavailableError);
+  await assert.rejects(cachedServerFlagAnswers(["a"], flag, async () => { throw new Error("query bug"); }), /query bug/);
+});
+
+afterEach(() => vi.unstubAllEnvs());

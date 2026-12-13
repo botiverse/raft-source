@@ -21,7 +21,9 @@ it("the address bar cuts a long domain at its start", () => {
       />
     </TestIntlProvider>,
   );
-  const domain = screen.getByTestId("site-domain");
+  // raft-ui's SiteDomain (@botiverse/raft-ui/wip) marks its box with data-slot.
+  const domain = screen.getByTestId("web-preview-host").querySelector<HTMLElement>('[data-slot="site-domain"]')!;
+  expect(domain).toBeTruthy();
   expect(domain.textContent).toBe(host);
   expect(domain.className).toContain("[direction:rtl]");
   expect(domain.className).toContain("truncate");

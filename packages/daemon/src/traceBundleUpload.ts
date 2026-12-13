@@ -176,12 +176,27 @@ function readServerUploadIdentity(metadata: Record<string, unknown> | undefined)
     ...(typeof objectKey === "string" && objectKey.length > 0 ? { objectKey } : {}),
   };
 }
-const DEFAULT_MAX_FILES_PER_RUN = 4;
+const DEFAULT_MAX_FILES_PER_RUN = 32;
+/**
+ * #431: each upload costs the server a scope attestation (626k a day on
+ * 2026-12-07, one machine 3,735) and the receiver a create and a PUT, and most
+ * files are small (every CLI process writes its own `cli-transport-` file). A
+ * pass packs its files, in selection order, into bundles of up to this many raw
+ * bytes (the rotating file size, so no bundle is larger than one today) and
+ * sends at most DEFAULT_MAX_BUNDLES_PER_RUN of them: at most as many uploads
+ * and bytes per pass as the four single files a pass sent before.
+ */
+const DEFAULT_MAX_BUNDLE_RAW_BYTES = 5 * 1024 * 1024;
+const DEFAULT_MAX_BUNDLES_PER_RUN = 4;
+// The receiver's per-bundle span-name cap (trace-upload-worker ingestRateCap.ts,
+// 500 per name per minute) now counts packed files together; normal peaks are
+// far below it.
 // Task #364: one pass of 4 files per 5 min sustains ~20 MiB (rotating files are
 // 5 MiB) while prune keeps 8 per family, so a busy machine's backlog was pruned
 // before upload. While a pass leaves files deferred and made progress, run more
 // passes shortly after, bounded per interval so the upload server sees at most
-// (1 + max) x 4 files per machine per interval.
+// (1 + max) x DEFAULT_MAX_BUNDLES_PER_RUN uploads per machine per interval
+// (#431: a pass packs up to DEFAULT_MAX_FILES_PER_RUN files into those).
 const DEFAULT_CATCHUP_DELAY_MS = 15 * 1000;
 const DEFAULT_MAX_CATCHUP_PASSES_PER_INTERVAL = 4;
 
@@ -293,6 +308,10 @@ export interface DaemonTraceBundleUploaderOptions {
   intervalMs?: number;
   minFileAgeMs?: number;
   maxFilesPerRun?: number;
+  /** #431: raw bytes one packed bundle may hold (a larger file goes alone). */
+  maxBundleRawBytes?: number;
+  /** #431: uploads one pass may make; files past them wait for the next pass. */
+  maxBundlesPerRun?: number;
   /** Delay before a catch-up pass while a backlog remains (task #364). */
   catchupDelayMs?: number;
   /** Catch-up passes allowed between two interval ticks (task #364). */
@@ -588,14 +607,11 @@ export class DaemonTraceBundleUploader {
       const prunedWithoutReceipt = report
         ? await this.countPrunedWithoutReceipt(report.attrDrops.prunedNames ?? [])
         : 0;
-      let uploaded = 0;
-      for (const file of considered) {
-        if (await this.uploadFile(file, trigger)) uploaded += 1;
-      }
+      const { uploaded, reached } = await this.uploadPacked(considered, trigger);
       // A pass counts as failing only when it had something to upload and
       // uploaded none of it. A pass with nothing to do is not a failure, and
       // counting it as one would make an idle machine look broken.
-      const passFailed = considered.length > 0 && uploaded === 0;
+      const passFailed = reached > 0 && uploaded === 0;
       const previous = await this.readUploaderState();
       const nowIso = new Date().toISOString();
       await this.writeUploaderState({
@@ -615,10 +631,10 @@ export class DaemonTraceBundleUploader {
       span?.end(readdirFailed ? "error" : "ok", {
         attrs: {
           candidates: files.length,
-          considered: considered.length,
+          considered: reached,
           uploaded,
-          failed: considered.length - uploaded,
-          deferred: files.length - considered.length,
+          failed: reached - uploaded,
+          deferred: files.length - reached,
           readdir_failed: readdirFailed,
           consecutive_failed_passes: passFailed ? (previous?.consecutiveFailedPasses ?? 0) + 1 : 0,
           ...attrDropReportAttrs(report?.attrDrops ?? null),
@@ -626,7 +642,7 @@ export class DaemonTraceBundleUploader {
           ...traceWriteFailureAttrs(report?.writeFailures ?? null),
         },
       });
-      return { attempted: files.length, uploaded, deferred: files.length - considered.length };
+      return { attempted: files.length, uploaded, deferred: files.length - reached };
     } catch (err) {
       // The pass still gets a record, carrying the window it already drained.
       delivered = span !== undefined;
@@ -775,11 +791,85 @@ export class DaemonTraceBundleUploader {
     return runner?.url ? runner : machineLevel;
   }
 
-  private async uploadFile(file: string, trigger: UploadTrigger): Promise<boolean> {
-    const { url: workerUrl, serverProvided } = this.workerTargetFor(file);
-    // No receiver for this runner (traceUploadUrl.ts): nothing leaves the
-    // machine, and no span per file per tick says so.
-    if (!workerUrl) return false;
+  /**
+   * #431: upload `files` (in this order) packed into bundles; returns how many
+   * files were uploaded and how many this pass reached (the rest wait for the
+   * next pass). Only well-formed trace JSONL is packed with other files: the
+   * receiver ingests a bundle whole, so one bad line would lose every file
+   * packed with it. Diag markers, files with a bad line, and files larger than
+   * a bundle go alone, as every file did before.
+   */
+  private async uploadPacked(files: readonly string[], trigger: UploadTrigger): Promise<{ uploaded: number; reached: number }> {
+    const maxBytes = this.options.maxBundleRawBytes ?? DEFAULT_MAX_BUNDLE_RAW_BYTES;
+    const maxBundles = this.options.maxBundlesPerRun ?? DEFAULT_MAX_BUNDLES_PER_RUN;
+    let uploaded = 0;
+    let reached = 0;
+    let bundles = 0;
+    let open: { target: RunnerWorkerTarget & { url: string }; files: string[]; raws: Buffer[]; bytes: number } | null = null;
+    const send = async (target: RunnerWorkerTarget & { url: string }, bundleFiles: string[], raws: Buffer[]) => {
+      if (await this.uploadBundle(bundleFiles, raws, target, trigger)) uploaded += bundleFiles.length;
+    };
+    const flushOpen = async () => {
+      if (!open) return;
+      const bundle = open;
+      open = null;
+      await send(bundle.target, bundle.files, bundle.raws);
+    };
+    for (const file of files) {
+      const { url, serverProvided } = this.workerTargetFor(file);
+      // No receiver for this runner (traceUploadUrl.ts): nothing leaves the
+      // machine, and no span per file per tick says so.
+      if (!url) {
+        reached += 1;
+        continue;
+      }
+      const target = { url, serverProvided };
+      let raw: Buffer;
+      try {
+        raw = await readFile(file);
+      } catch {
+        reached += 1;
+        continue;
+      }
+      if (raw.byteLength === 0) {
+        reached += 1;
+        continue;
+      }
+      const packable = traceFileFamily(path.basename(file)) !== "diag" && raw.byteLength <= maxBytes && isWellFormedTraceJsonl(raw);
+      const fitsOpen = open !== null
+        && packable
+        && open.target.url === target.url
+        && open.target.serverProvided === target.serverProvided
+        && open.bytes + raw.byteLength + 1 <= maxBytes;
+      if (fitsOpen && open) {
+        open.files.push(file);
+        open.raws.push(withTrailingNewline(raw));
+        open.bytes += raw.byteLength + 1;
+        reached += 1;
+        continue;
+      }
+      if (bundles >= maxBundles) break;
+      bundles += 1;
+      reached += 1;
+      if (!packable) {
+        // Alone, byte for byte as before; the open bundle stays open.
+        await send(target, [file], [raw]);
+        continue;
+      }
+      // This file starts a new bundle: the open one is full or for another receiver.
+      await flushOpen();
+      open = { target, files: [file], raws: [withTrailingNewline(raw)], bytes: raw.byteLength + 1 };
+    }
+    await flushOpen();
+    return { uploaded, reached };
+  }
+
+  private async uploadBundle(
+    files: readonly string[],
+    raws: readonly Buffer[],
+    { url: workerUrl, serverProvided }: RunnerWorkerTarget & { url: string },
+    trigger: UploadTrigger,
+  ): Promise<boolean> {
     const span = this.options.tracer?.startSpan("daemon.bundle.upload", {
       surface: "daemon",
       kind: "producer",
@@ -787,16 +877,13 @@ export class DaemonTraceBundleUploader {
         file_present: true,
         worker_url_present: Boolean(workerUrl),
         upload_trigger: trigger,
+        bundle_files: files.length,
         initial_delay_ms_bucket: bucketDelayMs(this.jitter.initialUploadDelayMs),
         interval_jitter_ms_bucket: bucketDelayMs(this.jitter.uploadIntervalJitterMs),
       },
     });
     try {
-      const raw = await readFile(file);
-      if (raw.byteLength === 0) {
-        span?.end("cancelled", { attrs: { outcome: "empty" } });
-        return false;
-      }
+      const raw = raws.length === 1 ? raws[0]! : Buffer.concat(raws);
       const gzipped = gzipSync(raw);
       const bundleSha256 = sha256Hex(gzipped);
       const bundleId = randomUUID();
@@ -830,13 +917,32 @@ export class DaemonTraceBundleUploader {
       // randomUUID — so a receipt on disk could not be joined to the stored
       // object or to the upload ledger. Every "did this file actually land"
       // question had to be answered by matching timestamps instead. Task #408.
+      // #431: every file packed into the bundle gets its own receipt with the
+      // bundle's identity; `bundleSizeBytes` is then the shared bundle's
+      // (`bundleFiles` > 1) and `fileRawBytes` the file's own. Once the bundle
+      // is stored, a receipt that fails to write is not a failed upload. That
+      // file is sent again on a later pass, possibly packed with other files,
+      // so the receiver may store its records twice (rare: a failed write).
       const serverUpload = readServerUploadIdentity(capability.metadata);
-      await this.markUploaded(file, {
-        bundleId,
-        bundleSha256,
-        bundleSizeBytes: gzipped.byteLength,
-        ...serverUpload,
-      });
+      if (files.length === 1) {
+        await this.markUploaded(files[0]!, {
+          bundleId,
+          bundleSha256,
+          bundleSizeBytes: gzipped.byteLength,
+          ...serverUpload,
+        });
+      } else {
+        for (const [index, file] of files.entries()) {
+          await this.markUploaded(file, {
+            bundleId,
+            bundleSha256,
+            bundleSizeBytes: gzipped.byteLength,
+            bundleFiles: files.length,
+            fileRawBytes: raws[index]!.byteLength,
+            ...serverUpload,
+          }).catch(() => undefined);
+        }
+      }
       span?.end("ok", {
         attrs: {
           bundleId,
@@ -894,6 +1000,82 @@ export class DaemonTraceBundleUploader {
       ...metadata,
     }, null, 2)}\n`, { mode: 0o600 });
   }
+}
+
+/**
+ * #431: the file is UTF-8, ends at a line end, and every non-empty line is a
+ * record the receiver ingests. The receiver ingests a bundle whole and rejects
+ * it on one bad line (trace-upload-worker `parseTraceBundleRecords`), after the
+ * PUT has already succeeded, so a file packed with others must pass the same
+ * check: this mirrors `isLocalTraceRecord` / `isLocalEventRecord` in
+ * packages/trace-upload-worker/src/traces/otlp.ts. If the receiver's check is
+ * ever tightened, tighten this with it (a looser receiver only makes this
+ * stricter than needed). A file that fails goes alone, as every file did.
+ */
+function isWellFormedTraceJsonl(raw: Buffer): boolean {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    return false;
+  }
+  if (!text.endsWith("\n")) return false;
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return false;
+    }
+    if (!isIngestableEventRecord(parsed) && !isIngestableSpanRecord(parsed)) return false;
+  }
+  return true;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Mirrors trace-upload-worker `isLocalTraceRecord`. */
+function isIngestableSpanRecord(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return value.type === "span"
+    && value.schema_version === 1
+    && typeof value.trace_id === "string"
+    && typeof value.span_id === "string"
+    && (typeof value.parent_span_id === "string" || value.parent_span_id === null || value.parent_span_id === undefined)
+    && typeof value.name === "string"
+    && typeof value.surface === "string"
+    && typeof value.kind === "string"
+    && typeof value.status === "string"
+    && typeof value.start_time === "string"
+    && typeof value.end_time === "string"
+    && (value.attrs === undefined || isPlainObject(value.attrs))
+    && (value.events === undefined || (Array.isArray(value.events) && value.events.every((event) => (
+      isPlainObject(event)
+      && typeof event.name === "string"
+      && typeof event.time === "string"
+      && (event.attrs === undefined || isPlainObject(event.attrs))
+    ))));
+}
+
+/** Mirrors trace-upload-worker `isLocalEventRecord`. */
+function isIngestableEventRecord(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return value.type === "event"
+    && value.schema_version === 1
+    && typeof value.name === "string"
+    && typeof value.surface === "string"
+    && typeof value.time === "string"
+    && (value.trace_id === undefined || typeof value.trace_id === "string")
+    && (value.span_id === undefined || typeof value.span_id === "string")
+    && (value.attrs === undefined || isPlainObject(value.attrs));
+}
+
+function withTrailingNewline(raw: Buffer): Buffer {
+  return raw.byteLength > 0 && raw[raw.byteLength - 1] === 0x0a ? raw : Buffer.concat([raw, Buffer.from("\n")]);
 }
 
 function sha256Hex(body: Buffer): string {

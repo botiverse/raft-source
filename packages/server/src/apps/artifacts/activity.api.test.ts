@@ -15,13 +15,14 @@ import {
   artifactWebPaths,
   asArtifactCommentId,
   asArtifactId,
+  agentLoungeSlug,
   asServerId,
   objectActivityWebPaths,
   type ActivityChangedEvent,
   type ObjectInboxItem,
 } from "@botiverse/raft-shared";
 import { getDb } from "../../db/index";
-import { agents, objectEventRecipients, objectEvents, objectInboxStates, serverMembers, servers } from "../../db/schema";
+import { agentLounges, agents, channels, objectEventRecipients, objectEvents, objectInboxStates, serverMembers, servers } from "../../db/schema";
 import { accessTokenForTest } from "../../test/integration/credentials";
 import { createAgent } from "../../services/agentService";
 import { AGENT_API_KEY_HMAC_SECRET_ENV, mintAgentCredential } from "../../services/agentCredentialService";
@@ -248,6 +249,31 @@ test("a DM home is labelled as the sidebar labels the DM: the peer's handle, plu
   assert.deepEqual(await homeOf(), { kind: "dm", label: world.agentA.name, channelId: dm.id });
   await getDb().update(agents).set({ displayName: "Agent Alpha" }).where(eq(agents.id, world.agentA.id));
   assert.deepEqual(await homeOf(), { kind: "dm", label: world.agentA.name, channelId: dm.id, peerDisplayName: "Agent Alpha" });
+});
+
+test("a lounge home names its agent (`loungeAgent`, #triage:#789) beside its slug label, under a legacy name too, and with no agent all null; any other channel has none", async ({ app, seed }) => {
+  const world = await seedWorld(seed, app);
+  await comment(app, world, world.who.owner, [mention(world.reader), text(" ping")]);
+  const homeOf = async () => objectRows((await inbox(app, world.who.reader)).body).find((row) => row.objectId === world.page)!.home;
+  // A plain channel: no loungeAgent (reverse: it would be present).
+  assert.deepEqual(await homeOf(), { kind: "channel", label: world.room.name, channelId: world.room.id });
+
+  // The same Artifact homed in agentA's lounge (a public channel; an agent_lounges row makes it one).
+  const [lounge] = await getDb().insert(channels).values({ serverId: world.server.id, name: agentLoungeSlug(world.agentA.name, world.agentA.id), type: "channel" }).returning();
+  await getDb().insert(agentLounges).values({ channelId: lounge!.id, serverId: world.server.id, agentId: world.agentA.id });
+  await getDb().update(artifactItems).set({ homeChannelId: lounge!.id }).where(eq(artifactItems.id, world.page));
+  await getDb().update(objectInboxStates).set({ homeChannelId: lounge!.id }).where(eq(objectInboxStates.objectId, world.page));
+  await getDb().update(agents).set({ displayName: "Agent Alpha" }).where(eq(agents.id, world.agentA.id));
+  const loungeAgent = { id: world.agentA.id, name: world.agentA.name, displayName: "Agent Alpha" };
+  assert.deepEqual(await homeOf(), { kind: "channel", label: lounge!.name, channelId: lounge!.id, loungeAgent });
+
+  // A legacy `<agent>-lounge` name: still named by its agent.
+  await getDb().update(channels).set({ name: `${world.agentA.name}-lounge` }).where(eq(channels.id, lounge!.id));
+  assert.deepEqual((await homeOf()).loungeAgent, loungeAgent);
+
+  // The agent row gone: still a lounge, with no agent (clients show a bare "Lounge").
+  await getDb().update(agentLounges).set({ agentId: null }).where(eq(agentLounges.channelId, lounge!.id));
+  assert.deepEqual((await homeOf()).loungeAgent, { id: null, name: null, displayName: null });
 });
 
 test("only objects the person can see now: a row goes when its home does, and comes back", async ({ app, seed }) => {
@@ -483,7 +509,7 @@ test("mark read, opening the Artifact and mark all read clear unread; the row st
   assert.equal(await assertAgree(app, world.who.reader), 0);
 });
 
-test("after unfollowing, comments and versions no longer reach the person; mentions still do", async ({ app, seed }) => {
+test("after unfollowing, comments and versions no longer reach the person; a direct @mention reaches them, reactivates follow, and keeps unfollowed history read", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   assert.equal((await call(app, "PUT", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
   assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
@@ -493,8 +519,8 @@ test("after unfollowing, comments and versions no longer reach the person; menti
   await comment(app, world, world.who.owner, [mention(world.reader), text(" for you")], 2);
   const row = objectRows((await inbox(app, world.who.reader)).body)[0]!;
   assert.equal(row.latestEvent.reason, "mentioned");
-  assert.equal(row.isFollowing, false);
-  assert.equal(row.unreadCount, 1, "not following: only what mentions the person");
+  assert.equal(row.isFollowing, true, "direct @mention reactivates follow");
+  assert.equal(row.unreadCount, 1, "unfollowed history before the mention stays read; only the mention counts");
   assert.equal(await assertAgree(app, world.who.reader), 1);
 });
 
@@ -1018,20 +1044,20 @@ test("a row whose newest event is a comment by someone else shows that comment's
 test("a row says how many new versions and comments it has, by the unread rule: following, both; not following, the comments that mention the person; zeros once read (#81)", async ({ app, seed }) => {
   const world = await seedWorld(seed, app);
   const rowOf = async () => objectRows((await inbox(app, world.who.reader)).body)[0]!;
-  // Not following (explicitly unfollowed first, so the mention does not auto-follow): only comments that mention the reader count, as comments; versions never.
-  assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
+  // Direct @mention auto-follows; unfollowing afterward keeps the unread mention counted while ignoring later non-mention comments and versions.
   await comment(app, world, world.who.owner, [mention(world.reader), text(" one")]);
+  assert.equal((await call(app, "DELETE", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
   await comment(app, world, world.who.owner, [text("not for you")]);
   let row = await rowOf();
   assert.deepEqual([row.unreadCount, row.unreadParts], [1, { versions: 0, comments: 1 }]);
 
-  // Following (which reads everything up to now): a new version and two new comments.
-  assert.equal((await call(app, "PUT", artifactWebPaths.subscription(world.page), world.who.reader)).status, 200);
+  // A later direct @mention reactivates follow and advances the read position to before the new mention, so unfollowed history stays read while the new mention and subsequent activity count.
+  await comment(app, world, world.who.owner, [mention(world.reader), text(" back in")]);
   await publishVersion(app, world, 1, "# plan v2");
   await comment(app, world, world.who.owner, [text("first")], 2);
   await comment(app, world, world.who.owner, [text("second")], 2);
   row = await rowOf();
-  assert.deepEqual([row.unreadCount, row.unreadParts], [3, { versions: 1, comments: 2 }]);
+  assert.deepEqual([row.unreadCount, row.unreadParts], [4, { versions: 1, comments: 3 }]);
 
   // Read: zeros.
   assert.equal((await call(app, "POST", objectActivityWebPaths.read(), world.who.reader, { kind: "artifact", objectId: world.page })).status, 200);

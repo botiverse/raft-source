@@ -1,3 +1,4 @@
+import { excludedSlackOriginal, expireExcludedSlackOriginals } from "./slackExcludedMessageOrigin";
 import { readSlackIngressRollout } from "./slackVerifiedIngressRollout";
 import { clearClockInterval, setClockInterval } from "@botiverse/raft-shared";
 import { SlackIngressRolloutUnavailable } from "./slackVerifiedIngressRolloutContracts";
@@ -166,7 +167,9 @@ export async function processVerifiedSlackIngressOnce(input: {
   if (prepared.kind === "skip") {
     const discarded = await discardClassifiedSlackIngressClaim({ db: input.db, partitionId: partition.id,
       eventId: event.id, rawDigest: event.rawDigest, leaseOwner: input.leaseOwner,
-      leaseGeneration: event.leaseGeneration, now: input.now, reason: prepared.reason, validate: prepared.validate });
+      leaseGeneration: event.leaseGeneration, now: input.now, reason: prepared.reason, validate: prepared.validate,
+      excludedOriginal: excludedSlackOriginal(verifiedEnvelope && typeof verifiedEnvelope === "object" && "event" in verifiedEnvelope
+        ? verifiedEnvelope.event : undefined, prepared.reason) });
     return { kind: discarded ? "discarded" : await defer("discard_evidence_unavailable") ? "deferred" : "lease_lost" };
   }
   if (prepared.kind === "discard") {
@@ -218,10 +221,26 @@ export function createSlackVerifiedIngressWorkerRuntime(input: {
   let running: Promise<void> | null = null;
   let stopping = false;
   let nextRetentionAt = 0;
+  let nextExcludedOriginCleanupAt = 0;
   let nextActorRetryAt = 0;
+  function reportError(error: unknown) {
+    try { input.onError(error); }
+    catch (reportingError) { console.error("Slack verified ingress error reporter failed", reportingError); }
+  }
   const tick = () => {
     if (running || stopping) return;
     running = (async () => {
+      const cleanupAt = input.now();
+      if (cleanupAt.getTime() >= nextExcludedOriginCleanupAt) {
+        try {
+          const removed = await expireExcludedSlackOriginals(input.db, input.scope.registrationId, cleanupAt);
+          nextExcludedOriginCleanupAt = cleanupAt.getTime() + (removed === 50 ? 1_000 : 60 * 60_000);
+        } catch (error) {
+          // Receipt lookup enforces the same retention limit. A janitor outage must not pause ingress.
+          nextExcludedOriginCleanupAt = cleanupAt.getTime() + 60_000;
+          reportError(error);
+        }
+      }
       if ((await readSlackIngressRollout(input.db)).mode !== "verified_active") return;
       const retryAt = input.now();
       if (retryAt.getTime() >= nextActorRetryAt) {
@@ -255,10 +274,7 @@ export function createSlackVerifiedIngressWorkerRuntime(input: {
       }
       if (errors.length) throw new AggregateError(errors, "Slack verified ingress batch failed");
     })().then(() => undefined, (error: unknown) => {
-      if (!stopping) {
-        try { input.onError(error); }
-        catch (reportingError) { console.error("Slack verified ingress error reporter failed", reportingError); }
-      }
+      if (!stopping) reportError(error);
     }).finally(() => { running = null; });
   };
   return {

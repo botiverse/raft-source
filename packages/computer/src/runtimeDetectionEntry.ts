@@ -10,6 +10,11 @@ export async function runContextViewRestoreChildEntry(): Promise<number> {
   return runContextViewRestoreChildMain();
 }
 
+export async function runPiModelDetectionChildEntry(): Promise<number> {
+  const { runPiModelDetectionChildMain } = await import("@botiverse/raft-daemon/pi-model-detection-child");
+  return runPiModelDetectionChildMain();
+}
+
 export async function runRuntimeDetectionChildEntry(): Promise<number> {
   const { runRuntimeDetectionChildMain } = await import("@botiverse/raft-daemon/runtime-detection-child");
   return runRuntimeDetectionChildMain();

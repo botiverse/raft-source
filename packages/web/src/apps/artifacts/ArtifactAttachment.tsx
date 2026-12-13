@@ -30,8 +30,7 @@ import { artifactUrl } from "./artifactLinks";
 import { requestAttachmentSaves, resetAttachmentSaves, useAttachmentSaves } from "./artifactAttachmentSaves";
 import { artifactSource, fakeArtifactStandIns } from "./artifactSource";
 import { artifactShareHost } from "./artifactShareHost";
-import { ArtifactVersionBadge } from "./ArtifactVersionBadge";
-import { openArtifactOnPlainClick } from "./openArtifactInPlace";
+import { openArtifactOnPlainClick } from "./artifactLegacyOpener";
 
 /** The i18n key of why a save failed (the app may not import core's message types). */
 type SaveFailureReason =
@@ -249,11 +248,12 @@ function AttachmentMenu({ attachment, context }: { attachment: ArtifactAttachmen
 }
 
 /**
- * "Saved as Artifact <title> v1" under the attachment (F7, W15 2.8); a click
- * opens it in place (openArtifactInPlace). One the viewer can't see has no title or
- * version (F11): only that it was saved, and the id-only link.
+ * "Saved as Artifact <title>" under the attachment (F7, W15 2.8); a click
+ * opens it in place (openArtifactInPlace), at its latest, so no version: the
+ * latest says nothing about its version (#proj-mobile:#440). One the viewer
+ * can't see has no title (F11): only that it was saved, and the id-only link.
  */
-function SavedLine({ reference, filename }: { reference: ArtifactReference; filename: string | null }) {
+export function ArtifactSavedLine({ reference, filename }: { reference: ArtifactReference; filename: string | null }) {
   const { formatMessage } = useIntl();
   const target = useMemo(() => {
     if (reference.status === "ok") return { id: reference.card.id, version: null };
@@ -289,7 +289,6 @@ function SavedLine({ reference, filename }: { reference: ArtifactReference; file
           >
             {reference.card.title}
           </TextLink>
-          <ArtifactVersionBadge version={reference.card.version} />
         </>
       ) : (
         <>
@@ -386,7 +385,7 @@ function SavedLineFor({ attachment, many }: { attachment: ArtifactAttachmentInpu
   const saved = useSavedAs(attachment, true);
   const attempt = useSaveAttempts((state) => state.attempts[attachment.id]);
   const filename = many ? attachment.filename : null;
-  if (saved) return <SavedLine reference={saved} filename={filename} />;
+  if (saved) return <ArtifactSavedLine reference={saved} filename={filename} />;
   return attempt ? <AttemptLine attempt={attempt} filename={filename} /> : null;
 }
 

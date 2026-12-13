@@ -1,4 +1,4 @@
-import { and, eq, inArray, sql, type SQLWrapper } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { DEPRECATED_GRAVATAR_HASH, 
   asChannelId,
   asServerId,
@@ -8,7 +8,7 @@ import { DEPRECATED_GRAVATAR_HASH,
   type ChannelRole,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db";
-import { channels, jointChannels, jointChannelServers } from "../db/schema";
+import { channelHumans, channels, jointChannels, jointChannelServers, serverMembers, servers, users } from "../db/schema";
 import {
   acquireFeatureFlagReadLock,
   evaluateFeatureFlags,
@@ -28,6 +28,13 @@ export { JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY };
 export async function acquireJointSourceExitFlagReadLock(tx: DatabaseExecutor): Promise<void> {
   await acquireFeatureFlagReadLock(tx, JOINT_SOURCE_EXIT_FEATURE_FLAG_KEY);
 }
+/** The one order every writer takes several joints' J membership locks in:
+ * by J id (plain code-unit sort), each once. Shared so no two writers can
+ * take the same two Js in opposite orders. */
+export function jointIdsInLockOrder(jointIds: Iterable<string>): string[] {
+  return [...new Set(jointIds)].sort();
+}
+
 export type JointHumanMembershipId = Brand<string, "JointHumanMembershipId">;
 
 /** A structurally resolved local projection, not an authorization. Storage ids cannot mint this
@@ -327,6 +334,19 @@ export async function resolveJointIdsForStorageChannels(
   return (rows.rows as Array<{ id: string }>).map((row) => row.id);
 }
 
+/** The correlated predicate resolveJointHumanEntrySql returns, with the local
+ * joint copies (type `joint` rows of joint_channel_servers; never a thread or
+ * task face) its input resolved to. Only these copies can pass the predicate,
+ * so a read may use them as its candidate set. */
+export type JointHumanEntrySql = ((channelId: SQLWrapper, userId: SQLWrapper) => SQL<boolean>) & {
+  readonly localChannelIds: readonly string[];
+};
+
+const noJointHumanEntry: JointHumanEntrySql = Object.assign(
+  (_channel: SQLWrapper, _user: SQLWrapper) => sql<boolean>`false`,
+  { localChannelIds: [] as readonly string[] },
+);
+
 /** Resolve a constant-size flag snapshot for a raw SQL read. Call once per
  * batch/request, then reuse the returned correlated predicate for every row.
  * This is the same host-scoped flag contract as the single/batch access helper. */
@@ -338,13 +358,13 @@ export async function resolveJointHumanEntrySql(
     storageChannelIds?: readonly string[];
   },
   tx: DatabaseExecutor = getDb(),
-) {
+): Promise<JointHumanEntrySql> {
   if (
     input.localChannelIds?.length === 0 ||
     input.jointIds?.length === 0 ||
     input.storageChannelIds?.length === 0
   )
-    return (_channel: SQLWrapper, _user: SQLWrapper) => sql<boolean>`false`;
+    return noJointHumanEntry;
   // Storage channels resolve to their joint ids in a statement of their own.
   // Inlined as `joint_channel_id IN (SELECT ... OR EXISTS (...))`, the
   // condition could not be planned before the join, so every call
@@ -356,7 +376,7 @@ export async function resolveJointHumanEntrySql(
     ? await resolveJointIdsForStorageChannels(input.storageChannelIds, tx)
     : undefined;
   if (storageJointIds?.length === 0)
-    return (_channel: SQLWrapper, _user: SQLWrapper) => sql<boolean>`false`;
+    return noJointHumanEntry;
   const projections = await tx
     .select({ id: jointChannelServers.localChannelId })
     .from(jointChannelServers)
@@ -385,7 +405,7 @@ export async function resolveJointHumanEntrySql(
     tx,
   );
   const sourceExitJoints = sourceExitJointIds(scopes.values());
-  return (channelId: SQLWrapper, userId: SQLWrapper) => sql<boolean>`EXISTS (
+  const predicate = (channelId: SQLWrapper, userId: SQLWrapper) => sql<boolean>`EXISTS (
     SELECT 1 FROM joint_channel_servers jhp
     JOIN joint_channels jhj ON jhj.id=jhp.joint_channel_id AND jhj.status='active'
     JOIN channels jhc ON jhc.id=jhp.local_channel_id AND jhc.server_id=jhp.server_id AND jhc.type='joint' AND jhc.deleted_at IS NULL
@@ -396,6 +416,30 @@ export async function resolveJointHumanEntrySql(
       AND NOT (${jointMembershipRemovalPendingSql(sql`jhp.joint_channel_id`, "user", userId)})
       AND EXISTS (SELECT 1 FROM joint_channel_members jhm WHERE jhm.joint_channel_id=jhp.joint_channel_id AND jhm.user_id=${userId})${jointSourceExitGateSql(sourceExitJoints, sql`jhp.joint_channel_id`, userId)}
   )`;
+  return Object.assign(predicate, { localChannelIds: projections.map((row) => row.id) });
+}
+
+/**
+ * The local joint copies in `input`'s scope that person `userId` enters
+ * (resolveJointHumanEntrySql, evaluated in a statement of its own), as ids.
+ * For a read whose rows only ask "is this copy one of the person's": it can
+ * test `id = ANY(ids)` (or `false` for none) instead of inlining the
+ * multi-table EXISTS, which on a large statement costs more to plan than to
+ * run. Read on `tx`, so it describes the moment of this statement, not of the
+ * caller's later one.
+ */
+export async function resolveJointHumanEntryChannelIds(
+  input: Parameters<typeof resolveJointHumanEntrySql>[0],
+  userId: string,
+  tx: DatabaseExecutor = getDb(),
+): Promise<string[]> {
+  const entry = await resolveJointHumanEntrySql(input, tx);
+  if (entry.localChannelIds.length === 0) return [];
+  const rows = await tx.execute<{ id: string }>(sql`
+    SELECT ids.id::text AS id
+    FROM unnest(${sql.param([...new Set(entry.localChannelIds)])}::uuid[]) AS ids(id)
+    WHERE ${entry(sql`ids.id`, sql`${userId}::uuid`)}`);
+  return rows.rows.map((row) => row.id);
 }
 
 /** Internal delivery audience, per current local entry. Do not publish this
@@ -406,9 +450,6 @@ export async function getJointHumanDeliveryRows(
 ) {
   if (!localChannelIds.length) return [];
   const allowed = await resolveJointHumanEntrySql({ localChannelIds }, tx);
-  const { users, servers, serverMembers, channelHumans } = await import(
-    "../db/schema"
-  );
   const rows = await tx
     .select({
       channelId: channels.id,

@@ -17,13 +17,13 @@ import { useServerStore } from "../src/store/serverStore";
 import type { Server } from "../src/store/serverStore";
 import { TestIntlProvider } from "./helpers/intl";
 
-// "Who can use it" on an installed App's detail (#proj-apps:#102): the range (All agents /
-// Selected agents) asks to confirm in both directions; the detail keeps a summary of who can use
-// it and "Choose agents" in one card with the range (#wg-apps-ux:#20), whose dialog holds one switch per agent that acts at
-// once (off offers Undo); the agents' sign-in requests come first with Approve / Deny, and up to
-// three of them stay on the detail; a member sees only the agents they created (an owner/admin's
-// off disabled, its request without buttons), and an App built here has the server vouch (on
-// asks as All agents does) in place of the range. Then the install confirmation's choice,
+// "Who can use it" on an installed App's detail (#proj-apps:#102): one card (App detail v6) says
+// who can use it ("All agents" / "N agents"), that each signs in as itself, their faces, and, for
+// an owner or admin, Edit, whose dialog holds the range (All agents / Selected agents, asked to
+// confirm in both directions; cindyz 2026-11-30, out of the card) and one switch per agent that
+// acts at once (off offers Undo); the agents' sign-in requests come first with Approve / Deny, and
+// up to three of them stay on the detail; a member reads the card alone (no Edit), and an App built
+// here has the server vouch (on asks as All agents does) in place of the range. Then the install confirmation's choice,
 // preselected as the App suggests.
 
 const originalApi = { get: api.get, post: api.post, put: api.put };
@@ -133,7 +133,7 @@ function renderAccess(access: AppAgentAccess, { record = THIRD_PARTY, onChanged 
 /** The "Choose agents" dialog, where the agent list is. */
 const listDialog = () => screen.getByTestId("agent-access-dialog");
 async function openList(): Promise<HTMLElement> {
-  fireEvent.click(screen.getByRole("button", { name: "Choose agents" }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit who can use Tracker" }));
   return await screen.findByTestId("agent-access-dialog");
 }
 const rowOf = (agentId: string) => within(listDialog()).getByTestId(`agent-access-row-${agentId}`);
@@ -141,10 +141,14 @@ const switchOf = (agentId: string) => within(rowOf(agentId)).getByRole("switch")
 const rowOrder = () => within(listDialog()).getAllByTestId(/^agent-access-row-/u).map((row) => row.getAttribute("data-testid")?.replace("agent-access-row-", ""));
 /** A sign-in request kept on the detail, outside the dialog. */
 const pendingRowOf = (agentId: string) => within(screen.getByTestId("agent-access-pending")).getByTestId(`agent-access-row-${agentId}`);
+/** The card: who can use it (its title), and the line under it (an owner or admin: who is turned off). */
 const summaryText = () => ({
-  headline: screen.getByTestId("agent-access-summary-headline").textContent,
-  detail: screen.queryByTestId("agent-access-summary-detail")?.textContent ?? null,
+  headline: screen.getByTestId("agent-access-card-title").textContent,
+  detail: screen.queryByTestId("agent-access-card-detail")?.textContent ?? null,
 });
+const faceCount = () => screen.queryByTestId("agent-access-card-faces")?.querySelectorAll("[data-face-key]").length ?? 0;
+/** The range change's confirmation, over the agents' dialog. */
+const changeConfirm = () => screen.getByTestId("agent-access-change-confirm-button").closest<HTMLElement>("[role='dialog'], [role='alertdialog']")!;
 
 afterEach(() => {
   cleanup();
@@ -166,17 +170,19 @@ test("an admin on All agents: every agent in member order, how many are on, and 
       { agentId: "rook", at: daysAgo(3), byAdmin: false, byUserId: "gone-user" },
     ],
   }));
-  const scope = screen.getByTestId("agent-access-scope");
-  assert.match(scope.textContent ?? "", /Available to/u);
-  // One card: the range, then what it means for the agents (no sentence of its own above the switch).
-  assert.equal(scope.textContent, "Available toAll agentsSelected agents");
-  assert.ok(within(screen.getByTestId("agent-access-card")).getByTestId("agent-access-summary"));
-  assert.equal(within(scope).getByRole("radio", { name: "All agents" }).getAttribute("aria-checked"), "true");
-  // The detail sums it up; the list is in the dialog.
-  assert.deepEqual(summaryText(), { headline: "6 agents, new ones too.", detail: "Turned off for 2: Pika and Rook" });
-  assert.equal(screen.getByTestId("agent-access-summary").getAttribute("data-kind"), "all");
+  // One card (App detail v6): who can use it, each as itself, the faces of those who can, and Edit.
+  const card = screen.getByTestId("agent-access-card");
+  assert.equal(card.getAttribute("data-reach"), "all");
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: "Turned off for 2: Pika and Rook" });
+  assert.match(card.textContent ?? "", /Each signs in as itself/u);
+  assert.equal(faceCount(), 4, "the first four that can use it");
+  // The range and the list are behind Edit.
+  assert.ok(screen.queryByTestId("agent-access-scope") === null, "no range on the detail");
   assert.equal(screen.queryAllByTestId(/^agent-access-row-/u).length, 0, "no agent rows on the detail");
   const dialog = await openList();
+  const scope = within(dialog).getByTestId("agent-access-scope");
+  assert.equal(scope.textContent, "Available toAll agentsSelected agents");
+  assert.equal(within(scope).getByRole("radio", { name: "All agents" }).getAttribute("aria-checked"), "true");
   assert.ok(within(dialog).getByRole("heading", { name: "Choose agents for Tracker" }));
   assert.equal(within(dialog).getByTestId("agent-access-count").textContent, "4 of 6 on");
   assert.deepEqual(rowOrder(), ["scout", "atlas", "bugen", "mira", "pika", "rook"]);
@@ -202,8 +208,10 @@ test("All → Selected agents asks first, naming who turns off and who stays on;
   const calls = serve({ previews: { selected: { mode: "selected", turningOff: ["bugen", "mira"], stayingOn: ["scout"], turningOn: [], stayingOff: [] } } });
   const changed: string[] = [];
   renderAccess(everySwitch({ allAgents: true, mode: "all", agentIds: ["scout", "bugen", "mira"], exceptAgentIds: [] }), { onChanged: () => changed.push("load") });
-  fireEvent.click(screen.getByRole("radio", { name: "Selected agents" }));
-  const dialog = await screen.findByRole("dialog");
+  // The range is in Edit's dialog.
+  const agents = await openList();
+  fireEvent.click(within(agents).getByRole("radio", { name: "Selected agents" }));
+  const dialog = await waitFor(changeConfirm);
   assert.ok(within(dialog).getByText("Turn off Tracker for 2 agents?"));
   assert.ok(within(dialog).getByText("Only selected agents will be able to use it. New agents start off."));
   const changing = within(dialog).getByTestId("agent-access-change-changing");
@@ -216,11 +224,11 @@ test("All → Selected agents asks first, naming who turns off and who stays on;
   const confirm = within(dialog).getByTestId("agent-access-change-confirm-button");
   assert.equal(confirm.textContent, "Turn off for 2 agents");
   assert.equal(confirm.getAttribute("data-variant") ?? confirm.className.match(/warning/u)?.[0], "warning");
-  // Nothing changed until it is confirmed: the control (under the dialog) still shows All agents.
-  assert.equal(screen.getByRole("radio", { name: "All agents", hidden: true }).getAttribute("aria-checked"), "true");
+  // Nothing changed until it is confirmed: the control (under the confirmation) still shows All agents.
+  assert.equal(within(agents).getByRole("radio", { name: "All agents", hidden: true }).getAttribute("aria-checked"), "true");
   assert.deepEqual(calls.puts, []);
   fireEvent.click(confirm);
-  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null, "the dialog closed"));
+  await waitFor(() => assert.ok(screen.queryByTestId("agent-access-change-confirm-button") === null, "the confirmation closed"));
   assert.deepEqual(calls.puts, [{
     url: "/integrations/installs/tracker-install/agent-access",
     body: { mode: "selected", expected: { turningOff: ["bugen", "mira"], stayingOn: ["scout"] } },
@@ -249,9 +257,10 @@ test("Selected → All agents asks too, naming who turns on and who stays off (n
     exceptAgentIds: ["bugen", "mira", "pika"],
     turnedOff: [{ agentId: "pika", at: daysAgo(4), byAdmin: true, byUserId: "mia" }],
   }));
-  assert.deepEqual(summaryText(), { headline: "Scout. New agents start off.", detail: null });
-  fireEvent.click(screen.getByRole("radio", { name: "All agents" }));
-  const dialog = await screen.findByRole("dialog");
+  assert.deepEqual(summaryText(), { headline: "1 agent", detail: null });
+  const agents = await openList();
+  fireEvent.click(within(agents).getByRole("radio", { name: "All agents" }));
+  const dialog = await waitFor(changeConfirm);
   assert.ok(within(dialog).getByText("Turn on Tracker for 1 agent?"));
   assert.ok(within(dialog).getByText("New agents will be able to use it too."));
   const staying = within(dialog).getByTestId("agent-access-change-staying");
@@ -264,14 +273,14 @@ test("Selected → All agents asks too, naming who turns on and who stays off (n
   assert.ok(await within(dialog).findByText("The agents this changes are different now. Check the lists again."));
   assert.ok(within(dialog).getByText("Turn on Tracker for 2 agents?"));
   fireEvent.click(within(dialog).getByTestId("agent-access-change-confirm-button"));
-  await waitFor(() => assert.ok(screen.queryByRole("dialog") === null, "the dialog closed"));
+  await waitFor(() => assert.ok(screen.queryByTestId("agent-access-change-confirm-button") === null, "the confirmation closed"));
   assert.deepEqual(calls.puts.map((put) => put.body), [
     { mode: "all", expected: { turningOn: ["bugen"], stayingOff: ["pika"] } },
     { mode: "all", expected: { turningOn: ["bugen", "mira"], stayingOff: ["pika"] } },
   ]);
 });
 
-test("a member who created agents: the range read-only, only their agents, an admin's off disabled, its request without buttons", async () => {
+test("a member reads the card alone: who can use it and their faces, no Edit; their agent's request still waits on the detail", async () => {
   setViewer("member", "lee");
   serve({ requests: [{ id: "req-mira", agentId: "mira", createdAt: daysAgo(0.01) }, { id: "req-rook", agentId: "rook", createdAt: daysAgo(0.1) }] });
   renderAccess({
@@ -283,43 +292,34 @@ test("a member who created agents: the range read-only, only their agents, an ad
     turnedOff: [{ agentId: "rook", at: daysAgo(2), byAdmin: true }],
     switchableAgentIds: ["atlas", "mira", "rook"],
   });
-  const scope = screen.getByTestId("agent-access-scope");
-  assert.equal(scope.textContent, "Available toSelected agents. An owner or admin chooses.");
-  assert.ok(within(scope).queryByRole("radio") === null, "no control");
-  // The summary: how many of Lee's agents can use it, and which.
-  const summary = screen.getByTestId("agent-access-summary");
-  assert.equal(summary.getAttribute("data-kind"), "yours");
-  assert.deepEqual(summaryText(), { headline: "1 of your 3 agents can use it.", detail: "Atlas" });
-  // Mira's request waits for Lee (its creator): on the detail, with Approve request / Deny request. Rook's, which Lee can't answer, only in the dialog.
+  // The same card as an admin's (cindyz 2026-11-30): read only, no names of who turned agents off.
+  assert.deepEqual(summaryText(), { headline: "2 agents", detail: null });
+  assert.equal(faceCount(), 2);
+  assert.ok(screen.queryByRole("button", { name: "Edit who can use Tracker" }) === null, "no Edit");
+  assert.ok(screen.queryByTestId("agent-access-scope") === null, "no range");
+  // Mira's request waits for Lee (its creator): on the detail, with Approve request / Deny request. Rook's, which Lee can't answer, not at all.
   await waitFor(() => assert.ok(within(pendingRowOf("mira")).getByRole("button", { name: "Approve request" })));
   assert.ok(within(screen.getByTestId("agent-access-pending")).queryByTestId("agent-access-row-rook") === null);
-  const dialog = await openList();
-  assert.ok(within(dialog).getByText("Your agents"));
-  assert.ok(within(dialog).queryByTestId("agent-access-count") === null);
-  // Requests first, then the rest in member order; only Lee's agents.
-  assert.deepEqual(rowOrder(), ["mira", "rook", "atlas"]);
-  assert.equal(within(dialog).getByTestId("agent-access-others").textContent, "An owner or admin chooses for the other 3 agents.");
-  assert.ok(within(rowOf("mira")).getByRole("button", { name: "Approve request" }));
-  assert.match(within(rowOf("mira")).getByTestId("agent-access-asked").textContent ?? "", /^Asked to sign in · /u);
-  // Rook: an admin turned it off; why, then its request, with no buttons (that says who can).
-  assert.ok(within(rowOf("rook")).queryByRole("button") === null);
-  assert.match(within(rowOf("rook")).getByTestId("agent-access-reason").textContent ?? "", /^Turned off by an admin · \S/u);
-  assert.match(within(rowOf("rook")).getByTestId("agent-access-asked").textContent ?? "", /^Asked to sign in · \S+/u);
-  assert.doesNotMatch(rowOf("rook").textContent ?? "", /only an owner or admin/u);
-  assert.equal(switchOf("atlas").getAttribute("aria-checked"), "true");
+  assert.ok(screen.queryByTestId("agent-access-dialog") === null);
 });
 
-test("a member's agent an admin turned off, with no request: disabled, Turned off by an admin and the date", async () => {
+test("a member with more than three requests to answer: all of them on the detail, as there is no dialog to hold the rest", async () => {
+  setViewer("member", "lee");
+  const mine = ["atlas", "mira", "rook", "scout"];
+  serve({ requests: mine.map((agentId, index) => ({ id: `req-${agentId}`, agentId, createdAt: daysAgo(0.01 * (index + 1)) })) });
+  renderAccess({ allAgents: false, mode: "selected", agentIds: [], exceptAgentIds: AGENTS.map((item) => item.id), switchableAgentIds: mine });
+  const pending = await screen.findByTestId("agent-access-pending");
+  await waitFor(() => assert.equal(within(pending).getAllByTestId(/^agent-access-row-/u).length, 4));
+  assert.ok(within(pending).queryByTestId("agent-access-more-waiting") === null, "no row that opens a dialog they don't have");
+});
+
+test("a member with no agent of theirs reads who can use it too (staging was right; cindyz 2026-11-30)", async () => {
   setViewer("member", "lee");
   serve();
-  renderAccess({ allAgents: false, mode: "all", agentIds: ["atlas"], exceptAgentIds: ["rook"], turnedOff: [{ agentId: "rook", at: daysAgo(2), byAdmin: true }], switchableAgentIds: ["atlas", "rook"] });
-  assert.equal(screen.getByTestId("agent-access-scope").textContent, "Available toAll agents. An owner or admin chooses.");
-  assert.deepEqual(summaryText(), { headline: "1 of your 2 agents can use it.", detail: "Turned off for 1: Rook" });
-  await openList();
-  const rook = rowOf("rook");
-  assert.equal(rook.getAttribute("aria-disabled"), "true");
-  assert.match(within(rook).getByTestId("agent-access-reason").textContent ?? "", /^Turned off by an admin · \S/u);
-  assert.ok(switchOf("rook").hasAttribute("data-disabled") || switchOf("rook").getAttribute("aria-disabled") === "true");
+  renderAccess({ allAgents: true, mode: "all", agentIds: AGENTS.map((item) => item.id), exceptAgentIds: [], switchableAgentIds: [] });
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: null });
+  assert.equal(faceCount(), 4);
+  assert.ok(screen.queryByRole("button", { name: "Edit who can use Tracker" }) === null, "no Edit");
 });
 
 test("an admin answers a sign-in request: Approve (remembered) and Deny", async () => {
@@ -381,7 +381,7 @@ test("a switch acts at once; turning one off offers Undo, which turns it back on
   const toasts: Array<{ title: string; action?: string; undo?: () => void }> = [];
   setToastManager({ add: (toast) => { toasts.push({ title: toast.title, action: toast.actionProps?.children, undo: toast.actionProps?.onClick }); return `t-${toasts.length}`; } });
   const { calls } = renderLive({ allAgents: true, mode: "all", agentIds: ["scout", "atlas"], exceptAgentIds: [] });
-  assert.deepEqual(summaryText(), { headline: "2 agents, new ones too.", detail: null });
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: null });
   await openList();
   fireEvent.click(switchOf("atlas"));
   await waitFor(() => assert.deepEqual(calls.puts, [{ url: "/integrations/agents/atlas/apps/tracker", body: { enabled: false } }]));
@@ -389,19 +389,19 @@ test("a switch acts at once; turning one off offers Undo, which turns it back on
   await waitFor(() => assert.equal(switchOf("atlas").getAttribute("aria-checked"), "false"));
   assert.deepEqual(toasts.map((toast) => [toast.title, toast.action]), [["Turned off Tracker for Atlas", "Undo"]]);
   // The summary behind the dialog follows the switch.
-  assert.deepEqual(summaryText(), { headline: "2 agents, new ones too.", detail: "Turned off for 1: Atlas" });
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: "Turned off for 1: Atlas" });
   // It keeps its place.
   assert.deepEqual(rowOrder(), ["scout", "atlas"]);
   act(() => toasts[0]!.undo!());
   await waitFor(() => assert.deepEqual(calls.puts.at(-1), { url: "/integrations/agents/atlas/apps/tracker", body: { enabled: true } }));
   await waitFor(() => assert.equal(switchOf("atlas").getAttribute("aria-checked"), "true"));
   assert.equal(toasts.length, 1, "turning it back on offers nothing");
-  // No footer: × closes it, and focus goes back to Choose agents.
+  // No footer: × closes it, and focus goes back to Edit.
   assert.ok(within(listDialog()).queryByRole("button", { name: "Done" }) === null);
   fireEvent.click(within(listDialog()).getByRole("button", { name: "Close" }));
   await waitFor(() => assert.ok(screen.queryByTestId("agent-access-dialog") === null));
-  await waitFor(() => assert.ok(document.activeElement === screen.getByRole("button", { name: "Choose agents" }), "focus back on Choose agents"));
-  assert.deepEqual(summaryText(), { headline: "2 agents, new ones too.", detail: null });
+  await waitFor(() => assert.ok(document.activeElement === screen.getByRole("button", { name: "Edit who can use Tracker" }), "focus back on Edit"));
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: null });
 });
 
 test("an App built here: the server vouch in place of the range; on asks as All agents does, off acts at once", async () => {
@@ -411,15 +411,17 @@ test("an App built here: the server vouch in place of the range; on asks as All 
     everySwitch({ allAgents: false, agentIds: ["scout"], exceptAgentIds: ["atlas", "pika"], turnedOff: [{ agentId: "pika", at: daysAgo(1), byAdmin: true, byUserId: "mia" }] }),
     { record: { appType: "server_local", installationId: "own-install", serverVouched: false } },
   );
-  assert.ok(screen.queryByTestId("agent-access-scope") === null, "no Available to");
-  const vouch = screen.getByTestId("connected-app-server-vouch");
-  assert.equal(vouch.textContent, "All agents on this server can use itNo approval needed for each agent.");
   // Without the vouch it reads as Selected agents: the agents that are on.
-  assert.equal(screen.getByTestId("agent-access-summary").getAttribute("data-kind"), "selected");
-  assert.deepEqual(summaryText(), { headline: "Scout. New agents start off.", detail: null });
-  assert.equal(screen.getByTestId("agent-access-summary-faces").querySelectorAll("[data-face-key]").length, 1);
+  assert.equal(screen.getByTestId("agent-access-card").getAttribute("data-reach"), "selected");
+  assert.deepEqual(summaryText(), { headline: "1 agent", detail: null });
+  assert.equal(faceCount(), 1);
+  // The vouch is in Edit's dialog, in place of the range.
+  const agents = await openList();
+  assert.ok(within(agents).queryByTestId("agent-access-scope") === null, "no Available to");
+  const vouch = within(agents).getByTestId("connected-app-server-vouch");
+  assert.equal(vouch.textContent, "All agents on this server can use it");
   fireEvent.click(within(vouch).getByRole("switch"));
-  const dialog = await screen.findByRole("dialog");
+  const dialog = await waitFor(changeConfirm);
   assert.ok(within(dialog).getByText("Turn on Tracker for 1 agent?"));
   // What the vouch means beyond the agents is said here, not on the row.
   assert.ok(within(dialog).getByText("New agents will be able to use it too. It keeps working if whoever made it leaves or stops being an admin. Turning it off later only stops new access."));
@@ -432,20 +434,21 @@ test("an App built here: the server vouch in place of the range; on asks as All 
 
   renderAccess(everySwitch({ allAgents: true, agentIds: ["scout"], exceptAgentIds: [] }), { record: { appType: "server_local", installationId: "own-install", serverVouched: true } });
   // With the vouch it reads as All agents.
-  assert.deepEqual(summaryText(), { headline: "1 agent, new ones too.", detail: null });
-  fireEvent.click(within(screen.getByTestId("connected-app-server-vouch")).getByRole("switch"));
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: null });
+  fireEvent.click(within(within(await openList()).getByTestId("connected-app-server-vouch")).getByRole("switch"));
   await waitFor(() => assert.deepEqual(calls.puts.at(-1), { url: "/integrations/clients/tracker/server-vouch", body: { vouched: false } }));
-  assert.ok(screen.queryByRole("dialog") === null);
+  assert.ok(screen.queryByTestId("agent-access-change-confirm-button") === null, "off asks nothing");
 });
 
-test("no agents yet: the range stays, and the list says so", async () => {
+test("no agents yet: the card says so, and Edit still has the range", async () => {
   setViewer("owner", "mia");
   serve();
   renderAccess({ allAgents: true, mode: "all", agentIds: [], exceptAgentIds: [] });
   assert.ok(within(screen.getByTestId("agent-access-card")).getByTestId("agent-access-no-agents"), "in the card");
   assert.equal(screen.getByTestId("agent-access-no-agents").textContent, "No agents in Acme Studio yet.");
-  assert.ok(screen.queryByTestId("agent-access-summary") === null);
-  assert.ok(screen.queryByRole("button", { name: "Choose agents" }) === null, "nothing to choose");
+  assert.equal(faceCount(), 0);
+  const dialog = await openList();
+  assert.ok(within(dialog).getByTestId("agent-access-scope"), "the range, with no agent to switch");
 });
 
 test("from nine agents the list has a search", async () => {
@@ -574,18 +577,13 @@ test("two switches flipped at once: an earlier refresh, read before the second w
   assert.equal(switchOf("atlas").getAttribute("aria-checked"), "false");
 });
 
-test("a member's switches are the server's switchableAgentIds, not who the agent store says created them", async () => {
+test("a member never gets a switch on the detail, even for agents the server lets them switch (cindyz 2026-11-30)", async () => {
   setViewer("member", "lee");
-  const calls = serve();
-  // Scout is Mia's but the server lets Lee switch it; Mira and Rook are Lee's but the server doesn't.
+  serve();
   renderAccess({ allAgents: true, mode: "all", agentIds: AGENTS.map((item) => item.id), exceptAgentIds: [], switchableAgentIds: ["scout", "atlas"] });
-  assert.deepEqual(summaryText(), { headline: "2 of your 2 agents can use it.", detail: null });
-  await openList();
-  assert.deepEqual(rowOrder(), ["scout", "atlas"]);
-  assert.equal(within(listDialog()).getByTestId("agent-access-others").textContent, "An owner or admin chooses for the other 4 agents.");
-  assert.ok(!switchOf("scout").hasAttribute("data-disabled") && switchOf("scout").getAttribute("aria-disabled") !== "true");
-  fireEvent.click(switchOf("scout"));
-  await waitFor(() => assert.deepEqual(calls.puts, [{ url: "/integrations/agents/scout/apps/tracker", body: { enabled: false } }]));
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: null });
+  assert.ok(screen.queryByRole("button", { name: "Edit who can use Tracker" }) === null);
+  assert.ok(screen.queryByRole("switch") === null);
 });
 
 test("an owner or admin sees every agent, and a switch the server doesn't list for them is disabled, its request unanswerable", async () => {
@@ -638,29 +636,29 @@ test("a switch doesn't read the overview again: off drops that agent's request, 
   assert.equal(overviewReads(), 1, "no switch read the overview");
 });
 
-test("Selected agents: the faces and names of the agents that are on, the first few then how many more; none on says so", async () => {
+test("Selected agents: how many are on and the first faces; none on says so", async () => {
   setViewer("owner", "mia");
   serve();
   renderAccess(everySwitch({ allAgents: false, mode: "selected", agentIds: ["scout", "atlas", "bugen", "mira", "pika"], exceptAgentIds: ["rook"] }));
-  assert.equal(screen.getByTestId("agent-access-summary").getAttribute("data-kind"), "selected");
-  assert.deepEqual(summaryText(), { headline: "Scout, Atlas and 3 more. New agents start off.", detail: null });
-  assert.equal(screen.getByTestId("agent-access-summary-faces").querySelectorAll("[data-face-key]").length, 3, "three faces");
+  assert.equal(screen.getByTestId("agent-access-card").getAttribute("data-reach"), "selected");
+  assert.deepEqual(summaryText(), { headline: "5 agents", detail: null });
+  assert.equal(faceCount(), 4, "four faces");
   cleanup();
 
   renderAccess(everySwitch({ allAgents: false, mode: "selected", agentIds: [], exceptAgentIds: ["scout", "atlas"] }));
-  assert.deepEqual(summaryText(), { headline: "No agents turned on yet. New agents start off.", detail: null });
-  assert.ok(screen.queryByTestId("agent-access-summary-faces") === null);
-  assert.ok(screen.getByRole("button", { name: "Choose agents" }));
+  assert.deepEqual(summaryText(), { headline: "No agents", detail: null });
+  assert.equal(faceCount(), 0);
+  assert.ok(screen.getByRole("button", { name: "Edit who can use Tracker" }));
 });
 
-test("with thirty agents the detail draws no agent row: the summary names the first few, the dialog holds them all", async () => {
+test("with thirty agents the detail draws no agent row: the card names the first few turned off, the dialog holds them all", async () => {
   setViewer("owner", "mia");
   serve();
   const many = Array.from({ length: 30 }, (_, index) => agent(`a${index}`, `Agent${index}`, "mia", index + 1));
   useAgentStore.setState({ agents: many } as never);
   const ids = many.map((item) => item.id);
   renderAccess(everySwitch({ allAgents: false, mode: "all", agentIds: ids.slice(4), exceptAgentIds: ids.slice(0, 4) }));
-  assert.deepEqual(summaryText(), { headline: "30 agents, new ones too.", detail: "Turned off for 4: Agent0, Agent1 and 2 more" });
+  assert.deepEqual(summaryText(), { headline: "Every agent", detail: "Turned off for 4: Agent0, Agent1 and 2 more" });
   assert.equal(screen.queryAllByTestId(/^agent-access-row-/u).length, 0);
   assert.ok(screen.queryByTestId("agent-access-search") === null);
   const dialog = await openList();
@@ -680,9 +678,9 @@ test("more than three sign-in requests: three wait on the detail, the rest open 
   fireEvent.click(more);
   const dialog = await screen.findByTestId("agent-access-dialog");
   assert.equal(within(dialog).getAllByTestId(/^agent-access-row-/u).filter((row) => row.getAttribute("data-pending") === "").length, 5, "every request is in the dialog");
-  // Closed, focus goes to Choose agents (the row that opened it may be gone once requests are answered).
+  // Closed, focus goes to Edit (the row that opened it may be gone once requests are answered).
   fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-  await waitFor(() => assert.ok(document.activeElement === screen.getByRole("button", { name: "Choose agents" }), "focus on Choose agents"));
+  await waitFor(() => assert.ok(document.activeElement === screen.getByRole("button", { name: "Edit who can use Tracker" }), "focus on Edit"));
 });
 
 test("an App just added for selected agents opens on its list: the dialog", async () => {
@@ -698,18 +696,18 @@ test("an App just added for selected agents opens on its list: the dialog", asyn
 test("the reveal mark is taken once the access is read, even with no agent to show: a later opening doesn't open the dialog", async () => {
   setViewer("owner", "mia");
   serve();
-  // Added for selected agents, but no agent of this server is in the agent store yet: no row, no button.
+  // Added for selected agents, but no agent of this server is in the agent store yet: no row, so the list doesn't open.
   useAgentStore.setState({ agents: [] } as never);
   revealAgentListOnOpen("tracker");
   renderAccess(everySwitch({ allAgents: false, mode: "selected", agentIds: [], exceptAgentIds: ["scout", "atlas"] }));
-  assert.ok(screen.queryByRole("button", { name: "Choose agents" }) === null);
+  assert.ok(screen.queryByTestId("agent-access-dialog") === null);
   await waitFor(() => assert.equal(takeAgentListReveal("tracker"), false, "the mark was taken"));
   cleanup();
 
   // Opened again later, with the agents there: the list stays closed.
   useAgentStore.setState({ agents: AGENTS } as never);
   renderAccess(everySwitch({ allAgents: false, mode: "selected", agentIds: [], exceptAgentIds: ["scout", "atlas"] }));
-  assert.ok(screen.getByRole("button", { name: "Choose agents" }));
+  assert.ok(screen.getByRole("button", { name: "Edit who can use Tracker" }));
   await act(async () => { await Promise.resolve(); });
   assert.ok(screen.queryByTestId("agent-access-dialog") === null);
 });
@@ -726,10 +724,10 @@ test("Undo after the dialog closed with × still turns the agent back on", async
   await waitFor(() => assert.ok(screen.queryByTestId("agent-access-dialog") === null));
   act(() => toasts[0]!.undo!());
   await waitFor(() => assert.deepEqual(calls.puts.at(-1), { url: "/integrations/agents/atlas/apps/tracker", body: { enabled: true } }));
-  await waitFor(() => assert.deepEqual(summaryText(), { headline: "2 agents, new ones too.", detail: null }));
+  await waitFor(() => assert.deepEqual(summaryText(), { headline: "Every agent", detail: null }));
 });
 
-test("the dialog goes with the last row: no agent left to show hides it and its error shows on the detail; it was never closed, so it is back with the rows", async () => {
+test("the dialog stays with the range when the last row goes: no agent left to show, its error still in it; the rows come back into it", async () => {
   setViewer("owner", "mia");
   serve();
   const withAgents = everySwitch({ allAgents: true, mode: "all", agentIds: ["scout", "atlas"], exceptAgentIds: [] });
@@ -745,12 +743,14 @@ test("the dialog goes with the last row: no agent left to show hides it and its 
   fireEvent.click(switchOf("atlas"));
   assert.ok(await within(listDialog()).findByText("Couldn’t change Atlas. Try again."));
   rerender(view(none));
-  await waitFor(() => assert.ok(screen.queryByTestId("agent-access-dialog") === null));
+  // The range is still there to change (App detail v6: it lives in this dialog), with no list under it.
+  await waitFor(() => assert.equal(within(listDialog()).queryAllByTestId(/^agent-access-row-/u).length, 0));
+  assert.ok(within(listDialog()).getByTestId("agent-access-scope"));
+  assert.ok(within(listDialog()).queryByTestId("agent-access-no-match") === null, "no 'no match' without a search");
   assert.equal(screen.getByTestId("agent-access-no-agents").textContent, "No agents in Acme Studio yet.");
-  assert.ok(screen.getByText("Couldn’t change Atlas. Try again."), "the error, on the detail now");
-  // A read that brings the rows back (a reload's blip) brings back the dialog no one closed.
+  assert.ok(within(listDialog()).getByText("Couldn’t change Atlas. Try again."), "the error, still in the dialog");
   rerender(view(withAgents));
-  assert.ok(await screen.findByTestId("agent-access-dialog"));
+  await waitFor(() => assert.equal(within(listDialog()).getAllByTestId(/^agent-access-row-/u).length, 2));
 });
 
 test("a switch that fails says so inside the dialog; closing it leaves the detail without it", async () => {

@@ -4,26 +4,11 @@ import type { IntlShape } from "react-intl";
 import { useIntl } from "react-intl";
 import { formatRuntimeLabelWithStatus } from "../../../utils/runtimeAvailabilityLabel";
 import { useRuntimeDeprecatedHere } from "../../../hooks/useServerRuntimeCatalog";
-import { SquareTerminal } from "lucide-react";
 import { Skeleton, Status } from "@botiverse/raft-ui";
 import { Meter, MeterIndicator, MeterTrack } from "@botiverse/raft-ui/wip";
 import { clearClockTimeout, currentTimeMs, getRuntimeDisplayName, setClockTimeout } from "@botiverse/raft-shared";
-// OAR's runtime marks (LobeHub lobe-icons, MIT; see the package's
-// assets/brands/NOTICE.md). Only the files imported here are bundled. Every
-// mark is drawn as a mask over currentColor, so all of them are one colour,
-// the text's, in either theme.
-import antigravityMark from "@botiverse/oar/assets/brands/antigravity.svg";
-import claudeMark from "@botiverse/oar/assets/brands/claude.svg";
-import codexMark from "@botiverse/oar/assets/brands/codex.svg";
-import cursorMark from "@botiverse/oar/assets/brands/cursor.svg";
-import dshMark from "@botiverse/oar/assets/brands/dsh.svg";
-import grokMark from "@botiverse/oar/assets/brands/grok.svg";
-import kimiMark from "@botiverse/oar/assets/brands/kimi.svg";
-import opencodeMark from "@botiverse/oar/assets/brands/opencode.svg";
-import piMark from "@botiverse/oar/assets/brands/pi.svg";
-import qoderMark from "@botiverse/oar/assets/brands/qoder.svg";
-import qwenMark from "@botiverse/oar/assets/brands/qwen.svg";
 import type { Machine } from "../../../store/machineStore";
+import { RuntimeBrandIcon } from "../../icons/RuntimeBrandIcon";
 import Tooltip from "../../ui/Tooltip";
 import { useDeferredTooltip } from "../../ui/DeferredTooltip";
 import { RuntimeUsageHoverCard } from "../RuntimeAccountUsageChip";
@@ -38,35 +23,9 @@ import { SkeletonTextBar } from "../../ui/Skeleton";
 import { readRackUsageTwoLines } from "./rackUsageLines";
 export { useRackRuntimeUsages } from "./useRackRuntimeUsages";
 
-const RUNTIME_MARKS: Record<string, string> = {
-  claude: claudeMark,
-  codex: codexMark,
-  grok: grokMark,
-  builtin: piMark,
-  antigravity: antigravityMark,
-  "kimi-sdk": kimiMark,
-  kimi: kimiMark,
-  cursor: cursorMark,
-  opencode: opencodeMark,
-  pi: piMark,
-  "pi-sdk": piMark,
-  qwen: qwenMark,
-  qoder: qoderMark,
-  dsh: dshMark,
-};
-
-/** A runtime's mark, 12px, in the text's colour; a terminal for one with none. */
-export function RackRuntimeMark({ runtimeId }: { runtimeId: string }) {
-  const src = RUNTIME_MARKS[runtimeId];
-  if (!src) return <SquareTerminal size={12} aria-hidden="true" className="shrink-0" data-runtime-mark={runtimeId} />;
-  return (
-    <span
-      aria-hidden="true"
-      className="size-3 shrink-0 bg-current mask-contain mask-center mask-no-repeat"
-      style={{ maskImage: `url("${src}")` }}
-      data-runtime-mark={runtimeId}
-    />
-  );
+/** A runtime's mark from `@pika-lab/icons`, 12px unless `className` sizes it, in the text's colour; a terminal for one with none. */
+export function RackRuntimeMark({ runtimeId, className = "size-3" }: { runtimeId: string; className?: string }) {
+  return <RuntimeBrandIcon runtimeId={runtimeId} className={className} data-runtime-mark={runtimeId} />;
 }
 
 /** The column's short name: the catalog name's first word (Claude, Codex, Kimi). */
@@ -387,7 +346,10 @@ function CardLineDash({ cell }: { cell: Exclude<RackRuntimeCell, { kind: "absent
   return <span className={`flex items-center justify-end gap-1 ${VALUE_CLASS} text-foreground-hint`} aria-hidden="true"><AttentionPixel cell={cell} />—</span>;
 }
 
-/** A cell opens the usage card when there is something on it to read: a value, an account needing attention, or a login step. */
+/**
+ * A cell opens the usage card when there is something on it to read or do: a
+ * value, an account needing attention, or a login step.
+ */
 function opensCard(cell: Exclude<RackRuntimeCell, { kind: "absent" }>, step: RackLoginStep | null): boolean {
   return cell.kind === "value" || (cell.kind === "unavailable" && cell.attention !== null) || step !== null;
 }

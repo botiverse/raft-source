@@ -5,7 +5,7 @@
 // source-text scan. The adjudicated #91a / #93 lists are pinned by count so moving a route between them is deliberate.
 //
 // RFC 085 §4.1, the delegable-route registry (Warden reviews every change to it): every human-session route declares
-// `delegable`, the `assistant` routes are exactly the owner-action table's writes, the `card` list is pinned by content
+// `delegable`, the `card` list is pinned by content
 // and each entry is complete, and security-sensitive routes stay `never`, by name (the never-delegable list below) and
 // by keyword and bucket rules.
 import assert from "node:assert/strict";
@@ -111,7 +111,23 @@ test("reverse controls: an unclassified route on a mounted router, a dropped row
 const PINNED_CARD_ROUTES: readonly string[] = [
   "POST /api/agents/:id/start",
   "POST /api/agents/:id/stop",
+  "POST /api/agents/:id/reset",
   "PATCH /api/channels/:id/members/:targetType/:memberId/role",
+  "POST /api/channels/:id/archive",
+  "POST /api/channels/:id/unarchive",
+  "PATCH /api/channels/:id",
+  // channel:set_visibility: the same route as channel:update, held to `visibility` alone (sharesRoute).
+  "PATCH /api/channels/:id (visibility)",
+  "DELETE /api/channels/:id/members/user/:memberId",
+  "DELETE /api/channels/:id/members/agent/:memberId",
+  "DELETE /api/channels/threads/:threadChannelId/followers/agents/:agentId",
+  "PATCH /api/agents/:id",
+  "PATCH /api/tasks/:taskId/assignee",
+  "POST /api/channels",
+  "POST /api/agents",
+  "DELETE /api/agents/:id",
+  "POST /api/channels/:id/members/batch",
+  "POST /api/channels/:id/leave",
 ];
 
 /**
@@ -237,6 +253,8 @@ const NEVER_DELEGABLE: Readonly<Record<string, readonly string[]>> = {
     "PUT /api/mcp/agents/:agentId/assignments",
     "PUT /api/mcp/agents/:agentId/assignments/:mcpServerId",
     "POST /api/mcp/apps/:appId/connections/oauth/start",
+    // The desktop app finishing that sign-in (#proj-desktop:#63): it stores the tokens.
+    "POST /api/mcp/oauth/attempts/:attemptId/complete",
     "DELETE /api/mcp/apps/:appId/connections/:connectionId/oauth",
     "POST /api/mcp/servers/:mcpServerId/oauth/start",
     "DELETE /api/mcp/servers/:mcpServerId/oauth",
@@ -249,12 +267,16 @@ const NEVER_DELEGABLE: Readonly<Record<string, readonly string[]>> = {
     "PUT /api/mcp/connections/:connectionId/agents/:agentId",
     "DELETE /api/mcp/connections/:connectionId/agents/:agentId",
     "DELETE /api/mcp/connections/:connectionId",
+    // #wg-apps-ux:#49 item 4: answering a card that asks one person for their own account.
+    "POST /api/mcp/account-requests/:messageId/use",
+    "POST /api/mcp/account-requests/:messageId/decline",
     "POST /api/agents/:id/connections/:provider",
     "POST /api/agents/:id/connections/:provider/confirm",
     "PUT /api/agents/:id/connections/:provider",
     "DELETE /api/agents/:id/connections/:provider",
     "DELETE /api/agents/:id/connections/:provider/connectors/:connectorId",
     "POST /api/slack-bridge/oauth/start",
+    "POST /api/im-bridges/slack/oauth/start",
   ],
   // A member's server role (PATCH .../members/:memberId), an agent's scopes, and grants that widen what an agent reads.
   "server roles and agent scopes": [
@@ -264,12 +286,12 @@ const NEVER_DELEGABLE: Readonly<Record<string, readonly string[]>> = {
     "DELETE /api/servers/:id/agent-context-view-grants/:grantId",
     "PUT /api/raftbench/readers/:agentId",
   ],
-  // A public server and its search listing, a channel visitors can read (PATCH /api/channels/:id's visitorVisible),
-  // and an Artifact anyone with the link can open (its home made public).
+  // A public server, and an Artifact anyone with the link can open (its home made public).
+  // A channel visitors can read (PATCH /api/channels/:id's visitorVisible) is held by its body instead: the route is
+  // `card` for name and description only (channel:update), its schema takes no other key, and the body backstop
+  // refuses visitorVisible in any card body (Warden, #proj-apps:0d5e5781).
   "making content public on the internet": [
     "PATCH /api/servers/:id/public-visibility",
-    "PATCH /api/servers/:id/public-search",
-    "PATCH /api/channels/:id",
     "POST /api/artifacts/:id/home",
   ],
   // RFC 085 §5: sending external or joint invites exposes a channel (and on conversion its history) outside the
@@ -286,6 +308,9 @@ const NEVER_DELEGABLE: Readonly<Record<string, readonly string[]>> = {
     "POST /api/slack-bridge/provisioning/connect",
     "PUT /api/slack-bridge/provisioning/channel-pairs",
     "POST /api/slack-bridge/provisioning/enable",
+    "POST /api/im-bridges/slack/provisioning/connect",
+    "PUT /api/im-bridges/slack/provisioning/channel-pairs",
+    "POST /api/im-bridges/slack/provisioning/enable",
   ],
   // RFC 085 §5: deleting stays `never` (archiving is the card); a server likewise.
   "deleting a channel or server": [
@@ -335,7 +360,7 @@ const SECURITY_SENSITIVE_RULES: readonly SensitiveRule[] = [
   },
   {
     name: "channel content outside the server",
-    path: /^\/api\/channels\/:\/(external-|joint-|convert-to-joint|connect-my-servers|connect-new-server)|^\/api\/slack-bridge\/(oauth|provisioning\/(connect|enable|channel-pairs))/i,
+    path: /^\/api\/channels\/:\/(external-|joint-|convert-to-joint|connect-my-servers|connect-new-server)|^\/api\/(slack-bridge|im-bridges\/slack)\/(oauth|provisioning\/(connect|enable|channel-pairs))/i,
     reason: /\bfederateChannels\b/,
   },
   { name: "deleting a channel or server", method: "DELETE", path: /^\/api\/(servers|channels)\/:$/, reason: /\bdeleteChannels\b/ },
@@ -360,8 +385,21 @@ const RFC085_FIRST_BATCH: readonly string[] = [
   "DELETE /api/channels/:id/members/agent/:memberId",
   "PATCH /api/channels/:id/members/:targetType/:memberId/role",
   "POST /api/channels/:id/archive",
+  // Added with archive's card as its reversible pair (AppFather, Warden, #proj-apps:0d5e5781).
+  "POST /api/channels/:id/unarchive",
   "POST /api/channels/joint-invites/:inviteId/accept",
   "DELETE /api/channels/threads/:threadChannelId/followers/agents/:agentId",
+  // Added for the personal assistant's management cards (#proj-assistant:#39).
+  "PATCH /api/tasks/:taskId/assignee",
+  // Added for the personal assistant's management cards (#proj-assistant:#39).
+  "POST /api/channels",
+  // Added for the personal assistant's management cards (#proj-assistant:#39).
+  "POST /api/agents",
+  // Added for the personal assistant's management cards (#proj-assistant:#39).
+  "DELETE /api/agents/:id",
+  // Added for the personal assistant's channel management (adding members, leaving).
+  "POST /api/channels/:id/members/batch",
+  "POST /api/channels/:id/leave",
 ];
 
 /** The rules (and never-bucket) that catch a row, by name. */
@@ -443,19 +481,20 @@ function cardProblems(route: string, card: Partial<DelegableCardRoute>, template
     if (sensitive.length > 0) problems.push(`body schema admits ${sensitive.join(",")}`);
   }
   if (!SERVER_CAPABILITY_KEYS.includes(card.permission as ServerCapability)) problems.push("no permission");
+  // An entry sharing a route is keyed `<route> (<what>)`, and the route has an entry of its own.
+  if (card.sharesRoute !== undefined && !route.startsWith(`${card.sharesRoute} (`)) problems.push(`keyed ${route}, not after the route it shares`);
   return problems;
 }
 
 type DelegabilityInput = {
   table: readonly RouteClassification[];
-  ownerActionWrites: readonly string[];
   cardRoutes: Readonly<Record<string, DelegableCardRoute>>;
   /** The summary templates the card entries name (services/delegableSummaryTemplates.ts). */
   templates: Readonly<Record<string, DelegableSummaryTemplate>>;
   neverDelegable: readonly string[];
 };
 
-function checkRouteDelegability({ table, ownerActionWrites, cardRoutes, templates, neverDelegable }: DelegabilityInput) {
+function checkRouteDelegability({ table, cardRoutes, templates, neverDelegable }: DelegabilityInput) {
   const operationNames = Object.values(cardRoutes).map((card) => card.operation?.name).filter((name): name is string => typeof name === "string");
   const rows = new Map(table.map((row) => [row.route, row]));
   const human = table.filter((row) => row.bucket !== "nonHuman");
@@ -466,10 +505,10 @@ function checkRouteDelegability({ table, ownerActionWrites, cardRoutes, template
     undeclared: human.filter((row) => row.delegable === undefined && !declaredBuckets.includes(row.bucket)).map((row) => row.route),
     onNonHuman: table.filter((row) => row.bucket === "nonHuman" && row.delegable !== undefined).map((row) => row.route),
     neverRows: Object.fromEntries(declaredBuckets.map((bucket) => [bucket, human.filter((row) => row.bucket === bucket && isNever(row)).length])),
-    assistantRows: marked("assistant"),
-    ownerActionWrites: [...new Set(ownerActionWrites)].sort(),
     cardRows: marked("card"),
     cardEntries: Object.keys(cardRoutes).sort(),
+    // The routes the entries run: an entry that shares a route (sharesRoute) runs another entry's.
+    cardEntryRoutes: [...new Set(Object.entries(cardRoutes).map(([key, card]) => card.sharesRoute ?? key))].sort(),
     incompleteCards: Object.entries(cardRoutes).flatMap(([route, card]) => cardProblems(route, card, templates).map((problem) => `${route}: ${problem}`)),
     duplicateOperations: operationNames.filter((name, index) => operationNames.indexOf(name) !== index),
     neverListDuplicates: neverDelegable.filter((route, index) => neverDelegable.indexOf(route) !== index),
@@ -480,19 +519,15 @@ function checkRouteDelegability({ table, ownerActionWrites, cardRoutes, template
 }
 
 async function currentDelegability(): Promise<DelegabilityInput> {
-  // Imported in the test, after the capture is installed (like ../app): its import graph is the server's.
-  const { ASSISTANT_OWNER_ACTIONS } = await import("../services/assistantOwnerActions");
   return {
     table: ROUTE_AUTHORITY_CLASSIFICATION,
-    // The table's reads (GET) are outside this write classification; its writes are what `assistant` means.
-    ownerActionWrites: ASSISTANT_OWNER_ACTIONS.filter((action) => action.method !== "GET").map((action) => `${action.method} ${action.path}`),
     cardRoutes: DELEGABLE_CARD_ROUTES,
     templates: DELEGABLE_SUMMARY_TEMPLATES,
     neverDelegable: NEVER_DELEGABLE_ROUTES,
   };
 }
 
-test("RFC 085 delegable: declared for every human-session route; assistant is the owner-action table; card pinned and complete; security-sensitive routes never", async () => {
+test("RFC 085 delegable: declared for every human-session route; card pinned and complete; security-sensitive routes never", async () => {
   const result = checkRouteDelegability(await currentDelegability());
   assert.deepEqual(result.undeclared, [], "human-session routes in a bucket with no DELEGABLE_NEVER_ROWS declaration and no delegable of their own");
   assert.deepEqual(result.onNonHuman, [], "a nonHuman route has no person to act for: no delegable");
@@ -501,9 +536,8 @@ test("RFC 085 delegable: declared for every human-session route; assistant is th
     DELEGABLE_NEVER_ROWS,
     "a human-session route was added, removed or changed delegable: decide whether it is delegable (RFC 085 §4.1), then update DELEGABLE_NEVER_ROWS",
   );
-  assert.deepEqual(result.assistantRows, result.ownerActionWrites, "`assistant` rows must be exactly the writes of the owner-action table (services/assistantOwnerActions.ts)");
   assert.deepEqual(result.cardEntries, [...PINNED_CARD_ROUTES].sort(), "the card list (services/delegableCardRoutes.ts) changed: update PINNED_CARD_ROUTES with Warden's review");
-  assert.deepEqual(result.cardRows, result.cardEntries, "`card` rows and card list entries must be the same routes");
+  assert.deepEqual(result.cardRows, result.cardEntryRoutes, "`card` rows and the routes card list entries run must be the same routes");
   assert.deepEqual(result.incompleteCards, [], "a card route needs a summary template (with its implementation), a body schema, the permission it needs and its operation");
   assert.deepEqual(result.duplicateOperations, [], "two card routes declare the same operation name");
   assert.deepEqual(result.neverListDuplicates, [], "never-delegable routes listed twice");
@@ -520,7 +554,7 @@ test("RFC 085 delegable: declared for every human-session route; assistant is th
   assert.deepEqual(held, [], "RFC 085's planned cards must stay open: a rule or list entry holding one is broader than the RFC");
 });
 
-test("RFC 085 Phase 1 entries: lowering a channel role takes role member and nothing else; start and stop take no body; every param an id", () => {
+test("RFC 085 entries: lowering a channel role takes role member and nothing else; start and stop take no body; restart takes mode restart and nothing else; every param an id", () => {
   const role = DELEGABLE_CARD_ROUTES["PATCH /api/channels/:id/members/:targetType/:memberId/role"]!;
   assert.equal(role.operation.name, "channel:remove_admin");
   assert.ok(role.bodySchema.safeParse({ role: "member" }).success);
@@ -539,11 +573,205 @@ test("RFC 085 Phase 1 entries: lowering a channel role takes role member and not
     assert.equal(entry.bodySchema.safeParse({ reason: "x" }).success, false, route);
     assert.equal(entry.paramsSchema.safeParse({ id: "me" }).success, false, route);
   }
+  // The reset route also resets the session (what a body with no `mode` means) and the workspace: restart only.
+  const restart = DELEGABLE_CARD_ROUTES["POST /api/agents/:id/reset"]!;
+  assert.equal(restart.operation.name, "agent:restart");
+  assert.ok(restart.bodySchema.safeParse({ mode: "restart" }).success);
+  for (const body of [{}, { mode: "session" }, { mode: "full" }, { clearWorkspace: true }, { mode: "restart", clearWorkspace: true }, { mode: "Restart" }, { mode: ["restart"] }]) {
+    assert.equal(restart.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  assert.equal(restart.paramsSchema.safeParse({ id: "me" }).success, false);
+  for (const route of ["POST /api/channels/:id/archive", "POST /api/channels/:id/unarchive"] as const) {
+    const entry = DELEGABLE_CARD_ROUTES[route]!;
+    assert.ok(entry.bodySchema.safeParse({}).success, route);
+    assert.equal(entry.bodySchema.safeParse({ delete: true }).success, false, route);
+    assert.equal(entry.paramsSchema.safeParse({ id: "general" }).success, false, route);
+  }
+  for (const route of ["DELETE /api/channels/:id/members/user/:memberId", "DELETE /api/channels/:id/members/agent/:memberId"] as const) {
+    const entry = DELEGABLE_CARD_ROUTES[route]!;
+    assert.ok(entry.bodySchema.safeParse({}).success, route);
+    for (const body of [{ deleteIfLast: true }, { lastMember: "delete" }, { role: "admin" }]) assert.equal(entry.bodySchema.safeParse(body).success, false, `${route} ${JSON.stringify(body)}`);
+    assert.equal(entry.paramsSchema.safeParse({ id: "8b0f2f4e-5d7a-4c1e-9f3a-2b6c8d0e1f2a", memberId: "alice" }).success, false, route);
+  }
+  // thread:remove_follower: no body; both params ids.
+  const follower = DELEGABLE_CARD_ROUTES["DELETE /api/channels/threads/:threadChannelId/followers/agents/:agentId"]!;
+  assert.ok(follower.bodySchema.safeParse({}).success);
+  for (const body of [{ undoToken: "x" }, { all: true }, { reason: "quiet" }]) assert.equal(follower.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  assert.equal(follower.paramsSchema.safeParse({ threadChannelId: "8b0f2f4e-5d7a-4c1e-9f3a-2b6c8d0e1f2a", agentId: "scout" }).success, false);
+  // agent:update_profile takes a display name and/or a description and nothing else: never the model, runtime, env
+  // vars, a server role, the avatar or an empty body.
+  const profile = DELEGABLE_CARD_ROUTES["PATCH /api/agents/:id"]!;
+  for (const body of [{ displayName: "Builder" }, { description: "" }, { displayName: "Builder", description: "Builds." }]) assert.ok(profile.bodySchema.safeParse(body).success, JSON.stringify(body));
+  for (const body of [
+    {}, { model: "opus" }, { runtime: "codex" }, { runtimeConfig: {} }, { envVars: { A: "b" } }, { serverRole: "admin" }, { avatarUrl: "pixel:1" },
+    { restartMode: "restart" }, { reasoningEffort: "high" }, { displayName: "Builder", serverRole: "member" }, { displayName: "" }, { description: "x".repeat(201) },
+  ]) {
+    assert.equal(profile.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  // task:assign takes the assignee and nothing else: never a reason (an agent's words in the person's name), never
+  // unassigning (null), never a revision.
+  const assign = DELEGABLE_CARD_ROUTES["PATCH /api/tasks/:taskId/assignee"]!;
+  const someone = "8b0f2f4e-5d7a-4c1e-9f3a-2b6c8d0e1f2a";
+  for (const type of ["user", "agent"]) assert.ok(assign.bodySchema.safeParse({ assignee: { type, id: someone } }).success, type);
+  for (const body of [
+    {}, { assignee: null }, { assignee: { type: "user", id: someone }, reason: "please" }, { assignee: { type: "user", id: someone }, expectedRevision: 3 },
+    { assignee: { type: "server", id: someone } }, { assignee: { type: "user", id: "alice" } }, { assignee: { type: "user", id: someone, reason: "x" } },
+  ]) {
+    assert.equal(assign.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  // channel:create takes a public or private channel's name, description and first members: never joint, never an
+  // action card's ids, never anything else; the body backstop refuses a joint visibility besides.
+  const create = DELEGABLE_CARD_ROUTES["POST /api/channels"]!;
+  for (const body of [{ name: "launch", visibility: "public" }, { name: "launch", visibility: "private", description: "Q3", userIds: [someone], agentIds: [someone] }]) {
+    assert.ok(create.bodySchema.safeParse(body).success, JSON.stringify(body));
+  }
+  for (const body of [
+    {}, { name: "launch" }, { name: "launch", visibility: "joint" }, { name: "launch", visibility: "public", actionCardMessageId: someone },
+    { name: "launch", visibility: "public", actionCardConfirmationVersion: 1 }, { name: "launch", visibility: "public", jointInvites: [] },
+    { name: "launch", visibility: "public", userIds: ["alice"] }, { name: "launch", visibility: "public", agentIds: Array(11).fill(someone) },
+    { name: "launch", visibility: "public", description: "x".repeat(201) }, { name: "launch", visibility: "public", visitorVisible: true },
+  ]) {
+    assert.equal(create.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  assert.ok(delegableBodyBackstopKey({ name: "launch", visibility: "joint" }));
+  // agent:create takes a name and a description only: the route's defaults pick the runtime, model and Computer.
+  const newAgent = DELEGABLE_CARD_ROUTES["POST /api/agents"]!;
+  for (const body of [{ name: "scout" }, { name: "scout", description: "Watches." }]) assert.ok(newAgent.bodySchema.safeParse(body).success, JSON.stringify(body));
+  for (const body of [
+    {}, { name: "scout", model: "opus" }, { name: "scout", runtime: "codex" }, { name: "scout", runtimeConfig: {} }, { name: "scout", envVars: { A: "b" } },
+    { name: "scout", machineId: someone }, { name: "scout", external: true }, { name: "scout", provider: "x" }, { name: "scout", hostedModel: "x" },
+    { name: "scout", onboarding: true }, { name: "scout", avatarUrl: "pixel:1" }, { name: "scout", actionCardMessageId: someone }, { name: "scout", description: "x".repeat(201) },
+  ]) {
+    assert.equal(newAgent.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  // agent:archive keeps the workspace: never `delete`, never an empty body (the route's default), never anything else.
+  const archiveAgent = DELEGABLE_CARD_ROUTES["DELETE /api/agents/:id"]!;
+  assert.ok(archiveAgent.bodySchema.safeParse({ workspace: "keep" }).success);
+  for (const body of [{}, { workspace: "delete" }, { workspace: "Keep" }, { workspace: "keep", force: true }, { workspace: ["keep"] }]) {
+    assert.equal(archiveAgent.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  assert.equal(archiveAgent.paramsSchema.safeParse({ id: "me" }).success, false);
   assert.deepEqual(Object.fromEntries(Object.entries(DELEGABLE_CARD_ROUTES).map(([route, entry]) => [route, [entry.operation.name, entry.permission, entry.summaryTemplate]])), {
     "POST /api/agents/:id/start": ["agent:start", "controlAgentRuntime", "agent.start"],
     "POST /api/agents/:id/stop": ["agent:stop", "stopAgents", "agent.stop"],
+    "POST /api/agents/:id/reset": ["agent:restart", "controlAgentRuntime", "agent.restart"],
     "PATCH /api/channels/:id/members/:targetType/:memberId/role": ["channel:remove_admin", "changeChannelMemberRoles", "channel.admin.remove"],
+    "POST /api/channels/:id/archive": ["channel:archive", "archiveChannels", "channel.archive"],
+    "POST /api/channels/:id/unarchive": ["channel:unarchive", "archiveChannels", "channel.unarchive"],
+    "PATCH /api/channels/:id": ["channel:update", "editChannelMetadata", "channel.update"],
+    "PATCH /api/channels/:id (visibility)": ["channel:set_visibility", "changeChannelVisibility", "channel.visibility"],
+    "DELETE /api/channels/:id/members/user/:memberId": ["channel:remove_member", "removeChannelMembers", "channel.member.remove"],
+    "DELETE /api/channels/:id/members/agent/:memberId": ["channel:remove_agent", "removeChannelMembers", "channel.agent.remove"],
+    "DELETE /api/channels/threads/:threadChannelId/followers/agents/:agentId": ["thread:remove_follower", "removeChannelMembers", "thread.follower.remove"],
+    "PATCH /api/agents/:id": ["agent:update_profile", "editAgents", "agent.profile.update"],
+    "PATCH /api/tasks/:taskId/assignee": ["task:assign", "assignTasks", "task.assign"],
+    "POST /api/channels": ["channel:create", "createPublicChannels", "channel.create"],
+    "POST /api/agents": ["agent:create", "createAgents", "agent.create"],
+    "DELETE /api/agents/:id": ["agent:archive", "deleteAgents", "agent.archive"],
+    "POST /api/channels/:id/members/batch": ["channel:add_members", "addChannelMembers", "channel.members.add"],
+    "POST /api/channels/:id/leave": ["channel:leave", "joinPublicChannels", "channel.leave"],
   });
+  // channel:update takes a name, a description and/or the pinned Artifact (an id, or null to unpin) and nothing else:
+  // never visitorVisible (making the channel public), visibility (channel:set_visibility's) or an empty body; the
+  // body backstop refuses visitorVisible besides.
+  const update = DELEGABLE_CARD_ROUTES["PATCH /api/channels/:id"]!;
+  for (const body of [{ name: "launch" }, { description: "" }, { name: "launch", description: "Q3" }, { announcement: null }, { announcement: "pt_abc123" }]) {
+    assert.ok(update.bodySchema.safeParse(body).success, JSON.stringify(body));
+  }
+  for (const body of [
+    {}, { visitorVisible: true }, { guestVisible: true }, { visibility: "public" }, { name: "launch", visibility: "private" }, { announcement: "" },
+    { name: "launch", visitorVisible: false }, { description: "x".repeat(201) },
+  ]) {
+    assert.equal(update.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  assert.ok(delegableBodyBackstopKey({ name: "launch", visitorVisible: true }));
+  // channel:set_visibility takes public or private alone, on the same route: never joint, never anything beside it.
+  const visibility = DELEGABLE_CARD_ROUTES["PATCH /api/channels/:id (visibility)"]!;
+  assert.equal(visibility.sharesRoute, "PATCH /api/channels/:id");
+  for (const body of [{ visibility: "public" }, { visibility: "private" }]) assert.ok(visibility.bodySchema.safeParse(body).success, JSON.stringify(body));
+  for (const body of [{}, { visibility: "joint" }, { visibility: "public", name: "launch" }, { visibility: "public", visitorVisible: true }, { visibility: "Public" }]) {
+    assert.equal(visibility.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  // channel:add_members takes user and agent ids, up to ten each, and never another card's ids.
+  const add = DELEGABLE_CARD_ROUTES["POST /api/channels/:id/members/batch"]!;
+  for (const body of [{ userIds: [someone] }, { agentIds: [someone] }, { userIds: [someone], agentIds: [someone] }]) assert.ok(add.bodySchema.safeParse(body).success, JSON.stringify(body));
+  for (const body of [
+    {}, { userIds: [] }, { userIds: ["alice"] }, { agentIds: Array(11).fill(someone) }, { userIds: [someone], actionCardMessageId: someone },
+    { userIds: [someone], actionCardConfirmationVersion: 1 }, { userIds: [someone], role: "admin" },
+  ]) {
+    assert.equal(add.bodySchema.safeParse(body).success, false, JSON.stringify(body));
+  }
+  // channel:leave takes no body.
+  const leave = DELEGABLE_CARD_ROUTES["POST /api/channels/:id/leave"]!;
+  assert.ok(leave.bodySchema.safeParse({}).success);
+  assert.equal(leave.bodySchema.safeParse({ userId: someone }).success, false);
+  // RFC 085 §9: the consequential (C tier) operations, each only ever its own card, never a plan card's step.
+  assert.deepEqual(Object.values(DELEGABLE_CARD_ROUTES).filter((entry) => entry.consequential === true).map((entry) => entry.operation.name).sort(), ["agent:archive", "agent:create", "agent:restart", "channel:set_visibility"]);
+});
+
+test("RFC 085 entries: the refusal codes whose sentence a card shows are pinned per route, and none is a code a route answers with text passed through", () => {
+  // A listed code's sentence reaches everyone who sees the card, people from other servers in a shared channel too
+  // (Tenny, #proj-apps:#67 7a43ddb4): each is a fixed sentence in its route. Changing a list changes this test.
+  assert.deepEqual(Object.fromEntries(Object.entries(DELEGABLE_CARD_ROUTES).map(([route, entry]) => [route, entry.shownRefusalCodes ?? []])), {
+    "POST /api/agents/:id/start": [
+      "agent_not_found", "insufficient_role", "external_agent_lifecycle_unsupported",
+      "machine_unassigned", "computer_access_revoked", "computer_version_unsupported",
+    ],
+    "POST /api/agents/:id/stop": ["agent_not_found", "insufficient_role", "external_agent_lifecycle_unsupported"],
+    "POST /api/agents/:id/reset": ["agent_not_found", "insufficient_role", "external_agent_lifecycle_unsupported"],
+    "PATCH /api/channels/:id/members/:targetType/:memberId/role": [
+      "channel_not_found", "channel_capability_required", "protected_server_role", "unsupported_channel_shape",
+      "channel_archived", "channel_member_required", "channel_admin_self_demote_forbidden",
+    ],
+    "POST /api/channels/:id/archive": ["channel_not_found", "channel_archive_forbidden"],
+    "POST /api/channels/:id/unarchive": ["channel_not_found", "channel_unarchive_unsupported", "channel_unarchive_forbidden", "joint_cleanup_pending"],
+    "PATCH /api/channels/:id": [
+      "channel_not_found", "channel_archived", "channel_metadata_edit_forbidden", "channel_update_capability_required",
+      "channel_name_invalid", "channel_description_invalid",
+    ],
+    "PATCH /api/channels/:id (visibility)": [
+      "channel_not_found", "channel_archived", "channel_visibility_change_forbidden", "channel_visibility_invalid", "channel_membership_required",
+      "all_channel_visibility_managed_separately",
+    ],
+    "DELETE /api/channels/:id/members/user/:memberId": [
+      "channel_not_found", "channel_human_remove_forbidden", "channel_archived", "channel_member_remove_capability_required", "all_channel_membership_fixed",
+      "last_member_deletes_channel",
+    ],
+    "DELETE /api/channels/:id/members/agent/:memberId": [
+      "channel_not_found", "channel_agent_remove_forbidden", "channel_archived", "channel_member_remove_capability_required", "all_channel_membership_fixed",
+      "last_member_deletes_channel",
+    ],
+    "DELETE /api/channels/threads/:threadChannelId/followers/agents/:agentId": [
+      "thread_follower_ids_invalid", "thread_not_found", "thread_follower_manage_forbidden", "agent_follower_not_found", "thread_follower_other_server_forbidden",
+    ],
+    "PATCH /api/agents/:id": ["agent_not_found", "insufficient_role", "profile_description_invalid"],
+    "PATCH /api/tasks/:taskId/assignee": [
+      "task_not_found", "channel_deleted_terminal_only", "joint_task_read_only", "channel_archived", "task_assign_forbidden",
+      "assignee_required", "assignee_invalid", "task_done", "task_channel_unavailable", "assignee_not_found", "assignee_not_member",
+    ],
+    "POST /api/channels": [
+      "channel_create_forbidden", "channel_visibility_invalid", "channel_name_invalid", "channel_name_reserved", "channel_description_invalid",
+      "agent_not_in_server", "user_not_in_server", "guest_other_channel",
+    ],
+    "POST /api/agents": ["agent_create_forbidden"],
+    "DELETE /api/agents/:id": [
+      "agent_not_found", "insufficient_role", "app_bot_lifecycle_managed", "archive_workspace_choice_invalid", "archive_workspace_unavailable",
+      "archive_migration_active",
+    ],
+    "POST /api/channels/:id/members/batch": ["channel_not_found", "channel_archived", "channel_member_add_forbidden", "empty_member_batch", "invalid_member_batch"],
+    "POST /api/channels/:id/leave": ["channel_not_found", "channel_type_not_leavable", "channel_archived", "thread_membership", "all_channel_membership_fixed", "last_member_deletes_channel"],
+  });
+  // PATCH /api/channels/:id's catch path answers channel_update_forbidden with the service error's own message.
+  assert.ok(!(DELEGABLE_CARD_ROUTES["PATCH /api/channels/:id"].shownRefusalCodes ?? []).includes("channel_update_forbidden"));
+  // POST /api/channels/:id/archive's catch path answers channel_archive_unsupported with the service error's own message.
+  assert.ok(!(DELEGABLE_CARD_ROUTES["POST /api/channels/:id/archive"].shownRefusalCodes ?? []).includes("channel_archive_unsupported"));
+  // POST /api/agents/:id/start answers these with text it doesn't fix: its catch-all passes the failing layer's
+  // `err.message` through (machine_offline and the runtime upgrade errors), and the others carry an error's own
+  // message or the agent's runtime. Never listed.
+  const start = DELEGABLE_CARD_ROUTES["POST /api/agents/:id/start"].shownRefusalCodes ?? [];
+  for (const code of ["machine_offline", "upgrade_required", "builtin_provider_missing", "codex_access_upgrade_required", "builtin_catalog_unavailable", "runtime_retired", "server_membership_revoked"]) {
+    assert.ok(!start.includes(code), code);
+  }
 });
 
 test("RFC 085 delegable reverse controls:a listed or rule-caught route made delegable, an undecided route, stray markings, an incomplete card and a stale list entry all turn red", async () => {
@@ -558,29 +786,25 @@ test("RFC 085 delegable reverse controls:a listed or rule-caught route made dele
   const checkout = check({ table: flip("POST /api/billing/checkout", "card") });
   assert.deepEqual(checkout.neverListDelegable, ["POST /api/billing/checkout"]);
   assert.deepEqual(checkout.sensitiveDelegable, ["POST /api/billing/checkout (payment and seat charges)"]);
-  assert.notDeepEqual(checkout.cardRows, checkout.cardEntries);
-  // A route only a rule holds (the list does not name it) made `assistant`: the rule refuses it, and it is not an owner action.
-  const seatRequest = check({ table: flip("POST /api/actions/seat-requests", "assistant") });
+  assert.notDeepEqual(checkout.cardRows, checkout.cardEntryRoutes);
+  // A route only a rule holds (the list does not name it) made `card`: the rule refuses it.
+  const seatRequest = check({ table: flip("POST /api/actions/seat-requests", "card") });
   assert.deepEqual(seatRequest.neverListDelegable, []);
   assert.deepEqual(seatRequest.sensitiveDelegable, ["POST /api/actions/seat-requests (payment and seat charges)"]);
-  assert.notDeepEqual(seatRequest.assistantRows, seatRequest.ownerActionWrites);
   // A never-bucket route (not listed, no keyword) made `card`.
   assert.deepEqual(
-    check({ table: flip("POST /api/integrations/clients/:clientId/prompt-text/review", "card") }).sensitiveDelegable,
-    ["POST /api/integrations/clients/:clientId/prompt-text/review (bucket integrationLane)", "POST /api/integrations/clients/:clientId/prompt-text/review (OAuth and MCP grants)"],
+    check({ table: flip("PUT /api/integrations/clients/:clientId/prompt-text/confirm", "card") }).sensitiveDelegable,
+    ["PUT /api/integrations/clients/:clientId/prompt-text/confirm (bucket integrationLane)", "PUT /api/integrations/clients/:clientId/prompt-text/confirm (OAuth and MCP grants)"],
   );
-  // A listed route no rule catches (PATCH /api/channels/:id's visitorVisible) is held by the list alone.
-  const channelPatch = check({ table: flip("PATCH /api/channels/:id", "card") });
-  assert.deepEqual(channelPatch.neverListDelegable, ["PATCH /api/channels/:id"]);
-  assert.deepEqual(channelPatch.sensitiveDelegable, []);
+  // A listed route no rule catches is held by the list alone (POST /api/artifacts/:id/home: making an Artifact public).
+  const artifactHome = check({ table: flip("POST /api/artifacts/:id/home", "card") });
+  assert.deepEqual(artifactHome.neverListDelegable, ["POST /api/artifacts/:id/home"]);
 
   // A new human-session route nobody decided: its bucket's `never` count moves.
   const undecided = check({ table: [...input.table, { route: "POST /api/agents/:id/undecided-probe", bucket: "cat3", reason: "control" }] });
   assert.notDeepEqual(undecided.neverRows, DELEGABLE_NEVER_ROWS);
   assert.equal(undecided.neverRows.cat3, DELEGABLE_NEVER_ROWS.cat3 + 1);
-  // An owner action whose row is no longer `assistant`, and a `delegable` on a nonHuman row.
-  const unmarked = check({ table: flip("PUT /api/notification-levels", "never") });
-  assert.notDeepEqual(unmarked.assistantRows, unmarked.ownerActionWrites);
+  // A `delegable` on a nonHuman row.
   assert.deepEqual(check({ table: flip("POST /internal/agent-api/send", "card") }).onNonHuman, ["POST /internal/agent-api/send"]);
 
   // A card entry without its template, schema, permission or operation, and with no `card` row; then a complete one.
@@ -653,18 +877,18 @@ test("RFC 085 delegable reverse controls:a listed or rule-caught route made dele
   } }, templates });
   assert.deepEqual(sensitive.incompleteCards, ["PATCH /api/agents/:id: body schema admits serverRole,envVars"]);
   assert.notDeepEqual(incomplete.cardEntries, [...PINNED_CARD_ROUTES]);
-  assert.notDeepEqual(incomplete.cardRows, incomplete.cardEntries);
+  assert.notDeepEqual(incomplete.cardRows, incomplete.cardEntryRoutes);
   // A complete next entry beside the listed ones (a planned card, RFC 085 §5): its row `card`, its entry whole.
   const complete = check({
-    table: flip("POST /api/agents/:id/reset", "card"),
-    cardRoutes: { ...input.cardRoutes, "POST /api/agents/:id/reset": { summaryTemplate: "agent.start", paramsSchema: z.strictObject({ id: z.uuid() }), bodySchema: z.object({}).strict(), permission: "resetAgentWorkspace", operation: operation("agent:reset") } },
+    table: flip("POST /api/channels/:id/archive", "card"),
+    cardRoutes: { ...input.cardRoutes, "POST /api/channels/:id/archive": { summaryTemplate: "agent.start", paramsSchema: z.strictObject({ id: z.uuid() }), bodySchema: z.object({}).strict(), permission: "archiveChannels", operation: operation("channel:archive") } },
     templates: { ...input.templates, ...templates },
   });
   assert.deepEqual([complete.incompleteCards, complete.sensitiveDelegable, complete.duplicateOperations], [[], [], []]);
-  assert.deepEqual(complete.cardRows, complete.cardEntries);
+  assert.deepEqual(complete.cardRows, complete.cardEntryRoutes);
   // A listed entry whose row lost its `card` marking.
   const unmarkedCard = check({ table: flip("POST /api/agents/:id/stop", "never") });
-  assert.notDeepEqual(unmarkedCard.cardRows, unmarkedCard.cardEntries);
+  assert.notDeepEqual(unmarkedCard.cardRows, unmarkedCard.cardEntryRoutes);
 
   // A list entry whose route was renamed away, and one listed twice.
   const stale = check({ neverDelegable: [...input.neverDelegable, "POST /api/billing/no-such-route", "POST /api/billing/checkout"] });
@@ -673,9 +897,9 @@ test("RFC 085 delegable reverse controls:a listed or rule-caught route made dele
 });
 
 test("RFC 085 runtime backstop: every route the never-delegable list names, in all its classes, is refused by the product's own check, and no planned card is", () => {
-  // The one never-delegable route the backstop can't hold: it sees routes, not bodies, and this one is never
-  // delegable for a body field (visitorVisible). The list holds it (services/delegableRouteBackstop.ts says so).
-  const LIST_ONLY: Readonly<Record<string, string>> = { "PATCH /api/channels/:id": "never for its visitorVisible field; the backstop sees no body" };
+  // Never-delegable routes the backstop can't hold by path: none since PATCH /api/channels/:id became `card` for
+  // name and description only (its visitorVisible is held by the entry's schema and the body backstop, pinned below).
+  const LIST_ONLY: Readonly<Record<string, string>> = {};
   assert.equal(Object.keys(NEVER_DELEGABLE).length, 10, "the classes this assertion covers: all of them");
   for (const route of Object.keys(LIST_ONLY)) assert.ok(NEVER_DELEGABLE_ROUTES.includes(route), `${route} is still on the list`);
   const missed = Object.entries(NEVER_DELEGABLE).flatMap(([name, routes]) => routes

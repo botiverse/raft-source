@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
-  agents, channelAgents, channelConversionJobs, channelConversionPhaseLedger, channelExternalInvites, channelHumans, channels, featureFlagRules, featureFlags,
+  agents, channelAgents, channelConversionJobs, channelConversionPhaseLedger, channelExternalInvites, channelHumans, channels,
   inboxNotificationFacts, jointChannelMembers, jointChannelServers, messages, notificationOutbox, serverMembers, servers as serversTable, threadFollows, users,
 } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
@@ -24,7 +24,6 @@ import {
   readAgentInboxChainRows, readAgentInboxChainTargetSeqs, readAgentInboxChainTotals,
 } from "./channelService";
 import { CHANNEL_CONVERSION_BATCH_SIZE } from "./channelConversionResources";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { addHumanWithMembershipSystemMessage, createMessage } from "./messageService";
 import { createServer as createServerService } from "./serverService";
 import { createAgent } from "./agentService";
@@ -35,11 +34,11 @@ import { startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 import type { ActiveSpan } from "@botiverse/raft-shared";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
 
-// channel_conversion_online_move_v1, step 5: the switch (finishOnlineMoveSwitch)
-// makes the source joint in one small transaction once the mover moved
-// everything, then the cleanup batches (online_switched) remove the cut off
-// people's and agents' leftover state, then done. Lock interleavings and the
-// late writer are in channelConversionOnlineSwitch.realPg.test.ts.
+// The online move, step 5: the switch (finishOnlineMoveSwitch, behind its
+// writer gate: channelConversionOnlineGatedSwitch.test.ts) makes the source
+// joint once the mover moved everything, then the cleanup batches (online_switched) remove the cut off
+// people's and agents' leftover state, then done. Lock interleavings are in
+// channelConversionOnlineSwitch.realPg.test.ts.
 
 const test = createApiTest({ humanActivityMuteFlagDefaultEnabled: true });
 
@@ -70,10 +69,6 @@ async function seed(prefix: string, opts: { type?: "channel" | "private" } = {})
   ]);
   const agent = await createAgent(server.id, `Switch${randomUUID().slice(0, 6)}`, { runtime: "claude", model: "sonnet" });
   const offServerAgent = await createAgent(otherServer.id, `Away${randomUUID().slice(0, 6)}`, { runtime: "claude", model: "sonnet" });
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "switch",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   const channel = await createChannel(server.id, `${prefix}-room-${randomUUID().slice(0, 6)}`, "switch me", opts.type ?? "channel");
   await addHuman(channel.id, owner.id);
   await addHuman(channel.id, member.id);

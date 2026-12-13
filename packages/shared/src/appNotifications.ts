@@ -2,9 +2,33 @@
 // official app's installation write reminder messages into an agent's private
 // `dm:@reminders` conversation. It has no events and is only grantable to apps
 // in the official app registry (enforced server-side).
-export const APP_NOTIFICATION_GROUPS = ["server", "agent", "channel", "computer", "agent_reminder_write"] as const;
+//
+// `server_admins` is a read grant with no events (#proj-apps:#137, Tenny
+// 5b15d531): GET /api/app-installation/members?role=owner,admin lists who
+// holds owner or admin on the installation's Server (`role` and an id only:
+// `sub` for who signed in to the App, else the pairwise `member_ref`).
+// An installation has it only once an admin of that Server approved it (at
+// install or through Approve update); no App is granted it automatically.
+//
+// `bot_tasks` is a write grant with no events (#raft-feature-flag:#50, Tenny
+// 5efb1aba, 1d4bf85b): the App's Bot may create, view and list tasks in
+// channels it has joined, and assign, update the status of, amend, claim and
+// unclaim only the tasks it created there. Any App may
+// declare it; an installation has it only once an admin of that Server
+// approved it (at install or through Approve update), never automatically,
+// so an App installed before it declared the group has to be approved again.
+export const APP_NOTIFICATION_GROUPS = ["server", "agent", "channel", "computer", "agent_reminder_write", "server_admins", "bot_tasks"] as const;
 export const APP_AGENT_REMINDER_WRITE_GROUP = "agent_reminder_write" satisfies AppNotificationGroup;
+export const APP_SERVER_ADMINS_GROUP = "server_admins" satisfies AppNotificationGroup;
+export const APP_BOT_TASKS_GROUP = "bot_tasks" satisfies AppNotificationGroup;
 export type AppNotificationGroup = (typeof APP_NOTIFICATION_GROUPS)[number];
+
+/** The groups that let an App write (not read): a settings row says "Write" for these, "Read" for the rest. */
+export const APP_WRITE_GROUPS: readonly AppNotificationGroup[] = [APP_AGENT_REMINDER_WRITE_GROUP, APP_BOT_TASKS_GROUP];
+
+export function isAppWriteGroup(group: string): boolean {
+  return (APP_WRITE_GROUPS as readonly string[]).includes(group);
+}
 
 export function isAppNotificationGroup(group: string): group is AppNotificationGroup {
   return (APP_NOTIFICATION_GROUPS as readonly string[]).includes(group);

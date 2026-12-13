@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 
 import type { AgentContext } from "../../auth/env";
 import { drainInbox } from "./_inbox";
-import { globalFetchJsonTransport, setJsonTransportForTests } from "../../client";
+import { globalFetchJsonTransport, resetSentRequestsForTests, setJsonTransportForTests } from "../../client";
+import { CliError } from "../../core/errors";
 import { afterEach, beforeEach } from "vitest";
 // These tests stub globalThis.fetch; route the client's JSON transport (node:http
 // in production) through it.
@@ -221,6 +222,41 @@ test("drainInbox: cursor acks pass the previous last_seen_seq until a request re
     ["7", "cursor"],
     ["9", "cursor"],
   ]);
+});
+
+test("drainInbox: a later round over the read budget prints what the rounds before it acknowledged (#triage:#707)", async () => {
+  const cursorEvents = (messages: Array<{ seq: number; content: string }>, lastSeenSeq: number | null) => ({
+    ...agentEvents(messages, true),
+    last_seen_seq: lastSeenSeq,
+    ack_mode: "cursor",
+  });
+  const refusal = {
+    code: "RATE_LIMITED",
+    error: "This agent read this too many times in a minute (limit 1200). Wait 9 seconds, then read again.",
+    retryAfterSeconds: 9,
+    details: { operation: "events", limit: 1200, windowSeconds: 60, retryAfterSeconds: 9 },
+  };
+  resetSentRequestsForTests();
+  const { restore } = installFetchMock([
+    () => jsonResponse(200, cursorEvents([{ seq: 5, content: "a" }], 5)),
+    // Acknowledges seq 5 (since=5) and returns seq 6.
+    () => jsonResponse(200, cursorEvents([{ seq: 6, content: "b" }], 6)),
+    () => jsonResponse(429, refusal),
+    // Nothing acknowledged yet: the first round's refusal is the command's.
+    () => jsonResponse(429, refusal),
+  ]);
+
+  try {
+    const result = await drainInbox(ctx, { block: false });
+    assert.deepEqual(result.messages.map((m) => m.seq), [5, 6]);
+    assert.equal(result.hasMore, true);
+    const error = await drainInbox(ctx, { block: false }).then(() => assert.fail("refused"), (err: unknown) => err);
+    assert.ok(error instanceof CliError, String(error));
+    assert.equal(error.code, "RATE_LIMITED");
+    assert.equal(error.retryable, true);
+  } finally {
+    restore();
+  }
 });
 
 test("drainInbox: a server without cursor acks keeps since=latest", async () => {

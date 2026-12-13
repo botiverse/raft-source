@@ -8,6 +8,8 @@ import SectionEyebrow from "../ui/SectionEyebrow";
 import { RuntimeChoiceCombobox } from "./RuntimeChoiceCombobox";
 import type { RuntimeOption } from "./RuntimeConfigFields";
 import { hostedModelPickerShown } from "./HostedModelChoice";
+import { ModelVendorIcon } from "../icons/RuntimeBrandIcon";
+import { modelVendorIconId } from "../icons/aiBrandIconIds";
 
 /** Item value of "follow the provider's default"; stored as `model: null`. */
 const DEFAULT_CHOICE = "__hosted_default__";
@@ -57,7 +59,13 @@ export function AgentHostedRuntimeModel({ agentId }: { agentId: string }) {
   }, [load]);
 
   const view = state.kind === "ready" ? state.view : null;
-  const options = useMemo((): RuntimeOption[] => (view?.models ?? []).map((model) => ({ value: model.id, label: model.label })), [view]);
+  const options = useMemo((): RuntimeOption[] => (view?.models ?? []).map((model) => ({
+    value: model.id,
+    label: model.label,
+    ...(modelVendorIconId(model.id, { label: model.label })
+      ? { icon: <ModelVendorIcon modelId={model.id} label={model.label} className="size-4 text-foreground-muted" /> }
+      : {}),
+  })), [view]);
   const emptyOption = useMemo((): RuntimeOption | undefined => view
     ? {
         value: DEFAULT_CHOICE,

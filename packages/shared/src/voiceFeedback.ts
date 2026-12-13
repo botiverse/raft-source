@@ -32,7 +32,7 @@ export type VoiceFeedbackTag = (typeof VOICE_FEEDBACK_TAGS)[number];
 export const VOICE_FEEDBACK_CLIENT_PLATFORMS = ["web", "desktop", "mobile"] as const;
 export type VoiceFeedbackClientPlatform = (typeof VOICE_FEEDBACK_CLIENT_PLATFORMS)[number];
 
-export const VOICE_STREAM_URL_SOURCES = ["direct", "raft_edge"] as const;
+export const VOICE_STREAM_URL_SOURCES = ["direct", "accel", "internal"] as const;
 export type VoiceStreamUrlSource = (typeof VOICE_STREAM_URL_SOURCES)[number];
 
 export const VOICE_FEEDBACK_NOTE_MAX_CHARS = 300;
@@ -65,6 +65,8 @@ export const voiceDictationClientMetricsSchema = lazySchema("voiceDictationClien
   clientConnectMs: nonNegInt(600_000).nullable().optional(),
   clientFirstPartialMs: nonNegInt(600_000).nullable().optional(),
   clientPlatform: z.enum(VOICE_FEEDBACK_CLIENT_PLATFORMS).optional(),
+  /** True when the client switched from primary `url` to `fallbackUrl` before `ready` (#raft-feature-flag:#35). */
+  usedFallback: z.boolean().optional(),
 }));
 export type VoiceDictationClientMetrics = z.infer<typeof voiceDictationClientMetricsSchema>;
 

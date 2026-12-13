@@ -125,7 +125,7 @@ for (const clash of ["live", "archived"] as const) {
 test("the conversion is not repeated: a channel already joint stays joint after a refused connect", async ({ app }) => {
   captureRefusalCodes(app);
   const host = await seedHost(app.baseUrl);
-  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: host.room.id, createdByUserId: host.owner.id });
+  const job = await startChannelToJointConversion({ serverId: host.server.id, sourceChannelId: host.room.id, createdByUserId: host.owner.id, mode: "fenced" });
   assert.equal((await runChannelConversionJob(job.id)).status, "done");
   const clashing = await seedTarget(host.owner, "clash2");
   await createChannel(clashing.id, host.room.name, undefined, "channel", { type: "user", id: host.owner.id });

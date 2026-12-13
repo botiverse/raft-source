@@ -43,6 +43,9 @@ export const APP_ADMIN_EXECUTABLE_FUNCTIONS = [
   "public.app_admin_list_release_note_reviews(text, integer, text, uuid)",
   "public.app_admin_decide_release_note_review(uuid, text, text, text, uuid)",
   "public.app_admin_take_down_release_note(uuid, text, text, uuid)",
+  "public.app_admin_review_summary(text, uuid)",
+  "public.app_admin_list_prompt_text_reviews(text, uuid)",
+  "public.app_admin_decide_prompt_text_review(uuid, text, uuid, text, text, uuid)",
 ] as const;
 
 /**
@@ -69,8 +72,8 @@ export const APP_ADMIN_READABLE_COLUMNS: Readonly<Record<string, readonly string
 };
 
 /** The receipt the latest reconciler writes: its migration redefines the reconciler in full. */
-export const APP_ADMIN_PRIVILEGE_CONTRACT_KEY = "app-admin-functions-v13";
-export const APP_ADMIN_PRIVILEGE_MIGRATION_TAG = "0818_app_release_note_review";
+export const APP_ADMIN_PRIVILEGE_CONTRACT_KEY = "app-admin-functions-v15";
+export const APP_ADMIN_PRIVILEGE_MIGRATION_TAG = "0897_app_admin_prompt_text_review";
 
 /**
  * App Admin resumes permission approvals once this exists (it looks it up with

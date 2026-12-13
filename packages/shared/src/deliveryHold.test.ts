@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DELIVERY_HOLD_TRANSIENT_MIN_MS, isAgentDeliveryRejectedReason, isDeliveryHoldReleaseEvidence, isStatedDeliveryHold, parseAgentDeliveryHoldMessage, parseDeliveryHoldActivityDiagnostic, sameDeliveryHold } from "./index";
+import { DELIVERY_HOLD_TRANSIENT_MIN_MS, isAgentDeliveryRejectedReason, isDeliveryHoldReleaseEvidence, isStatedDeliveryHold, parseAgentDeliveryHoldMessage, parseDeliveryHoldActivityDiagnostic, readDeliveryHoldLogEvent, sameDeliveryHold } from "./index";
 
 describe("parseDeliveryHoldActivityDiagnostic", () => {
   it("keeps a credential hold with its sub-reason", () => {
@@ -110,5 +110,16 @@ describe("isAgentDeliveryRejectedReason", () => {
     expect(isAgentDeliveryRejectedReason("no_process")).toBe(true);
     expect(isAgentDeliveryRejectedReason("held")).toBe(true);
     expect(isAgentDeliveryRejectedReason("idle")).toBe(false);
+  });
+});
+
+describe("readDeliveryHoldLogEvent", () => {
+  it("reads a held row's hold and a released row; anything else is not one", () => {
+    expect(readDeliveryHoldLogEvent({ state: "held", hold: { reason: "credential_invalid", detail: "billing", since: 5, account: "x" } }))
+      .toEqual({ state: "held", hold: { reason: "credential_invalid", detail: "billing", since: 5 } });
+    expect(readDeliveryHoldLogEvent({ state: "released" })).toEqual({ state: "released" });
+    for (const value of [null, "held", [], { state: "held" }, { state: "held", hold: { reason: "maintenance", since: 1 } }, { state: "paused" }]) {
+      expect(readDeliveryHoldLogEvent(value)).toBeNull();
+    }
   });
 });

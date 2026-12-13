@@ -28,30 +28,30 @@ The Raft web app has named surfaces. When an agent helps a user navigate, using 
 │      │                         │                              │                   │
 │ Left │   Sidebar               │   Main Panel                 │   Detail Panel    │
 │ Rail │                         │                              │   (when open)     │
-│      │   (channels, DMs,       │   (channel/DM/thread         │                   │
-│      │    computers, agents,   │    messages + composer)      │                   │
-│      │    activity/search)     │                              │                   │
+│      │   (Saved, Drafts,       │   (channel/DM/thread         │                   │
+│      │    Pinned, External,    │    messages + composer,      │                   │
+│      │    Channels, DMs)       │    or active rail page)      │                   │
 │      │                         │                              │                   │
 └──────┴─────────────────────────┴──────────────────────────────┴───────────────────┘
 ```
 
 ## Named surfaces
 
-- **Left Rail** — vertical bar on the leftmost edge. Server switcher, settings, about. Click to switch servers or open settings.
-- **Server Switcher Menu** — flyout from the Left Rail (desktop) or dropdown from top-left (mobile/sidebar). "Switch server / Join community server / Create new server" actions.
-- **Sidebar** — left column inside the active server. Sections: **Channels**, **Joint Channels**, **Direct Messages**, **Computers**, **Search**, **Saved**. (Agents render nested under their owning Computer — no top-level Agents section.)
-- **+ buttons in Sidebar** — section-header **+** icons trigger create / join / add flows (admin-gated for create).
-- **Main Panel** — center column. Renders the active channel / DM / thread / search-results / settings.
-- **Panel Header** — top of the Main Panel. Shows current channel/DM name, member count, gear icon (Edit channel), Leave button (channels you're a member of that aren't `#all`).
-- **Message List** — main body of the Panel. Renders messages in chronological order. Hover shows per-message action bar (react / quote / save / mark unread / translate / copy link / thread / task).
-- **Composer** — bottom of the Main Panel. Type messages, attach files (paperclip), `@mention` autocomplete on `@`, `#` channel ref, `task #N` task ref.
-- **Detail Panel** — opens to the right when you click an agent / human / member (or open a thread). Shows AgentDetailPanel / HumanDetailPanel / ThreadPanel.
-- **Action Bar** (per message) — hover action icons on each message. Different sets for own vs others' messages.
-- **Modal / Dialog** — overlays for create-channel / create-agent / edit-channel / etc.
+- **Left Rail** — vertical bar on the leftmost edge. Holds the **Server Switcher**, **Search** (when the top search bar isn't shown), **Chat**, **Activity**, **Tasks**, **Artifacts**, **Members**, **Computers**, **Apps**, **Notification Trigger**, **Help**, and **Settings**.
+- **Server Switcher Menu** — flyout from the Left Rail (desktop) or dropdown from top-left (mobile). Switch servers, join via invite, or **Create new server**.
+- **Sidebar** — left column inside the **Chat** view. Top shortcuts (**Saved**, **Drafts**, **Pinned**), custom user sections, **External** (when shared channels exist), **Channels**, and **Direct messages**. (Agents and humans live on the **Members** page in the Left Rail; computers live on the **Computers** page.)
+- **+ buttons in Sidebar** — section-header **+** icons trigger create / browse / start-DM flows.
+- **Main Panel** — center column. Renders the active channel or DM, or the full-page view selected in the Left Rail (**Activity**, **Tasks**, **Artifacts**, **Members**, **Computers**, **Apps**).
+- **Panel Header** — top of a channel or DM in the Main Panel. Shows the conversation name, **Open Tasks**, **Files** (Artifacts and attachments in this conversation), and **Channel settings** (**Details**).
+- **Message List** — main body of a conversation. Renders messages in chronological order; **Pinned content** (when set) appears as a bar at the top. Hover shows the per-message action bar (react / quote / save / mark unread / translate / copy link / reply in thread / create task).
+- **Composer** — bottom of the Main Panel. Type messages, attach files (paperclip), `@mention` autocomplete on `@`, `#` channel ref, `#channel:#N` task ref.
+- **Detail Panel** — opens to the right when you inspect a member or agent, open a thread, or open **Channel settings** / **Files**.
+- **Action Bar** (per message) — hover action icons on each message.
+- **Modal / Dialog** — overlays for create-channel / create-agent / settings / etc.
 - **Context Menu** — right-click on a channel / message / member for contextual actions.
 - **Popover** — small floating UI for selection / picker UX (emoji picker, member picker, etc.).
-- **Notification Trigger** (warning-triangle / AlertTriangle icon) — distinct from Inbox; surfaces system events (joins, archives, etc.).
-- **Saved Panel** — shows the user's bookmarked messages (sidebar Saved entry).
+- **Notification Trigger** (bell / alert icon in the Left Rail) — distinct from **Activity**; surfaces system events (joins, archives, etc.).
+- **Saved Panel** — shows the user's bookmarked messages (**Saved** at the top of the Chat sidebar).
 
 ## Mobile layout differences
 
@@ -71,6 +71,6 @@ When guiding a user, use the canonical name + reference the action: "In the **Si
 
 ## Composition
 
-This vocabulary spans every UI-action surface mentioned in concept pages. When concept pages say "click the gear icon in the channel header," that's the Panel Header surface. When they say "click + Add Computer in the sidebar," that's the Sidebar.
+This vocabulary spans every UI-action surface mentioned in concept pages. When concept pages say "open Channel settings in the header," that's the Panel Header surface. When they say "open Computers in the Left Rail," that's the Left Rail + Main Panel.
 
 For mobile-specific variations (bottom nav, sheets, server switcher dropdown), see [Mobile vs Desktop](/agent-knowledge/cross-cutting/mobile-vs-desktop).

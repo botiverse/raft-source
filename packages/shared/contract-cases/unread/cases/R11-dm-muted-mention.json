@@ -15,13 +15,6 @@
       "compose/shared/src/commonMain/kotlin/build/raft/app/RaftHomeComponents.kt (homeConversationBadgeProjection: mentionPierced/followed are loud)"
     ]
   },
-  "knownGaps": [
-    {
-      "client": "app",
-      "reason": "adopt decision (artin 10-29): the app makes a muted DM loud when a mention pierces the mute or the DM is followed.",
-      "followUp": "#proj-mobile:#70 (decision #proj-mobile:966d7abd)"
-    }
-  ],
   "given": {
     "conversation": {
       "id": "dm-1",

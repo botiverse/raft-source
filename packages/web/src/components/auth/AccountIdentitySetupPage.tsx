@@ -146,7 +146,7 @@ function IdentityImpactPreview({
                             // behavior test catches it, no i18n guard would.
                             <span
                               key={previewHandle}
-                              className="onboarding-identity-pop inline-block rounded-sticker bg-brand px-[3px] font-semibold text-sticker-ink shadow-[inset_0_0_0_1.5px_var(--sticker-ink)]"
+                              className="onboarding-identity-pop inline-block rounded-sticker bg-brand px-[3px] font-semibold text-sticker-ink shadow-[inset_0_0_0_1px_var(--sticker-ink)]"
                               data-testid="identity-seeded-mention"
                             >
                               {chunks}
@@ -524,15 +524,6 @@ export default function AccountIdentitySetupPage({
                         />
                       )}
                     />
-                    <div className="min-w-0 flex-1">
-                      <p className="text-caption text-foreground-hint">
-                        {formatMessage({
-                          id: provider
-                            ? "pages.identitySetup.avatarOauthHelper"
-                            : "pages.identitySetup.avatarDefaultHelper",
-                        })}
-                      </p>
-                    </div>
                   </div>
                   {avatarError ? <p className="mt-2 text-caption font-semibold text-warning-strong" role="alert">{avatarError}</p> : null}
                 </div>

@@ -173,6 +173,9 @@ test("the origin filter keeps the Apps from that origin, in their order", () => 
   assert.deepEqual(ids("all", "acme"), ["tracker", "ledger"]);
   assert.deepEqual(ids("all", "tracker-key"), ["tracker"]);
   assert.deepEqual(ids("shared", "tracker"), []);
+  // The one line a card shows (#wg-apps-ux:#42 build-06) is found as the card reads it.
+  const withSummary = apps.map((app) => (app.app.id === "own-draft" ? { ...app, view: { ...app.view, summary: "Standup in one card" } } : app));
+  assert.deepEqual(filterYoursApps(withSummary, "one card", "all").map((app) => app.app.id), ["own-draft"]);
 });
 
 test("an App that needs someone comes first; the others keep today's order", () => {
@@ -189,20 +192,20 @@ test("an App that needs someone comes first; the others keep today's order", () 
   }));
   assert.deepEqual(apps.map((app) => [app.app.id, app.view.state]), [
     ["figma", "updateNeedsApproval"],
-    ["notion", "signInExpired"],
+    ["notion", "sign_in_expired"],
     ["tracker", "normal"],
     ["wiki", "normal"],
   ]);
 });
 
-test("a member's list carries no connection state of a connected service, whatever the read sent", () => {
+test("on an older server (no reason), a member's list carries no connection state of a connected service, whatever the read sent", () => {
   const serviceItems = [
     service("wiki", { kind: "url", templateKey: null, maintainedByRaft: false }),
     service("notion", { kind: "template", templateKey: "notion", maintainedByRaft: true }, { defaultConnectionStatus: "expired" }),
     service("linear", { kind: "template", templateKey: "linear", maintainedByRaft: true }, { defaultConnectionStatus: "error" }),
   ];
   const asManager = buildYoursApps(sources({ serviceItems }));
-  assert.deepEqual(asManager.map((app) => [app.app.id, app.view.state]), [["notion", "signInExpired"], ["linear", "cannotConnect"], ["wiki", "normal"]]);
+  assert.deepEqual(asManager.map((app) => [app.app.id, app.view.state]), [["notion", "sign_in_expired"], ["linear", "unreachable"], ["wiki", "normal"]]);
   const asMember = buildYoursApps(sources({ serviceItems, context: { ...manager, canManage: false } }));
   // Normal, and in the read's order: nothing is sorted first for a member.
   assert.deepEqual(asMember.map((app) => [app.app.id, app.view.state, app.view.needsAttention]), [["wiki", "normal", false], ["notion", "normal", false], ["linear", "normal", false]]);

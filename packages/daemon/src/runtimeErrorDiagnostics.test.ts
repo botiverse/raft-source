@@ -30,9 +30,11 @@ import {
   scrubRuntimeErrorText,
 } from "@botiverse/raft-shared";
 import {
+  isRuntimeUsageLimitText,
   recoverableRuntimeDeliveryBackoffReason,
   recoverableRuntimeProcessCloseReason,
   runtimeErrorFingerprintFenceResetEvent,
+  runtimeErrorProviderLimit,
 } from "./runtimeErrorDeliveryPolicy";
 
 // A finished compaction is not progress for the repeated-error fences:
@@ -828,7 +830,13 @@ test("Antigravity's model, capacity, network and cut-off-reply wording gets a cl
   assert.equal(recoverableRuntimeProcessCloseReason(interrupted, null, null), "provider_stream_error");
 
   // A used-up quota stays with the provider-limit path, and an account Google disabled stays unclassified.
-  assert.equal(classOf("Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 160h1m46s."), "RuntimeError");
+  const quotaNotice = "Antigravity error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 160h1m46s.";
+  assert.equal(classOf(quotaNotice), "RuntimeError");
+  assert.equal(classifyRuntimeErrorCode({ message: quotaNotice, errorClass: "RuntimeError" }), "usage_limit");
+  assert.equal(isRuntimeUsageLimitText(quotaNotice), true);
+  assert.deepEqual(runtimeErrorProviderLimit({ message: quotaNotice }), { kind: "quota_exhausted", source: "text" });
+  assert.equal(runtimeErrorTraceClassAttrs(buildRuntimeErrorDiagnosticEnvelope(quotaNotice), quotaNotice).runtime_error_class, "RateLimitError");
+  assert.equal(isRuntimeUsageLimitText("API quota exhausted"), true);
   assert.equal(classOf("Antigravity error: This service has been disabled in this account for violation of Terms of Service."), "RuntimeError");
 });
 
@@ -911,4 +919,89 @@ test("#triage:#601 formatRuntimeImmediateStartFailureMessage and generic fallbac
   assert.match(formatRuntimeImmediateStartFailureMessage("codex"), /Run `codex` on this machine/);
   assert.match(formatRuntimeImmediateStartFailureMessage("antigravity"), /Run `agy` on this machine/);
   assert.match(formatRuntimeImmediateStartFailureMessage("builtin"), /provider credentials and usage limits/);
+});
+
+test("#triage:#744 Mistral streaming errors classify as ProviderStreamError while preserving more specific upstream classes", () => {
+  const classOf = (message: string) => buildRuntimeErrorDiagnosticEnvelope(message).spanAttrs.runtime_error_class;
+  const reasonOf = (message: string) => buildRuntimeErrorDiagnosticEnvelope(message).spanAttrs.turn_reason;
+
+  for (const message of [
+    "Invalid Mistral streaming event",
+    "Invalid Mistral streaming event: [type=server_error, code=upstream_error] backend disconnected",
+    "Mistral stream ended without a finish reason",
+  ]) {
+    assert.equal(classOf(message), "ProviderStreamError", message);
+    assert.equal(reasonOf(message), "provider_stream_error", message);
+    assert.equal(recoverableRuntimeDeliveryBackoffReason(message, null, null), "provider_stream_error", message);
+    assert.equal(recoverableRuntimeProcessCloseReason(message, null, null), "provider_stream_error", message);
+  }
+
+  // More specific upstream error details preserved by the pi-ai patch keep their specific class.
+  assert.equal(
+    classOf("Invalid Mistral streaming event: [type=rate_limit_error] Too many requests"),
+    "RateLimitError",
+  );
+  assert.equal(
+    classOf("Invalid Mistral streaming event: [type=server_error] 503 Service Unavailable"),
+    "ProviderServerError",
+  );
+  assert.equal(
+    classOf("Invalid Mistral streaming event: [type=timeout] Request timed out"),
+    "TimeoutError",
+  );
+  assert.equal(
+    classOf("Invalid Mistral streaming event: [type=authentication_error] Invalid API key"),
+    "AuthError",
+  );
+  assert.equal(
+    classOf("Invalid Mistral streaming event: [type=billing_error] Insufficient credits"),
+    "BillingError",
+  );
+  assert.equal(
+    classOf("Invalid Mistral streaming event: Model not found"),
+    "NotFoundError",
+  );
+  assert.equal(
+    classOf(
+      "Invalid Mistral streaming event: [type=invalid_request_error] This model's maximum context length is 32768 tokens. However, you requested 40000 tokens.",
+    ),
+    "InputTooLargeError",
+  );
+});
+
+test("#proj-runtime:#152 model-requires-usage-credits refusal classifies as ModelConfigError / user_model_access and Chinese gateway quota text matches isRuntimeUsageLimitText", () => {
+  const fableRefusal = "Fable 5.2 requires usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage";
+  const envelope = buildRuntimeErrorDiagnosticEnvelope(fableRefusal);
+  assert.equal(envelope.spanAttrs.runtime_error_class, "ModelConfigError");
+  assert.equal(envelope.spanAttrs.runtime_error_action, "user_model_access");
+  assert.equal(envelope.spanAttrs.runtime_error_action_required, true);
+  assert.equal(isRuntimePlanAccessErrorText(fableRefusal), true);
+  assert.equal(credentialInvalidReasonOf(fableRefusal), "user_model_access");
+  // Even when Claude tags the assistant frame with rate_limit or billing_error,
+  // trace class keeps ModelConfigError / model_config_error.
+  assert.deepEqual(runtimeErrorTraceClassAttrs(envelope, fableRefusal, { codes: ["rate_limit"], httpStatus: 429 }), {
+    runtime_error_class: "ModelConfigError",
+    turn_reason: "model_config_error",
+    runtime_error_http_status: 429,
+  });
+  assert.deepEqual(runtimeErrorTraceClassAttrs(envelope, fableRefusal, { codes: ["billing_error"], httpStatus: 400 }), {
+    runtime_error_class: "ModelConfigError",
+    turn_reason: "model_config_error",
+    runtime_error_http_status: 400,
+  });
+
+  // Guardrails: per-model weekly quota windows, out-of-credits, and transient markers must NOT match plan access.
+  assert.equal(
+    isRuntimePlanAccessErrorText("You've reached your Fable limit. Switch to another model, or manage usage credits at claude.ai."),
+    false,
+  );
+  assert.equal(isRuntimePlanAccessErrorText("You're out of usage credits."), false);
+  assert.equal(isRuntimePlanAccessErrorText("Fable 5.2 requires usage credits — try again later"), false);
+
+  // Chinese gateway quota-exhausted wording (ZCode 429).
+  assert.equal(
+    isRuntimeUsageLimitText("API Error: Request rejected (429) · ZCode: [1310][您已达到每周/每月使用上限，您的限额将在 2026-12-09 18:55:27 重置。]"),
+    true,
+  );
+  assert.equal(isRuntimeUsageLimitText("API Error: 429 请求过于频繁，请稍后重试"), false);
 });

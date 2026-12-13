@@ -27,12 +27,7 @@ import { getServerHistoryWindowForRead, isBehindHistoryWindow, type HistoryWindo
 
 export type MessageResourceActor =
   | { type: "user"; id: string }
-  | {
-    type: "agent";
-    id: string;
-    /** A route's extra condition on the message's channel, checked with access (the agent API's assistant confinement). */
-    alsoRequire?: (channelId: string) => Promise<boolean>;
-  };
+  | { type: "agent"; id: string };
 
 type ResourceMessage = NonNullable<Awaited<ReturnType<typeof messageService.getMessage>>>;
 
@@ -65,10 +60,11 @@ export async function resolveMessageResourceAccess(input: {
   /** The reading server: its access rules and its plan's window. */
   serverId: string;
   actor: MessageResourceActor;
+  includePersonallyHidden?: boolean;
 }): Promise<MessageResourceAccess> {
   const { messageId, serverId, actor } = input;
   const resolved = actor.type === "user"
-    ? await messageService.resolveMessageIdVisibleToUser(serverId, actor.id, messageId)
+    ? await messageService.resolveMessageIdVisibleToUser(serverId, actor.id, messageId, input.includePersonallyHidden)
     : await messageService.resolveMessageIdVisibleToAgent(serverId, actor.id, messageId);
   if (!resolved.ok) {
     return resolved.status === 404
@@ -91,7 +87,6 @@ export async function resolveMessageResourceAccess(input: {
       return { kind: "no_access", reason: "channel_not_found", status: 404, error: "Message not found" };
     }
     if (!await channelService.canAgentAccessChannel(localChannelId, actor.id)) return NOT_FOUND;
-    if (actor.alsoRequire && !await actor.alsoRequire(localChannelId)) return NOT_FOUND;
   }
 
   const historyWindow = await getServerHistoryWindowForRead(serverId);
@@ -109,6 +104,28 @@ export async function personLocalConversationId(channel: { id: string; serverId:
   return channel.serverId === serverId
     ? channel.id
     : localJointProjectionId(channel.id, isSubConversationType(channel.type), serverId);
+}
+
+/**
+ * personLocalConversationId for a page of channels, in order: a channel of
+ * `serverId` needs no query; the others take one projection read for the
+ * threads and task conversations and one for the rest, whatever their number.
+ */
+export async function personLocalConversationIds(channelsOf: ReadonlyArray<{ id: string; serverId: string; type: string }>, serverId: string): Promise<string[]> {
+  const foreign = channelsOf.filter((channel) => channel.serverId !== serverId);
+  const threadIds = foreign.filter((channel) => isSubConversationType(channel.type)).map((channel) => channel.id);
+  const channelIds = foreign.filter((channel) => !isSubConversationType(channel.type)).map((channel) => channel.id);
+  const localThread = new Map<string, string>();
+  // In joined_at order: the first of a thread's projections on the server is the one .find() returns.
+  for (const projection of await channelService.getActiveJointThreadProjectionsByCanonicalThreadsForServer([...new Set(threadIds)], serverId)) {
+    if (projection.localServerId === serverId && !localThread.has(projection.canonicalThreadChannelId)) {
+      localThread.set(projection.canonicalThreadChannelId, projection.localThreadChannelId);
+    }
+  }
+  const localChannel = await channelService.getActiveJointChannelLocalIdsForServer(channelIds, serverId);
+  return channelsOf.map((channel) => channel.serverId === serverId
+    ? channel.id
+    : (isSubConversationType(channel.type) ? localThread.get(channel.id) : localChannel.get(channel.id)) ?? "");
 }
 
 /**

@@ -2,14 +2,14 @@
  * #triage:#618: a read persisted here (`read_persisted`) for a conversation
  * whose row the loaded Activity list does not show re-read the whole list
  * (1,514 of the desktop fallbacks, AndyLok, #triage:7b10083e). A listed row
- * is already patched in place (inboxRowPosition.ts readPersistedByPosition,
- * flag `inbox_row_position_v1`; step 3a otherwise). A row not listed can only
+ * is already patched in place (inboxRowPosition.ts readPersistedByPosition).
+ * A row not listed can only
  * matter to the list if it is past the loaded window, its unread in the
- * totals: with the flag on and the settled plain All list, nothing is read
+ * totals: with the settled plain All list, nothing is read
  * when no more rows follow, when its channel facet is not listed (it has no
  * row at all), or when every row of that facet is loaded. Otherwise the list
  * is re-read as before, now saying why (`X-Raft-Fetch-Refused`):
- * `flag_off`, `not_settled`, `patch_incomplete` (a listed row the read could
+ * `not_settled`, `patch_incomplete` (a listed row the read could
  * not be applied to here: a joint one, or step 3a's eligible_sent), or
  * `not_listed` with the detail `row_loaded` (its facet has rows past the
  * window) or `row_parent_unknown` (a thread whose channel is not known here).
@@ -34,7 +34,7 @@ import { emitStateTransitionTrace } from "../utils/stateTransitionTrace";
 import { useChannelStore } from "./channelStore";
 import { inboxItemChannelId } from "./inboxItem";
 import { groupHasUnloadedRows } from "./inboxRowInsert";
-import { readPersistedSkipsListReread, rowPositionOn } from "./inboxRowPosition";
+import { readPersistedSkipsListReread } from "./inboxRowPosition";
 import type { InboxState } from "./inboxStore";
 import { registerServerReset } from "./serverResetRegistry";
 import { useServerStore } from "./serverStore";
@@ -49,9 +49,7 @@ export type ReadPersistedReread = { refused: InboxRefreshRefusal; detail?: Inbox
  */
 export function readPersistedReread(state: InboxState, scopeId: string, serverId: string | null, settled: boolean, plainSettled: boolean): ReadPersistedReread {
   if (readPersistedSkipsListReread(state.items, scopeId, serverId, settled)) return null;
-  const on = rowPositionOn(serverId);
-  if (state.items.some((item) => inboxItemChannelId(item) === scopeId)) return { refused: on ? "patch_incomplete" : "flag_off" };
-  if (!on) return { refused: "flag_off" };
+  if (state.items.some((item) => inboxItemChannelId(item) === scopeId)) return { refused: "patch_incomplete" };
   if (!plainSettled) return settled ? { refused: "not_settled" } : { refused: "not_settled", wait: true }; // #645: not settled yet: wait for it
   if (state.hasMore) {
     const groupId = readScopeGroupId(scopeId);

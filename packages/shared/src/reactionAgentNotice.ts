@@ -20,6 +20,7 @@
 import { z } from "zod";
 
 import { foldAgentOneLineText } from "./agentMessageText";
+import { raftOneLineValue } from "./agentText/attachedFramesWrite";
 import { lazySchema } from "./lazySchema";
 
 /** The app's registry id (`FirstPartyApp.id`, `app_event.app`, `enabledApps`). */
@@ -36,6 +37,16 @@ export const REACTION_NOTICE_READD_WINDOW_MS = 10 * 60 * 1000;
 export const REACTION_NOTICE_EXCERPT_MAX_CHARS = 160;
 /** The part of the excerpt the one-line summary quotes, in characters. */
 export const REACTION_NOTICE_SUMMARY_EXCERPT_MAX_CHARS = 40;
+
+/**
+ * The words the Server writes as `reactor.name` when it cannot name the
+ * reactor as a live account (no name, a retired person, a deleted agent).
+ * They are not handles: such a reactor is marked `no_current_handle`, and a
+ * notice stored before that mark existed is known by these words alone
+ * (isUnnamedReactionNoticeReactor).
+ */
+export const REACTION_NOTICE_UNNAMED_PERSON = "someone";
+export const REACTION_NOTICE_UNNAMED_AGENT = "an agent";
 
 const OBJECT_REF_PREFIX = "msg/";
 const MESSAGE_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -100,11 +111,18 @@ export const reactionAgentNoticeSchema = lazySchema("reactionAgentNoticeSchema",
     excerpt: z.string(),
     excerptTruncated: z.boolean(),
   }).passthrough(),
-  /** Who reacted: never the receiving agent. `name` is the handle, written without `@`. */
+  /**
+   * Who reacted: never the receiving agent. `name` is the handle, written
+   * without `@`. `no_current_handle` (sent only as true): the Server could
+   * not name the reactor as a live account when it wrote the notice, and
+   * `name` is then one of its stand-in words, never a handle. A snapshot of
+   * that moment: a reactor deleted later keeps its name in a stored notice.
+   */
   reactor: z.object({
     id: z.string(),
     kind: z.enum(["human", "agent"]),
     name: z.string(),
+    no_current_handle: z.boolean().optional(),
   }).passthrough(),
   emoji: z.string(),
   /** When the reaction was added (ISO time). */
@@ -114,6 +132,26 @@ export const reactionAgentNoticeSchema = lazySchema("reactionAgentNoticeSchema",
 export type ReactionAgentNotice = z.infer<typeof reactionAgentNoticeSchema>;
 /** AgentMessage.app_event of a reaction notice. */
 export type ReactionAgentAppEvent = { app: typeof REACTION_NOTICES_APP_ID; kind: typeof REACTION_NOTICE_KIND } & ReactionAgentNotice;
+
+/**
+ * A notice's `reactor`, from who reacted and its handle as a live account
+ * (`liveName`: null when it has none, see the Server's liveActorNames). With
+ * no live name the reactor is named by the stand-in word and marked.
+ */
+export function reactionNoticeReactor(reactor: { id: string; kind: "human" | "agent" }, liveName: string | null | undefined): ReactionAgentNotice["reactor"] {
+  if (liveName) return { id: reactor.id, kind: reactor.kind, name: liveName };
+  return { id: reactor.id, kind: reactor.kind, name: reactor.kind === "agent" ? REACTION_NOTICE_UNNAMED_AGENT : REACTION_NOTICE_UNNAMED_PERSON, no_current_handle: true };
+}
+
+/**
+ * Whether a notice's reactor must not be named as a handle: the Server
+ * marked it, or (a notice stored before the mark) its name is exactly one of
+ * the Server's stand-in words. Erring toward not naming is the safe side: a
+ * live account whose handle is `someone` is only counted too.
+ */
+export function isUnnamedReactionNoticeReactor(reactor: ReactionAgentNotice["reactor"]): boolean {
+  return reactor.no_current_handle === true || reactor.name === REACTION_NOTICE_UNNAMED_PERSON || reactor.name === REACTION_NOTICE_UNNAMED_AGENT;
+}
 
 /** Text on one line cut to `maxChars` characters (code points), at a word end when one is near the limit. */
 export function reactionNoticeExcerpt(text: string, maxChars: number): { excerpt: string; truncated: boolean } {
@@ -132,7 +170,8 @@ export function reactionNoticeExcerpt(text: string, maxChars: number): { excerpt
  * pings no one when copied.
  */
 export function formatReactionNoticeSummary(notice: ReactionAgentNotice): string {
-  const where = notice.message.conversation ? ` in ${notice.message.conversation}` : "";
+  // The conversation is the Server's target: one that holds a line break is `?` (raftOneLineValue).
+  const where = notice.message.conversation ? ` in ${raftOneLineValue(notice.message.conversation)}` : "";
   const head = `${notice.reactor.name} reacted ${notice.emoji} to your message${where}`;
   const quoted = reactionNoticeExcerpt(notice.message.excerpt, REACTION_NOTICE_SUMMARY_EXCERPT_MAX_CHARS);
   if (!quoted.excerpt) return head;

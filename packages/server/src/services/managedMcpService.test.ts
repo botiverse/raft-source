@@ -77,7 +77,7 @@ test("managed MCP catalog reads are secret-free and preserve omitted credentials
   assert.deepEqual(catalog.recommendations.find((recommendation) => recommendation.id === "linear"), {
     id: "linear",
     name: "Linear",
-    description: "Find, create, and update Linear issues, projects, and comments.",
+    description: "Let agents find, create, and update Linear issues, projects, and comments.",
     provider: "linear",
     authMode: "oauth",
     endpointUrl: "https://mcp.linear.app/mcp",

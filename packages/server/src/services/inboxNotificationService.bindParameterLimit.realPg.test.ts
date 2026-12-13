@@ -12,13 +12,11 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 
 import { chunkForBindParameters, insertParametersPerRow, PG_MAX_BIND_PARAMETERS } from "../db/bindParameterBudget";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
-import * as schema from "../db/schema";
 import { channels, inboxNotificationFacts, messages, notificationOutbox, servers, users } from "../db/schema";
 import { BasicTracer, MemoryTraceSink } from "@botiverse/raft-shared";
 import { runWithTraceSpan } from "../tracing/semanticTrace";
@@ -58,7 +56,7 @@ test(
     try {
       await admin.query(`CREATE DATABASE ${quoteIdentifier(databaseName)}`);
       const migrationPool = new pg.Pool({ connectionString: databaseUrlFor(REAL_PG_URL, databaseName), max: 2 });
-      await migrate(drizzle(migrationPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migrationPool, MIGRATIONS_FOLDER);
       await migrationPool.end();
       await initDatabase(databaseUrlFor(REAL_PG_URL, databaseName));
       const db = getDb();

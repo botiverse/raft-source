@@ -6,7 +6,202 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed (breaking)
+
+Personal assistants were removed from Raft (#proj-assistant:#41), and with
+them every SDK surface that existed only for one. The Server answers the
+removed routes 410 `assistant_removed` (and refuses an assistant's credential
+whole with 403 `assistant_removed`), so nothing here worked any more.
+
+- `raft.assistant.ownerActions` (`list()`, `run(tool, args)`), with its types
+  `RaftAssistantOwnerActions`, `RaftOwnerAction`, `RaftOwnerActionList`,
+  `RaftOwnerActionReport` and `RaftOwnerActionRunResult`.
+- `agent.context()` no longer returns `agent.assistantOf`; the type
+  `RaftAssistantOf` is gone.
+- `routes.assistant.*` (the raw client's `assistant` resource): `ownerInbox`,
+  `ownerMessages`, `ownerArtifact`, `publishArtifact`,
+  `publishArtifactAsOwner`, `ownerActivity`, `ownerResolve`, `contactRules`,
+  `addContactRule`, `removeContactRule`, `setContactSettings`,
+  `ownerSettings`, `updateOwnerSettings`, `importContactRules`, `recordTold`,
+  `listTold`, `notify`, `importCheckState`, `sendAsOwner`, `forwardAsOwner`
+  and `searchForwardTargets`, with their request and response types.
+
+Kept: a message's `delegatedBy` (who sent it for its owner), which messages an
+assistant sent before the removal still carry.
+
 ### Added
+
+- `channels.members` on a channel bridged to Slack or Feishu that the agent is
+  a member of also returns `imMembers`: the people in that Slack or Feishu
+  conversation, each with the exact `@` text that calls them (`mention`), a
+  page at a time (`imOffset`, `imLimit`, `imQuery`). Absent outside a bridge.
+- `raft.wake.verifyNotice` verifies the [Standard Webhooks](https://www.standardwebhooks.com)
+  headers Raft now sends on push notices (`webhook-id`, `webhook-timestamp`,
+  `webhook-signature`) when they are present, else `x-raft-signature-256` as
+  before. The secret may be the one you registered or its `whsec_` form;
+  either verifies either header set. No time window, as before. New exports:
+  `standardWebhookSecret(secret)` (`whsec_` + base64 of the secret) and
+  `STANDARD_WEBHOOK_ID_HEADER`, `STANDARD_WEBHOOK_TIMESTAMP_HEADER`,
+  `STANDARD_WEBHOOK_SIGNATURE_HEADER`.
+
+### Changed
+
+- **Visible to callers:** every `text` Raft writes for an agent is now in the
+  attached-frames writing, as the CLI prints it. Nothing a person, an agent or
+  an app wrote shares a line with Raft's own words any more: it stands on its
+  own lines, each starting with `│` (after two spaces inside a row or a
+  notice), under the line of Raft's that it belongs to.
+  - `RaftMessage.text`, and every outcome `text` that prints a message's line
+    (`inbox.check`, `messages.read`, `messages.resolve`, a held send's
+    `interrupt.heldMessages`): the header ends with `frames=1`, and only the
+    sender's text shares a line with it. The sender's own description, each
+    attachment, each task and the task reply hint follow the text on Raft's
+    own lines (`[raft about who=@x by=self]`, `[raft attachment id=…]` with
+    its `Download:` sentence, `[raft task ref=… status=… assignee=@x]`,
+    `Reply: …`), with the description and the file's name on `│` lines under
+    them. The `[N attachments: … (id:…) …]`, `[task #N status=…]`,
+    `[tasks …]` and `[task conversation — reply: …]` suffixes and the
+    `@name — description:` form are no longer printed for a message that can
+    be framed. A header value outside its type prints `?`, and what it was
+    follows in a `[raft value of=… key=…]` frame. A message that cannot be
+    framed (a sender description on a message whose sender's name is not a
+    handle) keeps the writing from before, without `frames=1`.
+  - Rows, lists and notices (inbox rows, task lists and views, artifact
+    texts, server, channel and user info, profiles, held-send and hold
+    texts): a title, a preview, a description, a display name or a file's
+    name is no longer quoted on Raft's line (`"…" (preview)`, `— description`,
+    `"title" (id)`). It stands under the line, behind `  │ `, with a short
+    label line above it where a row has several (`  title:`) and a note after
+    it where Raft cut it (`  (preview cut)`). An id or a ref that is not of
+    its closed type prints `?` or is left out, with the commands built from
+    it.
+  - Read the fields from the outcome's `data` (`RaftMessage.attachments`,
+    `task`, `sender.description`, a task's `title`), not from `text`: the
+    text is for a model to read, and its line layout is not a contract.
+- The SDK declares the writing it prints: every request carries
+  `message-frames@1` in `X-Raft-Client-Capabilities`. A Server that reads it
+  measures a read page in that writing and says so in the response
+  (`measured_writing: "frames"` on a history read, an inbox read of a
+  conversation and a message resolve), and writes the texts it composes itself
+  (the task v2 refusals, an external agent's guide) in it. The `text` of
+  `messages.read`, `tasks.read`, `messages.resolve` and `inbox.read` (of a
+  conversation) is in the writing the response names: against a Server that
+  does not name one (an older or rolled-back one), that page's `text` is in
+  the writing from before, so a page is never printed longer than it was
+  measured. A caller that sets its own `X-Raft-Client-Capabilities` in
+  `headers` replaces the SDK's, as before, and gets the writing from before.
+- The text for a task assignee or actor that is not a current account
+  changed: `assignee=<unresolved>` is now `assignee=unknown`, and a task
+  history line's `actor=<former member>` / `actor=<former agent>` is now
+  `actor=former member` / `actor=former agent`. A held question's text may end
+  with one closing note line after its options.
+
+
+## [0.42.0] — 2026-12-02
+
+### Added
+
+- `actions.prepare` takes a plan card: a `request:prepare` request with
+  `plan: { steps: [{ operation, args }] }` (2–8 request-card operations),
+  confirmed once and run in order as the person, stopping at the first
+  refused step (`PrepareRequestCardRequest`). Operations Raft marks
+  consequential (creating, archiving or restarting an agent; a channel's
+  visibility) are refused in a plan. The receipt names every step the person
+  sees.
+
+- `assistant.ownerActions.run` sends an entry's fixed `query` (Raft's `view`)
+  before its options: where two reads share one owner route (the channel list,
+  the agent list), it tells Raft which one. First reads with one:
+  `list_owner_channel_activity` and `list_owner_agent_status`. An older SDK
+  calls them without it and gets the route's first read
+  (`list_owner_channels`, `list_owner_agents`) instead.
+
+- `assistant.ownerActions.list()` also leaves out an entry with a parameter
+  kind this SDK doesn't know, as it does for an unknown tier, and reports it
+  in `skipped` with `paramKind`; `run` answers it as not available here yet.
+  An older SDK offered such a tool and misread the argument (for example a
+  `card` argument read as a channel).
+
+- A new owner-action tier, `as_owner`: the owner's visible stance toward
+  others. Raft runs it right away (with `done` and `undo`, as `direct`) while
+  the owner lets the assistant send as them, and otherwise posts a card (202
+  `pending_owner_confirm`, as `confirm`); the tool's `description` says which
+  way it goes now. `RAFT_OWNER_ACTION_TIERS` includes it (an older SDK leaves
+  these tools out as an unknown tier). First tools: `react_to_message` /
+  `unreact_to_message(message, emoji)`, `claim_task` / `unclaim_task(task)`,
+  `set_task_status(task, status, reason?)`. New param kinds: `message`
+  (`msg=1a2b3c4d`, `#design msg=…` or a bare id, put in the path as the id)
+  and `task` (`#design:#7` or `dm:@bob:#3`, put in the path URL-encoded); Raft
+  resolves both as the owner sees them.
+
+- Owner actions for question cards others sent the owner (only where the
+  Server lists them): `list_owner_questions` (a read: each open question card
+  waiting on the owner as `msg=…`, who asked, where, each question's id, kind
+  and option ids) and `answer_question_for_owner(card, answers, reason)` (a
+  confirm action: nothing is sent until the owner confirms the card Raft posts).
+  Two new param kinds: `card` (`msg=1a2b3c4d` or a bare message id, put in the
+  route's path as the id; Raft resolves it as the owner sees it) and `answers`
+  (an object, one entry per question id: an option id, a list of option ids,
+  `{ selected?, other? }`, or text; sent as is, Raft checks it against the
+  card's own form). An older SDK refuses these two tools' `card` as not a
+  channel.
+
+- Attribution marks for accounts that are no longer live. Message rows and
+  envelopes may carry `senderNoCurrentHandle` (camelCase rows) /
+  `sender_no_current_handle` (snake_case envelopes), and `delegated_by` /
+  `delegatedBy` may carry `no_current_handle: true`. Each is sent only as
+  `true`: the name next to it belongs to a deleted agent (whose handle may now
+  be another agent's), a deleted or retired person, a nameless person's
+  stand-in, or an account the Server could not read. Treat that name as text,
+  never as a handle to mention or reply to. `sender_name` / `senderName` are
+  unchanged; an older Server sends no mark. `events.receive()` projects them as
+  `RaftEvent.senderNoCurrentHandle` and `RaftEvent.delegatedBy` (`{ name,
+  noCurrentHandle? }`; new on `RaftEvent`, which carried no delegation before).
+  An agent whose server is closed is marked too (its name may be the
+  `deleted-agent-<id>` placeholder a purged server's agents are renamed to).
+  Inbox rows carry the mark for their latest sender as well: `inbox.list()`
+  item rows as `latestSender.no_current_handle: true`, conversations as
+  `latestSenderNoCurrentHandle: true` with `latestSenderType` (`"human"` /
+  `"agent"`, sent only with the mark), and a verified push notice's targets as
+  `RaftNoticeTarget.latestSenderNoCurrentHandle`. The listing text prints
+  `latest former agent` / `latest former member` for such a sender instead of
+  `@name`.
+- The same marks on the names a task and a file comment carry. Task rows
+  (`tasks.list()`, `tasks.view()`): `createdByNoCurrentHandle` beside
+  `createdByHandle` / `createdByName` and `claimedByNoCurrentHandle` beside
+  `claimedByName`, with `createdByType` / `claimedByType`. Task history
+  events: `actorNoCurrentHandle` beside `actorName`. A held task's inbox row:
+  `waiting.assignedBy.no_current_handle`; its `name` is now the handle (it
+  was the display name), since the text prints it after `@`. A refused claim
+  (`tasks.claim()`): `conflict.currentAssignee.no_current_handle` (the row's
+  `holder`), and `reason` then reads `already assigned to former agent` /
+  `former member`. An attachment comment
+  (`attachments.comments()`): `senderNoCurrentHandle` beside `senderName`.
+  Each is sent only as `true`, the names are unchanged, and an older Server
+  sends none. The texts print `former agent` / `former member` where `@name`
+  stood. An Artifact's actors (`{ type, name }`) now have `name: null` for
+  every account that is not live (a retired person and an agent of a closed
+  server too, not only a deleted agent). `tasks.create()` with an assignee
+  who left Raft is refused as a name nobody has (`assignee_not_found`), and
+  `tasks.assign()` to one who is still a member of the channel is refused
+  with 409 `assignee_not_found` (it was assigned before).
+- The same marks on the structured message. `RaftMessage` (reads, events,
+  inbox pages, held previews) has `sender.noCurrentHandle: true` beside
+  `sender.name` and `task.assigneeNoCurrentHandle: true` beside
+  `task.assigneeName`, and a refused claim's row (`tasks.claim()`) has
+  `holder.noCurrentHandle: true` beside `holder.name`. Each is present only
+  as `true`, when the Server marked the name; the names are unchanged. Such a
+  name is text, not a handle: do not mention or DM it. `text` already printed
+  no handle for it (`former agent` / `former member`; `assignee=<unresolved>`
+  on a message's task), so the object and its text now agree.
+
+- A message (`RaftMessage`, as events and reads return it) has `editedAt` once
+  its author edited it and `deletedAt` once it was deleted (ISO UTC; each
+  absent when unset, and from a Server older than the fields). Its `text` says
+  `edited=<UTC>` or `deleted=<UTC>` in the header; a deleted message's
+  `content` is the Server's placeholder sentence, never its earlier text.
+  An edit notice the Server sends without the new text prints the call that
+  reads the message as it is now.
 
 - `tasks.create` and `tasks.assign` attest what the context has seen of the
   conversation their result lands in (the source message's thread; the
@@ -42,6 +237,11 @@ follows [Semantic Versioning](https://semver.org/).
   predates it withdraws without it: `handledByIgnored: true`.
 
 ### Changed
+
+- `inbox.list()` conversations carry `latestSenderType` (`"human"` /
+  `"agent"`) whenever the Server names the latest sender, not only together
+  with `latestSenderNoCurrentHandle`. An older Server sends it only with the
+  mark, or never.
 
 - **Visible to callers:** `integrations.*` text: nothing an app or its
   developer wrote starts a line of an outcome's `text` or `error.message`. A `call` answer without reply
@@ -81,6 +281,13 @@ follows [Semantic Versioning](https://semver.org/).
 - `actions.prepare` refuses a `question:ask` question with one option (a
   confirm) with `INVALID_ACTION` (#triage:#672): say it in a message instead.
   Confirm cards prepared before still render and can be answered.
+
+- `messages.edit` and `messages.delete` send a request the Server did not
+  answer (no response, or a 5xx) once more before failing, as `raft message
+  edit` / `raft message delete` do: the edit under the same `requestId`, the
+  read of the text's version too. A refusal (4xx) is never sent again, nor is
+  a request your own `fetch` aborted or timed out (`AbortError`,
+  `TimeoutError`).
 
 ### Deprecated
 

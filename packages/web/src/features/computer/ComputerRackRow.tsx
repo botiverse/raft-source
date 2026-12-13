@@ -185,10 +185,16 @@ export const ComputerRackRow = memo(function ComputerRackRow({
   // its title), so a release's "· v1.0.68 → v1.0.69" stays whole and the line
   // never ends in a bare "macOS ·" (the "·" goes with the version). Only a
   // version too long for the column (a staging build's) is cut, in its turn;
-  // the Upgrade button still names the target whole.
+  // the Upgrade button still names the target whole. On a list row the line
+  // wraps after the version: a fact that does not fit ("Update by Dec 9",
+  // "→ v1.0.69") goes whole to a line of its own rather than squeezing the OS
+  // and version (Kirby, #triage:#748); a card keeps one line.
   const onlineFacts = (arrowClassName: string, chipClassName: string) => (
     <>
-      {osName ? <><span className="min-w-[2ch] shrink-[999] truncate" title={osName}>{osName}</span>{" "}<span className="min-w-0 truncate">· {versionText}</span></> : <span className="min-w-0 truncate">{versionText}</span>}
+      {/* The OS and version stay one line between themselves; only the fact after them wraps (rows) or gives way last (cards). */}
+      <span className="flex min-w-0 shrink-[999] items-baseline gap-x-[1ch]">
+        {osName ? <><span className="min-w-[2ch] shrink-[999] truncate" title={osName}>{osName}</span><span className="min-w-0 truncate">· {versionText}</span></> : <span className="min-w-0 truncate">{versionText}</span>}
+      </span>
       {/* The line's gap sets the fact apart; no space, so no trailing one when there is no fact. */}
       <span className="min-w-0 truncate empty:hidden">
         <ComputerRowVersionFact
@@ -474,7 +480,7 @@ export const ComputerRackRow = memo(function ComputerRackRow({
       <div role="cell" className={offline ? "min-w-[252px] max-w-[400px] shrink-0" : `${RACK_IDENTITY_WIDTH} shrink-0`}>
         {identity}
         {descriptionLine ? <div className={`mt-0.5 pl-[28px] ${RACK_DESCRIPTION_TYPE}`}>{descriptionLine}</div> : null}
-        <div className={`mt-0.5 whitespace-nowrap pl-[28px] font-mono text-mono-meta text-foreground-hint ${offline ? "truncate" : "flex min-w-0 items-baseline gap-x-[1ch]"}`} data-testid={`rack-row-facts-${machine.id}`}>
+        <div className={`mt-0.5 whitespace-nowrap pl-[28px] font-mono text-mono-meta text-foreground-hint ${offline ? "truncate" : "flex min-w-0 flex-wrap items-baseline gap-x-[1ch]"}`} data-testid={`rack-row-facts-${machine.id}`}>
           {facts}
         </div>
         <ComputerOwnerLabel machine={machine} className="block truncate pl-[28px] text-caption text-foreground-hint" />

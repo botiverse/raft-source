@@ -1,0 +1,76 @@
+{
+  "formatVersion": 1,
+  "id": "fold_rewind_without_flag_is_mark_unread",
+  "rule": "read_state_fold",
+  "title": "A newer read state whose cursor went back, with no flag, is a Mark as Unread: the next answer keeps its unread",
+  "why": "A counted Mark as Unread on another device rewinds the cursor and sends no flag. Folding it as a plain read would let the next answer clear real unread (slock#15307, mobile#4924).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/inboxRowReadSeq.ts (takeLedgerReadEvents)",
+      "packages/web/src/store/inboxRowPosition.ts (foldLedgerReadByPosition)"
+    ],
+    "app": [
+      "botiverse/mobile#4924 (row read seq follows remote mark-unread and read-state resets, port of slock#15307)"
+    ]
+  },
+  "given": {
+    "row": {
+      "unreadCount": 1,
+      "hasMention": false,
+      "position": "101",
+      "mentionOnly": false
+    }
+  },
+  "steps": [
+    {
+      "act": "readState",
+      "readStateVersion": 1,
+      "maxReadSeq": "101"
+    },
+    {
+      "act": "readState",
+      "readStateVersion": 2,
+      "maxReadSeq": "90"
+    },
+    {
+      "act": "answer",
+      "row": {
+        "unreadCount": 1,
+        "hasMention": false,
+        "position": "101",
+        "mentionOnly": false
+      }
+    }
+  ],
+  "checkpoints": [
+    {
+      "afterStep": 1,
+      "events": [
+        "read"
+      ],
+      "row": {
+        "readSeq": "101",
+        "readSeqCeiling": null
+      }
+    },
+    {
+      "afterStep": 2,
+      "events": [
+        "markUnread",
+        "read"
+      ],
+      "row": {
+        "readSeq": null,
+        "readSeqCeiling": "101"
+      }
+    }
+  ],
+  "expect": {
+    "row": {
+      "unreadCount": 1,
+      "readSeq": null,
+      "readSeqCeiling": "101"
+    }
+  }
+}

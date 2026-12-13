@@ -7,11 +7,15 @@
  *   ("loading"); a first evaluation that fails twice resolves "undetermined"
  *   (still off).
  * - Re-read on return: when the page becomes visible again or the window gets
- *   focus, each joined server whose last evaluation (answer or final failure)
- *   is more than SERVER_FEATURE_FLAG_STALE_MS old is evaluated again
- *   (startServerFeatureFlagRefreshOnFocus, started by App while signed in).
- *   A server with an evaluation in flight is skipped, so focus and
- *   visibilitychange firing together send one request.
+ *   focus, the currently active server is evaluated again if its last
+ *   evaluation (answer or final failure) is more than
+ *   SERVER_FEATURE_FLAG_STALE_MS old (startServerFeatureFlagRefreshOnFocus,
+ *   started by App while signed in). Non-active servers are not bulk-refreshed
+ *   on focus; switching back to one whose evaluation is stale triggers a
+ *   non-blocking re-read, and live changes reach open tabs via
+ *   `server:features-changed` and socket reconnects. A server with an
+ *   evaluation in flight is skipped, so focus and visibilitychange firing
+ *   together send one request.
  * - A failed re-evaluation keeps the previous values: once a server has a
  *   resolved answer, no refresh (this one, Settings, RaftBench) replaces it
  *   with the fail-closed "undetermined" one. The next re-read on return waits
@@ -35,19 +39,18 @@
  *   re-read on return, whatever the age of the last answer.
  */
 import {
-  WORKER_V1_FEATURE_FLAG_KEY,
+  WORKER_V1_FEATURE_FLAG_KEY, AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY,
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
-  AGENT_VOICE_FEATURE_FLAG_KEY,
+  CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY,
   PRO_SEAT_ADD_FEATURE_FLAG_KEY,
   PRO_PREPAID_FEATURE_FLAG_KEY,
   AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
-  MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
-  PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
+  MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY, MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, PEOPLE_ACTIVITY_ROWS_FEATURE_FLAG_KEY,
   ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY,
   CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY,
-  CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY,
+  CLAUDE_LIMIT_RESET_FEATURE_FLAG_KEY, FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY,
   DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
   PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
@@ -56,10 +59,9 @@ import {
   SERVER_LABS_UI_FEATURE_FLAG_KEY,
   TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY,
   TO_ANSWER_LIST_FEATURE_FLAG_KEY,
-  SLACK_BRIDGE_FEATURE_FLAG_KEYS,
-  VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
-  WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
+  SLACK_BRIDGE_FEATURE_FLAG_KEYS, FEISHU_BRIDGE_FEATURE_FLAG_KEY,
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+  WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, TAB_BAR_APPS_FEATURE_FLAG_KEY, TAB_BAR_PLACES_FEATURE_FLAG_KEY,
   clearClockTimeout,
   currentRandomUnit,
   currentTimeMs,
@@ -68,19 +70,13 @@ import {
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
 import api from "../api/client";
+import { isHostPageInForeground } from "./autoReadActivity";
 import { isServerLabEffectivelyEnabled } from "../utils/serverLabsSettings";
 import type { ServerLabSettingsReadback } from "../utils/serverLabsSettings";
 import { useServerStore } from "./serverStore";
 
 /** RaftBench pilot: default off; enroll only the approved server ID via rollout controls. */
 export const RAFTBENCH_OVERVIEW_FLAG_KEY = "raftbench_overview_v0";
-
-/**
- * Personal assistant v0 (RFC 075): the Assistant rail entry and its page.
- * Per server, on only in /botiverse and /raft at first. Default off: no rail
- * entry, no Home row, and /assistant redirects to the server's home.
- */
-export const PERSONAL_ASSISTANT_FLAG_KEY = "personal_assistant";
 
 /**
  * Chat object windows (#proj-workspace:#377): in Raft Desktop (with
@@ -113,55 +109,11 @@ export const AGENT_LOUNGE_FLAG_KEY = "agent_lounge_v0";
 export const INBOX_READ_INPLACE_FLAG_KEY = "inbox_read_inplace_v1";
 
 /**
- * Activity inbox refresh, step 3b (#triage:#244, Tenny): a live message
- * (`message_new`, `thread_reply`) on a row Activity already lists, patched in
- * place in full on a settled plain All list, sends no GET /api/channels/inbox
- * re-read (inboxInPlaceUnread liveMessageRereadOutcome). An unlisted row, a
- * patch that leaves a field for the re-read, or an unsettled or filtered list
- * still re-reads; `read_persisted` is step 3a's. Web only: the server stores
- * and evaluates it and reads it nowhere. Server-scoped, default off, no rules
- * (migration inbox_message_inplace_flag); turning it on needs a human's
- * approval. Off: every live message re-reads, as before.
+ * Sync Core 1B (#raft-architecture:#61): shadow-compare mobile's Kotlin merge with mergeIncomingMessage and report
+ * differences (store/messageMergeShadow.ts); the TS merge always applies. Web only, code-only (no row: off in
+ * production, on under staging's default-on). Off: the package is never downloaded.
  */
-export const INBOX_MESSAGE_INPLACE_FLAG_KEY = "inbox_message_inplace_v1";
-
-/**
- * Activity inbox redesign, step 2 (#triage:#244, Tenny): each listed Activity
- * row follows the per-row position rule (shared activityRowPosition.ts and
- * activityUnreadPredicate.ts; store/inboxRowPosition.ts). A live message, a
- * persisted read and an answer are applied to their row by that rule; where it
- * is ambiguous, that one row is re-read (`GET /api/channels/inbox?ids=`, at
- * most one read in flight per row, pending rows batched), never the list. Web
- * only: the server stores and evaluates it and reads it nowhere.
- * Server-scoped, default off, no rules (migration inbox_row_position_flag);
- * turning it on needs a human's approval. Off: steps 3a/3b and every re-read
- * as before.
- */
-export const INBOX_ROW_POSITION_FLAG_KEY = "inbox_row_position_v1";
-
-/**
- * Idle prefetch of unread conversations (navigation/idleUnreadPrefetch.ts):
- * while the app is idle, the latest page of up to 5 unread conversations of
- * the current server is read and kept, so opening one is a re-visit (its
- * cached page shown at once, refreshed by its own read). Web only: the server
- * stores and evaluates it and reads it nowhere. Server-scoped, default off, no
- * rules (migration idle_unread_prefetch_web_flag). Off: nothing is read ahead.
- */
-export const IDLE_UNREAD_PREFETCH_FLAG_KEY = "idle_unread_prefetch_web";
-
-/**
- * The person's places on the desktop rail (task #415, steps 2 and 3): the rail
- * reads the person's own list on this server (railPlacesStore) with More,
- * Edit navigation bar, Move up / Move down / Remove, Apps as places, and an
- * App opened from the rail into the main area (/app/:clientId); Add to / Remove
- * from navigation bar on the Apps page and an App's details. Web only: the
- * server keeps serving and storing the list (`places` on sidebar-order) and
- * reads the flag nowhere. Server-scoped, code-only (no row: off in production;
- * on in staging through default-on, not an exception). Off, or while it loads:
- * the rail of v1.38.3 (SortableRailTabs, the account's one order, drag to
- * reorder), nothing else of the list anywhere, and the stored list untouched.
- */
-export const RAIL_PLACES_FLAG_KEY = "rail_places_v0";
+export const MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY = "message_sync_core_shadow_web_v0";
 
 /**
  * Which one action a phone's conversation head shows beside ⋯ (artin, 2026-11-25, after Nova's comparison
@@ -184,6 +136,33 @@ export const MOBILE_PHONE_HEADER_ACTION_FLAG_KEY = "mobile_phone_header_action_v
  */
 export const COMPOSER_LIVE_MARKDOWN_FLAG_KEY = "composer_live_markdown_v0";
 
+/**
+ * The workspace tabs shell (#proj-workspace:#479, design thread
+ * #proj-workspace:4a79be72): objects open as tabs and panes in the main area.
+ * Read only through workspace/workspaceTabsFlag.ts, by the shell entry (openObject.ts), the
+ * App-in-main-area entry (useRailAppsInMainFlagState) and the person's places (railPlaces.ts
+ * useRailPlacesOn); nothing else branches on it. The person's places on the desktop rail
+ * (task #415; `rail_places_v0` until it folded in here, #proj-workspace:#500): the rail reads
+ * their own list on this server (railPlacesStore) with More, Edit navigation bar, Move up /
+ * Move down / Remove, Apps as places, and (outside the mobile App, where the tab_bar_* flags
+ * decide) Add to / Remove from navigation bar on the Apps page and an App's details; off, or
+ * while it loads, the rail of v1.38.3 (SortableRailTabs, the account's one order), the list
+ * untouched on the server. Web
+ * only, code-only (no row: off in production), and kept off on staging's
+ * default-on too (featureFlagDefaultPolicy) while the shell is half built.
+ * Off: everything opens where it opens today. Phase 1 reads it nowhere yet:
+ * openObject forwards to today's openers either way.
+ */
+export const WORKSPACE_TABS_FLAG_KEY = "workspace_tabs_v0";
+
+/**
+ * MCP App accounts in the shared / personal account model (#wg-apps-ux:#61; shared MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY):
+ * App detail › 账号, the Agent's 应用 rows and Settings › 我授权的账号 read the model's routes
+ * (components/settings/mcpApps/accountModel). Server-scoped, default off. Off, or a route answering 404
+ * `managed_mcp_account_model_off`: the older accounts UI, unchanged.
+ */
+export const MCP_ACCOUNT_MODEL_FLAG_KEY = MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY;
+
 export {
   DM_MAIN_TIMELINE_LAB_FEATURE_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
@@ -194,8 +173,7 @@ export {
   APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
-  VOICE_DICTATION_FEATURE_FLAG_KEY,
-  VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
+  VOICE_DICTATION_DICTIONARY_FLAG_KEY, VOICE_DICTATION_FEATURE_FLAG_KEY, VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY, VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
 };
 
 const SERVER_FEATURE_FLAG_REGISTRY = {
@@ -205,11 +183,10 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   agentContextView: AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   agentLounge: AGENT_LOUNGE_FLAG_KEY,
   agentMigrationHosted: AGENT_MIGRATION_HOSTED_FEATURE_FLAG_KEY,
-  // Raft voice (shared agentSideAsk.ts): the agent panel's Voice section, for
-  // whoever may edit the agent (ask / call switches and who asked), and the
-  // Call buttons (an agent DM's head, the agent's profile). Off: neither, and
-  // the voice routes answer 404.
-  agentVoice: AGENT_VOICE_FEATURE_FLAG_KEY,
+  // Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97): direct
+  // browser <-> OpenAI WebRTC call attached to a live Codex OAR session, for
+  // server owners/admins and the agent's creator.
+  codexRealtimeVoice: CODEX_REALTIME_VOICE_FEATURE_FLAG_KEY,
   antiprotonHostedRuntime: ANTIPROTON_HOSTED_RUNTIME_FEATURE_FLAG_KEY,
   appPromptTextConsent: APP_PROMPT_TEXT_CONSENT_FEATURE_FLAG_KEY,
   // Channel announcements (#proj-chat:#29): the strip under the channel header
@@ -229,10 +206,8 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // (HumanAvatarEditMenu), read for the current server. Off: Upload a photo
   // only. A stored built avatar draws whatever this reads.
   humanAvatarBuilder: HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
-  idleUnreadPrefetch: IDLE_UNREAD_PREFETCH_FLAG_KEY,
   inboxReadInPlace: INBOX_READ_INPLACE_FLAG_KEY,
-  inboxMessageInPlace: INBOX_MESSAGE_INPLACE_FLAG_KEY,
-  inboxRowPosition: INBOX_ROW_POSITION_FLAG_KEY,
+  messageSyncCoreShadow: MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY, // See MESSAGE_SYNC_CORE_SHADOW_FLAG_KEY.
   // Interactive link cards (RFC 076): App links read in one batched v2 read
   // per message (components/message/useAppLinkPreviews.ts). Off: the GET.
   interactiveLinkCards: INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
@@ -242,17 +217,20 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   // Apps page's link to that page. Off: only App managers open an App's
   // detail; App authorizations still opens, with Link previews alone.
   mcpPersonalAccounts: MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY,
+  // The MCP account model (see MCP_ACCOUNT_MODEL_FLAG_KEY): members open an MCP App's detail too.
+  mcpAccountModel: MCP_ACCOUNT_MODEL_FLAG_KEY,
+  messageEditDelete: MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, // Delete (then edit) your own message (#proj-chat:#55). Off: no menu item, no request.
   // Add from a mention in a private channel (#triage:#626): whoever may add
   // members there sees the server's people and agents outside it in the @
   // list (features/composer/MessageInput). Off: members only, as before; the
   // server then resolves among members only too.
   privateMentionAdd: PRIVATE_MENTION_ADD_FEATURE_FLAG_KEY,
   raftbenchOverview: RAFTBENCH_OVERVIEW_FLAG_KEY,
-  // The person's places on the desktop rail (task #415): see RAIL_PLACES_FLAG_KEY.
-  railPlaces: RAIL_PLACES_FLAG_KEY,
+  // Apps in the phone's navigation bar, read inside the mobile App only and only with `hostBar=apps` (tab_bar_apps_v1,
+  // shared TAB_BAR_PLACES_FEATURE_FLAG_KEY; features/apps/useAppNavigationBar.ts).
+  tabBarPlaces: TAB_BAR_PLACES_FEATURE_FLAG_KEY, tabBarApps: TAB_BAR_APPS_FEATURE_FLAG_KEY,
   // The action beside ⋯ on a phone's conversation head (useChannelHeadToggles): see MOBILE_PHONE_HEADER_ACTION_FLAG_KEY.
   phoneHeaderAction: MOBILE_PHONE_HEADER_ACTION_FLAG_KEY,
-  personalAssistant: PERSONAL_ASSISTANT_FLAG_KEY,
   // A person's thread, channel and DM rows by the whole people predicate
   // (shared peopleRowMessageMoves `fullRule`, #proj-raft-ui:#321): read
   // outside React by both live paths (store/quietLine.ts peopleActivityRowsOn).
@@ -268,6 +246,7 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   publicServer: PUBLIC_SERVER_FEATURE_FLAG_KEY,
   serverLabsUi: SERVER_LABS_UI_FEATURE_FLAG_KEY,
   slackBridge: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
+  feishuBridge: FEISHU_BRIDGE_FEATURE_FLAG_KEY, // The Feishu card in Settings › IM bridges.
   // "Waiting on you" on a task's Activity row (shared taskWaitingOnYou.ts): the
   // server marks the rows (`waiting`); the web reads the flag only to re-read a
   // listed task row when `task:updated` hands the task to the reader
@@ -281,16 +260,23 @@ const SERVER_FEATURE_FLAG_REGISTRY = {
   composerLiveMarkdown: COMPOSER_LIVE_MARKDOWN_FLAG_KEY,
   // Channels, DMs and threads in object windows of their own (#proj-workspace:#377).
   chatObjectWindow: CHAT_OBJECT_WINDOW_FLAG_KEY,
-  // Composer voice dictation (#raft-feature-flag:#24): server-scoped, default off, non-guest members only.
+  // Composer voice dictation (#raft-feature-flag:#24, #wg-live:#47, #wg-live:#62): default off in prod, not seeded.
   voiceDictation: VOICE_DICTATION_FEATURE_FLAG_KEY,
+  voiceDictationDictionary: VOICE_DICTATION_DICTIONARY_FLAG_KEY,
+  voiceDictationReusablePermit: VOICE_DICTATION_REUSABLE_PERMIT_FLAG_KEY,
   // Internal-only voice dictation bad-case sample opt-in (#wg-call:#6): server-scoped, default off.
   voiceFeedbackSample: VOICE_FEEDBACK_SAMPLE_FLAG_KEY,
   workspaceArtifacts: WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY,
+  // The workspace tabs shell: see WORKSPACE_TABS_FLAG_KEY.
+  workspaceTabs: WORKSPACE_TABS_FLAG_KEY,
   // Worker v1 (docs/contracts/worker-snapshot.md): the agent page's Activity
   // tab titles its sub-agents view "Workers" and lists the agent's Workers
   // first, with Stop. Off: the view exactly as before, and the Workers routes
   // answer 404.
   workerV1: WORKER_V1_FEATURE_FLAG_KEY,
+  failedTurnNotice: FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, // Failed Turn Notice & Retry (#proj-runtime:#139); off: no reads, no UI.
+  quotaResetAutoResume: QUOTA_RESET_AUTO_RESUME_FEATURE_FLAG_KEY, // Quota Reset Auto-Resume (#proj-runtime:#151); off: existing local expiry and reset copy.
+  bottegaScreen: AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, // A Bottega agent's Screen tab (docs/contracts/agent-screen.md); off: no tab, the route 404s.
 } as const;
 
 export const REGISTERED_SERVER_FEATURE_FLAG_KEYS = Object.freeze(
@@ -330,8 +316,12 @@ const noServerSnapshot: ServerFeatureFlagSnapshot = Object.freeze({
   variants: NO_VARIANTS,
 });
 
-/** How old a server's last evaluation may get before the page coming back re-reads it. */
-export const SERVER_FEATURE_FLAG_STALE_MS = 5 * 60_000;
+/**
+ * How old a server's last evaluation may get before focus/return re-reads it.
+ * Live updates arrive via `server:features-changed` and socket reconnects, so
+ * focus re-reads are a 30-minute safety net rather than a 5-minute poll.
+ */
+export const SERVER_FEATURE_FLAG_STALE_MS = 30 * 60_000;
 
 const snapshots = new Map<string, ServerFeatureFlagSnapshot>();
 const pending = new Map<string, Promise<ServerFeatureFlagSnapshot>>();
@@ -511,7 +501,18 @@ function prefetchServerFeatureFlagsInternal(
   if (!serverId) return Promise.resolve(noServerSnapshot);
 
   const cached = snapshots.get(serverId);
-  if (!forceRefresh && cached?.resolved) return Promise.resolve(cached);
+  if (!forceRefresh && cached?.resolved) {
+    const at = evaluatedAt.get(serverId);
+    if (
+      at !== undefined
+      && currentTimeMs() - at > SERVER_FEATURE_FLAG_STALE_MS
+      && !pending.has(serverId)
+      && isJoinedServer(serverId)
+    ) {
+      void prefetchServerFeatureFlagsInternal(serverId, true, true);
+    }
+    return Promise.resolve(cached);
+  }
 
   const inFlight = pending.get(serverId);
   if (!forceRefresh && inFlight) return inFlight;
@@ -563,15 +564,15 @@ export function refreshServerFeatureFlags(
   return prefetchServerFeatureFlagsInternal(serverId, true);
 }
 
-/** Re-evaluate every joined server whose last evaluation is stale (header). */
+/** Re-evaluate only the active joined server when its last evaluation is stale (header). */
 function reReadStaleServerFeatureFlags(): void {
-  if (document.visibilityState !== "visible") return;
-  const now = currentTimeMs();
-  for (const [serverId, at] of evaluatedAt) {
-    if (now - at <= SERVER_FEATURE_FLAG_STALE_MS) continue;
-    if (pending.has(serverId) || !isJoinedServer(serverId)) continue;
-    void prefetchServerFeatureFlagsInternal(serverId, true, true);
-  }
+  if (document.visibilityState !== "visible" || !isHostPageInForeground()) return;
+  const activeServerId = useServerStore.getState().current?.id;
+  if (!activeServerId) return;
+  const at = evaluatedAt.get(activeServerId);
+  if (at === undefined || currentTimeMs() - at <= SERVER_FEATURE_FLAG_STALE_MS) return;
+  if (pending.has(activeServerId) || !isJoinedServer(activeServerId)) return;
+  void prefetchServerFeatureFlagsInternal(activeServerId, true, true);
 }
 
 /**

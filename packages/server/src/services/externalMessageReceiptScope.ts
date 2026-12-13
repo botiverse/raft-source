@@ -2,7 +2,8 @@ import { and, eq, exists, inArray, lt, ne, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 
 import type { DatabaseExecutor } from "../db/index";
-import { externalAppInstalls, externalChannelBindings, externalInboundEvents, externalMessageLinks, externalOutboundDeliveries, messages } from "../db/schema";
+import { externalAppInstalls, externalAppRegistrations, externalChannelBindings, externalInboundEvents, externalMessageLinks, externalOutboundDeliveries, messages } from "../db/schema";
+import { type ExternalOutboundProvider, externalOutboundDeliveryContractVersions } from "./externalDeliveryOutboxService";
 import { CONFIRMED_THREAD_ROOT_MISSING } from "./externalProviderPreparation";
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
 import type { SlackProviderAuthorityFence } from "./slackProviderAdapter";
@@ -74,7 +75,12 @@ export async function historicalProviderReceiptIsAbsent(
   if (!current) return false;
   const since = current.binding.consentedAt ?? current.binding.createdAt;
   if (Number(providerMessageId) * 1000 >= since.getTime()) return false;
-  const [pendingRoot] = await executor.select({ id: externalOutboundDeliveries.id }).from(externalOutboundDeliveries).where(and(
+  // Only this provider's deliveries (its contract versions and its frozen provider, as the worker reads a row):
+  // another platform's queued row with the same external ids is not this root.
+  const contractVersions = externalOutboundDeliveryContractVersions(event.provider);
+  const [pendingRoot] = contractVersions.length === 0 ? [] : await executor.select({ id: externalOutboundDeliveries.id }).from(externalOutboundDeliveries).where(and(
+    inArray(externalOutboundDeliveries.deliveryContractVersion, contractVersions),
+    sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,provider}' = ${event.provider}`,
     sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,providerAuthorityId}' = ${event.providerAuthorityId}`,
     sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,providerConversationId}' = ${event.providerConversationId}`,
     sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,raftChannelId}' = ${event.raftChannelId}`,
@@ -102,14 +108,26 @@ export type ExternalThreadReceiptResolution =
   | { kind: "conflict" }
   | { kind: "unavailable" };
 
+/**
+ * The provider message a thread reply should answer: the accepted receipt of
+ * the canonical root in this channel pair, or an accepted delivery of it.
+ * `provider` is confirmed on the binding's registration, and the receipt and
+ * the delivery fallback match only that provider's rows (a delivery by its
+ * contract version and its frozen provider, as the worker reads it).
+ */
 export async function resolveExternalThreadReceipt(input: {
   executor: DatabaseExecutor;
+  provider: ExternalOutboundProvider;
   canonicalRootMessageId: string;
   authority: SlackProviderAuthorityFence;
   allowArchivedForQueuedDelivery?: boolean;
 }): Promise<ExternalThreadReceiptResolution> {
   const { executor, authority } = input;
-  const [binding] = await executor.select().from(externalChannelBindings).where(and(
+  const [row] = await executor.select({ binding: externalChannelBindings }).from(externalChannelBindings)
+    .innerJoin(externalAppRegistrations, and(
+      eq(externalAppRegistrations.id, externalChannelBindings.registrationId),
+      eq(externalAppRegistrations.provider, input.provider),
+    )).where(and(
     eq(externalChannelBindings.id, authority.bindingId),
     eq(externalChannelBindings.installId, authority.installId),
     eq(externalChannelBindings.providerConversationId, authority.providerConversationId),
@@ -117,13 +135,14 @@ export async function resolveExternalThreadReceipt(input: {
     eq(externalChannelBindings.connectionEpoch, authority.connectionEpoch),
     eq(externalChannelBindings.state, "active"),
   )).limit(1);
+  const binding = row?.binding;
   if (!binding) return { kind: "unavailable" };
   const target = await resolveExternalConversationTarget({ executor, authorityChannelId: binding.channelId,
     allowArchivedForQueuedDelivery: input.allowArchivedForQueuedDelivery });
   if (!target || target.level !== "top_level" || (target.kind === "joint" && target.role !== "host")) return { kind: "unavailable" };
   const links = await executor.select().from(externalMessageLinks).where(and(
     eq(externalMessageLinks.raftMessageId, input.canonicalRootMessageId),
-    externalMessageReceiptScope(executor, { ...authority, provider: "slack", canonicalRaftChannelId: target.storageChannelId }),
+    externalMessageReceiptScope(executor, { ...authority, provider: input.provider, canonicalRaftChannelId: target.storageChannelId }),
   )).limit(2);
   if (links.length > 1) return { kind: "conflict" };
   if (links[0]?.providerMessageId) return { kind: "found", providerThreadId: links[0].providerMessageId };
@@ -133,8 +152,11 @@ export async function resolveExternalThreadReceipt(input: {
   if (!root) return { kind: "unavailable" };
   // A root awaiting delivery or confirmation can still become available. An
   // accepted delivery is durable evidence even if its link was lost.
-  const roots = await executor.select({ state: externalOutboundDeliveries.state,
+  const contractVersions = externalOutboundDeliveryContractVersions(input.provider);
+  const roots = contractVersions.length === 0 ? [] : await executor.select({ state: externalOutboundDeliveries.state,
     providerMessageId: externalOutboundDeliveries.providerMessageId }).from(externalOutboundDeliveries).where(and(
+    inArray(externalOutboundDeliveries.deliveryContractVersion, contractVersions),
+    sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,provider}' = ${input.provider}`,
     eq(externalOutboundDeliveries.sourceMessageId, root.id),
     ne(externalOutboundDeliveries.state, "skipped"),
     sql`${externalOutboundDeliveries.renderSnapshot} #>> '{bindingAuthority,providerAuthorityId}' = ${authority.providerAuthorityId}`,

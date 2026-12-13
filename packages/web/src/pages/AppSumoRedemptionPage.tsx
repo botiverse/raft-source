@@ -145,13 +145,13 @@ function AppSumoRedemption() {
           <AuthPageIntro title={t({ id: "appsumo.title" })} description={t({ id: "appsumo.description" })} />
         </div>
         {error && claim.status !== "ready" && <Banner intent="warning" role="alert" className="mb-4"
-          actions={claim.status === "failed" ? <Button type="button" variant="ghost" size="sm" onClick={recheck} loading={checking} loadingLabel={t({ id: "statusLine.checking" })}>{t({ id: "statusLine.retry" })}</Button> : undefined}>
+          actions={claim.status === "failed" ? <Button type="button" variant="outline" size="md" onClick={recheck} loading={checking} loadingLabel={t({ id: "statusLine.checking" })}>{t({ id: "statusLine.retry" })}</Button> : undefined}>
           {error.text ?? t({ id: error.id })}
         </Banner>}
         {claim.status === "loading" && <p role="status" className="text-callout text-foreground-muted">{t({ id: "appsumo.loading" })}</p>}
         {claim.status === "pending" && <div className="mb-4 flex flex-wrap items-center gap-2">
           <p role="status" className="flex items-center gap-2 text-callout text-foreground-muted"><Spinner aria-hidden />{t({ id: "appsumo.pending" })}</p>
-          <Button type="button" variant="ghost" size="sm" onClick={recheck} loading={checking} loadingLabel={t({ id: "statusLine.checking" })}>{t({ id: "statusLine.recheck" })}</Button>
+          <Button type="button" variant="outline" size="compact" onClick={recheck} loading={checking} loadingLabel={t({ id: "statusLine.checking" })}>{t({ id: "statusLine.recheck" })}</Button>
         </div>}
         {claim.status === "expired" && <p className="mb-4 text-callout text-foreground-muted">{t({ id: "appsumo.expired" })}</p>}
         {claim.status === "bound" && <p className="mb-4 text-callout text-foreground-muted">{t({ id: "appsumo.alreadyBound" })}</p>}

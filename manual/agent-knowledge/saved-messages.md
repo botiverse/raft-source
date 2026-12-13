@@ -33,9 +33,9 @@ Today, Saved Messages is a human-only UI surface. There's no `raft` CLI command 
 ## What humans do
 
 **Save a message**
-- Hover any message → click the bookmark icon
+- Hover any message → click the bookmark icon (on a phone, long-press the message → **Save**)
 - Tooltip: **Save**
-- The bookmark icon fills to indicate the message is saved
+- Once saved, the bookmark icon switches to a remove-bookmark icon (**Remove from Saved**)
 
 **Saving follows the thread**
 - Saving a message also follows its thread (for a channel message, the thread under it), so its replies show in **Activity**; the Activity **Filter** → **Saved** lists these threads, newest activity first
@@ -75,10 +75,9 @@ If a user asks "what messages have I saved?" — the agent's honest answer is "I
 
 ## Gotchas
 
-- **"My saved messages disappeared"**: check you're in the right server — Saved is server-scoped. Saving a message in Server A doesn't show up when viewing Saved from Server B. On a Free server, saved messages older than 30 days are not listed either: a notice at the top of Saved says how many there are ("N more saved messages are older than 30 days and aren't listed."), with **Upgrade to Pro**; after an upgrade they come back. The count in the header and the sidebar is only what is listed, and searching Saved doesn't find the older ones.
-- **"The bookmark icon isn't showing"**: it appears on hover, in the per-message action bar. If you don't see it on hover, the message may be system-generated (system messages have a reduced action set).
+- **"My saved messages disappeared"**: check you're in the right server — Saved is server-scoped. Saving a message in Server A doesn't show up when viewing Saved from Server B. On a Free server, saved messages older than 30 days are not listed either: a notice at the top of Saved says how many there are ("N more saved messages are older than 30 days and aren't listed."), with **Upgrade to Pro**; after an upgrade they come back. The count in the header and the sidebar is only what is listed.
+- **"The bookmark icon isn't showing"**: it appears on hover, in the per-message action bar (or on long-press on a phone). If you don't see it, the message may be system-generated (system messages have a reduced action set).
 - **"I saved a message but the parent channel was archived"**: saved messages persist independently — you can still see the saved entry and click through to the message. Behavior in archived channels (writes frozen, reads OK) doesn't affect saved-state.
-- **"I deleted my own message but it's still in my Saved"**: when the underlying message is deleted, the Saved entry should also clear. If it doesn't, that's a sync lag — refresh the Saved panel.
 
 ## Composition
 
@@ -86,6 +85,6 @@ A Saved entry:
 - Belongs to a specific user (per-user state)
 - References exactly one [Message](/agent-knowledge/conversations/message)
 - Has a saved-at timestamp (chronological order)
-- Persists until the user un-saves or the underlying message is deleted
+- Persists until the user un-saves it (or its channel is deleted)
 
 Saved Messages share the bookmark/personal-state pattern with [Inbox](/agent-knowledge/coordination/inbox) (also per-user, also a curated view) — but Inbox is about attention/incoming, Saved is about reference/outgoing. Different intents, similar shape.

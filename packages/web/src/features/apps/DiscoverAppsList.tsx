@@ -26,14 +26,12 @@ type ListingsResult =
   | { key: string; status: "loaded"; items: DiscoverListing[]; nextCursor: MarketplaceCursor | null; total: number; loadMoreFailed: boolean };
 
 /** One listing as its card: the redesign's card in its Discover variant (Add, or Added). */
-function DiscoverAppCard({ listing, view, onOpen, onAdd, addingId, addError, openAppKey }: {
+function DiscoverAppCard({ listing, view, onOpen, onAdd, openAppKey }: {
   listing: DiscoverListing;
   openAppKey: string | null;
   view: AppView;
   onOpen: (listing: DiscoverListing) => void;
   onAdd?: (listing: DiscoverListing) => void;
-  addingId: string | null;
-  addError: string | undefined;
 }) {
   const handleOpen = useCallback(() => onOpen(listing), [listing, onOpen]);
   const handleAdd = useCallback(() => onAdd?.(listing), [listing, onAdd]);
@@ -43,9 +41,6 @@ function DiscoverAppCard({ listing, view, onOpen, onAdd, addingId, addError, ope
       variant="discover"
       onOpen={handleOpen}
       onAdd={onAdd ? handleAdd : undefined}
-      adding={addingId === listing.id}
-      addDisabled={addingId !== null}
-      addError={addError}
       selected={openAppKey === discoverListingAppKey(listing)}
       appKey={discoverListingAppKey(listing)}
       testId={`apps-marketplace-row-${listing.id}`}
@@ -75,8 +70,8 @@ function DiscoverCardSkeletons({ canManage }: { canManage: boolean }) {
  * the card's own Add adds it at once (`onAdd`, for the people who add Apps:
  * leave it out for anyone else, and the card has no Add). An App this Server
  * has says Added. A listing has no state of its own: no problem shows here.
- * While one Add runs (`addingId`) its card says Adding… and the others' Add
- * wait; a failed one says why on its card (`addError`).
+ * Add opens a dialog (a Raft App's install confirmation, a connected
+ * service's AddServiceDialog), which says what fails.
  */
 export function DiscoverAppsList({
   filters,
@@ -85,8 +80,6 @@ export function DiscoverAppsList({
   reloadKey,
   onOpen,
   onAdd,
-  addingId = null,
-  addError = null,
   openAppKey = null,
   onClearFilters,
 }: {
@@ -99,10 +92,6 @@ export function DiscoverAppsList({
   reloadKey: number;
   onOpen: (listing: DiscoverListing) => void;
   onAdd?: (listing: DiscoverListing) => void;
-  /** The listing whose Add is running; every other card's Add waits. */
-  addingId?: string | null;
-  /** The listing whose last Add failed, and why: said on its card. */
-  addError?: { listingId: string; message: string } | null;
   /** The App whose details are open beside the list: its card shows selected. */
   openAppKey?: string | null;
   onClearFilters: () => void;
@@ -211,8 +200,6 @@ export function DiscoverAppsList({
             view={view}
             onOpen={onOpen}
             onAdd={onAdd}
-            addingId={addingId}
-            addError={addError?.listingId === listing.id ? addError.message : undefined}
             openAppKey={openAppKey}
           />
         ))}

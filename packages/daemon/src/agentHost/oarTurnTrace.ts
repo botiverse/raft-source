@@ -20,6 +20,7 @@ import {
   noteRaftMessageSendAttempt,
   noteDeliveredConversations,
   noteRaftMessageSendOutcome,
+  noteTurnInputs,
   noteRuntimeTraceCounter,
   runtimeTraceCounterAttrs,
   type RaftMessageSendOutcome,
@@ -27,7 +28,7 @@ import {
   type TurnSpanEventLimits,
 } from "../runtimeCommunicationTrace";
 import { buildRuntimeErrorDiagnosticEnvelope } from "../runtimeErrorDiagnostics";
-import { noteTurnSessionTokenTotals, noteTurnTokenUsage, type TurnTokenCounts } from "../runtimeTurnTokens";
+import { noteTurnContext, noteTurnSessionTokenTotals, noteTurnTokenUsage, type TurnTokenCounts } from "../runtimeTurnTokens";
 import type { RuntimeTurnTraceOutcome } from "../runtimeTurnTrace";
 import type { OarActivityFact } from "./oarActivity";
 
@@ -77,6 +78,7 @@ export function isOarModelWork(kinds: readonly OarTraceCounterKind[]): boolean {
 }
 
 export type OarTokenTotals = NonNullable<Extract<Event, { kind: "usage" }>["usage"]["tokens"]>;
+export type OarContextUsage = NonNullable<Extract<Event, { kind: "usage" }>["usage"]["context"]>;
 
 /** OAR's totals in the accumulator's split: OAR's `input` includes the cached parts, Raft's is uncached input only. */
 function tokenCounts(tokens: OarTokenTotals): TurnTokenCounts {
@@ -206,6 +208,11 @@ export class OarTurnTrace {
     this.event("daemon.turn.started", { reason: start.reason, ...start.attrs });
   }
 
+  /** Messages steered into the open turn: what the turn handled (`turn_targets`), not what started it. */
+  noteSteered(messages: readonly AgentMessage[]): void {
+    if (this.turnOpen && !this.awaitingExit) noteTurnInputs(this.runtimeTraceCounters.turnInputs, messages);
+  }
+
   /** Adds an event to the open span, within its cap. */
   event(name: string, attrs: Record<string, unknown>): void {
     if (this.span) addTurnSpanEvent(this.span, this.runtimeTraceCounters, name, attrs, this.options.limits);
@@ -230,6 +237,11 @@ export class OarTurnTrace {
     const before = this.sessionTokens;
     this.sessionTokens = tokenCounts(tokens);
     if (this.turnOpen && !this.awaitingExit && !this.options.tokensFromTelemetry) noteTurnSessionTokenTotals(this.runtimeTraceCounters.tokens, before, this.sessionTokens);
+  }
+
+  /** OAR's `usage.context`: how full the runtime's context is. The open turn ends with the latest reading (agent usage's context window). */
+  noteContext(context: OarContextUsage | undefined): void {
+    if (context && this.turnOpen && !this.awaitingExit) noteTurnContext(this.runtimeTraceCounters.tokens, context);
   }
 
   /** A runtime telemetry event (codex), as the legacy host adds it: an event of the span, counted, and its tokens. */

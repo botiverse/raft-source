@@ -2,6 +2,7 @@ import { Separator, IconTile, ScrollArea } from "@botiverse/raft-ui";
 import { Hash } from "lucide-react";
 import { useIntl } from "react-intl";
 import type { PublicVisibilityReadback } from "./publicVisibilityUiReducer";
+import { channelDisplayName } from "../../../components/agent/channelDisplayName";
 
 export function PublicChannelList({ channels }: { channels: PublicVisibilityReadback["exposedChannels"] }) {
   const { formatMessage } = useIntl();
@@ -34,7 +35,7 @@ export function PublicChannelList({ channels }: { channels: PublicVisibilityRead
             <Hash strokeWidth={2} />
           </IconTile>
           <span className="min-w-0 flex-1">
-            <span className="block truncate text-subhead font-semibold text-foreground">{channel.name}</span>
+            <span className="block truncate text-subhead font-semibold text-foreground">{channelDisplayName(channel, { formatMessage }).text}</span>
             {channel.description ? <span className="mt-0.5 block truncate text-footnote text-foreground-muted">{channel.description}</span> : null}
           </span>
           </div>

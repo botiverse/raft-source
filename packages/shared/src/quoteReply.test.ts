@@ -8,6 +8,7 @@ import {
   hasSameConversationQuoteRef,
   MAX_INLINE_QUOTES_PER_MESSAGE,
   parseMessageQuoteSegments,
+  projectInlineQuoteContent,
   serializeInlineQuoteBlocks,
   serializeInlineQuoteReply,
   stripLeadingQuoteReplyBlocks,
@@ -85,6 +86,12 @@ test("serializeInlineQuoteReply produces canonical 8-char shortId unified format
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0]?.excerpt, "Line one\nLine two");
   assert.equal(blocks[0]?.refId, "54a733de");
+});
+
+test("selected excerpts keep authored whitespace through serialization and parsing", () => {
+  const excerpt = "  task #41  \n\n  read the **plan** ";
+  const wire = serializeInlineQuoteReply(excerpt, "54a733de", "");
+  assert.equal(extractSameConversationQuoteBlocks(wire)[0]?.excerpt, excerpt);
 });
 
 test("formatPlainBlockquote strips nothing from excerpt and adds > markers", () => {
@@ -257,4 +264,15 @@ test("extractQuoteReplyPreviewText leads with the reply text, falls back to clea
   assert.equal(stripQuoteReplyRefsForPreview(fenced), fenced);
   const prose = "Check #general msg=54a733de when x > y";
   assert.equal(extractQuoteReplyPreviewText(prose), prose);
+});
+
+test("reader projection replaces just the referenced spans, including legacy UUIDs and the over-limit tail", () => {
+  const ref = "12345678-9abc-4def-8123-456789abcdef";
+  const sample = `> synthetic\n> msg=${ref}`;
+  const example = `~~~\n${sample}\n~~~\n\n`;
+  const reply = [example + sample, "Own reply", ...Array(11).fill(sample)].join("\n\n");
+  const content = projectInlineQuoteContent(reply, new Map([[0, "(quoted message deleted)"]]));
+  assert.ok(content.startsWith(example + `> (quoted message deleted)\n> msg=${ref}\n\nOwn reply`));
+  assert.equal(content.match(/synthetic/g)?.length, 1);
+  assert.equal(content.match(/quoted message unavailable/g)?.length, 11);
 });

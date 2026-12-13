@@ -72,7 +72,7 @@ export default function ChannelTasksPanel({ channelId, onClose }: { channelId: s
   const filter = isObjectWindow ? windowFilter : storeFilter;
   const setFilter = isObjectWindow ? setWindowFilter : setStoreFilter;
   const { channelAgents, channelHumans } = useChannelMembers(channelId);
-  const openTask = useOpenTask();
+  const openTask = useOpenTask("panel", channelId);
   const [creating, setCreating] = useState(false);
   const [collapsed, setCollapsed] = useState(INITIALLY_COLLAPSED);
   // No fetch here: the panel only sits beside its own channel, and ChatPanel

@@ -15,6 +15,7 @@ import {
 } from "./externalInvites";
 import type { ChannelExternalInvite } from "./externalInvites";
 import type { ServerRole } from "@botiverse/raft-shared";
+import { primaryUnavailableMessageId } from "../../api/primaryUnavailable";
 
 /** The trailing slot's role tag: an invitee has no role yet, and "member" draws none. */
 const NO_ROLE_TAG: ServerRole = "member";
@@ -83,7 +84,8 @@ function ExternalInviteRow({
     try {
       await revokeExternalInvite(channelId, invite.id);
     } catch (err) {
-      throw new Error(externalInviteErrorText(err, formatMessage));
+      const outageId = primaryUnavailableMessageId(err, "revoke");
+      throw new Error(outageId ? formatMessage({ id: outageId }) : externalInviteErrorText(err, formatMessage));
     }
     showToast({ title: formatMessage({ id: "channel.externalInvite.withdrawn" }, { email: invite.email }), type: "success" });
   }, [channelId, formatMessage, invite.email, invite.id]);

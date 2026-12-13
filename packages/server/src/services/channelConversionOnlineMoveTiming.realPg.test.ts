@@ -2,13 +2,11 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { eq, inArray, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { writeFile } from "node:fs/promises";
-import { actionCards, channelConversionJobs, channelExternalInvites, channels, featureFlagRules, featureFlags, messages, serverMembers, servers, tasks, users } from "../db/schema";
+import { actionCards, channelConversionJobs, channelExternalInvites, channels, messages, serverMembers, servers, tasks, users } from "../db/schema";
 import { createAgent } from "./agentService";
 import { dbTest as test } from "../test/integration/dbTest";
 import { openTestApp as startTestApp } from "../test/integration/app";
@@ -16,7 +14,7 @@ import {
   CHANNEL_CONVERSION_MAX_MESSAGES, CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS, CHANNEL_CONVERSION_ONLINE_START_BUDGET_MS,
   CHANNEL_CONVERSION_ONLINE_SWITCH_BUDGET_MS, finishOnlineMoveSwitch, setOnlineMoveSwitchLateRowsMaxForTest, setOnlineMoveSwitchStepObserverForTest,
   cancelChannelConversionJob, finishOnlineMoveCancel, getChannelConversionJob, measureConversionScope, runOnlineMoveJob, setConversionScopeLimitsForTest, startChannelToJointConversion,
-  setOnlineDrainGateHooksForTest, setOnlineGatedSwitchForTest,
+  setOnlineDrainGateHooksForTest,
 } from "./channelConversionService";
 import { CHANNEL_WRITER_GATE_RETRY_MS } from "./channelConversionFenceService";
 import { buildMoveFamilySql, loadOnlineMoveMapping, onlineMoveMappingSql, runOnlineMoveBatch, setOnlineMoveBatchObserverForTest } from "./channelConversionOnlineMover";
@@ -24,12 +22,11 @@ import { CONVERSION_RESOURCE_DESCRIPTORS } from "./channelConversionContracts";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { setOnlineMoveBudgetsLiftedForTest, setOnlineMoveStepObserverForTest } from "./channelConversionPreparation";
 import { addHuman, createChannel } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction } from "./taskConversationService";
 
 // A measurement, not a check CI runs: how long the online start
-// (channel_conversion_online_move_v1; since online_prepare_threads it pairs
+// (since online_prepare_threads it pairs
 // no thread or task conversation itself) holds its transaction for a source at
 // the size limits (CHANNEL_CONVERSION_MAX_MESSAGES messages,
 // CHANNEL_CONVERSION_MAX_SUBCONVERSATIONS threads and task conversations).
@@ -100,7 +97,7 @@ test.skipIf(!ADMIN_URL)("timing: the online start at the size limit (measurement
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const testUrl = databaseUrlFor(ADMIN_URL, databaseName);
     const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-    await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
     await setupPool.end();
     app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
     const db = getDb();
@@ -113,8 +110,6 @@ test.skipIf(!ADMIN_URL)("timing: the online start at the size limit (measurement
     const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
     await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
     await db.insert(serverMembers).values(members.map((member) => ({ serverId: server.id, userId: member.id, role: "member" as const })));
-    await db.insert(featureFlags).values({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "timing" }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
 
     const totals: number[] = [];
     const steps = new Map<string, number[]>();
@@ -234,7 +229,7 @@ test.skipIf(!ADMIN_URL)("timing: the online mover at the incident's size (measur
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const testUrl = databaseUrlFor(ADMIN_URL, databaseName);
     const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-    await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
     await setupPool.end();
     app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
     const db = getDb();
@@ -244,8 +239,6 @@ test.skipIf(!ADMIN_URL)("timing: the online mover at the incident's size (measur
     }).returning({ id: users.id });
     const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
     await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
-    await db.insert(featureFlags).values({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "incident" }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
     const channel = await createChannel(server.id, `${prefix}-room`, "incident size", "channel");
     await addHuman(channel.id, owner!.id);
     const author = { senderType: "user" as const, senderId: owner!.id };
@@ -369,7 +362,7 @@ test.skipIf(!ADMIN_URL)("timing: the online switch at the size limit, 64 and 256
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const testUrl = databaseUrlFor(ADMIN_URL, databaseName);
     const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-    await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
     await setupPool.end();
     app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
     const db = getDb();
@@ -382,8 +375,6 @@ test.skipIf(!ADMIN_URL)("timing: the online switch at the size limit, 64 and 256
     const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
     await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
     await db.insert(serverMembers).values(others.map((member) => ({ serverId: server.id, userId: member.id, role: "member" as const })));
-    await db.insert(featureFlags).values({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "switch-timing" }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
     const channelMembers = others.slice(0, SWITCH_CHANNEL_MEMBERS - 1).map((member) => member.id);
     const agent = await createAgent(server.id, `Cards${randomUUID().slice(0, 6)}`, { runtime: "claude", model: "sonnet" });
 
@@ -571,7 +562,7 @@ test.skipIf(!ADMIN_URL)("timing: the online path end to end at the incident's si
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const testUrl = databaseUrlFor(ADMIN_URL, databaseName);
     const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-    await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
     await setupPool.end();
     app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
     const db = getDb();
@@ -584,8 +575,6 @@ test.skipIf(!ADMIN_URL)("timing: the online path end to end at the incident's si
     const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
     await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
     await db.insert(serverMembers).values(members.map((member) => ({ serverId: server.id, userId: member.id, role: "member" as const })));
-    await db.insert(featureFlags).values({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "scaling" }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
 
     const stat = (values: number[], digits = 1) => `median ${median(values).toFixed(digits)} max ${Math.max(...values).toFixed(digits)}`;
     const report: string[] = [`online path end to end, local Postgres (not staging), ${SCALING_MEMBERS} members, ${SCALING_RUNS} runs each`];
@@ -683,8 +672,7 @@ test.skipIf(!ADMIN_URL)("timing: the online path end to end at the incident's si
   }
 });
 
-// The gated switch (channel_conversion_online_gated_switch_v1, #wg-rbac:#114
-// PR c) at the incident's size and at 100 and 500 subconversations: the
+// The gated switch (#wg-rbac:#114 PR c) at the incident's size and at 100 and 500 subconversations: the
 // refusal window (the gate's commit to the switch's), the verify's
 // transactions, and the switch's own transaction (its steps), which must not
 // grow with the thread count. Acceptance (Tenny, d7dab2be): the refusal
@@ -701,7 +689,7 @@ test.skipIf(!ADMIN_URL)("timing: the gated switch's refusal window at the incide
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     const testUrl = databaseUrlFor(ADMIN_URL, databaseName);
     const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-    await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+    await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
     await setupPool.end();
     app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
     const db = getDb();
@@ -714,8 +702,6 @@ test.skipIf(!ADMIN_URL)("timing: the gated switch's refusal window at the incide
     const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner!.id);
     await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
     await db.insert(serverMembers).values(members.map((member) => ({ serverId: server.id, userId: member.id, role: "member" as const })));
-    await db.insert(featureFlags).values({ key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "gated" }).onConflictDoNothing();
-    await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
 
     const stat = (values: number[], digits = 1) => `median ${median(values).toFixed(digits)} max ${Math.max(...values).toFixed(digits)}`;
     const report: string[] = [`gated online switch, local Postgres (not staging), ${SCALING_MEMBERS} members, ${SCALING_RUNS} runs each`];
@@ -726,7 +712,6 @@ test.skipIf(!ADMIN_URL)("timing: the gated switch's refusal window at the incide
       const verifyTransactions: number[] = [];
       const switchSteps = new Map<string, number[]>();
       setConversionScopeLimitsForTest({ subconversations: 100_000, messages: 1_000_000 });
-      setOnlineGatedSwitchForTest(true);
       try {
         for (let run = 0; run < SCALING_RUNS; run += 1) {
           const channel = await seedShape(server.id, owner!.id, members.map((member) => member.id), `${prefix}-${label}-${runIndex++}`, shape);
@@ -754,7 +739,6 @@ test.skipIf(!ADMIN_URL)("timing: the gated switch's refusal window at the incide
           assert.equal(current.status, "done", `${label}: cleaned up`);
         }
       } finally {
-        setOnlineGatedSwitchForTest(null);
         setOnlineDrainGateHooksForTest(null);
         setOnlineMoveSwitchStepObserverForTest(null);
         setConversionScopeLimitsForTest(null);

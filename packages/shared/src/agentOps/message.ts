@@ -19,6 +19,14 @@ export interface RaftMessageTask {
   number: number | null;
   status: string | null;
   assigneeName: string | null;
+  /**
+   * `true` when `assigneeName` is not a live account's own name (a deleted
+   * agent, an agent of a closed server, a retired or deleted person): it is
+   * text, never a handle, so do not mention or DM it; `text` prints
+   * `assignee=unknown` for it, never `@name`. Absent otherwise, and from
+   * a Server older than the mark.
+   */
+  assigneeNoCurrentHandle?: true;
   /** The assignee's id and kind (`human` / `agent`); null when unassigned or not sent. */
   assigneeId: string | null;
   assigneeType: string | null;
@@ -37,15 +45,26 @@ export interface RaftMessage {
    * `external` is set when the author is not a Raft account (someone mirrored
    * in from another service): its source and display name. `name` is then
    * `+<source>:<display name>`, never a Raft handle.
+   *
+   * `noCurrentHandle` is `true` when `name` is not a live account's own name
+   * (a deleted agent, whose handle may be another agent's now, an agent of a
+   * closed server, a retired or deleted person): it is text, never a handle,
+   * so do not mention or DM it; `text` prints the fixed word (`former agent` /
+   * `former member`) for it. Absent otherwise, and from a Server older than
+   * the mark.
    */
-  sender: { type: RaftSenderType; name: string | null; description: string | null; external: AgentExternalSender | null };
+  sender: { type: RaftSenderType; name: string | null; description: string | null; external: AgentExternalSender | null; noCurrentHandle?: true };
   content: string;
   attachments: RaftMessageAttachment[];
   /** Whether this message formally @mentions the receiving agent, when the Server said. */
   mentioned: boolean | null;
   task: RaftMessageTask | null;
   thread: { id: string | null; replyCount: number | null };
-  /** Canonical agent-readable line: `[target=… msg=… time=… type=…] @sender: content …`. */
+  /** When the author last edited the message (ISO UTC); absent when it was not edited. `text` then says `edited=<UTC>` in its header. */
+  editedAt?: string;
+  /** When the message was deleted (ISO UTC); absent otherwise. `content` is then the Server's placeholder sentence, and `text` says `deleted=<UTC>`. */
+  deletedAt?: string;
+  /** Canonical agent-readable line: `[target=… msg=… time=… type=… frames=1] @sender: content`, then Raft's attached frames (agentText/attachedFrames.ts). */
   text: string;
   /** The wire envelope, for fields this projection does not name. */
   raw: AgentApiMessageEnvelope;
@@ -59,8 +78,25 @@ function nullableNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+/** An ISO time the Server sent, or undefined when the value is not a time that parses. */
+function isoTime(value: unknown): string | undefined {
+  return typeof value === "string" && !Number.isNaN(Date.parse(value)) ? value : undefined;
+}
+
 function nullableString(value: unknown): string | null {
   return typeof value === "string" ? value : null;
+}
+
+/**
+ * `delegated_by` of a camel row's `delegatedBy` label (`{ name, deleted, … }`), or null. The Server's mark
+ * (`no_current_handle`) goes with the name; `deleted: true`, which the label has always carried, is read as the same
+ * mark, so a row from a Server older than the field prints no handle for a deleted assistant either.
+ */
+function agentDelegatedByOfCamelRow(label: unknown): { name: string; no_current_handle?: boolean } | null {
+  if (!label || typeof label !== "object") return null;
+  const { name, no_current_handle: mark, deleted } = label as { name?: unknown; no_current_handle?: unknown; deleted?: unknown };
+  if (!name) return null;
+  return { name: String(name), ...(mark === true || deleted === true ? { no_current_handle: true } : {}) };
 }
 
 /** Normalise an envelope (snake_case wire keys win, camelCase legacy keys fill in) into the formatter's shape. */
@@ -75,10 +111,9 @@ export function toAgentMessageLike(envelope: AgentApiMessageEnvelope): AgentMess
     sender_description: envelope.sender_description ?? envelope.senderDescription ?? null,
     sender_origin: envelope.sender_origin ?? envelope.senderOrigin ?? null,
     sender_timezone: envelope.sender_timezone ?? envelope.senderTimezone ?? null,
-    delegated_by: envelope.delegated_by
-      ?? ((envelope as { delegatedBy?: { name?: unknown } | null }).delegatedBy?.name
-        ? { name: String((envelope as { delegatedBy: { name: unknown } }).delegatedBy.name) }
-        : null),
+    // The Server's mark on the sender's name (not a live account's own): either shape, so the writer prints the fixed word, never the name.
+    ...(envelope.sender_no_current_handle === true || envelope.senderNoCurrentHandle === true ? { sender_no_current_handle: true } : {}),
+    delegated_by: envelope.delegated_by ?? agentDelegatedByOfCamelRow((envelope as { delegatedBy?: unknown }).delegatedBy),
     // Raft voice calls: a history read carries the row's `voiceCallId`.
     posted_by: envelope.posted_by ?? (envelope.voiceCallId ? "voice_call" : null),
     task_status: envelope.task_status ?? envelope.taskStatus ?? null,
@@ -88,6 +123,9 @@ export function toAgentMessageLike(envelope: AgentApiMessageEnvelope): AgentMess
     task_assignee_name: envelope.task_assignee_name ?? envelope.taskAssigneeName ?? null,
     // The Server's mark on that name (not a live account's own): either shape, so the writer never prints it as a handle.
     ...(envelope.task_assignee_no_current_handle === true || envelope.taskAssigneeNoCurrentHandle === true ? { task_assignee_no_current_handle: true } : {}),
+    // Edited or deleted (history rows spell them camelCase): `edited=` / `deleted=` in the header.
+    edited_at: envelope.edited_at ?? envelope.editedAt ?? null,
+    deleted_at: envelope.deleted_at ?? envelope.deletedAt ?? null,
     task_current_projection: envelope.task_current_projection ?? envelope.taskCurrentProjection ?? null,
     source_tasks: Array.isArray(envelope.source_tasks) ? envelope.source_tasks : null,
   } as AgentMessageLike;
@@ -126,6 +164,7 @@ export function projectRaftMessage(envelope: AgentApiMessageEnvelope, style: Raf
       name: nullableString(like.sender_name),
       description: nullableString(like.sender_description),
       external: parseAgentExternalSender(like.external_sender),
+      ...(like.sender_no_current_handle === true ? { noCurrentHandle: true as const } : {}),
     },
     content: envelope.content ?? "",
     attachments: (envelope.attachments ?? []).map((a) => ({ id: a.id, filename: a.filename })),
@@ -135,11 +174,14 @@ export function projectRaftMessage(envelope: AgentApiMessageEnvelope, style: Raf
           number: taskNumber,
           status: taskStatus,
           assigneeName: nullableString(like.task_assignee_name),
+          ...(like.task_assignee_no_current_handle === true ? { assigneeNoCurrentHandle: true as const } : {}),
           assigneeId: nullableString(like.task_assignee_id),
           assigneeType: nullableString(like.task_assignee_type),
         }
       : null,
     thread: { id: nullableString(envelope.threadId), replyCount: nullableNumber(envelope.replyCount) },
+    ...(isoTime(like.edited_at) && { editedAt: isoTime(like.edited_at) }),
+    ...(isoTime(like.deleted_at) && { deletedAt: isoTime(like.deleted_at) }),
     text: formatAgentMessageLine(like, style),
     raw: envelope,
   };

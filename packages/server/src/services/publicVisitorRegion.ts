@@ -9,9 +9,8 @@
 // caller's forged headers are not read. Anything we cannot place asks: no
 // country (including any request not through our CloudFront), a malformed one,
 // or a Canadian visitor without a province.
-// TRANSITION (Tenny, until #353): while no origin secret is configured, as in
-// production today, requestIngress still passes these headers through for
-// every non-GA request, exactly as before; delete with that branch.
+// With no origin secret configured (local, a self-host without CloudFront)
+// nothing is read, so every visitor is asked.
 //
 // Global Privacy Control (`Sec-GPC: 1`, Tenny 2026-10-15; California requires
 // honoring it) turns default-on into default-off. DNT is not honored unless a

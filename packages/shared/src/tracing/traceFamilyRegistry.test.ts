@@ -20,7 +20,7 @@ import {
 test("trace family registry has live consumers for every registered family", () => {
   assert.deepEqual(
     TRACE_FAMILY_REGISTRY.map((entry) => entry.family),
-    ["slock.state.transition", "slock.state.violation", "slock.client_error", "slock.media_preview.error", "slock.web.boot_timing", "slock.web.vitals", "slock.web.jank", "slock.web.memory", "slock.web.shell_keep_failed", "slock.web.message_receive", "slock.web.sync_gap_recovered", "slock.context_view", "slock.open_in_app", "slock.message_not_found", "slock.attachment.upload_finished", "slock.client_trace.dropped", "slock.composer.mention_list", "slock.composer.voice_dictation_session", "slock.activity.item_reappeared", "slock.activity.done_committed", "slock.activity.unread_state_flipped", "mobile.thread_open", "mobile.thread_open.shift", "mobile.realtime.session_health", "mobile.frames.nav_transition", "mobile.frames.resume", "mobile.frames.scroll", "mobile.auth.web_step_up", "mobile.http.client", "mobile.ui_error", "mobile.webview.load", "mobile.push.received", "mobile.push.presented", "mobile.push.opened", "mobile.badge.reconciled", "desktop.update.check", "desktop.update.download", "desktop.update.install", "desktop.update.applied", "desktop.update.swap", "desktop.window.recovery", "desktop.memory", "server.db.query"],
+    ["slock.state.transition", "slock.state.violation", "slock.client_error", "slock.media_preview.error", "slock.web.boot_timing", "slock.web.vitals", "slock.web.jank", "slock.web.memory", "slock.web.shell_keep_failed", "slock.web.message_receive", "slock.web.sync_gap_recovered", "slock.web.message_merge_shadow", "slock.context_view", "slock.computer.version_notice", "slock.open_in_app", "slock.message_not_found", "slock.attachment.upload_finished", "slock.client_trace.dropped", "slock.composer.mention_list", "slock.composer.voice_dictation_session", "slock.activity.item_reappeared", "slock.activity.done_committed", "slock.activity.unread_state_flipped", "mobile.thread_open", "mobile.thread_open.shift", "mobile.realtime.session_health", "mobile.frames.nav_transition", "mobile.frames.resume", "mobile.frames.scroll", "mobile.auth.web_step_up", "mobile.http.client", "mobile.ui_error", "mobile.webview.load", "mobile.push.received", "mobile.push.presented", "mobile.push.opened", "mobile.badge.reconciled", "mobile.app.background_kill", "mobile.prefetch.completed", "mobile.prefetch.outcome", "desktop.update.check", "desktop.update.download", "desktop.update.install", "desktop.update.applied", "desktop.update.swap", "desktop.update.swap_stage", "desktop.window.recovery", "desktop.memory", "server.db.query"],
   );
 
   for (const registration of TRACE_FAMILY_REGISTRY) {
@@ -58,10 +58,12 @@ test("entity-filterability is declared per family and invalid dimensions fail cl
   assert.deepEqual(traceFamilyRegistration("mobile.push.presented").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("mobile.push.opened").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("mobile.badge.reconciled").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("mobile.app.background_kill").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.update.check").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.update.download").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.update.install").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.update.applied").entityFilterableDimensions, []);
+  assert.deepEqual(traceFamilyRegistration("desktop.update.swap_stage").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.window.recovery").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("desktop.memory").entityFilterableDimensions, []);
   assert.deepEqual(traceFamilyRegistration("server.db.query").entityFilterableDimensions, []);

@@ -1455,23 +1455,60 @@ test("task #1258: a 1.x CLI records the major of a session it resumes without a 
   });
 });
 
-test("task #1258: runOpenCodeModelsCommand adds --standalone on 2.x and nothing on 1.x", () => {
-  for (const [version, expected] of [["2.0.27", ["models", "--standalone"]], ["1.18.35", ["models"]], ["2.0.26", ["models"]]] as const) {
-    let seen: readonly string[] | null = null;
-    const result = runOpenCodeModelsCommand("/tmp/home", {
-      platform: "darwin",
-      execFileSyncFn: ((command: string) => {
-        if (command === "which") return Buffer.from("/opt/opencode/bin/opencode\n");
-        return Buffer.from(`${version}\n`);
-      }) as any,
-      spawnSyncFn: ((_command: string, args: readonly string[]) => {
-        seen = args;
-        return { status: 0, stdout: "opencode/gpt-5-nano\n", stderr: "", pid: 1, output: [], signal: null };
-      }) as any,
-    });
-    assert.equal(result.status, 0);
-    assert.deepEqual(seen, expected, version);
-  }
+test("task #1258 & #proj-runtime:#140: runOpenCodeModelsCommand adds --standalone and 2.x plugin-isolation env on 2.x and neither on 1.x", () => {
+  withTempDir((root) => {
+    const fakeHome = path.join(root, "home");
+    const fakeSlockHome = path.join(root, "slock-home");
+    mkdirSync(path.join(fakeHome, ".config", "opencode"), { recursive: true });
+    writeFileSync(
+      path.join(fakeHome, ".config", "opencode", "opencode.json"),
+      JSON.stringify({ plugin: ["blocked-plugin"], provider: { custom: { name: "Custom" } } }),
+    );
+    for (const [version, expected, isolated] of [
+      ["2.0.27", ["models", "--standalone"], true],
+      ["1.18.35", ["models"], false],
+      ["2.0.26", ["models"], false],
+    ] as const) {
+      let seen: readonly string[] | null = null;
+      let seenEnv: NodeJS.ProcessEnv | undefined;
+      const prevDisableProjectConfig = process.env.OPENCODE_DISABLE_PROJECT_CONFIG;
+      const prevConfigDir = process.env.OPENCODE_CONFIG_DIR;
+      delete process.env.OPENCODE_DISABLE_PROJECT_CONFIG;
+      delete process.env.OPENCODE_CONFIG_DIR;
+      try {
+        const result = runOpenCodeModelsCommand(fakeHome, {
+          platform: "darwin",
+          slockHome: fakeSlockHome,
+          execFileSyncFn: ((command: string) => {
+            if (command === "which") return Buffer.from("/opt/opencode/bin/opencode\n");
+            return Buffer.from(`${version}\n`);
+          }) as any,
+          spawnSyncFn: ((_command: string, args: readonly string[], opts?: { env?: NodeJS.ProcessEnv }) => {
+            seen = args;
+            seenEnv = opts?.env;
+            return { status: 0, stdout: "opencode/gpt-5-nano\n", stderr: "", pid: 1, output: [], signal: null };
+          }) as any,
+        });
+        assert.equal(result.status, 0);
+        assert.deepEqual(seen, expected, version);
+        if (isolated) {
+          assert.equal(seenEnv?.OPENCODE_DISABLE_PROJECT_CONFIG, "1", version);
+          assert.equal(seenEnv?.OPENCODE_CONFIG_DIR, path.join(fakeSlockHome, "opencode-config-empty"), version);
+          const cfg = JSON.parse(String(seenEnv?.OPENCODE_CONFIG_CONTENT ?? "{}")) as Record<string, unknown>;
+          assert.equal("plugin" in cfg, false, version);
+          assert.ok(cfg.provider && typeof cfg.provider === "object" && "custom" in cfg.provider, version);
+        } else {
+          assert.equal(seenEnv?.OPENCODE_DISABLE_PROJECT_CONFIG, undefined, version);
+          assert.equal(seenEnv?.OPENCODE_CONFIG_DIR, undefined, version);
+        }
+      } finally {
+        if (prevDisableProjectConfig === undefined) delete process.env.OPENCODE_DISABLE_PROJECT_CONFIG;
+        else process.env.OPENCODE_DISABLE_PROJECT_CONFIG = prevDisableProjectConfig;
+        if (prevConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+        else process.env.OPENCODE_CONFIG_DIR = prevConfigDir;
+      }
+    }
+  });
 });
 
 // ── task #1277, B-group: the opencode launch resolves under the start attempt's cancel ──

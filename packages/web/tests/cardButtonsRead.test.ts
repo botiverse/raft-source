@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readCardButtons } from "../src/features/apps/connected-apps/ownServerCardButtons";
+import { readCardButtons, readLinkPreviewRegistration } from "../src/features/apps/connected-apps/ownServerCardButtons";
 
 // The Card buttons section's read of GET /integrations/clients/:id/action-endpoint (RFC 076 §17, #proj-apps:#73):
 // `card_buttons` since the buttons moved to the installation (#14903), `own_server_actions` from a server before it.
@@ -67,5 +67,29 @@ describe("readCardButtons", () => {
       action_endpoint: ENDPOINT,
       own_server_actions: { state: "allowed", confirmed_action_endpoint: ENDPOINT, confirmed_at: null, confirmed_by: { id: "u1", name: "Ana" } },
     })).toBeNull();
+  });
+});
+
+// The same read's link-preview registration (slock #17622), shown read-only on an App built here's Cards and links tab.
+describe("readLinkPreviewRegistration", () => {
+  it("reads the origin and the paths in the order the App registered them", () => {
+    expect(readLinkPreviewRegistration({ ...view({}), origin: "https://app.example.com", paths: ["/b/", "/a/"] }))
+      .toEqual({ origin: "https://app.example.com", additionalOrigins: [], paths: ["/b/", "/a/"] });
+  });
+
+  it("reads the additional origins (#proj-apps:#159) beside the origin", () => {
+    expect(readLinkPreviewRegistration({ ...view({}), origin: "https://app.example.com", additional_origins: ["https://new.example"], paths: ["/a/"] }))
+      .toEqual({ origin: "https://app.example.com", additionalOrigins: ["https://new.example"], paths: ["/a/"] });
+  });
+
+  it("a server before #17622 sends the origin alone: no paths", () => {
+    expect(readLinkPreviewRegistration({ ...view({}), origin: "https://app.example.com" })).toEqual({ origin: "https://app.example.com", additionalOrigins: [], paths: [] });
+  });
+
+  it("no origin, or one it can't read, is no registration", () => {
+    expect(readLinkPreviewRegistration(view({}))).toBeNull();
+    expect(readLinkPreviewRegistration({ origin: "", paths: [] })).toBeNull();
+    expect(readLinkPreviewRegistration({ origin: "https://app.example.com", paths: "/a/" })).toBeNull();
+    expect(readLinkPreviewRegistration(null)).toBeNull();
   });
 });

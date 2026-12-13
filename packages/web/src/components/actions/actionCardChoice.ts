@@ -18,6 +18,19 @@ export const PROBLEM_SCROLL_MARGIN = "scroll-mt-4";
 export const PICKER_HELP_CLASS = "wrap-anywhere text-caption text-foreground-hint";
 export const PICKER_ERROR_CLASS = "wrap-anywhere text-caption font-semibold text-danger-strong";
 export const PICKER_FRAME_INVALID = "border-danger-strong";
+/**
+ * A question's options are its content, read in full before choosing: an
+ * option's name and the lines under it (ChoiceList's description and meta;
+ * an option's description is its meta) wrap instead of being cut at one
+ * line (raft-ui ChoiceList truncates them, with the text only in a hover
+ * title, out of reach on touch). The mark stays on the first line (the row
+ * is items-start, the mark one line high). #triage:#812.
+ */
+export const CHOICE_ROWS_WRAP = [
+  "[&_[data-slot=choice-list-label]]:whitespace-normal [&_[data-slot=choice-list-label]]:wrap-anywhere",
+  "[&_[data-slot=choice-list-description]]:whitespace-normal [&_[data-slot=choice-list-description]]:wrap-anywhere",
+  "[&_[data-slot=choice-list-meta]]:whitespace-normal [&_[data-slot=choice-list-meta]]:wrap-anywhere",
+].join(" ");
 
 /** Blank as checkActionCardFormValues reads it (shared actionCardSpec BLANK, the same characters): nothing but whitespace. */
 const BLANK = /^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]*$/;

@@ -10,7 +10,10 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { BasicTracer, MemoryTraceSink, type ServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
+  activityErasedAgents,
+  activityErasedServers,
   agentActivitySummaryV2,
+  agentMigrations,
   agents,
   attachmentObjectArtifacts,
   attachmentObjectGcJobs,
@@ -18,6 +21,7 @@ import {
   attachmentObjects,
   attachments,
   attachmentStorageArtifacts,
+  channelConversionJobs,
   channels,
   featureFlags,
   messages,
@@ -163,6 +167,14 @@ test("only the variant `delete` deletes: none and `count` leave the server as it
   assert.ok(!result.purged.some((purged) => purged.serverId === recent.serverId || purged.serverId === live.serverId), "29 days, or live: never claimed");
 
   const after = await serverSnapshot(old.server.id);
+  const receipts = await getDb().select().from(activityErasedServers)
+    .where(inArray(activityErasedServers.serverId, [old.server.id, recent.server.id, live.server.id]));
+  assert.deepEqual(receipts, [{ serverId: old.server.id, purgedAt: NOW, verifiedAt: null }]);
+  const captured = await getDb().select({ id: activityErasedAgents.agentId }).from(activityErasedAgents)
+    .where(eq(activityErasedAgents.serverId, old.server.id)).orderBy(activityErasedAgents.agentId);
+  const originalAgents = await getDb().select({ id: agents.id }).from(agents)
+    .where(eq(agents.serverId, old.server.id)).orderBy(agents.id);
+  assert.deepEqual(captured, originalAgents);
   const kept = [...old.skipped.joint, ...old.skipped.receipt].sort();
   assert.deepEqual(after.channels, kept, "only the joint projection (and its thread) and the receipt channel are left");
   assert.equal(after.messages, 4, "their messages stay: 2 + 1 in the joint projection and its thread, 1 in the receipt channel");
@@ -406,11 +418,52 @@ test("a channel this version can't clear (a Guest's) is left, the server goes to
   assert.ok(!again.purged.some((purged) => purged.serverId === old.serverId), "not before then");
 });
 
+for (const status of ["pending", "running", "failed"] as const) {
+  test(`a channel with a conversion under way (job ${status}) is left with its thread and task conversation, the server goes to \`blocked\`; the job stays`, async ({ seed }) => {
+    const old = await seedPurgeable(seed);
+    await close(old.server.id, daysAgo(40));
+    const [job] = await getDb().insert(channelConversionJobs).values({
+      serverId: old.server.id, sourceChannelId: old.channel.id, sourceChannelType: "channel", status, phase: "prepare", createdByUserId: old.owner.id,
+    }).returning({ id: channelConversionJobs.id });
+    await deleteFor(old.server.id);
+
+    const result = await run();
+    const entry = result.purged.find((purged) => purged.serverId === old.serverId)!;
+    assert.equal(entry.outcome, "blocked");
+    assert.equal(entry.counts.channels_blocked_conversion, 3, "the source, its thread and its task conversation");
+    const after = await serverSnapshot(old.server.id);
+    for (const kept of [old.channel.id, old.thread.id, old.conversation.id]) assert.ok(after.channels.includes(kept), "kept");
+    assert.ok((await getDb().select({ id: messages.id }).from(messages).where(eq(messages.channelId, old.channel.id))).length > 0, "its messages too");
+    assert.equal((await getDb().select({ id: channelConversionJobs.id }).from(channelConversionJobs).where(eq(channelConversionJobs.id, job!.id))).length, 1, "the job stays");
+  });
+}
+
+for (const status of ["done", "canceled"] as const) {
+  test(`a channel whose conversion ended (job ${status}) is cleared as before`, async ({ seed }) => {
+    const old = await seedPurgeable(seed);
+    await close(old.server.id, daysAgo(40));
+    await getDb().insert(channelConversionJobs).values({
+      serverId: old.server.id, sourceChannelId: old.channel.id, sourceChannelType: "channel", status, phase: "done", createdByUserId: old.owner.id,
+    });
+    await deleteFor(old.server.id);
+
+    const result = await run();
+    const entry = result.purged.find((purged) => purged.serverId === old.serverId)!;
+    assert.equal(entry.counts.channels_blocked_conversion, undefined);
+    const after = await serverSnapshot(old.server.id);
+    for (const cleared of [old.channel.id, old.thread.id, old.conversation.id]) assert.ok(!after.channels.includes(cleared), "cleared");
+  });
+}
+
 test("idempotent: a done server is not claimed or scanned again, and every step run again over it deletes nothing and fails nothing", async ({ seed }) => {
   const old = await seedPurgeable(seed);
+  // The receipt's move ended (aborted): its Computers can go too (one under a move stays and is tried every run: closedServerPurgeComputers.db.test.ts).
+  await getDb().update(agentMigrations).set({ state: "aborted" }).where(eq(agentMigrations.serverId, old.server.id));
   await close(old.server.id, daysAgo(40));
   await deleteFor(old.server.id);
-  assert.equal((await run()).purged.find((purged) => purged.serverId === old.serverId)?.outcome, "done");
+  const first = await run();
+  assert.equal(first.purged.find((purged) => purged.serverId === old.serverId)?.outcome, "done");
+  assert.equal(first.computers.find((entry) => entry.serverId === old.serverId)?.counts.computers_deleted, 3);
   const purged = await serverSnapshot(old.server.id);
 
   // done: not claimed again, nothing re-scanned (no batch, no event).
@@ -500,6 +553,45 @@ test("one server's error (an app refusing) backs off only that server, a day, at
 
   const again = await run({ apps: [app] });
   assert.ok(!again.purged.some((entry) => entry.serverId === failing.serverId), "not first in line next run: not before the day is up");
+});
+
+test("a server's failure says the origin's code, its message redacted, and its step on the delete event; a timeout's, on the run event too", async ({ seed }) => {
+  const [failing] = await twoServers(seed);
+  const origin = Object.assign(new Error('duplicate key value violates unique constraint "secret_constraint"'), { code: "23505", detail: "Key (email)=(someone@example.test) already exists." });
+  const app = {
+    id: "fake-app",
+    purgeServer: async (serverId: ServerId) => {
+      if (serverId === failing.serverId) throw new Error("Failed query: DELETE FROM things WHERE id = $1\nparams: secret-param-value", { cause: origin });
+      return { remaining: false, counts: {} };
+    },
+  } as unknown as FirstPartyApp;
+  const { sink } = await withTracer(async (sink) => ({ result: await run({ apps: [app] }), sink }));
+  const [event] = eventsNamed(sink, CLOSED_SERVER_PURGE_DELETE_SERVER_EVENT).filter((logged) => logged.attrs?.server_id === failing.serverId);
+  assert.equal(event!.attrs?.outcome, "failed");
+  assert.equal(event!.attrs?.sqlstate, "23505");
+  assert.equal(event!.attrs?.error_step, "apps");
+  assert.equal(event!.attrs?.error_message, "duplicate key value violates unique constraint");
+  const all = JSON.stringify(event!.attrs);
+  for (const leak of ["secret", "someone@example.test", "DELETE", "params"]) assert.ok(!all.includes(leak), leak);
+  assert.equal(eventsNamed(sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!.attrs?.error_message, undefined, "the run itself did not fail");
+});
+
+test("a timeout that ends the run names the server's step on the run event", async ({ seed }) => {
+  const [failing] = await twoServers(seed);
+  let channelBatches = 0;
+  const hooks = {
+    inBatch: async (serverId: ServerId, state: string) => {
+      if (serverId === failing.serverId && state === "channels" && ++channelBatches === 3) {
+        throw Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" });
+      }
+    },
+  };
+  const { result, sink } = await withTracer(async (sink) => ({ result: await run({ hooks }), sink }));
+  assert.equal(result.stoppedReason, "timeout");
+  const finished = eventsNamed(sink, CLOSED_SERVER_PURGE_RUN_EVENT)[0]!;
+  assert.equal(finished.attrs?.sqlstate, "57014");
+  assert.equal(finished.attrs?.error_step, "delete.channels");
+  assert.equal(finished.attrs?.error_message, "canceling statement due to statement timeout");
 });
 
 test("a statement timeout in the channel step backs that server off and ends the run; the next run starts with the next server", async ({ seed }) => {

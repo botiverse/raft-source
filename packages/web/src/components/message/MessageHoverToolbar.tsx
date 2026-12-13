@@ -165,9 +165,11 @@ export function MessageHoverToolbar({
       // opacity. The row turns both on the moment it is hovered or holds
       // focus, or a popup inside it is open (the reaction and More buttons
       // carry data-popup-open), so the pointer can cross onto the toolbar's
-      // upper half without dropping row hover. A hidden toolbar takes no
-      // hits, so it can't catch clicks or selection aimed at the end of the
-      // previous message, which its upper half overlaps.
+      // upper half (a continuation row's whole toolbar, which sits above the
+      // row unless it is at the top of the scroll area; raft-ui 0.109.3)
+      // without dropping row hover. A hidden toolbar takes no hits, so it
+      // can't catch clicks or selection aimed at the end of the previous
+      // message, which it overlaps.
     >
       {actions.map((action) => {
         switch (action) {

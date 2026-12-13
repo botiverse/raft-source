@@ -5,8 +5,9 @@ import { FORWARD_TOO_MANY_MESSAGES_CODE, MAX_FORWARD_DESTINATIONS, MAX_FORWARD_M
 import api from "../../api/client";
 import type { Channel } from "../../store/channelStore";
 import type { ConversationContext, Message } from "../../store/messageStore";
-import { channelLabel } from "../pickers/ChannelPicker";
+import { dmChannelLabel } from "../pickers/channelDestinationLabel";
 import { isExternalFreezeActive } from "../../utils/jointChannelLimit";
+import { channelRefText } from "../../utils/channelSigil";
 
 export { MAX_FORWARD_DESTINATIONS, MAX_FORWARD_MESSAGES };
 export type MobileForwardStep = "targets" | "preview" | "detail";
@@ -19,9 +20,9 @@ export function canForwardToTarget(channel: Channel): boolean {
   return channel.joined === true;
 }
 
-export function composerSourceLabel(channel: Channel, sourceLabelText: string, hasExplicitSourceLabel: boolean) {
-  if (hasExplicitSourceLabel || channel.type === "thread" || channel.type === "dm") return sourceLabelText;
-  return `#${channel.name}`;
+/** An agent's Lounge one can post in: not archived, and not one the server says is read-only for this person. */
+export function canForwardToLounge(channel: Channel): boolean {
+  return !channel.archivedAt && channel.canPost !== false;
 }
 
 export function composerLabelVisibility(channel: Channel) {
@@ -63,8 +64,10 @@ export function getForwardTargets(
   lowerQuery: string,
   channelActivity: Record<string, string | null> = {},
 ) {
+  // What a person types for a target (`#name`, `@peer`): a search and sort key, not a name on screen.
+  const typed = (target: Channel) => (target.type === "dm" ? dmChannelLabel(target) : channelRefText(target.name));
   const matches = (target: Channel) => !lowerQuery
-    || channelLabel(target).toLowerCase().includes(lowerQuery)
+    || typed(target).toLowerCase().includes(lowerQuery)
     || target.name.toLowerCase().includes(lowerQuery)
     || (target.peerName ?? "").toLowerCase().includes(lowerQuery)
     || (target.peerDisplayName ?? "").toLowerCase().includes(lowerQuery);
@@ -75,7 +78,7 @@ export function getForwardTargets(
       const aTime = timestampMs(channelActivity[a.id]) || timestampMs(a.createdAt);
       const bTime = timestampMs(channelActivity[b.id]) || timestampMs(b.createdAt);
       if (aTime !== bTime) return bTime - aTime;
-      const labelResult = channelLabel(a).localeCompare(channelLabel(b), undefined, { sensitivity: "base", numeric: true });
+      const labelResult = typed(a).localeCompare(typed(b), undefined, { sensitivity: "base", numeric: true });
       return labelResult || a.id.localeCompare(b.id);
     });
 }

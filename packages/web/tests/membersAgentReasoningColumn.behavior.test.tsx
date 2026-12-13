@@ -2,7 +2,9 @@ import "./helpers/domSetup";
 
 import assert from "node:assert/strict";
 import { RUNTIME_CONFIG_VERSION } from "@botiverse/raft-shared";
-import { cleanup, screen } from "@testing-library/react";
+import { act } from "react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
+import { vi } from "vitest";
 import { createIntl } from "react-intl";
 import { MemoryRouter } from "react-router-dom";
 import { MembersAgentGroup } from "../src/features/members/MembersAgentList";
@@ -174,4 +176,41 @@ test("the row's description says the level is its reasoning, and leaves out a da
   assert.doesNotMatch(description("unsupported"), /Reasoning/);
   // The cell itself shows the bare level.
   assert.equal(reasoningCell("high"), "High");
+});
+
+// Kirby (#triage:#710): a long name ran over the Status column (the title
+// never shrank). It now gives way, ending in an ellipsis, with the whole name
+// in a tooltip only while it is cut (TruncatedTooltip, measured on hover);
+// Status keeps its width (the layout: visual case
+// components.members.agent-status-lines.*).
+async function hoverName(width: { scroll: number; client: number }) {
+  const text = screen.getByTestId("member-entry-name-text");
+  Object.defineProperty(text, "scrollWidth", { configurable: true, value: width.scroll });
+  Object.defineProperty(text, "clientWidth", { configurable: true, value: width.client });
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseEnter(text);
+    act(() => { vi.advanceTimersByTime(700); });
+  } finally {
+    vi.useRealTimers();
+  }
+  return text;
+}
+
+test("a long name may shrink, ends in an ellipsis and shows whole in a tooltip while cut; Status stays fixed", async () => {
+  const name = "Bartholomew Fitzgerald-Montgomery the Third";
+  show([{ ...agentEntry("long", {}), name }]);
+  const title = screen.getByTestId("member-entry-name");
+  assert.equal(title.className.split(" ").includes("flex-none"), false, "the name is not kept from shrinking");
+  assert.equal(screen.getByTestId("members-agent-status-long").className.split(" ").includes("shrink-0"), true, "Status keeps its width");
+  const text = await hoverName({ scroll: 400, client: 120 });
+  assert.equal(text.className.split(" ").includes("truncate"), true, "it ends in an ellipsis");
+  const popup = document.querySelector('[data-slot="tooltip-content"]');
+  assert.equal(popup?.textContent, name, "the whole name in a tooltip");
+});
+
+test("a name that fits has no tooltip", async () => {
+  show([{ ...agentEntry("short", {}), name: "Sage" }]);
+  await hoverName({ scroll: 40, client: 120 });
+  assert.equal(document.querySelector('[data-slot="tooltip-content"]') === null, true, "no tooltip for a name that fits");
 });

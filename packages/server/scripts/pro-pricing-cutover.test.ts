@@ -281,7 +281,8 @@ test("a dry run into a store: the launch line first, the probe, report-<sha256>.
   assert.match(run.stderr, new RegExp(`report SHA-256: ${sha256Hex(bytes)}`));
   assert.deepEqual(run.last, {
     event: "summary", mode: "dry-run", reportSha256: sha256Hex(bytes), notifiedSha256: null, subscriptions: 3, move: 3, held: 0, wait: 0, manual: 0, notNotified: 0,
-    finishRefund: 0, done: 0, refunds: 0, refundTotalCents: 0, nonUsd: 0, probeAllowed: true, failed: 0,
+    // The two cheaper monthly ones are refunded the rest of the month's difference (cindyz, 11-30).
+    finishRefund: 0, done: 0, refunds: 2, refundTotalCents: 1420, nonUsd: 0, probeAllowed: true, failed: 0,
   });
   noIds(run.summaryText);
 });

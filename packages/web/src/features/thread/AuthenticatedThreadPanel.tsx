@@ -50,6 +50,7 @@ import { useOwnerDocument } from "../../utils/ownerDocument";
 import { useObjectWindow } from "../objectWindows";
 import { useMediaQuery } from "../../hooks/effectPrimitives";
 import { useIndependentThreadChannel } from "./useIndependentThreadChannel";
+import { useTaskSurface, useTaskSurfaceAnchor } from "./taskSurface";
 import type { ThreadPanelProps } from "./threadPanelTypes";
 
 /** A stable empty Lounge list for a store state written without the slice. */
@@ -72,6 +73,7 @@ export function AuthenticatedThreadPanel({
   edge = "attached",
   onClose,
   inWindow,
+  inTab = false,
   threadIdentity,
   onFocusedMessageConsumed,
   onOpenProfile,
@@ -86,6 +88,7 @@ export function AuthenticatedThreadPanel({
   parentSlot,
   emptyState,
   searchCommandRef,
+  startCommandRef,
   backCommandRef,
   headerLeading,
   headerDrag,
@@ -110,10 +113,12 @@ export function AuthenticatedThreadPanel({
   const parentMessageId = threadIdentity?.parentMessageId ?? storeParentMessageId;
   const parentChannelId = threadIdentity?.parentChannelId ?? storeParentChannelId;
   const parentTaskId = threadIdentity?.parentTaskId ?? null;
-  const taskModalSlot = useThreadStore((s) => s.taskModal);
+  // The task surface this panel is shown in (the task dialog's slot unless one provides its own; taskSurface.ts).
+  const taskSurface = useTaskSurface();
+  const taskModalSlot = useTaskSurfaceAnchor();
   const isObjectWindow = useObjectWindow() !== null;
   const isTaskModalSurface = !isObjectWindow && presentation !== "side" && taskModalSlot !== null && threadIdentity !== undefined;
-  const isIndependentThreadSurface = isObjectWindow && threadIdentity !== undefined && parentTaskId === null;
+  const isIndependentThreadSurface = (isObjectWindow || inTab) && threadIdentity !== undefined && parentTaskId === null;
   const threadSummaries = useThreadStore((s) => s.summaries);
   const summaryThreadChannelId = parentMessageId ? (threadSummaries[parentMessageId]?.threadChannelId ?? null) : null;
   const independentThread = useIndependentThreadChannel({
@@ -147,30 +152,27 @@ export function AuthenticatedThreadPanel({
   const openThreadError = isTaskModalSurface ? taskModalSlot.error : isIndependentThreadSurface ? independentThread.resolveError : storeOpenThreadError;
   const openThreadLoading = isTaskModalSurface ? taskModalSlot.loading : isIndependentThreadSurface ? independentThread.resolving : storeOpenThreadLoading;
   const retryOpenThreadFromStore = useThreadStore((s) => s.retryOpenThread);
-  const retryTaskModal = useThreadStore((s) => s.retryTaskModal);
   const retryOpenThread = useCallback(async () => {
-    if (isTaskModalSurface) { await retryTaskModal(); return; }
+    if (isTaskModalSurface) { await taskSurface.retry(); return; }
     if (isIndependentThreadSurface) { independentThread.retryResolve(); return; }
     await retryOpenThreadFromStore();
-  }, [independentThread, isIndependentThreadSurface, isTaskModalSurface, retryOpenThreadFromStore, retryTaskModal]);
+  }, [independentThread, isIndependentThreadSurface, isTaskModalSurface, retryOpenThreadFromStore, taskSurface]);
   const ensureOpenThreadChannel = useThreadStore((s) => s.ensureOpenThreadChannel);
-  const ensureTaskModalThreadChannel = useThreadStore((s) => s.ensureTaskModalThreadChannel);
   const ensureThreadChannelForParent = useThreadStore((s) => s.ensureThreadChannelForParent);
   const ensureSurfaceThreadChannel = useCallback(() => {
-    if (isTaskModalSurface) return ensureTaskModalThreadChannel();
+    if (isTaskModalSurface) return taskSurface.ensureConversationChannel();
     if (isIndependentThreadSurface && parentChannelId && parentMessageId) {
       return ensureThreadChannelForParent(parentChannelId, parentMessageId);
     }
     return ensureOpenThreadChannel();
-  }, [ensureOpenThreadChannel, ensureTaskModalThreadChannel, ensureThreadChannelForParent, isIndependentThreadSurface, isTaskModalSurface, parentChannelId, parentMessageId]);
+  }, [ensureOpenThreadChannel, ensureThreadChannelForParent, isIndependentThreadSurface, isTaskModalSurface, parentChannelId, parentMessageId, taskSurface]);
   const clearFocusedMessage = useThreadStore((s) => s.clearFocusedMessage);
-  const clearTaskModalFocusedMessage = useThreadStore((s) => s.clearTaskModalFocusedMessage);
   const consumeFocusedMessage = useCallback(() => {
     clearOutlineFocus();
-    if (isTaskModalSurface) clearTaskModalFocusedMessage();
+    if (isTaskModalSurface) taskSurface.clearFocusedMessage();
     else if (!isIndependentThreadSurface) clearFocusedMessage();
     onFocusedMessageConsumed?.();
-  }, [clearFocusedMessage, clearOutlineFocus, clearTaskModalFocusedMessage, isIndependentThreadSurface, isTaskModalSurface, onFocusedMessageConsumed]);
+  }, [clearFocusedMessage, clearOutlineFocus, isIndependentThreadSurface, isTaskModalSurface, onFocusedMessageConsumed, taskSurface]);
   const threadBucket = useMessageStore((s) =>
     threadChannelId ? (s.channelMessages[threadChannelId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES
   );
@@ -255,7 +257,7 @@ export function AuthenticatedThreadPanel({
     handlePicPreviewSaved,
     handleCloseForwardComposer,
     handleForwardComposerSent,
-  } = useThreadSelectionActions({ parentMessageId, parentChannelId, threadChannelId, messages, parentChannel, serverSlug, formatMessage, closeThread, onClose, disableEscapeClose: Boolean(inWindow) });
+  } = useThreadSelectionActions({ parentMessageId, parentChannelId, threadChannelId, messages, parentChannel, serverSlug, formatMessage, closeThread, onClose, disableEscapeClose: Boolean(inWindow) || inTab });
 
   const { mentionMap, agentById, memberById, externalById } = useThreadMentionMaps({ parentChannelId, threadChannelId, agents });
   const routeNavigate = useNavigate();
@@ -271,7 +273,7 @@ export function AuthenticatedThreadPanel({
   useChannelRoom(parentChannelId);
 
   const { handleClose, mobileBackHandler } = useThreadPanelBack({ serverSlug, parentChannelId, parentRouteKind, location, presentation, onClose, closeThread });
-  const foldedByExpand = useRowHeadOnly("thread") && !isObjectWindow;
+  const foldedByExpand = useRowHeadOnly("thread") && !isObjectWindow && !inTab;
 
   // Visible replies feed translation through a store read by
   // <VisibleMessageTranslations>, so scrolling never re-renders this panel.
@@ -321,7 +323,7 @@ export function AuthenticatedThreadPanel({
     handleWillSend,
     threadSource,
     handleRetryRepliesLoad,
-  } = useThreadTimeline({ threadChannelId, explicitThreadChannelId: isIndependentThreadSurface ? threadChannelId : undefined, resolving: isIndependentThreadSurface ? openThreadLoading : undefined, resolveFailed: isIndependentThreadSurface ? openThreadError !== null : undefined, parentMessageId, parentTaskId, focusedMessageId, isTaskModalSurface, threadBucket, messages, setMessages, coerceThreadIngress, consumeFocusedMessage, formatMessage });
+  } = useThreadTimeline({ threadChannelId, explicitThreadChannelId: isIndependentThreadSurface ? threadChannelId : undefined, resolving: isIndependentThreadSurface ? openThreadLoading : undefined, resolveFailed: isIndependentThreadSurface ? openThreadError !== null : undefined, parentChannelId, parentMessageId, parentTaskId, focusedMessageId, isTaskModalSurface, threadBucket, messages, setMessages, coerceThreadIngress, consumeFocusedMessage, formatMessage });
   const outlineRail = useThreadOutlineRail(jumpToReply, jumpToThreadStart, { parentChannelId, parentMessageId, parentRouteKind, parentTaskId, serverSlug });
   const handleLocalThreadQuoteJump = useThreadLocalQuoteJump(parentMessageId, messages, outlineRail.onJump);
 
@@ -373,7 +375,7 @@ export function AuthenticatedThreadPanel({
     if (!parentMessageId) {
       // Task v2: the first send created the task's conversation; bind the
       // dialog to it so the panel loads and the composer posts there.
-      if (parentTaskId) useThreadStore.getState().bindTaskConversationChannel(parentTaskId, resolvedThreadChannelId);
+      if (parentTaskId) taskSurface.bindConversationChannel(parentTaskId, resolvedThreadChannelId);
       return;
     }
     const existing = useThreadStore.getState().summaries[parentMessageId];
@@ -386,21 +388,13 @@ export function AuthenticatedThreadPanel({
       firstUnreadMessageId: existing?.firstUnreadMessageId ?? null,
       ...(existing?.latestReplies ? { latestReplies: existing.latestReplies } : {}),
     });
-    // task #750: on the modal surface the durable accept also binds the
-    // taskModal slot, so the panel's identity (and composer) rebinds to the
-    // real channel. Anchor-checked so a stale accept can't clobber a newer
-    // modal. The server slug participates in the guard like every other
-    // anchor comparison in this store (#750 follow-up).
+    // task #750: on a task surface the durable accept also binds the
+    // surface's anchor, so the panel's identity (and composer) rebinds to the
+    // real channel (anchor-checked: taskSurface.ts).
     if (isTaskModalSurface) {
-      useThreadStore.setState((prev) =>
-        prev.taskModal
-        && prev.taskModal.parentMessageId === parentMessageId
-        && prev.taskModal.serverSlug === taskModalSlot?.serverSlug
-          ? { taskModal: { ...prev.taskModal, threadChannelId: resolvedThreadChannelId } }
-          : {},
-      );
+      taskSurface.bindThreadChannel({ parentMessageId, serverSlug: taskModalSlot?.serverSlug ?? null }, resolvedThreadChannelId);
     }
-  }, [parentMessageId, parentTaskId, isTaskModalSurface, taskModalSlot?.serverSlug]);
+  }, [parentMessageId, parentTaskId, isTaskModalSurface, taskModalSlot?.serverSlug, taskSurface]);
 
   const {
     threadSearchInputRef,
@@ -484,6 +478,21 @@ export function AuthenticatedThreadPanel({
       if (searchCommandRef.current === handleOpenThreadSearch) searchCommandRef.current = null;
     };
   }, [handleOpenThreadSearch, searchCommandRef]);
+  // A task surface with its own Escape (a task tab) closes the open in-task search with it (taskSurface.ts).
+  const registerSurfaceEscape = isTaskModalSurface ? taskSurface.registerEscape : undefined;
+  useEffect(() => (threadSearchOpen && registerSurfaceEscape ? registerSurfaceEscape(() => {
+    closeThreadSearch();
+    return true;
+  }) : undefined), [closeThreadSearch, registerSurfaceEscape, threadSearchOpen]);
+  // A host-drawn pull-down's Back to the top (the task dialog) scrolls to where the title's tap does.
+  useEffect(() => {
+    if (!startCommandRef) return;
+    const command = () => void jumpToThreadStart();
+    startCommandRef.current = command;
+    return () => {
+      if (startCommandRef.current === command) startCommandRef.current = null;
+    };
+  }, [jumpToThreadStart, startCommandRef]);
   // A host-drawn Back (task v2's covering column with tabs) does what the head's Back does.
   useEffect(() => {
     if (!backCommandRef) return;
@@ -539,7 +548,7 @@ export function AuthenticatedThreadPanel({
     if (resolveFailed || openThreadLoading) return (
       <ThreadPanelResolvingShell
         panelClassName={panelClassName}
-        showHeader={showHeader}
+        showHeader={showHeader && !inTab}
         mobileBackHandler={mobileBackHandler}
         handleClose={handleClose}
         closeButtonClassName={closeButtonClassName}
@@ -602,6 +611,7 @@ export function AuthenticatedThreadPanel({
         allowExpand={allowExpand}
         focusedMessageId={focusedMessageId}
         inWindow={inWindow}
+        inTab={inTab}
         originalPull={originalPull}
       />}
       {/* Folded to its head by a region expanded in its column (#189 rule 5), its content stays laid out out of sight
@@ -729,8 +739,6 @@ export function AuthenticatedThreadPanel({
         handleThreadChannelResolved={handleThreadChannelResolved}
         composerAutoFocus={composerAutoFocus}
         messages={messages}
-        parentMessageId={parentMessageId}
-        parentMessage={parentMessage}
         handleJoinParentChannel={handleJoinParentChannel}
         joiningParentChannel={joiningParentChannel}
         readOnlyComposerNotice={readOnlyComposerNotice}

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { dbTest as test } from "../test/integration/dbTest";
 import { getDb } from "../db/index";
-import { agents, channels, messageMentions, messages, servers, users } from "../db/schema";
+import { agents, channels, messageMentions, messageMutationStates, messages, servers, users } from "../db/schema";
 import { AgentOrchestrator } from "./agentOrchestrator";
 import { ensureMentionDeliveryOccurrences, recordMentionDeliveryServerDecision,
   recordMentionDeliveryTerminalError, recordMentionDeliveryIdentityDriftForIdentity,
@@ -154,4 +155,50 @@ test("an ACKed or daemon-terminal occurrence is never claimed by a later refusal
   assert.equal(sent.length, 1);
   await orch.handleMachineMessage(input.identity.machineId, { type: "agent:delivery:terminal_error", agentId: input.agentId, code: "UNSUPPORTED_DELIVERY_PATH", mentionDelivery });
   assert.equal(sent.length, 1, "only a stage-receipt drift is claimable");
+});
+
+test("a daemon DELIVERY_REJECTED terminal error skips untracked redelivery when the message was deleted or channel access was revoked", async ({ db }) => {
+  void db;
+  const deletedCase = await seed();
+  await getDb().update(messages).set({ deletedAt: new Date() }).where(eq(messages.id, deletedCase.messageId));
+  const orch = new AgentOrchestrator();
+  vi.spyOn(orch as any, "validateMachineAgentMessage").mockResolvedValue({ expectedLaunchId: deletedCase.identity.launchId, sessionId: deletedCase.identity.sessionId });
+  const sent: unknown[] = [];
+  vi.spyOn(orch as any, "sendAgentDeliveryWithAckRetry").mockImplementation(async (_machineId: unknown, msg: unknown) => { sent.push(msg); return true; });
+  await orch.handleMachineMessage(deletedCase.identity.machineId, {
+    type: "agent:delivery:terminal_error",
+    agentId: deletedCase.agentId,
+    code: "DELIVERY_REJECTED",
+    mentionDelivery: { ...deletedCase.identity, occurrenceId: deletedCase.occurrenceId, messageId: deletedCase.messageId },
+  });
+  assert.equal(sent.length, 0, "deleted message must not be redelivered untracked");
+
+  const privateCase = await seed();
+  const [msgRow] = await getDb().select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, privateCase.messageId));
+  await getDb().update(channels).set({ type: "private" }).where(eq(channels.id, msgRow!.channelId));
+  vi.spyOn(orch as any, "validateMachineAgentMessage").mockResolvedValue({ expectedLaunchId: privateCase.identity.launchId, sessionId: privateCase.identity.sessionId });
+  await orch.handleMachineMessage(privateCase.identity.machineId, {
+    type: "agent:delivery:terminal_error",
+    agentId: privateCase.agentId,
+    code: "DELIVERY_REJECTED",
+    mentionDelivery: { ...privateCase.identity, occurrenceId: privateCase.occurrenceId, messageId: privateCase.messageId },
+  });
+  assert.equal(sent.length, 0, "revoked private-channel message must not be redelivered untracked");
+
+  const editedCase = await seed();
+  const editedAt = new Date("2026-12-02T20:15:00.000Z");
+  await getDb().update(messages).set({ content: "edited synthetic text" }).where(eq(messages.id, editedCase.messageId));
+  await getDb().insert(messageMutationStates).values({ messageId: editedCase.messageId, bodyRevision: 2n, editedAt });
+  vi.spyOn(orch as any, "validateMachineAgentMessage").mockResolvedValue({ expectedLaunchId: editedCase.identity.launchId, sessionId: editedCase.identity.sessionId });
+  await orch.handleMachineMessage(editedCase.identity.machineId, {
+    type: "agent:delivery:terminal_error",
+    agentId: editedCase.agentId,
+    code: "DELIVERY_REJECTED",
+    mentionDelivery: { ...editedCase.identity, occurrenceId: editedCase.occurrenceId, messageId: editedCase.messageId },
+  });
+  assert.equal(sent.length, 1, "edited message still redelivered when access remains");
+  const redelivered = sent[0] as { message: { content: string; edited_at?: string } };
+  assert.equal(redelivered.message.content, "edited synthetic text");
+  assert.equal(redelivered.message.edited_at, editedAt.toISOString());
+  orch.shutdown();
 });

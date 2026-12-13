@@ -67,7 +67,7 @@ function fakeServer() {
     const url = new URL(String(input));
     const p = url.pathname.replace("/internal/agent-api", "");
     if (p === "/history") {
-      return Response.json({ target: "#ops", messages: [line(10, [{ id: "att-1", filename: "a.png" }]), line(11)], has_more: true, has_older: false, has_newer: true, last_read_seq: 9, model_seen_up_to_seq: 11 });
+      return Response.json({ target: "#ops", messages: [line(10, [{ id: "ab12cd34", filename: "a.png" }]), line(11)], has_more: true, has_older: false, has_newer: true, measured_writing: "frames", last_read_seq: 9, model_seen_up_to_seq: 11 });
     }
     if (p === "/attachments/att-ok/url") return Response.json({ url: "https://files.example/x?sig=1", expiresAt: "2026-10-04T08:05:00.000Z", filename: "a.png", mimeType: "image/png" });
     if (p === "/attachments/att-stream/url") return Response.json(AGENT_API_ATTACHMENT_DOWNLOAD_URL_UNAVAILABLE_RESPONSE, { status: 409 });
@@ -91,12 +91,17 @@ test("hints: \"tool\" renders text and next.command as tool calls; the default s
     assert.deepEqual(outcome.next?.operation, { name: "messages.read", args: { target: "#ops", after: 11 } });
     assert.deepEqual(outcome.next?.args, { target: "#ops", after: 11 });
   }
-  assert.ok(cli.text.includes("— use raft attachment view to download]"));
+  // The file is Raft's frame under its message; the `Download:` sentence is the hint, in the style asked for.
+  const framed = (download: string) => `[target=#ops msg=00000010 time=2026-10-04 08:00:00Z type=human frames=1] @richard: m10\n[raft attachment id=ab12cd34]\n│ a.png\nDownload: ${download}\n[target=#ops msg=00000011 time=2026-10-04 08:00:00Z type=human frames=1] @richard: m11\n`;
+  assert.equal(cli.text, `${framed("raft attachment view --id ab12cd34 --output <path>")}Newer: raft message read --target "#ops" --after 11`);
   assert.ok(cli.text.endsWith(`Newer: raft message read --target "#ops" --after 11`));
-  assert.ok(tool.text.includes(`— use attachments_download_url({ attachmentId: "att-1" }) to download]`));
+  assert.equal(tool.text, `${framed(`attachments_download_url({ attachmentId: "ab12cd34" })`)}Newer: messages_read({ target: "#ops", after: 11 })`);
   assert.ok(tool.text.endsWith(`Newer: messages_read({ target: "#ops", after: 11 })`));
   assert.ok(tool.data.messages[0]!.text.includes("attachments_download_url"), "message.text follows the style too");
-  assert.ok(!/\braft [a-z]/.test(tool.text));
+  // No CLI command anywhere in the tool style. A frame header (`[raft attachment …]`, the whole line) is Raft's mark, not a command.
+  const toolLines = tool.text.split("\n");
+  assert.deepEqual(toolLines.filter((line) => /^\[raft [^\]]*\]$/.test(line)), ["[raft attachment id=ab12cd34]"]);
+  assert.ok(toolLines.every((line) => /^\[raft [^\]]*\]$/.test(line) || !/\braft [a-z]/.test(line)), tool.text);
 
   // A step without a CLI command still carries its operation (search paging).
   const search = await raftWith("tool").messages.search({ query: "deploy", limit: 1 });

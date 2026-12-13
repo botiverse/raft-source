@@ -332,6 +332,21 @@ test("serverBadge travels on the alert and the background pushes", () => {
   assert.equal(apnsBackgroundRequest({ type: "retract", badge: 7, serverBadge: 2, serverId: SERVER_ID, groupKey: `${SERVER_ID}:c`, conversationId: "c", throughSeq: null }).body.serverBadge, 2);
 });
 
+test("computedAt and readSeq travel beside serverBadge on the alert and the background pushes (badge contract §6)", () => {
+  const alert = apnsAlertRequest(channelNotification(), 7, { serverBadge: 3, computedAt: 1_764_300_000_123, readSeq: 41 }).body;
+  assert.equal(alert.computedAt, 1_764_300_000_123);
+  assert.equal(alert.readSeq, 41);
+  assert.equal((alert.aps as { badge?: number }).badge, 7, "badge stays as before");
+  const sync = apnsBackgroundRequest({ type: "sync", badge: 7, serverId: SERVER_ID, serverBadge: 0, computedAt: 5, readSeq: 0 }).body;
+  assert.deepEqual(sync, { aps: { "content-available": 1 }, type: "sync", serverId: SERVER_ID, badge: 7, serverBadge: 0, computedAt: 5, readSeq: 0 });
+  const retract = apnsBackgroundRequest({ type: "retract", badge: 7, serverBadge: 2, computedAt: 9, readSeq: 12, serverId: SERVER_ID, groupKey: `${SERVER_ID}:c`, conversationId: "c", throughSeq: null }).body;
+  assert.equal(retract.computedAt, 9);
+  assert.equal(retract.readSeq, 12);
+  const unversioned = apnsAlertRequest(channelNotification(), undefined).body;
+  assert.equal("computedAt" in unversioned, false, "an unreadable badge sends no version");
+  assert.equal("readSeq" in unversioned, false);
+});
+
 test("a silent notification omits aps.sound", () => {
   const { body } = apnsAlertRequest(channelNotification({ envelope: { silent: true } }), 1);
   assert.equal("sound" in (body.aps as object), false);

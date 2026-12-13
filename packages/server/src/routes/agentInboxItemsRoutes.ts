@@ -12,13 +12,6 @@
 // only a runner that acks reminders through the Server can ever clear one.
 // Without it a reminder target answers as an unknown one, and none is listed
 // or counted; the daemon's own due-item path delivers the reminder.
-//
-// A personal assistant (its credential's agent has an owner) has app rows
-// only (Tenny, #wg-ax:#17): `inbox check` lists no conversation or reminder
-// row, `inbox read` / `inbox dismiss --target` refuse every target but an
-// `app:` one (refuseAssistantNonAppTarget), and `dismiss --before` takes app
-// rows only. Its owner DM reaches it through GET /events, the one path that
-// records its turns (and the WeChat mirror).
 import type { Request, Response } from "express";
 import {
   AGENT_API_INBOX_ROWS_MAX_WAITING_ROWS,
@@ -27,6 +20,7 @@ import {
   AGENT_INBOX_DISMISS_MAX_ITEMS,
   AGENT_INBOX_READ_MAX_ENTRIES,
   AGENT_INBOX_READ_REMAINING_CAP,
+  AGENT_READ_MEASURED_WRITING_FRAMES,
   RAFT_CLIENT_CAPABILITIES_HEADER,
   RAFT_HINTS,
   hasReminderServerAckCapability,
@@ -55,6 +49,7 @@ import {
   dismissReadSeq,
   inboxItemsLaunch,
   inboxReadAppEntry,
+  inboxReadAppEntrySource,
   listAgentAppItems,
   listAgentAppItemGroups,
   listAgentReminderItems,
@@ -91,21 +86,6 @@ const PRE_LAUNCH_COUNT_CAP = 1_000;
  */
 export function reminderItemsDeclared(req: Request): boolean {
   return hasReminderServerAckCapability(req.header(RAFT_CLIENT_CAPABILITIES_HEADER));
-}
-
-/** A personal assistant's request: app rows only (see the header). */
-export function isAssistantRequest(req: Request): boolean {
-  return Boolean(req.actingAgentAssistantOwnerUserId);
-}
-
-/** A personal assistant named a conversation, reminder or single event: only app items are its to read or dismiss here. */
-export function refuseAssistantNonAppTarget(res: Response): void {
-  refuse(res, 403, {
-    code: "ASSISTANT_APP_ITEMS_ONLY",
-    error: "Your owner's messages reach you by themselves; inbox read and dismiss here cover app notices only.",
-    // Sage's wording (#wg-ax:4ee99a1f): where the app notices are and how to read one.
-    suggestedNextAction: "raft inbox check lists your app notices (app:… rows); read one with raft inbox read --target app:<app>/<ref>.",
-  });
 }
 
 /** The one answer for an item that is not the agent's or does not exist. */
@@ -166,21 +146,8 @@ export async function inboxItemsListFields(input: {
   firstPage: boolean;
   /** reminderItemsDeclared(req): without it no reminder row is listed or counted in `omitted`. */
   reminderItems: boolean;
-  /** A personal assistant: app rows only, no pre-launch line (it has no conversation rows). */
-  appRowsOnly?: boolean;
-}): Promise<Pick<AgentApiInboxListResponse, "rows" | "preLaunch" | "omitted" | "appRowsOnly">> {
+}): Promise<Pick<AgentApiInboxListResponse, "rows" | "preLaunch" | "omitted">> {
   const launch = inboxItemsLaunch();
-  if (input.appRowsOnly) {
-    const appListing = launch && input.firstPage && input.list.view === "unread"
-      ? await listAgentAppItems({ serverId: input.serverId, agentId: input.agentId, launch })
-      : { rows: [], omitted: 0 };
-    return {
-      rows: orderInboxItemRows({ reminders: [], apps: appListing.rows, conversations: [] }),
-      preLaunch: null,
-      omitted: appListing.omitted > 0 ? { app: appListing.omitted, reminder: 0 } : null,
-      appRowsOnly: true,
-    };
-  }
   const conversations = await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items: input.list.items, pageRows: input.pageRows, preLaunchBefore: launch?.dayStart ?? null });
   let apps: AgentApiInboxItemRow[] = [];
   let reminders: AgentApiInboxItemRow[] = [];
@@ -234,11 +201,11 @@ export async function inboxRowsForTargets(input: {
     serverId: input.serverId,
   });
   const preLaunchBefore = inboxItemsLaunch()?.dayStart ?? null;
-  const listed = await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items, pageRows, preLaunchBefore });
+  const listed = await conversationItemRows({ includePreviewMessageId: true, agentId: input.agentId, serverId: input.serverId, items, pageRows, preLaunchBefore });
   // The Computer matches rows to what it asked by id, not by `target` (it builds that string in its own code). `pageRows` is in the rows' order.
   const rows = listed.map((row, index) => ({ ...row, channelId: pageRows[index]!.targetId }));
   const waitingRows = withWaiting && waitingItems && waitingPageRows
-    ? (await conversationItemRows({ agentId: input.agentId, serverId: input.serverId, items: waitingItems, pageRows: waitingPageRows, preLaunchBefore }))
+    ? (await conversationItemRows({ includePreviewMessageId: true, agentId: input.agentId, serverId: input.serverId, items: waitingItems, pageRows: waitingPageRows, preLaunchBefore }))
       .map((row, index) => ({ ...row, channelId: waitingPageRows[index]!.targetId }))
     : undefined;
   recordTraceEvent("server.agent_api.inbox_rows", {
@@ -308,7 +275,7 @@ async function eventTitlesShown(serverId: string, events: readonly { title: stri
   return events.some((event) => event.title !== null) && await appNotificationWakeRulesEnabled(serverId);
 }
 
-/** An App read entry with its event's title above its full text (appEventReadContent), when shown; else as it was. */
+/** An App read entry with its event's title above its full text (appEventReadContent), when shown; else as it was. A titled system event of several lines would have them folded into one under the title; no system app sets a title. */
 function withEventTitle(entry: Record<string, unknown>, event: Parameters<typeof appEventReadContent>[1], shown: boolean): Record<string, unknown> {
   if (!shown || typeof entry.content !== "string") return entry;
   return { ...entry, content: appEventReadContent(entry.content, event) };
@@ -332,10 +299,6 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
       error: "That is not an inbox item target: give a conversation, an app item (app, then a slash and the object), an app, a reminder or one app event, as the inbox list names them.",
       next: RAFT_HINTS.inboxList(),
     });
-    return;
-  }
-  if (isAssistantRequest(req) && target.kind !== "app") {
-    refuseAssistantNonAppTarget(res);
     return;
   }
   if (body.cursor !== undefined && target.kind !== "reminder") {
@@ -378,6 +341,8 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
           ...(history.peer_card && { peer_card: history.peer_card }),
           // Only `newer` (an unread page keeps its oldest); the count already says what is left.
           ...(typeof history.cut_for_size === "string" && { cut_for_size: history.cut_for_size }),
+          // The writing the page was measured in, as the history read names it.
+          ...(history.measured_writing === AGENT_READ_MEASURED_WRITING_FRAMES && { measured_writing: AGENT_READ_MEASURED_WRITING_FRAMES }),
         };
         const send = deps.prepare(reply as AgentApiInboxReadResponse);
         if (!send) return;
@@ -405,7 +370,8 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
       refuseInboxItemNotFound(res);
       return;
     }
-    const [content] = await renderAgentFacingContents([found.message], agentId, serverId);
+    // The entry's content is rendered from the row's summary (inboxReadAppEntrySource), never cut out of the delivered content.
+    const [content] = await renderAgentFacingContents([inboxReadAppEntrySource(found.message, found.event)], agentId, serverId);
     // No raw data in an inbox read (Tenny): `message read --target agent-event:<id>` shows the payload.
     const entry = withEventTitle(inboxReadAppEntry(found.message, content!), found.event, await eventTitlesShown(serverId, [found.event]));
     const send = deps.prepare({
@@ -435,7 +401,7 @@ export async function handleInboxRead(req: Request, res: Response, deps: { serve
       return;
     }
     const built = page.events.map((row) => ({ row, message: appEventMessage(row) }));
-    const contents = await renderAgentFacingContents(built.map((entry) => entry.message), agentId, serverId);
+    const contents = await renderAgentFacingContents(built.map((entry) => inboxReadAppEntrySource(entry.message, entry.row.event)), agentId, serverId);
     const titles = await eventTitlesShown(serverId, page.events.map((row) => row.event));
     const shown = withinPageBudget(
       built.map((entry, index) => ({ ...entry, entry: withEventTitle(inboxReadAppEntry(entry.message, contents[index]!), entry.row.event, titles) })),
@@ -617,10 +583,6 @@ export async function handleInboxDismiss(req: Request, res: Response, deps: { an
       });
       return;
     }
-    if (isAssistantRequest(req) && target.kind !== "app") {
-      refuseAssistantNonAppTarget(res);
-      return;
-    }
     if (target.kind === "reminder") {
       // Not an item for a runner that can't ack it on the Server (D17): unknown, not NEEDS_ACK.
       if (!reminderItemsDeclared(req)) {
@@ -687,9 +649,8 @@ export async function handleInboxDismiss(req: Request, res: Response, deps: { an
       return;
     }
     const beforeMs = before.getTime();
-    // The same selection the pre-launch line counts. A personal assistant's `before` takes app rows only.
-    const appRowsOnly = isAssistantRequest(req);
-    const selected = appRowsOnly ? [] : await conversationsBefore(agentId, before, AGENT_INBOX_DISMISS_MAX_ITEMS + 1);
+    // The same selection the pre-launch line counts.
+    const selected = await conversationsBefore(agentId, before, AGENT_INBOX_DISMISS_MAX_ITEMS + 1);
     const conversations = selected.map(({ row, at }): DismissCandidate => ({ kind: "conversation", at, row }));
     const appGroups = await listAgentAppItemGroups({ agentId, launch });
     const apps = appGroups.flatMap((group): DismissCandidate[] => {
@@ -697,7 +658,7 @@ export async function handleInboxDismiss(req: Request, res: Response, deps: { an
       return latest < beforeMs ? [{ kind: "app", at: latest, firstAt: group.at(-1)!.event.createdAt.getTime(), eventIds: group.map((row) => row.event.id) }] : [];
     });
     // Reminders are skipped, and counted as such, only where they are items (D17).
-    const reminders = reminderItemsDeclared(req) && !appRowsOnly ? await unackedReminderFires({ serverId, agentId, since: launch.at }) : [];
+    const reminders = reminderItemsDeclared(req) ? await unackedReminderFires({ serverId, agentId, since: launch.at }) : [];
     const reminderLatest = new Map<string, number>();
     for (const fire of reminders) reminderLatest.set(fire.reminderId, Math.max(reminderLatest.get(fire.reminderId) ?? 0, fire.firedAt.getTime()));
     skippedNeedsAck = [...reminderLatest.values()].filter((at) => at < beforeMs).length;

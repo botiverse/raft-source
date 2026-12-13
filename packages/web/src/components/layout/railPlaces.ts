@@ -4,17 +4,19 @@ import type { RailPlace, RailPlaceApp } from "@botiverse/raft-shared";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 import { useRailPlacesStore } from "../../store/railPlacesStore";
-import { RAIL_PLACES_FLAG_KEY, useServerFeatureFlag } from "../../store/serverFeatureFlags";
+import { useWorkspaceTabsOn } from "../../workspace/workspaceTabsFlag";
 
 /**
- * Whether the person's places are on for the current server (rail_places_v0):
- * off while the flag loads or can't be read, and in a server's pending frame,
+ * Whether the person's places are on for the current server: with the
+ * workspace tabs (`workspace_tabs_v0`; `rail_places_v0` folded into it,
+ * #proj-workspace:#500). Off while the flag loads or can't be read, and in a
+ * server's pending frame,
  * so the rail draws v1.38.3's tabs until the answer is in (as Artifacts' rail
  * entry). The rail reads the flags already loaded (`prefetch: false`, it asks
  * nothing in a pending frame); a page such as Apps may ask for them.
  */
 export function useRailPlacesOn({ pending = false, prefetch = true }: { pending?: boolean; prefetch?: boolean } = {}): boolean {
-  return useServerFeatureFlag(RAIL_PLACES_FLAG_KEY, { prefetch }).enabled && !pending;
+  return useWorkspaceTabsOn({ prefetch }) && !pending;
 }
 
 /**

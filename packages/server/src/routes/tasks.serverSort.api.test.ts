@@ -225,8 +225,22 @@ test("GET /api/tasks/server: a cursor resumes only the walk that produced it", a
     [{ s: "number", k: 0, i, c }, "task number below 1"],
     [{ s: "activity", k: "2026-05-01T00:00:00.000000Z", i: "nope", c }, "task id not a uuid"],
     [{ s: "bogus", k: 3, i, c }, "unknown sort"],
+    // Values the walk's SQL would fail on (int4, timestamptz): the cursor 400, not a 500.
+    [{ s: "number", k: 2_147_483_648, i, c }, "task number past int4"],
+    [{ s: "number", k: Number.MAX_SAFE_INTEGER, i, c }, "task number far past int4"],
+    [{ s: "activity", k: "0000-01-01T00:00:00.000000Z", i, c }, "year 0000"],
+    [{ s: "activity", k: "1969-12-31T23:59:59.999999Z", i, c }, "before 1970"],
+    [{ s: "activity", k: "2026-02-31T00:00:00.000000Z", i, c }, "a day not on the calendar"],
+    [{ s: "activity", k: "2026-05-01T24:00:00.000000Z", i, c }, "24:00"],
   ] as const) {
     await expectInvalid(`sort=${payload.s === "number" ? "number" : "activity"}&cursor=${encode(payload)}`, label);
+  }
+  // The highest int4 task number is still a cursor (it pages past every row).
+  const lastNumber = await getJson(app.baseUrl, board, `sort=number&limit=2&cursor=${encode({ s: "number", k: 2_147_483_647, i, c })}`);
+  assert.equal(lastNumber.status, 200, JSON.stringify(lastNumber.body));
+  // The (channel, number) walk's n is bound the same way.
+  for (const n of [2_147_483_648, 1e20]) {
+    await expectInvalid(`detail=summary&cursor=${encode({ c, n })}`, `(channel, number) cursor n=${n}`);
   }
 });
 
@@ -266,7 +280,9 @@ test("created_since narrows GET /api/tasks/server and /counts to tasks created a
   assert.deepEqual(await counts(`created_since=${startOfToday.toISOString()}`), { backlog: 0, todo: 0, in_progress: 0, done: 0, closed: 0 }, "the fixture's tasks were all created in the past");
 
   for (const path of ["/api/tasks/server?detail=summary&", "/api/tasks/server?", "/api/tasks/server/counts?"]) {
-    for (const value of ["yesterday", "2026-13-45", "2026-06-01T00:00:00"]) {
+    // Postgres can't compare a year-0000 instant, and JS rolls 02-31 over
+    // to March: both the 400 rather than a filter on another day or a 500.
+    for (const value of ["yesterday", "2026-13-45", "2026-06-01T00:00:00", "0000-01-01", "0000-01-01T00:00:00Z", "1969-12-31", "2026-02-31", "9999-12-31T23:59-01:00"]) {
       const res = await fetch(`${app.baseUrl}${path}created_since=${value}`, { headers: board.headers });
       assert.equal(res.status, 400, `${path}created_since=${value}`);
       const body = await res.json() as { error: string; code: string };

@@ -9,19 +9,21 @@
 // - Trailing synthetic `click` events from a pre-load pointer interaction are
 //   consumed before forwarding to the newly-loaded runtime (with a 200 ms
 //   suppression window plus unconditional `detail > 0` pointer-click guard).
-// - Both background prewarm and user-triggered loads run under
-//   `importHandledLocally` so mid-flight user presses never raise the app-wide
-//   `vite:preloadError` prompt; user-triggered failures invoke
-//   `noteChunkFailureShownInPlace`, render the synchronous recovery banner,
-//   emit `slock.composer.voice_dictation_session` error telemetry, and retry
-//   cleanly on the next press.
+// - Registered with `deferredModule` so `fetchDeferredUi()` prefetches the
+//   engine chunk in idle time on every route while preserving app-wide
+//   `vite:preloadError` stale-release detection; host-triggered loads
+//   (`prewarm()` and user presses) run under `importHandledLocally` so
+//   mid-flight user presses never raise the app-wide prompt, instead invoking
+//   `noteChunkFailureShownInPlace`, rendering the synchronous recovery banner,
+//   emitting `slock.composer.voice_dictation_session` error telemetry, and
+//   retrying cleanly on the next press.
+import { deferredModule } from "../../boot/deferredUi";
 import { loadedModule, sharedModule } from "../../boot/sharedModule";
 import { importHandledLocally, noteChunkFailureShownInPlace } from "../../utils/dynamicImportRecovery";
-import { reportVoiceDictationSession } from "../../utils/voiceDictationTrace";
+import { nextVoiceDictationSessionSeq, reportVoiceDictationSession } from "../../utils/voiceDictationTrace";
 import { matchesShortcut } from "../shortcuts/dispatcher";
-import type { VoiceDictationState } from "./voiceDictationController";
+import type { VoiceDictationControllerDeps, VoiceDictationState } from "./voiceDictationController";
 import type { ClickEventLike, PointerDownLike, VoiceDictationGestureMode } from "./voiceDictationGesture";
-import type { StartVoiceDictationMicOptions, VoiceDictationMicCapture } from "./voiceDictationMic";
 import type { VoiceDictationOutcomeReport } from "./voiceDictationOutcome";
 import type {
   ComposerVoiceDictationRuntime,
@@ -29,14 +31,30 @@ import type {
   VoiceDictationRuntimeSnapshot,
   VoiceDictationStartContext,
 } from "./voiceDictationRuntime";
-import type { VoiceDictationError, VoiceDictationTransport } from "./voiceDictationTransport";
+import { syncSubmitReadyResult } from "./voiceDictationSubmitFlush";
+import type { VoiceDictationSubmitResult } from "./voiceDictationSubmitFlush";
+import type {
+  StartVoiceDictationMicOptions,
+  VoiceDictationError,
+  VoiceDictationMicCapture,
+  VoiceDictationTransport,
+} from "./voiceDictationTransport";
 
 type VoiceDictationEngineModule = typeof import("./voiceDictationEngine");
 
 const DEFAULT_HOLD_THRESHOLD_MS = 350;
 // Match VOICE_DICTATION_CLICK_SUPPRESSION_MS without statically pulling in the gesture module.
 const CLICK_SUPPRESSION_WINDOW_MS = 200;
-const defaultLoadVoiceDictationEngine = sharedModule<VoiceDictationEngineModule>(() => import("./voiceDictationEngine"));
+// Register with `deferredModule` (without inner `importHandledLocally`, matching
+// `boot/deferredUi.tsx`) so `fetchDeferredUi()` preloads the dictation engine
+// in idle time after the first screen on every route (including Activity, Tasks,
+// and Artifacts) with 0 KB added to cold boot while preserving stale-release
+// `vite:preloadError` recovery on background prefetch. Host-triggered loads in
+// `triggerEngineLoad()` still wrap `importHandledLocally(() => loader())` so
+// mid-flight user mic presses keep failures handled in place.
+const defaultLoadVoiceDictationEngine = deferredModule<VoiceDictationEngineModule>(
+  () => import("./voiceDictationEngine"),
+);
 let activeEngineLoader: () => Promise<VoiceDictationEngineModule> = defaultLoadVoiceDictationEngine;
 
 /** Test seam: control engine chunk resolution/rejection deterministically. */
@@ -46,22 +64,18 @@ export function __setVoiceDictationEngineLoaderForTest(
   activeEngineLoader = loader ? sharedModule(loader) : defaultLoadVoiceDictationEngine;
 }
 
-let cachedDefaultTransport: VoiceDictationTransport | null = null;
-function getDefaultTransport(engine: VoiceDictationEngineModule): VoiceDictationTransport {
-  if (!cachedDefaultTransport) {
-    cachedDefaultTransport = engine.createDirectVoiceDictationTransport();
-  }
-  return cachedDefaultTransport;
-}
-
 const IDLE_STATE: VoiceDictationState = Object.freeze({
   phase: "idle",
   audioLevel: 0,
   provisionalRange: null,
   quota: null,
+  quotaWarning: "none",
   error: null,
-  awaitingSubmitFinal: false,
+  infoNotice: null,
+  durationWarning: null,
+  fallbackNotice: null,
   recentFeedbackTarget: null,
+  isSubmitFlushing: false,
 });
 
 const IDLE_SNAPSHOT: VoiceDictationRuntimeSnapshot = Object.freeze({
@@ -90,35 +104,80 @@ type PendingPress =
 
 export interface LazyVoiceDictationHostConfig {
   transport?: VoiceDictationTransport;
+  requestPermit?: VoiceDictationControllerDeps["requestPermit"];
   startMic?: (options: StartVoiceDictationMicOptions) => Promise<VoiceDictationMicCapture>;
+  resolvePreferredMic?: VoiceDictationControllerDeps["resolvePreferredMic"];
+  httpFallback?: boolean;
+  retentionTtlMs?: number;
+  slowFallbackDelayMs?: number;
+  submitFlushMaxWaitMs?: number;
+  fetch?: VoiceDictationControllerDeps["fetch"];
+  createWebSocket?: VoiceDictationControllerDeps["createWebSocket"];
+  reusablePool?: VoiceDictationControllerDeps["reusablePool"];
+  opusEnv?: VoiceDictationControllerDeps["opusEnv"];
   holdThresholdMs?: number;
   maxLength?: number;
   postStartFocusCheckMs?: number;
-  submitFinalWaitMs?: number;
   stopPostRollMs?: number;
+  deadMicSilenceMs?: number;
+  minRecordingMs?: number;
+  durationWarningThresholdSeconds?: number;
+  parallelConnect?: boolean | "auto";
+  now?: () => number;
   onOutcomeReport?: (report: VoiceDictationOutcomeReport) => void;
   getContactHints?: (serverId: string) => readonly string[] | undefined;
 }
 
-/** The keys dictation reads (Esc cancels, Undo takes back): from the textarea or the live Markdown editor. */
-export type VoiceDictationKeyEvent = Pick<KeyboardEvent, "key" | "shiftKey" | "metaKey" | "ctrlKey" | "altKey" | "preventDefault">;
+/** The keys dictation reads (toggle shortcut, Esc cancels, Undo takes back): from the textarea or the live Markdown editor. */
+export type VoiceDictationKeyEvent = Pick<KeyboardEvent, "key" | "shiftKey" | "metaKey" | "ctrlKey" | "altKey" | "preventDefault"> & {
+  code?: string;
+  repeat?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+};
+
+export interface VoiceDictationKeyDownOptions {
+  enabled?: boolean;
+  quotaExhausted?: boolean;
+  ctx?: VoiceDictationStartContext;
+}
+
+function isDictationImeComposing(e: VoiceDictationKeyEvent): boolean {
+  return !!(
+    e.isComposing
+    || e.nativeEvent?.isComposing
+    || e.keyCode === 229
+    || e.nativeEvent?.keyCode === 229
+    || e.key === "Process"
+  );
+}
+
+export interface VoiceDictationReusablePrewarmTarget {
+  readonly serverId: string;
+  readonly userId: string;
+}
 
 export interface LazyVoiceDictationHost {
   subscribe: (listener: () => void) => () => void;
   getSnapshot: () => VoiceDictationRuntimeSnapshot;
   setBridge: (bridge: VoiceDictationRuntimeBridge) => void;
-  prewarm: (prewarmMic: boolean) => void;
+  prewarm: (prewarmMic: boolean, reusableTarget?: VoiceDictationReusablePrewarmTarget | null) => void;
   handlePointerDown: (pointer: PointerDownLike, ctx: VoiceDictationStartContext) => boolean;
   handlePointerUp: (pointerId: number) => void;
   handlePointerCancel: (pointerId: number) => void;
   handleClick: (ctx: VoiceDictationStartContext, event?: ClickEventLike) => void;
+  toggle: (ctx: VoiceDictationStartContext) => void;
   cancel: () => void;
   clearError: () => void;
-  handleKeyDown: (e: VoiceDictationKeyEvent) => boolean;
+  clearInfoNotice: () => void;
+  retryFallback: (attempt?: "manual" | "network_back") => void;
+  discardFallback: (reason?: "manual" | "discarded_user_edited") => void;
+  handleKeyDown: (e: VoiceDictationKeyEvent, options?: VoiceDictationKeyDownOptions) => boolean;
   onCompositionStart: () => void;
   onCompositionEnd: () => void;
-  waitForPendingFinal: () => Promise<boolean> | false | null;
   endActiveSession: () => boolean;
+  flushBeforeSubmit: () => VoiceDictationSubmitResult | Promise<VoiceDictationSubmitResult>;
   reportSubmitted: (sentText: string) => void;
   dismissFeedbackTarget: () => void;
   resetSession: () => void;
@@ -130,6 +189,8 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
   const listeners = new Set<() => void>();
   let runtime: ComposerVoiceDictationRuntime | null = null;
   let loading = false;
+  let pendingPrewarmMic = false;
+  let pendingReusableTarget: VoiceDictationReusablePrewarmTarget | null = null;
   let disposed = false;
   let unsubscribeRuntime: (() => void) | null = null;
   let bridge: VoiceDictationRuntimeBridge = {
@@ -219,13 +280,27 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
   const instantiate = (engine: VoiceDictationEngineModule): ComposerVoiceDictationRuntime => {
     if (runtime) return runtime;
     const rt = new engine.ComposerVoiceDictationRuntime({
-      transport: config.transport ?? getDefaultTransport(engine),
+      transport: config.transport,
+      requestPermit: config.requestPermit,
       startMic: config.startMic,
+      resolvePreferredMic: config.resolvePreferredMic,
+      httpFallback: config.httpFallback,
+      retentionTtlMs: config.retentionTtlMs,
+      slowFallbackDelayMs: config.slowFallbackDelayMs,
+      submitFlushMaxWaitMs: config.submitFlushMaxWaitMs,
+      fetch: config.fetch,
+      createWebSocket: config.createWebSocket,
+      reusablePool: config.reusablePool,
+      opusEnv: config.opusEnv,
       holdThresholdMs: config.holdThresholdMs,
       maxLength: config.maxLength,
       postStartFocusCheckMs: config.postStartFocusCheckMs,
-      submitFinalWaitMs: config.submitFinalWaitMs,
       stopPostRollMs: config.stopPostRollMs,
+      deadMicSilenceMs: config.deadMicSilenceMs,
+      minRecordingMs: config.minRecordingMs,
+      durationWarningThresholdSeconds: config.durationWarningThresholdSeconds,
+      parallelConnect: config.parallelConnect,
+      now: config.now,
       onOutcomeReport: config.onOutcomeReport,
       getContactHints: config.getContactHints,
     });
@@ -238,7 +313,7 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     const pending = takePendingPress();
     if (pending) {
       if (pending.kind === "click" || pending.released) {
-        rt.startLockedFromDeferredPress(pending.ctx, pending.pressedAt);
+        rt.startLockedFromDeferredPress(pending.ctx, pending.pressedAt, false);
       } else {
         const elapsed = Math.max(0, Date.now() - pending.pressedAt);
         const remainingHoldMs = pending.heldPastThreshold
@@ -247,6 +322,7 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
         rt.handlePointerDown(pending.pointer, pending.ctx, {
           pressedAt: pending.pressedAt,
           remainingHoldMs,
+          enginePreloaded: false,
         });
       }
     }
@@ -260,15 +336,50 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     return loaded ? instantiate(loaded) : null;
   };
 
-  const triggerEngineLoad = (prewarmMic = false) => {
-    if (disposed || runtime) return;
+  const runEnginePrewarm = (engine: VoiceDictationEngineModule) => {
+    void engine.prewarmVoiceDictationOpus?.();
+    if (pendingPrewarmMic) {
+      pendingPrewarmMic = false;
+      void engine.prewarmVoiceDictationMic();
+    }
+    const reusableTarget = pendingReusableTarget;
+    if (reusableTarget) {
+      pendingReusableTarget = null;
+      if (!config.transport) {
+        const customRequester = config.requestPermit
+          ? (params: Parameters<NonNullable<LazyVoiceDictationHostConfig["requestPermit"]>>[0]) =>
+              config.requestPermit!(params, { serverId: reusableTarget.serverId })
+          : undefined;
+        if (config.reusablePool && customRequester) {
+          void config.reusablePool.prewarm(
+            `${encodeURIComponent(reusableTarget.serverId)}:${encodeURIComponent(reusableTarget.userId)}`,
+            customRequester,
+          );
+        } else {
+          void engine.prewarmVoiceDictationReusable?.({
+            serverId: reusableTarget.serverId,
+            userId: reusableTarget.userId,
+            ...(customRequester ? { requestPermit: customRequester } : {}),
+          });
+        }
+      }
+    }
+  };
+
+  const triggerEngineLoad = (
+    prewarmMic = false,
+    reusableTarget?: VoiceDictationReusablePrewarmTarget | null,
+  ) => {
+    if (disposed) return;
+    if (prewarmMic) pendingPrewarmMic = true;
+    if (reusableTarget) pendingReusableTarget = reusableTarget;
     const alreadyLoaded = loadedModule(activeEngineLoader);
     if (alreadyLoaded) {
-      instantiate(alreadyLoaded);
-      if (prewarmMic) void alreadyLoaded.prewarmVoiceDictationMic();
+      runEnginePrewarm(alreadyLoaded);
+      if (!runtime) instantiate(alreadyLoaded);
       return;
     }
-    if (loading) return;
+    if (runtime || loading) return;
     loading = true;
     const loader = activeEngineLoader;
     // Always wrap in importHandledLocally: if a user clicks mic while a
@@ -278,10 +389,12 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     void importHandledLocally(() => loader()).then((engine) => {
       loading = false;
       if (disposed) return;
+      runEnginePrewarm(engine);
       instantiate(engine);
-      if (prewarmMic) void engine.prewarmVoiceDictationMic();
     }).catch((error: unknown) => {
       loading = false;
+      pendingPrewarmMic = false;
+      pendingReusableTarget = null;
       if (disposed) return;
       const pending = takePendingPress();
       if (!pending) return;
@@ -300,9 +413,20 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
         maxGapBetweenFinalsMs: null,
         preReadyChunksQueued: 0,
         preReadyChunksSent: 0,
+        sessionSeq: nextVoiceDictationSessionSeq(),
+        enginePreloaded: false,
+        engineLoadMs: null,
+        micWarmed: null,
         micStartMs: null,
+        connectMode: null,
+        micFailedAfterConnect: false,
+        permitMs: null,
+        wsOpenMs: null,
+        readyWaitMs: null,
         connectMs: null,
         finishingMs: null,
+        audioCodec: null,
+        wireAudioBytes: 0,
         errorCode: "failed",
       });
     });
@@ -363,6 +487,28 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     syncFallbackSnapshot();
   };
 
+  const toggleSession = (ctx: VoiceDictationStartContext) => {
+    if (disposed) return;
+    const rt = ensureSyncRuntime();
+    if (rt) {
+      rt.toggle(ctx);
+      return;
+    }
+    if (pendingPress) {
+      takePendingPress();
+      syncFallbackSnapshot();
+      return;
+    }
+    chunkLoadError = null;
+    pendingPress = {
+      kind: "click",
+      ctx,
+      pressedAt: Date.now(),
+    };
+    syncFallbackSnapshot();
+    triggerEngineLoad(false);
+  };
+
   // Bind synchronously if the engine chunk was already prefetched or used earlier.
   ensureSyncRuntime();
 
@@ -380,8 +526,8 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
       bridge = nextBridge;
       runtime?.setBridge(nextBridge);
     },
-    prewarm(prewarmMic) {
-      triggerEngineLoad(prewarmMic);
+    prewarm(prewarmMic, reusableTarget) {
+      triggerEngineLoad(prewarmMic, reusableTarget);
     },
     handlePointerDown(pointer, ctx) {
       if (disposed) return false;
@@ -488,6 +634,9 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
       syncFallbackSnapshot();
       triggerEngineLoad(false);
     },
+    toggle(ctx) {
+      toggleSession(ctx);
+    },
     cancel() {
       if (runtime) {
         runtime.cancel();
@@ -508,10 +657,37 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
         syncFallbackSnapshot();
       }
     },
-    handleKeyDown(e) {
+    clearInfoNotice() {
+      runtime?.clearInfoNotice();
+    },
+    retryFallback(attempt = "manual") {
+      runtime?.retryFallback(attempt);
+    },
+    discardFallback(reason = "manual") {
+      runtime?.discardFallback(reason);
+    },
+    handleKeyDown(e, options) {
+      if (isDictationImeComposing(e)) return false;
+
+      if (options?.enabled && options.ctx && matchesShortcut(e, "voice-dictation")) {
+        // Always preventDefault so browsers (Firefox / Edge) never open screenshot tools on Ctrl+Shift+S,
+        // including while held down (auto-repeat).
+        e.preventDefault();
+        if (!e.repeat) {
+          const isActive = runtime
+            ? (runtime.getSnapshot().state.phase === "starting" || runtime.getSnapshot().state.phase === "listening")
+            : pendingPress !== null;
+          if (isActive || !options.quotaExhausted) {
+            toggleSession(options.ctx);
+          }
+        }
+        return true;
+      }
+
       if (runtime) {
-        const phase = runtime.getSnapshot().state.phase;
-        if (e.key === "Escape" && (phase === "starting" || phase === "listening")) {
+        const snapState = runtime.getSnapshot().state;
+        const phase = snapState.phase;
+        if (e.key === "Escape" && (phase === "starting" || phase === "listening" || snapState.isSubmitFlushing)) {
           e.preventDefault();
           runtime.cancel();
           return true;
@@ -536,9 +712,6 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     onCompositionEnd() {
       runtime?.onCompositionEnd();
     },
-    waitForPendingFinal() {
-      return runtime?.waitForPendingFinal() ?? null;
-    },
     endActiveSession() {
       if (runtime) return runtime.endActiveSession();
       if (pendingPress) {
@@ -546,6 +719,14 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
         syncFallbackSnapshot();
       }
       return false;
+    },
+    flushBeforeSubmit() {
+      if (runtime) return runtime.flushBeforeSubmit();
+      if (pendingPress) {
+        takePendingPress();
+        syncFallbackSnapshot();
+      }
+      return syncSubmitReadyResult(false);
     },
     reportSubmitted(sentText) {
       runtime?.reportSubmitted(sentText);
@@ -563,6 +744,8 @@ export function createLazyVoiceDictationHost(config: LazyVoiceDictationHostConfi
     },
     dispose() {
       disposed = true;
+      pendingPrewarmMic = false;
+      pendingReusableTarget = null;
       takePendingPress();
       clearClickResetTimer();
       chunkLoadError = null;

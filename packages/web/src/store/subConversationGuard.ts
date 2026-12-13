@@ -1,5 +1,6 @@
 import { isSubConversationType } from "@botiverse/raft-shared";
 import { useChannelStore } from "./channelStore";
+import { isShownTaskConversation } from "./shownTaskConversations";
 import { findStoredChannel } from "./storedChannel";
 
 export interface KnownThreadChannelsSnapshot {
@@ -27,6 +28,8 @@ export function isKnownSubConversationChannel(
   if (!threadSnapshot) return false;
   if (threadSnapshot.openThreadChannelId === channelId) return true;
   if (threadSnapshot.taskModal?.threadChannelId === channelId) return true;
+  // A task tab's conversation (shownTaskConversations), as the dialog slot's.
+  if (isShownTaskConversation(channelId)) return true;
   if (threadSnapshot.followedThreads?.some((thread) => thread.threadChannelId === channelId)) return true;
   if (threadSnapshot.summaries) {
     for (const summary of Object.values(threadSnapshot.summaries)) {

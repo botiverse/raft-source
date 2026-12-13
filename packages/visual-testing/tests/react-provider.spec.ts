@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Page } from "@playwright/test";
+import { alignAuditCase, alignAuditEnabled, routeAlignAuditFonts } from "./alignAudit";
 import { homeChannelListFollowedThreads } from "../../web/visual-testing/homeChannelList";
 import {
   wideShellChannels,
@@ -1091,10 +1092,10 @@ async function quietApi(page: any, caseId: string): Promise<VisualFontRouteState
     }
     if (pathname === "/api/tasks/server") {
       // Must mirror the render host's primed useTaskStore.serverTasks (shared
-      // tasksFixture.json) — TasksPanel's mount-time summary-lane loads (task
-      // #8: ?detail=summary&status=..., matched here on pathname) would
-      // otherwise replace the primed cards (task #353). No next_cursor key:
-      // each lane reports no further pages.
+      // tasksFixture.json) — the Tasks page's mount-time lane loads
+      // (?detail=summary&..., matched here on pathname) would otherwise
+      // replace the primed rows (task #353). No next_cursor key: each lane
+      // reports no further pages.
       route.fulfill({
         status: 200,
         contentType: "application/json",
@@ -2059,7 +2060,14 @@ for (const visualCase of cases) {
       page.on("pageerror", (error: Error) => {
         console.log(`browser pageerror: ${error.message}`);
       });
+      // Only with SLOCK_ALIGN_AUDIT set (alignAudit.ts): measuring a whole screen takes longer than a capture.
+      if (alignAuditEnabled) test.setTimeout(180_000);
       const visualFonts = await quietApi(page, visualCase.id);
+      // Only with SLOCK_ALIGN_AUDIT set (alignAudit.ts): raft-design's pinned fonts.
+      await routeAlignAuditFonts(page, (pathname) => {
+        const file = visualFontFile(pathname);
+        if (file) visualFonts.served.add(file);
+      });
       // Every case renders against the fixture's declared instant, like the Android
       // visual host does (VisualFixtureData.Locale.NOW_EPOCH_MILLIS). Without this,
       // relative labels ("75 days ago" on screens.members.agent-detail.reminders)
@@ -2244,6 +2252,11 @@ for (const visualCase of cases) {
           2,
         ),
       );
+      // Only with SLOCK_ALIGN_AUDIT set (alignAudit.ts): measure the rows, after the capture.
+      await alignAuditCase(page, visualCase.id, {
+        root: isFullHeightCapture || isViewportPortalCapture ? "body" : selector,
+        viewport,
+      });
     });
   });
 }

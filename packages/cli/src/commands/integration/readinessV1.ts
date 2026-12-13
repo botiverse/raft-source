@@ -1,5 +1,7 @@
+import { quoteAgentOneLineText } from "@botiverse/raft-shared/src/agentCliSurface";
 import type { AgentManifestActionV1, AgentManifestV1 } from "./manifestV1";
 import type { ManifestObservation } from "./readiness";
+import { oneLineValue } from "../../core/outsideText";
 
 export type IntegrationAuthStatusV1 =
   | "session_present"
@@ -205,7 +207,7 @@ export function buildIntegrationReadinessV1(input: {
       overall: "auth_not_ready",
       retryable: false,
       fault_domain: "auth",
-      next_action: `Run \`raft integration login --service ${JSON.stringify(input.observation.service_id)}\` and retry.`,
+      next_action: `Run \`raft integration login --service ${quoteAgentOneLineText(input.observation.service_id)}\` and retry.`,
     };
   }
   return {
@@ -221,7 +223,7 @@ export function buildIntegrationReadinessV1(input: {
 export function formatIntegrationReadinessV1(readiness: IntegrationReadinessV1): string {
   return [
     `Readiness: ${readiness.overall}`,
-    `service: ${readiness.service_id}`,
+    `service: ${oneLineValue(readiness.service_id)}`,
     `manifest: ${readiness.manifest.status}`,
     `action: ${readiness.action.name ?? "-"}`,
     `effect: ${readiness.action.effect ?? "-"}`,

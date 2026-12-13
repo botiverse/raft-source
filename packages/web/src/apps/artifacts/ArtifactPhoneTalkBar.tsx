@@ -666,8 +666,7 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
   const reportTalkEvent = talk?.reportTalkEvent;
 
   const ownText = useRef(false);
-  const keep = useRef<(() => Promise<ArtifactCommentBoxKeep>) | null>(null);
-  const closing = useRef(false);
+  const keep = useRef<(() => ArtifactCommentBoxKeep) | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const [barEl, setBarEl] = useState<HTMLDivElement | null>(null);
   const bindBar = useCallback((el: HTMLDivElement | null) => {
@@ -688,25 +687,17 @@ export function ArtifactPhoneTalkComposer({ author, viewer }: { author: Artifact
     });
   }, [closeComposer, ownDoc, viewer]);
 
-  const dismiss = useCallback(async () => {
-    if (closing.current) return;
-    const keepNow = ownText.current ? keep.current : null;
-    if (!keepNow) {
-      finishClose();
-      return;
-    }
-    closing.current = true;
-    const kept = await keepNow();
-    closing.current = false;
-    if (kept === "unavailable" || kept === "kept") finishClose();
+  const dismiss = useCallback(() => {
+    if (ownText.current) keep.current?.();
+    finishClose();
   }, [finishClose]);
 
-  const dismissHere = useCallback(() => { void dismiss(); }, [dismiss]);
+  const dismissHere = useCallback(() => { dismiss(); }, [dismiss]);
 
   const { signal } = useDismissable(open, {
     surface: TALK_COMPOSER_SURFACE,
     element: () => barEl,
-    close: () => { void dismiss(); },
+    close: dismiss,
   });
 
   const onKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {

@@ -116,7 +116,7 @@ test("includes agents and humans as DM targets even if no DM channel exists yet"
   );
 });
 
-test("never offers another person's personal assistant; the viewer's own stays findable", () => {
+test("never offers a legacy personal assistant, not even the viewer's own", () => {
   const assistant = (id: string, ownerId: string) => ({
     id,
     name: `${ownerId}-assistant`,
@@ -143,7 +143,7 @@ test("never offers another person's personal assistant; the viewer's own stays f
     currentUser: { id: "me", email: "me@slock.ai", name: "me", displayName: null, avatarUrl: null, emailVerified: true },
     dmChannels: [],
   });
-  assert.deepEqual(results.map((result) => result.key), ["agent:a-mine"]);
+  assert.deepEqual(results.map((result) => result.key), []);
 });
 
 test("includes the current user as a self DM entity match", () => {

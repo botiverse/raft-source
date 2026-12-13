@@ -30,6 +30,7 @@ import { createOAuthClient } from "../services/oauthService";
 import { buildSearchText } from "../services/searchTokenizer";
 import { mutateMessageReaction } from "../services/messageReactionService";
 import { __setMessageCardUpdateLimitsForTests, applyMessageCardUpdate, pruneMessageCardRevisions } from "../services/messageCardService";
+import { seedExternalOutboundRoutingBinding } from "../test/externalOutboundRoutingBinding";
 import {
   __resetOrdinaryMessageOutboundAuthorizationResolverForTests,
   __setOrdinaryMessageOutboundAuthorizationResolverForTests,
@@ -691,6 +692,7 @@ test("revisions are deleted 44 days after the message was sent; the message keep
 
 test("the Slack mirror carries a card message's first fallback, and an update never posts a new Slack message", async ({ app }) => {
   const fixture = await seedFixture();
+  await seedExternalOutboundRoutingBinding(getDb(), { serverId: fixture.server.id, channelId: fixture.channel.id, ownerId: fixture.owner.id });
   const mirrored: string[] = [];
   // The outbound admission seam: what the mirror would post (admitting nothing).
   __setOrdinaryMessageOutboundAuthorizationResolverForTests(async (request) => { mirrored.push(request.sourceText); return null; });

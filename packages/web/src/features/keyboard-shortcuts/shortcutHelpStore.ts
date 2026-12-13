@@ -60,7 +60,7 @@ export function toggleShortcutHelpFromKeyboard(): void {
 }
 
 /**
- * Settings' "Customize" (the send key's card, the assistant's shortcut row): the panel, where shortcuts change,
+ * Settings' "Customize" (the send key's card): the panel, where shortcuts change,
  * opened with focus in it (#proj-frontend:#37: edits only in the panel; Settings links to it).
  */
 export function openShortcutsToCustomize(): void {

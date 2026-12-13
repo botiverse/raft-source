@@ -11,7 +11,9 @@ import { gfm } from "micromark-extension-gfm";
 import { cjkFriendlyExtension } from "micromark-extension-cjk-friendly";
 import { mathFromMarkdown } from "mdast-util-math";
 import { raftMath } from "./markdownMath";
-import type { Blockquote, Nodes, Parent } from "mdast";
+import type { Blockquote, Nodes, Parent, Root } from "mdast";
+
+export type { Nodes as RaftMarkdownNode, Root as RaftMarkdownRoot } from "mdast";
 
 export interface SourceRange {
   start: number;
@@ -90,6 +92,20 @@ export function drawnQuoteEnd(source: string, quote: Blockquote): number | null 
   return null;
 }
 
+/**
+ * `source` parsed as the web's message renderer parses it (react-markdown:
+ * mdast + GFM, CJK-friendly emphasis, Raft math, no indented code). The one
+ * parser setup for every reader that must agree with what people see.
+ */
+export function parseRaftMarkdown(source: string): Root {
+  return fromMarkdown(source, {
+    // Same as the web's message renderer (remarkDisableIndentedCode): an
+    // indented line in chat is prose, not a code block.
+    extensions: [gfm(), cjkFriendlyExtension(), raftMath(), { disable: { null: ["codeIndented"] } }],
+    mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
+  });
+}
+
 const cache = new Map<string, MarkdownStructure>();
 const CACHE_LIMIT = 64;
 
@@ -102,12 +118,7 @@ export function markdownStructure(source: string): MarkdownStructure {
   if (cached) return cached;
 
   const structure: MarkdownStructure = { code: [], links: [], quotes: [] };
-  const tree = fromMarkdown(source, {
-    // Same as the web's message renderer (remarkDisableIndentedCode): an
-    // indented line in chat is prose, not a code block.
-    extensions: [gfm(), cjkFriendlyExtension(), raftMath(), { disable: { null: ["codeIndented"] } }],
-    mdastExtensions: [gfmFromMarkdown(), mathFromMarkdown()],
-  });
+  const tree = parseRaftMarkdown(source);
   const visit = (node: Nodes, inQuote: boolean) => {
     const start = node.position?.start.offset;
     const end = node.position?.end.offset;

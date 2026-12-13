@@ -50,26 +50,44 @@ export async function canBuyPrepaid(tx: DatabaseExecutor, server: { id: string; 
 /** Server row is the shared serialization point for checkout and AppSumo binding. */
 export async function reserveStripeCheckout(db: Database, serverId: string, kind: "subscription" | "prepaid" = "subscription"): Promise<string> {
   return db.transaction(async tx => {
-    const [server] = await tx.select().from(servers).where(eq(servers.id, serverId)).for("update");
-    if (!server || server.deletedAt || server.kind !== "normal") throw new Error("Server is unavailable");
-    if (await hasAppSumoBillingReservation(tx, serverId)) {
-      throw new Error("Stripe changes are not supported for an AppSumo license. Manage the license in AppSumo or contact support.");
-    }
-    const now = new Date();
-    if (kind === "subscription" && await getActivePrepaidGrant(tx, serverId, now)) throw new PrepaidActiveError();
-    if (kind === "prepaid" && !await canBuyPrepaid(tx, server, now)) throw new PrepaidPaidSourceError();
-    const [busy] = await tx.select({ serverId: billingSourceGuards.serverId }).from(billingSourceGuards).where(and(
-      eq(billingSourceGuards.serverId, serverId), gt(billingSourceGuards.bindLeaseExpiresAt, sql`clock_timestamp()`),
-    ));
-    if (busy) throw new BillingSourceCheckBusyError();
-    const [uncertain] = await tx.select({ id: billingCheckoutAttempts.id }).from(billingCheckoutAttempts).where(and(
-      eq(billingCheckoutAttempts.serverId, serverId), inArray(billingCheckoutAttempts.state, ["creating", "ambiguous"]),
-    )).limit(1);
-    if (uncertain) throw new CheckoutOutcomeUnknownError();
+    await refuseStripeCheckout(tx, serverId, kind);
     const id = randomUUID();
     await tx.insert(billingCheckoutAttempts).values({ id, serverId, state: "creating" });
     return id;
   });
+}
+
+/**
+ * Whether reserveStripeCheckout would reserve now, reserving nothing: a retry
+ * handed its still-open Checkout back (prepaidProBilling.ts) passes the same
+ * refusals. Any refusal or error is false; the caller then takes the reserving path.
+ */
+export async function stripeCheckoutAllowed(db: Database, serverId: string, kind: "subscription" | "prepaid"): Promise<boolean> {
+  try {
+    await db.transaction(tx => refuseStripeCheckout(tx, serverId, kind));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function refuseStripeCheckout(tx: DatabaseTransaction, serverId: string, kind: "subscription" | "prepaid"): Promise<void> {
+  const [server] = await tx.select().from(servers).where(eq(servers.id, serverId)).for("update");
+  if (!server || server.deletedAt || server.kind !== "normal") throw new Error("Server is unavailable");
+  if (await hasAppSumoBillingReservation(tx, serverId)) {
+    throw new Error("Stripe changes are not supported for an AppSumo license. Manage the license in AppSumo or contact support.");
+  }
+  const now = new Date();
+  if (kind === "subscription" && await getActivePrepaidGrant(tx, serverId, now)) throw new PrepaidActiveError();
+  if (kind === "prepaid" && !await canBuyPrepaid(tx, server, now)) throw new PrepaidPaidSourceError();
+  const [busy] = await tx.select({ serverId: billingSourceGuards.serverId }).from(billingSourceGuards).where(and(
+    eq(billingSourceGuards.serverId, serverId), gt(billingSourceGuards.bindLeaseExpiresAt, sql`clock_timestamp()`),
+  ));
+  if (busy) throw new BillingSourceCheckBusyError();
+  const [uncertain] = await tx.select({ id: billingCheckoutAttempts.id }).from(billingCheckoutAttempts).where(and(
+    eq(billingCheckoutAttempts.serverId, serverId), inArray(billingCheckoutAttempts.state, ["creating", "ambiguous"]),
+  )).limit(1);
+  if (uncertain) throw new CheckoutOutcomeUnknownError();
 }
 
 export async function markCheckoutKnown(db: Database, input: { id: string; serverId: string; stripeSessionId: string }): Promise<boolean> {

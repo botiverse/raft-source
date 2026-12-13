@@ -28,6 +28,7 @@ import type { Server as SocketServer } from "socket.io";
 import { ACTIVITY_CHANGED_EVENT, ACTIVITY_DONE_UPDATED_EVENT, type ActivityChangedEvent, type ActivityDoneUpdatedEvent } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import { objectEventRecipients, objectEvents, serverMembers } from "../db/schema";
+import { requestBadgeSnapshot, requestBadgeSnapshots } from "./notifications/badgeEvents";
 import { isReceiverStatePushEnabled } from "./receiverStatePushService";
 import { jointHomeProjections, jointHomeRecords, uuidArray } from "./visibilityService";
 
@@ -53,7 +54,10 @@ export function announceActivityChanged(serverId: string, userIds: Iterable<stri
     ...(detail.object ? { object: detail.object } : {}),
     ...(detail.requestId ? { requestId: detail.requestId } : {}),
   };
-  for (const userId of new Set(userIds)) emitter.to(`user:${userId}`).emit(ACTIVITY_CHANGED_EVENT, payload);
+  const people = new Set(userIds);
+  for (const userId of people) emitter.to(`user:${userId}`).emit(ACTIVITY_CHANGED_EVENT, payload);
+  // Object Activity is in the badge (badge contract §1): a new full snapshot each.
+  requestBadgeSnapshots(people, "object_activity", emitter);
 }
 
 /**
@@ -64,6 +68,8 @@ export function announceActivityChanged(serverId: string, userIds: Iterable<stri
  * on by default). Never throws: the event is a hint, the sync pull catches up.
  */
 export function announceActivityDone(userId: string, event: ActivityDoneUpdatedEvent, io?: ActivityEmitter | null): void {
+  // Not behind the receiver-state switch: the badge snapshot is a notification surface.
+  requestBadgeSnapshot(userId, "done", io ?? emitter);
   if (!isReceiverStatePushEnabled()) return;
   const target = io ?? emitter;
   if (!target) return;

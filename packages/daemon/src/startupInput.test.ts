@@ -45,7 +45,7 @@ test("a resume with nothing new but open tasks names them instead of saying stop
   assert.equal(startup.promptSource, "resume_open_tasks");
   assert.equal(startup.prompt, formatResumeOpenTasksPrompt(openTasks, driver));
   assert.notEqual(startup.prompt, formatResumeEmptyPrompt(driver));
-  assert.match(String(startup.prompt), /#proj:#7 \[in_progress\] Ship the resume prompt/);
+  assert.match(String(startup.prompt), /- #proj:#7 \[in_progress\]\n {2}│ Ship the resume prompt\n/);
   assert.equal(startup.openTasksShown, 2);
   assert.equal(startup.unreadSummaryShown, false);
   assert.equal(startup.startOrigin, null, "a task list is not a message the start answers");
@@ -67,7 +67,7 @@ test("the unread catch-up carries the open tasks and does not end on an uncondit
   assert.equal(startup.promptSource, "resume_unread_summary");
   assert.equal(startup.prompt, formatResumeUnreadSummaryPrompt(exampleUnreadSummary, driver, openTasks));
   assert.doesNotMatch(String(startup.prompt), /then stop\./);
-  assert.match(String(startup.prompt), /Open tasks assigned to you:\n- #proj:#7 \[in_progress\] Ship the resume prompt\n- dm:@ada:#3 \[todo\] Draft the note\n- …and 1 more: `raft task list --mine`/);
+  assert.match(String(startup.prompt), /Open tasks assigned to you:\n- #proj:#7 \[in_progress\]\n {2}│ Ship the resume prompt\n- dm:@ada:#3 \[todo\]\n {2}│ Draft the note\n- …and 1 more: `raft task list --mine`/);
   assert.equal(startup.unreadSummaryShown, true);
   assert.equal(startup.openTasksShown, 2);
 

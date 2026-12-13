@@ -348,7 +348,7 @@ async function summaryBatch(view: View, cursor: Extract<ServerExportCursor, { ph
       })),
     },
   ];
-  return { ops, next: null, manifest: manifestOf(view) };
+  return { ops, next: null, manifest: manifestOf(view), conversationCount: cursor.conversations.length };
 }
 
 function isCursor(raw: JsonValue): raw is ServerExportCursor {

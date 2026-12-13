@@ -9,11 +9,13 @@ import {
   needsSlackBridgeManualRetry,
   effectiveAllowedOAuthScopes,
   SLACK_BRIDGE_PROVISIONING_PROTOCOL_VERSION,
+  type SlackBridgeChannelPair,
   type SlackBridgePreflight,
   type SlackBridgeProvisioningResponse,
   type SlackBridgeRawHealth,
 } from "@botiverse/raft-shared";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
+import { humanChannelJoinedIdsSql, resolveHumanChannelMemberSql } from "./humanChannelMembership";
 import { currentTextConfirmation } from "./appPromptTextService";
 
 import {
@@ -25,7 +27,6 @@ import {
 import {
   agents,
   channelAgents,
-  channelHumans,
   channels,
   externalActorProjections,
   externalAddressabilityProjections,
@@ -60,9 +61,10 @@ import {
   slackVerifiedIngressEvents,
   slackVerifiedIngressPartitions,
   thirdPartyAgentEvents,
-  users,
 } from "../db/schema";
 import {
+  type SlackBridgeBindingScope,
+  type SlackBridgeChannelPairRemovalById,
   type SlackBridgeProvisioningControlPlane,
   type SlackBridgeProvisioningRequestAuthority,
 } from "../routes/slackBridge";
@@ -90,7 +92,8 @@ import { listSlackCardEditPanelNotices } from "./slackCardEditSync";
 import { effectiveAgentSenderName } from "./effectiveSenderName";
 import { canUserAccessChannel, filterChannelIdsVisibleToHuman } from "./channelService";
 import { notAgentLoungeChannel } from "./agentLoungeService";
-import { lockSlackConversations } from "./slackBridgeRowLocks";
+import { lockSlackConversations, slackConversationAdvisoryKey } from "./slackBridgeRowLocks";
+import { channelsBridgedElsewhere, lockBridgeChannels } from "./externalBridgeChannelExclusivity";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -479,9 +482,12 @@ export function slackBridgeMentionSyncState(input: {
 
 /**
  * Raft humans who are members of the server's paired channels for this
- * install, deterministic by user id. An explicit limit bounds callers that
- * need a display subset; full workspace retention omits it. Retired accounts
- * are excluded.
+ * install, deterministic by user id. Membership is isChannelHuman's rule
+ * (humanChannelJoinedIdsSql), as the inbound side checks a Slack mention: on a
+ * paired joint copy, the J members entering through it, with or without a
+ * channel_humans row there. An explicit limit bounds callers that need a
+ * display subset; full workspace retention omits it. Retired accounts are
+ * excluded.
  */
 export async function listSlackBridgeHumanMentionCandidates(
   executor: DatabaseExecutor,
@@ -491,26 +497,24 @@ export async function listSlackBridgeHumanMentionCandidates(
 ): Promise<SlackBridgeHumanMentionCandidate[]> {
   const channelIds = [...new Set(bindings.map((binding) => binding.channelId))];
   if (channelIds.length === 0 || (limit !== undefined && limit <= 0)) return [];
-  const query = executor.selectDistinct({
-    userId: users.id,
-    name: users.name,
-    displayName: users.displayName,
-    serverSlug: servers.slug,
-    serverName: servers.name,
-  }).from(channelHumans)
-    .innerJoin(channels, and(
-      eq(channels.id, channelHumans.channelId),
-      eq(channels.serverId, serverId),
-    ))
-    .innerJoin(users, and(
-      eq(users.id, channelHumans.userId),
-      isNull(users.retiredAt),
-    ))
-    .innerJoin(servers, eq(servers.id, channels.serverId))
-    .where(inArray(channelHumans.channelId, channelIds))
-    .orderBy(users.id);
-  const rows = await (limit === undefined ? query : query.limit(limit));
-  return rows.map((row) => ({
+  const member = await resolveHumanChannelMemberSql({ serverId, localChannelIds: channelIds }, executor);
+  const result = await executor.execute<{
+    userId: string;
+    name: string;
+    displayName: string | null;
+    serverSlug: string;
+    serverName: string;
+  }>(sql`
+    SELECT DISTINCT u.id::text AS "userId", u.name, u.display_name AS "displayName",
+      s.slug AS "serverSlug", s.name AS "serverName"
+    FROM channels c
+    CROSS JOIN LATERAL (${humanChannelJoinedIdsSql(member, { id: sql`c.id`, type: sql`c.type` })}) paired_member
+    JOIN users u ON u.id = paired_member.user_id AND u.retired_at IS NULL
+    JOIN servers s ON s.id = c.server_id
+    WHERE c.id IN (${sql.join(channelIds.map((id) => sql`${id}::uuid`), sql`, `)})
+      AND c.server_id = ${serverId}::uuid
+    ORDER BY "userId"${limit === undefined ? sql`` : sql` LIMIT ${limit}`}`);
+  return result.rows.map((row) => ({
     serverId,
     userId: row.userId,
     name: row.name,
@@ -2383,11 +2387,80 @@ export async function refreshSlackConversationAuthority(input: {
   };
 }
 
+/**
+ * A channel's own enable did not turn its pair on, which still waits at the same epoch: `preflight_<check>`, the
+ * install's authorization could not be confirmed this time (`authorization_unverified`: try again), or it no longer
+ * matches the workspace (`provider_needs_attention`: reauthorize).
+ */
+export class SlackBridgeEnableWaitError extends Error {
+  constructor(readonly waitingReason: string) {
+    super(`Slack Bridge channel pair still waits: ${waitingReason}`);
+    this.name = "SlackBridgeEnableWaitError";
+  }
+}
+
+/**
+ * Why a preflight that did not pass leaves a channel's pair waiting, in the words a client acts on: a check Slack
+ * could not answer this time is retryable (`authorization_unverified` for OAuth, `membership_unverified` for the
+ * channel's members), a check that failed is `preflight_<check>` (fix the connection, or the Slack channel).
+ */
+export function slackBridgePreflightWaitReason(preflight: Pick<SlackBridgePreflight, "checks">): string {
+  const failed = preflight.checks.find((check) => check.state === "failed");
+  if (failed) return `preflight_${failed.id}`;
+  const unverified = preflight.checks.find((check) => check.state !== "passed");
+  if (unverified?.id === "oauth") return "authorization_unverified";
+  if (unverified?.id === "audience") return "membership_unverified";
+  return unverified ? `preflight_${unverified.id}` : "preflight_pending";
+}
+
+/** A channel's own pair names a Slack channel another Raft channel is paired with (its live pair, this install). */
+export class SlackBridgeConversationTakenError extends ExternalAppControlPlaneError {
+  constructor() {
+    super("Slack Bridge channel is already paired with another Raft channel", "external_app_install_conflict");
+  }
+}
+
+/**
+ * The Slack channel is not in the authorizer's inventory: hidden from it, or not there at all (one answer for both).
+ * Answers as before on the Slack routes; a channel's link says it as "can't be connected".
+ */
+export class SlackBridgeConversationUnavailableError extends ExternalAppControlPlaneError {
+  constructor() {
+    super("Slack Bridge channel visibility is unavailable", "external_app_not_authorized");
+  }
+}
+
+/** A channel's own pair is no longer the one its request named (another incarnation, or no longer waiting). */
+export class SlackBridgeBindingChangedError extends ExternalAppControlPlaneError {
+  constructor() {
+    super("Slack Bridge channel pair changed", "external_app_invalid_state");
+  }
+}
+
+/**
+ * A channel's own link (#87): preflight and enable see only this binding, at the epoch the request names, so a
+ * pair waiting in another channel is neither checked nor turned on with it, and neither is a later incarnation of
+ * this same pair (removed and re-added revives the row at a higher epoch; peng #18631). A waiting pair's epoch does
+ * not move during its own preflight (the audience record moves only an active binding's), so the same epoch is
+ * named from preflight's start through the enable transaction's lock.
+ */
+function scopedAuthority(authority: CurrentAuthority, binding: SlackBridgeBindingScope | undefined): CurrentAuthority {
+  if (!binding) return authority;
+  const chosen = authority.bindings.find((candidate) => candidate.id === binding.bindingId);
+  if (!chosen || chosen.state !== "paused" || chosen.bindingEpoch !== binding.expectedBindingEpoch
+    || (chosen.stateReason !== PROVISIONING_PENDING_REASON && chosen.stateReason !== PROVISIONING_PASSED_REASON)) {
+    throw new SlackBridgeBindingChangedError();
+  }
+  return { ...authority, bindings: [chosen] };
+}
+
 async function markPreflightResult(input: {
   db: Database;
   request: SlackBridgeProvisioningRequestAuthority;
   authority: CurrentAuthority;
   passed: boolean;
+  /** Only this binding at this epoch (a channel's own link); absent: every pair that waits. */
+  binding?: SlackBridgeBindingScope;
 }): Promise<void> {
   const install = currentInstall(input.authority);
   if (!install) return;
@@ -2399,6 +2472,10 @@ async function markPreflightResult(input: {
       eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
       eq(externalChannelBindings.state, "paused"),
       inArray(externalChannelBindings.stateReason, [PROVISIONING_PENDING_REASON, PROVISIONING_PASSED_REASON]),
+      ...(input.binding ? [
+        eq(externalChannelBindings.id, input.binding.bindingId),
+        eq(externalChannelBindings.bindingEpoch, input.binding.expectedBindingEpoch),
+      ] : []),
     )).for("update");
     for (const binding of bindings) {
       await tx.update(externalChannelBindings).set({
@@ -2493,6 +2570,503 @@ export function createSlackBridgeProvisioningControlPlane(
       },
       request,
     });
+  };
+
+  /**
+   * Save Slack channel pairs. `set` (the settings page): the whole visible set, so an omitted paused pair is
+   * revoked and an omitted active or stuck one refused. `add` (one channel's link, #87): only this pair is written;
+   * every other pair is left exactly as it is, so two channels linked at once both stand. Answers each saved pair's
+   * binding as committed, by `raftChannelId:slackChannelId`.
+   */
+  const savePairs = async (
+    input: SlackBridgeProvisioningRequestAuthority & { pairs: readonly SlackBridgeChannelPair[] },
+    scope: "set" | "add",
+  ): Promise<Map<string, { id: string; bindingEpoch: number }>> => {
+    const { providerAuthority, write } = await prepareSave(input, scope);
+    for (let lockAttempt = 0; ; lockAttempt += 1) {
+      // Setup also revokes omitted paused pairs. Discover them before taking
+      // row locks, then recheck after locking: another save can introduce a
+      // new omitted pair between discovery and the transaction.
+      const priorPaused = scope === "add" ? [] : await db.select({ providerConversationId: externalChannelBindings.providerConversationId })
+        .from(externalChannelBindings).where(and(
+          eq(externalChannelBindings.serverId, input.serverId),
+          eq(externalChannelBindings.installId, providerAuthority.installId),
+          eq(externalChannelBindings.connectionEpoch, providerAuthority.connectionEpoch),
+          eq(externalChannelBindings.state, "paused"),
+        ));
+      const conversationIds = new Set([...input.pairs.map((pair) => pair.slackChannelId),
+        ...priorPaused.map((binding) => binding.providerConversationId)]);
+      try {
+        return await db.transaction(async (tx) => write(tx, conversationIds));
+      } catch (error) {
+        if (!(error instanceof SlackPairLockSetChanged)) throw error;
+        if (lockAttempt >= 2) {
+          throw new ExternalAppControlPlaneError(
+            "Slack Bridge channel pairs changed during setup",
+            "external_app_install_conflict",
+          );
+        }
+      }
+    }
+  };
+
+  /**
+   * A save with its reads done (Slack's channel inventory included): the write, for a transaction of the caller's,
+   * locking `conversationIds` first (the pairs' own, plus the paused pairs a `set` may revoke).
+   */
+  const prepareSave = async (
+    input: SlackBridgeProvisioningRequestAuthority & { pairs: readonly SlackBridgeChannelPair[] },
+    scope: "set" | "add",
+  ) => {
+    requireManagerInput(input);
+    const registration = await assertBootstrapRows(db, bootstrap, input.now, db);
+    if (!registration) {
+      throw new ExternalAppControlPlaneError(
+        "Slack Bridge connect must complete before channel selection",
+        "external_app_invalid_state",
+      );
+    }
+    const authority = await loadCurrentAuthority(db, bootstrap, input.serverId);
+    const providerAuthority = activeProviderAuthority(authority, input.now);
+    const serverGrant = currentGrant(authority, bootstrap);
+    const installServerGrant = authority.installServerGrant;
+    if (!providerAuthority || !serverGrant || !installServerGrant) {
+      throw new ExternalAppControlPlaneError(
+        "Slack Bridge OAuth authority is not active",
+        "external_app_not_authorized",
+      );
+    }
+    const observation = await observeProvider(dependencies.provider, authority, input.now);
+    if (observation.directoryStatus !== "passed") {
+      throw new ExternalAppControlPlaneError(
+        "Slack Bridge provider channel inventory is unavailable",
+        "external_app_invalid_state",
+        "provider_unavailable",
+      );
+    }
+    const providerById = new Map(observation.channels.map((channel) => [channel.id, channel]));
+    const raft = await listSlackBridgeRaftConversationTargets(db, input.serverId);
+    const raftById = new Map(raft.map((channel) => [channel.id, channel]));
+
+    // Reject unauthorized callers before allowing them to contend on stable
+    // conversation keys; the transaction repeats this check with a row lock.
+    await requireManager(db, input);
+    const conversationLock = (providerConversationId: string) => ({
+      registrationId: bootstrap.registrationId,
+      providerAuthorityId: providerAuthority.providerAuthorityId,
+      providerConversationId,
+    });
+    const write = async (tx: Tx, conversationIds: ReadonlySet<string>) => {
+      const touched = new Map<string, { id: string; bindingEpoch: number }>();
+      // Serialize creation/revival against a never-paired proof across
+      // installation generations. This is only one of the writer paths;
+      // do not enable absence-based discard until every writer and the
+      // mixed-version rollout fence participate.
+      await lockSlackConversations(tx, [...conversationIds].map(conversationLock));
+      await requireManager(tx, input, true);
+      // One channel, one IM: the channels locked as a Feishu pair locks them, then no other provider's
+      // live binding on any of them (externalBridgeChannelExclusivity.ts).
+      const pairChannelIds = input.pairs.map((pair) => pair.raftChannelId);
+      await lockBridgeChannels(tx, { serverId: input.serverId, channelIds: pairChannelIds, mode: "slack_save" });
+      if ((await channelsBridgedElsewhere(tx, {
+        serverId: input.serverId, channelIds: pairChannelIds, registrationId: bootstrap.registrationId,
+      })).size > 0) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge channel is already paired with another IM",
+          "external_app_install_conflict",
+        );
+      }
+      // Re-check in the mutation transaction, after provider I/O and before
+      // any persisted/kept-pair shortcut. Never trust the earlier UI list.
+      for (const pair of input.pairs) {
+        if (!await canUserAccessChannel(pair.raftChannelId, input.requestingUserId, asServerId(input.serverId), { executor: tx })) {
+          throw new ExternalAppControlPlaneError("Slack Bridge channel selection is not authorized", "external_app_not_authorized");
+        }
+      }
+      const [install] = await tx.select().from(externalAppInstalls).where(and(
+        eq(externalAppInstalls.id, providerAuthority.installId),
+        eq(externalAppInstalls.registrationId, bootstrap.registrationId),
+        notInArray(externalAppInstalls.state, ["revoked"]),
+        eq(externalAppInstalls.connectionEpoch, providerAuthority.connectionEpoch),
+        eq(externalAppInstalls.credentialRevision, providerAuthority.credentialRevision),
+      )).for("update").limit(1);
+      if (!install) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge install changed during channel selection",
+          "external_app_not_authorized",
+        );
+      }
+      const [lockedInstallServerGrant] = await tx.select()
+        .from(externalAppInstallServerGrants)
+        .where(and(
+          eq(externalAppInstallServerGrants.id, installServerGrant.id),
+          eq(externalAppInstallServerGrants.installId, install.id),
+          eq(externalAppInstallServerGrants.serverId, input.serverId),
+          eq(externalAppInstallServerGrants.registrationId, bootstrap.registrationId),
+          eq(externalAppInstallServerGrants.serverGrantId, serverGrant.id),
+          eq(externalAppInstallServerGrants.grantEpoch, serverGrant.grantEpoch),
+          eq(externalAppInstallServerGrants.state, "active"),
+        ))
+        .for("update")
+        .limit(1);
+      if (!lockedInstallServerGrant) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge server workspace authority changed during channel selection",
+          "external_app_not_authorized",
+        );
+      }
+      const currentServerAuthority = await resolveExternalInstallServerGrantAuthority(tx, {
+        installId: install.id, serverId: input.serverId, registrationId: bootstrap.registrationId,
+      }, { lock: true });
+      if (!currentServerAuthority.current || currentServerAuthority.association.id !== lockedInstallServerGrant.id
+        || currentServerAuthority.grant.id !== serverGrant.id
+        || currentServerAuthority.grant.grantEpoch !== serverGrant.grantEpoch
+        || !grantMatchesCurrentRegistration(currentServerAuthority.grant, registration)) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge server authorization changed during channel selection",
+          "external_app_not_authorized",
+        );
+      }
+      if (lockedInstallServerGrant.providerAuthorizingUserId !== observation.authorizingUserId) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge authorizing identity changed during channel selection",
+          "external_app_not_authorized",
+        );
+      }
+      const existing = await tx.select().from(externalChannelBindings).where(and(
+        eq(externalChannelBindings.serverId, input.serverId),
+        eq(externalChannelBindings.installId, install.id),
+        eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
+      )).for("update");
+      if (scope === "set" && existing.some((binding) => binding.state === "paused"
+        && !conversationIds.has(binding.providerConversationId))) {
+        throw new SlackPairLockSetChanged();
+      }
+      // The form only submits visible pairs. Preserve omitted invisible
+      // rows without changing their state, consent or epochs; their historical
+      // authorization is a separate audit, not an implicit delete on save.
+      const visibleExistingIds = await filterChannelIdsVisibleToHuman(input.serverId,
+        input.requestingUserId, existing.map(binding => binding.channelId), tx);
+      // The web always resubmits every saved pair with the new one. A pair
+      // that is already persisted (not revoked) is kept as-is even when it no
+      // longer matches current authority, so one stale pair cannot block
+      // every later save; only new or revived pairs are validated here. A
+      // kept invalid pair is never re-consented, and preflight/enable re-check
+      // provider membership and privacy before anything goes live.
+      const persistedKeys = new Set(existing
+        .filter((binding) => binding.state !== "revoked")
+        .map((binding) => `${binding.channelId}:${binding.providerConversationId}`));
+      const keptInvalidKeys = new Set<string>();
+      for (const pair of input.pairs) {
+        const key = `${pair.raftChannelId}:${pair.slackChannelId}`;
+        const channel = providerById.get(pair.slackChannelId);
+        if (!channel) throw new SlackBridgeConversationUnavailableError();
+        const reason = slackBridgeChannelPairFailureReason(
+          raftById.get(pair.raftChannelId),
+          providerById.get(pair.slackChannelId),
+        );
+        if (!reason) continue;
+        if (persistedKeys.has(key)) {
+          keptInvalidKeys.add(key);
+          continue;
+        }
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge channel pairs do not match current channel authority",
+          "external_app_invalid_state",
+          reason,
+        );
+      }
+      // A channel's own pair whose Slack channel another Raft channel holds: said as such (choose another), under
+      // the conversation's lock, so it reads the same however late the other pair landed (peng #18680). Only once
+      // the Slack channel is shown to this authority and selectable above: a hidden one answers as one that does not
+      // exist, never "taken" (no probe for which hidden channels this server links; Tenny, peng).
+      if (scope === "add" && input.pairs.some((pair) => existing.some((binding) => binding.state !== "revoked"
+        && binding.providerConversationId === pair.slackChannelId && binding.channelId !== pair.raftChannelId))) {
+        throw new SlackBridgeConversationTakenError();
+      }
+      if (input.pairs.length > 0) {
+        const reservedProviderBindings = await tx.select({
+          serverId: externalChannelBindings.serverId,
+          providerConversationId: externalChannelBindings.providerConversationId,
+        }).from(externalChannelBindings).where(and(
+          eq(externalChannelBindings.installId, install.id),
+          inArray(
+            externalChannelBindings.providerConversationId,
+            input.pairs.map((pair) => pair.slackChannelId),
+          ),
+          inArray(externalChannelBindings.state, ["active", "paused", "quarantined"]),
+        )).for("update");
+        if (reservedProviderBindings.some((binding) => binding.serverId !== input.serverId)) {
+          throw new ExternalAppControlPlaneError(
+            "Slack Bridge channel is already assigned to another server",
+            "external_app_install_conflict",
+          );
+        }
+      }
+      const desiredKeys = new Set(input.pairs.map((pair) => `${pair.raftChannelId}:${pair.slackChannelId}`));
+      // A channel omitted from the authorized provider inventory is not
+      // visible to this server's authorizer. Saving unrelated selections
+      // must not silently revoke, replace, or disclose its existing binding.
+      const hiddenPrivateKeys = new Set(existing.filter(binding => !providerById.has(binding.providerConversationId))
+        .map(binding => `${binding.channelId}:${binding.providerConversationId}`));
+      const protectedBindings = existing.filter(binding => visibleExistingIds.has(binding.channelId)
+        && (binding.state === "active" || binding.state === "quarantined"));
+      // Adding one pair (a channel's own link) leaves every other pair as it is.
+      const omitsProtectedBinding = scope === "set" && protectedBindings.some((binding) =>
+        !desiredKeys.has(`${binding.channelId}:${binding.providerConversationId}`)
+        && !hiddenPrivateKeys.has(`${binding.channelId}:${binding.providerConversationId}`));
+      const conflictsWithProtectedBinding = input.pairs.some((pair) =>
+        protectedBindings.some((binding) =>
+          (binding.channelId === pair.raftChannelId
+            || binding.providerConversationId === pair.slackChannelId)
+          && (binding.channelId !== pair.raftChannelId
+            || binding.providerConversationId !== pair.slackChannelId)));
+      if (omitsProtectedBinding || conflictsWithProtectedBinding) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge active or quarantined bindings cannot be omitted or replaced by setup",
+          "external_app_install_conflict",
+        );
+      }
+      const collidesWithExistingBinding = input.pairs.some((pair) =>
+        existing.some((binding) =>
+          !(binding.state === "revoked" && binding.stateReason === PROVISIONING_REMOVED_REASON)
+          && (binding.channelId === pair.raftChannelId
+            || binding.providerConversationId === pair.slackChannelId)
+          && (binding.channelId !== pair.raftChannelId
+            || binding.providerConversationId !== pair.slackChannelId)));
+      if (collidesWithExistingBinding) {
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge channel coordinates are already bound to a different pair",
+          "external_app_install_conflict",
+        );
+      }
+      for (const binding of existing) {
+        const key = `${binding.channelId}:${binding.providerConversationId}`;
+        if (scope === "set" && visibleExistingIds.has(binding.channelId) && binding.state === "paused"
+          && !desiredKeys.has(key) && !hiddenPrivateKeys.has(key)) {
+          await tx.update(externalChannelBindings).set({
+            state: "revoked",
+            stateReason: PROVISIONING_REPLACED_REASON,
+            bindingEpoch: binding.bindingEpoch + 1,
+            updatedAt: input.now,
+          }).where(and(
+            eq(externalChannelBindings.id, binding.id),
+            eq(externalChannelBindings.bindingEpoch, binding.bindingEpoch),
+            eq(externalChannelBindings.state, "paused"),
+          ));
+        }
+      }
+      for (const pair of input.pairs) {
+        const protectedExact = protectedBindings.find((binding) =>
+          binding.channelId === pair.raftChannelId
+          && binding.providerConversationId === pair.slackChannelId);
+        if (protectedExact) {
+          touched.set(`${pair.raftChannelId}:${pair.slackChannelId}`, { id: protectedExact.id, bindingEpoch: protectedExact.bindingEpoch });
+          continue;
+        }
+        if (keptInvalidKeys.has(`${pair.raftChannelId}:${pair.slackChannelId}`)) {
+          // Kept, not re-consented. A paused pair drops back to pending so a
+          // stale preflight pass cannot carry it into enable.
+          const keptPaused = existing.find((binding) =>
+            binding.state === "paused"
+            && binding.channelId === pair.raftChannelId
+            && binding.providerConversationId === pair.slackChannelId);
+          if (keptPaused) touched.set(`${pair.raftChannelId}:${pair.slackChannelId}`, { id: keptPaused.id, bindingEpoch: keptPaused.bindingEpoch });
+          if (keptPaused && keptPaused.stateReason !== PROVISIONING_PENDING_REASON) {
+            await tx.update(externalChannelBindings).set({
+              stateReason: PROVISIONING_PENDING_REASON,
+              updatedAt: input.now,
+            }).where(and(
+              eq(externalChannelBindings.id, keptPaused.id),
+              eq(externalChannelBindings.bindingEpoch, keptPaused.bindingEpoch),
+              eq(externalChannelBindings.state, "paused"),
+            ));
+          }
+          continue;
+        }
+        const providerChannel = providerById.get(pair.slackChannelId)!;
+        const revokedExactWithOtherReason = existing.find((binding) =>
+          binding.state === "revoked"
+          && binding.stateReason !== PROVISIONING_REMOVED_REASON
+          && binding.channelId === pair.raftChannelId
+          && binding.providerConversationId === pair.slackChannelId);
+        if (revokedExactWithOtherReason) {
+          throw new ExternalAppControlPlaneError(
+            "Slack Bridge channel pair is revoked outside provisioning teardown",
+            "external_app_install_conflict",
+          );
+        }
+        const revokedExact = existing.find((binding) =>
+          binding.state === "revoked"
+          && binding.stateReason === PROVISIONING_REMOVED_REASON
+          && binding.channelId === pair.raftChannelId
+          && binding.providerConversationId === pair.slackChannelId);
+        if (revokedExact) {
+          const [revived] = await tx.update(externalChannelBindings).set({
+            state: "paused",
+            stateReason: PROVISIONING_PENDING_REASON,
+            bindingEpoch: revokedExact.bindingEpoch + 1,
+            audienceRevision: revokedExact.audienceRevision,
+            audienceFreshUntil: null,
+            consentedByType: "human",
+            consentedById: input.requestingUserId,
+            consentedAt: input.now,
+            updatedAt: input.now,
+          }).where(and(
+            eq(externalChannelBindings.id, revokedExact.id),
+            eq(externalChannelBindings.bindingEpoch, revokedExact.bindingEpoch),
+            eq(externalChannelBindings.state, "revoked"),
+            eq(externalChannelBindings.stateReason, PROVISIONING_REMOVED_REASON),
+          )).returning({ id: externalChannelBindings.id });
+          if (!revived) {
+            throw new ExternalAppControlPlaneError(
+              "Slack Bridge removed channel pair changed during revival",
+              "external_app_install_conflict",
+            );
+          }
+          touched.set(`${pair.raftChannelId}:${pair.slackChannelId}`, { id: revived.id, bindingEpoch: revokedExact.bindingEpoch + 1 });
+          continue;
+        }
+        const exact = existing.find((binding) =>
+          binding.state === "paused"
+          && binding.channelId === pair.raftChannelId
+          && binding.providerConversationId === pair.slackChannelId);
+        if (exact) {
+          await tx.update(externalChannelBindings).set({
+            stateReason: PROVISIONING_PENDING_REASON,
+            consentedByType: "human",
+            consentedById: input.requestingUserId,
+            consentedAt: input.now,
+            updatedAt: input.now,
+          }).where(and(
+            eq(externalChannelBindings.id, exact.id),
+            eq(externalChannelBindings.bindingEpoch, exact.bindingEpoch),
+            eq(externalChannelBindings.state, "paused"),
+          ));
+          touched.set(`${pair.raftChannelId}:${pair.slackChannelId}`, { id: exact.id, bindingEpoch: exact.bindingEpoch });
+          continue;
+        }
+        const [inserted] = await tx.insert(externalChannelBindings).values({
+          serverId: input.serverId,
+          registrationId: bootstrap.registrationId,
+          installId: install.id,
+          channelId: pair.raftChannelId,
+          providerConversationId: pair.slackChannelId,
+          providerConversationKind: providerChannel.privacyClass === "private"
+            ? "private_channel"
+            : "public_channel",
+          privacyClass: providerChannel.privacyClass,
+          privacyFreshUntil: slackPrivacyFreshUntil(input.now),
+          state: "paused",
+          stateReason: PROVISIONING_PENDING_REASON,
+          grantEpoch: lockedInstallServerGrant.grantEpoch,
+          connectionEpoch: install.connectionEpoch,
+          bindingEpoch: 1,
+          audienceRevision: null,
+          audienceFreshUntil: null,
+          consentedByType: "human",
+          consentedById: input.requestingUserId,
+          consentedAt: input.now,
+          createdAt: input.now,
+          updatedAt: input.now,
+        }).returning({ id: externalChannelBindings.id });
+        touched.set(`${pair.raftChannelId}:${pair.slackChannelId}`, { id: inserted!.id, bindingEpoch: 1 });
+      }
+      return touched;
+    };
+    return { providerAuthority, conversationLock, write };
+  };
+
+  /**
+   * Remove Slack channel pairs, each locked at the epoch named (and, when named, that very binding id; a channel's
+   * own link names it). Answers each removed binding as the write left it (id, new epoch).
+   */
+  const removePairs = async (
+    input: SlackBridgeProvisioningRequestAuthority & { pairs: readonly SlackBridgeChannelPairRemovalById[] },
+  ): Promise<Array<{ id: string; bindingEpoch: number }>> => {
+    const { write } = await prepareRemoval(input);
+    return db.transaction(async (tx) => write(tx));
+  };
+
+  /** A removal with its reads done: the write, for a transaction of the caller's. */
+  const prepareRemoval = async (
+    input: SlackBridgeProvisioningRequestAuthority & { pairs: readonly SlackBridgeChannelPairRemovalById[] },
+  ) => {
+    requireManagerInput(input);
+    const registration = await assertBootstrapRows(db, bootstrap, input.now, db);
+    if (!registration) {
+      throw new ExternalAppControlPlaneError(
+        "Slack Bridge connect must complete before channel removal",
+        "external_app_invalid_state",
+      );
+    }
+    const authority = await loadCurrentAuthority(db, bootstrap, input.serverId);
+    const install = authority.install;
+    if (!install || install.state === "revoked") {
+      throw new ExternalAppControlPlaneError(
+        "Slack Bridge install is unavailable for channel removal",
+        "external_app_invalid_state",
+      );
+    }
+    await requireManager(db, input);
+    const conversationLocks = input.pairs.map((pair) => ({
+      registrationId: bootstrap.registrationId,
+      providerAuthorityId: install.providerAuthorityId,
+      providerConversationId: pair.slackChannelId,
+    }));
+    const write = async (tx: Tx) => {
+      const removed: Array<{ id: string; bindingEpoch: number }> = [];
+      await lockSlackConversations(tx, conversationLocks);
+      await requireManager(tx, input, true);
+      const existing = await tx.select().from(externalChannelBindings).where(and(
+        eq(externalChannelBindings.serverId, input.serverId),
+        eq(externalChannelBindings.registrationId, bootstrap.registrationId),
+        eq(externalChannelBindings.installId, install.id),
+        eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
+      )).for("update");
+      const requested = input.pairs.map((pair) => existing.find((binding) =>
+        binding.channelId === pair.raftChannelId
+        && binding.providerConversationId === pair.slackChannelId
+        && binding.bindingEpoch === pair.expectedBindingEpoch
+        && (pair.expectedBindingId === undefined || binding.id === pair.expectedBindingId)));
+      if (requested.some((binding) =>
+        !binding || !["active", "paused", "quarantined"].includes(binding.state))) {
+        // A channel's own link named its binding: that binding is no longer the one it saw.
+        if (input.pairs.some((pair) => pair.expectedBindingId !== undefined)) throw new SlackBridgeBindingChangedError();
+        throw new ExternalAppControlPlaneError(
+          "Slack Bridge channel removal coordinates are stale or unavailable",
+          "external_app_install_conflict",
+        );
+      }
+      for (const binding of requested) {
+        const exact = binding!;
+        const [updated] = await tx.update(externalChannelBindings).set({
+          state: "revoked",
+          stateReason: PROVISIONING_REMOVED_REASON,
+          bindingEpoch: exact.bindingEpoch + 1,
+          updatedAt: input.now,
+        }).where(and(
+          eq(externalChannelBindings.id, exact.id),
+          eq(externalChannelBindings.bindingEpoch, exact.bindingEpoch),
+          eq(externalChannelBindings.state, exact.state),
+        )).returning({ id: externalChannelBindings.id, bindingEpoch: externalChannelBindings.bindingEpoch });
+        if (!updated) {
+          throw new ExternalAppControlPlaneError(
+            "Slack Bridge channel removal changed during mutation",
+            "external_app_install_conflict",
+          );
+        }
+        removed.push(updated);
+      }
+      return removed;
+    };
+    return { install, conversationLocks, write };
+  };
+
+  /** A channel's own writes, for a transaction the caller opens (PreparedBindingWrite: its lock order). */
+  const lockInstall = (installId: string) => async (tx: Tx) => {
+    await tx.select({ id: externalAppInstalls.id }).from(externalAppInstalls)
+      .where(eq(externalAppInstalls.id, installId)).for("update").limit(1);
   };
 
   const controlPlane: SlackBridgeProvisioningControlPlane = {
@@ -2672,427 +3246,50 @@ export function createSlackBridgeProvisioningControlPlane(
     },
 
     async saveChannelPairs(input) {
-      requireManagerInput(input);
-      const registration = await assertBootstrapRows(db, bootstrap, input.now, db);
-      if (!registration) {
-        throw new ExternalAppControlPlaneError(
-          "Slack Bridge connect must complete before channel selection",
-          "external_app_invalid_state",
-        );
-      }
-      const authority = await loadCurrentAuthority(db, bootstrap, input.serverId);
-      const providerAuthority = activeProviderAuthority(authority, input.now);
-      const serverGrant = currentGrant(authority, bootstrap);
-      const installServerGrant = authority.installServerGrant;
-      if (!providerAuthority || !serverGrant || !installServerGrant) {
-        throw new ExternalAppControlPlaneError(
-          "Slack Bridge OAuth authority is not active",
-          "external_app_not_authorized",
-        );
-      }
-      const observation = await observeProvider(dependencies.provider, authority, input.now);
-      if (observation.directoryStatus !== "passed") {
-        throw new ExternalAppControlPlaneError(
-          "Slack Bridge provider channel inventory is unavailable",
-          "external_app_invalid_state",
-          "provider_unavailable",
-        );
-      }
-      const providerById = new Map(observation.channels.map((channel) => [channel.id, channel]));
-      const raft = await listSlackBridgeRaftConversationTargets(db, input.serverId);
-      const raftById = new Map(raft.map((channel) => [channel.id, channel]));
-
-      // Reject unauthorized callers before allowing them to contend on stable
-      // conversation keys; the transaction repeats this check with a row lock.
-      await requireManager(db, input);
-      for (let lockAttempt = 0; ; lockAttempt += 1) {
-        // Setup also revokes omitted paused pairs. Discover them before taking
-        // row locks, then recheck after locking: another save can introduce a
-        // new omitted pair between discovery and the transaction.
-        const priorPaused = await db.select({ providerConversationId: externalChannelBindings.providerConversationId })
-          .from(externalChannelBindings).where(and(
-            eq(externalChannelBindings.serverId, input.serverId),
-            eq(externalChannelBindings.installId, providerAuthority.installId),
-            eq(externalChannelBindings.connectionEpoch, providerAuthority.connectionEpoch),
-            eq(externalChannelBindings.state, "paused"),
-          ));
-        const conversationIds = new Set([...input.pairs.map((pair) => pair.slackChannelId),
-          ...priorPaused.map((binding) => binding.providerConversationId)]);
-        try {
-          await db.transaction(async (tx) => {
-        // Serialize creation/revival against a never-paired proof across
-        // installation generations. This is only one of the writer paths;
-        // do not enable absence-based discard until every writer and the
-        // mixed-version rollout fence participate.
-        await lockSlackConversations(tx, [...conversationIds].map((providerConversationId) => ({
-          registrationId: bootstrap.registrationId,
-          providerAuthorityId: providerAuthority.providerAuthorityId,
-          providerConversationId,
-        })));
-        await requireManager(tx, input, true);
-        // Re-check in the mutation transaction, after provider I/O and before
-        // any persisted/kept-pair shortcut. Never trust the earlier UI list.
-        for (const pair of input.pairs) {
-          if (!await canUserAccessChannel(pair.raftChannelId, input.requestingUserId, asServerId(input.serverId), { executor: tx })) {
-            throw new ExternalAppControlPlaneError("Slack Bridge channel selection is not authorized", "external_app_not_authorized");
-          }
-        }
-        const [install] = await tx.select().from(externalAppInstalls).where(and(
-          eq(externalAppInstalls.id, providerAuthority.installId),
-          eq(externalAppInstalls.registrationId, bootstrap.registrationId),
-          notInArray(externalAppInstalls.state, ["revoked"]),
-          eq(externalAppInstalls.connectionEpoch, providerAuthority.connectionEpoch),
-          eq(externalAppInstalls.credentialRevision, providerAuthority.credentialRevision),
-        )).for("update").limit(1);
-        if (!install) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge install changed during channel selection",
-            "external_app_not_authorized",
-          );
-        }
-        const [lockedInstallServerGrant] = await tx.select()
-          .from(externalAppInstallServerGrants)
-          .where(and(
-            eq(externalAppInstallServerGrants.id, installServerGrant.id),
-            eq(externalAppInstallServerGrants.installId, install.id),
-            eq(externalAppInstallServerGrants.serverId, input.serverId),
-            eq(externalAppInstallServerGrants.registrationId, bootstrap.registrationId),
-            eq(externalAppInstallServerGrants.serverGrantId, serverGrant.id),
-            eq(externalAppInstallServerGrants.grantEpoch, serverGrant.grantEpoch),
-            eq(externalAppInstallServerGrants.state, "active"),
-          ))
-          .for("update")
-          .limit(1);
-        if (!lockedInstallServerGrant) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge server workspace authority changed during channel selection",
-            "external_app_not_authorized",
-          );
-        }
-        const currentServerAuthority = await resolveExternalInstallServerGrantAuthority(tx, {
-          installId: install.id, serverId: input.serverId, registrationId: bootstrap.registrationId,
-        }, { lock: true });
-        if (!currentServerAuthority.current || currentServerAuthority.association.id !== lockedInstallServerGrant.id
-          || currentServerAuthority.grant.id !== serverGrant.id
-          || currentServerAuthority.grant.grantEpoch !== serverGrant.grantEpoch
-          || !grantMatchesCurrentRegistration(currentServerAuthority.grant, registration)) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge server authorization changed during channel selection",
-            "external_app_not_authorized",
-          );
-        }
-        if (lockedInstallServerGrant.providerAuthorizingUserId !== observation.authorizingUserId) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge authorizing identity changed during channel selection",
-            "external_app_not_authorized",
-          );
-        }
-        const existing = await tx.select().from(externalChannelBindings).where(and(
-          eq(externalChannelBindings.serverId, input.serverId),
-          eq(externalChannelBindings.installId, install.id),
-          eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
-        )).for("update");
-        if (existing.some((binding) => binding.state === "paused"
-          && !conversationIds.has(binding.providerConversationId))) {
-          throw new SlackPairLockSetChanged();
-        }
-        // The form only submits visible pairs. Preserve omitted invisible
-        // rows without changing their state, consent or epochs; their historical
-        // authorization is a separate audit, not an implicit delete on save.
-        const visibleExistingIds = await filterChannelIdsVisibleToHuman(input.serverId,
-          input.requestingUserId, existing.map(binding => binding.channelId), tx);
-        // The web always resubmits every saved pair with the new one. A pair
-        // that is already persisted (not revoked) is kept as-is even when it no
-        // longer matches current authority, so one stale pair cannot block
-        // every later save; only new or revived pairs are validated here. A
-        // kept invalid pair is never re-consented, and preflight/enable re-check
-        // provider membership and privacy before anything goes live.
-        const persistedKeys = new Set(existing
-          .filter((binding) => binding.state !== "revoked")
-          .map((binding) => `${binding.channelId}:${binding.providerConversationId}`));
-        const keptInvalidKeys = new Set<string>();
-        for (const pair of input.pairs) {
-          const key = `${pair.raftChannelId}:${pair.slackChannelId}`;
-          const channel = providerById.get(pair.slackChannelId);
-          if (!channel) {
-            throw new ExternalAppControlPlaneError(
-              "Slack Bridge channel visibility is unavailable",
-              "external_app_not_authorized",
-            );
-          }
-          const reason = slackBridgeChannelPairFailureReason(
-            raftById.get(pair.raftChannelId),
-            providerById.get(pair.slackChannelId),
-          );
-          if (!reason) continue;
-          if (persistedKeys.has(key)) {
-            keptInvalidKeys.add(key);
-            continue;
-          }
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge channel pairs do not match current channel authority",
-            "external_app_invalid_state",
-            reason,
-          );
-        }
-        if (input.pairs.length > 0) {
-          const reservedProviderBindings = await tx.select({
-            serverId: externalChannelBindings.serverId,
-            providerConversationId: externalChannelBindings.providerConversationId,
-          }).from(externalChannelBindings).where(and(
-            eq(externalChannelBindings.installId, install.id),
-            inArray(
-              externalChannelBindings.providerConversationId,
-              input.pairs.map((pair) => pair.slackChannelId),
-            ),
-            inArray(externalChannelBindings.state, ["active", "paused", "quarantined"]),
-          )).for("update");
-          if (reservedProviderBindings.some((binding) => binding.serverId !== input.serverId)) {
-            throw new ExternalAppControlPlaneError(
-              "Slack Bridge channel is already assigned to another server",
-              "external_app_install_conflict",
-            );
-          }
-        }
-        const desiredKeys = new Set(input.pairs.map((pair) => `${pair.raftChannelId}:${pair.slackChannelId}`));
-        // A channel omitted from the authorized provider inventory is not
-        // visible to this server's authorizer. Saving unrelated selections
-        // must not silently revoke, replace, or disclose its existing binding.
-        const hiddenPrivateKeys = new Set(existing.filter(binding => !providerById.has(binding.providerConversationId))
-          .map(binding => `${binding.channelId}:${binding.providerConversationId}`));
-        const protectedBindings = existing.filter(binding => visibleExistingIds.has(binding.channelId)
-          && (binding.state === "active" || binding.state === "quarantined"));
-        const omitsProtectedBinding = protectedBindings.some((binding) =>
-          !desiredKeys.has(`${binding.channelId}:${binding.providerConversationId}`)
-          && !hiddenPrivateKeys.has(`${binding.channelId}:${binding.providerConversationId}`));
-        const conflictsWithProtectedBinding = input.pairs.some((pair) =>
-          protectedBindings.some((binding) =>
-            (binding.channelId === pair.raftChannelId
-              || binding.providerConversationId === pair.slackChannelId)
-            && (binding.channelId !== pair.raftChannelId
-              || binding.providerConversationId !== pair.slackChannelId)));
-        if (omitsProtectedBinding || conflictsWithProtectedBinding) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge active or quarantined bindings cannot be omitted or replaced by setup",
-            "external_app_install_conflict",
-          );
-        }
-        const collidesWithExistingBinding = input.pairs.some((pair) =>
-          existing.some((binding) =>
-            !(binding.state === "revoked" && binding.stateReason === PROVISIONING_REMOVED_REASON)
-            && (binding.channelId === pair.raftChannelId
-              || binding.providerConversationId === pair.slackChannelId)
-            && (binding.channelId !== pair.raftChannelId
-              || binding.providerConversationId !== pair.slackChannelId)));
-        if (collidesWithExistingBinding) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge channel coordinates are already bound to a different pair",
-            "external_app_install_conflict",
-          );
-        }
-        for (const binding of existing) {
-          const key = `${binding.channelId}:${binding.providerConversationId}`;
-          if (visibleExistingIds.has(binding.channelId) && binding.state === "paused"
-            && !desiredKeys.has(key) && !hiddenPrivateKeys.has(key)) {
-            await tx.update(externalChannelBindings).set({
-              state: "revoked",
-              stateReason: PROVISIONING_REPLACED_REASON,
-              bindingEpoch: binding.bindingEpoch + 1,
-              updatedAt: input.now,
-            }).where(and(
-              eq(externalChannelBindings.id, binding.id),
-              eq(externalChannelBindings.bindingEpoch, binding.bindingEpoch),
-              eq(externalChannelBindings.state, "paused"),
-            ));
-          }
-        }
-        for (const pair of input.pairs) {
-          const protectedExact = protectedBindings.find((binding) =>
-            binding.channelId === pair.raftChannelId
-            && binding.providerConversationId === pair.slackChannelId);
-          if (protectedExact) continue;
-          if (keptInvalidKeys.has(`${pair.raftChannelId}:${pair.slackChannelId}`)) {
-            // Kept, not re-consented. A paused pair drops back to pending so a
-            // stale preflight pass cannot carry it into enable.
-            const keptPaused = existing.find((binding) =>
-              binding.state === "paused"
-              && binding.channelId === pair.raftChannelId
-              && binding.providerConversationId === pair.slackChannelId);
-            if (keptPaused && keptPaused.stateReason !== PROVISIONING_PENDING_REASON) {
-              await tx.update(externalChannelBindings).set({
-                stateReason: PROVISIONING_PENDING_REASON,
-                updatedAt: input.now,
-              }).where(and(
-                eq(externalChannelBindings.id, keptPaused.id),
-                eq(externalChannelBindings.bindingEpoch, keptPaused.bindingEpoch),
-                eq(externalChannelBindings.state, "paused"),
-              ));
-            }
-            continue;
-          }
-          const providerChannel = providerById.get(pair.slackChannelId)!;
-          const revokedExactWithOtherReason = existing.find((binding) =>
-            binding.state === "revoked"
-            && binding.stateReason !== PROVISIONING_REMOVED_REASON
-            && binding.channelId === pair.raftChannelId
-            && binding.providerConversationId === pair.slackChannelId);
-          if (revokedExactWithOtherReason) {
-            throw new ExternalAppControlPlaneError(
-              "Slack Bridge channel pair is revoked outside provisioning teardown",
-              "external_app_install_conflict",
-            );
-          }
-          const revokedExact = existing.find((binding) =>
-            binding.state === "revoked"
-            && binding.stateReason === PROVISIONING_REMOVED_REASON
-            && binding.channelId === pair.raftChannelId
-            && binding.providerConversationId === pair.slackChannelId);
-          if (revokedExact) {
-            const [revived] = await tx.update(externalChannelBindings).set({
-              state: "paused",
-              stateReason: PROVISIONING_PENDING_REASON,
-              bindingEpoch: revokedExact.bindingEpoch + 1,
-              audienceRevision: revokedExact.audienceRevision,
-              audienceFreshUntil: null,
-              consentedByType: "human",
-              consentedById: input.requestingUserId,
-              consentedAt: input.now,
-              updatedAt: input.now,
-            }).where(and(
-              eq(externalChannelBindings.id, revokedExact.id),
-              eq(externalChannelBindings.bindingEpoch, revokedExact.bindingEpoch),
-              eq(externalChannelBindings.state, "revoked"),
-              eq(externalChannelBindings.stateReason, PROVISIONING_REMOVED_REASON),
-            )).returning({ id: externalChannelBindings.id });
-            if (!revived) {
-              throw new ExternalAppControlPlaneError(
-                "Slack Bridge removed channel pair changed during revival",
-                "external_app_install_conflict",
-              );
-            }
-            continue;
-          }
-          const exact = existing.find((binding) =>
-            binding.state === "paused"
-            && binding.channelId === pair.raftChannelId
-            && binding.providerConversationId === pair.slackChannelId);
-          if (exact) {
-            await tx.update(externalChannelBindings).set({
-              stateReason: PROVISIONING_PENDING_REASON,
-              consentedByType: "human",
-              consentedById: input.requestingUserId,
-              consentedAt: input.now,
-              updatedAt: input.now,
-            }).where(and(
-              eq(externalChannelBindings.id, exact.id),
-              eq(externalChannelBindings.bindingEpoch, exact.bindingEpoch),
-              eq(externalChannelBindings.state, "paused"),
-            ));
-            continue;
-          }
-          await tx.insert(externalChannelBindings).values({
-            serverId: input.serverId,
-            registrationId: bootstrap.registrationId,
-            installId: install.id,
-            channelId: pair.raftChannelId,
-            providerConversationId: pair.slackChannelId,
-            providerConversationKind: providerChannel.privacyClass === "private"
-              ? "private_channel"
-              : "public_channel",
-            privacyClass: providerChannel.privacyClass,
-            privacyFreshUntil: slackPrivacyFreshUntil(input.now),
-            state: "paused",
-            stateReason: PROVISIONING_PENDING_REASON,
-            grantEpoch: lockedInstallServerGrant.grantEpoch,
-            connectionEpoch: install.connectionEpoch,
-            bindingEpoch: 1,
-            audienceRevision: null,
-            audienceFreshUntil: null,
-            consentedByType: "human",
-            consentedById: input.requestingUserId,
-            consentedAt: input.now,
-            createdAt: input.now,
-            updatedAt: input.now,
-          });
-        }
-          });
-          break;
-        } catch (error) {
-          if (!(error instanceof SlackPairLockSetChanged)) throw error;
-          if (lockAttempt >= 2) {
-            throw new ExternalAppControlPlaneError(
-              "Slack Bridge channel pairs changed during setup",
-              "external_app_install_conflict",
-            );
-          }
-        }
-      }
+      await savePairs(input, "set");
       return load(input);
     },
 
-    async removeChannelPairs(input) {
-      requireManagerInput(input);
-      const registration = await assertBootstrapRows(db, bootstrap, input.now, db);
-      if (!registration) {
-        throw new ExternalAppControlPlaneError(
-          "Slack Bridge connect must complete before channel removal",
-          "external_app_invalid_state",
-        );
-      }
-      const authority = await loadCurrentAuthority(db, bootstrap, input.serverId);
-      const install = authority.install;
-      if (!install || install.state === "revoked") {
-        throw new ExternalAppControlPlaneError(
-          "Slack Bridge install is unavailable for channel removal",
-          "external_app_invalid_state",
-        );
-      }
-      await requireManager(db, input);
-      await db.transaction(async (tx) => {
-        await lockSlackConversations(tx, input.pairs.map((pair) => ({
-          registrationId: bootstrap.registrationId,
-          providerAuthorityId: install.providerAuthorityId,
-          providerConversationId: pair.slackChannelId,
-        })));
-        await requireManager(tx, input, true);
-        const existing = await tx.select().from(externalChannelBindings).where(and(
-          eq(externalChannelBindings.serverId, input.serverId),
-          eq(externalChannelBindings.registrationId, bootstrap.registrationId),
-          eq(externalChannelBindings.installId, install.id),
-          eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
-        )).for("update");
-        const requested = input.pairs.map((pair) => existing.find((binding) =>
-          binding.channelId === pair.raftChannelId
-          && binding.providerConversationId === pair.slackChannelId
-          && binding.bindingEpoch === pair.expectedBindingEpoch));
-        if (requested.some((binding) =>
-          !binding || !["active", "paused", "quarantined"].includes(binding.state))) {
-          throw new ExternalAppControlPlaneError(
-            "Slack Bridge channel removal coordinates are stale or unavailable",
-            "external_app_install_conflict",
-          );
-        }
-        for (const binding of requested) {
-          const exact = binding!;
-          const [updated] = await tx.update(externalChannelBindings).set({
-            state: "revoked",
-            stateReason: PROVISIONING_REMOVED_REASON,
-            bindingEpoch: exact.bindingEpoch + 1,
-            updatedAt: input.now,
-          }).where(and(
-            eq(externalChannelBindings.id, exact.id),
-            eq(externalChannelBindings.bindingEpoch, exact.bindingEpoch),
-            eq(externalChannelBindings.state, exact.state),
-          )).returning({ id: externalChannelBindings.id });
-          if (!updated) {
-            throw new ExternalAppControlPlaneError(
-              "Slack Bridge channel removal changed during mutation",
-              "external_app_install_conflict",
-            );
+    async addChannelPair(input) {
+      const prepared = await controlPlane.prepareAddChannelPair!(input);
+      const binding = await db.transaction(async (tx) => prepared.write(tx));
+      return { response: await load(input), binding };
+    },
+
+    async prepareAddChannelPair(input) {
+      const { providerAuthority, conversationLock, write } = await prepareSave({ ...input, pairs: [input.pair] }, "add");
+      const conversations = new Set([input.pair.slackChannelId]);
+      return {
+        advisoryLocks: [...conversations].map((id) => slackConversationAdvisoryKey(conversationLock(id))),
+        lock: lockInstall(providerAuthority.installId),
+        write: async (tx) => {
+          const binding = (await write(tx, conversations)).get(`${input.pair.raftChannelId}:${input.pair.slackChannelId}`);
+          if (!binding) {
+            throw new ExternalAppControlPlaneError("Slack Bridge channel pair changed during setup", "external_app_install_conflict");
           }
-        }
-      });
+          return binding;
+        },
+      };
+    },
+
+    async removeChannelPairs(input) {
+      await removePairs(input);
       return loadWithoutProvider(input);
+    },
+
+    async removeChannelPair(input) {
+      const prepared = await controlPlane.prepareRemoveChannelPair!(input);
+      const binding = await db.transaction(async (tx) => prepared.write(tx));
+      return { response: await loadWithoutProvider(input), binding };
+    },
+
+    async prepareRemoveChannelPair(input) {
+      const { install, conversationLocks, write } = await prepareRemoval({ ...input, pairs: [input.pair] });
+      return {
+        advisoryLocks: conversationLocks.map(slackConversationAdvisoryKey),
+        lock: lockInstall(install.id),
+        write: async (tx) => (await write(tx))[0]!,
+      };
     },
 
     async disconnect(input) {
@@ -3423,7 +3620,7 @@ export function createSlackBridgeProvisioningControlPlane(
           "external_app_invalid_state",
         );
       }
-      let authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
+      let authority = scopedAuthority(await loadCurrentAuthority(db, bootstrap, request.serverId), request.binding);
       const observation = await observeProvider(dependencies.provider, authority, request.now);
       for (const binding of authority.bindings) {
         if ((binding.state === "paused" || binding.state === "active")
@@ -3440,7 +3637,7 @@ export function createSlackBridgeProvisioningControlPlane(
           });
         }
       }
-      authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
+      authority = scopedAuthority(await loadCurrentAuthority(db, bootstrap, request.serverId), request.binding);
       const audiences = await audienceStatuses(db, authority.bindings, request.now, observation);
       const preflight = preflightFor({
         authority,
@@ -3448,7 +3645,10 @@ export function createSlackBridgeProvisioningControlPlane(
         audiences,
         oauthStatus: observation.oauthStatus,
       });
-      await markPreflightResult({ db, request, authority, passed: preflight.state === "passed" });
+      await markPreflightResult({ db, request, authority, passed: preflight.state === "passed", binding: request.binding });
+      // A channel's own preflight says why its pair waits from its own checks (the answer below speaks for the
+      // whole workspace, where another channel's pair can fail its own audience).
+      if (request.binding && preflight.state !== "passed") throw new SlackBridgeEnableWaitError(slackBridgePreflightWaitReason(preflight));
       authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
       return responseFor({ db, bootstrap, authority, providerObservation: observation, request });
     },
@@ -3462,7 +3662,7 @@ export function createSlackBridgeProvisioningControlPlane(
           "external_app_invalid_state",
         );
       }
-      let authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
+      let authority = scopedAuthority(await loadCurrentAuthority(db, bootstrap, request.serverId), request.binding);
       const observation = await observeProvider(dependencies.provider, authority, request.now);
       for (const binding of authority.bindings) {
         if ((binding.state === "paused" || binding.state === "active")
@@ -3479,7 +3679,9 @@ export function createSlackBridgeProvisioningControlPlane(
           });
         }
       }
-      authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
+      // The agent-mention reconciliation below keeps the whole server's bindings; the rest, only the one chosen.
+      const serverAuthority = await loadCurrentAuthority(db, bootstrap, request.serverId);
+      authority = scopedAuthority(serverAuthority, request.binding);
       const installGrantObservation = await observeInstallGrant(
         dependencies.provider,
         authority,
@@ -3510,7 +3712,16 @@ export function createSlackBridgeProvisioningControlPlane(
         ) === "mismatch"
       ) {
         if (!repairingActiveBindings) {
-          await markPreflightResult({ db, request, authority, passed: false });
+          await markPreflightResult({ db, request, authority, passed: false, binding: request.binding });
+        }
+        // A channel's own enable says why its pair still waits (the settings page reads the whole snapshot).
+        if (request.binding) {
+          throw new SlackBridgeEnableWaitError(
+            preflight.state !== "passed" ? slackBridgePreflightWaitReason(preflight)
+              : !repairingActiveBindings && !activatingPausedBindings ? "preflight_pending"
+                : installGrantObservation.kind !== "fact" ? "authorization_unverified"
+                  : "provider_needs_attention",
+          );
         }
         authority = await loadCurrentAuthority(db, bootstrap, request.serverId);
         return responseFor({ db, bootstrap, authority, providerObservation: observation, request });
@@ -3545,7 +3756,7 @@ export function createSlackBridgeProvisioningControlPlane(
           } = await listSlackBridgeMentionCandidates(
             db,
             request.serverId,
-            authority.bindings,
+            serverAuthority.bindings,
           );
           if (!dependencies.provider.reconcileAgentMentionHandles) {
             console.warn("[SlackBridge] Agent mention reconciliation unavailable", {
@@ -3653,6 +3864,10 @@ export function createSlackBridgeProvisioningControlPlane(
           eq(externalChannelBindings.serverId, request.serverId),
           eq(externalChannelBindings.installId, install.id),
           eq(externalChannelBindings.connectionEpoch, install.connectionEpoch),
+          ...(request.binding ? [
+            eq(externalChannelBindings.id, request.binding.bindingId),
+            eq(externalChannelBindings.bindingEpoch, request.binding.expectedBindingEpoch),
+          ] : []),
           or(
             isNull(externalChannelBindings.stateReason),
             notInArray(externalChannelBindings.stateReason, [

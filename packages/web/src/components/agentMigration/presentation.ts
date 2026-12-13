@@ -274,6 +274,8 @@ function migrationSourceStageMessage(
       : formatMessage({ id: "agent.detail.migrationUploading" }, { source, target });
   }
   if (!notice.sourceQuiescedAt) {
+    // Two-pass move: pass 1 runs while the agent works; the drain comes after it.
+    if (notice.precopyCopyingAhead) return formatMessage({ id: "agent.detail.migrationCopyingAhead" }, { source, target });
     if (notice.sourceDrain) return migrationSourceDrainMessage(formatMessage, notice.sourceDrain, viewer);
     // The source first waits (up to the drain deadline) for the agent to be
     // quiet; after that, or without a deadline, it stops the agent at once.

@@ -2,8 +2,10 @@
 // Ported from packages/daemon/src/proxy.ts — only the fetch dispatcher
 // parts; WebSocket proxy is not needed in the CLI.
 
+import type { LookupFunction } from "node:net";
 import type { Dispatcher } from "undici";
 import { shouldBypassProxy } from "@botiverse/raft-shared/src/noProxy";
+import { replaceAgentLineBreaks } from "@botiverse/raft-shared/src/agentCliSurface";
 
 // undici is loaded on first use, not at startup: a managed agent's `raft` call
 // talks to the loopback agent proxy through Node's built-in fetch and never
@@ -150,7 +152,8 @@ function nestedErrorCode(error: unknown): string {
   for (const item of errorChain(error)) {
     if (typeof item !== "object" || !item || !("code" in item)) continue;
     const code = (item as { code?: unknown }).code;
-    if (typeof code === "string") return code.toUpperCase().slice(0, 80);
+    // An exception's `.code` is printed in error sentences: kept to one line here.
+    if (typeof code === "string") return replaceAgentLineBreaks(code.toUpperCase().slice(0, 80), " ");
   }
   return "";
 }
@@ -296,6 +299,35 @@ export function describeFetchFailure(url: string | URL, cause: unknown, proxyUse
   const diagnostics = classifyFetchTransportFailure({ url: url.toString(), cause, proxyUsed });
   const code = diagnostics.causeCode ? `/${diagnostics.causeCode}` : "";
   return `${new URL(url).hostname} ${proxyUsed ? "via proxy" : "direct"}: ${diagnostics.causeClass}${code}`;
+}
+
+/**
+ * A direct (never proxied) dispatcher whose connections take their address
+ * from `lookup` alone, so a request reaches only the address its caller
+ * checked. Close it (`destroy()`) once the response is read.
+ */
+export async function buildPinnedFetchDispatcher(
+  targetUrl: string,
+  lookup: LookupFunction,
+): Promise<Dispatcher> {
+  await ensureSystemCaTrustFor(targetUrl);
+  const { Agent } = await loadUndici();
+  return new Agent({ connect: { lookup } });
+}
+
+/** fetchWithCanonicalProxy for a caller that chose the dispatcher: the same transport and the same transport errors. */
+export async function fetchWithChosenDispatcher(
+  input: string | URL,
+  init: RequestInit,
+  route: { dispatcher: Dispatcher; proxyUsed: boolean },
+): Promise<Response> {
+  const targetUrl = requestUrl(input);
+  try {
+    const [url, packageInit] = packageFetchArgs(input, { ...init, dispatcher: route.dispatcher });
+    return await canonicalFetchImpl(url, packageInit);
+  } catch (cause) {
+    throw new CanonicalFetchTransportError({ url: targetUrl, cause, proxyUsed: route.proxyUsed });
+  }
 }
 
 export async function fetchWithCanonicalProxy(

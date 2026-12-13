@@ -1,5 +1,6 @@
 import { fixturePasswordHash } from "../test/integration/credentials";
 import { createApiTest } from "../test/integration/apiTest";
+import { referenceVerifyStandardWebhook } from "../test/standardWebhooksReference";
 // External Agent inbox notice push (raft-agent-inbox-notice.v1) and `/events`
 // cursor acks.
 //
@@ -33,10 +34,9 @@ import { and, eq } from "drizzle-orm";
 
 import { getDb } from "../db/index";
 import { traceAgentIdHash, traceServerIdHash } from "../tracing/traceIdentity";
-import { agentInboxPushRegistrations, agents, assistantDoorbells, assistantDoorbellSources, featureFlags, messages, servers, serverSsoConnections, serverSsoDomains, tasks, thirdPartyAgentEvents, threadFollows, users } from "../db/schema";
-import { ASSISTANT_DOORBELL_COALESCE_MS, drainAssistantDoorbells, recordAssistantOwnerTaskAction, setAssistantReadsDms } from "../services/assistantService";
+import { agentInboxPushRegistrations, agents, featureFlags, messages, servers, serverSsoConnections, serverSsoDomains, tasks, thirdPartyAgentEvents, threadFollows, users } from "../db/schema";
 import { mutateMessageReaction } from "../services/messageReactionService";
-import { createFeatureFlag, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { createFeatureFlag, SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import { forgetSsoRequirementCache } from "../services/sso/ssoEnforcement";
 import { proofForSsoLogin } from "../services/sessionIssueGate";
 import { createSession } from "../services/sessionService";
@@ -85,6 +85,7 @@ __setExternalAgentInboxChainSelectorForTests(async (agentId: string): Promise<Ag
 __setAppWebhookEncryptionKeyForTests(Buffer.alloc(32, 9));
 
 const SECRET = "Q2hvb3NlLWEtcmFuZG9tLXNlY3JldC1vZi0zMi1ieXRlcw_x"; // 47 base64url chars
+const STANDARD_SECRET = `whsec_${Buffer.from(SECRET, "utf8").toString("base64")}`;
 const URL_A = "https://receiver.example.com/raft/inbox";
 
 async function seedAgent(runtime: "external" | "claude" = "external", options: { owned?: boolean } = {}) {
@@ -297,6 +298,20 @@ test("notice: a delivery is announced at once, signed, with targets and text, no
   assert.equal(notice.recipientAgentId, f.agentId);
   assert.equal(posted!.headers["x-raft-delivery-id"], notice.noticeId);
   assert.equal(posted!.headers["x-raft-signature-256"], `sha256=${createHmac("sha256", SECRET).update(posted!.body).digest("hex")}`);
+  // Standard Webhooks beside the old headers (#proj-apps:#153), same key:
+  // the whsec_ form of the registered secret is its UTF-8 bytes in base64.
+  assert.equal(posted!.headers["webhook-id"], notice.noticeId);
+  const noticeSeconds = Math.floor(Date.parse(notice.occurredAt) / 1000);
+  assert.equal(posted!.headers["webhook-timestamp"], String(noticeSeconds));
+  assert.equal(referenceVerifyStandardWebhook({ secret: STANDARD_SECRET, headers: posted!.headers, body: posted!.body, nowSeconds: noticeSeconds }), true);
+  assert.equal(referenceVerifyStandardWebhook({
+    secret: STANDARD_SECRET, headers: posted!.headers, body: posted!.body.replace(f.agentId, "someone-else"), nowSeconds: noticeSeconds,
+  }), false, "the body is signed");
+  assert.deepEqual(Object.keys(posted!.headers).filter((name) => !name.startsWith("x-raft-trace")).sort(), [
+    "content-length", "content-type", "user-agent",
+    "webhook-id", "webhook-signature", "webhook-timestamp",
+    "x-raft-delivery-id", "x-raft-signature-256",
+  ], "the old headers stay; only the three webhook-* headers are new");
   assert.deepEqual(notice.targets, [{
     target: `#${f.channelName}`,
     channelId: f.channelId,
@@ -340,6 +355,23 @@ test("notice: a delivery is announced at once, signed, with targets and text, no
   assert.ok(!raw.includes("receiver.example.com") && !raw.includes("secret body") && !raw.includes(SECRET), "no URL, content or secret in trace");
   assert.ok(!raw.includes(f.agentId), "no raw agent id in trace");
   assert.ok(!raw.includes(f.serverId), "no raw server id in trace");
+});
+
+test("notice: a latest sender the delivery marked as not a live account keeps the mark beside its name, and the text prints the fixed word", async ({ app }) => {
+  const f = await seedAgent();
+  await register(app, f);
+  const orchestrator = freshProcess(app);
+  const m1 = await sendHumanMessage(f, "from someone retired since");
+  const rec = recorder([{ status: 200 }]);
+  await withWorker(orchestrator, rec.post, async (worker) => {
+    orchestrator.emit("external-inbox-delivered", f.agentId, delivered(f, m1, { sender_no_current_handle: true }));
+    await waitFor(() => rec.posted.length === 1);
+    await worker.idle();
+  });
+  const [target] = rec.posted[0]!.notice.targets;
+  assert.deepEqual([target!.latestSenderName, target!.latestSenderType, target!.latestSenderNoCurrentHandle], ["owner", "human", true]);
+  assert.match(rec.posted[0]!.notice.text, /latest sender former member/);
+  assert.ok(!rec.posted[0]!.notice.text.includes("@owner"), rec.posted[0]!.notice.text);
 });
 
 test("notice: deliveries while a notice is in flight merge into the next one", async ({ app }) => {
@@ -420,6 +452,13 @@ test("notice: 5xx backs off and the retry sends the latest merged state", async 
   assert.equal(retried.firstPendingMsgId, m1.id);
   assert.equal(retried.latestMsgId, m2.id);
   assert.notEqual(rec.posted[1]!.notice.noticeId, rec.posted[0]!.notice.noticeId);
+  // A retry is a new notice (newer merged state), so its webhook-id is its own
+  // noticeId, not the failed one's; each verifies on its own.
+  for (const { notice, headers, body } of rec.posted) {
+    assert.equal(headers["webhook-id"], notice.noticeId);
+    const nowSeconds = Math.floor(Date.parse(notice.occurredAt) / 1000);
+    assert.equal(referenceVerifyStandardWebhook({ secret: STANDARD_SECRET, headers, body, nowSeconds }), true);
+  }
   assert.equal((await registrationRow(f.agentId)).consecutiveFailures, 0);
 });
 
@@ -1179,325 +1218,6 @@ for (const [retryAfter, expectedMs] of [["30", 30_000], ["3600", 5 * 60_000]] as
     assert.ok(waitMs >= expectedMs - 1_000 && waitMs <= expectedMs + 5_000, `next attempt in ${waitMs} ms`);
   });
 }
-
-// RFC 074 §2 assistant doorbell: a `system.assistant` event in the same table
-// as app events, so it rides the same push, sweep and /events paths.
-async function seedAssistant(app: { baseUrl: string }) {
-  const f = await seedAgent();
-  await getDb().update(agents).set({ assistantOwnerUserId: f.ownerId }).where(eq(agents.id, f.agentId));
-  const [existing] = await getDb().select().from(featureFlags).where(eq(featureFlags.key, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY));
-  if (existing) {
-    await getDb().update(featureFlags).set({ defaultEnabled: true }).where(eq(featureFlags.key, PERSONAL_ASSISTANT_FEATURE_FLAG_KEY));
-  } else {
-    await createFeatureFlag({ key: PERSONAL_ASSISTANT_FEATURE_FLAG_KEY, randomizationUnit: "server", enabled: true, defaultEnabled: true });
-  }
-  await register(app, f);
-  return f;
-}
-
-async function ownerFact(f: Fixture, channelId: string, kind: "channel" | "dm" | "thread", extra: { unreadEligible?: boolean } = {}) {
-  const message = await createMessage(channelId, "agent", f.agentId, `activity ${randomUUID().slice(0, 6)}`);
-  await recordInboxNotificationFacts([{
-    receiverType: "user",
-    receiverId: f.ownerId,
-    serverId: f.serverId,
-    kind,
-    sourceChannelId: channelId,
-    messageId: message.id,
-    messageSeq: message.seq,
-    activityAt: message.createdAt,
-    personalMention: false,
-    unreadEligible: extra.unreadEligible ?? true,
-  }]);
-  return message;
-}
-
-async function pendingDoorbell(agentId: string) {
-  const [row] = await getDb().select().from(assistantDoorbells).where(eq(assistantDoorbells.agentId, agentId));
-  return row ?? null;
-}
-
-async function doorbellEvents(agentId: string) {
-  return getDb().select().from(thirdPartyAgentEvents)
-    .where(and(eq(thirdPartyAgentEvents.agentId, agentId), eq(thirdPartyAgentEvents.systemApp, "system.assistant")));
-}
-
-test("assistant doorbell: an owner inbox change pushes one agent-event notice; bursts merge for 30s", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  const rec = recorder([{ status: 200 }]);
-
-  await ownerFact(f, f.channelId, "channel");
-  const second = await ownerFact(f, f.channelId, "channel");
-  assert.ok(await pendingDoorbell(f.agentId), "the owner's fact rang the doorbell in its transaction");
-
-  await withWorker(orchestrator, rec.post, async (worker) => {
-    assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator }), 1);
-    await waitFor(() => rec.posted.length === 1);
-    await worker.idle();
-  });
-  const [event] = await doorbellEvents(f.agentId);
-  assert.ok(event);
-  assert.equal(event.clientId, null);
-  assert.equal(event.kind, "event");
-  assert.equal(event.payload.type, "owner_inbox_updated");
-  assert.equal(event.payload.owner_user_id, f.ownerId);
-  // The ringing conversation with its highest seq: the assistant's "caught up" check.
-  assert.deepEqual(event.payload.sources, [{ channel_id: f.channelId, max_seq: second.seq, owner_action: false }]);
-  assert.equal(event.payload.includes_owner_actions, false);
-  assert.equal(event.status, "delivering");
-  assert.deepEqual(rec.posted[0]!.notice.targets.map((target) => [target.target, target.latestSenderName, target.latestSenderType]), [
-    [`agent-event:${event.id.slice(0, 8)}`, "system.assistant", "third_party_app"],
-  ]);
-  assert.equal(await pendingDoorbell(f.agentId), null);
-
-  // More activity within 30 s waits for the window, then goes out as one.
-  const third = await ownerFact(f, f.channelId, "channel");
-  const fourth = await ownerFact(f, f.channelId, "channel");
-  assert.ok(fourth.seq > third.seq);
-  assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator }), 0);
-  assert.ok(await pendingDoorbell(f.agentId), "still pending inside the window");
-  const later = new Date(event.createdAt.getTime() + ASSISTANT_DOORBELL_COALESCE_MS + 1_000);
-  assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator, now: later }), 1);
-  const events = await doorbellEvents(f.agentId);
-  assert.equal(events.length, 2);
-  const merged = events.find((candidate) => candidate.id !== event.id)!;
-  assert.deepEqual(merged.payload.sources, [{ channel_id: f.channelId, max_seq: fourth.seq, owner_action: false }], "only this window's changes, at their highest seq");
-  assert.deepEqual(await getDb().select().from(assistantDoorbellSources).where(eq(assistantDoorbellSources.agentId, f.agentId)), [], "sent with the doorbell");
-});
-
-test("an assistant a server admin paused is not woken (doorbell, notice, sweep) until its owner starts it again", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  const rec = recorder([{ status: 200 }]);
-  await getDb().update(agents).set({ assistantPausedAt: new Date(), assistantPausedByUserId: f.ownerId }).where(eq(agents.id, f.agentId));
-
-  await ownerFact(f, f.channelId, "channel");
-  assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator }), 0);
-  assert.equal(await pendingDoorbell(f.agentId), null, "the doorbell is dropped, not held for later");
-  assert.deepEqual(await doorbellEvents(f.agentId), []);
-
-  const message = await sendHumanMessage(f, "while paused");
-  await withWorker(orchestrator, rec.post, async (worker) => {
-    orchestrator.emit("external-inbox-delivered", f.agentId, delivered(f, message));
-    await worker.idle();
-  });
-  assert.equal((await sweepAgentInboxNotices({ agentOrchestrator: orchestrator, post: rec.post, agentIds: [f.agentId] })).checked, 0);
-  assert.equal(rec.posted.length, 0, "nothing woke it");
-  assert.equal((await registrationRow(f.agentId)).disabledAt, null, "a pause is not a disable");
-
-  // Its owner starts it again: the sweep announces what waited.
-  await getDb().update(agents).set({ assistantPausedAt: null, assistantPausedByUserId: null }).where(eq(agents.id, f.agentId));
-  assert.equal((await sweepAgentInboxNotices({ agentOrchestrator: orchestrator, post: rec.post, agentIds: [f.agentId] })).sent, 1);
-  assert.equal(rec.posted[0]!.notice.targets.some((target) => target.latestMsgId === message.id), true);
-});
-
-test("an assistant whose owner's organization requires SSO is not woken while the owner has no SSO sign-in; it is once they sign in (RFC 083 §6.2)", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  const rec = recorder([{ status: 200 }]);
-  // The owner's employer (another Server) requires SSO for the owner's email domain; the platform reviewed it.
-  for (const key of [SERVER_SSO_FEATURE_FLAG_KEY, SERVER_SSO_REQUIRED_FEATURE_FLAG_KEY]) {
-    await getDb().insert(featureFlags).values({ key, randomizationUnit: "server", salt: "test", defaultEnabled: true })
-      .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: true } });
-  }
-  const [owner] = await getDb().select({ email: users.email }).from(users).where(eq(users.id, f.ownerId));
-  const [corpOwner] = await getDb().insert(users).values({ email: `corp-${randomUUID()}@elsewhere.test`, name: `corp-${randomUUID().slice(0, 8)}`, passwordHash: await fixturePasswordHash("password123"), emailVerified: true }).returning();
-  const corp = await createServer("Corp", `corp-${randomUUID().slice(0, 8)}`, corpOwner!.id);
-  const [connection] = await getDb().insert(serverSsoConnections).values({
-    serverId: corp.id, protocol: "oidc", status: "active", required: true, displayName: "Corp",
-    config: { protocol: "oidc", issuer: "https://corp.okta.com", clientId: "raft" },
-  }).returning();
-  await getDb().insert(serverSsoDomains).values({ serverId: corp.id, domain: owner!.email.split("@")[1]!, verificationToken: randomUUID(), verifiedAt: new Date() });
-  forgetSsoRequirementCache();
-  try {
-    const message = await sendHumanMessage(f, "while the owner is not signed in with SSO");
-    await withWorker(orchestrator, rec.post, async (worker) => {
-      orchestrator.emit("external-inbox-delivered", f.agentId, delivered(f, message));
-      await worker.idle();
-    });
-    await sweepAgentInboxNotices({ agentOrchestrator: orchestrator, post: rec.post, agentIds: [f.agentId] });
-    assert.equal(rec.posted.length, 0, "nothing woke it");
-    assert.equal((await registrationRow(f.agentId)).disabledAt, null, "held like a pause, not a disable");
-
-    const gate = await proofForSsoLogin(f.ownerId, connection!.id);
-    assert.equal(gate.secondFactorRequired, false);
-    if (!gate.secondFactorRequired) await createSession(gate.proof);
-    assert.equal((await sweepAgentInboxNotices({ agentOrchestrator: orchestrator, post: rec.post, agentIds: [f.agentId] })).sent, 1, "signed in with SSO: the sweep announces what waited");
-    assert.equal(rec.posted[0]!.notice.targets.some((target) => target.latestMsgId === message.id), true);
-  } finally {
-    await getDb().update(serverSsoConnections).set({ required: false }).where(eq(serverSsoConnections.id, connection!.id));
-    forgetSsoRequirementCache();
-  }
-});
-
-test("assistant doorbell sources: only conversations the owner can still see; a source orphaned by a claim rings in the next window", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  const suffix = randomUUID().slice(0, 8);
-  const hidden = await createChannel(f.serverId, `doorbell-hidden-${suffix}`, undefined, "private");
-
-  const visible = await ownerFact(f, f.channelId, "channel");
-  await ownerFact(f, hidden.id, "channel");
-  assert.equal((await getDb().select().from(assistantDoorbellSources).where(eq(assistantDoorbellSources.agentId, f.agentId))).length, 2);
-  // Outside any request context (the poll), the send is still traced through the worker's tracer.
-  const sink = new MemoryTraceSink();
-  assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator, tracer: new BasicTracer({ sink }) }), 1);
-  const sentEvents = sink.getAllLogEvents().filter((event) => event.name === "server.assistant.doorbell.sent");
-  assert.equal(sentEvents.length, 1);
-  assert.equal(sentEvents[0]!.attrs?.source_count, 1);
-  const [first] = await doorbellEvents(f.agentId);
-  assert.deepEqual(first!.payload.sources, [{ channel_id: f.channelId, max_seq: visible.seq, owner_action: false }], "a conversation the owner cannot see is never listed");
-
-  // A source written after its doorbell was claimed (no pending doorbell left) gets one.
-  await getDb().insert(assistantDoorbellSources).values({ agentId: f.agentId, sourceChannelId: f.channelId, maxSeq: visible.seq + 1 });
-  assert.equal(await pendingDoorbell(f.agentId), null);
-  const later = new Date(first!.createdAt.getTime() + ASSISTANT_DOORBELL_COALESCE_MS + 1_000);
-  assert.equal(await drainAssistantDoorbells({ deliverer: orchestrator, now: later }), 1);
-  const events = await doorbellEvents(f.agentId);
-  assert.equal(events.length, 2);
-  assert.deepEqual(events.find((event) => event.id !== first!.id)!.payload.sources, [{ channel_id: f.channelId, max_seq: visible.seq + 1, owner_action: false }]);
-});
-
-test("assistant doorbell: DMs ring unless the owner turns DM reading off; its own DM and the owner's own sends never ring", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const db = getDb();
-  const suffix = randomUUID().slice(0, 8);
-  const [peer] = await db.insert(users).values({
-    email: `doorbell-peer-${suffix}@slock.test`,
-    name: `doorbell-peer-${suffix}`,
-    displayName: "Peer",
-    passwordHash: await fixturePasswordHash("password123"),
-    emailVerified: true,
-  }).returning();
-  await addMember(f.serverId, peer!.id);
-  const dm = await findOrCreateUserDM(f.serverId, f.ownerId, peer!.id);
-  assert.ok(dm);
-  const dmParent = await createMessage(dm.id, "user", peer!.id, "dm parent");
-  const dmThread = await getOrCreateThread(dmParent.id, peer!.id, "user");
-
-  // DM reading off: neither the DM nor its thread rings; nor does the owner's own send.
-  await setAssistantReadsDms(f.agentId, false);
-  await ownerFact(f, dm.id, "dm");
-  await ownerFact(f, dmThread.id, "thread");
-  await ownerFact(f, f.channelId, "channel", { unreadEligible: false });
-  assert.equal(await pendingDoorbell(f.agentId), null);
-
-  // The assistant's own DM with its owner never rings, whatever the switch says.
-  await setAssistantReadsDms(f.agentId, true);
-  const ownDm = await findOrCreateDM(f.serverId, f.ownerId, f.agentId);
-  assert.ok(ownDm);
-  await ownerFact(f, ownDm.id, "dm");
-  assert.equal(await pendingDoorbell(f.agentId), null);
-
-  // RFC 077, on (the default): the owner's DMs and threads under them ring, and are sources.
-  await ownerFact(f, dm.id, "dm");
-  await ownerFact(f, dmThread.id, "thread");
-  assert.ok(await pendingDoorbell(f.agentId));
-  const sourceIds = (await db.select().from(assistantDoorbellSources).where(eq(assistantDoorbellSources.agentId, f.agentId))).map((row) => row.sourceChannelId);
-  assert.deepEqual(sourceIds.sort(), [dm.id, dmThread.id].sort());
-  // Turned off after they rang: the drain drops those sources, and with nothing left sends nothing.
-  await setAssistantReadsDms(f.agentId, false);
-  assert.equal(await drainAssistantDoorbells({ deliverer: freshProcess(app) }), 0);
-  assert.equal(await pendingDoorbell(f.agentId), null);
-  assert.equal((await doorbellEvents(f.agentId)).length, 0);
-
-  // A thread under a channel does ring.
-  const parent = await createMessage(f.channelId, "user", f.ownerId, "channel parent");
-  const thread = await getOrCreateThread(parent.id, f.ownerId, "user");
-  await ownerFact(f, thread.id, "thread");
-  assert.ok(await pendingDoorbell(f.agentId));
-});
-
-test("assistant doorbell: a failed delivery stays queued; the sweep announces it and /events delivers it", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  await ownerFact(f, f.channelId, "channel");
-  const failing = { deliverMessage: async () => { throw new Error("replica gone"); } };
-  assert.equal(await drainAssistantDoorbells({ deliverer: failing as never }), 1);
-  const [event] = await doorbellEvents(f.agentId);
-  assert.equal(event?.status, "queued", "released back to queued");
-
-  const rec = recorder([{ status: 200 }]);
-  const swept = await sweepAgentInboxNotices({ agentOrchestrator: orchestrator, post: rec.post, agentIds: [f.agentId] });
-  assert.equal(swept.sent, 1);
-  assert.deepEqual(rec.posted[0]!.notice.targets.map((target) => target.target), [`agent-event:${event!.id.slice(0, 8)}`]);
-
-  const pulled = await api(app.baseUrl, f.apiKey, "GET", "/events?since=latest");
-  assert.equal(pulled.status, 200, pulled.raw);
-  assert.ok(pulled.raw.includes(event!.id), "the doorbell is delivered by the next pull");
-  assert.ok(pulled.raw.includes("owner_inbox_updated"));
-});
-
-test("assistant doorbell: OAuth clients never see or touch system rows; one source per row", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const orchestrator = freshProcess(app);
-  const { client, accessToken } = await appWithAgentToken(app, f);
-  await ownerFact(f, f.channelId, "channel");
-  await drainAssistantDoorbells({ deliverer: orchestrator });
-  const [system] = await doorbellEvents(f.agentId);
-  assert.ok(system);
-
-  // The only client write path, with an externalEventId: its dedupe is keyed
-  // to its own client_id, so it creates its own row and never returns ours.
-  const write = await fetch(`${app.baseUrl}/api/oauth/agent-events`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ kind: "notification", summary: "client event", externalEventId: "x-1" }),
-  });
-  assert.equal(write.status, 202, await write.clone().text());
-  const written = await write.json() as { id: string };
-  assert.notEqual(written.id, system.id);
-
-  // Filtering by a client never returns system rows; the system filter returns only them.
-  const byClient = await listAgentAppEvents({ agentId: f.agentId, clientId: client.id });
-  assert.deepEqual(byClient.events.map((event) => event.id), [written.id]);
-  const bySystem = await listAgentAppEvents({ agentId: f.agentId, clientId: "system.assistant" });
-  assert.deepEqual(bySystem.events.map((event) => [event.id, event.app.name]), [[system.id, "system.assistant"]]);
-
-  // Exactly one of client_id / system_app.
-  const base = { serverId: f.serverId, agentId: f.agentId, kind: "event" as const, summary: "x", payload: {}, payloadHash: "h", resource: "r", expiresAt: new Date(Date.now() + 60_000) };
-  await assert.rejects(getDb().insert(thirdPartyAgentEvents).values({ ...base, clientId: null, systemApp: null }));
-  await assert.rejects(getDb().insert(thirdPartyAgentEvents).values({ ...base, clientId: client.id, systemApp: "system.assistant" }));
-});
-
-test("assistant doorbell: the owner's own sends, reactions and task changes ring as owner actions; a message the assistant sent for them does not", async ({ app }) => {
-  const f = await seedAssistant(app);
-  const db = getDb();
-  const ownerSend = async (extra: { delegated?: boolean } = {}) => {
-    const message = await createMessage(f.channelId, "user", f.ownerId, `mine ${randomUUID().slice(0, 6)}`);
-    if (extra.delegated) await db.update(messages).set({ delegatedByAgentId: f.agentId }).where(eq(messages.id, message.id));
-    await recordInboxNotificationFacts([{
-      receiverType: "user", receiverId: f.ownerId, serverId: f.serverId, kind: "channel", sourceChannelId: f.channelId,
-      messageId: message.id, messageSeq: message.seq, activityAt: message.createdAt, personalMention: false, unreadEligible: false,
-    }]);
-    return message;
-  };
-  const ownerActionSources = async () => (await db.select().from(assistantDoorbellSources).where(eq(assistantDoorbellSources.agentId, f.agentId)));
-
-  await ownerSend({ delegated: true });
-  assert.equal(await pendingDoorbell(f.agentId), null, "a message the assistant sent for the owner never rings as the owner's action");
-
-  const mine = await ownerSend();
-  assert.ok(await pendingDoorbell(f.agentId));
-  assert.deepEqual((await ownerActionSources()).map((row) => [row.sourceChannelId, row.maxSeq, row.ownerAction]), [[f.channelId, mine.seq, true]]);
-  assert.equal(await drainAssistantDoorbells({ deliverer: freshProcess(app) }), 1);
-  const [event] = await doorbellEvents(f.agentId);
-  assert.equal(event!.payload.includes_owner_actions, true);
-  assert.deepEqual(event!.payload.sources, [{ channel_id: f.channelId, max_seq: mine.seq, owner_action: true }]);
-
-  // A reaction by the owner rings too.
-  const other = await createMessage(f.channelId, "agent", f.agentId, "react to me");
-  await mutateMessageReaction({ channelId: f.channelId, messageId: other.id, emoji: "👍", actor: { kind: "user", id: f.ownerId }, operation: "add" });
-  assert.deepEqual((await ownerActionSources()).map((row) => [row.maxSeq, row.ownerAction]), [[other.seq, true]]);
-
-  // A task change by the owner rings too.
-  await db.delete(assistantDoorbellSources).where(eq(assistantDoorbellSources.agentId, f.agentId));
-  const host = await createMessage(f.channelId, "user", f.ownerId, "task host");
-  const [task] = await db.insert(tasks).values({ channelId: f.channelId, taskNumber: 9001, title: "t", createdByType: "user", createdById: f.ownerId, messageId: host.id }).returning();
-  await recordAssistantOwnerTaskAction({ actorUserId: f.ownerId, taskRowId: task!.id }, db);
-  assert.deepEqual((await ownerActionSources()).map((row) => [row.maxSeq, row.ownerAction]), [[host.seq, true]]);
-});
 
 // ---------------------------------------------------------------------------
 // A stop tells the owner; a stopped endpoint is probed back

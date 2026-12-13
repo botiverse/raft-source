@@ -1,3 +1,6 @@
+import { attachResolvedInlineQuotesForViewer } from "./quoteReplyService";
+import { getAgentHistoryCutoff } from "./planService";
+import { hasSameConversationQuoteRef, projectInlineQuoteContent } from "@botiverse/raft-shared";
 // RFC 081 inbox items (#wg-ax:#17): what `raft inbox check` lists beside
 // conversations, and the reads and dismissals of `raft inbox read` /
 // `raft inbox dismiss`. An item is a conversation, an app item (an app's
@@ -26,25 +29,33 @@ import {
   RAFT_TASK_REF_SEPARATOR,
   foldAgentOneLineText,
   groupAgentInboxRows,
+  quoteAgentBodyLines,
+  quoted,
   renderThirdPartyInertText,
+  systemText,
   type AgentApiInboxAckRef,
   type AgentApiInboxItemRow,
   type AgentApiInboxLatestSender,
   type AgentMessage,
   type ServerId,
+  type SystemText,
 } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import { agents, channels, messages, oauthClients, tasks, thirdPartyAgentEvents, users } from "../db/schema";
+import { agents, channels, messages, oauthClients, servers, tasks, thirdPartyAgentEvents, users } from "../db/schema";
+import { agentInboxLatestSenderMarkField, agentInboxLatestSenderOf } from "./agentAccountMarks";
 import { resolveAgentTaskRefConversation, taskRefOfMessageTarget } from "../routes/agentWritableTarget";
 import { isThreadTarget, resolveOrCreateThreadTarget } from "./agentThreadTarget";
 import * as channelService from "./channelService";
 import { countAgentMutedPeriodUnreadForChannels } from "./channelUnmuteWindow";
 import { THIRD_PARTY_EVENT_APP_COLUMNS, buildThirdPartyAgentMessage } from "./oauthService";
+import { systemAppEventSummaryContent } from "./systemAppEventText";
 import { filterReadableSystemAppEvents } from "./systemAppDeliveryGuards";
+import { firstPartyAppOfSystemApp } from "../apps/firstPartyApps";
 import { localConversationIds } from "./visibilityService";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import { NOT_ITEM_SYSTEM_APPS, appEventInboxItemTarget, type InboxItemsLaunch } from "./inboxItemsLaunch";
 import { appItemRowFields } from "./appEventInboxRow";
+import { agentSystemPartsFieldOfText } from "./agentSystemParts";
 
 // ---------------------------------------------------------------------------
 // Switch and launch (inboxItemsLaunch.ts)
@@ -143,7 +154,7 @@ export async function resolveRelatedConversationForAgent(
       channelId = (await channelService.resolveChannelByName(serverId, agentId, target))?.channelId ?? null;
       if (!channelId && opts.createThread && isThreadTarget(target)) {
         const thread = await resolveOrCreateThreadTarget(serverId, agentId, target);
-        channelId = thread === "forbidden" ? null : thread;
+        channelId = thread && typeof thread === "object" ? thread.threadId : null;
       }
     }
     if (!channelId) return null;
@@ -260,34 +271,54 @@ export async function withRelatedTargets<M extends { third_party_event?: { id: s
 // ---------------------------------------------------------------------------
 // Previews
 
-type MessageFacts = { seq: number; createdAt: string; content: string; senderName: string | null; senderType: AgentApiInboxLatestSender["type"]; inert: boolean };
+type MessageFacts = {
+  id: string;
+  seq: number;
+  createdAt: string;
+  content: string;
+  senderType: AgentApiInboxLatestSender["type"];
+  /** The sender's name (null: no one to name) and whether it is not a live account's own handle (agentInboxLatestSenderOf). */
+  sender: ReturnType<typeof agentInboxLatestSenderOf>;
+  inert: boolean;
+};
 
 /** Content, sender and time of these messages (seq is global), for a page of conversation rows. */
-async function messageFactsBySeq(seqs: readonly number[]): Promise<Map<number, MessageFacts>> {
+async function messageFactsBySeq(seqs: readonly number[], viewer?: { agentId?: string; serverId: string }): Promise<Map<number, MessageFacts>> {
   const out = new Map<number, MessageFacts>();
   const wanted = [...new Set(seqs.filter((seq) => Number.isSafeInteger(seq) && seq > 0))];
   if (wanted.length === 0) return out;
   const rows = await getDb().select({
+    id: messages.id,
+    channelId: messages.channelId,
     seq: messages.seq,
     createdAt: messages.createdAt,
     content: messages.content,
     messageType: messages.messageType,
     senderType: messages.senderType,
     userName: users.name,
+    userRetiredAt: users.retiredAt,
     agentName: agents.name,
+    agentDeletedAt: agents.deletedAt,
+    agentServerDeletedAt: servers.deletedAt,
   })
     .from(messages)
     .leftJoin(users, and(eq(messages.senderType, "user"), sql`${users.id}::text = ${messages.senderId}`))
     .leftJoin(agents, and(eq(messages.senderType, "agent"), sql`${agents.id}::text = ${messages.senderId}`))
+    // The sender agent's server, for the one rule of a live agent (isLiveAgentRow): a primary-key probe in the query the page already ran.
+    .leftJoin(servers, eq(servers.id, agents.serverId))
     .where(inArray(messages.seq, wanted));
-  for (const row of rows) {
+  const projected = viewer?.agentId && rows.some(row => hasSameConversationQuoteRef(row.content))
+    ? await attachResolvedInlineQuotesForViewer(rows, { ...viewer, historyCutoff: await getAgentHistoryCutoff(viewer.agentId) })
+    : rows.map(row => ({ ...row, content: projectInlineQuoteContent(row.content) }));
+  for (const row of projected) {
     const system = row.messageType === "system";
-    const senderName = system ? null : row.senderType === "user" ? row.userName : row.senderType === "agent" ? row.agentName : null;
+    const sender = agentInboxLatestSenderOf(row);
     out.set(Number(row.seq), {
+      id: row.id,
       seq: Number(row.seq),
       createdAt: (row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt)).toISOString(),
       content: row.content ?? "",
-      senderName: senderName ?? null,
+      sender,
       senderType: system ? "system" : row.senderType === "user" ? "user" : row.senderType === "agent" ? "agent" : "app",
       // A mirrored external message is someone else's text: inert, as every read hands it over.
       inert: row.senderType === "external_projection",
@@ -298,6 +329,7 @@ async function messageFactsBySeq(seqs: readonly number[]): Promise<Map<number, M
 
 /** The `inbox check` rows for one page of the conversation list, in its order. */
 export async function conversationItemRows(input: {
+  includePreviewMessageId?: boolean;
   agentId?: string;
   /** The agent's server (muted-period counts honour its plan's history cutoff). */
   serverId: string;
@@ -322,7 +354,7 @@ export async function conversationItemRows(input: {
     messageFactsBySeq([
       ...input.items.map((item) => item.activitySeq),
       ...input.pageRows.map((row) => row.firstUnreadSeq ?? 0),
-    ]),
+    ], input),
     input.agentId && mutedChannels.length > 0
       ? countAgentMutedPeriodUnreadForChannels({ agentId: input.agentId, serverId: input.serverId, channels: mutedChannels })
       : Promise.resolve(new Map<string, number>()),
@@ -344,7 +376,8 @@ export async function conversationItemRows(input: {
       activitySeq: item.activitySeq,
       unread: item.unread,
       ...(mutedPeriodUnread > 0 ? { mutedPeriodUnread } : {}),
-      latestSender: latest?.senderName ? { name: latest.senderName, type: latest.senderType } : null,
+      latestSender: latest?.sender.name ? { name: latest.sender.name, type: latest.senderType, ...agentInboxLatestSenderMarkField(latest.sender, "object") } : null,
+      ...(input.includePreviewMessageId && latest ? { previewMessageId: latest.id } : {}),
       ...agentInboxPreview(latest?.content, latest?.inert ?? false),
       firstUnreadAt: firstUnread?.createdAt ?? null,
       latestAt: item.latestAt,
@@ -586,13 +619,47 @@ export function appEventMessage(row: EventWithApp): AgentMessage {
   return buildThirdPartyAgentMessage({ event: row.event, clientKey: row.clientKey, clientName: row.clientName });
 }
 
+/** Whether an `inbox read` entry of this event keeps every line of its summary: a first-party app whose registry entry declares it, found by the `system_app` the Server set from the event's row. */
+function keepsEverySummaryLine(message: AgentMessage): boolean {
+  const systemApp = message.third_party_event?.system_app;
+  return typeof systemApp === "string" && firstPartyAppOfSystemApp(systemApp)?.agentNotice?.multiLineSummary === true;
+}
+
+/**
+ * The message an `inbox read` entry's content is rendered from
+ * (renderAgentFacingContents), before inboxReadAppEntry: for an event whose
+ * entry keeps every line of its summary, the message with its content ending
+ * where the summary does (the Server's lead and the row's stored summary,
+ * systemAppEventSummaryContent). The end of a summary is the row's own field:
+ * it is never looked for in the content, where a summary's own line could
+ * read as one of Raft's. Every other event's message as it is.
+ */
+export function inboxReadAppEntrySource(message: AgentMessage, event: Pick<typeof thirdPartyAgentEvents.$inferSelect, "kind" | "summary">): AgentMessage {
+  return keepsEverySummaryLine(message) ? { ...message, content: systemAppEventSummaryContent(event) } : message;
+}
+
 /**
  * An app event as an `inbox read` entry (Tenny; shape Sage's): its
  * `third_party_event` envelope (id, client_id, client_name, kind, ...) with
- * the summary line as `content`, and no raw data: no `payload`,
- * `payload_hash` or `source.resource`, and no lines Raft adds after the
- * summary. `message read --target agent-event:<id>` still shows everything.
- * `renderedContent` is the content as renderAgentFacingContents hands it over.
+ * its summary as `content`, and no raw data: no `payload`, `payload_hash` or
+ * `source.resource`, and no lines Raft adds after the summary.
+ * `message read --target agent-event:<id>` still shows everything.
+ * `renderedContent` is the content of inboxReadAppEntrySource's message as
+ * renderAgentFacingContents hands it over.
+ *
+ * An app's summary is one line, and only the first line is kept whatever the
+ * content holds: an external app's, and a system app's too. The exception is
+ * a first-party app whose registry entry declares it
+ * (`agentNotice.multiLineSummary`, found by the event's `system_app`, which
+ * buildThirdPartyAgentMessage sets from the event's row), whose summary
+ * is several lines of closed or folded values (a message change notice's read
+ * command, what the agent did, its next step): all of them are kept, each
+ * after the first behind the body prefix (`  │ `), so none starts a line of
+ * the page.
+ *
+ * The entry keeps the event's `system_parts`: a reader that prints an event
+ * from its marks holds them against this content (each later line behind the
+ * prefix or not) and prints the entry as live delivery prints the event.
  */
 export function inboxReadAppEntry(message: AgentMessage, renderedContent: string): Record<string, unknown> {
   const event = message.third_party_event;
@@ -600,7 +667,15 @@ export function inboxReadAppEntry(message: AgentMessage, renderedContent: string
   if (!event) return { ...message, content: summaryLine };
   const { payload: _payload, payload_hash: _hash, source, ...kept } = event;
   const { resource: _resource, ...keptSource } = source;
-  return { ...message, content: summaryLine, third_party_event: { ...kept, source: keptSource } };
+  const content = keepsEverySummaryLine(message) ? quotedSummaryLines(renderedContent) : summaryLine;
+  return { ...message, content, third_party_event: { ...kept, source: keptSource } };
+}
+
+/** A summary of several lines as an entry's content: its first line, then each later line behind the body prefix. */
+function quotedSummaryLines(renderedSummary: string): string {
+  // `\r\n` breaks as `\n` ones, and no empty last line: neither a stray `\r` nor a bare prefix is printed.
+  const [first = "", ...rest] = renderedSummary.replace(/(?:\r?\n)+$/, "").split(/\r?\n/);
+  return [first, ...rest.map(quoteAgentBodyLines)].join("\n");
 }
 
 /**
@@ -782,14 +857,26 @@ export async function listAgentReminderItems(input: { serverId: string; agentId:
   };
 }
 
-/** A reminder revision as an `inbox read` entry: what fired and when, with its ack. Never consumed by reading. */
+/**
+ * The text of a fired reminder's `inbox read` entry. The title is its
+ * author's (a member or an agent typed it), so it is a quoted value: the
+ * frames writing prints it in a value frame, not in Raft's sentence. A
+ * reminder with no title gets Raft's own word for it, which is no value.
+ */
+export function reminderEntryText(fire: Pick<ReminderFire, "title" | "revision">): SystemText {
+  const title = foldAgentOneLineText(fire.title);
+  return systemText`Reminder fired: ${title ? quoted("title", title) : "(untitled)"} (revision ${fire.revision}). It stays in the inbox until acked.`;
+}
+
 /**
  * A reminder revision as an `inbox read` entry, in the snake_case fields the
  * shared message line reads (as an app event's entry is), with the item's
  * `target` (`reminder:<id8>`) and its `ack`. Never consumed by reading.
+ * There is no `messages` row behind it: its `system_parts` are cut from the
+ * built text here (agentSystemParts.ts).
  */
 export function reminderEntry(fire: ReminderFire): Record<string, unknown> & { content: string; ack: AgentApiInboxAckRef } {
-  const title = foldAgentOneLineText(fire.title) || "(untitled)";
+  const text = reminderEntryText(fire);
   return {
     id: fire.eventId,
     message_id: fire.eventId,
@@ -797,7 +884,8 @@ export function reminderEntry(fire: ReminderFire): Record<string, unknown> & { c
     sender_type: "system",
     sender_name: REMINDER_APP.name,
     timestamp: fire.firedAt.toISOString(),
-    content: `Reminder fired: ${title} (revision ${fire.revision}). It stays in the inbox until acked.`,
+    content: text.content,
+    ...agentSystemPartsFieldOfText(text),
     ack: reminderAckRef(fire),
   };
 }

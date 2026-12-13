@@ -1,9 +1,11 @@
 // `raft action withdraw --message <id> [--json]`
 // → POST /internal/agent-api/actions/:messageId/withdraw (question-card spec §4.4)
 //
-// The agent that posted a question card (`question:ask`) or a request card
-// (`request:prepare`, `raft action prepare`) takes it back while it is open
-// (nobody has answered or confirmed it). No reply is posted,
+// The agent that posted a question card (`question:ask`), a request card
+// (`request:prepare`), a batch migration card (`agent:migrate_batch`) or a
+// plain action card (shared PLAIN_ENDABLE_CARD_TYPES: channel:create,
+// agent:create, ...; `raft action prepare`) takes it back while it is open
+// (nobody has answered, confirmed or pressed it). No reply is posted,
 // so this command's output is the agent's receipt. `--message` is passed as
 // given (trimmed): the Server decides which ids and prefixes name one of the
 // agent's question cards, and its NOT_FOUND / AMBIGUOUS_MESSAGE_ID say what
@@ -15,13 +17,14 @@
 // error says who closed it), expired (QUESTION_EXPIRED), another agent's card
 // (NOT_REQUESTER), no such card (NOT_FOUND), a prefix of two cards
 // (AMBIGUOUS_MESSAGE_ID), a card of another type or a request that already
-// ended (NOT_WITHDRAWABLE).
+// ended (NOT_WITHDRAWABLE), a plain card a person pressed first
+// (ALREADY_EXECUTED) or closed first (CARD_CLOSED: a no, with who closed it).
 // The SDK's `actions.withdraw` is the same operation with the same words.
 
 import type { Command } from "commander";
 
 import type { RaftFailure } from "@botiverse/raft-shared";
-import { withdrawQuestionCard } from "@botiverse/raft-shared/src/agentCliSurface";
+import { PLAIN_CARD_CLOSE_BUTTON_ENABLED, withdrawQuestionCard } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { createAgentApiContractSurfaceClient, createCliOperationFailures } from "../../agentApiPath";
 import type { ApiResponse } from "../../client";
@@ -39,6 +42,9 @@ interface WithdrawOpts {
 
 const ALREADY_ANSWERED = "ALREADY_ANSWERED";
 const QUESTION_CLOSED = "QUESTION_CLOSED";
+/** A plain card closed by a person first, and one pressed first: their card (who closed it; its result) is kept too. */
+const CARD_CLOSED = "CARD_CLOSED";
+const ALREADY_EXECUTED = "ALREADY_EXECUTED";
 
 /** The card's metadata a 409 ALREADY_ANSWERED (its answers) or QUESTION_CLOSED (who closed it, and when) carries, or undefined. */
 
@@ -66,7 +72,7 @@ function withdrawCliError(failure: RaftFailure, response: ApiResponse<unknown> |
   const code = serverRefusalCode(error.serverCode) ?? "WITHDRAW_FAILED";
   // Without a step from the Server or the operation, the SDK's generic one adds nothing to the Code line.
   const nextAction = error.code === "HTTP_ERROR" && !response?.suggestedNextAction && !error.serverCode ? undefined : error.nextAction;
-  const metadata = code === ALREADY_ANSWERED || code === QUESTION_CLOSED ? answeredMetadata(response) : undefined;
+  const metadata = code === ALREADY_ANSWERED || code === QUESTION_CLOSED || code === CARD_CLOSED || code === ALREADY_EXECUTED ? answeredMetadata(response) : undefined;
   return cliError(code, error.message, {
     suggestedNextAction: nextAction,
     retryable: error.retryable,
@@ -118,7 +124,7 @@ async function withdraw(ctx: CommandContext, opts: WithdrawOpts): Promise<void> 
 export const actionWithdrawCommand = defineCommand(
   {
     name: "withdraw",
-    description: "Withdraw a question or request card you posted, while it is still open",
+    description: "Withdraw an action card you posted (a question, request, batch migration or plain card), while it is still open",
     options: [
       {
         flags: "--message <id>",
@@ -131,14 +137,23 @@ export const actionWithdrawCommand = defineCommand(
       { flags: "--json", description: "Emit machine-readable JSON (errors too)" },
     ],
     helpAfter:
-      "\nTakes back a question card (question:ask) or a request card (request:prepare) you posted with raft action prepare:\n" +
-      "the person can no longer answer or confirm it.\n" +
+      "\nTakes back a question card (question:ask), a request card (request:prepare), a batch migration card\n" +
+      "(agent:migrate_batch) or a plain action card (channel:create, agent:create, channel:add_member, agent:migrate,\n" +
+      "integration:install_marketplace_app, integration:register_app, integration:recover_app_owner, feedback:submit)\n" +
+      "you posted with raft action prepare: the person can no longer answer, confirm or press it\n" +
+      "(a batch card's moves are all skipped; once a person confirmed it, it can't be withdrawn: BATCH_NOT_PENDING).\n" +
       "No reply is posted; the output is your receipt. Withdrawing it again changes nothing and says so.\n" +
-      "Only the agent that asked can withdraw a card, only a question or request card, and only while it is open.\n" +
+      "Only the agent that posted a card can withdraw it, only a card of those types, and only while it is open.\n" +
+      "A plain card a person already pressed exits 1 (ALREADY_EXECUTED): it ran, and its result came as a reply.\n" +
+      (PLAIN_CARD_CLOSE_BUTTON_ENABLED
+        ? "A person may close a plain card instead of pressing it: that is a no. Withdrawing it after that exits 1\n" +
+          "(CARD_CLOSED) naming who closed it; don't prepare the same card again unless they ask.\n"
+        : "") +
       "If it was answered first, nothing is withdrawn: the answers are printed and the command exits 1 (ALREADY_ANSWERED);\n" +
       "they also came to you as a reply in the card's thread. If a person closed it without answering, nothing is withdrawn:\n" +
       "it exits 1 (QUESTION_CLOSED) naming who closed it; carry on with your own judgment and don't ask again with a new card.\n" +
-      "An expired card exits 1 too (QUESTION_EXPIRED).\n" +
+      "A question card past its time is still open and can still be withdrawn; one that has ended as expired (30 days\n" +
+      "after it was asked) exits 1 too (QUESTION_EXPIRED).\n" +
       "When a person answered a question card in a message instead (typed, spoken, anywhere in its conversation or\n" +
       "its thread), act on that answer and pass that message with --handled-by: the card then says it was handled by\n" +
       "their message and links it, instead of only that you withdrew it. The message must be a person's, posted after\n" +

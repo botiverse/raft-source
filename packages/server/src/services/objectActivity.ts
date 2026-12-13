@@ -53,6 +53,7 @@ import type { AppObjectActivityDetail, AppObjectKind, AppObjectUnread, AppWebRea
 import { appEnabledOnCached } from "../platform/flags";
 import { localConversationIds } from "../platform/conversations";
 import { seenThroughJoint, visibleHomes, type HomeColumns, type VisibleHomes } from "../platform/visibility";
+import { resolveLoungeRefs } from "./agentLoungeService";
 import { getReadableDMPeersForUser } from "./channelService";
 import { OBJECT_EVENT_RETENTION_MS } from "./objectEventRetention";
 import { visibleObjectsOf } from "./objectSummaries";
@@ -494,7 +495,11 @@ async function homeLabels(reader: AppWebReader, rows: readonly ObjectActivityRow
   const conversations = channelIds.length > 0
     ? await getDb().select({ id: channels.id, name: channels.name, type: channels.type, deletedAt: channels.deletedAt }).from(channels).where(inArray(channels.id, channelIds))
     : [];
-  const dmPeers = await getReadableDMPeersForUser(conversations.filter((row) => row.type === "dm").map((row) => row.id), reader.userId);
+  const [dmPeers, lounges] = await Promise.all([
+    getReadableDMPeersForUser(conversations.filter((row) => row.type === "dm").map((row) => row.id), reader.userId),
+    // A lounge is labelled by its agent (ObjectInboxHome `loungeAgent`, #triage:#789), never by its slug: one query for all.
+    resolveLoungeRefs(conversations.filter((row) => row.type === "channel" && !row.deletedAt).map((row) => row.id)),
+  ]);
   const conversationOf = new Map(conversations.map((row) => [row.id, row]));
   return (row) => {
     if (row.homeKind === "server") return { kind: "server", label: null, channelId: null };
@@ -506,7 +511,8 @@ async function homeLabels(reader: AppWebReader, rows: readonly ObjectActivityRow
       const peer = dmPeers.get(conversation.id);
       return { kind: "dm", label: peer?.name ?? conversation.name, channelId: conversation.id, ...(peer?.displayName ? { peerDisplayName: peer.displayName } : {}) };
     }
-    return { kind: "channel", label: conversation.name, channelId: conversation.id };
+    const loungeAgent = lounges.get(conversation.id);
+    return { kind: "channel", label: conversation.name, channelId: conversation.id, ...(loungeAgent ? { loungeAgent } : {}) };
   };
 }
 

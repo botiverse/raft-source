@@ -24,7 +24,7 @@ export const RUNTIME_FULL_ACCESS: Readonly<Record<string, string>> = {
   "kimi-sdk": "kimi-sdk.ts: the session's approval handler approves every call",
   opencode: "opencode.ts: --dangerously-skip-permissions (1.x), --auto (2.x)",
   antigravity: "antigravity.ts buildAntigravityArgs: --dangerously-skip-permissions",
-  pi: "pi.ts / piCommandTool.ts: an in-process bash tool with no sandbox",
+  pi: "@botiverse/oar runtimes/pi: external pi --mode rpc runs its built-in bash tool with no sandbox",
   "pi-sdk": "pi.ts PiSdkDriver: an in-process bash tool with no sandbox",
   builtin: "pi.ts BuiltInDriver: the pi bash tool with no sandbox",
 };
@@ -35,8 +35,38 @@ export const RUNTIME_FULL_ACCESS: Readonly<Record<string, string>> = {
  * #113: Auto or this Computer's Codex config) does not run with full access.
  */
 export function runtimeRunsWithFullAccess(runtime: string | null | undefined, codexAccess?: CodexAccess | null): boolean {
-  if (runtime === "codex" && codexAccess) return false;
+  if (restrictingCodexAccess(runtime, codexAccess)) return false;
   return typeof runtime === "string" && Object.prototype.hasOwnProperty.call(RUNTIME_FULL_ACCESS, runtime);
+}
+
+/**
+ * The Codex access choice (task #113) that keeps an agent on this runtime
+ * from full access, or null: none (All Access, or not Codex). The one rule
+ * behind `runtimeRunsWithFullAccess` here and a Worker start on another
+ * runtime (S-8, workerStartChecks.ts `codexAccessRefusal`): a job or a
+ * Worker on another runtime would run outside the mode its owner chose.
+ */
+export function restrictingCodexAccess(runtime: string | null | undefined, codexAccess?: CodexAccess | null): CodexAccess | null {
+  return runtime === "codex" && codexAccess ? codexAccess : null;
+}
+
+/** One side of an agent's Codex access: its runtime and the choice its config names (absent or null: All Access). */
+export interface CodexAccessSide {
+  runtime: string | null | undefined;
+  codexAccess?: CodexAccess | null;
+}
+
+/**
+ * S-8: the Codex access choice a new start beside the agent (a Worker, a
+ * `raft proc` job) must stay within, or null: the one its taken config names
+ * (an `agent:config` push or a rebound start it has not restarted into yet:
+ * its running session keeps the old access until it restarts once idle),
+ * else the one its running launch has. Either side with a choice restricts:
+ * a start never runs with more access than the owner's latest choice, nor
+ * than the session it runs beside.
+ */
+export function startCodexAccess(running: CodexAccessSide, taken: CodexAccessSide | null): CodexAccess | null {
+  return restrictingCodexAccess(taken?.runtime, taken?.codexAccess) ?? restrictingCodexAccess(running.runtime, running.codexAccess);
 }
 
 /**

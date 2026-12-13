@@ -3,9 +3,16 @@ import { vi } from "vitest";
 
 import { useChannelStore } from "../src/store/channelStore";
 import type { Channel } from "../src/store/channelStore";
-import { useThreadStore } from "../src/store/threadStore";
+import { openTaskConversationSlot } from "../src/store/threadStore";
 import { openMessagePlace, resolveMessagePlace } from "../src/utils/messagePlace";
 import type { ConversationIdentity, MessagePlaceNav } from "../src/utils/messagePlace";
+
+// The task dialog slot's write (the task opener calls it), recorded only.
+vi.mock("../src/store/threadStore", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/store/threadStore")>();
+  return { ...actual, openTaskConversationSlot: vi.fn() };
+});
+
 
 // cindyz, #triage:#107: an agent's activity holds only the conversation a
 // message was posted in and its id. "Open message" opened that conversation
@@ -101,7 +108,8 @@ test("each place opens through its own route", () => {
 
 test("a task message opens the task conversation over its channel, then focuses the message", () => {
   const nav = fakeNav();
-  const openTaskConversation = vi.spyOn(useThreadStore.getState(), "openTaskConversation").mockImplementation(() => {});
+  const openTaskConversation = vi.mocked(openTaskConversationSlot);
+  openTaskConversation.mockClear();
   try {
     openMessagePlace(
       { kind: "task", taskId: "task-7", parentChannelId: "ch-general", parentRouteKind: "channel", conversationChannelId: "task-conv", messageId: "m3" },
@@ -116,6 +124,6 @@ test("a task message opens the task conversation over its channel, then focuses 
     });
     assert.equal(nav.toMessage.mock.calls.length, 0, "not the channel timeline");
   } finally {
-    openTaskConversation.mockRestore();
+    openTaskConversation.mockClear();
   }
 });

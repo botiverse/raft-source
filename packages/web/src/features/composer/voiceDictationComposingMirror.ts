@@ -99,6 +99,9 @@ export function measureTextareaMirrorGeometry(
     lineHeight: cs.lineHeight,
     letterSpacing: cs.letterSpacing,
     wordSpacing: cs.wordSpacing,
+    // The gap Chinese and Latin get from text-autospace (raft-ui sets it on
+    // the root); a mirror without it would draw the underline off the words.
+    textAutospace: (cs.getPropertyValue("text-autospace") || undefined) as CSSProperties["textAutospace"],
     tabSize: cs.tabSize,
     textIndent: cs.textIndent,
     textAlign: cs.textAlign as CSSProperties["textAlign"],

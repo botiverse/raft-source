@@ -93,40 +93,19 @@ export async function actorHasServerCapabilityInServer(
   );
 }
 
-export type AgentResourceDecision ="allowed" | "forbidden" | "assistant_owner_only";
+export type AgentResourceDecision ="allowed" | "forbidden";
 
 export type AgentResourceAuthoritySubject = {
   creatorType: string | null;
   creatorId: string | null;
-  assistantOwnerUserId: string | null;
-  /** Set by `withAssistantOwnerMembership`; unset counts as a member. */
-  assistantOwnerIsMember?: boolean;
 };
-
-/** Adds whether an assistant's owner is still a member of `serverId` (only deletion depends on it). */
-export async function withAssistantOwnerMembership<A extends { assistantOwnerUserId: string | null }>(
-  serverId: string,
-  agent: A,
-  executor: DatabaseExecutor = getDb(),
-): Promise<A & { assistantOwnerIsMember?: boolean }> {
-  if (!agent.assistantOwnerUserId) return agent;
-  return { ...agent, assistantOwnerIsMember: Boolean(await serverService.getMemberRole(serverId, agent.assistantOwnerUserId, executor)) };
-}
 
 /**
  * The one decision for acting on an agent, used both at route entry and again
  * inside the actor membership fence.
  *
- * Ordinary agent: the capability, or its human creator (creators keep manager
- * authority after their role is reduced to member).
- *
- * Personal assistant (RFC 075): its lifecycle is its owner's alone, with no
- * capability or creator override (`assistant_owner_only`). The single
- * exception is `stop`: a server owner/admin may stop any assistant as a
- * safety switch (the caller notifies the owner and records it).
- *
- * `assistantOwnerUserId` is required so no caller can pass a row that silently
- * drops it. Route-level server membership remains an upstream precondition;
+ * The capability, or its human creator (creators keep manager authority after
+ * their role is reduced to member). Route-level server membership remains an upstream precondition;
  * this helper does not authorize a removed user back into the server.
  */
 export function decideAgentResourceAuthority(
@@ -134,18 +113,7 @@ export function decideAgentResourceAuthority(
   userId: string,
   agent: AgentResourceAuthoritySubject,
   capability: ServerCapability,
-  options: { stop?: boolean } = {},
 ): AgentResourceDecision {
-  if (agent.assistantOwnerUserId) {
-    if (agent.assistantOwnerUserId === userId && callerRole) return "allowed";
-    if (options.stop && isAdminOrOwner(callerRole)) return "allowed";
-    // Its owner left the server and it was archived with them: a server
-    // owner/admin may clean it up (delete), nothing else.
-    if (agent.assistantOwnerIsMember === false && capability === "deleteAgents" && hasServerCapability(callerRole, "deleteAgents")) {
-      return "allowed";
-    }
-    return "assistant_owner_only";
-  }
   return hasServerCapability(callerRole, capability)
     || (agent.creatorType === "user" && agent.creatorId === userId)
     ? "allowed"
@@ -157,16 +125,15 @@ export function userCanActOnAgentResource(
   userId: string,
   agent: AgentResourceAuthoritySubject,
   capability: ServerCapability,
-  options: { stop?: boolean } = {},
 ): boolean {
-  return decideAgentResourceAuthority(callerRole, userId, agent, capability, options) === "allowed";
+  return decideAgentResourceAuthority(callerRole, userId, agent, capability) === "allowed";
 }
 
 /**
  * Who a person acts as on an agent's access to an App (#proj-apps:#102):
  * `admin` with manageExternalAuth (a server owner or admin), else `creator`
- * when they may still manage this agent's App access as its creator or a
- * personal assistant's owner (userCanActOnAgentResource); null when they may
+ * when they may still manage this agent's App access as its creator
+ * (userCanActOnAgentResource); null when they may
  * not. A creator does not reopen what an owner or admin turned off.
  *
  * The one authorization for an agent's switch (the PUT, approve, deny, revoke
@@ -191,33 +158,13 @@ export function agentAppAccessActingAs(
  * activity, DMs, reminders, skills, ...). `callerRole` must be the caller's
  * current role in the agent's server; membership itself is an upstream
  * precondition, exactly as for userCanActOnAgentResource.
- *
- * A personal assistant (RFC 075 v4) is the exception: its activity and
- * workspace hold what it read in its owner's private conversations, so only
- * the owner may see them, with no admin override.
  */
 export function roleCanInspectAgentPrivateSurfaces(
   callerRole: ServerRole | null | undefined,
   userId: string,
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null },
+  agent: { creatorType: string | null; creatorId: string | null },
 ): boolean {
   return userCanActOnAgentResource(callerRole, userId, agent, "editAgents");
-}
-
-/**
- * Raft voice "status now" (#wg-runtime-form:#22, agentVoiceService.ts): what
- * the agent's activity already shows its viewers, so a non-guest member whose
- * current role can view agents; a personal assistant answers its owner only.
- * `callerRole` is the caller's current role in the agent's server.
- */
-export function roleCanReadAgentVoiceStatus(
-  callerRole: ServerRole | null | undefined,
-  userId: string,
-  agent: { assistantOwnerUserId: string | null },
-): boolean {
-  if (!callerRole || callerRole === "guest") return false;
-  if (agent.assistantOwnerUserId) return agent.assistantOwnerUserId === userId;
-  return hasServerCapability(callerRole, "viewAgents");
 }
 
 /**
@@ -229,7 +176,7 @@ export function roleCanReadAgentVoiceStatus(
 export async function canViewAgentContext(
   serverId: string,
   userId: string,
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null },
+  agent: { creatorType: string | null; creatorId: string | null },
 ): Promise<boolean> {
   const callerRole = await getActorServerRoleInServer(serverId, "user", userId);
   // Membership is read here, not assumed: the result-time re-check runs outside
@@ -271,7 +218,7 @@ export function connectorAssignableToAgent(connectorCreatorId: string | null, ag
 /** Which policy branch authorized a human -> agent read-frontier delegation.
  *  Records the policy BRANCH, not how the capability was obtained: owner/admin
  *  is the SOURCE of `editAgents`, not a separate basis here. */
-export type ReadStateDelegationBasis = "server_manage_agents" | "agent_creator" | "assistant_owner";
+export type ReadStateDelegationBasis = "server_manage_agents" | "agent_creator";
 
 export interface ReadStateDelegationDecision {
   allowed: boolean;
@@ -297,15 +244,8 @@ export interface ReadStateDelegationDecision {
 export function decideReadStateDelegation(input: {
   callerServerRole: ServerRole | null;
   userId: string;
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null };
+  agent: { creatorType: string | null; creatorId: string | null };
 }): ReadStateDelegationDecision {
-  // A personal assistant's read position is its owner's alone to move (moving it
-  // would hide the owner's messages from the assistant): the one agent decision.
-  if (input.agent.assistantOwnerUserId) {
-    return decideAgentResourceAuthority(input.callerServerRole, input.userId, input.agent, "editAgents") === "allowed"
-      ? { allowed: true, basis: "assistant_owner" }
-      : { allowed: false, basis: null };
-  }
   if (hasServerCapability(input.callerServerRole, "editAgents")) {
     return { allowed: true, basis: "server_manage_agents" };
   }
@@ -323,7 +263,7 @@ export function decideReadStateDelegation(input: {
 export async function canHumanOperateAgentReadState(
   serverId: string,
   userId: string,
-  agent: { creatorType: string | null; creatorId: string | null; assistantOwnerUserId: string | null },
+  agent: { creatorType: string | null; creatorId: string | null },
 ): Promise<ReadStateDelegationDecision> {
   const callerServerRole = await getActorServerRoleInServer(serverId, "user", userId);
   return decideReadStateDelegation({ callerServerRole, userId, agent });

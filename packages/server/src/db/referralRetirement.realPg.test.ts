@@ -5,8 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 const URL_ENV = process.env.REFERRAL_RETIREMENT_TEST_DATABASE_URL;
 if (!URL_ENV && process.env.REFERRAL_RETIREMENT_REAL_PG_REQUIRED === "1")
     throw new Error("Set REFERRAL_RETIREMENT_TEST_DATABASE_URL to an isolated loopback PostgreSQL server");
@@ -44,7 +43,7 @@ beforeAll(async () => {
     const client = new pg.Client({ connectionString: url.toString() });
     await client.connect();
     try {
-        await migrate(drizzle(client), { migrationsFolder: copied });
+        await migrateRealPgTestDatabase({ client, connectionString: rootUrl.toString() }, copied);
     }
     finally {
         await client.end();
@@ -99,13 +98,13 @@ pgTest("empty 0335 database upgrades and all ten tables disappear without distur
     const laterMigrations = JSON.parse(readFileSync(join(folder, "meta/_journal.json"), "utf8")).entries.filter((entry: {
         idx: number;
     }) => entry.idx > 335).length;
-    await migrate(drizzle(client), { migrationsFolder: folder });
+    await migrateRealPgTestDatabase({ client, connectionString: rootUrl.toString() }, folder);
     expect((await present(client)).every(r => !r.present)).toBe(true);
     expect((await client.query("SELECT count(*)::int n FROM drizzle.__drizzle_migrations")).rows[0].n).toBe(oldCount + laterMigrations);
     expect((await client.query("SELECT to_regclass('public.users') IS NOT NULL AND to_regclass('public.subscriptions') IS NOT NULL AND to_regclass('public.webhook_events') IS NOT NULL AS normal")).rows[0].normal).toBe(true);
 }), 30000);
 pgTest("unexpected external dependencies also abort without partially dropping tables", async () => fixture(async (client) => {
     await client.query("CREATE TABLE public.synthetic_external_dependency(id uuid REFERENCES public.referral_discount_campaigns(id))");
-    expect((await pgFailure(migrate(drizzle(client), { migrationsFolder: folder }))).code).toBe("2BP01");
+    expect((await pgFailure(migrateRealPgTestDatabase({ client, connectionString: rootUrl.toString() }, folder))).code).toBe("2BP01");
     expect((await present(client)).every(r => r.present)).toBe(true);
 }), 30000);

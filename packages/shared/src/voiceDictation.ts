@@ -6,11 +6,52 @@
 // daily permit limits. Audio streams directly from the browser to holt-live.
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
-import type { VoiceStreamUrlSource } from "./voiceFeedback";
+import type { VoiceDictationClientPolicy } from "./voiceDictationPolicy";
 
-/** ISO-639-1 language hints accepted by POST /api/voice/dictation/permits. */
+/** ISO-639-1 language hints accepted by holt-live dictation; unsupported tags are silently ignored by Raft server (#raft-feature-flag:#35). */
 export const VOICE_DICTATION_LANGUAGES = ["zh", "en", "ja", "ko", "es", "pt", "ru", "fr", "de"] as const;
 export type VoiceDictationLanguage = (typeof VOICE_DICTATION_LANGUAGES)[number];
+
+/** Wire DoS cap on raw `language` hint strings sent to POST /api/voice/dictation/permits (#raft-feature-flag:#35). */
+export const VOICE_DICTATION_LANGUAGE_MAX_WIRE_CHARS = 32;
+
+const SUPPORTED_VOICE_DICTATION_LANGUAGES: ReadonlySet<string> = new Set(VOICE_DICTATION_LANGUAGES);
+/**
+ * Strict BCP-47 language tag shape: primary (2-3 letters), optional 4-letter
+ * script, optional 2-letter or 3-digit region (e.g. `vi`, `fil`, `th-th`,
+ * `ar-001`, `zh-hans-cn`). Validated BEFORE splitting or logging so malformed
+ * tokens, phone numbers, SSNs, secrets, or arbitrary text are never echoed
+ * into server traces or accepted as a language hint (#raft-feature-flag:#35).
+ */
+const BCP47_LANGUAGE_TAG_RE = /^[a-z]{2,3}(?:-[a-z]{4})?(?:-(?:[a-z]{2}|[0-9]{3}))?$/;
+
+/**
+ * Normalize a client-supplied `language` hint leniently:
+ * - Empty / whitespace-only -> omitted (auto-detect, nothing ignored).
+ * - Non-BCP-47 strings -> silently dropped and logged as `"invalid"` (never
+ *   echoed verbatim into traces).
+ * - Valid BCP-47 tags whose primary subtag is in `VOICE_DICTATION_LANGUAGES`
+ *   (e.g. `"zh"`, `"zh-CN"`, `"EN_US"`) -> `{ language }`.
+ * - Valid BCP-47 tags for unsupported languages (e.g. `"vi"`, `"th-TH"`) ->
+ *   silently dropped (`language: undefined`) and logged via `ignoredLanguage`.
+ */
+export function normalizeVoiceDictationLanguage(raw: string | undefined): {
+  language?: VoiceDictationLanguage;
+  ignoredLanguage?: string;
+} {
+  if (typeof raw !== "string") return {};
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return {};
+  const normalized = trimmed.toLowerCase().replace(/_/g, "-");
+  if (!BCP47_LANGUAGE_TAG_RE.test(normalized)) {
+    return { ignoredLanguage: "invalid" };
+  }
+  const primary = normalized.split("-")[0] ?? "";
+  if (SUPPORTED_VOICE_DICTATION_LANGUAGES.has(primary)) {
+    return { language: primary as VoiceDictationLanguage };
+  }
+  return { ignoredLanguage: normalized };
+}
 
 /** Upper-bound seconds recorded per issued 60 s permit (until stream-end actual-seconds callback lands). */
 export const VOICE_DICTATION_PERMIT_METERED_SECONDS = 60;
@@ -39,38 +80,8 @@ export const VOICE_DICTATION_BURST_LIMIT = {
   windowSeconds: 60,
 } as const;
 
-/**
- * Fixed Raft product glossary sent on every dictation permit (<= 40 entries,
- * each <= 20 chars). Never trimmed when merging with conversation-specific
- * hotwords; maintained in one place for Web, Desktop, and Mobile.
- */
-export const VOICE_DICTATION_FIXED_GLOSSARY = [
-  "Raft",
-  "Server",
-  "Computer",
-  "Agent",
-  "Worker",
-  "Artifact",
-  "joint channel",
-  "外部频道",
-  "联合频道",
-  "thread",
-  "Action Card",
-  "Labs",
-  "Vault",
-  "Stamp",
-  "Canary",
-  "Raft App",
-  "Claude Code",
-  "Codex",
-  "OpenCode",
-  "Antigravity",
-  "Cursor",
-  "Grok",
-  "Kimi",
-  "feature flag",
-  "MCP",
-] as const;
+import { VOICE_DICTATION_FIXED_GLOSSARY } from "./voiceDictationDictionary";
+export { VOICE_DICTATION_FIXED_GLOSSARY };
 
 /** holt-live `permit.hot` limits: max 100 entries, <= 20 chars each, <= 3.5 KiB UTF-8 JSON (stays inside 6 KiB signed permit cap). */
 export const VOICE_DICTATION_HOTWORD_LIMITS = {
@@ -225,25 +236,61 @@ export function normalizeVoiceDictationContactHints(
   return out.length > 0 ? out : undefined;
 }
 
-/** Request body for POST /api/voice/dictation/permits (v1 start/renewal or v2 thin-client start). */
+/** Permit transport modes for `POST /api/voice/dictation/permits` (`"http"` requires `v: 2`, #wg-live:#42). */
+export const VOICE_DICTATION_PERMIT_MODES = ["ws", "http"] as const;
+export type VoiceDictationPermitMode = (typeof VOICE_DICTATION_PERMIT_MODES)[number];
+
+export const voiceDictationPermitModeSchema = lazySchema("voiceDictationPermitModeSchema", () => z.enum(VOICE_DICTATION_PERMIT_MODES).meta({
+  id: "VoiceDictationPermitMode",
+  description: "Permit transport mode: 'ws' (default, realtime WebSocket stream on wss://.../v1/stream) or 'http' (v2-only weak-network whole-utterance upload on https://.../v1/dictate).",
+}));
+
+/** Request body for POST /api/voice/dictation/permits (v1 start/renewal or v2 thin-client start/HTTP fallback). */
 export const voiceDictationPermitRequestSchema = lazySchema("voiceDictationPermitRequestSchema", () => z.strictObject({
-  language: z.enum(VOICE_DICTATION_LANGUAGES).optional(),
+  /**
+   * Optional language hint (ISO-639-1 or BCP-47 tag, <= 32 chars).
+   * Unsupported language tags are silently ignored server-side rather than
+   * rejected with 400 so clients do not need a closed whitelist (#raft-feature-flag:#35).
+   */
+  language: z.string().max(VOICE_DICTATION_LANGUAGE_MAX_WIRE_CHARS).optional().meta({
+    description: "Optional ISO-639-1 or BCP-47 language hint (<= 32 chars). Unsupported tags are silently ignored server-side rather than returning 400.",
+  }),
   /** Optional current conversation UUID (channel, DM, thread, or task conversation). */
-  channelId: z.string().uuid().optional(),
+  channelId: z.uuid().optional().meta({
+    description: "Optional accessible conversation UUID for server-side hotword/context assembly.",
+  }),
   /** Protocol version: `1` (default, legacy renewal flow) or `2` (thin-client full-session flow). */
-  v: z.union([z.literal(1), z.literal(2)]).optional(),
+  v: z.int().min(1).max(2).optional().meta({
+    description: "Protocol version: 1 (legacy 60 s renewal flow) or 2 (thin-client full-session flow).",
+  }),
+  /** Optional permit transport mode: `"ws"` (default) or `"http"` (valid ONLY when `v === 2`; #wg-live:#42). */
+  mode: voiceDictationPermitModeSchema.optional(),
+  /**
+   * Optional dictation v3 reusable 1-hour WebSocket token request (#wg-live:#62).
+   * Valid ONLY when `v === 2`, `mode !== "http"`, and no per-conversation /
+   * per-utterance context fields (`channelId`, `draftBefore`, `draftAfter`,
+   * `contactHints`) are provided — each stream carries its own context in its
+   * `{deck:"start"}` frame.
+   */
+  reusable: z.boolean().optional().meta({
+    description: "Optional dictation v3 reusable 1-hour WebSocket token request (valid ONLY when v === 2, mode !== 'http', and channelId / draftBefore / draftAfter / contactHints are omitted; #wg-live:#62).",
+  }),
   /**
    * Optional read-only composer text before the caret (#wg-call:#9).
    * Wire length is DoS-bounded; inputs > 500 Unicode code points are silently
    * normalized to their tail rather than rejected with 400.
    */
-  draftBefore: z.string().max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxDraftBeforeWireChars).optional(),
+  draftBefore: z.string().max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxDraftBeforeWireChars).optional().meta({
+    description: "Optional read-only composer text before the caret (silently tail-truncated to 500 code points server-side).",
+  }),
   /**
    * Optional read-only composer text immediately after the caret/selection (#wg-call:#19).
    * Wire length is DoS-bounded; inputs > 200 Unicode code points are silently
    * normalized to their head (preserving leading newlines) rather than rejected with 400.
    */
-  draftAfter: z.string().max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxDraftAfterWireChars).optional(),
+  draftAfter: z.string().max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxDraftAfterWireChars).optional().meta({
+    description: "Optional read-only composer text after the caret/selection (silently head-truncated to 200 code points server-side).",
+  }),
   /**
    * Optional caller-visible recent/frequent contact & channel names scoped to
    * the current Server (#wg-call:#9). Vocabulary hints only — never used for
@@ -252,8 +299,27 @@ export const voiceDictationPermitRequestSchema = lazySchema("voiceDictationPermi
    */
   contactHints: z.array(
     z.string().max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxContactHintWireChars),
-  ).max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxContactHintsWireCount).optional(),
-}));
+  ).max(VOICE_DICTATION_CALLER_CONTEXT_LIMITS.maxContactHintsWireCount).optional().meta({
+    description: "Optional Server-scoped contact/channel vocabulary hints (silently capped to 20 entries <= 64 code points server-side).",
+  }),
+}).refine((data) => data.mode !== "http" || data.v === 2, {
+  message: "Permit mode 'http' requires v: 2.",
+  path: ["mode"],
+}).refine((data) => !data.reusable || (data.v === 2 && data.mode !== "http"), {
+  message: "Reusable dictation permits require v: 2 and WS mode (not 'http').",
+  path: ["reusable"],
+}).refine(
+  (data) => !data.reusable || (
+    data.channelId === undefined
+    && data.draftBefore === undefined
+    && data.draftAfter === undefined
+    && data.contactHints === undefined
+  ),
+  {
+    message: "Reusable dictation permits must omit channelId, draftBefore, draftAfter, and contactHints (send context in each stream's start frame).",
+    path: ["reusable"],
+  },
+).meta({ id: "VoiceDictationPermitRequest" }));
 export type VoiceDictationPermitRequest = z.infer<typeof voiceDictationPermitRequestSchema>;
 
 /** Caller's remaining daily dictation quota on this Server, in permits (v1). */
@@ -300,6 +366,8 @@ export type VoiceDictationContext = {
 export type VoiceDictationPermitIssued = {
   permit: string;
   url: string;
+  /** Present when `url` is routed via `accel`: direct holt-live URL for client connect/TLS timeout fallback (#wg-live:#26). */
+  fallbackUrl?: string;
   ttlMs: number;
   expiresAt: string;
   quota: VoiceDictationQuota;
@@ -309,41 +377,53 @@ export type VoiceDictationPermitIssued = {
   sessionId?: string;
   /** Server-generated 32-hex W3C trace ID forwarded via `?tp=` on `/v1/stream` (#wg-call:#6). */
   traceId?: string;
-  /** Which stream route the server issued (`direct` vs `raft_edge`). */
-  streamUrlSource?: VoiceStreamUrlSource;
+  /** Server-issued stream route label (`^[a-z0-9_]{1,32}$`, e.g. `direct`, `accel`); clients treat this as an open string (#raft-feature-flag:#34). */
+  streamUrlSource?: string;
+  /** Optional server-issued client timing & low-quota hint policy (#raft-feature-flag:#35). */
+  clientPolicy?: VoiceDictationClientPolicy;
 };
 
-/** 201 from POST /api/voice/dictation/permits (`v: 2`, thin-client protocol; no `context` or `ttlMs`). */
+/** 201 from POST /api/voice/dictation/permits (`v: 2`, thin-client protocol; includes `reusable: true` & `ttlMs` for dictation v3 reusable tokens). */
 export type VoiceDictationV2PermitIssued = {
   permit: string;
   url: string;
-  /** Connect deadline (~60 s from issuance, ISO 8601). */
+  /** Present when `url` is routed via `accel`: direct holt-live URL for client connect/TLS timeout fallback (#wg-live:#26). */
+  fallbackUrl?: string;
+  /** Token lifetime in ms (present on reusable v3 permits, e.g. `3600000`). */
+  ttlMs?: number;
+  /** Token expiry deadline (~60 s for single-use, ~1 h for reusable, ISO 8601). */
   expiresAt: string;
-  /** Admitted hard session duration cap in seconds (`<= 600`, clamped by remaining quota or 180 s fail-open). */
+  /** Admitted hard session duration cap in seconds (`<= 600`, clamped by remaining quota or 180 s fail-open; re-checked per stream on `start` for reusable tokens). */
   maxDurationSeconds: number;
   quota: VoiceDictationV2Quota;
-  /** Server-authoritative dictation session ID (`permit.jti`) for feedback correlation (#wg-call:#6). */
+  /** Server-authoritative dictation session ID (`permit.jti`) for feedback correlation (#wg-call:#6); on reusable tokens this is the token's `jti` while each stream receives its own `session_id` in `ready`. */
   sessionId?: string;
-  /** Server-generated 32-hex W3C trace ID forwarded via `?tp=` on `/v1/stream` (#wg-call:#6). */
+  /** Server-generated 32-hex W3C trace ID forwarded via `?tp=` on `/v1/stream` or `traceparent` on `POST /v1/dictate` (#wg-call:#6, #wg-live:#42). */
   traceId?: string;
-  /** Which stream route the server issued (`direct` vs `raft_edge`). */
-  streamUrlSource?: VoiceStreamUrlSource;
+  /** Server-issued stream route label (`^[a-z0-9_]{1,32}$`, e.g. `direct`, `accel`); clients treat this as an open string (#raft-feature-flag:#34). */
+  streamUrlSource?: string;
+  /** Optional server-issued client timing & low-quota hint policy (#raft-feature-flag:#35). */
+  clientPolicy?: VoiceDictationClientPolicy;
+  /** Present and `true` ONLY when a dictation v3 reusable 1-hour WebSocket token was minted and confirmed by `holt-live` (#wg-live:#62). */
+  reusable?: true;
 };
 
 /**
  * Canonical HTTP contract for `POST /api/voice/dictation/permits`
- * (v1 start/30 s renewals or v2 thin-client full-session start; always `Cache-Control: no-store`):
+ * (v1 start/30 s renewals or v2 thin-client full-session / v3 reusable start; always `Cache-Control: no-store`):
  *
- * - `201` (`v: 1` or omitted) -> {@link VoiceDictationPermitIssued} (`{ permit, url, ttlMs, expiresAt, quota, context? }`)
- * - `201` (`v: 2`) -> {@link VoiceDictationV2PermitIssued} (`{ permit, url, expiresAt, maxDurationSeconds, quota }`)
- * - `400` `invalid_request` -> unsupported language, invalid `channelId`, unsupported `v`, or unexpected body fields (strict object)
+ * - `201` (`v: 1` or omitted) -> {@link VoiceDictationPermitIssued} (`{ permit, url, ttlMs, expiresAt, quota, context?, clientPolicy? }`)
+ * - `201` (`v: 2`, `mode: "ws"` default or `mode: "http"`, optional `reusable: true`) -> {@link VoiceDictationV2PermitIssued} (`{ permit, url, ttlMs?, expiresAt, maxDurationSeconds, quota, clientPolicy?, reusable? }`)
+ * - `400` `invalid_request` -> invalid `language` type/length, invalid `channelId`, unsupported `v` or `mode`, `mode: "http"` without `v: 2`, `reusable: true` without `v: 2` / with `mode: "http"` / with per-utterance context (`channelId`, `draftBefore`, `draftAfter`, `contactHints`), or unexpected body fields (strict object); unsupported language strings are silently ignored rather than 400 (#raft-feature-flag:#35)
  * - `404` `voice_dictation_disabled` -> `voice_dictation_v1` flag is off OR caller is a guest
  *   (intentionally unified so guests cannot probe feature availability)
+ * - `404` `voice_dictation_http_fallback_disabled` -> `mode: "http"` requested while `dictation_http_fallback_v0` is off, missing, kill-switched, or errored (distinct from `voice_dictation_disabled` so clients only abandon fallback and never hide the dictation button; #wg-live:#42)
+ * - `404` `voice_dictation_reusable_disabled` -> `reusable: true` requested while `dictation_reusable_permit_v0` is off, missing, kill-switched, or errored (distinct from `voice_dictation_disabled` so clients smoothly fall back to single-use `v: 2` permits and never hide the dictation button; #wg-live:#62)
  * - `429` `dictation_rate_limited` -> burst guard exceeded (`10 / 60 s`); includes `Retry-After` + `retryAfterSeconds`
  * - `429` `dictation_quota_exceeded` -> daily UTC limit reached:
  *   - `v: 1`: Free `240` / Paid `1200` permits; `Retry-After` + `retryAfterSeconds` + `details: { used, limit, resetsAt }`
  *   - `v: 2`: Free `7200 s` / Paid `36000 s` (metered by `holt-live`); `Retry-After` + `retryAfterSeconds` + `details: { usedSeconds, limitSeconds, resetsAt }`
- * - `503` `voice_dictation_unavailable` -> server unconfigured, `holt-live` upstream failed, or `v: 2` requested while `holt-live` lacks v2 support
+ * - `503` `voice_dictation_unavailable` -> server unconfigured, `holt-live` upstream failed, `v: 2` / `mode: "http"` / `reusable: true` requested while `holt-live` lacks support (fail-closed when upstream omits `reusable: true`), or `holt-live` returned a mismatched URL scheme
  *
  * When `channelId` is omitted or not accessible to the caller, the server still
  * issues the permit with {@link VOICE_DICTATION_FIXED_GLOSSARY} (plus any
@@ -352,6 +432,8 @@ export type VoiceDictationV2PermitIssued = {
  */
 export type VoiceDictationRefusalCode =
   | "voice_dictation_disabled"
+  | "voice_dictation_http_fallback_disabled"
+  | "voice_dictation_reusable_disabled"
   | "invalid_request"
   | "dictation_quota_exceeded"
   | "dictation_rate_limited"

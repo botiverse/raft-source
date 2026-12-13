@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import type { Database } from "../db";
-import { oauthClientInstalls, oauthClients, serverMembers, users } from "../db/schema";
+import { oauthAppLinkPreviews, oauthClientInstalls, oauthClients, serverMembers, users } from "../db/schema";
 import type { servers } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
 import { tokenForHuman } from "../test/integration/credentials";
@@ -13,7 +13,8 @@ import { mergeKeptRailPlaces } from "../services/railPlacesService";
 // A person's places on each server (task #415; services/railPlacesService.ts), through
 // GET/PATCH /api/servers/:id/sidebar-order: derived from the account's rail order until saved
 // here, a versioned whole-list write, the rail_places:updated push, App places only while
-// the App is installed, enabled and has a homepage, for a non-guest, and Chat and Activity on
+// the App is installed, enabled and has a web entry (a homepage on an origin it proved:
+// serverAppOrigins), for a non-guest, and Chat and Activity on
 // every list (`desktopPlaces`), moved but never removed, left out of `places` for older clients.
 const test = createApiTest();
 type Human = typeof users.$inferSelect;
@@ -23,7 +24,7 @@ type PlaceApp = { clientId: string; name: string; iconUrl: string | null; homepa
 type PlacesBody = { places: Place[]; desktopPlaces: Place[]; placesVersion: number; placeableApps: PlaceApp[]; code?: string; error?: string };
 type EmittedEvent = { room: string; event: string; payload: unknown };
 
-const DEFAULT_PLACES = ["tasks", "artifacts", "members", "computers", "apps", "assistant"];
+const DEFAULT_PLACES = ["tasks", "artifacts", "members", "computers", "apps"];
 
 function installFakeIo(app: { set: (key: string, value: unknown) => void }): EmittedEvent[] {
   const events: EmittedEvent[] = [];
@@ -50,10 +51,12 @@ function client(baseUrl: string, human: Human, server: Server) {
 const keys = (body: PlacesBody) => body.places.map((place) => place.key);
 const desktopKeys = (body: PlacesBody) => body.desktopPlaces.map((place) => place.key);
 
-async function installedApp(db: Database, owner: Human, publisher: Server, installOn: Server, homepageUrl: string | null) {
+/** Its homepage proven by default: its Log in with Raft returns to the homepage's (https) origin. */
+async function installedApp(db: Database, owner: Human, publisher: Server, installOn: Server, homepageUrl: string | null, proof: "sign-in" | "none" = "sign-in") {
   const app = await createOAuthClient({
     serverId: publisher.id, createdByUserId: owner.id, clientId: `places-${randomUUID().slice(0, 8)}`, name: "Places App", appType: "third_party_global",
-    allowedScopes: ["openid", "profile"], homepageUrl, returnUrl: null,
+    allowedScopes: ["openid", "profile"], homepageUrl,
+    returnUrl: proof === "sign-in" && homepageUrl?.startsWith("https://") ? new URL("/login/raft/callback", homepageUrl).toString() : null,
   });
   await db.insert(oauthClientInstalls).values({ clientId: app.client.id, serverId: installOn.id, installedByUserId: owner.id });
   return app.client.id;
@@ -72,9 +75,9 @@ test("unsaved places read as Chat, Activity, then the account's rail order witho
 
   const read = await client(app.baseUrl, person, server).get();
   // The account order completed (normalizeRailTabOrder: missing tabs in their default place), fixed tabs dropped.
-  assert.deepEqual(keys(read), ["computers", "apps", "tasks", "artifacts", "members", "assistant"]);
+  assert.deepEqual(keys(read), ["computers", "apps", "tasks", "artifacts", "members"]);
   // Chat and Activity first, wherever the account order had them: what the rail showed before.
-  assert.deepEqual(desktopKeys(read), ["chat", "activity", "computers", "apps", "tasks", "artifacts", "members", "assistant"]);
+  assert.deepEqual(desktopKeys(read), ["chat", "activity", "computers", "apps", "tasks", "artifacts", "members"]);
   assert.ok(read.places.every((place) => place.kind === "built_in"));
   assert.equal(read.placesVersion, 0);
   assert.deepEqual(await storedPlaces(db, server, person), { places: null, version: 0 }, "derived at read time, not stored");
@@ -82,9 +85,9 @@ test("unsaved places read as Chat, Activity, then the account's rail order witho
   // No account order: the default order.
   assert.deepEqual(keys(await client(app.baseUrl, owner, server).get()), DEFAULT_PLACES);
 
-  // Until saved here, the account order (an older client's drag) still shows.
-  await db.update(users).set({ railTabOrder: ["assistant", "tasks"] }).where(eq(users.id, person.id));
-  assert.deepEqual(keys(await client(app.baseUrl, person, server).get()), ["assistant", "tasks", "artifacts", "members", "computers", "apps"]);
+  // Until saved here, the account order (an older client's drag) still shows; a retired tab (the personal assistant's) drops.
+  await db.update(users).set({ railTabOrder: ["assistant", "members", "tasks"] }).where(eq(users.id, person.id));
+  assert.deepEqual(keys(await client(app.baseUrl, person, server).get()), ["members", "tasks", "artifacts", "computers", "apps"]);
 });
 
 test("a places write is the whole list at the version it read: saved per server, 409 on a stale version, null back to the account order", async ({ app, db, seed }) => {
@@ -100,7 +103,7 @@ test("a places write is the whole list at the version it read: saved per server,
   assert.deepEqual(keys(saved.body), ["apps", "tasks"], "the person picks: built-ins left out stay out");
   assert.equal(saved.body.placesVersion, 1);
   assert.deepEqual(keys(await api.get()), ["apps", "tasks"]);
-  assert.deepEqual(keys(await client(app.baseUrl, person, other).get()), ["members", "tasks", "artifacts", "computers", "apps", "assistant"], "another server keeps its own");
+  assert.deepEqual(keys(await client(app.baseUrl, person, other).get()), ["members", "tasks", "artifacts", "computers", "apps"], "another server keeps its own");
   const logged = (await db.execute(sql`SELECT entity, entity_id FROM change_log WHERE seq > ${watermark} AND scope_id = ${person.id}`)).rows;
   assert.deepEqual(logged, [{ entity: "sidebar_order", entity_id: server.id }], "the sync stream's sidebar_order row is sent again");
 
@@ -127,7 +130,7 @@ test("a places write is the whole list at the version it read: saved per server,
   const empty = await api.patch({ places: [], placesVersion: 1 });
   assert.deepEqual([empty.status, keys(empty.body), desktopKeys(empty.body), empty.body.placesVersion], [200, [], ["chat", "activity"], 2]);
   const reset = await api.patch({ places: null, placesVersion: 2 });
-  assert.deepEqual([reset.status, keys(reset.body), reset.body.placesVersion], [200, ["members", "tasks", "artifacts", "computers", "apps", "assistant"], 3]);
+  assert.deepEqual([reset.status, keys(reset.body), reset.body.placesVersion], [200, ["members", "tasks", "artifacts", "computers", "apps"], 3]);
 });
 
 test("a places write pushes rail_places:updated to the person's clients; a refused one or another field's does not", async ({ app, seed }) => {
@@ -193,7 +196,7 @@ test("an App's place: only while installed here, enabled and with a homepage, fo
   const httpHomepage = await installedApp(db, owner, publisher, server, `http://plain-${suffix}.example.test/`);
   const otherServers = await installedApp(db, owner, publisher, elsewhere, `https://elsewhere-${suffix}.example.test/`);
   const api = client(app.baseUrl, person, server);
-  const usableApp = { clientId: usable, name: "Places App", iconUrl: "https://cdn.example.test/logo.png", homepageUrl: homepage };
+  const usableApp = { clientId: usable, name: "Places App", iconUrl: "https://cdn.example.test/logo.png", monochromeIconUrl: null, homepageUrl: homepage };
   const placeable = async () => (await api.get()).placeableApps;
 
   // What a write would accept, before it is in the list: not the App without a homepage, nor the
@@ -231,10 +234,10 @@ test("an App's place: only while installed here, enabled and with a homepage, fo
   assert.deepEqual(await placeable(), [], "a suspended installation is not placeable");
   const named = await api.patch({ places: ["members", appKey], placesVersion: 1 });
   assert.deepEqual([named.status, named.body.code], [400, "rail_place_app_unavailable"], "naming a hidden App is still refused");
-  assert.deepEqual(await save(["members", "assistant", "tasks"], 1), ["members", "assistant", "tasks"], "the client is shown what it can see");
-  assert.deepEqual(await stored(), ["chat", "activity", "members", "assistant", "tasks", appKey], "kept through the save, after tasks");
+  assert.deepEqual(await save(["members", "computers", "tasks"], 1), ["members", "computers", "tasks"], "the client is shown what it can see");
+  assert.deepEqual(await stored(), ["chat", "activity", "members", "computers", "tasks", appKey], "kept through the save, after tasks");
   await db.update(oauthClientInstalls).set({ status: "active" }).where(eq(oauthClientInstalls.clientId, usable));
-  assert.deepEqual(keys(await api.get()), ["members", "assistant", "tasks", appKey], "back in place when resumed");
+  assert.deepEqual(keys(await api.get()), ["members", "computers", "tasks", appKey], "back in place when resumed");
 
   // Disabled App, homepage gone or not https: kept through a save too (after Chat and Activity when nothing else before it is left).
   await save([appKey, "members", "tasks"], 2);
@@ -280,7 +283,7 @@ test("a server's own internal App is a place there with no installation row; a s
   const homepage = `https://notes-${suffix}.example.test/`;
   const local = await createOAuthClient({
     serverId: server.id, createdByUserId: owner.id, clientId: `local-${suffix}`, name: "Local Notes", appType: "server_local",
-    allowedScopes: ["openid", "profile"], homepageUrl: homepage, returnUrl: null,
+    allowedScopes: ["openid", "profile"], homepageUrl: homepage, returnUrl: `${homepage}login/raft/callback`,
   });
   const clientId = local.client.id;
   const installs = await db.select().from(oauthClientInstalls).where(eq(oauthClientInstalls.clientId, clientId));
@@ -299,6 +302,27 @@ test("a server's own internal App is a place there with no installation row; a s
   assert.deepEqual(await placeable(server), [clientId], "an active row: placeable, listed once");
   await db.update(oauthClients).set({ enabled: false }).where(eq(oauthClients.id, clientId));
   assert.deepEqual(await placeable(server), [], "disabled: no");
+});
+
+test("a homepage alone is no web entry: an App that never proved its homepage's origin is not a place (#proj-workspace:#455)", async ({ app, db, seed }) => {
+  const owner = await seed.human(); const person = await seed.human();
+  const publisher = await seed.server({ owner });
+  const server = await seed.server({ owner, members: [person] });
+  const suffix = randomUUID().slice(0, 8);
+  const docsOnly = await installedApp(db, owner, publisher, server, "https://github.com/botiverse/raft-aliyun-federation", "none");
+  const elsewhere = await installedApp(db, owner, publisher, server, `https://docs-${suffix}.example.test/`, "none");
+  await db.update(oauthClients).set({ returnUrl: `https://signin-${suffix}.example.test/cb` }).where(eq(oauthClients.id, elsewhere));
+  const api = client(app.baseUrl, person, server);
+
+  assert.deepEqual((await api.get()).placeableApps, [], "neither homepage is on an origin its App proved");
+  for (const clientId of [docsOnly, elsewhere]) {
+    const refused = await api.patch({ places: ["tasks", `app:${clientId}`], placesVersion: 0 });
+    assert.deepEqual([refused.status, refused.body.code], [400, "rail_place_app_unavailable"], clientId);
+  }
+
+  // Domain verification of the homepage's origin makes it the App's web entry.
+  await db.insert(oauthAppLinkPreviews).values({ clientId: elsewhere, origin: `https://docs-${suffix}.example.test`, endpoint: `https://docs-${suffix}.example.test/preview`, paths: ["/s"] });
+  assert.deepEqual((await api.get()).placeableApps.map((one) => [one.clientId, one.homepageUrl]), [[elsewhere, `https://docs-${suffix}.example.test/`]]);
 });
 
 test("Chat and Activity stand where the person puts them, and a save can't take them off: one that leaves them out keeps their spots", async ({ app, db, seed }) => {

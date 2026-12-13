@@ -47,7 +47,7 @@ test("agent-only installation reads one directory Agent with its live Server rol
   const leaver = await createAgent(server.id, `leaver-${suffix}`, { creatorType: "user", creatorId: owner.id });
   const deleted = await createAgent(server.id, `deleted-${suffix}`, { creatorType: "user", creatorId: owner.id });
   const foreignAgent = await createAgent(foreign.id, `foreign-${suffix}`, { creatorType: "user", creatorId: owner.id });
-  const assistant = await createAgent(server.id, `pa-${suffix}`, { creatorType: "user", creatorId: assistantOwner.id, kind: "personal_assistant" });
+  const assistant = await createAgent(server.id, `pa-${suffix}`, { creatorType: "user", creatorId: assistantOwner.id });
   await db.update(agents).set({ assistantOwnerUserId: assistantOwner.id }).where(eq(agents.id, assistant.id));
   const bot = await createManagedAppBot(db, { installId: botInstall!.id, serverId: server.id });
   assert.equal((await db.select().from(serverAgentMembers).where(eq(serverAgentMembers.agentId, bot.agentId))).length, 0, "fixture: managed App Bots carry no server_agent_members row");

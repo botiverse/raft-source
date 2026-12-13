@@ -1,3 +1,4 @@
+import { inDegradedHistoryRequest } from "../db/ambientTransaction";
 import { inArray } from "drizzle-orm";
 import { getDb } from "../db/index";
 import { users } from "../db/schema";
@@ -45,6 +46,7 @@ let now: () => number = Date.now;
  * within the TTL, as before.
  */
 export function cachedTraceUserId(userId: string): string | undefined {
+  if (inDegradedHistoryRequest()) return undefined;
   const entry = cache.get(userId);
   const t = now();
   if (entry && entry.expiresAt > t) {
@@ -57,7 +59,7 @@ export function cachedTraceUserId(userId: string): string | undefined {
 }
 
 export function rememberTraceUserId(userId: string, traceUserId: string | null | undefined): void {
-  if (!traceUserId) return;
+  if (!traceUserId || inDegradedHistoryRequest()) return;
   if (cache.size >= MAX_ENTRIES && !cache.has(userId)) {
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);

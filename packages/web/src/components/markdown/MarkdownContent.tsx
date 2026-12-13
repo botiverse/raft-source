@@ -121,6 +121,10 @@ export function BaseCodePre({ children }: { children?: ReactNode }) {
       className="text-code-foreground [font-size:inherit] font-mono [&>code]:border-0 [&>code]:bg-transparent [&>code]:p-0"
       code={codeText}
       language={language}
+      // Code in a message scrolls its long lines, with a toggle to wrap them:
+      // a chat column is narrow, and scrolling hides the end of a command or a
+      // log line. The choice is remembered for every message's code.
+      wrapToggle
     >
       {children}
     </CodeBlock>

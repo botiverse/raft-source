@@ -2,13 +2,14 @@ import { raftbenchFindingsQuerySchema, raftbenchFindingsResponseSchema, type Raf
 import { raftbenchContextQuerySchema, raftbenchContextResponseSchema, raftbenchReportSchema, raftbenchSubmitResponseSchema, type RaftbenchContextQuery, type RaftbenchContextResponse, type RaftbenchReport, type RaftbenchSubmitResponse } from "./raftbenchContract";
 import { z } from "zod";
 import { lazySchema } from "./lazySchema";
+import { agentApiAgentStateHistoryParamsSchema, agentApiAgentStateHistoryQuerySchema, agentApiAgentStateHistoryResponseSchema, type AgentApiAgentStateHistoryParams, type AgentApiAgentStateHistoryQuery, type AgentApiAgentStateHistoryResponse } from "./agentStateHistory";
 import type { RaftHint } from "./agentOps/hint";
 import { AGENT_TOKEN_SIGNING_ALGS } from "./agentTokenSigningAlg";
 import { AGENT_TOKEN_TYPES } from "./agentTokenType";
 import { APP_AGENT_ACCESS_MODES } from "./appAgentAccessMode";
 import { APP_RELEASE_NOTE_STATES } from "./appReleaseNotes";
 import { DESCRIPTION_LINK_UNREADABLE, DESCRIPTION_LINK_WARNING_CODES } from "./descriptionLinkWarnings";
-import { agentApiAssistantOwnerArtifactPublishAsOwnerBodySchema, agentApiAssistantOwnerArtifactPublishAsOwnerResponseSchema, agentApiAssistantOwnerArtifactPublishBodySchema, agentApiAssistantOwnerArtifactPublishResponseSchema, agentApiAssistantOwnerArtifactQuerySchema, agentApiAssistantOwnerArtifactResponseSchema, type AgentApiAssistantOwnerArtifactPublishAsOwnerBody, type AgentApiAssistantOwnerArtifactPublishAsOwnerResponse, type AgentApiAssistantOwnerArtifactPublishBody, type AgentApiAssistantOwnerArtifactPublishResponse, type AgentApiAssistantOwnerArtifactQuery, type AgentApiAssistantOwnerArtifactResponse } from "./agentApiArtifactsContract";
+import { externalProviderCapabilities } from "./externalProviderCapabilities";
 import { agentApiMigrationRetryResponseSchema, type AgentApiMigrationRetryResponse } from "./agentMigrationRetry";
 import { AGENT_WRITE_LANDINGS } from "./agentWriteLanding";
 
@@ -22,7 +23,7 @@ import { ATTENTION_HINT_SCHEMA } from "./attentionDependencyOracle";
 import { asChannelId, asMessageId } from "./brandedIds";
 import { channelAnnouncementSchema } from "./channelAnnouncement";
 import type { ProfileView, TaskResourceReceipt, TaskStatus } from "./index";
-import { MAX_KNOWLEDGE_CONTEXT_LENGTH, MIN_KNOWLEDGE_CONTEXT_LENGTH } from "./knowledgeContext";
+import { AGENT_READ_MEASURED_WRITING_FRAMES, MAX_KNOWLEDGE_CONTEXT_LENGTH, MIN_KNOWLEDGE_CONTEXT_LENGTH } from "./knowledgeContext";
 import { TASK_DESCRIPTION_MAX_LENGTH, TASK_TITLE_MAX_LENGTH } from "./taskPermissions";
 import { TASK_WAITING_VIA, type TaskWaitingOnYou } from "./taskWaitingOnYou";
 import {
@@ -54,6 +55,10 @@ import {
   agentApiHeldFreshnessResponseSchema,
   agentApiMessageCardUpdateBodySchema,
   agentApiMessageCardUpdateResponseSchema,
+  agentApiMessageDeleteResponseSchema,
+  agentApiMessageEditBodySchema,
+  agentApiMessageEditReadResponseSchema,
+  agentApiMessageEditResponseSchema,
   agentApiMessageEnvelopeSchema,
   agentApiExternalSenderSchema,
   agentApiSendBodySchema,
@@ -61,6 +66,7 @@ import {
   agentApiSendV2BodySchema,
   agentApiSendResponseSchema,
   agentApiStructuredMentionSchema,
+  agentApiRaftStructuredMentionSchema,
   agentApiTaskCurrentProjectionSchema,
   AGENT_API_EXTERNAL_MESSAGE_FORBIDDEN_AUTHORITY_FIELDS,
   isAgentApiExternalMessageForbiddenAuthorityField,
@@ -86,6 +92,10 @@ export {
   agentApiHeldFreshnessResponseSchema,
   agentApiMessageCardUpdateBodySchema,
   agentApiMessageCardUpdateResponseSchema,
+  agentApiMessageDeleteResponseSchema,
+  agentApiMessageEditBodySchema,
+  agentApiMessageEditReadResponseSchema,
+  agentApiMessageEditResponseSchema,
   agentApiMessageEnvelopeSchema,
   agentApiExternalSenderSchema,
   agentApiMessageReactionSchema,
@@ -96,6 +106,8 @@ export {
   agentApiSendResponseSchema,
   agentApiSendSentResponseSchema,
   agentApiStructuredMentionSchema,
+  agentApiRaftStructuredMentionSchema,
+  isRaftStructuredMention,
   agentApiTaskCurrentProjectionSchema,
   AGENT_API_EXTERNAL_MESSAGE_FORBIDDEN_AUTHORITY_FIELDS,
   isAgentApiExternalMessageForbiddenAuthorityField,
@@ -130,6 +142,7 @@ export type {
   AgentApiSendResponse,
   AgentApiSendSentResponse,
   AgentApiStructuredMention,
+  AgentApiRaftStructuredMention,
   LegacyAgentSendBody,
 } from "./agentApiMessageContract";
 
@@ -499,6 +512,11 @@ export const agentApiMessageCardUpdateParamsSchema = lazySchema("agentApiMessage
   messageId: z.string().trim().min(1).transform(asMessageId),
 }));
 
+/** The agent's own message to edit or delete: a full id (a short id where the Server takes one). */
+export const agentApiMessageMutationParamsSchema = lazySchema("agentApiMessageMutationParamsSchema", () => passthroughObject({
+  messageId: z.string().trim().min(1).transform(asMessageId),
+}));
+
 export const agentApiMessageReactionBodySchema = lazySchema("agentApiMessageReactionBodySchema", () => passthroughObject({
   emoji: z.string().trim().min(1).max(16).refine((value) => !/\s/.test(value), {
     message: "A single reaction emoji is required",
@@ -642,6 +660,8 @@ export const agentApiAttachmentCommentSchema = lazySchema("agentApiAttachmentCom
   senderId: z.string().trim().min(1),
   senderType: z.enum(["user", "agent"]),
   senderName: z.string().trim().min(1),
+  /** `true` when `senderName` is not a live account's own name (a deleted agent's, an agent of a closed server's, a deleted or retired person's): text, never a handle. Sent only as `true`; absent otherwise and from a Server older than the field. */
+  senderNoCurrentHandle: z.boolean().optional(),
   senderAvatarUrl: nullableStringSchema.optional(),
   senderGravatarHash: nullableStringSchema.optional().describe("Deprecated: always empty; kept for older clients. Raft no longer uses Gravatar."),
   content: z.string(),
@@ -669,6 +689,10 @@ export const agentApiAttachmentCommentsResponseSchema = lazySchema("agentApiAtta
 
 export const agentApiChannelMembersQuerySchema = lazySchema("agentApiChannelMembersQuerySchema", () => passthroughObject({
   channel: z.string().trim().min(1),
+  /** The page of the bridged Slack/Feishu members (`imMembers`): where it starts, how many, and a name to find. */
+  im_offset: z.string().trim().regex(/^(0|[1-9][0-9]*)$/, "must be a non-negative integer").optional(),
+  im_limit: z.string().trim().regex(/^[1-9][0-9]*$/, "must be a positive integer").optional(),
+  im_query: z.string().trim().min(1).max(80).optional(),
 }));
 
 export const agentApiResolveChannelBodySchema = lazySchema("agentApiResolveChannelBodySchema", () => passthroughObject({
@@ -908,6 +932,12 @@ export const agentApiInboxLatestSenderSchema = lazySchema("agentApiInboxLatestSe
   type: z.enum(["user", "agent", "app", "system"]),
   /** The sender is not a Raft account (`name` is then `+<source>:<display name>`): its source and display name. Absent otherwise. */
   external_sender: agentApiExternalSenderSchema.optional(),
+  /**
+   * `name` is not a live account's own handle (a deleted agent, an agent of a closed server, a retired or deleted
+   * person): it is text, never a handle, and the row prints a fixed word (`former agent` / `former member`) for it.
+   * Sent only as `true`; absent otherwise, and from a Server older than the field.
+   */
+  no_current_handle: z.boolean().optional(),
 }));
 
 /**
@@ -940,6 +970,8 @@ export const agentApiTaskWaitingSchema = lazySchema("agentApiTaskWaitingSchema",
     type: z.enum(["user", "agent"]),
     id: z.string().min(1),
     name: z.string().nullable(),
+    /** `name` is not a live account's own (a deleted agent, an agent of a closed server, a retired or deleted person): text, never a handle. Sent only as `true`; absent otherwise and from a Server older than the field. */
+    no_current_handle: z.literal(true).optional(),
   }).nullable(),
   /** What the hand-over said it waits on the agent for (`raft task assign --reason`), `via: "assign"` only, else null: one folded line, at most 120 chars. */
   reason: z.string().nullable(),
@@ -958,6 +990,7 @@ export const agentApiInboxItemRowSchema = lazySchema("agentApiInboxItemRowSchema
   mentions: z.number().int().nonnegative().optional(),
   lastReadSeq: z.number().int().nonnegative().optional(),
   activitySeq: z.number().int().nonnegative().optional(),
+  previewMessageId: z.string().uuid().optional(),
   // App, app fallback and reminder rows.
   app: agentApiInboxAppSchema.optional(),
   /** `kind: "app"` only: the `object.ref` the item groups by. */
@@ -1037,6 +1070,17 @@ export const agentApiInboxConversationSchema = lazySchema("agentApiInboxConversa
   lastReadSeq: z.number().int().nonnegative(),
   activitySeq: z.number().int().nonnegative(),
   latestSenderName: z.string().nullable(),
+  /**
+   * Whose name `latestSenderName` is: sent whenever the row names a sender (a Server from 2026-12-02 to the change
+   * sent it only with the mark below; an older one never).
+   */
+  latestSenderType: z.enum(["human", "agent"]).optional(),
+  /**
+   * `latestSenderName` is not a live account's own handle (as the item row's `latestSender.no_current_handle`): the row
+   * prints a fixed word for it, by `latestSenderType` (`agent`: `former agent`, else `former member`). Sent only as
+   * `true`; absent otherwise, and from a Server older than the field.
+   */
+  latestSenderNoCurrentHandle: z.boolean().optional(),
   latestAt: z.string().datetime().nullable(),
   delegated: agentApiInboxDelegatedSchema.optional(),
   /** As the item row's `waitingSince`: a person waits on the agent here since then. */
@@ -1081,12 +1125,6 @@ export const agentApiInboxListResponseSchema = lazySchema("agentApiInboxListResp
   preLaunch: agentApiInboxPreLaunchSchema.nullable().optional(),
   /** `items=true` only: null when nothing was left out. */
   omitted: agentApiInboxOmittedSchema.nullable().optional(),
-  /**
-   * `items=true` only, `true` for a personal assistant: `rows` holds app rows
-   * only, and its owner DM still arrives through `/events` (turn records and
-   * mirroring are written there). The CLI keeps `raft message check` for it.
-   */
-  appRowsOnly: z.boolean().optional(),
 }));
 
 export const agentApiTaskClaimBodySchema = lazySchema("agentApiTaskClaimBodySchema", () => passthroughObject({
@@ -1559,7 +1597,14 @@ export const agentApiIntegrationAppUpdateBodySchema = lazySchema("agentApiIntegr
    * most 80 characters; the whole list is replaced, and an empty list clears it. The server validates.
    */
   examples: z.array(z.string()).optional(),
+  /** The first return URL; replaces entry 1 of `returnUrls` and keeps the rest, and empty clears them all. */
   returnUrl: optionalStringSchema,
+  /**
+   * Every return URL, in order, the whole list replaced: up to 5, https (http
+   * only on loopback). Entry 1 is `returnUrl`; entries 2 to 5 only redirect a
+   * sign-in that names them, and prove no origin. An empty list clears them all.
+   */
+  returnUrls: z.array(z.string()).optional(),
   agentManifestUrl: optionalStringSchema,
   setupUrl: optionalStringSchema,
   setupDescription: optionalStringSchema,
@@ -1589,6 +1634,8 @@ export const agentApiIntegrationAppManageBodySchema = lazySchema("agentApiIntegr
     "request_publish",
     "request_unpublish",
     "clear_logo",
+    /** Removes the App's monochrome rail icon (#proj-apps:#152); older servers refuse the action. */
+    "clear_monochrome_icon",
     "delete",
   ]),
   expiresInDays: z.number().int().positive().max(365).optional(),
@@ -1701,37 +1748,6 @@ export const agentApiServerUpdateResponseSchema = lazySchema("agentApiServerUpda
   avatarUrl: z.string().nullable().optional(),
 }));
 
-/**
- * One action a personal assistant may take as its owner (assistantOf.ownerActions).
- * `tier` is "direct" or "confirm" today, but a plain string: a new tier on a
- * newer Server must not fail an older client's whole context read. A client
- * that doesn't recognise a `tier` value leaves that tool out. Raft enforces
- * the tier itself: a confirm action never runs without the owner's confirmation.
- */
-export const agentApiAssistantOwnerActionSchema = lazySchema("agentApiAssistantOwnerActionSchema", () => passthroughObject({
-  tool: z.string(),
-  tier: z.string(),
-  description: z.string(),
-  method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]),
-  path: z.string(),
-  params: z.array(passthroughObject({
-    name: z.string(),
-    kind: z.string(),
-    description: z.string(),
-    values: z.array(z.string()).optional(),
-  })),
-  mapping: z.array(passthroughObject({
-    param: z.string(),
-    into: z.string(),
-    field: z.string().optional(),
-  })),
-  // Body keys the entry needs; set where two entries share one route (the body picks the entry).
-  requiredFields: z.array(z.string()).optional(),
-}));
-export type AgentApiAssistantOwnerAction = z.infer<typeof agentApiAssistantOwnerActionSchema>;
-
-const OWNER_ACTIONS_DESCRIPTION = "What this personal assistant may do as its owner, on the owner's own web routes: one tool each, with its tier (direct or confirm), parameters and how they map onto the route. A client that doesn't recognise a `tier` value leaves that tool out. Raft enforces the tier itself: a confirm action never runs without the owner's confirmation.";
-
 export const agentApiAgentContextResponseSchema = lazySchema("agentApiAgentContextResponseSchema", () => passthroughObject({
   agent: passthroughObject({
     id: z.string(),
@@ -1740,30 +1756,8 @@ export const agentApiAgentContextResponseSchema = lazySchema("agentApiAgentConte
     description: z.string().nullable(),
     runtime: z.string(),
     external: z.boolean(),
-    // RFC 074 §2: set when this agent is someone's personal assistant (the
-    // assistant-only reads exist for it); null otherwise. Optional for older
-    // Servers. Says nothing about whether the feature is on for the server.
-    // A plain string: an odd id must not fail the whole context read.
-    // RFC 075 v4 adds the owner's IANA zone (null when unknown) and the DM
-    // target the assistant sends proactive notes to (null until it exists).
-    assistantOf: passthroughObject({
-      userId: z.string(),
-      // The owner's handle and display name (null when unset). Optional for older Servers.
-      name: z.string().nullable().optional(),
-      displayName: z.string().nullable().optional(),
-      // RFC 077 step 2: Raft runs the checks and the brief; the runtime turns its own off. Absent on older Servers.
-      raftCheck: z.boolean().optional(),
-      timezone: z.string().nullable().optional(),
-      // The language to talk to the owner in (null when unset). Absent on older Servers.
-      language: z.string().nullable().optional(),
-      dmTarget: z.string().nullable().optional(),
-      // #proj-assistant:#19: what it may do as its owner on the owner's own web
-      // routes, and how to call each (the SDK's assistant.ownerActions). Absent on older Servers.
-      // A client that doesn't recognise a `tier` value leaves that tool out; Raft enforces the tier itself.
-      ownerActions: z.array(agentApiAssistantOwnerActionSchema).optional().describe(OWNER_ACTIONS_DESCRIPTION),
-    }).nullable().optional(),
     // Live server role (owner/admin/member/guest); null if not a member.
-    // Optional for older Servers. A plain string, like assistantOf's id.
+    // Optional for older Servers. A plain string: an odd value must not fail the whole context read.
     serverRole: z.string().nullable().optional(),
     // Tool discovery only; absent means unavailable. Reads still check live authority.
     raftbenchReader: z.literal(true).optional(),
@@ -1806,8 +1800,7 @@ export const agentApiAgentContextResponseSchema = lazySchema("agentApiAgentConte
     /**
      * Ids of the first-party apps on for this Server (AgentConfig.enabledApps),
      * e.g. `artifacts`. Not the Reminder or Vault app (installed integrations;
-     * reminderApp / vaultApp). For a personal assistant, only the apps its
-     * credential can reach (none today). Absent on older Servers.
+     * reminderApp / vaultApp). Absent on older Servers.
      */
     enabledApps: z.array(z.string()).optional(),
   }).optional(),
@@ -2071,6 +2064,8 @@ const agentApiIntegrationServiceSchema = lazySchema("agentApiIntegrationServiceS
   whenToUse: nullableStringSchema.optional(),
   homepageUrl: nullableStringSchema,
   returnUrl: nullableStringSchema,
+  /** Every return URL, in order; `returnUrl` is the first. */
+  returnUrls: z.array(z.string()).optional(),
   agentManifestUrl: nullableStringSchema,
   agentManifestUrlSource: z.enum(["explicit", "well_known"]).nullable().optional(),
   createdAt: z.string(),
@@ -2257,6 +2252,8 @@ export const agentApiIntegrationAppManageResponseSchema = lazySchema("agentApiIn
   clientName: z.string(),
   publishStatus: nullableStringSchema.optional(),
   logoUrl: nullableStringSchema.optional(),
+  /** clear_monochrome_icon: the App's monochrome icon after it (null). */
+  monochromeIconUrl: nullableStringSchema.optional(),
   shareUrl: nullableStringSchema.optional(),
   /** share_link_create: the new link; share_link_get / share_link_revoke: the newest of `links`. */
   link: agentApiIntegrationAppShareLinkSchema.nullable().optional(),
@@ -2306,6 +2303,14 @@ export const agentApiIntegrationAppLogoResponseSchema = lazySchema("agentApiInte
   logoUrl: z.string(),
 }));
 
+/** The App's new monochrome rail icon (#proj-apps:#152): white plus the upload's alpha, 96x96 WebP. */
+export const agentApiIntegrationAppMonochromeIconResponseSchema = lazySchema("agentApiIntegrationAppMonochromeIconResponseSchema", () => passthroughObject({
+  clientId: z.string(),
+  clientKey: z.string(),
+  clientName: z.string(),
+  monochromeIconUrl: z.string(),
+}));
+
 // Unlike the general forward-compatible agent API envelopes, this owner-state
 // projection is deliberately closed: unknown server fields must be stripped
 // before CLI JSON/text rendering so a future DB-shaped response cannot expose
@@ -2328,11 +2333,15 @@ export const agentApiOwnedIntegrationAppSchema = lazySchema("agentApiOwnedIntegr
   supportUrl: nullableStringSchema.optional(),
   examples: z.array(z.string()).optional(),
   callbackUrl: nullableStringSchema,
+  /** Every return URL in order, `callbackUrl` first; absent from older servers and on a pending card. */
+  callbackUrls: z.array(z.string()).optional(),
   agentManifestUrl: nullableStringSchema.optional(),
   scopes: z.array(z.string()),
   category: nullableStringSchema,
   dataAccessSummary: nullableStringSchema.optional(),
   logoUrl: nullableStringSchema.optional(),
+  /** The App's monochrome rail icon (#proj-apps:#152); absent from older servers and on a pending card. */
+  monochromeIconUrl: nullableStringSchema.optional(),
   appType: nullableStringSchema.optional(),
   publishStatus: nullableStringSchema.optional(),
   enabled: z.boolean().nullable().optional(),
@@ -2571,7 +2580,7 @@ export const agentApiMessageEnvelopeSchema = passthroughObject({
       message: "external_message must carry an explicit mentioned boolean",
       path: ["mentioned"],
     });
-  } else if (value.mentioned && value.external_message.provider !== "slack") {
+  } else if (value.mentioned && !externalProviderCapabilities(value.external_message.provider).rendersAsOrdinaryMessage) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: "non-Slack external_message must be explicitly non-mentioned",
@@ -2695,6 +2704,15 @@ export const agentApiHistoryResponseSchema = lazySchema("agentApiHistoryResponse
    * carry the continuation for older CLIs.
    */
   cut_for_size: z.enum(AGENT_READ_PAGE_CUTS).optional(),
+  /**
+   * The writing the page was measured in (the page budget counts the rows as
+   * the reader prints them): `frames` for a request that declared
+   * MESSAGE_FRAMES_CAPABILITY, and the reader prints this page in the frames
+   * writing. Absent otherwise and from older Servers: the page was measured
+   * in the writing from before, and the reader prints it in that one,
+   * whatever its own default is.
+   */
+  measured_writing: z.literal(AGENT_READ_MEASURED_WRITING_FRAMES).optional(),
 }));
 
 // RFC 081 `inbox read` / `inbox dismiss` (after the history read schemas the read reuses).
@@ -2729,6 +2747,24 @@ export const agentApiInboxReadEntrySchema = lazySchema("agentApiInboxReadEntrySc
     quote: z.string().nullable().optional(),
     tail: z.string().nullable().optional(),
   }).optional(),
+  /**
+   * `kind: "computer"`: the Computer-local app item itself (AgentInboxAppItem),
+   * as `raft inbox check`'s daemon section lists it (formatAgentInboxAppItemLines).
+   */
+  app_item: passthroughObject({
+    source: z.literal("app"),
+    itemId: z.string().min(1),
+    appId: z.string().min(1),
+    notificationClass: z.string(),
+    sourceRef: passthroughObject({ kind: z.string(), id: z.string(), revision: z.string().optional() }),
+    primaryAction: passthroughObject({ kind: z.enum(["open_target", "run_command", "none"]) }),
+    actionCli: z.string(),
+    retention: z.enum(["until_source_read", "until_explicit_ack", "transient"]),
+    title: z.string().optional(),
+    summary: z.string().optional(),
+    createdAtMs: z.number().optional(),
+    seal: passthroughObject({ owner: z.string(), until: z.string(), sealedAtMs: z.number() }).optional(),
+  }).optional(),
 }));
 
 export const agentApiInboxReadResponseSchema = lazySchema("agentApiInboxReadResponseSchema", () => passthroughObject({
@@ -2736,7 +2772,8 @@ export const agentApiInboxReadResponseSchema = lazySchema("agentApiInboxReadResp
   target: z.string().min(1),
   /** `event`: a single `agent-event:<id>`. */
   /** `worker`: a parent's `worker:<name>` item, answered by its Computer (Worker v1), never the Server. */
-  kind: z.enum([...AGENT_INBOX_ITEM_KINDS, "event", "worker"]),
+  /** `computer`: a Computer-local app item (`app:system.proc/…`, `app:system.cleaner/…`), answered by the Computer, never the Server; reading it leaves it listed. */
+  kind: z.enum([...AGENT_INBOX_ITEM_KINDS, "event", "worker", "computer"]),
   /** Oldest first. Empty for an item read to the end already (re-read with `raft message read`). */
   entries: z.array(agentApiInboxReadEntrySchema),
   /** Unread when this read started. */
@@ -2764,6 +2801,8 @@ export const agentApiInboxReadResponseSchema = lazySchema("agentApiInboxReadResp
   peer_card: agentApiPeerCardSchema.optional(),
   /** The page budget (AGENT_INBOX_READ_MAX_BYTES) ended this page before the entry limit did: always `newer` (a page keeps its oldest entries). Absent otherwise and from older Servers. */
   cut_for_size: z.enum(AGENT_READ_PAGE_CUTS).optional(),
+  /** A conversation's page: the writing it was measured in, as on a history read (`frames`, or absent: the writing from before). */
+  measured_writing: z.literal(AGENT_READ_MEASURED_WRITING_FRAMES).optional(),
 }));
 
 /** Exactly one of `target` or `before`; the server refuses both or neither (400 `INVALID_ARG`). */
@@ -2933,444 +2972,6 @@ export const agentApiInboxRowsResponseSchema = lazySchema("agentApiInboxRowsResp
   }),
 }));
 
-// RFC 074 §2 personal assistant (v0). The assistant calls with its own
-// credential; the Server answers as the assistant's owner (DMs too unless the
-// owner turned that off, RFC 077; never the assistant's own DM). Refused
-// with 403 `assistant_not_enabled` unless the bound agent is a live assistant
-// whose owner is still a member and `personal_assistant` is on for the server.
-// `untold`: unread and not yet told to the owner (by seq, as Raft's check
-// decides it; a skip is not a telling), with an authoritative `total`.
-export const AGENT_API_ASSISTANT_INBOX_FILTERS = ["all", "unread", "mentions", "unread_mentions", "untold"] as const;
-export const AGENT_API_ASSISTANT_INBOX_DEFAULT_LIMIT = 20;
-export const AGENT_API_ASSISTANT_INBOX_MAX_LIMIT = 50;
-export const AGENT_API_ASSISTANT_MESSAGES_DEFAULT_LIMIT = 50;
-export const AGENT_API_ASSISTANT_MESSAGES_MAX_LIMIT = 100;
-
-export const agentApiAssistantOwnerInboxQuerySchema = lazySchema("agentApiAssistantOwnerInboxQuerySchema", () => passthroughObject({
-  filter: z.enum(AGENT_API_ASSISTANT_INBOX_FILTERS).optional(),
-  limit: positiveIntegerStringSchema.optional(),
-  offset: z.string().trim().regex(/^(0|[1-9][0-9]*)$/, "must be a non-negative integer").optional(),
-}));
-
-export const agentApiAssistantOwnerInboxItemSchema = lazySchema("agentApiAssistantOwnerInboxItemSchema", () => passthroughObject({
-  kind: z.enum(["channel", "thread"]),
-  /** Pass to `assistantOwnerMessages` as `channelId` (a thread's own channel id for threads). */
-  channelId: z.string().uuid(),
-  /** The channel's name; for a thread, its parent channel's name. */
-  channelName: z.string(),
-  channelType: z.string(),
-  /** Threads only: the channel and message the thread hangs off. */
-  parentChannelId: z.string().uuid().nullable(),
-  parentMessageId: z.string().uuid().nullable(),
-  unread: z.number().int().nonnegative(),
-  hasMention: z.boolean(),
-  latestAt: z.string().nullable(),
-  latestSenderName: z.string().nullable(),
-  /** Who sent the latest message: their id and `human` / `agent` / `third_party_app` / `system`. Absent on older servers. */
-  latestSenderId: z.string().nullable().optional(),
-  latestSenderType: z.string().nullable().optional(),
-  latestPreview: z.string().nullable(),
-  /** Seq of the conversation's latest message (thread: latest reply); compare with a doorbell's `sources[].max_seq`. Absent on older servers. */
-  latestSeq: z.number().int().nullable().optional(),
-  firstUnreadMessageId: z.string().uuid().nullable(),
-  /** Threads only: the owner wrote in this thread (a reply, or the message it hangs off). Absent on older servers. */
-  ownerParticipated: z.boolean().optional(),
-  /** A DM, or a thread in one: the other side, from the owner's side (`type`: human / agent). Null otherwise; absent on older servers. */
-  peer: passthroughObject({ id: z.string(), type: z.string() }).nullable().optional(),
-  /** The owner was told about this conversation up to its latest message (by seq; a skip is not a telling). Absent on older servers. */
-  told: z.boolean().optional(),
-}));
-
-export const agentApiAssistantOwnerInboxResponseSchema = lazySchema("agentApiAssistantOwnerInboxResponseSchema", () => passthroughObject({
-  owner: passthroughObject({ userId: z.string().uuid() }),
-  filter: z.enum(AGENT_API_ASSISTANT_INBOX_FILTERS),
-  items: z.array(agentApiAssistantOwnerInboxItemSchema),
-  hasMore: z.boolean(),
-  nextOffset: z.number().int().nonnegative().nullable(),
-  /** `filter=untold` only: how many conversations match in all, whatever the page (say this number, never a count of your own). */
-  total: z.number().int().nonnegative().optional(),
-  /** `filter=untold` only: more unread than one read covers (300 conversations); `total` is then a lower bound. */
-  totalCapped: z.boolean().optional(),
-}));
-
-export const agentApiAssistantOwnerMessagesQuerySchema = lazySchema("agentApiAssistantOwnerMessagesQuerySchema", () => passthroughObject({
-  channelId: z.string().uuid(),
-  /** Message id, 8-character short id, or seq. At most one of before/after/around. */
-  before: optionalStringSchema,
-  after: optionalStringSchema,
-  around: optionalStringSchema,
-  limit: positiveIntegerStringSchema.optional(),
-}));
-
-export const agentApiAssistantOwnerMessagesResponseSchema = lazySchema("agentApiAssistantOwnerMessagesResponseSchema", () => passthroughObject({
-  owner: passthroughObject({ userId: z.string().uuid() }),
-  channelId: z.string().uuid(),
-  messages: z.array(agentApiMessageEnvelopeSchema),
-  hasMore: z.boolean(),
-  hasOlder: z.boolean(),
-  hasNewer: z.boolean(),
-  /**
-   * Whether the tasks hanging under this page's messages were looked up:
-   * `loaded` (a message without `source_tasks` has no task hanging under it)
-   * or `unavailable` (the lookup failed: no message carries `source_tasks`,
-   * and that says nothing about whether tasks exist). Servers before
-   * 2026-11-26 omit it and send no `source_tasks`.
-   */
-  sourceTasks: z.enum(["loaded", "unavailable"]).optional(),
-}));
-
-// RFC 077 owner actions: what the owner did themself since a time, as references.
-export const agentApiAssistantOwnerActivityQuerySchema = lazySchema("agentApiAssistantOwnerActivityQuerySchema", () => passthroughObject({
-  /** ISO time; activity strictly after it. Defaults to the last 24 hours. */
-  since: optionalStringSchema,
-  limit: positiveIntegerStringSchema.optional(),
-}));
-
-export const agentApiAssistantOwnerActivityItemSchema = lazySchema("agentApiAssistantOwnerActivityItemSchema", () => passthroughObject({
-  kind: z.enum(["message", "reaction", "task", "read"]),
-  /** As in owner-inbox / owner-messages (a thread's own id for a thread). */
-  channelId: z.string().uuid(),
-  /** The message sent, reacted to, or carrying the task. Absent on a read item. */
-  messageId: z.string().uuid().optional(),
-  /** When it happened; on a read item, when the read marker last changed. */
-  at: z.string(),
-  seq: z.number().int().optional(),
-  emoji: z.string().optional(),
-  taskNumber: z.number().int().optional(),
-  /** Task change: status_changed | reopened | closed | assignee_changed. */
-  event: z.string().optional(),
-  status: z.string().nullable().optional(),
-  /** Read item: the owner's read marker is through this seq now. */
-  readThroughSeq: z.number().int().optional(),
-  /** Read item: the message at readThroughSeq, or null when there is none. */
-  readThroughMessageId: z.string().uuid().nullable().optional(),
-  /** Read item: the owner marked the conversation unread. */
-  markedUnread: z.boolean().optional(),
-}));
-
-// RFC 077 step 1: the owner's contact rules, quiet hours and "already told"
-// facts, kept by Raft. The runtime's preferences tool wraps these.
-export const AGENT_API_CONTACT_RULE_EFFECTS = ["mute", "always", "digest"] as const;
-
-export const agentApiContactRuleSchema = lazySchema("agentApiContactRuleSchema", () => passthroughObject({
-  id: z.string().uuid(),
-  effect: z.enum(AGENT_API_CONTACT_RULE_EFFECTS),
-  /** `{ kind: channel, id, name }`, `{ kind: thread, id, ref }`, `{ kind: person, id, type, name }`, `{ kind: kind, value }`, `{ kind: dms }`, or an imported `{ kind: legacy, channel, sender, itemKind }`. Names are looked up when read. */
-  subject: passthroughObject({ kind: z.string() }),
-  anytime: z.boolean(),
-  until: z.string().nullable(),
-  note: z.string().nullable(),
-  createdAt: z.string(),
-  /** The rule as the owner reads it in a list. */
-  line: z.string(),
-}));
-
-export const agentApiAssistantContactRulesResponseSchema = lazySchema("agentApiAssistantContactRulesResponseSchema", () => passthroughObject({
-  rules: z.array(agentApiContactRuleSchema),
-  settings: passthroughObject({
-    /** Null: quiet hours off. */
-    quiet: passthroughObject({ from: z.string(), to: z.string() }).nullable(),
-    brief: passthroughObject({ at: z.string() }),
-    timezone: z.string(),
-  }),
-  /** Ready-to-say lines: quiet hours, brief time, and what the owner hears about by default. */
-  lines: passthroughObject({ quiet: z.string(), brief: z.string(), defaults: z.string() }),
-}));
-
-export const agentApiAssistantContactRuleAddBodySchema = lazySchema("agentApiAssistantContactRuleAddBodySchema", () => passthroughObject({
-  effect: z.enum(AGENT_API_CONTACT_RULE_EFFECTS),
-  /** `#channel`, `#channel:<msg short id>` (a thread), `@name` (`~human` / `~agent`), `kind:<question|review|decision|task|mention|decided>`, `dms`, or a channel / thread id from an owner read. */
-  subject: z.string().trim().min(1).max(200),
-  /** `always` only: also during quiet hours. */
-  anytime: z.boolean().optional(),
-  /** ISO time, in the future and at most 90 days out; omit for a lasting rule. */
-  until: z.string().nullable().optional(),
-  note: z.string().max(200).nullable().optional(),
-}));
-
-export const agentApiAssistantContactRuleAddResponseSchema = lazySchema("agentApiAssistantContactRuleAddResponseSchema", () => passthroughObject({
-  rule: agentApiContactRuleSchema,
-  /** Say this to the owner: it is written from what was stored. */
-  confirmation: z.string(),
-  /** True when the same effect on the same subject already existed and was updated. */
-  updated: z.boolean(),
-}));
-
-export const agentApiAssistantContactRuleParamsSchema = lazySchema("agentApiAssistantContactRuleParamsSchema", () => passthroughObject({
-  /** The rule id, or the 8 characters its line starts with. */
-  ruleId: z.string().trim().min(8).max(36),
-}));
-
-export const agentApiAssistantConfirmationResponseSchema = lazySchema("agentApiAssistantConfirmationResponseSchema", () => passthroughObject({
-  confirmation: z.string(),
-}));
-
-export const agentApiAssistantContactSettingsBodySchema = lazySchema("agentApiAssistantContactSettingsBodySchema", () => passthroughObject({
-  /** `{ from, to }` as HH:MM in the owner's zone, or null to turn quiet hours off. Absent: unchanged. */
-  quiet: passthroughObject({ from: z.string(), to: z.string() }).nullable().optional(),
-  /** The IANA zone the owner told the assistant (used while Raft knows none for them); null forgets it. Absent: unchanged. */
-  statedTimezone: z.string().max(100).nullable().optional(),
-}));
-
-export const agentApiAssistantContactSettingsResponseSchema = lazySchema("agentApiAssistantContactSettingsResponseSchema", () => passthroughObject({
-  settings: passthroughObject({
-    quiet: passthroughObject({ from: z.string(), to: z.string() }).nullable(),
-    statedTimezone: z.string().nullable().optional(),
-  }),
-  confirmation: z.string(),
-}));
-
-/**
- * The owner's settings a personal assistant may read and change for them.
- * `theme` and `themeDecor` are the owner's own look in THIS server only (their
- * membership here; never their look in any other server). `displayLanguage` is
- * the app's UI language (not the translation target); `preferredTimezone` is
- * their IANA time zone.
- */
-export const agentApiAssistantOwnerSettingsSchema = lazySchema("agentApiAssistantOwnerSettingsSchema", () => passthroughObject({
-  /** The Raft theme id the owner sees here (never null; "raft", Raft Yellow, is the default). */
-  theme: z.string(),
-  /**
-   * The theme the owner chose here ("raft" when they never chose one: the same
-   * value the audit records and PATCH accepts). Differs from `theme` only for a
-   * Pro theme, which is kept on a Free server but shows as Raft Yellow there.
-   */
-  storedTheme: z.string(),
-  /** The owner's decorations switch, as stored. */
-  themeDecor: z.boolean(),
-  /** Whether decorations show: the shown theme has some (not "raft" or "boring") and `themeDecor` is on. */
-  themeDecorShown: z.boolean(),
-  /** The UI language (en, zh-cn, ...); null follows the browser. */
-  displayLanguage: z.string().nullable(),
-  /** IANA time zone; null follows the browser. */
-  preferredTimezone: z.string().nullable(),
-}));
-
-/**
- * Any non-empty subset; what is absent stays. Checked exactly as the owner's
- * own settings are (the same 400 `{ error }`): `theme` a Raft theme id ("raft"
- * is the default; not null), `themeDecor` a boolean, `displayLanguage` a
- * supported UI language or null, `preferredTimezone` an IANA zone or null.
- * Typed loosely here so the check, and its message, is the web's.
- */
-export const agentApiAssistantOwnerSettingsBodySchema = lazySchema("agentApiAssistantOwnerSettingsBodySchema", () => passthroughObject({
-  theme: z.unknown().optional(),
-  themeDecor: z.unknown().optional(),
-  displayLanguage: z.unknown().optional(),
-  preferredTimezone: z.unknown().optional(),
-}));
-
-export const agentApiAssistantOwnerSettingsResponseSchema = lazySchema("agentApiAssistantOwnerSettingsResponseSchema", () => passthroughObject({
-  settings: agentApiAssistantOwnerSettingsSchema,
-}));
-
-export const agentApiAssistantOwnerSettingsUpdateResponseSchema = lazySchema("agentApiAssistantOwnerSettingsUpdateResponseSchema", () => passthroughObject({
-  settings: agentApiAssistantOwnerSettingsSchema,
-  /** The settings whose value actually changed (each one is shown to the owner on their settings page). */
-  changed: z.array(z.enum(["theme", "themeDecor", "displayLanguage", "preferredTimezone"])),
-}));
-
-export const agentApiAssistantContactRulesImportBodySchema = lazySchema("agentApiAssistantContactRulesImportBodySchema", () => passthroughObject({
-  /** The runtime's rules exactly as it kept them (each with its own `id`, the idempotency key). */
-  rules: z.array(z.unknown()).max(200),
-  /** The runtime's contact settings, `{ quiet }`; absent leaves them as they are. */
-  contact: passthroughObject({}).optional(),
-  /** A zone the owner told the assistant; kept only as a fallback for when Raft knows none. */
-  statedTimezone: z.string().max(100).nullable().optional(),
-}));
-
-export const agentApiAssistantContactRulesImportResponseSchema = lazySchema("agentApiAssistantContactRulesImportResponseSchema", () => passthroughObject({
-  imported: z.number().int().nonnegative(),
-  updated: z.number().int().nonnegative(),
-  skipped: z.number().int().nonnegative(),
-  /** Of imported + updated: kept as older multi-condition rules. */
-  legacy: z.number().int().nonnegative(),
-}));
-
-export const agentApiAssistantToldBodySchema = lazySchema("agentApiAssistantToldBodySchema", () => passthroughObject({
-  messageIds: z.array(z.string()).max(100).optional(),
-  /** `#channel:msgid` references as written to the owner (8-character or full id). */
-  refs: z.array(z.string().max(200)).max(100).optional(),
-  via: z.enum(["notify", "chat"]),
-}).refine((body) => (body.messageIds?.length ?? 0) + (body.refs?.length ?? 0) > 0, { message: "give messageIds or refs" }));
-
-export const agentApiAssistantToldResponseSchema = lazySchema("agentApiAssistantToldResponseSchema", () => passthroughObject({
-  recorded: z.number().int().nonnegative(),
-  skipped: z.number().int().nonnegative(),
-}));
-
-export const agentApiAssistantToldListQuerySchema = lazySchema("agentApiAssistantToldListQuerySchema", () => passthroughObject({
-  /** ISO time; facts recorded strictly after it. Defaults to the last 30 days. */
-  since: optionalStringSchema,
-  /** The previous page's `nextCursor`; takes precedence over `since`. */
-  cursor: optionalStringSchema,
-  limit: positiveIntegerStringSchema.optional(),
-}));
-
-export const agentApiAssistantToldListResponseSchema = lazySchema("agentApiAssistantToldListResponseSchema", () => passthroughObject({
-  items: z.array(passthroughObject({ messageId: z.string().uuid(), via: z.string(), at: z.string() })),
-  hasMore: z.boolean(),
-  nextCursor: z.string().nullable(),
-}));
-
-// RFC 077 step 2: the model's lines for a check; Raft composes and sends the DM.
-export const agentApiAssistantNotifyBodySchema = lazySchema("agentApiAssistantNotifyBodySchema", () => passthroughObject({
-  /** The check this answers (the runtime adds it from the session; never the model). */
-  check_id: z.string().uuid(),
-  /** The runtime's key for this call (e.g. the turn id): a retry never sends a second DM. */
-  idempotency_key: z.string().trim().min(1).max(200),
-  /** One line per item the owner should hear about now, the ones you judge need them; empty when none does. */
-  items: z.array(passthroughObject({
-    channelId: z.string().uuid(),
-    summary: z.string().max(1000),
-    /** Why it needs them: question | review | decision | task | mention; anything else is ignored. Recorded as the line's reason. */
-    kind: z.string().max(40).optional(),
-  })).max(30),
-}));
-
-export const agentApiAssistantNotifyResponseSchema = lazySchema("agentApiAssistantNotifyResponseSchema", () => passthroughObject({
-  outcome: z.enum(["sent", "duplicate", "nothing_to_send", "kept_for_brief"]),
-  shown: z.number().int().nonnegative(),
-  more: z.number().int().nonnegative(),
-  dropped: z.array(passthroughObject({ channelId: z.string(), reason: z.string() })),
-  /** When sent: how many lines went out for each reason (decision_needed, question, review_requested, task_assigned, mention, owner_rule, ...). */
-  reasons: z.record(z.string(), z.number().int().nonnegative()).optional(),
-}));
-
-// RFC 077 step 2c: the runtime's one-time push when it sees `raftCheck` turn on.
-export const agentApiAssistantCheckStateImportBodySchema = lazySchema("agentApiAssistantCheckStateImportBodySchema", () => passthroughObject({
-  /** The owner-local day (YYYY-MM-DD) the runtime last briefed the owner; absent or null: not today. */
-  briefSent: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
-}));
-
-export const agentApiAssistantCheckStateImportResponseSchema = lazySchema("agentApiAssistantCheckStateImportResponseSchema", () => passthroughObject({
-  /** Today's brief: already sent (by the runtime or Raft), due now, or at the next 08:00. */
-  briefToday: z.enum(["sent", "due", "scheduled"]),
-}));
-
-export const agentApiAssistantOwnerResolveQuerySchema = lazySchema("agentApiAssistantOwnerResolveQuerySchema", () => passthroughObject({
-  /** `@name` or `name`; `~human` / `~agent` picks one when a person and an agent share it. `#name` is a channel; `dm:@name` is the owner's existing DM with them. */
-  name: z.string().trim().min(1).max(200),
-}));
-
-export const agentApiAssistantOwnerResolveResponseSchema = lazySchema("agentApiAssistantOwnerResolveResponseSchema", () => passthroughObject({
-  id: z.string(),
-  /** `channel` only for a `#name` query; `dm` (the DM's channel id) only for a `dm:@name` query. */
-  type: z.enum(["human", "agent", "channel", "dm"]),
-  /** Without `@`, `#` or `dm:@`. */
-  name: z.string(),
-}));
-
-export const agentApiAssistantOwnerActivityResponseSchema = lazySchema("agentApiAssistantOwnerActivityResponseSchema", () => passthroughObject({
-  owner: passthroughObject({ userId: z.string().uuid() }),
-  items: z.array(agentApiAssistantOwnerActivityItemSchema),
-  hasMore: z.boolean(),
-  /** Pass as `since` for the next page; null when there is nothing newer. */
-  nextSince: z.string().nullable(),
-}));
-
-// RFC 077: a personal assistant sends a message as its owner, labeled
-// `delegated_by`. Only after the owner turned "send as me" on.
-export const agentApiAssistantSendAsOwnerBodySchema = lazySchema("agentApiAssistantSendAsOwnerBodySchema", () => passthroughObject({
-  /** The conversation, as `channelId` from owner-inbox / owner-messages (a thread's own id for a thread). Exactly one of `channelId` and `dmWith`. */
-  channelId: z.string().uuid().optional(),
-  /**
-   * `@name` of a person or an agent: your owner's DM with them, opened as your
-   * owner when there is none yet, exactly as your owner could themselves.
-   * `~human` / `~agent` picks one when a person and an agent share the name.
-   */
-  dmWith: z.string().trim().min(1).max(200).optional(),
-  content: z.string(),
-  /** Reply in the thread under this message of `channelId` (created if it has none yet). Not with `dmWith`. */
-  parentMessageId: z.string().uuid().optional(),
-}));
-
-export const agentApiAssistantSendAsOwnerResponseSchema = lazySchema("agentApiAssistantSendAsOwnerResponseSchema", () => passthroughObject({
-  messageId: z.string().uuid(),
-  /** Where it landed: the thread's own channel when it went to a thread. */
-  channelId: z.string().uuid(),
-}));
-
-// RFC 077 forwardAsOwner: forward messages as the owner, shaped like the web's
-// batch POST /messages/forward. Caps (20 messages, 10 destinations) are the
-// Server's, so it can answer them with their own codes.
-export const agentApiAssistantForwardAsOwnerBodySchema = lazySchema("agentApiAssistantForwardAsOwnerBodySchema", () => passthroughObject({
-  /**
-   * 1 to 20 message ids, full or the 8-character `msg=` id, all from one
-   * conversation your owner can read and you may read for them: no DM (or a
-   * thread under one) while they keep DMs from you, never your own DM with
-   * them. Otherwise `404 source_not_found`, the same as a message that does
-   * not exist.
-   */
-  messages: z.array(z.string()),
-  /**
-   * 1 to 10 destinations: `#channel`, `@name` (`~human` / `~agent` when a person
-   * and an agent share it; a DM your owner never had is opened), or a
-   * conversation id. `{ to, join: true }` joins your owner to a public channel
-   * they are not in (they are told in the receipt).
-   */
-  to: z.array(z.union([z.string(), passthroughObject({ to: z.string(), join: z.boolean().optional() })])),
-  /** Optional text above the forwarded messages. */
-  note: z.string().optional(),
-  /**
-   * A UUID you choose per forward. Retry with the same one, and after fixing
-   * failed destinations (dropping one, adding `join: true`) send again with
-   * the same one and the same `messages` and `note`: destinations already
-   * sent come back as they were and are not re-sent. A new requestId sends
-   * again everywhere it lists. Kept per destination: one this requestId
-   * already sent to with other `messages` or `note` is `request_conflict`
-   * there, one it never sent to is sent as a new forward; a destination whose
-   * message your owner retracted is `retracted_by_owner` and is never sent again.
-   */
-  requestId: z.string().uuid(),
-  /** Check everything and write nothing: each destination is would_send or failed, plus a preview. */
-  dryRun: z.boolean().optional(),
-}));
-
-export const agentApiAssistantForwardAsOwnerResultSchema = lazySchema("agentApiAssistantForwardAsOwnerResultSchema", () => passthroughObject({
-  to: z.string(),
-  /** Null for a DM a dry run would open, or a destination that did not resolve. */
-  channelId: z.string().nullable(),
-  status: z.enum(["sent", "failed", "would_send"]),
-  messageId: z.string().optional(),
-  /** A link to the sent message you can share. */
-  link: z.string().optional(),
-  /** Why a destination failed, e.g. `join_required`, `request_conflict`, `retracted_by_owner` (do not send it there again unless your owner asks). */
-  code: z.string().optional(),
-  error: z.string().optional(),
-  /** Your owner was (a dry run: would be) joined to this public channel. */
-  joined: z.boolean().optional(),
-  /** A DM your owner never had was (a dry run: would be) opened. */
-  createsDm: z.boolean().optional(),
-  /** `joint_external_audience`: people outside this server may see the forwarded snapshot. */
-  warnings: z.array(z.string()).optional(),
-}));
-
-export const agentApiAssistantForwardAsOwnerResponseSchema = lazySchema("agentApiAssistantForwardAsOwnerResponseSchema", () => passthroughObject({
-  results: z.array(agentApiAssistantForwardAsOwnerResultSchema),
-  /** dryRun only: the forward as an agent reads it. */
-  preview: z.string().optional(),
-}));
-
-export const agentApiAssistantSearchForwardTargetsQuerySchema = lazySchema("agentApiAssistantSearchForwardTargetsQuerySchema", () => passthroughObject({
-  q: z.string().trim().min(1).max(200),
-  limit: positiveIntegerStringSchema.optional(),
-}));
-
-export const agentApiAssistantSearchForwardTargetsResponseSchema = lazySchema("agentApiAssistantSearchForwardTargetsResponseSchema", () => passthroughObject({
-  targets: z.array(passthroughObject({
-    label: z.string(),
-    /** Pass this as a forwardAsOwner destination. */
-    to: z.string(),
-    /** `join_channel`: pass { to, join: true }. `create_dm`: a new DM is opened. */
-    requiredAction: z.enum(["join_channel", "create_dm"]).optional(),
-  })),
-  /** `assistant_reads_dms_off`: your owner has not let you read their DMs, so people, agents and DMs are left out (always set while that is off). */
-  omitted: z.string().optional(),
-  /** One sentence on what `omitted` left out and why. */
-  omittedReason: z.string().optional(),
-}));
-
 // #wg-ax:#47: ordinary agent native message forward (under its own identity, no delegated badge).
 // Caps (20 messages, 10 targets) are enforced by the Server so refusals carry exact actionable sentences.
 export const agentApiMessageForwardSeenSchema = lazySchema("agentApiMessageForwardSeenSchema", () => passthroughObject({
@@ -3381,12 +2982,12 @@ export const agentApiMessageForwardSeenSchema = lazySchema("agentApiMessageForwa
 export const agentApiMessageForwardBodySchema = lazySchema("agentApiMessageForwardBodySchema", () => passthroughObject({
   /** 1 to 20 message ids (full UUID or 8-char msg= short id), all from one conversation this agent can read. */
   messages: z.array(z.string()),
-  /** 1 to 10 writable targets (#channel, #channel:shortid, dm:@peer[~human|~agent], #channel:#7, dm:@peer:#7, dm:sub:<sub>). */
+  /** 1 to 10 writable targets (#channel, #channel:shortid, dm:@peer[~human|~agent], #channel:#7, dm:@peer:#7, dm:sub:<sub>, dm:member:<member_ref>). */
   targets: z.array(z.string()),
   /** Optional commentary above the forwarded bundle; @mentions here notify, forwarded snapshot @mentions do not. */
   note: z.string().optional(),
-  /** Optional structured mention bindings for `note`, matching `messageSendV2`. */
-  mentions: z.array(agentApiStructuredMentionSchema).optional(),
+  /** Optional structured mention bindings for `note`: Raft members and agents only (no IM member). */
+  mentions: z.array(agentApiRaftStructuredMentionSchema).optional(),
   /** Per-forward idempotency UUID (scoped per destination channel). */
   requestId: z.string().uuid(),
   /** Per-target model-seen boundaries, keyed by target string from `targets`. */
@@ -3512,6 +3113,13 @@ export const agentApiMessageResolveResponseSchema = lazySchema("agentApiMessageR
     next: z.number().int().positive().nullable(),
     total_bytes: z.number().int().nonnegative(),
   }).optional(),
+  /**
+   * The writing the answer was measured in, as on a history read: `frames`
+   * for a request that declared MESSAGE_FRAMES_CAPABILITY, and the reader
+   * prints the message in the frames writing. Absent otherwise and from older
+   * Servers: the reader prints it in the writing from before.
+   */
+  measured_writing: z.literal(AGENT_READ_MEASURED_WRITING_FRAMES).optional(),
 }));
 
 export const agentApiChannelAttentionSchema = lazySchema("agentApiChannelAttentionSchema", () => passthroughObject({
@@ -3582,6 +3190,8 @@ export const agentApiSearchResultSchema = lazySchema("agentApiSearchResultSchema
   senderId: z.string(),
   senderType: z.string(),
   senderName: z.string(),
+  /** `true` when `senderName` is not a live account's own name (a deleted agent's, whose handle may be another agent's now; a deleted or retired person's; a nameless person's stand-in; an account that could not be read): text, never a handle. Absent otherwise, and from a Server older than the field. */
+  senderNoCurrentHandle: z.boolean().optional(),
   external_sender: agentApiExternalSenderSchema.optional(),
   channelName: z.string(),
   channelType: z.string(),
@@ -3638,6 +3248,8 @@ export const agentApiMessageSearchResponseSchema = lazySchema("agentApiMessageSe
   nextCursor: z.string().optional(),
   /** incomplete only: the oldest message time searched (ISO). */
   searchedThrough: z.string().optional(),
+  /** Offset into indexed candidates for the next page when no walk cursor is present. */
+  nextOffset: z.number().int().nonnegative().optional(),
   /** incomplete only: how many messages were read before the search stopped. */
   searchedMessages: z.number().int().nonnegative().optional(),
   /**
@@ -3676,6 +3288,31 @@ export const agentApiMessageSearchResponseSchema = lazySchema("agentApiMessageSe
  */
 const agentApiChannelMemberChannelRoleSchema = lazySchema("agentApiChannelMemberChannelRoleSchema", () => z.enum(["admin", "member"]));
 
+/** The servers a joint roster's member comes through (a person) or belongs to (another server's agent). */
+const agentApiChannelMemberServersSchema = lazySchema("agentApiChannelMemberServersSchema", () => z.array(passthroughObject({
+  id: z.string().optional(),
+  name: z.string(),
+  slug: z.string(),
+  yours: z.literal(true).optional(),
+})));
+
+/** A bridged channel's Slack/Feishu members, as `raft channel members` lists them (#botiverse-raft-IM-bridge:#85). */
+export const agentApiChannelImMembersSchema = lazySchema("agentApiChannelImMembersSchema", () => passthroughObject({
+  provider: z.enum(["slack", "feishu"]).optional(),
+  state: z.enum(["listed", "bridge_inactive", "member_list_stale", "read_failed"]),
+  total: z.number().int().nonnegative().optional(),
+  offset: z.number().int().nonnegative().optional(),
+  limit: z.number().int().positive().optional(),
+  query: z.string().optional(),
+  members: z.array(passthroughObject({
+    id: z.string(),
+    displayName: z.string(),
+    mention: z.string(),
+    sharedName: z.literal(true).optional(),
+  })).optional(),
+}));
+export type AgentApiChannelImMembers = z.infer<typeof agentApiChannelImMembersSchema>;
+
 export const agentApiChannelMembersResponseSchema = lazySchema("agentApiChannelMembersResponseSchema", () => passthroughObject({
   channel: passthroughObject({
     ref: z.string(),
@@ -3685,6 +3322,11 @@ export const agentApiChannelMembersResponseSchema = lazySchema("agentApiChannelM
     name: z.string(),
     status: optionalStringSchema,
     channelRole: agentApiChannelMemberChannelRoleSchema.optional(),
+    // Joint channels only: the server an agent of ANOTHER server belongs to
+    // (one entry). Omitted for the reading agent's own server's agents and
+    // outside joint channels. Such an agent carries no server role (`role`
+    // is null): its roles stay with its own server. Older Servers omit it.
+    servers: agentApiChannelMemberServersSchema.optional(),
   })),
   humans: z.array(passthroughObject({
     name: z.string(),
@@ -3700,13 +3342,16 @@ export const agentApiChannelMembersResponseSchema = lazySchema("agentApiChannelM
     // participates through; the agent's own server is never listed, and the
     // list is omitted when the person takes part only through it. `id` is the Raft server id, for programs that
     // match a person by (server id, name); older Servers omit it.
-    servers: z.array(passthroughObject({
-      id: z.string().optional(),
-      name: z.string(),
-      slug: z.string(),
-      yours: z.literal(true).optional(),
-    })).optional(),
+    servers: agentApiChannelMemberServersSchema.optional(),
   })),
+  // The members of the Slack/Feishu conversation the channel is bridged to
+  // (#botiverse-raft-IM-bridge:#85): present only to an agent that is a
+  // member of the bridged channel on its own server, so absent outside a
+  // bridge, and on older Servers. `mention` is the exact text that calls the
+  // member with `@` from Raft; `sharedName`: another member has that name too,
+  // so it calls them only with `--mention external:<id>:<mention>`. A read
+  // that failed or a bridge that can't call anyone now says so in `state`.
+  imMembers: agentApiChannelImMembersSchema.optional(),
 }));
 
 export const agentApiChannelMuteResponseSchema = lazySchema("agentApiChannelMuteResponseSchema", () => passthroughObject({
@@ -3768,6 +3413,8 @@ export const agentApiTaskClaimConflictSchema = lazySchema("agentApiTaskClaimConf
   currentAssignee: z.object({
     type: z.enum(["user", "agent"]),
     name: z.string().nullable(),
+    /** An agent's claim only, sent only as `true`: `name` is not a live account's own handle (a deleted agent's, an agent of a closed server's, a retired or deleted person's): text, never a handle; the writers print `former agent` / `former member` by `type`. */
+    no_current_handle: z.literal(true).optional(),
   }).nullable(),
   taskStatus: z.string().nullable(),
   claimedAt: z.string().nullable(),
@@ -3808,10 +3455,18 @@ export const agentApiTaskEnvelopeSchema = lazySchema("agentApiTaskEnvelopeSchema
   revision: z.number().int().nonnegative().nullable().optional(),
   /** The assignee's handle. */
   claimedByName: z.string().nullable().optional(),
+  /** Whose name `claimedByName` is. */
+  claimedByType: z.enum(["user", "agent"]).nullable().optional(),
+  /** `true` when `claimedByName` is not a live account's own handle (a deleted agent's, an agent of a closed server's, a deleted or retired person's, a stand-in): text, never a handle; the row prints `former agent` / `former member` by `claimedByType`. Sent only as `true`; absent otherwise and from a Server older than the field. */
+  claimedByNoCurrentHandle: z.boolean().optional(),
   /** The creator's display name (not a handle; see `createdByHandle`). */
   createdByName: z.string().nullable().optional(),
   /** The creator's handle. Servers before 2026-10 omit it. */
   createdByHandle: z.string().nullable().optional(),
+  /** Whose names `createdByHandle` / `createdByName` are. */
+  createdByType: z.enum(["user", "agent"]).nullable().optional(),
+  /** `true` when `createdByHandle` is not a live account's own handle, as `claimedByNoCurrentHandle`: the row prints `former agent` / `former member` by `createdByType`. Sent only as `true`. */
+  createdByNoCurrentHandle: z.boolean().optional(),
   createdByMembershipStatus: z.enum(["active", "left", "removed"]).nullable().optional(),
   /** Task v2 (a task addressed by its ref): the ref's tail, `#7`, so pre-v2 clients follow up at `#board:#7`; the host message is `hostMessageId`. */
   messageId: z.string().nullable().optional(),
@@ -4052,6 +3707,8 @@ export const agentApiTaskViewResponseSchema = lazySchema("agentApiTaskViewRespon
     id: z.string(),
     target: z.string(),
     senderName: z.string().nullable(),
+    /** `true` when `senderName` is not a live account's own name (deleted, retired, nameless, or not read): text, never a handle. Absent otherwise, and from a Server older than the field. */
+    senderNoCurrentHandle: z.boolean().optional(),
     /** Empty when the message is behind the plan's history window (`historyLimitMessage` says so). */
     content: z.string(),
     createdAt: z.string().nullable(),
@@ -4173,6 +3830,8 @@ const agentApiTaskHistoryEventSchema = lazySchema("agentApiTaskHistoryEventSchem
   eventType: z.string().trim().min(1),
   actorType: z.enum(["user", "agent", "system"]),
   actorName: z.string().nullable(),
+  /** `true` when `actorName` is not a live account's own handle (a deleted agent's, an agent of a closed server's, a deleted or retired person's): text, never a handle. Sent only as `true`, by `raft task history`; absent otherwise and from a Server older than the field. */
+  actorNoCurrentHandle: z.boolean().optional(),
   payload: z.record(z.string(), z.unknown()),
   createdAt: z.string().datetime(),
 }));
@@ -4225,6 +3884,28 @@ export const agentApiActionPrepareResponseSchema = lazySchema("agentApiActionPre
    * older Server.
    */
   notice: z.string().optional(),
+  /**
+   * An `agent:migrate_batch` card only (#wg-agent-migration:#31): the batch it
+   * is the card of (`messageId` is the card), the manifest's SHA-256 a person
+   * confirms, when it expires unconfirmed, and every move's checks as they
+   * were at prepare. The checks are a snapshot to go by, never a promise:
+   * confirm runs them all again. Absent for every other type.
+   */
+  migrationBatch: passthroughObject({
+    batchId: z.string(),
+    manifestSha256: z.string(),
+    expiresAt: z.string(),
+    prechecks: passthroughObject({
+      ok: z.boolean(),
+      checkedAt: z.string(),
+      items: z.array(passthroughObject({
+        index: z.number(),
+        agentId: z.string(),
+        ok: z.boolean(),
+        checks: z.array(passthroughObject({ check: z.string(), status: z.string(), code: z.string().optional(), message: z.string().optional() })),
+      })),
+    }),
+  }).optional(),
 }));
 
 /**
@@ -4266,6 +3947,25 @@ export const agentApiActionWithdrawBodySchema = lazySchema("agentApiActionWithdr
   handledBy: z.string().trim().min(8).max(64).optional(),
 }));
 
+/** The card whose login handoff the agent claims (externalAgentLoginHandoff.ts): its full message id. */
+export const agentApiActionClaimExternalAgentLoginParamsSchema = lazySchema("agentApiActionClaimExternalAgentLoginParamsSchema", () => passthroughObject({
+  // The card's message id, or its first 8 or more characters (the short id the result reply shows).
+  messageId: z.string().trim().min(8).max(64),
+}));
+
+/**
+ * The new external agent's key, shown this once (ClaimExternalAgentLoginResponse),
+ * the shape of a person's key for an external agent: store it and forget it.
+ */
+export const agentApiActionClaimExternalAgentLoginResponseSchema = lazySchema("agentApiActionClaimExternalAgentLoginResponseSchema", () => passthroughObject({
+  credentialId: z.string(),
+  apiKey: z.string(),
+  scopes: z.array(z.string()),
+  agentId: z.string(),
+  agentName: z.string(),
+  serverId: z.string(),
+}));
+
 export const agentApiActionWithdrawResponseSchema = lazySchema("agentApiActionWithdrawResponseSchema", () => passthroughObject({
   messageId: z.string(),
   /** A `request:prepare` card only (RFC 085): its one result kind for the agent, and its summary as the agent may see it. */
@@ -4301,7 +4001,7 @@ export const agentApiActionListItemSchema = lazySchema("agentApiActionListItemSc
   /** Who or what it waits on (`@alice`, `anyone in the channel`, `a person`); absent where the agent can no longer read the conversation. */
   waitsOn: z.string().nullable().optional(),
   createdAt: z.string(),
-  /** Whether `raft action withdraw` takes it (a question or request card). */
+  /** Whether `raft action withdraw` takes it (a question or request card; a batch migration card before anyone confirmed it). */
   withdrawable: z.boolean(),
 }));
 
@@ -4706,6 +4406,36 @@ const coreAgentApiRoutes = {
     request: { params: agentApiMessageCardUpdateParamsSchema, body: agentApiMessageCardUpdateBodySchema },
     response: { body: agentApiMessageCardUpdateResponseSchema },
   }),
+  messageEditRead: route({
+    key: "messageEditRead",
+    method: "GET",
+    path: "/messages/:messageId/edit",
+    client: { resource: "messages", method: "readForEdit" },
+    capability: "send",
+    description: "Read the text and version of a message the bound agent sent, to edit it from (Server flag message_edit_delete_v0).",
+    request: { params: agentApiMessageMutationParamsSchema },
+    response: { body: agentApiMessageEditReadResponseSchema },
+  }),
+  messageEdit: route({
+    key: "messageEdit",
+    method: "PATCH",
+    path: "/messages/:messageId",
+    client: { resource: "messages", method: "edit" },
+    capability: "send",
+    description: "Replace the text of a message the bound agent sent, within the Server's window after sending; agents that may have read the earlier text get a notice (Server flag message_edit_delete_v0).",
+    request: { params: agentApiMessageMutationParamsSchema, body: agentApiMessageEditBodySchema },
+    response: { body: agentApiMessageEditResponseSchema },
+  }),
+  messageDelete: route({
+    key: "messageDelete",
+    method: "DELETE",
+    path: "/messages/:messageId",
+    client: { resource: "messages", method: "delete" },
+    capability: "send",
+    description: "Delete, for everyone, a message the bound agent sent, within the Server's window after sending; what was already read cannot be recalled (Server flag message_edit_delete_v0).",
+    request: { params: agentApiMessageMutationParamsSchema },
+    response: { body: agentApiMessageDeleteResponseSchema },
+  }),
   channelJoin: route({
     key: "channelJoin",
     method: "POST",
@@ -4961,216 +4691,6 @@ const coreAgentApiRoutes = {
     request: { body: agentApiInboxRowsBodySchema },
     response: { body: agentApiInboxRowsResponseSchema },
   }),
-  assistantOwnerInbox: route({
-    key: "assistantOwnerInbox",
-    method: "GET",
-    path: "/assistant/owner-inbox",
-    client: { resource: "assistant", method: "ownerInbox" },
-    capability: "read",
-    description: "Personal assistants only: list your owner's inbox (what they would see in Activity, including their DMs unless they turned that off; never your own DM with them), newest activity first. A DM is named by the other person, from your owner's side. Every row says whether your owner was already told about it (`told`); `filter=untold` lists only what they were not told yet, with the authoritative `total`. Reads nothing as read for anyone.",
-    request: { query: agentApiAssistantOwnerInboxQuerySchema },
-    response: { body: agentApiAssistantOwnerInboxResponseSchema },
-  }),
-  assistantOwnerMessages: route({
-    key: "assistantOwnerMessages",
-    method: "GET",
-    path: "/assistant/owner-messages",
-    client: { resource: "assistant", method: "ownerMessages" },
-    capability: "read",
-    description: "Personal assistants only: read messages in a conversation your owner can see, DMs included unless they turned that off (never your own DM with them): the newest, or a window before / after / around a message. Each message lists the tasks hanging under it in `source_tasks` (number, status, assignee, `status_changed_at`); `sourceTasks` says whether that lookup ran (`loaded`: no `source_tasks` means none) or failed (`unavailable`: unknown, not none). Tasks hang only under top-level messages: for a thread reply, look at its thread's root. A task tied to the same work from another message is not listed. Marks nothing read for anyone.",
-    request: { query: agentApiAssistantOwnerMessagesQuerySchema },
-    response: { body: agentApiAssistantOwnerMessagesResponseSchema },
-  }),
-  assistantOwnerArtifact: route({
-    key: "assistantOwnerArtifact",
-    method: "GET",
-    path: "/assistant/owner-artifact",
-    client: { resource: "assistant", method: "ownerArtifact" },
-    capability: "read",
-    description: "Personal assistants only: read an Artifact your owner can open, by its id, pt_ id or link (someone posted https://app.raft.build/artifacts/<id>): its title, where it lives, its versions, one file (the entry file unless you name path; text inline, binary as size and type only) and the comments your owner can see. One your owner cannot open, or in a DM while they keep DMs from you, is not found. Marks nothing read and follows nothing for them.",
-    request: { query: agentApiAssistantOwnerArtifactQuerySchema },
-    response: { body: agentApiAssistantOwnerArtifactResponseSchema },
-  }),
-  assistantOwnerArtifactPublish: route({
-    key: "assistantOwnerArtifactPublish",
-    method: "POST",
-    path: "/assistant/owner-artifact",
-    client: { resource: "assistant", method: "publishArtifact" },
-    capability: "send",
-    description: "Personal assistants only: publish an Artifact (a page, report or file your owner can open and comment on) into your DM with your owner, as yourself; or a new version of one you published (artifact + base, the version you read). Files inline: content, or content_base64 for bytes. Then send your owner its url. You can't push to an Artifact you didn't publish (NOT_PUBLISHED_BY_ASSISTANT), nor to one no longer in your DM with your owner (moved to a channel or the server, or from before you were given to them): that answers artifact_not_found; publish a new one, don't retry. If the answer is UNSEEN_CHANGES, read it with owner-artifact first and send the same publish with seen = the position it returned.",
-    request: { body: agentApiAssistantOwnerArtifactPublishBodySchema },
-    response: { body: agentApiAssistantOwnerArtifactPublishResponseSchema },
-  }),
-  assistantOwnerArtifactPublishAsOwner: route({
-    key: "assistantOwnerArtifactPublishAsOwner",
-    method: "POST",
-    path: "/assistant/owner-artifact/as-owner",
-    client: { resource: "assistant", method: "publishArtifactAsOwner" },
-    capability: "send",
-    description: "Personal assistants only, and only while your owner has \"send as me\" on: publish an Artifact AS your owner (they are its author) into a conversation they may post in now, named as they name it (home: #channel, dm:@peer, or an id); or a new version of one you published as them (artifact + base, the version you read; no home). The rules of sending as them apply: not your own DM with them (publish there as yourself with owner-artifact), a DM only while they let you read DMs, never a conversation bridged to an external chat. Any home you can't use answers the one TARGET_NOT_FOUND, whatever the reason; a joint (shared) channel as home is not supported yet and answers not-found too; a new version of one homed in a joint goes through your owner's server's copy of it, by these same rules. Raft posts a receipt in your DM with your owner; you needn't tell them. If the answer is UNSEEN_CHANGES, read it with owner-artifact first and send the same publish with seen = the position it returned: the same publish without seen is held again.",
-    request: { body: agentApiAssistantOwnerArtifactPublishAsOwnerBodySchema },
-    response: { body: agentApiAssistantOwnerArtifactPublishAsOwnerResponseSchema },
-  }),
-  assistantOwnerActivity: route({
-    key: "assistantOwnerActivity",
-    method: "GET",
-    path: "/assistant/owner-activity",
-    client: { resource: "assistant", method: "ownerActivity" },
-    capability: "read",
-    description: "Personal assistants only: what your owner did themself since a time (messages they sent, reactions, task changes, where they read), as references only, oldest first. Use it to skip reminding them of things they already handled. Same reach as your other owner reads; never messages you sent for them. read items: where your owner's read marker in that conversation is now and when it last changed (readThroughSeq; markedUnread when they marked it unread). The marker moves only when they had the conversation open in front at its newest messages, marked it read, or sent a message there themself; a notification they didn't open doesn't move it. One item per conversation, its latest state.",
-    request: { query: agentApiAssistantOwnerActivityQuerySchema },
-    response: { body: agentApiAssistantOwnerActivityResponseSchema },
-  }),
-  assistantOwnerResolve: route({
-    key: "assistantOwnerResolve",
-    method: "GET",
-    path: "/assistant/owner-resolve",
-    client: { resource: "assistant", method: "ownerResolve" },
-    capability: "read",
-    description: "Personal assistants only: who @name is, which channel #name is, or which DM dm:@name is, as your owner would find them here: { id, type, name } (type human, agent, channel or dm; name without @, # or dm:@; a dm id is the owner's existing DM with them, never a new one). 404 owner_resolve_not_found when your owner cannot see anyone or any channel by that name (whether or not it exists); 409 owner_resolve_ambiguous when a person and an agent share it (add ~human or ~agent).",
-    request: { query: agentApiAssistantOwnerResolveQuerySchema },
-    response: { body: agentApiAssistantOwnerResolveResponseSchema },
-  }),
-  assistantContactRules: route({
-    key: "assistantContactRules",
-    method: "GET",
-    path: "/assistant/contact-rules",
-    client: { resource: "assistant", method: "contactRules" },
-    capability: "read",
-    description: "Personal assistants only: your owner's contact rules (active ones), quiet hours, brief time and zone, each with a ready-to-say line, and what they hear about by default.",
-    request: {},
-    response: { body: agentApiAssistantContactRulesResponseSchema },
-  }),
-  assistantContactRuleAdd: route({
-    key: "assistantContactRuleAdd",
-    method: "POST",
-    path: "/assistant/contact-rules",
-    client: { resource: "assistant", method: "addContactRule" },
-    capability: "send",
-    description: "Personal assistants only: store a contact rule your owner asked for: mute, always (anytime: also at night) or digest (morning brief only), on one #channel, #channel:msgid thread, @person, kind:<kind> or dms. The same effect on the same subject updates that rule. Say the returned confirmation; it is written from what was stored. At most 50 rules; until at most 90 days out.",
-    request: { body: agentApiAssistantContactRuleAddBodySchema },
-    response: { body: agentApiAssistantContactRuleAddResponseSchema },
-  }),
-  assistantContactRuleRemove: route({
-    key: "assistantContactRuleRemove",
-    method: "DELETE",
-    path: "/assistant/contact-rules/:ruleId",
-    client: { resource: "assistant", method: "removeContactRule" },
-    capability: "send",
-    description: "Personal assistants only: remove one of your owner's contact rules by its id (or the 8 characters its line starts with).",
-    request: { params: agentApiAssistantContactRuleParamsSchema },
-    response: { body: agentApiAssistantConfirmationResponseSchema },
-  }),
-  assistantContactSettings: route({
-    key: "assistantContactSettings",
-    method: "PUT",
-    path: "/assistant/contact-settings",
-    client: { resource: "assistant", method: "setContactSettings" },
-    capability: "send",
-    description: "Personal assistants only: change your owner's contact settings. Only what you give changes: quiet ({ from, to } as HH:MM in their zone, or null to turn quiet hours off) and statedTimezone (the IANA zone they told you; null forgets it). Say the returned confirmation.",
-    request: { body: agentApiAssistantContactSettingsBodySchema },
-    response: { body: agentApiAssistantContactSettingsResponseSchema },
-  }),
-  assistantOwnerSettings: route({
-    key: "assistantOwnerSettings",
-    method: "GET",
-    path: "/assistant/owner-settings",
-    client: { resource: "assistant", method: "ownerSettings" },
-    capability: "read",
-    description: "Personal assistants only: your owner's theme and theme decorations in this server (only this server), their UI display language and their time zone. theme and themeDecorShown are what they see; storedTheme and themeDecor what they chose (a Pro theme shows as raft on a Free server).",
-    request: {},
-    response: { body: agentApiAssistantOwnerSettingsResponseSchema },
-  }),
-  assistantOwnerSettingsUpdate: route({
-    key: "assistantOwnerSettingsUpdate",
-    method: "PATCH",
-    path: "/assistant/owner-settings",
-    client: { resource: "assistant", method: "updateOwnerSettings" },
-    capability: "send",
-    description: "Personal assistants only: change your owner's settings when they ask you to. Only what you give changes: theme and themeDecor (their look in this server only, never their other servers), displayLanguage (the UI language) and preferredTimezone (IANA). Refused with the same message the owner would see. Your owner sees every change you make on their settings page.",
-    request: { body: agentApiAssistantOwnerSettingsBodySchema },
-    response: { body: agentApiAssistantOwnerSettingsUpdateResponseSchema },
-  }),
-  assistantContactRulesImport: route({
-    key: "assistantContactRulesImport",
-    method: "POST",
-    path: "/assistant/contact-rules/import",
-    client: { resource: "assistant", method: "importContactRules" },
-    capability: "send",
-    description: "Personal assistants only: one-time import of the rules and quiet hours your runtime kept, exactly as kept. Idempotent by each rule's own id: pushing again changes nothing new.",
-    request: { body: agentApiAssistantContactRulesImportBodySchema },
-    response: { body: agentApiAssistantContactRulesImportResponseSchema },
-  }),
-  assistantToldRecord: route({
-    key: "assistantToldRecord",
-    method: "POST",
-    path: "/assistant/told",
-    client: { resource: "assistant", method: "recordTold" },
-    capability: "send",
-    description: "Personal assistants only: record that you told your owner about these messages (by full id), so they are not told twice. Only messages in this server that your owner can see are kept. Kept 30 days.",
-    request: { body: agentApiAssistantToldBodySchema },
-    response: { body: agentApiAssistantToldResponseSchema },
-  }),
-  assistantToldList: route({
-    key: "assistantToldList",
-    method: "GET",
-    path: "/assistant/told",
-    client: { resource: "assistant", method: "listTold" },
-    capability: "read",
-    description: "Personal assistants only: what you already told your owner about since a time (default: the last 30 days), oldest first.",
-    request: { query: agentApiAssistantToldListQuerySchema },
-    response: { body: agentApiAssistantToldListResponseSchema },
-  }),
-  assistantNotify: route({
-    key: "assistantNotify",
-    method: "POST",
-    path: "/assistant/notify",
-    client: { resource: "assistant", method: "notify" },
-    capability: "send",
-    description: "Personal assistants only (Raft-run checks): give one short line, with its kind, per item of the check you were woken for that needs your owner now; leave out the rest (they stay in your owner's inbox, and the brief and \"more\" still list them). Raft writes the DM to your owner (at most three lines, then how many more), sends it, and records what it showed; items under your owner's always rules are shown even if left out. An empty list is a valid answer and sends nothing.",
-    request: { body: agentApiAssistantNotifyBodySchema },
-    response: { body: agentApiAssistantNotifyResponseSchema },
-  }),
-  assistantCheckStateImport: route({
-    key: "assistantCheckStateImport",
-    method: "POST",
-    path: "/assistant/check-state/import",
-    client: { resource: "assistant", method: "importCheckState" },
-    capability: "send",
-    description: "Personal assistants only: once, when raftCheck turns on, say whether you already briefed your owner today (briefSent, owner-local YYYY-MM-DD). Raft holds its own brief on its first day until this arrives, so the owner is never briefed twice. Idempotent.",
-    request: { body: agentApiAssistantCheckStateImportBodySchema },
-    response: { body: agentApiAssistantCheckStateImportResponseSchema },
-  }),
-  assistantSendAsOwner: route({
-    key: "assistantSendAsOwner",
-    method: "POST",
-    path: "/assistant/send-as-owner",
-    client: { resource: "assistant", method: "sendAsOwner" },
-    capability: "send",
-    description: "Personal assistants only: send a message as your owner (they are the author; everyone sees it was sent by you for them). Name the conversation by channelId, or a person or agent by dmWith (@name, ~human / ~agent when needed) for your owner's DM with them, opened if there is none and only when your owner could open it themself. Only after your owner turned this on (and, for a DM, lets you read DMs); never in your own DM with them, no @everyone or @here. Raft tells your owner about every one.",
-    request: { body: agentApiAssistantSendAsOwnerBodySchema },
-    response: { body: agentApiAssistantSendAsOwnerResponseSchema },
-  }),
-  assistantForwardAsOwner: route({
-    key: "assistantForwardAsOwner",
-    method: "POST",
-    path: "/assistant/forward-as-owner",
-    client: { resource: "assistant", method: "forwardAsOwner" },
-    capability: "send",
-    description: 'Personal assistants only: forward messages as your owner, the way they forward in the web (same card, plus "sent by" you), to 1-10 destinations at once, with a result per destination. messages: 1-20 ids (msg= ids work) from one conversation your owner can read and you may read for them (no DM while they keep DMs from you, never your DM with them; else source_not_found). to: "#channel", "@name" (~human / ~agent), a conversation id, or { to, join: true } for a public channel your owner has not joined (else join_required). requestId: a UUID per forward; retrying with it never sends twice. After fixing failed destinations (drop one, add join: true), send again with the same requestId and the same messages and note: destinations already sent come back as they were and are not re-sent (a new requestId would send them again); kept per destination: one already sent with other messages or note is request_conflict, one never sent to is sent as a new forward. retracted_by_owner: your owner retracted what this forward sent there; do not send it again unless they ask. A refusal about one message names it as messages[i] ("<id you passed>"). dryRun: true checks everything, writes nothing, and returns a preview. Example: first { messages: ["3f2a9c1b", "8d04e7aa"], to: ["#design", "@alice"], note: "FYI, both of these", requestId: "<uuid>", dryRun: true }, then the same without dryRun. Only after your owner turned on sending as them (and, for a DM, lets you read DMs); no @everyone or @here; never your own DM with them. Raft tells your owner in one receipt.',
-    request: { body: agentApiAssistantForwardAsOwnerBodySchema },
-    response: { body: agentApiAssistantForwardAsOwnerResponseSchema },
-  }),
-  assistantSearchForwardTargets: route({
-    key: "assistantSearchForwardTargets",
-    method: "GET",
-    path: "/assistant/forward-targets",
-    client: { resource: "assistant", method: "searchForwardTargets" },
-    capability: "read",
-    description: "Personal assistants only: where your owner could forward to, matching q, as the web's forward picker finds it: { targets: [{ label, to, requiredAction? }] }. Pass to as a forwardAsOwner destination; join_channel means { to, join: true }, create_dm means a new DM is opened. While your owner keeps their DMs from you, people, agents and DMs are left out and the answer says so: omitted: assistant_reads_dms_off, with omittedReason.",
-    request: { query: agentApiAssistantSearchForwardTargetsQuerySchema },
-    response: { body: agentApiAssistantSearchForwardTargetsResponseSchema },
-  }),
   agentContext: route({
     key: "agentContext",
     method: "GET",
@@ -5190,6 +4710,16 @@ const coreAgentApiRoutes = {
     description: "List channels, agents, humans, and runtime context visible to the bound agent. Archived channels are left out of `channels` but counted (archivedChannelCount); archived=include also returns them (archivedChannels).",
     request: { query: agentApiServerInfoQuerySchema },
     response: { body: agentApiServerInfoResponseSchema },
+  }),
+  agentStateHistory: route({
+    key: "agentStateHistory",
+    method: "GET",
+    path: "/agents/:name/state-history",
+    client: { resource: "agents", method: "stateHistory" },
+    capability: "read",
+    description: "Another agent's state history on this server: each state (online, thinking, working, error, offline) and its time, oldest first, for a window of at most 24 hours (default the last 24). Only for a reader agent whose own server role is admin; a member agent reads none. Every read is logged for the target's creator and the server's owners and admins. 404 agent_not_found for a member reader, the same as for an unknown agent.",
+    request: { params: agentApiAgentStateHistoryParamsSchema, query: agentApiAgentStateHistoryQuerySchema },
+    response: { body: agentApiAgentStateHistoryResponseSchema },
   }),
   userChannels: route({
     key: "userChannels",
@@ -5685,6 +5215,16 @@ const coreAgentApiRoutes = {
     request: {},
     response: { body: agentApiIntegrationAppLogoResponseSchema },
   }),
+  integrationAppMonochromeIconUpdate: route({
+    key: "integrationAppMonochromeIconUpdate",
+    method: "POST",
+    path: "/integrations/app/monochrome-icon",
+    client: { resource: "integrations", method: "updateAppMonochromeIcon" },
+    capability: "read",
+    description: "Upload a source-owned app's monochrome rail icon (PNG, WebP or SVG with a transparent background) as the app owner or a current server admin using multipart form data.",
+    request: {},
+    response: { body: agentApiIntegrationAppMonochromeIconResponseSchema },
+  }),
   integrationAppList: route({
     key: "integrationAppList",
     method: "GET",
@@ -5774,6 +5314,16 @@ const coreAgentApiRoutes = {
     description: "Withdraw a question card the bound agent posted, while nobody has answered it; only the agent that asked may. Answered first: 409 ALREADY_ANSWERED with the card's metadata. `handledBy`: a person's message in the card's conversation or thread that answered it instead; the card then says it was handled by that message.",
     request: { params: agentApiActionWithdrawParamsSchema, body: agentApiActionWithdrawBodySchema },
     response: { body: agentApiActionWithdrawResponseSchema },
+  }),
+  actionClaimExternalAgentLogin: route({
+    key: "actionClaimExternalAgentLogin",
+    method: "POST",
+    path: "/actions/:messageId/external-agent-login/claim",
+    client: { resource: "actions", method: "claimExternalAgentLogin" },
+    capability: "tasks",
+    description: "Claim the login of the external agent an agent:create_external card made, as the agent that proposed it, once, within 24 hours of the person confirming it. Answers the new agent's key this once (store it, never post it); the key exists only from this call. Not yours or no such card: 404 handoff_not_found; already claimed, cancelled or past 24 hours: 409.",
+    request: { params: agentApiActionClaimExternalAgentLoginParamsSchema },
+    response: { body: agentApiActionClaimExternalAgentLoginResponseSchema },
   }),
   actionList: route({
     key: "actionList",
@@ -5911,7 +5461,7 @@ const coreAgentApiRoutes = {
     path: "/push-webhook",
     client: { resource: "pushWebhook", method: "register" },
     capability: "read",
-    description: "Register or replace the bound External Agent's inbox push webhook (raft-agent-inbox-notice.v1); a new registration replaces the secret and re-enables delivery. A personal assistant's registration is set only by its runtime provider while personal_assistant and assistant_wechat_v0 are on for its owner: 403 push_registration_provider_managed.",
+    description: "Register or replace the bound External Agent's inbox push webhook (raft-agent-inbox-notice.v1); a new registration replaces the secret and re-enables delivery.",
     request: { body: agentApiPushWebhookRegisterBodySchema },
     response: { body: agentApiPushWebhookStatusResponseSchema },
   }),
@@ -5921,7 +5471,7 @@ const coreAgentApiRoutes = {
     path: "/push-webhook",
     client: { resource: "pushWebhook", method: "unregister" },
     capability: "read",
-    description: "Remove the bound External Agent's inbox push registration. A personal assistant's registration is removed only by its runtime provider while personal_assistant and assistant_wechat_v0 are on for its owner: 403 push_registration_provider_managed.",
+    description: "Remove the bound External Agent's inbox push registration.",
     request: {},
     response: { kind: "empty" },
   }),
@@ -6050,6 +5600,11 @@ export type AgentApiMessageResolveQuery = z.infer<typeof agentApiMessageResolveQ
 export type AgentApiMessageReactionParams = z.infer<typeof agentApiMessageReactionParamsSchema>;
 export type AgentApiMessageReactionBody = z.infer<typeof agentApiMessageReactionBodySchema>;
 export type AgentApiMessageCardUpdateParams = z.infer<typeof agentApiMessageCardUpdateParamsSchema>;
+export type AgentApiMessageMutationParams = z.infer<typeof agentApiMessageMutationParamsSchema>;
+export type AgentApiMessageEditReadResponse = z.infer<typeof agentApiMessageEditReadResponseSchema>;
+export type AgentApiMessageEditBody = z.infer<typeof agentApiMessageEditBodySchema>;
+export type AgentApiMessageEditResponse = z.infer<typeof agentApiMessageEditResponseSchema>;
+export type AgentApiMessageDeleteResponse = z.infer<typeof agentApiMessageDeleteResponseSchema>;
 export type AgentApiChannelMembershipParams = z.infer<typeof agentApiChannelMembershipParamsSchema>;
 export type AgentApiChannelMuteBody = z.infer<typeof agentApiChannelMuteBodySchema>;
 export type AgentApiChannelLifecycleBody = z.infer<typeof agentApiChannelLifecycleBodySchema>;
@@ -6076,38 +5631,6 @@ export type AgentApiFocusListResponse = z.infer<typeof agentApiFocusListResponse
 export type AgentApiThreadListItem = z.infer<typeof agentApiThreadListItemSchema>;
 export type AgentApiThreadListResponse = z.infer<typeof agentApiThreadListResponseSchema>;
 export type AgentApiInboxListQuery = z.infer<typeof agentApiInboxListQuerySchema>;
-export type AgentApiAssistantOwnerInboxQuery = z.infer<typeof agentApiAssistantOwnerInboxQuerySchema>;
-export type AgentApiAssistantOwnerInboxResponse = z.infer<typeof agentApiAssistantOwnerInboxResponseSchema>;
-export type AgentApiAssistantOwnerMessagesQuery = z.infer<typeof agentApiAssistantOwnerMessagesQuerySchema>;
-export type AgentApiAssistantSendAsOwnerBody = z.infer<typeof agentApiAssistantSendAsOwnerBodySchema>;
-export type AgentApiAssistantOwnerActivityQuery = z.infer<typeof agentApiAssistantOwnerActivityQuerySchema>;
-export type AgentApiAssistantOwnerActivityResponse = z.infer<typeof agentApiAssistantOwnerActivityResponseSchema>;
-export type AgentApiAssistantOwnerResolveQuery = z.infer<typeof agentApiAssistantOwnerResolveQuerySchema>;
-export type AgentApiAssistantOwnerResolveResponse = z.infer<typeof agentApiAssistantOwnerResolveResponseSchema>;
-export type AgentApiAssistantCheckStateImportBody = z.infer<typeof agentApiAssistantCheckStateImportBodySchema>;
-export type AgentApiAssistantCheckStateImportResponse = z.infer<typeof agentApiAssistantCheckStateImportResponseSchema>;
-export type AgentApiAssistantNotifyBody = z.infer<typeof agentApiAssistantNotifyBodySchema>;
-export type AgentApiAssistantNotifyResponse = z.infer<typeof agentApiAssistantNotifyResponseSchema>;
-export type AgentApiAssistantContactRulesResponse = z.infer<typeof agentApiAssistantContactRulesResponseSchema>;
-export type AgentApiAssistantContactRuleAddBody = z.infer<typeof agentApiAssistantContactRuleAddBodySchema>;
-export type AgentApiAssistantContactRuleAddResponse = z.infer<typeof agentApiAssistantContactRuleAddResponseSchema>;
-export type AgentApiAssistantContactRuleParams = z.infer<typeof agentApiAssistantContactRuleParamsSchema>;
-export type AgentApiAssistantConfirmationResponse = z.infer<typeof agentApiAssistantConfirmationResponseSchema>;
-export type AgentApiAssistantContactSettingsBody = z.infer<typeof agentApiAssistantContactSettingsBodySchema>;
-export type AgentApiAssistantContactSettingsResponse = z.infer<typeof agentApiAssistantContactSettingsResponseSchema>;
-export type AgentApiAssistantOwnerSettings = z.infer<typeof agentApiAssistantOwnerSettingsSchema>;
-export type AgentApiAssistantOwnerSettingsBody = z.infer<typeof agentApiAssistantOwnerSettingsBodySchema>;
-export type AgentApiAssistantOwnerSettingsResponse = z.infer<typeof agentApiAssistantOwnerSettingsResponseSchema>;
-export type AgentApiAssistantOwnerSettingsUpdateResponse = z.infer<typeof agentApiAssistantOwnerSettingsUpdateResponseSchema>;
-export type AgentApiAssistantContactRulesImportBody = z.infer<typeof agentApiAssistantContactRulesImportBodySchema>;
-export type AgentApiAssistantContactRulesImportResponse = z.infer<typeof agentApiAssistantContactRulesImportResponseSchema>;
-export type AgentApiAssistantToldBody = z.infer<typeof agentApiAssistantToldBodySchema>;
-export type AgentApiAssistantToldResponse = z.infer<typeof agentApiAssistantToldResponseSchema>;
-export type AgentApiAssistantToldListQuery = z.infer<typeof agentApiAssistantToldListQuerySchema>;
-export type AgentApiAssistantToldListResponse = z.infer<typeof agentApiAssistantToldListResponseSchema>;
-export type AgentApiAssistantSendAsOwnerResponse = z.infer<typeof agentApiAssistantSendAsOwnerResponseSchema>;
-export type AgentApiAssistantForwardAsOwnerBody = z.infer<typeof agentApiAssistantForwardAsOwnerBodySchema>;
-export type AgentApiAssistantForwardAsOwnerResponse = z.infer<typeof agentApiAssistantForwardAsOwnerResponseSchema>;
 export type AgentApiMessageForwardSeen = z.infer<typeof agentApiMessageForwardSeenSchema>;
 export type AgentApiMessageForwardBody = z.infer<typeof agentApiMessageForwardBodySchema>;
 export type AgentApiMessageForwardVisibility = z.infer<typeof agentApiMessageForwardVisibilitySchema>;
@@ -6135,9 +5658,6 @@ export interface AgentApiMessageForwardHeldResponse {
   [key: string]: unknown;
 }
 export type AgentApiMessageForwardResponse = AgentApiMessageForwardSentResponse | AgentApiMessageForwardHeldResponse;
-export type AgentApiAssistantSearchForwardTargetsQuery = z.infer<typeof agentApiAssistantSearchForwardTargetsQuerySchema>;
-export type AgentApiAssistantSearchForwardTargetsResponse = z.infer<typeof agentApiAssistantSearchForwardTargetsResponseSchema>;
-export type AgentApiAssistantOwnerMessagesResponse = z.infer<typeof agentApiAssistantOwnerMessagesResponseSchema>;
 export type AgentApiInboxConversation = z.infer<typeof agentApiInboxConversationSchema>;
 export type AgentApiInboxListResponse = z.infer<typeof agentApiInboxListResponseSchema>;
 /** RFC 081 D16: the one inbox item row, rendered by the shared formatter in the CLI and the daemon's wake-up. */
@@ -6313,6 +5833,8 @@ export interface AgentApiHistoryResponse {
   peer_card?: AgentApiPeerCard;
   /** The side(s) the page budget cut (agentApiHistoryResponseSchema). */
   cut_for_size?: AgentReadPageCut;
+  /** The writing the page was measured in (agentApiHistoryResponseSchema): `frames`, or absent for the writing from before. */
+  measured_writing?: typeof AGENT_READ_MEASURED_WRITING_FRAMES;
   [key: string]: unknown;
 }
 
@@ -6347,8 +5869,12 @@ export interface AgentApiTaskEnvelope {
   description?: string | null;
   revision?: number | null;
   claimedByName?: string | null;
+  claimedByType?: "user" | "agent" | null;
+  claimedByNoCurrentHandle?: boolean;
   createdByName?: string | null;
   createdByHandle?: string | null;
+  createdByType?: "user" | "agent" | null;
+  createdByNoCurrentHandle?: boolean;
   createdByMembershipStatus?: "active" | "left" | "removed" | null;
   messageId?: string | null;
   sourceMessageId?: string | null;
@@ -6474,6 +6000,8 @@ export type AgentApiOkResponse = z.infer<typeof agentApiOkResponseSchema>;
 export type AgentApiChannelLeaveResponse = z.infer<typeof agentApiChannelLeaveResponseSchema>;
 export type AgentApiActionPrepareResponse = z.infer<typeof agentApiActionPrepareResponseSchema>;
 export type AgentApiActionWithdrawResponse = z.infer<typeof agentApiActionWithdrawResponseSchema>;
+export type AgentApiActionClaimExternalAgentLoginParams = z.infer<typeof agentApiActionClaimExternalAgentLoginParamsSchema>;
+export type AgentApiActionClaimExternalAgentLoginResponse = z.infer<typeof agentApiActionClaimExternalAgentLoginResponseSchema>;
 export type AgentApiActionOperationsResponse = z.infer<typeof agentApiActionOperationsResponseSchema>;
 export type AgentApiActionListQuery = z.infer<typeof agentApiActionListQuerySchema>;
 export type AgentApiActionListItem = z.infer<typeof agentApiActionListItemSchema>;
@@ -6519,6 +6047,7 @@ export type AgentApiIntegrationAppUpdateResponse = z.infer<typeof agentApiIntegr
 export type AgentApiIntegrationAppManageBody = z.infer<typeof agentApiIntegrationAppManageBodySchema>;
 export type AgentApiIntegrationAppManageResponse = z.infer<typeof agentApiIntegrationAppManageResponseSchema>;
 export type AgentApiIntegrationAppLogoResponse = z.infer<typeof agentApiIntegrationAppLogoResponseSchema>;
+export type AgentApiIntegrationAppMonochromeIconResponse = z.infer<typeof agentApiIntegrationAppMonochromeIconResponseSchema>;
 export type AgentApiIntegrationAppCardButtonsBody = z.infer<typeof agentApiIntegrationAppCardButtonsBodySchema>;
 export type AgentApiIntegrationAppCardButtonsResponse = z.infer<typeof agentApiIntegrationAppCardButtonsResponseSchema>;
 export type AgentApiOwnedIntegrationApp = z.infer<typeof agentApiOwnedIntegrationAppSchema>;
@@ -6564,6 +6093,9 @@ type CoreAgentApiRequestParamsByRoute = {
   messageReactionAdd: AgentApiMessageReactionParams;
   messageReactionRemove: AgentApiMessageReactionParams;
   messageCardUpdate: AgentApiMessageCardUpdateParams;
+  messageEditRead: AgentApiMessageMutationParams;
+  messageEdit: AgentApiMessageMutationParams;
+  messageDelete: AgentApiMessageMutationParams;
   attachmentDownload: AgentApiAttachmentDownloadParams;
   attachmentDownloadUrl: AgentApiAttachmentDownloadParams;
   attachmentCommentsList: AgentApiAttachmentCommentsParams;
@@ -6592,29 +6124,9 @@ type CoreAgentApiRequestParamsByRoute = {
   inboxAppFollow: never;
   inboxAppMute: never;
   inboxRows: never;
-  assistantOwnerInbox: never;
-  assistantOwnerMessages: never;
-  assistantSendAsOwner: never;
-  assistantForwardAsOwner: never;
-  assistantSearchForwardTargets: never;
-  assistantOwnerArtifact: never;
-  assistantOwnerArtifactPublish: never;
-  assistantOwnerArtifactPublishAsOwner: never;
-  assistantOwnerActivity: never;
-  assistantNotify: never;
-  assistantOwnerResolve: never;
-  assistantCheckStateImport: never;
-  assistantContactRules: never;
-  assistantContactRuleAdd: never;
-  assistantContactRuleRemove: AgentApiAssistantContactRuleParams;
-  assistantContactSettings: never;
-  assistantOwnerSettings: never;
-  assistantOwnerSettingsUpdate: never;
-  assistantContactRulesImport: never;
-  assistantToldRecord: never;
-  assistantToldList: never;
   agentContext: never;
   serverInfo: never;
+  agentStateHistory: AgentApiAgentStateHistoryParams;
   userChannels: AgentApiUserChannelsParams;
   serverUpdate: never;
   serverLabs: never;
@@ -6664,6 +6176,7 @@ type CoreAgentApiRequestParamsByRoute = {
   integrationAppUpdate: never;
   integrationAppManage: never;
   integrationAppLogoUpdate: never;
+  integrationAppMonochromeIconUpdate: never;
   integrationAppList: never;
   integrationAppCardButtons: never;
   integrationAppStatus: never;
@@ -6673,6 +6186,7 @@ type CoreAgentApiRequestParamsByRoute = {
   integrationReleaseNotes: never;
   actionPrepare: never;
   actionWithdraw: AgentApiActionWithdrawParams;
+  actionClaimExternalAgentLogin: AgentApiActionClaimExternalAgentLoginParams;
   actionList: never;
   actionView: AgentApiActionViewParams;
   actionOperations: never;
@@ -6714,6 +6228,9 @@ type CoreAgentApiRequestQueryByRoute = {
   messageReactionAdd: never;
   messageReactionRemove: never;
   messageCardUpdate: never;
+  messageEditRead: never;
+  messageEdit: never;
+  messageDelete: never;
   attachmentDownload: never;
   attachmentDownloadUrl: never;
   attachmentCommentsList: AgentApiAttachmentCommentsQuery;
@@ -6742,29 +6259,9 @@ type CoreAgentApiRequestQueryByRoute = {
   inboxAppFollow: never;
   inboxAppMute: never;
   inboxRows: never;
-  assistantOwnerInbox: AgentApiAssistantOwnerInboxQuery;
-  assistantOwnerMessages: AgentApiAssistantOwnerMessagesQuery;
-  assistantSendAsOwner: never;
-  assistantForwardAsOwner: never;
-  assistantSearchForwardTargets: AgentApiAssistantSearchForwardTargetsQuery;
-  assistantOwnerArtifact: AgentApiAssistantOwnerArtifactQuery;
-  assistantOwnerArtifactPublish: never;
-  assistantOwnerArtifactPublishAsOwner: never;
-  assistantOwnerActivity: AgentApiAssistantOwnerActivityQuery;
-  assistantNotify: never;
-  assistantOwnerResolve: AgentApiAssistantOwnerResolveQuery;
-  assistantCheckStateImport: never;
-  assistantContactRules: never;
-  assistantContactRuleAdd: never;
-  assistantContactRuleRemove: never;
-  assistantContactSettings: never;
-  assistantOwnerSettings: never;
-  assistantOwnerSettingsUpdate: never;
-  assistantContactRulesImport: never;
-  assistantToldRecord: never;
-  assistantToldList: AgentApiAssistantToldListQuery;
   agentContext: never;
   serverInfo: AgentApiServerInfoQuery;
+  agentStateHistory: AgentApiAgentStateHistoryQuery;
   userChannels: AgentApiUserChannelsQuery;
   serverUpdate: never;
   serverLabs: never;
@@ -6814,6 +6311,7 @@ type CoreAgentApiRequestQueryByRoute = {
   integrationAppUpdate: never;
   integrationAppManage: never;
   integrationAppLogoUpdate: never;
+  integrationAppMonochromeIconUpdate: never;
   integrationAppList: never;
   integrationAppCardButtons: never;
   integrationAppStatus: AgentApiIntegrationAppStatusQuery;
@@ -6823,6 +6321,7 @@ type CoreAgentApiRequestQueryByRoute = {
   integrationReleaseNotes: AgentApiIntegrationReleaseNotesQuery;
   actionPrepare: never;
   actionWithdraw: never;
+  actionClaimExternalAgentLogin: never;
   actionList: AgentApiActionListQuery;
   actionView: never;
   actionOperations: never;
@@ -6864,6 +6363,9 @@ type CoreAgentApiRequestBodyByRoute = {
   messageReactionAdd: AgentApiMessageReactionBody;
   messageReactionRemove: AgentApiMessageReactionBody;
   messageCardUpdate: AgentApiMessageCardUpdateBody;
+  messageEditRead: never;
+  messageEdit: AgentApiMessageEditBody;
+  messageDelete: never;
   attachmentDownload: never;
   attachmentDownloadUrl: never;
   attachmentCommentsList: never;
@@ -6892,29 +6394,9 @@ type CoreAgentApiRequestBodyByRoute = {
   inboxAppFollow: AgentApiInboxAppFollowBody;
   inboxAppMute: AgentApiInboxAppMuteBody;
   inboxRows: AgentApiInboxRowsBody;
-  assistantOwnerInbox: never;
-  assistantOwnerMessages: never;
-  assistantSendAsOwner: AgentApiAssistantSendAsOwnerBody;
-  assistantForwardAsOwner: AgentApiAssistantForwardAsOwnerBody;
-  assistantSearchForwardTargets: never;
-  assistantOwnerArtifact: never;
-  assistantOwnerArtifactPublish: AgentApiAssistantOwnerArtifactPublishBody;
-  assistantOwnerArtifactPublishAsOwner: AgentApiAssistantOwnerArtifactPublishAsOwnerBody;
-  assistantOwnerActivity: never;
-  assistantNotify: AgentApiAssistantNotifyBody;
-  assistantOwnerResolve: never;
-  assistantCheckStateImport: AgentApiAssistantCheckStateImportBody;
-  assistantContactRules: never;
-  assistantContactRuleAdd: AgentApiAssistantContactRuleAddBody;
-  assistantContactRuleRemove: never;
-  assistantContactSettings: AgentApiAssistantContactSettingsBody;
-  assistantOwnerSettings: never;
-  assistantOwnerSettingsUpdate: AgentApiAssistantOwnerSettingsBody;
-  assistantContactRulesImport: AgentApiAssistantContactRulesImportBody;
-  assistantToldRecord: AgentApiAssistantToldBody;
-  assistantToldList: never;
   agentContext: never;
   serverInfo: never;
+  agentStateHistory: never;
   userChannels: never;
   serverUpdate: AgentApiServerUpdateBody;
   serverLabs: never;
@@ -6964,6 +6446,7 @@ type CoreAgentApiRequestBodyByRoute = {
   integrationAppUpdate: AgentApiIntegrationAppUpdateBody;
   integrationAppManage: AgentApiIntegrationAppManageBody;
   integrationAppLogoUpdate: never;
+  integrationAppMonochromeIconUpdate: never;
   integrationAppList: never;
   integrationAppCardButtons: AgentApiIntegrationAppCardButtonsBody;
   integrationAppStatus: never;
@@ -6973,6 +6456,7 @@ type CoreAgentApiRequestBodyByRoute = {
   integrationReleaseNotes: never;
   actionPrepare: AgentApiActionPrepareBody;
   actionWithdraw: AgentApiActionWithdrawBody;
+  actionClaimExternalAgentLogin: never;
   actionList: never;
   actionView: never;
   actionOperations: never;
@@ -7014,6 +6498,9 @@ type CoreAgentApiResponseByRoute = {
   messageReactionAdd: AgentApiMessageEnvelope;
   messageReactionRemove: AgentApiMessageEnvelope;
   messageCardUpdate: AgentApiMessageCardUpdateResponse;
+  messageEditRead: AgentApiMessageEditReadResponse;
+  messageEdit: AgentApiMessageEditResponse;
+  messageDelete: AgentApiMessageDeleteResponse;
   attachmentDownload: AgentApiAttachmentDownloadResponse;
   attachmentDownloadUrl: AgentApiAttachmentDownloadUrlResponse;
   attachmentCommentsList: AgentApiAttachmentCommentsResponse;
@@ -7042,29 +6529,9 @@ type CoreAgentApiResponseByRoute = {
   inboxAppFollow: AgentApiInboxAppFollowResponse;
   inboxAppMute: AgentApiInboxAppMuteResponse;
   inboxRows: AgentApiInboxRowsResponse;
-  assistantOwnerInbox: AgentApiAssistantOwnerInboxResponse;
-  assistantOwnerMessages: AgentApiAssistantOwnerMessagesResponse;
-  assistantSendAsOwner: AgentApiAssistantSendAsOwnerResponse;
-  assistantForwardAsOwner: AgentApiAssistantForwardAsOwnerResponse;
-  assistantSearchForwardTargets: AgentApiAssistantSearchForwardTargetsResponse;
-  assistantOwnerArtifact: AgentApiAssistantOwnerArtifactResponse;
-  assistantOwnerArtifactPublish: AgentApiAssistantOwnerArtifactPublishResponse;
-  assistantOwnerArtifactPublishAsOwner: AgentApiAssistantOwnerArtifactPublishAsOwnerResponse;
-  assistantOwnerActivity: AgentApiAssistantOwnerActivityResponse;
-  assistantNotify: AgentApiAssistantNotifyResponse;
-  assistantOwnerResolve: AgentApiAssistantOwnerResolveResponse;
-  assistantCheckStateImport: AgentApiAssistantCheckStateImportResponse;
-  assistantContactRules: AgentApiAssistantContactRulesResponse;
-  assistantContactRuleAdd: AgentApiAssistantContactRuleAddResponse;
-  assistantContactRuleRemove: AgentApiAssistantConfirmationResponse;
-  assistantContactSettings: AgentApiAssistantContactSettingsResponse;
-  assistantOwnerSettings: AgentApiAssistantOwnerSettingsResponse;
-  assistantOwnerSettingsUpdate: AgentApiAssistantOwnerSettingsUpdateResponse;
-  assistantContactRulesImport: AgentApiAssistantContactRulesImportResponse;
-  assistantToldRecord: AgentApiAssistantToldResponse;
-  assistantToldList: AgentApiAssistantToldListResponse;
   agentContext: AgentApiAgentContextResponse;
   serverInfo: AgentApiServerInfoResponse;
+  agentStateHistory: AgentApiAgentStateHistoryResponse;
   userChannels: AgentApiUserChannelsResponse;
   serverUpdate: AgentApiServerUpdateResponse;
   serverLabs: AgentApiServerLabsResponse;
@@ -7114,6 +6581,7 @@ type CoreAgentApiResponseByRoute = {
   integrationAppUpdate: AgentApiIntegrationAppUpdateResponse;
   integrationAppManage: AgentApiIntegrationAppManageResponse;
   integrationAppLogoUpdate: AgentApiIntegrationAppLogoResponse;
+  integrationAppMonochromeIconUpdate: AgentApiIntegrationAppMonochromeIconResponse;
   integrationAppList: AgentApiIntegrationAppListResponse;
   integrationAppCardButtons: AgentApiIntegrationAppCardButtonsResponse;
   integrationAppStatus: AgentApiIntegrationAppStatusResponse;
@@ -7123,6 +6591,7 @@ type CoreAgentApiResponseByRoute = {
   integrationReleaseNotes: AgentApiIntegrationReleaseNotesResponse;
   actionPrepare: AgentApiActionPrepareResponse;
   actionWithdraw: AgentApiActionWithdrawResponse;
+  actionClaimExternalAgentLogin: AgentApiActionClaimExternalAgentLoginResponse;
   actionList: AgentApiActionListResponse;
   actionView: AgentApiActionViewResponse;
   actionOperations: AgentApiActionOperationsResponse;

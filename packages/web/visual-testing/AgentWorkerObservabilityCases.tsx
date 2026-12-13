@@ -66,12 +66,16 @@ const VIEW: AgentWorkersView = {
   receivedAtMs: NOW - 5_000,
   stale: false,
   nowMs: NOW,
+  omitted: 0,
   markStopped: ignore,
   refresh: async () => {},
+  // What the daemon saw (PR 5): w1 and w3 from a daemon that reports it (w3 past its no-output threshold: the
+  // warning mark), w2 from one that does not (no line); w1's Output, the Computer and w1's Process in the live timeline's facts.
+  computer: { cores: 4, load1: 7.8 },
   workers: [
-    { agentId: "visual-wo-kirby", worker: "w1", object: "#eng:#7", objectKind: "task", model: "claude-opus-5-5", since: "2026-11-25T10:00:00.000Z", state: "running", launchId: "worker-w1-visual", doing: "tool", tool: "Bash", lastEventAt: "2026-11-25T10:00:00.000Z", inToolForMs: 12 * 60_000 },
+    { agentId: "visual-wo-kirby", worker: "w1", object: "#eng:#7", objectKind: "task", model: "claude-opus-5-5", since: "2026-11-25T10:00:00.000Z", state: "running", launchId: "worker-w1-visual", doing: "tool", tool: "Bash", lastEventAt: "2026-11-25T10:00:00.000Z", inToolForMs: 12 * 60_000, turnStartedAt: "2026-11-25T09:59:00.000Z", lastOutputAt: "2026-11-25T10:11:00.000Z", outputKind: "commit", noOutputForMs: 60_000, noOutputAfterMs: 20 * 60_000, cpuPct: 95, rssBytes: 1_503_238_554 },
     { agentId: "visual-wo-kirby", worker: "w2", object: "#ops:5be3e1aa", objectKind: "thread", model: "claude-opus-5-5", since: "2026-11-25T09:40:00.000Z", state: "running", launchId: "worker-w2-visual", doing: "model", lastEventAt: "2026-11-25T10:09:00.000Z", oldestWaitingAt: "2026-11-25T10:07:00.000Z", waitingFrom: "alice" },
-    { agentId: "visual-wo-kirby", worker: "w3", object: "#eng:#9", objectKind: "task", since: "2026-11-25T09:30:00.000Z", state: "running", launchId: "worker-w3-visual", doing: "model", lastEventAt: "2026-11-25T09:58:00.000Z", stalled: true },
+    { agentId: "visual-wo-kirby", worker: "w3", object: "#eng:#9", objectKind: "task", since: "2026-11-25T09:30:00.000Z", state: "running", launchId: "worker-w3-visual", doing: "model", lastEventAt: "2026-11-25T09:58:00.000Z", stalled: true, turnStartedAt: "2026-11-25T09:35:00.000Z", lastOutputAt: "2026-11-25T09:47:00.000Z", outputKind: "files", noOutputForMs: 25 * 60_000, noOutputAfterMs: 20 * 60_000, cpuPct: 3, steps: [{ tool: "Read", at: "2026-11-25T09:58:00.000Z" }] },
   ],
 };
 
@@ -195,7 +199,10 @@ const TIMELINE_EVENTS = [
   event(8, "handed_to_parent", "2026-11-25T10:07:00.000Z", { messageId: "visual-msg-3", reason: "overdue", waitedMs: 120_000 }),
   event(9, "turn_started", "2026-11-25T10:08:00.000Z", { turn: 2, inputs: [] }),
 ];
-const TIMELINE_LIVE: WorkerTimelineResponse = { launchId: "worker-w1-visual", events: TIMELINE_EVENTS };
+const TIMELINE_LIVE: WorkerTimelineResponse = { launchId: "worker-w1-visual", events: [
+  ...TIMELINE_EVENTS,
+  event(10, "no_output", "2026-11-25T10:11:00.000Z", { sinceAt: "2026-11-25T09:51:00.000Z", lastActionAt: "2026-11-25T10:10:40.000Z", doing: "tool", tool: "Bash" }),
+] };
 const TIMELINE_ENDED: WorkerTimelineResponse = { launchId: "worker-w4-visual", events: [
   ...TIMELINE_EVENTS.slice(0, 8),
   event(9, "human_settled", "2026-11-25T10:12:00.000Z", { messageId: "visual-msg-3", by: "parent", how: "replied", waitedMs: 420_000 }),

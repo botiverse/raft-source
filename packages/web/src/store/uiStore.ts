@@ -22,6 +22,15 @@ function writeStoredThreadFocus(parentMessageId: string | null): void {
   }
 }
 
+/**
+ * Whether this thread opens in Focus Mode on a cold load (resumeThreadLayout
+ * re-applies it): it then hides its channel, whose window a route preload
+ * need not read (preloadServerRoute).
+ */
+export function threadFocusRemembered(parentMessageId: string): boolean {
+  return readStoredThreadFocus() === parentMessageId;
+}
+
 // The Tasks page's task in Focus Mode (TasksRoute), the thread's way: the task
 // filling the page, kept across a reload of this tab for that task, which its
 // `?open=task:` brings back.
@@ -122,7 +131,7 @@ export const useUIStore = create<UIState>((set, get) => ({
     set({ threadMaximized: false, threadBehindChannel: null });
   },
   resumeThreadLayout: (parentMessageId) => {
-    const threadMaximized = readStoredThreadFocus() === parentMessageId;
+    const threadMaximized = threadFocusRemembered(parentMessageId);
     if (!threadMaximized) writeStoredThreadFocus(null);
     set({ threadMaximized, threadBehindChannel: null });
   },

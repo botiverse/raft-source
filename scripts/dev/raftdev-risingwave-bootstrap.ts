@@ -43,6 +43,9 @@ export const RISINGWAVE_PUBLICATION_TABLES = [
   "inbox_target_mute_states",
   "servers",
   "tasks",
+  // Activity inbox_row.v2 heartbeat (082). Must share the one source with the
+  // inbox-state tables: the cursor's "never ahead of content" rests on it.
+  "read_model_heartbeats",
 ] as const;
 
 export interface RisingWaveCdcTable {
@@ -244,6 +247,7 @@ export const RISINGWAVE_ARTIFACT_CDC_TABLES = [
   { upstream: "joint_channel_servers", name: "rw_joint_entry_projections_v1" },
   { upstream: "inbox_target_mute_states", name: "rw_inbox_target_mute_states_v2" },
   { upstream: "servers", name: "rw_servers" },
+  { upstream: "read_model_heartbeats", name: "rw_read_model_heartbeats" },
 ] as const satisfies readonly { upstream: (typeof RISINGWAVE_PUBLICATION_TABLES)[number]; name: string }[];
 
 /**
@@ -266,6 +270,7 @@ export const RISINGWAVE_SERVER_READ_RELATIONS = [
   "rw_user_channel_read_cursors_v2",
   "rw_messages",
   "rw_message_mentions_v2",
+  "rw_read_model_heartbeat_latest",
 ] as const;
 
 export interface RisingWaveBootstrapArtifact {
@@ -419,6 +424,10 @@ export const RISINGWAVE_BOOTSTRAP_ARTIFACTS: readonly RisingWaveBootstrapArtifac
   { file: "infra/risingwave/sql/081-computed-joint-members/24-idx_rw_agent_inbox_jcm_v1.sql", relations: [] },
   { file: "infra/risingwave/sql/081-computed-joint-members/25-rw_conversation_unread_jcm_v1.sql", relations: ["rw_conversation_unread_jcm_v1"] },
   { file: "infra/risingwave/sql/081-computed-joint-members/26-idx_rw_conversation_unread_jcm_v1.sql", relations: [] },
+  // Activity inbox_row.v2 sync cursor: the heartbeat CDC table and its latest row,
+  // read in the same statement as the inbox rows and totals.
+  { file: "infra/risingwave/sql/082-read-model-heartbeat/01-rw_read_model_heartbeats.sql", relations: ["rw_read_model_heartbeats"] },
+  { file: "infra/risingwave/sql/082-read-model-heartbeat/02-rw_read_model_heartbeat_latest.sql", relations: ["rw_read_model_heartbeat_latest"] },
 ] as const;
 
 /** Every table/view/MV the bootstrap creates, in creation order. */

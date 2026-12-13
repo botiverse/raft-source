@@ -10,6 +10,7 @@ import {
   channelAgents,
   featureFlags,
   integrationAuditEvents,
+  managedMcpAppExclusions,
   managedMcpAssignments,
   managedMcpCredentials,
   managedMcpOAuthAttempts,
@@ -31,12 +32,15 @@ import { mintAgentCredential } from "../services/agentCredentialService";
 import { encryptManagedMcpSecret } from "../services/managedMcpCredentialService";
 import { __setManagedMcpOAuthGatewayForTests } from "../services/managedMcpOAuthService";
 import { setMcpConnectionAgents } from "../services/managedMcpAccountsService";
-import { admittedMcpConnectionId } from "../services/managedMcpService";
+import { admittedMcpConnectionId, executeManagedMcpCall, getManagedMcpRuntimeSnapshot } from "../services/managedMcpService";
+import { agentManagedMcpFingerprint } from "../services/agentConfigRevision";
 import { listServerAuditEvents } from "../services/integrationAuditService";
-import { MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
+import { appOffForAgentAllowsGive, classifyPersonalGrantTarget, type McpAccountInUseFacts } from "../services/managedMcpPersonalGrantRules";
+import type { McpAgentOwnerFacts } from "../services/managedMcpConnectionOwnership";
+import { MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, MCP_PERSONAL_ACCOUNTS_FEATURE_FLAG_KEY } from "../services/featureFlagService";
 import express from "express";
 import type { AddressInfo } from "node:net";
-import { dispatchOwnerRoute } from "../services/assistantOwnerActionCards";
+import { dispatchOwnerRoute } from "../services/ownerRouteDispatch";
 import { runInOwnerDispatch } from "../services/ownerDispatchContext";
 import { managedMcpRouter } from "./managedMcp";
 
@@ -64,7 +68,9 @@ beforeEach(() => {
       return "REDIRECT";
     },
     complete: async (_endpoint, provider, code) => {
-      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer", workspace_name: LABEL } as never);
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer" });
+      // The real gateway reads it from a copy of the raw token answer (the SDK strips it from the tokens).
+      return { workspaceName: LABEL };
     },
     listTools: async () => [{ name: "search", inputSchema: { type: "object" } }],
   });
@@ -343,6 +349,27 @@ test("personal sign-in: a member, toggle and flag on; the callback makes the sta
   assert.equal(all.includes("access-for-"), false, "never a token");
 });
 
+test("a sign-in's name is optional: omitted, the new Connection takes the App's name; a provided one is still checked", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  await getDb().update(managedMcpServers).set({ membersCanConnect: true }).where(eq(managedMcpServers.id, f.app.id));
+  const startPath = `/apps/${f.app.id}/connections/oauth/start`;
+  assert.equal((await call(app.baseUrl, f, "POST", startPath, f.member.email, { kind: "personal", name: "   " })).status, 400, "blank");
+  assert.equal((await call(app.baseUrl, f, "POST", startPath, f.member.email, { kind: "personal", name: "x".repeat(121) })).status, 400, "over 120");
+  assert.equal((await call(app.baseUrl, f, "POST", startPath, f.member.email, { kind: "personal", name: 7 })).status, 400, "not a string");
+
+  const { started, finish } = await startPersonal(app.baseUrl, f, f.member.email, {});
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const connectionId = started.body.connectionId as string;
+  const [appRow] = await getDb().select({ name: managedMcpServers.name }).from(managedMcpServers).where(eq(managedMcpServers.id, f.app.id));
+  const [pending] = await getDb().select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, connectionId));
+  assert.equal(pending!.name, appRow!.name);
+  assert.equal((await finish!("unnamed-code")).status, 200);
+  const [ready] = await getDb().select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, connectionId));
+  assert.equal(ready!.authStatus, "ready");
+  assert.equal(ready!.accountLabel, LABEL);
+});
+
 test("personal sign-in callback re-checks: toggle off, flag off, the person a guest or gone in between: nothing is created", async ({ app }) => {
   const f = await seed();
   await setFlag(true);
@@ -489,7 +516,7 @@ test("personal sign-in on a registered-only App: the member's own client is take
   }
 });
 
-test("agents API, personal: the owner only, any agent they can find, a move in one write tells the previous owner, the agent's owner and the admins", async ({ app }) => {
+test("agents API, personal: the owner only, any agent they can find; an agent on another member's own account is refused, never moved", async ({ app }) => {
   const f = await seed();
   await setFlag(true);
   const mine = await personalConnection(f, f.member.id, "Mine");
@@ -499,10 +526,10 @@ test("agents API, personal: the owner only, any agent they can find, a move in o
   // The other member gives theirs to the owner's agent: not theirs, so its owner and the admins are told.
   const first = await put(f.other.email, theirs.id, { agentIds: [f.ownersAgent.id] });
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.deepEqual(first.body, { connectionId: theirs.id, kind: "personal", allAgents: false, agentIds: [f.ownersAgent.id], added: [f.ownersAgent.id], removed: [], moved: [] });
+  assert.deepEqual(first.body, { connectionId: theirs.id, kind: "personal", allAgents: false, agentIds: [f.ownersAgent.id], added: [f.ownersAgent.id], removed: [], moved: [], notGiven: [] });
   assert.deepEqual((await notices("mcp_personal_grant:")).map((notice) => notice.receiverId).sort(), [f.owner.id, f.admin.id].sort());
 
-  // Who may: the owner only, flag on; not all agents; not someone else's personal assistant.
+  // Who may: the owner only, flag on; not all agents; not a legacy personal assistant, someone else's or their own.
   assert.equal((await put(f.admin.email, mine.id, { agentIds: [f.membersAgent.id] })).status, 403, "an admin");
   assert.equal((await put(f.other.email, mine.id, { agentIds: [f.membersAgent.id] })).status, 403, "another member");
   assert.equal((await put(f.guest.email, mine.id, { agentIds: [f.membersAgent.id] })).status, 403, "a guest");
@@ -510,6 +537,7 @@ test("agents API, personal: the owner only, any agent they can find, a move in o
   assert.ok(agentStatus === 401 || agentStatus === 403, `an agent's credential (${agentStatus})`);
   assert.equal((await put(f.member.email, mine.id, { allAgents: true, agentIds: [] })).status, 400);
   assert.equal((await put(f.member.email, mine.id, { agentIds: [f.othersAssistant.id] })).status, 404, "another person's personal assistant is no agent to them");
+  assert.equal((await put(f.member.email, mine.id, { agentIds: [f.membersAssistant.id] })).status, 404, "nor is their own legacy assistant (#proj-assistant:#41)");
   assert.equal((await put(f.member.email, randomUUID(), { agentIds: [] })).status, 404);
   await setFlag(false);
   const flagOff = await put(f.member.email, mine.id, { agentIds: [f.membersAgent.id] });
@@ -519,36 +547,32 @@ test("agents API, personal: the owner only, any agent they can find, a move in o
   // The toggle off does not stop the owner choosing agents for an existing Connection (Q26).
   assert.equal((await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.app.id)))[0]!.membersCanConnect, false);
 
-  // The member gives theirs to their own assistant and to the owner's agent: the latter MOVES.
-  const moved = await put(f.member.email, mine.id, { agentIds: [f.membersAssistant.id, f.ownersAgent.id] });
-  assert.equal(moved.status, 200, JSON.stringify(moved.body));
-  assert.deepEqual(moved.body.moved, [{ agentId: f.ownersAgent.id, fromConnectionId: theirs.id, fromKind: "personal", fromOwnerUserId: f.other.id }]);
+  // The member gives theirs to their own agent (given) and to the owner's agent, which is on the
+  // other member's own account: refused, never moved (#wg-apps-ux:#61).
+  const given = await put(f.member.email, mine.id, { agentIds: [f.membersAgent.id, f.ownersAgent.id] });
+  assert.equal(given.status, 200, JSON.stringify(given.body));
+  assert.deepEqual(given.body, {
+    connectionId: mine.id, kind: "personal", allAgents: false, agentIds: [f.membersAgent.id], added: [f.membersAgent.id], removed: [], moved: [],
+    notGiven: [{ agentId: f.ownersAgent.id, reason: "uses_another_personal_account" }],
+  });
   const grants = await grantsOf(f);
-  assert.equal(grants.get(f.ownersAgent.id), mine.id, "one grant per agent and App: replaced");
-  assert.equal(grants.get(f.membersAssistant.id), mine.id);
-  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.ownersAgent.id, f.app.id), mine.id);
-
+  assert.equal(grants.get(f.ownersAgent.id), theirs.id, "still the other member's");
+  assert.equal(grants.get(f.membersAgent.id), mine.id);
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.ownersAgent.id, f.app.id), theirs.id);
+  assert.deepEqual(await notices("mcp_personal_grant_moved:"), []);
   const sent = await notices(`mcp_personal_grant:`);
-  const forMove = sent.filter((notice) => notice.eventKey.includes(f.ownersAgent.id));
-  const previous = await notices("mcp_personal_grant_moved:");
-  assert.deepEqual(previous.map((notice) => notice.receiverId), [f.other.id], "the previous owner");
-  assert.match(JSON.stringify(previous[0]!.payload), /no longer uses your Docs account/u);
-  // Owner and admin told twice (the other member's grant, then the move); never the member themselves.
-  assert.equal(forMove.filter((notice) => notice.receiverId === f.owner.id).length, 2);
-  assert.equal(forMove.filter((notice) => notice.receiverId === f.admin.id).length, 2);
   assert.equal(sent.some((notice) => notice.receiverId === f.member.id), false);
-  assert.equal(sent.some((notice) => notice.eventKey.includes(f.membersAssistant.id)), false, "their own assistant tells nobody");
+  assert.equal(sent.some((notice) => notice.eventKey.includes(f.membersAgent.id)), false, "their own agent tells nobody");
 
   // Choosing none removes them all; the agent falls back to its shared account (the default).
   const none = await put(f.member.email, mine.id, { agentIds: [] });
-  assert.deepEqual(none.body.removed.sort(), [f.membersAssistant.id, f.ownersAgent.id].sort());
-  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.ownersAgent.id, f.app.id), f.team.id);
+  assert.deepEqual(none.body.removed, [f.membersAgent.id]);
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.membersAgent.id, f.app.id), f.team.id);
 
   const changed = await audit(f, "mcp_connection.agents_changed");
-  const move = changed.find((event) => (event.metadata as Json).connectionId === mine.id && ((event.metadata as Json).added as string[]).length === 2)!;
-  assert.deepEqual((move.metadata as Json).moved_from, [{ agentId: f.ownersAgent.id, connectionId: theirs.id, ownerKind: "personal", ownerUserId: f.other.id }]);
-  assert.equal((move.metadata as Json).via, "agents_api");
-  assert.equal(move.subjectId, f.member.id);
+  const write = changed.find((event) => (event.metadata as Json).connectionId === mine.id && ((event.metadata as Json).added as string[]).length === 1)!;
+  assert.deepEqual([(write.metadata as Json).added, (write.metadata as Json).moved_from, (write.metadata as Json).via], [[f.membersAgent.id], [], "agents_api"]);
+  assert.equal(write.subjectId, f.member.id);
   const all = JSON.stringify(changed);
   assert.equal(all.includes(LABEL), false);
   assert.equal(all.includes("docs-accounts.example.test"), false);
@@ -694,15 +718,10 @@ test("reads: GET /accounts and the App view per role; agents in external channel
   assert.equal(row.authKind, "oauth");
   assert.equal(row.label, LABEL);
   assert.deepEqual(row.owner, { userId: f.member.id, departed: false, displayName: "acct-member" });
-  assert.deepEqual(row.signedInBy, { userId: f.member.id, departed: false, displayName: "acct-member" });
+  assert.deepEqual(row.signedInBy, { userId: f.member.id, departed: false, displayName: "acct-member", signedInAt: null });
   assert.equal(row.status, "ready");
   assert.deepEqual(row.app, { id: f.app.id, name: "Docs", logoUrl: null });
-  // Agents created in the same millisecond tie on created_at: compare as a set.
-  const byAgentId = (a: Json, b: Json) => String(a.agentId).localeCompare(String(b.agentId));
-  assert.deepEqual([...row.agents].sort(byAgentId), [
-    { agentId: f.membersAgent.id, inExternalChannels: true },
-    { agentId: f.membersAssistant.id, inExternalChannels: false },
-  ].sort(byAgentId));
+  assert.deepEqual(row.agents, [{ agentId: f.membersAgent.id, inExternalChannels: true }], "not their own legacy PA");
 
   const asAdmin = await call(app.baseUrl, f, "GET", "/accounts", f.admin.email);
   assert.deepEqual(asAdmin.body.mine, []);
@@ -718,15 +737,14 @@ test("reads: GET /accounts and the App view per role; agents in external channel
   // The App view: a member sees only their own Connections (with viewer-findable agents, G1) and what their own agents use.
   const memberView = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}`, f.member.email);
   assert.deepEqual(memberView.body.connections.map((connection: Json) => [connection.id, connection.ownerKind, connection.owner?.userId, connection.owner?.displayName]), [[mine.id, "personal", f.member.id, "acct-member"]]);
-  assert.deepEqual([...memberView.body.connections[0].agents].sort(byAgentId), [
-    { agentId: f.membersAgent.id, inExternalChannels: true },
-    { agentId: f.membersAssistant.id, inExternalChannels: false },
-  ].sort(byAgentId));
+  assert.deepEqual(memberView.body.connections[0].agents, [{ agentId: f.membersAgent.id, inExternalChannels: true }], "not their own legacy PA");
   const accountOf = (view: Json, agentId: string) => view.myAgents.find((entry: Json) => entry.agentId === agentId)?.account;
   assert.deepEqual(accountOf(memberView.body, f.membersAgent.id), { kind: "personal", connectionId: mine.id, name: "Mine", label: LABEL, ownerUserId: f.member.id, ownerDisplayName: "acct-member" });
+  // Grace (#proj-assistant:#41): the member's own legacy personal assistant is not one of their agents here.
+  assert.equal(memberView.body.myAgents.some((entry: Json) => entry.agentId === f.membersAssistant.id), false, "no legacy PA in myAgents");
   const otherView = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}`, f.other.email);
   assert.deepEqual(otherView.body.connections.map((connection: Json) => connection.id), [theirs.id]);
-  assert.deepEqual(otherView.body.connections[0].agents, [{ agentId: f.othersAssistant.id, inExternalChannels: false }]);
+  assert.deepEqual(otherView.body.connections[0].agents, [], "nor does its owner see their legacy PA");
   assert.deepEqual(accountOf(otherView.body, f.othersAgent.id), { kind: "shared", name: "Team", label: "team@corp.example" }, "kind and label, no shared id for a member");
   const adminView = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}`, f.admin.email);
   assert.deepEqual(adminView.body.connections.map((connection: Json) => [connection.id, connection.ownerKind]).sort(byId), [
@@ -836,11 +854,13 @@ test("GET /apps connectionCount: managers count every Connection; anyone else th
 
 test("shared agents API: the list an admin saves is the list they can see; the agents' config revision moves", async ({ app }) => {
   const f = await seed();
-  // The admin's own personal assistant, pinned to Ops by the admin (nobody else can find it).
+  // The admin's legacy personal assistant, pinned to Ops from before (nobody can find it now, the
+  // admin included: #proj-assistant:#41).
   const adminsAssistant = await createAgent(f.server.id, `AdminsPA${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: f.admin.id });
   await getDb().update(agents).set({ assistantOwnerUserId: f.admin.id }).where(eq(agents.id, adminsAssistant.id));
   const pinAssistant = await call(app.baseUrl, f, "PUT", `/agents/${adminsAssistant.id}/assignments/${f.app.id}`, f.admin.email, { connectionId: f.ops.id });
-  assert.equal(pinAssistant.status, 200, JSON.stringify(pinAssistant.body));
+  assert.equal(pinAssistant.status, 403, "its owner can no longer change its Apps");
+  await getDb().insert(managedMcpAssignments).values({ serverId: f.server.id, agentId: adminsAssistant.id, mcpServerId: f.app.id, enabled: true, connectionMode: "pinned", boundConnectionId: f.ops.id });
   const revision = async (agentId: string) => (await getDb().select({ revision: agents.configRevision }).from(agents).where(eq(agents.id, agentId)))[0]!.revision;
   const before = await revision(f.membersAgent.id);
 
@@ -1023,7 +1043,7 @@ test("abuse guards: rate limits, reclaim only one's own abandoned rows, a grant 
   assert.notEqual((await call(app.baseUrl, f, "POST", `/apps/${f.app.id}/connections/oauth/start`, f.owner.email, { name: "Shared again" })).status, 429, "a shared start is not");
 });
 
-test("sign-in starts and agent assignments: a person's own session only (assistant as owner, card dispatch refused); the person's own session works", async ({ app }) => {
+test("sign-in starts and agent assignments: a person's own session only (card dispatch refused); the person's own session works", async ({ app }) => {
   const f = await seed();
   const routes: Array<{ method: "POST" | "PUT"; path: string; body: Json }> = [
     { method: "POST", path: `/apps/${f.app.id}/connections/oauth/start`, body: { name: "Shared start" } },
@@ -1033,32 +1053,6 @@ test("sign-in starts and agent assignments: a person's own session only (assista
     { method: "PUT", path: `/agents/${f.membersAgent.id}/assignments`, body: { assignments: [{ mcpServerId: f.app.id, connectionId: f.ops.id, enabled: true }] } },
   ];
   const attempts = async () => (await getDb().select().from(managedMcpOAuthAttempts).where(eq(managedMcpOAuthAttempts.mcpServerId, f.app.id))).length;
-
-  // An assistant acting as its owner: assistantAsOwner admits nothing under /api/mcp today, so the
-  // route's own check is exercised with the request as it would arrive (sessionScope, viaAssistant).
-  const stub = express();
-  stub.use(express.json());
-  stub.use((req, _res, next) => {
-    req.userId = f.owner.id;
-    req.serverId = f.server.id as typeof req.serverId;
-    req.sessionScope = "assistant_as_owner";
-    req.viaAssistant = { agentId: f.ownersAgent.id, serverId: f.server.id, actionKey: "test" };
-    next();
-  });
-  stub.use("/api/mcp", managedMcpRouter);
-  const listener = stub.listen(0);
-  try {
-    const port = (listener.address() as AddressInfo).port;
-    for (const route of routes) {
-      const res = await fetch(`http://127.0.0.1:${port}/api/mcp${route.path}`, {
-        method: route.method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(route.body),
-      });
-      assert.equal(res.status, 403, `${route.method} ${route.path} as an assistant`);
-      assert.equal((await res.json() as Json).code, "MCP_ACCOUNT_PERSON_ONLY", route.path);
-    }
-  } finally {
-    await new Promise((resolve) => listener.close(resolve));
-  }
 
   // A confirmed card's dispatch: the owner's full session, run inside a dispatch (ownerDispatchRequestId set).
   // dispatchOwnerRoute itself refuses /api/mcp before any request (the delegable backstop), so the route's
@@ -1160,7 +1154,7 @@ test("card view: options and the agent's account per role (admin, member with th
         status: "ready",
         agentIds: [],
         allAgents: true,
-        signedInBy: { userId: f.owner.id, departed: false, displayName: "acct-owner" },
+        signedInBy: { userId: f.owner.id, departed: false, displayName: "acct-owner", signedInAt: null },
       },
       {
         connectionId: f.ops.id,
@@ -1169,7 +1163,7 @@ test("card view: options and the agent's account per role (admin, member with th
         status: "ready",
         agentIds: [f.ownersAgent.id],
         allAgents: false,
-        signedInBy: { userId: f.admin.id, departed: false, displayName: "acct-admin" },
+        signedInBy: { userId: f.admin.id, departed: false, displayName: "acct-admin", signedInAt: null },
       },
     ],
     canConnectShared: true,
@@ -1242,8 +1236,8 @@ test("card view: options and the agent's account per role (admin, member with th
   });
   assert.deepEqual((await view(f.member.email, f.othersAgent.id)).options.personal.connections[0].agentIds, [f.othersAgent.id]);
   assert.deepEqual((await view(f.other.email, f.othersAgent.id)).account, {
-    kind: "personal", name: "Mine", label: LABEL, ownerUserId: f.member.id, ownerDisplayName: "acct-member",
-  }, "the agent's own manager: R15");
+    kind: "personal", name: "Mine", label: null, ownerUserId: f.member.id, ownerDisplayName: "acct-member",
+  }, "the agent's own manager: R15, named by its owner (\"acct-member's account\"); the label (their sign-in) is the owner's and admins' (#wg-apps-ux:#59)");
   assert.deepEqual((await view(f.admin.email, f.othersAgent.id)).account.connectionId, mine.id);
   assert.equal((await view(f.guest.email, f.othersAgent.id)).account, null, "nothing to do here: nothing learned");
 });
@@ -1310,7 +1304,7 @@ test("card choice: a member gives their own account (grant, notices, audit, the 
   assert.equal((await choose(f.member.email, mine.id, f.membersAgent.id)).status, 200);
   const chosen = await choose(f.member.email, mine.id, f.othersAgent.id);
   assert.equal(chosen.status, 200, JSON.stringify(chosen.body));
-  assert.deepEqual(chosen.body, { connectionId: mine.id, kind: "personal", allAgents: false, agentIds: [f.membersAgent.id, f.othersAgent.id], added: [f.othersAgent.id], removed: [], moved: [] });
+  assert.deepEqual(chosen.body, { connectionId: mine.id, kind: "personal", allAgents: false, agentIds: [f.membersAgent.id, f.othersAgent.id], added: [f.othersAgent.id], removed: [], moved: [], notGiven: [] });
   assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.othersAgent.id, f.app.id), mine.id);
   assert.equal(await cardState(card), "executed", "the personal grant admits the agent: the card closes");
   // Not the member's agent: its owner and the admins are told; the member's own agent tells nobody.
@@ -1411,7 +1405,7 @@ test("card sign-in: a new personal account from the card is the member's and is 
 
 /* ------------------------------------------------------------------ RFC 087 PR 4: notices, makeDefault pin, configRevision */
 
-test("RFC 087 PR 4 notices: callback personal grant tells creator and admins; callback move tells previous owner; moving off the creator's/admin's own account still sends them the move notice", async ({ app }) => {
+test("RFC 087 PR 4 notices: callback personal grant tells creator and admins; a callback never moves an agent off another member's account", async ({ app }) => {
   const f = await seed();
   await setFlag(true);
   await getDb().update(managedMcpServers).set({ membersCanConnect: true }).where(eq(managedMcpServers.id, f.app.id));
@@ -1425,36 +1419,14 @@ test("RFC 087 PR 4 notices: callback personal grant tells creator and admins; ca
   assert.deepEqual(grantAfterFirst.map((n) => n.receiverId).sort(), [f.owner.id, f.admin.id, f.other.id].sort(), "creator and admins told on callback grant");
   assert.equal((await notices("mcp_personal_grant:")).some((n) => n.eventKey.includes(f.membersAgent.id)), false, "own agent tells nobody");
 
-  // 2) Callback move from member's personal Connection onto owner's personal Connection:
-  //    member (previous owner) gets the move notice; creator (other) and admin get the O6 notice; owner (granter) gets neither.
+  // 2) A callback naming an agent on another member's own account: refused, never moved; nobody told (#wg-apps-ux:#61).
   const second = await startPersonal(app.baseUrl, f, f.owner.email, { name: "Owner 1", intent: { agentIds: [f.othersAgent.id] } });
   assert.equal(second.started.status, 200);
   assert.equal((await second.finish!("cb-2")).status, 200);
   const secondConnId = second.started.body.connectionId as string;
-  const moveAfterSecond = (await notices("mcp_personal_grant_moved:")).filter((n) => n.eventKey.startsWith(`mcp_personal_grant_moved:${firstConnId}:${f.othersAgent.id}:${secondConnId}:`));
-  assert.deepEqual(moveAfterSecond.map((n) => n.receiverId), [f.member.id], "previous owner told on callback move");
-  const grantAfterSecond = (await notices("mcp_personal_grant:")).filter((n) => n.eventKey === `mcp_personal_grant:${secondConnId}:${f.othersAgent.id}`);
-  assert.deepEqual(grantAfterSecond.map((n) => n.receiverId).sort(), [f.admin.id, f.other.id].sort(), "creator and other admin told on callback move");
-
-  // 3) Moving an agent off the creator/owner's own personal Connection back to member's Connection
-  //    (even though member already gave firstConnId to othersAgent before, so mcp_personal_grant
-  //    was already sent for firstConnId): owner MUST still receive the move notice, with the O6
-  //    acting-as consequence, rather than having it swallowed by deduplication. Repeating the
-  //    ping-pong move (owner -> member -> owner -> member) MUST also send a second move notice.
+  assert.equal((await grantsOf(f)).get(f.othersAgent.id), firstConnId, "still the member's");
+  assert.equal((await notices("mcp_personal_grant:")).some((n) => n.eventKey === `mcp_personal_grant:${secondConnId}:${f.othersAgent.id}`), false);
   const put = (email: string, connectionId: string, body: Json) => call(app.baseUrl, f, "PUT", `/connections/${connectionId}/agents`, email, body);
-  const movedBack = await put(f.member.email, firstConnId, { agentIds: [f.othersAgent.id] });
-  assert.equal(movedBack.status, 200, JSON.stringify(movedBack.body));
-  const movePrefix = `mcp_personal_grant_moved:${secondConnId}:${f.othersAgent.id}:${firstConnId}:`;
-  const moveOffOwner = (await notices("mcp_personal_grant_moved:")).filter((n) => n.eventKey.startsWith(movePrefix));
-  assert.deepEqual(moveOffOwner.map((n) => n.receiverId), [f.owner.id], "displaced admin/owner always receives the move notice");
-  const movePayload = moveOffOwner[0]!.payload as { title: string; body: string };
-  assert.match(movePayload.title, /no longer uses your Docs account/u);
-  assert.match(movePayload.body, /in place of yours: it acts as/u);
-
-  // Ping-pong again: owner takes it back, then member displaces owner a second time.
-  assert.equal((await put(f.owner.email, secondConnId, { agentIds: [f.othersAgent.id] })).status, 200);
-  assert.equal((await put(f.member.email, firstConnId, { agentIds: [f.othersAgent.id] })).status, 200);
-  assert.equal((await notices("mcp_personal_grant_moved:")).filter((n) => n.eventKey.startsWith(movePrefix)).length, 2, "repeat ping-pong displacement is not dropped");
 
   // 4) Deleting or signing out a personal Connection bumps its granted agents' configRevision.
   const revOf = async (agentId: string) => (await getDb().select({ rev: agents.configRevision }).from(agents).where(eq(agents.id, agentId)))[0]!.rev;
@@ -1548,6 +1520,8 @@ test("RFC 087 PR 4 makeDefault + intent.agentIds (Tenny follow-up): agents follo
 
 test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, privacy boundary, external channels, explicit-off vs ungranted", async ({ app }) => {
   const f = await seed();
+  // An agent of the member's with no grant and no assignment.
+  const membersUngranted = await createAgent(f.server.id, `MembersFree${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: f.member.id });
   // 1) Flag OFF -> 409 even for admin.
   await setFlag(false);
   const flagOffAdmin = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}/account-agents`, f.admin.email);
@@ -1587,7 +1561,7 @@ test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, priva
     { serverId: f.server.id, agentId: f.membersAgent.id, mcpServerId: f.app.id, connectionId: mine.id, grantedByUserId: f.member.id },
     { serverId: f.server.id, agentId: f.ownersAgent.id, mcpServerId: f.app.id, connectionId: theirs.id, grantedByUserId: f.other.id },
   ]);
-  // Explicit off on othersAgent; explicit on + shared pin on ownersAgent; ungranted on membersAssistant; dead pin on membersAgent.
+  // Explicit off on othersAgent; explicit on + shared pin on ownersAgent; ungranted on membersUngranted; dead pin on membersAgent.
   await getDb().insert(managedMcpAssignments).values([
     { serverId: f.server.id, agentId: f.othersAgent.id, mcpServerId: f.app.id, enabled: false, connectionMode: "default", boundConnectionId: null },
     { serverId: f.server.id, agentId: f.ownersAgent.id, mcpServerId: f.app.id, enabled: true, connectionMode: "pinned", boundConnectionId: f.ops.id },
@@ -1604,7 +1578,8 @@ test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, priva
   assert.equal(asMember.body.appId, f.app.id);
   assert.equal(asMember.body.personalAccounts, true);
   const memberAgents = new Map<string, Json>(asMember.body.agents.map((row: Json) => [row.agentId, row]));
-  assert.equal(memberAgents.has(f.membersAssistant.id), true, "viewer sees their own PA");
+  assert.equal(memberAgents.has(membersUngranted.id), true, "viewer sees their own agent");
+  assert.equal(memberAgents.has(f.membersAssistant.id), false, "viewer never sees their own legacy PA");
   assert.equal(memberAgents.has(f.othersAssistant.id), false, "viewer never sees another person's PA");
   // Unbound candidate in external channel is marked (G3) and distinguishes explicit off (G13).
   assert.deepEqual(memberAgents.get(f.othersAgent.id), {
@@ -1615,8 +1590,8 @@ test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, priva
     personalAccount: null,
   });
   // Ungranted on a non-vouched App: appExplicitlyOff=false, appEnabled=false (personal grant still allowed, G13).
-  assert.deepEqual(memberAgents.get(f.membersAssistant.id), {
-    agentId: f.membersAssistant.id,
+  assert.deepEqual(memberAgents.get(membersUngranted.id), {
+    agentId: membersUngranted.id,
     inExternalChannels: false,
     appExplicitlyOff: false,
     appEnabled: false,
@@ -1664,10 +1639,22 @@ test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, priva
   assert.deepEqual(othersAgentAccount, {
     kind: "personal",
     name: "Mine",
-    label: LABEL,
+    label: null,
     ownerUserId: f.member.id,
     ownerDisplayName: "acct-member",
-  }, "non-admin sees ownerDisplayName on another member's personal grant for their own agent, without connectionId");
+  }, "non-admin sees ownerDisplayName on another member's personal grant for their own agent, without connectionId or its label (the owner's sign-in)");
+  // The same rule on the Connect card's current account and the agent catalogue (visibleManagedMcpAccountLabel).
+  const otherCard = await call(app.baseUrl, f, "GET", `/servers/${f.app.id}/connection-authorization?agentId=${encodeURIComponent(f.othersAgent.id)}`, f.other.email);
+  assert.equal(otherCard.status, 200, JSON.stringify(otherCard.body));
+  assert.equal((otherCard.body.account as Json | null)?.kind, "personal");
+  assert.equal((otherCard.body.account as Json).label, null, "the card never shows another member's personal label");
+  const otherCatalog = await call(app.baseUrl, f, "GET", `/agents/${f.othersAgent.id}`, f.other.email);
+  const otherCatalogAccount = ((otherCatalog.body.servers as Json[]).find((row) => row.id === f.app.id)?.agentConnection as Json | undefined)?.account as Json | undefined;
+  assert.equal(otherCatalogAccount?.label ?? null, null, "nor the agent catalogue");
+  const ownerCard = await call(app.baseUrl, f, "GET", `/servers/${f.app.id}/connection-authorization?agentId=${encodeURIComponent(f.othersAgent.id)}`, f.member.email);
+  assert.equal((ownerCard.body.account as Json).label, LABEL, "its owner sees it wherever they see the row");
+  const adminAppView = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}`, f.admin.email);
+  assert.equal(adminAppView.status, 200);
   // Restore explicit off on othersAgent and drop temporary grant.
   await getDb().delete(managedMcpPersonalGrants).where(and(
     eq(managedMcpPersonalGrants.serverId, f.server.id),
@@ -1736,11 +1723,11 @@ test("RFC 087 web picker G2/G3/G13: GET /apps/:appId/account-agents gates, priva
   assert.equal(headerAgents.get(f.ownersAgent.id)!.appExplicitlyOff, false);
   assert.equal(headerAgents.get(f.membersAgent.id)!.appEnabled, false, "ungranted non-creator agent on non-vouched App");
   assert.equal(headerAgents.get(f.membersAgent.id)!.appExplicitlyOff, false);
-  // Re-vouch f.app: membersAssistant (no assignment row) becomes appEnabled=true, while explicit-off othersAgent stays appExplicitlyOff=true, appEnabled=false.
+  // Re-vouch f.app: membersUngranted (no assignment row) becomes appEnabled=true, while explicit-off othersAgent stays appExplicitlyOff=true, appEnabled=false.
   await getDb().update(managedMcpServers).set({ serverVouchedAt: new Date() }).where(eq(managedMcpServers.id, f.app.id));
   const vouchedMember = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}/account-agents`, f.member.email);
   const vouchedAgents = new Map<string, Json>(vouchedMember.body.agents.map((row: Json) => [row.agentId, row]));
-  assert.equal(vouchedAgents.get(f.membersAssistant.id)!.appEnabled, true, "vouched App auto-enables agents without assignment");
+  assert.equal(vouchedAgents.get(membersUngranted.id)!.appEnabled, true, "vouched App auto-enables agents without assignment");
   assert.equal(vouchedAgents.get(f.othersAgent.id)!.appExplicitlyOff, true, "explicit off overrides server vouch");
   assert.equal(vouchedAgents.get(f.othersAgent.id)!.appEnabled, false);
 
@@ -1822,34 +1809,22 @@ test("DELETE /mcp/connections/:id/agents/:agentId atomically removes one agent f
   await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.member.email);
   await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${f.othersAgent.id}`, f.member.email);
 
-  // Non-owner and guest are refused; unknown agent / unknown connection answer 404.
-  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 403);
-  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.admin.email)).status, 403);
-  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.guest.email)).status, 403);
+  // Someone who is neither the owner, an admin nor the agent's creator (a guest included) learns
+  // nothing (404, never the account's agents); an admin may take it off an agent (#wg-apps-ux:#61),
+  // but one not on it answers 404 too. Unknown agent / unknown connection answer 404.
+  const stranger = await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.other.email);
+  assert.equal(stranger.status, 404);
+  assert.equal(stranger.body.agentIds, undefined);
+  const adminNoop = await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.ownersAgent.id}`, f.admin.email);
+  assert.equal(adminNoop.status, 404, JSON.stringify(adminNoop.body));
+  assert.equal(adminNoop.body.agentIds, undefined);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.membersAgent.id}`, f.guest.email)).status, 404);
   assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${randomUUID()}`, f.member.email)).status, 404);
   assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${randomUUID()}/agents/${f.membersAgent.id}`, f.member.email)).status, 404);
   // Someone else's personal assistant answers 404 (privacy boundary).
   assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.othersAssistant.id}`, f.member.email)).status, 404);
 
-  // Person's own session only: assistant acting as owner and confirmed card dispatch are refused.
-  const assistantStub = express();
-  assistantStub.use((req, _res, next) => {
-    req.userId = f.member.id;
-    req.serverId = f.server.id as typeof req.serverId;
-    req.sessionScope = "assistant_as_owner";
-    req.viaAssistant = { agentId: f.membersAssistant.id, serverId: f.server.id, actionKey: "test" };
-    next();
-  });
-  assistantStub.use("/api/mcp", managedMcpRouter);
-  const assistantListener = assistantStub.listen(0);
-  try {
-    const port = (assistantListener.address() as AddressInfo).port;
-    const asAssistant = await fetch(`http://127.0.0.1:${port}/api/mcp/connections/${mine.id}/agents/${f.membersAgent.id}`, { method: "DELETE" });
-    assert.equal(asAssistant.status, 403);
-    assert.equal((await asAssistant.json() as Json).code, "MCP_ACCOUNT_PERSON_ONLY");
-  } finally {
-    await new Promise((resolve) => assistantListener.close(resolve));
-  }
+  // Person's own session only: a confirmed card's dispatch is refused.
   const dispatchStub = express();
   dispatchStub.use((req, _res, next) => {
     req.userId = f.member.id;
@@ -1912,6 +1887,7 @@ test("DELETE /mcp/connections/:id/agents/:agentId atomically removes one agent f
     added: [],
     removed: [f.membersAgent.id],
     moved: [],
+    notGiven: [],
   });
   const [afterMemberAgent] = await getDb().select({ configRevision: agents.configRevision }).from(agents).where(eq(agents.id, f.membersAgent.id));
   assert.ok(afterMemberAgent!.configRevision > beforeMemberAgent!.configRevision, "removing personal grant bumps agent configRevision");
@@ -2033,7 +2009,8 @@ test("GET /mcp/agents/:agentId includes viewer-scoped agentConnection.account on
     assert.equal("account" in conn, false, `flag off omits account for ${email}`);
   }
 
-  // Flag on, shared default in use: admin gets connectionId + label, creator gets name without id/label, observer gets null.
+  // Flag on, shared default in use: admin gets connectionId + label, creator gets name and label without id
+  // (a shared account's label is shown to everyone who sees the row), observer gets null.
   await setFlag(true);
   assert.deepEqual((await catalogApp(f.admin.email, f.membersAgent.id)).account, {
     kind: "shared",
@@ -2044,7 +2021,7 @@ test("GET /mcp/agents/:agentId includes viewer-scoped agentConnection.account on
   assert.deepEqual((await catalogApp(f.member.email, f.membersAgent.id)).account, {
     kind: "shared",
     name: "Team",
-    label: null,
+    label: "team@corp.example",
   });
   assert.equal((await catalogApp(f.other.email, f.membersAgent.id)).account, null, "observer learns nothing about shared account");
 
@@ -2163,11 +2140,11 @@ test("GET /mcp/agents/:agentId includes viewer-scoped agentConnection.account on
   assert.equal(authDeparted.status, 200);
   const departedById = new Map<string, Json>((authDeparted.body.options.shared.connections as Json[]).map((row) => [row.connectionId, row]));
   assert.equal(departedById.get(f.ops.id)!.signedInBy, null, "null signedInByUserId serializes as null");
-  assert.deepEqual(departedById.get(f.team.id)!.signedInBy, { userId: f.other.id, departed: true, displayName: "acct-other" }, "departed (non-retired) signer keeps displayName with departed: true");
+  assert.deepEqual(departedById.get(f.team.id)!.signedInBy, { userId: f.other.id, departed: true, displayName: "acct-other", signedInAt: null }, "departed (non-retired) signer keeps displayName with departed: true");
   await getDb().update(users).set({ retiredAt: new Date() }).where(eq(users.id, f.other.id));
   const authRetired = await call(app.baseUrl, f, "GET", `/servers/${f.app.id}/connection-authorization?agentId=${f.membersAgent.id}`, f.admin.email);
   const retiredById = new Map<string, Json>((authRetired.body.options.shared.connections as Json[]).map((row) => [row.connectionId, row]));
-  assert.deepEqual(retiredById.get(f.team.id)!.signedInBy, { userId: f.other.id, departed: true, displayName: null }, "retired signer reports departed: true and displayName: null");
+  assert.deepEqual(retiredById.get(f.team.id)!.signedInBy, { userId: f.other.id, departed: true, displayName: null, signedInAt: null }, "retired signer reports departed: true and displayName: null");
   await getDb().update(users).set({ retiredAt: null }).where(eq(users.id, f.other.id));
   await getDb().insert(serverMembers).values({ serverId: f.server.id, userId: f.other.id, role: "member" });
 
@@ -2181,4 +2158,440 @@ test("GET /mcp/agents/:agentId includes viewer-scoped agentConnection.account on
   });
   assert.equal((await catalogApp(f.admin.email, f.membersAgent.id)).account, null, "switched-off App reports account: null");
   assert.equal((await catalogApp(f.other.email, f.membersAgent.id)).account, null, "switched-off App reports account: null to personal owner too");
+});
+
+test("#wg-apps-ux:#49 item 1: every viewer gets why the App can't be used (off, needs sign-in, can't connect), without the account", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const reasonAs = async (email: string) => {
+    const list = await call(app.baseUrl, f, "GET", "/apps", email);
+    assert.equal(list.status, 200);
+    const item = (list.body.apps as Json[]).find((entry) => entry.id === f.app.id)!;
+    const view = await call(app.baseUrl, f, "GET", `/apps/${f.app.id}`, email);
+    assert.equal(view.status, 200);
+    assert.equal(item.status.reason, view.body.server.health.reason, "the list and the view agree");
+    return { reason: item.status.reason as string | null, defaultStatus: item.status.defaultConnectionStatus };
+  };
+  // A ready shared default, a clean check: usable for everyone.
+  assert.deepEqual(await reasonAs(f.member.email), { reason: null, defaultStatus: null });
+
+  // The default's sign-in expired, and the check that found it failed: "sign-in expired", not "can't connect".
+  await getDb().update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.id, f.team.id));
+  await getDb().update(managedMcpServers).set({ lastCheckedAt: new Date(), lastCheckError: "Sign in again" }).where(eq(managedMcpServers.id, f.app.id));
+  assert.deepEqual(await reasonAs(f.member.email), { reason: "sign_in_expired", defaultStatus: null }, "a member gets the reason, never the default's status");
+  assert.deepEqual(await reasonAs(f.admin.email), { reason: "sign_in_expired", defaultStatus: "expired" });
+  // A member with their own ready account can use it; another member still can't.
+  const mine = await personalConnection(f, f.member.id, "Mine");
+  assert.equal((await reasonAs(f.member.email)).reason, null);
+  assert.equal((await reasonAs(f.other.email)).reason, "sign_in_expired");
+  // Signed out (nobody's sign-in left): "needs sign-in"; a failed sign-in again that keeps the signer is still lapsed.
+  await getDb().update(managedMcpCredentials).set({ authStatus: "needs_auth", signedInByUserId: null }).where(eq(managedMcpCredentials.id, f.team.id));
+  assert.equal((await reasonAs(f.other.email)).reason, "needs_sign_in");
+  await getDb().update(managedMcpCredentials).set({ authStatus: "error", signedInByUserId: f.owner.id }).where(eq(managedMcpCredentials.id, f.team.id));
+  assert.equal((await reasonAs(f.other.email)).reason, "sign_in_expired");
+  // With no default, the viewer's own lapsed account says "expired" to them alone.
+  await getDb().update(managedMcpCredentials).set({ isServerDefault: false }).where(eq(managedMcpCredentials.id, f.team.id));
+  await getDb().update(managedMcpCredentials).set({ authStatus: "expired" }).where(eq(managedMcpCredentials.id, mine.id));
+  assert.equal((await reasonAs(f.member.email)).reason, "sign_in_expired");
+  assert.equal((await reasonAs(f.other.email)).reason, "needs_sign_in");
+  // An API-key App without a ready key: "needs an API key".
+  await getDb().update(managedMcpServers).set({ authMode: "headers" }).where(eq(managedMcpServers.id, f.app.id));
+  assert.equal((await reasonAs(f.other.email)).reason, "needs_api_key");
+  await getDb().update(managedMcpServers).set({ authMode: "oauth" }).where(eq(managedMcpServers.id, f.app.id));
+
+  // Signed in again, but the server doesn't answer: "can't connect".
+  await getDb().update(managedMcpCredentials).set({ authStatus: "ready", isServerDefault: true }).where(eq(managedMcpCredentials.id, f.team.id));
+  await getDb().update(managedMcpServers).set({ lastCheckError: "MCP server could not be reached" }).where(eq(managedMcpServers.id, f.app.id));
+  assert.equal((await reasonAs(f.other.email)).reason, "unreachable");
+
+  // Turned off beats both.
+  await getDb().update(managedMcpServers).set({ enabled: false }).where(eq(managedMcpServers.id, f.app.id));
+  assert.equal((await reasonAs(f.other.email)).reason, "disabled");
+});
+
+test("#wg-apps-ux:#49 item 3: someone other than an agent's owner turning its App off or taking an account off it tells the owner, in fixed words", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  // The outbox has no insertion order to read back: each step asks for the notices it added.
+  const seen = new Set<string>();
+  const newNotices = async () => (await notices("mcp_agent_revoked:"))
+    .filter((notice) => !seen.has(notice.eventKey) && seen.add(notice.eventKey))
+    .map((notice) => {
+      const payload = notice.payload as Json;
+      return { receiverId: notice.receiverId, titleKey: payload.titleKey, titleArgs: payload.titleArgs, bodyArgs: payload.bodyArgs, title: payload.title, body: payload.body };
+    });
+  const agentName = (agent: { name: string; displayName: string | null }) => agent.displayName || agent.name;
+
+  // An admin turns Docs off for the member's agent (Agent profile › Apps revoke, the App detail's switch).
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${f.membersAgent.id}/assignments/${f.app.id}`, f.admin.email, { enabled: false })).status, 200);
+  assert.deepEqual(await newNotices(), [{
+    receiverId: f.member.id,
+    titleKey: "push.title.mcp_agent_app_revoked",
+    titleArgs: [agentName(f.membersAgent), "Docs"],
+    bodyArgs: ["acct-admin", "Docs", agentName(f.membersAgent), "MCP Accounts"],
+    title: `${agentName(f.membersAgent)} can no longer use Docs`,
+    body: `acct-admin turned off Docs for ${agentName(f.membersAgent)} on MCP Accounts.`,
+  }]);
+  // Turning it off again took nothing away: no second notice.
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${f.membersAgent.id}/assignments/${f.app.id}`, f.admin.email, { enabled: false })).status, 200);
+  assert.deepEqual(await newNotices(), []);
+  // The owner turning off their own agent's App is told nothing; nor is anyone for an assignment that leaves it on.
+  const membersSecond = await createAgent(f.server.id, `MembersTwo${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: f.member.id });
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${membersSecond.id}/assignments/${f.app.id}`, f.member.email, { enabled: false })).status, 200);
+  // A legacy personal assistant's Apps are changed by nobody here, its owner included (#proj-assistant:#41).
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${f.membersAssistant.id}/assignments/${f.app.id}`, f.member.email, { enabled: false })).status, 403);
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${f.othersAgent.id}/assignments/${f.app.id}`, f.admin.email, { enabled: true })).status, 200);
+  assert.deepEqual(await newNotices(), []);
+  // The bulk save, too.
+  assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${f.othersAgent.id}/assignments`, f.admin.email, { assignments: [{ mcpServerId: f.app.id, enabled: false }] })).status, 200);
+  assert.deepEqual((await newNotices()).map((notice) => [notice.receiverId, notice.titleKey]), [[f.other.id, "push.title.mcp_agent_app_revoked"]]);
+
+  // The other member gives their own account to the member's agent, then takes it back: the member is told.
+  await call(app.baseUrl, f, "PUT", `/agents/${f.membersAgent.id}/assignments/${f.app.id}`, f.admin.email, { enabled: true });
+  const theirs = await personalConnection(f, f.other.id, "Theirs");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${theirs.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${theirs.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  assert.deepEqual(await newNotices(), [{
+    receiverId: f.member.id,
+    titleKey: "push.title.mcp_agent_account_revoked",
+    titleArgs: [agentName(f.membersAgent), "acct-other", "Docs"],
+    bodyArgs: ["acct-other", "MCP Accounts", agentName(f.membersAgent)],
+    title: `${agentName(f.membersAgent)} can no longer use acct-other’s Docs account`,
+    body: `acct-other took it back on MCP Accounts. ${agentName(f.membersAgent)} uses the shared account, if there is one.`,
+  }]);
+  // Taking it back from their own agent tells nobody.
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${theirs.id}/agents`, f.other.email, { agentIds: [f.othersAgent.id, f.membersAgent.id] })).status, 200);
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${theirs.id}/agents`, f.other.email, { agentIds: [f.membersAgent.id] })).status, 200);
+  assert.deepEqual(await newNotices(), []);
+
+  // An admin removes that account: the member's agent loses it (the member is told); the other member,
+  // whose account it was, gets their own "removed your account" notice instead.
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${theirs.id}/agents`, f.other.email, { agentIds: [f.membersAgent.id, f.othersAgent.id] })).status, 200);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${theirs.id}`, f.admin.email)).status, 204);
+  const removed = await newNotices();
+  assert.deepEqual(removed.map((notice) => [notice.receiverId, notice.titleKey, notice.body]), [[
+    f.member.id,
+    "push.title.mcp_agent_account_revoked",
+    `acct-admin removed acct-other’s Docs account on MCP Accounts. ${agentName(f.membersAgent)} uses the shared account, if there is one.`,
+  ]]);
+  assert.deepEqual((await notices("mcp_personal_revoked:")).map((notice) => notice.receiverId), [f.other.id]);
+
+  // An admin signs out a member's account: the agent's owner reads "removed"; the account's owner
+  // signing out their own (the grant stays, refused until they sign in again) tells nobody.
+  const again = await personalConnection(f, f.other.id, "Again");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${again.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/apps/${f.app.id}/connections/${again.id}/oauth`, f.other.email)).status, 204);
+  assert.deepEqual(await newNotices(), []);
+  await getDb().update(managedMcpCredentials).set({ authStatus: "ready", encryptedOAuth: storage("Again-token"), signedInByUserId: f.other.id, authorizedEndpointUrl: ENDPOINT }).where(eq(managedMcpCredentials.id, again.id));
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/apps/${f.app.id}/connections/${again.id}/oauth`, f.admin.email)).status, 204);
+  assert.deepEqual((await newNotices()).map((notice) => [notice.receiverId, notice.body]), [[
+    f.member.id,
+    `acct-admin removed acct-other’s Docs account on MCP Accounts. ${agentName(f.membersAgent)} uses the shared account, if there is one.`,
+  ]]);
+
+  // The account's owner deletes their own account: "took it back".
+  const third = await personalConnection(f, f.other.id, "Third");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${third.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${third.id}`, f.other.email)).status, 204);
+  assert.deepEqual((await newNotices()).map((notice) => [notice.receiverId, notice.body]), [[
+    f.member.id,
+    `acct-other took it back on MCP Accounts. ${agentName(f.membersAgent)} uses the shared account, if there is one.`,
+  ]]);
+
+  // An account taken off an agent whose App is turned off took nothing from it: no notice.
+  const fourth = await personalConnection(f, f.other.id, "Fourth");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${fourth.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  await getDb().update(managedMcpAssignments).set({ enabled: false }).where(and(eq(managedMcpAssignments.agentId, f.membersAgent.id), eq(managedMcpAssignments.mcpServerId, f.app.id)));
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${fourth.id}/agents/${f.membersAgent.id}`, f.other.email)).status, 200);
+  assert.deepEqual(await newNotices(), []);
+
+  // Only fixed words and names: no account label.
+  assert.equal(JSON.stringify(await notices("mcp_agent_revoked:")).includes(LABEL), false);
+});
+
+test("#wg-apps-ux:#61 (Tenny dfd0b785, Warden 7294baba): a member's own sign-in keeps its tools on its account; only Agents on that account use them, and only while the App has none", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  await getDb().update(managedMcpServers).set({ membersCanConnect: true, toolCatalog: [] }).where(eq(managedMcpServers.id, f.app.id));
+  const appRow = async () => (await getDb().select().from(managedMcpServers).where(eq(managedMcpServers.id, f.app.id)))[0]!;
+  const credential = async (id: string) => (await getDb().select().from(managedMcpCredentials).where(eq(managedMcpCredentials.id, id)))[0]!;
+  const versionBefore = (await appRow()).catalogVersion;
+
+  // The member's own sign-in (the fake provider lists `search`): kept on the account, not the App.
+  const personal = await startPersonal(app.baseUrl, f, f.member.email, { name: "Mine" });
+  assert.equal(personal.started.status, 200);
+  assert.equal((await personal.finish!("member-code")).status, 200);
+  const mineId = personal.started.body.connectionId as string;
+  assert.deepEqual((await credential(mineId)).toolCatalog?.map((tool) => tool.name), ["search"]);
+  assert.deepEqual([(await appRow()).toolCatalog, (await appRow()).catalogVersion], [[], versionBefore], "the App's catalogue is untouched");
+  assert.equal((await credential(f.team.id)).toolCatalog, null, "never on a shared Connection");
+  await getDb().insert(managedMcpPersonalGrants)
+    .values({ serverId: f.server.id, agentId: f.membersAgent.id, mcpServerId: f.app.id, connectionId: mineId, grantedByUserId: f.member.id })
+    .onConflictDoNothing();
+
+  const snapshotTools = async (agentId: string) => (await getManagedMcpRuntimeSnapshot(f.server.id, agentId)).tools
+    .filter((tool) => tool.mcpServerId === f.app.id).map((tool) => tool.toolName);
+  let calls = 0;
+  const callOAuth = (async () => { calls += 1; return { content: [{ type: "text" as const, text: "ok" }], isError: false }; }) as unknown as Parameters<typeof executeManagedMcpCall>[4];
+  const run = async (agentId: string, toolName: string) => executeManagedMcpCall(f.server.id, agentId, {
+    mcpServerId: f.app.id, toolName, arguments: {}, expectedConfigVersion: (await appRow()).configVersion, expectedAssignmentVersion: 1,
+  }, undefined, callOAuth);
+  const refusedAs = async (agentId: string, toolName: string) => {
+    const before = calls;
+    await assert.rejects(run(agentId, toolName), (error: Error & { code?: string }) => error.code === "managed_mcp_tool_not_allowed");
+    assert.equal(calls, before, "nothing reached the provider");
+  };
+
+  // The Agent on the member's account: that account's list. The owner's Agent, on the shared
+  // default: the App's list only (none), never the member's.
+  assert.deepEqual(await snapshotTools(f.membersAgent.id), ["search"]);
+  assert.deepEqual(await snapshotTools(f.ownersAgent.id), []);
+  await run(f.membersAgent.id, "search");
+  assert.equal(calls, 1);
+  await refusedAs(f.membersAgent.id, "delete_everything");
+  await refusedAs(f.ownersAgent.id, "search");
+
+  // allowed_tools only narrows: a list without `search` refuses it; unset allows the account's tools.
+  await getDb().insert(managedMcpAssignments).values({ serverId: f.server.id, mcpServerId: f.app.id, agentId: f.membersAgent.id, allowedTools: ["other"] });
+  assert.deepEqual(await snapshotTools(f.membersAgent.id), []);
+  await refusedAs(f.membersAgent.id, "search");
+  await refusedAs(f.membersAgent.id, "other");
+  await getDb().update(managedMcpAssignments).set({ allowedTools: null })
+    .where(and(eq(managedMcpAssignments.agentId, f.membersAgent.id), eq(managedMcpAssignments.mcpServerId, f.app.id)));
+  await run(f.membersAgent.id, "search");
+  assert.equal(calls, 2);
+
+  // A shared sign-in records the App's list: the Agent on the member's account switches to it, and
+  // its next config differs.
+  const fingerprintBefore = await agentManagedMcpFingerprint(f.server.id, f.membersAgent.id);
+  __setManagedMcpOAuthGatewayForTests({
+    start: async (_endpoint, provider) => {
+      provider.redirectToAuthorization(new URL(`https://auth.example.test/authorize?state=${encodeURIComponent(await provider.state!())}`));
+      return "REDIRECT";
+    },
+    complete: async (_endpoint, provider, code) => {
+      await provider.saveTokens({ access_token: `access-for-${code}`, token_type: "Bearer" });
+      return { workspaceName: LABEL };
+    },
+    listTools: async () => [{ name: "app_search", inputSchema: { type: "object" } }],
+  });
+  const started = await call(app.baseUrl, f, "POST", `/apps/${f.app.id}/connections/oauth/start`, f.owner.email, { name: "Another shared" });
+  assert.equal(started.status, 200);
+  const state = new URL(started.body.authorizationUrl as string).searchParams.get("state")!;
+  const cookie = started.headers.getSetCookie()[0]!.split(";")[0]!;
+  assert.equal((await fetch(`${app.baseUrl}/api/mcp/oauth/callback?state=${encodeURIComponent(state)}&code=shared-code`, { headers: { Cookie: cookie } })).status, 200);
+  assert.deepEqual((await appRow()).toolCatalog.map((tool) => tool.name), ["app_search"]);
+  assert.deepEqual(await snapshotTools(f.membersAgent.id), ["app_search"]);
+  await refusedAs(f.membersAgent.id, "search");
+  assert.notEqual(await agentManagedMcpFingerprint(f.server.id, f.membersAgent.id), fingerprintBefore);
+
+  // The owner's sign-out clears the account's list, and the Agent's next config differs again.
+  const fingerprintSignedIn = await agentManagedMcpFingerprint(f.server.id, f.membersAgent.id);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/apps/${f.app.id}/connections/${mineId}/oauth`, f.member.email)).status, 204);
+  assert.equal((await credential(mineId)).toolCatalog, null);
+  assert.notEqual(await agentManagedMcpFingerprint(f.server.id, f.membersAgent.id), fingerprintSignedIn);
+});
+
+/* ------------------------------------------------------------------ #wg-apps-ux:#61: whom a member's own account goes to */
+
+test("#61 rule: own / direct / refused (another member's account; App off for someone else's agent always, for one's own by the switch); the giver's role is never read", () => {
+  // The row as stored: the rule must not read `assistantOwnerUserId` (#proj-assistant:#41).
+  const agent: McpAgentOwnerFacts & { assistantOwnerUserId: string | null } = { creatorType: "user", creatorId: "creator", assistantOwnerUserId: null };
+  const none: McpAccountInUseFacts = { used: null, explicitlyOff: false };
+  const shared: McpAccountInUseFacts = { used: { connectionId: "team", ownerKind: "shared", ownerUserId: null }, explicitlyOff: false };
+  const alices: McpAccountInUseFacts = { used: { connectionId: "alice", ownerKind: "personal", ownerUserId: "alice" }, explicitlyOff: false };
+  const givers: McpAccountInUseFacts = { used: { connectionId: "mine-2", ownerKind: "personal", ownerUserId: "giver" }, explicitlyOff: false };
+  const off: McpAccountInUseFacts = { ...none, explicitlyOff: true };
+  const classify = (giverUserId: string, inUse: McpAccountInUseFacts, membersCanConnect = false, who: typeof agent = agent) =>
+    classifyPersonalGrantTarget({ giverUserId, agent: who, inUse, membersCanConnect });
+  assert.deepEqual(classify("creator", shared), { kind: "own" });
+  // #proj-assistant:#41: `assistantOwnerUserId` is never read; only the human creator makes an Agent one's own.
+  assert.deepEqual(classify("pa-owner", shared, false, { ...agent, assistantOwnerUserId: "pa-owner" }), { kind: "direct" }, "a legacy assistant is not its owner's own");
+  assert.deepEqual(classify("creator", none, false, { ...agent, assistantOwnerUserId: "pa-owner" }), { kind: "own" }, "only the creator counts");
+  assert.deepEqual(classify("giver", none), { kind: "direct" });
+  assert.deepEqual(classify("giver", shared), { kind: "direct" }, "personal over shared: nobody asked");
+  assert.deepEqual(classify("giver", givers), { kind: "direct" }, "on another of the giver's own accounts");
+  assert.deepEqual(classify("giver", alices), { kind: "refused", reason: "uses_another_personal_account" });
+  assert.deepEqual(classify("creator", alices), { kind: "refused", reason: "uses_another_personal_account" }, "never moved, one's own agent included");
+  assert.deepEqual(classify("giver", off, true), { kind: "refused", reason: "app_off_for_agent" }, "someone else's: whatever the switch");
+  assert.deepEqual(classify("giver", off, false), { kind: "refused", reason: "app_off_for_agent" });
+  assert.deepEqual(classify("creator", off, true), { kind: "own" }, "one's own: the switch decides");
+  assert.deepEqual(classify("creator", off, false), { kind: "refused", reason: "app_off_for_agent" });
+  assert.deepEqual(
+    [[true, true], [true, false], [false, true], [false, false]].map(([ownAgent, membersCanConnect]) => appOffForAgentAllowsGive({ ownAgent: ownAgent!, membersCanConnect: membersCanConnect! })),
+    [true, false, false, false],
+  );
+});
+
+test("#61 (a): someone else's agent on the shared account, a legacy pin or none is given directly; its creator and the admins are told, never a label", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const mine = await personalConnection(f, f.member.id, "Mine");
+  // On the shared default; pinned to Ops (a legacy pin); on no account (a new agent of the other member, with the default gone below).
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${f.ops.id}/agents`, f.admin.email, { agentIds: [f.ownersAgent.id] })).status, 200);
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.othersAgent.id, f.app.id), f.team.id);
+  const given = await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents`, f.member.email, { agentIds: [f.othersAgent.id, f.ownersAgent.id] });
+  assert.equal(given.status, 200, JSON.stringify(given.body));
+  assert.deepEqual([given.body.added.sort(), given.body.notGiven], [[f.othersAgent.id, f.ownersAgent.id].sort(), []]);
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.othersAgent.id, f.app.id), mine.id, "personal over shared");
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.ownersAgent.id, f.app.id), mine.id, "personal over a legacy pin");
+  const told = await notices("mcp_personal_grant:");
+  assert.deepEqual(told.filter((notice) => notice.eventKey.endsWith(f.othersAgent.id)).map((notice) => notice.receiverId).sort(), [f.other.id, f.owner.id, f.admin.id].sort(), "its creator and the admins");
+  assert.deepEqual(told.filter((notice) => notice.eventKey.endsWith(f.ownersAgent.id)).map((notice) => notice.receiverId).sort(), [f.owner.id, f.admin.id].sort());
+  assert.match(JSON.stringify(told.find((notice) => notice.receiverId === f.other.id)!.payload), /now uses acct-member's own Docs account/u);
+
+  await getDb().update(managedMcpCredentials).set({ isServerDefault: false }).where(eq(managedMcpCredentials.id, f.team.id));
+  const fresh = await createAgent(f.server.id, `Fresh${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: f.other.id });
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, fresh.id, f.app.id), null);
+  assert.deepEqual((await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${fresh.id}`, f.member.email)).body.added, [fresh.id]);
+  assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, fresh.id, f.app.id), mine.id);
+});
+
+test("#61 (b): the App off for an agent: someone else's is refused (app_off_for_agent) whatever the switch; one's own is given only while members can connect", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const mine = await personalConnection(f, f.member.id, "Mine");
+  for (const agentId of [f.othersAgent.id, f.membersAgent.id]) {
+    assert.equal((await call(app.baseUrl, f, "PUT", `/agents/${agentId}/assignments/${f.app.id}`, f.admin.email, { enabled: false })).status, 200);
+  }
+  const give = (agentId: string) => call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${agentId}`, f.member.email);
+  const membersCanConnect = (on: boolean) => getDb().update(managedMcpServers).set({ membersCanConnect: on }).where(eq(managedMcpServers.id, f.app.id));
+
+  await membersCanConnect(false);
+  assert.deepEqual((await give(f.othersAgent.id)).body.notGiven, [{ agentId: f.othersAgent.id, reason: "app_off_for_agent" }]);
+  assert.deepEqual((await give(f.membersAgent.id)).body.notGiven, [{ agentId: f.membersAgent.id, reason: "app_off_for_agent" }]);
+  assert.equal((await grantsOf(f)).size, 0, "nothing written");
+
+  await membersCanConnect(true);
+  const others = await give(f.othersAgent.id);
+  assert.deepEqual([others.body.added, others.body.notGiven], [[], [{ agentId: f.othersAgent.id, reason: "app_off_for_agent" }]], "someone else's: still refused");
+  const own = await give(f.membersAgent.id);
+  assert.deepEqual([own.body.added, own.body.notGiven], [[f.membersAgent.id], []], "one's own: the switch decides");
+  assert.deepEqual([...(await grantsOf(f)).keys()], [f.membersAgent.id]);
+  assert.equal((await notices("mcp_personal_grant:")).length, 0, "nobody told: refused, or one's own");
+});
+
+test("#61 (c): an agent on Alice's account: Bob is refused and nothing changes; once Alice, an admin or its creator takes it back, Bob can give it", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const carol = await seedUser("acct-carol");
+  await addMember(f.server.id, carol.id, "member");
+  const carols = await createAgent(f.server.id, `CarolsBot${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: carol.id });
+  const alices = await personalConnection(f, f.other.id, "Alice's");
+  const bobs = await personalConnection(f, f.member.id, "Bob's");
+  const give = (email: string, connectionId: string) => call(app.baseUrl, f, "PUT", `/connections/${connectionId}/agents/${carols.id}`, email);
+
+  for (const taker of [f.other, f.admin, carol]) {
+    assert.deepEqual((await give(f.other.email, alices.id)).body.added, [carols.id], "Alice gives hers");
+    const beforeNotices = (await notices("mcp_")).length;
+    const refused = await give(f.member.email, bobs.id);
+    assert.equal(refused.status, 200, JSON.stringify(refused.body));
+    assert.deepEqual([refused.body.added, refused.body.moved, refused.body.notGiven], [[], [], [{ agentId: carols.id, reason: "uses_another_personal_account" }]]);
+    assert.equal((await grantsOf(f)).get(carols.id), alices.id, "never moved");
+    assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, carols.id, f.app.id), alices.id);
+    assert.equal((await notices("mcp_")).length, beforeNotices, "nobody told");
+    // Alice giving the account it already has: a no-op.
+    const again = await give(f.other.email, alices.id);
+    assert.deepEqual([again.body.added, again.body.notGiven], [[], []]);
+
+    const taken = await call(app.baseUrl, f, "DELETE", `/connections/${alices.id}/agents/${carols.id}`, taker.email);
+    assert.equal(taken.status, 200, JSON.stringify(taken.body));
+    assert.deepEqual(taken.body.removed, [carols.id]);
+    const given = await give(f.member.email, bobs.id);
+    assert.deepEqual([given.body.added, given.body.notGiven], [[carols.id], []], `after ${taker.displayName} took it back`);
+    assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, carols.id, f.app.id), bobs.id);
+    assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${bobs.id}/agents/${carols.id}`, f.member.email)).status, 200);
+  }
+});
+
+test("#61: who may take a member's account off an agent, and what they learn; the owner and the agent's creator are told", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const others = await personalConnection(f, f.other.id, "Other's");
+  assert.deepEqual((await call(app.baseUrl, f, "PUT", `/connections/${others.id}/agents`, f.other.email, { agentIds: [f.membersAgent.id, f.othersAgent.id, f.ownersAgent.id] })).body.added.length, 3);
+  const bystander = await seedUser("acct-bystander");
+  await addMember(f.server.id, bystander.id, "member");
+  const del = (agentId: string, email: string) => call(app.baseUrl, f, "DELETE", `/connections/${others.id}/agents/${agentId}`, email);
+
+  // A bystander: 404, nothing read; a creator asking about their agent not on it: 404.
+  const byBystander = await del(f.membersAgent.id, bystander.email);
+  assert.deepEqual([byBystander.status, byBystander.body.agentIds], [404, undefined]);
+  const membersSecond = await createAgent(f.server.id, `MembersTwo${f.suffix}`, { runtime: "claude", model: "sonnet", creatorType: "user", creatorId: f.member.id });
+  const notOn = await del(membersSecond.id, f.member.email);
+  assert.deepEqual([notOn.status, notOn.body.agentIds], [404, undefined]);
+  assert.equal((await grantsOf(f)).size, 3);
+
+  // The creator takes it off their agent: they learn only that one; the owner is told.
+  const byCreator = await del(f.membersAgent.id, f.member.email);
+  assert.equal(byCreator.status, 200, JSON.stringify(byCreator.body));
+  assert.deepEqual([byCreator.body.removed, byCreator.body.agentIds], [[f.membersAgent.id], []]);
+  assert.deepEqual((await notices("mcp_personal_taken_back:")).map((notice) => notice.receiverId), [f.other.id]);
+  const again = await del(f.membersAgent.id, f.member.email);
+  assert.deepEqual([again.status, again.body.agentIds], [404, undefined]);
+
+  // An admin takes it off the owner's agent: the account's owner and the agent's creator are told.
+  const byAdmin = await del(f.ownersAgent.id, f.admin.email);
+  assert.deepEqual([byAdmin.status, byAdmin.body.removed, byAdmin.body.agentIds], [200, [f.ownersAgent.id], []]);
+  assert.deepEqual((await notices("mcp_personal_taken_back:")).map((notice) => notice.receiverId), [f.other.id, f.other.id]);
+  assert.deepEqual((await notices("mcp_agent_revoked:account:")).map((notice) => notice.receiverId), [f.owner.id], "the agent's creator");
+
+  // The owner reads the whole list.
+  const byOwner = await call(app.baseUrl, f, "PUT", `/connections/${others.id}/agents`, f.other.email, { agentIds: [f.othersAgent.id, membersSecond.id] });
+  assert.deepEqual(byOwner.body.agentIds.sort(), [f.othersAgent.id, membersSecond.id].sort());
+  // Their own legacy personal assistant is no agent to them (#proj-assistant:#41).
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${others.id}/agents`, f.other.email, { agentIds: [f.othersAssistant.id] })).status, 404);
+});
+
+test("#61: every give and take-back is audited with the actor, the agent, the App and the account kind; no notice or audit entry carries the account label or an email", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const mine = await personalConnection(f, f.member.id, "Mine");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${f.othersAgent.id}`, f.member.email)).status, 200);
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${mine.id}/agents/${f.ownersAgent.id}`, f.member.email)).status, 200);
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.othersAgent.id}`, f.member.email)).status, 200, "by its owner");
+  assert.equal((await call(app.baseUrl, f, "DELETE", `/connections/${mine.id}/agents/${f.ownersAgent.id}`, f.admin.email)).status, 200, "by an admin");
+  assert.equal((await call(app.baseUrl, f, "PUT", `/connections/${f.ops.id}/agents`, f.admin.email, { agentIds: [f.othersAgent.id] })).status, 200, "a shared pin");
+
+  const rows = await audit(f, "mcp_connection.agents_changed");
+  const facts = rows.map((row) => {
+    const metadata = row.metadata as Json;
+    return [row.actorId, metadata.appId, metadata.ownerKind, metadata.added, metadata.removed];
+  });
+  assert.deepEqual(facts, [
+    [f.member.id, f.app.id, "personal", [f.othersAgent.id], []],
+    [f.member.id, f.app.id, "personal", [f.ownersAgent.id], []],
+    [f.member.id, f.app.id, "personal", [], [f.othersAgent.id]],
+    [f.admin.id, f.app.id, "personal", [], [f.ownersAgent.id]],
+    [f.admin.id, f.app.id, "shared", [f.othersAgent.id], []],
+  ]);
+  assert.equal((rows[3]!.metadata as Json).via, "take_back");
+  const everything = JSON.stringify({ rows, notices: await notices("mcp_") });
+  assert.equal(everything.includes(LABEL), false, "no account label");
+  for (const user of [f.owner, f.admin, f.member, f.other]) assert.equal(everything.includes(user.email), false, "no email");
+  assert.ok((await notices("mcp_")).length >= 4, "the notices were checked");
+});
+
+test("#61 (Tenny 858e197a, round 2): with the account model on, an admin-excluded agent's member account is used and counts: another member's give is refused, the grant stays", async ({ app }) => {
+  const f = await seed();
+  await setFlag(true);
+  const setModel = (on: boolean) => getDb().insert(featureFlags)
+    .values({ key: MCP_ACCOUNT_MODEL_FEATURE_FLAG_KEY, randomizationUnit: "server", salt: "test", defaultEnabled: on })
+    .onConflictDoUpdate({ target: featureFlags.key, set: { defaultEnabled: on } });
+  try {
+    await setModel(true);
+    // Round 2 (cindyz 8999b277): an admin's exclusion only keeps the default shared account away, so
+    // Bob's account given to the agent is used, members_can_connect or not.
+    await getDb().update(managedMcpServers).set({ membersCanConnect: false }).where(eq(managedMcpServers.id, f.app.id));
+    const bobs = await personalConnection(f, f.other.id, "Bobs");
+    const alices = await personalConnection(f, f.member.id, "Alices");
+    await getDb().insert(managedMcpPersonalGrants).values({ serverId: f.server.id, agentId: f.ownersAgent.id, mcpServerId: f.app.id, connectionId: bobs.id, grantedByUserId: f.other.id });
+    await getDb().insert(managedMcpAppExclusions).values({ serverId: f.server.id, mcpServerId: f.app.id, agentId: f.ownersAgent.id, source: "admin", excludedByUserId: f.owner.id });
+    assert.equal(await admittedMcpConnectionId(getDb(), f.server.id, f.ownersAgent.id, f.app.id), bobs.id, "excluded from the default; Bob's account is used");
+
+    const given = await call(app.baseUrl, f, "PUT", `/connections/${alices.id}/agents/${f.ownersAgent.id}`, f.member.email);
+    assert.deepEqual(given.body.notGiven, [{ agentId: f.ownersAgent.id, reason: "uses_another_personal_account" }], JSON.stringify(given.body));
+    assert.equal((await grantsOf(f)).get(f.ownersAgent.id), bobs.id, "Bob's grant stays");
+  } finally {
+    await setModel(false);
+  }
 });

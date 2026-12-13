@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { resolveProviderConfigForServer } from "./agentRuntimeProviderTargetService";
 /**
  * Daily hosted spend for the observability report (antiproton#886). Only the
@@ -204,7 +205,9 @@ export async function pullHostedRuntimeDailySpend(input: { now?: Date } = {}): P
 export function startHostedRuntimeDailySpendWorker(input: { tracer?: Tracer; intervalMs?: number } = {}) {
   const tracer = input.tracer ?? noopTracer;
   let running = false;
+  const ready = primaryJobReady();
   const tick = () => {
+    if (!ready()) return;
     if (running || (!resolveProviderConfig("antiproton") && !resolveProviderConfig("antiproton", process.env, "canary"))) return;
     running = true;
     void (async () => {

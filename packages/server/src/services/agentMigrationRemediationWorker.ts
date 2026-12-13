@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { hostname } from "node:os";
 import { currentDate, setClockInterval } from "@botiverse/raft-shared";
 import type { Server as SocketServer } from "socket.io";
@@ -7,6 +8,7 @@ import {
   claimAgentMigrationAutoStartRemediation,
   claimAgentMigrationCancellationCleanup,
   claimAgentMigrationSourceArchiveRetry,
+  closeAgentMigrationPrecopyBeginTimeout,
   completeAgentMigrationAutoStart,
   recordAgentMigrationAutoStartFailure,
   recordAgentMigrationSourceArchiveAttemptFailed,
@@ -198,6 +200,24 @@ async function sweepDeadline(input: Pick<AgentMigrationRemediationDrainInput, "i
   return swept;
 }
 
+/**
+ * Two-pass moves whose source never began pass 1 within the ordinary prep
+ * window (closeAgentMigrationPrecopyBeginTimeout): end the window, a bounded
+ * batch per tick, and tell the clients (the gate changed).
+ */
+async function closePrecopyBeginTimeouts(input: Pick<AgentMigrationRemediationDrainInput, "io"> & {
+  now: Date;
+}): Promise<boolean> {
+  let closed = false;
+  for (let index = 0; index < MAX_DEADLINE_ABORTS_PER_TICK; index += 1) {
+    const migration = await closeAgentMigrationPrecopyBeginTimeout({ now: input.now });
+    if (!migration) break;
+    closed = true;
+    await emitAgentMigrationUpdated(input.io, migration);
+  }
+  return closed;
+}
+
 async function retrySourceArchive(input: Pick<AgentMigrationRemediationDrainInput, "io" | "orchestrator"> & {
   now: Date;
 }): Promise<boolean> {
@@ -228,6 +248,7 @@ export async function drainAgentMigrationRemediation(input: AgentMigrationRemedi
   autoStart: boolean;
   cancellation: boolean;
   deadline: boolean;
+  precopyBeginTimeout: boolean;
   sourceArchive: boolean;
 }> {
   const now = input.now ?? currentDate();
@@ -245,8 +266,9 @@ export async function drainAgentMigrationRemediation(input: AgentMigrationRemedi
     now,
   });
   const deadline = await sweepDeadline({ io: input.io, orchestrator: input.orchestrator, now });
+  const precopyBeginTimeout = await closePrecopyBeginTimeouts({ io: input.io, now });
   const sourceArchive = await retrySourceArchive({ io: input.io, orchestrator: input.orchestrator, now });
-  return { autoStart, cancellation, deadline, sourceArchive };
+  return { autoStart, cancellation, deadline, precopyBeginTimeout, sourceArchive };
 }
 
 export function startAgentMigrationRemediationWorker(input: AgentMigrationRemediationWorkerInput): { stop(): void } {
@@ -257,7 +279,9 @@ export function startAgentMigrationRemediationWorker(input: AgentMigrationRemedi
   });
   const drainRemediation = input.drainRemediation ?? drainAgentMigrationRemediation;
   observability.startup();
+  const ready = primaryJobReady();
   const drain = async () => {
+    if (!ready()) return;
     if (stopped || running) return;
     running = true;
     try {

@@ -2,9 +2,9 @@ import { schedulePaidLifecycleForServer } from "./paidLifecycleService";
 import { agentFindableBy } from "./agentMemberListPolicy";
 import { JointActorUnavailableError, lockJointUsersFirst, prepareJointHumanMembershipMirror } from "./jointHumanMembershipMirror";
 import { NotificationLevelError, setLevel as setNotificationLevel } from "./notifications/settings";
-import { archiveAssistantsOfDepartingOwner, type DepartedOwnerAssistants } from "./assistantDepartureService";
-import { removeWeChatBridgeOfDeletedServer } from "./wechatBridgeCleanup";
 import { ensureAllChannelHumanRows } from "./allChannelMembership";
+// Until P5 (#proj-assistant:#41 P5): a departing owner's legacy assistants are archived with them.
+import { archiveAssistantsOfDepartingOwner, type DepartedOwnerAssistants } from "./assistantDepartureService";
 import { kickAgentRuntimeProvisionWorker } from "./agentRuntimeProvisionService";
 import { revokeSocketAccess } from "../socket/accessRevocation";
 import { broadcastAgentCredentialRevocation } from "../replicaRouter";
@@ -15,16 +15,17 @@ import { findAgentsBoundToMachines } from "./computerAgents";
 import { cancelHandoversToDepartingDesignee, findComputersHandedOverBy, notifyHandoversToDepartedDesignee, type DepartedDesigneeHandover } from "./computerHandoverService";
 import { closeDeviceSessionKeys } from "./deviceSessionKeys";
 import { createHash } from "crypto";
-import { eq, and, asc, isNull, inArray, sql, count, ne, or, lt } from "drizzle-orm";
+import { eq, and, asc, isNull, inArray, sql, count, ne, or, lt, type SQL, type SQLWrapper } from "drizzle-orm";
 import { headcountAgent } from "./agentMemberListPolicy";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { lockActorMembershipRow } from "../lib/actorMembershipFence";
 import { sqlUuidOrNull } from "../db/sqlUuid";
+import { afterAmbientCommit } from "../db/ambientTransaction";
 import { CURRENT_CONTRACT_VERSION } from "./serverSetupStateService";
-import { computers, machines, servers, serverMembers, serverMembershipDepartures, serverMemberRoleAuditEvents, serverAgentMembers, users, channels, channelHumans, messages, agents, subscriptions, threadFollows, oauthAccessTokens, oauthUserConsents, oauthLinkPreviewDeclines, jointChannelServers, userNotificationLevelVersions, managedMcpCredentials, managedMcpPersonalGrants, oauthClientInstalls } from "../db/schema";
+import { computers, machines, servers, serverMembers, serverMembershipDepartures, serverMemberRoleAuditEvents, serverAgentMembers, users, channels, channelHumans, messages, agents, subscriptions, threadFollows, oauthAccessTokens, oauthUserConsents, oauthLinkPreviewDeclines, jointChannelServers, userNotificationLevelVersions, managedMcpCredentials, managedMcpPersonalGrants, oauthClientInstalls, agentCredentials } from "../db/schema";
 import { emitAppFacingMemberEvents, kickAppNotificationDelivery } from "./appNotificationDeliveryService";
 import { recordAppInstallationRemoval } from "./appInstallationRemovals";
-import { ALL_CHANNEL_TEAM_THRESHOLD, DEPRECATED_GRAVATAR_HASH, canTransitionServerRole, currentDate, hasServerCapability, isAdminOrOwner, isOwnerRole, isRaftThemeId, MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES, parseChannelSideLayout, type ChannelSideLayout, type MemberAttachedComputer, type MemberRemovalImpact, type RaftThemeId, type RailMobilePlaceKey, type RailPlaceKey, type ServerRole } from "@botiverse/raft-shared";
+import { ALL_CHANNEL_TEAM_THRESHOLD, DEPRECATED_GRAVATAR_HASH, canTransitionServerRole, currentDate, hasServerCapability, isAdminOrOwner, isOwnerRole, isRaftThemeId, MEMBER_REMOVAL_IMPACT_MAX_COMPUTER_NAMES, parseChannelSideLayout, type ChannelSideLayout, type MemberAttachedComputer, type MemberRemovalImpact, type RaftThemeId, type RailPlaceKey, type ServerRole } from "@botiverse/raft-shared";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
 import * as serverAgreementService from "./serverAgreementService";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
@@ -38,6 +39,9 @@ import { announceSeatJoinBlocksForSeatChange } from "./listChangedRealtime";
 import { assertHumanAccountRoom } from "./deploymentUserLimit";
 import { bumpAgentConfigRevision } from "./agentConfigRevision";
 import { mobileRailPlacesUpdateColumns, railPlacesUpdateColumns } from "./railPlacesService";
+import type { MobileRailPlacesUpdate } from "./railPlacesService";
+import { resolveHumanChannelMemberSql } from "./humanChannelMembership";
+import { oneLineNameBreakRefusal } from "./oneLineName";
 
 export interface SidebarOrderPreferences {
   channelOrder: string[];
@@ -276,6 +280,23 @@ export class MemberRemovalComputerRevokeDeniedError extends Error {
     super("member_removal_computer_revoke_denied");
     this.name = "MemberRemovalComputerRevokeDeniedError";
   }
+}
+
+/** A server's name as the one-line rule's refusal names it (oneLineName.ts). */
+export const SERVER_NAME_NOUN = "A server's name";
+
+/**
+ * Why a server can't be renamed to `name` (trimmed) by the one-line rule
+ * (oneLineName.ts): the refusal sentence, or null. A rename that sends the
+ * name the server already has is not checked again, so a name stored before
+ * this rule doesn't make a save of the other fields fail; the stored name is
+ * read only when the new one breaks the rule.
+ */
+export async function serverRenameOneLineRefusal(serverId: string, name: string): Promise<string | null> {
+  const reason = oneLineNameBreakRefusal(name, SERVER_NAME_NOUN);
+  if (!reason) return null;
+  const [current] = await getDb().select({ name: servers.name }).from(servers).where(eq(servers.id, serverId));
+  return current?.name === name ? null : reason;
 }
 
 export async function createServer(name: string, slug: string, ownerId: string) {
@@ -1107,8 +1128,7 @@ export async function getServerMemberProfile(serverId: string, userId: string, r
       eq(agents.creatorType, "user"),
       eq(agents.creatorId, user.userId),
       isNull(agents.deletedAt),
-      // A personal assistant's creator is its owner: their profile lists it
-      // to them alone, and to nobody else (agentFindableBy).
+      // Never a removed personal assistant's row (agentFindableBy).
       agentFindableBy({ userId: requesterId }),
     ))
     .orderBy(asc(agents.createdAt));
@@ -1279,10 +1299,6 @@ export async function addMember(
 }
 
 /**
- * Returns the personal assistants archived with the departing member, so the
- * caller can tell clients (`agent:deleted`, archive updated) as an archive does.
- */
-/**
  * For a channel writer that removes Guests: after it holds the channel row,
  * lock the server (FOR SHARE) and these people's membership rows (FOR UPDATE,
  * by user id). That keeps the global order channel -> server -> member ->
@@ -1302,10 +1318,11 @@ export async function lockServerMembershipsAfterChannel(tx: DatabaseTransaction,
   `);
 }
 
-/** What a committed member removal still owes: app delivery, assistant runtime and credential-stream closes, socket revocation, revoked Computers' connections. */
+/** What a committed member removal still owes: app delivery, legacy assistant runtime and credential-stream closes, socket revocation, revoked Computers' connections. */
 export interface RemovedMemberEffects {
   announced: boolean;
-  departedAssistants: DepartedOwnerAssistants | null;
+  /** The departing owner's legacy personal assistants archived with them (until P5, #proj-assistant:#41 P5). Absent in a durable payload written without it (a Guest has none). */
+  departedAssistants?: DepartedOwnerAssistants | null;
   revokedCredentialAgentIds: string[];
   /** The Computers this person attached here, revoked with the membership: what to close after commit. */
   revokedComputers: { agentIds: string[]; machineIds: string[]; detached: DetachedComputer[] };
@@ -1324,8 +1341,7 @@ export interface RemovedMemberEffects {
 }
 
 export interface RemovedMember {
-  archivedAssistantIds: string[];
-  /** Tasks the archived assistants had claimed, released with them: the caller sends `task:updated` (broadcastTasksUpdated). */
+  /** Tasks the archived legacy assistants had claimed, released with them: the caller sends `task:updated` (broadcastTasksUpdated). */
   releasedTaskIds: string[];
   /** Computers taken offline with the membership; the caller tells the owners of the agents on them (computerDetachedNotices.ts). */
   detachedComputers: DetachedComputer[];
@@ -1343,7 +1359,7 @@ export async function removeMember(serverId: string, userId: string, options: Re
     await lockJointUsersFirst(tx, { userIds: [userId, options.actorUserId] });
     return removeMemberInTransaction(tx, serverId, userId, options);
   });
-  if (!effects) return { archivedAssistantIds: [], releasedTaskIds: [], detachedComputers: [], disconnectedComputers: [] };
+  if (!effects) return { releasedTaskIds: [], detachedComputers: [], disconnectedComputers: [] };
   return finishRemovedMember(serverId, userId, effects);
 }
 
@@ -1686,6 +1702,9 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
     await tx.update(managedMcpCredentials)
       .set({
         authStatus: "needs_auth",
+        // Its own tool list too (#wg-apps-ux:#61, Tenny 2d723785): nothing reads it once the owner is
+        // gone, and it should not outlive them on the row.
+        toolCatalog: null,
         credentialVersion: sql`${managedMcpCredentials.credentialVersion} + 1`,
         updatedAt: departedAt,
       })
@@ -1705,8 +1724,10 @@ export async function executeMemberRemoval(tx: DatabaseTransaction, prepared: Pr
     await reconcileServerExternalFreeze(tx, serverId, departedAt, { clearOnly: true });
   }
 
-  // The user's personal assistants leave with them (archived, hosted runtime
-  // deleted, credentials revoked): nobody else may run them.
+  // The user's legacy personal assistants leave with them (archived, hosted
+  // runtime deleted, credentials revoked): otherwise one would turn into an
+  // ordinary agent once its owner's account is gone (the owner FK is ON DELETE
+  // SET NULL). Until P5 drops the column (#proj-assistant:#41 P5).
   effects.departedAssistants = await archiveAssistantsOfDepartingOwner(tx, {
     serverId,
     ownerUserId: userId,
@@ -1924,7 +1945,6 @@ export async function finishRemovedMember(serverId: string, userId: string, effe
     await noticeConnectionsOfDepartedMember({ serverId, userId, departedAt: effects.departedAt });
   }
   return {
-    archivedAssistantIds: departed?.agentIds ?? [],
     releasedTaskIds: departed?.releasedTaskIds ?? [],
     detachedComputers: effects.revokedComputers.detached,
     disconnectedComputers: effects.disconnectedComputers ?? [],
@@ -2836,41 +2856,63 @@ export async function getMemberSidebarOrder(serverId: string, userId: string, op
   };
 }
 
-export async function getSanitizedMemberSidebarOrder(serverId: string, userId: string, opts: { traceQuery?: DbQueryTracer } = {}): Promise<SidebarOrderPreferences | null> {
-  const db = getDb();
-  const traceQuery = opts.traceQuery ?? untracedDbQuery;
+/**
+ * The sanitized sidebar-order statement: each stored id array of the member's
+ * server_members row, kept in order, without what they can no longer see.
+ *
+ * The member channel predicate (resolveHumanChannelMemberSql: up to a
+ * seven-table EXISTS for joints, more with joint source exit on) is evaluated
+ * once, in `visible_channels`, over the ids stored in channelOrder,
+ * pinnedChannelIds and pinnedOrder, and each of those arrays filters against
+ * it. Inlined into each array instead, Postgres planned it three times: on the
+ * read replica planning took ~0.7 s against ~15 ms of execution.
+ * MATERIALIZED states what referencing the CTE three times already implies
+ * (Postgres inlines a CTE only when it is referenced once): it is planned
+ * and run once, never folded back into each array.
+ */
+export function sanitizedMemberSidebarOrderSql(serverId: string, userId: string, sidebarMember: SQLWrapper): SQL {
   // Stored ids are text; turn each into a uuid once (NULL when it is not
   // one) so the existence checks below are primary-key probes. Comparing
   // id::text instead hides the channels/agents primary keys.
   const sidebarElementUuid = sqlUuidOrNull(sql.raw("e.id"));
-  const result = await traceQuery(
-    "servers.sidebar_order_by_member_sanitized",
-    () => db.execute(sql`
+  return sql`
+      WITH visible_channels AS MATERIALIZED (
+        -- The stored ids of the arrays that keep visible channels, each
+        -- judged once: a channel the member may see in the sidebar (public,
+        -- or private/joint they are a member of), live and not archived.
+        SELECT c.id
+        FROM channels c
+        WHERE c.id = ANY(ARRAY(
+            SELECT e_uuid.uid
+            FROM server_members csm
+            CROSS JOIN LATERAL (
+              SELECT id FROM json_array_elements_text(COALESCE(csm.sidebar_channel_order, '[]'::json)) e(id)
+              UNION ALL
+              SELECT id FROM json_array_elements_text(COALESCE(csm.pinned_channel_ids, '[]'::json)) e(id)
+              UNION ALL
+              SELECT id FROM json_array_elements_text(COALESCE(csm.pinned_order, '[]'::json)) e(id)
+            ) e
+            CROSS JOIN LATERAL (SELECT ${sidebarElementUuid} AS uid) e_uuid
+            WHERE csm.server_id = ${serverId}
+              AND csm.user_id = ${userId}
+          ))
+          AND c.server_id = ${serverId}
+          AND (
+            c.type = 'channel'
+            OR (
+              c.type IN ('private', 'joint')
+              AND ${sidebarMember}
+            )
+          )
+          AND c.deleted_at IS NULL
+          AND c.archived_at IS NULL
+      )
       SELECT
         COALESCE((
           SELECT array_agg(id ORDER BY ord)
           FROM json_array_elements_text(COALESCE(sm.sidebar_channel_order, '[]'::json)) WITH ORDINALITY e(id, ord)
           CROSS JOIN LATERAL (SELECT ${sidebarElementUuid} AS uid) e_uuid
-          WHERE EXISTS (
-            SELECT 1
-            FROM channels c
-            WHERE c.id = e_uuid.uid
-              AND c.server_id = ${serverId}
-              AND (
-                c.type = 'channel'
-                OR (
-                  c.type IN ('private', 'joint')
-                  AND EXISTS (
-                    SELECT 1
-                    FROM channel_humans ch
-                    WHERE ch.channel_id = c.id
-                      AND ch.user_id = ${userId}
-                  )
-                )
-              )
-              AND c.deleted_at IS NULL
-              AND c.archived_at IS NULL
-          )
+          WHERE EXISTS (SELECT 1 FROM visible_channels v WHERE v.id = e_uuid.uid)
         ), ARRAY[]::text[]) AS "channelOrder",
         COALESCE((
           SELECT array_agg(id ORDER BY ord)
@@ -2908,26 +2950,7 @@ export async function getSanitizedMemberSidebarOrder(serverId: string, userId: s
           SELECT array_agg(id ORDER BY ord)
           FROM json_array_elements_text(COALESCE(sm.pinned_channel_ids, '[]'::json)) WITH ORDINALITY e(id, ord)
           CROSS JOIN LATERAL (SELECT ${sidebarElementUuid} AS uid) e_uuid
-          WHERE EXISTS (
-            SELECT 1
-            FROM channels c
-            WHERE c.id = e_uuid.uid
-              AND c.server_id = ${serverId}
-              AND (
-                c.type = 'channel'
-                OR (
-                  c.type IN ('private', 'joint')
-                  AND EXISTS (
-                    SELECT 1
-                    FROM channel_humans ch
-                    WHERE ch.channel_id = c.id
-                      AND ch.user_id = ${userId}
-                  )
-                )
-              )
-              AND c.deleted_at IS NULL
-              AND c.archived_at IS NULL
-          )
+          WHERE EXISTS (SELECT 1 FROM visible_channels v WHERE v.id = e_uuid.uid)
           OR EXISTS (
             SELECT 1
             FROM channels c
@@ -2955,26 +2978,7 @@ export async function getSanitizedMemberSidebarOrder(serverId: string, userId: s
           SELECT array_agg(id ORDER BY ord)
           FROM json_array_elements_text(COALESCE(sm.pinned_order, '[]'::json)) WITH ORDINALITY e(id, ord)
           CROSS JOIN LATERAL (SELECT ${sidebarElementUuid} AS uid) e_uuid
-          WHERE EXISTS (
-            SELECT 1
-            FROM channels c
-            WHERE c.id = e_uuid.uid
-              AND c.server_id = ${serverId}
-              AND (
-                c.type = 'channel'
-                OR (
-                  c.type IN ('private', 'joint')
-                  AND EXISTS (
-                    SELECT 1
-                    FROM channel_humans ch
-                    WHERE ch.channel_id = c.id
-                      AND ch.user_id = ${userId}
-                  )
-                )
-              )
-              AND c.deleted_at IS NULL
-              AND c.archived_at IS NULL
-          )
+          WHERE EXISTS (SELECT 1 FROM visible_channels v WHERE v.id = e_uuid.uid)
           OR EXISTS (
             SELECT 1
             FROM channels c
@@ -3045,7 +3049,19 @@ export async function getSanitizedMemberSidebarOrder(serverId: string, userId: s
        AND s.deleted_at IS NULL
       WHERE sm.server_id = ${serverId}
         AND sm.user_id = ${userId}
-    `),
+  `;
+}
+
+export async function getSanitizedMemberSidebarOrder(serverId: string, userId: string, opts: { traceQuery?: DbQueryTracer } = {}): Promise<SidebarOrderPreferences | null> {
+  const db = getDb();
+  const traceQuery = opts.traceQuery ?? untracedDbQuery;
+  // A private channel by its channel_humans row, a joint copy by J (its
+  // member may have no row on this copy): the rule listChannels applies.
+  const member = await resolveHumanChannelMemberSql({ serverId }, db);
+  const sidebarMember = member({ id: sql`c.id`, type: sql`c.type` }, sql`${userId}::uuid`);
+  const result = await traceQuery(
+    "servers.sidebar_order_by_member_sanitized",
+    () => db.execute(sanitizedMemberSidebarOrderSql(serverId, userId, sidebarMember)),
   );
 
   const row = result.rows[0] as unknown as (Omit<SidebarOrderPreferences, "channelSideLayout"> & { channelSideLayout: unknown }) | undefined;
@@ -3059,13 +3075,13 @@ export async function updateMemberSidebarOrder(
   updates: Partial<SidebarOrderPreferences>,
   /** The person's places (railPlacesService.ts): the whole list (null = back to the account's order), written only while the stored version is `expectedVersion`. */
   placesUpdate?: { keys: RailPlaceKey[] | null; expectedVersion: number },
-  /** The phone-and-tablet list (railPlacesService.ts): the keys (null = back to the default), written only while its own stored version is `expectedVersion`. */
-  mobilePlacesUpdate?: { keys: RailMobilePlaceKey[] | null; expectedVersion: number },
+  /** The phone-and-tablet list and/or the phone's bar count (railPlacesService.ts), written only while their stored version is `expectedVersion`. */
+  mobilePlacesUpdate?: MobileRailPlacesUpdate,
 ): Promise<SidebarOrderPreferences | null> {
   const db = getDb();
   const payload: Partial<typeof serverMembers.$inferInsert> = {
     ...(placesUpdate ? railPlacesUpdateColumns(placesUpdate.keys) : {}),
-    ...(mobilePlacesUpdate ? mobileRailPlacesUpdateColumns(mobilePlacesUpdate.keys) : {}),
+    ...(mobilePlacesUpdate ? mobileRailPlacesUpdateColumns(mobilePlacesUpdate.stored) : {}),
   };
   const updatesPinnedState = updates.pinnedSortMode !== undefined
     || updates.pinned !== undefined
@@ -3266,27 +3282,29 @@ export async function softDeleteServerInTransaction(tx: DatabaseTransaction, ser
     ? await announceServerDeletionToApps(tx, serverId)
     : false;
 
-  const deletedAt = new Date();
-  const [updated] = existing.deletedAt == null
-    ? await tx
-      .update(servers)
-      .set({ deletedAt })
-      .where(and(eq(servers.id, serverId), isNull(servers.deletedAt)))
-      .returning()
-    : [];
+  // Only the owner function close_server sets deleted_at, to the database
+  // clock (migration close_server_owner_function): the closed-server purge's
+  // audit gate counts its 30 days from it.
+  const deletedAt = existing.deletedAt == null ? await closeServerRow(tx, serverId) : null;
+  const updated = deletedAt ? { ...existing, deletedAt } : undefined;
   // Every App installed here is told its installation is gone, and its later
   // calls say so (appInstallationRemovals.ts). The installation rows stay
   // until the closed-server purge uninstalls them.
   if (updated) {
-    await recordServerDeletionForApps(tx, serverId, deletedAt);
+    await recordServerDeletionForApps(tx, serverId, updated.deletedAt);
+    // Its agents' keys stop at the server check; end their cached agent auth
+    // on every task once this commits (#proj-deploy:#47), not at the 30 s bound.
+    const keyHolders = await tx.selectDistinct({ agentId: agentCredentials.agentId })
+      .from(agentCredentials)
+      .innerJoin(agents, eq(agents.id, agentCredentials.agentId))
+      .where(and(eq(agents.serverId, serverId), isNull(agentCredentials.revokedAt)));
+    for (const { agentId } of keyHolders) {
+      afterAmbientCommit(`agent-credential-revocation:${agentId}`, () => void broadcastAgentCredentialRevocation(agentId));
+    }
   }
 
   // An account deletion's cleanup passes no person: the system retires them.
   await mirrorHumans.apply(undefined, options.deletedByUserId ? { actorUserId: options.deletedByUserId } : {});
-
-  // Nothing in a deleted server mirrors to WeChat (its members can no longer
-  // reach Disconnect): its bindings, their tokens and its QR attempts go.
-  await removeWeChatBridgeOfDeletedServer(tx, { serverId });
 
   // The local billing row and tombstone are one commit. A failure here rolls
   // the tombstone back instead of hiding a half-deleted server from retries.
@@ -3298,6 +3316,12 @@ export async function softDeleteServerInTransaction(tx: DatabaseTransaction, ser
     newlyDeleted: Boolean(updated),
     announced,
   };
+}
+
+/** close_server: deleted_at := now() if still open; the new deleted_at, or null when it was not closed. */
+async function closeServerRow(tx: DatabaseExecutor, serverId: string): Promise<Date | null> {
+  const { rows: [row] } = await tx.execute<{ deleted_at: Date | string | null }>(sql`SELECT public.close_server(${serverId}::uuid) AS deleted_at`);
+  return row?.deleted_at == null ? null : new Date(row.deleted_at);
 }
 
 async function recordServerDeletionForApps(tx: DatabaseExecutor, serverId: string, deletedAt: Date): Promise<void> {

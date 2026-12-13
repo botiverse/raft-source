@@ -4,6 +4,12 @@
  * stale-list bound), a lagging neighbour does not count as an order drift,
  * a system line counts on a thread row as the server counts it, the check's
  * detail says what the event was, and a read made elsewhere clears the row.
+ *
+ * The per-row position rule (inboxRowPosition.ts; flag inbox_row_position_v1
+ * retired, always on) takes every listed row but a joint one, so the legacy
+ * live patch is driven here on joint rows, the rows it still serves. (Past
+ * the stale-list bound, a row shown at a newer message than the answer now
+ * keeps it: mergeAnswerByPosition, tests/inboxRowPositionFlag.test.ts.)
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -42,7 +48,7 @@ type ThreadItem = Extract<InboxItem, { kind: "thread" }>;
 
 function channel(overrides: Partial<ChannelItem> = {}): ChannelItem {
   const base = {
-    kind: "channel", channelId: "channel-a", channelName: "general", channelType: "channel",
+    kind: "channel", channelId: "channel-a", channelName: "general", channelType: "joint",
     lastMessageId: "a-1", latestActivitySeq: "100", firstUnreadMessageId: null, firstMentionMessageId: null,
     lastMessageAt: "2026-11-09T10:00:00.000Z", lastMessagePreview: "first", lastMessageSenderType: "user",
     lastMessageSenderId: "user-2", lastMessageSenderName: "alice", senderAvatarUrl: null, unreadCount: 0, hasMention: false,
@@ -53,7 +59,7 @@ function channel(overrides: Partial<ChannelItem> = {}): ChannelItem {
 
 function thread(overrides: Partial<ThreadItem> = {}): ThreadItem {
   const base = {
-    kind: "thread", threadChannelId: "thread-t", parentMessageId: "parent-1", parentChannelId: "channel-a",
+    kind: "thread", threadChannelId: "thread-t", parentMessageId: "parent-1", parentChannelId: "channel-a", parentChannelType: "joint",
     latestActivityMessageId: "t-1", latestActivitySeq: "50", replyCount: 1, unreadCount: 0, hasMention: false,
     firstUnreadMessageId: null, firstMentionMessageId: null,
     lastActivityAt: "2026-11-09T09:00:00.000Z", lastReplyAt: "2026-11-09T09:00:00.000Z",
@@ -202,21 +208,6 @@ test("a kept thread row stays below a newer row the answer has caught up on", as
   } finally { restore(); }
 });
 
-test("past the stale-list bound the answer's row is shown as served", async () => {
-  serve();
-  const before = [channel(), thread()];
-  reset(before);
-  try {
-    reply(message());
-    const later = originalNow() + 91_000;
-    Date.now = () => later;
-    served = before;
-    await reread();
-    assert.deepEqual(keys(), ["channel-a", "thread-t"]);
-    assert.equal(threadRow().latestActivityMessageId, "t-1");
-  } finally { restore(); }
-});
-
 test("a lagging neighbour does not make a caught-up row's order drift", async () => {
   serve();
   // A row listed above channel-a; both get a live message, the answer has only channel-a's.
@@ -283,7 +274,7 @@ test("the check's detail says what the event was and whether a read came since",
     await reread();
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "conflict");
-    assert.match(traces[0].detail, /;ahead=0;own=0;sender_type=user;message_type=chat;following=1;age_ms=\d+;read_state=1;loaded=0;counts=1;late=0;via=live;open=0;event=message:new$/);
+    assert.match(traces[0].detail, /;ahead=0;field=unread;own=0;sender_type=user;message_type=chat;following=1;age_ms=\d+;read_state=1;loaded=0;counts=1;late=0;via=live;open=0;event=message:new$/);
 
     // On screen when it came (the current channel): open=1, and the socket event it came on.
     useMessageStore.setState({ currentChannelId: "channel-a" });

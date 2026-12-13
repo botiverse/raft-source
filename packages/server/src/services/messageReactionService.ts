@@ -1,6 +1,5 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { and, asc, eq, gt, inArray, or, sql } from "drizzle-orm";
-import { recordAssistantOwnerAction } from "./assistantService";
 import { runExecutorOnly } from "../db/ambientTransaction";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import type { AppMessageReactionRequest, AppMessageReactionWrite, FirstPartyApp } from "../platform/apps";
@@ -452,17 +451,6 @@ function mutateMessageReactionInTransaction(input: {
     }
 
     if (input.actor.kind !== "user") return { changed, discussionVersion };
-    // RFC 077: a person's new reaction rings their personal assistant (owner action).
-    if (changed && input.operation === "add") {
-      const [reacted] = await tx.select({ seq: messages.seq, serverId: channels.serverId })
-        .from(messages)
-        .innerJoin(channels, eq(channels.id, messages.channelId))
-        .where(eq(messages.id, input.messageId))
-        .limit(1);
-      if (reacted) {
-        await recordAssistantOwnerAction({ ownerUserId: input.actor.id, serverId: reacted.serverId, channelId: input.channelId, seq: reacted.seq, messageId: input.messageId }, tx);
-      }
-    }
     const viewerVersion = changed
       ? await bumpViewerVersion(tx, input.messageId, input.actor.id)
       : await readViewerVersion(tx, input.messageId, input.actor.id);

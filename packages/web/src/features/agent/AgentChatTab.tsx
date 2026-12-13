@@ -3,10 +3,12 @@ import { MessageIcon, DirectMessageIcon } from "@botiverse/ricons";
 import Tooltip from "../../components/ui/Tooltip";
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { MouseEvent } from "react";
+import type { ChannelLoungeAgent } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { BellOff, Hash } from "lucide-react";
 import { CHANNEL_KIND_ICON_SIZE, ChannelIcon } from "../../components/channel/channelKindIcon";
 import { AgentLoungeIcon } from "../../components/agent/agentLounge";
+import { useChannelDisplayName } from "../../components/agent/channelDisplayName";
 import { useAppNavigate } from "../../hooks/useAppNavigate";
 import SectionEyebrow from "../../components/ui/SectionEyebrow";
 import SectionHeader from "../../components/ui/SectionHeader";
@@ -29,6 +31,8 @@ interface AgentChannelMembership {
   muteFromSeq: string | number | null;
   /** Set when this row is an agent's Lounge (a public channel on the wire). */
   loungeAgentId: string | null;
+  /** With `loungeAgentId`: whose Lounge, named (#triage:#789); absent from older servers. */
+  loungeAgent?: ChannelLoungeAgent;
 }
 
 interface AgentChatDataState<T> {
@@ -56,6 +60,8 @@ function visibleAgentChatChannels(items: AgentChannelMembership[]): AgentChannel
 
 export function AgentChatTab({ agentId }: { agentId: string }) {
   const { formatMessage } = useIntl();
+  // A Lounge here is "{Name}'s Lounge", never its reserved slug (#triage:#789).
+  const displayName = useChannelDisplayName();
   const formatMessageRef = useRef(formatMessage);
   formatMessageRef.current = formatMessage;
   const nav = useAppNavigate();
@@ -162,7 +168,9 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
                     description; a muted channel is the `muted` tone (ink-2
                     name) with its bell-off mark. */}
                 <ListRowGroup>
-                {visibleChannels.map((item) => (
+                {visibleChannels.map((item) => {
+                  const named = displayName(item);
+                  return (
                   <ListRow
                     key={item.id}
                     tone={item.activityMuted ? "muted" : "default"}
@@ -171,28 +179,24 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
                   >
                     <IconTile
                       role="img"
-                      aria-label={item.loungeAgentId
+                      aria-label={named.isLounge
                         ? formatMessage({ id: "agent.lounge.label" })
                         : item.type === "private"
                           ? formatMessage({ id: "agent.detail.privateChannel" })
                           : formatMessage({ id: "agent.detail.channel" })}
                     >
-                      {item.loungeAgentId
+                      {named.isLounge
                         ? <AgentLoungeIcon size={CHANNEL_KIND_ICON_SIZE} aria-hidden />
                         : <ChannelIcon channelId={item.id} type={item.type} />}
                     </IconTile>
                     <ListRowBody>
                       <ListRowTop>
-                        <ListRowTitle>{item.name}</ListRowTitle>
+                        <ListRowTitle>{named.text}</ListRowTitle>
                         {item.activityMuted && (
-                          <Tooltip content={item.muteFromSeq != null
-                              ? formatMessage({ id: "agent.detail.activityMutedFromSeq" }, { seq: item.muteFromSeq })
-                              : formatMessage({ id: "agent.detail.activityMuted" })}>
+                          <Tooltip content={formatMessage({ id: "agent.detail.activityMuted" })}>
                           <span
                             className="inline-flex shrink-0 items-center text-foreground-hint"
-                            aria-label={item.muteFromSeq != null
-                              ? formatMessage({ id: "agent.detail.activityMutedFromSeq" }, { seq: item.muteFromSeq })
-                              : formatMessage({ id: "agent.detail.activityMuted" })}
+                            aria-label={formatMessage({ id: "agent.detail.activityMuted" })}
                           >
                             <BellOff size={13} aria-hidden="true" />
                           </span>
@@ -211,7 +215,8 @@ export function AgentChatTab({ agentId }: { agentId: string }) {
                       </Badge>
                     )}
                   </ListRow>
-                ))}
+                  );
+                })}
                 </ListRowGroup>
                 {canExpandChannels && (
                   <ShowMoreToggle

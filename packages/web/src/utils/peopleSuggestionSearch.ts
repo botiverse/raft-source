@@ -1,4 +1,4 @@
-import type { ComposerSuggestionSearchEntry } from "./composerSuggestionSearch";
+import type { ComposerSuggestionSearchEntry } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 
 export interface PeopleSuggestionCandidate<T> {
   kind: "agent" | "human";

@@ -16,6 +16,7 @@ import type {
 } from "./events/serverEvents";
 import { serverPersistence } from "./serverPersistenceRegistry";
 import { triggerServerReset } from "./serverResetRegistry";
+import { notifyVoiceDictationServerRemoved } from "./voiceDictationReusablePoolSignals";
 import { placeFor } from "../hooks/placeMemory";
 import { activateServerView, getPinnedServerViewId, isSecondaryServerView, shouldActivateServerView } from "../host/serverViews";
 import { currentActorScope, humanActorRow, registerLocalActorLookup, upsertActorsIfCurrent } from "./localTables/actorResolve";
@@ -240,6 +241,13 @@ interface ServerState {
   setCurrent: (server: Server) => void;
   /** At boot, the link's server from the list kept on the device, before GET /servers (boot/openServerFromDevice). */
   setCurrentFromDevice: (server: Server) => boolean;
+  /** At secondary-view boot, hydrate list, unreads, and pinned workspace from main-process memory before first paint. */
+  hydrateFromServerViewSnapshot: (
+    servers: readonly Server[],
+    serverUnreadCounts: Readonly<Record<string, ServerUnreadSummary>> | undefined,
+    pinnedServerId: string,
+    options?: { deferSecondaryLoads?: boolean },
+  ) => Server | null;
   clearCurrent: () => void;
   createServer: (name: string, slug: string) => Promise<Server>;
   joinCommunityServer: (options?: { agreementId?: string | null; slug?: CommunityServerSlug }) => Promise<Server>;
@@ -394,7 +402,8 @@ function applyServerDomainEvent(
 function applyServerSwitch(
   server: Server,
   set: (partial: Partial<ServerState>) => void,
-  get: () => ServerState
+  get: () => ServerState,
+  options?: { deferSecondaryLoads?: boolean },
 ) {
   const pinnedId = getPinnedServerViewId();
   if (pinnedId !== null && server.id !== pinnedId) return;
@@ -412,9 +421,9 @@ function applyServerSwitch(
     loadingSettings: canViewSettings,
   });
   triggerServerReset();
-  get().loadMembers();
+  if (!options?.deferSecondaryLoads) get().loadMembers();
   if (hasChatSurfaces()) get().loadSidebarOrder();
-  if (canViewSettings) void get().loadSettings();
+  if (canViewSettings && !options?.deferSecondaryLoads) void get().loadSettings();
 }
 
 /** The current server is not one of this person's any more: no current server, nothing of it kept. */
@@ -622,6 +631,28 @@ export const useServerStore = create<ServerState>((set, get) => ({
     return true;
   },
 
+  hydrateFromServerViewSnapshot: (servers, serverUnreadCounts, pinnedServerId, options) => {
+    const pinnedId = getPinnedServerViewId();
+    if (!pinnedId || pinnedId !== pinnedServerId) return null;
+    if (!get().loading || get().current) return null;
+    const pinned = servers.find((server) => server.id === pinnedId) ?? null;
+    if (!pinned) return null;
+    applyServerDomainEvent({ kind: "hydrate", source: "servers", servers: [...servers] }, set, get);
+    if (serverUnreadCounts && Object.keys(serverUnreadCounts).length > 0) {
+      const serverIds = new Set(servers.map((server) => server.id));
+      const filtered: Record<string, ServerUnreadSummary> = {};
+      for (const [id, summary] of Object.entries(serverUnreadCounts)) {
+        if (serverIds.has(id) && summary) filtered[id] = summary;
+      }
+      set({ serverUnreadCounts: retainServerUnreadSummary(get().serverUnreadCounts, filtered) });
+    }
+    set({ loading: false });
+    applyServerSwitch(pinned, set, get, options);
+    unconfirmedCurrentId = pinned.id;
+    markBootMilestone("servers");
+    return pinned;
+  },
+
   clearCurrent: () => {
     const result = applyServerDomainEvent({ kind: "patch", patch: "current-clear" }, set, get);
     set({
@@ -696,6 +727,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
     const { current } = get();
     if (!current) return;
     await api.post(`/servers/${current.id}/leave`);
+    notifyVoiceDictationServerRemoved(current.id, "server_left");
     serverPersistence.clearLastServerSlug(current.slug);
     applyServerDomainEvent({ kind: "patch", patch: "membership-removed", serverId: current.id }, set, get);
     set({
@@ -715,6 +747,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
     const { current } = get();
     if (!current) return;
     await api.delete(`/servers/${current.id}`);
+    notifyVoiceDictationServerRemoved(current.id, "server_deleted");
     serverPersistence.clearLastServerSlug(current.slug);
     applyServerDomainEvent({ kind: "patch", patch: "membership-removed", serverId: current.id }, set, get);
     set({
@@ -735,6 +768,7 @@ export const useServerStore = create<ServerState>((set, get) => ({
   },
 
   handleMembershipRemoved: async (serverId) => {
+    notifyVoiceDictationServerRemoved(serverId, "membership_removed");
     const currentServer = get().current;
     if (!currentServer) {
       await get().loadServers();
@@ -953,11 +987,12 @@ export const useServerStore = create<ServerState>((set, get) => ({
       // The current server's member list is live; another server's is asked for.
       const storedRole = onCurrentServer()
         ? get().members.find((member) => member.userId === userId)?.role
-        : ((await api.get(`/servers/${serverId}/members`)).data as ServerMember[])
+        : ((await api.get(`/servers/${serverId}/members`, { headers: { "X-Server-Id": serverId } })).data as ServerMember[])
           .find((member) => member.userId === userId)?.role;
       if (storedRole !== options.onlyIfRole) return "changed";
     }
-    await api.patch(`/servers/${serverId}/members/${userId}`, { role });
+    // Named: the Undo toast may act on a server that is no longer current (#proj-frontend:#141).
+    await api.patch(`/servers/${serverId}/members/${userId}`, { role }, { headers: { "X-Server-Id": serverId } });
     if (!onCurrentServer()) return "updated";
     set((state) => ({
       members: state.members.map((member) =>

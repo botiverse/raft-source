@@ -1,11 +1,33 @@
 /-
-  RaftFrame: the core of the agent-facing message format (#wg-ax:#81), first version.
+  RaftFrame: the core of the agent-facing message format (#wg-ax:#81).
   Checked with Lean 4.36.0: no errors, no `sorry`.
 
   What is modelled: text is a list of Unicode scalar values (`Char`), a line is a
   list of characters with no line break in it, and Raft's output is a list of lines.
   A frame is one header line that Raft writes, followed by content lines that
   someone else wrote. Every content line is printed behind the gutter `│ `.
+
+  Headers. A header is `[raft key=value key=value]`. Everything about its
+  shape is proved once, for any class of key characters and any class of
+  value characters (`renderHeaderOf`, `readHeaderOf`): the round trip needs
+  only that `=` is not a key character and that neither a space nor `]` is a
+  value character (`Delimited`); "never a content line" and "ends in `]`"
+  need nothing; "holds no break" needs that no character of either class is
+  the gutter or a break. It is then stated for two classes:
+    * `atomChar`, ASCII letters, digits and eight marks, for keys and values
+      (the closed alphabet: `Header`, `readHeader`, `isRaftLine`, `parseStrict`);
+    * `atomChar` keys and `valueChar` values (`ValueHeader`, `readValueHeader`).
+      `valueChar` is the value class of the shipped header grammar: every
+      character except white space, `]`, `=`, a break and the gutter. So a
+      value may be an emoji, a list of handles with commas, `?`, or a handle
+      that is not ASCII.
+  What is proved is the structure, for every value the header grammar admits.
+  WHICH values a given field may hold (a handle, a task ref, one emoji, a
+  time, `?`) is that field's own closed type; it is not modelled here, and it
+  is tested in TypeScript. `valueChar` admits invisible and look-alike
+  characters. The field types keep the invisible ones out; look-alike letters
+  pass them, and only the naming rules applied when a handle or a channel is
+  created keep those out. Nothing in this file does either.
 
   Trusted base (what we assume and do not prove here):
     T1. Entry: the TypeScript side hands this code Unicode scalar values. A lone
@@ -14,18 +36,25 @@
         assumption about the boundary, not an `axiom` declaration.)
     T2. `isBreak` below is the complete table of characters that any reader
         (terminal, model tokenizer, our parsers) may treat as ending a line.
-    T3. The generated TypeScript computes the same functions as these definitions.
-        `atomChar` is ASCII only (`Char.isAlphanum`); the TypeScript must not
-        widen it to `\p{L}`/`\p{N}`, and the shared test vectors include
-        non-ASCII letters and digits so that a widening fails. A name that is
-        not ASCII (handles may be) is not an Atom: it goes through the quoting
-        function, not into a header field.
+    T3. The TypeScript that ships computes the same functions as these
+        definitions. Checked by the shared test vectors where it can be:
+        the line split and the gutter test exactly; `valueChar` against the
+        shipped value class on every scalar value (the vectors hold the list
+        of scalar values `valueChar` is false for). `atomChar` is ASCII only
+        (`Char.isAlphanum`), and the vectors include non-ASCII letters and
+        digits so that a widening of the closed alphabet fails. A name that
+        is not ASCII (handles may be) is not an `Atom`, but it is a run of
+        `valueChar`, and that is how it stands in a header value.
     T4. Scope. The theorems are about text that Raft renders: a delivery, or the
         result of a `raft` command. Text an agent brings in some other way (a
         file it reads, a web page, another tool) never passed through `render`,
         so nothing here says a `[raft ...]` line cannot appear in it. The
         standing prompt says that only Raft's deliveries and `raft` results
         carry frames.
+
+  Not modelled: the kind word after `[raft` in a shipped header, the shipped
+  key shape (`[a-z][a-z0-9_]*`, a subset of `atomChar` runs), that a shipped
+  value is not empty, and that a shipped header naming a key twice is refused.
 
   Note on CR LF: it is two break characters, so it yields one empty content
   line. Harmless; the test vectors fix this behaviour on both sides.
@@ -56,31 +85,76 @@ def splitLines : List Char → List Line
     | [] => [[]]
     | l :: ls => if isBreak c then [] :: l :: ls else (c :: l) :: ls
 
-/-! ## Headers: a closed grammar -/
+/-! ## Headers
 
-/-- Characters allowed in a header field. No space, no `=`, no brackets, no break. -/
+  A header is `[raft key=value key=value]`. Its shape is defined once, for any
+  class `k` of key characters and any class `v` of value characters, and used
+  twice below: with the ASCII class `atomChar` for both (the closed alphabet),
+  and with `atomChar` keys and `valueChar` values (the values the shipped
+  header grammar admits). -/
+
+/-- The ASCII field class: letters, digits and eight marks. No space, no `=`,
+    no brackets, no break. -/
 def atomChar (c : Char) : Bool :=
   c.isAlphanum || c = '-' || c = '_' || c = '.' || c = ':' ||
   c = '#' || c = '@' || c = '~' || c = '+'
 
-structure Atom where
+/-- White space as a JavaScript regular expression's `\s` reads it (with the
+    `u` flag): U+0009..U+000D, U+0020, U+00A0, U+1680, U+2000..U+200A, U+2028,
+    U+2029, U+202F, U+205F, U+3000, U+FEFF. -/
+def jsSpace (c : Char) : Bool :=
+  c = '\t' || c = '\n' || c = '\x0b' || c = '\x0c' || c = '\r' || c = ' ' ||
+  c = '\u00a0' || c = '\u1680' ||
+  c = '\u2000' || c = '\u2001' || c = '\u2002' || c = '\u2003' || c = '\u2004' || c = '\u2005' ||
+  c = '\u2006' || c = '\u2007' || c = '\u2008' || c = '\u2009' || c = '\u200a' ||
+  c = '\u2028' || c = '\u2029' || c = '\u202f' || c = '\u205f' || c = '\u3000' || c = '\ufeff'
+
+/-- The shipped header value class (`RAFT_FRAME_VALUE_SOURCE`): any character
+    that is not white space, `]`, `=`, a break character or the gutter. The
+    shared vectors hold every scalar value this is false for, and the test
+    compares that list with the shipped grammar on every scalar value. -/
+def valueChar (c : Char) : Bool :=
+  !jsSpace c && c != ']' && c != '=' && !isBreak c && c != '│'
+
+/-- A run of characters of the class `p` (possibly empty). -/
+structure Run (p : Char → Bool) where
   chars : List Char
-  ok : ∀ c ∈ chars, atomChar c = true
+  ok : ∀ c ∈ chars, p c = true
 
-structure Field where
-  key : Atom
-  val : Atom
+structure FieldOf (k v : Char → Bool) where
+  key : Run k
+  val : Run v
 
-structure Header where
-  fields : List Field
+structure HeaderOf (k v : Char → Bool) where
+  fields : List (FieldOf k v)
 
-def renderFields : List Field → List Char
+def renderFieldsOf {k v : Char → Bool} : List (FieldOf k v) → List Char
   | [] => []
-  | f :: fs => ' ' :: (f.key.chars ++ '=' :: f.val.chars) ++ renderFields fs
+  | f :: fs => ' ' :: (f.key.chars ++ '=' :: f.val.chars) ++ renderFieldsOf fs
 
 /-- `[raft key=value key=value]` -/
-def renderHeader (h : Header) : Line :=
-  '[' :: 'r' :: 'a' :: 'f' :: 't' :: (renderFields h.fields ++ [']'])
+def renderHeaderOf {k v : Char → Bool} (h : HeaderOf k v) : Line :=
+  '[' :: 'r' :: 'a' :: 'f' :: 't' :: (renderFieldsOf h.fields ++ [']'])
+
+/-! The ASCII instance: keys and values are both `atomChar` runs. -/
+
+abbrev Atom := Run atomChar
+abbrev Field := FieldOf atomChar atomChar
+abbrev Header := HeaderOf atomChar atomChar
+
+abbrev renderFields : List Field → List Char := renderFieldsOf
+
+/-- `[raft key=value key=value]` -/
+abbrev renderHeader (h : Header) : Line := renderHeaderOf h
+
+/-! The value instance: `atomChar` keys (the shipped keys are `[a-z][a-z0-9_]*`,
+    inside `atomChar`), `valueChar` values. -/
+
+abbrev ValueField := FieldOf atomChar valueChar
+abbrev ValueHeader := HeaderOf atomChar valueChar
+
+/-- `[raft key=value key=value]`, the values of the shipped value class. -/
+abbrev renderValueHeader (h : ValueHeader) : Line := renderHeaderOf h
 
 /-! ## Core function 2: frames → lines -/
 
@@ -95,8 +169,12 @@ def render (fs : List Frame) : List Line :=
   (fs.map renderFrame).flatten
 
 /-- What Raft prints for one item: its header, then the content behind the gutter. -/
-def mkFrame (item : Header × List Char) : Frame :=
-  ⟨renderHeader item.1, splitLines item.2⟩
+def mkFrameOf {k v : Char → Bool} (item : HeaderOf k v × List Char) : Frame :=
+  ⟨renderHeaderOf item.1, splitLines item.2⟩
+
+abbrev mkFrame (item : Header × List Char) : Frame := mkFrameOf item
+
+abbrev mkValueFrame (item : ValueHeader × List Char) : Frame := mkFrameOf item
 
 /-! ## Core function 3: lines → frames (the filter / parser)
 
@@ -151,7 +229,14 @@ theorem content_lines_guttered (s : List Char) :
   rcases List.mem_map.mp hl with ⟨c, _, rfl⟩
   exact ⟨c, rfl⟩
 
+/-- A header starts with `[`, so it is never a content line, whatever its fields hold. -/
+theorem renderHeaderOf_not_content {k v : Char → Bool} (h : HeaderOf k v) :
+    stripGutter (renderHeaderOf h) = none := rfl
+
 theorem renderHeader_not_content (h : Header) : stripGutter (renderHeader h) = none := rfl
+
+theorem renderValueHeader_not_content (h : ValueHeader) :
+    stripGutter (renderValueHeader h) = none := rfl
 
 theorem foldr_body (body : List Line) (acc : List Line × List Frame) :
     (body.map (gutter ++ ·)).foldr step acc = (body ++ acc.1, acc.2) := by
@@ -181,12 +266,19 @@ theorem parse_render (fs : List Frame) (hfs : ∀ f ∈ fs, stripGutter f.head =
 /-- Main result. For any list of items, whatever characters their contents hold,
     the parser finds exactly the items Raft wrote, in order, with their contents:
     content cannot add a frame, remove one, or change a header. -/
-theorem no_forgery (items : List (Header × List Char)) :
-    parse (render (items.map mkFrame)) = items.map mkFrame := by
+theorem no_forgeryOf {k v : Char → Bool} (items : List (HeaderOf k v × List Char)) :
+    parse (render (items.map mkFrameOf)) = items.map mkFrameOf := by
   apply parse_render
   intro f hf
   rcases List.mem_map.mp hf with ⟨item, _, rfl⟩
   rfl
+
+theorem no_forgery (items : List (Header × List Char)) :
+    parse (render (items.map mkFrame)) = items.map mkFrame := no_forgeryOf items
+
+/-- The same for headers whose values are of the shipped value class. -/
+theorem no_forgery_value (items : List (ValueHeader × List Char)) :
+    parse (render (items.map mkValueFrame)) = items.map mkValueFrame := no_forgeryOf items
 
 /-- Lines produced from content hold no break character, so printing them one
     per physical line and reading them back cannot change where lines begin. -/
@@ -222,6 +314,29 @@ theorem atomChar_not_break (c : Char) (h : atomChar c = true) : isBreak c = fals
     simp only [isBreak, Bool.or_eq_true, decide_eq_true_eq] at hb
     rcases hb with (((((((((rfl | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) | rfl) <;>
       exact absurd h (by decide)
+
+/-- A character of the shipped value class is never a line break. -/
+theorem valueChar_not_break (c : Char) (h : valueChar c = true) : isBreak c = false := by
+  simp only [valueChar, Bool.and_eq_true, Bool.not_eq_true'] at h
+  exact h.1.2
+
+/-- No white space character is in the ASCII class. -/
+theorem jsSpace_not_atomChar (c : Char) (h : jsSpace c = true) : atomChar c = false := by
+  simp only [jsSpace, Bool.or_eq_true, decide_eq_true_eq] at h
+  repeat' rcases h with h | h
+  all_goals decide
+
+/-- The ASCII class is inside the shipped value class. -/
+theorem atomChar_valueChar (c : Char) (h : atomChar c = true) : valueChar c = true := by
+  have hs : jsSpace c = false := by
+    cases hj : jsSpace c with
+    | false => rfl
+    | true => rw [jsSpace_not_atomChar c hj] at h; cases h
+  have hb := atomChar_not_break c h
+  have h1 : c ≠ ']' := by intro e; subst e; exact absurd h (by decide)
+  have h2 : c ≠ '=' := by intro e; subst e; exact absurd h (by decide)
+  have h3 : c ≠ '│' := by intro e; subst e; exact absurd h (by decide)
+  simp [valueChar, hs, hb, h1, h2, h3]
 
 /-! ## No mixed lines: Raft's own lines are closed, and the parser is strict
 
@@ -308,7 +423,7 @@ theorem renderFields_raftChar (fs : List Field) : ∀ c ∈ renderFields fs, raf
   | nil => intro c hc; cases hc
   | cons f rest ih =>
     intro c hc
-    simp only [renderFields, List.mem_cons, List.mem_append] at hc
+    simp only [renderFields, renderFieldsOf, List.mem_cons, List.mem_append] at hc
     rcases hc with (rfl | h | rfl | h) | h
     · decide
     · simp [raftChar, f.key.ok c h]
@@ -319,7 +434,7 @@ theorem renderFields_raftChar (fs : List Field) : ∀ c ∈ renderFields fs, raf
 /-- Every header Raft can build is a Raft line. -/
 theorem renderHeader_isRaftLine (h : Header) : isRaftLine (renderHeader h) = true := by
   have hf := renderFields_raftChar h.fields
-  simp only [isRaftLine, renderHeader, List.isEmpty_cons, Bool.not_false, Bool.true_and,
+  simp only [isRaftLine, renderHeader, renderHeaderOf, List.isEmpty_cons, Bool.not_false, Bool.true_and,
     List.all_cons, List.all_append, List.all_nil, Bool.and_true]
   have h1 : (renderFields h.fields).all raftChar = true := List.all_eq_true.mpr hf
   simp [h1]
@@ -394,6 +509,57 @@ theorem atomChar_lineSafe (c : Char) (h : atomChar c = true) : lineSafe c = true
     have : atomChar '│' = false := by decide
     rw [this] at h; cases h
   simp [lineSafe, hb, hg]
+
+/-- Every character of the shipped value class is safe. -/
+theorem valueChar_lineSafe (c : Char) (h : valueChar c = true) : lineSafe c = true := by
+  have hb := valueChar_not_break c h
+  have hg : c ≠ '│' := by
+    intro e; subst e
+    have : valueChar '│' = false := by decide
+    rw [this] at h; cases h
+  simp [lineSafe, hb, hg]
+
+theorem renderFieldsOf_lineSafe {k v : Char → Bool}
+    (hk : ∀ c, k c = true → lineSafe c = true) (hv : ∀ c, v c = true → lineSafe c = true)
+    (fs : List (FieldOf k v)) : ∀ c ∈ renderFieldsOf fs, lineSafe c = true := by
+  induction fs with
+  | nil => intro c hc; cases hc
+  | cons f rest ih =>
+    intro c hc
+    simp only [renderFieldsOf, List.mem_cons, List.mem_append] at hc
+    rcases hc with (rfl | h | rfl | h) | h
+    · decide
+    · exact hk c (f.key.ok c h)
+    · decide
+    · exact hv c (f.val.ok c h)
+    · exact ih c h
+
+/-- A header is made only of safe characters, for any key and value classes
+    whose characters are safe (not the gutter, not a break). -/
+theorem renderHeaderOf_lineSafe {k v : Char → Bool}
+    (hk : ∀ c, k c = true → lineSafe c = true) (hv : ∀ c, v c = true → lineSafe c = true)
+    (h : HeaderOf k v) : ∀ c ∈ renderHeaderOf h, lineSafe c = true := by
+  intro c hc
+  simp only [renderHeaderOf, List.mem_cons, List.mem_append, List.mem_nil_iff, or_false] at hc
+  rcases hc with rfl | rfl | rfl | rfl | rfl | h1 | rfl
+  · decide
+  · decide
+  · decide
+  · decide
+  · decide
+  · exact renderFieldsOf_lineSafe hk hv h.fields c h1
+  · decide
+
+/-- A header whose values are of the shipped value class is made only of safe
+    characters: it is never a content line (`safe_not_content`) ... -/
+theorem renderValueHeader_lineSafe (h : ValueHeader) :
+    ∀ c ∈ renderValueHeader h, lineSafe c = true :=
+  renderHeaderOf_lineSafe atomChar_lineSafe valueChar_lineSafe h
+
+/-- ... and it holds no break character: it stays one line. -/
+theorem renderValueHeader_no_break (h : ValueHeader) :
+    ∀ c ∈ renderValueHeader h, isBreak c = false :=
+  safe_no_break _ (renderValueHeader_lineSafe h)
 
 def stepR (R : Line → Bool) (l : Line) (acc : Option (List Line × List Frame)) :
     Option (List Line × List Frame) :=
@@ -504,93 +670,103 @@ end RaftFrame
 
 /-! ## Reading a header back, and frames back into items
 
-`readHeader` is the reader for the one line shape `renderHeader` writes. It
-decides where a field starts and ends from the characters alone: a space
-starts a field, `=` ends the key, the next space or `]` ends the value, and
-`]` must be the last character of the line. Keys and values may be empty
-(an `Atom` may be), and the reader still finds the same boundaries, because
-no atom character is a space, `=` or `]`. -/
+`readHeaderOf k v` is the reader for the one line shape `renderHeaderOf`
+writes. It decides where a field starts and ends from the characters alone: a
+space starts a field, the first character outside `k` ends the key and must be
+`=`, the first character outside `v` ends the value and must be a space or
+the closing `]`, and `]` must be the last character of the line. Keys and
+values may be empty (a `Run` may be), and the reader still finds the same
+boundaries, provided `=` is not a key character and neither a space nor `]`
+is a value character (`Delimited`). -/
 namespace RaftFrame
 
-/-- Read the longest run of field characters; return it and what follows. -/
-def readAtom : List Char → Atom × List Char
+/-- Read the longest run of characters of class `p`; return it and what follows. -/
+def readRun (p : Char → Bool) : List Char → Run p × List Char
   | [] => (⟨[], fun _ h => nomatch h⟩, [])
   | c :: cs =>
-    if h : atomChar c = true then
-      (⟨c :: (readAtom cs).1.chars, fun d hd => by
+    if h : p c = true then
+      (⟨c :: (readRun p cs).1.chars, fun d hd => by
           rcases List.mem_cons.mp hd with rfl | hd'
           · exact h
-          · exact (readAtom cs).1.ok d hd'⟩, (readAtom cs).2)
+          · exact (readRun p cs).1.ok d hd'⟩, (readRun p cs).2)
     else (⟨[], fun _ h => nomatch h⟩, c :: cs)
 
 /-- Read fields up to the closing `]`, which must end the line. The first
     argument bounds the number of fields (one more than the line's length is
     always enough); it only makes the recursion structural. -/
-def readFieldsFuel : Nat → List Char → Option (List Field)
+def readFieldsFuelOf (k v : Char → Bool) : Nat → List Char → Option (List (FieldOf k v))
   | 0, _ => none
   | n + 1, cs =>
     match cs with
     | [']'] => some []
     | ' ' :: rest =>
-      match (readAtom rest).2 with
+      match (readRun k rest).2 with
       | '=' :: r =>
-        match readFieldsFuel n (readAtom r).2 with
-        | some fs => some (⟨(readAtom rest).1, (readAtom r).1⟩ :: fs)
+        match readFieldsFuelOf k v n (readRun v r).2 with
+        | some fs => some (⟨(readRun k rest).1, (readRun v r).1⟩ :: fs)
         | none => none
       | _ => none
     | _ => none
 
-def readFields (cs : List Char) : Option (List Field) :=
-  readFieldsFuel (cs.length + 1) cs
+def readFieldsOf (k v : Char → Bool) (cs : List Char) : Option (List (FieldOf k v)) :=
+  readFieldsFuelOf k v (cs.length + 1) cs
 
 /-- The reader for a header line: the literal prefix `[raft`, then fields,
     then `]` as the last character. Anything else is `none`. -/
-def readHeader : Line → Option Header
+def readHeaderOf (k v : Char → Bool) : Line → Option (HeaderOf k v)
   | '[' :: 'r' :: 'a' :: 'f' :: 't' :: rest =>
-    match readFields rest with
+    match readFieldsOf k v rest with
     | some fs => some ⟨fs⟩
     | none => none
   | _ => none
 
-/-- Two atoms with the same characters are the same atom. -/
-theorem Atom.ext_chars (a b : Atom) (h : a.chars = b.chars) : a = b := by
+/-- What the round trip needs of the two classes, and nothing more: `=` is not
+    a key character, and neither a space nor `]` is a value character. -/
+structure Delimited (k v : Char → Bool) : Prop where
+  keyEq : k '=' = false
+  valSpace : v ' ' = false
+  valClose : v ']' = false
+
+/-- Two runs with the same characters are the same run. -/
+theorem Run.ext_chars {p : Char → Bool} (a b : Run p) (h : a.chars = b.chars) : a = b := by
   cases a; cases b; cases h; rfl
 
-/-- `readAtom` only cuts the text in two; it drops and adds nothing. -/
-theorem readAtom_split (cs : List Char) : cs = (readAtom cs).1.chars ++ (readAtom cs).2 := by
+/-- `readRun` only cuts the text in two; it drops and adds nothing. -/
+theorem readRun_split (p : Char → Bool) (cs : List Char) :
+    cs = (readRun p cs).1.chars ++ (readRun p cs).2 := by
   induction cs with
   | nil => rfl
   | cons c rest ih =>
-    by_cases hc : atomChar c = true
-    · simp only [readAtom, hc, dite_true, List.cons_append]
+    by_cases hc : p c = true
+    · simp only [readRun, hc, dite_true, List.cons_append]
       rw [← ih]
-    · simp [readAtom, hc]
+    · simp [readRun, hc]
 
-/-- An atom followed by a character that is not a field character is read
-    back whole, and reading stops exactly there. -/
-theorem readAtom_append (a : Atom) (d : Char) (rest : List Char) (hd : atomChar d = false) :
-    readAtom (a.chars ++ d :: rest) = (a, d :: rest) := by
+/-- A run followed by a character outside its class is read back whole, and
+    reading stops exactly there. -/
+theorem readRun_append {p : Char → Bool} (a : Run p) (d : Char) (rest : List Char)
+    (hd : p d = false) : readRun p (a.chars ++ d :: rest) = (a, d :: rest) := by
   cases a with
   | mk chars ok =>
     induction chars with
-    | nil => simp [readAtom, hd]
+    | nil => simp [readRun, hd]
     | cons c cs ih =>
-      have hc : atomChar c = true := ok c (by simp)
+      have hc : p c = true := ok c (by simp)
       have ih' := ih (fun e he => ok e (by simp [he]))
-      simp only [List.cons_append, readAtom, hc, dite_true]
-      have e1 : (readAtom (cs ++ d :: rest)).1.chars = cs := by rw [ih']
-      have e2 : (readAtom (cs ++ d :: rest)).2 = d :: rest := by rw [ih']
-      exact Prod.ext (Atom.ext_chars _ _ (by simp [e1])) e2
+      simp only [List.cons_append, readRun, hc, dite_true]
+      have e1 : (readRun p (cs ++ d :: rest)).1.chars = cs := by rw [ih']
+      have e2 : (readRun p (cs ++ d :: rest)).2 = d :: rest := by rw [ih']
+      exact Prod.ext (Run.ext_chars _ _ (by simp [e1])) e2
 
 /-- What follows a value is a space (next field) or the closing `]`. -/
-theorem renderFields_tail (fs : List Field) :
-    ∃ d r, renderFields fs ++ [']'] = d :: r ∧ atomChar d = false := by
+theorem renderFieldsOf_tail {k v : Char → Bool} (fs : List (FieldOf k v)) :
+    ∃ d r, renderFieldsOf fs ++ [']'] = d :: r ∧ (d = ' ' ∨ d = ']') := by
   cases fs with
-  | nil => exact ⟨']', [], rfl, by decide⟩
-  | cons f rest => exact ⟨' ', _, rfl, by decide⟩
+  | nil => exact ⟨']', [], rfl, Or.inr rfl⟩
+  | cons f rest => exact ⟨' ', _, rfl, Or.inl rfl⟩
 
-theorem readFieldsFuel_render (fs : List Field) :
-    ∀ n, fs.length < n → readFieldsFuel n (renderFields fs ++ [']']) = some fs := by
+theorem readFieldsFuelOf_render {k v : Char → Bool} (hkv : Delimited k v) (fs : List (FieldOf k v)) :
+    ∀ n, fs.length < n → readFieldsFuelOf k v n (renderFieldsOf fs ++ [']']) = some fs := by
   induction fs with
   | nil =>
     intro n hn
@@ -603,53 +779,69 @@ theorem readFieldsFuel_render (fs : List Field) :
     | zero => cases hn
     | succ m =>
       have hm : rest.length < m := Nat.lt_of_succ_lt_succ hn
-      rcases renderFields_tail rest with ⟨d, r, hr, hd⟩
-      have hk : readAtom (f.key.chars ++ '=' :: (f.val.chars ++ (renderFields rest ++ [']'])))
-          = (f.key, '=' :: (f.val.chars ++ (renderFields rest ++ [']']))) :=
-        readAtom_append f.key '=' _ (by decide)
-      have hv : readAtom (f.val.chars ++ (renderFields rest ++ [']']))
-          = (f.val, renderFields rest ++ [']']) := by
-        rw [hr]; exact readAtom_append f.val d r hd
-      have hshape : renderFields (f :: rest) ++ [']']
-          = ' ' :: (f.key.chars ++ '=' :: (f.val.chars ++ (renderFields rest ++ [']']))) := by
-        simp [renderFields]
+      rcases renderFieldsOf_tail rest with ⟨d, r, hr, hd⟩
+      have hd' : v d = false := by
+        rcases hd with rfl | rfl
+        · exact hkv.valSpace
+        · exact hkv.valClose
+      have hk : readRun k (f.key.chars ++ '=' :: (f.val.chars ++ (renderFieldsOf rest ++ [']'])))
+          = (f.key, '=' :: (f.val.chars ++ (renderFieldsOf rest ++ [']']))) :=
+        readRun_append f.key '=' _ hkv.keyEq
+      have hv : readRun v (f.val.chars ++ (renderFieldsOf rest ++ [']']))
+          = (f.val, renderFieldsOf rest ++ [']']) := by
+        rw [hr]; exact readRun_append f.val d r hd'
+      have hshape : renderFieldsOf (f :: rest) ++ [']']
+          = ' ' :: (f.key.chars ++ '=' :: (f.val.chars ++ (renderFieldsOf rest ++ [']']))) := by
+        simp [renderFieldsOf]
       rw [hshape]
-      simp only [readFieldsFuel, hk, hv, ih m hm]
+      simp only [readFieldsFuelOf, hk, hv, ih m hm]
 
-theorem renderFields_length (fs : List Field) : fs.length ≤ (renderFields fs).length := by
+theorem renderFieldsOf_length {k v : Char → Bool} (fs : List (FieldOf k v)) :
+    fs.length ≤ (renderFieldsOf fs).length := by
   induction fs with
   | nil => exact Nat.le_refl _
   | cons f rest ih =>
-    simp only [renderFields, List.length_cons, List.length_append]
+    simp only [renderFieldsOf, List.length_cons, List.length_append]
     omega
 
-theorem readFields_render (fs : List Field) : readFields (renderFields fs ++ [']']) = some fs := by
-  apply readFieldsFuel_render
-  have := renderFields_length fs
+theorem readFieldsOf_render {k v : Char → Bool} (hkv : Delimited k v) (fs : List (FieldOf k v)) :
+    readFieldsOf k v (renderFieldsOf fs ++ [']']) = some fs := by
+  apply readFieldsFuelOf_render hkv
+  have := renderFieldsOf_length fs
   simp only [List.length_append, List.length_cons, List.length_nil]
   omega
 
-/-- Header round trip: reading a rendered header gives back the header, field
-    by field, for every header (empty keys and values included). -/
-theorem readHeader_render (h : Header) : readHeader (renderHeader h) = some h := by
+/-- Header round trip, for any delimited pair of classes: reading a rendered
+    header gives back the header, field by field (empty keys and values
+    included). -/
+theorem readHeaderOf_render {k v : Char → Bool} (hkv : Delimited k v) (h : HeaderOf k v) :
+    readHeaderOf k v (renderHeaderOf h) = some h := by
   cases h with
-  | mk fields => simp [readHeader, renderHeader, readFields_render]
+  | mk fields => simp [readHeaderOf, renderHeaderOf, readFieldsOf_render hkv]
 
-/-- The reader rejects a line that does not start with the literal prefix. -/
-theorem readHeader_prefix (l : Line) (h : Header) (hl : readHeader l = some h) :
-    ∃ rest, l = '[' :: 'r' :: 'a' :: 'f' :: 't' :: rest := by
-  unfold readHeader at hl
+/-- The reader rejects a line that does not start with the literal prefix.
+    No hypothesis on the classes. -/
+theorem readHeaderOf_prefix {k v : Char → Bool} (l : Line) (h : HeaderOf k v)
+    (hl : readHeaderOf k v l = some h) : ∃ rest, l = '[' :: 'r' :: 'a' :: 'f' :: 't' :: rest := by
+  unfold readHeaderOf at hl
   split at hl
   · exact ⟨_, rfl⟩
   · cases hl
 
-theorem readFieldsFuel_last (n : Nat) : ∀ (cs : List Char) (fs : List Field),
-    readFieldsFuel n cs = some fs → ∃ pre, cs = pre ++ [']'] := by
+/-- So a line the reader takes for a header is never a content line. -/
+theorem readHeaderOf_not_content {k v : Char → Bool} (l : Line) (h : HeaderOf k v)
+    (hl : readHeaderOf k v l = some h) : stripGutter l = none := by
+  rcases readHeaderOf_prefix l h hl with ⟨rest, rfl⟩
+  rfl
+
+theorem readFieldsFuelOf_last {k v : Char → Bool} (n : Nat) :
+    ∀ (cs : List Char) (fs : List (FieldOf k v)),
+    readFieldsFuelOf k v n cs = some fs → ∃ pre, cs = pre ++ [']'] := by
   induction n with
   | zero => intro cs fs h; cases h
   | succ m ih =>
     intro cs fs h
-    unfold readFieldsFuel at h
+    unfold readFieldsFuelOf at h
     split at h
     · exact ⟨[], rfl⟩
     · rename_i rest
@@ -658,26 +850,26 @@ theorem readFieldsFuel_last (n : Nat) : ∀ (cs : List Char) (fs : List Field),
         split at h
         · rename_i fs' hfs
           rcases ih _ _ hfs with ⟨pre, hpre⟩
-          refine ⟨' ' :: ((readAtom rest).1.chars ++ '=' :: ((readAtom r).1.chars ++ pre)), ?_⟩
-          have h1 := readAtom_split rest
-          have h2 := readAtom_split r
+          refine ⟨' ' :: ((readRun k rest).1.chars ++ '=' :: ((readRun v r).1.chars ++ pre)), ?_⟩
+          have h1 := readRun_split k rest
+          have h2 := readRun_split v r
           rw [heq] at h1
           rw [hpre] at h2
-          have h3 := h1.trans (congrArg (fun x => (readAtom rest).1.chars ++ '=' :: x) h2)
+          have h3 := h1.trans (congrArg (fun x => (readRun k rest).1.chars ++ '=' :: x) h2)
           simpa using h3
         · cases h
       · cases h
     · cases h
 
-/-- The reader rejects a line that does not end in `]`. -/
-theorem readHeader_last (l : Line) (h : Header) (hl : readHeader l = some h) :
-    ∃ pre, l = pre ++ [']'] := by
-  unfold readHeader at hl
+/-- The reader rejects a line that does not end in `]`. No hypothesis on the classes. -/
+theorem readHeaderOf_last {k v : Char → Bool} (l : Line) (h : HeaderOf k v)
+    (hl : readHeaderOf k v l = some h) : ∃ pre, l = pre ++ [']'] := by
+  unfold readHeaderOf at hl
   split at hl
   · rename_i rest
     split at hl
     · rename_i fs hfs
-      rcases readFieldsFuel_last _ _ _ hfs with ⟨pre, rfl⟩
+      rcases readFieldsFuelOf_last _ _ _ hfs with ⟨pre, rfl⟩
       exact ⟨'[' :: 'r' :: 'a' :: 'f' :: 't' :: pre, rfl⟩
     · cases hl
   · cases hl
@@ -687,8 +879,8 @@ theorem readHeader_last (l : Line) (h : Header) (hl : readHeader l = some h) :
 /-- Read one frame back as an item: the header from the head line, the text
     from the body lines joined with `\n`. `none` when the head is not a
     header line. -/
-def frameItem (f : Frame) : Option (Header × List Char) :=
-  match readHeader f.head with
+def frameItemOf (k v : Char → Bool) (f : Frame) : Option (HeaderOf k v × List Char) :=
+  match readHeaderOf k v f.head with
   | some h => some (h, joinLines f.body)
   | none => none
 
@@ -713,16 +905,137 @@ theorem join_split (s : List Char) (h : ∀ c ∈ s, isBreak c = true → c = '\
         simp [splitLines, hs, hb, joinLines, ih']
       · simp [splitLines, hs, hb, joinLines_cons_cons, ih']
 
-theorem frameItem_mkFrame (item : Header × List Char) :
-    frameItem (mkFrame item) = some (item.1, joinLines (splitLines item.2)) := by
-  simp [frameItem, mkFrame, readHeader_render]
+theorem frameItemOf_mkFrameOf {k v : Char → Bool} (hkv : Delimited k v)
+    (item : HeaderOf k v × List Char) :
+    frameItemOf k v (mkFrameOf item) = some (item.1, joinLines (splitLines item.2)) := by
+  simp [frameItemOf, mkFrameOf, readHeaderOf_render hkv]
 
-theorem mapM_frameItem (items : List (Header × List Char)) :
-    (items.map mkFrame).mapM frameItem
+theorem mapM_frameItemOf {k v : Char → Bool} (hkv : Delimited k v)
+    (items : List (HeaderOf k v × List Char)) :
+    (items.map mkFrameOf).mapM (frameItemOf k v)
       = some (items.map (fun item => (item.1, joinLines (splitLines item.2)))) := by
   induction items with
   | nil => rfl
-  | cons a rest ih => simp [List.mapM_cons, frameItem_mkFrame, ih] at *
+  | cons a rest ih => simp [List.mapM_cons, frameItemOf_mkFrameOf hkv, ih] at *
+
+theorem map_join_split {α : Type} (items : List (α × List Char))
+    (hbr : ∀ item ∈ items, ∀ c ∈ item.2, isBreak c = true → c = '\n') :
+    items.map (fun item => (item.1, joinLines (splitLines item.2))) = items := by
+  induction items with
+  | nil => rfl
+  | cons a rest ih =>
+    have ha := join_split a.2 (hbr a (by simp))
+    have hrest := ih (fun item hi => hbr item (by simp [hi]))
+    simp [ha, hrest]
+
+/-! ### The strict parser with the header reader as its recogniser
+
+For a class that is not a closed alphabet there is no `isRaftLine`. The strict
+parser of the general form (`parseWith`) takes any recogniser of Raft lines;
+here it is "the header reader reads this line". -/
+
+/-- The line reads as a header with keys of class `k` and values of class `v`. -/
+def isHeaderOf (k v : Char → Bool) (l : Line) : Bool := (readHeaderOf k v l).isSome
+
+/-- The recogniser never accepts a content line, whatever the classes are. -/
+theorem isHeaderOf_not_content (k v : Char → Bool) (l : Line) (h : isHeaderOf k v l = true) :
+    stripGutter l = none := by
+  unfold isHeaderOf at h
+  cases hr : readHeaderOf k v l with
+  | none => rw [hr] at h; cases h
+  | some hd => exact readHeaderOf_not_content l hd hr
+
+/-- Main result, strict form, for any delimited pair of classes: the strict
+    parser whose Raft lines are exactly the lines the header reader reads
+    accepts the output and finds exactly the items Raft wrote, whatever
+    characters their contents hold. -/
+theorem no_forgery_strictOf {k v : Char → Bool} (hkv : Delimited k v)
+    (items : List (HeaderOf k v × List Char)) :
+    parseWith (isHeaderOf k v) (render (items.map mkFrameOf)) = some (items.map mkFrameOf) := by
+  apply parseWith_render
+  intro f hf
+  rcases List.mem_map.mp hf with ⟨item, _, rfl⟩
+  exact ⟨by simp [isHeaderOf, mkFrameOf, readHeaderOf_render hkv], rfl⟩
+
+theorem items_round_trip_normalizedOf {k v : Char → Bool} (hkv : Delimited k v)
+    (items : List (HeaderOf k v × List Char)) :
+    (parseWith (isHeaderOf k v) (render (items.map mkFrameOf))).bind
+        (fun fs => fs.mapM (frameItemOf k v))
+      = some (items.map (fun item => (item.1, joinLines (splitLines item.2)))) := by
+  rw [no_forgery_strictOf hkv]
+  exact mapM_frameItemOf hkv items
+
+theorem items_round_tripOf {k v : Char → Bool} (hkv : Delimited k v)
+    (items : List (HeaderOf k v × List Char))
+    (hbr : ∀ item ∈ items, ∀ c ∈ item.2, isBreak c = true → c = '\n') :
+    (parseWith (isHeaderOf k v) (render (items.map mkFrameOf))).bind
+        (fun fs => fs.mapM (frameItemOf k v)) = some items := by
+  rw [items_round_trip_normalizedOf hkv, map_join_split items hbr]
+
+/-! ### The ASCII instance: keys and values of `atomChar` -/
+
+theorem atom_delimited : Delimited atomChar atomChar := ⟨by decide, by decide, by decide⟩
+
+abbrev readAtom : List Char → Atom × List Char := readRun atomChar
+abbrev readFieldsFuel : Nat → List Char → Option (List Field) := readFieldsFuelOf atomChar atomChar
+abbrev readFields : List Char → Option (List Field) := readFieldsOf atomChar atomChar
+/-- The reader for a header line of the closed alphabet. -/
+abbrev readHeader : Line → Option Header := readHeaderOf atomChar atomChar
+abbrev frameItem : Frame → Option (Header × List Char) := frameItemOf atomChar atomChar
+
+/-- Two atoms with the same characters are the same atom. -/
+theorem Atom.ext_chars (a b : Atom) (h : a.chars = b.chars) : a = b := Run.ext_chars a b h
+
+/-- `readAtom` only cuts the text in two; it drops and adds nothing. -/
+theorem readAtom_split (cs : List Char) : cs = (readAtom cs).1.chars ++ (readAtom cs).2 :=
+  readRun_split atomChar cs
+
+/-- An atom followed by a character that is not a field character is read
+    back whole, and reading stops exactly there. -/
+theorem readAtom_append (a : Atom) (d : Char) (rest : List Char) (hd : atomChar d = false) :
+    readAtom (a.chars ++ d :: rest) = (a, d :: rest) := readRun_append a d rest hd
+
+/-- What follows a value is a space (next field) or the closing `]`. -/
+theorem renderFields_tail (fs : List Field) :
+    ∃ d r, renderFields fs ++ [']'] = d :: r ∧ atomChar d = false := by
+  rcases renderFieldsOf_tail fs with ⟨d, r, hr, rfl | rfl⟩
+  · exact ⟨_, r, hr, by decide⟩
+  · exact ⟨_, r, hr, by decide⟩
+
+theorem readFieldsFuel_render (fs : List Field) :
+    ∀ n, fs.length < n → readFieldsFuel n (renderFields fs ++ [']']) = some fs :=
+  readFieldsFuelOf_render atom_delimited fs
+
+theorem renderFields_length (fs : List Field) : fs.length ≤ (renderFields fs).length :=
+  renderFieldsOf_length fs
+
+theorem readFields_render (fs : List Field) : readFields (renderFields fs ++ [']']) = some fs :=
+  readFieldsOf_render atom_delimited fs
+
+/-- Header round trip: reading a rendered header gives back the header, field
+    by field, for every header (empty keys and values included). -/
+theorem readHeader_render (h : Header) : readHeader (renderHeader h) = some h :=
+  readHeaderOf_render atom_delimited h
+
+/-- The reader rejects a line that does not start with the literal prefix. -/
+theorem readHeader_prefix (l : Line) (h : Header) (hl : readHeader l = some h) :
+    ∃ rest, l = '[' :: 'r' :: 'a' :: 'f' :: 't' :: rest := readHeaderOf_prefix l h hl
+
+theorem readFieldsFuel_last (n : Nat) : ∀ (cs : List Char) (fs : List Field),
+    readFieldsFuel n cs = some fs → ∃ pre, cs = pre ++ [']'] := readFieldsFuelOf_last n
+
+/-- The reader rejects a line that does not end in `]`. -/
+theorem readHeader_last (l : Line) (h : Header) (hl : readHeader l = some h) :
+    ∃ pre, l = pre ++ [']'] := readHeaderOf_last l h hl
+
+theorem frameItem_mkFrame (item : Header × List Char) :
+    frameItem (mkFrame item) = some (item.1, joinLines (splitLines item.2)) :=
+  frameItemOf_mkFrameOf atom_delimited item
+
+theorem mapM_frameItem (items : List (Header × List Char)) :
+    (items.map mkFrame).mapM frameItem
+      = some (items.map (fun item => (item.1, joinLines (splitLines item.2)))) :=
+  mapM_frameItemOf atom_delimited items
 
 /-- Items round trip, general form, no hypothesis: reading back what Raft
     rendered gives one item per frame, in order, each with its own header and
@@ -738,14 +1051,73 @@ theorem items_round_trip_normalized (items : List (Header × List Char)) :
 theorem items_round_trip (items : List (Header × List Char))
     (hbr : ∀ item ∈ items, ∀ c ∈ item.2, isBreak c = true → c = '\n') :
     (parseStrict (render (items.map mkFrame))).bind (fun fs => fs.mapM frameItem) = some items := by
-  rw [items_round_trip_normalized]
-  congr 1
-  induction items with
-  | nil => rfl
-  | cons a rest ih =>
-    have ha := join_split a.2 (hbr a (by simp))
-    have hrest := ih (fun item hi => hbr item (by simp [hi]))
-    simp [ha, hrest]
+  rw [items_round_trip_normalized, map_join_split items hbr]
+
+/-! ### The value instance: `atomChar` keys, values of the shipped value class
+
+These are the headers the product prints: `emoji=👍`, `reactors=@a,@b`,
+`from=?`, `who=@中文`. What is proved is the structure (where fields begin and
+end, that a header is one line and never a content line, that content cannot
+forge one). WHICH values a given field may hold is not modelled here. -/
+
+theorem value_delimited : Delimited atomChar valueChar := ⟨by decide, by decide, by decide⟩
+
+/-- The reader for a header line whose values are of the shipped value class. -/
+abbrev readValueHeader : Line → Option ValueHeader := readHeaderOf atomChar valueChar
+abbrev valueFrameItem : Frame → Option (ValueHeader × List Char) := frameItemOf atomChar valueChar
+/-- The line reads as such a header. -/
+abbrev isValueHeader : Line → Bool := isHeaderOf atomChar valueChar
+
+/-- Every header of the closed alphabet is a header of the value class, with
+    the same characters. -/
+def Header.toValue (h : Header) : ValueHeader :=
+  ⟨h.fields.map (fun f => ⟨f.key, ⟨f.val.chars, fun c hc => atomChar_valueChar c (f.val.ok c hc)⟩⟩)⟩
+
+theorem renderValueHeader_toValue (h : Header) : renderValueHeader h.toValue = renderHeader h := by
+  cases h with
+  | mk fields =>
+    have : ∀ fs : List Field, renderFieldsOf (Header.toValue ⟨fs⟩).fields = renderFieldsOf fs := by
+      intro fs
+      induction fs with
+      | nil => rfl
+      | cons f rest ih => simp only [Header.toValue, List.map_cons, renderFieldsOf] at *; rw [ih]
+    simp only [renderHeaderOf, this]
+
+/-- Header round trip for the value class. -/
+theorem readValueHeader_render (h : ValueHeader) :
+    readValueHeader (renderValueHeader h) = some h := readHeaderOf_render value_delimited h
+
+/-- The reader rejects a line that does not start with the literal prefix. -/
+theorem readValueHeader_prefix (l : Line) (h : ValueHeader) (hl : readValueHeader l = some h) :
+    ∃ rest, l = '[' :: 'r' :: 'a' :: 'f' :: 't' :: rest := readHeaderOf_prefix l h hl
+
+/-- The reader rejects a line that does not end in `]`. -/
+theorem readValueHeader_last (l : Line) (h : ValueHeader) (hl : readValueHeader l = some h) :
+    ∃ pre, l = pre ++ [']'] := readHeaderOf_last l h hl
+
+/-- A line the reader takes for a header is never a content line. -/
+theorem readValueHeader_not_content (l : Line) (h : ValueHeader)
+    (hl : readValueHeader l = some h) : stripGutter l = none := readHeaderOf_not_content l h hl
+
+/-- Main result, strict form, for value-class headers. -/
+theorem no_forgery_value_strict (items : List (ValueHeader × List Char)) :
+    parseWith isValueHeader (render (items.map mkValueFrame)) = some (items.map mkValueFrame) :=
+  no_forgery_strictOf value_delimited items
+
+/-- Items round trip for value-class headers, no hypothesis on the text. -/
+theorem value_items_round_trip_normalized (items : List (ValueHeader × List Char)) :
+    (parseWith isValueHeader (render (items.map mkValueFrame))).bind
+        (fun fs => fs.mapM valueFrameItem)
+      = some (items.map (fun item => (item.1, joinLines (splitLines item.2)))) :=
+  items_round_trip_normalizedOf value_delimited items
+
+/-- Items round trip for value-class headers: when the only break character in
+    each item's text is `\n`, reading back gives exactly the items. -/
+theorem value_items_round_trip (items : List (ValueHeader × List Char))
+    (hbr : ∀ item ∈ items, ∀ c ∈ item.2, isBreak c = true → c = '\n') :
+    (parseWith isValueHeader (render (items.map mkValueFrame))).bind
+        (fun fs => fs.mapM valueFrameItem) = some items :=
+  items_round_tripOf value_delimited items hbr
 
 end RaftFrame
 
@@ -762,3 +1134,29 @@ end RaftFrame
 #print axioms RaftFrame.readHeader_render
 #print axioms RaftFrame.items_round_trip_normalized
 #print axioms RaftFrame.items_round_trip
+#print axioms RaftFrame.readHeaderOf_render
+#print axioms RaftFrame.readHeaderOf_prefix
+#print axioms RaftFrame.readHeaderOf_last
+#print axioms RaftFrame.readHeaderOf_not_content
+#print axioms RaftFrame.renderHeaderOf_lineSafe
+#print axioms RaftFrame.no_forgery_strictOf
+#print axioms RaftFrame.items_round_tripOf
+#print axioms RaftFrame.readHeader_prefix
+#print axioms RaftFrame.readHeader_last
+#print axioms RaftFrame.renderHeader_isRaftLine
+#print axioms RaftFrame.atomChar_lineSafe
+#print axioms RaftFrame.atomChar_valueChar
+#print axioms RaftFrame.valueChar_not_break
+#print axioms RaftFrame.valueChar_lineSafe
+#print axioms RaftFrame.renderValueHeader_toValue
+#print axioms RaftFrame.renderValueHeader_not_content
+#print axioms RaftFrame.renderValueHeader_lineSafe
+#print axioms RaftFrame.renderValueHeader_no_break
+#print axioms RaftFrame.readValueHeader_render
+#print axioms RaftFrame.readValueHeader_prefix
+#print axioms RaftFrame.readValueHeader_last
+#print axioms RaftFrame.readValueHeader_not_content
+#print axioms RaftFrame.no_forgery_value
+#print axioms RaftFrame.no_forgery_value_strict
+#print axioms RaftFrame.value_items_round_trip_normalized
+#print axioms RaftFrame.value_items_round_trip

@@ -1,7 +1,7 @@
 import type { MachineToServerMessage } from "@botiverse/raft-shared";
 import { appSourceTraceAttrs } from "@botiverse/raft-shared/src/appRuntimeTrace";
 import { REMINDER_FIRE_REQUEST_CAPABILITY } from "@botiverse/raft-shared/src/apps/reminder/protocol";
-import type { BuiltInMachineMessageContext } from "../../registry.manifest";
+import type { BuiltInMachineMessageContext, BuiltInMachineMessageRejectedOwnerContext } from "../../registry.manifest";
 import * as reminderService from "./service";
 import { notifyReminderFired } from "./firedNotification";
 import { isReminderCatchup } from "./fireTiming";
@@ -50,6 +50,49 @@ async function replayAuthorizedFire(
   if (!replay) return false;
   await sendAccepted(message, context, replay);
   return true;
+}
+
+/**
+ * Terminal reply when authoritative ownership checks confirm the sending
+ * Computer does not hold `message.agentId` (moved away, deleted, or belongs to
+ * another server). Always replies with the uniform non-oracle reason
+ * `server_mismatch_or_missing` so an old Computer stops its retry/reconcile
+ * loop without disclosing whether the agent exists elsewhere.
+ */
+export async function handleRejectedReminderFireRequest(
+  message: FireRequest,
+  context: BuiltInMachineMessageRejectedOwnerContext,
+): Promise<void> {
+  const attrs = traceAttrs(message);
+  if (!context.capabilities.has(REMINDER_FIRE_REQUEST_CAPABILITY)) {
+    context.setReceiptOutcome({
+      ...attrs,
+      machine_id: context.machineId,
+      receipt_type: message.type,
+      request_id: message.requestId,
+      outcome: "rejected",
+      reason: "protocol_unknown",
+    }, "error");
+    return;
+  }
+
+  const sent = await context.send({
+    type: "reminder.fire_request.result",
+    agentId: message.agentId,
+    reminderId: message.reminderId,
+    version: message.version,
+    requestId: message.requestId,
+    outcome: "obsolete",
+    reason: "server_mismatch_or_missing",
+  });
+  context.setReceiptOutcome({
+    ...attrs,
+    machine_id: context.machineId,
+    receipt_type: message.type,
+    request_id: message.requestId,
+    outcome: sent ? "obsolete" : "obsolete_transport_incomplete",
+    reason: "server_mismatch_or_missing",
+  }, sent ? "ok" : "error");
 }
 
 export async function handleReminderFireRequest(
@@ -110,7 +153,9 @@ export async function handleReminderFireRequest(
     }
 
     const catchup = isReminderCatchup({
-      dueAtMs: existing.fireAt.getTime(),
+      // The time the Computer was told to fire at (a round time plus its
+      // spread, #triage:#704), not the nominal one: a spread firing is on time.
+      dueAtMs: reminderService.reminderDeliveryFireAt(existing).getTime(),
       firedAtClient: message.firedAtClient,
       serverObservedAtMs: context.nowMs,
       toleranceMs: reminderService.FIRE_DUE_TOLERANCE_MS,

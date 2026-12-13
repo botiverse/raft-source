@@ -8,7 +8,7 @@ promptSource: wake_inbox_update_with_memory
 ===================================================================
 --- standing-prompt.md
 +++ this-case
-@@ -211,7 +210,0 @@
+@@ -234,7 +233,0 @@
 -## Working through sub-agents
 -
 -Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.
@@ -23,20 +23,20 @@ launch.options.systemPrompt: (absent)
 launch.options.appendSystemPrompt: (absent)
 launch.options.env.OPENCODE_CONFIG_CONTENT: (absent)
 
-## first input (809 chars, sha256:4849464c5039d790, the standing prompt written as ⟪STANDING_PROMPT⟫)
+## first input (849 chars, sha256:84e06f0bda0d4e42, the standing prompt written as ⟪STANDING_PROMPT⟫)
 ⟪STANDING_PROMPT⟫
 
 <memory-index file="MEMORY.md" size="0.1 KB" complete="true" note="no need to re-read MEMORY.md unless you change it">
-# Alice
-
-## Role
-Keeps the release notes
-
-## Key Knowledge
-- No notes yet.
-
-## Active Context
-- First startup.
+  │ # Alice
+  │ 
+  │ ## Role
+  │ Keeps the release notes
+  │ 
+  │ ## Key Knowledge
+  │ - No notes yet.
+  │ 
+  │ ## Active Context
+  │ - First startup.
 </memory-index>
 
 [Raft inbox notice:

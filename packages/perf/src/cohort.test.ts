@@ -122,6 +122,40 @@ describe("buildCohort and compareCohorts", () => {
     const cmp = compareCohorts({ browserWhere: "browser-run", edgeColo: "SIN", benchmarkMs: 10.5 }, failedProbe);
     expect(cmp.comparable).toBe(false);
     expect(cmp.differences.map((d) => d.field)).toEqual(["edgeColo", "benchmarkMs"]);
+
+    const boundMissing = compareCohorts({ browserWhere: "browser-run", maxBenchmarkMs: 7.5, minBenchmarkMs: 4.0 }, failedProbe);
+    expect(boundMissing.comparable).toBe(false);
+    expect(boundMissing.differences.map((d) => d.field)).toEqual(["maxBenchmarkMs", "minBenchmarkMs"]);
+  });
+
+  it("enforces hard maxBenchmarkMs / minBenchmarkMs bounds to separate Browser Run tiers (e.g. 6.6 ms ordinary vs 8.0 ms slow)", () => {
+    const makeBrowserRun = (browserBenchmarkMs: number, edgeColo = "HKG") =>
+      buildCohort({
+        browserWhere: "browser-run",
+        edgeColo,
+        hostCpuCount: 4,
+        hostBenchmarkMs: 9.0,
+        device: { browserCpuCount: 4, browserMemoryGb: 2, browserBenchmarkMs },
+      });
+    const ordinary = { browserWhere: "browser-run" as const, maxBenchmarkMs: 7.5 };
+    expect(compareCohorts(ordinary, makeBrowserRun(6.6))).toEqual({ comparable: true, differences: [] });
+    expect(compareCohorts(ordinary, makeBrowserRun(6.7, "TPE"))).toEqual({ comparable: true, differences: [] });
+    expect(compareCohorts(ordinary, makeBrowserRun(7.5))).toEqual({ comparable: true, differences: [] });
+
+    const slow = compareCohorts(ordinary, makeBrowserRun(8.0));
+    expect(slow.comparable).toBe(false);
+    expect(slow.differences).toEqual([
+      {
+        field: "maxBenchmarkMs",
+        expected: 7.5,
+        actual: 8.0,
+        reason: "CPU benchmark 8 ms exceeds cohort ceiling 7.5 ms (slower machine tier)",
+      },
+    ]);
+
+    const tooFast = compareCohorts({ browserWhere: "browser-run", minBenchmarkMs: 5.0, maxBenchmarkMs: 7.5 }, makeBrowserRun(3.2));
+    expect(tooFast.comparable).toBe(false);
+    expect(tooFast.differences.map((d) => d.field)).toEqual(["minBenchmarkMs"]);
   });
 
   it("catches machine swaps (20 ms -> 9 ms), datacenter jumps (228 ms -> 11 ms), browser-where, interception and fixture changes", () => {

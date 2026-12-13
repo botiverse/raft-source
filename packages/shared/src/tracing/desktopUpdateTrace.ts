@@ -13,6 +13,10 @@
  *   - The one id is `attempt_id`: random per install attempt (never derived from
  *     the user, the machine or the install), so it links that attempt's
  *     `install` and `applied` records and nothing else.
+ *   - `applied` also carries `launch_id`: the new process's in-memory random
+ *     launch id (apps/desktop/src/main/launchId.ts), the same one its pages put
+ *     on `slock.web.boot_timing`, so a click joins to the content it led to.
+ *     Never written to the receipt or anywhere else on disk.
  *   - Every enum field is closed; unknown `scenario` values fail fast instead of
  *     silently polluting the `routine` baseline.
  *   - Version fields accept only compact semver-like tokens (never paths/URLs).
@@ -33,6 +37,7 @@ export const DESKTOP_UPDATE_TRACE_FAMILIES = [
   "desktop.update.install",
   "desktop.update.applied",
   "desktop.update.swap",
+  "desktop.update.swap_stage",
 ] as const;
 
 export type DesktopUpdateTraceFamily = (typeof DESKTOP_UPDATE_TRACE_FAMILIES)[number];
@@ -69,6 +74,14 @@ export function sanitizeDesktopUpdateAttemptId(value: unknown): DesktopUpdateAtt
 function attemptIdAttr(value: unknown): { attempt_id?: DesktopUpdateAttemptId } {
   const attemptId = sanitizeDesktopUpdateAttemptId(value);
   return attemptId ? { attempt_id: attemptId } : {};
+}
+
+/** A Desktop launch id's shape (launchId.ts: crypto.randomUUID, lowercase v4); the trace-upload worker checks the same. */
+const LAUNCH_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** The launch id if it has that shape; anything else is null, never passed through. */
+export function sanitizeDesktopUpdateLaunchId(value: unknown): string | null {
+  return typeof value === "string" && LAUNCH_ID_RE.test(value) ? value : null;
 }
 
 /**
@@ -134,12 +147,24 @@ export type DesktopUpdateFallbackReason = (typeof DESKTOP_UPDATE_FALLBACK_REASON
  *   - `stalled`: no new bytes for the no-progress bound (a request idle for 60 s,
  *     or the download-level watchdog), so the updater gave the attempt up;
  *   - `timeout`: a connect / socket timeout reported by the network stack;
- *   - `network`: connection reset / refused / DNS / offline;
- *   - `http_status`: the server answered 4xx / 5xx;
+ *   - `network`: connection refused / DNS / offline (a reset, a TLS or a proxy
+ *     failure has its own class from the version that added them; older
+ *     versions count those here, or as `unknown`);
+ *   - `connection_reset`: the connection was reset or closed under the request
+ *     (ECONNRESET, net::ERR_CONNECTION_RESET / _CLOSED, socket hang up), what a
+ *     TLS-inspecting middlebox (proxy, antivirus) that drops the stream looks like;
+ *   - `tls`: the TLS handshake or certificate check failed (net::ERR_CERT_*,
+ *     net::ERR_SSL_*, an untrusted / self-signed / expired certificate);
+ *   - `proxy`: the proxy refused or could not carry the request
+ *     (net::ERR_PROXY_*, ERR_TUNNEL_CONNECTION_FAILED, a PAC that failed);
+ *   - `http_status`: the server answered 4xx / 5xx (`http_status_code` says which);
  *   - `disk` / `permission`: the file could not be written;
  *   - `integrity`: what arrived was not the feed's sha512;
  *   - `aborted_by_quit`: the app quit with the download in flight (best effort:
  *     sent as the app quits);
+ *   - `suspended`: the machine slept (60 s or more) with the download in flight
+ *     and the updater gave the attempt up on wake (its connection is most likely
+ *     dead) to start again shortly; `suspended_ms` says how long it slept;
  *   - `unknown`: anything else.
  * Absent on a successful download and on a patch that failed for a reason
  * other than its download (base_modified, verify_failed, ...): fallback_reason
@@ -154,9 +179,21 @@ export const DESKTOP_UPDATE_INTERRUPT_REASONS = [
   "permission",
   "integrity",
   "aborted_by_quit",
+  "suspended",
   "unknown",
+  "tls",
+  "proxy",
+  "connection_reset",
 ] as const;
 export type DesktopUpdateInterruptReason = (typeof DESKTOP_UPDATE_INTERRUPT_REASONS)[number];
+
+/**
+ * What gave a download attempt up as `stalled` (interrupt_reason stalled only):
+ *   - `watchdog`: the updater's attempt-level watchdog (no new byte for its bound);
+ *   - `request_idle`: one request with no response data for its idle timeout.
+ */
+export const DESKTOP_UPDATE_STALL_SOURCES = ["watchdog", "request_idle"] as const;
+export type DesktopUpdateStallSource = (typeof DESKTOP_UPDATE_STALL_SOURCES)[number];
 
 /**
  * Why macOS (Squirrel) refused an update built from a patch (fallback_reason
@@ -233,7 +270,8 @@ export const DESKTOP_UPDATE_ERROR_CODES = [
 export type DesktopUpdateErrorCode = (typeof DESKTOP_UPDATE_ERROR_CODES)[number];
 
 /**
- * `desktop.update.swap`: one per Windows folder-swap attempt (#proj-desktop:#42),
+ * `desktop.update.swap`: one per Windows folder-swap attempt (#proj-desktop:#42) or macOS bundle-swap attempt
+ * (`os = darwin`, apps/desktop/src/main/macSwap; ShipIt instead of NSIS when skipped),
  * sent by the version that starts after it (the new one, or the old one after a
  * rollback), or by the old one at the click when it could not swap (`skipped`,
  * then the click installs with NSIS).
@@ -271,12 +309,64 @@ export const DESKTOP_UPDATE_SWAP_REASONS = [
   "previous_failed",
   /** This install is outside the feed's winFolderSwapShare (its per-install draw): NSIS, the comparison group. */
   "not_in_share",
+  // macOS bundle swap (os = darwin); each one installs with ShipIt instead, when the app is still up.
+  /** The build carries no helper (Contents/Helpers/raft-update-swap). */
+  "helper_missing",
+  /** The app (or its stage folder) is another user's, or its path has a symlink. */
+  "owner_mismatch",
+  /** com.apple.quarantine stayed on the staged bundle. */
+  "quarantine_left",
+  /** The staged bundle failed `codesign --verify --deep --strict` against the pinned requirement (Apple anchor, Raft's Team ID, the bundle id). */
+  "bad_signature",
+  /** The helper's check before the quit took longer than its bound (20 s). */
+  "verify_timeout",
+  /** The ShipIt job prestaging armed could not be removed: two installers must never run. */
+  "shipit_not_disarmed",
+  /** The swap was refused by policy (EPERM: App Management / SIP), not by the folder's permissions. */
+  "tcc_denied",
+  /** The volume cannot RENAME_SWAP (not APFS). */
+  "swap_unsupported",
+  /** A process of this user's stayed in the bundle past the bound after the quit: no swap, the old app again. */
+  "bundle_in_use",
+  /** Another macOS user runs this app: no swap this time, the next click tries again (not ShipIt). */
+  "bundle_in_use_other_user",
+  /** The new version did not start, but the swapped-out bundle no longer had its recorded tree hash: not swapped back. */
+  "rollback_refused",
+  /** The bundle just swapped in failed its signature check in place: swapped back before it opened (rolled_back). */
+  "installed_verify_failed",
+  /** The old app never finished quitting (1 h): nothing swapped, nothing opened. */
+  "app_did_not_quit",
+  /** Squirrel's own staging check was still running (a prestage timed out): ShipIt, never two installers. */
+  "native_check_in_flight",
   "other",
 ] as const;
 export type DesktopUpdateSwapReason = (typeof DESKTOP_UPDATE_SWAP_REASONS)[number];
 
 export const DESKTOP_UPDATE_SWAP_START_FAILURES = ["exited", "timeout", "launch_failed"] as const;
 export type DesktopUpdateSwapStartFailure = (typeof DESKTOP_UPDATE_SWAP_START_FAILURES)[number];
+
+/**
+ * macOS: how the helper's wait for the bundle's other processes ended (step 3b, native/update-swap/src/mac.rs
+ * EXIT_WAIT_ENDS holds the same): every process gone by itself; gone once its crashpad handlers were stopped; the
+ * bound (15 s, the exited app's leftovers then killed); `ps` failed (the main pid was enough); another user runs it;
+ * `other`: a value this contract does not know (a newer helper).
+ */
+export const DESKTOP_UPDATE_SWAP_EXIT_WAIT_ENDS = ["exited", "crashpad_stopped", "bound", "list_failed", "other_user", "other"] as const;
+export type DesktopUpdateSwapExitWaitEnd = (typeof DESKTOP_UPDATE_SWAP_EXIT_WAIT_ENDS)[number];
+
+/** macOS: what a process still running from the bundle at the bound is (mac.rs PROCESS_KINDS holds the same). */
+export const DESKTOP_UPDATE_SWAP_LINGER_KINDS = [
+  "crashpad", "main", "helper", "helper_renderer", "helper_gpu", "helper_plugin", "shipit", "other_frameworks",
+  "computer_installer", "update_swap", "other_resources", "other",
+] as const;
+export type DesktopUpdateSwapLingerKind = (typeof DESKTOP_UPDATE_SWAP_LINGER_KINDS)[number];
+
+/** The kinds still running at the bound: closed, deduplicated, sorted, comma-joined (attributes are scalars); never cut, the closed set bounds it. */
+function lingeringAttr(value: unknown): { lingering?: string } {
+  if (!Array.isArray(value)) return {};
+  const kinds = [...new Set(value.map((v) => pickClosed(v, DESKTOP_UPDATE_SWAP_LINGER_KINDS, "other")))].sort();
+  return kinds.length > 0 ? { lingering: kinds.join(",") } : {};
+}
 
 export const DESKTOP_UPDATE_STAGE_ROUTES = ["extract", "installer"] as const;
 export type DesktopUpdateStageRoute = (typeof DESKTOP_UPDATE_STAGE_ROUTES)[number];
@@ -304,6 +394,22 @@ export interface DesktopUpdateSwapAttrs extends DesktopUpdateCommonAttrs {
   exit_code?: number;
   /** Finished by the logon recovery after the helper was stopped mid-swap (reason interrupted). */
   recovered?: boolean;
+  /** macOS: the helper's signature check before the quit (the window still up). */
+  verify_ms?: number;
+  /** macOS: the quit → every process from the bundle gone. */
+  exit_wait_ms?: number;
+  /** macOS: how the wait for the bundle's processes (exit_wait_ms) ended. */
+  exit_wait_end?: DesktopUpdateSwapExitWaitEnd;
+  /** macOS, exit_wait_end bound: the kinds still running from the bundle then, sorted, comma-joined (never a path). */
+  lingering?: string;
+  /** macOS: the most crashpad handlers listed for the bundle at once during the wait. */
+  crashpad_count?: number;
+  /** macOS: handlers stopped that started before the exited app (an earlier launch's); only when the stop ran. */
+  crashpad_stale?: number;
+  /** macOS: the RENAME_SWAP itself. */
+  swap_ms?: number;
+  /** macOS: the signature check of the bundle just swapped in (before it opens). */
+  post_verify_ms?: number;
 }
 
 export function buildDesktopUpdateSwapAttrs(input: {
@@ -324,6 +430,14 @@ export function buildDesktopUpdateSwapAttrs(input: {
   newReadyMs?: unknown;
   startFailure?: unknown;
   exitCode?: unknown;
+  verifyMs?: unknown;
+  exitWaitMs?: unknown;
+  exitWaitEnd?: unknown;
+  lingering?: unknown;
+  crashpadCount?: unknown;
+  crashpadStale?: unknown;
+  swapMs?: unknown;
+  postVerifyMs?: unknown;
 }): DesktopUpdateSwapAttrs {
   const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
   const reason = pickClosed(input.reason, DESKTOP_UPDATE_SWAP_REASONS, "other");
@@ -348,6 +462,185 @@ export function buildDesktopUpdateSwapAttrs(input: {
       : {}),
     ...(typeof input.exitCode === "number" && Number.isInteger(input.exitCode) ? { exit_code: clampInt(input.exitCode, -2147483648, 4294967295) } : {}),
     ...(reason === "interrupted" ? { recovered: true } : {}),
+    ...(finite(input.verifyMs) ? { verify_ms: clampInt(input.verifyMs, 0, MAX_DURATION_MS) } : {}),
+    ...(finite(input.exitWaitMs) ? { exit_wait_ms: clampInt(input.exitWaitMs, 0, MAX_DURATION_MS) } : {}),
+    ...(input.exitWaitEnd === undefined ? {} : { exit_wait_end: pickClosed(input.exitWaitEnd, DESKTOP_UPDATE_SWAP_EXIT_WAIT_ENDS, "other") }),
+    ...lingeringAttr(input.lingering),
+    ...(finite(input.crashpadCount) ? { crashpad_count: clampInt(input.crashpadCount, 0, 1_000) } : {}),
+    ...(finite(input.crashpadStale) ? { crashpad_stale: clampInt(input.crashpadStale, 0, 1_000) } : {}),
+    ...(finite(input.swapMs) ? { swap_ms: clampInt(input.swapMs, 0, MAX_DURATION_MS) } : {}),
+    ...(finite(input.postVerifyMs) ? { post_verify_ms: clampInt(input.postVerifyMs, 0, MAX_DURATION_MS) } : {}),
+  };
+}
+
+/**
+ * `desktop.update.swap_stage`: one per background staging attempt of a Windows
+ * folder swap (#proj-desktop:#42), sent by the version that stages, right when
+ * staging ends. Unlike `desktop.update.swap` it does not wait for a click, so a
+ * staging that keeps failing (e.g. `not_writable`) is seen even if nobody ever
+ * clicks. `step` / `errno` / `detail` say where and how a failure happened.
+ */
+export const DESKTOP_UPDATE_SWAP_STAGE_OUTCOMES = ["staged", "failed"] as const;
+export type DesktopUpdateSwapStageOutcome = (typeof DESKTOP_UPDATE_SWAP_STAGE_OUTCOMES)[number];
+
+/**
+ * Where a staging failed, in the order staging runs them:
+ *  precheck (admin / custom install folder), remove_old / remove_next (our previous `<dir>.old` / `<dir>.next`),
+ *  probe_dir (creating `<dir>.next` to see the parent is writable), space, hash (the bundled helper / 7-Zip,
+ *  or the helper's copy), installer (re-hash, find and copy out the payload), extract (7-Zip), verify (manifest),
+ *  finish (carry-over files, the ready record), other.
+ * macOS adds quarantine (removing com.apple.quarantine), signature (codesign against the running app's
+ * designated requirement, the version), prewarm (the staged ShipIt run once) and prepare (the helper's
+ * RENAME_SWAP probe and tree hash); its precheck / probe_dir are the app's folder and the stage folder.
+ */
+export const DESKTOP_UPDATE_SWAP_STAGE_STEPS = [
+  "precheck", "remove_old", "remove_next", "probe_dir", "space", "hash", "installer", "extract", "verify", "finish",
+  "quarantine", "signature", "prewarm", "prepare", "other",
+] as const;
+export type DesktopUpdateSwapStageStep = (typeof DESKTOP_UPDATE_SWAP_STAGE_STEPS)[number];
+
+export const DESKTOP_UPDATE_SWAP_STAGE_DETAIL_MAX = 200;
+
+/**
+ * Node's error `code` (EBUSY, EPERM, EACCES, ENOTEMPTY, ENOSPC, ...): never the number or the message.
+ * UNKNOWN too: Node's code for a Windows error it cannot map (some sharing violations).
+ */
+export function sanitizeDesktopUpdateErrno(value: unknown): string | null {
+  return typeof value === "string" && (value === "UNKNOWN" || /^E[A-Z0-9_]{1,31}$/.test(value)) ? value : null;
+}
+
+/** Folders and the account name this machine's text may contain, replaced by placeholders before anything else. */
+export interface DesktopUpdateKnownDirs {
+  installDir?: string | null;
+  localAppData?: string | null;
+  home?: string | null;
+  userName?: string | null;
+}
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** `C:\a\b` matching `C:\a\b`, `C:/a/b` and any case. */
+function dirPattern(dir: string): RegExp {
+  const parts = dir.replace(/[\\/]+$/, "").split(/[\\/]+/).map(escapeRe);
+  return new RegExp(parts.join("[\\\\/]+"), "gi");
+}
+
+/**
+ * Free text (an error message) made safe to upload, in this order:
+ *  1. the install folder, %LOCALAPPDATA% and the home folder become `<install>`, `<localappdata>`, `<home>`
+ *     (longest first, so the install folder inside %LOCALAPPDATA% stays `<install>`), the account name `<user>`;
+ *  2. any other path (`\\?\...`, UNC `\\server\share...`, `C:\...` or `C:/...`, and `/abs/olute/...`) becomes
+ *     `<path>`: usernames live in paths. A quoted path ends at its quote; an unquoted one runs to the end of the
+ *     line (a folder name may hold spaces), so nothing after it can leak;
+ *  3. GUIDs and hex runs of 16+ characters become `<id>`;
+ *  4. whitespace collapsed, cut to 200 characters.
+ * Null when nothing is left.
+ */
+export function redactDesktopUpdateDetail(value: unknown, known: DesktopUpdateKnownDirs = {}): string | null {
+  if (typeof value !== "string") return null;
+  let text = value;
+  const dirs: Array<[string, string]> = [];
+  if (known.installDir) dirs.push([known.installDir, "<install>"]);
+  if (known.localAppData) dirs.push([known.localAppData, "<localappdata>"]);
+  if (known.home) dirs.push([known.home, "<home>"]);
+  for (const [dir, label] of dirs.filter(([d]) => d.replace(/[\\/]+$/, "").length >= 3).sort((a, b) => b[0].length - a[0].length)) {
+    text = text.replace(dirPattern(dir), label);
+  }
+  if (known.userName && known.userName.length >= 2) {
+    text = text.replace(new RegExp(`(?<![A-Za-z0-9])${escapeRe(known.userName)}(?![A-Za-z0-9])`, "gi"), "<user>");
+  }
+  text = text
+    // \\?\C:\..., \\?\UNC\..., \\server\share\...
+    .replace(/\\\\[^'"`\r\n]*/g, "<path>")
+    // C:\... or C:/...
+    .replace(/(?<![A-Za-z0-9])[A-Za-z]:[\\/][^'"`\r\n]*/g, "<path>")
+    // \Device\HarddiskVolume3\Users\... (an NT device path: one leading backslash, two segments at least)
+    .replace(/(?<![A-Za-z0-9_.:<>-])\\(?:[^\s'"`\\]+\\)+[^'"`\r\n]*/g, "<path>")
+    // /abs/olute/path (two segments at least)
+    .replace(/(?<![A-Za-z0-9_.<>-])\/(?:[^\s'"`/]+\/)+[^'"`\r\n]*/g, "<path>")
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "<id>")
+    .replace(/\b[0-9a-f]{16,}\b/gi, "<id>")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!text) return null;
+  return text.length > DESKTOP_UPDATE_SWAP_STAGE_DETAIL_MAX ? text.slice(0, DESKTOP_UPDATE_SWAP_STAGE_DETAIL_MAX) : text;
+}
+
+export interface DesktopUpdateSwapStageAttrs extends DesktopUpdateCommonAttrs {
+  to_version: string;
+  outcome: DesktopUpdateSwapStageOutcome;
+  /** `none` when staged; else the reason the click would report as skipped (DESKTOP_UPDATE_SWAP_REASONS). */
+  reason: DesktopUpdateSwapReason;
+  route: DesktopUpdateStageRoute;
+  /** The feed's winFolderSwapShare this install was inside (0 to 1). */
+  share?: number;
+  /** Time from the start of the staging to its end (staged) or its failure. */
+  stage_ms?: number;
+  /** staged: the size of the app archive extracted. */
+  bytes?: number;
+  /**
+   * Windows: how many times a locked leftover `<dir>.next` was tried again before staging went on or gave up.
+   * macOS: 1 when a try the machine slept through failed and the staging ran once more, else 0.
+   */
+  retry: number;
+  /** failed only. */
+  step?: DesktopUpdateSwapStageStep;
+  errno?: string;
+  detail?: string;
+  /** macOS, staged only: ditto, the signature check, the ShipIt pre-run (Gatekeeper's scan of the new bundle). */
+  extract_ms?: number;
+  verify_ms?: number;
+  prewarm_ms?: number;
+  /** macOS: how long the machine slept during the staging (powerMonitor suspend to resume), both tries; absent when it did not. */
+  slept_ms?: number;
+}
+
+export function buildDesktopUpdateSwapStageAttrs(input: {
+  updateChannel: unknown;
+  fromVersion: unknown;
+  toVersion: unknown;
+  os: unknown;
+  arch: unknown;
+  outcome: unknown;
+  reason?: unknown;
+  share?: unknown;
+  stageMs?: unknown;
+  bytes?: unknown;
+  retry?: unknown;
+  step?: unknown;
+  errno?: unknown;
+  detail?: unknown;
+  /** What step 1 of the detail's redaction replaces (redactDesktopUpdateDetail). */
+  knownDirs?: DesktopUpdateKnownDirs;
+  extractMs?: unknown;
+  verifyMs?: unknown;
+  prewarmMs?: unknown;
+  sleptMs?: unknown;
+}): DesktopUpdateSwapStageAttrs {
+  const finite = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+  const outcome = pickClosed(input.outcome, DESKTOP_UPDATE_SWAP_STAGE_OUTCOMES, "failed");
+  const failed = outcome === "failed";
+  const errno = failed ? sanitizeDesktopUpdateErrno(input.errno) : null;
+  const detail = failed ? redactDesktopUpdateDetail(input.detail, input.knownDirs) : null;
+  return {
+    update_channel: sanitizeDesktopUpdateChannel(input.updateChannel),
+    from_version: sanitizeDesktopUpdateVersion(input.fromVersion) ?? "unknown",
+    to_version: sanitizeDesktopUpdateVersion(input.toVersion) ?? "unknown",
+    os: sanitizeDesktopUpdateOs(input.os),
+    arch: sanitizeDesktopUpdateArch(input.arch),
+    outcome,
+    reason: failed ? pickClosed(input.reason, DESKTOP_UPDATE_SWAP_REASONS, "other") : "none",
+    route: "extract",
+    ...(finite(input.share) && input.share <= 1 ? { share: Math.round(input.share * 1000) / 1000 } : {}),
+    ...(finite(input.stageMs) ? { stage_ms: clampInt(input.stageMs, 0, MAX_DURATION_MS) } : {}),
+    ...(!failed && finite(input.bytes) ? { bytes: clampInt(input.bytes, 0, Number.MAX_SAFE_INTEGER) } : {}),
+    retry: finite(input.retry) ? clampInt(input.retry, 0, 100) : 0,
+    ...(failed ? { step: pickClosed(input.step, DESKTOP_UPDATE_SWAP_STAGE_STEPS, "other") } : {}),
+    ...(errno ? { errno } : {}),
+    ...(detail ? { detail } : {}),
+    ...(!failed && finite(input.extractMs) ? { extract_ms: clampInt(input.extractMs, 0, MAX_DURATION_MS) } : {}),
+    ...(!failed && finite(input.verifyMs) ? { verify_ms: clampInt(input.verifyMs, 0, MAX_DURATION_MS) } : {}),
+    ...(!failed && finite(input.prewarmMs) ? { prewarm_ms: clampInt(input.prewarmMs, 0, MAX_DURATION_MS) } : {}),
+    ...(finite(input.sleptMs) && input.sleptMs > 0 ? { slept_ms: clampInt(input.sleptMs, 0, MAX_DURATION_MS) } : {}),
   };
 }
 
@@ -385,8 +678,35 @@ export interface DesktopUpdateDownloadAttrs extends DesktopUpdateCommonAttrs {
   attempt: number;
   /** ok=false only: why the attempt's download did not finish (DESKTOP_UPDATE_INTERRUPT_REASONS). */
   interrupt_reason?: DesktopUpdateInterruptReason;
+  /** interrupt_reason stalled only: which timer gave the attempt up (DESKTOP_UPDATE_STALL_SOURCES). */
+  stall_source?: DesktopUpdateStallSource;
+  /**
+   * ok=false only: the HTTP status the server answered (an integer 400-599), when the
+   * error carried one. Absent otherwise (no answer, or a status outside that range).
+   */
+  http_status_code?: number;
+  /**
+   * Whether the system's proxy settings route this attempt's feed URL through a
+   * proxy (Electron's session.resolveProxy answered other than DIRECT), resolved
+   * once as the attempt starts. Never the proxy itself. Absent when it could not
+   * be resolved (an error, or no answer before the attempt was recorded).
+   */
+  via_proxy?: boolean;
+  /**
+   * Wall-clock ms of this attempt the machine spent asleep (powerMonitor suspend
+   * to resume), already inside download_ms; 0 when it did not sleep. Absent from
+   * versions that did not measure it.
+   */
+  suspended_ms?: number;
+  /** How many sleeps overlapped this attempt (alongside suspended_ms). */
+  suspend_count?: number;
   /** fallback_reason install_rejected only: why the system refused the patched update (DESKTOP_UPDATE_REJECT_CAUSES). */
   reject_cause?: DesktopUpdateRejectCause;
+  /**
+   * fallback_reason install_rejected only: what the system said, redacted (redactDesktopUpdateDetail: no paths,
+   * account name or ids; 200 characters). Says what reject_cause `other` was, and checks the classes.
+   */
+  reject_detail?: string;
   /**
    * The zip built from the patch, in bytes: on a patch that was built (mode patch,
    * ok) and on the download after the system refused one (install_rejected).
@@ -430,9 +750,24 @@ export interface DesktopUpdateAppliedAttrs extends DesktopUpdateCommonAttrs {
    * From the old version's quit to the new one running (install and relaunch):
    * measured by the new version, so never in the receipt. Absent for an update
    * that installed on quit (the user decides when it runs) or whose first run
-   * could not send this.
+   * could not send this. When the old version's attempt record has no quit time
+   * (versions before it was added) it starts at the install's announcement
+   * right after the click instead, so it also counts any wait for Squirrel.
    */
   relaunch_ms?: number;
+  /**
+   * From the user's "Restart to update" click to the new version running (the
+   * whole wait the user saw): measured by the new version, so never in the
+   * receipt. Absent when the install had no click (installed on quit) or its
+   * first run could not send this.
+   */
+  click_to_relaunch_ms?: number;
+  /**
+   * The new process's launch id (launchId.ts): in memory only, random per
+   * launch, the same one on this launch's `slock.web.boot_timing`, so
+   * `click_to_relaunch_ms` joins its `content_ms`. Never in the receipt.
+   */
+  launch_id?: string;
 }
 
 /**
@@ -444,7 +779,7 @@ export interface DesktopUpdateAppliedAttrs extends DesktopUpdateCommonAttrs {
  * enums, sanitized version tokens, non-negative numeric counts/timings and the
  * random attempt_id — never download URLs, paths, or user IDs.
  */
-export interface DesktopUpdateAppliedReceipt extends Omit<DesktopUpdateAppliedAttrs, "relaunch_ms"> {
+export interface DesktopUpdateAppliedReceipt extends Omit<DesktopUpdateAppliedAttrs, "relaunch_ms" | "click_to_relaunch_ms" | "launch_id"> {
   schemaVersion: 1;
   written_at_ms: number;
 }
@@ -561,12 +896,21 @@ export function buildDesktopUpdateDownloadAttrs(input: {
   attempt: number;
   totalBytesAllAttempts?: unknown;
   interruptReason?: unknown;
+  stallSource?: unknown;
+  httpStatusCode?: unknown;
+  viaProxy?: unknown;
+  suspendedMs?: unknown;
+  suspendCount?: unknown;
   rejectCause?: unknown;
+  rejectDetail?: unknown;
+  /** What step 1 of reject_detail's redaction replaces (redactDesktopUpdateDetail). */
+  knownDirs?: DesktopUpdateKnownDirs;
   patchZipBytes?: unknown;
 }): DesktopUpdateDownloadAttrs {
   const fallbackReason = input.fallbackReason === undefined ? "none" : sanitizeDesktopUpdateFallbackReason(input.fallbackReason);
   const rejected = fallbackReason === "install_rejected";
   const patchBuilt = input.mode === "patch" && fallbackReason === "none";
+  const rejectDetail = rejected ? redactDesktopUpdateDetail(input.rejectDetail, input.knownDirs) : null;
   return {
     update_channel: sanitizeDesktopUpdateChannel(input.updateChannel),
     from_version: sanitizeDesktopUpdateVersion(input.fromVersion) ?? "unknown",
@@ -587,7 +931,18 @@ export function buildDesktopUpdateDownloadAttrs(input: {
     verify_outcome: pickClosed(input.verifyOutcome, DESKTOP_UPDATE_VERIFY_OUTCOMES, "skipped"),
     attempt: clampInt(input.attempt, 1, MAX_ATTEMPT),
     ...(input.interruptReason === undefined ? {} : { interrupt_reason: pickClosed(input.interruptReason, DESKTOP_UPDATE_INTERRUPT_REASONS, "unknown") }),
+    ...(input.interruptReason === "stalled" && input.stallSource !== undefined
+      ? { stall_source: pickClosed(input.stallSource, DESKTOP_UPDATE_STALL_SOURCES, "watchdog") }
+      : {}),
+    ...(input.interruptReason !== undefined && typeof input.httpStatusCode === "number" && Number.isInteger(input.httpStatusCode)
+      && input.httpStatusCode >= 400 && input.httpStatusCode <= 599
+      ? { http_status_code: input.httpStatusCode }
+      : {}),
+    ...(typeof input.viaProxy === "boolean" ? { via_proxy: input.viaProxy } : {}),
+    ...(typeof input.suspendedMs === "number" && Number.isFinite(input.suspendedMs) ? { suspended_ms: clampInt(input.suspendedMs, 0, MAX_DURATION_MS) } : {}),
+    ...(typeof input.suspendCount === "number" && Number.isFinite(input.suspendCount) ? { suspend_count: clampInt(input.suspendCount, 0, MAX_ATTEMPT) } : {}),
     ...(rejected && input.rejectCause !== undefined ? { reject_cause: pickClosed(input.rejectCause, DESKTOP_UPDATE_REJECT_CAUSES, "other") } : {}),
+    ...(rejectDetail ? { reject_detail: rejectDetail } : {}),
     ...((rejected || patchBuilt) && typeof input.patchZipBytes === "number" && Number.isFinite(input.patchZipBytes) && input.patchZipBytes > 0
       ? { patch_zip_bytes: clampInt(input.patchZipBytes, 0, MAX_BYTES) }
       : {}),
@@ -766,6 +1121,8 @@ export function consumeDesktopUpdateAppliedReceipt(
   currentVersion: string,
   nowMs = Date.now(),
   relaunchMs: number | null = null,
+  /** What the new launch adds: its click-to-relaunch time (when it was a click) and its in-memory launch id. */
+  launch: { clickToRelaunchMs?: number | null; launchId?: string | null } = {},
 ): DesktopUpdateAppliedAttrs | null {
   const receipt = parseDesktopUpdateAppliedReceipt(raw);
   if (!receipt) return null;
@@ -775,8 +1132,15 @@ export function consumeDesktopUpdateAppliedReceipt(
   if (!Number.isFinite(ageMs) || ageMs > DESKTOP_UPDATE_APPLIED_RECEIPT_MAX_AGE_MS || ageMs < -MAX_FUTURE_CLOCK_SKEW_MS) {
     return null;
   }
-  const attrs = desktopUpdateAppliedAttrsFromReceipt(receipt);
-  return typeof relaunchMs === "number" && Number.isFinite(relaunchMs) && relaunchMs >= 0
-    ? { ...attrs, relaunch_ms: clampInt(relaunchMs, 0, MAX_DURATION_MS) }
-    : attrs;
+  const duration = (ms: number | null | undefined): number | undefined =>
+    typeof ms === "number" && Number.isFinite(ms) && ms >= 0 ? clampInt(ms, 0, MAX_DURATION_MS) : undefined;
+  const relaunch = duration(relaunchMs);
+  const clickToRelaunch = duration(launch.clickToRelaunchMs);
+  const launchId = sanitizeDesktopUpdateLaunchId(launch.launchId);
+  return {
+    ...desktopUpdateAppliedAttrsFromReceipt(receipt),
+    ...(relaunch !== undefined ? { relaunch_ms: relaunch } : {}),
+    ...(clickToRelaunch !== undefined ? { click_to_relaunch_ms: clickToRelaunch } : {}),
+    ...(launchId ? { launch_id: launchId } : {}),
+  };
 }

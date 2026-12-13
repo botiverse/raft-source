@@ -8,8 +8,13 @@
  * boundaries separate. The token is never logged or returned, and an error
  * never carries holt-live's response text.
  */
-import type { VoiceDictationContext, VoiceDictationV2Quota } from "@botiverse/raft-shared";
+import type {
+  VoiceDictationContext,
+  VoiceDictationPermitMode,
+  VoiceDictationV2Quota,
+} from "@botiverse/raft-shared";
 import { HoltLiveError, type HoltLiveConfig, type HoltLiveFeedbackPayload, type HoltLiveTransport } from "./holtLiveClient";
+import { normalizeViewerCountry } from "./voiceDictationAccelRouting";
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -94,20 +99,36 @@ function validStreamUrl(raw: unknown): string | null {
   }
 }
 
-/**
- * Optional client-facing Raft edge WebSocket URL for composer voice dictation
- * (`HOLT_LIVE_PUBLIC_STREAM_URL`, e.g. `wss://api.raft.build/live/v1/stream`;
- * #wg-call:#3). Used only when `dictation_via_raft_edge_v0` is enabled for the
- * Server; unset or invalid values fail safe to holt-live's direct stream URL.
- */
-export function resolveHoltLivePublicStreamUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = env.HOLT_LIVE_PUBLIC_STREAM_URL?.trim();
-  if (!raw) return null;
+const HTTP_DICTATE_PATH_SUFFIX = "/v1/dictate";
+const HTTP_DICTATE_FORBIDDEN_RAW_CHAR_RE = /[\u0000-\u001f\u007f\\?#]/;
+const HTTP_DICTATE_ALLOWED_PATH_RE = /^(?:\/[A-Za-z0-9._~-]+)*\/v1\/dictate$/;
+const HTTP_DICTATE_DOT_SEGMENT_RE = /(?:^|\/)\.\.?(?:\/|$)/;
+
+function validHttpDictateUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed || HTTP_DICTATE_FORBIDDEN_RAW_CHAR_RE.test(trimmed)) return null;
   try {
-    const url = new URL(raw);
+    const url = new URL(trimmed);
     const local = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-    if (url.protocol !== "wss:" && !(local && url.protocol === "ws:")) return null;
+    if (url.protocol !== "https:" && !(local && url.protocol === "http:")) return null;
     if (url.username || url.password || url.search || url.hash) return null;
+    if (url.pathname.includes("//") || !url.pathname.endsWith(HTTP_DICTATE_PATH_SUFFIX)) return null;
+    const schemePrefix = `${url.protocol}//`;
+    if (trimmed.slice(0, schemePrefix.length).toLowerCase() !== schemePrefix) return null;
+    const schemePrefixLen = schemePrefix.length;
+    if (trimmed.slice(schemePrefixLen).startsWith("/")) return null;
+    const afterAuthority = trimmed.indexOf("/", schemePrefixLen);
+    if (afterAuthority < 0) return null;
+    if (trimmed.slice(schemePrefixLen, afterAuthority).includes("@")) return null;
+    const rawPath = trimmed.slice(afterAuthority);
+    if (
+      !HTTP_DICTATE_ALLOWED_PATH_RE.test(rawPath)
+      || HTTP_DICTATE_DOT_SEGMENT_RE.test(rawPath)
+      || rawPath !== url.pathname
+    ) {
+      return null;
+    }
     return url.toString();
   } catch {
     return null;
@@ -117,6 +138,8 @@ export function resolveHoltLivePublicStreamUrl(env: NodeJS.ProcessEnv = process.
 export type HoltLiveDictationPermitInput = {
   sub: string;
   language?: string;
+  /** Trusted viewer ISO-3166 alpha-2 country from `requestIngress(req).country` (#wg-live:#27). */
+  country?: string;
   /** Server-assembled hotwords (fixed Raft glossary + visible conversation terms), <= 3.5 KiB UTF-8 JSON. */
   hot?: Record<string, number>;
   /** Server-assembled structured ASR context stored by holt-live in memory by permit `jti` (PR #2399). */
@@ -133,11 +156,17 @@ export type HoltLiveDictationPermit = {
 export type HoltLiveDictationV2PermitInput = {
   sub: string;
   protocolVersion: 2;
+  /** Permit transport mode (`"ws"` default, or `"http"` for POST /v1/dictate; #wg-live:#42). */
+  mode?: VoiceDictationPermitMode;
+  /** Request a dictation v3 reusable 1-hour WS token (never with `mode: "http"` or `context`; #wg-live:#62). */
+  reusable?: boolean;
   maxDurationMs: number;
   dailyLimitSeconds: number;
   quotaScope: string;
   refine?: "utterance" | "session" | "both" | "none";
   language?: string;
+  /** Trusted viewer ISO-3166 alpha-2 country from `requestIngress(req).country` (#wg-live:#27). */
+  country?: string;
   hot?: Record<string, number>;
   context?: VoiceDictationContext;
 };
@@ -150,6 +179,8 @@ export type HoltLiveDictationV2Permit = {
   maxDurationMs: number;
   quota: VoiceDictationV2Quota;
   quotaDegraded?: boolean;
+  /** Confirmed `true` by `holt-live` when a dictation v3 reusable 1-hour WS token was minted (#wg-live:#62). */
+  reusable?: true;
 };
 
 export type HoltLiveDictationClient = {
@@ -162,7 +193,10 @@ export function createHoltLiveDictationClient(
   config: HoltLiveConfig,
   transport: HoltLiveTransport = fetch,
 ): HoltLiveDictationClient {
-  async function postJson(path: string, body: Record<string, unknown>): Promise<{ status: number; json: Record<string, unknown> | null }> {
+  async function postJson(
+    path: string,
+    body: Record<string, unknown>,
+  ): Promise<{ status: number; json: Record<string, unknown> | null }> {
     let response: Response;
     try {
       response = await transport(`${config.baseUrl}${path}`, {
@@ -187,10 +221,12 @@ export function createHoltLiveDictationClient(
   return {
     async issueDictationPermit(input) {
       const language = input.language && PERMIT_LANGUAGE_PATTERN.test(input.language) ? input.language : undefined;
+      const country = normalizeViewerCountry(input.country);
       const { status, json } = await postJson("/v1/permits", {
         sub: input.sub,
         purpose: "dictation",
         ...(language ? { language } : {}),
+        ...(country ? { country } : {}),
         ...(input.hot && Object.keys(input.hot).length > 0 ? { hot: input.hot } : {}),
         ...(hasNonEmptyContext(input.context) ? { context: input.context } : {}),
       });
@@ -209,17 +245,27 @@ export function createHoltLiveDictationClient(
 
     async issueDictationPermitV2(input) {
       const language = input.language && PERMIT_LANGUAGE_PATTERN.test(input.language) ? input.language : undefined;
+      const country = normalizeViewerCountry(input.country);
+      const isHttpMode = input.mode === "http";
+      const isReusable = input.reusable === true;
+      if (isReusable && isHttpMode) {
+        throw new HoltLiveError(400, "invalid_request");
+      }
       const { status, json } = await postJson("/v1/permits", {
         sub: input.sub,
         purpose: "dictation",
         protocol_version: 2,
+        // Omit `mode` for WS so pre-upgrade holt-live nodes stay wire-compatible; reusable is WS-only and never sends `mode` or `context`.
+        ...(isHttpMode ? { mode: "http" } : {}),
+        ...(isReusable ? { reusable: true } : {}),
         max_duration_ms: input.maxDurationMs,
         daily_limit_seconds: input.dailyLimitSeconds,
         quota_scope: input.quotaScope,
         ...(input.refine ? { refine: input.refine } : {}),
         ...(language ? { language } : {}),
+        ...(country ? { country } : {}),
         ...(input.hot && Object.keys(input.hot).length > 0 ? { hot: input.hot } : {}),
-        ...(hasNonEmptyContext(input.context) ? { context: input.context } : {}),
+        ...(!isReusable && hasNonEmptyContext(input.context) ? { context: input.context } : {}),
       });
       if (status !== 200 && status !== 201) {
         const code = extractHoltErrorCode(json);
@@ -230,7 +276,7 @@ export function createHoltLiveDictationClient(
         throw new HoltLiveError(status, code);
       }
       const permit = typeof json?.permit === "string" && json.permit.length > 0 ? json.permit : null;
-      const url = validStreamUrl(json?.url);
+      const url = isHttpMode ? validHttpDictateUrl(json?.url) : validStreamUrl(json?.url);
       const ttlMs = typeof json?.ttl_ms === "number" && Number.isFinite(json.ttl_ms) && json.ttl_ms > 0 ? Math.floor(json.ttl_ms) : null;
       if (!permit || !url || ttlMs === null) {
         throw new HoltLiveError(status, "malformed_reply");
@@ -244,6 +290,10 @@ export function createHoltLiveDictationClient(
       if (!jti || maxDurationMs === null || !quota) {
         throw new HoltLiveError(status, "v2_unsupported");
       }
+      // Fail closed if an older holt-live ignored reusable: true and returned a 60 s single-use permit (#wg-live:#62).
+      if (isReusable && json?.reusable !== true) {
+        throw new HoltLiveError(status, "reusable_unsupported");
+      }
       return {
         permit,
         jti,
@@ -252,11 +302,18 @@ export function createHoltLiveDictationClient(
         maxDurationMs,
         quota,
         ...(json?.quota_degraded === true ? { quotaDegraded: true } : {}),
+        ...(isReusable ? { reusable: true as const } : {}),
       };
     },
 
     async submitFeedback(payload) {
-      const { status, json } = await postJson("/v1/feedback", payload as unknown as Record<string, unknown>);
+      const { country: rawCountry, ...rest } = payload;
+      const country = normalizeViewerCountry(rawCountry);
+      const body: Record<string, unknown> = {
+        ...rest,
+        ...(country ? { country } : {}),
+      };
+      const { status, json } = await postJson("/v1/feedback", body);
       if (status < 200 || status >= 300) {
         throw new HoltLiveError(status, extractHoltErrorCode(json));
       }

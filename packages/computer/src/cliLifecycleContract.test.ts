@@ -402,7 +402,7 @@ test("hidden CLI dispatch executes isolated service, takeover, supervisor and bu
     // Drop injected seat authentication and service controls: these probes must
     // not inherit the host's account, server, wrapper or resident identity.
     const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(?:RAFT_|SLOCK_)/.test(key)));
-    Object.assign(env, { HOME: home, USERPROFILE: home, RAFT_HOME: home, SLOCK_HOME: home });
+    Object.assign(env, { HOME: home, USERPROFILE: home, RAFT_HOME: home, SLOCK_HOME: home, PI_CODING_AGENT_DIR: join(home, ".pi", "agent") });
     const run = (args: string[], input?: string) => {
       const result = spawnSync(process.execPath, ["--import", "@oxc-node/core/register", entry, ...args], { input, env, encoding: "utf8", timeout: 20_000 });
       assert.equal(result.error, undefined, `${args}: ${result.error}`);
@@ -458,6 +458,15 @@ test("hidden CLI dispatch executes isolated service, takeover, supervisor and bu
     assert.ok(lines.slice(0, -1).every((line) => line.event === "checked" && typeof line.runtime === "string"));
     assert.equal(lines[lines.length - 1]!.event, "done");
     assert.ok(Array.isArray(lines[lines.length - 1]!.detection?.ids));
+    // #proj-runtime:#141: the hosted daemon's Pi model detection child re-executes
+    // this entry; it writes one framed JSON result line and exits 0.
+    const piDetect = run(["__detect-pi-models"]);
+    assert.equal(piDetect.status, 0, piDetect.stderr);
+    const piLine = piDetect.stdout.split(/\r?\n/).filter((line) => line.startsWith("__RAFT_PI_MODELS_RESULT__:")).at(-1);
+    assert.ok(piLine, `expected framed Pi model result line, got: ${piDetect.stdout}`);
+    const piPayload = JSON.parse(piLine.slice("__RAFT_PI_MODELS_RESULT__:".length)) as { ok: boolean; availableModelsCount: number };
+    assert.equal(piPayload.ok, true);
+    assert.equal(typeof piPayload.availableModelsCount, "number");
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

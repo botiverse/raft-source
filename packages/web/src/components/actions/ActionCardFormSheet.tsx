@@ -206,6 +206,8 @@ export function ActionCardFormSheet({ formId, form, channelId, canSubmit, submit
     setFailedSubmits((count) => count + 1);
     if (failure.kind === "invalid") showIssues(failure.issues);
     else if (failure.kind === "already_executed") setNotice({ kind: "already_executed", by: failure.metadata.executedByUserName ?? null });
+    // Withdrawn by its agent or closed by a person meanwhile: the card behind is redrawn; the sheet says why nothing was sent.
+    else if (failure.kind === "ended") setNotice({ kind: "failed", message: failure.message });
     else setNotice(failure);
   }, [draftKey, notSentText, onClose, showIssues, submit]);
   const sendLater = useUndoableSubmit(send, question, canSubmit);

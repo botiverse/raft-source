@@ -2,6 +2,7 @@ import type { Brand } from "@botiverse/raft-shared";
 
 import type { CliIo } from "./io";
 import type { CliError } from "./errors";
+import { envelopeText, oneLineValue } from "./outsideText";
 
 /**
  * Text that is allowed to be written to the CLI reply face (stdout). Only the
@@ -76,6 +77,17 @@ export const adoptCliReplyText = (text: string): CliReplyText => text as CliRepl
 /** Branded newline glue for composing reply parts at write sites. */
 export const NL: CliReplyText = mintCliReplyText("\n");
 
+/**
+ * JSON as the CLI writes it, wherever it writes JSON (`--json` on stdout, an error's JSON on stderr, the bridge's event
+ * lines). JSON.stringify escapes a line feed and a carriage return inside a string, and every control character below
+ * U+0020 (U+001C to U+001E among them), but leaves U+0085, U+2028 and U+2029 as they are: a reader that splits lines
+ * on those would see the rest of a value start a line. They are written as their escapes here, so `JSON.parse` gives
+ * back the same value and no line of the output starts inside a string.
+ */
+export function jsonText(value: unknown, indent?: number): string {
+  return JSON.stringify(value, null, indent).replace(/[\u0085\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export function renderError(io: CliIo, err: CliError): void {
   const typed = err as CliError & {
     machinePayload?: unknown;
@@ -86,7 +98,7 @@ export function renderError(io: CliIo, err: CliError): void {
   if (typed.machinePayload !== undefined && typed.typedText) {
     io.stderr.write(
       typed.outputMode === "json"
-        ? `${JSON.stringify(typed.machinePayload)}\n`
+        ? `${jsonText(typed.machinePayload)}\n`
         : `${typed.typedText}\n`,
     );
     return;
@@ -119,7 +131,7 @@ export function renderError(io: CliIo, err: CliError): void {
     if (err.suggestedNextAction) {
       (payload.error as Record<string, unknown>).next_action = err.suggestedNextAction;
     }
-    io.stderr.write(`${JSON.stringify(payload)}\n`);
+    io.stderr.write(`${jsonText(payload)}\n`);
     return;
   }
 
@@ -141,38 +153,41 @@ export const formatErrorEnvelope = axSurface(
     // already printed above. Classification lines are never omitted.
     const omitRestated = err.textDetailMode === "omit_restated_lines";
     const lines: string[] = [];
-    lines.push(`Error: ${err.message}`);
+    // A label's value may be the Server's, the daemon's or its proxy's (a code, a layer, a correlation id): on one line.
+    const label = (value: unknown): string => oneLineValue(String(value));
+    // Outside values the producer placed in the sentence (core/outsideText.ts) are shown safely here, in text only: the error keeps the raw string.
+    lines.push(`Error: ${envelopeText(err, "message")}`);
     // An error with no code is its sentence and its next step (CliErrorOptions.code).
-    if (err.code !== undefined) lines.push(`Code: ${err.code}`);
+    if (err.code !== undefined) lines.push(`Code: ${label(err.code)}`);
     if (err.fault_domain && err.fault_domain !== err.layer) {
-      lines.push(`Fault domain: ${err.fault_domain}`);
+      lines.push(`Fault domain: ${label(err.fault_domain)}`);
     }
     if (err.layer) {
-      lines.push(`Layer: ${err.layer}`);
+      lines.push(`Layer: ${label(err.layer)}`);
     }
     if (err.retryable !== undefined) {
       lines.push(`Retryable: ${err.retryable === null ? "unknown" : err.retryable ? "yes" : "no"}`);
     }
     if (err.effect !== undefined && !omitRestated) {
-      lines.push(`Effect: ${err.effect}`);
+      lines.push(`Effect: ${label(err.effect)}`);
     }
     if (err.correlationId) {
-      lines.push(`Correlation: ${err.correlationId}`);
+      lines.push(`Correlation: ${label(err.correlationId)}`);
     }
     if (err.proxyFailureClass) {
-      lines.push(`Proxy failure class: ${err.proxyFailureClass}`);
+      lines.push(`Proxy failure class: ${label(err.proxyFailureClass)}`);
     }
     if (err.proxyCauseCode) {
-      lines.push(`Proxy cause code: ${err.proxyCauseCode}`);
+      lines.push(`Proxy cause code: ${label(err.proxyCauseCode)}`);
     }
     if (err.proxyRouteFamily) {
-      lines.push(`Proxy route family: ${err.proxyRouteFamily}`);
+      lines.push(`Proxy route family: ${label(err.proxyRouteFamily)}`);
     }
     if (err.proxyUpstreamLayer) {
-      lines.push(`Proxy upstream layer: ${err.proxyUpstreamLayer}`);
+      lines.push(`Proxy upstream layer: ${label(err.proxyUpstreamLayer)}`);
     }
     if (err.proxyUpstreamStatus !== undefined) {
-      lines.push(`Proxy upstream status: ${err.proxyUpstreamStatus}`);
+      lines.push(`Proxy upstream status: ${label(err.proxyUpstreamStatus)}`);
     }
     if (err.proxyResponseStarted !== undefined) {
       lines.push(`Proxy response started: ${err.proxyResponseStarted === null ? "unknown" : err.proxyResponseStarted ? "yes" : "no"}`);
@@ -184,10 +199,11 @@ export const formatErrorEnvelope = axSurface(
       lines.push(`Draft saved: ${err.draftSaved ? "yes" : "no"}`);
     }
     if (err.effect_state) {
-      lines.push(`Effect state: ${JSON.stringify(err.effect_state)}`);
+      // Paths of the file system stand in it: JSON on one line, with no break character left bare.
+      lines.push(`Effect state: ${jsonText(err.effect_state)}`);
     }
     if (err.suggestedNextAction && !omitRestated) {
-      lines.push(`Next action: ${err.suggestedNextAction}`);
+      lines.push(`Next action: ${envelopeText(err, "suggestedNextAction")}`);
     }
     return lines.map((line) => `${line}\n`).join("");
   },
@@ -285,5 +301,5 @@ export function writeDiagnostic(io: CliIo, ...parts: readonly CliReplyText[]): v
 }
 
 export function writeJson(io: CliIo, payload: unknown): void {
-  io.stdout.write(`${JSON.stringify(payload)}\n`);
+  io.stdout.write(`${jsonText(payload)}\n`);
 }

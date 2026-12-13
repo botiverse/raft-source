@@ -195,7 +195,7 @@ function realComponentsFor(
 
           <Sample source="Message — @you">
             <span className="text-body">
-              <span className="rounded-sticker bg-you px-[3px] font-semibold text-sticker-ink shadow-[inset_0_0_0_1.5px_var(--sticker-ink)]">@stdrc</span>{" "}
+              <span className="rounded-sticker bg-you px-[3px] font-semibold text-sticker-ink shadow-[inset_0_0_0_1px_var(--sticker-ink)]">@stdrc</span>{" "}
               <span className="text-foreground-muted">{formatMessage({ id: "pages.paletteAudit.sampleRiskyMessage" })}</span>
             </span>
           </Sample>
@@ -223,7 +223,7 @@ function realComponentsFor(
       return (
         <>
           <Sample source="Badge — unread count">
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-sticker bg-attention px-1.5 font-mono text-mono-meta font-bold text-sticker-ink shadow-[inset_0_0_0_1.5px_var(--sticker-ink)]">
+            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-sticker bg-attention px-1.5 font-mono text-mono-meta font-bold text-sticker-ink shadow-[inset_0_0_0_1px_var(--sticker-ink)]">
               99+
             </span>
           </Sample>

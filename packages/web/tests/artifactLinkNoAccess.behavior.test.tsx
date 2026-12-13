@@ -33,6 +33,9 @@ import { fakeArtifactSource, resetFakeArtifactSourceForTests } from "../src/apps
 import LoginPage from "../src/components/auth/LoginPage";
 import { hasInAppPageBehind, UNKNOWN_NAVIGATION_ENTRY } from "../src/hooks/useAppNavigate";
 import { __resetAuthProvidersForTest, SIGN_IN_PROVIDER_COUNT_STORAGE } from "../src/hooks/useAuthProviders";
+import { __resetBootTimingForTest, startBootTiming } from "../src/boot/bootTiming";
+import { RootErrorBoundary } from "../src/components/errors/RootErrorBoundary";
+import { LocaleProvider } from "../src/i18n/LocaleProvider";
 import { useAuthStore } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
 import { buildSocialAuthStartUrl, getCurrentReturnTo, sanitizeReturnTo } from "../src/utils/socialAuth";
@@ -102,6 +105,7 @@ function scrollAreasDrawn(): boolean {
 const originalGet = api.get;
 const originalPost = api.post;
 const originalRequest = api.request;
+const originalFetch = globalThis.fetch;
 const originalMatchMedia = window.matchMedia;
 function phone(matches: boolean) {
   window.matchMedia = ((query: string) => ({
@@ -112,6 +116,10 @@ function phone(matches: boolean) {
 
 /** The public view (signed out) answers 404 for every id: not public. */
 function publicViewRefuses() {
+  globalThis.fetch = (async () => new Response(JSON.stringify({ code: "NOT_VISIBLE" }), {
+    status: 404,
+    headers: { "Content-Type": "application/json" },
+  })) as typeof fetch;
   api.request = (async () => {
     throw Object.assign(new Error("HTTP 404"), { isAxiosError: true, response: { status: 404, data: { code: "NOT_VISIBLE" }, headers: {} } });
   }) as typeof api.request;
@@ -163,6 +171,7 @@ afterEach(() => {
   api.get = originalGet;
   api.post = originalPost;
   api.request = originalRequest;
+  globalThis.fetch = originalFetch;
   window.matchMedia = originalMatchMedia;
   globalThis.ResizeObserver = originalResizeObserver;
   localStorage.clear();
@@ -420,6 +429,7 @@ test("while the app signs in again, an Artifact link shows the loading splash, t
 });
 
 test("signed out, while the public view is read: the same splash, \"Loading Artifact\" under the icon, never a bare spinner", async () => {
+  globalThis.fetch = (() => new Promise(() => {})) as typeof fetch;
   api.request = (() => new Promise(() => {})) as typeof api.request;
   signedOut();
   mountApp(`/artifacts/${PRIVATE}`);
@@ -488,4 +498,51 @@ test("sign-up from the link: Create one, then the link opens once the account is
   await act(async () => { fireEvent.submit(container.querySelector("form")!); });
   await screen.findByTestId("artifact-page");
   assert.equal(screen.getByTestId("location").textContent, `/artifacts/${asArtifactId("pt_fake-runbook")}`);
+});
+
+test("ArtifactPermalinkRoute emits slock.web.boot_timing rendered (full / full_handoff) when settled", async () => {
+  const events: Array<Record<string, unknown>> = [];
+  __resetBootTimingForTest((_name, attrs) => events.push(attrs));
+  try {
+    signedIn();
+    locateAnswer = async () => ({ serverSlug: "acme" });
+    const path = `/artifacts/${asArtifactId("pt_fake-runbook")}`;
+    startBootTiming({ pathname: path, search: "" }, { bootEntry: "full_handoff" });
+    mountApp(path);
+    await screen.findByTestId("artifact-page");
+    await waitFor(() => assert.equal(events.length, 1));
+    assert.equal(events[0]!.boot_entry, "full_handoff");
+    assert.equal(events[0]!.landing, "artifacts");
+    assert.equal(events[0]!.outcome, "rendered");
+  } finally {
+    __resetBootTimingForTest();
+  }
+});
+
+test("LocaleProvider and RootErrorBoundary render without crashing when window.localStorage getter throws SecurityError", () => {
+  const originalLocal = Object.getOwnPropertyDescriptor(window, "localStorage");
+  Object.defineProperty(window, "localStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("denied", "SecurityError");
+    },
+  });
+  const Boom = () => {
+    throw new Error("boom-under-blocked-storage");
+  };
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    const ok = render(<LocaleProvider><span data-testid="locale-ok">ready</span></LocaleProvider>);
+    assert.equal(ok.getByTestId("locale-ok").textContent, "ready");
+    ok.unmount();
+
+    const caught = render(<RootErrorBoundary><Boom /></RootErrorBoundary>);
+    assert.ok((caught.container.textContent ?? "").length > 0, "RootErrorBoundary fallback renders instead of crashing to a blank page");
+    caught.unmount();
+  } finally {
+    console.error = originalConsoleError;
+    if (originalLocal) Object.defineProperty(window, "localStorage", originalLocal);
+    else delete (window as { localStorage?: unknown }).localStorage;
+  }
 });

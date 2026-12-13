@@ -11,7 +11,6 @@ import {
   LightboxTitle,
   LightboxToolbar,
   PanelAction,
-  Spinner,
   toast,
 } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
@@ -25,6 +24,8 @@ import { useOpenerFocus, useOverlayLayer } from "./ui/useOverlayLayer";
 import { useShortcut } from "../features/shortcuts/useShortcut";
 import { useShortcutLayer } from "../features/shortcuts/useShortcutLayer";
 import AttachmentTooltip from "./message/attachmentTooltip";
+import { DownloadProgressMark } from "./message/DownloadProgressMark";
+import type { DownloadProgress } from "../utils/desktopDownloads";
 import { AttachmentTypeBadge } from "./message/AttachmentTypeBadge";
 import { useMediaQuery } from "../hooks/effectPrimitives";
 import { useCopyText } from "../hooks/useCopyText";
@@ -69,6 +70,8 @@ export function FileViewerHeader({
   onCopyError,
   onDownload,
   downloading = false,
+  downloadProgress = null,
+  onCancelDownload,
   onClose,
 }: {
   filename: string;
@@ -90,6 +93,10 @@ export function FileViewerHeader({
   onDownload?: () => void;
   /** The download is running: its button shows its loading state (desktopDownloads.ts). */
   downloading?: boolean;
+  /** How far the desktop's download has got (#triage:#786): a ring instead of the spinner once its size is known. */
+  downloadProgress?: DownloadProgress | null;
+  /** Set while a press cancels the running download (Raft Desktop). */
+  onCancelDownload?: () => void;
   onClose: () => void;
 }) {
   const { formatMessage } = useIntl();
@@ -110,6 +117,7 @@ export function FileViewerHeader({
   }, [copyText, formatMessage, onCopyError, phone, writeCopyText]);
 
   const downloadLabel = formatMessage({ id: "common.lightbox.download" });
+  const cancelDownloadLabel = formatMessage({ id: "common.lightbox.cancelDownload" });
   const copyLabel = formatMessage({ id: "common.lightbox.copy" });
   const closeLabel = formatMessage({ id: "common.lightbox.close" });
   const hasCopy = Boolean(copyText);
@@ -125,9 +133,13 @@ export function FileViewerHeader({
     </AttachmentTooltip>
   );
   const downloadAction = onDownload ? (
-    <AttachmentTooltip content={downloadLabel}>
-      <PanelAction onClick={onDownload} aria-label={downloadLabel} aria-busy={downloading ? "true" : undefined}>
-        {downloading ? <Spinner size="xs" aria-hidden="true" /> : <Download aria-hidden="true" />}
+    <AttachmentTooltip content={downloading && onCancelDownload ? cancelDownloadLabel : downloadLabel}>
+      <PanelAction
+        onClick={downloading && onCancelDownload ? onCancelDownload : onDownload}
+        aria-label={downloading && onCancelDownload ? cancelDownloadLabel : downloadLabel}
+        aria-busy={downloading ? "true" : undefined}
+      >
+        {downloading ? <DownloadProgressMark progress={downloadProgress} size={16} /> : <Download aria-hidden="true" />}
       </PanelAction>
     </AttachmentTooltip>
   ) : null;
@@ -278,7 +290,7 @@ export function FileViewerShell({
   // The preview's own commands (comment-selection, from the comment margin inside it) are the file preview's scope:
   // a layer of that scope over the modal one, with no keys of its own, so the registry still offers them under it.
   useShortcutLayer("filePreview", true);
-  useShortcut("close-preview", () => { onClose(); });
+  useShortcut("close-preview", () => { onClose(); }, { phase: "bubble" });
   const handleOpenChange = useCallback((open: boolean) => {
     if (!open) onClose();
   }, [onClose]);

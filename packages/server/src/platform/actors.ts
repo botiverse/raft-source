@@ -8,11 +8,12 @@ import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { asServerId, type ServerId } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agents, channelAgents, channelHumans, serverMembers, servers, users } from "../db/schema";
-import { getActorServerRoleInServer } from "../lib/actorPermissions";
+import { agents, channelAgents, channelHumans, channels, serverMembers, servers, users } from "../db/schema";
+import { agentAppAccessActingAs, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { canUserSeeHumansThroughLocalChannel, getAgentIdsVisibleThroughLocalChannels } from "../services/channelService";
 import { shouldExposeHumanInHiddenDirectory, shouldHideHumanDirectoryFromRequester } from "../services/serverService";
-import { agentFindableBy, type AgentFinder } from "../services/agentMemberListPolicy";
+import { activeAppBotOrOrdinaryAgent, agentFindableBy, type AgentFinder } from "../services/agentMemberListPolicy";
+import type { ServerRole } from "@botiverse/raft-shared";
 
 /** A person or an agent, by id. */
 export type ActorRef = { type: "user" | "agent"; id: string };
@@ -54,6 +55,91 @@ export async function actorNames(actors: readonly ActorRef[], executor?: Databas
   const names = new Map<string, string>();
   for (const row of userRows) if (row.name) names.set(actorKey({ type: "user", id: row.id }), row.name);
   for (const row of agentRows) names.set(actorKey({ type: "agent", id: row.id }), row.name);
+  return names;
+}
+
+/**
+ * Whether a `users` row read by id is a live account: there is a row, it has
+ * a name and it is not retired (a deleted person is retired too). The one
+ * rule for a person: liveActorNames tests each row it reads by it, and so
+ * does every caller that reads the row itself.
+ */
+export function isLiveUserRow(row: { name: string | null; retiredAt: Date | null } | null | undefined): boolean {
+  return Boolean(row && row.name) && row!.retiredAt === null;
+}
+
+/** Whether the person `userId` is a live account (isLiveUserRow): one primary-key read. */
+export async function isLiveUser(userId: string): Promise<boolean> {
+  const [row] = await getDb().select({ name: users.name, retiredAt: users.retiredAt }).from(users).where(eq(users.id, userId)).limit(1);
+  return isLiveUserRow(row);
+}
+
+/**
+ * Whether a post into this conversation would reach no one because it is a
+ * DM, or a thread or task conversation in a DM, whose person is no longer a
+ * live account (isLiveUserRow): a deleted or retired account keeps its DM
+ * memberships (history), so the DM still resolves. False for any other
+ * conversation, and for a DM with no person in it (two agents, an app's
+ * conversation, an agent's own private surface). One read: a thread's and a
+ * task conversation's `parent_channel_id` is the channel they are in.
+ *
+ * The agent writes that ask (each answers DM_PERSON_ACCOUNT_GONE_REFUSAL):
+ * everything that resolves a target through resolveWritableAgentTarget (send,
+ * the upload target, action prepare, forward) and a task reply. Not judged,
+ * on purpose: reactions, an agent's update of its own card, an upload to a
+ * channel id it already holds, task follow, and task create, status and
+ * assignment (bookkeeping, not a message to the person). Agents cannot
+ * create attachment comments at all (attachmentCommentService).
+ */
+export async function conversationPersonAccountGone(channelId: string): Promise<boolean> {
+  const root = alias(channels, "root_conversation");
+  const people = await getDb().select({ name: users.name, retiredAt: users.retiredAt }).from(channels)
+    .innerJoin(root, eq(root.id, sql`coalesce(${channels.parentChannelId}, ${channels.id})`))
+    .innerJoin(channelHumans, eq(channelHumans.channelId, root.id))
+    .innerJoin(users, eq(users.id, channelHumans.userId))
+    .where(and(eq(channels.id, channelId), eq(root.type, "dm")));
+  return people.length > 0 && !people.some(isLiveUserRow);
+}
+
+/**
+ * Whether an `agents` row read by id, with its server's `deleted_at`
+ * (`serverDeletedAt`; `agents.server_id` is NOT NULL with a foreign key, so a
+ * join always finds the server), is a live account: there is a row, it is not
+ * deleted and its server is not closed. Closing a server leaves its agents'
+ * `deleted_at` NULL, and so does the closed-server purge, which renames each
+ * to `deleted-agent-<id>` (closedServerPurgeFinish.ts scrubAgentTombstones)
+ * before it sets the server's `purged_at`: the closed server is the state
+ * both leave, so it is what is tested, never the name. A reopened server's
+ * agents are live again. The one rule for an agent: liveActorNames tests each
+ * row it reads by it, and so does every caller that reads the row itself.
+ */
+export function isLiveAgentRow(row: { deletedAt: Date | null; serverDeletedAt: Date | null } | null | undefined): boolean {
+  return Boolean(row) && row!.deletedAt === null && row!.serverDeletedAt === null;
+}
+
+/**
+ * Handles of the actors that are live accounts, keyed by actorKey: a person
+ * with a name who is not retired, an agent that is not deleted and whose
+ * server is not closed (isLiveUserRow, isLiveAgentRow; the test
+ * services/agentMessageReactions.ts marks `no_current_handle` by). Absent: no
+ * name of this actor may be written as a handle.
+ */
+export async function liveActorNames(actors: readonly ActorRef[], executor?: DatabaseExecutor): Promise<Map<string, string>> {
+  const db = executor ?? getDb();
+  const userIds = idsOf(actors, "user");
+  const agentIds = idsOf(actors, "agent");
+  // The queries leave out the rows that cannot be live; the rule itself is the two predicates, applied to every row read.
+  const [userRows, agentRows] = await Promise.all([
+    userIds.length > 0 ? db.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(and(inArray(users.id, userIds), isNull(users.retiredAt))) : [],
+    agentIds.length > 0
+      ? db.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+        .innerJoin(servers, eq(servers.id, agents.serverId))
+        .where(and(inArray(agents.id, agentIds), isNull(agents.deletedAt), isNull(servers.deletedAt)))
+      : [],
+  ]);
+  const names = new Map<string, string>();
+  for (const row of userRows) if (isLiveUserRow(row)) names.set(actorKey({ type: "user", id: row.id }), row.name);
+  for (const row of agentRows) if (isLiveAgentRow(row)) names.set(actorKey({ type: "agent", id: row.id }), row.name);
   return names;
 }
 
@@ -355,4 +441,61 @@ export async function principalInServer(
   if (agent) return { kind: "agent", deleted: agent.deletedAt !== null };
   const [member] = await db.select({ role: serverMembers.role }).from(serverMembers).where(and(eq(serverMembers.serverId, serverId), eq(serverMembers.userId, value))).limit(1);
   return member ? { kind: "member", role: member.role } : null;
+}
+
+/** Re-exported so apps share core's single "who counts as this agent's person" rule (`creator` branch). */
+export { agentAppAccessActingAs };
+
+/** The person's live server role in `serverId`, read fresh on every call; null when not a member. */
+export function userServerRole(serverId: ServerId, userId: string): Promise<ServerRole | null> {
+  return getActorServerRoleInServer(serverId, "user", userId);
+}
+
+/** Live agent profile + creator/server facts for follower management rosters (#proj-workspace:#515). */
+export interface ManagedAgentFollowerProfile {
+  id: string;
+  name: string;
+  displayName: string | null;
+  status: string;
+  avatarUrl: string | null;
+  serverId: ServerId;
+  serverName: string;
+  serverSlug: string;
+  creatorType: string | null;
+  creatorId: string | null;
+  assistantOwnerUserId: string | null;
+}
+
+/**
+ * Live agents among `agentIds` eligible for follower lists (non-deleted, active app bot or ordinary/assistant agent,
+ * server not closed), keyed by agent id. Matches `channelService.getManagedThreadAgentFollowers`.
+ */
+export async function managedAgentFollowerProfiles(
+  agentIds: readonly string[],
+  opts?: { executor?: DatabaseExecutor },
+): Promise<Map<string, ManagedAgentFollowerProfile>> {
+  if (agentIds.length === 0) return new Map();
+  const rows = await (opts?.executor ?? getDb())
+    .select({
+      id: agents.id,
+      name: agents.name,
+      displayName: agents.displayName,
+      status: agents.status,
+      avatarUrl: agents.avatarUrl,
+      serverId: servers.id,
+      serverName: servers.name,
+      serverSlug: servers.slug,
+      creatorType: agents.creatorType,
+      creatorId: agents.creatorId,
+      assistantOwnerUserId: agents.assistantOwnerUserId,
+    })
+    .from(agents)
+    .innerJoin(servers, eq(servers.id, agents.serverId))
+    .where(and(
+      inArray(agents.id, [...new Set(agentIds)]),
+      isNull(agents.deletedAt),
+      isNull(servers.deletedAt),
+      activeAppBotOrOrdinaryAgent(),
+    ));
+  return new Map(rows.map((row) => [row.id, { ...row, serverId: asServerId(row.serverId) }]));
 }

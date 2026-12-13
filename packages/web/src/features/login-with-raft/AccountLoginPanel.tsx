@@ -1,16 +1,15 @@
 import { Button, Card, ScrollArea } from "@botiverse/raft-ui";
 import type { ReactNode, RefCallback } from "react";
 import { useIntl } from "react-intl";
-import SignedInAs from "../../components/auth/SignedInAs";
 import RequestedScopeConsent from "../../components/oauth/RequestedScopeConsent";
-import { useAuthStore } from "../../store/authStore";
 import Banner from "../../components/ui/Banner";
 import { AccountLoginRefusalBanner } from "./AccountLoginRefusalBanner";
-import { LoginAppDetailsCard } from "./LoginAppDetailsCard";
+import { LoginAppHead } from "./LoginAppHead";
+import { LoginConsentFacts } from "./LoginConsentFacts";
 import { LoginScopeConfigurationAlert } from "./LoginScopeConfigurationAlert";
 import type { LoginClientSummary } from "./loginClientSummary";
 import type { AccountLoginRefusal } from "./loginErrors";
-import { FIELD_HELP_CLASS, FIELD_LABEL_CLASS, LOGIN_STATUS_CLASS, TITLE_CLASS } from "./loginSetupClassNames";
+import { LOGIN_STATUS_CLASS, TITLE_CLASS } from "./loginSetupClassNames";
 
 /**
  * RFC 079 phase 3a (design §4.1): the setup page's card for an App that signs
@@ -22,6 +21,8 @@ import { FIELD_HELP_CLASS, FIELD_LABEL_CLASS, LOGIN_STATUS_CLASS, TITLE_CLASS } 
  */
 export interface AccountLoginPanelProps {
   serviceName: string;
+  /** Where the answer goes (returnOrigin.ts), first among the facts. */
+  returnOrigin: string | null;
   /** The App's details, from a Server where it is ready (else wherever it was found). */
   client: LoginClientSummary | null;
   scopes: string[];
@@ -55,6 +56,7 @@ export interface AccountLoginPanelProps {
 
 export function AccountLoginPanel({
   serviceName,
+  returnOrigin,
   client,
   scopes,
   refusal,
@@ -69,7 +71,6 @@ export function AccountLoginPanel({
   onLogin,
 }: AccountLoginPanelProps) {
   const { formatMessage } = useIntl();
-  const user = useAuthStore((s) => s.user);
   const scopeValidation = client?.scopeValidation;
   const disallowedScopes = scopeValidation?.disallowedScopes ?? [];
   // A refusal, or nothing to sign in to: no Login button.
@@ -77,20 +78,24 @@ export function AccountLoginPanel({
 
   return (
     <Card render={<section />} className="p-4 sm:p-6" data-testid="account-login-panel">
-      <h1 ref={titleRef} tabIndex={-1} className={TITLE_CLASS}>
-        <span className="block text-headline sm:text-title">{formatMessage({ id: "pages.humanLogin.account.title" }, { serviceName })}</span>
-        <span className="mt-1 block break-words text-display sm:text-hero">{serviceName}</span>
-      </h1>
+      {client ? (
+        <LoginAppHead
+          client={client}
+          title={<h1 ref={titleRef} tabIndex={-1} className="break-words rounded-control text-title outline-none focus-visible:shadow-focus">{client.name}</h1>}
+        />
+      ) : (
+        <h1 ref={titleRef} tabIndex={-1} className={`${TITLE_CLASS} break-words text-title`}>{serviceName}</h1>
+      )}
 
       {/* Why this sign-in can't go ahead comes first, before what it would
           have done: on a phone the bottom of the card is below the fold. */}
       <AccountLoginRefusalBanner refusal={refusal} error={error} takeFocus={refusalAfterLogin} />
-      <p className="text-callout text-foreground-muted">
+      <p className="mt-4 text-callout text-foreground">
         {formatMessage({ id: "pages.humanLogin.account.body" }, { serviceName, b: (chunks) => <strong key="service">{chunks}</strong> })}
       </p>
-      <p className="mt-2 text-caption text-foreground-hint">
-        <SignedInAs user={user} prefix={formatMessage({ id: "pages.humanLogin.signedInAsPrefix" })} />
-      </p>
+      <div className="mt-4">
+        <LoginConsentFacts returnOrigin={returnOrigin} server={null} />
+      </div>
 
       {loginModeChanged ? (
         <Banner intent="info" density="sm" role="status" className="mt-4" data-testid="account-login-mode-changed">
@@ -98,21 +103,10 @@ export function AccountLoginPanel({
         </Banner>
       ) : null}
 
-      {client ? (
-        <div className="mt-5">
-          <div className={FIELD_LABEL_CLASS}>{formatMessage({ id: "pages.humanLogin.appDetailsLabel" })}</div>
-          <LoginAppDetailsCard client={client} />
-          <p className={FIELD_HELP_CLASS}>
-            {formatMessage({ id: "pages.humanLogin.appDetailsHelp" })}
-          </p>
-        </div>
-      ) : null}
-
       <RequestedScopeConsent scopes={scopes} />
 
       {disallowedScopes.length > 0 ? (
         <LoginScopeConfigurationAlert
-          reason={scopeValidation?.reason ?? null}
           appName={serviceName}
           scopeList={disallowedScopes.join(", ")}
         />
@@ -132,7 +126,7 @@ export function AccountLoginPanel({
             variant="accent"
             className="w-full sm:w-auto"
           >
-            {formatMessage({ id: "pages.humanLogin.loginWithRaft" })}
+            {formatMessage({ id: "pages.humanLogin.allowAndContinue" })}
           </Button>
         </div>
       )}

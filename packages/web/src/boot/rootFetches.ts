@@ -17,6 +17,7 @@ import { refreshExpiredTokenAtBoot } from "../store/authStore";
 import { channelDetailRequestConfig } from "../store/channelDetailReason";
 import { latestPagePath } from "../store/channelPageQuery";
 import { channelWindowChoice } from "../store/channelWindowOpen";
+import { messageWindowRequest } from "../store/messagePagePrefetch";
 import { serversTable } from "../store/localTables";
 import { localTableSession } from "../store/localTables/storeWriters";
 import { serverPersistence } from "../store/serverPersistenceRegistry";
@@ -48,7 +49,7 @@ function hex(bytes: number): string {
 }
 
 /** `hydrated`: the device's tables are back (startSessionBoot). Never rejects; sends nothing when there is no sound guess. */
-export async function sendRootFetches(location: BootAddress, hydrated: Promise<void>): Promise<void> {
+export async function sendRootFetches(location: BootAddress, hydrated: Promise<unknown>): Promise<void> {
   const pinnedId = location.pathname === "/" && location.search === "" ? getPinnedServerViewId() : null;
   let destination = pinnedId === null ? rootDestination(location) : location;
   if (pinnedId === null && destination === location) return;
@@ -74,8 +75,8 @@ export async function sendRootFetches(location: BootAddress, hydrated: Promise<v
     if (!conversationId || !slug) return;
     const server = rows.find((row) => row.slug === slug);
     if (!server) return;
-    const send = (path: string, extra: Record<string, string> = {}) => {
-      const url = api.getUri({ url: path });
+    const send = (path: string, extra: Record<string, string> = {}, params?: Record<string, string>) => {
+      const url = api.getUri({ url: path, params });
       const global = globalThis as Record<string, unknown>;
       const list = Array.isArray(global[BOOT_FETCHES_GLOBAL]) ? global[BOOT_FETCHES_GLOBAL] as BootFetch[] : (global[BOOT_FETCHES_GLOBAL] = []) as BootFetch[];
       // Pre-bundle boot prefetch (`/app-boot-prefetch.js`) may have already queued this read.
@@ -101,8 +102,14 @@ export async function sendRootFetches(location: BootAddress, hydrated: Promise<v
     // The headers the page's own requests carry, which the list matches on: once the
     // redirect's server is current, preloadServerRoute is the first to ask.
     send(`/channels/${conversationId}`, channelDetailRequestConfig("preload").headers);
-    // Only the window the page would open: a remembered scroll position reads another.
-    if (channelWindowChoice(conversationId, null).kind === "latest") send(latestPagePath(conversationId));
+    // Only the window the page would open: around the remembered scroll position
+    // (a reload), else the latest page. A place holds no `msg=` or `thread=` (placeMemory.ts).
+    const choice = channelWindowChoice(conversationId, null);
+    if (choice.kind === "latest") send(latestPagePath(conversationId));
+    else {
+      const request = messageWindowRequest(conversationId, choice.messageId);
+      send(request.url, {}, request.config?.params as Record<string, string>);
+    }
   } catch {
     // Nothing sent early: the page asks as before.
   }

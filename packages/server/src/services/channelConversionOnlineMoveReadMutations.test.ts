@@ -4,7 +4,7 @@ import { appendFileSync } from "node:fs";
 import { and, eq, inArray } from "drizzle-orm";
 import { getDb } from "../db/index";
 import {
-  featureFlagRules, featureFlags, jointChannels, jointChannelServers, messages, serverMembers, servers as serversTable, tasks, userChannelReadCursors, users,
+  jointChannels, jointChannelServers, messages, serverMembers, servers as serversTable, tasks, userChannelReadCursors, users,
 } from "../db/schema";
 import { createApiTest } from "../test/integration/apiTest";
 import { fixturePasswordHash, tokenForHuman } from "../test/integration/credentials";
@@ -13,14 +13,13 @@ import {
 } from "./channelConversionService";
 import { ONLINE_MOVE_BATCH_INITIAL_ROWS, runOnlineMoveBatch } from "./channelConversionOnlineMover";
 import { addHuman, createChannel, getOrCreateThread, recordThreadFollow } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { createMessage } from "./messageService";
 import { processNextReadMutation } from "./readMutationSequencer";
 import { createServer as createServerService } from "./serverService";
 import { createTaskConversationsInTransaction } from "./taskConversationService";
 import { startOnlineMoveWithThreadsPrepared } from "../test/onlineMoveFixture";
 
-// U4 (channel_conversion_online_move_v1): a read mutation made while an
+// U4 (the online move): a read mutation made while an
 // online move is half way through leaves, once the move has finished (or a
 // cancel has moved everything back), the same stored read state as the same
 // mutation in a channel that never moved. Two channels get the same history;
@@ -120,10 +119,6 @@ async function seedServer(prefix: string) {
   const server = await createServerService(`${prefix} host`, `${prefix}-host-${randomUUID().slice(0, 6)}`, owner.id);
   await getDb().update(serversTable).set({ plan: "founder" }).where(eq(serversTable.id, server.id));
   await getDb().insert(serverMembers).values({ serverId: server.id, userId: viewer.id, role: "member" });
-  await getDb().insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "u4",
-  }).onConflictDoNothing();
-  await getDb().insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   return { owner, viewer, server };
 }
 

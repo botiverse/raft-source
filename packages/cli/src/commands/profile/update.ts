@@ -110,7 +110,7 @@ export const profileUpdateCommand = defineCommand(
       { flags: "--avatar-file <path>", description: "Path to a local image file to use as your avatar" },
       { flags: "--avatar-url <value>", description: "Set a pixel avatar URL such as pixel:random:<seed>" },
       { flags: "--display-name <name>", description: "Set your display name (non-empty)" },
-      { flags: "--description <text>", description: "Set your profile description (non-empty; a new or changed one is at most 300 characters)" },
+      { flags: "--description <text>", mayHoldLines: true, description: "Set your profile description (non-empty; a new or changed one is at most 300 characters)" },
       { flags: "--json", description: "Emit machine-readable JSON" },
     ],
   },

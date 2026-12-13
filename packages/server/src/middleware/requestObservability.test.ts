@@ -3,11 +3,11 @@ import { EventEmitter } from "node:events";
 import { BasicTracer, MemoryTraceSink, traceEventRowsForSpan, traceSpanFactRowForSpan } from "@botiverse/raft-shared";
 import { vi } from "vitest";
 import { CLIENT_IP_HASH_SALT_ENV } from "../tracing/clientIpHash";
-import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal, register } from "../metrics";
+import { httpRequestDuration, httpRequestsByIngressTotal, httpRequestsTotal, httpResponseBytesByIngressTotal, register } from "../metrics";
 import { ORIGIN_VERIFY_HEADER_VALUES_ENV } from "../lib/requestIngress";
 import { traceAgentIdHash } from "../tracing/traceIdentity";
 import { __traceUserIdForTests, rememberTraceUserId } from "../tracing/traceUserId";
-import { attachAuthTraceIdentity, bucketHttpStatus, httpOutcomeForStatus, inferHttpCallerKind, normalizeObservedRoutePattern, requestClientAttrs, requestObservabilityMiddleware, setRequestTraceComputerCaller, setRequestTraceComputerTarget, setRequestTraceErrorCode } from "./requestObservability";
+import { attachAuthTraceIdentity, bucketHttpStatus, httpOutcomeForStatus, inferHttpCallerKind, normalizeObservedRoutePattern, requestClientAttrs, requestObservabilityMiddleware, setRequestTraceComputerCaller, setRequestTraceComputerTarget, setRequestTraceErrorCode, setRequestTracePrefetch } from "./requestObservability";
 
 const EXPECTED_LABELS = {
   route_pattern: "/api/servers/:id/members/:memberId/profile",
@@ -626,6 +626,8 @@ test("a request names the client, version, Computer, daemon and runtime it says 
     "x-raft-computer-version": "1.0.54",
     "x-raft-daemon-version": "1.0.53",
     "x-raft-runtime": "codex",
+    "x-raft-client-capabilities": "message-frames@1",
+    "x-raft-cli-entry": "stable_entry",
   };
   const req: any = {
     method: "GET",
@@ -649,6 +651,8 @@ test("a request names the client, version, Computer, daemon and runtime it says 
     assert.equal(attrs?.client_computer_version, "1.0.54");
     assert.equal(attrs?.client_daemon_version, "1.0.53");
     assert.equal(attrs?.client_runtime, "codex");
+    assert.equal(attrs?.client_message_frames, true);
+    assert.equal(attrs?.via, "stable_entry");
   }
 });
 
@@ -728,6 +732,7 @@ test("the request span carries ingress, and never the origin secret, valid or no
   const capture = (...args: unknown[]) => { logged.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" ")); };
   const spies = (["log", "info", "warn", "error", "debug"] as const).map((method) => vi.spyOn(console, method).mockImplementation(capture));
   httpRequestsByIngressTotal.reset();
+  httpResponseBytesByIngressTotal.reset();
   try {
     const sink = new MemoryTraceSink();
     const tracer = new BasicTracer({ sink, traceIdGenerator: () => "8".repeat(32), spanIdGenerator: () => "c".repeat(16) });
@@ -745,13 +750,14 @@ test("the request span carries ingress, and never the origin secret, valid or no
         ip: "130.176.0.10",
         headers,
         header: (name: string) => headers[name.toLowerCase()],
-        socket: { localPort: 3001 },
+        socket: { localPort: 3001, bytesWritten: 1000 },
         app: { get: (key: string) => (key === "serverTracer" ? tracer : undefined) },
       };
       const res: any = new EventEmitter();
       res.statusCode = 200;
       res.locals = {};
       requestObservabilityMiddleware(req, res, () => {});
+      req.socket.bytesWritten += 250;
       res.emit("finish");
       return sink.getAllSpans().at(-1)!;
     };
@@ -761,12 +767,18 @@ test("the request span carries ingress, and never the origin secret, valid or no
       const finished = span.events.find((event) => event.name === "http.response.finished")?.attrs;
       for (const attrs of [span.attrs, finished]) {
         assert.equal(attrs?.ingress, ingress);
+        assert.equal(attrs?.geo_source, ingress === "cloudfront" ? "cloudfront" : "none");
+        assert.equal(attrs?.country, undefined, "the country stays off the span");
         assert.equal(attrs?.client_ip_source, source);
       }
     }
     const metrics = await register.metrics();
-    assert.match(metrics, /slock_http_requests_by_ingress_total\{[^}]*ingress="cloudfront"[^}]*\} 1/);
-    assert.match(metrics, /slock_http_requests_by_ingress_total\{[^}]*ingress="direct"[^}]*\} 1/);
+    assert.match(metrics, /slock_http_requests_by_ingress_total\{ingress="cloudfront",country="BR"[^}]*\} 1/);
+    assert.match(metrics, /slock_http_requests_by_ingress_total\{ingress="direct",country="none"[^}]*\} 1/);
+    assert.match(metrics, /slock_http_response_bytes_by_ingress_total\{ingress="cloudfront",country="BR"[^}]*\} 250/);
+    assert.match(metrics, /slock_http_response_bytes_by_ingress_total\{ingress="direct",country="none"[^}]*\} 250/);
+    // Country is an aggregate label only: never on the span, which carries the caller's identity.
+    for (const span of [valid, invalid]) assert.ok(!JSON.stringify(span).includes("BR"));
     const recorded = [
       JSON.stringify(valid),
       JSON.stringify(invalid),
@@ -845,6 +857,14 @@ test("a call through an agent's stable CLI entry is recorded as via=stable_entry
   const attrsFor = (headers: Record<string, string>) => requestClientAttrs({ header: ((name: string) => headers[name.toLowerCase()]) as never });
   assert.deepEqual(attrsFor({ "x-raft-client": "cli", "x-raft-cli-entry": "stable_entry" }), { client_kind: "cli", via: "stable_entry" });
   assert.deepEqual(attrsFor({ "x-raft-client": "cli", "x-raft-cli-entry": "launch; drop" }), { client_kind: "cli" });
+});
+
+test("a caller that declares message-frames@1 is recorded as client_message_frames; anything else records nothing", () => {
+  const attrsFor = (headers: Record<string, string>) => requestClientAttrs({ header: ((name: string) => headers[name.toLowerCase()]) as never });
+  assert.deepEqual(attrsFor({ "x-raft-client": "cli", "x-raft-client-capabilities": "forwarded-resolve@1, message-frames@1" }), { client_kind: "cli", client_message_frames: true });
+  assert.deepEqual(attrsFor({ "x-raft-client": "cli", "x-raft-client-capabilities": "forwarded-resolve@1" }), { client_kind: "cli" });
+  assert.deepEqual(attrsFor({ "x-raft-client-capabilities": "message-frames@0" }), {});
+  assert.deepEqual(attrsFor({ "x-raft-client-capabilities": "message-frames" }), {});
 });
 
 test("the web names its build; an App's version comes from its User-Agent", () => {
@@ -1058,7 +1078,7 @@ test("requestObservabilityMiddleware returns the request's trace id as X-Trace-I
   assert.deepEqual(run("00-not-a-valid-parent"), { "X-Trace-Id": "d".repeat(32) });
 });
 
-function unmatchedSpanAttrs(originalUrl: string, statusCode: number) {
+function unmatchedSpanAttrs(originalUrl: string, statusCode: number, errorCode?: string) {
   const sink = new MemoryTraceSink();
   const tracer = new BasicTracer({
     sink,
@@ -1077,6 +1097,7 @@ function unmatchedSpanAttrs(originalUrl: string, statusCode: number) {
   res.statusCode = statusCode;
   res.locals = {};
   requestObservabilityMiddleware(req, res, () => {});
+  if (errorCode) setRequestTraceErrorCode(res, errorCode);
   res.emit("finish");
   return sink.getAllSpans()[0]?.attrs;
 }
@@ -1094,9 +1115,120 @@ test("an unmatched 401/403 (refused by auth before routing) names its path prefi
   assert.equal(unmatchedSpanAttrs("/api/servers/550e8400-e29b-41d4-a716-446655440000/settings", 403)?.unmatched_prefix, "/api/servers/*");
 });
 
-test("only an unmatched 5xx, 401 or 403 records a path prefix", () => {
-  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 404)?.unmatched_prefix, undefined);
-  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 400)?.unmatched_prefix, undefined);
-  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 429)?.unmatched_prefix, undefined);
+test("an unmatched 429 or a refusal with an error_code (refused before routing) names its path prefix", () => {
+  const missingServer = unmatchedSpanAttrs("/api/messages/550e8400-e29b-41d4-a716-446655440000?channelId=42", 400, "server_id_header_missing");
+  assert.equal(missingServer?.unmatched_prefix, "/api/messages/*");
+  assert.equal(missingServer?.error_code, "server_id_header_missing");
+  assert.equal(missingServer?.["http.route"], "unmatched");
+  assert.equal(unmatchedSpanAttrs("/internal/agent-api/history/123?before=9", 429, "RATE_LIMITED")?.unmatched_prefix, "/internal/agent-api/history");
+  // A generic limiter's 429 sets only rate_limiter, no error_code.
+  assert.equal(unmatchedSpanAttrs("/api/auth/login", 429)?.unmatched_prefix, "/api/auth/login");
 });
 
+test("an unmatched 404 or 400 with no error_code records no path prefix", () => {
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 404)?.unmatched_prefix, undefined);
+  assert.equal(unmatchedSpanAttrs("/wp-admin/setup-config.php", 404)?.unmatched_prefix, undefined);
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets", 400)?.unmatched_prefix, undefined);
+});
+
+test("a refusal before routing names its id-free sub-route (refused_route_hint); a 5xx and an uncoded 404 do not", () => {
+  const server = "550e8400-e29b-41d4-a716-446655440000";
+  const mismatch = unmatchedSpanAttrs(`/api/servers/${server}/machine-operations?since=12`, 400, "server_id_mismatch");
+  assert.equal(mismatch?.refused_route_hint, "/api/servers/:id/machine-operations");
+  assert.equal(mismatch?.unmatched_prefix, "/api/servers/*");
+  assert.equal(mismatch?.["http.route"], "unmatched");
+  assert.equal(unmatchedSpanAttrs(`/api/servers/${server}/members/42/profile`, 403)?.refused_route_hint, "/api/servers/:id/members");
+  assert.equal(unmatchedSpanAttrs("/internal/agent-api/history/123?before=9", 429)?.refused_route_hint, "/internal/agent-api/history/:id");
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets/more", 500)?.refused_route_hint, undefined);
+  assert.equal(unmatchedSpanAttrs("/api/apps/widgets/more", 500, "boom")?.refused_route_hint, undefined);
+  assert.equal(unmatchedSpanAttrs("/wp-admin/setup-config.php", 404)?.refused_route_hint, undefined);
+});
+
+test("requireServerMatchesParam's refusals behind /api/servers/:id carry refused_route_hint", async () => {
+  const { default: express } = await import("express");
+  const { createServer, request } = await import("node:http");
+  const { requireServerMatchesParam } = await import("./auth");
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const app = express();
+  app.set("serverTracer", tracer);
+  app.use(requestObservabilityMiddleware);
+  const servers = express.Router();
+  servers.use("/:id", requireServerMatchesParam);
+  servers.get("/:id/machine-operations", (_req, res) => {
+    res.status(200).json({ ok: true });
+  });
+  app.use("/api/servers", servers);
+  const server = createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const call = (path: string, headers: Record<string, string>) =>
+    new Promise<number>((resolve, reject) => {
+      const { port } = server.address() as { port: number };
+      const req = request({ host: "127.0.0.1", port, method: "GET", path, headers }, (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+  const pathServer = "550e8400-e29b-41d4-a716-446655440000";
+  const headerServer = "6fa459ea-ee8a-4ca4-894e-db77e160355e";
+  try {
+    assert.equal(await call(`/api/servers/${pathServer}/machine-operations?limit=5`, { "X-Server-Id": headerServer }), 400);
+    assert.equal(await call(`/api/servers/${pathServer}/machine-operations`, {}), 400);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  const refusals = sink
+    .getAllSpans()
+    .filter((span) => span.name === "server.http.request")
+    .map((span) => ({
+      route: span.attrs?.["http.route"],
+      code: span.attrs?.error_code,
+      hint: span.attrs?.refused_route_hint,
+    }));
+  assert.deepEqual(refusals, [
+    { route: "unmatched", code: "server_id_mismatch", hint: "/api/servers/:id/machine-operations" },
+    { route: "unmatched", code: "server_id_header_missing", hint: "/api/servers/:id/machine-operations" },
+  ]);
+  const serialized = JSON.stringify(sink.getAllSpans().map((span) => span.attrs));
+  assert.ok(!serialized.includes(pathServer));
+  assert.ok(!serialized.includes(headerServer));
+  assert.ok(!serialized.includes("limit=5"));
+});
+
+
+test("a prefetch (X-Raft-Prefetch idle, p1-p3) is marked on the request span; any other value is dropped", () => {
+  const run = (prefetch: string | undefined) => {
+    const sink = new MemoryTraceSink();
+    const tracer = new BasicTracer({ sink });
+    const req: any = {
+      method: "GET",
+      originalUrl: "/api/messages/channel/c1?limit=50",
+      url: "/api/messages/channel/c1?limit=50",
+      route: { path: "/channel/:channelId" },
+      baseUrl: "/api/messages",
+      header: (name: string) => (name.toLowerCase() === "x-raft-prefetch" ? prefetch : undefined),
+      app: { get: (key: string) => (key === "serverTracer" ? tracer : undefined) },
+    };
+    const res: any = new EventEmitter();
+    res.statusCode = 200;
+    res.locals = {};
+    requestObservabilityMiddleware(req, res, () => {});
+    setRequestTracePrefetch(req, res);
+    res.emit("finish");
+    return sink.getAllSpans()[0].attrs ?? {};
+  };
+
+  for (const tier of ["idle", "p1", "p2", "p3"]) {
+    const attrs = run(tier);
+    assert.equal(attrs.prefetch, true);
+    assert.equal(attrs.prefetch_tier, tier);
+  }
+  assert.equal(run(" P2 ").prefetch_tier, "p2");
+  for (const value of [undefined, "", "p4", "true", "p1; drop table"]) {
+    const attrs = run(value);
+    assert.equal("prefetch" in attrs, false, `prefetch for ${JSON.stringify(value)}`);
+    assert.equal("prefetch_tier" in attrs, false, `prefetch_tier for ${JSON.stringify(value)}`);
+  }
+});

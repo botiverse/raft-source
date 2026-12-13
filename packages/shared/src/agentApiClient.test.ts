@@ -192,6 +192,9 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
     input: [{ messageId: asMessageId("msg-1") }, { card: { version: 1, root: "t", elements: { t: { type: "Text", props: { text: "Ready for testing" } } } }, expectedRevision: 1, idempotencyKey: "build-11900001-r2" }],
     response: { ok: true, messageId: "msg-1", revision: 2, updatedAt: "2026-11-03T12:03:00.000Z", unnotifiedMentionHandles: [], notice: "Updating notifies no one. To tell someone, send a new message." },
   },
+  messageEditRead: { input: [{ messageId: asMessageId("msg-1") }], response: { content: "Deploy at 14:00Z", bodyRevision: "1", mutableUntil: "2026-11-27T09:14:00.000Z" } },
+  messageEdit: { input: [{ messageId: asMessageId("msg-1") }, { content: "Deploy at 15:00Z", expectedRevision: "1", requestId: "req-1" }], response: { messageId: "msg-1", bodyRevision: "2", editedAt: "2026-11-27T09:12:00.000Z", readBefore: { agents: 2 }, mutationWindowMs: 120000 } },
+  messageDelete: { input: [{ messageId: asMessageId("msg-1") }], response: { messageId: "msg-1", deletedAt: "2026-11-27T09:12:00.000Z", deletedBy: "author", readBefore: { agents: 2 }, mutationWindowMs: 120000 } },
   channelJoin: {
     input: [{ channelId: asChannelId("chan/with spaces") }],
     response: { ok: true },
@@ -285,116 +288,6 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
     input: [],
     response: { entries: [{ target: "#wg-raft-cli:abcd1234", kind: "thread", source: "manual", focusedAt: "2026-11-19T12:00:00.000Z", lastActiveAt: "2026-11-19T12:00:00.000Z" }], limit: 3 },
   },
-  assistantOwnerInbox: {
-    input: [{ filter: "unread", limit: "20" }],
-    response: {
-      owner: { userId: "33333333-3333-4333-8333-333333333333" },
-      filter: "unread",
-      items: [{
-        kind: "thread",
-        channelId: "44444444-4444-4444-8444-444444444444",
-        channelName: "proj-runtime",
-        channelType: "channel",
-        parentChannelId: "55555555-5555-4555-8555-555555555555",
-        parentMessageId: "22222222-2222-4222-8222-222222222222",
-        unread: 2,
-        hasMention: true,
-        latestAt: "2026-09-10T12:00:00.000Z",
-        latestSenderName: "richard",
-        latestPreview: "ship it",
-        firstUnreadMessageId: "66666666-6666-4666-8666-666666666666",
-      }],
-      hasMore: false,
-      nextOffset: null,
-    },
-  },
-  assistantOwnerMessages: {
-    input: [{ channelId: "55555555-5555-4555-8555-555555555555", limit: "50" }],
-    response: {
-      owner: { userId: "33333333-3333-4333-8333-333333333333" },
-      channelId: "55555555-5555-4555-8555-555555555555",
-      messages: [],
-      hasMore: false,
-      hasOlder: false,
-      hasNewer: false,
-    },
-  },
-  assistantOwnerArtifact: {
-    input: [{ artifact: "https://app.raft.build/artifacts/pt_abc12345" }],
-    response: { owner: { userId: "33333333-3333-4333-8333-333333333333" }, artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", title: "Plan", description: null, home: { kind: "conversation", conversation: { id: "55555555-5555-4555-8555-555555555555", type: "channel", target: "#design" } }, author: { type: "user", name: "ada" }, version: 1, latestVersion: 1, commentCount: 0, position: 3, createdAt: "2026-11-12T00:00:00.000Z", updatedAt: "2026-11-12T00:00:00.000Z" }, versions: [], files: [{ path: "index.html", kind: "html", sizeBytes: 12, entry: true }], file: { kind: "text", path: "index.html", entry: true, contentType: "text/html", sizeBytes: 12, content: "<h1>Plan</h1>", truncated: false }, comments: { items: [], olderCursor: null, newestPosition: 3 } },
-  },
-  assistantOwnerArtifactPublish: {
-    input: [{ title: "Plan", files: [{ path: "index.html", content: "<h1>Plan</h1>" }] }],
-    response: { artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", version: 1, unchanged: false, homeConversationId: "55555555-5555-4555-8555-555555555555" } },
-  },
-  assistantOwnerArtifactPublishAsOwner: {
-    input: [{ home: "#design", title: "Plan", files: [{ path: "index.html", content: "<h1>Plan</h1>" }] }],
-    response: { artifact: { id: "pt_abc12345", url: "https://app.raft.build/artifacts/pt_abc12345", version: 1, unchanged: false }, home: { id: "55555555-5555-4555-8555-555555555555", ref: "#design" } },
-  },
-  assistantOwnerActivity: {
-    input: [{ since: "2026-10-20T00:00:00.000Z" }],
-    response: { owner: { userId: "33333333-3333-4333-8333-333333333333" }, items: [], hasMore: false, nextSince: null },
-  },
-  assistantOwnerResolve: {
-    input: [{ name: "@ada" }],
-    response: { id: "88888888-8888-4888-8888-888888888888", type: "human", name: "ada" },
-  },
-  assistantCheckStateImport: {
-    input: [{ briefSent: "2026-10-20" }],
-    response: { briefToday: "due" },
-  },
-  assistantNotify: {
-    input: [{ check_id: "99999999-9999-4999-8999-999999999999", idempotency_key: "turn-1", items: [{ channelId: "55555555-5555-4555-8555-555555555555", summary: "@ada needs your OK" }] }],
-    response: { outcome: "sent", shown: 1, more: 0, dropped: [] },
-  },
-  assistantContactRules: {
-    input: [],
-    response: { rules: [{ id: "99999999-9999-4999-8999-999999999999", effect: "mute", subject: { kind: "dms" }, anytime: false, until: null, note: null, createdAt: "2026-10-21T00:00:00.000Z", line: "99999999 · mute your DMs" }], settings: { quiet: { from: "22:00", to: "08:00" }, brief: { at: "08:00" }, timezone: "UTC" }, lines: { quiet: "quiet 22:00-08:00 UTC", brief: "morning brief at 08:00 UTC", defaults: "By default…" } },
-  },
-  assistantContactRuleAdd: {
-    input: [{ effect: "mute", subject: "dms" }],
-    response: { rule: { id: "99999999-9999-4999-8999-999999999999", effect: "mute", subject: { kind: "dms" }, anytime: false, until: null, note: null, createdAt: "2026-10-21T00:00:00.000Z", line: "99999999 · mute your DMs" }, confirmation: "I won't tell you about your DMs anymore.", updated: false },
-  },
-  assistantContactRuleRemove: {
-    input: [{ ruleId: "99999999" }],
-    response: { confirmation: "Removed: mute your DMs." },
-  },
-  assistantContactSettings: {
-    input: [{ quiet: null }],
-    response: { settings: { quiet: null }, confirmation: "Quiet hours are off (UTC)." },
-  },
-  assistantOwnerSettings: {
-    input: [],
-    response: { settings: { theme: "space", storedTheme: "space", themeDecor: true, themeDecorShown: true, displayLanguage: "en", preferredTimezone: "Europe/Berlin" } },
-  },
-  assistantOwnerSettingsUpdate: {
-    input: [{ preferredTimezone: "Europe/Berlin" }],
-    response: { settings: { theme: "space", storedTheme: "space", themeDecor: true, themeDecorShown: true, displayLanguage: "en", preferredTimezone: "Europe/Berlin" }, changed: ["preferredTimezone"] },
-  },
-  assistantContactRulesImport: {
-    input: [{ rules: [] }],
-    response: { imported: 1, updated: 0, skipped: 0, legacy: 0 },
-  },
-  assistantToldRecord: {
-    input: [{ messageIds: ["77777777-7777-4777-8777-777777777777"], via: "notify" }],
-    response: { recorded: 1, skipped: 0 },
-  },
-  assistantToldList: {
-    input: [{ since: "2026-10-20T00:00:00.000Z" }],
-    response: { items: [], hasMore: false, nextCursor: null },
-  },
-  assistantSendAsOwner: {
-    input: [{ channelId: "55555555-5555-4555-8555-555555555555", content: "on it" }],
-    response: { messageId: "77777777-7777-4777-8777-777777777777", channelId: "55555555-5555-4555-8555-555555555555" },
-  },
-  assistantForwardAsOwner: {
-    input: [{ messages: ["77777777-7777-4777-8777-777777777777"], to: ["#design"], requestId: "99999999-9999-4999-8999-999999999999" }],
-    response: { results: [{ to: "#design", channelId: "55555555-5555-4555-8555-555555555555", status: "sent", messageId: "77777777-7777-4777-8777-777777777777" }] },
-  },
-  assistantSearchForwardTargets: {
-    input: [{ q: "des" }],
-    response: { targets: [{ label: "#design", to: "#design" }] },
-  },
   inboxList: {
     input: [{ view: "unread" }],
     response: {
@@ -454,7 +347,12 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
       agents: [],
       humans: [],
     },
-  },  userChannels: {
+  },
+  agentStateHistory: {
+    input: [{ name: "builder" }, { from: "2026-12-03T09:00:00Z" }],
+    response: { agent: { name: "builder" }, from: "2026-12-03T09:00:00.000Z", to: "2026-12-04T09:00:00.000Z", events: [{ state: "working", at: "2026-12-04T01:00:00.000Z" }], truncated: false },
+  },
+  userChannels: {
     input: [{ name: "HaoHao" }, { offset: "0", limit: "50" }],
     response: {
       user: { name: "xxchan", role: "owner" },
@@ -1003,6 +901,15 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
       logoUrl: "/api/integration-logos/client-uuid-1/hash.webp",
     },
   },
+  integrationAppMonochromeIconUpdate: {
+    input: [],
+    response: {
+      clientId: "client-uuid-1",
+      clientKey: "drive9",
+      clientName: "Drive9",
+      monochromeIconUrl: "/api/integration-logos/client-uuid-1/mono.webp",
+    },
+  },
   integrationAppList: {
     input: [],
     response: { apps: [] },
@@ -1059,6 +966,10 @@ const coreSdkFixtures: Record<CoreAgentApiRouteKey, {
       messageId: "msg-action-1",
       metadata: { kind: "action-card" },
     },
+  },
+  actionClaimExternalAgentLogin: {
+    input: [{ messageId: "1a2b3c4d-1111-4222-8333-444455556666" }],
+    response: { credentialId: "cred-1", apiKey: "sk_agent_example", scopes: ["send", "read"], agentId: "agent-new-1", agentName: "deploy-bot", serverId: "server-1" },
   },
   actionList: {
     input: [{ target: "#general" }],

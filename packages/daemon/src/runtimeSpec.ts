@@ -123,6 +123,8 @@ function runtimeSpecComponents(config: AgentConfig): Record<RuntimeSpecComponent
         loadLocalPlugins: hydrated.runtime === "builtin" && hydrated.loadLocalPlugins === true ? true : undefined,
         // Task #113: how Codex runs is fixed at launch; absent (All Access) keeps the hash.
         codexAccess: runtimeConfigCodexAccess(hydrated),
+        // Bottega's context size is read at launch (defaults.context); absent (bottega's default) keeps the hash.
+        bottegaContext: hydrated.runtime === "bottega" ? hydrated.context : undefined,
         modelLimits: hydrated.model.kind === "custom"
           ? { contextWindow: hydrated.model.contextWindow, maxOutputTokens: hydrated.model.maxOutputTokens }
           : undefined,
@@ -295,7 +297,9 @@ export type RuntimeSpecReconcileTrigger =
   /** A delivery was queued for a process in a turn, or an app notice it refused waits for the turn (reconciler step 9: its health). */
   | "delivery_arrived"
   /** A process with queued work reached the moment it would cross its stall threshold (reconciler step 9). */
-  | "stall_deadline";
+  | "stall_deadline"
+  /** The random window a server features answer gave an idle agent's stop ended (ServerFeaturesStopWindow). */
+  | "server_features_window";
 
 /**
  * Reconciler step 7: the runtime and model each agent's last session started

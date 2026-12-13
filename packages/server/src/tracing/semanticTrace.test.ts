@@ -17,7 +17,44 @@ import {
   withMiddlewarePhaseTrace,
   withTraceChildSpan,
   withTraceRoot,
+  withTraceTimingSpan,
 } from "./semanticTrace";
+
+test("withTraceTimingSpan times a sibling child span and leaves events and the active span on the parent", async () => {
+  const sink = new MemoryTraceSink();
+  const tracer = new BasicTracer({ sink });
+  const request = tracer.startSpan("server.http.request", { surface: "server", kind: "server" });
+
+  await runWithTraceSpan(request, async () => {
+    const value = await withTraceTimingSpan("send.example", async () => {
+      assert.equal(getCurrentTraceContext()?.spanId, request.context.spanId);
+      addTraceEvent("send.example.event");
+      return 7;
+    });
+    assert.equal(value, 7);
+    await assert.rejects(withTraceTimingSpan("send.example_failed", async () => {
+      throw new TypeError("boom");
+    }), TypeError);
+  }, tracer);
+  request.end();
+
+  const spans = sink.getAllSpans();
+  const recordedRequest = spans.find((span) => span.name === "server.http.request");
+  const ok = spans.find((span) => span.name === "send.example");
+  const failed = spans.find((span) => span.name === "send.example_failed");
+  assert.ok(recordedRequest && ok && failed);
+  assert.deepEqual(recordedRequest.events.map((event) => event.name), ["send.example.event"]);
+  assert.equal(ok.events.length, 0);
+  assert.equal(ok.context.parentSpanId, request.context.spanId);
+  assert.equal(ok.status, "ok");
+  assert.equal(typeof ok.attrs?.duration_ms, "number");
+  assert.equal(failed.status, "error");
+  assert.equal(failed.attrs?.error_class, "TypeError");
+});
+
+test("withTraceTimingSpan outside an instrumented request just runs the work", async () => {
+  assert.equal(await withTraceTimingSpan("send.example", async () => "done"), "done");
+});
 
 const TRACE_EVENT_ROW_TEST_RESOURCE = {
   serviceName: "slock-server",

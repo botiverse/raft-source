@@ -24,6 +24,8 @@ import type {
 } from "./webAuthTrace";
 import { RUNTIME_API_BASE } from "../runtimeEndpoints";
 import { startWebHttpClientSpan } from "./webHttpClientTrace";
+import { isPrimaryUnavailableError } from "../api/primaryUnavailable";
+import { notePrimaryUnavailable } from "../store/serviceNotice";
 import type { WebHttpClientSpan } from "./webHttpClientTrace";
 
 const API_BASE = RUNTIME_API_BASE;
@@ -366,6 +368,15 @@ export function createRefreshCoordinator(params: {
             throw error;
           }
 
+          // `503 primary_unavailable`: the server said when to come back
+          // (Retry-After), so no quick retries now. Not a verdict on the
+          // session either (only a 401 ends it): the caller keeps it and the
+          // next refresh replays this same attempt (#proj-deploy:#50).
+          if (isPrimaryUnavailableError(error)) {
+            if (authRefreshAttemptId) setAuthRefreshAttemptIdOnError(error, authRefreshAttemptId);
+            throw error;
+          }
+
           // Retries intentionally reuse the same refresh token. This relies on
           // the server only revoking the old token after a successful rotation.
           if (attempt < REFRESH_RETRY_DELAYS_MS.length) {
@@ -601,6 +612,8 @@ const browserRefreshCoordinator = createRefreshCoordinator({
       };
     } catch (error: unknown) {
       const response = (error as { response?: { status?: number; headers?: unknown } } | null)?.response;
+      // The app notice (store/serviceNotice): a refresh is often the first request after a wake.
+      if (isPrimaryUnavailableError(error)) notePrimaryUnavailable();
       try {
         httpSpan?.end({
           statusCode: response?.status,

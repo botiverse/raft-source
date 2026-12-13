@@ -1,7 +1,7 @@
 /**
  * #triage:#618: a read persisted here for a conversation the loaded Activity
  * list does not show re-read the whole list (`read_persisted`). With the
- * flag on and the settled plain All list it reads nothing unless the row may
+ * settled plain All list it reads nothing unless the row may
  * be past the loaded window (its facet has rows not loaded); every list read
  * left says why (`X-Raft-Fetch-Refused`). #triage:#645: one persisted while
  * a list read is in flight waits for it and is decided on the settled list.
@@ -25,7 +25,7 @@ const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { notifyChannelReadPersistedLocally } = await import("../src/store/readStateSync");
 const { setCurrentPrincipalId } = await import("../src/store/principalRuntime");
 const { useThreadStore } = await import("../src/store/threadStore");
@@ -80,14 +80,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { flagOn?: boolean; inbox?: Record<string, unknown> } = {}) {
+function reset(opts: { inbox?: Record<string, unknown> } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   useMessageStore.setState({ currentUserId: "user-me", currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: [{ id: "channel-general", name: "general", type: "channel" }, { id: "channel-older", name: "random", type: "channel" }] as never, dmChannels: [] });
   useThreadStore.setState({ followedThreads: [] } as never);
@@ -147,7 +146,6 @@ for (const [name, inbox] of [
 const refusals: Array<[string, () => void, string, string | undefined]> = [
   ["its facet has rows past the window", () => reset({ inbox: { hasMore: true, groups: [...GROUPS, { ...general, count: 2 }] } }), "not_listed", "row_loaded"],
   ["a thread whose channel is not known here", () => reset({ inbox: { hasMore: true } }), "not_listed", "row_parent_unknown"],
-  ["the flag off", () => reset({ flagOn: false }), "flag_off", undefined],
   ["a filter on", () => reset({ inbox: { filter: "unread" } }), "not_settled", undefined],
 ];
 

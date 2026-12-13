@@ -39,7 +39,7 @@
 // users.json, from what the walk collected; then the files of the
 // conversations that had messages. Repeatable: a batch read again from its
 // cursor writes the same ops.
-import { and, asc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import { asServerId, DATA_EXPORT_MAX_SCOPE_SERVERS } from "@botiverse/raft-shared";
 import type { JsonValue, PersonalDataExportScope } from "@botiverse/raft-shared";
@@ -58,6 +58,8 @@ import {
   userAuthIdentities,
   userLegalAcceptances,
   userNotificationSettings,
+  userVoiceDictationSettings,
+  userVoiceDictationTerms,
   users,
 } from "../../db/schema";
 import { getServerHistoryWindow } from "../planService";
@@ -245,7 +247,7 @@ async function accountBatch(job: Job): Promise<DataExportBatch<PersonalExportCur
   const scopeIds = job.scope.serverIds === "all" ? await memberServerIds(me) : [...job.scope.serverIds].sort();
   const [user] = await db.select().from(users).where(eq(users.id, me));
   if (!user) throw new Error("DATA_EXPORT_REQUESTER_MISSING");
-  const [identities, sso, legal, notifications] = await Promise.all([
+  const [identities, sso, legal, notifications, dictationSettingsRows, dictationTerms] = await Promise.all([
     db.select({ provider: userAuthIdentities.provider, email: userAuthIdentities.providerEmail, linkedAt: userAuthIdentities.createdAt })
       .from(userAuthIdentities).where(eq(userAuthIdentities.userId, me)).orderBy(asc(userAuthIdentities.provider)),
     db.select({ connectionId: ssoIdentities.connectionId, email: ssoIdentities.emailAtLink, linkedAt: ssoIdentities.createdAt, lastLoginAt: ssoIdentities.lastLoginAt })
@@ -253,6 +255,17 @@ async function accountBatch(job: Job): Promise<DataExportBatch<PersonalExportCur
     db.select({ termsVersion: userLegalAcceptances.termsVersion, privacyVersion: userLegalAcceptances.privacyVersion, source: userLegalAcceptances.source, acceptedAt: userLegalAcceptances.acceptedAt })
       .from(userLegalAcceptances).where(eq(userLegalAcceptances.userId, me)).orderBy(asc(userLegalAcceptances.acceptedAt)),
     db.select().from(userNotificationSettings).where(eq(userNotificationSettings.userId, me)),
+    db.select().from(userVoiceDictationSettings).where(eq(userVoiceDictationSettings.userId, me)),
+    db.select({
+      id: userVoiceDictationTerms.id,
+      term: userVoiceDictationTerms.term,
+      source: userVoiceDictationTerms.source,
+      createdAt: userVoiceDictationTerms.createdAt,
+      updatedAt: userVoiceDictationTerms.updatedAt,
+    })
+      .from(userVoiceDictationTerms)
+      .where(eq(userVoiceDictationTerms.userId, me))
+      .orderBy(desc(userVoiceDictationTerms.updatedAt), desc(userVoiceDictationTerms.id)),
   ]);
   const memberships: JsonValue[] = [];
   for (const serverId of scopeIds) {
@@ -276,6 +289,7 @@ async function accountBatch(job: Job): Promise<DataExportBatch<PersonalExportCur
     });
   }
   const notification = notifications[0];
+  const dictationSettings = dictationSettingsRows[0];
   const account: JsonValue = {
     id: user.id,
     email: user.email,
@@ -307,6 +321,20 @@ async function accountBatch(job: Job): Promise<DataExportBatch<PersonalExportCur
         mobileDelay: notification.mobileDelay,
         followedThreadReplies: notification.followedThreadReplies,
       } : null,
+      voiceDictationDictionary: {
+        settings: dictationSettings ? {
+          enabled: dictationSettings.enabled,
+          autoLearnEnabled: dictationSettings.autoLearnEnabled,
+          updatedAt: isoOf(dictationSettings.updatedAt),
+        } : null,
+        entries: dictationTerms.map((row) => ({
+          id: row.id,
+          term: row.term,
+          source: row.source,
+          createdAt: isoOf(row.createdAt),
+          updatedAt: isoOf(row.updatedAt),
+        })),
+      },
     },
     // Which ways in exist, never their secrets (password hashes, keys, tokens).
     signIn: {
@@ -539,7 +567,7 @@ async function summaryBatch(view: ServerView, cursor: Extract<ServerCursor, { ph
       })),
     },
   ];
-  return { ops, next: nextServer(cursor) };
+  return { ops, next: nextServer(cursor), conversationCount: cursor.conversations.length };
 }
 
 function nextServer(cursor: ServerCursor, lost?: Skip): PersonalExportCursor {
@@ -620,7 +648,8 @@ export function createPersonalDataExportProducer(deps: PersonalProducerDeps = {}
       if (!membership || membership.deletedAt) {
         // Left (or closed) between a conversation's lines and its files: those files are listed, not written.
         const pending = cursor.phase === "summary" ? [] : cursor.pending;
-        return { ops: [], next: nextServer(cursor, membership ? "closed" : "not_a_member"), ...(pending.length > 0 ? { missingFiles: pending.map(([, path]) => path) } : {}) };
+        // The conversations of it already written still count (the server is `partial`).
+        return { ops: [], next: nextServer(cursor, membership ? "closed" : "not_a_member"), conversationCount: cursor.conversations.length, ...(pending.length > 0 ? { missingFiles: pending.map(([, path]) => path) } : {}) };
       }
       const allowed = job.scope.includeContext ? (await contextAllowedServerIds([serverId])).has(serverId) : false;
       const view = await serverView(job, { id: membership.id, slug: membership.slug, name: membership.name }, allowed);

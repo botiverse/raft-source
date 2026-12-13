@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * Realtime "a flag affecting this Server may have changed" notices
  * (`server:features-changed`, contract in packages/shared/src/featuresChanged.ts).
@@ -32,6 +33,16 @@
  * cursor moved, and notices are sent in batches of 200 per 250 ms per replica
  * (800/s) so a change that reaches every connection does not make every client
  * refetch in the same instant.
+ *
+ * Computers are spread much further: each machine connection's notice waits a
+ * random delay in [0, window) (default 5 min, SLOCK_FEATURES_CHANGED_MACHINE_SPREAD_MS)
+ * before it joins that queue. A daemon re-fetches its config and may restart
+ * idle agents on a notice, and a change that reaches every Server sent to every
+ * Computer within seconds turned into a burst of runner-credential revocations
+ * (#proj-raft-computer:#184, 2026-12-07). A further change for a connection
+ * whose notice is still waiting merges its keys into that notice (the daemon
+ * reads current values when it re-fetches) and keeps the original send time.
+ * Web and app sockets are not delayed.
  */
 import {
   SERVER_FEATURES_CHANGED_SOCKET_EVENT,
@@ -51,7 +62,7 @@ import {
 } from "../db/schema";
 import { isRedisAvailable } from "../redis";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
-import { forgetCachedFlags } from "./featureFlagReadCache";
+import { forgetChangedFlags } from "./featureFlagReadCache";
 import {
   computeFeatureFlagBucket,
   getFeatureFlagConfigVersion,
@@ -63,6 +74,21 @@ export const FEATURE_FLAG_CHANGE_QUIET_MS = 2_000;
 export const FEATURE_FLAG_CHANGE_MAX_WAIT_MS = 10_000;
 export const FEATURE_FLAG_CHANGE_EMIT_BATCH_SIZE = 200;
 export const FEATURE_FLAG_CHANGE_EMIT_BATCH_INTERVAL_MS = 250;
+/** Window over which notices to Computer connections are spread (#proj-raft-computer:#184). */
+export const FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS = 5 * 60_000;
+export const FEATURE_FLAG_CHANGE_MACHINE_SPREAD_ENV = "SLOCK_FEATURES_CHANGED_MACHINE_SPREAD_MS";
+const MAX_MACHINE_SPREAD_MS = 60 * 60_000;
+
+/**
+ * The machine spread window from SLOCK_FEATURES_CHANGED_MACHINE_SPREAD_MS: a whole
+ * number of milliseconds in [1, 1 h]. Unset, empty or anything else -> the 5 min default.
+ */
+export function machineSpreadMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[FEATURE_FLAG_CHANGE_MACHINE_SPREAD_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS;
+  const value = Number(raw);
+  return value >= 1 && value <= MAX_MACHINE_SPREAD_MS ? value : FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS;
+}
 /** Replica-to-replica event (socket.io `serverSideEmit`), never sent to clients. */
 export const FEATURE_FLAG_PEER_SERVER_CHANGE_EVENT = "features:server-changed";
 
@@ -76,6 +102,8 @@ export type FeatureFlagSnapshotFlag = {
   defaultEnabled: boolean;
   defaultVariant: string | null;
   salt: string;
+  /** Flag-level client gate; a change re-evaluates for everyone. */
+  clientGate: unknown;
 };
 
 export type FeatureFlagSnapshotRule = {
@@ -325,6 +353,7 @@ export async function loadFeatureFlagConfigSnapshot(executor: DatabaseExecutor =
       defaultEnabled: row.defaultEnabled,
       defaultVariant: row.defaultVariant,
       salt: row.salt,
+      clientGate: row.clientGate ?? null,
     });
   }
   const rules = new Map<string, FeatureFlagSnapshotRule>();
@@ -379,7 +408,7 @@ export interface FeaturesChangedTransport {
   /** Sockets attached to this replica only. */
   localSockets(): Iterable<{ serverId: string | null; userId: string | null; emit(event: ServerFeaturesChangedEvent): void }>;
   /** Machine (Computer) connections attached to this replica only. */
-  localMachines(): Iterable<{ serverId: string; send(message: ServerFeaturesChangedMachineMessage): void }>;
+  localMachines(): Iterable<{ machineId: string; serverId: string; send(message: ServerFeaturesChangedMachineMessage): void }>;
   /** Tell every other replica that one Server's flags may have changed. */
   publishServerChange(change: ServerFeaturesChangedEvent): void;
   onPeerServerChange(handler: (change: ServerFeaturesChangedEvent) => void): () => void;
@@ -411,7 +440,8 @@ export function socketIoFeaturesChangedTransport(
     *localMachines() {
       if (!machines) return;
       for (const { machineId, serverId } of machines.listLocalMachineServers()) {
-        yield { serverId, send: (message) => { machines.sendToLocalMachine(machineId, message); } };
+        // Looked up at send time: a connection gone by then is a no-op.
+        yield { machineId, serverId, send: (message) => { machines.sendToLocalMachine(machineId, message); } };
       }
     },
     publishServerChange(change) {
@@ -446,8 +476,18 @@ export interface FeatureFlagChangeNotifierOptions {
   maxWaitMs?: number;
   emitBatchSize?: number;
   emitBatchIntervalMs?: number;
+  /** Notices to Computer connections wait a random delay in [0, this); 0 sends them with the rest. */
+  machineSpreadMs?: number;
+  /** [0, 1) source for the machine delays (tests). */
+  random?: () => number;
   loadVersion?: () => Promise<number>;
   loadSnapshot?: () => Promise<FeatureFlagConfigSnapshot>;
+  /**
+   * Server-side reactions to a change this replica delivers (after its cached answers are forgotten),
+   * e.g. pushing agents' config when a flag their config depends on moved
+   * (mcpAccountModelFlagPush.ts). Runs on every replica for its own connections; errors are logged.
+   */
+  onLocalChanges?: (changes: FeatureFlagChanges) => unknown;
 }
 
 export interface FeatureFlagChangeNotifier {
@@ -455,7 +495,10 @@ export interface FeatureFlagChangeNotifier {
   pollOnce(): Promise<void>;
   /** Coalesce a one-Server change, then notify here and on every other replica. */
   notifyServer(serverId: string, keys: readonly string[]): void;
-  /** Resolves when nothing is scheduled, being diffed or waiting to be sent. */
+  /**
+   * Resolves when nothing is scheduled, being diffed or waiting in the send queue.
+   * Machine notices still waiting out their spread delay are not waited for.
+   */
   idle(): Promise<void>;
   stop(): void;
 }
@@ -468,8 +511,11 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
     maxWaitMs = FEATURE_FLAG_CHANGE_MAX_WAIT_MS,
     emitBatchSize = FEATURE_FLAG_CHANGE_EMIT_BATCH_SIZE,
     emitBatchIntervalMs = FEATURE_FLAG_CHANGE_EMIT_BATCH_INTERVAL_MS,
+    machineSpreadMs = FEATURE_FLAG_CHANGE_MACHINE_SPREAD_MS,
+    random = Math.random,
     loadVersion = () => getFeatureFlagConfigVersion(),
     loadSnapshot = () => loadFeatureFlagConfigSnapshot(),
+    onLocalChanges,
   } = options;
 
   let stopped = false;
@@ -483,6 +529,12 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
   let serverTimer: ReturnType<typeof setTimeout> | null = null;
   const sendQueue: Array<() => void> = [];
   let sendTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Machine notices waiting out their spread delay, one per connection and Server. */
+  const pendingMachines = new Map<string, {
+    keys: Set<string>;
+    send: (message: ServerFeaturesChangedMachineMessage) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   const logError = (site: string, error: unknown) => {
     console.error(`[feature-flag-change-notifier] ${site} failed:`, serializeErrorForLog(error));
@@ -501,10 +553,46 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
     if (sendQueue.length > 0) sendTimer = setTimeout(drainSendQueue, emitBatchIntervalMs);
   };
 
+  const enqueueSend = (send: () => void) => {
+    sendQueue.push(send);
+    if (!sendTimer) drainSendQueue();
+  };
+
+  const queueMachineNotice = (
+    machine: { machineId: string; serverId: string; send(message: ServerFeaturesChangedMachineMessage): void },
+    keys: readonly string[],
+  ) => {
+    const serverId = machine.serverId;
+    if (machineSpreadMs <= 0) {
+      sendQueue.push(() => machine.send({ type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId, keys: [...keys] }));
+      return;
+    }
+    const id = `${machine.machineId}\u0000${serverId}`;
+    const waiting = pendingMachines.get(id);
+    if (waiting) {
+      for (const key of keys) waiting.keys.add(key);
+      waiting.send = (message) => machine.send(message);
+      return;
+    }
+    const entry = {
+      keys: new Set(keys),
+      send: (message: ServerFeaturesChangedMachineMessage) => machine.send(message),
+      // A connection that closed meanwhile makes the send a no-op (the transport looks it up then).
+      timer: setTimeout(() => {
+        pendingMachines.delete(id);
+        if (stopped) return;
+        const sorted = [...entry.keys].sort();
+        enqueueSend(() => entry.send({ type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId, keys: sorted }));
+      }, Math.floor(random() * machineSpreadMs)),
+    };
+    entry.timer.unref?.();
+    pendingMachines.set(id, entry);
+  };
+
   const deliverLocally = (changes: FeatureFlagChanges) => {
     if (stopped || changes.size === 0) return;
-    // This replica's cached answers for these flags (hot reads) go first.
-    forgetCachedFlags(changes.keys());
+    // This replica's cached answers for these flags and its flag definitions copy go first.
+    forgetChangedFlags(changes.keys());
     for (const socket of transport.localSockets()) {
       const serverId = socket.serverId;
       if (!serverId) continue;
@@ -513,13 +601,17 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
       if (keys.length > 0) sendQueue.push(() => socket.emit({ serverId, keys }));
     }
     for (const machine of transport.localMachines()) {
-      const serverId = machine.serverId;
-      const keys = featureFlagKeysAffecting(changes, { serverId, userId: null, client: false });
-      if (keys.length > 0) {
-        sendQueue.push(() => machine.send({ type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId, keys }));
-      }
+      const keys = featureFlagKeysAffecting(changes, { serverId: machine.serverId, userId: null, client: false });
+      if (keys.length > 0) queueMachineNotice(machine, keys);
     }
     if (sendQueue.length > 0 && !sendTimer) drainSendQueue();
+    if (onLocalChanges) {
+      try {
+        void Promise.resolve(onLocalChanges(changes)).catch((error: unknown) => logError("onLocalChanges", error));
+      } catch (error) {
+        logError("onLocalChanges", error);
+      }
+    }
   };
 
   const serverChanges = (serverId: string, keys: Iterable<string>): FeatureFlagChanges => {
@@ -560,7 +652,9 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
     }, delay);
   };
 
+  const ready = primaryJobReady();
   const pollOnceInner = async () => {
+    if (!ready()) return;
     if (stopped) return;
     if (!baseline) {
       baseline = await loadSnapshot();
@@ -629,6 +723,8 @@ export function createFeatureFlagChangeNotifier(options: FeatureFlagChangeNotifi
       globalTimer = serverTimer = sendTimer = null;
       sendQueue.length = 0;
       pendingServers.clear();
+      for (const entry of pendingMachines.values()) clearTimeout(entry.timer);
+      pendingMachines.clear();
       unsubscribePeer();
     },
   };

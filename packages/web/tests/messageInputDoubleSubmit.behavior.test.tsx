@@ -588,19 +588,19 @@ test("mention action result policy is closed across notify, add, dropped, stale,
 
   assert.equal(
     formatMentionActionStatusNotice(undefined, mentionFmt),
-    "This mention action is no longer available.",
+    "This has expired. Mention them again.",
   );
   assert.equal(
     formatMentionActionStatusNotice(result("notify", "dropped", "delivery_unavailable"), mentionFmt),
-    "Notification was not delivered because delivery is temporarily unavailable. Try again.",
+    "Couldn't notify them. Try again.",
   );
   assert.equal(
     formatMentionActionStatusNotice(result("notify", "dropped", "target_not_queued"), mentionFmt),
-    "That target was not notified right now. Try again.",
+    "Couldn't notify them. Try again.",
   );
   assert.equal(
     formatMentionActionStatusNotice(result("notify", "stale", "target_unavailable"), mentionFmt),
-    "That target is no longer available.",
+    "They're no longer available.",
   );
 });
 
@@ -734,7 +734,7 @@ test("MessageInput treats queued notify as success and removes the resolved stri
   fireEvent.click(within(strip).getByRole("button", { name: "Notify" }));
 
   try {
-    await waitFor(() => assert.ok(screen.getByText("Queued")));
+    await waitFor(() => assert.ok(screen.getByText("Sent")));
     assert.equal(removalTimers.length, 2);
     act(() => removalTimers[0]?.());
     assert.match(screen.getByTestId("pending-mention-action-rows").querySelector(":scope > div")?.className ?? "", /opacity-0/);
@@ -964,13 +964,13 @@ test("MessageInput batches Add all once, removes successes, and keeps partial fa
       `Add all must issue exactly one request; calls=${JSON.stringify(calls)}`,
     ));
     assert.deepEqual(memberRefreshes, [CHANNEL_ID], "a partial-success batch should invalidate membership exactly once");
-    await screen.findByText("Added 1 of 2. That target is no longer available.");
+    await screen.findByText("Added 1 of 2. They're no longer available.");
     assert.equal(removalTimers.length, 2);
     assert.ok(within(strip).getByText("Added"));
 
     act(() => removalTimers[0]?.());
     act(() => removalTimers[1]?.());
-    assert.ok(screen.getByText("Added 1 of 2. That target is no longer available."));
+    assert.ok(screen.getByText("Added 1 of 2. They're no longer available."));
     const remainingStrip = screen.getByTestId("pending-mention-action-strip");
     assert.match(remainingStrip.textContent ?? "", /@King/);
     assert.doesNotMatch(remainingStrip.textContent ?? "", /@Tommy/);
@@ -1082,7 +1082,7 @@ test("MessageInput keeps dropped notify retryable and shows the privacy-safe rea
   const strip = await screen.findByTestId("pending-mention-action-strip");
   fireEvent.click(within(strip).getByRole("button", { name: "Notify" }));
 
-  await screen.findByText("Notification was not delivered because delivery is temporarily unavailable. Try again.");
+  await screen.findByText("Couldn't notify them. Try again.");
   assert.ok(screen.getByTestId("pending-mention-action-strip"));
   assert.ok(screen.getByRole("button", { name: "Notify" }));
 });
@@ -1583,7 +1583,7 @@ test("MessageInput explains a departed DM peer and preserves the unsent draft", 
   assert.ok(document.activeElement === textarea);
 });
 
-test("MessageInput prepends failed sends instead of overwriting text typed while retry is pending", async () => {
+async function failWhileTyping() {
   const sendMessage = makeDeferredSendSpy();
   console.error = () => {};
   const { textarea, form } = setupComposer(sendMessage);
@@ -1600,9 +1600,157 @@ test("MessageInput prepends failed sends instead of overwriting text typed while
     sendMessage.rejectSend(new Error("network failed"));
   });
 
+  // #triage:#791: never merged into the text typed since; kept aside instead.
+  const aside = await screen.findByTestId("composer-failed-send-aside");
+  assert.equal(within(aside).queryAllByText("Not sent: “failed message”").length, 1);
+  assert.equal(screen.queryAllByText("Failed to send message").length, 1);
+  assert.equal(textarea.value, "new draft in progress");
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
+  return { textarea, aside };
+}
+
+test("MessageInput keeps a failed send aside, never merged into text typed while it was pending; Put back prepends it", async () => {
+  const { textarea, aside } = await failWhileTyping();
+
+  fireEvent.click(within(aside).getByRole("button", { name: "Put back" }));
+
   await waitFor(() => assert.equal(textarea.value, "failed message\nnew draft in progress"));
   assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message\nnew draft in progress");
+  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
   assert.ok(document.activeElement === textarea);
+});
+
+test("MessageInput Discard drops a failed send kept aside and leaves the box unchanged", async () => {
+  const { textarea, aside } = await failWhileTyping();
+
+  fireEvent.click(within(aside).getByRole("button", { name: "Discard" }));
+
+  await waitFor(() => assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true));
+  assert.equal(textarea.value, "new draft in progress");
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
+});
+
+test("MessageInput keeps a failed send's attachments aside with its text, out of the box; Put back brings both back", async () => {
+  api.post = (async (url: string) => {
+    if (url === "/attachments/upload") return { data: { attachments: [{ id: "attachment-aside-1" }] } };
+    throw new Error(`unexpected POST ${url}`);
+  }) as typeof api.post;
+  const sendMessage = makeDeferredSendSpy();
+  console.error = () => {};
+  const { container, textarea, form } = setupComposer(sendMessage);
+  const fileInput = container.querySelector('input[type="file"]:not([accept])') as HTMLInputElement | null;
+  assert.equal(fileInput !== null, true, "file input should be present");
+
+  fireEvent.change(textarea, { target: { value: "see attached" } });
+  fireEvent.change(fileInput!, { target: { files: [new File(["a"], "aside.txt", { type: "text/plain" })] } });
+  await waitFor(() => assert.equal(screen.queryAllByText("aside.txt").length, 1));
+  await waitFor(() => {
+    const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    assert.notEqual(submit.getAttribute("aria-disabled"), "true");
+  });
+  await submitForm(form);
+  await waitFor(() => assert.equal(sendMessage.calls.length, 1));
+  assert.equal(screen.queryAllByText("aside.txt").length, 0);
+
+  fireEvent.change(textarea, { target: { value: "next message" } });
+  await act(async () => {
+    sendMessage.rejectSend(new Error("network failed"));
+  });
+
+  // The file stays with the failed text (#triage:#791): not in the box with the new one.
+  const aside = await screen.findByTestId("composer-failed-send-aside");
+  assert.equal(within(aside).queryAllByText(/1 attachment/).length, 1);
+  assert.equal(screen.queryAllByText("aside.txt").length, 0);
+  assert.equal(textarea.value, "next message");
+
+  fireEvent.click(within(aside).getByRole("button", { name: "Put back" }));
+  await waitFor(() => assert.equal(textarea.value, "see attached\nnext message"));
+  await waitFor(() => assert.equal(screen.queryAllByText("aside.txt").length, 1));
+});
+
+test("MessageInput folds a failed send kept aside, file included, into its draft when the composer switches away and back", async () => {
+  api.post = (async (url: string) => {
+    if (url === "/attachments/upload") return { data: { attachments: [{ id: "attachment-fold-1" }] } };
+    throw new Error(`unexpected POST ${url}`);
+  }) as typeof api.post;
+  const sendMessage = makeDeferredSendSpy();
+  console.error = () => {};
+  const { container, textarea, form, rerender } = setupComposer(sendMessage);
+  const fileInput = container.querySelector('input[type="file"]:not([accept])') as HTMLInputElement | null;
+  assert.equal(fileInput !== null, true, "file input should be present");
+
+  fireEvent.change(textarea, { target: { value: "folded text" } });
+  fireEvent.change(fileInput!, { target: { files: [new File(["f"], "fold.txt", { type: "text/plain" })] } });
+  await waitFor(() => assert.equal(screen.queryAllByText("fold.txt").length, 1));
+  await waitFor(() => {
+    const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    assert.notEqual(submit.getAttribute("aria-disabled"), "true");
+  });
+  await submitForm(form);
+  await waitFor(() => assert.equal(sendMessage.calls.length, 1));
+  fireEvent.change(textarea, { target: { value: "typed since" } });
+  await act(async () => {
+    sendMessage.rejectSend(new Error("network failed"));
+  });
+  await screen.findByTestId("composer-failed-send-aside");
+
+  const OTHER = "thread-fold-elsewhere";
+  rerender(
+    <MemoryRouter>
+      <MessageInput channelId={OTHER} channelName="#fold-elsewhere" />
+    </MemoryRouter>,
+  );
+  await screen.findByPlaceholderText("Message #fold-elsewhere");
+  // Folded into its own draft, never into the other conversation's box.
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "folded text\ntyped since");
+  assert.equal(screen.queryAllByText("fold.txt").length, 0);
+
+  rerender(
+    <MemoryRouter>
+      <MessageInput channelId={CHANNEL_ID} channelName="#general" />
+    </MemoryRouter>,
+  );
+  const back = await screen.findByPlaceholderText("Message #general") as HTMLTextAreaElement;
+  await waitFor(() => assert.equal(back.value, "folded text\ntyped since"));
+  // The file came back with its draft: not overwritten by the composer's own save on the switch.
+  await waitFor(() => assert.equal(screen.queryAllByText("fold.txt").length, 1));
+  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
+});
+
+test("MessageInput saves a failed send kept aside into the stored draft on pagehide, and takes it back on pageshow", async () => {
+  await failWhileTyping();
+
+  await act(async () => {
+    window.dispatchEvent(new window.Event("pagehide"));
+  });
+  // A reload or a closed tab runs no unmount: the text must already be in the stored draft.
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message\nnew draft in progress");
+
+  // Back from the back/forward cache: the aside is still on screen, so the stored draft is the box again.
+  await act(async () => {
+    window.dispatchEvent(new window.Event("pageshow"));
+  });
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "new draft in progress");
+  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, false);
+});
+
+test("MessageInput restores a failed send into an empty box as before, with no aside banner", async () => {
+  const sendMessage = makeDeferredSendSpy();
+  console.error = () => {};
+  const { textarea, form } = setupComposer(sendMessage);
+
+  fireEvent.change(textarea, { target: { value: "failed message" } });
+  await submitForm(form);
+  assert.equal(textarea.value, "");
+
+  await act(async () => {
+    sendMessage.rejectSend(new Error("network failed"));
+  });
+
+  await waitFor(() => assert.equal(textarea.value, "failed message"));
+  assert.equal(useMessageStore.getState().drafts[CHANNEL_ID], "failed message");
+  assert.equal(screen.queryByTestId("composer-failed-send-aside") === null, true);
+  assert.equal(screen.queryAllByText("Failed to send message").length, 1);
 });
 
 test("MessageInput restores a failed send into its originating thread after a switch", async () => {
@@ -2125,7 +2273,7 @@ test("MessageInput upload states keep Send name with aria-busy while spinning an
   assert.deepEqual(sendMessage.calls, []);
 });
 
-test("MessageInput distinguishes byte transfer from server finishing and keeps the precise failure visible", async () => {
+test("MessageInput distinguishes byte transfer from server finishing and keeps the failure visible", async () => {
   const sendMessage = makeSendSpy();
   let rejectUpload: (reason: unknown) => void = () => {};
   api.post = (async (
@@ -2161,20 +2309,20 @@ test("MessageInput distinguishes byte transfer from server finishing and keeps t
   });
 
   assert.ok(
-    await screen.findByText("The file reached Raft, but saving it timed out."),
-    "the stable server reason must be visible without relying on hover title",
+    await screen.findByText("Couldn't upload this file."),
+    "the failure must be visible without relying on hover title",
   );
   const visibleFailure = screen.getByRole("alert");
   assert.match(
     visibleFailure.textContent ?? "",
-    /The file reached Raft, but saving it timed out\./,
-    "the complete failure reason must also be announced without a hover interaction",
+    /Couldn't upload this file\./,
+    "the failure must also be announced without a hover interaction",
   );
   assert.ok(
     visibleFailure.querySelector(".line-clamp-2") === null,
-    "the touch-readable failure surface must not truncate the precise reason inside the attachment tile",
+    "the touch-readable failure surface must not truncate the failure inside the attachment tile",
   );
-  assert.match(visibleFailure.className, /w-full/, "the precise reason needs a full-width surface outside the 64px tile");
+  assert.match(visibleFailure.className, /w-full/, "the failure needs a full-width surface outside the 64px tile");
   assert.equal(
     screen.getAllByText("demo.mp4").length,
     1,
@@ -2368,6 +2516,7 @@ test("locale switch preserves the selected @mention payload (@铁根 regression 
   assert.equal(call.mentions![0]!.name, "teammate");
 });
 
+// shortcut-test: undo-mention
 test("Cmd+Z restores the text and structured payload from before mention completion", async () => {
   const sendMessage = makeSendSpy();
   window.HTMLElement.prototype.scrollIntoView = () => {};

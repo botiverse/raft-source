@@ -4,8 +4,7 @@
  * - every answer sets it, or takes it off, even on a row kept over the answer
  *   (a newer live reply it shows): it is state, not the row's position;
  * - `task:updated` handing the task to the reader re-reads the listed row
- *   (`?ids=`, trigger `task_waiting`) where `inbox_row_position_v1` is on, else
- *   the list; nothing is read where the flag is off, for a task that doesn't
+ *   (`?ids=`, trigger `task_waiting`); nothing is read where the flag is off, for a task that doesn't
  *   wait on the reader, or for a row that already shows this hold.
  */
 import assert from "node:assert/strict";
@@ -30,7 +29,7 @@ const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { useTaskStore } = await import("../src/store/taskStore");
 const { applyTaskRealtimeChange } = await import("../src/store/taskRealtimeSync");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
 const { TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY } = await import("@botiverse/raft-shared");
 const { withServedTaskWaiting } = await import("../src/utils/taskWaiting");
 const { default: api } = await import("../src/api/client");
@@ -94,7 +93,7 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { waitingFlag?: boolean; rowPosition?: boolean; items?: InboxItem[]; known?: Task | null } = {}) {
+function reset(opts: { waitingFlag?: boolean; items?: InboxItem[]; known?: Task | null } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
@@ -102,7 +101,6 @@ function reset(opts: { waitingFlag?: boolean; rowPosition?: boolean; items?: Inb
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
   setServerFeatureFlagForTests(SERVER, TASK_WAITING_ON_YOU_FEATURE_FLAG_KEY, opts.waitingFlag ?? true);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.rowPosition ?? false);
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: [] as never, dmChannels: [] });
   useTaskStore.setState({ tasks: [], serverTasks: [], tasksByChannelId: opts.known ? { "channel-1": [opts.known] } : {} } as never);
@@ -162,7 +160,7 @@ test("a row kept over its answer (it shows a newer reply) still takes the answer
 
 test("a row shown at a newer reply than its answer keeps what it shows and still takes the answer's `waiting`", async () => {
   const newer = { latestActivitySeq: "12", doneFrontierSeq: "12", readStateLatestActivitySeq: "12", latestActivityMessageId: "m-12", latestActivityPreview: "a newer reply", lastActivityAt: "2026-11-26T09:30:00.000Z" };
-  reset({ rowPosition: true, items: [listedTaskRow({ ...newer, waiting: WAITING })] });
+  reset({ items: [listedTaskRow({ ...newer, waiting: WAITING })] });
   try {
     served = [servedTaskRow()];
     await useInboxStore.getState().loadInbox({ reset: true });
@@ -172,7 +170,7 @@ test("a row shown at a newer reply than its answer keeps what it shows and still
 });
 
 test("task:updated handing the task to me re-reads its row (?ids=, task_waiting), and the answer's `waiting` lands on it", async () => {
-  reset({ rowPosition: true, known: task({ claimedById: "user-other" }) });
+  reset({ known: task({ claimedById: "user-other" }) });
   try {
     served = [servedTaskRow({ waiting: WAITING })];
     applyTaskRealtimeChange(task());
@@ -183,19 +181,8 @@ test("task:updated handing the task to me re-reads its row (?ids=, task_waiting)
   } finally { restore(); }
 });
 
-test("row positions off: the list is re-read (task_waiting)", async () => {
-  reset({ rowPosition: false });
-  try {
-    served = [servedTaskRow({ waiting: WAITING })];
-    applyTaskRealtimeChange(task());
-    await settle();
-    assert.deepEqual(reads, [{ ids: null, trigger: "task_waiting" }]);
-    assert.deepEqual(shownRow().waiting, WAITING);
-  } finally { restore(); }
-});
-
 test("a row showing an older hold is re-read when the task came back to me", async () => {
-  reset({ rowPosition: true, items: [listedTaskRow({ waiting: WAITING })], known: task({ claimedById: "user-other" }) });
+  reset({ items: [listedTaskRow({ waiting: WAITING })], known: task({ claimedById: "user-other" }) });
   try {
     const next = { ...WAITING, since: "2026-11-26T11:00:00.000Z", reason: "Back to you" };
     served = [servedTaskRow({ waiting: next })];
@@ -214,7 +201,7 @@ for (const [name, opts, update] of [
   ["the task's row isn't listed", { items: [] }, task()],
 ] as const) {
   test(`nothing is read: ${name}`, async () => {
-    reset({ rowPosition: true, ...(opts as object) });
+    reset(opts as never);
     try {
       served = [servedTaskRow({ waiting: WAITING })];
       applyTaskRealtimeChange(update);

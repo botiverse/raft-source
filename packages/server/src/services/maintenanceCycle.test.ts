@@ -145,3 +145,25 @@ test("stop cancels the pending check", async () => {
   await clock.advance(MAINTENANCE_CYCLE_CHECK_INTERVAL_MS * 3);
   assert.equal(runs, 0);
 });
+
+test("stop prevents subsequent check calls from acquiring the claim and is idempotent", async () => {
+  const clock = manualTimers();
+  let claimCalls = 0;
+  let runs = 0;
+  const handle = startMaintenanceCycle({
+    run: () => { runs += 1; },
+    claim: {
+      async claim() {
+        claimCalls += 1;
+        return true;
+      },
+    },
+    timers: clock.timers,
+    random: () => 0,
+  });
+  handle.stop();
+  handle.stop();
+  assert.equal(await handle.check(), "stopped");
+  assert.equal(claimCalls, 0);
+  assert.equal(runs, 0);
+});

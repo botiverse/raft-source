@@ -199,7 +199,12 @@ let pendingSynchronousNavigation: SynchronousNavigationRecord | null = null;
 let synchronousNavigationVersion = 0;
 const synchronousNavigationListeners = new Set<() => void>();
 
-function subscribeSynchronousNavigation(listener: () => void): () => void {
+/**
+ * Calls `listener` on each history write recordSynchronousMobileBackNavigation
+ * records (a store-owned panel open or close, written before Router renders
+ * it) and on each popstate. `window.location` is the new address then.
+ */
+export function subscribeSynchronousNavigation(listener: () => void): () => void {
   synchronousNavigationListeners.add(listener);
   const onPopState = () => listener();
   window.addEventListener("popstate", onPopState);
@@ -403,7 +408,7 @@ export function hasInAppPageBehind(stack: readonly string[] = inAppNavigationSta
  * The pages this document has shown up to the current entry, oldest first
  * (UNKNOWN_NAVIGATION_ENTRY where an entry was never seen), read while
  * rendering: the page renders again once NavigationDepthTracker records an
- * entry. The assistant page looks for the conversation behind it.
+ * entry.
  */
 export function useInAppNavigationStack(): readonly string[] {
   return useSyncExternalStore(subscribeNavigationStack, () => inAppNavigationStack, () => inAppNavigationStack);
@@ -470,6 +475,11 @@ interface NavOptions {
   chatTab?: ChatTabQueryValue;
   /** One-shot visual intent for Search → Chat channel navigation. */
   sidebarFocus?: "center";
+  /**
+   * Runs once the navigation has happened: at once, or after the unsaved
+   * channel-settings prompt lets it go (never, if that prompt keeps the page).
+   */
+  onNavigated?: () => void;
 }
 
 /** A message link's options (toMessage, toDmMessage, toThreadMessage). */
@@ -586,12 +596,14 @@ export function useAppNavigate() {
       opts?.sidebarFocus
         ? { state: buildSidebarChannelFocusState(channelId) }
         : undefined,
+      opts?.onNavigated,
     ),
     toDm: (dmChannelId: string, opts?: NavOptions) => guardedNavigate(
       withQuery(`${base}/dm/${dmChannelId}`, opts),
       opts?.sidebarFocus
         ? { state: buildSidebarChannelFocusState(dmChannelId, "dm") }
         : undefined,
+      opts?.onNavigated,
     ),
     toMessage: (channelId: string, messageId: string, opts?: MessageNavOptions) => toMessagePath(
       buildMessagePath(base, channelId, messageId), channelId, messageId, opts,
@@ -631,6 +643,7 @@ export function useAppNavigate() {
       onNavigated,
     ),
     toAgent: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}`),
+    toAgentActivity: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}?agentTab=activity`),
     toAgentWorkspace: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}?agentTab=workspace`),
     /** The agent's page with its runtime editor open (AgentDetailPanel reads the parameter once). */
     toAgentRuntimeSettings: (agentId: string) => guardedNavigate(`${base}/agent/${agentId}?${AGENT_EDIT_RUNTIME_QUERY_PARAM}=1`),

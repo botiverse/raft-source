@@ -21,6 +21,8 @@ import { AGENT_API_CLIENT_UPGRADE_REQUIRED_CODE, AGENT_API_CLIENT_UPGRADE_REQUIR
 import { agentApiRateLimitedSentence, parseAgentApiRateLimitedBody } from "../agentApiRateLimit";
 import { formatHint, RAFT_HINTS, type RaftHint, type RaftHintStyle, type RaftNextOperation } from "./hint";
 import { readRefusal, REFUSAL_COMMAND_PATTERN } from "../refusal";
+import { replaceAgentLineBreaks } from "../agentMessageText";
+import { raftTextHoldsBreak } from "../agentText/raftLineText";
 
 export interface RaftNextStep {
   /** Stable step kind, for example `read_target`, `run_inbox_check`, `retry_after_review`. */
@@ -200,9 +202,13 @@ export function refusalSentence(response: unknown): string | null {
   if (!response || typeof response !== "object") return null;
   const raw = (response as { error?: unknown }).error;
   if (typeof raw !== "string") return null;
-  const sentence = raw.trim();
+  const trimmed = raw.trim();
+  // Several lines (CR, LF) is not a sentence: the default stands, as before. Any other break character in it (NEL,
+  // U+2028, U+2029, …) becomes a space, so the Server's wording is kept and nothing after it starts a line.
+  if (/[\r\n]/.test(trimmed)) return null;
+  const sentence = replaceAgentLineBreaks(trimmed, " ");
   // A sentence has a space: a bare code ("invalid_scope") or word ("Unauthorized") in `error` is not one.
-  return /\s/.test(sentence) && !/[\r\n]/.test(sentence) && sentence.length <= REFUSAL_SENTENCE_MAX_CHARS ? sentence : null;
+  return /\s/.test(sentence) && sentence.length <= REFUSAL_SENTENCE_MAX_CHARS ? sentence : null;
 }
 
 /**
@@ -240,7 +246,7 @@ function clientUpgradeError(error: Extract<AgentApiClientError, { kind: "http" }
   const body = parseAgentApiClientUpgradeRequiredBody(error.response);
   if (!body && error.errorCode !== AGENT_API_CLIENT_UPGRADE_REQUIRED_CODE) return null;
   const sentence = (body?.error ?? error.message).trim();
-  const message = sentence && !/[\r\n]/.test(sentence) && sentence.length <= CLIENT_UPGRADE_SENTENCE_MAX_CHARS
+  const message = sentence && !raftTextHoldsBreak(sentence) && sentence.length <= CLIENT_UPGRADE_SENTENCE_MAX_CHARS
     ? sentence
     : `This client is too old for this request${body ? `: the Raft Server needs ${body.minVersion} or newer` : ""}. Upgrade it.`;
   return {
@@ -427,7 +433,8 @@ export function validateOpRequest(schema: z.ZodType, value: unknown): RaftFailur
   if (parsed.success) return null;
   const issues = parsed.error.issues.slice(0, MAX_REPORTED_ISSUES).map((issue) => {
     const path = issue.path.map((part) => (typeof part === "number" ? `[${part}]` : String(part))).join(".").replace(/\.\[/g, "[");
-    return `${path || "request"}: ${issue.message}`;
+    // A path can hold a key of the caller's own JSON, and an issue can quote one: on one line.
+    return replaceAgentLineBreaks(`${path || "request"}: ${issue.message}`, " ");
   });
   const more = parsed.error.issues.length > MAX_REPORTED_ISSUES ? ` (+${parsed.error.issues.length - MAX_REPORTED_ISSUES} more)` : "";
   return failureOutcome(opError("INVALID_REQUEST", { message: `Invalid request: ${issues.join("; ")}${more}. Nothing was sent.` }));

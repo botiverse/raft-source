@@ -1,5 +1,10 @@
+import { visibleAfterPersonalHides } from "./personalMessageVisibility";
 import {
   asServerId,
+  buildWholeMessageQuoteExcerpt,
+  parseMessageQuoteSegments,
+  projectInlineQuoteContent,
+  type InlineQuoteStatuses,
   extractSameConversationQuoteBlocks,
   isSubConversationType,
   MAX_INLINE_QUOTES_PER_MESSAGE,
@@ -7,9 +12,9 @@ import {
   type ResolvedInlineQuote,
   type ResolvedInlineQuotesMap,
 } from "@botiverse/raft-shared";
-import { and, eq, gt, inArray, isNull, or, type SQL } from "drizzle-orm";
+import { and, eq, gt, inArray, or, sql, type SQL } from "drizzle-orm";
 import { getDb } from "../db/index";
-import { agents, channels, externalActorProjections, messages, tasks, users } from "../db/schema";
+import { agents, channels, externalActorProjections, messages, messageMutationStates, messageRevisions, tasks, users } from "../db/schema";
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import * as channelService from "./channelService";
@@ -26,8 +31,11 @@ export interface QuoteResolvableMessage {
 
 export interface ResolveInlineQuotesViewer {
   serverId: string;
-  userId: string;
+  userId?: string;
+  agentId?: string;
   historyCutoff?: Date;
+  /** Storage channels admitted by the anonymous public message query, including public thread parents. */
+  publicChannelIds?: ReadonlySet<string>;
   /**
    * Canonical storage channel ID when all messages in the batch are known to
    * live in a single storage conversation (e.g. `GET /channel/:id` after joint
@@ -57,27 +65,53 @@ async function resolveStorageChannelIdForViewer(
   return channel.id;
 }
 
+async function resolveViewableTargetChannels(distinctTargetChannelIds: string[], viewer: ResolveInlineQuotesViewer) {
+  const db = getDb();
+  const targetChannelRows = await db
+    .select({
+      id: channels.id,
+      serverId: channels.serverId,
+      type: channels.type,
+    })
+    .from(channels)
+    .where(inArray(channels.id, distinctTargetChannelIds));
+
+  const targetChannelById = new Map(targetChannelRows.map((row) => [row.id, row]));
+  const localChannelEntries: Array<{ storageChannelId: string; localChannelId: string }> = [];
+  await mapWithConcurrency(distinctTargetChannelIds, 4, async (cid) => {
+    const ch = targetChannelById.get(cid);
+    if (!ch) return;
+    const localId = await personLocalConversationId(ch, viewer.serverId);
+    if (localId) {
+      localChannelEntries.push({ storageChannelId: cid, localChannelId: localId });
+    }
+  });
+
+  const viewableStorageChannels = new Set<string>();
+  if (localChannelEntries.length > 0 && (viewer.agentId || viewer.userId)) {
+    const decisions = await canView(
+      { type: viewer.agentId ? "agent" : "user", id: viewer.agentId ?? viewer.userId!, serverId: asServerId(viewer.serverId) },
+      localChannelEntries.map((entry) => ({ kind: "conversation" as const, channelId: entry.localChannelId })),
+    );
+    localChannelEntries.forEach((entry, idx) => {
+      if (decisions[idx]) viewableStorageChannels.add(entry.storageChannelId);
+    });
+  }
+  return viewableStorageChannels;
+}
+
 /**
  * Resolve same-conversation inline quote blocks (`> <excerpt>\n> msg=<id>`) for
  * one authenticated viewer in a single batched pass.
  *
- * Security & privacy invariants (@Warden, @Tenny):
- * - Ephemeral read-time projection ONLY: never written to DB, never expanded in
- *   agent CLI reads, and NEVER attached to room-wide WebSocket broadcasts.
- * - Same-conversation scope is determined strictly by stored channel / thread
- *   `parentMessageId` / task `sourceMessageId`, never by text inside the message.
- * - Author, timestamp, and jump target are attached ONLY when:
- *   (1) the target lives in the same conversation (or is the thread root / task source),
- *   (2) the target has not been retracted (`deletedAt == null`),
- *   (3) the viewer has read visibility to the target's conversation (`canView`)
- *       and the target is strictly within the viewer's history window, and
- *   (4) `verifyQuoteExcerptInContent` confirms the excerpt appears in target content.
- * - Any failed check omits that entry identically, so every failure degrades to a
- *   plain blockquote with zero existence oracle.
+ * Resolve only targets in the storage conversation or its recorded root/source,
+ * inside the reader's history window and permitted by canView. Unresolved
+ * references retain only their supplied ID. Never persist this projection.
  */
 export async function resolveInlineQuotesMapForViewer(
   inputMessages: readonly QuoteResolvableMessage[],
   viewer: ResolveInlineQuotesViewer,
+  projections: Map<string, { excerpts: Map<number, string>; statuses: InlineQuoteStatuses }> = new Map(),
 ): Promise<Map<string, ResolvedInlineQuotesMap>> {
   const result = new Map<string, ResolvedInlineQuotesMap>();
   if (inputMessages.length === 0) return result;
@@ -185,6 +219,7 @@ export async function resolveInlineQuotesMapForViewer(
       ? or(inArray(messages.channelId, distinctStorageChannelIds), inArray(messages.id, allowedParentIds))
       : inArray(messages.channelId, distinctStorageChannelIds);
 
+  const personal = visibleAfterPersonalHides(viewer.agentId ? null : viewer.userId, messages.id);
   const targetRows = await db
     .select({
       id: messages.id,
@@ -195,12 +230,14 @@ export async function resolveInlineQuotesMapForViewer(
       createdAt: messages.createdAt,
       deletedAt: messages.deletedAt,
       messageType: messages.messageType,
+      editedAt: messageMutationStates.editedAt,
+      personallyHidden: personal ? sql<boolean>`NOT (${personal})` : sql<boolean>`false`,
     })
     .from(messages)
+    .leftJoin(messageMutationStates, eq(messageMutationStates.messageId, messages.id))
     .where(
       and(
         scopeCond,
-        isNull(messages.deletedAt),
         ...(viewer.historyCutoff ? [gt(messages.createdAt, viewer.historyCutoff)] : []),
         or(...idFilters),
       ),
@@ -210,44 +247,28 @@ export async function resolveInlineQuotesMapForViewer(
 
   // Verify viewer read access to every distinct target channel (including parent channels of thread roots/task sources).
   const distinctTargetChannelIds = [...new Set(targetRows.map((row) => row.channelId))];
-  const targetChannelRows = await db
-    .select({
-      id: channels.id,
-      serverId: channels.serverId,
-      type: channels.type,
-    })
-    .from(channels)
-    .where(inArray(channels.id, distinctTargetChannelIds));
-
-  const targetChannelById = new Map(targetChannelRows.map((row) => [row.id, row]));
-  const localChannelEntries: Array<{ storageChannelId: string; localChannelId: string }> = [];
-  await mapWithConcurrency(distinctTargetChannelIds, 4, async (cid) => {
-    const ch = targetChannelById.get(cid);
-    if (!ch) return;
-    const localId = await personLocalConversationId(ch, viewer.serverId);
-    if (localId) {
-      localChannelEntries.push({ storageChannelId: cid, localChannelId: localId });
-    }
-  });
-
-  const viewableStorageChannels = new Set<string>();
-  if (localChannelEntries.length > 0) {
-    const decisions = await canView(
-      { type: "user", id: viewer.userId, serverId: asServerId(viewer.serverId) },
-      localChannelEntries.map((entry) => ({ kind: "conversation" as const, channelId: entry.localChannelId })),
-    );
-    localChannelEntries.forEach((entry, idx) => {
-      if (decisions[idx]) viewableStorageChannels.add(entry.storageChannelId);
-    });
-  }
+  const viewableStorageChannels = viewer.publicChannelIds ??
+    await resolveViewableTargetChannels(distinctTargetChannelIds, viewer);
 
   const viewableTargets = targetRows.filter((row) => {
-    if (row.deletedAt !== null) return false;
     if (row.messageType && row.messageType !== "chat") return false;
     if (viewer.historyCutoff && row.createdAt.getTime() <= viewer.historyCutoff.getTime()) return false;
     return viewableStorageChannels.has(row.channelId);
   });
   if (viewableTargets.length === 0) return result;
+
+  const editedIds = viewableTargets.filter(row => row.editedAt && !row.deletedAt).map(row => row.id);
+  const previousBodies = new Map<string, string[]>();
+  if (editedIds.length) {
+    const revisions = await db.select({ id: messageRevisions.messageId, content: messageRevisions.content })
+      .from(messageRevisions).where(inArray(messageRevisions.messageId, editedIds));
+    for (const revision of revisions) {
+      if (!revision.content) continue;
+      const bodies = previousBodies.get(revision.id) ?? [];
+      bodies.push(revision.content);
+      previousBodies.set(revision.id, bodies);
+    }
+  }
 
   // Batch-resolve target author display names.
   const userIds = new Set<string>();
@@ -299,6 +320,9 @@ export async function resolveInlineQuotesMapForViewer(
     if (!mStorageChannelId || !storageChannelById.has(mStorageChannelId)) continue;
     const allowedParentId = allowedParentMessageIdByStorage.get(mStorageChannelId) ?? null;
 
+    const excerpts = new Map<number, string>();
+    const statuses: InlineQuoteStatuses = {};
+    projections.set(msg.id, { excerpts, statuses });
     const mapForMsg: ResolvedInlineQuotesMap = {};
     for (const block of blocks) {
       const refIsFullUuid = UUID_RE.test(block.refId);
@@ -313,8 +337,39 @@ export async function resolveInlineQuotesMapForViewer(
 
       if (matches.length !== 1) continue;
       const target = matches[0];
-      const verification = verifyQuoteExcerptInContent(block.excerpt, target.content);
-      if (!verification.verified) continue;
+      if (target.personallyHidden || target.deletedAt) {
+        statuses[block.blockIndex] = { index: block.blockIndex, msgId: block.refId, status: target.personallyHidden ? "hidden" : "deleted" };
+        excerpts.set(block.blockIndex, "(quoted message deleted)");
+        continue;
+      }
+      // Never quote an ancestor snapshot embedded inside the target.
+      const body = parseMessageQuoteSegments(target.content)
+        .filter(segment => segment.kind === "text").map(segment => segment.text).join("\n\n");
+      const opening = buildWholeMessageQuoteExcerpt(body).excerpt;
+      const verification = verifyQuoteExcerptInContent(block.excerpt, body);
+      // Chromium inserts line breaks on either side of an inline-flex task chip
+      // when copying a rendered selection, even mid-sentence. Accept the joined
+      // passage only if it occurs verbatim in the current, reader-visible body.
+      const joinedSelection = block.excerpt.replace(/\n?(#[1-9]\d*)\n?/g, "$1");
+      const selectionStart = joinedSelection !== block.excerpt ? body.indexOf(joinedSelection) : -1;
+      const previous = previousBodies.get(target.id) ?? [];
+      const wasWhole = previous.some(text => buildWholeMessageQuoteExcerpt(text).excerpt === block.excerpt);
+      if (opening && (block.excerpt === opening || wasWhole)) {
+        excerpts.set(block.blockIndex, opening);
+        verification.isPartial = false;
+      } else if (verification.verified && (!target.editedAt || body.replace(/\s+/g, " ").includes(block.excerpt.replace(/\s+/g, " ")))) {
+        excerpts.set(block.blockIndex, block.excerpt);
+      } else if (selectionStart >= 0) {
+        excerpts.set(block.blockIndex, body.slice(selectionStart, selectionStart + joinedSelection.length));
+        verification.isPartial = true;
+      } else if (target.editedAt) {
+        statuses[block.blockIndex] = { index: block.blockIndex, msgId: block.refId, status: "edited" };
+        excerpts.set(block.blockIndex, "(quoted text was edited)");
+        if (!previous.some(text => verifyQuoteExcerptInContent(block.excerpt, text).verified)) continue;
+        verification.isPartial = true;
+      } else {
+        continue;
+      }
 
       mapForMsg[String(block.blockIndex)] = {
         messageId: target.id,
@@ -340,11 +395,28 @@ export async function resolveInlineQuotesMapForViewer(
 export async function attachResolvedInlineQuotesForViewer<T extends QuoteResolvableMessage>(
   inputMessages: readonly T[],
   viewer: ResolveInlineQuotesViewer,
-): Promise<Array<T & { resolvedQuotes?: ResolvedInlineQuotesMap }>> {
-  const map = await resolveInlineQuotesMapForViewer(inputMessages, viewer);
-  if (map.size === 0) return [...inputMessages];
-  return inputMessages.map((msg) => {
+): Promise<Array<T & { resolvedQuotes?: ResolvedInlineQuotesMap; quoteStatuses?: InlineQuoteStatuses }>> {
+  const projections = new Map<string, { excerpts: Map<number, string>; statuses: InlineQuoteStatuses }>();
+  const map = await resolveInlineQuotesMapForViewer(inputMessages, viewer, projections);
+  return inputMessages.map(msg => {
+    const blocks = extractSameConversationQuoteBlocks(msg.content);
+    if (!blocks.length) return msg;
+    const projection = projections.get(msg.id);
+    const quoteStatuses: InlineQuoteStatuses = { ...projection?.statuses };
+    for (const block of blocks) {
+      if (!projection?.excerpts.has(block.blockIndex)) quoteStatuses[block.blockIndex] = { index: block.blockIndex, msgId: block.refId, status: "unavailable" };
+    }
     const resolvedQuotes = map.get(msg.id);
-    return resolvedQuotes ? { ...msg, resolvedQuotes } : msg;
+    return { ...msg, content: projectInlineQuoteContent(msg.content, projection?.excerpts),
+      quoteStatuses, ...(resolvedQuotes && { resolvedQuotes }) };
   });
+}
+
+
+/** Agent envelopes carry only the projected Markdown. */
+export async function projectAgentQuoteBodies<T extends QuoteResolvableMessage>(
+  rows: readonly T[], viewer: ResolveInlineQuotesViewer,
+): Promise<T[]> {
+  const projected = await attachResolvedInlineQuotesForViewer(rows, viewer);
+  return rows.map((row, i) => row.content === projected[i].content ? row : { ...row, content: projected[i].content });
 }

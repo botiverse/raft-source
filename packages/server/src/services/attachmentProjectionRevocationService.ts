@@ -8,6 +8,10 @@ import {
   messages,
 } from "../db/schema";
 import { removeAttachmentObjectHoldWithExecutor } from "./attachmentObjectHoldService";
+import {
+  enqueueUnheldObjectsForQuarantineGcWithExecutor,
+  kickAttachmentLifecycleGcSweep,
+} from "./attachmentLifecycleService";
 
 export type AttachmentProjectionRevocationActor = {
   type: "user" | "agent" | "machine" | "system";
@@ -38,7 +42,7 @@ export async function revokeAttachmentProjection(input: {
   }) => Promise<boolean>;
 }): Promise<{ revokedAt: Date; replayed: boolean }> {
   const reason = input.reason?.trim() || null;
-  return getDb().transaction(async (tx) => {
+  const result = await getDb().transaction(async (tx) => {
     const [projection] = await tx.select().from(attachments)
       .where(eq(attachments.id, input.projectionId))
       .limit(1)
@@ -60,7 +64,7 @@ export async function revokeAttachmentProjection(input: {
         && audit.revokedById === input.actor.id
         && audit.reason === reason
       ) {
-        return { revokedAt: audit.revokedAt, replayed: true };
+        return { revokedAt: audit.revokedAt, replayed: true, queuedGcObjectIds: [] as string[] };
       }
       throw new AttachmentProjectionRevocationError("conflict");
     }
@@ -108,6 +112,9 @@ export async function revokeAttachmentProjection(input: {
       holderId: projection.id,
       objectId: projection.objectId,
     }, revokedAt);
-    return { revokedAt, replayed: false };
+    const queuedGcObjectIds = await enqueueUnheldObjectsForQuarantineGcWithExecutor(tx, [projection.objectId], revokedAt);
+    return { revokedAt, replayed: false, queuedGcObjectIds };
   });
+  if (result.queuedGcObjectIds.length > 0) kickAttachmentLifecycleGcSweep(result.queuedGcObjectIds);
+  return { revokedAt: result.revokedAt, replayed: result.replayed };
 }

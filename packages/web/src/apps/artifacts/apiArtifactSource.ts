@@ -1,19 +1,18 @@
 import axios from "axios";
 import type { AxiosRequestConfig } from "axios";
-import { artifactFileType, artifactPublicPaths, artifactWebPaths, asArtifactCommentDraftId, asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, mentionAudiencePaths, objectWebPaths, showableRefusalSentence } from "@botiverse/raft-shared";
+import { artifactWebPaths, asArtifactCommentDraftId, asFirstPartyAppId, asFirstPartyObjectId, asFirstPartyObjectKind, mentionAudiencePaths, objectWebPaths, showableRefusalSentence } from "@botiverse/raft-shared";
 import type {
   ArtifactCommentImage,
   ArtifactId,
   ArtifactObjectRef,
-  ArtifactPublicFrame,
-  ArtifactPublicLinks,
-  ArtifactPublicMeta,
-  ArtifactPublicView,
   ArtifactPresence,
   ArtifactReviewDraftSent,
   ArtifactReviewRejected,
   ArtifactReviewSubmitted,
   ArtifactViewerData,
+  ArtifactWebAgentFollowerRemoved,
+  ArtifactWebAgentFollowerRestored,
+  ArtifactWebAgentFollowers,
   ArtifactWebCommentCreated,
   ArtifactWebCommentsPage,
   ArtifactWebResolveInput,
@@ -29,6 +28,7 @@ import type {
   ArtifactWebOpen,
   ArtifactWebReviewDrafts,
   ArtifactWebReviewDraftSaved,
+  ArtifactWebReviewDraftSummaries,
   ArtifactWebAttachmentSaves,
   ArtifactWebBacklinks,
   ArtifactWebConversationArtifacts,
@@ -204,6 +204,13 @@ export const apiArtifactSource: ArtifactSource = {
   viewer(target) {
     return viewerResultOf(() => get<ArtifactViewerData>(artifactWebPaths.viewer(target.id, target.version ?? undefined)));
   },
+  details(target, options) {
+    return viewerResultOf(() => call<ArtifactViewerData>({
+      method: "GET",
+      url: artifactWebPaths.details(target.id, target.version ?? undefined),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    }));
+  },
   async versionSummary({ id, version }) {
     const data = await get<ArtifactViewerData>(artifactWebPaths.details(id, version));
     return data.versions.find((summary) => summary.number === version) ?? null;
@@ -231,8 +238,21 @@ export const apiArtifactSource: ArtifactSource = {
   setFollowing(id, following) {
     return send<{ following: boolean }>(following ? "PUT" : "DELETE", artifactWebPaths.subscription(id));
   },
-  setSettled(id, settled) {
-    return send<ArtifactWebSettlement>(settled ? "POST" : "DELETE", artifactWebPaths.settle(id));
+  getAgentFollowers(id) {
+    return get<ArtifactWebAgentFollowers>(artifactWebPaths.agentFollowers(id));
+  },
+  removeAgentFollower(id, agentId) {
+    return send<ArtifactWebAgentFollowerRemoved>("DELETE", artifactWebPaths.agentFollower(id, agentId));
+  },
+  restoreAgentFollower(id, agentId, undoToken) {
+    return send<ArtifactWebAgentFollowerRestored>("POST", artifactWebPaths.agentFollowerRestore(id, agentId), { undoToken });
+  },
+  setSettled(id, settled, options) {
+    return send<ArtifactWebSettlement>(
+      settled ? "POST" : "DELETE",
+      artifactWebPaths.settle(id),
+      settled && options?.openComments ? options : undefined,
+    );
   },
   changeHome(id, input) {
     return send<ArtifactViewerData>("POST", artifactWebPaths.home(id), input);
@@ -282,6 +302,9 @@ export const apiArtifactSource: ArtifactSource = {
   readCommentImage(id, fileId) {
     // Core's object file route, on Raft's API origin with the session and X-Server-Id: never a bare <img src>.
     return getBlob(objectWebPaths.file("artifact", id, fileId));
+  },
+  reviewDraftSummaries() {
+    return get<ArtifactWebReviewDraftSummaries>(artifactWebPaths.reviewDraftSummaries());
   },
   reviewDrafts(id) {
     return get<ArtifactWebReviewDrafts>(artifactWebPaths.reviewDrafts(id));
@@ -371,55 +394,3 @@ export const apiArtifactSource: ArtifactSource = {
 export function unpublishArtifact(id: ArtifactId): Promise<ArtifactViewerData> {
   return send<ArtifactViewerData>("POST", artifactWebPaths.unpublish(id));
 }
-
-/**
- * The signed-out public view (public Artifacts v1): what the page shows, or
- * the one 404 for every failure. Asked by a visitor, or by someone signed in
- * whose `open` answered 401 (ArtifactPermalink); the routes read
- * no Authorization or cookie, and set none.
- */
-export function publicArtifactView(id: ArtifactId): Promise<ArtifactPublicView> {
-  return call<ArtifactPublicView>({ method: "GET", url: artifactPublicPaths.view(id), headers: NO_SERVER });
-}
-
-/**
- * Where the public page loads the current version on the content origin: a
- * one-time ticket, asked on every mount (no body: the route reads none).
- * NOT_VISIBLE, NOT_FRAMED, CONTENT_UNAVAILABLE, RATE_LIMITED.
- */
-export function publicArtifactFrame(id: ArtifactId): Promise<ArtifactPublicFrame> {
-  return call<ArtifactPublicFrame>({ method: "POST", url: artifactPublicPaths.frame(id), headers: NO_SERVER });
-}
-
-/**
- * The current version's links to other Artifacts, as a signed-out visitor may see their targets
- * (`ok` only for a public one, else `unavailable`), for the public page's frame
- * (useArtifactLinkLabels). NOT_VISIBLE, CONTENT_UNAVAILABLE, RATE_LIMITED.
- */
-export function publicArtifactLinks(id: ArtifactId): Promise<ArtifactPublicLinks> {
-  return call<ArtifactPublicLinks>({ method: "GET", url: artifactPublicPaths.links(id), headers: NO_SERVER });
-}
-
-/**
- * The current version's entry file and its files' sizes: what the public page needs to draw a
- * kind Raft draws itself (the view names the kind, not the file). NOT_VISIBLE, RATE_LIMITED.
- */
-export function publicArtifactMeta(id: ArtifactId): Promise<ArtifactPublicMeta> {
-  return call<ArtifactPublicMeta>({ method: "GET", url: artifactPublicPaths.meta(id), headers: NO_SERVER });
-}
-
-/**
- * How a signed-out visitor reads a file of a public Artifact's current version, for what Raft
- * draws itself: the public file route, as is. Its text as it is (never parsed: `responseType`
- * text); its bytes typed by the path, as that route says `application/octet-stream` for all that
- * isn't text and the reader takes only the image types it knows (useArtifactImageSrc).
- */
-export const publicArtifactFileReader = {
-  readText(file: { id: ArtifactId; path: string }): Promise<string> {
-    return call<string>({ method: "GET", url: artifactPublicPaths.file(file.id, file.path), headers: NO_SERVER, responseType: "text" });
-  },
-  async readBytes(file: { id: ArtifactId; path: string }): Promise<Blob> {
-    const bytes = await call<Blob>({ method: "GET", url: artifactPublicPaths.file(file.id, file.path), headers: NO_SERVER, responseType: "blob" });
-    return new Blob([bytes], { type: artifactFileType(file.path).contentType });
-  },
-};

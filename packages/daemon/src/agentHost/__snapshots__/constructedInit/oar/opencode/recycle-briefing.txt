@@ -8,7 +8,7 @@ promptSource: recycled_wake_inbox_update
 ===================================================================
 --- standing-prompt.md
 +++ this-case
-@@ -211,7 +210,0 @@
+@@ -234,7 +233,0 @@
 -## Working through sub-agents
 -
 -Your runtime can start sub-agents, and you may use them whenever you judge they help, including to run independent pieces of work in parallel.
@@ -38,18 +38,18 @@ launch.options.env.OPENCODE_CONFIG_CONTENT:
   }
 }
 
-## first input (1327 chars, sha256:986ca387b746a110, does not contain the standing prompt)
+## first input (1367 chars, sha256:fd1922ed59a781d3, does not contain the standing prompt)
 <memory-index file="MEMORY.md" size="0.1 KB" complete="true" note="no need to re-read MEMORY.md unless you change it">
-# Alice
-
-## Role
-Keeps the release notes
-
-## Key Knowledge
-- No notes yet.
-
-## Active Context
-- First startup.
+  │ # Alice
+  │ 
+  │ ## Role
+  │ Keeps the release notes
+  │ 
+  │ ## Key Knowledge
+  │ - No notes yet.
+  │ 
+  │ ## Active Context
+  │ - First startup.
 </memory-index>
 
 <recent-messages order="newest last" note="recent tail only; older messages not shown">

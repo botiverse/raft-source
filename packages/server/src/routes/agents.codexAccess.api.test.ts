@@ -142,7 +142,7 @@ test("an agent's own key cannot change its Codex access or its environment varia
 type FormBody = { dataSchema: { properties: Record<string, unknown> }; uiSchema?: { order?: string[] }; optionSources?: Record<string, unknown>; values?: Record<string, unknown> };
 const V3 = "clientCapabilities=dependent_select.custom_value_with_options,runtime_form.v3";
 
-test("codex_access_v0 off: no Access field in the Codex create or edit form (v2 and v3); on: it is there", async ({ app, http, seed }) => {
+test("codex_access_v0 off: no Access field in the Codex create or edit form (v3); on: it is there; v2 without runtime_form.v3 is 410", async ({ app, http, seed }) => {
   const off = await setup(app, seed, true, { flag: false });
   const on = await setup(app, seed, true);
   const forms = async (fixture: typeof off) => {
@@ -150,8 +150,14 @@ test("codex_access_v0 off: no Access field in the Codex create or edit form (v2 
     const out: Array<[string, FormBody]> = [];
     for (const [name, path] of [
       ["create v2", `/api/servers/${fixture.server.id}/machines/${fixture.machine.id}/runtime-forms/v2/codex`],
-      ["create v3", `/api/servers/${fixture.server.id}/machines/${fixture.machine.id}/runtime-forms/v2/codex?${V3}`],
       ["edit v2", `/api/agents/${fixture.agent.id}/runtime-form`],
+    ] as const) {
+      const res = await client.request(path, {});
+      assert.equal(res.status, 410, `${name}: ${await res.clone().text()}`);
+      assert.equal((await res.json() as { code: string }).code, "runtime_form_v2_retired", name);
+    }
+    for (const [name, path] of [
+      ["create v3", `/api/servers/${fixture.server.id}/machines/${fixture.machine.id}/runtime-forms/v2/codex?${V3}`],
       ["edit v3", `/api/agents/${fixture.agent.id}/runtime-form?${V3}`],
     ] as const) {
       const res = await client.request(path, {});

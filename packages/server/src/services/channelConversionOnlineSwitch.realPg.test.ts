@@ -2,13 +2,12 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { getDb } from "../db/index";
 import * as schema from "../db/schema";
 import {
-  channelConversionJobs, channelExternalInvites, channelHumans, channels, featureFlagRules, featureFlags, jointChannelMembers, messages, serverMembers, servers, users,
+  channelConversionJobs, channelExternalInvites, channelHumans, channels, jointChannelMembers, messages, serverMembers, servers, users,
 } from "../db/schema";
 import { dbTest as test } from "../test/integration/dbTest";
 import { openTestApp as startTestApp } from "../test/integration/app";
@@ -20,18 +19,16 @@ import {
   finishOnlineMoveSwitch, getChannelConversionJob, runOnlineMoveJob, setBeforeOnlineMoveSwitchCommitForTest, startChannelToJointConversion,
 } from "./channelConversionService";
 import { addHuman, createChannel, getMessageStorageChannelIdWithExecutor, getOrCreateThread, getOrCreateThreadForChannel } from "./channelService";
-import { CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { lockJointUsersFirst } from "./jointHumanMembershipMirror";
 import { createMessage } from "./messageService";
 import { revokeExternalInvite } from "./externalInviteService";
 import { executeCompatibilityReadMutation } from "./readMutationSequencer";
 import { createServer as createServerService, executeMemberRemoval, prepareMemberRemoval, removeMember, softDeleteServerInTransaction } from "./serverService";
 
-// The online move's switch (channel_conversion_online_move_v1, step 5,
-// finishOnlineMoveSwitch) on a real multi-connection Postgres:
-//  (a) a late writer: one that chose the channel's local id before the switch
-//      and writes after it commits is stored in canonical storage (retried
-//      onto the new route), never on the joint face;
+// The online move's switch (step 5, finishOnlineMoveSwitch, behind its
+// writer gate) on a real multi-connection Postgres. A late writer (one that
+// chose the channel's local id before the switch) is refused by the gate and
+// lands in canonical storage after it: channelConversionOnlineGatedSwitch.realPg.test.ts.
 //  (b) a writer holding the conversion lock shared: the switch gives up (busy)
 //      within its budget, nothing changed, and switches on the next try;
 //  (c) the lock order against a member's removal from the server and against
@@ -111,10 +108,6 @@ async function seedWorld(prefix: string) {
   const server = await createServerService(`${prefix} host`, `${prefix}-host`, owner.id);
   await db.update(servers).set({ plan: "founder" }).where(eq(servers.id, server.id));
   await db.insert(serverMembers).values({ serverId: server.id, userId: reader.id, role: "member" });
-  await db.insert(featureFlags).values({
-    key: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, enabled: true, defaultEnabled: false, randomizationUnit: "server", salt: "switch-real-pg",
-  }).onConflictDoNothing();
-  await db.insert(featureFlagRules).values({ flagKey: CHANNEL_CONVERSION_ONLINE_MOVE_FEATURE_FLAG_KEY, stage: "server", decision: "allow", values: [server.id] });
   /** A channel with both people in it, a few roots and `threads` threads, moved and parked before its switch. */
   const moved = async (name: string, threads = 2) => {
     const channel = await createChannel(server.id, `${prefix}-${name}`, "online switch", "channel");
@@ -178,46 +171,12 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
       observer = new pg.Pool({ connectionString: testUrl, max: 2 });
       const w = await seedWorld(`switch-${randomUUID().slice(0, 8)}`);
       const deadlocksBefore = await deadlocks(observer);
-
-      // (a) A late writer. The switch is paused before its commit (holding the
-      //     conversion lock exclusively); a notice for the channel by its local
-      //     id (broadcastSystemMessage's createMessage: it looked at the channel
-      //     while it was an ordinary one) waits on the lock, the switch
-      //     commits, and the notice is stored in canonical storage.
-      {
-        const m = await w.moved("late-writer");
-        const paused = gate();
-        const release = gate();
-        setBeforeOnlineMoveSwitchCommitForTest(async () => { paused.open(); await release.opened; });
-        let switching: Promise<string> | undefined;
-        let writing: Promise<{ id: string; channelId: string }> | undefined;
-        try {
-          switching = finishOnlineMoveSwitch(m.jobId);
-          void switching.catch(() => {});
-          await settleWithin(paused.opened, "the switch reaching its commit");
-          // The writer's choice (the channel's local id) is made now, before the switch commits.
-          const [before] = await getDb().select({ type: channels.type }).from(channels).where(eq(channels.id, m.channel.id));
-          assert.equal(before!.type, "channel", "outside the switch the channel is still an ordinary one");
-          writing = createMessage(m.channel.id, "user", "system", "a notice chosen before the switch", "system");
-          void writing.catch(() => {});
-          await untilWaiting(observer, "the late writer waiting on the switch");
-        } finally {
-          setBeforeOnlineMoveSwitchCommitForTest(null);
-          release.open();
-        }
-        assert.equal(await settleWithin(switching!, "switch"), "switched");
-        const written = await settleWithin(writing!, "late writer");
-        assert.equal(written.channelId, m.canonicalId, "the late write went to canonical storage (retried onto the new route)");
-        assert.deepEqual(await getDb().select({ id: messages.id }).from(messages).where(eq(messages.channelId, m.channel.id)), [], "nothing on the joint face");
-        // A writer that resolved the route under the step-2 lock before the switch (canonical) and wrote after it: the same id.
-        assert.equal(await getMessageStorageChannelIdWithExecutor(getDb(), m.channel.id), m.canonicalId);
-      }
 
       // (b) A writer holding the conversion lock shared: the switch waits at
       //     most its lock wait and gives up; nothing changed. Then it switches.
@@ -535,7 +494,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
       await admin.query(`CREATE DATABASE "${databaseName}"`);
       const testUrl = databaseUrlFor(REAL_PG_URL, databaseName);
       const setupPool = new pg.Pool({ connectionString: testUrl, max: 2 });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
       const w = await seedWorld(`gate-wait-${randomUUID().slice(0, 8)}`);

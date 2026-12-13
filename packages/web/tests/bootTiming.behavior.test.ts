@@ -5,6 +5,9 @@ import {
   bootLandingOf,
   markBootMilestone,
   markBootTokenRefreshedFirst,
+  noteBootWindowRead,
+  setBootCachedPaintProvider,
+  setBootLongTaskSnapshotProvider,
   startBootTiming,
 } from "../src/boot/bootTiming";
 import { BOOT_REFRESH_GLOBAL, clearBootRefreshHandle } from "../src/boot/bootRefresh";
@@ -170,4 +173,46 @@ test("startBootTiming sets token_refreshed_first when a pre-bundle boot refresh 
   markBootMilestone("content");
   assert.equal(events.length, 1);
   assert.equal(events[0].token_refreshed_first, true);
+});
+
+test("rendered boot notifies raftDesktop.startupContentReady with startup long-task snapshot", () => {
+  const calls: unknown[] = [];
+  const prevBridge = (window as unknown as Record<string, unknown>).raftDesktop;
+  (window as unknown as Record<string, unknown>).raftDesktop = {
+    startupContentReady: (details?: unknown) => calls.push(details),
+  };
+  try {
+    setBootLongTaskSnapshotProvider(() => ({ maxLongTaskMs: 164, longTaskCount: 2, totalBlockingTimeMs: 148 }));
+    startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+    markBootMilestone("content");
+    assert.deepEqual(calls, [{ maxLongTaskMs: 164, longTaskCount: 2, totalBlockingTimeMs: 148 }]);
+  } finally {
+    if (prevBridge === undefined) delete (window as unknown as Record<string, unknown>).raftDesktop;
+    else (window as unknown as Record<string, unknown>).raftDesktop = prevBridge;
+  }
+});
+
+test("the cached first paint's fields: null without Raft Desktop's provider, its answer (given the window's kind) with it", () => {
+  startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+  markBootMilestone("content");
+  assert.deepEqual(
+    [events[0].cached_paint, events[0].cached_paint_ms, events[0].cached_age_bucket, events[0].cached_diff],
+    [null, null, null, null],
+  );
+
+  __resetBootTimingForTest((_name, attrs) => events.push(attrs));
+  events = [];
+  const kinds: unknown[] = [];
+  setBootCachedPaintProvider((kind) => {
+    kinds.push(kind);
+    return { cached_paint: "shadow_ready", cached_paint_ms: 120, cached_age_bucket: "<1h", cached_diff: "same" };
+  });
+  startBootTiming({ pathname: "/s/acme/channel/c1", search: "" });
+  noteBootWindowRead("https://api.invalid/api/messages/channel/c1?limit=50", "latest");
+  markBootMilestone("content");
+  assert.deepEqual(kinds, ["latest"]);
+  assert.equal(events[0].cached_paint, "shadow_ready");
+  assert.equal(events[0].cached_paint_ms, 120);
+  assert.equal(events[0].cached_age_bucket, "<1h");
+  assert.equal(events[0].cached_diff, "same");
 });

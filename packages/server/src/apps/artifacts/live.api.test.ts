@@ -138,12 +138,12 @@ test("object:watch joins nothing for a person who can't see the Artifact, and on
     assert.deepEqual(await watch(outsider, world.page), { ok: false, code: "not_visible" });
     assert.ok(![...roomsOf(app, outsider)].some((room) => room.startsWith("object-watch:")), "no room joined");
 
-    assert.deepEqual(await watch(reader, world.page), { ok: true, id: world.page, parts: ["comments", "version", "working"] });
+    assert.deepEqual(await watch(reader, world.page), { ok: true, id: world.page, parts: ["comments", "version", "working", "followers"] });
     assert.ok(roomsOf(app, reader).has(objectWatchRoom("artifact", world.page, "comments")));
     assert.ok(roomsOf(app, reader).has(objectWatchRoom("artifact", world.page, "version")));
     assert.ok(roomsOf(app, reader).has(objectWatchRoom("artifact", world.page, "working")));
     // The short id (links' form) names the same Artifact: the ack answers its own id.
-    assert.deepEqual(await watch(reader, artifactLinkId(world.page)), { ok: true, id: world.page, parts: ["comments", "version", "working"] });
+    assert.deepEqual(await watch(reader, artifactLinkId(world.page)), { ok: true, id: world.page, parts: ["comments", "version", "working", "followers"] });
     // Malformed, an unknown kind and an id that names nothing: refused alike, nothing joined.
     assert.deepEqual(await new Promise((resolve) => outsider.emit(OBJECT_WATCH_EVENT, { kind: "artifact" }, resolve)), { ok: false, code: "invalid" });
     assert.deepEqual(await new Promise((resolve) => outsider.emit(OBJECT_WATCH_EVENT, { kind: "nope", id: world.page }, resolve)), { ok: false, code: "not_visible" });
@@ -281,7 +281,7 @@ test("commenting marks online author agent working in presence, clears on reply/
   const reader = await connect(app, world.who.reader);
   const outsider = await connect(app, outsiderWho);
   try {
-    assert.deepEqual(await watch(reader, world.page), { ok: true, id: world.page, parts: ["comments", "version", "working"] });
+    assert.deepEqual(await watch(reader, world.page), { ok: true, id: world.page, parts: ["comments", "version", "working", "followers"] });
     assert.deepEqual(await watch(outsider, world.page), { ok: true, id: world.page, parts: ["version"] });
 
     // 1. Offline / stopped / version-refused / held / external-inbox author agent -> NOT marked and NO working ping.

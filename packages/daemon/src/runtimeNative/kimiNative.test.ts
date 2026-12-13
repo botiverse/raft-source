@@ -41,7 +41,7 @@ function pin(overrides: Partial<KimiNativePin> = {}): KimiNativePin {
   return {
     version: VERSION,
     target: "linux-x64",
-    url: `${baseUrl}/kimi-code-linux-x64.zip`,
+    urls: [`${baseUrl}/kimi-code-linux-x64.zip`],
     zipSha256: sha256(ZIP),
     zipSize: ZIP.length,
     binaryName: "kimi",
@@ -166,8 +166,32 @@ describe("ensureKimiNativeInstalled", () => {
     expect(installEvents().at(-1)!.status).toBe("error");
   });
 
+  it("falls back to the next candidate when the first one fails (Hands down, GitHub up)", async () => {
+    handler = (req, res) => {
+      if (req.url === "/hands/linux-x64") {
+        res.writeHead(502);
+        res.end("bad gateway");
+        return;
+      }
+      serveZip()(req, res);
+    };
+    configure(pin({ urls: [`${baseUrl}/hands/linux-x64`, `${baseUrl}/kimi-code-linux-x64.zip`] }));
+    const result = await ensureKimiNativeInstalled({ trigger: "oar_launch" });
+    expect(result).toEqual({ kind: "available", command: binaryPath(), version: VERSION });
+    expect(requests).toBe(2);
+  });
+
+  it("pins Hands first and the GitHub release second for every target", () => {
+    for (const p of Object.values(KIMI_NATIVE_PINS)) {
+      expect(p!.urls).toEqual([
+        `https://hands.build/dl/raft-kimi-code-native/releases/77e1009d-4e09-4340-804b-79957fa3e469/${p!.target}`,
+        `https://github.com/botiverse/kimi-code-sdk/releases/download/native%2Fv${p!.version}/kimi-code-${p!.target}.zip`,
+      ]);
+    }
+  });
+
   it("says when no response came", async () => {
-    configure(pin({ url: "http://127.0.0.1:1/kimi.zip" }));
+    configure(pin({ urls: ["http://127.0.0.1:1/kimi.zip"] }));
     await ensureKimiNativeInstalled({ trigger: "oar_launch" });
     expect(lastEvent()).toMatchObject({ outcome: "failed", step: "download", response: "none", bytes: 0 });
     expect(lastEvent().http_status).toBeUndefined();
@@ -409,7 +433,12 @@ describe("reportKimiNativeStartFailure", () => {
     expect(requests).toBe(1);
 
     // A different file at the path (another runner reinstalled it) clears it.
+    // Same bytes, so give it a distinct mtime: the identity is dev/ino/size/mtime,
+    // and a file rewritten right after the delete can reuse the inode within the
+    // same mtime tick (staging run 47090920300), which reads as the same file.
     writeFileSync(binaryPath(), BINARY);
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(binaryPath(), later, later);
     await expect(resolveKimiNative()).resolves.toMatchObject({ kind: "available" });
   });
 
@@ -452,7 +481,7 @@ describe.skipIf(!existsSync(realZip))("real pinned linux-x64 zip", () => {
       res.writeHead(200, { "content-length": String(real.zipSize) });
       createReadStream(realZip).pipe(res);
     };
-    configure({ ...real, url: `${baseUrl}/kimi-code-linux-x64.zip` });
+    configure({ ...real, urls: [`${baseUrl}/kimi-code-linux-x64.zip`] });
     const result = await ensureKimiNativeInstalled({ trigger: "oar_launch" });
     expect(result).toEqual({ kind: "available", command: path.join(runtimesDir(), real.version, "kimi"), version: real.version });
     await expect(resolveKimiNative()).resolves.toMatchObject({ kind: "available" });

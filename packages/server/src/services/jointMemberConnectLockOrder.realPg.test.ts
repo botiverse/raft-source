@@ -92,8 +92,8 @@ function pauseSelfConnect(stage: SelfConnectHookStage) {
   return { atPause, release, restore: () => { __setSelfConnectHookForTests(null); release(); } };
 }
 
-/** A server deletion past its server row (FOR UPDATE) and, when it has any, its J locks: at its tombstone write. */
-const atTombstone = (text: string) => /^\s*update "servers" set "deleted_at"/i.test(text);
+/** A server deletion past its server row (FOR UPDATE) and, when it has any, its J locks: at its tombstone write (close_server, migration close_server_owner_function). */
+const atTombstone = (text: string) => /^\s*select public\.close_server\(/i.test(text);
 /** A member removal past its J locks (prepareMemberRemoval): at its first write. */
 const atRemovalWrites = (text: string) => /DELETE FROM "thread_follows"/i.test(text);
 

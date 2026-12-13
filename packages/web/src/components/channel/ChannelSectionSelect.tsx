@@ -29,6 +29,7 @@ import { hasSidebarPinnedRef, removeSidebarPinnedRef } from "../../utils/sidebar
 import type { SidebarPinnedRef } from "../../utils/sidebarPinnedRefs";
 import SidebarSectionDialog from "../layout/SidebarSectionDialog";
 import type { ConversationSidebarSection } from "./useConversationSidebarSection";
+import { NEW_CHANNEL_SIDEBAR_CUSTOM_PREFIX, NEW_CHANNEL_SIDEBAR_HOME, NEW_CHANNEL_SIDEBAR_PINNED } from "./newChannelSidebarSection";
 
 const NO_PINNED_REFS: SidebarPinnedRef[] = [];
 const NO_SECTIONS: SidebarCustomSection[] = [];
@@ -36,9 +37,10 @@ const NO_PLACEMENTS: SidebarSectionPlacement[] = [];
 const NO_SECTION_ORDER: string[] = [];
 
 /** The Select's values: the conversation's home section, Pinned, or a custom one. */
-const DEFAULT_VALUE = "default";
-const PINNED_VALUE = "pinned";
-const CUSTOM_PREFIX = "custom:";
+// Shared with Create channel's Place in sidebar (newChannelSidebarSection).
+const DEFAULT_VALUE = NEW_CHANNEL_SIDEBAR_HOME;
+const PINNED_VALUE = NEW_CHANNEL_SIDEBAR_PINNED;
+const CUSTOM_PREFIX = NEW_CHANNEL_SIDEBAR_CUSTOM_PREFIX;
 
 interface SectionOption {
   value: string;

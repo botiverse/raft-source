@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "vitest";
 import type { ParsedEvent } from "./drivers/index";
 import { RUNTIMES, RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY } from "@botiverse/raft-shared";
-import { activityTurnTokensFrom, createTurnTokenAccumulator, noteTurnTokenUsage, TURN_TOKEN_USAGE_SOURCE_RUNTIMES, turnTokenTraceAttrs } from "./runtimeTurnTokens";
+import { activityTurnTokensFrom, createTurnTokenAccumulator, noteTurnContext, noteTurnTokenUsage, TURN_TOKEN_USAGE_SOURCE_RUNTIMES, turnTokenTraceAttrs } from "./runtimeTurnTokens";
 
 type TelemetryEvent = Extract<ParsedEvent, { kind: "telemetry" }>;
 const usage = (source: string, attrs: TelemetryEvent["attrs"]): TelemetryEvent => ({ kind: "telemetry", name: "token_usage", source, attrs });
@@ -91,6 +91,19 @@ test("activityTurnTokensFrom: the turn's counts, its last request's context and 
   noteTurnTokenUsage(acc, usage("claude_result_usage", { inputTokens: 12, outputTokens: 900, cachedInputTokens: 80_000, lastRequestContextTokens: 81_000 }));
   assert.deepEqual(activityTurnTokensFrom(acc, "claude-opus"), { input: 12, cacheRead: 80_000, output: 900, contextUsed: 81_000, model: "claude-opus" });
   assert.deepEqual(activityTurnTokensFrom(createTurnTokenAccumulator(), undefined), {});
+});
+
+test("an OAR context reading: the turn ends with the latest one that has a positive count, window included", () => {
+  const acc = createTurnTokenAccumulator();
+  noteTurnContext(acc, { tokens: 40_000, contextWindow: 1_048_576 });
+  noteTurnContext(acc, { tokens: 52_000, contextWindow: 1_048_576 });
+  // Unknown (right after a compaction) or 0 (agy) says nothing; the last real reading stands.
+  noteTurnContext(acc, { tokens: null, contextWindow: 1_048_576 });
+  noteTurnContext(acc, { tokens: 0, contextWindow: 1_048_576 });
+  assert.deepEqual(activityTurnTokensFrom(acc, "deepseek-v4.1-flash"), { contextUsed: 52_000, contextWindow: 1_048_576, model: "deepseek-v4.1-flash" });
+  // A reading without a window leaves no stale window beside its count.
+  noteTurnContext(acc, { tokens: 60_000, contextWindow: null });
+  assert.deepEqual(activityTurnTokensFrom(acc, undefined), { contextUsed: 60_000 });
 });
 
 test("the runtimes whose token_usage is folded are exactly shared's RUNTIMES_REPORTING_TURN_TOKENS_FROM_TELEMETRY (the usage panel reads it)", () => {

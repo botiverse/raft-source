@@ -61,6 +61,18 @@ let announcementAccountGeneration = 0;
 let announcementLoadedGeneration = -1;
 let contextKey: string | undefined;
 const failedByContext = new Map<string, string[]>();
+/**
+ * The context (server id or "account") each delivered row was loaded under.
+ * The server re-checks audience and rules against the dismiss request's
+ * server_id, and account-scoped rows stay on screen across a server switch,
+ * so markRead must write in the context /active delivered the row in, not
+ * whichever server is current at click time.
+ */
+const loadedContextById = new Map<string, string>();
+function isAnnouncementGone(err: unknown): boolean {
+  const response = (err as { response?: { status?: unknown; data?: { code?: unknown } } } | null)?.response;
+  return response?.status === 404 && response.data?.code === "announcement_not_found";
+}
 function currentContext() { return useServerStore.getState().current?.id ?? "account"; }
 function syncContext() {
   const next = currentContext();
@@ -116,6 +128,7 @@ export const useAnnouncementStore = create<AnnouncementState>((set, get) => ({
           if (state.pending.length > 0) return { loaded: true };
           const hiddenIds = new Set([...(failedByContext.get(requestContext) ?? []), ...state.markedReadIds]);
           const pending = announcements.filter((announcement) => !hiddenIds.has(announcement.id));
+          for (const announcement of pending) loadedContextById.set(announcement.id, requestContext);
           return { pending, stackTotal: pending.length, loaded: true };
         });
         announcementLoadedGeneration = generation;
@@ -142,13 +155,21 @@ export const useAnnouncementStore = create<AnnouncementState>((set, get) => ({
 
   markRead: async (id) => {
     if (get().markedReadIds.includes(id)) return;
-    const writeContext = currentContext();
+    const writeContext = loadedContextById.get(id) ?? currentContext();
     const accountGeneration = announcementAccountGeneration;
     set((state) => ({ markedReadIds: [...state.markedReadIds, id] }));
     try {
       await api.post(`/announcements/${id}/dismiss`, undefined, { params: writeContext !== "account" ? { server_id: writeContext } : undefined });
     } catch (err) {
       if (accountGeneration !== announcementAccountGeneration) return;
+      // announcement_not_found means the row is no longer dismissible for this
+      // reader in the context it was loaded under: it ended or was taken down,
+      // or it is no longer inside their audience or rules there (often a copy
+      // left on screen after it expired). /active applies the same checks, so
+      // it would not be delivered there now either. That is not a lost write:
+      // keep it hidden for the session and skip the "couldn't save" toast,
+      // whose "it'll show again" would be false.
+      if (isAnnouncementGone(err)) return;
       const failed = failedByContext.get(writeContext) ?? [];
       if (!failed.includes(id)) failedByContext.set(writeContext, [...failed, id]);
       console.error("Failed to record announcement as read:", err);
@@ -192,6 +213,7 @@ export const useAnnouncementStore = create<AnnouncementState>((set, get) => ({
     announcementLoadGeneration += 1;
     announcementLoadInFlight = null;
     failedByContext.clear();
+    loadedContextById.clear();
     contextKey = undefined;
     set({ pending: [], stackTotal: 0, loaded: false, completedThisEntry: false, markedReadIds: [], writeFailedIds: [] });
   },

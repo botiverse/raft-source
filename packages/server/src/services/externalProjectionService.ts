@@ -5,7 +5,8 @@ import { readSlackBotMentionAuthority } from "./slackBotMentionAuthority";
 import { resolveExternalBindingAuthority } from "./externalAppControlPlaneService";
 
 import {
-  currentDate, isSlackBotFallbackLabel, resolveExternalMention,
+  currentDate, externalProviderCapabilities, isSlackBotFallbackLabel, resolveExternalMention,
+  SLACK_MAX_INBOUND_CONTENT_BYTES,
   type ExternalAddressabilityContext,
   type ExternalAddressabilityProjection,
   type ExternalMentionResolution,
@@ -31,12 +32,6 @@ import {
   slackVerifiedIngressPartitions,
   slackIngressAuthorWakeSignals,
 } from "../db/schema";
-
-export const MAX_EXTERNAL_MESSAGE_BYTES = 40_000;
-// Raft accepts 32,000 UTF-16 code units, which can require up to 96,000 UTF-8
-// bytes. Slack's normalized input is bounded separately; permit multilingual
-// content without changing the limit for other external providers.
-export const MAX_SLACK_EXTERNAL_MESSAGE_BYTES = 128_000;
 
 export type CanonicalExternalMessageResult = {
   kind: "created" | "duplicate";
@@ -278,7 +273,7 @@ export async function insertSlackHistoricalAuthorMessage(
   const attachmentMarker = "\n\n[One or more attachments unavailable]";
   let markedPrefix = "";
   if (typeof original.content === "string") {
-    const maxBytes = MAX_SLACK_EXTERNAL_MESSAGE_BYTES - Buffer.byteLength(attachmentMarker, "utf8");
+    const maxBytes = SLACK_MAX_INBOUND_CONTENT_BYTES - Buffer.byteLength(attachmentMarker, "utf8");
     let used = 0;
     for (const character of original.content) {
       const size = Buffer.byteLength(character, "utf8");
@@ -349,8 +344,7 @@ async function insertCanonicalExternalMessageWithProfile(
   if (!normalized.content.trim() || normalized.content.includes("\0")) {
     throw new Error("External projection content is invalid");
   }
-  if (Buffer.byteLength(normalized.content, "utf8") > (normalized.provider === "slack"
-    ? MAX_SLACK_EXTERNAL_MESSAGE_BYTES : MAX_EXTERNAL_MESSAGE_BYTES)) {
+  if (Buffer.byteLength(normalized.content, "utf8") > externalProviderCapabilities(normalized.provider).maxInboundContentBytes) {
     throw new Error("External projection content is too large");
   }
 
@@ -427,6 +421,9 @@ async function insertCanonicalExternalMessageWithProfile(
         provisionalProfile
           ? and(eq(externalActorProjections.provider, "slack"), eq(externalActorProjections.actorKind, "unknown"))
           : undefined,
+        // A Feishu sender the bridge has no name for yet (design 6.2): `飞书用户`, actor kind unknown,
+        // still this tenant's provider actor (open_id). Feishu has no provisional-profile wait.
+        and(eq(externalActorProjections.provider, "feishu"), eq(externalActorProjections.actorKind, "unknown")),
         fallbackDisplayName
           ? and(eq(externalActorProjections.provider, "slack"), inArray(externalActorProjections.actorKind, ["guest", "remote"]))
           : undefined,

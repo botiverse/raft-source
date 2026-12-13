@@ -1,4 +1,6 @@
-import { AssistantCannotUseComputerError, lockMachineIfTakesAgents, lockMachineTakingAgents, machineRowTakesAgentsSql } from "./computerAgents";
+import { agentHandleHeldAsAlias } from "./agentHandleAliases";
+import { firstMachineTakingAgents, lockMachineIfTakesAgents, lockMachineTakingAgents } from "./computerAgents";
+import { deleteAgentScreen } from "./agentScreenService";
 import { revokeRunnerCredentialsOffMachine } from "./agentCredentialService";
 import { retireAgentApprovals } from "./agentRuntimeApprovalService";
 import { ensureAllChannelHumanRows } from "./allChannelMembership";
@@ -10,12 +12,12 @@ import { eq, and, inArray, isNull, sql, asc, ne, or, type SQL } from "drizzle-or
 import { getDb, registerDatabaseCloseHookForTests, withDbTraceAttributes, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { actorRoleHasServerCapability } from "../lib/actorPermissions";
 import { FencedAuthorizationDeniedError, ServerMembershipRevokedError } from "../lib/actorMembershipFence";
-import { raftbenchConfigs, raftbenchFindings, raftbenchLatestRuns, raftbenchServiceAgents, thirdPartyAgentEvents, agents, machines, channels, channelAgents, servers, serverMembers, serverAgentMembers, users, agentRuntimeProfiles, assistantCheckState, assistantChecks, assistantContactRules, assistantContactSettings, assistantTold, messages, tasks, taskEvents, oauthClientInstalls, inboxTargetMuteStates, agentCredentials, agentBootstrapTokens } from "../db/schema";
+import { raftbenchConfigs, raftbenchFindings, raftbenchLatestRuns, raftbenchServiceAgents, thirdPartyAgentEvents, agents, channels, channelAgents, servers, serverMembers, serverAgentMembers, users, agentRuntimeProfiles, assistantCheckState, assistantChecks, assistantContactRules, assistantContactSettings, assistantTold, messages, tasks, taskEvents, oauthClientInstalls, inboxTargetMuteStates, agentCredentials, agentBootstrapTokens } from "../db/schema";
 import { DEPRECATED_GRAVATAR_HASH, 
   replaceAgentLineBreaks, ALL_CHANNEL_TEAM_THRESHOLD, EXTERNAL_AGENT_RUNTIME_ID, PLAN_CONFIG, currentDate, currentTimeMs, getEffectiveLimits, type AgentRuntimeErrorState, type AgentStatus, type ServerPlan, type ReasoningEffort, type LegacyColumnReasoningEffort, type RuntimeConfig, getDefaultModel, isExternalAgentRuntime, validateAgentName, type ServerRole } from "@botiverse/raft-shared";
 import { assertAgentCapacityAvailable, getServerBillingEntitlement, getServerBillingUsage, withAgentCreateLock } from "./planService";
 import { untracedDbQuery, type DbQueryTracer } from "../tracing/dbQueryTrace";
-import { assertAgentHandleAvailableInServer, assistantHandleError, AssistantReservedHandleError, handleKeyColumns, HandleConfusableError, isAgentHandleConfusableInServer, isAssistantReservedAgentHandle, lockServerPrincipalHandles, PrincipalHandleConflictError } from "./principalHandleService";
+import { assertAgentHandleAvailableInServer, AssistantReservedHandleError, handleKeyColumns, HandleConfusableError, isAgentHandleConfusableInServer, isAssistantReservedAgentHandle, lockServerPrincipalHandles, PrincipalHandleConflictError } from "./principalHandleService";
 import { AGENT_KIND_RULES, agentFindableBy, headcountAgent, listedServerAgent, type AgentFinder, type AgentKind } from "./agentMemberListPolicy";
 import { refreshSubscriptionForServerIfStale } from "./billingService";
 import { recordSecondAgentCreatedEvent } from "./productEventsService";
@@ -23,10 +25,6 @@ import { emitAgentsRemovedFromDirectory, emitAppFacingMemberEvents, emitAppFacin
 import { appAgentDirectoryIdsAmong } from "./appOutboundProjectionService";
 import { assertActionCardWritable, assertActionCardWritableInTransaction } from "./actionCardConversionService";
 import { agentConfigValues, recordAgentConfigChange, type AgentConfigChangeActor, type AgentConfigChangeSource } from "./agentConfigChangeEvents";
-import {
-  normalizeLegacyPiRuntimeConfig,
-  normalizeLegacyPiRuntimeId,
-} from "./piRuntimeWriteNormalizer";
 
 export type CreatorType = "user" | "agent";
 
@@ -99,33 +97,27 @@ export async function createAgent(
      * provisioning intent atomically with the agent).
      */
     afterInsert?: (tx: DatabaseTransaction, agent: typeof agents.$inferSelect) => Promise<void>;
-    /**
-     * What this agent is (default `ordinary`): its row in AGENT_KIND_RULES decides the seat check, the
-     * `#all` threshold and whether Apps hear of it. A personal assistant may also take an assistant handle
-     * (isAssistantReservedAgentHandle). An App's Bot isn't made here: see appBotIdentityService.
-     */
-    kind?: Exclude<AgentKind, "app_bot">;
     /** Names this create in agent_config_change_events (default `agent_create`). */
     configChangeSource?: AgentConfigChangeSource;
     /**
      * The handle is Raft's fixed one (the official onboarding agent's), not chosen by anyone: it is
      * not refused for resembling a member's or another agent's (rule 2, isAgentHandleConfusableInServer)
-     * and its keys are stored exempt. A personal assistant's derived handle is treated the same way.
+     * and its keys are stored exempt.
      */
     raftAssignedHandle?: boolean;
   } = {}
 ) {
-  const kind = opts.kind ?? "ordinary";
-  const nameError = kind === "personal_assistant" ? assistantHandleError(name) : validateAgentName(name, "Agent name");
+  // An App's Bot isn't made here (appBotIdentityService): every agent created here is `ordinary`.
+  const kind = "ordinary" as const;
+  const nameError = validateAgentName(name, "Agent name");
   if (nameError) {
     throw new Error(nameError);
   }
   const rules = AGENT_KIND_RULES[kind];
-  if (kind !== "personal_assistant" && isAssistantReservedAgentHandle(name)) {
+  // Handles ending in "-assistant" stay reserved while removed personal assistants' rows hold them.
+  if (isAssistantReservedAgentHandle(name)) {
     throw new AssistantReservedHandleError(name.trim().replace(/^@/, ""));
   }
-  // A personal assistant is never on a machine (agents_assistant_not_on_machine).
-  if (kind === "personal_assistant" && opts.machineId) throw new AssistantCannotUseComputerError();
 
   // This refresh persists subscription state.  For a dialog launched from an
   // action card, conversion authority must be checked before that first side
@@ -183,16 +175,13 @@ export async function createAgent(
     // conflicts remain allowed for now and will be handled separately.
     await assertAgentHandleAvailableInServer(tx, serverId, name);
     // Rule 2 (#wg-rbac:#137): nor one confusable with an agent's or a member's
-    // here. An assistant's `<owner>-assistant` follows its owner's handle,
-    // which was checked when the person chose it (and two assistants of
-    // owners whose handles collided before the rule must both be possible).
-    const derivedHandle = kind === "personal_assistant" || opts.raftAssignedHandle === true;
+    // here, unless the handle is Raft's own.
+    const derivedHandle = opts.raftAssignedHandle === true;
     if (!derivedHandle && await isAgentHandleConfusableInServer(tx, serverId, name)) {
       throw new HandleConfusableError("Agent name");
     }
 
-    const runtime = normalizeLegacyPiRuntimeId(opts.runtime || "claude");
-    const normalizedRuntimeConfig = normalizeLegacyPiRuntimeConfig(opts.runtimeConfig || null);
+    const runtime = opts.runtime || "claude";
     // Use provided machineId, or auto-assign first available machine for
     // managed runtimes. External agents are supplied by a user-owned process,
     // so `runtime` is the canonical discriminator for skipping assignment.
@@ -201,16 +190,9 @@ export async function createAgent(
     let machineId: string | null = opts.machineId || null;
     if (machineId) {
       await lockMachineTakingAgents(tx, machineId);
-    } else if (!isExternalAgentRuntime(runtime) && kind !== "personal_assistant") {
-      const [firstMachine] = await tx
-        .select({ id: machines.id })
-        .from(machines)
-        .where(and(eq(machines.serverId, serverId), machineRowTakesAgentsSql))
-        .limit(1);
-      if (firstMachine) {
-        machineId = firstMachine.id;
-        await lockMachineTakingAgents(tx, machineId);
-      }
+    } else if (!isExternalAgentRuntime(runtime)) {
+      machineId = await firstMachineTakingAgents(tx, serverId);
+      if (machineId) await lockMachineTakingAgents(tx, machineId);
     }
 
     const agentId = randomUUID();
@@ -227,7 +209,7 @@ export async function createAgent(
         avatarUrl: opts.avatarUrl || null,
         runtime,
         model: opts.model || getDefaultModel(runtime),
-        runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(agentId, normalizedRuntimeConfig) : normalizedRuntimeConfig,
+        runtimeConfig: encryptOnWrite ? sealAgentRuntimeConfig(agentId, opts.runtimeConfig || null) : (opts.runtimeConfig || null),
         reasoningEffort: opts.reasoningEffort || null,
         envVars: encryptOnWrite ? sealAgentEnvVars(agentId, opts.envVars || null) : (opts.envVars || null),
         creatorType: opts.creatorType || null,
@@ -252,8 +234,6 @@ export async function createAgent(
       agentId: newAgent.id,
       role: "member",
     }).onConflictDoNothing().returning({ role: serverAgentMembers.role });
-    // A personal assistant is no App's business (agentFindableBy): its row is
-    // marked with its owner only in afterInsert, below, so decide by the input.
     if (joined && rules.findable === "anyone") {
       // Same commit as the insert: the event row is the outbox.
       await emitAppFacingMemberEvents({
@@ -291,7 +271,6 @@ export async function createAgent(
     // Opener onboarding: #all is born hidden and reveals once the server grows
     // into a team — total members (humans + agents) >= 3. The 3rd member may be
     // an agent (this path) OR a human (see serverService.addMember).
-    // Personal assistants are not members, and adding one grows no team.
     const [{ agentCount }] = await tx
       .select({ agentCount: sql<number>`count(*)::int` })
       .from(agents)
@@ -899,6 +878,31 @@ export async function updateAgentStatusFromSignal(
   write: { machineId: string; sessionId?: string },
 ): Promise<AgentSignalStatusWriteOutcome> {
   const db = getDb();
+  // Most signals repeat what the row already says (an idle agent's status
+  // flushed again after every reconnect): 927 such writes in one rolling
+  // deploy wave, each a 4-statement transaction holding a pool connection
+  // ~169 ms (#proj-deploy:#64). One unlocked read settles them: the write
+  // would change nothing, so it is "applied" as of that read, exactly as if it
+  // had been serialized just before any concurrent change. Only a real change
+  // (or a guard that refuses it) goes through the locked transaction below.
+  // Callers are outside any transaction (signal handlers await network I/O);
+  // inside an older REPEATABLE READ snapshot this read could be stale where
+  // FOR UPDATE would have raised a serialization error.
+  const [current] = await db.select({
+    status: agents.status,
+    machineId: agents.machineId,
+    sessionId: agents.sessionId,
+  }).from(agents)
+    .where(and(eq(agents.id, agentId), isNull(agents.deletedAt)))
+    .limit(1);
+  if (!current || current.status === "stopped") return "rejected";
+  if (
+    current.machineId === write.machineId
+    && current.status === status
+    && (write.sessionId === undefined || current.sessionId === write.sessionId)
+  ) {
+    return "applied";
+  }
   return db.transaction(async (tx) => {
     const [existing] = await tx.select({
       id: agents.id,
@@ -1107,18 +1111,15 @@ async function loadAgentLastRuntimeErrorRow(agentId: string): Promise<{ lastRunt
 /**
  * #wg-rbac:#57: the users who may read this agent's runtime error text, as
  * decideAgentResourceAuthority answers `editAgents`: its human creator and the
- * server's members whose role has `editAgents`; for a personal assistant, its
- * owner alone. Empty when the agent is gone.
+ * server's members whose role has `editAgents`. Empty when the agent is gone.
  */
 export async function listAgentRuntimeErrorDetailViewerUserIds(agentId: string): Promise<string[]> {
   const [agent] = await getDb().select({
     serverId: agents.serverId,
     creatorType: agents.creatorType,
     creatorId: agents.creatorId,
-    assistantOwnerUserId: agents.assistantOwnerUserId,
   }).from(agents).where(and(eq(agents.id, agentId), isNull(agents.deletedAt))).limit(1);
   if (!agent) return [];
-  if (agent.assistantOwnerUserId) return [agent.assistantOwnerUserId];
   // A guest never reads it, the creator included (a guest gets the channel
   // summary profile only).
   const editRoles = (["owner", "admin", "member"] as const).filter((role) => actorRoleHasServerCapability(role, "editAgents"));
@@ -1269,25 +1270,20 @@ export async function updateAgent(
     }
 
     const { reasoningEffort, envVars, runtimeConfig, sessionId, ...rest } = fields;
-    const normalizedRuntime = rest.runtime !== undefined ? normalizeLegacyPiRuntimeId(rest.runtime) : undefined;
-    const normalizedRuntimeConfig = runtimeConfig !== undefined
-      ? normalizeLegacyPiRuntimeConfig(runtimeConfig)
-      : undefined;
     const openedExisting = openAgentRowSecretsIsolated(existing);
-    const encryptOnWrite = (envVars !== undefined || normalizedRuntimeConfig !== undefined)
+    const encryptOnWrite = (envVars !== undefined || runtimeConfig !== undefined)
       ? await isAgentSecretWriteEncryptionEnabled(existing.serverId, tx)
       : false;
     const persistedEnvVars = envVars !== undefined
       ? (encryptOnWrite ? sealAgentEnvVars(agentId, envVars) : envVars)
       : undefined;
-    const persistedRuntimeConfig = normalizedRuntimeConfig !== undefined
-      ? (encryptOnWrite ? sealAgentRuntimeConfig(agentId, normalizedRuntimeConfig) : normalizedRuntimeConfig)
+    const persistedRuntimeConfig = runtimeConfig !== undefined
+      ? (encryptOnWrite ? sealAgentRuntimeConfig(agentId, runtimeConfig) : runtimeConfig)
       : undefined;
     const now = currentDate();
     const [updated] = await tx.update(agents)
       .set({
         ...rest,
-        ...(normalizedRuntime !== undefined ? { runtime: normalizedRuntime } : {}),
         // Free text other agents read: a display name has no line break, a description only `\n`.
         ...(typeof rest.displayName === "string" ? { displayName: replaceAgentLineBreaks(rest.displayName, " ") } : {}),
         ...(typeof rest.description === "string" ? { description: replaceAgentLineBreaks(rest.description, "\n") } : {}),
@@ -1371,7 +1367,7 @@ export async function adoptOfficialOnboardingAgentIdentity(
           isNull(agents.deletedAt),
           ne(agents.id, agentId),
         ));
-      if (conflict) {
+      if (conflict || await agentHandleHeldAsAlias(tx, serverId, identity.name)) {
         throw new PrincipalHandleConflictError(`Agent name "${identity.name}" is already taken`);
       }
     }
@@ -1515,7 +1511,7 @@ export async function deleteAgent(agentId: string, options: { executor?: Databas
   const db = options.executor ?? getDb();
   const deletedAt = new Date();
 
-  return db.transaction(async (tx): Promise<DeletedAgentEffects> => {
+  const effects = await db.transaction(async (tx): Promise<DeletedAgentEffects> => {
     const [dedicated] = await tx.select({ serverId: raftbenchServiceAgents.serverId })
       .from(raftbenchServiceAgents).where(eq(raftbenchServiceAgents.agentId, agentId));
     if (dedicated) {
@@ -1663,6 +1659,9 @@ export async function deleteAgent(agentId: string, options: { executor?: Databas
 
     return { releasedTaskIds };
   });
+  // Its last screen (docs/contracts/agent-screen.md), after the archive commits: never kept for an archived agent.
+  await deleteAgentScreen(agentId);
+  return effects;
 }
 
 /**
@@ -1748,6 +1747,8 @@ export async function resetAgentSession(agentId: string, status: AgentStatus = "
       await emitAgentNotificationEvent(tx, existing, "agent.status_changed", ["status"], now);
     }
   });
+  // The reset session's screen goes with it (docs/contracts/agent-screen.md), after the reset commits.
+  await deleteAgentScreen(agentId);
 }
 
 /**

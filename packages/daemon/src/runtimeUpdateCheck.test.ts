@@ -273,13 +273,14 @@ test("a failing check or probe costs that runtime its answer only, and asks for 
   assert.equal(probes, 4, "the status's own reads (3) and one background probe");
 });
 
-test("an updater that ran forgets that runtime's update check; current keeps the check it ran; all three rescan (the report after it carries the check)", async () => {
+test("an updater that ran (including failed) forgets that runtime's update check and rescans; current keeps its check and rescans; unsupported does neither", async () => {
   const currentCheck: UpdateCheck = { kind: "ok", installed: "1.5.10", latest: "1.5.10", updateAvailable: false, source: "x" };
   const cases: Array<[UpgradeResult, { forgot: boolean; kept: boolean; rescans: number }]> = [
     [{ kind: "upgraded", from: "1.5.10", to: "1.5.11", output: "" }, { forgot: true, kept: false, rescans: 1 }],
     [{ kind: "unchanged", version: "1.5.10", output: "" }, { forgot: true, kept: false, rescans: 1 }],
     [{ kind: "current", version: "1.5.10", check: currentCheck }, { forgot: false, kept: true, rescans: 1 }],
-    [{ kind: "failed", exitCode: 1, output: "" }, { forgot: false, kept: false, rescans: 0 }],
+    [{ kind: "failed", exitCode: 1, output: "" }, { forgot: true, kept: false, rescans: 1 }],
+    [{ kind: "unsupported", reason: "requires_terminal" }, { forgot: false, kept: false, rescans: 0 }],
   ];
   for (const [outcome, expected] of cases) {
     const kept: unknown[] = [];

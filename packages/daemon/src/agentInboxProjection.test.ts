@@ -176,7 +176,7 @@ test("agent inbox projection groups pending messages by target without content",
   ] as any));
 
   assert.equal(rows.length, 2);
-  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
+  assert.deepEqual(Object.keys(rows[0]).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "attentionHint" && key !== "openCardHints" && key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender" && key !== "latestSenderNoCurrentHandle").sort());
   assert.equal(rows[0].target, "#proj-aiax:12345678");
   assert.equal(rows[0].pendingCount, 2);
   assert.equal(rows[0].firstPendingMsgId, "aaaaaaaa-0000-4000-8000-000000000000");
@@ -293,7 +293,7 @@ test("agent inbox projection renders explicit structured M2 attention hint", () 
   assert.equal(rows[0]?.attentionHint?.trigger, "M2");
   assert.equal(rows[0]?.attentionHint?.scope, "#proj-runtime");
   assert.equal(rows[0]?.attentionHint?.thresholds.K, 12);
-  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender").sort());
+  assert.deepEqual(Object.keys(rows[0] ?? {}).sort(), [...AGENT_INBOX_TARGET_ROW_KEYS].filter((key) => key !== "openCardHints" && key !== "suppressedCount" && key !== "waitingSince" && key !== "latestExternalSender" && key !== "latestSenderNoCurrentHandle").sort());
   const delta = formatAgentInboxDelta(rows, { totalPendingMessages: 12 });
   assert.match(delta, /attention_hint=/);
   assert.match(delta, /"schema":"attention-dependency-hint\.v1"/);

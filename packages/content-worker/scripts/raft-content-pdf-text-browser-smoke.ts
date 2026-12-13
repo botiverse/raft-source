@@ -84,7 +84,12 @@ function watch(tab: Page): string[] {
   const problems: string[] = [];
   tab.on("pageerror", (error) => problems.push(`pageerror: ${error.message}`));
   tab.on("console", (message) => {
-    if (message.type() === "error" && !/Unrecognized Content-Security-Policy directive|Permissions-Policy|Feature Policy|favicon/.test(message.text())) problems.push(`console: ${message.text()}`);
+    if (
+      message.type() === "error" &&
+      !/\/favicon\.ico(?:$|\?)/i.test(message.location().url) &&
+      !/Unrecognized Content-Security-Policy directive|Permissions-Policy|Feature Policy|favicon/.test(message.text())
+    )
+      problems.push(`console: ${message.text()}`);
   });
   return problems;
 }
@@ -361,6 +366,29 @@ async function check(name: string, browser: Browser): Promise<Record<string, unk
   assert.equal(squash(await select(smallFrame, "The quick", "running across")), PASSAGE);
   assert.deepEqual(smallProblems, [], "nothing failed in the phone's page");
   await phone.close();
+
+  // Older WebView compatibility (e.g. Android 14 WebView 125, Chromium <126): strip ES2024–ES2026
+  // globals on the iframe main thread before pdfjs-dist loads, and verify legacy/build polyfills
+  // them cleanly under the frame's CSP with zero errors. (addInitScript does not run inside
+  // Dedicated Workers; pdf.worker.min.mjs's matching core-js polyfills are pinned by raft-content.test.ts.)
+  const legacyContext = await browser.newContext({ viewport: { width: 390, height: 800 }, deviceScaleFactor: 2 });
+  await legacyContext.addInitScript(() => {
+    delete (URL as unknown as Record<string, unknown>).parse;
+    delete (Map.prototype as unknown as Record<string, unknown>).getOrInsert;
+    delete (Map.prototype as unknown as Record<string, unknown>).getOrInsertComputed;
+    delete (Math as unknown as Record<string, unknown>).sumPrecise;
+    delete (Uint8Array.prototype as unknown as Record<string, unknown>).toHex;
+    delete (Uint8Array.prototype as unknown as Record<string, unknown>).toBase64;
+  });
+  const legacyPage = await legacyContext.newPage();
+  const legacyProblems = watch(legacyPage);
+  const legacyFrame = await open(legacyPage, published);
+  await legacyPage.frameLocator("#frame iframe").locator("#page-1 canvas").waitFor();
+  assert.equal(await legacyFrame.evaluate(() => typeof URL.parse), "function", "legacy pdf.js restores URL.parse");
+  assert.equal(await legacyPage.frameLocator("#frame iframe").locator("#status").isHidden(), true);
+  assert.deepEqual(legacyProblems, [], "nothing failed without URL.parse / ES2025+ globals");
+  await legacyContext.close();
+
   measured.aligned = lines;
   return measured;
 }

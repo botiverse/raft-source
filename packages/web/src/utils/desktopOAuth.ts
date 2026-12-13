@@ -33,30 +33,16 @@ import { readSecondFactorChallenge, startSecondFactorSignIn } from "../component
 import { PENDING_INVITE_STORAGE_KEY } from "./socialAuth";
 import { legalAcceptanceRefusalOf } from "./legalAcceptanceRefusal";
 import type { LegalAcceptanceRefusalCode } from "./legalAcceptanceRefusal";
+import { pkceChallenge, randomBase64Url } from "./pkce";
 
 /** Raft Desktop's loopback, or null in a browser / the phone app. */
 export function getDesktopAuth(): DesktopAuthBridge | null {
   return getDesktopBridge()?.auth ?? null;
 }
 
-// ── PKCE (Web Crypto) ──
+// ── PKCE (Web Crypto): in ./pkce, which imports no store (the MCP sign-in uses it too) ──
 
-export function base64url(bytes: Uint8Array): string {
-  let binary = "";
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-export function randomBase64Url(byteLength: number): string {
-  const buf = new Uint8Array(byteLength);
-  crypto.getRandomValues(buf);
-  return base64url(buf);
-}
-
-export async function pkceChallenge(verifier: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
-  return base64url(new Uint8Array(digest));
-}
+export { base64url, pkceChallenge, randomBase64Url } from "./pkce";
 
 // ── The flow ──
 

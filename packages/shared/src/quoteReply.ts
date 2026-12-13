@@ -29,6 +29,24 @@ export interface ResolvedInlineQuote {
   isPartial: boolean;
 }
 
+export type InlineQuoteStatus = "hidden" | "deleted" | "edited" | "unavailable";
+export type InlineQuoteStatuses = Record<string, { index: number; msgId: string; status: InlineQuoteStatus }>;
+
+export function projectInlineQuoteContent(
+  content: string,
+  excerpts: ReadonlyMap<number, string> = new Map(),
+): string {
+  if (!hasSameConversationQuoteRef(content)) return content;
+  const lines = content.split(/(?<=\n)/);
+  parseMessageQuoteSegments(content, (block, firstLine, count) => {
+    const ending = lines[firstLine + count - 1].match(/\r?\n$/)?.[0] ?? "";
+    lines[firstLine] = formatPlainBlockquote(excerpts.get(block.blockIndex) ?? "(quoted message unavailable)")
+      + "\n> msg=" + block.refId + ending;
+    lines.fill("", firstLine + 1, firstLine + count);
+  });
+  return lines.join("");
+}
+
 /** Map keyed by stringified 0-based `blockIndex` among quote blocks in the message. */
 export type ResolvedInlineQuotesMap = Record<string, ResolvedInlineQuote>;
 
@@ -69,7 +87,7 @@ export function hasSameConversationQuoteRef(content: string): boolean {
  * `quote_block` segments (`> <excerpt>\n> msg=<8-char-id>`), skipping fenced code
  * blocks so code examples containing `> msg=...` are never misparsed.
  */
-export function parseMessageQuoteSegments(content: string): ParsedMessageQuoteSegment[] {
+export function parseMessageQuoteSegments(content: string, onBlock?: (block: ParsedQuoteBlock, firstLine: number, count: number) => void): ParsedMessageQuoteSegment[] {
   if (!hasSameConversationQuoteRef(content)) {
     return content ? [{ kind: "text", text: content }] : [];
   }
@@ -81,6 +99,7 @@ export function parseMessageQuoteSegments(content: string): ParsedMessageQuoteSe
   let quoteInnerLines: string[] = [];
   let activeFenceChar: "`" | "~" | null = null;
   let activeFenceLen = 0;
+  let quoteStart = 0;
   let nextBlockIndex = 0;
 
   const flushText = () => {
@@ -116,13 +135,15 @@ export function parseMessageQuoteSegments(content: string): ParsedMessageQuoteSe
       if (excerptStart <= excerptEnd) {
         const excerpt = quoteInnerLines.slice(excerptStart, excerptEnd + 1).join("\n");
         flushText();
-        segments.push({
+        const block: ParsedQuoteBlock = {
           kind: "quote_block",
           blockIndex: nextBlockIndex++,
           excerpt,
           refId: match[1].toLowerCase(),
           rawMarkdown: quoteRawLines.join("\n"),
-        });
+        };
+        segments.push(block);
+        onBlock?.(block, quoteStart, quoteRawLines.length);
         quoteRawLines = [];
         quoteInnerLines = [];
         return;
@@ -135,7 +156,7 @@ export function parseMessageQuoteSegments(content: string): ParsedMessageQuoteSe
     quoteInnerLines = [];
   };
 
-  for (const line of lines) {
+  for (const [lineIndex, line] of lines.entries()) {
     if (activeFenceChar !== null) {
       textLines.push(line);
       const closeRe = new RegExp(`^\\s{0,3}${activeFenceChar}{${activeFenceLen},}\\s*$`);
@@ -148,6 +169,7 @@ export function parseMessageQuoteSegments(content: string): ParsedMessageQuoteSe
 
     const bqMatch = BLOCKQUOTE_LINE_RE.exec(line);
     if (bqMatch) {
+      if (!quoteRawLines.length) quoteStart = lineIndex;
       quoteRawLines.push(line);
       quoteInnerLines.push(bqMatch[1]);
       continue;
@@ -245,10 +267,10 @@ export function serializeInlineQuoteReply(
   replyBody: string,
 ): string {
   const shortId = targetMessageId.trim().slice(0, 8).toLowerCase();
-  const cleanExcerpt = excerpt.replace(/\r\n?/g, "\n").trim();
+  const cleanExcerpt = excerpt.replace(/\r\n?/g, "\n");
   const quoteLines = cleanExcerpt
     .split("\n")
-    .map((line) => (line.trim().length > 0 ? `> ${line.trim()}` : ">"))
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
     .join("\n");
   const body = replyBody.trim();
   return body ? `${quoteLines}\n> msg=${shortId}\n\n${body}` : `${quoteLines}\n> msg=${shortId}`;

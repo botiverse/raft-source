@@ -357,6 +357,51 @@ test("mobile.badge.reconciled is admitted without delivery_id under a strict all
   assert.deepEqual(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled"))?.attrs, {});
 });
 
+test("mobile.badge.reconciled keeps the badge SSOT step 1 fields (#proj-notification:#9 §8)", () => {
+  const fields = {
+    applied_computed_at: 1795680000000,
+    server_computed_at: 1795680001500,
+    version_gap_ms: 1500,
+    last_written_badge: 4,
+    ms_since_last_push: 90_000,
+    stale_dropped_alert: 1,
+    stale_dropped_sync: 0,
+    stale_dropped_retract: 2,
+    stale_dropped_realtime: 0,
+    stale_dropped_http: 3,
+    snapshot_read_seq: 120,
+    local_read_seq: 121,
+    read_seq_behind_servers: 1,
+    held_servers: 1,
+    hold_expired: 0,
+    hold_expired_age_ms: 30_000,
+    read_seq_regressed: 0,
+    holds_released_by_snapshot: 2,
+    read_seq_headers_seen: 0,
+    snapshot_read_seq_max: 130,
+    active_in_snapshot: false,
+  };
+  const kept = sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", { ...fields, last_badge_source: "Realtime" }));
+  assert.deepEqual(kept?.attrs, { ...fields, last_badge_source: "realtime" });
+  assert.equal(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", { last_badge_source: "http" }))?.attrs?.last_badge_source, "http");
+
+  // version_gap_ms is signed and bounded to a day; the counts stay non-negative ints.
+  assert.deepEqual(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", { version_gap_ms: -2500 }))?.attrs, { version_gap_ms: -2500 });
+  for (const edge of [86_400_000, -86_400_000]) {
+    assert.deepEqual(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", { version_gap_ms: edge }))?.attrs, { version_gap_ms: edge });
+  }
+  assert.deepEqual(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", { version_gap_ms: -86_400_001 }))?.attrs, {});
+  assert.deepEqual(sanitizeMobilePushDeliveryEvent(event("mobile.badge.reconciled", {
+    version_gap_ms: 86_400_001,
+    hold_expired: -1,
+    snapshot_read_seq: 1.5,
+    stale_dropped_http: "3",
+    holds_released_by_snapshot: -1,
+    snapshot_read_seq_max: "130",
+    active_in_snapshot: "true",
+  }))?.attrs, {});
+});
+
 test("mobile.push.opened keeps the landing / badge attrs (ints non-negative, bools typed)", () => {
   const opened = sanitizeMobilePushDeliveryEvent(event("mobile.push.opened", {
     delivery_id: VALID_UUID,

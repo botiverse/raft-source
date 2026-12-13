@@ -1,4 +1,5 @@
-import { isOwnerDispatch, type OwnerConfirmRequest } from "../services/assistantOwnerActionCards";
+import { isOwnerDispatch } from "../services/ownerDispatchMark";
+import { type OwnerConfirmRequest } from "../services/ownerRouteDispatch";
 import { clientIpForRateLimit } from "../lib/clientIpForRateLimit";
 import { assertChannelWritableInTransaction } from "../services/channelConversionFenceService";
 // User-facing API for committing action cards.
@@ -36,9 +37,12 @@ import {
   PREPARED_REQUEST_ACTION_TYPE,
   SEAT_REQUEST_REASON_MAX_LENGTH,
   asServerId,
+  createExternalAgentFromCardRequestSchema,
+  isPlainEndableCardType,
   seatsAddPurposeSchema,
   type ActionCardAction,
   type ActionCardAlreadyExecutedBody,
+  type ActionCardEndedBody,
   type ActionCardFormInvalidBody,
   type ActionCardFormSubmission,
 } from "@botiverse/raft-shared";
@@ -47,7 +51,13 @@ import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { servedActionCardMetadata } from "../services/actionCardExpiry";
 import { sendJsonServerError } from "./errorResponse";
 import { webSessionFamilyOf } from "../services/sessionService";
-import { refuse, sentenceQuoting } from "../lib/refusal";
+import { RefusalError, isRefusalStatus, refuse, sentenceQuoting } from "../lib/refusal";
+import { actionCardSecondFactorRefusal } from "../services/actionCardSecondFactor";
+import * as messageService from "../services/messageService";
+import { CapacityLimitError } from "../services/planService";
+import { AssistantReservedHandleError, HandleConfusableError, isPrincipalHandleConflictError } from "../services/principalHandleService";
+import { FencedAuthorizationDeniedError, ServerMembershipRevokedError } from "../lib/actorMembershipFence";
+import { guardUuidPathParams } from "../lib/uuidPathParams";
 import { listToAnswer, toAnswerListEnabled } from "../services/toAnswerList";
 import { requestedPath, unknownRouteBody } from "../lib/unknownRoute";
 
@@ -71,6 +81,13 @@ const upgradeRequestBodySchema = z.strictObject({
 });
 
 export const actionsRouter: RouterType = Router();
+/**
+ * What a card message that doesn't exist answers (assertActionCardVisibleToUser's
+ * ActionCardError body). A :messageId that is no uuid names no card: it gets the
+ * same 404 before its handler, not the uuid cast's 500 (#proj-deploy:#77).
+ */
+const CARD_MESSAGE_NOT_FOUND_REFUSAL = { code: "NOT_FOUND", error: "Card message not found" } as const;
+guardUuidPathParams(actionsRouter, { messageId: CARD_MESSAGE_NOT_FOUND_REFUSAL });
 
 /** A seat or upgrade request's body that doesn't parse: the schema's first message (the fallback when there is none, or it can't be a refusal sentence). */
 function refuseInvalidBody(res: Response, message: string | undefined): void {
@@ -103,6 +120,18 @@ function handleError(req: Request, res: Response, err: unknown): void {
   // ALREADY_EXECUTED the card; FORM_REQUIRED (422) is a plain ActionCardError.
   if (err instanceof actionCardsService.ActionCardFormInvalidError) {
     const body: ActionCardFormInvalidBody = { error: err.message, code: ACTION_CARD_FORM_INVALID_ERROR_CODE, errorCode: ACTION_CARD_FORM_INVALID_ERROR_CODE, issues: err.issues };
+    res.status(err.status).json(body);
+    return;
+  }
+  // A press on a plain card its agent withdrew or a person closed: its own code and the card, to redraw from.
+  if (err instanceof actionCardsService.ActionCardEndedError) {
+    setRequestTraceErrorCode(res, err.code);
+    const body: ActionCardEndedBody = {
+      error: err.message,
+      code: err.code as ActionCardEndedBody["code"],
+      errorCode: err.code as ActionCardEndedBody["code"],
+      metadata: withStoredActionCardSpec(err.metadata),
+    };
     res.status(err.status).json(body);
     return;
   }
@@ -223,9 +252,9 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
     // Only a feedback card's form: other cards, and an execute without a form, are not feedback sends.
     if (carriesForm(body) && card.actionType === "feedback:submit" && !await withinLimit(req, res, PRODUCT_FEEDBACK_LIMITER)) return;
     if (carriesForm(body) && card.actionType === "question:ask" && !await withinLimit(req, res, QUESTION_ANSWER_LIMITER)) return;
-    // A request an owner-action or request-card Confirm dispatched never confirms one itself (no dispatch inside a dispatch).
-    const runsOwnRoute = card.actionType === "assistant:owner_action" || card.actionType === PREPARED_REQUEST_ACTION_TYPE;
-    if (runsOwnRoute && isOwnerDispatch(req)) {
+    // A request a request-card Confirm dispatched never runs a card itself (no dispatch inside a dispatch).
+    const runsOwnRoute = card.actionType === PREPARED_REQUEST_ACTION_TYPE;
+    if (isOwnerDispatch(req)) {
       refuse(res, 403, { code: "OWNER_ACTION_NESTED_DISPATCH", error: "An action an assistant asked for can't confirm another one" });
       return;
     }
@@ -271,8 +300,8 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
       // A form handler's client facts (a feedback form files them): the
       // request's headers only, never the body.
       client: requestClient(req.get("x-raft-client-platform"), req.get("user-agent")),
-      // An assistant owner-action or request card's Confirm runs the stored route as this very person
-      // (their Authorization header, through the app): assistantOwnerActionCards.ts, preparedRequestCards.ts.
+      // A request card's Confirm runs the stored route as this very person
+      // (their Authorization header, through the app): preparedRequestCards.ts.
       ...(runsOwnRoute && form ? { ownerRequest: ownerConfirmRequestOf(req) } : {}),
       io: getIo(req),
       orchestrator: getOrchestrator(req),
@@ -286,20 +315,27 @@ actionsRouter.post("/:messageId/execute", async (req, res) => {
 
 // POST /api/actions/:messageId/close
 //
-// A person who may answer a question card closes it without answering
-// (actionCardsService.closeQuestionCard): the card ends `closed`, and its
-// agent is told. No body. A card that already ended is refused by how it
-// ended (409 ALREADY_EXECUTED with the card, QUESTION_WITHDRAWN,
-// QUESTION_EXPIRED, QUESTION_CLOSED). A channel:invite_external card's
-// Decline is the same press (actionCardsService.declineExternalInviteCard):
-// only the host's owner or admin, and nothing is sent.
+// The `close` press (action-card.v1 schemaVersion 11; actionCardSpec.ts
+// ActionCardSpecAction). A person who may answer a question card closes it
+// without answering (actionCardsService.closeQuestionCard): the card ends
+// `closed`, and its agent is told. A channel:invite_external card's Decline is
+// the same press (actionCardsService.declineExternalInviteCard): only the
+// host's owner or admin, and nothing is sent. A plain card
+// (PLAIN_ENDABLE_CARD_TYPES) is closed by whoever may press it, a no for that
+// request (actionCardsService.closePlainActionCard). No body. Idempotent: a card that
+// already ended (answered, handled, withdrawn, closed, stored expired) answers
+// 200 with the card as it is and `alreadyEnded: true`, and nothing changes.
+// 403: this person may not; 409: a conversation move holds the card, or its
+// type has no close.
 actionsRouter.post("/:messageId/close", async (req, res) => {
   try {
     const card = await cardInHistoryWindow(req, res);
     if (!card) return;
     const close = card.actionType === "channel:invite_external"
       ? actionCardsService.declineExternalInviteCard
-      : actionCardsService.closeQuestionCard;
+      : isPlainEndableCardType(card.actionType)
+        ? actionCardsService.closePlainActionCard
+        : actionCardsService.closeQuestionCard;
     const out = await close({
       messageId: req.params.messageId,
       serverId: req.serverId!,
@@ -307,15 +343,15 @@ actionsRouter.post("/:messageId/close", async (req, res) => {
       io: getIo(req),
       orchestrator: getOrchestrator(req),
     });
-    res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata) });
+    res.json({ messageId: out.messageId, metadata: withStoredActionCardSpec(out.metadata), ...(out.alreadyEnded ? { alreadyEnded: true } : {}) });
   } catch (err) {
     handleError(req, res, err);
   }
 });
 
 /**
- * The live Confirm request, as an owner-action card's Confirm runs the stored
- * route (assistantOwnerActionCards.ts): its Authorization, Cookie and Origin
+ * The live Confirm request, as a request card's Confirm runs the stored
+ * route (preparedRequestCards.ts): its Authorization, Cookie and Origin
  * only (the route runs in the card's own server, never this request's
  * X-Server-Id), and the owner's address as the rate limits read it. Held
  * for this request only; nothing of it is stored with the card.
@@ -535,7 +571,7 @@ actionsRouter.post("/:messageId/mark-executed", async (req, res) => {
  * The one refusal of GET /:messageId/external-invite-addresses, whatever the
  * reason (anti-probe): what a card message that doesn't exist answers.
  */
-const EXTERNAL_INVITE_ADDRESSES_REFUSAL = { code: "NOT_FOUND", error: "Card message not found" } as const;
+const EXTERNAL_INVITE_ADDRESSES_REFUSAL = CARD_MESSAGE_NOT_FOUND_REFUSAL;
 
 // GET /api/actions/:messageId/external-invite-addresses
 //
@@ -688,6 +724,147 @@ actionsRouter.post("/:messageId/send-create-agent-card", async (req, res) => {
     });
     res.status(out.existing ? 200 : 201).json(out);
   } catch (err) {
+    handleError(req, res, err);
+  }
+});
+
+// POST /api/actions/:messageId/create-external-agent
+//
+// The person's confirm of an `agent:create_external` card, from the external
+// agent dialog (#raft-architecture:#64; shared externalAgentLoginHandoff.ts,
+// createExternalAgentFromCardRequestSchema). Only where
+// `agent_create_external_card_v0` is on (else 404 FEATURE_DISABLED). The
+// person may see and operate the card (createAgents), passed their second
+// step (step_up, agent_credential_mint), and may only tighten it (409
+// CONFIRM_WIDENS_CARD). One transaction (externalAgentCardService
+// .confirmExternalAgentCard): the agent, its channels, the login handoff and
+// the executed card. Then, as POST /api/agents with `external: true`: the
+// creator's DM, `agent:created`, the channels' notices; the card is pushed and
+// its agent told. No key is made here. createAgent's refusals answer as on
+// POST /api/agents (seats, name).
+actionsRouter.post("/:messageId/create-external-agent", async (req, res) => {
+  try {
+    const external = await import("../services/externalAgentCardService");
+    if (!await external.isAgentCreateExternalCardEnabled(req.serverId!)) {
+      refuse(res, 404, { code: "FEATURE_DISABLED", error: "External agent cards are off on this server" });
+      return;
+    }
+    const card = await cardInHistoryWindow(req, res);
+    if (!card) return;
+    if (card.actionType !== "agent:create_external") {
+      refuse(res, 409, { code: "NOT_EXTERNAL_AGENT_CARD", error: "This card does not propose an external agent" });
+      return;
+    }
+    const parsed = createExternalAgentFromCardRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      refuseInvalidBody(res, parsed.error.issues[0]?.message);
+      return;
+    }
+    const messageId = req.params.messageId;
+    const userId = req.userId!;
+    const serverId = req.serverId!;
+    await actionCardsService.assertActionCardConversationWritable({ messageId, serverId });
+    const db = getDb();
+    const [message] = await db.select({ channelId: messages.channelId }).from(messages).where(eq(messages.id, messageId));
+    if (!message) throw new actionCardsService.ActionCardError(404, "NOT_FOUND", "Card message not found");
+    // Who may confirm it (createAgents, the card's visibility), before the second step is asked for.
+    await actionCardsService.assertActionCardWritableByUser({ messageId, channelId: message.channelId, serverId, userId, executor: db });
+    const webSessionFamilyId = webSessionFamilyOf(req);
+    const secondFactor = await actionCardSecondFactorRefusal({ actionType: "agent:create_external", userId, webSessionFamilyId });
+    if (secondFactor) throw new actionCardsService.ActionCardSecondFactorRequiredError(secondFactor.error, secondFactor.methods);
+    const out = await external.confirmExternalAgentCard(
+      { serverId, messageId, userId, webSessionFamilyId, body: parsed.data },
+      {
+        assertCardWritableInTransaction: async (tx, carrier) => {
+          await actionCardsService.assertActionCardWritableByUser({
+            messageId, channelId: carrier.channelId, serverId, userId, executor: tx as unknown as ReturnType<typeof getDb>, lock: true,
+          });
+        },
+      },
+    );
+    const io = getIo(req);
+    const orchestrator = getOrchestrator(req);
+    const { announceExternalAgentCreatedFromCard } = await import("./agents");
+    await announceExternalAgentCreatedFromCard({ io: io ?? undefined, serverId, creatorUserId: userId, agent: out.agent });
+    for (const channel of out.joinedChannels) {
+      io?.to(channel.type === "private" ? `channel:${channel.id}` : `server:${serverId}`).emit("channel:members-updated", { channelId: channel.id });
+      if (io && orchestrator) {
+        await messageService.broadcastSystemMessage(io, orchestrator, channel.id, `@${out.agent.name} was added to this channel.`, {
+          inboxFactPolicy: {
+            mode: "record",
+            producer: "channel.agent_membership",
+            reason: "agent membership changes are shared channel activity",
+            causalActor: { type: "user", id: userId },
+          },
+          historyOnlySubjects: [{ type: "agent" as const, id: out.agent.id, name: out.agent.name }],
+        }).catch((err: unknown) => {
+          console.warn("[actions] external agent card: channel notice failed", err instanceof Error ? err.message : "unknown error");
+        });
+      }
+    }
+    if (io) await actionCardsService.emitActionCardMessageUpdated(io, { id: messageId });
+    // Tells the proposer what was made, and (runBy proposer) how to claim its login.
+    await actionCardsService.postActionCardResultReply({
+      io,
+      orchestrator,
+      messageId,
+      confirmerUserId: userId,
+      outcome: { kind: "executed", action: out.metadata.action, result: out.metadata.result },
+    });
+    res.json({ messageId, metadata: withStoredActionCardSpec(out.metadata), agentId: out.agent.id });
+  } catch (err) {
+    // The card's own refusals, with the step to take (INVALID_NAME, CONFIRM_WIDENS_CARD, PROPOSER_GONE, BAD_STATE, ...).
+    const { ExternalAgentCardError } = await import("../services/externalAgentCardService");
+    if (err instanceof ExternalAgentCardError && isRefusalStatus(err.status)) {
+      refuse(res, err.status, { code: err.code, error: err.message, ...(err.suggestedNextAction ? { suggestedNextAction: err.suggestedNextAction } : {}) });
+      return;
+    }
+    if (err instanceof CapacityLimitError) {
+      // refusal-ok: top-level capacityLimit, as POST /api/agents answers it (the dialog offers Add seats)
+      res.status(400).json({ error: err.message, code: err.code, capacityLimit: err.detail });
+      return;
+    }
+    if (err instanceof FencedAuthorizationDeniedError || err instanceof ServerMembershipRevokedError) {
+      refuse(res, 403, { code: "FORBIDDEN", error: "You can no longer create agents on this server" });
+      return;
+    }
+    if (err instanceof AssistantReservedHandleError) {
+      refuse(res, 400, { code: err.code, error: err.message });
+      return;
+    }
+    if (err instanceof HandleConfusableError) {
+      refuse(res, 409, { code: err.code, error: err.message });
+      return;
+    }
+    if (isPrincipalHandleConflictError(err)) {
+      refuse(res, 409, { code: "agent_name_taken", error: "That agent name is already taken: choose another name." });
+      return;
+    }
+    handleError(req, res, err);
+  }
+});
+
+// POST /api/actions/:messageId/external-agent-login/cancel
+//
+// Cancel an `agent:create_external` card's login before its agent claims it:
+// the person who confirmed the card, or a server owner/admin, whether or not
+// they can see the card's conversation (externalAgentCardService
+// .cancelExternalAgentLogin; by agent: POST /api/agents/:id/external-agent-
+// login/cancel). The agent stays; a person can still sign it in from its
+// page. No body. 200 `{ login: "cancelled", alreadyCancelled }`; 404
+// `handoff_not_found` (no waiting handoff on that card that this person may
+// cancel); 409 `handoff_claimed` / `handoff_expired`.
+actionsRouter.post("/:messageId/external-agent-login/cancel", async (req, res) => {
+  try {
+    // Only the handoff decides (Tenny, #64 73850d09), not whether this person can see the card's conversation.
+    const { cancelExternalAgentLogin } = await import("../services/externalAgentCardService");
+    const out = await cancelExternalAgentLogin({ serverId: req.serverId!, messageId: String(req.params.messageId), userId: req.userId!, io: getIo(req) });
+    res.json({ login: out.state, alreadyCancelled: out.alreadyCancelled });
+  } catch (err) {
+    if (err instanceof RefusalError) {
+      refuse(res, err.status, err.refusal);
+      return;
+    }
     handleError(req, res, err);
   }
 });

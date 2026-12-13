@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 /**
  * Provisioning of external agents onto a hosted runtime provider
  * (raft-agent-provider.v1) — records, state machine and the worker.
@@ -33,7 +34,6 @@
  * ordered; edits are last-write-wins (the PATCH sends the Agent's current
  * name/instructions and marks the revision it read as synced).
  */
-import { ASSISTANT_INSTRUCTIONS_VERSION, assistantInstructionsWithOwnerNotes } from "./assistantInstructions";
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
@@ -47,8 +47,8 @@ import {
   type AgentRuntimeProviderKind,
 } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agentCredentials, agentRuntimeProvisions, agents, assistantOwnerNotes, serverMembers, servers } from "../db/schema";
-import { ASSISTANT_AGENT_CAPABILITIES, HOSTED_RUNTIME_AGENT_CAPABILITIES, mintAgentCredential } from "./agentCredentialService";
+import { agentCredentials, agentRuntimeProvisions, agents, serverMembers, servers } from "../db/schema";
+import { HOSTED_RUNTIME_AGENT_CAPABILITIES, mintAgentCredential } from "./agentCredentialService";
 import { recordAgentCredentialsBulkRevoked, recordIntegrationAuditEvent, type ServerAuditContext } from "./integrationAuditService";
 import {
   AgentRuntimeProviderError,
@@ -97,19 +97,9 @@ export function providerAgentName(agent: { name: string; displayName: string | n
   return (display || agent.name).slice(0, PROVIDER_NAME_MAX);
 }
 
-/**
- * Raft has no separate system-prompt field; the Agent's description is its
- * instructions. A personal assistant gets Raft's assistant instructions
- * instead, then its owner's notes (RFC 077).
- */
-export function providerAgentInstructions(agent: { description: string | null; assistantOwnerNotes?: string | null }, options: { assistant?: boolean } = {}): string {
-  if (options.assistant) return assistantInstructionsWithOwnerNotes(agent.assistantOwnerNotes).slice(0, PROVIDER_INSTRUCTIONS_MAX);
+/** Raft has no separate system-prompt field; the Agent's description is its instructions. */
+export function providerAgentInstructions(agent: { description: string | null }): string {
   return (agent.description ?? "").slice(0, PROVIDER_INSTRUCTIONS_MAX);
-}
-
-/** The Raft instructions version the provider gets with this agent's instructions, or null when Raft sends none. */
-export function providerInstructionsVersion(options: { assistant?: boolean }): string | null {
-  return options.assistant ? ASSISTANT_INSTRUCTIONS_VERSION : null;
 }
 
 export function provisionBackoffMs(attempt: number): number {
@@ -152,8 +142,6 @@ export async function recordAgentProvisioning(tx: DatabaseExecutor, input: {
   /** An offered model id the creator picked; null/absent = the provider's default. */
   model?: string | null;
   profile?: "raftbench_service";
-  /** A personal assistant (RFC 075 v4): its credential carries only ASSISTANT_AGENT_CAPABILITIES. */
-  assistant?: boolean;
   /** Workspace import after create: a registered source (agentRuntimeProvisionImport) and its reference. */
   importSource?: string;
   importRef?: string | null;
@@ -177,7 +165,6 @@ export async function recordAgentProvisioning(tx: DatabaseExecutor, input: {
   const minted = await mintAgentCredential({
     agentId: input.agent.id,
     scopes: input.profile === "raftbench_service" ? ["read", "raftbench"]
-      : input.assistant ? ASSISTANT_AGENT_CAPABILITIES
       : HOSTED_RUNTIME_AGENT_CAPABILITIES,
     name: "Cloud runtime",
     // The provider holds this key and no person ever sees it, so it names no
@@ -207,8 +194,9 @@ export async function recordAgentProvisioning(tx: DatabaseExecutor, input: {
     credentialId: minted.credentialId,
     encryptedCredential: encryptProviderSecret(minted.apiKey, credentialScope(input.agent.id)),
     provisionedName: providerAgentName(input.agent),
-    provisionedInstructions: providerAgentInstructions(input.agent, { assistant: input.assistant === true }),
-    instructionsVersion: providerInstructionsVersion({ assistant: input.assistant === true }),
+    provisionedInstructions: providerAgentInstructions(input.agent),
+    // Raft sends no instructions of its own (only the personal assistant had them).
+    instructionsVersion: null,
     provisionedModel: input.model ?? null,
     provisionedProfile: input.profile ?? null,
     importSource: input.importSource ?? null,
@@ -683,18 +671,15 @@ async function execute(row: ProvisionRow, op: Operation): Promise<Outcome> {
     name: agents.name,
     displayName: agents.displayName,
     description: agents.description,
-    assistantOwnerUserId: agents.assistantOwnerUserId,
-    assistantOwnerNotes: assistantOwnerNotes.notes,
-  }).from(agents).leftJoin(assistantOwnerNotes, eq(assistantOwnerNotes.agentId, agents.id)).where(eq(agents.id, row.agentId)).limit(1);
+  }).from(agents).where(eq(agents.id, row.agentId)).limit(1);
   if (!agent || !row.providerAgentId) {
     return { kind: "patch_ok", revision: row.desiredRevision };
   }
-  const assistant = agent.assistantOwnerUserId !== null;
   const result = await providerRequest(config, "PATCH", providerAgentPath(row.providerAgentId, row.serverId), {
-    body: { name: providerAgentName(agent), instructions: providerAgentInstructions(agent, { assistant }) },
+    body: { name: providerAgentName(agent), instructions: providerAgentInstructions(agent) },
   });
   if (result.kind === "response" && result.status >= 200 && result.status < 300) {
-    return { kind: "patch_ok", revision: row.desiredRevision, instructionsVersion: providerInstructionsVersion({ assistant }) };
+    return { kind: "patch_ok", revision: row.desiredRevision, instructionsVersion: null };
   }
   const c = classify(result);
   return { kind: c.retryable ? "retry" : "terminal", code: c.code, message: c.message, httpStatus: c.httpStatus };
@@ -820,31 +805,6 @@ async function finish(claimed: ProvisionRow, op: Operation, outcome: Outcome, no
 export interface ProvisionDrainSummary { claimed: number; succeeded: number; retried: number; failed: number }
 
 /** Process due rows once. Safe to run concurrently on every replica. */
-/**
- * RFC 077: an upgrade of Raft's assistant instructions reaches every live
- * assistant without a script. An active assistant
- * provision with nothing pending and no standing error whose provider got
- * another version (or none)
- * is queued for one PATCH, exactly like a profile edit; the worker records the
- * version it sent. Returns how many were queued.
- */
-export async function queueAssistantInstructionUpgrades(now: Date = currentDate()): Promise<number> {
-  const rows = await getDb().update(agentRuntimeProvisions).set({
-    desiredRevision: sql`${agentRuntimeProvisions.desiredRevision} + 1`,
-    attemptCount: 0,
-    nextAttemptAt: now,
-    updatedAt: now,
-  }).where(and(
-    eq(agentRuntimeProvisions.state, "active"),
-    eq(agentRuntimeProvisions.syncedRevision, agentRuntimeProvisions.desiredRevision),
-    // A PATCH the provider refused for good is not resent every pass (the error shows; an edit or retry resends).
-    isNull(agentRuntimeProvisions.lastErrorCode),
-    sql`${agentRuntimeProvisions.instructionsVersion} IS DISTINCT FROM ${ASSISTANT_INSTRUCTIONS_VERSION}`,
-    sql`EXISTS (SELECT 1 FROM ${agents} WHERE ${agents.id} = ${agentRuntimeProvisions.agentId} AND ${agents.assistantOwnerUserId} IS NOT NULL AND ${agents.deletedAt} IS NULL)`,
-  )).returning({ agentId: agentRuntimeProvisions.agentId });
-  return rows.length;
-}
-
 export async function drainAgentRuntimeProvisions(input: {
   leaseOwner?: string;
   batchSize?: number;
@@ -857,7 +817,6 @@ export async function drainAgentRuntimeProvisions(input: {
   const leaseOwner = input.leaseOwner ?? defaultLeaseOwner;
   const clock = input.now ?? currentDate;
   const summary: ProvisionDrainSummary = { claimed: 0, succeeded: 0, retried: 0, failed: 0 };
-  await queueAssistantInstructionUpgrades(clock());
   const candidates = await getDb().select({ agentId: agentRuntimeProvisions.agentId })
     .from(agentRuntimeProvisions)
     .where(dueCondition(clock()))
@@ -935,7 +894,9 @@ export function startAgentRuntimeProvisionWorker(input: { intervalMs?: number; t
   let stopping = false;
   let lastPlanSync = 0;
   let lastPlanSyncSpan = 0;
+  const ready = primaryJobReady();
   const run = () => {
+    if (!ready()) return;
     if (stopping) return;
     if (draining) { again = true; return; }
     const syncPlans = planSyncRequested || Date.now() - lastPlanSync >= PLAN_SYNC_INTERVAL_MS;

@@ -1,7 +1,22 @@
+import {
+  handleCodexRealtimeDaemonEvent,
+  handleCodexRealtimeMachineDisconnected,
+  registerCodexRealtimeStopSender,
+  type CodexRealtimeStartOrchestratorResult,
+} from "./agentCodexRealtimeService";
 import { CODEX_ACCESS_UPGRADE_REQUIRED_MESSAGE } from "./codexAccessGate";
+import { writeAgentScreen, type AgentScreenWriteOutcome } from "./agentScreenService";
 import { effectiveMachineRuntimesForServer, isCursorOarAvailableForComputer, type ServerRuntimeAvailabilityContext } from "./machineRuntimeAvailability";
 import { clearAgentWorkingObjects } from "./agentObjectWorking";
 import { LocalAgentInboxes } from "./localAgentInboxes";
+import {
+  filterAuthorizedMessageEditRecipients,
+  listCandidateAgentIdsForMessageMutationSurface,
+  loadFreshMentionRedeliveryPayload,
+  renderEditedMessageContentForServer,
+  resolveMessageMutationSurfaces,
+  type MessageMutationSurface,
+} from "./agentInboxMessageMutationTargets";
 import { assertNoEncryptedAgentSecrets, openAgentRowSecrets, openAgentRowSecretsIsolated } from "./agentSecretCrypto";
 import { getReplicaAgentConfigSealModeSync } from "./agentSecretFlags";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
@@ -11,17 +26,34 @@ import { EventEmitter } from "node:events";
 import { AgentActivityStateFanout } from "./agentActivityStateFanout";
 import { AGENT_ACTIVITY_STATE_EVENT, agentActivityCapableServerRoom, agentActivityRoom } from "@botiverse/raft-shared";
 import { COMPUTER_UPGRADE_ALREADY_RUNNING_CODE, parseComputerUpgradeAlreadyRunning } from "@botiverse/raft-shared";
+import type { ReminderUnseenFire } from "@botiverse/raft-shared";
 import { newAgentAdmittedRuntimeIds, runtimeAdmissionFlagKeys, runtimeAdmissionPolicyFrom } from "./runtimeAdmissionService";
 import { cachedServerFlagAnswers } from "./featureFlagReadCache";
 import { getComputerOwnerName } from "./computerOwnerService";
 import { getWorkerRuntimesTurnedOn } from "./computerSettingsService";
 import { closeConnectionsForDrain, MACHINE_DRAIN_CLOSE_CODE, MACHINE_DRAIN_CLOSE_REASON } from "./machineDrain";
+import {
+  DAEMON_READY_BUSY_CLOSE_CODE,
+  daemonAdmissionGate,
+  daemonReadySlotWaitMs,
+  DAEMON_READY_SLOT_CEILING_MS,
+  DAEMON_READY_WAIT_TIMEOUT_REASON,
+  type SlotLease,
+  UNGATED_LEASE,
+  withCeiling,
+} from "./reconnectAdmission";
+import { ConnectEdgeHold, CONNECT_EDGE_HOLD_MAX_FRAMES, CONNECT_EDGE_QUEUE_FULL_REASON, holdsConnectEdgeFrame } from "./connectEdgeHold";
 import crypto from "node:crypto";
 import type { Server as SocketServer } from "socket.io";
 import { agentActivityStateRoom, agentEventRoom, socketUserServerRoom } from "../socket/platformScope";
 import { projectRuntimeErrorActivityDetail } from "./agentRuntimeErrorVisibility";
 import type { WebSocket } from "ws";
 import {
+  agentMessageReferencesMessageId,
+  UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+  applyInboxMessageMutation,
+  normalizeAgentInboxPurgeFilter,
+  type AgentInboxPurgeFilter,
   DAEMON_LOG_TURN_BOUNDARIES,
   isRuntimeProgressEntry,
   readDaemonTurnSummary,
@@ -52,24 +84,37 @@ import {
   DAEMON_CAPABILITY_CONTROL_START_CATCHUP_V1,
   DAEMON_CAPABILITY_CATCHUP_NEWEST_FIRST_V1,
   DAEMON_CAPABILITY_INTERRUPT_SUBAGENT,
+  DAEMON_CAPABILITY_FAILED_TURN_NOTICE,
+  AGENT_RECOVERY_CLEARED_FAILED_TURN_CLASSES,
+  type FailedTurnFailureClass,
+  type AgentRetryTurnReason,
+  type FailedTurnTarget,
   DAEMON_CAPABILITY_PROC_STOP,
   DAEMON_CAPABILITY_WORKER_STOP,
+  DAEMON_CAPABILITY_CODEX_REALTIME_VOICE,
+  AGENT_CODEX_REALTIME_START_OUTCOMES,
+  CODEX_REALTIME_START_RELAY_BUDGET_MS,
+  CODEX_REALTIME_START_TIMEOUT_MS,
+  type AgentCodexRealtimeCaller,
   DAEMON_CAPABILITY_WORKER_ENDING_NOTE,
   DAEMON_CAPABILITY_WORKER_END_REPORT,
   DAEMON_CAPABILITY_WORKER_HOLDINGS,
   DAEMON_CAPABILITY_WORKER_WAIT_SIGNALS,
   WORKER_STOP_OUTCOMES,
   WORKERS_SNAPSHOT_STALE_MS,
-  capWorkersSnapshotRows,
+  capWorkersSnapshot,
   capWorkersSnapshotWaiting,
   CONVERSATION_WORKER_STATE_SOCKET_EVENT,
   type ConversationWorkerState,
   safeParseWorkersSnapshot,
   workersRowsDigest,
   agentRunningWorkersCount,
+  agentMigrationRunningWorkers,
+  type AgentMigrationRunningWorker,
   runningWorkersPresence,
   type AgentWorkersChangedEvent,
   type WorkerStopOutcome,
+  type WorkersSnapshotOmitted,
   type WorkersSnapshotWire,
   type WorkersSnapshotWireRow,
   capProcJobsSnapshotJobs,
@@ -153,12 +198,15 @@ import {
   RUNTIME_LIMIT_RESET_CLAUDE_RELAY_BUDGET_MS,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET,
   DAEMON_CAPABILITY_RUNTIME_UPGRADE,
+  DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK,
   DAEMON_CAPABILITY_RUNTIME_INSTALL,
   DAEMON_CAPABILITY_RUNTIME_PREFLIGHT,
   RUNTIME_PREFLIGHT_RELAY_BUDGET_MS,
   runtimeAccountUsageReadableWith,
+  runtimeAccountUsageAutoRefreshableWith,
   DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET_CLAUDE_KINDS,
   normalizeActivityDetailKind,
+  parseActivityReasoningEffort,
   parseActivityServiceTier,
   parseTraceparent,
   runtimeConfigForLaunch,
@@ -168,6 +216,7 @@ import {
   setClockTimeout,
   type ActiveSpan,
   type AgentMessage,
+  type AgentStartActiveWorkbench,
   type AgentStartOpenTasks,
   type AgentStartWorkerEndReport,
   type MentionDeliveryIdentitySnapshot,
@@ -188,7 +237,11 @@ import {
   CONTINUATIONS_PILOT_FEATURE_FLAG_KEY,
   INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
   HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+  OPEN_TOOL_CAP_FEATURE_FLAG_KEY,
   WORKER_V1_FEATURE_FLAG_KEY,
+  AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY,
+  agentScreenByteLength,
+  safeParseAgentScreenMessage,
   AGENT_CONTEXT_VIEW_FEATURE_FLAG_KEY,
   AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY,
   AGENT_CONTEXT_VIEW_AVAILABILITY_TYPE,
@@ -217,6 +270,7 @@ import {
   type AgentActivityDetailKind,
   type AgentActivityKind,
   type AgentRuntimeErrorState,
+  type AgentDeliveryHoldReleaseCause,
   boundedRuntimeErrorDetail,
   GENERIC_RUNTIME_ERROR_MESSAGE,
   isRuntimeErrorDetailActivity,
@@ -252,6 +306,7 @@ import {
   type ToolStuckActivityDiagnostic,
   type CredentialHoldActivityDiagnostic,
   type DeliveryHoldActivityDiagnostic,
+  type DeliveryHoldLogEvent,
   DAEMON_CAPABILITY_DELIVERY_HOLD_V1,
   DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1,
   AGENT_DELIVERY_PENDING_LAPSE_MS,
@@ -278,6 +333,11 @@ import {
   AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY,
   AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY,
   AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY,
+  AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY,
+  AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY,
+  AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY,
+  AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY,
   MODEL_SEEN_MAX_ITEMS_PER_REPORT,
   MACHINE_DUPLICATE_CONNECTION_CLOSE_CODE,
   MACHINE_DUPLICATE_CONNECTION_CLOSE_REASON,
@@ -315,6 +375,8 @@ import { applyAgentModelSeen as applyAgentModelSeenToReadPosition, applyAgentMod
 import { TurnEndUnreadSnapshots, snapshotForUnreadSummary, type UnreadSummarySnapshotTargets } from "./turnEndUnreadSnapshot";
 import { owedReadBacklogTargets, settleUnowedReadBacklog, type UnowedReadBacklogTarget } from "./unowedReadBacklog";
 import { getDb } from "../db/index";
+import { notifyLatePreviewReader } from "./messageChangeNotices";
+import { recordMessagePreviewReceipts } from "./messagePreviewReceipts";
 import { AgentMigrationSourceArchiveError } from "./agentMigrationSourceArchive";
 import { composeReminderSnapshot } from "../apps/reminder/snapshotComposition";
 import { resolveBuiltInMachineMessageDispatch } from "../registry.manifest";
@@ -360,8 +422,10 @@ import { stampFocus, withoutFocusDecided, withoutFocusTags } from "./agentFocusD
 import { listModelLimitsAgents, parseAgentModelLimitsFrame, recordAgentModelLimitsReport } from "./agentModelLimitsService";
 import * as machineService from "./machineService";
 import { computerVersionFloor as sharedComputerVersionFloor } from "./computerVersionFloorService";
-import { daemonInstanceIdProblem, isWellFormedDaemonInstanceId, preReadyFrameDisposition, preReadyFrameTypeLabel } from "./readyAdmission";
+import { isWellFormedDaemonInstanceId, preReadyFrameDisposition, preReadyFrameTypeLabel, readyInstanceIdAdmission } from "./readyAdmission";
+import { machineScopeAttestationFrameResult, machineScopeAttestationRateLimitedResult } from "./machineScopeAttestation";
 import { forgetMachineConnectVersionRefusal, machineConnectFingerprintOf, rememberMachineConnectVersionRefusal } from "./machineConnectRateLimit";
+import { ParkedRefusedConnections, type ParkableSocket } from "./parkedRefusedConnections";
 import * as computerHostIdentityService from "./computerHostIdentityService";
 import { isHostIdHash } from "./computerHostIdentityService";
 import * as channelService from "./channelService";
@@ -395,12 +459,22 @@ import { agentIdHashAttrs, launchIdHashAttrs } from "../tracing/traceIdentity";
 import { modelSeenItemTraceAttrs } from "../tracing/modelSeenTrace";
 import { reminderAppActiveForServerStrict } from "./reminderAppGate";
 import { AgentTypingRegistry, parseAgentSendIntentFrame, type AgentSendIntentOutcome, type AgentTypingTargetPreview } from "./agentTypingService";
+import {
+  ackAgentFailedTurnRetryStarted,
+  clearFailedTurnsByClassesForAgent,
+  clearFailedTurnsForConversation,
+  clearFailedTurnsForDeliveredAgentMessage,
+  markFailedTurnBlockerCleared,
+  parseAgentRetryTurnStartedFrame,
+  parseAgentTurnFailedFrame,
+  recordAgentFailedTurn,
+} from "./agentFailedTurnService";
 import { previewAgentPostTarget } from "../routes/agentWritableTarget";
 import { previewAgentTaskReplyTarget } from "./agentTypingTaskTarget";
 import { agentProgressAtMs } from "./agentProgressMarks";
 import { RepeatedWakeGuard, type RepeatedWakeTrip } from "./agentRepeatedWakeGuard";
 import { claimAgentWaitNotice, claimRepeatedWakeNotice, releaseAgentWaitNotice, claimWakeLoopParkedAgentNotice, releaseWakeLoopParkedAgentNotice, clearRepeatedWakeExclusion, repeatedWakeExclusion, setRepeatedWakeExclusion } from "./agentRepeatedWakeStore";
-import { AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, GROK_WINDOWS_OAR_FEATURE_FLAG_KEY, OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY, READY_WAKE_LOST_DELIVERIES_FEATURE_FLAG_KEY, RUNNER_CREDENTIAL_RECONCILE_FEATURE_FLAG_KEY, agentRuntimeOarDisabled, agentRuntimeOarFeatureFlagKey, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, evaluateFeatureFlag, evaluateFeatureFlags, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, SILENT_TURN_END_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, type AgentRuntimeOarFeatureFlagKey } from "./featureFlagService";
+import { AGENT_REPEATED_WAKE_GUARD_FEATURE_FLAG_KEY, FAILED_TURN_NOTICE_FEATURE_FLAG_KEY, GROK_WINDOWS_OAR_FEATURE_FLAG_KEY, OPENCODE_WINDOWS_OAR_FEATURE_FLAG_KEY, READY_WAKE_LOST_DELIVERIES_FEATURE_FLAG_KEY, RUNNER_CREDENTIAL_RECONCILE_FEATURE_FLAG_KEY, agentRuntimeOarDisabled, agentRuntimeOarFeatureFlagKey, DM_REPLY_PLACEMENT_FEATURE_FLAG_KEY, evaluateFeatureFlag, evaluateFeatureFlags, evaluateServerFlagCached, PASSIVE_AX_FEATURE_FLAG_KEY, REMINDER_APP_FEATURE_FLAG_KEY, WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY, WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY, TURN_END_COMPACTION_FEATURE_FLAG_KEY, SILENT_TURN_END_FEATURE_FLAG_KEY, TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY, WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY, VAULT_APP_FEATURE_FLAG_KEY, type AgentRuntimeOarFeatureFlagKey } from "./featureFlagService";
 import { runtimeAccountUsageCacheService } from "./runtimeAccountUsageCacheService";
 import { procJobsCacheService } from "./procJobsCacheService";
 import { readWorkerHoldingsRecord, workersCacheService, writeWorkerHoldingsRecord, type StoredWorkersSnapshot, type WorkerHoldingsRecord } from "./workersCacheService";
@@ -410,6 +484,7 @@ import { agentsOfChannelTree, agentsOfMessageConversation, ingestWorkerEvents, l
 import { planWorkerEndedRecord, planWorkerUndelegatedRecord, publishWorkerEndedRecord, writeWorkerEndedRecord } from "./workerEndedRecord";
 import { CONVERSATION_WORKER_STATE_TTL_SECONDS, agentConversationStateKey, deriveConversationStates, diffConversationStates, noneState, type DerivedConversationState, type WorkerConversationTarget } from "./workerConversationState";
 import { RunningWorkersPresence } from "./runningWorkersPresence";
+import { MachineIndexedAgentCache } from "./machineIndexedAgentCache";
 import { computerChecksCacheService } from "./computerChecksCacheService";
 import { runtimeAuthService } from "./runtimeAuthService";
 import { openAfterReplicaHop, sealForReplicaHop, type ReplicaHopRefusal } from "./runtimeAuthReplicaSeal";
@@ -450,18 +525,25 @@ import {
 } from "./legacyAgentLifecycleAdapter";
 import { normalizeDeliveryConsumptionActivityDiagnostic } from "./deliveryConsumptionActivityDiagnostic";
 import {
+  deliveryHoldActivityOf,
+  deliveryHoldDescription,
+  decodeAgentDeliveryHold,
   deliveryHoldForMachine,
+  encodeAgentDeliveryHold,
   isDeliveryHoldTrialDue,
+  isNewDeliveryHold,
   updateAgentDeliveryHold,
   type AgentDeliveryHold,
+  type AgentDeliveryHoldRecord,
   type AgentDeliveryHoldStore,
+  type AgentDeliveryHoldWrite,
 } from "./agentDeliveryHold";
+import { deliveryHoldReasonText } from "./deliveryHoldActivityText";
 import { DEFAULT_WAKE_CRASH_LOOP_RULES, PAUSE_RETRY_BASE_MS, PAUSE_RETRY_MAX_MS, PAUSE_RETRY_START_FAILURE_REASONS, WakeCrashLoopBreaker, type WakeCrashLoopExit, type WakeCrashLoopStartRecord } from "./wakeCrashLoopBreaker";
 import { postAgentActionRequiredNotice } from "./agentActionRequiredNoticeService";
 import {
   DELIVERY_HOLD_OWNER_NOTICE_SWEEP_MS,
   DeliveryHoldOwnerNotices,
-  deliveryHoldEpisodeKey,
   type DeliveryHoldEpisode,
   type DeliveryHoldNoticeFacts,
   type DeliveryHoldObservation,
@@ -475,6 +557,7 @@ import { readinessNoticeKey, readinessNoticePlan, releaseReadinessNotices, store
 import { notifyModelUnavailableAfterCatalogUpdate } from "./modelUnavailableOwnerNotice";
 import { runtimeHasClosedModelCatalog } from "@botiverse/raft-shared";
 import { postAutomaticWakePausedNotice } from "./automaticWakePausedNotice";
+import { readAgentActiveWorkbenchWithTimeout } from "./agentActiveWorkbench";
 import { listAgentResumeOpenTasks } from "./agentResumeOpenTasks";
 import { normalizeExternalSubagentMarker } from "./externalSubagentMarker";
 import { normalizeSpawnFailureActivityDiagnostic } from "./spawnFailureActivityDiagnostic";
@@ -574,8 +657,12 @@ import {
   fingerprintAgentRuntimeError,
   publishExternalWakeSignal,
   publishAgentTypingPosted,
+  publishAgentDeliveryHoldChange,
+  type AgentDeliveryHoldChangeSignal,
   type AgentTypingPostedSignal,
   type MachineCommandRouteResult,
+  type MachineConnectionDropOptions,
+  type MachineConnectionDropReason,
   type RoutedInboxDeliveryOptions,
   type RoutedInboxDeliveryReceipt,
   type RoutedInboxDeliveryReceiptResult,
@@ -619,7 +706,12 @@ import {
   machineOwnerRefreshTotal,
   machineDuplicateConnectionsTotal,
   machineDuplicateConnectionActionsTotal,
+  longConnectionsByIngress,
+  disconnectProjectionQueueDepth,
+  disconnectProjectionWaitSeconds,
+  disconnectProjectionDroppedTotal,
 } from "../metrics";
+import type { IngressMetricLabels } from "../lib/requestIngress";
 import type { ComputerSourceFact } from "./computerBroadcastPolicyService";
 import { enabledFirstPartyAppIdsStrict } from "./firstPartyAppFlags";
 import {
@@ -633,14 +725,57 @@ import {
   builtInCatalogSelection,
   type BuiltInModelCatalogValidation,
 } from "./builtinModelCatalogCompatibility";
+import { planReadyInventoryOnly, readyReconcileFingerprint } from "./readyInventoryOnly";
 
 export type MachineConnectionPrincipalKind = "computer" | "legacy_machine" | "unknown";
+
+/** Lets a ready's held frames go (idempotent); `rearm` restarts its leak guard. */
+type ReadyFramesRelease = (() => void) & { rearm?: () => void };
+
+/** A replica's copy of an agent's delivery hold record (AgentOrchestrator.deliveryHoldsHere). */
+interface DeliveryHoldCopy {
+  /** The machine the entry is about (the agent's, connected here). */
+  machineId: string;
+  hold: AgentDeliveryHold | null;
+  /** The record's version (0: none stored). */
+  version: number;
+  atMs: number;
+}
+
+/** #proj-raft-computer:#188: one full ready's reconcile, until it settled (MachineConnection.readyReconcileSettle). */
+interface ReadyReconcileSettle {
+  readonly seq: number;
+  readonly settled: Promise<"settled" | "connection_gone">;
+  /** Idempotent: only the first call counts. */
+  settle(outcome: "settled" | "connection_gone"): void;
+}
+
+/**
+ * The serialized parts of a heartbeat's replica meta write for one
+ * connection, with the connection field values they were made from
+ * (AgentOrchestrator.heartbeatMachineMeta).
+ */
+interface HeartbeatMachineMetaParts {
+  runtimeVersionsRef: MachineConnection["runtimeVersions"];
+  runtimeCapabilitiesRef: MachineConnection["runtimeCapabilities"];
+  migrationTransportRef: MachineConnection["migrationTransport"];
+  capabilitiesRef: MachineConnection["capabilities"];
+  connectionEpochId: MachineConnection["connectionEpochId"];
+  replicaGeneration: MachineConnection["replicaGeneration"];
+  runtimeDetectionRef: MachineConnection["runtimeDetection"];
+  runtimeVersions: string;
+  runtimeCapabilities: string | null;
+  migrationTransport: ReturnType<typeof machineMetaFromMigrationTransport>;
+  probe: ReturnType<AgentOrchestrator["probeCarrierMetaFields"]>;
+}
 
 interface MachineConnection {
   ws: WebSocket;
   machineId: string;
   serverId: string;
   principalKind: MachineConnectionPrincipalKind;
+  /** A Computer connection's key (computerApiKeyFingerprint); null when unknown (closed by any in-place rotation). */
+  computerKeyFingerprint?: string | null;
   connectionEpochId: string;
   replicaGeneration: string | null;
   heartbeatTimer: unknown | null;
@@ -656,6 +791,19 @@ interface MachineConnection {
   computerChecksCheckedAtMs?: number;
   /** This connection's `computer:checks:report`s, handled one at a time in arrival order. */
   computerChecksIngest?: Promise<unknown>;
+  /** This connection's `machine:runtime_auth:status` reports, handled one at a time in arrival order. */
+  runtimeAuthStatusIngest?: Promise<unknown>;
+  /**
+   * Reconnect admission on: set from the moment a `ready` is handled until
+   * its reconcile's per-agent pass is over (including its wait for a slot,
+   * up to 60 s). The connection's later frames (but pongs) wait for it, so
+   * none is applied before that ready's snapshot is (holdMachineFramesForReadySlot).
+   */
+  readySlotWait?: Promise<void>;
+  // #188 (connectEdgeHold.ts): admission on, the connect-edge frames sent
+  // before this connection's ready, waiting for that ready's slot.
+  connectEdgeHold?: ConnectEdgeHold;
+  connectEdgeHoldGuard?: ReturnType<typeof setTimeout>;
   lastPong: number;
   lastIngressAt: number;
   // When this connection was accepted; SLI 4 failure outcomes are bucketed by
@@ -726,6 +874,11 @@ interface MachineConnection {
   migrationTransport: MachineMigrationTransportState | null;
   shutdownIntent: MachineShutdownIntent | null;
   traceContext?: MachineConnectTraceContext;
+  // slock_long_connections_by_ingress labels, decided once from the
+  // /daemon/connect upgrade request; counted while this is the machine's
+  // registered connection (setMachineConnection / deleteMachineConnection).
+  // Null (not counted) when registered without one, e.g. in tests.
+  ingressLabels?: IngressMetricLabels | null;
   // Managed-Computer bundle version (`@botiverse/raft-computer`), reported in
   // `ready` when this connection is a Computer; null for a raw daemon.
   computerVersion: string | null;
@@ -744,6 +897,19 @@ interface MachineConnection {
   // reconciles runner credentials (a later ready can miss a start's key
   // whose mint response is still on its way).
   runnerCredentialReconcileSeen?: boolean;
+  // #proj-raft-computer:#188 (readyInventoryOnly.ts): bumped by every ready
+  // that takes the full reconcile; the fingerprint of the newest one is kept
+  // only once it settled, so a ready queued for a slot, mid-reconcile, or
+  // after a reconcile that left work never sees one.
+  readyReconcileSeq?: number;
+  readyReconciledFingerprint?: string | null;
+  // The runtimes that settled reconcile ran with (null: unknown).
+  readyReconciledRuntimes?: readonly string[] | null;
+  // Reconnect admission on: the newest full reconcile while it is queued or
+  // running, until it settled (fingerprint stored or not), stopped, or the
+  // connection went. A detection round's inventory ready waits for it before
+  // deciding (waitForReadyReconcileSettle).
+  readyReconcileSettle?: ReadyReconcileSettle;
   // #149: set by this connection's first ready that passed the version floor.
   // `machine:ready-accepted` goes once both it and the replica registration
   // commit are in (either can land first); see emitMachineReadyAcceptedOnce.
@@ -753,9 +919,9 @@ interface MachineConnection {
   // Undefined (a connection built without registerMachine) is not held.
   readyAccepted?: boolean;
   readyAcceptedEmitted?: boolean;
-  // Ready admission (readyAdmission.ts, observe only): frame types off the
-  // pre-ready list already traced as `server.machine.frame.before_ready` on
-  // this connection (one trace per type; the counter counts every frame).
+  // Ready admission (readyAdmission.ts): frame types off the pre-ready list
+  // (dropped) already traced as `server.machine.frame.before_ready` on this
+  // connection (one trace per type; the counter counts every frame).
   preReadyFrameTypesTraced?: Set<string>;
   // Reconciler step 11d: the config revision re-sent to each agent on this
   // connection after a `ready` reported an older applied one. One re-send per
@@ -1198,32 +1364,24 @@ export function runtimeAccountUsageProvidersForRuntimes(runtimes: readonly strin
 }
 
 /**
- * Usage providers disabled under provider terms (#triage:#681): Antigravity
- * usage lookup would invoke `agy -p "/usage"`, which Raft does not run (neither
- * in the background nor on manual refresh).
- */
-export function runtimeAccountUsageDisabled(provider: RuntimeAccountUsageProvider): boolean {
-  return provider === "antigravity";
-}
-
-/**
  * The usage providers to poll on a Computer's scheduled refresh (#proj-runtime:#120):
- * only runtimes detected on the Computer, readable by its daemon, and currently
- * used by at least one non-deleted agent assigned to that Computer. Unused
- * runtimes are skipped in background polling; opening the Usage page still
- * reads them on demand (`POST .../refresh`).
- *
- * Terms-disabled providers (Antigravity, #triage:#681) are excluded.
+ * only runtimes detected on the Computer, auto-refreshable by its daemon
+ * (`runtimeAccountUsageAutoRefreshableWith`: older Computers on 1.25.19/1.48.0
+ * lack `DAEMON_CAPABILITY_RUNTIME_ACCOUNT_USAGE_ANTIGRAVITY_AUTO` and stay
+ * manual-only for Antigravity), and currently used by at least one non-deleted
+ * agent assigned to that Computer. Unused runtimes are skipped in background
+ * polling; opening the Usage page still reads them on demand (`POST .../refresh`).
  */
 export function runtimeAccountUsageProvidersForScheduledRefresh(
   detectedRuntimes: readonly string[],
   usedRuntimes: readonly string[],
   daemonCapabilities: Iterable<string>,
 ): RuntimeAccountUsageProvider[] {
-  const usedProviders = new Set(runtimeAccountUsageProvidersForRuntimes(usedRuntimes, daemonCapabilities));
+  const capabilities = [...daemonCapabilities];
+  const usedProviders = new Set(runtimeAccountUsageProvidersForRuntimes(usedRuntimes, capabilities));
   if (usedProviders.size === 0) return [];
-  return runtimeAccountUsageProvidersForRuntimes(detectedRuntimes, daemonCapabilities)
-    .filter((provider) => !runtimeAccountUsageDisabled(provider) && usedProviders.has(provider));
+  return runtimeAccountUsageProvidersForRuntimes(detectedRuntimes, capabilities)
+    .filter((provider) => runtimeAccountUsageAutoRefreshableWith(provider, capabilities) && usedProviders.has(provider));
 }
 
 export function runtimeAccountUsageIntervalMs(machineId: string): number {
@@ -1326,6 +1484,13 @@ function requireReplicaGeneration(generation: unknown): string {
 }
 const COMPUTER_LIFECYCLE_DISCONNECT_OBSERVATION_TIMEOUT_MS = 1000;
 const MACHINE_DISCONNECT_PROJECTION_GRACE_MS = 2000;
+/**
+ * At most this many disconnect projections run their body at once per task
+ * (SLOCK_DISCONNECT_PROJECTION_CONCURRENCY overrides). Each one takes several
+ * database round trips; without a cap a mass disconnect (thousands of
+ * Computers at once) fires them all together and takes every pool connection.
+ */
+const DISCONNECT_PROJECTION_DEFAULT_CONCURRENCY = 8;
 /** Fire the retry-once retry just after its hold ends, so the gate never sees it a tick early. */
 const START_FAILURE_RETRY_SLACK_MS = 250;
 /**
@@ -1406,7 +1571,9 @@ interface MachineDisconnectContext {
     | "legacy_machine_key_migrated"
     | "machine_credential_rotated"
     | "machine_credential_revoked"
-    | "computer_version_unsupported";
+    | "machine_computer_key_rotated"
+    | "computer_version_unsupported"
+    | "daemon_instance_id_invalid";
   closeCode?: number;
   closeReason?: string;
   errorMessage?: string;
@@ -1418,6 +1585,13 @@ const MACHINE_UNLINKED_CLOSE_REASON = "computer_machine_unlinked";
 const LEGACY_PRINCIPAL_FENCED_CLOSE_CODE = 4002;
 /** The machine's credential changed (rotated / revoked); the daemon reconnects and the handshake decides. */
 const MACHINE_CREDENTIAL_CHANGED_CLOSE_CODE = 4004;
+/**
+ * How long a Computer key rotation is remembered for a connection still
+ * registering (recentComputerKeyRotations): far above a handshake's verify to
+ * registration span. A daemon on the old key reconnecting later is refused by
+ * the handshake itself.
+ */
+const COMPUTER_KEY_ROTATION_RECHECK_MS = 60_000;
 const LEGACY_PRINCIPAL_FENCED_CLOSE_REASON = "legacy_machine_key_migrated";
 /**
  * A Computer below the built-in version floor (or reporting no version) is
@@ -1427,6 +1601,12 @@ const LEGACY_PRINCIPAL_FENCED_CLOSE_REASON = "legacy_machine_key_migrated";
  */
 const COMPUTER_VERSION_UNSUPPORTED_CLOSE_CODE = 4005;
 const COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON = "computer_version_unsupported";
+/**
+ * Ready admission (readyAdmission.ts): a supported version whose ready names
+ * no valid daemon instance is refused the same way (4005, the handshake's
+ * version-refusal short-circuit), with its own close reason.
+ */
+const DAEMON_INSTANCE_ID_INVALID_CLOSE_REASON = "daemon_instance_id_invalid";
 // Task #374: 4003, shared with the daemon, which picks its backoff from the reason.
 const DUPLICATE_MACHINE_CONNECTION_CLOSE_CODE = MACHINE_DUPLICATE_CONNECTION_CLOSE_CODE;
 
@@ -1452,6 +1632,8 @@ interface PendingMachineDisconnectProjection {
   replicaGeneration: string | null;
   context: MachineDisconnectContext;
   timer: unknown;
+  /** Set once the projection is queued for a slot; a second caller awaits the same run. */
+  projection?: Promise<void>;
 }
 
 interface PendingAgentSkillsListRequest {
@@ -1837,7 +2019,6 @@ interface CachedAgentState {
   expectedLaunchId: string | null;
   launchGuardMode: "legacy" | "guarded";
   serverId: string;
-  /** Set for a personal assistant: its events reach only this user (agentEventRoom). */
   assistantOwnerUserId: string | null;
   name: string;
   displayName: string | null;
@@ -1934,16 +2115,10 @@ type ActivitySnapshot = {
    * daemon's typed reason, passed through unchanged; any other write drops it.
    */
   credentialHold?: CredentialHoldActivityDiagnostic;
-  /**
-   * The daemon holds the agent's deliveries, whatever the detail kind. Only
-   * a daemon with DAEMON_CAPABILITY_DELIVERY_HOLD_V1 sets it: each of its
-   * frames decides (its carrier, or none). A server-authored write keeps it,
-   * except one that takes the agent offline (the daemon's next frame states
-   * it again). Never set from an older daemon: its `credentialHold` stays.
-   */
-  deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** Live service tier reported by the agent's session (`default`, `priority`, `fast`, etc.). */
   serviceTier?: string;
+  /** Live applied reasoning effort reported by the agent's session (`medium`, `high`, etc.). */
+  appliedReasoningEffort?: string;
 };
 
 type ActivityClockSnapshot = {
@@ -1967,10 +2142,15 @@ type VisibleActivity = {
   toolStuck?: ToolStuckActivityDiagnostic;
   /** Reconciler step 4b: the held notice's typed reason, when the served snapshot is an idle frame showing it. */
   credentialHold?: CredentialHoldActivityDiagnostic;
-  /** The daemon holds the agent's deliveries, whatever the served detail kind. */
+  /**
+   * The agent's delivery hold record (agentDeliveryHold.ts), whatever the
+   * served detail kind: the only source of it (never the activity snapshot).
+   */
   deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** Live service tier reported by the agent's session (`default`, `priority`, `fast`, etc.). */
   serviceTier?: string;
+  /** Live applied reasoning effort reported by the agent's session (`medium`, `high`, etc.). */
+  appliedReasoningEffort?: string;
 };
 
 type MachineReachability = "local" | "remote" | "offline" | "none" | "external-reported";
@@ -1984,13 +2164,13 @@ type MachineReachability = "local" | "remote" | "offline" | "none" | "external-r
  */
 function snapshotTypedCarriers(snapshot: ActivitySnapshot): ActivityTypedCarriers | undefined {
   const kindCarrier = kindTypedCarrier(snapshot);
-  // task #25 / delivery hold / live serviceTier: not tied to a detail kind; ride along with any of them.
-  if (!snapshot.toolStuck && !snapshot.deliveryHold && !snapshot.serviceTier) return kindCarrier;
+  // task #25 / live serviceTier / live appliedReasoningEffort: not tied to a detail kind; ride along with any of them.
+  if (!snapshot.toolStuck && !snapshot.serviceTier && !snapshot.appliedReasoningEffort) return kindCarrier;
   return {
     ...kindCarrier,
     ...(snapshot.toolStuck ? { toolStuck: snapshot.toolStuck } : {}),
-    ...(snapshot.deliveryHold ? { deliveryHold: snapshot.deliveryHold } : {}),
     ...(snapshot.serviceTier ? { serviceTier: snapshot.serviceTier } : {}),
+    ...(snapshot.appliedReasoningEffort ? { appliedReasoningEffort: snapshot.appliedReasoningEffort } : {}),
   };
 }
 
@@ -2024,8 +2204,8 @@ function activitySnapshotFromPersisted(persisted: PersistedAgentActivity | null)
     ...(carriers?.spawnFailure ? { spawnFailure: carriers.spawnFailure } : {}),
     ...(carriers?.toolStuck ? { toolStuck: carriers.toolStuck } : {}),
     ...(carriers?.credentialHold ? { credentialHold: carriers.credentialHold } : {}),
-    ...(carriers?.deliveryHold ? { deliveryHold: carriers.deliveryHold } : {}),
     ...(carriers?.serviceTier ? { serviceTier: carriers.serviceTier } : {}),
+    ...(carriers?.appliedReasoningEffort ? { appliedReasoningEffort: carriers.appliedReasoningEffort } : {}),
   };
 }
 
@@ -2045,6 +2225,23 @@ type ActivityReadPrefetch = {
   runtimeError: Map<string, AgentRuntimeErrorMirror | null>;
   replicaOwner: Map<string, string | null>;
   latestHint: Map<string, PersistedAgentActivityHint | null>;
+  /** The stored delivery hold records (shownDeliveryHold, the wake gate). */
+  deliveryHold: Map<string, AgentDeliveryHoldRecord | null>;
+};
+
+/**
+ * A coarse live reading of one running agent (readLiveActivities): `busy` =
+ * a live snapshot says working / thinking (starting included), `idle` = a live
+ * snapshot says online and its Computer is reachable, `unknown` = anything
+ * else, including a failed or timed-out read. Never derived from history.
+ */
+export type LiveActivityReading = "busy" | "idle" | "unknown";
+
+/** One agent to read live: its row's machine and stored runtime error. */
+export type LiveActivityTarget = {
+  id: string;
+  machineId: string | null;
+  lastRuntimeError?: AgentRuntimeErrorState | null;
 };
 
 /**
@@ -2384,6 +2581,12 @@ type ActivityBroadcastArbitrationInput = {
   observationClass: LifecycleObservationClass;
   signalSite: LifecycleShadowSignalSite;
   planKind?: AgentLifecycleEventType;
+  /**
+   * A server-synthesized write (ready_online, #triage:#749): the state keeps
+   * the observed clock it had (0 when nothing was observed), so this write's
+   * own time never becomes the clock a daemon frame is compared against.
+   */
+  keepsObservedClock?: true;
 };
 
 interface ActivityHintResolutionApplyContext {
@@ -2596,6 +2799,13 @@ interface DirectDeliveryContext {
 /**
  * Options for `agentOrchestrator.deliverMessage`.
  */
+/** A server-owned inbox-only event may be offered to an existing turn. A
+ * rejected offer stays in its durable inbox item; it never starts a turn. */
+function isCurrentTurnOnlyNotice(message: AgentMessage): boolean {
+  const event = message.third_party_event;
+  return !!event?.system_app && event.payload?.currentTurnOnly === true;
+}
+
 export interface DeliverMessageOptions {
   /** Skip the replayable inbox; ws-send only. See `DirectDeliveryContext.transient`. */
   transient?: boolean;
@@ -2872,6 +3082,11 @@ const DAEMON_INGRESS_RATE_LIMITED_MESSAGE_TYPES = new Set<MachineToServerMessage
   // A daemon asks at most once per (re)connect and per change burst; a drop
   // only leaves its agents on the values they have until the next change.
   "server:features:request",
+  // #431: a flood guard per machine on this replica only (the HTTP route has
+  // no rate limit of its own). A dropped request is answered `use_http`
+  // (rate_limited) at once, so the daemon asks over HTTP without waiting out
+  // its socket timeout, and the socket never refuses what HTTP would sign.
+  "machine:scope_attestation:request",
   // #68: sent on connect and on change only; each may store and notify, so
   // a flood is dropped (DAEMON_INGRESS_TYPE_MAX_EVENTS). A dropped report is
   // superseded by the next one (its full snapshot, a higher seq).
@@ -2879,11 +3094,14 @@ const DAEMON_INGRESS_RATE_LIMITED_MESSAGE_TYPES = new Set<MachineToServerMessage
   // One per abnormal process end, each a bounded write (at most 100 ids): a
   // flood from a machine is dropped instead of reaching the database.
   "agent:inbox:dropped_app_events",
+  "agent:inbox:previews_shown",
 ]);
 
 /** Per-type budgets below the default, for message types that are rare by design. */
 const DAEMON_INGRESS_TYPE_MAX_EVENTS: Partial<Record<MachineToServerMessage["type"], number>> = {
   "machine:runtime_readiness": 20,
+  // A pass uploads a handful of bundles; feedback adds a few.
+  "machine:scope_attestation:request": 100,
 };
 
 type DaemonIngressRateLimitWindow = {
@@ -3690,12 +3908,81 @@ function agentDeliverySegmentLabels(pending: PendingAgentDeliveryAck): {
 /** Rejection message of `deleteMachineWorkspaceDir` when the Computer has not answered yet. */
 const WORKSPACE_DELETE_TIMED_OUT = "Delete timed out";
 
+/** Emitted with `{ agentId, machineId }` when a Computer's daemon reports an agent's runtime up (`agent:runtime:ready`). */
+export const AGENT_RUNTIME_READY_EVENT = "agent:runtime_ready";
+
+/**
+ * The server-scoped flag `resolveMachineRuntimeAvailability` reads
+ * (`agent_runtime_oar_cursor`), evaluated at most once per serverId for the
+ * reader's lifetime (#proj-deploy:#64: the machine list read it once per
+ * machine). Lazy: read only when some machine needs it. A failed read is off
+ * (with one warning), and shared. Request-scoped: create one per request so a
+ * flag change is seen by the next request.
+ */
+export type MachineRuntimeFlagReader = {
+  cursorOarFlagEnabled(serverId: string): Promise<boolean>;
+};
+
+export function createMachineRuntimeFlagReader(): MachineRuntimeFlagReader {
+  const cursorOar = new Map<string, Promise<boolean>>();
+  return {
+    cursorOarFlagEnabled(serverId) {
+      let answer = cursorOar.get(serverId);
+      if (!answer) {
+        answer = (async () => {
+          const key = agentRuntimeOarFeatureFlagKey("cursor");
+          if (!key) return false;
+          try {
+            const [result] = await evaluateFeatureFlags([{ key, serverId }]);
+            return result?.enabled === true;
+          } catch (error) {
+            console.warn("[AgentOrchestrator] cursor OAR availability flag evaluation failed; leaving off", error);
+            return false;
+          }
+        })();
+        cursorOar.set(serverId, answer);
+      }
+      return answer;
+    },
+  };
+}
+
 export class AgentOrchestrator extends EventEmitter {
   private io: SocketServer | null = null;
   /** #wg-rbac:#57: who may read an agent's runtime error text, per agent, briefly cached. */
   static readonly RUNTIME_ERROR_VIEWER_CACHE_TTL_MS = 30_000;
   private static readonly RUNTIME_ERROR_VIEWER_CACHE_MAX = 10_000;
   private readonly runtimeErrorViewerCache = new Map<string, { userIds: string[]; readAtMs: number }>();
+  /**
+   * #proj-deploy:#64: agents seen through no active joint channel, per agent
+   * and source server, briefly remembered. Every activity change asked the
+   * database for the agent's joint projection rooms, one query per change, and
+   * almost every agent has none: in reconnect waves these lookups were the most
+   * frequent slow pool checkout. Only an empty answer is remembered, so a
+   * disconnected joint channel stops getting presence with the next lookup; a newly joined
+   * one may miss presence pushes for up to the TTL, which the realtime contract
+   * allows (best-effort, CC-006; clients converge by pull).
+   */
+  static readonly JOINT_ACTIVITY_NO_PROJECTION_CACHE_TTL_MS = 30_000;
+  private static readonly JOINT_ACTIVITY_NO_PROJECTION_CACHE_MAX = 50_000;
+  private readonly jointActivityNoProjectionUntil = new Map<string, number>();
+  /**
+   * Lookups in flight, shared by concurrent activity changes of the same agent.
+   * A change that joins a lookup started just before a joint disconnect may
+   * still reach that sibling room once: the window is one query's latency.
+   */
+  private readonly jointActivityProjectionLookups = new Map<string, Promise<string[]>>();
+  /**
+   * Whether a source server has any active joint projection, per server, for
+   * JOINT_ACTIVITY_NO_PROJECTION_CACHE_TTL_MS. A server with none answers every
+   * agent's lookup with [] without asking per agent: the per-agent cache above
+   * misses on each agent's first change, and in a reconnect wave that first change is
+   * nearly the only one (~1 lookup per agent per wave on staging, #proj-deploy:#64).
+   * Both answers are remembered; a server that gains its first joint channel may
+   * miss presence pushes for up to the TTL (best-effort, CC-006), as above.
+   */
+  private readonly jointActivityServerHasProjection = new Map<string, { has: boolean; until: number }>();
+  private readonly jointActivityServerLookups = new Map<string, Promise<boolean>>();
   /** The coarse agent state for capable clients (agentActivityStateFanout.ts). */
   protected readonly agentActivityStateFanout = new AgentActivityStateFanout(
     (room, payload) => {
@@ -3723,6 +4010,27 @@ export class AgentOrchestrator extends EventEmitter {
   /** Computer connections held by this process; read by the per-task load sample. */
   get machineConnectionCount(): number {
     return this.machineConnections.size;
+  }
+  /**
+   * The only writers of machineConnections, so slock_long_connections_by_ingress
+   * follows it exactly: a connection is counted while it is the machine's
+   * entry, once, with the labels it registered with. Setting over another
+   * connection (a replacement that skipped clearMachineConnection) uncounts it.
+   */
+  private setMachineConnection(machineId: string, conn: MachineConnection): void {
+    const previous = this.machineConnections.get(machineId);
+    if (previous === conn) return;
+    this.machineConnections.set(machineId, conn);
+    if (previous) this.forgetDeliveryHoldsHere(machineId);
+    if (previous?.ingressLabels) longConnectionsByIngress.labels({ kind: "computer", ...previous.ingressLabels }).dec();
+    if (conn.ingressLabels) longConnectionsByIngress.labels({ kind: "computer", ...conn.ingressLabels }).inc();
+  }
+  private deleteMachineConnection(machineId: string): void {
+    const previous = this.machineConnections.get(machineId);
+    if (!previous) return;
+    this.machineConnections.delete(machineId);
+    this.forgetDeliveryHoldsHere(machineId);
+    if (previous.ingressLabels) longConnectionsByIngress.labels({ kind: "computer", ...previous.ingressLabels }).dec();
   }
   private machineCatalogAuthority = new MachineCatalogAuthority((machineId) => {
     const conn = this.machineConnections.get(machineId);
@@ -3860,16 +4168,12 @@ export class AgentOrchestrator extends EventEmitter {
    * a fresh idle frame always decides and the latest frame is the state.
    */
   private pendingCredentialHold = new Map<string, CredentialHoldActivityDiagnostic | null>();
-  /**
-   * The delivery hold a DAEMON_CAPABILITY_DELIVERY_HOLD_V1 daemon's frame
-   * states (null: none), taken by its snapshot write. Absent for an older
-   * daemon's frame and for a server-authored write: the current hold stays.
-   */
-  private pendingDeliveryHold = new Map<string, DeliveryHoldActivityDiagnostic | null>();
   /** Live service tier stated by the daemon frame being ingested (null: omitted/cleared). */
   private pendingServiceTier = new Map<string, string | null>();
+  private pendingAppliedReasoningEffort = new Map<string, string | null>();
   private activityDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private agentStateCache = new Map<string, CachedAgentState>();
+  /** Indexed by machine: the heartbeat nudge scan visits only the pinging machine's agents. */
+  private agentStateCache = new MachineIndexedAgentCache<CachedAgentState>();
   private resetInProgress = new Map<string, "restart" | "session" | "full">();
   /**
    * A person's reset watching for the daemon to report its stopped launch
@@ -3883,6 +4187,8 @@ export class AgentOrchestrator extends EventEmitter {
   private lastReadyOnlineBroadcastAt = new Map<string, number>();
   private lifecycleEventsByAgent = new Map<string, AgentLifecycleRingBuffer>();
   private staleActivityTimer: unknown | null = null;
+  /** Stopped at ECS drain start so a draining replica stops running global DB sweeps (#proj-deploy:#71). */
+  private globalSweepsStopped = false;
   /** task #365: per-replica retry sweep for wakes refused by the spawn-error backoff (only while RFC 071 is enabled). */
   private spawnErrorRetryTimer: unknown | null = null;
   private spawnErrorRetrySweepRunning = false;
@@ -3953,6 +4259,17 @@ export class AgentOrchestrator extends EventEmitter {
   /** RFC 069 §8: last applied sequenced status per agent. */
   private sequencedStatusVersions = new Map<string, SequencedStatusVersion>();
   private runtimeProfileHeartbeatNudgeSentAt = new Map<string, number>();
+  /** Read once at construction (SLOCK_DISABLE_MIGRATION_NUDGE_PIGGYBACK), not per pong. */
+  private readonly runtimeProfileHeartbeatNudgeDisabled: boolean;
+  /** Read once at construction (SLOCK_MIGRATION_NUDGE_PIGGYBACK_COOLDOWN_MS), not per pong. */
+  private readonly runtimeProfileHeartbeatNudgeCooldownMs: number;
+  /**
+   * Per connection: the serialized parts of the heartbeat's replica meta
+   * write, kept until one of the connection fields they are made from is
+   * replaced (heartbeatMachineMeta). Those fields are always replaced, never
+   * mutated in place.
+   */
+  private heartbeatMachineMetaCache = new WeakMap<MachineConnection, HeartbeatMachineMetaParts>();
   /**
    * #proj-runtime:#80: queued idle-safe fallback restarts for active agents on
    * older Computers lacking `agent:config-push-v1` whose config changed mid-turn.
@@ -3971,6 +4288,8 @@ export class AgentOrchestrator extends EventEmitter {
    * below it; a dead agent's reads still fall back to online.
    */
   private static ACTIVITY_READ_STALE_SEC = 150;
+  /** readLiveActivities: how long the batched Redis read may take before remote agents read unknown. */
+  private static LIVE_ACTIVITY_READ_DEADLINE_MS = 1_000;
   /**
    * Soft timeout for an `agent:activity_probe` round-trip. If the
    * daemon doesn't respond within this window, the sweep falls back
@@ -3986,6 +4305,21 @@ export class AgentOrchestrator extends EventEmitter {
   private static RUNTIME_PROFILE_MIGRATION_MAX_NUDGES = 3;
   private static RUNTIME_PROFILE_HEARTBEAT_NUDGE_COOLDOWN_MS = 24 * 60 * 60_000;
   private static MACHINE_HEARTBEAT_TIMEOUT_MS = 60_000;
+  /**
+   * Pongs (one per Computer every 30 s) mark the machine; one batched UPDATE
+   * per replica every this many ms writes `last_heartbeat` (#proj-deploy:#64).
+   * `last_heartbeat` is then at most 30 s + 5 s old for a connected Computer;
+   * its readers call a Computer offline after 90 s (reminder arming, app
+   * projection) or 120 s (migration start).
+   */
+  static MACHINE_HEARTBEAT_FLUSH_INTERVAL_MS = 5_000;
+  /** At most this many machine ids per UPDATE. */
+  private static MACHINE_HEARTBEAT_FLUSH_BATCH = 500;
+  private readonly pendingMachineHeartbeats = new Set<string>();
+  private machineHeartbeatFlushTimer: unknown | null = null;
+  private machineHeartbeatFlushInFlight: Promise<void> | null = null;
+  /** Machine heartbeat / pong spans: ~6M each per day in production; trace 1 in N of the healthy ones (#proj-deploy:#70). */
+  static ROUTINE_MACHINE_SPAN_SAMPLE_EVERY = 20;
   // Task #1295: ack-timeout re-sends back off (5, 10, 20, then every 40 s) and
   // give up by age, not by count. A fixed 5 s re-send fed a backlogged daemon
   // one more copy per delivery every 5 s (10-15: 53 give-ups were late acks).
@@ -4076,6 +4410,11 @@ export class AgentOrchestrator extends EventEmitter {
   private readonly daemonIngressRateLimitMaxEventsPerMachine: number;
   private readonly daemonIngressRateLimitDisabled: boolean;
   private readonly machineWsPingIntervalMs: number;
+  /** Disconnect projection cap (see DISCONNECT_PROJECTION_DEFAULT_CONCURRENCY). */
+  private readonly disconnectProjectionConcurrency: number;
+  private disconnectProjectionsRunning = 0;
+  /** FIFO: each entry hands its slot to the next waiting projection. */
+  private readonly disconnectProjectionWaiters: Array<() => void> = [];
 
   constructor(
     private readonly replicaStateStore: ReplicaStateStore = redisReplicaStateStore,
@@ -4098,9 +4437,18 @@ export class AgentOrchestrator extends EventEmitter {
       AgentOrchestrator.DAEMON_INGRESS_RATE_LIMIT_DEFAULT_MAX_EVENTS_PER_MACHINE,
     );
     this.daemonIngressRateLimitDisabled = readBooleanEnv("SLOCK_DISABLE_DAEMON_INGRESS_RATE_LIMIT");
+    this.runtimeProfileHeartbeatNudgeDisabled = readBooleanEnv("SLOCK_DISABLE_MIGRATION_NUDGE_PIGGYBACK");
+    this.runtimeProfileHeartbeatNudgeCooldownMs = readPositiveIntegerEnv(
+      "SLOCK_MIGRATION_NUDGE_PIGGYBACK_COOLDOWN_MS",
+      AgentOrchestrator.RUNTIME_PROFILE_HEARTBEAT_NUDGE_COOLDOWN_MS,
+    );
     this.machineWsPingIntervalMs = readNonNegativeIntegerEnv(
       "SLOCK_MACHINE_WS_PING_INTERVAL_MS",
       AgentOrchestrator.MACHINE_WS_PING_DEFAULT_INTERVAL_MS,
+    );
+    this.disconnectProjectionConcurrency = readPositiveIntegerEnv(
+      "SLOCK_DISCONNECT_PROJECTION_CONCURRENCY",
+      DISCONNECT_PROJECTION_DEFAULT_CONCURRENCY,
     );
     this.readyOwedWakeRandom = random;
     // The combined claim records a pause's try too: same jitter source.
@@ -4115,6 +4463,8 @@ export class AgentOrchestrator extends EventEmitter {
       random,
     });
     provideAgentDeliveryPending(this.agentDeliveryPendingProvider);
+    registerCodexRealtimeStopSender((agentId, machineId, callId, reason) =>
+      this.stopAgentCodexRealtime(agentId, machineId, callId, reason));
   }
 
   private readonly agentDeliveryPendingProvider = (): Array<{ parked: boolean; daemonVersion: string; count: number }> => {
@@ -4151,10 +4501,29 @@ export class AgentOrchestrator extends EventEmitter {
    */
   private async runInTraceSpan<T>(
     name: string,
-    options: { attrs?: TraceAttributes; parent?: TraceContext | null; kind?: "internal" | "consumer" | "producer" },
-    work: () => Promise<T>,
+    options: {
+      attrs?: TraceAttributes;
+      parent?: TraceContext | null;
+      kind?: "internal" | "consumer" | "producer";
+      /**
+       * Trace only every Nth successful run of this span name (routine, high-volume
+       * spans such as machine heartbeats, #proj-deploy:#70). A run that throws or
+       * finishes with status "error" is always traced, as a span emitted after the
+       * work with `sampled_after_error` and its duration bucket. Traced spans carry
+       * `sample_rate` (1/N for sampled runs, 1 for errors); weight counts by 1/sample_rate.
+       */
+      sampleEvery?: number;
+    },
+    work: (sampled: boolean) => Promise<T>,
     finish?: (result: T) => { status?: TraceStatus; attrs?: TraceAttributes },
   ): Promise<T> {
+    const sampleEvery = options.sampleEvery ?? 1;
+    if (sampleEvery > 1) {
+      const seen = this.routineSpanRuns.get(name) ?? 0;
+      this.routineSpanRuns.set(name, (seen + 1) % sampleEvery);
+      if (seen !== 0) return this.runUnsampledRoutineSpan(name, options, work, finish);
+      options = { ...options, attrs: { ...options.attrs, sample_rate: 1 / sampleEvery } };
+    }
     const current = getCurrentTraceContext();
     const span = this.tracer.startSpan(name, {
       parent: options.parent !== undefined ? options.parent : current,
@@ -4162,15 +4531,67 @@ export class AgentOrchestrator extends EventEmitter {
       kind: options.kind ?? "internal",
       attrs: options.attrs,
     });
+    // A sampled run that fails is still an error counted once, not 1/rate times.
+    const errorWeight: TraceAttributes = sampleEvery > 1 ? { sample_rate: 1 } : {};
     try {
-      const result = await runWithTraceSpan(span, work, current ? undefined : this.tracer);
+      const result = await runWithTraceSpan(span, () => work(true), current ? undefined : this.tracer);
       const outcome = finish?.(result);
-      span.end(outcome?.status ?? "ok", outcome?.attrs ? { attrs: outcome.attrs } : undefined);
+      const status = outcome?.status ?? "ok";
+      const attrs = status === "error" ? { ...outcome?.attrs, ...errorWeight } : outcome?.attrs;
+      span.end(status, attrs ? { attrs } : undefined);
       return result;
     } catch (error) {
-      span.end("error", { attrs: { error_class: errorClassOf(error) } });
+      span.end("error", { attrs: { error_class: errorClassOf(error), ...errorWeight } });
       throw error;
     }
+  }
+
+  private readonly routineSpanRuns = new Map<string, number>();
+
+  /**
+   * The untraced run of a sampled routine span; errors still become a span.
+   * Spans and events opened inside `work` have no parent here (they become
+   * roots, still on this.tracer) — fine for the heartbeat/pong callers, whose
+   * children are counted on their own.
+   */
+  private async runUnsampledRoutineSpan<T>(
+    name: string,
+    options: { attrs?: TraceAttributes; parent?: TraceContext | null; kind?: "internal" | "consumer" | "producer" },
+    work: (sampled: boolean) => Promise<T>,
+    finish?: (result: T) => { status?: TraceStatus; attrs?: TraceAttributes },
+  ): Promise<T> {
+    const parent = getCurrentTraceContext();
+    const startedAt = this.clock.now();
+    const emitError = (attrs: TraceAttributes | undefined) => {
+      const span = this.tracer.startSpan(name, {
+        parent: options.parent !== undefined ? options.parent : parent,
+        surface: "server",
+        kind: options.kind ?? "internal",
+        attrs: {
+          ...options.attrs,
+          sample_rate: 1,
+          sampled_after_error: true,
+          duration_ms_bucket: durationMsBucket(this.clock.now() - startedAt),
+        },
+      });
+      span.end("error", attrs ? { attrs } : undefined);
+    };
+    let result: T;
+    try {
+      result = await work(false);
+    } catch (error) {
+      emitError({ error_class: errorClassOf(error) });
+      throw error;
+    }
+    let outcome: { status?: TraceStatus; attrs?: TraceAttributes } | undefined;
+    try {
+      outcome = finish?.(result);
+    } catch (error) {
+      emitError({ error_class: errorClassOf(error) });
+      throw error;
+    }
+    if (outcome?.status === "error") emitError(outcome.attrs);
+    return result;
   }
 
   /**
@@ -4321,6 +4742,21 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
+   * #triage:#778: the agent's accepted but unacknowledged reminder fires, sent
+   * with its reminder snapshot so a Computer that doesn't hold them (the agent
+   * moved here) presents them. A failure sends the snapshot without them, as
+   * before.
+   */
+  private async unseenReminderFiresForSnapshot(agentId: string): Promise<ReminderUnseenFire[]> {
+    try {
+      return await reminderService.listUnseenReminderFiresForAgent(agentId);
+    } catch (err) {
+      console.error(`[Reminder] Failed to list unseen fires for agent ${agentId}:`, err);
+      return [];
+    }
+  }
+
+  /**
    * Machine-connect reminder coverage (task #2, #proj-reminder): push a
    * reminder snapshot for EVERY agent on this machine that owns scheduled
    * reminders — authoritatively from the reminders table, independent of
@@ -4336,6 +4772,7 @@ export class AgentOrchestrator extends EventEmitter {
     const ownerAgentIds = await reminderService.listScheduledReminderOwnersForMachine(machineId);
     for (const agentId of ownerAgentIds) {
       const composition = await composeReminderSnapshot(agentId);
+      const unseenFires = await this.unseenReminderFiresForSnapshot(agentId);
       await this.deliverBuiltInAppSnapshot({
         machineId,
         messageType: "reminder.snapshot",
@@ -4345,6 +4782,7 @@ export class AgentOrchestrator extends EventEmitter {
           type: "reminder.snapshot",
           agentId,
           reminders,
+          ...(unseenFires.length > 0 ? { unseenFires } : {}),
         }),
       });
     }
@@ -4437,6 +4875,11 @@ export class AgentOrchestrator extends EventEmitter {
 
   protected async persistAgentLastRuntimeError(agentId: string, lastRuntimeError: AgentRuntimeErrorState) {
     return agentService.setAgentLastRuntimeError(agentId, lastRuntimeError);
+  }
+
+  /** The agent row's stored runtime error (null: none, or no such agent). */
+  protected async loadPersistedAgentLastRuntimeError(agentId: string): Promise<AgentRuntimeErrorState | null> {
+    return (await agentService.getAgent(agentId))?.lastRuntimeError ?? null;
   }
 
   protected async clearPersistedAgentLastRuntimeError(agentId: string): Promise<agentService.AgentRuntimeErrorClearResult | null> {
@@ -4603,22 +5046,33 @@ export class AgentOrchestrator extends EventEmitter {
     this.io = io;
     // Periodically sweep stale transient activities (working/thinking stuck due to missed events)
     if (!this.staleActivityTimer) {
-      void this.sweepComputerLifecycleOperations().catch(() => {});
+      if (!this.globalSweepsStopped) {
+        void this.sweepComputerLifecycleOperations().catch(() => {});
+      }
       void this.dispatchPendingComputerLifecycleOperations().catch(() => {});
       this.staleActivityTimer = this.clock.scheduleRepeated(() => {
         void this.sweepStaleActivities();
-        void this.sweepComputerLifecycleOperations().catch(() => {});
+        if (!this.globalSweepsStopped) {
+          void this.sweepComputerLifecycleOperations().catch(() => {});
+        }
         void this.dispatchPendingComputerLifecycleOperations().catch(() => {});
         void this.dispatchPendingAgentArchiveOps().catch(() => {});
         void this.sweepComputerVersionGates().catch(() => {});
         // Onboarding wakes held past their bound expire (onboardingHeldWakes.ts).
-        this.emit("onboarding:held-wakes:sweep");
+        if (!this.globalSweepsStopped) {
+          this.emit("onboarding:held-wakes:sweep");
+        }
       }, 30_000);
     }
     if (!this.deliveryHoldOwnerNoticeTimer) {
       this.deliveryHoldOwnerNoticeTimer = this.clock.scheduleRepeated(() => {
         void this.sweepDeliveryHoldOwnerNotices();
       }, DELIVERY_HOLD_OWNER_NOTICE_SWEEP_MS);
+    }
+    if (!this.deliveryHoldRecheckTimer) {
+      this.deliveryHoldRecheckTimer = this.clock.scheduleRepeated(() => {
+        void this.recheckDeliveryHoldsHere().catch(() => {});
+      }, AgentOrchestrator.DELIVERY_HOLD_RECHECK_MS);
     }
     if (this.runtimeOutcomeAckEnabled && !this.spawnErrorRetryTimer) {
       this.spawnErrorRetryTimer = this.clock.scheduleRepeated(() => {
@@ -4645,7 +5099,15 @@ export class AgentOrchestrator extends EventEmitter {
    * `applyStaleActivitySweepAction` seam is preserved for tests; the
    * probe machinery wraps but doesn't replace it.
    */
-  private async sweepStaleActivities(): Promise<void> {
+  /**
+   * Stop global cross-replica DB sweeps at ECS drain start (#proj-deploy:#71),
+   * while keeping local-connection cleanup running until shutdown().
+   */
+  stopGlobalSweeps(): void {
+    this.globalSweepsStopped = true;
+  }
+
+  protected async sweepStaleActivities(): Promise<void> {
     await this.runInTraceSpan(
       "server.agent.stale_activity.sweep",
       { parent: null, attrs: { replica_id: REPLICA_ID } },
@@ -5346,7 +5808,7 @@ export class AgentOrchestrator extends EventEmitter {
           // back-dated to the tool's start) does not override it, but it is
           // still part of the agent's history and of its turn (task #17).
           if (applied.liveActivityResult?.action === "kernel-preserve") {
-            await this.persistBackdatedExternalHookRow(agentId, mapped.entries, mapped.occurredAtMs ?? observedAtMs, mapped.dedupeKey);
+            await this.persistBackdatedHistoryRow(agentId, mapped.entries, mapped.occurredAtMs ?? observedAtMs, mapped.dedupeKey);
           }
           continue;
         }
@@ -5396,7 +5858,7 @@ export class AgentOrchestrator extends EventEmitter {
         // history, recorded at their own time (task #17: the turn summary folds
         // them; being older than the latest row they cannot become the hint).
         if (applied.liveActivityResult?.action === "kernel-preserve") {
-          await this.persistBackdatedExternalHookRow(agentId, [...hookEntries, reportedStatusEntry], observedAtMs, dedupeKey);
+          await this.persistBackdatedHistoryRow(agentId, [...hookEntries, reportedStatusEntry], observedAtMs, dedupeKey);
         }
       }
       // Every accepted batch can complete or change a turn, whichever path its
@@ -5537,22 +5999,30 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
-   * Record a hook row that lost to a newer live status, at its own time and
-   * with all its entries (turn boundaries and tool outcomes included). Being
-   * older than the latest row, it cannot become the restart hint.
+   * Record history whose status did not become the live one, at its own time
+   * and with all its entries (turn boundaries, tool outcomes, system rows): an
+   * external hook row or a daemon frame the kernel kept behind a newer write
+   * (#triage:#657; being older than the latest row, it cannot become the
+   * restart hint), or a frame kept behind a visible runtime error (#triage:#749;
+   * recorded under that error, `kept`, so as the newest row it hints the error
+   * that is shown). It is not pushed, as clients would read its status entries
+   * against the kept live state; readers get it from the log.
    */
-  private async persistBackdatedExternalHookRow(
+  private async persistBackdatedHistoryRow(
     agentId: string,
     entries: readonly TrajectoryEntry[],
     occurredAtMs: number,
     dedupeKey: string | undefined,
+    kept?: VisibleActivity,
   ): Promise<void> {
     if (entries.length === 0) return;
     const current = this.agentActivity.get(agentId);
+    const activity = kept?.activity ?? current?.activity ?? "online";
+    const detail = kept?.activityDetail ?? current?.detail ?? "";
     try {
-      await this.persistActivityEvent(agentId, current?.activity ?? "online", current?.detail ?? "", [...entries], new Date(occurredAtMs), dedupeKey);
+      await this.persistActivityEvent(agentId, activity, detail, [...entries], new Date(occurredAtMs), dedupeKey);
     } catch (err) {
-      console.warn(`[ActivityLog ${agentId}] Failed to persist back-dated external hook row:`, err);
+      console.warn(`[ActivityLog ${agentId}] Failed to persist back-dated history row:`, err);
     }
   }
 
@@ -5880,8 +6350,8 @@ export class AgentOrchestrator extends EventEmitter {
       && !carriesSpawnFailure
       && !carriesCredentialHold
       && !snapshot.toolStuck
-      && !snapshot.deliveryHold
       && !snapshot.serviceTier
+      && !snapshot.appliedReasoningEffort
     ) {
       return this.formatActivity(snapshot.activity, snapshot.detail);
     }
@@ -5894,8 +6364,8 @@ export class AgentOrchestrator extends EventEmitter {
       ...(snapshot.spawnFailure ? { spawnFailure: snapshot.spawnFailure } : {}),
       ...(snapshot.toolStuck ? { toolStuck: snapshot.toolStuck } : {}),
       ...(carriesCredentialHold ? { credentialHold: snapshot.credentialHold } : {}),
-      ...(snapshot.deliveryHold ? { deliveryHold: snapshot.deliveryHold } : {}),
       ...(snapshot.serviceTier ? { serviceTier: snapshot.serviceTier } : {}),
+      ...(snapshot.appliedReasoningEffort ? { appliedReasoningEffort: snapshot.appliedReasoningEffort } : {}),
     };
   }
 
@@ -6939,6 +7409,47 @@ export class AgentOrchestrator extends EventEmitter {
     return "preserved";
   }
 
+  /**
+   * A provider-limit hold the daemon ended on evidence that the provider
+   * serves the agent again (`releaseCause` `ledger`: model output, a sign-in
+   * change, a usage read with room, a redeemed reset; `trial_passed`: a held
+   * delivery went through) ends the RateLimitError the limit left: the agent
+   * shows online, as the owner's recovered notice says it can reply. This is
+   * the provider's own word, like model output (runtimeErrorClearsOnlyOnModelOutput),
+   * not a start or a wake into the same limit, so it can't flap: the daemon
+   * releases on evidence once per hold, and a limit hit again is a new
+   * error and a new hold. A release with no cause (a daemon before #106, whose
+   * backoff may simply have run out) or any other cause clears nothing. A
+   * BillingError stays (only model output proves it recovered, task #1351;
+   * the database keeps it either way), as does any other error.
+   */
+  private async clearRateLimitErrorOnHoldRelease(
+    agentId: string,
+    releaseCause: AgentDeliveryHoldReleaseCause | null,
+  ): Promise<"none" | "cleared" | "preserved"> {
+    const evidence = releaseCause !== null && isDeliveryHoldReleaseEvidence(releaseCause);
+    // A hold can outlast a redeploy or a reconnect to another replica, whose
+    // cache may not hold the error: then the row decides, as the admission
+    // gate's `cache ?? row` does (read only for a release that could clear).
+    const error = this.agentStateCache.get(agentId)?.lastRuntimeError
+      ?? (evidence ? await this.loadPersistedAgentLastRuntimeError(agentId).catch(() => null) : null);
+    if (error?.errorClass !== "RateLimitError") return "none";
+    if (!evidence) {
+      this.recordEvent("runtime_error_state.preserved", { reason: "provider_limit_release_without_evidence", detail_kind: "delivery_hold_released" });
+      return "preserved";
+    }
+    // Best effort: a failed clear keeps the error (shown longer) and never fails the frame's ingest.
+    const cleared = await this.clearLastRuntimeError(agentId).catch((err: unknown) => {
+      console.warn(`[Orchestrator] Clearing agent ${agentId}'s rate-limit error on its hold's release failed:`, err);
+      return false;
+    });
+    this.recordEvent(cleared ? "runtime_error_state.cleared" : "runtime_error_state.preserved", {
+      reason: cleared ? "provider_limit_hold_released" : "provider_limit_hold_released_not_cleared_in_store",
+      detail_kind: "delivery_hold_released",
+    });
+    return cleared ? "cleared" : "preserved";
+  }
+
   /** task #1351: a stale replica cache takes the stored error the database just reported. */
   private async syncCachedRuntimeError(agentId: string, durable: AgentRuntimeErrorState | null): Promise<void> {
     const cached = this.agentStateCache.get(agentId);
@@ -7200,7 +7711,14 @@ export class AgentOrchestrator extends EventEmitter {
       observationClass: "synthetic",
       site: "ready_online",
     });
-    this.broadcastActivity(agentId, "online", "", "none", entries);
+    // #triage:#749: ready_online is the server's own write (the Computer's
+    // ready reconcile), not an observation of the runtime. It sets the value
+    // as a control write and keeps the observed clock, so a daemon frame
+    // observed just before it (a recycled start's first turn, a frame queued
+    // across a reconnect) still wins the live state over it.
+    this.broadcastActivity(agentId, "online", "", "none", entries, undefined, {
+      arbitration: { observationClass: "control", signalSite: "ready_online", keepsObservedClock: true },
+    });
   }
 
   private async resolveLastRuntimeErrorActivity(
@@ -7564,6 +8082,333 @@ export class AgentOrchestrator extends EventEmitter {
     return this.formatActivityFromSnapshot(context.snapshot);
   }
 
+  // ── The delivery hold as clients see it (docs/contracts/agent-delivery-hold.md, "Server") ──
+
+  /**
+   * The hold records of agents whose Computer is connected here, as this
+   * replica last wrote, read or was sent them, with the record's version.
+   * Every write a Computer's frames cause (hold frames, the activity
+   * carrier, the `ready` clear) runs on the replica holding its connection,
+   * so this copy is current for them; it spares the hot paths (every push, a
+   * resolve) a store read. A write made elsewhere (a person's reset, a move's
+   * clear on another replica) is sent here by its writer at once
+   * (`agent:delivery-hold:changed`, handleRoutedDeliveryHoldChange): only a
+   * higher version replaces the copy. The copy is also seeded at the
+   * Computer's `ready` (seedDeliveryHoldsHere). For a lost send, a timer
+   * re-reads every copy that says held (recheckDeliveryHoldsHere, every
+   * DELIVERY_HOLD_RECHECK_MS) and pushes a change, with no activity needed;
+   * besides, a resolve reads the store once the copy is older than
+   * DELIVERY_HOLD_COPY_MAX_AGE_MS, and a push then refreshes it in the
+   * background. `machineId` is the machine the entry is about: an entry for
+   * another machine than the agent's, or for a Computer no longer connected
+   * here, is not used. Dropped when the Computer disconnects.
+   */
+  private readonly deliveryHoldsHere = new Map<string, DeliveryHoldCopy>();
+  private static readonly DELIVERY_HOLD_COPY_MAX_AGE_MS = 60_000;
+
+  /** This replica's copy of the agent's record for `machineId`, when it may be used. */
+  private deliveryHoldCopyHere(agentId: string, machineId: string): DeliveryHoldCopy | undefined {
+    const here = this.deliveryHoldsHere.get(agentId);
+    if (!here) return undefined;
+    if (here.machineId === machineId && this.hasMachineLocally(machineId)) return here;
+    this.deliveryHoldsHere.delete(agentId);
+    return undefined;
+  }
+
+  /**
+   * The stored hold (any machine's) of an agent now on `machineId`: this
+   * replica's copy while it is fresh, else the list's prefetch or one store
+   * read (which refreshes the copy unless a write here replaced it
+   * meanwhile). Fails open (null).
+   */
+  private async readDeliveryHoldForShow(agentId: string, machineId: string, prefetched?: ActivityReadPrefetch): Promise<AgentDeliveryHold | null> {
+    const copy = this.deliveryHoldCopyHere(agentId, machineId);
+    if (copy && this.clock.now() - copy.atMs < AgentOrchestrator.DELIVERY_HOLD_COPY_MAX_AGE_MS) return copy.hold;
+    const store = this.replicaStateStore;
+    if (!store.getAgentDeliveryHold) return null;
+    try {
+      const atMs = this.clock.now();
+      const record = prefetched?.deliveryHold.has(agentId)
+        ? prefetched.deliveryHold.get(agentId) ?? null
+        : await store.getAgentDeliveryHold(agentId);
+      const hold = record?.hold ?? null;
+      // Not over a copy a write or a sent change replaced meanwhile (it is newer than this read).
+      if (this.hasMachineLocally(machineId) && this.deliveryHoldsHere.get(agentId) === copy) {
+        this.deliveryHoldsHere.set(agentId, { machineId, hold, version: record?.version ?? 0, atMs });
+      }
+      return hold;
+    } catch (err) {
+      console.warn(`[Orchestrator] delivery hold of agent ${agentId} unreadable, shown as not held: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  /** This replica wrote the agent's record: its copy follows when the Computer the write is about is connected here. */
+  private rememberDeliveryHoldHere(agentId: string, machineId: string, hold: AgentDeliveryHold | null, version: number): void {
+    if (this.hasMachineLocally(machineId)) this.deliveryHoldsHere.set(agentId, { machineId, hold, version, atMs: this.clock.now() });
+    else this.deliveryHoldsHere.delete(agentId);
+  }
+
+  /**
+   * This replica wrote the agent's record about a Computer connected
+   * elsewhere: send it to the replica holding that connection, so its copy
+   * (and what it pushes) follows at once. Unknown owner (the Computer is
+   * offline: nobody keeps a copy) or a failed send: logged, and that
+   * replica's copy is left to its background refresh. Never throws.
+   */
+  private async sendDeliveryHoldChangeToOwner(agentId: string, machineId: string, hold: AgentDeliveryHold | null, version: number): Promise<void> {
+    try {
+      const owner = await this.replicaStateStore.getMachineReplicaOwner(machineId);
+      // This replica named as owner without the connection: a stale owner key, no copy to tell.
+      if (!owner || owner === REPLICA_ID) return;
+      const sent = await this.publishDeliveryHoldChange(owner, { agentId, machineId, version, hold: encodeAgentDeliveryHold(hold) });
+      if (!sent) {
+        console.warn(`[Orchestrator] delivery hold change of agent ${agentId} (v${version}) reached no replica holding machine ${machineId}; its copy waits for its refresh`);
+        this.recordEvent("server.agent.delivery_hold.change_unsent", { agent_id: agentId, machine_id: machineId, version });
+      }
+    } catch (err) {
+      console.warn(`[Orchestrator] delivery hold change of agent ${agentId} not sent to machine ${machineId}'s replica: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** The send of sendDeliveryHoldChangeToOwner (replica pub/sub); a test routes it to another orchestrator. */
+  protected publishDeliveryHoldChange(ownerReplicaId: string, signal: AgentDeliveryHoldChangeSignal): Promise<boolean> {
+    return publishAgentDeliveryHoldChange(ownerReplicaId, signal);
+  }
+
+  /**
+   * Another replica wrote the record of an agent whose Computer is connected
+   * here: the copy takes it when its version is higher than the copy's (a
+   * late or repeated send never goes back to an older record), and when that
+   * changes what clients are shown the activity is pushed again (a push made
+   * here from the old copy may have followed the writer's).
+   */
+  handleRoutedDeliveryHoldChange(signal: AgentDeliveryHoldChangeSignal): void {
+    const { agentId, machineId, version } = signal;
+    if (!this.hasMachineLocally(machineId)) return;
+    const hold = decodeAgentDeliveryHold(signal.hold);
+    const copy = this.deliveryHoldsHere.get(agentId);
+    if (copy && copy.version >= version) return;
+    if (hold === undefined) {
+      // Unreadable (another build's form): drop the copy, so the next push reads the store.
+      this.deliveryHoldsHere.delete(agentId);
+      return;
+    }
+    const about = copy?.machineId ?? machineId;
+    const before = copy ? this.deliveryHoldShownHere(copy.hold, about) : null;
+    this.deliveryHoldsHere.set(agentId, { machineId: about, hold, version, atMs: this.clock.now() });
+    if (sameDeliveryHold(before, this.deliveryHoldShownHere(hold, about))) return;
+    void this.pushActivityForDeliveryHold(agentId).catch((err: unknown) => {
+      console.warn(`[Orchestrator] delivery hold change of agent ${agentId} not pushed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  /**
+   * A Computer's `ready` here: its agents' records into this replica's copy
+   * (one pipelined read), so the first push after a reconnect already says
+   * whether the agent is held. A copy a write made meanwhile is kept.
+   * Unreadable: logged, the pushes then read the store in the background.
+   */
+  private async seedDeliveryHoldsHere(machineId: string, agentIds: readonly string[]): Promise<void> {
+    const store = this.replicaStateStore;
+    if (agentIds.length === 0 || !store.getAgentDeliveryHold || !this.hasMachineLocally(machineId)) return;
+    try {
+      const atMs = this.clock.now();
+      const records = store.getAgentDeliveryHolds
+        ? await store.getAgentDeliveryHolds(agentIds)
+        : await this.mapEach(agentIds, (id) => store.getAgentDeliveryHold!(id));
+      if (!this.hasMachineLocally(machineId)) return;
+      for (const agentId of agentIds) {
+        if (this.deliveryHoldsHere.has(agentId) || !records.has(agentId)) continue;
+        const record = records.get(agentId) ?? null;
+        this.deliveryHoldsHere.set(agentId, { machineId, hold: record?.hold ?? null, version: record?.version ?? 0, atMs });
+      }
+    } catch (err) {
+      console.warn(`[Machine ${machineId}] delivery holds not read at ready: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** How often this replica re-reads the records its copy says are held (recheckDeliveryHoldsHere). */
+  static readonly DELIVERY_HOLD_RECHECK_MS = 30_000;
+  /**
+   * An `activity`-source record is written only when the daemon's frames
+   * state a change, and the store ends a held record AGENT_DELIVERY_HOLD_TTL_SEC
+   * (7 days) after its last write: the recheck re-writes one this old
+   * (`renewedAtMs`), so a hold longer than that does not revert to online.
+   */
+  static readonly DELIVERY_HOLD_ACTIVITY_RENEW_MS = 86_400_000;
+  private deliveryHoldRecheckTimer: unknown = null;
+  private deliveryHoldRecheckRunning = false;
+
+  /**
+   * The real timer behind the copy (contract "Server"): every
+   * DELIVERY_HOLD_RECHECK_MS this replica re-reads, in one batch, the records
+   * of agents its copy says are held (few: only held agents, only Computers
+   * connected here). A held agent sends nothing, so a release this replica
+   * was not told of (a lost `agent:delivery-hold:changed`) or a provider
+   * limit's end passing would otherwise wait for the next push. For each:
+   * - the copy takes the record read (unless a write or a sent change
+   *   replaced it meanwhile: that one is newer), and when what clients are
+   *   shown changed (released elsewhere, an end that passed) it is pushed;
+   * - a held record of this Computer gone from the store (it expired) also
+   *   writes the "Resumed" row its end never wrote;
+   * - an `activity`-source record that is shown is renewed once a day.
+   * One run at a time; a failed read waits for the next tick.
+   */
+  async recheckDeliveryHoldsHere(): Promise<void> {
+    const store = this.replicaStateStore;
+    if (this.deliveryHoldRecheckRunning || !store.getAgentDeliveryHold) return;
+    const held = [...this.deliveryHoldsHere].filter(([, copy]) => copy.hold !== null && this.hasMachineLocally(copy.machineId));
+    if (held.length === 0) return;
+    this.deliveryHoldRecheckRunning = true;
+    try {
+      const agentIds = held.map(([agentId]) => agentId);
+      let records: Map<string, AgentDeliveryHoldRecord | null>;
+      try {
+        records = store.getAgentDeliveryHolds
+          ? await store.getAgentDeliveryHolds(agentIds)
+          : await this.mapEach(agentIds, (id) => store.getAgentDeliveryHold!(id));
+      } catch (err) {
+        console.warn(`[Orchestrator] delivery holds of ${agentIds.length} agents not rechecked: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+      const atMs = this.clock.now();
+      for (const [agentId, before] of held) {
+        // Left out: its read failed (never read as "expired"); the next tick tries again.
+        if (!records.has(agentId)) continue;
+        const record = records.get(agentId) ?? null;
+        // A write here or a sent change replaced the copy while this read ran: it is newer.
+        if (this.deliveryHoldsHere.get(agentId) !== before || !this.hasMachineLocally(before.machineId)) continue;
+        const hold = record?.hold ?? null;
+        const shownBefore = this.deliveryHoldShownHere(before.hold, before.machineId, before.atMs);
+        this.deliveryHoldsHere.set(agentId, { machineId: before.machineId, hold, version: record?.version ?? 0, atMs });
+        const shownNow = this.deliveryHoldShownHere(hold, before.machineId, atMs);
+        if (!record) {
+          // Expired while held: no write ended it, so nothing logged its end
+          // (only for a hold of this Computer: an old machine's record left here was never this agent's hold here).
+          if (before.hold?.source === "activity") this.statedDeliveryHolds.delete(agentId);
+          if (before.hold?.machineId === before.machineId) {
+            this.recordEvent("server.agent.delivery_hold.expired", { agent_id: agentId, machine_id: before.machineId, version: before.version });
+            void this.afterDeliveryHoldChange(agentId, [{ event: { state: "released" }, atMs }], before.version, shownBefore !== null);
+          }
+          continue;
+        }
+        if (!sameDeliveryHold(shownBefore, shownNow)) {
+          this.recordEvent("server.agent.delivery_hold.recheck_changed", { agent_id: agentId, machine_id: before.machineId, version: record.version });
+          void this.pushActivityForDeliveryHold(agentId).catch((err: unknown) => {
+            console.warn(`[Orchestrator] delivery hold recheck of agent ${agentId} not pushed: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
+        // Renewed only while it is the hold clients see (this Computer still states holds only on activity frames).
+        if (shownNow && hold?.source === "activity" && hold.machineId === before.machineId
+          && atMs - (hold.renewedAtMs ?? hold.heldAtMs) >= AgentOrchestrator.DELIVERY_HOLD_ACTIVITY_RENEW_MS) {
+          this.renewActivityDeliveryHold(agentId, before.machineId, atMs);
+        }
+      }
+    } finally {
+      this.deliveryHoldRecheckRunning = false;
+    }
+  }
+
+  /** Re-write an `activity`-source hold as it is (its store TTL starts again); the same hold: no row, no push. */
+  private renewActivityDeliveryHold(agentId: string, machineId: string, atMs: number): void {
+    const store = this.agentDeliveryHoldStore();
+    if (!store) return;
+    void this.chainAgentDeliveryHoldWork(agentId, () => this.writeAgentDeliveryHold(store, agentId, (current) => (
+      current?.source === "activity" && current.machineId === machineId && atMs - (current.renewedAtMs ?? current.heldAtMs) >= AgentOrchestrator.DELIVERY_HOLD_ACTIVITY_RENEW_MS
+        ? { ...current, renewedAtMs: atMs }
+        : undefined
+    ))).catch((err: unknown) => {
+      console.warn(`[Orchestrator] delivery hold of agent ${agentId} not renewed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  /** The Computer left this replica: its agents' copies (and the holds their frames last stated) go. */
+  private forgetDeliveryHoldsHere(machineId: string): void {
+    for (const [agentId, entry] of this.deliveryHoldsHere) {
+      if (entry.machineId === machineId) this.deliveryHoldsHere.delete(agentId);
+    }
+    for (const [agentId, stated] of this.statedDeliveryHolds) {
+      if (stated.machineId === machineId) this.statedDeliveryHolds.delete(agentId);
+    }
+  }
+
+  /**
+   * Whether the stored hold counts for the agent on `machineId`, as clients
+   * are shown it: it names that machine and the Computer still states holds
+   * the way it was written: a hold frame's while it acks on take (as the
+   * wake gate), an activity carrier's while it states holds only there.
+   */
+  private deliveryHoldCounts(hold: AgentDeliveryHold | null, machineId: string, capabilities: { acksOnTake: boolean; statesHolds: boolean }): hold is AgentDeliveryHold {
+    if (!hold || hold.machineId !== machineId) return false;
+    return hold.source === "hold_frame" ? capabilities.acksOnTake : !capabilities.acksOnTake && capabilities.statesHolds;
+  }
+
+  /**
+   * Whether the agent on `machineId` is held, as every client is told (status
+   * badge, activity dot, now-card, @mention list, the agent list and item,
+   * the coarse state, `raft user info` / `raft server info`): the stored
+   * record, and nothing else (deliveryHoldCounts). Unlike the wake gate it
+   * keeps a hold whose trial is due (still held until the daemon releases
+   * it). Fails open (none).
+   */
+  private async shownDeliveryHold(agentId: string, machineId: string | null, prefetched?: ActivityReadPrefetch): Promise<DeliveryHoldActivityDiagnostic | null> {
+    if (!machineId) return null;
+    const hold = await this.readDeliveryHoldForShow(agentId, machineId, prefetched);
+    if (!hold || hold.machineId !== machineId) return null;
+    try {
+      const acksOnTake = await this.machineAdvertisesCapability(machineId, DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1);
+      const statesHolds = !acksOnTake && hold.source === "activity" && await this.machineAdvertisesCapability(machineId, DAEMON_CAPABILITY_DELIVERY_HOLD_V1);
+      if (!this.deliveryHoldCounts(hold, machineId, { acksOnTake, statesHolds })) return null;
+    } catch (err) {
+      console.warn(`[Orchestrator] capabilities of machine ${machineId} unreadable for agent ${agentId}'s hold, shown as not held: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+    return deliveryHoldActivityOf(hold, this.clock.now());
+  }
+
+  /**
+   * The hold a push for an agent whose Computer is here carries, without
+   * waiting (so pushes keep their order): this replica's copy. With no copy
+   * (this replica just got the Computer) it goes out as not held, and with
+   * none or an old one the record is read in the background: a change is
+   * pushed at once.
+   */
+  private deliveryHoldForPushHere(agentId: string, machineId: string): DeliveryHoldActivityDiagnostic | null {
+    const copy = this.deliveryHoldCopyHere(agentId, machineId);
+    const shown = copy ? this.deliveryHoldShownHere(copy.hold, machineId) : null;
+    if (!copy || this.clock.now() - copy.atMs >= AgentOrchestrator.DELIVERY_HOLD_COPY_MAX_AGE_MS) this.refreshDeliveryHoldHere(agentId, machineId, shown);
+    return shown;
+  }
+
+  /** What clients are shown of `hold` for an agent on `machineId`, a Computer connected here (its capabilities, no read). */
+  private deliveryHoldShownHere(hold: AgentDeliveryHold | null, machineId: string, nowMs = this.clock.now()): DeliveryHoldActivityDiagnostic | null {
+    // No hold of this machine (nearly every push): nothing to show, the connection is not looked at.
+    if (!hold || hold.machineId !== machineId) return null;
+    const conn = this.machineConnections.get(machineId);
+    const capabilities = {
+      acksOnTake: conn?.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1) === true,
+      statesHolds: conn?.capabilities.has(DAEMON_CAPABILITY_DELIVERY_HOLD_V1) === true,
+    };
+    return this.deliveryHoldCounts(hold, machineId, capabilities) ? deliveryHoldActivityOf(hold, nowMs) : null;
+  }
+
+  private readonly deliveryHoldRefreshesHere = new Set<string>();
+
+  /** Read the agent's record into this replica's copy; push again when what was pushed (`pushed`) no longer holds. */
+  private refreshDeliveryHoldHere(agentId: string, machineId: string, pushed: DeliveryHoldActivityDiagnostic | null): void {
+    if (this.deliveryHoldRefreshesHere.has(agentId)) return;
+    this.deliveryHoldRefreshesHere.add(agentId);
+    const before = this.deliveryHoldsHere.get(agentId);
+    void this.shownDeliveryHold(agentId, machineId)
+      // Pushed again only on what a new copy says (an unreadable store teaches nothing).
+      .then((shown) => (this.deliveryHoldsHere.get(agentId) === before || sameDeliveryHold(shown, pushed) ? undefined : this.pushActivityForDeliveryHold(agentId)))
+      .catch((err: unknown) => {
+        console.warn(`[Orchestrator] delivery hold of agent ${agentId} not refreshed: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => this.deliveryHoldRefreshesHere.delete(agentId));
+  }
+
   private async resolveDerivedActivity(agent: CachedAgentState | null, prefetched?: ActivityReadPrefetch): Promise<VisibleActivity> {
     const reachability = await this.getMachineReachability(agent, prefetched);
 
@@ -7744,9 +8589,12 @@ export class AgentOrchestrator extends EventEmitter {
     return existingAgentsHaveScope(agentIds, "inbox:receive");
   }
 
-  /** Whether an active migration gates each agent's delivery (loadWakePlanInput's first read), in one query. */
+  /**
+   * Whether an active migration gates each agent's delivery (loadWakePlanInput's first read), in one query.
+   * A two-pass move in pass 1 does not (agentMigrationService.getAgentMigrationDeliveryGates).
+   */
   protected async loadMigrationGates(agentIds: readonly string[]): Promise<Map<string, boolean>> {
-    return agentMigrationService.getAgentMigrationGateActive(agentIds);
+    return agentMigrationService.getAgentMigrationDeliveryGates(agentIds);
   }
 
   // `protected` for the same reason: arms ②③ must get past identity resolution to reach the
@@ -7794,6 +8642,7 @@ export class AgentOrchestrator extends EventEmitter {
       runtimeError: new Map(),
       replicaOwner: new Map(),
       latestHint: new Map(),
+      deliveryHold: new Map(),
     };
     const liveIds = live.map((row) => row.id);
     const machineIds = [...new Set(live.map((row) => row.machineId).filter((id): id is string => Boolean(id)))];
@@ -7827,6 +8676,17 @@ export class AgentOrchestrator extends EventEmitter {
         )
         : null,
       liveIds.length > 0 ? loadInto(() => this.loadLatestPersistedActivityHints(liveIds), prefetch.latestHint) : null,
+      store.getAgentDeliveryHold && liveIds.length > 0
+        ? loadInto(
+          () => store.getAgentDeliveryHolds
+            ? store.getAgentDeliveryHolds(liveIds)
+            : this.mapEach(liveIds, (id) => store.getAgentDeliveryHold!(id)),
+          prefetch.deliveryHold,
+        ).catch((err: unknown) => {
+          // Holds are a status detail: unreadable, the list still loads (each agent then reads its own, failing open).
+          console.warn(`[Orchestrator] delivery holds unreadable for the agent list: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        : null,
     ]);
 
     return (
@@ -7834,6 +8694,86 @@ export class AgentOrchestrator extends EventEmitter {
       Promise.all(rows.map((row) => row.deletedAt
         ? Promise.resolve(this.formatActivity("offline"))
         : this.getActivity(row.id, { ...options, persistedAgent: row, prefetched: prefetch }))));
+  }
+
+  /**
+   * Live-only activity readings for a list of running agents (App Installation
+   * Directory `activity`, #proj-runtime:#129). Unlike getActivity /
+   * getActivities this never falls back to the persisted activity log or a
+   * derived online/offline: an agent without a trustworthy live snapshot reads
+   * `unknown`, and a failed read never fails the call.
+   *
+   * - Computer connected to THIS replica: the local snapshot cache, which the
+   *   owner writes on every broadcast.
+   * - Otherwise (CC-004): only the owner's Redis mirror, never this replica's
+   *   local shadow. One batched read for the whole list (activities and machine
+   *   owners), bounded by LIVE_ACTIVITY_READ_DEADLINE_MS; Redis unavailable,
+   *   erroring or slow leaves these agents `unknown`. The Computer is reachable
+   *   when another replica holds its lease.
+   * - No machine (App Bots, external runtimes), a stored runtime error, a
+   *   server-authored block (crash loop / terminal-failure breaker), `error`,
+   *   `offline`, or a busy snapshot older than ACTIVITY_READ_STALE_SEC: `unknown`.
+   *
+   * The caller decides which agents are running (agent status); this only reads.
+   */
+  async readLiveActivities(targets: readonly LiveActivityTarget[]): Promise<Map<string, LiveActivityReading>> {
+    const readings = new Map<string, LiveActivityReading>(targets.map((target) => [target.id, "unknown"]));
+    const remote: Array<LiveActivityTarget & { machineId: string }> = [];
+    for (const target of targets) {
+      const machineId = target.machineId;
+      if (!machineId || this.storedRuntimeErrorActivity(target.lastRuntimeError)) continue;
+      if (this.hasMachineLocally(machineId)) {
+        readings.set(target.id, this.liveActivityReading(this.agentActivity.get(target.id) ?? null));
+      } else {
+        remote.push({ ...target, machineId });
+      }
+    }
+    const store = this.replicaStateStore;
+    if (remote.length === 0 || !store.isAvailable()) return readings;
+
+    const ids = remote.map((target) => target.id);
+    const machineIds = [...new Set(remote.map((target) => target.machineId))];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const batch = Promise.all([
+        store.getAgentActivities ? store.getAgentActivities(ids) : this.mapEach(ids, (id) => store.getAgentActivity(id)),
+        store.getMachineReplicaOwners
+          ? store.getMachineReplicaOwners(machineIds)
+          : this.mapEach(machineIds, (id) => store.getMachineReplicaOwner(id)),
+      ]);
+      // A read that loses the race and rejects later must not become an unhandled rejection.
+      batch.catch(() => {});
+      const [activities, owners] = await Promise.race([
+        batch,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("live activity read timed out")), AgentOrchestrator.LIVE_ACTIVITY_READ_DEADLINE_MS);
+          timer.unref?.();
+        }),
+      ]);
+      for (const target of remote) {
+        const owner = owners.get(target.machineId) ?? null;
+        // No lease, or a lease naming this replica without a connection here: unreachable.
+        if (!owner || owner === REPLICA_ID) continue;
+        readings.set(target.id, this.liveActivityReading(activitySnapshotFromPersisted(activities.get(target.id) ?? null)));
+      }
+    } catch (err) {
+      console.warn(
+        "[AgentOrchestrator] Live activity read failed; remote agents read unknown:",
+        err instanceof Error ? err.message : err,
+      );
+      for (const target of remote) readings.set(target.id, "unknown");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    return readings;
+  }
+
+  private liveActivityReading(snapshot: ActivitySnapshot | null): LiveActivityReading {
+    if (!snapshot || this.isServerActivityBlock(snapshot.detailKind)) return "unknown";
+    if (this.isTransientActivity(snapshot.activity)) {
+      return this.getActivityAgeSec(snapshot) <= AgentOrchestrator.ACTIVITY_READ_STALE_SEC ? "busy" : "unknown";
+    }
+    return snapshot.activity === "online" ? "idle" : "unknown";
   }
 
   private async mapEach<V>(keys: readonly string[], read: (key: string) => Promise<V>): Promise<Map<string, V>> {
@@ -7888,6 +8828,8 @@ export class AgentOrchestrator extends EventEmitter {
     const cached = this.agentStateCache.get(agentId);
     if (cached) {
       Object.assign(cached, updates);
+      // Keep the per-machine index in step with an in-place machine change.
+      if ("machineId" in updates) this.agentStateCache.set(agentId, cached);
     }
   }
 
@@ -8017,23 +8959,6 @@ export class AgentOrchestrator extends EventEmitter {
     this.runtimeErrorViewerCache.delete(agentId);
   }
 
-  /**
-   * When the agent was last observed idle (`online`: its turn ended; `offline`:
-   * its runtime is gone), as the observation time the server recorded (never
-   * later than when it arrived); null while it is busy or nothing is known.
-   * The WeChat turn record starts a new turn at a hand-off only after such an
-   * observation (wechatTurn.ts). Reads the shared activity (Redis: the
-   * runtime's `/activity` reports reach any replica) and this replica's own,
-   * whichever was written last.
-   */
-  async getTurnIdleObservedAtMs(agentId: string): Promise<number | null> {
-    const local = this.agentActivity.get(agentId) ?? null;
-    const shared = await this.replicaStateStore.getAgentActivity(agentId).catch(() => null);
-    const latest = !shared ? local : !local ? shared : shared.updatedAt >= local.updatedAt ? shared : local;
-    if (!latest || (latest.activity !== "online" && latest.activity !== "offline")) return null;
-    return typeof latest.observedAtMs === "number" ? latest.observedAtMs : null;
-  }
-
   /** After an agent is deleted (committed): its held coarse state is dropped, not sent. */
   forgetAgentActivity(agentId: string) {
     this.forgetLocalActivitySnapshot(agentId);
@@ -8147,6 +9072,8 @@ export class AgentOrchestrator extends EventEmitter {
       "server.machine.websocket.heartbeat",
       {
         parent: null,
+        // A stale connection is always traced: its timeout events hang off this span.
+        sampleEvery: this.isMachineHeartbeatStale(conn) ? 1 : AgentOrchestrator.ROUTINE_MACHINE_SPAN_SAMPLE_EVERY,
         attrs: {
           machine_id: machineId,
           server_id: conn.serverId,
@@ -8310,6 +9237,73 @@ export class AgentOrchestrator extends EventEmitter {
     return true;
   }
 
+  /** The Screen view's flag for the agent's server (a failed evaluation reads as off). */
+  protected async agentScreenOn(serverId: string): Promise<boolean> {
+    try {
+      return (await evaluateFeatureFlag({ key: AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY, serverId })).enabled === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** A seam for tests: the one Redis key per agent (agentScreenService.ts); `unavailable` when Redis is not there or failed. */
+  protected async writeAgentScreen(input: Parameters<typeof writeAgentScreen>[0]): Promise<AgentScreenWriteOutcome> {
+    return writeAgentScreen(input);
+  }
+
+  /**
+   * `agent:screen` (docs/contracts/agent-screen.md): kept only from the
+   * current connection of a Computer someone attached (the usage snapshot's
+   * boundary), read with the strict schema and the byte cap, for an agent on
+   * this Computer of this server, while agent_runtime_oar_bottega is on for
+   * it; it replaces the agent's last screen (a Redis key, 24-hour TTL). Anything
+   * else is dropped whole; so is a screen Redis cannot take (`unavailable`).
+   * The trace carries the outcome, the size, whether it was cut and how long
+   * this took: never the text.
+   */
+  protected async ingestAgentScreen(machineId: string, conn: MachineConnection, value: unknown): Promise<boolean> {
+    const startedMs = currentTimeMs();
+    const trace = (outcome: string, attrs: Record<string, unknown> = {}) => this.recordEvent("server.agent.screen", {
+      machine_id: machineId, outcome, duration_ms: currentTimeMs() - startedMs, ...attrs,
+    });
+    if (!await this.isRuntimeAccountUsageDataBoundaryAuthorized(machineId, conn)) {
+      trace("unauthorized");
+      return false;
+    }
+    const parsed = safeParseAgentScreenMessage(value);
+    if (!parsed.success) {
+      trace("invalid");
+      return false;
+    }
+    const agent = await this.validateMachineAgentMessage(machineId, conn.serverId ?? null, parsed.agentId, "agent:screen");
+    if (!agent) {
+      trace("not_assigned");
+      return false;
+    }
+    // Only Bottega draws a screen: any other runtime's agent:screen is not kept.
+    if (agent.runtime !== "bottega") {
+      trace("not_bottega", { agent_id: agent.id });
+      return false;
+    }
+    const size = { agent_id: agent.id, bytes: agentScreenByteLength(parsed.screen), windows: parsed.screen.windows.length, truncated: parsed.screen.windows.some((win) => win.cut !== undefined) };
+    if (!await this.agentScreenOn(agent.serverId)) {
+      trace("flag_off", size);
+      return false;
+    }
+    if (this.machineConnections.get(machineId) !== conn) return false;
+    // Only a screen of the agent's current session is kept: none while it has no session (after a reset, before the
+    // daemon reports the new one), and none drawn in another session (an old session's frame arriving late).
+    if (!agent.sessionId || parsed.sessionId !== agent.sessionId) {
+      trace("other_session", size);
+      return false;
+    }
+    // Redis down, failing or slower than 1 s: the screen is dropped (never a failure of the agent's frames), the trace says so.
+    // Tagged with its session: the read serves it only while that is still the agent's session (a reset's missed delete).
+    const outcome = await this.writeAgentScreen({ agentId: agent.id, serverId: agent.serverId, machineId, sessionId: parsed.sessionId, screen: parsed.screen });
+    trace(outcome, size);
+    return outcome === "stored";
+  }
+
   protected async loadWorkersAssignedAgents(machineId: string): Promise<Array<{ id: string; serverId: string; assistantOwnerUserId: string | null }>> {
     return (await agentService.getAgentsForMachine(machineId)).map((agent) => ({
       id: agent.id,
@@ -8333,8 +9327,8 @@ export class AgentOrchestrator extends EventEmitter {
     return workersCacheService.read(machineId);
   }
 
-  protected async writeWorkersSnapshot(machineId: string, snapshot: unknown, receivedAt: string): Promise<void> {
-    await workersCacheService.write(machineId, snapshot, receivedAt);
+  protected async writeWorkersSnapshot(machineId: string, snapshot: unknown, receivedAt: string, omitted: WorkersSnapshotOmitted = {}): Promise<void> {
+    await workersCacheService.write(machineId, snapshot, receivedAt, omitted);
   }
 
   /** The nudge to an agent's viewers (its event room: no content, only a digest and a time). */
@@ -8348,7 +9342,8 @@ export class AgentOrchestrator extends EventEmitter {
    * (the usage snapshot's boundary), read with the strict schema (no brief,
    * directory, pid or message can be in it), cut to agents assigned to this
    * machine whose server has `worker_v1` on and to the caps
-   * (capWorkersSnapshotRows), stamped with this server's receive time. An
+   * (capWorkersSnapshot; how many rows each agent lost is kept beside it, for
+   * the read's `omitted`), stamped with this server's receive time. An
    * agent whose rows changed from the snapshot this one replaces (digest
    * differs, to or from none included) gets the nudge; a heartbeat that
    * changed nothing sends none. Anything else is dropped whole.
@@ -8387,12 +9382,12 @@ export class AgentOrchestrator extends EventEmitter {
     // #22 (docs/contracts/worker-holdings.md): a row's `conversations` are kept, and a row with none of them full
     // (no `object`: a Worker that holds nothing) too; the read shows each viewer only the ones they read
     // (workerHoldingsView.ts).
-    const workers = capWorkersSnapshotRows(parsed.data.workers, allowedIds);
+    const { kept: workers, omitted } = capWorkersSnapshot(parsed.data.workers, allowedIds);
     // A newer daemon's waiting list (docs/contracts/worker-events.md): the same agents, at most 10 each.
     const waiting = parsed.data.waiting ? capWorkersSnapshotWaiting(parsed.data.waiting, allowedIds) : undefined;
     const previous = await this.readWorkersSnapshot(machineId);
     const receivedAt = new Date(currentTimeMs()).toISOString();
-    await this.writeWorkersSnapshot(machineId, { ...parsed.data, workers, ...(waiting ? { waiting } : {}) }, receivedAt);
+    await this.writeWorkersSnapshot(machineId, { ...parsed.data, workers, ...(waiting ? { waiting } : {}) }, receivedAt, omitted);
     // #22: each launch's record of what it holds is replaced from its row (the resync source); best effort.
     let holdingsRecorded = 0;
     try {
@@ -8406,13 +9401,14 @@ export class AgentOrchestrator extends EventEmitter {
     } catch (error) {
       this.recordEvent("server.machine.worker_conversation_state", { machine_id: machineId, outcome: "error", error_class: errorClassOf(error) });
     }
-    this.runningWorkersPresence.record(machineId, workers, Date.parse(receivedAt));
+    this.runningWorkersPresence.record(machineId, workers, Date.parse(receivedAt), omitted);
     const presenceResent = this.resendRunningWorkersIfChanged(machineId, allowed.map((agent) => agent.id));
     const rowsOf = (rows: readonly WorkersSnapshotWireRow[], agentId: string) => rows.filter((row) => row.agentId === agentId);
     let nudged = 0;
     for (const agent of allowed) {
-      const digest = workersRowsDigest(rowsOf(workers, agent.id));
-      if (digest === workersRowsDigest(rowsOf(previous?.snapshot.workers ?? [], agent.id))) continue;
+      // What the caps dropped counts too: an agent that lost all its rows still gets the nudge when that changes.
+      const digest = workersRowsDigest(rowsOf(workers, agent.id), omitted[agent.id] ?? 0);
+      if (digest === workersRowsDigest(rowsOf(previous?.snapshot.workers ?? [], agent.id), previous?.omitted?.[agent.id] ?? 0)) continue;
       this.emitWorkersChanged(agent, { agentId: agent.id, digest, receivedAt });
       nudged += 1;
     }
@@ -8830,6 +9826,7 @@ export class AgentOrchestrator extends EventEmitter {
           agentMachineId: row.machineId,
           snapshotMachineId: row.machineId!,
           rows: stored?.snapshot.workers,
+          omitted: stored?.omitted,
           receivedAtMs: stored ? Date.parse(stored.receivedAt) : null,
           nowMs,
           machineConnected: connected.has(row.machineId!),
@@ -8841,6 +9838,25 @@ export class AgentOrchestrator extends EventEmitter {
       return new Map();
     }
     return counts;
+  }
+
+  /**
+   * The agent's running Workers on its Computer, named, for a move's
+   * preflight warning (shared agentMigrationWorkers.ts): its Computer's last
+   * Workers snapshot, while it is connected. Empty when none or unknown; a
+   * failed read is empty too (a warning never fails the check).
+   */
+  async getAgentMigrationRunningWorkers(agentId: string, machineId: string | null | undefined): Promise<AgentMigrationRunningWorker[]> {
+    if (!machineId) return [];
+    try {
+      const [snapshots, connected] = await Promise.all([this.readWorkersSnapshots([machineId]), this.connectedMachineIds([machineId])]);
+      const stored = snapshots.get(machineId);
+      if (!stored || !connected.has(machineId)) return [];
+      return agentMigrationRunningWorkers({ agentId, rows: stored.snapshot.workers, receivedAtMs: Date.parse(stored.receivedAt), nowMs: currentTimeMs() });
+    } catch (error) {
+      this.recordEvent("server.agent.running_workers.read_failed", { error_class: errorClassOf(error), agents_count: 1 });
+      return [];
+    }
   }
 
   protected async readWorkersSnapshots(machineIds: readonly string[]): Promise<Map<string, StoredWorkersSnapshot>> {
@@ -8866,9 +9882,14 @@ export class AgentOrchestrator extends EventEmitter {
    * failure reads as off). On, every check is enabled: per-server switches
    * per check need a settings home (a migration) and come later.
    */
-  async computerChecksEnabledFor(serverId: string): Promise<ComputerChecksEnabled | null> {
+  async computerChecksEnabledFor(serverId: string, options: { cached?: boolean } = {}): Promise<ComputerChecksEnabled | null> {
     try {
-      if ((await evaluateFeatureFlag({ key: COMPUTER_CHECKS_FEATURE_FLAG_KEY, serverId })).enabled !== true) return null;
+      // `cached`: the flag read cache, for the config sent on every Computer ready
+      // (#proj-deploy:#64). A report write decides by this flag, so it reads uncached.
+      const enabled = options.cached
+        ? await evaluateServerFlagCached(COMPUTER_CHECKS_FEATURE_FLAG_KEY, serverId)
+        : (await evaluateFeatureFlag({ key: COMPUTER_CHECKS_FEATURE_FLAG_KEY, serverId })).enabled;
+      if (enabled !== true) return null;
     } catch {
       return null;
     }
@@ -8918,7 +9939,7 @@ export class AgentOrchestrator extends EventEmitter {
   protected async sendComputerChecksConfig(machineId: string, conn: MachineConnection): Promise<void> {
     try {
       if (!conn.capabilities.has(DAEMON_CAPABILITY_COMPUTER_CHECKS)) return;
-      const enabled = await this.computerChecksEnabledFor(conn.serverId);
+      const enabled = await this.computerChecksEnabledFor(conn.serverId, { cached: true });
       if (!enabled || this.machineConnections.get(machineId) !== conn) return;
       await this.sendToMachine(machineId, { type: "computer:checks:config", enabled });
     } catch (error) {
@@ -8961,6 +9982,87 @@ export class AgentOrchestrator extends EventEmitter {
       .then(() => this.ingestComputerChecksReportNow(machineId, conn, value));
     conn.computerChecksIngest = next;
     return next;
+  }
+
+  /**
+   * `machine:runtime_auth:status`: serialize per connection in WebSocket
+   * arrival order (#onboarding-AAA-v3:#33) so an earlier progressive interim
+   * frame can never overtake a later final frame during async authorization or
+   * Redis writes, nor split-brain `status` and `lastAccounts`.
+   */
+  protected ingestRuntimeAuthStatus(machineId: string, conn: MachineConnection, rawReport: unknown): Promise<void> {
+    const next = (conn.runtimeAuthStatusIngest ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => this.ingestRuntimeAuthStatusNow(machineId, conn, rawReport));
+    conn.runtimeAuthStatusIngest = next;
+    return next;
+  }
+
+  private async ingestRuntimeAuthStatusNow(machineId: string, conn: MachineConnection, rawReport: unknown): Promise<void> {
+    if (this.machineConnections.get(machineId) !== conn) return;
+    // Same boundary as the usage cache: only a Computer with an attaching
+    // human may populate a status that names (masked) accounts.
+    if (!await this.isRuntimeAccountUsageDataBoundaryAuthorized(machineId, conn)) return;
+    // The connection may have been replaced while authorization was checked.
+    if (this.machineConnections.get(machineId) !== conn) return;
+    const parsed = runtimeAuthStatusReportSchema.safeParse(rawReport);
+    if (!parsed.success) {
+      addTraceEvent("runtime_auth.status.rejected", { machine_id: machineId });
+      return;
+    }
+    // `upgradable`, `installable`, `updates`, and `logged_out.lastAccount` are kept apart: an older replica's strict schema would refuse a stored report with them.
+    const { upgradable, installable, updates, ...rawStatusReport } = parsed.data;
+    const { statusReport, lastAccounts } = stripRuntimeAuthLastAccounts(rawStatusReport);
+    await runtimeAuthService.recordStatus(machineId, statusReport);
+    const recoveredRuntimes = await runtimeAuthService.recordDefiniteStatusAndDetectSignInRecovery(machineId, statusReport);
+    await runtimeAuthService.recordLastAccounts(machineId, lastAccounts);
+    if (upgradable) await runtimeAuthService.recordUpgradable(machineId, upgradable);
+    if (installable) await runtimeAuthService.recordInstallable(machineId, installable);
+    // Each report's `updates` replaces the last (a runtime missing from it: no answer yet); one with `upgradable` but no `updates` (a Computer from before the check) clears it.
+    if (updates || upgradable) await runtimeAuthService.recordUpdates(machineId, updates ?? {});
+    // Content-free: each viewer re-reads the machine through its own permission check.
+    this.io?.to(`server:${conn.serverId}`).emit("machine:runtime_auth:updated", { machineId });
+    // #proj-runtime:#155: when a runtime's last definite status transitions
+    // from `logged_out` to `logged_in` (ignoring intervening `unknown` probe
+    // failures/timeouts, e.g. out-of-band CLI sign-in, macOS Keychain unlock,
+    // or recovery across a Computer restart where credentialDiskWatch sees no
+    // new post-startup mtime change), lift sign-in pauses
+    // (`runtime_login_required` / `user_reauth`) for agents on that shared
+    // sign-in. Only claim the 15m per-(machine, runtime) anti-cycle window
+    // when at least one agent actually has a liftable sign-in pause, so an
+    // idle transition does not burn the window for a subsequent terminal
+    // sign-in. A steady `logged_in` report or `logged_in -> unknown ->
+    // logged_in` flap (e.g. revoked Codex token) still lifts nothing.
+    if (recoveredRuntimes.length > 0) {
+      try {
+        const agents = await this.loadAgentsForReadyReconcile(machineId);
+        for (const runtime of recoveredRuntimes) {
+          const candidates = agents.filter((agent) => sharedCredentialsAuthRuntime(agent) === runtime);
+          let hasLiftable = false;
+          for (const agent of candidates) {
+            if (await this.wakeCrashLoopBreaker.hasCredentialsChangeLiftableBlock(agent.id, "sign_in")) {
+              hasLiftable = true;
+              break;
+            }
+          }
+          if (!hasLiftable) continue;
+          let claimed = false;
+          try {
+            claimed = (await this.replicaStateStore.claimDiskCredentialLift?.(machineId, runtime)) ?? false;
+          } catch (err) {
+            addTraceEvent("runtime_credentials.changed.throttled", { machine_id: machineId, runtime, reason: "claim_failed", error_class: errorClassOf(err) });
+            continue;
+          }
+          if (!claimed) {
+            addTraceEvent("runtime_credentials.changed.throttled", { machine_id: machineId, runtime, reason: "window" });
+            continue;
+          }
+          await this.liftRuntimeCredentialBlocks(machineId, runtime, "status_recovery", candidates);
+        }
+      } catch (error) {
+        console.warn(`[Machine ${machineId}] Lifting sign-in pauses after status_recovery failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   }
 
   private async ingestComputerChecksReportNow(machineId: string, conn: MachineConnection, value: unknown): Promise<boolean> {
@@ -9027,7 +10129,7 @@ export class AgentOrchestrator extends EventEmitter {
   /** Same-machine grouping: ask a freshly ready daemon for its per-server host hash while the flag is on. */
   protected async requestHostIdentity(machineId: string, serverId: string): Promise<void> {
     try {
-      if (!(await computerHostIdentityService.isHostIdentityEnabled(serverId))) return;
+      if (!(await computerHostIdentityService.isHostIdentityEnabled(serverId, { cached: true }))) return;
       await this.sendToMachine(machineId, { type: "machine:host_identity:request" });
     } catch (error) {
       console.warn(`[Machine ${machineId}] host identity request failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -9300,11 +10402,13 @@ export class AgentOrchestrator extends EventEmitter {
       const conn = this.machineConnections.get(machineId);
       if (conn) {
         // Worker v1 step 2: an OAR-only runtime counts for Workers only once reported (workerRuntimesFor):
-        // a rescan that adds or drops one tells this machine to ask for its features again.
-        const oarOnlyBefore = conn.runtimes ? conn.runtimes.filter(isOarOnlyRuntime).sort().join(",") : null;
+        // a report that adds or drops one tells this machine to ask for its features again. That includes
+        // the first report of a connection (none before): agents started and features answered before it
+        // saw none of them (#raft-airwing-1:#42: dsh "not allowed" for minutes after a daemon restart).
+        const oarOnlyBefore = (conn.runtimes ?? []).filter(isOarOnlyRuntime).sort().join(",");
         const oarOnlyAfter = payload.runtimes.filter(isOarOnlyRuntime).sort().join(",");
         conn.runtimes = payload.runtimes;
-        if (oarOnlyBefore !== null && oarOnlyBefore !== oarOnlyAfter && conn.serverId) {
+        if (oarOnlyBefore !== oarOnlyAfter && conn.serverId) {
           void this.trySendAppTransport(machineId, { type: SERVER_FEATURES_CHANGED_SOCKET_EVENT, serverId: conn.serverId, keys: ["worker_runtimes"] }).catch(() => {});
         }
         conn.runtimeVersions = payload.runtimeVersions ?? {};
@@ -9479,7 +10583,7 @@ export class AgentOrchestrator extends EventEmitter {
     }
     // The wake hands the message over in agent:start: the oldest buffered
     // message a system-app delivery guard does not keep back.
-    const buffered = this.localInboxes.peek(agent.id);
+    const buffered = this.localInboxes.peek(agent.id).filter(message => !isCurrentTurnOnlyNotice(message));
     const [wakeMessage] = buffered.some((message) => message.third_party_event)
       ? await this.guardBufferedSystemAppEvents(agent.id, buffered)
       : buffered;
@@ -9566,10 +10670,14 @@ export class AgentOrchestrator extends EventEmitter {
     let conn = this.machineConnections.get(machineId);
     if (!conn || (expectedWs && conn.ws !== expectedWs)) {
       try {
-        if (expectedWs?.readyState === 1) expectedWs.close(close?.code, close?.reason);
+        if (expectedWs?.readyState === 1 && !this.parkedRefusedConnections.has(expectedWs)) expectedWs.close(close?.code, close?.reason);
       } catch { /* ignore */ }
       return;
     }
+    // #188: its held connect-edge frames never run on a connection that is going.
+    this.dropConnectEdgeHold(machineId, conn, close?.reason || "connection_closed");
+    // #188: an inventory ready waiting for this connection's reconcile to settle stops waiting.
+    conn.readyReconcileSettle?.settle("connection_gone");
     if (conn.replicaGeneration) {
       const replacementGeneration = {
         connectionEpochId: conn.connectionEpochId,
@@ -9610,9 +10718,10 @@ export class AgentOrchestrator extends EventEmitter {
     // there is nothing to converge, and the next `ready` on reconnect re-enqueues.
     this.cancelPendingCapabilities(machineId);
     try {
-      if (conn.ws.readyState === 1) conn.ws.close(close?.code, close?.reason);
+      // A parked version-refused socket stays open: the registry owns it now.
+      if (conn.ws.readyState === 1 && !this.parkedRefusedConnections.has(conn.ws)) conn.ws.close(close?.code, close?.reason);
     } catch { /* ignore */ }
-    this.machineConnections.delete(machineId);
+    this.deleteMachineConnection(machineId);
     runtimeAuthService.forgetMachineKeepalive(machineId);
     // RFC 069 §8: this process can no longer send status; a reconnect starts a
     // fresh sequence check, so its versions only hold memory.
@@ -9662,10 +10771,19 @@ export class AgentOrchestrator extends EventEmitter {
     expectedGeneration?: string,
   ): Promise<void> {
     let timeout: ReturnType<typeof setTimeout> | undefined;
-    const operations = Promise.allSettled([
-      this.replicaStateStore.unregisterMachineReplica(machineId, expectedGeneration),
-      this.replicaStateStore.clearMachineMeta(machineId),
-    ]);
+    // The meta clear is conditional on the same owner and generation as the
+    // unregister, so it runs first: once the unregister deletes the owner
+    // keys, the conditional clear would find no owner and keep the meta. A
+    // Computer that already re-registered elsewhere keeps its meta.
+    const operations = (async (): Promise<PromiseSettledResult<void>[]> => {
+      const [metaCleared] = await Promise.allSettled([
+        this.replicaStateStore.clearMachineMeta(machineId, expectedGeneration),
+      ]);
+      const [unregistered] = await Promise.allSettled([
+        this.replicaStateStore.unregisterMachineReplica(machineId, expectedGeneration),
+      ]);
+      return [unregistered, metaCleared];
+    })();
     const timeoutPromise = new Promise<"timeout">((resolve) => {
       timeout = setTimeout(() => resolve("timeout"), MACHINE_REPLICA_UNREGISTER_TIMEOUT_MS);
     });
@@ -9840,6 +10958,10 @@ export class AgentOrchestrator extends EventEmitter {
     principalKind: MachineConnectionPrincipalKind = "unknown",
     /** The epoch `machine:context` already carried (task #365); minted here when absent. */
     connectionEpochId: string = newMachineConnectionEpochId(machineId),
+    /** slock_long_connections_by_ingress labels from the upgrade request; null: not counted. */
+    ingressLabels: IngressMetricLabels | null = null,
+    /** The handshake's computerApiKeyFingerprint, for a Computer key. */
+    computerKeyFingerprint: string | null = null,
   ) {
     // #150: before any await, so a `ready` that beats registration is kept.
     this.registeringSockets.set(ws, null);
@@ -9879,6 +11001,19 @@ export class AgentOrchestrator extends EventEmitter {
           span.end("ok", { attrs: { outcome: "legacy_principal_fenced" } });
           return;
         }
+        // A Computer key rotated in place since this handshake verified it:
+        // closed before it replaces anything, so the new key's connection
+        // (maybe already here) stays. The re-check below covers a rotation
+        // that lands during the awaits in between.
+        if (principalKind === "computer" && this.computerKeyRotatedSince(machineId, computerKeyFingerprint)) {
+          try {
+            ws.close(MACHINE_CREDENTIAL_CHANGED_CLOSE_CODE, "machine_computer_key_rotated");
+          } catch {
+            // Already closed.
+          }
+          span.end("ok", { attrs: { outcome: "computer_key_rotated" } });
+          return;
+        }
 
         // Task #374: the winner of a duplicate decision is still alive; this
         // connection would take its lease and restart the kicking. Refused
@@ -9903,6 +11038,7 @@ export class AgentOrchestrator extends EventEmitter {
           machineId,
           serverId,
           principalKind,
+          computerKeyFingerprint,
           connectionEpochId,
           replicaGeneration: null,
           heartbeatTimer: null,
@@ -9922,6 +11058,7 @@ export class AgentOrchestrator extends EventEmitter {
           computerVersion: null,
           daemonInstanceId: null,
           traceContext,
+          ingressLabels,
           // #150: no agent:start / agent:deliver reaches this socket until its
           // ready passes the version floor (isMachineAwaitingReady).
           readyAccepted: false,
@@ -9932,7 +11069,7 @@ export class AgentOrchestrator extends EventEmitter {
         // Taken by this connection: a later `ready` on another session must
         // not find an older session's close here.
         this.machineLastDisconnectAt.delete(machineId);
-        this.machineConnections.set(machineId, conn);
+        this.setMachineConnection(machineId, conn);
         // Its agents' states were sent by another replica meanwhile.
         this.agentActivityStateFanout.resetMachine(machineId);
 
@@ -9949,6 +11086,19 @@ export class AgentOrchestrator extends EventEmitter {
           }
           span.end("ok", { attrs: { outcome: "legacy_principal_fenced" } });
           return;
+        }
+
+        // The same window for a Computer key rotated in place (adoption,
+        // handover): a handshake that verified the old key before the rotation
+        // committed registers after the drop passed. Once visible here, a later
+        // drop finds it; an earlier one was remembered.
+        if (principalKind === "computer") {
+          const rotated = this.computerKeyRotatedSince(machineId, computerKeyFingerprint);
+          if (rotated && this.machineConnections.get(machineId)?.ws === ws) {
+            await this.dropMachineConnectionForCredentialChange(machineId, "computer_key_rotated", rotated);
+            span.end("ok", { attrs: { outcome: "computer_key_rotated" } });
+            return;
+          }
         }
 
         // #150: a `ready` that arrived before this socket was the machine's
@@ -10206,21 +11356,21 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
-   * Ready admission, observe only (readyAdmission.ts): an inbound frame other
-   * than `ready` on a connection whose ready is not accepted yet. Every one is
-   * counted by type and disposition; one off the pre-ready list (one an
-   * enforcing gate would drop) is also traced, once per type per connection
-   * (the version is not known yet: join the connection's ready by
-   * machine_id). The frame is handled as before either way.
+   * Ready admission (readyAdmission.ts): an inbound frame other than `ready`
+   * on a connection whose ready is not accepted yet. Every one is counted by
+   * type and disposition; one off the pre-ready list is also traced, once per
+   * type per connection (the version is not known yet: join the connection's
+   * ready by machine_id). Returns the disposition: the caller drops a
+   * `would_drop` frame (not handled, not queued).
    */
-  private recordFrameBeforeReady(conn: MachineConnection, type: string): void {
-    if (type === "ready") return;
+  private admitFrameBeforeReady(conn: MachineConnection, type: string): "allowed" | "would_drop" {
+    if (type === "ready") return "allowed";
     const disposition = preReadyFrameDisposition(type);
     const messageType = preReadyFrameTypeLabel(type);
     machinePreReadyFramesTotal.inc({ message_type: messageType, disposition });
-    if (disposition === "allowed") return;
+    if (disposition === "allowed") return disposition;
     const traced = conn.preReadyFrameTypesTraced ??= new Set();
-    if (traced.has(messageType)) return;
+    if (traced.has(messageType)) return disposition;
     traced.add(messageType);
     this.recordEvent("server.machine.frame.before_ready", {
       machine_id: conn.machineId,
@@ -10228,6 +11378,7 @@ export class AgentOrchestrator extends EventEmitter {
       message_type: messageType,
       disposition,
     });
+    return disposition;
   }
 
   /**
@@ -10257,17 +11408,284 @@ export class AgentOrchestrator extends EventEmitter {
     }
   }
 
+  /**
+   * Hold this connection's later frames (MachineConnection.readySlotWait)
+   * from the moment its `ready` is handled (reconnect admission on). The
+   * returned function lets them go (idempotent); the ready calls it once its
+   * reconcile's per-agent pass is over, or when it stops before reconciling,
+   * so no status, activity or start ack sent after the ready is applied
+   * before the ready's (up to 60 s older) snapshot. Nothing in that part of
+   * the reconcile waits for a frame of this Computer (start acks are state,
+   * hasPendingAgentStart; sends do not wait for replies), so the hold cannot
+   * deadlock it. Leak guard: let go anyway after the longest wait plus the
+   * slot's own ceiling, should a path skip the release (expected never).
+   */
+  private holdMachineFramesForReadySlot(conn: MachineConnection): ReadyFramesRelease {
+    let resolveHeld!: () => void;
+    const held = new Promise<void>((resolve) => { resolveHeld = resolve; });
+    conn.readySlotWait = held;
+    let released = false;
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    const armGuard = () => {
+      if (guard) clearTimeout(guard);
+      if (released) return;
+      guard = setTimeout(letFramesGo, daemonReadySlotWaitMs() + DAEMON_READY_SLOT_CEILING_MS);
+      guard.unref?.();
+    };
+    const letFramesGo: ReadyFramesRelease = Object.assign(() => {
+      released = true;
+      clearTimeout(guard);
+      if (conn.readySlotWait === held) conn.readySlotWait = undefined;
+      resolveHeld();
+    }, {
+      // #188: after a wait for the previous reconcile to settle, the guard
+      // covers this ready's own slot wait and ceiling again.
+      rearm: armGuard,
+    });
+    armGuard();
+    return letFramesGo;
+  }
+
+  /** connectEdgeHold.ts's bound; a field so a test can reach it without the ingress rate limit. */
+  protected connectEdgeHoldMaxFrames = CONNECT_EDGE_HOLD_MAX_FRAMES;
+
+  /** The leak guard's period (see openConnectEdgeHold); a method so a test can shorten it. */
+  protected connectEdgeHoldGuardMs(): number {
+    return daemonReadySlotWaitMs() + DAEMON_READY_SLOT_CEILING_MS;
+  }
+
+  /**
+   * #188 (connectEdgeHold.ts): open the connection's hold for connect-edge
+   * frames. Leak guard: a ready that never comes lets them run anyway after
+   * the longest ready wait plus the slot's ceiling (as before this hold).
+   * Released that way they run once: a released frame is never held again.
+   */
+  private openConnectEdgeHold(machineId: string, conn: MachineConnection): ConnectEdgeHold {
+    const hold = new ConnectEdgeHold(Date.now(), this.connectEdgeHoldMaxFrames);
+    conn.connectEdgeHold = hold;
+    const guard = setTimeout(() => {
+      if (conn.connectEdgeHold === hold) void this.releaseConnectEdgeHold(machineId, conn, "no_ready");
+    }, this.connectEdgeHoldGuardMs());
+    guard.unref?.();
+    conn.connectEdgeHoldGuard = guard;
+    return hold;
+  }
+
+  private settleConnectEdgeHold(conn: MachineConnection): ConnectEdgeHold | undefined {
+    const hold = conn.connectEdgeHold;
+    if (!hold) return undefined;
+    conn.connectEdgeHold = undefined;
+    if (conn.connectEdgeHoldGuard) clearTimeout(conn.connectEdgeHoldGuard);
+    conn.connectEdgeHoldGuard = undefined;
+    return hold;
+  }
+
+  /** Run the held frames in arrival order; settles once they all have. */
+  private async releaseConnectEdgeHold(machineId: string, conn: MachineConnection, reason: "slot_held" | "admission_off" | "no_ready"): Promise<void> {
+    const hold = this.settleConnectEdgeHold(conn);
+    if (!hold || hold.state !== "holding") return;
+    this.recordEvent("server.machine.ready.admission", {
+      machine_id: machineId,
+      server_id: conn.serverId,
+      outcome: "frames_released",
+      reason,
+      held_count: hold.held,
+      waited_ms: Date.now() - hold.openedAtMs,
+    });
+    await hold.release();
+  }
+
+  /** The connection will not reconcile: its held frames are dropped, counted. */
+  private dropConnectEdgeHold(machineId: string, conn: MachineConnection, reason: string): void {
+    const hold = this.settleConnectEdgeHold(conn);
+    if (!hold) return;
+    const dropped = hold.drop();
+    if (dropped === 0) return;
+    this.recordEvent("server.machine.ready.admission", {
+      machine_id: machineId,
+      server_id: conn.serverId,
+      outcome: "frames_dropped",
+      reason,
+      dropped_count: dropped,
+      waited_ms: Date.now() - hold.openedAtMs,
+    });
+  }
+
+  /** At the bound: closed with 1013 `admission_queue_full`, its held frames dropped. */
+  private closeForConnectEdgeQueueFull(machineId: string, conn: MachineConnection, hold: ConnectEdgeHold, frameType: string): void {
+    console.warn(`[Machine ${machineId}] ${hold.held} connect-edge frames held before ready; closing the connection (${DAEMON_READY_BUSY_CLOSE_CODE} ${CONNECT_EDGE_QUEUE_FULL_REASON})`);
+    this.recordEvent("server.machine.ready.admission", {
+      machine_id: machineId,
+      server_id: conn.serverId,
+      outcome: "closed",
+      reason: CONNECT_EDGE_QUEUE_FULL_REASON,
+      held_count: hold.held,
+      frame_type: frameType,
+    });
+    this.dropConnectEdgeHold(machineId, conn, CONNECT_EDGE_QUEUE_FULL_REASON);
+    try {
+      if (conn.ws.readyState === 1) conn.ws.close(DAEMON_READY_BUSY_CLOSE_CODE, CONNECT_EDGE_QUEUE_FULL_REASON);
+    } catch (error) {
+      console.warn(`[Machine ${machineId}] queue-full close failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * #proj-raft-computer:#188 (readyInventoryOnly.ts): a full ready's reconcile
+   * from the moment it is decided until it settled. Returns the settle
+   * function (idempotent): called once the fingerprint was stored or not
+   * (after every tail pass), or when the ready stops before reconciling, or
+   * when the connection is cleared.
+   */
+  private openReadyReconcileSettle(conn: MachineConnection, seq: number): (outcome?: "settled" | "connection_gone") => void {
+    let resolveSettled!: (outcome: "settled" | "connection_gone") => void;
+    let done = false;
+    const record: ReadyReconcileSettle = {
+      seq,
+      settled: new Promise((resolve) => { resolveSettled = resolve; }),
+      settle: (outcome) => {
+        if (done) return;
+        done = true;
+        if (conn.readyReconcileSettle === record) conn.readyReconcileSettle = undefined;
+        resolveSettled(outcome);
+      },
+    };
+    conn.readyReconcileSettle = record;
+    return (outcome = "settled") => record.settle(outcome);
+  }
+
+  /**
+   * #proj-raft-computer:#188: reconnect admission on, a detection round's
+   * inventory ready that finds this connection's newest full reconcile queued
+   * or running waits until it settled, then decides light or full by the
+   * usual rules (readyInventoryOnly.ts). The frames behind the ready keep
+   * waiting behind it (its readySlotWait). Bounded: at most the longest a
+   * reconcile can wait for and hold its slot; past that, or when the
+   * connection goes meanwhile, the caller takes the full path or drops the
+   * ready. Null: nothing to wait for (no await).
+   */
+  private waitForReadyReconcileSettle(machineId: string, conn: MachineConnection): Promise<{ outcome: "settled" | "timeout" | "connection_gone"; waitedMs: number }> | null {
+    const pending = conn.readyReconcileSettle;
+    if (!pending || pending.seq !== conn.readyReconcileSeq) return null;
+    const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), daemonReadySlotWaitMs() + DAEMON_READY_SLOT_CEILING_MS);
+      timer.unref?.();
+    });
+    return Promise.race([pending.settled, timedOut]).then((result) => {
+      clearTimeout(timer);
+      const gone = result === "connection_gone" || conn.ws.readyState !== 1 || this.machineConnections.get(machineId) !== conn;
+      return { outcome: gone ? "connection_gone" as const : result, waitedMs: Date.now() - startedAt };
+    });
+  }
+
+  /**
+   * Reconnect admission fallback (services/reconnectAdmission.ts): a slot for
+   * this ready's reconcile, waiting at most DAEMON_READY_SLOT_WAIT_MS (60 s). Null
+   * when the connection went away during the wait (nothing to reconcile), or
+   * when none came free: the connection is then closed with 1013
+   * `admission_wait_timeout` and the daemon reconnects with its backoff
+   * (expected never; counted, and reported as an admission refusal).
+   */
+  private async waitForReadyReconcileSlot(machineId: string, conn: MachineConnection | undefined): Promise<SlotLease | null> {
+    const startedAt = Date.now();
+    const waitMs = daemonReadySlotWaitMs();
+    const acquired = await daemonAdmissionGate().acquire(waitMs);
+    if (acquired) {
+      const lease = withCeiling(acquired, DAEMON_READY_SLOT_CEILING_MS);
+      // The wait may have outlived the connection: a closed or replaced one
+      // is not reconciled (its successor sends its own ready).
+      if (conn && (conn.ws.readyState !== 1 || this.machineConnections.get(machineId) !== conn)) {
+        lease.release("stale");
+        this.dropConnectEdgeHold(machineId, conn, "connection_gone");
+        this.recordEvent("server.machine.ready.admission", {
+          machine_id: machineId,
+          server_id: conn.serverId,
+          outcome: "skipped",
+          reason: "connection_gone",
+          waited_ms: Date.now() - startedAt,
+        });
+        return null;
+      }
+      return lease;
+    }
+    console.warn(`[Machine ${machineId}] No ready reconcile slot within ${waitMs}ms; closing the connection (${DAEMON_READY_BUSY_CLOSE_CODE} ${DAEMON_READY_WAIT_TIMEOUT_REASON})`);
+    this.recordEvent("server.machine.ready.admission", {
+      machine_id: machineId,
+      server_id: conn?.serverId ?? "",
+      outcome: "closed",
+      reason: DAEMON_READY_WAIT_TIMEOUT_REASON,
+      waited_ms: Date.now() - startedAt,
+    });
+    if (conn) this.dropConnectEdgeHold(machineId, conn, DAEMON_READY_WAIT_TIMEOUT_REASON);
+    try {
+      if (conn && conn.ws.readyState === 1) conn.ws.close(DAEMON_READY_BUSY_CLOSE_CODE, DAEMON_READY_WAIT_TIMEOUT_REASON);
+    } catch (error) {
+      console.warn(`[Machine ${machineId}] busy close failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return null;
+  }
+
+  /**
+   * The 4005 refusal of a `ready`: below the built-in version floor
+   * (`computer_version_unsupported`), or, ready admission
+   * (readyAdmission.ts), a supported version naming no valid daemon instance
+   * (`daemon_instance_id_invalid`). Both are remembered for the handshake's
+   * short-circuit (409 for a minute) and release the machine. Only a version
+   * refusal marks the machine version-refused (the Computer page's reinstall
+   * notice), ends its pending starts with the version reason and traces
+   * `server.computer.version_refused`; an instance-id refusal is traced as
+   * `server.machine.ready.admission` by the caller and the machine just stays
+   * offline.
+   *
+   * An instance-id refusal closes with 4005. A version refusal parks the
+   * socket instead (parkedRefusedConnections.ts): Computers below the floor
+   * reset their backoff whenever a socket opens and ignore close codes, so
+   * any close brings them straight back; parked, the socket stays open and
+   * idle with JSON keepalives (their watchdog counts only JSON messages).
+   * Over the park cap it closes with 4005 as before.
+   */
   private async refuseUnsupportedComputerAtReady(
     machineId: string,
     conn: MachineConnection,
     computerVersion: string | null | undefined,
     daemonVersion: string | null | undefined,
+    closeReason: typeof COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON | typeof DAEMON_INSTANCE_ID_INVALID_CLOSE_REASON = COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON,
   ): Promise<void> {
     await this.recordReportedMachineComputerVersion(machineId, computerVersion, "ready");
     // Its next handshakes within MACHINE_CONNECT_VERSION_REFUSAL_TTL_SECONDS are
     // refused before verification, so the daemon backs off (routes/daemon.ts).
     const fingerprint = machineConnectFingerprintOf(conn.ws);
     if (fingerprint) await rememberMachineConnectVersionRefusal(fingerprint);
+    if (closeReason === COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON) await this.recordComputerVersionRefusal(machineId, conn, computerVersion);
+    machineConnectionsRefusedTotal.inc({ reason: closeReason, daemon_version: daemonVersionLabel(daemonVersion ?? null) });
+    // Parked before the disconnect below, which then leaves this socket open
+    // (clearMachineConnection) while it releases the machine as for a close.
+    const parked = closeReason === COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON
+      && this.parkedRefusedConnections.park(conn.ws as unknown as ParkableSocket, { fingerprint, machineId }) === "parked";
+    if (!parked) {
+      try {
+        conn.ws.close(COMPUTER_VERSION_UNSUPPORTED_CLOSE_CODE, closeReason);
+      } catch {
+        // `handleMachineDisconnect` below still removes server-side ownership.
+      }
+    }
+    await this.handleMachineDisconnect(machineId, conn.ws, {
+      cause: closeReason,
+      closeCode: COMPUTER_VERSION_UNSUPPORTED_CLOSE_CODE,
+      closeReason,
+    });
+    const pending = this.pendingMachineDisconnects.get(machineId);
+    if (pending) await this.applyMachineDisconnectProjection(machineId, pending, { awaited: true });
+  }
+
+  /** The version part of refuseUnsupportedComputerAtReady: the machine row, its pending starts, the trace. */
+  private async recordComputerVersionRefusal(
+    machineId: string,
+    conn: MachineConnection,
+    computerVersion: string | null | undefined,
+  ): Promise<void> {
     // The machine is never online now: this is how the web keeps showing its
     // owner the reinstall entry (bounded to recent refusals).
     // A ready with no version also clears the stored one (an earlier report is
@@ -10279,25 +11697,12 @@ export class AgentOrchestrator extends EventEmitter {
     });
     this.machineVersionRefusalCache.delete(machineId);
     await this.terminalizePendingStartsOfRefusedMachine(machineId);
-    machineConnectionsRefusedTotal.inc({ reason: COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON, daemon_version: daemonVersionLabel(daemonVersion ?? null) });
     this.recordEvent("server.computer.version_refused", {
       machine_id: machineId,
       server_id: conn.serverId,
       computer_version: computerVersion?.trim() || "",
       reason: computerVersion?.trim() ? "computer_version_unsupported" : "computer_version_unknown",
     });
-    try {
-      conn.ws.close(COMPUTER_VERSION_UNSUPPORTED_CLOSE_CODE, COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON);
-    } catch {
-      // `handleMachineDisconnect` below still removes server-side ownership.
-    }
-    await this.handleMachineDisconnect(machineId, conn.ws, {
-      cause: COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON,
-      closeCode: COMPUTER_VERSION_UNSUPPORTED_CLOSE_CODE,
-      closeReason: COMPUTER_VERSION_UNSUPPORTED_CLOSE_REASON,
-    });
-    const pending = this.pendingMachineDisconnects.get(machineId);
-    if (pending) await this.applyMachineDisconnectProjection(machineId, pending);
   }
 
   /**
@@ -10308,14 +11713,25 @@ export class AgentOrchestrator extends EventEmitter {
    */
   async dropMachineConnectionForCredentialChange(
     machineId: string,
-    reason: "credential_rotated" | "credential_revoked",
+    reason: MachineConnectionDropReason,
+    options?: MachineConnectionDropOptions,
   ): Promise<boolean> {
+    if (reason === "computer_key_rotated" && options?.keepComputerKeyFingerprint) {
+      this.rememberComputerKeyRotation(machineId, options.keepComputerKeyFingerprint);
+    }
     const conn = this.machineConnections.get(machineId);
     // Only the connection the changed key authenticated: rotating the legacy
     // sk_machine_* key leaves a Computer connection on the same machine alone,
     // and revoking a Computer leaves a legacy one alone.
     const affectedPrincipal = reason === "credential_rotated" ? "legacy_machine" : "computer";
     if (!conn || conn.principalKind !== affectedPrincipal) return false;
+    // A Computer key replaced in place: the new key's own connection (its
+    // holder may already have connected here) stays; any other goes.
+    if (
+      reason === "computer_key_rotated"
+      && options?.keepComputerKeyFingerprint
+      && conn.computerKeyFingerprint === options.keepComputerKeyFingerprint
+    ) return false;
     const closeReason = `machine_${reason}` as const;
     try {
       conn.ws.close(MACHINE_CREDENTIAL_CHANGED_CLOSE_CODE, closeReason);
@@ -10329,9 +11745,24 @@ export class AgentOrchestrator extends EventEmitter {
     });
     const pending = this.pendingMachineDisconnects.get(machineId);
     if (pending) {
-      await this.applyMachineDisconnectProjection(machineId, pending);
+      await this.applyMachineDisconnectProjection(machineId, pending, { awaited: true });
     }
     return true;
+  }
+
+  private rememberComputerKeyRotation(machineId: string, keepComputerKeyFingerprint: string): void {
+    const now = this.clock.now();
+    for (const [id, rotation] of this.recentComputerKeyRotations) {
+      if (rotation.untilMs <= now) this.recentComputerKeyRotations.delete(id);
+    }
+    this.recentComputerKeyRotations.set(machineId, { keepComputerKeyFingerprint, untilMs: now + COMPUTER_KEY_ROTATION_RECHECK_MS });
+  }
+
+  /** A rotation of this machine's Computer key seen lately that a connection opened by `fingerprint` predates. */
+  private computerKeyRotatedSince(machineId: string, fingerprint: string | null): { keepComputerKeyFingerprint: string } | null {
+    const rotation = this.recentComputerKeyRotations.get(machineId);
+    if (!rotation || rotation.untilMs <= this.clock.now()) return null;
+    return rotation.keepComputerKeyFingerprint === fingerprint ? null : { keepComputerKeyFingerprint: rotation.keepComputerKeyFingerprint };
   }
 
   async disconnectMachineForUnlink(machineId: string): Promise<boolean> {
@@ -10351,7 +11782,7 @@ export class AgentOrchestrator extends EventEmitter {
     });
     const pending = this.pendingMachineDisconnects.get(machineId);
     if (pending) {
-      await this.applyMachineDisconnectProjection(machineId, pending);
+      await this.applyMachineDisconnectProjection(machineId, pending, { awaited: true });
     }
     return true;
   }
@@ -10372,7 +11803,19 @@ export class AgentOrchestrator extends EventEmitter {
     // Refuse new connections from this point on (see drainingMachineConnections);
     // set before the snapshot so no connection can slip between the two.
     this.drainingMachineConnections = true;
-    return closeConnectionsForDrain(this.machineConnections.values(), options);
+    // Parked version-refused sockets get the same going-away, on their own
+    // spread over the same window, so they neither delay the real
+    // connections' closes nor reconnect (to a full handshake) all at once.
+    const [result] = await Promise.all([
+      closeConnectionsForDrain(this.machineConnections.values(), options),
+      closeConnectionsForDrain(this.parkedRefusedConnections.snapshot(), options),
+    ]);
+    return result;
+  }
+
+  /** True while `ws` is (or was) a parked version-refused socket: its close is not a machine disconnect. */
+  isParkedRefusedSocket(ws: object): boolean {
+    return this.parkedRefusedConnections.wasParked(ws);
   }
 
   /** True once the drain going-away has started on this task (task #268). */
@@ -10662,10 +12105,17 @@ export class AgentOrchestrator extends EventEmitter {
     return evaluateBroadcastPolicy(input);
   }
 
-  protected async dispatchPendingComputerLifecycleOperations(): Promise<void> {
-    const claimed = await this.claimPendingComputerLifecycleDispatches([
-      ...this.machineConnections.keys(),
-    ]);
+  /**
+   * Claims and sends queued Computer lifecycle operations. With no argument,
+   * for every Computer connected to this replica (startup and the 30 s
+   * sweep); a `ready` passes only its own Computer, so a reconnect wave does
+   * not run one claim over every connected Computer per ready
+   * (#proj-deploy:#64, same reason as the archive ops below).
+   */
+  protected async dispatchPendingComputerLifecycleOperations(
+    machineIds: string[] = [...this.machineConnections.keys()],
+  ): Promise<void> {
+    const claimed = await this.claimPendingComputerLifecycleDispatches(machineIds);
     for (const operation of claimed) {
       await this.runInTraceSpan(
         "server.computer.operation.command",
@@ -10786,6 +12236,27 @@ export class AgentOrchestrator extends EventEmitter {
   private readonly machineVersionRefusalCache = new Map<string, { refused: boolean; readAtMs: number }>();
   /** #150: sockets in registerMachine, with the `ready` that arrived meanwhile (null: none yet). */
   private readonly registeringSockets = new WeakMap<WebSocket, MachineToServerMessage | null>();
+  /**
+   * Computer keys rotated in place on this machine lately (machineId → the new
+   * key's fingerprint), as dropMachineConnectionForCredentialChange saw them. A
+   * handshake that verified the old key just before the rotation committed can
+   * finish registering after the drop passed: registerMachine closes it here.
+   */
+  private readonly recentComputerKeyRotations = new Map<string, { keepComputerKeyFingerprint: string; untilMs: number }>();
+  /**
+   * Version-refused sockets kept open and idle (see refuseUnsupportedComputerAtReady).
+   * While one stays parked its machine's refusal time is refreshed (hourly),
+   * so the web's reinstall notice (refusals in the last 7 days) stays up for
+   * a Computer that still runs; a parked daemon sends no more `ready`.
+   */
+  private readonly parkedRefusedConnections = new ParkedRefusedConnections({
+    clock: {
+      now: () => this.clock.now(),
+      scheduleRepeated: (fn, ms) => this.clock.scheduleRepeated(fn, ms),
+      cancelRepeated: (timer) => this.clock.cancelRepeated(timer),
+    },
+    onStillRefused: (machineId) => machineService.recordMachineVersionRefused(machineId, new Date(this.clock.now()), { stillRefused: true }),
+  });
 
   /**
    * #150: the machine was refused on its ready below the built-in floor in
@@ -10999,7 +12470,7 @@ export class AgentOrchestrator extends EventEmitter {
     }, now);
   }
 
-  private async sweepComputerLifecycleOperations(): Promise<void> {
+  protected async sweepComputerLifecycleOperations(): Promise<void> {
     try {
       const expired = await computerUpgradeRequestService.expireComputerUpgradeRequests(new Date(this.clock.now()));
       for (const row of expired) {
@@ -11124,9 +12595,61 @@ export class AgentOrchestrator extends EventEmitter {
   ): Promise<void> {
     await this.sendRequiredToMachine(
       machineId,
-      await this.withTargetIgnoreSourcesAcceptance(msg),
+      await this.withBundleEncryptionPeer(await this.withTargetIgnoreSourcesAcceptance(await this.withPrecopyAcceptance(machineId, msg))),
       "Machine WebSocket not ready for migration transfer lease",
     );
+  }
+
+  /**
+   * Bundle encryption (#wg-agent-migration:#35 §4.2 step 1): whether the other
+   * Computer advertises AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY now, on
+   * both roles' leases. A daemon reads it only for its error text and counts
+   * ("the other Computer needs an update"), never to decide; `bundleEncryption`
+   * (the row's decision) decides. Unknown (a hosted target, a Computer never
+   * seen): left out.
+   */
+  private async withBundleEncryptionPeer(
+    msg: Extract<ServerToMachineMessage, { type: "machine:migration_transport:lease" }>,
+  ): Promise<Extract<ServerToMachineMessage, { type: "machine:migration_transport:lease" }>> {
+    const peer = await this.getMachineMigrationTransport(msg.role === "source" ? msg.targetMachineId : msg.sourceMachineId);
+    if (!peer) return msg;
+    return { ...msg, peerAcceptsBundleEncryption: (peer.capabilities ?? []).includes(AGENT_MIGRATION_BUNDLE_ENCRYPTION_CAPABILITY) };
+  }
+
+  /**
+   * Two-pass move (#wg-agent-migration:#32 §C8): the lease's `precopy` goes
+   * only to a Computer that advertises its role's precopy capability now. One
+   * that stopped advertising it (a downgrade or restart since the start) gets a
+   * single-pass lease. For a source that also ends pass 1 on the Server first
+   * (closeSourcePrecopyForSinglePass, as /precopy/end abandoned), so the
+   * delivery gate closes now and the lease's `sourceDrainUntil` is a
+   * single-pass drain from now, not the pass-1 budget's end + drain cap.
+   */
+  private async withPrecopyAcceptance(
+    machineId: string,
+    msg: Extract<ServerToMachineMessage, { type: "machine:migration_transport:lease" }>,
+  ): Promise<Extract<ServerToMachineMessage, { type: "machine:migration_transport:lease" }>> {
+    if (!msg.precopy) return msg;
+    const capabilities = (await this.getMachineMigrationTransport(machineId))?.capabilities ?? [];
+    const needed = msg.role === "source" ? AGENT_MIGRATION_SOURCE_PRECOPY_CAPABILITY : AGENT_MIGRATION_TARGET_PRECOPY_CAPABILITY;
+    if (capabilities.includes(needed)) return msg;
+    const { precopy, ...rest } = msg;
+    if (msg.role !== "source" || precopy.endedAt) return rest;
+    // Throws on a DB failure: better no lease (the send fails and is retried
+    // on reconnect) than a single-pass source behind an open delivery window.
+    const closed = await this.closeSourcePrecopyForSinglePass(msg.migrationId, machineId);
+    if (!closed) return rest;
+    const { sourceDrainUntil: _stale, ...single } = rest;
+    const drainUntil = agentMigrationService.sourceDrainUntil(closed);
+    return { ...single, ...(drainUntil ? { sourceDrainUntil: drainUntil.toISOString() } : {}) };
+  }
+
+  /** agentMigrationService.closeAgentMigrationPrecopyForSinglePassSource; emits the update when it changed the row. */
+  protected async closeSourcePrecopyForSinglePass(migrationId: string, sourceMachineId: string): Promise<agentMigrationService.AgentMigrationRow | null> {
+    const closed = await agentMigrationService.closeAgentMigrationPrecopyForSinglePassSource({ migrationId, sourceMachineId });
+    if (!closed) return null;
+    if (closed.changed) await emitAgentMigrationUpdated(this.io ?? undefined, closed.migration);
+    return closed.migration;
   }
 
   /**
@@ -11142,13 +12665,19 @@ export class AgentOrchestrator extends EventEmitter {
     const capabilities = target?.capabilities ?? [];
     // The paths the starter chose to leave out (#wg-agent-migration:#26), on every source lease.
     const userIgnoreAdditions = await this.getSourceLeaseUserIgnoreAdditions(msg.migrationId);
+    // #wg-agent-migration:#30: the target's free disk now, for the source's check
+    // after its size walk. A hosted target (not a machine) reports none.
+    const targetDisk = await this.getMachineDiskStatus(msg.targetMachineId);
     return {
       ...msg,
       ...(userIgnoreAdditions ? { userIgnoreAdditions } : {}),
+      ...(targetDisk ? { targetDisk: { availableBytes: targetDisk.availableBytes, totalBytes: targetDisk.totalBytes } } : {}),
       ...(capabilities.includes(AGENT_MIGRATION_TARGET_IGNORE_SOURCES_CAPABILITY) ? { targetAcceptsIgnoreSources: true } : {}),
       ...(capabilities.includes(AGENT_MIGRATION_TARGET_IGNORED_PARTIAL_CAPABILITY) ? { targetAcceptsIgnoredPartial: true } : {}),
       ...(capabilities.includes(AGENT_MIGRATION_TARGET_SKIPPED_UNREADABLE_CAPABILITY) ? { targetAcceptsSkippedUnreadable: true } : {}),
       ...(capabilities.includes(AGENT_MIGRATION_TARGET_IGNORE_LINES_NOT_APPLIED_CAPABILITY) ? { targetAcceptsIgnoreLinesNotApplied: true } : {}),
+      ...(capabilities.includes(AGENT_MIGRATION_TARGET_INCLUDED_LARGEST_CAPABILITY) ? { targetAcceptsIncludedLargest: true } : {}),
+      ...(capabilities.includes(AGENT_MIGRATION_TARGET_PHASE0_MEASURE_CAPABILITY) ? { targetAcceptsPhase0Measure: true } : {}),
     };
   }
 
@@ -11492,6 +13021,7 @@ export class AgentOrchestrator extends EventEmitter {
 
   /** Close all machine connections and timers (for graceful shutdown). */
   async shutdown(): Promise<void> {
+    this.stopGlobalSweeps();
     for (const waiters of [...this.resetStopExitWaiters.values()]) for (const waiter of [...waiters]) waiter.settle(false);
     await this.resetRevokesSettled();
     await firstUseResetRevokesSettled();
@@ -11501,6 +13031,11 @@ export class AgentOrchestrator extends EventEmitter {
       this.clock.cancelRepeated(this.spawnErrorRetryTimer);
       this.spawnErrorRetryTimer = null;
     }
+    if (this.machineHeartbeatFlushTimer) {
+      this.clock.cancelRepeated(this.machineHeartbeatFlushTimer);
+      this.machineHeartbeatFlushTimer = null;
+    }
+    this.pendingMachineHeartbeats.clear();
     if (this.staleActivityTimer) {
       this.clock.cancelRepeated(this.staleActivityTimer);
       this.staleActivityTimer = null;
@@ -11508,6 +13043,10 @@ export class AgentOrchestrator extends EventEmitter {
     if (this.deliveryHoldOwnerNoticeTimer) {
       this.clock.cancelRepeated(this.deliveryHoldOwnerNoticeTimer);
       this.deliveryHoldOwnerNoticeTimer = null;
+    }
+    if (this.deliveryHoldRecheckTimer) {
+      this.clock.cancelRepeated(this.deliveryHoldRecheckTimer);
+      this.deliveryHoldRecheckTimer = null;
     }
     for (const timer of this.activityDebounceTimers.values()) {
       clearTimeout(timer);
@@ -11562,6 +13101,7 @@ export class AgentOrchestrator extends EventEmitter {
       }
     });
     this.lifecycleEventsByAgent.clear();
+    this.parkedRefusedConnections.closeAll(MACHINE_DRAIN_CLOSE_CODE, MACHINE_DRAIN_CLOSE_REASON);
     await Promise.allSettled(unregisters);
   }
 
@@ -11641,6 +13181,8 @@ export class AgentOrchestrator extends EventEmitter {
       // drops (their link, code and result cannot cross it); end them here
       // too, so the person sees it now rather than at the login's TTL.
       void this.endRuntimeAuthLoginsForMachine(machineId, connectionEpochId ?? null);
+      // #oar-raft:#97: release active Codex Realtime voice locks and notify callers immediately.
+      void handleCodexRealtimeMachineDisconnected(this.io, machineId).catch(() => undefined);
 
       this.cancelPendingMachineDisconnect(machineId);
       const pending: PendingMachineDisconnectProjection = {
@@ -11710,18 +13252,124 @@ export class AgentOrchestrator extends EventEmitter {
     );
   }
 
-  private async applyMachineDisconnectProjection(
+  /**
+   * Project a disconnect that outlived its grace: offline status, outage
+   * record, agent lifecycle writes, replica cleanup. At most
+   * disconnectProjectionConcurrency run at once per task; the rest wait in
+   * FIFO order (a mass disconnect would otherwise take every pool connection).
+   *
+   * Every caller goes through the cap, including the awaited ones (version
+   * refusal at ready, credential change, unlink), but those wait at the FRONT
+   * of the queue: two of them come from HTTP requests, which would otherwise
+   * wait behind a mass disconnect and hit the request timeout (Archer,
+   * #proj-deploy:#64). None can deadlock: a projection body never waits on
+   * another projection or on those callers, and every slot is given back in a
+   * finally. Shutdown and drain do not await projections (shutdown clears the
+   * pending map, so queued ones then end without writing).
+   */
+  private applyMachineDisconnectProjection(
     machineId: string,
     pending: PendingMachineDisconnectProjection,
-  ) {
-    const currentPending = this.pendingMachineDisconnects.get(machineId);
-    if (currentPending !== pending) return;
+    options: { awaited?: boolean } = {},
+  ): Promise<void> {
+    // Cheap checks before queueing (not counted as drops): the timer of a
+    // pending an awaited caller already projected lands here too.
+    if (this.pendingMachineDisconnects.get(machineId) !== pending) return Promise.resolve();
     if (this.machineConnections.has(machineId)) {
       this.cancelPendingMachineDisconnect(machineId);
-      return;
+      return Promise.resolve();
     }
+    // The grace timer and an awaited caller can both reach a pending while it
+    // waits for a slot: they share one run.
+    pending.projection ??= this.runQueuedMachineDisconnectProjection(machineId, pending, options.awaited === true);
+    return pending.projection;
+  }
 
-    this.pendingMachineDisconnects.delete(machineId);
+  private acquireDisconnectProjectionSlot(front: boolean): Promise<void> {
+    if (this.disconnectProjectionsRunning < this.disconnectProjectionConcurrency) {
+      this.disconnectProjectionsRunning += 1;
+      return Promise.resolve();
+    }
+    disconnectProjectionQueueDepth.inc();
+    return new Promise<void>((resolve) => {
+      const waiter = () => {
+        disconnectProjectionQueueDepth.dec();
+        resolve();
+      };
+      if (front) this.disconnectProjectionWaiters.unshift(waiter);
+      else this.disconnectProjectionWaiters.push(waiter);
+    });
+  }
+
+  /** Hand the slot to the next waiter (the running count stays), or give it back. */
+  private releaseDisconnectProjectionSlot(): void {
+    const next = this.disconnectProjectionWaiters.shift();
+    if (next) next();
+    else this.disconnectProjectionsRunning -= 1;
+  }
+
+  private async runQueuedMachineDisconnectProjection(
+    machineId: string,
+    pending: PendingMachineDisconnectProjection,
+    front: boolean,
+  ): Promise<void> {
+    const enqueuedAt = this.clock.now();
+    await this.acquireDisconnectProjectionSlot(front);
+    try {
+      const queueWaitMs = Math.max(0, this.clock.now() - enqueuedAt);
+      disconnectProjectionWaitSeconds.observe(queueWaitMs / 1000);
+      // Re-check after the wait, before any write: the machine may have
+      // disconnected again (a newer pending) or reconnected meanwhile.
+      if (this.pendingMachineDisconnects.get(machineId) !== pending) {
+        disconnectProjectionDroppedTotal.inc({ reason: "superseded" });
+        return;
+      }
+      if (this.machineConnections.has(machineId)) {
+        this.cancelPendingMachineDisconnect(machineId);
+        disconnectProjectionDroppedTotal.inc({ reason: "reconnected_local" });
+        return;
+      }
+      this.pendingMachineDisconnects.delete(machineId);
+      await this.projectMachineDisconnect(machineId, pending, queueWaitMs);
+    } finally {
+      this.releaseDisconnectProjectionSlot();
+    }
+  }
+
+  /**
+   * True when the owner lease names another task: the Computer is back
+   * elsewhere and owns its offline/online story there. A lease naming this
+   * task with another generation is NOT a new owner (Archer): our pending is
+   * still current and this task has no local connection, so it can only be a
+   * stale registration that finished late; the Computer really is offline and
+   * only this task can say so. The cleanup stays conditional on the pending's
+   * generation, so it is a no-op against that lease, which then expires. An
+   * empty lease (owner gone, Redis unavailable, store without leases) or a
+   * failed read is not evidence of a new owner either: the projection carries on.
+   */
+  private async isMachineReownedSinceDisconnect(machineId: string): Promise<boolean> {
+    let lease: Awaited<ReturnType<NonNullable<ReplicaStateStore["getMachineReplicaLease"]>>>;
+    try {
+      lease = await this.replicaStateStore.getMachineReplicaLease?.(machineId) ?? null;
+    } catch (err) {
+      console.warn(
+        `[Machine ${machineId}] Failed to read the owner lease before the disconnect projection; projecting anyway:`,
+        err instanceof Error ? err.message : err,
+      );
+      this.recordEvent("machine.disconnect_projection.lease_read_failed", {
+        outcome: "failed",
+        error_class: errorClassOf(err),
+      });
+      return false;
+    }
+    return Boolean(lease?.replicaId) && lease?.replicaId !== REPLICA_ID;
+  }
+
+  private async projectMachineDisconnect(
+    machineId: string,
+    pending: PendingMachineDisconnectProjection,
+    queueWaitMs: number,
+  ): Promise<void> {
     const { serverId, connectionEpochId, context } = pending;
     const span = this.tracer.startSpan("server.machine.connection.disconnect_projection", {
       surface: "server",
@@ -11739,9 +13387,18 @@ export class AgentOrchestrator extends EventEmitter {
         shutdown_reason: context.shutdownIntent?.reason,
         connection_epoch_present: Boolean(connectionEpochId),
         projection_grace_ms: MACHINE_DISCONNECT_PROJECTION_GRACE_MS,
+        queue_wait_ms: queueWaitMs,
       },
     });
     await this.runInActiveSpan(span, async () => {
+      // Before any write: a Computer that reconnected to another task while
+      // this projection waited keeps its state there. No
+      // outage, agent writes, offline emit or replica/meta cleanup here.
+      if (await this.isMachineReownedSinceDisconnect(machineId)) {
+        disconnectProjectionDroppedTotal.inc({ reason: "reowned" });
+        span.end("ok", { attrs: { outcome: "dropped_reowned" } });
+        return;
+      }
 
       await this.commitMachineReplicaDisconnectState(
         machineId,
@@ -12048,6 +13705,23 @@ export class AgentOrchestrator extends EventEmitter {
     };
   }
 
+  /**
+   * #431: a scope attestation request the flood guard dropped is told to go
+   * over HTTP now (machineScopeAttestationRateLimitedResult). Synchronous and
+   * read-free: one small frame per dropped frame, on this replica's own open
+   * socket only, so it costs no more than the flood that caused it.
+   */
+  private answerRateLimitedScopeAttestation(machineId: string, conn: MachineConnection, msg: { requestId?: unknown }): void {
+    const result = machineScopeAttestationRateLimitedResult(msg);
+    if (!result || this.machineConnections.get(machineId) !== conn || conn.ws.readyState !== 1) return;
+    try {
+      conn.ws.send(JSON.stringify(result));
+      this.noteMachineFrameSentForMetrics(result);
+    } catch {
+      // The daemon's wait ends and it asks over HTTP anyway.
+    }
+  }
+
   private traceDaemonIngressRateLimit(
     machineId: string,
     serverId: string | undefined,
@@ -12184,7 +13858,198 @@ export class AgentOrchestrator extends EventEmitter {
     this.runnerCredentialReconcileFollowups.set(machineId, { timer, attrs: base });
   }
 
-  async handleMachineMessage(machineId: string, msg: MachineToServerMessage, ws?: WebSocket) {
+  /**
+   * #proj-raft-computer:#188: the replica meta a ready writes (both paths).
+   * Best-effort: a Redis miss logs nothing and the read path falls back to in-memory.
+   */
+  private writeReadyMachineMeta(
+    machineId: string,
+    conn: MachineConnection | undefined,
+    msg: Extract<MachineToServerMessage, { type: "ready" }>,
+    readyCapturedAtMs: number,
+    runtimeVersions: Record<string, string>,
+    runtimeCapabilities: NonNullable<MachineRuntimeInventory["runtimeCapabilities"]>,
+    migrationTransport: ReturnType<typeof normalizeMigrationTransportReady>,
+  ): void {
+    if (this.replicaStateStore.isAvailable()) {
+      this.replicaStateStore
+        .setMachineMeta(machineId, {
+          computerVersion: msg.computerVersion ?? null,
+          computerVersionObservedAt: new Date(readyCapturedAtMs).toISOString(),
+          daemonVersion: msg.daemonVersion ?? null,
+          runtimeVersions: JSON.stringify(runtimeVersions),
+          runtimeCapabilities: Object.keys(runtimeCapabilities).length > 0
+            ? JSON.stringify(runtimeCapabilities)
+            : null,
+          hostname: msg.hostname ?? null,
+          os: msg.os ?? null,
+          installerRepairHint: installerRepairHintMeta(parseComputerInstallerRepairHint(msg.installerRepairHint)),
+          upgradeScope: upgradeScopeMeta(parseComputerUpgradeScope(msg.upgradeScope)),
+          // The connection's drain report: none on a new connection; a
+          // ready re-sent on the same one (runtime rescan, a runtime
+          // gone missing mid-drain) keeps it.
+          upgradeDrain: conn?.upgradeDrain ? JSON.stringify(conn.upgradeDrain) : null,
+          ...machineMetaFromMigrationTransport(migrationTransport),
+          ...(conn ? this.probeCarrierMetaFields(conn, runtimeVersions) : {}),
+        })
+        .catch(() => {});
+    }
+  }
+
+  /**
+   * The inventory a ready carries, written and fanned out (both paths): status
+   * only for `pending` (or an `incomplete` over an unknown previous inventory),
+   * otherwise through the capabilities writer, which shows the card only once
+   * the write landed (see enqueueCapabilitiesPersist).
+   */
+  private async publishReadyCapabilities(
+    machineId: string,
+    conn: MachineConnection | undefined,
+    msg: Extract<MachineToServerMessage, { type: "ready" }>,
+    inventory: {
+      runtimeDetection: ReturnType<typeof normalizeRuntimeDetectionReport>;
+      inventoryPending: boolean;
+      previousInventoryUnknown: boolean;
+      reportedRuntimes: string[];
+      runtimeVersions: Record<string, string>;
+      runtimeCapabilities: NonNullable<MachineRuntimeInventory["runtimeCapabilities"]>;
+    },
+  ): Promise<void> {
+    const { runtimeDetection, inventoryPending, previousInventoryUnknown, reportedRuntimes, runtimeVersions, runtimeCapabilities } = inventory;
+    if (runtimeDetection && (inventoryPending || (runtimeDetection.status === "incomplete" && previousInventoryUnknown))) {
+      // task #1268: status only. The persisted column and `conn.runtimes`
+      // keep their last confirmed value; web learns "detecting" from the
+      // explicit state, never from an empty list. When even the persisted
+      // inventory could not be read, the fan-out carries no inventory
+      // fields at all (archer, #9665) and an incomplete round persists
+      // nothing rather than overwrite unknown old values.
+      if (conn) {
+        conn.runtimeDetection = runtimeDetection;
+        this.io?.to(`server:${conn.serverId}`).emit("machine:capabilities", {
+          machineId,
+          ...(previousInventoryUnknown ? {} : { runtimes: reportedRuntimes, runtimeVersions }),
+          runtimeDetection,
+          hostname: msg.hostname,
+          os: msg.os,
+          daemonVersion: msg.daemonVersion,
+          computerVersion: msg.computerVersion ?? null,
+          versionGate: conn.versionGate ?? null,
+        });
+      }
+      this.recordEvent("machine.capabilities.detection_pending", {
+        outcome: inventoryPending ? "pending" : "incomplete_without_previous",
+        previous_inventory_known: !previousInventoryUnknown,
+      });
+    } else {
+      this.recordEvent("machine.capabilities.enqueued", {
+        outcome: "enqueued",
+        runtimes_count: reportedRuntimes.length,
+        runtime_detection_status: runtimeDetection?.status ?? "complete",
+      });
+      await this.enqueueCapabilitiesPersist(machineId, {
+        runtimes: reportedRuntimes,
+        runtimeVersions,
+        runtimeCapabilities,
+        ...(runtimeDetection ? { runtimeDetection } : {}),
+        hostname: msg.hostname,
+        os: msg.os,
+        host: {
+          deviceClass: isDeviceClass(msg.deviceClass) ? msg.deviceClass : null,
+          hostProvider: isHostProvider(msg.hostProvider) ? msg.hostProvider : null,
+          osRelease: normalizeOsRelease(msg.osRelease),
+          osId: normalizeOsId(msg.osId),
+          osIdLike: normalizeOsIdLike(msg.osIdLike),
+          installKind: isDaemonInstallKind(msg.installKind) ? msg.installKind : null,
+          nodeOnPath: typeof msg.nodeOnPath === "boolean" ? msg.nodeOnPath : null,
+        },
+        daemonVersion: msg.daemonVersion,
+        computerVersion: msg.computerVersion,
+      });
+    }
+  }
+
+  /**
+   * #proj-raft-computer:#188 (readyInventoryOnly.ts): a detection round's
+   * inventory ready on a connection whose reconcile settled with the same
+   * running agents and everything else the reconcile reads. It takes no
+   * admission slot, reloads no agents and runs no per-agent pass: it refreshes
+   * the connection's transient fields, writes the replica meta and the
+   * inventory (capabilities writer, fan-out) and restarts the account usage
+   * schedule for the runtimes found. Nothing on the wire changes.
+   */
+  private async handleInventoryOnlyReady(
+    machineId: string,
+    conn: MachineConnection,
+    msg: Extract<MachineToServerMessage, { type: "ready" }>,
+    inventory: {
+      readyCapturedAtMs: number;
+      runtimeDetection: NonNullable<ReturnType<typeof normalizeRuntimeDetectionReport>>;
+      previousInventoryUnknown: boolean;
+      reportedRuntimes: string[];
+      runtimeVersions: Record<string, string>;
+      runtimeCapabilities: NonNullable<MachineRuntimeInventory["runtimeCapabilities"]>;
+      migrationTransport: ReturnType<typeof normalizeMigrationTransportReady>;
+      /** reconcile_settle_wait_ms / _outcome when it waited for the previous reconcile to settle. */
+      settleWaitAttrs: Record<string, string | number>;
+    },
+  ): Promise<void> {
+    const { readyCapturedAtMs, runtimeDetection, previousInventoryUnknown, reportedRuntimes, runtimeVersions, runtimeCapabilities, migrationTransport, settleWaitAttrs } = inventory;
+    const span = this.tracer.startSpan("server.machine.ready.inventory_only", {
+      parent: getCurrentTraceContext(),
+      surface: "server",
+      kind: "internal",
+      attrs: {
+        machine_id: machineId,
+        server_id: conn.serverId,
+        runtimes_count: reportedRuntimes.length,
+        runtime_detection_status: runtimeDetection.status,
+        running_agents_count: msg.runningAgents.length,
+        ...(msg.daemonVersion ? { daemon_version: msg.daemonVersion } : {}),
+        ...(msg.computerVersion ? { computer_version: msg.computerVersion } : {}),
+        ...settleWaitAttrs,
+        ...projectMachineConnectTraceAttrs(conn.traceContext ?? buildRuntimeTraceContext()),
+      },
+    });
+    await this.runInActiveSpan(span, async () => {
+      try {
+        console.log(`[Machine ${machineId}] Ready (detection ${runtimeDetection.status}, inventory only), runtimes: ${reportedRuntimes.join(", ") || "none"}`);
+        // The fingerprint matched, so these equal what the reconcile set;
+        // refreshed anyway as every ready does (`observedAt` is new).
+        conn.daemonVersion = msg.daemonVersion ?? null;
+        conn.runtimeOutcomeUnreliableAgents = new Set((msg.runtimeOutcomeUnreliableAgents ?? []).filter((id) => typeof id === "string" && id.length > 0));
+        conn.computerVersion = msg.computerVersion ?? null;
+        conn.migrationTransport = migrationTransport;
+        conn.installerRepairHint = parseComputerInstallerRepairHint(msg.installerRepairHint);
+        conn.upgradeScope = parseComputerUpgradeScope(msg.upgradeScope);
+        this.writeReadyMachineMeta(machineId, conn, msg, readyCapturedAtMs, runtimeVersions, runtimeCapabilities, migrationTransport);
+        await this.publishReadyCapabilities(machineId, conn, msg, {
+          runtimeDetection,
+          inventoryPending: false,
+          previousInventoryUnknown,
+          reportedRuntimes,
+          runtimeVersions,
+          runtimeCapabilities,
+        });
+        this.startRuntimeAccountUsageSchedule(machineId, conn);
+        span.end("ok", { attrs: { outcome: "processed" } });
+      } catch (err) {
+        span.end("error", { attrs: { outcome: "failed", error_class: errorClassOf(err) } });
+        throw err;
+      }
+    });
+  }
+
+  /**
+   * `internal.releasedFromConnectEdgeHold`: a frame the connect-edge hold
+   * (connectEdgeHold.ts) let go; it was rate-limited when it arrived, and runs
+   * inside its ready's slot, so it neither counts again nor waits behind that
+   * ready. Callers outside this class never pass it.
+   */
+  async handleMachineMessage(machineId: string, msg: MachineToServerMessage, ws?: WebSocket, internal?: { releasedFromConnectEdgeHold: true }) {
+    const released = internal?.releasedFromConnectEdgeHold === true;
+    // A parked version-refused socket is answered by its registry only
+    // (parkedRefusedConnections.ts); frames already queued for it end here.
+    if (ws && this.parkedRefusedConnections.wasParked(ws)) return;
     const conn = this.machineConnections.get(machineId);
     // A replaced socket can still have a buffered message callback queued.
     // Never let an old legacy principal act through the current Computer
@@ -12200,14 +14065,16 @@ export class AgentOrchestrator extends EventEmitter {
       }
       return;
     }
-    const daemonIngressRateLimit = this.planDaemonIngressRateLimit(machineId, msg.type);
-    if (daemonIngressRateLimit.action === "drop") {
+    // A released held frame was rate-limited when it arrived.
+    const daemonIngressRateLimit = released ? null : this.planDaemonIngressRateLimit(machineId, msg.type);
+    if (daemonIngressRateLimit?.action === "drop") {
       if (daemonIngressRateLimit.trace) {
         this.traceDaemonIngressRateLimit(machineId, conn?.serverId, msg.type, daemonIngressRateLimit, msg);
       }
+      if (msg.type === "machine:scope_attestation:request" && conn) this.answerRateLimitedScopeAttestation(machineId, conn, msg);
       return;
     }
-    for (const aggregateDrop of daemonIngressRateLimit.aggregateDrops ?? []) {
+    for (const aggregateDrop of daemonIngressRateLimit?.aggregateDrops ?? []) {
       this.traceDaemonIngressRateLimit(
         machineId,
         conn?.serverId,
@@ -12221,24 +14088,121 @@ export class AgentOrchestrator extends EventEmitter {
     // cross-replica mirror must not disagree because the clock ticked between
     // two projections of the same ready/pong frame.
     const ingressAtMs = this.clock.now();
-    if (conn) {
-      conn.lastIngressAt = ingressAtMs;
+    if (!released) {
+      if (conn) {
+        conn.lastIngressAt = ingressAtMs;
+      }
+      this.refreshReplicaLivenessFromDaemonIngress(machineId, conn, msg.type);
     }
-    this.refreshReplicaLivenessFromDaemonIngress(machineId, conn, msg.type);
 
-    // Ready admission, observe only (readyAdmission.ts): counts what reaches
-    // a connection before its ready is accepted; it is still handled.
-    if (conn && AgentOrchestrator.connectionAwaitsReady(conn)) this.recordFrameBeforeReady(conn, msg.type);
+    // Reconnect admission: while this connection's `ready` is being handled
+    // (its wait for a slot and its per-agent pass), its later frames wait
+    // behind it in arrival order: an agent status, activity or start ack
+    // must not be overwritten by the older `ready` snapshot, nor run before
+    // the ready stored the daemon version. Each wait is re-checked: a second
+    // `ready` that waited too holds the frames behind it in turn. Liveness
+    // was refreshed above, and pongs do not wait, so the heartbeat never
+    // sees a waiting Computer as gone. Gate off: never set, no await.
+    // A connection replaced meanwhile (the daemon reconnected and its new
+    // ready may already have reconciled) drops its held frames, as the guard
+    // at the top drops a replaced socket's frames.
+    let heldBehind: Promise<void> | undefined;
+    // A released held frame runs inside the ready's slot, before its reconcile: it does not wait behind it.
+    while (!released && conn?.readySlotWait && msg.type !== "pong" && conn.readySlotWait !== heldBehind) {
+      heldBehind = conn.readySlotWait;
+      await heldBehind;
+    }
+    if (heldBehind) {
+      if (this.machineConnections.get(machineId) !== conn) {
+        this.recordEvent("server.machine.ready.admission", {
+          machine_id: machineId,
+          server_id: conn!.serverId,
+          outcome: "frame_dropped",
+          reason: "connection_replaced",
+          frame_type: msg.type,
+        });
+        return;
+      }
+    }
+    // Synchronously, before any await of the ready path: the frames after
+    // this `ready` wait for it (released in the ready case below).
+    const letReadyFramesGo: ReadyFramesRelease = msg.type === "ready" && conn && daemonAdmissionGate().enabled
+      ? this.holdMachineFramesForReadySlot(conn)
+      : () => {};
+
+    // Ready admission (readyAdmission.ts): before its ready is accepted, a
+    // connection's frames off the pre-ready list are dropped (counted and
+    // traced). Checked after the reconnect admission hold above: a frame that
+    // waited behind a ready is judged once that ready was decided. A frame
+    // released from the connect-edge hold was admitted (and counted) when it
+    // arrived.
+    if (!released && conn && AgentOrchestrator.connectionAwaitsReady(conn) && this.admitFrameBeforeReady(conn, msg.type) === "would_drop") return;
+
+    // #188 (connectEdgeHold.ts): admission on, a connect-edge frame sent
+    // before the ready waits for the ready's slot and runs inside it, in
+    // arrival order. Admission off: handled at once, as always. A released
+    // frame is never held again: the `no_ready` leak guard lets frames go
+    // while the connection still awaits its ready.
+    if (!released && conn && AgentOrchestrator.connectionAwaitsReady(conn) && holdsConnectEdgeFrame(msg.type) && daemonAdmissionGate().enabled) {
+      const hold = conn.connectEdgeHold ?? this.openConnectEdgeHold(machineId, conn);
+      // Released, it comes back here once (released: past the rate limit and
+      // the holds) and goes to its handler.
+      const queued = hold.enqueue(() => this.handleMachineMessage(machineId, msg, ws, { releasedFromConnectEdgeHold: true }));
+      if (queued === "full") {
+        this.closeForConnectEdgeQueueFull(machineId, conn, hold, msg.type);
+        return;
+      }
+      if (queued === "dropped") return;
+      await queued;
+      return;
+    }
 
     const builtInDispatch = resolveBuiltInMachineMessageDispatch(msg);
     if (builtInDispatch) {
-      const agent = await this.validateMachineAgentMessage(
+      const wasCached = this.agentStateCache.has(builtInDispatch.agentId);
+      let agent = await this.validateMachineAgentMessage(
         machineId,
         conn?.serverId ?? null,
         builtInDispatch.agentId,
         msg.type,
       );
-      if (!agent) return;
+      if (!agent) {
+        if (!conn?.serverId || !builtInDispatch.handleRejectedOwner) return;
+        // Never send a terminal rejection based on a stale per-replica cache
+        // (e.g. an agent just migrated onto this Computer before cache invalidation).
+        if (wasCached) {
+          const fresh = await agentService.getAgent(builtInDispatch.agentId, false, {
+            dbCallsite: "agent_orchestrator.built_in_owner_recheck",
+          });
+          if (fresh) {
+            const refreshed = this.cachedStateFromPersistedAgent(fresh, this.agentStateCache.get(fresh.id));
+            this.agentStateCache.set(fresh.id, refreshed);
+            if (refreshed.machineId === machineId && refreshed.serverId === conn.serverId) {
+              agent = refreshed;
+            }
+          } else {
+            this.agentStateCache.delete(builtInDispatch.agentId);
+          }
+        }
+        if (!agent) {
+          await this.runAppSourceReceipt(
+            {
+              machine_id: machineId,
+              server_id: conn.serverId,
+              agent_id: builtInDispatch.agentId,
+              receipt_type: msg.type,
+            },
+            (setReceiptOutcome) => builtInDispatch.handleRejectedOwner!({
+              machineId,
+              capabilities: conn.capabilities,
+              send: (message) => this.sendToMachine(machineId, message),
+              setReceiptOutcome,
+            }),
+            "traceparent" in msg && typeof msg.traceparent === "string" ? parseTraceparent(msg.traceparent) : null,
+          );
+          return;
+        }
+      }
       await this.runAppSourceReceipt(
         {
           machine_id: machineId,
@@ -12277,10 +14241,10 @@ export class AgentOrchestrator extends EventEmitter {
       {
         const previousLastPong = conn?.lastPong ?? null;
         if (conn) conn.lastPong = ingressAtMs;
-        let heartbeatError: unknown = null;
         await this.runInTraceSpan(
           "server.machine.websocket.pong_received",
           {
+            sampleEvery: AgentOrchestrator.ROUTINE_MACHINE_SPAN_SAMPLE_EVERY,
             attrs: {
               machine_id: machineId,
               server_id: conn?.serverId,
@@ -12290,13 +14254,8 @@ export class AgentOrchestrator extends EventEmitter {
               connection_present: Boolean(conn),
             },
           },
-          async () => {
-            try {
-              await this.updateMachineHeartbeat(machineId);
-            } catch (err) {
-              console.error(`[Machine ${machineId}] Failed to update heartbeat:`, err);
-              heartbeatError = err;
-            }
+          async (pongSampled) => {
+            this.queueMachineHeartbeat(machineId);
             // Refresh machine→replica TTL in Redis so cross-replica routing stays valid
             this.refreshMachineOwnerLease(machineId, conn, "pong");
             // A Workers snapshot that stopped arriving: its agents are no longer busy.
@@ -12310,26 +14269,15 @@ export class AgentOrchestrator extends EventEmitter {
             // non-owner replica REST stops returning null. Best-effort —
             // a Redis miss here is silent. Only the owner replica enters this
             // branch (conn is the local-replica connection state).
+            // Written every pong; only its serialized parts are reused.
             if (conn) {
               this.replicaStateStore
-                .setMachineMeta(machineId, {
-                  computerVersion: conn.computerVersion ?? null,
-                  computerVersionObservedAt: new Date(ingressAtMs).toISOString(),
-                  daemonVersion: conn.daemonVersion ?? null,
-                  runtimeVersions: JSON.stringify(conn.runtimeVersions ?? {}),
-                  runtimeCapabilities: Object.keys(conn.runtimeCapabilities ?? {}).length > 0
-                    ? JSON.stringify(conn.runtimeCapabilities)
-                    : null,
-                  ...machineMetaFromMigrationTransport(conn.migrationTransport),
-                  ...this.probeCarrierMetaFields(conn),
-                })
+                .setMachineMeta(machineId, this.heartbeatMachineMeta(conn, ingressAtMs))
                 .catch(() => {});
             }
-            await this.maybePiggybackRuntimeProfileMigrationNudgesForMachine(machineId);
+            await this.maybePiggybackRuntimeProfileMigrationNudgesForMachine(machineId, pongSampled);
           },
-          () => heartbeatError == null
-            ? { attrs: { outcome: "heartbeat_persisted" } }
-            : { status: "error", attrs: { outcome: "heartbeat_persist_failed", error_class: errorClassOf(heartbeatError) } },
+          () => ({ attrs: { outcome: "heartbeat_queued" } }),
         );
         break;
       }
@@ -12349,6 +14297,15 @@ export class AgentOrchestrator extends EventEmitter {
         // the strict schemas, the server's own conversation resolution (ingestWorkerEventsFrame).
         if (!conn) break;
         await this.ingestWorkerEventsFrame(machineId, conn, (msg as { frame?: unknown }).frame);
+        break;
+      }
+
+      case "agent:screen":
+      {
+        // Untrusted: the usage snapshot's boundary, the strict schema and byte cap, an agent on this
+        // Computer, agent_runtime_oar_bottega for its server (ingestAgentScreen). Never logged: its size only.
+        if (!conn) break;
+        await this.ingestAgentScreen(machineId, conn, msg);
         break;
       }
 
@@ -12415,25 +14372,8 @@ export class AgentOrchestrator extends EventEmitter {
 
       // task #17: runtime login / logout (docs/contracts/runtime-auth.md).
       case "machine:runtime_auth:status": {
-        // Same boundary as the usage cache: only a Computer with an attaching
-        // human may populate a status that names (masked) accounts.
-        if (!conn || !await this.isRuntimeAccountUsageDataBoundaryAuthorized(machineId, conn)) break;
-        const parsed = runtimeAuthStatusReportSchema.safeParse(msg.report);
-        if (!parsed.success) {
-          addTraceEvent("runtime_auth.status.rejected", { machine_id: machineId });
-          break;
-        }
-        // `upgradable`, `installable`, `updates`, and `logged_out.lastAccount` are kept apart: an older replica's strict schema would refuse a stored report with them.
-        const { upgradable, installable, updates, ...rawStatusReport } = parsed.data;
-        const { statusReport, lastAccounts } = stripRuntimeAuthLastAccounts(rawStatusReport);
-        await runtimeAuthService.recordStatus(machineId, statusReport);
-        await runtimeAuthService.recordLastAccounts(machineId, lastAccounts);
-        if (upgradable) await runtimeAuthService.recordUpgradable(machineId, upgradable);
-        if (installable) await runtimeAuthService.recordInstallable(machineId, installable);
-        // Each report's `updates` replaces the last (a runtime missing from it: no answer yet); one with `upgradable` but no `updates` (a Computer from before the check) clears it.
-        if (updates || upgradable) await runtimeAuthService.recordUpdates(machineId, updates ?? {});
-        // Content-free: each viewer re-reads the machine through its own permission check.
-        this.io?.to(`server:${conn.serverId}`).emit("machine:runtime_auth:updated", { machineId });
+        if (!conn) break;
+        await this.ingestRuntimeAuthStatus(machineId, conn, msg.report);
         break;
       }
       case "machine:runtime_auth:login:event":
@@ -12446,7 +14386,11 @@ export class AgentOrchestrator extends EventEmitter {
       // credential changed on disk and a fresh status query read it signed
       // in). Only this machine's own connection, only a runtime this server
       // knows; it lifts this machine's agents of that runtime on the shared
-      // sign-in, sign-in pauses only. A status report alone never lifts.
+      // sign-in, sign-in pauses only. A steady status report (or `logged_in`
+      // -> `unknown` -> `logged_in` probe flap) never lifts; only an observed
+      // transition from last definite `logged_out` to `logged_in`
+      // (#proj-runtime:#155, in `ingestRuntimeAuthStatusNow`) may also lift
+      // sign-in pauses under the same 15m window.
       // #proj-raft-computer:#68: the facts only the daemon observes (its
       // logins). Stored and shown; never enforced here (the daemon holds the
       // agents), so a lost "recovered" report cannot block them.
@@ -12829,26 +14773,34 @@ export class AgentOrchestrator extends EventEmitter {
         // Below the built-in floor: refused, never reconciled (no await before
         // this check, so an accepted ready keeps its pin-before-await order).
         if (conn && this.computerVersionFloor.refusesAtConnect(msg.computerVersion)) {
+          letReadyFramesGo();
           await this.refuseUnsupportedComputerAtReady(machineId, conn, msg.computerVersion, msg.daemonVersion);
           break;
         }
-        // Ready admission (D1), observe only: a supported version that names
-        // no valid daemon instance would be refused (4005) by an enforcing
-        // gate. Only the admitting ready is checked; it is accepted as before.
-        const instanceIdProblem = conn && AgentOrchestrator.connectionAwaitsReady(conn)
-          ? daemonInstanceIdProblem(msg.daemonInstanceId)
+        // Ready admission (D1, readyAdmission.ts): a supported version that
+        // names no valid daemon instance is refused like a below-floor one
+        // (4005), still before any await. Only the admitting ready is checked.
+        // #151 (remove with it): a MISSING id from a Computer below 1.25 is
+        // accepted, still counted and traced (outcome `exempt`).
+        const instanceIdAdmission = conn && AgentOrchestrator.connectionAwaitsReady(conn)
+          ? readyInstanceIdAdmission(msg.daemonInstanceId, msg.computerVersion)
           : null;
-        if (conn && instanceIdProblem) {
-          machineReadyInstanceIdInvalidTotal.inc({ problem: instanceIdProblem, daemon_version: daemonVersionLabel(msg.daemonVersion ?? null) });
+        if (conn && instanceIdAdmission) {
+          machineReadyInstanceIdInvalidTotal.inc({ problem: instanceIdAdmission.problem, daemon_version: daemonVersionLabel(msg.daemonVersion ?? null) });
           this.recordEvent("server.machine.ready.admission", {
             machine_id: machineId,
             server_id: conn.serverId,
-            outcome: "would_refuse",
+            outcome: instanceIdAdmission.outcome,
             reason: "daemon_instance_id_invalid",
-            daemon_instance_id_problem: instanceIdProblem,
+            daemon_instance_id_problem: instanceIdAdmission.problem,
             computer_version: msg.computerVersion?.trim() || "",
             daemon_version: msg.daemonVersion?.trim() || "",
           });
+          if (instanceIdAdmission.outcome === "refused") {
+            letReadyFramesGo();
+            await this.refuseUnsupportedComputerAtReady(machineId, conn, msg.computerVersion, msg.daemonVersion, DAEMON_INSTANCE_ID_INVALID_CLOSE_REASON);
+            break;
+          }
         }
         // RFC 069 §8: pin the daemon instance and capabilities before the
         // first await below. Inbound frames are handled concurrently, so a
@@ -12891,6 +14843,59 @@ export class AgentOrchestrator extends EventEmitter {
         // previous state. Both are status, fanned out as `runtimeDetection`.
         const runtimeDetection = normalizeRuntimeDetectionReport(msg.runtimeDetection, this.clock.now());
         const inventoryPending = runtimeDetection?.status === "pending";
+        // #proj-raft-computer:#188 (readyInventoryOnly.ts): decided before the
+        // first await, as `firstReady` is. A ready that takes the full path
+        // withdraws the settled fingerprint at once, so a ready handled while
+        // it waits for a slot or reconciles can never take the light path.
+        const reconcileFingerprint = conn ? readyReconcileFingerprint(msg) : null;
+        // Admission on: a second ready is let through once the first's
+        // per-agent pass is over, before that reconcile's tail passes stored
+        // its fingerprint. An inventory ready waits for it to settle here
+        // (bounded; the frames behind it keep waiting behind it), then
+        // decides. Nothing to wait for, or admission off: no await, as before.
+        const settleWait = conn && !firstReady && daemonAdmissionGate().enabled
+          && (runtimeDetection?.status === "complete" || runtimeDetection?.status === "incomplete")
+          ? this.waitForReadyReconcileSettle(machineId, conn)
+          : null;
+        const settleWaited = settleWait ? await settleWait : null;
+        if (settleWaited) letReadyFramesGo.rearm?.();
+        if (conn && settleWaited?.outcome === "connection_gone") {
+          letReadyFramesGo();
+          this.recordEvent("server.machine.ready.admission", {
+            machine_id: machineId,
+            server_id: conn.serverId,
+            outcome: "skipped",
+            reason: "connection_gone",
+            stage: "reconcile_settle_wait",
+            waited_ms: settleWaited.waitedMs,
+          });
+          break;
+        }
+        const settleWaitAttrs: Record<string, string | number> = settleWaited
+          ? { reconcile_settle_wait_ms: settleWaited.waitedMs, reconcile_settle_wait_outcome: settleWaited.outcome }
+          : {};
+        const inventoryOnlyPlan = conn && reconcileFingerprint !== null
+          ? planReadyInventoryOnly({
+              runtimeDetectionStatus: runtimeDetection?.status ?? null,
+              firstReady,
+              // A wait that timed out: that reconcile did not settle in time.
+              settledFingerprint: settleWaited?.outcome === "timeout" ? null : conn.readyReconciledFingerprint,
+              fingerprint: reconcileFingerprint,
+              settledRuntimes: conn.readyReconciledRuntimes,
+              runtimes: Array.isArray(msg.runtimes) ? msg.runtimes : [],
+            })
+          : { inventoryOnly: false as const, refusal: "no_inventory" as const };
+        let readyReconcileSeq = 0;
+        // Settles this full ready's reconcile for an inventory ready waiting on
+        // it (openReadyReconcileSettle); idempotent, called on every way out.
+        let settleReadyReconcile: (outcome?: "settled" | "connection_gone") => void = () => {};
+        if (conn && !inventoryOnlyPlan.inventoryOnly) {
+          readyReconcileSeq = (conn.readyReconcileSeq ?? 0) + 1;
+          conn.readyReconcileSeq = readyReconcileSeq;
+          conn.readyReconciledFingerprint = null;
+        }
+        // Takes no slot: the frames behind it need not wait for it.
+        if (inventoryOnlyPlan.inventoryOnly) letReadyFramesGo();
         // The inventory a pending/incomplete ready is laid over. A pending ready
         // is the first frame of a fresh connection, so `conn.runtimes` is null
         // then and the persisted column is the only "previous" there is.
@@ -12947,6 +14952,60 @@ export class AgentOrchestrator extends EventEmitter {
           || (runtimeDetection.status === "incomplete" && previousInventoryUnknown);
         if (conn && statusOnlyReport) conn.runtimeDetection = runtimeDetection;
         const migrationTransport = normalizeMigrationTransportReady(msg.migrationTransport, readyCapturedAtMs);
+        if (conn && inventoryOnlyPlan.inventoryOnly) {
+          await this.handleInventoryOnlyReady(machineId, conn, msg, {
+            readyCapturedAtMs,
+            runtimeDetection: runtimeDetection!,
+            previousInventoryUnknown,
+            reportedRuntimes,
+            runtimeVersions,
+            runtimeCapabilities,
+            migrationTransport,
+            settleWaitAttrs,
+          });
+          break;
+        }
+        // Reconnect admission (services/reconnectAdmission.ts): the reconcile
+        // below holds one of this task's ready slots. /daemon/connect refuses
+        // new Computers while they are all taken; this wait is the fallback
+        // for a ready whose connection got in just before they filled.
+        // The ready was already accepted above (machine:ready-accepted sent):
+        // a ready that then times out here is closed, and its reconnect is
+        // accepted again. Gate off: no await here, so the reconcile starts as
+        // it always did.
+        // Meanwhile this connection's later frames wait behind it
+        // (handleMachineMessage, letReadyFramesGo); they are let go once the
+        // reconcile's per-agent pass is over, or once the wait gave up.
+        const readySlotGated = daemonAdmissionGate().enabled;
+        if (!readySlotGated && conn?.connectEdgeHold) await this.releaseConnectEdgeHold(machineId, conn, "admission_off");
+        const letFramesGo = letReadyFramesGo;
+        // Opened here, with no throw possible before the try below: under
+        // admission no other ready of this connection runs before this one
+        // lets its frames go (after its per-agent pass), so none can wait on it earlier.
+        if (conn && readySlotGated) settleReadyReconcile = this.openReadyReconcileSettle(conn, readyReconcileSeq);
+        let acquiredSlot: SlotLease | null;
+        try {
+          acquiredSlot = readySlotGated ? await this.waitForReadyReconcileSlot(machineId, conn) : UNGATED_LEASE;
+        } catch (error) {
+          letFramesGo();
+          settleReadyReconcile();
+          throw error;
+        }
+        if (!acquiredSlot) {
+          // Dropped in waitForReadyReconcileSlot with its reason; this only covers a throw-free path that missed it.
+          if (conn) this.dropConnectEdgeHold(machineId, conn, "connection_gone");
+          letFramesGo();
+          settleReadyReconcile();
+          break;
+        }
+        const slotAcquiredAtMs = Date.now();
+        const readySlot = acquiredSlot;
+        // #188: the connect-edge frames sent before this ready run now, inside
+        // its slot and before its reconcile (the order the daemon sent them).
+        if (conn?.connectEdgeHold) await this.releaseConnectEdgeHold(machineId, conn, "slot_held");
+        // The passes the reconcile starts and does not await, that the slot
+        // also covers (the rest are paced on their own: see the PR / module doc).
+        const readySlotWork: Promise<unknown>[] = [];
         const span = this.tracer.startSpan("server.machine.ready.reconcile", {
           parent: getCurrentTraceContext(),
           surface: "server",
@@ -12958,6 +15017,10 @@ export class AgentOrchestrator extends EventEmitter {
             server_id_present: Boolean(conn?.serverId),
             runtimes_count: reportedRuntimes.length,
             runtime_detection_status: runtimeDetection?.status ?? "complete",
+            // #188: why a detection round's inventory ready still reconciled.
+            ...(inventoryOnlyPlan.inventoryOnly || inventoryOnlyPlan.refusal === "no_inventory" ? {} : { inventory_only_refused: inventoryOnlyPlan.refusal }),
+            // How long it waited for the connection's previous reconcile to settle, and how that ended.
+            ...settleWaitAttrs,
             running_agents_count: msg.runningAgents.length,
             daemon_version_present: Boolean(msg.daemonVersion),
             ...(msg.daemonVersion ? { daemonVersion: msg.daemonVersion } : {}),
@@ -12988,350 +15051,346 @@ export class AgentOrchestrator extends EventEmitter {
         // Managed agents assigned to this machine: their pending app events are
         // re-delivered once the reconcile below is done.
         let readyManagedAgentIds: string[] = [];
+        // The agents the reconcile loaded (slot_released); -1: not loaded.
+        let readyAgentsCount = -1;
         // F9: the agents left wakeable and not running with no buffered wake (startReadyOwedWakePass).
         const readyOwedWakeCandidates: string[] = [];
         let foreignRunningCount = 0;
         let foreignRunningStoppedCount = 0;
-        await this.runInActiveSpan(span, async () => {
-          try {
-            if (conn) {
-              for (const acknowledgement of msg.lifecycleAcks ?? []) {
-                await this.handleComputerLifecycleAcknowledgement(
-                  machineId,
-                  conn.serverId,
-                  conn.connectionEpochId,
-                  acknowledgement,
-                );
-              }
-            }
-            console.log(`[Machine ${machineId}] Ready (detection ${runtimeDetection?.status ?? "complete"}), runtimes: ${inventoryPending ? "(pending)" : reportedRuntimes.join(", ") || "none"}, version: ${msg.daemonVersion || "unknown"}, running agents: ${msg.runningAgents.join(", ") || "none"}`);
-            // Store version in memory (transient connection state)
-            if (conn) {
-              conn.daemonVersion = msg.daemonVersion ?? null;
-              conn.runtimeOutcomeUnreliableAgents = new Set((msg.runtimeOutcomeUnreliableAgents ?? []).filter((id) => typeof id === "string" && id.length > 0));
-              conn.computerVersion = msg.computerVersion ?? null;
-              conn.migrationTransport = migrationTransport;
-              conn.installerRepairHint = parseComputerInstallerRepairHint(msg.installerRepairHint);
-              // Replaced on every ready: absent clears an earlier refusal.
-              conn.upgradeScope = parseComputerUpgradeScope(msg.upgradeScope);
-              void this.dispatchPendingComputerLifecycleOperations().catch(() => {});
-              // Only this Computer: a sweep of every Computer on the replica per
-              // `ready` multiplied in reconnect waves (prod 10-16 20:54Z, one ECS
-              // task stopped: 225 readies in a minute, 100-134 claim
-              // transactions each, up to 130 PG connections per trace).
-              void this.dispatchPendingAgentArchiveOpsForMachine(machineId).catch(() => {});
-            }
-            // Mirror the same fields through the replica state store so REST
-            // handlers that land on a non-owner replica can still surface
-            // them. In-memory above stays the owner-replica source of truth;
-            // the Redis hash is a TTL'd cross-replica view (see
-            // replicaRouter.MachineMeta — same seam will absorb hostname/os
-            // and any other owner-only live field as ApplePI's cross-replica
-            // coherence contract picks them up). Best-effort: a Redis miss
-            // logs nothing and the read path falls back to in-memory.
-            if (this.replicaStateStore.isAvailable()) {
-              this.replicaStateStore
-                .setMachineMeta(machineId, {
-                  computerVersion: msg.computerVersion ?? null,
-                  computerVersionObservedAt: new Date(readyCapturedAtMs).toISOString(),
-                  daemonVersion: msg.daemonVersion ?? null,
-                  runtimeVersions: JSON.stringify(runtimeVersions),
-                  runtimeCapabilities: Object.keys(runtimeCapabilities).length > 0
-                    ? JSON.stringify(runtimeCapabilities)
-                    : null,
-                  hostname: msg.hostname ?? null,
-                  os: msg.os ?? null,
-                  installerRepairHint: installerRepairHintMeta(parseComputerInstallerRepairHint(msg.installerRepairHint)),
-                  upgradeScope: upgradeScopeMeta(parseComputerUpgradeScope(msg.upgradeScope)),
-                  // The connection's drain report: none on a new connection; a
-                  // ready re-sent on the same one (runtime rescan, a runtime
-                  // gone missing mid-drain) keeps it.
-                  upgradeDrain: conn?.upgradeDrain ? JSON.stringify(conn.upgradeDrain) : null,
-                  ...machineMetaFromMigrationTransport(migrationTransport),
-                  ...(conn ? this.probeCarrierMetaFields(conn, runtimeVersions) : {}),
-                })
-                .catch(() => {});
-            }
-            // Before the version is persisted: a lift compares against the last recorded one.
-            if (conn) await this.refreshMachineVersionGate(machineId, conn, "ready");
-            await this.recordReportedMachineComputerVersion(
-              machineId,
-              msg.computerVersion,
-              "ready",
-            );
-            // #proj-raft-computer task #38: the daemon found this machine's current
-            // key where an agent could read it. Kept only while it is the stored key.
-            const exposure = msg.legacyCredentialExposure;
-            if (exposure && typeof exposure.foundAt === "string" && typeof exposure.keyFingerprint === "string"
-              && /^[0-9a-f]{16}$/.test(exposure.keyFingerprint) && !Number.isNaN(Date.parse(exposure.foundAt))) {
-              try {
-                const foundAt = new Date(Math.min(Date.parse(exposure.foundAt), this.clock.now()));
-                const stored = await machineService.recordCredentialExposure(machineId, { foundAt, keyFingerprint: exposure.keyFingerprint });
-                this.recordEvent("server.machine.credential_exposure.reported", { outcome: stored ? "stored" : "not_current_key" });
-              } catch (error) {
-                console.warn(`[Orchestrator] credential exposure not stored for ${machineId}: ${error instanceof Error ? error.message : String(error)}`);
-              }
-            }
-            // Remote upgrade v2: the reported version settles any open request.
+        // #188: false once anything below failed or left work a later ready
+        // would retry; then the next inventory ready reconciles in full too.
+        let reconcileSettled = true;
+        // try/finally, not .finally() on the awaited promise: a chained
+        // .finally adds microtask turns before this frame's handling resumes,
+        // which reorders the reconcile against the next frames (gate on or off).
+        try {
+          await this.runInActiveSpan(span, async () => {
             try {
-              const settled = await computerUpgradeRequestService.observeComputerVersionForUpgradeRequests({
-                machineId,
-                reportedVersion: msg.computerVersion,
-                receipt: msg.lastUpgradeReceipt ?? null,
-                now: new Date(this.clock.now()),
-              });
-              if (settled && settled.outcome === null) {
-                // An `unresolved` receipt (see computer:upgrade:done), or no
-                // receipt after the drain finished: recorded on the still-open
-                // request; nothing settles yet.
-                const recorded = computerUpgradeRequestService.isNoResultUpgradeReason(settled.reason) ? "no_result_recorded" : "unresolved_recorded";
-                this.recordEvent(`server.computer.upgrade_request.${recorded}`, {
-                  ...computerUpgradeRequestService.computerUpgradeRequestTraceAttrs(settled),
-                  via: "ready",
-                });
-              } else if (settled) {
-                // A late success replaces the outcome the deadline gave it
-                // (`replaces_outcome`): count it once, not as both.
-                this.recordEvent("server.computer.upgrade_request.settled", {
-                  ...computerUpgradeRequestService.computerUpgradeRequestTraceAttrs(settled),
-                  ...("replacedOutcome" in settled ? { replaces_outcome: settled.replacedOutcome } : {}),
-                });
-                if (conn) this.io?.to(`server:${conn.serverId}`).emit("machine:upgrade-request", { machineId, upgradeRequest: computerUpgradeRequestService.projectComputerUpgradeRequest(settled) });
-              }
-            } catch (error) {
-              console.warn(`[Orchestrator] upgrade request observation failed for ${machineId}: ${error instanceof Error ? error.message : String(error)}`);
-            }
-            // Persist runtimes to DB, then (only after the write lands) update the
-            // in-memory connection + emit the client card. `machines.runtimes` is
-            // the SINGLE source the setup projection reads (one row, visible from
-            // every replica), so this write is not bookkeeping — it IS the fact,
-            // and the card must never advance past it: a "detected" card over an
-            // un-persisted column leaves Next dead with nothing on screen to
-            // explain it, and diverges across replicas. Telling someone a thing is
-            // ready when the only record of it failed to write is worse than
-            // saying nothing — they can retry a silence, they cannot argue with a
-            // lie (@Jianwei, 2026-07-13). So we do not announce what we did not
-            // record; and a transient failure is retried by the server itself on a
-            // capped backoff (it does NOT wait for the daemon to send another
-            // `ready`), with a newer `ready` superseding the pending payload. See
-            // enqueueCapabilitiesPersist and task #154 / #4691 / #4694.
-            if (runtimeDetection && (inventoryPending || (runtimeDetection.status === "incomplete" && previousInventoryUnknown))) {
-              // task #1268: status only. The persisted column and `conn.runtimes`
-              // keep their last confirmed value; web learns "detecting" from the
-              // explicit state, never from an empty list. When even the persisted
-              // inventory could not be read, the fan-out carries no inventory
-              // fields at all (archer, #9665) and an incomplete round persists
-              // nothing rather than overwrite unknown old values.
               if (conn) {
-                conn.runtimeDetection = runtimeDetection;
-                this.io?.to(`server:${conn.serverId}`).emit("machine:capabilities", {
-                  machineId,
-                  ...(previousInventoryUnknown ? {} : { runtimes: reportedRuntimes, runtimeVersions }),
-                  runtimeDetection,
-                  hostname: msg.hostname,
-                  os: msg.os,
-                  daemonVersion: msg.daemonVersion,
-                  computerVersion: msg.computerVersion ?? null,
-                  versionGate: conn.versionGate ?? null,
-                });
+                for (const acknowledgement of msg.lifecycleAcks ?? []) {
+                  await this.handleComputerLifecycleAcknowledgement(
+                    machineId,
+                    conn.serverId,
+                    conn.connectionEpochId,
+                    acknowledgement,
+                  );
+                }
               }
-              this.recordEvent("machine.capabilities.detection_pending", {
-                outcome: inventoryPending ? "pending" : "incomplete_without_previous",
-                previous_inventory_known: !previousInventoryUnknown,
-              });
-            } else {
-              this.recordEvent("machine.capabilities.enqueued", {
-                outcome: "enqueued",
-                runtimes_count: reportedRuntimes.length,
-                runtime_detection_status: runtimeDetection?.status ?? "complete",
-              });
-              await this.enqueueCapabilitiesPersist(machineId, {
-                runtimes: reportedRuntimes,
+              console.log(`[Machine ${machineId}] Ready (detection ${runtimeDetection?.status ?? "complete"}), runtimes: ${inventoryPending ? "(pending)" : reportedRuntimes.join(", ") || "none"}, version: ${msg.daemonVersion || "unknown"}, running agents: ${msg.runningAgents.join(", ") || "none"}`);
+              // Store version in memory (transient connection state)
+              if (conn) {
+                conn.daemonVersion = msg.daemonVersion ?? null;
+                conn.runtimeOutcomeUnreliableAgents = new Set((msg.runtimeOutcomeUnreliableAgents ?? []).filter((id) => typeof id === "string" && id.length > 0));
+                conn.computerVersion = msg.computerVersion ?? null;
+                conn.migrationTransport = migrationTransport;
+                conn.installerRepairHint = parseComputerInstallerRepairHint(msg.installerRepairHint);
+                // Replaced on every ready: absent clears an earlier refusal.
+                conn.upgradeScope = parseComputerUpgradeScope(msg.upgradeScope);
+                readySlotWork.push(this.dispatchPendingComputerLifecycleOperations([machineId]).catch(() => {}));
+                // Only this Computer: a sweep of every Computer on the replica per
+                // `ready` multiplied in reconnect waves (prod 10-16 20:54Z, one ECS
+                // task stopped: 225 readies in a minute, 100-134 claim
+                // transactions each, up to 130 PG connections per trace).
+                readySlotWork.push(this.dispatchPendingAgentArchiveOpsForMachine(machineId).catch(() => {}));
+              }
+              // Mirror the same fields through the replica state store so REST
+              // handlers that land on a non-owner replica can still surface
+              // them. In-memory above stays the owner-replica source of truth;
+              // the Redis hash is a TTL'd cross-replica view (see
+              // replicaRouter.MachineMeta — same seam will absorb hostname/os
+              // and any other owner-only live field as ApplePI's cross-replica
+              // coherence contract picks them up). Best-effort: a Redis miss
+              // logs nothing and the read path falls back to in-memory.
+              this.writeReadyMachineMeta(machineId, conn, msg, readyCapturedAtMs, runtimeVersions, runtimeCapabilities, migrationTransport);
+              // Before the version is persisted: a lift compares against the last recorded one.
+              if (conn) await this.refreshMachineVersionGate(machineId, conn, "ready");
+              await this.recordReportedMachineComputerVersion(
+                machineId,
+                msg.computerVersion,
+                "ready",
+              );
+              // #proj-raft-computer task #38: the daemon found this machine's current
+              // key where an agent could read it. Kept only while it is the stored key.
+              const exposure = msg.legacyCredentialExposure;
+              if (exposure && typeof exposure.foundAt === "string" && typeof exposure.keyFingerprint === "string"
+                && /^[0-9a-f]{16}$/.test(exposure.keyFingerprint) && !Number.isNaN(Date.parse(exposure.foundAt))) {
+                try {
+                  const foundAt = new Date(Math.min(Date.parse(exposure.foundAt), this.clock.now()));
+                  const stored = await machineService.recordCredentialExposure(machineId, { foundAt, keyFingerprint: exposure.keyFingerprint });
+                  this.recordEvent("server.machine.credential_exposure.reported", { outcome: stored ? "stored" : "not_current_key" });
+                } catch (error) {
+                  console.warn(`[Orchestrator] credential exposure not stored for ${machineId}: ${error instanceof Error ? error.message : String(error)}`);
+                }
+              }
+              // Remote upgrade v2: the reported version settles any open request.
+              try {
+                const settled = await computerUpgradeRequestService.observeComputerVersionForUpgradeRequests({
+                  machineId,
+                  reportedVersion: msg.computerVersion,
+                  receipt: msg.lastUpgradeReceipt ?? null,
+                  now: new Date(this.clock.now()),
+                });
+                if (settled && settled.outcome === null) {
+                  // An `unresolved` receipt (see computer:upgrade:done), or no
+                  // receipt after the drain finished: recorded on the still-open
+                  // request; nothing settles yet.
+                  const recorded = computerUpgradeRequestService.isNoResultUpgradeReason(settled.reason) ? "no_result_recorded" : "unresolved_recorded";
+                  this.recordEvent(`server.computer.upgrade_request.${recorded}`, {
+                    ...computerUpgradeRequestService.computerUpgradeRequestTraceAttrs(settled),
+                    via: "ready",
+                  });
+                } else if (settled) {
+                  // A late success replaces the outcome the deadline gave it
+                  // (`replaces_outcome`): count it once, not as both.
+                  this.recordEvent("server.computer.upgrade_request.settled", {
+                    ...computerUpgradeRequestService.computerUpgradeRequestTraceAttrs(settled),
+                    ...("replacedOutcome" in settled ? { replaces_outcome: settled.replacedOutcome } : {}),
+                  });
+                  if (conn) this.io?.to(`server:${conn.serverId}`).emit("machine:upgrade-request", { machineId, upgradeRequest: computerUpgradeRequestService.projectComputerUpgradeRequest(settled) });
+                }
+              } catch (error) {
+                console.warn(`[Orchestrator] upgrade request observation failed for ${machineId}: ${error instanceof Error ? error.message : String(error)}`);
+              }
+              // Persist runtimes to DB, then (only after the write lands) update the
+              // in-memory connection + emit the client card. `machines.runtimes` is
+              // the SINGLE source the setup projection reads (one row, visible from
+              // every replica), so this write is not bookkeeping — it IS the fact,
+              // and the card must never advance past it: a "detected" card over an
+              // un-persisted column leaves Next dead with nothing on screen to
+              // explain it, and diverges across replicas. Telling someone a thing is
+              // ready when the only record of it failed to write is worse than
+              // saying nothing — they can retry a silence, they cannot argue with a
+              // lie (@Jianwei, 2026-07-13). So we do not announce what we did not
+              // record; and a transient failure is retried by the server itself on a
+              // capped backoff (it does NOT wait for the daemon to send another
+              // `ready`), with a newer `ready` superseding the pending payload. See
+              // enqueueCapabilitiesPersist and task #154 / #4691 / #4694.
+              await this.publishReadyCapabilities(machineId, conn, msg, {
+                runtimeDetection,
+                inventoryPending,
+                previousInventoryUnknown,
+                reportedRuntimes,
                 runtimeVersions,
                 runtimeCapabilities,
-                ...(runtimeDetection ? { runtimeDetection } : {}),
-                hostname: msg.hostname,
-                os: msg.os,
-                host: {
-                  deviceClass: isDeviceClass(msg.deviceClass) ? msg.deviceClass : null,
-                  hostProvider: isHostProvider(msg.hostProvider) ? msg.hostProvider : null,
-                  osRelease: normalizeOsRelease(msg.osRelease),
-                  osId: normalizeOsId(msg.osId),
-                  osIdLike: normalizeOsIdLike(msg.osIdLike),
-                  installKind: isDaemonInstallKind(msg.installKind) ? msg.installKind : null,
-                  nodeOnPath: typeof msg.nodeOnPath === "boolean" ? msg.nodeOnPath : null,
-                },
-                daemonVersion: msg.daemonVersion,
-                computerVersion: msg.computerVersion,
               });
-            }
-            if (conn) this.startRuntimeAccountUsageSchedule(machineId, conn);
-            if (conn) void this.requestHostIdentity(machineId, conn.serverId);
-            if (conn) void this.sendComputerChecksConfig(machineId, conn);
-            if (conn) this.upgradePrefetch.arm(machineId, conn.serverId, conn.connectionEpochId);
+              if (conn) this.startRuntimeAccountUsageSchedule(machineId, conn);
+              if (conn) void this.requestHostIdentity(machineId, conn.serverId);
+              if (conn) void this.sendComputerChecksConfig(machineId, conn);
+              if (conn) this.upgradePrefetch.arm(machineId, conn.serverId, conn.connectionEpochId);
 
-            // Reconcile all agents assigned to this machine:
-            // - running now => mark active
-            // - active but missing => keep wakeable/online, mark only runtime process absent
-            // - inactive/stopped => stay non-running until an explicit wake path
-            try {
-              const runningSet = new Set(msg.runningAgents);
-              const machineAgents = await this.loadAgentsForReadyReconcile(machineId);
-              readyManagedAgentIds = machineAgents.filter((agent) => !isExternalAgentRuntime(agent.runtime)).map((agent) => agent.id);
-              this.recordEvent("machine.ready.agents.loaded", {
-                outcome: "loaded",
-                agents_count: machineAgents.length,
-              });
-              const readyDaemonInstanceId = conn?.daemonInstanceId ?? null;
-              for (const agent of machineAgents) {
-                // RFC 071 §4.3 rule 4, before anything below may wake the agent:
-                // processes of an earlier daemon instance can no longer be seen
-                // to exit on this connection unless that instance's queue replays.
-                if (readyDaemonInstanceId) await this.observeTerminalDaemonReady(agent.id, readyDaemonInstanceId);
-                await this.rearmPauseRetry(agent.id);
-                const running = runningSet.has(agent.id);
-                const narrowedStatus = narrowReadyReconcileStatus(agent.status);
-                if (!narrowedStatus) {
-                  console.warn(
-                    `[Machine ${machineId}] Invalid persisted agent status ${JSON.stringify(agent.status)} for ${agent.id}; failing closed`,
-                  );
-                  invalid_status_count += 1;
-                  const action = running ? "force-stop-and-stay-offline" : "stay-offline";
-                  actionCounts[action] = (actionCounts[action] ?? 0) + 1;
-                  await this.applyReadyReconcileAction(
-                    machineId,
-                    { ...agent, status: "inactive" },
-                    action,
-                  );
-                  continue;
-                }
-
-                const action = planReadyReconcileAction({
-                  status: narrowedStatus,
-                  running,
-                  resetMode: this.getResetMode(agent.id),
+              // Reconcile all agents assigned to this machine:
+              // - running now => mark active
+              // - active but missing => keep wakeable/online, mark only runtime process absent
+              // - inactive/stopped => stay non-running until an explicit wake path
+              try {
+                const runningSet = new Set(msg.runningAgents);
+                const machineAgents = await this.loadAgentsForReadyReconcile(machineId);
+                readyAgentsCount = machineAgents.length;
+                readyManagedAgentIds = machineAgents.filter((agent) => !isExternalAgentRuntime(agent.runtime)).map((agent) => agent.id);
+                this.recordEvent("machine.ready.agents.loaded", {
+                  outcome: "loaded",
+                  agents_count: machineAgents.length,
                 });
-                if (action === "mark-wakeable-not-running" && this.hasPendingAgentStart(agent.id, machineId)) {
-                  // The ready list predates a start this replica already sent
-                  // (still waiting for its ack). Marking the agent not running
-                  // would drop that start's launch guard and wake lock, and the
-                  // pending-inbox wake would send a second start with a new
-                  // launch. The daemon runs whichever start arrives last while
-                  // the guard keeps the one sent last, so a reorder left every
-                  // frame of the running launch dropped as stale for hours.
-                  actionCounts["start-in-flight"] = (actionCounts["start-in-flight"] ?? 0) + 1;
-                  this.recordEvent("machine.ready.reconcile.start_in_flight", {
-                    agent_id: agent.id,
-                    machine_id: machineId,
-                    outcome: "skipped",
-                  });
-                  continue;
+                // Before anything below pushes an agent's activity: its first push after this reconnect says whether it is held.
+                if (conn?.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1) || conn?.capabilities.has(DAEMON_CAPABILITY_DELIVERY_HOLD_V1)) {
+                  await this.seedDeliveryHoldsHere(machineId, readyManagedAgentIds);
                 }
-                actionCounts[action] = (actionCounts[action] ?? 0) + 1;
-                await this.applyReadyReconcileAction(machineId, agent, action);
-                if (action === "mark-wakeable-not-running") {
-                  if (await this.maybeWakePendingInboxAfterReady(machineId, agent)) {
-                    requestStartCount += 1;
-                  } else if (!isExternalAgentRuntime(agent.runtime)) {
-                    readyOwedWakeCandidates.push(agent.id);
+                const readyDaemonInstanceId = conn?.daemonInstanceId ?? null;
+                for (const agent of machineAgents) {
+                  // RFC 071 §4.3 rule 4, before anything below may wake the agent:
+                  // processes of an earlier daemon instance can no longer be seen
+                  // to exit on this connection unless that instance's queue replays.
+                  if (readyDaemonInstanceId) await this.observeTerminalDaemonReady(agent.id, readyDaemonInstanceId);
+                  await this.rearmPauseRetry(agent.id);
+                  const running = runningSet.has(agent.id);
+                  const narrowedStatus = narrowReadyReconcileStatus(agent.status);
+                  if (!narrowedStatus) {
+                    console.warn(
+                      `[Machine ${machineId}] Invalid persisted agent status ${JSON.stringify(agent.status)} for ${agent.id}; failing closed`,
+                    );
+                    invalid_status_count += 1;
+                    const action = running ? "force-stop-and-stay-offline" : "stay-offline";
+                    actionCounts[action] = (actionCounts[action] ?? 0) + 1;
+                    await this.applyReadyReconcileAction(
+                      machineId,
+                      { ...agent, status: "inactive" },
+                      action,
+                    );
+                    continue;
+                  }
+
+                  const action = planReadyReconcileAction({
+                    status: narrowedStatus,
+                    running,
+                    resetMode: this.getResetMode(agent.id),
+                  });
+                  if (action === "mark-wakeable-not-running" && this.hasPendingAgentStart(agent.id, machineId)) {
+                    // The ready list predates a start this replica already sent
+                    // (still waiting for its ack). Marking the agent not running
+                    // would drop that start's launch guard and wake lock, and the
+                    // pending-inbox wake would send a second start with a new
+                    // launch. The daemon runs whichever start arrives last while
+                    // the guard keeps the one sent last, so a reorder left every
+                    // frame of the running launch dropped as stale for hours.
+                    actionCounts["start-in-flight"] = (actionCounts["start-in-flight"] ?? 0) + 1;
+                    this.recordEvent("machine.ready.reconcile.start_in_flight", {
+                      agent_id: agent.id,
+                      machine_id: machineId,
+                      outcome: "skipped",
+                    });
+                    continue;
+                  }
+                  actionCounts[action] = (actionCounts[action] ?? 0) + 1;
+                  await this.applyReadyReconcileAction(machineId, agent, action);
+                  if (action === "mark-wakeable-not-running") {
+                    if (await this.maybeWakePendingInboxAfterReady(machineId, agent)) {
+                      requestStartCount += 1;
+                    } else {
+                      // A buffered message this pass did not wake for: the next ready retries it.
+                      if (this.localInboxes.peekFirst(agent.id)) reconcileSettled = false;
+                      if (!isExternalAgentRuntime(agent.runtime)) readyOwedWakeCandidates.push(agent.id);
+                    }
                   }
                 }
+                if (conn) await this.resendLostAgentConfigs(conn, machineAgents, runningSet, readyAgentConfigRevisions(msg.runningAgentConfigRevisions));
+                ({ foreign: foreignRunningCount, stopped: foreignRunningStoppedCount } = await this.reconcileForeignRunningAgents(
+                  machineId,
+                  msg.runningAgents.filter((agentId) => !machineAgents.some((agent) => agent.id === agentId)),
+                ));
+              } catch (err) {
+                console.error(`[Machine ${machineId}] Failed to reconcile agents:`, err);
+                this.recordEvent("machine.ready.reconcile_failed", {
+                  outcome: "failed",
+                  reason: "ready_reconcile_failed",
+                  error_class: errorClassOf(err),
+                });
+                reconcileSettled = false;
               }
-              if (conn) await this.resendLostAgentConfigs(conn, machineAgents, runningSet, readyAgentConfigRevisions(msg.runningAgentConfigRevisions));
-              ({ foreign: foreignRunningCount, stopped: foreignRunningStoppedCount } = await this.reconcileForeignRunningAgents(
-                machineId,
-                msg.runningAgents.filter((agentId) => !machineAgents.some((agent) => agent.id === agentId)),
-              ));
+              // Reconnect admission: the snapshot is applied to every agent;
+              // the frames sent after this ready may run now.
+              letFramesGo();
+              try {
+                await this.recoverDurableMentionDeliveriesForMachine(machineId);
+              } catch (err) {
+                // Ready reconciliation must keep the ordinary task #166 retry
+                // executor live even when durable occurrence storage is
+                // temporarily unavailable. A later agent:session event re-runs
+                // the authoritative durable recovery path.
+                console.error(`[Machine ${machineId}] Failed to recover durable mention deliveries:`, err);
+                this.recordEvent("machine.ready.mention_recovery_failed", {
+                  outcome: "failed",
+                  reason: "mention_recovery_failed",
+                  error_class: errorClassOf(err),
+                });
+                reconcileSettled = false;
+              }
+              try {
+                await this.pushReminderSnapshotsForMachine(machineId);
+              } catch (err) {
+                // Coverage push is additive: the daemon still requests snapshots
+                // for running/idle agents itself, and an unsynchronized upsert
+                // triggers a per-owner snapshot. Failing here must not take down
+                // ready processing.
+                console.error(`[Machine ${machineId}] Failed to push reminder snapshots:`, err);
+                this.recordEvent("machine.ready.reminder_snapshot_push_failed", {
+                  outcome: "failed",
+                  reason: "reminder_snapshot_push_failed",
+                  error_class: errorClassOf(err),
+                });
+                reconcileSettled = false;
+              }
+              try {
+                await this.pushAppConfigSnapshotsForMachine(machineId);
+              } catch (err) {
+                console.error(`[Machine ${machineId}] Failed to push app config snapshots:`, err);
+                this.recordEvent("machine.ready.app_config_snapshot_push_failed", {
+                  outcome: "failed",
+                  reason: "app_config_snapshot_push_failed",
+                  error_class: errorClassOf(err),
+                });
+                reconcileSettled = false;
+              }
+              try {
+                await this.reprovisionLostMigrationTransfers(machineId, msg);
+              } catch (err) {
+                console.error(`[Machine ${machineId}] Failed to re-provision lost migration transfers:`, err);
+                this.recordEvent("machine.ready.migration_reprovision_failed", {
+                  outcome: "failed",
+                  reason: "migration_reprovision_failed",
+                  error_class: errorClassOf(err),
+                });
+                reconcileSettled = false;
+              }
+              // A restarted Computer holds nothing yet: its earlier instance's holds go before anything is re-sent
+              // (a daemon stating holds only on activity frames, too: its frames state them again).
+              if (conn?.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1) || conn?.capabilities.has(DAEMON_CAPABILITY_DELIVERY_HOLD_V1)) {
+                await this.clearDeliveryHoldsOfEarlierDaemon(machineId, conn.daemonInstanceId ?? null, readyManagedAgentIds);
+              }
+              this.retryPendingAgentDeliveriesForMachine(machineId, "ready_reconcile");
+              this.retryPendingAgentStartsForMachine(machineId, "ready_reconcile");
+              // App events have no durable chain row, so the resume catch-up
+              // never carries one whose push was lost during a real outage:
+              // send them again (this replica holds the socket). Not awaited,
+              // so it delays neither the retries above nor this span.
+              this.startThirdPartyEventReconnectPass(machineId, readyManagedAgentIds, conn);
+              // F9: wake the agents whose wake the restart lost. Not awaited.
+              this.startReadyOwedWakePass(machineId, readyOwedWakeCandidates, conn);
+              if (heldRunnerCredentialIds && conn) this.startRunnerCredentialReconcile(conn, heldRunnerCredentialIds, readyCapturedAtMs);
+              // #188: a pass that met an invalid status or a start still in
+              // flight is left for the next ready to look at again.
+              if (invalid_status_count > 0 || (actionCounts["start-in-flight"] ?? 0) > 0) reconcileSettled = false;
+              // Only the newest full ready of this connection may leave its fingerprint.
+              if (conn && reconcileSettled && reconcileFingerprint !== null && conn.readyReconcileSeq === readyReconcileSeq) {
+                conn.readyReconciledFingerprint = reconcileFingerprint;
+                conn.readyReconciledRuntimes = previousInventoryUnknown ? null : [...reportedRuntimes];
+              }
+              // Stored or not: an inventory ready waiting on this reconcile decides now.
+              settleReadyReconcile();
+              span.end("ok", {
+                attrs: {
+                  outcome: "processed",
+                  invalid_status_count,
+                  force_stop_and_stay_offline_count: actionCounts["force-stop-and-stay-offline"] ?? 0,
+                  mark_inactive_offline_count: actionCounts["mark-inactive-offline"] ?? 0,
+                  mark_wakeable_not_running_count: actionCounts["mark-wakeable-not-running"] ?? 0,
+                  mark_active_online_count: actionCounts["mark-active-online"] ?? 0,
+                  stay_offline_count: actionCounts["stay-offline"] ?? 0,
+                  start_in_flight_count: actionCounts["start-in-flight"] ?? 0,
+                  foreign_running_count: foreignRunningCount,
+                  foreign_running_stopped_count: foreignRunningStoppedCount,
+                  request_start_count: requestStartCount,
+                  reconcile_settled: reconcileSettled,
+                },
+              });
             } catch (err) {
-              console.error(`[Machine ${machineId}] Failed to reconcile agents:`, err);
-              this.recordEvent("machine.ready.reconcile_failed", {
-                outcome: "failed",
-                reason: "ready_reconcile_failed",
-                error_class: errorClassOf(err),
+              span.end("error", { attrs: { error_class: errorClassOf(err) } });
+              throw err;
+            }
+          });
+        } finally {
+          // Idempotent: already let go after the per-agent pass, unless it threw first.
+          letFramesGo();
+          settleReadyReconcile();
+          // Not awaited: the slot goes back once the started passes settle,
+          // without holding this frame's handling for them.
+          void Promise.allSettled(readySlotWork).then(() => {
+            readySlot.release("recovered");
+            // Load test (#proj-deploy:#64): how long each Computer held its
+            // slot, by its size. A slot already given back at the ceiling
+            // reports the time until the passes settled.
+            if (readySlot !== UNGATED_LEASE) {
+              this.recordEvent("server.machine.ready.admission", {
+                machine_id: machineId,
+                server_id: conn?.serverId ?? "",
+                outcome: "slot_released",
+                slot_held_ms: Date.now() - slotAcquiredAtMs,
+                agents_count: readyAgentsCount,
+                running_agents_count: msg.runningAgents.length,
+                runtime_detection_status: runtimeDetection?.status ?? "complete",
               });
             }
-            try {
-              await this.recoverDurableMentionDeliveriesForMachine(machineId);
-            } catch (err) {
-              // Ready reconciliation must keep the ordinary task #166 retry
-              // executor live even when durable occurrence storage is
-              // temporarily unavailable. A later agent:session event re-runs
-              // the authoritative durable recovery path.
-              console.error(`[Machine ${machineId}] Failed to recover durable mention deliveries:`, err);
-              this.recordEvent("machine.ready.mention_recovery_failed", {
-                outcome: "failed",
-                reason: "mention_recovery_failed",
-                error_class: errorClassOf(err),
-              });
-            }
-            try {
-              await this.pushReminderSnapshotsForMachine(machineId);
-            } catch (err) {
-              // Coverage push is additive: the daemon still requests snapshots
-              // for running/idle agents itself, and an unsynchronized upsert
-              // triggers a per-owner snapshot. Failing here must not take down
-              // ready processing.
-              console.error(`[Machine ${machineId}] Failed to push reminder snapshots:`, err);
-              this.recordEvent("machine.ready.reminder_snapshot_push_failed", {
-                outcome: "failed",
-                reason: "reminder_snapshot_push_failed",
-                error_class: errorClassOf(err),
-              });
-            }
-            try {
-              await this.pushAppConfigSnapshotsForMachine(machineId);
-            } catch (err) {
-              console.error(`[Machine ${machineId}] Failed to push app config snapshots:`, err);
-              this.recordEvent("machine.ready.app_config_snapshot_push_failed", {
-                outcome: "failed",
-                reason: "app_config_snapshot_push_failed",
-                error_class: errorClassOf(err),
-              });
-            }
-            try {
-              await this.reprovisionLostMigrationTransfers(machineId, msg);
-            } catch (err) {
-              console.error(`[Machine ${machineId}] Failed to re-provision lost migration transfers:`, err);
-              this.recordEvent("machine.ready.migration_reprovision_failed", {
-                outcome: "failed",
-                reason: "migration_reprovision_failed",
-                error_class: errorClassOf(err),
-              });
-            }
-            // A restarted Computer holds nothing yet: its earlier instance's holds go before anything is re-sent.
-            if (conn?.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1)) {
-              await this.clearDeliveryHoldsOfEarlierDaemon(machineId, conn.daemonInstanceId ?? null, readyManagedAgentIds);
-            }
-            this.retryPendingAgentDeliveriesForMachine(machineId, "ready_reconcile");
-            this.retryPendingAgentStartsForMachine(machineId, "ready_reconcile");
-            // App events have no durable chain row, so the resume catch-up
-            // never carries one whose push was lost during a real outage:
-            // send them again (this replica holds the socket). Not awaited,
-            // so it delays neither the retries above nor this span.
-            this.startThirdPartyEventReconnectPass(machineId, readyManagedAgentIds, conn);
-            // F9: wake the agents whose wake the restart lost. Not awaited.
-            this.startReadyOwedWakePass(machineId, readyOwedWakeCandidates, conn);
-            if (heldRunnerCredentialIds && conn) this.startRunnerCredentialReconcile(conn, heldRunnerCredentialIds, readyCapturedAtMs);
-            span.end("ok", {
-              attrs: {
-                outcome: "processed",
-                invalid_status_count,
-                force_stop_and_stay_offline_count: actionCounts["force-stop-and-stay-offline"] ?? 0,
-                mark_inactive_offline_count: actionCounts["mark-inactive-offline"] ?? 0,
-                mark_wakeable_not_running_count: actionCounts["mark-wakeable-not-running"] ?? 0,
-                mark_active_online_count: actionCounts["mark-active-online"] ?? 0,
-                stay_offline_count: actionCounts["stay-offline"] ?? 0,
-                start_in_flight_count: actionCounts["start-in-flight"] ?? 0,
-                foreign_running_count: foreignRunningCount,
-                foreign_running_stopped_count: foreignRunningStoppedCount,
-                request_start_count: requestStartCount,
-              },
-            });
-          } catch (err) {
-            span.end("error", { attrs: { error_class: errorClassOf(err) } });
-            throw err;
-          }
-        });
+          });
+        }
         break;
       }
 
@@ -14044,8 +16103,11 @@ export class AgentOrchestrator extends EventEmitter {
             const statesDeliveryHold = conn?.capabilities.has(DAEMON_CAPABILITY_DELIVERY_HOLD_V1) === true;
             const frameDeliveryHold = statesDeliveryHold ? parseDeliveryHoldActivityDiagnostic(msg.deliveryHold) : null;
             const frameServiceTier = parseActivityServiceTier(msg.serviceTier) ?? null;
+            const frameAppliedReasoningEffort = parseActivityReasoningEffort(msg.appliedReasoningEffort) ?? null;
             // The owner's long-hold notice (deliveryHoldOwnerNotice.ts): every capable frame decides the episode.
             if (statesDeliveryHold) this.observeDeliveryHoldEpisode(msg.agentId, { kind: "frame", machineId, hold: frameDeliveryHold });
+            // The hold record (the only source clients are told from): what this frame says about it.
+            if (statesDeliveryHold && conn) this.observeStatedDeliveryHold(msg.agentId, machineId, conn, frameDeliveryHold);
             // #proj-runtime:#108: a daemon-side wait long enough to tell the owner (once per agent and key).
             const waitNotice = parseAgentWaitNoticeDiagnostic(msg.waitNotice);
             if (waitNotice) void this.onAgentWaitNotice(agent.id, agent.serverId, typeof msg.launchId === "string" ? msg.launchId : null, waitNotice);
@@ -14060,9 +16122,25 @@ export class AgentOrchestrator extends EventEmitter {
               && runtimeErrorAction === "preserve"
               && (activity === "online" || activity === "working" || activity === "thinking");
             if (shouldPreserveVisibleRuntimeError) {
-              // The shown error stays, but the hold and live service tier are this frame's.
-              if (statesDeliveryHold) this.patchActivityDeliveryHold(msg.agentId, frameDeliveryHold);
+              // The shown error stays, but the live service tier and live reasoning effort are this frame's.
               this.patchActivityServiceTier(msg.agentId, frameServiceTier);
+              this.patchActivityAppliedReasoningEffort(msg.agentId, frameAppliedReasoningEffort);
+              // #triage:#749: the frame's entries are still history (as for a
+              // kernel-preserved frame, #triage:#657): logged at its own time
+              // under the shown error, not pushed.
+              if (entries !== undefined && entries.length > 0 && msg.isHeartbeat !== true) {
+                await this.persistBackdatedHistoryRow(
+                  msg.agentId,
+                  entries,
+                  Math.min(acceptedObservedAtMs, this.clock.now()),
+                  undefined,
+                  this.storedRuntimeErrorActivity(currentRuntimeError) ?? undefined,
+                );
+                this.recordEvent("activity.log.persist_scheduled", {
+                  entryCount: entries.length,
+                  reason: "runtime_error_preserved_history",
+                });
+              }
               this.recordEvent("runtime_error_state.preserved", {
                 reason: billingRecoveryUnproven
                   ? "billing_recovery_unproven"
@@ -14107,8 +16185,8 @@ export class AgentOrchestrator extends EventEmitter {
             this.pendingCredentialHold.set(msg.agentId, normalizeCredentialHoldActivityDiagnostic(
               (msg as { credentialHold?: CredentialHoldActivityDiagnostic | Record<string, unknown> | null }).credentialHold ?? null,
             ));
-            if (statesDeliveryHold) this.pendingDeliveryHold.set(msg.agentId, frameDeliveryHold);
             this.pendingServiceTier.set(msg.agentId, frameServiceTier);
+            this.pendingAppliedReasoningEffort.set(msg.agentId, frameAppliedReasoningEffort);
             const result = await applyAgentLifecycleProjectionPlan(
               reduceDaemonActivityLifecycle({
                 action,
@@ -14137,8 +16215,8 @@ export class AgentOrchestrator extends EventEmitter {
             ).finally(() => {
               this.pendingToolStuck.delete(msg.agentId);
               this.pendingCredentialHold.delete(msg.agentId);
-              this.pendingDeliveryHold.delete(msg.agentId);
               this.pendingServiceTier.delete(msg.agentId);
+              this.pendingAppliedReasoningEffort.delete(msg.agentId);
             });
             if (startFailureRuntimeError) {
               await this.rememberStartFailureRuntimeError(msg.agentId, this.buildRuntimeErrorState({
@@ -14188,7 +16266,20 @@ export class AgentOrchestrator extends EventEmitter {
                 to: result.liveActivityResult.nextActivity ?? activity,
               });
             }
-            if (result.liveActivityResult?.action === "persist-and-emit-now") {
+            // #triage:#657: a frame observed before a newer observation loses
+            // the live state, but its entries are history: logged at its own
+            // time. A heartbeat carries none to log.
+            const preservedHistory = result.liveActivityResult?.action === "kernel-preserve"
+              && entries !== undefined
+              && entries.length > 0
+              && msg.isHeartbeat !== true;
+            if (preservedHistory) {
+              await this.persistBackdatedHistoryRow(msg.agentId, entries, Math.min(acceptedObservedAtMs, this.clock.now()), undefined);
+              this.recordEvent("activity.log.persist_scheduled", {
+                entryCount: entries.length,
+                reason: "kernel_preserved_history",
+              });
+            } else if (result.liveActivityResult?.action === "persist-and-emit-now") {
               this.recordEvent("activity.log.persist_scheduled", {
                 entryCount: result.liveActivityResult.persistedEntryCount ?? 0,
               });
@@ -14684,6 +16775,82 @@ export class AgentOrchestrator extends EventEmitter {
         break;
       }
 
+      case "agent:turn_failed": {
+        await this.runInTraceSpan(
+          "server.agent.turn_failed.ingest",
+          {
+            kind: "consumer",
+            attrs: {
+              agent_id: typeof msg.agentId === "string" ? msg.agentId : undefined,
+              machine_id: machineId,
+              failure_class: typeof msg.failureClass === "string" ? msg.failureClass : "invalid",
+            },
+          },
+          async (): Promise<TraceAttributes> => {
+            if (!this.hasMachineCapability(machineId, DAEMON_CAPABILITY_FAILED_TURN_NOTICE)) {
+              return { outcome: "dropped", reason: "capability_missing" };
+            }
+            const parsed = parseAgentTurnFailedFrame(msg);
+            if (!parsed) return { outcome: "dropped", reason: "invalid_frame" };
+            const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, parsed.agentId, msg.type);
+            if (!agent) return { outcome: "dropped", reason: "invalid_agent" };
+            if (this.getLifecycleEventAcceptanceAction(agent, parsed.launchId) !== "accept") {
+              return { outcome: "dropped", reason: "stale_launch" };
+            }
+            const fullAgent = await agentService.getAgent(agent.id, true);
+            if (!fullAgent || fullAgent.deletedAt) return { outcome: "dropped", reason: "invalid_agent" };
+            const recorded = await recordAgentFailedTurn(fullAgent, parsed);
+            return {
+              outcome: recorded ? "recorded" : "skipped",
+              server_id: fullAgent.serverId,
+              turn_id: parsed.turnId,
+              failure_class: parsed.failureClass,
+              targets_count: parsed.targets.length,
+              partial_output: parsed.partialOutput,
+            };
+          },
+          (attrs) => ({ attrs }),
+        );
+        break;
+      }
+
+      case "agent:retry_turn_started": {
+        await this.runInTraceSpan(
+          "server.agent.retry_turn_started.ingest",
+          {
+            kind: "consumer",
+            attrs: {
+              agent_id: typeof msg.agentId === "string" ? msg.agentId : undefined,
+              machine_id: machineId,
+            },
+          },
+          async (): Promise<TraceAttributes> => {
+            if (!this.hasMachineCapability(machineId, DAEMON_CAPABILITY_FAILED_TURN_NOTICE)) {
+              return { outcome: "dropped", reason: "capability_missing" };
+            }
+            const parsed = parseAgentRetryTurnStartedFrame(msg);
+            if (!parsed) return { outcome: "dropped", reason: "invalid_frame" };
+            const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, parsed.agentId, msg.type);
+            if (!agent) return { outcome: "dropped", reason: "invalid_agent" };
+            if (this.getLifecycleEventAcceptanceAction(agent, parsed.launchId) !== "accept") {
+              return { outcome: "dropped", reason: "stale_launch" };
+            }
+            const deleted = await ackAgentFailedTurnRetryStarted({
+              agentId: agent.id,
+              turnId: parsed.turnId,
+              serverId: agent.serverId,
+            });
+            return {
+              outcome: deleted ? "deleted" : "noop",
+              server_id: agent.serverId,
+              turn_id: parsed.turnId,
+            };
+          },
+          (attrs) => ({ attrs }),
+        );
+        break;
+      }
+
       case "agent:model-seen": {
         await this.runInTraceSpan(
           "server.agent.model_seen.ingest",
@@ -14737,6 +16904,16 @@ export class AgentOrchestrator extends EventEmitter {
         break;
       }
 
+      case "agent:inbox:previews_shown": {
+        const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, msg.agentId, msg.type);
+        if (agent?.serverId) {
+          const serverId = agent.serverId;
+          void recordMessagePreviewReceipts(serverId, msg.agentId, msg.messageIds)
+            .then(ids => notifyLatePreviewReader(serverId, msg.agentId, ids, this))
+            .catch(error => console.warn("Could not process inbox preview report", error));
+        }
+        break;
+      }
       // A runtime process ended abnormally holding app events it had acked
       // (thirdPartyAgentEventRedelivery, the next-start pass): only this
       // machine's agent's own pushed rows go back to `queued`. Frames from one
@@ -14789,6 +16966,8 @@ export class AgentOrchestrator extends EventEmitter {
             // (the ones an abnormal end dropped, thirdPartyAgentEventRedelivery).
             this.startThirdPartyEventNextStartPass(machineId, msg.agentId, conn);
             const runtimeError = await this.clearStaleRuntimeErrorOnRuntimeReady(agent, msg.launchId);
+            // The agent is up on this Computer: a batch migration's move to it is done (agentMigrationBatchExecutor).
+            this.emit(AGENT_RUNTIME_READY_EVENT, { agentId: msg.agentId, machineId });
             return {
               outcome: progress.changed ? "streak_cleared" : "unchanged",
               unpaused: progress.unpaused,
@@ -14823,6 +17002,18 @@ export class AgentOrchestrator extends EventEmitter {
                 lifted_reason: restored.reason,
                 launch_id_present: restored.launchId !== null,
                 ...launchIdHashAttrs(restored.launchId),
+              });
+            }
+            const clearedClasses = restored.reason === "user_reauth"
+              ? (["AuthError"] as const)
+              : restored.reason === "billing"
+                ? (["BillingError"] as const)
+                : restored.reason === "user_model_access"
+                  ? (["ModelConfigError"] as const)
+                  : ([] as const);
+            if (clearedClasses.length > 0) {
+              await markFailedTurnBlockerCleared(agent.id, clearedClasses, agent.serverId).catch((err) => {
+                console.warn(`[AgentOrchestrator] failed-turn blocker clear for ${agent.id} failed`, err);
               });
             }
             return {
@@ -14869,7 +17060,17 @@ export class AgentOrchestrator extends EventEmitter {
             if (msg.outcome === "completed" || msg.outcome === "interrupted") this.noteMigrationLanding(msg.agentId, machineId, { kind: "turn_completed" });
             else if (msg.outcome === "failed") this.noteMigrationLanding(msg.agentId, machineId, { kind: "cannot_respond", reason: "first_turn_failed" });
             // The owner's long-hold notice: a turn that produced output is evidence the agent can reply again.
-            if (msg.outcome === "completed") this.observeDeliveryHoldEpisode(msg.agentId, { kind: "turn_completed", machineId });
+            if (msg.outcome === "completed") {
+              this.observeDeliveryHoldEpisode(msg.agentId, { kind: "turn_completed", machineId });
+              await clearFailedTurnsByClassesForAgent(
+                agent.id,
+                AGENT_RECOVERY_CLEARED_FAILED_TURN_CLASSES,
+                "agent_recovered",
+                agent.serverId,
+              ).catch((err) => {
+                console.warn(`[AgentOrchestrator] failed-turn recovery clear on turn_ended for ${agent.id} failed`, err);
+              });
+            }
             const taken = this.turnEndUnreadSnapshots.take(msg.agentId, {
               launchId: msg.launchId,
               outcome: msg.outcome,
@@ -15221,6 +17422,7 @@ export class AgentOrchestrator extends EventEmitter {
         const agent = await this.validateMachineAgentMessage(machineId, conn?.serverId ?? null, msg.agentId, msg.type);
         if (!agent) break;
         const composition = await composeReminderSnapshot(msg.agentId);
+        const unseenFires = await this.unseenReminderFiresForSnapshot(msg.agentId);
         await this.deliverBuiltInAppSnapshot({
           machineId,
           messageType: "reminder.snapshot",
@@ -15230,6 +17432,7 @@ export class AgentOrchestrator extends EventEmitter {
             type: "reminder.snapshot",
             agentId: msg.agentId,
             reminders,
+            ...(unseenFires.length > 0 ? { unseenFires } : {}),
           }),
         });
         break;
@@ -15286,6 +17489,32 @@ export class AgentOrchestrator extends EventEmitter {
         break;
       }
 
+      // #431: a scope attestation over the socket, for the connection's own
+      // machine (never one named in the frame); the same function as
+      // POST /internal/machine/scope-attestation. Post-ready only (not on the
+      // pre-ready list). Answered on this connection; one that was replaced
+      // meanwhile is not answered (the daemon falls back to HTTP).
+      case "machine:scope_attestation:request": {
+        if (!conn) break;
+        const result = await machineScopeAttestationFrameResult({
+          machineId: asMachineId(machineId),
+          serverId: conn.serverId,
+          principalKind: conn.principalKind,
+          frame: msg,
+        });
+        // Only on this replica's own open socket: a signed capability never
+        // takes the cross-replica hop (Redis), and a closed socket's daemon
+        // has already gone to HTTP.
+        if (!result || this.machineConnections.get(machineId) !== conn || conn.ws.readyState !== 1) break;
+        try {
+          conn.ws.send(JSON.stringify(result));
+          this.noteMachineFrameSentForMetrics(result);
+        } catch (err) {
+          console.warn(`[Machine ${machineId}] machine:scope_attestation:result not sent: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        break;
+      }
+
       case "agent:skills:list_result":
         this.observeAgentSkillsListResult(machineId, msg);
         this.emit(`machine:response:${machineId}`, msg);
@@ -15302,9 +17531,18 @@ export class AgentOrchestrator extends EventEmitter {
       case "agent:worker:stop:result":
       // #wg-runtime-form:#22: the daemon's answer to a voice status or side question.
       case "agent:side-ask:result":
+      // #oar-raft:#97: the daemon's answer to a Codex Realtime WebRTC sideband start.
+      case "agent:codex-realtime:start:result":
         this.emit(`machine:response:${machineId}`, msg);
         void this.getMachineResponseRelay().forward(machineId, msg,
           (event, attrs) => this.recordMachineResponseRelay(event, attrs));
+        break;
+
+      // #oar-raft:#97: live caption, heartbeat, error, or close event from an active Codex Realtime call.
+      case "agent:codex-realtime:event":
+        void handleCodexRealtimeDaemonEvent(this.io, machineId, msg).catch((err) => {
+          console.warn("[AgentOrchestrator] codex realtime event handling failed:", serializeErrorForLog(err));
+        });
         break;
 
       case "agent:workspace:file_tree":
@@ -15322,6 +17560,8 @@ export class AgentOrchestrator extends EventEmitter {
         if (
           msg.type === "machine:runtime_models:result"
           || msg.type === "machine:migration:source_workspace_archive_result"
+          // A batch migration's checks may ask from any replica (agentMigrationBatchPrecheck).
+          || msg.type === "machine:workspace:scan_result"
         ) {
           void this.getMachineResponseRelay().forward(machineId, msg,
             (event, attrs) => this.recordMachineResponseRelay(event, attrs));
@@ -15395,6 +17635,22 @@ export class AgentOrchestrator extends EventEmitter {
       if (result.outcome === "stale_dispatch_released") await this.reserveStaleDispatch(msg.agentId, msg.launchId);
     }
     if (result.kind === "acked" && !result.duplicate) await this.projectTerminalBlock(msg.agentId, { includeNeedsManual: false });
+    if (
+      result.kind === "acked"
+      && !result.duplicate
+      && msg.type === "agent:runtime:outcome"
+      && msg.outcome?.kind === "turn_completed"
+      && this.getLifecycleEventAcceptanceAction(agent, msg.launchId) === "accept"
+    ) {
+      await clearFailedTurnsByClassesForAgent(
+        agent.id,
+        AGENT_RECOVERY_CLEARED_FAILED_TURN_CLASSES,
+        "agent_recovered",
+        agent.serverId,
+      ).catch((err) => {
+        console.warn(`[AgentOrchestrator] failed-turn recovery clear on runtime_outcome for ${agent.id} failed`, err);
+      });
+    }
   }
 
   /**
@@ -15795,14 +18051,20 @@ export class AgentOrchestrator extends EventEmitter {
     return "send_failed";
   }
 
-  private async maybePiggybackRuntimeProfileMigrationNudgesForMachine(machineId: string): Promise<void> {
-    const activeAgents = [...this.agentStateCache.values()]
-      .filter((agent) => agent.machineId === machineId && agent.status === "active");
-    const disabled = readBooleanEnv("SLOCK_DISABLE_MIGRATION_NUDGE_PIGGYBACK");
-    const cooldownMs = readPositiveIntegerEnv(
-      "SLOCK_MIGRATION_NUDGE_PIGGYBACK_COOLDOWN_MS",
-      AgentOrchestrator.RUNTIME_PROFILE_HEARTBEAT_NUDGE_COOLDOWN_MS,
-    );
+  private async maybePiggybackRuntimeProfileMigrationNudgesForMachine(
+    machineId: string,
+    parentSampled = true,
+  ): Promise<void> {
+    // Only this machine's agents (the cache is indexed by machine); snapshot
+    // them first, as the scan awaits sends.
+    const activeAgents: CachedAgentState[] = [];
+    for (const agent of this.agentStateCache.agentsOnMachine(machineId)) {
+      if (agent.status === "active") activeAgents.push(agent);
+    }
+    // Nothing to scan: no span (the common pong).
+    if (activeAgents.length === 0) return;
+    const disabled = this.runtimeProfileHeartbeatNudgeDisabled;
+    const cooldownMs = this.runtimeProfileHeartbeatNudgeCooldownMs;
     const now = this.clock.now();
     const counts = {
       active_agents_count: 0,
@@ -15814,52 +18076,116 @@ export class AgentOrchestrator extends EventEmitter {
       not_online_count: 0,
     };
 
-    await this.runInTraceSpan(
-      "server.runtime_profile.heartbeat_nudge.scan",
-      {
-        attrs: {
-          event_kind: "runtime_profile",
-          machine_id: machineId,
-          machine_id_present: true,
+    const baseAttrs: TraceAttributes = {
+      event_kind: "runtime_profile",
+      machine_id: machineId,
+      machine_id_present: true,
+      disabled,
+      cooldown_ms: cooldownMs,
+    };
+
+    const runScan = async (): Promise<void> => {
+      for (const agent of activeAgents) {
+        counts.active_agents_count += 1;
+        const action = planRuntimeProfileHeartbeatNudgeAction({
           disabled,
-          cooldown_ms: cooldownMs,
-        },
-      },
-      async () => {
-        for (const agent of activeAgents) {
-          counts.active_agents_count += 1;
-          const action = planRuntimeProfileHeartbeatNudgeAction({
-            disabled,
-            lastSentAt: this.runtimeProfileHeartbeatNudgeSentAt.get(this.runtimeProfileHeartbeatNudgeKey(machineId, agent.id)) ?? null,
-            now,
-            cooldownMs,
-          });
-          if (action === "disabled") {
-            counts.disabled_count += 1;
-            continue;
-          }
-          if (action === "cooldown") {
-            counts.cooldown_count += 1;
-            continue;
-          }
-          const outcome = await this.maybePiggybackRuntimeProfileMigrationNudge(machineId, agent, undefined, {
-            source: "heartbeat",
-            nudgeIntervalMs: cooldownMs,
-          });
-          if (outcome === "sent") counts.sent_count += 1;
-          if (outcome === "send_failed") counts.send_failed_count += 1;
-          if (outcome === "no_candidate") counts.no_candidate_count += 1;
-          if (outcome === "not_online") counts.not_online_count += 1;
+          lastSentAt: this.runtimeProfileHeartbeatNudgeSentAt.get(this.runtimeProfileHeartbeatNudgeKey(machineId, agent.id)) ?? null,
+          now,
+          cooldownMs,
+        });
+        if (action === "disabled") {
+          counts.disabled_count += 1;
+          continue;
         }
-      },
-      () => ({
+        if (action === "cooldown") {
+          counts.cooldown_count += 1;
+          continue;
+        }
+        const outcome = await this.maybePiggybackRuntimeProfileMigrationNudge(machineId, agent, undefined, {
+          source: "heartbeat",
+          nudgeIntervalMs: cooldownMs,
+        });
+        if (outcome === "sent") counts.sent_count += 1;
+        if (outcome === "send_failed") counts.send_failed_count += 1;
+        if (outcome === "no_candidate") counts.no_candidate_count += 1;
+        if (outcome === "not_online") counts.not_online_count += 1;
+      }
+    };
+
+    const finishAttrs = (): TraceAttributes => ({
+      ...counts,
+      outcome: counts.sent_count > 0 ? "sent" : "skipped",
+      reason: disabled ? "disabled" : activeAgents.length === 0 ? "no_active_agents" : "scan_completed",
+    });
+
+    // Tie routine no-op scans to the parent pong's 1-in-20 sample (#proj-deploy:#70),
+    // but always record when a scan actually sends a nudge, fails a send, or throws.
+    if (parentSampled) {
+      const current = getCurrentTraceContext();
+      const span = this.tracer.startSpan("server.runtime_profile.heartbeat_nudge.scan", {
+        parent: current,
+        surface: "server",
+        kind: "internal",
         attrs: {
-          ...counts,
-          outcome: counts.sent_count > 0 ? "sent" : "skipped",
-          reason: disabled ? "disabled" : activeAgents.length === 0 ? "no_active_agents" : "scan_completed",
+          ...baseAttrs,
+          sample_rate: 1 / AgentOrchestrator.ROUTINE_MACHINE_SPAN_SAMPLE_EVERY,
         },
-      }),
-    );
+      });
+      try {
+        await runWithTraceSpan(span, runScan, current ? undefined : this.tracer);
+        const alwaysRecord = counts.sent_count > 0 || counts.send_failed_count > 0;
+        span.end(counts.send_failed_count > 0 ? "error" : "ok", {
+          attrs: {
+            ...finishAttrs(),
+            ...(alwaysRecord ? { sample_rate: 1 } : {}),
+          },
+        });
+      } catch (error) {
+        span.end("error", {
+          attrs: {
+            ...counts,
+            error_class: errorClassOf(error),
+            sample_rate: 1,
+          },
+        });
+        throw error;
+      }
+      return;
+    }
+
+    const parent = getCurrentTraceContext();
+    const startedAt = this.clock.now();
+    const emitDeferred = (status: TraceStatus, attrs: TraceAttributes) => {
+      const span = this.tracer.startSpan("server.runtime_profile.heartbeat_nudge.scan", {
+        parent,
+        surface: "server",
+        kind: "internal",
+        attrs: {
+          ...baseAttrs,
+          sample_rate: 1,
+          duration_ms_bucket: durationMsBucket(this.clock.now() - startedAt),
+        },
+      });
+      span.end(status, { attrs });
+    };
+
+    try {
+      await runScan();
+    } catch (error) {
+      emitDeferred("error", {
+        ...counts,
+        error_class: errorClassOf(error),
+        sampled_after_error: true,
+      });
+      throw error;
+    }
+
+    if (counts.sent_count > 0 || counts.send_failed_count > 0) {
+      emitDeferred(counts.send_failed_count > 0 ? "error" : "ok", {
+        ...finishAttrs(),
+        ...(counts.send_failed_count > 0 ? { sampled_after_error: true } : {}),
+      });
+    }
   }
 
   private runtimeProfileHeartbeatNudgeKey(machineId: string, agentId: string): string {
@@ -16819,6 +19145,19 @@ export class AgentOrchestrator extends EventEmitter {
     return cleared;
   }
 
+  private clearParkedHeldDeliveriesForAgent(agentId: string, machineId: string): number {
+    let cleared = 0;
+    for (const [key, pending] of [...this.pendingAgentDeliveryAcks.entries()]) {
+      if (pending.msg.agentId !== agentId || pending.machineId !== machineId) continue;
+      if (!pending.parked || pending.parkedReason !== "agent_delivery_held") continue;
+      if (pending.timer) this.clock.clearTimeout(pending.timer);
+      this.recordAgentDeliveryOutcome(pending, "agent_stopped");
+      this.pendingAgentDeliveryAcks.delete(key);
+      cleared += 1;
+    }
+    return cleared;
+  }
+
   private retryPendingAgentDeliveriesForMachine(machineId: string, reason: "ready_reconcile" | "register"): void {
     for (const [key, pending] of [...this.pendingAgentDeliveryAcks.entries()]) {
       // Tracked mention obligations are rebuilt from the durable occurrence
@@ -17286,7 +19625,8 @@ export class AgentOrchestrator extends EventEmitter {
 
     // The ack retry re-sends the first push of a system-app event: its
     // delivery guard is asked again (the recipient may have lost access).
-    if (pending.msg.message.third_party_event && !await this.isSystemAppEventDeliverable(pending.msg.agentId, pending.msg.message)) {
+    if ((isCurrentTurnOnlyNotice(pending.msg.message) && !await this.isAgentForegroundBusy(pending.msg.agentId))
+      || (pending.msg.message.third_party_event && !await this.isSystemAppEventDeliverable(pending.msg.agentId, pending.msg.message))) {
       return {
         allowed: false,
         reason: "system_app_delivery_withheld",
@@ -17548,16 +19888,42 @@ export class AgentOrchestrator extends EventEmitter {
     code: string,
   ): Promise<void> {
     if (!payload) return;
-    console.warn("[MentionDelivery] terminal error; redelivering untracked", { agentId, code, seq: payload.seq ?? 0 });
+    const resolvedServerId = this.agentStateCache.get(agentId)?.serverId
+      ?? (await this.getCachedAgent(agentId).catch(() => null))?.serverId
+      ?? this.machineConnections.get(machineId)?.serverId
+      ?? undefined;
+    const freshPayload = await this.resolveFreshMentionRedeliveryPayload(
+      agentId,
+      resolvedServerId,
+      payload,
+    );
+    if (!freshPayload) {
+      console.info("[MentionDelivery] terminal error; skipping untracked redelivery (deleted or access revoked)", {
+        agentId,
+        code,
+        seq: payload.seq ?? 0,
+        messageId: payload.message_id,
+      });
+      return;
+    }
+    console.warn("[MentionDelivery] terminal error; redelivering untracked", { agentId, code, seq: freshPayload.seq ?? 0 });
     // A stored payload is sent again without deliverMessage: decide its tag now (a stored tag is not trusted).
-    [payload] = await this.stampFocusForAgent(agentId, this.agentStateCache.get(agentId)?.serverId, machineId, [payload]) as [AgentMessage];
+    const [stamped] = await this.stampFocusForAgent(agentId, resolvedServerId, machineId, [freshPayload]) as [AgentMessage];
     await this.sendAgentDeliveryWithAckRetry(machineId, {
       type: "agent:deliver",
       agentId,
-      message: payload,
-      seq: payload.seq ?? 0,
+      message: stamped,
+      seq: stamped.seq ?? 0,
       deliveryId: crypto.randomUUID(),
     }, `untracked redelivery after mention terminal error failed for agent ${agentId}`);
+  }
+
+  protected async resolveFreshMentionRedeliveryPayload(
+    agentId: string,
+    serverId: string | undefined,
+    payload: AgentMessage,
+  ): Promise<AgentMessage | null> {
+    return loadFreshMentionRedeliveryPayload(agentId, serverId, payload);
   }
 
   protected async sendAgentDeliveryWithAckRetry(
@@ -17936,6 +20302,21 @@ export class AgentOrchestrator extends EventEmitter {
       return this.sendToLocalMachine(machineId, msg);
     }
 
+    if (msg.type === "agent:inbox:purge") {
+      // Cross-replica purge: also drop/update this machine-owning replica's
+      // volatile inbox and in-flight/parked ack retries before forwarding to
+      // the daemon, so nothing parked here is delivered stale after the purge.
+      const purgeFilter: AgentInboxPurgeFilter = {
+        ...msg,
+        ...(msg.reason === "message_edited_access_revoked"
+          ? { contextDropPlaceholder: UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER }
+          : {}),
+      };
+      this.localInboxes.applyMessageMutation(msg.agentId, purgeFilter);
+      this.mutatePendingAgentDeliveryAcks(msg.agentId, purgeFilter);
+      return this.sendToLocalMachine(machineId, msg);
+    }
+
     return this.sendToLocalMachine(machineId, msg);
   }
 
@@ -18180,6 +20561,15 @@ export class AgentOrchestrator extends EventEmitter {
       await answer("refused", validation.dropReason === "unknown_agent" ? "agent_not_found" : "machine_mismatch");
       return;
     }
+    // #raft-feature-flag:#82 (same guard as handleAgentDeliveryRejected):
+    // while an agent is moving away from this Computer, refuse local
+    // app-inbox / reminder wakes so they never spawn a zombie process on the
+    // source after source_drain stops the agent.
+    if (await this.agentMovingAwayFrom(msg.agentId, machineId)) {
+      console.log(`[Agent ${msg.agentId}] Wake refused for daemon wake request ${msg.wakeRequestId}: agent_migrating`);
+      await answer("refused", "agent_migrating");
+      return;
+    }
     if (this.replayableAgentWakeDispatch(msg.wakeRequestId, msg.agentId)) {
       await answer("dispatched");
       return;
@@ -18267,6 +20657,12 @@ export class AgentOrchestrator extends EventEmitter {
       trace("ignored_other_machine", { pending_machine_id: pending.machineId });
       return;
     }
+    if (isCurrentTurnOnlyNotice(pending.msg.message)) {
+      if (pending.timer) this.clock.clearTimeout(pending.timer);
+      this.pendingAgentDeliveryAcks.delete(key);
+      trace("current_turn_ended");
+      return;
+    }
     // The Computer holds the agent's deliveries and handed this one back: it
     // waits here for the hold to end (a failed trial too). No start.
     if (msg.reason === "held" && this.machineConnections.get(machineId)?.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1)) {
@@ -18294,6 +20690,13 @@ export class AgentOrchestrator extends EventEmitter {
     // delivery guard again; one it does not allow ends here.
     if (pending.msg.message.third_party_event && !await this.isSystemAppEventDeliverable(msg.agentId, pending.msg.message)) {
       trace("system_app_delivery_withheld");
+      return;
+    }
+    // #wg-agent-migration:#44: no process on the Computer the agent is
+    // moving away from is the move's stop; a start there fails the move. The
+    // message stays unread for the agent's next start (the target's).
+    if (await this.agentMovingAwayFrom(msg.agentId, machineId)) {
+      trace("start_skipped_moving_away");
       return;
     }
     let result: AgentStartDispatchResult;
@@ -18467,7 +20870,7 @@ export class AgentOrchestrator extends EventEmitter {
     // delivery wake decisions, extend this builder to read the machine owner/
     // connection state instead of leaving reachability as "unknown".
     const migrationGated = knownMigrationGated
-      ?? Boolean((await agentMigrationService.getAgentMigrationGateStatus(agentId)).migration);
+      ?? await agentMigrationService.getAgentMigrationDeliveryGated(agentId);
     const controlGate = migrationGated
       ? "zen_migrating"
       : await agentRuntimeProfileService.isRuntimeProfileMigrationGated(agentId)
@@ -18500,6 +20903,161 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
+   * Every write of the hold record, so its effects follow every change
+   * whoever made it: this replica's copy (deliveryHoldsHere), a row in the
+   * agent's activity log when a hold begins, names another cause or ends
+   * (not for a re-statement of the same hold), and a push of the agent's
+   * activity to clients when what they show changed (they learn it at
+   * once, not with the next activity frame). Run on the agent's hold chain.
+   */
+  private async writeAgentDeliveryHold(
+    store: AgentDeliveryHoldStore,
+    agentId: string,
+    change: (current: AgentDeliveryHold | null) => AgentDeliveryHold | null | undefined,
+  ): Promise<AgentDeliveryHoldWrite | null> {
+    const write = await updateAgentDeliveryHold(store, agentId, change);
+    if (!write) return null;
+    const { previous, next, version } = write;
+    const machineId = next?.machineId ?? previous?.machineId;
+    if (machineId) this.rememberDeliveryHoldHere(agentId, machineId, next, version);
+    // A Computer connected elsewhere: its replica's copy follows at once.
+    for (const about of new Set([previous?.machineId, next?.machineId])) {
+      if (about && !this.hasMachineLocally(about)) void this.sendDeliveryHoldChangeToOwner(agentId, about, next, version);
+    }
+    // A hold stated on activity frames that something else ended (a reset, a
+    // move): forget what the frames said, so the next one that still states
+    // it writes it again rather than reading as "no change".
+    if (!next && previous?.source === "activity") this.statedDeliveryHolds.delete(agentId);
+    const now = this.clock.now();
+    // Rows, oldest first, each with its time. Another machine's hold overwritten
+    // (a move whose clear has not run): that one ended first (dated just
+    // before), so the log never shows two "Paused" in a row.
+    const logRows: Array<{ event: DeliveryHoldLogEvent; atMs: number }> = [];
+    if (previous && (!next || previous.machineId !== next.machineId)) logRows.push({ event: { state: "released" }, atMs: next ? now - 1 : now });
+    if (next && isNewDeliveryHold(previous, next)) logRows.push({ event: { state: "held", hold: deliveryHoldActivityOf(next, now) }, atMs: now });
+    const shownChanged = !sameDeliveryHold(previous && deliveryHoldActivityOf(previous, now), next && deliveryHoldActivityOf(next, now))
+      || previous?.machineId !== next?.machineId;
+    if (logRows.length > 0 || shownChanged) void this.afterDeliveryHoldChange(agentId, logRows, version);
+    return write;
+  }
+
+  /**
+   * The log row (first, so the push that follows makes an open Raw log read
+   * it), then the push. Each is best effort on its own: a log row that fails
+   * to write is logged and counted, and the push still goes out (what clients
+   * show never waits on the log).
+   */
+  private async afterDeliveryHoldChange(
+    agentId: string,
+    logRows: ReadonlyArray<{ event: DeliveryHoldLogEvent; atMs: number }>,
+    version: number,
+    push = true,
+  ): Promise<void> {
+    for (const { event, atMs } of logRows) {
+      try {
+        await this.persistDeliveryHoldLogRow(agentId, event, version, atMs);
+      } catch (err) {
+        console.warn(`[Orchestrator] delivery hold ${event.state} row of agent ${agentId} (v${version}) not logged: ${err instanceof Error ? err.message : String(err)}`);
+        this.recordEvent("server.agent.delivery_hold.log_row_failed", { agent_id: agentId, state: event.state, version });
+      }
+    }
+    if (!push) return;
+    try {
+      await this.pushActivityForDeliveryHold(agentId);
+    } catch (err) {
+      console.warn(`[Orchestrator] delivery hold change of agent ${agentId} not pushed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * "Paused: <why>" / "Resumed" in the agent's activity log, under its
+   * current status (a log-only row: the status and its restart hint are not
+   * the hold's). The record's version and the write's time key it (a
+   * version alone repeats once the record expires), so one write logs once,
+   * at the time it was made.
+   */
+  protected async persistDeliveryHoldLogRow(agentId: string, event: DeliveryHoldLogEvent, version: number, atMs: number): Promise<void> {
+    const agent = await this.getCachedAgent(agentId);
+    const entry: TrajectoryEntry = event.state === "held"
+      ? { kind: "system", title: "Paused", text: deliveryHoldReasonText(event.hold, agent?.runtime ?? ""), deliveryHold: event }
+      : { kind: "system", title: "Resumed", text: "Messages are delivered again", deliveryHold: event };
+    const current = await this.liveActivityForLogRow(agentId);
+    await this.persistActivityEvent(agentId, current.activity, current.detail, [entry], new Date(atMs), `delivery_hold:${version}:${atMs}`);
+  }
+
+  /**
+   * Tell clients the agent's activity again now that its hold changed: the
+   * snapshot this replica serves when it has one (its push reads the hold
+   * record), else the resolved activity.
+   */
+  private async pushActivityForDeliveryHold(agentId: string): Promise<void> {
+    const snapshot = this.agentActivity.get(agentId);
+    if (snapshot) {
+      await this.emitActivity(agentId, snapshot.activity, snapshot.detail, snapshot.detailKind, this.clock.now(), undefined, { carriers: snapshotTypedCarriers(snapshot) ?? {} });
+      return;
+    }
+    const resolved = await this.getActivity(agentId);
+    await this.emitActivity(agentId, resolved.activity, resolved.activityDetail, resolved.activityDetailKind ?? "other", this.clock.now());
+  }
+
+  /**
+   * The hold each agent's latest activity frame stated here (its carrier, or
+   * null: none), from a daemon that states holds on activity frames, by the
+   * machine it came from. A `held` frame takes the sub-reason, model, window
+   * and reset from it (the hold frame names none of them).
+   */
+  private readonly statedDeliveryHolds = new Map<string, { machineId: string; hold: DeliveryHoldActivityDiagnostic | null }>();
+
+  /**
+   * A DAEMON_CAPABILITY_DELIVERY_HOLD_V1 daemon's activity frame states the
+   * agent's hold (its carrier, or none). It writes the record only to say
+   * what it is:
+   * - a Computer that acks on take states holds with hold frames: the
+   *   carrier only names what that record does not (sub-reason, model,
+   *   window, reset) when it is of the same reason; it never makes or ends one.
+   * - a daemon that states holds only here (1.25.15: no ack on take, no hold
+   *   frames): the carrier is the hold, so the record follows it (`activity`
+   *   source: shown, never a gate).
+   * Changes only: a frame stating what the last one did writes nothing.
+   */
+  private observeStatedDeliveryHold(agentId: string, machineId: string, conn: MachineConnection, carrier: DeliveryHoldActivityDiagnostic | null): void {
+    const last = this.statedDeliveryHolds.get(agentId);
+    this.statedDeliveryHolds.set(agentId, { machineId, hold: carrier });
+    if (last && last.machineId === machineId && sameDeliveryHold(last.hold, carrier)) return;
+    const store = this.agentDeliveryHoldStore();
+    if (!store) return;
+    const acksOnTake = conn.capabilities.has(DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1);
+    // A short rate-limit backoff is no hold (isStatedDeliveryHold; a current daemon never states one).
+    const hold = carrier && isStatedDeliveryHold(carrier) ? carrier : null;
+    if (acksOnTake && !hold) return;
+    void this.chainAgentDeliveryHoldWork(agentId, () => this.writeAgentDeliveryHold(store, agentId, (current) => {
+      if (acksOnTake) {
+        if (!hold || current?.machineId !== machineId || current.source !== "hold_frame" || current.reason !== hold.reason) return undefined;
+        const description = deliveryHoldDescription(hold, current.reason);
+        const same = description.detail === current.detail && description.model === current.model
+          && description.window === current.window && description.resetsAtMs === current.resetsAtMs;
+        return same ? undefined : { ...current, ...description };
+      }
+      if (!hold) return current?.machineId === machineId ? null : undefined;
+      return {
+        machineId,
+        daemonInstanceId: conn.daemonInstanceId ?? null,
+        launchId: null,
+        reason: hold.reason,
+        untilMs: hold.reason === "provider_limit" ? hold.untilMs ?? null : null,
+        nextTrialAtMs: null,
+        heldAtMs: this.clock.now(),
+        ...deliveryHoldDescription(hold, hold.reason),
+        source: "activity",
+      };
+    })).catch((err: unknown) => {
+      // The next frame that states something else tries again.
+      this.statedDeliveryHolds.delete(agentId);
+      console.warn(`[Orchestrator] delivery hold of agent ${agentId} not written from its activity frame: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  /**
    * The hold in force for the agent on `machineId` (its current machine): the
    * record is that machine's, and that machine's daemon acks on take. An older
    * Computer is never held here. A record of another machine is the agent's
@@ -18512,7 +21070,10 @@ export class AgentOrchestrator extends EventEmitter {
     if (!store.getAgentDeliveryHold || !machineId) return null;
     try {
       const hold = deliveryHoldForMachine(await store.getAgentDeliveryHold(agentId), machineId);
-      if (!hold) return null;
+      // Only a hold frame gates delivery: a record written from activity
+      // frames (a daemon that does not ack on take) is shown, never enforced,
+      // even if that machine later reconnects with a daemon that acks on take.
+      if (!hold || hold.source !== "hold_frame") return null;
       return await this.machineAdvertisesCapability(machineId, DAEMON_CAPABILITY_DELIVER_ACK_ON_TAKE_V1) ? hold : null;
     } catch (err) {
       console.warn(`[Orchestrator] delivery hold of agent ${agentId} unreadable, treated as not held: ${err instanceof Error ? err.message : String(err)}`);
@@ -18534,7 +21095,7 @@ export class AgentOrchestrator extends EventEmitter {
     const store = this.agentDeliveryHoldStore();
     if (!store) return;
     void this.chainAgentDeliveryHoldWork(agentId, async () => {
-      const cleared = await updateAgentDeliveryHold(store, agentId, (current) => (current && ended(current) ? null : undefined));
+      const cleared = await this.writeAgentDeliveryHold(store, agentId, (current) => (current && ended(current) ? null : undefined));
       if (cleared) {
         this.cancelAgentDeliveryHoldTrial(agentId);
         this.recordEvent("server.agent.delivery_hold.cleared", { agent_id: agentId, cause: "machine_moved" });
@@ -18572,13 +21133,10 @@ export class AgentOrchestrator extends EventEmitter {
     this.cancelAgentDeliveryHoldTrial(agentId);
     const store = this.agentDeliveryHoldStore();
     if (!store) return false;
-    const cleared = await updateAgentDeliveryHold(store, agentId, (current) => (current?.machineId === machineId ? null : undefined));
+    const cleared = await this.writeAgentDeliveryHold(store, agentId, (current) => (current?.machineId === machineId ? null : undefined));
     if (cleared) this.recordEvent("server.agent.delivery_hold.cleared", { agent_id: agentId, machine_id: machineId, cause });
-    if (cleared && cause === "released") {
-      const record = await store.getAgentDeliveryHold(agentId).catch(() => null);
-      if (record && record.hold === null) this.releasedHoldVersions.set(agentId, record.version);
-    }
-    return cleared;
+    if (cleared && cause === "released") this.releasedHoldVersions.set(agentId, cleared.version);
+    return cleared !== null;
   }
 
   /**
@@ -18683,7 +21241,7 @@ export class AgentOrchestrator extends EventEmitter {
     let cleared = 0;
     for (const agentId of agentIds) {
       await this.chainAgentDeliveryHoldWork(agentId, async () => {
-        const wrote = await updateAgentDeliveryHold(store, agentId, (current) => (
+        const wrote = await this.writeAgentDeliveryHold(store, agentId, (current) => (
           current?.machineId === machineId && (daemonInstanceId === null || current.daemonInstanceId !== daemonInstanceId) ? null : undefined
         ));
         if (wrote) {
@@ -18728,14 +21286,12 @@ export class AgentOrchestrator extends EventEmitter {
 
   /**
    * The server still stores the agent as held on the episode's Computer for
-   * its cause: the activity snapshot here (same key), or the delivery hold
-   * record (same reason). An OAR-hosted held agent may send no frame for
-   * hours; this keeps its episode alive while the hold stands.
+   * its cause: the delivery hold record, as shown (same reason). An
+   * OAR-hosted held agent may send no frame for hours; this keeps its
+   * episode alive while the hold stands.
    */
   private async deliveryHoldStillStored(agentId: string, episode: DeliveryHoldEpisode): Promise<boolean> {
-    const snapshot = this.agentActivity.get(agentId)?.deliveryHold;
-    if (snapshot && isStatedDeliveryHold(snapshot) && deliveryHoldEpisodeKey(snapshot) === episode.key) return true;
-    const hold = await this.readAgentDeliveryHold(agentId, episode.machineId);
+    const hold = await this.shownDeliveryHold(agentId, episode.machineId);
     return hold !== null && hold.reason === episode.reason;
   }
 
@@ -18802,7 +21358,12 @@ export class AgentOrchestrator extends EventEmitter {
         const store = this.agentDeliveryHoldStore();
         if (!store) return { outcome: "dropped", reason: "store_unavailable" };
         if (frame.state === "held") {
-          const hold: AgentDeliveryHold = {
+          // The frame names no sub-reason, model, window or reset: the
+          // activity carrier does. Its latest statement here, else what the
+          // record already has for this hold.
+          const stated = this.statedDeliveryHolds.get(frame.agentId);
+          const carrier = stated?.machineId === machineId && stated.hold?.reason === frame.reason ? stated.hold : null;
+          await this.writeAgentDeliveryHold(store, frame.agentId, (current) => ({
             machineId,
             daemonInstanceId: conn.daemonInstanceId ?? null,
             launchId: frame.launchId,
@@ -18810,8 +21371,11 @@ export class AgentOrchestrator extends EventEmitter {
             untilMs: frame.untilMs,
             nextTrialAtMs: frame.nextTrialAtMs,
             heldAtMs: this.clock.now(),
-          };
-          await updateAgentDeliveryHold(store, frame.agentId, () => hold);
+            ...(carrier || current?.machineId !== machineId || current.reason !== frame.reason
+              ? deliveryHoldDescription(carrier, frame.reason)
+              : { detail: current.detail, model: current.model, window: current.window, resetsAtMs: current.resetsAtMs }),
+            source: "hold_frame",
+          }));
           this.releasedHoldVersions.delete(frame.agentId);
           this.scheduleAgentDeliveryHoldTrial(frame.agentId, machineId, frame.nextTrialAtMs);
           return { outcome: "held", reason: frame.reason, next_trial_present: frame.nextTrialAtMs !== null };
@@ -18819,6 +21383,44 @@ export class AgentOrchestrator extends EventEmitter {
         const wasHeld = await this.clearAgentDeliveryHold(frame.agentId, machineId, "released");
         // #proj-runtime:#106: only a ledger release or a passed trial (or an older daemon's release, which says no cause) is evidence of recovery.
         this.observeDeliveryHoldEpisode(frame.agentId, { kind: "released", machineId, evidence: isDeliveryHoldReleaseEvidence(frame.releaseCause) });
+        const runtimeErrorOnRelease = frame.reason === "provider_limit" ? await this.clearRateLimitErrorOnHoldRelease(frame.agentId, frame.releaseCause) : "not_provider_limit";
+        // #proj-runtime:#133: a credential hold (`credential_invalid`) whose
+        // process departed (`left`) or was stopped (`stopped`) has no live
+        // process and no recovery evidence. Resending parked deliveries bounces
+        // off `no_process` into an immediate wake start, looping on broken
+        // credentials/billing. Drop the parked ack entries (durable unread
+        // messages stay in the inbox for the next start) and skip immediate
+        // resend/wake. `provider_limit` keeps resending on `left` so temporary
+        // quota/rate-limit waits never strand unread messages.
+        //
+        // #wg-agent-migration:#44: the same while a move holds the agent's
+        // deliveries (`zen_migrating`): its source stopped it and released
+        // the hold, and a resend here bounced off `no_process` into a start
+        // on the source that failed the move (MIGRATION_SOURCE_QUIESCE_FAILED).
+        // What was held stays unread for wherever the agent runs next.
+        const credentialStop = frame.reason === "credential_invalid" && (frame.releaseCause === "left" || frame.releaseCause === "stopped");
+        // Pass 1 of a two-pass move still delivers, so the gate alone misses a
+        // stop that lands in it; a stop or exit on the Computer the agent is
+        // moving away from is the move's stop either way.
+        const migrating = !credentialStop && await this.agentMovingAwayFrom(frame.agentId, machineId)
+          && (frame.releaseCause === "stopped" || frame.releaseCause === "left" || await this.agentDeliveryMigrationGated(frame.agentId));
+        if (credentialStop || migrating) {
+          const memory = this.agentDeliveryHoldMemory.get(frame.agentId) ?? { kept: false, overflowed: false };
+          this.agentDeliveryHoldMemory.delete(frame.agentId);
+          const clearedParked = this.clearParkedHeldDeliveriesForAgent(frame.agentId, machineId);
+          return {
+            outcome: "released",
+            reason: frame.reason,
+            release_cause: frame.releaseCause,
+            runtime_error: runtimeErrorOnRelease,
+            was_held: wasHeld,
+            resent_count: 0,
+            cleared_parked_count: clearedParked,
+            kept_here: memory.kept,
+            overflowed_here: memory.overflowed,
+            owed_wake: migrating ? "skipped_migrating" : `skipped_${frame.releaseCause}`,
+          };
+        }
         // The release's time, read once the hold is cleared: the owed check
         // counts what was created up to here. A message created while the
         // clear ran may have met the hold on another replica and been dropped
@@ -18847,6 +21449,7 @@ export class AgentOrchestrator extends EventEmitter {
           outcome: "released",
           reason: frame.reason,
           release_cause: frame.releaseCause ?? "absent",
+          runtime_error: runtimeErrorOnRelease,
           was_held: wasHeld,
           resent_count: resent.sent,
           kept_here: memory.kept,
@@ -18856,6 +21459,31 @@ export class AgentOrchestrator extends EventEmitter {
       },
       (attrs) => ({ attrs }),
     ));
+  }
+
+  /**
+   * Whether the agent has an active move away from `machineId` (its source,
+   * before the flip): no process there must be started for it. False when it
+   * cannot be read.
+   */
+  protected async agentMovingAwayFrom(agentId: string, machineId: string): Promise<boolean> {
+    try {
+      const { migration } = await agentMigrationService.getAgentMigrationGateStatus(agentId);
+      return migration?.sourceMachineId === machineId;
+    } catch (err) {
+      console.warn(`[Agent ${agentId}] migration read failed:`, err);
+      return false;
+    }
+  }
+
+  /** Whether an active move holds the agent's deliveries (`zen_migrating`); false when it cannot be read. */
+  protected async agentDeliveryMigrationGated(agentId: string): Promise<boolean> {
+    try {
+      return await agentMigrationService.getAgentMigrationDeliveryGated(agentId);
+    } catch (err) {
+      console.warn(`[Agent ${agentId}] migration gate read failed on a released hold:`, err);
+      return false;
+    }
   }
 
   /** The ready owed-wake check for one agent whose hold ended (same flag, mark and gates). Never throws. */
@@ -19056,6 +21684,62 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
+   * #proj-runtime:#139 (Tenny): when a non-transient chat message is held at
+   * the server delivery-hold gate because the agent's credential is invalid,
+   * record the failed-turn notice immediately (subject to channel/mention
+   * filtering inside `recordAgentFailedTurn`) rather than waiting ~5 minutes
+   * for the next trial attempt.
+   */
+  private async emitFailedTurnForHeldCredentialDelivery(
+    agentId: string,
+    machineId: string,
+    message: AgentMessage,
+  ): Promise<void> {
+    if (!message.channel_id || message.sender_type === "system") return;
+    if (!await this.machineAdvertisesCapability(machineId, DAEMON_CAPABILITY_FAILED_TURN_NOTICE)) return;
+    const hold = await this.readAgentDeliveryHoldTimed(agentId, machineId);
+    if (!hold || hold.reason !== "credential_invalid") return;
+    const fullAgent = await agentService.getAgent(agentId, true);
+    if (!fullAgent || fullAgent.deletedAt) return;
+    const localActivity = this.agentActivity.get(agentId) ?? null;
+    const needsSharedActivity = !localActivity
+      || localActivity.activity === "offline"
+      || (!hold.detail && !localActivity.credentialHold);
+    const sharedActivity = needsSharedActivity && this.replicaStateStore.isAvailable()
+      ? await this.replicaStateStore.getAgentActivity(agentId).catch(() => null)
+      : null;
+    const holdDetail = hold.detail
+      ?? localActivity?.credentialHold?.reason
+      ?? sharedActivity?.carriers?.credentialHold?.reason;
+    const failureClass: FailedTurnFailureClass = holdDetail === "billing"
+      ? "BillingError"
+      : holdDetail === "user_model_access"
+        ? "ModelConfigError"
+        : "AuthError";
+    const activityDetail = localActivity?.detail ?? sharedActivity?.detail;
+    const rawDetail = typeof activityDetail === "string" && activityDetail.trim().length > 0
+      ? boundedRuntimeErrorDetail(activityDetail).trim()
+      : null;
+    const parsed = parseAgentTurnFailedFrame({
+      type: "agent:turn_failed",
+      agentId,
+      ...(hold.launchId ? { launchId: hold.launchId } : {}),
+      turnId: crypto.randomUUID(),
+      failureClass,
+      resetsAt: null,
+      partialOutput: false,
+      rawDetail,
+      targets: [{
+        channelId: message.channel_id,
+        parentMessageId: null,
+        triggerMessageIds: message.message_id ? [message.message_id] : [],
+      }],
+    });
+    if (!parsed) return;
+    await recordAgentFailedTurn(fullAgent, parsed);
+  }
+
+  /**
    * deliverMessage's `suppress-delivery-hold`: an ephemeral message is
    * dropped; any other waits for the hold's end where the Computer's
    * connection is (another replica: the routed `agent:deliver` meets the same
@@ -19068,6 +21752,9 @@ export class AgentOrchestrator extends EventEmitter {
     transient: boolean,
   ): Promise<AgentMessageDeliveryResult> {
     if (transient) return { status: "dropped", reason: "delivery_held" };
+    if (!message.third_party_event?.id && message.sender_type !== "system" && machineId && message.channel_id) {
+      void this.emitFailedTurnForHeldCredentialDelivery(agentId, machineId, message).catch(() => {});
+    }
     const queued = { status: "queued", reason: "delivery_held_inbox" } as const;
     // An app event waits in its own (shared) queue, whatever replica this is.
     if (message.third_party_event?.id || !machineId || this.getRoutableLocalMachineIds().has(machineId)) {
@@ -19335,7 +22022,7 @@ export class AgentOrchestrator extends EventEmitter {
     });
     const enabled = await this.workerRuntimeFlags(serverId, [...new Set([...runtimeAdmissionFlagKeys(), ...oarKeys])]);
     const admitted = newAgentAdmittedRuntimeIds(runtimeAdmissionPolicyFrom((key) => enabled.get(key) === true));
-    // An OAR-only runtime (qwen, qoder, dsh) passes the OAR decision on `runtime-host:oar` alone: it counts only where the machine reported it.
+    // An OAR-only runtime (qwen, qoder, dsh, bottega, muse, devin) passes the OAR decision on `runtime-host:oar` alone: it counts only where the machine reported it.
     const reported = new Set(machineId ? this.machineConnections.get(machineId)?.runtimes ?? [] : []);
     const serverAllows = admitted.filter((runtime) => {
       if (isOarOnlyRuntime(runtime) && !reported.has(runtime)) return false;
@@ -19424,6 +22111,10 @@ export class AgentOrchestrator extends EventEmitter {
       const { agentFocus: _withheld, ...rest } = features;
       features = rest;
     }
+    if (features.failedTurnNotice === true && !this.hasMachineCapability(machineId, DAEMON_CAPABILITY_FAILED_TURN_NOTICE)) {
+      const { failedTurnNotice: _withheld, ...rest } = features;
+      features = rest;
+    }
     if (features.turnEndCompaction !== true) return features;
     const capable = this.hasMachineCapability(machineId, DAEMON_CAPABILITY_TURN_END_COMPACTION_V2);
     this.tracer.emitEvent("server.agent.turn_end_compaction_gate", {
@@ -19474,6 +22165,10 @@ export class AgentOrchestrator extends EventEmitter {
       TURN_END_COMPACTION_FEATURE_FLAG_KEY,
       // Ending a turn silent for 60 minutes with nothing waiting (task #triage:#496).
       SILENT_TURN_END_FEATURE_FLAG_KEY,
+      // Single daemon-side auto-rewake after a zero-progress transient failed turn (#triage:#744).
+      TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY,
+      // Failed turn notice & Retry (#proj-runtime:#139); sent only to daemons with DAEMON_CAPABILITY_FAILED_TURN_NOTICE.
+      FAILED_TURN_NOTICE_FEATURE_FLAG_KEY,
       // Warm wake recycle: a large session is stopped at a clean turn end and starts fresh (#proj-runtime:#54, RFC 070 §6.5).
       WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY,
       // An Activity Log entry at the start of the turn a wake-recycled session opens (#triage:#657).
@@ -19492,8 +22187,12 @@ export class AgentOrchestrator extends EventEmitter {
       // The wake-up notice asks the Server for its unread rows (#wg-ax:#42); the daemon also needs inbox items on.
       INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY,
       HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY,
+      // The open tool cap (#proj-raft-computer:#183): read by the daemon at each health check.
+      OPEN_TOOL_CAP_FEATURE_FLAG_KEY,
       // Worker v1: the daemon starts a parent agent's Workers only while it is on.
       WORKER_V1_FEATURE_FLAG_KEY,
+      // The Screen view (docs/contracts/agent-screen.md): the daemon sends a Bottega agent's screen only while it is on.
+      AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY,
     ] as const;
     const readFlags = async (batch: readonly (typeof keys)[number][]) => {
       const answers = await evaluateFeatureFlags(batch.map((key) => ({ key, serverId })));
@@ -19547,6 +22246,8 @@ export class AgentOrchestrator extends EventEmitter {
     features.wakeRecycleTierGate = true;
     if (on.has(TURN_END_COMPACTION_FEATURE_FLAG_KEY)) features.turnEndCompaction = true;
     if (on.has(SILENT_TURN_END_FEATURE_FLAG_KEY)) features.silentTurnEnd = true;
+    if (on.has(TRANSIENT_FAILURE_AUTO_REWAKE_FEATURE_FLAG_KEY)) features.transientFailureAutoRewake = true;
+    if (on.has(FAILED_TURN_NOTICE_FEATURE_FLAG_KEY)) features.failedTurnNotice = true;
     if (on.has(WAKE_RECYCLE_WARM_FEATURE_FLAG_KEY)) features.wakeRecycleWarm = true;
     if (on.has(WAKE_RECYCLE_ACTIVITY_ENTRY_FEATURE_FLAG_KEY)) features.wakeRecycleActivityEntry = true;
     // Task v2 is the only task implementation: always true, kept for older
@@ -19559,7 +22260,9 @@ export class AgentOrchestrator extends EventEmitter {
     if (on.has(INBOX_NOTICE_SERVER_ROWS_FEATURE_FLAG_KEY)) features.inboxNoticeServerRows = true;
     // Read by the daemon at each held response (#wg-ax:#41); the Server's own read side is services/heldContextShown.ts.
     if (on.has(HELD_CUT_PREVIEW_UNSEEN_FEATURE_FLAG_KEY)) features.heldCutPreviewUnseen = true;
+    if (on.has(OPEN_TOOL_CAP_FEATURE_FLAG_KEY)) features.openToolCap = true;
     if (on.has(WORKER_V1_FEATURE_FLAG_KEY)) features.workerV1 = true;
+    if (on.has(AGENT_RUNTIME_OAR_BOTTEGA_FEATURE_FLAG_KEY)) features.bottegaScreen = true;
     // RFC 081: the flag and a launch time (RAFT_INBOX_ITEMS_LAUNCH_AT), the same switch the inbox routes answer by.
     // The launch time rides beside it (only then), so the daemon can tell reminders fired after launch (D9, D16).
     const inboxItemsLaunchAt = inboxItemsOnWith(on.has(AGENT_INBOX_ITEMS_FEATURE_FLAG_KEY)) ? inboxItemsLaunch()?.at.toISOString() : undefined;
@@ -19609,6 +22312,10 @@ export class AgentOrchestrator extends EventEmitter {
     // `runtime-host:oar:opencode` and older CLIs hand back to legacy driver).
     if (runtime === "codex") return { decided: true, oar: hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CODEX) };
     if (runtime === "antigravity") return { decided: true, oar: true };
+    // #proj-runtime:#124: Pi runs exclusively on OAR subprocess RPC against the
+    // external `pi` CLI (`agent_runtime_oar_pi` flag retired; older Computers
+    // without `runtime-host:oar:pi` keep their legacy driver).
+    if (runtime === "pi") return { decided: true, oar: hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI) };
     if (runtime === "opencode") {
       if (hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE)) return { decided: true, oar: true };
       if (hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_OPENCODE_WIN32)) {
@@ -19629,8 +22336,6 @@ export class AgentOrchestrator extends EventEmitter {
     }
     // #oar-raft:#10: only a Computer that can load the Cursor SDK (Linux, non-SEA) runs Cursor on OAR.
     if (runtime === "cursor" && !hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CURSOR)) return { decided: true, oar: false };
-    // #oar-raft:#48: only a Computer with Pi's OAR subprocess RPC support runs Pi on OAR.
-    if (runtime === "pi" && !hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_PI)) return { decided: true, oar: false };
     // #oar-raft:#48: only a Computer with Claude OAR support runs Claude on OAR.
     if (runtime === "claude" && !hasCapability(DAEMON_CAPABILITY_RUNTIME_HOST_OAR_CLAUDE)) return { decided: true, oar: false };
     // #oar-raft:#66: only a Computer on a pinned native Kimi target runs Kimi Code on OAR.
@@ -19731,6 +22436,7 @@ export class AgentOrchestrator extends EventEmitter {
   async resolveMachineRuntimeAvailability(
     serverId: string | null | undefined,
     machineId: string | null | undefined,
+    flags: MachineRuntimeFlagReader = createMachineRuntimeFlagReader(),
   ): Promise<ServerRuntimeAvailabilityContext> {
     if (!machineId) return { cursorOarAvailable: false, legacyPiSdkCompat: false };
     const piSdkCapable = await this.machineCapabilityIfKnown(machineId, DAEMON_CAPABILITY_RUNTIME_PI_SDK);
@@ -19741,15 +22447,7 @@ export class AgentOrchestrator extends EventEmitter {
     if (!isCursorOarAvailableForComputer({ cursorOarFlagEnabled: true, hasCapability })) {
       return { cursorOarAvailable: false, legacyPiSdkCompat };
     }
-    const key = agentRuntimeOarFeatureFlagKey("cursor");
-    if (!key) return { cursorOarAvailable: false, legacyPiSdkCompat };
-    let cursorOarFlagEnabled = false;
-    try {
-      const [result] = await evaluateFeatureFlags([{ key, serverId }]);
-      cursorOarFlagEnabled = result?.enabled === true;
-    } catch (error) {
-      console.warn("[AgentOrchestrator] cursor OAR availability flag evaluation failed; leaving off", error);
-    }
+    const cursorOarFlagEnabled = await flags.cursorOarFlagEnabled(serverId);
     return {
       cursorOarAvailable: isCursorOarAvailableForComputer({ cursorOarFlagEnabled, hasCapability }),
       legacyPiSdkCompat,
@@ -19764,8 +22462,9 @@ export class AgentOrchestrator extends EventEmitter {
     serverId: string | null | undefined,
     machineId: string | null | undefined,
     reportedRuntimes: readonly string[] | null | undefined,
+    flags?: MachineRuntimeFlagReader,
   ): Promise<string[] | null> {
-    const availability = await this.resolveMachineRuntimeAvailability(serverId, machineId);
+    const availability = await this.resolveMachineRuntimeAvailability(serverId, machineId, flags);
     return effectiveMachineRuntimesForServer(reportedRuntimes, availability);
   }
 
@@ -19799,18 +22498,9 @@ export class AgentOrchestrator extends EventEmitter {
         }
       }
     }
-    let cursorOarFlagEnabled = false;
-    if (checkCursorOar && serverId && capableIds.size > 0) {
-      const key = agentRuntimeOarFeatureFlagKey("cursor");
-      if (key) {
-        try {
-          const [result] = await evaluateFeatureFlags([{ key, serverId }]);
-          cursorOarFlagEnabled = result?.enabled === true;
-        } catch (error) {
-          console.warn("[AgentOrchestrator] cursor OAR availability flag evaluation failed; leaving off", error);
-        }
-      }
-    }
+    const cursorOarFlagEnabled = checkCursorOar && serverId && capableIds.size > 0
+      ? await createMachineRuntimeFlagReader().cursorOarFlagEnabled(serverId)
+      : false;
     return items.map((item) => effectiveMachineRuntimesForServer(item.runtimes, {
       cursorOarAvailable: cursorOarFlagEnabled && capableIds.has(item.id),
       legacyPiSdkCompat: legacyPiSdkCompatIds.has(item.id),
@@ -19950,6 +22640,18 @@ export class AgentOrchestrator extends EventEmitter {
       // tell that one only (no-op when it's this replica).
       const machineId = (await this.getCachedAgent(input.agentId))?.machineId ?? null;
       await publishAgentTypingPosted(signal, machineId);
+      // Failed turn notice (#proj-runtime:#139): clear notice in this conversation when the agent replies there.
+      // Only clears this conversation (not agent-wide blockers) because Worker / background-proc posts also flow here.
+      // Passes `input.serverId` so the hot path returns immediately with 0 DB work when the flag is off.
+      if (signal.channelId) {
+        await clearFailedTurnsForConversation({
+          agentId: signal.agentId,
+          serverId: input.serverId,
+          channelId: signal.channelId,
+          parentMessageId: signal.parentMessageId,
+          reason: "agent_replied",
+        });
+      }
     } catch (err) {
       console.warn(`[AgentOrchestrator] agent typing end for ${input.agentId}'s message failed`, err);
     }
@@ -20731,8 +23433,10 @@ export class AgentOrchestrator extends EventEmitter {
     // sessions (#proj-runtime:#80: model switch, runtime switch, migration,
     // manual session reset). Brand-new agents hold no open tasks (`null`).
     let openTasks: AgentStartOpenTasks | null = null;
+    let openTasksQueried = false;
     let openTasksTraceAttrs: Record<string, string | number> = {};
     if (!wakeMessage && !resumePrompt && !catchupUnverified && !(resumeMessages && resumeMessages.length > 0)) {
+      openTasksQueried = true;
       try {
         openTasks = await listAgentResumeOpenTasks({ id: agentId, serverId: agent.serverId });
         openTasksTraceAttrs = { open_tasks_count: openTasks ? openTasks.tasks.length + openTasks.more : 0 };
@@ -20740,6 +23444,34 @@ export class AgentOrchestrator extends EventEmitter {
         openTasksTraceAttrs = { open_tasks_error: errorClassOf(err) };
         console.warn(`[Agent ${agentId}] open tasks for the resume start not read: ${err instanceof Error ? err.message : String(err)}`);
       }
+    }
+
+    // #proj-runtime:#128: live Raft workbench index (assigned open tasks,
+    // unanswered action cards, upcoming/overdue reminders within 24h) for the
+    // recycle screen's `<active-state>` block. Gated behind default-off
+    // `wake_recycle_workbench` and raced against a short timeout so slow reads
+    // never delay `agent:start`. Reuses `openTasks` when already queried above.
+    let activeWorkbench: AgentStartActiveWorkbench | null = null;
+    let activeWorkbenchTraceAttrs: Record<string, string | number> = { active_workbench_outcome: "flag_off" };
+    let workbenchFlagEnabled = false;
+    try {
+      workbenchFlagEnabled = (await evaluateFeatureFlag({
+        key: WAKE_RECYCLE_WORKBENCH_FEATURE_FLAG_KEY,
+        serverId: agent.serverId,
+      })).enabled === true;
+    } catch {
+      workbenchFlagEnabled = false;
+    }
+    if (workbenchFlagEnabled) {
+      const workbenchRead = await readAgentActiveWorkbenchWithTimeout(
+        { id: agentId, serverId: agent.serverId },
+        openTasksQueried ? { prefetchedOpenTasks: { fetched: true, value: openTasks } } : undefined,
+      );
+      activeWorkbench = workbenchRead.workbench;
+      activeWorkbenchTraceAttrs = {
+        active_workbench_outcome: workbenchRead.outcome,
+        active_workbench_duration_ms: workbenchRead.durationMs,
+      };
     }
 
     // RFC 071 §4.3: the launchId is minted first, the breakers are claimed,
@@ -20847,6 +23579,7 @@ export class AgentOrchestrator extends EventEmitter {
         start_cause: startCause,
         resume_prompt_source: resumePrompt ? "caller" : startResumePrompt ? "catchup_unverified" : "none",
         ...openTasksTraceAttrs,
+        ...activeWorkbenchTraceAttrs,
       },
     });
     // App events in the wake and resume messages as the pull paths hand them over (agentFacingContent.ts).
@@ -20870,6 +23603,7 @@ export class AgentOrchestrator extends EventEmitter {
       unreadSummary,
       resumePrompt: startResumePrompt,
       ...(openTasks ? { openTasks } : {}),
+      ...(activeWorkbench ? { activeWorkbench } : {}),
       launchId,
       startDispatchId,
       traceparent: formatTraceparent(startDispatchSpan.context),
@@ -21755,13 +24489,11 @@ export class AgentOrchestrator extends EventEmitter {
         const now = this.clock.now();
         const storedHold = await this.readAgentDeliveryHold(context.agentId, machineId);
         const storedActive = storedHold !== null && storedHold.reason === "provider_limit" && isHeldNow(storedHold, now);
-        const liveActivity = await this.replicaStateStore.getAgentActivity(context.agentId).catch(() => null);
-        const activityHold = liveActivity?.activity !== "offline" ? liveActivity?.carriers?.deliveryHold : undefined;
-        const activityActive = activityHold?.reason === "provider_limit"
-          && (activityHold.untilMs === undefined || activityHold.untilMs > now);
-        if (storedActive || activityActive) {
+        // As clients see it: also a hold a daemon states only on activity frames.
+        const shownHold = await this.shownDeliveryHold(context.agentId, machineId);
+        if (storedActive || shownHold?.reason === "provider_limit") {
           activeProviderLimitHold = {
-            detail: activityHold?.detail ?? "provider_limit",
+            detail: (shownHold?.reason === "provider_limit" ? shownHold.detail : undefined) ?? storedHold?.detail ?? "provider_limit",
             fromHoldStore: storedActive,
           };
         }
@@ -22056,9 +24788,8 @@ export class AgentOrchestrator extends EventEmitter {
       const conn = this.machineConnections.get(machineId);
       if (
         isRuntimeAccountUsageProvider(session.runtime)
-        && !runtimeAccountUsageDisabled(session.runtime)
         && conn
-        && runtimeAccountUsageReadableWith(session.runtime, conn.capabilities)
+        && runtimeAccountUsageAutoRefreshableWith(session.runtime, conn.capabilities)
       ) {
         void this.requestRuntimeAccountUsageRefresh(machineId, session.runtime, "stale_or_missing").catch(() => undefined);
       }
@@ -22143,12 +24874,18 @@ export class AgentOrchestrator extends EventEmitter {
 
   /**
    * Upgrade on the web: whether this Computer is online and its daemon runs a
-   * runtime's own updater (DAEMON_CAPABILITY_RUNTIME_UPGRADE).
+   * runtime's own updater with post-failure broken-CLI detection
+   * (`DAEMON_CAPABILITY_RUNTIME_UPGRADE` + `DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK`).
+   * Older Computers that lack the broken-CLI check are refused with
+   * `computer_upgrade_required` so they cannot be left with a silently broken CLI.
    */
   async runtimeUpgradeAvailability(machineId: string): Promise<"ok" | "computer_offline" | "computer_upgrade_required"> {
     const fact = await this.readProbeCarrierFact(machineId);
     if (!fact) return "computer_offline";
-    return fact.capabilities.includes(DAEMON_CAPABILITY_RUNTIME_UPGRADE) ? "ok" : "computer_upgrade_required";
+    return fact.capabilities.includes(DAEMON_CAPABILITY_RUNTIME_UPGRADE)
+      && fact.capabilities.includes(DAEMON_CAPABILITY_RUNTIME_UPGRADE_BROKEN_CHECK)
+      ? "ok"
+      : "computer_upgrade_required";
   }
 
   /**
@@ -22287,11 +25024,22 @@ export class AgentOrchestrator extends EventEmitter {
    * cache answers then).
    */
   async runtimeAccountUsageReadable(machineId: string, provider: RuntimeAccountUsageProvider): Promise<"readable" | "unsupported" | "unknown"> {
-    if (runtimeAccountUsageDisabled(provider)) return "unsupported";
     if (runtimeAccountUsageReadableWith(provider, [])) return "readable";
     const fact = await this.readProbeCarrierFact(machineId);
     if (!fact) return "unknown";
     return runtimeAccountUsageReadableWith(provider, fact.capabilities) ? "readable" : "unsupported";
+  }
+
+  /**
+   * Whether this Computer's daemon accepts automatic background refreshes
+   * (`stale_or_missing`, `scheduled`, post-login) for `provider`
+   * (`runtimeAccountUsageAutoRefreshableWith`): `unknown` while offline.
+   */
+  async runtimeAccountUsageAutoRefreshable(machineId: string, provider: RuntimeAccountUsageProvider): Promise<"readable" | "unsupported" | "unknown"> {
+    if (runtimeAccountUsageAutoRefreshableWith(provider, [])) return "readable";
+    const fact = await this.readProbeCarrierFact(machineId);
+    if (!fact) return "unknown";
+    return runtimeAccountUsageAutoRefreshableWith(provider, fact.capabilities) ? "readable" : "unsupported";
   }
 
   /** Whether this Computer is online and its daemon spends limit resets (DAEMON_CAPABILITY_RUNTIME_LIMIT_RESET). */
@@ -22549,14 +25297,23 @@ export class AgentOrchestrator extends EventEmitter {
    * Nothing is started here. The daemon clears its own side
    * (the daemon's ProviderLimitLedgerService.noteRuntimeCredentialsChanged). Best effort.
    * `disk` (reconciler step 15, the daemon's
-   * `machine:runtime_credentials:changed`): a sign-in in a terminal, which
-   * lifts the sign-in pauses only (`liftForCredentialsChange` scope `sign_in`).
+   * `machine:runtime_credentials:changed`) and `status_recovery`
+   * (#proj-runtime:#155, observed last-definite `logged_out` -> `logged_in`
+   * transition, across any intervening `unknown` probes): lift sign-in pauses
+   * only (`liftForCredentialsChange` scope `sign_in`).
    */
-  private async liftRuntimeCredentialBlocks(machineId: string, runtime: RuntimeAuthRuntime, reason: "login" | "connect_provider" | "disk"): Promise<void> {
+  private async liftRuntimeCredentialBlocks(
+    machineId: string,
+    runtime: RuntimeAuthRuntime,
+    reason: "login" | "connect_provider" | "disk" | "status_recovery",
+    preloadedAgents?: readonly ReadyReconcileAgent[],
+  ): Promise<void> {
     try {
-      for (const agent of await this.loadAgentsForReadyReconcile(machineId)) {
+      const agents = preloadedAgents ?? await this.loadAgentsForReadyReconcile(machineId);
+      for (const agent of agents) {
         if (sharedCredentialsAuthRuntime(agent) !== runtime) continue;
-        if (await this.wakeCrashLoopBreaker.liftForCredentialsChange(agent.id, reason === "disk" ? "sign_in" : "credentials_change")) {
+        const scope = reason === "disk" || reason === "status_recovery" ? "sign_in" : "credentials_change";
+        if (await this.wakeCrashLoopBreaker.liftForCredentialsChange(agent.id, scope)) {
           this.recordEvent("wake.block_lifted", {
             cause: "runtime_credentials_changed",
             source: "credentials_change",
@@ -22565,6 +25322,17 @@ export class AgentOrchestrator extends EventEmitter {
             credentials_change: reason,
           });
         }
+        // #proj-runtime:#158: an explicit sign-in switch (`login` / `connect_provider`)
+        // replaces the shared account, so waiting `quota_exhausted` / `AuthError` /
+        // `BillingError` failed-turn notices flip to retryable (`blockerClearedAt`)
+        // instead of staying locked on the previous account's reset window. Disk /
+        // status-recovery transitions only lift sign-in (`AuthError`) blockers.
+        const clearedClasses: readonly FailedTurnFailureClass[] = scope === "credentials_change"
+          ? ["quota_exhausted", "AuthError", "BillingError"]
+          : ["AuthError"];
+        await markFailedTurnBlockerCleared(agent.id, clearedClasses, agent.serverId).catch((err) => {
+          console.warn(`[Machine ${machineId}] Failed-turn blocker clear for ${agent.id} after ${reason} failed:`, err);
+        });
       }
     } catch (error) {
       console.warn(`[Machine ${machineId}] Lifting sign-in pauses after a ${reason} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -22619,6 +25387,84 @@ export class AgentOrchestrator extends EventEmitter {
     }), (event, attrs) => this.recordMachineResponseRelay(event, attrs));
     if (response.type !== "agent:interrupt-subagent:result") throw new Error("Unexpected interrupt-subagent response");
     return { outcome: response.outcome };
+  }
+
+  /**
+   * #proj-runtime:#139: check whether an agent's Computer is online and
+   * advertises `DAEMON_CAPABILITY_FAILED_TURN_NOTICE`.
+   */
+  async checkFailedTurnRetryComputer(machineId: string | null): Promise<"ready" | "computer_offline" | "computer_upgrade_required"> {
+    if (!machineId) return "computer_offline";
+    const fact = await this.readProbeCarrierFact(machineId);
+    if (!fact) return "computer_offline";
+    if (!fact.capabilities.includes(DAEMON_CAPABILITY_FAILED_TURN_NOTICE)) return "computer_upgrade_required";
+    return "ready";
+  }
+
+  /**
+   * #proj-runtime:#139: true ONLY when the agent's Computer is currently
+   * connected without `DAEMON_CAPABILITY_FAILED_TURN_NOTICE`. Offline Computers
+   * return false so persisted notices remain visible (with an offline toast on Retry).
+   */
+  async isMachineConnectedWithoutFailedTurnNotice(machineId: string | null): Promise<boolean> {
+    if (!machineId) return false;
+    const fact = await this.readProbeCarrierFact(machineId);
+    if (!fact) return false;
+    return !fact.capabilities.includes(DAEMON_CAPABILITY_FAILED_TURN_NOTICE);
+  }
+
+  /**
+   * #proj-runtime:#139 / #proj-runtime:#151: dispatch `agent:retry_turn` to the
+   * agent's Computer. For manual Retry, starts the runtime if it is not running
+   * or stopped. For automatic `quota_reset` resume, starts only active dormant /
+   * post-restart agents (`status === "active" && runtimeState === "not_running"`)
+   * using an automatic `app_inbox_wake` cause and never wakes a stopped agent.
+   */
+  async dispatchFailedTurnRetry(input: {
+    agentId: string;
+    machineId: string | null;
+    turnId: string;
+    targets: FailedTurnTarget[];
+    targetRefs?: string[];
+    partialOutput: boolean;
+    reason?: AgentRetryTurnReason;
+  }): Promise<"dispatched" | "computer_offline" | "computer_upgrade_required"> {
+    const computerState = await this.checkFailedTurnRetryComputer(input.machineId);
+    if (computerState !== "ready") return computerState;
+    if (!input.machineId) return "computer_offline";
+    const cached = await this.getCachedAgent(input.agentId);
+    if (input.reason === "quota_reset") {
+      if (!cached || cached.status !== "active") return "computer_offline";
+      if (cached.runtimeState === "not_running") {
+        try {
+          const started = await this.startAgent(input.agentId, { startCause: "app_inbox_wake" });
+          if (started.outcome !== "dispatched") return "computer_offline";
+        } catch (err) {
+          console.warn(`[AgentOrchestrator] startAgent before quota_reset retry_turn failed for ${input.agentId}:`, err);
+          return "computer_offline";
+        }
+      }
+    } else if (cached && (cached.status !== "active" || cached.runtimeState === "not_running")) {
+      try {
+        await this.startAgent(input.agentId);
+      } catch (err) {
+        console.warn(`[AgentOrchestrator] startAgent before retry_turn failed for ${input.agentId}:`, err);
+      }
+    }
+    try {
+      await this.sendRequiredToMachine(input.machineId, {
+        type: "agent:retry_turn",
+        agentId: input.agentId,
+        turnId: input.turnId,
+        targets: input.targets,
+        ...(input.targetRefs && input.targetRefs.length > 0 ? { targetRefs: input.targetRefs } : {}),
+        partialOutput: input.partialOutput,
+        ...(input.reason ? { reason: input.reason } : {}),
+      });
+      return "dispatched";
+    } catch {
+      return "computer_offline";
+    }
   }
 
   /**
@@ -22718,10 +25564,119 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
+   * Experimental Codex Realtime WebRTC voice calls (#oar-raft:#97): whether the
+   * agent's Computer advertises `agent:codex-realtime-voice:v1`.
+   */
+  async codexRealtimeCapable(machineId: string | null): Promise<boolean> {
+    if (!machineId) return false;
+    return await this.machineCapabilityIfKnown(machineId, DAEMON_CAPABILITY_CODEX_REALTIME_VOICE).catch(() => null) === true;
+  }
+
+  /**
+   * Relay an experimental Codex Realtime WebRTC SDP offer to the agent's
+   * Computer and await its SDP answer (or structured refusal). Caller
+   * authorization and busy-lock admission live in agentCodexRealtimeService.
+   */
+  async startAgentCodexRealtime(
+    agentId: string,
+    machineId: string | null,
+    call: { callId: string; sdp: string; timeoutMs?: number; caller?: AgentCodexRealtimeCaller },
+  ): Promise<CodexRealtimeStartOrchestratorResult> {
+    if (!machineId) return { outcome: "agent_not_running" };
+    const fact = await this.readProbeCarrierFact(machineId);
+    if (!fact) return { outcome: "computer_offline" };
+    if (!fact.capabilities.includes(DAEMON_CAPABILITY_CODEX_REALTIME_VOICE)) return { outcome: "computer_upgrade_required" };
+    const requestId = crypto.randomUUID();
+    let response: RelayedMachineResponse;
+    try {
+      response = await this.getMachineResponseRelay().request({
+        requestId, machineId, type: "agent:codex-realtime:start:result", agentId,
+      }, CODEX_REALTIME_START_RELAY_BUDGET_MS, () => this.sendRequiredToMachine(machineId, {
+        type: "agent:codex-realtime:start",
+        agentId,
+        requestId,
+        callId: call.callId,
+        sdp: call.sdp,
+        timeoutMs: Math.min(call.timeoutMs ?? CODEX_REALTIME_START_TIMEOUT_MS, CODEX_REALTIME_START_TIMEOUT_MS),
+        ...(call.caller ? { caller: call.caller } : {}),
+      }), (event, attrs) => this.recordMachineResponseRelay(event, attrs));
+    } catch (error) {
+      if (error instanceof RouteFailureError && error.subkind === "daemon_timeout") return { outcome: "timed_out" };
+      if (error instanceof RouteFailureError && error.subkind === "daemon_offline") return { outcome: "computer_offline" };
+      throw error;
+    }
+    if (response.type !== "agent:codex-realtime:start:result") throw new Error("Unexpected codex realtime start response");
+    const outcome = (AGENT_CODEX_REALTIME_START_OUTCOMES as readonly unknown[]).includes(response.outcome) ? response.outcome : "failed";
+    return {
+      outcome,
+      ...(outcome === "ready" && typeof response.sdp === "string" ? { sdp: response.sdp } : {}),
+      ...(outcome === "ready" ? { realtimeSessionId: response.realtimeSessionId ?? null } : {}),
+    };
+  }
+
+  /** Ask the Computer to tear down an active (or in-flight) Codex Realtime call. */
+  async stopAgentCodexRealtime(agentId: string, machineId: string | null, callId: string, reason?: string): Promise<boolean> {
+    if (!machineId) return false;
+    return this.sendToMachine(machineId, {
+      type: "agent:codex-realtime:stop",
+      agentId,
+      callId,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  /**
    * Probe carrier fact fields mirrored through the replica state store so a
    * non-owner replica can verify dispatch authority (F1). Rewritten on ready
    * and every heartbeat while the connection is live.
    */
+  /**
+   * The replica meta a heartbeat writes for this connection. Same fields as
+   * before; the JSON parts are computed again only when a connection field
+   * they come from is replaced (by `ready` / capabilities / reconnect paths),
+   * and the two observed-at times are fresh every pong.
+   */
+  private heartbeatMachineMeta(conn: MachineConnection, ingressAtMs: number): MachineMeta {
+    let parts = this.heartbeatMachineMetaCache.get(conn);
+    if (
+      !parts
+      || parts.runtimeVersionsRef !== conn.runtimeVersions
+      || parts.runtimeCapabilitiesRef !== conn.runtimeCapabilities
+      || parts.migrationTransportRef !== conn.migrationTransport
+      || parts.capabilitiesRef !== conn.capabilities
+      || parts.connectionEpochId !== conn.connectionEpochId
+      || parts.replicaGeneration !== conn.replicaGeneration
+      || parts.runtimeDetectionRef !== conn.runtimeDetection
+    ) {
+      parts = {
+        runtimeVersionsRef: conn.runtimeVersions,
+        runtimeCapabilitiesRef: conn.runtimeCapabilities,
+        migrationTransportRef: conn.migrationTransport,
+        capabilitiesRef: conn.capabilities,
+        connectionEpochId: conn.connectionEpochId,
+        replicaGeneration: conn.replicaGeneration,
+        runtimeDetectionRef: conn.runtimeDetection,
+        runtimeVersions: JSON.stringify(conn.runtimeVersions ?? {}),
+        runtimeCapabilities: Object.keys(conn.runtimeCapabilities ?? {}).length > 0
+          ? JSON.stringify(conn.runtimeCapabilities)
+          : null,
+        migrationTransport: machineMetaFromMigrationTransport(conn.migrationTransport),
+        probe: this.probeCarrierMetaFields(conn),
+      };
+      this.heartbeatMachineMetaCache.set(conn, parts);
+    }
+    return {
+      computerVersion: conn.computerVersion ?? null,
+      computerVersionObservedAt: new Date(ingressAtMs).toISOString(),
+      daemonVersion: conn.daemonVersion ?? null,
+      runtimeVersions: parts.runtimeVersions,
+      runtimeCapabilities: parts.runtimeCapabilities,
+      ...parts.migrationTransport,
+      ...parts.probe,
+      probeObservedAt: new Date(currentTimeMs()).toISOString(),
+    };
+  }
+
   private probeCarrierMetaFields(
     conn: MachineConnection,
     normalizedRuntimeVersions?: Record<string, string>,
@@ -23657,13 +26612,34 @@ export class AgentOrchestrator extends EventEmitter {
    * a cache of up to 5 min unless `refresh` (a person asked), and bounds the
    * walk, marking what it could not finish `partial` (#triage:#592). Its answer
    * echoes `requestId`; one without (a daemon before that) is taken as before.
+   * Asked on a replica that does not hold the Computer's connection, it goes to
+   * the one that does and comes back through the reply relay, as the runtime
+   * preflight does (a batch migration's checks run on any replica).
+   * `agentIds`: only those agents' workspaces are measured (a migration
+   * precheck, #wg-agent-migration:#41); an older daemon ignores it and answers
+   * every workspace, so a caller looks its agents up in the answer.
    */
-  async scanMachineWorkspaces(machineId: string, options: { refresh?: boolean } = {}): Promise<WorkspaceDirectoryInfo[]> {
+  async scanMachineWorkspaces(machineId: string, options: { refresh?: boolean; agentIds?: string[] } = {}): Promise<WorkspaceDirectoryInfo[]> {
     const conn = this.machineConnections.get(machineId);
-    if (!conn || conn.ws.readyState !== 1) {
+    const requestId = crypto.randomUUID();
+    if (!conn) {
+      // Held by another replica (or none): asked there, answered through the
+      // reply relay. A daemon that does not echo `requestId` (older) is never
+      // matched there, so it times out here: the caller treats it as unmeasured.
+      const response = await this.getMachineResponseRelay().request({
+        requestId, machineId, type: "machine:workspace:scan_result",
+      }, 15_000, () => this.sendRequiredToMachine(machineId, {
+        type: "machine:workspace:scan",
+        requestId,
+        ...(options.refresh ? { refresh: true } : {}),
+        ...(options.agentIds ? { agentIds: options.agentIds } : {}),
+      }), (event, attrs) => this.recordMachineResponseRelay(event, attrs));
+      if (response.type !== "machine:workspace:scan_result") throw new Error("Unexpected workspace scan response");
+      return response.directories;
+    }
+    if (conn.ws.readyState !== 1) {
       throw new Error("Machine is not connected");
     }
-    const requestId = crypto.randomUUID();
 
     return new Promise(async (resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -23685,6 +26661,7 @@ export class AgentOrchestrator extends EventEmitter {
           type: "machine:workspace:scan",
           requestId,
           ...(options.refresh ? { refresh: true } : {}),
+          ...(options.agentIds ? { agentIds: options.agentIds } : {}),
         });
       } catch {
         clearTimeout(timeout);
@@ -24599,6 +27576,9 @@ export class AgentOrchestrator extends EventEmitter {
     }
     const wakeInput = await this.loadWakePlanInput(agentId, agent.status, agent.machineId, gates?.migrationGated.get(agentId));
     const action = planWakeAction(wakeInput);
+    if (isCurrentTurnOnlyNotice(message) && (action !== "deliver-directly" || !await this.isAgentForegroundBusy(agentId))) {
+      return { status: "dropped", reason: "wake_suppressed" };
+    }
     if (action === "suppress-control-gate") {
       // Migration-gated path normally enqueues into the local inbox so the wake
       // is delivered after the gate clears. For transient wakes (e.g. reminder
@@ -24910,6 +27890,11 @@ export class AgentOrchestrator extends EventEmitter {
           transient: context.transient || undefined,
           mentionDelivery,
         }, `deliverMessage send failed for agent ${context.agentId}`);
+        if (!context.transient && message.channel_id && serverId) {
+          void clearFailedTurnsForDeliveredAgentMessage(context.agentId, message, serverId).catch((err) => {
+            console.warn(`[AgentOrchestrator] failed-turn clear on new turn for ${context.agentId} failed`, err);
+          });
+        }
       }
       span.end("ok", {
         attrs: {
@@ -25264,15 +28249,51 @@ export class AgentOrchestrator extends EventEmitter {
     return this.localInboxes.discard(agentId, messages);
   }
 
+  private mutatePendingAgentDeliveryAcks(agentId: string, input: AgentInboxPurgeFilter): { removedCount: number; updatedCount: number } {
+    const filter = normalizeAgentInboxPurgeFilter(input);
+    if (filter.isEmpty) return { removedCount: 0, updatedCount: 0 };
+    let removedCount = 0;
+    let updatedCount = 0;
+    for (const [key, pending] of [...this.pendingAgentDeliveryAcks.entries()]) {
+      if (pending.msg.agentId !== agentId) continue;
+      const outcome = applyInboxMessageMutation(pending.msg.message, filter);
+      if (outcome.kind === "drop") {
+        if (pending.timer) this.clock.clearTimeout(pending.timer);
+        this.pendingAgentDeliveryAcks.delete(key);
+        removedCount += 1;
+        continue;
+      }
+      if (outcome.kind === "update") {
+        pending.msg = { ...pending.msg, message: outcome.message };
+        updatedCount += 1;
+      }
+    }
+    return { removedCount, updatedCount };
+  }
+
+  private agentIdsWithPendingDeliveryAckForMessage(messageId: string): string[] {
+    if (!messageId) return [];
+    const matched = new Set<string>();
+    for (const pending of this.pendingAgentDeliveryAcks.values()) {
+      if (agentMessageReferencesMessageId(pending.msg.message, messageId)) {
+        matched.add(pending.msg.agentId);
+      }
+    }
+    return [...matched];
+  }
+
   async purgeAgentInboxForChannels(
     agentId: string,
     channelIds: readonly string[],
     reason = "channel_membership_removed",
   ): Promise<{ localRemovedCount: number; machineSent: boolean }> {
     const local = this.localInboxes.discardForChannels(agentId, channelIds);
+    const dedupedChannelIds = [...new Set(channelIds.filter((id) => typeof id === "string" && id.length > 0))];
+    if (dedupedChannelIds.length > 0) {
+      this.mutatePendingAgentDeliveryAcks(agentId, { channelIds: dedupedChannelIds });
+    }
     const agent = await this.getCachedAgent(agentId);
     let machineSent = false;
-    const dedupedChannelIds = [...new Set(channelIds.filter((id) => typeof id === "string" && id.length > 0))];
     if (agent?.machineId && dedupedChannelIds.length > 0) {
       this.sendBestEffortToMachine(agent.machineId, {
         type: "agent:inbox:purge",
@@ -25294,6 +28315,180 @@ export class AgentOrchestrator extends EventEmitter {
     return this.purgeAgentInboxForChannels(agentId, [parentChannelId, ...threadChannelIds], reason);
   }
 
+  /**
+   * Drops a deleted message from server volatile queues, in-flight ack-retry
+   * entries, and every candidate agent's daemon held/pending queues so old text
+   * never reaches the model when a held update is released.
+   */
+  async purgeAgentInboxesForDeletedMessage(input: {
+    serverId: string;
+    localChannelId: string;
+    storageChannelId: string;
+    messageId: string;
+    deletedAt?: string;
+    reason?: string;
+  }): Promise<{ localRemovedCount: number; machineSentCount: number }> {
+    const reason = input.reason ?? "message_deleted";
+    const surfaces = await this.resolveMessageMutationSurfacesForPurge(input);
+    const candidateAgentIds = new Set<string>([
+      ...this.localInboxes.agentIdsReferencingMessage(input.messageId),
+      ...this.agentIdsWithPendingDeliveryAckForMessage(input.messageId),
+    ]);
+    for (const surface of surfaces) {
+      for (const agentId of await this.listCandidateAgentIdsForMessageMutation(surface, input.messageId)) {
+        candidateAgentIds.add(agentId);
+      }
+    }
+    let localRemovedCount = 0;
+    let machineSentCount = 0;
+    const filter: AgentInboxPurgeFilter = {
+      channelIds: [],
+      messageIds: [input.messageId],
+      ...(input.deletedAt ? { deletedAt: input.deletedAt } : {}),
+    };
+    for (const agentId of candidateAgentIds) {
+      const local = this.localInboxes.applyMessageMutation(agentId, filter);
+      this.mutatePendingAgentDeliveryAcks(agentId, filter);
+      localRemovedCount += local.removedCount;
+      const agent = await this.getCachedAgent(agentId);
+      if (agent?.machineId) {
+        this.sendBestEffortToMachine(agent.machineId, {
+          type: "agent:inbox:purge",
+          agentId,
+          channelIds: [],
+          messageIds: [input.messageId],
+          ...(input.deletedAt ? { deletedAt: input.deletedAt } : {}),
+          reason,
+        }, `purgeAgentInboxesForDeletedMessage send failed for agent ${agentId}`);
+        machineSentCount += 1;
+      }
+    }
+    return { localRemovedCount, machineSentCount };
+  }
+
+  /**
+   * Replaces an edited message in place across server volatile queues, in-flight
+   * ack-retry entries, and every authorized agent's daemon held/pending queues so
+   * the agent receives the current edited text (never the old text, and never
+   * loses the message). Unauthorized candidates never receive edited content:
+   * any stale copy is purged by messageId instead.
+   */
+  async updateAgentInboxesForEditedMessage(input: {
+    serverId: string;
+    localChannelId: string;
+    storageChannelId: string;
+    messageId: string;
+    content: string;
+    editedAt: string;
+    reason?: string;
+  }): Promise<{ localUpdatedCount: number; machineSentCount: number; purgedUnauthorizedCount: number }> {
+    const reason = input.reason ?? "message_edited";
+    const surfaces = await this.resolveMessageMutationSurfacesForPurge(input);
+    const localCandidateIds = new Set<string>([
+      ...this.localInboxes.agentIdsReferencingMessage(input.messageId),
+      ...this.agentIdsWithPendingDeliveryAckForMessage(input.messageId),
+    ]);
+    const authorizedServerByAgent = new Map<string, string>();
+    const allCandidates = new Set<string>(localCandidateIds);
+    for (const surface of surfaces) {
+      const surfaceCandidates = new Set<string>(
+        await this.listCandidateAgentIdsForMessageMutation(surface, input.messageId),
+      );
+      for (const id of localCandidateIds) surfaceCandidates.add(id);
+      for (const id of surfaceCandidates) allCandidates.add(id);
+      const authorized = await this.filterAuthorizedMessageEditRecipients(surface, [...surfaceCandidates]);
+      for (const agentId of authorized) {
+        if (!authorizedServerByAgent.has(agentId)) {
+          authorizedServerByAgent.set(agentId, surface.serverId);
+        }
+      }
+    }
+
+    const renderedByServer = new Map<string, string>();
+    const renderForServer = async (serverId: string): Promise<string> => {
+      const cached = renderedByServer.get(serverId);
+      if (cached !== undefined) return cached;
+      const rendered = await this.renderEditedMessageContentForServer(input.content, serverId);
+      renderedByServer.set(serverId, rendered);
+      return rendered;
+    };
+
+    let localUpdatedCount = 0;
+    let machineSentCount = 0;
+    let purgedUnauthorizedCount = 0;
+
+    for (const agentId of allCandidates) {
+      const authorizedServerId = authorizedServerByAgent.get(agentId);
+      if (!authorizedServerId) {
+        // Defense in depth: never send edited content to an agent without current access; purge any stale copy.
+        const dropFilter: AgentInboxPurgeFilter = {
+          channelIds: [],
+          messageIds: [input.messageId],
+          contextDropPlaceholder: UNAVAILABLE_HELD_MESSAGE_PLACEHOLDER,
+        };
+        this.localInboxes.applyMessageMutation(agentId, dropFilter);
+        this.mutatePendingAgentDeliveryAcks(agentId, dropFilter);
+        const agent = await this.getCachedAgent(agentId);
+        if (agent?.machineId) {
+          this.sendBestEffortToMachine(agent.machineId, {
+            type: "agent:inbox:purge",
+            agentId,
+            channelIds: [],
+            messageIds: [input.messageId],
+            reason: "message_edited_access_revoked",
+          }, `updateAgentInboxesForEditedMessage access-revoked purge failed for agent ${agentId}`);
+          purgedUnauthorizedCount += 1;
+        }
+        continue;
+      }
+
+      const renderedContent = await renderForServer(authorizedServerId);
+      const update = { messageId: input.messageId, content: renderedContent, editedAt: input.editedAt };
+      const updateFilter: AgentInboxPurgeFilter = { channelIds: [], messageUpdates: [update] };
+      const local = this.localInboxes.applyMessageMutation(agentId, updateFilter);
+      this.mutatePendingAgentDeliveryAcks(agentId, updateFilter);
+      localUpdatedCount += local.updatedCount;
+      const agent = await this.getCachedAgent(agentId);
+      if (agent?.machineId) {
+        this.sendBestEffortToMachine(agent.machineId, {
+          type: "agent:inbox:purge",
+          agentId,
+          channelIds: [],
+          messageUpdates: [update],
+          reason,
+        }, `updateAgentInboxesForEditedMessage send failed for agent ${agentId}`);
+        machineSentCount += 1;
+      }
+    }
+    return { localUpdatedCount, machineSentCount, purgedUnauthorizedCount };
+  }
+
+  protected async resolveMessageMutationSurfacesForPurge(input: {
+    serverId: string;
+    localChannelId: string;
+    storageChannelId: string;
+  }): Promise<MessageMutationSurface[]> {
+    return resolveMessageMutationSurfaces(input);
+  }
+
+  protected async listCandidateAgentIdsForMessageMutation(
+    surface: MessageMutationSurface,
+    messageId: string,
+  ): Promise<string[]> {
+    return listCandidateAgentIdsForMessageMutationSurface(surface, messageId);
+  }
+
+  protected async filterAuthorizedMessageEditRecipients(
+    surface: MessageMutationSurface,
+    agentIds: readonly string[],
+  ): Promise<Set<string>> {
+    return filterAuthorizedMessageEditRecipients(surface, agentIds);
+  }
+
+  protected async renderEditedMessageContentForServer(content: string, serverId: string): Promise<string> {
+    return renderEditedMessageContentForServer(content, serverId);
+  }
+
   protected async listThreadChannelIdsForInboxPurge(parentChannelId: string): Promise<string[]> {
     return channelService.listThreadChannelIdsForParentChannel(parentChannelId);
   }
@@ -25307,11 +28502,24 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
-   * Pick the fresher of a local-cache snapshot vs the Redis cross-replica mirror
-   * by `updatedAt`. On a tie the local cache wins (it was observed here). Returns
-   * null when neither source has a snapshot.
+   * The agent's activity as clients see it. Whether it is held comes from the
+   * hold record alone (shownDeliveryHold), on every path the activity takes;
+   * an offline agent shows none.
    */
   async getActivity(agentId: string, options: ActivityTraceOptions = {}): Promise<VisibleActivity> {
+    const activity = await this.resolveActivityWithoutHold(agentId, options);
+    if (activity.activity === "offline") return activity;
+    const knownRow = options.persistedAgent?.id === agentId ? options.persistedAgent : undefined;
+    const machineId = (await this.getCachedAgent(agentId, knownRow))?.machineId ?? null;
+    const deliveryHold = await this.shownDeliveryHold(agentId, machineId, options.prefetched);
+    return deliveryHold ? { ...activity, deliveryHold } : activity;
+  }
+
+  /**
+   * Pick the fresher of a local-cache snapshot vs the Redis cross-replica mirror
+   * by `updatedAt`. On a tie the local cache wins (it was observed here).
+   */
+  private async resolveActivityWithoutHold(agentId: string, options: ActivityTraceOptions): Promise<VisibleActivity> {
     const span = this.tracer.startSpan("server.agent.activity.resolve", {
       parent: options.parent ?? null,
       surface: "server",
@@ -25574,28 +28782,22 @@ export class AgentOrchestrator extends EventEmitter {
     };
   }
 
-  /**
-   * A capable daemon's frame that writes no snapshot (a kept runtime error, a
-   * replay) still states its hold: the stored snapshot takes it, in memory
-   * and in the shared mirror. No push of its own: the shown state is
-   * unchanged, and the next push or read carries the hold.
-   */
-  private patchActivityDeliveryHold(agentId: string, deliveryHold: DeliveryHoldActivityDiagnostic | null): void {
+  private patchActivityServiceTier(agentId: string, serviceTier: string | null): void {
     const current = this.agentActivity.get(agentId);
-    if (!current || sameDeliveryHold(current.deliveryHold, deliveryHold)) return;
-    const { deliveryHold: _previous, ...rest } = current;
-    const snapshot: ActivitySnapshot = { ...rest, ...(deliveryHold ? { deliveryHold } : {}) };
+    if (!current || current.activity === "offline" || (current.serviceTier ?? null) === serviceTier) return;
+    const { serviceTier: _previous, ...rest } = current;
+    const snapshot: ActivitySnapshot = { ...rest, ...(serviceTier ? { serviceTier } : {}) };
     this.agentActivity.set(agentId, snapshot);
     this.replicaStateStore
       .setAgentActivity(agentId, snapshot.activity, snapshot.detail, snapshot.detailKind, snapshot.observedAtMs, snapshotTypedCarriers(snapshot), snapshot.livenessAtMs)
       .catch(() => {});
   }
 
-  private patchActivityServiceTier(agentId: string, serviceTier: string | null): void {
+  private patchActivityAppliedReasoningEffort(agentId: string, appliedReasoningEffort: string | null): void {
     const current = this.agentActivity.get(agentId);
-    if (!current || current.activity === "offline" || (current.serviceTier ?? null) === serviceTier) return;
-    const { serviceTier: _previous, ...rest } = current;
-    const snapshot: ActivitySnapshot = { ...rest, ...(serviceTier ? { serviceTier } : {}) };
+    if (!current || current.activity === "offline" || (current.appliedReasoningEffort ?? null) === appliedReasoningEffort) return;
+    const { appliedReasoningEffort: _previous, ...rest } = current;
+    const snapshot: ActivitySnapshot = { ...rest, ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}) };
     this.agentActivity.set(agentId, snapshot);
     this.replicaStateStore
       .setAgentActivity(agentId, snapshot.activity, snapshot.detail, snapshot.detailKind, snapshot.observedAtMs, snapshotTypedCarriers(snapshot), snapshot.livenessAtMs)
@@ -25659,11 +28861,13 @@ export class AgentOrchestrator extends EventEmitter {
     if (!arbitrationDecision.admit) {
       // The kernel gives a replay no projection authority (preserve /
       // replayed_no_authority): the state, its observed clock, the log and
-      // the clients stay untouched. Liveness is the one allowed time-only write.
+      // the clients stay untouched here. Liveness is the one allowed time-only
+      // write. (A caller may still log the entries of an older observation as
+      // back-dated history: persistBackdatedHistoryRow.)
       if (current && livenessAtMs !== undefined) this.refreshActivityLiveness(agentId, current, livenessAtMs);
-      // A replayed frame still states the daemon's current hold and live service tier.
-      if (this.pendingDeliveryHold.has(agentId)) this.patchActivityDeliveryHold(agentId, this.pendingDeliveryHold.get(agentId) ?? null);
+      // A replayed frame still states the daemon's live service tier and live reasoning effort.
       if (this.pendingServiceTier.has(agentId)) this.patchActivityServiceTier(agentId, this.pendingServiceTier.get(agentId) ?? null);
+      if (this.pendingAppliedReasoningEffort.has(agentId)) this.patchActivityAppliedReasoningEffort(agentId, this.pendingAppliedReasoningEffort.get(agentId) ?? null);
       return {
         action: "kernel-preserve" as const,
         arbitration: {
@@ -25712,19 +28916,18 @@ export class AgentOrchestrator extends EventEmitter {
         : current?.credentialHold)
       : undefined;
     this.pendingCredentialHold.delete(agentId);
-    // The delivery hold: a capable daemon's frame decides; any other write
-    // keeps it (a server-authored "working" does not lift the daemon's
-    // hold), except one taking the agent offline.
-    const deliveryHold = this.pendingDeliveryHold.has(agentId)
-      ? this.pendingDeliveryHold.get(agentId) ?? undefined
-      : nextActivity === "offline" ? undefined : current?.deliveryHold;
-    this.pendingDeliveryHold.delete(agentId);
     const serviceTier = nextActivity === "offline"
       ? undefined
       : (this.pendingServiceTier.has(agentId)
         ? this.pendingServiceTier.get(agentId) ?? undefined
         : current?.serviceTier);
     this.pendingServiceTier.delete(agentId);
+    const appliedReasoningEffort = nextActivity === "offline"
+      ? undefined
+      : (this.pendingAppliedReasoningEffort.has(agentId)
+        ? this.pendingAppliedReasoningEffort.get(agentId) ?? undefined
+        : current?.appliedReasoningEffort);
+    this.pendingAppliedReasoningEffort.delete(agentId);
     // The stamp belongs to the content it proved: refreshed by this heartbeat,
     // kept by another write of the same content, dropped by a change.
     const nextLivenessAtMs = livenessAtMs ?? (
@@ -25747,8 +28950,8 @@ export class AgentOrchestrator extends EventEmitter {
       ...(spawnFailure ? { spawnFailure } : {}),
       ...(toolStuck ? { toolStuck } : {}),
       ...(credentialHold ? { credentialHold } : {}),
-      ...(deliveryHold ? { deliveryHold } : {}),
       ...(serviceTier ? { serviceTier } : {}),
+      ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}),
     };
 
     this.agentActivity.set(agentId, snapshot);
@@ -25909,10 +29112,15 @@ export class AgentOrchestrator extends EventEmitter {
       };
     }
 
+    // Without an observed clock the kernel compares against the snapshot's
+    // write time (lastObservedAtMs above): a write that keeps the clock writes
+    // the one it was compared against, so its own time is not taken as one.
     const admittedObservedAtMs = input.signal.observationClass === "observed"
       || input.signal.observationClass === "observed_turn_active"
       ? Math.max(input.current?.observedAtMs ?? 0, input.observedAtMs)
-      : input.current?.observedAtMs;
+      : input.signal.keepsObservedClock === true
+        ? input.current?.observedAtMs ?? input.current?.updatedAt ?? 0
+        : input.current?.observedAtMs;
     return {
       activity: input.activity,
       admit: true,
@@ -26012,8 +29220,74 @@ export class AgentOrchestrator extends EventEmitter {
     return undefined;
   }
 
-  protected async updateMachineHeartbeat(machineId: string) {
-    await machineService.updateHeartbeat(machineId);
+  /** Writes `last_heartbeat` for these machines; returns the ids written (a locked row is skipped). */
+  protected async persistMachineHeartbeats(machineIds: readonly string[]): Promise<string[]> {
+    return machineService.updateHeartbeats(machineIds);
+  }
+
+  private queueMachineHeartbeat(machineId: string): void {
+    this.pendingMachineHeartbeats.add(machineId);
+    if (this.machineHeartbeatFlushTimer) return;
+    this.machineHeartbeatFlushTimer = this.clock.scheduleRepeated(
+      () => void this.flushMachineHeartbeats(),
+      AgentOrchestrator.MACHINE_HEARTBEAT_FLUSH_INTERVAL_MS,
+    );
+  }
+
+  /**
+   * One batched `last_heartbeat` write for the pongs taken since the last
+   * flush. A failed write keeps the whole batch queued for the next flush. A
+   * row skipped as locked (most likely one a reconnect's register/ready is
+   * writing) is retried on the next flush too, while this replica still holds
+   * that machine's connection; an id with no connection here (a deleted or
+   * moved machine) is dropped. One flush at a time.
+   */
+  protected flushMachineHeartbeats(): Promise<void> {
+    if (this.machineHeartbeatFlushInFlight || this.pendingMachineHeartbeats.size === 0) {
+      return this.machineHeartbeatFlushInFlight ?? Promise.resolve();
+    }
+    const run = this.runMachineHeartbeatFlush().finally(() => {
+      this.machineHeartbeatFlushInFlight = null;
+    });
+    this.machineHeartbeatFlushInFlight = run;
+    return run;
+  }
+
+  private async runMachineHeartbeatFlush(): Promise<void> {
+    const batch = [...this.pendingMachineHeartbeats].slice(0, AgentOrchestrator.MACHINE_HEARTBEAT_FLUSH_BATCH);
+    for (const id of batch) this.pendingMachineHeartbeats.delete(id);
+    let written: string[] = [];
+    let flushError: unknown = null;
+    await this.runInTraceSpan(
+      "server.machine.heartbeat_flush",
+      {
+        parent: null,
+        sampleEvery: AgentOrchestrator.ROUTINE_MACHINE_SPAN_SAMPLE_EVERY,
+        attrs: { batch_size: batch.length },
+      },
+      async () => {
+        try {
+          written = await this.persistMachineHeartbeats(batch);
+        } catch (err) {
+          console.error(`[Heartbeat] Failed to write last_heartbeat for ${batch.length} machines:`, err);
+          flushError = err;
+        }
+      },
+      () => {
+        if (flushError != null) {
+          return { status: "error", attrs: { outcome: "heartbeat_persist_failed", error_class: errorClassOf(flushError) } };
+        }
+        return { attrs: { outcome: "heartbeat_persisted", written_count: written.length, skipped_count: batch.length - written.length } };
+      },
+    );
+    if (flushError != null) {
+      for (const id of batch) this.pendingMachineHeartbeats.add(id);
+      return;
+    }
+    const writtenSet = new Set(written);
+    for (const id of batch) {
+      if (!writtenSet.has(id) && this.machineConnections.has(id)) this.pendingMachineHeartbeats.add(id);
+    }
   }
 
   protected async persistActivityEvent(
@@ -26297,6 +29571,14 @@ export class AgentOrchestrator extends EventEmitter {
       // Decided before the seq is taken: no await between the seq and the emit.
       const holdsComputer = this.agentComputerIsHere(agent.machineId);
       const feedsCoarseState = holdsComputer || await this.noOtherReplicaHoldsComputer(agent.machineId);
+      // The hold record says whether the agent is held (never the snapshot): offline shows none.
+      // With the Computer here, this replica's copy answers without a wait, so pushes keep their order.
+      let deliveryHold: DeliveryHoldActivityDiagnostic | null = null;
+      if (activity !== "offline" && agent.machineId) {
+        deliveryHold = holdsComputer
+          ? this.deliveryHoldForPushHere(agentId, agent.machineId)
+          : await this.shownDeliveryHold(agentId, agent.machineId);
+      }
       // Bump the monotonic seq before emit so the client can
       // drop pushes that arrive out-of-order during reconnect storms
       // (a race between socket-pushed updates and an in-flight
@@ -26325,10 +29607,10 @@ export class AgentOrchestrator extends EventEmitter {
       const credentialHold = detailKind === "idle"
         ? (joinKeys?.carriers ? joinKeys.carriers.credentialHold : current?.credentialHold)
         : undefined;
-      // The daemon's delivery hold of the snapshot this emit is for, whatever the kind.
-      const deliveryHold = joinKeys?.carriers ? joinKeys.carriers.deliveryHold : current?.deliveryHold;
       // The session's reported live service tier, whatever the kind.
       const serviceTier = joinKeys?.carriers ? joinKeys.carriers.serviceTier : current?.serviceTier;
+      // The session's reported live applied reasoning effort, whatever the kind.
+      const appliedReasoningEffort = joinKeys?.carriers ? joinKeys.carriers.appliedReasoningEffort : current?.appliedReasoningEffort;
       // Its running Workers (runningWorkersPresence.ts): only the replica
       // holding its Computer knows them; anywhere else 0. Whether they show it
       // busy is the client's call (its own state, an error, offline and a
@@ -26351,6 +29633,7 @@ export class AgentOrchestrator extends EventEmitter {
         ...(credentialHold ? { credentialHold } : {}),
         ...(deliveryHold ? { deliveryHold } : {}),
         ...(serviceTier ? { serviceTier } : {}),
+        ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}),
         ...(runningWorkers > 0 ? { runningWorkers } : {}),
         // Daemon socket-message join keys (task #136). `serverSeq` is the
         // server-side monotonic identity for THIS broadcast; `clientSeq`
@@ -26367,8 +29650,7 @@ export class AgentOrchestrator extends EventEmitter {
         ...(joinKeys?.isRefreshOnly !== undefined ? { isRefreshOnly: joinKeys.isRefreshOnly } : {}),
       };
       // #wg-rbac:#57: an error activity's text reaches only the agent's
-      // managers (the creator, `editAgents`; an assistant's owner, who alone is
-      // in its agentEventRoom). Every other socket gets the code and its fixed
+      // managers (the creator, `editAgents`). Every other socket gets the code and its fixed
       // sentence, or the generic message. The managers' sockets on this server
       // are taken out of the member push and get theirs in their own rooms.
       const runtimeErrorPush = isRuntimeErrorDetailActivity({ activity, detailKind })
@@ -26389,8 +29671,6 @@ export class AgentOrchestrator extends EventEmitter {
         // subscribed to (their own room), and the coarse state for all (the
         // fanout below). Every other client (the mobile App, an old web tab)
         // keeps the server-wide push unchanged (#proj-frontend:#8).
-        // A personal assistant's activity reaches only its owner (agentEventRoom):
-        // anyone else would learn that its owner is using it right now.
         if (!runtimeErrorPush) {
           this.io?.to(agentEventRoom(agent.serverId, agent.assistantOwnerUserId)).except(agentActivityCapableServerRoom(agent.serverId)).emit("agent:activity", publicPayload);
           this.io?.to(agentActivityRoom(agentId)).emit("agent:activity", publicPayload);
@@ -26401,7 +29681,7 @@ export class AgentOrchestrator extends EventEmitter {
         // Change-only dedupe only as the Computer's owner: with no owner, any
         // replica may push, so what this one last sent is no guide.
         if (feedsCoarseState) {
-          this.agentActivityStateFanout.observe(agentActivityStateRoom(agent.serverId, agent.assistantOwnerUserId), agentId, activity, timestamp, nextSeq, agent.machineId, { dedupe: holdsComputer, runningWorkers, ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}) });
+          this.agentActivityStateFanout.observe(agentActivityStateRoom(agent.serverId, agent.assistantOwnerUserId), agentId, activity, timestamp, nextSeq, agent.machineId, { dedupe: holdsComputer, runningWorkers, ...(deliveryHold ? { deliveryHold } : {}), ...(serviceTier ? { serviceTier } : {}), ...(appliedReasoningEffort ? { appliedReasoningEffort } : {}) });
         } else {
           // A Raft action carrying a status no longer writes here: it goes to
           // the owner (raft_action_status intent, #proj-mobile:#200). Counted
@@ -26440,9 +29720,7 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /**
-   * #wg-rbac:#57: the two pushes of an error activity. A personal assistant's
-   * agentEventRoom is its owner's alone, so its one push is the manager's.
-   * When the managers cannot be read, nobody gets the text (they re-read it
+   * #wg-rbac:#57: the two pushes of an error activity. When the managers cannot be read, nobody gets the text (they re-read it
    * over REST).
    */
   private async runtimeErrorActivityPush<P extends { detail: string }>(
@@ -26455,9 +29733,6 @@ export class AgentOrchestrator extends EventEmitter {
     const manager = projectRuntimeErrorActivityDetail({ ...shown, lastRuntimeError }, "manager");
     const member = projectRuntimeErrorActivityDetail({ ...shown, lastRuntimeError }, "member");
     const managerPayload = { ...payload, ...manager };
-    if (agent.assistantOwnerUserId) {
-      return { memberPayload: managerPayload, managerPayload, managerRooms: [] };
-    }
     let managerUserIds: string[] = [];
     try {
       managerUserIds = await this.runtimeErrorDetailViewerUserIds(agentId);
@@ -26496,13 +29771,65 @@ export class AgentOrchestrator extends EventEmitter {
     payload: Record<string, unknown>,
   ): Promise<void> {
     try {
-      const channelIds = await this.loadJointActivityProjectionChannelIdsForAgent(agentId, sourceServerId);
+      const channelIds = await this.jointActivityProjectionChannelIds(agentId, sourceServerId);
       for (const channelId of channelIds) {
         this.io?.to(`channel:${channelId}`).except(`server:${sourceServerId}`).emit("agent:activity", payload);
       }
     } catch (err) {
       console.error("[AgentOrchestrator] Failed to fan out joint activity", err);
     }
+  }
+
+  private async jointActivityProjectionChannelIds(agentId: string, sourceServerId: string): Promise<string[]> {
+    if (!(await this.serverHasJointActivityProjection(sourceServerId))) return [];
+    const key = `${sourceServerId}:${agentId}`;
+    const until = this.jointActivityNoProjectionUntil.get(key);
+    if (until !== undefined) {
+      if (this.clock.now() < until) return [];
+      this.jointActivityNoProjectionUntil.delete(key);
+    }
+    const inFlight = this.jointActivityProjectionLookups.get(key);
+    if (inFlight) return inFlight;
+    const lookup = this.loadJointActivityProjectionChannelIdsForAgent(agentId, sourceServerId);
+    this.jointActivityProjectionLookups.set(key, lookup);
+    try {
+      const channelIds = await lookup;
+      if (channelIds.length === 0) {
+        if (this.jointActivityNoProjectionUntil.size >= AgentOrchestrator.JOINT_ACTIVITY_NO_PROJECTION_CACHE_MAX) {
+          this.jointActivityNoProjectionUntil.clear();
+        }
+        this.jointActivityNoProjectionUntil.set(key, this.clock.now() + AgentOrchestrator.JOINT_ACTIVITY_NO_PROJECTION_CACHE_TTL_MS);
+      }
+      return channelIds;
+    } finally {
+      if (this.jointActivityProjectionLookups.get(key) === lookup) this.jointActivityProjectionLookups.delete(key);
+    }
+  }
+
+  private async serverHasJointActivityProjection(serverId: string): Promise<boolean> {
+    const cached = this.jointActivityServerHasProjection.get(serverId);
+    if (cached && this.clock.now() < cached.until) return cached.has;
+    const inFlight = this.jointActivityServerLookups.get(serverId);
+    if (inFlight) return inFlight;
+    const lookup = this.loadServerHasJointActivityProjection(serverId);
+    this.jointActivityServerLookups.set(serverId, lookup);
+    try {
+      const has = await lookup;
+      if (this.jointActivityServerHasProjection.size >= AgentOrchestrator.JOINT_ACTIVITY_NO_PROJECTION_CACHE_MAX) {
+        this.jointActivityServerHasProjection.clear();
+      }
+      this.jointActivityServerHasProjection.set(serverId, {
+        has,
+        until: this.clock.now() + AgentOrchestrator.JOINT_ACTIVITY_NO_PROJECTION_CACHE_TTL_MS,
+      });
+      return has;
+    } finally {
+      if (this.jointActivityServerLookups.get(serverId) === lookup) this.jointActivityServerLookups.delete(serverId);
+    }
+  }
+
+  protected async loadServerHasJointActivityProjection(serverId: string): Promise<boolean> {
+    return channelService.serverHasActiveJointProjection(serverId);
   }
 
   protected async loadJointActivityProjectionChannelIdsForAgent(agentId: string, sourceServerId: string): Promise<string[]> {

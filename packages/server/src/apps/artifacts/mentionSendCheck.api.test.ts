@@ -28,7 +28,7 @@ import type { createSeed } from "../../test/integration/seed";
 import { __setArtifactR2StoreForTests, type ArtifactR2Store } from "./blobStore";
 import { seedJointChannel } from "../../test/integration/jointFixture";
 import { artifactComments, artifactItems, artifactSubscriptions } from "./schema";
-import { autoSubscribeMentionedUsers } from "./comments";
+import { autoSubscribeMentionedActors } from "./comments";
 import { __answerFlagForTests } from "../../services/deploymentAnsweredFlags";
 
 const test = createApiTest();
@@ -161,10 +161,12 @@ test("a person's web comment naming a person who can't see the Artifact is refus
   assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "no follow row on edit mentioning unseen user");
   assert.deepEqual(await reaching(app, world, world.who.other), { rows: 0, mentionRows: 0, badge: 0 });
 
-  // Even at the internal writer boundary (e.g. concurrent narrowing before the item lock), autoSubscribeMentionedUsers skips anyone who cannot see the locked item.
+  // Even at the internal writer boundary (e.g. concurrent narrowing before the item lock), autoSubscribeMentionedActors skips anyone (human or agent) who cannot see the locked item.
+  const outsiderAgent = await createAgent(world.server.id, `msc-out-${label()}`, { runtime: "claude", model: "sonnet" });
   const [itemRow] = await getDb().select().from(artifactItems).where(eq(artifactItems.id, world.page));
-  await getDb().transaction((tx) => autoSubscribeMentionedUsers(tx, itemRow!, [{ type: "user", id: world.other.id }], { type: "user", id: world.reader.id }, 0));
+  await getDb().transaction((tx) => autoSubscribeMentionedActors(tx, itemRow!, [{ type: "user", id: world.other.id }, { type: "agent", id: outsiderAgent.id }], { type: "user", id: world.reader.id }, 0));
   assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "user"), eq(artifactSubscriptions.actorId, world.other.id)))).length, 0, "no follow row when user cannot see locked item");
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, world.page), eq(artifactSubscriptions.actorType, "agent"), eq(artifactSubscriptions.actorId, outsiderAgent.id)))).length, 0, "no follow row when agent cannot see locked item");
 });
 
 test("an agent's @name of a person who can't see the Artifact keeps its text, reaches them nowhere (no Activity row shown, no badge) and is reported `cannot_see`; one who can sees it, `not_agent`", async ({ app, seed }) => {
@@ -210,6 +212,7 @@ test("a joint home: the other server's members of the joint who can see it may b
   assert.equal(named.status, 201, named.text);
   assert.deepEqual(await mentionsOf(named.body.comment.id), [{ type: "user", id: peerMember.id }, { type: "agent", id: peerAgent.id }], "kept on the comment");
   assert.ok((named.body.notified as Array<{ actor: { id: string }; reason: string }>).some((entry) => entry.actor.id === peerAgent.id && entry.reason === "mentioned"), "the peer's agent is told");
+  assert.equal((await getDb().select().from(artifactSubscriptions).where(and(eq(artifactSubscriptions.itemId, jointPage), eq(artifactSubscriptions.actorType, "agent"), eq(artifactSubscriptions.actorId, peerAgent.id)))).length, 1, "visible joint-channel peer agent auto-follows on direct @mention");
 
   // The peer's person outside the joint can't see it: refused, nothing written.
   const before = (await getDb().select().from(artifactComments).where(eq(artifactComments.itemId, jointPage))).length;

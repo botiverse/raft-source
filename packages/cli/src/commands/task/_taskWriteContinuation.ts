@@ -39,7 +39,8 @@
 
 import type { AgentApiHeldFreshnessResponse, AgentGatedTaskWriteAction } from "@botiverse/raft-shared";
 import { agentWriteLandingTarget, renderAgentHoldPreview } from "@botiverse/raft-shared/src/agentCliSurface";
-import { commandGuidanceContinuationAsk, heldTaskWriteContinuationAsk, type HeldTaskWriteVerb } from "@botiverse/raft-shared/src/agentText/continuations";
+import { shellWordOrSame } from "../../core/commandLine";
+import { commandGuidanceContinuationAsk, heldTaskWriteContinuationAsk, heldTaskWriteNotDoneText, type HeldTaskWriteObject, type HeldTaskWriteVerb } from "@botiverse/raft-shared/src/agentText/continuations";
 import { defineCommand, type JsonValue } from "@botiverse/raft-shared/src/continuations/index";
 
 import { countRendered } from "../../ax/renderCounts";
@@ -48,7 +49,6 @@ import type { CommandContext } from "../../core/context";
 import { adoptCliReplyText } from "../../core/renderer";
 import { defineCliContinuationCommand, runContinuable, type CliContinuationCommand, type ContinuationInvocation } from "../continuation/_runtime";
 import { isFreshnessHeldResponse } from "../freshness/_format";
-import { heldTaskWriteAction } from "../freshness/_taskHold";
 import { shellQuoteArg } from "../message/_card";
 import { continuationsPilotOn, continuationsSupportedRuntime } from "../message/send";
 
@@ -65,7 +65,7 @@ export interface TaskWriteCommand<Body extends TaskWriteBody = TaskWriteBody, Da
   /** The command's name in continuation records (`task claim`). */
   readonly name: string;
   readonly action: AgentGatedTaskWriteAction;
-  /** What the question offers not to do, or to do as is: "Don't claim it" / "Claim it as is". */
+  /** What the question offers not to do, or to do as given: "Don't claim task #7" / "Claim it as given". */
   readonly verb: HeldTaskWriteVerb;
   /** The request, once. */
   send(ctx: CommandContext, agentContext: AgentContext, body: Body): Promise<TaskWriteResponse<Data>>;
@@ -100,6 +100,17 @@ type TaskWriteOutcome = { status: "not_applied" } | { status: "not_run" } | { st
 /** Where a held task write's question looks: the conversation it lands in, else the board (as the hold's text). */
 function heldWriteTarget(action: AgentGatedTaskWriteAction, body: TaskWriteBody): string {
   return agentWriteLandingTarget(action, body as unknown as Record<string, unknown>) ?? body.channel;
+}
+
+/** What the question's options name: the task by its number (several for a claim of several), or nothing ("it") when the request names none. */
+function heldWriteObject(body: TaskWriteBody): HeldTaskWriteObject | undefined {
+  const { task_number: one, task_numbers: many, message_ids: messages } = body as { task_number?: unknown; task_numbers?: unknown; message_ids?: unknown };
+  if (typeof one === "number") return { name: `task #${one}` };
+  if (Array.isArray(messages) && messages.length > 0) return undefined;
+  const numbers = Array.isArray(many) ? many.filter((n): n is number => typeof n === "number") : [];
+  if (numbers.length === 1) return { name: `task #${numbers[0]}` };
+  if (numbers.length > 1) return { name: `tasks ${numbers.slice(0, -1).map((n) => `#${n}`).join(", ")} and #${numbers[numbers.length - 1]}`, several: true };
+  return undefined;
 }
 
 function heldStep(action: AgentGatedTaskWriteAction, body: TaskWriteBody, hold: AgentApiHeldFreshnessResponse): Extract<TaskWriteStepResult, { held: true }> {
@@ -172,7 +183,7 @@ export function taskWriteContinuation<Body extends TaskWriteBody, Data>(
       if (!result.held) return { status: "done", body: args.body, response: result.response };
       holds += 1;
       live.cause = "held";
-      const answer = await cctx.ask(`fresh#${holds}`, heldTaskWriteContinuationAsk(target, result, command.verb));
+      const answer = await cctx.ask(`fresh#${holds}`, heldTaskWriteContinuationAsk(target, result, command.verb, heldWriteObject(body)));
       if (answer.choice !== "c") return { status: "not_applied" };
     }
   });
@@ -181,8 +192,8 @@ export function taskWriteContinuation<Body extends TaskWriteBody, Data>(
     rerun: (args) => command.rerun(args.body as unknown as Body),
     check: (args) => command.check(args?.body as unknown as Body | undefined),
     renderResult: (outcome) => {
-      // Not applied: the hold's own first sentence ("Your task claim was not applied.").
-      if (outcome.status === "not_applied") return adoptCliReplyText(`${heldTaskWriteAction(command.action)}\n`);
+      // The agent answered "don't": by the command's own verb ("Not unassigned: nothing was changed."), not the hold's sentence.
+      if (outcome.status === "not_applied") return adoptCliReplyText(`${heldTaskWriteNotDoneText(command.verb)}\n`);
       // Not run after its guidance: nothing was sent.
       if (outcome.status === "not_run") return adoptCliReplyText("Not run: nothing was sent.\n");
       // Today's output or failure for that response, rendered from the kept outcome, so the same answer again ends the same way.
@@ -240,7 +251,8 @@ function shellWord(value: string): string {
 export function taskWriteFlags(pairs: ReadonlyArray<readonly [string, string | number | null | undefined | boolean]>): string {
   return pairs.flatMap(([flag, value]) => {
     if (value === undefined || value === null || value === false) return [];
-    return value === true ? [flag] : [`${flag} ${shellWord(String(value))}`];
+    // A description or a reason with a line break is not written back (shellWordOrSame); the other values are one line.
+    return value === true ? [flag] : [`${flag} ${shellWordOrSame(String(value), flag.replace(/^-+/, ""))}`];
   }).join(" ");
 }
 

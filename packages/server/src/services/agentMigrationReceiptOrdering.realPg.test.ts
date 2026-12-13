@@ -9,8 +9,7 @@ import {
   AGENT_MIGRATION_RESUMABLE_PROTOCOL,
   type AgentMigrationControlManifest,
 } from "@botiverse/raft-shared";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import { closeDatabase, getDb, initDatabase } from "../db/index";
 import {
@@ -153,7 +152,7 @@ test(
       }
 
       const migratePool = new pg.Pool({ connectionString: testUrl, max: 1 });
-      await migrate(drizzle(migratePool), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(migratePool, MIGRATIONS_FOLDER);
       await migratePool.end();
       await initDatabase(testUrl);
 

@@ -93,7 +93,7 @@ function AppSetupSnapshot({ clientId, serverId, presentation }: { clientId: stri
     <div className="text-subhead font-semibold text-foreground">{formatMessage({ id: "appSetup.title" })}</div>
     {error ? <div className="flex flex-wrap items-center gap-2">
         <p role="alert" className="text-footnote font-semibold text-warning-strong">{formatMessage({ id: "appSetup.loadFailed" })}</p>
-        <Button size="sm" variant="ghost" loading={checking} loadingLabel={formatMessage({ id: "statusLine.checking" })} onClick={recheck}>{formatMessage({ id: "statusLine.retry" })}</Button>
+        <Button size="compact" variant="outline" loading={checking} loadingLabel={formatMessage({ id: "statusLine.checking" })} onClick={recheck}>{formatMessage({ id: "statusLine.retry" })}</Button>
       </div>
       : !state ? <p className="text-callout text-foreground-muted">{formatMessage({ id: "common.loadingLabel" })}</p>
       : <>
@@ -103,7 +103,7 @@ function AppSetupSnapshot({ clientId, serverId, presentation }: { clientId: stri
             {formatMessage({ id: state.status === "complete" ? "appSetup.complete" : "appSetup.pending" })}
           </Badge>
           {state.status === "pending"
-            ? <Button size="sm" variant="ghost" loading={checking} loadingLabel={formatMessage({ id: "statusLine.checking" })} onClick={recheck}>{formatMessage({ id: "statusLine.recheck" })}</Button>
+            ? <Button size="compact" variant="outline" loading={checking} loadingLabel={formatMessage({ id: "statusLine.checking" })} onClick={recheck}>{formatMessage({ id: "statusLine.recheck" })}</Button>
             : null}
         </div>
         {state.description ? <p className="break-words text-callout text-foreground">{state.description}</p> : null}

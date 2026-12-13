@@ -23,7 +23,7 @@
 
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import path from "node:path";
-import { AGENT_INBOX_OBJECT_REF_MAX_CHARS, AGENT_INBOX_OBJECT_REF_PATTERN, formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, isWorkerLaunchId, parseRaftRefTarget, WORKER_FOLLOW_MAX_ITEMS, type AgentMessage, type WorkerFollowedItem, type WorkerFollowedItemLast, type WorkerLastStep, type WorkerWorkState } from "@botiverse/raft-shared";
+import { AGENT_INBOX_OBJECT_REF_MAX_CHARS, AGENT_INBOX_OBJECT_REF_PATTERN, formatRaftChannelTaskRef, formatRaftDmTaskRef, formatRaftLoungeTaskRef, isWorkerLaunchId, parseRaftRefTarget, WORKER_DELIVERED_LISTED_MAX, WORKER_FOLLOW_MAX_ITEMS, workerLabelOrNull, type AgentMessage, type WorkerFollowedItem, type WorkerFollowedItemLast, type WorkerLastStep, type WorkerWorkState } from "@botiverse/raft-shared";
 import { WORK_STATE_GIT_DIRS_MAX } from "./workerWorkState";
 import { AGENT_STATE_DIR_NAME, agentStateFile, readPlainSmallFile, writeAgentStateText } from "../agentStateFiles";
 import { parseWorkerName, type WorkerName } from "./workerIdentity";
@@ -34,10 +34,36 @@ export type ThreadTarget = string & { readonly __brand: "DelegationThreadTarget"
 /** A task's own conversation as a delivery's: `#ch:#7`, `dm:@peer:#7`, `lounge:@agent:#7`. */
 export type TaskTarget = string & { readonly __brand: "DelegationTaskTarget" };
 
+/**
+ * `target` is the key (canonicalTarget: no case), what every lookup compares.
+ * `name`: the conversation as the parent named it, case kept (`#Eng-Ops:#7`),
+ * when that differs from the key; what a Worker and its parent are shown
+ * (objectName). Absent: the key is the name (a lower-case name, or a record
+ * written before names were kept).
+ */
 export type DelegationObject =
-  | { kind: "thread"; target: ThreadTarget }
-  /** `sourceThread`: the thread of the message the task was created from; null when the task has no recorded source. */
-  | { kind: "task"; target: TaskTarget; sourceThread: ThreadTarget | null };
+  | { kind: "thread"; target: ThreadTarget; name?: string }
+  /**
+   * `sourceThread`: the thread of the message the task was created from (its key); null when the task has no recorded source.
+   * `sourceThreadName`: that thread as spelled (`#Eng-Ops:aaaa1111`) when that differs from its key; shown by sourceThreadName().
+   */
+  | { kind: "task"; target: TaskTarget; sourceThread: ThreadTarget | null; sourceThreadName?: string; name?: string };
+
+/** The conversation as it is shown (`#Eng-Ops:#7`): its name as given, else its key. */
+export function objectName(object: { target: string; name?: string }): string {
+  return object.name ?? object.target;
+}
+
+/** A task's source thread as it is shown (`#Eng-Ops:aaaa1111`): its name as given, else its key; null without one. */
+export function sourceThreadName(object: DelegationObject): string | null {
+  if (object.kind !== "task" || !object.sourceThread) return null;
+  return object.sourceThreadName ?? object.sourceThread;
+}
+
+/** `name` beside a key when it says more than the key does (its case). */
+function nameField(name: string, key: string): { name?: string } {
+  return name !== key && canonicalTarget(name) === key ? { name } : {};
+}
 
 export interface DelegationRequest {
   /** `#ch:abcd1234`, `dm:@peer:abcd1234`, `lounge:@agent:abcd1234`, or a task ref `#ch:#7` / `dm:@peer:#7` / `lounge:@agent:#7`. */
@@ -104,34 +130,57 @@ export function parseDelegationObject(request: DelegationRequest): { ok: true; o
     case "lounge":
       return { ok: false, reason: "top_level" };
     case "lounge-thread":
-      return { ok: true, object: { kind: "thread", target: canonicalTarget(`lounge:@${ref.agentName}:${ref.threadShortId}`) as ThreadTarget } };
+      return { ok: true, object: threadObject(`lounge:@${ref.agentName}`, ref.threadShortId) };
     case "channel-thread":
-      return { ok: true, object: { kind: "thread", target: canonicalTarget(`#${ref.channelName}:${ref.threadShortId}`) as ThreadTarget } };
+      return { ok: true, object: threadObject(`#${ref.channelName}`, ref.threadShortId) };
     case "dm-thread":
-      return { ok: true, object: { kind: "thread", target: canonicalTarget(`dm:@${dmPeer(ref.peerName)}:${ref.threadShortId}`) as ThreadTarget } };
+      return { ok: true, object: threadObject(`dm:@${dmPeer(ref.peerName)}`, ref.threadShortId) };
     case "task": {
       const peer = ref.peerName !== undefined ? dmPeer(ref.peerName) : undefined;
       const lounge = ref.loungeAgentName;
       const conversation = lounge !== undefined ? `lounge:@${lounge}` : ref.channelName !== undefined ? `#${ref.channelName}` : peer !== undefined ? `dm:@${peer}` : null;
       if (conversation === null) return { ok: false, reason: "not_a_conversation" };
       // The delivered message's key (formatAgentMessageTaskRef), from the same formatter.
-      const target = canonicalTarget(lounge !== undefined
+      const name = lounge !== undefined
         ? formatRaftLoungeTaskRef(lounge, ref.taskNumber)
-        : ref.channelName !== undefined ? formatRaftChannelTaskRef(ref.channelName, ref.taskNumber) : formatRaftDmTaskRef(peer!, ref.taskNumber));
+        : ref.channelName !== undefined ? formatRaftChannelTaskRef(ref.channelName, ref.taskNumber) : formatRaftDmTaskRef(peer!, ref.taskNumber);
+      const target = canonicalTarget(name);
       if (request.taskSourceMessageId === undefined) return { ok: false, reason: "task_source_unknown" };
       const source = request.taskSourceMessageId?.trim();
+      // Its source thread keeps the conversation's spelling too, the short id lower-case (as threadObject).
+      const sourceName = source ? `${conversation}:${source.slice(0, 8).toLowerCase()}` : null;
+      const sourceThread = sourceName ? canonicalTarget(sourceName) as ThreadTarget : null;
+      const sourceThreadName = sourceName && sourceThread ? nameField(sourceName, sourceThread).name : undefined;
       return {
         ok: true,
         object: {
           kind: "task",
           target: target as TaskTarget,
-          sourceThread: source ? canonicalTarget(`${conversation}:${source.slice(0, 8)}`) as ThreadTarget : null,
+          sourceThread,
+          ...(sourceThreadName ? { sourceThreadName } : {}),
+          ...nameField(name, target),
         },
       };
     }
     default:
       return { ok: false, reason: "not_a_conversation" };
   }
+}
+
+/** This object's spelling of a key in its scope: the object itself, or its task's source thread; null if neither. */
+function shownKey(key: string, object: DelegationObject): string | null {
+  if (key === object.target) return objectName(object);
+  return object.kind === "task" && key === object.sourceThread ? sourceThreadName(object) : null;
+}
+
+/**
+ * A thread as the request names it: keyed without case; its name keeps the
+ * conversation's spelling (`#Eng-Ops`), the short id lower-case as the Server's.
+ */
+function threadObject(conversation: string, shortId: string): DelegationObject {
+  const name = `${conversation}:${shortId.toLowerCase()}`;
+  const target = canonicalTarget(name);
+  return { kind: "thread", target: target as ThreadTarget, ...nameField(name, target) };
 }
 
 export interface Delegation {
@@ -145,6 +194,10 @@ export interface Delegation {
   alsoPosts?: Array<{ target: string; messageId: string }>;
   /** Posts under `also` dropped from `alsoPosts` past its cap (the oldest): counted in its end item. */
   alsoPostsDropped?: number;
+  /** #31: the first lines of what it delivered (`raft worker report --kind delivered`), the first WORKER_DELIVERED_LISTED_MAX, as its end item lists them. */
+  deliveredLines?: string[];
+  /** #31: how many it delivered in all (its end item counts the ones not listed). */
+  deliveredCount?: number;
   /** Its Worker's launch id (`worker-<name>-<uuid>`): what its end item and its timeline are keyed by. */
   launchId?: string;
   /**
@@ -172,6 +225,10 @@ export interface Delegation {
   gitDirs?: string[];
   /** Kept by the daemon's shutdown (its Worker ended then): what its end read, for the item the next start writes. */
   endReport?: { workState: WorkerWorkState | null; lastStep: WorkerLastStep | null };
+  /** `raft worker start --no-output-after` (0: off); absent: the default (workerNoOutput.ts). */
+  noOutputAfterMs?: number;
+  /** #40 `--name`: its parent's name for it, so an end item written after a crash still names it. */
+  label?: string;
   /**
    * #22: every full holding of the view's Worker, in the order it took them
    * (`object` first), when it has more than one: what a daemon start hands
@@ -265,10 +322,18 @@ export interface WorkerRecord {
   alsoPosts?: Array<{ target: string; messageId: string }>;
   /** Posts dropped from `alsoPosts` past its cap (the oldest): counted in its end item. */
   alsoPostsDropped?: number;
+  /** #31: the first lines of what it delivered (`raft worker report --kind delivered`), the first WORKER_DELIVERED_LISTED_MAX, as its end item lists them. */
+  deliveredLines?: string[];
+  /** #31: how many it delivered in all (its end item counts the ones not listed). */
+  deliveredCount?: number;
   appItems?: AppItemTarget[];
   appItemLast?: Partial<Record<AppItemTarget, WorkerFollowedItemLast>>;
   gitDirs?: string[];
   endReport?: { workState: WorkerWorkState | null; lastStep: WorkerLastStep | null };
+  /** `--no-output-after` (0: off), when given: kept with the Worker so it lasts as long as the Worker's record does. */
+  noOutputAfterMs?: number;
+  /** #40 `--name`: display only (the id is what names it). */
+  label?: string;
 }
 
 /** A leftover Worker that held no full conversation (`leftovers`): its record, and the targets of its post holdings. */
@@ -299,6 +364,9 @@ interface WorkerEntry {
 
 const isFull = (holding: Holding): holding is FullHolding => holding.mode === "full";
 
+/** A holding's conversation as shown ("" for none). */
+const shownObject = (holding: Holding | undefined): string => (holding ? (isFull(holding) ? objectName(holding.object) : holding.object.target) : "");
+
 /**
  * The one-holding view of a Worker (its first full holding, its post holdings
  * as `also`): what the host reads while a start makes exactly one full
@@ -318,6 +386,8 @@ function viewOf(entry: WorkerEntry): Delegation | null {
     ...(also.length > 0 ? { also } : {}),
     ...(record.alsoPosts ? { alsoPosts: record.alsoPosts } : {}),
     ...(record.alsoPostsDropped ? { alsoPostsDropped: record.alsoPostsDropped } : {}),
+    ...(record.deliveredLines ? { deliveredLines: record.deliveredLines } : {}),
+    ...(record.deliveredCount ? { deliveredCount: record.deliveredCount } : {}),
     ...(record.launchId ? { launchId: record.launchId } : {}),
     ...(unfinished ? { unfinished } : {}),
     ...(full.olderDropped ? { olderDropped: full.olderDropped } : {}),
@@ -325,6 +395,8 @@ function viewOf(entry: WorkerEntry): Delegation | null {
     ...(record.appItemLast ? { appItemLast: record.appItemLast } : {}),
     ...(record.gitDirs ? { gitDirs: record.gitDirs } : {}),
     ...(record.endReport ? { endReport: record.endReport } : {}),
+    ...(record.noOutputAfterMs !== undefined ? { noOutputAfterMs: record.noOutputAfterMs } : {}),
+    ...(record.label ? { label: record.label } : {}),
     ...(fulls.length > 1 ? { held: fulls.map((each) => each.object) } : {}),
   };
 }
@@ -464,7 +536,7 @@ export class DelegationTable {
     const own = all.find((entry) => entry.record.worker === worker);
     if (!own) return { ok: false, reason: "no_delegation" };
     const other = all.find((entry) => entry !== own && entry.record.appItems?.includes(item));
-    if (other) return { ok: false, reason: "held", holder: other.record.worker, heldObject: other.holdings.find(isFull)?.object.target ?? other.holdings[0]?.object.target ?? "" };
+    if (other) return { ok: false, reason: "held", holder: other.record.worker, heldObject: shownObject(other.holdings.find(isFull) ?? other.holdings[0]) };
     const items = own.record.appItems ?? [];
     if (items.includes(item)) return { ok: true, already: true };
     if (items.length >= WORKER_FOLLOW_MAX_ITEMS) return { ok: false, reason: "cap" };
@@ -477,7 +549,7 @@ export class DelegationTable {
   sourceOf(parentAgentId: string, target: string): { worker: WorkerName; task: string; since?: string } | null {
     const key = canonicalTarget(target);
     const holding = this.fullHoldings(parentAgentId).find((each) => each.object.kind === "task" && each.object.sourceThread === key);
-    return holding ? { worker: holding.worker, task: holding.object.target, ...(holding.since ? { since: holding.since } : {}) } : null;
+    return holding ? { worker: holding.worker, task: objectName(holding.object), ...(holding.since ? { since: holding.since } : {}) } : null;
   }
 
   /**
@@ -502,7 +574,7 @@ export class DelegationTable {
     const key = requestTargetKey(thread);
     return this.fullHoldings(parentAgentId)
       .filter((holding) => holding.object.kind === "task" && holding.object.sourceThread === key)
-      .map((holding) => ({ worker: holding.worker, object: holding.object.target }));
+      .map((holding) => ({ worker: holding.worker, object: objectName(holding.object) }));
   }
 
   /** Another Worker's post holding of this target (as a request names it), if any. */
@@ -522,7 +594,7 @@ export class DelegationTable {
     if (sources.size === 0) return [];
     return this.fullHoldings(parentAgentId)
       .filter((holding) => holding.worker !== worker && holding.object.kind === "task" && holding.object.sourceThread !== null && sources.has(holding.object.sourceThread))
-      .map((holding) => ({ worker: holding.worker, object: holding.object.target }));
+      .map((holding) => ({ worker: holding.worker, object: objectName(holding.object) }));
   }
 
   /** Every target this Worker's deliveries come from: the union of its full holdings' scopes (canonical keys, in the order it took them). */
@@ -605,6 +677,16 @@ export class DelegationTable {
     this.write(parentAgentId);
   }
 
+  /** The Worker delivered something (#31): its first line kept for its end item (a daemon restart's too), the first few only, all counted. */
+  addDelivered(parentAgentId: string, worker: WorkerName, line: string): void {
+    const record = this.entryOf(parentAgentId, worker)?.record;
+    if (!record) return;
+    const lines = record.deliveredLines ?? [];
+    if (lines.length < WORKER_DELIVERED_LISTED_MAX) record.deliveredLines = [...lines, line];
+    record.deliveredCount = (record.deliveredCount ?? 0) + 1;
+    this.write(parentAgentId);
+  }
+
   /** The live Worker's one-holding view (its first full holding, its post holdings as `also`). */
   of(parentAgentId: string, worker: WorkerName): Delegation | null {
     const entry = this.entryOf(parentAgentId, worker);
@@ -623,6 +705,14 @@ export class DelegationTable {
   }
 
   /** Where the Worker ran git so far, kept on disk (a daemon start after a crash reads them). */
+  /** #40 `--name`: kept on its record (an end item written after a crash names it too). */
+  setLabel(parentAgentId: string, worker: WorkerName, label: string): void {
+    const record = this.entryOf(parentAgentId, worker)?.record;
+    if (!record) return;
+    record.label = label;
+    this.write(parentAgentId);
+  }
+
   setGitDirs(parentAgentId: string, worker: WorkerName, gitDirs: readonly string[]): void {
     const record = this.entryOf(parentAgentId, worker)?.record;
     if (!record) return;
@@ -747,8 +837,10 @@ function conflictAmong(fulls: readonly FullHolding[], object: DelegationObject):
   const wanted = scopeOf(object);
   for (const holding of fulls) {
     const held = scopeOf(holding.object);
-    const collides = held.includes(object.target) ? object.target : wanted.includes(holding.object.target) ? holding.object.target : null;
-    if (collides) return { holder: holding.worker, heldObject: holding.object.target, collides, ...(holding.since ? { since: holding.since } : {}) };
+    const key = held.includes(object.target) ? object.target : wanted.includes(holding.object.target) ? holding.object.target : null;
+    // Shown as named: the holder's own spelling of its object (or of its task's source thread), else the request's.
+    const collides = key === null ? null : shownKey(key, holding.object) ?? shownKey(key, object) ?? key;
+    if (collides) return { holder: holding.worker, heldObject: objectName(holding.object), collides, ...(holding.since ? { since: holding.since } : {}) };
   }
   return null;
 }
@@ -768,15 +860,15 @@ function refusalOf(entries: readonly WorkerEntry[], worker: WorkerName, holding:
   const own = entries.find((each) => each.record.worker === worker);
   const key = requestTargetKey(holding.object.target);
   if (holding.mode === "full") {
-    if (own?.holdings.some((held) => isFull(held) && held.object.target === holding.object.target)) return `delegation conflict: ${worker} holds ${holding.object.target} already`;
+    if (own?.holdings.some((held) => isFull(held) && held.object.target === holding.object.target)) return `delegation conflict: ${worker} holds ${shownObject(holding)} already`;
     const conflict = conflictAmong(others.flatMap((each) => each.holdings.filter(isFull)), holding.object);
     if (conflict) return `delegation conflict: ${describeDelegationConflict(conflict)}`;
     const poster = others.find((each) => each.holdings.some((held) => held.mode === "post" && requestTargetKey(held.object.target) === key));
-    if (poster) return `delegation conflict: ${holding.object.target} is a post holding of ${poster.record.worker}`;
+    if (poster) return `delegation conflict: ${shownObject(holding)} is a post holding of ${poster.record.worker}`;
     return null;
   }
   const holder = others.find((each) => each.holdings.some((held) => isFull(held) && scopeOf(held.object).includes(key)));
-  return holder ? `delegation conflict: ${holding.object.target} is with ${holder.record.worker}` : null;
+  return holder ? `delegation conflict: ${shownObject(holding)} is with ${holder.record.worker}` : null;
 }
 
 /**
@@ -810,7 +902,7 @@ function rowsOf(entry: WorkerEntry): Array<Record<string, unknown>> {
   }));
 }
 
-type TableRow = { worker?: unknown; object?: { kind?: unknown; target?: unknown; sourceThread?: unknown }; unfinished?: unknown; olderDropped?: { count?: unknown; first?: unknown }; appItems?: unknown; gitDirs?: unknown; endReport?: unknown };
+type TableRow = { worker?: unknown; object?: { kind?: unknown; target?: unknown; sourceThread?: unknown; sourceThreadName?: unknown; name?: unknown }; unfinished?: unknown; olderDropped?: { count?: unknown; first?: unknown }; appItems?: unknown; gitDirs?: unknown; endReport?: unknown };
 
 /**
  * What a previous run left, `v: 1` (one row per Worker) or `v: 2` (one row per
@@ -853,10 +945,14 @@ function readTable(file: string): WorkerEntry[] {
       : {};
     // Full holdings before post ones, in the order they were written.
     const at = entry.holdings.filter(isFull).length;
-    if (object.kind === "thread") entry.holdings.splice(at, 0, { worker, mode: "full", object: { kind: "thread", target: object.target as ThreadTarget }, unfinished, ...olderDropped });
+    // Its name only as one of its key's spellings; a record without one (written before names were kept) shows its key.
+    const name = typeof object.name === "string" ? nameField(object.name, object.target) : {};
+    if (object.kind === "thread") entry.holdings.splice(at, 0, { worker, mode: "full", object: { kind: "thread", target: object.target as ThreadTarget, ...name }, unfinished, ...olderDropped });
     else if (object.kind === "task") {
       const sourceThread = typeof object.sourceThread === "string" ? object.sourceThread as ThreadTarget : null;
-      entry.holdings.splice(at, 0, { worker, mode: "full", object: { kind: "task", target: object.target as TaskTarget, sourceThread }, unfinished, ...olderDropped });
+      // Its source thread's spelling likewise only as one of that key's (a record written before has none: its key shows).
+      const sourceName = sourceThread && typeof object.sourceThreadName === "string" ? nameField(object.sourceThreadName, sourceThread).name : undefined;
+      entry.holdings.splice(at, 0, { worker, mode: "full", object: { kind: "task", target: object.target as TaskTarget, sourceThread, ...(sourceName ? { sourceThreadName: sourceName } : {}), ...name }, unfinished, ...olderDropped });
     }
   }
   return entries;
@@ -865,6 +961,7 @@ function readTable(file: string): WorkerEntry[] {
 /** A Worker's own fields, from its first row, as far as they read as written. */
 function recordOf(worker: WorkerName, row: TableRow): WorkerRecord {
   const { alsoPosts, alsoPostsDropped } = alsoOf(row as Record<string, unknown>);
+  const { deliveredLines, deliveredCount } = deliveredOf(row as Record<string, unknown>);
   const items = (Array.isArray(row.appItems) ? row.appItems : [])
     .map((item) => (typeof item === "string" ? parseAppItemTarget(item) : null))
     .filter((item): item is AppItemTarget => item !== null)
@@ -873,16 +970,30 @@ function recordOf(worker: WorkerName, row: TableRow): WorkerRecord {
   const gitDirs = Array.isArray(row.gitDirs) ? { gitDirs: row.gitDirs.filter((dir): dir is string => typeof dir === "string" && path.isAbsolute(dir)).slice(-WORK_STATE_GIT_DIRS_MAX) } : {};
   const endReport = endReportOf(row.endReport);
   const launchId = typeof (row as { launchId?: unknown }).launchId === "string" && isWorkerLaunchId((row as { launchId: string }).launchId) ? { launchId: (row as { launchId: string }).launchId } : {};
+  const noOutputAfter = (row as { noOutputAfterMs?: unknown }).noOutputAfterMs;
+  const label = workerLabelOrNull((row as { label?: unknown }).label);
   return {
     worker,
     ...(alsoPosts ? { alsoPosts } : {}),
     ...(alsoPostsDropped ? { alsoPostsDropped } : {}),
+    ...(deliveredLines ? { deliveredLines } : {}),
+    ...(deliveredCount ? { deliveredCount } : {}),
     ...(items.length > 0 ? { appItems: items } : {}),
     ...(last ? { appItemLast: last } : {}),
     ...gitDirs,
     ...launchId,
     ...(endReport ? { endReport } : {}),
+    ...(typeof noOutputAfter === "number" && Number.isInteger(noOutputAfter) && noOutputAfter >= 0 ? { noOutputAfterMs: noOutputAfter } : {}),
+    ...(label ? { label } : {}),
   };
+}
+
+/** A record's `deliveredLines` and `deliveredCount` (#31), as far as they read as written (the count never below the lines). */
+function deliveredOf(row: Record<string, unknown>): Pick<WorkerRecord, "deliveredLines" | "deliveredCount"> {
+  const lines = (Array.isArray(row.deliveredLines) ? row.deliveredLines : []).filter((line): line is string => typeof line === "string").slice(0, WORKER_DELIVERED_LISTED_MAX);
+  const count = typeof row.deliveredCount === "number" && Number.isInteger(row.deliveredCount) && row.deliveredCount > 0 ? row.deliveredCount : 0;
+  const total = Math.max(count, lines.length);
+  return { ...(lines.length > 0 ? { deliveredLines: lines } : {}), ...(total > 0 ? { deliveredCount: total } : {}) };
 }
 
 /** A record's `also`, `alsoPosts` and `alsoPostsDropped`, as far as they read as written. */

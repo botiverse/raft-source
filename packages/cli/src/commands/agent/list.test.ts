@@ -1,43 +1,47 @@
 /**
- * Unit tests for `raft agent list`'s CLI-side mapping from the server's
- * stable `reason` enum to the next-action guidance copy.
- *
- * Contract pin: server `/api/agents/manageable` returns
- * `{ agents, reason, manageable_server_count }` — machine-readable only.
- * The CLI owns the `suggested_next_action` text via `describeListResult`.
- * This keeps the API contract free of CLI flag forms; future clients
- * (web / SDK) can supply their own mapping over the same `reason` enum.
- *
- * Source: @xxchan #wg-self-hosted-agent msg=4acca4ce ("suggested_next_action
- * 这种东西... 在 cli command 里做的啊") + @Hao msg=27f60c48 contract split
- * (server returns code/fields, client owns copy).
+ * `raft agent list` is retired (#wg-device-auth:#1): it no longer signs the
+ * person in with a plain (grantless) device login. It sends nothing and
+ * fails with the next step: `raft agent login start` without `--agent`.
  */
 
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 
-import { describeListResult } from "./list";
+import { Command } from "commander";
 
-const SERVER = "https://slock.example.com";
+import type { CliIo } from "../../core/io";
+import { describeAgentListRetired, registerAgentListCommand } from "./list";
 
-test("describeListResult: ok includes the next CLI command with serverUrl interpolated", () => {
-  const copy = describeListResult("ok", SERVER);
-  assert.ok(copy.includes("raft agent login"), `expected login command in copy, got: ${copy}`);
-  assert.ok(copy.includes(SERVER), `expected serverUrl ${SERVER} interpolated, got: ${copy}`);
-  assert.ok(copy.includes("--agent"), `expected --agent placeholder in copy, got: ${copy}`);
+test("describeAgentListRetired names the exact login start step for the server", () => {
+  const { message, suggestedNextAction } = describeAgentListRetired("https://raft.example");
+  assert.match(message, /no longer signs in or lists agents/);
+  assert.match(suggestedNextAction, /^Run `raft agent login start --server https:\/\/raft\.example` \(no --agent\)/);
+  assert.match(suggestedNextAction, /raft agent login wait/);
+  assert.match(describeAgentListRetired(undefined).suggestedNextAction, /--server <serverUrl>/);
 });
 
-test("describeListResult: no_manageable_server points at credential authority recovery", () => {
-  const copy = describeListResult("no_manageable_server", SERVER);
-  assert.ok(copy.includes("issueAgentCredentials"), `expected issueAgentCredentials mention, got: ${copy}`);
-  assert.ok(
-    copy.includes("server owner") || copy.includes("admin"),
-    `expected owner/admin grant recovery hint, got: ${copy}`,
-  );
-});
+test("raft agent list --server sends no request (no device login) and fails with the login start step", async () => {
+  let requests = 0;
+  const server = createServer((_req, res) => { requests += 1; res.writeHead(500).end("{}"); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const serverUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  onTestFinished(() => new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve())));
 
-test("describeListResult: every reason returns non-empty copy (contract — CLI must always have a next step)", () => {
-  for (const reason of ["ok", "no_manageable_server", "no_agents_on_manageable_servers"] as const) {
-    const copy = describeListResult(reason, SERVER);
-    assert.ok(copy.length > 0, `reason=${reason} returned empty copy`);
+  const stderr: string[] = [];
+  const io: CliIo = {
+    stdout: { write: () => true },
+    stderr: { write: (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true; } },
+  };
+  const program = new Command();
+  program.exitOverride();
+  registerAgentListCommand(program.command("agent"), { io });
+  let error: unknown = null;
+  try {
+    await program.parseAsync(["agent", "list", "--server", serverUrl, "--client-name", "old-guide"], { from: "user" });
+  } catch (err) {
+    error = err;
   }
+  assert.ok(error, "the command fails");
+  assert.equal(requests, 0, "nothing is sent to the server");
+  assert.match(stderr.join(""), new RegExp(`raft agent login start --server ${serverUrl.replace(/[.]/g, "\\.")}`));
 });

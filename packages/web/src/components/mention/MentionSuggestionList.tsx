@@ -1,5 +1,6 @@
 import { Fragment, memo, useCallback } from "react";
 import type { MouseEvent, ReactNode } from "react";
+import { formatExternalProviderLabel } from "../message/externalIdentityPresentation";
 import { useIntl } from "react-intl";
 import {
   Badge,
@@ -55,7 +56,7 @@ export function MentionCandidateBody({
     : candidate.type === "agent"
       ? formatMessage({ id: "message.composer.actorType.agent" })
       : candidate.type === "external"
-        ? formatMessage({ id: "settings.slackBridge.providerBadge" })
+        ? formatExternalProviderLabel(candidate.externalProvider ?? "slack", formatMessage)
         : null;
 
   return (

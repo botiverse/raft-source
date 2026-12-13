@@ -1,0 +1,37 @@
+{
+  "formatVersion": 1,
+  "id": "remote_done_equal_frontier_removes",
+  "rule": "remote_done",
+  "title": "Done elsewhere through the row's latest activity: the row goes here",
+  "why": "Equal covers: nothing after what the Done covered (slock#11685 parity: latestActivitySeq equals the stored frontier).",
+  "status": "agreed",
+  "sources": {
+    "web": [
+      "packages/web/src/store/socketBridge.ts (applySyncConversation)",
+      "packages/web/src/store/inboxStore.ts (applyRemoteDone)"
+    ],
+    "app": [
+      "botiverse/mobile#4187 (another device's Done, aligned with web applyRemoteDone)"
+    ]
+  },
+  "given": {
+    "rows": [
+      {
+        "kind": "channel",
+        "latestActivitySeq": "41"
+      }
+    ]
+  },
+  "steps": [
+    {
+      "act": "syncConversation",
+      "done": {
+        "done": true,
+        "doneFrontierSeq": "41"
+      }
+    }
+  ],
+  "expect": {
+    "outcome": "removed"
+  }
+}

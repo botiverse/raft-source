@@ -21,7 +21,7 @@ type Server = typeof servers.$inferSelect;
 type Place = { kind: "built_in"; key: string } | { kind: "app"; key: string; app: { clientId: string; name: string; iconUrl: string | null; homepageUrl: string } };
 type Body = {
   places: Place[]; placesVersion: number; desktopPlaces: Place[];
-  mobilePlaces: Place[]; mobilePlacesVersion: number; placeableApps: Array<{ clientId: string }>;
+  mobilePlaces: Place[]; mobilePlacesVersion: number; mobileBarCount: number | null; placeableApps: Array<{ clientId: string }>;
   code?: string; error?: string;
 };
 type EmittedEvent = { room: string; event: string; payload: unknown };
@@ -53,13 +53,20 @@ function client(baseUrl: string, human: Human, server: Server) {
 const mobileKeys = (body: Pick<Body, "mobilePlaces">) => body.mobilePlaces.map((place) => place.key);
 const keys = (body: Body) => body.places.map((place) => place.key);
 
+/** Its homepage proven: its Log in with Raft returns to the homepage's (https) origin, so the homepage is its web entry. */
 async function installedApp(db: Database, owner: Human, publisher: Server, installOn: Server, name: string, homepageUrl: string | null) {
   const app = await createOAuthClient({
     serverId: publisher.id, createdByUserId: owner.id, clientId: `mobile-${randomUUID().slice(0, 8)}`, name, appType: "third_party_global",
-    allowedScopes: ["openid", "profile"], homepageUrl, returnUrl: null,
+    allowedScopes: ["openid", "profile"], homepageUrl,
+    returnUrl: homepageUrl?.startsWith("https://") ? new URL("/login/raft/callback", homepageUrl).toString() : null,
   });
   await db.insert(oauthClientInstalls).values({ clientId: app.client.id, serverId: installOn.id, installedByUserId: owner.id });
   return app.client.id;
+}
+
+/** The stored phone list's keys: `{ places, barCount }` since the bar count, a plain array before; null never saved. */
+function storedMobileKeys(raw: unknown): unknown {
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as { places: unknown }).places : raw ?? null;
 }
 
 async function stored(db: Database, server: Server, human: Human) {
@@ -67,7 +74,7 @@ async function stored(db: Database, server: Server, human: Human) {
     places: serverMembers.railPlaces, version: serverMembers.railPlacesVersion,
     mobilePlaces: serverMembers.mobileRailPlaces, mobileVersion: serverMembers.mobileRailPlacesVersion,
   }).from(serverMembers).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, human.id)));
-  return row;
+  return row && { ...row, mobilePlaces: storedMobileKeys(row.mobilePlaces) };
 }
 
 test("never saved: the mobile default order, then the usable Apps by name; nothing written, nothing taken from the desktop list", async ({ app, db, seed }) => {
@@ -282,6 +289,7 @@ test("a mobile write pushes mobile_places:updated, not rail_places:updated; a de
       serverId: server.id,
       mobilePlaces: ["search", "tasks", "chat", "activity", "artifacts", "members", "computers", "apps"].map((key) => ({ kind: "built_in", key })),
       mobilePlacesVersion: 1,
+      mobileBarCount: null,
     },
   }]);
   assert.deepEqual(named("rail_places:updated"), [], "older clients would read rail_places:updated as the desktop list");
@@ -318,4 +326,151 @@ test("a guest's mobile list has no Apps: none read, none accepted, stored ones d
   assert.deepEqual([refused.status, refused.body.code], [400, "rail_place_app_unavailable"]);
   assert.equal((await api.patch({ mobilePlaces: ["search", "tasks"], mobilePlacesVersion: 1 })).status, 200);
   assert.deepEqual((await stored(db, server, person))?.mobilePlaces, ["search", "tasks"], "a guest's save drops their Apps");
+});
+
+// `mobileBarCount` (#proj-mobile:#455, #456): how many of the phone-and-tablet list are in the phone's bottom
+// bar, stored with it in server_members.mobile_rail_places as `{ places, barCount }`, under its version.
+async function storedBarCount(db: Database, server: Server, human: Human) {
+  const [row] = await db.select({ raw: serverMembers.mobileRailPlaces, version: serverMembers.mobileRailPlacesVersion })
+    .from(serverMembers).where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, human.id)));
+  const raw = row?.raw;
+  const count = raw && typeof raw === "object" && !Array.isArray(raw) ? raw.barCount : null;
+  return row && { count, version: row.version, mobilePlaces: storedMobileKeys(raw) };
+}
+
+test("mobileBarCount is stored with the list as { places, barCount } once set, the plain key array (or null) while there is none; a row from before reads with no count and keeps its list", async ({ app, db, seed }) => {
+  const person = await seed.human();
+  const server = await seed.server({ owner: person });
+  const api = client(app.baseUrl, person, server);
+  const raw = async () => (await db.select({ raw: serverMembers.mobileRailPlaces }).from(serverMembers)
+    .where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id))))[0]?.raw;
+
+  // As an older server wrote it.
+  await db.update(serverMembers).set({ mobileRailPlaces: ["search", "tasks"], mobileRailPlacesVersion: 1 })
+    .where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id)));
+  const legacy = await api.get();
+  assert.deepEqual([mobileKeys(legacy).slice(0, 2), legacy.mobileBarCount, legacy.mobilePlacesVersion], [["search", "tasks"], null, 1]);
+
+  // The count alone: the stored list is kept, in the object shape now.
+  assert.equal((await api.patch({ mobileBarCount: 2, mobilePlacesVersion: 1 })).status, 200);
+  assert.deepEqual(await raw(), { places: ["search", "tasks"], barCount: 2 });
+  // The list alone: the stored count is kept.
+  assert.equal((await api.patch({ mobilePlaces: ["tasks"], mobilePlacesVersion: 2 })).status, 200);
+  assert.deepEqual(await raw(), { places: ["tasks"], barCount: 2 });
+  // Clearing the count goes back to the plain array, which a server from before the count reads too.
+  assert.equal((await api.patch({ mobileBarCount: null, mobilePlacesVersion: 3 })).status, 200);
+  assert.deepEqual(await raw(), ["tasks"]);
+  // A list write with no count stores the array.
+  assert.equal((await api.patch({ mobilePlaces: ["search", "chat"], mobilePlacesVersion: 4 })).status, 200);
+  assert.deepEqual(await raw(), ["search", "chat"]);
+  // A count on a list never saved keeps that: places null.
+  assert.equal((await api.patch({ mobilePlaces: null, mobileBarCount: 3, mobilePlacesVersion: 5 })).status, 200);
+  assert.deepEqual(await raw(), { places: null, barCount: 3 });
+  // A reset of the list resets the count: back to null, never saved.
+  assert.equal((await api.patch({ mobilePlaces: null, mobilePlacesVersion: 6 })).status, 200);
+  assert.equal(await raw(), null);
+  const reset = await api.get();
+  assert.deepEqual([mobileKeys(reset), reset.mobileBarCount, reset.mobilePlacesVersion], [MOBILE_DEFAULT, null, 7]);
+});
+
+test("mobileBarCount: null until saved; written alone or with the list, under the list's version; the read and the push carry it", async ({ app, db, seed }) => {
+  const events = installFakeIo(app.app);
+  const person = await seed.human();
+  const server = await seed.server({ owner: person });
+  const api = client(app.baseUrl, person, server);
+  assert.equal((await api.get()).mobileBarCount, null);
+
+  // Alone: the list stays as it is (never saved), the version moves.
+  const alone = await api.patch({ mobileBarCount: 3, mobilePlacesVersion: 0 });
+  assert.equal(alone.status, 200, JSON.stringify(alone.body));
+  assert.deepEqual([alone.body.mobileBarCount, alone.body.mobilePlacesVersion, mobileKeys(alone.body)], [3, 1, MOBILE_DEFAULT]);
+  assert.deepEqual(await storedBarCount(db, server, person), { count: 3, version: 1, mobilePlaces: null });
+  const pushed = events.filter((event) => event.event === "mobile_places:updated");
+  assert.equal(pushed.length, 1);
+  assert.deepEqual([pushed[0]!.room, (pushed[0]!.payload as Body).mobileBarCount, (pushed[0]!.payload as Body).mobilePlacesVersion], [`user:${person.id}`, 3, 1]);
+
+  // With the list, in one write: one version.
+  const both = await api.patch({ mobilePlaces: ["tasks", "chat"], mobileBarCount: 2, mobilePlacesVersion: 1 });
+  assert.equal(both.status, 200, JSON.stringify(both.body));
+  assert.deepEqual([both.body.mobileBarCount, both.body.mobilePlacesVersion, mobileKeys(both.body).slice(0, 2)], [2, 2, ["tasks", "chat"]]);
+  assert.deepEqual((await api.get()).mobileBarCount, 2);
+
+  // A list write without it keeps it; a desktop write doesn't touch it.
+  assert.equal((await api.patch({ mobilePlaces: ["chat", "tasks"], mobilePlacesVersion: 2 })).body.mobileBarCount, 2);
+  const desktop = await api.patch({ places: ["members"], placesVersion: 0 });
+  assert.deepEqual([desktop.body.mobileBarCount, desktop.body.mobilePlacesVersion], [2, 3]);
+});
+
+// The server holds the person's choice, not a device's bar size (#proj-mobile:#463): any whole number from 1 to
+// RAIL_PLACES_MAX (50, a sanity bound) is kept as sent; each phone shows at most its own bar of it.
+test("mobileBarCount: a whole number from 1 to 50, or null; null resets it, and so does a reset of the list unless the same write sets it", async ({ app, db, seed }) => {
+  const person = await seed.human();
+  const server = await seed.server({ owner: person });
+  const api = client(app.baseUrl, person, server);
+  for (const mobileBarCount of [0, 51, -1, 2.5, 4.5, "3", "5", true, [2], {}]) {
+    const refused = await api.patch({ mobileBarCount, mobilePlacesVersion: 0 });
+    assert.deepEqual([refused.status, refused.body.code], [400, "rail_places_invalid"], JSON.stringify(mobileBarCount));
+  }
+  const withList = await api.patch({ mobilePlaces: ["tasks"], mobileBarCount: 51, mobilePlacesVersion: 0 });
+  assert.deepEqual([withList.status, withList.body.code], [400, "rail_places_invalid"], "a bad count refuses the list with it");
+  assert.deepEqual(await storedBarCount(db, server, person), { count: null, version: 0, mobilePlaces: null }, "nothing written");
+
+  for (const [count, version] of [[1, 0], [50, 1], [6, 2], [4, 3], [5, 4]] as const) {
+    assert.equal((await api.patch({ mobileBarCount: count, mobilePlacesVersion: version })).body.mobileBarCount, count);
+  }
+  // A stored 5 reads back as 5, never as 4 or null, and a list write without a count keeps it.
+  assert.equal((await api.get()).mobileBarCount, 5);
+  assert.deepEqual(await storedBarCount(db, server, person), { count: 5, version: 5, mobilePlaces: null });
+  assert.equal((await api.patch({ mobilePlaces: ["tasks", "chat"], mobilePlacesVersion: 5 })).body.mobileBarCount, 5);
+  assert.equal((await api.get()).mobileBarCount, 5);
+
+  assert.equal((await api.patch({ mobileBarCount: null, mobilePlacesVersion: 6 })).body.mobileBarCount, null);
+  assert.equal((await api.patch({ mobilePlaces: ["search"], mobileBarCount: 2, mobilePlacesVersion: 7 })).body.mobileBarCount, 2);
+
+  const reset = await api.patch({ mobilePlaces: null, mobilePlacesVersion: 8 });
+  assert.deepEqual([reset.body.mobileBarCount, mobileKeys(reset.body)], [null, MOBILE_DEFAULT], "a reset of the list resets the count");
+  const resetWithCount = await api.patch({ mobilePlaces: null, mobileBarCount: 3, mobilePlacesVersion: 9 });
+  assert.deepEqual([resetWithCount.body.mobileBarCount, resetWithCount.body.mobilePlacesVersion], [3, 10], "unless the same write sets it");
+  assert.deepEqual(await storedBarCount(db, server, person), { count: 3, version: 10, mobilePlaces: null });
+});
+
+test("mobileBarCount: a stored 5 (as Android saves it) or 6 reads as stored on every read, nothing written back; one past the sanity bound reads as never saved", async ({ app, db, seed }) => {
+  const person = await seed.human();
+  const server = await seed.server({ owner: person });
+  const api = client(app.baseUrl, person, server);
+  const store = (barCount: number) => db.update(serverMembers).set({ mobileRailPlaces: { places: ["search", "tasks"], barCount }, mobileRailPlacesVersion: 1 })
+    .where(and(eq(serverMembers.serverId, server.id), eq(serverMembers.userId, person.id)));
+
+  await store(5);
+  const read = await api.get();
+  assert.deepEqual([read.mobileBarCount, mobileKeys(read).slice(0, 2), read.mobilePlacesVersion], [5, ["search", "tasks"], 1]);
+  assert.deepEqual(await storedBarCount(db, server, person), { count: 5, version: 1, mobilePlaces: ["search", "tasks"] }, "a read writes nothing");
+
+  await store(6);
+  assert.equal((await api.get()).mobileBarCount, 6);
+  await store(51);
+  assert.equal((await api.get()).mobileBarCount, null);
+});
+
+test("mobileBarCount: a stale or missing version is the mobile 409, which carries the count; nothing written", async ({ app, db, seed }) => {
+  const events = installFakeIo(app.app);
+  const person = await seed.human();
+  const server = await seed.server({ owner: person });
+  const api = client(app.baseUrl, person, server);
+  assert.equal((await api.patch({ mobilePlaces: ["search", "tasks"], mobileBarCount: 2, mobilePlacesVersion: 0 })).status, 200);
+  const pushedBefore = events.filter((event) => event.event === "mobile_places:updated").length;
+
+  for (const body of [
+    { mobileBarCount: 3 },
+    { mobileBarCount: 3, mobilePlacesVersion: 0 },
+    { mobileBarCount: 3, mobilePlacesVersion: 7 },
+    { mobileBarCount: 3, mobilePlaces: ["chat"], mobilePlacesVersion: 0 },
+  ]) {
+    const stale = await api.patch(body);
+    assert.equal(stale.status, 409, JSON.stringify(body));
+    assert.equal(stale.body.code, "MOBILE_PLACES_VERSION_CONFLICT");
+    assert.deepEqual([stale.body.mobilePlacesVersion, stale.body.mobileBarCount, mobileKeys(stale.body).slice(0, 2)], [1, 2, ["search", "tasks"]], JSON.stringify(body));
+  }
+  assert.deepEqual(await storedBarCount(db, server, person), { count: 2, version: 1, mobilePlaces: ["search", "tasks"] });
+  assert.equal(events.filter((event) => event.event === "mobile_places:updated").length, pushedBefore, "a refused write pushes nothing");
 });

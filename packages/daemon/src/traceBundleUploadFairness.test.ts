@@ -306,7 +306,8 @@ test("a pass that uploaded nothing does not schedule a catch-up (#9105 review)",
     const passes = trackPasses(uploader as never);
     uploader.start();
     fire(0);
-    await waitFor(() => attempts >= 4, "the pass to try its 4 files");
+    // #431: the pass packs its 4 small files into one bundle: one upload attempt.
+    await waitFor(() => attempts >= 1, "the pass to try its bundle");
     await waitFor(() => passes.finished() >= 1, "the failing pass to finish");
     assert.equal((await receipts(machineDir)).length, 0);
     assert.equal(pending.some((entry) => entry.ms === 15_000), false, "a failing pass must not speed up retries");

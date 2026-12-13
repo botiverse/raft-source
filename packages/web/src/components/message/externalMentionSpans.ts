@@ -1,8 +1,9 @@
-// Where a Slack-bridged message's body names a Slack member picked in Slack.
+// Where a message's body names an IM (Slack/Feishu) member.
 //
-// The server puts `externalMentionSpans` on a Slack-bridged message row (and
-// on no other): the label the bridge wrote for each picked member (for
-// example `+slack:tygg` or `+slack:"Bob Smith"`), where it wrote it in
+// The server puts `externalMentionSpans` on a bridged message row for each
+// member picked in the IM, and on a Raft member's or agent's row for each
+// `@名字` / `@名字（Slack）` that reached an IM member at send: the label as
+// written (for example `+slack:tygg`, `@tygg`, `@Bob Smith（飞书）`), where it is in
 // `content` (JS string indices, UTF-16 code units, end exclusive) and the
 // member's projection id. The body shows a chip for the member there, and only
 // there: text that merely reads the same elsewhere (typed by hand, or a second

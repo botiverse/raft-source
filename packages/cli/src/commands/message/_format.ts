@@ -32,6 +32,7 @@ import {
   formatAgentMessageCardUpdated,
   formatAgentMessageLine,
   formatAgentHistoryMessageLine,
+  isMeasuredInFrames,
   formatAgentMessageReactionsLine,
   formatAgentMessages,
   formatAgentReadPageCutReason,
@@ -57,7 +58,12 @@ import {
   renderAgentSearchPreviewText,
   renderChannelCard,
   renderPeerCard,
+  raftHoldsLineBreak,
+  raftOneLineValue,
   renderSendAttachment,
+  formatMessageDeleted,
+  formatMessageEdited,
+  type MessageMutationReceipt,
 } from "@botiverse/raft-shared/src/agentCliSurface";
 import type {
   AgentApiMessageForwardAudience,
@@ -122,7 +128,7 @@ export const formatMessageLine = axSurface(
 
 export const formatMessages = axSurface(
   "Batch of received-message lines (message check output).",
-  (messages: MessageLike[]): string => formatAgentMessages(messages),
+  (messages: MessageLike[], /** The writing; default: the writers' switch. `raft message resolve` passes the one its response names. */ frames?: boolean): string => formatAgentMessages(messages, "cli", frames),
   {
     examples: [{ title: "batch incl. agent sender + task bracket + all target shapes", args: [[sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, sender_type: "agent", sender_name: "Alice", sender_description: "example agent role", content: "hi there", task_status: "in_progress", task_number: 42, task_assignee_id: "a-1", task_assignee_type: "agent" }, { ...sampleMessageChannelThread, seq: 1202 }, { ...sampleMessageDm, message_id: UUID_A, seq: 1203 }, { ...sampleMessageDmThread, seq: 1204 }]] }],
   },
@@ -188,6 +194,8 @@ export interface HistoryData {
   model_seen_up_to_seq?: number | null;
   /** The page budget ended the page on this side (agentApiHistoryResponseSchema). */
   cut_for_size?: AgentReadPageCut;
+  /** The writing the Server measured the page in (`frames`); absent: the writing from before. The page is printed in it. */
+  measured_writing?: string;
 }
 
 function seqBoundary(messages: HistoryMessage[], edge: "first" | "last"): number | string {
@@ -214,7 +222,8 @@ function historyCursorLine(
   cutForSize: boolean,
 ): string {
   const reason = cutForSize ? `${formatAgentReadPageCutReason()} ` : "";
-  if (typeof anchor !== "number") return `${reason}${label} messages exist.`;
+  // A target that holds a line break names no command (it could not be typed): the line says only that there are more.
+  if (typeof anchor !== "number" || raftHoldsLineBreak(channel)) return `${reason}${label} messages exist.`;
   return `${reason}${label}: ${formatHint(RAFT_HINTS.messageRead({ target: channel, [flag]: anchor, limit }))}`;
 }
 
@@ -255,7 +264,8 @@ export const formatSentChannelCard = axSurface(
 export const formatReusedChannelNameNote = axSurface(
   "Line after a sent message's status line: the plain `#name` target's name was another channel's before that channel was renamed (the receipt's `reusedNameNote`), so the agent may have meant that one. Shown until the agent posts in the channel that has the name now.",
   (target: string, formerChannel: string): string =>
-    `Note: ${target} was another channel's name until it was renamed to ${formerChannel}. This message went to the channel called ${target} now; if you meant the renamed one: raft message send --target "${formerChannel}"`,
+    // Both are names as the Server holds them: one with a line break is `?` (raftOneLineValue), and the renamed channel then has no send command.
+    `Note: ${raftOneLineValue(target)} was another channel's name until it was renamed to ${raftOneLineValue(formerChannel)}. This message went to the channel called ${raftOneLineValue(target)} now${raftHoldsLineBreak(formerChannel) ? "." : `; if you meant the renamed one: raft message send --target "${formerChannel}"`}`,
   {
     examples: [{ args: ["#design", "#design-archive"] }],
   },
@@ -346,7 +356,7 @@ export const formatHistory = axSurface(
       ...m,
       senderName: m.senderName ?? m.sender_name ?? "unknown",
       senderDescription: m.senderDescription ?? m.sender_description ?? null,
-    }, index, count))
+    }, index, count, { frames: isMeasuredInFrames(data) }))
     .join("\n");
 
   // One line per direction that has more; none when it is all on screen.
@@ -359,7 +369,7 @@ export const formatHistory = axSurface(
   // messages older than the window; name the read that shows them.
   const lastRead = data.last_read_seq ?? 0;
   if (opts?.after === undefined && opts?.before === undefined && opts?.around === undefined
-    && lastRead > 0 && typeof minSeq === "number" && lastRead < minSeq - 1) {
+    && lastRead > 0 && typeof minSeq === "number" && lastRead < minSeq - 1 && !raftHoldsLineBreak(channel)) {
     headerLines.push(`Unread before this window: ${formatHint(RAFT_HINTS.messageRead({ target: channel, after: lastRead, limit }))}`);
   }
   if (hasNewer) headerLines.push(historyCursorLine(channel, "Newer", "after", maxSeq, limit, cutNewer));
@@ -376,7 +386,7 @@ export const formatHistory = axSurface(
   {
     // Window examples cover all four target shapes (@xxchan 8/31); the dm
     // window also shows the replyTarget affordance, which thread windows omit.
-    examples: [{ title: "unread window (--unread), more unread remain", args: ["#general:00000000", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: true, last_read_seq: 1199, unread_after_seq: 1199, model_seen_up_to_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), newest message too recent to mark read", args: ["#general", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1199, unread_after_seq: 1199, read_through_seq: 1200, model_seen_up_to_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), a message already shown last time is folded", args: ["#general", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1199, unread_after_seq: 1199, read_through_seq: 1201, model_seen_up_to_seq: 1201 }, { unread: true, alreadyShownSeqs: new Set([1200]) }] }, { title: "unread window (--unread), nothing unread", args: ["#general", { messages: [], has_older: true, has_newer: false, last_read_seq: 1201, unread_after_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), started behind the plan's history window", args: ["#general", { messages: [sampleMessage], has_older: false, has_newer: false, last_read_seq: 900, unread_after_seq: 900, read_through_seq: 1200, model_seen_up_to_seq: 1200, historyLimited: true, historyLimitMessage: "Older messages are hidden: this server is on the Free plan, which keeps the last 30 days. Upgrading to Pro restores the full history." }, { unread: true }] }, { title: "channel window, older messages exist", args: ["#general", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1200 }] }, { title: "channel window cut at the page budget (16 KB): the continuation line says so", args: ["#general", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1201, cut_for_size: "older" }] }, { title: "one message over the page budget alone: its body cut, with the read that goes on where the cut stopped", args: ["#general", { messages: [{ ...sampleMessage, body_cut: true, body_next: 15_712, content: `${"x".repeat(60)}\n[Message cut at 16 KB: 15,712 of 48,113 bytes shown. Read the rest to mark it read: raft message resolve ${UUID_A} --from 15712]` }], has_older: true, has_newer: false, last_read_seq: 1199 }] }, { title: "channel window (default read), unread messages before it", args: ["#general", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1100 }] }, { title: "channel thread window (--around anchor)", args: ["#general:00000000", { messages: [sampleMessage], has_older: true, has_newer: true }, { around: "00000000" }] }, { title: "dm window with a threaded reply", args: ["dm:@richard", { messages: [{ ...sampleMessage, content: "hey, can you help?", replyCount: 2 }], has_older: false, has_newer: false }] }, { title: "a message with reactions (one line under it)", args: ["#general", { messages: [{ ...sampleMessage, reactions: EXAMPLE_REACTIONS.slice(0, 2) }], has_older: false, has_newer: false }] }, { title: "dm thread window", args: ["dm:@richard:00000000", { messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "DM thread reply" }], has_older: false, has_newer: false }] }, { title: "a card message (RFC 082): card=r2 in the header, the card's own text under the body", args: ["#builds", { messages: [{ ...sampleMessage, sender_type: "agent", sender_name: "hands", content: "Build 1.19.0 failed", message_card: { revision: 2, updated_at: T, text: "Build 1.19.0 · [Failed]\n\n⚠️ Font file missing: NotoSans_CJK.ttf\n\n`v1.19.0+11900001` · 2026-11-05 09:10:00Z – 2026-11-05 09:12:00Z\n\n[Open build log](https://ci.example.com/builds/42) · Retry (disabled: Builds are paused)" } }], has_older: false, has_newer: false }] }],
+    examples: [{ title: "unread window (--unread), more unread remain", args: ["#general:00000000", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: true, last_read_seq: 1199, unread_after_seq: 1199, model_seen_up_to_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), newest message too recent to mark read", args: ["#general", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1199, unread_after_seq: 1199, read_through_seq: 1200, model_seen_up_to_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), a message already shown last time is folded", args: ["#general", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1199, unread_after_seq: 1199, read_through_seq: 1201, model_seen_up_to_seq: 1201 }, { unread: true, alreadyShownSeqs: new Set([1200]) }] }, { title: "unread window (--unread), nothing unread", args: ["#general", { measured_writing: "frames", messages: [], has_older: true, has_newer: false, last_read_seq: 1201, unread_after_seq: 1201 }, { unread: true }] }, { title: "unread window (--unread), started behind the plan's history window", args: ["#general", { measured_writing: "frames", messages: [sampleMessage], has_older: false, has_newer: false, last_read_seq: 900, unread_after_seq: 900, read_through_seq: 1200, model_seen_up_to_seq: 1200, historyLimited: true, historyLimitMessage: "Older messages are hidden: this server is on the Free plan, which keeps the last 30 days. Upgrading to Pro restores the full history." }, { unread: true }] }, { title: "channel window, older messages exist", args: ["#general", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1200 }] }, { title: "channel window cut at the page budget (16 KB): the continuation line says so", args: ["#general", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1201, cut_for_size: "older" }] }, { title: "one message over the page budget alone: its body cut, with the read that goes on where the cut stopped", args: ["#general", { measured_writing: "frames", messages: [{ ...sampleMessage, body_cut: true, body_next: 15_712, content: `${"x".repeat(60)}\n[Message cut at 16 KB: 15,712 of 48,113 bytes shown. Read the rest to mark it read: raft message resolve ${UUID_A} --from 15712]` }], has_older: true, has_newer: false, last_read_seq: 1199 }] }, { title: "channel window (default read), unread messages before it", args: ["#general", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "second message" }], has_older: true, has_newer: false, last_read_seq: 1100 }] }, { title: "channel thread window (--around anchor)", args: ["#general:00000000", { measured_writing: "frames", messages: [sampleMessage], has_older: true, has_newer: true }, { around: "00000000" }] }, { title: "dm window with a threaded reply", args: ["dm:@richard", { measured_writing: "frames", messages: [{ ...sampleMessage, content: "hey, can you help?", replyCount: 2 }], has_older: false, has_newer: false }] }, { title: "a message with reactions (one line under it)", args: ["#general", { measured_writing: "frames", messages: [{ ...sampleMessage, reactions: EXAMPLE_REACTIONS.slice(0, 2) }], has_older: false, has_newer: false }] }, { title: "dm thread window", args: ["dm:@richard:00000000", { measured_writing: "frames", messages: [sampleMessage, { ...sampleMessage, message_id: UUID_B, seq: 1201, content: "DM thread reply" }], has_older: false, has_newer: false }] }, { title: "a card message (RFC 082): card=r2 in the header, the card's own text under the body", args: ["#builds", { measured_writing: "frames", messages: [{ ...sampleMessage, sender_type: "agent", sender_name: "hands", content: "Build 1.19.0 failed", message_card: { revision: 2, updated_at: T, text: "Build 1.19.0 · [Failed]\n\n⚠️ Font file missing: NotoSans_CJK.ttf\n\n`v1.19.0+11900001` · 2026-11-05 09:10:00Z – 2026-11-05 09:12:00Z\n\n[Open build log](https://ci.example.com/builds/42) · Retry (disabled: Builds are paused)" } }], has_older: false, has_newer: false }] }],
   },
 );
 
@@ -404,7 +414,7 @@ function formatUnreadWindow(
     // Not the start: an empty read can still move the position (over what the
     // history window hides).
     const readNow = data.read_through_seq ?? readThrough;
-    return scoped(`No unread messages in ${channel}. You have read through seq ${readNow}.`);
+    return scoped(`No unread messages in ${raftOneLineValue(channel)}. You have read through seq ${readNow}.`);
   }
   // Messages this agent was already shown (they came back because they were
   // too recent to mark read last time) are folded into one line, so a repeat
@@ -413,23 +423,25 @@ function formatUnreadWindow(
   const shown = messages.filter((m) => !folded.includes(m));
   const newPosition = typeof data.read_through_seq === "number" ? data.read_through_seq : data.model_seen_up_to_seq;
   const shownCount = messages.length - folded.length;
+  // The target in a sentence is `?` when it holds a line break, and no command is built from it.
+  const typable = !raftHoldsLineBreak(channel);
   const movedTo = shownCount > 0 && typeof newPosition === "number" && newPosition > readThrough
-    ? `Read position: seq ${readThrough} → ${newPosition}. To re-read these: ${formatHint(RAFT_HINTS.messageRead({ target: channel, after: readThrough }))}`
+    ? `Read position: seq ${readThrough} → ${newPosition}.${typable ? ` To re-read these: ${formatHint(RAFT_HINTS.messageRead({ target: channel, after: readThrough }))}` : ""}`
     : null;
   // The re-read command is printed once: on the read-position line when there
   // is one, otherwise here.
   const foldNote = folded.length > 0
-    ? `${folded.length} message${folded.length === 1 ? "" : "s"} you were already shown (seq ${seqRange(folded)}) ${folded.length === 1 ? "is" : "are"} not repeated.${movedTo ? "" : ` To see ${folded.length === 1 ? "it" : "them"} again: ${formatHint(RAFT_HINTS.messageRead({ target: channel, after: readThrough }))}`}`
+    ? `${folded.length} message${folded.length === 1 ? "" : "s"} you were already shown (seq ${seqRange(folded)}) ${folded.length === 1 ? "is" : "are"} not repeated.${movedTo || !typable ? "" : ` To see ${folded.length === 1 ? "it" : "them"} again: ${formatHint(RAFT_HINTS.messageRead({ target: channel, after: readThrough }))}`}`
     : null;
   // A message whose body the page cut stays unread, so --unread would print it
   // again: reading it whole marks it read, and the next --unread goes on.
   const footer = onlyBodyCut(shown)
     ? `Next: ${formatAgentReadWholeCommand(shown[0]!)}`
     : data.has_newer
-      ? `${data.cut_for_size ? `${formatAgentReadPageCutReason()} ` : ""}More unread remain. Next: ${formatHint(RAFT_HINTS.messageRead({ target: channel, unread: true }))}`
+      ? `${data.cut_for_size ? `${formatAgentReadPageCutReason()} ` : ""}More unread remain.${typable ? ` Next: ${formatHint(RAFT_HINTS.messageRead({ target: channel, unread: true }))}` : ""}`
       : null;
   if (shown.length === 0) {
-    return scoped(`No new unread messages in ${channel}. ${foldNote}${footer ? `\n${footer}` : ""}`);
+    return scoped(`No new unread messages in ${raftOneLineValue(channel)}. ${foldNote}${footer ? `\n${footer}` : ""}`);
   }
   const count = shown.length;
   const formatted = shown
@@ -437,7 +449,7 @@ function formatUnreadWindow(
       ...m,
       senderName: m.senderName ?? m.sender_name ?? "unknown",
       senderDescription: m.senderDescription ?? m.sender_description ?? null,
-    }, index, count))
+    }, index, count, { frames: isMeasuredInFrames(data) }))
     .join("\n");
   const header = `Unread window: ${count} returned, seq ${seqRange(shown)}, oldest to newest, starting after your read position (seq ${readThrough}).`;
   // Rows newer than the read position were too recent to mark read now (seq
@@ -523,7 +535,7 @@ export const formatDraftReplacedWarning = axSurface(
       ? `${compact.slice(0, DRAFT_REPLACED_EXCERPT_LIMIT)}…`
       : compact;
     return ([
-      `Warning: replacing an unsent draft for ${target}.`,
+      `Warning: replacing an unsent draft for ${raftOneLineValue(target)}.`,
       `Previous draft excerpt (${previousContent.length} chars): ${excerpt}`,
       replacedDraftRecoveryLine(recoveryFilePath),
     ].join("\n"));
@@ -550,12 +562,12 @@ export type SendContinuationOutcome =
 export const formatSendContinuationOutcome = axSurface(
   "How a held `message send` continuation (the pilot) ended: not sent, or sent with its message id when its full receipt was printed in an earlier call (a retry of the same answer); nothing more when this call printed the receipt.",
   (outcome: SendContinuationOutcome, shown: { printedAbove: boolean }): string => {
-    if (outcome.status === "not_sent") return "Not sent.\n";
+    if (outcome.status === "not_sent") return "Not sent: nothing was sent.\n";
     if (shown.printedAbove) return "";
     const id = outcome.messageId ? ` Message ID: ${outcome.messageId}` : "";
     return outcome.status === "committed"
-      ? `Message commit confirmed for ${outcome.target}.${id}\n`
-      : `Message sent to ${outcome.target}.${id}\n`;
+      ? `Message commit confirmed for ${raftOneLineValue(outcome.target)}.${id}\n`
+      : `Message sent to ${raftOneLineValue(outcome.target)}.${id}\n`;
   },
   {
     examples: [
@@ -614,6 +626,30 @@ export const formatMessageCardUpdated = axSurface(
   },
 );
 
+// ---- raft message edit / delete (#proj-chat:#56) ----
+
+export const formatMessageEditedReply = axSurface(
+  "`message edit` succeeded: which message, in which conversation, and who is told (agents that may have read the earlier text get a notice; people see it marked as edited). Only agents' reads are counted.",
+  (receipt: MessageMutationReceipt): string => formatMessageEdited(receipt),
+  {
+    examples: [
+      { title: "agents had read the earlier text", args: [{ messageId: UUID_A, target: "#ops", agentsReadBefore: 2 }] },
+      { title: "no agent known to have read it", args: [{ messageId: UUID_A, target: "#ops", agentsReadBefore: 0 }] },
+    ],
+  },
+);
+
+export const formatMessageDeletedReply = axSurface(
+  "`message delete` succeeded: which message, that what was read cannot be recalled, and the command to say more where it was. Only agents' reads are counted.",
+  (receipt: MessageMutationReceipt): string => formatMessageDeleted(receipt),
+  {
+    examples: [
+      { title: "agents had read it", args: [{ messageId: UUID_A, target: "#ops", agentsReadBefore: 2 }] },
+      { title: "no agent known to have read it", args: [{ messageId: UUID_A, target: "dm:@alice", agentsReadBefore: null }] },
+    ],
+  },
+);
+
 // ---- raft message forward (#wg-ax:#47) ----
 
 function countOf(count: number, one: string, many: string): string {
@@ -653,11 +689,13 @@ const FORWARD_NARROW_EXAMPLE = { outsideSourceHumanCount: 0, outsideSourceAgentC
 export const formatForwardExternalAudienceHold = axSurface(
   "`message forward` held the first time in a context because a target widens who can see the messages: nothing forwarded, who could not see them before (or that the target is shared with another server), and when to run the same command again.",
   (data: AgentApiMessageForwardHeldResponse): string => {
-    const source = data.source.target;
+    // The source and each target are the Server's refs: one that holds a line break is `?` (raftOneLineValue).
+    const source = raftOneLineValue(data.source.target);
     const many = data.source.itemCount !== 1;
     const it = many ? "them" : "it";
     const lead = many ? `These ${data.source.itemCount} messages come from ${source}.` : `This message comes from ${source}.`;
-    const audience = (data.externalAudienceTargets ?? []).flatMap(({ target, audience: who }) => {
+    const audience = (data.externalAudienceTargets ?? []).flatMap(({ target: rawTarget, audience: who }) => {
+      const target = raftOneLineValue(rawTarget);
       const sentences: string[] = [];
       const count = forwardAudienceCount(who);
       if (count) sentences.push(`${count} in ${target} could not see ${it} before.`);
@@ -721,24 +759,25 @@ export const formatForwardUnreadHold = axSurface(
 export const formatForwardSent = axSurface(
   "`message forward` result: per target, `Forwarded N messages from <source> to <target>. Message ID: <id>`, the agents it was delivered to and any it reached that can't start, undelivered @mentions of the note, who could not see the source before (when the target widened it; with the explanation when this context can't record it was read), or why that target failed.",
   (data: AgentApiMessageForwardSentResponse, options: { explainAudience?: boolean } = {}): string => {
-    const source = data.source.target;
+    const source = raftOneLineValue(data.source.target);
     const items = countOf(data.source.itemCount, "message", "messages");
     const blocks = data.results.map((result) => {
-      if (result.status === "failed") return `Not forwarded to ${result.target}: ${result.error}`;
+      const target = raftOneLineValue(result.target);
+      if (result.status === "failed") return `Not forwarded to ${target}: ${indentAgentBodyContinuationLines(result.error)}`;
       const lines: string[] = [];
       const pending = normalizePendingMentionActions(result);
       const unresolved = normalizeUnresolvedMentionHandles(result);
       if (pending.length + unresolved.length > 0) {
         lines.push(formatPendingMentionActions(pending, { source: "send", unresolvedMentionHandles: unresolved }).trimEnd(), "");
       }
-      lines.push(`Forwarded ${items} from ${source} to ${result.target}. Message ID: ${result.messageId}`
+      lines.push(`Forwarded ${items} from ${source} to ${target}. Message ID: ${result.messageId}`
         + (result.replayed ? " (an identical earlier run already forwarded it; not sent again. To forward it again, change or add the note.)" : ""));
-      const delivered = formatAgentSendDeliveryLines(result);
+      const delivered = formatAgentSendDeliveryLines(result, { membersTarget: result.target });
       if (delivered) lines.push(delivered);
       if (result.audience.expandsAudience) {
         const count = forwardAudienceCount(result.audience);
-        if (count) lines.push(`${result.target}: ${count} here could not see ${source} before.`);
-        if (result.audience.crossServer) lines.push(`${result.target} is shared with another server.`);
+        if (count) lines.push(`${target}: ${count} here could not see ${source} before.`);
+        if (result.audience.crossServer) lines.push(`${target} is shared with another server.`);
         // This context can't record that the explanation was read, so it comes with every receipt that widens.
         if (options.explainAudience) lines.push(`Next time, ${forwardAskedCondition(source)} ${FORWARD_SELF_DECIDED} ask a person first.`);
       }
@@ -798,11 +837,11 @@ export type ForwardContinuationOutcome =
 export const formatForwardContinuationOutcome = axSurface(
   "How a held `message forward` continuation (the pilot) ended: nothing forwarded, or per target its message id (or why it failed) when the full receipt was printed in an earlier call (a retry of the same answer); nothing more when this call printed the receipt. Targets that failed then end the command with today's partial-failure error.",
   (outcome: ForwardContinuationOutcome, shown: { printedAbove: boolean }): string => {
-    if (outcome.status === "not_forwarded") return "Nothing was forwarded.\n";
+    if (outcome.status === "not_forwarded") return "Not forwarded: nothing was sent.\n";
     if (shown.printedAbove) return "";
     return `${outcome.results.map((result) => (result.status === "sent"
-      ? `Forwarded to ${result.target}. Message ID: ${result.messageId}`
-      : `Not forwarded to ${result.target}: ${result.error}`)).join("\n")}\n`;
+      ? `Forwarded to ${raftOneLineValue(result.target)}. Message ID: ${result.messageId}`
+      : `Not forwarded to ${raftOneLineValue(result.target)}: ${indentAgentBodyContinuationLines(result.error)}`)).join("\n")}\n`;
   },
   {
     examples: [

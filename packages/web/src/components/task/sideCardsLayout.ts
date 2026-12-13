@@ -66,6 +66,11 @@ export interface SideCardState {
   onCollapsedChange: (collapsed: boolean) => void;
   /** On screen, not behind another section's tab (one at a time); absent: shown. */
   shown?: boolean;
+  /**
+   * In a workspace tab (#proj-workspace:#487): its head is today's without its title, fold, Expand, Close and the
+   * column's moves (the tab says what it is and has Maximize and Close); a head with nothing left isn't drawn.
+   */
+  inTab?: boolean;
 }
 
 export const SideCardContext = createContext<SideCardState | null>(null);

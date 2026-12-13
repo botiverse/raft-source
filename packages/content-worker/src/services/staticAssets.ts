@@ -1,14 +1,14 @@
 /**
  * Fixed build-time assets served on each Artifact's own content origin under
  * `/_raft/static/` (#proj-workspace:#418): the pinned `pdf.js` viewer bundle
- * (`/_raft/static/pdfjs@<version>/…`) and Raft's Markdown fonts
+ * (`/_raft/static/pdfjs@<version>-legacy/…`) and Raft's Markdown fonts
  * (`/_raft/static/fonts/<sha256_16>/<file>`).
  *
  * Like Porthole's `/__porthole/lib/` (P079), these files carry zero user or
  * Artifact bytes and are identical for every visitor: they ask for no ticket,
  * touch neither D1 nor Raft's `authorize` nor R2, and answer `public,
  * max-age=31536000, immutable` so browsers and iOS/macOS WebViews reuse them
- * across frame reopens instead of re-downloading ~1.7 MB of `pdf.js` under each
+ * across frame reopens instead of re-downloading ~1.8 MB of `pdf.js` under each
  * one-time ticket's sealed `/__porthole/f/<sealed>/` prefix.
  *
  * Non-script files carry `default-src 'none'; sandbox` (Porthole P081); `.mjs`
@@ -130,7 +130,7 @@ export function serveStaticContentAsset(request: Request): Response {
 }
 
 /**
- * Opens the Artifact's own `/_raft/static/pdfjs@<version>/` and
+ * Opens the Artifact's own `/_raft/static/pdfjs@<version>-legacy/` and
  * `/_raft/static/fonts/` prefixes on served file-set documents (those whose
  * Porthole CSP opens `${origin}/__porthole/f/`), uniformly across HTML,
  * Markdown, and PDF viewer pages so every framed kind shares one policy shape

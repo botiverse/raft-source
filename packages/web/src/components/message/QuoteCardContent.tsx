@@ -1,4 +1,5 @@
 import { useCallback, useMemo } from "react";
+import { MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
 import type { ParsedRaftPermalink } from "@botiverse/raft-shared";
 import { useIntl } from "react-intl";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
@@ -6,10 +7,12 @@ import type { useAgentStore } from "../../store/agentStore";
 import type { useAuthStore } from "../../store/authStore";
 import type { useChannelStore } from "../../store/channelStore";
 import type { Message } from "../../store/messageStore";
+import { useServerFeatureFlag } from "../../store/serverFeatureFlags";
 import type { useServerStore } from "../../store/serverStore";
 import { resolveMessageSenderMemberFromList } from "../../utils/messageSenderMember";
 import QuotedMessageCard from "../ui/cards/QuotedMessageCard";
 import { delegatedByOf, isRetractedMessage } from "./delegatedMessage";
+import { formatDeletedNotice } from "./messageMutation";
 import { buildQuotedMessageAttachmentLabel } from "./quotedMessagePermalink";
 import { useLoungeTitleForChannel } from "../agent/agentLounge";
 
@@ -38,6 +41,7 @@ export function QuoteCardContent({
   const member = resolveMessageSenderMemberFromList(target, members, currentUser) ?? null;
   const attachmentLabel = buildQuotedMessageAttachmentLabel(target.attachments, formatMessage);
   const isArchived = channelArchived || (channel ? !!channel.archivedAt : false);
+  const mutationsOn = useServerFeatureFlag(MESSAGE_EDIT_DELETE_FEATURE_FLAG_KEY, { prefetch: false }).enabled;
 
   const delegatedByRaw = (target as { delegatedBy?: unknown }).delegatedBy;
   const delegatedByLabel = useMemo(() => {
@@ -93,10 +97,12 @@ export function QuoteCardContent({
       content={target.content}
       attachments={quoteAttachments}
       onClick={handleOpenQuote}
-      // RFC 077: a retracted message is quoted as one muted line, like an
-      // unavailable one, never with its old words.
+      // RFC 077: a deleted message is quoted as one muted line, like an
+      // unavailable one, never with its old words; worded as its row is (2h).
       unavailable={isRetractedMessage(target)}
-      unavailableText={formatMessage({ id: "message.delegated.retracted" })}
+      unavailableText={formatDeletedNotice(formatMessage, target, {
+        viewerId: currentUser?.id, senderName: quoteAuthor.name, mutationsOn,
+      }) ?? undefined}
     />
   );
 }

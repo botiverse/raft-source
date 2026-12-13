@@ -24,12 +24,20 @@
 // - Every other lifecycle call goes to whichever host owns the agent now.
 
 import { getRuntimeDisplayName, redactDiagnosticText } from "@botiverse/raft-shared";
-import type { AgentSideAskOutcome, AgentSideAskRequest } from "@botiverse/raft-shared";
+import type {
+  AgentCodexRealtimeStartRequest,
+  AgentCodexRealtimeStopRequest,
+  AgentSideAskOutcome,
+  AgentSideAskRequest,
+} from "@botiverse/raft-shared";
+import type { CodexRealtimeStartResponse } from "./oarCodexRealtime";
 import type {
   AgentConfig,
   AgentInboxAppItem,
   AgentMessage,
+  AgentRetryTurnFrame,
   AgentServerFeatures,
+  AgentStartActiveWorkbench,
   AgentStartNotSpawnedReason,
   AgentStartOpenTasks,
   AgentSubagentInterruptOutcome,
@@ -48,6 +56,7 @@ import { classifyRuntimeStartupConfigFailure } from "../spawnFailureClassificati
 import { OarOnlyStartError, RuntimeExecutableNotFoundError, RuntimeInstallationSetupError, installationSetupUserMessage, spawnFailureCodeOf } from "../spawnFailureErrors";
 import type {
   AgentDeliveryContext,
+  AgentFailedTurnRetryOutcome,
   AgentIdleNoticeDelivery,
   AgentIdleNoticeFacts,
   AgentLifecycleHost,
@@ -56,6 +65,7 @@ import type {
   LegacyAgentHost,
 } from "./agentLifecycleHost";
 import type { OarAgentHost, OarStartOutcome } from "./oarAgentHost";
+import { describeOarRuntimeFailure, oarRuntimeFailureFields } from "./oarRuntimeFailure";
 import type { PendingServerWake } from "../serverStartLedgerService";
 
 export interface AgentHostRouterDeps {
@@ -66,6 +76,12 @@ export interface AgentHostRouterDeps {
   settleNotSpawned(agentId: string, launchId: string, reason: AgentStartNotSpawnedReason): void;
   /** #wg-rbac:#27: revoke, once, the runner credential of a start no host ran (unless a process holds it). */
   releaseUnusedCredential(agentId: string, config: AgentConfig, launchId: string | null): void;
+  /**
+   * RFC 071: restore a recovery grant spent at OAR's start gate when that exact
+   * launch hands back to the legacy host without starting (never when refused
+   * or stopped).
+   */
+  restoreRecoveryGrant?(grant: RecoveryGrant | null | undefined): void;
   /**
    * Task #1103: the server wake parked for an agent (serverStartLedgerService.ts).
    * Any start settles it: the legacy host takes it in its own `startAgent`;
@@ -142,11 +158,13 @@ export class AgentHostRouter implements AgentLifecycleHost {
     recoveryGrant: RecoveryGrant | null = null,
     claimedConnectionEpochId: string | null = null,
     openTasks?: AgentStartOpenTasks,
+    activeWorkbench?: AgentStartActiveWorkbench,
   ): Promise<AgentStartOutcome> {
     const request: AgentStartRequest = {
       agentId, config, wakeMessage, unreadSummary, resumePrompt, launchId, wakeMessageTransient,
       resumeMessages, startDispatchId, traceParent, catchupBatchId, recoveryGrant, claimedConnectionEpochId,
       ...(openTasks ? { openTasks } : {}),
+      ...(activeWorkbench ? { activeWorkbench } : {}),
     };
     const oarOnly = tryGetDriver(config.runtime || "claude")?.oarOnly === true;
     const requested = config.runtimeHost === "oar" || oarOnly ? "oar" : "legacy";
@@ -195,13 +213,27 @@ export class AgentHostRouter implements AgentLifecycleHost {
     if (outcome.cause instanceof RuntimeInstallationSetupError) return this.failInstallationSetup(outcome, outcome.cause);
     if (oarOnly) return this.failOarOnlyFallback(outcome);
     // Nothing runs on OAR: the legacy host runs this start, as it would have.
-    logger.warn(`[Agent ${agentId}] OAR host handed the start back (${outcome.reason}); starting on the legacy host`);
-    this.traceSelection(outcome.request, requested, "legacy", outcome.reason, "oar_fallback");
+    if (outcome.prelaunchRoute) {
+      logger.info(`[Agent ${agentId}] OAR pre-launch check routed start to the legacy host (${outcome.reason})`);
+      this.traceSelection(outcome.request, requested, "legacy", outcome.reason, "oar_prelaunch_route");
+    } else {
+      // oar#1270: OAR's class, the runtime's words and the native call, not only the error's name.
+      const runtimeFailure = oarRuntimeFailureFields(outcome.cause);
+      const failureText = runtimeFailure ? `: ${redactDiagnosticText(describeOarRuntimeFailure(runtimeFailure), { urls: "drop" })}` : "";
+      logger.warn(`[Agent ${agentId}] OAR host handed the start back (${outcome.reason}${failureText}); starting on the legacy host`);
+      this.traceSelection(outcome.request, requested, "legacy", outcome.reason, "oar_fallback");
+    }
     // The legacy start takes the wake itself (it may owe the wake's item a
     // spawn, task #925): put back only when that start runs, so a start
     // cancelled while it waits for the OAR unwind leaves no wake to resend.
     const restoreWake = answeredServerWake ? () => this.deps.serverWakes?.restore(agentId, answeredServerWake) : undefined;
-    const legacyStart = this.startOnLegacy(outcome.request, restoreWake);
+    const beforeLegacyRun = () => {
+      restoreWake?.();
+      if (outcome.spentRecoveryGrant && !outcome.refusal) {
+        this.deps.restoreRecoveryGrant?.(outcome.spentRecoveryGrant);
+      }
+    };
+    const legacyStart = this.startOnLegacy(outcome.request, beforeLegacyRun);
     for (const held of outcome.held) held.settle(this.legacy.deliverMessage(agentId, held.message, held.context));
     return legacyStart;
   }
@@ -308,11 +340,19 @@ export class AgentHostRouter implements AgentLifecycleHost {
     const code = spawnFailureCodeOf(outcome.cause);
     // The refusal names the variables and the fix itself (agentEnvVarPolicy.ts).
     if (code === "env_var_not_allowed" && outcome.cause instanceof Error) throw outcome.cause;
+    // Version-floor refusals (e.g. Pi < 1.4.0, DSH, Qoder) carry their own code and upgrade sentence.
+    if (code === "runtime_version_too_old" && outcome.cause instanceof Error) throw outcome.cause;
     if (code === "runtime_not_found") {
-      // task #1242 / #1358: preserve undecided lookup verdicts (e.g. Codex probe_timeout
-      // or wrapper rejection) so classifySpawnFailure keeps lookupReason and the
-      // resolver's path-free message instead of claiming the CLI is not installed.
-      if (outcome.cause instanceof RuntimeExecutableNotFoundError && outcome.cause.reason && outcome.cause.reason !== "not_on_path") {
+      // task #1242 / #1358 / #proj-runtime:#149: preserve undecided lookup verdicts
+      // (e.g. Codex probe_timeout, permission_denied, probe_failed, or wrapper
+      // rejection) so classifySpawnFailure keeps lookupReason and the resolver's
+      // path-free message instead of claiming the CLI is not installed.
+      if (
+        outcome.cause instanceof RuntimeExecutableNotFoundError
+        && outcome.cause.reason
+        && outcome.cause.reason !== "not_on_path"
+        && outcome.cause.reason !== "not_installed"
+      ) {
         throw outcome.cause;
       }
       throw new OarOnlyStartError({
@@ -423,6 +463,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
       request.recoveryGrant,
       request.claimedConnectionEpochId,
       request.openTasks,
+      request.activeWorkbench,
     );
   }
 
@@ -431,7 +472,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
     requested: "oar" | "legacy",
     host: "oar" | "legacy" | "none",
     fallbackReason?: string,
-    stage: "start" | "oar_fallback" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" | "oar_installation_setup" = "start",
+    stage: "start" | "oar_fallback" | "oar_prelaunch_route" | "oar_only_refused" | "oar_only_failed" | "oar_kept_failed" | "oar_installation_setup" = "start",
   ): void {
     logger.info(`[Agent ${request.agentId}] Host ${host} (requested ${requested}${fallbackReason ? `, fallback ${fallbackReason}` : ""})`);
     this.deps.recordEvent("daemon.agent.host.selected", {
@@ -488,6 +529,41 @@ export class AgentHostRouter implements AgentLifecycleHost {
     return this.hostFor(agentId).purgeInboxMessagesForChannels(agentId, channelIds, reason);
   }
 
+  purgeInboxMessages(
+    agentId: string,
+    request: Parameters<NonNullable<AgentLifecycleHost["purgeInboxMessages"]>>[1],
+  ): { removedCount: number; updatedCount: number } {
+    const host = this.hostFor(agentId);
+    if (host.purgeInboxMessages) return host.purgeInboxMessages(agentId, request);
+    const { removedCount } = host.purgeInboxMessagesForChannels(agentId, request.channelIds ?? [], request.reason);
+    return { removedCount, updatedCount: 0 };
+  }
+
+  setServerDisconnected(disconnected: boolean): void {
+    this.oar.setServerDisconnected?.(disconnected);
+    this.legacy.setServerDisconnected?.(disconnected);
+  }
+
+  setReconnectRevalidating(agentId: string, active: boolean): void {
+    this.oar.setReconnectRevalidating?.(agentId, active);
+    this.legacy.setReconnectRevalidating?.(agentId, active);
+  }
+
+  listHeldInboxMessages(agentId: string): readonly AgentMessage[] {
+    const oarHeld = this.oar.listHeldInboxMessages?.(agentId) ?? [];
+    const legacyHeld = this.legacy.listHeldInboxMessages?.(agentId) ?? [];
+    if (oarHeld.length === 0) return legacyHeld;
+    if (legacyHeld.length === 0) return oarHeld;
+    return [...oarHeld, ...legacyHeld];
+  }
+
+  getAgentsWithHeldInboxMessages(): string[] {
+    const ids = new Set<string>();
+    for (const id of this.oar.getAgentsWithHeldInboxMessages?.() ?? []) ids.add(id);
+    for (const id of this.legacy.getAgentsWithHeldInboxMessages?.() ?? []) ids.add(id);
+    return [...ids];
+  }
+
   respondToActivityProbe(agentId: string, probeId: string): void {
     this.hostFor(agentId).respondToActivityProbe(agentId, probeId);
   }
@@ -507,6 +583,42 @@ export class AgentHostRouter implements AgentLifecycleHost {
     this.oar.stopSideAsk(agentId);
   }
 
+  /** #proj-raft-computer:#180: a side question of the agent's is running on either host. */
+  sideAskRunning(agentId: string): boolean {
+    return (this.legacy.sideAskRunning?.(agentId) ?? false) || this.oar.sideAskRunning(agentId);
+  }
+
+  /** #proj-raft-computer:#180: every home either host keeps voice sessions in. */
+  voiceSessionHomeDirs(): string[] {
+    return [...new Set([...(this.legacy.voiceSessionHomeDirs?.() ?? []), ...this.oar.voiceSessionHomeDirs()])];
+  }
+
+  /** #oar-raft:#97: start a Codex Realtime WebRTC call on the agent's live OAR Codex session. */
+  startCodexRealtime(request: AgentCodexRealtimeStartRequest): Promise<CodexRealtimeStartResponse> {
+    if (!this.oar.owns(request.agentId)) return Promise.resolve({ outcome: "agent_not_running" });
+    return this.oar.startCodexRealtime(request);
+  }
+
+  /** #oar-raft:#97: stop an active Codex Realtime WebRTC call on the OAR host. */
+  stopCodexRealtime(request: AgentCodexRealtimeStopRequest): void {
+    this.oar.stopCodexRealtime(request);
+  }
+
+  /** #oar-raft:#97: stop any active Codex Realtime WebRTC call on an agent (e.g. deleted). */
+  stopCodexRealtimeForAgent(agentId: string, reason?: string): void {
+    this.oar.stopCodexRealtimeForAgent(agentId, reason);
+  }
+
+  /** #oar-raft:#97: stop every active Codex Realtime WebRTC call (e.g. Computer WS disconnect). */
+  stopAllCodexRealtime(reason?: string): void {
+    this.oar.stopAllCodexRealtime(reason);
+  }
+
+  /** #oar-raft:#97: true while this agent has an active Codex Realtime call on the OAR host. */
+  codexRealtimeRunning(agentId: string): boolean {
+    return this.oar.codexRealtimeRunning(agentId);
+  }
+
   interruptSubagent(agentId: string, subagentTaskId: string): Promise<AgentSubagentInterruptOutcome> {
     return this.hostFor(agentId).interruptSubagent(agentId, subagentTaskId);
   }
@@ -523,7 +635,11 @@ export class AgentHostRouter implements AgentLifecycleHost {
     return this.hostFor(agentId).deliverIdleNotice(agentId, text);
   }
 
-  /** Release notices reach the runtime that runs the agent; deprecated migrations are completed by the legacy host. */
+  async retryFailedTurn(agentId: string, frame: AgentRetryTurnFrame): Promise<AgentFailedTurnRetryOutcome> {
+    return (await this.hostFor(agentId).retryFailedTurn?.(agentId, frame)) ?? "unsupported";
+  }
+
+  /** Release notices and deprecated migrations reach whichever host runs the agent. */
   deliverRuntimeProfileNotification(
     agentId: string,
     key: string,
@@ -532,7 +648,7 @@ export class AgentHostRouter implements AgentLifecycleHost {
     traceparent?: string,
     launchId?: string | null,
   ): boolean | Promise<boolean> {
-    const host = kind === "daemon_release_notice" && this.oar.owns(agentId) ? this.oar : this.legacy;
+    const host = this.oar.owns(agentId) ? this.oar : this.legacy;
     return host.deliverRuntimeProfileNotification(agentId, key, kind, content, traceparent, launchId);
   }
 
@@ -591,6 +707,11 @@ export class AgentHostRouter implements AgentLifecycleHost {
   setServerStickyFailureReasonsCapable(capable: boolean): void {
     this.legacy.setServerStickyFailureReasonsCapable?.(capable);
     this.oar.setServerStickyFailureReasonsCapable?.(capable);
+  }
+
+  /** Only the OAR host runs Bottega, the one runtime with a screen. */
+  setServerAgentScreenCapable(capable: boolean): void {
+    this.oar.setServerAgentScreenCapable(capable);
   }
 
   /**

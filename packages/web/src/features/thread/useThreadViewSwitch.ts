@@ -1,6 +1,7 @@
 import { useThreadStore } from "../../store/threadStore";
 import { taskView, threadView, useViewSwitchPaint } from "../../observability/viewSwitchSpan";
 import type { ViewListState } from "../../observability/viewSwitchSpan";
+import { useTaskSurfaceAnchor } from "./taskSurface";
 
 export interface ThreadRepliesShown {
   threadChannelId: string | null;
@@ -48,12 +49,13 @@ export function useThreadViewSwitch(
   overrides?: ThreadViewSwitchOverrides,
 ): void {
   const isTaskSurface = target.parentTaskId !== null || target.isTaskModalSurface;
-  const resolvingFromStore = useThreadStore((s) => (isTaskSurface ? (s.taskModal?.loading ?? false) : s.openThreadLoading));
-  const resolveFailedFromStore = useThreadStore((s) => (
-    isTaskSurface
-      ? s.taskModal?.error !== null && s.taskModal?.error !== undefined
-      : s.openThreadError !== null
-  ));
+  // A task conversation's lookup is its task surface's (the task dialog's slot by default; taskSurface.ts).
+  const taskResolving = useTaskSurfaceAnchor((anchor) => anchor?.loading ?? false);
+  const taskResolveFailed = useTaskSurfaceAnchor((anchor) => (anchor?.error ?? null) !== null);
+  const threadResolving = useThreadStore((s) => s.openThreadLoading);
+  const threadResolveFailed = useThreadStore((s) => s.openThreadError !== null);
+  const resolvingFromStore = isTaskSurface ? taskResolving : threadResolving;
+  const resolveFailedFromStore = isTaskSurface ? taskResolveFailed : threadResolveFailed;
   const resolving = overrides?.resolving ?? resolvingFromStore;
   const resolveFailed = overrides?.resolveFailed ?? resolveFailedFromStore;
   useViewSwitchPaint(

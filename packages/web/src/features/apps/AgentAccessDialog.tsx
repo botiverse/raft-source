@@ -14,7 +14,7 @@ import {
 } from "@botiverse/raft-ui";
 import { Search } from "lucide-react";
 import { useCallback, useMemo, useRef, useState } from "react";
-import type { ChangeEvent, RefObject } from "react";
+import type { ChangeEvent, ReactNode, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { MCP_PICKER_SEARCH_FROM } from "../../components/settings/mcpApps/mcpAccountAgentRows";
 import Banner from "../../components/ui/Banner";
@@ -31,17 +31,17 @@ type RowHandlers = {
 };
 
 /**
- * The list of an installed App's "Who can use it" (#wg-apps-ux:#20), behind the detail's
- * "Choose agents": how many are on (owners and admins; anyone else reads it in the summary), the search from nine agents (the MCP account picker's
- * threshold), one row per agent (`AgentAccessAgentRow`, the requests first), and for anyone but
- * an owner or admin how many others an owner or admin decides. It is the only place the list
- * scrolls, so the detail's length never depends on how many agents there are. Each switch acts at
- * once, as on the detail before (Undo toast, which stays reachable over the dialog, busy, the
- * switch shown flipped until its refresh), so there is nothing to commit: no footer, × closes it
- * (as Settings' link previews). A switch's error shows here while it is open. DS Dialog `md`, a
- * sheet on a phone (a long, searchable list). Closing it gives focus to `finalFocus`, the detail's
- * Choose agents, whatever opened it ("N more waiting", whose row may be gone by then, or an App
- * just added).
+ * The list of an installed App's "Who can use it" (#wg-apps-ux:#20), behind the card's Edit (App
+ * detail v6, owners and admins): first the range or the server vouch (`head`), then how many are
+ * on, the search from nine agents (the MCP account picker's threshold), one row per agent
+ * (`AgentAccessAgentRow`, the requests first), and, for a viewer who isn't an admin
+ * (`manageIntegrations` without `manageExternalAuth`), how many others an admin decides. It is the
+ * only place the list scrolls, so the detail's length never depends on how many agents there are.
+ * Each switch acts at once (Undo toast, which stays reachable over the dialog, busy, the switch
+ * shown flipped until its refresh), so there is nothing to commit: no footer, × closes it (as
+ * Settings' link previews). A switch's error shows here while it is open. DS Dialog `md`, a sheet
+ * on a phone (a long, searchable list). Closing it gives focus to `finalFocus`, the card's Edit,
+ * whatever opened it ("N more waiting", whose row may be gone by then, or an App just added).
  */
 export function AgentAccessDialog({
   open,
@@ -51,6 +51,7 @@ export function AgentAccessDialog({
   isAdmin,
   error,
   finalFocus,
+  head,
   ...handlers
 }: RowHandlers & {
   open: boolean;
@@ -60,6 +61,11 @@ export function AgentAccessDialog({
   list: AgentAccessList;
   isAdmin: boolean;
   error: string;
+  /**
+   * Over the list, what decides who can use it at all (App detail v6, cindyz 2026-11-30): an installed App's range
+   * (All agents / Selected agents) or an App built here's server vouch, for an owner or admin.
+   */
+  head?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
   const searchRef = useRef<HTMLInputElement>(null);
@@ -78,6 +84,7 @@ export function AgentAccessDialog({
         </DialogHeader>
         <DialogBody className="grid gap-3">
           {error ? <Banner intent="warning" density="sm">{error}</Banner> : null}
+          {head ? <ListRowGroup className="@container" data-testid="agent-access-dialog-head">{head}</ListRowGroup> : null}
           <AgentAccessDialogList list={list} isAdmin={isAdmin} searchRef={searchRef} {...handlers} />
         </DialogBody>
       </DialogSheetContent>
@@ -100,6 +107,8 @@ function AgentAccessDialogList({
   const handleQuery = useCallback((event: ChangeEvent<HTMLInputElement>) => setQuery(event.target.value), []);
   const visibleRows = useMemo(() => filterAgentAccessRows(list.rows, query), [list.rows, query]);
   const searchLabel = formatMessage({ id: "apps.detail.access.search" });
+  // No agent to show (the range alone, over it): no list, no count, no "no match".
+  if (list.rows.length === 0) return null;
   return (
     <>
       <SectionHeader

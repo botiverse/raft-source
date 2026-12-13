@@ -7,7 +7,6 @@ import {
   formatLoginStateMissing,
   formatLogoutNotLoggedIn,
   formatLogoutReport,
-  formatVerificationHandoff,
 } from "./_format";
 
 // Byte pins: expected strings below are copied from the PRE-MOVE inline
@@ -38,27 +37,6 @@ test("formatAlreadyLoggedIn matches pre-move login.ts bytes", () => {
   );
 });
 
-test("formatVerificationHandoff matches the pre-move inline list.ts bytes (both variants)", () => {
-  assert.equal(
-    formatVerificationHandoff(
-      { verificationUri: "https://v", userCode: "AB-12", expiresInSeconds: 600 },
-      { enterOpensBrowser: false },
-    ),
-    "Open this browser authorization URL: https://v\n" +
-      "  Enter code AB-12 and approve the login in the browser; this command will continue automatically.\n" +
-      "  Expires in ~10m.\n",
-  );
-  assert.equal(
-    formatVerificationHandoff(
-      { verificationUri: "https://v", userCode: "AB-12", expiresInSeconds: 90 },
-      { enterOpensBrowser: true },
-    ),
-    "Press Enter to open the browser authorization URL: https://v\n" +
-      "  Enter code AB-12 and approve the login in the browser; this command will continue automatically.\n" +
-      "  Expires in ~1m.\n",
-  );
-});
-
 // Re-login's previous key and `raft agent logout` (#wg-device-auth:#1): one
 // line about the old key, before the Next lines; logout copy never names the key.
 test("login report names what became of the previous key in one line before the Next lines", () => {
@@ -86,7 +64,8 @@ test("logout copy", () => {
     formatLogoutNotLoggedIn(paths),
     "state: not_logged_in\nNo credential for profile 'alice' at /p/alice/credential.json. Nothing to log out; no action needed.\n",
   );
-  assert.deepEqual(describeLogoutRevokeFailure("failed", "cred-1", paths), {
+  const failed = describeLogoutRevokeFailure("failed", "cred-1", paths);
+  assert.deepEqual({ code: failed.code, message: failed.message.raw, suggestedNextAction: failed.suggestedNextAction.raw }, {
     code: "CREDENTIAL_REVOKE_FAILED",
     message: "Could not revoke this profile's key (credential cred-1): network or server error. It may still be active; /p/alice/credential.json was kept.",
     suggestedNextAction: "Retry `raft --profile alice agent logout` when the server is reachable. If it keeps failing, ask the user to revoke credential cred-1 in the token list on the agent's External setup card, then run `raft --profile alice agent logout` again to remove the file.",

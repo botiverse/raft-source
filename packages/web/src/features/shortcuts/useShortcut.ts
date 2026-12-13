@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import type { RefObject } from "react";
 import { useOwnerDocument } from "../../utils/ownerDocument";
 import { registerShortcutHandler } from "./dispatcher";
-import type { ShortcutHandler } from "./dispatcher";
+import type { ShortcutHandler, ShortcutPhase } from "./dispatcher";
 
 export interface UseShortcutOptions {
   /** Off while false: the key goes on as if this component weren't there. Default true. */
@@ -17,6 +17,12 @@ export interface UseShortcutOptions {
    * text selection that holds no focus of its own.
    */
   ambient?: boolean;
+  /**
+   * When the key is offered (dispatcher.ts RegistrationOptions `phase`). Default "capture": before the page's own
+   * handlers, so an overlay that stops the key can't swallow it, while a field, menu or list keeps the keys it owns.
+   * "bubble": after them, as before #triage:#727; shrink-only (tests/fixtures/shortcutBubblePhaseDebt.ts).
+   */
+  phase?: ShortcutPhase;
 }
 
 /**
@@ -26,10 +32,11 @@ export interface UseShortcutOptions {
  * once a handler takes it. The latest handler is always the one called; registering doesn't change with it.
  * Return false from the handler for "not mine".
  */
-export function useShortcut(id: string, handler: ShortcutHandler, { enabled = true, scopeRef, ambient = false }: UseShortcutOptions = {}): void {
+export function useShortcut(id: string, handler: ShortcutHandler, { enabled = true, scopeRef, ambient = false, phase = "capture" }: UseShortcutOptions = {}): void {
   const handlerRef = useRef(handler);
   const enabledRef = useRef(enabled);
-  useEffect(() => {
+  // In the commit, as useShortcutLayer does: a key never reaches a handler older than what is drawn.
+  useLayoutEffect(() => {
     handlerRef.current = handler;
     enabledRef.current = enabled;
   });
@@ -40,5 +47,6 @@ export function useShortcut(id: string, handler: ShortcutHandler, { enabled = tr
     node: scopeRef ? () => scopeRef.current : undefined,
     ambient,
     doc,
-  }), [id, scopeRef, ambient, doc]);
+    phase,
+  }), [id, scopeRef, ambient, doc, phase]);
 }

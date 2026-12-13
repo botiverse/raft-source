@@ -1,6 +1,6 @@
 import { externalMessageReceiptScope } from "./externalMessageReceiptScope";
 import { resolveExternalConversationTarget } from "./externalConversationTargetService";
-import { and, asc, desc, eq, inArray, lte, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, lte, or, sql } from "drizzle-orm";
 import {
   clearClockInterval,
   currentDate,
@@ -26,6 +26,13 @@ import type { SlackProviderAuthorityFence, SlackWebApiTransportResult } from "./
 
 const LEASE_MS = 60_000;
 const RETRY_MS = 30_000;
+/**
+ * The reason of an attempt row written right before a provider write (#81 ③, peng): the write may have gone out
+ * whatever happens next. The attempt's end replaces it; if that never comes, the row stays an `outcome_unknown`.
+ */
+export const EXTERNAL_REACTION_WRITE_STARTED = "reaction_write_started";
+/** How long a command waits for an older attempt of the same reaction still in flight (waitForSupersededAttempts). */
+const PRIOR_ATTEMPT_WAIT_MS = 2_000;
 
 type Command = typeof externalReactionCommands.$inferSelect;
 type AttemptOutcome = typeof externalReactionCommandAttempts.$inferInsert["outcome"];
@@ -65,23 +72,38 @@ export type ExternalReactionWorkerResult =
   | { kind: "blocked"; commandId: string; reason: string }
   | { kind: "attempted"; commandId: string; state: Command["state"]; outcome: AttemptOutcome };
 
-export async function processExternalReactionCommandOnce(input: {
+type Claim = { command: Command; originState: Command["state"] };
+
+/**
+ * Claims the next due command of `provider` (#botiverse-raft-IM-bridge:#81 ③: each provider's worker takes only its
+ * own rows), superseding it instead when a newer revision of the same reaction exists.
+ */
+export async function claimExternalReactionCommand(input: {
   db: Database;
-  provider: SlackBridgeProviderRuntime;
+  provider: Command["provider"];
   leaseOwner: string;
-  now?: () => Date;
-}): Promise<ExternalReactionWorkerResult> {
-  const now = input.now ?? currentDate;
-  const claimAt = now();
-  const claim = await input.db.transaction(async (tx) => {
-    const [candidate] = await tx.select().from(externalReactionCommands).where(or(
-      and(
-        inArray(externalReactionCommands.state, ["queued", "retry_wait", "outcome_unknown"]),
-        lte(externalReactionCommands.nextAttemptAt, claimAt),
-      ),
-      and(
-        eq(externalReactionCommands.state, "dispatching"),
-        lte(externalReactionCommands.leaseExpiresAt, claimAt),
+  claimAt: Date;
+  /**
+   * #81 ③ (peng): do not send while an older revision of the same reaction may still be in flight (claimed, then
+   * superseded before its attempt recorded its end): its late write could land after this one. The command waits
+   * PRIOR_ATTEMPT_WAIT_MS at a time until that attempt records its end, or for one lease at most. (An older write
+   * that ended without knowing what the provider did is the provider worker's to settle: feishuBridgeReactionWorker.)
+   */
+  waitForSupersededAttempts?: boolean;
+}): Promise<null | { superseded: string } | { waiting: string } | Claim> {
+  const { claimAt } = input;
+  return input.db.transaction(async (tx) => {
+    const [candidate] = await tx.select().from(externalReactionCommands).where(and(
+      eq(externalReactionCommands.provider, input.provider),
+      or(
+        and(
+          inArray(externalReactionCommands.state, ["queued", "retry_wait", "outcome_unknown"]),
+          lte(externalReactionCommands.nextAttemptAt, claimAt),
+        ),
+        and(
+          eq(externalReactionCommands.state, "dispatching"),
+          lte(externalReactionCommands.leaseExpiresAt, claimAt),
+        ),
       ),
     )).orderBy(asc(externalReactionCommands.nextAttemptAt), asc(externalReactionCommands.createdAt))
       .for("update", { skipLocked: true }).limit(1);
@@ -99,7 +121,30 @@ export async function processExternalReactionCommandOnce(input: {
         terminalAt: claimAt,
         updatedAt: claimAt,
       }).where(eq(externalReactionCommands.id, candidate.id));
-      return { superseded: candidate.id } as const;
+      return { superseded: candidate.id };
+    }
+    if (input.waitForSupersededAttempts) {
+      const [inFlight] = await tx.select({ id: externalReactionCommands.id }).from(externalReactionCommands).where(and(
+        eq(externalReactionCommands.messageLinkId, candidate.messageLinkId),
+        eq(externalReactionCommands.providerReactionKey, candidate.providerReactionKey),
+        lt(externalReactionCommands.desiredRevision, candidate.desiredRevision),
+        eq(externalReactionCommands.state, "superseded"),
+        gt(externalReactionCommands.terminalAt, new Date(claimAt.getTime() - LEASE_MS)),
+        // Claimed, and its attempt has not recorded its end (a lease long at most). A "write started" row is not an
+        // end: the write may still be in flight.
+        sql`${externalReactionCommands.attempts} > (
+          SELECT count(*) FROM ${externalReactionCommandAttempts}
+          WHERE ${externalReactionCommandAttempts.commandId} = ${externalReactionCommands.id}
+            AND ${externalReactionCommandAttempts.safeReasonCode} <> ${EXTERNAL_REACTION_WRITE_STARTED}
+        )`,
+      )).limit(1);
+      if (inFlight) {
+        await tx.update(externalReactionCommands).set({
+          nextAttemptAt: new Date(claimAt.getTime() + PRIOR_ATTEMPT_WAIT_MS),
+          updatedAt: claimAt,
+        }).where(eq(externalReactionCommands.id, candidate.id));
+        return { waiting: candidate.id };
+      }
     }
     const originState = candidate.state === "dispatching" ? "outcome_unknown" : candidate.state;
     const [claimed] = await tx.update(externalReactionCommands).set({
@@ -113,13 +158,20 @@ export async function processExternalReactionCommandOnce(input: {
       eq(externalReactionCommands.id, candidate.id),
       eq(externalReactionCommands.leaseGeneration, candidate.leaseGeneration),
     )).returning();
-    return claimed ? { command: claimed, originState } as const : null;
+    return claimed ? { command: claimed, originState } : null;
   });
-  if (!claim) return { kind: "empty" };
-  if ("superseded" in claim) return { kind: "blocked", commandId: claim.superseded!, reason: "superseded" };
-  const command = claim.command;
+}
 
-  const authority = await input.db.transaction(async (tx) => {
+/**
+ * Whether the claimed command may still be sent: its install, pair and message link current, the server's grant
+ * current, and the provider's bridge flag on (`enabled`); `paused` when only the flag is off.
+ */
+export async function resolveExternalReactionAuthority(
+  db: Database,
+  command: Command,
+  enabled: (executor: Database, serverId: string) => Promise<boolean>,
+) {
+  return db.transaction(async (tx) => {
     const [install] = await tx.select().from(externalAppInstalls).where(and(
       sql`${externalAppInstalls.id}::text = ${command.installId}`,
       eq(externalAppInstalls.registrationId, command.appRegistrationId),
@@ -152,41 +204,195 @@ export async function processExternalReactionCommandOnce(input: {
       registrationId: binding.registrationId,
     }, { lock: true });
     if (!serverAuthority.current || binding.grantEpoch !== serverAuthority.grant.grantEpoch) return null;
-    const master = await evaluateFeatureFlag({
-      key: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
-      serverId: binding.serverId,
-    }, tx as unknown as Database);
-    return master.enabled ? { kind: "active" as const, install, binding } : { kind: "paused" as const };
+    return await enabled(tx as unknown as Database, binding.serverId)
+      ? { kind: "active" as const, install, binding }
+      : { kind: "paused" as const };
   });
-  if (authority?.kind === "paused") {
-    await input.db.update(externalReactionCommands).set({
-      state: claim.originState,
-      attempts: command.attempts - 1,
-      nextAttemptAt: new Date(claimAt.getTime() + RETRY_MS),
+}
+
+/** The bridge flag is off: back to where the command was, the attempt not counted, tried again later. */
+export async function pauseExternalReactionCommand(db: Database, claim: Claim, claimAt: Date): Promise<void> {
+  const { command } = claim;
+  await db.update(externalReactionCommands).set({
+    state: claim.originState,
+    attempts: command.attempts - 1,
+    nextAttemptAt: new Date(claimAt.getTime() + RETRY_MS),
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    lastErrorClass: "bridge_disabled",
+    updatedAt: claimAt,
+  }).where(and(
+    eq(externalReactionCommands.id, command.id),
+    eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
+    eq(externalReactionCommands.state, "dispatching"),
+  ));
+}
+
+/** The pair, install, link or grant is no longer current: the command ends, nothing sent. */
+export async function revokeExternalReactionCommand(db: Database, command: Command, claimAt: Date): Promise<void> {
+  await db.update(externalReactionCommands).set({
+    state: "revoked",
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    lastErrorClass: "reaction_authority_revoked",
+    terminalAt: claimAt,
+    updatedAt: claimAt,
+  }).where(and(
+    eq(externalReactionCommands.id, command.id),
+    eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
+    eq(externalReactionCommands.state, "dispatching"),
+  ));
+}
+
+/**
+ * No credential to call the provider with: tried again later, nothing sent. `state`: `outcome_unknown` keeps an
+ * earlier lost answer's question open (the next attempt checks first; #81 peng).
+ */
+export async function retryExternalReactionCommandLater(
+  db: Database,
+  command: Command,
+  claimAt: Date,
+  reason: string,
+  state: "retry_wait" | "outcome_unknown" = "retry_wait",
+): Promise<void> {
+  await db.update(externalReactionCommands).set({
+    state,
+    nextAttemptAt: new Date(claimAt.getTime() + RETRY_MS),
+    leaseOwner: null,
+    leaseExpiresAt: null,
+    lastErrorClass: reason,
+    updatedAt: claimAt,
+  }).where(and(
+    // Only while this lease still holds it: a command superseded meanwhile is terminal (peng #18193).
+    eq(externalReactionCommands.id, command.id),
+    eq(externalReactionCommands.state, "dispatching"),
+    eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
+    command.leaseOwner === null ? sql`false` : eq(externalReactionCommands.leaseOwner, command.leaseOwner),
+  ));
+}
+
+/**
+ * Whether this lease still holds the command with at least `marginMs` left: checked right before each write to the
+ * provider, so a worker that stalled (a slow token, a long list) never writes for a command superseded or re-claimed
+ * meanwhile (peng #18193).
+ */
+export async function recordExternalReactionWriteStarted(db: Database, command: Command, at: Date): Promise<void> {
+  await db.insert(externalReactionCommandAttempts).values({
+    commandId: command.id,
+    desiredRevision: command.desiredRevision,
+    attemptNumber: command.attempts,
+    ioPhase: "unknown",
+    outcome: "outcome_unknown",
+    safeReasonCode: EXTERNAL_REACTION_WRITE_STARTED,
+    terminalAt: at,
+    createdAt: at,
+  }).onConflictDoNothing();
+}
+
+export async function externalReactionLeaseHeld(db: Database, command: Command, at: Date, marginMs: number): Promise<boolean> {
+  if (command.leaseOwner === null) return false;
+  const [row] = await db.select({ id: externalReactionCommands.id }).from(externalReactionCommands).where(and(
+    eq(externalReactionCommands.id, command.id),
+    eq(externalReactionCommands.state, "dispatching"),
+    eq(externalReactionCommands.leaseOwner, command.leaseOwner),
+    eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
+    gt(externalReactionCommands.leaseExpiresAt, new Date(at.getTime() + marginMs)),
+  )).limit(1);
+  return !!row;
+}
+
+export type ExternalReactionAttemptResult = {
+  nextState: Command["state"];
+  outcome: AttemptOutcome;
+  reason: string;
+  ioPhase: "before_send" | "after_send" | "unknown";
+  retryAfterMs: number | null;
+  observedBotPresence: boolean | null;
+};
+
+/** Records one attempt and moves the command to its next state, if this lease still holds it. */
+export async function finishExternalReactionCommand(db: Database, input: {
+  command: Command;
+  leaseOwner: string;
+  claimAt: Date;
+  completedAt: Date;
+  result: ExternalReactionAttemptResult;
+}): Promise<void> {
+  const { command, claimAt, completedAt } = input;
+  const { nextState, outcome, reason, ioPhase, retryAfterMs, observedBotPresence } = input.result;
+  const terminal = ["accepted", "deterministic_failure", "revoked", "quarantined", "superseded"].includes(nextState);
+  await db.transaction(async (tx) => {
+    const [current] = await tx.select().from(externalReactionCommands)
+      .where(eq(externalReactionCommands.id, command.id)).for("update").limit(1);
+    if (!current) return;
+    if (current.state === "accepted" && current.terminalAt) return;
+    await tx.insert(externalReactionCommandAttempts).values({
+      commandId: command.id,
+      desiredRevision: command.desiredRevision,
+      attemptNumber: command.attempts,
+      ioPhase,
+      outcome,
+      safeReasonCode: reason,
+      retryAfterMs,
+      observedBotPresence,
+      observedAt: observedBotPresence === null ? null : completedAt,
+      terminalAt: completedAt,
+      createdAt: claimAt,
+    }).onConflictDoUpdate({
+      target: [externalReactionCommandAttempts.commandId, externalReactionCommandAttempts.attemptNumber],
+      set: {
+        ioPhase, outcome, safeReasonCode: reason, retryAfterMs, observedBotPresence,
+        observedAt: observedBotPresence === null ? null : completedAt, terminalAt: completedAt,
+      },
+      // Only the provider worker's own "write started" record (EXTERNAL_REACTION_WRITE_STARTED) is replaced by the
+      // attempt's end; any other row of this attempt number stays as it was.
+      setWhere: eq(externalReactionCommandAttempts.safeReasonCode, EXTERNAL_REACTION_WRITE_STARTED),
+    });
+    await tx.update(externalReactionCommands).set({
+      state: nextState,
+      nextAttemptAt: terminal
+        ? completedAt
+        : new Date(completedAt.getTime() + (retryAfterMs ?? RETRY_MS)),
       leaseOwner: null,
       leaseExpiresAt: null,
-      lastErrorClass: "bridge_disabled",
-      updatedAt: claimAt,
+      lastErrorClass: nextState === "accepted" ? null : reason,
+      terminalAt: terminal ? completedAt : null,
+      updatedAt: completedAt,
     }).where(and(
       eq(externalReactionCommands.id, command.id),
-      eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
       eq(externalReactionCommands.state, "dispatching"),
+      eq(externalReactionCommands.leaseOwner, input.leaseOwner),
+      eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
     ));
+  });
+}
+
+const slackEnabled = async (executor: Database, serverId: string) => (await evaluateFeatureFlag({
+  key: SLACK_BRIDGE_FEATURE_FLAG_KEYS.master,
+  serverId,
+}, executor)).enabled;
+
+export async function processExternalReactionCommandOnce(input: {
+  db: Database;
+  provider: SlackBridgeProviderRuntime;
+  leaseOwner: string;
+  now?: () => Date;
+}): Promise<ExternalReactionWorkerResult> {
+  const now = input.now ?? currentDate;
+  const claimAt = now();
+  const claim = await claimExternalReactionCommand({ db: input.db, provider: "slack", leaseOwner: input.leaseOwner, claimAt });
+  if (!claim) return { kind: "empty" };
+  if ("superseded" in claim) return { kind: "blocked", commandId: claim.superseded, reason: "superseded" };
+  if ("waiting" in claim) return { kind: "blocked", commandId: claim.waiting, reason: "prior_attempt_in_flight" };
+  const command = claim.command;
+
+  const authority = await resolveExternalReactionAuthority(input.db, command, slackEnabled);
+  if (authority?.kind === "paused") {
+    await pauseExternalReactionCommand(input.db, claim, claimAt);
     return { kind: "blocked", commandId: command.id, reason: "bridge_disabled" };
   }
   if (!authority) {
-    await input.db.update(externalReactionCommands).set({
-      state: "revoked",
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      lastErrorClass: "reaction_authority_revoked",
-      terminalAt: claimAt,
-      updatedAt: claimAt,
-    }).where(and(
-      eq(externalReactionCommands.id, command.id),
-      eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
-      eq(externalReactionCommands.state, "dispatching"),
-    ));
+    await revokeExternalReactionCommand(input.db, command, claimAt);
     return { kind: "blocked", commandId: command.id, reason: "reaction_authority_revoked" };
   }
   const fence: SlackProviderAuthorityFence = {
@@ -201,14 +407,7 @@ export async function processExternalReactionCommandOnce(input: {
   };
   const credential = await input.provider.credentialResolver.resolve({ authority: fence, now: claimAt });
   if (!credential) {
-    await input.db.update(externalReactionCommands).set({
-      state: "retry_wait",
-      nextAttemptAt: new Date(claimAt.getTime() + RETRY_MS),
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      lastErrorClass: "reaction_credential_unavailable",
-      updatedAt: claimAt,
-    }).where(eq(externalReactionCommands.id, command.id));
+    await retryExternalReactionCommandLater(input.db, command, claimAt, "reaction_credential_unavailable");
     return { kind: "blocked", commandId: command.id, reason: "reaction_credential_unavailable" };
   }
 
@@ -316,41 +515,12 @@ export async function processExternalReactionCommandOnce(input: {
       ioPhase = "after_send";
     }
   }
-  const terminal = ["accepted", "deterministic_failure", "revoked", "quarantined", "superseded"].includes(nextState);
-  await input.db.transaction(async (tx) => {
-    const [current] = await tx.select().from(externalReactionCommands)
-      .where(eq(externalReactionCommands.id, command.id)).for("update").limit(1);
-    if (!current) return;
-    if (current.state === "accepted" && current.terminalAt) return;
-    await tx.insert(externalReactionCommandAttempts).values({
-      commandId: command.id,
-      desiredRevision: command.desiredRevision,
-      attemptNumber: command.attempts,
-      ioPhase,
-      outcome,
-      safeReasonCode: reason,
-      retryAfterMs,
-      observedBotPresence,
-      observedAt: observedBotPresence === null ? null : completedAt,
-      terminalAt: completedAt,
-      createdAt: claimAt,
-    }).onConflictDoNothing();
-    await tx.update(externalReactionCommands).set({
-      state: nextState,
-      nextAttemptAt: terminal
-        ? completedAt
-        : new Date(completedAt.getTime() + (retryAfterMs ?? RETRY_MS)),
-      leaseOwner: null,
-      leaseExpiresAt: null,
-      lastErrorClass: nextState === "accepted" ? null : reason,
-      terminalAt: terminal ? completedAt : null,
-      updatedAt: completedAt,
-    }).where(and(
-      eq(externalReactionCommands.id, command.id),
-      eq(externalReactionCommands.state, "dispatching"),
-      eq(externalReactionCommands.leaseOwner, input.leaseOwner),
-      eq(externalReactionCommands.leaseGeneration, command.leaseGeneration),
-    ));
+  await finishExternalReactionCommand(input.db, {
+    command,
+    leaseOwner: input.leaseOwner,
+    claimAt,
+    completedAt,
+    result: { nextState, outcome, reason, ioPhase, retryAfterMs, observedBotPresence },
   });
   return { kind: "attempted", commandId: command.id, state: nextState, outcome };
 }
@@ -364,6 +534,23 @@ export function createExternalReactionWorkerRuntime(input: {
   onError?(error: unknown): void;
   tracer?: Tracer;
 }) {
+  return createExternalReactionLoop({
+    spanName: "server.slack_bridge.reaction.tick",
+    runOnce: () => processExternalReactionCommandOnce(input),
+    ...(input.intervalMs ? { intervalMs: input.intervalMs } : {}),
+    ...(input.onError ? { onError: input.onError } : {}),
+    ...(input.tracer ? { tracer: input.tracer } : {}),
+  });
+}
+
+/** One provider's reaction worker loop: a command per tick, each tick a root span. */
+export function createExternalReactionLoop(input: {
+  spanName: string;
+  runOnce(): Promise<unknown>;
+  intervalMs?: number;
+  onError?(error: unknown): void;
+  tracer?: Tracer;
+}) {
   let timer: ReturnType<typeof setInterval> | null = null;
   let running = false;
   const tick = async () => {
@@ -373,11 +560,11 @@ export function createExternalReactionWorkerRuntime(input: {
       // Each tick is a root span, so the onError report is tied to it.
       await withTraceRoot(
         input.tracer,
-        "server.slack_bridge.reaction.tick",
+        input.spanName,
         { surface: "server", kind: "internal" },
         async () => {
           try {
-            await processExternalReactionCommandOnce(input);
+            await input.runOnce();
           } catch (error) {
             input.onError?.(error);
             throw error;

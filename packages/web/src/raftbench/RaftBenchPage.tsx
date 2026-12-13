@@ -49,6 +49,7 @@ import {
   OVERVIEW_CHANNEL_LIMIT as MAX_CHANNELS,
 } from "./liveMessages";
 import type { OverviewSnapshot } from "./liveMessages";
+import { channelDisplayName } from "../components/agent/channelDisplayName";
 
 const WORKSPACE_SCOPE = "workspace";
 // Cards are the raft-ui Card surface; only spacing is set here.
@@ -233,10 +234,10 @@ function RaftBenchAdminPage({ analysisAllowed }: { analysisAllowed: boolean }) {
         .filter(isRaftBenchChannel)
         .map((c) => ({
           value: c.id,
-          label: c.name,
+          label: channelDisplayName(c, { formatMessage: t }).text,
           unjoinedPublic: c.type === "channel" && c.joined === false,
         })),
-    [channels],
+    [channels, t],
   );
   useEffect(() => {
     void loadChannels();
@@ -428,7 +429,7 @@ function RaftBenchAdminPage({ analysisAllowed }: { analysisAllowed: boolean }) {
   const reopenSignal = useCallback(() => {
     updateReview({ status: "needs_review" });
   }, [updateReview]);
-  const channelName =
+  const scopeLabel =
     channelId === WORKSPACE_SCOPE
       ? t({ id: "raftbench.overview" })
       : options.find((o) => o.value === channelId)?.label;
@@ -575,7 +576,7 @@ function RaftBenchAdminPage({ analysisAllowed }: { analysisAllowed: boolean }) {
                 </summary>
                 <div className="mt-3 stack-y-2">
               <p className="font-semibold text-foreground">
-                {channelName} ·{" "}
+                {scopeLabel} ·{" "}
                 {t(
                   { id: "raftbench.coverage" },
                   {

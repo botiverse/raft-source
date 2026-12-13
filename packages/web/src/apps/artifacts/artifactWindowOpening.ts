@@ -206,17 +206,6 @@ export function artifactMainWindowReturn(origin: string | undefined, target: Art
 }
 
 /**
- * An Artifacts home row's or tile's Cmd/Ctrl-click where Artifacts open in windows: opens or raises that
- * Artifact's window (at the latest version), focus given back to the row when it closes. True when handled.
- */
-export function openInAnotherWindow(event: ReactMouseEvent<HTMLElement>, card: { id: ArtifactLinkTarget["id"]; title: string }, enabled: boolean): boolean {
-  if (!isNewWindowClick(event)) return false;
-  if (!openArtifactInWindow({ id: card.id, version: null }, { enabled, source: "all", from: event.currentTarget, title: card.title })) return false;
-  event.preventDefault();
-  return true;
-}
-
-/**
  * An Artifact's Activity row Cmd/Ctrl-clicked where Artifacts open in windows: opens or raises that Artifact's
  * window (`artifact_opened` is `activity`), focus back to the row when it closes; the row's card is the viewer's
  * head until its data is in. True when it opened/raised one (the row opens nothing else).

@@ -87,3 +87,23 @@ export function capturePointAnchor(
     },
   };
 }
+
+/**
+ * Call when a right-click at (x, y) opens a menu of ours (one held open by its
+ * caller, without Base UI's ContextMenu Trigger). On macOS `contextmenu` fires
+ * on the right button's press, so that click's release comes after the menu
+ * is open, and Base UI's menu items take a right-button release over them as
+ * a choice (press, drag, release). Its Trigger ignores a release within 1px of
+ * where the menu opened; our menus have no Trigger. Near the window's right
+ * edge the menu is shifted under the pointer, so the release picked the item
+ * there (often Copy link) and the menu closed itself (#triage:#702). This
+ * stops that release before React sees it, as the Trigger does: the next one,
+ * right button, in a menu, within 1px. Press, drag and release still chooses.
+ */
+export function ignoreOpeningRightRelease(x: number, y: number, target: Pick<Window, "addEventListener"> = window): void {
+  target.addEventListener("mouseup", (event) => {
+    const element = event.target as Partial<Element> | null;
+    const atOpeningPoint = Math.abs(event.clientX - x) <= 1 && Math.abs(event.clientY - y) <= 1;
+    if (event.button === 2 && atOpeningPoint && typeof element?.closest === "function" && element.closest('[role="menu"]')) event.stopPropagation();
+  }, { capture: true, once: true });
+}

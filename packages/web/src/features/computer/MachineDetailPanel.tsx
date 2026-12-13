@@ -245,7 +245,6 @@ export function MachineDetailPanel({
   const {
     cardState,
     versionTier,
-    webUpgradeOn,
     upgradeRefusal,
     recommendRepair,
     upgradeRequest,
@@ -348,6 +347,7 @@ export function MachineDetailPanel({
         {versionTier.kind !== "none" && !isThisDevice && (
           <div className="px-(--surface-inset) pt-4">
             <ComputerVersionNotice
+              machineId={machine.id}
               tier={versionTier}
               computerVersion={noticeComputerVersion(machine, versionTier)}
               canManage={canManageMachines}
@@ -692,7 +692,6 @@ export function MachineDetailPanel({
                   canControl={canControl}
                   cardState={cardState}
                   versionTier={versionTier}
-                  webUpgradeOn={webUpgradeOn}
                   upgradeRefusal={upgradeRefusal}
                   recommendRepair={recommendRepair}
                   upgradeRequest={upgradeRequest}

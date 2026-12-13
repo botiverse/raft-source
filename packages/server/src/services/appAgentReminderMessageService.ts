@@ -2,7 +2,7 @@ import { insertMessageBody } from "./messageBodyWriter";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
-import { APP_AGENT_REMINDER_WRITE_GROUP, currentDate } from "@botiverse/raft-shared";
+import { APP_AGENT_REMINDER_WRITE_GROUP, currentDate, quoted, storedSystemTextParts, systemText } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
 import {
   agentPrivateSurfaces,
@@ -11,6 +11,7 @@ import {
   channelAgents,
   channels,
   messages,
+  oauthClients,
 } from "../db/schema";
 import type { AgentOrchestrator } from "./agentOrchestrator";
 import type { VerifiedAppInstallationCredential } from "./appInstallationCredentialService";
@@ -190,14 +191,21 @@ export async function writeAppAgentReminderMessage(input: {
       const channel = await findOrCreateRemindersSurface(tx, agent, now);
       await assertAgentOnlyAudience(tx, channel, agent);
 
+      // The whole string is the app's: one quoted value, with the app's client key (a closed type),
+      // so an agent's reader prints Raft's own line above it from the row's kind and that key
+      // (agentSystemParts.ts) and the app's text behind the gutter. The stored content is the
+      // app's string, unchanged.
+      const [client] = await tx.select({ clientKey: oauthClients.clientId }).from(oauthClients).where(eq(oauthClients.id, credential.clientId)).limit(1);
+      const reminderText = systemText`${quoted("app_text", input.text, { app: client?.clientKey })}`;
       const [message] = await insertMessageBody(tx, {
         id: randomUUID(),
         channelId: channel.id,
         senderType: "user",
         senderId: "system",
         messageType: "system",
-        content: input.text,
+        content: reminderText.content,
         searchText: input.text,
+        systemParts: storedSystemTextParts(reminderText),
         // notify-exclude: the agent IS the intended reader and must see this
         // unread, so no causalActor.
         systemSubtype: AGENT_REMINDER_SYSTEM_SUBTYPE,

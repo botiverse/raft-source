@@ -200,6 +200,8 @@ export interface ActionsResponseBody {
   code: string;
   errorCode: string;
   issues: ActionCardFormIssue[];
+  /** POST .../close on a card that had already ended (the close press is idempotent). */
+  alreadyEnded?: true;
 }
 
 /** `client`: the sending client's own headers (X-Raft-Client-Platform, User-Agent). */

@@ -3,7 +3,6 @@ import { lockJointTaskWriteAuthority, type JointTaskWriteActor } from "./jointTa
 import { resolveJointHumanEntrySql, jointHumanConnectedIdentitySql, jointMembershipRemovalPendingSql, acquireJointSourceExitFlagReadLock, jointHumanHasLiveSourceSql, resolveJointSourceExitJointIds } from "./jointHumanMembershipAccess";
 import { conversionReadChannelIdsQuery, conversionReadChannelPredicate } from "./channelConversionReadScope";
 import { withChannelWriterFence, assertChannelWritableInTransaction } from "./channelConversionFenceService";
-import { recordAssistantOwnerTaskAction } from "./assistantService";
 import { messageCountsAsUnreadActivitySql } from "./inboxUnreadEligibility";
 import { randomUUID } from "node:crypto";
 import { eq, and, inArray, sql, asc, isNotNull, isNull, lte, or, type SQL } from "drizzle-orm";
@@ -13,6 +12,7 @@ import {
   messages,
   users,
   agents,
+  servers,
   channels,
   channelAgents,
   channelHumans,
@@ -43,6 +43,10 @@ import {
   resolveTaskCreateStatus,
   type TaskCreateStatus,
   type TaskCreateStatusRefusal,
+  formatAgentFormerSender,
+  quoted,
+  storedSystemTextParts,
+  systemText,
 } from "@botiverse/raft-shared";
 import { isMessageShortId, messageIdShortPrefixConditions, UUID_RE } from "../lib/messageId";
 import { buildSearchText } from "./searchTokenizer";
@@ -56,6 +60,7 @@ import {
 import { asTaskChannelType, getTaskReadOnlyReason, resolveTaskChannelSurfaces, type TaskChannelSurface, type TaskChannelType } from "./taskChannelSurface";
 import { canView, visibleRootChannelIds } from "./visibilityService";
 import { loadTaskCurrentProjectionsByTaskId } from "./messageTaskProjection";
+import { agentNamedActorMarkField, agentTaskActorMarkFields, agentTaskHistoryActorMarkField, isLiveAgentRow, isLiveUserRow } from "./agentAccountMarks";
 import { ensureTaskConversation } from "./taskConversationService";
 import { resolveSystemMessageQuietForPeople } from "./systemMessageHistoryOnly";
 import { pendingTaskConversationFollowerSql, TASK_V2_RETIRED_IN_REVIEW_REASON, taskAliasColumns, taskV2StoredStatus } from "./taskV2Mode";
@@ -360,26 +365,32 @@ export function getTaskClaimConflictReason(
   return null;
 }
 
+/**
+ * An actor's handle and whether it is a live account's own (platform/actors.ts
+ * isLiveUserRow, isLiveAgentRow), from one primary-key read. The name is the
+ * stored one whatever the account's state: people's surfaces read it as before.
+ */
 async function resolveActorHandle(
   executor: DatabaseExecutor,
   actorType: "user" | "agent" | null,
   actorId: string | null,
-): Promise<string | null> {
-  if (!actorType || !actorId) return null;
+): Promise<{ name: string | null; live: boolean }> {
+  if (!actorType || !actorId) return { name: null, live: false };
   if (actorType === "user") {
     const [row] = await executor
-      .select({ name: users.name })
+      .select({ name: users.name, retiredAt: users.retiredAt })
       .from(users)
       .where(eq(users.id, actorId))
       .limit(1);
-    return row?.name ?? null;
+    return { name: row?.name ?? null, live: isLiveUserRow(row) };
   }
   const [row] = await executor
-    .select({ name: agents.name })
+    .select({ name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt })
     .from(agents)
+    .innerJoin(servers, eq(servers.id, agents.serverId))
     .where(eq(agents.id, actorId))
     .limit(1);
-  return row?.name ?? null;
+  return { name: row?.name ?? null, live: isLiveAgentRow(row) };
 }
 
 /**
@@ -412,16 +423,23 @@ async function describeTaskClaimRejection(
   if (reason !== "already assigned" || !task.taskAssigneeType || !task.taskAssigneeId) {
     return { rejected: true, reason, conflict: null };
   }
-  const assigneeName = await resolveActorHandle(executor, task.taskAssigneeType, task.taskAssigneeId);
+  const { name: assigneeName, live } = await resolveActorHandle(executor, task.taskAssigneeType, task.taskAssigneeId);
+  // The claimant reads this answer. An agent is told a holder's name as a
+  // handle only while that holder is a live account: otherwise its sentence
+  // names the fixed word and the conflict carries the mark
+  // (agentNamedActorMarkField). A person's answer is the same as ever.
+  const mark = claimedByType === "agent" ? agentNamedActorMarkField({ name: assigneeName, live }) : {};
+  const holder = formatAgentFormerSender(mark.no_current_handle, task.taskAssigneeType)
+    ?? (assigneeName ? `@${assigneeName}` : "unknown");
   return {
     rejected: true,
-    reason: assigneeName ? `already assigned to @${assigneeName}` : "already assigned to <unresolved>",
+    reason: `already assigned to ${holder}`,
     conflict: {
       kind: "claim_conflict",
       conflictScope: "implementation_execution",
       blockedActions: [...CLAIM_CONFLICT_BLOCKED_ACTIONS],
       unblockedActionExamples: [...CLAIM_CONFLICT_UNBLOCKED_ACTION_EXAMPLES],
-      currentAssignee: { type: task.taskAssigneeType, name: assigneeName },
+      currentAssignee: { type: task.taskAssigneeType, name: assigneeName, ...mark },
       taskStatus: task.taskStatus ?? null,
       claimedAt: task.taskClaimedAt ? task.taskClaimedAt.toISOString() : null,
       observedAt: new Date().toISOString(),
@@ -513,14 +531,16 @@ async function lockTaskCreationAssigneeIdentity(
 
   // A person counts only as a member of this server: whether a user id exists
   // on some other server is not this server's to say, so an outsider reads
-  // like an id that doesn't exist ("assignee not found").
+  // like an id that doesn't exist ("assignee not found"). So does a person
+  // whose account is gone (isLiveUserRow): a retired person keeps their
+  // memberships, and takes no task.
   const [identity] = await tx
-    .select({ id: users.id })
+    .select({ name: users.name, retiredAt: users.retiredAt })
     .from(users)
     .innerJoin(serverMembers, and(eq(serverMembers.userId, users.id), eq(serverMembers.serverId, serverId)))
     .where(eq(users.id, assignee.id))
     .for("no key update", { of: users });
-  return Boolean(identity);
+  return isLiveUserRow(identity);
 }
 
 async function lockTaskCreationAssigneeMembership(
@@ -601,8 +621,9 @@ async function lockTaskAssigneeEligibility(
   await acquireJointSourceExitFlagReadLock(tx);
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`joint-human-membership:${joint.id}`},0))`);
   if (assignee.type === "user") {
-    const [identity] = await tx.select({ id: users.id }).from(users).where(eq(users.id, assignee.id)).limit(1);
-    if (!identity) return "assignee not found";
+    // As lockTaskCreationAssigneeIdentity: a person whose account is gone takes no task.
+    const [identity] = await tx.select({ name: users.name, retiredAt: users.retiredAt }).from(users).where(eq(users.id, assignee.id)).limit(1);
+    if (!isLiveUserRow(identity)) return "assignee not found";
     // Hold the authoritative member, not a source CH or another channel's
     // row after J. Source departure/role writers own SM before J.
     const membership = await tx.select({ id: jointChannelMembers.userId }).from(jointChannelMembers).where(and(
@@ -811,7 +832,15 @@ async function enrichWithNames(rows: MessageRow[], executor: DatabaseExecutor = 
  * `messages.task_*` is retained as a frozen snapshot (rollback ledger, @stdrc
  * 2026-07-31 keep-and-observe) but is no longer read as truth by anything here.
  */
-export async function listTasks(channelId: string, statusFilter?: TaskStatus, opts: { taskIds?: readonly string[] } = {}) {
+export async function listTasks(
+  channelId: string,
+  statusFilter?: TaskStatus,
+  opts: {
+    taskIds?: readonly string[];
+    /** An agent's read: the rows carry the marks of a creator or assignee that is not a live account (enrichTaskRows). */
+    agentAccountMarks?: boolean;
+  } = {},
+) {
   const db = getDb();
 
   const taskConditions = [conversionReadChannelPredicate(tasks.channelId, channelId)];
@@ -832,7 +861,7 @@ export async function listTasks(channelId: string, statusFilter?: TaskStatus, op
 
   // A single-channel board includes current-text provenance. Do not present
   // fallback provenance as a complete result if its queries fail.
-  return enrichTaskRows(taskRows, db, { failClosedCurrentProjection: true });
+  return enrichTaskRows(taskRows, db, { failClosedCurrentProjection: true, agentAccountMarks: opts.agentAccountMarks });
 }
 
 // Backlog is not here on purpose: parked work is not active (raft-design decision 0042).
@@ -899,7 +928,8 @@ export async function listTasksAssignedToAgent(
     .innerJoin(readSurface, eq(tasks.channelId, readSurface.storageChannelId))
     .where(and(...conditions))
     .orderBy(asc(tasks.channelId), asc(tasks.taskNumber), asc(tasks.id), asc(readSurface.position));
-  const enriched = await enrichTaskRows(rows.map(row => row.task));
+  // An agent's own list: the creator's mark (and the assignee's: the agent itself) as on its board.
+  const enriched = await enrichTaskRows(rows.map(row => row.task), db, { agentAccountMarks: true });
   const surfaceByTask = new Map(rows.map(row => [row.task.id, row.readChannelId]));
   return enriched.map(task => ({ ...task, channelId: surfaceByTask.get(task.id)! }));
 }
@@ -1097,10 +1127,13 @@ async function loadCanonicalMessageIds(
 
 /**
  * The server task board's conversations for one human, ordered by (name, id):
- * the visible public, private and joint channels (visibilityService), minus
- * archived ones. DMs stay off the board by product choice (an agent's
- * `task list --mine` does list them); threads never carry tasks. Guests get
- * the same rule: the board lists what canView lets them read.
+ * the visible public, private and joint channels and the human's own DMs
+ * (visibilityService), minus archived ones; threads never carry tasks.
+ * A DM is a candidate only through the human's own channel_humans row and
+ * canView reads it only for a participant (no server role widens that), so
+ * a DM's tasks list for its participants and nobody else (#triage:#726).
+ * Guests get the same rule: the board lists what canView lets them read
+ * (never a DM).
  */
 async function listServerTaskBoardChannelIds(serverId: string, userId: string): Promise<string[]> {
   const { roots } = await visibleRootChannelIds(
@@ -1108,15 +1141,15 @@ async function listServerTaskBoardChannelIds(serverId: string, userId: string): 
     // The board reads top-level tasks only: no thread candidates, no joint storage map.
     { includeThreads: false },
   );
-  const boardTypes = new Set(["channel", "private", "joint"]);
+  const boardTypes = new Set(["channel", "private", "joint", "dm"]);
   return roots
     .filter((root) => boardTypes.has(root.type) && root.archivedAt === null)
     .map((root) => root.id);
 }
 
 /**
- * List tasks for all visible non-DM, non-thread, non-archived task surfaces in
- * a server (see listServerTaskBoardChannelIds). Joint rows are read from
+ * List tasks for all visible non-thread, non-archived task surfaces in a
+ * server, the viewer's own DMs included (see listServerTaskBoardChannelIds). Joint rows are read from
  * canonical storage but projected back to the local channel id, and remain
  * membership-gated even though ordinary public-channel tasks are
  * server-visible; private channels likewise list only for their members.
@@ -2216,7 +2249,19 @@ function isPreV2HostedSource(row: typeof tasks.$inferSelect): boolean {
 async function enrichTaskRows(
   rows: (typeof tasks.$inferSelect)[],
   executor: DatabaseExecutor = getDb(),
-  options: { includeCurrentProjection?: boolean; failClosedCurrentProjection?: boolean; includeCreatorMembership?: boolean } = {},
+  options: {
+    includeCurrentProjection?: boolean;
+    failClosedCurrentProjection?: boolean;
+    includeCreatorMembership?: boolean;
+    /**
+     * An agent's read (the board, `--mine`, the task view): each row carries
+     * `createdByNoCurrentHandle` / `claimedByNoCurrentHandle` for a creator or
+     * an assignee that is not a live account (agentTaskActorMarkFields),
+     * judged on the rows the names are read from. Off: the keys are absent
+     * (the rows people's clients are served from).
+     */
+    agentAccountMarks?: boolean;
+  } = {},
 ) {
   if (rows.length === 0) return [];
   // Callers inside a transaction MUST pass `tx`: the assigned-create path holds
@@ -2256,7 +2301,7 @@ async function enrichTaskRows(
   ] = await Promise.all([
     userIdList.length > 0
       ? db
-          .select({ id: users.id, name: users.name, displayName: users.displayName })
+          .select({ id: users.id, name: users.name, displayName: users.displayName, retiredAt: users.retiredAt })
           .from(users)
           .where(inArray(users.id, userIdList))
       : Promise.resolve([]),
@@ -2268,8 +2313,11 @@ async function enrichTaskRows(
             name: agents.name,
             displayName: agents.displayName,
             deletedAt: agents.deletedAt,
+            // With `deletedAt`, whether the agent is a live account (isLiveAgentRow): `agents.server_id` is NOT NULL with a foreign key.
+            serverDeletedAt: servers.deletedAt,
           })
           .from(agents)
+          .innerJoin(servers, eq(servers.id, agents.serverId))
           .where(inArray(agents.id, agentIdList))
       : Promise.resolve([]),
     channelIds.length > 0
@@ -2301,15 +2349,21 @@ async function enrichTaskRows(
     type: TaskChannelType;
   }>();
 
+  // The live accounts among the people and agents named (platform/actors.ts), by `<type>:<id>` as the rows name them.
+  const liveActors = new Set<string>();
+  const isLiveActor = (type: string | null, id: string) => liveActors.has(`${type === "user" ? "user" : "agent"}:${id}`);
+
   for (const u of userRows) {
     nameMap.set(u.id, u.displayName || u.name || "User");
     handleMap.set(u.id, u.name || "User");
+    if (isLiveUserRow(u)) liveActors.add(`user:${u.id}`);
   }
 
   for (const a of agentRows) {
     nameMap.set(a.id, a.displayName || a.name || "Agent");
     handleMap.set(a.id, a.name || "Agent");
     agentPresenceMap.set(a.id, { serverId: a.serverId, deletedAt: a.deletedAt });
+    if (isLiveAgentRow(a)) liveActors.add(`agent:${a.id}`);
   }
 
   for (const channel of channelRows) {
@@ -2505,6 +2559,12 @@ async function enrichTaskRows(
     claimedByType: t.claimedByType ?? null,
     claimedById: t.claimedById ?? null,
     claimedByName: t.claimedById ? handleMap.get(t.claimedById) || "Unknown" : null,
+    ...(options.agentAccountMarks
+      ? agentTaskActorMarkFields({
+          creatorLive: isLiveActor(t.createdByType, t.createdById),
+          assigneeLive: t.claimedById ? isLiveActor(t.claimedByType, t.claimedById) : null,
+        })
+      : {}),
     claimedAt: t.claimedAt?.toISOString() ?? null,
     completedAt: t.completedAt?.toISOString() ?? null,
     requiresResourceReceipt: t.requiresResourceReceipt,
@@ -2684,14 +2744,8 @@ async function recordTaskEvent(
     actorId,
     payload,
   }).returning();
-  // RFC 077: a person's task change rings their personal assistant (owner action).
-  if (actorType === "user" && actorId && OWNER_ACTION_TASK_EVENTS.has(eventType)) {
-    await recordAssistantOwnerTaskAction({ actorUserId: actorId, taskRowId }, tx);
-  }
   return event;
 }
-
-const OWNER_ACTION_TASK_EVENTS = new Set(["status_changed", "reopened", "closed", "assignee_changed"]);
 
 export type TaskAmendPatch = {
   title?: string;
@@ -2865,8 +2919,14 @@ export type TaskHistoryEvent = {
   createdAt: string;
 };
 
-/** Read the complete append-only lifecycle/amendment history for one task. */
-export async function listTaskHistory(taskId: string): Promise<TaskHistoryEvent[] | string> {
+/**
+ * Read the complete append-only lifecycle/amendment history for one task.
+ * `agentAccountMarks` (an agent's read): each event whose actor's name is not
+ * a live account's own handle carries `actorNoCurrentHandle: true`
+ * (agentTaskHistoryActorMarkField), judged on the rows the names are read
+ * from: no query more than a person's read makes.
+ */
+export async function listTaskHistory(taskId: string, opts: { agentAccountMarks?: boolean } = {}): Promise<Array<TaskHistoryEvent & { actorNoCurrentHandle?: true }> | string> {
   const owner = await resolveTaskById(taskId);
   if (!owner) return "task not found";
   if (owner.source !== "tasks" || isOrphanTask(owner)) {
@@ -2879,26 +2939,40 @@ export async function listTaskHistory(taskId: string): Promise<TaskHistoryEvent[
     .orderBy(asc(taskEvents.seq));
 
   const actorNames = new Map<string, string>();
+  const liveActors = new Set<string>();
   const userIds = [...new Set(rows.filter((row) => row.actorType === "user" && row.actorId).map((row) => row.actorId!))];
   const agentIds = [...new Set(rows.filter((row) => row.actorType === "agent" && row.actorId).map((row) => row.actorId!))];
   if (userIds.length > 0) {
-    const actorRows = await db.select({ id: users.id, name: users.name }).from(users).where(inArray(users.id, userIds));
-    for (const actor of actorRows) actorNames.set(`user:${actor.id}`, actor.name);
+    const actorRows = await db.select({ id: users.id, name: users.name, retiredAt: users.retiredAt }).from(users).where(inArray(users.id, userIds));
+    for (const actor of actorRows) {
+      actorNames.set(`user:${actor.id}`, actor.name);
+      if (isLiveUserRow(actor)) liveActors.add(`user:${actor.id}`);
+    }
   }
   if (agentIds.length > 0) {
-    const actorRows = await db.select({ id: agents.id, name: agents.name }).from(agents).where(inArray(agents.id, agentIds));
-    for (const actor of actorRows) actorNames.set(`agent:${actor.id}`, actor.name);
+    const actorRows = await db.select({ id: agents.id, name: agents.name, deletedAt: agents.deletedAt, serverDeletedAt: servers.deletedAt }).from(agents)
+      .innerJoin(servers, eq(servers.id, agents.serverId))
+      .where(inArray(agents.id, agentIds));
+    for (const actor of actorRows) {
+      actorNames.set(`agent:${actor.id}`, actor.name);
+      if (isLiveAgentRow(actor)) liveActors.add(`agent:${actor.id}`);
+    }
   }
 
-  return rows.map((row) => ({
-    id: row.id,
-    seq: row.seq,
-    eventType: row.eventType,
-    actorType: row.actorType,
-    actorName: row.actorId ? actorNames.get(`${row.actorType}:${row.actorId}`) ?? null : null,
-    payload: row.payload,
-    createdAt: row.createdAt.toISOString(),
-  }));
+  return rows.map((row) => {
+    const key = `${row.actorType}:${row.actorId}`;
+    const actorName = row.actorId ? actorNames.get(key) ?? null : null;
+    return {
+      id: row.id,
+      seq: row.seq,
+      eventType: row.eventType,
+      actorType: row.actorType,
+      actorName,
+      ...(opts.agentAccountMarks ? agentTaskHistoryActorMarkField({ type: row.actorType, name: actorName, live: liveActors.has(key) }) : {}),
+      payload: row.payload,
+      createdAt: row.createdAt.toISOString(),
+    };
+  });
 }
 
 /** Create one or more tasks in a channel. Returns created tasks with enriched names. */
@@ -4510,8 +4584,9 @@ export async function recordTaskResourceReceipt(
       const ownerLocal = [...conversation.localByServer.values()]
         .find((local) => local.localParentChannelId === input.teardownOwnerTargetChannelId)
         ?? conversation.localByServer.get(input.teardownOwnerServerId);
-      const content = `🧾 Resource receipt recorded for #${observed.taskNumber} "${summarizeTaskTitle(observed.title)}": `
-        + `${summarizeTaskTitle(normalized.object)} · teardown ${normalized.teardown_owner} · expires ${normalized.expiry}`;
+      // The title is a quoted value of the line (shared systemText.ts); the receipt's own fields are not marked yet.
+      const receiptText = systemText`🧾 Resource receipt recorded for #${observed.taskNumber} "${quoted("title", summarizeTaskTitle(observed.title))}": ${summarizeTaskTitle(normalized.object)} · teardown ${normalized.teardown_owner} · expires ${normalized.expiry}`;
+      const content = receiptText.content;
       const [line] = await insertMessageBody(tx, {
         // Messages live in the canonical conversation (joint: on storage).
         channelId: conversation.canonicalChannelId,
@@ -4523,6 +4598,7 @@ export async function recordTaskResourceReceipt(
         causalActorType: input.actorType,
         causalActorId: input.actorId,
         systemSubtype: "task.lifecycle_thread",
+        systemParts: storedSystemTextParts(receiptText),
         quietForPeople: receiptLineQuietForPeople,
       }).returning();
       if (!line) throw new Error("Failed to persist the resource receipt line");

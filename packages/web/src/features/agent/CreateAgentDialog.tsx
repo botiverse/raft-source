@@ -63,6 +63,7 @@ import { ProposedEnvVarsField } from "./ProposedEnvVarsField";
 import { proposedEnvVarEntries, proposedEnvVarsForSubmit } from "./proposedEnvVars";
 import { SuggestedRuntimeNotice } from "./SuggestedRuntimeNotice";
 import { showCreatedAgentToast } from "./createdAgentToast";
+import { channelDisplayName } from "../../components/agent/channelDisplayName";
 
 const AddSeatsDialog = deferredDialog(() => import("../../components/billing/AddSeatsDialog"));
 
@@ -1013,27 +1014,27 @@ export function CreateAgentDialog({
 
         <form id={formId} noValidate onSubmit={handleSubmit} className="flex flex-col md:min-h-0 md:flex-1 md:overflow-hidden">
           <div className="flex flex-col gap-0 md:grid md:grid-cols-[0.95fr_1.05fr] md:min-h-0 md:flex-1 md:overflow-hidden">
-            <div className={`${SETUP_PAPER} flex flex-col border-b border-line-seam px-8 py-5 text-foreground md:min-h-0 md:justify-center md:border-b-0 md:border-r md:py-8`}>
+            <div className={`${SETUP_PAPER} flex flex-col border-b border-line-seam px-5 py-4 text-foreground md:min-h-0 md:justify-center md:border-b-0 md:border-r md:px-8 md:py-8`}>
               <div className={SETUP_PAPER_DOT_GRID} aria-hidden="true" />
-              <div className={`${SETUP_STICKER_CARD} mx-auto flex w-full max-w-[320px] rotate-[-1.5deg] flex-col items-center px-6 pb-6 pt-7 text-center`}>
-                <div className="relative mb-3 md:mb-5" data-testid="cindy-avatar-entrance">
+              <div className={`${SETUP_STICKER_CARD} mx-auto grid w-full max-w-[320px] rotate-[-1.5deg] grid-cols-[auto_1fr] items-center gap-x-4 px-5 py-4 text-left md:flex md:flex-col md:px-6 md:pb-6 md:pt-7 md:text-center`}>
+                <div className="relative row-span-2 md:mb-5" data-testid="cindy-avatar-entrance">
                   <span className="onboarding-cindy-pop-mark absolute -right-5 top-1 size-3 rotate-12 rounded-[2px] border-[1.5px] border-sticker-ink bg-success" aria-hidden="true" />
                   <span className="onboarding-cindy-pop-mark absolute -left-5 top-8 size-2.5 -rotate-12 rounded-[2px] border-[1.5px] border-sticker-ink bg-sticker-paper [animation-delay:70ms]" aria-hidden="true" />
-                  {/* Cindy is the onboarding hero: the DS xl sticker (99, hard
-                      brand-art shadow) at every width. */}
+                  {/* Cindy is the onboarding hero: the DS xl sticker (99) at every width. On a phone the card is a row and
+                      the step scrolls once, in its page; only a modal or a sheet, which clips, scrolls the form (#onboarding-AAA-v3:#30). */}
                   <AvatarSlot context="profile-hero" type="agent" agentAvatarUrl="pixel:mug" className="onboarding-cindy-entrance z-raised" />
                 </div>
-                <h2 className="text-title md:text-display">
+                <h2 className="self-end text-title md:self-auto md:text-display">
                   {formatMessage({ id: "agent.create.cindyName" })}
                 </h2>
                 {/* No role badge under the name: the blurb says what she does for you. */}
-                <p className="mt-2 text-callout font-medium text-foreground-muted md:mt-3 md:text-body">
+                <p className="mt-1 self-start text-callout font-medium text-foreground-muted md:mt-3 md:self-auto md:text-body">
                   {formatMessage({ id: "agent.create.cindyHeroDescription" })}
                 </p>
               </div>
             </div>
 
-            <ScrollArea className="max-h-[min(70dvh,calc(100dvh-12rem))] md:max-h-none md:min-h-0" contentClassName="px-6 py-6 md:px-8">
+            <ScrollArea className={`${onboardingShell === "modal" ? "max-h-[min(70dvh,calc(100dvh-12rem))]" : "in-data-[narrow=sheet]:max-h-[min(70dvh,calc(100dvh-12rem))]"} md:max-h-none md:min-h-0`} contentClassName="px-6 py-6 md:px-8">
               {atLimit && (
                 <Banner status="warning" className="mb-4">
                   <BannerDescription>
@@ -1110,6 +1111,11 @@ export function CreateAgentDialog({
                   reserveRuntimeMessage={false}
                   runtimesRescanning={runtimesRescanning}
                   onRescanRuntimes={selectedMachineId ? handleRescanRuntimes : undefined}
+                  upgradeServerId={currentServer?.id}
+                  upgradeMachineId={selectedMachineId}
+                  upgradeRuntimeVersion={selectedMachine?.runtimeVersions?.[runtime] ?? null}
+                  upgradeComputerVersion={selectedMachine?.computerVersion ?? selectedMachine?.daemonVersion ?? null}
+                  upgradeCanManage={runtimeAuthVisible}
                   envVarsCopy={envVarsCopy}
                 />
               </div>
@@ -1242,7 +1248,7 @@ export function CreateAgentDialog({
             >
               {formatMessage(
                 { id: "agent.create.autoJoinChannel" },
-                { channel: `#${autoJoinChannelName}` },
+                { channel: channelDisplayName({ name: autoJoinChannelName }, { formatMessage }).label },
               )}
             </p>
           )}
@@ -1363,13 +1369,7 @@ export function CreateAgentDialog({
           <StableField
             label={formatMessage({ id: "agent.create.name" })}
             required
-            hint={
-              nameLocked
-                ? onboarding
-                  ? formatMessage({ id: "agent.create.fixedForOnboarding" })
-                  : formatMessage({ id: "agent.create.prefilledByActionCard" })
-                : undefined
-            }
+            hint={nameLocked && !onboarding ? formatMessage({ id: "agent.create.prefilledByActionCard" }) : undefined}
             error={inlineNameError}
             htmlFor="create-agent-name"
             labelAccessory={nameLocked ? undefined : (
@@ -1431,11 +1431,9 @@ export function CreateAgentDialog({
               maxLength={PROFILE_DESCRIPTION_MAX_LENGTH}
               readOnly={descriptionLocked}
             />
-            {descriptionLocked ? (
+            {descriptionLocked && !onboarding ? (
               <div className="mt-1 text-caption text-foreground-hint">
-                {onboarding
-                  ? formatMessage({ id: "agent.create.fixedForOnboarding" })
-                  : formatMessage({ id: "agent.create.prefilledByActionCard" })}
+                {formatMessage({ id: "agent.create.prefilledByActionCard" })}
               </div>
             ) : null}
           </StableField>
@@ -1463,6 +1461,7 @@ export function CreateAgentDialog({
               upgradeServerId={currentServer?.id}
               upgradeMachineId={selectedMachineId}
               upgradeRuntimeVersion={selectedMachine?.runtimeVersions?.[runtime] ?? null}
+              upgradeComputerVersion={selectedMachine?.computerVersion ?? selectedMachine?.daemonVersion ?? null}
               upgradeCanManage={runtimeAuthVisible}
               envVarsCopy={envVarsCopy}
             />

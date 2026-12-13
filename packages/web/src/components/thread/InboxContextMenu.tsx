@@ -85,7 +85,7 @@ export function InboxContextMenu({ ctxMenu, onClose, onDone, onUnfollow }: {
     const { channels, dmChannels } = useChannelStore.getState();
     // A thread in an agent's Lounge is labelled with the Lounge's name, as its row is.
     onUnfollow(item, loungeTitleNow(formatMessage, item.parentChannelId)
-      ?? itemFilterChannelLabel(item, channels, dmChannels));
+      ?? itemFilterChannelLabel(item, channels, dmChannels, formatMessage));
   }, [formatMessage, item, onClose, onUnfollow]);
 
   const handleFollow = useCallback(async () => {

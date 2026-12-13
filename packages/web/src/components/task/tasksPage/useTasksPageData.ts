@@ -9,6 +9,7 @@ import type { ServerTaskBoardFilters, ServerTaskCounts } from "./tasksPageApi";
 import { laneUnknownIds, mergedLaneTasks } from "./tasksPageModel";
 import type { LaneSpec } from "./tasksPageModel";
 import { TasksPageShownContext } from "./tasksPageShown";
+import { useTaskMovesInFlight } from "../taskBoardOptimisticMove";
 
 /** After live task changes the counts are read again at most this often (every live change moves liveRevision). */
 export const COUNTS_REFRESH_MIN_INTERVAL_MS = 10_000;
@@ -66,9 +67,12 @@ export function useMergedTasksLanes(
     return laneUnknownIds(lanes, reads, knownById, viewerId, liveChangeOf).filter((id) => !checked.has(id));
   }, [knownById, lanes, reads, viewerId]);
   const syncedCount = reads[0]?.syncedCount ?? null;
+  // A board move shown before its answer: the count is from before it, so no re-read against it (only this one is
+  // held; taskBoardOptimisticMove).
+  const moving = useTaskMovesInFlight();
   // Only resync against a current server count; a known count of 0 keeps skipping
   // initial reads even while liveRevision ticks between throttled count refreshes.
-  const disagrees = loaded && !hasMore && countCurrent && count !== null && count !== tasks.length && syncedCount !== count;
+  const disagrees = !moving && loaded && !hasMore && countCurrent && count !== null && count !== tasks.length && syncedCount !== count;
   const resync = loading || folded || !shown ? null : unknownIds.length > 0 ? { checkedIds: unknownIds } : disagrees && count !== null ? { syncedCount: count } : null;
   const resyncKey = resync ? JSON.stringify(resync) : null;
   const resyncRef = useRef(resync);

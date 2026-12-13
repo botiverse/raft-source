@@ -11,7 +11,7 @@ import { SEAM_COLUMN_MIN_WIDTH } from "../ui/seamCascade";
 import { CONVERSATION, planRow, SHORTCUT_HELP, sideColumnOf, splitPair, TASKS_PAGE_TASK, THREAD, unitWidths } from "./rowPlan";
 import type { PlanColumn, RowPlan } from "./rowPlan";
 import { applyRowFacts } from "./rowFacts";
-import { activeUnit, restoreRowExpand, useRowPlanStore } from "./rowPlanStore";
+import { activeUnit, isWorkspaceShellRegion, restoreRowExpand, useRowPlanStore } from "./rowPlanStore";
 
 /**
  * MainLayout's row laid out by the #189 rules (#proj-raft-ui:#189, the design lead's prototype pt_141adb2e): every
@@ -202,7 +202,8 @@ export function useRowPlan(source: RowPlanSource, row?: HTMLElement | null): Row
     // (The first plan, a reload, keeps a thread's Focus Mode as it was saved.)
     // (Nor the Tasks page's task joining the row in its Focus Mode, kept from a reload or from before the page was
     // left: it is the expansion, no column opening into it.)
-    const opening = (region: string) => !before?.has(region) && !(region === TASKS_PAGE_TASK && plan.expanded === TASKS_PAGE_TASK);
+    // (Nor a maximized pane's column of the workspace tabs shell, coming back with its channel: it is the expansion.)
+    const opening = (region: string) => !before?.has(region) && !(region === TASKS_PAGE_TASK && plan.expanded === TASKS_PAGE_TASK) && !(isWorkspaceShellRegion(region) && plan.expanded === region);
     if (before && plan.expanded !== null && [...regions].some(opening)) restoreRowExpand();
     // The expanded region left the row (closed): nothing is expanded any more. The thread's Focus Mode applied where
     // another region was expanded (a switch, rowPlanStore `toggleRowExpand`): the thread's is the one now.

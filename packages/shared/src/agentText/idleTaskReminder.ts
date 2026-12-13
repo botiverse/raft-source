@@ -8,6 +8,9 @@
 
 import { foldAgentOneLineText } from "../agentMessageText";
 import { formatHint, RAFT_HINTS } from "../agentOps/hint";
+import { isRaftFrameTaskRef, RAFT_FRAME_TASK_STATUS_RE, RAFT_FRAME_WORKER_ID_RE, RAFT_MESSAGE_FRAMES_WRITING } from "./attachedFrames";
+import { raftOneLineValue } from "./attachedFramesWrite";
+import { AGENT_ROW_UNPRINTABLE, agentRowHandle, formatAgentRowTexts, isAgentRowTarget } from "./rowText";
 
 /**
  * Why a task is listed: `new_session` (the first reminder of a new session
@@ -63,11 +66,16 @@ export function formatIdleTaskReminderDuration(ms: number): string {
  * The "why" of one listed task: `newly yours (assigned by @stdrc)`, `@tenny
  * replied`, `untouched for 2h`, `new session`, `you created it, nobody took it
  * (untouched for 8h)`.
+ *
+ * `frames` (default: the writers' switch, RAFT_MESSAGE_FRAMES_WRITING): the
+ * actor is named only as a handle (agentRowHandle); any other name reads as
+ * no actor does (`someone replied`, `newly yours`).
  */
-export function formatIdleTaskReminderWhy(why: IdleTaskReminderWhy): string {
+export function formatIdleTaskReminderWhy(why: IdleTaskReminderWhy, frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string {
   // Not "waiting on you": nobody is on it (cindyz, notification step 2).
-  if (why.noAssignee) return `you created it, nobody took it (${formatIdleTaskReminderWhy({ ...why, noAssignee: false })})`;
-  const actor = why.actorHandle ? `@${why.actorHandle}` : null;
+  if (why.noAssignee) return `you created it, nobody took it (${formatIdleTaskReminderWhy({ ...why, noAssignee: false }, frames)})`;
+  // The writing from before names whatever handle came, folded to one line: it stands mid-line on Raft's line and must not start one.
+  const actor = frames ? agentRowHandle(why.actorHandle) : why.actorHandle ? `@${foldAgentOneLineText(String(why.actorHandle))}` : null;
   switch (why.reason) {
     case "new_session":
       return "new session";
@@ -158,9 +166,54 @@ function formatWorkersOnObjects(workers: ReadonlyArray<{ name: string; object: s
   return workers.length > 5 ? `${shown.join(", ")}, and ${workers.length - 5} more` : shown.join(", ");
 }
 
-/** One listed task: `#ch:#9 [in_progress] Title — untouched for 2h`. */
+/**
+ * One listed task: `#ch:#9 [in_progress] Title — untouched for 2h`. A ref
+ * that holds a line break (it names a board) prints `?` (raftOneLineValue),
+ * and so does a status; the title and the `why` are folded to one line. No
+ * value of the line can start a line of its own.
+ */
 export function formatIdleTaskReminderLine(item: IdleTaskReminderNoticeItem): string {
-  return `${item.ref} [${item.status}] ${foldAgentOneLineText(item.title)} — ${item.why}`;
+  return `${raftOneLineValue(item.ref)} [${raftOneLineValue(String(item.status))}] ${foldAgentOneLineText(item.title)} — ${foldAgentOneLineText(String(item.why))}`;
+}
+
+/** A task's ref as a row's line prints it, and the ref as a text under the row when the line cannot print it. */
+function framedTaskRef(ref: string): { ref: string; texts: Array<{ label: string; text: string }> } {
+  return isAgentRowTarget(ref) && isRaftFrameTaskRef(ref) ? { ref, texts: [] } : { ref: AGENT_ROW_UNPRINTABLE, texts: [{ label: "task", text: String(ref) }] };
+}
+
+/**
+ * One listed task in the frames writing: its line holds the ref, the status
+ * and why it is listed, and its title stands under it, unchanged:
+ *
+ *   #ch:#9 [in_progress] — untouched for 2h
+ *     │ Title
+ *
+ * A status that is not one (RAFT_FRAME_TASK_STATUS_RE) and a ref the line
+ * cannot print (a task ref written the canonical way: isRaftFrameTaskRef) are `?`; the ref is then a text under the
+ * line, and both texts have their label lines (`  task:`, `  title:`).
+ */
+export function formatIdleTaskReminderFramedLines(item: IdleTaskReminderNoticeItem): string[] {
+  const { ref, texts } = framedTaskRef(item.ref);
+  const status = RAFT_FRAME_TASK_STATUS_RE.test(String(item.status)) ? item.status : AGENT_ROW_UNPRINTABLE;
+  return [
+    `${ref} [${status}] — ${foldAgentOneLineText(String(item.why))}`,
+    ...formatAgentRowTexts([...texts, { label: "title", text: String(item.title) }], "several"),
+  ];
+}
+
+/** A parked task in the frames writing: its ref on the line, its title under it. */
+function formatFramedBacklogLines(item: IdleTaskReminderNoticeBacklogItem): string[] {
+  const { ref, texts } = framedTaskRef(item.ref);
+  return [ref, ...formatAgentRowTexts([...texts, { label: "title", text: String(item.title) }], "several")];
+}
+
+/** formatWorkersOnObjects for the frames writing: a Worker is listed only by an id and an object the line can print; any other is counted in `and N more`. */
+function formatFramedWorkersOnObjects(workers: ReadonlyArray<{ name: string; object: string }>): string {
+  const printable = workers.filter((worker) => RAFT_FRAME_WORKER_ID_RE.test(String(worker.name)) && isAgentRowTarget(worker.object));
+  const shown = printable.slice(0, 5).map((worker) => `${worker.name} on ${worker.object}`);
+  const more = workers.length - shown.length;
+  if (shown.length === 0) return "";
+  return more > 0 ? `${shown.join(", ")}, and ${more} more` : shown.join(", ");
 }
 
 /**
@@ -182,11 +235,17 @@ export function formatIdleTaskReminderLine(item: IdleTaskReminderNoticeItem): st
  * first and the rules above apply to "each other task"; without a held task
  * they are left out, since they speak to whoever holds the task. With
  * `rules: false` the rules for held tasks are left out: the context has them.
+ *
+ * `frames` (default: the writers' switch, RAFT_MESSAGE_FRAMES_WRITING): no
+ * title stands on a line of Raft's. Each task's line is followed by its
+ * title behind `  │ ` (formatIdleTaskReminderFramedLines), a parked task's
+ * too; the boards of the tasks nobody took and the Workers are printed only
+ * when the line can print them.
  */
-export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput): string {
+export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput, frames: boolean = RAFT_MESSAGE_FRAMES_WRITING): string {
   const lines: string[] = [
     `[Raft task notice: ${idleTaskReminderNoticeHeader(input.items)}.`,
-    ...input.items.map(formatIdleTaskReminderLine),
+    ...(frames ? input.items.flatMap(formatIdleTaskReminderFramedLines) : input.items.map(formatIdleTaskReminderLine)),
   ];
   const moreAssigned = input.moreAssigned ?? 0;
   if (moreAssigned > 0) {
@@ -195,18 +254,23 @@ export function formatIdleTaskReminderNotice(input: IdleTaskReminderNoticeInput)
   const where = "its conversation";
   if (input.moreNoAssignee) {
     const { count, boards } = input.moreNoAssignee;
-    lines.push(`…and ${count} more you created that nobody took, in later notices. To see them now: ${formatHint(RAFT_HINTS.taskListName())} (${boards.join(", ")}).`);
+    // The writing from before names every board; one whose name holds a line break is `?` (raftOneLineValue).
+    const named = frames ? boards.filter(isAgentRowTarget) : boards.map((board) => raftOneLineValue(String(board)));
+    lines.push(frames && named.length === 0
+      ? `…and ${count} more you created that nobody took, in later notices. To see them now: ${formatHint(RAFT_HINTS.taskListName())}.`
+      : `…and ${count} more you created that nobody took, in later notices. To see them now: ${formatHint(RAFT_HINTS.taskListName())} (${named.join(", ")}).`);
   }
   const backlog = input.backlog ?? [];
   if (backlog.length > 0) {
     lines.push("Parked (backlog): optional. Pick one up if it can be done now and is worth doing:");
-    for (const item of backlog) lines.push(`${item.ref} ${foldAgentOneLineText(item.title)}`);
+    for (const item of backlog) lines.push(...(frames ? formatFramedBacklogLines(item) : [`${raftOneLineValue(item.ref)} ${foldAgentOneLineText(item.title)}`]));
   }
   const background = input.backgroundTasks ?? 0;
   const workers = input.runningWorkers ?? [];
   if (background > 0 || workers.length > 0) {
+    const onObjects = frames ? formatFramedWorkersOnObjects(workers) : formatWorkersOnObjects(workers);
     const parts = [
-      ...(workers.length > 0 ? [`${workers.length} ${workers.length === 1 ? "Worker" : "Workers"} running (${formatWorkersOnObjects(workers)})`] : []),
+      ...(workers.length > 0 ? [`${workers.length} ${workers.length === 1 ? "Worker" : "Workers"} running${onObjects ? ` (${onObjects})` : ""}`] : []),
       ...(background > 0 ? [`${background} background ${background === 1 ? "task" : "tasks"} running`] : []),
     ];
     // Background tasks alone keep their reviewed line ("they"); one Worker alone is "it".

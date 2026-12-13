@@ -306,13 +306,13 @@ export async function linkCardStatusTargetInForce(tx: DatabaseExecutor, op: { pr
   return actionTargetInForce(tx, { providerKey: op.providerKey, actionOrigin: op.actionOrigin, actionEndpointSha256: op.actionEndpointSha256 });
 }
 
-/** Where an action-endpoint call may go, and the id its assertion names. */
-export type LinkCardActionTarget = { endpoint: string; audienceKey: string };
+/** Where an action-endpoint call may go, the id its assertion names, and the App's own id (the refusal log line). */
+export type LinkCardActionTarget = { endpoint: string; audienceKey: string; appId: string };
 
 async function actionTargetInForce(tx: DatabaseExecutor, op: { providerKey: string; actionOrigin: string; actionEndpointSha256: string }): Promise<LinkCardActionTarget | null> {
   const [registration] = await tx.select({
     origin: oauthAppLinkPreviews.origin, actionEndpoint: oauthAppLinkPreviews.actionEndpoint, suspendedAt: oauthAppLinkPreviews.suspendedAt,
-    provedClientKey: oauthAppLinkPreviews.provedClientKey, clientKey: oauthClients.clientId,
+    provedClientKey: oauthAppLinkPreviews.provedClientKey, clientKey: oauthClients.clientId, appId: oauthClients.id,
     proven: sql<boolean>`${oauthAppLinkPreviews.verifiedAt} > clock_timestamp() - make_interval(secs => ${HARD_TTL_SECONDS})`,
   }).from(oauthAppLinkPreviews)
     .innerJoin(oauthClients, eq(oauthClients.id, oauthAppLinkPreviews.clientId))
@@ -320,7 +320,7 @@ async function actionTargetInForce(tx: DatabaseExecutor, op: { providerKey: stri
     .for("share", { of: oauthAppLinkPreviews });
   const inForce = !!registration && registration.suspendedAt === null && registration.proven === true && registration.origin === op.actionOrigin
     && registration.actionEndpoint !== null && linkCardActionEndpointSha256(registration.actionEndpoint) === op.actionEndpointSha256;
-  return inForce ? { endpoint: registration.actionEndpoint!, audienceKey: registration.provedClientKey ?? registration.clientKey } : null;
+  return inForce ? { endpoint: registration.actionEndpoint!, audienceKey: registration.provedClientKey ?? registration.clientKey, appId: registration.appId } : null;
 }
 
 /**

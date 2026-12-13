@@ -36,7 +36,7 @@ const inChip = (target: EventTarget | null | undefined) => target instanceof Ele
  * - Until it answers: a pending chip reading "Artifact". Unavailable to this
  *   viewer, or failed: the same words, gray (never the address, never a
  *   title they may not read), with the Artifact hover card's shell saying
- *   only that they can't see it and that opening it says why
+ *   only that they can't see it and to ask whoever shared it
  *   (UnavailableObjectChip). Both are still the Artifact's link, as an
  *   unanswered link in a message body stays the author's: a plain click opens
  *   it in place (the viewer's own "can't open" state when they can't read

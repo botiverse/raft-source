@@ -1,14 +1,10 @@
 import assert from "node:assert/strict";
 import {
   SIDEBAR_ROW_COUNT_MAX,
-  readSidebarEntryShown,
   readSidebarSectionRowCounts,
-  sidebarEntryShown,
-  sidebarEntryStorageKey,
   sidebarHeldSkeletonRows,
   sidebarSectionRowCountStorageKey,
   sidebarSkeletonRows,
-  writeSidebarEntryShown,
   writeSidebarSectionRowCounts,
 } from "../src/components/layout/sidebarSectionRowCounts";
 import { DEFAULT_SIDEBAR_ORDER, isSidebarOrderLoaded } from "../src/store/events/serverEvents";
@@ -110,50 +106,3 @@ test("a held section draws its remembered rows, else its default or the rows it 
   assert.equal(sidebarHeldSkeletonRows(null, 4, 500), SIDEBAR_ROW_COUNT_MAX);
 });
 
-test("entry rows are remembered as shown or not, per user and per server", () => {
-  const storage = memoryStorage();
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), null, "never known: unknown");
-
-  writeSidebarEntryShown("u", "s", "assistant", true, storage);
-  writeSidebarEntryShown("u", "s2", "assistant", false, storage);
-  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s", "assistant")), "1");
-  assert.equal(storage.getItem(sidebarEntryStorageKey("u", "s2", "assistant")), "0");
-  assert.equal(sidebarEntryStorageKey("u", "s", "assistant"), "slock:sidebarEntry:u:s:assistant");
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), true);
-  assert.equal(readSidebarEntryShown("u", "s2", "assistant", storage), false);
-  assert.equal(readSidebarEntryShown("u", "other", "assistant", storage), null);
-  assert.equal(readSidebarEntryShown("other", "s", "assistant", storage), null);
-
-  writeSidebarEntryShown("u", "s", "assistant", false, storage);
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), false, "a later answer overwrites");
-
-  storage.setItem(sidebarEntryStorageKey("u", "s", "assistant"), "yes");
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", storage), null, "an invalid value reads as unknown");
-});
-
-test("entry memory reads and writes nothing without a user or a server, or when storage throws", () => {
-  const storage = memoryStorage();
-  writeSidebarEntryShown(undefined, "s", "assistant", true, storage);
-  writeSidebarEntryShown("u", null, "assistant", true, storage);
-  assert.equal(storage.length, 0);
-  assert.equal(readSidebarEntryShown(undefined, "s", "assistant", storage), null);
-
-  const throwing = {
-    getItem() {
-      throw new Error("denied");
-    },
-    setItem() {
-      throw new Error("denied");
-    },
-  };
-  assert.equal(readSidebarEntryShown("u", "s", "assistant", throwing), null);
-  assert.doesNotThrow(() => writeSidebarEntryShown("u", "s", "assistant", true, throwing));
-});
-
-test("an entry row shows per the answer once known, else as last time, else not", () => {
-  assert.equal(sidebarEntryShown(true, false), true);
-  assert.equal(sidebarEntryShown(false, true), false);
-  assert.equal(sidebarEntryShown(null, true), true);
-  assert.equal(sidebarEntryShown(null, false), false);
-  assert.equal(sidebarEntryShown(null, null), false);
-});

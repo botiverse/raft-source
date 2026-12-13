@@ -9,7 +9,10 @@
 import assert from "node:assert/strict";
 import { getRedis, getRedisPub, getRedisReplicaSub, getRedisSub, initRedis } from "./redis";
 import {
+  compareAndSetAgentDeliveryHold,
   compareAndSetWakeCrashLoopState,
+  getAgentDeliveryHold,
+  getAgentDeliveryHolds,
   getAgentActivities,
   getAgentActivity,
   getAgentRuntimeError,
@@ -55,7 +58,7 @@ beforeAll(() => {
 afterAll(async () => {
   if (!REAL_REDIS_URL) return;
   for (const id of agentIds) {
-    await getRedis().del(`slock:agent:${id}:wake_crash_loop`, `slock:agent:${id}:activity`, `slock:agent:${id}:runtime_error`);
+    await getRedis().del(`slock:agent:${id}:wake_crash_loop`, `slock:agent:${id}:activity`, `slock:agent:${id}:runtime_error`, `slock:agent:${id}:delivery_hold`);
   }
   for (const client of [getRedis(), getRedisPub(), getRedisSub(), getRedisReplicaSub()]) client.disconnect();
 });
@@ -143,6 +146,23 @@ test("real Redis: the agent-list batch reads equal the one-key reads (activity, 
   } finally {
     await unregisterMachineReplica(machine, generation);
   }
+});
+
+test("real Redis: the agent-list delivery hold batch read equals the one-key reads (held, released, absent)", async () => {
+  if (skipUnlessRealRedis()) return;
+  const held = freshAgentId();
+  const released = freshAgentId();
+  const empty = freshAgentId();
+  const hold = { machineId: "machine-1", daemonInstanceId: "daemon-a", launchId: null, reason: "provider_limit" as const, untilMs: 1_800_000_000_000, nextTrialAtMs: null, heldAtMs: 1_700_000_000_000, detail: null, model: null, window: null, resetsAtMs: null, source: "hold_frame" as const };
+  assert.ok(await compareAndSetAgentDeliveryHold(held, 0, hold));
+  assert.ok(await compareAndSetAgentDeliveryHold(released, 0, hold));
+  assert.ok(await compareAndSetAgentDeliveryHold(released, 1, null));
+  const ids = [held, released, empty];
+  const records = await getAgentDeliveryHolds(ids);
+  for (const id of ids) assert.deepEqual(records.get(id), await getAgentDeliveryHold(id), `delivery hold ${id}`);
+  assert.deepEqual(records.get(held), { hold, version: 1 });
+  assert.deepEqual(records.get(released), { hold: null, version: 2 });
+  assert.equal(records.get(empty), null);
 });
 
 test("real Redis: task #440 the owner lease refresh reports what it did instead of returning nothing", async () => {

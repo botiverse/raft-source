@@ -53,20 +53,21 @@ test.describe("detail panel layout contract", () => {
       await expect(panel).toBeVisible();
 
       // mobile-modal presentation: `absolute inset-0` full-screen overlay,
-      // no Modal backdrop, no bounded card.
-      const position = await panel.evaluate((el) => getComputedStyle(el).position);
-      expect(position).toBe("absolute");
-
-      const panelBox = await panel.boundingBox();
-      expect(panelBox).not.toBeNull();
-      expect(panelBox!.width).toBe(page.viewportSize()!.width);
-      expect(panelBox!.x).toBe(0);
+      // no Modal backdrop, no bounded card. Read with web-first assertions:
+      // one-shot reads (evaluate, boundingBox) on a loaded runner saw the
+      // panel unrendered (position "", no box) while the trace has it on
+      // screen throughout (#proj-stamp:#124).
+      await expect(panel).toHaveCSS("position", "absolute");
+      await expect.poll(async () => {
+        const box = await panel.boundingBox();
+        return box && { x: box.x, width: box.width };
+      }).toEqual({ x: 0, width: page.viewportSize()!.width });
 
       // Header height is part of the cross-panel contract: every Raft head
       // (panel / sidebar / drawer header) is raft-ui's header height: 56 on a
       // phone-width viewport (or a touch screen), 44 with a mouse at md+.
-      const headerBox = await page.getByTestId("legacy-task-panel-header").boundingBox();
-      expect(headerBox?.height).toBe(56);
+      const header = page.getByTestId("legacy-task-panel-header");
+      await expect.poll(async () => (await header.boundingBox())?.height).toBe(56);
     });
   });
 

@@ -9,6 +9,7 @@ import { Readable } from "node:stream";
 
 import type { ApiResponse } from "../../client";
 import type { AgentContext } from "../../auth/env";
+import { apiFailureError } from "../../core/apiFailure";
 import { createCommandContext } from "../../core/context";
 import { CliError } from "../../core/errors";
 import { messageReadCommand } from "../message/read";
@@ -76,7 +77,7 @@ test("task view: GET /tasks/view and the task named by its ref with next command
     following: true,
     followReason: "assigned",
     conversation: { exists: true, replyCount: 3 },
-    sourceMessage: { id: "src67890-0000-0000-0000-000000000000", target: "#proj", senderName: "rc", content: "we need a hero\nfor mobile", createdAt: "2026-10-20T00:00:00.000Z" },
+    sourceMessage: { id: "5c067890-0000-0000-0000-000000000000", target: "#proj", senderName: "rc", content: "we need a hero\nfor mobile", createdAt: "2026-10-20T00:00:00.000Z" },
     earlierDiscussion: null,
     recentMessages: [
       { seq: 11, id: "msg11111-0000-0000-0000-000000000000", createdAt: "2026-10-20T01:01:00.000Z", senderType: "agent", senderName: "cody", content: "draft is up" },
@@ -90,9 +91,9 @@ test("task view: GET /tasks/view and the task named by its ref with next command
   const out = h.out();
   assert.match(out, /^## Task #proj:#7 \[in_progress\]$/m);
   assert.match(out, /^Assignee: @cody$/m);
-  assert.match(out, /^Source: msg=src67890 in #proj — @rc: we need a hero for mobile$/m);
+  assert.match(out, /^Source: msg=5c067890 in #proj from @rc\n {2}│ we need a hero\n {2}│ for mobile$/m);
   assert.match(out, /^Following: yes \(assigned\) — its replies wake you$/m);
-  assert.match(out, /^Discussion \(latest 1 of 3, oldest first\):\n- \[msg=msg11111 seq=11 time=2026-10-20 01:01:00Z type=agent\] @cody: draft is up$/m);
+  assert.match(out, /^Discussion \(latest 1 of 3, oldest first\):\n- \[msg=msg11111 seq=11 time=2026-10-20 01:01:00Z type=agent frames=1\] @cody: draft is up$/m);
   assert.match(out, /reply \(body on stdin\): raft task reply "#proj:#7"/);
   assert.match(out, /read the discussion: raft task read "#proj:#7" --before 11/);
   assert.match(out, /stop following: raft task unfollow "#proj:#7"/);
@@ -116,7 +117,7 @@ test("task view: Created by names the creator's handle, never a display name as 
   // A server from before `createdByHandle`: the display name as plain text.
   const older = harness(() => view({ createdByName: "林晓" }));
   await taskViewCommand.handler(older.ctx, "#proj:#7", {});
-  assert.match(older.out(), /^Created by: 林晓 at 2026-10-20 01:00:00Z$/m);
+  assert.match(older.out(), /^Created by: \? at 2026-10-20 01:00:00Z\n {2}│ 林晓$/m);
   assert.doesNotMatch(older.out(), /@林晓/);
 });
 
@@ -140,6 +141,31 @@ test("task reply: names the agents the reply was delivered to", async () => {
   const h = harness(() => ok({ ok: true, state: "sent", messageId: "11111111-1111-4111-8111-111111111111", messageSeq: 5, deliveredToAgents: ["Otter"] }), "on it\n");
   await taskReplyCommand.handler(h.ctx, "#proj:#7", {});
   assert.equal(h.out(), "Reply sent to #proj:#7. Message ID: 11111111-1111-4111-8111-111111111111\nDelivered to 1 agent: Otter.\n");
+});
+
+test("task reply: names the people who wrote there and don't follow the task (notFollowingWriters), after the delivery line", async () => {
+  const lastWroteAt = new Date(Date.now() - 6 * 60_000 - 5_000).toISOString();
+  const one = harness(() => ok({
+    ok: true, state: "sent", messageId: "11111111-1111-4111-8111-111111111111", messageSeq: 5, deliveredToAgents: ["Otter"],
+    notFollowingWriters: [{ name: "alice", lastWroteAt }],
+  }), "on it\n");
+  await taskReplyCommand.handler(one.ctx, "#proj:#7", {});
+  assert.equal(
+    one.out(),
+    "Reply sent to #proj:#7. Message ID: 11111111-1111-4111-8111-111111111111\n"
+      + "Delivered to 1 agent: Otter.\n"
+      + "@alice wrote here 6m ago and doesn't follow this task, so your reply did not notify them. If it is for them, @mention them in a short follow-up.\n",
+  );
+  const several = harness(() => ok({
+    ok: true, state: "sent", messageId: "11111111-1111-4111-8111-111111111111", messageSeq: 5,
+    notFollowingWriters: [{ name: "alice", lastWroteAt }, { name: "bob", lastWroteAt }, { name: "carol", lastWroteAt }],
+  }), "on it\n");
+  await taskReplyCommand.handler(several.ctx, "#proj:#7", {});
+  assert.equal(
+    several.out(),
+    "Reply sent to #proj:#7. Message ID: 11111111-1111-4111-8111-111111111111\n"
+      + "@alice, @bob and @carol wrote here and don't follow this task, so your reply did not notify them. If it is for one of them, @mention them in a short follow-up.\n",
+  );
 });
 
 test("task reply: an agent on a retired runtime it reached is named apart: it can't start", async () => {
@@ -168,6 +194,39 @@ test("task reply: a lost 5xx is reconciled under the same idempotency key, never
   assert.equal(h.requests.length, 2);
   assert.equal((h.requests[0]!.body as Record<string, unknown>).idempotencyKey, (h.requests[1]!.body as Record<string, unknown>).idempotencyKey);
   assert.match(h.out(), /^Reply sent to #proj:#7\. Message ID: 22222222-2222-4222-8222-222222222222\n/);
+});
+
+test("task reply: a daemon-wrapped PROXY_5XX (upstream HTTP 504) is reconciled under the same idempotency key", async () => {
+  let call = 0;
+  const h = harness((request) => {
+    call += 1;
+    const body = request.body as Record<string, unknown>;
+    if (call === 1) {
+      throw apiFailureError({
+        status: 504,
+        error: "upstream HTTP response failed",
+        errorCode: "agent_proxy_failed",
+        suggestedNextAction: null,
+        proxy: {
+          layer: "local_daemon_proxy",
+          correlationId: "corr-task-504",
+          failureClass: "upstream_http_response",
+          causeCode: "HTTP_504",
+          routeFamily: "tasks",
+          upstreamLayer: "http_status",
+          upstreamStatus: 504,
+          responseStarted: true,
+          responseComplete: true,
+        },
+      }, "CHECK_FAILED");
+    }
+    assert.equal(body.reconcileOnly, true);
+    return ok({ ok: true, state: "committed", messageId: "33333333-3333-4333-8333-333333333333", messageSeq: 7, reconciliation: true, receiptComplete: false });
+  }, "hello");
+  await taskReplyCommand.handler(h.ctx, "#proj:#7", {});
+  assert.equal(h.requests.length, 2);
+  assert.equal((h.requests[0]!.body as Record<string, unknown>).idempotencyKey, (h.requests[1]!.body as Record<string, unknown>).idempotencyKey);
+  assert.match(h.out(), /^Reply sent to #proj:#7\. Message ID: 33333333-3333-4333-8333-333333333333\n/);
 });
 
 test("task reply: no stdin body names the task reply heredoc, without a request", async () => {
@@ -285,7 +344,7 @@ test("inbox check: a task conversation row is labelled by its ref and title and 
       totals: { conversations: 1, dms: 0, mentions: 0 },
     },
   }));
-  assert.match(out, /^task #proj:#7 "Homepage hero copy" · 2 unread · latest @cody 5m ago\n  read: raft task read "#proj:#7" --unread$/m);
+  assert.match(out, /^task #proj:#7 · 2 unread · latest @cody 5m ago\n {2}title:\n {2}│ Homepage {2}hero\n {2}│ copy\n {2}read: raft task read "#proj:#7" --unread$/m);
   assert.match(out, /Next: read the first conversation above: raft task read "#proj:#7" --unread/);
   assert.doesNotMatch(out, /raft message read/);
 });

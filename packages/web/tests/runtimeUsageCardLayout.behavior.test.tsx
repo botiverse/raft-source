@@ -374,6 +374,104 @@ test("DeepSeek Harness: not installed shows its npm install line, not the creden
   assert.equal(screen.queryByRole("button", { name: /Sign in/ }) === null, true);
 });
 
+// Bottega: status-only too; each agent's provider and key are its own (set by Raft), so the note says so.
+function bottegaCard(status: RuntimeAuthStatus, canAct = true) {
+  const view: RuntimeAuthView = {
+    status: { collectedAt: "2026-11-30T03:00:00.000Z", runtimes: { bottega: status } },
+    availability: "ok",
+    runtimes: ["claude", "codex", "kimi", "qoder"],
+    logoutRuntimes: [],
+    canAct,
+  };
+  render(
+    <TestIntlProvider>
+      <RuntimeUsageSurface
+        runtimeId="bottega"
+        runtimeVersion="0.3.5"
+        provider={null}
+        result={null}
+        loading={false}
+        loadError={false}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
+        auth={{ runtime: "bottega", status, view, onSignIn: () => {}, onSignOut: () => {}, onConnectProvider: () => {}, onSignOutProvider: () => {}, upgrade: null, update: null }}
+        runtimeName="Bottega"
+        limitReset={null}
+        note={null}
+      />
+    </TestIntlProvider>,
+  );
+}
+
+test("Bottega: installed (status unknown) says its providers are set per agent, with no Sign in, also to a viewer who cannot act", () => {
+  for (const canAct of [true, false]) {
+    bottegaCard({ kind: "unknown" }, canAct);
+    assert.match(screen.getByTestId("runtime-auth-credentials-note").textContent ?? "", /Bottega has no sign-in here/, String(canAct));
+    assert.equal(screen.queryByRole("button", { name: /Sign in/ }) === null, true, `no Sign in (canAct ${canAct})`);
+    assert.equal(screen.queryByTestId("runtime-auth-unavailable") === null, true, "never \"upgrade this Computer to sign in\"");
+    cleanup();
+  }
+});
+
+test("Bottega: not installed shows its npm install line; too old says so; neither shows the credentials note", () => {
+  bottegaCard({ kind: "unavailable", reason: "not_installed" });
+  assert.ok(screen.getByTestId("runtime-auth-install-line").textContent?.includes("npm install -g @botiverse/bottega"));
+  assert.equal(screen.queryByTestId("runtime-auth-credentials-note") === null, true);
+  assert.equal(screen.queryByRole("button", { name: /Sign in/ }) === null, true);
+  cleanup();
+  bottegaCard({ kind: "unavailable", reason: "version_unsupported" });
+  assert.ok(screen.getByTestId("runtime-auth-cli-unavailable"));
+  assert.equal(screen.queryByTestId("runtime-auth-credentials-note") === null, true);
+});
+
+// Devin CLI: status-only (no web login/logout actions), backed by real `devin auth status`.
+function devinCard(status: RuntimeAuthStatus, canAct = true) {
+  const view: RuntimeAuthView = {
+    status: { collectedAt: "2026-12-10T08:00:00.000Z", runtimes: { devin: status } },
+    availability: "ok",
+    runtimes: ["claude", "codex", "kimi", "qoder"],
+    logoutRuntimes: [],
+    canAct,
+  };
+  render(
+    <TestIntlProvider>
+      <RuntimeUsageSurface
+        runtimeId="devin"
+        runtimeVersion="3000.14.30821"
+        provider={null}
+        result={null}
+        loading={false}
+        loadError={false}
+        check={{ state: "idle", due: true, answerFlash: 0, onCheck: () => {}, onRetryRead: () => {} }}
+        auth={{ runtime: "devin", status, view, onSignIn: () => {}, onSignOut: () => {}, onConnectProvider: () => {}, onSignOutProvider: () => {}, upgrade: null, update: null }}
+        runtimeName="Devin CLI"
+        limitReset={null}
+        note={null}
+      />
+    </TestIntlProvider>,
+  );
+}
+
+test("Devin CLI: installed card shows local sign-in status and credentials note with no web Sign in/out button", () => {
+  for (const status of [
+    { kind: "logged_in", account: { maskedLabel: "a****@example.com", planLabel: "Pro", methodLabel: "Devin" } } as const,
+    { kind: "logged_out" } as const,
+    { kind: "unknown" } as const,
+  ]) {
+    devinCard(status, true);
+    assert.match(screen.getByTestId("runtime-auth-credentials-note").textContent ?? "", /devin auth login.*WINDSURF_API_KEY/, status.kind);
+    assert.equal(screen.queryByRole("button", { name: /Sign in|Sign out/ }) === null, true, `no web auth button (${status.kind})`);
+    assert.equal(screen.queryByTestId("runtime-auth-unavailable") === null, true, `no upgrade-to-sign-in (${status.kind})`);
+    cleanup();
+  }
+});
+
+test("Devin CLI: not installed shows its curl install line, not the credentials note", () => {
+  devinCard({ kind: "unavailable", reason: "not_installed" });
+  assert.ok(screen.getByTestId("runtime-auth-install-line").textContent?.includes("curl -fsSL https://cli.devin.ai/install.sh | bash"));
+  assert.equal(screen.queryByTestId("runtime-auth-credentials-note") === null, true);
+  assert.equal(screen.queryByRole("button", { name: /Sign in/ }) === null, true);
+});
+
 test("reauth: the tag and Sign in under the account, no sentence repeating the tag and no last-known meters (Kirby)", () => {
   const reauth = account(0.56, { health: "reauth_required" });
   card({ accounts: [reauth] });

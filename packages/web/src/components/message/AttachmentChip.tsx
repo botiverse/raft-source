@@ -1,4 +1,4 @@
-import { Download, Eye } from "lucide-react";
+import { Download, Eye, FolderOpen } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCallback } from "react";
 import { useIntl } from "react-intl";
@@ -15,7 +15,10 @@ import {
 } from "@botiverse/raft-ui";
 import { CommentIcon } from "@botiverse/ricons";
 import { AttachmentTypeBadge } from "./AttachmentTypeBadge";
-import { useAttachmentDownloading } from "./downloadAttachment";
+import { getDesktopBridge } from "../../utils/desktopBridge";
+import { desktopDownloads, openSavedDownload, showSavedDownloadInFolder } from "../../utils/desktopDownloads";
+import { DownloadProgressMark } from "./DownloadProgressMark";
+import { attachmentDownloadKey, useAttachmentDownload, useAttachmentSaved } from "./downloadAttachment";
 
 type MessageAttachment = NonNullable<Message["attachments"]>[number];
 
@@ -25,6 +28,8 @@ type MessageAttachment = NonNullable<Message["attachments"]>[number];
 // message gallery (raft-ui's row builder), not as chips.
 
 interface AttachmentChipProps {
+  /** The card's element (a message's file registers it as a drag source into the workspace panes: useObjectDragSource). */
+  cardRef?: (element: HTMLElement | null) => void;
   attachment: MessageAttachment;
   isOptimistic: boolean;
   loading?: boolean;
@@ -68,15 +73,44 @@ export function AttachmentChip({
   secondaryDownload,
   ariaLabel,
   menu,
+  cardRef,
 }: AttachmentChipProps) {
-  const { formatMessage } = useIntl();
+  const { formatMessage, formatNumber } = useIntl();
   const resolvedLoadingLabel = loadingLabel ?? formatMessage({ id: "message.attachment.openingPreview" });
-  // Its download running (downloadAttachment.ts): the download mark is the loading state's spinner meanwhile.
-  const downloading = useAttachmentDownloading(attachment.id);
+  // Its download running (downloadAttachment.ts): the download mark is the loading state's spinner meanwhile; on a
+  // desktop that tells its progress, a ring with its percentage, and a press cancels it (#triage:#786).
+  const { downloading, progress, cancel } = useAttachmentDownload(attachment.id);
+  const offersDownload = affordance === "download" || secondaryDownload !== undefined;
+  // Saved on this machine already (Raft Desktop, the file still there): Open / Show in folder instead of Download.
+  const saved = useAttachmentSaved(attachment.id, offersDownload && !isOptimistic);
+  const filename = attachment.filename;
+  // Floored: 99.6% still running is "99%", never "100%".
+  const percent = progress?.fraction != null ? formatNumber(Math.floor(progress.fraction * 100) / 100, { style: "percent", maximumFractionDigits: 0 }) : null;
+  // A fixed name while it runs (a name that changed with every percent would be read out again and again).
+  const cancelLabel = formatMessage({ id: "message.attachment.cancelDownload" }, { filename });
+  const showInFolderLabel = formatMessage(
+    { id: getDesktopBridge()?.platform === "darwin" ? "message.attachment.showInFinder" : "message.attachment.showInFolder" },
+    { filename },
+  );
   const downloadMark = downloading
-    ? <Spinner size="xs" aria-label={formatMessage({ id: "message.attachment.downloading" })} />
-    : <Download size={16} />;
-  const disabled = isOptimistic || loading || !onClick;
+    ? <DownloadProgressMark progress={progress} size={16} label={formatMessage({ id: "message.attachment.downloading" })} />
+    : saved && !saved.openable
+      ? <FolderOpen size={16} />
+      : <Download size={16} />;
+  const key = attachmentDownloadKey(attachment.id);
+  const showSaved = !downloading && saved !== null;
+  const primaryIsDownload = affordance === "download";
+  const primaryClick = primaryIsDownload && downloading && cancel
+    ? cancel
+    : primaryIsDownload && showSaved
+      ? () => (saved.openable ? void openSavedDownload(key) : showSavedDownloadInFolder(key))
+      : onClick;
+  const primaryLabel = primaryIsDownload && downloading && cancel
+    ? cancelLabel
+    : primaryIsDownload && showSaved
+      ? saved.openable ? formatMessage({ id: "message.attachment.openFile" }, { filename }) : showInFolderLabel
+      : undefined;
+  const disabled = isOptimistic || loading || !primaryClick;
   // Per-state overrides on top of the RUI card recipe. Loading is a passive
   // indicator (DS Loading: never the action pink), so the card keeps its
   // surface and the in-card loading row + spinner carry the busy signal.
@@ -95,18 +129,50 @@ export function AttachmentChip({
     </div>
   );
 
+  const handleSecondaryDownload = useCallback((event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (downloading && cancel) cancel();
+    else if (saved && !downloading) showSavedDownloadInFolder(key);
+    else secondaryDownload?.onClick();
+  }, [secondaryDownload, downloading, cancel, saved, key]);
+  const handleShowSavedInFolder = useCallback((event: React.MouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    showSavedDownloadInFolder(key);
+  }, [key]);
+  // An openable saved file: the card opens it, and Show in folder is its own button where the Download mark was.
+  // Drawn over the card's meta row as a sibling, never inside it (the card is a button), as the menu is; left of the
+  // menu when there is one (an action is 24px, the row's gap 4px).
+  const savedFolderButton = primaryIsDownload && showSaved && saved.openable ? (
+    <MessageAttachmentAction
+      data-message-affordance="file-show-in-folder"
+      aria-label={showInFolderLabel}
+      title={showInFolderLabel}
+      onClick={handleShowSavedInFolder}
+      className={`absolute bottom-[var(--control-embedded-inset)] m-0 ${menu ? "right-[calc(var(--control-embedded-inset)+1.75rem)]" : "right-[var(--control-embedded-inset)]"}`}
+    >
+      <FolderOpen size={16} />
+    </MessageAttachmentAction>
+  ) : null;
+
   // The primary affordance icon is decorative: the whole card already carries
   // the click action, so it renders the RUI action recipe on a plain div
   // instead of nesting a real button inside the card button. The secondary
   // download (audio) is a real action with its own click handler.
   const affordanceIcon = affordance === "download" ? (
-    <MessageAttachmentAction
-      render={<div />}
-      aria-hidden="true"
-      data-message-affordance={affordanceName ?? "file-download"}
-    >
-      {downloadMark}
-    </MessageAttachmentAction>
+    savedFolderButton ? (
+      // The room Show in folder is drawn in, over the card.
+      <MessageAttachmentAction render={<div />} aria-hidden="true" data-message-affordance="attachment-folder-slot" />
+    ) : (
+      <MessageAttachmentAction
+        render={<div />}
+        aria-hidden="true"
+        data-message-affordance={showSaved ? "file-saved" : affordanceName ?? "file-download"}
+      >
+        {downloadMark}
+      </MessageAttachmentAction>
+    )
   ) : affordance === "preview" ? (
     <MessageAttachmentAction
       render={<div />}
@@ -117,18 +183,14 @@ export function AttachmentChip({
     </MessageAttachmentAction>
   ) : null;
 
-  const handleSecondaryDownload = useCallback((event: React.MouseEvent) => {
-    event.preventDefault();
-    event.stopPropagation();
-    secondaryDownload?.onClick();
-  }, [secondaryDownload]);
 
   const card = (
     <MessageAttachmentCard
+      ref={cardRef}
       render={disabled ? <div /> : <button type="button" />}
-      onClick={disabled ? undefined : onClick}
+      onClick={disabled ? undefined : primaryClick}
       aria-busy={loading || (downloading && affordance === "download") ? "true" : undefined}
-      aria-label={ariaLabel ?? attachment.filename}
+      aria-label={primaryLabel ?? ariaLabel ?? attachment.filename}
       className={`${COMPACT_CHIP_LAYOUT}${stateClassName ? ` ${stateClassName}` : ""}`}
     >
       <MessageAttachmentTitle
@@ -183,14 +245,17 @@ export function AttachmentChip({
             <Spinner size="sm" aria-label={formatMessage({ id: "common.loadingLabel" })} />
           ) : (
             <>
+              {percent && downloading ? (
+                <span data-message-affordance="attachment-download-percent" className="tabular-nums">{percent}</span>
+              ) : null}
               {secondaryDownload ? (
                 <MessageAttachmentAction
                   data-message-affordance={secondaryDownload.affordanceName ?? "file-download"}
-                  aria-label={secondaryDownload.label}
+                  aria-label={downloading && cancel ? cancelLabel : saved && !downloading ? showInFolderLabel : secondaryDownload.label}
                   onClick={handleSecondaryDownload}
                   aria-busy={downloading ? "true" : undefined}
                 >
-                  {downloadMark}
+                  {saved && !downloading ? <FolderOpen size={16} /> : downloadMark}
                 </MessageAttachmentAction>
               ) : null}
               {affordanceIcon}
@@ -203,12 +268,15 @@ export function AttachmentChip({
       {loading ? loadingBar : null}
       </MessageAttachmentCard>
   );
-  if (!menu) return card;
-  // One root whatever the state: swapping it as `loading` flips would remount
-  // the card and drop keyboard focus. The menu waits out loading and upload.
+  // Only Raft Desktop finds saved files (findSaved): elsewhere a card without a menu stays its own root.
+  if (!menu && !(primaryIsDownload && typeof desktopDownloads()?.findSaved === "function")) return card;
+  // One root whatever the state: swapping it as `loading` flips (or the file is
+  // found saved) would remount the card and drop keyboard focus. The menu waits
+  // out loading and upload.
   return (
     <div className="relative inline-flex shrink-0">
       {card}
+      {isOptimistic || loading ? null : savedFolderButton}
       {isOptimistic || loading ? null : menu}
     </div>
   );

@@ -122,13 +122,15 @@ export type WebEventName =
   | UploadCapabilityFallbackTraceEventName | DirectPutFailureTraceEventName | "slock.attachment.upload_finished" // utils/attachmentUploadOutcomeTrace.ts
   | MediaPreviewErrorTraceEventName
   | BootTimingTraceEventName | "slock.web.vitals" | "slock.web.jank" | "slock.web.memory" | "slock.web.shell_keep_failed" | "slock.web.message_receive" | "slock.web.sync_gap_recovered"
+  | "slock.web.message_merge_shadow" // Sync Core 1B shadow compare of mergeIncomingMessage: store/messageMergeShadow.ts (#raft-architecture:#61)
+  | "slock.computer.version_notice" // the refused-Computer reinstall notice shown / acted on: utils/computerVersionNoticeTrace.ts (#proj-raft-computer:#148)
   | ContextViewTraceEventName | "slock.open_in_app" | "slock.message_not_found" // utils/openInAppTrace.ts (#proj-mobile:#128), utils/messageNotFoundTrace.ts (#555)
   | "slock.client_trace.dropped" // records given up after network failures: utils/webTraceDropCounts.ts (#triage:#563)
   | "slock.composer.mention_list" // how long the chat composer's @ list takes to appear: utils/mentionListTrace.ts (Hands f157b679)
   | "slock.composer.voice_dictation_session" // composer voice dictation pause/timing & pre-ready buffer metrics (zero transcript text): utils/voiceDictationTrace.ts (#raft-feature-flag:#24)
   | "slock.activity.item_reappeared" | "slock.activity.done_committed" // an Activity row after its Done: utils/activityDoneTrace.ts (#proj-o11y:#53)
   | "slock.activity.unread_state_flipped" // an Activity row's unread state flipping on its own: utils/activityUnreadTrace.ts (#proj-o11y:#53)
-  | "desktop.update.check" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.window.recovery" | "desktop.memory"; // Desktop main-process events relayed over IPC (#proj-deskop:#20)
+  | "desktop.update.check" | "desktop.update.install" | "desktop.update.applied" | "desktop.update.swap" | "desktop.update.swap_stage" | "desktop.window.recovery" | "desktop.memory"; // Desktop main-process events relayed over IPC (#proj-deskop:#20)
 
 // Spans with a real duration. `slock.channel.join`: Join clicked to the channel on screen; `web.view.switch`: observability/viewSwitchSpan.ts; `desktop.update.download`: Desktop updater download+assemble+verify span (#proj-deskop:#20).
 export type WebSpanName = AuthTraceSpanName | WebHttpClientTraceEventName | "slock.channel.join" | "web.view.switch" | "desktop.update.download";

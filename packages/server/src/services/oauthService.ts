@@ -1,7 +1,16 @@
 import { markAgentProgress } from "./agentProgressMarks";
+import {
+  canonicalReturnUrl,
+  denyPendingCodesForRemovedReturnUrls,
+  lockReturnUrlForCode,
+  matchRegisteredReturnUrl,
+  readReturnUrlList,
+  requestedReturnUrlList,
+  withReturnUrls,
+  writeExtraReturnUrls,
+} from "./oauthClientReturnUrls";
 import { randomBytes, randomUUID, createHash, timingSafeEqual } from "node:crypto";
-import sharp from "sharp";
-import { withImageDecodeSlot } from "../lib/imageDecodeLimit";
+import { renderIntegrationLogo, renderMonochromeIcon } from "./integrationIconImage";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, ne, not, or, sql, type SQL } from "drizzle-orm";
 import {
   AGENT_INBOX_OBJECT_REF_MAX_CHARS,
@@ -24,8 +33,10 @@ import {
   APP_WHEN_TO_USE_MAX_CODE_POINTS,
   countAppWhenToUseCharacters,
   AppProfileValidationError,
+  normalizeAppDataAccessSummary,
   normalizeAppExamples,
   normalizeAppPrivacyPolicyUrl,
+  normalizeAppSummary,
   normalizeAppSupportUrl,
   renderThirdPartyInertJson,
   renderThirdPartyInertText,
@@ -39,6 +50,8 @@ import {
   APP_NAME_RESERVED_CODE,
   APP_NAME_INVALID_CODE,
   APP_NAME_NOT_ONE_LINE_MESSAGE,
+  APP_NAME_MAX_LENGTH,
+  APP_NAME_TOO_LONG_MESSAGE,
   AGENT_BODY_LINE_SEPARATOR,
   replaceAgentLineBreaks,
   appNameReservedMessage,
@@ -68,15 +81,22 @@ import {
   type ServerRole,
 } from "@botiverse/raft-shared";
 import { appNoticeKinds, firstPartyAppOfSystemApp } from "../apps/firstPartyApps";
+import { appEventPayloadForAgent } from "../platform/appEventSummary";
+import { systemAppEventSummaryContent, systemAppEventSystemParts } from "./systemAppEventText";
 import { getDb, type DatabaseExecutor, type DatabaseTransaction } from "../db/index";
 import { findAgentOwner } from "./computerAgents";
+import { hasHiddenNameCharacter, oneLineNameLength } from "./oneLineName";
+import { appTabOrigin, serverAppOrigins } from "./installedAppOrigins";
+import { parseIntegrationUrl } from "./integrationUrl";
 import { tellAppsOfAgentAppAccessChange } from "./agentAppAccessChanges";
 import {
+  actionCards,
   agents,
   appBotBindings,
   integrationAuditEvents,
   managedMcpServers,
   oauthClientInstalls,
+  oauthClientInstallSources,
   oauthClientShareLinks,
   oauthClientUninstalls,
   oauthAppPermissionRevisions,
@@ -99,6 +119,8 @@ import {
 import { actorHasServerCapabilityInServer, actorRoleHasServerCapability, agentAppAccessActingAs, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { mapWithConcurrency } from "../lib/mapWithConcurrency";
 import { RefusalError } from "../lib/refusal";
+import { PUBLISH_REQUIRES_PAID_PLAN_REFUSAL } from "../routes/agentRouteRefusals";
+import { serverCanUseProBillingFeatures } from "./planService";
 import { getThumbnailUrl } from "../routes/attachments";
 import { serializeErrorForLog } from "../tracing/safeErrorLog";
 import {
@@ -108,7 +130,9 @@ import {
 import { listedServerAgent } from "./agentMemberListPolicy";
 import { installationAgentAccessMode, lockAgentAppPair, rangeReachesAgent } from "./installAgentAccess";
 import { computeEffectiveAppOutboundAuthority } from "./appOutboundPermissionService";
+import { recordServerAdminsGrantIfAdded } from "./appServerAdminsGrant";
 import { getCdnStorage, getStorage } from "./storageService";
+import { publicImmutableAssetCacheControl, purgePublicCdnAssetKeyBestEffort } from "./cloudflareCachePurge";
 import { assertAppPermissionsMatch, currentAppPermissionSet, type ExpectedAppPermissions } from "./appPermissionExpectation";
 import { appPermissionUpdateInstallRows } from "./appNotificationManagementService";
 import {
@@ -123,6 +147,7 @@ import * as integrationAuditService from "./integrationAuditService";
 import { recordPersonOAuthClientUninstall } from "./oauthClientUninstalls";
 import { findAppInstallationRemoval, recordAppInstallationRemoval, type AppInstallationRemoval } from "./appInstallationRemovals";
 import { AppBotHandleConflictError, setInstallationBotGrant, withAppBotOffers, type AppBotOffer } from "./appBotIdentityService";
+import type { AgentJointInvalidation } from "./actorUpdatedBroadcastService";
 import { filterReadableSystemAppEvents, partitionDeliverableSystemAppEvents } from "./systemAppDeliveryGuards";
 import {
   oauthClientIdIsUserManagedPredicate,
@@ -143,7 +168,7 @@ import {
   OAuthGrantNotServerBoundError,
   OAuthLoginModeChangedError,
 } from "./oauthAccountLogin";
-import { announcePermissionUpdatesChanged, announcePermissionUpdatesForApp } from "./listChangedRealtime";
+import { announcePermissionUpdatesChanged, announcePermissionUpdatesForApp, announceRailPlaceAppsChanged, announceRailPlaceAppsForApp } from "./listChangedRealtime";
 import { isApprovingSessionLive } from "./sessionService";
 import { appTokenPassesSso } from "./sso/ssoEnforcement";
 import {
@@ -156,6 +181,7 @@ import {
   renameOAuthClientKey,
   reserveDeletedOAuthClientKey,
   resolveOAuthClientByKey,
+  tokenIssuedClientKey,
 } from "./oauthClientKeys";
 
 export const ACCESS_TOKEN_TTL_MS = 60 * 60 * 1000;
@@ -165,7 +191,6 @@ export const AUTHORIZATION_CODE_EXPIRED_ERROR = "authorization_code_expired";
 export const AGENT_REQUEST_EXPIRED_ERROR = "agent_request_expired";
 const CLIENT_ID_REGEX = CLIENT_KEY_REGEX;
 const WELL_KNOWN_AGENT_MANIFEST_PATH = "/.well-known/raft-agent-manifest.json";
-const INTEGRATION_LOGO_SIZE = 256;
 /**
  * The summary is all an agent reads of an external app's event (no payload),
  * so it has room for what the agent needs to act: the facts, where, the next
@@ -176,6 +201,9 @@ const THIRD_PARTY_EVENT_MAX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const THIRD_PARTY_EVENT_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 let getDbForService = getDb;
 let sendAppReviewRequestEmailForService = sendAppReviewRequestEmail;
+/** Whether a Server's plan lets it ask for a new Marketplace listing (a paid plan; #proj-apps:#156). */
+const serverPlanAllowsMarketplaceListing = (serverId: string, now: Date) => serverCanUseProBillingFeatures(getDb(), serverId, now);
+let serverPlanAllowsMarketplaceListingForService = serverPlanAllowsMarketplaceListing;
 let createOAuthClientObserverForService: (() => void) | null = null;
 
 export const PUBLIC_RAFT_OAUTH_SCOPES = RAFT_OAUTH_PUBLIC_DISCOVERY_SCOPES;
@@ -189,7 +217,13 @@ export function __setOAuthServiceDbForTests(mockGetDb: typeof getDb) {
 export function __resetOAuthServiceDbForTests() {
   getDbForService = getDb;
   sendAppReviewRequestEmailForService = sendAppReviewRequestEmail;
+  serverPlanAllowsMarketplaceListingForService = serverPlanAllowsMarketplaceListing;
   createOAuthClientObserverForService = null;
+}
+
+/** For unit tests with a mocked database: the plan answer requestOAuthClientPublish reads. */
+export function __setOAuthServiceMarketplacePlanForTests(check: typeof serverPlanAllowsMarketplaceListing) {
+  serverPlanAllowsMarketplaceListingForService = check;
 }
 
 export function __setOAuthServiceCreateClientObserverForTests(observer: (() => void) | null): void {
@@ -254,6 +288,10 @@ export type OAuthClientRecord = {
   appType: OAuthClientAppType;
   publishStatus: OAuthClientPublishStatus;
   category: OAuthClientCategory;
+  /**
+   * What the App keeps itself ("What it keeps itself"), in its developer's
+   * words, or null. Developer-declared profile, written as saved.
+   */
   dataAccessSummary: string | null;
   publishRejectionReason: string | null;
   name: string;
@@ -266,6 +304,8 @@ export type OAuthClientRecord = {
   supportUrl: string | null;
   /** Up to 3 one-line example requests ("Try asking"); empty when it gave none. */
   examples: string[];
+  /** The one line its cards show (at most 120 characters), or null: a card then shows the description. Profile, written as saved. */
+  summary: string | null;
   returnUrl: string | null;
   agentManifestUrl: string | null;
   setupUrl: string | null;
@@ -273,6 +313,8 @@ export type OAuthClientRecord = {
   setupRevision: number;
   allowedScopes: string[] | null;
   logoUrl: string | null;
+  /** The optional single-colour rail icon (white + alpha, 96x96 WebP), or null (#proj-apps:#152). */
+  monochromeIconUrl: string | null;
   humanMarketplaceVisible: boolean;
   createdByUserId: string;
   createdAt: Date;
@@ -378,6 +420,15 @@ export async function projectOfficialAppDiscoveryForAgent(
   client: Pick<OAuthClientRecord, "id" | "serverId" | "clientId">,
 ) {
   return projectOfficialAppDiscovery({ clientId: client.id, sourceServerId: client.serverId, clientKey: client.clientId });
+}
+
+/** projectOfficialAppDiscoveryForAgent for a list, in at most one query (keyed by client id). */
+export async function projectOfficialAppDiscoveryManyForAgent(
+  clients: ReadonlyArray<Pick<OAuthClientRecord, "id" | "serverId" | "clientId">>,
+) {
+  return projectOfficialAppDiscoveryMany(clients.map((client) => ({
+    clientId: client.id, sourceServerId: client.serverId, clientKey: client.clientId,
+  })));
 }
 
 function isServerLocalAppForServerPredicate(serverId: string) {
@@ -564,6 +615,10 @@ function scopesOutsideInstallApproval(
  * Approving an agent's request would grant scopes this Server's admin has not
  * approved for the app's installation. It stays pending until a server owner
  * or admin approves the app's permission update.
+ *
+ * Also the agent's own login (requestAgentAccess, initiatedByAgent) for such
+ * scopes: refused with no request, so no card is offered that approving could
+ * not clear. Only the update's approval does.
  */
 export class AgentScopeNotApprovedError extends Error {
   constructor(readonly unapprovedScopes: string[]) {
@@ -658,6 +713,9 @@ const OAUTH_CLIENT_PUBLIC_COLUMNS = {
   privacyPolicyUrl: oauthClients.privacyPolicyUrl,
   supportUrl: oauthClients.supportUrl,
   examples: oauthClients.examples,
+  summary: oauthClients.summary,
+  // #proj-apps:#152, after the keys older Web builds read.
+  monochromeIconUrl: oauthClients.monochromeIconUrl,
 };
 
 /**
@@ -772,6 +830,30 @@ export function defaultAgentLoginScopes(
 ): string[] {
   const allowed = allowedScopesForClient(client);
   return RAFT_OAUTH_DEFAULT_ALLOWED_SCOPES.filter((scope) => allowed.includes(scope));
+}
+
+/**
+ * An Agent's own login asked for a scope that only works on a token bound to a
+ * resource (`agent:notification:write`). The login's handoff exchange never
+ * sends a resource, so the request could only fail later, at the App's token
+ * exchange ("resource is required for requested scopes"). The App requests
+ * such a scope itself (`POST /oauth/requests/agent`) and names the resource
+ * when it exchanges; that path does not throw this.
+ */
+export class AgentLoginResourceScopeError extends Error {
+  readonly scopes: string[];
+
+  constructor(scopes: string[]) {
+    super("resource-bound scope in agent login");
+    this.name = "AgentLoginResourceScopeError";
+    this.scopes = scopes;
+  }
+}
+
+/** Refuses an Agent's own login that asks for any resource-bound scope, alone or with others. */
+export function refuseResourceBoundAgentLoginScopes(scopes: readonly string[]): void {
+  const bound = scopes.filter((scope) => raftOAuthScopeRequiresResource(scope));
+  if (bound.length > 0) throw new AgentLoginResourceScopeError(bound);
 }
 
 export class OAuthScopeNotAllowedError extends Error {
@@ -919,7 +1001,8 @@ function normalizeThirdPartyEventSummary(value: unknown): string {
   return summary;
 }
 
-function normalizeExternalEventId(value: unknown): string | null {
+/** An App's `externalEventId`, trimmed; null when absent or blank. Shared by POST and GET /agent-events. */
+export function normalizeExternalEventId(value: unknown): string | null {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string") throw new ThirdPartyAgentEventValidationError("externalEventId", "externalEventId must be a string");
   const trimmed = value.trim();
@@ -1323,6 +1406,18 @@ export function withThirdPartyEventPayloadShown(message: AgentMessage, renderedC
   };
 }
 
+/**
+ * Raft's bookkeeping lines after a system app event's summary, in its content:
+ * an empty line, then the event's id, its payload's hash and its resource.
+ * Written here and read nowhere: no code finds the end of a summary by
+ * looking for them (an `inbox read` entry is built from the row's summary,
+ * inboxReadAppEntrySource), and an agent's reader that prints the event from
+ * its marks prints none of them (shared formatAgentSystemAppEventLine).
+ */
+function systemAppEventBookkeeping(event: Pick<typeof thirdPartyAgentEvents.$inferSelect, "id" | "payloadHash" | "resource">): string {
+  return `\n\nevent_id: ${event.id}\npayload_hash: ${event.payloadHash}\nresource: ${event.resource}`;
+}
+
 export function buildThirdPartyAgentMessage(input: {
   event: typeof thirdPartyAgentEvents.$inferSelect;
   clientKey: string;
@@ -1333,15 +1428,22 @@ export function buildThirdPartyAgentMessage(input: {
    * (push, `/events`, redelivery) leaves it out. A system app's always goes.
    */
   includePayload?: boolean;
+  /** The message is a re-delivery's (its content gets notes before the event's text): a system app's text is sent without marks. */
+  redelivered?: boolean;
 }): AgentMessage {
   const eventId = input.event.id;
   const appEvent = appEventOf(input.event);
+  const relatedItem = appEvent && input.event.clientId === null && input.event.systemApp && input.event.objectRef
+    && firstPartyAppOfSystemApp(input.event.systemApp)?.agentNotice?.routeToRelatedConversation
+    ? `app:${input.event.systemApp}/${input.event.objectRef}` : null;
   // Raft's own system app: `system_app` set and no OAuth client (agentFacingContent.ts).
   const isExternalApp = !(input.event.systemApp && input.event.clientId === null);
   const payloadWithheld = isExternalApp && !input.includePayload && thirdPartyEventHasPayload(input.event.payload);
   // An external app's display name is its own free text: inert wherever it is
   // shown (docs/development/third-party-rendering.md). The client key is a slug.
   const shownName = input.event.clientId === null ? input.clientName : renderThirdPartyInertText({ field: "app_name", value: input.clientName });
+  // A system app's text with its marks, recomputed from the stored event; none for an external App's row (systemAppEventText.ts).
+  const systemParts = isExternalApp ? null : systemAppEventSystemParts(input.event, { redelivered: input.redelivered === true });
   return {
     // Pending inbox notices intentionally group third-party events by agent so
     // bursts coalesce. The concrete agent-facing message target is specialized
@@ -1362,13 +1464,8 @@ export function buildThirdPartyAgentMessage(input: {
     // Raft's own system apps keep their lines until they move (RFC 081 §8).
     content: isExternalApp
       ? `Third-party ${input.event.kind}: ${input.event.summary}${payloadWithheld ? `\n${thirdPartyEventPayloadNote(eventId)}` : ""}`
-      : [
-        `System ${input.event.kind}: ${input.event.summary}`,
-        "",
-        `event_id: ${eventId}`,
-        `payload_hash: ${input.event.payloadHash}`,
-        `resource: ${input.event.resource}`,
-      ].join("\n"),
+      : `${systemAppEventSummaryContent(input.event)}${systemAppEventBookkeeping(input.event)}`,
+    ...(systemParts ? { system_parts: systemParts } : {}),
     third_party_event: {
       id: eventId,
       kind: input.event.kind,
@@ -1377,10 +1474,12 @@ export function buildThirdPartyAgentMessage(input: {
       // Raft's own system app, read from the row (system_app set, client_id empty): its
       // payload, like its content, reaches the agent as written (third-party-rendering.md).
       ...(input.event.systemApp && input.event.clientId === null ? { system_app: input.event.systemApp } : {}),
+      ...(relatedItem ? { inbox_item_target: relatedItem } : {}),
       external_event_id: input.event.externalEventId,
       payload_hash: input.event.payloadHash,
       // `{}` when withheld, not absent: older daemons render the field unconditionally.
-      payload: payloadWithheld ? {} : input.event.payload,
+      // A system app's payload as stored, less what only the Server reads (the fields its summary's marks are rebuilt from).
+      payload: payloadWithheld ? {} : isExternalApp ? input.event.payload : appEventPayloadForAgent(input.event.payload),
       expires_at: input.event.expiresAt.toISOString(),
       source: {
         client_id: input.clientKey,
@@ -1565,7 +1664,7 @@ async function agentCreatorMayApprove(
 ): Promise<boolean> {
   if (agent.creatorType !== "user" || !agent.creatorId) return false;
   const role = await getActorServerRoleInServer(agent.serverId, "user", agent.creatorId);
-  const actingAs = agentAppAccessActingAs(role, agent.creatorId, { ...agent, assistantOwnerUserId: null });
+  const actingAs = agentAppAccessActingAs(role, agent.creatorId, agent);
   if (actingAs !== "creator") return actingAs === "admin";
   const block = knownBlock !== undefined ? knownBlock : await readAgentAppBlock(executor, agent.agentId, clientId);
   return !await blockStopsCreator(executor, agent.serverId, block?.blockedByUserId ?? null, agent.creatorId);
@@ -1785,6 +1884,18 @@ function normalizeReturnUrl(raw: string | null | undefined): string | null {
   return value;
 }
 
+/**
+ * A return URL as an App's create or edit stores it: normalizeReturnUrl, then
+ * its canonical form (`new URL(x).href`), the same on the web and agent paths
+ * (the agent route's validateIntegrationUrl already re-serialized; the web's
+ * stored the trimmed text). Authorize compares canonical forms, so a URL
+ * stored before this still matches what the App sends.
+ */
+function normalizeStoredReturnUrl(raw: string | null | undefined): string | null {
+  const value = normalizeReturnUrl(raw);
+  return value === null ? null : canonicalReturnUrl(value);
+}
+
 function normalizeAgentManifestUrl(raw: string | null | undefined): string | null {
   const trimmed = raw?.trim();
   if (!trimmed) return null;
@@ -1808,28 +1919,38 @@ function integrationLogoUrl(clientId: string, contentHash: string, storageKey: s
   return getThumbnailUrl(storageKey) ?? `/api/integration-logos/${clientId}/${contentHash}.webp`;
 }
 
-/**
- * Resizes and stores an App logo under `integration-logos/<appId>/`. Shared by ordinary Apps and MCP
- * Apps (their ids are both UUIDs and never collide), so both are served by `/api/integration-logos`.
- */
-export async function storeIntegrationLogo(clientId: string, fileBuffer: Buffer): Promise<{ logoUrl: string; logoStorageKey: string }> {
+/** Stores a processed App image (WebP) under `integration-logos/<appId>/<content hash>.webp`. */
+async function storeIntegrationImage(clientId: string, render: () => Promise<Buffer>): Promise<{ url: string; storageKey: string }> {
   const storage = getCdnStorage() || getStorage();
   if (!storage) {
     throw new Error("Storage not configured");
   }
 
-  const processed = await withImageDecodeSlot(() => sharp(fileBuffer)
-    .resize(INTEGRATION_LOGO_SIZE, INTEGRATION_LOGO_SIZE, { fit: "cover" })
-    .webp({ quality: 85 })
-    .toBuffer());
+  const processed = await render();
   const contentHash = createHash("sha256").update(processed).digest("hex").slice(0, 32);
-  const logoStorageKey = `integration-logos/${clientId}/${contentHash}.webp`;
-  await storage.put(logoStorageKey, processed, "image/webp");
+  const storageKey = `integration-logos/${clientId}/${contentHash}.webp`;
+  const cacheControl = publicImmutableAssetCacheControl();
+  await storage.put(storageKey, processed, "image/webp", cacheControl ? { cacheControl } : undefined);
+  return { url: integrationLogoUrl(clientId, contentHash, storageKey), storageKey };
+}
 
-  return {
-    logoUrl: integrationLogoUrl(clientId, contentHash, logoStorageKey),
-    logoStorageKey,
-  };
+/**
+ * Resizes and stores an App logo under `integration-logos/<appId>/`. Shared by ordinary Apps and MCP
+ * Apps (their ids are both UUIDs and never collide), so both are served by `/api/integration-logos`.
+ * A raster image or an SVG (rasterised; renderIntegrationLogo); only the WebP is stored.
+ */
+export async function storeIntegrationLogo(clientId: string, fileBuffer: Buffer): Promise<{ logoUrl: string; logoStorageKey: string }> {
+  const stored = await storeIntegrationImage(clientId, () => renderIntegrationLogo(fileBuffer));
+  return { logoUrl: stored.url, logoStorageKey: stored.storageKey };
+}
+
+/**
+ * Processes (renderMonochromeIcon) and stores an ordinary App's monochrome rail icon beside its
+ * logo, so `/api/integration-logos` serves it with the same headers.
+ */
+export async function storeIntegrationMonochromeIcon(clientId: string, fileBuffer: Buffer): Promise<{ monochromeIconUrl: string; monochromeIconStorageKey: string }> {
+  const stored = await storeIntegrationImage(clientId, () => renderMonochromeIcon(fileBuffer));
+  return { monochromeIconUrl: stored.url, monochromeIconStorageKey: stored.storageKey };
 }
 
 function buildWellKnownAgentManifestUrl(rawOrigin: string | null | undefined): string | null {
@@ -1850,26 +1971,53 @@ function buildWellKnownAgentManifestUrl(rawOrigin: string | null | undefined): s
   return parsed.toString();
 }
 
-export function resolveAgentManifestUrl(input: {
+/**
+ * What resolveAgentManifest reads of an App. `origins`: the origins it proved that count for this reader, in
+ * appProvenOrigins' order (agentManifestOrigins), never its homepage's alone.
+ */
+export interface AgentManifestInput {
   agentManifestUrl?: string | null;
   homepageUrl?: string | null;
-  returnUrl?: string | null;
-}): string | null {
+  origins: readonly string[];
+}
+
+export function resolveAgentManifestUrl(input: AgentManifestInput): string | null {
   return resolveAgentManifest(input).url;
 }
 
-export function resolveAgentManifest(input: {
-  agentManifestUrl?: string | null;
-  homepageUrl?: string | null;
-  returnUrl?: string | null;
-}): { url: string | null; source: AgentManifestUrlSource | null } {
+/**
+ * Where an App's agent manifest is: the manifest URL it registered, else `/.well-known/raft-agent-manifest.json` on
+ * one of `origins` (the ones it proved, agentManifestOrigins), never on its homepage's alone (#proj-workspace:#455: a
+ * homepage on github.com sent agents to github.com for it). The homepage only picks which of them goes first, so an
+ * App whose homepage is where it signs people in, or its verified domain, keeps the manifest URL it had; otherwise
+ * its verified origin, then its return URL's. A registered manifest URL proves no origin.
+ */
+export function resolveAgentManifest(input: AgentManifestInput): { url: string | null; source: AgentManifestUrlSource | null } {
   const explicit = normalizeAgentManifestUrl(input.agentManifestUrl);
   if (explicit) return { url: explicit, source: "explicit" };
-  const wellKnown = buildWellKnownAgentManifestUrl(input.homepageUrl)
-    ?? buildWellKnownAgentManifestUrl(input.returnUrl);
-  return wellKnown
-    ? { url: wellKnown, source: "well_known" }
-    : { url: null, source: null };
+  const homepageOrigin = appTabOrigin(input.homepageUrl);
+  const candidates = homepageOrigin && input.origins.includes(homepageOrigin) ? [homepageOrigin, ...input.origins] : input.origins;
+  for (const origin of candidates) {
+    const wellKnown = buildWellKnownAgentManifestUrl(origin);
+    if (wellKnown) return { url: wellKnown, source: "well_known" };
+  }
+  return { url: null, source: null };
+}
+
+/**
+ * An App's homepage as written to it (every create and update path): trimmed, the shape every App URL has
+ * (parseIntegrationUrl), or null for none. The agent paths check it before this with validateIntegrationUrl, which
+ * also asks for an explicit override before a private or loopback address; a person typing their own App's homepage
+ * is that override (an App under development has its tab on loopback: appTabOrigin). Only an intro link: it proves
+ * nothing (appProvenOrigins). On an update, a homepage stored before this check and sent back unchanged is kept, so
+ * a form that sends every field can still save the others.
+ */
+function normalizeHomepageUrl(raw: string | null | undefined, stored?: string | null): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (stored !== undefined && trimmed === stored) return stored;
+  parseIntegrationUrl(trimmed, "homepageUrl");
+  return trimmed;
 }
 
 function normalizeCategory(raw: unknown): OAuthClientCategory {
@@ -1938,20 +2086,29 @@ function refuseInvalidAppProfile<T>(normalize: () => T): T {
   }
 }
 
+type AppProfileColumn = "summary" | "privacyPolicyUrl" | "supportUrl" | "examples" | "dataAccessSummary";
+
 /**
- * The App profile fields a write sets (privacy policy, support, examples),
+ * The App profile fields a write sets (summary, privacy policy, support,
+ * examples, what it keeps itself),
  * validated with the shared rules; a field the input leaves undefined is not
  * written. Throws RefusalError(400, APP_PROFILE_INVALID) naming what to fix.
  */
 export function appProfileUpdates(input: {
+  summary?: unknown;
   privacyPolicyUrl?: unknown;
   supportUrl?: unknown;
   examples?: unknown;
-}): Partial<Pick<typeof oauthClients.$inferInsert, "privacyPolicyUrl" | "supportUrl" | "examples">> {
-  const updates: Partial<Pick<typeof oauthClients.$inferInsert, "privacyPolicyUrl" | "supportUrl" | "examples">> = {};
+  dataAccessSummary?: unknown;
+}): Partial<Pick<typeof oauthClients.$inferInsert, AppProfileColumn>> {
+  const updates: Partial<Pick<typeof oauthClients.$inferInsert, AppProfileColumn>> = {};
+  if (input.summary !== undefined) updates.summary = refuseInvalidAppProfile(() => normalizeAppSummary(input.summary));
   if (input.privacyPolicyUrl !== undefined) updates.privacyPolicyUrl = refuseInvalidAppProfile(() => normalizeAppPrivacyPolicyUrl(input.privacyPolicyUrl));
   if (input.supportUrl !== undefined) updates.supportUrl = refuseInvalidAppProfile(() => normalizeAppSupportUrl(input.supportUrl));
   if (input.examples !== undefined) updates.examples = refuseInvalidAppProfile(() => normalizeAppExamples(input.examples));
+  if (input.dataAccessSummary !== undefined) {
+    updates.dataAccessSummary = refuseInvalidAppProfile(() => normalizeAppDataAccessSummary(input.dataAccessSummary));
+  }
   return updates;
 }
 
@@ -2034,7 +2191,7 @@ type AuditedClientFields = Partial<OAuthClientRecord> & {
 
 function auditClientDiff(before: AuditedClientFields, after: AuditedClientFields) {
   const diff: Record<string, { before: unknown; after: unknown }> = {};
-  for (const key of ["name", "description", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "returnUrl", "agentManifestUrl", "allowedScopes", "category", "logoUrl"] as const) {
+  for (const key of ["name", "description", "summary", "whenToUse", "homepageUrl", "privacyPolicyUrl", "supportUrl", "dataAccessSummary", "returnUrl", "agentManifestUrl", "allowedScopes", "category", "logoUrl", "monochromeIconUrl"] as const) {
     if (before[key] !== after[key]) {
       diff[key] = { before: before[key] ?? null, after: after[key] ?? null };
     }
@@ -2064,6 +2221,44 @@ function auditClientDiff(before: AuditedClientFields, after: AuditedClientFields
   return diff;
 }
 
+/** An edit's change to the App's return URL list: the list before and after, read under the App's row lock. */
+interface ReturnUrlListUpdate {
+  before: string[];
+  after: string[];
+  changed: boolean;
+}
+
+/**
+ * What an edit does to the return URL list (`returnUrl`, `returnUrls`;
+ * oauthClientReturnUrls.ts requestedReturnUrlList), or null when it leaves it.
+ * Entry 1 goes to oauth_clients.return_url with the caller's update, so it
+ * meets every check a return URL change always met (the JWT rule, the Rail
+ * announce, the audit diff): reordering another URL to the top is one.
+ */
+async function planReturnUrlListUpdate(
+  tx: DatabaseExecutor,
+  before: { id: string; returnUrl: string | null },
+  input: { returnUrl?: string | null; returnUrls?: unknown },
+): Promise<ReturnUrlListUpdate | null> {
+  if (input.returnUrl === undefined && input.returnUrls === undefined) return null;
+  const current = await readReturnUrlList(tx, before);
+  const after = requestedReturnUrlList({
+    returnUrl: input.returnUrl === undefined ? undefined : normalizeStoredReturnUrl(input.returnUrl),
+    returnUrls: input.returnUrls,
+    current,
+  });
+  if (after === undefined) return null;
+  const changed = current.length !== after.length || current.some((url, index) => url !== after[index]);
+  return { before: current, after, changed };
+}
+
+/** Writes entries 2 to 5 and, when an address left the list, denies the App's unexchanged person codes. */
+async function applyReturnUrlListUpdate(tx: DatabaseExecutor, clientId: string, update: ReturnUrlListUpdate): Promise<void> {
+  if (!update.changed) return;
+  const { removed } = await writeExtraReturnUrls(tx, { clientId, before: update.before, after: update.after });
+  await denyPendingCodesForRemovedReturnUrls(tx, { clientId, removed, codeTtlMs: HUMAN_AUTHORIZATION_CODE_TTL_MS });
+}
+
 function applyAppSetupUpdate(
   before: OAuthClientRecord,
   input: { setupUrl?: string | null; setupDescription?: string | null },
@@ -2078,13 +2273,19 @@ function applyAppSetupUpdate(
 }
 
 /**
- * An App's name is one line: refused with any line separator in it
- * (AGENT_BODY_LINE_SEPARATOR: \n, \r, NEL, U+2028, ...). Checked on every
- * path that sets the name, after trim and before the reservation check, and
- * also when the name is unchanged.
+ * An App's name is one line of visible text, at most APP_NAME_MAX_LENGTH
+ * characters (oneLineName.ts). Checked on every path that sets the name,
+ * after trim and before the reservation check. A line separator
+ * (AGENT_BODY_LINE_SEPARATOR: \n, \r, NEL, U+2028, ...) is refused even
+ * when the name is unchanged; the invisible characters and the length, added
+ * later, only for a new name (`previousName`), so an App named before them
+ * still saves its other fields.
  */
-export function assertAppNameOneLine(name: string): void {
+export function assertAppNameOneLine(name: string, previousName?: string | null): void {
   if (AGENT_BODY_LINE_SEPARATOR.test(name)) throw new RefusalError(400, { code: APP_NAME_INVALID_CODE, error: APP_NAME_NOT_ONE_LINE_MESSAGE });
+  if (previousName !== undefined && previousName === name) return;
+  if (hasHiddenNameCharacter(name)) throw new RefusalError(400, { code: APP_NAME_INVALID_CODE, error: APP_NAME_NOT_ONE_LINE_MESSAGE });
+  if (oneLineNameLength(name) > APP_NAME_MAX_LENGTH) throw new RefusalError(400, { code: APP_NAME_INVALID_CODE, error: APP_NAME_TOO_LONG_MESSAGE });
 }
 
 /**
@@ -2102,7 +2303,7 @@ export function normalizeAppDescription(raw: string | null | undefined): string 
  * still saves its other fields; renaming it must pick an allowed name.
  */
 export function assertAppNameAllowed(input: { serverId: string; name: string; previousName?: string | null }): void {
-  assertAppNameOneLine(input.name);
+  assertAppNameOneLine(input.name, input.previousName);
   const brand = reservedAppNameRefusal(input);
   if (brand) throw new RefusalError(400, { code: APP_NAME_RESERVED_CODE, error: appNameReservedMessage(brand) });
 }
@@ -2125,7 +2326,7 @@ async function assertAppRenameAllowed(
   input: { serverId: string; clientId: string; name: string; previousName: string | null },
   tx: Parameters<typeof hasApprovedOfficialAppRegistryEntry>[1],
 ): Promise<void> {
-  assertAppNameOneLine(input.name);
+  assertAppNameOneLine(input.name, input.previousName);
   const brand = reservedAppNameRefusal(input);
   if (!brand || await hasApprovedOfficialAppRegistryEntry(input.clientId, tx)) return;
   throw new RefusalError(400, { code: APP_NAME_RESERVED_CODE, error: appNameReservedMessage(brand) });
@@ -2176,6 +2377,9 @@ export async function createOAuthClient(input: {
   supportUrl?: unknown;
   /** App profile: up to 3 one-line example requests. */
   examples?: unknown;
+  /** App profile: the one line on its cards, and what it keeps itself; empty for none. */
+  summary?: unknown;
+  dataAccessSummary?: unknown;
   returnUrl?: string | null;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
@@ -2219,7 +2423,8 @@ export async function createOAuthClient(input: {
   const setupDescription = normalizeAppSetupDescription(input.setupDescription);
   const agentTokenSigningAlg = input.agentTokenSigningAlg === undefined ? undefined : normalizeAgentTokenSigningAlg(input.agentTokenSigningAlg);
   const agentTokenType = input.agentTokenType === undefined ? undefined : normalizeAgentTokenType(input.agentTokenType);
-  const returnUrl = normalizeReturnUrl(input.returnUrl);
+  const returnUrl = normalizeStoredReturnUrl(input.returnUrl);
+  const homepageUrl = normalizeHomepageUrl(input.homepageUrl);
   if (agentTokenType) assertAgentTokenTypeTokenOnly({ agentTokenType, returnUrl }, true);
   const profile = appProfileUpdates(input);
   createOAuthClientObserverForService?.();
@@ -2237,7 +2442,7 @@ export async function createOAuthClient(input: {
       name: trimmedName,
       description: normalizeAppDescription(input.description),
       whenToUse: normalizeWhenToUse(input.whenToUse),
-      homepageUrl: input.homepageUrl?.trim() || null,
+      homepageUrl,
       ...profile,
       returnUrl,
       agentManifestUrl: normalizeAgentManifestUrl(input.agentManifestUrl),
@@ -2277,6 +2482,8 @@ export async function createOAuthClient(input: {
       },
     }, tx);
     if (vouched) await recordServerVouchEvent(tx, created, { type: "human", id: input.createdByUserId }, true, "created_by_admin");
+    // A server-local App with a homepage may stand in its server's places at once (railPlaceApps).
+    if (created.homepageUrl) announceRailPlaceAppsChanged([created.serverId]);
 
     return {
       client: created,
@@ -2726,6 +2933,8 @@ export async function updateOAuthClientForAgent(input: {
   supportUrl?: unknown;
   examples?: unknown;
   returnUrl?: string | null;
+  /** The whole ordered list of return URLs (oauthClientReturnUrls.ts); entry 1 is `returnUrl`. */
+  returnUrls?: unknown;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
   setupDescription?: string | null;
@@ -2780,9 +2989,10 @@ export async function updateOAuthClientForAgent(input: {
     if (input.description !== undefined) updates.description = normalizeAppDescription(input.description);
     if (input.whenToUse !== undefined) updates.whenToUse = normalizeWhenToUse(input.whenToUse);
     if (input.category !== undefined) updates.category = normalizeCategory(input.category);
-    if (input.homepageUrl !== undefined) updates.homepageUrl = input.homepageUrl?.trim() || null;
+    if (input.homepageUrl !== undefined) updates.homepageUrl = normalizeHomepageUrl(input.homepageUrl, before.homepageUrl);
     Object.assign(updates, appProfileUpdates(input));
-    if (input.returnUrl !== undefined) updates.returnUrl = normalizeReturnUrl(input.returnUrl);
+    const returnUrls = await planReturnUrlListUpdate(tx, before, input);
+    if (returnUrls) updates.returnUrl = returnUrls.after[0] ?? null;
     if (input.agentManifestUrl !== undefined) updates.agentManifestUrl = normalizeAgentManifestUrl(input.agentManifestUrl);
     if (input.notificationCategories !== undefined) {
       updates.notificationCategories = normalizeNotificationCategoriesUpdate(input.notificationCategories, before.notificationCategories);
@@ -2815,6 +3025,12 @@ export async function updateOAuthClientForAgent(input: {
       .where(eq(oauthClients.id, before.id))
       .returning(OAUTH_CLIENT_OWNER_COLUMNS);
     if (!updated) return { status: "not_found" };
+    if (returnUrls) await applyReturnUrlListUpdate(tx, updated.id, returnUrls);
+    if (updated.name !== before.name || updated.homepageUrl !== before.homepageUrl || updated.returnUrl !== before.returnUrl) {
+      // What its place shows and opens (railPlaceApps): a homepage set or cleared, or a return URL that moves
+      // the origin it proved onto or off the homepage's (its web entry, serverAppOrigins), adds or takes it away.
+      await announceRailPlaceAppsForApp(tx, updated.id);
+    }
     // An agent's scope edit never approves itself for this Server's own
     // installation: it stays pending for an admin's Approve update.
     if (input.allowedScopes !== undefined) {
@@ -2824,6 +3040,7 @@ export async function updateOAuthClientForAgent(input: {
     }
 
     const diff = auditClientDiff(before, updated);
+    if (returnUrls?.changed) diff.returnUrls = { before: returnUrls.before, after: returnUrls.after };
     await integrationAuditService.recordIntegrationAuditEvent({
       serverId: updated.serverId,
       clientId: updated.id,
@@ -3010,7 +3227,7 @@ export async function getOAuthClientWithInstallState(serverId: string, clientId:
       eq(oauthClients.serverId, serverId),
       oauthClientIsUserManagedPredicate(),
     ));
-  const [row] = await withAppBotOffers(db, rows.map(withServerVouch));
+  const [row] = await withReturnUrls(db, await withAppBotOffers(db, rows.map(withServerVouch)));
   return row ?? null;
 }
 
@@ -3037,7 +3254,7 @@ export async function listOAuthClientsWithInstallState(serverId: string) {
   ));
   // A source-owned App is installed on its own Server; its bot is added there
   // from the same installed-app detail as on every other Server.
-  return withAppBotOffers(db, rows.map(withServerVouch));
+  return withReturnUrls(db, await withAppBotOffers(db, rows.map(withServerVouch)));
 }
 
 export async function listMarketplaceOAuthClients(serverId: string) {
@@ -3220,6 +3437,7 @@ export async function searchPublicMarketplaceOAuthClients(input: {
       sql`${oauthClients.clientId} ilike ${pattern} escape '\\'`,
       sql`${oauthClients.name} ilike ${pattern} escape '\\'`,
       sql`${oauthClients.description} ilike ${pattern} escape '\\'`,
+      sql`${oauthClients.summary} ilike ${pattern} escape '\\'`,
       sql`${oauthClients.homepageUrl} ilike ${pattern} escape '\\'`,
       sql`${oauthClients.category} ilike ${pattern} escape '\\'`,
       sql`${oauthClients.dataAccessSummary} ilike ${pattern} escape '\\'`,
@@ -3287,6 +3505,11 @@ export async function requestOAuthClientPublish(input: {
     userId: input.requestedByUserId,
     agentId: input.requestedByAgentId,
   });
+  // A new Marketplace listing request needs a paid plan on the Server that
+  // owns the App (#proj-apps:#156). Every way in (web, agent API / CLI) comes
+  // through here. Read before the transaction: a stale subscription may be
+  // refreshed from Stripe, which must not happen under the row lock.
+  const paidPlan = await serverPlanAllowsMarketplaceListingForService(input.serverId, now);
   const result = await db.transaction(async (tx) => {
     const [publishCandidate] = await tx.select({
       id: oauthClients.id,
@@ -3321,6 +3544,13 @@ export async function requestOAuthClientPublish(input: {
       if (!authority) return null;
     }
 
+    // Only a new request is refused: one already waiting (publish_requested,
+    // in_review) is answered as it stands below, and reviewers decide it.
+    if (publishCandidate && !paidPlan
+      && (publishCandidate.publishStatus === "private" || publishCandidate.publishStatus === "rejected")) {
+      throw new RefusalError(403, PUBLISH_REQUIRES_PAID_PLAN_REFUSAL);
+    }
+
     if (publishCandidate && !hasMarketplaceListingDescription(publishCandidate.description)) {
       throw new Error("description is required before requesting marketplace review");
     }
@@ -3328,7 +3558,6 @@ export async function requestOAuthClientPublish(input: {
     const [updated] = await tx.update(oauthClients)
       .set({
         publishStatus: "publish_requested",
-        dataAccessSummary: null,
         publishRejectionReason: null,
         publishRequestedAt: now,
         updatedAt: now,
@@ -3754,6 +3983,19 @@ export async function createOAuthClientShareLink(input: {
       approvedScopes: effectiveAllowedOAuthScopes(notificationGrant?.allowedScopes),
       ...await currentTextConfirmation(tx, client.id),
     }).onConflictDoNothing().returning({ id: oauthClientInstalls.id });
+    if (sourceInstalled[0]) {
+      await recordServerAdminsGrantIfAdded(tx, {
+        serverId: input.serverId,
+        clientId: client.id,
+        clientKey: client.clientId,
+        installationId: sourceInstalled[0].id,
+        grantRevision: notificationGrant?.revisionId ? 1 : 0,
+        priorGroups: [],
+        nextGroups: knownAppNotificationGroups(notificationGrant?.groups ?? []),
+        actor: actor.type === "human" ? { type: "human", id: actor.id } : { type: "system" },
+        via: "source_server",
+      });
+    }
     // On conflict (a source installation made earlier, e.g. while the App
     // was server-local) the insert leaves its approved scopes as they were.
     // The one admin rule then applies: a human with manageIntegrations here
@@ -4115,6 +4357,28 @@ export async function installOAuthClientShareInvite(input: {
     }).where(eq(oauthClientShareLinks.id, link.id));
 
     if (installed.length > 0) {
+      // Which link it came through (#wg-apps-ux:#48): what the App's admins
+      // list per link, and what lets them remove it from this Server later.
+      // installed_at is the installation's created_at exactly: both are this
+      // transaction's now() in the database (a JS Date would keep milliseconds
+      // only); the removal and the list match on it in SQL.
+      await tx.insert(oauthClientInstallSources).values({
+        clientId: invite.client.id,
+        serverId: input.serverId,
+        shareLinkId: invite.link.id,
+        installedAt: sql`now()`,
+      }).onConflictDoNothing();
+      await recordServerAdminsGrantIfAdded(tx, {
+        serverId: input.serverId,
+        clientId: invite.client.id,
+        clientKey: invite.client.clientId,
+        installationId: installed[0]!.id,
+        grantRevision: notificationGrant.revisionId ? 1 : 0,
+        priorGroups: [],
+        nextGroups: current.groups,
+        actor: { type: "human", id: input.userId },
+        via: "install",
+      });
       await integrationAuditService.recordIntegrationAuditEvent({
         serverId: input.serverId,
         clientId: invite.client.id,
@@ -4278,6 +4542,17 @@ export async function installMarketplaceOAuthClient(input: {
     }, tx);
 
     if (installed.length > 0) {
+      await recordServerAdminsGrantIfAdded(tx, {
+        serverId: input.serverId,
+        clientId: client.id,
+        clientKey: client.clientId,
+        installationId,
+        grantRevision: client.outboundCurrentRevisionId ? 1 : 0,
+        priorGroups: [],
+        nextGroups: current.groups,
+        actor: { type: "human", id: input.installedByUserId },
+        via: "install",
+      });
       await integrationAuditService.recordIntegrationAuditEvent({
         serverId: input.serverId,
         clientId: client.id,
@@ -4399,7 +4674,14 @@ export async function uninstallMarketplaceOAuthClient(input: {
  */
 export type OAuthUninstallActor =
   | { type: "human"; userId: string }
-  | { type: "system"; reason: "closed_server_purge" | "home_moved" };
+  | { type: "system"; reason: "closed_server_purge" | "home_moved" }
+  /**
+   * The App's own Server removed a share-link installation from the Server
+   * it was installed on (removeOAuthClientShareInstall, #wg-apps-ux:#48). Not
+   * that Server's person: its records name no one of theirs (audited there as
+   * `system`, reason `removed_by_maker`); the maker is on the App's side.
+   */
+  | { type: "app_owner_removed"; userId: string };
 
 /**
  * The uninstall itself, in the caller's transaction: the app's bot unbound
@@ -4438,9 +4720,10 @@ async function uninstallOAuthClientInstallInTransaction(
     .limit(1);
   // The tasks its Bot had claimed are released with it; the caller tells
   // their surfaces after commit.
-  const { releasedTaskIds } = installToDelete
+  // So are the joint rooms on other servers that saw it (`actor:invalidated` after commit).
+  const { releasedTaskIds, jointInvalidations } = installToDelete
     ? await uninstallManagedAppBot(tx, { installId: installToDelete.id })
-    : { releasedTaskIds: [] };
+    : { releasedTaskIds: [], jointInvalidations: [] };
 
   const [install] = await tx.delete(oauthClientInstalls)
     .where(and(
@@ -4450,13 +4733,18 @@ async function uninstallOAuthClientInstallInTransaction(
     .returning({ id: oauthClientInstalls.id });
 
   if (!install) {
-    return { clientId: client.id, revokedGrantCount: 0, revokedTokenCount: 0, deniedPendingRequestCount: 0, releasedTaskIds };
+    return { clientId: client.id, installationId: null, revokedGrantCount: 0, revokedTokenCount: 0, deniedPendingRequestCount: 0, releasedTaskIds, jointInvalidations };
   }
   announcePermissionUpdatesChanged([input.serverId]);
 
   const revokedAt = new Date();
   // Requests first, open ones included (as an offline approval does): an
   // approved but unexchanged Login with Raft must not re-consent after this.
+  // Which link it came through goes with it, whoever uninstalls.
+  await tx.delete(oauthClientInstallSources).where(and(
+    eq(oauthClientInstallSources.clientId, client.id),
+    eq(oauthClientInstallSources.serverId, input.serverId),
+  ));
   const deniedRequests = await tx.update(oauthAccessRequests).set({
     status: "denied",
     remember: false,
@@ -4537,6 +4825,7 @@ async function uninstallOAuthClientInstallInTransaction(
       revokedTokenCount: revokedTokens.length,
       deniedPendingRequestCount: deniedRequests.length,
       ...(input.actor.type === "system" ? { reason: input.actor.reason } : {}),
+      ...(input.actor.type === "app_owner_removed" ? { reason: "removed_by_maker" } : {}),
     },
   }, tx);
   // The Marketplace's `uninstalledHereAt`: a person's choice only.
@@ -4564,16 +4853,18 @@ async function uninstallOAuthClientInstallInTransaction(
       clientId: client.id,
       serverId: input.serverId,
       removedAt: revokedAt,
-      reason: "uninstalled",
+      reason: input.actor.type === "app_owner_removed" ? "removed_by_maker" : "uninstalled",
     });
   }
 
   return {
     clientId: client.id,
+    installationId: install.id as string | null,
     revokedGrantCount: revokedGrants.length,
     revokedTokenCount: revokedTokens.length,
     deniedPendingRequestCount: deniedRequests.length,
     releasedTaskIds,
+    jointInvalidations,
   };
 }
 
@@ -4592,7 +4883,7 @@ async function uninstallOAuthClientInstallInTransaction(
 export async function uninstallOAuthClientInstallAfterHomeMove(
   tx: DatabaseTransaction,
   input: { serverId: string; clientId: string; installId: string },
-): Promise<{ skipped: boolean; revokedGrantCount: number; revokedTokenCount: number; releasedTaskIds: string[] }> {
+): Promise<{ skipped: boolean; revokedGrantCount: number; revokedTokenCount: number; releasedTaskIds: string[]; jointInvalidations: AgentJointInvalidation[] }> {
   const [client] = await tx.select({
     id: oauthClients.id,
     serverId: oauthClients.serverId,
@@ -4603,7 +4894,7 @@ export async function uninstallOAuthClientInstallAfterHomeMove(
     .where(eq(oauthClients.id, input.clientId))
     .limit(1)
     .for("update");
-  const skipped = { skipped: true, revokedGrantCount: 0, revokedTokenCount: 0, releasedTaskIds: [] };
+  const skipped = { skipped: true, revokedGrantCount: 0, revokedTokenCount: 0, releasedTaskIds: [], jointInvalidations: [] };
   if (!client || client.serverId === input.serverId) return skipped;
   const [installed] = await tx.select({ id: oauthClientInstalls.id })
     .from(oauthClientInstalls)
@@ -4621,6 +4912,7 @@ export async function uninstallOAuthClientInstallAfterHomeMove(
     revokedGrantCount: result.revokedGrantCount,
     revokedTokenCount: result.revokedTokenCount,
     releasedTaskIds: result.releasedTaskIds,
+    jointInvalidations: result.jointInvalidations,
   };
 }
 
@@ -4651,6 +4943,350 @@ export async function uninstallOAuthClientInstallsOfClosedServer(
   }
   return results;
 }
+
+// ---------------------------------------------------------------------------
+// Who can install an App shared by link (#wg-apps-ux:#48, Tenny bb40584a):
+// where it was shared (usedShareLinks), removing it from a Server that used a
+// link (removeOAuthClientShareInstall), and back to "only this Server"
+// (makeOAuthClientServerLocal). The App's own Server's owners and admins; a
+// person's own session for the removal (with a recent second factor).
+
+/** One used share link as the App's admins see it: the slug typed when it was made, and whether it is installed. */
+export type UsedShareLink = {
+  id: string;
+  targetServerSlug: string | null;
+  consumedAt: Date | null;
+  installed: boolean;
+  installedAt: Date | null;
+};
+
+/** What keeps an App from going back to "only this Server". */
+export type ServerOnlyBlocker = "installed_elsewhere" | "marketplace" | "pending_requests";
+
+/** Not published, in review, or with a publish or unpublish request open. */
+const SERVER_ONLY_PUBLISH_STATUSES: readonly OAuthClientPublishStatus[] = ["private", "rejected"];
+
+/**
+ * Why the App can't be "only this Server" now, in a fixed order (empty: it
+ * can). Read in the caller's transaction; makeOAuthClientServerLocal reads it
+ * under the App's row lock, which a share-link or Marketplace install waits on
+ * (they take the App row FOR SHARE).
+ */
+async function serverOnlyBlockers(
+  executor: DatabaseExecutor,
+  client: { id: string; serverId: string; publishStatus: OAuthClientPublishStatus },
+): Promise<ServerOnlyBlocker[]> {
+  const blockers: ServerOnlyBlocker[] = [];
+  const [elsewhere] = await executor.select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
+    .where(and(eq(oauthClientInstalls.clientId, client.id), ne(oauthClientInstalls.serverId, client.serverId)))
+    .limit(1);
+  if (elsewhere) blockers.push("installed_elsewhere");
+  if (!SERVER_ONLY_PUBLISH_STATUSES.includes(client.publishStatus)) blockers.push("marketplace");
+  // An install request (a prepared install card) or an approval still open on
+  // another Server: an agent's access request, or its prepared card. Those on
+  // the App's own Server stay its own business (Tenny's review).
+  const [card] = await executor.select({ messageId: actionCards.messageId }).from(actionCards)
+    .where(and(
+      eq(actionCards.state, "prepared"),
+      ne(actionCards.serverId, client.serverId),
+      inArray(actionCards.actionType, ["integration:install_marketplace_app", "integration:approve_agent_login"]),
+      sql`${actionCards.payload}->>'clientId' = ${client.id}`,
+    ))
+    .limit(1);
+  const [request] = card ? [card] : await executor.select({ id: oauthAccessRequests.id }).from(oauthAccessRequests)
+    .where(and(
+      eq(oauthAccessRequests.clientId, client.id),
+      eq(oauthAccessRequests.status, "pending"),
+      ne(oauthAccessRequests.serverId, client.serverId),
+    ))
+    .limit(1);
+  if (request) blockers.push("pending_requests");
+  return blockers;
+}
+
+/**
+ * The App's used share links, newest first, each with whether the Server it
+ * was used on still has the App from it (oauth_client_install_sources, and
+ * the installation there the one the link made: the same created_at), and
+ * whether it can be "only this Server" now. Nothing about those Servers is
+ * read: only the slug as it was typed. Null when the App isn't the caller's
+ * to manage.
+ */
+export async function listUsedShareLinks(input: {
+  serverId: string;
+  clientId: string;
+}): Promise<{ usedLinks: UsedShareLink[]; serverOnly: { available: boolean; blockedBy: ServerOnlyBlocker[] } } | null> {
+  const db = getDbForService();
+  const [client] = await db.select({ id: oauthClients.id, serverId: oauthClients.serverId, publishStatus: oauthClients.publishStatus, appType: oauthClients.appType })
+    .from(oauthClients)
+    .where(and(
+      eq(oauthClients.id, input.clientId),
+      eq(oauthClients.serverId, input.serverId),
+      or(eq(oauthClients.appType, "server_local"), eq(oauthClients.appType, "third_party_global")),
+      oauthClientIsUserManagedPredicate(),
+    ))
+    .limit(1);
+  if (!client) return null;
+  const rows = await db.select({
+    id: oauthClientShareLinks.id,
+    targetServerSlug: oauthClientShareLinks.targetServerSlug,
+    consumedAt: oauthClientShareLinks.consumedAt,
+    installedAt: oauthClientInstalls.createdAt,
+  }).from(oauthClientShareLinks)
+    .leftJoin(oauthClientInstallSources, eq(oauthClientInstallSources.shareLinkId, oauthClientShareLinks.id))
+    .leftJoin(oauthClientInstalls, and(
+      eq(oauthClientInstalls.clientId, oauthClientInstallSources.clientId),
+      eq(oauthClientInstalls.serverId, oauthClientInstallSources.serverId),
+      eq(oauthClientInstalls.createdAt, oauthClientInstallSources.installedAt),
+    ))
+    .where(and(eq(oauthClientShareLinks.clientId, client.id), isNotNull(oauthClientShareLinks.consumedAt)))
+    .orderBy(desc(oauthClientShareLinks.consumedAt), desc(oauthClientShareLinks.id));
+  const blockedBy = client.appType === "server_local" ? [] : await serverOnlyBlockers(db, client);
+  return {
+    usedLinks: rows.map((row) => ({
+      id: row.id,
+      targetServerSlug: row.targetServerSlug,
+      consumedAt: row.consumedAt,
+      installed: row.installedAt !== null,
+      installedAt: row.installedAt,
+    })),
+    serverOnly: { available: blockedBy.length === 0, blockedBy },
+  };
+}
+
+/** What the removal's caller tells after commit: the Server's owners and admins, when an installation went. */
+export type ShareInstallRemoval =
+  | { status: "not_found" }
+  | { status: "not_used" }
+  | {
+    status: "ok";
+    /** Set only when an installation was removed (never part of the answer: it is the same either way). */
+    removed: { serverId: string; clientId: string; appName: string; installationId: string; releasedTaskIds: string[]; jointInvalidations: AgentJointInvalidation[] } | null;
+  };
+
+/**
+ * The App's own Server removes it from the Server that used one of its share
+ * links (Tenny bb40584a): the uninstall core, as an `app_owner_removed`
+ * actor, so that Server loses its sign-ins, agent logins, grants and the bot,
+ * and the App gets `installation.removed` with reason `removed_by_maker`. Only
+ * an installation that came through the link (its install source row); a
+ * Marketplace install has none and is never touched. The caller's answer is
+ * the same whether or not anything was installed; the removal is audited on
+ * the App's side (`private_share.install_removed`) every time, and on the
+ * other Server's by the uninstall (`private_share.uninstalled`, `system`,
+ * reason `removed_by_maker`). The caller checks the person's role, own
+ * session and recent second factor; the notice to that Server's owners and
+ * admins is the caller's, after commit (appRemovedByMakerNotice.ts).
+ */
+export async function removeOAuthClientShareInstall(input: {
+  serverId: string;
+  clientId: string;
+  linkId: string;
+  actorUserId: string;
+}): Promise<ShareInstallRemoval> {
+  if (!UUID_RE.test(input.linkId)) return { status: "not_found" };
+  const db = getDbForService();
+  return db.transaction(async (tx): Promise<ShareInstallRemoval> => {
+    // The App row first (KEY SHARE, as a person's uninstall takes it), then the installation.
+    const [client] = await tx.select({
+      id: oauthClients.id,
+      serverId: oauthClients.serverId,
+      clientId: oauthClients.clientId,
+      name: oauthClients.name,
+      publishStatus: oauthClients.publishStatus,
+    }).from(oauthClients)
+      .where(and(
+        eq(oauthClients.id, input.clientId),
+        eq(oauthClients.serverId, input.serverId),
+        or(eq(oauthClients.appType, "server_local"), eq(oauthClients.appType, "third_party_global")),
+        oauthClientIsUserManagedPredicate(),
+      ))
+      .limit(1)
+      .for("key share");
+    if (!client) return { status: "not_found" };
+    const [link] = await tx.select({ id: oauthClientShareLinks.id, consumedAt: oauthClientShareLinks.consumedAt })
+      .from(oauthClientShareLinks)
+      .where(and(eq(oauthClientShareLinks.id, input.linkId), eq(oauthClientShareLinks.clientId, client.id)))
+      .limit(1);
+    if (!link) return { status: "not_found" };
+    if (!link.consumedAt) return { status: "not_used" };
+    // Which Server the link was used on (read, not locked yet).
+    const [used] = await tx.select({ serverId: oauthClientInstallSources.serverId })
+      .from(oauthClientInstallSources)
+      .where(and(eq(oauthClientInstallSources.shareLinkId, link.id), eq(oauthClientInstallSources.clientId, client.id)))
+      .limit(1);
+    // The installation there before its source row, the order the uninstall
+    // core takes them in, so a person uninstalling there at the same moment
+    // can't deadlock with this (Tenny's review).
+    if (used) {
+      await tx.select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
+        .where(and(eq(oauthClientInstalls.clientId, client.id), eq(oauthClientInstalls.serverId, used.serverId)))
+        .limit(1)
+        .for("update");
+    }
+    const [source] = used
+      ? await tx.select({ serverId: oauthClientInstallSources.serverId })
+        .from(oauthClientInstallSources)
+        .where(and(
+          eq(oauthClientInstallSources.clientId, client.id),
+          eq(oauthClientInstallSources.serverId, used.serverId),
+          eq(oauthClientInstallSources.shareLinkId, link.id),
+        ))
+        .limit(1)
+        .for("update")
+      : [];
+    // Only the installation the link made: written in the same transaction as
+    // its source row, so its created_at is the row's installed_at (the same
+    // now()). Another one there now (the link's was uninstalled by a replica
+    // that left the row, then the App installed again, from the Marketplace or
+    // otherwise) is never touched; the stale row goes (Warden's review).
+    // Compared in SQL, at the database's precision (microseconds).
+    const [installation] = source
+      ? await tx.select({ id: oauthClientInstalls.id }).from(oauthClientInstalls)
+        .innerJoin(oauthClientInstallSources, and(
+          eq(oauthClientInstallSources.clientId, oauthClientInstalls.clientId),
+          eq(oauthClientInstallSources.serverId, oauthClientInstalls.serverId),
+          eq(oauthClientInstallSources.installedAt, oauthClientInstalls.createdAt),
+        ))
+        .where(and(eq(oauthClientInstalls.clientId, client.id), eq(oauthClientInstalls.serverId, source.serverId)))
+        .limit(1)
+      : [];
+    const linkInstallation = Boolean(source && installation);
+    if (source && !linkInstallation) {
+      await tx.delete(oauthClientInstallSources).where(and(
+        eq(oauthClientInstallSources.clientId, client.id),
+        eq(oauthClientInstallSources.serverId, source.serverId),
+      ));
+    }
+    // Never the App's own Server: its installation there is the App's home, not a share.
+    const uninstalled = source && linkInstallation && source.serverId !== client.serverId
+      ? await uninstallOAuthClientInstallInTransaction(tx, {
+        serverId: source.serverId,
+        client,
+        actor: { type: "app_owner_removed", userId: input.actorUserId },
+      })
+      : null;
+    await integrationAuditService.recordIntegrationAuditEvent({
+      serverId: client.serverId,
+      clientId: client.id,
+      eventType: "private_share.install_removed",
+      outcome: "success",
+      source: "api",
+      actor: { type: "human", id: input.actorUserId },
+      subject: { type: "app", id: client.id },
+      target: { type: "private_share_link", id: link.id },
+      metadata: { clientKey: client.clientId, shareLinkId: link.id },
+    }, tx);
+    return {
+      status: "ok",
+      removed: uninstalled?.installationId && source
+        ? {
+          serverId: source.serverId,
+          clientId: client.id,
+          appName: client.name,
+          installationId: uninstalled.installationId,
+          releasedTaskIds: uninstalled.releasedTaskIds,
+          jointInvalidations: uninstalled.jointInvalidations,
+        }
+        : null,
+    };
+  });
+}
+
+/**
+ * Back to "only this Server" (Tenny bb40584a): the App turns `server_local`
+ * again, only while no other Server has it installed, it is not on (or on its
+ * way to or from) the Marketplace, and no install request or approval is open
+ * for it elsewhere (409 APP_INSTALLED_ELSEWHERE / APP_IN_MARKETPLACE /
+ * APP_REQUESTS_PENDING, the first that applies). Its open share links are
+ * revoked. Its own Server's installation row stays (a server_local App's
+ * source installation: serverAppOrigins reads it as any installed App's), and
+ * its card buttons there go back to the own-Server default (on, RFC 076 §17)
+ * unless an admin there switched them off: `actions_off_at` already set, or
+ * the allow withdrawn while it was shared, which is kept as switched off.
+ * Under the App's row lock (FOR UPDATE), which a share-link or Marketplace
+ * install waits on. Already server_local: nothing changes. Null when the App
+ * isn't the caller's to manage. The caller checks the role.
+ */
+export async function makeOAuthClientServerLocal(input: {
+  serverId: string;
+  clientId: string;
+  actorUserId: string;
+}): Promise<{ changed: boolean } | null> {
+  const db = getDbForService();
+  return db.transaction(async (tx) => {
+    const [client] = await tx.select({
+      id: oauthClients.id,
+      serverId: oauthClients.serverId,
+      clientId: oauthClients.clientId,
+      appType: oauthClients.appType,
+      publishStatus: oauthClients.publishStatus,
+    }).from(oauthClients)
+      .where(and(
+        eq(oauthClients.id, input.clientId),
+        eq(oauthClients.serverId, input.serverId),
+        or(eq(oauthClients.appType, "server_local"), eq(oauthClients.appType, "third_party_global")),
+        oauthClientIsUserManagedPredicate(),
+      ))
+      .limit(1)
+      .for("update");
+    if (!client) return null;
+    if (client.appType === "server_local") return { changed: false };
+    const [blocker] = await serverOnlyBlockers(tx, client);
+    if (blocker) throw new RefusalError(409, SERVER_ONLY_REFUSALS[blocker]);
+
+    const now = new Date();
+    const revokedLinks = await tx.update(oauthClientShareLinks)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(and(eq(oauthClientShareLinks.clientId, client.id), isNull(oauthClientShareLinks.revokedAt)))
+      .returning({ id: oauthClientShareLinks.id });
+    await tx.update(oauthClients)
+      .set({ appType: "server_local", humanMarketplaceVisible: false, updatedAt: now })
+      .where(eq(oauthClients.id, client.id));
+    // An allow withdrawn on its own Server while it was shared is that admin's
+    // "off": it stays off. Never allowed, or allowed: the default fills in.
+    const keptOff = await tx.update(oauthClientInstalls)
+      .set({ actionsOffAt: sql`clock_timestamp()`, updatedAt: sql`clock_timestamp()` })
+      .where(and(
+        eq(oauthClientInstalls.clientId, client.id),
+        eq(oauthClientInstalls.serverId, client.serverId),
+        isNull(oauthClientInstalls.actionsOffAt),
+        isNull(oauthClientInstalls.allowedActionEndpoint),
+        isNotNull(oauthClientInstalls.lastAllowedActionEndpoint),
+      ))
+      .returning({ id: oauthClientInstalls.id });
+    // Its own Server's Approve update and Rail read the App's type.
+    announcePermissionUpdatesChanged([client.serverId]);
+    await announceRailPlaceAppsForApp(tx, client.id);
+    await integrationAuditService.recordIntegrationAuditEvent({
+      serverId: client.serverId,
+      clientId: client.id,
+      eventType: "app.made_server_local",
+      outcome: "success",
+      source: "api",
+      actor: { type: "human", id: input.actorUserId },
+      subject: { type: "app", id: client.id },
+      target: { type: "app", id: client.id },
+      metadata: { clientKey: client.clientId, revokedLinkCount: revokedLinks.length, cardButtonsKeptOff: keptOff.length > 0 },
+    }, tx);
+    return { changed: true };
+  });
+}
+
+const SERVER_ONLY_REFUSALS: Record<ServerOnlyBlocker, { code: string; error: string }> = {
+  installed_elsewhere: {
+    code: "APP_INSTALLED_ELSEWHERE",
+    error: "Another server still has this app installed. Remove it from each server under Shared with, then try again.",
+  },
+  marketplace: {
+    code: "APP_IN_MARKETPLACE",
+    error: "This app is in the Marketplace or a Marketplace request is open. Withdraw the request or take it off the Marketplace first.",
+  },
+  pending_requests: {
+    code: "APP_REQUESTS_PENDING",
+    error: "Install or access requests for this app are still open on other servers. Wait until they are answered, then try again.",
+  },
+};
 
 /**
  * The Apps this Server's agents can use. `forAgentId`: only those this agent
@@ -4791,10 +5427,14 @@ export async function updateOAuthClient(input: {
   whenToUse?: string | null;
   homepageUrl?: string | null;
   /** App profile (appProfile.ts); undefined leaves each as it is. */
+  summary?: unknown;
   privacyPolicyUrl?: unknown;
   supportUrl?: unknown;
   examples?: unknown;
+  dataAccessSummary?: unknown;
   returnUrl?: string | null;
+  /** The whole ordered list of return URLs (oauthClientReturnUrls.ts); entry 1 is `returnUrl`. */
+  returnUrls?: unknown;
   agentManifestUrl?: string | null;
   setupUrl?: string | null;
   setupDescription?: string | null;
@@ -4847,12 +5487,11 @@ export async function updateOAuthClient(input: {
       updates.whenToUse = normalizeWhenToUse(input.whenToUse);
     }
     if (input.homepageUrl !== undefined) {
-      updates.homepageUrl = input.homepageUrl?.trim() || null;
+      updates.homepageUrl = normalizeHomepageUrl(input.homepageUrl, before.homepageUrl);
     }
     Object.assign(updates, appProfileUpdates(input));
-    if (input.returnUrl !== undefined) {
-      updates.returnUrl = normalizeReturnUrl(input.returnUrl);
-    }
+    const returnUrls = await planReturnUrlListUpdate(tx, before, input);
+    if (returnUrls) updates.returnUrl = returnUrls.after[0] ?? null;
     if (input.agentManifestUrl !== undefined) {
       updates.agentManifestUrl = normalizeAgentManifestUrl(input.agentManifestUrl);
     }
@@ -4903,8 +5542,10 @@ export async function updateOAuthClient(input: {
       .where(eq(oauthClients.id, before.id))
       .returning(OAUTH_CLIENT_OWNER_COLUMNS);
 
+    if (updated && returnUrls) await applyReturnUrlListUpdate(tx, updated.id, returnUrls);
     if (updated) {
       const diff = auditClientDiff(before, updated);
+      if (returnUrls?.changed) diff.returnUrls = { before: returnUrls.before, after: returnUrls.after };
       await integrationAuditService.recordIntegrationAuditEvent({
         serverId: updated.serverId,
         clientId: updated.id,
@@ -4925,6 +5566,11 @@ export async function updateOAuthClient(input: {
 
     // The admin saving the App's scopes on its own Server approves them for
     // that Server's installation; any other editor leaves it pending.
+    if (updated && (updated.name !== before.name || updated.homepageUrl !== before.homepageUrl || updated.returnUrl !== before.returnUrl)) {
+      // What its place shows and opens (railPlaceApps): a homepage set or cleared, or a return URL that moves
+      // the origin it proved onto or off the homepage's (its web entry, serverAppOrigins), adds or takes it away.
+      await announceRailPlaceAppsForApp(tx, updated.id);
+    }
     if (updated && input.allowedScopes !== undefined) {
       await announcePermissionUpdatesForApp(tx, updated.id);
       await approveSourceInstallationScopesForAdmin(tx, {
@@ -4992,8 +5638,9 @@ export async function lockDeletableOAuthClient(tx: DatabaseExecutor, input: {
 /**
  * App deletion, step 2 of 2: delete the App lockDeletableOAuthClient returned,
  * in that same transaction (see there for the bot avatar sync that comes
- * between the two steps). The App's logo object is left for the caller to
- * delete after commit (`staleLogoStorageKey`, see IntegrationLogoWrite).
+ * between the two steps). The App's logo and monochrome icon objects are left
+ * for the caller to delete after commit (`staleLogoStorageKey`,
+ * `staleMonochromeIconStorageKey`, see IntegrationLogoWrite).
  */
 export async function deleteLockedOAuthClient(
   tx: DatabaseExecutor,
@@ -5036,9 +5683,13 @@ export async function deleteLockedOAuthClient(
     ));
   // The tasks those Bots had claimed are released with them; the caller
   // tells their surfaces after commit.
+  // And the joint rooms on other servers that saw them (`actor:invalidated` after commit).
   const releasedTaskIds: string[] = [];
+  const jointInvalidations: AgentJointInvalidation[] = [];
   for (const install of installs) {
-    releasedTaskIds.push(...(await uninstallManagedAppBot(tx, { installId: install.id, now: revokedAt })).releasedTaskIds);
+    const uninstalled = await uninstallManagedAppBot(tx, { installId: install.id, now: revokedAt });
+    releasedTaskIds.push(...uninstalled.releasedTaskIds);
+    jointInvalidations.push(...uninstalled.jointInvalidations);
   }
 
   await tx.update(oauthGrants).set({
@@ -5093,9 +5744,11 @@ export async function deleteLockedOAuthClient(
   return {
     client: deleted,
     staleLogoStorageKey: client.logoStorageKey ?? null,
+    staleMonochromeIconStorageKey: client.monochromeIconStorageKey ?? null,
     removedBots,
     releasedTaskIds,
-  } satisfies IntegrationLogoWrite<typeof deleted> & { removedBots: Array<{ agentId: string; serverId: string }>; releasedTaskIds: string[] };
+    jointInvalidations,
+  } satisfies IntegrationLogoWrite<typeof deleted> & IntegrationMonochromeIconWrite<typeof deleted> & { removedBots: Array<{ agentId: string; serverId: string }>; releasedTaskIds: string[]; jointInvalidations: AgentJointInvalidation[] };
 }
 
 /**
@@ -5128,9 +5781,11 @@ export function deleteStaleIntegrationLogo(storageKey: string | null): void {
   if (!storageKey) return;
   const storage = getCdnStorage() || getStorage();
   if (!storage) return;
-  void storage.delete(storageKey).catch((error: unknown) => {
-    console.warn(`Failed to delete stale App logo object ${storageKey}:`, serializeErrorForLog(error));
-  });
+  void storage.delete(storageKey)
+    .then(() => purgePublicCdnAssetKeyBestEffort(storageKey))
+    .catch((error: unknown) => {
+      console.warn(`Failed to delete stale App logo object ${storageKey}:`, serializeErrorForLog(error));
+    });
 }
 
 /**
@@ -5155,11 +5810,9 @@ export async function updateOAuthClientLogo(input: {
     agentId: input.actorAgentId,
   });
   return db.transaction(async (tx) => {
+    // The audited fields too, so the audit diff names only what this write changed.
     const [client] = await tx.select({
-      id: oauthClients.id,
-      clientId: oauthClients.clientId,
-      appType: oauthClients.appType,
-      logoUrl: oauthClients.logoUrl,
+      ...OAUTH_CLIENT_PUBLIC_COLUMNS,
       logoStorageKey: oauthClients.logoStorageKey,
     }).from(oauthClients)
       .where(and(
@@ -5218,6 +5871,8 @@ export async function updateOAuthClientLogo(input: {
     }
 
     if (!updated) return null;
+    // The icon its place shows (railPlaceApps).
+    await announceRailPlaceAppsForApp(tx, updated.id);
     return {
       client: updated,
       // Re-uploading the same image keeps its content-addressed key: still in use.
@@ -5245,11 +5900,9 @@ export async function clearOAuthClientLogo(input: {
     agentId: input.actorAgentId,
   });
   return db.transaction(async (tx) => {
+    // The audited fields too, so the audit diff names only what this write changed.
     const [client] = await tx.select({
-      id: oauthClients.id,
-      clientId: oauthClients.clientId,
-      appType: oauthClients.appType,
-      logoUrl: oauthClients.logoUrl,
+      ...OAUTH_CLIENT_PUBLIC_COLUMNS,
       logoStorageKey: oauthClients.logoStorageKey,
     }).from(oauthClients)
       .where(and(
@@ -5307,8 +5960,127 @@ export async function clearOAuthClientLogo(input: {
     }
 
     if (!updated) return null;
+    // The icon its place shows (railPlaceApps).
+    await announceRailPlaceAppsForApp(tx, updated.id);
     return { client: updated, staleLogoStorageKey: client.logoStorageKey } satisfies IntegrationLogoWrite<typeof updated>;
   });
+}
+
+/**
+ * A monochrome icon write's result: the App row, and the icon object the
+ * write left unreferenced, for the caller to delete after commit
+ * (deleteStaleIntegrationLogo), as IntegrationLogoWrite.
+ */
+export interface IntegrationMonochromeIconWrite<Client> {
+  client: Client;
+  staleMonochromeIconStorageKey: string | null;
+}
+
+/**
+ * Set (`fileBuffer`) or clear (null) an ordinary App's monochrome rail icon
+ * (#proj-apps:#152). Who may: exactly as updateOAuthClientLogo (same App
+ * predicate, an agent needs its App authority), audited as `app.updated` with
+ * `monochromeIconUrl` in changedFields. Unlike the logo it is no bot's avatar,
+ * so nothing else changes with it; its rail place is re-announced.
+ */
+async function writeOAuthClientMonochromeIcon(input: {
+  serverId: string;
+  clientId: string;
+  fileBuffer: Buffer | null;
+  actorUserId?: string;
+  actorAgentId?: string;
+}, options: { executor?: DatabaseExecutor }) {
+  const db = options.executor ?? getDbForService();
+  const actor = resolveMutationActor({
+    userId: input.actorUserId,
+    agentId: input.actorAgentId,
+  });
+  return db.transaction(async (tx) => {
+    // The audited fields too, so the audit diff names only what this write changed.
+    const [client] = await tx.select({
+      ...OAUTH_CLIENT_PUBLIC_COLUMNS,
+      monochromeIconStorageKey: oauthClients.monochromeIconStorageKey,
+    }).from(oauthClients)
+      .where(and(
+        eq(oauthClients.id, input.clientId),
+        isSourceOwnedLogoEditableAppPredicate(input.serverId),
+      ))
+      .limit(1)
+      .for("update");
+
+    if (!client) {
+      return null;
+    }
+    if (actor.type === "agent") {
+      const authority = await getAgentAppAuthority(tx as ReturnType<typeof getDb>, {
+        serverId: input.serverId,
+        clientId: client.id,
+        actorAgentId: actor.id,
+      });
+      if (!authority) return null;
+    }
+
+    const next = input.fileBuffer
+      ? await storeIntegrationMonochromeIcon(client.id, input.fileBuffer)
+      : { monochromeIconUrl: null, monochromeIconStorageKey: null };
+    const [updated] = await tx.update(oauthClients)
+      .set({
+        monochromeIconUrl: next.monochromeIconUrl,
+        monochromeIconStorageKey: next.monochromeIconStorageKey,
+        updatedAt: new Date(),
+      })
+      .where(eq(oauthClients.id, client.id))
+      .returning(OAUTH_CLIENT_PUBLIC_COLUMNS);
+
+    if (!updated) return null;
+    const diff = auditClientDiff(client, updated);
+    await integrationAuditService.recordIntegrationAuditEvent({
+      serverId: updated.serverId,
+      clientId: updated.id,
+      eventType: "app.updated",
+      outcome: "success",
+      source: "api",
+      actor,
+      subject: { type: "app", id: updated.id },
+      target: { type: "app", id: updated.id },
+      metadata: {
+        changedFields: Object.keys(diff),
+        clientKey: updated.clientId,
+        appType: updated.appType,
+      },
+      diff,
+    }, tx);
+    // The rail place shows it (railPlaceApps).
+    await announceRailPlaceAppsForApp(tx, updated.id);
+    return {
+      client: updated,
+      // Re-uploading the same image keeps its content-addressed key: still in use.
+      staleMonochromeIconStorageKey: client.monochromeIconStorageKey !== next.monochromeIconStorageKey
+        ? client.monochromeIconStorageKey
+        : null,
+    } satisfies IntegrationMonochromeIconWrite<typeof updated>;
+  });
+}
+
+/** Store a new monochrome rail icon for an App (writeOAuthClientMonochromeIcon). */
+export async function updateOAuthClientMonochromeIcon(input: {
+  serverId: string;
+  clientId: string;
+  fileBuffer: Buffer;
+  actorUserId?: string;
+  actorAgentId?: string;
+}, options: { executor?: DatabaseExecutor } = {}) {
+  return writeOAuthClientMonochromeIcon(input, options);
+}
+
+/** Remove an App's monochrome rail icon (writeOAuthClientMonochromeIcon). */
+export async function clearOAuthClientMonochromeIcon(input: {
+  serverId: string;
+  clientId: string;
+  actorUserId?: string;
+  actorAgentId?: string;
+}, options: { executor?: DatabaseExecutor } = {}) {
+  return writeOAuthClientMonochromeIcon({ ...input, fileBuffer: null }, options);
 }
 
 export async function getOAuthClientLogoStorageKey(input: {
@@ -5318,6 +6090,7 @@ export async function getOAuthClientLogoStorageKey(input: {
   const db = getDbForService();
   const [client] = await db.select({
     logoStorageKey: oauthClients.logoStorageKey,
+    monochromeIconStorageKey: oauthClients.monochromeIconStorageKey,
   }).from(oauthClients)
     .where(and(
       eq(oauthClients.id, input.clientId),
@@ -5325,13 +6098,13 @@ export async function getOAuthClientLogoStorageKey(input: {
     ))
     .limit(1);
 
-  // Not an ordinary App: an MCP App's uploaded logo lives under the same prefix.
-  const logoStorageKey = client?.logoStorageKey
-    ?? (client ? null : (await db.select({ logoStorageKey: managedMcpServers.logoStorageKey }).from(managedMcpServers)
-      .where(eq(managedMcpServers.id, input.clientId)).limit(1))[0]?.logoStorageKey ?? null);
-  if (!logoStorageKey) return null;
-  if (!logoStorageKey.endsWith(`/${input.contentHash}.webp`)) return null;
-  return logoStorageKey;
+  // An ordinary App's logo or monochrome icon (#proj-apps:#152), both under its prefix. Not an
+  // ordinary App: an MCP App's uploaded logo lives under the same prefix.
+  const storageKeys = client
+    ? [client.logoStorageKey, client.monochromeIconStorageKey]
+    : [(await db.select({ logoStorageKey: managedMcpServers.logoStorageKey }).from(managedMcpServers)
+      .where(eq(managedMcpServers.id, input.clientId)).limit(1))[0]?.logoStorageKey ?? null];
+  return storageKeys.find((key) => key?.endsWith(`/${input.contentHash}.webp`)) ?? null;
 }
 
 export async function authenticateOAuthClient(clientKey: string, clientSecret: string): Promise<(AuthenticatedClient & { agentTokenType: AgentTokenType }) | null> {
@@ -5404,6 +6177,15 @@ export async function requestAgentAccess(input: {
   agentName?: string;
   agentId?: string;
   scopes: unknown;
+  /**
+   * `scopes` are the App's defaults (defaultAgentLoginScopes): the agent's
+   * login named none. For an installed third-party App they are narrowed to
+   * what this Server's installation approved, so a scope the developer added
+   * later is asked for only once an owner or admin approves the update
+   * (incident 12-09: until then, every login waited for a card no one could
+   * make good). Named scopes are never narrowed.
+   */
+  scopesDefaulted?: boolean;
   /**
    * The agent itself asked (`raft integration login`): its own consent stands
    * in for authority over it. A person's revoke still holds.
@@ -5500,7 +6282,13 @@ export async function requestAgentAccess(input: {
     throw new Error(input.initiatedByAgent ? "OAuth client not found for server" : "Agent not found");
   }
 
-  const scopes = requestedScopes ?? normalizeScopes(input.scopes, client);
+  const asked = requestedScopes ?? normalizeScopes(input.scopes, client);
+  // Defaults the installation approved none of stay as asked, and are refused below.
+  const outsideApproval = input.scopesDefaulted
+    ? scopesOutsideInstallApproval(client.appType, asked, client.installApprovedScopes)
+    : [];
+  const withinApproval = asked.filter((scope) => !outsideApproval.includes(scope));
+  const scopes = withinApproval.length > 0 ? withinApproval : asked;
   const unapproved = scopesOutsideInstallApproval(client.appType, scopes, client.installApprovedScopes);
 
   // A resume is bound to the authenticated Agent, client, Server, requested
@@ -5553,6 +6341,13 @@ export async function requestAgentAccess(input: {
   };
   const resumed = await recoverHandoff(db);
   if (resumed) return resumed;
+
+  // The agent's own login for a scope the installation has not approved: no
+  // pending request, so no approval card. Approving it is refused to everyone
+  // (approveAccessRequest) until an owner or admin approves the App's update,
+  // so a card would only loop. (An App's own request still waits, answered
+  // with waitingOn `scope_not_approved`.)
+  if (input.initiatedByAgent && unapproved.length > 0) throw new AgentScopeNotApprovedError(unapproved);
 
   const activeGrants = await db.select().from(oauthGrants).where(and(
     eq(oauthGrants.serverId, agent.serverId),
@@ -5836,10 +6631,13 @@ export async function issueHumanAuthorizationCode(input: {
   }
 
   const requestedReturnUrl = normalizeReturnUrl(input.returnUrl);
-  // Non-browser clients may omit a callback entirely. Any requested navigation
-  // must match a registered safe URL; also reject unsafe pre-existing records.
-  if ((client.returnUrl && !isSafeOAuthReturnUrl(client.returnUrl))
-    || (requestedReturnUrl && requestedReturnUrl !== client.returnUrl)) {
+  // Non-browser clients may omit a callback while the App has at most one
+  // return URL; with several, the request names one. Any requested navigation
+  // must match a registered safe URL exactly (oauthClientReturnUrls.ts); also
+  // reject unsafe pre-existing records.
+  const registeredReturnUrls = await readReturnUrlList(db, client);
+  const matchedReturnUrl = matchRegisteredReturnUrl(registeredReturnUrls, requestedReturnUrl);
+  if (matchedReturnUrl === "mismatch") {
     await integrationAuditService.recordIntegrationAuditEventBestEffort({
       serverId: input.serverId,
       clientId: client.id,
@@ -5861,13 +6659,15 @@ export async function issueHumanAuthorizationCode(input: {
   // (server_local apps have no installation gate). Checked after the return
   // URL and membership, so the refusal can go back to the registered URL.
   const scopes = client.appType === "third_party_global"
-    ? humanScopesWithinInstallApproval(requestedScopes, client.installApprovedScopes ?? [], client.returnUrl)
+    ? humanScopesWithinInstallApproval(requestedScopes, client.installApprovedScopes ?? [], matchedReturnUrl)
     : requestedScopes;
   if (input.confirmSkipped === true) {
     await requireCoveringConsent({ userId: input.userId, serverId: input.serverId, clientId: client.id, scopes: requestedScopes });
   }
 
   const created = await db.transaction(async (tx) => {
+    // The URL is still listed, under a share lock an edit removing it waits on.
+    await lockReturnUrlForCode(tx, { clientId: client.id, returnUrl: matchedReturnUrl });
     const [request] = await tx.insert(oauthAccessRequests).values({
       serverId: input.serverId,
       principalType: "human",
@@ -5915,7 +6715,8 @@ export async function issueHumanAuthorizationCode(input: {
       role: member.role,
     },
     scopes,
-    returnUrl: client.returnUrl,
+    // The entry this authorize matched: where the code goes.
+    returnUrl: matchedReturnUrl,
   };
 }
 
@@ -7071,6 +7872,12 @@ async function isServerDeleted(tx: DatabaseExecutor, serverId: string): Promise<
 
 export async function exchangeAccessRequest(input: {
   clientId: string;
+  /**
+   * The client id the App presented for this exchange (the code's, when it
+   * names one): the ID token's `aud`, kept on the token for userinfo's
+   * `client_id` (RFC 084 §4). One of the App's ids; the route checked it.
+   */
+  issuedClientKey?: string;
   requestId: string;
   codeVerifier?: unknown;
   resource?: unknown;
@@ -7114,7 +7921,7 @@ export async function exchangeAccessRequest(input: {
     // issuer never does (D21).
     if (request.serverId === null) {
       if (input.requireServerBound) throw new OAuthGrantNotServerBoundError();
-      return exchangeAccountAccessRequest(tx, request, { now, resource: input.resource });
+      return exchangeAccountAccessRequest(tx, request, { now, resource: input.resource, issuedClientKey: input.issuedClientKey });
     }
     const removalAsked = { clientId: request.clientId, serverId: request.serverId, createdAt: request.createdAt, principalType: request.principalType };
     // An Agent's request on a deleted Server: its installation is gone with
@@ -7248,6 +8055,7 @@ export async function exchangeAccessRequest(input: {
       requestId: request.id,
       grantId: grant?.id ?? null,
       issuedBySessionFamilyId: principalType === "human" ? request.approverSessionFamilyId : null,
+      issuedClientKey: input.issuedClientKey || null,
       tokenHash: hashSecret(rawToken),
       scopes,
       resource,
@@ -7426,6 +8234,40 @@ export async function createThirdPartyAgentEvent(input: {
   };
 }
 
+/**
+ * #proj-apps:#140: the receipt an App reads for one of its agent events, by
+ * the dedupe key (App, agent, externalEventId; idx_third_party_agent_events_dedupe)
+ * and the token's Server. Only the receipt's columns, never the event's text,
+ * payload, status or read state. A plain SELECT: it claims, wakes and writes
+ * nothing. Null for anything not found (never sent, pruned, another App's or
+ * agent's, another Server's): the caller answers all of them alike.
+ */
+export async function findThirdPartyAgentEventReceipt(input: {
+  serverId: string;
+  agentId: string;
+  clientId: string;
+  externalEventId: string;
+}) {
+  const [row] = await getDbForService().select({
+    id: thirdPartyAgentEvents.id,
+    externalEventId: thirdPartyAgentEvents.externalEventId,
+    payloadHash: thirdPartyAgentEvents.payloadHash,
+    createdAt: thirdPartyAgentEvents.createdAt,
+    expiresAt: thirdPartyAgentEvents.expiresAt,
+    objectRef: thirdPartyAgentEvents.objectRef,
+    delivery: thirdPartyAgentEvents.delivery,
+  })
+    .from(thirdPartyAgentEvents)
+    .where(and(
+      eq(thirdPartyAgentEvents.clientId, input.clientId),
+      eq(thirdPartyAgentEvents.agentId, input.agentId),
+      eq(thirdPartyAgentEvents.externalEventId, input.externalEventId),
+      eq(thirdPartyAgentEvents.serverId, input.serverId),
+    ))
+    .limit(1);
+  return row ?? null;
+}
+
 /** D25: this event woke the agent past its choices or the App's declaration; the hourly cap counts it. */
 export async function markThirdPartyAgentEventWakePierced(eventId: string): Promise<void> {
   await getDbForService().update(thirdPartyAgentEvents).set({ wakePierced: true }).where(eq(thirdPartyAgentEvents.id, eventId));
@@ -7501,6 +8343,7 @@ async function selectPendingThirdPartyAgentEvents(input: {
   excludeEventIds?: string[];
   /** Only these events (wakeForEventsMergedSinceHandover). */
   onlyEventIds?: readonly string[];
+  includeLegacyPullNotices?: boolean;
   limit?: number;
 }) {
   const db = getDbForService();
@@ -7514,7 +8357,10 @@ async function selectPendingThirdPartyAgentEvents(input: {
     )!,
     sql`${thirdPartyAgentEvents.expiresAt} > ${now}`,
     // Added to an item that had already woken the agent: readable, never pushed as a wake (#wg-ax:#24).
-    isNull(thirdPartyAgentEvents.wakeCoalescedAt),
+    input.includeLegacyPullNotices ? or(isNull(thirdPartyAgentEvents.wakeCoalescedAt), and(
+      isNull(thirdPartyAgentEvents.clientId), eq(thirdPartyAgentEvents.delivery, "inbox"),
+      sql`${thirdPartyAgentEvents.payload} @> '{"readOnLegacyPull":true}'::jsonb`,
+    ))! : isNull(thirdPartyAgentEvents.wakeCoalescedAt),
   ];
   if (excludeIds.length > 0) {
     whereClauses.push(not(inArray(thirdPartyAgentEvents.id, excludeIds)));
@@ -7543,6 +8389,7 @@ async function selectDeliverablePendingThirdPartyAgentEvents(input: {
   agentId: string;
   excludeEventIds?: string[];
   onlyEventIds?: readonly string[];
+  includeLegacyPullNotices?: boolean;
   limit?: number;
 }) {
   const rows = await selectPendingThirdPartyAgentEvents(input);
@@ -7573,6 +8420,7 @@ export async function listPendingThirdPartyAgentEventMessages(input: {
 export async function rebuildPendingThirdPartyAgentEventMessages(input: {
   agentId: string;
   excludeEventIds?: string[];
+  includeLegacyPullNotices?: boolean;
   limit?: number;
 }): Promise<AgentMessage[]> {
   const db = getDbForService();
@@ -7610,6 +8458,7 @@ export async function claimQueuedThirdPartyAgentEventForDelivery(eventId: string
     .where(and(
       eq(thirdPartyAgentEvents.id, eventId),
       eq(thirdPartyAgentEvents.status, "queued"),
+      gt(thirdPartyAgentEvents.expiresAt, now),
     ))
     .returning();
   return event ?? null;
@@ -7672,6 +8521,8 @@ export async function getIdentityByAccessToken(
     grantRevokedAt: oauthGrants.revokedAt,
     clientRecordId: oauthClients.id,
     clientKey: oauthClients.clientId,
+    // userinfo's `client_id`: the id the token was issued under (RFC 084 §4).
+    issuedClientKey: tokenIssuedClientKey(),
     clientName: oauthClients.name,
     clientAppType: oauthClients.appType,
     installStatus: oauthClientInstalls.status,
@@ -7696,6 +8547,7 @@ export async function getIdentityByAccessToken(
     agentAvatarUrl: agents.avatarUrl,
     agentDescription: agents.description,
     agentDeletedAt: agents.deletedAt,
+    agentAssistantOwnerUserId: agents.assistantOwnerUserId,
   }).from(oauthAccessTokens)
     .innerJoin(oauthClients, eq(oauthAccessTokens.clientId, oauthClients.id))
     .innerJoin(servers, eq(oauthAccessTokens.serverId, servers.id))
@@ -7737,7 +8589,10 @@ export async function getIdentityByAccessToken(
   }
 
   const principalType = (token.principalType ?? "agent") as OAuthPrincipalType;
-  if (principalType === "agent" && (!token.agentId || token.agentDeletedAt || !token.agentRole)) {
+  // A legacy personal assistant row is no live identity, as an archived agent
+  // is not (its sk_agent credentials are refused whole, assistant_removed),
+  // until P5 drops the column (#proj-assistant:#41 P5).
+  if (principalType === "agent" && (!token.agentId || token.agentDeletedAt || token.agentAssistantOwnerUserId || !token.agentRole)) {
     return null;
   }
   if (principalType === "human" && (!token.humanId || !token.humanRole)) {
@@ -7898,13 +8753,24 @@ export async function listOAuthAgentDirectory(serverId: string) {
  * listAgentAvailableOAuthClients' third-party half, narrowed to Apps on the
  * public Marketplace. This list leaves Raft for another App's backend, so an
  * unpublished App's name stays out of it, and so does a server-local App.
+ * Each comes with its web entry (serverAppOrigins: its homepage, on an origin
+ * it proved and no other App here proved too); an App without one has no page
+ * to open and is left out, as a homepage alone is only an intro link.
  */
-export async function listOAuthAppDirectory(serverId: string) {
+export async function listOAuthAppDirectory(serverId: string): Promise<Array<{ clientId: string; name: string; logoUrl: string | null; webEntry: string }>> {
+  const [rows, { apps }] = await Promise.all([listOAuthAppDirectoryRows(serverId), serverAppOrigins(serverId)]);
+  return rows.flatMap(({ id, ...row }) => {
+    const webEntry = apps.get(id)?.webEntry;
+    return webEntry ? [{ ...row, webEntry }] : [];
+  });
+}
+
+function listOAuthAppDirectoryRows(serverId: string) {
   return getDbForService().select({
+    id: oauthClients.id,
     clientId: oauthClients.clientId,
     name: oauthClients.name,
     logoUrl: oauthClients.logoUrl,
-    homepageUrl: oauthClients.homepageUrl,
   }).from(oauthClients)
     .leftJoin(oauthClientInstalls, and(
       eq(oauthClientInstalls.clientId, oauthClients.id),

@@ -1,13 +1,17 @@
 import { useCallback } from "react";
 import type { ReactNode } from "react";
+import { PanelStatus } from "@botiverse/raft-ui";
 
 import { ArtifactBacklinksChip } from "./ArtifactBacklinks";
+import { ArtifactDetailsVersion } from "./ArtifactDetailsTitle";
 import { ArtifactMetaRow } from "./ArtifactMetaRow";
 import ArtifactOriginLink from "./ArtifactOriginLink";
 import { ArtifactPresence } from "./ArtifactPresence";
-import { useArtifactSurface } from "./ArtifactSurface";
+import { ArtifactShownFilePath } from "./ArtifactShownFilePath";
+import { ArtifactSurfaceActions, useArtifactSurface } from "./ArtifactSurface";
 import { ArtifactVersionTag } from "./ArtifactVersionHistory";
 import { ArtifactSettledTag } from "./ArtifactSettledParts";
+import type { ArtifactViewerHeaderFold } from "./artifactViewerHeaderFold";
 import { useArtifactBacklinksHere } from "./useArtifactBacklinks";
 
 /**
@@ -55,6 +59,51 @@ export function ArtifactSurfaceMeta({ replace = false, onOpened, testId }: {
       testId={testId}
       text={<ArtifactOriginLink origin={data.origin} replace={replace} onOpened={onOpened} />}
       readers={<ArtifactPresence presence={presence} facesOnly={phone} />}
+    />
+  );
+}
+
+/**
+ * The left side of a title-less Artifact tool row (an object window's bar or a workspace tab's second row):
+ * the version details trigger (`vN ▾` with presence dot, opening Status, Who can see it, Version history,
+ * Who's seen it, and Recent Artifacts), Settled badge, Linked from chip, and sub-file path.
+ */
+export function ArtifactViewerToolRowLead() {
+  const { data } = useArtifactSurface();
+  return (
+    <>
+      <PanelStatus><ArtifactSurfaceVersionTag tag={<ArtifactDetailsVersion />} /></PanelStatus>
+      <ArtifactShownFilePath data={data} />
+    </>
+  );
+}
+
+/** Shared right-side header actions renderer used by both `ArtifactViewer` and `ArtifactTabToolRow`. */
+export function ArtifactViewerHeadActions({
+  fold,
+  shareWithLabel = false,
+  copyLinkHere = false,
+  hideColumnMoves = false,
+  onHandFocus,
+}: {
+  fold: ArtifactViewerHeaderFold;
+  shareWithLabel?: boolean;
+  copyLinkHere?: boolean;
+  hideColumnMoves?: boolean;
+  onHandFocus?: () => void;
+}) {
+  return (
+    <ArtifactSurfaceActions
+      compact={fold.actions}
+      commentsInMenu={fold.actions || !!fold.review}
+      shareWithLabel={shareWithLabel || !!fold.shareWithLabel}
+      copyLinkHere={copyLinkHere}
+      shareInMenuHere={fold.share}
+      reviewInMenu={fold.review}
+      forkInMenuHere={fold.fork}
+      followersInMenu={!!fold.followers}
+      hideColumnMoves={hideColumnMoves}
+      onHandFocus={onHandFocus}
     />
   );
 }

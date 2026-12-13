@@ -98,6 +98,10 @@ function fitLine(build: (p: Parts) => string, full: Parts, places?: readonly (re
   const room = parts.excerpt.length - (line.length - max);
   parts = { ...parts, excerpt: room >= 10 ? clip(parts.excerpt, room) : "" };
   line = build(parts);
+  if (line.length <= max) return line;
+  // Last shrink before clipping: tighten title and place further so trailing commands survive with real UUIDs.
+  parts = { ...parts, title: clip(parts.title, 20), where: clipParts(steps[steps.length - 1]!, 20) };
+  line = build(parts);
   return line.length <= max ? line : clip(line, max);
 }
 
@@ -147,7 +151,7 @@ function followingClause(notice: ArtifactAgentNotice): string {
  * this line once for every recipient's CLI, so it names only commands every
  * Artifacts CLI has: the new comments list, not `comments --review`.
  */
-function formatReviewNotice(notice: ArtifactAgentNotice, review: NonNullable<ArtifactAgentNotice["review"]>, style: RaftHintStyle, stop: string): string {
+function formatReviewNotice(notice: ArtifactAgentNotice, review: NonNullable<ArtifactAgentNotice["review"]>, style: RaftHintStyle, stop: string, mentionFollow: string): string {
   const a = notice.artifact;
   const read = formatHint(RAFT_HINTS.artifactComments({ artifact: a.id }), style);
   // The summary is the reviewer's, set apart so it doesn't read as the mention.
@@ -158,8 +162,13 @@ function formatReviewNotice(notice: ArtifactAgentNotice, review: NonNullable<Art
   if (notice.reason === "mentioned") {
     const answer = formatHint(RAFT_HINTS.artifactComment({ artifact: a.id, replyTo: "<comment>" }), style);
     const you = review.mentionsYou > 1 ? `; you're mentioned ${review.mentionsYou} times` : review.mentionsYou === 1 ? "; you're mentioned once" : "";
+    // When `followedByMention` adds the unfollow command, three full-UUID commands exceed 500 chars;
+    // omit the placeholder `--reply-to <comment>` hint since `read` lists each comment's real reply command.
+    const replyStep = notice.followedByMention
+      ? `If one asks something of you, answer it in the artifact; otherwise no reply is needed.${mentionFollow}`
+      : `If one asks something of you, answer it in the artifact${commentOnStdin(style)}: ${answer}. If it needs nothing from you, no reply is needed.`;
     return fitLine(
-      (p) => `${actor(review.author)} reviewed "${p.title}" (v${review.version}): ${what}${you}${summary(p.excerpt)}. Read ${them}: ${read}. If one asks something of you, answer it in the artifact${commentOnStdin(style)}: ${answer}. If it needs nothing from you, no reply is needed.`,
+      (p) => `${actor(review.author)} reviewed "${p.title}" (v${review.version}): ${what}${you}${summary(p.excerpt)}. Read ${them}: ${read}. ${replyStep}`,
       { title: a.title, where: "", excerpt: review.summaryExcerpt ?? "" },
     );
   }
@@ -243,7 +252,11 @@ function formatSettlementNotice(notice: ArtifactAgentNotice, settlement: NonNull
 /** One notice line; the Server's summary in step 1, a client's rendering of `app_event` in step 2. */
 export function formatArtifactNotice(notice: ArtifactAgentNotice, style: RaftHintStyle = "cli"): string {
   const a = notice.artifact;
-  const stop = ` To stop these: ${formatHint(RAFT_HINTS.artifactUnfollow({ artifact: a.id }), style)}`;
+  const unfollow = formatHint(RAFT_HINTS.artifactUnfollow({ artifact: a.id }), style);
+  const stop = ` To stop these: ${unfollow}`;
+  const mentionFollow = notice.followedByMention
+    ? ` This mention made you follow the artifact. To stop its other notices: ${unfollow}`
+    : "";
 
   if (notice.reason === "your_file_changed" && notice.version) {
     const v = notice.version;
@@ -257,7 +270,7 @@ export function formatArtifactNotice(notice: ArtifactAgentNotice, style: RaftHin
   }
 
   if (notice.channelAnnouncement) return formatChannelAnnouncementNotice(notice, notice.channelAnnouncement, style);
-  if (notice.review) return formatReviewNotice(notice, notice.review, style, stop);
+  if (notice.review) return formatReviewNotice(notice, notice.review, style, stop, mentionFollow);
   if (notice.renamed) return formatRenameNotice(notice, notice.renamed, style, stop);
   if (notice.resolved) return formatResolvedNotice(notice, notice.resolved, style);
   if (notice.settlement) return formatSettlementNotice(notice, notice.settlement, style, stop);
@@ -279,7 +292,7 @@ export function formatArtifactNotice(notice: ArtifactAgentNotice, style: RaftHin
 
   if (notice.reason === "mentioned") {
     return fitLine(
-      (p) => `${actor(latest.author)} mentioned you in a comment on "${p.title}" (${p.where})${quoted(p.excerpt, images)}. If it asks something of you, answer in the artifact${commentOnStdin(style)}: ${answer}. If it needs nothing from you, no reply is needed.`,
+      (p) => `${actor(latest.author)} mentioned you in a comment on "${p.title}" (${p.where})${quoted(p.excerpt, images)}. If it asks something of you, answer in the artifact${commentOnStdin(style)}: ${answer}. If it needs nothing from you, no reply is needed.${mentionFollow}`,
       full,
       places,
     );

@@ -701,6 +701,17 @@ export function ambiguousSlackMentionHandles(snapshot: SlackBridgeRenderSnapshot
   );
 }
 
+/**
+ * An IM member's `@` read from the body at send (imMemberMentionService): its
+ * label starts with `@` and its fact records where it is written. It becomes
+ * `<@U…>` only at that place, and only while the text there is still the
+ * label (Tenny #82); without its place (a render from the frozen snapshot
+ * alone) it stays text. Never searched for by name.
+ */
+function isPositionedMentionLabel(handleSnapshot: string): boolean {
+  return handleSnapshot.startsWith("@");
+}
+
 export function renderSlackBridgeText(snapshot: SlackBridgeRenderSnapshot): string | null {
   let text = snapshot.sanitizedText;
   const placeholders: Array<{
@@ -708,8 +719,24 @@ export function renderSlackBridgeText(snapshot: SlackBridgeRenderSnapshot): stri
     providerUserId?: string;
     providerToken?: string;
   }> = [];
+  // Positioned mentions first, from the end so earlier places hold, before any text is searched.
+  const positioned = snapshot.externalMentions
+    .filter((mention) => isPositionedMentionLabel(mention.handleSnapshot) && mention.span
+      && /^[UW][A-Z0-9_]{2,}$/u.test(mention.externalActorId)
+      && text.slice(mention.span.start, mention.span.end) === mention.handleSnapshot)
+    .sort((left, right) => right.span!.start - left.span!.start);
+  let lastStart = Number.POSITIVE_INFINITY;
+  for (const [index, mention] of positioned.entries()) {
+    const { start, end } = mention.span!;
+    if (end > lastStart) continue;
+    const token = `\u0000SLACK_PLACED_MENTION_${index}\u0000`;
+    text = `${text.slice(0, start)}${token}${text.slice(end)}`;
+    placeholders.push({ token, providerUserId: mention.externalActorId });
+    lastStart = start;
+  }
   const ambiguousHandles = ambiguousSlackMentionHandles(snapshot);
   const mentions = [...snapshot.externalMentions]
+    .filter((mention) => !isPositionedMentionLabel(mention.handleSnapshot))
     .filter((mention) => !ambiguousHandles.has(mention.handleSnapshot))
     .sort((left, right) => right.handleSnapshot.length - left.handleSnapshot.length);
   for (const [index, mention] of mentions.entries()) {

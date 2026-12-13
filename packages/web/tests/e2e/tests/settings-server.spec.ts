@@ -262,8 +262,9 @@ test.describe.serial("Settings › Server tab", () => {
       try {
         await expect(page).toHaveURL(new RegExp(`/s/${seedState.server.slug}/apps$`));
         await expect(page.getByTestId("connected-apps-v3-section")).toBeVisible();
-        await expect(page.getByText("Only server owners and admins can install, edit, or remove apps.")).toBeVisible();
-        await expect(page.getByRole("button", { name: "Add app" })).toHaveCount(0);
+        // A member's page has no Add, and no line about who changes the Apps (v33 A1 m-yours).
+        await expect(page.getByTestId("apps-admin-only-note")).toHaveCount(0);
+        await expect(page.getByTestId("register-app-menu-trigger")).toHaveCount(0);
 
         // Members have no Discover (R15): the page is Yours alone, with no scope switch to click.
         await expect(page.getByTestId("connected-apps-tab-yours")).toHaveCount(0);

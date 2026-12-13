@@ -10,7 +10,7 @@ import { useCallback, useState } from "react";
 import type { ChangeEvent, MouseEvent, Ref } from "react";
 import { useIntl } from "react-intl";
 import { Mic, MicOff, PhoneOff, ThumbsDown, ThumbsUp, Volume2, VolumeOff } from "lucide-react";
-import { AGENT_VOICE_CALL_MAX_MINUTES, VOICE_FEEDBACK_NOTE_MAX_CHARS } from "@botiverse/raft-shared";
+import { AGENT_VOICE_CALL_MAX_MINUTES, CODEX_REALTIME_CALL_MAX_MINUTES, VOICE_FEEDBACK_NOTE_MAX_CHARS } from "@botiverse/raft-shared";
 import type { AgentVoiceCallFeedbackRequest, VoiceFeedbackRating, VoiceFeedbackTag } from "@botiverse/raft-shared";
 import { Button, Card, CardContent, CardHeader, CardLeading, CardSubtitle, CardTitle, Input, PanelAction, PanelToggleAction, Text, helperText } from "@botiverse/raft-ui";
 import AvatarSlot from "../../components/ui/AvatarSlot";
@@ -249,11 +249,15 @@ export function AgentVoiceCallPanel({ call, now, windowRef, onHangUp, onClose, o
   const micWarning = inCall && call.micBlocked ? formatMessage({ id: MIC_LIVE_TEXT[call.micBlocked] }, { name }) : null;
   if (inCall && call.playbackBlocked) notes.push({ text: formatMessage({ id: "agent.voice.call.playbackBlocked" }, { name }), recovery: true });
   if (phase === "ended") {
+    const isCodexRealtime = call.transport === "codex_realtime";
+    const maxMinutes = isCodexRealtime ? CODEX_REALTIME_CALL_MAX_MINUTES : AGENT_VOICE_CALL_MAX_MINUTES;
     if (call.endReason === "lost") notes.push({ text: formatMessage({ id: "agent.voice.call.connectionLost" }), recovery: false });
-    if (call.endReason === "closed" && (call.durationMs ?? 0) >= AGENT_VOICE_CALL_MAX_MINUTES * 60_000 - LIMIT_MARGIN_MS) {
-      notes.push({ text: formatMessage({ id: "agent.voice.call.limit" }, { minutes: AGENT_VOICE_CALL_MAX_MINUTES }), recovery: false });
+    if (call.endReason === "closed" && (call.durationMs ?? 0) >= maxMinutes * 60_000 - LIMIT_MARGIN_MS) {
+      notes.push({ text: formatMessage({ id: "agent.voice.call.limit" }, { minutes: maxMinutes }), recovery: false });
     }
-    notes.push({ text: formatMessage({ id: "agent.voice.call.record" }, { name }), recovery: false });
+    if (!isCodexRealtime) {
+      notes.push({ text: formatMessage({ id: "agent.voice.call.record" }, { name }), recovery: false });
+    }
   }
 
   // Toggles keep their names and say their state with aria-pressed, lit only when something is off (Kirby):

@@ -21,7 +21,7 @@ const strip = (conversationId: string) => {
   return browser ? browser.tabs.map((each) => { const name = `${each.pinned ? "*" : ""}${each.id}`; return each.id === browser.activeId ? `[${name}]` : name; }).join(" ") : null;
 };
 
-function fakeShell(initial: DesktopWebPreviewTabList, pins = true) {
+function fakeShell(initial: DesktopWebPreviewTabList, pins = true, pageTabs = false) {
   const shell = {
     now: initial,
     intents: [] as DesktopWebPreviewTabIntent[],
@@ -39,13 +39,14 @@ function fakeShell(initial: DesktopWebPreviewTabList, pins = true) {
       present: (owner: string | null, showing: boolean) => { shell.presented.push([owner, showing]); },
       onChange: (handler: (next: DesktopWebPreviewTabList) => void) => { shell.change = handler; return () => {}; },
       ...(pins ? { pins: true as const } : null),
+      ...(pageTabs ? { pageTabs: true as const } : null),
     },
   } satisfies DesktopWebPreviewTabsBridge;
   return { shell, tabs };
 }
 
-async function mirror(initial: DesktopWebPreviewTabList, pins = true) {
-  const fake = fakeShell(initial, pins);
+async function mirror(initial: DesktopWebPreviewTabList, pins = true, pageTabs = false) {
+  const fake = fakeShell(initial, pins, pageTabs);
   mirrorBrowserTabsList(fake.tabs.list, "user-1");
   await settle();
   return fake;
@@ -103,6 +104,22 @@ describe("the mirror with pinned tabs", () => {
     shell.change({ ...list([], { c1: ["b"], c2: ["a", "x"] }), revision: 3 });
     expect(store().browsers.c2!.tabs[0]).toMatchObject({ id: "a", pinned: false, canGoBack: true, canGoForward: true });
     detach();
+  });
+});
+
+describe("a web page tab's own browser (`page:<tab id>`, workspace tabs #478)", () => {
+  it("on a shell that keeps it by the rail's rules (`list.pageTabs`): its own tab alone, no pinned tab leads it or counts it", async () => {
+    await mirror(list(["p1"], { c1: ["a"], "page:t1": ["w"] }, { pinnedFront: ["page:t1"] }), true, true);
+    expect(strip("page:t1")).toBe("[w]");
+    expect(strip("c1")).toBe("*p1 [a]");
+    // Gone from the list: nothing, not the pinned tabs' panel.
+    expect(browserOf(store(), "page:t2")).toBeUndefined();
+  });
+
+  it("on an older shell: mirrored as it keeps it, a conversation's (the pinned tabs lead its strip)", async () => {
+    await mirror(list(["p1"], { c1: ["a"], "page:t1": ["w"] }));
+    expect(strip("page:t1")).toBe("*p1 [w]");
+    expect(strip("page:t2")).toBe("[*p1]");
   });
 });
 

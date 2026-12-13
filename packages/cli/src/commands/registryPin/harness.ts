@@ -75,6 +75,8 @@ export interface PinOptions {
   agent?: AgentContext;
   /** Also record request headers (only requests that set any). */
   recordHeaders?: boolean;
+  /** The env the command reads (ctx.env); default empty. */
+  env?: NodeJS.ProcessEnv;
 }
 
 export async function runPinned(
@@ -123,7 +125,7 @@ async function runInCurrentState(
   };
   const program = buildRaftProgram({
     io: io as never,
-    env: {},
+    env: { ...options.env },
     loadAgentContext: () => agent,
     createApiClient: () => ({
       request: async (

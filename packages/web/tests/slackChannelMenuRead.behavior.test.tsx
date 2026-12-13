@@ -1,7 +1,7 @@
 import "./helpers/domSetup";
 
 // #triage:#587 site 11: the Slack channel menu (setup wizard's channel step,
-// and channel details › Connect to Slack) has no Refresh. The list is read
+// and the new channel dialog's Slack field) has no Refresh. The list is read
 // when the menu opens and when the person comes back to the tab, at most once
 // a minute per tab (shared with the health notices). Inside the minute the
 // menu shows the list read last. While a read is out the menu says "Reading
@@ -180,7 +180,7 @@ test("wizard: no read while the person's save is out", async () => {
   renderWithIntl(<SlackBridgeSetupWizard canManage provider={p} />);
   await tick();
   fireEvent.click(screen.getByRole("button", { name: "Add" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save mappings and enable" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save pairs and enable" }));
   await tick(SLACK_BRIDGE_READ_FLOOR_MS);
   fireEvent(document, new window.Event("visibilitychange"));
   await tick();
@@ -251,10 +251,10 @@ function editor(refresh: () => Promise<void>, slackChannels: SlackChannel[] = [g
   };
 }
 
-test("channel details: no Refresh; opening the menu reads (once a minute), a failure shows Retry", async () => {
+test("the Slack channel field: no Refresh; opening the menu reads (once a minute), a failure shows Retry", async () => {
   // The editor's refresh reads through readSlackBridge, which starts the floor.
   const refresh = vi.fn(() => { noteSlackBridgeRead(); return Promise.resolve(); });
-  const { rerender } = renderWithIntl(<ChannelSlackBridgeField editor={editor(refresh)} bare />);
+  const { rerender } = renderWithIntl(<ChannelSlackBridgeField editor={editor(refresh)} />);
   assert.ok(screen.queryByRole("button", { name: "Refresh" }) === null);
   await openSlackMenu();
   assert.equal(refresh.mock.calls.length, 1);
@@ -264,15 +264,15 @@ test("channel details: no Refresh; opening the menu reads (once a minute), a fai
   await closeMenu();
   await tick(SLACK_BRIDGE_READ_FLOOR_MS);
   const failing = vi.fn(() => { noteSlackBridgeRead(); return Promise.reject(new Error("offline")); });
-  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} bare /></TestIntlProvider>);
+  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} /></TestIntlProvider>);
   await openSlackMenu();
   assert.equal(failing.mock.calls.length, 1);
   assert.ok(failure());
   await closeMenu();
   // The field turned off (the dialog submitting) and back: the old failure is gone.
-  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} bare disabled /></TestIntlProvider>);
+  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} disabled /></TestIntlProvider>);
   await tick();
-  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} bare /></TestIntlProvider>);
+  rerender(<TestIntlProvider><ChannelSlackBridgeField editor={editor(failing)} /></TestIntlProvider>);
   await tick();
   assert.ok(failure() === null);
 });

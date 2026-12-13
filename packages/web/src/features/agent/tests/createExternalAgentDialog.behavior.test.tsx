@@ -9,8 +9,11 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import api from "../../../api/client";
 import { useAgentStore } from "../../../store/agentStore";
 import { useServerStore } from "../../../store/serverStore";
+import { useChannelStore } from "../../../store/channelStore";
+import { useChannelAuthorityStore } from "../../../store/channelAuthorityStore";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { CreateExternalAgentDialog } from "../CreateExternalAgentDialog";
+import { CreateExternalAgentFromCardDialog } from "../CreateExternalAgentFromCardDialog";
 import { PAGE_CREDENTIAL_NAME } from "../externalAgentSetup";
 
 const original = { get: api.get, post: api.post, put: api.put, delete: api.delete };
@@ -180,4 +183,168 @@ test("while Next runs nothing closes the dialog: Cancel is disabled and Escape i
   await screen.findByTestId("create-external-agent-setup");
   assert.equal(closed, false);
   assert.equal(screen.getByTestId("create-external-agent-credential").textContent, KEY);
+});
+
+// Opened from an agent's agent:create_external card (#raft-architecture:#63): prefilled from the card, it says what
+// the person confirms (ruling 1, and ruling 3 for a hosted proposer), leaves out a channel they can't add to and
+// says why, may only tighten the card, confirms through the card's route and never says "connected".
+const PROPOSER_ID = "22222222-2222-4222-8222-222222222222";
+const CHANNEL_OK = "33333333-3333-4333-8333-333333333333";
+const CHANNEL_NO = "44444444-4444-4444-8444-444444444444";
+const CARD_ID = "55555555-5555-4555-8555-555555555555";
+
+const CLAIM_BY = "2026-12-09T10:00:00.000Z";
+
+async function renderFromCard(runBy: "proposer" | "human", opts: { proposer?: "hosted" | "external" | "unknown"; refuse?: unknown; servedWithoutVersion?: boolean } = {}) {
+  const action = { type: "agent:create_external" as const, name: "deploy-bot", description: "Ships releases", runBy, channels: [CHANNEL_OK, CHANNEL_NO] };
+  const metadata = { kind: "action-card", state: "prepared", ...(opts.servedWithoutVersion ? {} : { confirmationVersion: 2 }), requesterAgentId: PROPOSER_ID, action } as never;
+  useServerStore.setState({ current: { id: "server-1", name: "Server", slug: "server", ownerId: "user-1", role: "owner", plan: "pro" } } as never);
+  const proposer = opts.proposer ?? "hosted";
+  useAgentStore.setState({ agents: proposer === "unknown" ? [] : [{ id: PROPOSER_ID, name: "scout", displayName: "Scout", runtime: proposer === "external" ? "external" : "claude", external: proposer === "external" }] } as never);
+  const channels = [
+    { id: CHANNEL_OK, name: "deploys", type: "channel", description: null, createdAt: "" },
+    { id: CHANNEL_NO, name: "ops", type: "private", description: null, createdAt: "" },
+  ];
+  useChannelStore.setState({ channels, ensureChannel: async (id: string) => channels.find((c) => c.id === id) ?? null } as never);
+  useChannelAuthorityStore.setState({ byChannel: {
+    [CHANNEL_OK]: { authority: { role: "member", adminBasis: null, capabilities: { addChannelMembers: true }, revision: 1 }, observedSeq: 1 },
+    [CHANNEL_NO]: { authority: { role: "member", adminBasis: null, capabilities: { addChannelMembers: false }, revision: 1 }, observedSeq: 1 },
+  } });
+  const confirmed: unknown[] = [];
+  const calls: Call[] = [];
+  api.post = (async (url: string, body?: unknown) => {
+    calls.push({ method: "post", url, body });
+    if (opts.refuse) throw opts.refuse;
+    const sent = body as { name: string; runBy: "proposer" | "human"; channelIds: string[] };
+    return { data: { messageId: CARD_ID, agentId: AGENT_ID, metadata: { ...(metadata as object), state: "executed", result: { kind: "external-agent", id: AGENT_ID, name: sent.name, runBy: sent.runBy, channelIds: sent.channelIds, ...(sent.runBy === "proposer" ? { login: "waiting", loginClaimExpiresAt: CLAIM_BY } : {}) } } } } as never;
+  }) as typeof api.post;
+  // Each card channel is read once on open: let those reads settle inside act.
+  await act(async () => {
+    render(
+      <TestIntlProvider>
+        <MemoryRouter initialEntries={["/s/server/channel/general"]}>
+          <CreateExternalAgentFromCardDialog messageId={CARD_ID} metadata={metadata} action={action} onClose={() => undefined} onConfirmed={(out) => confirmed.push(out)} />
+        </MemoryRouter>
+      </TestIntlProvider>,
+    );
+  });
+  return { calls, confirmed };
+}
+
+function resetCardStores() {
+  // Unmounted first: a store reset under a mounted dialog is an update outside act.
+  cleanup();
+  useChannelStore.setState(useChannelStore.getInitialState(), true);
+  useChannelAuthorityStore.setState({ byChannel: {} });
+}
+
+test("from a card: prefilled, the consent and Computer lines, 1 seat, a channel they can't add to unticked with why; Create sends only that", async () => {
+  try {
+    const { calls, confirmed } = await renderFromCard("proposer");
+    assert.equal((screen.getByTestId("external-agent-card-name") as HTMLInputElement).value, "deploy-bot");
+    assert.match(screen.getByTestId("external-agent-card-consent").textContent ?? "", /@scout will run and control this agent and will get its login/);
+    assert.match(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /saved on the Computer where @scout runs/);
+    assert.match(screen.getByTestId("external-agent-card-seat").textContent ?? "", /Uses 1 seat/);
+    await waitFor(() => assert.equal(document.querySelector(`[data-channel-id="${CHANNEL_NO}"]`)?.getAttribute("data-state"), "unavailable"));
+    assert.match(screen.getByTestId("external-agent-card-channel-reason").textContent ?? "", /can’t add members to this channel/);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-agent-card-create"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await screen.findByTestId("external-agent-card-created");
+    const sent = calls.find((call) => call.url === `/actions/${CARD_ID}/create-external-agent`);
+    assert.deepEqual(sent?.body, { expectedConfirmationVersion: 2, name: "deploy-bot", description: "Ships releases", runBy: "proposer", channelIds: [CHANNEL_OK] });
+    assert.equal(confirmed.length, 1, "the card takes the server's answer at once");
+    assert.match(screen.getByTestId("external-agent-card-joined").textContent ?? "", /Joined #deploys/);
+    // The concrete deadline from the result (Tenny cd557273), not "within 24 hours".
+    const waiting = screen.getByTestId("external-agent-card-waiting").textContent ?? "";
+    assert.match(waiting, /Waiting for @scout to claim its login, until .*2026/);
+    assert.doesNotMatch(waiting, /24 hours/);
+    assert.doesNotMatch(screen.getByTestId("external-agent-card-created").textContent ?? "", /connected/i);
+  } finally {
+    resetCardStores();
+  }
+});
+
+test("from a card served without a confirmation version: Create sends version 1, the server's first, never 0 (#raft-architecture:#64 staging)", async () => {
+  try {
+    const { calls } = await renderFromCard("proposer", { servedWithoutVersion: true });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-agent-card-create"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const sent = calls.find((call) => call.url === `/actions/${CARD_ID}/create-external-agent`);
+    assert.equal((sent?.body as { expectedConfirmationVersion: number }).expectedConfirmationVersion, 1);
+  } finally {
+    resetCardStores();
+  }
+});
+
+test("from a card: switched to signing it in themselves, it sends runBy human and shows the browser sign-in with the own-code warning", async () => {
+  try {
+    const { calls } = await renderFromCard("proposer");
+    await act(async () => { fireEvent.click(screen.getByTestId("external-agent-card-run-by-human")); });
+    assert.match(screen.getByTestId("external-agent-card-consent").textContent ?? "", /Only enter a code shown in your own terminal/);
+    assert.doesNotMatch(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /saved on the Computer/);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-agent-card-create"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await screen.findByTestId("external-agent-card-sign-in-steps");
+    assert.equal((calls[0]?.body as { runBy?: string }).runBy, "human");
+    assert.match(screen.getByTestId("external-agent-card-login-start").textContent ?? "", /raft agent login start --server .* --agent 11111111-1111-4111-8111-111111111111/);
+    assert.match(screen.getByTestId("external-agent-card-login-wait").textContent ?? "", /raft agent login wait .* --device-code/);
+    assert.match(screen.getByTestId("external-agent-card-own-code").textContent ?? "", /Only enter a code shown in your own terminal/);
+    assert.ok(screen.queryByTestId("external-agent-card-waiting") === null, "no claim to wait for");
+  } finally {
+    resetCardStores();
+  }
+});
+
+test("from a card that asks for a person: no choice to hand the login to the agent", async () => {
+  try {
+    const { calls } = await renderFromCard("human");
+    assert.ok(screen.queryByTestId("external-agent-card-run-by-proposer") === null, "no proposer choice");
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-agent-card-create"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await screen.findByTestId("external-agent-card-sign-in-steps");
+    assert.equal((calls[0]?.body as { runBy?: string }).runBy, "human");
+  } finally {
+    resetCardStores();
+  }
+});
+
+test("from a card: the Computer line stays when the proposer can't be found, and goes only for a known external one", async () => {
+  try {
+    await renderFromCard("proposer", { proposer: "unknown" });
+    assert.match(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /saved on the Computer where the agent that proposed it runs/);
+    resetCardStores();
+    await renderFromCard("proposer", { proposer: "external" });
+    assert.doesNotMatch(screen.getByTestId("external-agent-card-dialog").textContent ?? "", /saved on the Computer/);
+  } finally {
+    resetCardStores();
+  }
+});
+
+test("from a card: a name the rules refuse is said before sending; the server's 422 INVALID_NAME reads in words too", async () => {
+  try {
+    const { calls } = await renderFromCard("proposer");
+    await act(async () => { fireEvent.change(screen.getByTestId("external-agent-card-name"), { target: { value: "bad name!" } }); });
+    await act(async () => { fireEvent.click(screen.getByTestId("external-agent-card-create")); });
+    assert.match(screen.getByTestId("external-agent-card-error").textContent ?? "", /\S/);
+    assert.equal(calls.length, 0, "nothing sent for a name the rules refuse");
+    resetCardStores();
+    const refused = { response: { status: 422, data: { code: "INVALID_NAME", error: "Names ending in -assistant are reserved." } } };
+    const second = await renderFromCard("proposer", { refuse: refused });
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("external-agent-card-create"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    assert.equal(second.calls.length, 1);
+    assert.equal(screen.getByTestId("external-agent-card-error").textContent, "That name can’t be used for an agent. Choose another name.");
+  } finally {
+    resetCardStores();
+  }
 });

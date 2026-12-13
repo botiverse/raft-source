@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, ne } from "drizzle-orm";
 import { validate as isUuid } from "uuid";
-import { currentDate, effectiveAllowedOAuthScopes, readAppAgentAccessMode } from "@botiverse/raft-shared";
+import { APP_BOT_TASKS_GROUP, APP_SERVER_ADMINS_GROUP, currentDate, effectiveAllowedOAuthScopes, readAppAgentAccessMode } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
 import {
   oauthClientInstalls,
@@ -14,6 +14,9 @@ import { currentTextConfirmation } from "./appPromptTextService";
 import { announcePermissionUpdatesChanged } from "./listChangedRealtime";
 import { oauthClientIsUserManagedPredicate } from "./oauthClientManagementPolicy";
 import { oauthClientHasKey } from "./oauthClientKeys";
+
+/** Groups an automatic install never approves: an admin of the Server approves them (Approve update). */
+const AUTO_INSTALL_WITHHELD_GROUPS: ReadonlySet<string> = new Set([APP_SERVER_ADMINS_GROUP, APP_BOT_TASKS_GROUP]);
 
 type DbExecutor = ReturnType<typeof getDb>;
 type AutoInstallState = "default_auto" | "auto_suppressed";
@@ -376,7 +379,10 @@ async function autoInstallOneInTransaction(input: {
     // The App's suggestion: nobody here chose (#proj-apps:#102).
     agentAccess: readAppAgentAccessMode(writePointClient.agentAccessDefault),
     approvedRequestRevisionId: writePointClient.outboundCurrentRevisionId,
-    approvedGroups: writePointClient.outboundCurrentGroups,
+    // Never `server_admins` (#proj-apps:#137, Tenny 5b15d531: no first-party
+    // shortcut) nor `bot_tasks` (#raft-feature-flag:#50, Tenny 5efb1aba):
+    // nobody here approved them, so they wait for Approve update.
+    approvedGroups: writePointClient.outboundCurrentGroups.filter((group) => !AUTO_INSTALL_WITHHELD_GROUPS.has(group)),
     grantRevision: writePointClient.outboundCurrentRevisionId ? 1 : 0,
     approvedScopes: effectiveAllowedOAuthScopes(writePointClient.allowedScopes),
     ...await currentTextConfirmation(tx, client.id),

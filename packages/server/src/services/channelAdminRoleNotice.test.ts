@@ -4,8 +4,9 @@ import { CHANNEL_ADMIN_CAPABILITIES } from "@botiverse/raft-shared";
 import type { ChannelActorContext } from "../lib/channelActorPermissions";
 import {
   CHANNEL_ADMIN_CAPABILITY_COMMANDS,
+  channelAdminCapabilitiesFor,
   channelAdminCommandsFor,
-  channelAdminRoleHint,
+  channelAdminRoleHintText,
   channelAdminRoleLine,
 } from "./channelAdminRoleNotice";
 
@@ -61,17 +62,19 @@ test("the commands follow the permission rule: all four on a public or private c
 test("the line and the hint, in Sage's wording", () => {
   assert.equal(channelAdminRoleLine({ actor: "@tygg", agentName: "Hopper", channelName: "proj-x", madeAdmin: true }), "@tygg made @Hopper a channel admin of #proj-x.");
   assert.equal(channelAdminRoleLine({ actor: "@tygg", agentName: "Hopper", channelName: "proj-x", madeAdmin: false }), "@tygg removed @Hopper as a channel admin of #proj-x.");
-  const commands = channelAdminCommandsFor(context());
+  // The hint takes the capabilities and names their commands itself (a command string is not an input).
+  const capabilities = channelAdminCapabilitiesFor(context());
+  assert.deepEqual(capabilities.map((capability) => CHANNEL_ADMIN_CAPABILITY_COMMANDS[capability]), channelAdminCommandsFor(context()));
   assert.equal(
-    channelAdminRoleHint({ channelName: "proj-x", madeAdmin: true, commands }),
+    channelAdminRoleHintText({ channelName: "proj-x", madeAdmin: true, capabilities }).content,
     "You can now manage #proj-x: raft channel update, raft channel archive, raft channel remove-member, raft channel set-role. This applies now. Check with: raft channel members \"#proj-x\"",
   );
   assert.equal(
-    channelAdminRoleHint({ channelName: "proj-x", madeAdmin: false, commands }),
+    channelAdminRoleHintText({ channelName: "proj-x", madeAdmin: false, capabilities }).content,
     "In #proj-x, raft channel update, raft channel archive, raft channel remove-member and raft channel set-role now refuse you. This applies now. Check with: raft channel members \"#proj-x\"",
   );
   assert.equal(
-    channelAdminRoleHint({ channelName: "proj-x", madeAdmin: false, commands: commands.slice(0, 3) }),
+    channelAdminRoleHintText({ channelName: "proj-x", madeAdmin: false, capabilities: capabilities.slice(0, 3) }).content,
     "In #proj-x, raft channel update, raft channel archive and raft channel remove-member now refuse you. This applies now. Check with: raft channel members \"#proj-x\"",
   );
 });

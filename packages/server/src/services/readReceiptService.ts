@@ -294,3 +294,11 @@ export async function emitScopeReadUpdated(input: {
     });
   }
 }
+
+/** Only agent watermarks are exposed. A human mutation never reads human watermarks. */
+export async function readBeforeMutation(serverId: string, channelId: string, seq: number, actor: { type: "user" | "agent"; id: string }) {
+  const view = await getPeerReadHydrate({ serverId, channelId, viewerKind: actor.type === "user" ? "human" : "agent", viewerId: actor.id });
+  if (!view) return 0;
+  if ("peerReadStates" in view) return view.peerReadStates.filter(state => state.maxReadSeq >= seq).length;
+  return view.peerReadSummary.readCountAtSeq.find(mark => mark.seq >= seq)?.count ?? 0;
+}

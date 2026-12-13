@@ -1,13 +1,15 @@
 import { useSyncExternalStore } from "react";
 
 /**
- * How a plain web link in a message opens in Raft Desktop (Settings ›
- * Appearance › How web links open; asked once, on the first such click:
- * features/webPreview/WebLinkChoiceDialog). Only where the desktop web
- * preview view is (a shell with raftDesktop.webPreview); a browser tab never
- * reads it. Kept on this device only.
+ * Whether a web link (in a message, on a card, on an App's page, out of an App) opens in Raft or in the system
+ * browser, in Raft Desktop (Settings › Appearance › How web links open; asked once, on the first such click:
+ * features/webPreview/WebLinkChoiceDialog). Read only through the one link decision's rule (routeShellLink: the
+ * decision itself, pageLinkOpener decideWebLinkOpen, and the ↗ that shows its answer, webLinkOpen opensInRaft;
+ * #proj-workspace:#506), never by layout. Only where the desktop web preview view is (a shell with
+ * raftDesktop.webPreview); a browser tab never reads it. Kept on this device only.
  *
- * - `beside`: in Raft, in the web preview beside the conversation.
+ * - `beside`: in Raft (the stored value keeps its first name: a workspace tab
+ *   with workspace tabs on, else beside the conversation).
  * - `browser`: in the system browser, as before.
  * - null: not chosen yet; the first click asks.
  */

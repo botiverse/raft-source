@@ -2,7 +2,7 @@
  * #triage:#618: a `dm:new` no longer re-reads the whole Activity list. A DM
  * already listed reads nothing (its `message:new` keeps the row); one not
  * listed is asked for alone (`?ids=`, trigger `dm_new`) and inserted from the
- * answer. Flag off, a list not settled, or a row that cannot be inserted
+ * answer. A list not settled, or a row that cannot be inserted
  * re-read the list as before.
  */
 import assert from "node:assert/strict";
@@ -25,7 +25,7 @@ const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { default: api } = await import("../src/api/client");
 
 const SERVER = "server-618";
@@ -77,14 +77,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(opts: { flagOn?: boolean; inbox?: Record<string, unknown> } = {}) {
+function reset(opts: { inbox?: Record<string, unknown> } = {}) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, opts.flagOn ?? true);
   useMessageStore.setState({ currentUserId: "user-me", currentChannelId: "channel-open", unreadCounts: {} });
   useChannelStore.setState({ channels: [] as never, dmChannels: [] });
   useInboxStore.setState({
@@ -181,7 +180,6 @@ test("more rows follow and the DM's facet is listed: the list is re-read (not_li
 });
 
 for (const [name, opts] of [
-  ["flag off", { flagOn: false }],
   ["a filter on (not the plain All list)", { inbox: { filter: "unread" } }],
   ["a list read in flight", { inbox: { loading: true } }],
 ] as const) {

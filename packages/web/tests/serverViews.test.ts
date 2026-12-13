@@ -23,16 +23,21 @@ const { PLACE_STORAGE_PREFIX } = await import("../src/hooks/placeMemoryKeys");
 const { serverPersistence } = await import("../src/store/serverPersistenceRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
 const {
+  __resetServerViewPrewarmForTest,
   activateServerView,
   enterOrActivateServer,
   getPinnedServerViewId,
   isRootServerView,
   isSecondaryServerView,
   notifyRootServerSignedOut,
+  prewarmServerView,
+  readServerViewMru,
+  recordServerViewVisit,
   shouldActivateServerView,
   switchOrNavigateServer,
 } = await import("../src/host/serverViews");
 const { executeHostCommand } = await import("../src/host/hostCommands");
+const { __resetServerViewBootstrapForTest, tryHydrateServerViewFromBootstrapSnapshot, wasServerViewHydratedFromSnapshot } = await import("../src/boot/serverViewBootstrap");
 const { resolveConfirmedRootRedirect } = await import("../src/boot/rootRedirectTarget");
 const { openServerFromDevice } = await import("../src/boot/openServerFromDevice");
 const { rootDestination, sendRootFetches } = await import("../src/boot/rootFetches");
@@ -394,4 +399,131 @@ test("pinned secondary view refuses cross-server setCurrent, clears matching las
   } finally {
     api.post = origPost;
   }
+});
+
+test("secondary server view hydrates atomically from bootstrap snapshot when valid and rejects stale or partial inputs", async () => {
+  __resetServerViewBootstrapForTest();
+  const snapshots: unknown[] = [];
+  const requested: Array<{ url: string; headers?: Record<string, unknown> }> = [];
+  const origGet = api.get;
+  api.get = (async (url: string, config?: { headers?: Record<string, unknown> }) => {
+    requested.push({ url, headers: config?.headers });
+    if (url === "/channels/c1") return { data: { id: "c1", type: "channel" } };
+    if (url.startsWith("/messages/")) return { data: { messages: [] } };
+    return { data: [] };
+  }) as typeof api.get;
+  try {
+    const validToken = jwt("u1", 600);
+    const snapshot = {
+      tokenSubject: "u1",
+      user: {
+        id: "u1",
+        email: "u1@raft.test",
+        name: "u1",
+        displayName: "User One",
+        description: null,
+        avatarUrl: null,
+        emailVerified: true,
+        profileSetupCompletedAt: "2026-01-01T00:00:00.000Z",
+        preferredLanguage: null,
+        displayLanguage: null,
+        preferredTimezone: null,
+        autoTranslationEnabled: false,
+        preferredTranslationMode: "off" as const,
+        preferredTranslationDisplay: "original" as const,
+        preferredTimeFormat: null,
+        preferredMessageBodyFontSize: null,
+        referralSource: null,
+        referralSourceOther: null,
+        referralSourceSkippedAt: null,
+      },
+      servers: [acme, { ...beta, role: "owner" as const }],
+      serverUnreadCounts: { s1: { activityUnreadCount: 3 } },
+      cachedAt: Date.now(),
+    };
+    setDesktopServerViews({
+      serverId: "s2",
+      hasBootstrapSnapshot: true,
+      getBootstrapSnapshot: () => {
+        snapshots.push("read");
+        return snapshot;
+      },
+    });
+
+    // Missing pinned server in snapshot leaves both authStore and serverStore untouched (atomic rejection).
+    useAuthStore.setState({ user: null, initialized: false, accessToken: validToken, refreshToken: "r1", restoreState: "booting" } as never);
+    useServerStore.setState({ servers: [], current: null, loading: true } as never);
+    snapshot.servers = [acme];
+    assert.equal(tryHydrateServerViewFromBootstrapSnapshot(), false);
+    assert.equal(useAuthStore.getState().initialized, false);
+    assert.equal(useAuthStore.getState().user, null);
+    assert.equal(useServerStore.getState().current, null);
+
+    // Expired token or unverified user also rejects cleanly.
+    snapshot.servers = [acme, { ...beta, role: "owner" as const }];
+    useAuthStore.setState({ user: null, initialized: false, accessToken: jwt("u1", -30), refreshToken: "r1", restoreState: "booting" } as never);
+    assert.equal(tryHydrateServerViewFromBootstrapSnapshot(), false);
+
+    // Valid snapshot hydrates both stores synchronously, preloads critical route data with matching headers,
+    // and defers /members & /settings off the first-screen critical path.
+    useAuthStore.setState({ user: null, initialized: false, accessToken: validToken, refreshToken: "r1", restoreState: "booting" } as never);
+    useServerStore.setState({ servers: [], current: null, loading: true, serverUnreadCounts: {} } as never);
+    assert.equal(tryHydrateServerViewFromBootstrapSnapshot({ pathname: "/s/beta/channel/c1", search: "" }), true);
+    assert.equal(wasServerViewHydratedFromSnapshot(), true);
+    assert.equal(useAuthStore.getState().initialized, true);
+    assert.equal(useAuthStore.getState().restoreState, "authenticated");
+    assert.equal(useServerStore.getState().loading, false);
+    assert.equal(useServerStore.getState().current?.id, "s2");
+    assert.equal(snapshots.length, 3);
+
+    await Promise.resolve();
+    const channelReq = requested.find((r) => r.url === "/channels/c1");
+    assert.ok(channelReq, "preloadServerRoute eagerly starts GET /channels/:id");
+    assert.equal(channelReq.headers?.["X-Raft-Fetch-Reason"], "preload");
+    assert.ok(requested.some((r) => r.url.startsWith("/messages/channel/c1")), "preloadServerRoute starts message window read");
+    assert.equal(requested.some((r) => r.url.endsWith("/members")), false, "defers /members off first screen");
+    assert.equal(requested.some((r) => r.url.endsWith("/settings")), false, "defers /settings off first screen");
+  } finally {
+    api.get = origGet;
+    __resetServerViewBootstrapForTest();
+  }
+});
+
+test("MRU tracking, prewarm throttling, and 3-arg activateServerView initialRoute forwarding", async () => {
+  __resetServerViewPrewarmForTest();
+  recordServerViewVisit("s1");
+  recordServerViewVisit("s2");
+  recordServerViewVisit("s3");
+  recordServerViewVisit("s1");
+  assert.deepEqual(readServerViewMru(), ["s1", "s3", "s2"]);
+
+  const prewarmCalls: Array<[string, string | undefined, string | undefined]> = [];
+  const activateCalls: Array<unknown[]> = [];
+  setDesktopServerViews({
+    serverId: null,
+    prewarm: (serverId, initialRoute, kind) => {
+      prewarmCalls.push([serverId, initialRoute, kind]);
+    },
+    activate: async (...args: unknown[]) => {
+      activateCalls.push(args);
+      return true;
+    },
+  });
+
+  // Never prewarms active/current server.
+  prewarmServerView(acme, "s1", "/s/acme/tasks", "intent");
+  assert.equal(prewarmCalls.length, 0);
+
+  // Throttles repeated hover intents for the same target, but passes initialRoute & kind.
+  prewarmServerView(beta, "s1", "/s/beta/tasks", "intent");
+  prewarmServerView(beta, "s1", "/s/beta/tasks", "intent");
+  assert.deepEqual(prewarmCalls, [["s2", "/s/beta/tasks", "intent"]]);
+
+  await activateServerView(beta);
+  await activateServerView(beta, undefined, "/s/beta/channel/c1");
+  assert.deepEqual(activateCalls, [
+    ["s2", undefined],
+    ["s2", undefined, "/s/beta/channel/c1"],
+  ]);
+  __resetServerViewPrewarmForTest();
 });

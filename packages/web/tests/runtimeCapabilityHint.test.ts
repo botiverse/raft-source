@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createIntl } from "react-intl";
 import { RUNTIME_RAFT_CAPABILITIES, RUNTIMES } from "@botiverse/raft-shared";
 import { mergedMessages } from "../src/i18n/messages";
-import { isAntigravityOrchestratorModel, isLimitedRuntime, runtimeCapabilityHintId, runtimeModelHintId, runtimePickerGuidance } from "../src/utils/runtimeCapabilityHint";
+import { deprecatedRuntimeWarningId, isAntigravityOrchestratorModel, isLimitedRuntime, runtimeCapabilityHintId, runtimeModelHintId, runtimePickerGuidance } from "../src/utils/runtimeCapabilityHint";
 import { flatRuntimePickerOptions, groupRuntimePickerRows } from "../src/components/agent/runtimePickerOptions";
 
 const intl = createIntl({ locale: "en", messages: mergedMessages("en") });
@@ -22,6 +22,9 @@ const EXPECTED: Record<string, { recommended: true } | { limited?: true; hint: s
   cursor: { limited: true, hint: "runtime.capabilityHint.noSteeringNoSubagents" },
   opencode: { limited: true, hint: "runtime.capabilityHint.noSteeringNoSubagentsCompactionUnreported" },
   dsh: {},
+  bottega: { hint: "runtime.capabilityHint.noSubagentsCompactionUnreported" },
+  muse: { hint: "runtime.capabilityHint.compactionUnreported" },
+  devin: { hint: "runtime.capabilityHint.noSubagentsCompactionUnreported" },
 };
 
 test("every non-deprecated runtime gets Recommended, or Limited and/or its expected hint, or nothing", () => {
@@ -61,11 +64,11 @@ test("Limited is exactly the runtimes without mid-turn steering; never a recomme
 test("the hints are the approved English copy", () => {
   assert.equal(
     runtimePickerGuidance("cursor", false, formatMessage).hint,
-    "May be harder to correct in Raft: it can't take new instructions mid-task or split work into parallel tasks.",
+    "Can't be redirected mid-task, and slower on complex tasks.",
   );
   assert.equal(
     runtimePickerGuidance("pi", false, formatMessage).hint,
-    "May take longer on complex tasks in Raft, because it can't split work into parallel tasks.",
+    "Slower on complex tasks.",
   );
 });
 
@@ -73,6 +76,27 @@ test("a runtime the server lists as deprecated keeps its deprecated label alone"
   assert.deepEqual(runtimePickerGuidance("cursor", true, formatMessage), {});
   assert.deepEqual(runtimePickerGuidance("claude", true, formatMessage), {});
   assert.deepEqual(runtimePickerGuidance("copilot", true, formatMessage), {}, "no Limited either");
+});
+
+test("Pi (Legacy SDK) says it still runs and how to move to Pi or Built-in Pi (cs87, #triage:#793)", () => {
+  const guidance = runtimePickerGuidance("pi-sdk", true, formatMessage, RUNTIME_RAFT_CAPABILITIES["pi-sdk"]);
+  assert.deepEqual(Object.keys(guidance), ["hint"], "a hint only: no Recommended or Limited badge");
+  assert.equal(guidance.hint, formatMessage({ id: "runtime.deprecatedHint.piSdk" }));
+  for (const words of ["still runs", "pi CLI (v1.4.0 or later)", "Computer page", "npm install -g @earendil-works/pi-coding-agent", "Built-in Pi"]) {
+    assert.ok(guidance.hint?.includes(words), words);
+  }
+  assert.notEqual(
+    runtimePickerGuidance("pi-sdk", false, formatMessage, RUNTIME_RAFT_CAPABILITIES["pi-sdk"]).hint,
+    guidance.hint,
+    "only where the server lists it as deprecated",
+  );
+
+  assert.equal(deprecatedRuntimeWarningId("pi-sdk"), "agent.detail.piSdkRuntimeWarning");
+  const warning = formatMessage({ id: deprecatedRuntimeWarningId("pi-sdk") });
+  for (const words of ["Pi (Legacy SDK)", "still runs", "pi CLI (v1.4.0 or later)", "switch to Pi", "Built-in Pi", "memory and files", "not the conversation in progress"]) {
+    assert.ok(warning.includes(words), words);
+  }
+  assert.equal(deprecatedRuntimeWarningId("cursor"), "agent.detail.deprecatedRuntimeWarning", "other deprecated runtimes keep the generic warning");
 });
 
 test("picker options carry Recommended, Limited and the hint (for the field's description, not the option's) in grouped and flat lists", () => {

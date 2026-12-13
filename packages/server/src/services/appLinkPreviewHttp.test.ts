@@ -116,3 +116,10 @@ test('timeoutMs bounds the whole exchange (card actions pass 2.5 s; previews kee
   await assert.rejects(previewHttp('https://app.example/card-actions', '{}', 'a', { timeoutMs: 80, response: 'text' }), /timeout/);
   assert.ok(Date.now() - started < 2000);
 });
+test('preview transport dials port 443 only: a URL with another port is refused before DNS, an explicit :443 is the default', async () => {
+  await assert.rejects(previewHttp('https://app.example:8443/callback'), PreviewNotSentError);
+  assert.equal(mocked.lookup.mock.calls.length, 0);
+  const sent = answering('{"ok":true}');
+  await previewHttp('https://app.example:443/callback');
+  assert.equal((sent[0] as { port?: number }).port, 443);
+});

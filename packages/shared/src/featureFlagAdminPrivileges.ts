@@ -29,6 +29,8 @@ export const REQUIRED_FEATURE_FLAG_ADMIN_PRIVILEGES = [
   { kind: "column", object: "public.servers", column: "slug", privilege: "SELECT" },
   { kind: "column", object: "public.servers", column: "deleted_at", privilege: "SELECT" },
   { kind: "column", object: "public.servers", column: "plan", privilege: "SELECT" },
+  // closed_server_purge server rules name closed, not yet purged servers by id (ffa_closed_server_purge_rule_privileges).
+  { kind: "column", object: "public.servers", column: "purged_at", privilege: "SELECT" },
   { kind: "column", object: "public.subscriptions", column: "server_id", privilege: "SELECT" },
   { kind: "column", object: "public.subscriptions", column: "plan", privilege: "SELECT" },
   { kind: "column", object: "public.subscriptions", column: "status", privilege: "SELECT" },
@@ -163,7 +165,7 @@ const FEATURE_FLAG_ADMIN_INTEGRATION_AUDIT_INSERT_COLUMNS = ["actor_id", "actor_
 export const FEATURE_FLAG_ADMIN_COLUMN_PROJECTIONS = [
   { object: "public.users", columns: ["id"] },
   { object: "public.server_members", columns: ["role", "server_id", "user_id"] },
-  { object: "public.servers", columns: ["deleted_at", "id", "kind", "plan", "slug"] },
+  { object: "public.servers", columns: ["deleted_at", "id", "kind", "plan", "purged_at", "slug"] },
   { object: "public.subscriptions", columns: ["plan", "server_id", "status"] },
   { object: "public.server_lab_enrollments", columns: ["enabled", "lab_key", "server_id"] },
   { object: "public.server_lab_access", columns: ["enabled", "server_id"] },

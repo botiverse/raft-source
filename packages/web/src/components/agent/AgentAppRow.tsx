@@ -1,69 +1,74 @@
 import { Badge, ListRow } from "@botiverse/raft-ui";
 import type { ReactNode } from "react";
-import StatusDot from "../ui/StatusDot";
 import { ConnectedAppLogo } from "../settings/ConnectedAppLogo";
+import { AgentViewServiceLink } from "./AgentViewServiceLink";
+
+/** One row of the group (agentAppRowLayout's columns): a subgrid on a wide container. */
+const ROW_CLASS = "items-start @lg/agent-apps:col-span-full @lg/agent-apps:grid @lg/agent-apps:grid-cols-subgrid";
+/** The row's cells: the group's columns on a wide container; on a narrow one the App with its actions, the account under them. */
+const GRID_CLASS = "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 @lg/agent-apps:col-span-full @lg/agent-apps:grid-cols-subgrid";
+
+/** A state of the account worth a word beside it (sign-in expired, needs sign-in, ...); a working one has none. */
+export interface AgentAppRowAttention {
+  label: string;
+  variant: "warning" | "muted";
+}
 
 /**
- * One App on an Agent's Apps tab, whatever backs it (an ordinary App's grant or an MCP App). Every
- * row has the same parts in the same places: logo, name, how the Agent got access ("Granted
- * automatically to the app", ...), a status badge, then details and actions. What differs between
- * kinds is only what they put in `children` (an ordinary App's scopes, an MCP App's Connection).
- * Composed from raft-ui's ListRow, as the tab's other rows.
+ * One App on an Agent's Apps tab (v33 D2 agent-penny, accounts-14), whatever backs it (an ordinary App's grants or an MCP
+ * App): which App, the account it uses for this Agent ("Team account", "Bob's account", "Signs in as itself") with one
+ * line under it and a badge when that account needs attention, then the row's actions (Change account, Revoke). No
+ * description, dates, how access was granted or raw permissions: the row says which account, nothing else.
  */
 export function AgentAppRow({
   testId,
+  state,
   name,
   logoUrl,
   logoSeed,
-  meta,
-  source,
-  statusLabel,
-  statusVariant,
-  statusTestId = "agent-app-status",
-  badges,
-  description,
-  children,
+  homepageUrl = null,
+  account,
+  accountLine,
+  attention,
   actions,
-  state,
 }: {
   testId?: string;
+  state?: string;
   name: string;
   logoUrl: string | null;
   logoSeed: string;
-  /** A line under the name, e.g. when access was granted. */
-  meta?: ReactNode;
-  /** How the Agent got access. */
-  source: string | null;
-  statusLabel: string;
-  statusVariant: "success" | "warning" | "muted";
-  statusTestId?: string;
-  badges?: ReactNode;
-  description?: string | null;
-  children?: ReactNode;
+  /** The App's homepage: its name links there (in Raft Desktop beside a conversation, as the App's tab). */
+  homepageUrl?: string | null;
+  /** Which account it uses, as a title. */
+  account: string;
+  /** One line under it: the account's label and who gave it, or what it never does. */
+  accountLine?: ReactNode;
+  attention?: AgentAppRowAttention | null;
   actions?: ReactNode;
-  state?: string;
 }) {
   return (
-    <ListRow interactive={false} className="items-start" data-testid={testId} data-state={state}>
-      <ConnectedAppLogo name={name} logoUrl={logoUrl} seed={logoSeed} size="sm" />
-      <div className="min-w-0 flex-1 stack-y-2">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="break-words text-subhead font-semibold text-foreground">{name}</span>
-              {badges}
-            </div>
-            {meta ? <div className="font-mono text-mono-meta text-foreground-hint">{meta}</div> : null}
-            {source ? <div className="text-caption text-foreground-hint" data-testid="agent-app-source">{source}</div> : null}
-          </div>
-          <Badge appearance="soft" variant={statusVariant} className="shrink-0" data-testid={statusTestId}>
-            {statusVariant === "success" ? <StatusDot presence="online" /> : null}
-            {statusLabel}
-          </Badge>
+    <ListRow variant="plain" interactive={false} className={ROW_CLASS} data-testid={testId} data-state={state}>
+      <div className={GRID_CLASS}>
+        <div className="flex min-w-0 items-center gap-2.5">
+          <ConnectedAppLogo name={name} logoUrl={logoUrl} seed={logoSeed} size="xs" />
+          {homepageUrl ? (
+            <span className="min-w-0 break-words" data-testid="agent-app-name"><AgentViewServiceLink href={homepageUrl} label={name} /></span>
+          ) : (
+            <span className="min-w-0 break-words text-callout text-foreground" data-testid="agent-app-name">{name}</span>
+          )}
         </div>
-        {description ? <div className="text-callout text-foreground-muted">{description}</div> : null}
-        {children}
-        {actions ? <div className="flex flex-wrap items-center gap-x-3 gap-y-2">{actions}</div> : null}
+        <div className="col-span-2 row-start-2 min-w-0 @lg/agent-apps:col-span-1 @lg/agent-apps:col-start-2 @lg/agent-apps:row-start-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="break-words text-subhead font-semibold text-foreground" data-testid="agent-app-account">{account}</span>
+            {attention ? (
+              <Badge appearance="soft" variant={attention.variant} data-testid="agent-app-attention">{attention.label}</Badge>
+            ) : null}
+          </div>
+          {accountLine ? <div className="break-words text-caption text-foreground-hint" data-testid="agent-app-account-line">{accountLine}</div> : null}
+        </div>
+        {actions ? (
+          <div className="col-start-2 row-start-1 flex shrink-0 items-center justify-end gap-1 @lg/agent-apps:col-start-3">{actions}</div>
+        ) : null}
       </div>
     </ListRow>
   );

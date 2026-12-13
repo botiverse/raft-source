@@ -203,7 +203,7 @@ test("GET /api/integrations/marketplace keeps its App array; listings carry the 
     "name", "description", "whenToUse", "homepageUrl", "returnUrl", "agentManifestUrl", "setupUrl", "setupDescription",
     "setupRevision", "allowedScopes", "logoUrl", "humanMarketplaceVisible", "enableBot", "createdByUserId", "createdAt",
     "updatedAt", "promptTextRevisionId", "promptTextPendingRevisionId", "notificationCategories", "privacyPolicyUrl", "supportUrl",
-    "examples", "installationId", "installedAt", "installStatus",
+    "examples", "summary", "monochromeIconUrl", "installationId", "installedAt", "installStatus",
     "botGrant", "publisherName", "publisherServerName", "privateShared", "appNotificationGroups", "appNotificationEvents",
     "appNotificationReviewPending", "appNotificationPendingRevisionId", "appNotificationPendingGroups",
     "appNotificationPendingEvents", "official", "purpose", "permissionApprovalRequired", "promptTextConfirmationRequired",

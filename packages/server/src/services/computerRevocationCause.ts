@@ -40,7 +40,9 @@ export type ComputerRevocationFact =
   /** The device-login session (`sessionUserId`'s) that holds the key was revoked (deviceSessionKeys.ts). */
   | { via: "device_login_revoked"; sessionUserId: string | null }
   /** The owner (`actorUserId`) reset the server's setup (serverSetupStateService.ts). */
-  | { via: "setup_reset"; actorUserId: string | null };
+  | { via: "setup_reset"; actorUserId: string | null }
+  /** The closed-server purge revoked a purged server's Computer key that has no machine (closedServerPurgeComputers.ts); the system, no person. */
+  | { via: "server_purged" };
 
 /** What the row records. `subject: "attacher"`: the Computer's attached_by_user_id (whose departure it was). */
 export interface ComputerRevocationCause {
@@ -78,6 +80,8 @@ export function computerRevocationCauseOf(fact: ComputerRevocationFact): Compute
       };
     case "setup_reset":
       return { via: "setup_reset", byUserId: fact.actorUserId, subject: { userId: null } };
+    case "server_purged":
+      return { via: "server_purged", byUserId: null, subject: { userId: null } };
   }
 }
 

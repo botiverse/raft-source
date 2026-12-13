@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +8,7 @@ import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import type { AgentConfig, AgentSideAskAsker, AgentSideAskRequest } from "@botiverse/raft-shared";
 import { SIDE_ASK_FORK_MAX_CONTEXT_TOKENS } from "../agentSideAsk";
+import { forgetVoiceSessions } from "../agentVoiceSession";
 import { ProviderLimitLedger, providerLimitCredentialKey } from "../providerLimitLedger";
 import { harness, makeConfig, message, request, until } from "../testing/oarAgentHostHarness";
 
@@ -14,6 +16,7 @@ const ASKER: AgentSideAskAsker = {
   displayName: "Alice",
   role: "owner",
   isAgentOwner: true,
+  userId: "user-alice",
 };
 
 let nextRequestId = 1;
@@ -120,6 +123,7 @@ test("OarAgentHost.sideAsk returns agent_not_running when the agent is absent or
     const ev = h.events.find((entry) => entry.name === "daemon.agent.side_ask");
     assert.equal(ev?.attrs.outcome, "agent_not_running");
     assert.equal(ev?.attrs.host, "oar");
+    assert.equal(typeof ev?.attrs.duration_ms, "number");
   } finally {
     await h.cleanup();
   }
@@ -328,7 +332,9 @@ test("OarAgentHost.sideAsk supports Claude status + read-only question forks, en
     const call1 = forkCalls[0]!;
     assert.ok(call1.args.includes("--resume") && call1.args.includes(sessionId));
     assert.ok(call1.args.includes("--fork-session"));
-    assert.ok(call1.args.includes("--no-session-persistence"));
+    const voiceSessionId = call1.args[call1.args.indexOf("--session-id") + 1]!;
+    assert.match(voiceSessionId, /^[0-9a-f-]{36}$/, "the daemon names the voice session");
+    assert.ok(!call1.args.includes("--no-session-persistence"), "the voice session is kept");
     assert.equal(call1.args[call1.args.indexOf("--model") + 1], "claude-opus-4-6");
     assert.equal(call1.args[call1.args.indexOf("--setting-sources") + 1], "project,local");
     assert.equal(call1.args[call1.args.indexOf("--settings") + 1], "{\"disableAllHooks\":true}");
@@ -350,15 +356,30 @@ test("OarAgentHost.sideAsk supports Claude status + read-only question forks, en
 
     fork1.succeed("Tests are green and PR is queued.");
     assert.deepEqual(await pending1, { outcome: "answered", text: "Tests are green and PR is queued." });
+    const firstEvent = h.events.filter((e) => e.name === "daemon.agent.side_ask").at(-1);
+    assert.equal(firstEvent?.attrs.session_mode, "new");
+    assert.equal(firstEvent?.attrs.seed_method, "fork");
+    assert.equal(firstEvent?.attrs.catchup_entries, 0);
+    const store = JSON.parse(await readFile(path.join(h.dataDir, ".agent-state", "agent-1", "voice-sessions.json"), "utf8"));
+    const records = Object.values(store.sessions) as Array<{ voiceSessionId: string; sourceSessionId: string }>;
+    assert.equal(records.length, 1, "one voice session, for this asker");
+    assert.equal(records[0]!.voiceSessionId, voiceSessionId);
+    assert.equal(records[0]!.sourceSessionId, sessionId);
+    assert.doesNotMatch(JSON.stringify(store), /user-alice/);
 
-    // In-flight fork is killed when stopSideAsk is called.
+    // The next question resumes the voice session itself (its transcript now exists); in flight, stopSideAsk kills it.
+    await writeClaudeTranscript(homeDir, voiceSessionId, { inputTokens: 26_000 });
     const fork2 = makeFakeForkProcess();
     nextFork = fork2;
     const pending2 = h.host.sideAsk(questionReq("agent-1", "Hold on?"));
     await until(() => forkCalls.length === 2, "fork 2 started");
+    const call2 = forkCalls[1]!;
+    assert.equal(call2.args[call2.args.indexOf("--resume") + 1], voiceSessionId);
+    assert.ok(!call2.args.includes("--fork-session") && !call2.args.includes("--session-id"));
     h.host.stopSideAsk("agent-1");
     assert.deepEqual(await pending2, { outcome: "agent_not_running" });
     assert.deepEqual(fork2.killed, ["SIGKILL"]);
+    assert.equal(h.events.filter((e) => e.name === "daemon.agent.side_ask").at(-1)?.attrs.session_mode, "reused");
 
     // In-flight fork is also killed when stopAll runs.
     const fork3 = makeFakeForkProcess();
@@ -368,6 +389,17 @@ test("OarAgentHost.sideAsk supports Claude status + read-only question forks, en
     await h.host.stopAll();
     assert.deepEqual(await pending3, { outcome: "agent_not_running" });
     assert.deepEqual(fork3.killed, ["SIGKILL"]);
+
+    // Deleting the agent removes its voice session's transcript under the
+    // host's (non-default) runtimeSessionHomeDir, not only the record.
+    assert.deepEqual(h.host.voiceSessionHomeDirs(), [homeDir]);
+    assert.notEqual(homeDir, os.homedir());
+    const voiceTranscript = path.join(homeDir, ".claude", "projects", "-tmp-workspace", `${voiceSessionId}.jsonl`);
+    assert.equal(existsSync(voiceTranscript), true);
+    forgetVoiceSessions(h.dataDir, "agent-1", h.host.voiceSessionHomeDirs());
+    assert.equal(existsSync(voiceTranscript), false, "the transcript under the host's home is gone");
+    assert.equal(existsSync(path.join(h.dataDir, ".agent-state", "agent-1", "voice-sessions.json")), false);
+    assert.equal(existsSync(path.join(homeDir, ".claude", "projects", "-tmp-workspace", `${sessionId}.jsonl`)), true, "never the agent's own session");
   } finally {
     for (const [k, v] of Object.entries(prevEnv)) {
       if (v === undefined) delete process.env[k];

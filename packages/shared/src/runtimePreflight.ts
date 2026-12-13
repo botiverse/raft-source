@@ -9,7 +9,7 @@ import { lazySchema } from "./lazySchema";
  * The Computer answers from what it already knows plus one read-only sign-in
  * status query for the runtime (the same query the Computer card uses): no
  * runtime session, no model request, no usage read, nothing spent. The answer
- * is one of five kinds and, for a usage limit, when it ends. It never carries
+ * is one of six kinds and, for a usage limit, when it ends. It never carries
  * an account, a credential, a path or a runtime's own words.
  *
  * The question is only about the Computer's own sign-in for the runtime (the
@@ -29,6 +29,13 @@ export const RUNTIME_PREFLIGHT_KINDS = [
   "usage_limit",
   /** The Computer could not tell (no answer, an old Computer, a status query that could not decide, or the agent's own credentials). */
   "unverified",
+  /**
+   * The runtime has no sign-in on the Computer to check (`runtimeAuthStatusOnly`:
+   * DeepSeek Harness, Bottega), and no sign-in failure or usage limit is
+   * recorded on it. Added 2026-12 (#wg-agent-migration:#41); a Computer
+   * before it answers `unverified` for these runtimes.
+   */
+  "no_sign_in",
 ] as const;
 export type RuntimePreflightKind = (typeof RUNTIME_PREFLIGHT_KINDS)[number];
 
@@ -38,10 +45,11 @@ export const runtimePreflightResultSchema = lazySchema("runtimePreflightResultSc
   z.strictObject({ kind: z.literal("credential_invalid") }),
   z.strictObject({ kind: z.literal("usage_limit"), untilMs: z.number().int().nonnegative().optional() }),
   z.strictObject({ kind: z.literal("unverified") }),
+  z.strictObject({ kind: z.literal("no_sign_in") }),
 ]));
 export type RuntimePreflightResult = z.infer<typeof runtimePreflightResultSchema>;
 
-/** Whether a preflight answer stops a move a person can still choose (everything but `usable` and `unverified`). */
+/** Whether a preflight answer stops a move a person can still choose (everything but `usable`, `unverified` and `no_sign_in`). */
 export function runtimePreflightRefuses(result: RuntimePreflightResult): boolean {
   return result.kind === "needs_login" || result.kind === "credential_invalid" || result.kind === "usage_limit";
 }

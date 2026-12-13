@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { resolveWebRelease } from "./webAppVersion";
 import { FRONTEND_RELEASE_IDENTITY } from "../buildIdentity";
-import { canReloadWithoutLosingWork, prepareReload } from "./reloadSafety";
+import { checkCanReloadWithoutLosingWork, runPrepareReload } from "./reloadHolds";
 import { dropKeptShell } from "./serviceWorkerRecovery";
 import { getOfflineBundleHost } from "./offlineBundleHost";
 import { isHostShell } from "../embed";
@@ -368,8 +368,8 @@ export function installWebVersionCheck(): void {
   startWebVersionCheck({
     currentRelease: WEB_RELEASE,
     fetchPublishedRelease: fetchPublishedWebRelease,
-    canReloadSilently: () => canReloadWithoutLosingWork(document),
-    prepareReload,
+    canReloadSilently: () => checkCanReloadWithoutLosingWork(document),
+    prepareReload: runPrepareReload,
     reload: () => void reloadOntoPublishedRelease(),
     showPrompt: (release) => useWebVersionPromptStore.setState({ release }),
     showOverdue: showOverdueWebVersionBanner,

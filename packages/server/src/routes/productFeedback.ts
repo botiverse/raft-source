@@ -35,6 +35,7 @@ import {
 import type { Server as SocketServer } from "socket.io";
 import { asServerId, FEEDBACK_DIAGNOSTICS_BUNDLE_CONTENT_TYPE, FEEDBACK_DIAGNOSTICS_BUNDLE_MAX_BYTES, type ActionCardMetadata, type ServerId } from "@botiverse/raft-shared";
 import * as actionCardsService from "../services/actionCardsService";
+import { withStoredActionCardSpec } from "../services/actionCardPresentation";
 import { getServerHistoryWindowForRead, isBehindHistoryWindow } from "../services/historyWindow";
 import type { AgentOrchestrator } from "../services/agentOrchestrator";
 import {
@@ -277,7 +278,9 @@ function feedbackCardRefusal(error: unknown): { status: number; code: string; me
 function sendFeedbackCardRefusal(res: Response, error: unknown): boolean {
   const refusal = feedbackCardRefusal(error);
   if (!refusal) return false;
-  res.status(refusal.status).json({ error: refusal.message, code: refusal.code });
+  // A card its agent withdrew or a person closed: the card too, as the action routes send it, to redraw from.
+  const metadata = error instanceof actionCardsService.ActionCardEndedError ? { metadata: withStoredActionCardSpec(error.metadata) } : {};
+  res.status(refusal.status).json({ error: refusal.message, code: refusal.code, ...metadata });
   return true;
 }
 

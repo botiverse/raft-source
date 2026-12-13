@@ -114,8 +114,9 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   workerStart: [
     { hint: RAFT_HINTS.workerStart(), cli: `raft worker start`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.workerStart({ target: "#eng:<shortid>" }), cli: `raft worker start --target "#eng:<shortid>"`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.workerStart({ target: "<object>", model: "<id>", effort: "<level>", rule: "<rule>" }), cli: `raft worker start --target <object> --model <id> --effort <level> --rule "<rule>"`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStart({ target: "<conversation>", model: "<id>", effort: "<level>", rule: "<rule>" }), cli: `raft worker start --target <conversation> --model <id> --effort <level> --rule "<rule>"`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.workerStart({ target: "#eng:#7", runtime: "codex", model: "<id>", rule: "task conversations always go out", expiresIn: "90m" }), cli: `raft worker start --target "#eng:#7" --runtime codex --model <id> --rule "task conversations always go out" --expires-in 90m`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStart({ target: "#eng:#7", briefFile: "brief.md", noOutputAfter: "5m" }), cli: `raft worker start --target "#eng:#7" --brief-file "brief.md" --no-output-after 5m`, tool: RAFT_NO_TOOL_WORDING },
   ],
   workerRuntimes: [
     { hint: RAFT_HINTS.workerRuntimes(), cli: `raft worker runtimes`, tool: RAFT_NO_TOOL_WORDING },
@@ -126,11 +127,17 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   ],
   workerSend: [
     { hint: RAFT_HINTS.workerSend("#eng:#7"), cli: `raft worker send "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.workerSend("<object>"), cli: `raft worker send <object>`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerSend("<conversation>"), cli: `raft worker send <conversation>`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerSend("<worker>", { interrupt: true }), cli: `raft worker send <worker> --interrupt`, tool: RAFT_NO_TOOL_WORDING },
+  ],
+  workerSendSeveral: [
+    { hint: RAFT_HINTS.workerSendSeveral("all"), cli: `raft worker send --all`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerSendSeveral(["w3", "w5"]), cli: `raft worker send --to w3,w5`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerSendSeveral(["<worker>", "<worker>"]), cli: `raft worker send --to <worker>,<worker>`, tool: RAFT_NO_TOOL_WORDING },
   ],
   workerStop: [
     { hint: RAFT_HINTS.workerStop("#eng:#7"), cli: `raft worker stop "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
-    { hint: RAFT_HINTS.workerStop("<object or worker>"), cli: `raft worker stop <object or worker>`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerStop("<conversation or worker>"), cli: `raft worker stop <conversation or worker>`, tool: RAFT_NO_TOOL_WORDING },
   ],
   workerDelegate: [
     { hint: RAFT_HINTS.workerDelegate("w1", ["#eng:5be3e1aa", "#eng:#7"]), cli: `raft worker delegate w1 "#eng:5be3e1aa" "#eng:#7"`, tool: RAFT_NO_TOOL_WORDING },
@@ -145,6 +152,8 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.workerReport(), cli: `raft worker report`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.workerReport("needs_parent"), cli: `raft worker report --kind needs_parent`, tool: RAFT_NO_TOOL_WORDING },
     { hint: RAFT_HINTS.workerReport("progress"), cli: `raft worker report --kind progress`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerReport("delivered"), cli: `raft worker report --kind delivered`, tool: RAFT_NO_TOOL_WORDING },
+    { hint: RAFT_HINTS.workerReport("heads_up"), cli: `raft worker report --kind heads_up`, tool: RAFT_NO_TOOL_WORDING },
   ],
   workerEnd: [
     { hint: RAFT_HINTS.workerEnd(), cli: `raft worker end`, tool: RAFT_NO_TOOL_WORDING },
@@ -159,6 +168,12 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   manualGetTopic: [
     { hint: RAFT_HINTS.manualGetTopic("worker"), cli: `raft manual get worker`, tool: RAFT_NO_TOOL_WORDING },
   ],
+  messageEdit: [{ hint: RAFT_HINTS.messageEdit({ id: "abcdef12" }), cli: "raft message edit --id abcdef12", tool: `messages_edit({ messageId: "abcdef12", content: … })` }],
+  messageDelete: [{ hint: RAFT_HINTS.messageDelete({ id: "abcdef12" }), cli: "raft message delete --id abcdef12", tool: `messages_delete({ messageId: "abcdef12" })` }],
+  messageEditName: [{ hint: RAFT_HINTS.messageEditName(), cli: "raft message edit", tool: "messages_edit({ messageId: …, content: … })" }],
+  messageUpdateCard: [{ hint: RAFT_HINTS.messageUpdateCard({ id: "abcdef12" }), cli: "raft message update-card --message-id abcdef12 --card <file>", tool: `messages_update_card({ messageId: "abcdef12", card: … })` }],
+  messageResolve: [{ hint: RAFT_HINTS.messageResolve({ id: "abcdef12" }), cli: "raft message resolve abcdef12", tool: `messages_resolve({ messageId: "abcdef12" })` }],
+  reminderCancel: [{ hint: RAFT_HINTS.reminderCancel(UUID), cli: `raft reminder cancel --id ${UUID}`, tool: RAFT_NO_TOOL_WORDING }],
   reminderAck: [
     { hint: RAFT_HINTS.reminderAck({ id: UUID, revision: "3" }), cli: `raft reminder ack --id ${UUID} --revision 3`, tool: RAFT_NO_TOOL_WORDING },
   ],
@@ -188,7 +203,12 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
     { hint: RAFT_HINTS.channelInfo(), cli: "raft channel info <name>", tool: "channels_info({ target: … })" },
     { hint: RAFT_HINTS.channelInfo("#ops"), cli: `raft channel info "#ops"`, tool: `channels_info({ target: "#ops" })` },
   ],
-  channelMembers: [{ hint: RAFT_HINTS.channelMembers("#general"), cli: `raft channel members "#general"`, tool: `channels_members({ target: "#general" })` }],
+  channelMembers: [
+    { hint: RAFT_HINTS.channelMembers("#general"), cli: `raft channel members "#general"`, tool: `channels_members({ target: "#general" })` },
+    { hint: RAFT_HINTS.channelMembers("#general", { imOffset: 50, imLimit: 50 }), cli: `raft channel members "#general" --im-offset 50 --im-limit 50`, tool: `channels_members({ target: "#general", imOffset: 50, imLimit: 50 })` },
+    { hint: RAFT_HINTS.channelMembers("#general", { imQuery: "Bob's", imOffset: 50 }), cli: `raft channel members "#general" --im-query 'Bob'\\''s' --im-offset 50`, tool: `channels_members({ target: "#general", imQuery: "Bob's", imOffset: 50 })` },
+    { hint: RAFT_HINTS.channelMembers("#general", { imQuery: null }), cli: `raft channel members "#general" --im-query <name>`, tool: "channels_members({ target: \"#general\", imQuery: … })" },
+  ],
   channelJoinName: [{ hint: RAFT_HINTS.channelJoinName(), cli: "raft channel join", tool: "channels_join({ target: … })" }],
   channelLeaveName: [{ hint: RAFT_HINTS.channelLeaveName(), cli: "raft channel leave", tool: "channels_leave({ target: … })" }],
   channelMuteName: [{ hint: RAFT_HINTS.channelMuteName(), cli: "raft channel mute", tool: "channels_mute({ target: … })" }],
@@ -251,6 +271,9 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   taskUnfollow: [{ hint: RAFT_HINTS.taskUnfollow("#proj-sdk:#7"), cli: `raft task unfollow "#proj-sdk:#7"`, tool: RAFT_NO_TOOL_WORDING }],
   taskReplyName: [{ hint: RAFT_HINTS.taskReplyName(), cli: "raft task reply", tool: "tasks_reply({ target: …, taskNumber: …, content: … })" }],
   taskReadName: [{ hint: RAFT_HINTS.taskReadName(), cli: "raft task read", tool: "tasks_read({ target: …, taskNumber: … })" }],
+  taskUpdateStatus: [
+    { hint: RAFT_HINTS.taskUpdateStatus({ ref: "#proj-sdk:#7", status: "closed" }), cli: `raft task update "#proj-sdk:#7" --status closed`, tool: `tasks_update_status({ target: "#proj-sdk", taskNumber: 7, status: "closed" })` },
+  ],
   taskUpdateName: [{ hint: RAFT_HINTS.taskUpdateName(), cli: "raft task update", tool: "tasks_update_status({ target: …, taskNumber: …, status: … })" }],
   taskAssignName: [{ hint: RAFT_HINTS.taskAssignName(), cli: "raft task assign", tool: "tasks_assign({ target: …, taskNumber: …, assignee: … })" }],
   taskAssignWithReason: [{
@@ -296,6 +319,9 @@ export const RAFT_HINT_SAMPLES: Record<RaftHintBuilderName, RaftHintSample[]> = 
   actionWithdraw: [
     { hint: RAFT_HINTS.actionWithdraw("abcdef12"), cli: "raft action withdraw --message abcdef12", tool: `actions_withdraw({ messageId: "abcdef12" })` },
     { hint: RAFT_HINTS.actionWithdraw(MSG), cli: `raft action withdraw --message ${MSG}`, tool: `actions_withdraw({ messageId: "${MSG}" })` },
+  ],
+  actionWithdrawHandledBy: [
+    { hint: RAFT_HINTS.actionWithdrawHandledBy({ messageId: "abcdef12", handledBy: "12abcdef" }), cli: "raft action withdraw --message abcdef12 --handled-by 12abcdef", tool: `actions_withdraw({ messageId: "abcdef12", handledBy: "12abcdef" })` },
   ],
   actionList: [
     { hint: RAFT_HINTS.actionList(), cli: "raft action list", tool: "actions_list({})" },

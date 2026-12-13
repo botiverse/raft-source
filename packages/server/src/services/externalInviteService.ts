@@ -16,7 +16,8 @@ import { asServerId, validateEmailAddress } from "@botiverse/raft-shared";
 import { resolveJointHumanMembershipScopes } from "./jointHumanMembershipAccess";
 import { JointActorUnavailableError, lockJointActorFirst } from "./jointHumanMembershipMirror";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { channelConversionJobs, channelExternalInvites, channelHumans, channelServerConnectRequests, channels, jointChannels, jointChannelServers, serverMembers, servers, users } from "../db/schema";
+import { humanChannelJoinedSql, resolveHumanChannelMemberSql } from "./humanChannelMembership";
+import { channelConversionJobs, channelExternalInvites, channelServerConnectRequests, channels, jointChannels, jointChannelServers, serverMembers, servers, users } from "../db/schema";
 import { normalizeEmail } from "./emailNormalization";
 import { sendExternalChannelInviteEmail } from "./emailService";
 import { addHuman, canUserAccessChannel, getChannel, isAllSystemChannel, isChannelHuman, revokeChannelAccessAfterUpdate, updateChannel } from "./channelService";
@@ -274,6 +275,13 @@ async function classifyAgainstState(
   const empty = { alreadyPending: [], alreadyMembers: [], alreadyInChannel: [], alreadyInChannelMembers: [], guestsElsewhere: [], self: [] };
   if (valid.length === 0) return { preview: { valid, duplicates, invalid, ...empty }, memberUserIds };
   const { channelId } = target;
+  // In the channel by isChannelHuman's rule: on a joint copy, the J entry (a
+  // channel_humans row there is neither needed nor enough).
+  const [targetChannel] = channelId === null ? [] : await executor.select({ type: channels.type })
+    .from(channels).where(eq(channels.id, channelId)).limit(1);
+  const member = targetChannel
+    ? await resolveHumanChannelMemberSql({ localChannelIds: targetChannel.type === "joint" ? [channelId!] : [] }, executor)
+    : null;
   const [actorRows, pendingRows, memberRows] = await Promise.all([
     executor.select({ email: users.email }).from(users).where(eq(users.id, actorUserId)).limit(1),
     channelId === null ? Promise.resolve([]) : executor
@@ -292,10 +300,8 @@ async function classifyAgainstState(
         role: serverMembers.role,
         guestChannelId: serverMembers.guestChannelId,
         guestChannelName: channels.name,
-        inChannel: channelId === null ? sql<boolean>`false` : sql<boolean>`exists (
-          select 1 from ${channelHumans}
-          where ${channelHumans.channelId} = ${channelId} and ${channelHumans.userId} = ${users.id}
-        )`,
+        inChannel: channelId === null || !targetChannel || !member ? sql<boolean>`false`
+          : humanChannelJoinedSql(member, { id: sql`${channelId}::uuid`, type: sql`${targetChannel.type}::text` }, sql`${users.id}`),
       })
       .from(users)
       .innerJoin(serverMembers, and(eq(serverMembers.userId, users.id), eq(serverMembers.serverId, target.serverId)))

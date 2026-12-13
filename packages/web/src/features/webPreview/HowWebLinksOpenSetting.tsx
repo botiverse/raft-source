@@ -20,9 +20,10 @@ import { useWebLinkOpenPreference, writeWebLinkOpenPreference } from "../../stor
 import { desktopWebPreviewView } from "./useWebPreview";
 
 /**
- * Settings › Appearance › How web links open: where a plain web link in a
- * message opens in Raft Desktop, beside the conversation or in the system
- * browser (store/webLinkOpenPreference.ts). Its own row, apart from How links
+ * Settings › Appearance › How web links open: whether a web link in a
+ * message opens in Raft or in the system browser, in Raft Desktop
+ * (store/webLinkOpenPreference.ts); where in Raft (a workspace tab, or beside
+ * the conversation) is layout, not this choice. Its own row, apart from How links
  * open, which is about Raft's own message links in a browser. Only in Raft
  * Desktop with its web preview view (raftDesktop.webPreview): a browser tab
  * has no built-in browser to choose.

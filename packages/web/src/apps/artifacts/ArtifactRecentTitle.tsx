@@ -14,14 +14,15 @@ import {
 } from "@botiverse/raft-ui";
 import { DropdownMenuPinnedFooter, PanelTitleTrigger } from "@botiverse/raft-ui/wip";
 import { artifactLinkId, parseArtifactId } from "@botiverse/raft-shared";
-import type { ArtifactId } from "@botiverse/raft-shared";
+import type { ArtifactId, ChannelId } from "@botiverse/raft-shared";
 
 import { formatRelativeTime, formatShortRelativeTime } from "../../utils/relativeTime";
+import { openObject } from "../../workspace/openObject";
+import { artifactObjectRef } from "./artifactLegacyOpener";
 import { useRecentArtifactsHere } from "./artifactRecentConversation";
 import { RecentArtifactRecord } from "./ArtifactRecentRecord";
 import type { ArtifactConversationPlace } from "./artifactRecentConversation";
 import type { RecentArtifact } from "./artifactRecentStore";
-import { useArtifactViewerStore } from "./artifactViewerStore";
 import { ArtifactPopoverRowButton } from "./ArtifactPresence";
 
 /**
@@ -66,8 +67,9 @@ export function ArtifactRecentTitle({ card, record = false, plain, after }: {
 }
 
 /**
- * The menu's rows (raft-design dropdown-menu): the Artifact icon, the title (truncated), then its version and how
- * long ago it was opened, as short as the Artifacts home's rows say it ("3m ago", "2d ago"), in Space Mono; the
+ * The menu's rows (raft-design dropdown-menu): the Artifact icon, the title (truncated), then how long ago it was
+ * opened, as short as the Artifacts home's rows say it ("3m ago", "2d ago"), in Space Mono; no version: picking one
+ * opens its latest, which says nothing about its version (#proj-mobile:#440); the
  * current one is the checked radio item.
  * Then the conversation's Files card, where all its Artifacts are.
  */
@@ -88,14 +90,14 @@ function RecentArtifactsMenu({ place, items, current }: { place: ArtifactConvers
             <DropdownMenuRadioItem
               key={item.id}
               value={item.id}
-              aria-label={formatMessage({ id: "artifacts.viewer.recent.itemLabel" }, { title: item.title, version: item.version, time: formatRelativeTime(opened, locale) ?? "" })}
+              aria-label={formatMessage({ id: "artifacts.viewer.recent.itemLabel" }, { title: item.title, time: formatRelativeTime(opened, locale) ?? "" })}
               data-testid="artifact-recent-row"
               data-artifact-recent={item.id}
             >
               <ArtifactIcon aria-hidden />
               <DropdownMenuItemLabel>{item.title}</DropdownMenuItemLabel>
               <span className="shrink-0 font-mono text-mono-meta font-normal whitespace-nowrap text-foreground-hint">
-                {formatMessage({ id: "artifacts.viewer.recent.itemMeta" }, { version: item.version, time: formatShortRelativeTime(opened, locale) ?? "" })}
+                {formatShortRelativeTime(opened, locale) ?? ""}
               </span>
             </DropdownMenuRadioItem>
           );
@@ -121,7 +123,7 @@ function useRecentPick(place: ArtifactConversationPlace, current: string): (valu
     const id = parseArtifactId(value);
     if (!id) return;
     if (onPick) onPick(id);
-    else useArtifactViewerStore.getState().openArtifact({ id, version: null, conversationId, source: "other" });
+    else openObject(artifactObjectRef({ id, version: null }), { from: "panel", conversationId: conversationId as ChannelId, analyticsSource: "other" });
   }, [conversationId, current, onPick]);
 }
 
@@ -134,10 +136,11 @@ function useRecentPick(place: ArtifactConversationPlace, current: string): (valu
 export function ArtifactRecentRows({ current, onPicked }: { current: ArtifactId; onPicked: () => void }) {
   const { place, items, trigger } = useRecentArtifactsHere();
   if (!trigger || !place) return null;
-  return <RecentRows place={place} items={items} current={artifactLinkId(current)} onPicked={onPicked} />;
+  return <ArtifactRecentRowsList place={place} items={items} current={artifactLinkId(current)} onPicked={onPicked} />;
 }
 
-function RecentRows({ place, items, current, onPicked }: { place: ArtifactConversationPlace; items: readonly RecentArtifact[]; current: string; onPicked: () => void }) {
+/** The rows themselves, for a given place and list (the visual case draws them without the viewer around them). */
+export function ArtifactRecentRowsList({ place, items, current, onPicked }: { place: ArtifactConversationPlace; items: readonly RecentArtifact[]; current: string; onPicked: () => void }) {
   const { formatMessage, locale } = useIntl();
   const pick = useRecentPick(place, current);
   const showAll = place.onShowAll;
@@ -160,14 +163,14 @@ function RecentRows({ place, items, current, onPicked }: { place: ArtifactConver
             <ArtifactPopoverRowButton
               current={item.id === current}
               onClick={pickRow}
-              aria-label={formatMessage({ id: "artifacts.viewer.recent.itemLabel" }, { title: item.title, version: item.version, time: formatRelativeTime(opened, locale) ?? "" })}
+              aria-label={formatMessage({ id: "artifacts.viewer.recent.itemLabel" }, { title: item.title, time: formatRelativeTime(opened, locale) ?? "" })}
               data-testid="artifact-recent-row"
               data-artifact-recent={item.id}
             >
               <ArtifactIcon aria-hidden className="size-4 shrink-0" />
               <span className="min-w-0 truncate">{item.title}</span>
               <span className="ms-auto shrink-0 ps-3 font-mono text-mono-meta font-normal whitespace-nowrap text-foreground-hint">
-                {formatMessage({ id: "artifacts.viewer.recent.itemMeta" }, { version: item.version, time: formatShortRelativeTime(opened, locale) ?? "" })}
+                {formatShortRelativeTime(opened, locale) ?? ""}
               </span>
             </ArtifactPopoverRowButton>
           </li>

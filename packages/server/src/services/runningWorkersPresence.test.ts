@@ -90,6 +90,10 @@ function recordingIo(emitted: Emitted[]): SocketServer {
 
 class PresenceOrchestrator extends AgentOrchestrator {
   stored: { snapshot: unknown; receivedAt: string } | null = null;
+  protected override async loadServerHasJointActivityProjection(): Promise<boolean> {
+    return true;
+  }
+
   protected override async loadJointActivityProjectionChannelIdsForAgent(): Promise<string[]> {
     return ["joint-1"];
   }

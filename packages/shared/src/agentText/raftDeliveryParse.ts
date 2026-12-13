@@ -26,16 +26,34 @@
  *   needed.]` (formatIdleTaskReminderNotice in
  *   packages/shared/src/agentText/idleTaskReminder.ts), one task per line:
  *   `<ref> [<status>] <title> — <why>`.
+ * - The same two notices in the frames writing (rowText.ts, behind
+ *   RAFT_MESSAGE_FRAMES_WRITING): a row's own line holds no text of someone
+ *   else's, and each such text stands under it on lines that start `  │ `,
+ *   some under a label line (`  title:`). Such a line is never a row, a
+ *   header, a message or the notice's end, whatever it holds. An inbox row's
+ *   preview is its quoted lines with no label or under `  preview:`; a task
+ *   reads `<ref> [<status>] — <why>` with its title on the quoted lines
+ *   under it.
  * - A message header `[target=… msg=… time=… type=…] @sender: body`, the
  *   body's continuation lines prefixed `  │ ` (formatIncomingMessage).
+ *   Directly under a `type=system` header that says `frames=1`, before its
+ *   first frame, a line that starts `  ↳ ` is the next line of Raft's own
+ *   text (agentText/systemParts.ts): a line of `body`, without the lead.
+ *   Anywhere else the lead is text like any other.
  *   An author that is not a Raft account stands as `slack:"Cindy Z"` where
  *   `@sender` would, in a header and in an inbox row's latest sender.
- *   Under the body, attached frames (attachedFrames.ts: `[raft about …]`,
- *   `[raft attachment …]`, `[raft task …]`, their `│` content lines and the
- *   `Download:` / `Reply:` sentences) are the message's own: read into
+ *   A sender the Server marked as not a live account is written with no
+ *   handle: `former agent: body` / `former member: body` in a header, and
+ *   `latest sender former member` / `latest former agent: "…"` in an inbox
+ *   row (formatAgentFormerSender). This parser reads no sender there (null):
+ *   in a header the fixed word stays at the start of the body.
+ *   Under the body, attached frames (attachedFrames.ts: a frame of every
+ *   kind in RAFT_FRAME_KINDS, from `[raft about …]` to `[raft card-status]`,
+ *   their `│` content lines and the `Download:` / `Reply:` / `View:`
+ *   sentences) are the message's own: read into
  *   `attached`, never into the body, and only under a header that says
- *   `frames=1` (raftMessageHeaderHasFrames). Writers print both only behind
- *   RAFT_MESSAGE_FRAMES_WRITING, which is off (attachedFramesWrite.ts). A
+ *   `frames=1` (raftMessageHeaderHasFrames). Writers print both behind
+ *   RAFT_MESSAGE_FRAMES_WRITING, which is on (attachedFramesWrite.ts). A
  *   message whose header does not say it reads as it always has: its
  *   description and suffixes inside `body`, and so is any `[raft …]` line
  *   under it.
@@ -52,8 +70,8 @@
  * block runs into it.
  */
 
-import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_EXTERNAL_SENDER_SOURCES, parseAgentExternalSender, type AgentExternalSender } from "../agentMessageText";
-import { raftMessageHeaderHasFrames, readRaftAttached, type RaftAttached } from "./attachedFrames";
+import { AGENT_BODY_CONTINUATION_PREFIX, AGENT_BODY_LINE_SEPARATOR, AGENT_EXTERNAL_SENDER_SOURCES, agentRaftLineText, parseAgentExternalSender, type AgentExternalSender } from "../agentMessageText";
+import { raftMessageHeaderHasFrames, raftMessageHeaderTakesRaftLines, readRaftAttached, type RaftAttached } from "./attachedFrames";
 import { linesInsideRaftBlocks, RAFT_BLOCK_TAG_LINE_RE } from "./raftBlocks";
 
 export type RaftInboxTarget = {
@@ -250,6 +268,70 @@ function inboxRowV2(line: string): RaftInboxTarget | null {
   };
 }
 
+/** A Computer-local app item's address alone on its line: `app:system.cleaner/714fbfc6`. */
+const APP_ITEM_ADDRESS = /^app:\S+$/;
+
+/** A label line under a row in the frames writing: `  title:`, `  latest event:`. */
+const ROW_TEXT_LABEL = /^ {2}([a-z][A-Za-z ,]*):$/;
+/** The frames writing's part for an outside sender on a row's line: `latest slack sender`, `latest slack sender 5m ago`. */
+const ROW_OUTSIDE_SENDER = new RegExp(`(?:^| · )latest (${EXTERNAL_SOURCE}) sender(?: |$| · )`);
+
+/**
+ * The texts under one row in the frames writing, read a line at a time: a
+ * quoted line (`  │ …`) belongs to the label line above it, or to no label.
+ * `take` answers whether the line was a quoted one and, when the text it
+ * belongs to is the row's preview (no label, or `preview`), adds it.
+ */
+function rowTextReader(): { take(text: string, row: RaftInboxTarget | null): boolean; reset(rowLine?: string): void } {
+  let label: string | null = null;
+  // The source of the row's outside sender, when its line names one; the name is the text under `  sender:`.
+  let outside: string | null = null;
+  let outsideName: string | null = null;
+  // The row's preview so far came from quoted lines: a preview today's writing gave (one JSON string) takes no more lines.
+  let quoted = false;
+  return {
+    reset(rowLine) {
+      label = null;
+      quoted = false;
+      outside = rowLine === undefined ? null : ROW_OUTSIDE_SENDER.exec(rowLine)?.[1] ?? null;
+      outsideName = null;
+    },
+    take(text, row) {
+      if (!text.startsWith(CONTINUATION)) {
+        label = ROW_TEXT_LABEL.exec(text)?.[1] ?? null;
+        return false;
+      }
+      if (row && label === "sender" && outside !== null) {
+        // A name is printed on one line (the writer folds it).
+        const line = text.slice(CONTINUATION.length);
+        outsideName = outsideName === null ? line : `${outsideName}\n${line}`;
+        const sender = parseAgentExternalSender({ source: outside, display_name: outsideName });
+        if (sender) Object.assign(row, { latestSender: null, latestExternalSender: sender });
+        return true;
+      }
+      if (row && (label === null || label === "preview") && (row.preview === null || quoted)) {
+        const line = quotedLineText(text);
+        row.preview = row.preview === null ? line : `${row.preview}\n${line}`;
+        quoted = true;
+      }
+      return true;
+    },
+  };
+}
+
+/**
+ * A quoted line's text. A writer keeps every break character of a text and
+ * puts the prefix after each (indentAgentBodyContinuationLines); this reader
+ * cuts lines at the line feed alone, so a text's other break characters stay
+ * inside one line here, each with that prefix behind it. The prefix is the
+ * writer's, not the text's: it is taken out, and the text reads back as it
+ * was written.
+ */
+const QUOTED_BREAK_PREFIX = new RegExp(`(${AGENT_BODY_LINE_SEPARATOR.source})${AGENT_BODY_CONTINUATION_PREFIX}`, "g");
+function quotedLineText(line: string): string {
+  return line.slice(CONTINUATION.length).replace(QUOTED_BREAK_PREFIX, "$1");
+}
+
 function unquote(value: string): string | null {
   try {
     const parsed: unknown = JSON.parse(value);
@@ -295,6 +377,7 @@ function inboxWithHeader(scan: Scan, index: number, opener: RegExpExecArray): Fo
   let localSection = false;
   // The row the indented lines belong to; none under an app item that is not read as a row.
   let current: RaftInboxTarget | null = null;
+  const rowTexts = rowTextReader();
   for (let at = index + 1; at < close; at++) {
     const text = lines[at]!.text;
     if (text.trim() === "") {
@@ -302,6 +385,7 @@ function inboxWithHeader(scan: Scan, index: number, opener: RegExpExecArray): Fo
       continue;
     }
     if (text.startsWith(" ")) {
+      if (rowTexts.take(text, current)) continue;
       const preview = current ? INBOX_PREVIEW_V2.exec(text) : null;
       if (preview && current) current.preview = unquote(preview[1]!);
       continue;
@@ -315,7 +399,10 @@ function inboxWithHeader(scan: Scan, index: number, opener: RegExpExecArray): Fo
       current = null;
       continue;
     }
-    current = inboxRowV2(text) ?? (localSection ? null : { target: text.replace(/^task /, ""), pending: null, latestSender: null, preview: null, mentioned: false });
+    // A row with no ` · ` parts is its label alone; in the app items section only an item's bare address is one (the frames writing prints it alone).
+    const bare = !localSection || APP_ITEM_ADDRESS.test(text);
+    current = inboxRowV2(text) ?? (bare ? { target: text.replace(/^task /, ""), pending: null, latestSender: null, preview: null, mentioned: false } : null);
+    rowTexts.reset(text);
     if (current) targets.push(current);
   }
   const reason = opener[1] === undefined ? "idle" : opener[1].startsWith("new") ? "new" : "away";
@@ -340,9 +427,13 @@ function inbox(scan: Scan, index: number): Found {
   const header = close === -1 ? null : INBOX_HEADER.exec(lines[index + 1]?.text ?? "");
   if (close === -1 || !header) return generic(scan, index);
   const targets: RaftInboxTarget[] = [];
+  const rowTexts = rowTextReader();
   for (let at = index + 2; at < close; at++) {
+    // A quoted line under a row (the frames writing) is that row's text, never a row.
+    if (lines[at]!.text.startsWith(" ") && rowTexts.take(lines[at]!.text, targets.at(-1) ?? null)) continue;
     const row = INBOX_ROW.exec(lines[at]!.text);
     if (row) {
+      rowTexts.reset(lines[at]!.text);
       const details = row[3] ?? "";
       const external = INBOX_LATEST_EXTERNAL.exec(details);
       const latestExternalSender = external ? externalSenderOf(external[1], external[2]) : null;
@@ -358,6 +449,7 @@ function inbox(scan: Scan, index: number): Found {
     }
     const rowV2 = inboxRowV2(lines[at]!.text);
     if (rowV2) {
+      rowTexts.reset(lines[at]!.text);
       targets.push(rowV2);
       continue;
     }
@@ -395,6 +487,8 @@ function inbox(scan: Scan, index: number): Found {
 // both (`…waiting on you; M you created has/have no assignee`): the count is all listed.
 const TASK_HEADER = /^\[Raft task notice: (?:(\d+) tasks? (?:is|are) waiting on you(?:; (\d+) you created (?:has|have) no assignee)?|(\d+) tasks? you created (?:has|have) no assignee)\./;
 const TASK_LINE = /^(\S*#\d+) \[([a-z_]+)\] (.*?)(?: — (.*))?$/;
+/** A task's line in the frames writing: no title on it, only why it is listed (which holds no ` — `). */
+const TASK_LINE_FRAMED = /^(\S*#\d+) \[([a-z_]+)\] — (.*)$/;
 
 function task(scan: Scan, index: number): Found {
   const { text, lines } = scan;
@@ -402,6 +496,8 @@ function task(scan: Scan, index: number): Found {
   // The notice's last line; a title with an unpaired bracket can't move it.
   let last = -1;
   for (let at = index; at <= limit; at++) {
+    // A quoted line (a title in the frames writing) is never the notice's end.
+    if (lines[at]!.text.startsWith(CONTINUATION)) continue;
     if (/no reply needed\.\]\s*$/.test(lines[at]!.text)) {
       last = at;
       break;
@@ -415,7 +511,14 @@ function task(scan: Scan, index: number): Found {
   const tasks: RaftTaskItem[] = [];
   for (let at = index + 1; last !== -1 && at <= last; at++) {
     const item = TASK_LINE.exec(lines[at]!.text);
-    if (item) tasks.push({ ref: item[1]!, status: item[2]!, title: item[3]!, why: item[4] ?? null });
+    if (!item) continue;
+    // The frames writing: the title is the quoted lines under the task's line.
+    const quoted: string[] = [];
+    while (at + 1 <= last && lines[at + 1]!.text.startsWith(CONTINUATION)) quoted.push(quotedLineText(lines[++at]!.text));
+    const framed = TASK_LINE_FRAMED.exec(lines[at - quoted.length]!.text);
+    // Today's writing always ends a task's line with ` — <why>`, so a line whose rest holds no second dash is the frames writing's (a title that is one dash reads `— — <why>` today).
+    if (framed && (quoted.length > 0 || (!framed[3]!.includes(" — ") && !framed[3]!.startsWith("—")))) tasks.push({ ref: framed[1]!, status: framed[2]!, title: quoted.join("\n"), why: framed[3]! });
+    else tasks.push({ ref: item[1]!, status: item[2]!, title: item[3]!, why: item[4] ?? null });
   }
   if (last === -1 || (!header && tasks.length === 0)) return generic(scan, index);
   return {
@@ -477,6 +580,8 @@ function message(scan: Scan, index: number): Found | null {
   const framed = raftMessageHeaderHasFrames(line.text);
   // Inside the pretty-printed JSON under `payload:`: `{`, then indented lines. Any other line (its `}` too) is outside it.
   let payload: "label" | "open" | null = null;
+  // A later line of Raft's own (`  ↳ `) is read as one only directly under a framed `type=system` header, before any frame or other line: it is a line of the body, without its lead.
+  let raftLines = raftMessageHeaderTakesRaftLines(line.text);
   for (let at = index + 1; at <= last;) {
     // No frame stands inside a payload's JSON. A run stops at the first line that is not a frame's; that line is body.
     const run = framed && payload !== "open" ? readRaftAttached(scan.texts, at, { sender: sender ? `@${sender[1]!}` : null, until: last + 1, into: attached }) : null;
@@ -484,9 +589,17 @@ function message(scan: Scan, index: number): Found | null {
       attached = run.attached;
       at = run.end;
       payload = null;
+      raftLines = false;
       continue;
     }
     const text = lines[at]!.text;
+    const raftLine = raftLines ? agentRaftLineText(text) : null;
+    if (raftLine !== null) {
+      bodyLines.push(raftLine);
+      at++;
+      continue;
+    }
+    raftLines = false;
     if (payload === "label" && text === "{") payload = "open";
     else if (payload === "open" && text.startsWith("  ")) payload = "open";
     else payload = text === "payload:" ? "label" : null;

@@ -6,10 +6,15 @@ import {
   ReadMutationError,
   type ReadMutationPayload,
 } from "../services/readMutationSequencer";
+import { READ_SEQ_HEADER } from "@botiverse/raft-shared";
+import { readSeqOfScopes } from "../services/channelService";
 import { sendJsonServerError } from "./errorResponse";
 import { refuse } from "../lib/refusal";
 
 export const readMutationRouter: RouterType = Router();
+
+/** The read kinds whose ack carries the person's readSeq (Done and row_unread do not lower a badge by a read). */
+const READ_SEQ_KINDS: ReadonlySet<string> = new Set(["row_read", "channel_read_all", "conversation_read_all", "global_read_all"]);
 
 type ReadMutationRouteService = {
   admit: typeof admitReadMutation;
@@ -82,6 +87,12 @@ readMutationRouter.post("/", async (req, res) => {
       mutationId: parsed.mutationId,
       mutation: parsed.mutation,
     });
+    // A read's readSeq (badge contract §4) once its ack is known; Done and Mark as Unread set none.
+    if (READ_SEQ_KINDS.has(parsed.mutation.kind)) {
+      const scopes = (receipt.ack as { scopes?: unknown } | null)?.scopes;
+      const readSeq = Array.isArray(scopes) ? readSeqOfScopes(scopes as Array<{ lastAppliedAuthoritySeq?: number }>) : undefined;
+      if (readSeq !== undefined) res.setHeader(READ_SEQ_HEADER, String(readSeq));
+    }
     res.status(receipt.outcome === "ADMITTED" ? 201 : 200).json(receipt);
   } catch (error) {
     if (sendReadMutationError(res, error)) return;

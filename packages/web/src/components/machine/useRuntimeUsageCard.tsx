@@ -356,9 +356,9 @@ export function useRuntimeUsageCard({
   // the next refresh (#oar-raft:#52).
   // A manual check already waiting for a newer snapshot covers it: never cut that wait short.
   const handleSignedIn = useCallback(() => {
-    if (provider === "antigravity" || currentCheckState() === "checking") return;
+    if (currentCheckState() === "checking") return;
     startFollowUpReads(subjectGenerationRef.current, shownCollectedAtRef.current, "signIn");
-  }, [currentCheckState, provider, startFollowUpReads]);
+  }, [currentCheckState, startFollowUpReads]);
 
   // The account whose reset the button spends (Codex reports one account):
   // the Computer's default one, never an agent's own folder's (`agentIds`).

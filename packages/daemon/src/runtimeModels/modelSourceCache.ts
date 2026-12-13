@@ -20,6 +20,15 @@ export const RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME: Readonly<Record<string, nu
 };
 
 /**
+ * #proj-runtime:#154: when `agy` returns a degraded 1-model list during a
+ * transient upstream model-flag hiccup (e.g. only "Orchestrator (Neon)" with
+ * no effort picker), avoid pinning the picker to that single model for 24 h.
+ * Keep a short fresh window so a genuine 1-model account still does not spawn
+ * an `agy` session on every open, while transient hiccups self-heal quickly.
+ */
+export const ANTIGRAVITY_DEGRADED_MODEL_CACHE_FRESH_MS = 5 * 60_000;
+
+/**
  * How a cached read was answered:
  *  - `fresh`  — a live list younger than the fresh window, no detection run;
  *  - `stale`  — an older live list, returned at once while a refresh runs in the background;
@@ -51,6 +60,7 @@ export type RuntimeModelDetect = (mode: "foreground" | "background") => Promise<
 export class RuntimeModelSourceCache {
   private readonly entries = new Map<string, { outcome: LiveOutcome; atMs: number }>();
   private readonly refreshing = new Set<string>();
+  private readonly forcedInFlight = new Map<string, Promise<RuntimeModelSourceOutcome>>();
 
   constructor(
     private readonly now: () => number,
@@ -62,13 +72,30 @@ export class RuntimeModelSourceCache {
     detect: RuntimeModelDetect,
     options: { force?: boolean } = {},
   ): Promise<{ outcome: RuntimeModelSourceOutcome; cache: RuntimeModelCacheRead }> {
-    const entry = options.force ? undefined : this.entries.get(runtime);
+    // A forced refresh is already in flight to replace any older cached entry:
+    // join it instead of serving the pre-refresh list or spawning a duplicate (#proj-runtime:#157).
+    const activeForced = this.forcedInFlight.get(runtime);
+    if (activeForced) {
+      return { outcome: await activeForced, cache: "forced" };
+    }
+    if (options.force) {
+      const pending = this.detectAndStore(runtime, () => detect("foreground"));
+      this.forcedInFlight.set(runtime, pending);
+      try {
+        return { outcome: await pending, cache: "forced" };
+      } finally {
+        if (this.forcedInFlight.get(runtime) === pending) {
+          this.forcedInFlight.delete(runtime);
+        }
+      }
+    }
+    const entry = this.entries.get(runtime);
     if (entry) {
-      if (this.now() - entry.atMs < (RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME[runtime] ?? this.freshMs)) return { outcome: entry.outcome, cache: "fresh" };
+      if (this.now() - entry.atMs < this.freshWindowMs(runtime, entry.outcome)) return { outcome: entry.outcome, cache: "fresh" };
       this.refreshInBackground(runtime, detect);
       return { outcome: entry.outcome, cache: "stale" };
     }
-    return { outcome: await this.detectAndStore(runtime, () => detect("foreground")), cache: options.force ? "forced" : "miss" };
+    return { outcome: await this.detectAndStore(runtime, () => detect("foreground")), cache: "miss" };
   }
 
   /**
@@ -86,6 +113,13 @@ export class RuntimeModelSourceCache {
     } else if (!isTransientFailure(outcome)) {
       this.entries.delete(runtime);
     }
+  }
+
+  private freshWindowMs(runtime: string, outcome: LiveOutcome): number {
+    if (runtime === "antigravity" && outcome.value.models.length <= 1) {
+      return ANTIGRAVITY_DEGRADED_MODEL_CACHE_FRESH_MS;
+    }
+    return RUNTIME_MODEL_CACHE_FRESH_MS_BY_RUNTIME[runtime] ?? this.freshMs;
   }
 
   private async detectAndStore(

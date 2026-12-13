@@ -1,3 +1,9 @@
+import MessageSelectionShortcut from "../src/components/message/MessageSelectionShortcut";
+import { useTaskStore } from "../src/store/taskStore";
+import { WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY } from "@botiverse/raft-shared";
+import { setArtifactSourceForTests } from "../src/apps/artifacts/artifactSource";
+import { fakeArtifactSource } from "../src/apps/artifacts/fakeArtifactSource";
+import { setServerFeatureFlagForTests } from "../src/store/serverFeatureFlags";
 import { useState } from "react";
 import type { ResolvedInlineQuotesMap } from "@botiverse/raft-shared";
 import { QuoteChipLeadingContext } from "../src/components/message/quoteChipModel";
@@ -143,6 +149,35 @@ const WIDTH: Record<CaseId, number> = {
 
 function requestedLeading(): QuoteChipLeading {
   return new URLSearchParams(window.location.search).get("leading") === "none" ? "none" : "avatar";
+}
+
+const ARTIFACT_URL = "https://app.raft.build/artifacts/pt_fake-launch-plan";
+
+export function SelectionRefsCase() {
+  const [fixture] = useState(() => {
+    primeVisualStores({ id: COMPOSER_DESKTOP, visualCaseAttr: COMPOSER_DESKTOP, draft: "", placeholder: "Reply" });
+    setServerFeatureFlagForTests("visual-server", WORKSPACE_ARTIFACTS_FEATURE_FLAG_KEY, true);
+    setArtifactSourceForTests(fakeArtifactSource);
+    const message = { ...sentMessage(), id: QUOTED[0].messageId, resolvedQuotes: {},
+      content: ["@Cindy", "#product", "#product:abcdef12", `[plan](${ARTIFACT_URL})`, "#41", ARTIFACT_URL]
+        .map((ref) => `before  **bold** ${ref}  after`).join("\n\n"),
+    };
+    useTaskStore.setState({ tasks: [{
+      id: "visual-task", taskNumber: 41, channelId: VISUAL_CHANNEL_ID, status: "done", title: "Synthetic task",
+      messageId: message.id, createdByType: "user", createdById: message.senderId,
+      createdAt: message.createdAt, updatedAt: message.createdAt,
+    }] });
+    return { message };
+  });
+  const draft = useMessageStore((state) => state.drafts[VISUAL_CHANNEL_ID]);
+  return (
+    <>
+      <VisualMessageRow fixture={fixture} />
+      <MessageInput channelId={VISUAL_CHANNEL_ID} channelName="design" />
+      <MessageSelectionShortcut />
+      <output hidden data-testid="selection-quote-draft">{draft}</output>
+    </>
+  );
 }
 
 export function QuoteChipsCase({ caseId }: { caseId: CaseId }) {

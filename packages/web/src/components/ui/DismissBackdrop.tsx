@@ -1,6 +1,6 @@
 import { createPortal } from "react-dom";
+import { useOverlayPortalNode } from "@botiverse/raft-ui";
 import { dismissLayerProps } from "./dismissLayer";
-import { usePortalTarget } from "./portalTarget";
 
 /**
  * Invisible click-outside catcher for context menus and drawer overlays.
@@ -8,8 +8,9 @@ import { usePortalTarget } from "./portalTarget";
  * Replaces the recurring pattern:
  *   <div className="fixed inset-0 z-popup" onClick={close} onContextMenu={...} />
  *
- * Used in: SavedPanel ctx menu, MessageItem ctx menu, Sidebar server-switcher
- * ctx menu (including the iOS phantom-click shield variant).
+ * Used in: MessageItem (message, sender and emoji menus, including the iOS
+ * phantom-click shield variant), ThreadsInbox, the Sidebar row, section and
+ * surface menus, and SearchChannelContextMenu.
  *
  * Gestures that begin on the backdrop must stay on the backdrop: `touch-none`
  * prevents a swipe intended to dismiss a floating menu from panning the page
@@ -19,6 +20,17 @@ import { usePortalTarget } from "./portalTarget";
  * It sits on the popup layer (`z-popup`) with the menu it belongs to; what is
  * over what is the DOM order, so render it before the menu (or after it, for a
  * shield that must cover the menu too).
+ *
+ * Where it goes: where a raft-ui menu opened at the same place goes
+ * (raft-ui's useOverlayPortalNode, popover.md "A layer of your own"). Inside a
+ * raft-ui overlay (a Dialog: the task dialog's conversation) that is the
+ * overlay's portal node, where Base UI puts the nested menu too; a backdrop in
+ * the body would come after it in DOM order on the same z-popup (== z-dialog)
+ * layer and cover the menu, so no item could be hovered or clicked. Outside
+ * any overlay it is the nearest PortalContainerProvider's container (an object
+ * window's body; null until it exists, so nothing renders), else the body.
+ * Only overlays rendered through raft-ui are seen, not a `@base-ui/react`
+ * portal used directly.
  */
 export default function DismissBackdrop({
   onDismiss,
@@ -31,10 +43,8 @@ export default function DismissBackdrop({
   /** If true, stops propagation instead of calling onDismiss (iOS phantom-click shield). */
   stopPropagation?: boolean;
 }) {
-  // The body of the window it is drawn in (an object window's, portalTarget.ts).
-  const target = usePortalTarget();
-  if (!target) return null;
-  return createPortal(
+  const node = useOverlayPortalNode();
+  return node && createPortal(
     <div
       // The dismiss-layer marker: a full-window dismiss layer (task #121).
       data-slot="dismiss-backdrop"
@@ -51,6 +61,6 @@ export default function DismissBackdrop({
           : undefined
       }
     />,
-    target
+    node,
   );
 }

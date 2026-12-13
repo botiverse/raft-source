@@ -30,6 +30,7 @@ import { useHostTitleBar } from "../topbar/overlayTitleBar";
 import { ChannelIcon } from "./channelKindIcon";
 import { useObjectWindow } from "../../features/objectWindows/objectWindowContext";
 import { useOwnerDocument } from "../../utils/ownerDocument";
+import { useChannelDisplayNameOf } from "../agent/channelDisplayName";
 
 /**
  * The phone page over the whole window: raft-ui's DialogContent with its centred card undone (tailwind-merge drops
@@ -196,6 +197,7 @@ export function ChannelDetailsIdentity({
   action?: ReactNode;
 }) {
   const { formatMessage } = useIntl();
+  const named = useChannelDisplayNameOf({ id: channel?.id, name: channelName, loungeAgentId: channel?.loungeAgentId });
   const external = channelDetailsExternal(channel);
   const tag = !channel?.type
     ? null
@@ -217,7 +219,7 @@ export function ChannelDetailsIdentity({
           <ChannelIcon channel={channel} type={channel?.type} size={18} />
         </IconTile>
         <h3 className="min-w-0 truncate text-headline font-bold text-foreground" data-testid="channel-overflow-title-text">
-          {channelName}
+          {named?.text}
         </h3>
         {tag ? <Badge appearance="outline" className="shrink-0" data-testid="channel-overflow-visibility-badge">{tag}</Badge> : null}
         {channel?.archivedAt ? (

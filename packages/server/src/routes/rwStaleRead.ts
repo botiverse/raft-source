@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { withUnreachableProbe, type RisingWaveOverloadedError } from "../db/risingwave";
 import { getBoundedRedis } from "../redis";
 import { risingWaveStaleCacheSkippedTotal, risingWaveStaleCacheWriteBytes, risingWaveStaleResponsesTotal } from "../metrics";
 import { traceIdentityHash } from "../tracing/traceIdentity";
@@ -43,9 +44,8 @@ export type StaleReadSurface =
   | "inbox_first_page"
   | "followed_threads";
 
-// 10 minutes: past both age limits, so `too_old` is observable, without the
-// memory of an hour-long TTL (Tenny, 10-15).
-export const STALE_TTL_SECONDS = 600;
+// Retain the body and its write-invalidation marker for the full opt-in unreachable window (#146).
+export const STALE_TTL_SECONDS = 1800;
 export const OVERLOAD_MAX_AGE_MS = 300_000;
 export const SOFT_MAX_AGE_MS = 60_000;
 const REDIS_DEADLINE_MS = 200;
@@ -70,6 +70,7 @@ export function resolveSoftTimeoutMs(env: NodeJS.ProcessEnv = process.env): numb
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : 1_500;
 }
+export const STALE_AGE_HEADER = "X-Raft-Stale-Age";
 export const STALE_RESPONSE_HEADER = "X-Raft-Stale";
 
 export type StaleReadStore = {
@@ -139,12 +140,13 @@ const inFlight = new Map<string, Promise<unknown>>();
 // background reads cannot pile up on the RW pool when RisingWave is slow.
 const backgroundReads = new Map<string, Promise<unknown>>();
 
-export type StaleReason = "rw_overloaded" | "rw_slow";
+export type StaleReason = "rw_overloaded" | "rw_slow" | "rw_unreachable";
 
 export type StaleReadResult<T> = {
   value: T;
   stale: boolean;
   staleReason?: StaleReason;
+  staleAgeSeconds?: number;
   /** Trace attrs for the route's response.ready: what this request wrote to (or served from) the cache. */
   traceAttrs: Record<string, string | number>;
 };
@@ -164,10 +166,26 @@ export async function readWithStaleOnOverload<T>(input: {
   scope: string;
   load: () => Promise<T>;
   softTimeoutMs?: number;
+  clientMaxAge?: string;
 }): Promise<StaleReadResult<T>> {
   const key = `${KEY_PREFIX}:${input.surface}:${input.userId}:${input.scope}`;
   const keyHash = traceIdentityHash("stale_cache_key_hash", key);
   const keyAttrs: Record<string, string> = keyHash ? { stale_cache_key_hash: keyHash } : {};
+  const requested = input.clientMaxAge;
+  const acceptedAgeMs = requested && /^\d+$/.test(requested)
+    ? Math.min(Number(requested), STALE_TTL_SECONDS) * 1000
+    : OVERLOAD_MAX_AGE_MS;
+  const serveUnreachable = async (error: RisingWaveOverloadedError) => {
+    const { remembered, missReason } = await recallServable(key, input.userId, acceptedAgeMs);
+    if (!remembered || acceptedAgeMs === 0) {
+      addTraceEvent("rw_overload.stale_missed", { surface: input.surface, reason: missReason ?? "too_old", overload_reason: error.reason });
+      throw error;
+    }
+    const ageMs = Math.max(0, Date.now() - remembered.writtenAtMs);
+    risingWaveStaleResponsesTotal.labels(input.surface).inc();
+    addTraceEvent("rw_overload.stale_served", { surface: input.surface, stale_age_ms: ageMs, overload_reason: error.reason });
+    return { value: remembered.value as T, stale: true, staleAgeSeconds: Math.ceil(ageMs / 1000), staleReason: "rw_unreachable" as const, traceAttrs: keyAttrs };
+  };
   const background = backgroundReads.get(key) as Promise<T> | undefined;
   if (background && (input.softTimeoutMs ?? 0) > 0) {
     const { remembered } = await recallServable(key, input.userId, SOFT_MAX_AGE_MS);
@@ -178,7 +196,7 @@ export async function readWithStaleOnOverload<T>(input: {
         stale_age_ms: Date.now() - remembered.writtenAtMs,
         background_read_running: true,
       });
-      return { value: remembered.value as T, stale: true, staleReason: "rw_slow", traceAttrs: keyAttrs };
+      return { value: remembered.value as T, stale: true, staleAgeSeconds: Math.max(0, Math.ceil((Date.now() - remembered.writtenAtMs) / 1000)), staleReason: "rw_slow", traceAttrs: keyAttrs };
     }
   }
   const coalescing = inOverloadWindow();
@@ -186,7 +204,7 @@ export async function readWithStaleOnOverload<T>(input: {
   const joined = pending !== undefined;
   const readStartedAtMs = Date.now();
   if (pending === undefined) {
-    const started = input.load();
+    const started = withUnreachableProbe(input.load);
     pending = started;
     if (coalescing) {
       inFlight.set(key, started);
@@ -229,7 +247,7 @@ export async function readWithStaleOnOverload<T>(input: {
         }
         risingWaveStaleResponsesTotal.labels(input.surface).inc();
         addTraceEvent("rw_slow.stale_served", { surface: input.surface, stale_age_ms: Date.now() - remembered.writtenAtMs });
-        return { value: remembered.value as T, stale: true, staleReason: "rw_slow", traceAttrs: keyAttrs };
+        return { value: remembered.value as T, stale: true, staleAgeSeconds: Math.max(0, Math.ceil((Date.now() - remembered.writtenAtMs) / 1000)), staleReason: "rw_slow", traceAttrs: keyAttrs };
       }
       addTraceEvent("rw_slow.stale_missed", { surface: input.surface, reason: missReason! });
     }
@@ -247,6 +265,9 @@ export async function readWithStaleOnOverload<T>(input: {
   const overload = findRisingWaveOverload(error);
   if (!overload) throw error;
   lastOverloadAtMs = Date.now();
+  if (overload.reason === "rw_unreachable") {
+    return serveUnreachable(overload);
+  }
   const { remembered, missReason } = await recallServable(key, input.userId, OVERLOAD_MAX_AGE_MS);
   // Which overload (pool_acquire_timeout / rw_internal_resets / rw_unreachable), so a restart window is countable.
   const overloadReason = overload.reason;
@@ -256,7 +277,7 @@ export async function readWithStaleOnOverload<T>(input: {
   }
   risingWaveStaleResponsesTotal.labels(input.surface).inc();
   addTraceEvent("rw_overload.stale_served", { surface: input.surface, stale_age_ms: Date.now() - remembered.writtenAtMs, overload_reason: overloadReason });
-  return { value: remembered.value as T, stale: true, staleReason: "rw_overloaded", traceAttrs: keyAttrs };
+  return { value: remembered.value as T, stale: true, staleAgeSeconds: Math.max(0, Math.ceil((Date.now() - remembered.writtenAtMs) / 1000)), staleReason: "rw_overloaded", traceAttrs: keyAttrs };
 }
 
 /** Stores the body in the background; returns its size in bytes (or undefined with no store). */
@@ -299,7 +320,7 @@ async function recall(key: string): Promise<Remembered | undefined> {
   }
 }
 
-type StaleMissReason = "never" | "too_old" | "before_own_write";
+type StaleMissReason = "no_entry" | "too_old" | "before_own_write";
 
 /** The remembered body if it may be served: young enough and read after the user's latest inbox write. */
 async function recallServable(
@@ -308,7 +329,7 @@ async function recallServable(
   maxAgeMs: number,
 ): Promise<{ remembered?: Remembered; missReason?: StaleMissReason }> {
   const [remembered, lastWriteAtMs] = await Promise.all([recall(key), recallInboxWriteAt(userId)]);
-  if (!remembered) return { missReason: "never" };
+  if (!remembered) return { missReason: "no_entry" };
   if (Date.now() - remembered.writtenAtMs > maxAgeMs) return { missReason: "too_old" };
   if (lastWriteAtMs !== undefined && remembered.writtenAtMs <= lastWriteAtMs) return { missReason: "before_own_write" };
   return { remembered };

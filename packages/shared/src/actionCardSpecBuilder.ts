@@ -20,16 +20,17 @@
 // had when it built the card, else the id's first 8 characters (as the web's
 // own card showed an id it could not resolve).
 
-import { isQuestionAskConfirm, plainActionCardText, QUESTION_ASK_LIMITS, QUESTION_CARD_SIZE_THRESHOLD, type QuestionCardQuestionBytes } from "./actionCards";
+import type { ExternalAgentLoginCardRefusal } from "./externalAgentLoginHandoff";
+import { isPlainEndableCardType, isQuestionAskConfirm, PLAIN_CARD_CLOSE_BUTTON_ENABLED, plainActionCardText, QUESTION_ASK_LIMITS, QUESTION_CARD_SIZE_THRESHOLD, type QuestionCardQuestionBytes } from "./actionCards";
 import type {
-  ActionCardAction, ActionCardQuestionAnswer, ActionCardResult, AgentApproveCallAction, AgentMigrateAction, AssistantOwnerActionCardAction, AgentCallApprovalDecidedBy, QuestionAskAction, QuestionAskQuestion,
+  ActionCardAction, ActionCardQuestionAnswer, ActionCardResult, AgentApproveCallAction, AgentMigrateAction, AgentMigrateBatchAction, AgentCallApprovalDecidedBy, QuestionAskAction, QuestionAskQuestion,
   SeatsAddAction, SeatsAddPurpose, StoredActionCardAction, StoredChannelInviteExternalAction,
 } from "./actionCards";
 import {
-  actionCardRawText, actionCardSpecIssues, parseActionCardSpec,
+  ACTION_CARD_RAW_TEXT_MAX_LENGTH, actionCardRawText, actionCardSpecIssues, parseActionCardSpec,
   type ActionCardSpecAction, type ActionCardSpecCard, type ActionCardSpecElement,
   type ActionCardFormPlacement, type ActionCardSpecEntityRef, type ActionCardSpecField, type ActionCardSpecForm, type ActionCardSpecFormStep, type ActionCardSpecIcon, type ActionCardSpecIssue,
-  type ActionCardSpecMsg, type ActionCardSpecTree,
+  type ActionCardSpecMsg, type ActionCardSpecMsgParam, type ActionCardSpecTree,
 } from "./actionCardSpec";
 import { actionCardMsg, actionCardPluralMsg, type ActionCardMessageKey } from "./actionCardMessages";
 import { cardCodePoints } from "./cardElements";
@@ -37,8 +38,9 @@ import { getRuntimeDisplayName } from "./runtimeCatalog";
 import { questionAskPlacement } from "./questionAskPlacement";
 import { GENERAL_UPGRADE_GATE, type AgentUpgradeCardGate } from "./upgradeGates";
 import {
-  PREPARED_REQUEST_DECISION_FIELD, preparedRequestFormId,
-  type PreparedRequestAction, type PreparedRequestModelValue,
+  PREPARED_REQUEST_DECISION_FIELD, isPreparedRequestPlan, preparedRequestFormId,
+  type PreparedRequestAction, type PreparedRequestModelValue, type PreparedRequestPlanAction, type PreparedRequestPlanStep,
+  type PreparedRequestStoredAction,
 } from "./preparedRequestCard";
 // Read at call time only (as feedbackMachineEvidence does): index re-exports this module.
 import {
@@ -223,6 +225,34 @@ function actions(buttons: Part[]): Part {
   return { id: ACTION_CARD_SPEC_ACTIONS_ID, node: { type: "Stack", props: { direction: "row", wrap: true, role: "actions" } }, children: buttons };
 }
 
+/** The id of a plain card's Close in its actions row (withPlainCardClose). */
+export const ACTION_CARD_SPEC_CLOSE_ID = "closeCard";
+
+/**
+ * `card` with Close (`close`, close.v1) ending its actions row, or in a new
+ * actions row at the end when it has none: a person who may press the card
+ * ends it instead, which is a no for that request (POST /actions/:id/close).
+ * For a plain card (PLAIN_ENDABLE_CARD_TYPES). A reader without close.v1
+ * draws it as Open in web. Clients draw no button on an ended card.
+ */
+export function withPlainCardClose(card: ActionCardSpecCard): ActionCardSpecCard {
+  const { root, elements } = card.spec;
+  if (Object.hasOwn(elements, ACTION_CARD_SPEC_CLOSE_ID)) return card;
+  const close: ActionCardSpecElement = { type: "Button", props: { label: actionCardMsg("actionCard.verb.closeCard"), emphasis: "secondary", action: { kind: "close" } } } as ActionCardSpecElement;
+  const next: Record<string, ActionCardSpecElement> = { ...elements };
+  const row = elements[ACTION_CARD_SPEC_ACTIONS_ID];
+  if (row && row.type === "Stack") {
+    next[ACTION_CARD_SPEC_ACTIONS_ID] = { ...row, children: [...(row.children ?? []), ACTION_CARD_SPEC_CLOSE_ID] } as ActionCardSpecElement;
+  } else {
+    const rootNode = elements[root];
+    if (!rootNode || rootNode.type !== "Stack") return card;
+    next[ACTION_CARD_SPEC_ACTIONS_ID] = { type: "Stack", props: { direction: "row", wrap: true, role: "actions" }, children: [ACTION_CARD_SPEC_CLOSE_ID] } as ActionCardSpecElement;
+    next[root] = { ...rootNode, children: [...(rootNode.children ?? []), ACTION_CARD_SPEC_ACTIONS_ID] } as ActionCardSpecElement;
+  }
+  next[ACTION_CARD_SPEC_CLOSE_ID] = close;
+  return { ...card, spec: { root, elements: next } };
+}
+
 /** Plain text for a Msg param (at most 500 code points). */
 const param = (value: string) => clip(value, 500);
 
@@ -241,6 +271,7 @@ const agentField = (agent: ActionCardSpecEntityRef | string) =>
 // One builder per type.
 
 const CONNECT_MCP_TITLE = "actionCard.title.connectMcp";
+const MCP_ACCOUNT_REQUEST_TITLE = "actionCard.title.mcpAccountRequest";
 
 type Of<T extends ActionCardAction["type"]> = Extract<ActionCardAction, { type: T }>;
 interface Built { icon: ActionCardSpecIcon; title: ActionCardSpecMsg; body: MaybePart[] }
@@ -294,6 +325,42 @@ function agentCreate(action: Of<"agent:create">, names?: ActionCardSpecNames): B
 }
 
 /**
+ * An agent proposes a new external agent (#raft-architecture:#64): its name
+ * and description, who will run it, the channels it joins and the seat it
+ * takes. With `runBy: "proposer"` the card says, in so many words, that the
+ * proposing agent (`requesterAgentId`, a reference) will run and control it
+ * and get its login: that is what the person confirms (Tenny 228139be,
+ * ruling 1). Its button opens the external agent dialog.
+ */
+function agentCreateExternal(action: Of<"agent:create_external">, ctx: ActionCardSpecBuildContext): Built {
+  const { names, requesterAgentId } = ctx;
+  const byProposer = action.runBy !== "human";
+  const proposer = requesterAgentId ? entityParam("agent", requesterAgentId, names) : param("Agent");
+  return {
+    icon: "bot",
+    title: actionCardMsg("actionCard.title.createExternalAgent", { name: param(action.name.replace(/^@/, "")) }),
+    body: [
+      group("properties", [
+        action.description
+          ? field("description", "actionCard.field.description", action.description)
+          : field("description", "actionCard.field.description", actionCardMsg("actionCard.noDescription"), { muted: true }),
+        field("runBy", "actionCard.field.runBy", byProposer
+          ? actionCardMsg("actionCard.createExternalAgent.runByProposer", { agent: proposer })
+          : actionCardMsg("actionCard.createExternalAgent.runByHuman")),
+        ...entityFields("channels", "actionCard.field.joinsChannels", "channel", action.channels, names),
+      ]),
+      // Where the handed-over login is kept (Warden, #64 ebd9838e item 1): only when the proposer runs it.
+      byProposer
+        ? text("loginStoredOn", actionCardMsg("actionCard.createExternalAgent.loginStoredOn", { agent: proposer }), "muted")
+        : null,
+      text("seat", actionCardMsg("actionCard.createExternalAgent.seat"), "muted"),
+      ...reasonParts(action.draftHint),
+      button("createExternalAgent", "actionCard.verb.createAgent", { kind: "open", intent: "create_external_agent" }),
+    ],
+  };
+}
+
+/**
  * An agent is to be moved to another computer: the agent the card names (a
  * reference, so a client shows its current name), the computer it is on
  * (`ctx.currentComputerId`; none, no field) and the one suggested, both as
@@ -319,6 +386,50 @@ function agentMigrate(action: AgentMigrateAction, ctx: ActionCardSpecBuildContex
       ]),
       ...reasonParts(action.draftHint),
       button("migrateAgent", "actionCard.verb.migrateAgent", { kind: "open", intent: "migrate_agent" }),
+    ],
+  };
+}
+
+/**
+ * An ops agent's batch of moves (agent:migrate_batch): one Field per move, in
+ * the order they run, each naming its agent and both Computers (computers by
+ * id only, as on every card) with its state. While it waits for a person the
+ * state is the move's check when the card was posted, with the note that the
+ * confirm page checks again; once confirmed, each move's own state from the
+ * result (the server redraws the card as the batch runs). One button opens
+ * the confirm page (intent migrate_agent_batch); a done card drops it, so the
+ * web's frame draws its own way back to the page while the batch runs.
+ */
+function agentMigrateBatch(action: AgentMigrateBatchAction, ctx: ActionCardSpecBuildContext): Built {
+  const { names, requesterAgentId } = ctx;
+  const progress = ctx.result?.kind === "agent-migration-batch" ? ctx.result : null;
+  const moves: Part[] = action.items.map((item, index) => {
+    const route = {
+      agent: entityParam("agent", item.agentId, names),
+      from: entityParam("computer", item.sourceMachineId, names),
+      to: entityParam("computer", item.targetMachineId, names),
+    };
+    const ran = progress?.items[index];
+    const value = ran
+      ? ran.state === "failed"
+        ? actionCardMsg("actionCard.migrateAgentBatch.item.failed", { ...route, code: param(ran.failureCode ?? "MIGRATION_FAILED") })
+        : actionCardMsg(`actionCard.migrateAgentBatch.item.${ran.state}`, route)
+      : item.precheck === "pass"
+        ? actionCardMsg("actionCard.migrateAgentBatch.item.ready", route)
+        : item.precheck === "fail"
+          ? actionCardMsg("actionCard.migrateAgentBatch.item.notReady", { ...route, code: param(item.precheckCode ?? "PRECHECK_FAILED") })
+          : actionCardMsg("actionCard.migrateAgentBatch.item.unchecked", route);
+    return { id: `move${index + 1}`, node: { type: "Field", props: { label: actionCardMsg("actionCard.migrateAgentBatch.move", { n: index + 1 }), value } } };
+  });
+  return {
+    icon: "bot",
+    title: actionCardPluralMsg("actionCard.title.migrateAgentBatch", "count", action.items.length),
+    body: [
+      requesterAgentId ? text("requestedBy", actionCardMsg("actionCard.migrateAgent.requestedBy", { agent: entityParam("agent", requesterAgentId, names) }), "muted") : null,
+      group("properties", moves),
+      progress ? null : text("checkedAtPrepare", actionCardMsg("actionCard.migrateAgentBatch.checkedAtPrepare"), "muted"),
+      ...reasonParts(action.draftHint),
+      button("migrateAgentBatch", "actionCard.verb.migrateAgentBatch", { kind: "open", intent: "migrate_agent_batch" }),
     ],
   };
 }
@@ -504,6 +615,24 @@ function recoverAppOwner(action: Of<"integration:recover_app_owner">, names?: Ac
 
 function connectMcp(action: Of<"integration:connect_mcp">, names?: ActionCardSpecNames): Built {
   const app = names?.mcpApp?.trim();
+  // A card asking one person for their own account (acct-10): who is asked, from fixed fields only.
+  // Connect my account is the spec's (`open` mcp_account_connect, #wg-apps-ux:#63): the App's
+  // Connect dialog, as a personal account, with the card's agent ticked, prefilled from the
+  // card's action. "Not now" and "Use my account" are still the client's, for that person alone;
+  // the server decides at the press what one tap does (managedMcpAccountRequests.ts).
+  if (action.addressee) {
+    return {
+      icon: "plug",
+      title: actionCardMsg(app ? MCP_ACCOUNT_REQUEST_TITLE : "actionCard.title.mcpAccountRequestNoApp", {
+        agent: entityParam("agent", action.agentId, names),
+        ...(app ? { app: param(app) } : {}),
+      }),
+      body: [
+        text("askedOf", actionCardMsg("actionCard.mcpAccountRequest.askedOf", { person: entityParam("user", action.addressee.userId, names) }), "muted"),
+        button("connectMyAccount", "actionCard.verb.connectMyAccount", { kind: "open", intent: "mcp_account_connect" }),
+      ],
+    };
+  }
   // The client keeps its own connection picker (McpConnectCardBody) below
   // this: who may grant, and which Connections, is projected per viewer. So
   // no notice: what to do here differs by viewer and state, and a card's
@@ -586,7 +715,7 @@ export function buildFeedbackSubmitForms(action: Extract<ActionCardAction, { typ
 }
 
 /** The upgrade dialog's line on Free and Pro for each limit (UpgradeDialog's GATE_COPY hints). */
-const GATE_HINTS: Record<Exclude<AgentUpgradeCardGate, typeof GENERAL_UPGRADE_GATE>, ActionCardMessageKey> = {
+const GATE_HINTS: Record<AgentUpgradeCardGate, ActionCardMessageKey> = {
   history_30d: "actionCard.upgradeDialog.history.hint",
   upload_monthly_quota: "actionCard.upgradeDialog.uploadQuota.hint",
   upload_file_size: "actionCard.upgradeDialog.fileSize.hint",
@@ -599,6 +728,8 @@ const GATE_HINTS: Record<Exclude<AgentUpgradeCardGate, typeof GENERAL_UPGRADE_GA
   agent_migration: "actionCard.upgradeDialog.migration.hint",
   external_channel_free_limit: "actionCard.upgradeDialog.externalLimit.hint",
   external_channel_frozen: "actionCard.upgradeDialog.externalFrozen.hint",
+  // No named limit: what Pro lifts, as the dialog says for `general`.
+  general: "actionCard.upgradeDialog.general.hint",
 };
 
 function planUpgrade(action: Of<"plan:upgrade">, serverName: string): Built {
@@ -612,15 +743,16 @@ function planUpgrade(action: Of<"plan:upgrade">, serverName: string): Built {
     single: mb(FREE_SINGLE_FILE_UPLOAD_LIMIT_BYTES),
     proSingle: mb(PRO_SINGLE_FILE_UPLOAD_LIMIT_BYTES),
   };
-  const hint = gate === GENERAL_UPGRADE_GATE ? null : GATE_HINTS[gate];
-  const hintMsg = hint === null ? null : actionCardMsg(hint, values);
+  const hintMsg = actionCardMsg(GATE_HINTS[gate], values);
   return {
     icon: "credit_card",
     title: actionCardMsg("actionCard.title.upgradeToPro"),
     body: [
-      // The agent's one sentence (a hint, without a label), then Raft's note on the limit it hit (none for `general`).
+      // The agent's one sentence (a hint, without a label), then Raft's note on
+      // the limit and what Pro gives, from the plan's own numbers (for
+      // `general`, what Pro lifts): limits and plan contents are never the agent's words.
       group("reason", [text("reasonText", action.reason)], "reason"),
-      hintMsg ? notice("gateHint", hintMsg) : null,
+      notice("gateHint", hintMsg),
       button("upgrade", "actionCard.billing.upgradeToPro", { kind: "open", intent: "upgrade_dialog", gate }),
     ],
   };
@@ -727,135 +859,6 @@ function agentApproveCall(action: AgentApproveCallAction): Built {
 }
 
 /**
- * `assistant:owner_action` (#proj-assistant:#19): a personal assistant asks to
- * do something as its owner. Everything on it is Raft's text, built from the
- * owner-action table and the names Raft resolved as the owner; the assistant
- * wrote none of it. Who asked, what happens, when it expires, and the decision
- * form (assistantOwnerActionForm.ts on the server checks it is the owner).
- */
-function assistantOwnerAction(action: AssistantOwnerActionCardAction): Built {
-  const assistant = param(action.assistantName);
-  const { title, whatHappens } = assistantOwnerActionCopy(action, assistant);
-  return assistantOwnerActionLanguage(action, {
-    icon: "shield",
-    title,
-    body: [
-      group("whatHappens", [
-        text("whatHappensLabel", actionCardMsg("actionCard.assistantOwnerAction.whatHappens"), "muted"),
-        text("whatHappensText", whatHappens),
-      ]),
-      notice("askedBy", actionCardMsg("actionCard.assistantOwnerAction.askedBy", { assistant }), "warning"),
-      {
-        id: "expiry",
-        node: { type: "Stack", props: { direction: "row", wrap: true } },
-        children: [text("expiresLabel", actionCardMsg("actionCard.approveCall.expires"), "muted"), { id: "expiresAt", node: { type: "RelativeTime", props: { at: action.expiresAt } } }],
-      },
-      button("decide", "actionCard.verb.decideOwnerAction", { kind: "execute" }),
-    ],
-  });
-}
-
-/**
- * A card without its own copy (`view`; every card posted before views) is all
- * English: its title and description are Raft's English, and a translated frame
- * around them read worse than all-English (Sage). So every Msg on it, the form
- * included, keeps only `text.en`. A card with a `view` is in the viewer's language.
- */
-function assistantOwnerActionLanguage<T>(action: Pick<AssistantOwnerActionCardAction, "view">, built: T): T {
-  return action.view ? built : englishOnly(built);
-}
-
-function englishOnly<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(englishOnly) as T;
-  if (!value || typeof value !== "object") return value;
-  const out: Record<string, unknown> = {};
-  for (const [key, nested] of Object.entries(value as Record<string, unknown>)) out[key] = englishOnly(nested);
-  const text = out.text as Record<string, unknown> | undefined;
-  if (typeof out.key === "string" && text && typeof text === "object" && typeof text.en === "string") out.text = { en: text.en };
-  return out as T;
-}
-
-/**
- * The title and "what happens" in the viewer's language when the entry has its
- * own copy (`view`); otherwise Raft's English phrase and description as stored.
- */
-function assistantOwnerActionCopy(action: AssistantOwnerActionCardAction, assistant: string): { title: ActionCardSpecMsg; whatHappens: ActionCardSpecMsg | string } {
-  const view = action.view;
-  if (view?.kind === "moveAgent") {
-    const names = { agent: param(view.agent), to: param(view.to) };
-    return {
-      title: actionCardMsg("actionCard.title.assistantOwnerAction.moveAgent", { assistant, ...names }),
-      whatHappens: view.from
-        ? actionCardMsg("actionCard.assistantOwnerAction.moveAgent.description", { ...names, from: param(view.from) })
-        : actionCardMsg("actionCard.assistantOwnerAction.moveAgent.descriptionNoSource", names),
-    };
-  }
-  return {
-    title: actionCardMsg("actionCard.title.assistantOwnerAction", { assistant, phrase: param(action.phrase) }),
-    whatHappens: clip(action.description, 1000),
-  };
-}
-
-/**
- * How an owner-action card ended. A card with its own copy (`view`) and a
- * result with its `line` shows it in the viewer's language; otherwise Raft's
- * English line as stored (an old card stays English throughout).
- */
-function assistantOwnerActionResult(action: StoredActionCardAction, result: Extract<ActionCardResult, { kind: "assistant-owner-action" }>): MaybePart[] {
-  const tone = result.ok || result.decision === "declined" ? "default" : "warning";
-  const line = result.line;
-  if (action.type !== "assistant:owner_action" || !action.view || !line) return [text("summary", clip(result.summary, 1000), tone)];
-  switch (line.kind) {
-    case "declined":
-      return [text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.declined"), tone)];
-    case "unknown":
-      return [text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.unknown"), tone)];
-    case "failed":
-      return [text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.failed", { error: param(clip(line.error, 900)) }), tone)];
-    case "moveStarted":
-      return [
-        text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.moveStarted", { agent: param(line.agent), to: param(line.to) }), tone),
-        line.arrivalAt ? {
-          id: "arrival",
-          node: { type: "Stack", props: { direction: "row", wrap: true } },
-          children: [text("arrivalLabel", actionCardMsg("actionCard.result.assistantOwnerAction.arrivesBy"), "muted"), { id: "arrivalAt", node: { type: "RelativeTime", props: { at: line.arrivalAt } } }],
-        } : null,
-      ];
-  }
-}
-
-export const ASSISTANT_OWNER_ACTION_FORM_ID = "decision";
-export const ASSISTANT_OWNER_ACTION_DECISION_FIELD = "decision";
-
-/** Confirm or Decline with no default; the submit button says which (submitLabels). All English on a card without a `view`. */
-export function buildAssistantOwnerActionForms(action: AssistantOwnerActionCardAction): Record<string, ActionCardSpecForm> {
-  return assistantOwnerActionLanguage(action, {
-    [ASSISTANT_OWNER_ACTION_FORM_ID]: {
-      title: actionCardMsg("actionCard.assistantOwnerAction.form.title"),
-      submitLabel: actionCardMsg("actionCard.assistantOwnerAction.form.submit"),
-      submitLabels: {
-        field: ASSISTANT_OWNER_ACTION_DECISION_FIELD,
-        labels: {
-          confirm: actionCardMsg("actionCard.assistantOwnerAction.form.confirm"),
-          decline: actionCardMsg("actionCard.assistantOwnerAction.form.decline"),
-        },
-      },
-      description: actionCardMsg("actionCard.assistantOwnerAction.form.description"),
-      fields: [{
-        type: "Select",
-        name: ASSISTANT_OWNER_ACTION_DECISION_FIELD,
-        label: actionCardMsg("actionCard.assistantOwnerAction.form.decision"),
-        required: true,
-        options: [
-          { value: "confirm", label: actionCardMsg("actionCard.assistantOwnerAction.form.confirm") },
-          { value: "decline", label: actionCardMsg("actionCard.assistantOwnerAction.form.decline") },
-        ],
-      }],
-    },
-  });
-}
-
-/**
  * The decision form: Approve or Deny with no default, so nothing is decided
  * until the person picks one; the submit button says what pressing does
  * (submitLabels). The server checks the decider again when it arrives.
@@ -939,10 +942,11 @@ function agentCallApprovalResult(result: Extract<ActionCardResult, { kind: "agen
 // answered card has neither: the person can no longer open the form, so it
 // carries none (the answers are in its result), and a withdrawn or expired
 // card is never rebuilt (the server changes only its state). Element counts:
-// at most 12 in the body (root, the properties column with For and 4
-// questions, the reason column and the actions row), 9 in the result (root, a
-// question and an answer row per question). The size bounds are
-// QUESTION_ASK_LIMITS'.
+// at most 16 in the body (root, the properties column with For and 4
+// questions, each with its description, the reason column and the actions
+// row); in the result the root holds the record line and a column per
+// question (its text, its description, and a line or two of what was
+// answered). The size bounds are QUESTION_ASK_LIMITS'.
 
 /** Unpaired surrogates, which JSON writes as 6-byte escapes: dropped from the answers a card shows. */
 const LONE_SURROGATES = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
@@ -966,26 +970,56 @@ const questionLabel = (count: number, index: number): ActionCardSpecMsg =>
   count === 1 ? actionCardMsg("actionCard.question.question") : actionCardMsg("actionCard.question.questionN", { n: index + 1 });
 
 /**
- * A question's element id on the card: `q` its row in the body (the web drops
- * it when it asks the question inline, QuestionInlineForm), `a` its answer in
- * the result.
+ * A question's element id on the card: `q` its row in the body and `d` its
+ * description under it (the web drops both when it asks the question inline,
+ * QuestionInlineForm, which draws them itself), `a` its answer in the result.
  */
-export const questionElementId = (prefix: "q" | "a", id: string) => `${prefix}_${id}`;
+export const questionElementId = (prefix: "q" | "d" | "a", id: string) => `${prefix}_${id}`;
+
+/**
+ * A question's description on the card (questions.md, B · The card): what the
+ * person is asked to know, or approve, is part of the question, so the card
+ * shows it before anyone answers, not only the form it opens, and keeps it
+ * with the answer: an approval's record says what was approved
+ * (#proj-raft-ui:#341). Plain text in full, wrapping, as quiet as a note.
+ * None without one.
+ */
+function questionDescription(question: QuestionAskQuestion): Part | null {
+  const description = question.description?.trim();
+  return description ? text(questionElementId("d", question.id), clip(description, QUESTION_ASK_LIMITS.description), "muted") : null;
+}
+
+/**
+ * The card's title is the question itself (questions.md, B · The card): one
+ * question, its text; several, "Scout has 3 questions" (a card prepared
+ * without the agent's id: the older Answer Questions).
+ */
+function questionAskTitle(action: QuestionAskAction, ctx: ActionCardSpecBuildContext): ActionCardSpecMsg {
+  const count = action.questions.length;
+  const only = count === 1 ? action.questions[0]!.text.trim() : "";
+  if (only) return actionCardRawText(clip(only, ACTION_CARD_RAW_TEXT_MAX_LENGTH));
+  if (ctx.requesterAgentId) return actionCardPluralMsg("actionCard.question.titleMany", "count", count, { agent: entityParam("agent", ctx.requesterAgentId, ctx.names) });
+  return actionCardPluralMsg("actionCard.question.title", "count", count);
+}
 
 function questionAsk(action: QuestionAskAction, ctx: ActionCardSpecBuildContext): Built {
   const count = action.questions.length;
-  // Answered: the result pairs each question with its answer (spec §2.4), so the body no longer lists them.
+  // Answered: the result says what each was answered (spec §2.4), so the body no longer lists them (several: the
+  // result keeps each one's text and description; one: the title and its description stay).
   const answered = ctx.result?.kind === "question-answers";
   return {
     icon: "message",
-    title: actionCardPluralMsg("actionCard.question.title", "count", count),
+    title: questionAskTitle(action, ctx),
     body: [
+      // One question is the title already: its description comes first, right under it, answered or not.
+      count !== 1 ? null : questionDescription(action.questions[0]!),
       group("properties", [
         ...questionForField(action, ctx.names),
-        ...(answered ? [] : action.questions.map((question, index): Part => ({
+        // Several: each question's row, its description under it.
+        ...(answered || count === 1 ? [] : action.questions.flatMap((question, index): MaybePart[] => [{
           id: questionElementId("q", question.id),
           node: { type: "Field", props: { label: questionLabel(count, index), value: clip(question.text, 2000) } },
-        }))),
+        }, questionDescription(question)])),
       ]),
       ...reasonParts(action.reason),
       // Answered: nothing left to press, and no form for a button to open (buildQuestionAskForms).
@@ -1072,38 +1106,76 @@ export function buildQuestionAskForms(action: QuestionAskAction, ctx: ActionCard
   };
 }
 
-/** One answer as the card shows it: option labels, the person's own text marked as theirs, the text, or No answer. */
-function questionAnswerValue(question: QuestionAskQuestion | undefined, answer: ActionCardQuestionAnswer | undefined): { value: string | ActionCardSpecMsg; muted?: boolean } {
-  if (!answer || answer.kind === "skipped") return { value: actionCardMsg("actionCard.question.skipped"), muted: true };
-  // The card shows each answer cut to QUESTION_ASK_LIMITS.shownAnswer, as plain one-line text (no control
-  // character, which JSON would escape to 6 bytes), so it fits 24 KiB once answered whatever was answered;
-  // the whole answer is in metadata.result and the reply to the agent. Options and Other share the length.
-  const shown = (text: string, max: number = QUESTION_ASK_LIMITS.shownAnswer) => plainActionCardText(text.replace(LONE_SURROGATES, ""), max) || "…";
-  if (answer.kind === "text") return answer.text.trim() ? { value: shown(answer.text) } : { value: actionCardMsg("actionCard.question.skipped"), muted: true };
+/** Id of the answered card's record line, the first item of its result (QUESTION_ANSWER_SUMMARY_ID). */
+export const QUESTION_ANSWER_SUMMARY_ID = "summary";
+
+/**
+ * One answer as the card tells it, in Raft's words around the person's
+ * (questions.md, Rules: answering replaces the question): "Ava answered
+ * {options}" for chosen options, "Ava wrote: {text}" for their own words (a
+ * text answer, or Other…), both when they chose and wrote, "Ava didn't answer"
+ * for a skipped one. Each answer is cut to QUESTION_ASK_LIMITS.shownAnswer, as
+ * plain one-line text (no control character, which JSON would escape to 6
+ * bytes), so the card fits 24 KiB once answered whatever was answered; the
+ * whole answer is in metadata.result and the reply to the agent.
+ */
+function questionAnswerLines(question: QuestionAskQuestion | undefined, answer: ActionCardQuestionAnswer | undefined, user: ActionCardSpecMsgParam): { choices?: string; lines: ActionCardSpecMsg[] } {
+  const shown = (text: string) => plainActionCardText(text.replace(LONE_SURROGATES, ""), QUESTION_ASK_LIMITS.shownAnswer) || "…";
+  const skipped = { lines: [actionCardMsg("actionCard.question.skippedLine", { user })] };
+  if (!answer || answer.kind === "skipped") return skipped;
+  const wrote = (text: string) => actionCardMsg("actionCard.question.wroteLine", { user, text: shown(text) });
+  if (answer.kind === "text") return answer.text.trim() ? { lines: [wrote(answer.text)] } : skipped;
   const labelOf = (value: string) => question?.options?.find((option) => option.value === value)?.label ?? value;
-  const choices = answer.selected.map(labelOf).join(", ");
+  const labels = answer.selected.map(labelOf).join(", ");
+  const choices = labels ? shown(labels) : undefined;
   const own = answer.other?.trim() ? answer.other : undefined;
-  if (own === undefined) return choices ? { value: shown(choices) } : { value: actionCardMsg("actionCard.question.skipped"), muted: true };
-  const half = Math.floor(QUESTION_ASK_LIMITS.shownAnswer / 2);
-  return choices
-    ? { value: actionCardMsg("actionCard.question.choicesAndOwnAnswer", { choices: shown(choices, half), text: shown(own, half) }) }
-    : { value: actionCardMsg("actionCard.question.ownAnswer", { text: shown(own) }) };
+  const lines = [
+    ...(choices ? [actionCardMsg("actionCard.question.answeredLine", { user, answer: choices })] : []),
+    ...(own !== undefined ? [wrote(own)] : []),
+  ];
+  return lines.length > 0 ? { ...(choices ? { choices } : {}), lines } : skipped;
 }
 
 /**
- * Each question, then its answer (spec §2.4: in pairs; a client folds all but
- * the first three). At most 4 questions: 8 rows, within a Stack's 12.
+ * The answered card's result (spec §2.4): first its record line, `summary`,
+ * which a client shows on the folded card (cards-in-messages.md, The record
+ * line), then for each question its text and description (on a card of
+ * several; one question is the title, its description the body's first row)
+ * and what was answered, a line each. The record line is the
+ * first question's line; with several, the first answer and how many more
+ * were answered ("Ava answered Tue 10:00 +2"). One question's record line is
+ * its first line, its other line (what the person wrote besides) after it;
+ * the lines of each of several questions are a Stack of their own (a Stack
+ * holds at most 12 children).
  */
-function questionAnswersResult(action: StoredActionCardAction, result: Extract<ActionCardResult, { kind: "question-answers" }>): MaybePart[] {
+function questionAnswersResult(action: StoredActionCardAction, result: Extract<ActionCardResult, { kind: "question-answers" }>, names: ActionCardSpecNames | undefined): MaybePart[] {
   if (action.type !== "question:ask") return [];
   const count = action.questions.length;
-  return action.questions.flatMap((question, index): Part[] => {
-    const shown = questionAnswerValue(question, Object.hasOwn(result.answers, question.id) ? result.answers[question.id] : undefined);
-    return [
-      { id: questionElementId("q", question.id), node: { type: "Field", props: { label: questionLabel(count, index), value: clip(question.text, 2000) } } },
-      { id: questionElementId("a", question.id), node: { type: "Field", props: { label: actionCardMsg("actionCard.question.answerLabel"), value: shown.value, ...(shown.muted ? { muted: true } : {}) } } },
-    ];
+  const user = entityParam("user", result.answeredBy.userId, names);
+  const told = action.questions.map((question) => {
+    const lines = questionAnswerLines(question, Object.hasOwn(result.answers, question.id) ? result.answers[question.id] : undefined, user);
+    // Answered as its lines say: a blank text answer reads "didn't answer", and counts as none.
+    return { question, answered: lines.lines[0]!.key !== "actionCard.question.skippedLine", ...lines };
   });
+  const first = told.find((each) => each.answered) ?? told[0]!;
+  const more = told.filter((each) => each.answered).length - 1;
+  const summary = more > 0
+    ? actionCardMsg("actionCard.question.answeredMore", { user, answer: first.choices ?? (first.lines[0]!.params?.text as string | undefined) ?? "…", count: more })
+    : first.lines[0]!;
+  // "-" is in no question id, so a line's id never repeats another question's.
+  const lineParts = (question: QuestionAskQuestion, lines: ActionCardSpecMsg[]) => lines.map((line, index) => text(`${questionElementId("a", question.id)}-${index}`, line));
+  // One question: the record line is its first line, so the rest follow it in the root, and a client that draws the
+  // whole result reads each answer once. (A column of one Text would read as an older card's reason, storedReasonHint.)
+  if (count === 1) return [text(QUESTION_ANSWER_SUMMARY_ID, summary), ...lineParts(told[0]!.question, told[0]!.lines).slice(1)];
+  return [
+    text(QUESTION_ANSWER_SUMMARY_ID, summary),
+    ...told.map(({ question, lines }) => group(questionElementId("a", question.id), [
+      { id: questionElementId("q", question.id), node: { type: "Text", props: { text: clip(question.text, 2000), tone: "default", mono: false } } },
+      // What was asked, with what was answered: an approval's record says what was approved.
+      questionDescription(question),
+      ...lineParts(question, lines),
+    ])),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,8 +1283,8 @@ function orderings<T>(items: readonly T[], size: number): T[][] {
  * every choice of options in every order, alone and with Other, up to what
  * it takes. The person's own text is QUESTION_ASK_LIMITS.shownAnswer 4-byte
  * characters (the card shows no more; it cleans what JSON would escape), and
- * the options shown are cut as the card cuts them, so comparing what
- * questionAnswerValue shows is exact.
+ * the options shown are cut as the card cuts them, so comparing the lines
+ * questionAnswerLines writes is exact.
  */
 function worstAnswer(question: QuestionAskQuestion): ActionCardQuestionAnswer {
   const own = WORST_CHAR.repeat(QUESTION_ASK_LIMITS.shownAnswer);
@@ -1236,7 +1308,7 @@ function worstAnswer(question: QuestionAskQuestion): ActionCardQuestionAnswer {
   let worst = candidates[0]!;
   let most = -1;
   for (const candidate of candidates) {
-    const bytes = utf8Bytes(questionAnswerValue(question, candidate));
+    const bytes = utf8Bytes(questionAnswerLines(question, candidate, "").lines);
     if (bytes > most) { most = bytes; worst = candidate; }
   }
   return worst;
@@ -1256,7 +1328,8 @@ export function measureQuestionCard(action: QuestionAskAction, ctx: ActionCardSp
   const agentId = ctx.requesterAgentId ?? WORST_ID;
   const longName = WORST_CHAR.repeat(80);
   const worstNames: ActionCardSpecNames = { agents: { [agentId.toLowerCase()]: longName } };
-  if (action.addressee?.kind === "user") worstNames.users = { [action.addressee.userId.toLowerCase()]: longName };
+  // The person asked, and who answered (the answered state names them on every line).
+  worstNames.users = { [WORST_ID]: longName, ...(action.addressee?.kind === "user" ? { [action.addressee.userId.toLowerCase()]: longName } : {}) };
   const base: ActionCardSpecBuildContext = { ...ctx, requesterAgentId: agentId, names: worstNames, result: null };
   let valid = true;
   const measure = (result: ActionCardResult | null): { bytes: number; card: ActionCardSpecCard | null } => {
@@ -1284,10 +1357,12 @@ export function measureQuestionCard(action: QuestionAskAction, ctx: ActionCardSp
   const own = (card: ActionCardSpecCard | null, id: string) => {
     if (!card) return 0;
     const form = card.forms?.[QUESTION_ASK_FORM_ID];
+    const answer = questionElementId("a", id);
     const parts = [
       card.spec.elements[questionElementId("q", id)],
-      card.result?.elements[questionElementId("q", id)],
-      card.result?.elements[questionElementId("a", id)],
+      card.spec.elements[questionElementId("d", id)],
+      // Its text, description and what was answered, once answered: the Stack of its own and the rows in it.
+      ...Object.entries(card.result?.elements ?? {}).filter(([key]) => key === answer || key.startsWith(`${answer}-`) || key === questionElementId("q", id) || key === questionElementId("d", id)).map(([, node]) => node),
       form?.fields.find((field) => field.name === id),
       form?.steps?.find((step) => step.fields.includes(id)),
     ];
@@ -1308,7 +1383,8 @@ export function measureQuestionCard(action: QuestionAskAction, ctx: ActionCardSp
  * each entity is an EntityRef, so each viewer's client names what it can see,
  * and its fallback is what the server named it for everyone in the
  * conversation (`ctx.names`). Who prepared it and for whom, a notice when it
- * changed since it was prepared or the last try was refused (its code only),
+ * changed since it was prepared or the last try was refused (its code, and
+ * the route's sentence as plain text when the refusal kept one),
  * the template's fields, the agent's note as raw text under Reason, and the
  * decision form's button with the template's verb.
  */
@@ -1330,7 +1406,9 @@ function preparedRequest(action: PreparedRequestAction, ctx: ActionCardSpecBuild
         person: entityRef("user", action.addressee.userId, names, action.addressee.handle) ?? param(action.addressee.handle),
       }), "muted") : null,
       action.changedAt ? notice("changed", actionCardMsg("actionCard.preparedRequest.changed"), "warning") : null,
-      action.refusal ? notice("refused", actionCardMsg("actionCard.preparedRequest.refused", { code: param(action.refusal.code) }), "warning") : null,
+      action.refusal ? notice("refused", action.refusal.message
+        ? actionCardMsg("actionCard.preparedRequest.refusedWithReason", { code: param(action.refusal.code), reason: param(action.refusal.message) })
+        : actionCardMsg("actionCard.preparedRequest.refused", { code: param(action.refusal.code) }), "warning") : null,
       group("properties", action.display.fields.map((shown, index) => ({
         id: `field${index}`,
         node: { type: "Field", props: { label: actionCardMsg(shown.label as ActionCardMessageKey), value: fieldValue(action.summaryModel[shown.value]!) } },
@@ -1341,14 +1419,61 @@ function preparedRequest(action: PreparedRequestAction, ctx: ActionCardSpecBuild
   };
 }
 
+/** A plan step's line label: its number and where it stands (a failed step's code is the frame's refusal notice). */
+function planStepLabel(step: PreparedRequestPlanStep, number: number): ActionCardSpecMsg {
+  const n = param(String(number));
+  switch (step.status) {
+    case "ran": return actionCardMsg("actionCard.preparedRequest.plan.step.ran", { number: n });
+    case "failed": return actionCardMsg("actionCard.preparedRequest.plan.step.failed", { number: n });
+    case "skipped": return actionCardMsg("actionCard.preparedRequest.plan.step.skipped", { number: n });
+    default: return actionCardMsg("actionCard.preparedRequest.plan.step.pending", { number: n });
+  }
+}
+
+/**
+ * A `request:prepare` plan card (RFC 085 §9): the frame of a request card
+ * (who prepared it and for whom, a changed or refused notice, the note under
+ * Reason, the decision button), and each step on its own line, in the order
+ * they run: its number and state as the label, and its summary as the server
+ * froze it (`shown`: the step's own template, with the names everyone in the
+ * conversation may see). One element a step, so the most steps a plan takes
+ * fit the card's element budget.
+ */
+function preparedRequestPlan(action: PreparedRequestPlanAction, ctx: ActionCardSpecBuildContext): Built {
+  const names = ctx.names;
+  return {
+    icon: "shield",
+    title: actionCardMsg("actionCard.preparedRequest.plan.title", { count: param(String(action.plan.steps.length)) }),
+    body: [
+      ctx.requesterAgentId ? text("preparedFor", actionCardMsg("actionCard.preparedRequest.preparedFor", {
+        agent: entityParam("agent", ctx.requesterAgentId, names),
+        person: entityRef("user", action.addressee.userId, names, action.addressee.handle) ?? param(action.addressee.handle),
+      }), "muted") : null,
+      action.changedAt ? notice("changed", actionCardMsg("actionCard.preparedRequest.changed"), "warning") : null,
+      action.refusal ? notice("refused", action.refusal.message
+        ? actionCardMsg("actionCard.preparedRequest.refusedWithReason", { code: param(action.refusal.code), reason: param(action.refusal.message) })
+        : actionCardMsg("actionCard.preparedRequest.refused", { code: param(action.refusal.code) }), "warning") : null,
+      group("steps", action.plan.steps.map((step, index) => ({
+        id: `step${index + 1}`,
+        node: { type: "Field", props: { label: planStepLabel(step, index + 1), value: clip(step.shown, 2000) } },
+      }))),
+      ...reasonParts(action.note),
+      button("decide", "actionCard.preparedRequest.plan.verb", { kind: "execute" }),
+    ],
+  };
+}
+
 /**
  * The decision form of a `request:prepare` card, keyed by the digest the card
  * shows (preparedRequestFormId): Confirm (the template's verb) or Decline,
- * with no default. Its frame copy is the owner-action card's, which says the
- * same: confirming runs it now, as you; declining runs nothing.
+ * with no default. Its frame copy (the `actionCard.assistantOwnerAction.form.*`
+ * keys, named for the removed personal assistant's card that first used them;
+ * the names stay, as the text is this card's now) says confirming runs it now, as you;
+ * declining runs nothing. A plan card's
+ * confirm runs every step still to run, in order.
  */
-export function buildPreparedRequestForms(action: PreparedRequestAction): Record<string, ActionCardSpecForm> {
-  const verb = actionCardMsg(action.display.verb as ActionCardMessageKey);
+export function buildPreparedRequestForms(action: PreparedRequestStoredAction): Record<string, ActionCardSpecForm> {
+  const verb = actionCardMsg(isPreparedRequestPlan(action) ? "actionCard.preparedRequest.plan.verb" : action.display.verb as ActionCardMessageKey);
   const decline = actionCardMsg("actionCard.assistantOwnerAction.form.decline");
   return {
     [preparedRequestFormId(action.digest)]: {
@@ -1371,7 +1496,9 @@ function buildBody(action: StoredActionCardAction, ctx: ActionCardSpecBuildConte
   switch (action.type) {
     case "channel:create": return channelCreate(action, ctx.names);
     case "agent:create": return agentCreate(action, ctx.names);
+    case "agent:create_external": return agentCreateExternal(action, ctx);
     case "agent:migrate": return agentMigrate(action, ctx);
+    case "agent:migrate_batch": return agentMigrateBatch(action, ctx);
     case "channel:add_member": return channelAddMember(action, ctx.names, ctx.result);
     case "channel:invite_external": return channelInviteExternal(action, ctx.names);
     case "integration:approve_agent_login": return approveAgentLogin(action);
@@ -1384,9 +1511,8 @@ function buildBody(action: StoredActionCardAction, ctx: ActionCardSpecBuildConte
     case "plan:upgrade": return planUpgrade(action, ctx.serverName ?? "");
     case "seats:add": return seatsAdd(action, ctx);
     case "agent:approve_call": return agentApproveCall(action);
-    case "assistant:owner_action": return assistantOwnerAction(action);
     case "question:ask": return questionAsk(action, ctx);
-    case "request:prepare": return preparedRequest(action, ctx);
+    case "request:prepare": return isPreparedRequestPlan(action) ? preparedRequestPlan(action, ctx) : preparedRequest(action, ctx);
     default: {
       const unknown: never = action;
       throw new Error(`No action-card.v1 builder for ${(unknown as { type?: unknown }).type}`);
@@ -1418,7 +1544,7 @@ const membersListChanged = (action: StoredActionCardAction, result: Extract<Acti
  * shows under "Committed by". Its buttons navigate, to an entity, or open the
  * feedback ticket (a result intent).
  */
-function resultParts(action: StoredActionCardAction, result: ActionCardResult, names: ActionCardSpecNames | undefined): MaybePart[] | null {
+function resultParts(action: StoredActionCardAction, result: ActionCardResult, names: ActionCardSpecNames | undefined, requesterAgentId?: string): MaybePart[] | null {
   switch (result.kind) {
     case "channel": {
       const channel = entityRef("channel", result.id, names, result.name);
@@ -1438,6 +1564,43 @@ function resultParts(action: StoredActionCardAction, result: ActionCardResult, n
         }])]
         : [field("agent", "actionCard.field.agent", result.name)];
     }
+    case "external-agent": {
+      // The agent made (a link to its page, where its connection state is), the channels it joined, and where its
+      // login stands; never "connected": the agent page says that.
+      const agent = entityRef("agent", result.id, names, result.name);
+      const proposer = action.type === "agent:create_external" && requesterAgentId ? entityParam("agent", requesterAgentId, names) : param("Agent");
+      // A refused claim on a login still waiting: why the handoff failed (Tenny, #raft-architecture:#64 55b650be).
+      const refusal = result.login === "waiting" ? result.loginRefusal?.code : undefined;
+      const refusedLoginKey = refusal && Object.hasOwn(EXTERNAL_AGENT_LOGIN_REFUSED_KEYS, refusal)
+        ? EXTERNAL_AGENT_LOGIN_REFUSED_KEYS[refusal as ExternalAgentLoginCardRefusal] : undefined;
+      const login = result.runBy === "human" ? actionCardMsg("actionCard.createExternalAgent.login.human")
+        : result.login === "claimed" ? actionCardMsg("actionCard.createExternalAgent.login.claimed", { agent: proposer })
+          : result.login === "cancelled" ? actionCardMsg("actionCard.createExternalAgent.login.cancelled")
+            : result.login === "expired" ? actionCardMsg("actionCard.createExternalAgent.login.expired", { agent: proposer })
+              : refusedLoginKey ? actionCardMsg(refusedLoginKey, { agent: proposer })
+                : actionCardMsg("actionCard.createExternalAgent.login.waiting", { agent: proposer });
+      const resultButtons: Part[] = [];
+      if (agent) {
+        resultButtons.push({
+          id: "openAgent",
+          node: { type: "Button", props: { label: actionCardMsg("actionCard.result.openAgent"), emphasis: "secondary", action: { kind: "navigate", target: { kind: "agent", id: agent.id } } } },
+        });
+      }
+      // Only while the login waits (Tenny, #raft-architecture:#63 cd557273): the server, not the client by card type,
+      // draws the way to stop it; who may press it is the server's to decide (schemaVersion 14).
+      if (result.runBy === "proposer" && result.login === "waiting") {
+        resultButtons.push({
+          id: "cancelLogin",
+          node: { type: "Button", props: { label: actionCardMsg("actionCard.createExternalAgent.cancelLogin"), emphasis: "secondary", action: { kind: "open", intent: "cancel_external_agent_login" } } },
+        });
+      }
+      return [
+        agent ? field("agent", "actionCard.field.agent", [agent]) : field("agent", "actionCard.field.agent", result.name),
+        ...entityFields("channels", "actionCard.field.joinsChannels", "channel", result.channelIds, names),
+        text("login", login, result.login === "cancelled" || result.login === "expired" || refusedLoginKey ? "warning" : "muted"),
+        resultButtons.length > 0 ? actions(resultButtons) : null,
+      ];
+    }
     case "agent-migration":
       // Done when the move started: where to, and that its progress is on the
       // Agent's page (the Agent's reference is the link there).
@@ -1445,6 +1608,14 @@ function resultParts(action: StoredActionCardAction, result: ActionCardResult, n
         agent: entityParam("agent", result.agentId, names),
         to: entityParam("computer", result.targetMachineId, names),
       }))];
+    case "agent-migration-batch":
+      // The moves' states are in the body (agentMigrateBatch); here, where the batch stands.
+      return [text("summary", actionCardMsg(
+        result.state === "running" ? "actionCard.migrateAgentBatch.result.running"
+          : result.state === "completed" ? "actionCard.migrateAgentBatch.result.completed"
+            : result.state === "cancelled" ? "actionCard.migrateAgentBatch.result.cancelled"
+              : "actionCard.migrateAgentBatch.result.stoppedOnFailure",
+      ), result.state === "stopped_on_failure" ? "warning" : "default")];
     case "external-invites":
       // Done: the frame's "Committed by" line says who and when, and this the
       // card's own count; nothing per address and no server, in the same
@@ -1458,6 +1629,11 @@ function resultParts(action: StoredActionCardAction, result: ActionCardResult, n
       return membersListChanged(action, result) ? [text("changed", actionCardMsg("actionCard.result.changedBeforeAdding"), "muted")] : null;
     }
     case "mcp-connection":
+      // A card asking one person (acct-10): the channel sees only that it was answered, never whether
+      // an account was given (Tenny, #wg-apps-ux:#49). The agent and its owner hear the answer.
+      if (action.type === "integration:connect_mcp" && action.addressee) {
+        return [text("summary", actionCardMsg("actionCard.result.mcpAccountRequestAnswered"), "muted")];
+      }
       // Whom access was granted to. The result holds the App's and the Agent's
       // ids only, never the Connection or its name: the card is read by the
       // whole channel and the Connection is withheld from some of them
@@ -1481,15 +1657,20 @@ function resultParts(action: StoredActionCardAction, result: ActionCardResult, n
     case "agent-call-approval":
       return agentCallApprovalResult(result);
     case "question-answers":
-      return questionAnswersResult(action, result);
-    case "assistant-owner-action":
-      return assistantOwnerActionResult(action, result);
+      return questionAnswersResult(action, result, names);
     case "prepared-request":
       // Done: the frame's "Committed by" says it. Otherwise how it ended, never the route's answer.
       switch (result.outcome) {
-        case "success": return null;
+        // Done, but a stop that found nothing running says so (the card stays done, not an error).
+        case "success": return result.note === "not_running" ? [text("summary", actionCardMsg("actionCard.result.preparedRequest.notRunning"))] : null;
         case "unknown": return [text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.unknown"), "warning")];
-        case "declined": return [text("summary", actionCardMsg("actionCard.result.assistantOwnerAction.declined"))];
+        // Who declined, named as the card names its person (the badge already says Declined; Kirby, #proj-apps:#67).
+        case "declined": {
+          if (!result.decidedByUserId) return [text("summary", actionCardMsg("actionCard.result.preparedRequest.nothingChanged"))];
+          const known = action.type === "request:prepare" && action.addressee.userId === result.decidedByUserId ? action.addressee.handle : undefined;
+          const person = entityRef("user", result.decidedByUserId, names, known) ?? (known ? param(known) : entityParam("user", result.decidedByUserId, names));
+          return [text("summary", actionCardMsg("actionCard.result.preparedRequest.declinedBy", { person }))];
+        }
         case "changed_since_prepared": return [text("summary", actionCardMsg("actionCard.preparedRequest.changedUnavailable"), "warning")];
       }
       return null;
@@ -1519,11 +1700,13 @@ function resultNames(result: ActionCardResult | null | undefined): ActionCardSpe
   if (!result) return {};
   switch (result.kind) {
     case "channel": return { channels: { [result.id.toLowerCase()]: result.name } };
-    case "agent": return { agents: { [result.id.toLowerCase()]: result.name } };
+    case "agent":
+    case "external-agent": return { agents: { [result.id.toLowerCase()]: result.name } };
     case "channel-members": return { channels: { [result.channelId.toLowerCase()]: result.channelName } };
     case "agent-integration-login":
     case "marketplace-app-installation": return { agents: { [result.agentId.toLowerCase()]: result.agentName } };
     case "integration-app-owner-recovery": return { agents: { [result.ownerAgentId.toLowerCase()]: result.ownerAgentName } };
+    case "question-answers": return { users: { [result.answeredBy.userId.toLowerCase()]: result.answeredBy.handle } };
     default: return {};
   }
 }
@@ -1539,6 +1722,14 @@ export function mergeActionCardSpecNames(base: ActionCardSpecNames | undefined, 
   return merged;
 }
 
+const EXTERNAL_AGENT_LOGIN_REFUSED_KEYS = {
+  feature_disabled: "actionCard.createExternalAgent.login.refused.featureDisabled",
+  proposer_not_on_server: "actionCard.createExternalAgent.login.refused.proposerNotOnServer",
+  agent_deleted: "actionCard.createExternalAgent.login.refused.agentDeleted",
+  confirmer_lost_access: "actionCard.createExternalAgent.login.refused.confirmerLostAccess",
+  confirmer_signed_out: "actionCard.createExternalAgent.login.refused.confirmerSignedOut",
+} as const satisfies Record<ExternalAgentLoginCardRefusal, string>;
+
 /**
  * `presentation.card` for `action` as built, before the emit parse. Throws
  * only for a type it has no builder for; prefer buildParsedActionCardSpec.
@@ -1546,14 +1737,15 @@ export function mergeActionCardSpecNames(base: ActionCardSpecNames | undefined, 
 export function buildActionCardSpec(action: StoredActionCardAction, ctx: ActionCardSpecBuildContext = {}): ActionCardSpecCard {
   const names = mergeActionCardSpecNames(ctx.names, resultNames(ctx.result));
   const built = buildBody(action, { ...ctx, names });
-  const result = ctx.result ? resultParts(action, ctx.result, names) : null;
-  return {
+  const result = ctx.result ? resultParts(action, ctx.result, names, ctx.requesterAgentId) : null;
+  const card: ActionCardSpecCard = {
     catalog: "action-card.v1",
     icon: built.icon,
     title: built.title,
     spec: tree(built.body),
     ...(result ? { result: tree(result) } : {}),
   };
+  return PLAIN_CARD_CLOSE_BUTTON_ENABLED && isPlainEndableCardType(action.type) ? withPlainCardClose(card) : card;
 }
 
 export type ActionCardSpecBuildOutcome =
@@ -1594,7 +1786,7 @@ export function buildParsedActionCardSpec(
 /** The App a stored connect card's title names: nothing else on the card keeps it. */
 function storedMcpApp(card: unknown): string | undefined {
   const title = typeof card === "object" && card !== null ? (card as { title?: Partial<ActionCardSpecMsg> }).title : undefined;
-  const app = title?.key === CONNECT_MCP_TITLE ? title.params?.app : undefined;
+  const app = title?.key === CONNECT_MCP_TITLE || title?.key === MCP_ACCOUNT_REQUEST_TITLE ? title.params?.app : undefined;
   return typeof app === "string" ? app : undefined;
 }
 

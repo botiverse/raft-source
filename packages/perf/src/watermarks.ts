@@ -8,11 +8,16 @@
  * Pure, pinned by watermarks.test.ts.
  */
 
-import { BROWSER_WHERES, type BrowserWhere } from "./browser";
+import type { BrowserWhere } from "./browser";
 import { type Cohort, type CohortDifference, type CohortExpectation, compareCohorts } from "./cohort";
 
+// Kept local (not runtime-imported from ./browser) so `raft-perf check` and
+// `raft-perf desktop-startup` never eagerly load Playwright at startup.
+const BROWSER_WHERES: readonly BrowserWhere[] = ["local", "browser-run"];
+
 export interface Watermark {
-  max: number;
+  max?: number;
+  min?: number;
   note?: string;
 }
 
@@ -29,8 +34,10 @@ export interface WatermarkFile {
 export interface Breach {
   metric: string;
   value: number;
-  max: number;
-  overBy: number;
+  max?: number;
+  overBy?: number;
+  min?: number;
+  underBy?: number;
 }
 
 export interface CheckResult {
@@ -78,27 +85,46 @@ function parseCohortExpectation(raw: unknown, source: string): CohortExpectation
     if (typeof c.documentIntercepted !== "boolean") throw new Error(`${source}: cohort.documentIntercepted must be a boolean`);
     out.documentIntercepted = c.documentIntercepted;
   }
-  for (const key of ["cpuSlowdown", "addedRttMs", "benchmarkMs", "connectRttMs"] as const) {
+  for (const key of ["cpuSlowdown", "addedRttMs", "benchmarkMs", "maxBenchmarkMs", "minBenchmarkMs", "connectRttMs"] as const) {
     if (c[key] !== undefined) {
       if (typeof c[key] !== "number" || !Number.isFinite(c[key] as number) || (c[key] as number) < 0) {
         throw new Error(`${source}: cohort.${key} must be a non-negative number`);
       }
+      if (key === "maxBenchmarkMs" && (c[key] as number) <= 0) {
+        throw new Error(`${source}: cohort.maxBenchmarkMs must be > 0`);
+      }
       out[key] = c[key] as number;
     }
+  }
+  if (out.minBenchmarkMs !== undefined && out.maxBenchmarkMs !== undefined && out.minBenchmarkMs > out.maxBenchmarkMs) {
+    throw new Error(`${source}: cohort.minBenchmarkMs (${out.minBenchmarkMs}) > cohort.maxBenchmarkMs (${out.maxBenchmarkMs})`);
   }
   if (Object.keys(out).length === 0) throw new Error(`${source}: "cohort" must name at least one constraint`);
   return out;
 }
 
-/** A watermark file read from disk: every mark needs a finite `max`, or the line would silently never be crossed. */
+/** A watermark file read from disk: every mark needs a finite `max` and/or `min`, or the line would silently never be crossed. */
 export function parseWatermarkFile(raw: unknown, source = "watermark file"): WatermarkFile {
   const file = raw as { runner?: unknown; cohort?: unknown; page?: unknown; marks?: unknown };
   if (!file || typeof file !== "object" || !file.marks || typeof file.marks !== "object" || Array.isArray(file.marks)) throw new Error(`${source}: no "marks" object`);
   const marks: Record<string, Watermark> = {};
   for (const [metric, mark] of Object.entries(file.marks as Record<string, unknown>)) {
-    const max = (mark as { max?: unknown } | null)?.max;
-    if (typeof max !== "number" || !Number.isFinite(max)) throw new Error(`${source}: "${metric}" needs a numeric "max" (got ${JSON.stringify(mark)})`);
-    marks[metric] = { max, ...(typeof (mark as { note?: unknown }).note === "string" ? { note: (mark as { note: string }).note } : {}) };
+    const obj = mark && typeof mark === "object" && !Array.isArray(mark) ? (mark as { max?: unknown; min?: unknown; note?: unknown }) : null;
+    const hasMax = obj !== null && obj.max !== undefined;
+    const hasMin = obj !== null && obj.min !== undefined;
+    const validMax = !hasMax || (typeof obj.max === "number" && Number.isFinite(obj.max));
+    const validMin = !hasMin || (typeof obj.min === "number" && Number.isFinite(obj.min));
+    if (!obj || (!hasMax && !hasMin) || !validMax || !validMin) {
+      throw new Error(`${source}: "${metric}" needs a numeric "max" or "min" (got ${JSON.stringify(mark)})`);
+    }
+    if (hasMax && hasMin && (obj.min as number) > (obj.max as number)) {
+      throw new Error(`${source}: "${metric}" has min (${String(obj.min)}) > max (${String(obj.max)})`);
+    }
+    marks[metric] = {
+      ...(hasMax ? { max: obj.max as number } : {}),
+      ...(hasMin ? { min: obj.min as number } : {}),
+      ...(typeof obj.note === "string" ? { note: obj.note } : {}),
+    };
   }
   let page: Record<string, string> | undefined;
   if (file.page !== undefined) {
@@ -181,7 +207,12 @@ export function checkWatermarks(
       continue;
     }
     checked++;
-    if (value > mark.max) breaches.push({ metric, value, max: mark.max, overBy: Math.round((value - mark.max) * 10) / 10 });
+    if (mark.max !== undefined && value > mark.max) {
+      breaches.push({ metric, value, max: mark.max, overBy: Math.round((value - mark.max) * 10) / 10 });
+    }
+    if (mark.min !== undefined && value < mark.min) {
+      breaches.push({ metric, value, min: mark.min, underBy: Math.round((mark.min - value) * 10) / 10 });
+    }
   }
   return { ok: breaches.length === 0 && missing.length === 0 && checked > 0, checked, breaches, missing, pageMatch, pageDiffers, ...cohortFields };
 }

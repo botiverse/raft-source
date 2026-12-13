@@ -191,7 +191,10 @@ test("agent-api: a revoked key answers 401 agent_credential_revoked, never agent
   assert.equal(revoked.status, 401);
   assert.equal(revoked.body.code, "agent_credential_revoked");
   assert.equal(unknown.body.code, "agent_credential_unknown");
-  assert.equal(revoked.body.error, unknown.body.error, "older clients get the same sentence for both");
+  // Old clients act on the sentence, so both name their cause and end with the same stop.
+  const stop = "Stop until this agent is restarted or re-linked by its owner: until then, do not run any Raft command or call this API; retrying will not help.";
+  assert.equal(revoked.body.error, `This agent's credential was revoked. ${stop}`);
+  assert.equal(unknown.body.error, `The server does not know this agent's credential. ${stop}`);
 });
 
 test("agent-api: a send with an expired key answers 401 agent_credential_expired and writes no message", async ({ app }) => {

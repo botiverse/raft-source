@@ -71,6 +71,14 @@ export function savedThreadRowsOverServed(saved: readonly InboxItem[], served: r
   return saved.map((row) => {
     const incoming = row.kind === "thread" ? servedThreads.get(row.threadChannelId) : undefined;
     if (row.kind !== "thread" || !incoming) return row;
+    // Delete for me (slock#18123): the answer's latest is not the saved one
+    // because this person hid it, on any device: its words and sender gone
+    // (`latestHiddenForMe`), or the message before it in its place at the
+    // same position. The saved words are the hidden message's: the answer's.
+    if (incoming.latestHiddenForMe === true || (
+      incoming.latestActivitySeq != null && incoming.latestActivitySeq === row.latestActivitySeq
+      && incoming.latestActivityMessageId !== row.latestActivityMessageId
+    )) return incoming;
     return {
       ...incoming,
       latestActivityPreview: row.latestActivityPreview,

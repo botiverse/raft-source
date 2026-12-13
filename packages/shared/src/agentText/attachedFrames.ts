@@ -4,7 +4,7 @@
  * This module is the one definition of that writing: the readers
  * (raftDeliveryParse.ts, the daemon's parseMessageChunks) read through it now,
  * and the writers (attachedFramesWrite.ts) print through the same constants,
- * behind one switch, RAFT_MESSAGE_FRAMES_WRITING, which is off.
+ * behind one switch, RAFT_MESSAGE_FRAMES_WRITING, which is on.
  *
  *   [target=#c msg=abcd1234 time=2026-11-27 11:39:29Z type=human frames=1] @bob: first body line
  *     │ last body line
@@ -33,11 +33,24 @@
  * Headers and sentences are recognised at column 0 only. A message's body
  * lines start `  │ ` (two spaces), so they are none of the three.
  *
+ * One more line form stands outside the frames, and in one place only:
+ * directly under the header line of a `type=system` message (or of an event
+ * of one of Raft's own system apps, `type=third_party_app`) that says
+ * `frames=1`, before its first frame, a line that starts `  ↳ ` (two spaces,
+ * U+21B3, one space: AGENT_RAFT_LINE_PREFIX, agentMessageText.ts) is the next
+ * line of Raft's own text for that message (agentText/systemParts.ts). It
+ * holds no break character, no `│`, no control and no bidi character
+ * (raftLineTextIsUnsafe). Anywhere else (in a body, in a frame, under another
+ * header, after a frame or a body line) the lead means nothing and the line
+ * is read as it always was (raftMessageHeaderTakesRaftLines).
+ *
  * Which writing a message is in is said by its header and by nothing else:
  * the closed field `frames=1` (raftMessageHeaderHasFrames). Under a header
  * with the field, the lines above are read as the message's frames. Under a
- * header without it nothing is: the message is today's writing, and a
- * `[raft …]` line under it is not attached to it.
+ * header without it nothing is: the message is in the writing from before
+ * the switch (these modules call it "today's writing": the description on
+ * the header line, the suffixes after the body), and a `[raft …]` line under
+ * it is not attached to it.
  *
  * The field is as trustworthy as column 0 is. Raft quotes every body line it
  * prints (`  │ `), so no sender's text starts a line; a context recorded
@@ -45,7 +58,10 @@
  * whole forged header, marked or not, has always read as a message.
  */
 
+import { formatHint, RAFT_HINTS } from "../agentOps/hint";
 import { NAME_REGEX } from "../nameRegex";
+import { RAFT_FRAME_BREAKS, RAFT_FRAME_GUTTER, RAFT_LINE_UNSAFE_CLASS, raftLineIsUnsafe, raftLineTextIsUnsafe, raftTextHoldsBreak } from "./raftLineText";
+import { isRaftSystemPartKey, RAFT_SYSTEM_PART_FRAME_OF, type RaftSystemPartKey } from "./systemParts";
 import { parseAgentTaskRef } from "./taskRef";
 
 /**
@@ -54,7 +70,7 @@ import { parseAgentTaskRef } from "./taskRef";
  * optional ` key=value` fields, then `] `. A line that starts like a header
  * but isn't one is not a message. Column 0 only.
  */
-export const RAFT_MESSAGE_HEADER_RE = /^\[target=\S+ msg=[0-9a-f]{8} time=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z type=(?:human|agent|system|third_party_app)(?: [^\]\n]*)?\] /;
+export const RAFT_MESSAGE_HEADER_RE = /^\[target=\S+ msg=[0-9a-f]{8} time=\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z type=(?<type>human|agent|system|third_party_app)(?: [^\]\n]*)?\] /;
 
 /** The header field that says a message is written with attached frames, and its one value. A writer prints it last. */
 export const RAFT_MESSAGE_FRAMES_FIELD = "frames";
@@ -85,28 +101,35 @@ export function raftMessageHeaderHasFrames(line: string): boolean {
 /**
  * The one switch of the writers: whether a message whose header
  * RAFT_MESSAGE_HEADER_RE reads is printed with attached frames and
- * `frames=1`. Off: every writer prints today's writing. Each writer takes it
- * as a parameter whose default is this constant, so nothing else (an
- * environment variable, a per-agent setting) selects the writing. It is
- * turned on only after every reader that can meet a newer writer's text is
- * released (the web View Context panel; daemons since computer-v1.0.58-rc.1
- * already read the marked header as a message).
+ * `frames=1`. It is on. Off, every writer prints the writing from before it
+ * ("today's writing" in these modules), which a message that cannot be
+ * framed still keeps. Each writer takes it as a parameter whose default is
+ * this constant, so nothing else (an environment variable, a per-agent
+ * setting) selects the writing. It was turned on only after every reader
+ * that can meet a newer writer's text was released (the web View Context
+ * panel; daemons since computer-v1.0.58-rc.1 already read the marked header
+ * as a message).
  */
-export const RAFT_MESSAGE_FRAMES_WRITING: boolean = false;
+export const RAFT_MESSAGE_FRAMES_WRITING: boolean = true;
 
-/** Every character a universal-newline reader breaks a line on (lean/RaftFrame `BREAKS`): a writer cuts content at each of them. */
-export const RAFT_FRAME_BREAKS: ReadonlySet<number> = new Set([0x0a, 0x0d, 0x0b, 0x0c, 0x1c, 0x1d, 0x1e, 0x85, 0x2028, 0x2029]);
+export { RAFT_FRAME_BREAKS, RAFT_FRAME_GUTTER, raftLineTextIsUnsafe, raftTextHoldsBreak };
 
-/** The first character of a content line, and the space a writer puts after it. */
-export const RAFT_FRAME_GUTTER = "│";
+/** The gutter and the space a writer puts after it: the start of a content line. */
 export const RAFT_FRAME_CONTENT_PREFIX = `${RAFT_FRAME_GUTTER} `;
 
-/** The break table and the gutter as the inside of a regex character class, built from the table so the two cannot drift. */
-const RAFT_LINE_UNSAFE_CLASS = [...RAFT_FRAME_BREAKS, RAFT_FRAME_GUTTER.codePointAt(0)!].map((code) => `\\u{${code.toString(16)}}`).join("");
-const RAFT_LINE_UNSAFE_RE = new RegExp(`[${RAFT_LINE_UNSAFE_CLASS}]`, "u");
-/** Whether a line holds a break character or the gutter: no line Raft writes does (lean/RaftFrame `lineSafe`), so a reader takes no header or sentence from one. */
-function raftLineIsUnsafe(line: string): boolean {
-  return RAFT_LINE_UNSAFE_RE.test(line);
+/**
+ * Whether the lines directly under this header line may be later lines of
+ * Raft's own text (`  ↳ `): the header says `frames=1` and `type=system`, or
+ * `frames=1` and `type=third_party_app` (an event of one of Raft's own system
+ * apps, printed from its marks: agentMessageText.ts formatAgentSystemAppEventLine;
+ * no other writer puts the lead under such a header, and a body's own lines
+ * stand behind the gutter). Under any other header the lead means nothing.
+ */
+export function raftMessageHeaderTakesRaftLines(line: string): boolean {
+  // The header's own `type=` field, as the header regex reads it (its named group): no other field's value is looked at.
+  if (!raftMessageHeaderHasFrames(line)) return false;
+  const type = RAFT_MESSAGE_HEADER_RE.exec(line)?.groups?.type;
+  return type === "system" || type === "third_party_app";
 }
 
 /** A text's lines, cut at every break character; no text is dropped (lean/RaftFrame `splitLines`). */
@@ -134,12 +157,12 @@ export function stripRaftFrameGutter(line: string): string | null {
 }
 
 /**
- * The kinds a writer prints, in the order it prints them under a message. The
- * first four are read for what they name (readRaftAttached). The rest (a
- * card's text, an edited task's current title and description, a Worker's
- * note, the reactions, an action card's state; #wg-ax:#101) are for the
- * agent: a reader keeps each with its message, content lines included, and
- * takes nothing from it. `card-status` is last because its `View:` sentence
+ * The kinds a writer prints, in the order it prints them under a message.
+ * Every one is read for what it says (RAFT_FRAME_READERS, one reader per
+ * kind): the first four for what they name, the rest (a card's text, an
+ * edited task's current title and description, a Worker's note, the
+ * reactions, an action card's state; #wg-ax:#101) for a person reading the
+ * context in View Context. `card-status` is last because its `View:` sentence
  * ends the run for a reader from before that sentence was one.
  */
 export const RAFT_FRAME_KINDS = {
@@ -155,6 +178,8 @@ export const RAFT_FRAME_KINDS = {
   reaction: "reaction",
   cardStatus: "card-status",
 } as const;
+
+export type RaftFrameKind = (typeof RAFT_FRAME_KINDS)[keyof typeof RAFT_FRAME_KINDS];
 
 /** A header value: no whitespace, `]` or `=`, no break character and no gutter (for a regex with the `u` flag). */
 export const RAFT_FRAME_VALUE_SOURCE = `[^\\s\\]=${RAFT_LINE_UNSAFE_CLASS}]+`;
@@ -246,7 +271,10 @@ const NAMED_EMOJI_RE = /^:[a-z0-9_+-]{1,32}:$/;
  * An emoji as a `reaction` frame names one: exactly one RGI emoji, or a
  * `:name:`. The Server accepts any 16 characters without whitespace as a
  * reaction (parseReactionEmoji), which is not a closed type, so the value is
- * tested here, when it is printed.
+ * tested here, when it is printed, and again when a reaction frame is read.
+ * A reader whose runtime knows fewer emoji than the writer's (an older
+ * browser, or one with no `v` flag) does not read that frame: it is counted
+ * with the frames not shown, never shown as something else.
  */
 export function isRaftFrameEmoji(value: string): boolean {
   return NAMED_EMOJI_RE.test(value) || (RGI_EMOJI_RE !== null && RGI_EMOJI_RE.test(value));
@@ -260,6 +288,33 @@ export function isRaftFrameTaskRef(value: string): boolean {
 /** A task under the message: `ref` a task ref, `assignee` a handle or null (isRaftFrameTaskRef, isRaftFrameHandle). */
 export type RaftAttachedTask = { ref: string; status: string; assignee: string | null };
 
+/**
+ * An edited task's current text (`[raft task-edit …]`, then `[raft title
+ * of=task-edit]` and `[raft description of=task-edit]`). `editor`: the handle
+ * the frame names, null when it names none (a writer names only a live
+ * account); `bySystem`: the frame says `editor_kind=system`. `title` and
+ * `description` are null when no such frame follows.
+ */
+export type RaftAttachedTaskEdit = {
+  ref: string;
+  revision: number | null;
+  editor: string | null;
+  bySystem: boolean;
+  /** `YYYY-MM-DDTHH:MM:SSZ` (RAFT_FRAME_TIME_RE). */
+  time: string | null;
+  title: string | null;
+  description: string | null;
+};
+
+/**
+ * One emoji's reactions (`[raft reaction emoji= count= reactors= more=]`).
+ * `emoji` is null when the frame printed `?` for it (what it was then stands
+ * in a `value` frame). `reactors` are the handles the frame names and no
+ * others; `more` counts the reactors it does not name, so `count` is always
+ * `reactors.length + more`.
+ */
+export type RaftAttachedReaction = { emoji: string | null; count: number; reactors: string[]; more: number };
+
 /** What the frames under one message say. */
 export type RaftAttached = {
   /** The sender's own description (`[raft about who=@x by=self]`), its lines joined. `who` is the handle of the message's sender. */
@@ -271,14 +326,201 @@ export type RaftAttached = {
   replyRef: string | null;
   /** `[raft value key=<name>]`: a value that could not stand in a header, as content. Free text under any key, checked against nothing: never a ref or a handle to act on. */
   values: Array<{ key: string; text: string }>;
-  /** The kinds of frames not read: a kind this build doesn't know, a known one without a field it needs or with a value outside its grammar, an `about` naming someone other than the sender, or a second `about`. */
+  /**
+   * `[raft value of=msg key=<key>]` with a key of the closed set
+   * (RAFT_SYSTEM_PART_KEYS): a value someone else wrote that stood in a
+   * system message's sentence (a task's title, a reason), in the order
+   * printed. `n`: which one, when the frame says (`n=<int>`: the key stands
+   * more than once); null otherwise. Free text, as every value is. A
+   * `of=msg` value under any other key is not one of these: it stays in
+   * `values`, read as nothing in particular.
+   */
+  quoted: Array<{ key: RaftSystemPartKey; n: number | null; text: string }>;
+  /** `[raft card revision=<int>]`: a card message's own text, its lines joined. */
+  card: { revision: number | null; text: string } | null;
+  taskEdit: RaftAttachedTaskEdit | null;
+  /** `[raft note from=w<int> ended=<time>]`: what a Worker left when it ended. `worker` is null when the frame printed `?` for it. */
+  note: { worker: string | null; ended: string | null; text: string } | null;
+  reactions: RaftAttachedReaction[];
+  /** `[raft reaction more=<int>]`: how many more emoji the message has than the frames above list; null when no such frame stands there. */
+  reactionsMore: number | null;
+  /**
+   * `[raft card-status]`: an action card's state (the first content line) and
+   * its detail (the rest, joined), both worded by the Server for people, so
+   * free text. `view`: what follows the label of the `View:` sentence right
+   * under the frame. `command`: it is, character for character, the command a
+   * writer prints there for some card (isRaftFrameViewCommand); when it is
+   * not (a writer newer than this build words it another way), the text is of
+   * no closed type and a reader shows it as it shows free text. Either way it
+   * is text to show, never something to run.
+   */
+  cardStatus: { state: string; detail: string; view: { text: string; command: boolean } | null } | null;
+  /** The kinds of frames not read: a kind this build doesn't know, a known one without a field it needs or with a value outside its grammar, an `about` naming someone other than the sender, a `title` or `description` with no task edit above it, or a second frame of a kind a message has one of. */
   skipped: string[];
 };
+
+/** What the frames under a message say before any is read. */
+export function emptyRaftAttached(): RaftAttached {
+  return { about: null, attachments: [], tasks: [], replyRef: null, values: [], quoted: [], card: null, taskEdit: null, note: null, reactions: [], reactionsMore: null, cardStatus: null, skipped: [] };
+}
 
 /** One frame or one sentence of a run: the lines `[start, end)` it takes. */
 export type RaftAttachedUnit = { start: number; end: number };
 
 export type RaftAttachedRun = { attached: RaftAttached; units: RaftAttachedUnit[]; end: number };
+
+const VIEW_CARD_ID_RE = /[0-9a-f]{8}/g;
+/**
+ * Whether a text is the command of a `View:` sentence as a writer prints it
+ * (formatRaftUnderFrames): the hint for viewing one card, named by its 8 hex
+ * id, in either way an agent calls Raft, and nothing more.
+ */
+export function isRaftFrameViewCommand(text: string): boolean {
+  return (text.match(VIEW_CARD_ID_RE) ?? []).some((id) => (["cli", "tool"] as const).some((style) => formatHint(RAFT_HINTS.actionView(id), style) === text));
+}
+
+/** A positive integer in a header (a revision, `more=`): digits with no leading zero, within the safe integers. */
+function readPositiveInteger(value: string): number | null {
+  if (!/^[1-9][0-9]{0,15}$/.test(value)) return null;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/** What a writer prints in a header slot whose value failed its closed type and that has no id-only form to fall back to; what the value was then stands in a `value` frame. */
+export const RAFT_HEADER_UNPRINTABLE = "?";
+
+/** One frame as its reader gets it: its header's fields, its content lines, what the message's frames said so far, and the message's sender. */
+type RaftFrameRead = {
+  field: (key: string) => string | null;
+  content: readonly string[];
+  attached: RaftAttached;
+  sender: string | null;
+  /**
+   * The task edit a `title` or a `description` here belongs to: the one read
+   * from the nearest `task-edit` frame above in the same run, null when that
+   * frame was not read or none stands above. It is not carried from an
+   * earlier run (`into`): a title that body lines part from its task edit is
+   * not read, on purpose; a writer prints the three frames together.
+   */
+  edit: RaftAttachedTaskEdit | null;
+};
+
+/**
+ * One reader per kind a writer prints: it adds what the frame says to
+ * `attached` and answers true, or takes nothing and answers false (the kind
+ * then goes to `skipped`). The type makes the table whole: a kind added to
+ * RAFT_FRAME_KINDS does not compile until it has a reader here. A slot is
+ * taken only as its closed type; a slot this build does not know is ignored.
+ */
+const RAFT_FRAME_READERS: Record<RaftFrameKind, (frame: RaftFrameRead) => boolean> = {
+  about({ field, content, attached, sender }) {
+    const who = field("who");
+    if (attached.about !== null || who === null || !isRaftFrameHandle(who) || who !== sender || field("by") !== "self") return false;
+    attached.about = { who, description: content.join("\n") };
+    return true;
+  },
+  attachment({ field, content, attached }) {
+    const id = field("id");
+    if (id === null || !RAFT_FRAME_ATTACHMENT_ID_RE.test(id) || content.length === 0) return false;
+    attached.attachments.push({ id, filename: content.join("\n") });
+    return true;
+  },
+  task({ field, attached }) {
+    const ref = field("ref");
+    const status = field("status");
+    const assignee = field("assignee");
+    if (ref === null || !isRaftFrameTaskRef(ref) || status === null || !RAFT_FRAME_TASK_STATUS_RE.test(status) || (assignee !== null && !isRaftFrameHandle(assignee))) return false;
+    attached.tasks.push({ ref, status, assignee });
+    return true;
+  },
+  value({ field, content, attached }) {
+    const key = field("key");
+    if (key === null) return false;
+    if (field("of") === RAFT_SYSTEM_PART_FRAME_OF && isRaftSystemPartKey(key)) {
+      // A system message's quoted value. `n` is a positive integer or the frame is not read.
+      const n = field("n");
+      const read = n === null ? null : readPositiveInteger(n);
+      if (n !== null && read === null) return false;
+      attached.quoted.push({ key, n: read, text: content.join("\n") });
+      return true;
+    }
+    attached.values.push({ key, text: content.join("\n") });
+    return true;
+  },
+  card({ field, content, attached }) {
+    const revision = field("revision");
+    const read = revision === null ? null : readPositiveInteger(revision);
+    if (attached.card !== null || (revision !== null && read === null)) return false;
+    attached.card = { revision: read, text: content.join("\n") };
+    return true;
+  },
+  "task-edit"({ field, attached }) {
+    const ref = field("ref");
+    const revision = field("revision");
+    const editor = field("editor");
+    const editorKind = field("editor_kind");
+    const time = field("time");
+    const readRevision = revision === null ? null : readPositiveInteger(revision);
+    if (attached.taskEdit !== null || ref === null || !isRaftFrameTaskRef(ref)) return false;
+    if (revision !== null && readRevision === null) return false;
+    // `editor=?`: the writer could not print the name as a handle; no editor is named.
+    if (editor !== null && editor !== RAFT_HEADER_UNPRINTABLE && !isRaftFrameHandle(editor)) return false;
+    if (editorKind !== null && (editorKind !== "system" || editor !== null)) return false;
+    if (time !== null && !RAFT_FRAME_TIME_RE.test(time)) return false;
+    attached.taskEdit = { ref, revision: readRevision, editor: editor === RAFT_HEADER_UNPRINTABLE ? null : editor, bySystem: editorKind === "system", time, title: null, description: null };
+    return true;
+  },
+  // The two texts of a task edit: each stands once, under the task-edit frame it follows, and only when that frame was read.
+  title({ field, content, edit }) {
+    if (field("of") !== RAFT_FRAME_KINDS.taskEdit || edit === null || edit.title !== null) return false;
+    edit.title = content.join("\n");
+    return true;
+  },
+  description({ field, content, edit }) {
+    if (field("of") !== RAFT_FRAME_KINDS.taskEdit || edit === null || edit.description !== null) return false;
+    edit.description = content.join("\n");
+    return true;
+  },
+  note({ field, content, attached }) {
+    const from = field("from");
+    const ended = field("ended");
+    if (attached.note !== null || from === null || (from !== RAFT_HEADER_UNPRINTABLE && !RAFT_FRAME_WORKER_ID_RE.test(from))) return false;
+    if (ended !== null && !RAFT_FRAME_TIME_RE.test(ended)) return false;
+    attached.note = { worker: from === RAFT_HEADER_UNPRINTABLE ? null : from, ended, text: content.join("\n") };
+    return true;
+  },
+  reaction({ field, content, attached }) {
+    // A reaction frame has no content lines: text under one is not a reaction's.
+    if (content.length > 0) return false;
+    const emoji = field("emoji");
+    const count = field("count");
+    const named = field("reactors");
+    const more = field("more");
+    const readMore = more === null ? 0 : readPositiveInteger(more);
+    if (readMore === null) return false;
+    if (emoji === null) {
+      // `[raft reaction more=<int>]`: the emoji the frames above do not list.
+      if (count !== null || named !== null || more === null || attached.reactionsMore !== null) return false;
+      attached.reactionsMore = readMore;
+      return true;
+    }
+    const reactors = named === null ? [] : named.split(",");
+    // A writer prints 0 for a total it was given as none.
+    const readCount = count === null ? null : count === "0" ? 0 : readPositiveInteger(count);
+    if ((emoji !== RAFT_HEADER_UNPRINTABLE && !isRaftFrameEmoji(emoji)) || readCount === null || !reactors.every(isRaftFrameHandle)) return false;
+    // The count is everyone: the reactors named and the ones only counted. A frame that says otherwise is not read.
+    if (readCount !== reactors.length + readMore) return false;
+    attached.reactions.push({ emoji: emoji === RAFT_HEADER_UNPRINTABLE ? null : emoji, count: readCount, reactors, more: readMore });
+    return true;
+  },
+  "card-status"({ content, attached }) {
+    if (attached.cardStatus !== null || content.length === 0) return false;
+    attached.cardStatus = { state: content[0]!, detail: content.slice(1).join("\n"), view: null };
+    return true;
+  },
+};
+// A Map, so a kind spelled like something every object has (`constructor`) finds no reader.
+const RAFT_FRAME_READER_OF: ReadonlyMap<string, (frame: RaftFrameRead) => boolean> = new Map(Object.entries(RAFT_FRAME_READERS));
 
 /** Whether a line starts an attached run: a frame header or the reply sentence, at column 0. A content line never does. */
 export function startsRaftAttached(line: string): boolean {
@@ -304,18 +546,23 @@ export type ReadRaftAttachedOptions = {
  * for the gutter first, so a content line is never shown to the header or
  * sentence readers, whatever it holds.
  *
- * What a frame names is returned only when it reads as what it must be: a
- * task's `ref` and the reply sentence's ref as task refs, an `assignee` and a
- * `who` as handles, and `who` as the sender's own. A frame that fails is
- * dropped whole (its kind in `skipped`); its lines are still the run's.
+ * What a frame names is returned only when it reads as what it must be
+ * (RAFT_FRAME_READERS): a task's `ref` and the reply sentence's ref as task
+ * refs, an `assignee`, an `editor`, a reactor and a `who` as handles, and
+ * `who` as the sender's own. A frame that fails is dropped whole (its kind in
+ * `skipped`); its lines are still the run's.
  */
 export function readRaftAttached(lines: readonly string[], from: number, options: ReadRaftAttachedOptions): RaftAttachedRun | null {
   const until = options.until ?? lines.length;
   if (from >= until || !startsRaftAttached(lines[from]!)) return null;
-  const attached: RaftAttached = options.into ?? { about: null, attachments: [], tasks: [], replyRef: null, values: [], skipped: [] };
+  const attached: RaftAttached = options.into ?? emptyRaftAttached();
   const units: RaftAttachedUnit[] = [];
   // The sentence the unit right above may have under it: `Download:` under an attachment frame, `View:` under a card-status frame.
   let sentenceAbove: string | null = null;
+  // The frame right above was read (not skipped): only then is its sentence taken for what it says.
+  let readAbove = false;
+  // The task edit read from the nearest task-edit frame above; a task-edit frame that is not read ends it.
+  let edit: RaftAttachedTaskEdit | null = null;
   let at = from;
   while (at < until) {
     const line = lines[at]!;
@@ -332,6 +579,10 @@ export function readRaftAttached(lines: readonly string[], from: number, options
       } else if (sentenceAbove !== null && line.startsWith(sentenceAbove)) {
         // The sentence is part of its frame's unit.
         units.at(-1)!.end = at + 1;
+        if (sentenceAbove === RAFT_FRAME_VIEW_LABEL && readAbove && attached.cardStatus) {
+          const text = line.slice(RAFT_FRAME_VIEW_LABEL.length);
+          attached.cardStatus.view = { text, command: isRaftFrameViewCommand(text) };
+        }
       } else break;
       sentenceAbove = null;
       at++;
@@ -347,24 +598,10 @@ export function readRaftAttached(lines: readonly string[], from: number, options
     units.push({ start: at, end: next });
     at = next;
     sentenceAbove = RAFT_FRAME_SENTENCE_UNDER.get(header.kind) ?? null;
-    const field = (key: string) => header.fields.get(key) ?? null;
-    const who = field("who");
-    const id = field("id");
-    const ref = field("ref");
-    const status = field("status");
-    const assignee = field("assignee");
-    const key = field("key");
-    if (header.kind === RAFT_FRAME_KINDS.about && attached.about === null && who !== null && isRaftFrameHandle(who) && who === options.sender && field("by") === "self") {
-      attached.about = { who, description: content.join("\n") };
-    } else if (header.kind === RAFT_FRAME_KINDS.attachment && id !== null && RAFT_FRAME_ATTACHMENT_ID_RE.test(id) && content.length > 0) {
-      attached.attachments.push({ id, filename: content.join("\n") });
-    } else if (header.kind === RAFT_FRAME_KINDS.task && ref !== null && isRaftFrameTaskRef(ref) && status !== null && RAFT_FRAME_TASK_STATUS_RE.test(status) && (assignee === null || isRaftFrameHandle(assignee))) {
-      attached.tasks.push({ ref, status, assignee });
-    } else if (header.kind === RAFT_FRAME_KINDS.value && key !== null) {
-      attached.values.push({ key, text: content.join("\n") });
-    } else {
-      attached.skipped.push(header.kind);
-    }
+    const read = RAFT_FRAME_READER_OF.get(header.kind);
+    readAbove = read !== undefined && read({ field: (key) => header.fields.get(key) ?? null, content, attached, sender: options.sender, edit });
+    if (header.kind === RAFT_FRAME_KINDS.taskEdit) edit = readAbove ? attached.taskEdit : null;
+    if (!readAbove) attached.skipped.push(header.kind);
   }
   return { attached, units, end: at };
 }

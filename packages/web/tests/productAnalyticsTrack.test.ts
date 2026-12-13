@@ -200,7 +200,7 @@ test("page_viewed carries only a route name for tracked in-server pages", () => 
   assert.deepEqual(pageRouteFor("/s/acme/channel/123e4567-e89b-42d3-a456-426614174000/search"), { route: "conversation_search" });
   assert.deepEqual(pageRouteFor("/s/acme/dm/abc/search"), { route: "conversation_search" });
   assert.deepEqual(pageRouteFor("/s/acme/members/graph"), { route: "members" }, "the retired graph path is a redirect to Members, not a graph view");
-  assert.deepEqual(pageRouteFor("/s/acme/assistant"), { route: "assistant" });
+  assert.equal(pageRouteFor("/s/acme/assistant"), null, "the removed assistant page is no route");
   assert.deepEqual(pageRouteFor("/s/acme/settings/administration"), { route: "settings", settingsTab: "administration" });
   assert.deepEqual(pageRouteFor("/s/acme/settings"), { route: "settings" });
   assert.deepEqual(pageRouteFor("/s/acme/settings/anything-typed-here"), { route: "settings" }, "unknown tabs are dropped");

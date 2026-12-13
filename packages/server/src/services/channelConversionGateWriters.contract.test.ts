@@ -4,14 +4,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "vitest";
 
-// The gated online switch (channel_conversion_online_gated_switch_v1,
-// finishOnlineMoveSwitch) rechecks the move under a writer gate instead of in
-// its own transaction, so it is sound only if every writer of the six moved
-// families' rows either re-asserts writability under the shared conversion
-// lock (withChannelWriterFence, assertChannelWritableInTransaction and the
-// drain/source fences: they see the gate), routes to the canonical channel
-// during the move, or can never name a converting channel. The cleanup's
-// backstop moves a straggler, but it is not the mechanism.
+// The gated online switch (finishOnlineMoveSwitch) rechecks the move under a
+// writer gate instead of in its own transaction, so it is sound only if every
+// writer of the six moved families' rows either re-asserts writability under
+// the shared conversion lock (withChannelWriterFence,
+// assertChannelWritableInTransaction and the drain/source fences: they see the
+// gate), routes to the canonical channel during the move, or can never name a
+// converting channel. The cleanup's backstop moves a straggler, but it is not
+// the mechanism.
 //
 // Every production insert site of those families, by file and table, with
 // why the gate holds there (#wg-rbac:#114 PR c's audit). A new site fails
@@ -47,7 +47,7 @@ const EXPECTED: Record<string, Partial<Record<Table, number>>> = {
   // persistPreparedSystemMessage: no production caller (a caller must fence).
   "services/messageService.ts": { messages: 3 },
   // The shared insert builder uses the executor supplied by each audited caller.
-  "services/messageBodyWriter.ts": { messages: 1 },
+  "services/messageBodyWriter.ts": { messages: 2 },
   // Seat-request cards: DMs.
   "services/seatRequestService.ts": { messages: 2 },
   // withTaskWriter / withTaskChannelWriter (withChannelWriterFence), storage asserted under the lock.
@@ -75,9 +75,10 @@ test("every production insert into the online move's six families is accounted f
     for (const table of TABLES) {
       const count = (source.match(new RegExp(`\\.insert\\(\\s*${table}\\s*\\)|INSERT INTO \\$\\{${table}\\}`, "g")) ?? []).length;
       // Keep auditing each logical message writer after centralizing the SQL.
-      const calls = table === "messages" ? (source.match(/\binsertMessageBody\s*\(/g) ?? []).length : 0;
+      const calls = table === "messages" ? (source.match(/\b(?:insertMessageBody|insertChatBody|insertForwardBody)\s*\(/g) ?? []).length : 0;
       const relative = path.relative(SRC, file);
-      const sites = count + (relative === "services/messageBodyWriter.ts" ? 0 : calls);
+      const fused = table === "messages" ? (source.match(/INSERT INTO messages\s*\(/gi) ?? []).length : 0;
+      const sites = count + fused + (relative === "services/messageBodyWriter.ts" ? 0 : calls);
       if (sites > 0) (found[relative] ??= {})[table] = sites;
     }
   }

@@ -3,24 +3,51 @@
 // deadline). Display only: the server's 409 is the authority.
 
 import { useIntl } from "react-intl";
+import type { IntlShape } from "react-intl";
 import { isActionCardExpiryExempt } from "@botiverse/raft-shared";
 import type { ActionCardMetadata } from "@botiverse/raft-shared";
 import { useTimeFormatter } from "../../hooks/useTimeFormatter";
 import { useAuthStore } from "../../store/authStore";
 import { useServerStore } from "../../store/serverStore";
 
-/**
- * Whether the card is drawn expired: it ended `expired` (stored, or served so
- * once a card is past its 30 days), or it is still `prepared` past the
- * deadline the server served (`expiresAt`), as when it ran out while the page
- * was open. Evaluated on render, display only: it takes the buttons away, so
- * no dialog opens; the server's refusal is the authority, never this clock.
- */
-export function isActionCardShownExpired(metadata: Pick<ActionCardMetadata, "state" | "expiresAt">, now: number = Date.now()): boolean {
-  if (metadata.state === "expired") return true;
+/** Whether a `prepared` card is past the deadline the server served (`expiresAt`), as of `now`. */
+function isPastServedDeadline(metadata: Pick<ActionCardMetadata, "state" | "expiresAt">, now: number): boolean {
   if (metadata.state !== "prepared" || !metadata.expiresAt) return false;
   const at = Date.parse(metadata.expiresAt);
   return Number.isFinite(at) && now > at;
+}
+
+/**
+ * Whether the card is drawn expired, ended: it ended `expired` (stored, or
+ * served so once a card is past its 30 days), or it is still `prepared` past
+ * the deadline the server served (`expiresAt`), as when it ran out while the
+ * page was open. Never a question card still `prepared`: its expiry is soft
+ * (#triage:#763), so it stays answerable (isQuestionCardPastDeadline).
+ * Evaluated on render, display only: it takes the buttons away, so no dialog
+ * opens; the server's refusal is the authority, never this clock.
+ */
+export function isActionCardShownExpired(metadata: Pick<ActionCardMetadata, "state" | "expiresAt"> & { action?: { type: string } }, now: number = Date.now()): boolean {
+  if (metadata.state === "expired") return true;
+  if (metadata.action?.type === "question:ask") return false;
+  return isPastServedDeadline(metadata, now);
+}
+
+/**
+ * A question card still open past its `expiresAt` (#triage:#763): its agent
+ * was told nobody answered in time, and the card says Expired, but the person
+ * can still answer it (or close it), and the answer still reaches the agent.
+ */
+export function isQuestionCardPastDeadline(metadata: Pick<ActionCardMetadata, "state" | "expiresAt" | "action">, now: number = Date.now()): boolean {
+  return metadata.action.type === "question:ask" && isPastServedDeadline(metadata, now);
+}
+
+/**
+ * The header's status of a question card past its time but still open
+ * (isQuestionCardPastDeadline): Expired, muted, as an ended card's; null for
+ * any other card.
+ */
+export function questionPastDeadlineStatus(metadata: Pick<ActionCardMetadata, "state" | "expiresAt" | "action">, formatMessage: IntlShape["formatMessage"]): { variant: "muted"; label: string } | null {
+  return isQuestionCardPastDeadline(metadata) ? { variant: "muted", label: formatMessage({ id: "actionCard.person.status.expired" }) } : null;
 }
 
 /**

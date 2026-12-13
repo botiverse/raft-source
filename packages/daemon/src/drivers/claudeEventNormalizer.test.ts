@@ -1689,3 +1689,259 @@ test("#triage:#601: empty error_during_execution result marks nativeReasonPresen
     { kind: "turn_end", sessionId: "s-empty-err" },
   ]);
 });
+
+test("#proj-runtime:#139: isProviderApiFailureText assistant error suppresses duplicate error from turn result", () => {
+  const local = new ClaudeEventNormalizer();
+  const assistantEvents = local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "s-dup-500",
+    message: { content: [{ type: "text", text: "API Error: 500 Internal Server Error" }] },
+  }));
+  assert.equal(assistantEvents.filter((e) => e.kind === "error").length, 1);
+
+  const resultEvents = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    result: "API Error: 500 Internal Server Error",
+    session_id: "s-dup-500",
+  }));
+  assert.equal(resultEvents.filter((e) => e.kind === "error").length, 0, "result must not emit a duplicate error event in the same turn");
+  assert.equal(resultEvents.some((e) => e.kind === "turn_end"), true);
+});
+
+test("#proj-runtime:#139: billing_error with credit balance wording is not tagged as quota_exhausted", () => {
+  const local = new ClaudeEventNormalizer();
+  const events = local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "billing_error",
+    session_id: "s-billing",
+    message: { content: [{ type: "text", text: "Credit balance is too low" }] },
+  }));
+  const err = events.find((e) => e.kind === "error");
+  assert.ok(err && err.kind === "error");
+  assert.equal(err.providerLimit, undefined, "credit balance exhaustion routes as BillingError, not quota_exhausted");
+  assert.deepEqual(err.providerError, { codes: ["billing_error"] });
+});
+
+test("#proj-runtime:#148: silent zero-usage empty Claude turn (cs67 25b69619 shape) emits runtime error before turn_end", () => {
+  const local = new ClaudeEventNormalizer();
+  for (const round of [1, 2]) {
+    local.normalizeLine(JSON.stringify({ type: "system", subtype: "status", status: "requesting", session_id: "s-cs67" }));
+    local.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "s-cs67", event: { type: "message_start", round } }));
+    local.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "s-cs67", event: { type: "content_block_start", index: 0 } }));
+    local.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "s-cs67", event: { type: "content_block_stop", index: 0 } }));
+    local.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "s-cs67", event: { type: "message_delta" } }));
+    local.normalizeLine(JSON.stringify({ type: "stream_event", session_id: "s-cs67", event: { type: "message_stop" } }));
+  }
+
+  const events = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    num_turns: 2,
+    duration_ms: 4820,
+    duration_api_ms: 4210,
+    total_cost_usd: 52.75,
+    result: "",
+    usage: {
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+    session_id: "s-cs67",
+  }));
+
+  const errorIndex = events.findIndex((e) => e.kind === "error");
+  const turnEndIndex = events.findIndex((e) => e.kind === "turn_end");
+  assert.ok(errorIndex >= 0 && turnEndIndex > errorIndex, "error must precede turn_end");
+  const err = events[errorIndex]!;
+  assert.equal(err.kind, "error");
+  assert.equal(err.nativeReasonPresent, false);
+  assert.equal(err.reasonProvenance, "daemon_fallback");
+  assert.deepEqual(err.zeroUsageEmptyTurn, {
+    numTurns: 2,
+    stopReason: "end_turn",
+    durationMs: 4820,
+    durationApiMs: 4210,
+    resultTextPresent: false,
+    resultCharCount: 0,
+  });
+});
+
+test("#proj-runtime:#148: zero-usage empty Claude result surfaces non-empty result text and resets across turns", () => {
+  const local = new ClaudeEventNormalizer();
+
+  // Turn 1: real output on a custom gateway that reports 0 usage -> MUST NOT error.
+  local.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "s-gw",
+    message: { content: [{ type: "text", text: "Done." }] },
+  }));
+  const turn1 = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    result: "Done.",
+    session_id: "s-gw",
+  }));
+  assert.equal(turn1.some((e) => e.kind === "error"), false, "real output with 0-usage gateway must stay clean");
+
+  // Turn 2: zero output + zero usage + non-empty result text -> MUST surface result text as error.
+  const turn2 = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    result: "Prompt is too long",
+    session_id: "s-gw",
+  }));
+  const err = turn2.find((e) => e.kind === "error");
+  assert.ok(err && err.kind === "error");
+  assert.equal(err.message, "Prompt is too long");
+  assert.equal(err.nativeReasonPresent, true);
+  assert.equal(err.reasonProvenance, "runtime_error_event");
+  assert.equal(err.zeroUsageEmptyTurn?.resultTextPresent, true);
+
+  // Turn 3: num_turns=0 (no-op / local command) with 0 usage -> MUST NOT error.
+  const turn3 = local.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    result: "",
+    session_id: "s-gw",
+  }));
+  assert.equal(turn3.some((e) => e.kind === "error"), false, "num_turns=0 must not be misclassified as empty model turn");
+});
+
+test("#proj-runtime:#148: is_api_error_message without sdkError and <synthetic> assistant notices never emit model text", () => {
+  // 1. `is_api_error_message: true` without top-level `error` emits `error`, never `text`.
+  const apiErr = new ClaudeEventNormalizer();
+  const a1 = apiErr.normalizeLine(JSON.stringify({
+    type: "assistant",
+    is_api_error_message: true,
+    session_id: "s-synth-1",
+    message: { model: "<synthetic>", stop_reason: "stop_sequence", content: [{ type: "text", text: "Not logged in · Please run /login" }] },
+  }));
+  assert.equal(a1.some((e) => e.kind === "text"), false);
+  assert.equal(a1.filter((e) => e.kind === "error").length, 1);
+  const r1 = apiErr.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    stop_reason: "stop_sequence",
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    result: "Not logged in · Please run /login",
+    session_id: "s-synth-1",
+  }));
+  assert.equal(r1.some((e) => e.kind === "error"), false, "already reported by assistant frame");
+
+  // 2. `<synthetic>` without `is_api_error_message` + `result.is_error=true`: no `text`, error emitted on result.
+  const synthErr = new ClaudeEventNormalizer();
+  const a2 = synthErr.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "s-synth-2",
+    message: { model: "<synthetic>", stop_reason: "stop_sequence", content: [{ type: "text", text: "Invalid API key" }] },
+  }));
+  assert.deepEqual(a2, []);
+  const r2 = synthErr.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: true,
+    stop_reason: "stop_sequence",
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    result: "",
+    session_id: "s-synth-2",
+  }));
+  const err2 = r2.find((e) => e.kind === "error");
+  assert.ok(err2 && err2.kind === "error");
+  assert.equal(err2.message, "Invalid API key");
+
+  // 3. `<synthetic>` informational ("No response requested.") + `result.is_error=false`: stays clean completion.
+  const synthInfo = new ClaudeEventNormalizer();
+  const a3 = synthInfo.normalizeLine(JSON.stringify({
+    type: "assistant",
+    session_id: "s-synth-3",
+    message: { model: "<synthetic>", content: [{ type: "text", text: "No response requested." }] },
+  }));
+  assert.deepEqual(a3, []);
+  const r3 = synthInfo.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    result: "",
+    session_id: "s-synth-3",
+  }));
+  assert.equal(r3.some((e) => e.kind === "error"), false);
+  assert.equal(r3.some((e) => e.kind === "turn_end"), true);
+
+  // 4. Interrupted turn before output ending with subtype=success + 0 usage must NOT emit empty-turn error.
+  const interrupted = new ClaudeEventNormalizer();
+  interrupted.noteInterruptRequested();
+  const r4 = interrupted.normalizeLine(JSON.stringify({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    num_turns: 1,
+    usage: { input_tokens: 0, output_tokens: 0 },
+    result: "",
+    session_id: "s-synth-4",
+  }));
+  assert.equal(r4.some((e) => e.kind === "error"), false);
+
+  // 5. Multi-block is_api_error_message frame emits at most one error event per turn.
+  const multi = new ClaudeEventNormalizer();
+  const a5 = multi.normalizeLine(JSON.stringify({
+    type: "assistant",
+    is_api_error_message: true,
+    session_id: "s-synth-5",
+    message: {
+      model: "<synthetic>",
+      content: [
+        { type: "text", text: "API Error: First line" },
+        { type: "text", text: "Second line" },
+      ],
+    },
+  }));
+  assert.equal(a5.filter((e) => e.kind === "error").length, 1);
+});
+
+test("#proj-runtime:#152: Claude requires-usage-credits omits providerLimit (routes to user_model_access) and ZCode Chinese quota 429 classifies as quota_exhausted", () => {
+  const fableText = "Fable 5.2 requires usage credits. Switch to another model, or manage usage credits at https://claude.ai/settings/usage";
+  for (const frame of [
+    { type: "assistant", error: "billing_error", is_api_error_message: true, message: { content: [{ type: "text", text: fableText }] } },
+    { type: "assistant", error: "rate_limit", is_api_error_message: true, message: { content: [{ type: "text", text: fableText }] } },
+    { type: "assistant", error: "rate_limit", api_error: "usage_limit_reached", is_api_error_message: true, message: { content: [{ type: "text", text: fableText }] } },
+  ]) {
+    const normalizer = new ClaudeEventNormalizer();
+    const events = normalizer.normalizeLine(JSON.stringify(frame));
+    const err = events.find((event) => event.kind === "error");
+    assert.ok(err && err.kind === "error");
+    assert.equal(err.providerLimit, undefined, "requires-usage-credits must not emit providerLimit so APM holds as per-model user_model_access");
+  }
+
+  const zcodeText = "API Error: Request rejected (429) · ZCode: [1310][您已达到每周/每月使用上限，您的限额将在 2026-12-09 18:55:27 重置。]";
+  const zcodeNormalizer = new ClaudeEventNormalizer();
+  const zcodeEvents = zcodeNormalizer.normalizeLine(JSON.stringify({
+    type: "assistant",
+    error: "rate_limit",
+    is_api_error_message: true,
+    message: { content: [{ type: "text", text: zcodeText }] },
+  }));
+  const zcodeErr = zcodeEvents.find((event) => event.kind === "error");
+  assert.ok(zcodeErr && zcodeErr.kind === "error");
+  assert.deepEqual(zcodeErr.providerLimit, { kind: "quota_exhausted" });
+});

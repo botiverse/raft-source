@@ -209,3 +209,115 @@ test("machine-scoped form sources retain provider shape and filter preset models
     "anthropic-compatible",
   ]);
 });
+
+test("#wg-runtime-form:#33: older Computer without minimax/MiniMax-M4 hides it from dropdown and rejects both preset and custom-with-limits saves", () => {
+  const models = buildBuiltInPiFormOptionSource("model");
+  assert.ok(models && models.kind === "dependent_select");
+  // Older Computer (e.g. 1.53.0): supports MiniMax-M3 and custom minimax model IDs, but not MiniMax-M4.
+  const oldComputerModels = new Set(["minimax/MiniMax-M3", "minimax/MiniMax-M3.1-Flash"]);
+  const filtered = filterBuiltInPiFormOptionSourceForCatalog(models, oldComputerModels, new Set(["minimax"]));
+  assert.equal(filtered.kind, "dependent_select");
+  if (filtered.kind !== "dependent_select") assert.fail("expected dependent_select");
+  assert.deepEqual(
+    (filtered.optionsByValue.minimax ?? []).map((o) => o.value),
+    ["minimax/MiniMax-M3", "minimax/MiniMax-M3.1-Flash"],
+  );
+
+  const oldOutcome = {
+    kind: "live" as const,
+    value: {
+      models: [
+        { id: "minimax/MiniMax-M3", label: "MiniMax-M3" },
+        { id: "minimax/MiniMax-M3.1-Flash", label: "MiniMax-M3.1-Flash" },
+      ],
+      catalog: {
+        protocolVersion: 1 as const,
+        runtime: "builtin" as const,
+        runtimeVersion: "1.7.0",
+        customModelProviderIds: ["minimax"],
+      },
+    },
+  };
+  const target = { machineId: "machine-old", daemonVersion: "1.53.0", computerVersion: "1.53.0" };
+
+  // 1. Preset minimax/MiniMax-M4 rejected with upgrade prompt.
+  assert.throws(
+    () => assertBuiltInPresetSupportedByCatalog({
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+      model: { kind: "preset", id: "minimax/MiniMax-M4" },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    }, oldOutcome, target),
+    (err: unknown) => err instanceof BuiltInModelCatalogError && err.code === "builtin_model_unsupported_by_target",
+  );
+
+  // 2. Same listed model stored as custom only because user overrode contextWindow is ALSO rejected on the older Computer.
+  assert.throws(
+    () => assertBuiltInPresetSupportedByCatalog({
+      version: 1,
+      runtime: "builtin",
+      provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+      model: { kind: "custom", name: "MiniMax-M4", contextWindow: 500_000 },
+      mode: { kind: "default" },
+      hostUserState: "forbidden",
+    }, oldOutcome, target),
+    (err: unknown) => err instanceof BuiltInModelCatalogError && err.code === "builtin_model_unsupported_by_target",
+  );
+
+  // 3. Other server-listed models (not requiring M4's Computer-side contract) stored as
+  // custom-for-limits on an older Computer that omits them stay startable, as do unlisted custom models.
+  const otherListedWithLimits = assertBuiltInPresetSupportedByCatalog({
+    version: 1,
+    runtime: "builtin",
+    provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+    model: { kind: "custom", name: "MiniMax-M2.7", contextWindow: 100_000 },
+    mode: { kind: "default" },
+    hostUserState: "forbidden",
+  }, oldOutcome, target);
+  assert.ok(otherListedWithLimits);
+
+  const unlisted = assertBuiltInPresetSupportedByCatalog({
+    version: 1,
+    runtime: "builtin",
+    provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+    model: { kind: "custom", name: "MiniMax-Unlisted-Preview" },
+    mode: { kind: "default" },
+    hostUserState: "forbidden",
+  }, oldOutcome, target);
+  assert.ok(unlisted);
+
+  // 4. Updated Computer reporting minimax/MiniMax-M4 accepts both preset and custom-with-limits.
+  const newOutcome = {
+    kind: "live" as const,
+    value: {
+      models: [
+        { id: "minimax/MiniMax-M4", label: "MiniMax-M4" },
+        { id: "minimax/MiniMax-M3", label: "MiniMax-M3" },
+      ],
+      catalog: {
+        protocolVersion: 1 as const,
+        runtime: "builtin" as const,
+        runtimeVersion: "1.7.0",
+        customModelProviderIds: ["minimax"],
+      },
+    },
+  };
+  assert.ok(assertBuiltInPresetSupportedByCatalog({
+    version: 1,
+    runtime: "builtin",
+    provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+    model: { kind: "preset", id: "minimax/MiniMax-M4" },
+    mode: { kind: "default" },
+    hostUserState: "forbidden",
+  }, newOutcome, target));
+  assert.ok(assertBuiltInPresetSupportedByCatalog({
+    version: 1,
+    runtime: "builtin",
+    provider: { kind: "preset", providerId: "minimax", apiKey: "sk-test" },
+    model: { kind: "custom", name: "MiniMax-M4", contextWindow: 500_000 },
+    mode: { kind: "default" },
+    hostUserState: "forbidden",
+  }, newOutcome, target));
+});

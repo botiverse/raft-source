@@ -1,18 +1,14 @@
 // The shortcuts a person changed (#proj-frontend:#37), as the dispatcher and every hint read them: the account's
 // `shortcutOverrides` (shared shortcutOverrides.ts; PATCH /auth/me), only the commands they changed, written with
-// `mod`. The assistant otter's own stored shortcut (`assistantOtterShortcut`, set in Settings before the panel
-// existed) still counts as its change until the person changes it in the panel: then the panel's map has it, and the
-// old field is cleared in the same request (saveShortcutOverrides.ts).
+// `mod`.
 //
 // shortcutAccountBridge.ts publishes each account authStore holds here (publishShortcutUser), so this module imports
 // no store and the registry's pure parts stay importable without one.
 
 import { useSyncExternalStore } from "react";
-import { effectiveAssistantOtterShortcut, normalizeShortcutOverrides } from "@botiverse/raft-shared";
-import type { AssistantOtterShortcut, StoredShortcutCombo, StoredShortcutOverrides } from "@botiverse/raft-shared";
+import { normalizeShortcutOverrides } from "@botiverse/raft-shared";
+import type { StoredShortcutCombo, StoredShortcutOverrides } from "@botiverse/raft-shared";
 import type { ShortcutCombo } from "../../utils/keyboardShortcuts";
-
-export const OTTER_COMMAND_ID = "assistant-otter";
 
 /** Command id → its shortcuts, for the commands the person changed; [] = left without a shortcut. */
 export type ShortcutOverrides = Readonly<Record<string, readonly ShortcutCombo[]>>;
@@ -20,23 +16,6 @@ export type ShortcutOverrides = Readonly<Record<string, readonly ShortcutCombo[]
 /** What of the account this reads. */
 export interface ShortcutUser {
   shortcutOverrides?: StoredShortcutOverrides | null;
-  assistantOtterShortcut?: string | null;
-}
-
-/** The key each otter shortcut `code` stands for (the codes assistantOtterShortcut.ts allows). */
-const OTTER_PUNCTUATION_KEYS: Readonly<Record<string, string>> = {
-  Period: ".", Comma: ",", Slash: "/", Backslash: "\\", Semicolon: ";", Quote: "'",
-  BracketLeft: "[", BracketRight: "]", Minus: "-", Equal: "=", Backquote: "`",
-};
-
-/** An otter shortcut (a physical key's code with Mod, Alt, Shift) as a combo; null where its code isn't a key we can name. */
-export function assistantOtterCombo(shortcut: AssistantOtterShortcut): ShortcutCombo | null {
-  const { code, modifiers } = shortcut;
-  const key = code.startsWith("Key") ? code.slice(3)
-    : code.startsWith("Digit") ? code.slice(5)
-      : OTTER_PUNCTUATION_KEYS[code];
-  if (!key || key.length !== 1) return null;
-  return { mod: modifiers.includes("Mod"), alt: modifiers.includes("Alt"), shift: modifiers.includes("Shift"), key };
 }
 
 export function comboOfStored(stored: StoredShortcutCombo): ShortcutCombo {
@@ -51,21 +30,23 @@ export function comboOfStored(stored: StoredShortcutCombo): ShortcutCombo {
 const cache = new WeakMap<object, ShortcutOverrides>();
 export const NO_SHORTCUT_OVERRIDES: ShortcutOverrides = Object.freeze({});
 
-/** The person's changes on `user` (ids the app doesn't know are kept here and ignored where read). */
+/**
+ * Commands the app had and removed. Unlike an id the app doesn't know (a newer build's, kept), a change to one of
+ * these is dropped when read, so the next save (any change, Reset all included) writes it out of the account.
+ * `assistant-otter`: the personal assistant's otter (#proj-assistant:#41).
+ */
+export const RETIRED_SHORTCUT_COMMAND_IDS: ReadonlySet<string> = new Set(["assistant-otter"]);
+
+/** The person's changes on `user` (ids the app doesn't know are kept here and ignored where read; retired ones dropped). */
 export function overridesOf(user: ShortcutUser | null | undefined): ShortcutOverrides {
   if (!user) return NO_SHORTCUT_OVERRIDES;
   const cached = cache.get(user);
   if (cached) return cached;
-  const { shortcutOverrides, assistantOtterShortcut } = user;
+  const { shortcutOverrides } = user;
   const result: Record<string, readonly ShortcutCombo[]> = {};
-  // The otter's Settings-era choice, until the panel's map has the otter.
-  if (assistantOtterShortcut != null) {
-    const shortcut = effectiveAssistantOtterShortcut(assistantOtterShortcut);
-    const combo = shortcut ? assistantOtterCombo(shortcut) : null;
-    if (!shortcut) result[OTTER_COMMAND_ID] = [];
-    else if (combo) result[OTTER_COMMAND_ID] = [combo];
+  for (const [id, combos] of Object.entries(normalizeShortcutOverrides(shortcutOverrides))) {
+    if (!RETIRED_SHORTCUT_COMMAND_IDS.has(id)) result[id] = combos.map(comboOfStored);
   }
-  for (const [id, combos] of Object.entries(normalizeShortcutOverrides(shortcutOverrides))) result[id] = combos.map(comboOfStored);
   const frozen = Object.freeze(result);
   cache.set(user, frozen);
   return frozen;

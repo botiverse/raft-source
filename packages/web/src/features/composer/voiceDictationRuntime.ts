@@ -5,13 +5,14 @@
 // (#raft-feature-flag:#24).
 import type { VoiceDictationSessionSummary } from "../../utils/voiceDictationTrace";
 import { VoiceDictationController } from "./voiceDictationController";
-import type { VoiceDictationState } from "./voiceDictationController";
+import type { VoiceDictationControllerDeps, VoiceDictationState } from "./voiceDictationController";
 import type { VoiceDictationOutcomeReport } from "./voiceDictationOutcome";
 import { VoiceDictationButtonGesture } from "./voiceDictationGesture";
 import type { ClickEventLike, PointerDownLike, PointerEventLike, VoiceDictationGestureMode } from "./voiceDictationGesture";
 import { collectLocalVoiceDictationContactHints } from "./voiceDictationLocalHints";
-import type { StartVoiceDictationMicOptions, VoiceDictationMicCapture } from "./voiceDictationMic";
-import type { VoiceDictationTransport } from "./voiceDictationTransport";
+import { SYNC_SUBMIT_CANCELLED_RESULT } from "./voiceDictationSubmitFlush";
+import type { VoiceDictationSubmitResult } from "./voiceDictationSubmitFlush";
+import type { StartVoiceDictationMicOptions, VoiceDictationMicCapture, VoiceDictationTransport } from "./voiceDictationTransport";
 import type { ComposerField } from "./composerField";
 
 export interface VoiceDictationRuntimeSnapshot {
@@ -22,22 +23,39 @@ export interface VoiceDictationRuntimeSnapshot {
 
 export interface VoiceDictationStartContext {
   serverId: string | null;
+  /** Authenticated user ID used to key the memory-only dictation v3 reusable token pool. */
+  userId?: string | null;
+  /** True when server feature flag `dictation_reusable_permit_v0` is enabled for `serverId`. */
+  reusablePermitEnabled?: boolean;
   /** None: no conversation context (the fixed vocabulary only). */
   channelId?: string;
   ownerWindow?: Window;
 }
 
 export interface VoiceDictationRuntimeDeps {
-  transport: VoiceDictationTransport;
+  transport?: VoiceDictationTransport;
+  requestPermit?: VoiceDictationControllerDeps["requestPermit"];
   startMic?: (options: StartVoiceDictationMicOptions) => Promise<VoiceDictationMicCapture>;
+  resolvePreferredMic?: VoiceDictationControllerDeps["resolvePreferredMic"];
+  workletUrl?: string;
+  httpFallback?: boolean;
+  retentionTtlMs?: number;
+  slowFallbackDelayMs?: number;
+  submitFlushMaxWaitMs?: number;
+  fetch?: VoiceDictationControllerDeps["fetch"];
+  createWebSocket?: VoiceDictationControllerDeps["createWebSocket"];
+  reusablePool?: VoiceDictationControllerDeps["reusablePool"];
+  opusEnv?: VoiceDictationControllerDeps["opusEnv"];
   holdThresholdMs?: number;
   maxLength?: number;
   /** Delay before re-checking `document.hasFocus()` when entering `listening` (default 300 ms). */
   postStartFocusCheckMs?: number;
-  /** Max time submit waits for a post-stop late `final` (retained for compatibility; WYSIWYG submit returns immediately). */
-  submitFinalWaitMs?: number;
   /** Trailing mic capture window on normal button stop/release before flushing and sending `stop` (default 300 ms). */
   stopPostRollMs?: number;
+  deadMicSilenceMs?: number;
+  minRecordingMs?: number;
+  durationWarningThresholdSeconds?: number;
+  parallelConnect?: boolean | "auto";
   now?: () => number;
   onSessionComplete?: (summary: VoiceDictationSessionSummary) => void;
   onOutcomeReport?: (report: VoiceDictationOutcomeReport) => void;
@@ -71,12 +89,14 @@ export class ComposerVoiceDictationRuntime {
   private bridge: VoiceDictationRuntimeBridge = NOOP_BRIDGE;
   private startContext: VoiceDictationStartContext = { serverId: null, channelId: "" };
   private pendingStartPressedAt: number | undefined = undefined;
+  private pendingStartEnginePreloaded: boolean | undefined = undefined;
   private gestureMode: VoiceDictationGestureMode = "idle";
   private lastPhase: VoiceDictationState["phase"] = "idle";
   private listeningStartedAt: number | null = null;
   private elapsedMs = 0;
   private timerId: ReturnType<typeof setInterval> | null = null;
   private detachWindowListeners: (() => void) | null = null;
+  private detachOnlineListener: (() => void) | null = null;
   private clearPostStartFocusCheck: (() => void) | null = null;
   private snapshot: VoiceDictationRuntimeSnapshot;
 
@@ -85,12 +105,26 @@ export class ComposerVoiceDictationRuntime {
     this.getContactHints = deps.getContactHints ?? collectLocalVoiceDictationContactHints;
     this.controller = new VoiceDictationController({
       transport: deps.transport,
+      requestPermit: deps.requestPermit,
       startMic: deps.startMic,
+      resolvePreferredMic: deps.resolvePreferredMic,
+      workletUrl: deps.workletUrl,
+      httpFallback: deps.httpFallback,
+      retentionTtlMs: deps.retentionTtlMs,
+      slowFallbackDelayMs: deps.slowFallbackDelayMs,
+      submitFlushMaxWaitMs: deps.submitFlushMaxWaitMs,
+      fetch: deps.fetch,
+      createWebSocket: deps.createWebSocket,
+      reusablePool: deps.reusablePool,
+      opusEnv: deps.opusEnv,
       now: deps.now,
       onSessionComplete: deps.onSessionComplete,
       onOutcomeReport: deps.onOutcomeReport,
-      submitFinalWaitMs: deps.submitFinalWaitMs,
       stopPostRollMs: deps.stopPostRollMs,
+      deadMicSilenceMs: deps.deadMicSilenceMs,
+      minRecordingMs: deps.minRecordingMs,
+      durationWarningThresholdSeconds: deps.durationWarningThresholdSeconds,
+      parallelConnect: deps.parallelConnect,
       composer: {
         getInput: () => this.bridge.getInput(),
         getValue: () => this.bridge.getValue(),
@@ -112,18 +146,23 @@ export class ComposerVoiceDictationRuntime {
         return phase === "starting" || phase === "listening";
       },
       onStart: () => {
-        const { serverId, channelId } = this.startContext;
+        const { serverId, userId, reusablePermitEnabled, channelId } = this.startContext;
         const pressedAt = this.pendingStartPressedAt;
+        const enginePreloaded = this.pendingStartEnginePreloaded;
         this.pendingStartPressedAt = undefined;
+        this.pendingStartEnginePreloaded = undefined;
         if (!serverId) return;
         const contactHints = this.getContactHints(serverId);
         void this.controller.start({
           serverId,
+          ...(userId ? { userId } : {}),
+          ...(reusablePermitEnabled ? { reusablePermitEnabled: true } : {}),
           channelId,
           ...(contactHints ? { contactHints } : {}),
           mode: "tap",
           deferStartMode: this.gestureMode === "pending_hold",
           pressedAt,
+          ...(enginePreloaded !== undefined ? { enginePreloaded } : {}),
         });
       },
       onStop: () => {
@@ -164,17 +203,21 @@ export class ComposerVoiceDictationRuntime {
 
   private ensureControllerSubscription(): void {
     if (this.unsubscribeController) return;
+    this.lastPhase = this.controller.getState().phase;
     this.unsubscribeController = this.controller.subscribe(() => {
       const phase = this.controller.getState().phase;
       const prevPhase = this.lastPhase;
       this.lastPhase = phase;
-      if (phase === "idle" || phase === "error") {
+      const isActive = phase === "starting" || phase === "listening";
+      const wasActive = prevPhase === "starting" || prevPhase === "listening";
+      if (!isActive && wasActive) {
         this.cancelPostStartFocusCheck();
         this.gesture.syncSessionInactive();
       } else if (phase === "listening" && prevPhase === "starting") {
         this.schedulePostStartFocusCheck();
       }
       this.syncWindowListeners();
+      this.syncOnlineListener();
       this.syncTimer();
       this.emit();
     });
@@ -196,10 +239,11 @@ export class ComposerVoiceDictationRuntime {
   handlePointerDown(
     event: PointerDownLike,
     context: VoiceDictationStartContext,
-    options?: { pressedAt?: number; remainingHoldMs?: number },
+    options?: { pressedAt?: number; remainingHoldMs?: number; enginePreloaded?: boolean },
   ): boolean {
     this.startContext = context;
     this.pendingStartPressedAt = options?.pressedAt;
+    this.pendingStartEnginePreloaded = options?.enginePreloaded;
     try {
       return this.gesture.handlePointerDown(
         event,
@@ -207,16 +251,23 @@ export class ComposerVoiceDictationRuntime {
       );
     } finally {
       this.pendingStartPressedAt = undefined;
+      this.pendingStartEnginePreloaded = undefined;
     }
   }
 
-  startLockedFromDeferredPress(context: VoiceDictationStartContext, pressedAt?: number): void {
+  startLockedFromDeferredPress(
+    context: VoiceDictationStartContext,
+    pressedAt?: number,
+    enginePreloaded?: boolean,
+  ): void {
     this.startContext = context;
     this.pendingStartPressedAt = pressedAt;
+    this.pendingStartEnginePreloaded = enginePreloaded;
     try {
       this.gesture.startLocked();
     } finally {
       this.pendingStartPressedAt = undefined;
+      this.pendingStartEnginePreloaded = undefined;
     }
   }
 
@@ -233,6 +284,11 @@ export class ComposerVoiceDictationRuntime {
     this.gesture.handleClick(event);
   }
 
+  toggle(context: VoiceDictationStartContext): void {
+    this.startContext = context;
+    this.gesture.toggle();
+  }
+
   cancel(): void {
     this.cancelPostStartFocusCheck();
     this.controller.cancel();
@@ -241,6 +297,18 @@ export class ComposerVoiceDictationRuntime {
 
   clearError(): void {
     this.controller.clearError();
+  }
+
+  clearInfoNotice(): void {
+    this.controller.clearInfoNotice();
+  }
+
+  retryFallback(attempt: "manual" | "network_back" = "manual"): void {
+    void this.controller.retryFallback(attempt);
+  }
+
+  discardFallback(reason: "manual" | "discarded_user_edited" = "manual"): void {
+    this.controller.discardFallback(reason);
   }
 
   undo(): boolean {
@@ -255,14 +323,10 @@ export class ComposerVoiceDictationRuntime {
     this.controller.onCompositionEnd();
   }
 
-  /** Wait up to 1 s when Send is pressed while the mic is still active; post-stop submit returns null immediately (WYSIWYG). */
-  waitForPendingFinal(): Promise<boolean> | false | null {
-    return this.controller.waitForPendingFinal();
-  }
-
-  /** Called before submitting the composer: flush any selection-deferred final, then abort active/background dictation. */
+  /** Called before submitting the composer: flush any selection-deferred final, then abort active/background dictation immediately (WYSIWYG). */
   endActiveSession(): boolean {
     const phase = this.controller.getState().phase;
+    this.detachOnline();
     if (phase === "starting" || phase === "listening") {
       this.stopTimer();
       this.cancelPostStartFocusCheck();
@@ -274,6 +338,20 @@ export class ComposerVoiceDictationRuntime {
     const flushed = this.controller.flushDeferredLateFinal(true);
     this.controller.discardBackgroundFinish("submitted");
     return flushed;
+  }
+
+  /** Option A submit gate (#wg-live:#71): 0 ms sync WYSIWYG unless active mic has in-flight speech/transcript. */
+  flushBeforeSubmit(): VoiceDictationSubmitResult | Promise<VoiceDictationSubmitResult> {
+    if (this.controller.isSubmitFlushing()) return SYNC_SUBMIT_CANCELLED_RESULT;
+    // Let the controller evaluate `shouldFlushBeforeSubmit()` once and leave `"listening"`
+    // before syncing gesture/window listeners so no intermediate snapshot or listener churn fires.
+    const result = this.controller.flushBeforeSubmit();
+    this.detachOnline();
+    this.stopTimer();
+    this.cancelPostStartFocusCheck();
+    this.detachWindow();
+    this.gesture.syncSessionInactive();
+    return result;
   }
 
   /** Report that the user submitted the composer draft so implicit edit metrics are recorded (#wg-call:#6). */
@@ -290,6 +368,7 @@ export class ComposerVoiceDictationRuntime {
     this.stopTimer();
     this.cancelPostStartFocusCheck();
     this.detachWindow();
+    this.detachOnline();
     this.controller.dispose("reset");
     this.gesture.syncSessionInactive();
   }
@@ -298,6 +377,7 @@ export class ComposerVoiceDictationRuntime {
     this.stopTimer();
     this.cancelPostStartFocusCheck();
     this.detachWindow();
+    this.detachOnline();
     this.detachControllerSubscription();
     this.controller.dispose("reset");
     this.gesture.dispose();
@@ -312,7 +392,7 @@ export class ComposerVoiceDictationRuntime {
 
   private syncTimer(): void {
     const phase = this.controller.getState().phase;
-    if (phase !== "starting" && phase !== "listening") {
+    if (phase !== "listening") {
       this.stopTimer();
       return;
     }
@@ -446,6 +526,32 @@ export class ComposerVoiceDictationRuntime {
   private detachWindow(): void {
     this.detachWindowListeners?.();
     this.detachWindowListeners = null;
+  }
+
+  private syncOnlineListener(): void {
+    const notice = this.controller.getState().fallbackNotice;
+    const needsOnline = notice?.status === "retry_available" && !notice.retrying;
+    const win = this.startContext.ownerWindow ?? (typeof window !== "undefined" ? window : undefined);
+    if (!needsOnline || !win) {
+      this.detachOnline();
+      return;
+    }
+    if (this.detachOnlineListener) return;
+    const onOnline = () => {
+      const current = this.controller.getState().fallbackNotice;
+      if (current?.status === "retry_available" && !current.retrying) {
+        void this.controller.retryFallback("network_back");
+      }
+    };
+    win.addEventListener("online", onOnline);
+    this.detachOnlineListener = () => {
+      win.removeEventListener("online", onOnline);
+    };
+  }
+
+  private detachOnline(): void {
+    this.detachOnlineListener?.();
+    this.detachOnlineListener = null;
   }
 
   private emit(): void {

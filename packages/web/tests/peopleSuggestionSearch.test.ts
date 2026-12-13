@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { rankComposerSuggestions } from "../src/utils/composerSuggestionSearch";
+import { rankComposerSuggestions } from "@botiverse/raft-shared/src/composerSuggestionSearch";
 import {
   createPeopleSuggestionSearchEntries,
 } from "../src/utils/peopleSuggestionSearch";

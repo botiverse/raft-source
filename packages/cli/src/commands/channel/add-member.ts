@@ -3,6 +3,7 @@
 
 import type { Command } from "commander";
 
+import { raftOneLineValue } from "@botiverse/raft-shared/src/agentCliSurface";
 import { createAgentApiSurfaceClient } from "../../agentApiPath";
 import { defineCommand, registerCliCommand } from "../../core/command";
 import type { CommandRuntimeOptions } from "../../core/context";
@@ -32,9 +33,10 @@ function normalizeHandle(raw: string | undefined): string {
 export function formatAddMemberResult(target: string, memberType: "user" | "agent", memberName: string, alreadyMember: boolean): string {
   const member = `@${memberName}`;
   if (alreadyMember) {
-    return `${member} is already in ${target}.`;
+    return `${member} is already in ${raftOneLineValue(target)}.`;
   }
-  return `Added ${member} to ${target} as ${memberType === "agent" ? "an agent" : "a user"}.`;
+  // The target as the sentence names it: `?` when it holds a line break (raftOneLineValue).
+  return `Added ${member} to ${raftOneLineValue(target)} as ${memberType === "agent" ? "an agent" : "a user"}.`;
 }
 
 export const channelAddMemberCommand = defineCommand(

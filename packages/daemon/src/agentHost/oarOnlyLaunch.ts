@@ -1,10 +1,14 @@
-// Qwen Code, Qoder and DeepSeek Harness on OAR (RFC 060): the runtimes with
+// Qwen Code, Qoder, DeepSeek Harness, Bottega, Muse Code and Devin CLI on OAR (RFC 060): the runtimes with
 // no legacy driver (drivers/oarOnly.ts). OAR drives Qwen and Qoder through
 // their native stream-json control protocol, DSH through a private bridge
-// plugin in its own `dsh --profile acp` process. Raft supplies what a driver would around the session, from
+// plugin in its own `dsh --profile acp` process, Bottega through `bottega
+// serve` (JSON lines), Muse Code through `muse serve` (MSP JSON-RPC over stdio),
+// and Devin CLI through `devin acp` (ACP over stdio). Raft supplies what a driver would around the session, from
 // the same preparation as Grok's: Raft's CLI transport in the launch
 // environment (daemon credentials removed), the standing prompt as the
-// runtime's system prompt, model, effort and the native session to resume.
+// runtime's system prompt (appended to the runtime's own where OAR refuses
+// `systemPrompt`: Bottega, Muse Code; or prepended to the first input where
+// OAR refuses both `systemPrompt` and `appendSystemPrompt`: Devin CLI), model, effort and the native session to resume.
 // The executable is the one OAR's own installation lookup finds.
 //
 // Busy delivery and managed MCP come from OAR's capability answer for the
@@ -37,6 +41,8 @@ import path from "node:path";
 import type { OarLaunch } from "./oarLaunch";
 import type { ManagedMcpRuntimeEndpoint } from "../managedMcpRuntimeProxy";
 import { managedMcpSessionOptions, prepareOarManagedMcp } from "./oarManagedMcp";
+import { bottegaHomeDir, withBottegaProvider } from "./bottegaProviderHome";
+import { launchSessionCwd } from "../launchSessionCwd";
 
 function nonEmpty(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
@@ -67,6 +73,25 @@ export interface OarOnlyLaunchPolicy {
    * header; OAR refuses it wherever the credential's isolation is unverified).
    */
   managedMcp: boolean;
+}
+
+/**
+ * Where the standing prompt goes: the runtime's system prompt, appended after
+ * the runtime's own where OAR refuses `systemPrompt` (Bottega, Muse Code), or
+ * null where OAR refuses both (Devin CLI), so the launch prepends it to the
+ * first input (`standingPromptInFirstInput: true`).
+ */
+export function oarOnlyStandingPromptOption(
+  caps: SessionCapabilityDeclaration,
+  standingPrompt: SpawnContext["standingPrompt"],
+): { systemPrompt: SpawnContext["standingPrompt"] } | { appendSystemPrompt: SpawnContext["standingPrompt"] } | null {
+  if (caps.refusedSessionOptions?.systemPrompt === undefined) {
+    return { systemPrompt: standingPrompt };
+  }
+  if (caps.refusedSessionOptions?.appendSystemPrompt === undefined) {
+    return { appendSystemPrompt: standingPrompt };
+  }
+  return null;
 }
 
 export function oarOnlyLaunchPolicy(caps: SessionCapabilityDeclaration): OarOnlyLaunchPolicy {
@@ -101,13 +126,14 @@ export function oarOnlyLaunch(
   const model = launchFields.model === "default" ? null : nonEmpty(launchFields.model);
   const effort = model ? nonEmpty(launchFields.reasoningEffort) : null;
   const resume = nonEmpty(ctx.config.sessionId);
+  const standingPromptOption = oarOnlyStandingPromptOption(caps, ctx.standingPrompt);
   return {
     runtimeId,
     installation,
     options: {
-      cwd: ctx.workingDirectory,
+      cwd: launchSessionCwd(ctx),
       env: launchEnvOverlay(launchEnv, inherited),
-      systemPrompt: ctx.standingPrompt,
+      ...(standingPromptOption ?? {}),
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
       ...(resume ? { resume } : {}),
@@ -120,8 +146,14 @@ export function oarOnlyLaunch(
       // included (OAR asks for it again). OAR's DSH floor (0.2.1-rc.5) is
       // this option's floor, so any DSH OAR launches takes it.
       ...(runtimeId === "dsh" ? { sessionLogUpload: "off" as const } : {}),
+      // Devin ACP leaves hosted terminal processes running on `session/cancel`
+      // unless opted into OAR's per-turn terminal cleanup (`docs/runtimes/devin.md`).
+      ...(runtimeId === "devin" && caps.refusedSessionOptions?.endTurnProcessesOnAbort === undefined
+        ? { endTurnProcessesOnAbort: true }
+        : {}),
     },
     busyDelivery: policy.busyDelivery,
+    ...(standingPromptOption === null ? { standingPromptInFirstInput: true as const } : {}),
   };
 }
 
@@ -172,5 +204,14 @@ export async function prepareOarOnlyLaunch(runtimeId: OarOnlyRuntimeId, ctx: Spa
         return false;
       })
       : null;
-  return oarOnlyLaunch(runtimeId, ctx, spawnEnv, installation, caps, process.env, managedMcp);
+  const launch = oarOnlyLaunch(runtimeId, ctx, spawnEnv, installation, caps, process.env, managedMcp);
+  if (runtimeId !== "bottega") return launch;
+  // Bottega with the agent's Built-in provider configuration: its own home and the key in its environment alone (bottegaProviderHome.ts).
+  const raftHome = ctx.slockHome ? path.resolve(ctx.slockHome) : resolveRaftHome();
+  return withBottegaProvider(
+    launch,
+    hydrateRuntimeConfig(ctx.config),
+    bottegaHomeDir(raftHome, ctx.worker?.key ?? ctx.agentId),
+    (runtime.credentials?.env ?? []).map((variable) => variable.name),
+  );
 }

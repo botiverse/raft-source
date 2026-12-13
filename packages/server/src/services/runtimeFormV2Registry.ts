@@ -16,7 +16,6 @@
  */
 import { configForms as oarConfigForms } from "@botiverse/oar/forms";
 import { narrowOarForm, reasoningModelOptionsFromOar, type RaftModelNarrowing } from "./runtimeFormFromOar";
-import { isSameRuntimeDuringPiSdkCutover } from "./piRuntimeWriteNormalizer";
 import {
   RUNTIME_FORM_V3_CLIENT_CAPABILITY,
   toRuntimeFormV2,
@@ -33,6 +32,10 @@ import {
   ANTIGRAVITY_AGY_CHOOSES_MODEL,
   BASE_REASONING_EFFORTS,
   BUILTIN_RUNTIME_GATEWAY_PROVIDER_ENV_KEYS,
+  bottegaContextLabel,
+  bottegaContextSizes,
+  isBottegaContext,
+  piBuiltinModelContextWindow,
   CUSTOM_MODEL_CONTEXT_WINDOW_MAX,
   CUSTOM_MODEL_MAX_OUTPUT_TOKENS_MAX,
   defaultReasoningEffortsForRuntime,
@@ -44,6 +47,7 @@ import {
   getRuntimeProviderDisplayName,
   builtInPresetProviderModelId,
   isBuiltInRuntimeCustomModelPresetProviderId,
+  isBuiltInRuntimeGatewayProviderId,
   builtInPresetTypedModelReasons,
   BUILTIN_RUNTIME_CUSTOM_MODEL_PRESET_PROVIDER_IDS,
   isRuntimeDeprecated,
@@ -456,6 +460,32 @@ const BUILTIN_CONTEXT_WINDOW_HINT =
 const BUILTIN_MAX_OUTPUT_TOKENS_HINT =
   "Optional. Overrides the most tokens the model may write in one reply. Leave empty to use the listed model's own value or Raft's default. A gateway can provide both limits automatically. [Learn more](https://docs.raft.build/developers/gateway-model-limits/)";
 
+/**
+ * Current wording for the forms converted from a frozen v1 definition (Built-in
+ * Pi, Kimi SDK). The v1 definition stays exactly as released
+ * (runtimeFormContract.test.ts); v2 clients get this copy. `null` drops a hint.
+ */
+const V2_COPY_OVER_V1: Readonly<Record<string, string | null>> = {
+  "API Key": "API key",
+  "Environment Variables": "Environment variables",
+  "These will be injected into the runtime command environment.": null,
+  "Available values are declared by the selected model.": null,
+  "Built-in Pi is ready to use without local runtime setup. It uses the provider key entered here.": null,
+  "Enable only when this gateway endpoint and model accept images.": "Turn on only if this gateway and model accept images.",
+};
+
+function withV2CopyOverV1(form: RuntimeFormV2Definition): RuntimeFormV2Definition {
+  for (const copy of Object.values(form.uiSchema?.localization ?? {})) {
+    if (typeof copy.label === "string" && typeof V2_COPY_OVER_V1[copy.label] === "string") copy.label = V2_COPY_OVER_V1[copy.label]!;
+    if (typeof copy.hint === "string" && Object.hasOwn(V2_COPY_OVER_V1, copy.hint)) {
+      const hint = V2_COPY_OVER_V1[copy.hint];
+      if (hint === null) delete copy.hint;
+      else copy.hint = hint;
+    }
+  }
+  return form;
+}
+
 const builtinEntry: RuntimeFormV2Entry = {
   runtimeId: "builtin",
   // v2-only copy lives here, never in the v1 definition: changing that would
@@ -463,7 +493,7 @@ const builtinEntry: RuntimeFormV2Entry = {
   // (packages/runtime-form/README.md, "Bumping a version"). Only v2 clients
   // show a hint under the Built-in Pi model field.
   buildForm() {
-    const form = toRuntimeFormV2(buildBuiltInPiFormDefinition());
+    const form = withV2CopyOverV1(toRuntimeFormV2(buildBuiltInPiFormDefinition()));
     // Pi accepts the same thinking levels for every provider/model and clamps
     // them at launch. Keep this optional v2 field off the frozen v1 definition.
     form.dataSchema.properties.reasoningEffort = {
@@ -527,22 +557,8 @@ const builtinEntry: RuntimeFormV2Entry = {
   },
   validateProjection: () => validateBuiltInPiDefinitionProjection(),
   async resolveOptionSource(context) {
-    // Form-consistency gate (contract, Definition.revision): a v2 form carries
-    // no revision any more (only the retired saved provider connections gave
-    // it one), so a revisioned v2 request comes from a form served before
-    // that and must refetch the whole form. A v3 request's revision is
-    // checked by the route (runtimeFormV3Revision).
-    if (context.formRevision !== undefined && !(context.clientCapabilities ?? []).includes(RUNTIME_FORM_V3_CLIENT_CAPABILITY)) {
-      return {
-        kind: "reply",
-        status: 409,
-        body: {
-          error: "Runtime form has changed; refetch it before loading options",
-          code: "form_revision_stale",
-          recovery: "refetch_form",
-        },
-      };
-    }
+    // v3 revisions are checked by the route (runtimeFormV3Revision); v2 wire
+    // reads without runtime_form.v3 are retired (#wg-runtime-form:#20).
     if (context.sourceId === "reasoningEffort") {
       return {
         kind: "source",
@@ -713,7 +729,7 @@ const builtinEntry: RuntimeFormV2Entry = {
 const kimiSdkEntry: RuntimeFormV2Entry = {
   runtimeId: "kimi-sdk",
   buildForm: () => {
-    return toRuntimeFormV2(buildKimiSdkFormDefinition());
+    return withV2CopyOverV1(toRuntimeFormV2(buildKimiSdkFormDefinition()));
   },
   validateProjection: () => validateKimiSdkDefinitionProjection(),
   async resolveOptionSource(context) {
@@ -822,7 +838,7 @@ function buildSimpleForm(runtimeId: string, model: { hint?: string } | null): Ru
       visibility: [],
       localization: {
         ...(model ? { model: { label: "Model", ...(model.hint ? { hint: model.hint } : {}) } } : {}),
-        envVars: { label: "Environment Variables", hint: "These will be injected into the runtime command environment." },
+        envVars: { label: "Environment variables" },
       },
     },
     capabilities: { providerKinds: [], writeOnlyPointers: [], forbiddenPointers: ["/hostUserState"] },
@@ -1067,15 +1083,15 @@ const CUSTOM_PROVIDER_AUTH_TYPE_OPTIONS = [
  */
 export const CODEX_ACCESS_FULL_FORM_VALUE = "full";
 const CODEX_ACCESS_OPTIONS = [
-  { value: CODEX_ACCESS_FULL_FORM_VALUE, label: "All Access (default)" },
+  { value: CODEX_ACCESS_FULL_FORM_VALUE, label: "Full access (default)" },
   { value: "auto", label: "Auto" },
   { value: "inherit", label: "Use this Computer's Codex config" },
 ] as const;
-export const CODEX_ACCESS_HINT = "Changing it restarts a running agent in a new session: it loses the conversation it is in, but keeps its workspace and memory files.";
+export const CODEX_ACCESS_HINT = "Changing it restarts the agent if it's running. It won't remember the conversation in progress. Its memory and files are kept.";
 const CODEX_ACCESS_DESCRIPTIONS: Readonly<Record<string, string>> = {
-  [CODEX_ACCESS_FULL_FORM_VALUE]: "Codex runs with full access, as today.",
+  [CODEX_ACCESS_FULL_FORM_VALUE]: "No limit on where Codex can write.",
   auto: "Codex can write only inside this agent's workspace (and a few folders Raft needs). It can still read the rest of this computer and use the network, so this doesn't separate agents from each other. Background jobs (raft proc) don't work. A git repository at the workspace root can't commit; clone repositories into a folder inside the workspace instead.",
-  inherit: "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined (Raft has no one to ask), unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.",
+  inherit: "Codex follows the config.toml in this agent's Codex home: its own CODEX_HOME if you set one in its environment variables, otherwise ~/.codex of the Computer's owner. The agent can usually edit that file, so don't rely on it as a limit: choose Auto to have Raft keep Codex inside the workspace. If the config makes Codex ask for approval, the request is declined, unless Codex's auto-reviewer is on. Background jobs (raft proc) don't work.",
 };
 
 function codexAccessChoices(): Record<string, RuntimeFormV2ChoiceCopy> {
@@ -1162,37 +1178,37 @@ function buildReasoningModelForm(runtimeId: string, options: ReasoningModelFormO
           ? {
               provider: {
                 label: "Provider",
-                hint: "Default leaves Claude Code provider settings untouched. Custom sets ANTHROPIC_BASE_URL and, from the key, ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN for this agent.",
+                hint: "Default keeps Claude Code's own provider settings on this computer. Custom uses the API URL and key below for this agent.",
               },
               apiUrl: { label: "API URL", placeholder: "https://gateway.example.com" },
               authType: {
                 label: "Authentication",
                 hint: "Use Bearer token for a gateway that expects an Authorization header.",
               },
-              apiKey: { label: "API Key", placeholder: "sk-ant-..." },
+              apiKey: { label: "API key", placeholder: "sk-ant-..." },
             }
           : {}),
         model: { label: "Model", hint: options.modelHint },
         ...(options.reasoning
-          ? { reasoningEffort: { label: "Reasoning", hint: "Available values depend on the selected model." } }
+          ? { reasoningEffort: { label: "Reasoning" } }
           : {}),
         ...(options.fastMode
-          ? { fastMode: { label: "Fast mode", hint: "Launch this runtime with higher speed at a higher cost per token." } }
+          ? { fastMode: { label: "Fast mode", hint: "Faster replies, at a higher cost per token." } }
           : {}),
         ...(options.speed
-          ? { speed: { label: "Speed", hint: "Speeds this model offers on this computer's Codex account. Faster speeds use more of your plan." } }
+          ? { speed: { label: "Speed", hint: "Faster speeds use more of your plan." } }
           : {}),
         ...(options.codexAccess ? { codexAccess: { label: "Access", hint: CODEX_ACCESS_HINT } } : {}),
         ...(options.command
           ? {
               command: {
-                label: "Claude Command",
-                hint: "Executable path or command name; Slock adds the Claude stream-json runtime arguments.",
+                label: "Claude command",
+                hint: "The path or command that starts Claude Code.",
                 placeholder: "claude",
               },
             }
           : {}),
-        envVars: { label: "Environment Variables", hint: "These will be injected into the runtime command environment." },
+        envVars: { label: "Environment variables" },
       },
     },
     capabilities: {
@@ -1747,7 +1763,7 @@ function reasoningModelFormEntry(runtimeId: string, options: ReasoningModelFormO
           return {
             ok: false,
             issue: { code: "controlled_env_var", pointer: "/formValues/envVars" },
-            message: "ANTHROPIC_AUTH_TOKEN cannot be set in Environment Variables with a Custom provider. Put the token in API Key and choose Bearer token under Authentication instead.",
+            message: "ANTHROPIC_AUTH_TOKEN cannot be set in Environment variables with a Custom provider. Put the token in API key and choose Bearer token under Authentication instead.",
           };
         }
       }
@@ -1915,7 +1931,7 @@ const qwenEntry = reasoningModelFormEntry("qwen", {
   customModel: true,
   fastMode: false,
   reasoning: false,
-  modelHint: "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment Variables.",
+  modelHint: "Models from this computer's Qwen Code settings. You can also type a model ID. Qwen Code has no login: set its provider with OPENAI_API_KEY, OPENAI_BASE_URL and OPENAI_MODEL under Environment variables.",
 });
 
 const qoderEntry = reasoningModelFormEntry("qoder", {
@@ -1940,8 +1956,169 @@ const dshEntry = reasoningModelFormEntry("dsh", {
     valid: (model) => /^[^/\s]+\/\S+$/u.test(model),
     message: "DeepSeek Harness selects a model as provider/model, such as deepseek/deepseek-chat.",
   },
-  modelHint: "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment Variables.",
+  modelHint: "Models DeepSeek Harness can use on this computer, as provider/model. You can also type one. Set its DeepSeek API key in dsh's own settings on the computer, or as DEEPSEEK_API_KEY under Environment variables.",
 });
+
+// Meta Muse Code (#oar-raft:#102), OAR-only and admitted only behind
+// `agent_runtime_oar_muse` (default off): live models from the Computer's
+// `muse serve` (`model/list`), a typed model ID allowed, and per-model
+// reasoning efforts from `variants` (`keepReasoningEfforts`).
+const museEntry = reasoningModelFormEntry("muse", {
+  customModel: true,
+  fastMode: false,
+  reasoning: true,
+  modelHint: "Models available to this computer's Muse Code login (or META_API_KEY). You can also type a model ID.",
+});
+
+// Devin CLI (#oar-raft:#105), OAR-only and admitted only behind
+// `agent_runtime_oar_devin` (default off): live models from the Computer's
+// `devin acp`, a typed model ID allowed, and optional `thought_level`
+// reasoning efforts when reported by OAR (`keepReasoningEfforts`).
+const devinEntry = reasoningModelFormEntry("devin", {
+  customModel: true,
+  fastMode: false,
+  reasoning: true,
+  modelHint: "Models available to this computer's Devin login (devin auth login or WINDSURF_API_KEY). You can also type a model ID.",
+});
+
+// Bottega (#oar-raft:#79), OAR-only and admitted only behind
+// `agent_runtime_oar_bottega`: the Built-in Pi form (a preset provider and its
+// key, or a gateway), without `loadLocalPlugins`. The daemon gives bottega
+// that provider in a per-agent BOTTEGA_HOME and its own environment
+// (daemon agentHost/bottegaProviderHome.ts), so nothing is needed on the
+// computer. bottega runs pi-ai's catalog, so the model list is Raft's bundled
+// Built-in catalog. A preset provider's model is picked from it (no typed
+// ids: bottega's catalog would not know one); a gateway's is typed, with its
+// optional limits.
+//
+// A preset model's context size (`context`, bottega `defaults.context`) follows
+// the model: each catalog model option carries `contextWindows`, the sizes
+// bottegaContextSizes offers for its window, and the field takes them through
+// `x-optionsFrom`. Empty leaves the size to bottega. A gateway model is not in
+// the catalog: it keeps the endpoint's own context (its limit fields).
+const BOTTEGA_FORM_SCHEMA_VERSION = "bottega.create.v2";
+const BOTTEGA_CONTEXT_FIELD = "context";
+const BOTTEGA_CONTEXT_HINT = "Default lets Bottega choose the size.";
+
+/** The context sizes a catalog model offers, as form values (strings). */
+function bottegaContextWindows(providerId: string, modelId: string): string[] {
+  const window = piBuiltinModelContextWindow(providerId, modelId);
+  return window === undefined ? [] : bottegaContextSizes(window).map(String);
+}
+
+/** Labels for every size a catalog model offers (32K, 200K, 1M, ...). */
+function bottegaContextChoices(): Record<string, RuntimeFormV2ChoiceCopy> {
+  const choices: Record<string, RuntimeFormV2ChoiceCopy> = {};
+  for (const [providerId, models] of Object.entries(PI_BUILTIN_PROVIDER_MODELS)) {
+    if (isBuiltInRuntimeGatewayProviderId(providerId)) continue;
+    for (const model of models) {
+      for (const size of bottegaContextWindows(providerId, model.id)) choices[size] = { label: bottegaContextLabel(Number(size)) };
+    }
+  }
+  return choices;
+}
+
+/** A Built-in form object (definition, source or source ref) as Bottega's: its runtime id and schema version, where it names them. */
+function asBottegaForm<T extends object>(value: T): T {
+  return "runtimeId" in value ? { ...value, runtimeId: "bottega", schemaVersion: BOTTEGA_FORM_SCHEMA_VERSION } : value;
+}
+
+function buildBottegaForm(): RuntimeFormV2Definition {
+  const builtIn = withBuiltInModelLimitVisibility(builtinEntry.buildForm(), []);
+  const { loadLocalPlugins: _plugins, ...properties } = builtIn.dataSchema.properties;
+  const { loadLocalPlugins: _pluginsCopy, providerId: providerCopy, ...localization } = builtIn.uiSchema?.localization ?? {};
+  const { hint: _builtInHint, ...providerLocalization } = providerCopy ?? {};
+  const order = (builtIn.uiSchema?.order ?? []).filter((key) => key !== "loadLocalPlugins");
+  // After the model, before its reasoning level.
+  order.splice(order.indexOf("model") + 1, 0, BOTTEGA_CONTEXT_FIELD);
+  const providers = buildBuiltInPiFormOptionSource("provider");
+  const presetProviderIds = (providers?.kind === "select" ? providers.options : [])
+    .filter((option) => option.providerKind !== "gateway")
+    .map((option) => option.value);
+  return asBottegaForm({
+    ...builtIn,
+    dataSchema: {
+      ...builtIn.dataSchema,
+      properties: {
+        ...properties,
+        [BOTTEGA_CONTEXT_FIELD]: { type: "string", title: "Context window", "x-optionsFrom": { field: "model", attribute: "contextWindows" } },
+      },
+    },
+    uiSchema: {
+      ...builtIn.uiSchema,
+      order,
+      layout: { ...builtIn.uiSchema?.layout, advanced: (builtIn.uiSchema?.layout?.advanced ?? []).filter((pointer) => pointer !== "/loadLocalPlugins") },
+      // Preset providers only: a gateway model keeps its endpoint's context.
+      visibility: [
+        ...(builtIn.uiSchema?.visibility ?? []),
+        { pointer: `/${BOTTEGA_CONTEXT_FIELD}`, when: { pointer: "/providerId", in: presetProviderIds } },
+      ],
+      localization: {
+        ...localization,
+        providerId: providerLocalization,
+        [BOTTEGA_CONTEXT_FIELD]: { label: "Context window", hint: BOTTEGA_CONTEXT_HINT, choices: bottegaContextChoices() },
+      },
+    },
+    optionSources: Object.fromEntries(Object.entries(builtIn.optionSources ?? {}).map(([id, source]) => [id, asBottegaForm(source)])),
+  });
+}
+
+/** The bundled Built-in source as Bottega's: a preset provider list-only, a gateway typed. */
+function bottegaOptionSource(sourceId: string): RuntimeFormV2OptionSourceBody | null {
+  const source = buildBuiltInPiFormOptionSource(sourceId);
+  if (!source) return null;
+  const listOnly = source.kind === "dependent_select" && source.pointer === "/model"
+    ? {
+      ...source,
+      customValueAllowedByValue: Object.fromEntries(Object.keys(source.customValueAllowedByValue).map((providerId) => [providerId, isBuiltInRuntimeGatewayProviderId(providerId)])),
+      // Each catalog model's context sizes, for the context field (x-optionsFrom).
+      optionsByValue: Object.fromEntries(Object.entries(source.optionsByValue).map(([providerId, options]) => [
+        providerId,
+        options.map((option) => ({ ...option, contextWindows: bottegaContextWindows(providerId, option.value) })),
+      ])),
+    }
+    : source;
+  return { ...asBottegaForm(listOnly), ...(sourceId === "model" ? optionSourceStatusFields(null, sourceHasOptions(listOnly)) : {}) };
+}
+
+const bottegaEntry: RuntimeFormV2Entry = {
+  runtimeId: "bottega",
+  buildForm: buildBottegaForm,
+  validateProjection: () => validateBuiltInPiDefinitionProjection(),
+  async resolveOptionSource(context) {
+    if (context.sourceId === "reasoningEffort") {
+      const resolved = await builtinEntry.resolveOptionSource(context);
+      return resolved.kind === "source" && resolved.source ? { kind: "source", source: asBottegaForm(resolved.source) } : resolved;
+    }
+    return { kind: "source", source: bottegaOptionSource(context.sourceId) };
+  },
+  runtimeConfigFromValues(values, envVars, options) {
+    const { [BOTTEGA_CONTEXT_FIELD]: rawContext, ...builtInValues } = values;
+    const built = builtinEntry.runtimeConfigFromValues({ ...builtInValues, loadLocalPlugins: false }, envVars, options);
+    if (!built.ok) return built;
+    const { hostUserState: _host, loadLocalPlugins: _plugins, ...runtimeConfig } = built.runtimeConfig;
+    // Empty (or absent): bottega's own default; nothing is stored.
+    const contextValue = typeof rawContext === "string" ? rawContext.trim() : rawContext ?? "";
+    if (contextValue === "" || contextValue === null) return { ok: true, runtimeConfig: { ...runtimeConfig, runtime: "bottega" } };
+    // A size is chosen for a catalog model only (a gateway's is its endpoint's).
+    const provider = isPlainRecord(runtimeConfig.provider) ? runtimeConfig.provider : null;
+    const model = isPlainRecord(runtimeConfig.model) ? runtimeConfig.model : null;
+    const window = provider?.kind === "preset" && model?.kind === "preset" && typeof provider.providerId === "string" && typeof model.id === "string"
+      ? piBuiltinModelContextWindow(provider.providerId, model.id)
+      : undefined;
+    if (window === undefined) return formValueIssue("unsupported_field", BOTTEGA_CONTEXT_FIELD);
+    const context = typeof contextValue === "string" && /^\d+$/u.test(contextValue) ? Number(contextValue) : Number.NaN;
+    if (!isBottegaContext(context) || context > window) return formValueIssue("invalid_context", BOTTEGA_CONTEXT_FIELD);
+    return { ok: true, runtimeConfig: { ...runtimeConfig, runtime: "bottega", context } };
+  },
+  valuesFromRuntimeConfig(runtimeConfig) {
+    const values = builtinEntry.valuesFromRuntimeConfig(runtimeConfig);
+    if (!values) return null;
+    const { loadLocalPlugins: _plugins, ...rest } = values;
+    return { ...rest, [BOTTEGA_CONTEXT_FIELD]: isBottegaContext(runtimeConfig.context) ? String(runtimeConfig.context) : "" };
+  },
+  writeOnlySecrets: builtinEntry.writeOnlySecrets,
+};
 
 // Antigravity on the OAR host: the models the Computer's `agy` login offers
 // (OAR listModels), a typed id allowed (also when the list cannot be read).
@@ -1997,11 +2174,11 @@ const PI_REQUIRED = ["provider", "model", "providerModel"] as const;
 const PI_CAPABILITIES: RuntimeFormV2ClientCapability[] = ["select.custom_value"];
 const PI_EFFORT_DERIVATION = { attribute: "supportedReasoningEfforts", defaultAttribute: "defaultReasoningEffort" } as const;
 
-function buildPiForm(targetRuntimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2Definition {
-  const ref = simpleFormRef(targetRuntimeId);
+function buildPiSdkForm(): RuntimeFormV2Definition {
+  const ref = simpleFormRef("pi-sdk");
   const configured = { pointer: "/provider", in: [PI_CONFIGURED_PROVIDER] };
   const builtin = { pointer: "/provider", in: [...PI_BUILTIN_PROVIDER_IDS] };
-  const reasoningCopy = { label: "Reasoning", hint: "Available values depend on the selected model.", choices: reasoningEffortChoices() };
+  const reasoningCopy = { label: "Reasoning", choices: reasoningEffortChoices() };
   const base = toRuntimeFormV2({
     ...ref,
     dataSchema: {
@@ -2035,14 +2212,14 @@ function buildPiForm(targetRuntimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2Defi
         // The legacy web form's English (agent.runtimeConfig.provider / .piProviderHint).
         provider: {
           label: "Provider",
-          hint: "Configured uses your machine's Pi auth.json. Other options inject the matching API key as an env var so the Pi SDK picks it up — no auth.json edit on your machine.",
+          hint: "Configured uses this computer's Pi auth.json. Any other provider uses the API key you enter here.",
         },
-        apiKey: { label: "API Key", placeholder: "sk-..." },
+        apiKey: { label: "API key", placeholder: "sk-..." },
         model: { label: "Model", hint: "Models available from this computer's Pi configuration. You can also type a model ID." },
         reasoningEffort: reasoningCopy,
         providerModel: { label: "Model", hint: "Models the selected provider offers." },
         providerReasoningEffort: reasoningCopy,
-        envVars: { label: "Environment Variables", hint: "These will be injected into the runtime command environment." },
+        envVars: { label: "Environment variables" },
       },
     },
     capabilities: {
@@ -2065,9 +2242,9 @@ function buildPiForm(targetRuntimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2Defi
 }
 
 /** The provider select: static (no probe, so no `status`), no typed value. */
-function piProviderOptionSource(runtimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2OptionSourceBody {
+function piSdkProviderOptionSource(): RuntimeFormV2OptionSourceBody {
   return {
-    ...simpleFormRef(runtimeId),
+    ...simpleFormRef("pi-sdk"),
     sourceId: "provider",
     kind: "select",
     pointer: "/provider",
@@ -2085,16 +2262,16 @@ function piProviderOptionSource(runtimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV
  * `status`. Each option offers the BASE efforts (reasoningModelOption: these
  * ids are not in RUNTIME_MODELS.pi and declare none).
  */
-function piProviderModelOptionSource(runtimeId: "pi" | "pi-sdk" = "pi"): RuntimeFormV2OptionSourceBody {
+function piSdkProviderModelOptionSource(): RuntimeFormV2OptionSourceBody {
   return {
-    ...simpleFormRef(runtimeId),
+    ...simpleFormRef("pi-sdk"),
     sourceId: "providerModel",
     kind: "dependent_select",
     pointer: "/providerModel",
     dependsOn: "/provider",
     optionsByValue: Object.fromEntries(PI_BUILTIN_PROVIDER_IDS.map((providerId) => [
       providerId,
-      (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).map((model) => reasoningModelOption(runtimeId, model)),
+      (PI_BUILTIN_PROVIDER_MODELS[providerId] ?? []).map((model) => reasoningModelOption("pi-sdk", model)),
     ])),
     defaultValueByValue: Object.fromEntries(PI_BUILTIN_PROVIDER_IDS.map((providerId) => [
       providerId,
@@ -2166,14 +2343,15 @@ function piEffort(values: Record<string, unknown>, key: string): { ok: true; val
   return { ok: true, value: effort.trim() };
 }
 
-function makePiEntry(runtimeId: "pi" | "pi-sdk"): RuntimeFormV2Entry {
+function makePiSdkEntry(): RuntimeFormV2Entry {
+  const runtimeId = "pi-sdk" as const;
   return {
     runtimeId,
-    buildForm: () => buildPiForm(runtimeId),
-    validateProjection: () => piProjectionIssues(buildPiForm(runtimeId)),
+    buildForm: () => buildPiSdkForm(),
+    validateProjection: () => piProjectionIssues(buildPiSdkForm()),
     async resolveOptionSource(context) {
-      if (context.sourceId === "provider") return { kind: "source", source: piProviderOptionSource(runtimeId) };
-      if (context.sourceId === "providerModel") return { kind: "source", source: piProviderModelOptionSource(runtimeId) };
+      if (context.sourceId === "provider") return { kind: "source", source: piSdkProviderOptionSource() };
+      if (context.sourceId === "providerModel") return { kind: "source", source: piSdkProviderModelOptionSource() };
       if (context.sourceId !== "model") return { kind: "source", source: null };
       const probe = await probeModels(context, runtimeId);
       if (probe.kind === "handled") return { kind: "handled" };
@@ -2225,8 +2403,7 @@ function makePiEntry(runtimeId: "pi" | "pi-sdk"): RuntimeFormV2Entry {
       if (
         !apiKey
         && !(options.editing === true
-          && options.existing != null
-          && isSameRuntimeDuringPiSdkCutover(options.existing.runtime, runtimeId)
+          && options.existing?.runtime === runtimeId
           && PI_BUILTIN_PROVIDER_API_KEY.keepsIdentity({ provider }, options.existing as unknown as Record<string, unknown>))
       ) {
         return formValueIssue("api_key_required", "apiKey");
@@ -2275,8 +2452,69 @@ function makePiEntry(runtimeId: "pi" | "pi-sdk"): RuntimeFormV2Entry {
   };
 }
 
-const piEntry: RuntimeFormV2Entry = makePiEntry("pi");
-const piSdkEntry: RuntimeFormV2Entry = makePiEntry("pi-sdk");
+/**
+ * External `pi` CLI via OAR (#proj-runtime:#124 Phase 3): uses the Computer's
+ * own `pi` `auth.json`, so inline `pi-builtin` provider API keys are NOT
+ * offered on the `pi` form (only on `pi-sdk`). Bumps `schemaVersion` to
+ * `pi.create.v2` so rolling deploys return `409 form_revision_stale` instead of
+ * `404` when an older client requests removed `provider`/`providerModel` sources.
+ */
+const PI_CLI_FORM_SCHEMA_VERSION = "pi.create.v2";
+
+function makePiCliEntry(): RuntimeFormV2Entry {
+  const base = reasoningModelFormEntry("pi", {
+    customModel: true,
+    reasoning: true,
+    fastMode: false,
+    modelHint: "Models available from this computer's Pi configuration. You can also type a model ID.",
+  });
+  const withPiCliSchema = <T extends object>(value: T): T =>
+    "schemaVersion" in value ? { ...value, schemaVersion: PI_CLI_FORM_SCHEMA_VERSION } : value;
+  return {
+    ...base,
+    buildForm() {
+      const form = base.buildForm();
+      const optionSources = form.optionSources
+        ? Object.fromEntries(Object.entries(form.optionSources).map(([k, v]) => [k, withPiCliSchema(v)]))
+        : undefined;
+      return {
+        ...form,
+        schemaVersion: PI_CLI_FORM_SCHEMA_VERSION,
+        ...(optionSources ? { optionSources } : {}),
+      };
+    },
+    async resolveOptionSource(context) {
+      const resolution = await base.resolveOptionSource(context);
+      if (resolution.kind === "source" && resolution.source) {
+        return { kind: "source", source: withPiCliSchema(resolution.source) };
+      }
+      return resolution;
+    },
+    runtimeConfigFromValues(values, envVars, options) {
+      if (values.provider !== undefined && values.provider !== null && values.provider !== "" && values.provider !== PI_CONFIGURED_PROVIDER) {
+        return formValueIssue("select_valid_provider", "provider");
+      }
+      const result = base.runtimeConfigFromValues(values, envVars, options);
+      if (!result.ok) return result;
+      const effort = piEffort(values, "reasoningEffort");
+      if (!effort.ok) return effort;
+      return {
+        ok: true,
+        runtimeConfig: {
+          ...result.runtimeConfig,
+          provider: { kind: "default" },
+          reasoningEffort: effort.value,
+        },
+      };
+    },
+    // Keep v1 agent-read redaction if a legacy/test row carries pi-builtin,
+    // without advertising form-level `writeOnlyKeepRequiresUnchanged` on edit.
+    writeOnlySecrets: [{ ...PI_BUILTIN_PROVIDER_API_KEY, form: undefined }],
+  };
+}
+
+const piEntry: RuntimeFormV2Entry = makePiCliEntry();
+const piSdkEntry: RuntimeFormV2Entry = makePiSdkEntry();
 
 const REGISTRY = new Map<string, RuntimeFormV2Entry>([
   [builtinEntry.runtimeId, builtinEntry],
@@ -2302,10 +2540,13 @@ const REGISTRY = new Map<string, RuntimeFormV2Entry>([
   [piEntry.runtimeId, piEntry],
   [piSdkEntry.runtimeId, piSdkEntry],
   // OAR-only runtimes: offered where a Computer reports them, no server flag
-  // (runtimeAdmissionService.ts).
+  // (runtimeAdmissionService.ts), except Bottega, Muse Code and Devin CLI, also behind their flags.
   [qwenEntry.runtimeId, qwenEntry],
   [qoderEntry.runtimeId, qoderEntry],
   [dshEntry.runtimeId, dshEntry],
+  [bottegaEntry.runtimeId, bottegaEntry],
+  [museEntry.runtimeId, museEntry],
+  [devinEntry.runtimeId, devinEntry],
 ]);
 
 export function runtimeFormV2Entry(runtimeId: unknown): RuntimeFormV2Entry | null {
@@ -2538,14 +2779,17 @@ function controlledEnvVarKey(runtimeId: string, envVars: Record<string, string> 
 
 function controlledEnvVarMessage(runtimeId: string, key: string): string {
   if (runtimeId === "codex") {
-    return `${key} cannot be set in Environment Variables. Raft does not set a Codex endpoint; configure a custom provider in the computer's own Codex config instead.`;
+    return `${key} cannot be set in Environment variables. Set a custom provider in this computer's Codex config instead.`;
+  }
+  if (runtimeId === "pi") {
+    return `${key} cannot be set in Environment variables. Set provider keys in this computer's Pi auth.json instead.`;
   }
   const where = runtimeId !== "claude"
     ? "Set it with the Provider fields"
     : key.toUpperCase() === "ANTHROPIC_CUSTOM_MODEL_OPTION"
       ? "Type the model ID in the Model field"
       : "Set the API URL and key under Provider → Custom";
-  return `${key} cannot be set in Environment Variables. ${where} instead.`;
+  return `${key} cannot be set in Environment variables. ${where} instead.`;
 }
 
 /**
@@ -2737,7 +2981,7 @@ export function retainOmittedClaudeAuthType(incoming: unknown, existing: Runtime
 export function retainLegacyBlankWriteOnlySecrets(incoming: unknown, existing: RuntimeConfig): unknown {
   if (!isPlainRecord(incoming) || typeof incoming.runtime !== "string") return incoming;
   const runtime = incoming.runtime.trim();
-  if ((runtime !== "claude" && runtime !== "pi" && runtime !== "pi-sdk") || !isSameRuntimeDuringPiSdkCutover(runtime, existing.runtime)) return incoming;
+  if ((runtime !== "claude" && runtime !== "pi" && runtime !== "pi-sdk") || runtime !== existing.runtime) return incoming;
   const saved = existing as unknown as Record<string, unknown>;
   let result = incoming;
   for (const secret of runtimeFormV2Entry(runtime)?.writeOnlySecrets ?? []) {
@@ -2758,7 +3002,7 @@ export function retainLegacyBlankWriteOnlySecrets(incoming: unknown, existing: R
 export function retainOmittedWriteOnlySecrets(incoming: unknown, existing: RuntimeConfig): unknown {
   if (!isPlainRecord(incoming) || typeof incoming.runtime !== "string") return incoming;
   const runtime = incoming.runtime.trim();
-  if (!isSameRuntimeDuringPiSdkCutover(runtime, existing.runtime)) return incoming;
+  if (runtime !== existing.runtime) return incoming;
   const saved = existing as unknown as Record<string, unknown>;
   let result = incoming;
   for (const secret of runtimeFormV2Entry(runtime)?.writeOnlySecrets ?? []) {

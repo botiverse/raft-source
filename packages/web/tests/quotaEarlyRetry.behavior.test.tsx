@@ -151,3 +151,87 @@ test("readiness quota_exhausted shows Retry for managers and calls resetAgent(id
   mount(<AgentStatusBadge agentId={AGENT} showDetail credentialAgent={agent} canRestart />);
   assert.ok(screen.queryByTestId("agent-status-retry") === null);
 });
+
+test("readiness verification_required: the row is the chip and Retry; the verification link is on the line below, in the sentence (#triage:01ad51b6)", () => {
+  const resetCalls: Array<{ agentId: string; mode: string }> = [];
+  seedAgent({
+    readiness: {
+      state: "blocked",
+      primary: {
+        resource: { kind: "login", key: "shared:claude" },
+        code: "verification_required",
+        behaviour: "blocked",
+        since: Date.now() - 1_000,
+      },
+      scope: "computer",
+      actor: "computer_owner",
+      also: [],
+    },
+    resetCalls,
+  });
+  const agent = useAgentStore.getState().agents[0]!;
+  mount(<AgentStatusBadge agentId={AGENT} showDetail credentialAgent={agent} canRestart />);
+  const row = screen.getByTestId("agent-status-row");
+  const link = screen.getByTestId("agent-readiness-link");
+  assert.ok(row.contains(screen.getByTestId("agent-status-retry")), "Retry is the row's action");
+  assert.ok(!row.contains(link), "the verification link is not in the status row");
+  assert.ok(screen.getByTestId("agent-readiness-detail").contains(link), "the link ends the sentence below the row");
+});
+
+test("while the restart runs, Retry is busy and a second click does not restart again", async () => {
+  const resetCalls: Array<{ agentId: string; mode: string }> = [];
+  seedAgent({
+    deliveryHold: { reason: "provider_limit", detail: "quota_exhausted", untilMs: Date.now() + 3_600_000, since: Date.now() - 1_000 },
+    resetCalls,
+  });
+  let finish: () => void = () => {};
+  useAgentStore.setState({
+    resetAgent: (agentId: string, mode: string) => {
+      resetCalls.push({ agentId, mode });
+      return new Promise<void>((resolve) => { finish = resolve; });
+    },
+  } as never);
+  const agent = useAgentStore.getState().agents[0]!;
+  mount(<AgentStatusBadge agentId={AGENT} showDetail credentialAgent={agent} canRestart />);
+  fireEvent.click(screen.getByTestId("agent-status-retry"));
+  await waitFor(() => assert.equal(screen.getByTestId("agent-status-retry").getAttribute("aria-disabled"), "true"));
+  fireEvent.click(screen.getByTestId("agent-status-retry"));
+  assert.equal(resetCalls.length, 1);
+  finish();
+  await waitFor(() => assert.ok(screen.getByTestId("agent-status-retry").getAttribute("aria-disabled") !== "true", "Retry is ready again"));
+});
+
+test("a quota hold on a live session whose model the runtime no longer offers: Retry wins the row; the advisory is the next line with its own Change model (#triage:01ad51b6)", () => {
+  const hold: DeliveryHoldActivityDiagnostic = {
+    reason: "provider_limit",
+    detail: "quota_exhausted",
+    untilMs: Date.now() + 3_600_000,
+    since: Date.now() - 1_000,
+  };
+  const advisory: Readiness = {
+    state: "advisory",
+    primary: {
+      resource: { kind: "model", key: "shared:antigravity", model: "gemini-4-neon" },
+      code: "model_unavailable",
+      behaviour: "advisory",
+      since: 1_000,
+      params: { model: "gemini-4-neon" },
+    },
+    scope: "agent",
+    actor: "agent_owner",
+    actorName: "Agnes",
+    also: [],
+  };
+  seedAgent({ deliveryHold: hold, readiness: advisory, resetCalls: [] });
+  const agent = useAgentStore.getState().agents[0]!;
+  mount(<AgentStatusBadge agentId={AGENT} showDetail credentialAgent={agent} canRestart onOpenModelSettings={() => {}} />);
+
+  const row = screen.getByTestId("agent-status-row");
+  assert.ok(row.contains(screen.getByTestId("agent-status-retry")), "Retry releases the hold: it is the row's action");
+  assert.ok(screen.queryByTestId("agent-status-change-model") === null, "one action in the row");
+  // The advisory is its own line, with its own Change model right after the sentence.
+  const advisoryChangeModel = screen.getByRole("button", { name: "Change model" });
+  assert.equal(advisoryChangeModel.getAttribute("data-testid"), "agent-advisory-change-model");
+  assert.ok(!row.contains(advisoryChangeModel), "not in the status row");
+  assert.ok(advisoryChangeModel.previousElementSibling === screen.getByTestId("agent-readiness-advisory"), "right after the advisory sentence");
+});

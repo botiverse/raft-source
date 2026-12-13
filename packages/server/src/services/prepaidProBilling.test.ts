@@ -7,7 +7,7 @@ import { seedPrepaidPurchase } from "../test/prepaidProFixture";
 import { getDb } from "../db/index";
 import { isInTransaction } from "../db/ambientTransaction";
 import { billingCheckoutAttempts, prepaidProPurchases, servers, subscriptions, users } from "../db/schema";
-import { __resetStripeForTests, __setStripeForTests, getBillingSummary, handleWebhookEvent } from "./billingService";
+import { __resetStripeForTests, __setStripeForTests, createCheckoutSession, getBillingSummary, handleWebhookEvent } from "./billingService";
 import { PrepaidActiveError, PrepaidPaidSourceError, reserveStripeCheckout } from "./billingCheckoutCustody";
 import { getServerBillingEntitlement } from "./planService";
 import { __resetPrepaidPriceCacheForTests, PrepaidRequestError, createPrepaidCheckout, getPrepaidOffer, getPrepaidPrices, parsePrepaidCheckoutBody } from "./prepaidProBilling";
@@ -55,6 +55,8 @@ interface FakeOptions {
   subscription?: Stripe.Subscription;
   invoicePayments?: unknown[];
   invoiceStatus?: string;
+  /** Each created Checkout is answered open, as Stripe made it, until expired (in `sessions`). */
+  openCreated?: boolean;
 }
 
 function fakeStripe(options: FakeOptions = {}) {
@@ -73,10 +75,22 @@ function fakeStripe(options: FakeOptions = {}) {
       sessions: {
         create: async (params: Stripe.Checkout.SessionCreateParams, requestOptions: Record<string, unknown>) => {
           calls.create.push({ params, options: requestOptions });
-          return { id: `cs_test_${randomUUID()}`, url: "https://checkout.stripe.test/prepaid" };
+          const id = `cs_test_${randomUUID()}`;
+          if (!options.openCreated) return { id, url: "https://checkout.stripe.test/prepaid" };
+          const url = `https://checkout.stripe.test/prepaid/${calls.create.length}`;
+          options.sessions?.set(id, {
+            status: "open", mode: params.mode, metadata: params.metadata as Stripe.Metadata, url, expires_at: params.expires_at,
+            success_url: params.success_url ?? null, cancel_url: params.cancel_url ?? null, customer: params.customer ?? null,
+          });
+          return { id, url };
         },
         retrieve: async (id: string) => ({ id, status: "complete", mode: "subscription", metadata: {}, ...options.sessions?.get(id) }),
-        expire: async (id: string) => { calls.expire.push(id); return { id, status: "expired" }; },
+        expire: async (id: string) => {
+          calls.expire.push(id);
+          const open = options.sessions?.get(id);
+          if (open) options.sessions?.set(id, { ...open, status: "expired" });
+          return { id, status: "expired" };
+        },
         listLineItems: async (id: string) => options.lineItems?.(id) ?? { data: [], has_more: false },
       },
     },
@@ -222,7 +236,7 @@ test("checkout: Alipay only, the Stripe Price, seats, a customer, an invoice, a 
 
   const before = Date.now();
   const started = await createPrepaidCheckout(stripe, server.id, owner.id, { months: 12 as const, seatQuantity: 2, successUrl: "https://app/s", cancelUrl: "https://app/c", entry: "settings", openedFrom: null, defaultSeatQuantity: 2 });
-  assert.deepEqual(started, { url: "https://checkout.stripe.test/prepaid", months: 12, seatQuantity: 2, renewal: false });
+  assert.deepEqual(started, { url: "https://checkout.stripe.test/prepaid", months: 12, seatQuantity: 2, renewal: false, reused: false, closedEarlier: true });
   assert.deepEqual(calls.expire, [openSubscriptionSession], "an open subscription Checkout cannot complete beside it");
   const { params, options } = calls.create[0];
   assert.equal(params.mode, "payment");
@@ -248,6 +262,80 @@ test("checkout: Alipay only, the Stripe Price, seats, a customer, an invoice, a 
   await createPrepaidCheckout(stripe, server.id, owner.id, { months: 1 as const, seatQuantity: 2, successUrl: "s", cancelUrl: "c", entry: "settings", openedFrom: null, defaultSeatQuantity: null });
   assert.equal(calls.create[1].params.customer, "cus_known", "a returning customer keeps their Stripe customer");
   assert.equal(calls.create[1].params.customer_creation, undefined);
+});
+
+test("checkout: paying again with the same choice gets the still-open page back; another choice, return page, price or little time left makes a new one (task #proj-commercial:#40)", async ({ db: _db }) => {
+  const { owner, server } = await seedOwnerServer("prepaid-reuse");
+  const sessions = new Map<string, Partial<Stripe.Checkout.Session>>();
+  const prices = [price(1), price(12)];
+  const { stripe, calls } = fakeStripe({ sessions, prices, openCreated: true });
+  const request = { months: 1 as const, seatQuantity: 2, successUrl: "https://app/s", cancelUrl: "https://app/c", entry: "settings", openedFrom: null, defaultSeatQuantity: null };
+  const openIds = () => [...sessions].filter(([, session]) => session.status === "open").map(([id]) => id);
+
+  const first = await createPrepaidCheckout(stripe, server.id, owner.id, request);
+  assert.deepEqual({ reused: first.reused, closedEarlier: first.closedEarlier }, { reused: false, closedEarlier: false });
+  const again = await createPrepaidCheckout(stripe, server.id, owner.id, { ...request, entry: "upload_monthly_quota", defaultSeatQuantity: 2 });
+  assert.deepEqual(again, { ...first, reused: true }, "the same page, nothing closed, though it was opened from elsewhere");
+  assert.equal(calls.create.length, 1);
+  assert.deepEqual(calls.expire, []);
+  const [firstId] = openIds();
+
+  for (const [change, label] of [
+    [{ seatQuantity: 3 }, "other seats"],
+    [{ seatQuantity: 3, months: 12 as const }, "another period"],
+    [{ seatQuantity: 3, months: 12 as const, successUrl: "https://app/other" }, "another return page"],
+  ] as const) {
+    const expiredBefore: number = calls.expire.length;
+    const next = await createPrepaidCheckout(stripe, server.id, owner.id, { ...request, ...change });
+    assert.deepEqual({ reused: next.reused, closedEarlier: next.closedEarlier }, { reused: false, closedEarlier: true }, label);
+    assert.equal(calls.expire.length, expiredBefore + 1, label);
+    assert.equal(openIds().length, 1, `${label}: one page open`);
+  }
+  assert.equal(calls.expire[0], firstId);
+
+  // Another owner pays: the webhook records the purchase under the session's userId, so not their page.
+  const coOwner = await seedUser("prepaid-reuse-co-owner");
+  await addMember(server.id, coOwner.id, "owner");
+  const [beforeOther] = openIds();
+  const other = await createPrepaidCheckout(stripe, server.id, coOwner.id, { ...request, seatQuantity: 3, months: 12 as const, successUrl: "https://app/other" });
+  assert.deepEqual({ reused: other.reused, closedEarlier: other.closedEarlier }, { reused: false, closedEarlier: true });
+  assert.equal(sessions.get(beforeOther)?.status, "expired");
+  assert.equal(calls.create.at(-1)?.params.metadata?.userId, coOwner.id);
+  const [ownersAgain] = openIds();
+  assert.equal((await createPrepaidCheckout(stripe, server.id, owner.id, { ...request, seatQuantity: 3, months: 12 as const, successUrl: "https://app/other" })).reused, false);
+  assert.equal(sessions.get(ownersAgain)?.status, "expired", "and back: the first owner gets their own page");
+
+  // Under 10 minutes left to pay: a new page rather than one about to close.
+  const nearlyOver = { ...request, seatQuantity: 3, months: 12 as const, successUrl: "https://app/other" };
+  const [lastId] = openIds();
+  sessions.set(lastId, { ...sessions.get(lastId), expires_at: Math.floor(Date.now() / 1000) + 5 * 60 });
+  assert.equal((await createPrepaidCheckout(stripe, server.id, owner.id, nearlyOver)).reused, false);
+
+  // The Price moved (new pricing on 12-14): the open page charges the old one.
+  assert.equal((await createPrepaidCheckout(stripe, server.id, owner.id, nearlyOver)).reused, true);
+  prices[1] = price(12, { id: "price_prepaid_12m_new" });
+  __resetPrepaidPriceCacheForTests();
+  const repriced = await createPrepaidCheckout(stripe, server.id, owner.id, nearlyOver);
+  assert.equal(repriced.reused, false);
+  assert.equal(calls.create.at(-1)?.params.metadata?.priceId, "price_prepaid_12m_new");
+
+  // No longer allowed to buy (a subscription started): not handed back, closed, and refused.
+  await getDb().insert(subscriptions).values({ serverId: server.id, stripeCustomerId: "cus_s", stripeSubscriptionId: "sub_s", status: "active" });
+  await assert.rejects(createPrepaidCheckout(stripe, server.id, owner.id, nearlyOver), (err: unknown) => err instanceof PrepaidPaidSourceError);
+  assert.deepEqual(openIds(), []);
+});
+
+test("a subscription checkout closes an open Alipay page and says so (task #proj-commercial:#40)", async ({ db: _db }) => {
+  const { owner, server } = await seedOwnerServer("prepaid-then-card");
+  const sessions = new Map<string, Partial<Stripe.Checkout.Session>>();
+  const { stripe, calls } = fakeStripe({ sessions, openCreated: true });
+  __setStripeForTests(stripe);
+  await createPrepaidCheckout(stripe, server.id, owner.id, { months: 1 as const, seatQuantity: 1, successUrl: "https://app/s", cancelUrl: "https://app/c", entry: "settings", openedFrom: null, defaultSeatQuantity: null });
+  const card = await createCheckoutSession(server.id, owner.id, "https://app/s", "https://app/c", { targetPlan: "pro", billingInterval: "monthly", seatQuantity: 1 });
+  assert.equal(card.closedEarlier, true);
+  assert.equal(calls.expire.length, 1);
+  const again = await createCheckoutSession(server.id, owner.id, "https://app/s", "https://app/c", { targetPlan: "pro", billingInterval: "monthly", seatQuantity: 1 });
+  assert.equal(again.closedEarlier, false, "an open card page is not closed by another card checkout");
 });
 
 test("checkout refuses a Server Pro some other way; a subscription checkout refuses prepaid time", async ({ db: _db }) => {

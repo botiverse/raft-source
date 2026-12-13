@@ -418,6 +418,11 @@ export async function claimExternalAttachmentTransferJob(
   rawInput: {
     leaseOwner: string;
     direction?: TransferJob["direction"];
+    /**
+     * Only jobs of this provider's assets. Each bridge's inbound worker claims its own provider's files: a job
+     * another bridge's worker took would find no adapter for it.
+     */
+    provider?: string;
     jobId?: string;
     outboundDeliveryId?: string;
     now?: Date;
@@ -444,6 +449,11 @@ export async function claimExternalAttachmentTransferJob(
   const filters = [
     eligible,
     ...(rawInput.direction ? [eq(externalAttachmentTransferJobs.direction, rawInput.direction)] : []),
+    ...(rawInput.provider !== undefined ? [inArray(
+      externalAttachmentTransferJobs.assetId,
+      executor.select({ id: externalAttachmentAssets.id }).from(externalAttachmentAssets)
+        .where(eq(externalAttachmentAssets.provider, bounded(rawInput.provider, "provider", 80))),
+    )] : []),
     ...(rawInput.jobId ? [eq(externalAttachmentTransferJobs.id, rawInput.jobId)] : []),
     ...(rawInput.outboundDeliveryId
       ? [eq(externalAttachmentTransferJobs.outboundDeliveryId, rawInput.outboundDeliveryId)]
@@ -827,6 +837,26 @@ export async function renewOutboundAttachmentSourceLease(
   return { ...claim, job };
 }
 
+/**
+ * Keep an inbound lease while its holder is still working (a download can outlast the lease): its expiry moves to
+ * `now + leaseMs`. False when this claim no longer holds the job (another worker took it after it expired).
+ */
+export async function renewInboundExternalAttachmentTransferLease(
+  executor: DatabaseExecutor,
+  claim: ExternalAttachmentTransferClaim,
+  rawInput: { now?: Date; leaseMs?: number },
+): Promise<boolean> {
+  if (claim.job.direction !== "provider_inbound") {
+    throw new ExternalAttachmentTransferError("invalid_transition", "Only an inbound lease is renewed here");
+  }
+  const now = validDate(rawInput.now ?? currentDate(), "lease renewal clock");
+  const leaseMs = positive(rawInput.leaseMs ?? EXTERNAL_ATTACHMENT_TRANSFER_LEASE_MS, "lease duration");
+  const renewed = await executor.update(externalAttachmentTransferJobs).set({
+    leaseExpiresAt: new Date(now.getTime() + leaseMs),
+  }).where(claimPredicate(claim, now)).returning({ id: externalAttachmentTransferJobs.id });
+  return renewed.length === 1;
+}
+
 /** Bind a previously hashless source to the bytes read under this lease before requesting an upload ticket. */
 export async function recordOutboundAttachmentSourceDigest(
   executor: DatabaseTransaction,
@@ -1055,7 +1085,17 @@ export async function recordOutboundExternalAttachmentTicket(
 export async function releaseExternalAttachmentTransferClaimForRetry(
   executor: DatabaseTransaction,
   claim: ExternalAttachmentTransferClaim,
-  rawInput: { errorClass: string; retryAt: Date; retryPhase?: TransferPhase; now?: Date },
+  rawInput: {
+    errorClass: string;
+    retryAt: Date;
+    retryPhase?: TransferPhase;
+    /**
+     * A paused bridge's claim was not an attempt at the file: clear started_at and the attempt count, so the next
+     * claim is the first attempt again.
+     */
+    restartAttemptWindow?: boolean;
+    now?: Date;
+  },
 ): Promise<TransferJob> {
   const now = validDate(rawInput.now ?? currentDate(), "retry clock");
   const retryAt = validDate(rawInput.retryAt, "retry time");
@@ -1073,6 +1113,7 @@ export async function releaseExternalAttachmentTransferClaimForRetry(
     leaseOwner: null,
     leaseExpiresAt: null,
     lastErrorClass: errorClass,
+    ...(rawInput.restartAttemptWindow ? { startedAt: null, attempts: 0 } : {}),
     updatedAt: now,
   }).where(claimPredicate(claim, now)).returning();
   if (!job) throw new ExternalAttachmentTransferError("lease_lost", "Attachment transfer lease was lost");

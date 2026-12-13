@@ -21,6 +21,7 @@ import type { BillingInfo } from "../../../store/serverStore";
 import { resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } from "../../../store/serverFeatureFlags";
 import { TestIntlProvider } from "../../../../tests/helpers/intl";
 import { registerShortcutHandler } from "../../shortcuts/dispatcher";
+import { appShortcutPhase } from "../../../../tests/helpers/shortcutAppPhase";
 import { minimalRuntimeFormV2Response, RUNTIME_FORM_V2_MARKER } from "../../../../tests/helpers/runtimeFormV2";
 
 /**
@@ -107,12 +108,13 @@ const AGENT_NEED: AddSeatsNeed = {
 
 function renderDialog(need = AGENT_NEED) {
   let added = 0;
+  let paid = 0;
   render(
     <TestIntlProvider locale="en">
-      <AddSeatsDialog need={need} onClose={() => undefined} onAdded={() => { added += 1; }} />
+      <AddSeatsDialog need={need} onClose={() => undefined} onPaid={() => { paid += 1; }} onAdded={() => { added += 1; }} />
     </TestIntlProvider>,
   );
-  return { added: () => added };
+  return { added: () => added, paid: () => paid };
 }
 
 const commitButton = () => screen.getByTestId("add-seats-dialog-commit");
@@ -163,11 +165,23 @@ test("paid: it waits for Stripe's change, then the caller carries on once", asyn
   assert.deepEqual(update?.body, { seatQuantity: 5, previewToken: "token-5", entry: "seat_limit_agent_create" });
   assert.equal(screen.queryByTestId("add-seats-dialog-commit") === null, true, "no button while Stripe has the payment");
   assert.equal(dialog.added(), 0);
+  assert.equal(dialog.paid(), 1);
 
   seatsLand(5);
   await waitFor(() => assert.equal(dialog.added(), 1));
   seatsLand(6);
   assert.equal(dialog.added(), 1, "carries on once");
+});
+
+test("processing: it waits like a payment but is not recorded as paid, since Stripe has not said it took the change", async () => {
+  seedServer("owner");
+  stubBilling({ status: "processing" });
+  const dialog = renderDialog();
+  await waitFor(() => assert.equal((commitButton() as HTMLButtonElement).disabled, false));
+  fireEvent.click(commitButton());
+
+  await waitFor(() => assert.ok(screen.getByTestId("add-seats-dialog-waiting")));
+  assert.equal(dialog.paid(), 0);
 });
 
 test("seats that land before the dialog starts listening still count: it carries on once", async () => {
@@ -445,6 +459,21 @@ test("a refused commit prices the count again, and the next try sends the fresh 
   assert.deepEqual(posts.filter((post) => post.url === "/billing/seat-pack-quantity").map((post) => post.body?.previewToken), ["token-1", "token-2"]);
 });
 
+test("an unexpected server error says so in the reader's words, with the request's trace id (#triage:#706)", async () => {
+  seedServer("owner");
+  const traceId = "0af7651916cd43dd8448eb211c80319c";
+  stubBilling(undefined, undefined, () => {
+    throw { response: { status: 500, headers: { "x-trace-id": traceId }, data: { error: "Failed to update pack quantity", correlationId: traceId } } };
+  });
+  renderDialog();
+  await waitFor(() => assert.equal((commitButton() as HTMLButtonElement).disabled, false));
+  fireEvent.click(commitButton());
+
+  await waitFor(() => assert.ok(screen.getByText("The seats weren't added. Try again.")));
+  assert.ok(screen.queryByText("Failed to update pack quantity") === null, "the server's generic English line is not shown");
+  assert.equal(screen.getByTestId("trace-id-note-value").getAttribute("title"), traceId);
+});
+
 test("a failed price can be asked for again", async () => {
   seedServer("owner");
   let previews = 0;
@@ -550,7 +579,8 @@ test("the dialog is a raft-ui dialog over the page: Esc closes it, a scrim press
   stubBilling();
   Object.defineProperty(navigator, "platform", { configurable: true, value: "Win32" });
   const searches: string[] = [];
-  const stop = registerShortcutHandler("search", () => () => { searches.push("search"); });
+  // In MainLayout's phase (shortcutBubblePhaseDebt.ts).
+  const stop = registerShortcutHandler("search", () => () => { searches.push("search"); }, { phase: appShortcutPhase("src/components/layout/MainLayout.tsx useShortcut(search)") });
   let closed = 0;
   try {
     render(

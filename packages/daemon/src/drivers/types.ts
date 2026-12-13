@@ -8,6 +8,7 @@ import type { AgentAppInboxStore } from "../agentAppInbox";
 import type { RuntimeTurnOrigin, RuntimeTurnOriginReader } from "../runtimeTurnOrigin";
 import type { SpawnContextGeneration } from "../contextGeneration";
 import type { AgentNotIdleReason } from "../agentIdle";
+import type { ClaudeZeroUsageEmptyTurnMetadata } from "../claudeZeroUsageEmptyTurn";
 
 // ── Runtime Contracts ──
 // Behavior-level contracts that describe how the daemon should interact with a
@@ -200,6 +201,13 @@ export type ParsedEvent =
        * counted toward the same-fingerprint fence.
        */
       modelRefusal?: true;
+      /**
+       * #proj-runtime:#148: Claude finished a turn (`subtype: "success"`,
+       * `is_error !== true`, `num_turns >= 1`) with explicit all-zero usage
+       * and zero real model output. Carries trace-safe structural metadata;
+       * when `resultTextPresent` is true, trace excerpts stay omitted.
+       */
+      zeroUsageEmptyTurn?: ClaudeZeroUsageEmptyTurnMetadata;
       compaction?: RuntimeCompactionInterruption;
       startupRequestMethod?:
         | "initialize"
@@ -227,7 +235,8 @@ export type ParsedEvent =
         | "claude_stream_event"
         | "claude_system_status"
         | "grok_acp_notification"
-        | "antigravity_stream_event";
+        | "antigravity_stream_event"
+        | "pi_tool_execution_update";
       itemType?: string;
       payloadBytes?: number;
       /** Category only (traceCategory): the role of a raw response message item. */
@@ -283,6 +292,7 @@ export type ParsedEvent =
     } & (
       | { severity: "warning"; source: "codex_app_server_notification" | "grok_acp_notification" }
       | { severity: "warning"; source: "oar_service_tier_fallback"; itemType: "service_tier_fallback" }
+      | { severity: "warning"; source: "oar_effort_fallback"; itemType: "effort_fallback" }
       | { severity: "info"; source: "pi_empty_response"; itemType: "empty_response" | "whitespace_response" }
       // OpenCode 2.x `background_wait`: the run waits for background jobs
       // (`background_wait`), or the daemon stopped jobs still running after
@@ -386,7 +396,20 @@ export interface SpawnContext {
    * and other ephemeral context that belongs in the normal conversation layer.
    */
   prompt: string;
+  /**
+   * The agent's own directory: where the runtime's files of Raft's go (MCP
+   * entries, transport files, caches, session stores keyed by it), and,
+   * without `sessionCwd`, where its session starts.
+   */
   workingDirectory: string;
+  /**
+   * #40 `raft worker start --cwd`: a Worker's session (and its shell) starts
+   * here, a directory of the parent's choosing that Raft never writes to.
+   * Read only where a launch passes the session's or the process's `cwd`
+   * (`launchSessionCwd`), and for Codex Auto's writable roots; every file of
+   * Raft's stays in `workingDirectory`. Absent: `workingDirectory`.
+   */
+  sessionCwd?: string;
   /**
    * Absolute path to the bundled `slock` cli entry script. Drivers that have
    * been ported to CLI-first communication inject this into the spawned process
@@ -886,7 +909,7 @@ export interface RuntimeDriver {
   /**
    * The same probe off the event loop, preferred by the detection round
    * (`detectRuntimesAsync` in the `__detect-runtimes` child) where a driver
-   * has one: OAR's installation probes are asynchronous (OpenCode). The
+   * has one: OAR's installation probes are asynchronous (OpenCode, Bottega). The
    * in-process synchronous round still calls `probe`.
    */
   probeAsync?(): Promise<RuntimeProbeResult>;
@@ -994,6 +1017,8 @@ export interface RuntimeDriver {
    * models. Runs on explicit model reads — not per-turn.
    */
   detectModels?(ctx?: RuntimeModelDetectionContext): Promise<RuntimeModelSourceOutcome>;
+  /** `detectModels` lists with `ctx.env` (the OAR-only runtimes): `raft worker runtimes` may list with a parent's env. */
+  readonly detectModelsTakesEnv?: boolean;
 }
 
 /** See RuntimeDriver.quietOutputDeadline. */
@@ -1009,6 +1034,17 @@ export interface RuntimeQuietOutputDeadline {
 export interface RuntimeModelDetectionContext {
   tracer?: Tracer;
   span?: ActiveSpan;
+  /**
+   * An env overlay for the listing (an agent's Environment Variables, as its
+   * launch adds them). Only a driver with `detectModelsTakesEnv` reads it.
+   */
+  env?: Readonly<Record<string, string>>;
+  /**
+   * The runtime CLI version last reported by the daemon's own readiness probe
+   * (`lastReadyRuntimeVersions[runtime]`), so drivers that call OAR's
+   * `listModels` can skip a redundant `--version` spawn on every probe.
+   */
+  runtimeVersion?: string;
 }
 
 /** Task #1310: open provider calls at one moment. `oldest` is the longest-open call, absent when none is open. */

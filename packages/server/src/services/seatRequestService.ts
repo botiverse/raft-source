@@ -1,3 +1,4 @@
+import { primaryJobReady } from "../db/primaryAvailability";
 import { insertMessageBody } from "./messageBodyWriter";
 // Seat requests (task #10 #proj-commercial): a member or admin who runs out of
 // Pro seats asks an owner for them with an action card in their DM, the same
@@ -13,7 +14,7 @@ import { insertMessageBody } from "./messageBodyWriter";
 // (seatJoinBlockService.ts). Contract:
 // docs/contracts/seat-limits.md.
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, eq, inArray, isNotNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import {
   GENERAL_UPGRADE_GATE,
@@ -811,33 +812,75 @@ export async function sendCreateAgentCard(args: ResolveSeatRequestArgs): Promise
 }
 
 /**
- * The server left Free: open Pro requests from its people are done (not left
- * to expire), and each requester is told. Called when the plan changes
- * (billingService).
+ * The server left Free: every open `plan:upgrade` card on it is done (not
+ * left to expire), an agent's offer as much as a person's request (#triage:#760:
+ * an agent's card used to stay open after the payment it offered), and each
+ * person who asked is told (an agent's card has nobody to tell). Called when
+ * the plan changes (billingService) and from the hourly sweep
+ * (sweepUpgradeCardsOnPaidServers), so a paid server's cards close even when
+ * no plan change reaches it. Idempotent: only `prepared` cards end, each once
+ * (endInTransaction). Returns how many cards ended.
  */
 export async function completeUpgradeRequests(
   io: SocketServer | null | undefined,
   serverId: string,
   orchestrator: AgentOrchestrator | null | undefined = null,
-): Promise<void> {
-  if (await isServerOnFreePlan(serverId)) return;
-  const open = await getDb().select({ messageId: actionCards.messageId }).from(actionCards).where(and(
+): Promise<number> {
+  if (await isServerOnFreePlan(serverId)) return 0;
+  const open = await getDb().select({
+    cardId: actionCards.id,
+    messageId: actionCards.messageId,
+    requesterUserId: actionCards.requesterUserId,
+  }).from(actionCards).where(and(
     eq(actionCards.serverId, serverId),
     eq(actionCards.actionType, "plan:upgrade"),
     eq(actionCards.state, "prepared"),
-    isNotNull(actionCards.requesterUserId),
   ));
-  for (const { messageId } of open) {
+  let ended = 0;
+  for (const { cardId, messageId, requesterUserId } of open) {
     try {
-      const request = await loadRequest(messageId);
-      if (await endRequest(request, "executed", { executedAt: new Date().toISOString() }, null)) {
-        await emitUpdated(io, messageId);
-        await replyToRequester({ io, orchestrator }, messageId, null, { kind: "upgraded" });
-      }
+      const metadata = await getDb().transaction((tx) => endInTransaction(tx, cardId, messageId, "executed", { executedAt: new Date().toISOString() }, null));
+      if (!metadata) continue;
+      ended += 1;
+      await emitUpdated(io, messageId);
+      if (requesterUserId) await replyToRequester({ io, orchestrator }, messageId, null, { kind: "upgraded" });
     } catch (err) {
-      console.error("[seat-requests] could not complete upgrade request", messageId, err instanceof Error ? err.message : err);
+      console.error("[seat-requests] could not complete upgrade card", messageId, err instanceof Error ? err.message : err);
     }
   }
+  return ended;
+}
+
+/**
+ * The backstop of completeUpgradeRequests: every server whose row is on a
+ * paid plan (`servers.plan`, which every paid source projects: Stripe,
+ * prepaid, AppSumo) and still has an open `plan:upgrade` card gets its cards
+ * closed (completeUpgradeRequests checks the entitlement itself): one a plan
+ * change left open before agents' cards were closed too, one prepared while
+ * the payment landed, or one a path that changes the plan without
+ * billingService's reconcile left. Driven from the paid servers, so the
+ * read is an index probe per paid server (idx_action_cards_server_state), not a
+ * scan of every Free server's open offers. Hourly, with the expiry sweep.
+ * Returns how many cards ended.
+ */
+export async function sweepUpgradeCardsOnPaidServers(
+  io: SocketServer | null | undefined,
+  orchestrator: AgentOrchestrator | null | undefined = null,
+): Promise<number> {
+  const paid = await getDb().select({ id: servers.id }).from(servers).where(and(
+    sql`${servers.plan} <> 'free'`,
+    isNull(servers.deletedAt),
+    sql`exists (select 1 from ${actionCards} where ${actionCards.serverId} = ${servers.id} and ${actionCards.state} = 'prepared' and ${actionCards.actionType} = 'plan:upgrade')`,
+  ));
+  let ended = 0;
+  for (const { id } of paid) {
+    try {
+      ended += await completeUpgradeRequests(io, id, orchestrator);
+    } catch (err) {
+      console.error("[seat-requests] could not close upgrade cards", id, err instanceof Error ? err.message : err);
+    }
+  }
+  return ended;
 }
 
 /**
@@ -889,14 +932,22 @@ export async function sweepExpiredSeatRequests(
   return ended;
 }
 
-/** Hourly (and once soon after start): ends person requests and join notices past their TTL. */
+/**
+ * Hourly (and once soon after start): ends person requests and join notices
+ * past their TTL, and closes open upgrade cards on paid servers
+ * (sweepUpgradeCardsOnPaidServers).
+ */
 export function startSeatRequestExpiryWorker(
   io: SocketServer | null | undefined,
   orchestrator: AgentOrchestrator | null | undefined,
 ): { stop(): void } {
+  const ready = primaryJobReady();
   const sweep = () => {
+    if (!ready()) return;
     void sweepExpiredSeatRequests(io, orchestrator)
-      .catch((err) => console.error("[seat-requests] expiry sweep failed:", err instanceof Error ? err.message : err));
+      .catch((err) => console.error("[seat-requests] expiry sweep failed:", err instanceof Error ? err.message : err))
+      .then(() => sweepUpgradeCardsOnPaidServers(io, orchestrator))
+      .catch((err) => console.error("[seat-requests] upgrade card sweep failed:", err instanceof Error ? err.message : err));
   };
   const first = setTimeout(sweep, 60_000);
   first.unref?.();

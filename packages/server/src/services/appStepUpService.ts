@@ -13,17 +13,17 @@
  *      under a challenge of its own kind bound to R (passkeys.ts
  *      `{ appStepUpRequestId }`), answered from a WEBAUTHN_ORIGINS origin;
  *      the row goes pending -> approved (approved_at = the assertion's time)
- *      with a one-time code, sent only to the return URI.
+ *      with a one-time code, sent only to the return URI; the row keeps
+ *      which passkey answered (step_up_passkey_id).
  *   3. complete (the app's bearer, which must be F of U again, plus the PKCE
  *      verifier and the code within 2 minutes): approved -> completed, and F's
  *      second_factor_verified_at becomes approved_at (never later: the
- *      step-up window is not extended by the handoff).
+ *      step-up window is not extended by the handoff), and its
+ *      step_up_passkey_id the request's passkey (removing that passkey then
+ *      signs F out, passkeyManagement.ts).
  * Nothing marks F verified before step 3, so someone holding F's tokens who
  * sends U the genuine link gains nothing: the code reaches only U's own app,
  * which is not waiting for it, and there is no status endpoint.
- *
- * Behind the flag `app_web_step_up_v1` (by person, default off): while off
- * for U, start answers 404 `not_enabled` and every other step "not found".
  */
 import { randomBytes } from "node:crypto";
 import { and, eq, gt, inArray, isNull, sql } from "drizzle-orm";
@@ -41,7 +41,6 @@ import {
   storedClient,
   type AppLoginClient,
 } from "./appLoginService";
-import { evaluateFeatureFlag, APP_WEB_STEP_UP_FEATURE_FLAG_KEY } from "./featureFlagService";
 import { hashOneTimeCode, isPkceChallenge, pkceVerifierMatches } from "./loopbackRedirect";
 import { SecondFactorError, parseStepUpAnswer, withSecondFactorAnswer } from "./secondFactor/management";
 import { groupPasskeys, activePasskeys, startPasskeyAssertion, type StartedPasskeyAssertion } from "./secondFactor/passkeys";
@@ -67,20 +66,11 @@ export function isStepUpAction(value: unknown): value is StepUpAction {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(STEP_UP_ACTIONS, value);
 }
 
-export async function isAppWebStepUpEnabled(userId: string): Promise<boolean> {
-  try {
-    return (await evaluateFeatureFlag({ key: APP_WEB_STEP_UP_FEATURE_FLAG_KEY, userId })).enabled === true;
-  } catch {
-    return false;
-  }
-}
-
 function trace(stage: "start" | "verify" | "complete" | "cancel", attrs: Record<string, string | boolean> = {}): void {
   addTraceEvent("auth.app_web_step_up", { stage, ...attrs });
 }
 
 export type AppStepUpStartError =
-  | "not_enabled"
   | "return_uri_not_allowed"
   | "client_mismatch"
   | "code_challenge_invalid"
@@ -100,7 +90,6 @@ export async function startAppStepUp(input: {
   | { ok: true; requestId: string; expiresAt: Date; client: AppLoginClient }
   | { ok: false; error: AppStepUpStartError }
 > {
-  if (!(await isAppWebStepUpEnabled(input.userId))) return { ok: false, error: "not_enabled" };
   const client = appStepUpClientForReturnUri(input.returnUri);
   if (!client) return { ok: false, error: "return_uri_not_allowed" };
   if (input.clientId !== undefined && input.clientId !== client.id) return { ok: false, error: "client_mismatch" };
@@ -142,11 +131,11 @@ export async function startAppStepUp(input: {
 
 export type AppStepUpResolveError = "request_not_found" | "request_expired" | "request_already_resolved";
 
-/** A pending step-up whose person has the flag on; "not found" otherwise. */
+/** A pending step-up bound to a person and live sign-in; "not found" otherwise. */
 async function loadPendingStepUp(requestId: string) {
   const pending = await loadPending(requestId, "step_up");
   const userId = pending.ok ? pending.row.userId : pending.row?.userId;
-  if (!userId || !(await isAppWebStepUpEnabled(userId))) return { ok: false as const, error: "request_not_found" as const };
+  if (!userId) return { ok: false as const, error: "request_not_found" as const };
   // The app's sign-in is gone (its family row deleted, target SET NULL).
   if (pending.ok && !pending.row.targetFamilyId) return { ok: false as const, error: "request_not_found" as const };
   return pending;
@@ -239,9 +228,10 @@ export async function verifyAppStepUp(requestId: string, body: unknown): Promise
       accept: (checked) => checked.rpGroup === "legacy" && checked.webOrigin,
       context: "app_web_step_up",
     },
-  }, async (tx) => {
+  }, async (tx, ctx) => {
     const [updated] = await tx.update(appLoginRequests)
-      .set({ status: "approved", codeHash: hashOneTimeCode(code), approvedAt: now })
+      // The passkey that answered: F's step_up_passkey_id once redeemed (completeAppStepUp).
+      .set({ status: "approved", codeHash: hashOneTimeCode(code), approvedAt: now, stepUpPasskeyId: ctx.passkeyId })
       .where(and(
         eq(appLoginRequests.id, requestId),
         eq(appLoginRequests.purpose, "step_up"),
@@ -276,7 +266,7 @@ export async function cancelAppStepUp(requestId: string): Promise<
   return { ok: true, redirectUrl: callbackUrl(updated.returnUri, requestId, { error: "access_denied" }) };
 }
 
-export type AppStepUpCompleteError = "not_enabled" | "code_not_found" | "code_expired" | "code_consumed" | "pkce_mismatch" | "return_uri_mismatch";
+export type AppStepUpCompleteError = "code_not_found" | "code_expired" | "code_consumed" | "pkce_mismatch" | "return_uri_mismatch";
 
 /**
  * Step 3, with the app's bearer (U, F): the code must be a step-up's for
@@ -284,7 +274,8 @@ export type AppStepUpCompleteError = "not_enabled" | "code_not_found" | "code_ex
  * request's 5, with the PKCE verifier and the start's return URI; a wrong
  * verifier or return URI does not use it up. Single use (approved ->
  * completed). Then F is marked verified as of the passkey's time
- * (approved_at; a later verification of F is kept), method passkey, while
+ * (approved_at; a later verification of F is kept, with its method and
+ * step-up passkey), method passkey and the request's passkey, while
  * F is a live `full` sign-in of U's (else it answers as an expired code).
  * The person's `users` row is taken first, as every revoke takes it, so a
  * revoke of F commits before (refused) or after the mark.
@@ -296,7 +287,6 @@ export async function completeAppStepUp(tx: DatabaseTransaction, input: {
   codeVerifier: string;
   returnUri: string;
 }): Promise<{ ok: true; verifiedAt: Date } | { ok: false; error: AppStepUpCompleteError }> {
-  if (!(await isAppWebStepUpEnabled(input.userId))) return { ok: false, error: "not_enabled" };
   if (!input.code || input.code.length > 256) return { ok: false, error: "code_not_found" };
   const [row] = await tx.select().from(appLoginRequests)
     .where(and(eq(appLoginRequests.codeHash, hashOneTimeCode(input.code)), eq(appLoginRequests.purpose, "step_up"))).limit(1);
@@ -319,7 +309,7 @@ export async function completeAppStepUp(tx: DatabaseTransaction, input: {
       eq(appLoginRequests.status, "approved"),
       isNull(appLoginRequests.consumedAt),
     ))
-    .returning({ approvedAt: appLoginRequests.approvedAt });
+    .returning({ approvedAt: appLoginRequests.approvedAt, stepUpPasskeyId: appLoginRequests.stepUpPasskeyId });
   if (!consumed?.approvedAt) return { ok: false, error: "code_consumed" };
   const at = sql`${consumed.approvedAt.toISOString()}::timestamptz`;
   // Never moves an existing, later verification of F back (nor its method).
@@ -328,6 +318,7 @@ export async function completeAppStepUp(tx: DatabaseTransaction, input: {
     .set({
       secondFactorVerifiedAt: sql`CASE WHEN ${older} THEN ${at} ELSE ${sessionFamilies.secondFactorVerifiedAt} END`,
       secondFactorMethod: sql`CASE WHEN ${older} THEN 'passkey' ELSE ${sessionFamilies.secondFactorMethod} END`,
+      stepUpPasskeyId: sql`CASE WHEN ${older} THEN ${consumed.stepUpPasskeyId}::uuid ELSE ${sessionFamilies.stepUpPasskeyId} END`,
     })
     .where(and(
       eq(sessionFamilies.id, input.familyId),

@@ -7,6 +7,7 @@ import { lazySchema } from "../lazySchema";
 import type { AgentApiClient } from "../agentApiClient";
 import type { AgentApiMessageSearchResponse } from "../agentApiContract";
 import { formatAgentMessages } from "../agentMessageText";
+import { isMeasuredInFrames } from "../knowledgeContext";
 import { formatArtifactsAlsoMatch } from "../agentText/artifacts";
 import { formatAgentSearchResults } from "../agentText/search";
 import { artifactsMatchQuery, probeWithin } from "./artifacts";
@@ -149,7 +150,7 @@ export async function searchMessages(
   const { offset: _offset, ...requestWithoutOffset } = request;
   const nextArgs = nextCursor
     ? { ...requestWithoutOffset, sort: "recent" as const, cursor: nextCursor }
-    : { ...request, offset: (request.offset ?? 0) + data.results.length };
+    : { ...request, offset: data.nextOffset ?? ((request.offset ?? 0) + data.results.length) };
   const query = request.query?.trim();
   const continueHint = nextCursor && query
     ? RAFT_HINTS.messageSearch({
@@ -185,7 +186,7 @@ export async function searchMessages(
     // "empty" means everything was searched and nothing matched; a search that
     // stopped before older messages with nothing found yet is "incomplete"
     // (next is continue_search). A page with results stays "results".
-    state: data.results.length > 0 ? "results" : incomplete ? "incomplete" : "empty",
+    state: data.results.length > 0 ? "results" : incomplete || hasMore ? "incomplete" : "empty",
     data: page,
     next,
     text: formatAgentSearchResults(page.query, {
@@ -228,6 +229,8 @@ export async function resolveMessage(
   const message = projectRaftMessage(result.data.message, options.hints);
   if (!message) return failureOutcome(opError("INVALID_RESPONSE", { message: "The resolved message carries no conversation identity." }));
   const page = result.data.body_page;
+  // The message in the writing the Server measured its page in (`measured_writing`); the writing from before when the response names none.
+  const frames = isMeasuredInFrames(result.data);
   const bodyPage: RaftMessageBodyPage | undefined = page ? { from: page.from, next: page.next, totalBytes: page.total_bytes } : undefined;
   if (bodyPage && bodyPage.next !== null) {
     const messageId = message.id ?? request.messageId;
@@ -237,7 +240,7 @@ export async function resolveMessage(
       state: "continues",
       data: { ...message, bodyPage },
       next: hintStep("read_rest", rest, "The body goes on past this page; only the page that reaches its end counts the message as read.", options.hints, { messageId, from: bodyPage.next }),
-      text: `${formatAgentMessages([toAgentMessageLike(message.raw)], options.hints)}\nMessage continues. Rest: ${formatHint(rest, options.hints)}`,
+      text: `${formatAgentMessages([toAgentMessageLike(message.raw)], options.hints, frames)}\nMessage continues. Rest: ${formatHint(rest, options.hints)}`,
     };
   }
   return {
@@ -251,7 +254,7 @@ export async function resolveMessage(
       options.hints,
       { target: message.target, around: message.id ?? request.messageId },
     ),
-    text: formatAgentMessages([toAgentMessageLike(message.raw)], options.hints),
+    text: formatAgentMessages([toAgentMessageLike(message.raw)], options.hints, frames),
   };
 }
 

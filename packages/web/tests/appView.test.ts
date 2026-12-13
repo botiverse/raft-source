@@ -206,68 +206,81 @@ test("a text confirmation doesn't count while its flag is off", () => {
 const status = (over: Partial<McpAppListItem["status"]> = {}): McpAppListItem["status"] =>
   ({ health: "reachable", toolCount: 12, connectionCount: 1, actionNeeded: 0, ...over });
 
-test("sign-in expired: not produced while the server sends no default connection status", () => {
-  // Today's list item: an unreachable server and agents needing action are
-  // not an expired sign-in.
+test("an older server's item (no reason): the default account's status, read for App managers only", () => {
+  // No reason and no default connection status: an unreachable server and agents needing action are not a state.
   const today = service({ status: status({ health: "unreachable", actionNeeded: 2 }) });
-  assert.equal("defaultConnectionStatus" in today.status, false);
+  assert.equal("reason" in today.status, false);
   const troubled = connectedServiceView(today, manager);
   assert.equal(troubled.state, "normal");
   assert.equal(troubled.needsAttention, false);
   // A suspended installation is not a card state either.
   assert.equal(raftAppView(installed({ installStatus: "suspended" }), manager).state, "normal");
+  const cases = [["expired", "sign_in_expired", "signInAgain"], ["needs_auth", "needs_sign_in", "signIn"], ["error", "unreachable", null]] as const;
+  for (const [defaultConnectionStatus, state, step] of cases) {
+    const item = service({ status: status({ defaultConnectionStatus }) });
+    const view = connectedServiceView(item, manager);
+    assert.equal(view.state, state, defaultConnectionStatus);
+    assert.equal(view.step, step, defaultConnectionStatus);
+    assert.equal(view.needsAttention, true);
+    // Anyone else's card is normal, whatever the item carries (the server sends them null there).
+    const forMember = connectedServiceView(item, member);
+    assert.equal(forMember.state, "normal", defaultConnectionStatus);
+    assert.equal(forMember.needsAttention, false);
+  }
+  for (const defaultConnectionStatus of [null, "ready", "pending"] as const) {
+    assert.equal(connectedServiceView(service({ status: status({ defaultConnectionStatus }) }), manager).state, "normal");
+  }
 });
 
-test("sign-in expired: from the default connection's status once the server sends it", () => {
-  for (const defaultConnectionStatus of ["expired", "needs_auth"] as const) {
-    const view = connectedServiceView(service({ status: status({ defaultConnectionStatus }) }), manager);
-    assert.equal(view.state, "signInExpired");
-    assert.equal(view.needsAttention, true);
+test("a connected service's reason is every viewer's; its step is an App manager's (#wg-apps-ux:#51)", () => {
+  const cases = [
+    ["sign_in_expired", "signInAgain"],
+    ["needs_sign_in", "signIn"],
+    ["needs_api_key", "addKey"],
+    ["unreachable", null],
+    ["disabled", null],
+  ] as const;
+  for (const [reason, managerStep] of cases) {
+    // The reason wins over an older server's field.
+    const item = service({ status: status({ reason, defaultConnectionStatus: "ready" }) });
+    const asManager = connectedServiceView(item, manager);
+    assert.equal(asManager.state, reason);
+    assert.equal(asManager.step, managerStep, reason);
+    assert.equal(asManager.needsAttention, true);
+    const asMember = connectedServiceView(item, member);
+    assert.equal(asMember.state, reason);
+    // The list item doesn't say whether members may connect their own account: text only.
+    assert.equal(asMember.step, null, reason);
   }
-  // No default account (null); ready; a sign-in in progress.
-  for (const defaultConnectionStatus of [null, "ready", "pending"] as const) {
-    const view = connectedServiceView(service({ status: status({ defaultConnectionStatus }) }), manager);
-    assert.equal(view.state, "normal");
+  // Null (usable, or not checked yet) and a reason this web has no words for: normal, whatever else the item says.
+  for (const reason of [null, "quota_exceeded"]) {
+    const view = connectedServiceView(service({ status: status({ reason: reason as McpAppListItem["status"]["reason"], defaultConnectionStatus: "expired" }) }), manager);
+    assert.equal(view.state, "normal", String(reason));
+    assert.equal(view.step, null);
     assert.equal(view.needsAttention, false);
   }
   const sorted = sortAppViews([
-    connectedServiceView(service({ id: "ok" }), manager),
-    connectedServiceView(service({ id: "expired", status: status({ defaultConnectionStatus: "expired" }) }), manager),
+    connectedServiceView(service({ id: "ok", status: status({ reason: null }) }), member),
+    connectedServiceView(service({ id: "expired", status: status({ reason: "sign_in_expired" }) }), member),
   ]);
   assert.deepEqual(sorted.map((view) => view.id), ["expired", "ok"]);
 });
 
-test("cannot connect: the default connection fails", () => {
-  const view = connectedServiceView(service({ status: status({ defaultConnectionStatus: "error" }) }), manager);
-  assert.equal(view.state, "cannotConnect");
-  assert.equal(view.needsAttention, true);
-});
-
-test("a connected service's connection state is the manager's: anyone else's card is normal, whatever the item carries", () => {
-  // The server sends null to a viewer who doesn't manage Apps; the mapper doesn't rely on it.
-  for (const defaultConnectionStatus of ["expired", "needs_auth", "error"] as const) {
-    const item = service({ status: status({ defaultConnectionStatus }) });
-    assert.notEqual(connectedServiceView(item, manager).state, "normal", defaultConnectionStatus);
-    const view = connectedServiceView(item, member);
-    assert.equal(view.state, "normal", defaultConnectionStatus);
-    assert.equal(view.needsAttention, false, defaultConnectionStatus);
-  }
-});
-
 test("every state but normal needs attention, and the strongest one shows", () => {
-  assert.deepEqual(APP_CARD_STATE_PRECEDENCE, ["cannotConnect", "signInExpired", "updateNeedsApproval", "normal"]);
+  assert.deepEqual(APP_CARD_STATE_PRECEDENCE, ["unreachable", "sign_in_expired", "needs_sign_in", "needs_api_key", "disabled", "updateNeedsApproval", "normal"]);
   assert.equal(strongestAppCardState([]), "normal");
   assert.equal(strongestAppCardState(["normal"]), "normal");
   assert.equal(strongestAppCardState(["updateNeedsApproval", "normal"]), "updateNeedsApproval");
-  assert.equal(strongestAppCardState(["updateNeedsApproval", "signInExpired"]), "signInExpired");
-  assert.equal(strongestAppCardState(["updateNeedsApproval", "signInExpired", "cannotConnect"]), "cannotConnect");
+  assert.equal(strongestAppCardState(["updateNeedsApproval", "sign_in_expired"]), "sign_in_expired");
+  assert.equal(strongestAppCardState(["updateNeedsApproval", "sign_in_expired", "unreachable"]), "unreachable");
   const views = [
     raftAppView(installed(), manager),
     raftAppView(installed({ permissionApprovalRequired: true }), manager),
-    connectedServiceView(service({ status: status({ defaultConnectionStatus: "expired" }) }), manager),
-    connectedServiceView(service({ status: status({ defaultConnectionStatus: "error" }) }), manager),
+    connectedServiceView(service({ status: status({ reason: "sign_in_expired" }) }), manager),
+    connectedServiceView(service({ status: status({ reason: "unreachable" }) }), manager),
   ];
-  assert.deepEqual(views.map((view) => view.state), ["normal", "updateNeedsApproval", "signInExpired", "cannotConnect"]);
+  assert.deepEqual(views.map((view) => view.state), ["normal", "updateNeedsApproval", "sign_in_expired", "unreachable"]);
+  assert.deepEqual(views.map((view) => view.step), [null, "review", "signInAgain", null]);
   for (const view of views) assert.equal(view.needsAttention, view.state !== "normal");
 });
 
@@ -362,6 +375,13 @@ test("another Server's text is shown inert, this Server's as written", () => {
   const ours = raftAppView(builtHere({ name: raw, description: raw }), manager);
   assert.equal(ours.name, raw);
   assert.equal(ours.description, raw);
+  // The one-line description (#17622): another Server's inert as its field `summary`, this Server's as written;
+  // none (or an older server's record without it) is null, and the card shows the description.
+  assert.equal(raftAppView(installed({ summary: raw }), manager).summary, renderThirdPartyInertText({ field: "summary", value: raw }));
+  assert.equal(raftAppView(builtHere({ summary: raw }), manager).summary, raw);
+  assert.equal(raftAppView(installed(), manager).summary, null);
+  assert.equal(raftAppView(builtHere(), manager).summary, null);
+  assert.equal(listingView(appListing({}, installed({ installedAt: null, installationId: null, summary: raw })), manager).summary, renderThirdPartyInertText({ field: "summary", value: raw }));
 });
 
 test("the detail adds only facts the endpoints send", () => {

@@ -43,10 +43,12 @@ test("clientRequestHeaders: the platform and this web build's version, in every 
   assert.deepEqual(withWindow({ navigator: {}, matchMedia: () => ({ matches: false }) }, () => clientRequestHeaders()), {
     "X-Raft-Client-Platform": "browser",
     "X-Raft-Client-Version": WEB_APP_VERSION,
+    "X-Raft-Media-Capabilities": "signed_thumbnails_v1",
   });
   assert.deepEqual(withWindow({ raftDesktop: { isDesktop: true }, navigator: {} }, () => clientRequestHeaders()), {
     "X-Raft-Client-Platform": "desktop_app",
     "X-Raft-Client-Version": WEB_APP_VERSION,
+    "X-Raft-Media-Capabilities": "signed_thumbnails_v1",
   });
 });
 
@@ -54,11 +56,16 @@ test("the shared API client and the token refresh both send the client headers",
   const axios = (await import("axios")).default;
   const { default: api } = await import("../src/api/client");
   const { refreshTokensWithDedupe } = await import("../src/utils/refreshCoordinator");
-  const seen: Array<{ url: string; platform: unknown; version: unknown }> = [];
+  const seen: Array<{ url: string; platform: unknown; version: unknown; mediaCaps: unknown }> = [];
   const adapter = async (config: { url?: string; headers: Record<string, unknown> } & Record<string, unknown>) => {
     const headers = config.headers as { get?: (name: string) => unknown } & Record<string, unknown>;
     const read = (name: string) => (typeof headers.get === "function" ? headers.get(name) : headers[name]);
-    seen.push({ url: String(config.url), platform: read("X-Raft-Client-Platform"), version: read("X-Raft-Client-Version") });
+    seen.push({
+      url: String(config.url),
+      platform: read("X-Raft-Client-Platform"),
+      version: read("X-Raft-Client-Version"),
+      mediaCaps: read("X-Raft-Media-Capabilities"),
+    });
     const data = String(config.url).endsWith("/auth/refresh") ? { accessToken: "a2", refreshToken: "r2" } : {};
     return { data, status: 200, statusText: "OK", headers: {}, config };
   };
@@ -84,6 +91,7 @@ test("the shared API client and the token refresh both send the client headers",
   for (const request of seen) {
     assert.equal(request.platform, "browser", request.url);
     assert.ok(typeof request.version === "string" && request.version.length > 0, request.url);
+    assert.equal(request.mediaCaps, "signed_thumbnails_v1", request.url);
   }
   assert.ok(seen[1]!.url.endsWith("/auth/refresh"));
 });

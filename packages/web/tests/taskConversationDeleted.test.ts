@@ -4,7 +4,7 @@ import type { InboxGroupCount, InboxItem } from "../src/store/inboxStore";
 import { useServerStore } from "../src/store/serverStore";
 import { useTaskStore } from "../src/store/taskStore";
 import { applyTaskDeleted, isTaskDeletedForTarget, registerTaskRealtimeHandlers } from "../src/store/taskRealtimeSync";
-import { useThreadStore } from "../src/store/threadStore";
+import { openTaskConversationSlot, useThreadStore } from "../src/store/threadStore";
 import type { FollowedThread } from "../src/store/threadStore";
 
 // Task v2: deleting a task deletes its conversation server-side, and
@@ -57,7 +57,7 @@ const group: InboxGroupCount = { channelId: "channel-1", channelName: "general",
 
 test("task:deleted with its conversation drops the Activity, Unfollowed and followed rows and closes the task dialog", () => {
   seedServer();
-  useThreadStore.getState().openTaskConversation({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
+  openTaskConversationSlot({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
   useThreadStore.setState({
     followedThreads: [followed("conv-1"), followed("conv-2", { taskId: "task-2" })],
     taskFollowOverrides: { "conv-1": true, "conv-2": true },
@@ -92,11 +92,11 @@ test("task:deleted with its conversation drops the Activity, Unfollowed and foll
 test("a dialog bound to the deleted conversation closes; another task's dialog and a pre-v2 thread dialog stay", () => {
   seedServer();
   // Bound to the conversation (as seen from this surface) under another key.
-  useThreadStore.getState().openTaskConversation({ taskId: "task-other", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
+  openTaskConversationSlot({ taskId: "task-other", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
   applyTaskDeleted({ channelId: "channel-1", taskId: "task-1", conversationChannelId: "conv-1" });
   assert.ok(useThreadStore.getState().taskModal === null);
 
-  useThreadStore.getState().openTaskConversation({ taskId: "task-2", parentChannelId: "channel-1", conversationChannelId: "conv-2" });
+  openTaskConversationSlot({ taskId: "task-2", parentChannelId: "channel-1", conversationChannelId: "conv-2" });
   applyTaskDeleted({ channelId: "channel-1", taskId: "task-1", conversationChannelId: "conv-1" });
   assert.equal(useThreadStore.getState().taskModal?.taskId, "task-2", "another task's dialog stays open");
 
@@ -113,7 +113,7 @@ test("a dialog bound to the deleted conversation closes; another task's dialog a
 
 test("task:deleted without a conversation closes that task's dialog and leaves the lists alone", () => {
   seedServer();
-  useThreadStore.getState().openTaskConversation({ taskId: "task-1", parentChannelId: "channel-1" });
+  openTaskConversationSlot({ taskId: "task-1", parentChannelId: "channel-1" });
   useThreadStore.setState({ followedThreads: [followed("conv-2", { taskId: "task-2" })] });
   useInboxStore.setState({ items: [activityRow("conv-2", 1)], totalCount: 1, totalUnreadCount: 1, activeUnreadCount: 1 });
 
@@ -132,7 +132,7 @@ test("the socket handler applies task:deleted", () => {
     on: (event, handler) => handlers.set(event, handler),
     off: (event) => handlers.delete(event),
   });
-  useThreadStore.getState().openTaskConversation({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
+  openTaskConversationSlot({ taskId: "task-1", parentChannelId: "channel-1", conversationChannelId: "conv-1" });
   useThreadStore.setState({ followedThreads: [followed("conv-1")] });
   useInboxStore.setState({ items: [activityRow("conv-1", 1)], totalCount: 1, totalUnreadCount: 1, activeUnreadCount: 1 });
 

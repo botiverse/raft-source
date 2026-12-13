@@ -13,6 +13,8 @@ export interface DeliveryHoldCarrier {
   deliveryHold?: DeliveryHoldActivityDiagnostic;
   /** The session's reported live service tier (e.g. `default`, `priority`, `fast`), when known. */
   serviceTier?: string;
+  /** The session's reported live applied reasoning effort (e.g. `medium`, `high`), when known. */
+  appliedReasoningEffort?: string;
 }
 
 /**
@@ -29,9 +31,11 @@ export function runningWorkersOf(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }
 
-/** Whether two states hold the same delivery hold and live service tier (absent equals absent). */
+/** Whether two states hold the same delivery hold, live service tier, and live reasoning effort (absent equals absent). */
 export function sameDeliveryHoldCarrier(a: DeliveryHoldCarrier | undefined, b: DeliveryHoldCarrier | undefined): boolean {
-  return sameDeliveryHold(a?.deliveryHold, b?.deliveryHold) && a?.serviceTier === b?.serviceTier;
+  return sameDeliveryHold(a?.deliveryHold, b?.deliveryHold)
+    && a?.serviceTier === b?.serviceTier
+    && a?.appliedReasoningEffort === b?.appliedReasoningEffort;
 }
 
 /** The typed carriers an activity snapshot (socket push or REST read) may bring. */
@@ -54,8 +58,9 @@ export function withTypedCarriers(state: AgentActivityState, carriers: ActivityT
   if (carriers.toolStuck) state = { ...state, toolStuck: carriers.toolStuck };
   // Not tied to a detail kind either: the daemon holds its deliveries.
   if (carriers.deliveryHold) state = { ...state, deliveryHold: carriers.deliveryHold };
-  // Not tied to a detail kind either: the session's reported live service tier.
+  // Not tied to a detail kind either: the session's reported live service tier and applied reasoning effort.
   if (carriers.serviceTier) state = { ...state, serviceTier: carriers.serviceTier };
+  if (carriers.appliedReasoningEffort) state = { ...state, appliedReasoningEffort: carriers.appliedReasoningEffort };
   const runningWorkers = runningWorkersOf(carriers.runningWorkers);
   if (runningWorkers) state = { ...state, runningWorkers };
   // #wg-rbac:#57: the code rides only an error (a known code; a newer one is none).
@@ -108,9 +113,12 @@ export function attachSocketTypedCarriers(nextActivity: AgentActivityState, deta
   if (event.deliveryHold) {
     nextActivity.deliveryHold = event.deliveryHold;
   }
-  // Any frame (and the coarse state) may carry the session's live service tier.
+  // Any frame (and the coarse state) may carry the session's live service tier and applied reasoning effort.
   if (event.serviceTier) {
     nextActivity.serviceTier = event.serviceTier;
+  }
+  if (event.appliedReasoningEffort) {
+    nextActivity.appliedReasoningEffort = event.appliedReasoningEffort;
   }
   // Any frame (and the coarse state) states it; one without it means none.
   const runningWorkers = runningWorkersOf(event.runningWorkers);

@@ -15,6 +15,7 @@ function EscapeLink({ form, children, ...props }: {
   onClick: () => void;
   disabled: boolean;
   "data-testid": string;
+  "data-switch-server-through"?: "";
   children: ReactNode;
 }) {
   if (form === "link") return <TextLink {...props}>{children}</TextLink>;
@@ -96,6 +97,9 @@ export default function SetupSessionFooter({
         onClick={handleSwitchServer}
         disabled={disabled}
         data-testid="setup-switch-server"
+        // SWITCH_SERVER_THROUGH_ATTR (layerGuard.ts): while this link works, the Server menu may switch servers from
+        // the step it sits in (host/hostCommands.ts). Not while the step is busy: its request would land after.
+        data-switch-server-through={disabled ? undefined : ""}
       >
         {formatMessage({ id: "layout.onboarding.switchServer" })}
       </EscapeLink>

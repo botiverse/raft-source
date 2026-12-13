@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from "react";
 import { useIntl } from "react-intl";
+import { isAppWriteGroup } from "@botiverse/raft-shared";
 import type { AppNotificationGroup } from "@botiverse/raft-shared";
 import { Select, SelectContent, SelectIcon, SelectItem, SelectItemIndicator, SelectItemText, SelectList, SelectTrigger, SelectValue, TableCell, TableRow } from "@botiverse/raft-ui";
 import { APP_NOTIFICATION_GROUP_META, permissionGroupLabel, toggleAppNotificationGroup } from "./appNotificationSelection";
@@ -23,7 +24,7 @@ export function AppPermissionAccessRow({
   const selected = value.groups.includes(group);
   const accessOptions = useMemo(() => [
     { value: "none", label: formatMessage({ id: "settings.connectedApps.appPermissions.none" }) },
-    { value: "enabled", label: formatMessage({ id: group === "agent_reminder_write" ? "settings.connectedApps.appPermissions.write" : "settings.connectedApps.appPermissions.read" }) },
+    { value: "enabled", label: formatMessage({ id: isAppWriteGroup(group) ? "settings.connectedApps.appPermissions.write" : "settings.connectedApps.appPermissions.read" }) },
   ], [formatMessage, group]);
   const handleValueChange = useCallback((access: string | null) => {
     if (access === null) return;

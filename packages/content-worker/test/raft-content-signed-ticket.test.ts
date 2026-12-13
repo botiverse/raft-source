@@ -457,7 +457,7 @@ test("the Worker refuses a page that is no path below the version, a page on a c
 /** The frame's document as the shell carries it (a JSON string), unescaped enough to read its markup. */
 const carried = (body: string) => body.replace(/\\u003c/gi, "<").replace(/\\u003e/gi, ">").replaceAll('\\"', '"');
 
-const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}/`;
+const PDFJS_STATIC_DIR = `/_raft/static/pdfjs@${PDFJS_VERSION}-legacy/`;
 
 test("a Markdown file and a PDF that aren't the entry open at the page made beside each, with Raft's static fonts and pdf.js on the Artifact's origin", async (t) => {
   const app = await setup(t);

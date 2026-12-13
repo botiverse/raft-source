@@ -7,6 +7,7 @@ import type { RaftFailure } from "@botiverse/raft-shared";
 import { AGENT_API_ARTIFACT_ERROR_CODES, AGENT_API_CLIENT_UPGRADE_REQUIRED_CODE, AGENT_API_RATE_LIMITED_CODE, opError } from "@botiverse/raft-shared/src/agentCliSurface";
 
 import { rateLimitedCliError } from "../../core/apiFailure";
+import { oneLineValue } from "../../core/outsideText";
 import { CliError, cliError, heldOnceCliError, type CliErrorCode, serverRefusalCode } from "../../core/errors";
 
 /** The Artifacts codes the CLI shows as they are (CliErrorCode lists each). */
@@ -103,6 +104,6 @@ export function splitArgs<O extends object>(args: readonly unknown[], count: num
 export function refuseExtraArguments(command: unknown, declared: number, hint: string): void {
   const given = (command as { args?: unknown[] } | undefined)?.args;
   if (Array.isArray(given) && given.length > declared) {
-    throw new CliError({ code: "INVALID_ARG", message: `Unexpected argument${given.length - declared === 1 ? "" : "s"}: ${given.slice(declared).join(" ")}`, suggestedNextAction: hint });
+    throw new CliError({ code: "INVALID_ARG", message: `Unexpected argument${given.length - declared === 1 ? "" : "s"}: ${given.slice(declared).map((word) => oneLineValue(String(word))).join(" ")}`, suggestedNextAction: hint });
   }
 }

@@ -13,6 +13,7 @@ import { useAuthStore } from "../src/store/authStore";
 import { useServerStore } from "../src/store/serverStore";
 import {
   REGISTERED_SERVER_FEATURE_FLAG_KEYS,
+  SERVER_FEATURE_FLAG_STALE_MS,
   getServerFeatureFlagSnapshot,
   prefetchServerFeatureFlags,
   publishServerFeatureFlagValuesFromLabsReadback,
@@ -22,11 +23,10 @@ import {
   resetServerFeatureFlagsForTests,
   setServerFeatureFlagForTests,
   setServerFeatureFlagRetryBackoffForTests,
+  startServerFeatureFlagRefreshOnFocus,
   INTERACTIVE_LINK_CARDS_FEATURE_FLAG_KEY,
   CHAT_OBJECT_WINDOW_FLAG_KEY,
   INBOX_READ_INPLACE_FLAG_KEY,
-  INBOX_MESSAGE_INPLACE_FLAG_KEY,
-  INBOX_ROW_POSITION_FLAG_KEY,
   HUMAN_AVATAR_BUILDER_FEATURE_FLAG_KEY,
   REFERRAL_SOURCE_PROMPT_FEATURE_FLAG_KEY,
   MOBILE_PHONE_HEADER_ACTION_FLAG_KEY,
@@ -63,7 +63,7 @@ test("Slack Bridge master gate is registered and fail-closed before server evalu
 });
 
 test("retired flags are not registered: the web never asks for them (#raft-architecture:#32)", () => {
-  for (const key of ["activity_overview_web_v0", "app_bot_ui_v0", "bulk_change_model_web_v0", "thread_unread_badge_v0", "sidebar_mark_all_read_v0", "computers_rack_overview_v0", "agent_upgrade_card", "server_guest_v0", "external_channels_v1", "artifact_mini_window_v0", "deep_links_v1", "web_preview_v0", "desktop_web_preview_view_v0", "agent_usage_v0", "drafts_section_v0"]) {
+  for (const key of ["activity_overview_web_v0", "app_bot_ui_v0", "bulk_change_model_web_v0", "thread_unread_badge_v0", "sidebar_mark_all_read_v0", "computers_rack_overview_v0", "agent_upgrade_card", "server_guest_v0", "external_channels_v1", "artifact_mini_window_v0", "deep_links_v1", "web_preview_v0", "desktop_web_preview_view_v0", "agent_usage_v0", "drafts_section_v0", "im_bridges_unified_v0"]) {
     assert.equal((REGISTERED_SERVER_FEATURE_FLAG_KEYS as readonly string[]).includes(key), false, key);
   }
 });
@@ -111,16 +111,8 @@ test("inbox read in place is registered under the migration's key and fail close
   assert.equal(readServerFeatureFlag("server-a", INBOX_READ_INPLACE_FLAG_KEY), false);
 });
 
-test("inbox message in place is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(INBOX_MESSAGE_INPLACE_FLAG_KEY, "inbox_message_inplace_v1");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INBOX_MESSAGE_INPLACE_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", INBOX_MESSAGE_INPLACE_FLAG_KEY), false);
-});
-
-test("inbox row position is registered under the migration's key and fail closed before server evaluation", () => {
-  assert.equal(INBOX_ROW_POSITION_FLAG_KEY, "inbox_row_position_v1");
-  assert.ok(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes(INBOX_ROW_POSITION_FLAG_KEY));
-  assert.equal(readServerFeatureFlag("server-a", INBOX_ROW_POSITION_FLAG_KEY), false);
+test("inbox message in place is no longer read: the web does not register inbox_message_inplace_v1 (#raft-feature-flag:#48)", () => {
+  assert.equal(REGISTERED_SERVER_FEATURE_FLAG_KEYS.includes("inbox_message_inplace_v1" as never), false);
 });
 
 test("Claude limit resets are registered under the shared key and fail closed before server evaluation", () => {
@@ -522,4 +514,68 @@ test("logout invalidates the resolved server feature-flag session cache", () => 
     false,
     "a new login must not inherit the previous session's evaluated flags",
   );
+});
+
+test("focus re-read waits 30 min, only refreshes the active server, skips background Desktop serverViews, and refreshes stale servers on switch", async () => {
+  assert.equal(SERVER_FEATURE_FLAG_STALE_MS, 30 * 60_000);
+  vi.useFakeTimers();
+  const baseTime = 1_700_000_000_000;
+  vi.setSystemTime(baseTime);
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const requested: string[] = [];
+  api.post = (async (_url: string, body?: unknown) => {
+    const serverId = (body as { serverId: string }).serverId;
+    requested.push(serverId);
+    return {
+      data: {
+        evaluations: [{ key: CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY, enabled: requested.length > 2 }],
+      },
+    };
+  }) as typeof api.post;
+
+  const serverA = { id: "server-a", name: "A", slug: "a", role: "member", plan: "free" };
+  const serverB = { id: "server-b", name: "B", slug: "b", role: "member", plan: "free" };
+  useServerStore.setState({ current: serverA, servers: [serverA, serverB] } as never);
+
+  const stop = startServerFeatureFlagRefreshOnFocus();
+  try {
+    await prefetchServerFeatureFlags("server-a");
+    await prefetchServerFeatureFlags("server-b");
+    assert.deepEqual(requested, ["server-a", "server-b"]);
+
+    // 5 minutes is no longer stale (was 5 min, now 30 min).
+    vi.setSystemTime(baseTime + 5 * 60_000 + 1_000);
+    window.dispatchEvent(new window.Event("focus"));
+    await Promise.resolve();
+    assert.deepEqual(requested, ["server-a", "server-b"], "focus at 5 min does not re-evaluate");
+
+    // Past 30 min while staged behind another Desktop serverView: skips.
+    vi.setSystemTime(baseTime + SERVER_FEATURE_FLAG_STALE_MS + 1_000);
+    (window as { raftDesktop?: unknown }).raftDesktop = {
+      serverViews: { isForeground: () => false },
+    };
+    window.dispatchEvent(new window.Event("focus"));
+    await Promise.resolve();
+    assert.deepEqual(requested, ["server-a", "server-b"], "background Desktop serverView skips focus re-read");
+
+    // Back in foreground: refreshes ONLY the active server (server-a), not inactive server-b.
+    delete (window as { raftDesktop?: unknown }).raftDesktop;
+    window.dispatchEvent(new window.Event("focus"));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(requested, ["server-a", "server-b", "server-a"], "focus re-evaluates only active server");
+
+    // Switching back to stale server-b triggers a non-blocking background refresh for server-b.
+    useServerStore.setState({ current: serverB, servers: [serverA, serverB] } as never);
+    const cachedB = await prefetchServerFeatureFlags("server-b");
+    assert.equal(cachedB.resolved, true);
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    assert.deepEqual(requested, ["server-a", "server-b", "server-a", "server-b"], "stale non-active server refreshes on switch");
+    assert.equal(readServerFeatureFlag("server-b", CHANNEL_ANNOUNCEMENT_FEATURE_FLAG_KEY), true);
+  } finally {
+    stop();
+    delete (window as { raftDesktop?: unknown }).raftDesktop;
+    visibility.mockRestore();
+    vi.useRealTimers();
+  }
 });

@@ -511,7 +511,7 @@ export default function ArtifactCommentsPanel({ onClose = null }: {
             <Tooltip content={sortLabel}>
               <DropdownMenuTrigger
                 render={(
-                  <PanelAction aria-label={sortLabel} className="data-popup-open:bg-fill-medium" data-testid="artifact-comments-sort">
+                  <PanelAction aria-label={sortLabel} data-testid="artifact-comments-sort">
                     <ArrowDownUp />
                   </PanelAction>
                 )}

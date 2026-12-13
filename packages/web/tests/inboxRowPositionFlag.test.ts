@@ -1,13 +1,12 @@
 /**
- * #244 step 2 (inbox_row_position_v1, default off): each listed Activity row
+ * #244 step 2 (formerly flag inbox_row_position_v1, now always on): each listed Activity row
  * follows the per-row position rule (shared reduceActivityRow /
  * activityLiveUnread, store/inboxRowPosition.ts). A live message in order
  * re-reads nothing; one at or below the row's delivered position that this
  * client had not applied re-reads that one row (`?ids=`, trigger
  * ambiguous_seq), never the list; at most one row read is in flight per row,
  * rows waiting go in one read; an answer older than the row leaves it; the
- * drift check carries the answer's X-Raft-Inbox-Backend unchanged. Flag off:
- * the list re-reads as before.
+ * drift check carries the answer's X-Raft-Inbox-Backend unchanged.
  */
 import assert from "node:assert/strict";
 import type { InboxItem } from "../src/store/inboxStore";
@@ -34,7 +33,7 @@ const { acceptActivityReadAllAck } = await import("../src/store/activityReadStat
 const { useMessageStore } = await import("../src/store/messageStore");
 const { useChannelStore } = await import("../src/store/channelStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { __setStateTransitionEmitterForTest } = await import("../src/utils/stateTransitionTrace");
 const { default: api } = await import("../src/api/client");
 
@@ -126,14 +125,13 @@ function serve() {
   }) as typeof api.get;
 }
 
-function reset(items: InboxItem[], flagOn: boolean) {
+function reset(items: InboxItem[]) {
   cancelInboxBackgroundRefresh();
   triggerServerReset();
   resetInPlaceDriftForTests();
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, flagOn);
   // Another channel is open, so a live message counts unread.
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {} });
   useInboxStore.setState({
@@ -197,18 +195,8 @@ async function settle() {
 
 const listRead = (trigger: string) => ({ ids: null, reason: "realtime_fallback", trigger, coalesced: "1" });
 
-test("flag off: a live message on a listed row re-reads the list, as before", async () => {
-  reset([channelRow(), rowB()], false);
-  try {
-    served = [servedA(101, 3), rowB()];
-    socketHandler("message:new")(message(101));
-    await settle();
-    assert.deepEqual(reads, [listRead("message_new")]);
-  } finally { restore(); }
-});
-
-test("flag on: live messages in order re-read nothing, and the answer after them is taken with nothing re-read (in_order_live_before_answer)", async () => {
-  reset([channelRow(), rowB()], true);
+test("live messages in order re-read nothing, and the answer after them is taken with nothing re-read (in_order_live_before_answer)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     socketHandler("message:new")(message(101));
     socketHandler("message:new")(message(102));
@@ -236,9 +224,9 @@ test("flag on: live messages in order re-read nothing, and the answer after them
   } finally { restore(); }
 });
 
-test("flag on: a message at or below the delivered position, not applied here, re-reads that row only, once (reverse_commit_live_after_answer)", async () => {
+test("a message at or below the delivered position, not applied here, re-reads that row only, once (reverse_commit_live_after_answer)", async () => {
   // The row as an answer at 101 delivered it: 101 committed before 100, and the answer missed 100.
-  reset([servedA(101, 1), rowB()], true);
+  reset([servedA(101, 1), rowB()]);
   try {
     socketHandler("message:new")(message(100));
     await vi.advanceTimersByTimeAsync(0);
@@ -253,8 +241,8 @@ test("flag on: a message at or below the delivered position, not applied here, r
   } finally { restore(); }
 });
 
-test("flag on: at most one row read in flight per row; rows waiting go in one read", async () => {
-  reset([servedA(101, 1), rowB({ latestActivitySeq: "60" })], true);
+test("at most one row read in flight per row; rows waiting go in one read", async () => {
+  reset([servedA(101, 1), rowB({ latestActivitySeq: "60" })]);
   try {
     let release!: () => void;
     hold = new Promise<void>((resolve) => { release = resolve; });
@@ -279,8 +267,8 @@ test("flag on: at most one row read in flight per row; rows waiting go in one re
   } finally { restore(); }
 });
 
-test("flag on: an answer older than the row's delivered position leaves the row; one at it keeps the newer message on top (older_answer_kept, answer_reapplies_above)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an answer older than the row's delivered position leaves the row; one at it keeps the newer message on top (older_answer_kept, answer_reapplies_above)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     socketHandler("message:new")(message(101));
     await settle();
@@ -305,8 +293,8 @@ test("flag on: an answer older than the row's delivered position leaves the row;
   } finally { restore(); }
 });
 
-test("flag on: the drift check carries the answer's X-Raft-Inbox-Backend unchanged, with reread=position", async () => {
-  reset([channelRow(), rowB()], true);
+test("the drift check carries the answer's X-Raft-Inbox-Backend unchanged, with reread=position", async () => {
+  reset([channelRow(), rowB()]);
   try {
     socketHandler("message:new")(message(101));
     await settle();
@@ -322,8 +310,8 @@ test("flag on: the drift check carries the answer's X-Raft-Inbox-Backend unchang
   } finally { restore(); }
 });
 
-test("flag on: a row re-read's answer that agrees with the row is a noop row check, with its trigger and backend", async () => {
-  reset([servedA(101, 1), rowB()], true);
+test("a row re-read's answer that agrees with the row is a noop row check, with its trigger and backend", async () => {
+  reset([servedA(101, 1), rowB()]);
   try {
     socketHandler("message:new")(message(100));
     // The view has nothing new for the row: the answer agrees with what is shown.
@@ -340,25 +328,120 @@ test("flag on: a row re-read's answer that agrees with the row is a noop row che
   } finally { restore(); }
 });
 
-test("flag on: a row re-read's answer that disagrees is a conflict row check (unread, mention, position), with its trigger", async () => {
-  reset([servedA(101, 1), rowB()], true);
+test("a row re-read's answer that disagrees is a conflict row check (unread, mention), with its trigger and field", async () => {
+  reset([servedA(101, 1), rowB()]);
   try {
     socketHandler("message:new")(message(100));
-    served = [{ ...servedA(102, 3), hasMention: true }, rowB()];
+    served = [{ ...servedA(101, 3), hasMention: true }, rowB()];
     await settle();
     assert.equal(traces.length, 1);
     assert.equal(traces[0].outcome, "conflict");
     assert.equal(traces[0].attrs["inbox.inplace.scope"], "row");
     assert.equal(traces[0].attrs["inbox.inplace.trigger"], "ambiguous_seq");
-    assert.equal(traces[0].attrs["inbox.inplace.result"], "unread+mention+position");
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "unread+mention");
+    assert.equal(traces[0].attrs["inbox.inplace.field"], "unread");
     assert.equal(traces[0].attrs["inbox.inplace.sample_rate"], "1");
     assert.equal(traces[0].attrs["inbox.inplace.backend"], "risingwave");
-    assert.match(traces[0].detail, /^trigger=ambiguous_seq;existed=1;result=unread\+mention\+position;unread=1\/3;mention=0\/1;position=101\/102;reread=position/);
+    assert.match(traces[0].detail, /^trigger=ambiguous_seq;existed=1;result=unread\+mention;unread=1\/3;mention=0\/1;position=101\/101;field=unread;reread=position/);
   } finally { restore(); }
 });
 
-test("flag on: a persisted read of a listed row read here re-reads nothing", async () => {
-  reset([channelRow(), rowB()], true);
+test("a row conflict on the position alone says field=position; on the position and the unread, field=both", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [servedA(100, 1), rowB()];
+    await settle();
+    assert.equal(traces.length, 1);
+    assert.equal(traces[0].outcome, "conflict");
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "position");
+    assert.equal(traces[0].attrs["inbox.inplace.field"], "position");
+
+    socketHandler("message:new")(message(99, { id: "message-99b" }));
+    served = [servedA(100, 4), rowB()];
+    await settle();
+    assert.equal(traces.length, 2);
+    assert.equal(traces[1].attrs["inbox.inplace.result"], "unread+position");
+    assert.equal(traces[1].attrs["inbox.inplace.field"], "both");
+  } finally { restore(); }
+});
+
+// #raft-architecture:#67: a row read's answer at a newer message than the row, that differs, is the view
+// ahead of the row (not a conflict); the next answer covering the row says whether it converged.
+test("a row read's answer ahead of the row is served_ahead (noop, field, check id); the next list answer is its follow-up", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [{ ...servedA(102, 3), hasMention: true }, rowB()];
+    await settle();
+    assert.equal(traces.length, 1);
+    const first = traces[0];
+    assert.equal(first.outcome, "noop");
+    assert.equal(first.attrs["inbox.inplace.result"], "served_ahead");
+    assert.equal(first.attrs["inbox.inplace.scope"], "row");
+    assert.equal(first.attrs["inbox.inplace.field"], "both");
+    assert.equal(first.attrs["inbox.inplace.sample_rate"], "1");
+    assert.ok(first.attrs["inbox.inplace.check_id"]);
+    assert.match(first.detail, /;result=served_ahead;unread=1\/3;mention=0\/1;position=101\/102;served_ahead_drift=unread\+mention\+position;field=both;check_id=/);
+    assert.equal(rowA().latestActivitySeq, "102", "the row took the answer");
+
+    // The next list answer covers the row and agrees with what it shows now.
+    requestInboxBackgroundRefresh("activity_changed");
+    await settle();
+    const followups = traces.filter((trace) => trace.attrs["inbox.inplace.result"] === "served_ahead_followup");
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0].outcome, "noop");
+    assert.equal(followups[0].attrs["inbox.inplace.converged"], "true");
+    assert.equal(followups[0].attrs["inbox.inplace.check_id"], first.attrs["inbox.inplace.check_id"]);
+    assert.equal(followups[0].attrs["inbox.inplace.sample_rate"], first.attrs["inbox.inplace.sample_rate"]);
+    assert.equal(followups[0].attrs["inbox.inplace.field"], "both");
+    assert.equal(followups[0].attrs["inbox.inplace.scope"], "list");
+  } finally { restore(); }
+});
+
+test("a row served_ahead whose next row read still differs from the row: served_ahead_followup converged=false (conflict, its field)", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [servedA(102, 3), rowB()];
+    await settle();
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "served_ahead");
+    const checkId = traces[0].attrs["inbox.inplace.check_id"];
+    // Another message the row cannot place: its row read is the next answer covering the row; the server's count moved on.
+    socketHandler("message:new")(message(99, { id: "message-99b" }));
+    served = [servedA(102, 5), rowB()];
+    await settle();
+    const followups = traces.filter((trace) => trace.attrs["inbox.inplace.result"] === "served_ahead_followup");
+    assert.equal(followups.length, 1);
+    assert.equal(followups[0].outcome, "conflict");
+    assert.equal(followups[0].attrs["inbox.inplace.converged"], "false");
+    assert.equal(followups[0].attrs["inbox.inplace.field"], "unread");
+    assert.equal(followups[0].attrs["inbox.inplace.check_id"], checkId);
+    assert.equal(followups[0].attrs["inbox.inplace.scope"], "row");
+  } finally { restore(); }
+});
+
+test("a row served_ahead whose next answer is still behind what it saw waits, then expires at 5 minutes", async () => {
+  reset([servedA(101, 1), rowB()]);
+  try {
+    socketHandler("message:new")(message(100));
+    served = [servedA(103, 3), rowB()];
+    await settle();
+    assert.equal(traces[0].attrs["inbox.inplace.result"], "served_ahead");
+    served = [servedA(102, 3), rowB()];
+    requestInboxBackgroundRefresh("activity_changed");
+    await settle();
+    assert.equal(traces.filter((trace) => String(trace.attrs["inbox.inplace.result"]).startsWith("served_ahead_")).length, 0, "an answer behind it does not cover it");
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    const expired = traces.filter((trace) => trace.attrs["inbox.inplace.result"] === "served_ahead_expired");
+    assert.equal(expired.length, 1);
+    assert.equal(expired[0].attrs["inbox.inplace.not_judged_cause"], "followup_missing");
+    assert.equal(expired[0].attrs["inbox.inplace.check_id"], traces[0].attrs["inbox.inplace.check_id"]);
+  } finally { restore(); }
+});
+
+test("a persisted read of a listed row read here re-reads nothing", async () => {
+  reset([channelRow(), rowB()]);
   try {
     notifyChannelReadLocally("channel-a");
     notifyChannelReadPersistedLocally({ channelId: "channel-a", serverId: SERVER, serverEpoch: 1, principalId: getCurrentPrincipalId() });
@@ -368,8 +451,8 @@ test("flag on: a persisted read of a listed row read here re-reads nothing", asy
   } finally { restore(); }
 });
 
-test("flag on: my own send's echo (the store had it) re-reads nothing", async () => {
-  reset([channelRow({ unreadCount: 0, firstUnreadMessageId: null }), rowB()], true);
+test("my own send's echo (the store had it) re-reads nothing", async () => {
+  reset([channelRow({ unreadCount: 0, firstUnreadMessageId: null }), rowB()]);
   try {
     const own = message(101, { senderId: ME, senderName: "me" });
     useMessageStore.getState().addMessage(own, "channel-room");
@@ -386,8 +469,8 @@ function muteA() {
   useChannelStore.setState({ channels: [{ id: "channel-a", activityMuted: true, muteFromSeq: 101 }], dmChannels: [] } as never);
 }
 
-test("flag on: past a mute, a message without a mention of me leaves the row as it is and re-reads nothing (muted_message_leaves_row)", async () => {
-  reset([channelRow(), rowB()], true);
+test("past a mute, a message without a mention of me leaves the row as it is and re-reads nothing (muted_message_leaves_row)", async () => {
+  reset([channelRow(), rowB()]);
   muteA();
   try {
     socketHandler("message:new")(message(101));
@@ -401,8 +484,8 @@ test("flag on: past a mute, a message without a mention of me leaves the row as 
   } finally { restore(); useChannelStore.setState({ channels: [], dmChannels: [] } as never); }
 });
 
-test("flag on: past a mute, a mention of me lights the row's @ without counting or moving it, re-reading nothing (muted_mention_lights_without_moving)", async () => {
-  reset([channelRow(), rowB()], true);
+test("past a mute, a mention of me lights the row's @ without counting or moving it, re-reading nothing (muted_mention_lights_without_moving)", async () => {
+  reset([channelRow(), rowB()]);
   muteA();
   try {
     socketHandler("message:new")(message(101, { mentions: [{ type: "user", id: ME }] } as Partial<Message>));
@@ -423,19 +506,8 @@ test("flag on: past a mute, a mention of me lights the row's @ without counting 
   } finally { restore(); useChannelStore.setState({ channels: [], dmChannels: [] } as never); }
 });
 
-test("flag off: past a mute, a mention of me re-reads the list, as before", async () => {
-  reset([channelRow(), rowB()], false);
-  muteA();
-  try {
-    served = [channelRow({ hasMention: true }), rowB()];
-    socketHandler("message:new")(message(101, { mentions: [{ type: "user", id: ME }] } as Partial<Message>));
-    await settle();
-    assert.deepEqual(reads, [listRead("message_new")]);
-  } finally { restore(); useChannelStore.setState({ channels: [], dmChannels: [] } as never); }
-});
-
-test("flag on: a row the row re-read does not return (no longer listed for the viewer) re-reads the list (row_missing)", async () => {
-  reset([servedA(101, 1), rowB()], true);
+test("a row the row re-read does not return (no longer listed for the viewer) re-reads the list (row_missing)", async () => {
+  reset([servedA(101, 1), rowB()]);
   try {
     socketHandler("message:new")(message(100));
     // The route leaves out a row that no longer qualifies (access lost, archived, Done elsewhere).
@@ -454,8 +526,8 @@ function liveInOrder(count: number, from = 101) {
   for (let seq = from; seq < from + count; seq += 1) socketHandler("message:new")(message(seq));
 }
 
-test("flag on: one live message in 20 applied in place is audited: its row read once (position_audit)", async () => {
-  reset([channelRow(), rowB()], true);
+test("one live message in 20 applied in place is audited: its row read once (position_audit)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     liveInOrder(POSITION_AUDIT_EVERY - 1);
     await settle();
@@ -470,8 +542,8 @@ test("flag on: one live message in 20 applied in place is audited: its row read 
   } finally { restore(); }
 });
 
-test("flag on: an audit that agrees is a noop row check; one that disagrees a conflict; both with trigger position_audit", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit that agrees is a noop row check; one that disagrees a conflict; both with trigger position_audit", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(120, 22), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -493,8 +565,8 @@ test("flag on: an audit that agrees is a noop row check; one that disagrees a co
   } finally { restore(); }
 });
 
-test("flag on: an audited row that moved again before the answer is recorded not judged", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audited row that moved again before the answer is recorded not judged", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(120, 22), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -514,8 +586,8 @@ test("flag on: an audited row that moved again before the answer is recorded not
 // #triage:#244 run 4: 6 of 7 set-aside audits were thread rows whose object a
 // metadata refresh rebuilt (thread:updated's reply count and last activity
 // for the reply already counted) with the same position, unread and @.
-test("flag on: an audited row rebuilt with the same position, unread and @ before the answer is still judged (match)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audited row rebuilt with the same position, unread and @ before the answer is still judged (match)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(120, 22), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -532,8 +604,8 @@ test("flag on: an audited row rebuilt with the same position, unread and @ befor
 // An audit answer behind its row (the view a moment behind the live message,
 // #triage:#244): judged after the merge, verified only up to the answer, then
 // read once more and judged in full.
-test("flag on: an audit answer one message behind is match_up_to_answer (answer_behind=1), and its follow-up read is judged in full", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit answer one message behind is match_up_to_answer (answer_behind=1), and its follow-up read is judged in full", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(119, 21), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -565,8 +637,8 @@ test("flag on: an audit answer one message behind is match_up_to_answer (answer_
   } finally { restore(); }
 });
 
-test("flag on: an audit answer behind whose count below its position disagrees is a conflict up to the answer", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit answer behind whose count below its position disagrees is a conflict up to the answer", async () => {
+  reset([channelRow(), rowB()]);
   try {
     // The answer says 25 unread by 119; with 120 on top that is 26, not the 22 shown.
     served = [servedA(119, 25), rowB()];
@@ -579,8 +651,8 @@ test("flag on: an audit answer behind whose count below its position disagrees i
   } finally { restore(); }
 });
 
-test("flag on: a follow-up whose answer is still behind is recorded not judged (answer_behind)", async () => {
-  reset([channelRow(), rowB()], true);
+test("a follow-up whose answer is still behind is recorded not judged (answer_behind)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(119, 21), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -597,8 +669,8 @@ test("flag on: a follow-up whose answer is still behind is recorded not judged (
   } finally { restore(); }
 });
 
-test("flag on: a follow-up still waiting when the server switches is recorded not judged (server_switched)", async () => {
-  reset([channelRow(), rowB()], true);
+test("a follow-up still waiting when the server switches is recorded not judged (server_switched)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     served = [servedA(119, 21), rowB()];
     liveInOrder(POSITION_AUDIT_EVERY);
@@ -644,8 +716,8 @@ function holdReads(): () => void {
   return () => { hold = null; release(); };
 }
 
-test("flag on: audits that agree are each sent (sample_rate 1), not sampled like other agreements", async () => {
-  reset([channelRow(), rowB()], true);
+test("audits that agree are each sent (sample_rate 1), not sampled like other agreements", async () => {
+  reset([channelRow(), rowB()]);
   try {
     scheduleAudit();
     await settle();
@@ -657,8 +729,8 @@ test("flag on: audits that agree are each sent (sample_rate 1), not sampled like
   } finally { restore(); }
 });
 
-test("flag on: an audit a re-read of its row supersedes is recorded not judged (superseded_by_reread)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit a re-read of its row supersedes is recorded not judged (superseded_by_reread)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     scheduleAudit();
     // At the row's delivered position, not applied here: the row is re-read, in the audit's place.
@@ -669,11 +741,12 @@ test("flag on: an audit a re-read of its row supersedes is recorded not judged (
   } finally { restore(); }
 });
 
-test("flag on: an audit due while the page is hidden is recorded not judged (page_hidden)", async () => {
-  reset([channelRow(), rowB()], true);
-  Object.defineProperty(globalThis, "document", { value: { visibilityState: "hidden" }, configurable: true });
+test("an audit due while the page is hidden is recorded not judged (page_hidden)", async () => {
+  reset([channelRow(), rowB()]);
   try {
+    // Scheduled while visible; the page hides before its read is due.
     scheduleAudit();
+    Object.defineProperty(globalThis, "document", { value: { visibilityState: "hidden" }, configurable: true });
     await settle();
     assert.deepEqual(reads, [], "a hidden page reads nothing");
     assertOneNotJudged("page_hidden");
@@ -683,8 +756,33 @@ test("flag on: an audit due while the page is hidden is recorded not judged (pag
   }
 });
 
-test("flag on: an audit whose answer a read change overtook is recorded not judged (read_changed)", async () => {
-  reset([channelRow(), rowB()], true);
+// #raft-architecture:#67: visible-only sampling. A message applied while hidden is not in the 1-in-20 sample.
+test("live messages applied while the page is hidden neither count toward the audit sample nor schedule an audit", async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    served = [servedA(140, 42), rowB()];
+    liveInOrder(5);
+    // Hidden: 20 more, which with the 5 before would have made the 20th.
+    Object.defineProperty(globalThis, "document", { value: { visibilityState: "hidden" }, configurable: true });
+    liveInOrder(POSITION_AUDIT_EVERY, 106);
+    Reflect.deleteProperty(globalThis, "document");
+    await settle();
+    assert.deepEqual(reads, [], "no audit read");
+    assert.deepEqual(auditChecks(), [], "no audit, so none ends page_hidden");
+    liveInOrder(POSITION_AUDIT_EVERY - 6, 126);
+    await settle();
+    assert.deepEqual(reads, [], "19 visible messages so far");
+    liveInOrder(1, 140);
+    await settle();
+    assert.deepEqual(reads.map((read) => read.reason), ["position_audit"], "the 20th visible one is audited");
+  } finally {
+    Reflect.deleteProperty(globalThis, "document");
+    restore();
+  }
+});
+
+test("an audit whose answer a read change overtook is recorded not judged (read_changed)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     const release = holdReads();
     scheduleAudit();
@@ -698,8 +796,8 @@ test("flag on: an audit whose answer a read change overtook is recorded not judg
   } finally { restore(); }
 });
 
-test("flag on: an audit whose read fails is recorded not judged (request_failed)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit whose read fails is recorded not judged (request_failed)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     api.get = (async () => { throw new Error("offline"); }) as typeof api.get;
     scheduleAudit();
@@ -708,8 +806,8 @@ test("flag on: an audit whose read fails is recorded not judged (request_failed)
   } finally { restore(); }
 });
 
-test("flag on: an audit whose answer leaves the row out is recorded not judged (row_missing)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit whose answer leaves the row out is recorded not judged (row_missing)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     scheduleAudit();
     served = [rowB()];
@@ -718,8 +816,8 @@ test("flag on: an audit whose answer leaves the row out is recorded not judged (
   } finally { restore(); }
 });
 
-test("flag on: an audit whose row is no longer listed when the answer comes is recorded not judged (row_unlisted)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit whose row is no longer listed when the answer comes is recorded not judged (row_unlisted)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     const release = holdReads();
     scheduleAudit();
@@ -731,8 +829,8 @@ test("flag on: an audit whose row is no longer listed when the answer comes is r
   } finally { restore(); }
 });
 
-test("flag on: an audit still waiting when the server switches is recorded not judged (server_switched)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit still waiting when the server switches is recorded not judged (server_switched)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     scheduleAudit();
     triggerServerReset();
@@ -742,8 +840,8 @@ test("flag on: an audit still waiting when the server switches is recorded not j
   } finally { restore(); }
 });
 
-test("flag on: an audit in flight when the server switches is recorded not judged on its answer (server_switched)", async () => {
-  reset([channelRow(), rowB()], true);
+test("an audit in flight when the server switches is recorded not judged on its answer (server_switched)", async () => {
+  reset([channelRow(), rowB()]);
   try {
     const release = holdReads();
     scheduleAudit();
@@ -762,8 +860,8 @@ test("flag on: an audit in flight when the server switches is recorded not judge
 // message after the open must still count.
 const staleRow = () => channelRow({ unreadCount: 15, hasMention: true, firstMentionMessageId: "message-90" });
 
-async function openWhileListReadInFlight(flagOn: boolean, servedAfterOpen: () => InboxItem[]) {
-  reset([staleRow(), rowB()], flagOn);
+async function openWhileListReadInFlight(servedAfterOpen: () => InboxItem[]) {
+  reset([staleRow(), rowB()]);
   let release!: () => void;
   hold = new Promise<void>((resolve) => { release = resolve; });
   served = [staleRow(), rowB()];
@@ -779,22 +877,20 @@ async function openWhileListReadInFlight(flagOn: boolean, servedAfterOpen: () =>
   };
 }
 
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: a list answer sent before a row was opened does not bring back its unread or @`, async () => {
-    try {
-      const answer = await openWhileListReadInFlight(flagOn, () => [staleRow(), rowB()]);
-      answer();
-      await vi.advanceTimersByTimeAsync(10);
-      assert.equal(rowA().unreadCount, 0);
-      assert.equal(rowA().hasMention, false);
-      assert.equal(traces.filter((trace) => trace.outcome === "conflict").length, 0, "the drift check judges the row as read");
-    } finally { restore(); }
-  });
-}
-
-test("flag on: a message that arrives after the open still counts, against a list answer sent before the open", async () => {
+test(`a list answer sent before a row was opened does not bring back its unread or @`, async () => {
   try {
-    const answer = await openWhileListReadInFlight(true, () => [staleRow(), rowB()]);
+    const answer = await openWhileListReadInFlight(() => [staleRow(), rowB()]);
+    answer();
+    await vi.advanceTimersByTimeAsync(10);
+    assert.equal(rowA().unreadCount, 0);
+    assert.equal(rowA().hasMention, false);
+    assert.equal(traces.filter((trace) => trace.outcome === "conflict").length, 0, "the drift check judges the row as read");
+  } finally { restore(); }
+});
+
+test("a message that arrives after the open still counts, against a list answer sent before the open", async () => {
+  try {
+    const answer = await openWhileListReadInFlight(() => [staleRow(), rowB()]);
     socketHandler("message:new")(message(101));
     assert.equal(rowA().unreadCount, 1, "the new message counts");
     answer();
@@ -803,9 +899,9 @@ test("flag on: a message that arrives after the open still counts, against a lis
   } finally { restore(); }
 });
 
-test("flag on: an answer that has a message newer than the open is taken as served (the suppression ends)", async () => {
+test("an answer that has a message newer than the open is taken as served (the suppression ends)", async () => {
   try {
-    const answer = await openWhileListReadInFlight(true, () => [servedA(101, 16), rowB()]);
+    const answer = await openWhileListReadInFlight(() => [servedA(101, 16), rowB()]);
     answer();
     await vi.advanceTimersByTimeAsync(10);
     assert.equal(rowA().latestActivitySeq, "101");
@@ -813,8 +909,8 @@ test("flag on: an answer that has a message newer than the open is taken as serv
   } finally { restore(); }
 });
 
-test("flag on: a row read sent before the open does not bring back its unread", async () => {
-  reset([staleRow(), rowB()], true);
+test("a row read sent before the open does not bring back its unread", async () => {
+  reset([staleRow(), rowB()]);
   try {
     let release!: () => void;
     hold = new Promise<void>((resolve) => { release = resolve; });
@@ -837,8 +933,8 @@ test("flag on: a row read sent before the open does not bring back its unread", 
 // conversation's messages are loaded here gets its unread from their
 // read-state projection, and its live patch adds nothing; the row's record
 // must still say the message counts, or an answer behind it drops it.
-test("flag on: on a loaded conversation, a live message counts once, and an answer behind it keeps it", async () => {
-  reset([channelRow(), rowB()], true);
+test("on a loaded conversation, a live message counts once, and an answer behind it keeps it", async () => {
+  reset([channelRow(), rowB()]);
   try {
     // Channel A was opened here earlier: its messages are loaded, read through 98.
     consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 98, readStateVersion: 2 });
@@ -861,98 +957,90 @@ test("flag on: on a loaded conversation, a live message counts once, and an answ
 // message that reached the server while the socket was down is not loaded
 // here, so that projection does not cover it; a list answer that has it, at
 // the same read state, must not be lowered back to the projection's count.
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: an answer with a message newer than the loaded projection keeps its served count`, async () => {
-    reset([channelRow(), rowB()], flagOn);
-    try {
-      consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 98, readStateVersion: 2 });
-      servedRead = { readStateVersion: 2, maxReadSeq: "98" }; // every answer is at this same read
-      useMessageStore.setState((state) => ({
-        channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100)] },
-        channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
-      }));
-      assert.equal(useMessageStore.getState().applyReadStateProjection("channel-a").unreadCount, 2, "the loaded messages project 2");
-      // Answer A: through 100, 2 unread (the projection agrees).
-      served = [servedA(100, 2), rowB()];
-      requestInboxBackgroundRefresh("reconnect");
-      await settle();
-      assert.equal(rowA().unreadCount, 2);
-      // Message 101 reaches the server but never arrives here. Answer B has it, same read state.
-      served = [servedA(101, 3), rowB()];
-      requestInboxBackgroundRefresh("resume_gap");
-      await settle();
-      assert.equal(rowA().latestActivitySeq, "101");
-      assert.equal(rowA().unreadCount, 3, "the served count stands: the projection does not cover 101");
-      // Projecting the same loaded messages again (a sync, a page load) does not lower it either.
-      useMessageStore.getState().applyReadStateProjection("channel-a");
-      assert.equal(rowA().unreadCount, 3, "a re-projection does not cover 101 either");
-    } finally { restore(); }
-  });
-}
+test(`an answer with a message newer than the loaded projection keeps its served count`, async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 98, readStateVersion: 2 });
+    servedRead = { readStateVersion: 2, maxReadSeq: "98" }; // every answer is at this same read
+    useMessageStore.setState((state) => ({
+      channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100)] },
+      channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
+    }));
+    assert.equal(useMessageStore.getState().applyReadStateProjection("channel-a").unreadCount, 2, "the loaded messages project 2");
+    // Answer A: through 100, 2 unread (the projection agrees).
+    served = [servedA(100, 2), rowB()];
+    requestInboxBackgroundRefresh("reconnect");
+    await settle();
+    assert.equal(rowA().unreadCount, 2);
+    // Message 101 reaches the server but never arrives here. Answer B has it, same read state.
+    served = [servedA(101, 3), rowB()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await settle();
+    assert.equal(rowA().latestActivitySeq, "101");
+    assert.equal(rowA().unreadCount, 3, "the served count stands: the projection does not cover 101");
+    // Projecting the same loaded messages again (a sync, a page load) does not lower it either.
+    useMessageStore.getState().applyReadStateProjection("channel-a");
+    assert.equal(rowA().unreadCount, 3, "a re-projection does not cover 101 either");
+  } finally { restore(); }
+});
 
 // The inverse: a projection that covers the answer's newest message (a read
 // made here that the answer is from before) still lowers the row.
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: a projection that covers the answer's newest message still lowers its count`, async () => {
-    reset([channelRow(), rowB()], flagOn);
-    try {
-      consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 99, readStateVersion: 2 });
-      useMessageStore.setState((state) => ({
-        channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100), message(101)] },
-        channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
-      }));
-      assert.equal(useMessageStore.getState().applyReadStateProjection("channel-a").unreadCount, 2, "read through 99 here: 100 and 101 unread");
-      // The answer is through 101 but from before that read: it still says 3.
-      served = [servedA(101, 3), rowB()];
-      requestInboxBackgroundRefresh("resume_gap");
-      await settle();
-      assert.equal(rowA().latestActivitySeq, "101");
-      assert.equal(rowA().unreadCount, 2, "the projection covers 101, so it stands");
-    } finally { restore(); }
-  });
-}
+test(`a projection that covers the answer's newest message still lowers its count`, async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 99, readStateVersion: 2 });
+    useMessageStore.setState((state) => ({
+      channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100), message(101)] },
+      channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
+    }));
+    assert.equal(useMessageStore.getState().applyReadStateProjection("channel-a").unreadCount, 2, "read through 99 here: 100 and 101 unread");
+    // The answer is through 101 but from before that read: it still says 3.
+    served = [servedA(101, 3), rowB()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await settle();
+    assert.equal(rowA().latestActivitySeq, "101");
+    assert.equal(rowA().unreadCount, 2, "the projection covers 101, so it stands");
+  } finally { restore(); }
+});
 
 // #triage:#244 case 2 (09:25, m244-c): the read here (read-all ack, through
 // 100) holds the row read until a live message past it arrives. Messages the
 // socket never delivered don't release it; an answer that has them must not
 // be shown read.
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: a read hold does not hide an answer with activity past the read`, async () => {
-    reset([servedA(100, 0), rowB()], flagOn);
-    try {
-      setCurrentPrincipalId(ME);
-      acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "channel-a", { maxReadSeq: 100, readStateVersion: 9 });
-      servedRead = { readStateVersion: 9, maxReadSeq: "100" }; // the answer is at that read
-      // 101 and 102 reach the server; this tab never gets them.
-      served = [servedA(102, 2), rowB()];
-      requestInboxBackgroundRefresh("resume_gap");
-      await settle();
-      assert.equal(rowA().latestActivitySeq, "102");
-      assert.equal(rowA().unreadCount, 2, "activity past the read is unread");
-    } finally { setCurrentPrincipalId(null); restore(); }
-  });
-}
+test(`a read hold does not hide an answer with activity past the read`, async () => {
+  reset([servedA(100, 0), rowB()]);
+  try {
+    setCurrentPrincipalId(ME);
+    acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "channel-a", { maxReadSeq: 100, readStateVersion: 9 });
+    servedRead = { readStateVersion: 9, maxReadSeq: "100" }; // the answer is at that read
+    // 101 and 102 reach the server; this tab never gets them.
+    served = [servedA(102, 2), rowB()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await settle();
+    assert.equal(rowA().latestActivitySeq, "102");
+    assert.equal(rowA().unreadCount, 2, "activity past the read is unread");
+  } finally { setCurrentPrincipalId(null); restore(); }
+});
 
 // The inverse: an answer with nothing past the read (from before the read reached the server) is still held read.
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: a read hold still hides an answer with no activity past the read`, async () => {
-    reset([servedA(100, 0), rowB()], flagOn);
-    try {
-      setCurrentPrincipalId(ME);
-      acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "channel-a", { maxReadSeq: 100, readStateVersion: 9 });
-      served = [servedA(100, 2), rowB()];
-      requestInboxBackgroundRefresh("resume_gap");
-      await settle();
-      assert.equal(rowA().unreadCount, 0, "the read covers 100");
-    } finally { setCurrentPrincipalId(null); restore(); }
-  });
-}
+test(`a read hold still hides an answer with no activity past the read`, async () => {
+  reset([servedA(100, 0), rowB()]);
+  try {
+    setCurrentPrincipalId(ME);
+    acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "channel-a", { maxReadSeq: 100, readStateVersion: 9 });
+    served = [servedA(100, 2), rowB()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await settle();
+    assert.equal(rowA().unreadCount, 0, "the read covers 100");
+  } finally { setCurrentPrincipalId(null); restore(); }
+});
 
 // #triage:#244 moment 1 (177d9577 at 10:29): after an open here (read-all ack,
 // a read hold), the first live message past the read lifts the hold and counts.
 {
-  test("flag on: the live message that lifts a read hold counts", async () => {
-    reset([servedA(100, 0), rowB()], true);
+  test("the live message that lifts a read hold counts", async () => {
+    reset([servedA(100, 0), rowB()]);
     try {
       setCurrentPrincipalId(ME);
       acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "channel-a", { maxReadSeq: 100, readStateVersion: 9 });
@@ -979,8 +1067,8 @@ const reply = (seq: number) => message(seq, { id: `t-${seq}`, channelId: "thread
 const threadA = () => useInboxStore.getState().items.find((item) => item.kind === "thread") as ThreadRow;
 
 for (const loaded of [false, true]) {
-  test(`flag on: after an open, the reply that lifts a thread's read hold counts (thread messages ${loaded ? "loaded" : "not loaded"})`, async () => {
-    reset([threadRow(200, 0), rowB()], true);
+  test(`after an open, the reply that lifts a thread's read hold counts (thread messages ${loaded ? "loaded" : "not loaded"})`, async () => {
+    reset([threadRow(200, 0), rowB()]);
     try {
       setCurrentPrincipalId(ME);
       acceptActivityReadAllAck({ serverId: SERVER, principalId: ME, serverEpoch: 1, generation: 0 }, "thread-t", { maxReadSeq: 200, readStateVersion: 9 });
@@ -1004,34 +1092,32 @@ for (const loaded of [false, true]) {
 // Review of #15049 (probe E): a read that reaches past the loaded messages
 // (another device, or Read from Activity through the server's latest) clears
 // a row the answer kept above the projection.
-for (const flagOn of [true, false]) {
-  test(`flag ${flagOn ? "on" : "off"}: a read past the loaded messages still clears a kept row`, async () => {
-    reset([channelRow(), rowB()], flagOn);
-    try {
-      consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 98, readStateVersion: 2 });
-      servedRead = { readStateVersion: 2, maxReadSeq: "98" };
-      useMessageStore.setState((state) => ({
-        channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100)] },
-        channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
-      }));
-      useMessageStore.getState().applyReadStateProjection("channel-a");
-      served = [servedA(101, 3), rowB()];
-      requestInboxBackgroundRefresh("resume_gap");
-      await settle();
-      assert.equal(rowA().unreadCount, 3, "kept: 101 is not loaded");
-      // Read through 101 elsewhere: the projection covers its own read cursor.
-      applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 101, readStateVersion: 3 });
-      assert.equal(rowA().unreadCount, 0, "the read covers 101");
-    } finally { restore(); }
-  });
-}
+test(`a read past the loaded messages still clears a kept row`, async () => {
+  reset([channelRow(), rowB()]);
+  try {
+    consumeReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 98, readStateVersion: 2 });
+    servedRead = { readStateVersion: 2, maxReadSeq: "98" };
+    useMessageStore.setState((state) => ({
+      channelMessages: { ...state.channelMessages, "channel-a": [message(99), message(100)] },
+      channelWindowMeta: { ...state.channelWindowMeta, "channel-a": { hasNewer: false, hasOlder: true, loading: false } as never },
+    }));
+    useMessageStore.getState().applyReadStateProjection("channel-a");
+    served = [servedA(101, 3), rowB()];
+    requestInboxBackgroundRefresh("resume_gap");
+    await settle();
+    assert.equal(rowA().unreadCount, 3, "kept: 101 is not loaded");
+    // Read through 101 elsewhere: the projection covers its own read cursor.
+    applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 101, readStateVersion: 3 });
+    assert.equal(rowA().unreadCount, 0, "the read covers 101");
+  } finally { restore(); }
+});
 
 // #15301 (answer_before_read_lands_no_live, mark_unread_then_late_read_ack): the row
 // keeps the reducer's read seq across events. No store correction covers these
 // answers: the read came from another device (no read hold here), and the answer's
 // read state is as new as the ledger's (no ledger adjudication, not read-behind).
-test("flag on: an answer at or below a read that landed does not bring the unread back (the row's read seq)", async () => {
-  reset([servedA(100, 2), rowB()], true);
+test("an answer at or below a read that landed does not bring the unread back (the row's read seq)", async () => {
+  reset([servedA(100, 2), rowB()]);
   try {
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
     assert.equal(rowA().unreadCount, 0, "the read clears the row");
@@ -1049,8 +1135,8 @@ test("flag on: an answer at or below a read that landed does not bring the unrea
   } finally { restore(); }
 });
 
-test("flag on: Mark as Unread, then a late ack of the read before it, then an answer: the unread stays", async () => {
-  reset([servedA(100, 0), rowB()], true);
+test("Mark as Unread, then a late ack of the read before it, then an answer: the unread stays", async () => {
+  reset([servedA(100, 0), rowB()]);
   try {
     setCurrentPrincipalId(ME);
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
@@ -1075,8 +1161,8 @@ test("flag on: Mark as Unread, then a late ack of the read before it, then an an
   } finally { setCurrentPrincipalId(null); restore(); }
 });
 
-test("flag on: a Mark as Unread made on another device, carried only by an answer's read state, keeps the answer's unread", async () => {
-  reset([servedA(100, 2), rowB()], true);
+test("a Mark as Unread made on another device, carried only by an answer's read state, keeps the answer's unread", async () => {
+  reset([servedA(100, 2), rowB()]);
   try {
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
     assert.equal(rowA().unreadCount, 0, "read through 100");
@@ -1089,8 +1175,8 @@ test("flag on: a Mark as Unread made on another device, carried only by an answe
   } finally { restore(); }
 });
 
-test("flag on: a Mark as Unread elsewhere below a read seq my send raised (its version never folded here) keeps the answer's unread", async () => {
-  reset([servedA(100, 0), rowB()], true);
+test("a Mark as Unread elsewhere below a read seq my send raised (its version never folded here) keeps the answer's unread", async () => {
+  reset([servedA(100, 0), rowB()]);
   try {
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
     socketHandler("message:new")(message(101));
@@ -1106,8 +1192,8 @@ test("flag on: a Mark as Unread elsewhere below a read seq my send raised (its v
   } finally { restore(); }
 });
 
-test("flag on: a Mark as Unread elsewhere delivered by its read-state event keeps the answer's unread", async () => {
-  reset([servedA(100, 2), rowB()], true);
+test("a Mark as Unread elsewhere delivered by its read-state event keeps the answer's unread", async () => {
+  reset([servedA(100, 2), rowB()]);
   try {
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 99, readStateVersion: 10 });
@@ -1119,8 +1205,8 @@ test("flag on: a Mark as Unread elsewhere delivered by its read-state event keep
   } finally { restore(); }
 });
 
-test("flag on: a cursor begun again (its row deleted, a new version 1) drops the read seq rather than being ignored", async () => {
-  reset([servedA(100, 2), rowB()], true);
+test("a cursor begun again (its row deleted, a new version 1) drops the read seq rather than being ignored", async () => {
+  reset([servedA(100, 2), rowB()]);
   try {
     applyReadStateUpdate({ serverId: SERVER, scopeId: "channel-a", maxReadSeq: 100, readStateVersion: 9 });
     consumeReadStateSnapshot(SERVER, "channel-a", { kind: "absent" } as never);

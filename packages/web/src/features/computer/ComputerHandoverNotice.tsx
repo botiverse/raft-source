@@ -67,7 +67,7 @@ export function ComputerHandoverNotice({ handover }: { handover: ComputerHandove
   if (state.canDesignate && state.upgradeRequired) {
     return (
       <Banner intent="info" withIcon live={false} className="mt-4" data-testid="computer-handover-upgrade-first">
-        {helperText(formatMessage({ id: "machine.handover.upgradeFirst" }, { version: state.minimumComputerVersion }), { why: "recovery", about: "Computer version" })}
+        {helperText(formatMessage({ id: "machine.handover.upgradeFirst" }), { why: "recovery", about: "Computer version" })}
       </Banner>
     );
   }

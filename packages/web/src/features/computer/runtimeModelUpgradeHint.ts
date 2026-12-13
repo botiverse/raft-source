@@ -163,6 +163,8 @@ export function runtimeModelUpgradeFailureCopy(
       return { id: "agent.runtimeFormV2.upgradeHint.failedUnchanged", retryable: true };
     case "failed":
       return { id: "agent.runtimeFormV2.upgradeHint.failed", retryable: true };
+    case "broken":
+      return { id: "agent.runtimeFormV2.upgradeHint.failedBroken", retryable: false };
     case "unsupported":
       return state.result.reason === "requires_terminal"
         ? { id: "agent.runtimeFormV2.upgradeHint.failedRequiresTerminal", retryable: false }

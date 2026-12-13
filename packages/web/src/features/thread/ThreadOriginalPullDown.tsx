@@ -1,7 +1,9 @@
-import type { RefObject } from "react";
+import { useCallback } from "react";
+import type { MouseEvent, RefObject } from "react";
 import { useIntl } from "react-intl";
 import { Text, TextLink } from "@botiverse/raft-ui";
 
+import { PullDownJumpButton } from "../../components/task/PullDownJumpButton";
 import TaskChipList from "../../components/task/TaskChipList";
 import TaskHeadPullDown from "../../components/task/TaskHeadPullDown";
 import { useOpenTask } from "../../components/task/useOpenTask";
@@ -23,8 +25,11 @@ import type { ThreadTaskSummary } from "./threadTaskSummary";
  * replies, and the message scrolling back into view.
  */
 
-/** The task parts of the subtitle, each after a " · "; the waiting count in the attention ink. */
-export function ThreadTaskSummaryText({ summary }: { summary: ThreadTaskSummary }) {
+/**
+ * The task parts of the subtitle, each after a " · "; the waiting count in the attention ink. With `onOpenWaiting`
+ * the count is a TextLink to what waits on the reader (#triage:#818): the head opens the task, or the list of them.
+ */
+export function ThreadTaskSummaryText({ summary, onOpenWaiting }: { summary: ThreadTaskSummary; onOpenWaiting?: () => void }) {
   const { formatMessage } = useIntl();
   const parts = threadTaskSummaryParts(summary, formatMessage);
   if (!parts.tasks) return null;
@@ -35,12 +40,21 @@ export function ThreadTaskSummaryText({ summary }: { summary: ThreadTaskSummary 
       {parts.waiting ? (
         <>
           {" · "}
-          <span className="font-semibold text-attention-strong" data-testid="thread-header-task-waiting">{parts.waiting}</span>
+          {onOpenWaiting ? (
+            <TextLink variant="strong" onClick={onOpenWaiting} className="text-attention-strong" data-testid="thread-header-task-waiting">
+              {parts.waiting}
+            </TextLink>
+          ) : (
+            <span className="font-semibold text-attention-strong" data-testid="thread-header-task-waiting">{parts.waiting}</span>
+          )}
         </>
       ) : null}
     </span>
   );
 }
+
+/** What in the message keeps its own tap: a link, a mention, an image or a file, and the jump button itself. */
+const MESSAGE_OWN_TAP_SELECTOR = "a, button, img, video, audio, [role='button'], [role='link'], [data-mention]";
 
 export interface ThreadOriginalSender {
   name: string;
@@ -49,9 +63,11 @@ export interface ThreadOriginalSender {
 }
 
 /**
- * The pull-down itself: the message (sender, time, at most 3 lines), its tasks (the list under it, completed ones
- * folded), and Jump to this message, which closes it and scrolls the thread back to the message (the title's old
- * command). Rendered inside the head, so it hangs from the head's bottom edge over the replies.
+ * The pull-down itself: the message (sender, time, at most 3 lines) and its tasks (the list under it, completed ones
+ * folded). The message is the way back to it (artin, #proj-mobile:e5d7dd27; raft-design conversation.md, Threads):
+ * a tap on it, not on a link, mention, image or file in it, closes the panel and scrolls the thread back to the
+ * message (the title's old command), and the `chevrons-up` button at the end of its sender line says so and is the
+ * keyboard's way. Rendered inside the head, so it hangs from the head's bottom edge over the replies.
  */
 export function ThreadOriginalPullDown({ id, message, sender, tasks, barRef, onClose, onJump }: {
   id: string;
@@ -63,11 +79,26 @@ export function ThreadOriginalPullDown({ id, message, sender, tasks, barRef, onC
   onJump: () => void;
 }) {
   const { formatMessage } = useIntl();
-  const openTask = useOpenTask();
+  const openTask = useOpenTask("conversation", message.channelId);
+  const jumpLabel = formatMessage({ id: "message.threadPanel.jumpToOriginal" });
+  // What in the message has a tap of its own keeps it; the button is the keyboard's way, so the block takes no focus.
+  const onMessageClick = useCallback((event: MouseEvent<HTMLDivElement>) => {
+    if ((event.target as Element).closest(MESSAGE_OWN_TAP_SELECTOR)) return;
+    // A drag that selected some of its words ends in a click too: that reader is copying, not going back.
+    const selection = event.currentTarget.ownerDocument.getSelection();
+    if (selection && !selection.isCollapsed && selection.rangeCount > 0
+      && event.currentTarget.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+    onJump();
+  }, [onJump]);
   return (
     <TaskHeadPullDown id={id} label={formatMessage({ id: "message.threadPanel.originalPanel" })} barRef={barRef} onClose={onClose}>
         <div className="flex flex-col gap-2.5 px-(--surface-inset) pt-3.5 pb-3" data-testid="thread-original-pull-down">
-          <div className="flex min-w-0 gap-2.5">
+          {/* Not a button: it holds links and mentions. The jump button at the sender line's end is its keyboard way. */}
+          <div
+            className="-mx-2 -my-1.5 flex min-w-0 cursor-pointer gap-2.5 rounded-control px-2 py-1.5 hover:overlay-subtle active:overlay-medium"
+            onClick={onMessageClick}
+            data-testid="thread-original-pull-down-message"
+          >
             <span className="shrink-0 pt-0.5">
               {sender.type === "agent"
                 ? <AvatarSlot context="compact-row" type="agent" agentAvatarUrl={sender.avatarUrl} />
@@ -79,6 +110,9 @@ export function ThreadOriginalPullDown({ id, message, sender, tasks, barRef, onC
                 <Text.Mono render={<time dateTime={message.createdAt} />} size="meta" variant="note" className="shrink-0">
                   {formatMessageTime(message.createdAt)}
                 </Text.Mono>
+                <span className="ml-auto flex h-0 shrink-0 items-center self-center">
+                  <PullDownJumpButton label={jumpLabel} onClick={onJump} testId="thread-original-pull-down-jump" />
+                </span>
               </div>
               <p className="line-clamp-3 text-body text-foreground wrap-anywhere" data-testid="thread-original-pull-down-text">
                 <InlineMarkdownPreview markdown={message.content ?? ""} />
@@ -86,16 +120,11 @@ export function ThreadOriginalPullDown({ id, message, sender, tasks, barRef, onC
             </div>
           </div>
           <TaskChipList tasks={tasks} onOpenTask={openTask} foldDone testId="thread-original-pull-down-tasks" />
-          <div className="flex min-w-0 items-center justify-between gap-2">
-            {tasks.length === 0 ? (
-              <Text.Sans render={<span />} size="caption" variant="note" className="min-w-0 truncate" data-testid="thread-original-pull-down-empty">
-                {formatMessage({ id: "message.threadPanel.originalNoTasks" })}
-              </Text.Sans>
-            ) : <span />}
-            <TextLink onClick={onJump} className="shrink-0 text-caption" data-testid="thread-original-pull-down-jump">
-              {formatMessage({ id: "message.threadPanel.jumpToOriginal" })}
-            </TextLink>
-          </div>
+          {tasks.length === 0 ? (
+            <Text.Sans render={<span />} size="caption" variant="note" className="min-w-0 truncate" data-testid="thread-original-pull-down-empty">
+              {formatMessage({ id: "message.threadPanel.originalNoTasks" })}
+            </Text.Sans>
+          ) : null}
         </div>
     </TaskHeadPullDown>
   );

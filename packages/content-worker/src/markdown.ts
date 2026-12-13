@@ -904,6 +904,371 @@ const IMAGE_VIEWER_SCRIPT = `
 </script>`;
 
 /**
+ * Wide Markdown tables get a clean 28px bar with a right-aligned expand icon ONLY when
+ * they actually overflow horizontally (measured with ResizeObserver), opening a minimal
+ * fullscreen two-way scroll viewer with sticky headers and optional 1-tap native landscape
+ * toggle (#proj-workspace:#512, aligned with Feishu Docs: no sticky col 0, no CSV, no row
+ * detail drawer). The landscape button appears ONLY when the host advertises
+ * `viewport:orientation` (mobile App >= 1.39.0, non-iPad) or a standalone coarse-pointer
+ * browser supports Fullscreen + ScreenOrientation.lock.
+ */
+const TABLE_VIEWER_SCRIPT = `
+<script>
+(function () {
+  "use strict";
+  var isZh = /^zh\\b/i.test(document.documentElement.lang || "");
+  var labels = isZh
+    ? {
+        expand: "全屏查看表格",
+        close: "退出全屏表格",
+        rotateToLandscape: "切换横屏查看",
+        rotateToPortrait: "恢复竖屏",
+        fallbackTitle: "表格",
+      }
+    : {
+        expand: "View table fullscreen",
+        close: "Close fullscreen table",
+        rotateToLandscape: "Switch to landscape",
+        rotateToPortrait: "Exit landscape",
+        fallbackTitle: "Table",
+      };
+
+  var tables = Array.from(document.querySelectorAll(".doc table")).filter(function (table) {
+    return !(table.parentElement && table.parentElement.closest("table")) && !table.closest(".mermaid-diagram");
+  });
+  if (tables.length === 0) return;
+
+  function element(tag, className) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    return node;
+  }
+  function svgIcon(paths) {
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "16");
+    svg.setAttribute("height", "16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    paths.forEach(function (d) {
+      var p = document.createElementNS(ns, "path");
+      p.setAttribute("d", d);
+      svg.appendChild(p);
+    });
+    return svg;
+  }
+
+  function titleForTable(table) {
+    var caption = table.querySelector("caption");
+    if (caption && caption.textContent && caption.textContent.trim()) {
+      return caption.textContent.trim();
+    }
+    var doc = table.closest(".doc");
+    if (doc) {
+      var headings = Array.from(doc.querySelectorAll("h1, h2, h3, h4, h5, h6"));
+      var nearest = null;
+      for (var i = 0; i < headings.length; i += 1) {
+        if (headings[i].compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING) {
+          nearest = headings[i];
+        } else {
+          break;
+        }
+      }
+      if (nearest && nearest.textContent && nearest.textContent.trim()) {
+        return nearest.textContent.trim();
+      }
+    }
+    return labels.fallbackTitle;
+  }
+
+  // Orientation support: either native mobile host (raft:orientation-capability)
+  // or standalone coarse-pointer browser supporting Fullscreen + ScreenOrientation.lock.
+  var inFrame = window.parent && window.parent !== window;
+  var hostOrientationSupported = false;
+  var hostOrigin = null;
+  var standaloneOrientationSupported = !inFrame
+    && Boolean(document.fullscreenEnabled)
+    && Boolean(window.screen && window.screen.orientation && typeof window.screen.orientation.lock === "function")
+    && Math.min(window.screen.width || 0, window.screen.height || 0) < 600
+    && Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  var landscapeLocked = false;
+
+  function canToggleOrientation() {
+    return inFrame ? hostOrientationSupported : standaloneOrientationSupported;
+  }
+
+  // Fullscreen table dialog.
+  var viewer = element("div", "table-viewer");
+  viewer.hidden = true;
+  viewer.setAttribute("role", "dialog");
+  viewer.setAttribute("aria-modal", "true");
+  viewer.setAttribute("aria-label", labels.fallbackTitle);
+  viewer.setAttribute("data-testid", "table-viewer");
+
+  var bar = element("div", "table-viewer-bar");
+  var closeBtn = element("button", "table-viewer-action table-viewer-close");
+  closeBtn.type = "button";
+  closeBtn.setAttribute("aria-label", labels.close);
+  closeBtn.title = labels.close;
+  closeBtn.appendChild(svgIcon(["M15 18l-6-6 6-6"]));
+
+  var titleNode = element("div", "table-viewer-title");
+  var rotateBtn = element("button", "table-viewer-action table-viewer-rotate");
+  rotateBtn.type = "button";
+  rotateBtn.hidden = !canToggleOrientation();
+  rotateBtn.setAttribute("aria-pressed", "false");
+  rotateBtn.setAttribute("aria-label", labels.rotateToLandscape);
+  rotateBtn.title = labels.rotateToLandscape;
+  rotateBtn.setAttribute("data-testid", "table-viewer-rotate");
+  rotateBtn.appendChild(svgIcon([
+    "M4 11a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-6z",
+    "M17 13.5v1",
+    "M8.5 5.5A7.5 7.5 0 0 1 17 5.5",
+    "M15 3.5l2.5 2-2.5 2",
+  ]));
+
+  bar.append(closeBtn, titleNode, rotateBtn);
+  var body = element("div", "table-viewer-body");
+  body.setAttribute("data-testid", "table-viewer-body");
+  viewer.append(bar, body);
+  document.body.appendChild(viewer);
+
+  function syncRotateButton() {
+    rotateBtn.hidden = !canToggleOrientation();
+    rotateBtn.setAttribute("aria-pressed", landscapeLocked ? "true" : "false");
+    var label = landscapeLocked ? labels.rotateToPortrait : labels.rotateToLandscape;
+    rotateBtn.setAttribute("aria-label", label);
+    rotateBtn.title = label;
+  }
+
+  function resetOrientation() {
+    if (!landscapeLocked) return;
+    landscapeLocked = false;
+    syncRotateButton();
+    if (inFrame && hostOrientationSupported && hostOrigin) {
+      window.parent.postMessage({ type: "raft:viewport-orientation", orientation: "auto" }, hostOrigin);
+      return;
+    }
+    if (standaloneOrientationSupported) {
+      try {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.unlock === "function") {
+          window.screen.orientation.unlock();
+        }
+      } catch (_) {}
+      try {
+        if (document.fullscreenElement === viewer && typeof document.exitFullscreen === "function") {
+          document.exitFullscreen().catch(function () {});
+        }
+      } catch (_) {}
+    }
+  }
+
+  async function toggleOrientation() {
+    if (!canToggleOrientation()) return;
+    if (landscapeLocked) {
+      resetOrientation();
+      return;
+    }
+    if (inFrame) {
+      if (!hostOrigin) return;
+      landscapeLocked = true;
+      syncRotateButton();
+      window.parent.postMessage({ type: "raft:viewport-orientation", orientation: "landscape" }, hostOrigin);
+      return;
+    }
+    try {
+      if (document.fullscreenElement !== viewer && typeof viewer.requestFullscreen === "function") {
+        await viewer.requestFullscreen();
+      }
+      await window.screen.orientation.lock("landscape");
+      landscapeLocked = true;
+      syncRotateButton();
+    } catch (_) {
+      standaloneOrientationSupported = false;
+      landscapeLocked = false;
+      try {
+        if (document.fullscreenElement === viewer && typeof document.exitFullscreen === "function") {
+          document.exitFullscreen().catch(function () {});
+        }
+      } catch (_) {}
+      syncRotateButton();
+    }
+  }
+
+  if (inFrame) {
+    window.addEventListener("message", function (event) {
+      if (event.source !== window.parent) return;
+      var data = event.data;
+      if (!data || typeof data !== "object" || data.type !== "raft:orientation-capability") return;
+      hostOrientationSupported = Boolean(data.supported);
+      hostOrigin = event.origin && event.origin !== "null" ? event.origin : null;
+      if (hostOrientationSupported && hostOrigin && landscapeLocked) {
+        window.parent.postMessage({ type: "raft:viewport-orientation", orientation: "landscape" }, hostOrigin);
+      } else if (!hostOrientationSupported && landscapeLocked) {
+        landscapeLocked = false;
+      }
+      syncRotateButton();
+    });
+    window.parent.postMessage({ type: "raft:orientation-query" }, "*");
+  }
+
+  document.addEventListener("fullscreenchange", function () {
+    if (!inFrame && landscapeLocked && document.fullscreenElement !== viewer) {
+      landscapeLocked = false;
+      try {
+        if (window.screen && window.screen.orientation && typeof window.screen.orientation.unlock === "function") {
+          window.screen.orientation.unlock();
+        }
+      } catch (_) {}
+      syncRotateButton();
+    }
+  });
+
+  var opener = null;
+  var historyToken = 0;
+  var activeHistoryToken = 0;
+  var pendingBackToken = 0;
+  function hasViewerHistoryState(token) {
+    try {
+      var st = window.history && window.history.state;
+      return Boolean(st && typeof st === "object" && st.raftTableViewer === token);
+    } catch (_) {
+      return false;
+    }
+  }
+  // Only push a viewer history entry inside mobile App shells advertising
+  // viewport:orientation (single-pane phone viewer where system Back should
+  // close the table first). Desktop web split-view panes must not touch joint
+  // session history so closing via < / Esc never navigates the host channel.
+  function pushViewerHistory() {
+    if (!inFrame || !hostOrientationSupported || activeHistoryToken !== 0) return;
+    try {
+      if (window.history && typeof window.history.pushState === "function") {
+        var nextToken = ++historyToken;
+        var prev = window.history.state;
+        var nextState = prev && typeof prev === "object" ? Object.assign({}, prev) : {};
+        nextState.raftTableViewer = nextToken;
+        window.history.pushState(nextState, "");
+        activeHistoryToken = nextToken;
+      }
+    } catch (_) {
+      activeHistoryToken = 0;
+    }
+  }
+  function openViewer(table, trigger) {
+    opener = trigger;
+    var heading = titleForTable(table);
+    titleNode.textContent = heading;
+    viewer.setAttribute("aria-label", heading);
+    body.textContent = "";
+    var clone = table.cloneNode(true);
+    clone.removeAttribute("id");
+    body.appendChild(clone);
+    body.scrollTop = 0;
+    body.scrollLeft = 0;
+    var wasHidden = viewer.hidden;
+    viewer.hidden = false;
+    document.body.classList.add("table-viewer-open");
+    if (wasHidden) {
+      if (pendingBackToken !== 0 && !hasViewerHistoryState(pendingBackToken)) {
+        pendingBackToken = 0;
+      }
+      if (pendingBackToken === 0) {
+        pushViewerHistory();
+      }
+    }
+    syncRotateButton();
+    closeBtn.focus();
+  }
+
+  function closeViewer(fromPopstate) {
+    if (viewer.hidden) return;
+    var token = activeHistoryToken;
+    activeHistoryToken = 0;
+    resetOrientation();
+    viewer.hidden = true;
+    document.body.classList.remove("table-viewer-open");
+    body.textContent = "";
+    if (opener) opener.focus();
+    opener = null;
+    if (!fromPopstate && token !== 0 && hasViewerHistoryState(token)) {
+      try {
+        if (window.history && typeof window.history.back === "function") {
+          pendingBackToken = token;
+          window.history.back();
+        }
+      } catch (_) {
+        pendingBackToken = 0;
+      }
+    }
+  }
+
+  closeBtn.addEventListener("click", function () { closeViewer(false); });
+  rotateBtn.addEventListener("click", function () { toggleOrientation(); });
+  document.addEventListener("keydown", function (event) {
+    if (viewer.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeViewer(false);
+    }
+  });
+  window.addEventListener("popstate", function () {
+    if (pendingBackToken !== 0 && !hasViewerHistoryState(pendingBackToken)) {
+      pendingBackToken = 0;
+      if (!viewer.hidden && activeHistoryToken === 0) {
+        pushViewerHistory();
+      }
+      return;
+    }
+    if (viewer.hidden || activeHistoryToken === 0) return;
+    if (hasViewerHistoryState(activeHistoryToken)) return;
+    closeViewer(true);
+  });
+  window.addEventListener("pagehide", resetOrientation);
+
+  var wrappers = [];
+  tables.forEach(function (table) {
+    var wrapper = element("div", "table-block");
+    table.parentNode.insertBefore(wrapper, table);
+    var tableBar = element("div", "table-bar");
+    tableBar.hidden = true;
+    tableBar.setAttribute("data-testid", "table-bar");
+    var expandBtn = element("button", "table-expand");
+    expandBtn.type = "button";
+    expandBtn.setAttribute("aria-label", labels.expand);
+    expandBtn.title = labels.expand;
+    expandBtn.setAttribute("data-testid", "table-expand");
+    expandBtn.appendChild(svgIcon(["M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7"]));
+    expandBtn.addEventListener("click", function () { openViewer(table, expandBtn); });
+    tableBar.appendChild(expandBtn);
+    wrapper.append(tableBar, table);
+    wrappers.push({ wrapper: wrapper, table: table, bar: tableBar });
+  });
+
+  function updateOverflow() {
+    for (var i = 0; i < wrappers.length; i += 1) {
+      var item = wrappers[i];
+      item.bar.hidden = !(item.table.scrollWidth > item.table.clientWidth + 1);
+    }
+  }
+  if (typeof ResizeObserver === "function") {
+    var ro = new ResizeObserver(updateOverflow);
+    wrappers.forEach(function (item) {
+      ro.observe(item.wrapper);
+      ro.observe(item.table);
+    });
+  }
+  window.addEventListener("resize", updateOverflow, { passive: true });
+  updateOverflow();
+}());
+</script>`;
+
+/**
  * marked's tokenizer with GFM's literal links (an address written bare in the text: not
  * `[words](url)`, not `<url>`) ended before the first full-width punctuation, as the server reads
  * them (shared bareLinkEnd.ts; contentLinks.ts): "见 https://…/artifacts/H6Xq（v10，第 6 轮）" links
@@ -1027,8 +1392,50 @@ ${FONT_VARIABLES}
   .image-viewer-action:focus-visible { outline: 2px solid ${INK}; outline-offset: 2px; }
   .image-viewer-action:disabled { cursor: not-allowed; opacity: .35; }
   body.image-viewer-open { overflow: hidden; }
-  .doc table { display: block; max-width: 100%; margin: .5rem 0; overflow-x: auto; border-collapse: collapse; }
-  .doc th, .doc td { border-bottom: 1px solid ${HAIRLINE}; padding: .4rem .75rem .4rem 0; }
+  .doc table { display: block; max-width: 100%; margin: .5rem 0; overflow-x: auto; overscroll-behavior-x: contain; border-collapse: collapse; }
+  .table-block { margin: .5rem 0; }
+  .table-block > table { margin: 0; }
+  .table-bar { display: flex; align-items: center; justify-content: flex-end; height: 1.75rem; margin-bottom: .125rem; }
+  .table-expand { position: relative; appearance: none; display: inline-grid; width: 1.75rem; height: 1.75rem; place-items: center; padding: 0;
+    border: 0; border-radius: 6px; background: transparent; color: ${HINT}; cursor: pointer; }
+  /* 44x44px touch target around the 28x28px visual button without inflating the 28px bar. */
+  .table-expand::before { content: ""; position: absolute; inset: -8px; }
+  .table-expand:hover, .table-expand:focus-visible { color: ${INK}; background: ${FILL_MEDIUM}; }
+  .table-expand:focus-visible { outline: 2px solid ${INK}; outline-offset: 1px; }
+  .table-viewer { position: fixed; inset: 0; z-index: 9999; display: flex; flex-direction: column; background: ${CANVAS}; color: ${INK}; }
+  .table-viewer-bar { flex: none; display: flex; align-items: center; gap: .25rem; min-height: 2.75rem;
+    padding: max(.25rem, env(safe-area-inset-top)) max(.5rem, env(safe-area-inset-right)) .25rem max(.5rem, env(safe-area-inset-left));
+    border-bottom: 1px solid ${HAIRLINE}; background: ${CANVAS}; }
+  .table-viewer-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font: 600 15px/1.3 var(--sans-font); color: ${INK}; }
+  .table-viewer-action { position: relative; appearance: none; flex: none; display: inline-grid; width: 2.25rem; height: 2.25rem; place-items: center; padding: 0;
+    border: 0; border-radius: 8px; background: transparent; color: ${INK}; cursor: pointer; }
+  /* 44x44px touch target with comfortable breathing room inside the 44px top bar. */
+  .table-viewer-action::before { content: ""; position: absolute; inset: -4px; }
+  .table-viewer-action:hover, .table-viewer-action:focus-visible { background: ${FILL_MEDIUM}; }
+  .table-viewer-action:focus-visible { outline: 2px solid ${INK}; outline-offset: 2px; }
+  .table-viewer-action[aria-pressed="true"] { background: ${FILL_MUTED}; color: ${INK}; }
+  .table-viewer-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
+    padding: 0 max(.75rem, env(safe-area-inset-right)) max(1rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); }
+  .table-viewer-body table { display: table; width: max-content; min-width: 100%; margin: 0; border-collapse: separate; border-spacing: 0;
+    font-size: 13px; line-height: 1.45; }
+  .table-viewer-body th, .table-viewer-body td { padding: .45rem .75rem; vertical-align: top; border-bottom: 1px solid ${HAIRLINE};
+    text-align: left; overflow-wrap: break-word; }
+  .table-viewer-body th { font-size: 12px; font-weight: 600; color: ${HINT}; white-space: nowrap; }
+  .table-viewer-body thead th { position: sticky; top: 0; z-index: 2; background: ${CANVAS}; box-shadow: inset 0 -1px 0 ${SEAM}; }
+  .table-viewer-body td { max-width: min(24rem, 68vw); }
+  .table-viewer-body :not(pre) > code { font-family: var(--mono-font); font-size: .9em; padding: 0 .25rem; border-radius: 4px;
+    background: ${FILL_MUTED}; overflow-wrap: break-word; }
+  .table-viewer-body a { color: ${LINK}; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  body.table-viewer-open { overflow: hidden; }
+  /* Override .doc and inline-code overflow-wrap: anywhere inside tables: anywhere lowers each cell's
+     min-content width to ~1 char, so wide tables crush text/code columns down to a few letters per line.
+     break-word keeps words and inline code whole during column sizing while still wrapping long URLs/tokens
+     inside max-width (min(32rem, 70vw) adapts to narrow iframes and mobile viewports). */
+  .doc th, .doc td { border-bottom: 1px solid ${HAIRLINE}; padding: .4rem .75rem .4rem 0; vertical-align: top; overflow-wrap: break-word; }
+  .doc th:last-child, .doc td:last-child { padding-right: 0; }
+  .doc td { max-width: min(32rem, 70vw); }
+  .doc table :not(pre) > code { overflow-wrap: break-word; }
   .doc th { font-size: 13px; font-weight: 600; color: ${HINT}; text-align: left; white-space: nowrap; }
   .doc blockquote { margin: .5rem 0; border-left: 2px solid ${SEAM}; padding-left: .75rem; color: ${MUTED}; }
   .doc h1, .doc h2, .doc h3 { scroll-margin-top: 5rem; font-weight: 700; line-height: 1.25; }
@@ -1080,11 +1487,15 @@ ${FONT_VARIABLES}
   body.mermaid-modal-open { overflow: hidden; }
   [hidden] { display: none !important; }
   @media (max-width: 639px) {
+    .doc table { font-size: 13px; line-height: 1.45; }
+    .doc th { font-size: 12px; }
+    .doc th, .doc td { padding: .35rem .6rem .35rem 0; }
+    .doc td { max-width: min(24rem, 62vw); }
     .mermaid-toolbar { gap: .45rem; }
     .mermaid-toolbar-zoom { display: none; }
     .mermaid-tab { padding-inline: .45rem; }
     .mermaid-action { width: 2rem; height: 2rem; }
-    }
+  }
   /* The paper: only where the page leaves wide empty space on both sides of the column. Narrower,
      the text sits on the canvas, with no tint and no sheet (Kirby, xxchan). */
   @media screen and (min-width: ${ARTIFACT_PAGE_CARD_MIN_WIDTH_PX}px) {
@@ -1099,7 +1510,7 @@ ${FONT_VARIABLES}
   }
 </style>
 </head>
-<body><div class="page"><div class="layout">${outlineNav}<div class="doc">${html}</div></div></div>${SURFACE_SCRIPT}${hasMermaid(markdown) ? MERMAID_SCRIPTS : ""}${CODE_COPY_SCRIPT}${/<img\b/i.test(html) ? IMAGE_VIEWER_SCRIPT : ""}</body>
+<body><div class="page"><div class="layout">${outlineNav}<div class="doc">${html}</div></div></div>${SURFACE_SCRIPT}${hasMermaid(markdown) ? MERMAID_SCRIPTS : ""}${CODE_COPY_SCRIPT}${/<img\b/i.test(html) ? IMAGE_VIEWER_SCRIPT : ""}${/<table\b/i.test(html) ? TABLE_VIEWER_SCRIPT : ""}</body>
 </html>`;
 }
 

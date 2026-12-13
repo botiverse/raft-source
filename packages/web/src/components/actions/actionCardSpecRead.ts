@@ -20,14 +20,37 @@ import { withOneReload } from "./actionCardTreeParts";
  *   own Create Channel, Add Members and Create Agent dialogs, prefilled from
  *   the card's action, with the native dialogs' funnel events and
  *   mark-executed (actionCardIntentFlows: useActionCardCreateDialog);
- *   intent.migrate_agent the same way, with the agent page's migration dialog.
+ *   intent.migrate_agent the same way, with the agent page's migration dialog;
+ * - intent.migrate_agent_batch: a batch migration card's confirm page
+ *   (agentMigrationBatchCard.tsx), which the server marks executed on confirm;
+ *   intent.migrate_agent_batch_progress (schemaVersion 11, in a result): the
+ *   same page for a running batch, its progress;
+ * - close.v1 (schemaVersion 11): a Button that ends the card without acting,
+ *   POST /actions/:id/close after an Undo wait (actionCardSpecClose.ts);
+ * - intent.invite_external (schemaVersion 11): an invite card's Invite people,
+ *   its addresses read at the press, then "Invite people outside" or "Connect
+ *   your servers" (inviteExternalCard.tsx);
+ * - intent.mcp_account_connect (schemaVersion 12): an MCP account request
+ *   card's Connect my account, the App's Connect dialog as a personal account
+ *   with the card's Agent ticked, for anyone who sees the card
+ *   (mcpAccountConnectCard.tsx);
+ * - intent.create_external_agent (schemaVersion 13): an agent:create_external
+ *   card's Create agent, the external agent dialog prefilled from the card,
+ *   which confirms through the card's own route (createExternalAgentCard.tsx);
+ * - intent.cancel_external_agent_login (schemaVersion 14): a done
+ *   agent:create_external card's Cancel login while the login waits, which
+ *   asks, then cancels by the card (createExternalAgentCard.tsx).
  */
+
 export const WEB_ACTION_CARD_SPEC_CAPABILITIES: readonly ActionCardSpecCapability[] = [
   "card.v1", "confirm.v1", "form.v1",
   "field.text_input", "field.text_area", "field.select", "field.toggle", "field.member_picker", "field.channel_picker", "field.agent_picker",
   "field.choice",
   "intent.feedback_form", "intent.upgrade_dialog", "intent.add_seats", "intent.feedback_ticket",
   "intent.create_channel", "intent.add_members", "intent.create_agent", "intent.migrate_agent",
+  "intent.migrate_agent_batch",
+  "close.v1", "intent.invite_external", "intent.migrate_agent_batch_progress",
+  "intent.mcp_account_connect", "intent.create_external_agent", "intent.cancel_external_agent_login",
 ];
 
 /**

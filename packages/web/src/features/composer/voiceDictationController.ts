@@ -1,132 +1,145 @@
-// Transport-agnostic session controller for composer voice dictation
-// (#raft-feature-flag:#24). Coordinates instant-listening mic capture,
-// background permit/WS connect with fail-closed 10 s pre-ready buffering,
-// non-blocking stop with silent background refinement, reload-hold safety,
-// streaming composer text insertion, and zero-text session timing telemetry.
+// Raft composer session controller backed by `@holtjs/live/dictation`
+// (#raft-feature-flag:#24, #wg-live:#50). Delegates microphone AudioWorklet
+// capture, WebCodecs Opus encoding, WS v2/v1 streaming, pre-ready buffering,
+// post-roll, memory-only audio retention, and `POST /v1/dictate` HTTP fallback
+// to `createDictationClient`, while keeping Raft's composer text span, undo,
+// CJK IME safety, weak-network fallback UX (State A / State B), reload-hold
+// safety, and zero-text session telemetry in a thin product layer.
+import defaultDictationWorkletUrl from "@holtjs/live/dictation-worklet?url";
+import {
+  DEFAULT_DICTATION_DEAD_MIC_SILENCE_MS,
+  DEFAULT_DICTATION_DURATION_WARNING_SECONDS,
+} from "@holtjs/live/dictation";
+import type {
+  DictationDurationWarning, DictationError, DictationErrorContext, DictationFallbackState,
+  DictationHttpFallbackResult, DictationSessionSummary, StartDictationMicOptions,
+} from "@holtjs/live/dictation";
+import { VOICE_DICTATION_CLIENT_POLICY_DEFAULTS } from "@botiverse/raft-shared/src/voiceDictationPolicy";
 import { holdReload } from "../../utils/reloadHolds";
-import { reportVoiceDictationSession } from "../../utils/voiceDictationTrace";
+import { nextVoiceDictationSessionSeq, reportVoiceDictationSession } from "../../utils/voiceDictationTrace";
 import type {
-  VoiceDictationSessionMode,
-  VoiceDictationSessionSummary,
-  VoiceDictationStopReason,
+  VoiceDictationFallbackAttempt, VoiceDictationSessionMode,
+  VoiceDictationSessionSummary, VoiceDictationStopReason,
 } from "../../utils/voiceDictationTrace";
+import { resolvePreferredMicForDictationStartSyncOrAsync } from "./voiceDictationMicPreferences";
 import {
-  recordTranscriptFinal,
-  recordTranscriptRefined,
-  recordTranscriptSnapshot,
-  reportVoiceDictationOutcome,
-  VoiceDictationOutcomeTracker,
+  recordTranscriptFinal, recordTranscriptRefined, recordTranscriptSnapshot,
+  reportVoiceDictationOutcome, VoiceDictationOutcomeTracker,
 } from "./voiceDictationOutcome";
+import { normalizeDictationRms, smoothDictationAudioLevel } from "./voiceDictationPresentation";
 import {
-  startVoiceDictationMicCapture,
-  VoiceDictationMicError,
-} from "./voiceDictationMic";
-import type {
-  StartVoiceDictationMicOptions,
-  VoiceDictationMicCapture,
-} from "./voiceDictationMic";
-import { isVoiceDictationError } from "./voiceDictationDirectPermit";
-import { VOICE_DICTATION_SAMPLE_RATE } from "./voiceDictationPcmMath";
+  applyDictationFallbackResult, applyDictationFallbackStateChange, applyFallbackTerminalToMetrics,
+  applySessionMetaToHandle, buildRaftDictationClientStartParams, classifyDictationSdkError,
+  createRaftDictationSdkClient, mergeSdkSummaryIntoMetrics,
+  resolveDictationFailureQuotaState, resolveNextDurationWarning,
+  startTrackedDictationMicWithFallback,
+} from "./voiceDictationSdkBridge";
 import {
-  normalizeDictationRms,
-  smoothDictationAudioLevel,
-} from "./voiceDictationPresentation";
-import {
-  attachDictationBackgroundInputGuard,
-  createDictationSessionHandle,
-  INITIAL_VOICE_DICTATION_STATE,
-  resolveDictationStartCallerContext,
-  settleDictationSessionStartMode,
-  teardownDictationSessionResources,
-  waitForDictationPostRoll,
+  attachDictationBackgroundInputGuard, clearDictationFinishingState,
+  computeStateAfterDictationEdit, createDictationSessionHandle, exitDictationFinishingPhase,
+  hasFallbackUserDiverged, INITIAL_VOICE_DICTATION_STATE, resetDictationTransientState,
+  resolveDictationStartCallerContext, settleDictationSessionStartMode,
+  shouldExitFinishingOnNoopSnapshot, teardownDictationSessionResources,
 } from "./voiceDictationSessionHandle";
 import type {
-  DictationSessionHandle,
-  VoiceDictationComposerBridge,
-  VoiceDictationControllerDeps,
-  VoiceDictationStartRequest,
-  VoiceDictationState,
+  DictationSessionHandle, VoiceDictationComposerBridge, VoiceDictationControllerDeps,
+  VoiceDictationStartRequest, VoiceDictationState,
 } from "./voiceDictationSessionHandle";
 import {
-  buildVoiceDictationSessionSummary,
-  freezeStopSessionMetrics,
-  recordFinalSessionMetrics,
-  recordPartialSessionMetrics,
-  recordSnapshotSessionMetrics,
+  buildVoiceDictationSessionSummary, freezeStopSessionMetrics, recordConnectStageTimings,
+  recordFinalSessionMetrics, recordPartialSessionMetrics, recordSnapshotSessionMetrics,
 } from "./voiceDictationSessionMetrics";
 import {
-  applyDictationEditToField,
-  VoiceDictationTextSession,
-} from "./voiceDictationText";
+  isSpeechRmsAboveSubmitFlushThreshold, shouldFlushDictationOnSubmit, VoiceDictationSubmitFlushCoordinator,
+} from "./voiceDictationSubmitFlush";
+import type { PendingSubmitFlush, VoiceDictationSubmitResult } from "./voiceDictationSubmitFlush";
+import { applyDictationEditToField, VoiceDictationTextSession } from "./voiceDictationText";
 import { attachDeferredFinalListeners } from "./voiceDictationTextHelpers";
 import type { DictationTextEdit } from "./voiceDictationText";
-import type {
-  VoiceDictationError,
-  VoiceDictationTransport,
-} from "./voiceDictationTransport";
+import type { VoiceDictationError, VoiceDictationMicCapture } from "./voiceDictationTransport";
 
 export type { VoiceDictationFeedbackTarget } from "./voiceDictationOutcome";
 export type {
-  VoiceDictationComposerBridge,
-  VoiceDictationControllerDeps,
-  VoiceDictationPhase,
-  VoiceDictationStartRequest,
-  VoiceDictationState,
+  VoiceDictationComposerBridge, VoiceDictationControllerDeps, VoiceDictationPhase,
+  VoiceDictationStartRequest, VoiceDictationState,
 } from "./voiceDictationSessionHandle";
+export { SUBMIT_FLUSH_MAX_WAIT_MS } from "./voiceDictationSubmitFlush";
+export type { VoiceDictationSubmitFlushOutcome, VoiceDictationSubmitResult } from "./voiceDictationSubmitFlush";
 
-/** Max PCM chunks buffered while transport connects (100 * 100 ms = 10 s). */
-export const MAX_PRE_READY_CHUNKS = 100;
-/** Max time composer submit waits for trailing words when Send is pressed while the mic is still active (1 s). */
-export const SUBMIT_FINAL_WAIT_MS = 1_000;
-/** Trailing mic capture window on normal button stop/release before flushing and sending `stop` (300 ms). */
-export const STOP_POST_ROLL_MS = 300;
 const WORKLET_CHUNK_MS = 100;
+/** Default max PCM chunks buffered while transport connects (100 * 100 ms = 10 s). */
+export const MAX_PRE_READY_CHUNKS = Math.ceil(VOICE_DICTATION_CLIENT_POLICY_DEFAULTS.preReadyBufferMs / WORKLET_CHUNK_MS);
+/** Default trailing mic capture window on normal button stop/release (300 ms). */
+export const STOP_POST_ROLL_MS = VOICE_DICTATION_CLIENT_POLICY_DEFAULTS.stopPostRollMs;
+/** Silent wait after stop/release before showing State A slow-transcribing banner (Kirby sign-off). */
+export const SLOW_FALLBACK_NOTICE_DELAY_MS = 1_500;
+/** Default minimum recording duration (ms) below which a textless tap is silently ignored (#wg-live:#46). */
+export const DEFAULT_MIN_RECORDING_MS = 500;
 
 export class VoiceDictationController {
-  private readonly transport: VoiceDictationTransport;
+  private readonly deps: VoiceDictationControllerDeps;
   private readonly composer: VoiceDictationComposerBridge;
-  private readonly startMic: (options: StartVoiceDictationMicOptions) => Promise<VoiceDictationMicCapture>;
+  private readonly workletUrl: string;
+  private readonly slowFallbackDelayMs: number;
   private readonly acquireReloadHold: () => () => void;
   private readonly now: () => number;
   private readonly onSessionComplete: (summary: VoiceDictationSessionSummary) => void;
-  private readonly submitFinalWaitMs: number;
-  private readonly stopPostRollMs: number;
   private readonly textSession: VoiceDictationTextSession;
   private readonly outcomeTracker: VoiceDictationOutcomeTracker;
+  private readonly submitFlush: VoiceDictationSubmitFlushCoordinator;
   private readonly listeners = new Set<() => void>();
+  private readonly lastHttpFallbackByServer = new Map<string, boolean>();
 
   private state: VoiceDictationState = INITIAL_VOICE_DICTATION_STATE;
   private nextSessionId = 0;
   private active: DictationSessionHandle | null = null;
   private background: DictationSessionHandle | null = null;
   private detachDeferredFinalListener: (() => void) | null = null;
-  private pendingSubmitWait: { timer: ReturnType<typeof setTimeout>; resolve: (proceed: boolean) => void } | null = null;
   private applyingEdit = false;
 
   constructor(deps: VoiceDictationControllerDeps) {
-    this.transport = deps.transport;
+    this.deps = deps;
     this.composer = deps.composer;
-    this.startMic = deps.startMic ?? startVoiceDictationMicCapture;
+    this.workletUrl = deps.workletUrl ?? defaultDictationWorkletUrl;
+    this.slowFallbackDelayMs = deps.slowFallbackDelayMs ?? SLOW_FALLBACK_NOTICE_DELAY_MS;
     this.acquireReloadHold = deps.acquireReloadHold ?? holdReload;
     this.now = deps.now ?? (() => Date.now());
     this.onSessionComplete = deps.onSessionComplete ?? reportVoiceDictationSession;
-    this.submitFinalWaitMs = deps.submitFinalWaitMs ?? SUBMIT_FINAL_WAIT_MS;
-    this.stopPostRollMs = deps.stopPostRollMs ?? STOP_POST_ROLL_MS;
     this.textSession = new VoiceDictationTextSession({ maxLength: deps.composer.maxLength });
+    this.submitFlush = new VoiceDictationSubmitFlushCoordinator(deps.submitFlushMaxWaitMs);
     this.outcomeTracker = new VoiceDictationOutcomeTracker({
       getFieldElement: () => this.composer.getInput()?.element ?? null,
       getComposerValue: () => this.composer.getValue(),
       isApplyingEdit: () => this.applyingEdit,
       now: this.now,
       onOutcomeReport: deps.onOutcomeReport ?? reportVoiceDictationOutcome,
+      onFeedbackTargetReady: (target) => { this.setState({ ...this.state, recentFeedbackTarget: target }); },
     });
   }
 
   getState(): VoiceDictationState { return this.state; }
-
-  /** True while recording, finishing in background, or holding a deferred late final. */
   hasPendingWork(): boolean { return this.active !== null || this.background !== null || this.textSession.hasDeferredLateFinal; }
-
+  isSubmitFlushing(): boolean { return this.submitFlush.isActive; }
+  shouldFlushBeforeSubmit(): boolean {
+    return shouldFlushDictationOnSubmit({
+      phase: this.state.phase, micReady: Boolean(this.active?.micReady),
+      hasProvisional: this.state.provisionalRange !== null,
+      lastSpeechAtMs: this.active?.lastSpeechAtMs ?? null,
+      lastTranscriptAtMs: this.active?.lastTranscriptAtMs ?? null, nowMs: this.now(),
+    });
+  }
+  /** Option A submit gate (#wg-live:#71): 0 ms sync WYSIWYG unless active mic has in-flight speech/transcript. */
+  flushBeforeSubmit(): VoiceDictationSubmitResult | Promise<VoiceDictationSubmitResult> {
+    return this.submitFlush.execute({
+      phase: this.state.phase,
+      activeSession: this.active,
+      shouldFlush: this.shouldFlushBeforeSubmit(),
+      disposeSyncActive: () => this.dispose("submit"),
+      flushAndDiscardBackground: () => { const f = this.flushDeferredLateFinal(true); this.discardBackgroundFinish("submitted"); return f; },
+      startStopFlush: () => { void this.stop("submit"); },
+      onTimeout: (session) => this.finishSubmitFlushEarly(session),
+    });
+  }
   subscribe(listener: () => void): () => void {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -142,12 +155,8 @@ export class VoiceDictationController {
   /** Begin a new voice dictation session at the composer's current caret/selection. */
   async start(request: VoiceDictationStartRequest): Promise<void> {
     if (this.active) return;
-
-    // Starting a fresh dictation immediately discards any pending background refine, deferred final, or submit wait.
-    this.resolveSubmitWait(false);
-    if (this.background) {
-      this.abortBackground("restarted", false);
-    }
+    this.submitFlush.cancel(null);
+    if (this.background) this.abortBackground("restarted", false);
     this.discardDeferredFinal();
 
     const now = this.now();
@@ -158,120 +167,104 @@ export class VoiceDictationController {
     const { start, end } = this.composer.getSelection();
     const callerContext = resolveDictationStartCallerContext(request, value, start, end);
     const session = createDictationSessionHandle({
-      id: ++this.nextSessionId,
-      serverId: request.serverId,
-      baseComposerText: value,
-      mode: request.mode ?? "tap",
-      deferStartMode: Boolean(request.deferStartMode),
-      startedAt,
-      releaseReloadHold: this.acquireReloadHold(),
+      id: ++this.nextSessionId, sessionSeq: nextVoiceDictationSessionSeq(), serverId: request.serverId,
+      baseComposerText: value, mode: request.mode ?? "tap", deferStartMode: Boolean(request.deferStartMode),
+      startedAt, controllerStartedAt: now, enginePreloaded: request.enginePreloaded ?? true, releaseReloadHold: this.acquireReloadHold(),
     });
     this.active = session;
-
     this.textSession.begin(value, start, end);
-    this.setState({ ...this.state, phase: "starting", audioLevel: 0, provisionalRange: null, error: null, recentFeedbackTarget: null });
+    this.setState(resetDictationTransientState(this.state, { phase: "starting", infoNotice: null, recentFeedbackTarget: null }));
 
-    // Acquire microphone capture first so user gesture stays tightly bound to
-    // getUserMedia and permission/device errors fail fast before minting a permit.
-    let mic: VoiceDictationMicCapture;
-    try {
-      mic = await this.startMic({
-        signal: session.abortController.signal,
-        onChunk: (chunk) => {
-          this.handleMicChunk(session, chunk.pcm16, chunk.rms);
-        },
-        onTrackEnded: () => {
-          if (this.active === session) {
-            this.failActiveSession(session, { code: "mic_ended" });
-          }
-        },
-      });
-    } catch (error) {
-      if (this.active !== session) return;
-      const code = error instanceof VoiceDictationMicError ? error.code : "failed";
-      this.failActiveSession(session, { code });
-      return;
-    }
+    const micTargetOrPromise = this.deps.resolvePreferredMic ? this.deps.resolvePreferredMic() : resolvePreferredMicForDictationStartSyncOrAsync();
+    const micTarget = "then" in micTargetOrPromise ? await micTargetOrPromise : micTargetOrPromise;
+    if (this.active !== session) return;
+    if (micTarget.kind === "fallback_to_default") session.micFallbackUsed = true;
 
-    if (this.active !== session || session.abortController.signal.aborted) {
-      mic.stopImmediately();
-      return;
-    }
-
-    session.mic = mic;
-    session.metrics.micReadyAt = this.now();
-    // Enter listening immediately once the mic is live; permit + WS connect run in background.
-    this.setState({
-      ...this.state,
-      phase: "listening",
+    const client = createRaftDictationSdkClient({
+      deps: this.deps, workletUrl: this.workletUrl,
+      httpFallback: this.deps.httpFallback ?? this.lastHttpFallbackByServer.get(request.serverId) ?? false,
+      deadMicSilenceMs: this.deps.deadMicSilenceMs ?? DEFAULT_DICTATION_DEAD_MIC_SILENCE_MS,
+      minRecordingMs: this.deps.minRecordingMs ?? DEFAULT_MIN_RECORDING_MS,
+      durationWarningThresholdSeconds: this.deps.durationWarningThresholdSeconds ?? DEFAULT_DICTATION_DURATION_WARNING_SECONDS,
+      request, callerContext, now: this.now,
+      startMic: (micOptions) => this.runTrackedMicStart(session, micOptions),
+      callbacks: this.createSdkCallbacks(session),
+      isSessionActive: () => this.active === session,
+      onActiveServerFinished: () => this.completeActiveSession(session, "server"),
     });
 
-    void this.connectSessionTransport(session, request, callerContext);
+    session.client = client;
+    await client.start(buildRaftDictationClientStartParams({ session, request, callerContext, micTarget }));
   }
 
-  /**
-   * Non-blocking stop: immediately returns the foreground button to `"idle"` so
-   * the user can edit, send, or restart dictation right away, while retaining
-   * any uncommitted `provisionalRange` underline until the final settled/refined
-   * snapshot arrives (or background finishing ends / user edits).
-   */
+  /** Non-blocking stop: enters `"finishing"` while awaiting background refinement/fallback. */
   stop(stoppedBy: VoiceDictationStopReason = "button"): Promise<void> {
     const session = this.active;
     if (!session) return Promise.resolve();
 
     this.active = null;
     this.freezeStopMetrics(session, stoppedBy);
-    // Never hang waiting for press-vs-hold settlement if stopped while pending.
     settleDictationSessionStartMode(session, session.metrics.mode);
 
-    // Stopped before mic acquisition even resolved: abort cleanly with no background work.
-    if (!session.mic) {
-      this.setState({ ...this.state, phase: "idle", audioLevel: 0, provisionalRange: null, error: null });
-      this.teardownSessionResources(session);
-      const currentValue = this.composer.getValue();
-      const sel = this.composer.getSelection();
-      const edit = this.textSession.finish(currentValue, sel.start, sel.end, { keepProvisional: true });
-      if (edit) this.applyEdit(edit, false);
+    if (!session.micReady) {
+      this.setState(resetDictationTransientState(this.state));
+      teardownDictationSessionResources(session);
+      this.finishTextSession(true, true);
       this.emitSessionSummary(session, stoppedBy, null, null);
       return Promise.resolve();
     }
 
     this.background = session;
+    const stopValue = this.composer.getValue();
+    const stopSel = this.composer.getSelection();
+    session.fallbackExpectedValue = stopValue;
+    session.fallbackSpan = this.textSession.getDictatedSpan(stopValue, stopSel.start, stopSel.end);
     this.attachBackgroundInputGuard(session);
-
-    // Return button to idle immediately without any blocking "Finishing..." state,
-    // while keeping any still-valid unfinalized underline visible during background refine.
-    this.setState({
-      ...this.state,
-      phase: "idle",
-      audioLevel: 0,
+    this.setState(resetDictationTransientState(this.state, {
+      phase: this.state.fallbackNotice === null ? "finishing" : "idle",
       provisionalRange: this.textSession.provisionalRange,
-      error: null,
-    });
+      fallbackNotice: this.state.fallbackNotice,
+      isSubmitFlushing: this.submitFlush.isForSession(session),
+    }));
 
     return new Promise<void>((resolve) => {
       session.resolveStop = resolve;
-      void this.driveBackgroundStop(session);
+      const client = session.client;
+      if (!client) { this.completeBackground(session); return; }
+      void client.stop({ skipPostRoll: stoppedBy !== "button" }).then(() => {
+        if (this.background === session && !this.hasRetainedOrUploadingFallback(session)) {
+          this.completeBackground(session);
+        } else if (this.background === session && session.fallbackHasFailedOnce) {
+          this.resolvePendingStop(session);
+        }
+      }, () => {
+        if (this.background === session) this.completeBackground(session);
+      });
     });
   }
 
-  /**
-   * Submit pre-check matching `@artin`'s split rule (`#wg-call:a1bba3db`):
-   * - Already stopped (idle or post-stop refining): return `null` immediately (WYSIWYG).
-   * - Mic still active: immediately stop & flush (skipping button post-roll), send `stop`,
-   *   and wait up to `submitFinalWaitMs` (1 s) for trailing words before submitting.
-   */
-  waitForPendingFinal(): Promise<boolean> | false | null {
-    if (this.pendingSubmitWait) return false;
-    if (!this.active) return null;
-    void this.stop("submit");
+  /** Manually retry or auto-retry (`"network_back"`) retained weak-network fallback audio. */
+  async retryFallback(
+    attempt: Exclude<VoiceDictationFallbackAttempt, "auto"> = "manual",
+  ): Promise<DictationHttpFallbackResult | null> {
     const session = this.background;
-    if (!session || !this.textSession.canAcceptLateFinal(this.composer.getValue())) return null;
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => this.resolveSubmitWait(true), this.submitFinalWaitMs);
-      this.pendingSubmitWait = { timer, resolve };
-      this.setState({ ...this.state, awaitingSubmitFinal: true });
-    });
+    if (!session?.client) return null;
+    if (hasFallbackUserDiverged(session, this.composer.getValue())) {
+      this.discardBackgroundFallback(session, "discarded_user_edited");
+      return null;
+    }
+    session.metrics.fallbackAttempt = attempt;
+    return session.client.retryFallback(attempt);
+  }
+
+  /** Discard retained or uploading weak-network fallback audio immediately. */
+  discardFallback(reason: "manual" | "discarded_user_edited" = "manual"): void {
+    const session = this.background;
+    if (!session) {
+      if (this.state.fallbackNotice !== null) this.setState({ ...this.state, fallbackNotice: null });
+      return;
+    }
+    this.discardBackgroundFallback(session, reason);
   }
 
   /** Flush a late final deferred behind an overlapping selection (`force` for blur / pre-send). */
@@ -280,65 +273,65 @@ export class VoiceDictationController {
     const currentValue = this.composer.getValue();
     const sel = this.composer.getSelection();
     const edit = this.textSession.flushDeferredLateFinal(currentValue, sel.start, sel.end, force);
-    if (!this.textSession.hasDeferredLateFinal) {
-      this.detachDeferredFinalWatcher();
-    }
+    if (!this.textSession.hasDeferredLateFinal) this.detachDeferredFinalWatcher();
     if (!edit) return false;
     this.applyEdit(edit, this.active === null);
+    if (this.background) this.syncFallbackSpanAfterWsEdit(this.background);
     return true;
   }
 
-  /**
-   * Abort any in-flight background refinement (e.g. when the user submits the
-   * composer message right after clicking stop) so late frames never write into
-   * the freshly cleared composer.
-   */
+  /** Abort any in-flight background refinement or HTTP fallback (e.g. on composer submit). */
   discardBackgroundFinish(closeReason = "submitted"): void {
-    this.resolveSubmitWait(false);
-    if (this.background) {
-      this.abortBackground(closeReason, closeReason === "submitted");
-    }
+    this.submitFlush.cancel(null);
+    if (this.background) this.abortBackground(closeReason, closeReason === "submitted");
     this.discardDeferredFinal();
     this.textSession.clearUndoHistory();
+    if (this.active === null) {
+      if (this.state.isSubmitFlushing) this.setState({ ...this.state, phase: exitDictationFinishingPhase(this.state.phase), provisionalRange: null, isSubmitFlushing: false });
+      else this.clearFinishingAndProvisional();
+    }
   }
 
   /** Report that the user submitted the composer draft so implicit edit metrics are recorded (#wg-call:#6). */
-  reportComposerSubmitted(sentText: string): void {
-    const target = this.outcomeTracker.reportSubmitted(sentText);
-    if (target) this.setState({ ...this.state, recentFeedbackTarget: target });
-  }
+  reportComposerSubmitted(sentText: string): void { this.outcomeTracker.reportSubmitted(sentText); }
 
   /** Clear the internal-only post-dictation feedback affordance. */
   dismissFeedbackTarget(): void {
-    if (!this.state.recentFeedbackTarget) return;
-    this.setState({ ...this.state, recentFeedbackTarget: null });
+    if (this.state.recentFeedbackTarget) this.setState({ ...this.state, recentFeedbackTarget: null });
   }
 
-  /** Cancel immediately: stop mic, abort transport, discard uncommitted partial span. */
+  /** Cancel immediately: stop mic, abort transport, discard uncommitted partial span & retained fallback. */
   cancel(): void {
-    this.resolveSubmitWait(false);
+    if (this.submitFlush.isActive) { this.cancelSubmitFlushAndAbort(); return; }
     const session = this.active;
     if (!session) return;
     this.active = null;
     this.freezeStopMetrics(session, "esc");
-    this.teardownSessionResources(session, "cancelled");
+    teardownDictationSessionResources(session);
     this.discardDeferredFinal();
     this.finishTextSession(false);
-    this.setState({ ...this.state, phase: "idle", audioLevel: 0, provisionalRange: null, error: null });
+    this.setState(resetDictationTransientState(this.state, { infoNotice: null }));
     this.emitSessionSummary(session, "esc", null, null);
     this.capturePendingOutcome(session, false);
   }
 
   /** Clear transient error state back to idle. */
   clearError(): void {
-    if (this.state.phase !== "error") return;
-    this.setState({ ...this.state, phase: "idle", error: null });
+    if (this.state.phase === "error") this.setState({ ...this.state, phase: "idle", error: null });
+  }
+
+  /** Dismiss any non-blocking informational notice (e.g. preferred mic fallback). */
+  clearInfoNotice(): void {
+    if (this.state.infoNotice !== null) this.setState({ ...this.state, infoNotice: null });
   }
 
   onCompositionStart(): void {
     this.textSession.onCompositionStart();
     if (this.background !== null) {
-      this.clearProvisionalRange();
+      this.background.userEditedAfterStop = true;
+      if (this.submitFlush.isForSession(this.background)) { this.cancelSubmitFlushAndAbort(); return; }
+      this.clearFinishingAndProvisional();
+      if (this.hasRetainedOrUploadingFallback(this.background)) this.discardBackgroundFallback(this.background, "discarded_user_edited");
     }
   }
 
@@ -352,346 +345,381 @@ export class VoiceDictationController {
 
   /** Revert the most recent dictation session if the composer still matches it. */
   undo(): boolean {
-    const currentValue = this.composer.getValue();
-    const edit = this.textSession.undo(currentValue);
+    const edit = this.textSession.undo(this.composer.getValue());
     if (!edit) return false;
+    if (this.background && this.submitFlush.isForSession(this.background)) {
+      this.background.userEditedAfterStop = true;
+      this.detachDeferredFinalWatcher();
+      this.applyEdit(edit, false);
+      this.cancelSubmitFlushAndAbort();
+      return true;
+    }
+    if (this.background && this.hasRetainedOrUploadingFallback(this.background)) {
+      this.background.userEditedAfterStop = true;
+      this.discardBackgroundFallback(this.background, "discarded_user_edited");
+    }
     this.detachDeferredFinalWatcher();
-    this.applyEdit(edit, this.active !== null || this.background !== null || this.state.provisionalRange !== null);
+    this.applyEdit(edit, this.active !== null || this.background !== null || this.state.provisionalRange !== null || this.state.phase === "finishing");
     return true;
   }
 
   /** Clean teardown on composer unmount, submit, or channel switch (preserves committed text). */
   dispose(reason: VoiceDictationStopReason = "reset"): void {
-    this.resolveSubmitWait(false);
+    this.submitFlush.cancel(null);
     const closeReason = reason === "submit" ? "submitted" : "reset";
     if (this.active) {
       const session = this.active;
       this.active = null;
       this.freezeStopMetrics(session, reason);
-      this.teardownSessionResources(session, closeReason);
-      const currentValue = this.composer.getValue();
-      const sel = this.composer.getSelection();
-      this.textSession.finish(currentValue, sel.start, sel.end, { keepProvisional: true });
+      teardownDictationSessionResources(session);
+      this.finishTextSession(true, false);
       this.emitSessionSummary(session, reason, null, null);
       this.capturePendingOutcome(session, reason === "submit");
     }
-    if (this.background) {
-      this.abortBackground(closeReason, reason === "submit");
-    }
+    if (this.background) this.abortBackground(closeReason, reason === "submit");
     if (reason !== "submit") {
-      this.outcomeTracker.flushAbandoned(false);
+      this.outcomeTracker.flushAbandoned(false, false);
+      this.outcomeTracker.reset();
     }
     this.discardDeferredFinal();
     this.textSession.clearUndoHistory();
     this.setState({
       ...INITIAL_VOICE_DICTATION_STATE,
-      ...(reason === "submit" ? { recentFeedbackTarget: this.state.recentFeedbackTarget } : {}),
+      ...(reason === "submit"
+        ? { quota: this.state.quota, quotaWarning: this.state.quotaWarning, recentFeedbackTarget: this.state.recentFeedbackTarget }
+        : {}),
     });
   }
 
-  private isLiveSession(session: DictationSessionHandle): boolean {
-    return this.active === session || this.background === session;
+  private createSdkCallbacks(session: DictationSessionHandle) {
+    return {
+      onRecordingStart: () => {
+        if (this.active !== session) return;
+        session.micReady = true;
+        session.metrics.micReadyAt = this.now();
+        this.setState({ ...this.state, phase: "listening", ...(session.micFallbackUsed ? { infoNotice: { kind: "mic_fallback_to_default" as const } } : {}) });
+      },
+      onAudioLevel: (_level: number, rms: number) => {
+        if (this.active !== session) return;
+        if (isSpeechRmsAboveSubmitFlushThreshold(rms)) session.lastSpeechAtMs = this.now();
+        const smoothed = smoothDictationAudioLevel(this.state.audioLevel, normalizeDictationRms(rms), WORKLET_CHUNK_MS);
+        if (smoothed !== this.state.audioLevel) this.setState({ ...this.state, audioLevel: smoothed });
+      },
+      onClientPolicy: (policy: { preReadyBufferMs: number; httpFallback: boolean; quotaWarning: VoiceDictationState["quotaWarning"] }) => {
+        if (!this.isLiveSession(session)) return;
+        session.preReadyMaxChunks = Math.max(1, Math.ceil(policy.preReadyBufferMs / WORKLET_CHUNK_MS));
+        this.lastHttpFallbackByServer.set(session.serverId, policy.httpFallback);
+        if (this.state.quotaWarning !== policy.quotaWarning) this.setState({ ...this.state, quotaWarning: policy.quotaWarning });
+      },
+      onQuota: (quota: NonNullable<VoiceDictationState["quota"]>) => {
+        if (this.isLiveSession(session)) this.setState({ ...this.state, quota });
+      },
+      onDurationWarning: (warning: DictationDurationWarning | null) => {
+        const next = resolveNextDurationWarning(this.state.durationWarning, warning, this.active === session, this.isLiveSession(session));
+        if (next !== undefined) this.setState({ ...this.state, durationWarning: next });
+      },
+      onSessionMeta: (meta: Parameters<typeof applySessionMetaToHandle>[1]) => {
+        if (this.isLiveSession(session)) applySessionMetaToHandle(session, meta);
+      },
+      onConnectTimings: (timings: { permitMs?: number | null; wsOpenMs?: number | null; readyWaitMs?: number | null }) => {
+        if (this.isLiveSession(session)) recordConnectStageTimings(session.metrics, timings);
+      },
+      onWireAudioSent: (bytes: number) => {
+        if (this.isLiveSession(session) && bytes > 0) session.metrics.wireAudioBytes += bytes;
+      },
+      onReady: () => {
+        if (!this.isLiveSession(session)) return;
+        session.transportReady = true;
+        session.metrics.connectedAt = this.now();
+        session.metrics.preReadyChunksSent = Math.min(session.metrics.preReadyChunksQueued, session.preReadyMaxChunks);
+      },
+      onPartial: (text: string) => this.handleTranscriptPartial(session, text),
+      onFinal: (text: string, id?: number) => this.handleTranscriptFinal(session, text, id),
+      onRefined: (event: { scope: "utterance"; id: number; text: string; raw: string } | { scope: "session"; text: string; raw: string }) => this.handleTranscriptRefined(session, event),
+      onSnapshot: (snapshot: { text: string; stableLen: number; refined?: boolean }) => this.handleTranscriptSnapshot(session, snapshot),
+      onFallbackStateChange: (fbState: DictationFallbackState) => this.handleFallbackStateChange(session, fbState),
+      onFallbackResult: (result: DictationHttpFallbackResult) => this.handleFallbackResult(session, result),
+      onFallbackExpired: (info: { bufferedMs: number; metrics: { fallbackReason: VoiceDictationSessionSummary["fallbackReason"]; fallbackAttempt: VoiceDictationSessionSummary["fallbackAttempt"] } }) => this.handleFallbackTerminal(session, "expired", info),
+      onFallbackDiscarded: (info: { bufferedMs: number; metrics: { fallbackReason: VoiceDictationSessionSummary["fallbackReason"]; fallbackAttempt: VoiceDictationSessionSummary["fallbackAttempt"] } }) => this.handleFallbackTerminal(session, "discarded_user_edited", info),
+      onFinished: (summary: DictationSessionSummary) => this.handleSdkFinished(session, summary),
+      onError: (error: DictationError, context?: DictationErrorContext) => this.handleSdkError(session, error, context),
+    };
   }
 
-  private handleMicChunk(
-    session: DictationSessionHandle,
-    pcm16: ArrayBuffer,
-    rms: number,
-  ): void {
+  private isLiveSession(session: DictationSessionHandle): boolean { return this.active === session || this.background === session; }
+
+  private hasRetainedOrUploadingFallback(session: DictationSessionHandle): boolean {
+    if (this.state.fallbackNotice !== null) return true;
+    const fb = session.client?.getFallbackState();
+    return Boolean(fb && (fb.available || fb.attemptInFlight));
+  }
+
+  private runTrackedMicStart(session: DictationSessionHandle, options: StartDictationMicOptions): Promise<VoiceDictationMicCapture> {
+    return startTrackedDictationMicWithFallback({
+      session, options, customStartMic: this.deps.startMic,
+      isActiveSession: () => this.active === session, isLiveSession: () => this.isLiveSession(session),
+    });
+  }
+
+  private handleTranscriptPartial(session: DictationSessionHandle, text: string): void {
     if (!this.isLiveSession(session)) return;
-
-    if (this.active === session) {
-      const targetLevel = normalizeDictationRms(rms);
-      const smoothed = smoothDictationAudioLevel(this.state.audioLevel, targetLevel, WORKLET_CHUNK_MS);
-      if (smoothed !== this.state.audioLevel) {
-        this.setState({ ...this.state, audioLevel: smoothed });
-      }
-    }
-
-    if (session.transportReady && session.transportSession) {
-      session.transportSession.sendAudio(pcm16);
-      return;
-    }
-
-    if (session.preReadyQueue.length >= MAX_PRE_READY_CHUNKS) {
-      // Never drop the beginning of a sentence silently: fail closed instead.
-      if (this.active === session) {
-        this.failActiveSession(session, { code: "connection_lost" });
-      } else if (this.background === session) {
-        this.failBackgroundBeforeReady(session, { code: "connection_lost" });
-      }
-      return;
-    }
-
-    session.preReadyQueue.push(pcm16);
-    session.metrics.preReadyChunksQueued += 1;
-  }
-
-  private async connectSessionTransport(
-    session: DictationSessionHandle,
-    request: VoiceDictationStartRequest,
-    callerContext: { draftBefore?: string; draftAfter?: string; contactHints?: readonly string[] },
-  ): Promise<void> {
-    try {
-      const transportSession = await this.transport.connect(
-        {
-          serverId: request.serverId,
-          channelId: request.channelId,
-          sampleRate: VOICE_DICTATION_SAMPLE_RATE,
-          language: request.language,
-          refine: request.refine ?? "both",
-          mode: session.settledStartMode ?? session.startModePromise ?? session.metrics.mode,
-          ...callerContext,
-          signal: session.abortController.signal,
-        },
-        {
-          onSessionMeta: (meta) => {
-            if (!this.isLiveSession(session)) return;
-            if (meta.sessionId) session.sessionId = meta.sessionId;
-            if (meta.streamUrlSource) session.metrics.streamUrlSource = meta.streamUrlSource;
-          },
-          onReady: () => {
-            if (!this.isLiveSession(session)) return;
-            session.transportReady = true;
-            session.metrics.connectedAt = this.now();
-            this.flushPreReadyQueue(session);
-            if (this.background === session && session.micFlushed && !session.finishStarted) {
-              void this.runBackgroundFinish(session);
-            }
-          },
-          onPartial: (text) => {
-            if (!this.isLiveSession(session)) return;
-            recordPartialSessionMetrics(session.metrics, text, this.now(), this.active === session);
-            const currentValue = this.composer.getValue();
-            const sel = this.composer.getSelection();
-            const edit = this.textSession.onPartial(text, currentValue, sel.start, sel.end);
-            if (edit) this.applyEdit(edit, true);
-          },
-          onFinal: (text, id) => {
-            if (!this.isLiveSession(session)) return;
-            recordTranscriptFinal(session.transcript, text);
-            recordFinalSessionMetrics(session.metrics, text, this.now(), this.active === session);
-            const currentValue = this.composer.getValue();
-            const sel = this.composer.getSelection();
-            const edit = this.textSession.onFinal(text, currentValue, sel.start, sel.end, id);
-            this.syncDeferredFinalWatcher();
-            if (edit) this.applyEdit(edit, true);
-            if (this.background === session && session.finishStarted && text.trim().length > 0) {
-              this.resolveSubmitWait(true);
-            }
-          },
-          onRefined: (event) => {
-            if (!this.isLiveSession(session)) return;
-            recordTranscriptRefined(session.transcript, event.scope, event.text);
-            const currentValue = this.composer.getValue();
-            const sel = this.composer.getSelection();
-            const edit = this.textSession.onRefined(event, currentValue, sel.start, sel.end);
-            if (edit) this.applyEdit(edit, true);
-          },
-          onSnapshot: (snapshot) => {
-            if (!this.isLiveSession(session)) return;
-            recordTranscriptSnapshot(session.transcript, snapshot.text, Boolean(snapshot.refined));
-            recordSnapshotSessionMetrics(session.metrics, snapshot.text, snapshot.stableLen, Boolean(snapshot.refined), this.now(), this.active === session);
-            const currentValue = this.composer.getValue();
-            const sel = this.composer.getSelection();
-            const edit = this.textSession.onSnapshot(snapshot, currentValue, sel.start, sel.end);
-            this.syncDeferredFinalWatcher();
-            if (edit) {
-              this.applyEdit(edit, true);
-            } else if (this.textSession.provisionalRange === null) {
-              this.clearProvisionalRange();
-            }
-            if (this.background === session && session.finishStarted && snapshot.text.trim().length > 0 && snapshot.stableLen >= snapshot.text.length) {
-              this.resolveSubmitWait(true);
-            }
-          },
-          onQuota: (quota) => {
-            if (!this.isLiveSession(session)) return;
-            this.setState({ ...this.state, quota });
-          },
-          onFinished: () => {
-            if (this.active === session) {
-              this.completeActiveSession(session, "server");
-            } else if (this.background === session) {
-              this.completeBackground(session);
-            }
-          },
-          onError: (error) => {
-            if (this.active === session) {
-              this.failActiveSession(session, error);
-            } else if (this.background === session) {
-              if (!session.transportReady) {
-                this.failBackgroundBeforeReady(session, error);
-              } else {
-                this.completeBackground(session);
-              }
-            }
-          },
-        },
-      );
-
-      session.connectSettled = true;
-      if (!this.isLiveSession(session) || session.abortController.signal.aborted) {
-        transportSession.abort();
-        return;
-      }
-      session.transportSession = transportSession;
-      if (session.transportReady) {
-        this.flushPreReadyQueue(session);
-        if (this.background === session && session.micFlushed && !session.finishStarted) {
-          void this.runBackgroundFinish(session);
-        }
-      }
-    } catch (error) {
-      session.connectSettled = true;
-      if (!this.isLiveSession(session)) return;
-      const err: VoiceDictationError = isVoiceDictationError(error)
-        ? error
-        : { code: "failed" };
-      if (this.active === session) {
-        this.failActiveSession(session, err);
-      } else if (this.background === session) {
-        this.failBackgroundBeforeReady(session, err);
-      }
+    const now = this.now();
+    recordPartialSessionMetrics(session.metrics, text, now, this.active === session);
+    const before = this.composer.getValue();
+    const sel = this.composer.getSelection();
+    const edit = this.textSession.onPartial(text, before, sel.start, sel.end);
+    if (edit) {
+      if (this.active === session && edit.nextValue !== before) session.lastTranscriptAtMs = now;
+      this.applyEdit(edit, true); this.syncFallbackSpanAfterWsEdit(session);
     }
   }
 
-  private flushPreReadyQueue(session: DictationSessionHandle): void {
-    if (!session.transportReady || !session.transportSession || session.preReadyQueue.length === 0) {
-      return;
-    }
-    const queued = session.preReadyQueue;
-    session.preReadyQueue = [];
-    for (const chunk of queued) {
-      if (!this.isLiveSession(session)) return;
-      session.transportSession.sendAudio(chunk);
-      session.metrics.preReadyChunksSent += 1;
+  private handleTranscriptFinal(session: DictationSessionHandle, text: string, id?: number): void {
+    if (!this.isLiveSession(session)) return;
+    const now = this.now();
+    recordTranscriptFinal(session.transcript, text);
+    recordFinalSessionMetrics(session.metrics, text, now, this.active === session);
+    const before = this.composer.getValue();
+    const sel = this.composer.getSelection();
+    const edit = this.textSession.onFinal(text, before, sel.start, sel.end, id);
+    this.syncDeferredFinalWatcher();
+    if (edit) {
+      if (this.active === session && edit.nextValue !== before) session.lastTranscriptAtMs = now;
+      this.applyEdit(edit, true); this.syncFallbackSpanAfterWsEdit(session);
     }
   }
 
-  private async driveBackgroundStop(session: DictationSessionHandle): Promise<void> {
-    if (this.stopPostRollMs > 0 && session.metrics.stoppedBy === "button") {
-      await waitForDictationPostRoll(session, this.stopPostRollMs, () => this.background === session);
-      if (this.background !== session || session.abortController.signal.aborted) return;
-    }
+  private handleTranscriptRefined(session: DictationSessionHandle, event: { scope: "utterance"; id: number; text: string; raw: string } | { scope: "session"; text: string; raw: string }): void {
+    if (!this.isLiveSession(session)) return;
+    recordTranscriptRefined(session.transcript, event.scope, event.text);
+    const sel = this.composer.getSelection();
+    const edit = this.textSession.onRefined(event, this.composer.getValue(), sel.start, sel.end);
+    if (edit) { this.applyEdit(edit, true); this.syncFallbackSpanAfterWsEdit(session); }
+    else if (event.scope === "session" && this.textSession.provisionalRange === null) this.clearFinishingAndProvisional();
+  }
 
-    const mic = session.mic;
-    session.mic = null;
-    if (mic) {
-      try {
-        await mic.flushAndStop();
-      } catch {
-        // Best-effort mic flush.
-      }
+  private handleTranscriptSnapshot(session: DictationSessionHandle, snapshot: { text: string; stableLen: number; refined?: boolean }): void {
+    if (!this.isLiveSession(session)) return;
+    const now = this.now();
+    recordTranscriptSnapshot(session.transcript, snapshot.text, Boolean(snapshot.refined));
+    recordSnapshotSessionMetrics(session.metrics, snapshot.text, snapshot.stableLen, Boolean(snapshot.refined), now, this.active === session);
+    const before = this.composer.getValue();
+    const sel = this.composer.getSelection();
+    const edit = this.textSession.onSnapshot(snapshot, before, sel.start, sel.end);
+    this.syncDeferredFinalWatcher();
+    if (edit) {
+      if (this.active === session && !snapshot.refined && edit.nextValue !== before) session.lastTranscriptAtMs = now;
+      this.applyEdit(edit, true); this.syncFallbackSpanAfterWsEdit(session);
+    } else if (this.textSession.provisionalRange === null && shouldExitFinishingOnNoopSnapshot(this.state, snapshot)) {
+      this.clearFinishingAndProvisional();
     }
-    session.micFlushed = true;
+  }
+
+  private syncFallbackSpanAfterWsEdit(session: DictationSessionHandle): void {
+    if (this.background !== session || session.userEditedAfterStop) return;
+    const nextValue = this.composer.getValue();
+    session.fallbackExpectedValue = nextValue;
+    session.fallbackSpan = this.textSession.getDictatedSpan(nextValue);
+  }
+
+  private handleFallbackStateChange(session: DictationSessionHandle, fbState: DictationFallbackState): void {
     if (this.background !== session) return;
-
-    if (session.transportReady && session.transportSession) {
-      await this.runBackgroundFinish(session);
+    if (this.submitFlush.isForSession(session) && (fbState.available || fbState.attemptInFlight)) {
+      this.finishSubmitFlushEarly(session);
       return;
     }
-
-    // If connect already failed/closed without ever becoming ready, settle now.
-    if (session.connectSettled && !session.transportSession) {
-      this.completeBackground(session);
-    }
-    // Otherwise transport is still connecting: `onReady` / `onError` will finish or fail it.
+    applyDictationFallbackStateChange({
+      session, fbState, slowFallbackDelayMs: this.slowFallbackDelayMs, nowMs: this.now(),
+      isCurrentBackground: () => this.background === session,
+      getComposerValue: () => this.composer.getValue(),
+      getState: () => this.state, setState: (next) => this.setState(next),
+      discardUserEdited: () => this.discardBackgroundFallback(session, "discarded_user_edited"),
+      resolveStop: () => this.resolvePendingStop(session),
+    });
   }
 
-  private async runBackgroundFinish(session: DictationSessionHandle): Promise<void> {
-    if (this.background !== session || session.finishStarted) return;
-    session.finishStarted = true;
-    this.flushPreReadyQueue(session);
-    const transportSession = session.transportSession;
-    if (transportSession) {
-      try {
-        await transportSession.finish();
-      } catch {
-        // Any spoken text stays preserved via completeBackground.
+  private handleFallbackResult(session: DictationSessionHandle, result: DictationHttpFallbackResult): void {
+    if (this.background !== session) return;
+    applyDictationFallbackResult({
+      session, result, nowMs: this.now(), textSession: this.textSession,
+      getComposerValue: () => this.composer.getValue(),
+      getSelection: () => this.composer.getSelection(),
+      applyEdit: (edit) => this.applyEdit(edit, false),
+      getState: () => this.state, setState: (next) => this.setState(next),
+    });
+  }
+
+  private handleFallbackTerminal(
+    session: DictationSessionHandle,
+    result: "expired" | "discarded_user_edited",
+    info: { bufferedMs: number; metrics: { fallbackReason: VoiceDictationSessionSummary["fallbackReason"]; fallbackAttempt: VoiceDictationSessionSummary["fallbackAttempt"] } },
+  ): void {
+    if (this.background !== session) return;
+    const pendingFlush = this.submitFlush.take(session);
+    this.background = null;
+    teardownDictationSessionResources(session);
+    this.finishTextSession(true, false);
+    applyFallbackTerminalToMetrics(session, result, info);
+    if (this.active === null) this.setState({ ...this.state, phase: exitDictationFinishingPhase(this.state.phase), provisionalRange: null, fallbackNotice: null, isSubmitFlushing: false, ...(result === "expired" ? { error: null } : {}) });
+    this.emitSessionSummary(session, session.metrics.stoppedBy ?? "button", null, null);
+    this.resolvePendingStop(session);
+    if (pendingFlush) this.resolveSettledSubmitFlush(pendingFlush);
+  }
+
+  private handleSdkFinished(session: DictationSessionHandle, summary: DictationSessionSummary): void {
+    mergeSdkSummaryIntoMetrics(session, summary);
+    if (this.active === session) this.completeActiveSession(session, "server");
+    else if (this.background === session) {
+      if (summary.ignoredShortTap) this.settleBackground(session, { applyFinishEdit: false, sentBeforeRefineDone: false, skipOutcomeCapture: true });
+      else this.completeBackground(session);
+    }
+  }
+
+  private handleSdkError(session: DictationSessionHandle, error: DictationError, context?: DictationErrorContext): void {
+    if (error.code === "http_fallback_disabled") this.lastHttpFallbackByServer.set(session.serverId, false);
+    const scope = this.active === session ? "active" : this.background === session ? "background" : null;
+    if (!scope) return;
+    if (scope === "background" && this.submitFlush.isForSession(session)) {
+      this.finishSubmitFlushEarly(session);
+      return;
+    }
+    const resolution = classifyDictationSdkError({ session, scope, error, context });
+    if (resolution.kind === "fail_active") this.failSession(session, resolution.error, "active");
+    else if (resolution.kind === "complete_background") this.completeBackground(session);
+    else if (resolution.kind === "fail_background") {
+      if (resolution.discardFallback) session.client?.discardFallback("manual");
+      this.failSession(session, resolution.error, "background");
+    }
+  }
+
+  private discardBackgroundFallback(session: DictationSessionHandle, reason: "manual" | "discarded_user_edited"): void {
+    if (this.background !== session) return;
+    this.submitFlush.cancel(null);
+    if (reason === "discarded_user_edited") {
+      session.client?.discardFallback("discarded_user_edited");
+      if (this.background !== session) return;
+    } else {
+      session.client?.discardFallback("manual");
+      if (session.metrics.transport === "http_fallback" && session.metrics.fallbackResult === null) {
+        session.metrics.fallbackResult = "failed";
       }
     }
-    if (this.background === session) {
-      this.completeBackground(session);
-    }
+    this.background = null;
+    teardownDictationSessionResources(session);
+    this.finishTextSession(true, false);
+    if (this.active === null) this.setState({ ...this.state, phase: exitDictationFinishingPhase(this.state.phase), provisionalRange: null, fallbackNotice: null, isSubmitFlushing: false });
+    this.emitSessionSummary(session, session.metrics.stoppedBy ?? "button", null, null);
+    this.resolvePendingStop(session);
   }
 
-  private completeActiveSession(
-    session: DictationSessionHandle,
-    stoppedBy: VoiceDictationStopReason,
-  ): void {
+  private completeActiveSession(session: DictationSessionHandle, stoppedBy: VoiceDictationStopReason): void {
     if (this.active !== session) return;
     this.active = null;
     this.freezeStopMetrics(session, stoppedBy);
-    this.teardownSessionResources(session, "done");
+    teardownDictationSessionResources(session);
     this.finishTextSession(true);
-    this.setState({ ...this.state, phase: "idle", audioLevel: 0, provisionalRange: null, error: null });
+    this.setState(resetDictationTransientState(this.state));
     this.emitSessionSummary(session, stoppedBy, 0, null);
     this.capturePendingOutcome(session, false);
   }
 
   private completeBackground(session: DictationSessionHandle): void {
     if (this.background !== session) return;
-    this.settleBackground(session, { closeReason: "done", applyFinishEdit: true, sentBeforeRefineDone: false, resolveSubmit: true });
+    this.settleBackground(session, { applyFinishEdit: true, sentBeforeRefineDone: false });
   }
 
   private abortBackground(closeReason = "submitted", sentBeforeRefineDone = false): void {
     const session = this.background;
     if (!session) return;
-    this.settleBackground(session, { closeReason, applyFinishEdit: false, sentBeforeRefineDone, resolveSubmit: false });
+    const suppressStateEmit = closeReason === "restarted";
+    if (suppressStateEmit) this.background = null;
+    if (this.hasRetainedOrUploadingFallback(session)) {
+      session.client?.discardFallback("manual");
+      if (session.metrics.transport === "http_fallback" && session.metrics.fallbackResult === null) {
+        session.metrics.fallbackResult = "failed";
+      }
+    }
+    this.settleBackground(session, { applyFinishEdit: false, sentBeforeRefineDone, clearFallbackNotice: !suppressStateEmit, suppressStateEmit });
   }
 
   private settleBackground(
     session: DictationSessionHandle,
-    opts: { closeReason: string; applyFinishEdit: boolean; sentBeforeRefineDone: boolean; resolveSubmit: boolean },
+    opts: { applyFinishEdit: boolean; sentBeforeRefineDone: boolean; clearFallbackNotice?: boolean; skipOutcomeCapture?: boolean; suppressStateEmit?: boolean },
   ): void {
+    const pendingFlush = this.submitFlush.take(session);
+    const pendingFlushDiverged = pendingFlush ? hasFallbackUserDiverged(session, this.composer.getValue()) : false;
+    const preFlushedDeferred = pendingFlush && !pendingFlushDiverged ? this.flushDeferredLateFinal(true) : false;
     this.background = null;
-    this.teardownSessionResources(session, opts.closeReason);
+    teardownDictationSessionResources(session);
     this.finishTextSession(true, opts.applyFinishEdit);
-    if (opts.resolveSubmit) this.resolveSubmitWait(true);
-    if (this.active === null) this.clearProvisionalRange();
+    const nextPhase = exitDictationFinishingPhase(this.state.phase);
+    if (!opts.suppressStateEmit && this.active === null && (opts.clearFallbackNotice || nextPhase !== this.state.phase || this.state.provisionalRange !== null || this.state.fallbackNotice !== null || this.state.durationWarning !== null || this.state.isSubmitFlushing)) {
+      this.setState({ ...this.state, phase: nextPhase, provisionalRange: null, fallbackNotice: null, durationWarning: null, isSubmitFlushing: false });
+    }
     const finishingMs = session.metrics.stopRequestedAt !== null ? Math.max(0, this.now() - session.metrics.stopRequestedAt) : null;
     this.emitSessionSummary(session, session.metrics.stoppedBy ?? "button", finishingMs, null);
-    this.capturePendingOutcome(session, opts.sentBeforeRefineDone);
+    if (opts.skipOutcomeCapture) this.outcomeTracker.clearReRecordPriority();
+    else this.capturePendingOutcome(session, opts.sentBeforeRefineDone);
+    this.resolvePendingStop(session);
+    if (pendingFlush) this.resolveSettledSubmitFlush(pendingFlush, pendingFlushDiverged, preFlushedDeferred);
+  }
+
+  private cancelSubmitFlushAndAbort(): void {
+    this.submitFlush.cancel((session) => {
+      if (this.background === session) this.abortBackground("cancelled", false);
+      else if (this.state.isSubmitFlushing) this.setState({ ...this.state, phase: exitDictationFinishingPhase(this.state.phase), isSubmitFlushing: false });
+    });
+  }
+
+  private finishSubmitFlushEarly(session: DictationSessionHandle): void {
+    this.submitFlush.finishEarly(session, {
+      hasDiverged: (s) => hasFallbackUserDiverged(s, this.composer.getValue()),
+      abortCancelled: (s) => { if (this.background === s) this.abortBackground("cancelled", false); },
+      flushDeferred: () => this.flushDeferredLateFinal(true),
+      discardSubmitted: () => this.discardBackgroundFinish("submitted"),
+    });
+  }
+
+  private resolveSettledSubmitFlush(pending: PendingSubmitFlush, preCheckedDiverged?: boolean, preFlushedDeferred?: boolean): void {
+    this.submitFlush.resolveSettled(pending, {
+      hasDiverged: (s) => hasFallbackUserDiverged(s, this.composer.getValue()),
+      flushDeferred: () => this.flushDeferredLateFinal(true),
+      clearUndo: () => this.textSession.clearUndoHistory(),
+      ...(preCheckedDiverged !== undefined ? { preCheckedDiverged } : {}),
+      ...(preFlushedDeferred !== undefined ? { preFlushedDeferred } : {}),
+    });
+  }
+
+  private resolvePendingStop(session: DictationSessionHandle): void {
     const resolveStop = session.resolveStop;
     session.resolveStop = null;
     resolveStop?.();
   }
 
-  private failActiveSession(session: DictationSessionHandle, error: VoiceDictationError): void {
-    if (this.active !== session) return;
-    this.active = null;
-    this.freezeStopMetrics(session, "error");
-    this.teardownSessionResources(session);
-    // Preserve any already-visible partial words on unexpected mid-stream failure.
+  private failSession(session: DictationSessionHandle, error: VoiceDictationError, scope: "active" | "background"): void {
+    if (scope === "active") {
+      if (this.active !== session) return;
+      this.active = null;
+      this.freezeStopMetrics(session, "error");
+    } else {
+      if (this.background !== session) return;
+      this.background = null;
+    }
+    teardownDictationSessionResources(session);
     this.finishTextSession(true, false);
-    const enriched: VoiceDictationError = error.code === "quota_exceeded" && !error.quota && this.state.quota
-      ? { ...error, quota: { used: this.state.quota.used, limit: this.state.quota.limit, resetsAt: this.state.quota.resetsAt, unit: this.state.quota.unit } }
-      : error;
-    const nextQuota = enriched.code === "quota_exceeded"
-      ? (enriched.quota ? { ...enriched.quota, remaining: 0 } : this.state.quota ? { ...this.state.quota, remaining: 0 } : null)
-      : this.state.quota;
-    this.setState({ ...this.state, phase: "error", audioLevel: 0, provisionalRange: null, quota: nextQuota, error: enriched });
+    const { enriched, nextQuota, nextQuotaWarning } = resolveDictationFailureQuotaState(this.state, error);
+    if (scope === "active" || this.active === null) {
+      this.setState(resetDictationTransientState(this.state, {
+        phase: "error", infoNotice: null, quota: nextQuota, quotaWarning: nextQuotaWarning, error: enriched,
+      }));
+    }
     this.emitSessionSummary(session, "error", null, enriched.code);
-  }
-
-  private failBackgroundBeforeReady(session: DictationSessionHandle, error: VoiceDictationError): void {
-    if (this.background !== session) return;
-    this.background = null;
-    this.teardownSessionResources(session);
-    this.finishTextSession(true, false);
-    this.resolveSubmitWait(true);
-    if (this.active === null) this.setState({ ...this.state, phase: "error", audioLevel: 0, provisionalRange: null, error });
-    this.emitSessionSummary(session, "error", null, error.code);
-    const resolveStop = session.resolveStop;
-    session.resolveStop = null;
-    resolveStop?.();
+    if (scope === "background") this.resolvePendingStop(session);
   }
 
   private finishTextSession(keepProvisional: boolean, applyResult = true): void {
-    const currentValue = this.composer.getValue();
     const sel = this.composer.getSelection();
-    const edit = this.textSession.finish(currentValue, sel.start, sel.end, { keepProvisional });
+    const edit = this.textSession.finish(this.composer.getValue(), sel.start, sel.end, { keepProvisional });
     if (applyResult && edit) this.applyEdit(edit, false);
   }
 
@@ -699,12 +727,7 @@ export class VoiceDictationController {
     freezeStopSessionMetrics(session.metrics, stoppedBy, this.now());
   }
 
-  private emitSessionSummary(
-    session: DictationSessionHandle,
-    stoppedBy: VoiceDictationStopReason,
-    finishingMs: number | null,
-    errorCode: VoiceDictationError["code"] | null,
-  ): void {
+  private emitSessionSummary(session: DictationSessionHandle, stoppedBy: VoiceDictationStopReason, finishingMs: number | null, errorCode: VoiceDictationError["code"] | null): void {
     const summary = buildVoiceDictationSessionSummary(session.metrics, stoppedBy, finishingMs, errorCode, this.now());
     if (summary) this.onSessionComplete(summary);
   }
@@ -715,40 +738,34 @@ export class VoiceDictationController {
       const input = this.composer.getInput();
       if (input) applyDictationEditToField(input, edit, this.composer);
       else this.composer.syncComposerValue(edit.nextValue, edit.selectionEnd);
-    } finally {
-      this.applyingEdit = false;
+    } finally { this.applyingEdit = false; }
+    if (updateProvisionalState) {
+      const next = computeStateAfterDictationEdit(this.state, edit.provisionalRange, edit.kind);
+      if (next) this.setState(next);
     }
-    if (updateProvisionalState) this.setState({ ...this.state, provisionalRange: edit.provisionalRange });
   }
 
-  private clearProvisionalRange(): void {
-    if (this.state.provisionalRange === null) return;
-    this.setState({ ...this.state, provisionalRange: null });
+  private clearFinishingAndProvisional(): void {
+    const next = clearDictationFinishingState(this.state);
+    if (next) this.setState(next);
   }
 
   private attachBackgroundInputGuard(session: DictationSessionHandle): void {
     this.textSession.enterFinishing(this.composer.getValue());
-    attachDictationBackgroundInputGuard(session, this.composer.getInput()?.element, {
+    attachDictationBackgroundInputGuard(session, this.composer.getInput(), {
       shouldIgnore: () => this.applyingEdit || this.background !== session,
       hasValueDiverged: () => {
-        const last = this.textSession.lastAppliedText;
-        return last !== null && this.composer.getValue() !== last;
+        const expected = this.hasRetainedOrUploadingFallback(session) ? session.fallbackExpectedValue : (this.textSession.lastAppliedText ?? session.fallbackExpectedValue);
+        return expected !== null && this.composer.getValue() !== expected;
       },
       onUserEdited: () => {
+        session.userEditedAfterStop = true;
         this.textSession.markUserEditedDuringFinishing();
-        this.clearProvisionalRange();
-        this.resolveSubmitWait(true);
+        if (this.submitFlush.isForSession(session)) { this.cancelSubmitFlushAndAbort(); return; }
+        this.clearFinishingAndProvisional();
+        if (this.hasRetainedOrUploadingFallback(session)) this.discardBackgroundFallback(session, "discarded_user_edited");
       },
     });
-  }
-
-  private resolveSubmitWait(proceed: boolean): void {
-    const pending = this.pendingSubmitWait;
-    if (!pending) return;
-    this.pendingSubmitWait = null;
-    clearTimeout(pending.timer);
-    if (this.state.awaitingSubmitFinal) this.setState({ ...this.state, awaitingSubmitFinal: false });
-    pending.resolve(proceed);
   }
 
   private syncDeferredFinalWatcher(): void {
@@ -766,20 +783,11 @@ export class VoiceDictationController {
   private discardDeferredFinal(): void { this.textSession.clearDeferredLateFinal(); this.detachDeferredFinalWatcher(); }
 
   private capturePendingOutcome(session: DictationSessionHandle, sentBeforeRefineDone: boolean): void {
-    const target = this.outcomeTracker.capture({
-      serverId: session.serverId,
-      sessionId: session.sessionId,
-      transcript: session.transcript,
-      startedAt: session.metrics.startedAt,
-      connectedAt: session.metrics.connectedAt,
-      firstPartialAt: session.metrics.firstPartialAt,
-      sentBeforeRefineDone,
+    this.outcomeTracker.capture({
+      serverId: session.serverId, sessionId: session.sessionId, transcript: session.transcript,
+      startedAt: session.metrics.startedAt, connectedAt: session.metrics.connectedAt,
+      firstPartialAt: session.metrics.firstPartialAt, sentBeforeRefineDone, usedFallback: session.metrics.usedFallback,
     });
-    if (target) this.setState({ ...this.state, recentFeedbackTarget: target });
-  }
-
-  private teardownSessionResources(session: DictationSessionHandle, closeReason = "aborted"): void {
-    teardownDictationSessionResources(session, closeReason);
   }
 
   private setState(next: VoiceDictationState): void {

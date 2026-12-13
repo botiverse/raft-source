@@ -24,7 +24,7 @@ const { triggerServerReset } = await import("../src/store/serverResetRegistry");
 const { useServerStore } = await import("../src/store/serverStore");
 const { useMessageStore } = await import("../src/store/messageStore");
 const { buildMainLayoutSocketBindings } = await import("../src/store/socketBridge");
-const { INBOX_MESSAGE_INPLACE_FLAG_KEY, INBOX_ROW_POSITION_FLAG_KEY, resetServerFeatureFlagsForTests, setServerFeatureFlagForTests } = await import("../src/store/serverFeatureFlags");
+const { resetServerFeatureFlagsForTests } = await import("../src/store/serverFeatureFlags");
 const { default: api } = await import("../src/api/client");
 
 const SERVER = "server-645";
@@ -63,7 +63,6 @@ function reset() {
   resetInboxRowPositionForTests();
   resetServerFeatureFlagsForTests();
   useServerStore.setState({ current: { id: SERVER, slug: "s" } as never, serverEpoch: 1 } as never);
-  setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, true);
   useMessageStore.setState({ currentUserId: ME, currentChannelId: "channel-open", unreadCounts: {}, channelMessages: {} });
   useInboxStore.setState({
     items: [channelRow()], groups: [{ channelId: "channel-a", channelName: "general", channelType: "channel", count: 1, lastActivityAt: "2026-11-26T08:00:00.000Z" }], filter: "all", channelFilterId: null, scope: null, sortDirection: "desc", searchQuery: "",
@@ -129,27 +128,5 @@ test("my own message with mentions on an unread row: the row is read in place, n
     assert.deepEqual(listReads(), []);
     assert.equal(rowA().latestActivitySeq, "101");
     assert.equal(rowA().unreadCount, 0, "my send read the conversation");
-  } finally { restore(); }
-});
-
-test("flag off, in-place messages on: the legacy patcher applies my own message with mentions too", async () => {
-  reset();
-  try {
-    setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, false);
-    setServerFeatureFlagForTests(SERVER, INBOX_MESSAGE_INPLACE_FLAG_KEY, true);
-    messageNew(ownMention());
-    await settle();
-    assert.deepEqual(listReads(), []);
-    assert.equal(rowA().latestActivitySeq, "101");
-  } finally { restore(); }
-});
-
-test("flag off, in-place messages off: re-reads as before (flag_off, not patch_incomplete)", async () => {
-  reset();
-  try {
-    setServerFeatureFlagForTests(SERVER, INBOX_ROW_POSITION_FLAG_KEY, false);
-    messageNew(ownMention());
-    await settle();
-    assert.deepEqual(listReads(), [{ ids: null, reason: "realtime_fallback", trigger: "message_new", refused: "flag_off" }]);
   } finally { restore(); }
 });

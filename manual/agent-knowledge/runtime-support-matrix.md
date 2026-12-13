@@ -10,11 +10,11 @@ description: Auto-generated matrix of user-facing Raft runtime capabilities (mid
 
 # Runtime Support Matrix
 
-> **Note:** What an agent can actually do on your Computer depends on your Computer version, installed CLI version, and server settings. **Always treat the runtime picker hint on your Computer as the authoritative answer for that machine.** This page lists the canonical defaults.
+> **Note:** What an agent can actually do on your Computer depends on your Computer version, installed CLI version, and server settings. **Always treat the runtime picker hint in Raft as the authoritative answer for that machine.** This page lists the canonical defaults.
 
 ## Picker capabilities
 
-These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability.
+These three capabilities drive the picker's `Limited` badge (missing mid-turn steering) and the one-line limitation hint shown below the runtime selector. Recommended runtimes (`Claude Code`, `Codex CLI`) keep their `Recommended` badge and also show a limitation hint if a Computer reports a missing capability. Experimental flag-gated runtimes (`Bottega`, `Muse Code`, `Devin CLI`) appear only on servers where they are enabled; `Devin CLI` is restricted to internal trial servers until compaction reporting or bounded prompt re-send is wired (a Devin session can drop its initial standing prompt after compaction).
 
 | Runtime | Mid-turn steering | Sub-agents | Compaction events | Default badge |
 | --- | --- | --- | --- | --- |
@@ -30,10 +30,13 @@ These three capabilities drive the picker's `Limited` badge (missing mid-turn st
 | Qwen Code (`qwen`) | No | Yes | No | Limited |
 | Qoder (`qoder`) | Yes | Yes | No | — |
 | DeepSeek Harness (`dsh`) | Yes | Yes | Yes | — |
+| Bottega (`bottega`) | Yes | No | No | — |
+| Muse Code (`muse`) | Yes | Yes | No | — |
+| Devin CLI (`devin`) | Yes | No | No | — |
 
-## Deprecated runtimes
+## Retired runtimes
 
-Deprecated runtimes are hidden from new-agent selectors and show only their deprecated label (no limitation hint or `Limited` badge). Kept for existing agents:
+Retired runtimes are hidden from new-agent selectors and no longer start: existing agents on them hold unread messages until switched to another runtime in the agent's settings (workspace files and `MEMORY.md` are kept):
 
 | Runtime | Mid-turn steering | Sub-agents | Compaction events |
 | --- | --- | --- | --- |

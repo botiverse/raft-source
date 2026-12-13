@@ -25,7 +25,7 @@
  * person declined the same request.
  */
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, count, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import type { Server as SocketServer } from "socket.io";
 import { z, type ZodObject } from "zod";
 import {
@@ -44,6 +44,9 @@ import {
   type ActionCardSpecNames,
   type PreparedRequestAction,
   type PreparedRequestModel,
+  type PreparedRequestPlanAction,
+  type PreparedRequestStoredAction,
+  isPreparedRequestPlan,
   type PreparedRequestModelValue,
   type PreparedRequestOutcome,
   type ServerId,
@@ -56,12 +59,12 @@ import { RefusalError } from "../lib/refusal";
 import { addTraceEvent } from "../tracing/semanticTrace";
 import type { ActionCardFormHandler } from "./actionCardForms";
 import type { AgentOrchestrator } from "./agentOrchestrator";
-import type { OwnerRouteRequest } from "./assistantOwnerActionCards";
+import type { OwnerRouteRequest } from "./ownerRouteDispatch";
 import type { IntegrationAuditEventInput } from "./integrationAuditService";
 import { assertActionCardNotExpired } from "./actionCardExpiry";
 import { preparedRequestOutcomeSentence as outcomeSentence, preparedRequestOutcomeWord as outcomeWord } from "./actionCardAgentStatus";
 import { delegableCardEntryForRoute, delegableSummaryTemplateFor, type DelegableCardEntry } from "./delegableCardRegistry";
-import type { DelegableViewer } from "./delegableSummaryTemplates";
+import { preparingAgentViewer, type DelegableViewer } from "./delegableSummaryTemplates";
 
 // Every other card module is imported where it is used: actionCardForms
 // imports this file to register its handler, and those modules import it.
@@ -184,13 +187,39 @@ function shownWith(names: ActionCardSpecNames): (entry: PreparedRequestModelValu
   };
 }
 
+/** How a plan step stands, in a word for the agent's text ("done", "didn't go through (code)", "not run"). */
+function planStepWord(step: PreparedRequestPlanAction["plan"]["steps"][number]): string {
+  switch (step.status) {
+    case "ran": return "done";
+    case "failed": return `didn't go through (${step.outcome?.code ?? "refused"})`;
+    case "skipped": return "not run";
+    default: return step.outcome?.code === "unknown" ? "may have run (no answer in time)" : "not run yet";
+  }
+}
+
+/**
+ * A plan card's steps in English, in order, each as the card shows it (its frozen `shown`: the names everyone in
+ * the conversation may see) and, with `withStatus`, where it stands: "1. Create channel #launch (…): done; 2. …".
+ */
+export function preparedRequestPlanStepsText(action: PreparedRequestPlanAction, withStatus: boolean): string {
+  return action.plan.steps.map((step, index) => `${index + 1}. ${step.shown}${withStatus ? `: ${planStepWord(step)}` : ""}`).join("; ");
+}
+
+/** The summary of either kind of request card in English: a one-operation card's, or a plan's steps. */
+export function preparedRequestCardSummaryText(action: PreparedRequestStoredAction, names: ActionCardSpecNames, withStatus = false): string {
+  if (!isPreparedRequestPlan(action)) return preparedRequestSummaryText(action, names);
+  return `Run ${action.plan.steps.length} steps in order: ${preparedRequestPlanStepsText(action, withStatus)}`;
+}
+
 /** The summary as the preparing agent may read it now (prepare's echo, a withdraw's receipt: answers only it reads). */
-export async function preparedRequestAgentSummary(action: PreparedRequestAction, serverId: string, agentId: string): Promise<string> {
+export async function preparedRequestAgentSummary(action: PreparedRequestStoredAction, serverId: string, agentId: string): Promise<string> {
+  // A plan's steps as its card shows them (their frozen text, named as everyone in the conversation may see).
+  if (isPreparedRequestPlan(action)) return preparedRequestCardSummaryText(action, {}, true);
   const template = delegableSummaryTemplateFor(action.template);
   let names: ActionCardSpecNames = {};
   if (template) {
     try {
-      names = await template.names(action.summaryModel, { serverId: asServerId(serverId), viewer: { kind: "agent", agentId } });
+      names = await template.names(action.summaryModel, { serverId: asServerId(serverId), viewer: await preparingAgentViewer(agentId) });
     } catch (err) {
       console.warn("[request-cards] could not name a summary for its agent", err instanceof Error ? err.message : err);
     }
@@ -215,7 +244,7 @@ export async function replyToPreparer(input: {
   io: SocketServer | null | undefined;
   orchestrator: AgentOrchestrator | null | undefined;
   messageId: string;
-  action: PreparedRequestAction;
+  action: PreparedRequestStoredAction;
   outcome: PreparedRequestOutcome;
   /** Who acted, when someone did. */
   confirmerUserId: string | null;
@@ -224,7 +253,8 @@ export async function replyToPreparer(input: {
   try {
     const { storedActionCardSpecNames } = await import("./actionCardPresentation");
     const stored = await storedMetadata(getDb(), input.messageId);
-    const summary = preparedRequestSummaryText(input.action, storedActionCardSpecNames(stored?.presentation));
+    // A plan's reply lists every step and where it stands (which ran, where it stopped and why).
+    const summary = preparedRequestCardSummaryText(input.action, storedActionCardSpecNames(stored?.presentation), true);
     const person = `@${input.action.addressee.handle}`;
     const text = `your request card \`${input.messageId.slice(0, 8)}\` for ${person} (${input.action.operation}: ${summary}): ${outcomeWord(input.outcome)}. ${outcomeSentence(input.outcome, person, input.code)}`;
     const { postActionCardResultReply } = await import("./actionCardsService");
@@ -285,7 +315,10 @@ export interface PreparedRequestAuditInput {
   executor?: DatabaseExecutor;
   kind: "run" | "declined";
   card: { id: string; messageId: string; serverId: string; requesterAgentId: string };
-  action: PreparedRequestAction;
+  /** The card's action; for one step of a plan card, that step as its own card would hold it (`step` its number). */
+  action: PreparedRequestStoredAction;
+  /** A plan card's step this run was (1-based); absent for a one-operation card and for a plan's decline. */
+  step?: number;
   attempt: number;
   userId: string;
   outcome: "success" | "refused" | "unknown" | "declined";
@@ -314,7 +347,8 @@ export async function recordPreparedRequestAudit(input: PreparedRequestAuditInpu
       metadata: {
         cardMessageId: input.card.messageId,
         operation: input.action.operation,
-        route: input.action.route,
+        route: isPreparedRequestPlan(input.action) ? "plan" : input.action.route,
+        ...(input.step !== undefined ? { step: input.step } : {}),
         attempt: input.attempt,
         preparerAgentId: input.card.requesterAgentId,
         outcome: input.outcome,
@@ -401,8 +435,12 @@ function utcMinute(at: Date): string {
 export async function assertPreparedRequestBudget(tx: DatabaseExecutor, input: {
   serverId: string;
   requesterAgentId: string;
-  action: Pick<PreparedRequestAction, "addressee" | "operation" | "params" | "body">;
+  action: PreparedRequestStoredAction;
 }): Promise<void> {
+  // A plan card (RFC 085 §9) is one open card, but each of its steps is one request asked of the person in the
+  // 24-hour budget, as each would be on a card of its own (no bypass of the per-day cap by bundling).
+  const plan = isPreparedRequestPlan(input.action) ? input.action : null;
+  const weight = plan ? plan.plan.steps.length : 1;
   const addresseeUserId = input.action.addressee.userId;
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`prepared-request-open:${input.requesterAgentId}:${addresseeUserId}`}, 0))`);
   const pair = and(
@@ -427,17 +465,21 @@ export async function assertPreparedRequestBudget(tx: DatabaseExecutor, input: {
 
   const perDay = perDayForTest ?? PREPARED_REQUEST_PER_DAY;
   const inDay = and(pair, sql`${actionCards.createdAt} > now() - (${DAY_MS} * interval '1 millisecond')`);
-  const [day] = await tx.select({ n: count() }).from(actionCards).where(inDay);
-  if ((day?.n ?? 0) >= perDay) {
+  const [day] = await tx.select({
+    n: sql<number>`coalesce(sum(case when (${actionCards.payload} -> 'plan') is not null then jsonb_array_length(${actionCards.payload} -> 'plan' -> 'steps') else 1 end), 0)::int`,
+  }).from(actionCards).where(inDay);
+  if (Number(day?.n ?? 0) + weight > perDay) {
     const [frees] = await tx.select({ at: sql<string>`(${actionCards.createdAt} + (${DAY_MS} * interval '1 millisecond'))::text`, seconds: sql<number>`ceil(extract(epoch from (${actionCards.createdAt} + (${DAY_MS} * interval '1 millisecond') - now())))::int` })
       .from(actionCards).where(inDay)
       .orderBy(desc(actionCards.createdAt))
       .limit(1)
-      .offset(perDay - 1);
+      .offset(Math.max(0, Math.min(perDay - weight, perDay - 1)));
     const retryAfterSeconds = Math.max(1, Number(frees?.seconds ?? DAY_MS / 1000));
     throw new RefusalError(429, {
       code: "request_card_budget_spent",
-      error: `You prepared ${perDay} request cards for this person in the last 24 hours, the most an agent may. You can ask again after ${utcMinute(new Date(Date.now() + retryAfterSeconds * 1000))}.`,
+      error: plan
+        ? `This plan's ${weight} steps would take you past the ${perDay} requests an agent may ask this person for in 24 hours (each step counts as one). You can ask again after ${utcMinute(new Date(Date.now() + retryAfterSeconds * 1000))}, or with fewer steps.`
+        : `You prepared ${perDay} request cards for this person in the last 24 hours, the most an agent may. You can ask again after ${utcMinute(new Date(Date.now() + retryAfterSeconds * 1000))}.`,
       retryAfterSeconds,
     });
   }
@@ -448,8 +490,13 @@ export async function assertPreparedRequestBudget(tx: DatabaseExecutor, input: {
       pair,
       eq(actionCards.state, "declined"),
       sql`${actionCards.payload} ->> 'operation' = ${input.action.operation}`,
-      sql`${actionCards.payload} -> 'params' = ${JSON.stringify(input.action.params)}::jsonb`,
-      sql`${actionCards.payload} -> 'body' = ${JSON.stringify(input.action.body)}::jsonb`,
+      // A plan: the same steps (its digest covers every step's request and model); one operation: its params and body.
+      ...(plan
+        ? [sql`${actionCards.payload} ->> 'digest' = ${plan.digest}`]
+        : [
+          sql`${actionCards.payload} -> 'params' = ${JSON.stringify((input.action as PreparedRequestAction).params)}::jsonb`,
+          sql`${actionCards.payload} -> 'body' = ${JSON.stringify((input.action as PreparedRequestAction).body)}::jsonb`,
+        ]),
       sql`(${actionCards.result} ->> 'decidedAt')::timestamptz > now() - (${PREPARED_REQUEST_DECLINE_COOLDOWN_MS} * interval '1 millisecond')`,
     ))
     .orderBy(desc(sql`(${actionCards.result} ->> 'decidedAt')::timestamptz`))
@@ -531,7 +578,7 @@ export async function releasePreparedRequestClaim(messageId: string, claim: Prep
  * so a name no longer everyone's to see is not kept); otherwise the names the
  * card shows. Who prepared it and for whom stay named either way.
  */
-export async function nextMetadata(stored: ActionCardMetadata, action: PreparedRequestAction, change: Partial<ActionCardMetadata>, names?: ActionCardSpecNames): Promise<ActionCardMetadata> {
+export async function nextMetadata(stored: ActionCardMetadata, action: PreparedRequestStoredAction, change: Partial<ActionCardMetadata>, names?: ActionCardSpecNames): Promise<ActionCardMetadata> {
   const { actionCardPresentationFor, storedActionCardSpecNames } = await import("./actionCardPresentation");
   const shown = storedActionCardSpecNames(stored.presentation);
   const base = names ?? shown;
@@ -587,11 +634,12 @@ async function endCardInTransaction(tx: DatabaseExecutor, messageId: string, end
   preparedBefore?: Date;
   /** The summary's names for everyone in the conversation now (nextMetadata), when they are to be renewed. */
   names?: ActionCardSpecNames;
-}): Promise<{ metadata: ActionCardMetadata; action: PreparedRequestAction; card: { id: string; messageId: string; serverId: string; requesterAgentId: string } } | null> {
+}): Promise<{ metadata: ActionCardMetadata; action: PreparedRequestStoredAction; card: { id: string; messageId: string; serverId: string; requesterAgentId: string } } | null> {
   await lockCard(tx, messageId);
   const now = new Date();
   const [ended] = await tx.update(actionCards)
-    .set({ state: end.state, freezeState: "ready", result: end.result, updatedAt: now })
+    // An ended card keeps no last refusal: its notice says "you can try again" (the audit keeps every attempt).
+    .set({ state: end.state, freezeState: "ready", result: end.result, payload: sql`${actionCards.payload} - 'refusal'`, updatedAt: now })
     .where(and(
       eq(actionCards.messageId, messageId),
       eq(actionCards.actionType, PREPARED_REQUEST_ACTION_TYPE),
@@ -604,7 +652,7 @@ async function endCardInTransaction(tx: DatabaseExecutor, messageId: string, end
   if (!ended) return null;
   const stored = await storedMetadata(tx, messageId);
   if (!stored) return null;
-  const action = ended.payload as PreparedRequestAction;
+  const action = ended.payload as PreparedRequestStoredAction;
   const metadata = await nextMetadata(stored, action, {
     state: end.state,
     ...(end.result ? { result: end.result } : {}),
@@ -635,6 +683,14 @@ export async function storeChangedModel(scope: CardScope, entry: DelegableCardEn
   const changed: PreparedRequestAction = { ...action, summaryModel: model, changedAt: new Date().toISOString(), changePending: true };
   const { refusal: _refusal, ...next } = { ...changed, digest: preparedRequestDigest(changed) };
   const names = await entry.template.names(model, { serverId: asServerId(scope.serverId), viewer: { kind: "conversation", channelId: scope.channelId } });
+  return storeChangedAction(scope, next, names, claim);
+}
+
+/**
+ * storeChangedModel's write, for either kind of card: `next` is the card as it now reads (its new model or models,
+ * digest, `changedAt` and `changePending`, no last refusal), `names` what everyone in the conversation may see of it.
+ */
+export async function storeChangedAction(scope: CardScope, next: PreparedRequestStoredAction, names: ActionCardSpecNames, claim: PreparedRequestClaim | null): Promise<boolean> {
   const moved = await getDb().transaction(async (tx) => {
     await lockCard(tx, scope.messageId);
     const [row] = await tx.update(actionCards)
@@ -665,12 +721,17 @@ export async function storeChangedModel(scope: CardScope, entry: DelegableCardEn
  * claim, or (no claim) on an open card.
  */
 export async function endChanged(scope: CardScope, entry: DelegableCardEntry, action: PreparedRequestAction, claim: PreparedRequestClaim | null): Promise<void> {
-  const result: ActionCardResult = {
-    kind: "prepared-request", outcome: "changed_since_prepared", status: null, attempt: action.attempt, decidedByUserId: scope.userId, decidedAt: new Date().toISOString(),
-  };
   // Named as everyone there may see things now (a channel turned private is no longer named on the card, nor in the reply).
   const names = await entry.template.names(action.summaryModel, { serverId: asServerId(scope.serverId), viewer: { kind: "conversation", channelId: scope.channelId } })
     .catch(() => ({}));
+  await endChangedWith(scope, action, names, claim);
+}
+
+/** endChanged for either kind of card, with the names everyone in the conversation may see now (`names`). */
+export async function endChangedWith(scope: CardScope, action: PreparedRequestStoredAction, names: ActionCardSpecNames | undefined, claim: PreparedRequestClaim | null): Promise<void> {
+  const result: ActionCardResult = {
+    kind: "prepared-request", outcome: "changed_since_prepared", status: null, attempt: action.attempt, decidedByUserId: scope.userId, decidedAt: new Date().toISOString(),
+  };
   const ended = await getDb().transaction((tx) => endCardInTransaction(tx, scope.messageId, { state: "expired", result, names, ...(claim ? { claim } : {}) }));
   if (!ended) return;
   await emitUpdated(scope.io, scope.messageId);
@@ -686,7 +747,7 @@ export async function endChanged(scope: CardScope, entry: DelegableCardEntry, ac
  * nothing runs: this throws.
  */
 export async function changeCard(scope: CardScope, entry: DelegableCardEntry, action: PreparedRequestAction, model: PreparedRequestModel, claim: PreparedRequestClaim | null): Promise<never> {
-  const asAgent = await rebuildModel(entry, action, scope.serverId, { kind: "agent", agentId: scope.requesterAgentId });
+  const asAgent = await rebuildModel(entry, action, scope.serverId, await preparingAgentViewer(scope.requesterAgentId));
   if (!asAgent.ok || !sameSummaryModel(asAgent.model, model)) {
     await endChanged(scope, entry, action, claim);
     throw new PreparedRequestCardError(409, "request_changed_unavailable",
@@ -723,7 +784,7 @@ export const preparedRequestFormHandler: ActionCardFormHandler<"request:prepare"
 };
 
 /** Whether `form` is exactly this card's form with this decision (its id is the digest the card shows). */
-export function isPreparedRequestForm(form: ActionCardFormSubmission, action: PreparedRequestAction, decision: "confirm" | "decline"): boolean {
+export function isPreparedRequestForm(form: ActionCardFormSubmission, action: PreparedRequestStoredAction, decision: "confirm" | "decline"): boolean {
   return form.id === preparedRequestFormId(action.digest)
     && preparedRequestDecisionOf(form) === decision
     && Object.keys(form.values).length === 1;
@@ -737,7 +798,7 @@ export function isPreparedRequestForm(form: ActionCardFormSubmission, action: Pr
 export async function assertPreparedRequestCardConfirmable(messageId: string): Promise<void> {
   const [row] = await getDb().select({ state: actionCards.state, freezeState: actionCards.freezeState, payload: actionCards.payload })
     .from(actionCards).where(eq(actionCards.messageId, messageId)).limit(1);
-  if (row?.state === "prepared" && row.freezeState === "reconfirm_required" && (row.payload as PreparedRequestAction).changePending) {
+  if (row?.state === "prepared" && row.freezeState === "reconfirm_required" && (row.payload as PreparedRequestStoredAction).changePending) {
     throw new PreparedRequestCardError(409, "action_card_reconfirmation_required", "This changed since it was prepared: check what it says now and confirm it again.");
   }
 }
@@ -746,7 +807,7 @@ export async function assertPreparedRequestCardConfirmable(messageId: string): P
 export async function isPreparedRequestChangePending(messageId: string): Promise<boolean> {
   const [row] = await getDb().select({ freezeState: actionCards.freezeState, payload: actionCards.payload, actionType: actionCards.actionType })
     .from(actionCards).where(eq(actionCards.messageId, messageId)).limit(1);
-  return row?.actionType === PREPARED_REQUEST_ACTION_TYPE && row.freezeState === "reconfirm_required" && (row.payload as PreparedRequestAction).changePending === true;
+  return row?.actionType === PREPARED_REQUEST_ACTION_TYPE && row.freezeState === "reconfirm_required" && (row.payload as PreparedRequestStoredAction).changePending === true;
 }
 
 // ── Decline, confirm again, withdraw ─────────────────────────────────────────
@@ -761,7 +822,8 @@ export interface PersonCardInput {
 
 export interface PersonCard {
   id: string;
-  action: PreparedRequestAction;
+  /** One operation, or a plan of several (isPreparedRequestPlan). */
+  action: PreparedRequestStoredAction;
   requesterAgentId: string;
   serverId: string;
   channelId: string;
@@ -788,7 +850,7 @@ export async function cardForPerson(input: Pick<PersonCardInput, "messageId" | "
   await assertActionCardWritableByUser({ messageId: input.messageId, channelId: row.channelId, serverId: input.serverId, userId: input.userId, executor: db });
   // After the visibility check above, so a card this person can't see is never said to exist.
   await assertActionCardConversationWritable(input);
-  const action = row.payload as PreparedRequestAction;
+  const action = row.payload as PreparedRequestStoredAction;
   if (input.userId !== action.addressee.userId) {
     throw new PreparedRequestCardError(403, "NOT_ADDRESSEE", `Only @${action.addressee.handle} can decide on this request.`);
   }
@@ -867,24 +929,31 @@ export async function reconfirmPreparedRequestCard(input: PersonCardInput): Prom
     throw endedRefusal(card.freezeState === "ready" && card.state === "prepared" ? "open" : card.state, card.claimed);
   }
   const { isPreparedRequestCardEnabled } = await import("./preparedRequestPrepare");
-  const entry = delegableCardEntryForRoute(card.action.route);
-  if (!await isPreparedRequestCardEnabled(card.serverId) || !entry || entry.route.operation.name !== card.action.operation || entry.route.summaryTemplate !== card.action.template) {
-    throw requestNotAvailable();
-  }
   const scope: CardScope = {
     messageId: input.messageId, serverId: card.serverId, channelId: card.channelId, requesterAgentId: card.requesterAgentId,
     userId: input.userId, io: input.io, orchestrator: input.orchestrator,
   };
-  const asAgent = await rebuildModel(entry, card.action, card.serverId, { kind: "agent", agentId: card.requesterAgentId });
-  if (!asAgent.ok) {
-    await endChanged(scope, entry, card.action, null);
-    throw new PreparedRequestCardError(409, "request_changed_unavailable",
-      "This changed since it was prepared and now covers something the agent that prepared it can't see, so it can't be confirmed. Nothing ran.");
-  }
-  if (!sameSummaryModel(asAgent.model, card.action.summaryModel)) {
-    // It moved again: the card shows it as it is now, to be confirmed again.
-    await storeChangedModel(scope, entry, card.action, asAgent.model, null);
-    throw new PreparedRequestCardError(409, "action_card_reconfirmation_required", "This changed again: check what it says now and confirm it again.");
+  if (isPreparedRequestPlan(card.action)) {
+    // A plan card: every step still to run checked as one card's would be (preparedRequestPlan.ts).
+    if (!await isPreparedRequestCardEnabled(card.serverId)) throw requestNotAvailable();
+    const { recheckPreparedRequestPlanForReconfirm } = await import("./preparedRequestPlan");
+    await recheckPreparedRequestPlanForReconfirm(scope, card.action);
+  } else {
+    const entry = delegableCardEntryForRoute(card.action.route, card.action.operation);
+    if (!await isPreparedRequestCardEnabled(card.serverId) || !entry || entry.route.operation.name !== card.action.operation || entry.route.summaryTemplate !== card.action.template) {
+      throw requestNotAvailable();
+    }
+    const asAgent = await rebuildModel(entry, card.action, card.serverId, await preparingAgentViewer(card.requesterAgentId));
+    if (!asAgent.ok) {
+      await endChanged(scope, entry, card.action, null);
+      throw new PreparedRequestCardError(409, "request_changed_unavailable",
+        "This changed since it was prepared and now covers something the agent that prepared it can't see, so it can't be confirmed. Nothing ran.");
+    }
+    if (!sameSummaryModel(asAgent.model, card.action.summaryModel)) {
+      // It moved again: the card shows it as it is now, to be confirmed again.
+      await storeChangedModel(scope, entry, card.action, asAgent.model, null);
+      throw new PreparedRequestCardError(409, "action_card_reconfirmation_required", "This changed again: check what it says now and confirm it again.");
+    }
   }
   const { changePending: _pending, ...opened } = card.action;
   await hooks.beforeReconfirmWrite?.();
@@ -952,7 +1021,7 @@ export async function withdrawPreparedRequestCard(input: { serverId: string; req
   const db = getDb();
   const [row] = await db.select({ state: actionCards.state, result: actionCards.result, payload: actionCards.payload }).from(actionCards).where(eq(actionCards.messageId, input.messageId)).limit(1);
   if (!row) throw new ActionCardError(404, "NOT_FOUND", "No request card with that message id");
-  const action = row.payload as PreparedRequestAction;
+  const action = row.payload as PreparedRequestStoredAction;
   if (!ended && row.state !== "withdrawn") {
     const claimed = typeof row.result === "object" && row.result !== null && (row.result as { kind?: unknown }).kind === CLAIM_KIND;
     if (claimed) {
@@ -999,20 +1068,21 @@ export async function endStalePreparedRequestClaim(input: { messageId: string; i
       .for("update")
       .limit(1);
     if (!card) return null;
-    const action = card.payload as PreparedRequestAction;
+    const action = card.payload as PreparedRequestStoredAction;
     const claim = card.result as PreparedRequestClaim;
     const now = new Date();
     const result: ActionCardResult = {
       kind: "prepared-request", outcome: "unknown", status: null, attempt: claim.attempt ?? action.attempt, decidedByUserId: claim.userId, decidedAt: now.toISOString(),
     };
     const [done] = await tx.update(actionCards)
-      .set({ state: "executed", result, executedAt: now, executedByUserId: claim.userId, updatedAt: now })
+      .set({ state: "executed", result, executedAt: now, executedByUserId: claim.userId, payload: sql`${actionCards.payload} - 'refusal'`, updatedAt: now })
       .where(and(eq(actionCards.id, card.id), eq(actionCards.state, "prepared"), isOwnClaim(claim)))
       .returning({ id: actionCards.id });
     if (!done) return null;
     const stored = await storedMetadata(tx, input.messageId);
     if (stored) {
-      const metadata = await nextMetadata(stored, action, { state: "executed", result, executedAt: now.toISOString(), executedByUserId: claim.userId });
+      const { refusal: _refusal, ...ended } = action;
+      const metadata = await nextMetadata(stored, ended, { state: "executed", result, executedAt: now.toISOString(), executedByUserId: claim.userId });
       await tx.update(messages).set({ actionMetadata: metadata, updatedAt: now }).where(eq(messages.id, input.messageId));
     }
     // Every run is audited: this one ended unknown, with the id its dispatched request carried.

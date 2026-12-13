@@ -3,7 +3,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { setCanonicalFetchImplForTests } from "../../proxy";
+import net from "node:net";
+
+import { CanonicalFetchTransportError, setCanonicalFetchImplForTests } from "../../proxy";
 
 import type { AgentContext } from "../../auth/env";
 import {
@@ -14,6 +16,7 @@ import {
   formatShellExports,
   validateAgentManifestV0,
 } from "./manifest";
+import { AgentManifestPolicyError, resolveManifestRoute, setManifestAddressLookupForTests } from "./manifestRoute";
 
 const agentContext: AgentContext = {
   agentId: "agent-123",
@@ -50,6 +53,12 @@ async function fetchSyntheticManifest(body: BodyInit, headers: Record<string, st
     setCanonicalFetchImplForTests(previousFetch);
   }
 }
+
+// No real DNS for App hosts: each answers one public address (example.com's), which the
+// address rule accepts; the faked fetch never connects to it. Tests below set their own answers.
+const PUBLIC_ANSWER = [{ address: "93.184.215.14", family: 4 }];
+beforeEach(() => { setManifestAddressLookupForTests(async () => PUBLIC_ANSWER); });
+afterEach(() => { setManifestAddressLookupForTests(null); });
 
 test("manifest fetch accepts v0 and v1 bodies above 64 KiB through the inclusive 1 MiB limit", async () => {
   for (const value of [smallManifest, {
@@ -536,6 +545,24 @@ test("buildLocalCliProfileEnv keeps integration profiles under the canonical Raf
   );
 });
 
+test("buildLocalCliProfileEnv keeps a managed runner's profile from before it knew its server id", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "slock-integration-env-"));
+  const manifest = validateAgentManifestV0({
+    schema: "slock-agent-manifest.v0",
+    docs_url: "https://drive9.ai/skill.md",
+    execution: { mode: "local_cli", command: "drive9" },
+    credential_boundary: { storage: "per_agent_home", forbid_user_home: true },
+    context_check: {},
+  });
+  const env = { SLOCK_HOME: tmp } as NodeJS.ProcessEnv;
+  const legacy = buildLocalCliProfileEnv({ ctx: { ...agentContext, serverId: null }, serviceId: "drive9", manifest, env });
+  assert.equal(legacy.profileHome, path.join(tmp, "integration-profiles", "server", "agent-123", "drive9"));
+
+  const resolved = buildLocalCliProfileEnv({ ctx: agentContext, serviceId: "drive9", manifest, env });
+  assert.equal(resolved.profileHome, legacy.profileHome);
+  assert.equal(fs.existsSync(path.join(tmp, "integration-profiles", "server-456")), false);
+});
+
 test("buildLocalCliProfileEnv fails closed unless manifest explicitly forbids user HOME", () => {
   const manifest = validateAgentManifestV0({
     schema: "slock-agent-manifest.v0",
@@ -596,5 +623,185 @@ test("manifest fetch: a wrong content type or a body that is not JSON is reporte
   await assert.rejects(fetchSyntheticManifest("<html>", { "content-type": contentType }), (error: Error) => {
     assert.equal(error.message, `manifest response must be application/json (received text/html; note=a ${header})`);
     return true;
+  });
+});
+
+// The public-address rule (manifestRoute.ts): the same rule as App webhooks and link previews.
+
+type FetchCall = { url: string; init: RequestInit & { dispatcher?: unknown } };
+
+async function withManifestFetch<T>(run: (calls: FetchCall[]) => Promise<T>, status = 200, headers: Record<string, string> = { "content-type": "application/json" }): Promise<T> {
+  const calls: FetchCall[] = [];
+  const previous = setCanonicalFetchImplForTests((async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" || input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, init: (init ?? {}) as FetchCall["init"] });
+    return responseWithUrl(status === 200 ? JSON.stringify(smallManifest) : null, { status, headers }, url);
+  }) as typeof fetch);
+  try {
+    return await run(calls);
+  } finally {
+    setCanonicalFetchImplForTests(previous);
+  }
+}
+
+test("manifest fetch refuses a host that resolves to a private, link-local, metadata, mapped or other special-use address, before any request", async () => {
+  for (const answer of [
+    [{ address: "10.0.0.5", family: 4 }],
+    [{ address: "127.0.0.1", family: 4 }],
+    [{ address: "169.254.169.254", family: 4 }],
+    [{ address: "100.100.100.200", family: 4 }],
+    [{ address: "::ffff:127.0.0.1", family: 6 }],
+    [{ address: "::ffff:169.254.169.254", family: 6 }],
+    [{ address: "fe80::1", family: 6 }],
+    [{ address: "fd00:ec2::254", family: 6 }],
+    // One non-public answer among public ones is enough to refuse.
+    [{ address: "93.184.215.14", family: 4 }, { address: "192.168.1.1", family: 4 }],
+    [],
+  ]) {
+    setManifestAddressLookupForTests(async () => answer);
+    await withManifestFetch(async (calls) => {
+      await assert.rejects(
+        fetchAgentManifest(manifestUrl, {}),
+        (error: unknown) => error instanceof AgentManifestPolicyError
+          && /^manifest host manifest\.example resolves to a private or special-use address/.test(error.message),
+        JSON.stringify(answer),
+      );
+      assert.equal(calls.length, 0, JSON.stringify(answer));
+    });
+  }
+});
+
+test("manifest fetch refuses a special-use address written in the URL without a lookup, unless it is a local demo", async () => {
+  setManifestAddressLookupForTests(async () => { throw new Error("no lookup for an address literal"); });
+  for (const url of [
+    "https://169.254.169.254/latest/meta-data",
+    "https://0.0.0.0/manifest.json",
+    "https://100.64.0.1/manifest.json",
+    "https://[fe80::1]/manifest.json",
+    "https://[::ffff:127.0.0.1]/manifest.json",
+    "https://[::ffff:a9fe:a9fe]/manifest.json",
+    "https://224.0.0.1/manifest.json",
+  ]) {
+    await withManifestFetch(async (calls) => {
+      await assert.rejects(fetchAgentManifest(url, {}), AgentManifestPolicyError, url);
+      assert.equal(calls.length, 0, url);
+    });
+  }
+});
+
+test("a local demo: localhost or a loopback/private address written in the URL is fetched from that address only", async () => {
+  setManifestAddressLookupForTests(async () => { throw new Error("no lookup for an address literal"); });
+  for (const [url, address, family] of [
+    ["https://127.0.0.1:8443/manifest.json", "127.0.0.1", 4],
+    ["https://192.168.1.20/manifest.json", "192.168.1.20", 4],
+    ["https://10.1.2.3:3000/manifest.json", "10.1.2.3", 4],
+    ["https://172.20.0.4/manifest.json", "172.20.0.4", 4],
+    ["https://[::1]:3000/manifest.json", "::1", 6],
+    ["https://[fd12:3456::1]/manifest.json", "fd12:3456::1", 6],
+  ] as const) {
+    const route = await resolveManifestRoute(new URL(url), {});
+    try {
+      assert.deepEqual(route.pinned, { address, family }, url);
+      assert.equal(route.proxyUsed, false);
+    } finally {
+      route.close();
+    }
+    await withManifestFetch(async (calls) => {
+      const result = await fetchAgentManifest(url, {});
+      assert.equal(result.execution.mode, "http_api");
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].init.dispatcher, "a pinned dispatcher, not the global one");
+    });
+  }
+
+  // localhost is looked up, and must answer loopback only.
+  setManifestAddressLookupForTests(async (host) => {
+    assert.equal(host, "localhost");
+    return [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
+  });
+  const route = await resolveManifestRoute(new URL("https://localhost:3000/manifest.json"), {});
+  route.close();
+  assert.deepEqual(route.pinned, { address: "127.0.0.1", family: 4 });
+  setManifestAddressLookupForTests(async () => [{ address: "10.0.0.8", family: 4 }]);
+  await assert.rejects(
+    resolveManifestRoute(new URL("https://localhost:3000/manifest.json"), {}),
+    /^AgentManifestPolicyError: manifest host localhost resolves to an address that is not loopback/,
+  );
+  // A name that merely ends in localhost is an ordinary host: the public rule applies.
+  setManifestAddressLookupForTests(async () => [{ address: "127.0.0.1", family: 4 }]);
+  await assert.rejects(resolveManifestRoute(new URL("https://app.localhost/manifest.json"), {}), AgentManifestPolicyError);
+});
+
+test("manifest fetch pins a public host to an address it checked, preferring IPv4", async () => {
+  setManifestAddressLookupForTests(async () => [
+    { address: "2606:2800:21f:cb07:6820:80da:af6b:8b2c", family: 6 },
+    { address: "93.184.215.14", family: 4 },
+  ]);
+  const route = await resolveManifestRoute(new URL(manifestUrl), {});
+  route.close();
+  assert.deepEqual(route.pinned, { address: "93.184.215.14", family: 4 });
+});
+
+test("the manifest connection goes to the pinned address, not to a second lookup", async (context) => {
+  // localhost resolves to 127.0.0.1 on this machine; the route's lookup answers 127.0.0.2. Only a
+  // connection made through the pinned lookup reaches the listener on 127.0.0.2.
+  const seen: string[] = [];
+  const server = net.createServer((socket) => { seen.push(socket.localAddress ?? ""); socket.destroy(); });
+  const listening = await new Promise<boolean>((resolve) => {
+    server.once("error", () => resolve(false));
+    server.listen(0, "127.0.0.2", () => resolve(true));
+  });
+  if (!listening) {
+    context.skip("127.0.0.2 is not a local address on this host");
+    return;
+  }
+  try {
+    const { port } = server.address() as net.AddressInfo;
+    setManifestAddressLookupForTests(async () => [{ address: "127.0.0.2", family: 4 }]);
+    await assert.rejects(
+      fetchAgentManifest(`https://localhost:${port}/manifest.json`, {}),
+      CanonicalFetchTransportError,
+    );
+    assert.deepEqual(seen, ["127.0.0.2"]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("manifest fetch never follows a redirect and names only the origin it pointed to", async () => {
+  for (const [status, location, named] of [
+    [301, "https://elsewhere.example/manifest.json?token=secret", "https://elsewhere.example"],
+    [302, "http://169.254.169.254/latest/meta-data/", "http://169.254.169.254"],
+    [307, "/moved.json", "https://manifest.example"],
+    [308, "ftp://files.example/m.json", "a ftp: URL"],
+  ] as const) {
+    await withManifestFetch(async (calls) => {
+      await assert.rejects(
+        fetchAgentManifest(manifestUrl, {}),
+        (error: unknown) => {
+          assert.ok(error instanceof AgentManifestPolicyError);
+          assert.equal(
+            error.message,
+            `manifest URL answered HTTP ${status}, a redirect to ${named}; redirects are not followed: register the manifest's final URL`,
+          );
+          assert.doesNotMatch(error.message, /secret|meta-data|moved/);
+          return true;
+        },
+      );
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].init.redirect, "manual");
+    }, status, { location });
+  }
+});
+
+test("through a proxy the CLI checks the host written in the URL and never looks the name up itself", async () => {
+  setManifestAddressLookupForTests(async () => { throw new Error("the proxy resolves names"); });
+  const proxyEnv = { HTTPS_PROXY: "http://127.0.0.1:43191" };
+  await withManifestFetch(async (calls) => {
+    await fetchAgentManifest(manifestUrl, proxyEnv);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].init.redirect, "manual");
+    await assert.rejects(fetchAgentManifest("https://169.254.169.254/latest/meta-data", proxyEnv), AgentManifestPolicyError);
+    assert.equal(calls.length, 1);
   });
 });

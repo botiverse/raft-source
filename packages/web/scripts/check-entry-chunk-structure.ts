@@ -25,6 +25,7 @@ import { parseAst } from "vite";
 const INITIAL_CHUNK_NAMES = new Set([
   "rolldown-runtime",
   "vendor-react",
+  "boot-shared",
   "vendor-markdown",
   "vendor-socketio",
   "vendor-raft-ui",
@@ -34,6 +35,15 @@ const INITIAL_CHUNK_NAMES = new Set([
   "app-stable",
   "app-shell",
 ]);
+const PUBLIC_ARTIFACT_ALLOWED_CHUNK_NAMES = new Set([
+  "index",
+  "rolldown-runtime",
+  "vendor-react",
+  "boot-shared",
+  "public-artifact",
+]);
+const FULL_APP_ENTRY_KEY = "src/boot/fullAppEntry.tsx";
+const PUBLIC_ARTIFACT_ENTRY_KEY = "src/boot/publicArtifactEntry.tsx";
 const HASH_SUFFIX = /-[A-Za-z0-9_-]{8}\.js$/;
 
 function chunkName(file) {
@@ -73,9 +83,10 @@ export function validateEntryChunkStructure({ manifest, chunks, deferred = [] })
   }
 
   const initial = [];
-  if (entries.length > 0) {
+  const walkClosure = (roots) => {
+    const out = [];
     const seen = new Set();
-    const pending = [entries[0][0]];
+    const pending = [...roots];
     while (pending.length > 0) {
       const key = pending.pop();
       if (seen.has(key)) continue;
@@ -85,16 +96,42 @@ export function validateEntryChunkStructure({ manifest, chunks, deferred = [] })
         errors.push(`manifest import ${key} has no manifest record`);
         continue;
       }
-      initial.push(chunk.file);
+      out.push(chunk.file);
       pending.push(...(chunk.imports ?? []));
     }
-    const names = initial.slice(1).map(chunkName);
+    return out;
+  };
+  if (entries.length > 0) {
+    const entryRoot = entries[0][0];
+    const entryClosure = walkClosure([entryRoot]);
+    const fullEntryClosure = manifest[FULL_APP_ENTRY_KEY] ? walkClosure([FULL_APP_ENTRY_KEY]) : [];
+    const combinedInitial = [...new Set([...entryClosure, ...fullEntryClosure])];
+    initial.push(...combinedInitial);
+    const rootFiles = new Set([
+      manifest[entryRoot]?.file,
+      manifest[FULL_APP_ENTRY_KEY]?.file,
+    ].filter(Boolean));
+    const names = combinedInitial.filter((file) => !rootFiles.has(file)).map(chunkName);
     for (const name of names) {
       if (!INITIAL_CHUNK_NAMES.has(name)) errors.push(`unexpected chunk ${name} in the entry's static import closure`);
     }
     for (const name of new Set(names)) {
       const count = names.filter((other) => other === name).length;
       if (count > 1) errors.push(`initial chunk ${name} is split into ${count} files`);
+    }
+  }
+  if (manifest[PUBLIC_ARTIFACT_ENTRY_KEY]) {
+    const pubClosure = walkClosure([PUBLIC_ARTIFACT_ENTRY_KEY]);
+    const pubRootFile = manifest[PUBLIC_ARTIFACT_ENTRY_KEY].file;
+    const pubNames = pubClosure.filter((file) => file !== pubRootFile).map(chunkName);
+    for (const name of pubNames) {
+      if (!PUBLIC_ARTIFACT_ALLOWED_CHUNK_NAMES.has(name)) {
+        errors.push(`unexpected chunk ${name} in publicArtifactEntry's static import closure`);
+      }
+    }
+    for (const name of new Set(pubNames)) {
+      const count = pubNames.filter((other) => other === name).length;
+      if (count > 1) errors.push(`publicArtifactEntry chunk ${name} is split into ${count} files`);
     }
   }
 
@@ -109,7 +146,11 @@ export function validateEntryChunkStructure({ manifest, chunks, deferred = [] })
       // emitted as a shared chunk (`_<Name>-<hash>.js`, no `src` key in Vite's
       // manifest) referenced from `dynamicImports` of its callers.
       const baseName = source.split("/").pop().replace(/\.[^.]+$/, "");
-      const sharedKey = [...dynamicImportKeys].find((key) => manifest[key]?.name === baseName);
+      const sharedKey = [...dynamicImportKeys].find(
+        (key) =>
+          manifest[key]?.name === baseName
+          || (source === "src/apps/artifacts/PublicArtifactPage.tsx" && manifest[key]?.name === "public-artifact"),
+      );
       if (sharedKey) chunk = manifest[sharedKey];
     }
     if (!chunk) errors.push(`deferred module ${source} has no chunk of its own`);

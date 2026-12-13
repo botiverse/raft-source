@@ -1,4 +1,4 @@
-import { type BuildGraph, analyze, initialFiles, lazyCandidates, packageOf, why } from "./buildGraph";
+import { type BuildGraph, analyze, initialFiles, lazyCandidates, packageOf, resolveEntryChunks, why, withBootEntries } from "./buildGraph";
 import { graphFromBundle, graphId } from "./buildGraphPlugin";
 
 const P = "node_modules/.pnpm";
@@ -222,5 +222,22 @@ describe("graphFromBundle", () => {
   });
   it("keeps node_modules paths readable when the store sits above the root", () => {
     expect(graphId("/repo/node_modules/.pnpm/a@1.0.0/node_modules/a/i.js", "/repo/packages/web")).toBe("node_modules/.pnpm/a@1.0.0/node_modules/a/i.js");
+  });
+  it("records bootEntries from explicit selectors or an emitted index.html raft-boot-entries tag", () => {
+    const bundle = {
+      index: { type: "chunk" as const, fileName: "assets/index-AAAAAAAA.js", name: "index", code: "x", isEntry: true, imports: [], dynamicImports: ["assets/fullAppEntry-BBBBBBBB.js"], modules: { "/repo/packages/web/src/main.tsx": { renderedLength: 10 } } },
+      full: { type: "chunk" as const, fileName: "assets/fullAppEntry-BBBBBBBB.js", name: "fullAppEntry", code: "y", isEntry: false, isDynamicEntry: true, imports: ["assets/app-shell-CCCCCCCC.js"], dynamicImports: [], modules: { "/repo/packages/web/src/boot/fullAppEntry.tsx": { renderedLength: 20 } } },
+      shell: { type: "chunk" as const, fileName: "assets/app-shell-CCCCCCCC.js", name: "app-shell", code: "z", isEntry: false, isDynamicEntry: false, imports: [], dynamicImports: [], modules: { "/repo/packages/web/src/App.tsx": { renderedLength: 30 } } },
+      html: { type: "asset" as const, fileName: "index.html", source: '<script type="application/json" id="raft-boot-entries">{"full":["/assets/fullAppEntry-BBBBBBBB.js","/assets/app-shell-CCCCCCCC.js"]}</script>' },
+    };
+    const fromSelector = graphFromBundle(bundle, {}, "/repo", "2026-12-04T00:00:00.000Z", { bootEntries: ["src/boot/fullAppEntry.tsx"] });
+    expect(fromSelector.bootEntries).toEqual(["assets/fullAppEntry-BBBBBBBB.js"]);
+    expect([...initialFiles(fromSelector)].sort()).toEqual(["assets/app-shell-CCCCCCCC.js", "assets/fullAppEntry-BBBBBBBB.js", "assets/index-AAAAAAAA.js"]);
+
+    const fromHtml = graphFromBundle(bundle, {}, "/repo", "2026-12-04T00:00:00.000Z");
+    expect(fromHtml.bootEntries).toEqual(["assets/fullAppEntry-BBBBBBBB.js", "assets/app-shell-CCCCCCCC.js"]);
+    expect(resolveEntryChunks(fromSelector, ["fullAppEntry.js", "fullAppEntry"])).toEqual(["assets/fullAppEntry-BBBBBBBB.js"]);
+    expect(withBootEntries(fromSelector, ["app-shell"]).bootEntries).toEqual(["assets/app-shell-CCCCCCCC.js"]);
+    expect(() => withBootEntries(fromSelector, ["does-not-exist"])).toThrow(/--entry does-not-exist/);
   });
 });

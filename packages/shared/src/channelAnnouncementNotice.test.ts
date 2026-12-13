@@ -25,11 +25,11 @@ test("which change: set, replaced, removed, and none when it is the same", () =>
 });
 
 test("the record: who, what, and the title when it was read", () => {
-  assert.equal(channelAnnouncementChangeText("set", "@martin", "Release rules for 1.9"), "@martin set the channel announcement: Release rules for 1.9");
-  assert.equal(channelAnnouncementChangeText("replaced", "@martin", "Q4"), "@martin replaced the channel announcement: Q4");
-  assert.equal(channelAnnouncementChangeText("removed", "@martin", null), "@martin removed the channel announcement.");
-  assert.equal(channelAnnouncementChangeText("set", "@martin", "Working notes", "dm"), "@martin set the announcement: Working notes");
-  assert.equal(channelAnnouncementChangeText("removed", "@martin", null, "dm"), "@martin removed the announcement.");
+  assert.equal(channelAnnouncementChangeText("set", "@martin", "Release rules for 1.9").content, "@martin set the channel announcement: Release rules for 1.9");
+  assert.equal(channelAnnouncementChangeText("replaced", "@martin", "Q4").content, "@martin replaced the channel announcement: Q4");
+  assert.equal(channelAnnouncementChangeText("removed", "@martin", null).content, "@martin removed the channel announcement.");
+  assert.equal(channelAnnouncementChangeText("set", "@martin", "Working notes", "dm").content, "@martin set the announcement: Working notes");
+  assert.equal(channelAnnouncementChangeText("removed", "@martin", null, "dm").content, "@martin removed the announcement.");
 });
 
 test("supported conversation types and DM target grammar", () => {

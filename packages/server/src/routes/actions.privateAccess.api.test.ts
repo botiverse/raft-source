@@ -212,6 +212,21 @@ test("action card event answers an outsider the same 404 for an unknown id, a ca
   const recorded = await db.select({ actorId: productEvents.actorId }).from(productEvents)
     .where(and(eq(productEvents.subjectId, cardRow!.id), eq(productEvents.eventType, "action_card.open")));
   assert.deepEqual(recorded, [{ actorId: owner.id }], "only the owner's event is recorded");
+
+  // #proj-deploy:#77: an id that is no uuid failed the uuid cast (a 500); even
+  // to the owner it is the unknown card's 404, on every :messageId route.
+  const unknownRes = await fetch(`${app.baseUrl}/api/actions/${randomUUID()}/execute`, { method: "POST", headers: { ...ownerHeaders, "Content-Type": "application/json" }, body: "{}" });
+  const unknownAnswer = { status: unknownRes.status, body: await unknownRes.text() };
+  assert.equal(unknownAnswer.status, 404);
+  const routes = [["POST", "execute"], ["POST", "close"], ["POST", "event"], ["POST", "mark-executed"], ["GET", "external-invite-addresses"], ["GET", "seat-request"], ["POST", "seats-added"], ["POST", "send-create-agent-card"], ["POST", "reconfirm"]] as const;
+  for (const bad of ["not-a-uuid", `${card.messageId}x`, "' OR '1'='1"]) {
+    for (const [method, path] of routes) {
+      const res = await fetch(`${app.baseUrl}/api/actions/${encodeURIComponent(bad)}/${path}`, method === "GET"
+        ? { headers: ownerHeaders }
+        : { method, headers: { ...ownerHeaders, "Content-Type": "application/json" }, body: "{}" });
+      assert.deepEqual({ status: res.status, body: await res.text() }, unknownAnswer, `${method} ${path} ${bad}`);
+    }
+  }
 });
 
 test("public channel read access does not grant action-card write authority", async ({ app }) => {
@@ -362,7 +377,7 @@ test("action card prepare into private thread does not leak through stale thread
     targetChannelId: thread.id,
     action: {
       type: "channel:create",
-      name: "private-card-thread-delivery-created",
+      name: "private-card-thread-delivered",
       visibility: "public",
     },
     io,

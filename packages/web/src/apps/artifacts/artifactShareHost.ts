@@ -1,9 +1,9 @@
 import { createElement } from "react";
 import type { ComponentType, ReactElement, ReactNode } from "react";
-import { GitBranch, Hash, Lock } from "lucide-react";
+import { GitBranch, Hash } from "lucide-react";
 import type { LucideIcon, LucideProps } from "lucide-react";
-import { DirectMessageIcon } from "@botiverse/ricons";
-import type { ArtifactHome, ArtifactId, ArtifactMessageTask, ArtifactViewerData, ChannelId, MessageId } from "@botiverse/raft-shared";
+import { DirectMessageIcon, PrivateIcon } from "@botiverse/ricons";
+import type { ArtifactAgentFollower, ArtifactHome, ArtifactId, ArtifactMessageTask, ArtifactViewerData, ChannelId, ChannelLoungeAgent, MessageId } from "@botiverse/raft-shared";
 
 /**
  * A conversation chosen in the Forward dialog to send an Artifact to (F21,
@@ -90,6 +90,14 @@ export interface ArtifactUploadLimitsHost {
   quotaRefused: (quota: unknown, file: { name: string; sizeBytes: number }) => boolean;
 }
 
+/** Props for a following-agent row rendered by core's host (ChannelMemberRow + AgentActivityInfo, #proj-workspace:#515). */
+export interface ArtifactAgentFollowerRowProps {
+  agent: ArtifactAgentFollower;
+  removing: boolean;
+  onRemove: (agentId: string, agentLabel: string) => void;
+  onOpenProfile?: () => void;
+}
+
 /** A person or an agent to open: an ArtifactActor's `type` and `id`. */
 export interface ArtifactPerson {
   type: "user" | "agent";
@@ -144,15 +152,18 @@ export interface ArtifactShareHost {
    * agent's current name, the bare "Lounge" while the agent isn't loaded),
    * else null. A Lounge's own name is a reserved slug the app never shows.
    * For a place that shows one conversation: it reads that one title (a
-   * string), so nothing else re-renders it. Absent: no conversation is a Lounge.
+   * string), so nothing else re-renders it. `name`, the server's name for
+   * it, makes a Lounge the host does not hold one too (its reserved slug);
+   * `loungeAgent`, the server's word that it is a Lounge and whose, names it
+   * ahead of what the host holds. Absent: no conversation is a Lounge.
    */
-  useLoungeTitle?: (conversationId: string | null) => string | null;
+  useLoungeTitle?: (conversationId: string | null, name?: string | null, loungeAgent?: ChannelLoungeAgent | null) => string | null;
   /**
    * A hook: useLoungeTitle for a list's rows at once, a function naming each
    * (null: not a Lounge); a new one as the Lounges or their agents change.
    * Absent: none is a Lounge.
    */
-  useLoungeTitles?: () => (conversationId: string) => string | null;
+  useLoungeTitles?: () => (conversationId: string, name?: string | null, loungeAgent?: ChannelLoungeAgent | null) => string | null;
   /** The Lounge's glyph (core's), drawn for a Lounge in place of a channel's #. Absent: the #. */
   LoungeIcon?: LucideIcon;
   /**
@@ -176,6 +187,8 @@ export interface ArtifactShareHost {
    * the note starts as its draft is.
    */
   startNote?: (draftKey: string, text: string) => void;
+  /** Core's member-list row for an Artifact's following agent (ChannelMemberRow + AgentActivityInfo; #proj-workspace:#515). */
+  AgentFollowerRow?: ComponentType<ArtifactAgentFollowerRowProps>;
 }
 
 /** The draft key of the note in the viewer's "Send to conversation" (core's Forward dialog with the Artifact). */
@@ -209,16 +222,16 @@ export function artifactShareHost(): ArtifactShareHost {
   return host;
 }
 
-const noLoungeTitle = (_conversationId: string | null): string | null => null;
+const noLoungeTitle = (_conversationId: string | null, _name?: string | null, _loungeAgent?: ChannelLoungeAgent | null): string | null => null;
 const noLoungeTitles = () => noLoungeTitle;
 
 /** The host's useLoungeTitle (a hook; the host is fixed for the app's life, so the same one each render). */
-export function useHostLoungeTitle(conversationId: string | null): string | null {
-  return (host.useLoungeTitle ?? noLoungeTitle)(conversationId);
+export function useHostLoungeTitle(conversationId: string | null, name?: string | null, loungeAgent?: ChannelLoungeAgent | null): string | null {
+  return (host.useLoungeTitle ?? noLoungeTitle)(conversationId, name, loungeAgent);
 }
 
 /** The host's useLoungeTitles (a hook, as useHostLoungeTitle). */
-export function useHostLoungeTitles(): (conversationId: string) => string | null {
+export function useHostLoungeTitles(): (conversationId: string, name?: string | null, loungeAgent?: ChannelLoungeAgent | null) => string | null {
   return (host.useLoungeTitles ?? noLoungeTitles)();
 }
 
@@ -234,7 +247,7 @@ export function renderHostConversationIcon(props: {
   size?: "inline" | "item";
 }): ReactElement {
   if (host.ConversationIcon) return createElement(host.ConversationIcon, props);
-  if (props.type === "private") return createElement(Lock, { "aria-hidden": true });
+  if (props.type === "private") return createElement(PrivateIcon, { "aria-hidden": true });
   if (props.type === "joint") return createElement(GitBranch, { "aria-hidden": true });
   if (props.type === "dm") return createElement(DirectMessageIcon, { "aria-hidden": true });
   return createElement(Hash, { "aria-hidden": true });

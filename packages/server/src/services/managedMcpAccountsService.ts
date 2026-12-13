@@ -14,25 +14,26 @@
  * and the role under the membership fence; these functions check what depends on the rows.
  */
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import type { ServerRole } from "@botiverse/raft-shared";
+import type { McpPersonalGrantNotGiven, ServerRole } from "@botiverse/raft-shared";
 import { getDb, type DatabaseExecutor } from "../db/index";
-import { agents, managedMcpAssignments, managedMcpCredentials, managedMcpPersonalGrants, managedMcpServers, serverMembers, users } from "../db/schema";
+import { agents, managedMcpAppExclusions, managedMcpAssignments, managedMcpCredentials, managedMcpPersonalGrants, managedMcpServers, serverMembers, users } from "../db/schema";
+import { mcpAccountModelEnabled } from "./managedMcpAccountModel";
 import { actorHasServerCapabilityInServer, actorRoleHasServerCapability, getActorServerRoleInServer } from "../lib/actorPermissions";
 import { lockActorMembershipRow, withActorMembershipFence } from "../lib/actorMembershipFence";
 import { clientLogoUrl } from "../config/privacyMode";
 import { activeAppBotOrOrdinaryAgent, agentFindableBy } from "./agentMemberListPolicy";
 import { bumpAgentConfigRevision } from "./agentConfigRevision";
 import { externalChannelsOfServerSql } from "./externalChannelFreezeState";
-import { notifyPersonalConnectionRevoked } from "./managedMcpAccountNotices";
+import { notifyAgentAccessRevoked, notifyPersonalConnectionRevoked } from "./managedMcpAccountNotices";
 import { mcpAutoGrantCoversAgent } from "./managedMcpAgentGrant";
 import { diffPins, recordMcpConnectionAudit, recordMembersCanConnectAudit } from "./managedMcpConnectionAudit";
 import { connectionAudienceMatches } from "./managedMcpConnectionAudience";
 import { setServerDefaultConnection } from "./managedMcpConnectionService";
 import { disconnectManagedMcpOAuthConnection } from "./managedMcpOAuthService";
 import { mcpPersonalAccountsEnabled, PERSONAL_ACCOUNT_REFUSAL_MESSAGES, personalOwnerRefusal } from "./managedMcpPersonalAccounts";
-import { loadAgentsVisibleTo, requireAgentsVisibleTo, writePersonalGrants, type PersonalGrantsResult } from "./managedMcpPersonalGrants";
-import { liveUserDisplayName, readSignedInByDeparted, signedInByView, type ManagedMcpSignedInBy } from "./managedMcpSignedInBy";
-import { ManagedMcpServiceError, resolveAdmittedConnectionCardsForApp, setManagedMcpAssignment } from "./managedMcpService";
+import { loadAgentsVisibleTo, requireAgentsVisibleTo, takeBackPersonalGrant, writePersonalGrants, type PersonalGrantsResult } from "./managedMcpPersonalGrants";
+import { liveUserDisplayName, readSignedInAt, readSignedInByDeparted, signedInByView, type ManagedMcpSignedInBy } from "./managedMcpSignedInBy";
+import { assertMcpLegacyWriteAllowed, ManagedMcpServiceError, resolveAdmittedConnectionCardsForApp, setManagedMcpAssignment } from "./managedMcpService";
 
 type CredentialRow = typeof managedMcpCredentials.$inferSelect;
 
@@ -49,14 +50,14 @@ export async function setMembersCanConnect(tx: DatabaseExecutor, input: {
   actorUserId: string;
   actorRole: ServerRole;
   enabled: boolean;
-}): Promise<{ changed: boolean }> {
+}): Promise<{ changed: boolean; affectedAgentIds: string[] }> {
   const [app] = await tx
     .select({ id: managedMcpServers.id, name: managedMcpServers.name, membersCanConnect: managedMcpServers.membersCanConnect })
     .from(managedMcpServers)
     .where(and(eq(managedMcpServers.id, input.appId), eq(managedMcpServers.serverId, input.serverId)))
     .for("update");
   if (!app) throw new ManagedMcpServiceError("MCP App not found", "managed_mcp_server_not_found");
-  if (app.membersCanConnect === input.enabled) return { changed: false };
+  if (app.membersCanConnect === input.enabled) return { changed: false, affectedAgentIds: [] };
   await tx.update(managedMcpServers)
     .set({ membersCanConnect: input.enabled, updatedAt: new Date() })
     .where(eq(managedMcpServers.id, app.id));
@@ -68,7 +69,11 @@ export async function setMembersCanConnect(tx: DatabaseExecutor, input: {
     enabled: input.enabled,
     previous: app.membersCanConnect,
   });
-  return { changed: true };
+  // No Agent's access moves: under the account model (round 2) an admin's exclusion never stops a
+  // member's own account, whatever this switch says; it only decides who may connect one.
+  const affectedAgentIds: string[] = [];
+  await bumpAgentConfigRevision(tx, affectedAgentIds);
+  return { changed: true, affectedAgentIds };
 }
 
 /* ------------------------------------------------------------------ shared pins: audit */
@@ -164,6 +169,8 @@ export interface McpConnectionAgentsResult {
   removed: string[];
   /** Added Agents that used another account this way before (another member's own, or another shared pin). */
   moved: Array<{ agentId: string; fromConnectionId: string; fromKind: "shared" | "personal"; fromOwnerUserId: string | null }>;
+  /** A personal Connection (#wg-apps-ux:#61): Agents asked for and not given it, with why (nothing written for them). */
+  notGiven?: McpPersonalGrantNotGiven[];
 }
 
 export interface McpConnectionAgentsWrite {
@@ -191,8 +198,8 @@ export interface McpConnectionAgentsWrite {
    * default stays unpinned and keeps following future default changes (RFC 087 PR 3 follow-up).
    */
   onlyWhenPinnedElsewhere?: boolean;
-  /** For the audit; default `agents_api`. */
-  via?: "agents_api" | "sign_in";
+  /** For the audit; default `agents_api`. `request_card`: a personal grant from a card asking its owner (personal only). */
+  via?: "agents_api" | "sign_in" | "request_card";
 }
 
 /**
@@ -241,6 +248,21 @@ export async function setMcpConnectionAgents(
   }
 
   if (connection.ownerKind === "personal") {
+    // Taking it off an Agent by an admin or the Agent's creator (mayTakeBackPersonalGrant; #wg-apps-ux:#61).
+    if (removing && connection.ownerUserId !== input.actorUserId && agentIds.length === 1) {
+      const taken = await takeBackPersonalGrant(tx, {
+        serverId: input.serverId,
+        connectionId: connection.id,
+        agentId: agentIds[0]!,
+        actorUserId: input.actorUserId,
+        actorRole: input.actorRole,
+      });
+      return {
+        result: { connectionId: connection.id, kind: "personal", allAgents: false, agentIds: taken.agentIds, added: [], removed: taken.removed, moved: [] },
+        personal: taken,
+        changedAgentIds: taken.removed,
+      };
+    }
     if (connection.ownerUserId !== input.actorUserId) {
       throw new ManagedMcpServiceError("Only the person whose own account this is can choose its agents.", "managed_mcp_connection_forbidden");
     }
@@ -267,18 +289,25 @@ export async function setMcpConnectionAgents(
         added: personal.added,
         removed: personal.removed,
         moved: personal.moved.map((move) => ({ agentId: move.agentId, fromConnectionId: move.fromConnectionId, fromKind: "personal" as const, fromOwnerUserId: move.fromOwnerUserId })),
+        notGiven: personal.notGiven,
       },
       personal,
       changedAgentIds: [...personal.added, ...personal.removed],
     };
   }
 
+  // A card asking someone for their own account never lends a team one (Tenny, #wg-apps-ux:#49).
+  if (via === "request_card") {
+    throw new ManagedMcpServiceError("A team account isn't lent from a request card.", "managed_mcp_connection_request_invalid");
+  }
   if (!actorRoleHasServerCapability(input.actorRole, "manageExternalAuth")) {
     throw new ManagedMcpServiceError("Only a server admin can choose which agents use a shared account.", "managed_mcp_connection_forbidden");
   }
   if (input.allAgents === true && agentIds.length > 0) {
     throw new ManagedMcpServiceError("An account given to all agents can't also list specific agents. Choose either all agents or specific ones.", "managed_mcp_connection_request_invalid");
   }
+  // A shared Connection's agents are pins and the default: retired under the account model.
+  await assertMcpLegacyWriteAllowed(tx, input.serverId, input.allAgents !== undefined ? "server_default" : "pin");
   // The App row first (FOR NO KEY UPDATE: serializes all App-level writers against each other
   // without conflicting with FK FOR KEY SHARE locks from concurrent managed_mcp_assignments writes).
   const [app] = await tx
@@ -318,7 +347,7 @@ export async function setMcpConnectionAgents(
     listed = listed.filter((agentId) => pinnedElsewhere.has(agentId));
   }
   // The list an admin saves is the list they can see: an Agent pinned here that they can't find
-  // (another person's personal assistant, pinned by its owner) is neither returned nor unpinned.
+  // (a personal assistant, pinned by its owner before #proj-assistant:#41) is neither returned nor unpinned.
   const pinnedNow = (await tx
     .select({ agentId: managedMcpAssignments.agentId })
     .from(managedMcpAssignments)
@@ -400,6 +429,13 @@ export interface McpConnectionDelete {
   /** The App-scoped route names it; the account-scoped one does not. */
   appId?: string;
   actorUserId: string;
+  /**
+   * #61 round 2: run in the delete's transaction (under the actor's membership row lock and the App
+   * row lock, with the role read there) just before the row goes: DELETE /accounts/:id of a shared
+   * account re-checks the shared-account managers' rule, unpins its named Agents' old pins, and
+   * audits what moved.
+   */
+  beforeDelete?: (tx: DatabaseExecutor, lockedRole: ServerRole | null) => Promise<void>;
 }
 
 /**
@@ -418,6 +454,11 @@ export async function deleteMcpConnection(input: McpConnectionDelete): Promise<v
   const row = await withActorMembershipFence(input.serverId, input.actorUserId, async (tx, role) => {
     const found = await loadConnectionRow(tx, input);
     assertMayDelete(found, input.actorUserId, role);
+    // Under the account model only its owner removes a member's own account (DELETE /accounts/:id:
+    // an admin's stop is an exclusion or a take-back); the old revoke is retired (Warden ec6ff19b).
+    if (found.ownerKind === "personal" && found.ownerUserId !== input.actorUserId) {
+      await assertMcpLegacyWriteAllowed(tx, input.serverId, "revoke_personal");
+    }
     return found;
   });
   // Tokens before the row (Disconnect's helper, under the lease).
@@ -432,6 +473,7 @@ export async function deleteMcpConnection(input: McpConnectionDelete): Promise<v
       .for("no key update");
     if (!lockedApp) throw new ManagedMcpServiceError("MCP App not found", "managed_mcp_server_not_found");
     assertMayDelete(row, input.actorUserId, lockedRole);
+    await input.beforeDelete?.(tx, lockedRole);
     const granted = (await tx
       .select({ agentId: managedMcpPersonalGrants.agentId })
       .from(managedMcpPersonalGrants)
@@ -469,6 +511,17 @@ export async function deleteMcpConnection(input: McpConnectionDelete): Promise<v
       ownerUserId: row.ownerUserId,
       revokerUserId: input.actorUserId,
       agentCount: grantedAgentIds.length,
+    });
+  }
+  // The Agents it was given lost it, whoever removed it: their owners are told (item 3, #wg-apps-ux:#49).
+  if (row.ownerKind === "personal" && grantedAgentIds.length > 0) {
+    await notifyAgentAccessRevoked({
+      serverId: input.serverId,
+      appId: row.mcpServerId,
+      revokerUserId: input.actorUserId,
+      kind: "account",
+      agentIds: grantedAgentIds,
+      accountOwnerUserId: row.ownerUserId,
     });
   }
 }
@@ -542,6 +595,17 @@ export async function signOutMcpConnection(input: McpConnectionDelete & { appId:
       agentCount: granted.length,
       action: "signed_out",
     });
+    // An admin's sign-out took it from its Agents (their grants deleted above): their owners are told.
+    if (granted.length > 0) {
+      await notifyAgentAccessRevoked({
+        serverId: input.serverId,
+        appId: row.mcpServerId,
+        revokerUserId: input.actorUserId,
+        kind: "account",
+        agentIds: granted,
+        accountOwnerUserId: row.ownerUserId,
+      });
+    }
   }
 }
 
@@ -736,9 +800,10 @@ export async function listMcpAccounts(serverId: string, viewerUserId: string): P
       canManage ? undefined : and(eq(managedMcpCredentials.ownerKind, "personal"), eq(managedMcpCredentials.ownerUserId, viewerUserId)),
     ))
     .orderBy(asc(managedMcpServers.name), asc(managedMcpCredentials.createdAt), asc(managedMcpCredentials.id));
-  const [agentsByConnection, people] = await Promise.all([
+  const [agentsByConnection, people, signedInAt] = await Promise.all([
     loadConnectionAgentsForViewer(db, serverId, viewerUserId, rows.map((row) => ({ id: row.connection.id, ownerKind: row.connection.ownerKind }))),
     readSignedInByDeparted(db, serverId, rows.flatMap((row) => [row.connection.signedInByUserId, row.connection.ownerUserId])),
+    readSignedInAt(db, serverId, rows.map((row) => row.connection)),
   ]);
   const view = (row: (typeof rows)[number]): McpAccountRow => ({
     connectionId: row.connection.id,
@@ -748,7 +813,7 @@ export async function listMcpAccounts(serverId: string, viewerUserId: string): P
     kind: row.connection.ownerKind,
     authKind: row.connection.authKind ?? (row.app.authMode === "oauth" ? "oauth" : "headers"),
     owner: signedInByView(row.connection.ownerUserId, people),
-    signedInBy: signedInByView(row.connection.signedInByUserId, people),
+    signedInBy: signedInByView(row.connection.signedInByUserId, people, { connectionId: row.connection.id, at: signedInAt }),
     status: row.connection.authStatus,
     allAgents: row.connection.isServerDefault,
     agents: agentsByConnection.get(row.connection.id) ?? [],

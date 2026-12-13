@@ -38,7 +38,7 @@ const MESSAGE = "b0b00000-1111-4222-8333-444455556666";
 const IDS = [CHANNEL, OTHER_CHANNEL, PARENT_MESSAGE, MESSAGE, "my-server", "general"];
 const ALLOWED_ATTRS = new Set([
   "target", "scope", "cache", "first_visit", "message_request_delay_ms",
-  "channel_list_cache", "landing", "server_requests", "server_request_delay_ms", "server_request_waves", "message_request_wave", "requests", "message_requests", "bytes", "request_delay_ms", "input_delay_ms", "queue_ms", "ttfb_ms", "download_ms", "render_ms", "end", "tab.visibility", "intent_lead_ms", "prefetch", "prefetch_age_ms", "prefetch_lead_ms",
+  "channel_list_cache", "landing", "server_requests", "server_request_delay_ms", "server_request_waves", "message_request_wave", "requests", "message_requests", "bytes", "request_delay_ms", "input_delay_ms", "queue_ms", "ttfb_ms", "download_ms", "render_ms", "end", "tab.visibility", "intent_lead_ms",
   "placeholder_ms", "data_ms", "content",
 ]);
 

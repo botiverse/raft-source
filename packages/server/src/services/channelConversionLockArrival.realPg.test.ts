@@ -4,12 +4,10 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { dbTest as test } from "../test/integration/dbTest";
 import { eq } from "drizzle-orm";
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrateRealPgTestDatabase } from "../test/integration/realPgMigrate";
 import pg from "pg";
 import type { ServerId } from "@botiverse/raft-shared";
 import { getDb } from "../db/index";
-import * as schema from "../db/schema";
 import { agents, servers, users } from "../db/schema";
 import { openTestApp as startTestApp } from "../test/integration/app";
 import {
@@ -175,7 +173,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
         application_name: "channel-conversion-lock-arrival-setup",
         max: 2,
       });
-      await migrate(drizzle(setupPool, { schema }), { migrationsFolder: MIGRATIONS_FOLDER });
+      await migrateRealPgTestDatabase(setupPool, MIGRATIONS_FOLDER);
       await setupPool.end();
       setupPool = undefined;
       app = await startTestApp(testUrl, 0, { humanActivityMuteFlagDefaultEnabled: true });
@@ -236,6 +234,7 @@ test.skipIf(!REAL_PG_URL && !REAL_PG_REQUIRED)(
               serverId: server.id,
               sourceChannelId: channel.id,
               createdByUserId: owner.id,
+              mode: "fenced",
             });
             assert.equal((await runChannelConversionJob(job.id)).status, "done");
             assert.equal((await getDb().transaction((tx) => reconfirmActionCard(tx, {

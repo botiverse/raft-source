@@ -96,6 +96,9 @@ test("web send records a valid sender time zone and never serializes it to human
     const message = (path === "/api/v2/messages" ? body.message : body) as Record<string, unknown>;
     assert.equal("senderTimezone" in message, false, `${content}: send response must not echo the zone`);
     assert.equal("insertXid" in message, false, `${content}: send response must not carry the inserting transaction id`);
+    // messages.system_parts is the Server's own (a system message's quoted spans): not on a send's answer, even as null.
+    assert.equal("systemParts" in message, false, `${content}: send response must not carry the stored spans`);
+    assert.equal("system_parts" in message, false, content);
     const [row] = await getDb().select({ senderTimezone: messages.senderTimezone })
       .from(messages).where(eq(messages.id, message.id as string));
     return row?.senderTimezone;

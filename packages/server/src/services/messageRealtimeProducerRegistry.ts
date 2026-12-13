@@ -10,6 +10,8 @@ import * as messageService from "./messageService";
  * producer.test.ts) enforces G6 reverse closure: every payload key must be
  * canonical or explicitly excluded in the manifest ledger.
  */
+// Author edits and deletions use the two action-card.updated emit sites.
+// Other message:updated producers may omit bodyRevision.
 export type ProducerRegistryEntry = {
   id: string;
   event: "message:new" | "message:updated";
@@ -29,7 +31,7 @@ type MessageRowKeys = Extract<keyof typeof messages.$inferSelect, string>;
 // agentOnly, quietForPeople) ride rich `message:new` rows as additive undeclared fields web's
 // live unread reads (packages/web/src/store/inboxInPlaceUnread.ts); they are
 // not manifest payload keys.
-type StorageOnlyMessageSocketKey = "agentSendKey" | "searchText" | "searchVector" | "senderHandle" | "serverId" | "causalActorType" | "causalActorId" | "systemSubtype" | "countsUnread" | "agentOnly" | "quietForPeople" | "senderTimezone" | "senderOrigin" | "sentByWorkerLaunchId";
+type StorageOnlyMessageSocketKey = "agentSendKey" | "searchText" | "searchVector" | "senderHandle" | "serverId" | "causalActorType" | "causalActorId" | "systemSubtype" | "countsUnread" | "agentOnly" | "quietForPeople" | "senderTimezone" | "senderOrigin" | "sentByWorkerLaunchId" | "systemParts";
 type HydratedMessageContextPayload =
   Omit<NonNullable<Awaited<ReturnType<typeof messageService.getMessageContext>>>["messages"][number], StorageOnlyMessageSocketKey>;
 type HydratedMessageContextKeys = Extract<keyof HydratedMessageContextPayload, string>;
@@ -47,6 +49,9 @@ export const messageServiceBasePayloadKeys = [
   "delegatedBy",
   // RFC 077 PR 2b: set when the owner retracted a delegated message.
   "deletedAt",
+  "mutableUntil",
+  "editedAt",
+  "deletedBy",
   "externalAuthor",
   // People's clients only: where a bridged body names a Slack member picked in
   // Slack (external_projection rows only; agent projections drop it).
@@ -167,20 +172,20 @@ export const MESSAGE_REALTIME_PRODUCER_REGISTRY: ProducerRegistryEntry[] = [
   {
     id: "services/actionCardsService.ts#action-card.updated.channel#message:updated",
     event: "message:updated",
-    audience: "action-card message channel room",
-    authority: "action card service after app/target access checks and persisted message update",
-    applyTarget: "canonical action-card message/actionMetadata projection",
+    audience: "local message channel room",
+    authority: "committed author edit or delete after message mutation authorization, or persisted action-card update after app/target access checks",
+    applyTarget: "projected current message; author edits and deletions carry bodyRevision as a decimal string",
     presence: "channel room for non-thread target",
-    payloadKeys: messageSocketPayloadKeys,
+    payloadKeys: [...hydratedMessageUpdatePayloadKeys, "bodyRevision"],
   },
   {
     id: "services/actionCardsService.ts#action-card.updated.thread-follower#message:updated",
     event: "message:updated",
     audience: "thread follower user room (user-server room for a joint thread)",
-    authority: "action card service after app/target access checks and persisted message update",
-    applyTarget: "canonical action-card message/actionMetadata projection",
+    authority: "committed author edit or delete after message mutation authorization, or persisted action-card update after app/target access checks",
+    applyTarget: "projected current message; author edits and deletions carry bodyRevision as a decimal string",
     presence: "per-follower user room; scoped to the target's server when the thread has several joint surfaces",
-    payloadKeys: messageSocketPayloadKeys,
+    payloadKeys: [...hydratedMessageUpdatePayloadKeys, "bodyRevision"],
   },
   {
     id: "services/actionCardsService.ts#action-card.new.channel#message:new",

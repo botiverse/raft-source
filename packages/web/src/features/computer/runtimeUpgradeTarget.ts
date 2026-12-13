@@ -14,6 +14,12 @@ export interface RuntimeUpgradeTarget {
   /** Installed CLI version reported by the Computer for `runtimeId`, when known. */
   runtimeVersion?: string | null;
   /**
+   * Raft Computer version reported by the target Computer (`computerVersion`,
+   * falling back to `daemonVersion`), for feature-version floors in the model
+   * picker (`#proj-runtime:#150`).
+   */
+  computerVersion?: string | null;
+  /**
    * Whether this viewer may view/manage runtime auth & upgrades on this Computer
    * (`canViewMachineRuntimeAccountUsage`). When `false`, the form skips reading
    * `/runtime-auth` (which would 403) and tells the viewer the Computer's owner

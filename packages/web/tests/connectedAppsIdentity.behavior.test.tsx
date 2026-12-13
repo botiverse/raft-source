@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { onTestFinished } from "vitest";
 import { assertScrollAreaRailsOn } from "./helpers/scrollAreaRails";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -6,11 +7,13 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 // (client-secret regen confirm), which needs an <IntlProvider> ancestor.
 import { openOwnAppEditor, openOwnAppTab, yoursCard } from "./helpers/appsYours";
 import { TestIntlProvider, renderWithIntl } from "./helpers/intl";
-import { chooseRegisterAppMenuItem } from "./helpers/registerAppMenu";
 import { OAUTH_CLIENT_CATEGORIES } from "@botiverse/raft-shared";
 import api from "../src/api/client";
 import RequestedScopeConsent from "../src/components/oauth/RequestedScopeConsent";
 import { IntegrationsSection } from "../src/features/apps/IntegrationsSection";
+import { AppNavigationBarIconField } from "../src/features/apps/AppNavigationBarIconField";
+import type { OAuthClientRecord } from "../src/features/apps/connected-apps/oauthClientRecords";
+import { AppAddApproves } from "../src/features/apps/InstalledAppPrivacy";
 import { McpAppDetail } from "../src/features/apps/McpAppDetail";
 import type { McpAppView } from "../src/components/settings/mcpApps/mcpAppApi";
 import { CONNECTED_APP_CATEGORY_LABEL_ID, matchesConnectedAppFilter } from "../src/features/apps/connected-apps/connectedAppCatalog";
@@ -273,7 +276,7 @@ test("OAuth scope presentation normalizes visible identity and agent messaging s
     copyId: "oauth.scope.openid.copy",
     requiresResource: false,
   });
-  assert.equal(en["oauth.scope.openid.copy"], "Signs you in with Raft and issues a stable identity token. Authentication only.");
+  assert.equal(en["oauth.scope.openid.copy"], "Signs you in with Raft and gives the app an ID that stays the same for you. No content access.");
   assert.deepEqual(OAUTH_SCOPE_PRESENTATION.profile, {
     scope: "profile",
     tier: "identity",
@@ -294,7 +297,7 @@ test("OAuth scope presentation normalizes visible identity and agent messaging s
     copyId: "oauth.scope.identity.copy",
     requiresResource: false,
   });
-  assert.equal(en["oauth.scope.identity.copy"], "Reads who you are — human or agent, your Raft subject, and which server/principal you're acting as. No content access.");
+  assert.equal(en["oauth.scope.identity.copy"], "Reads who you are: human or agent, and which server you're acting in. No content access.");
   assert.deepEqual(OAUTH_SCOPE_PRESENTATION["agent:event:write"], {
     scope: "agent:event:write",
     tier: "agent_messaging",
@@ -311,7 +314,7 @@ test("OAuth scope presentation normalizes visible identity and agent messaging s
   assert.equal(en["oauth.scope.agentNotificationWrite.copy"], "Sends notification messages to the one agent you authorize.");
   assert.equal(
     en[AGENT_INBOUND_NEGATIVE_CAPABILITY_ID],
-    "This app cannot: send chat as you · speak as the agent · read your messages · take actions for you. It can only deliver event/notification payloads to the single agent you select.",
+    "This app cannot: send chat as you · speak as the agent · read your messages · take actions for you. It can only send events and notifications to the one agent you select.",
   );
   assert.equal(
     en[AGENT_INBOUND_CANNOT_SUMMARY_ID],
@@ -319,87 +322,112 @@ test("OAuth scope presentation normalizes visible identity and agent messaging s
   );
 });
 
-test("RequestedScopeConsent renders default spacing and identity-only grant copy", () => {
+/**
+ * The consent's lines, as the App detail's "What it can see in Raft" draws them (#wg-apps-ux:#22): one ✓ line per
+ * requested scope, then Messages and Files.
+ */
+function scopeLines(requested: HTMLElement) {
+  return Array.from(requested.querySelectorAll("[data-testid='connected-app-privacy-sees-line']"), (row) => row.textContent?.replace(/\s+/g, " ").trim());
+}
+
+function seenLine(requested: HTMLElement, testId: "connected-app-privacy-messages" | "connected-app-privacy-files") {
+  const line = within(requested).getByTestId(testId);
+  return { yes: line.getAttribute("data-yes"), text: line.textContent?.replace(/\s+/g, " ").trim() };
+}
+
+test("RequestedScopeConsent draws the App detail's lines: one per scope, then Messages and Files it can't see, nothing folded", () => {
   renderWithIntl(<RequestedScopeConsent scopes={["openid", "profile"]} />);
 
   const requested = screen.getByTestId("login-with-raft-requested-scopes");
-  assert.equal(requested.classList.contains("mt-5"), true);
-  assert.ok(within(requested).getByText("These scopes are the exact capabilities this Login with Raft request will grant."));
-  assert.ok(within(requested).getByText("Identity"));
-  assert.ok(within(requested).getByText("openid"));
-  assert.ok(within(requested).getByText("profile"));
-  const identityDetails = within(requested).getByText("Identity").closest("details");
-  assert.ok(identityDetails);
-  assert.equal(identityDetails.open, false);
-  const identitySummary = identityDetails.querySelector("summary");
-  assert.ok(identitySummary);
-  assert.ok(within(identitySummary).getByText("— Who you are and your basic profile · no content access."));
-  assert.equal(identitySummary.textContent, "Identity — Who you are and your basic profile · no content access.");
-  const identityRows = identityDetails.querySelectorAll("[data-oauth-scope-row]");
-  assert.equal(identityRows.length, 2);
-  for (const row of identityRows) {
-    assert.equal(row.classList.contains("border"), false);
-    assert.equal(row.classList.contains("bg-white"), false);
-  }
-  assert.ok(within(requested).queryByText("Agent messaging") === null);
+  assert.equal(requested.classList.contains("mt-5"), true, "the page's spacing by default");
+  assert.equal(within(requested).getByRole("heading", { level: 2 }).textContent, enMessages["apps.detail.privacy.sees.title"]);
+  // Every scope, in the detail's words, readable without opening anything; openid (signing in) has no line of its own.
+  assert.deepEqual(scopeLines(requested), [enMessages["apps.detail.privacy.scope.profile"]]);
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-messages"), { yes: "false", text: "MessagesCan’t see" });
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-files"), { yes: "false", text: "FilesCan’t see" });
+  assert.ok(requested.querySelector("details") === null, "nothing folded");
+  assert.ok(within(requested).queryByText("profile") === null, "no raw scope code for a scope Raft knows");
+  assert.ok(within(requested).queryByText("openid") === null);
   assert.ok(within(requested).queryByText(enMessages["oauth.consent.agentLoginRequiredNotice"]) === null);
-  assert.ok(within(requested).queryByText("No recognized Raft scopes were requested.") === null);
-  assert.ok(within(requested).queryByText("Unrecognized scopes:") === null);
 });
 
-test("RequestedScopeConsent keeps the localized identity meaning visible while collapsed", () => {
+test("RequestedScopeConsent says each scope's meaning in the person's language", () => {
   renderWithIntl(<RequestedScopeConsent scopes={["openid", "profile", "identity"]} />, { locale: "zh-cn" });
 
   const requested = screen.getByTestId("login-with-raft-requested-scopes");
-  const identityDetails = within(requested).getByText("身份").closest("details");
-  assert.ok(identityDetails);
-  assert.equal(identityDetails.open, false);
-  const identitySummary = identityDetails.querySelector("summary");
-  assert.ok(identitySummary);
-  assert.ok(within(identitySummary).getByText("—— 你是谁和你的基本资料 · 不访问内容。"));
-  assert.equal(identitySummary.textContent, "身份 —— 你是谁和你的基本资料 · 不访问内容。");
+  assert.equal(within(requested).getByRole("heading", { level: 2 }).textContent, "在 Raft 里能看到什么");
+  assert.deepEqual(scopeLines(requested), ["你的名字和头像", "你在哪个服务器"]);
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-messages"), { yes: "false", text: "消息看不到" });
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-files"), { yes: "false", text: "文件看不到" });
+  assert.ok(requested.querySelector("details") === null, "nothing folded");
 });
 
-test("RequestedScopeConsent trims and dedupes unrecognized scopes", () => {
+test("RequestedScopeConsent lists a scope Raft has no line for by its raw name, trimmed and once", () => {
   renderWithIntl(<RequestedScopeConsent scopes={[" unknown ", "unknown", "  agent:action_request:write  "]} className="custom-scope-card" />);
 
   const requested = screen.getByTestId("login-with-raft-requested-scopes");
-  assert.equal(requested.className, "custom-scope-card");
-  assert.ok(within(requested).getByText("Recognized capabilities are shown below. Review unrecognized requested scopes before continuing."));
-  assert.ok(within(requested).getByText("No recognized Raft scopes were requested."));
-  assert.ok(within(requested).getByText("Unrecognized scopes:"));
-  assert.equal(within(requested).getAllByText("unknown").length, 1);
-  assert.ok(within(requested).getByText("agent:action_request:write"));
+  assert.ok(requested.classList.contains("custom-scope-card"));
+  assert.deepEqual(scopeLines(requested), [
+    "Another permission: unknown",
+    enMessages["apps.detail.privacy.scope.agentActionRequest"],
+  ], "never dropped, never read as something Raft knows, where the request put it");
   assert.ok(within(requested).queryByText(enMessages["oauth.consent.agentLoginRequiredNotice"]) === null);
   assert.ok(within(requested).queryByText("Stryker was here") === null);
 });
 
-test("RequestedScopeConsent expands only agent messaging for mixed scopes", () => {
-  renderWithIntl(<RequestedScopeConsent scopes={["openid", "identity", "agent:event:write"]} />);
+test("RequestedScopeConsent: one ✓ line per requested scope, in the request's order; each unknown scope on its own line by its raw name", () => {
+  // AppFather (#wg-apps-ux:66165e87 msg 3c7833c7): the lines follow the scopes the server read, in order; a scope this
+  // build doesn't know is never dropped and never merged into another line, however many there are.
+  renderWithIntl(<RequestedScopeConsent scopes={["calendar:read", "app:read", "openid", "identity", "billing:write", "profile", "drive:read"]} />);
 
   const requested = screen.getByTestId("login-with-raft-requested-scopes");
-  assert.ok(within(requested).getByText("Recognized capabilities are shown below. Agent messaging requires Agent Login."));
-  assert.ok(within(requested).getByText("Identity"));
-  assert.ok(within(requested).getByText("Agent messaging"));
-  assert.ok(within(requested).getByText("agent:event:write"));
-  assert.ok(within(requested).getByText("Sends structured event messages to the one agent you authorize."));
-  assert.ok(within(requested).getByText(enMessages["oauth.consent.agentLoginRequiredNotice"]));
-  assert.ok(within(requested).queryByText("No recognized Raft scopes were requested.") === null);
-  assert.ok(within(requested).queryByText("Unrecognized scopes:") === null);
+  assert.deepEqual(scopeLines(requested), [
+    "Another permission: calendar:read",
+    `${enMessages["apps.detail.privacy.scope.appRead"]}${enMessages["apps.detail.privacy.scope.appRead.note"]}`,
+    enMessages["apps.detail.privacy.scope.identity"],
+    "Another permission: billing:write",
+    enMessages["apps.detail.privacy.scope.profile"],
+    "Another permission: drive:read",
+  ]);
+  assert.equal(within(requested).getAllByTestId("connected-app-privacy-sees-line").every((line) => line.getAttribute("data-yes") === "true"), true);
+});
 
-  const details = Array.from(requested.querySelectorAll("details")) as HTMLDetailsElement[];
-  assert.equal(details.length, 2);
-  assert.equal(
-    details[0]?.querySelector("summary")?.textContent,
-    "Identity — Who you are and your basic profile · no content access.",
-  );
-  assert.equal(details[0]?.open, false);
-  assert.equal(details[1]?.querySelector("summary")?.textContent, "Agent messaging");
-  assert.equal(details[1]?.open, true);
-  const agentMessagingRows = details[1]?.querySelectorAll("[data-oauth-scope-row]") ?? [];
-  assert.equal(agentMessagingRows.length, 1);
-  assert.equal(agentMessagingRows[0]?.classList.contains("border"), false);
-  assert.equal(agentMessagingRows[0]?.classList.contains("bg-white"), false);
+test("RequestedScopeConsent says Agent messaging in one line, and that it needs Agent Login", () => {
+  renderWithIntl(<RequestedScopeConsent scopes={["openid", "identity", "agent:event:write", "agent:notification:write"]} />);
+
+  const requested = screen.getByTestId("login-with-raft-requested-scopes");
+  assert.deepEqual(scopeLines(requested), [
+    enMessages["apps.detail.privacy.scope.identity"],
+    enMessages["apps.detail.privacy.scope.agentMessaging"],
+  ]);
+  assert.ok(within(requested).getByText(enMessages["oauth.consent.agentLoginRequiredNotice"]));
+  assert.ok(requested.querySelector("details") === null, "nothing folded");
+});
+
+test("RequestedScopeConsent: with the App's bot joining, Messages and Files say what it reads", () => {
+  renderWithIntl(<RequestedScopeConsent scopes={["openid", "profile"]} sender={{ handle: "orbital" }} />);
+
+  const requested = screen.getByTestId("login-with-raft-requested-scopes");
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-messages"), { yes: "true", text: "MessagesOnly in channels @orbital is invited to, and DMs sent to it" });
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-files"), { yes: "true", text: "FilesOnly in channels @orbital is invited to, and DMs sent to it" });
+});
+
+test("app:read is \"Installed apps\" with what it can't do, on one line, the same in the consent and in an add confirmation", () => {
+  // A bare ✓ would read as "it can use my other Apps" (AppFather, #wg-apps-ux:66165e87 msg 3c7833c7): the line says it can't.
+  const appReadLine = (root: HTMLElement) => {
+    const lines = within(root).getAllByTestId("connected-app-privacy-sees-line");
+    assert.equal(lines.length, 1, "one line for app:read");
+    const text = within(lines[0]!).getByTestId("connected-app-privacy-sees-line-text");
+    return Array.from(text.children, (child) => child.textContent);
+  };
+  const { unmount } = renderWithIntl(<RequestedScopeConsent scopes={["openid", "app:read"]} />);
+  assert.deepEqual(appReadLine(screen.getByTestId("login-with-raft-requested-scopes")), ["Installed apps", "Can see which ones, can’t open or use them"]);
+  unmount();
+  const zh = renderWithIntl(<RequestedScopeConsent scopes={["app:read"]} />, { locale: "zh-cn" });
+  assert.deepEqual(appReadLine(screen.getByTestId("login-with-raft-requested-scopes")), ["已安装的应用", "能看到有哪些，不能打开或使用"]);
+  zh.unmount();
+  renderWithIntl(<AppAddApproves scopes={["app:read"]} groups={[]} />);
+  assert.deepEqual(appReadLine(screen.getByTestId("app-add-approves")), ["Installed apps", "Can see which ones, can’t open or use them"]);
 });
 
 test("Connected Apps loads registered surfaces without depending on the retired built-in endpoint", async () => {
@@ -642,15 +670,15 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   // Yours' toolbar: search and one filter, where the App came from, as a
   // button that shows its value. No Type, no Category, no Sort.
   assert.ok(screen.getByTestId("connected-apps-search"));
-  const originFilter = screen.getByRole("combobox", { name: "Source: All" });
-  assert.equal(originFilter.textContent, "Source: All");
+  const originFilter = screen.getByRole("combobox", { name: "Filter: All" });
+  assert.equal(originFilter.textContent, "Filter: All");
   assert.ok(screen.queryByTestId("apps-filter-type") === null);
   assert.ok(screen.queryByTestId("connected-apps-category-filter") === null);
   assert.ok(screen.queryByTestId("apps-filter-sort") === null);
   fireEvent.click(originFilter);
   assert.deepEqual(
     (await screen.findAllByRole("option")).map((option) => option.textContent),
-    ["All", "Built in-house", "Shared", "Marketplace", "Custom MCP"],
+    ["All", "Internal", "Shared with you", "From marketplace", "Added by URL"],
   );
   fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
 
@@ -681,7 +709,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   const editorNav = within(editor).getByTestId("connected-app-editor-nav");
   assert.deepEqual(
     within(editorNav).getAllByRole("button").map((button) => button.textContent),
-    ["Profile", "Login with Raft", "Installation setup", "App permissions", "Webhook", "Distribution", "Danger zone"],
+    ["Profile", "Privacy", "Login with Raft", "Redirect URLs", "Installation setup", "App permissions", "Webhook", "Distribution", "Danger zone"],
   );
   assert.equal(within(editorNav).getByRole("button", { name: "Profile" }).getAttribute("aria-current"), "true");
   fireEvent.click(within(editorNav).getByRole("button", { name: "Danger zone" }));
@@ -698,7 +726,9 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   await waitFor(() => {
     assert.deepEqual(sectionStatuses().map(([, status]) => status), [
       "Complete",
+      undefined, // Privacy (what it keeps): nothing to report
       "OAuth ready",
+      undefined, // Redirect URLs (a saved App's list): nothing to report
       "No setup required",
       "0 permissions selected",
       "Off",
@@ -708,7 +738,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   });
   assert.deepEqual(
     sectionStatuses().map(([heading]) => heading?.replace(/Experimental$/, "")),
-    ["Profile", "Login with Raft", "Installation setup", "App permissions", "Webhook", "Distribution", "Danger zone"],
+    ["Profile", "Privacy", "Login with Raft", "Redirect URLs", "Installation setup", "App permissions", "Webhook", "Distribution", "Danger zone"],
   );
   const editorContent = within(editor).getByTestId("connected-app-editor-content");
   // FormSection starts flush with its container, so the sections' scroller keeps the dialog body's inset on every
@@ -716,7 +746,7 @@ test("Connected Apps loads registered surfaces without depending on the retired 
   assert.ok(editorContent.querySelector(":scope > [data-slot=scroll-area-content]")?.classList.contains("p-(--surface-inset)"));
   assert.deepEqual(
     Array.from(editorContent.querySelectorAll('[data-testid^="connected-app-editor-section-"]')).map((section) => section.getAttribute("data-testid")?.replace("connected-app-editor-section-", "")),
-    ["profile", "login", "setup", "permissions", "notifications", "distribution", "danger"],
+    ["profile", "privacy", "login", "redirects", "setup", "permissions", "notifications", "distribution", "danger"],
   );
   const editorFooter = within(editor).getByTestId("connected-app-editor-footer");
   assert.deepEqual(
@@ -751,30 +781,17 @@ test("Connected Apps loads registered surfaces without depending on the retired 
 
   fireEvent.click(screen.getByTestId("connected-apps-tab-discover"));
   fireEvent.click(await screen.findByRole("button", { name: "Marketplace Notes" }));
-  const privateDetail = await screen.findByText("Requestable (declared)");
-  const privateModal = privateDetail.closest('[role="dialog"]');
-  assert.ok(privateModal, "marketplace app detail should open in a modal card");
-  assert.ok(within(privateModal as HTMLElement).getByText("100+ installs"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Profile"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Login with Raft"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Distribution"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Remove from Launch Server"));
-  assert.ok(within(privateModal as HTMLElement).getByText("Scopes this app may ask for when a human or agent connects."));
-  assert.equal(within(privateModal as HTMLElement).getAllByText("Declared access").length, 1);
-  assert.ok(within(privateModal as HTMLElement).queryByText("Read note metadata.") === null);
-  assert.ok(within(privateModal as HTMLElement).getByText("Productivity & collaboration · by Notes Workspace"));
-  assert.equal(within(privateModal as HTMLElement).getAllByText("Notes Workspace").length, 1);
-  assert.ok(within(privateModal as HTMLElement).queryByText("Notes Inc") === null);
-  assert.ok(within(privateModal as HTMLElement).getByText("openid"));
-  assert.ok(within(privateModal as HTMLElement).getByText("profile"));
-  assert.ok(within(privateModal as HTMLElement).getByText("identity"));
-  const notificationChip = within(privateModal as HTMLElement).getByText("agent:notification:write");
-  assert.equal(notificationChip.getAttribute("title"), null);
-  assert.ok(notificationChip.hasAttribute("data-base-ui-tooltip-trigger"), "scope chip description now rides the RUI tooltip trigger");
-  // A scope that needs a resource is the cyan-soft (info) token chip.
-  assert.ok(notificationChip.classList.contains("bg-info-soft"));
-  assert.ok(within(privateModal as HTMLElement).getByRole("button", { name: "Remove Marketplace Notes" }));
-  fireEvent.click(within(privateModal as HTMLElement).getByRole("button", { name: "Close app detail" }));
+  // An App this Server has opens its installed detail from Discover too (#wg-apps-ux:#24): Remove and all, none of
+  // the old listing's Profile / Declared access / Distribution boxes.
+  const fromDiscover = (await screen.findByTestId("connected-app-installed-uninstall")).closest('[role="dialog"]') as HTMLElement;
+  assert.ok(fromDiscover, "the installed detail opens in a modal card");
+  assert.ok(within(fromDiscover).getByRole("button", { name: "Remove Marketplace Notes" }));
+  for (const gone of ["Requestable (declared)", "Declared access", "Profile", "Distribution", "100+ installs"]) {
+    assert.ok(within(fromDiscover).queryByText(gone) === null, gone);
+  }
+  assert.ok(within(fromDiscover).queryByTestId("connected-app-detail-add") === null);
+  fireEvent.click(within(fromDiscover).getByRole("button", { name: "Close installed app details" }));
+  await waitFor(() => assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null));
 
 
   const search = screen.getByRole("searchbox", { name: "Search connected apps" });
@@ -850,14 +867,22 @@ test("Connected Apps detail modal renders cataloged zh-cn headings and App Notif
 
   fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
   fireEvent.click(await screen.findByRole("button", { name: "Approved Notes" }));
-  const approvedModal = (await screen.findByText("可请求（已声明）")).closest('[role="dialog"]') as HTMLElement;
-  assert.ok(approvedModal, "approved marketplace app detail should open in a modal card");
-  assert.ok(within(approvedModal).queryByText("Permissions this app receives when installed.") === null);
-  fireEvent.click(within(approvedModal).getByRole("button", { name: "关闭应用详情" }));
+  // Added here: its installed detail, in Chinese (#wg-apps-ux:#24).
+  const approvedModal = (await screen.findByTestId("connected-app-installed-uninstall")).closest('[role="dialog"]') as HTMLElement;
+  assert.ok(approvedModal, "the installed detail opens in a modal card");
+  assert.ok(within(approvedModal).queryByText("可请求（已声明）") === null);
+  fireEvent.click(within(approvedModal).getByRole("button", { name: "关闭已安装应用详情" }));
+  await waitFor(() => assert.ok(screen.queryByTestId("connected-app-installed-uninstall") === null));
 
+  // Not added: the v6 detail's catalogued zh-cn headings; what it reads with no one signed in is the set Add sends.
   fireEvent.click(await screen.findByRole("button", { name: "Pending Notes" }));
-  const pendingModal = (await screen.findByText("新增的应用权限正在等待审核，原有已批准的访问保持可用。")).closest('[role="dialog"]') as HTMLElement;
-  assert.ok(pendingModal, "pending marketplace app detail should open in a modal card");
+  const pendingModal = (await screen.findByTestId("connected-app-detail-add-approves")).closest('[role="dialog"]') as HTMLElement;
+  assert.ok(pendingModal, "the marketplace app detail opens in a modal card");
+  for (const heading of ["它在 Raft 里做什么", "隐私与权限", "在 Raft 里能看到什么", "基础信息"]) {
+    assert.ok(within(pendingModal).getByText(heading), heading);
+  }
+  assert.ok(within(pendingModal).getByText("不用有人登录，它自己也能读："));
+  assert.equal(within(pendingModal).getAllByTestId("connected-app-privacy-reads-line").length, 1);
 });
 
 test("Connected Apps gives members the full read surface without management actions", async () => {
@@ -939,10 +964,9 @@ test("Connected Apps gives members the full read surface without management acti
     </TestIntlProvider>,
   );
 
-  // A member reads the same page: the note says who can change it.
-  assert.ok(await screen.findByTestId("apps-admin-only-note"));
-  // A member has no Discover (R15): Yours alone, with no scope to switch, and no listings read.
+  // A member has no Discover (R15): Yours alone, with no scope to switch, and no listings read; no line about who changes the Apps.
   await screen.findByText("Server Reports");
+  assert.ok(screen.queryByTestId("apps-admin-only-note") === null);
   assert.ok(screen.queryByTestId("connected-apps-tab-discover") === null);
   assert.ok(screen.queryByTestId("connected-apps-tabs") === null);
   assert.ok(screen.queryByTestId("connected-apps-marketplace-tab") === null);
@@ -1191,11 +1215,15 @@ test("Connected Apps renders reviewed App Notifications state for developers and
 
   fireEvent.click(await screen.findByTestId("connected-apps-tab-discover"));
   fireEvent.click(await screen.findByRole("button", { name: "Installed Alerts" }));
-  const installSummary = await screen.findByTestId("app-notifications-request-summary");
-  assert.ok(within(installSummary).getByText("Server · read"));
-  assert.ok(within(installSummary).getByText("Plan status changed"));
-  assert.ok(within(installSummary).queryByRole("checkbox") === null);
-  fireEvent.click(screen.getByRole("button", { name: "Close app detail" }));
+  // Added here: its installed detail (#wg-apps-ux:#24), whose Privacy card reads what this Server approved, no switches.
+  const installedSees = await screen.findByTestId("connected-app-privacy-sees");
+  await waitFor(() => assert.deepEqual(
+    within(installedSees).getAllByTestId("connected-app-privacy-reads-line").map((line) => line.textContent),
+    // What it reads now, and what its waiting request adds, marked.
+    ["The server and members’ roles", "The agent listAwaiting approval"],
+  ));
+  assert.ok(within(installedSees).queryByRole("checkbox") === null);
+  fireEvent.click(screen.getByRole("button", { name: "Close installed app details" }));
 
   await openOwnAppEditor("Developer Alerts");
   const editor = await screen.findByTestId("connected-app-editor");
@@ -1227,7 +1255,7 @@ test("Connected Apps renders reviewed App Notifications state for developers and
   assert.match(notificationsRailButton.textContent ?? "", /Setup/);
   assert.ok(within(notificationsSection).getByText("Setup", { exact: true }));
   assert.ok(within(developerPanel).getByTestId("app-notifications-permissions"));
-  assert.ok(within(developerPanel).getByText("Revision 2 is pending App Review. Current approved permissions remain active until review completes."));
+  assert.ok(within(developerPanel).getByText(enMessages["settings.connectedApps.appNotifications.revisionPendingReview"].replace("{revision}", "2")));
   assert.ok(within(developerPanel).getByText("Plan status changed"));
   const saveButton = within(developerPanel).getByTestId("app-notifications-save") as HTMLButtonElement;
   assert.equal(saveButton.textContent, "Save");
@@ -1330,7 +1358,7 @@ test("Connected Apps saves category and declared scopes before requesting market
     logoUrl: null,
     publishStatus: "private",
     category: "Infrastructure",
-    dataAccessSummary: "Legacy free-text that must not be rendered or resubmitted.",
+    dataAccessSummary: "Reports it stores, kept for 30 days.",
     agentManifestUrl: null,
     allowedScopes: ["openid", "profile", "agent:event:write"],
     createdAt: "2026-06-25T00:00:00.000Z",
@@ -1371,7 +1399,9 @@ test("Connected Apps saves category and declared scopes before requesting market
 
   await openOwnAppEditor();
   assert.ok(screen.queryByText("Declared data access") === null);
-  assert.ok(screen.queryByText("Legacy free-text that must not be rendered or resubmitted.") === null);
+  // What it keeps is the developer's to write now (#17622): the editor shows it, and a publish request that didn't
+  // change it doesn't send it (the server keeps it).
+  assert.equal((screen.getByTestId("app-editor-data-access-summary") as HTMLTextAreaElement).value, "Reports it stores, kept for 30 days.");
   assert.ok(screen.getByText("Category and data access come from the app metadata and declared scopes above. Requesting review saves those changes first."));
 
   fireEvent.click(screen.getByRole("button", { name: "Request publish" }));
@@ -1380,7 +1410,8 @@ test("Connected Apps saves category and declared scopes before requesting market
     name: "Storage Publisher",
     description: "Publishes stored reports.",
     homepageUrl: "https://storage.example.com",
-    returnUrl: "https://storage.example.com/callback",
+    // A saved App's form sends its whole list (#17632), here its one URL.
+    returnUrls: ["https://storage.example.com/callback"],
     agentManifestUrl: null,
     whenToUse: null,
     allowedScopes: ["openid", "profile", "agent:event:write"],
@@ -1620,6 +1651,8 @@ test("MCP App details: an owner turns the server vouch on from Who can use it, a
     </TestIntlProvider>,
   );
 
+  // The vouch is in Who can use it's Edit dialog (App detail v6).
+  fireEvent.click(await screen.findByTestId("agent-access-choose"));
   const row = await screen.findByTestId("connected-app-server-vouch");
   assert.ok(within(row).getByText("All agents on this server can use it"));
   const vouchSwitch = () => screen.getByTestId("connected-app-server-vouch-switch");
@@ -1638,166 +1671,6 @@ test("MCP App details: an owner turns the server vouch on from Who can use it, a
   await waitFor(() => assert.ok(screen.queryByText("Only server owners and admins can vouch for an App.") !== null, "the failure is shown"));
   assert.equal(vouchSwitch().getAttribute("aria-checked"), "true", "still on");
   assert.deepEqual(putCalls.at(-1), { url: "/mcp/apps/mcp-app-1/server-vouch", body: { vouched: false } });
-});
-
-test("Connected Apps register form locks identity scopes and toggles agent messaging declarations", async () => {
-  resetStores();
-  api.get = (async (url: string) => {
-    if (url === "/integrations/clients") return { data: [] };
-    if (url === "/integrations/built-in") return { data: [] };
-    if (url === "/integrations/marketplace") return { data: [] };
-    if (url === "/integrations/overview") return { data: [] };
-    throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
-
-  render(
-    <TestIntlProvider>
-      <MemoryRouter>
-        <IntegrationsSection />
-      </MemoryRouter>
-    </TestIntlProvider>,
-  );
-
-  await chooseRegisterAppMenuItem("own-service");
-  const newAppEditor = screen.getByTestId("connected-app-editor");
-  assert.equal(
-    within(newAppEditor).getByTestId("connected-app-editor-section-notifications").querySelector('[data-slot="form-section-status"]')?.textContent,
-    "Save app first",
-  );
-  // Sharing, publishing and lifecycle act on a saved app: a new app's form
-  // stops at what can be filled in now.
-  assert.ok(within(newAppEditor).queryByTestId("connected-app-editor-section-distribution") === null);
-  assert.ok(within(newAppEditor).queryByTestId("connected-app-editor-section-danger") === null);
-  assert.deepEqual(
-    within(within(newAppEditor).getByTestId("connected-app-editor-footer")).getAllByRole("button").map((button) => button.textContent),
-    ["Cancel", "Create"],
-  );
-  const picker = await screen.findByTestId("connected-app-declared-scopes");
-  assert.ok(within(picker).getByText("Identity"));
-  assert.ok(within(picker).getByText("openid"));
-  assert.ok(within(picker).getByText("profile"));
-  assert.ok(within(picker).getByText("identity"));
-  const emailScope = within(picker).getByRole("checkbox", { name: "email" });
-  assert.equal(emailScope.getAttribute("aria-checked"), "false");
-  fireEvent.click(emailScope);
-  assert.equal(emailScope.getAttribute("aria-checked"), "true");
-  assert.ok(within(picker).getByText("Agent messaging"));
-  assert.ok(within(picker).getByRole("checkbox", { name: "agent:event:write" }));
-  assert.ok(within(picker).getByRole("checkbox", { name: "agent:notification:write" }));
-  assert.ok(within(picker).queryByText("The user chooses the target agent when authorizing.") === null);
-
-  fireEvent.click(within(picker).getByRole("checkbox", { name: "agent:event:write" }));
-  assert.ok(await within(picker).findByText("The user chooses the target agent when authorizing."));
-
-  fireEvent.click(within(picker).getByRole("checkbox", { name: "agent:notification:write" }));
-  assert.ok(within(picker).getByText("The user chooses the target agent when authorizing."));
-
-  fireEvent.click(within(picker).getByRole("checkbox", { name: "agent:event:write" }));
-  assert.ok(within(picker).getByText("The user chooses the target agent when authorizing."));
-
-  fireEvent.click(within(picker).getByRole("checkbox", { name: "agent:notification:write" }));
-  assert.ok(within(picker).queryByText("The user chooses the target agent when authorizing.") === null);
-});
-
-test("Connected Apps creates Agent read without webhook and retries permission failure without duplicating the app", async () => {
-  resetStores();
-  const createdClient = {
-    id: "created-client",
-    clientId: "created-client",
-    appType: "server_local",
-    name: "Created Alerts",
-    description: null,
-    homepageUrl: null,
-    returnUrl: null,
-    logoUrl: null,
-    publishStatus: "private",
-    category: "Other",
-    dataAccessSummary: null,
-    agentManifestUrl: null,
-    allowedScopes: ["openid", "profile", "identity"],
-    createdAt: "2026-07-20T00:00:00.000Z",
-    updatedAt: "2026-07-20T00:00:00.000Z",
-  };
-  let createCount = 0;
-  let permissionCount = 0;
-  let patchCount = 0;
-
-  api.get = (async (url: string) => {
-    if (url === "/integrations/clients") return { data: createCount ? [createdClient] : [] };
-    if (url === "/integrations/built-in") return { data: [] };
-    if (url === "/integrations/marketplace") return { data: [] };
-    if (url === "/integrations/overview") return { data: [] };
-    if (url === "/integrations/clients/created-client/share-links") {
-      throw { response: { status: 404, data: { error: "not found" } } };
-    }
-    if (url === "/integrations/clients/created-client/app-notifications") {
-      return {
-        data: {
-          request_revision: 0,
-          current_revision_id: null,
-          current_groups: [],
-          current_events: [],
-          pending_revision: null,
-          webhook: null,
-        },
-      };
-    }
-    throw new Error(`unexpected GET ${url}`);
-  }) as typeof api.get;
-  api.post = (async (url: string, body?: unknown) => {
-    assert.equal(url, "/integrations/clients");
-    assert.deepEqual((body as { allowedScopes: string[] }).allowedScopes, ["openid", "profile", "identity"]);
-    createCount += 1;
-    return { data: { client: createdClient, clientSecret: "raft_secret_create_once" } };
-  }) as typeof api.post;
-  api.patch = (async (url: string) => {
-    assert.equal(url, "/integrations/clients/created-client");
-    patchCount += 1;
-    return { data: createdClient };
-  }) as typeof api.patch;
-  api.put = (async (url: string, body?: unknown) => {
-    assert.equal(url, "/integrations/clients/created-client/app-notifications/permissions");
-    assert.deepEqual(body, { groups: ["agent"], events: [] });
-    permissionCount += 1;
-    if (permissionCount === 1) {
-      throw { response: { data: { error: "permission write failed" } } };
-    }
-    return { data: { state: "active" } };
-  }) as typeof api.put;
-
-  render(
-    <TestIntlProvider>
-      <MemoryRouter>
-        <IntegrationsSection />
-      </MemoryRouter>
-    </TestIntlProvider>,
-  );
-
-  await chooseRegisterAppMenuItem("own-service");
-  fireEvent.change(screen.getByPlaceholderText("db9 Cloud Drive"), { target: { value: "Created Alerts" } });
-  const registrationPanel = screen.getByTestId("developer-app-notifications");
-  const unavailableSwitch = within(registrationPanel).getByRole("checkbox", { name: "Enable webhook" });
-  assert.equal(unavailableSwitch.hasAttribute("data-disabled"), true);
-  assert.ok(within(registrationPanel).getByText("Save the app before enabling its webhook."));
-  assert.ok(within(registrationPanel).queryByTestId("app-notifications-permission-picker") === null);
-  const permissionPanel = screen.getByTestId("developer-app-permissions");
-  fireEvent.click(within(permissionPanel).getByRole("combobox", { name: "Agent · read" }));
-  fireEvent.pointerDown(screen.getByRole("option", { name: "Read-only" }), { pointerType: "mouse" });
-  fireEvent.click(screen.getByRole("option", { name: "Read-only" }));
-  const registrationForm = registrationPanel.closest("form");
-  assert.ok(registrationForm);
-  fireEvent.click(within(registrationForm).getByRole("button", { name: "Create" }));
-
-  assert.ok(await screen.findByText("permission write failed"));
-  assert.ok(screen.getByText("raft_secret_create_once"));
-  assert.equal(createCount, 1);
-  assert.equal(permissionCount, 1);
-
-  fireEvent.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => assert.equal(permissionCount, 2));
-  assert.equal(createCount, 1);
-  assert.equal(patchCount, 1);
-  assert.ok(screen.getByText("raft_secret_create_once"));
 });
 
 test("Login with Raft setup page renders fetched app identity details", async () => {
@@ -1835,24 +1708,21 @@ test("Login with Raft setup page renders fetched app identity details", async ()
   assert.equal([...heading.childNodes].map((node) => (node === lockup ? "Raft" : node.textContent?.trim())).join(" "), "Login with Raft");
   assert.ok(screen.queryByText("Experimental") === null);
 
-  assert.ok((await screen.findAllByText("Orbital Notes")).length >= 2);
-  const description = screen.getByText("Review launch notes from Raft.");
-  assert.equal(description.getAttribute("class"), "text-footnote text-foreground-muted");
-  assert.ok(screen.queryByText("https://orbital.example.com/docs") === null);
-  const detailLink = screen.getByRole("link", { name: "Open Orbital Notes (opens in a new tab)" });
-  assert.equal(detailLink.getAttribute("href"), "https://orbital.example.com/docs");
-  assert.equal(detailLink.getAttribute("target"), "_blank");
-  assert.equal(detailLink.getAttribute("rel"), "noopener noreferrer");
-  assert.equal(detailLink.querySelector("svg.lucide-arrow-up-right")?.classList.contains("text-foreground-hint"), true, "↗ at the card's top right");
-  assert.equal(detailLink.getAttribute("title"), null);
-  // A readable clickable card: the subtle tier on hover, no lift or shadow (DS).
-  assert.equal(detailLink.classList.contains("hover:overlay-subtle"), true);
-  assert.equal(detailLink.classList.contains("hover:shadow-raft-md"), false);
+  // The App as the lookup by client_id names it: its name as the page's h1, its logo, its one sentence.
+  const head = await screen.findByTestId("login-app-head");
+  assert.equal(within(head).getByRole("heading", { level: 1 }).textContent, "Orbital Notes");
+  assert.ok(within(head).getByText("Review launch notes from Raft."));
+  assert.ok(head.querySelector('img[src="https://cdn.example.com/orbital-notes.png"]'), "the logo the lookup returns");
+  // The homepage the developer typed is not shown, as text or as a link: the one address is where the answer goes.
+  assert.ok(screen.queryByText(/orbital\.example\.com\/docs/) === null);
+  assert.ok(document.querySelector('a[href="https://orbital.example.com/docs"]') === null);
+  assert.equal(screen.getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
+  assert.equal((head.textContent ?? "").includes("orbital.example.com"), false, "not in the head");
+  // Who asks, in one sentence; the account it signs in.
+  assert.ok(screen.getByText((_, node) => node?.tagName === "P" && node.textContent === "Orbital Notes wants to sign you in with your Raft account."));
+  assert.equal(screen.getByTestId("login-consent-account").textContent, "owner@example.com");
 
-  const logo = document.querySelector('img[src="https://cdn.example.com/orbital-notes.png"]');
-  assert.equal(logo?.getAttribute("class"), "relative z-raised h-full w-full object-cover");
-
-  const loginButton = screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement;
+  const loginButton = screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement;
   await waitFor(() => assert.equal(loginButton.disabled, false));
   assert.equal(loginButton.getAttribute("data-slot"), "button");
   // The solid accent call to action (raft sticker), not a soft fill.
@@ -1872,7 +1742,7 @@ test("Login with Raft setup page renders fetched app identity details", async ()
   assert.equal(logoutButton.getAttribute("data-slot"), "button");
 
   api.post = (async () => new Promise(() => {})) as typeof api.post;
-  fireEvent.click(screen.getByRole("button", { name: "Login with Raft" }));
+  fireEvent.click(screen.getByRole("button", { name: "Allow and continue" }));
   // raft-ui Button `loading`: the spinner, named by what is happening.
   await waitFor(() => assert.equal(loginButton.getAttribute("data-loading"), "true"));
   assert.equal(loginButton.querySelector("[data-slot=button-loading-indicator] [role=status]")?.getAttribute("aria-label"), "Continuing...");
@@ -1927,9 +1797,8 @@ test("standard OIDC setup preserves redirect, state, nonce, PKCE, and email scop
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
   assert.ok((await screen.findAllByText("Open WebUI")).length >= 2);
   assert.deepEqual(lookupServerIds, [ownerServer.id]);
-  assert.ok(screen.getByText("email"));
-  assert.ok(screen.getByText("Reads your verified Raft account email address. No access to messages, files, or agents."));
-  fireEvent.click(screen.getByRole("button", { name: "Login with Raft" }));
+  assert.ok(within(screen.getByTestId("login-with-raft-requested-scopes")).getByText(enMessages["apps.detail.privacy.scope.email"]), "the email scope's line, in the App detail's words");
+  fireEvent.click(screen.getByRole("button", { name: "Allow and continue" }));
   await waitFor(() => assert.ok(postedBody));
   assert.deepEqual(postedBody, {
     clientId: "open-webui",
@@ -1986,9 +1855,9 @@ test("standard OIDC setup explains client-disallowed scopes before authorization
 
   assert.ok((await screen.findAllByText("Open WebUI")).length >= 2);
   const alert = screen.getByTestId("oauth-scope-configuration-error");
-  assert.ok(within(alert).getByText("OAuth client permissions need attention"));
-  assert.ok(within(alert).getByText("Open WebUI is requesting access it has not been granted: email. Ask the app owner to add these scopes to the OAuth client before trying again."));
-  const loginButton = screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement;
+  assert.ok(within(alert).getByText("This app's permissions aren't set up correctly"));
+  assert.ok(within(alert).getByText("Open WebUI asks for access it can't be given: email. Contact its developer."));
+  const loginButton = screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement;
   assert.equal(loginButton.disabled, true);
   fireEvent.click(loginButton);
   assert.equal(postCount, 0);
@@ -2061,7 +1930,7 @@ test("Login with Raft shows a suspended installation as unavailable with its rea
   fireEvent.click(suspended);
   const commitZone = screen.getByTestId("marketplace-login-commit-zone");
   assert.match(commitZone.textContent ?? "", /installation on this Server is suspended/);
-  const continueButton = screen.getByRole("button", { name: "Continue login" }) as HTMLButtonElement;
+  const continueButton = screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement;
   assert.equal(continueButton.disabled, true);
   fireEvent.click(continueButton);
   assert.deepEqual(postUrls, []);
@@ -2095,7 +1964,7 @@ test("Login with Raft explains a suspension when it is the app's only Server, in
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
   assert.ok(await screen.findByText("This App's installation on this Server is suspended. Ask a Server owner or admin to restore it."));
   assert.ok(screen.queryByText("This app isn't available to you") === null);
-  const loginButton = screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement;
+  const loginButton = screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement;
   assert.equal(loginButton.disabled, true);
   fireEvent.click(loginButton);
   assert.equal(postCount, 0);
@@ -2190,8 +2059,11 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
-  assert.ok((await screen.findAllByText("Orbital Notes")).length >= 2);
-  assert.ok(screen.getByText("Marketplace"));
+  // The App as its lookup names it, with no Marketplace or Ready tag: whether it is installed is each Server's row.
+  const head = await screen.findByTestId("login-app-head");
+  assert.equal(within(head).getByRole("heading", { level: 1 }).textContent, "Orbital Notes");
+  assert.ok(screen.queryByText("Marketplace") === null);
+  assert.equal(screen.getByTestId("login-consent-return-origin").textContent, "orbital.example.com");
   const installed = screen.getByTestId("login-server-status-server-1");
   assert.equal(installed.getAttribute("title"), null);
   assert.ok(installed.hasAttribute("data-base-ui-tooltip-trigger"), "status hint now rides the RUI tooltip trigger");
@@ -2204,7 +2076,7 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
   // The picked server is the raft-ui ListRow selection (cyan-soft).
   assert.equal(installed.hasAttribute("data-selected"), true);
   assert.match(screen.getByTestId("marketplace-login-commit-zone").textContent ?? "", /Selected Launch Server\./);
-  assert.ok(screen.getByRole("button", { name: "Continue login" }));
+  assert.ok(screen.getByRole("button", { name: "Allow and continue" }));
   const installable = screen.getByTestId("login-server-status-server-2");
   assert.equal(installable.getAttribute("title"), null);
   assert.ok(installable.hasAttribute("data-base-ui-tooltip-trigger"), "status hint now rides the RUI tooltip trigger");
@@ -2262,7 +2134,7 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
   assert.ok(within(memberOnly).getByText("Admin needed"));
   fireEvent.click(memberOnly);
   assert.match(screen.getByTestId("marketplace-login-commit-zone").textContent ?? "", /Only an owner or admin of this Server can install it/);
-  assert.equal(screen.queryAllByRole("button", { name: "Continue login" }).length, 0);
+  assert.equal(screen.queryAllByRole("button", { name: "Allow and continue" }).length, 0);
   const findAdmin = screen.getByRole("link", { name: "Find a server admin" });
   assert.equal(findAdmin.getAttribute("href"), "/s/member/members");
   // Still a link, drawn as the DS ink-line (paper) button.
@@ -2283,9 +2155,8 @@ test("public Marketplace setup always lists installed and uninstalled Servers to
   assert.ok(screen.queryByTestId("login-server-status-server-1") === null);
   fireEvent.change(search, { target: { value: "missing" } });
   assert.ok(screen.getByText("No Servers match your search"));
-  assert.ok(screen.getByText("All Raft Servers you can access are shown here. Continue with an installed Server, or install the App where you have permission."));
   assert.ok(screen.queryByText(/none of your accessible Servers has installed/) === null);
-  assert.ok(screen.queryByRole("button", { name: "Login with Raft" }) === null);
+  assert.ok(screen.queryByRole("button", { name: "Allow and continue" }) === null);
 });
 
 test("Login with Raft install shows the app's new set after a 409 and sends that set next", async () => {
@@ -2354,6 +2225,98 @@ test("Login with Raft install shows the app's new set after a 409 and sends that
   assert.ok(await screen.findByText("This page is out of date. Reload it, review the app's permissions, then try again."));
 });
 
+test("Login with Raft: with \"Also add @bot\" the Messages and Files lines say exactly what Install and continue sends", async () => {
+  // AppFather (#wg-apps-ux:66165e87 msg 3c7833c7): the bot lines describe what pressing the button grants, the same
+  // flag the install request carries, not a setting of their own.
+  resetStores();
+  const adminServer: Server = { ...ownerServer, id: "server-2", name: "Build Server", slug: "build", role: "admin" };
+  useServerStore.setState({ servers: [adminServer], current: adminServer, members: [], loading: false } as never);
+  window.history.pushState({}, "", "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn&scope=openid%20profile");
+  api.get = answeringLookupBatches((async (url: string, config?: { params?: { server_id?: string } }) => {
+    if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
+    return {
+      data: {
+        id: "app-1",
+        clientId: "orbital-notes",
+        appType: "third_party_global",
+        name: "Orbital Notes",
+        returnUrl: "https://orbital.example.com/return",
+        logoUrl: null,
+        marketplace: true,
+        allowedScopes: ["openid", "profile"],
+        appNotificationGroups: [],
+        availability: "install_required",
+        installation: { serverId: config?.params?.server_id, canInstall: true },
+        bot: { handle: "orbital" },
+      },
+    };
+  }) as typeof api.get);
+  const installBodies: { bot?: boolean }[] = [];
+  api.post = (async (url: string, body?: unknown) => {
+    if (url === "/feature-flags/evaluate") return { data: { evaluations: [] } };
+    if (url !== "/integrations/marketplace/app-1/install") throw new Error(`unexpected POST ${url}`);
+    installBodies.push(body as { bot?: boolean });
+    // Refused, so the page stays and the next press can be checked too.
+    throw { response: { status: 409, data: { code: "APP_PERMISSIONS_CHANGED", current_scopes: ["openid", "profile"], current_groups: [] } } };
+  }) as typeof api.post;
+
+  render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
+
+  const requested = await screen.findByTestId("login-with-raft-requested-scopes");
+  const checkbox = await screen.findByTestId("connected-app-bot-install-checkbox");
+  const botLines = () => ({
+    messages: seenLine(requested, "connected-app-privacy-messages"),
+    files: seenLine(requested, "connected-app-privacy-files"),
+  });
+  const reads = { yes: "true", text: "MessagesOnly in channels @orbital is invited to, and DMs sent to it" };
+  // Checked (the offer's default): the lines say what @orbital reads, and the press sends bot: true.
+  assert.equal(checkbox.getAttribute("aria-checked"), "true");
+  assert.deepEqual(botLines(), { messages: reads, files: { yes: "true", text: "FilesOnly in channels @orbital is invited to, and DMs sent to it" } });
+  fireEvent.click(screen.getByRole("button", { name: "Install and continue" }));
+  await waitFor(() => assert.equal(installBodies.length, 1));
+  assert.equal(installBodies[0]!.bot, true);
+  await screen.findByText("This app's permissions just changed. Review the current permissions below, then install again.");
+
+  // Unchecked: "Can't see" on both, and the press sends bot: false.
+  fireEvent.click(screen.getByTestId("connected-app-bot-install-checkbox"));
+  await waitFor(() => assert.equal(screen.getByTestId("connected-app-bot-install-checkbox").getAttribute("aria-checked"), "false"));
+  assert.deepEqual(botLines(), { messages: { yes: "false", text: "MessagesCan’t see" }, files: { yes: "false", text: "FilesCan’t see" } });
+  fireEvent.click(screen.getByRole("button", { name: "Install and continue" }));
+  await waitFor(() => assert.equal(installBodies.length, 2));
+  assert.equal(installBodies[1]!.bot, false);
+
+  // Checked again: back to what @orbital reads, and bot: true again.
+  fireEvent.click(screen.getByTestId("connected-app-bot-install-checkbox"));
+  await waitFor(() => assert.deepEqual(botLines().messages, reads));
+  fireEvent.click(screen.getByRole("button", { name: "Install and continue" }));
+  await waitFor(() => assert.equal(installBodies.length, 3));
+  assert.equal(installBodies[2]!.bot, true);
+});
+
+test("Login with Raft setup page lists the request's scopes in its order, an unknown one on its own line by its raw name", async () => {
+  resetStores();
+  window.history.pushState(
+    {},
+    "",
+    "/login-with-raft/setup?client_id=orbital-notes&return_to=https%3A%2F%2Forbital.example.com%2Freturn&scope=identity%20calendar%3Aread%20openid%20app%3Aread%20profile%20drive%3Aread",
+  );
+  api.get = answeringLookupBatches((async (url: string) => {
+    if (url !== "/oauth/clients/lookup") throw new Error(`unexpected GET ${url}`);
+    return { data: { clientId: "orbital-notes", appType: "third_party_global", name: "Orbital Notes", description: null, homepageUrl: null, returnUrl: "https://orbital.example.com/return", logoUrl: null } };
+  }) as typeof api.get);
+
+  render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
+
+  const requested = await screen.findByTestId("login-with-raft-requested-scopes");
+  assert.deepEqual(scopeLines(requested), [
+    enMessages["apps.detail.privacy.scope.identity"],
+    "Another permission: calendar:read",
+    `${enMessages["apps.detail.privacy.scope.appRead"]}${enMessages["apps.detail.privacy.scope.appRead.note"]}`,
+    enMessages["apps.detail.privacy.scope.profile"],
+    "Another permission: drive:read",
+  ]);
+});
+
 test("Login with Raft setup page blocks agent messaging scopes and shows exact requested access", async () => {
   resetStores();
   window.history.pushState(
@@ -2382,30 +2345,26 @@ test("Login with Raft setup page blocks agent messaging scopes and shows exact r
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
   const requested = await screen.findByTestId("login-with-raft-requested-scopes");
-  assert.ok(within(requested).getByText("Requested access"));
-  assert.ok(within(requested).getByText("Recognized capabilities are shown below. Review unrecognized requested scopes before continuing."));
-  assert.ok(within(requested).getByText("Identity"));
-  assert.ok(within(requested).getByText("Agent messaging"));
-  assert.ok(within(requested).getByText("openid"));
-  assert.ok(within(requested).getByText("profile"));
-  assert.ok(within(requested).getByText("identity"));
-  assert.ok(within(requested).getByText("agent:event:write"));
-  assert.ok(within(requested).getByText("agent:notification:write"));
-  assert.ok(within(requested).getByText("Sends structured event messages to the one agent you authorize."));
-  assert.ok(within(requested).getByText("Sends notification messages to the one agent you authorize."));
+  assert.ok(within(requested).getByText(enMessages["apps.detail.privacy.sees.title"]));
+  assert.ok(requested.querySelector("details") === null, "every requested scope is in view, nothing folded");
+  assert.deepEqual(scopeLines(requested), [
+    enMessages["apps.detail.privacy.scope.profile"],
+    enMessages["apps.detail.privacy.scope.identity"],
+    enMessages["apps.detail.privacy.scope.agentMessaging"],
+    enMessages["apps.detail.privacy.scope.agentActionRequest"],
+    "Another permission: unknown",
+  ]);
+  assert.deepEqual(seenLine(requested, "connected-app-privacy-messages"), { yes: "false", text: "MessagesCan’t see" });
   assert.ok(within(requested).queryByText(/Treated as untrusted/) === null);
   assert.ok(within(requested).getByText(enMessages["oauth.consent.agentLoginRequiredNotice"]));
-  assert.ok(within(requested).getByText("Unrecognized scopes:"));
-  assert.ok(within(requested).getByText("agent:action_request:write"));
-  assert.equal(within(requested).getAllByText("unknown").length, 1);
 
-  const button = await screen.findByRole("button", { name: "Login with Raft" }) as HTMLButtonElement;
+  const button = await screen.findByRole("button", { name: "Allow and continue" }) as HTMLButtonElement;
   assert.equal(button.disabled, true);
   fireEvent.click(button);
   assert.ok(screen.queryByText("Agent messaging access requires Raft Agent Login.") === null);
 });
 
-test("Login with Raft setup page renders empty requested-scope fallback for unrecognized-only requests", async () => {
+test("Login with Raft setup page lists an unrecognized-only request by its raw name", async () => {
   resetStores();
   window.history.pushState(
     {},
@@ -2434,14 +2393,12 @@ test("Login with Raft setup page renders empty requested-scope fallback for unre
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
   const requested = await screen.findByTestId("login-with-raft-requested-scopes");
-  assert.ok(within(requested).getByText("Recognized capabilities are shown below. Review unrecognized requested scopes before continuing."));
-  assert.ok(within(requested).getByText("No recognized Raft scopes were requested."));
-  assert.ok(within(requested).getByText("Unrecognized scopes:"));
-  assert.ok(within(requested).getByText("unknown"));
+  assert.deepEqual(scopeLines(requested), ["Another permission: unknown"], "the raw name, on a line of its own");
   const alert = screen.getByTestId("oauth-scope-configuration-error");
-  assert.ok(within(alert).getByText("Unsupported OAuth scope"));
-  assert.ok(within(alert).getByText("Orbital Notes requested OAuth scopes Raft does not support: unknown. Update the app's requested scopes before trying again."));
-  assert.equal((screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement).disabled, true);
+  // Every reason (not granted, unsupported, both) reads the same to the person signing in.
+  assert.ok(within(alert).getByText("This app's permissions aren't set up correctly"));
+  assert.ok(within(alert).getByText("Orbital Notes asks for access it can't be given: unknown. Contact its developer."));
+  assert.equal((screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement).disabled, true);
 });
 
 function inviteResponse(overrides: { allowedScopes?: string[] | null; appNotificationGroups?: string[] } = {}) {
@@ -2714,7 +2671,7 @@ test("Login with Raft setup page shows app initials when no logo is available", 
 
   assert.ok(await screen.findByText("ON"));
   assert.ok(document.querySelector('img[src="https://cdn.example.com/orbital-notes.png"]') === null);
-  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement).disabled, false));
+  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement).disabled, false));
 });
 
 test("Login with Raft setup page shows failed authorization status only after submit errors", async () => {
@@ -2743,9 +2700,9 @@ test("Login with Raft setup page shows failed authorization status only after su
 
   render(<TestIntlProvider><HumanLoginSetupPage /></TestIntlProvider>);
 
-  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Login with Raft" }) as HTMLButtonElement).disabled, false));
+  await waitFor(() => assert.equal((screen.getByRole("button", { name: "Allow and continue" }) as HTMLButtonElement).disabled, false));
   assert.ok(document.querySelector("pre") === null);
-  fireEvent.click(screen.getByRole("button", { name: "Login with Raft" }));
+  fireEvent.click(screen.getByRole("button", { name: "Allow and continue" }));
 
   const status = await screen.findByText("Failed to continue with Raft.");
   assert.equal(status.tagName, "PRE");
@@ -2756,28 +2713,6 @@ test("Login with Raft setup page shows failed authorization status only after su
   }
 });
 
-
-test("registration persists setup URL and instructions through the real form submit path", async () => {
-  resetStores();
-  api.get = (async () => ({ data: [] })) as typeof api.get;
-  let submitted: { setupUrl?: string; setupDescription?: string } | undefined;
-  api.post = (async (url: string, body: typeof submitted) => {
-    assert.equal(url, "/integrations/clients");
-    submitted = body;
-    return { data: { client: { id: "setup-client", name: "Setup App", ...body }, clientSecret: "synthetic" } };
-  }) as typeof api.post;
-  render(<TestIntlProvider><MemoryRouter><IntegrationsSection /></MemoryRouter></TestIntlProvider>);
-  await chooseRegisterAppMenuItem("own-service");
-  fireEvent.change(screen.getByRole("textbox", { name: "App name" }), { target: { value: "Setup App" } });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Requires configuration after installation" }));
-  fireEvent.change(screen.getByRole("textbox", { name: "Setup page URL" }), { target: { value: "https://setup.example.test/configure" } });
-  fireEvent.change(screen.getByRole("textbox", { name: /Configuration instructions/ }), { target: { value: "Choose a repository" } });
-  const form = screen.getByRole("textbox", { name: "App name" }).closest("form");
-  assert.ok(form);
-  fireEvent.click(within(form).getByRole("button", { name: "Create" }));
-  await waitFor(() => assert.equal(submitted?.setupUrl, "https://setup.example.test/configure"));
-  assert.equal(submitted?.setupDescription, "Choose a repository");
-});
 
 test("editor mutations returning bare rows keep the bot grant state", async () => {
   resetStores();
@@ -2845,7 +2780,7 @@ test("editor mutations returning bare rows keep the bot grant state", async () =
     </TestIntlProvider>,
   );
 
-  // Installed here: its editor is on its detail's tabs (D22), the bot hint under Login & permissions.
+  // Installed here: its editor is on its detail's tabs (D22), the bot hint under Sign-in and permissions.
   await openOwnAppEditor(undefined, "access");
 
   // The editor's bot hint reads the install-joined `bot`; a bare-row mutation
@@ -2858,7 +2793,7 @@ test("editor mutations returning bare rows keep the bot grant state", async () =
   assert.ok(screen.getByTestId("connected-app-bot-editor-hint"));
 
   // regenerate-secret returns {client: bare, clientSecret} — same rule.
-  fireEvent.click(screen.getByRole("button", { name: "Regenerate client secret" }));
+  fireEvent.click(screen.getByRole("button", { name: "Make a new client secret" }));
   fireEvent.click(await screen.findByRole("button", { name: "Regenerate" }));
   await screen.findByText("new-secret");
   assert.ok(screen.getByTestId("connected-app-bot-editor-hint"));
@@ -2980,8 +2915,10 @@ test("Connected Apps editor toggles enableBot; the bot is added from the install
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
 
   // Turning the capability off cascades on the server. Installed now (its bot
-  // added): its editor is on its detail's tabs, the box under Login & permissions.
+  // added): its editor is on its detail's tabs, the box under Sign-in and permissions.
   await openOwnAppEditor(undefined, "access");
+  // Posting as the App is under Advanced (build-12), closed: open it first, as a person would.
+  fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
   const botToggleAgain = await screen.findByTestId("connected-app-enable-bot");
   fireEvent.click(botToggleAgain);
   await waitFor(() => assert.ok(screen.queryByTestId("connected-app-bot-editor-hint") === null, "unchecked: no hint"));
@@ -3198,4 +3135,110 @@ test("notification review link opens installed Apps without another tab selectio
   assert.ok(screen.getByTestId("connected-apps-yours-tab"));
   // Arriving from elsewhere, the review opens once the apps have loaded (#triage:#156).
   await waitFor(() => assert.equal(screen.queryByTestId("installed-app-notifications") !== null, true));
+});
+
+// #proj-apps:#152: Settings › an ordinary App › Navigation bar icon (AppNavigationBarIconField): upload, remove, the
+// server's refusal in the reader's language, a preview on a light and a dark rail item; before the App exists, only
+// how to get one. The preview's icons preload through a fake Image these tests answer.
+const navIconPreloads: Array<{ crossOrigin: string | null; src: string; onload: (() => void) | null; onerror: (() => void) | null }> = [];
+class FakeNavIconImage {
+  crossOrigin: string | null = null;
+  src = "";
+  onload: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() {
+    navIconPreloads.push(this);
+  }
+}
+function stubNavIconPreloads() {
+  navIconPreloads.length = 0;
+  vi.stubGlobal("Image", FakeNavIconImage);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+}
+let navIconUnique = 0;
+
+const NAV_ICON_CLIENT = {
+  id: "row-1",
+  clientId: "stamp",
+  name: "Stamp",
+  logoUrl: "https://cdn.example.test/logo.webp",
+  homepageUrl: "https://stamp.example/",
+  monochromeIconUrl: null as string | null,
+} as unknown as OAuthClientRecord;
+
+function renderNavIconField(client: typeof NAV_ICON_CLIENT | null, locale?: "en" | "zh-cn") {
+  const onUpdated = vi.fn();
+  render(<TestIntlProvider locale={locale}><AppNavigationBarIconField client={client} name="Stamp" onUpdated={onUpdated} /></TestIntlProvider>);
+  return { onUpdated };
+}
+
+function chooseNavIcon(file: File) {
+  fireEvent.change(screen.getByTestId("app-nav-icon-input"), { target: { files: [file] } });
+}
+
+test("settings: before the App exists, only how to get an icon; no upload", () => {
+  stubNavIconPreloads();
+  renderNavIconField(null);
+  expect(screen.getByText("Navigation bar icon")).toBeTruthy();
+  expect(screen.getByText("Create the app first, then upload an icon from Edit.")).toBeTruthy();
+  expect(screen.queryByTestId("app-nav-icon-upload")).toBeNull();
+});
+
+test("settings: upload sends the file as `icon` and takes the App the server answers; remove clears it", async () => {
+  stubNavIconPreloads();
+  const post = vi.fn();
+  const remove = vi.fn();
+  api.post = post as unknown as typeof api.post;
+  api.delete = remove as unknown as typeof api.delete;
+  const { onUpdated } = renderNavIconField(NAV_ICON_CLIENT);
+  expect(screen.getByText(/A single-colour shape on a transparent background\./)).toBeTruthy();
+  const input = screen.getByTestId("app-nav-icon-input");
+  expect(input.getAttribute("accept")).toBe("image/png,image/webp,image/svg+xml");
+  // No icon yet: no Remove, and the preview draws the logo, which is what the navigation bar shows then.
+  expect(screen.queryByTestId("app-nav-icon-remove")).toBeNull();
+  for (const mode of ["light", "dark"]) {
+    const preview = screen.getByTestId(`app-nav-icon-preview-${mode}`);
+    expect(preview.classList.contains(mode)).toBe(true);
+    expect(preview.getAttribute("aria-hidden")).toBe("true");
+    expect(within(preview).getByTestId("rail-app-icon").getAttribute("data-icon-kind")).toBe("logo");
+  }
+
+  const url = `https://cdn.example.test/integration-logos/app/nav-${++navIconUnique}.webp`;
+  post.mockResolvedValueOnce({ data: { ...NAV_ICON_CLIENT, monochromeIconUrl: url } });
+  const file = new File(["<svg/>"], "icon.svg", { type: "image/svg+xml" });
+  chooseNavIcon(file);
+  await waitFor(() => expect(onUpdated).toHaveBeenCalledWith({ ...NAV_ICON_CLIENT, monochromeIconUrl: url }));
+  const [path, body] = post.mock.calls[0]!;
+  expect(path).toBe("/integrations/clients/row-1/monochrome-icon");
+  expect((body as FormData).get("icon")).toBe(file);
+
+  // The App with its icon: the preview draws what Raft draws, on both items; Remove clears it.
+  cleanup();
+  const withIcon = renderNavIconField({ ...NAV_ICON_CLIENT, monochromeIconUrl: url });
+  for (const image of navIconPreloads.filter((each) => each.src === url)) act(() => image.onload!());
+  for (const mode of ["light", "dark"]) {
+    expect(within(screen.getByTestId(`app-nav-icon-preview-${mode}`)).getByTestId("rail-app-icon").getAttribute("data-icon-kind")).toBe("monochrome");
+  }
+  remove.mockResolvedValueOnce({ data: NAV_ICON_CLIENT });
+  fireEvent.click(screen.getByTestId("app-nav-icon-remove"));
+  await waitFor(() => expect(withIcon.onUpdated).toHaveBeenCalledWith(NAV_ICON_CLIENT));
+  expect(remove).toHaveBeenCalledWith("/integrations/clients/row-1/monochrome-icon");
+});
+
+test("settings: a refusal for an opaque icon says why, in the reader's language", async () => {
+  stubNavIconPreloads();
+  const refusal = { response: { status: 400, data: { code: "APP_MONOCHROME_ICON_NOT_TRANSPARENT", error: "This icon needs a transparent background. Raft draws its shape in the theme's colour." } } };
+  const post = vi.fn();
+  api.post = post as unknown as typeof api.post;
+  post.mockRejectedValueOnce(refusal);
+  const { onUpdated } = renderNavIconField(NAV_ICON_CLIENT, "zh-cn");
+  chooseNavIcon(new File(["png"], "photo.png", { type: "image/png" }));
+  expect((await screen.findByTestId("app-nav-icon-error")).textContent).toBe("这个图标需要透明背景，Raft 会用主题的颜色画出它的形状。");
+  expect(onUpdated).not.toHaveBeenCalled();
+  // Any other refusal: the server's own words.
+  post.mockRejectedValueOnce({ response: { status: 400, data: { code: "PROFILE_AVATAR_TOO_LARGE", error: "Too large" } } });
+  chooseNavIcon(new File(["png"], "big.png", { type: "image/png" }));
+  await waitFor(() => expect(screen.getByTestId("app-nav-icon-error").textContent).toBe("Too large"));
 });

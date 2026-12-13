@@ -70,7 +70,8 @@ test("canonical message manifest v2: descriptors carry type/nullability/family p
     "attachment nested shape is the message producer wire — raster/local previews are not message wire");
   assert.ok(!attachment.includes("sizeLabel"), "formatted labels are projection-only");
   assert.ok(!attachment.includes("commentCount"), "commentCount is viewer-scoped — excluded from canonical shared facts");
-  assert.equal(attachment.length, 7);
+  assert.ok(attachment.includes("hasThumbnail"), "hasThumbnail is an optional non-secret readiness signal on attachment wire");
+  assert.equal(attachment.length, 8);
 });
 
 test("canonical message manifest v2: raw string unions are marked unknown-preserving everywhere", () => {
@@ -103,7 +104,7 @@ test("canonical message manifest v4: merge policies and exclusion ledger are com
   assert.deepEqual([...ex.taskDomainProjection.fields].sort(), [
     "taskAssigneeId", "taskAssigneeName", "taskAssigneeType", "taskClaimedAt", "taskCompletedAt", "taskCurrentProjection", "taskNumber", "taskStatus",
   ]);
-  assert.deepEqual([...ex.emittedUnconsumed.fields], ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId", "externalMentionSpans"]);
+  assert.deepEqual([...ex.emittedUnconsumed.fields], ["updatedAt", "delegatedBy", "delegatedByAgentId", "voiceCallId", "externalMentionSpans", "mutableUntil", "editedAt", "deletedBy", "bodyRevision"]);
   assert.deepEqual([...ex.storageOnlySealed.fields].sort(), ["agentSendKey", "searchText", "searchVector"]);
   for (const entry of Object.values(ex)) {
     assert.ok(entry.migrationStatus.length > 0, "every exclusion entry carries migration status");

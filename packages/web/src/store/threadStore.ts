@@ -37,6 +37,7 @@ import type { SubConversationKind } from "../utils/taskConversation";
 import { beginViewSwitch, taskView, threadView } from "../observability/viewSwitchSpan";
 import { prefetchResolvedThreadReplies, prefetchThreadReplies } from "./threadRepliesPrefetch";
 import { withCanonicalThreadIds } from "./threadLinkIds";
+import { ensureTaskAnchorThreadChannel } from "./taskAnchorThreadChannel";
 import {
   ensureThreadChannelForParentFromStore,
   isServedThreadRowRead,
@@ -93,6 +94,8 @@ export interface FollowedThread {
   parentChannelName: string;
   parentChannelType: string;
   parentMessagePreview: string;
+  /** Delete for me (slock#18123): this person hid the thread's root; its preview is empty. */
+  hiddenForMe?: boolean;
   parentMessageSenderType: string;
   parentMessageSenderId: string;
   /** When the parent message was posted (its place in the channel). Absent on older servers. */
@@ -198,12 +201,12 @@ export interface OpenThreadRequest {
  * closing the modal is just `taskModal = null` — no capture/restore dance,
  * nothing to re-render underneath.
  */
-interface TaskModalAnchor {
+export interface TaskModalAnchor {
   /** The message whose thread is the task's discussion (pre-v2 / flag off).
    *  Null for a task v2 dialog, which is keyed by `taskId` instead. */
   parentMessageId: string | null;
   /** Task v2: the task whose own conversation the dialog shows. Set only by
-   *  `openTaskConversation`, so with the flag off it is always absent. */
+   *  `openTaskConversationSlot`, so with the flag off it is always absent. */
   taskId?: string | null;
   parentChannelId: string | null;
   threadChannelId: string | null;
@@ -299,11 +302,6 @@ export interface ThreadState {
    * that is open underneath keeps its identity, mount, and scroll.
    */
   openTaskModal: (request: OpenThreadRequest) => Promise<void>;
-  /**
-   * Task v2: open the task dialog keyed by the task (its conversation has no
-   * parent message). Like `openTaskModal`, never touches the side thread.
-   */
-  openTaskConversation: (request: OpenTaskConversationRequest) => void;
   /** Task v2: bind the open task dialog to its (local) conversation channel. */
   bindTaskConversationChannel: (taskId: string, conversationChannelId: string) => void;
   /** Task v2: follow / unfollow overrides for task conversations done in this
@@ -512,6 +510,16 @@ export function isTaskConversationFollowed(
   if (override !== undefined) return override;
   if (served !== undefined) return served;
   return state.followedThreads.some((thread) => thread.threadChannelId === conversationChannelId);
+}
+
+/**
+ * The Tasks rail dot (#757): some task conversation the user follows has
+ * unread replies. Reads the followed list the task board's unread pixel reads
+ * (TaskChipList ReplyCount), loaded unread-only for the whole server, so the
+ * same read cursor (board or Activity) clears both; unfollowing drops the row.
+ */
+export function hasUnreadFollowedTaskConversation(state: Pick<ThreadState, "followedThreads">): boolean {
+  return state.followedThreads.some((thread) => thread.conversationKind === "task" && thread.unreadCount > 0);
 }
 
 /** Counts focus jumps (the side thread's and the task modal's alike), so each
@@ -755,69 +763,7 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
         })),
     }),
 
-  ensureTaskModalThreadChannel: async () => {
-    const slot = get().taskModal;
-    if (!slot) {
-      throw new Error("No open task modal to resolve");
-    }
-    if (slot.threadChannelId) return slot.threadChannelId;
-    if (slot.taskId && !slot.parentMessageId) {
-      // Task v2: a task without its own conversation yet (a pre-v2 task) gets
-      // it on the first durable send. The answer is this server's LOCAL
-      // conversation; the panel binds the slot on durable accept.
-      const taskId = slot.taskId;
-      const taskServerSlug = slot.serverSlug;
-      const taskServerEpoch = useServerStore.getState().serverEpoch;
-      const { data } = await api.post(`/tasks/${taskId}/conversation`);
-      const conversationChannelId = (data as { conversationChannelId?: unknown } | null)?.conversationChannelId;
-      if (typeof conversationChannelId !== "string" || conversationChannelId.length === 0) {
-        throw new Error("Task conversation creation did not return a channel id");
-      }
-      const currentTaskSlot = get().taskModal;
-      if (
-        useServerStore.getState().serverEpoch !== taskServerEpoch
-        || !currentTaskSlot
-        || currentTaskSlot.taskId !== taskId
-        || currentTaskSlot.serverSlug !== taskServerSlug
-      ) {
-        throw new Error("Task context changed while creating its conversation");
-      }
-      return conversationChannelId;
-    }
-    const { parentChannelId, parentMessageId, serverSlug } = slot;
-    if (!parentChannelId || !parentMessageId) {
-      throw new Error("No open task modal to resolve");
-    }
-    if (isKnownSubConversationChannel(parentChannelId, get())) {
-      throw new Error("Cannot create a thread inside a thread or task conversation");
-    }
-
-    const serverEpoch = useServerStore.getState().serverEpoch;
-    const { data } = await api.post(`/channels/${parentChannelId}/threads`, {
-      parentMessageId,
-    });
-    if (typeof data?.threadChannelId !== "string" || data.threadChannelId.length === 0) {
-      throw new Error("Thread creation did not return a channel id");
-    }
-    if (
-      useServerStore.getState().serverEpoch !== serverEpoch
-      || (serverSlug && useServerStore.getState().current?.slug !== serverSlug)
-    ) {
-      throw new Error("Thread context changed while creating the thread");
-    }
-    const current = get().taskModal;
-    if (
-      !current
-      || current.serverSlug !== serverSlug
-      || current.parentChannelId !== parentChannelId
-      || current.parentMessageId !== parentMessageId
-    ) {
-      throw new Error("Thread context changed while creating the thread");
-    }
-    // Same discipline as the side thread: resolution alone stays local; the
-    // slot is bound on durable accept (ThreadPanel's onChannelResolved).
-    return data.threadChannelId;
-  },
+  ensureTaskModalThreadChannel: () => ensureTaskAnchorThreadChannel(() => get().taskModal, get),
 
   retryOpenThread: async () => {
     const { openServerSlug, openParentChannelId, openParentMessageId, openThreadChannelId, focusedMessageId } =
@@ -957,37 +903,6 @@ export const useThreadStore = create<ThreadState>((set, get) => ({
       );
     }
   }),
-
-  openTaskConversation: ({ serverSlug, taskId, parentChannelId, conversationChannelId = null, focusedMessageId = null }) => {
-    const currentServer = useServerStore.getState().current;
-    if (serverSlug && currentServer?.slug !== serverSlug) {
-      console.error("Failed to open task: route server is not active");
-      return;
-    }
-    const routeServerSlug = serverSlug ?? currentServer?.slug ?? null;
-    const current = get().taskModal;
-    // Re-opening the dialog that is already up keeps its bound conversation.
-    const keptChannelId = current?.taskId === taskId && current.serverSlug === routeServerSlug
-      ? current.threadChannelId
-      : null;
-    const threadChannelId = conversationChannelId ?? keptChannelId;
-    const reopenedUnread = isReopenedTaskUnread(get(), threadChannelId);
-    beginViewSwitch({ target: focusedMessageId ? "message_jump" : "task", view: taskView(taskId), matches: [taskId, threadChannelId, focusedMessageId], requireInput: true });
-    set({
-      taskModal: {
-        parentMessageId: null,
-        taskId,
-        parentChannelId,
-        threadChannelId,
-        serverSlug: routeServerSlug,
-        focusedMessageId,
-        focusNonce: nextFocusNonce(),
-        loading: false,
-        error: null,
-      },
-    });
-    if (reopenedUnread && threadChannelId) get().clearThreadUnread(threadChannelId);
-  },
 
   bindTaskConversationChannel: (taskId, conversationChannelId) =>
     set((prev) =>
@@ -1488,3 +1403,39 @@ registerServerReset(() =>
 registerMessagesSyncCoreReset(() =>
   useThreadStore.setState({ replyScopes: {} })
 );
+
+/**
+ * Task v2: open the task dialog keyed by the task; never touches the side thread.
+ * Not a store action: only openObject's task opener (and TaskContentSlot, to show
+ * again its own task) may call it, held by the app lint (.oxlintrc.json).
+ */
+export function openTaskConversationSlot({ serverSlug, taskId, parentChannelId, conversationChannelId = null, focusedMessageId = null }: OpenTaskConversationRequest): void {
+  const currentServer = useServerStore.getState().current;
+  if (serverSlug && currentServer?.slug !== serverSlug) {
+    console.error("Failed to open task: route server is not active");
+    return;
+  }
+  const routeServerSlug = serverSlug ?? currentServer?.slug ?? null;
+  const current = useThreadStore.getState().taskModal;
+  // Re-opening the dialog that is already up keeps its bound conversation.
+  const keptChannelId = current?.taskId === taskId && current.serverSlug === routeServerSlug
+    ? current.threadChannelId
+    : null;
+  const threadChannelId = conversationChannelId ?? keptChannelId;
+  const reopenedUnread = isReopenedTaskUnread(useThreadStore.getState(), threadChannelId);
+  beginViewSwitch({ target: focusedMessageId ? "message_jump" : "task", view: taskView(taskId), matches: [taskId, threadChannelId, focusedMessageId], requireInput: true });
+  useThreadStore.setState({
+    taskModal: {
+      parentMessageId: null,
+      taskId,
+      parentChannelId,
+      threadChannelId,
+      serverSlug: routeServerSlug,
+      focusedMessageId,
+      focusNonce: nextFocusNonce(),
+      loading: false,
+      error: null,
+    },
+  });
+  if (reopenedUnread && threadChannelId) useThreadStore.getState().clearThreadUnread(threadChannelId);
+}

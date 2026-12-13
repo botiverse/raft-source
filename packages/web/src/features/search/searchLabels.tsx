@@ -1,4 +1,3 @@
-import type { ReactNode } from "react";
 import type { IntlShape } from "react-intl";
 import type { SearchEntitySubtitle } from "./searchEntities";
 import type { SearchScope, SearchSort, SearchTimeRange } from "./searchGrouping";
@@ -20,16 +19,6 @@ export function getScopeOptionLabelId(scope: SearchScope): "search.scopeMe" | "s
   }
 }
 
-// An applied filter carries its count in machine type (DS `rf-filter__count`).
-export function getScopeChipLabel(scopes: readonly SearchScope[], formatMessage: IntlShape["formatMessage"]): ReactNode {
-  return scopes.length > 0
-    ? formatMessage(
-        { id: "search.scopeChip" },
-        { count: <span key="count" className="font-mono text-mono-meta font-bold">{scopes.length}</span> },
-      )
-    : formatMessage({ id: "search.scope" });
-}
-
 // Localize an entity-result subtitle descriptor at render time (real @handles /
 // descriptions pass through as-is; fallback labels format with the app locale).
 export function formatEntitySubtitle(subtitle: SearchEntitySubtitle, formatMessage: IntlShape["formatMessage"]): string {
@@ -44,6 +33,8 @@ export function formatEntitySubtitle(subtitle: SearchEntitySubtitle, formatMessa
       return formatMessage({ id: "search.entAgentDm" });
     case "selfDm":
       return formatMessage({ id: "search.entSelfDm" });
+    case "lounge":
+      return formatMessage({ id: "agent.lounge.audienceHint" });
     case "text":
       return subtitle.text;
   }

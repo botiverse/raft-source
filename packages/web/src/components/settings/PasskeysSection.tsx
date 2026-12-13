@@ -15,10 +15,12 @@
  *     Then the browser creates the passkey and POST /registration/verify
  *     stores it. A closed prompt or a passkey this device already has says so
  *     in the card (A6, set-add-cancel, set-add-exists).
- *   - Deleting: confirmed first; with two-step verification on, a step-up
- *     answer too, and never the last way to verify (A7: the menu item is
- *     disabled and the reason sits under the list, its "turn off two-step
- *     verification" opening Turn Off in the section below).
+ *   - Deleting: confirmed first; it signs out the other sign-ins that used
+ *     the passkey, or, with the dialog's box ticked (unticked by default;
+ *     for a lost device), every other sign-in. With two-step verification
+ *     on, a step-up answer too, and never the last way to verify (A7: the
+ *     menu item is disabled and the reason sits under the list, its "turn
+ *     off two-step verification" opening Turn Off in the section below).
  *   - Renaming: just the new name.
  * A change here reloads Two-step verification too (its Passkeys row counts
  * them), and a change there reloads this (useSecondFactorSettings).
@@ -28,13 +30,16 @@
  * again instead).
  */
 import {
-  Badge,
   Button,
+  Checkbox,
   DialogDescription,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  Field,
+  FieldItem,
+  FieldLabel,
   IconTile,
   Input,
   ListRow,
@@ -316,9 +321,6 @@ function PasskeyRow({ passkey, deleteDisabled, onRename, onDelete }: {
       <ListRowBody>
         <span className="flex min-w-0 items-center gap-2">
           <ListRowTitle className="flex-initial">{passkey.name}</ListRowTitle>
-          {passkey.synced ? (
-            <Badge variant="default" appearance="soft">{formatMessage({ id: "settings.passkeys.synced" })}</Badge>
-          ) : null}
         </span>
         <ListRowDescription>
           {passkey.lastUsedAt
@@ -522,6 +524,9 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
   const [banner, setBanner] = useState("");
   // Two-step verification is on: the server asked for a step-up answer.
   const [stepUpMethods, setStepUpMethods] = useState<SignInSecondFactorMethod[] | null>(null);
+  // Unticked: only the sign-ins that used this passkey are signed out (the server's default).
+  const [signOutAll, setSignOutAll] = useState(false);
+  const signOutAllId = useId();
 
   const refused = useCallback((err: unknown) => {
     const failure = secondFactorFailureOf(err);
@@ -539,7 +544,7 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
     setBusy(true);
     setBanner("");
     try {
-      await removePasskey(passkey.id);
+      await removePasskey(passkey.id, undefined, { signOutAll });
       onChanged();
     } catch (err) {
       setBusy(false);
@@ -547,7 +552,7 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
       if (failure.code === "step_up_required") setStepUpMethods(failure.methods);
       else refused(err);
     }
-  }, [onChanged, passkey.id, refused]);
+  }, [onChanged, passkey.id, refused, signOutAll]);
 
   const handleSubmit = useCallback(() => {
     void submit();
@@ -555,7 +560,7 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
 
   const answerDelete = useCallback(async (answer: StepUpAnswer) => {
     try {
-      await removePasskey(passkey.id, answer);
+      await removePasskey(passkey.id, answer, { signOutAll });
     } catch (err) {
       const code = secondFactorFailureOf(err).code;
       if (code === "last_factor" || code === "passkey_not_found") {
@@ -566,7 +571,7 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
       throw err;
     }
     onChanged();
-  }, [onChanged, passkey.id, refused]);
+  }, [onChanged, passkey.id, refused, signOutAll]);
 
   if (stepUpMethods) {
     return (
@@ -597,6 +602,18 @@ function DeleteDialog({ passkey, onChanged, onClose }: {
       )}
     >
       <Banner intent="destructive" density="sm" live={false}>{formatMessage({ id: "settings.passkeys.deleteWarning" })}</Banner>
+      <Field>
+        <FieldItem>
+          <Checkbox
+            id={signOutAllId}
+            checked={signOutAll}
+            onCheckedChange={setSignOutAll}
+            disabled={busy}
+            data-testid="passkeys-delete-sign-out-all"
+          />
+          <FieldLabel htmlFor={signOutAllId}>{formatMessage({ id: "settings.passkeys.deleteSignOutAll" })}</FieldLabel>
+        </FieldItem>
+      </Field>
       {banner ? <Banner intent="warning" density="sm">{banner}</Banner> : null}
     </StepDialog>
   );

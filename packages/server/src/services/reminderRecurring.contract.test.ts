@@ -1,16 +1,18 @@
 import { dbTest as test } from "../test/integration/dbTest";
 import assert from "node:assert/strict";
 import { getDb } from "../db/index";
-import { agents, reminders, servers, users } from "../db/schema";
+import { agents, reminderEvents, reminders, servers, users } from "../db/schema";
 import {
   cancelReminder,
   createReminder,
+  ackAuthorizedReminderFire,
   findAuthorizedReminderFire,
   fireReminder,
+  listUnseenReminderFiresForAgent,
   getReminderById,
   type TimeProvider,
 } from "../apps/reminder/service";
-import { eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 
 /**
@@ -224,4 +226,127 @@ test("R4: forward-compat: unknown recurrence kind skips fire + advances 5min", a
     { fired: false, catchup: false },
     "a lost accepted response must replay the durable non-firing terminal",
   );
+});
+
+test("replay finds the fire of the asked revision among a recurring reminder's history, and nothing for an unfired one", async ({ db }) => {
+  const { server, agent, user } = await seed();
+  const reminder = await createReminder(
+    {
+      serverId: server.id,
+      ownerAgentId: agent.id,
+      msgId: null,
+      title: "every 1m",
+      fireAt: new Date("2026-04-20T11:57:00.000Z"),
+      payload: null,
+      recurrence: { version: 1, rule: { kind: "interval", seconds: 60 } },
+      createdBy: { type: "human", id: user.id },
+    },
+    { clock: FIXED_CLOCK },
+  );
+  // Three fires: v1 on time, v2 as a catch-up, v3 on time.
+  let version = reminder.version;
+  for (const [minute, catchup] of [[57, false], [58, true], [59, false]] as const) {
+    const now = new Date(`2026-04-20T11:${minute}:00.000Z`);
+    const fired = firedOk(await fireReminder(reminder.id, version, { clock: { now: () => now }, catchup }));
+    version = fired.row.version;
+  }
+
+  assert.deepEqual(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, reminder.version + 1),
+    { fired: true, catchup: true },
+    "the middle revision's own fire, not the newest one",
+  );
+  assert.deepEqual(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, reminder.version),
+    { fired: true, catchup: false },
+  );
+  assert.equal(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, version),
+    null,
+    "the current revision has not fired yet",
+  );
+  assert.equal(
+    await findAuthorizedReminderFire(reminder.id, server.id, "44444444-4444-4444-4444-444444444444", reminder.version),
+    null,
+    "another owner's fire never replays",
+  );
+  assert.deepEqual(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, reminder.version + 2),
+    { fired: true, catchup: false },
+    "the newest fire is the asked revision",
+  );
+
+  // An older row without sourceVersion as the newest fire: fall back to the
+  // asked revision itself.
+  await getDb()
+    .update(reminderEvents)
+    .set({ metadata: sql`${reminderEvents.metadata} - 'sourceVersion'` })
+    .where(and(
+      eq(reminderEvents.reminderId, reminder.id),
+      sql`${reminderEvents.metadata} @> ${JSON.stringify({ sourceVersion: reminder.version + 2 })}::jsonb`,
+    ));
+  assert.deepEqual(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, reminder.version + 1),
+    { fired: true, catchup: true },
+    "found through the fallback",
+  );
+  assert.equal(
+    await findAuthorizedReminderFire(reminder.id, server.id, agent.id, version),
+    null,
+    "the fallback finds nothing for an unfired revision",
+  );
+});
+
+test("#triage:#778: unseen fires are each reminder's newest unacknowledged fire in the last 7 days, one-time ones included", async ({ db }) => {
+  const { server, agent, user } = await seed();
+  const make = (title: string, fireAt: string, recurring: boolean) => createReminder(
+    {
+      serverId: server.id,
+      ownerAgentId: agent.id,
+      msgId: null,
+      title,
+      fireAt: new Date(fireAt),
+      payload: null,
+      recurrence: recurring ? { version: 1, rule: { kind: "interval", seconds: 60 } } : null,
+      createdBy: { type: "agent", id: agent.id },
+    },
+    { clock: FIXED_CLOCK },
+  );
+  const fireAt = (iso: string) => ({ now: () => new Date(iso) });
+
+  // One-time, fired, never read: listed although no longer scheduled.
+  const once = await make("once", "2026-04-20T11:00:00.000Z", false);
+  firedOk(await fireReminder(once.id, once.version, { clock: fireAt("2026-04-20T11:00:00.000Z") }));
+  // Recurring, fired twice: only the newest revision.
+  const every = await make("every", "2026-04-20T11:57:00.000Z", true);
+  const first = firedOk(await fireReminder(every.id, every.version, { clock: fireAt("2026-04-20T11:57:00.000Z"), catchup: true }));
+  firedOk(await fireReminder(every.id, first.row.version, { clock: fireAt("2026-04-20T11:58:00.000Z") }));
+  // Read: not listed.
+  const read = await make("read", "2026-04-20T11:30:00.000Z", false);
+  firedOk(await fireReminder(read.id, read.version, { clock: fireAt("2026-04-20T11:30:00.000Z") }));
+  const ack = await ackAuthorizedReminderFire({
+    serverId: server.id,
+    actingAgentId: agent.id,
+    reminderId: read.id,
+    sourceVersion: read.version,
+    ackAttemptId: "55555555-5555-4555-8555-555555555555",
+  });
+  assert.equal(ack.ok, true);
+  // Canceled after firing (its recurring next revision canceled): not listed.
+  const canceled = await make("canceled", "2026-04-20T11:40:00.000Z", true);
+  const canceledFire = firedOk(await fireReminder(canceled.id, canceled.version, { clock: fireAt("2026-04-20T11:40:00.000Z") }));
+  assert.ok(await cancelReminder(canceled.id, { clock: FIXED_CLOCK, expectedVersion: canceledFire.row.version }));
+  // Older than 7 days: not listed.
+  const old = await make("old", "2026-04-10T11:00:00.000Z", false);
+  firedOk(await fireReminder(old.id, old.version, { clock: fireAt("2026-04-10T11:00:00.000Z") }));
+
+  const unseen = await listUnseenReminderFiresForAgent(agent.id, { clock: FIXED_CLOCK });
+  assert.deepEqual(
+    unseen.map((fire) => ({ title: fire.job.title, version: fire.job.version, fireAt: fire.job.fireAt, firedAt: fire.firedAt, catchup: fire.catchup, recurring: fire.job.recurrence !== null })),
+    [
+      { title: "every", version: every.version + 1, fireAt: "2026-04-20T11:58:00.000Z", firedAt: "2026-04-20T11:58:00.000Z", catchup: false, recurring: true },
+      { title: "once", version: once.version, fireAt: "2026-04-20T11:00:00.000Z", firedAt: "2026-04-20T11:00:00.000Z", catchup: false, recurring: false },
+    ],
+  );
+  assert.deepEqual(await listUnseenReminderFiresForAgent("44444444-4444-4444-4444-444444444444", { clock: FIXED_CLOCK }), []);
 });

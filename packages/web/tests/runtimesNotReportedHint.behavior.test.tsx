@@ -95,7 +95,7 @@ test("incomplete, without permission: whom to ask, no button", async () => {
   await tick();
   assert.ok(checkAgain() === null);
   assert.equal(screen.getByTestId("onboarding-runtimes-check-again-not-allowed").textContent,
-    "Ask this Computer's creator or someone with the Edit Machines capability to check again.");
+    "Ask this Computer's creator, or a server owner or admin, to check again.");
 });
 
 test("Check again: Detecting runtime… past the 200, until the Computer answers", async () => {

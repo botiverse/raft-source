@@ -137,11 +137,10 @@ export interface MessageBacklinks {
 
 const NONE: MessageBacklinks = { items: [], total: 0, capped: false, discussions: { total: 0, capped: false } };
 
-/** A person whose guest role narrows what they read (search's guest prefilter): a user, or a delegated assistant's owner. */
+/** A person whose guest role narrows what they read (search's guest prefilter): a user. */
 function personOf(viewer: ViewActor): string | null {
   switch (viewer.type) {
     case "user":
-    case "delegated":
       return viewer.id;
     case "agent":
       return null;

@@ -26,9 +26,8 @@ function FailureReason({ failure }: { failure: RevokeGrantFailure }) {
 }
 
 /**
- * Confirming an ordinary App's Revoke: every grant it takes, in plain words with the raw scopes
- * in small text. `whole` is the App's Revoke access (all its grants); otherwise one grant from
- * the App's details. Revoking can't be undone (tokens stop working and the App has to ask again),
+ * Confirming an ordinary App's Revoke: every grant it takes, in plain words (a scope without words
+ * is shown as itself): all of the App's grants, its row's Revoke. Revoking can't be undone (tokens stop working and the App has to ask again),
  * so it asks first (Raft DS › Feedback, "Confirming"; a Dialog at size sm, red confirm).
  *
  * After a try where some grants didn't revoke, `failures` holds why for each, and the list holds
@@ -40,7 +39,7 @@ function FailureReason({ failure }: { failure: RevokeGrantFailure }) {
  */
 export function RevokeAppGrantsDialog({
   appName,
-  whole,
+  agentName = "",
   grants,
   failures,
   finalFocus,
@@ -48,7 +47,8 @@ export function RevokeAppGrantsDialog({
   onClose,
 }: {
   appName: string;
-  whole: boolean;
+  /** Who it's revoked from, for the title "Revoke {app} from {agent}?" (v33 D2 agent-revoke); empty: "Revoke app access?". */
+  agentName?: string;
   grants: readonly AgentIntegrationItem[];
   failures: Readonly<Record<string, RevokeGrantFailure>> | null;
   finalFocus: RefObject<HTMLElement | null>;
@@ -60,12 +60,14 @@ export function RevokeAppGrantsDialog({
   const onlyRefused = failures !== null && grants.length > 0 && grants.every((grant) => failures[grant.id]?.kind === "refused");
   return (
     <ConfirmDialog
-      title={formatMessage({ id: whole ? "agent.apps.revokeConfirmTitle" : "agent.apps.revokeGrantConfirmTitle" })}
+      title={agentName
+        ? formatMessage({ id: "agent.apps.revokeFromTitle" }, { app: appName, agent: agentName })
+        : formatMessage({ id: "agent.apps.revokeConfirmTitle" })}
       plainMessage
       message={(
         <div className="stack-y-3">
           <Banner intent="destructive" withIcon role="note">
-            {formatMessage({ id: whole ? "agent.apps.revokeConfirmMessage" : "agent.apps.revokeGrantConfirmMessage" }, { app: appName })}
+            {formatMessage({ id: "agent.apps.revokeConfirmMessage" }, { app: appName })}
           </Banner>
           {failures ? (
             <Banner intent="warning" data-testid="agent-app-revoke-partial-failure">
@@ -96,7 +98,7 @@ export function RevokeAppGrantsDialog({
           </ul>
         </div>
       )}
-      confirmLabel={formatMessage({ id: onlyRefused ? "common.close" : failures ? "agent.apps.revokeRetry" : "agent.apps.revokeConfirmLabel" })}
+      confirmLabel={formatMessage({ id: onlyRefused ? "common.close" : failures ? "agent.apps.revokeRetry" : "agent.detail.revoke" })}
       confirmVariant={onlyRefused ? "outline" : "danger"}
       hideCancel={onlyRefused}
       loadingLabel={formatMessage({ id: "agent.apps.revoking" })}

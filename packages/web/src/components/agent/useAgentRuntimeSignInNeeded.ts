@@ -47,7 +47,6 @@ export function useAgentRuntimeSignInNeeded(agentId: string, displayState: Agent
     spawnFailure: activityState?.spawnFailure,
     lastRuntimeError: agent?.lastRuntimeError,
     blocked: displayState.blocked,
-    paused: displayState.paused,
     likelyOnline: displayState.likelyOnline,
     isExternal: displayState.isExternal,
   });

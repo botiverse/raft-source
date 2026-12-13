@@ -32,6 +32,7 @@ import { taskConversationChannelName } from "./taskConversationService";
 import { RESERVATION_IN_FLIGHT, SESSION_IN_FLIGHT, TRANSFER_INTENT_IN_FLIGHT } from "./channelConversionUploadActivity";
 
 import type { ConversionPhaseContext } from "./channelConversionPhaseContext";
+import { lockJointUsersFirst } from "./jointHumanMembershipMirror";
 export class ChannelConversionUploadsInFlightError extends ChannelConversionError {
   constructor(
     public readonly uploadScope: ConversionUploadScope,
@@ -560,6 +561,31 @@ type PreparedSourceThread = {
 };
 
 /**
+ * The first locks of a conversion transaction that pairs the source's
+ * threads or task conversations, or prepares its joint (the fenced `prepare`
+ * and `prepare_threads` phases, an online_prepare_threads batch): their
+ * inserts name the job's creator (joint_channels.created_by_user_id,
+ * joint_channel_servers.joined_by_user_id, the storage namespace's owner) and
+ * the host server (created_by_server_id, server_id), and the foreign-key
+ * checks of those inserts take both rows FOR KEY SHARE. Taken here instead,
+ * before the writer fence or conversion lock and the job row, in account
+ * deletion's order (the person's users row FOR UPDATE, then the servers they
+ * own): the creator's users row first (lockJointUsersFirst), then the host's
+ * servers row FOR KEY SHARE, on purpose and in that place, not left to the
+ * FK check after the job and channel locks (which closed a cycle with the
+ * host owner's deletion). The storage namespace's servers row is not one
+ * account deletion locks (kind joint_storage). A job's creator and server
+ * never change once it is inserted (the creator only becomes NULL when that
+ * person's row is deleted, and then there is no row to lock), so a caller may
+ * read them before it locks the job row. Under the caller's lock_timeout: a
+ * busy row is the caller's busy outcome.
+ */
+export async function lockConversionCreatorFirst(tx: DatabaseExecutor, job: Pick<ChannelConversionJob, "createdByUserId" | "serverId">): Promise<void> {
+  await lockJointUsersFirst(tx, { userIds: [job.createdByUserId] });
+  await tx.execute(sql`SELECT id FROM servers WHERE id = ${job.serverId}::uuid FOR KEY SHARE`);
+}
+
+/**
  * One batch of the host's threads under messages of `parentChannelId` (the
  * canonical channel once the parents moved; the source channel itself in an
  * online move, where the parents move later) becomes joint threads: each
@@ -976,7 +1002,7 @@ async function onlineMoveStep<T>(step: string, work: () => Promise<T>): Promise<
 }
 
 /**
- * channel_conversion_online_move_v1: the start's preparation, inline in the
+ * The online move: the start's preparation, inline in the
  * start's transaction (which holds the conversion lock exclusively and the
  * source row FOR UPDATE): today's prepare (canonical channel, joint rows,
  * host projection) and prepare_tasks phases with their ledger entries, and the
